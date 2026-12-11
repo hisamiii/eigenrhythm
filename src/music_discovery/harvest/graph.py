@@ -55,16 +55,46 @@ _SKIP_LABELS = {
     "king records", "lantis", "aniplex", "victor entertainment", "flying dog",
 }
 
-# generic broad tags downweighted in TF-IDF niche-tag extraction
+# overly broad single-word & macro-genre tags excluded from TF-IDF niche-tag discovery
+# (100% genre-agnostic: removes top-level umbrella genres & non-musical tags so the crawler
+# prioritizes specific subgenres, multi-word niche tags, indie labels, compilations, and 2-hop peers)
 _MACRO_TAGS = {
-    "electronic", "electronica", "rock", "pop", "music", "dance", "hip hop", "hip-hop",
-    "rap", "metal", "jazz", "classical", "folk", "country", "blues", "r&b", "soul",
-    "indie", "alternative", "punk", "ambient", "instrumental", "soundtrack", "ost",
-    "japanese", "japan", "english", "american", "british", "german", "french", "korean",
-    "male vocalists", "female vocalists", "seen live", "favorites", "favourite",
-    "video game music", "game", "anime", "edm", "club", "techno", "house", "trance",
-    "hardcore", "other", "misc", "unknown", "remix", "compilation", "dj", "producer",
+    "electronic", "electronica", "electro", "dubstep", "rock", "pop", "music", "dance",
+    "hip hop", "hip-hop", "hiphop", "rap", "metal", "jazz", "classical", "folk", "country",
+    "blues", "r&b", "rnb", "soul", "funk", "disco", "reggae", "ska", "indie", "alternative",
+    "punk", "grunge", "emo", "goth", "gothic", "ambient", "instrumental", "soundtrack", "ost",
+    "score", "film score", "bgm", "vgm", "video game", "video game music", "game", "anime",
+    "japanese", "japan", "english", "american", "british", "german", "french", "korean", "dutch",
+    "male vocalists", "female vocalists", "vocal", "vocals", "acoustic", "live", "cover", "covers",
+    "seen live", "favorites", "favourite", "favourites", "favorite", "experimental", "original",
+    "edm", "club", "rave", "bass", "trap", "phonk", "techno", "house", "trance", "hardcore",
+    "other", "misc", "unknown", "remix", "remixes", "compilation", "dj", "producer", "beats",
+    "lofi", "lo-fi", "chill", "chillout", "downtempo", "world", "latin", "salsa", "opera",
+    "j-pop", "jpop", "k-pop", "kpop", "c-pop", "cpop", "synthpop", "electropop", "dance-pop",
+    "alternative rock", "indie rock", "pop rock", "hard rock", "classic rock", "soft rock",
+    "heavy metal", "death metal", "black metal", "electro house", "progressive house",
+    "deep house", "tech house", "future bass", "electronic rock", "singer-songwriter",
 }
+
+
+def is_generic_tag(tag: str) -> bool:
+    """True when a tag is an overly broad umbrella/non-musical tag that causes mainstream filler."""
+    t = re.sub(r"\s+", " ", (tag or "").strip().casefold())
+    if len(t) < 3 or t.isdigit() or t in _MACRO_TAGS:
+        return True
+    # reject bare decades/years like "2020s", "90s", "2024"
+    if re.fullmatch(r"(?:19|20)?\d{2}s?", t):
+        return True
+    return False
+
+
+def is_generic_tag_seed(query: str | None) -> bool:
+    """True when a candidate's provenance query came from an excluded broad tag seed (`tag:<macro>`)."""
+    q = (query or "").strip()
+    for prefix in ("tag:", "mb-tag:"):
+        if q.casefold().startswith(prefix):
+            return is_generic_tag(q[len(prefix):])
+    return False
 
 _UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.I)
 
@@ -261,8 +291,8 @@ def extract_niche_tags(con, mb: MusicBrainzClient | None, artist_mbids: list[tup
         parts = re.split(r"[\n;,/]+", str(r["genre"]))
         seen_doc: set[str] = set()
         for raw in parts:
-            t = raw.strip().casefold()
-            if len(t) < 3 or t in _MACRO_TAGS or t.isdigit():
+            t = re.sub(r"\s+", " ", raw.strip().casefold())
+            if is_generic_tag(t):
                 continue
             tf[t] += w
             if t not in seen_doc:
@@ -281,9 +311,9 @@ def extract_niche_tags(con, mb: MusicBrainzClient | None, artist_mbids: list[tup
             n_docs += 1
             seen_doc = set()
             for tg in tags:
-                name = (tg.get("name") or "").strip().casefold()
+                name = re.sub(r"\s+", " ", (tg.get("name") or "").strip().casefold())
                 cnt = max(1, int(tg.get("count") or 1))
-                if len(name) < 3 or name in _MACRO_TAGS or name.isdigit():
+                if is_generic_tag(name):
                     continue
                 tf[name] += math.log1p(weight) * math.log1p(cnt) * 2.5
                 if name not in seen_doc:
@@ -292,16 +322,16 @@ def extract_niche_tags(con, mb: MusicBrainzClient | None, artist_mbids: list[tup
 
     if not tf:
         return []
-    # prefer specific niche tags: strong user TF, penalize tags present on >40% of docs as too broad
+    # prefer specific niche tags: strong user TF, penalize high-DF broad tags, strongly prefer multi-word/hyphenated subgenres
     scored: list[tuple[float, str]] = []
     denom = max(n_docs, 5)
     for tag, score in tf.items():
         frac = df[tag] / denom
         idf = math.log((denom + 1.0) / (df[tag] + 1.0)) + 0.5
-        if frac > 0.45:
-            idf *= 0.35
-        # multi-word subgenre tags (e.g. "melodic frenchcore", "uk hardcore", "speed garage") are especially niche
-        specificity = 1.25 if " " in tag or "-" in tag else 1.0
+        if frac > 0.35:
+            idf *= 0.25
+        # multi-word / hyphenated subgenre tags are much more specific than single-word tags
+        specificity = 1.60 if (" " in tag or "-" in tag) else 0.75
         scored.append((score * idf * specificity, tag))
     scored.sort(reverse=True)
     return [t for _, t in scored[:limit]]

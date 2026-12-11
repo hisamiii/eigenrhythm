@@ -49,6 +49,8 @@ nice = 10
 omar_model = "mtg-upf/omar-rq-multifeature-25hz-fsq"
 # 24-layer conformer split into early / mid / late groups (0-based, inclusive ranges)
 omar_layer_groups = [[0, 7], [8, 15], [16, 23]]
+# optional standalone DoRA adapter (.pt) merged into OMAR-RQ during local embedding; leave empty for frozen OMAR-RQ
+omar_dora_adapter = ""
 mulan_model = "OpenMuQ/MuQ-MuLan-large"
 
 [colab]
@@ -62,6 +64,21 @@ shard_mb = 48
 batch = 96
 amp = "fp16"
 ckpt_every = 500
+
+[dora]
+# optional anchor-preserved cross-artist DoRA fine-tuning of top OMAR-RQ conformer layers
+session = "mdisc-dora"
+gpu = "L4"
+gpu_fallbacks = ["A100", "G4", "H100"]
+top_layers = 6
+rank = 8
+alpha = 16.0
+dropout = 0.1
+epochs = 18
+lr = 1.5e-4
+lam_cos = 2.5
+lam_rel = 5.0
+amp = "bf16"
 
 [model]
 device = "cpu"
@@ -121,4 +138,4 @@ crate_size = 30
 # fraction of matched local plays (most recent) held out for the chronological test
 test_fraction = 0.3
 epochs = 20
-variants = ["mil", "p1-full", "p2-clean", "p2-graded", "p2-residual", "p2"]
+variants = ["mil", "p1-full", "p2-clean", "p2-graded", "p2-residual", "p2", "p3-preview-aug", "p3"]

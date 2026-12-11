@@ -142,9 +142,22 @@ class TasteEnsemble(nn.Module):
         self.register_buffer("anc_sd", torch.tensor(1.0))
         self.register_buffer("anc_proto_weight", torch.tensor(0.25))
         self.register_buffer("anc_proto_tau", torch.tensor(0.20))
+        # uncertainty- & familiarity-gated residual anchor buffers (Phase 3)
+        self.register_buffer("gate_mode", torch.tensor(0.0))
+        self.register_buffer("gate_min", torch.tensor(0.25))
+        self.register_buffer("gate_max", torch.tensor(0.88))
+        self.register_buffer("gate_bias", torch.tensor(0.35))
+        self.register_buffer("gate_fam_w", torch.tensor(0.80))
+        self.register_buffer("gate_unc_w", torch.tensor(0.80))
+        self.register_buffer("fam_mu", torch.tensor(0.0))
+        self.register_buffer("fam_sd", torch.tensor(1.0))
+        self.register_buffer("unc_mu", torch.tensor(0.0))
+        self.register_buffer("unc_sd", torch.tensor(1.0))
+        self.register_buffer("head_mu", torch.zeros(max(n_members, 1)))
+        self.register_buffer("head_sd", torch.ones(max(n_members, 1)))
 
-    def frozen_anchor_scores(self, omar: torch.Tensor, mulan: torch.Tensor) -> torch.Tensor:
-        """calibrated frozen multi-prototype cosine score with multi-aspect section floor."""
+    def frozen_anchor_stats(self, omar: torch.Tensor, mulan: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """return (calibrated frozen multi-prototype anchor score (B,), prototype familiarity max-cosine (B,))."""
         om_s = (omar.float().mean(dim=2) - self.anc_om_mu) / self.anc_om_sd  # (B,S,od)
         om_s = F.normalize(om_s, dim=-1)
         if self.kw.get("use_mulan", True):
@@ -155,8 +168,13 @@ class TasteEnsemble(nn.Module):
         v_trk = F.normalize(v_sec.mean(dim=1), dim=-1)
         sg_trk = v_trk @ self.anc_centroid                                   # (B,)
         sg_sec = v_sec @ self.anc_centroid                                   # (B,S)
+        has_protos = bool(self.anc_protos.abs().sum() > 0)
+        if has_protos:
+            fam = (v_trk @ self.anc_protos.T).max(dim=-1).values             # (B,) nearest-prototype cosine
+        else:
+            fam = sg_trk
         pw = float(self.anc_proto_weight.item())
-        if pw > 0 and self.anc_protos.abs().sum() > 0:
+        if pw > 0 and has_protos:
             tau = float(self.anc_proto_tau.item())
             sp_all = torch.einsum("bsd,kd->bsk", v_sec, self.anc_protos)
             sp_sec = tau * (torch.logsumexp(sp_all / tau, dim=-1) - math.log(self.anc_protos.shape[0]))
@@ -167,13 +185,18 @@ class TasteEnsemble(nn.Module):
             raw = 0.50 * sg_trk + 0.25 * s_sec.mean(dim=1) + 0.10 * s_sec.max(dim=1).values + 0.15 * s_sec.min(dim=1).values
         else:
             raw = sg_trk
-        return (raw - self.anc_mu) / (self.anc_sd + 1e-6)
+        return (raw - self.anc_mu) / (self.anc_sd + 1e-6), fam
+
+    def frozen_anchor_scores(self, omar: torch.Tensor, mulan: torch.Tensor) -> torch.Tensor:
+        """calibrated frozen multi-prototype cosine score with multi-aspect section floor."""
+        return self.frozen_anchor_stats(omar, mulan)[0]
 
     @torch.no_grad()
     def predict(self, omar: torch.Tensor, mulan: torch.Tensor, batch: int = 512) -> dict:
         self.eval()
-        outs = {"section_att": [], "section_scores": [], "emb": [], "members": []}
+        outs = {"section_att": [], "section_scores": [], "emb": [], "members": [], "gate": []}
         anchored = bool(self.use_anchor.item() > 0.5)
+        gated = bool(self.gate_mode.item() > 0.5)
         alpha = float(self.residual_alpha.item())
         for i in range(0, omar.shape[0], batch):
             raw_o = omar[i:i + batch].float()
@@ -181,17 +204,32 @@ class TasteEnsemble(nn.Module):
             o = (raw_o - self.om_mu) / self.om_sd
             m = (raw_m - self.mu_mu) / self.mu_sd
             res = [mem(o, m) for mem in self.members]
-            sc = torch.stack([r["score"] for r in res], 1)       # (B,M)
-            if anchored:
+            sc_raw = torch.stack([r["score"] for r in res], 1)   # (B,M)
+            if gated:
+                z_anc, fam = self.frozen_anchor_stats(raw_o, raw_m)
+                z_head = (sc_raw - self.head_mu) / (self.head_sd + 1e-6)
+                unc = z_head.std(dim=1, unbiased=False)
+                z_fam = (fam - self.fam_mu) / (self.fam_sd + 1e-6)
+                z_unc = (unc - self.unc_mu) / (self.unc_sd + 1e-6)
+                logit = self.gate_bias + self.gate_fam_w * z_fam - self.gate_unc_w * z_unc
+                g = self.gate_min + (self.gate_max - self.gate_min) * torch.sigmoid(logit)
+                sc = (1.0 - g.unsqueeze(1)) * z_anc.unsqueeze(1) + g.unsqueeze(1) * z_head
+                outs["gate"].append(g)
+            elif anchored:
                 anc = self.frozen_anchor_scores(raw_o, raw_m).unsqueeze(1)
-                sc = anc + alpha * sc
+                sc = anc + alpha * sc_raw
+                outs["gate"].append(torch.full((raw_o.shape[0],), alpha))
+            else:
+                sc = sc_raw
+                outs["gate"].append(torch.ones(raw_o.shape[0]))
             outs["members"].append(sc)
             outs["section_att"].append(torch.stack([r["section_att"] for r in res], 0).mean(0))
             outs["section_scores"].append(torch.stack([r["section_scores"] for r in res], 0).mean(0))
             outs["emb"].append(F.normalize(torch.stack([r["emb"] for r in res], 0).mean(0), dim=-1))
         members = torch.cat(outs["members"])
         return {"members": members, "section_att": torch.cat(outs["section_att"]),
-                "section_scores": torch.cat(outs["section_scores"]), "emb": torch.cat(outs["emb"])}
+                "section_scores": torch.cat(outs["section_scores"]), "emb": torch.cat(outs["emb"]),
+                "gate": torch.cat(outs["gate"])}
 
 
 def n_params(m: nn.Module) -> int:

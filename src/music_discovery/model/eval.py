@@ -134,13 +134,20 @@ def _hash_holdout(artist: str, mod: int = 5) -> bool:
 
 
 def run_eval(cfg: Config, out: str = "docs/EVAL.md", variants: list[str] | None = None,
-             epochs: int | None = None) -> dict:
+             epochs: int | None = None, dora_emb_dir: str | Path | None = None) -> dict:
     t0 = time.time()
     torch.set_num_threads(max(1, torch.get_num_threads()))
     variants = variants or cfg.get("eval.variants", ["mil", "p1-full", "p2-clean", "p2-graded",
-                                                     "p2-residual", "p2"])
+                                                     "p2-residual", "p2", "p3-preview-aug", "p3"])
     epochs = epochs or cfg.get("eval.epochs")
     store = load_store(cfg.path("paths.embeddings_dir"))
+    dora_store = None
+    dora_dir_p = Path(cfg.resolve(str(dora_emb_dir))) if dora_emb_dir else (cfg.path("paths.data_dir") / "embeddings_dora_eval")
+    if dora_dir_p.exists() and any(dora_dir_p.glob("*.npz")):
+        cand_store = load_store(dora_dir_p)
+        if len(cand_store) >= len(store) - 5 and all(cand_store.has(k) for k in store.keys):
+            dora_store = cand_store
+            log.info("loaded leak-free DoRA eval store from %s (%d items)", dora_dir_p, len(dora_store))
     uni = build_universe(cfg, store)
     local = [k for k, s in zip(uni.keys, uni.source) if s == 0]
     prev = [k for k, s in zip(uni.keys, uni.source) if s == 1]
@@ -192,6 +199,25 @@ def run_eval(cfg: Config, out: str = "docs/EVAL.md", variants: list[str] | None 
         log.info("chrono %s: all ndcg %.3f auc %.3f | new ndcg %.3f auc %.3f | sticky auc %.3f", v,
                  res["chrono/all"][v]["ndcg@20"], res["chrono/all"][v]["auc"], res["chrono/new"][v]["ndcg@20"],
                  res["chrono/new"][v]["auc"], res["chrono/sticky"][v]["auc"])
+    dora_variants: list[str] = []
+    if dora_store is not None:
+        # leak-free head-to-head on identical splits & labels using dora-eval OMAR-RQ embeddings
+        for p, (keys, gains) in pools.items():
+            res[p]["dora-mean-cosine"] = metrics(mean_cosine_scores(dora_store, lab, keys), gains)
+        res["chrono/sticky"]["dora-mean-cosine"] = _sticky(mean_cosine_scores(dora_store, lab, sticky), sticky_lab)
+        dora_feats = Feats(dora_store, lab.train_keys)
+        for base_v, label_v in (("p2", "dora-p2"), ("p3", "dora-p3")):
+            if base_v in VARIANTS:
+                ens_d = train_ensemble(cfg, dora_feats, lab, VARIANTS[base_v], epochs=epochs)
+                for p, (keys, gains) in pools.items():
+                    sc = ensemble_scores(ens_d, *_ft(dora_store, keys))["mean"]
+                    res[p][label_v] = metrics(sc, gains)
+                res["chrono/sticky"][label_v] = _sticky(ensemble_scores(ens_d, *_ft(dora_store, sticky))["mean"], sticky_lab)
+                dora_variants.append(label_v)
+                log.info("chrono %s: all ndcg %.3f auc %.3f | new ndcg %.3f auc %.3f | sticky auc %.3f", label_v,
+                         res["chrono/all"][label_v]["ndcg@20"], res["chrono/all"][label_v]["auc"],
+                         res["chrono/new"][label_v]["ndcg@20"], res["chrono/new"][label_v]["auc"],
+                         res["chrono/sticky"][label_v]["auc"])
     report["protocols"].update(res)
 
     # ------------------------------------------------ unseen artists
@@ -212,6 +238,17 @@ def run_eval(cfg: Config, out: str = "docs/EVAL.md", variants: list[str] | None 
         ra["artist/sticky"][v] = _sticky(ensemble_scores(ens, *_ft(store, st))["mean"], st_lab)
         log.info("artist %s: ndcg %.3f auc %.3f sticky %.3f", v, ra["artist/local"][v]["ndcg@20"],
                  ra["artist/local"][v]["auc"], ra["artist/sticky"][v]["auc"])
+    if dora_store is not None:
+        ra["artist/local"]["dora-mean-cosine"] = metrics(mean_cosine_scores(dora_store, lab_a, pool), gains)
+        ra["artist/sticky"]["dora-mean-cosine"] = _sticky(mean_cosine_scores(dora_store, lab_a, st), st_lab)
+        dora_feats_a = Feats(dora_store, lab_a.train_keys)
+        for base_v, label_v in (("p2", "dora-p2"), ("p3", "dora-p3")):
+            if base_v in VARIANTS:
+                ens_d = train_ensemble(cfg, dora_feats_a, lab_a, VARIANTS[base_v], epochs=epochs)
+                ra["artist/local"][label_v] = metrics(ensemble_scores(ens_d, *_ft(dora_store, pool))["mean"], gains)
+                ra["artist/sticky"][label_v] = _sticky(ensemble_scores(ens_d, *_ft(dora_store, st))["mean"], st_lab)
+                log.info("artist %s: ndcg %.3f auc %.3f sticky %.3f", label_v, ra["artist/local"][label_v]["ndcg@20"],
+                         ra["artist/local"][label_v]["auc"], ra["artist/sticky"][label_v]["auc"])
     report["protocols"].update(ra)
     report["artist_holdout"] = {"held_artists": len(held), "artists_total": len(played_artists),
                                 "held_local_tracks": len(pool), "held_previews": len(st),
@@ -219,7 +256,8 @@ def run_eval(cfg: Config, out: str = "docs/EVAL.md", variants: list[str] | None 
                                 "ql_played_train": int((lab_a.ql_plays > 0).sum()),
                                 "ql_skip_neg_train": int((lab_a.skip_penalty > 0).sum())}
     report["seconds"] = round(time.time() - t0)
-    report["variants"] = variants
+    report["variants"] = list(variants) + (["dora-mean-cosine"] + dora_variants if dora_store is not None else [])
+    report["dora_eval_dir"] = str(dora_dir_p) if dora_store is not None else None
     Path(cfg.resolve("data/eval_results.json")).write_text(json.dumps(report, indent=2, default=float))
     write_markdown(cfg, report, out)
     return {"cutoff": report["cutoff"], "seconds": report["seconds"],
@@ -252,7 +290,12 @@ def write_markdown(cfg: Config, rep: dict, out: str) -> None:
              "p2-graded": "(5) phase 2 step B: + graded repeat-intensity & skip-ratio",
              "p2-residual": "(6) phase 2 step C: + residual frozen-proto anchor & reg",
              "p2": "(7) phase 2 full: + multi-aspect section floor pooling",
-             "full": "phase 2 full",
+             "p3-preview-aug": "(8) phase 3 step A: frozen + 30s-preview domain-gap aug",
+             "p3": "(9) phase 3 full (frozen): + preview aug + gated residual anchor",
+             "dora-mean-cosine": "(10) DoRA OMAR-RQ mean-cosine (leak-free zero-head)",
+             "dora-p2": "(11) DoRA OMAR-RQ + phase 2 head",
+             "dora-p3": "(12) DoRA OMAR-RQ + phase 3 head (preview aug + gated anchor)",
+             "full": "phase 3 full",
              "full-no-hardneg": "full minus in-album hard negatives",
              "full-no-infonce": "full minus session InfoNCE",
              "full-no-grl": "full minus artist GRL",

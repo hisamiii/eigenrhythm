@@ -52,6 +52,16 @@ class Variant:
     artist_balanced: bool = False
     cross_artist_unplayed: bool = False
     pair_weight_power: float = 1.05
+    # Phase 3: 30s-preview domain-gap augmentation + uncertainty/familiarity-gated residual anchor
+    preview_aug_prob: float = 0.0
+    preview_aug_jitter: float = 0.08
+    gated_anchor: bool = False
+    train_with_anchor: bool = True
+    gate_min: float = 0.30
+    gate_max: float = 0.90
+    gate_bias: float = 0.35
+    gate_fam_w: float = 0.80
+    gate_unc_w: float = 0.80
 
 
 VARIANTS = {
@@ -76,12 +86,58 @@ VARIANTS = {
                   graded_intensity=True, residual_anchor=True, multi_aspect=True, use_skips=True,
                   residual_alpha=0.38, residual_l2=0.06, dropout=0.52, weight_decay=0.28,
                   member_subsample=0.80),
-    # alias `full` -> Phase 2 production default
+    # Phase 3: 30s-preview domain-gap aug + uncertainty/familiarity-gated residual anchor
+    "p3-preview-aug": Variant("p3-preview-aug", hard_negatives=False, infonce=False, grl=False,
+                              graded_intensity=True, residual_anchor=False, multi_aspect=False, use_skips=True,
+                              dropout=0.45, weight_decay=0.20, noise_std=0.07, member_subsample=1.0,
+                              preview_aug_prob=0.25, preview_aug_jitter=0.05),
+    "p3": Variant("p3", hard_negatives=False, infonce=False, grl=False,
+                  graded_intensity=True, residual_anchor=True, multi_aspect=False, use_skips=True,
+                  gated_anchor=True, train_with_anchor=False,
+                  gate_min=0.20, gate_max=0.85, gate_bias=0.10, gate_fam_w=0.90, gate_unc_w=0.90,
+                  dropout=0.45, weight_decay=0.20, noise_std=0.07, member_subsample=1.0,
+                  preview_aug_prob=0.25, preview_aug_jitter=0.05),
+    # alias `full` -> active production default
     "full": Variant("full", hard_negatives=False, infonce=False, grl=False,
-                    graded_intensity=True, residual_anchor=True, multi_aspect=True, use_skips=True,
-                    residual_alpha=0.38, residual_l2=0.06, dropout=0.52, weight_decay=0.28,
-                    member_subsample=0.80),
+                    graded_intensity=True, residual_anchor=True, multi_aspect=False, use_skips=True,
+                    gated_anchor=True, train_with_anchor=False,
+                    gate_min=0.20, gate_max=0.85, gate_bias=0.10, gate_fam_w=0.90, gate_unc_w=0.90,
+                    dropout=0.45, weight_decay=0.20, noise_std=0.07, member_subsample=1.0,
+                    preview_aug_prob=0.25, preview_aug_jitter=0.05),
 }
+
+
+def apply_preview_domain_aug(
+    omar: torch.Tensor,
+    mulan: torch.Tensor,
+    prob: float = 0.30,
+    jitter_std: float = 0.08,
+    generator: torch.Generator | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """30s-preview domain-gap augmentation: with probability `prob` per item, replace all S sections
+    with jittered copies of one randomly chosen section so full-song multi-section training transfers
+    cleanly to 30s preview clips whose 3 windows are near-identical."""
+    if prob <= 0.0 or omar.shape[0] == 0 or omar.shape[1] <= 1:
+        return omar, mulan
+    B, S = omar.shape[0], omar.shape[1]
+    dev = omar.device
+    mask = torch.rand(B, device=dev, generator=generator) < prob
+    if not mask.any():
+        return omar, mulan
+    o_out = omar.clone()
+    m_out = mulan.clone()
+    sel = torch.nonzero(mask, as_tuple=False).squeeze(-1)
+    sec_idx = torch.randint(0, S, (sel.shape[0],), device=dev, generator=generator)
+    o_rep = omar[sel, sec_idx].unsqueeze(1).expand(-1, S, -1, -1).clone()
+    m_rep = mulan[sel, sec_idx].unsqueeze(1).expand(-1, S, -1).clone()
+    if jitter_std > 0.0:
+        o_noise = torch.empty_like(o_rep).normal_(0.0, jitter_std, generator=generator)
+        m_noise = torch.empty_like(m_rep).normal_(0.0, jitter_std, generator=generator)
+        o_rep = o_rep + o_noise
+        m_rep = m_rep + m_noise
+    o_out[sel] = o_rep
+    m_out[sel] = m_rep
+    return o_out, m_out
 
 
 class Feats:
@@ -182,6 +238,9 @@ def fit_frozen_anchor(feats: Feats, lab: SplitLabels, use_mulan: bool = True,
     anc_mu = raw.mean()
     anc_sd = raw.std() + 1e-6
     z_train = (raw - anc_mu) / anc_sd
+    fam_train = (v_trk_t @ prot_t.T).max(dim=-1).values
+    fam_mu = fam_train.mean()
+    fam_sd = fam_train.std() + 1e-6
     return {
         "anc_om_mu": anc_om_mu,
         "anc_om_sd": anc_om_sd,
@@ -191,6 +250,8 @@ def fit_frozen_anchor(feats: Feats, lab: SplitLabels, use_mulan: bool = True,
         "anc_sd": anc_sd,
         "anc_proto_weight": torch.tensor(float(proto_weight)),
         "anc_proto_tau": torch.tensor(float(proto_tau)),
+        "fam_mu": fam_mu,
+        "fam_sd": fam_sd,
         "z_train": z_train,
     }
 
@@ -226,7 +287,8 @@ def train_member(cfg: Config, feats: Feats, lab: SplitLabels, variant: Variant, 
                         omar_dim=feats.omar.shape[3], mulan_dim=feats.mulan.shape[2],
                         multi_aspect=variant.multi_aspect).to(dev)
     om, mu = feats.omar.to(dev), feats.mulan.to(dev)
-    anc_t = z_anchor.to(dev) if (variant.residual_anchor and z_anchor is not None) else None
+    use_train_anc = variant.residual_anchor and variant.train_with_anchor and z_anchor is not None
+    anc_t = z_anchor.to(dev) if use_train_anc else None
 
     Y, pos_all, neg_all = _target_signal(lab, variant)
     if len(pos_all) < 5:
@@ -336,6 +398,8 @@ def train_member(cfg: Config, feats: Feats, lab: SplitLabels, variant: Variant, 
         hi, lo = hi[keep], lo[keep]
         idx = np.concatenate([hi, lo])
         o, m = om[idx], mu[idx]
+        if variant.preview_aug_prob > 0.0:
+            o, m = apply_preview_domain_aug(o, m, prob=variant.preview_aug_prob, jitter_std=variant.preview_aug_jitter)
         if variant.noise_std > 0:
             o = o + variant.noise_std * torch.randn_like(o)
             m = m + variant.noise_std * torch.randn_like(m)
@@ -452,6 +516,8 @@ def train_ensemble(cfg: Config, feats: Feats, lab: SplitLabels, variant: Variant
     log.info("trained %s ensemble (%d members) in %.0fs", variant.name, n, time.time() - t)
     ens = TasteEnsemble(n_members=0, anchor_protos=variant.anchor_protos, **kw)
     ens.members = torch.nn.ModuleList(members)
+    ens.register_buffer("head_mu", torch.zeros(n))
+    ens.register_buffer("head_sd", torch.ones(n))
     ens.om_mu.copy_(om_mu)
     ens.om_sd.copy_(om_sd)
     ens.mu_mu.copy_(mu_mu)
@@ -467,6 +533,29 @@ def train_ensemble(cfg: Config, feats: Feats, lab: SplitLabels, variant: Variant
         ens.anc_sd.copy_(anchor["anc_sd"])
         ens.anc_proto_weight.copy_(anchor["anc_proto_weight"])
         ens.anc_proto_tau.copy_(anchor["anc_proto_tau"])
+        ens.fam_mu.copy_(anchor["fam_mu"])
+        ens.fam_sd.copy_(anchor["fam_sd"])
+        if variant.gated_anchor:
+            # calibrate raw head members + training uncertainty strictly on training population
+            with torch.no_grad():
+                ens.use_anchor.fill_(0.0)
+                ens.gate_mode.fill_(0.0)
+                raw_head = ens.predict(feats.omar, feats.mulan)["members"]
+            h_mu = raw_head.mean(0)
+            h_sd = raw_head.std(0) + 1e-6
+            z_head = (raw_head - h_mu) / h_sd
+            unc = z_head.std(dim=1, unbiased=False)
+            ens.head_mu.copy_(h_mu)
+            ens.head_sd.copy_(h_sd)
+            ens.unc_mu.fill_(float(unc.mean().item()))
+            ens.unc_sd.fill_(float(unc.std().item()) + 1e-6)
+            ens.gate_min.fill_(float(variant.gate_min))
+            ens.gate_max.fill_(float(variant.gate_max))
+            ens.gate_bias.fill_(float(variant.gate_bias))
+            ens.gate_fam_w.fill_(float(variant.gate_fam_w))
+            ens.gate_unc_w.fill_(float(variant.gate_unc_w))
+            ens.use_anchor.fill_(1.0)
+            ens.gate_mode.fill_(1.0)
     # calibration: z-normalise every member on the training population so members are comparable
     with torch.no_grad():
         raw = ens.predict(feats.omar, feats.mulan)["members"]

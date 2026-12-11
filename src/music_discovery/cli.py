@@ -72,6 +72,25 @@ def cmd_colab_embed(cfg, args):
     _print(run_colab_embed(cfg, smoke_only=args.smoke_only, batch=args.batch, amp=args.amp, session=args.session))
 
 
+def cmd_finetune_dora(cfg, args):
+    from music_discovery.audio.colab_dora import run_colab_dora
+    modes = ("eval", "prod") if args.mode == "both" else (args.mode,)
+    _print(run_colab_dora(
+        cfg,
+        session=args.session,
+        gpu=args.gpu,
+        modes=modes,
+        top_layers=args.top_layers,
+        rank=args.rank,
+        alpha=args.alpha,
+        dropout=args.dropout,
+        epochs=args.epochs,
+        lr=args.lr,
+        lam_cos=args.lam_cos,
+        lam_rel=args.lam_rel,
+    ))
+
+
 def cmd_daily(cfg, args):
     """daily upkeep, 100% local: rescan, re-match, chunk + embed new items, retrain, rescore."""
     from music_discovery.audio.chunks import pack_candidates, pack_library
@@ -99,7 +118,7 @@ def cmd_train(cfg, args):
 
 def cmd_eval(cfg, args):
     from music_discovery.model.eval import run_eval
-    _print(run_eval(cfg, out=args.out))
+    _print(run_eval(cfg, out=args.out, dora_emb_dir=args.dora_dir))
 
 
 def cmd_recommend(cfg, args):
@@ -164,6 +183,19 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--amp", choices=["fp16", "bf16", "fp32"], help="gpu autocast precision (overrides colab.amp)")
     p.add_argument("--session", help="explicit colab session name (overrides colab.session)")
     p.set_defaults(fn=cmd_colab_embed)
+    p = sub.add_parser("finetune-dora", help="anchor-preserved cross-artist DoRA fine-tuning of OMAR-RQ on a named colab gpu session")
+    p.add_argument("--session", help="explicit colab session name (default: dora.session = mdisc-dora)")
+    p.add_argument("--gpu", help="preferred colab gpu (default: dora.gpu = L4)")
+    p.add_argument("--mode", choices=["both", "eval", "prod"], default="both")
+    p.add_argument("--top-layers", type=int)
+    p.add_argument("--rank", type=int)
+    p.add_argument("--alpha", type=float)
+    p.add_argument("--dropout", type=float)
+    p.add_argument("--epochs", type=int)
+    p.add_argument("--lr", type=float)
+    p.add_argument("--lam-cos", type=float)
+    p.add_argument("--lam-rel", type=float)
+    p.set_defaults(fn=cmd_finetune_dora)
     p = sub.add_parser("daily", help="local daily upkeep: scan, match, chunk, embed new, retrain, rescore")
     p.add_argument("--harvest", action="store_true", help="also harvest fresh candidate previews")
     p.set_defaults(fn=cmd_daily)
@@ -171,6 +203,7 @@ def main(argv: list[str] | None = None) -> int:
     p.set_defaults(fn=cmd_train)
     p = sub.add_parser("eval", help="chronological + unseen-artist ablation")
     p.add_argument("--out", default="docs/EVAL.md")
+    p.add_argument("--dora-dir", help="optional leak-free DoRA embedding store directory for head-to-head eval")
     p.set_defaults(fn=cmd_eval)
     p = sub.add_parser("recommend", help="score candidates and write demo recommendations")
     p.add_argument("--out", default="data/demo_recommendations.json")

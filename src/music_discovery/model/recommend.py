@@ -67,7 +67,9 @@ def candidate_rows(con, bucket: str) -> list[dict]:
 
 def rank_bucket(con, bucket: str, n: int, explore: bool = True, seed: int | None = None,
                 heard=None) -> list[dict]:
-    rows = [r for r in candidate_rows(con, bucket) if r["status"] != "deleted"]
+    from music_discovery.harvest.graph import is_generic_tag_seed
+    rows = [r for r in candidate_rows(con, bucket)
+            if r["status"] != "deleted" and not (bucket == "outside" and is_generic_tag_seed(r.get("query")))]
     if heard is not None:
         rows = [r for r in rows if not heard.heard(r["artist"] or "", r["title"] or "")]
     if not rows:
@@ -114,8 +116,11 @@ def write_demo_recommendations(cfg: Config, out: str = "data/demo_recommendation
             "seed": p["query"], "score_z": round(p["mean"], 3), "uncertainty": round(p["std"], 3),
             "best_section": SECTIONS[p["best_section"]], "tags": tags.get(f"candidate:{p['id']}", []),
         } for i, p in enumerate(picks)]
+        from music_discovery.harvest.graph import is_generic_tag_seed
         unheard_pool = [r for r in candidate_rows(con, bucket)
-                        if r["status"] != "deleted" and not heard.heard(r["artist"] or "", r["title"] or "")]
+                        if r["status"] != "deleted"
+                        and not (bucket == "outside" and is_generic_tag_seed(r.get("query")))
+                        and not heard.heard(r["artist"] or "", r["title"] or "")]
         result[f"{name}_pool"] = len(unheard_pool)
     con.close()
     p = cfg.resolve(out)

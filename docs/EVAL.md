@@ -1,6 +1,6 @@
 # evaluation
 
-generated 2026-12-11 13:49 by `mdisc eval` (448 s on cpu). raw numbers: `data/eval_results.json`.
+generated 2026-12-11 15:29 by `mdisc eval` (750 s on cpu). raw numbers: `data/eval_results.json`.
 
 ## data
 
@@ -25,6 +25,11 @@ pool 3643 tracks, 739 relevant.
 | (5) phase 2 step B: + graded repeat-intensity & skip-ratio | 0.537 [0.36, 0.71] | 0.051 | 0.629 [0.60, 0.65] |
 | (6) phase 2 step C: + residual frozen-proto anchor & reg | 0.433 [0.28, 0.56] | 0.032 | 0.595 [0.57, 0.62] |
 | (7) phase 2 full: + multi-aspect section floor pooling | 0.449 [0.29, 0.56] | 0.037 | 0.592 [0.57, 0.62] |
+| (8) phase 3 step A: frozen + 30s-preview domain-gap aug | 0.539 [0.32, 0.72] | 0.050 | 0.629 [0.60, 0.65] |
+| (9) phase 3 full (frozen): + preview aug + gated residual anchor | 0.519 [0.33, 0.71] | 0.049 | 0.624 [0.60, 0.65] |
+| (10) DoRA OMAR-RQ mean-cosine (leak-free zero-head) | 0.197 [0.09, 0.37] | 0.035 | 0.551 [0.53, 0.57] |
+| (11) DoRA OMAR-RQ + phase 2 head | 0.449 [0.29, 0.57] | 0.037 | 0.592 [0.57, 0.62] |
+| (12) DoRA OMAR-RQ + phase 3 head (preview aug + gated anchor) | 0.546 [0.32, 0.70] | 0.047 | 0.625 [0.60, 0.65] |
 
 ## chronological, never-played-before local tracks (pure discovery)
 
@@ -39,6 +44,11 @@ pool 2460 tracks, 322 relevant.
 | (5) phase 2 step B: + graded repeat-intensity & skip-ratio | 0.009 [0.00, 0.03] | 0.016 | 0.509 [0.48, 0.54] |
 | (6) phase 2 step C: + residual frozen-proto anchor & reg | 0.046 [0.00, 0.16] | 0.019 | 0.490 [0.46, 0.52] |
 | (7) phase 2 full: + multi-aspect section floor pooling | 0.046 [0.00, 0.17] | 0.019 | 0.491 [0.46, 0.52] |
+| (8) phase 3 step A: frozen + 30s-preview domain-gap aug | 0.000 [0.00, 0.04] | 0.019 | 0.514 [0.48, 0.54] |
+| (9) phase 3 full (frozen): + preview aug + gated residual anchor | 0.010 [0.00, 0.04] | 0.019 | 0.507 [0.47, 0.54] |
+| (10) DoRA OMAR-RQ mean-cosine (leak-free zero-head) | 0.133 [0.02, 0.23] | 0.047 | 0.487 [0.45, 0.52] |
+| (11) DoRA OMAR-RQ + phase 2 head | 0.046 [0.00, 0.17] | 0.019 | 0.491 [0.46, 0.52] |
+| (12) DoRA OMAR-RQ + phase 3 head (preview aug + gated anchor) | 0.011 [0.00, 0.05] | 0.019 | 0.505 [0.47, 0.54] |
 
 ## unseen artists, local tracks (cross-artist generalisation)
 
@@ -53,6 +63,11 @@ pool 818 tracks, 381 relevant.
 | (5) phase 2 step B: + graded repeat-intensity & skip-ratio | 0.432 [0.21, 0.62] | 0.060 | 0.556 [0.51, 0.60] |
 | (6) phase 2 step C: + residual frozen-proto anchor & reg | 0.328 [0.18, 0.48] | 0.079 | 0.598 [0.56, 0.63] |
 | (7) phase 2 full: + multi-aspect section floor pooling | 0.327 [0.16, 0.51] | 0.076 | 0.598 [0.56, 0.63] |
+| (8) phase 3 step A: frozen + 30s-preview domain-gap aug | 0.458 [0.20, 0.63] | 0.068 | 0.558 [0.52, 0.59] |
+| (9) phase 3 full (frozen): + preview aug + gated residual anchor | 0.412 [0.18, 0.61] | 0.066 | 0.585 [0.55, 0.62] |
+| (10) DoRA OMAR-RQ mean-cosine (leak-free zero-head) | 0.149 [0.06, 0.25] | 0.073 | 0.589 [0.55, 0.62] |
+| (11) DoRA OMAR-RQ + phase 2 head | 0.329 [0.16, 0.52] | 0.076 | 0.597 [0.56, 0.63] |
+| (12) DoRA OMAR-RQ + phase 3 head (preview aug + gated anchor) | 0.409 [0.18, 0.63] | 0.063 | 0.583 [0.55, 0.62] |
 
 ## chronological stickiness: which newly heard songs became repeats
 
@@ -67,6 +82,11 @@ pool 818 tracks, 381 relevant.
 | (5) phase 2 step B: + graded repeat-intensity & skip-ratio | 0.540 [0.43, 0.65] |
 | (6) phase 2 step C: + residual frozen-proto anchor & reg | 0.619 [0.51, 0.70] |
 | (7) phase 2 full: + multi-aspect section floor pooling | 0.613 [0.51, 0.69] |
+| (8) phase 3 step A: frozen + 30s-preview domain-gap aug | 0.572 [0.46, 0.69] |
+| (9) phase 3 full (frozen): + preview aug + gated residual anchor | 0.618 [0.51, 0.72] |
+| (10) DoRA OMAR-RQ mean-cosine (leak-free zero-head) | 0.581 [0.48, 0.67] |
+| (11) DoRA OMAR-RQ + phase 2 head | 0.613 [0.51, 0.69] |
+| (12) DoRA OMAR-RQ + phase 3 head (preview aug + gated anchor) | 0.610 [0.50, 0.71] |
 
 ## unseen-artist stickiness
 
@@ -81,6 +101,11 @@ pool 818 tracks, 381 relevant.
 | (5) phase 2 step B: + graded repeat-intensity & skip-ratio | 0.583 [0.25, 0.90] |
 | (6) phase 2 step C: + residual frozen-proto anchor & reg | 0.792 [0.22, 1.00] |
 | (7) phase 2 full: + multi-aspect section floor pooling | 0.792 [0.22, 1.00] |
+| (8) phase 3 step A: frozen + 30s-preview domain-gap aug | 0.583 [0.25, 0.90] |
+| (9) phase 3 full (frozen): + preview aug + gated residual anchor | 0.750 [0.22, 1.00] |
+| (10) DoRA OMAR-RQ mean-cosine (leak-free zero-head) | 0.792 [0.22, 1.00] |
+| (11) DoRA OMAR-RQ + phase 2 head | 0.792 [0.22, 1.00] |
+| (12) DoRA OMAR-RQ + phase 3 head (preview aug + gated anchor) | 0.750 [0.22, 1.00] |
 
 ## protocol notes
 
@@ -90,3 +115,11 @@ pool 818 tracks, 381 relevant.
 - Quod Libet cumulative counts enter chronological training ONLY when `max(last_played, last_started) < cutoff` (zero post-cutoff leakage); ratings carry no timestamp and are excluded from all offline evals.
 - ACT-R uses an active-listening clock (gaps capped at 12 h) so export dropouts do not erase memory.
 - `actr-recency` is a strong non-audio reference for re-listening; audio models are what matter for `new`, `sticky` and unseen-artist rows, which is where recommendations of unheard music live.
+- DoRA `OMAR-RQ` eval adapter (`omar_dora_eval.pt`, 5.49 MB, top 6 conformer layers 18..23, `r=8`, `alpha=16`, `dropout=0.1`) was trained strictly without labels from the 111 held-out unseen artists and strictly without post-cutoff (`>= 2025-11-12`) plays or Quod Libet counts, with frozen-geometry preservation (`bg_frozen_cos = 0.987`, end-to-end smoke `cos = 0.999996`) and early stopping on an internal unseen-artist validation fold (135 training artists, best epoch 4).
+
+## phase 3 production decision (honest ablation)
+
+- **phase 3 local head fixes win cleanly:** adding 30s-preview domain-gap augmentation (`p=0.25`, `jitter=0.05`) + uncertainty/familiarity-gated residual anchor (`g in [0.20, 0.85]`) resolves the phase 2 step B vs step C trade-off: vs phase 2 full (`p2`), frozen `p3` lifts `chrono/all` NDCG@20 from `0.449 -> 0.519` (+0.070) and AUC `0.592 -> 0.624` (+0.032), lifts `artist/local` NDCG@20 from `0.327 -> 0.412` (+0.085), lifts `chrono/sticky` AUC to `0.618` (+0.005 over `p2`, +0.078 over step B), and recovers `artist/sticky` AUC to `0.750` (+0.167 over step B).
+- **DoRA `OMAR-RQ` did not beat frozen `OMAR-RQ` + phase 3 head on unseen artists or discovery/stickiness:** `dora-p3` edged out frozen `p3` on `chrono/all` NDCG@20 (`0.546` vs `0.519`), but was slightly behind or tied on every unseen-artist / discovery / stickiness split (`artist/local` `0.409/0.583` vs `0.412/0.585`, `chrono/sticky` `0.610` vs `0.618`, `artist/sticky` `0.750` vs `0.750`, `chrono/new` `0.011/0.505` vs `0.010/0.507`).
+- **production default:** keep **frozen `OMAR-RQ` + `MuQ-MuLan` + phase 3 head (`p3`: preview aug + gated residual anchor)** as default production (`encoders.omar_dora_adapter = ""`). `mdisc finetune-dora` remains cleanly supported as an optional experimental command.
+

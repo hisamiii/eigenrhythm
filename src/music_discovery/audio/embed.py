@@ -41,8 +41,14 @@ def embed_local(cfg: Config, what: str = "all") -> dict:
     if dev == "cpu":
         torch.set_num_threads(max(1, torch.get_num_threads()))
     out = cfg.path("paths.embeddings_dir") / f"local_{time.strftime('%Y%m%d_%H%M%S')}.npz"
+    dora_cfg = cfg.get("encoders.omar_dora_adapter", "")
+    dora_path = cfg.resolve(dora_cfg) if dora_cfg else None
+    if dora_path is not None and not Path(dora_path).exists():
+        log.warning("configured encoders.omar_dora_adapter not found at %s; using frozen OMAR-RQ", dora_path)
+        dora_path = None
     res = embed_manifest(man, str(cfg.path("paths.chunks_dir")), str(out), omar_id=cfg.get("encoders.omar_model"),
                          groups=cfg.get("encoders.omar_layer_groups"), mulan_id=cfg.get("encoders.mulan_model"),
-                         device=dev, batch=12)
+                         device=dev, batch=12, dora_path=dora_path)
     res["pending"] = len(man)
+    res["dora_adapter"] = str(dora_path) if dora_path else None
     return res

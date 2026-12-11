@@ -63,11 +63,20 @@ def load_chunk(path: str, n: int = SR * CHUNK_S) -> np.ndarray:
 
 
 class OmarEncoder:
-    def __init__(self, model_id: str = OMAR_DEFAULT, groups=None, device: str = "cpu", amp: str = "fp32"):
+    def __init__(self, model_id: str = OMAR_DEFAULT, groups=None, device: str = "cpu", amp: str = "fp32",
+                 dora_path: str | Path | None = None):
         from omar_rq import get_model
         self.device = device
         self.amp = amp if device.startswith("cuda") else "fp32"
         self.model = get_model(model_id=model_id, device=device).eval()
+        self.dora_info = None
+        if dora_path:
+            try:
+                from music_discovery.model.dora import load_dora_adapter
+            except ImportError:
+                from dora import load_dora_adapter  # standalone colab fallback
+            self.dora_info = load_dora_adapter(self.model, dora_path, merge=True)
+            self.model.to(device).eval()
         self.groups = [tuple(g) for g in (groups or GROUPS_DEFAULT)]
         self.layers = sorted({l for a, b in self.groups for l in range(a, b + 1)})
 
@@ -175,7 +184,8 @@ def verify_amp(omar: OmarEncoder, mulan: MulanEncoder, wav: torch.Tensor, want_a
 def embed_manifest(manifest: list[dict], chunks_root: str, out_path: str, *, omar_id: str = OMAR_DEFAULT,
                    groups=None, mulan_id: str = MULAN_DEFAULT, device: str | None = None, batch: int = 32,
                    log_every: int = 10, encoders: tuple | None = None, amp: str = "fp32",
-                   ckpt_dir: str | None = None, ckpt_every: int = 0, part: str = "part") -> dict:
+                   ckpt_dir: str | None = None, ckpt_every: int = 0, part: str = "part",
+                   dora_path: str | Path | None = None) -> dict:
     """manifest: [{"key": "track:12", "chunks": ["t000012_0.opus", ...3]}]. writes an npz with
     keys (N,), omar (N, 3, G, 1024) fp16, mulan (N, 3, 512) fp16."""
     device = device or ("cuda" if torch.cuda.is_available() else "cpu")
@@ -186,11 +196,12 @@ def embed_manifest(manifest: list[dict], chunks_root: str, out_path: str, *, oma
         torch.backends.cudnn.benchmark = True
     t0 = time.time()
     if encoders is None:
-        omar = OmarEncoder(omar_id, groups, device, amp=amp)
+        omar = OmarEncoder(omar_id, groups, device, amp=amp, dora_path=dora_path)
         mulan = MulanEncoder(mulan_id, device, amp=amp)
     else:
         omar, mulan = encoders
-    print(f"[encoders] ready on {device} (omar={omar.amp}, mulan={mulan.amp}) in {time.time() - t0:.1f}s", flush=True)
+    print(f"[encoders] ready on {device} (omar={omar.amp}, mulan={mulan.amp}, dora={bool(omar.dora_info)}) "
+          f"in {time.time() - t0:.1f}s", flush=True)
     items = [m for m in manifest if len(m["chunks"]) == 3]
     keys, om, mu = [], [], []
     s_keys, s_om, s_mu = [], [], []
@@ -200,6 +211,7 @@ def embed_manifest(manifest: list[dict], chunks_root: str, out_path: str, *, oma
     om_state = {"max_b": per_batch * 3}
     mu_state = {"max_b": per_batch * 3}
     meta = json.dumps({"omar": omar_id, "groups": groups or GROUPS_DEFAULT, "mulan": mulan_id,
+                       "dora": str(dora_path) if dora_path else None,
                        "device": device, "omar_amp": omar.amp, "mulan_amp": mulan.amp, "time": time.time()})
 
     def load_item(m):
@@ -295,6 +307,7 @@ if __name__ == "__main__":  # bulk entry point used on the colab vm
     ap.add_argument("--smoke-only", action="store_true")
     ap.add_argument("--ckpt-every", type=int, default=500)
     ap.add_argument("--texts", help="optional json list of texts to embed with the MuLan text tower")
+    ap.add_argument("--dora", help="optional standalone OMAR-RQ DoRA adapter (.pt) to merge before embedding")
     a = ap.parse_args()
     groups = json.loads(a.groups)
     dev = "cuda" if torch.cuda.is_available() else "cpu"
@@ -303,7 +316,7 @@ if __name__ == "__main__":  # bulk entry point used on the colab vm
         torch.backends.cudnn.allow_tf32 = True
         torch.backends.cudnn.benchmark = True
     t_init = time.time()
-    om = OmarEncoder(a.omar, groups, dev, amp=a.amp)
+    om = OmarEncoder(a.omar, groups, dev, amp=a.amp, dora_path=a.dora)
     mu = MulanEncoder(a.mulan, dev, amp=a.amp)
     print(f"[encoders] models loaded on {dev} in {time.time() - t_init:.1f}s", flush=True)
     if a.smoke:
