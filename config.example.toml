@@ -1,0 +1,93 @@
+# music-discovery configuration.
+# copy to config.toml and edit. relative paths resolve against the directory holding this file.
+# `~` is expanded. no secrets go in here: point *_file keys at files that hold them.
+
+[paths]
+music_dir = "~/Music"
+data_dir = "data"
+db = "data/library.db"
+takeout_watch_history = "data/takeout/extracted/Takeout/YouTube and YouTube Music/history/watch-history.html"
+chunks_dir = "data/chunks"
+previews_dir = "data/previews"
+embeddings_dir = "data/embeddings"
+models_dir = "data/models"
+staging_dir = "data/staging"
+
+[library]
+extensions = [".flac", ".opus", ".mp3", ".ogg", ".m4a", ".wav", ".aiff", ".wv", ".ape"]
+# folders (relative to music_dir) skipped by the scanner, e.g. partial downloads
+exclude_dirs = []
+hash_workers = 8
+
+[lastfm]
+user = ""
+# file containing only the API key (never put the key itself here)
+api_key_file = ""
+base_url = "https://ws.audioscrobbler.com/2.0/"
+
+[listening]
+session_gap_minutes = 30
+# ACT-R base-level learning decay d in sum_k (t - t_k)^-d, time measured in hours
+actr_decay = 0.5
+# plays shorter than this (when known) are ignored; takeout has no durations
+min_play_seconds = 30
+# a track with <= this many plays on an album/folder with a heavily played sibling is a hard negative
+hard_negative_max_plays = 1
+hard_negative_sibling_min_plays = 5
+fuzzy_threshold = 88
+
+[audio]
+sample_rate = 24000
+chunk_seconds = 15
+opus_bitrate = "32k"
+workers = 16
+nice = 10
+
+[encoders]
+omar_model = "mtg-upf/omar-rq-multifeature-25hz-fsq"
+# 24-layer conformer split into early / mid / late groups (0-based, inclusive ranges)
+omar_layer_groups = [[0, 7], [8, 15], [16, 23]]
+mulan_model = "OpenMuQ/MuQ-MuLan-large"
+
+[colab]
+bin = "colab"
+gpu = "G4"
+# tried in order when the preferred accelerator has no capacity
+gpu_fallbacks = ["H100", "A100", "L4"]
+session = "mdisc-embed"
+shard_mb = 48
+
+[model]
+device = "cpu"
+dim = 256
+prototypes = 12
+ensemble = 5
+epochs = 40
+batch_size = 256
+lr = 2e-3
+seed = 7
+
+[harvest]
+deezer_base = "https://api.deezer.com"
+itunes_base = "https://itunes.apple.com"
+deep_cut_artists = 60
+deep_cuts_per_artist = 4
+outside_genres = ["neurofunk", "melodic frenchcore", "acid trance", "complextro", "uk hardcore", "breakcore", "idm"]
+outside_per_genre = 22
+user_agent = "music-discovery/0.1 (+https://github.com/)"
+
+[slskd]
+url = "http://localhost:5030"
+api_key_file = ""
+
+[quality]
+# a lossless file whose spectrum dies below this is flagged as a likely transcode
+lossless_min_cutoff_hz = 19000
+
+[server]
+host = "127.0.0.1"
+port = 8765
+# set both to serve https directly (e.g. a tailscale cert); leave empty behind a reverse proxy
+tls_cert = ""
+tls_key = ""
+crate_size = 30

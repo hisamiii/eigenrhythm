@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
+.ruff_cache/
+# personal config and all personal data stay local
+config.toml
+data/
+!data/.gitkeep
+*.log
