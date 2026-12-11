@@ -10,8 +10,8 @@ import numpy as np
 import pytest
 import soundfile as sf
 
-from music_discovery.config import config_from_dict
-from music_discovery.db import connect
+from eigenrhythm.config import config_from_dict
+from eigenrhythm.db import connect
 
 SR = 24000
 
@@ -105,10 +105,10 @@ def world(tmp_path_factory):
     texts = ["j-core", "neurofunk", "ambient piano"]
     np.savez(emb / "texts.npz", texts=np.array(texts), emb=rng.standard_normal((3, 16)).astype(np.float32))
     con.close()
-    from music_discovery.ingest.matching import derive_stats
+    from eigenrhythm.ingest.matching import derive_stats
     con = connect(cfg.path("paths.db"))
     derive_stats(cfg, con)
     con.close()
-    from music_discovery.model.train import train_production
+    from eigenrhythm.model.train import train_production
     meta = train_production(cfg)
     return {"cfg": cfg, "root": root, "meta": meta, "keys": keys}

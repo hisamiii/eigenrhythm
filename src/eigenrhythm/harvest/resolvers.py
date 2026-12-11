@@ -1,0 +1,397 @@
+"""Multi-source pluggable audio resolver cascade.
+
+Resolves tracks from an ordered list of sources (`harvest.audio_resolvers`, default:
+`["deezer", "itunes", "ytdlp", "slskd"]`):
+- `deezer`: public 30s preview API (fast, no auth)
+- `itunes`: Apple iTunes Search 30s preview fallback
+- `ytdlp`: Bandcamp, SoundCloud, YouTube Music / YouTube search or direct URL via `yt-dlp`.
+  Extracts full 3 structural 15s chunks (`early`, `peak`, `late`) directly into `data/chunks/`
+  and discards the temporary full audio file so disk usage stays tiny.
+- `slskd`: optional Soulseek audition resolver. Pulls into temp staging, slices 3x15s structural
+  chunks, optionally scores + FFT-checks the file, keeps lossless winners in `staging_dir` and
+  deletes misses / fake transcodes.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import shutil
+import subprocess
+import tempfile
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Callable
+
+from rapidfuzz import fuzz
+
+from eigenrhythm.audio.chunks import pack_item
+from eigenrhythm.config import Config
+from eigenrhythm.harvest.previews import Http, _deezer_track, _itunes_track
+from eigenrhythm.textnorm import norm_artist, norm_title
+
+log = logging.getLogger(__name__)
+
+DEFAULT_RESOLVERS = ["deezer", "itunes", "ytdlp", "slskd"]
+
+
+@dataclass
+class ResolvedAudio:
+    source: str
+    source_id: str
+    artist: str
+    title: str
+    album: str | None = None
+    duration: float | None = None
+    link: str | None = None
+    preview_url: str | None = None
+    preview_path: str | None = None
+    chunks: list[dict] | None = None
+    staged_path: str | None = None
+    rank: int = 0
+
+    def to_candidate_dict(self, bucket: str, query: str) -> dict:
+        return {
+            "source": self.source,
+            "source_id": self.source_id,
+            "bucket": bucket,
+            "query": query,
+            "artist": self.artist,
+            "title": self.title,
+            "album": self.album,
+            "duration": self.duration,
+            "link": self.link,
+            "preview_url": self.preview_url,
+            "preview_path": self.preview_path,
+            "chunks": self.chunks,
+            "rank": self.rank,
+        }
+
+
+def configured_resolvers(cfg: Config) -> list[str]:
+    raw = cfg.get("harvest.audio_resolvers")
+    if not raw:
+        return list(DEFAULT_RESOLVERS)
+    return [str(r).strip().lower() for r in raw if str(r).strip()]
+
+
+def resolve_deezer(artist: str, title: str, http: Http, cfg: Config) -> ResolvedAudio | None:
+    base = cfg.get("harvest.deezer_base", "https://api.deezer.com")
+    na, nt = norm_artist(artist), norm_title(title)
+    res = http.json(f"{base}/search/track", q=f'artist:"{artist}" track:"{title}"', limit=5).get("data", [])
+    if not res:
+        res = http.json(f"{base}/search/track", q=f"{artist} {title}", limit=5).get("data", [])
+    for t in res:
+        t_art = (t.get("artist") or {}).get("name", "")
+        t_tit = t.get("title", "")
+        if fuzz.ratio(norm_artist(t_art), na) >= 80 and fuzz.ratio(norm_title(t_tit), nt) >= 78:
+            c = _deezer_track(t, "resolved", f"{artist} - {title}")
+            if c:
+                return ResolvedAudio(
+                    source="deezer", source_id=c["source_id"], artist=c["artist"], title=c["title"],
+                    album=c["album"], duration=c["duration"], link=c["link"],
+                    preview_url=c["preview_url"], rank=c["rank"],
+                )
+    return None
+
+
+def resolve_itunes(artist: str, title: str, http: Http, cfg: Config) -> ResolvedAudio | None:
+    base = cfg.get("harvest.itunes_base", "https://itunes.apple.com")
+    na, nt = norm_artist(artist), norm_title(title)
+    res = http.json(f"{base}/search", term=f"{artist} {title}", entity="song", limit=8)
+    for t in res.get("results", []):
+        if fuzz.ratio(norm_artist(t.get("artistName")), na) >= 80 and fuzz.ratio(norm_title(t.get("trackName")), nt) >= 78:
+            c = _itunes_track(t, "resolved", f"{artist} - {title}")
+            if c:
+                return ResolvedAudio(
+                    source="itunes", source_id=c["source_id"], artist=c["artist"], title=c["title"],
+                    album=c["album"], duration=c["duration"], link=c["link"],
+                    preview_url=c["preview_url"], rank=0,
+                )
+    return None
+
+
+def _ytdlp_bin(cfg: Config) -> str | None:
+    configured = cfg.get("harvest.ytdlp_bin", "yt-dlp")
+    return shutil.which(configured)
+
+
+def _ytdlp_queries(artist: str, title: str, url: str | None = None) -> list[str]:
+    if url:
+        return [url]
+    q = f"{artist} {title}".strip()
+    return [f"ytsearch1:{q} audio", f"scsearch1:{q}"]
+
+
+def resolve_ytdlp(
+    artist: str,
+    title: str,
+    cfg: Config,
+    out_prefix: str | Path,
+    url: str | None = None,
+    timeout_s: int = 90,
+    runner=subprocess.run,
+) -> ResolvedAudio | None:
+    """Resolve full audio via `yt-dlp` (Bandcamp / SoundCloud / YouTube / YouTube Music).
+
+    Downloads into a temporary directory, extracts 3 structural 15s opus chunks (`early`, `peak`, `late`)
+    directly to `out_prefix_{0,1,2}.opus`, and immediately discards the full temp file.
+    """
+    ytdlp = _ytdlp_bin(cfg)
+    if not ytdlp:
+        log.debug("yt-dlp binary not found on PATH; skipping ytdlp resolver")
+        return None
+
+    sr = int(cfg.get("audio.sample_rate", 24000))
+    chunk_s = float(cfg.get("audio.chunk_seconds", 15))
+    bitrate = str(cfg.get("audio.opus_bitrate", "32k"))
+    nice = int(cfg.get("audio.nice", 10))
+    out_prefix_p = Path(out_prefix)
+    out_prefix_p.parent.mkdir(parents=True, exist_ok=True)
+
+    for target in _ytdlp_queries(artist, title, url=url):
+        with tempfile.TemporaryDirectory(prefix="eigenrhythm_ytdlp_") as tmpdir:
+            tpl = str(Path(tmpdir) / "audio.%(ext)s")
+            cmd = [
+                ytdlp,
+                "--no-playlist",
+                "--no-warnings",
+                "--quiet",
+                "--print-json",
+                "-f", "bestaudio/best",
+                "--match-filter", "duration >= 20 & duration <= 900",
+                "-o", tpl,
+                target,
+            ]
+            try:
+                proc = runner(cmd, capture_output=True, text=True, timeout=timeout_s)
+            except (subprocess.TimeoutExpired, OSError) as e:
+                log.warning("yt-dlp error for %s: %s", target, e)
+                continue
+            if proc.returncode != 0:
+                log.debug("yt-dlp failed (%d) for %s: %s", proc.returncode, target, (proc.stderr or "").strip()[:200])
+                continue
+
+            info: dict = {}
+            for line in reversed((proc.stdout or "").splitlines()):
+                line = line.strip()
+                if line.startswith("{"):
+                    try:
+                        info = json.loads(line)
+                        break
+                    except json.JSONDecodeError:
+                        pass
+
+            files = [p for p in Path(tmpdir).iterdir() if p.is_file() and p.stat().st_size > 1024]
+            if not files:
+                continue
+            audio_file = max(files, key=lambda p: p.stat().st_size)
+
+            try:
+                chunks = pack_item(
+                    str(audio_file),
+                    str(out_prefix_p),
+                    sr=sr,
+                    chunk_s=chunk_s,
+                    bitrate=bitrate,
+                    nice=nice,
+                    preview=False,
+                )
+            except Exception as e:  # noqa: BLE001
+                log.warning("yt-dlp chunking failed for %s - %s: %s", artist, title, e)
+                continue
+
+            extractor = (info.get("extractor_key") or info.get("extractor") or "ytdlp").lower()
+            vid = str(info.get("id") or hashlib.sha1(f"{artist}:{title}:{target}".encode()).hexdigest()[:12])
+            webpage = info.get("webpage_url") or url or target
+            dur = info.get("duration")
+            # point preview_path at the peak structural chunk so the API can stream it without keeping the full file
+            peak_path = chunks[1]["path"] if len(chunks) > 1 else chunks[0]["path"]
+            return ResolvedAudio(
+                source=f"ytdlp:{extractor}",
+                source_id=f"{extractor}:{vid}",
+                artist=artist or info.get("artist") or info.get("uploader") or "Unknown",
+                title=title or info.get("track") or info.get("title") or "Unknown",
+                album=info.get("album"),
+                duration=float(dur) if dur else None,
+                link=webpage,
+                preview_url=None,
+                preview_path=peak_path,
+                chunks=chunks,
+            )
+    return None
+
+
+def resolve_slskd_audition(
+    artist: str,
+    title: str,
+    cfg: Config,
+    out_prefix: str | Path,
+    client=None,
+    download_dir: str | Path | None = None,
+    score_fn: Callable[[list[dict]], float] | None = None,
+    keep_threshold: float = 0.0,
+    wait_s: float = 15.0,
+    poll_s: float = 1.0,
+    max_download_wait_s: float = 60.0,
+) -> ResolvedAudio | None:
+    """Audition a track via local `slskd`: download into temp staging -> slice 3x15s structural chunks
+    -> optional taste score + FFT spectral quality check -> keep lossless winners, delete misses/transcodes."""
+    from eigenrhythm.audio.quality import check_file
+    from eigenrhythm.harvest.slskd_client import SlskdClient, rank_candidates
+
+    slskd = client or SlskdClient.from_config(cfg)
+    if not slskd.available():
+        return None
+
+    cands = rank_candidates(slskd.search(f"{artist} {title}", wait_s=wait_s, poll_s=poll_s), artist, title)
+    if not cands:
+        return None
+
+    dl_root = Path(download_dir) if download_dir else (cfg.path("paths.staging_dir") / "audition_tmp")
+    dl_root.mkdir(parents=True, exist_ok=True)
+    sr = int(cfg.get("audio.sample_rate", 24000))
+    chunk_s = float(cfg.get("audio.chunk_seconds", 15))
+    bitrate = str(cfg.get("audio.opus_bitrate", "32k"))
+    nice = int(cfg.get("audio.nice", 10))
+    out_prefix_p = Path(out_prefix)
+    out_prefix_p.parent.mkdir(parents=True, exist_ok=True)
+
+    for cand in cands[:4]:
+        slskd.enqueue(cand)
+        local_file = _wait_for_slskd_file(slskd, cand, dl_root, timeout_s=max_download_wait_s, poll_s=poll_s)
+        if local_file is None or not local_file.exists():
+            continue
+
+        # check spectral quality if lossless
+        qrep = check_file(local_file, cfg)
+        if qrep.lossless_container and qrep.verdict == "likely_transcode":
+            log.info("slskd audition rejected fake transcode %s (cutoff=%s Hz)", local_file.name, qrep.cutoff_hz)
+            local_file.unlink(missing_ok=True)
+            continue
+
+        try:
+            chunks = pack_item(
+                str(local_file),
+                str(out_prefix_p),
+                sr=sr,
+                chunk_s=chunk_s,
+                bitrate=bitrate,
+                nice=nice,
+                preview=False,
+            )
+        except Exception as e:  # noqa: BLE001
+            log.warning("slskd audition chunking failed for %s: %s", local_file, e)
+            local_file.unlink(missing_ok=True)
+            continue
+
+        staged_path: str | None = None
+        keep = True
+        if score_fn is not None:
+            sc = float(score_fn(chunks))
+            keep = sc >= keep_threshold
+        if keep and qrep.verdict in ("ok", "lossy"):
+            staging = cfg.path("paths.staging_dir")
+            staging.mkdir(parents=True, exist_ok=True)
+            dest = staging / local_file.name
+            if local_file.resolve() != dest.resolve():
+                shutil.move(str(local_file), str(dest))
+            staged_path = str(dest)
+        else:
+            local_file.unlink(missing_ok=True)
+
+        sid = hashlib.sha1(f"{cand.username}:{cand.filename}".encode()).hexdigest()[:16]
+        peak_path = chunks[1]["path"] if len(chunks) > 1 else chunks[0]["path"]
+        return ResolvedAudio(
+            source="slskd",
+            source_id=sid,
+            artist=artist,
+            title=title,
+            duration=float(cand.length) if cand.length else None,
+            link=None,
+            preview_url=None,
+            preview_path=staged_path or peak_path,
+            chunks=chunks,
+            staged_path=staged_path,
+        )
+    return None
+
+
+def _wait_for_slskd_file(slskd, cand, dl_root: Path, timeout_s: float = 60.0, poll_s: float = 1.0) -> Path | None:
+    """Poll slskd downloads until `cand.filename` finishes and locate it under `dl_root`."""
+    basename = Path(cand.filename.replace("\\", "/")).name
+    t0 = time.monotonic()
+    while time.monotonic() - t0 <= timeout_s:
+        dls = slskd.downloads()
+        for user_entry in dls:
+            if user_entry.get("username") != cand.username:
+                continue
+            for directory in user_entry.get("directories", []):
+                for f in directory.get("files", []):
+                    if f.get("filename") != cand.filename:
+                        continue
+                    state = str(f.get("state", ""))
+                    if "Completed" in state and "Succeeded" in state:
+                        if f.get("localPath") and Path(f["localPath"]).exists():
+                            return Path(f["localPath"])
+                        hits = list(dl_root.rglob(basename))
+                        if hits:
+                            return hits[0]
+                    elif any(bad in state for bad in ("Errored", "Rejected", "Cancelled", "TimedOut")):
+                        return None
+        # also check direct file presence (useful when slskd writes directly into dl_root)
+        hits = list(dl_root.rglob(basename))
+        if hits and hits[0].stat().st_size >= max(1024, int(cand.size * 0.9)):
+            return hits[0]
+        if poll_s > 0:
+            time.sleep(poll_s)
+        else:
+            break
+    return None
+
+
+def resolve_track(
+    artist: str,
+    title: str,
+    cfg: Config,
+    resolvers: list[str] | None = None,
+    http: Http | None = None,
+    out_prefix: str | Path | None = None,
+    url: str | None = None,
+    slskd_client=None,
+    download_dir: str | Path | None = None,
+    score_fn: Callable[[list[dict]], float] | None = None,
+) -> ResolvedAudio | None:
+    """Walk the configured `audio_resolvers` cascade and return the first resolved audio."""
+    order = [r.lower() for r in resolvers] if resolvers is not None else configured_resolvers(cfg)
+    client_http = http or Http(cfg.get("harvest.user_agent", "eigenrhythm/0.4 (+https://github.com/)"))
+    chunks_dir = cfg.path("paths.chunks_dir")
+    chunks_dir.mkdir(parents=True, exist_ok=True)
+    slug = hashlib.sha1(f"{artist}:{title}".encode()).hexdigest()[:12]
+    prefix = Path(out_prefix) if out_prefix else (chunks_dir / f"res_{slug}")
+
+    for name in order:
+        if name == "deezer":
+            hit = resolve_deezer(artist, title, client_http, cfg)
+            if hit:
+                return hit
+        elif name == "itunes":
+            hit = resolve_itunes(artist, title, client_http, cfg)
+            if hit:
+                return hit
+        elif name == "ytdlp":
+            hit = resolve_ytdlp(artist, title, cfg, out_prefix=prefix, url=url)
+            if hit:
+                return hit
+        elif name == "slskd":
+            hit = resolve_slskd_audition(
+                artist, title, cfg, out_prefix=prefix, client=slskd_client,
+                download_dir=download_dir, score_fn=score_fn,
+            )
+            if hit:
+                return hit
+        else:
+            log.warning("unknown audio resolver %r; ignoring", name)
+    return None

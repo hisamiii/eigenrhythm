@@ -1,7 +1,7 @@
 import numpy as np
 from fastapi.testclient import TestClient
 
-from music_discovery.server.app import Engine, create_app
+from eigenrhythm.server.app import Engine, create_app
 
 
 def make_client(world):
@@ -15,8 +15,10 @@ def test_health_and_crate_list(world):
     c = make_client(world)
     r = c.get("/api/health")
     assert r.status_code == 200 and r.json()["tracks"] == 12 and r.json()["scores"] > 0
-    names = {x["name"] for x in c.get("/api/crates").json()}
-    assert {"daily", "deep-cuts", "outside-jcore", "rediscover"} <= names
+    names = {x["name"] for x in c.get("/api/feed").json()}
+    assert {"daily", "deep-cuts", "outside-scene", "rediscover"} <= names
+    # legacy alias /api/crates still works
+    assert {x["name"] for x in c.get("/api/crates").json()} == names
 
 
 def test_crates(world):
@@ -35,15 +37,17 @@ def test_crates(world):
 
 def test_m3u8_manifest_and_files(world):
     c = make_client(world)
-    r = c.get("/api/crates/deep-cuts.m3u8")
+    r = c.get("/api/feed/deep-cuts.m3u8")
     assert r.status_code == 200 and r.text.startswith("#EXTM3U")
     urls = [l for l in r.text.splitlines() if l.startswith("http")]
-    assert urls and all("/api/files/c" in u for u in urls)
+    assert urls and all("/api/sync/files/c" in u for u in urls)
     m = c.get("/api/sync/manifest").json()
-    assert m["items"] and set(m["playlists"]) == {"daily", "deep-cuts", "outside-jcore"}
+    assert m["items"] and set(m["playlists"]) == {"daily", "deep-cuts", "outside-scene"}
     fid = m["items"][0]["id"]
-    f = c.get(f"/api/files/{fid}")
+    f = c.get(f"/api/sync/files/{fid}")
     assert f.status_code == 200 and len(f.content) > 1000
+    # legacy /api/files alias still works
+    assert c.get(f"/api/files/{fid}").status_code == 200
     assert c.get("/api/files/t1").status_code == 200
     assert c.get("/api/files/x1").status_code == 400
     assert c.get("/api/files/t9999").status_code == 404
@@ -80,7 +84,7 @@ def test_feedback_bandit_and_staging(world):
 
 
 def test_token_auth(world, tmp_path):
-    from music_discovery.config import config_from_dict
+    from eigenrhythm.config import config_from_dict
     raw = dict(world["cfg"].raw)
     tok = tmp_path / "token"
     tok.write_text("s3cret\n")

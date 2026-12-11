@@ -15,29 +15,29 @@ import pytest
 import torch
 from fastapi.testclient import TestClient
 
-from music_discovery.audio.colab_bulk import stop_named_colab_session
-from music_discovery.config import config_from_dict
-from music_discovery.db import connect
-from music_discovery.harvest.graph import (
+from eigenrhythm.audio.colab_bulk import stop_named_colab_session
+from eigenrhythm.config import config_from_dict
+from eigenrhythm.db import connect
+from eigenrhythm.harvest.graph import (
     MusicBrainzClient,
     extract_niche_tags,
     harvest_graph,
     seed_labels_from_db,
 )
-from music_discovery.harvest.previews import HeardIndex, Http
-from music_discovery.harvest.slskd_client import SlskdClient
-from music_discovery.harvest.slskd_neighbors import (
+from eigenrhythm.harvest.previews import HeardIndex, Http
+from eigenrhythm.harvest.slskd_client import SlskdClient
+from eigenrhythm.harvest.slskd_neighbors import (
     discover_peer_neighbors,
     harvest_slskd_neighbors,
     parse_shared_path,
     sample_peer_tracks,
 )
-from music_discovery.ingest.lastfm import import_csv, read_csv
-from music_discovery.ingest.quodlibet import import_quodlibet
-from music_discovery.model.data import EmbeddingStore, build_universe, make_labels
-from music_discovery.model.perceiver import TasteMember
-from music_discovery.model.train import VARIANTS, Feats, load_ensemble, save_ensemble, train_ensemble
-from music_discovery.server.app import Engine, create_app
+from eigenrhythm.ingest.lastfm import import_csv, read_csv
+from eigenrhythm.ingest.quodlibet import import_quodlibet
+from eigenrhythm.model.data import EmbeddingStore, build_universe, make_labels
+from eigenrhythm.model.perceiver import TasteMember
+from eigenrhythm.model.train import VARIANTS, Feats, load_ensemble, save_ensemble, train_ensemble
+from eigenrhythm.server.app import Engine, create_app
 
 
 # ---------------------------------------------------------------- 1. colab safety
@@ -56,7 +56,7 @@ def test_colab_stop_only_stops_named_session_never_all_or_foreign(tmp_path):
             return "balance: 2480.00\nActive assignments: 2\n"
         return "stopped mdisc-p2\n"
 
-    with patch("music_discovery.audio.colab_bulk._colab", side_effect=fake_colab):
+    with patch("eigenrhythm.audio.colab_bulk._colab", side_effect=fake_colab):
         sess_out, bal, active = stop_named_colab_session(cfg, "mdisc-p2")
 
     assert ("stop", "-s", "mdisc-p2") in calls
@@ -213,7 +213,7 @@ def test_multi_aspect_section_pooling_penalizes_single_bad_section():
 
 def test_residual_anchor_save_load_roundtrip(world, tmp_path):
     cfg = world["cfg"]
-    from music_discovery.model.data import load_store
+    from eigenrhythm.model.data import load_store
     store = load_store(cfg.path("paths.embeddings_dir"))
     uni = build_universe(cfg, store)
     lab = make_labels(cfg, uni, int(time.time()) + 1)

@@ -3,11 +3,11 @@ import math
 import httpx
 import numpy as np
 
-from music_discovery.ingest import lastfm
-from music_discovery.ingest.matching import (LibTrack, Matcher, active_clock, actr_activation, compute_actr,
+from eigenrhythm.ingest import lastfm
+from eigenrhythm.ingest.matching import (LibTrack, Matcher, active_clock, actr_activation, compute_actr,
                                              session_pairs, sessions)
-from music_discovery.ingest.takeout import parse_date, parse_watch_history, split_title
-from music_discovery.textnorm import norm_artist, norm_title, split_artists, version_tokens
+from eigenrhythm.ingest.takeout import parse_date, parse_watch_history, split_title
+from eigenrhythm.textnorm import norm_artist, norm_title, split_artists, version_tokens
 
 
 def test_textnorm():

@@ -12,12 +12,12 @@ import pytest
 import torch
 from torch import nn
 
-from music_discovery.audio.colab_dora import build_dora_splits, run_colab_dora
-from music_discovery.config import config_from_dict
-from music_discovery.db import connect
-from music_discovery.harvest.graph import extract_niche_tags, is_generic_tag, is_generic_tag_seed
-from music_discovery.model.data import EmbeddingStore, build_universe, load_store, make_labels
-from music_discovery.model.dora import (
+from eigenrhythm.audio.colab_dora import build_dora_splits, run_colab_dora
+from eigenrhythm.config import config_from_dict
+from eigenrhythm.db import connect
+from eigenrhythm.harvest.graph import extract_niche_tags, is_generic_tag, is_generic_tag_seed
+from eigenrhythm.model.data import EmbeddingStore, build_universe, load_store, make_labels
+from eigenrhythm.model.dora import (
     DoRALinear,
     dora_modules,
     dora_parameters,
@@ -27,9 +27,9 @@ from music_discovery.model.dora import (
     save_dora_adapter,
     set_dora_enabled,
 )
-from music_discovery.model.perceiver import TasteEnsemble
-from music_discovery.model.recommend import rank_bucket
-from music_discovery.model.train import (
+from eigenrhythm.model.perceiver import TasteEnsemble
+from eigenrhythm.model.recommend import rank_bucket
+from eigenrhythm.model.train import (
     VARIANTS,
     Feats,
     apply_preview_domain_aug,
@@ -281,7 +281,7 @@ def test_dora_splits_zero_leakage_and_named_session_safety(world):
     }
     splits = build_dora_splits(cfg, store, manifest, modes=("chrono", "artist", "prod"))
     assert "chrono" in splits and "artist" in splits and "prod" in splits
-    from music_discovery.model.eval import _hash_holdout
+    from eigenrhythm.model.eval import _hash_holdout
     uni = build_universe(cfg, store)
     local_arts = sorted({a for a, s in zip(uni.artist, uni.source) if s == 0})
     held = {a for a in local_arts if _hash_holdout(a)}
@@ -307,9 +307,9 @@ def test_dora_splits_zero_leakage_and_named_session_safety(world):
             return "balance: 2400.00\nActive assignments: 1\n"
         return "stopped mdisc-dora\n"
 
-    with patch("music_discovery.audio.colab_dora._colab", side_effect=fake_colab), \
-         patch("music_discovery.audio.colab_bulk._colab", side_effect=fake_colab), \
-         patch("music_discovery.audio.colab_dora.pack_shards", return_value=[]):
+    with patch("eigenrhythm.audio.colab_dora._colab", side_effect=fake_colab), \
+         patch("eigenrhythm.audio.colab_bulk._colab", side_effect=fake_colab), \
+         patch("eigenrhythm.audio.colab_dora.pack_shards", return_value=[]):
         with pytest.raises(RuntimeError, match="no accelerator available"):
             run_colab_dora(cfg, session="mdisc-dora", gpu="L4", modes=("eval",))
 

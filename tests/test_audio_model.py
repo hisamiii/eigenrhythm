@@ -3,11 +3,11 @@ import numpy as np
 import soundfile as sf
 import torch
 
-from music_discovery.audio.chunks import choose_sections, pack_item
-from music_discovery.audio.quality import check_file
-from music_discovery.harvest.slskd_client import SlskdClient, rank_candidates
-from music_discovery.model import bandit
-from music_discovery.model.perceiver import TasteEnsemble, TasteMember, grad_reverse, n_params
+from eigenrhythm.audio.chunks import choose_sections, pack_item
+from eigenrhythm.audio.quality import check_file
+from eigenrhythm.harvest.slskd_client import SlskdClient, rank_candidates
+from eigenrhythm.model import bandit
+from eigenrhythm.model.perceiver import TasteEnsemble, TasteMember, grad_reverse, n_params
 
 
 def test_choose_sections_finds_the_loud_part():

@@ -1,5 +1,5 @@
-# music-discovery configuration.
-# copy to config.toml and edit. relative paths resolve against the directory holding this file.
+# eigenrhythm configuration.
+# copy to config.toml (or run `eigenrhythm init`) and edit. relative paths resolve against the directory holding this file.
 # `~` is expanded. no secrets go in here: point *_file keys at files that hold them.
 
 [paths]
@@ -26,6 +26,12 @@ user = ""
 # file containing only the API key (never put the key itself here)
 api_key_file = ""
 base_url = "https://ws.audioscrobbler.com/2.0/"
+
+[listenbrainz]
+# optional ListenBrainz username (public API needs no key; token_file is optional)
+user = ""
+token_file = ""
+base_url = "https://api.listenbrainz.org/1"
 
 [listening]
 session_gap_minutes = 30
@@ -56,8 +62,8 @@ mulan_model = "OpenMuQ/MuQ-MuLan-large"
 [colab]
 bin = "colab"
 gpu = "L4"
-# tried in order when the preferred accelerator has no capacity
-gpu_fallbacks = ["A100", "G4", "H100"]
+# tried in order when the preferred accelerator has no capacity (no slow T4)
+gpu_fallbacks = ["G4", "H100", "A100"]
 session = "mdisc-embed"
 shard_mb = 48
 # sections per gpu batch (96 fits a 24 GB L4 in fp16; auto-steps down on OOM)
@@ -69,7 +75,7 @@ ckpt_every = 500
 # optional anchor-preserved cross-artist DoRA fine-tuning of OMAR-RQ group 2 (layers 16..23)
 session = "mdisc-dora"
 gpu = "L4"
-gpu_fallbacks = ["G4", "T4", "A100"]
+gpu_fallbacks = ["G4", "H100", "A100"]
 top_layers = 8
 rank = 16
 alpha = 32.0
@@ -81,7 +87,9 @@ lam_rel = 1.5
 amp = "bf16"
 
 [model]
-device = "cpu"
+# "auto" selects CUDA / AMD ROCm HIP -> Apple MPS -> CPU automatically
+device = "auto"
+amp = "auto"
 dim = 256
 prototypes = 12
 ensemble = 5
@@ -93,6 +101,8 @@ weight_decay = 0.2
 seed = 7
 
 [harvest]
+# ordered audio resolver cascade; omit "slskd" if you do not run Soulseek
+audio_resolvers = ["deezer", "itunes", "ytdlp", "slskd"]
 deezer_base = "https://api.deezer.com"
 itunes_base = "https://itunes.apple.com"
 musicbrainz_base = "https://musicbrainz.org/ws/2"
@@ -104,6 +114,8 @@ deep_cuts_per_artist = 3
 mb_max_labels = 16
 mb_max_compilations = 18
 mb_max_label_releases = 4000
+# skip giant major labels with more than this many distinct artists
+max_label_artists = 500
 max_per_label = 32
 hop_seed_artists = 32
 max_artist_fans = 400000
@@ -116,7 +128,7 @@ global_max_per_artist = 4
 # optional legacy playlist genre overrides (unused in default graph mode)
 outside_genres = []
 outside_per_genre = 22
-user_agent = "music-discovery/0.2 (+https://github.com/)"
+user_agent = "eigenrhythm/0.4 (+https://github.com/)"
 
 [slskd]
 url = "http://localhost:5030"
@@ -129,9 +141,12 @@ lossless_min_cutoff_hz = 19000
 [server]
 host = "127.0.0.1"
 port = 8765
-# set both to serve https directly (e.g. a tailscale cert); leave empty behind a reverse proxy
+# optional bearer token file for HTTP sync / API / OpenSubsonic auth
+token_file = ""
+# set both to serve https directly; leave empty behind a reverse proxy
 tls_cert = ""
 tls_key = ""
+feed_size = 30
 crate_size = 30
 
 [eval]

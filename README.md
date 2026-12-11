@@ -1,78 +1,112 @@
-# music-discovery
+# eigenrhythm
 
-a local-first, standalone personal music discovery engine. it learns your taste from what you
-actually listen to (youtube music takeout history, last.fm scrobbles) and the audio itself, then
-serves daily crates of unheard music over a small https api your phone player can pull from.
+a local-first, standalone personal music discovery engine. point it at your music folder and/or
+listening history (Spotify, Last.fm, ListenBrainz, YouTube Music Takeout, Quod Libet), and it
+learns your taste directly from audio, finds unheard deep cuts and outside-scene tracks across
+multiple audio sources, and serves them to Poweramp or any OpenSubsonic player.
 
-- **listening, not hoarding**: labels come from plays only. owning a file is not a like; playlists are
-  never used. ACT-R memory activation (`sum (t - t_k)^-d` on an active-listening clock), < 30 min
-  sessions and in-album hard negatives turn raw history into training signal.
-- **frozen frontier audio encoders, cached once**: 3 structural 15 s sections per track (early, peak,
-  late) embedded with **OMAR-RQ** (3 depth groups: timbre, rhythm/harmony, structure) and **MuQ-MuLan**
-  (joint music-text space, so text-to-music vibe search works zero-shot). fp16, ~21 kB per track.
-- **small taste head**: a ~3.6M parameter 5-member ensemble of multi-depth perceiver MIL models with
-  12 learned taste prototypes, LogSumExp scoring, an artist gradient-reversal layer and ACT-R / session
-  objectives. trains in minutes on a cpu. ensemble disagreement drives a thompson-sampling bandit.
-- **local-first**: daily upkeep (new previews, retraining, rescoring, bandit) runs on your machine
-  (rocm or cpu). a colab gpu is an optional one-time accelerator for the initial bulk embedding.
+- **listening, not hoarding**: labels come from plays and skips (never playlist hoarding). ACT-R
+  memory activation (`sum (t - t_k)^-d` on an active-listening clock), repeat intensity, < 30 min
+  sessions, and real skip negatives drive the taste model.
+- **multi-depth frozen audio encoders, cached once**: 3 structural 15 s sections per track
+  (`early`, `peak`, `late`) embedded with **OMAR-RQ** (timbre, rhythm/harmony, structure) and
+  **MuQ-MuLan** (joint text-audio space for offline vibe search).
+- **multi-source audio resolver cascade**: `deezer -> itunes -> ytdlp -> slskd` (configurable).
+  handles non-streaming Bandcamp, SoundCloud, YouTube, and Soulseek-only releases by slicing 3
+  structural 15 s chunks directly without keeping bloated temp files.
+- **device = "auto"**: automatically uses NVIDIA CUDA, AMD ROCm HIP, Apple Silicon MPS, or CPU.
+- **zero-Syncthing player integration**: built-in OpenSubsonic server (`/rest/*`) for Feishin,
+  Symfonium, Supersonic, Finamp, Strawberry, plus plain HTTPS pull-sync (`/api/sync/manifest` +
+  `scripts/sync_picks.sh` / `eigenrhythm sync-client`) for Poweramp on Android.
 
 see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the design and [docs/EVAL.md](docs/EVAL.md) for
 the chronological and unseen-artist benchmarks.
 
 ## install
 
-```bash
-uv sync --extra dev                   # core: ingest, training, api, tests (cpu torch)
-uv sync --extra dev --extra encoders  # + OMAR-RQ / MuQ-MuLan for local embedding and vibe search
-cp config.example.toml config.toml    # then edit paths / last.fm user
-```
-
-requires python 3.12-3.13 and `ffmpeg`/`ffprobe` on PATH. no libopus-enabled ffmpeg is needed (opus
-is written through libsndfile). the encoder weights are CC BY-NC(-SA): personal / research use.
-
-## pipeline
+requires Python 3.12-3.13 and `ffmpeg`/`ffprobe` on PATH (plus `yt-dlp` for Bandcamp/SoundCloud/YouTube
+resolution).
 
 ```bash
-mdisc scan                    # index music_dir (mutagen tags, stream info, content hash)
-mdisc takeout                 # import watch-history.html (youtube music + "- Topic" plays)
-mdisc lastfm [--csv file]     # scrobbles via api (lastfm.api_key_file) or a csv export
-mdisc match                   # match plays to files, ACT-R, sessions, hard negatives
-mdisc harvest-history         # 30 s previews for played songs that are not on disk (training audio)
-mdisc harvest                 # unheard candidates: deep cuts of your artists + outside-j-core scenes
-mdisc chunks && mdisc chunks-candidates   # 3 x 15 s opus sections per track / preview
-mdisc colab-embed             # optional: one-time bulk embedding on a colab G4 (always stops the vm)
-mdisc embed-local             # or / afterwards: embed whatever is new, locally
-mdisc eval                    # chronological + unseen-artist ablation -> docs/EVAL.md
-mdisc train                   # production 5-member ensemble on all history, rescores everything
-mdisc recommend               # data/demo_recommendations.json (top deep cuts / outside j-core)
-mdisc quality --library       # spectral transcode check of every lossless file
-mdisc serve                   # crate api on server.host:server.port
-mdisc daily [--harvest]       # all of the local upkeep in one go
+uv sync --extra dev                   # core: ingest, training, api, tests (CPU PyTorch)
+uv sync --extra dev --extra encoders  # + OMAR-RQ / MuQ-MuLan for local embedding & vibe search
 ```
 
-## api
+### optional GPU acceleration (`device = "auto"`)
 
-`mdisc serve`, then for example:
+`[model] device = "auto"` picks CUDA / ROCm -> Apple MPS -> CPU automatically:
+
+- **NVIDIA CUDA**: `uv pip install --index-url https://download.pytorch.org/whl/cu124 torch torchaudio torchvision`
+- **AMD ROCm** (including Strix Halo `gfx1151`): `uv pip install --index-url https://download.pytorch.org/whl/rocm6.3 torch torchaudio torchvision`
+- **Apple Silicon (MPS)**: standard macOS arm64 PyTorch enables MPS automatically.
+
+## quickstart 1: local library + Poweramp / OpenSubsonic + `slskd`
 
 ```bash
-curl localhost:8765/api/crates/daily                 # json crate (stable for the day)
-curl localhost:8765/api/crates/deep-cuts.m3u8         # open this url in poweramp
-curl "localhost:8765/api/search/vibe?q=dark+neurofunk+with+reese+bass"
-curl localhost:8765/api/radio/t123                    # sonic radio from a local track
-curl localhost:8765/api/sync/manifest                 # everything a phone needs to pull
-curl -X POST localhost:8765/api/feedback -H 'content-type: application/json' \
-     -d '{"id": "c45", "action": "star"}'             # star / skip / promote / delete ...
+eigenrhythm init                      # auto-detects ~/Music, GPU/CPU, exports, and slskd
+eigenrhythm scan                      # index local library (tags, stream info, content hash)
+eigenrhythm lastfm                    # or: eigenrhythm quodlibet / takeout / spotify / listenbrainz
+eigenrhythm match                     # match plays, ACT-R memory, sessions, hard negatives
+eigenrhythm harvest                   # genre-agnostic underground graph discovery
+eigenrhythm chunks && eigenrhythm chunks-candidates
+eigenrhythm embed-local               # embed locally (CUDA/ROCm/MPS/CPU)
+eigenrhythm train                     # train 5-member taste ensemble and score everything
+eigenrhythm picks                     # write ranked feeds to data/demo_recommendations.json
+eigenrhythm fetch --limit 10          # auto-download lossless picks via slskd + FFT transcode check
+eigenrhythm serve                     # start API + OpenSubsonic server on 127.0.0.1:8765
 ```
 
-set `server.tls_cert` / `server.tls_key` for https and `server.token_file` to require a bearer token
-(the m3u8 urls carry it as `?token=` so players can stream).
+- **OpenSubsonic players** (Feishin, Symfonium, Supersonic, Finamp, Strawberry): point at
+  `http://<host>:8765` (with your `server.token_file` password if set). Plays and completions
+  scrobble straight back into the bandit.
+- **Poweramp / Android (zero Syncthing, zero Tailscale)**:
+  ```bash
+  ./scripts/sync_picks.sh https://your-host ~/storage/music/Eigenrhythm ~/.config/eigenrhythm/token
+  # or cross-platform Python client:
+  eigenrhythm sync-client --url https://your-host --dest ~/Music/Eigenrhythm --token-file ~/.config/eigenrhythm/token
+  ```
 
-## privacy
+## quickstart 2: lightweight streaming friend (Spotify / Last.fm / ListenBrainz, no `slskd`)
 
-all personal data (database, embeddings, previews, takeout) lives under `data/`, which is gitignored,
-as is `config.toml`. secrets are only ever read from files named by `*_file` config keys.
+```bash
+eigenrhythm init --non-interactive --no-slskd --lastfm-user YOUR_USER
+eigenrhythm spotify ~/Downloads/Spotify_Extended_History/   # Streaming_History_Audio_*.json
+eigenrhythm listenbrainz --user YOUR_LB_USER                # public API, no key needed
+eigenrhythm harvest --list my_rym_chart.csv                 # RYM / Discogs / generic CSV list
+eigenrhythm match && eigenrhythm harvest-history
+eigenrhythm chunks-candidates && eigenrhythm embed-local
+eigenrhythm train && eigenrhythm serve
+```
 
-## license
+## targeted discovery (`find`) & API
 
-code: MIT. model weights used at runtime keep their own licenses (OMAR-RQ CC BY-NC-SA 4.0, MuQ-MuLan
-CC BY-NC 4.0).
+```bash
+eigenrhythm find --artist "RoughSketch" --limit 10
+eigenrhythm find --label "Diverse System" --limit 10
+eigenrhythm find --genre "makina" --limit 10
+eigenrhythm find --vibe "fast euphoric supersaw hardcore" --limit 15
+```
+
+HTTP API (`eigenrhythm serve`):
+
+```bash
+curl localhost:8765/api/health
+curl localhost:8765/api/feed
+curl localhost:8765/api/feed/daily
+curl localhost:8765/api/feed/deep-cuts.m3u8
+curl "localhost:8765/api/find?vibe=fast+euphoric+supersaw+hardcore&limit=10"
+curl localhost:8765/api/sync/manifest
+curl "localhost:8765/rest/ping?f=json"
+curl "localhost:8765/rest/getPlaylists?f=json"
+curl -X POST localhost:8765/api/events -H 'content-type: application/json' \
+     -d '{"id": "c45", "event": "completed", "listened_seconds": 180, "duration_seconds": 210}'
+```
+
+legacy `/api/crates*`, `/api/files/{id}`, and `mdisc` CLI aliases remain supported for backwards
+compatibility.
+
+## privacy & license
+
+all personal data (`data/`, `config.toml`) is gitignored. secrets are only ever read from files
+named by `*_file` config keys. code is MIT; runtime encoder weights keep their own licenses
+(OMAR-RQ CC BY-NC-SA 4.0, MuQ-MuLan CC BY-NC 4.0).
