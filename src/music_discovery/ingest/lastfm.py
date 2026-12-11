@@ -83,10 +83,10 @@ class LastFMClient:
 def _store(con, rows) -> int:
     before = con.total_changes
     con.executemany(
-        "INSERT OR IGNORE INTO lastfm_scrobbles (ts, artist, album, title, mbid, norm_artist, norm_title) "
-        "VALUES (?,?,?,?,?,?,?)",
-        [(r["ts"], r["artist"], r.get("album"), r["title"], r.get("mbid"), norm_artist(r["artist"]),
-          norm_title(r["title"])) for r in rows if r.get("artist") and r.get("title")],
+        "INSERT OR IGNORE INTO lastfm_scrobbles (ts, artist, album, title, mbid, album_mbid, norm_artist, norm_title) "
+        "VALUES (?,?,?,?,?,?,?,?)",
+        [(r["ts"], r["artist"], r.get("album"), r["title"], r.get("mbid"), r.get("album_mbid"),
+          norm_artist(r["artist"]), norm_title(r["title"])) for r in rows if r.get("artist") and r.get("title")],
     )
     con.commit()
     return con.total_changes - before
@@ -133,28 +133,54 @@ def _parse_ts(v: str) -> int | None:
         return None
 
 
+def _detect_delimiter(first_line: str) -> str:
+    if first_line.count(";") > first_line.count(","):
+        return ";"
+    if first_line.count("\t") > first_line.count(","):
+        return "\t"
+    return ","
+
+
 def read_csv(path: str | Path) -> Iterator[dict]:
-    """accepts headered csv (artist/album/track|title/date|uts|timestamp) or the headerless
-    lastfm-to-csv layout: artist, album, title, date."""
+    """accepts headered csv (comma or semicolon delimited, incl. lastfmstats.com `Date#<user>` ms
+    timestamps and `AlbumId` MBIDs) or headerless lastfm-to-csv layout: artist, album, title, date."""
     with open(path, newline="", encoding="utf-8-sig") as f:
         sample = f.read(4096)
         f.seek(0)
-        has_header = any(h in sample.splitlines()[0].lower() for h in ("artist", "track", "title"))
+        lines = sample.splitlines()
+        if not lines:
+            return
+        first = lines[0]
+        delim = _detect_delimiter(first)
+        has_header = any(h in first.lower() for h in ("artist", "track", "title"))
         if has_header:
-            for r in csv.DictReader(f):
-                r = {k.strip().lower(): v for k, v in r.items() if k}
-                ts = _parse_ts(r.get("uts") or r.get("timestamp") or r.get("date") or r.get("utc_time") or "")
+            for r in csv.DictReader(f, delimiter=delim):
+                r = {k.strip().lower(): (v.strip() if isinstance(v, str) else v) for k, v in r.items() if k}
+                ts_raw = r.get("uts") or r.get("timestamp") or r.get("date") or r.get("utc_time") or ""
+                if not ts_raw:
+                    for k, v in r.items():
+                        if k.startswith("date") or k.startswith("uts"):
+                            ts_raw = v or ""
+                            break
+                ts = _parse_ts(ts_raw)
                 artist = r.get("artist") or r.get("artist_name")
                 title = r.get("track") or r.get("title") or r.get("track_name")
                 if ts and artist and title:
-                    yield {"ts": ts, "artist": artist, "album": r.get("album") or r.get("album_name"),
-                           "title": title, "mbid": r.get("track_mbid") or r.get("mbid") or None}
+                    yield {
+                        "ts": ts,
+                        "artist": artist,
+                        "album": r.get("album") or r.get("album_name") or None,
+                        "title": title,
+                        "mbid": r.get("track_mbid") or r.get("mbid") or None,
+                        "album_mbid": r.get("albumid") or r.get("album_mbid") or r.get("album_id") or None,
+                    }
         else:
-            for row in csv.reader(f):
+            for row in csv.reader(f, delimiter=delim):
                 if len(row) >= 4:
                     ts = _parse_ts(row[3])
                     if ts:
-                        yield {"ts": ts, "artist": row[0], "album": row[1], "title": row[2], "mbid": None}
+                        yield {"ts": ts, "artist": row[0], "album": row[1], "title": row[2],
+                               "mbid": None, "album_mbid": None}
 
 
 def import_csv(cfg: Config, path: str | Path) -> dict:

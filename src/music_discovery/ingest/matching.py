@@ -158,9 +158,11 @@ def run_matching(cfg: Config) -> dict:
     m = load_matcher(con, thr)
     con.execute("DELETE FROM play_matches")
     # ---- youtube music (+ topic uploads on youtube)
+    import bisect
     cache: dict[tuple, tuple | None] = {}
     rows = con.execute("SELECT id, ts, title, channel, artist FROM ytm_plays WHERE is_music > 0").fetchall()
     ins = []
+    ytm_ts_by_track: dict[int, list[int]] = defaultdict(list)
     for r in rows:
         artist, title = _ytm_title(r)
         key = (artist, title)
@@ -172,14 +174,29 @@ def run_matching(cfg: Config) -> dict:
         res = cache[key]
         if res:
             ins.append(("ytm", r["id"], res[0], r["ts"], res[1], res[2]))
-    # ---- last.fm
+            ytm_ts_by_track[res[0]].append(int(r["ts"]))
+    for v in ytm_ts_by_track.values():
+        v.sort()
+    # ---- last.fm (deduplicated against YTM plays of the same track within dedup_s seconds)
+    dedup_s = int(cfg.get("listening.cross_source_dedup_seconds", 120))
+    lfm_deduped = 0
     for r in con.execute("SELECT id, ts, artist, title FROM lastfm_scrobbles").fetchall():
         key = ("lfm", r["artist"], r["title"])
         if key not in cache:
             cache[key] = m.match(r["artist"], r["title"], r["title"])
         res = cache[key]
         if res:
-            ins.append(("lastfm", r["id"], res[0], r["ts"], res[1], res[2]))
+            tid = res[0]
+            ts = int(r["ts"])
+            existing = ytm_ts_by_track.get(tid)
+            if existing and dedup_s > 0:
+                pos = bisect.bisect_left(existing, ts)
+                near = ((pos < len(existing) and abs(existing[pos] - ts) <= dedup_s)
+                        or (pos > 0 and abs(existing[pos - 1] - ts) <= dedup_s))
+                if near:
+                    lfm_deduped += 1
+                    continue
+            ins.append(("lastfm", r["id"], tid, ts, res[1], res[2]))
     con.executemany("INSERT OR REPLACE INTO play_matches VALUES (?,?,?,?,?,?)", ins)
     con.commit()
 
@@ -195,6 +212,7 @@ def run_matching(cfg: Config) -> dict:
         "youtube_topic_plays_matched": q("SELECT COUNT(*) FROM play_matches pm JOIN ytm_plays y ON y.id=pm.play_id "
                                          "WHERE pm.source='ytm' AND y.is_music=2"),
         "lastfm_matched": q("SELECT COUNT(*) FROM play_matches WHERE source='lastfm'"),
+        "lastfm_deduped_against_ytm": lfm_deduped,
         "distinct_tracks_played": q("SELECT COUNT(DISTINCT track_id) FROM play_matches"),
         "match_methods": dict(con.execute("SELECT method, COUNT(*) FROM play_matches GROUP BY 1").fetchall()),
     })

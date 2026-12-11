@@ -1,11 +1,10 @@
 """BaRT-style contextual bandit over recommendation arms.
 
 prior per item = taste-ensemble mean z-score mu and epistemic std sigma (disagreement of the 5 members).
-explicit feedback moves the posterior: each star / promote adds +1 z, each skip -0.5 z, delete / dislike -1 z,
-and shrinks the uncertainty as sigma / sqrt(1 + n). ranking = thompson sample theta ~ N(post_mu, post_sigma),
-so uncertain items get explored and confidently good ones exploited (McInerney et al., "explore, exploit,
-explain", recsys 2018). the next `mdisc train` also folds the same feedback into the ACT-R labels, so the
-taste head itself learns from it locally."""
+designed around implicit listening signals (completions, repeats, early skips) with optional explicit
+controls. ranking = thompson sample theta ~ N(post_mu, post_sigma), so uncertain items get explored and
+confidently good ones exploited (McInerney et al., "explore, exploit, explain", recsys 2018).
+the next `mdisc train` folds the same feedback into the graded intensity labels."""
 
 from __future__ import annotations
 
@@ -13,7 +12,21 @@ import time
 
 import numpy as np
 
-REWARD = {"star": 1.0, "like": 1.0, "promote": 1.0, "skip": -0.5, "dislike": -1.0, "delete": -1.0, "play": 0.25}
+REWARD = {
+    "love": 2.0,
+    "star": 1.0,
+    "like": 1.0,
+    "promote": 1.0,
+    "completed": 0.75,
+    "played": 0.35,
+    "play": 0.25,
+    "meh": -0.5,
+    "skip": -0.5,
+    "skipped": -0.75,
+    "dislike": -1.0,
+    "hate": -2.0,
+    "delete": -1.0,
+}
 
 
 def posterior(mu: np.ndarray, sigma: np.ndarray, alpha: np.ndarray, beta: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -30,8 +43,32 @@ def thompson(mu, sigma, alpha, beta, rng: np.random.Generator | None = None) -> 
     return pm + ps * rng.standard_normal(len(pm))
 
 
+def implicit_event_action(action: str, listened_seconds: float | None = None,
+                          duration_seconds: float | None = None) -> tuple[str, float]:
+    """derive normalized (action, weight) from a player event with optional listen/duration seconds."""
+    if listened_seconds is None:
+        return action, 1.0
+    sec = max(0.0, float(listened_seconds))
+    dur = float(duration_seconds) if duration_seconds and duration_seconds > 0 else None
+    ratio = (sec / dur) if dur else None
+    if action in ("skipped", "skip") or (sec < 35.0 and (ratio is None or ratio < 0.45)):
+        # very early skip (<15s) penalises harder than a mid-track skip
+        w = 1.5 if sec < 15.0 else 1.0
+        return "skipped", w
+    if action == "completed" or (ratio is not None and ratio >= 0.75) or (ratio is None and sec >= 120.0):
+        return "completed", 1.0
+    if sec >= 45.0:
+        return "played", 1.0
+    return action, 1.0
+
+
 def record_feedback(con, item_type: str, item_id: int, action: str, value: float | None = None,
-                    crate: str | None = None) -> dict:
+                    crate: str | None = None, listened_seconds: float | None = None,
+                    duration_seconds: float | None = None) -> dict:
+    if listened_seconds is not None and action in ("played", "play", "completed", "skipped", "skip"):
+        action, auto_val = implicit_event_action(action, listened_seconds, duration_seconds)
+        if value is None:
+            value = auto_val
     if action not in REWARD:
         raise ValueError(f"unknown action {action!r}; expected one of {sorted(REWARD)}")
     r = REWARD[action] * (1.0 if value is None else float(value))

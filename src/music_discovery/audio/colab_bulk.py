@@ -8,8 +8,9 @@ lifecycle (all inside try/finally so the vm is ALWAYS released):
      with periodic atomic slice checkpoints (`ckpt_<part>_<idx>.npz`)
   5. poll loop downloads `texts.npz` and each `ckpt_*.npz` immediately as it finishes, validating finite arrays
   6. assemble & verify final `library.npz`, `candidates.npz`, `texts.npz` in `data/embeddings/`
-  7. finally: `colab stop --all` + explicit stop of any lingering `[?]` endpoints, verify `colab sessions`
-     is empty and `colab usage` reports 0 active assignments; log CU spend.
+  7. finally: `colab stop -s <sess>` on ONLY our explicitly named session (never `--all`, never
+     unnamed `[?]` or other users' sessions on a shared account); verify our named session is gone
+     and log CU spend.
 
 daily upkeep never needs this: `mdisc embed-local` runs the same encoders.py on rocm / cpu."""
 
@@ -94,29 +95,26 @@ def colab_balance(cfg: Config) -> tuple[float | None, int | None]:
     return (float(bal.group(1)) if bal else None, int(act.group(1)) if act else None)
 
 
-def stop_all_colab_sessions(cfg: Config, sess: str | None = None) -> tuple[str, float | None, int | None]:
-    """stop every colab session including unnamed [?] endpoints that `colab stop --all` can miss."""
+def _session_still_present(sessions_out: str, sess: str) -> bool:
+    clean = re.sub(r"\x1b\[[0-9;]*m", "", sessions_out)
+    return bool(re.search(rf"(?<![A-Za-z0-9_.-]){re.escape(sess)}(?![A-Za-z0-9_.-])", clean))
+
+
+def stop_named_colab_session(cfg: Config, sess: str) -> tuple[str, float | None, int | None]:
+    """stop ONLY our explicitly named colab session; never call `--all` or touch `[?]` / foreign sessions."""
+    sess = (sess or "").strip()
+    if not sess or sess.startswith("-"):
+        raise ValueError(f"refusing to stop invalid/empty colab session name: {sess!r}")
+    sessions_out = ""
+    bal, active = None, None
     for attempt in range(2):
-        stop = _colab(cfg, "stop", "--all", check=False, timeout=600)
-        log.info("stop --all (try %d): %s", attempt + 1, stop.strip()[-200:])
+        stop = _colab(cfg, "stop", "-s", sess, check=False, timeout=300)
+        log.info("stop -s %s (try %d): %s", sess, attempt + 1, stop.strip()[-200:])
         sessions_out = _colab(cfg, "sessions", check=False, timeout=120)
-        # explicitly stop any lingering unnamed [?] endpoints (e.g. gpu-l4-s-..., m-s-...) or named session
-        clean_sess = re.sub(r"\x1b\[[0-9;]*m", "", sessions_out)
-        endpoints = sorted(set(
-            re.findall(r"\[\?\]\s+([A-Za-z0-9_.-]+)", clean_sess)
-            + re.findall(r"\b(?:gpu-[a-z0-9]+|tpu-[a-z0-9]+|m-[a-z]+)-[a-z0-9_-]+\b", clean_sess)
-        ))
-        if sess and sess in sessions_out and sess not in endpoints:
-            endpoints.append(sess)
-        for ep in endpoints:
-            log.warning("explicitly stopping lingering colab endpoint: %s", ep)
-            _colab(cfg, "stop", "-s", ep, check=False, timeout=300)
-        if endpoints:
-            sessions_out = _colab(cfg, "sessions", check=False, timeout=120)
         bal, active = colab_balance(cfg)
-        if active == 0 or attempt == 1:
+        if not _session_still_present(sessions_out, sess) or attempt == 1:
             return sessions_out, bal, active
-        log.warning("colab usage still reports Active assignments=%s; retrying stop in 5s", active)
+        log.warning("colab session %s still listed; retrying stop -s %s in 5s", sess, sess)
         time.sleep(5)
     return sessions_out, bal, active
 
@@ -247,7 +245,8 @@ def pack_shards(cfg: Config, manifest: dict, out_dir: Path) -> list[Path]:
     return shards
 
 
-def run_colab_embed(cfg: Config, smoke_only: bool = False, batch: int | None = None, amp: str | None = None) -> dict:
+def run_colab_embed(cfg: Config, smoke_only: bool = False, batch: int | None = None, amp: str | None = None,
+                    session: str | None = None) -> dict:
     stage = cfg.path("paths.data_dir") / "colab_upload"
     emb_dir = cfg.path("paths.embeddings_dir")
     ckpt_dir = emb_dir / "ckpt"
@@ -279,7 +278,9 @@ def run_colab_embed(cfg: Config, smoke_only: bool = False, batch: int | None = N
              len(manifest["library"]), len(full_manifest["library"]),
              len(manifest["candidates"]), len(full_manifest["candidates"]), len(shards), total_mb)
 
-    sess = cfg.get("colab.session", "mdisc-embed")
+    sess = (session or cfg.get("colab.session", "mdisc-embed")).strip()
+    if not sess or sess.startswith("-"):
+        raise ValueError(f"invalid colab session name: {sess!r}")
     gpu = cfg.get("colab.gpu", "L4")
     use_batch = int(batch or cfg.get("colab.batch", 96))
     use_amp = str(amp or cfg.get("colab.amp", "fp16"))
@@ -306,7 +307,7 @@ def run_colab_embed(cfg: Config, smoke_only: bool = False, batch: int | None = N
                 except RuntimeError as e:
                     last_err = e
                     log.warning("round %d: could not allocate %s: %s", rnd + 1, g, str(e)[-160:])
-                    stop_all_colab_sessions(cfg, sess)
+                    stop_named_colab_session(cfg, sess)
             if allocated:
                 break
         if not allocated:
@@ -439,7 +440,7 @@ def run_colab_embed(cfg: Config, smoke_only: bool = False, batch: int | None = N
             result["assembled_counts"] = counts
             shutil.rmtree(ckpt_dir, ignore_errors=True)
     finally:
-        sessions_out, bal1, active = stop_all_colab_sessions(cfg, sess)
+        sessions_out, bal1, active = stop_named_colab_session(cfg, sess)
         result.update({
             "wall_seconds": round(time.time() - t0),
             "sessions_after": sessions_out.strip()[-200:],

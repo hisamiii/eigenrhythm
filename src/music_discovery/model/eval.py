@@ -137,8 +137,8 @@ def run_eval(cfg: Config, out: str = "docs/EVAL.md", variants: list[str] | None 
              epochs: int | None = None) -> dict:
     t0 = time.time()
     torch.set_num_threads(max(1, torch.get_num_threads()))
-    variants = variants or cfg.get("eval.variants", ["mil", "full", "full-no-hardneg", "full-no-infonce",
-                                                     "full-no-grl", "full-no-actr"])
+    variants = variants or cfg.get("eval.variants", ["mil", "p1-full", "p2-clean", "p2-graded",
+                                                     "p2-residual", "p2"])
     epochs = epochs or cfg.get("eval.epochs")
     store = load_store(cfg.path("paths.embeddings_dir"))
     uni = build_universe(cfg, store)
@@ -169,6 +169,8 @@ def run_eval(cfg: Config, out: str = "docs/EVAL.md", variants: list[str] | None 
     sticky = [k for k in prev if uni.plays.get(k) and uni.plays[k][0] >= cutoff]
     sticky_lab = np.array([te_counts[k] >= 2 for k in sticky])
     report["chrono_train"] = {"train_items": len(lab.train_keys), "played": int(np.isfinite(lab.actr).sum()),
+                              "ql_played_before_cutoff": int((lab.ql_plays > 0).sum()),
+                              "ql_skip_neg_before_cutoff": int((lab.skip_penalty > 0).sum()),
                               "hard_negatives": int(lab.hard_neg.sum()), "hn_pairs": len(lab.hn_pairs),
                               "session_pairs": len(lab.session_pairs)}
     act_map = dict(zip(lab.train_keys, lab.actr))
@@ -213,7 +215,9 @@ def run_eval(cfg: Config, out: str = "docs/EVAL.md", variants: list[str] | None 
     report["protocols"].update(ra)
     report["artist_holdout"] = {"held_artists": len(held), "artists_total": len(played_artists),
                                 "held_local_tracks": len(pool), "held_previews": len(st),
-                                "train_items": len(lab_a.train_keys)}
+                                "train_items": len(lab_a.train_keys),
+                                "ql_played_train": int((lab_a.ql_plays > 0).sum()),
+                                "ql_skip_neg_train": int((lab_a.skip_penalty > 0).sum())}
     report["seconds"] = round(time.time() - t0)
     report["variants"] = variants
     Path(cfg.resolve("data/eval_results.json")).write_text(json.dumps(report, indent=2, default=float))
@@ -240,10 +244,19 @@ def _fmt(x, nd=3):
 def write_markdown(cfg: Config, rep: dict, out: str) -> None:
     P = rep["protocols"]
     methods = ["actr-recency", "mean-cosine"] + rep["variants"]
-    names = {"actr-recency": "ACT-R recency only (no audio)", "mean-cosine": "(1) frozen mean-cosine baseline",
-             "mil": "(2) multi-depth perceiver MIL (plain BT)", "full": "(3) full model",
-             "full-no-hardneg": "full minus in-album hard negatives", "full-no-infonce": "full minus session InfoNCE",
-             "full-no-grl": "full minus artist GRL", "full-no-actr": "full minus ACT-R (weights + head)"}
+    names = {"actr-recency": "ACT-R recency only (no audio)",
+             "mean-cosine": "(1) frozen mean-cosine baseline",
+             "mil": "(2) phase 1 perceiver MIL (plain BT)",
+             "p1-full": "(3) phase 1 baseline (d9b5489: hardneg + InfoNCE + GRL)",
+             "p2-clean": "(4) phase 2 step A: drop hardneg + InfoNCE + GRL",
+             "p2-graded": "(5) phase 2 step B: + graded repeat-intensity & skip-ratio",
+             "p2-residual": "(6) phase 2 step C: + residual frozen-proto anchor & reg",
+             "p2": "(7) phase 2 full: + multi-aspect section floor pooling",
+             "full": "phase 2 full",
+             "full-no-hardneg": "full minus in-album hard negatives",
+             "full-no-infonce": "full minus session InfoNCE",
+             "full-no-grl": "full minus artist GRL",
+             "full-no-actr": "full minus ACT-R (weights + head)"}
     L = ["# evaluation", "", f"generated {datetime.now().strftime('%Y-%m-%d %H:%M')} by `mdisc eval` "
          f"({rep['seconds']} s on cpu). raw numbers: `data/eval_results.json`.", "",
          "## data", "",
@@ -251,12 +264,16 @@ def write_markdown(cfg: Config, rep: dict, out: str) -> None:
          f"{rep['preview_items']} previews of songs played on youtube music but not on disk)",
          f"- chronological cutoff: **{rep['cutoff']}** (train on everything before, test on {rep['cutoff']} .. "
          f"{rep['end']})",
-         f"- chrono training set: {rep['chrono_train']['train_items']} items, {rep['chrono_train']['played']} with plays, "
+         f"- chrono training set: {rep['chrono_train']['train_items']} items, {rep['chrono_train']['played']} with YTM plays, "
+         f"{rep['chrono_train'].get('ql_played_before_cutoff', 0)} Quod Libet pre-cutoff played, "
+         f"{rep['chrono_train'].get('ql_skip_neg_before_cutoff', 0)} Quod Libet pre-cutoff skip negatives, "
          f"{rep['chrono_train']['hard_negatives']} in-album hard negatives ({rep['chrono_train']['hn_pairs']} pairs), "
          f"{rep['chrono_train']['session_pairs']} session co-listen pairs",
          f"- unseen-artist holdout: {rep['artist_holdout']['held_artists']} of {rep['artist_holdout']['artists_total']} "
          f"library artists removed from training entirely ({rep['artist_holdout']['held_local_tracks']} local tracks, "
-         f"{rep['artist_holdout']['held_previews']} previews)", "",
+         f"{rep['artist_holdout']['held_previews']} previews; train set has "
+         f"{rep['artist_holdout'].get('ql_played_train', 0)} Quod Libet played and "
+         f"{rep['artist_holdout'].get('ql_skip_neg_train', 0)} Quod Libet skip negatives)", "",
          "every model row is a 5-member deep ensemble (mean of member z-scores). 95% bootstrap intervals in brackets.",
          ""]
     for p, title in [("chrono/all", "chronological, all local tracks (re-listening + discovery)"),
@@ -289,6 +306,8 @@ def write_markdown(cfg: Config, rep: dict, out: str) -> None:
           "- every pool is homogeneous in audio source (only local files, or only previews), so a model cannot "
           "score well by recognising preview audio.",
           "- preview items enter training only once played before the cutoff (their existence implies a play).",
+          "- Quod Libet cumulative counts enter chronological training ONLY when `max(last_played, last_started) < cutoff` "
+          "(zero post-cutoff leakage); ratings carry no timestamp and are excluded from all offline evals.",
           "- ACT-R uses an active-listening clock (gaps capped at 12 h) so export dropouts do not erase memory.",
           "- `actr-recency` is a strong non-audio reference for re-listening; audio models are what matter for "
           "`new`, `sticky` and unseen-artist rows, which is where recommendations of unheard music live.", ""]

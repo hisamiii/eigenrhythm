@@ -4,12 +4,13 @@ per item input: 3 sections (early / peak / late) x [OMAR-RQ 3 layer-group summar
 
   1. SUPERB-style learnable softmax fusion over the 3 OMAR-RQ depth groups (per-group LayerNorm)
   2. concat MuLan -> residual bottleneck projection (1536 -> 256, + MLP block) + section-position embedding
-  3. K=12 learned taste prototype queries cross-attend over the 3 section tokens (gated MIL attention);
-     prototype k scores its pooled vector, track score = tau * LogSumExp_k(s_k / tau). multi-genre taste is
-     a union of prototypes rather than one averaged centroid, and attention weights say which 15 s
-     section matched which prototype.
-  4. heads: ACT-R activation regression, artist classifier behind a gradient reversal layer (GRL) so the
-     embedding cannot cheat by memorising an artist's mastering chain.
+  3. K=12 learned taste prototype queries cross-attend over the 3 section tokens (gated MIL attention)
+  4. multi-aspect section pooling: combines attention-pooled score with per-section mean, peak, smooth
+     worst-section floor, and mild section-variance penalty so one strong drop cannot mask a bad section
+  5. residual anchor mode: `TasteEnsemble` optionally anchors predictions on a calibrated frozen
+     multi-prototype cosine score (`score = z_anchor + alpha * neural_residual`), retaining strong
+     foundation-model generalisation on unseen artists and small-n OOD previews while learning
+     nonlinear taste structure where history supports it
 """
 
 from __future__ import annotations
@@ -38,10 +39,13 @@ def grad_reverse(x: torch.Tensor, lam: float) -> torch.Tensor:
 
 class TasteMember(nn.Module):
     def __init__(self, omar_dim: int = 1024, n_groups: int = 3, mulan_dim: int = 512, dim: int = 256,
-                 hidden: int = 384, prototypes: int = 12, n_artists: int = 1, dropout: float = 0.1,
-                 use_mulan: bool = True, n_sections: int = 3):
+                 hidden: int = 384, prototypes: int = 12, n_artists: int = 1, dropout: float = 0.45,
+                 use_mulan: bool = True, n_sections: int = 3, multi_aspect: bool = True,
+                 floor_tau: float = 0.5):
         super().__init__()
         self.use_mulan = use_mulan
+        self.multi_aspect = multi_aspect
+        self.floor_tau = floor_tau
         self.group_norm = nn.ModuleList([nn.LayerNorm(omar_dim) for _ in range(n_groups)])
         self.group_logits = nn.Parameter(torch.zeros(n_groups))
         self.group_gamma = nn.Parameter(torch.ones(1))
@@ -79,52 +83,115 @@ class TasteMember(nn.Module):
         tok = self.fuse(omar, mulan)                       # (B,S,d)
         k = self.k_proj(tok)
         v = self.v_proj(tok)
+        p_norm = F.normalize(self.protos, dim=-1)          # (K,d)
         logits = torch.einsum("kd,bsd->bks", self.protos, k) / math.sqrt(k.shape[-1])
         gate = torch.sigmoid(self.gate(tok)).transpose(1, 2)   # (B,K,S)
         att = torch.softmax(logits, dim=-1) * gate
         att = att / (att.sum(-1, keepdim=True) + 1e-6)
         z = torch.einsum("bks,bsd->bkd", att, v)           # (B,K,d)
-        s = self.scale * (F.normalize(z, dim=-1) * F.normalize(self.protos, dim=-1)).sum(-1) + self.proto_bias
+        s = self.scale * (F.normalize(z, dim=-1) * p_norm).sum(-1) + self.proto_bias
         tau = self.log_tau.exp().clamp(0.05, 5.0)
-        score = tau * torch.logsumexp(s / tau, dim=-1)     # (B,)
+        s_att = tau * torch.logsumexp(s / tau, dim=-1)     # (B,)
+
+        # per-section quality scores over prototypes: (B,S,K) -> (B,S)
+        v_norm = F.normalize(v, dim=-1)
+        sec_proto = self.scale * torch.einsum("bsd,kd->bsk", v_norm, p_norm) + self.proto_bias
+        sec_scores = tau * torch.logsumexp(sec_proto / tau, dim=-1)  # (B,S)
+
+        if self.multi_aspect and sec_scores.shape[1] > 1:
+            sec_mean = sec_scores.mean(dim=-1)
+            sec_peak = sec_scores.max(dim=-1).values
+            ft = self.floor_tau
+            sec_floor = -ft * torch.logsumexp(-sec_scores / ft, dim=-1)
+            sec_std = sec_scores.std(dim=-1, unbiased=False)
+            score = 0.45 * s_att + 0.25 * sec_mean + 0.10 * sec_peak + 0.20 * sec_floor - 0.05 * sec_std
+        else:
+            score = s_att
+
         p = torch.softmax(s / tau, dim=-1)                 # prototype responsibility
         emb = F.normalize((p.unsqueeze(-1) * z).sum(1), dim=-1)
         sec_att = (p.unsqueeze(-1) * att).sum(1)           # (B,S): which section matched
-        out = {"score": score, "proto_scores": s, "emb": emb, "section_att": sec_att,
-               "actr": self.actr_head(emb).squeeze(-1)}
+        out = {"score": score, "att_score": s_att, "section_scores": sec_scores, "proto_scores": s,
+               "emb": emb, "section_att": sec_att, "actr": self.actr_head(emb).squeeze(-1)}
         out["artist_logits"] = self.artist_head(grad_reverse(emb, grl_lambda))
         return out
 
 
 class TasteEnsemble(nn.Module):
-    def __init__(self, n_members: int = 5, **kw):
+    def __init__(self, n_members: int = 5, anchor_protos: int = 8, **kw):
         super().__init__()
         self.members = nn.ModuleList([TasteMember(**kw) for _ in range(n_members)])
-        self.kw = kw
+        self.kw = dict(kw)
+        self.anchor_protos = anchor_protos
         ng = kw.get("n_groups", 3)
         od = kw.get("omar_dim", 1024)
         md = kw.get("mulan_dim", 512)
+        ad = od + (md if kw.get("use_mulan", True) else 0)
         self.register_buffer("om_mu", torch.zeros(1, 1, ng, od))
         self.register_buffer("om_sd", torch.ones(1, 1, ng, od))
         self.register_buffer("mu_mu", torch.zeros(1, 1, md))
         self.register_buffer("mu_sd", torch.ones(1, 1, md))
+        # frozen multi-prototype anchor buffers (fitted strictly on training split)
+        self.register_buffer("use_anchor", torch.tensor(0.0))
+        self.register_buffer("residual_alpha", torch.tensor(1.0))
+        self.register_buffer("anc_om_mu", torch.zeros(1, 1, od))
+        self.register_buffer("anc_om_sd", torch.ones(1, 1, od))
+        self.register_buffer("anc_centroid", torch.zeros(ad))
+        self.register_buffer("anc_protos", torch.zeros(anchor_protos, ad))
+        self.register_buffer("anc_mu", torch.tensor(0.0))
+        self.register_buffer("anc_sd", torch.tensor(1.0))
+        self.register_buffer("anc_proto_weight", torch.tensor(0.25))
+        self.register_buffer("anc_proto_tau", torch.tensor(0.20))
+
+    def frozen_anchor_scores(self, omar: torch.Tensor, mulan: torch.Tensor) -> torch.Tensor:
+        """calibrated frozen multi-prototype cosine score with multi-aspect section floor."""
+        om_s = (omar.float().mean(dim=2) - self.anc_om_mu) / self.anc_om_sd  # (B,S,od)
+        om_s = F.normalize(om_s, dim=-1)
+        if self.kw.get("use_mulan", True):
+            mu_s = F.normalize(mulan.float(), dim=-1)
+            v_sec = F.normalize(torch.cat([om_s, mu_s], dim=-1), dim=-1)
+        else:
+            v_sec = om_s
+        v_trk = F.normalize(v_sec.mean(dim=1), dim=-1)
+        sg_trk = v_trk @ self.anc_centroid                                   # (B,)
+        sg_sec = v_sec @ self.anc_centroid                                   # (B,S)
+        pw = float(self.anc_proto_weight.item())
+        if pw > 0 and self.anc_protos.abs().sum() > 0:
+            tau = float(self.anc_proto_tau.item())
+            sp_all = torch.einsum("bsd,kd->bsk", v_sec, self.anc_protos)
+            sp_sec = tau * (torch.logsumexp(sp_all / tau, dim=-1) - math.log(self.anc_protos.shape[0]))
+            s_sec = (1.0 - pw) * sg_sec + pw * sp_sec
+        else:
+            s_sec = sg_sec
+        if s_sec.shape[1] > 1:
+            raw = 0.50 * sg_trk + 0.25 * s_sec.mean(dim=1) + 0.10 * s_sec.max(dim=1).values + 0.15 * s_sec.min(dim=1).values
+        else:
+            raw = sg_trk
+        return (raw - self.anc_mu) / (self.anc_sd + 1e-6)
 
     @torch.no_grad()
     def predict(self, omar: torch.Tensor, mulan: torch.Tensor, batch: int = 512) -> dict:
         self.eval()
-        outs = {"mean": [], "std": [], "section_att": [], "emb": [], "members": []}
+        outs = {"section_att": [], "section_scores": [], "emb": [], "members": []}
+        anchored = bool(self.use_anchor.item() > 0.5)
+        alpha = float(self.residual_alpha.item())
         for i in range(0, omar.shape[0], batch):
-            o = (omar[i:i + batch].float() - self.om_mu) / self.om_sd
-            m = (mulan[i:i + batch].float() - self.mu_mu) / self.mu_sd
+            raw_o = omar[i:i + batch].float()
+            raw_m = mulan[i:i + batch].float()
+            o = (raw_o - self.om_mu) / self.om_sd
+            m = (raw_m - self.mu_mu) / self.mu_sd
             res = [mem(o, m) for mem in self.members]
             sc = torch.stack([r["score"] for r in res], 1)       # (B,M)
-            # members are calibrated independently: z-normalise each member over the batch population
-            # is not possible per batch, so we use raw scores here and standardise at the caller
+            if anchored:
+                anc = self.frozen_anchor_scores(raw_o, raw_m).unsqueeze(1)
+                sc = anc + alpha * sc
             outs["members"].append(sc)
             outs["section_att"].append(torch.stack([r["section_att"] for r in res], 0).mean(0))
+            outs["section_scores"].append(torch.stack([r["section_scores"] for r in res], 0).mean(0))
             outs["emb"].append(F.normalize(torch.stack([r["emb"] for r in res], 0).mean(0), dim=-1))
         members = torch.cat(outs["members"])
-        return {"members": members, "section_att": torch.cat(outs["section_att"]), "emb": torch.cat(outs["emb"])}
+        return {"members": members, "section_att": torch.cat(outs["section_att"]),
+                "section_scores": torch.cat(outs["section_scores"]), "emb": torch.cat(outs["emb"])}
 
 
 def n_params(m: nn.Module) -> int:

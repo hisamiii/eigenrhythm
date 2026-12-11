@@ -66,8 +66,86 @@ class Http:
         return {}
 
 
+_KANA_DIGRAPHS = {
+    "きゃ": "kya", "きゅ": "kyu", "きょ": "kyo", "しゃ": "sha", "しゅ": "shu", "しょ": "sho",
+    "ちゃ": "cha", "ちゅ": "chu", "ちょ": "cho", "にゃ": "nya", "にゅ": "nyu", "にょ": "nyo",
+    "ひゃ": "hya", "ひゅ": "hyu", "ひょ": "hyo", "みゃ": "mya", "みゅ": "myu", "みょ": "myo",
+    "りゃ": "rya", "りゅ": "ryu", "りょ": "ryo", "ぎゃ": "gya", "ぎゅ": "gyu", "ぎょ": "gyo",
+    "じゃ": "ja", "じゅ": "ju", "じょ": "jo", "びゃ": "bya", "びゅ": "byu", "びょ": "byo",
+    "ぴゃ": "pya", "ぴゅ": "pyu", "ぴょ": "pyo", "ふぁ": "fa", "ふぃ": "fi", "ふぇ": "fe",
+    "ふぉ": "fo", "てぃ": "ti", "でぃ": "di", "ヴぁ": "va", "ヴぃ": "vi", "ヴぇ": "ve", "ヴぉ": "vo",
+}
+_KANA_MONO = {
+    "あ": "a", "い": "i", "う": "u", "え": "e", "お": "o",
+    "か": "ka", "き": "ki", "く": "ku", "け": "ke", "こ": "ko",
+    "さ": "sa", "し": "shi", "す": "su", "せ": "se", "そ": "so",
+    "た": "ta", "ち": "chi", "つ": "tsu", "て": "te", "と": "to",
+    "な": "na", "に": "ni", "ぬ": "nu", "ね": "ne", "の": "no",
+    "は": "ha", "ひ": "hi", "ふ": "fu", "へ": "he", "ほ": "ho",
+    "ま": "ma", "み": "mi", "む": "mu", "め": "me", "も": "mo",
+    "や": "ya", "ゆ": "yu", "よ": "yo", "ら": "ra", "り": "ri", "る": "ru", "れ": "re", "ろ": "ro",
+    "わ": "wa", "を": "wo", "ん": "n", "が": "ga", "ぎ": "gi", "ぐ": "gu", "げ": "ge", "ご": "go",
+    "ざ": "za", "じ": "ji", "ず": "zu", "ぜ": "ze", "ぞ": "zo",
+    "だ": "da", "ぢ": "ji", "づ": "zu", "で": "de", "ど": "do",
+    "ば": "ba", "び": "bi", "ぶ": "bu", "べ": "be", "ぼ": "bo",
+    "ぱ": "pa", "ぴ": "pi", "ぷ": "pu", "ぺ": "pe", "ぽ": "po",
+    "ぁ": "a", "ぃ": "i", "ぅ": "u", "ぇ": "e", "ぉ": "o", "ゃ": "ya", "ゅ": "yu", "ょ": "yo", "ー": "",
+}
+_LATIN_STOP = {"remix", "original", "version", "extended", "radio", "instrumental", "intro", "outro",
+               "theme", "music", "sound", "world", "night", "dream", "heart", "light", "dance",
+               "party", "super", "hyper", "ultra", "mega", "hardcore", "techno", "trance", "house", "album"}
+
+
+def _kana_romaji(s: str) -> str:
+    # map katakana (U+30A1..U+30F6) to hiragana (U+3041..U+3096) and separate Latin/kana boundaries
+    hira = "".join(chr(ord(ch) - 0x60) if 0x30A1 <= ord(ch) <= 0x30F6 else ch for ch in s)
+    hira = re.sub(r"([a-zA-Z0-9])([\u3040-\u309f])", r"\1 \2", hira)
+    hira = re.sub(r"([\u3040-\u309f])([a-zA-Z0-9])", r"\1 \2", hira)
+    out: list[str] = []
+    i = 0
+    while i < len(hira):
+        if hira[i] == "っ" and i + 1 < len(hira):
+            nxt = _KANA_DIGRAPHS.get(hira[i + 1:i + 3]) or _KANA_MONO.get(hira[i + 1], "")
+            if nxt:
+                out.append(nxt[0])
+            i += 1
+            continue
+        di = _KANA_DIGRAPHS.get(hira[i:i + 2])
+        if di is not None:
+            out.append(di)
+            i += 2
+            continue
+        mo = _KANA_MONO.get(hira[i])
+        if mo is not None:
+            out.append(mo)
+        else:
+            out.append(hira[i])
+        i += 1
+    return re.sub(r"[^a-z0-9]+", " ", "".join(out).casefold()).strip()
+
+
+def _cross_script_same_title(known: str, cand: str) -> bool:
+    """detect translated/romanized same-artist duplicates (e.g. 超MANJIラッシュ vs Super Manji Rush)."""
+    # only trigger when one title contains non-ASCII characters and the other is ASCII-ish
+    if known.isascii() == cand.isascii():
+        return False
+    rk, rc = _kana_romaji(known), _kana_romaji(cand)
+    if not rk or not rc:
+        return False
+    if min(len(rk), len(rc)) >= 6 and fuzz.ratio(rk, rc) >= 74:
+        return True
+    if min(len(rk), len(rc)) >= 8 and fuzz.partial_ratio(rk, rc) >= 82:
+        return True
+    # distinctive shared Latin token (>= 5 chars, non-generic) plus romanized similarity
+    tk = {w for w in rk.split() if len(w) >= 5 and w not in _LATIN_STOP}
+    tc = {w for w in rc.split() if len(w) >= 5 and w not in _LATIN_STOP}
+    if tk & tc and fuzz.partial_ratio(rk, rc) >= 65:
+        return True
+    return False
+
+
 class HeardIndex:
-    """everything the user already has or has played: local files + full youtube history."""
+    """everything the user already has or has played: local files + full youtube + last.fm history."""
 
     def __init__(self, con):
         self.pairs: set[tuple[str, str]] = set()
@@ -79,9 +157,17 @@ class HeardIndex:
         for r in con.execute("SELECT norm_artist, norm_title, title FROM ytm_plays WHERE is_music > 0"):
             self._add(r["norm_artist"], r["norm_title"])
             self._add("", norm_title(r["title"]))
+        lfm_artists: set[str] = set()
+        for r in con.execute("SELECT artist, norm_artist, norm_title, title FROM lastfm_scrobbles"):
+            for a in {r["norm_artist"], *split_artists(r["artist"])}:
+                if a:
+                    self._add(a, r["norm_title"])
+                    lfm_artists.add(a)
+            self._add("", r["norm_title"])
         self.library_artists = {norm_artist(r["artist"]) for r in rows} | {
             a for r in rows for a in split_artists(r["artist"])}
         self.library_artists.discard("")
+        self.heard_artists = self.library_artists | lfm_artists
 
     def _add(self, a: str, t: str) -> None:
         if not t:
@@ -96,7 +182,7 @@ class HeardIndex:
             if (a, t) in self.pairs:
                 return True
             for known in self.by_artist.get(a, []):
-                if fuzz.ratio(known, t) >= 90:
+                if fuzz.ratio(known, t) >= 90 or _cross_script_same_title(known, t):
                     return True
         return ("", t) in self.pairs and len(t) > 12  # long exact title seen in yt history
 
@@ -226,26 +312,39 @@ def download_preview(client: httpx.Client, url: str, dest: Path) -> bool:
     return False
 
 
-def harvest(cfg: Config, download: bool = True, transport: httpx.BaseTransport | None = None) -> dict:
+def harvest(cfg: Config, download: bool = True, transport: httpx.BaseTransport | None = None,
+            mode: str = "graph", include_slskd: bool = False) -> dict:
+    """harvest unheard candidate previews.
+
+    mode='graph' (default): genre-agnostic underground graph crawler (MusicBrainz label & compilation
+    co-appearance + 2-hop artist neighborhood + TF-IDF niche-tag discovery + known-artist deep cuts).
+    mode='legacy': original Deezer artist-top + configured outside_genres playlist crawler."""
     con = connect(cfg.path("paths.db"))
     http = Http(cfg.get("harvest.user_agent"), transport=transport)
-    heard = HeardIndex(con)
-    artists = library_artists_ranked(con, int(cfg.get("harvest.deep_cut_artists", 60)))
-    cands = harvest_deep_cuts(http, cfg, heard, artists) + harvest_outside(http, cfg, heard)
-    # global dedup across buckets
-    seen, uniq = set(), []
-    for c in cands:
-        key = (norm_artist(c["artist"]), norm_title(c["title"]))
-        if key in seen:
-            continue
-        seen.add(key)
-        uniq.append(c)
+    graph_stats: dict = {}
+    if mode == "graph":
+        from music_discovery.harvest.graph import harvest_graph
+        uniq, graph_stats = harvest_graph(cfg, http=http, include_slskd=include_slskd, transport=transport)
+        artists_queried = graph_stats.get("two_hop", {}).get("seeds_walked", 0)
+    else:
+        heard = HeardIndex(con)
+        artists = library_artists_ranked(con, int(cfg.get("harvest.deep_cut_artists", 60)))
+        artists_queried = len(artists)
+        cands = harvest_deep_cuts(http, cfg, heard, artists) + harvest_outside(http, cfg, heard)
+        seen, uniq = set(), []
+        for c in cands:
+            key = (norm_artist(c["artist"]), norm_title(c["title"]))
+            if key in seen:
+                continue
+            seen.add(key)
+            uniq.append(c)
     now = time.time()
     for c in uniq:
         con.execute(
             "INSERT INTO candidates (source, source_id, bucket, query, artist, title, album, duration, link, "
             "preview_url, norm_artist, norm_title, harvested_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?) "
-            "ON CONFLICT(source, source_id) DO UPDATE SET preview_url=excluded.preview_url",
+            "ON CONFLICT(source, source_id) DO UPDATE SET preview_url=excluded.preview_url, "
+            "bucket=excluded.bucket, query=excluded.query",
             (c["source"], c["source_id"], c["bucket"], c["query"], c["artist"], c["title"], c["album"],
              c["duration"], c["link"], c["preview_url"], norm_artist(c["artist"]), norm_title(c["title"]), now))
     con.commit()
@@ -253,7 +352,7 @@ def harvest(cfg: Config, download: bool = True, transport: httpx.BaseTransport |
     if download:
         pdir = cfg.path("paths.previews_dir")
         pdir.mkdir(parents=True, exist_ok=True)
-        rows = con.execute("SELECT id, source, preview_url FROM candidates WHERE preview_path IS NULL").fetchall()
+        rows = con.execute("SELECT id, source, preview_url FROM candidates WHERE preview_path IS NULL AND preview_url IS NOT NULL").fetchall()
 
         def dl(r):
             ext = ".m4a" if r["source"] == "itunes" else ".mp3"
@@ -269,4 +368,8 @@ def harvest(cfg: Config, download: bool = True, transport: httpx.BaseTransport |
     by_bucket = dict(con.execute(
         "SELECT bucket, COUNT(*) FROM candidates WHERE preview_path IS NOT NULL GROUP BY 1").fetchall())
     con.close()
-    return {"artists_queried": len(artists), "harvested": len(uniq), "downloaded": n_dl, "with_preview": by_bucket}
+    res = {"mode": mode, "artists_queried": artists_queried, "harvested": len(uniq), "downloaded": n_dl,
+           "with_preview": by_bucket}
+    if graph_stats:
+        res["graph"] = graph_stats
+    return res

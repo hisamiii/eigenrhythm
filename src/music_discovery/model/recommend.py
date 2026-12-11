@@ -65,8 +65,11 @@ def candidate_rows(con, bucket: str) -> list[dict]:
     return [dict(r) for r in con.execute(q, (bucket,))]
 
 
-def rank_bucket(con, bucket: str, n: int, explore: bool = True, seed: int | None = None) -> list[dict]:
+def rank_bucket(con, bucket: str, n: int, explore: bool = True, seed: int | None = None,
+                heard=None) -> list[dict]:
     rows = [r for r in candidate_rows(con, bucket) if r["status"] != "deleted"]
+    if heard is not None:
+        rows = [r for r in rows if not heard.heard(r["artist"] or "", r["title"] or "")]
     if not rows:
         return []
     mu = np.array([r["mean"] for r in rows])
@@ -94,27 +97,29 @@ def rank_bucket(con, bucket: str, n: int, explore: bool = True, seed: int | None
 
 
 def write_demo_recommendations(cfg: Config, out: str = "data/demo_recommendations.json", n: int = 20) -> dict:
+    from music_discovery.harvest.previews import HeardIndex
     from music_discovery.model.data import load_store
     con = connect(cfg.path("paths.db"))
+    heard = HeardIndex(con)
     store = load_store(cfg.path("paths.embeddings_dir"))
     meta_p = cfg.path("paths.models_dir") / "taste_ensemble.json"
     meta = json.loads(meta_p.read_text()) if meta_p.exists() else {}
     result = {"generated": time.strftime("%Y-%m-%d %H:%M"), "model_version": meta.get("version"),
               "ranking": "pure exploitation (ensemble mean z-score); the live api uses thompson sampling"}
-    for bucket, name in (("deep_cut", "deep_cuts"), ("outside", "outside_jcore")):
-        picks = rank_bucket(con, bucket, n, explore=False)
+    for bucket, name in (("deep_cut", "deep_cuts"), ("outside", "outside_scene")):
+        picks = rank_bucket(con, bucket, n, explore=False, heard=heard)
         tags = zero_shot_tags(cfg, store, [f"candidate:{p['id']}" for p in picks])
         result[name] = [{
             "rank": i + 1, "artist": p["artist"], "title": p["title"], "album": p["album"], "link": p["link"],
             "seed": p["query"], "score_z": round(p["mean"], 3), "uncertainty": round(p["std"], 3),
             "best_section": SECTIONS[p["best_section"]], "tags": tags.get(f"candidate:{p['id']}", []),
         } for i, p in enumerate(picks)]
-        result[f"{name}_pool"] = con.execute(
-            "SELECT COUNT(*) FROM candidates c JOIN scores s ON s.item_type='candidate' AND s.item_id=c.id "
-            "WHERE c.bucket=?", (bucket,)).fetchone()[0]
+        unheard_pool = [r for r in candidate_rows(con, bucket)
+                        if r["status"] != "deleted" and not heard.heard(r["artist"] or "", r["title"] or "")]
+        result[f"{name}_pool"] = len(unheard_pool)
     con.close()
     p = cfg.resolve(out)
     Path(p).parent.mkdir(parents=True, exist_ok=True)
     Path(p).write_text(json.dumps(result, indent=2, ensure_ascii=False))
-    return {"out": str(p), "deep_cuts": len(result["deep_cuts"]), "outside_jcore": len(result["outside_jcore"]),
-            "pools": [result["deep_cuts_pool"], result["outside_jcore_pool"]]}
+    return {"out": str(p), "deep_cuts": len(result["deep_cuts"]), "outside_scene": len(result["outside_scene"]),
+            "pools": [result["deep_cuts_pool"], result["outside_scene_pool"]]}

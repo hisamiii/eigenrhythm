@@ -7,6 +7,8 @@ music_dir = "~/Music"
 data_dir = "data"
 db = "data/library.db"
 takeout_watch_history = "data/takeout/extracted/Takeout/YouTube and YouTube Music/history/watch-history.html"
+# optional local Quod Libet pickle DB (e.g. "~/.config/quodlibet/songs"); leave empty if unused
+quodlibet_songs = ""
 chunks_dir = "data/chunks"
 previews_dir = "data/previews"
 embeddings_dir = "data/embeddings"
@@ -76,11 +78,28 @@ seed = 7
 [harvest]
 deezer_base = "https://api.deezer.com"
 itunes_base = "https://itunes.apple.com"
-deep_cut_artists = 60
-deep_cuts_per_artist = 4
-outside_genres = ["neurofunk", "melodic frenchcore", "acid trance", "complextro", "uk hardcore", "breakcore", "idm"]
+musicbrainz_base = "https://musicbrainz.org/ws/2"
+# optional file holding a Discogs personal access token for extra indie-label graph coverage
+discogs_token_file = ""
+deep_cut_artists = 50
+deep_cuts_per_artist = 3
+# genre-agnostic underground graph crawler parameters (zero hardcoded genres/labels)
+mb_max_labels = 16
+mb_max_compilations = 18
+mb_max_label_releases = 4000
+max_per_label = 32
+hop_seed_artists = 32
+max_artist_fans = 400000
+max_hop1_artists = 55
+max_hop2_artists = 95
+niche_tag_count = 12
+outside_per_tag = 28
+graph_per_artist = 3
+global_max_per_artist = 4
+# optional legacy playlist genre overrides (unused in default graph mode)
+outside_genres = []
 outside_per_genre = 22
-user_agent = "music-discovery/0.1 (+https://github.com/)"
+user_agent = "music-discovery/0.2 (+https://github.com/)"
 
 [slskd]
 url = "http://localhost:5030"
@@ -102,4 +121,4 @@ crate_size = 30
 # fraction of matched local plays (most recent) held out for the chronological test
 test_fraction = 0.3
 epochs = 20
-variants = ["mil", "full", "full-no-hardneg", "full-no-infonce", "full-no-grl", "full-no-actr"]
+variants = ["mil", "p1-full", "p2-clean", "p2-graded", "p2-residual", "p2"]

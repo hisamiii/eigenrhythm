@@ -33,8 +33,18 @@ CRATES = {"daily": "Daily Crate", "deep-cuts": "Deep Cuts", "outside-jcore": "Ou
 
 class Feedback(BaseModel):
     id: str               # "t123" (local track) or "c45" (candidate preview)
-    action: str           # star | like | skip | dislike | promote | delete | play
+    action: str           # played | completed | skipped | star | like | skip | dislike | promote | delete | love | meh | hate
     value: float | None = None
+    crate: str | None = None
+    listened_seconds: float | None = None
+    duration_seconds: float | None = None
+
+
+class ListenEvent(BaseModel):
+    id: str               # "t123" (local track) or "c45" (candidate preview)
+    event: str = "played"  # played | completed | skipped
+    listened_seconds: float | None = None
+    duration_seconds: float | None = None
     crate: str | None = None
 
 
@@ -139,22 +149,24 @@ class Engine:
 
     # ---------------------------------------------------------------- crates
     def crate(self, name: str, n: int | None = None, day: str | None = None) -> list[dict]:
+        from music_discovery.harvest.previews import HeardIndex
         n = n or int(self.cfg.get("server.crate_size", 30))
         day = day or dt.date.today().isoformat()
         seed = int(day.replace("-", ""))  # a crate is stable for the whole day
         con = self.con()
         try:
+            heard = HeardIndex(con)
             if name == "deep-cuts":
-                rows = rank_bucket(con, "deep_cut", n, seed=seed)
+                rows = rank_bucket(con, "deep_cut", n, seed=seed, heard=heard)
                 keys = [("candidate", r["id"]) for r in rows]
-            elif name == "outside-jcore":
-                rows = rank_bucket(con, "outside", n, seed=seed)
+            elif name in ("outside-jcore", "outside-scene"):
+                rows = rank_bucket(con, "outside", n, seed=seed, heard=heard)
                 keys = [("candidate", r["id"]) for r in rows]
             elif name == "rediscover":
                 keys = self._rediscover(con, n, seed)
             elif name == "daily":
-                d = rank_bucket(con, "deep_cut", max(1, int(n * 0.4)), seed=seed)
-                o = rank_bucket(con, "outside", max(1, int(n * 0.3)), seed=seed + 1)
+                d = rank_bucket(con, "deep_cut", max(1, int(n * 0.4)), seed=seed, heard=heard)
+                o = rank_bucket(con, "outside", max(1, int(n * 0.3)), seed=seed + 1, heard=heard)
                 r = self._rediscover(con, n - len(d) - len(o), seed + 2)
                 keys = _interleave([("candidate", x["id"]) for x in d], [("candidate", x["id"]) for x in o], r)
             else:
@@ -338,7 +350,9 @@ def create_app(cfg: Config | None = None, engine: Engine | None = None) -> FastA
         t, i = parse_fid(fb.id)
         con = eng.con()
         try:
-            res = bandit.record_feedback(con, t, i, fb.action, fb.value, fb.crate)
+            res = bandit.record_feedback(con, t, i, fb.action, fb.value, fb.crate,
+                                         listened_seconds=fb.listened_seconds,
+                                         duration_seconds=fb.duration_seconds)
         except ValueError as e:
             raise HTTPException(400, str(e)) from e
         finally:
@@ -362,6 +376,20 @@ def create_app(cfg: Config | None = None, engine: Engine | None = None) -> FastA
                 removed.append(qf.name)
             res["removed"] = removed
         return res
+
+    @app.post("/api/events", dependencies=[Depends(auth)])
+    def listen_event(ev: ListenEvent):
+        """implicit player event endpoint (completions / partial plays / early skips)."""
+        t, i = parse_fid(ev.id)
+        con = eng.con()
+        try:
+            return bandit.record_feedback(con, t, i, ev.event, None, ev.crate,
+                                          listened_seconds=ev.listened_seconds,
+                                          duration_seconds=ev.duration_seconds)
+        except ValueError as e:
+            raise HTTPException(400, str(e)) from e
+        finally:
+            con.close()
 
     @app.get("/api/staging", dependencies=[Depends(auth)])
     def staging_list():

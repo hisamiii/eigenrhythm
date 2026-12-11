@@ -104,6 +104,10 @@ class SlskdClient:
     def downloads(self) -> list[dict]:
         return self._ok(self.http.get("/transfers/downloads")).json()
 
+    def browse_user(self, username: str) -> dict:
+        """fetch a peer's shared directory listing from slskd."""
+        return self._ok(self.http.get(f"/users/{username}/browse")).json()
+
 
 def parse_responses(responses: list[dict]) -> list[Candidate]:
     out = []

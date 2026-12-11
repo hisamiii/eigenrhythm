@@ -20,6 +20,23 @@ from music_discovery.textnorm import norm_artist, split_artists
 
 log = logging.getLogger(__name__)
 
+# implicit + optional explicit feedback weights (net shift on taste intensity)
+FEEDBACK_WEIGHTS = {
+    "love": 2.5,
+    "star": 1.5,
+    "promote": 1.5,
+    "like": 1.0,
+    "completed": 0.75,
+    "played": 0.35,
+    "play": 0.25,
+    "meh": -0.75,
+    "skip": -0.75,
+    "skipped": -1.0,
+    "dislike": -1.5,
+    "hate": -2.5,
+    "delete": -2.5,
+}
+
 
 @dataclass
 class EmbeddingStore:
@@ -83,8 +100,9 @@ class Universe:
     group: list[str | None]            # album folder for local tracks (hard negatives)
     plays: dict[str, list[int]]        # key -> sorted play timestamps
     all_plays: list[tuple[int, str | None]]  # every music play (matched or not), for sessions + active clock
-    feedback: dict[str, float]         # key -> net explicit feedback (+star / -skip)
+    feedback: dict[str, float]         # key -> net implicit/explicit feedback (+play/star / -skip)
     all_artists: list[set[str]] = field(default_factory=list)  # all credited artists (for leak-free holdout)
+    quodlibet: dict[str, dict] = field(default_factory=dict)   # key -> {play_count, skip_count, last_played, last_started, rating}
 
 
 def build_universe(cfg: Config, store: EmbeddingStore) -> Universe:
@@ -124,15 +142,25 @@ def build_universe(cfg: Config, store: EmbeddingStore) -> Universe:
     hp = {pid: f"candidate:{cid}" for pid, cid in con.execute("SELECT play_id, candidate_id FROM history_plays")}
     pm = {pid: f"track:{tid}" for pid, tid in con.execute("SELECT play_id, track_id FROM play_matches WHERE source='ytm'")}
     allp = [(ts, pm.get(pid) or hp.get(pid)) for pid, ts in con.execute("SELECT id, ts FROM ytm_plays WHERE is_music > 0")]
-    allp += [(ts, f"track:{tid}") for tid, ts in con.execute(
-        "SELECT track_id, ts FROM play_matches WHERE source='lastfm'")]
+    lfm_pm = {pid: f"track:{tid}" for pid, tid in con.execute(
+        "SELECT play_id, track_id FROM play_matches WHERE source='lastfm'")}
+    allp += [(ts, lfm_pm.get(pid)) for pid, ts in con.execute("SELECT id, ts FROM lastfm_scrobbles")]
     allp.sort(key=lambda p: p[0])
     fb: dict[str, float] = defaultdict(float)
     for t, i, action, value in con.execute("SELECT item_type, item_id, action, value FROM feedback"):
-        delta = {"star": 1.0, "like": 1.0, "promote": 1.0, "skip": -0.5, "dislike": -1.0, "delete": -1.0}.get(action, 0.0)
+        delta = FEEDBACK_WEIGHTS.get(action, 0.0)
         fb[f"{t}:{i}"] += delta if value is None else delta * float(value)
+    ql: dict[str, dict] = {}
+    for r in con.execute("SELECT track_id, play_count, skip_count, last_played, last_started, rating FROM quodlibet_tracks"):
+        ql[f"track:{r['track_id']}"] = {
+            "play_count": int(r["play_count"] or 0),
+            "skip_count": int(r["skip_count"] or 0),
+            "last_played": int(r["last_played"]) if r["last_played"] else 0,
+            "last_started": int(r["last_started"]) if r["last_started"] else 0,
+            "rating": float(r["rating"]) if r["rating"] is not None else None,
+        }
     con.close()
-    return Universe(keys, np.array(source), artist, group, dict(plays), allp, dict(fb), all_artists)
+    return Universe(keys, np.array(source), artist, group, dict(plays), allp, dict(fb), all_artists, ql)
 
 
 @dataclass
@@ -146,13 +174,19 @@ class SplitLabels:
     n_artists: int
     session_pairs: list[tuple[int, int, float]]   # indices into train_keys
     hn_pairs: list[tuple[int, int]]               # (high-play sibling, hard negative)
+    intensity: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=np.float64))
+    skip_penalty: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=np.float64))
+    n_days: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=np.int64))
+    ql_plays: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=np.int64))
+    ql_skips: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=np.int64))
+    artist_names: list[str] = field(default_factory=list)
 
 
 def make_labels(cfg: Config, uni: Universe, cutoff: int, exclude_artists: set[str] | None = None,
-                include_feedback: bool = True) -> SplitLabels:
+                include_feedback: bool = True, include_quodlibet: bool = True) -> SplitLabels:
     """labels from plays strictly before `cutoff`. preview (history) items only enter training once they
     have been played before the cutoff: their mere existence implies a play, so including them earlier
-    would leak the future."""
+    would leak the future. Quod Libet cumulative stats only enter when max(last_played, last_started) < cutoff."""
     exclude_artists = exclude_artists or set()
     decay = float(cfg.get("listening.actr_decay", 0.5))
     cap_h = float(cfg.get("listening.active_gap_cap_hours", 12))
@@ -174,13 +208,69 @@ def make_labels(cfg: Config, uni: Universe, cutoff: int, exclude_artists: set[st
     clock_plays = [(t, k or "_") for t, k in uni.all_plays if t < cutoff]
     act_map = _actr_with_clock(clock_plays, played, cutoff, decay, cap_h)
     actr = np.array([act_map.get(k, -np.inf) for k in keys], dtype=np.float64)
-    n_plays = np.array([sum(1 for t in uni.plays.get(k, []) if t < cutoff) for k in keys])
-    if include_feedback and uni.feedback:
-        for k, v in uni.feedback.items():
-            if k in kidx and v != 0:
-                j = kidx[k]
-                base = actr[j] if np.isfinite(actr[j]) else -6.0
-                actr[j] = base + v  # explicit feedback shifts memory activation
+    n_plays = np.array([sum(1 for t in uni.plays.get(k, []) if t < cutoff) for k in keys], dtype=np.int64)
+    n_days = np.array([len({t // 86400 for t in uni.plays.get(k, []) if t < cutoff}) for k in keys], dtype=np.int64)
+
+    # Quod Libet leak-free integration: only use rows whose latest play/start event is strictly before cutoff
+    ql_plays = np.zeros(len(keys), dtype=np.int64)
+    ql_skips = np.zeros(len(keys), dtype=np.int64)
+    ql_rating = np.full(len(keys), np.nan, dtype=np.float64)
+    if include_quodlibet and uni.quodlibet:
+        for j, k in enumerate(keys):
+            q = uni.quodlibet.get(k)
+            if not q:
+                continue
+            last_ev = max(q["last_played"], q["last_started"])
+            if 0 < last_ev < cutoff:
+                ql_plays[j] = q["play_count"]
+                ql_skips[j] = q["skip_count"]
+            if include_feedback and q["rating"] is not None:
+                # ratings carry no timestamp in Quod Libet, so only include in production / feedback-enabled runs
+                ql_rating[j] = q["rating"]
+
+    # graded implicit repeat-intensity + skip-ratio penalty
+    fin_actr = np.isfinite(actr)
+    z_act = np.zeros(len(keys), dtype=np.float64)
+    if fin_actr.sum() > 1:
+        a = actr[fin_actr]
+        z_act[fin_actr] = (a - a.mean()) / (a.std() + 1e-6)
+    rec = 1.0 / (1.0 + np.exp(-np.clip(z_act, -4.0, 4.0)))
+
+    total_plays = n_plays + ql_plays
+    skip_pen = np.zeros(len(keys), dtype=np.float64)
+    for j in range(len(keys)):
+        sc = int(ql_skips[j])
+        if sc <= 0:
+            continue
+        tot = int(total_plays[j]) + sc
+        ratio = sc / max(tot, 1)
+        if (total_plays[j] == 0 and sc >= 1) or (sc >= 2 and ratio > 0.55):
+            skip_pen[j] = max(0.0, (ratio - 0.5) * 2.0) * np.log1p(sc)
+
+    intensity = np.zeros(len(keys), dtype=np.float64)
+    for j in range(len(keys)):
+        tp = int(total_plays[j])
+        if tp > 0:
+            # combine repeat volume, multi-day stickiness, and gentle ACT-R recency
+            rec_term = rec[j] if fin_actr[j] else 0.35
+            days_eff = max(int(n_days[j]), 1 if ql_plays[j] == 0 else min(int(ql_plays[j]), 2))
+            pos = np.log1p(tp) + 0.65 * np.log1p(max(days_eff - 1, 0)) + 0.55 * rec_term
+            intensity[j] = pos - skip_pen[j]
+        elif skip_pen[j] > 0:
+            intensity[j] = -skip_pen[j]
+
+    if include_feedback:
+        for j in range(len(keys)):
+            if np.isfinite(ql_rating[j]):
+                intensity[j] += (ql_rating[j] - 0.5) * 4.0
+        if uni.feedback:
+            for k, v in uni.feedback.items():
+                if k in kidx and v != 0:
+                    j = kidx[k]
+                    base = actr[j] if np.isfinite(actr[j]) else -6.0
+                    actr[j] = base + v  # explicit/implicit feedback shifts memory activation
+                    intensity[j] += v
+
     # hard negatives by album folder (local tracks only)
     pc = {}
     folder_of = {}
@@ -213,7 +303,9 @@ def make_labels(cfg: Config, uni: Universe, cutoff: int, exclude_artists: set[st
         cnt[a] += 1
     amap = {a: n + 1 for n, a in enumerate(sorted(a for a, c in cnt.items() if c >= 3))}
     artist_ids = np.array([amap.get(a, 0) for a in arts])
-    return SplitLabels(keys, actr, n_plays, hard, uni.source[keep], artist_ids, len(amap) + 1, sp, hn_pairs)
+    return SplitLabels(keys, actr, n_plays, hard, uni.source[keep], artist_ids, len(amap) + 1, sp, hn_pairs,
+                       intensity=intensity, skip_penalty=skip_pen, n_days=n_days,
+                       ql_plays=ql_plays, ql_skips=ql_skips, artist_names=arts)
 
 
 def _actr_with_clock(clock_plays, played, cutoff, decay, cap_h) -> dict[str, float]:
@@ -246,4 +338,4 @@ def _hard_negs(pc: dict[int, int], folder_of: dict[int, str], max_plays: int, si
 
 # re-exported for callers that want the db-level helpers
 __all__ = ["EmbeddingStore", "load_store", "build_universe", "make_labels", "Universe", "SplitLabels",
-           "compute_actr", "hard_negatives"]
+           "FEEDBACK_WEIGHTS", "compute_actr", "hard_negatives"]

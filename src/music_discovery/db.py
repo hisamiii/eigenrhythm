@@ -35,7 +35,7 @@ CREATE INDEX IF NOT EXISTS idx_ytm_ts ON ytm_plays(ts);
 CREATE TABLE IF NOT EXISTS lastfm_scrobbles (
     id INTEGER PRIMARY KEY,
     ts INTEGER NOT NULL,
-    artist TEXT, album TEXT, title TEXT, mbid TEXT,
+    artist TEXT, album TEXT, title TEXT, mbid TEXT, album_mbid TEXT,
     norm_artist TEXT, norm_title TEXT,
     UNIQUE(ts, artist, title)
 );
@@ -110,6 +110,22 @@ CREATE TABLE IF NOT EXISTS chunks (
     PRIMARY KEY (item_type, item_id, k)
 );
 
+CREATE TABLE IF NOT EXISTS quodlibet_tracks (
+    track_id INTEGER PRIMARY KEY REFERENCES tracks(id),
+    play_count INTEGER NOT NULL DEFAULT 0,
+    skip_count INTEGER NOT NULL DEFAULT 0,
+    last_played INTEGER,
+    last_started INTEGER,
+    added INTEGER,
+    rating REAL,
+    label TEXT,
+    mb_artist_id TEXT,
+    mb_album_id TEXT,
+    mb_track_id TEXT,
+    genre TEXT,
+    imported_at REAL
+);
+
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
 """
 
@@ -122,6 +138,10 @@ def connect(path: str | Path) -> sqlite3.Connection:
     con.execute("PRAGMA journal_mode=WAL")
     con.execute("PRAGMA foreign_keys=ON")
     con.executescript(SCHEMA)
+    # additive migration for existing DBs
+    cols = {r[1] for r in con.execute("PRAGMA table_info(lastfm_scrobbles)")}
+    if "album_mbid" not in cols:
+        con.execute("ALTER TABLE lastfm_scrobbles ADD COLUMN album_mbid TEXT")
     return con
 
 

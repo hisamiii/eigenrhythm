@@ -32,6 +32,11 @@ def cmd_lastfm(cfg, args):
         _print(lastfm.sync_api(cfg, pages=args.pages))
 
 
+def cmd_quodlibet(cfg, args):
+    from music_discovery.ingest.quodlibet import import_quodlibet
+    _print(import_quodlibet(cfg, args.path))
+
+
 def cmd_match(cfg, args):
     from music_discovery.ingest.matching import run_matching
     _print(run_matching(cfg))
@@ -44,7 +49,7 @@ def cmd_chunks(cfg, args):
 
 def cmd_harvest(cfg, args):
     from music_discovery.harvest.previews import harvest
-    _print(harvest(cfg, download=not args.no_download))
+    _print(harvest(cfg, download=not args.no_download, mode=args.mode, include_slskd=args.slskd_neighbors))
 
 
 def cmd_harvest_history(cfg, args):
@@ -64,7 +69,7 @@ def cmd_embed_local(cfg, args):
 
 def cmd_colab_embed(cfg, args):
     from music_discovery.audio.colab_bulk import run_colab_embed
-    _print(run_colab_embed(cfg, smoke_only=args.smoke_only, batch=args.batch, amp=args.amp))
+    _print(run_colab_embed(cfg, smoke_only=args.smoke_only, batch=args.batch, amp=args.amp, session=args.session))
 
 
 def cmd_daily(cfg, args):
@@ -132,13 +137,18 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--csv")
     p.add_argument("--pages", type=int, default=0, help="0 = all")
     p.set_defaults(fn=cmd_lastfm)
+    p = sub.add_parser("quodlibet", help="import local Quod Libet songs DB (plays, skips, ratings, MBIDs, labels)")
+    p.add_argument("path", nargs="?")
+    p.set_defaults(fn=cmd_quodlibet)
     p = sub.add_parser("match", help="match plays to tracks, compute ACT-R, sessions, hard negatives")
     p.set_defaults(fn=cmd_match)
     p = sub.add_parser("chunks", help="pack 3 structural 15 s opus chunks per track")
     p.add_argument("--limit", type=int)
     p.set_defaults(fn=cmd_chunks)
-    p = sub.add_parser("harvest", help="harvest unheard 30 s previews")
+    p = sub.add_parser("harvest", help="harvest unheard 30 s previews via genre-agnostic underground graph")
     p.add_argument("--no-download", action="store_true")
+    p.add_argument("--mode", choices=["graph", "legacy"], default="graph")
+    p.add_argument("--slskd-neighbors", action="store_true", help="also sample candidates from Soulseek taste-neighbor peers")
     p.set_defaults(fn=cmd_harvest)
     p = sub.add_parser("harvest-history", help="previews for played songs that are not on disk (training)")
     p.add_argument("--max-singles", type=int)
@@ -148,10 +158,11 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("embed-local", help="embed new chunks/previews locally (daily upkeep)")
     p.add_argument("what", choices=["library", "candidates", "all"], default="all", nargs="?")
     p.set_defaults(fn=cmd_embed_local)
-    p = sub.add_parser("colab-embed", help="optional one-time bulk embedding on a colab gpu (always stops the vm)")
+    p = sub.add_parser("colab-embed", help="optional one-time bulk embedding on a colab gpu (stops only its named session)")
     p.add_argument("--smoke-only", action="store_true")
     p.add_argument("--batch", type=int, help="sections per gpu batch (overrides colab.batch)")
     p.add_argument("--amp", choices=["fp16", "bf16", "fp32"], help="gpu autocast precision (overrides colab.amp)")
+    p.add_argument("--session", help="explicit colab session name (overrides colab.session)")
     p.set_defaults(fn=cmd_colab_embed)
     p = sub.add_parser("daily", help="local daily upkeep: scan, match, chunk, embed new, retrain, rescore")
     p.add_argument("--harvest", action="store_true", help="also harvest fresh candidate previews")
