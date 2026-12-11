@@ -39,16 +39,21 @@ def score_all(cfg: Config, ens, store, version: str) -> int:
 
 def zero_shot_tags(cfg: Config, store, keys: list[str], top: int = 3) -> dict[str, list[str]]:
     p = cfg.path("paths.embeddings_dir") / "texts.npz"
-    if not p.exists():
+    if not p.exists() or not keys:
         return {}
     d = np.load(p)
-    texts = [t for t in d["texts"].tolist() if len(t) < 40]  # short tags only
-    T = d["emb"][: len(texts)].astype(np.float32)
-    T /= np.linalg.norm(T, axis=1, keepdims=True)
+    all_texts = d["texts"].tolist()
+    keep = [i for i, t in enumerate(all_texts) if len(t) < 40]  # short tags only
+    texts = [all_texts[i] for i in keep]
+    T = d["emb"][keep].astype(np.float32)
+    T /= (np.linalg.norm(T, axis=1, keepdims=True) + 1e-8)
+    # compute hubness baseline over the full embedded catalogue, not just the top picks
+    all_M = store.mulan.astype(np.float32).mean(1)
+    all_M /= (np.linalg.norm(all_M, axis=1, keepdims=True) + 1e-8)
+    hub = (all_M @ T.T).mean(0, keepdims=True)
     M = store.mulan[store.rows(keys)].astype(np.float32).mean(1)
-    M /= np.linalg.norm(M, axis=1, keepdims=True)
-    S = M @ T.T
-    S = S - S.mean(0, keepdims=True)  # remove tags that match everything (hubness)
+    M /= (np.linalg.norm(M, axis=1, keepdims=True) + 1e-8)
+    S = (M @ T.T) - hub
     return {k: [texts[j] for j in np.argsort(-S[i])[:top]] for i, k in enumerate(keys)}
 
 

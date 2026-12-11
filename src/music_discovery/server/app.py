@@ -156,9 +156,6 @@ class Engine:
                 d = rank_bucket(con, "deep_cut", max(1, int(n * 0.4)), seed=seed)
                 o = rank_bucket(con, "outside", max(1, int(n * 0.3)), seed=seed + 1)
                 r = self._rediscover(con, n - len(d) - len(o), seed + 2)
-                keys = []
-                for trio in zip(*[iter([("candidate", x["id"]) for x in d])] * 1):  # interleave below
-                    keys += list(trio)
                 keys = _interleave([("candidate", x["id"]) for x in d], [("candidate", x["id"]) for x in o], r)
             else:
                 raise HTTPException(404, f"unknown crate {name!r}; one of {sorted(CRATES)}")

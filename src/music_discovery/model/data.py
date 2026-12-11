@@ -84,24 +84,34 @@ class Universe:
     plays: dict[str, list[int]]        # key -> sorted play timestamps
     all_plays: list[tuple[int, str | None]]  # every music play (matched or not), for sessions + active clock
     feedback: dict[str, float]         # key -> net explicit feedback (+star / -skip)
+    all_artists: list[set[str]] = field(default_factory=list)  # all credited artists (for leak-free holdout)
 
 
 def build_universe(cfg: Config, store: EmbeddingStore) -> Universe:
     con = connect(cfg.path("paths.db"))
-    keys, source, artist, group = [], [], [], []
+    keys, source, artist, all_artists, group = [], [], [], [], []
     for r in con.execute("SELECT id, artist, album_artist, folder FROM tracks ORDER BY id"):
         k = f"track:{r['id']}"
         if store.has(k):
             keys.append(k)
             source.append(0)
-            artist.append(primary_artist(r["artist"] or r["album_artist"]))
+            raw_a = r["artist"] or r["album_artist"]
+            pa = primary_artist(raw_a)
+            artist.append(pa)
+            aset = set(split_artists(raw_a)) | ({pa} if pa else set())
+            if r["album_artist"]:
+                aset |= set(split_artists(r["album_artist"]))
+            all_artists.append({a for a in aset if a})
             group.append(r["folder"])
     for r in con.execute("SELECT id, artist FROM candidates WHERE bucket='history' ORDER BY id"):
         k = f"candidate:{r['id']}"
         if store.has(k):
             keys.append(k)
             source.append(1)
-            artist.append(primary_artist(r["artist"]))
+            pa = primary_artist(r["artist"])
+            artist.append(pa)
+            aset = set(split_artists(r["artist"])) | ({pa} if pa else set())
+            all_artists.append({a for a in aset if a})
             group.append(None)
     plays: dict[str, list[int]] = defaultdict(list)
     for tid, ts in con.execute("SELECT track_id, ts FROM play_matches"):
@@ -122,7 +132,7 @@ def build_universe(cfg: Config, store: EmbeddingStore) -> Universe:
         delta = {"star": 1.0, "like": 1.0, "promote": 1.0, "skip": -0.5, "dislike": -1.0, "delete": -1.0}.get(action, 0.0)
         fb[f"{t}:{i}"] += delta if value is None else delta * float(value)
     con.close()
-    return Universe(keys, np.array(source), artist, group, dict(plays), allp, dict(fb))
+    return Universe(keys, np.array(source), artist, group, dict(plays), allp, dict(fb), all_artists)
 
 
 @dataclass
@@ -149,7 +159,8 @@ def make_labels(cfg: Config, uni: Universe, cutoff: int, exclude_artists: set[st
     gap_s = int(cfg.get("listening.session_gap_minutes", 30)) * 60
     keep = []
     for i, k in enumerate(uni.keys):
-        if uni.artist[i] in exclude_artists:
+        item_artists = uni.all_artists[i] if uni.all_artists else {uni.artist[i]}
+        if uni.artist[i] in exclude_artists or (exclude_artists and bool(item_artists & exclude_artists)):
             continue
         p = uni.plays.get(k, [])
         n_before = sum(1 for t in p if t < cutoff)

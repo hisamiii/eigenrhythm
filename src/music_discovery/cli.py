@@ -64,7 +64,7 @@ def cmd_embed_local(cfg, args):
 
 def cmd_colab_embed(cfg, args):
     from music_discovery.audio.colab_bulk import run_colab_embed
-    _print(run_colab_embed(cfg, smoke_only=args.smoke_only))
+    _print(run_colab_embed(cfg, smoke_only=args.smoke_only, batch=args.batch, amp=args.amp))
 
 
 def cmd_daily(cfg, args):
@@ -150,6 +150,8 @@ def main(argv: list[str] | None = None) -> int:
     p.set_defaults(fn=cmd_embed_local)
     p = sub.add_parser("colab-embed", help="optional one-time bulk embedding on a colab gpu (always stops the vm)")
     p.add_argument("--smoke-only", action="store_true")
+    p.add_argument("--batch", type=int, help="sections per gpu batch (overrides colab.batch)")
+    p.add_argument("--amp", choices=["fp16", "bf16", "fp32"], help="gpu autocast precision (overrides colab.amp)")
     p.set_defaults(fn=cmd_colab_embed)
     p = sub.add_parser("daily", help="local daily upkeep: scan, match, chunk, embed new, retrain, rescore")
     p.add_argument("--harvest", action="store_true", help="also harvest fresh candidate previews")

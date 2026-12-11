@@ -15,9 +15,12 @@ re-embedding: all learning happens in the small head."""
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import time
+
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -31,103 +34,243 @@ MULAN_DEFAULT = "OpenMuQ/MuQ-MuLan-large"
 GROUPS_DEFAULT = [[0, 7], [8, 15], [16, 23]]
 
 
+def _autocast(device: str, amp: str):
+    if not device.startswith("cuda") or amp == "fp32":
+        return contextlib.nullcontext()
+    dtype = torch.bfloat16 if amp == "bf16" else torch.float16
+    return torch.amp.autocast("cuda", dtype=dtype)
+
+
+def _save_npz_atomic(path: str | Path, **arrays) -> None:
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_name(f".tmp_{p.name}")
+    with open(tmp, "wb") as f:
+        np.savez(f, **arrays)
+    os.replace(tmp, p)
+
+
 def load_chunk(path: str, n: int = SR * CHUNK_S) -> np.ndarray:
     import soundfile as sf
     y, sr = sf.read(path, dtype="float32", always_2d=True)
-    y = y.mean(axis=1)
+    y = y[:, 0] if y.shape[1] == 1 else y.mean(axis=1)
     if sr != SR:
         import torchaudio.functional as F
         y = F.resample(torch.from_numpy(y), sr, SR).numpy()
     if len(y) < n:
         y = np.pad(y, (0, n - len(y)))
-    return y[:n]
+    return np.ascontiguousarray(y[:n], dtype=np.float32)
 
 
 class OmarEncoder:
-    def __init__(self, model_id: str = OMAR_DEFAULT, groups=None, device: str = "cpu"):
+    def __init__(self, model_id: str = OMAR_DEFAULT, groups=None, device: str = "cpu", amp: str = "fp32"):
         from omar_rq import get_model
         self.device = device
+        self.amp = amp if device.startswith("cuda") else "fp32"
         self.model = get_model(model_id=model_id, device=device).eval()
         self.groups = [tuple(g) for g in (groups or GROUPS_DEFAULT)]
         self.layers = sorted({l for a, b in self.groups for l in range(a, b + 1)})
 
-    @torch.no_grad()
+    @torch.inference_mode()
     def __call__(self, wav: torch.Tensor) -> torch.Tensor:
         """wav (B, T) at 24 kHz -> (B, G, C) float32."""
-        wav = wav.to(self.device)
-        # fp32 everywhere so colab-embedded and locally-embedded items live in the same numeric space
-        h = self.model.extract_embeddings(wav, layers=set(self.layers))
-        h = h.float().mean(dim=2)  # (L, B, C): time-mean per layer (layers come back in ascending order)
+        if wav.device.type != self.device.split(":")[0]:
+            wav = wav.to(self.device, non_blocking=True)
+        with _autocast(self.device, self.amp):
+            h = self.model.extract_embeddings(wav, layers=set(self.layers))
+        h = h.float().mean(dim=2)  # (L, B, C): time-mean per layer in fp32
         idx = {l: i for i, l in enumerate(self.layers)}
         return torch.stack([h[[idx[l] for l in range(a, b + 1)]].mean(0) for a, b in self.groups], dim=1)
 
 
 class MulanEncoder:
-    def __init__(self, model_id: str = MULAN_DEFAULT, device: str = "cpu"):
+    def __init__(self, model_id: str = MULAN_DEFAULT, device: str = "cpu", amp: str = "fp32"):
         from muq import MuQMuLan
         self.device = device
+        self.amp = amp if device.startswith("cuda") else "fp32"
         self.model = MuQMuLan.from_pretrained(model_id).to(device).eval()
 
-    @torch.no_grad()
+    @torch.inference_mode()
     def audio(self, wav: torch.Tensor) -> torch.Tensor:
         """wav (B, 15 s) -> (B, 512): mean of the 0-10 s and 5-15 s window latents."""
         n10 = SR * 10
-        clips = torch.cat([wav[:, :n10], wav[:, -n10:]], dim=0).to(self.device)
-        lat = self.model.mulan_module.get_audio_latents(clips).float()
-        b = wav.shape[0]
-        return (lat[:b] + lat[b:]) / 2
+        if wav.device.type != self.device.split(":")[0]:
+            wav = wav.to(self.device, non_blocking=True)
+        # run the two 10 s windows sequentially at batch B instead of 2*B to halve peak VRAM
+        with _autocast(self.device, self.amp):
+            lat1 = self.model.mulan_module.get_audio_latents(wav[:, :n10]).float()
+            lat2 = self.model.mulan_module.get_audio_latents(wav[:, -n10:]).float()
+        return (lat1 + lat2) * 0.5
 
-    @torch.no_grad()
+    @torch.inference_mode()
     def text(self, texts: list[str]) -> torch.Tensor:
         return self.model(texts=texts).float()
 
 
+def _run_chunked(fn, x: torch.Tensor, state: dict) -> torch.Tensor:
+    """run one encoder; on cuda OOM halve and remember max_b so we never OOM twice."""
+    n = x.shape[0]
+    max_b = state["max_b"]
+    if n > max_b:
+        return torch.cat([_run_chunked(fn, x[i:i + max_b], state) for i in range(0, n, max_b)], dim=0)
+    try:
+        return fn(x).cpu()
+    except torch.OutOfMemoryError:
+        if n <= 1:
+            raise
+        torch.cuda.empty_cache()
+        h = n // 2
+        state["max_b"] = min(state["max_b"], h)
+        print(f"[encoders] cuda OOM at batch={n}, stepping down max_b={state['max_b']}", flush=True)
+        return torch.cat([_run_chunked(fn, x[:h], state), _run_chunked(fn, x[h:], state)], dim=0)
+
+
+def _cosine_sim(a: torch.Tensor, b: torch.Tensor) -> float:
+    af = a.float().reshape(-1, a.shape[-1])
+    bf = b.float().reshape(-1, b.shape[-1])
+    c = torch.nn.functional.cosine_similarity(af, bf, dim=-1)
+    return float(c.mean().item())
+
+
+def verify_amp(omar: OmarEncoder, mulan: MulanEncoder, wav: torch.Tensor, want_amp: str) -> dict:
+    """test requested amp mode against fp32 on a small smoke batch; fall back cleanly if non-finite or drift."""
+    info = {}
+    if not omar.device.startswith("cuda") or want_amp == "fp32":
+        omar.amp = "fp32"
+        mulan.amp = "fp32"
+        return {"omar_amp": "fp32", "mulan_amp": "fp32"}
+    candidates = [want_amp]
+    if want_amp == "fp16" and torch.cuda.is_bf16_supported():
+        candidates.append("bf16")
+    candidates.append("fp32")
+    wav_g = wav.to(omar.device)
+    for name, enc, fn in (("omar", omar, lambda w: omar(w)), ("mulan", mulan, lambda w: mulan.audio(w))):
+        enc.amp = "fp32"
+        ref = fn(wav_g).cpu()
+        chosen, cos = "fp32", 1.0
+        for mode in candidates:
+            if mode == "fp32":
+                chosen, cos = "fp32", 1.0
+                break
+            enc.amp = mode
+            try:
+                out = fn(wav_g).cpu()
+                if torch.isfinite(out).all():
+                    c = _cosine_sim(out, ref)
+                    if c >= 0.995:
+                        chosen, cos = mode, c
+                        break
+                    print(f"[encoders] {name} {mode} cosine={c:.5f} < 0.995, trying fallback", flush=True)
+                else:
+                    print(f"[encoders] {name} {mode} produced non-finite values, trying fallback", flush=True)
+            except Exception as e:  # noqa: BLE001
+                print(f"[encoders] {name} {mode} error ({e}), trying fallback", flush=True)
+        enc.amp = chosen
+        info[f"{name}_amp"] = chosen
+        info[f"{name}_cos"] = round(cos, 6)
+    torch.cuda.empty_cache()
+    return info
+
+
 def embed_manifest(manifest: list[dict], chunks_root: str, out_path: str, *, omar_id: str = OMAR_DEFAULT,
                    groups=None, mulan_id: str = MULAN_DEFAULT, device: str | None = None, batch: int = 32,
-                   log_every: int = 20, encoders: tuple | None = None) -> dict:
+                   log_every: int = 10, encoders: tuple | None = None, amp: str = "fp32",
+                   ckpt_dir: str | None = None, ckpt_every: int = 0, part: str = "part") -> dict:
     """manifest: [{"key": "track:12", "chunks": ["t000012_0.opus", ...3]}]. writes an npz with
     keys (N,), omar (N, 3, G, 1024) fp16, mulan (N, 3, 512) fp16."""
     device = device or ("cuda" if torch.cuda.is_available() else "cpu")
+    is_cuda = device.startswith("cuda")
+    if is_cuda:
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+        torch.backends.cudnn.benchmark = True
     t0 = time.time()
     if encoders is None:
-        omar = OmarEncoder(omar_id, groups, device)
-        mulan = MulanEncoder(mulan_id, device)
+        omar = OmarEncoder(omar_id, groups, device, amp=amp)
+        mulan = MulanEncoder(mulan_id, device, amp=amp)
     else:
         omar, mulan = encoders
-    print(f"[encoders] loaded on {device} in {time.time() - t0:.0f}s", flush=True)
+    print(f"[encoders] ready on {device} (omar={omar.amp}, mulan={mulan.amp}) in {time.time() - t0:.1f}s", flush=True)
     items = [m for m in manifest if len(m["chunks"]) == 3]
     keys, om, mu = [], [], []
+    s_keys, s_om, s_mu = [], [], []
+    slice_idx = 0
     per_batch = max(1, batch // 3)
-    pool = ThreadPoolExecutor(max(4, (os.cpu_count() or 4)))
+    workers = min(16, max(4, (os.cpu_count() or 4)))
+    om_state = {"max_b": per_batch * 3}
+    mu_state = {"max_b": per_batch * 3}
+    meta = json.dumps({"omar": omar_id, "groups": groups or GROUPS_DEFAULT, "mulan": mulan_id,
+                       "device": device, "omar_amp": omar.amp, "mulan_amp": mulan.amp, "time": time.time()})
 
     def load_item(m):
         return np.stack([load_chunk(os.path.join(chunks_root, c)) for c in m["chunks"]])
 
-    batches = [items[i:i + per_batch] for i in range(0, len(items), per_batch)]
-    load_batch = lambda b: np.concatenate([load_item(m) for m in b])  # noqa: E731
-    window = 6  # bounded prefetch: never hold more than a few decoded batches in RAM
-    futs = [pool.submit(load_batch, b) for b in batches[:window]]
-    for bi, b in enumerate(batches):
-        wav = futs[bi].result()
-        futs[bi] = None
-        if bi + window < len(batches):
-            futs.append(pool.submit(load_batch, batches[bi + window]))
-        x = torch.from_numpy(wav)  # (B*3, T): 3 consecutive sections per item
-        o = omar(x)
-        m = mulan.audio(x)
-        om.append(o.view(len(b), 3, o.shape[1], o.shape[2]).cpu().numpy().astype(np.float16))
-        mu.append(m.view(len(b), 3, -1).cpu().numpy().astype(np.float16))
-        keys += [it["key"] for it in b]
-        if bi % log_every == 0:
-            done = len(keys)
-            rate = done / max(time.time() - t0, 1e-6)
-            print(f"[encoders] {done}/{len(items)} items  {rate:.1f} items/s", flush=True)
-    out = {"keys": np.array(keys), "omar": np.concatenate(om) if om else np.zeros((0, 3, 3, 1024), np.float16),
-           "mulan": np.concatenate(mu) if mu else np.zeros((0, 3, 512), np.float16)}
-    Path(out_path).parent.mkdir(parents=True, exist_ok=True)
-    np.savez(out_path, **out, meta=json.dumps({"omar": omar_id, "groups": groups or GROUPS_DEFAULT,
-                                               "mulan": mulan_id, "device": device, "time": time.time()}))
-    return {"items": len(keys), "seconds": round(time.time() - t0, 1), "out": out_path}
+    def flush_ckpt():
+        nonlocal slice_idx, s_keys, s_om, s_mu
+        if not ckpt_dir or not s_keys:
+            return
+        om_arr = np.concatenate(s_om)
+        mu_arr = np.concatenate(s_mu)
+        if not (np.isfinite(om_arr).all() and np.isfinite(mu_arr).all()):
+            raise RuntimeError(f"non-finite embeddings in {part} slice {slice_idx}")
+        cp = Path(ckpt_dir) / f"ckpt_{part}_{slice_idx:04d}.npz"
+        _save_npz_atomic(cp, keys=np.array(s_keys), omar=om_arr, mulan=mu_arr, meta=meta)
+        print(f"[encoders] saved checkpoint {cp.name} ({len(s_keys)} items)", flush=True)
+        slice_idx += 1
+        s_keys, s_om, s_mu = [], [], []
+
+    t_loop = time.time()
+    pool = ThreadPoolExecutor(workers)
+    try:
+        prefetch = min(len(items), max(per_batch * 4, workers * 2))
+        futs: list = [pool.submit(load_item, items[i]) for i in range(prefetch)]
+        next_sub = prefetch
+        bi = 0
+        for start in range(0, len(items), per_batch):
+            end = min(len(items), start + per_batch)
+            b = items[start:end]
+            wav = np.concatenate([futs[i].result() for i in range(start, end)], axis=0)
+            for i in range(start, end):
+                futs[i] = None
+            target_sub = min(len(items), end + prefetch)
+            while next_sub < target_sub:
+                futs.append(pool.submit(load_item, items[next_sub]))
+                next_sub += 1
+            x = torch.from_numpy(wav)  # (B*3, T): 3 consecutive sections per item
+            if is_cuda:
+                x = x.pin_memory().to(device, non_blocking=True)
+            o = _run_chunked(omar, x, om_state)
+            m = _run_chunked(mulan.audio, x, mu_state)
+            del x
+            o16 = o.view(len(b), 3, o.shape[1], o.shape[2]).numpy().astype(np.float16)
+            m16 = m.view(len(b), 3, -1).numpy().astype(np.float16)
+            bkeys = [it["key"] for it in b]
+            om.append(o16)
+            mu.append(m16)
+            keys += bkeys
+            if ckpt_dir and ckpt_every > 0:
+                s_om.append(o16)
+                s_mu.append(m16)
+                s_keys += bkeys
+                if len(s_keys) >= ckpt_every:
+                    flush_ckpt()
+            if bi % log_every == 0 or end == len(items):
+                done = len(keys)
+                rate = done / max(time.time() - t_loop, 1e-6)
+                print(f"[encoders] {part} {done}/{len(items)} items  {rate:.1f} items/s "
+                      f"(max_b om={om_state['max_b']} mu={mu_state['max_b']})", flush=True)
+            bi += 1
+        flush_ckpt()
+    finally:
+        pool.shutdown(wait=True)
+
+    om_all = np.concatenate(om) if om else np.zeros((0, 3, 3, 1024), np.float16)
+    mu_all = np.concatenate(mu) if mu else np.zeros((0, 3, 512), np.float16)
+    if len(keys) and not (np.isfinite(om_all).all() and np.isfinite(mu_all).all()):
+        raise RuntimeError(f"non-finite embeddings in {part}")
+    _save_npz_atomic(out_path, keys=np.array(keys), omar=om_all, mulan=mu_all, meta=meta)
+    return {"items": len(keys), "seconds": round(time.time() - t0, 1), "out": out_path,
+            "omar_amp": omar.amp, "mulan_amp": mulan.amp}
 
 
 def embed_texts(texts: list[str], mulan_id: str = MULAN_DEFAULT, device: str | None = None,
@@ -147,17 +290,49 @@ if __name__ == "__main__":  # bulk entry point used on the colab vm
     ap.add_argument("--mulan", default=MULAN_DEFAULT)
     ap.add_argument("--groups", default=json.dumps(GROUPS_DEFAULT))
     ap.add_argument("--batch", type=int, default=96)
+    ap.add_argument("--amp", default="fp16", choices=["fp16", "bf16", "fp32"])
+    ap.add_argument("--smoke", help="optional smoke manifest json to verify fp16 vs fp32 before bulk run")
+    ap.add_argument("--smoke-only", action="store_true")
+    ap.add_argument("--ckpt-every", type=int, default=500)
     ap.add_argument("--texts", help="optional json list of texts to embed with the MuLan text tower")
     a = ap.parse_args()
-    man = json.loads(Path(a.manifest).read_text())
+    groups = json.loads(a.groups)
     dev = "cuda" if torch.cuda.is_available() else "cpu"
-    om = OmarEncoder(a.omar, json.loads(a.groups), dev)
-    mu = MulanEncoder(a.mulan, dev)
-    for part, items in man.items():
-        r = embed_manifest(items, a.chunks, os.path.join(a.out, f"{part}.npz"), omar_id=a.omar,
-                           groups=json.loads(a.groups), mulan_id=a.mulan, batch=a.batch, encoders=(om, mu))
-        print("[encoders] done", part, r, flush=True)
+    if dev == "cuda":
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+        torch.backends.cudnn.benchmark = True
+    t_init = time.time()
+    om = OmarEncoder(a.omar, groups, dev, amp=a.amp)
+    mu = MulanEncoder(a.mulan, dev, amp=a.amp)
+    print(f"[encoders] models loaded on {dev} in {time.time() - t_init:.1f}s", flush=True)
+    if a.smoke:
+        sm = json.loads(Path(a.smoke).read_text())
+        sm_items = next(iter(sm.values()))
+        wav = np.concatenate([np.stack([load_chunk(os.path.join(a.chunks, c)) for c in it["chunks"]])
+                              for it in sm_items], axis=0)
+        amp_info = verify_amp(om, mu, torch.from_numpy(wav), a.amp)
+        sm_out = os.path.join(os.path.dirname(os.path.abspath(a.out)), "smoke.npz")
+        embed_manifest(sm_items, a.chunks, sm_out, omar_id=a.omar, groups=groups, mulan_id=a.mulan,
+                       batch=12, encoders=(om, mu), part="smoke")
+        d = np.load(sm_out)
+        print(f"SMOKE omar={d['omar'].shape} mulan={d['mulan'].shape} amp={json.dumps(amp_info)}", flush=True)
+        if a.smoke_only:
+            print("[encoders] SMOKE ONLY DONE", flush=True)
+            raise SystemExit(0)
     if a.texts:
         texts = json.loads(Path(a.texts).read_text())
-        np.savez(os.path.join(a.out, "texts.npz"), texts=np.array(texts), emb=mu.text(texts).cpu().numpy())
+        emb = mu.text(texts).cpu().numpy()
+        if not np.isfinite(emb).all():
+            raise RuntimeError("non-finite text embeddings")
+        _save_npz_atomic(os.path.join(a.out, "texts.npz"), texts=np.array(texts), emb=emb)
+        print(f"[encoders] saved texts.npz ({len(texts)} texts, {emb.shape})", flush=True)
+    man = json.loads(Path(a.manifest).read_text())
+    for part, items in man.items():
+        if not items:
+            continue
+        r = embed_manifest(items, a.chunks, os.path.join(a.out, f"{part}.npz"), omar_id=a.omar,
+                           groups=groups, mulan_id=a.mulan, batch=a.batch, encoders=(om, mu),
+                           ckpt_dir=a.out if a.ckpt_every > 0 else None, ckpt_every=a.ckpt_every, part=part)
+        print("[encoders] done", part, r, flush=True)
     print("[encoders] ALL DONE", flush=True)

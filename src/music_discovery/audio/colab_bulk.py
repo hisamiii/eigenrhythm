@@ -1,12 +1,15 @@
 """optional one-time bulk embedding on a colab gpu via the `colab` cli.
 
 lifecycle (all inside try/finally so the vm is ALWAYS released):
-  1. pack chunks into ~48 MB tar shards + manifest + encoders.py + text bank
-  2. `colab new --gpu G4`, install `muq` + `omar-rq`, upload shards
-  3. smoke-test both encoders on 4 items, then run the bulk job in the background (nohup) and poll
-  4. download library.npz / candidates.npz / texts.npz into data/embeddings/
-  5. finally: `colab stop --all`, then verify `colab sessions` shows nothing and `colab usage` reports
-     0 active assignments; compute units spent are measured from the balance before/after.
+  1. check existing local embeddings/checkpoints so interrupted runs resume without losing work
+  2. pack remaining chunks into ~48 MB tar shards (reusing existing shards when unchanged)
+  3. `colab new --gpu L4`, install `muq` + `omar-rq`, upload shards
+  4. single python invocation runs fp16 smoke verification (vs fp32), embeds text bank, then bulk-embeds
+     with periodic atomic slice checkpoints (`ckpt_<part>_<idx>.npz`)
+  5. poll loop downloads `texts.npz` and each `ckpt_*.npz` immediately as it finishes, validating finite arrays
+  6. assemble & verify final `library.npz`, `candidates.npz`, `texts.npz` in `data/embeddings/`
+  7. finally: `colab stop --all` + explicit stop of any lingering `[?]` endpoints, verify `colab sessions`
+     is empty and `colab usage` reports 0 active assignments; log CU spend.
 
 daily upkeep never needs this: `mdisc embed-local` runs the same encoders.py on rocm / cpu."""
 
@@ -17,18 +20,21 @@ import logging
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import tarfile
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+import numpy as np
+
 from music_discovery.config import Config
 from music_discovery.db import connect, set_meta
 
 log = logging.getLogger(__name__)
 
-REMOTE = "/content/mdisc"
+REMOTE = "/content"  # contents-api uploads need an existing parent dir
 ENV = {**os.environ, "COLUMNS": "200"}
 
 # zero-shot text bank embedded once with the MuQ-MuLan text tower (explanations + offline vibe search)
@@ -67,11 +73,52 @@ def _colab(cfg: Config, *args: str, input: str | None = None, check: bool = True
     return out
 
 
+def _exec_retry(cfg: Config, sess: str, code: str, timeout: int = 120, tries: int = 4) -> str:
+    """short kernel calls: a fresh vm's kernel sometimes never answers the first request, so time out
+    quickly and retry instead of waiting (and paying) for half an hour."""
+    err = None
+    for attempt in range(tries):
+        try:
+            return _colab(cfg, "exec", "-s", sess, input=code, timeout=timeout)
+        except (RuntimeError, subprocess.TimeoutExpired) as e:
+            err = e
+            log.warning("exec attempt %d failed: %s", attempt + 1, str(e)[-200:])
+            time.sleep(10)
+    raise RuntimeError(f"kernel unresponsive: {err}")
+
+
 def colab_balance(cfg: Config) -> tuple[float | None, int | None]:
     out = _colab(cfg, "usage", check=False, timeout=120)
     bal = re.search(r"balance:\s*([\d.]+)", out)
     act = re.search(r"Active assignments:\s*(\d+)", out)
     return (float(bal.group(1)) if bal else None, int(act.group(1)) if act else None)
+
+
+def stop_all_colab_sessions(cfg: Config, sess: str | None = None) -> tuple[str, float | None, int | None]:
+    """stop every colab session including unnamed [?] endpoints that `colab stop --all` can miss."""
+    for attempt in range(2):
+        stop = _colab(cfg, "stop", "--all", check=False, timeout=600)
+        log.info("stop --all (try %d): %s", attempt + 1, stop.strip()[-200:])
+        sessions_out = _colab(cfg, "sessions", check=False, timeout=120)
+        # explicitly stop any lingering unnamed [?] endpoints (e.g. gpu-l4-s-..., m-s-...) or named session
+        clean_sess = re.sub(r"\x1b\[[0-9;]*m", "", sessions_out)
+        endpoints = sorted(set(
+            re.findall(r"\[\?\]\s+([A-Za-z0-9_.-]+)", clean_sess)
+            + re.findall(r"\b(?:gpu-[a-z0-9]+|tpu-[a-z0-9]+|m-[a-z]+)-[a-z0-9_-]+\b", clean_sess)
+        ))
+        if sess and sess in sessions_out and sess not in endpoints:
+            endpoints.append(sess)
+        for ep in endpoints:
+            log.warning("explicitly stopping lingering colab endpoint: %s", ep)
+            _colab(cfg, "stop", "-s", ep, check=False, timeout=300)
+        if endpoints:
+            sessions_out = _colab(cfg, "sessions", check=False, timeout=120)
+        bal, active = colab_balance(cfg)
+        if active == 0 or attempt == 1:
+            return sessions_out, bal, active
+        log.warning("colab usage still reports Active assignments=%s; retrying stop in 5s", active)
+        time.sleep(5)
+    return sessions_out, bal, active
 
 
 def build_manifest(cfg: Config) -> dict[str, list[dict]]:
@@ -88,13 +135,101 @@ def build_manifest(cfg: Config) -> dict[str, list[dict]]:
     return parts
 
 
+def _read_valid_emb_npz(path: Path) -> tuple[list[str], np.ndarray, np.ndarray, str] | None:
+    if not path.exists() or path.stat().st_size == 0:
+        return None
+    try:
+        with np.load(path, allow_pickle=False) as d:
+            if not {"keys", "omar", "mulan"}.issubset(d.files):
+                return None
+            keys = d["keys"].tolist()
+            om = np.array(d["omar"])
+            mu = np.array(d["mulan"])
+            meta = str(d["meta"]) if "meta" in d.files else "{}"
+        if len(keys) != om.shape[0] or len(keys) != mu.shape[0]:
+            return None
+        if len(keys) and not (np.isfinite(om).all() and np.isfinite(mu).all()):
+            log.warning("non-finite values in %s; ignoring", path)
+            return None
+        return keys, om, mu, meta
+    except Exception as e:  # noqa: BLE001
+        log.warning("could not read %s (%s); ignoring", path, e)
+        return None
+
+
+def _valid_texts_npz(path: Path, expected_n: int) -> bool:
+    if not path.exists() or path.stat().st_size == 0:
+        return False
+    try:
+        with np.load(path, allow_pickle=False) as d:
+            if not {"texts", "emb"}.issubset(d.files):
+                return False
+            emb = np.array(d["emb"])
+            return len(d["texts"]) == expected_n and emb.shape[0] == expected_n and bool(np.isfinite(emb).all())
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _save_npz_atomic(path: Path, **arrays) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".tmp_{path.name}")
+    with open(tmp, "wb") as f:
+        np.savez(f, **arrays)
+    os.replace(tmp, path)
+
+
+def _collect_existing(emb_dir: Path, ckpt_dir: Path) -> dict[str, tuple[np.ndarray, np.ndarray]]:
+    found: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+    sources = [emb_dir / "library.npz", emb_dir / "candidates.npz"]
+    if ckpt_dir.exists():
+        sources += sorted(ckpt_dir.glob("*.npz"))
+    for p in sources:
+        res = _read_valid_emb_npz(p)
+        if not res:
+            continue
+        keys, om, mu, _ = res
+        for i, k in enumerate(keys):
+            found[k] = (om[i], mu[i])
+    return found
+
+
+def _assemble_final(full_manifest: dict[str, list[dict]], emb_dir: Path, ckpt_dir: Path, meta: dict) -> dict[str, int]:
+    found = _collect_existing(emb_dir, ckpt_dir)
+    counts: dict[str, int] = {}
+    for part, items in full_manifest.items():
+        want = [m["key"] for m in items]
+        missing = [k for k in want if k not in found]
+        if missing:
+            raise RuntimeError(f"{part} incomplete: missing {len(missing)}/{len(want)} items (e.g. {missing[:3]})")
+        om = np.stack([found[k][0] for k in want]).astype(np.float16) if want else np.zeros((0, 3, 3, 1024), np.float16)
+        mu = np.stack([found[k][1] for k in want]).astype(np.float16) if want else np.zeros((0, 3, 512), np.float16)
+        if len(want) and not (np.isfinite(om).all() and np.isfinite(mu).all()):
+            raise RuntimeError(f"assembled {part}.npz contains non-finite values")
+        _save_npz_atomic(emb_dir / f"{part}.npz", keys=np.array(want), omar=om, mulan=mu,
+                         meta=json.dumps({**meta, "part": part, "assembled_time": time.time()}))
+        counts[part] = len(want)
+    return counts
+
+
 def pack_shards(cfg: Config, manifest: dict, out_dir: Path) -> list[Path]:
     out_dir.mkdir(parents=True, exist_ok=True)
-    for old in out_dir.glob("shard_*.tar"):
+    files = [c for part in manifest.values() for m in part for c in m["chunks"]]
+    # reuse existing shards if manifest.json matches the exact chunk list
+    existing_man = out_dir / "manifest.json"
+    existing_shards = sorted(out_dir.glob("shard_*.tar"))
+    if existing_man.exists() and existing_shards:
+        try:
+            prev = json.loads(existing_man.read_text())
+            prev_files = [c for part in prev.values() for m in part for c in m["chunks"]]
+            if prev_files == files and all(s.stat().st_size > 0 for s in existing_shards):
+                log.info("reusing %d existing shards in %s (%d chunks)", len(existing_shards), out_dir, len(files))
+                return existing_shards
+        except Exception:  # noqa: BLE001
+            pass
+    for old in existing_shards:
         old.unlink()
     chunks_dir = cfg.path("paths.chunks_dir")
     limit = int(cfg.get("colab.shard_mb", 48)) * 1024 * 1024
-    files = [c for part in manifest.values() for m in part for c in m["chunks"]]
     shards: list[Path] = []
     cur, size = None, 0
     for f in files:
@@ -112,58 +247,107 @@ def pack_shards(cfg: Config, manifest: dict, out_dir: Path) -> list[Path]:
     return shards
 
 
-def run_colab_embed(cfg: Config, smoke_only: bool = False) -> dict:
+def run_colab_embed(cfg: Config, smoke_only: bool = False, batch: int | None = None, amp: str | None = None) -> dict:
     stage = cfg.path("paths.data_dir") / "colab_upload"
     emb_dir = cfg.path("paths.embeddings_dir")
+    ckpt_dir = emb_dir / "ckpt"
     emb_dir.mkdir(parents=True, exist_ok=True)
-    manifest = build_manifest(cfg)
-    shards = pack_shards(cfg, manifest, stage)
-    (stage / "manifest.json").write_text(json.dumps(manifest))
-    smoke = {"smoke": manifest["library"][:2] + manifest["candidates"][:2]}
-    (stage / "smoke.json").write_text(json.dumps(smoke))
-    (stage / "texts.json").write_text(json.dumps(TEXT_BANK))
-    enc_src = Path(__file__).with_name("encoders.py")
-    total_mb = sum(s.stat().st_size for s in shards) / 1e6
-    log.info("manifest: %d library + %d candidate items, %d shards (%.0f MB)", len(manifest["library"]),
-             len(manifest["candidates"]), len(shards), total_mb)
-
-    sess = cfg.get("colab.session", "mdisc-embed")
-    gpu = cfg.get("colab.gpu", "G4")
+    ckpt_dir.mkdir(parents=True, exist_ok=True)
+    full_manifest = build_manifest(cfg)
+    existing = _collect_existing(emb_dir, ckpt_dir)
+    manifest = {part: [m for m in items if m["key"] not in existing] for part, items in full_manifest.items()}
+    need_texts = not _valid_texts_npz(emb_dir / "texts.npz", len(TEXT_BANK))
+    rem_total = sum(len(v) for v in manifest.values())
     omar_id = cfg.get("encoders.omar_model")
     mulan_id = cfg.get("encoders.mulan_model")
     groups = json.dumps(cfg.get("encoders.omar_layer_groups"))
+    if rem_total == 0 and not need_texts and not smoke_only:
+        log.info("all %d items + texts already embedded locally; assembling final npz files", len(existing))
+        counts = _assemble_final(full_manifest, emb_dir, ckpt_dir, {"omar": omar_id, "mulan": mulan_id})
+        shutil.rmtree(ckpt_dir, ignore_errors=True)
+        return {"resumed_complete": True, "counts": counts}
+
+    shards = pack_shards(cfg, manifest, stage)
+    (stage / "manifest.json").write_text(json.dumps(manifest))
+    smoke_items = (manifest["library"][:2] + manifest["candidates"][:2]) or (
+        full_manifest["library"][:2] + full_manifest["candidates"][:2])
+    (stage / "smoke.json").write_text(json.dumps({"smoke": smoke_items}))
+    (stage / "texts.json").write_text(json.dumps(TEXT_BANK))
+    enc_src = Path(__file__).with_name("encoders.py")
+    total_mb = sum(s.stat().st_size for s in shards) / 1e6
+    log.info("manifest: %d/%d library + %d/%d candidate items remaining, %d shards (%.0f MB)",
+             len(manifest["library"]), len(full_manifest["library"]),
+             len(manifest["candidates"]), len(full_manifest["candidates"]), len(shards), total_mb)
+
+    sess = cfg.get("colab.session", "mdisc-embed")
+    gpu = cfg.get("colab.gpu", "L4")
+    use_batch = int(batch or cfg.get("colab.batch", 96))
+    use_amp = str(amp or cfg.get("colab.amp", "fp16"))
+    ckpt_every = int(cfg.get("colab.ckpt_every", 500))
     bal0, _ = colab_balance(cfg)
     t0 = time.time()
-    result: dict = {"items_library": len(manifest["library"]), "items_candidates": len(manifest["candidates"]),
-                    "upload_mb": round(total_mb, 1), "gpu": gpu, "omar_model": omar_id, "mulan_model": mulan_id}
+    result: dict = {"items_library": len(full_manifest["library"]),
+                    "items_candidates": len(full_manifest["candidates"]),
+                    "remaining_items": rem_total, "upload_mb": round(total_mb, 1),
+                    "gpu": gpu, "batch": use_batch, "amp": use_amp,
+                    "omar_model": omar_id, "mulan_model": mulan_id}
     try:
         # capacity for a given accelerator is not guaranteed (HTTP 503): walk the fallback list
-        gpus = [gpu] + [g for g in cfg.get("colab.gpu_fallbacks", ["H100", "A100", "L4"]) if g != gpu]
+        gpus = [gpu] + [g for g in cfg.get("colab.gpu_fallbacks", ["A100", "G4", "H100"]) if g != gpu]
         last_err = None
-        for g in gpus:
-            try:
-                _colab(cfg, "new", "-s", sess, "--gpu", g, timeout=900)
-                result["gpu"] = g
+        allocated = False
+        for rnd in range(int(cfg.get("colab.alloc_rounds", 1))):
+            for g in gpus:
+                try:
+                    _colab(cfg, "new", "-s", sess, "--gpu", g, timeout=900)
+                    result["gpu"] = g
+                    allocated = True
+                    break
+                except RuntimeError as e:
+                    last_err = e
+                    log.warning("round %d: could not allocate %s: %s", rnd + 1, g, str(e)[-160:])
+                    stop_all_colab_sessions(cfg, sess)
+            if allocated:
                 break
-            except RuntimeError as e:
-                last_err = e
-                log.warning("could not allocate %s: %s", g, str(e)[-300:])
-                _colab(cfg, "stop", "--all", check=False, timeout=600)
-        else:
+        if not allocated:
             raise RuntimeError(f"no accelerator available: {last_err}")
-        info = _colab(cfg, "exec", "-s", sess, input="!nvidia-smi --query-gpu=name,memory.total --format=csv,noheader\n"
-                      "import torch; print('torch', torch.__version__, torch.cuda.is_available())\n")
-        log.info("vm: %s", info.strip()[-300:])
-        result["vm"] = info.strip()[-200:]
-        _colab(cfg, "exec", "-s", sess, input=f"!mkdir -p {REMOTE}/chunks {REMOTE}/out\n")
-        for f in ("manifest.json", "smoke.json", "texts.json"):
-            _colab(cfg, "upload", "-s", sess, str(stage / f), f"{REMOTE}/{f}")
-        _colab(cfg, "upload", "-s", sess, str(enc_src), f"{REMOTE}/encoders.py")
-        # dependency install runs while shards upload
-        inst = _colab(cfg, "exec", "-s", sess, timeout=1800, input=(
-            "!pip install -q muq 'omar-rq @ git+https://github.com/MTG/omar-rq' > /content/pip.log 2>&1; tail -3 /content/pip.log\n"
-            "import importlib; [print(m, importlib.import_module(m).__name__) for m in ('muq','omar_rq')]\n"))
-        log.info("install: %s", inst.strip()[-500:])
+
+        # single python invocation: loads both models once, verifies fp16 vs fp32 on smoke, embeds texts,
+        # then bulk-embeds remaining items with atomic 500-item checkpoints written to /content/out.
+        enc_args = [
+            f"python {REMOTE}/encoders.py",
+            f"--chunks {REMOTE}/chunks",
+            f"--out {REMOTE}/out",
+            f"--manifest {REMOTE}/manifest.json",
+            f"--smoke {REMOTE}/smoke.json",
+            f"--omar {omar_id}",
+            f"--mulan {mulan_id}",
+            f"--groups '{groups}'",
+            f"--batch {use_batch}",
+            f"--amp {use_amp}",
+            f"--ckpt-every {ckpt_every}",
+        ]
+        if need_texts:
+            enc_args.append(f"--texts {REMOTE}/texts.json")
+        if smoke_only:
+            enc_args.append("--smoke-only")
+        enc_cmd = " ".join(enc_args)
+        script = "\n".join([
+            "#!/bin/bash",
+            f"mkdir {REMOTE}/lock 2>/dev/null || exit 0   # idempotent: a retried launch never runs twice",
+            f"cd {REMOTE}",
+            "nvidia-smi --query-gpu=name,memory.total --format=csv,noheader",
+            "pip install -q muq 'omar-rq @ git+https://github.com/MTG/omar-rq' > pip.log 2>&1 || { tail -30 pip.log; echo FAILED > status; exit 1; }",
+            "python -c 'import muq, omar_rq; print(\"deps ok\")' || { echo FAILED > status; exit 1; }",
+            f"mkdir -p chunks out && cd chunks && for f in {REMOTE}/shard_*.tar; do [ -e \"$f\" ] && tar xf \"$f\" && rm \"$f\"; done && cd {REMOTE}",
+            "echo chunks: $(ls chunks | wc -l)",
+            f"{enc_cmd} || {{ echo FAILED > status; exit 1; }}",
+            "echo OK > status",
+        ]) + "\n"
+        (stage / "run.sh").write_text(script)
+        for f in ("manifest.json", "smoke.json", "texts.json", "run.sh"):
+            _colab(cfg, "upload", "-s", sess, str(stage / f), f"{REMOTE}/{f}", timeout=600)
+        _colab(cfg, "upload", "-s", sess, str(enc_src), f"{REMOTE}/encoders.py", timeout=600)
 
         def up(s: Path):
             for attempt in range(3):
@@ -178,47 +362,84 @@ def run_colab_embed(cfg: Config, smoke_only: bool = False) -> dict:
         with ThreadPoolExecutor(4) as ex:
             list(ex.map(up, shards))
         result["upload_seconds"] = round(time.time() - tu)
-        _colab(cfg, "exec", "-s", sess, input=(
-            f"!cd {REMOTE}/chunks && for f in {REMOTE}/shard_*.tar; do tar xf $f && rm $f; done; ls | wc -l\n"))
-        enc = (f"python {REMOTE}/encoders.py --chunks {REMOTE}/chunks --omar {omar_id} --mulan {mulan_id} "
-               f"--groups '{groups}'")
-        smoke_out = _colab(cfg, "exec", "-s", sess, timeout=1800, input=(
-            f"!cd {REMOTE} && {enc} --manifest {REMOTE}/smoke.json --out {REMOTE}/smoke --batch 12 2>&1 | tail -15\n"
-            f"import numpy as np; d=np.load('{REMOTE}/smoke/smoke.npz'); "
-            "print({k: d[k].shape for k in ('keys','omar','mulan')}, float(np.abs(d['omar']).mean()))\n"))
-        log.info("smoke: %s", smoke_out.strip()[-800:])
-        result["smoke"] = smoke_out.strip()[-400:]
-        if "omar" not in smoke_out or "Error" in smoke_out.split("{'keys'")[0][-400:]:
-            raise RuntimeError(f"smoke test failed: {smoke_out[-1500:]}")
-        if smoke_only:
-            return result
-        _colab(cfg, "exec", "-s", sess, input=(
-            f"import subprocess; subprocess.Popen({enc!r} + ' --manifest {REMOTE}/manifest.json --out {REMOTE}/out "
-            f"--texts {REMOTE}/texts.json > {REMOTE}/log.txt 2>&1', shell=True, cwd='{REMOTE}', "
-            "start_new_session=True); print('started')\n"))
+        _exec_retry(cfg, sess, (
+            f"import subprocess; subprocess.Popen(['bash', '{REMOTE}/run.sh'], stdout=open('{REMOTE}/log.txt', 'w'), "
+            f"stderr=subprocess.STDOUT, cwd='{REMOTE}', start_new_session=True); print('started')\n"), timeout=90)
+
         last = ""
+        logf = stage / "remote_log.txt"
+        downloaded: set[str] = set()
+        seen_log = False
+        log_miss = 0
+
+        run_tag = f"r{int(t0)}"
+
+        def sync_outputs() -> None:
+            out_ls = _colab(cfg, "ls", "-s", sess, f"{REMOTE}/out", check=False, timeout=120)
+            clean_ls = re.sub(r"\x1b\[[0-9;]*m", "", out_ls)
+            for fname in sorted(set(re.findall(r"(?<![.\w-])(?:texts|ckpt_[a-z]+_\d{4})\.npz\b", clean_ls))):
+                if fname in downloaded:
+                    continue
+                dst = (emb_dir / fname) if fname == "texts.npz" else (ckpt_dir / f"{run_tag}_{fname}")
+                try:
+                    _colab(cfg, "download", "-s", sess, f"{REMOTE}/out/{fname}", str(dst), timeout=600)
+                    ok = _valid_texts_npz(dst, len(TEXT_BANK)) if fname == "texts.npz" else (_read_valid_emb_npz(dst) is not None)
+                    if ok:
+                        downloaded.add(fname)
+                        log.info("downloaded & verified %s -> %s", fname, dst)
+                    else:
+                        log.warning("downloaded %s failed validation, will retry", fname)
+                        dst.unlink(missing_ok=True)
+                except Exception as e:  # noqa: BLE001
+                    log.warning("download %s failed: %s", fname, str(e)[-200:])
+
         while True:
-            time.sleep(30)
-            out = _colab(cfg, "exec", "-s", sess, check=False, timeout=300,
-                         input=f"print(open('{REMOTE}/log.txt').read()[-1500:])\n")
-            tail = out.strip().splitlines()[-1] if out.strip() else ""
+            time.sleep(15)
+            try:
+                _colab(cfg, "download", "-s", sess, f"{REMOTE}/log.txt", str(logf), timeout=120)
+                text = logf.read_text(errors="replace")
+                seen_log = True
+                log_miss = 0
+            except Exception as e:  # noqa: BLE001
+                log_miss += 1
+                log.warning("log poll failed (%d): %s", log_miss, str(e)[-200:])
+                text = ""
+                if seen_log and log_miss >= 3:
+                    root_ls = _colab(cfg, "ls", "-s", sess, REMOTE, check=False, timeout=120)
+                    if "run.sh" not in root_ls:
+                        raise RuntimeError("colab VM reset detected (/content wiped); partial checkpoints saved locally")
+            lines_ = [ln for ln in text.splitlines() if ln.strip()]
+            tail = lines_[-1][-300:] if lines_ else ""
             if tail != last:
                 log.info("remote: %s", tail)
                 last = tail
-            if "ALL DONE" in out:
+            if "SMOKE" in text and "smoke" not in result:
+                result["smoke"] = next((ln for ln in lines_ if ln.startswith("SMOKE")), None)
+            sync_outputs()
+            listing = _colab(cfg, "ls", "-s", sess, REMOTE, check=False, timeout=120)
+            if "status" in listing.split():
+                _colab(cfg, "download", "-s", sess, f"{REMOTE}/status", str(stage / "status"), timeout=120)
+                st = (stage / "status").read_text().strip()
+                if st != "OK":
+                    raise RuntimeError(f"remote job failed: {text[-2500:]}")
+                sync_outputs()
                 break
-            if "Traceback" in out or "Error" in out.split("[encoders]")[-1]:
-                raise RuntimeError(f"remote job failed: {out[-2000:]}")
             if time.time() - t0 > 3 * 3600:
                 raise TimeoutError("bulk embedding exceeded 3 h")
-        for f in ("library.npz", "candidates.npz", "texts.npz"):
-            _colab(cfg, "download", "-s", sess, f"{REMOTE}/out/{f}", str(emb_dir / f), timeout=1800)
+        result["vm"] = lines_[0] if lines_ else None
+        result["downloaded_ckpts"] = len(downloaded)
         result["remote_log_tail"] = last
+        if not smoke_only:
+            counts = _assemble_final(full_manifest, emb_dir, ckpt_dir,
+                                     {"omar": omar_id, "mulan": mulan_id, "gpu": result["gpu"], "amp": use_amp})
+            if not _valid_texts_npz(emb_dir / "texts.npz", len(TEXT_BANK)):
+                _colab(cfg, "download", "-s", sess, f"{REMOTE}/out/texts.npz", str(emb_dir / "texts.npz"), timeout=600)
+                if not _valid_texts_npz(emb_dir / "texts.npz", len(TEXT_BANK)):
+                    raise RuntimeError("texts.npz missing or invalid")
+            result["assembled_counts"] = counts
+            shutil.rmtree(ckpt_dir, ignore_errors=True)
     finally:
-        stop = _colab(cfg, "stop", "--all", check=False, timeout=600)
-        log.info("stop: %s", stop.strip()[-200:])
-        sessions_out = _colab(cfg, "sessions", check=False, timeout=120)
-        bal1, active = colab_balance(cfg)
+        sessions_out, bal1, active = stop_all_colab_sessions(cfg, sess)
         result.update({
             "wall_seconds": round(time.time() - t0),
             "sessions_after": sessions_out.strip()[-200:],

@@ -51,20 +51,26 @@ mulan_model = "OpenMuQ/MuQ-MuLan-large"
 
 [colab]
 bin = "colab"
-gpu = "G4"
+gpu = "L4"
 # tried in order when the preferred accelerator has no capacity
-gpu_fallbacks = ["H100", "A100", "L4"]
+gpu_fallbacks = ["A100", "G4", "H100"]
 session = "mdisc-embed"
 shard_mb = 48
+# sections per gpu batch (96 fits a 24 GB L4 in fp16; auto-steps down on OOM)
+batch = 96
+amp = "fp16"
+ckpt_every = 500
 
 [model]
 device = "cpu"
 dim = 256
 prototypes = 12
 ensemble = 5
-epochs = 40
+epochs = 20
 batch_size = 256
-lr = 2e-3
+lr = 1e-3
+dropout = 0.45
+weight_decay = 0.2
 seed = 7
 
 [harvest]
@@ -91,3 +97,9 @@ port = 8765
 tls_cert = ""
 tls_key = ""
 crate_size = 30
+
+[eval]
+# fraction of matched local plays (most recent) held out for the chronological test
+test_fraction = 0.3
+epochs = 20
+variants = ["mil", "full", "full-no-hardneg", "full-no-infonce", "full-no-grl", "full-no-actr"]

@@ -101,13 +101,21 @@ class TasteEnsemble(nn.Module):
         super().__init__()
         self.members = nn.ModuleList([TasteMember(**kw) for _ in range(n_members)])
         self.kw = kw
+        ng = kw.get("n_groups", 3)
+        od = kw.get("omar_dim", 1024)
+        md = kw.get("mulan_dim", 512)
+        self.register_buffer("om_mu", torch.zeros(1, 1, ng, od))
+        self.register_buffer("om_sd", torch.ones(1, 1, ng, od))
+        self.register_buffer("mu_mu", torch.zeros(1, 1, md))
+        self.register_buffer("mu_sd", torch.ones(1, 1, md))
 
     @torch.no_grad()
     def predict(self, omar: torch.Tensor, mulan: torch.Tensor, batch: int = 512) -> dict:
         self.eval()
         outs = {"mean": [], "std": [], "section_att": [], "emb": [], "members": []}
         for i in range(0, omar.shape[0], batch):
-            o, m = omar[i:i + batch].float(), mulan[i:i + batch].float()
+            o = (omar[i:i + batch].float() - self.om_mu) / self.om_sd
+            m = (mulan[i:i + batch].float() - self.mu_mu) / self.mu_sd
             res = [mem(o, m) for mem in self.members]
             sc = torch.stack([r["score"] for r in res], 1)       # (B,M)
             # members are calibrated independently: z-normalise each member over the batch population

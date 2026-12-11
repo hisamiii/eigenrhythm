@@ -100,14 +100,19 @@ def metrics(scores: np.ndarray, gains: np.ndarray) -> dict:
 # ---------------------------------------------------------------- baselines
 
 
-def frozen_vectors(store, keys) -> np.ndarray:
+def frozen_vectors(store, keys, ref_keys=None) -> np.ndarray:
     rows = store.rows(keys)
     om = store.omar[rows].astype(np.float32).mean(axis=(1, 2))       # mean over sections + depth groups
     mu = store.mulan[rows].astype(np.float32).mean(axis=1)
-    om = (om - om.mean(0)) / (om.std(0) + 1e-6)
-    v = np.concatenate([om / np.linalg.norm(om, axis=1, keepdims=True),
-                        mu / np.linalg.norm(mu, axis=1, keepdims=True)], axis=1)
-    return v / np.linalg.norm(v, axis=1, keepdims=True)
+    if ref_keys is not None:
+        r_om = store.omar[store.rows(ref_keys)].astype(np.float32).mean(axis=(1, 2))
+        om_mean, om_std = r_om.mean(0), r_om.std(0) + 1e-6
+    else:
+        om_mean, om_std = om.mean(0), om.std(0) + 1e-6
+    om = (om - om_mean) / om_std
+    v = np.concatenate([om / (np.linalg.norm(om, axis=1, keepdims=True) + 1e-8),
+                        mu / (np.linalg.norm(mu, axis=1, keepdims=True) + 1e-8)], axis=1)
+    return v / (np.linalg.norm(v, axis=1, keepdims=True) + 1e-8)
 
 
 def mean_cosine_scores(store, lab, pool_keys) -> np.ndarray:
@@ -115,9 +120,9 @@ def mean_cosine_scores(store, lab, pool_keys) -> np.ndarray:
     keys = [k for k, p in zip(lab.train_keys, played) if p]
     w = np.exp(lab.actr[played])  # = sum_k (t - t_k)^-d, the ACT-R strength
     allk = keys + list(pool_keys)
-    V = frozen_vectors(store, allk)  # shared standardisation
+    V = frozen_vectors(store, allk, ref_keys=lab.train_keys)  # fit standardisation strictly on train set
     c = (V[: len(keys)] * (w / w.sum())[:, None]).sum(0)
-    c /= np.linalg.norm(c)
+    c /= (np.linalg.norm(c) + 1e-8)
     return V[len(keys):] @ c
 
 
@@ -134,6 +139,7 @@ def run_eval(cfg: Config, out: str = "docs/EVAL.md", variants: list[str] | None 
     torch.set_num_threads(max(1, torch.get_num_threads()))
     variants = variants or cfg.get("eval.variants", ["mil", "full", "full-no-hardneg", "full-no-infonce",
                                                      "full-no-grl", "full-no-actr"])
+    epochs = epochs or cfg.get("eval.epochs")
     store = load_store(cfg.path("paths.embeddings_dir"))
     uni = build_universe(cfg, store)
     local = [k for k, s in zip(uni.keys, uni.source) if s == 0]
