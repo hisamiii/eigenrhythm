@@ -74,7 +74,15 @@ def cmd_colab_embed(cfg, args):
 
 def cmd_finetune_dora(cfg, args):
     from music_discovery.audio.colab_dora import run_colab_dora
-    modes = ("eval", "prod") if args.mode == "both" else (args.mode,)
+    mode_map = {
+        "all": ("chrono", "artist", "prod"),
+        "both": ("eval", "prod"),
+        "chrono": ("chrono",),
+        "artist": ("artist",),
+        "eval": ("eval",),
+        "prod": ("prod",),
+    }
+    modes = mode_map[args.mode]
     _print(run_colab_dora(
         cfg,
         session=args.session,
@@ -118,7 +126,8 @@ def cmd_train(cfg, args):
 
 def cmd_eval(cfg, args):
     from music_discovery.model.eval import run_eval
-    _print(run_eval(cfg, out=args.out, dora_emb_dir=args.dora_dir))
+    _print(run_eval(cfg, out=args.out, dora_emb_dir=args.dora_dir,
+                    dora_chrono_dir=args.dora_chrono_dir, dora_artist_dir=args.dora_artist_dir))
 
 
 def cmd_recommend(cfg, args):
@@ -186,7 +195,7 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("finetune-dora", help="anchor-preserved cross-artist DoRA fine-tuning of OMAR-RQ on a named colab gpu session")
     p.add_argument("--session", help="explicit colab session name (default: dora.session = mdisc-dora)")
     p.add_argument("--gpu", help="preferred colab gpu (default: dora.gpu = L4)")
-    p.add_argument("--mode", choices=["both", "eval", "prod"], default="both")
+    p.add_argument("--mode", choices=["all", "both", "chrono", "artist", "eval", "prod"], default="all")
     p.add_argument("--top-layers", type=int)
     p.add_argument("--rank", type=int)
     p.add_argument("--alpha", type=float)
@@ -203,7 +212,9 @@ def main(argv: list[str] | None = None) -> int:
     p.set_defaults(fn=cmd_train)
     p = sub.add_parser("eval", help="chronological + unseen-artist ablation")
     p.add_argument("--out", default="docs/EVAL.md")
-    p.add_argument("--dora-dir", help="optional leak-free DoRA embedding store directory for head-to-head eval")
+    p.add_argument("--dora-dir", help="optional single leak-free DoRA embedding store directory")
+    p.add_argument("--dora-chrono-dir", help="optional leak-free chrono DoRA store directory")
+    p.add_argument("--dora-artist-dir", help="optional leak-free unseen-artist DoRA store directory")
     p.set_defaults(fn=cmd_eval)
     p = sub.add_parser("recommend", help="score candidates and write demo recommendations")
     p.add_argument("--out", default="data/demo_recommendations.json")

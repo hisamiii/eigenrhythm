@@ -66,18 +66,18 @@ amp = "fp16"
 ckpt_every = 500
 
 [dora]
-# optional anchor-preserved cross-artist DoRA fine-tuning of top OMAR-RQ conformer layers
+# optional anchor-preserved cross-artist DoRA fine-tuning of OMAR-RQ group 2 (layers 16..23)
 session = "mdisc-dora"
 gpu = "L4"
-gpu_fallbacks = ["A100", "G4", "H100"]
-top_layers = 6
-rank = 8
-alpha = 16.0
+gpu_fallbacks = ["G4", "T4", "A100"]
+top_layers = 8
+rank = 16
+alpha = 32.0
 dropout = 0.1
-epochs = 18
+epochs = 7
 lr = 1.5e-4
-lam_cos = 2.5
-lam_rel = 5.0
+lam_cos = 0.8
+lam_rel = 1.5
 amp = "bf16"
 
 [model]

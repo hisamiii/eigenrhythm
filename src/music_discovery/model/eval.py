@@ -133,21 +133,36 @@ def _hash_holdout(artist: str, mod: int = 5) -> bool:
     return int(hashlib.md5(artist.encode()).hexdigest(), 16) % mod == 0
 
 
+def _load_optional_dora_store(cfg: Config, base_store, override: str | Path | None, default_subdir: str):
+    p = Path(cfg.resolve(str(override))) if override else (cfg.path("paths.data_dir") / default_subdir)
+    if p.exists() and any(p.glob("*.npz")):
+        cand = load_store(p)
+        if len(cand) >= len(base_store) - 5 and all(cand.has(k) for k in base_store.keys):
+            log.info("loaded leak-free DoRA eval store from %s (%d items)", p, len(cand))
+            return cand, str(p)
+    return None, None
+
+
 def run_eval(cfg: Config, out: str = "docs/EVAL.md", variants: list[str] | None = None,
-             epochs: int | None = None, dora_emb_dir: str | Path | None = None) -> dict:
+             epochs: int | None = None, dora_emb_dir: str | Path | None = None,
+             dora_chrono_dir: str | Path | None = None,
+             dora_artist_dir: str | Path | None = None) -> dict:
     t0 = time.time()
     torch.set_num_threads(max(1, torch.get_num_threads()))
     variants = variants or cfg.get("eval.variants", ["mil", "p1-full", "p2-clean", "p2-graded",
                                                      "p2-residual", "p2", "p3-preview-aug", "p3"])
     epochs = epochs or cfg.get("eval.epochs")
     store = load_store(cfg.path("paths.embeddings_dir"))
-    dora_store = None
-    dora_dir_p = Path(cfg.resolve(str(dora_emb_dir))) if dora_emb_dir else (cfg.path("paths.data_dir") / "embeddings_dora_eval")
-    if dora_dir_p.exists() and any(dora_dir_p.glob("*.npz")):
-        cand_store = load_store(dora_dir_p)
-        if len(cand_store) >= len(store) - 5 and all(cand_store.has(k) for k in store.keys):
-            dora_store = cand_store
-            log.info("loaded leak-free DoRA eval store from %s (%d items)", dora_dir_p, len(dora_store))
+    dora_chrono_store, dora_chrono_p = _load_optional_dora_store(
+        cfg, store, dora_chrono_dir or dora_emb_dir, "embeddings_dora_chrono"
+    )
+    dora_artist_store, dora_artist_p = _load_optional_dora_store(
+        cfg, store, dora_artist_dir or dora_emb_dir, "embeddings_dora_artist"
+    )
+    if dora_chrono_store is None and dora_artist_store is None and dora_emb_dir is None:
+        fallback_store, fallback_p = _load_optional_dora_store(cfg, store, None, "embeddings_dora_eval")
+        dora_chrono_store, dora_chrono_p = fallback_store, fallback_p
+        dora_artist_store, dora_artist_p = fallback_store, fallback_p
     uni = build_universe(cfg, store)
     local = [k for k, s in zip(uni.keys, uni.source) if s == 0]
     prev = [k for k, s in zip(uni.keys, uni.source) if s == 1]
@@ -200,19 +215,19 @@ def run_eval(cfg: Config, out: str = "docs/EVAL.md", variants: list[str] | None 
                  res["chrono/all"][v]["ndcg@20"], res["chrono/all"][v]["auc"], res["chrono/new"][v]["ndcg@20"],
                  res["chrono/new"][v]["auc"], res["chrono/sticky"][v]["auc"])
     dora_variants: list[str] = []
-    if dora_store is not None:
-        # leak-free head-to-head on identical splits & labels using dora-eval OMAR-RQ embeddings
+    if dora_chrono_store is not None:
+        # leak-free chrono head-to-head on identical pre-cutoff split & labels
         for p, (keys, gains) in pools.items():
-            res[p]["dora-mean-cosine"] = metrics(mean_cosine_scores(dora_store, lab, keys), gains)
-        res["chrono/sticky"]["dora-mean-cosine"] = _sticky(mean_cosine_scores(dora_store, lab, sticky), sticky_lab)
-        dora_feats = Feats(dora_store, lab.train_keys)
+            res[p]["dora-mean-cosine"] = metrics(mean_cosine_scores(dora_chrono_store, lab, keys), gains)
+        res["chrono/sticky"]["dora-mean-cosine"] = _sticky(mean_cosine_scores(dora_chrono_store, lab, sticky), sticky_lab)
+        dora_feats = Feats(dora_chrono_store, lab.train_keys)
         for base_v, label_v in (("p2", "dora-p2"), ("p3", "dora-p3")):
             if base_v in VARIANTS:
                 ens_d = train_ensemble(cfg, dora_feats, lab, VARIANTS[base_v], epochs=epochs)
                 for p, (keys, gains) in pools.items():
-                    sc = ensemble_scores(ens_d, *_ft(dora_store, keys))["mean"]
+                    sc = ensemble_scores(ens_d, *_ft(dora_chrono_store, keys))["mean"]
                     res[p][label_v] = metrics(sc, gains)
-                res["chrono/sticky"][label_v] = _sticky(ensemble_scores(ens_d, *_ft(dora_store, sticky))["mean"], sticky_lab)
+                res["chrono/sticky"][label_v] = _sticky(ensemble_scores(ens_d, *_ft(dora_chrono_store, sticky))["mean"], sticky_lab)
                 dora_variants.append(label_v)
                 log.info("chrono %s: all ndcg %.3f auc %.3f | new ndcg %.3f auc %.3f | sticky auc %.3f", label_v,
                          res["chrono/all"][label_v]["ndcg@20"], res["chrono/all"][label_v]["auc"],
@@ -238,15 +253,17 @@ def run_eval(cfg: Config, out: str = "docs/EVAL.md", variants: list[str] | None 
         ra["artist/sticky"][v] = _sticky(ensemble_scores(ens, *_ft(store, st))["mean"], st_lab)
         log.info("artist %s: ndcg %.3f auc %.3f sticky %.3f", v, ra["artist/local"][v]["ndcg@20"],
                  ra["artist/local"][v]["auc"], ra["artist/sticky"][v]["auc"])
-    if dora_store is not None:
-        ra["artist/local"]["dora-mean-cosine"] = metrics(mean_cosine_scores(dora_store, lab_a, pool), gains)
-        ra["artist/sticky"]["dora-mean-cosine"] = _sticky(mean_cosine_scores(dora_store, lab_a, st), st_lab)
-        dora_feats_a = Feats(dora_store, lab_a.train_keys)
+    if dora_artist_store is not None:
+        ra["artist/local"]["dora-mean-cosine"] = metrics(mean_cosine_scores(dora_artist_store, lab_a, pool), gains)
+        ra["artist/sticky"]["dora-mean-cosine"] = _sticky(mean_cosine_scores(dora_artist_store, lab_a, st), st_lab)
+        dora_feats_a = Feats(dora_artist_store, lab_a.train_keys)
         for base_v, label_v in (("p2", "dora-p2"), ("p3", "dora-p3")):
             if base_v in VARIANTS:
                 ens_d = train_ensemble(cfg, dora_feats_a, lab_a, VARIANTS[base_v], epochs=epochs)
-                ra["artist/local"][label_v] = metrics(ensemble_scores(ens_d, *_ft(dora_store, pool))["mean"], gains)
-                ra["artist/sticky"][label_v] = _sticky(ensemble_scores(ens_d, *_ft(dora_store, st))["mean"], st_lab)
+                ra["artist/local"][label_v] = metrics(ensemble_scores(ens_d, *_ft(dora_artist_store, pool))["mean"], gains)
+                ra["artist/sticky"][label_v] = _sticky(ensemble_scores(ens_d, *_ft(dora_artist_store, st))["mean"], st_lab)
+                if label_v not in dora_variants:
+                    dora_variants.append(label_v)
                 log.info("artist %s: ndcg %.3f auc %.3f sticky %.3f", label_v, ra["artist/local"][label_v]["ndcg@20"],
                          ra["artist/local"][label_v]["auc"], ra["artist/sticky"][label_v]["auc"])
     report["protocols"].update(ra)
@@ -256,8 +273,10 @@ def run_eval(cfg: Config, out: str = "docs/EVAL.md", variants: list[str] | None 
                                 "ql_played_train": int((lab_a.ql_plays > 0).sum()),
                                 "ql_skip_neg_train": int((lab_a.skip_penalty > 0).sum())}
     report["seconds"] = round(time.time() - t0)
-    report["variants"] = list(variants) + (["dora-mean-cosine"] + dora_variants if dora_store is not None else [])
-    report["dora_eval_dir"] = str(dora_dir_p) if dora_store is not None else None
+    has_dora = (dora_chrono_store is not None) or (dora_artist_store is not None)
+    report["variants"] = list(variants) + (["dora-mean-cosine"] + dora_variants if has_dora else [])
+    report["dora_chrono_dir"] = dora_chrono_p
+    report["dora_artist_dir"] = dora_artist_p
     Path(cfg.resolve("data/eval_results.json")).write_text(json.dumps(report, indent=2, default=float))
     write_markdown(cfg, report, out)
     return {"cutoff": report["cutoff"], "seconds": report["seconds"],

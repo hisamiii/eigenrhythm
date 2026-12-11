@@ -49,9 +49,9 @@ def build_dora_splits(
     cfg: Config,
     store: EmbeddingStore,
     manifest: dict[str, list[dict]],
-    modes: tuple[str, ...] = ("eval", "prod"),
+    modes: tuple[str, ...] = ("chrono", "artist", "prod"),
 ) -> dict[str, dict]:
-    """assemble leak-free `eval` and full-data `prod` DoRA training split metadata."""
+    """assemble strictly leak-free `chrono`, `artist`, and full-data `prod` DoRA split metadata."""
     from music_discovery.model.eval import _hash_holdout
 
     uni = build_universe(cfg, store)
@@ -66,91 +66,77 @@ def build_dora_splits(
 
     all_manifest_keys = [it["key"] for part in ("library", "candidates") for it in manifest.get(part, [])]
     all_key_set = set(all_manifest_keys)
+    uni_all_art = dict(zip(uni.keys, uni.all_artists))
     splits: dict[str, dict] = {}
 
-    if "eval" in modes:
-        # STRICT ZERO LEAKAGE: exclude all 111 held-out unseen artists AND all plays/QL >= cutoff
-        lab_e = make_labels(
-            cfg, uni, cutoff, exclude_artists=held_artists, include_feedback=False, include_quodlibet=True
-        )
-        # verify zero leakage programmatically
-        uni_all_art = dict(zip(uni.keys, uni.all_artists))
-        for k, a in zip(lab_e.train_keys, lab_e.artist_names):
-            assert a not in held_artists, f"leakage detected: held artist {a!r} in dora-eval!"
-            assert not (uni_all_art.get(k, set()) & held_artists), f"leakage detected: credited held artist on {k}"
-        keep_idx = [i for i, k in enumerate(lab_e.train_keys) if k in all_key_set]
-        e_keys = [lab_e.train_keys[i] for i in keep_idx]
-        e_int = [float(lab_e.intensity[i]) for i in keep_idx]
-        e_sk = [float(lab_e.skip_penalty[i]) for i in keep_idx]
-        e_art = [lab_e.artist_names[i] for i in keep_idx]
-        e_src = [int(lab_e.source[i]) for i in keep_idx]
-        # internal unseen-artist validation fold carved STRICTLY from training artists
-        train_arts = sorted(set(e_art))
-        val_arts = [a for a in train_arts if _val_hash(a, mod=7)]
+    def _pack_split(lab, *, cutoff_ts: int, excl: set[str], val_mod: int, include_unplayed_bg: bool = False) -> dict:
+        if excl:
+            for k, a in zip(lab.train_keys, lab.artist_names):
+                assert a not in excl, f"leakage detected: held artist {a!r} in DoRA split!"
+                assert not (uni_all_art.get(k, set()) & excl), f"leakage detected: credited held artist on {k}"
+        keep_idx = [i for i, k in enumerate(lab.train_keys) if k in all_key_set]
+        s_keys = [lab.train_keys[i] for i in keep_idx]
+        s_int = [float(lab.intensity[i]) for i in keep_idx]
+        s_sk = [float(lab.skip_penalty[i]) for i in keep_idx]
+        s_art = [lab.artist_names[i] for i in keep_idx]
+        s_src = [int(lab.source[i]) for i in keep_idx]
+        train_arts = sorted(set(s_art))
+        val_arts = [a for a in train_arts if _val_hash(a, mod=val_mod)]
         if len(val_arts) < 5:
-            val_arts = train_arts[::7]
-        assert not (set(val_arts) & held_artists)
-        e_key_set = set(e_keys)
-        # diverse unlabeled preservation-anchor audio (zero labels ever used!)
-        unlabeled = [k for k in all_manifest_keys if k not in e_key_set]
-        splits["eval"] = {
-            "keys": e_keys,
-            "intensity": e_int,
-            "skip_penalty": e_sk,
-            "artist": e_art,
-            "source": e_src,
+            val_arts = train_arts[::val_mod]
+        if excl:
+            assert not (set(val_arts) & excl)
+        s_key_set = set(s_keys)
+        unlabeled = [k for k in all_manifest_keys if k not in s_key_set]
+        if include_unplayed_bg or len(unlabeled) < 512:
+            unlabeled = sorted(set(unlabeled + [k for k, y in zip(s_keys, s_int) if y == 0.0]))
+        return {
+            "keys": s_keys,
+            "intensity": s_int,
+            "skip_penalty": s_sk,
+            "artist": s_art,
+            "source": s_src,
             "val_artists": val_arts,
             "unlabeled_keys": unlabeled,
             "meta": {
-                "cutoff_ts": cutoff,
-                "n_held_artists_excluded": len(held_artists),
-                "n_train_items": len(e_keys),
-                "n_positives": int(sum(1 for y in e_int if y > 0)),
-                "n_skip_neg": int(sum(1 for s in e_sk if s > 0)),
+                "cutoff_ts": cutoff_ts,
+                "n_held_artists_excluded": len(excl),
+                "n_train_items": len(s_keys),
+                "n_positives": int(sum(1 for y in s_int if y > 0)),
+                "n_skip_neg": int(sum(1 for s in s_sk if s > 0)),
+                "n_ql_played": int((lab.ql_plays > 0).sum()),
+                "n_ql_skips": int((lab.ql_skips > 0).sum()),
                 "n_val_artists": len(val_arts),
                 "n_unlabeled_bg": len(unlabeled),
             },
         }
+
+    if "chrono" in modes:
+        # STRICT CHRONO ZERO LEAKAGE: strictly < cutoff (2025-11-12), zero post-cutoff plays or QL counts
+        lab_c = make_labels(
+            cfg, uni, cutoff, exclude_artists=set(), include_feedback=False, include_quodlibet=True
+        )
+        splits["chrono"] = _pack_split(lab_c, cutoff_ts=cutoff, excl=set(), val_mod=7, include_unplayed_bg=True)
+
+    if "artist" in modes:
+        # STRICT UNSEEN-ARTIST ZERO LEAKAGE: removes all 111 held-out artists, keeps real QL skips on train artists!
+        lab_a = make_labels(
+            cfg, uni, end, exclude_artists=held_artists, include_feedback=False, include_quodlibet=True
+        )
+        splits["artist"] = _pack_split(lab_a, cutoff_ts=end, excl=held_artists, val_mod=7, include_unplayed_bg=True)
+
+    if "eval" in modes:
+        # combined strict chrono + artist holdout (backward compatibility)
+        lab_e = make_labels(
+            cfg, uni, cutoff, exclude_artists=held_artists, include_feedback=False, include_quodlibet=True
+        )
+        splits["eval"] = _pack_split(lab_e, cutoff_ts=cutoff, excl=held_artists, val_mod=7, include_unplayed_bg=True)
 
     if "prod" in modes:
         lab_p = make_labels(
             cfg, uni, end, exclude_artists=set(), include_feedback=True, include_quodlibet=True
         )
-        keep_idx = [i for i, k in enumerate(lab_p.train_keys) if k in all_key_set]
-        p_keys = [lab_p.train_keys[i] for i in keep_idx]
-        p_int = [float(lab_p.intensity[i]) for i in keep_idx]
-        p_sk = [float(lab_p.skip_penalty[i]) for i in keep_idx]
-        p_art = [lab_p.artist_names[i] for i in keep_idx]
-        p_src = [int(lab_p.source[i]) for i in keep_idx]
-        all_arts = sorted(set(p_art))
-        val_arts = [a for a in all_arts if _val_hash(a, mod=10)]
-        if len(val_arts) < 5:
-            val_arts = all_arts[::10]
-        p_key_set = set(p_keys)
-        unlabeled = [k for k in all_manifest_keys if k not in p_key_set]
-        # also include unplayed local tracks in background pool so background is rich and diverse
-        unlabeled += [k for k, y in zip(p_keys, p_int) if y == 0.0]
-        unlabeled = sorted(set(unlabeled))
-        splits["prod"] = {
-            "keys": p_keys,
-            "intensity": p_int,
-            "skip_penalty": p_sk,
-            "artist": p_art,
-            "source": p_src,
-            "val_artists": val_arts,
-            "unlabeled_keys": unlabeled,
-            "meta": {
-                "cutoff_ts": end,
-                "n_held_artists_excluded": 0,
-                "n_train_items": len(p_keys),
-                "n_positives": int(sum(1 for y in p_int if y > 0)),
-                "n_skip_neg": int(sum(1 for s in p_sk if s > 0)),
-                "n_ql_played": int((lab_p.ql_plays > 0).sum()),
-                "n_ql_skips": int((lab_p.ql_skips > 0).sum()),
-                "n_val_artists": len(val_arts),
-                "n_unlabeled_bg": len(unlabeled),
-            },
-        }
+        splits["prod"] = _pack_split(lab_p, cutoff_ts=end, excl=set(), val_mod=10, include_unplayed_bg=True)
 
     return splits
 
@@ -181,7 +167,7 @@ def run_colab_dora(
     *,
     session: str | None = None,
     gpu: str | None = None,
-    modes: tuple[str, ...] = ("eval", "prod"),
+    modes: tuple[str, ...] = ("chrono", "artist", "prod"),
     top_layers: int | None = None,
     rank: int | None = None,
     alpha: float | None = None,
@@ -221,18 +207,18 @@ def run_colab_dora(
 
     omar_id = cfg.get("encoders.omar_model")
     groups = json.dumps(cfg.get("encoders.omar_layer_groups"))
-    use_top = int(top_layers or cfg.get("dora.top_layers", 6))
-    use_rank = int(rank or cfg.get("dora.rank", 8))
-    use_alpha = float(alpha or cfg.get("dora.alpha", 16.0))
+    use_top = int(top_layers or cfg.get("dora.top_layers", 8))
+    use_rank = int(rank or cfg.get("dora.rank", 16))
+    use_alpha = float(alpha or cfg.get("dora.alpha", 32.0))
     use_drop = float(dropout if dropout is not None else cfg.get("dora.dropout", 0.1))
-    use_epochs = int(epochs or cfg.get("dora.epochs", 18))
+    use_epochs = int(epochs or cfg.get("dora.epochs", 7))
     use_lr = float(lr or cfg.get("dora.lr", 1.5e-4))
-    use_lcos = float(lam_cos if lam_cos is not None else cfg.get("dora.lam_cos", 2.5))
-    use_lrel = float(lam_rel if lam_rel is not None else cfg.get("dora.lam_rel", 5.0))
+    use_lcos = float(lam_cos if lam_cos is not None else cfg.get("dora.lam_cos", 0.8))
+    use_lrel = float(lam_rel if lam_rel is not None else cfg.get("dora.lam_rel", 1.5))
     use_amp = str(cfg.get("dora.amp", "bf16"))
 
     pref_gpu = gpu or cfg.get("dora.gpu", "L4")
-    gpus = [pref_gpu] + [g for g in cfg.get("dora.gpu_fallbacks", ["A100", "G4", "H100"]) if g != pref_gpu]
+    gpus = [pref_gpu] + [g for g in cfg.get("dora.gpu_fallbacks", ["G4", "T4", "A100"]) if g != pref_gpu]
 
     dora_src = Path(__file__).resolve().parents[1] / "model" / "dora.py"
     enc_src = Path(__file__).with_name("encoders.py")
@@ -342,6 +328,7 @@ def run_colab_dora(
         downloaded: set[str] = set()
         seen_log = False
         log_miss = 0
+        last_heartbeat = time.time()
 
         def sync_outputs() -> None:
             out_ls = _colab(cfg, "ls", "-s", sess, f"{REMOTE}/out", check=False, timeout=120)
@@ -388,6 +375,13 @@ def run_colab_dora(
                 log.info("remote: %s", tail)
                 last_line = tail
             sync_outputs()
+            # keep Colab kernel active (T4 reaps idle kernels after ~20m if only Contents API is called)
+            if time.time() - last_heartbeat >= 240:
+                try:
+                    _colab(cfg, "exec", "-s", sess, input="print('heartbeat')\n", check=False, timeout=45)
+                except Exception:  # noqa: BLE001
+                    pass
+                last_heartbeat = time.time()
             listing = _colab(cfg, "ls", "-s", sess, REMOTE, check=False, timeout=120)
             if "status" in listing.split():
                 _colab(cfg, "download", "-s", sess, f"{REMOTE}/status", str(stage / "status"), timeout=120)

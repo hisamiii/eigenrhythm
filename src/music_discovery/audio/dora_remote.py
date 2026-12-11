@@ -3,18 +3,16 @@
 shipped to a Colab GPU VM alongside `dora.py` and `encoders.py` by `colab_dora.py`.
 deliberately has ZERO imports from `music_discovery` (only stdlib + numpy + torch + omar_rq + sibling dora/encoders).
 
-pipeline on GPU:
-  1. single frozen pass over all 19k chunks:
-     - caches layer-(start-1) sequence activations (`h_pre.fp16` memmap on SSD)
-     - caches frozen group 0 (0..7), group 1 (8..15), partial group 2 (16..start-1), and full frozen group 2 (16..23)
-  2. for each requested split (e.g. `eval` leak-free, then `prod` full-data):
-     - restores exact frozen top layers (`start..23`) and injects fresh DoRA adapters
-     - trains with cross-artist graded ranking + Quod Libet skip-ratio hard negatives + frozen-geometry
-       preservation anchor (pointwise cosine + relational Gram-matrix MSE on labeled + diverse unlabeled audio)
-     - early-stops on an internal unseen-artist validation fold (strictly inside the split's training artists)
-     - saves compact standalone adapter `omar_dora_<split>.pt` (~5.5 MB for r=8, top 6 layers)
-     - re-extracts all 6,361 items' OMAR-RQ multi-depth embeddings (`library_dora_<split>.npz`,
-       `candidates_dora_<split>.npz`) and verifies end-to-end equivalence against raw-audio OmarEncoder.
+key anti-collapse / anti-shortcut design (v2):
+  - ZERO throwaway learnable head: 100% of gradients flow directly into DoRA weights (A, B, m)
+    via a parameter-free metric/contrastive objective on centered/standardized group-2 unit embeddings:
+      1. cross-artist graded prototype-cosine ranking directly against non-trainable (epoch-refreshed)
+         positive taste centroid + K=8 spherical prototypes (plus same-artist Quod Libet skip hard negs)
+      2. cross-artist multi-positive supervised contrastive (SupCon / InfoNCE) pulling liked tracks
+         from DIFFERENT artists together while pushing unplayed / low-repeat / skipped tracks away
+      3. light frozen-geometry preservation (pointwise cosine + Gram-matrix MSE) applied STRICTLY
+         ONLY to unlabeled background items (never to labeled hi/lo pairs!)
+  - adapts ALL 8 layers of group 2 (layers 16..23, r=16, alpha=32) with layers 0..15 frozen & cached once.
 """
 
 from __future__ import annotations
@@ -39,7 +37,6 @@ from torch import nn
 from dora import (
     dora_parameters,
     inject_dora,
-    load_dora_adapter,
     merge_dora,
     save_dora_adapter,
     set_dora_train_mode,
@@ -57,10 +54,10 @@ def _autocast(device: str, amp: str):
 def _choose_train_amp(device: str, requested: str) -> str:
     if not device.startswith("cuda"):
         return "fp32"
-    if requested == "bf16" and torch.cuda.is_bf16_supported():
-        return "bf16"
-    if requested == "fp16":
-        return "bf16" if torch.cuda.is_bf16_supported() else "fp32"
+    # Turing (T4, sm_75) lacks native bf16 tensor cores; emulated bf16 is ~8x slower than native fp16!
+    has_native_bf16 = torch.cuda.get_device_capability()[0] >= 8 and torch.cuda.is_bf16_supported()
+    if requested == "bf16":
+        return "bf16" if has_native_bf16 else "fp16"
     return requested
 
 
@@ -94,29 +91,15 @@ def _ndcg_at_k(scores: np.ndarray, gains: np.ndarray, k: int = 20) -> float:
     return dcg / max(idcg, 1e-12)
 
 
-class MultiProtoCosineHead(nn.Module):
-    """lightweight K-prototype cosine head used during DoRA training so taste structure is pushed
-    directly into the OMAR-RQ representation geometry (discarded after DoRA training)."""
-
-    def __init__(self, init_protos: torch.Tensor, scale: float = 8.0, tau: float = 0.5):
-        super().__init__()
-        self.protos = nn.Parameter(init_protos.float().clone())
-        self.log_scale = nn.Parameter(torch.tensor(math.log(scale), dtype=torch.float32))
-        self.tau = float(tau)
-
-    def forward(self, z: torch.Tensor) -> torch.Tensor:
-        p = F.normalize(self.protos, dim=-1)
-        scale = self.log_scale.exp().clamp(1.0, 25.0)
-        logits = scale * (z @ p.T)
-        return self.tau * torch.logsumexp(logits / self.tau, dim=-1)
-
-
-def _init_prototypes(vecs: np.ndarray, weights: np.ndarray, k: int = 8) -> torch.Tensor:
-    """deterministic weighted spherical k-means++ on frozen positive embeddings."""
+def _fit_prototypes(vecs: np.ndarray, weights: np.ndarray, k: int = 8) -> tuple[np.ndarray, np.ndarray]:
+    """deterministic weighted centroid + spherical k-means++ prototypes (non-trainable buffers)."""
     X = vecs.astype(np.float32)
     X = X / (np.linalg.norm(X, axis=1, keepdims=True) + 1e-8)
     w = np.maximum(weights.astype(np.float64), 1e-6)
     w = w / w.sum()
+    centroid = (X * w[:, None]).sum(0)
+    centroid = (centroid / (np.linalg.norm(centroid) + 1e-8)).astype(np.float32)
+
     K = max(1, min(k, len(X)))
     centers = [X[int(np.argmax(w))]]
     for _ in range(1, K):
@@ -136,9 +119,137 @@ def _init_prototypes(vecs: np.ndarray, weights: np.ndarray, k: int = 8) -> torch
                 new_c.append(C[idx])
         C = np.stack(new_c)
     if K < k:
-        pad = np.repeat(C[:1], k - K, axis=0)
+        pad = np.repeat(centroid[None, :], k - K, axis=0)
         C = np.concatenate([C, pad], axis=0)
-    return torch.from_numpy(C.astype(np.float32))
+    return centroid, C.astype(np.float32)
+
+
+def _proto_score(z: torch.Tensor, centroid: torch.Tensor, protos: torch.Tensor,
+                 scale: float = 12.0, tau: float = 0.25) -> torch.Tensor:
+    """parameter-free multi-prototype cosine score directly on unit embeddings `z`."""
+    sg = z @ centroid
+    sp = tau * (torch.logsumexp((z @ protos.T) / tau, dim=-1) - math.log(protos.shape[0]))
+    return scale * (0.60 * sg + 0.40 * sp)
+
+
+def _cross_artist_supcon_loss(
+    z_hi: torch.Tensor,
+    z_lo: torch.Tensor,
+    art_hi: np.ndarray,
+    art_lo: np.ndarray,
+    src_hi: np.ndarray,
+    src_lo: np.ndarray,
+    temp: float = 0.15,
+) -> torch.Tensor:
+    """parameter-free cross-artist multi-positive supervised contrastive loss.
+
+    pulls liked tracks from DIFFERENT artists (same audio source) together while pushing
+    all lower-rated / unplayed / skipped partners away. masks out same-artist positives so
+    DoRA cannot cheat by clustering artist identity."""
+    n = z_hi.shape[0]
+    if n < 4:
+        return z_hi.new_tensor(0.0)
+    dev = z_hi.device
+    z_all = torch.cat([z_hi, z_lo], dim=0)                              # (2N, D)
+    logits = (z_hi @ z_all.T) / temp                                    # (N, 2N)
+
+    a_hi = torch.from_numpy(art_hi).to(dev)
+    a_all = torch.from_numpy(np.concatenate([art_hi, art_lo])).to(dev)
+    s_hi = torch.from_numpy(src_hi).to(dev)
+    s_all = torch.from_numpy(np.concatenate([src_hi, src_lo])).to(dev)
+
+    same_src = s_hi[:, None] == s_all[None, :]
+    is_pos_col = torch.zeros((n, 2 * n), dtype=torch.bool, device=dev)
+    is_pos_col[:, :n] = True
+    diff_art = a_hi[:, None] != a_all[None, :]
+    not_self = ~torch.eye(n, 2 * n, dtype=torch.bool, device=dev)
+
+    # positive pairs: other liked tracks from DIFFERENT artists, SAME audio source
+    pos_mask = is_pos_col & diff_art & same_src & not_self
+    # denominator: all cross-artist positives + all same-source negatives (never same-artist positives or self)
+    neg_mask = (~is_pos_col) & same_src
+    valid_denom = pos_mask | neg_mask
+
+    has_pos = pos_mask.any(dim=1) & neg_mask.any(dim=1)
+    if not has_pos.any():
+        return z_hi.new_tensor(0.0)
+
+    logits_m = logits.masked_fill(~valid_denom, -1e9)
+    log_prob = logits_m - torch.logsumexp(logits_m, dim=1, keepdim=True)
+    # mean log-prob over valid cross-artist positives per anchor
+    pos_lp = (log_prob * pos_mask.float()).sum(dim=1) / pos_mask.float().sum(dim=1).clamp_min(1.0)
+    return -pos_lp[has_pos].mean()
+
+
+class _DiskChunkStore:
+    """fixed-record fp16 chunk store on disk using pread/pwrite + POSIX_FADV_DONTNEED.
+
+    avoids Linux cgroup memory OOM kills on 12 GB VMs (like Colab T4) where a 14.6 GB
+    np.memmap gets charged against container RSS when randomly accessed."""
+
+    def __init__(self, path: str, n_chunks: int, seq_len: int, emb_dim: int,
+                 drop_cache: bool = False, readonly: bool = False):
+        self.path = path
+        self.n_chunks = int(n_chunks)
+        self.seq_len = int(seq_len)
+        self.emb_dim = int(emb_dim)
+        self.row_bytes = self.seq_len * self.emb_dim * 2  # fp16
+        self.drop_cache = bool(drop_cache)
+        if readonly:
+            self.fd = os.open(path, os.O_RDONLY)
+        else:
+            self.fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_TRUNC, 0o644)
+            os.ftruncate(self.fd, self.n_chunks * self.row_bytes)
+
+    def write_slice(self, start: int, arr: np.ndarray) -> None:
+        buf = np.ascontiguousarray(arr, dtype=np.float16).tobytes()
+        off = int(start) * self.row_bytes
+        os.pwrite(self.fd, buf, off)
+        if self.drop_cache and hasattr(os, "posix_fadvise"):
+            try:
+                os.posix_fadvise(self.fd, off, len(buf), os.POSIX_FADV_DONTNEED)
+            except OSError:
+                pass
+
+    def read_indices(self, indices: np.ndarray) -> np.ndarray:
+        idx = np.asarray(indices, dtype=np.int64)
+        out = np.empty((len(idx), self.seq_len, self.emb_dim), dtype=np.float16)
+        rb = self.row_bytes
+        fd = self.fd
+        for j, ci in enumerate(idx.tolist()):
+            off = ci * rb
+            raw = os.pread(fd, rb, off)
+            out[j] = np.frombuffer(raw, dtype=np.float16).reshape(self.seq_len, self.emb_dim)
+            if self.drop_cache and hasattr(os, "posix_fadvise"):
+                try:
+                    os.posix_fadvise(fd, off, rb, os.POSIX_FADV_DONTNEED)
+                except OSError:
+                    pass
+        return out
+
+    def flush(self) -> None:
+        if self.drop_cache and hasattr(os, "posix_fadvise"):
+            try:
+                os.posix_fadvise(self.fd, 0, 0, os.POSIX_FADV_DONTNEED)
+            except OSError:
+                pass
+
+    def __getitem__(self, key):
+        if isinstance(key, slice):
+            start, stop, step = key.indices(self.n_chunks)
+            return self.read_indices(np.arange(start, stop, step, dtype=np.int64))
+        return self.read_indices(np.asarray(key, dtype=np.int64))
+
+
+def _total_ram_gb() -> float:
+    try:
+        with open("/proc/meminfo") as f:
+            for line in f:
+                if line.startswith("MemTotal:"):
+                    return int(line.split()[1]) / (1024.0 * 1024.0)
+    except OSError:
+        pass
+    return 32.0
 
 
 def _forward_top_layers(
@@ -178,7 +289,8 @@ def extract_frozen_cache(
 ) -> dict:
     """single frozen forward pass through OMAR-RQ over all items (3 chunks each).
 
-    writes `h_pre` (N*3, T, C) fp16 memmap to `cache_path` and returns frozen group summaries in RAM."""
+    writes `h_pre` (N*3, T, C) fp16 memmap right before layer `start` (e.g. after layer 15 when
+    `top_layers=8`), and caches frozen group 0 (0..7), group 1 (8..15), partial group 2, and frozen group 2."""
     t0 = time.time()
     n_items = len(items)
     n_chunks = n_items * 3
@@ -236,7 +348,7 @@ def extract_frozen_cache(
 
                 for li, layer in enumerate(omar_model.net.layers):
                     h = layer(h)
-                    m = h.float().mean(dim=1)  # (B*3, C)
+                    m = h.float().mean(dim=1)
                     if g0_a <= li <= g0_b:
                         g0_sum = m if g0_sum is None else (g0_sum + m)
                     if g1_a <= li <= g1_b:
@@ -250,14 +362,17 @@ def extract_frozen_cache(
 
             if mm is None:
                 seq_len, emb_dim = int(h_pre.shape[1]), int(h_pre.shape[2])
-                mm = np.memmap(cache_path, dtype=np.float16, mode="w+", shape=(n_chunks, seq_len, emb_dim))
+                ram_gb = _total_ram_gb()
+                drop_cache = ram_gb < 28.0
+                mm = _DiskChunkStore(cache_path, n_chunks, seq_len, emb_dim, drop_cache=drop_cache)
+                print(f"[dora-remote] host RAM={ram_gb:.1f} GB -> DiskChunkStore drop_cache={drop_cache}", flush=True)
                 g0_arr = np.empty((n_chunks, emb_dim), dtype=np.float16)
                 g1_arr = np.empty((n_chunks, emb_dim), dtype=np.float16)
                 g2_pre_arr = np.empty((n_chunks, emb_dim), dtype=np.float16)
                 g2_frz_arr = np.empty((n_chunks, emb_dim), dtype=np.float16)
 
             c0, c1 = st * 3, en * 3
-            mm[c0:c1] = h_pre.half().cpu().numpy()
+            mm.write_slice(c0, h_pre.half().cpu().numpy())
             g0_arr[c0:c1] = (g0_sum / float(g0_b - g0_a + 1)).cpu().numpy().astype(np.float16)
             g1_arr[c0:c1] = (g1_sum / float(g1_b - g1_a + 1)).cpu().numpy().astype(np.float16)
             if g2_pre_sum is None:
@@ -274,13 +389,13 @@ def extract_frozen_cache(
         pool.shutdown(wait=True)
 
     mm.flush()
-    # exactness smoke check on first 4 items (12 chunks)
     h_chk = torch.from_numpy(np.array(mm[:12])).to(device)
     pre_chk = torch.from_numpy(g2_pre_arr[:12].astype(np.float32)).to(device)
     rec = _forward_top_layers(list(omar_model.net.layers[start:]), h_chk, pre_chk, g2_len, device, amp).cpu()
     ref = torch.from_numpy(g2_frz_arr[:12].astype(np.float32))
     smoke_cos = float(F.cosine_similarity(rec, ref, dim=-1).mean().item())
-    print(f"[dora-remote] frozen cache ready in {time.time() - t0:.1f}s | shape=({n_chunks},{seq_len},{emb_dim}) | cache_cos={smoke_cos:.6f}", flush=True)
+    print(f"[dora-remote] frozen cache ready in {time.time() - t0:.1f}s | start_layer={start} | "
+          f"shape=({n_chunks},{seq_len},{emb_dim}) | cache_cos={smoke_cos:.6f}", flush=True)
     if smoke_cos < 0.999:
         raise RuntimeError(f"frozen cache reconstruction mismatch: cos={smoke_cos:.6f}")
 
@@ -305,11 +420,17 @@ def extract_adapted_g2(
     item_indices: np.ndarray,
     device: str,
     amp: str,
-    batch_chunks: int = 96,
+    batch_chunks: int = 48,
+    single_section: int | None = None,
 ) -> np.ndarray:
-    """run adapted top layers on selected items (all 3 sections each) -> (len(items), 3, C) float32."""
+    """run adapted top layers on selected items -> (len(items), S, C) float32."""
     n = len(item_indices)
-    c_idx = (item_indices[:, None] * 3 + np.arange(3)[None, :]).reshape(-1)
+    if single_section is not None:
+        c_idx = item_indices * 3 + int(single_section)
+        n_sec = 1
+    else:
+        c_idx = (item_indices[:, None] * 3 + np.arange(3)[None, :]).reshape(-1)
+        n_sec = 3
     h_pre = cache["h_pre"]
     g2_pre = cache["g2_pre"]
     g2_len = cache["g2_len"]
@@ -321,31 +442,45 @@ def extract_adapted_g2(
         pb = torch.from_numpy(g2_pre[sl].astype(np.float32)).to(device, non_blocking=True)
         g2 = _forward_top_layers(top_layers, hb, pb, g2_len, device, amp)
         out[st:en] = g2.cpu().numpy()
-    return out.reshape(n, 3, cache["emb_dim"])
+    return out.reshape(n, n_sec, cache["emb_dim"])
 
 
-def _eval_unseen_val(
+def _eval_and_refresh_prototypes(
     top_layers: list[nn.Module],
-    head: MultiProtoCosineHead,
     cache: dict,
     tr_items: np.ndarray,
     tr_y: np.ndarray,
+    tr_src: np.ndarray,
     val_items: np.ndarray,
     val_y: np.ndarray,
     bg_items: np.ndarray,
     g2_mu_np: np.ndarray,
     g2_sd_np: np.ndarray,
+    n_protos: int,
     device: str,
     amp: str,
-) -> dict:
-    """evaluate DoRA geometry on internal unseen-artist validation fold + unlabeled centered drift."""
-    tr_g2 = extract_adapted_g2(top_layers, cache, tr_items, device, amp)
-    val_g2 = extract_adapted_g2(top_layers, cache, val_items, device, amp)
-    bg_g2 = extract_adapted_g2(top_layers, cache, bg_items, device, amp)
+) -> tuple[dict, torch.Tensor, torch.Tensor]:
+    """evaluate PURE parameter-free embedding geometry on internal unseen-artist val fold,
+    measure centered background drift vs frozen, and return refreshed non-trainable (centroid, protos).
 
-    # track-mean unit vectors (centered & standardized on train split to remove OMAR-RQ anisotropy)
+    fits validation standardization and prototypes strictly on local tracks (`tr_src == 0`) so
+    all-positive 30s-preview domain shift never contaminates the local-track taste centroid."""
+    # use local tracks only for prototype fitting when available (fixes sec-1 preview domain shift!)
+    loc_m = tr_src == 0
+    if int((loc_m & (tr_y > 0)).sum()) >= 10:
+        ref_items = tr_items[loc_m]
+        ref_y = tr_y[loc_m]
+    else:
+        ref_items = tr_items
+        ref_y = tr_y
+
+    tr_g2 = extract_adapted_g2(top_layers, cache, ref_items, device, amp, single_section=1)
+    val_g2 = extract_adapted_g2(top_layers, cache, val_items, device, amp, single_section=1)
+    bg_g2 = extract_adapted_g2(top_layers, cache, bg_items, device, amp, single_section=1)
+
     tr_v = tr_g2.mean(axis=1)
-    tr_mu, tr_sd = tr_v.mean(axis=0, keepdims=True), tr_v.std(axis=0, keepdims=True) + 1e-6
+    tr_mu = tr_v.mean(axis=0, keepdims=True)
+    tr_sd = tr_v.std(axis=0, keepdims=True) + 1e-6
     tr_vn = (tr_v - tr_mu) / tr_sd
     tr_vn = tr_vn / (np.linalg.norm(tr_vn, axis=1, keepdims=True) + 1e-8)
 
@@ -353,52 +488,52 @@ def _eval_unseen_val(
     val_vn = (val_v - tr_mu) / tr_sd
     val_vn = val_vn / (np.linalg.norm(val_vn, axis=1, keepdims=True) + 1e-8)
 
-    # 1. pure zero-head mean-cosine on unseen val artists
-    pos_m = tr_y > 0
-    w = tr_y[pos_m]
-    w = w / (w.sum() + 1e-12)
-    centroid = (tr_vn[pos_m] * w[:, None]).sum(0)
-    centroid /= (np.linalg.norm(centroid) + 1e-8)
-    cos_scores = val_vn @ centroid
+    pos_m = ref_y > 0
+    centroid_np, protos_np = _fit_prototypes(tr_vn[pos_m], np.maximum(ref_y[pos_m], 0.1), k=n_protos)
 
-    # 2. prototype head scores on centered/standardized unseen val artists (mean over 3 sections)
+    cos_scores = val_vn @ centroid_np
+
     with torch.inference_mode():
-        val_c = (val_g2 - g2_mu_np[:, None, :]) / g2_sd_np[:, None, :]
-        val_sec_n = F.normalize(torch.from_numpy(val_c.astype(np.float32)).to(device), dim=-1)
-        head_scores = head(val_sec_n.reshape(-1, val_sec_n.shape[-1])).view(len(val_items), 3).mean(1).cpu().numpy()
+        z_val_t = torch.from_numpy(val_vn.astype(np.float32))
+        c_t = torch.from_numpy(centroid_np)
+        p_t = torch.from_numpy(protos_np)
+        proto_scores = _proto_score(z_val_t, c_t, p_t, scale=8.0, tau=0.25).numpy()
 
     val_rel = val_y > 0
     val_gains = np.maximum(val_y, 0.0)
     cos_auc = _roc_auc(cos_scores, val_rel)
     cos_ndcg = _ndcg_at_k(cos_scores, val_gains, 20)
-    head_auc = _roc_auc(head_scores, val_rel)
-    head_ndcg = _ndcg_at_k(head_scores, val_gains, 20)
+    proto_auc = _roc_auc(proto_scores, val_rel)
+    proto_ndcg = _ndcg_at_k(proto_scores, val_gains, 20)
 
-    # 3. centered frozen-geometry preservation check on unlabeled background items
-    bg_c = (bg_items[:, None] * 3 + np.arange(3)[None, :]).reshape(-1)
-    bg_frz = cache["g2_frz"][bg_c].astype(np.float32).reshape(len(bg_items), 3, -1)
+    bg_c = bg_items * 3 + 1
+    bg_frz = cache["g2_frz"][bg_c].astype(np.float32).reshape(len(bg_items), 1, -1)
     a = ((bg_g2 - g2_mu_np[:, None, :]) / g2_sd_np[:, None, :]).reshape(-1, bg_g2.shape[-1])
     b = ((bg_frz - g2_mu_np[:, None, :]) / g2_sd_np[:, None, :]).reshape(-1, bg_frz.shape[-1])
     a = a / (np.linalg.norm(a, axis=1, keepdims=True) + 1e-8)
     b = b / (np.linalg.norm(b, axis=1, keepdims=True) + 1e-8)
     bg_cos = float((a * b).sum(axis=-1).mean())
 
-    # combined validation metric (prioritizes pure embedding geometry improvement on unseen artists)
-    vals = [v for v in (cos_auc, cos_ndcg, head_auc, head_ndcg) if np.isfinite(v)]
+    # refresh training-space prototypes (centered with fixed g2_mu_np / g2_sd_np used in training batches)
+    tr_pos_c = (tr_g2[pos_m].mean(axis=1) - g2_mu_np) / g2_sd_np
+    c_tr, p_tr = _fit_prototypes(tr_pos_c, np.maximum(ref_y[pos_m], 0.1), k=n_protos)
+
+    vals = [v for v in (cos_auc, cos_ndcg, proto_auc, proto_ndcg) if np.isfinite(v)]
     score = 0.0
-    if np.isfinite(cos_auc) and np.isfinite(cos_ndcg) and np.isfinite(head_auc) and np.isfinite(head_ndcg):
-        score = 0.40 * cos_auc + 0.25 * cos_ndcg + 0.20 * head_auc + 0.15 * head_ndcg
+    if all(np.isfinite(v) for v in (cos_auc, cos_ndcg, proto_auc, proto_ndcg)):
+        score = 0.40 * cos_auc + 0.30 * cos_ndcg + 0.15 * proto_auc + 0.15 * proto_ndcg
     elif vals:
         score = float(np.mean(vals))
 
-    return {
+    metrics_d = {
         "val_score": round(float(score), 5),
         "cos_auc": round(float(cos_auc), 5) if np.isfinite(cos_auc) else None,
         "cos_ndcg20": round(float(cos_ndcg), 5) if np.isfinite(cos_ndcg) else None,
-        "head_auc": round(float(head_auc), 5) if np.isfinite(head_auc) else None,
-        "head_ndcg20": round(float(head_ndcg), 5) if np.isfinite(head_ndcg) else None,
+        "proto_auc": round(float(proto_auc), 5) if np.isfinite(proto_auc) else None,
+        "proto_ndcg20": round(float(proto_ndcg), 5) if np.isfinite(proto_ndcg) else None,
         "bg_frozen_cos": round(bg_cos, 5),
     }
+    return metrics_d, torch.from_numpy(c_tr).to(device), torch.from_numpy(p_tr).to(device)
 
 
 def train_dora_split(
@@ -413,7 +548,7 @@ def train_dora_split(
     device: str,
     amp: str,
 ) -> dict:
-    """train anchor-preserved cross-artist DoRA on one split and save standalone adapter."""
+    """train parameter-free anchor-preserved cross-artist DoRA on one split and save standalone adapter."""
     t0 = time.time()
     start = cache["start_layer"]
     depth = len(omar_model.net.layers)
@@ -436,7 +571,6 @@ def train_dora_split(
     n_dora_params = sum(p.numel() for p in dora_parameters(omar_model))
     print(f"[dora-remote] [{split_name}] injected {len(adapted_names)} DoRA layers ({n_dora_params:,} params)", flush=True)
 
-    # map split keys -> global item indices
     keys = split_data["keys"]
     intensity = np.array(split_data["intensity"], dtype=np.float32)
     skip_pen = np.array(split_data["skip_penalty"], dtype=np.float32)
@@ -451,7 +585,6 @@ def train_dora_split(
     is_val = np.array([a in val_art_set for a in artists], dtype=bool)
     is_tr = ~is_val
     tr_local = np.where(is_tr)[0]
-    # val metrics computed on local tracks (source == 0) of unseen val artists
     val_local = np.where(is_val & (sources == 0))[0]
     if len(val_local) < 20:
         val_local = np.where(is_val)[0]
@@ -465,23 +598,20 @@ def train_dora_split(
     val_items = item_idx[val_local]
     val_y = intensity[val_local]
 
-    # unlabeled diverse background pool for frozen-geometry preservation (zero labels!)
     bg_all = np.array([key_to_item[k] for k in split_data["unlabeled_keys"] if k in key_to_item], dtype=np.int64)
     if len(bg_all) < 64:
         bg_all = np.arange(len(key_to_item), dtype=np.int64)
-    rng = np.random.default_rng(int(cfg.get("seed", 42)) + (0 if split_name == "eval" else 101))
+    seed_off = {"chrono": 0, "artist": 53, "eval": 0, "prod": 101}.get(split_name, 17)
+    rng = np.random.default_rng(int(cfg.get("seed", 42)) + seed_off)
     bg_eval_sample = rng.choice(bg_all, size=min(256, len(bg_all)), replace=False)
 
-    # positive & negative pools strictly inside tr_local
     pos_pos = np.where(tr_y > 0)[0]
     if len(pos_pos) < 10:
         raise RuntimeError(f"[{split_name}] too few training positives: {len(pos_pos)}")
-    # inverse-sqrt artist-balanced positive sampling weights
     _, inv, counts = np.unique(tr_art[pos_pos], return_inverse=True, return_counts=True)
     pos_w = (0.25 + np.maximum(tr_y[pos_pos], 0.0)) / np.sqrt(counts[inv].astype(np.float64))
     pos_p = pos_w / pos_w.sum()
 
-    # liked artists (have >= 1 positive track): their high-skip tracks are prime musical hard negatives!
     liked_artists = set(tr_art[pos_pos].tolist())
     skip_neg_all = np.where(tr_skip > 0)[0]
     skip_neg_liked_art = np.array([i for i in skip_neg_all if tr_art[i] in liked_artists], dtype=np.int64)
@@ -489,7 +619,7 @@ def train_dora_split(
           f"same_liked_art_skips={len(skip_neg_liked_art)}), val_unseen={len(val_local)} ({len(val_art_set)} artists), "
           f"bg_unlabeled={len(bg_all)}", flush=True)
 
-    # fit centering & standardization strictly on training frozen g2 (removes OMAR-RQ mean anisotropy!)
+    # fit centering & standardization strictly on training frozen g2
     tr_all_c = (tr_items[:, None] * 3 + np.arange(3)[None, :]).reshape(-1)
     tr_frz_all = cache["g2_frz"][tr_all_c].astype(np.float32)
     g2_mu_np = tr_frz_all.mean(axis=0, keepdims=True)
@@ -497,14 +627,6 @@ def train_dora_split(
     g2_mu_t = torch.from_numpy(g2_mu_np).to(device)
     g2_sd_t = torch.from_numpy(g2_sd_np).to(device)
 
-    # initialize multi-prototype cosine head from centered frozen positive embeddings
-    pos_c = (tr_items[pos_pos, None] * 3 + np.arange(3)[None, :]).reshape(-1)
-    pos_frz = cache["g2_frz"][pos_c].astype(np.float32).reshape(len(pos_pos), 3, -1).mean(axis=1)
-    pos_frz_c = (pos_frz - g2_mu_np) / g2_sd_np
-    init_p = _init_prototypes(pos_frz_c, np.maximum(tr_y[pos_pos], 0.1), k=int(cfg.get("n_protos", 8)))
-    head = MultiProtoCosineHead(init_p, scale=8.0, tau=0.5).to(device)
-
-    # per-source lookup pools for strict source-matched pair sampling
     src_vals = sorted(set(tr_src.tolist()))
     by_src = {s: np.where(tr_src == s)[0] for s in src_vals}
     pos_by_src = {s: np.where((tr_src == s) & (tr_y > 0))[0] for s in src_vals}
@@ -514,33 +636,35 @@ def train_dora_split(
         for s in src_vals
     }
 
-    # epoch 0 baseline (exact frozen OMAR-RQ)
     if device.startswith("cuda"):
         torch.cuda.empty_cache()
+    n_protos = int(cfg.get("n_protos", 8))
     set_dora_train_mode(omar_model, False)
-    head.eval()
-    ep0 = _eval_unseen_val(top_layers, head, cache, tr_items, tr_y, val_items, val_y, bg_eval_sample,
-                           g2_mu_np, g2_sd_np, device, amp)
+    ep0, c_buf, p_buf = _eval_and_refresh_prototypes(
+        top_layers, cache, tr_items, tr_y, tr_src, val_items, val_y, bg_eval_sample,
+        g2_mu_np, g2_sd_np, n_protos, device, amp,
+    )
     print(f"[dora-remote] [{split_name}] epoch 00 (frozen) {json.dumps(ep0)}", flush=True)
 
-    epochs = int(cfg.get("epochs", 18))
-    batch_pairs = int(cfg.get("batch_pairs", 32))
-    bg_batch = int(cfg.get("bg_batch", 16))
-    steps_per_epoch = int(cfg.get("steps_per_epoch", 70))
+    epochs = int(cfg.get("epochs", 7))
+    vram_gb = (torch.cuda.get_device_properties(0).total_memory / 1e9) if device.startswith("cuda") else 32.0
+    batch_pairs = int(cfg.get("batch_pairs", 24))
+    bg_batch = int(cfg.get("bg_batch", 12))
+    steps_per_epoch = int(cfg.get("steps_per_epoch", 45))
     total_steps = epochs * steps_per_epoch
     lr = float(cfg.get("lr", 1.5e-4))
-    wd = float(cfg.get("weight_decay", 0.02))
-    lam_cos = float(cfg.get("lam_cos", 2.5))
-    lam_rel = float(cfg.get("lam_rel", 5.0))
-    patience = int(cfg.get("patience", 5))
+    wd = float(cfg.get("weight_decay", 0.01))
+    lam_cos = float(cfg.get("lam_cos", 0.8))
+    lam_rel = float(cfg.get("lam_rel", 1.5))
+    supcon_w = float(cfg.get("supcon_weight", 0.25))
+    patience = int(cfg.get("patience", 3))
 
-    opt = torch.optim.AdamW([
-        {"params": dora_parameters(omar_model), "lr": lr, "weight_decay": wd},
-        {"params": head.parameters(), "lr": lr * 3.0, "weight_decay": 0.01},
-    ])
+    # ONLY DoRA parameters are optimized (zero throwaway head!)
+    opt = torch.optim.AdamW(dora_parameters(omar_model), lr=lr, weight_decay=wd)
     sched = torch.optim.lr_scheduler.OneCycleLR(
-        opt, max_lr=[lr, lr * 3.0], total_steps=total_steps, pct_start=0.15, anneal_strategy="cos"
+        opt, max_lr=lr, total_steps=total_steps, pct_start=0.15, anneal_strategy="cos"
     )
+    scaler = torch.amp.GradScaler("cuda", enabled=(device.startswith("cuda") and amp == "fp16"))
 
     h_pre = cache["h_pre"]
     g2_pre = cache["g2_pre"]
@@ -557,12 +681,10 @@ def train_dora_split(
 
     for ep in range(1, epochs + 1):
         set_dora_train_mode(omar_model, True)
-        head.train()
-        ep_rank, ep_cos, ep_rel = 0.0, 0.0, 0.0
+        ep_rank, ep_sc, ep_cos, ep_rel = 0.0, 0.0, 0.0, 0.0
         n_steps_done = 0
 
         for _ in range(steps_per_epoch):
-            # sample anchor positives (artist-balanced, graded)
             i_sel = pos_pos[rng.choice(len(pos_pos), size=batch_pairs, p=pos_p)]
             j_sel = np.empty(batch_pairs, dtype=np.int64)
             is_skip_pair = np.zeros(batch_pairs, dtype=bool)
@@ -572,15 +694,13 @@ def train_dora_split(
                 r = rng.random()
                 sk_liked = liked_skip_by_src[s]
                 sk_any = skip_by_src[s]
-                if r < 0.15 and len(sk_any) > 0:
-                    # prioritize high-skip tracks from liked artists (genuine musical hard negatives!)
+                if r < 0.20 and len(sk_any) > 0:
                     if len(sk_liked) > 0 and rng.random() < 0.70:
                         j_sel[idx_b] = sk_liked[rng.integers(0, len(sk_liked))]
                     else:
                         j_sel[idx_b] = sk_any[rng.integers(0, len(sk_any))]
                     is_skip_pair[idx_b] = True
                 elif r < 0.50 and len(pos_by_src[s]) >= 4:
-                    # within-played stickiness pair
                     pp = pos_by_src[s]
                     j_sel[idx_b] = pp[rng.integers(0, len(pp))]
                 else:
@@ -590,17 +710,15 @@ def train_dora_split(
             hi = np.where(tr_y[i_sel] >= tr_y[j_sel], i_sel, j_sel)
             lo = np.where(tr_y[i_sel] >= tr_y[j_sel], j_sel, i_sel)
             diff = tr_y[hi] - tr_y[lo]
-            # STRICT cross-artist constraint for non-skip pairs; allow same-artist ONLY for genuine Quod Libet skips!
             cross_art = tr_art[hi] != tr_art[lo]
             genuine_skip = (tr_skip[lo] > 0) & is_skip_pair
             keep = (diff > 0.20) & (cross_art | genuine_skip)
-            if keep.sum() < 4:
+            if keep.sum() < 6:
                 continue
             hi, lo = hi[keep], lo[keep]
             pair_w = np.clip(tr_y[hi] - tr_y[lo], 0.2, 6.0)
             pair_w = pair_w / (pair_w.mean() + 1e-8)
 
-            # build chunk indices: [hi chunks, lo chunks, diverse unlabeled background chunks]
             bg_it = bg_all[rng.integers(0, len(bg_all), size=bg_batch)]
             hi_c = tr_items[hi] * 3 + rng.integers(0, 3, size=len(hi))
             lo_c = tr_items[lo] * 3 + rng.integers(0, 3, size=len(lo))
@@ -608,7 +726,6 @@ def train_dora_split(
             all_c = np.concatenate([hi_c, lo_c, bg_c])
 
             hb_np = np.array(h_pre[all_c])
-            # stochastic temporal sub-crop augmentation (10-15s window) for preview offset invariance
             if rng.random() < 0.50 and seq_len > min_crop:
                 crop_len = int(rng.integers(min_crop, seq_len + 1))
                 crop_st = int(rng.integers(0, seq_len - crop_len + 1))
@@ -616,53 +733,64 @@ def train_dora_split(
 
             hb = torch.from_numpy(hb_np).to(device, non_blocking=True)
             pb = torch.from_numpy(g2_pre[all_c].astype(np.float32)).to(device, non_blocking=True)
-            frz_b = torch.from_numpy(g2_frz[all_c].astype(np.float32)).to(device, non_blocking=True)
-            zf = F.normalize((frz_b - g2_mu_t) / g2_sd_t, dim=-1)
 
             g2_dora = _forward_top_layers(top_layers, hb, pb, g2_len, device, amp, grad_ckpt=True)
             zd = F.normalize((g2_dora - g2_mu_t) / g2_sd_t, dim=-1)
 
             n_p = len(hi)
-            scores = head(zd[: 2 * n_p])
-            s_hi, s_lo = scores[:n_p], scores[n_p:]
+            z_hi, z_lo, z_bg = zd[:n_p], zd[n_p : 2 * n_p], zd[2 * n_p :]
+
+            # 1. parameter-free graded prototype-cosine ranking directly on zd
+            s_hi = _proto_score(z_hi, c_buf, p_buf, scale=8.0, tau=0.25)
+            s_lo = _proto_score(z_lo, c_buf, p_buf, scale=8.0, tau=0.25)
             wt = torch.from_numpy(pair_w.astype(np.float32)).to(device)
             l_rank = (wt * F.softplus(-(s_hi - s_lo))).mean()
 
-            # frozen-geometry preservation across labeled + unlabeled background items
-            l_cos = (1.0 - (zd * zf).sum(dim=-1)).mean()
-            gram_d = zd @ zd.T
-            gram_f = zf @ zf.T
-            l_rel = F.mse_loss(gram_d, gram_f)
-            loss = l_rank + lam_cos * l_cos + lam_rel * l_rel
+            # 2. parameter-free cross-artist multi-positive SupCon directly on zd
+            l_sc = _cross_artist_supcon_loss(
+                z_hi, z_lo, tr_art[hi], tr_art[lo], tr_src[hi], tr_src[lo], temp=0.15
+            )
+
+            # 3. light frozen-geometry preservation STRICTLY on unlabeled background items ONLY!
+            frz_bg = torch.from_numpy(g2_frz[bg_c].astype(np.float32)).to(device, non_blocking=True)
+            zf_bg = F.normalize((frz_bg - g2_mu_t) / g2_sd_t, dim=-1)
+            l_cos = (1.0 - (z_bg * zf_bg).sum(dim=-1)).mean()
+            l_rel = F.mse_loss(z_bg @ z_bg.T, zf_bg @ zf_bg.T)
+
+            loss = l_rank + supcon_w * l_sc + lam_cos * l_cos + lam_rel * l_rel
 
             opt.zero_grad(set_to_none=True)
-            loss.backward()
+            scaler.scale(loss).backward()
+            scaler.unscale_(opt)
             torch.nn.utils.clip_grad_norm_(dora_parameters(omar_model), 1.0)
-            torch.nn.utils.clip_grad_norm_(head.parameters(), 1.0)
-            opt.step()
+            scaler.step(opt)
+            scaler.update()
             sched.step()
 
             ep_rank += float(l_rank.item())
+            ep_sc += float(l_sc.item())
             ep_cos += float(l_cos.item())
             ep_rel += float(l_rel.item())
             n_steps_done += 1
 
         set_dora_train_mode(omar_model, False)
-        head.eval()
-        val_m = _eval_unseen_val(top_layers, head, cache, tr_items, tr_y, val_items, val_y, bg_eval_sample,
-                                 g2_mu_np, g2_sd_np, device, amp)
+        val_m, c_buf, p_buf = _eval_and_refresh_prototypes(
+            top_layers, cache, tr_items, tr_y, tr_src, val_items, val_y, bg_eval_sample,
+            g2_mu_np, g2_sd_np, n_protos, device, amp,
+        )
         rec = {
             "epoch": ep,
             "loss_rank": round(ep_rank / max(n_steps_done, 1), 4),
-            "loss_cos": round(ep_cos / max(n_steps_done, 1), 5),
-            "loss_rel": round(ep_rel / max(n_steps_done, 1), 5),
+            "loss_supcon": round(ep_sc / max(n_steps_done, 1), 4),
+            "loss_bg_cos": round(ep_cos / max(n_steps_done, 1), 5),
+            "loss_bg_rel": round(ep_rel / max(n_steps_done, 1), 5),
             **val_m,
         }
         history.append(rec)
         print(f"[dora-remote] [{split_name}] epoch {ep:02d}/{epochs} {json.dumps(rec)}", flush=True)
 
-        # require healthy centered geometry preservation (bg_frozen_cos >= 0.85)
-        if val_m["bg_frozen_cos"] >= 0.85 and val_m["val_score"] > best_score + 1e-4:
+        # healthy adaptation range: bg_frozen_cos >= 0.70 (prevents manifold collapse while allowing real movement)
+        if val_m["bg_frozen_cos"] >= 0.70 and val_m["val_score"] > best_score + 1e-4:
             best_score = val_m["val_score"]
             best_epoch = ep
             best_dora_weights = copy.deepcopy(
@@ -727,7 +855,7 @@ def export_dora_embeddings(
     start = cache["start_layer"]
     top_layers = list(omar_model.net.layers[start:])
     all_idx = np.arange(len(key_to_item), dtype=np.int64)
-    g2_all = extract_adapted_g2(top_layers, cache, all_idx, device, amp, batch_chunks=96)  # (N, 3, C)
+    g2_all = extract_adapted_g2(top_layers, cache, all_idx, device, amp, batch_chunks=96)
     g0_all = cache["g0"].reshape(len(key_to_item), 3, -1)
     g1_all = cache["g1"].reshape(len(key_to_item), 3, -1)
 
@@ -740,7 +868,7 @@ def export_dora_embeddings(
             g0_all[idx].astype(np.float16),
             g1_all[idx].astype(np.float16),
             g2_all[idx].astype(np.float16),
-        ], axis=2)  # (N_part, 3, 3, 1024) fp16
+        ], axis=2)
         if len(keys) and not np.isfinite(om).all():
             raise RuntimeError(f"non-finite DoRA embeddings in {part}_{split_name}")
         p = out_dir / f"{part}_dora_{split_name}.npz"
@@ -761,7 +889,7 @@ def verify_end_to_end(
     device: str,
     amp: str,
 ) -> float:
-    """verify loading the standalone adapter in OmarEncoder on raw audio matches our cached extraction."""
+    """verify loading the standalone adapter in OmarEncoder on raw audio matches cached extraction."""
     enc = OmarEncoder(omar_id, groups, device, amp=amp, dora_path=adapter_path)
     wav = np.concatenate([np.stack([load_chunk(os.path.join(chunks_root, c)) for c in it["chunks"]])
                           for it in sample_items], axis=0)
@@ -785,15 +913,18 @@ def main() -> int:
     ap.add_argument("--out", required=True)
     ap.add_argument("--omar", default=OMAR_DEFAULT)
     ap.add_argument("--groups", default=json.dumps(GROUPS_DEFAULT))
-    ap.add_argument("--top-layers", type=int, default=6)
-    ap.add_argument("--rank", type=int, default=8)
-    ap.add_argument("--alpha", type=float, default=16.0)
+    ap.add_argument("--top-layers", type=int, default=8)
+    ap.add_argument("--rank", type=int, default=16)
+    ap.add_argument("--alpha", type=float, default=32.0)
     ap.add_argument("--dropout", type=float, default=0.1)
-    ap.add_argument("--epochs", type=int, default=18)
+    ap.add_argument("--epochs", type=int, default=7)
     ap.add_argument("--lr", type=float, default=1.5e-4)
-    ap.add_argument("--lam-cos", type=float, default=2.5)
-    ap.add_argument("--lam-rel", type=float, default=5.0)
+    ap.add_argument("--lam-cos", type=float, default=0.8)
+    ap.add_argument("--lam-rel", type=float, default=1.5)
+    ap.add_argument("--supcon-weight", type=float, default=0.25)
     ap.add_argument("--amp", default="bf16", choices=["bf16", "fp16", "fp32"])
+    ap.add_argument("--reuse-cache", help="optional existing h_pre.fp16 path to skip frozen prefix extraction")
+    ap.add_argument("--frozen-groups-dir", help="optional directory containing g0.npy, g1.npy, g2_frz.npy")
     a = ap.parse_args()
 
     out_dir = Path(a.out)
@@ -811,19 +942,48 @@ def main() -> int:
 
     all_items = manifest.get("library", []) + manifest.get("candidates", [])
     key_to_item = {it["key"]: i for i, it in enumerate(all_items)}
-    print(f"[dora-remote] device={dev} amp={amp} items={len(all_items)} splits={list(splits.keys())}", flush=True)
+    print(f"[dora-remote] device={dev} amp={amp} items={len(all_items)} splits={list(splits.keys())} "
+          f"top_layers={a.top_layers} r={a.rank} alpha={a.alpha} lr={a.lr} lam_cos={a.lam_cos} lam_rel={a.lam_rel}",
+          flush=True)
 
     from omar_rq import get_model
     t_load = time.time()
     omar = get_model(model_id=a.omar, device=dev).eval()
     print(f"[dora-remote] loaded {a.omar} in {time.time() - t_load:.1f}s (layers={len(omar.net.layers)})", flush=True)
 
-    cache_file = str(out_dir.parent / "h_pre.fp16")
-    cache = extract_frozen_cache(
-        omar, all_items, a.chunks, groups, a.top_layers, cache_file, dev, amp, batch_items=24
-    )
+    cache_file = a.reuse_cache or str(out_dir.parent / "h_pre.fp16")
+    if a.reuse_cache and a.frozen_groups_dir and Path(a.reuse_cache).exists() and (Path(a.frozen_groups_dir) / "g2_frz.npy").exists():
+        n_chunks = len(all_items) * 3
+        fgd = Path(a.frozen_groups_dir)
+        g0_arr = np.load(fgd / "g0.npy").astype(np.float16)
+        g1_arr = np.load(fgd / "g1.npy").astype(np.float16)
+        g2_frz_arr = np.load(fgd / "g2_frz.npy").astype(np.float16)
+        emb_dim = int(g2_frz_arr.shape[-1])
+        seq_len = int(Path(a.reuse_cache).stat().st_size // (n_chunks * emb_dim * 2))
+        start = len(omar.net.layers) - a.top_layers
+        g2_len = groups[2][1] - groups[2][0] + 1
+        assert start == groups[2][0], f"reuse-cache requires start_layer={start} == g2_a={groups[2][0]}"
+        ram_gb = _total_ram_gb()
+        mm = _DiskChunkStore(a.reuse_cache, n_chunks, seq_len, emb_dim, drop_cache=(ram_gb < 28.0), readonly=True)
+        g2_pre_arr = np.zeros((n_chunks, emb_dim), dtype=np.float16)
+        h_chk = torch.from_numpy(np.array(mm[:12])).to(dev)
+        pre_chk = torch.zeros((12, emb_dim), dtype=torch.float32, device=dev)
+        with torch.inference_mode():
+            rec = _forward_top_layers(list(omar.net.layers[start:]), h_chk, pre_chk, g2_len, dev, amp).cpu()
+        ref = torch.from_numpy(g2_frz_arr[:12].astype(np.float32))
+        smoke_cos = float(F.cosine_similarity(rec, ref, dim=-1).mean().item())
+        print(f"[dora-remote] REUSED frozen cache ({n_chunks},{seq_len},{emb_dim}) | cache_cos={smoke_cos:.6f}", flush=True)
+        if smoke_cos < 0.995:
+            raise RuntimeError(f"reused cache mismatch: cos={smoke_cos:.6f}")
+        cache = {
+            "h_pre": mm, "g0": g0_arr, "g1": g1_arr, "g2_pre": g2_pre_arr, "g2_frz": g2_frz_arr,
+            "seq_len": seq_len, "emb_dim": emb_dim, "start_layer": start, "g2_len": g2_len, "smoke_cos": smoke_cos,
+        }
+    else:
+        cache = extract_frozen_cache(
+            omar, all_items, a.chunks, groups, a.top_layers, cache_file, dev, amp, batch_items=24
+        )
 
-    # snapshot clean frozen top layers on CPU before any DoRA injection
     start = cache["start_layer"]
     frozen_top_state = [
         {k: v.detach().cpu().clone() for k, v in omar.net.layers[l].state_dict().items()}
@@ -840,12 +1000,12 @@ def main() -> int:
         "lr": a.lr,
         "lam_cos": a.lam_cos,
         "lam_rel": a.lam_rel,
+        "supcon_weight": a.supcon_weight,
         "amp": amp,
     }
 
     summary = {"device": dev, "amp": amp, "items": len(all_items), "cache_smoke_cos": cache["smoke_cos"], "splits": {}}
     for split_name, split_data in splits.items():
-        # unwrap any previous DoRALinear modules by restoring fresh plain layers from frozen snapshot
         if any(hasattr(m, "lora_A") for m in omar.net.layers[start:].modules()):
             merge_dora(omar)
         tr_res = train_dora_split(
@@ -854,7 +1014,6 @@ def main() -> int:
         ex_res = export_dora_embeddings(
             omar, cache, manifest, key_to_item, split_name, tr_res["meta"], out_dir, dev, amp
         )
-        # restore clean un-wrapped layers after extracting, then verify end-to-end on raw audio
         merge_dora(omar)
         smoke_items = manifest.get("library", [])[:4]
         e2e_cos = verify_end_to_end(

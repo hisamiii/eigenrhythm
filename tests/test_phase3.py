@@ -279,16 +279,17 @@ def test_dora_splits_zero_leakage_and_named_session_safety(world):
         "library": [{"key": k, "chunks": ["a.opus", "b.opus", "c.opus"]} for k in store.keys if k.startswith("track:")],
         "candidates": [{"key": k, "chunks": ["a.opus", "b.opus", "c.opus"]} for k in store.keys if k.startswith("candidate:")],
     }
-    splits = build_dora_splits(cfg, store, manifest, modes=("eval", "prod"))
-    assert "eval" in splits and "prod" in splits
+    splits = build_dora_splits(cfg, store, manifest, modes=("chrono", "artist", "prod"))
+    assert "chrono" in splits and "artist" in splits and "prod" in splits
     from music_discovery.model.eval import _hash_holdout
     uni = build_universe(cfg, store)
     local_arts = sorted({a for a, s in zip(uni.artist, uni.source) if s == 0})
     held = {a for a in local_arts if _hash_holdout(a)}
-    # ZERO held-out unseen artists may appear in eval split labels or val_artists
-    assert not (set(splits["eval"]["artist"]) & held)
-    assert not (set(splits["eval"]["val_artists"]) & held)
-    assert splits["eval"]["meta"]["n_held_artists_excluded"] == len(held)
+    # ZERO held-out unseen artists may appear in `artist` split labels or val_artists
+    assert not (set(splits["artist"]["artist"]) & held)
+    assert not (set(splits["artist"]["val_artists"]) & held)
+    assert splits["artist"]["meta"]["n_held_artists_excluded"] == len(held)
+    assert splits["chrono"]["meta"]["n_held_artists_excluded"] == 0
 
     # verify run_colab_dora rejects invalid session names and never calls --all on allocation failure
     with pytest.raises(ValueError):
