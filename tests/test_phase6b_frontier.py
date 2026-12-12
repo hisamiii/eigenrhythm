@@ -13,6 +13,7 @@ from eigenrhythm.bench.frontier_apis import (
     load_tidal_credentials,
     make_zero_play_holdout,
     map_tidal_scores,
+    map_ytm_plus_related_scores,
     map_ytm_scores,
 )
 from eigenrhythm.bench.frontier_models import (
@@ -176,6 +177,30 @@ def test_catalog_matcher_ytm_and_tidal_mappers_and_env_loader(tmp_path):
     assert ytm_sc.get(1, 0.0) > 0.5
     assert ytm_sc.get(3, 0.0) == 0.0
     assert 1 not in map_ytm_scores({0: 1.5}, catalog, ytm_cache, allowed_indices={0, 3})
+
+    # 3b. YTM radio + related artists adds related artist signal without mutating track-only radio
+    ytm_cache_rel = {
+        **ytm_cache,
+        "related_artists": {
+            "radiohead": {
+                "browse_id": "UC_rh",
+                "related": [{"norm_artist": "thom yorke", "name": "Thom Yorke", "rank_idx": 0}],
+            },
+            "metallica": {
+                "browse_id": "UC_met",
+                "related": [{"norm_artist": "radiohead", "name": "Radiohead", "rank_idx": 0}],
+            },
+        },
+    }
+    assert map_ytm_scores({0: 1.5}, catalog, ytm_cache_rel) == ytm_sc
+    ytm_rel_sc = map_ytm_plus_related_scores({0: 1.5}, catalog, ytm_cache_rel)
+    # Thom Yorke has 2 tracks in catalog (indices 1 & 2); related artist boost = 1.5 * 0.45 / (1 + 0.25*2) = 0.45
+    assert ytm_rel_sc[1] > ytm_sc[1] + 0.44
+    assert ytm_rel_sc[2] > ytm_sc[2] + 0.44
+    assert ytm_rel_sc.get(3, 0.0) == 0.0
+    assert 1 not in map_ytm_plus_related_scores({0: 1.5}, catalog, ytm_cache_rel, allowed_indices={0, 3})
+    # Uncached seed track (index 1 -> track_id "2" not in ytm_cache_rel) must NOT trigger related_artists
+    assert map_ytm_plus_related_scores({1: 2.0}, catalog, ytm_cache_rel) == {}
 
     # 4. Tidal mapper uses ISRC + similarTracks + similarArtists cleanly
     tidal_cache = {

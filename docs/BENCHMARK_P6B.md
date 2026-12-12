@@ -4,7 +4,7 @@
 
 Phase 6b expands the Phase 6 multi-user, multi-genre benchmark (`258` active ListenBrainz users across `6` balanced macro-genres, `86,457` matched listens, `10,247` homogeneous Deezer 30s preview tracks, `3,956` unique artists) along four frontier axes on the exact same user splits and bootstrap protocol as `docs/BENCHMARK_P6.md`:
 
-1. **Commercial Frontier APIs:** Live `YouTube Music Radio` (`ytm_radio_api`) and `Tidal OpenAPI v2` (`tidal_v2_api`, batch ISRC + `similarTracks` + `similarArtists`) head-to-head against `Deezer` and `ListenBrainz`.
+1. **Commercial Frontier APIs:** Live `YouTube Music Radio` (both track-only `ytm_radio_api` and track+artist `ytm_radio_plus_related_api` adding `"Fans might also like"`) and `Tidal OpenAPI v2` (`tidal_v2_api`, batch ISRC + `similarTracks` + `similarArtists`) head-to-head against `Deezer` and `ListenBrainz`.
 2. **Anisotropy Removal (`PCA-Whitened MuQ-MuLan`):** Strictly unsupervised catalog PCA-whitening of frozen `MuQ-MuLan` embeddings (zero user labels, zero training).
 3. **2025-2026 Frontier Hybrid & Sequential Baselines:** Closed-form `hybrid_audio_easer` (warm `EASE^R` + closed-form Audio-Ridge bridge + PCA-whitened `MuQ-MuLan` kNN) and Meta's `multimodal_hstu` (Hierarchical Sequential Transduction Units with pointwise SiLU relative-time attention, SiLU gating, PCA-whitened `MuQ-MuLan` projection, and ID-dropout residual embeddings).
 4. **Regime 6 (`zero_play_cold_start`):** True zero-play track cold-start holding out a deterministic `20%` of the catalog (`2,049` tracks, `seed=7`) across **all 258 users** before fitting any CF or sequential model.
@@ -23,9 +23,10 @@ Phase 6b expands the Phase 6 multi-user, multi-genre benchmark (`258` active Lis
 3. **Meta's `multimodal_hstu` strongly outperforms ID-only `SASRec` on discovery and cold-start:**
    - Beats `SASRec` on `chrono_new` (`0.0608` vs `0.0465`, **+30.8%**, also outscoring `EASE^R` `0.0591` and `ytm_radio_api` `0.0529`), `cold_unseen_artist` (`0.0552` / `0.7425` AUC vs `0.0214` / `0.5779`), `long_tail` (`0.0429` vs `0.0224`), `session_next_cross_artist` MRR (`0.0717` vs `0.0700`), and `zero_play_cold_start` (`0.1394` / `0.7444` AUC vs `0.0100` / `0.5010`).
    - ID-dropout (`0.25`) + cosine normalization trades some repeat-memorization on `overall_chrono` (`0.2958` vs `SASRec` `0.3584`) for large unseen-track and cold-start gains.
-4. **Commercial Frontier APIs (`ytm_radio_api` and `tidal_v2_api`) raise the bar over `deezer_radio_api`:**
-   - `ytm_radio_api` leads all models on `long_tail` NDCG@20 (`0.0825`), `chrono_new` Recall@50 (`0.1105`), taste calibration (`KL 1.052`), and Regime 6 (`0.3509`, with external commercial play history).
-   - `tidal_v2_api` leads all models on `cold_unseen_artist` NDCG@20 (`0.0920`, Recall@50 `0.1050`) and ranks #2 overall on `long_tail` NDCG@20 (`0.0565`) and calibration (`KL 1.070`).
+4. **Commercial Frontier APIs (`ytm_radio_api`, `ytm_radio_plus_related_api`, and `tidal_v2_api`) raise the bar over `deezer_radio_api`:**
+   - Track-only `ytm_radio_api` leads all models on `long_tail` NDCG@20 (`0.0825`), `chrono_new` Recall@50 (`0.1105`), taste calibration (`KL 1.052`), and external-history Regime 6 (`0.3509`).
+   - Adding YTM's `"Fans might also like"` (`ytm_radio_plus_related_api`, using the exact same track+artist aggregation protocol as `tidal_v2_api`) boosts full-catalog ROC-AUC (`cold_unseen_artist` `0.7596 -> 0.7672`, Regime 6 `0.8317 -> 0.8392`) and novelty (`5.28 -> 5.55`), while slightly trading top-20 track-level precision (`chrono_new` `0.0529 -> 0.0481`, `long_tail` `0.0825 -> 0.0648`, Regime 6 `0.3509 -> 0.3156`) because uniform artist-level expansion dilutes track-specific radio picks. Under identical track+artist rules, `ytm_radio_plus_related_api` still outscores `tidal_v2_api` on `overall_chrono`, `chrono_new`, `long_tail`, `cold` ROC-AUC, and Regime 6.
+   - `tidal_v2_api` remains #1 overall on `cold_unseen_artist` top-20 NDCG@20 (`0.0920`, Recall@50 `0.1050`) and posts strong calibration (`KL 1.070`).
 5. **Regime 6 (`zero_play_cold_start`) exposes the exact failure boundary of pure ID-CF:**
    - With deterministic tie-breaking (eliminating `track_id` insertion-order bias on exact ties), `popularity` (`0.0111` NDCG@20, `0.5000` AUC), `ease_r` (`0.0111`, `0.5000`), and `sasrec` (`0.0100`, `0.5010`) collapse strictly to random chance, whereas audio-grounded in-corpus models reach `0.2666-0.2756` NDCG@20 and `0.826-0.841` ROC-AUC on strictly 0-play tracks.
 
@@ -37,9 +38,9 @@ Phase 6b expands the Phase 6 multi-user, multi-genre benchmark (`258` active Lis
 
 To avoid redundant queries while covering every user across temporal, cold-artist, and Regime 6 splits, we deduplicated the top-8 most-played training tracks per user across all 258 users and all 3 training splits (`2,481` unique seed tracks total, covering `41.6%` of mean user `log1p(plays)` history weight and `100%` of every user's top-8 seeds). At evaluation time for any split, each user queries **strictly** their own training-split tracks weighted by `log1p(plays)`, using the exact rank-decay weights as `map_deezer_scores`:
 
-- **YouTube Music Radio (`data/bench_p6/api_cache/ytm_radio_cache.json`):**
-  - Queried via `ytmusicapi` (`search(..., filter="songs")` with `rapidfuzz` artist/title + `version_tokens` verification -> `get_watch_playlist(videoId=..., radio=True, limit=30)`).
-  - Coverage: `2,481/2,481` seeds cached, **`2,472` nonempty (`99.64%`)**, `120,591` radio recommendations (`37.3%` matched to catalog tracks, `69.2%` matched to catalog artists).
+- **YouTube Music Radio + Related Artists (`data/bench_p6/api_cache/ytm_radio_cache.json`):**
+  - Track radio (`ytm_radio_api`): queried via `ytmusicapi` (`search(..., filter="songs")` with `rapidfuzz` artist/title + `version_tokens` verification -> `get_watch_playlist(videoId=..., radio=True, limit=30)`). Coverage: `2,481/2,481` seeds cached, **`2,472` nonempty (`99.64%`)**, `120,591` radio recommendations (`37.3%` matched to catalog tracks, `69.2%` matched to catalog artists).
+  - Related artists (`ytm_radio_plus_related_api`): resolved all `1,305` unique seed artists via `search(..., filter="artists")` -> `get_artist(browseId)["related"]["results"]` (`"Fans might also like"`), checkpointed under `"related_artists"` (`1,159/1,305` nonempty, `88.81%`). Scored using the exact same track+artist aggregation protocol as `tidal_v2_api` (`radio_track_weight=0.55`, `radio_artist_weight=0.25`, `related_artist_weight=0.45`, rank decay `1/(1 + 0.15*r)`, seeded strictly from matched cached seed tracks).
 - **Tidal OpenAPI v2 (`data/bench_p6/api_cache/tidal_v2_cache.json`):**
   - Authenticated via OAuth2 `client_credentials` (`auth.tidal.com/v1/oauth2/token`, auto-refreshing tokens, zero secrets logged/committed).
   - Resolved `2,481/2,481` (`100%`) seed ISRCs via Deezer track metadata -> batch `GET /v2/tracks?countryCode=US&include=artists&filter[isrc]=...` (20 ISRCs/request) -> **`2,429/2,481` (`97.9%`)** matched on Tidal -> `2,392` nonempty `/similarTracks` (`include=similarTracks,similarTracks.artists`) and `1,228/1,251` (`98.2%`) nonempty `/similarArtists`.
@@ -75,7 +76,8 @@ All Phase 6 reference rows come directly from `data/bench_p6/results.json`; all 
 | `eigenrhythm_p5` | P6 | 0.1877 [0.1669, 0.2077] | 0.1099 | 0.5135 | 0.0166 [0.0117, 0.0218] | 0.0267 | 0.0601 |
 | `eigenrhythm_+cf_distill` | P6 | 0.2208 [0.1966, 0.2432] | 0.1504 | 0.5214 | 0.0272 [0.0204, 0.0343] | 0.0520 | 0.0787 |
 | **`frozen_muq_mulan_pca_whitened`** | **P6b** | 0.2538 [0.2285, 0.2789] | 0.2081 | 0.4920 | 0.0409 [0.0321, 0.0508] | 0.0689 | 0.1347 |
-| **`ytm_radio_api`** | **P6b** | 0.1761 [0.1570, 0.1970] | 0.1851 | 0.3429 | 0.0529 [0.0428, 0.0631] | **0.1105** | 0.1384 |
+| **`ytm_radio_api`** (track radio only) | **P6b** | 0.1761 [0.1570, 0.1970] | 0.1851 | 0.3429 | 0.0529 [0.0428, 0.0631] | **0.1105** | 0.1384 |
+| **`ytm_radio_plus_related_api`** (+related) | **P6b** | 0.1649 [0.1456, 0.1850] | 0.1719 | 0.3395 | 0.0481 [0.0387, 0.0575] | 0.1003 | 0.1239 |
 | **`tidal_v2_api`** | **P6b** | 0.1090 [0.0944, 0.1233] | 0.1083 | 0.2497 | 0.0370 [0.0284, 0.0457] | 0.0720 | 0.0977 |
 | **`hybrid_audio_easer`** | **P6b** | **0.3946** [0.3633, 0.4276] | **0.3422** | 0.6350 | **0.0714** [0.0576, 0.0863] | 0.1062 | **0.1744** |
 | **`multimodal_hstu`** | **P6b** | 0.2958 [0.2636, 0.3248] | 0.2013 | 0.6168 | 0.0608 [0.0474, 0.0748] | 0.0811 | 0.1444 |
@@ -93,7 +95,8 @@ All Phase 6 reference rows come directly from `data/bench_p6/results.json`; all 
 | `eigenrhythm_p5` | P6 | 0.0241 [0.0182, 0.0307] | 0.0324 | 0.6933 [0.6767, 0.7086] | 0.0184 [0.0109, 0.0266] | **6.15** | 0.265 | **17.20** | 1.866 |
 | `eigenrhythm_+cf_distill` | P6 | 0.0235 [0.0165, 0.0308] | 0.0376 | 0.7431 [0.7282, 0.7587] | 0.0307 [0.0215, 0.0410] | 6.03 | 0.296 | 13.82 | 1.807 |
 | **`frozen_muq_mulan_pca_whitened`** | **P6b** | 0.0520 [0.0416, 0.0639] | 0.0691 | 0.7707 [0.7580, 0.7840] | 0.0418 [0.0319, 0.0522] | **6.15** | 0.428 | 14.29 | 1.619 |
-| **`ytm_radio_api`** | **P6b** | 0.0601 [0.0499, 0.0712] | 0.0854 | 0.7596 [0.7439, 0.7759] | **0.0825** [0.0670, 0.0991] | 5.28 | 0.593 | 15.17 | **1.052** |
+| **`ytm_radio_api`** (track radio only) | **P6b** | 0.0601 [0.0499, 0.0712] | 0.0854 | 0.7596 [0.7439, 0.7759] | **0.0825** [0.0670, 0.0991] | 5.28 | 0.593 | 15.17 | **1.052** |
+| **`ytm_radio_plus_related_api`** (+related) | **P6b** | 0.0571 [0.0470, 0.0681] | 0.0849 | 0.7672 [0.7519, 0.7819] | 0.0648 [0.0522, 0.0783] | 5.55 | 0.597 | 15.05 | 1.084 |
 | **`tidal_v2_api`** | **P6b** | **0.0920** [0.0774, 0.1081] | **0.1050** | 0.7630 [0.7474, 0.7779] | 0.0565 [0.0438, 0.0692] | 5.67 | 0.615 | 12.35 | 1.070 |
 | **`hybrid_audio_easer`** | **P6b** | 0.0738 [0.0576, 0.0950] | 0.0944 | 0.7771 [0.7643, 0.7907] | 0.0453 [0.0344, 0.0570] | 5.34 | 0.535 | 9.53 | 1.259 |
 | **`multimodal_hstu`** | **P6b** | 0.0552 [0.0428, 0.0693] | 0.0603 | 0.7425 [0.7275, 0.7583] | 0.0429 [0.0314, 0.0555] | 5.73 | 0.557 | 12.43 | 1.457 |
@@ -135,6 +138,7 @@ Deterministic `20%` catalog holdout (`2,049` tracks, `seed=7`) removed from **al
 | `listenbrainz_cf_api` | Yes (ListenBrainz global CF) | 0.0799 [0.0677, 0.0934] | 0.1047 [0.0901, 0.1212] | 0.6178 [0.6037, 0.6325] |
 | `deezer_radio_api` | Yes (Deezer global graph) | 0.1991 [0.1813, 0.2178] | 0.3236 [0.3006, 0.3490] | **0.8677** [0.8580, 0.8770] |
 | `tidal_v2_api` | Yes (Tidal global graph) | 0.2207 [0.2011, 0.2419] | 0.2849 [0.2659, 0.3059] | 0.8228 [0.8118, 0.8322] |
+| `ytm_radio_plus_related_api` | Yes (YTM global radio + related) | 0.3156 [0.2959, 0.3361] | 0.4081 [0.3864, 0.4299] | 0.8392 [0.8284, 0.8495] |
 | **`ytm_radio_api`** | **Yes (YouTube Music global radio)** | **0.3509** [0.3296, 0.3739] | **0.4220** [0.3999, 0.4433] | 0.8317 [0.8203, 0.8423] |
 
 ---
@@ -143,18 +147,18 @@ Deterministic `20%` catalog holdout (`2,049` tracks, `seed=7`) removed from **al
 
 Each cell reports `chrono_new NDCG@20` / `cold_unseen_artist ROC-AUC` / `long_tail NDCG@20` / `Regime 6 NDCG@20` across the 6 balanced listener slices:
 
-| Genre Slice (n) | `muq_mulan_pca_w` | `ytm_radio_api` | `tidal_v2_api` | `hybrid_audio_easer` | `multimodal_hstu` |
-|---|---|---|---|---|---|
-| `electronic` (41) | 0.0357 / 0.711 / 0.0367 / 0.2545 | 0.0894 / **0.755** / **0.1140** / **0.3731** | 0.0418 / 0.743 / 0.0858 / 0.2032 | 0.0716 / 0.729 / 0.0555 / 0.2593 | **0.0932** / 0.700 / 0.0683 / 0.1115 |
-| `hiphop_rnb` (46) | 0.0350 / 0.813 / 0.0395 / 0.2779 | 0.0398 / 0.764 / **0.0778** / **0.3631** | 0.0406 / 0.773 / 0.0604 / 0.2790 | **0.0580** / **0.818** / 0.0505 / 0.2925 | 0.0419 / 0.776 / 0.0339 / 0.1670 |
-| `jazz_classical_world` (37) | 0.0267 / **0.752** / 0.0162 / 0.2394 | 0.0352 / 0.722 / **0.0571** / **0.3477** | 0.0175 / 0.708 / 0.0359 / 0.1823 | **0.0420** / 0.750 / 0.0323 / 0.2428 | 0.0293 / 0.714 / 0.0193 / 0.1009 |
-| `metal_punk` (42) | 0.0436 / **0.813** / 0.0593 / 0.3172 | 0.0450 / 0.792 / **0.0919** / **0.3771** | 0.0478 / 0.804 / 0.0631 / 0.2436 | 0.0716 / **0.813** / 0.0414 / 0.3166 | **0.1009** / 0.786 / 0.0587 / 0.1641 |
-| `pop` (48) | 0.0621 / 0.771 / 0.0675 / 0.2420 | 0.0442 / 0.762 / **0.0717** / **0.3254** | 0.0321 / **0.791** / 0.0474 / 0.2117 | **0.0731** / 0.781 / 0.0627 / 0.2581 | 0.0458 / 0.751 / 0.0479 / 0.1753 |
-| `rock_indie` (44) | 0.0379 / 0.756 / 0.0246 / 0.2676 | 0.0658 / 0.758 / **0.0840** / **0.3230** | 0.0403 / 0.748 / 0.0473 / 0.1962 | **0.1085** / **0.763** / 0.0256 / 0.2805 | 0.0557 / 0.720 / 0.0284 / 0.1060 |
+| Genre Slice (n) | `muq_mulan_pca_w` | `ytm_radio_api` | `ytm_radio+rel` | `tidal_v2_api` | `hybrid_audio_easer` | `multimodal_hstu` |
+|---|---|---|---|---|---|---|
+| `electronic` (41) | 0.0357 / 0.711 / 0.0367 / 0.2545 | 0.0894 / 0.755 / **0.1140** / **0.3731** | 0.0697 / **0.757** / 0.0924 / 0.3157 | 0.0418 / 0.743 / 0.0858 / 0.2032 | 0.0716 / 0.729 / 0.0555 / 0.2593 | **0.0932** / 0.700 / 0.0683 / 0.1115 |
+| `hiphop_rnb` (46) | 0.0350 / 0.813 / 0.0395 / 0.2779 | 0.0398 / 0.764 / **0.0778** / **0.3631** | 0.0422 / 0.777 / 0.0621 / 0.3408 | 0.0406 / 0.773 / 0.0604 / 0.2790 | **0.0580** / **0.818** / 0.0505 / 0.2925 | 0.0419 / 0.776 / 0.0339 / 0.1670 |
+| `jazz_classical_world` (37) | 0.0267 / **0.752** / 0.0162 / 0.2394 | 0.0352 / 0.722 / **0.0571** / **0.3477** | 0.0373 / 0.722 / 0.0482 / 0.3180 | 0.0175 / 0.708 / 0.0359 / 0.1823 | **0.0420** / 0.750 / 0.0323 / 0.2428 | 0.0293 / 0.714 / 0.0193 / 0.1009 |
+| `metal_punk` (42) | 0.0436 / **0.813** / 0.0593 / 0.3172 | 0.0450 / 0.792 / **0.0919** / **0.3771** | 0.0455 / 0.801 / 0.0612 / 0.3385 | 0.0478 / 0.804 / 0.0631 / 0.2436 | 0.0716 / **0.813** / 0.0414 / 0.3166 | **0.1009** / 0.786 / 0.0587 / 0.1641 |
+| `pop` (48) | 0.0621 / 0.771 / 0.0675 / 0.2420 | 0.0442 / 0.762 / **0.0717** / **0.3254** | 0.0360 / 0.774 / 0.0573 / 0.2963 | 0.0321 / **0.791** / 0.0474 / 0.2117 | **0.0731** / 0.781 / 0.0627 / 0.2581 | 0.0458 / 0.751 / 0.0479 / 0.1753 |
+| `rock_indie` (44) | 0.0379 / 0.756 / 0.0246 / 0.2676 | 0.0658 / 0.758 / **0.0840** / **0.3230** | 0.0597 / **0.765** / 0.0692 / 0.2861 | 0.0403 / 0.748 / 0.0473 / 0.1962 | **0.1085** / 0.763 / 0.0256 / 0.2805 | 0.0557 / 0.720 / 0.0284 / 0.1060 |
 
 **Genre Takeaways:**
 - `hybrid_audio_easer` leads `chrono_new` NDCG@20 in `4/6` genres (`hiphop_rnb`, `jazz_classical_world`, `pop`, `rock_indie`), while `multimodal_hstu` takes #1 in `electronic` (`0.0932`) and `metal_punk` (`0.1009`).
-- On `cold_unseen_artist` ROC-AUC, PCA-whitened `MuQ-MuLan` and `hybrid_audio_easer` beat both `ytm_radio_api` and `tidal_v2_api` in `4/6` genres (`hiphop_rnb`, `jazz_classical_world`, `metal_punk`, `rock_indie`).
+- On `cold_unseen_artist` ROC-AUC, PCA-whitened `MuQ-MuLan` and `hybrid_audio_easer` beat both `ytm_radio_api` and `tidal_v2_api` in `4/6` genres (`hiphop_rnb`, `jazz_classical_world`, `metal_punk`, `rock_indie`) and still beat `ytm_radio_plus_related_api` in `3/6` genres (`hiphop_rnb`, `jazz_classical_world`, `metal_punk`).
 - On `zero_play_cold_start` (Regime 6), strictly 0-play `hybrid_audio_easer` and `frozen_muq_mulan_pca_whitened` beat external `tidal_v2_api` in all `6/6` genres!
 
 ---

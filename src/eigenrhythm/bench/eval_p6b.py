@@ -41,6 +41,7 @@ from eigenrhythm.bench.frontier_apis import (
     CatalogMatcher,
     make_zero_play_holdout,
     map_tidal_scores,
+    map_ytm_plus_related_scores,
     map_ytm_scores,
 )
 from eigenrhythm.bench.frontier_models import (
@@ -438,6 +439,10 @@ def run_phase6b_benchmark(
     ytm_c = np.zeros((U, N), dtype=np.float32)
     ytm_r6 = np.zeros((U, N), dtype=np.float32)
 
+    ytm_rel_t = np.zeros((U, N), dtype=np.float32)
+    ytm_rel_c = np.zeros((U, N), dtype=np.float32)
+    ytm_rel_r6 = np.zeros((U, N), dtype=np.float32)
+
     tidal_t = np.zeros((U, N), dtype=np.float32)
     tidal_c = np.zeros((U, N), dtype=np.float32)
     tidal_r6 = np.zeros((U, N), dtype=np.float32)
@@ -462,6 +467,13 @@ def run_phase6b_benchmark(
         for ti, sc in map_ytm_scores(wt_r6, cat_meta, ytm_cache, matcher=ytm_matcher).items():
             ytm_r6[ui, ti] = sc
 
+        for ti, sc in map_ytm_plus_related_scores(wt_t, cat_meta, ytm_cache, matcher=ytm_matcher).items():
+            ytm_rel_t[ui, ti] = sc
+        for ti, sc in map_ytm_plus_related_scores(wt_c, cat_meta, ytm_cache, matcher=ytm_matcher).items():
+            ytm_rel_c[ui, ti] = sc
+        for ti, sc in map_ytm_plus_related_scores(wt_r6, cat_meta, ytm_cache, matcher=ytm_matcher).items():
+            ytm_rel_r6[ui, ti] = sc
+
         for ti, sc in map_tidal_scores(wt_t, cat_meta, tidal_cache, matcher=tidal_matcher).items():
             tidal_t[ui, ti] = sc
         for ti, sc in map_tidal_scores(wt_c, cat_meta, tidal_cache, matcher=tidal_matcher).items():
@@ -478,6 +490,7 @@ def run_phase6b_benchmark(
     p6b_temporal = {
         "frozen_muq_mulan_pca_whitened": mu_pca_t,
         "ytm_radio_api": ytm_t,
+        "ytm_radio_plus_related_api": ytm_rel_t,
         "tidal_v2_api": tidal_t,
         "hybrid_audio_easer": hyb_t,
         "multimodal_hstu": hstu_t_scores,
@@ -485,6 +498,7 @@ def run_phase6b_benchmark(
     p6b_cold = {
         "frozen_muq_mulan_pca_whitened": mu_pca_c,
         "ytm_radio_api": ytm_c,
+        "ytm_radio_plus_related_api": ytm_rel_c,
         "tidal_v2_api": tidal_c,
         "hybrid_audio_easer": hyb_c,
         "multimodal_hstu": hstu_c_scores,
@@ -631,15 +645,25 @@ def run_phase6b_benchmark(
         "listenbrainz_cf_api": lb_r6,
         "deezer_radio_api": dz_r6,
         "ytm_radio_api": ytm_r6,
+        "ytm_radio_plus_related_api": ytm_rel_r6,
         "tidal_v2_api": tidal_r6,
     }
-    ext_models = {"listenbrainz_cf_api", "deezer_radio_api", "ytm_radio_api", "tidal_v2_api"}
+    ext_models = {
+        "listenbrainz_cf_api",
+        "deezer_radio_api",
+        "ytm_radio_api",
+        "ytm_radio_plus_related_api",
+        "tidal_v2_api",
+    }
     r6_results, r6_per_genre = evaluate_zero_play_cold_start(
-        r6_scores, r6_test_tracks, held_r6_arr, users, ext_models,
+        r6_scores, r6_test_tracks, held_r6_arr, users, ext_models, seed=seed,
     )
 
     # API cache diagnostics
-    ytm_nonempty = sum(1 for v in ytm_cache.values() if v.get("radio"))
+    ytm_seed_count = sum(1 for k in ytm_cache if k != "related_artists")
+    ytm_nonempty = sum(1 for k, v in ytm_cache.items() if k != "related_artists" and isinstance(v, dict) and v.get("radio"))
+    ytm_rel_map = ytm_cache.get("related_artists") or {}
+    ytm_rel_nonempty = sum(1 for v in ytm_rel_map.values() if isinstance(v, dict) and v.get("related"))
     tidal_matched = sum(
         1 for v in (tidal_cache.get("track_by_track_id") or {}).values()
         if v.get("tidal_track_id")
@@ -666,8 +690,10 @@ def run_phase6b_benchmark(
             "hstu_epochs": hstu_epochs,
             "sasrec_r6_epochs": sasrec_r6_epochs,
             "api_cache_stats": {
-                "ytm_cached_seeds": len(ytm_cache),
+                "ytm_cached_seeds": ytm_seed_count,
                 "ytm_nonempty_radio": ytm_nonempty,
+                "ytm_related_artists_cached": len(ytm_rel_map),
+                "ytm_related_artists_nonempty": ytm_rel_nonempty,
                 "tidal_isrcs_cached": len(tidal_cache.get("isrc_by_track_id") or {}),
                 "tidal_tracks_matched": tidal_matched,
                 "tidal_similar_tracks_nonempty": tidal_sim_tr,
@@ -690,6 +716,219 @@ def run_phase6b_benchmark(
     return out
 
 
+def update_p6b_with_ytm_related(bench_dir: Path, *, seed: int = 7) -> dict:
+    """Evaluate `ytm_radio_plus_related_api` and merge cleanly into existing `results_p6b.json`.
+
+    Keeps all existing saved model rows (`hybrid_audio_easer`, `multimodal_hstu`, `tidal_v2_api`,
+    `ytm_radio_api`, `frozen_muq_mulan_pca_whitened`, etc.) completely untouched without retraining,
+    and asserts recomputed `ytm_radio_api` matches the saved row to verify exact split/metric parity.
+    """
+    t0 = time.time()
+    out_p = bench_dir / "results_p6b.json"
+    existing = json.loads(out_p.read_text())
+
+    data = load_p6b_corpus_readonly(bench_dir)
+    N: int = data["N"]
+    users: list[UserData] = data["users"]
+    U = len(users)
+    cat_meta: list[dict] = data["catalog"]
+    track_artist_id: np.ndarray = data["track_artist_id"]
+    neutral_emb: np.ndarray = data["neutral_emb"]
+    ytm_cache = data["ytm_cache"]
+
+    t_splits = [make_temporal_split(u.listens, train_frac=0.80) for u in users]
+    c_splits = [make_cold_artist_split(u.listens, track_artist_id, holdout_frac=0.20, seed=42 + i) for i, u in enumerate(users)]
+    held_r6_set = make_zero_play_holdout(N, holdout_frac=0.20, seed=seed)
+    held_r6_arr = np.array(sorted(held_r6_set), dtype=np.int64)
+    r6_train_events = [[(ts, idx) for ts, idx in u.listens if idx not in held_r6_set] for u in users]
+    r6_test_tracks = [{idx for _, idx in u.listens if idx in held_r6_set} for u in users]
+
+    train_user_pop = np.zeros(N, dtype=np.int64)
+    train_play_pop = np.zeros(N, dtype=np.float32)
+    for ui in range(U):
+        for idx, w in _events_to_log1p_weights(t_splits[ui].train_events).items():
+            train_user_pop[idx] += 1
+            train_play_pop[idx] += w
+    pop_score = train_user_pop.astype(np.float32) + 0.01 * train_play_pop
+    long_tail_mask = pop_score <= float(np.median(pop_score))
+    all_indices = np.arange(N, dtype=np.int64)
+
+    K_CLUSTERS = 16
+    cluster_ids = fit_catalog_taste_clusters(neutral_emb, k_clusters=K_CLUSTERS, seed=seed)
+    user_cluster_dists: list[np.ndarray] = []
+    for ui in range(U):
+        p = np.zeros(K_CLUSTERS, dtype=np.float64)
+        for _, idx in t_splits[ui].train_events:
+            p[int(cluster_ids[idx])] += 1.0
+        p /= max(p.sum(), 1.0)
+        user_cluster_dists.append(p)
+
+    matcher = CatalogMatcher(cat_meta)
+    ytm_t = np.zeros((U, N), dtype=np.float32)
+    ytm_c = np.zeros((U, N), dtype=np.float32)
+    ytm_r6 = np.zeros((U, N), dtype=np.float32)
+    ytm_rel_t = np.zeros((U, N), dtype=np.float32)
+    ytm_rel_c = np.zeros((U, N), dtype=np.float32)
+    ytm_rel_r6 = np.zeros((U, N), dtype=np.float32)
+
+    for ui in range(U):
+        wt_t = _events_to_log1p_weights(t_splits[ui].train_events)
+        wt_c = _events_to_log1p_weights(c_splits[ui].train_events)
+        wt_r6 = _events_to_log1p_weights(r6_train_events[ui])
+        for ti, sc in map_ytm_scores(wt_t, cat_meta, ytm_cache, matcher=matcher).items():
+            ytm_t[ui, ti] = sc
+        for ti, sc in map_ytm_scores(wt_c, cat_meta, ytm_cache, matcher=matcher).items():
+            ytm_c[ui, ti] = sc
+        for ti, sc in map_ytm_scores(wt_r6, cat_meta, ytm_cache, matcher=matcher).items():
+            ytm_r6[ui, ti] = sc
+
+        for ti, sc in map_ytm_plus_related_scores(wt_t, cat_meta, ytm_cache, matcher=matcher).items():
+            ytm_rel_t[ui, ti] = sc
+        for ti, sc in map_ytm_plus_related_scores(wt_c, cat_meta, ytm_cache, matcher=matcher).items():
+            ytm_rel_c[ui, ti] = sc
+        for ti, sc in map_ytm_plus_related_scores(wt_r6, cat_meta, ytm_cache, matcher=matcher).items():
+            ytm_rel_r6[ui, ti] = sc
+
+    genres = sorted({u.genre_bucket for u in users})
+
+    def _eval_regimes_1235(sc_t_mat: np.ndarray, sc_c_mat: np.ndarray) -> tuple[dict, dict[str, dict]]:
+        m_ov: dict[str, list[float]] = {"ndcg@20": [], "recall@50": [], "mrr": []}
+        m_nw: dict[str, list[float]] = {"ndcg@20": [], "recall@50": [], "mrr": []}
+        m_cd: dict[str, list[float]] = {"ndcg@20": [], "recall@50": [], "roc_auc": []}
+        m_lt: dict[str, list[float]] = {
+            "long_tail_ndcg@20": [], "novelty@20": [], "ild@20": [], "unique_artists@20": [], "calibration_kl@20": [],
+        }
+        g_tr: dict[str, dict[str, list[float]]] = {
+            g: {"overall_ndcg@20": [], "new_ndcg@20": [], "cold_ndcg@20": [], "cold_auc": [], "lt_ndcg@20": []}
+            for g in genres
+        }
+        for ui, u in enumerate(users):
+            g = u.genre_bucket
+            tsp, csp = t_splits[ui], c_splits[ui]
+            sc_t, sc_c = sc_t_mat[ui], sc_c_mat[ui]
+
+            if tsp.overall_test_tracks:
+                rm = rank_metrics_from_top(
+                    rank_subset_tiebreak(sc_t, all_indices, top_k=100, seed=seed + ui * 31 + 1),
+                    tsp.overall_test_tracks,
+                )
+                m_ov["ndcg@20"].append(rm["ndcg"])
+                m_ov["recall@50"].append(rm["recall"])
+                m_ov["mrr"].append(rm["mrr"])
+                g_tr[g]["overall_ndcg@20"].append(rm["ndcg"])
+
+            unh_mask = np.ones(N, dtype=bool)
+            if tsp.train_tracks:
+                unh_mask[list(tsp.train_tracks)] = False
+            unh = np.where(unh_mask)[0]
+            top_new = rank_subset_tiebreak(sc_t, unh, top_k=100, seed=seed + ui * 31 + 2)
+            if tsp.new_test_tracks:
+                rm_n = rank_metrics_from_top(top_new, tsp.new_test_tracks)
+                m_nw["ndcg@20"].append(rm_n["ndcg"])
+                m_nw["recall@50"].append(rm_n["recall"])
+                m_nw["mrr"].append(rm_n["mrr"])
+                g_tr[g]["new_ndcg@20"].append(rm_n["ndcg"])
+
+                lt_t = {ti for ti in tsp.new_test_tracks if long_tail_mask[ti]}
+                if lt_t:
+                    lt_unh = unh[long_tail_mask[unh]]
+                    rm_lt = rank_metrics_from_top(
+                        rank_subset_tiebreak(sc_t, lt_unh, top_k=50, seed=seed + ui * 31 + 3),
+                        lt_t,
+                    )
+                    m_lt["long_tail_ndcg@20"].append(rm_lt["ndcg"])
+                    g_tr[g]["lt_ndcg@20"].append(rm_lt["ndcg"])
+
+            dc = diversity_and_calibration_metrics(
+                top_new[:20], track_artist_id, neutral_emb, train_user_pop, U, cluster_ids, user_cluster_dists[ui],
+            )
+            m_lt["novelty@20"].append(dc["novelty"])
+            m_lt["ild@20"].append(dc["ild"])
+            m_lt["unique_artists@20"].append(dc["unique_artists"])
+            m_lt["calibration_kl@20"].append(dc["calibration_kl"])
+
+            if csp.test_tracks:
+                cand_c = np.where(np.array([int(a) not in csp.seen_artists for a in track_artist_id], dtype=bool))[0]
+                top_c = rank_subset_tiebreak(sc_c, cand_c, top_k=100, seed=seed + ui * 31 + 4)
+                rm_c = rank_metrics_from_top(top_c, csp.test_tracks)
+                pos_m = np.array([int(idx) in csp.test_tracks for idx in cand_c], dtype=bool)
+                auc_c = fast_roc_auc(sc_c[cand_c], pos_m)
+                m_cd["ndcg@20"].append(rm_c["ndcg"])
+                m_cd["recall@50"].append(rm_c["recall"])
+                m_cd["roc_auc"].append(auc_c)
+                g_tr[g]["cold_ndcg@20"].append(rm_c["ndcg"])
+                g_tr[g]["cold_auc"].append(auc_c)
+
+        res_m = {
+            "overall_chrono": {k: bootstrap_ci(v) for k, v in m_ov.items()},
+            "chrono_new": {k: bootstrap_ci(v) for k, v in m_nw.items()},
+            "cold_unseen_artist": {k: bootstrap_ci(v) for k, v in m_cd.items()},
+            "long_tail_and_diversity": {k: bootstrap_ci(v) for k, v in m_lt.items()},
+        }
+        res_g = {g: {k: bootstrap_ci(v) for k, v in g_tr[g].items()} for g in genres}
+        return res_m, res_g
+
+    # Verify exact parity with saved ytm_radio_api before merging ytm_radio_plus_related_api
+    chk_ytm, _ = _eval_regimes_1235(ytm_t, ytm_c)
+    saved_ytm = existing["models"]["ytm_radio_api"]
+    assert chk_ytm["overall_chrono"]["ndcg@20"]["mean"] == saved_ytm["overall_chrono"]["ndcg@20"]["mean"], "ytm_radio_api parity mismatch"
+    assert chk_ytm["cold_unseen_artist"]["ndcg@20"]["mean"] == saved_ytm["cold_unseen_artist"]["ndcg@20"]["mean"], "ytm_radio_api cold parity mismatch"
+
+    rel_res, rel_pg = _eval_regimes_1235(ytm_rel_t, ytm_rel_c)
+    r6_new, r6_new_pg = evaluate_zero_play_cold_start(
+        {"ytm_radio_api": ytm_r6, "ytm_radio_plus_related_api": ytm_rel_r6},
+        r6_test_tracks,
+        held_r6_arr,
+        users,
+        {"ytm_radio_api", "ytm_radio_plus_related_api"},
+        seed=seed,
+    )
+    assert r6_new["ytm_radio_api"]["ndcg@20"]["mean"] == existing["zero_play_cold_start"]["ytm_radio_api"]["ndcg@20"]["mean"], "ytm_radio_api r6 parity mismatch"
+
+    # Insert ytm_radio_plus_related_api right after ytm_radio_api while keeping all other rows untouched
+    def _insert_after(d: dict, after_key: str, new_key: str, new_val) -> dict:
+        out_d = {}
+        inserted = False
+        for k, v in d.items():
+            if k == new_key:
+                continue
+            out_d[k] = v
+            if k == after_key:
+                out_d[new_key] = new_val
+                inserted = True
+        if not inserted:
+            out_d[new_key] = new_val
+        return out_d
+
+    existing["models"] = _insert_after(existing["models"], "ytm_radio_api", "ytm_radio_plus_related_api", rel_res)
+    existing["zero_play_cold_start"] = _insert_after(
+        existing["zero_play_cold_start"], "ytm_radio_api", "ytm_radio_plus_related_api", r6_new["ytm_radio_plus_related_api"],
+    )
+    for g in genres:
+        existing["per_genre"][g] = _insert_after(
+            existing["per_genre"][g], "ytm_radio_api", "ytm_radio_plus_related_api", rel_pg[g],
+        )
+        existing["zero_play_per_genre"][g] = _insert_after(
+            existing["zero_play_per_genre"][g], "ytm_radio_api", "ytm_radio_plus_related_api", r6_new_pg[g]["ytm_radio_plus_related_api"],
+        )
+
+    ytm_rel_map = ytm_cache.get("related_artists") or {}
+    existing["meta"]["api_cache_stats"]["ytm_cached_seeds"] = sum(1 for k in ytm_cache if k != "related_artists")
+    existing["meta"]["api_cache_stats"]["ytm_nonempty_radio"] = sum(
+        1 for k, v in ytm_cache.items() if k != "related_artists" and isinstance(v, dict) and v.get("radio")
+    )
+    existing["meta"]["api_cache_stats"]["ytm_related_artists_cached"] = len(ytm_rel_map)
+    existing["meta"]["api_cache_stats"]["ytm_related_artists_nonempty"] = sum(
+        1 for v in ytm_rel_map.values() if isinstance(v, dict) and v.get("related")
+    )
+
+    tmp_p = out_p.with_suffix(".json.tmp")
+    tmp_p.write_text(json.dumps(existing, indent=2))
+    os.replace(tmp_p, out_p)
+    log.info("updated results_p6b.json with ytm_radio_plus_related_api in %.1fs", time.time() - t0)
+    return existing
+
+
 def main() -> None:
     import argparse
 
@@ -699,13 +938,21 @@ def main() -> None:
     ap.add_argument("--hstu-epochs", type=int, default=12)
     ap.add_argument("--sasrec-r6-epochs", type=int, default=12)
     ap.add_argument("--device", default="cpu")
-    args = ap.parse_args()
-    run_phase6b_benchmark(
-        Path(args.dir),
-        hstu_epochs=args.hstu_epochs,
-        sasrec_r6_epochs=args.sasrec_r6_epochs,
-        device=args.device,
+    ap.add_argument(
+        "--ytm-related-only",
+        action="store_true",
+        help="Evaluate ytm_radio_plus_related_api and merge into existing results_p6b.json without retraining",
     )
+    args = ap.parse_args()
+    if args.ytm_related_only:
+        update_p6b_with_ytm_related(Path(args.dir))
+    else:
+        run_phase6b_benchmark(
+            Path(args.dir),
+            hstu_epochs=args.hstu_epochs,
+            sasrec_r6_epochs=args.sasrec_r6_epochs,
+            device=args.device,
+        )
 
 
 if __name__ == "__main__":

@@ -318,14 +318,176 @@ def cache_ytm_radio(
                         done, len(todo), len(cache), ok_so_far,
                     )
 
-    nonempty = sum(1 for v in cache.values() if v.get("radio"))
+    nonempty = sum(1 for k, v in cache.items() if k != "related_artists" and isinstance(v, dict) and v.get("radio"))
+    cached_seeds = sum(1 for k in cache if k != "related_artists")
     summary = {
         "seed_tracks_target": len(seed_indices),
-        "cached_total": len(cache),
+        "cached_total": cached_seeds,
         "nonempty_radio": nonempty,
         "coverage_pct": round(100.0 * nonempty / max(len(seed_indices), 1), 2),
     }
     log.info("YTM Radio cache done: %s", summary)
+    return summary
+
+
+def cache_ytm_related_artists(
+    bench_dir: Path,
+    *,
+    top_k_per_user: int = 8,
+    max_workers: int = 6,
+    min_interval: float = 0.14,
+    checkpoint_every: int = 50,
+    timeout: float = 20.0,
+) -> dict:
+    """Fetch YTM 'Fans might also like' related artists for all unique seed artists.
+
+    Checkpoints directly into `api_cache/ytm_radio_cache.json` under top-level key
+    `"related_artists"` while keeping all existing track-radio entries untouched.
+    """
+    import requests
+    from ytmusicapi import YTMusic
+
+    cache_p = bench_dir / "api_cache" / "ytm_radio_cache.json"
+    cache: dict[str, Any] = json.loads(cache_p.read_text()) if cache_p.exists() else {}
+    rel_map: dict[str, dict] = cache.setdefault("related_artists", {})
+
+    cat_meta, seed_indices = collect_frontier_seed_tracks(bench_dir, top_k_per_user=top_k_per_user)
+    uniq_artists: dict[str, str] = {}
+    for i in seed_indices:
+        m = cat_meta[i]
+        uniq_artists.setdefault(m["norm_artist"], m["artist"])
+
+    todo = [(na, raw) for na, raw in sorted(uniq_artists.items()) if na not in rel_map]
+    log.info(
+        "YTM related_artists cache: %d todo / %d unique seed artists (already cached: %d)",
+        len(todo), len(uniq_artists), len(rel_map),
+    )
+
+    rate_lock = threading.Lock()
+    last_ts = [0.0]
+    tls = threading.local()
+
+    def _pace() -> None:
+        with rate_lock:
+            now = time.monotonic()
+            wait = min_interval - (now - last_ts[0])
+            if wait > 0:
+                time.sleep(wait)
+            last_ts[0] = time.monotonic()
+
+    def _get_ytm() -> YTMusic:
+        ytm = getattr(tls, "ytm", None)
+        if ytm is None:
+            sess = requests.Session()
+            orig_req = sess.request
+
+            def _req_with_timeout(method, url, **kwargs):
+                kwargs.setdefault("timeout", timeout)
+                return orig_req(method, url, **kwargs)
+
+            sess.request = _req_with_timeout  # type: ignore[method-assign]
+            ytm = YTMusic(requests_session=sess)
+            tls.ytm = ytm
+        return ytm
+
+    def _fetch_one_artist(want_na: str, raw_name: str) -> tuple[str, dict]:
+        ytm = _get_ytm()
+        best_cand = None
+        best_score = -1.0
+
+        for attempt in range(3):
+            try:
+                _pace()
+                results = ytm.search(raw_name, filter="artists", limit=5) or []
+                for cand in results:
+                    bid = cand.get("browseId")
+                    cname = cand.get("artist") or ""
+                    cna = norm_artist(cname)
+                    if not bid or not cna:
+                        continue
+                    sc = float(fuzz.token_sort_ratio(want_na, cna))
+                    if sc > best_score:
+                        best_score = sc
+                        best_cand = cand
+                break
+            except Exception as e:  # noqa: BLE001
+                if attempt == 2:
+                    log.debug("ytm artist search failed for %s: %s", raw_name, e)
+                else:
+                    time.sleep(1.0 * (attempt + 1))
+
+        if best_cand is None or best_score < 72.0:
+            return want_na, {
+                "browse_id": None,
+                "artist": "",
+                "match_score": round(max(best_score, 0.0), 2),
+                "status": "not_found",
+                "related": [],
+            }
+
+        bid = str(best_cand["browseId"])
+        rel_out: list[dict] = []
+        for attempt in range(3):
+            try:
+                _pace()
+                art_d = ytm.get_artist(bid) or {}
+                raw_rel = (art_d.get("related") or {}).get("results") or []
+                rank = 0
+                for item in raw_rel:
+                    nm = item.get("title") or ""
+                    na = norm_artist(nm)
+                    if not na:
+                        continue
+                    rel_out.append({
+                        "browse_id": item.get("browseId") or "",
+                        "name": nm,
+                        "norm_artist": na,
+                        "rank_idx": rank,
+                    })
+                    rank += 1
+                break
+            except Exception as e:  # noqa: BLE001
+                if attempt == 2:
+                    log.debug("ytm get_artist failed for %s (%s): %s", raw_name, bid, e)
+                else:
+                    time.sleep(1.2 * (attempt + 1))
+
+        return want_na, {
+            "browse_id": bid,
+            "artist": best_cand.get("artist") or "",
+            "match_score": round(best_score, 2),
+            "status": "ok" if rel_out else "empty_related",
+            "related": rel_out,
+        }
+
+    done = 0
+    if todo:
+        with ThreadPoolExecutor(max_workers=max_workers) as ex:
+            futs = [ex.submit(_fetch_one_artist, na, raw) for na, raw in todo]
+            for fut in as_completed(futs):
+                try:
+                    k, val = fut.result()
+                    rel_map[k] = val
+                except Exception as e:  # noqa: BLE001
+                    log.debug("ytm artist worker err: %s", e)
+                done += 1
+                if done % checkpoint_every == 0 or done == len(todo):
+                    _atomic_write_json(cache_p, cache)
+                    ok_n = sum(1 for v in rel_map.values() if v.get("related"))
+                    log.info(
+                        "YTM related_artists cached: %d/%d new (%d total, %d nonempty)",
+                        done, len(todo), len(rel_map), ok_n,
+                    )
+
+    _atomic_write_json(cache_p, cache)
+    nonempty = sum(1 for v in rel_map.values() if v.get("related"))
+    summary = {
+        "seed_artists_target": len(uniq_artists),
+        "cached_total": len(rel_map),
+        "nonempty_related": nonempty,
+        "coverage_pct": round(100.0 * nonempty / max(len(uniq_artists), 1), 2),
+    }
+    log.info("YTM related_artists cache done: %s", summary)
     return summary
 
 
@@ -902,6 +1064,65 @@ def map_ytm_scores(
     return scores
 
 
+def map_ytm_plus_related_scores(
+    train_track_weights: dict[int, float],
+    catalog_meta: list[dict],
+    ytm_cache: dict[str, Any],
+    *,
+    matcher: CatalogMatcher | None = None,
+    radio_track_weight: float = 0.55,
+    radio_artist_weight: float = 0.25,
+    related_artist_weight: float = 0.45,
+    allowed_indices: set[int] | None = None,
+) -> dict[int, float]:
+    """Map YTM Radio tracks + 'Fans might also like' related artists using the exact Tidal/Deezer protocol."""
+    m = matcher or CatalogMatcher(catalog_meta)
+    scores = map_ytm_scores(
+        train_track_weights,
+        catalog_meta,
+        ytm_cache,
+        matcher=m,
+        radio_track_weight=radio_track_weight,
+        radio_artist_weight=radio_artist_weight,
+        allowed_indices=allowed_indices,
+    )
+
+    rel_map: dict[str, dict] = ytm_cache.get("related_artists") or {}
+    if not rel_map:
+        return scores
+
+    # Aggregate seed weights per normalized artist strictly over cached seed tracks
+    # (100% parity with map_tidal_scores, where both similarTracks and similarArtists use matched seeds)
+    seed_art_w: dict[str, float] = {}
+    for idx, sw in train_track_weights.items():
+        if sw <= 0:
+            continue
+        tid_s = str(catalog_meta[idx]["track_id"])
+        if tid_s not in ytm_cache:
+            continue
+        na = catalog_meta[idx]["norm_artist"]
+        if na in rel_map:
+            seed_art_w[na] = seed_art_w.get(na, 0.0) + sw
+
+    # Exact same artist-level rank-decayed protocol as map_tidal_scores & map_deezer_scores
+    for seed_na, sw in seed_art_w.items():
+        entry = rel_map.get(seed_na)
+        if not entry:
+            continue
+        for nb in entry.get("related") or []:
+            r_decay = 1.0 / (1.0 + 0.15 * int(nb.get("rank_idx", 0)))
+            a_targets = m.match_artist(nb.get("norm_artist", ""))
+            if allowed_indices is not None:
+                a_targets = [ti for ti in a_targets if ti in allowed_indices]
+            if not a_targets:
+                continue
+            add = sw * related_artist_weight * r_decay / (1.0 + 0.25 * len(a_targets))
+            for ti in a_targets:
+                scores[ti] = scores.get(ti, 0.0) + add
+
+    return scores
+
+
 def map_tidal_scores(
     train_track_weights: dict[int, float],
     catalog_meta: list[dict],
@@ -988,12 +1209,14 @@ def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     ap = argparse.ArgumentParser(description="Cache Phase 6b frontier recommender APIs (YTM Radio & Tidal v2)")
     ap.add_argument("--dir", default="data/bench_p6")
-    ap.add_argument("--which", choices=["all", "ytm", "tidal"], default="all")
+    ap.add_argument("--which", choices=["all", "ytm", "ytm_related", "tidal"], default="all")
     ap.add_argument("--top-k", type=int, default=8)
     args = ap.parse_args()
     bdir = Path(args.dir)
     if args.which in ("all", "ytm"):
         cache_ytm_radio(bdir, top_k_per_user=args.top_k)
+    if args.which in ("all", "ytm_related"):
+        cache_ytm_related_artists(bdir, top_k_per_user=args.top_k)
     if args.which in ("all", "tidal"):
         cache_tidal_v2(bdir, top_k_per_user=args.top_k)
 
