@@ -26,8 +26,10 @@ import math
 import re
 import time
 from collections import Counter, defaultdict
+from pathlib import Path
 
 import httpx
+import numpy as np
 from rapidfuzz import fuzz
 
 from eigenrhythm.config import Config
@@ -161,6 +163,45 @@ class MusicBrainzClient:
             return {}
         return self.get(f"artist/{artist_mbid}", inc="tags+releases")
 
+    def artist_url_rels(self, artist_mbid: str) -> dict:
+        if not _UUID_RE.match(artist_mbid or ""):
+            return {}
+        return self.get(f"artist/{artist_mbid}", inc="url-rels+tags")
+
+    def label_url_rels(self, label_mbid: str) -> dict:
+        if not _UUID_RE.match(label_mbid or ""):
+            return {}
+        return self.get(f"label/{label_mbid}", inc="url-rels")
+
+    def search_artist(self, name: str) -> dict | None:
+        data = self.get("artist", query=f'artist:"{name}"', limit=5)
+        best, best_sc = None, 0.0
+        n_low = norm_artist(name)
+        for ar in data.get("artists", []):
+            sc = fuzz.ratio(norm_artist(ar.get("name") or ""), n_low)
+            if sc > best_sc:
+                best, best_sc = ar, sc
+        return best if best and best_sc >= 88 else None
+
+    @staticmethod
+    def extract_streaming_urls(relations: list[dict]) -> dict[str, list[str]]:
+        """Extract public Bandcamp and SoundCloud URLs from MusicBrainz url-rels."""
+        out: dict[str, list[str]] = {"bandcamp": [], "soundcloud": []}
+        seen: set[str] = set()
+        for rel in relations or []:
+            url_obj = rel.get("url") or {}
+            res = (url_obj.get("resource") or "").strip()
+            if not res or res in seen:
+                continue
+            low = res.casefold()
+            if "bandcamp.com" in low and not any(x in low for x in ("/merch", "/community", "/follow")):
+                seen.add(res)
+                out["bandcamp"].append(res)
+            elif "soundcloud.com/" in low and not any(x in low for x in ("/likes", "/following", "/followers")):
+                seen.add(res)
+                out["soundcloud"].append(res)
+        return out
+
     def tag_artists(self, tag: str, limit: int = 25) -> list[dict]:
         data = self.get("artist", query=f'tag:"{tag}"', limit=limit)
         return data.get("artists", [])
@@ -223,6 +264,214 @@ def ranked_user_artists(con, limit: int = 80) -> list[tuple[str, float]]:
         scores[na] += float(r["c"]) * 0.5
         display.setdefault(na, a_disp)
     return [(display[na], sc) for na, sc in scores.most_common(limit)]
+
+
+def _kmeans_cosine(X: np.ndarray, k: int, seed: int = 42, iters: int = 25) -> np.ndarray:
+    """Deterministic spherical k-means++ over L2-normalized rows (pure numpy, zero extra deps)."""
+    n = X.shape[0]
+    if n == 0:
+        return np.zeros(0, dtype=np.int32)
+    k = max(1, min(k, n))
+    Xn = X.astype(np.float32)
+    Xn = Xn / (np.linalg.norm(Xn, axis=1, keepdims=True) + 1e-8)
+    rng = np.random.default_rng(seed)
+    centers = np.empty((k, Xn.shape[1]), dtype=np.float32)
+    # deterministic k-means++ init (farthest-weighted cosine distance)
+    idx0 = int(rng.integers(0, n))
+    centers[0] = Xn[idx0]
+    min_d = np.maximum(1.0 - (Xn @ centers[0]), 0.0)
+    for c in range(1, k):
+        probs = min_d ** 2
+        s = float(probs.sum())
+        if s <= 1e-12:
+            idx = int(rng.integers(0, n))
+        else:
+            idx = int(rng.choice(n, p=probs / s))
+        centers[c] = Xn[idx]
+        d = np.maximum(1.0 - (Xn @ centers[c]), 0.0)
+        min_d = np.minimum(min_d, d)
+    labels = np.zeros(n, dtype=np.int32)
+    for _ in range(iters):
+        sims = Xn @ centers.T
+        new_labels = np.argmax(sims, axis=1).astype(np.int32)
+        if np.array_equal(new_labels, labels):
+            break
+        labels = new_labels
+        for c in range(k):
+            mask = labels == c
+            if mask.any():
+                mu = Xn[mask].mean(axis=0)
+                norm = float(np.linalg.norm(mu))
+                if norm > 1e-8:
+                    centers[c] = mu / norm
+    return labels
+
+
+def _artist_embedding_clusters(
+    con,
+    emb_dir: Path | None,
+    artist_keys: list[str],
+    n_clusters: int = 10,
+) -> dict[str, int]:
+    """Cluster user library artists into K acoustic/semantic taste facets using existing embeddings."""
+    if emb_dir is None:
+        return {}
+    lib_npz = Path(emb_dir) / "library.npz"
+    if not lib_npz.exists():
+        return {}
+    try:
+        with np.load(lib_npz, allow_pickle=False) as d:
+            keys = d["keys"].tolist()
+            omar = np.array(d["omar"], dtype=np.float32)
+            mulan = np.array(d["mulan"], dtype=np.float32)
+    except Exception:  # noqa: BLE001
+        return {}
+    tid_to_row: dict[int, int] = {}
+    for i, k in enumerate(keys):
+        if isinstance(k, str) and k.startswith("track:"):
+            try:
+                tid_to_row[int(k.split(":", 1)[1])] = i
+            except ValueError:
+                pass
+    if not tid_to_row:
+        return {}
+
+    art_vecs: dict[str, list[np.ndarray]] = defaultdict(list)
+    want = set(artist_keys)
+    for r in con.execute("SELECT id, artist FROM tracks WHERE artist IS NOT NULL AND artist != ''"):
+        row_i = tid_to_row.get(int(r["id"]))
+        if row_i is None:
+            continue
+        na = norm_artist(_clean_artist_display(r["artist"]))
+        if na not in want:
+            continue
+        om = omar[row_i].mean(axis=(0, 1)) if omar.ndim == 4 else omar[row_i].reshape(-1)
+        mu = mulan[row_i].mean(axis=0) if mulan.ndim == 3 else mulan[row_i].reshape(-1)
+        om = om / (np.linalg.norm(om) + 1e-8)
+        mu = mu / (np.linalg.norm(mu) + 1e-8)
+        art_vecs[na].append(np.concatenate([om, mu], axis=0))
+
+    if len(art_vecs) < 6:
+        return {}
+    ordered_na = sorted(art_vecs.keys())
+    X = np.stack([np.mean(art_vecs[na], axis=0) for na in ordered_na], axis=0)
+    k = min(max(2, n_clusters), max(2, len(ordered_na) // 4))
+    labels = _kmeans_cosine(X, k=k, seed=42)
+    return {na: int(lbl) for na, lbl in zip(ordered_na, labels)}
+
+
+def stratified_user_artists(
+    con,
+    emb_dir: Path | None = None,
+    limit: int = 160,
+    n_clusters: int = 10,
+) -> list[tuple[str, float, int]]:
+    """Return [(display_name, weight, facet_id)] balanced across distinct taste facets & playcount tiers.
+
+    100% genre-agnostic: uses existing library embeddings (k-means taste facets) when available,
+    falling back to balanced playcount tiers (head / mid / long-tail), and round-robins across
+    facets so no single high-playcount cluster monopolizes candidate harvesting.
+    """
+    scores: Counter[str] = Counter()
+    display: dict[str, str] = {}
+    for r in con.execute(
+        "SELECT t.artist, COALESCE(ts.play_count, 0) + COALESCE(q.play_count, 0) AS plays "
+        "FROM tracks t LEFT JOIN track_stats ts ON ts.track_id=t.id "
+        "LEFT JOIN quodlibet_tracks q ON q.track_id=t.id WHERE t.norm_artist != ''"
+    ):
+        a_disp = _clean_artist_display(r["artist"])
+        na = norm_artist(a_disp)
+        if len(na) < 2:
+            continue
+        scores[na] += float(r["plays"] or 0) + 0.25
+        display.setdefault(na, a_disp)
+    for r in con.execute(
+        "SELECT artist, COUNT(*) AS c FROM lastfm_scrobbles WHERE norm_artist != '' GROUP BY norm_artist"
+    ):
+        a_disp = _clean_artist_display(r["artist"])
+        na = norm_artist(a_disp)
+        if len(na) < 2:
+            continue
+        scores[na] += float(r["c"]) * 0.5
+        display.setdefault(na, a_disp)
+    for tbl in ("spotify_plays", "listenbrainz_listens"):
+        try:
+            for r in con.execute(
+                f"SELECT artist, COUNT(*) AS c FROM {tbl} WHERE norm_artist != '' GROUP BY norm_artist"
+            ):
+                a_disp = _clean_artist_display(r["artist"])
+                na = norm_artist(a_disp)
+                if len(na) < 2:
+                    continue
+                scores[na] += float(r["c"]) * 0.5
+                display.setdefault(na, a_disp)
+        except Exception:  # noqa: BLE001
+            pass
+
+    if not scores:
+        return []
+
+    ranked_all = [na for na, _ in scores.most_common()]
+    clusters = _artist_embedding_clusters(con, emb_dir, ranked_all, n_clusters=n_clusters)
+
+    buckets: dict[int, list[str]] = defaultdict(list)
+    if clusters:
+        unclustered_id = max(clusters.values()) + 1
+        for na in ranked_all:
+            cid = clusters.get(na, unclustered_id)
+            buckets[cid].append(na)
+    else:
+        # Fallback: 3 balanced playcount tiers (head 25%, mid 40%, long-tail 35%)
+        n = len(ranked_all)
+        c1 = max(1, int(n * 0.25))
+        c2 = max(c1 + 1, int(n * 0.65))
+        for i, na in enumerate(ranked_all):
+            tid = 0 if i < c1 else (1 if i < c2 else 2)
+            buckets[tid].append(na)
+
+    # Within each facet, interleave head, mid, and long-tail so we don't only take the top 2 artists
+    ordered_buckets: dict[int, list[str]] = {}
+    for cid, members in sorted(buckets.items()):
+        m = len(members)
+        if m <= 6:
+            ordered_buckets[cid] = members
+        else:
+            t1 = members[: max(2, m // 3)]
+            t2 = members[max(2, m // 3) : max(4, (2 * m) // 3)]
+            t3 = members[max(4, (2 * m) // 3) :]
+            mixed: list[str] = []
+            max_len = max(len(t1), len(t2), len(t3))
+            for i in range(max_len):
+                if i < len(t1):
+                    mixed.append(t1[i])
+                if i < len(t2):
+                    mixed.append(t2[i])
+                if i < len(t3):
+                    mixed.append(t3[i])
+            ordered_buckets[cid] = mixed
+
+    # Round-robin across all facets up to limit
+    out: list[tuple[str, float, int]] = []
+    seen: set[str] = set()
+    cids = sorted(ordered_buckets.keys())
+    ptrs = {cid: 0 for cid in cids}
+    while len(out) < limit:
+        progressed = False
+        for cid in cids:
+            arr = ordered_buckets[cid]
+            while ptrs[cid] < len(arr) and arr[ptrs[cid]] in seen:
+                ptrs[cid] += 1
+            if ptrs[cid] < len(arr):
+                na = arr[ptrs[cid]]
+                ptrs[cid] += 1
+                seen.add(na)
+                out.append((display[na], float(scores[na]), cid))
+                progressed = True
+                if len(out) >= limit:
+                    break
+        if not progressed:
+            break
+    return out
 
 
 def seed_labels_from_db(con, limit: int = 20) -> list[tuple[str, float]]:
@@ -831,13 +1080,56 @@ def harvest_label_compilation_graph(
     return out, stats
 
 
+def _select_stratified_ids(
+    score_map: Counter[int],
+    meta_map: dict[int, tuple[str, str, int, int]],
+    max_total: int,
+    max_per_parent: int,
+) -> list[int]:
+    """Select up to `max_total` artist IDs balanced across taste clusters with a strict per-parent cap."""
+    by_cluster: dict[int, list[int]] = defaultdict(list)
+    for aid, _ in score_map.most_common():
+        cid = meta_map[aid][3]
+        by_cluster[cid].append(aid)
+    cids = sorted(by_cluster.keys())
+    ptrs = {cid: 0 for cid in cids}
+    parent_cnt: Counter[str] = Counter()
+    picked: list[int] = []
+    seen: set[int] = set()
+    # Pass 1: round-robin across clusters enforcing per-parent cap
+    while len(picked) < max_total:
+        progressed = False
+        for cid in cids:
+            arr = by_cluster[cid]
+            while ptrs[cid] < len(arr):
+                aid = arr[ptrs[cid]]
+                ptrs[cid] += 1
+                if aid in seen:
+                    continue
+                parent = norm_artist(meta_map[aid][1])
+                if max_per_parent > 0 and parent_cnt[parent] >= max_per_parent:
+                    continue
+                seen.add(aid)
+                parent_cnt[parent] += 1
+                picked.append(aid)
+                progressed = True
+                break
+            if len(picked) >= max_total:
+                break
+        if not progressed:
+            break
+    return picked
+
+
 def harvest_two_hop_neighborhood(
     con, http: Http, cfg: Config, heard: HeardIndex,
+    emb_dir: Path | None = None,
 ) -> tuple[list[dict], list[dict], dict]:
-    """2-hop related-artist walk from top-played user artists via Deezer /artist/{id}/related.
+    """Stratified 2-hop related-artist walk across all user taste facets via Deezer /artist/{id}/related.
 
-    hop-1: non-headliner scene peers (deep_cut).
-    hop-2: adjacent outside-scene underground artists strictly absent from heard_artists (outside)."""
+    hop-1: non-headliner scene peers (deep_cut), balanced across clusters with a per-seed cap.
+    hop-2: adjacent outside-scene underground artists strictly absent from heard_artists (outside),
+           balanced across clusters with a strict per-hop-1 cap so no single scene floods hop-2."""
     base = cfg.get("harvest.deezer_base")
     n_seeds = int(cfg.get("harvest.hop_seed_artists", 32))
     max_fans = int(cfg.get("harvest.max_artist_fans", 400_000))
@@ -845,13 +1137,16 @@ def harvest_two_hop_neighborhood(
     max_hop2 = int(cfg.get("harvest.max_hop2_artists", 95))
     per_artist = int(cfg.get("harvest.graph_per_artist", 3))
     hop2_seeds = int(cfg.get("harvest.hop2_seed_count", max(30, min(max_hop1, 80))))
+    max_hop1_per_seed = int(cfg.get("harvest.max_hop1_per_seed", 6))
+    max_hop2_per_hop1 = int(cfg.get("harvest.max_hop2_per_hop1", 8))
+    n_clusters = int(cfg.get("harvest.seed_clusters", 10))
 
-    seeds = ranked_user_artists(con, limit=n_seeds)
+    seeds = stratified_user_artists(con, emb_dir=emb_dir, limit=n_seeds, n_clusters=n_clusters)
     hop1_score: Counter[int] = Counter()
-    hop1_meta: dict[int, tuple[str, str, int]] = {}  # id -> (name, seed_name, nb_fan)
+    hop1_meta: dict[int, tuple[str, str, int, int]] = {}  # id -> (name, seed_name, nb_fan, cluster_id)
     graph_edges: list[tuple[str, str, str, float, str]] = []
 
-    for sname, sweight in seeds:
+    for sname, sweight, cid in seeds:
         res = http.json(f"{base}/search/artist", q=sname, limit=5).get("data", [])
         na = norm_artist(sname)
         best = max(res, key=lambda a: fuzz.ratio(norm_artist(a["name"]), na), default=None)
@@ -870,18 +1165,18 @@ def harvest_two_hop_neighborhood(
             if ana in heard.heard_artists or fans > max_fans:
                 continue
             aid = int(a["id"])
-            # prefer underground peers connected to multiple user seeds, mildly downweighting huge acts
+            # compress seed weight with log1p(log1p) so top-playcount cluster cannot crush long-tail facets
             fan_pen = 1.0 / (1.0 + math.log1p(fans / 10_000.0))
-            hop1_score[aid] += math.log1p(sweight) * fan_pen
-            hop1_meta.setdefault(aid, (aname, sname, fans))
+            hop1_score[aid] += (1.0 + 0.35 * math.log1p(sweight)) * fan_pen
+            hop1_meta.setdefault(aid, (aname, sname, fans, cid))
 
-    top_hop1 = [aid for aid, _ in hop1_score.most_common(max_hop1)]
+    top_hop1 = _select_stratified_ids(hop1_score, hop1_meta, max_total=max_hop1, max_per_parent=max_hop1_per_seed)
     hop1_names = {norm_artist(hop1_meta[aid][0]) for aid in top_hop1}
 
     # hop-1 deep underground scene peers
     deep_out: list[dict] = []
     for aid in top_hop1:
-        aname, sname, _ = hop1_meta[aid]
+        aname, sname, _, _ = hop1_meta[aid]
         deep_out += resolve_artist_tracks(
             http, cfg, heard, aname, bucket="deep_cut", query=f"hop1:{sname}",
             per_artist=per_artist, deezer_id=aid, prefer_deep=True, exclude_heard_artists=True,
@@ -889,9 +1184,9 @@ def harvest_two_hop_neighborhood(
 
     # hop-2 walk from top hop-1 peers -> outside-scene underground discovery
     hop2_score: Counter[int] = Counter()
-    hop2_meta: dict[int, tuple[str, str, int]] = {}
+    hop2_meta: dict[int, tuple[str, str, int, int]] = {}
     for aid in top_hop1[:hop2_seeds]:
-        h1_name = hop1_meta[aid][0]
+        h1_name, _, _, cid = hop1_meta[aid]
         h1_na = norm_artist(h1_name)
         rel = http.json(f"{base}/artist/{aid}/related", limit=25).get("data", [])
         for rank_i, a in enumerate(rel):
@@ -908,15 +1203,15 @@ def harvest_two_hop_neighborhood(
             aid2 = int(a["id"])
             fan_pen = 1.0 / (1.0 + math.log1p(fans / 10_000.0))
             hop2_score[aid2] += fan_pen
-            hop2_meta.setdefault(aid2, (aname, h1_name, fans))
+            hop2_meta.setdefault(aid2, (aname, h1_name, fans, cid))
 
     if graph_edges:
         save_graph_edges(con, graph_edges)
 
-    top_hop2 = [aid for aid, _ in hop2_score.most_common(max_hop2)]
+    top_hop2 = _select_stratified_ids(hop2_score, hop2_meta, max_total=max_hop2, max_per_parent=max_hop2_per_hop1)
     out_out: list[dict] = []
     for aid in top_hop2:
-        aname, h1_name, _ = hop2_meta[aid]
+        aname, h1_name, _, _ = hop2_meta[aid]
         out_out += resolve_artist_tracks(
             http, cfg, heard, aname, bucket="outside", query=f"hop2:{h1_name}",
             per_artist=per_artist, deezer_id=aid, prefer_deep=False, exclude_heard_artists=True,
@@ -924,6 +1219,7 @@ def harvest_two_hop_neighborhood(
 
     stats = {
         "seeds_walked": len(seeds),
+        "seed_clusters": len({cid for _, _, cid in seeds}),
         "hop1_artists": len(top_hop1),
         "hop1_tracks": len(deep_out),
         "hop2_artists": len(top_hop2),
@@ -1019,14 +1315,20 @@ def harvest_graph(
         con, mb, http, cfg, heard, discogs=discogs, allow_unresolved=allow_unresolved
     )
 
-    # 2. 2-hop artist neighborhood graph (hop-1 deep_cut + hop-2 outside)
-    c_h1, c_h2, st_hop = harvest_two_hop_neighborhood(con, http, cfg, heard)
+    # 2. 2-hop artist neighborhood graph (hop-1 deep_cut + hop-2 outside), stratified across taste facets
+    emb_dir = cfg.path("paths.embeddings_dir") if cfg.get("paths.embeddings_dir") else None
+    c_h1, c_h2, st_hop = harvest_two_hop_neighborhood(con, http, cfg, heard, emb_dir=emb_dir)
 
     # 3. TF-IDF niche-tag outside discovery
     c_tags, st_tags = harvest_niche_tag_discovery(con, mb, http, cfg, heard)
 
-    # 4. Known-artist deep cuts (capped per artist, least-popular first)
-    top_known = [a for a, _ in ranked_user_artists(con, limit=int(cfg.get("harvest.deep_cut_artists", 50)))]
+    # 4. Known-artist deep cuts (stratified across taste facets, capped per artist, least-popular first)
+    top_known = [
+        a for a, _, _ in stratified_user_artists(
+            con, emb_dir=emb_dir, limit=int(cfg.get("harvest.deep_cut_artists", 50)),
+            n_clusters=int(cfg.get("harvest.seed_clusters", 10)),
+        )
+    ]
     c_known = harvest_deep_cuts(http, cfg, heard, top_known)
     for c in c_known:
         c["query"] = f"deep:{c['query']}"

@@ -173,6 +173,9 @@ def harvest_listenbrainz_cf(
     max_new_candidates: int = 800,
     max_per_artist: int = 3,
     force_refresh: bool = False,
+    include_two_hop: bool = False,
+    two_hop_seeds: int = 250,
+    two_hop_max_per_ref: int = 8,
 ) -> dict:
     """Pull global multi-user session co-listening edges from ListenBrainz Labs CF API.
 
@@ -271,6 +274,72 @@ def harvest_listenbrainz_cf(
     con.commit()
     n_edges = save_graph_edges(con, graph_edges)
 
+    # Optional 2-hop ListenBrainz CF expansion across stratified 1-hop similar artists
+    n_2hop_queried = 0
+    n_2hop_ins = 0
+    if include_two_hop and two_hop_seeds > 0:
+        from collections import defaultdict
+        done_art_all = {r[0] for r in con.execute("SELECT DISTINCT ref_mbid FROM lb_similar_artists")}
+        by_ref: dict[str, list[tuple[str, str, float]]] = defaultdict(list)
+        for r in con.execute(
+            "SELECT ref_mbid, sim_mbid, sim_artist, score FROM lb_similar_artists ORDER BY score DESC"
+        ):
+            sm = r["sim_mbid"]
+            if sm and sm not in done_art_all:
+                by_ref[r["ref_mbid"]].append((sm, r["sim_artist"], float(r["score"])))
+        # round-robin across ref_mbids so no single user artist monopolizes 2-hop CF seeds
+        refs = sorted(by_ref.keys())
+        ptrs = {rf: 0 for rf in refs}
+        per_ref_cnt: Counter[str] = Counter()
+        hop2_map: dict[str, str] = {}
+        while len(hop2_map) < two_hop_seeds:
+            progressed = False
+            for rf in refs:
+                if per_ref_cnt[rf] >= two_hop_max_per_ref:
+                    continue
+                arr = by_ref[rf]
+                while ptrs[rf] < len(arr) and arr[ptrs[rf]][0] in hop2_map:
+                    ptrs[rf] += 1
+                if ptrs[rf] < len(arr):
+                    sm, sna, _ = arr[ptrs[rf]]
+                    ptrs[rf] += 1
+                    hop2_map[sm] = sna
+                    per_ref_cnt[rf] += 1
+                    progressed = True
+                    if len(hop2_map) >= two_hop_seeds:
+                        break
+            if not progressed:
+                break
+        if hop2_map:
+            n_2hop_queried = len(hop2_map)
+            log.info("listenbrainz CF 2-hop: querying %d stratified artist MBIDs", n_2hop_queried)
+            hop2_rows = client.similar_artists(list(hop2_map.keys()), algorithm=artist_algo)
+            hop2_edges: list[tuple[str, str, str, float, str]] = []
+            for row in hop2_rows:
+                ref_m = _valid_mbid(row.get("reference_mbid"))
+                sim_m = _valid_mbid(row.get("artist_mbid"))
+                sim_name = (row.get("name") or "").strip()
+                sc = float(row.get("score") or 0.0)
+                if not ref_m or not sim_m or not sim_name or sc <= 0:
+                    continue
+                ref_na = hop2_map.get(ref_m, "")
+                sim_na = norm_artist(sim_name)
+                if not sim_na:
+                    continue
+                con.execute(
+                    "INSERT INTO lb_similar_artists (ref_mbid, ref_artist, sim_mbid, sim_artist, score, algorithm, fetched_at) "
+                    "VALUES (?,?,?,?,?,?,?) ON CONFLICT(ref_mbid, sim_mbid) DO UPDATE SET "
+                    "score=MAX(lb_similar_artists.score, excluded.score), fetched_at=excluded.fetched_at",
+                    (ref_m, ref_na, sim_m, sim_na, sc, artist_algo, now),
+                )
+                n_2hop_ins += 1
+                if ref_na and ref_na != sim_na:
+                    w = min(1.5, math.log1p(sc) / 6.0)
+                    hop2_edges.append((ref_na, "neighbor", sim_na, w, "lb_cf_2hop"))
+                    hop2_edges.append((sim_na, "neighbor", ref_na, w, "lb_cf_2hop"))
+            con.commit()
+            n_edges += save_graph_edges(con, hop2_edges)
+
     # Optionally insert top-scoring unheard ListenBrainz CF neighbor recordings into candidates
     n_new_cands = 0
     if add_candidates and cand_pool:
@@ -332,10 +401,102 @@ def harvest_listenbrainz_cf(
     return {
         "queried_artist_mbids": len(todo_art),
         "queried_recording_mbids": len(todo_rec),
+        "queried_2hop_mbids": n_2hop_queried,
         "artist_edges_added": n_art_ins,
+        "two_hop_edges_added": n_2hop_ins,
         "recording_edges_added": n_rec_ins,
         "artist_edges_total": tot_art,
         "recording_edges_total": tot_rec,
         "graph_edges_saved": n_edges,
         "new_candidates_added": n_new_cands,
+    }
+
+
+def resolve_lb_cf_artists(
+    cfg: Config,
+    *,
+    http=None,
+    max_artists: int = 800,
+    per_artist: int = 4,
+    max_per_ref: int = 12,
+    global_max_per_artist: int = 4,
+    transport: httpx.BaseTransport | None = None,
+) -> tuple[list[dict], list[tuple[str, str, str]], dict]:
+    """Resolve stratified unheard ListenBrainz CF similar artists to Deezer/iTunes tracks.
+
+    Returns (resolved_candidates, unresolved_artist_mbids, stats) where
+    `unresolved_artist_mbids` is [(sim_mbid, sim_artist_name, ref_artist)] for
+    downstream MusicBrainz url-rels -> Bandcamp/SoundCloud yt-dlp harvesting.
+    """
+    from collections import defaultdict
+    from eigenrhythm.harvest.graph import resolve_artist_tracks
+    from eigenrhythm.harvest.previews import Http
+
+    con = connect(cfg.path("paths.db"))
+    ua = cfg.get("harvest.user_agent", "eigenrhythm/0.5 (+https://github.com/)")
+    http = http or Http(ua, transport=transport)
+    heard = HeardIndex(con)
+    existing_cnt: Counter[str] = Counter(
+        r[0] for r in con.execute("SELECT norm_artist FROM candidates WHERE bucket != 'history'") if r[0]
+    )
+
+    by_ref: dict[str, list[tuple[str, str, str, float]]] = defaultdict(list)
+    for r in con.execute(
+        "SELECT ref_mbid, ref_artist, sim_mbid, sim_artist, score FROM lb_similar_artists ORDER BY score DESC"
+    ):
+        sna = r["sim_artist"] or ""
+        if not sna or sna in heard.heard_artists or existing_cnt[sna] >= global_max_per_artist:
+            continue
+        by_ref[r["ref_mbid"]].append((r["sim_mbid"], sna, r["ref_artist"] or "", float(r["score"])))
+    con.close()
+
+    # Round-robin across ref_mbids with per-ref cap so all user taste facets get CF tracks
+    refs = sorted(by_ref.keys())
+    ptrs = {rf: 0 for rf in refs}
+    ref_cnt: Counter[str] = Counter()
+    selected: list[tuple[str, str, str]] = []
+    seen_na: set[str] = set()
+    while len(selected) < max_artists:
+        progressed = False
+        for rf in refs:
+            if ref_cnt[rf] >= max_per_ref:
+                continue
+            arr = by_ref[rf]
+            while ptrs[rf] < len(arr) and arr[ptrs[rf]][1] in seen_na:
+                ptrs[rf] += 1
+            if ptrs[rf] < len(arr):
+                sm, sna, rna, _ = arr[ptrs[rf]]
+                ptrs[rf] += 1
+                seen_na.add(sna)
+                selected.append((sm, sna, rna))
+                ref_cnt[rf] += 1
+                progressed = True
+                if len(selected) >= max_artists:
+                    break
+        if not progressed:
+            break
+
+    resolved: list[dict] = []
+    unresolved: list[tuple[str, str, str]] = []
+    for idx, (sm, sna, rna) in enumerate(selected, 1):
+        rem = max(0, global_max_per_artist - existing_cnt[sna])
+        want = min(per_artist, rem)
+        if want <= 0:
+            continue
+        picks = resolve_artist_tracks(
+            http, cfg, heard, sna, bucket="outside", query=f"lb-cf:{rna or sm[:8]}",
+            per_artist=want, prefer_deep=True, exclude_heard_artists=True,
+        )
+        if picks:
+            resolved.extend(picks)
+            existing_cnt[sna] += len(picks)
+        else:
+            unresolved.append((sm, sna, rna))
+        if idx % 100 == 0:
+            log.info("lb-cf artist resolve %d/%d -> %d tracks, %d unresolved", idx, len(selected), len(resolved), len(unresolved))
+
+    return resolved, unresolved, {
+        "selected_artists": len(selected),
+        "resolved_tracks": len(resolved),
+        "unresolved_artists": len(unresolved),
     }

@@ -250,6 +250,7 @@ def run_colab_v2_extract(
     ckpt_every: int = 500,
     smoke_only: bool = False,
     alloc_rounds: int = 2,
+    max_hours: float = 6.0,
 ) -> dict:
     """Run resumable single-pass 4-stem HTDemucs + OMAR-RQ temporal + dynamics + MuLan extraction on Colab."""
     sess = (session or "").strip()
@@ -454,8 +455,8 @@ def run_colab_v2_extract(
                     raise RuntimeError(f"remote v2 job failed: {text[-2500:]}")
                 sync_outputs()
                 break
-            if time.time() - t0 > 3 * 3600:
-                raise TimeoutError("colab v2 extraction exceeded 3 h")
+            if time.time() - t0 > max_hours * 3600:
+                raise TimeoutError(f"colab v2 extraction exceeded {max_hours:.1f} h")
 
         result["vm"] = lines_[0] if lines_ else None
         result["downloaded_ckpts"] = len(downloaded)
@@ -485,3 +486,65 @@ def run_colab_v2_extract(
         con.close()
         (v2_dir / "colab_v2_run.json").write_text(json.dumps(result, indent=2))
     return result
+
+
+def verify_v2_store(cfg: Config, expected_prev_keys: set[str] | None = None, chunk_rows: int = 1024) -> dict:
+    """Verify data/embeddings_v2/ integrity: exact DB alignment, zero NaNs/Infs, and existing keys intact."""
+    data_dir = cfg.path("paths.data_dir")
+    emb_dir = cfg.path("paths.embeddings_dir")
+    v2_dir = data_dir / "embeddings_v2"
+    keys = json.loads((v2_dir / "keys.json").read_text())
+    n = len(keys)
+    key_set = set(keys)
+    if len(key_set) != n:
+        raise RuntimeError(f"duplicate keys in v2 store: {n} vs {len(key_set)} unique")
+
+    # 1. Exact alignment with library.db chunks manifest
+    manifest = build_manifest(cfg)
+    want_lib = [m["key"] for m in manifest["library"]]
+    want_cand = [m["key"] for m in manifest["candidates"]]
+    want_all = want_lib + want_cand
+    if keys != want_all:
+        missing = len(set(want_all) - key_set)
+        extra = len(key_set - set(want_all))
+        raise RuntimeError(f"v2 keys mismatch with library.db chunks (missing={missing}, extra={extra})")
+
+    # 2. Check existing keys intact
+    if expected_prev_keys is not None:
+        lost = expected_prev_keys - key_set
+        if lost:
+            raise RuntimeError(f"v2 merge lost {len(lost)} existing keys (e.g. {sorted(lost)[:3]})")
+
+    # 3. Streaming finite + shape check across memmaps
+    shapes: dict[str, list[int]] = {}
+    for nm in ("omar_temporal", "omar_stems", "dynamics", "stem_active"):
+        arr = np.load(v2_dir / f"{nm}.npy", mmap_mode="r")
+        if arr.shape[0] != n:
+            raise RuntimeError(f"{nm}.npy row count {arr.shape[0]} != {n}")
+        shapes[nm] = list(arr.shape)
+        if nm != "stem_active":
+            for i0 in range(0, n, chunk_rows):
+                block = arr[i0 : i0 + chunk_rows]
+                if not np.isfinite(block).all():
+                    raise RuntimeError(f"non-finite values in {nm}.npy rows {i0}:{i0 + len(block)}")
+
+    # 4. Verify legacy library.npz / candidates.npz alignment
+    leg_counts: dict[str, int] = {}
+    for part, want in (("library", want_lib), ("candidates", want_cand)):
+        res = _read_valid_emb_npz(emb_dir / f"{part}.npz")
+        if res is None:
+            raise RuntimeError(f"legacy {part}.npz missing or invalid")
+        lkeys, _, _, _ = res
+        if lkeys != want:
+            raise RuntimeError(f"legacy {part}.npz keys mismatch ({len(lkeys)} vs {len(want)})")
+        leg_counts[part] = len(lkeys)
+
+    return {
+        "ok": True,
+        "n_items": n,
+        "n_library": len(want_lib),
+        "n_candidates": len(want_cand),
+        "shapes": shapes,
+        "legacy_counts": leg_counts,
+        "prev_keys_intact": len(expected_prev_keys) if expected_prev_keys is not None else None,
+    }
