@@ -412,6 +412,23 @@ def run_builtin_scorer(pack: FastEvalPack, name: str) -> dict[str, np.ndarray]:
             "cold": zscore_rows(base["cold"]) + 0.15 * score_concave_dynamicity_ridge(pack.dynamicity_v2, pack.c_train_items, max_bonus=0.20),
             "r6": zscore_rows(base["r6"]) + 0.15 * score_concave_dynamicity_ridge(pack.dynamicity_v2, pack.r6_train_items, max_bonus=0.20),
         }
+    if name == "unified_v3_audio":
+        from eigenrhythm.model.unified_v3 import EigenRhythmUnifiedV3, UnifiedV3Config, UnifiedViewSpec
+
+        specs = [
+            UnifiedViewSpec("mu_sharp", pack.mu_sharp, pack.r_sharp, w_ridge=0.28, w_local=0.16, w_csls=0.18),
+            UnifiedViewSpec("mu_mid", pack.mu_mid, pack.r_mid, w_ridge=0.14, w_local=0.06, w_csls=0.06),
+            UnifiedViewSpec("mu_smooth", pack.mu_smooth, pack.r_smooth, w_ridge=0.06),
+            UnifiedViewSpec("omar_w", pack.omar_w, pack.r_omar, w_csls=0.03),
+            UnifiedViewSpec("stems_w", pack.stems_w, pack.r_stems, w_csls=0.03),
+        ]
+        u_t = EigenRhythmUnifiedV3(specs, UnifiedV3Config(ridge_art_alpha=0.25, rec_boost=0.45))
+        u_r = EigenRhythmUnifiedV3(specs, UnifiedV3Config(ridge_art_alpha=0.25, rec_boost=0.0))
+        return {
+            "temporal": u_t.score(pack.t_train_items, pack.track_artist_id, user_recs=pack.t_train_rec),
+            "cold": u_t.score(pack.c_train_items, pack.track_artist_id, user_recs=pack.c_train_rec),
+            "r6": u_r.score(pack.r6_train_items, pack.track_artist_id),
+        }
     raise ValueError(f"Unknown built-in scorer {name!r}")
 
 
@@ -902,7 +919,7 @@ def main() -> None:
     ap.add_argument(
         "--scorer",
         default="head_a_audio",
-        choices=("whitened_mulan_centroid", "head_a_audio", "head_a_audio_dyn"),
+        choices=("whitened_mulan_centroid", "head_a_audio", "head_a_audio_dyn", "unified_v3_audio"),
         help="Built-in candidate scorer to benchmark",
     )
     ap.add_argument("--seed", type=int, default=7)

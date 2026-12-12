@@ -1,0 +1,719 @@
+"""External Public ListenBrainz 10k+ User CF Harvester & Leak-Free Pair/SVD Builder (Phase 6e).
+
+Streams recent daily incremental public ListenBrainz dumps (`~400 MB` `.tar.zst` each) directly
+through `curl | zstdcat | tar -xO` with ZERO uncompressed disk bloat, matching listens to the
+10,247 benchmark catalog tracks and ~3,000 catalog artists while **strictly excluding ALL 939
+usernames** in `data/bench_p6/corpus.sqlite` (`users.user_name`, case-insensitive — a strict
+superset of all 258 benchmark evaluation users!).
+
+Produces a compact `data/bench_p6/external_lb_10k.npz` (~10-20 MB) storing:
+  - Sparse external user-track CSR matrix (for exact track-level CF pairs & spectral PPMI-SVD)
+  - Sparse external user-artist CSR matrix (for dense cross-artist co-listening pairs)
+  - Strict zero-leakage filter helpers supporting:
+      * `exclude_track_ids` (Regime 6: strips all 2,049 held-out 0-play tracks completely!)
+      * `exclude_artist_ids` (Strict unseen-artist audit: strips held-out artists completely!)
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import re
+import sqlite3
+import subprocess
+import time
+import urllib.request
+from collections import Counter, defaultdict
+from concurrent.futures import ProcessPoolExecutor
+from pathlib import Path
+
+import numpy as np
+from scipy import sparse
+
+from eigenrhythm.textnorm import norm_artist, norm_title
+
+log = logging.getLogger(__name__)
+
+LB_INCREMENTAL_BASE = "https://data.metabrainz.org/pub/musicbrainz/listenbrainz/incremental/"
+
+
+def discover_recent_daily_dumps(n_days: int = 10, min_mb: int = 100) -> list[str]:
+    """Discover the latest `n_days` full-size (`>= min_mb`) ListenBrainz daily incremental dumps."""
+    html = urllib.request.urlopen(LB_INCREMENTAL_BASE, timeout=30).read().decode("utf-8", errors="replace")
+    dirs = sorted(set(re.findall(r'href="(listenbrainz-dump-\d+-\d{8}-\d{6}-incremental/)"', html)))
+    urls: list[str] = []
+    # Scan backwards from most recent until we have `n_days` valid daily dumps
+    for d in reversed(dirs[-max(n_days * 3, 30) :]):
+        try:
+            sub = urllib.request.urlopen(LB_INCREMENTAL_BASE + d, timeout=20).read().decode("utf-8", errors="replace")
+        except Exception as e:  # noqa: BLE001
+            log.warning("skipping %s: %s", d, e)
+            continue
+        m = re.search(r'href="(listenbrainz-listens-dump-[^"]+\.tar\.zst)".*?(\d+[KMG]?)\s*\r?\n', sub)
+        if not m:
+            continue
+        fname, sz = m.group(1), m.group(2)
+        mb = 0
+        if sz.endswith("G"):
+            mb = int(sz[:-1]) * 1024
+        elif sz.endswith("M"):
+            mb = int(sz[:-1])
+        if mb >= min_mb:
+            urls.append(LB_INCREMENTAL_BASE + d + fname)
+            if len(urls) >= n_days:
+                break
+    return list(reversed(urls))
+
+
+def load_catalog_matcher_and_exclusions(bench_dir: Path) -> dict:
+    """Load strictly read-only catalog indices and the full 939-user exclusion set from `corpus.sqlite`."""
+    v2_dir = bench_dir / "embeddings_v2"
+    keys = json.loads((v2_dir / "keys.json").read_text())
+    tid_to_idx = {int(k.split(":")[1]): i for i, k in enumerate(keys)}
+    N = len(keys)
+
+    db_uri = f"file:{(bench_dir / 'corpus.sqlite').resolve()}?mode=ro"
+    con = sqlite3.connect(db_uri, uri=True)
+    con.row_factory = sqlite3.Row
+
+    # Exclude ALL users ever touched in corpus.sqlite (939 users >> 258 benchmark eval users!)
+    excluded_users = {
+        str(r["user_name"]).strip().lower()
+        for r in con.execute("SELECT user_name FROM users")
+        if r["user_name"]
+    }
+
+    cat_meta: list[dict] = [None] * N  # type: ignore[list-item]
+    for r in con.execute(
+        "SELECT track_id, norm_artist, norm_title, recording_mbid, artist_mbid "
+        "FROM catalog_tracks WHERE chunk_status='ok'"
+    ):
+        idx = tid_to_idx.get(int(r["track_id"]))
+        if idx is not None:
+            cat_meta[idx] = dict(r)
+    con.close()
+    assert all(m is not None for m in cat_meta), "catalog metadata mismatch with keys.json"
+
+    uniq_artists = sorted({m["norm_artist"] for m in cat_meta})
+    art_to_id = {a: i for i, a in enumerate(uniq_artists)}
+    track_artist_id = np.array([art_to_id[m["norm_artist"]] for m in cat_meta], dtype=np.int32)
+
+    mbid_to_idx: dict[str, int] = {}
+    at_to_idx: dict[tuple[str, str], int] = {}
+    for idx, m in enumerate(cat_meta):
+        na = str(m["norm_artist"])
+        nt = str(m["norm_title"])
+        at_to_idx.setdefault((na, nt), idx)
+        mb = (m.get("recording_mbid") or "").strip().lower()
+        if mb:
+            mbid_to_idx.setdefault(mb, idx)
+
+    return {
+        "N": N,
+        "A": len(uniq_artists),
+        "excluded_users": excluded_users,
+        "art_to_id": art_to_id,
+        "mbid_to_idx": mbid_to_idx,
+        "at_to_idx": at_to_idx,
+        "track_artist_id": track_artist_id,
+    }
+
+
+def _stream_one_dump_worker(args: tuple[str, set[str], dict[str, int], dict[str, int], dict[tuple[str, str], int]]) -> dict:
+    """Stream one `.tar.zst` daily ListenBrainz dump in memory and return matched per-user counts."""
+    url, excluded_users, art_to_id, mbid_to_idx, at_to_idx = args
+    t0 = time.time()
+    # Pipeline: curl -sL --retry 3 <url> | zstdcat | tar -xO --wildcards '*/listens/*'
+    p_curl = subprocess.Popen(
+        ["curl", "-sSL", "--retry", "3", "--connect-timeout", "30", url],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+    )
+    p_zstd = subprocess.Popen(
+        ["zstdcat"],
+        stdin=p_curl.stdout,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+    )
+    p_tar = subprocess.Popen(
+        ["tar", "-xO", "--wildcards", "*/listens/*"],
+        stdin=p_zstd.stdout,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        bufsize=1024 * 1024,
+    )
+    assert p_curl.stdout is not None and p_zstd.stdout is not None and p_tar.stdout is not None
+    p_curl.stdout.close()
+    p_zstd.stdout.close()
+
+    # Fast local caches for artist normalization so repeated artist strings normalize only once!
+    na_cache: dict[str, int] = {}  # raw artist_name -> artist_id or -1
+    user_tracks: dict[str, Counter[int]] = defaultdict(Counter)
+    user_artists: dict[str, Counter[int]] = defaultdict(Counter)
+    n_lines = 0
+    n_excl = 0
+    n_t_hit = 0
+    n_a_hit = 0
+    loads = json.loads
+
+    try:
+        for raw_line in p_tar.stdout:
+            if not raw_line or raw_line[0] != 123:  # '{'
+                continue
+            n_lines += 1
+            try:
+                ev = loads(raw_line)
+            except Exception:  # noqa: BLE001
+                continue
+            uname_raw = ev.get("user_name")
+            if not uname_raw:
+                continue
+            uname = uname_raw.strip().lower()
+            if uname in excluded_users:
+                n_excl += 1
+                continue
+
+            tm = ev.get("track_metadata")
+            if not isinstance(tm, dict):
+                continue
+
+            # 1. Fast recording MBID lookup if present
+            t_idx: int | None = None
+            add = tm.get("additional_info")
+            if isinstance(add, dict):
+                rmb = add.get("recording_mbid")
+                if isinstance(rmb, str):
+                    t_idx = mbid_to_idx.get(rmb.lower())
+
+            # 2. Cached artist lookup -> gates title normalization (95%+ lines skipped in O(1)!)
+            a_raw = tm.get("artist_name")
+            aid = -1
+            if isinstance(a_raw, str) and a_raw:
+                aid = na_cache.get(a_raw, -2)
+                if aid == -2:
+                    na = norm_artist(a_raw)
+                    aid = art_to_id.get(na, -1)
+                    if len(na_cache) < 250000:
+                        na_cache[a_raw] = aid
+                if aid >= 0:
+                    user_artists[uname][aid] += 1
+                    n_a_hit += 1
+                    if t_idx is None:
+                        t_raw = tm.get("track_name")
+                        if isinstance(t_raw, str) and t_raw:
+                            na = norm_artist(a_raw)
+                            nt = norm_title(t_raw)
+                            t_idx = at_to_idx.get((na, nt))
+
+            if t_idx is not None:
+                user_tracks[uname][t_idx] += 1
+                n_t_hit += 1
+    finally:
+        p_tar.stdout.close()
+        for p in (p_tar, p_zstd, p_curl):
+            try:
+                p.wait(timeout=10)
+            except Exception:  # noqa: BLE001
+                p.kill()
+
+    return {
+        "url": url.rsplit("/", 1)[-1],
+        "seconds": round(time.time() - t0, 1),
+        "n_lines": n_lines,
+        "n_excl_skipped": n_excl,
+        "n_track_hits": n_t_hit,
+        "n_artist_hits": n_a_hit,
+        "user_tracks": {u: dict(c) for u, c in user_tracks.items()},
+        "user_artists": {u: dict(c) for u, c in user_artists.items()},
+    }
+
+
+def _dict_counters_to_csr(users_map: dict[str, Counter[int]], min_items: int = 2) -> tuple[list[str], np.ndarray, np.ndarray, np.ndarray]:
+    kept = sorted(u for u, c in users_map.items() if len(c) >= min_items)
+    ptrs = np.zeros(len(kept) + 1, dtype=np.int64)
+    idxs_all: list[np.ndarray] = []
+    cnts_all: list[np.ndarray] = []
+    for i, u in enumerate(kept):
+        c = users_map[u]
+        items = sorted(c.items())
+        idxs_all.append(np.array([k for k, _ in items], dtype=np.int32))
+        cnts_all.append(np.array([v for _, v in items], dtype=np.int32))
+        ptrs[i + 1] = ptrs[i] + len(items)
+    if idxs_all:
+        flat_idx = np.concatenate(idxs_all)
+        flat_cnt = np.concatenate(cnts_all)
+    else:
+        flat_idx = np.zeros(0, dtype=np.int32)
+        flat_cnt = np.zeros(0, dtype=np.int32)
+    return kept, ptrs, flat_idx, flat_cnt
+
+
+def harvest_external_listenbrainz(
+    bench_dir: Path,
+    out_path: Path | None = None,
+    *,
+    n_days: int = 10,
+    max_workers: int = 4,
+    min_track_items: int = 2,
+    min_artist_items: int = 2,
+) -> dict:
+    """Stream `n_days` recent public ListenBrainz dumps -> `data/bench_p6/external_lb_10k.npz`."""
+    t0 = time.time()
+    out_p = out_path or (bench_dir / "external_lb_10k.npz")
+    cat = load_catalog_matcher_and_exclusions(bench_dir)
+    excluded_users: set[str] = cat["excluded_users"]
+    urls = discover_recent_daily_dumps(n_days=n_days)
+    log.info(
+        "harvesting %d ListenBrainz daily dumps (excluding %d corpus/benchmark users, matching %d tracks / %d artists)...",
+        len(urls), len(excluded_users), cat["N"], cat["A"],
+    )
+
+    merged_tracks: dict[str, Counter[int]] = defaultdict(Counter)
+    merged_artists: dict[str, Counter[int]] = defaultdict(Counter)
+    dump_logs: list[dict] = []
+    total_lines = 0
+    total_excl_skipped = 0
+
+    worker_args = [
+        (u, excluded_users, cat["art_to_id"], cat["mbid_to_idx"], cat["at_to_idx"])
+        for u in urls
+    ]
+    with ProcessPoolExecutor(max_workers=min(max_workers, len(urls))) as ex:
+        for res in ex.map(_stream_one_dump_worker, worker_args):
+            total_lines += res["n_lines"]
+            total_excl_skipped += res["n_excl_skipped"]
+            for u, c in res["user_tracks"].items():
+                merged_tracks[u].update(c)
+            for u, c in res["user_artists"].items():
+                merged_artists[u].update(c)
+            dump_logs.append({
+                "file": res["url"],
+                "seconds": res["seconds"],
+                "lines": res["n_lines"],
+                "track_hits": res["n_track_hits"],
+                "artist_hits": res["n_artist_hits"],
+            })
+            log.info(
+                "  done %s in %.1fs: %d lines, %d track hits, %d artist hits (cum users: %d track / %d artist)",
+                res["url"], res["seconds"], res["n_lines"], res["n_track_hits"], res["n_artist_hits"],
+                len(merged_tracks), len(merged_artists),
+            )
+
+    # HARD ZERO-LEAKAGE ASSERTION: ZERO benchmark/corpus usernames anywhere!
+    assert excluded_users.isdisjoint(merged_tracks.keys()), "LEAKAGE: benchmark user in external track users!"
+    assert excluded_users.isdisjoint(merged_artists.keys()), "LEAKAGE: benchmark user in external artist users!"
+
+    t_users, t_ptr, t_idx, t_cnt = _dict_counters_to_csr(merged_tracks, min_items=min_track_items)
+    a_users, a_ptr, a_idx, a_cnt = _dict_counters_to_csr(merged_artists, min_items=min_artist_items)
+
+    meta = {
+        "n_days": len(urls),
+        "total_lines_scanned": total_lines,
+        "excluded_corpus_users": len(excluded_users),
+        "excluded_listens_skipped": total_excl_skipped,
+        "n_external_users_any_match": len(set(merged_tracks.keys()) | set(merged_artists.keys())),
+        "n_external_track_users_ge2": len(t_users),
+        "n_external_artist_users_ge2": len(a_users),
+        "n_track_interactions": int(len(t_idx)),
+        "n_artist_interactions": int(len(a_idx)),
+        "n_catalog_tracks_covered": int(len(np.unique(t_idx))) if len(t_idx) else 0,
+        "n_catalog_artists_covered": int(len(np.unique(a_idx))) if len(a_idx) else 0,
+        "wall_seconds": round(time.time() - t0, 1),
+        "dumps": dump_logs,
+    }
+
+    tmp_p = out_p.with_name(f".tmp_{out_p.name}")
+    np.savez_compressed(
+        tmp_p,
+        t_ptr=t_ptr,
+        t_idx=t_idx,
+        t_cnt=t_cnt,
+        a_ptr=a_ptr,
+        a_idx=a_idx,
+        a_cnt=a_cnt,
+        track_artist_id=cat["track_artist_id"],
+        meta_json=np.frombuffer(json.dumps(meta).encode("utf-8"), dtype=np.uint8),
+    )
+    os.replace(tmp_p, out_p)
+    log.info(
+        "saved %s (%.1f MB): %d external track users, %d external artist users, %d/%d tracks covered, %d/%d artists covered in %.1fs",
+        out_p, out_p.stat().st_size / 1e6,
+        meta["n_external_track_users_ge2"], meta["n_external_artist_users_ge2"],
+        meta["n_catalog_tracks_covered"], cat["N"],
+        meta["n_catalog_artists_covered"], cat["A"],
+        meta["wall_seconds"],
+    )
+    return meta
+
+
+# ---------------------------------------------------------------------------
+# Leak-Free PPMI Co-Listening Pairs & Spectral SVD Target Builder
+# ---------------------------------------------------------------------------
+
+
+def build_external_cf_pairs_and_svd(
+    ext_npz_path: str | Path,
+    *,
+    exclude_track_ids: set[int] | None = None,
+    exclude_artist_ids: set[int] | None = None,
+    use_artist_pairs: bool = True,
+    max_track_pairs: int = 350_000,
+    max_artist_track_pairs: int = 250_000,
+    min_track_cooccur: int = 2,
+    min_artist_cooccur: int = 3,
+    svd_dim: int = 256,
+    seed: int = 7,
+) -> dict:
+    """Build strictly leak-free cross-artist co-listening pairs + spectral PPMI-SVD targets.
+
+    Zero-leakage guarantees:
+      - If `exclude_track_ids` is set (Regime 6), EVERY track in `exclude_track_ids` is zeroed out
+        BEFORE building user matrices, pairs, AND spectral SVD targets, AND verified with `assert`.
+      - If `exclude_artist_ids` is set (strict unseen-artist audit), EVERY track of any artist in
+        `exclude_artist_ids` is zeroed out BEFORE building pairs and SVD targets, AND verified with `assert`.
+    """
+    rng = np.random.default_rng(seed)
+    with np.load(ext_npz_path, allow_pickle=False) as d:
+        t_ptr = np.asarray(d["t_ptr"], dtype=np.int64)
+        t_idx = np.asarray(d["t_idx"], dtype=np.int32)
+        t_cnt = np.asarray(d["t_cnt"], dtype=np.int32)
+        a_ptr = np.asarray(d["a_ptr"], dtype=np.int64)
+        a_idx = np.asarray(d["a_idx"], dtype=np.int32)
+        a_cnt = np.asarray(d["a_cnt"], dtype=np.int32)
+        track_artist_id = np.asarray(d["track_artist_id"], dtype=np.int64)
+        meta = json.loads(bytes(d["meta_json"]).decode("utf-8"))
+
+    N = len(track_artist_id)
+    A = int(track_artist_id.max() + 1)
+    excl_t = set(int(x) for x in (exclude_track_ids or ()))
+    excl_a = set(int(x) for x in (exclude_artist_ids or ()))
+
+    allow_track = np.ones(N, dtype=bool)
+    if excl_t:
+        allow_track[list(excl_t)] = False
+    if excl_a:
+        allow_track &= ~np.isin(track_artist_id, list(excl_a))
+
+    # 1. Build sparse user-track matrix X_t (U_ext, N) with IDF + log1p weighting & user L2-norm
+    U_t = len(t_ptr) - 1
+    w_t = np.log1p(t_cnt.astype(np.float32))
+    # Mask out excluded tracks strictly BEFORE any matrix product!
+    keep_t = allow_track[t_idx]
+    row_t = np.repeat(np.arange(U_t, dtype=np.int32), np.diff(t_ptr))[keep_t]
+    col_t = t_idx[keep_t]
+    val_t = w_t[keep_t]
+    X_t = sparse.csr_matrix((val_t, (row_t, col_t)), shape=(U_t, N), dtype=np.float32)
+
+    # Filter extreme bot/power users (> 1500 matched tracks) and normalize each user row so heavy users don't dominate
+    u_nnz = np.diff(X_t.indptr)
+    valid_u = (u_nnz >= 2) & (u_nnz <= 1500)
+    X_t = X_t[valid_u]
+    # Sublinear user-row scaling: 1 / sqrt(nnz_u)
+    u_scale = 1.0 / np.sqrt(np.maximum(np.diff(X_t.indptr), 1).astype(np.float32))
+    X_t_norm = sparse.diags(u_scale) @ X_t
+
+    # Exact track-track co-occurrence matrix C_t = X_t_norm^T @ X_t_norm (strictly over allowed tracks!)
+    C_t = (X_t_norm.T @ X_t_norm).tocoo()
+    # Keep upper triangle, strictly cross-artist, above co-occurrence threshold
+    t_deg = np.asarray(X_t.getnnz(axis=0), dtype=np.float64)
+    tot_u = float(max(X_t.shape[0], 1))
+
+    mask_c = (C_t.row < C_t.col) & (track_artist_id[C_t.row] != track_artist_id[C_t.col])
+    r_t = C_t.row[mask_c]
+    c_t = C_t.col[mask_c]
+    v_t = C_t.data[mask_c]
+
+    # Also require raw unweighted co-occurrence >= min_track_cooccur
+    X_t_bin = X_t.copy()
+    X_t_bin.data[:] = 1.0
+    C_bin = (X_t_bin.T @ X_t_bin).tocsr()
+    raw_co = np.asarray(C_bin[r_t, c_t]).ravel()
+    ok_co = raw_co >= float(min_track_cooccur)
+    r_t, c_t, v_t, raw_co = r_t[ok_co], c_t[ok_co], v_t[ok_co], raw_co[ok_co]
+
+    # Shifted PPMI weight: log( (co * U) / (deg_i^0.75 * deg_j^0.75) )
+    denom_t = np.power(np.maximum(t_deg[r_t], 1.0), 0.75) * np.power(np.maximum(t_deg[c_t], 1.0), 0.75)
+    ppmi_t = np.maximum(0.0, np.log((raw_co * tot_u) / np.maximum(denom_t, 1e-6) + 1e-6))
+    w_pair_t = (v_t * (0.5 + ppmi_t)).astype(np.float32)
+    keep_pos = w_pair_t > 1e-5
+    r_t, c_t, w_pair_t = r_t[keep_pos], c_t[keep_pos], w_pair_t[keep_pos]
+
+    if len(r_t) > max_track_pairs:
+        top = np.argpartition(-w_pair_t, max_track_pairs)[:max_track_pairs]
+        r_t, c_t, w_pair_t = r_t[top], c_t[top], w_pair_t[top]
+
+    pairs_list = [np.stack([r_t, c_t], axis=1).astype(np.int64)]
+    weights_list = [w_pair_t.astype(np.float32)]
+
+    # 2. Spectral PPMI-SVD Target Embeddings over allowed tracks (exact dense low-rank CF target!)
+    # Combine track-level PPMI graph + (optional) artist-level PPMI graph cleanly!
+    row_sym = np.concatenate([r_t, c_t])
+    col_sym = np.concatenate([c_t, r_t])
+    val_sym = np.concatenate([w_pair_t, w_pair_t])
+    M_ppmi = sparse.csr_matrix((val_sym, (row_sym, col_sym)), shape=(N, N), dtype=np.float32)
+
+    # Optional cross-artist pairs from the even denser 30k+ user-artist matrix (NEVER touching excluded tracks/artists!)
+    n_art_pairs_added = 0
+    if use_artist_pairs:
+        U_a = len(a_ptr) - 1
+        allow_art = np.ones(A, dtype=bool)
+        if excl_a:
+            allow_art[list(excl_a)] = False
+        # Build allowed tracks per artist
+        art_to_allowed_tracks: dict[int, np.ndarray] = {}
+        for ti in np.where(allow_track)[0]:
+            aid = int(track_artist_id[ti])
+            art_to_allowed_tracks.setdefault(aid, []).append(int(ti))
+        art_to_allowed_tracks = {k: np.array(v, dtype=np.int64) for k, v in art_to_allowed_tracks.items()}
+        for aid in range(A):
+            if aid not in art_to_allowed_tracks:
+                allow_art[aid] = False
+
+        keep_a = allow_art[a_idx]
+        row_a = np.repeat(np.arange(U_a, dtype=np.int32), np.diff(a_ptr))[keep_a]
+        col_a = a_idx[keep_a]
+        val_a = np.log1p(a_cnt[keep_a].astype(np.float32))
+        X_a = sparse.csr_matrix((val_a, (row_a, col_a)), shape=(U_a, A), dtype=np.float32)
+        ua_nnz = np.diff(X_a.indptr)
+        X_a = X_a[(ua_nnz >= 2) & (ua_nnz <= 800)]
+        ua_scale = 1.0 / np.sqrt(np.maximum(np.diff(X_a.indptr), 1).astype(np.float32))
+        X_a_norm = sparse.diags(ua_scale) @ X_a
+
+        C_a = (X_a_norm.T @ X_a_norm).tocoo()
+        X_a_bin = X_a.copy()
+        X_a_bin.data[:] = 1.0
+        C_a_bin = (X_a_bin.T @ X_a_bin).tocsr()
+        a_deg = np.asarray(X_a.getnnz(axis=0), dtype=np.float64)
+        tot_ua = float(max(X_a.shape[0], 1))
+
+        m_a = C_a.row < C_a.col
+        ra, ca, va = C_a.row[m_a], C_a.col[m_a], C_a.data[m_a]
+        raw_coa = np.asarray(C_a_bin[ra, ca]).ravel()
+        ok_a = raw_coa >= float(min_artist_cooccur)
+        ra, ca, va, raw_coa = ra[ok_a], ca[ok_a], va[ok_a], raw_coa[ok_a]
+
+        denom_a = np.power(np.maximum(a_deg[ra], 1.0), 0.75) * np.power(np.maximum(a_deg[ca], 1.0), 0.75)
+        ppmi_a = np.maximum(0.0, np.log((raw_coa * tot_ua) / np.maximum(denom_a, 1e-6) + 1e-6))
+        wa = (va * (0.5 + ppmi_a)).astype(np.float32)
+        keep_pa = wa > 1e-5
+        ra, ca, wa = ra[keep_pa], ca[keep_pa], wa[keep_pa]
+
+        # Keep top artist pairs and sample up to 2 allowed track pairs per artist pair (strictly from allowed tracks!)
+        top_a_lim = min(len(ra), max_artist_track_pairs)
+        if len(ra) > top_a_lim:
+            top_a = np.argpartition(-wa, top_a_lim)[:top_a_lim]
+            ra, ca, wa = ra[top_a], ca[top_a], wa[top_a]
+
+        art_pair_rows = np.empty((len(ra), 2), dtype=np.int64)
+        art_pair_w = np.empty(len(ra), dtype=np.float32)
+        # Scale artist-level pair weights to ~0.45x of track-level pair median so exact track pairs dominate!
+        med_t = float(np.median(w_pair_t)) if len(w_pair_t) > 0 else 1.0
+        med_a = float(np.median(wa)) if len(wa) > 0 else 1.0
+        a_mult = 0.45 * (med_t / max(med_a, 1e-6))
+        for k_i in range(len(ra)):
+            ta_arr = art_to_allowed_tracks[int(ra[k_i])]
+            tb_arr = art_to_allowed_tracks[int(ca[k_i])]
+            art_pair_rows[k_i, 0] = ta_arr[int(rng.integers(0, len(ta_arr)))]
+            art_pair_rows[k_i, 1] = tb_arr[int(rng.integers(0, len(tb_arr)))]
+            art_pair_w[k_i] = float(wa[k_i] * a_mult)
+        pairs_list.append(art_pair_rows)
+        weights_list.append(art_pair_w)
+        n_art_pairs_added = len(art_pair_rows)
+
+        # Also add artist-level PPMI into the spectral SVD graph (weighted 0.35) so sparse tracks get clean SVD targets
+        if len(art_pair_rows) > 0:
+            ar_s = np.concatenate([art_pair_rows[:, 0], art_pair_rows[:, 1]])
+            ac_s = np.concatenate([art_pair_rows[:, 1], art_pair_rows[:, 0]])
+            av_s = np.concatenate([0.35 * art_pair_w, 0.35 * art_pair_w])
+            M_ppmi = M_ppmi + sparse.csr_matrix((av_s, (ar_s, ac_s)), shape=(N, N), dtype=np.float32)
+
+    pairs = np.concatenate(pairs_list, axis=0)
+    weights = np.concatenate(weights_list, axis=0)
+
+    # HARD ZERO-LEAKAGE ASSERTIONS!
+    if len(pairs) > 0:
+        flat_p = pairs.ravel()
+        if excl_t:
+            assert set(int(x) for x in flat_p).isdisjoint(excl_t), "LEAKAGE: excluded track in CF pairs!"
+        if excl_a:
+            assert set(int(track_artist_id[x]) for x in flat_p).isdisjoint(excl_a), "LEAKAGE: excluded artist in CF pairs!"
+        assert np.all(track_artist_id[pairs[:, 0]] != track_artist_id[pairs[:, 1]]), "same-artist pair found!"
+
+    # Compute normalized spectral SVD targets (N, svd_dim) strictly over active allowed tracks!
+    row_deg = np.asarray(M_ppmi.sum(axis=1)).ravel()
+    svd_mask = (row_deg > 1e-6) & allow_track
+    svd_target = np.zeros((N, svd_dim), dtype=np.float32)
+    if svd_mask.sum() > svd_dim + 16:
+        inv_sqrt = np.where(row_deg > 1e-6, 1.0 / np.sqrt(np.maximum(row_deg, 1e-6)), 0.0).astype(np.float32)
+        D_inv = sparse.diags(inv_sqrt)
+        M_norm = (D_inv @ M_ppmi @ D_inv).tocsr()
+        from scipy.sparse.linalg import svds
+
+        k_eff = min(int(svd_dim), int(svd_mask.sum()) - 2)
+        u_s, s_s, _ = svds(M_norm, k=k_eff, random_state=seed)
+        order = np.argsort(s_s)[::-1]
+        u_s = u_s[:, order]
+        s_s = np.maximum(s_s[order], 0.0)
+        emb_s = u_s * np.sqrt(s_s)[None, :]
+        # Zero out any non-allowed track strictly & L2-normalize active tracks!
+        emb_s[~svd_mask] = 0.0
+        norms = np.linalg.norm(emb_s, axis=1, keepdims=True)
+        emb_s = np.where(norms > 1e-6, emb_s / np.maximum(norms, 1e-8), 0.0)
+        svd_target[:, :k_eff] = emb_s.astype(np.float32)
+        if excl_t:
+            assert np.all(svd_target[list(excl_t)] == 0.0), "LEAKAGE: excluded track has non-zero SVD target!"
+
+    return {
+        "pairs": pairs,
+        "weights": weights,
+        "svd_target": svd_target,
+        "svd_mask": svd_mask,
+        "n_track_pairs": int(len(r_t)),
+        "n_artist_sampled_pairs": int(n_art_pairs_added),
+        "n_svd_covered_tracks": int(svd_mask.sum()),
+        "meta": meta,
+    }
+
+
+def build_external_ease_cf_pairs_and_svd(
+    ext_npz_path: str | Path,
+    *,
+    exclude_track_ids: set[int] | None = None,
+    exclude_artist_ids: set[int] | None = None,
+    ease_l2: float = 25.0,
+    top_k_per_track: int = 35,
+    svd_dim: int = 384,
+    seed: int = 7,
+) -> dict:
+    """Build de-confounded cross-artist `EASE^R`-precision pairs + spectral SVD targets from external LB users.
+
+    Cancels popularity hubs via closed-form Cholesky inverse `P = (X^T X + l2 * I)^{-1}` strictly on
+    external ListenBrainz users (ZERO benchmark/corpus users!). Strictly zeros out `exclude_track_ids`
+    (Regime 6) and `exclude_artist_ids` (strict unseen-artist audit) BEFORE forming `X^T X`!
+    """
+    import torch
+
+    with np.load(ext_npz_path, allow_pickle=False) as d:
+        t_ptr = np.asarray(d["t_ptr"], dtype=np.int64)
+        t_idx = np.asarray(d["t_idx"], dtype=np.int32)
+        t_cnt = np.asarray(d["t_cnt"], dtype=np.int32)
+        track_artist_id = np.asarray(d["track_artist_id"], dtype=np.int64)
+        meta = json.loads(bytes(d["meta_json"]).decode("utf-8"))
+
+    N = len(track_artist_id)
+    excl_t = set(int(x) for x in (exclude_track_ids or ()))
+    excl_a = set(int(x) for x in (exclude_artist_ids or ()))
+
+    allow_track = np.ones(N, dtype=bool)
+    if excl_t:
+        allow_track[list(excl_t)] = False
+    if excl_a:
+        allow_track &= ~np.isin(track_artist_id, list(excl_a))
+
+    U_t = len(t_ptr) - 1
+    keep_t = allow_track[t_idx]
+    row_t = np.repeat(np.arange(U_t, dtype=np.int32), np.diff(t_ptr))[keep_t]
+    col_t = t_idx[keep_t]
+    val_t = np.log1p(t_cnt[keep_t].astype(np.float32))
+    X_t = sparse.csr_matrix((val_t, (row_t, col_t)), shape=(U_t, N), dtype=np.float32)
+
+    nnz = np.diff(X_t.indptr)
+    X_t = X_t[(nnz >= 2) & (nnz <= 1500)]
+    u_sc = 1.0 / np.sqrt(np.maximum(np.diff(X_t.indptr), 1).astype(np.float32))
+    X_tn = sparse.diags(u_sc) @ X_t
+
+    G = (X_tn.T @ X_tn).toarray().astype(np.float32)
+    # Double-check zero rows/cols for excluded tracks strictly before Cholesky
+    if not allow_track.all():
+        G[~allow_track, :] = 0.0
+        G[:, ~allow_track] = 0.0
+
+    G_t = torch.from_numpy(G)
+    diag_idx = torch.arange(N)
+    G_t[diag_idx, diag_idx] += float(ease_l2)
+    L_chol = torch.linalg.cholesky(G_t)
+    P_t = torch.cholesky_inverse(L_chol)
+    B_t = -P_t / P_t.diagonal().clamp(min=1e-6).unsqueeze(0)
+    B_t[diag_idx, diag_idx] = 0.0
+    B_sym = (0.5 * (B_t + B_t.T)).clamp(min=0.0).numpy()
+    del G, G_t, L_chol, P_t, B_t
+
+    # Strictly zero out same-artist blocks AND any disallowed track!
+    B_sym[track_artist_id[:, None] == track_artist_id[None, :]] = 0.0
+    if not allow_track.all():
+        B_sym[~allow_track, :] = 0.0
+        B_sym[:, ~allow_track] = 0.0
+
+    pair_rows: list[tuple[int, int]] = []
+    pair_w: list[float] = []
+    for i in range(N):
+        if not allow_track[i]:
+            continue
+        row = B_sym[i]
+        nz = np.where(row > 1e-4)[0]
+        if len(nz) == 0:
+            continue
+        k = min(int(top_k_per_track), len(nz))
+        top_k = nz[np.argpartition(-row[nz], k - 1)[:k]] if len(nz) > k else nz
+        for j in top_k:
+            if i < int(j):
+                pair_rows.append((i, int(j)))
+                pair_w.append(float(row[j]))
+
+    pairs = np.array(pair_rows, dtype=np.int64) if pair_rows else np.zeros((0, 2), dtype=np.int64)
+    weights = np.array(pair_w, dtype=np.float32) if pair_w else np.zeros(0, dtype=np.float32)
+
+    # Hard zero-leakage assertions!
+    if len(pairs) > 0:
+        flat_p = pairs.ravel()
+        if excl_t:
+            assert set(int(x) for x in flat_p).isdisjoint(excl_t), "LEAKAGE: excluded track in EASE^R pairs!"
+        if excl_a:
+            assert set(int(track_artist_id[x]) for x in flat_p).isdisjoint(excl_a), "LEAKAGE: excluded artist in EASE^R pairs!"
+        assert np.all(track_artist_id[pairs[:, 0]] != track_artist_id[pairs[:, 1]]), "same-artist pair found!"
+
+    row_sum = B_sym.sum(axis=1)
+    svd_mask = (row_sum > 1e-3) & allow_track
+    svd_target = np.zeros((N, svd_dim), dtype=np.float32)
+    if svd_mask.sum() > 8:
+        k_eff = min(int(svd_dim), int(svd_mask.sum()) - 2)
+        torch.manual_seed(seed)
+        U_s, S_s, _ = torch.svd_lowrank(torch.from_numpy(B_sym), q=k_eff, niter=3)
+        emb_s = (U_s * torch.sqrt(S_s.clamp(min=0.0)).unsqueeze(0)).numpy().astype(np.float32)
+        emb_s[~svd_mask] = 0.0
+        norms = np.linalg.norm(emb_s, axis=1, keepdims=True)
+        emb_s = np.where(norms > 1e-6, emb_s / np.maximum(norms, 1e-8), 0.0)
+        svd_target[:, :k_eff] = emb_s.astype(np.float32)
+        if excl_t:
+            assert np.all(svd_target[list(excl_t)] == 0.0), "LEAKAGE: excluded track has non-zero SVD target!"
+
+    return {
+        "pairs": pairs,
+        "weights": weights,
+        "svd_target": svd_target,
+        "svd_mask": svd_mask,
+        "n_pairs": int(len(pairs)),
+        "n_svd_covered_tracks": int(svd_mask.sum()),
+        "meta": meta,
+    }
+
+
+def main() -> None:
+    import argparse
+
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    ap = argparse.ArgumentParser(description="Harvest 10k+ external public ListenBrainz users (zero eval leakage)")
+    ap.add_argument("--bench-dir", default="data/bench_p6")
+    ap.add_argument("--out", default=None)
+    ap.add_argument("--days", type=int, default=10)
+    ap.add_argument("--workers", type=int, default=4)
+    args = ap.parse_args()
+    bdir = Path(args.bench_dir)
+    out_p = Path(args.out) if args.out else (bdir / "external_lb_10k.npz")
+    meta = harvest_external_listenbrainz(bdir, out_p, n_days=args.days, max_workers=args.workers)
+    print(json.dumps(meta, indent=2))
+
+
+if __name__ == "__main__":
+    main()
