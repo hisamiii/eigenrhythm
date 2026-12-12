@@ -108,27 +108,29 @@ itunes_base = "https://itunes.apple.com"
 musicbrainz_base = "https://musicbrainz.org/ws/2"
 # optional file holding a Discogs personal access token for extra indie-label graph coverage
 discogs_token_file = ""
-deep_cut_artists = 50
-deep_cuts_per_artist = 3
+deep_cut_artists = 90
+deep_cuts_per_artist = 5
 # genre-agnostic underground graph crawler parameters (zero hardcoded genres/labels)
-mb_max_labels = 16
-mb_max_compilations = 18
+mb_max_labels = 40
+mb_max_compilations = 40
 mb_max_label_releases = 4000
 # skip giant major labels with more than this many distinct artists
 max_label_artists = 500
-max_per_label = 32
-hop_seed_artists = 32
+max_peers_per_label = 35
+max_per_label = 60
+hop_seed_artists = 85
 max_artist_fans = 400000
-max_hop1_artists = 55
-max_hop2_artists = 95
-niche_tag_count = 12
-outside_per_tag = 28
-graph_per_artist = 3
-global_max_per_artist = 4
+max_hop1_artists = 180
+max_hop2_artists = 360
+hop2_seed_count = 85
+niche_tag_count = 24
+outside_per_tag = 65
+graph_per_artist = 5
+global_max_per_artist = 6
 # optional legacy playlist genre overrides (unused in default graph mode)
 outside_genres = []
 outside_per_genre = 22
-user_agent = "eigenrhythm/0.4 (+https://github.com/)"
+user_agent = "eigenrhythm/0.5 (+https://github.com/)"
 
 [slskd]
 url = "http://localhost:5030"

@@ -18,21 +18,57 @@ log = logging.getLogger(__name__)
 SECTIONS = ("early", "peak", "late")
 
 
-def score_all(cfg: Config, ens, store, version: str) -> int:
+def score_all(cfg: Config, ens, store, version: str, projector=None) -> int:
     from eigenrhythm.device import resolve_device
     from eigenrhythm.model.train import Feats, ensemble_scores
     con = connect(cfg.path("paths.db"))
     keys = list(store.keys)
-    f = Feats(store, keys)
-    res = ensemble_scores(ens, f.omar, f.mulan, device=resolve_device(cfg.get("model.device", "auto")))
+    use_temp = bool(ens.kw.get("temporal_k", 1) > 1 and store.has_v2)
+    use_stems = bool(ens.kw.get("use_stems", False) and store.has_v2)
+    dev = resolve_device(cfg.get("model.device", "auto"))
+    cf_np = None
+    ac_np = None
+    msk_np = None
+    if (ens.kw.get("cf_dim", 0) > 0 or ens.kw.get("acarec_dim", 0) > 0) and projector is not None:
+        from eigenrhythm.model.taste_projector import build_acarec_artist_embeddings, project_store
+        cf_np = project_store(projector, store, keys, device=dev)
+        if ens.kw.get("acarec_dim", 0) > 0:
+            cf_map = {k: cf_np[i] for i, k in enumerate(keys)}
+            ac_np, msk_np = build_acarec_artist_embeddings(cfg.path("paths.db"), keys, cf_map)
+    import torch
+    chunk_sz = 1024 if (use_temp or use_stems) else 4096
     rows = []
-    for k, m, s, att in zip(keys, res["mean"], res["std"], res["section_att"]):
-        t, i = k.split(":")
-        rows.append((t, int(i), float(m), float(s), int(np.argmax(att)), version))
+    emb_chunks = []
+    for i0 in range(0, len(keys), chunk_sz):
+        sub_k = keys[i0 : i0 + chunk_sz]
+        cf_sub = torch.from_numpy(cf_np[i0 : i0 + chunk_sz]) if (cf_np is not None and ens.kw.get("cf_dim", 0) > 0) else None
+        ac_sub = torch.from_numpy(ac_np[i0 : i0 + chunk_sz]) if ac_np is not None else None
+        mk_sub = torch.from_numpy(msk_np[i0 : i0 + chunk_sz]) if msk_np is not None else None
+        f = Feats(
+            store, sub_k, use_temporal=use_temp, use_stems=use_stems,
+            cf_emb=cf_sub, artist_cf_emb=ac_sub, artist_cf_mask=mk_sub,
+        )
+        res = ensemble_scores(
+            ens,
+            f.omar,
+            f.mulan,
+            device=dev,
+            omar_stems=f.omar_stems,
+            stem_active=f.stem_active,
+            dynamics=f.dynamics,
+            cf_emb=f.cf_emb,
+            artist_cf_emb=f.artist_cf_emb,
+            artist_cf_mask=f.artist_cf_mask,
+        )
+        for k, m, s, att in zip(sub_k, res["mean"], res["std"], res["section_att"]):
+            t, i = k.split(":")
+            rows.append((t, int(i), float(m), float(s), int(np.argmax(att)), version))
+        emb_chunks.append(res["emb"].astype(np.float16))
     con.execute("DELETE FROM scores")
     con.executemany("INSERT OR REPLACE INTO scores VALUES (?,?,?,?,?,?)", rows)
     con.commit()
-    np.save(cfg.path("paths.models_dir") / "taste_emb.npy", res["emb"].astype(np.float16))
+    emb_all = np.concatenate(emb_chunks, axis=0) if emb_chunks else np.zeros((0, 1), dtype=np.float16)
+    np.save(cfg.path("paths.models_dir") / "taste_emb.npy", emb_all)
     (cfg.path("paths.models_dir") / "taste_emb_keys.json").write_text(json.dumps(keys))
     con.close()
     return len(rows)
@@ -67,7 +103,7 @@ def candidate_rows(con, bucket: str) -> list[dict]:
 
 
 def rank_bucket(con, bucket: str, n: int, explore: bool = True, seed: int | None = None,
-                heard=None) -> list[dict]:
+                heard=None, session_bonus: dict[str, float] | None = None) -> list[dict]:
     from eigenrhythm.harvest.graph import is_generic_tag_seed
     rows = [r for r in candidate_rows(con, bucket)
             if r["status"] != "deleted" and not (bucket == "outside" and is_generic_tag_seed(r.get("query")))]
@@ -75,7 +111,9 @@ def rank_bucket(con, bucket: str, n: int, explore: bool = True, seed: int | None
         rows = [r for r in rows if not heard.heard(r["artist"] or "", r["title"] or "")]
     if not rows:
         return []
-    mu = np.array([r["mean"] for r in rows])
+    mu = np.array([r["mean"] for r in rows], dtype=np.float64)
+    if session_bonus:
+        mu = mu + np.array([session_bonus.get(f"candidate:{r['id']}", 0.0) for r in rows], dtype=np.float64)
     sd = np.array([r["std"] for r in rows])
     a = np.array([r["alpha"] for r in rows])
     b = np.array([r["beta"] for r in rows])
@@ -93,24 +131,34 @@ def rank_bucket(con, bucket: str, n: int, explore: bool = True, seed: int | None
             continue
         per_artist[key] = per_artist.get(key, 0) + 1
         r["theta"] = float(theta[j])
+        if session_bonus:
+            r["session_bonus"] = round(float(session_bonus.get(f"candidate:{r['id']}", 0.0)), 4)
         out.append(r)
         if len(out) >= n:
             break
     return out
 
 
-def write_demo_recommendations(cfg: Config, out: str = "data/demo_recommendations.json", n: int = 20) -> dict:
+def write_demo_recommendations(cfg: Config, out: str = "data/demo_recommendations.json", n: int = 20,
+                               use_session: bool = False, session_weight: float = 0.35) -> dict:
     from eigenrhythm.harvest.previews import HeardIndex
     from eigenrhythm.model.data import load_store
     con = connect(cfg.path("paths.db"))
     heard = HeardIndex(con)
     store = load_store(cfg.path("paths.embeddings_dir"))
+    session_bonus = None
+    session_info = {"active": False}
+    if use_session:
+        from eigenrhythm.model.session import live_session_bonus
+        cand_keys = [k for k in store.keys if k.startswith("candidate:")]
+        session_bonus, session_info = live_session_bonus(cfg, store, cand_keys, session_weight=session_weight)
     meta_p = cfg.path("paths.models_dir") / "taste_ensemble.json"
     meta = json.loads(meta_p.read_text()) if meta_p.exists() else {}
     result = {"generated": time.strftime("%Y-%m-%d %H:%M"), "model_version": meta.get("version"),
+              "session": session_info,
               "ranking": "pure exploitation (ensemble mean z-score); the live api uses thompson sampling"}
     for bucket, name in (("deep_cut", "deep_cuts"), ("outside", "outside_scene")):
-        picks = rank_bucket(con, bucket, n, explore=False, heard=heard)
+        picks = rank_bucket(con, bucket, n, explore=False, heard=heard, session_bonus=session_bonus)
         tags = zero_shot_tags(cfg, store, [f"candidate:{p['id']}" for p in picks])
         result[name] = [{
             "rank": i + 1, "artist": p["artist"], "title": p["title"], "album": p["album"], "link": p["link"],
@@ -128,4 +176,4 @@ def write_demo_recommendations(cfg: Config, out: str = "data/demo_recommendation
     Path(p).parent.mkdir(parents=True, exist_ok=True)
     Path(p).write_text(json.dumps(result, indent=2, ensure_ascii=False))
     return {"out": str(p), "deep_cuts": len(result["deep_cuts"]), "outside_scene": len(result["outside_scene"]),
-            "pools": [result["deep_cuts_pool"], result["outside_scene_pool"]]}
+            "pools": [result["deep_cuts_pool"], result["outside_scene_pool"]], "session": session_info}

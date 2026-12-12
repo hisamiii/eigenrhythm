@@ -150,7 +150,7 @@ class Engine:
         return out
 
     # ---------------------------------------------------------------- feeds (and legacy crates)
-    def crate(self, name: str, n: int | None = None, day: str | None = None) -> list[dict]:
+    def crate(self, name: str, n: int | None = None, day: str | None = None, session: bool = False) -> list[dict]:
         from eigenrhythm.harvest.previews import HeardIndex
         n = n or int(self.cfg.get("server.feed_size", self.cfg.get("server.crate_size", 30)))
         day = day or dt.date.today().isoformat()
@@ -158,17 +158,22 @@ class Engine:
         con = self.con()
         try:
             heard = HeardIndex(con)
+            sess_bonus = None
+            if session:
+                from eigenrhythm.model.session import live_session_bonus
+                cand_keys = [k for k in self.store.keys if k.startswith("candidate:")]
+                sess_bonus, _ = live_session_bonus(self.cfg, self.store, cand_keys)
             if name == "deep-cuts":
-                rows = rank_bucket(con, "deep_cut", n, seed=seed, heard=heard)
+                rows = rank_bucket(con, "deep_cut", n, seed=seed, heard=heard, session_bonus=sess_bonus)
                 keys = [("candidate", r["id"]) for r in rows]
             elif name in ("outside-jcore", "outside-scene"):
-                rows = rank_bucket(con, "outside", n, seed=seed, heard=heard)
+                rows = rank_bucket(con, "outside", n, seed=seed, heard=heard, session_bonus=sess_bonus)
                 keys = [("candidate", r["id"]) for r in rows]
             elif name == "rediscover":
                 keys = self._rediscover(con, n, seed)
             elif name == "daily":
-                d = rank_bucket(con, "deep_cut", max(1, int(n * 0.4)), seed=seed, heard=heard)
-                o = rank_bucket(con, "outside", max(1, int(n * 0.3)), seed=seed + 1, heard=heard)
+                d = rank_bucket(con, "deep_cut", max(1, int(n * 0.4)), seed=seed, heard=heard, session_bonus=sess_bonus)
+                o = rank_bucket(con, "outside", max(1, int(n * 0.3)), seed=seed + 1, heard=heard, session_bonus=sess_bonus)
                 r = self._rediscover(con, n - len(d) - len(o), seed + 2)
                 keys = _interleave([("candidate", x["id"]) for x in d], [("candidate", x["id"]) for x in o], r)
             else:
@@ -299,8 +304,8 @@ def create_app(cfg: Config | None = None, engine: Engine | None = None) -> FastA
 
     @app.get("/api/feed/{name}", dependencies=[Depends(auth)])
     @app.get("/api/crates/{name}", dependencies=[Depends(auth)])
-    def feed_get(name: str, n: int | None = None, day: str | None = None):
-        items = eng.feed(name, n, day)
+    def feed_get(name: str, n: int | None = None, day: str | None = None, session: bool = False):
+        items = eng.feed(name, n, day, session=session)
         con = eng.con()
         bandit.mark_shown(con, [parse_fid(it["id"]) for it in items])
         con.close()
@@ -312,19 +317,28 @@ def create_app(cfg: Config | None = None, engine: Engine | None = None) -> FastA
         genre: str | None = None,
         label: str | None = None,
         vibe: str | None = None,
+        drums_like: str | None = None,
+        melody_like: str | None = None,
+        vocals_like: str | None = None,
+        no_vocals: bool = False,
         limit: int = 20,
         include_heard: bool = False,
     ):
         from eigenrhythm.find import find_tracks
+        need_store = bool(vibe or genre or drums_like or melody_like or vocals_like or no_vocals)
         return find_tracks(
             cfg,
             artist=artist,
             genre=genre,
             label=label,
             vibe=vibe,
+            drums_like=drums_like,
+            melody_like=melody_like,
+            vocals_like=vocals_like,
+            no_vocals=no_vocals,
             limit=limit,
             include_heard=include_heard,
-            store=eng.store if (vibe or genre) else None,
+            store=eng.store if need_store else None,
             text_encoder=(lambda texts: np.stack([eng.embed_text(t) for t in texts])) if (vibe or genre) else None,
         )
 

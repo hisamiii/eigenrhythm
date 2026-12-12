@@ -45,9 +45,18 @@ class EmbeddingStore:
     mulan: np.ndarray  # (N, 3, D) fp16
     index: dict[str, int] = field(default_factory=dict)
     meta: dict = field(default_factory=dict)
+    # Optional frontier v2 memmap-backed arrays (loaded seamlessly from data/embeddings_v2/ when present)
+    v2_keys: list[str] = field(default_factory=list)
+    v2_index: dict[str, int] = field(default_factory=dict)
+    omar_temporal: np.ndarray | None = None   # (N2, 3, K=6, G=3, 1024) fp16
+    omar_stems: np.ndarray | None = None      # (N2, 3, 4, G=3, 1024) fp16
+    stem_active: np.ndarray | None = None     # (N2, 3, 4) bool
+    dynamics: np.ndarray | None = None        # (N2, 3, 16) fp16
 
     def __post_init__(self):
         self.index = {k: i for i, k in enumerate(self.keys)}
+        if self.v2_keys and not self.v2_index:
+            self.v2_index = {k: i for i, k in enumerate(self.v2_keys)}
 
     def __len__(self):
         return len(self.keys)
@@ -58,8 +67,90 @@ class EmbeddingStore:
     def has(self, key: str) -> bool:
         return key in self.index
 
+    @property
+    def has_v2(self) -> bool:
+        return (
+            self.omar_temporal is not None
+            and self.omar_stems is not None
+            and self.stem_active is not None
+            and self.dynamics is not None
+            and len(self.v2_index) > 0
+        )
 
-def load_store(emb_dir: str | Path) -> EmbeddingStore:
+    def has_all_v2(self, keys: list[str]) -> bool:
+        return self.has_v2 and all(k in self.v2_index for k in keys)
+
+    def v2_rows(self, keys: list[str]) -> np.ndarray:
+        return np.array([self.v2_index[k] for k in keys], dtype=np.int64)
+
+    def get_v2_arrays(
+        self,
+        keys: list[str],
+        fields: tuple[str, ...] | None = None,
+    ) -> dict[str, np.ndarray]:
+        """Fetch selected v2 arrays (`omar_temporal`, `omar_stems`, `stem_active`, `dynamics`) aligned to `keys`.
+        When an item lacks v2 data (graceful fallback), synthesizes safe zero-stem/1-token fallback."""
+        want = set(fields) if fields is not None else {"omar_temporal", "omar_stems", "stem_active", "dynamics"}
+        n = len(keys)
+        if not self.has_v2:
+            rows = self.rows(keys)
+            om = self.omar[rows]  # (N, 3, G, C)
+            out: dict[str, np.ndarray] = {}
+            if "omar_temporal" in want:
+                out["omar_temporal"] = om[:, :, None, :, :]
+            if "omar_stems" in want:
+                out["omar_stems"] = np.zeros((n, om.shape[1], 4, om.shape[2], om.shape[3]), dtype=np.float16)
+            if "stem_active" in want:
+                out["stem_active"] = np.zeros((n, om.shape[1], 4), dtype=bool)
+            if "dynamics" in want:
+                out["dynamics"] = np.zeros((n, om.shape[1], 16), dtype=np.float16)
+            return out
+        if self.has_all_v2(keys):
+            r2 = self.v2_rows(keys)
+            out = {}
+            if "omar_temporal" in want:
+                out["omar_temporal"] = np.asarray(self.omar_temporal[r2])
+            if "omar_stems" in want:
+                out["omar_stems"] = np.asarray(self.omar_stems[r2])
+            if "stem_active" in want:
+                out["stem_active"] = np.asarray(self.stem_active[r2])
+            if "dynamics" in want:
+                out["dynamics"] = np.asarray(self.dynamics[r2])
+            return out
+        K = self.omar_temporal.shape[2]
+        G = self.omar_temporal.shape[3]
+        C = self.omar_temporal.shape[4]
+        D = self.dynamics.shape[2]
+        out_t = np.zeros((n, 3, K, G, C), dtype=np.float16) if "omar_temporal" in want else None
+        out_s = np.zeros((n, 3, 4, G, C), dtype=np.float16) if "omar_stems" in want else None
+        out_a = np.zeros((n, 3, 4), dtype=bool) if "stem_active" in want else None
+        out_d = np.zeros((n, 3, D), dtype=np.float16) if "dynamics" in want else None
+        for i, k in enumerate(keys):
+            j = self.v2_index.get(k)
+            if j is not None:
+                if out_t is not None:
+                    out_t[i] = self.omar_temporal[j]
+                if out_s is not None:
+                    out_s[i] = self.omar_stems[j]
+                if out_a is not None:
+                    out_a[i] = self.stem_active[j]
+                if out_d is not None:
+                    out_d[i] = self.dynamics[j]
+            elif k in self.index and out_t is not None:
+                out_t[i] = self.omar[self.index[k]][:, None, :, :]
+        out = {}
+        if out_t is not None:
+            out["omar_temporal"] = out_t
+        if out_s is not None:
+            out["omar_stems"] = out_s
+        if out_a is not None:
+            out["stem_active"] = out_a
+        if out_d is not None:
+            out["dynamics"] = out_d
+        return out
+
+
+def load_store(emb_dir: str | Path, v2_dir: str | Path | None = None) -> EmbeddingStore:
     emb_dir = Path(emb_dir)
     keys: list[str] = []
     om, mu = [], []
@@ -82,8 +173,33 @@ def load_store(emb_dir: str | Path) -> EmbeddingStore:
             om.append(d_om[j])
             mu.append(d_mu[j])
     if not keys:
-        return EmbeddingStore([], np.zeros((0, 3, 3, 1024), np.float16), np.zeros((0, 3, 512), np.float16))
-    return EmbeddingStore(keys, np.stack(om), np.stack(mu), meta=meta)
+        store = EmbeddingStore([], np.zeros((0, 3, 3, 1024), np.float16), np.zeros((0, 3, 512), np.float16))
+    else:
+        store = EmbeddingStore(keys, np.stack(om), np.stack(mu), meta=meta)
+
+    # Auto-detect sibling data/embeddings_v2/ memmap store when present (zero-copy mmap_mode="r")
+    cand_v2 = Path(v2_dir) if v2_dir is not None else (emb_dir.parent / "embeddings_v2")
+    if (
+        cand_v2.exists()
+        and (cand_v2 / "keys.json").exists()
+        and (cand_v2 / "omar_temporal.npy").exists()
+        and (cand_v2 / "omar_stems.npy").exists()
+        and (cand_v2 / "stem_active.npy").exists()
+        and (cand_v2 / "dynamics.npy").exists()
+    ):
+        try:
+            v2_keys = json.loads((cand_v2 / "keys.json").read_text())
+            store.v2_keys = v2_keys
+            store.v2_index = {k: i for i, k in enumerate(v2_keys)}
+            store.omar_temporal = np.load(cand_v2 / "omar_temporal.npy", mmap_mode="r")
+            store.omar_stems = np.load(cand_v2 / "omar_stems.npy", mmap_mode="r")
+            store.stem_active = np.load(cand_v2 / "stem_active.npy", mmap_mode="r")
+            store.dynamics = np.load(cand_v2 / "dynamics.npy", mmap_mode="r")
+            if (cand_v2 / "meta.json").exists():
+                store.meta["embeddings_v2"] = json.loads((cand_v2 / "meta.json").read_text())
+        except Exception as e:  # noqa: BLE001
+            log.warning("could not attach embeddings_v2 from %s: %s", cand_v2, e)
+    return store
 
 
 def primary_artist(name: str | None) -> str:
@@ -103,12 +219,14 @@ class Universe:
     feedback: dict[str, float]         # key -> net implicit/explicit feedback (+play/star / -skip)
     all_artists: list[set[str]] = field(default_factory=list)  # all credited artists (for leak-free holdout)
     quodlibet: dict[str, dict] = field(default_factory=dict)   # key -> {play_count, skip_count, last_played, last_started, rating}
+    durations: dict[str, float] = field(default_factory=dict)  # key -> track duration in seconds (for D2Q)
 
 
 def build_universe(cfg: Config, store: EmbeddingStore) -> Universe:
     con = connect(cfg.path("paths.db"))
     keys, source, artist, all_artists, group = [], [], [], [], []
-    for r in con.execute("SELECT id, artist, album_artist, folder FROM tracks ORDER BY id"):
+    durations: dict[str, float] = {}
+    for r in con.execute("SELECT id, artist, album_artist, folder, duration FROM tracks ORDER BY id"):
         k = f"track:{r['id']}"
         if store.has(k):
             keys.append(k)
@@ -121,7 +239,9 @@ def build_universe(cfg: Config, store: EmbeddingStore) -> Universe:
                 aset |= set(split_artists(r["album_artist"]))
             all_artists.append({a for a in aset if a})
             group.append(r["folder"])
-    for r in con.execute("SELECT id, artist FROM candidates WHERE bucket='history' ORDER BY id"):
+            if r["duration"]:
+                durations[k] = float(r["duration"])
+    for r in con.execute("SELECT id, artist, duration FROM candidates WHERE bucket='history' ORDER BY id"):
         k = f"candidate:{r['id']}"
         if store.has(k):
             keys.append(k)
@@ -131,6 +251,8 @@ def build_universe(cfg: Config, store: EmbeddingStore) -> Universe:
             aset = set(split_artists(r["artist"])) | ({pa} if pa else set())
             all_artists.append({a for a in aset if a})
             group.append(None)
+            if r["duration"]:
+                durations[k] = float(r["duration"])
     plays: dict[str, list[int]] = defaultdict(list)
     for tid, ts in con.execute("SELECT track_id, ts FROM play_matches"):
         plays[f"track:{tid}"].append(ts)
@@ -168,7 +290,7 @@ def build_universe(cfg: Config, store: EmbeddingStore) -> Universe:
             "rating": float(r["rating"]) if r["rating"] is not None else None,
         }
     con.close()
-    return Universe(keys, np.array(source), artist, group, dict(plays), allp, dict(fb), all_artists, ql)
+    return Universe(keys, np.array(source), artist, group, dict(plays), allp, dict(fb), all_artists, ql, durations)
 
 
 @dataclass
@@ -188,6 +310,7 @@ class SplitLabels:
     ql_plays: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=np.int64))
     ql_skips: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=np.int64))
     artist_names: list[str] = field(default_factory=list)
+    durations: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=np.float64))
 
 
 def make_labels(cfg: Config, uni: Universe, cutoff: int, exclude_artists: set[str] | None = None,
@@ -311,9 +434,10 @@ def make_labels(cfg: Config, uni: Universe, cutoff: int, exclude_artists: set[st
         cnt[a] += 1
     amap = {a: n + 1 for n, a in enumerate(sorted(a for a, c in cnt.items() if c >= 3))}
     artist_ids = np.array([amap.get(a, 0) for a in arts])
+    durs = np.array([uni.durations.get(k, 210.0) for k in keys], dtype=np.float64)
     return SplitLabels(keys, actr, n_plays, hard, uni.source[keep], artist_ids, len(amap) + 1, sp, hn_pairs,
                        intensity=intensity, skip_penalty=skip_pen, n_days=n_days,
-                       ql_plays=ql_plays, ql_skips=ql_skips, artist_names=arts)
+                       ql_plays=ql_plays, ql_skips=ql_skips, artist_names=arts, durations=durs)
 
 
 def _actr_with_clock(clock_plays, played, cutoff, decay, cap_h) -> dict[str, float]:

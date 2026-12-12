@@ -20,6 +20,7 @@ methods:
 
 from __future__ import annotations
 
+import gc
 import hashlib
 import json
 import logging
@@ -32,7 +33,7 @@ import torch
 
 from eigenrhythm.config import Config
 from eigenrhythm.model.data import build_universe, load_store, make_labels
-from eigenrhythm.model.train import VARIANTS, Feats, ensemble_scores, train_ensemble
+from eigenrhythm.model.train import VARIANTS, Feats, ensemble_scores, make_pu_labels, train_ensemble
 
 log = logging.getLogger(__name__)
 
@@ -143,12 +144,136 @@ def _load_optional_dora_store(cfg: Config, base_store, override: str | Path | No
     return None, None
 
 
+def pr_auc(scores: np.ndarray, labels: np.ndarray) -> float:
+    labels = np.asarray(labels, dtype=bool)
+    scores = np.asarray(scores, dtype=float)
+    pos = int(labels.sum())
+    if pos == 0 or pos == len(labels):
+        return float("nan")
+    order = np.argsort(-scores, kind="mergesort")
+    y = labels[order].astype(np.float64)
+    tp = np.cumsum(y)
+    prec = tp / np.arange(1, len(y) + 1)
+    return float((prec * y).sum() / pos)
+
+
+def veto_metrics(scores: np.ndarray, is_play: np.ndarray, k: int = 20) -> dict:
+    """Evaluate skip-vs-play separation: higher `scores` = play, lower = skip."""
+    is_play = np.asarray(is_play, dtype=bool)
+    is_skip = ~is_play
+    n_skip = int(is_skip.sum())
+    n_play = int(is_play.sum())
+    if n_skip == 0 or n_play == 0:
+        return {"auc": float("nan"), "pr_auc": float("nan"), "skip_supp@20": float("nan"),
+                "n": int(len(scores)), "n_play": n_play, "n_skip": n_skip}
+    top_k = np.argsort(-scores)[: min(k, len(scores))]
+    skips_in_top = int(is_skip[top_k].sum())
+    supp = 1.0 - (skips_in_top / max(1, min(k, n_skip)))
+    return {
+        "auc": roc_auc(scores, is_play),
+        "auc_ci": bootstrap_ci(roc_auc, scores, is_play),
+        "pr_auc": pr_auc(-scores, is_skip),  # PR-AUC for detecting real skips
+        "skip_supp@20": float(supp),
+        "n": int(len(scores)),
+        "n_play": n_play,
+        "n_skip": n_skip,
+    }
+
+
+def _ft_variant(
+    store,
+    keys: list[str],
+    variant,
+    cf_map: dict[str, np.ndarray] | None = None,
+    acarec_map: dict[str, tuple[np.ndarray, bool]] | None = None,
+) -> tuple[Feats, dict]:
+    use_temp = bool(variant.use_temporal and store.has_v2)
+    use_stems = bool(variant.use_stems and store.has_v2)
+    cf_t = None
+    if variant.use_cf_projector and cf_map is not None:
+        cf_t = torch.from_numpy(np.stack([cf_map[k] for k in keys]).astype(np.float32))
+    ac_t = None
+    acm_t = None
+    if variant.use_acarec and acarec_map is not None and keys:
+        dim = int(next(iter(acarec_map.values()))[0].shape[0])
+        ac_arr = np.zeros((len(keys), dim), dtype=np.float32)
+        acm_arr = np.zeros(len(keys), dtype=bool)
+        for i, k in enumerate(keys):
+            v = acarec_map.get(k)
+            if v is not None:
+                ac_arr[i] = v[0]
+                acm_arr[i] = bool(v[1])
+        ac_t = torch.from_numpy(ac_arr)
+        acm_t = torch.from_numpy(acm_arr)
+    f = Feats(
+        store, keys, use_temporal=use_temp, use_stems=use_stems,
+        cf_emb=cf_t, artist_cf_emb=ac_t, artist_cf_mask=acm_t,
+    )
+    kw = {
+        "omar_stems": f.omar_stems,
+        "stem_active": f.stem_active,
+        "dynamics": f.dynamics,
+        "cf_emb": f.cf_emb,
+        "artist_cf_emb": f.artist_cf_emb,
+        "artist_cf_mask": f.artist_cf_mask,
+    }
+    return f, kw
+
+
+def _zscore(x: np.ndarray) -> np.ndarray:
+    x = np.asarray(x, dtype=np.float64)
+    return (x - x.mean()) / (x.std() + 1e-6) if len(x) > 1 else x
+
+
+def _sticky_score_from_out(out: dict[str, np.ndarray], variant) -> np.ndarray:
+    if variant.use_ple_heads and "h_sticky" in out and len(out["h_sticky"]) == len(out["mean"]):
+        return 0.25 * _zscore(out["h_sticky"]) + 0.75 * _zscore(out["mean"])
+    return out["mean"]
+
+
+def _veto_score_from_out(out: dict[str, np.ndarray], variant) -> np.ndarray:
+    if variant.use_ple_heads and "h_surv" in out and len(out["h_surv"]) == len(out["mean"]):
+        return 0.35 * _zscore(out["h_surv"]) + 0.65 * _zscore(out["mean"])
+    return out["mean"]
+
+
+def cf_proj_cosine_scores(
+    cf_map: dict[str, np.ndarray],
+    lab,
+    pool_keys: list[str],
+    *,
+    store=None,
+    dual_weight: float = 0.0,
+) -> np.ndarray:
+    """Zero-head cosine in pure audio+stem CF-projected space (or dual-space [frozen, cf] when dual_weight > 0)."""
+    played = np.isfinite(lab.actr)
+    keys = [k for k, p in zip(lab.train_keys, played) if p and k in cf_map]
+    w = np.exp(lab.actr[played])
+    V_tr = np.stack([cf_map[k] for k in keys]).astype(np.float32)
+    V_tr /= (np.linalg.norm(V_tr, axis=1, keepdims=True) + 1e-8)
+    V_p = np.stack([cf_map[k] for k in pool_keys]).astype(np.float32)
+    V_p /= (np.linalg.norm(V_p, axis=1, keepdims=True) + 1e-8)
+    if store is not None and dual_weight > 0.0:
+        allk = keys + list(pool_keys)
+        F_all = frozen_vectors(store, allk, ref_keys=lab.train_keys)
+        F_tr, F_p = F_all[: len(keys)], F_all[len(keys):]
+        V_tr = np.concatenate([F_tr, dual_weight * V_tr], axis=1)
+        V_tr /= (np.linalg.norm(V_tr, axis=1, keepdims=True) + 1e-8)
+        V_p = np.concatenate([F_p, dual_weight * V_p], axis=1)
+        V_p /= (np.linalg.norm(V_p, axis=1, keepdims=True) + 1e-8)
+    c = (V_tr * (w / (w.sum() + 1e-12))[:, None]).sum(0)
+    c /= (np.linalg.norm(c) + 1e-8)
+    return V_p @ c
+
+
 def run_eval(cfg: Config, out: str = "docs/EVAL.md", variants: list[str] | None = None,
              epochs: int | None = None, dora_emb_dir: str | Path | None = None,
              dora_chrono_dir: str | Path | None = None,
-             dora_artist_dir: str | Path | None = None) -> dict:
+             dora_artist_dir: str | Path | None = None,
+             eval_session: bool = True) -> dict:
     t0 = time.time()
-    from eigenrhythm.device import device_info
+    from eigenrhythm.device import device_info, resolve_device
+    dev = resolve_device(cfg.get("model.device", "auto"))
     log.info("eval compute device: %s", device_info(cfg.get("model.device", "auto")))
     torch.set_num_threads(max(1, torch.get_num_threads()))
     variants = variants or cfg.get("eval.variants", ["mil", "p1-full", "p2-clean", "p2-graded",
@@ -175,14 +300,15 @@ def run_eval(cfg: Config, out: str = "docs/EVAL.md", variants: list[str] | None 
     end = max(t for t, _ in uni.all_plays) + 1
     iso = lambda t: datetime.fromtimestamp(t, timezone.utc).date().isoformat()  # noqa: E731
     report: dict = {"cutoff": iso(cutoff), "end": iso(end), "store_items": len(store), "local_items": len(local),
-                    "preview_items": len(prev), "protocols": {}}
+                    "preview_items": len(prev), "has_v2": bool(store.has_v2), "protocols": {}}
 
     def counts(k, lo, hi):
         return sum(1 for t in uni.plays.get(k, []) if lo <= t < hi)
 
+    need_cf = any((VARIANTS[v].use_cf_projector or VARIANTS[v].use_acarec) for v in variants if v in VARIANTS)
+
     # ------------------------------------------------ chronological
     lab = make_labels(cfg, uni, cutoff, include_feedback=False)
-    feats = Feats(store, lab.train_keys)
     tr_counts = {k: counts(k, 0, cutoff) for k in local}
     te_counts = {k: counts(k, cutoff, end) for k in uni.keys}
     pools = {
@@ -192,13 +318,43 @@ def run_eval(cfg: Config, out: str = "docs/EVAL.md", variants: list[str] | None 
     pools["chrono/new"] = (pools["chrono/new"][0], np.array([np.log2(1 + te_counts[k]) for k in pools["chrono/new"][0]]))
     sticky = [k for k in prev if uni.plays.get(k) and uni.plays[k][0] >= cutoff]
     sticky_lab = np.array([te_counts[k] >= 2 for k in sticky])
+
+    # Dedicated leak-free veto/skip-vs-play benchmark (tracks with post-cutoff Quod Libet skips vs plays!)
+    veto_keys: list[str] = []
+    veto_is_play: list[bool] = []
+    liked_artists_with_skips: set[str] = set()
+    art_has_play: set[str] = set()
+    art_has_skip: set[str] = set()
+    for k in local:
+        q = uni.quodlibet.get(k)
+        if not q:
+            continue
+        last_ev = max(q["last_played"], q["last_started"])
+        # Strictly exclude any QL row that entered pre-cutoff training
+        if 0 < last_ev < cutoff:
+            continue
+        p_cnt = int(q["play_count"]) + int(te_counts.get(k, 0))
+        s_cnt = int(q["skip_count"])
+        tot = p_cnt + s_cnt
+        if s_cnt >= 1 and ((p_cnt == 0) or (s_cnt >= 2 and s_cnt / max(tot, 1) > 0.55)):
+            veto_keys.append(k)
+            veto_is_play.append(False)
+            art_has_skip.add(art_of[k])
+        elif p_cnt >= 2 and s_cnt == 0:
+            veto_keys.append(k)
+            veto_is_play.append(True)
+            art_has_play.add(art_of[k])
+    liked_artists_with_skips = art_has_play & art_has_skip
+    veto_in_art_idx = [i for i, k in enumerate(veto_keys) if art_of[k] in liked_artists_with_skips]
+    veto_is_play_arr = np.array(veto_is_play, dtype=bool)
+
     report["chrono_train"] = {"train_items": len(lab.train_keys), "played": int(np.isfinite(lab.actr).sum()),
                               "ql_played_before_cutoff": int((lab.ql_plays > 0).sum()),
                               "ql_skip_neg_before_cutoff": int((lab.skip_penalty > 0).sum()),
                               "hard_negatives": int(lab.hard_neg.sum()), "hn_pairs": len(lab.hn_pairs),
                               "session_pairs": len(lab.session_pairs)}
     act_map = dict(zip(lab.train_keys, lab.actr))
-    res = {p: {} for p in list(pools) + ["chrono/sticky"]}
+    res = {p: {} for p in list(pools) + ["chrono/sticky", "veto/skip-vs-play", "veto/within-liked-artists"]}
     # actr recency
     s = np.array([act_map.get(k, -np.inf) for k in local])
     s = np.where(np.isfinite(s), s, -1e9) + 1e-9 * np.random.default_rng(0).standard_normal(len(s))
@@ -207,18 +363,164 @@ def run_eval(cfg: Config, out: str = "docs/EVAL.md", variants: list[str] | None 
     for p, (keys, gains) in pools.items():
         res[p]["mean-cosine"] = metrics(mean_cosine_scores(store, lab, keys), gains)
     res["chrono/sticky"]["mean-cosine"] = _sticky(mean_cosine_scores(store, lab, sticky), sticky_lab)
+    if veto_keys:
+        mc_v = mean_cosine_scores(store, lab, veto_keys)
+        res["veto/skip-vs-play"]["mean-cosine"] = veto_metrics(mc_v, veto_is_play_arr)
+        if veto_in_art_idx:
+            res["veto/within-liked-artists"]["mean-cosine"] = veto_metrics(
+                mc_v[veto_in_art_idx], veto_is_play_arr[veto_in_art_idx]
+            )
+
+    # Optional leak-free Global CF-to-Audio+Stem Taste Projector + ACARec for chrono split
+    cf_chrono_map: dict[str, np.ndarray] | None = None
+    ac_chrono_map: dict[str, tuple[np.ndarray, bool]] | None = None
+    proj_c = None
+    if need_cf:
+        from eigenrhythm.model.taste_projector import (
+            build_acarec_artist_embeddings,
+            project_store,
+            train_taste_projector,
+        )
+        # Strictly exclude ONLY post-cutoff personal history previews (zero future leakage);
+        # all public catalog candidates (deep_cut/outside) + local tracks participate in global CF graph.
+        post_cutoff_hist = {k for k in prev if k not in set(lab.train_keys)}
+        allowed_c = {k for k in store.keys if k not in post_cutoff_hist}
+        proj_c, proj_c_info = train_taste_projector(
+            cfg.path("paths.db"), store, allowed_keys=allowed_c, device=dev, use_stems=store.has_v2
+        )
+        report["cf_projector_chrono"] = proj_c_info
+        if proj_c is not None:
+            all_eval_k = sorted(set(lab.train_keys) | set(local) | set(sticky) | set(veto_keys))
+            proj_vecs = project_store(proj_c, store, all_eval_k, device=dev)
+            cf_chrono_map = {k: proj_vecs[i] for i, k in enumerate(all_eval_k)}
+            ac_arr, ac_msk = build_acarec_artist_embeddings(
+                cfg.path("paths.db"), all_eval_k, cf_chrono_map, allowed_catalog_keys=allowed_c
+            )
+            ac_chrono_map = {k: (ac_arr[i], bool(ac_msk[i])) for i, k in enumerate(all_eval_k)}
+            for p, (keys, gains) in pools.items():
+                res[p]["cf-proj-cosine"] = metrics(
+                    cf_proj_cosine_scores(cf_chrono_map, lab, keys, store=store, dual_weight=0.55), gains
+                )
+            res["chrono/sticky"]["cf-proj-cosine"] = _sticky(
+                cf_proj_cosine_scores(cf_chrono_map, lab, sticky, store=store, dual_weight=0.55), sticky_lab
+            )
+            if veto_keys:
+                cf_v = cf_proj_cosine_scores(cf_chrono_map, lab, veto_keys, store=store, dual_weight=0.55)
+                res["veto/skip-vs-play"]["cf-proj-cosine"] = veto_metrics(cf_v, veto_is_play_arr)
+                if veto_in_art_idx:
+                    res["veto/within-liked-artists"]["cf-proj-cosine"] = veto_metrics(
+                        cf_v[veto_in_art_idx], veto_is_play_arr[veto_in_art_idx]
+                    )
+            log.info("chrono cf-proj-cosine: all ndcg %.3f auc %.3f | new ndcg %.3f auc %.3f | sticky auc %.3f",
+                     res["chrono/all"]["cf-proj-cosine"]["ndcg@20"], res["chrono/all"]["cf-proj-cosine"]["auc"],
+                     res["chrono/new"]["cf-proj-cosine"]["ndcg@20"], res["chrono/new"]["cf-proj-cosine"]["auc"],
+                     res["chrono/sticky"]["cf-proj-cosine"]["auc"])
+
+    # Homogeneous PU-safe filtering runs inside train_member (no cross-codec outside injection into local FLACs!)
+    lab_pu = lab
+    if cf_chrono_map is not None and proj_c is not None:
+        miss_pu = [k for k in lab_pu.train_keys if k not in cf_chrono_map]
+        if miss_pu:
+            mv = project_store(proj_c, store, miss_pu, device=dev)
+            for ii, mk in enumerate(miss_pu):
+                cf_chrono_map[mk] = mv[ii]
+            ac_m_arr, ac_m_msk = build_acarec_artist_embeddings(
+                cfg.path("paths.db"), miss_pu, cf_chrono_map, allowed_catalog_keys=allowed_c
+            )
+            for ii, mk in enumerate(miss_pu):
+                ac_chrono_map[mk] = (ac_m_arr[ii], bool(ac_m_msk[ii]))
+
+    best_chrono_ens = None
+    best_chrono_var = None
+    best_chrono_ndcg = -1.0
     for v in variants:
-        ens = train_ensemble(cfg, feats, lab, VARIANTS[v], epochs=epochs)
+        var = VARIANTS[v]
+        if (var.use_cf_projector or var.use_acarec) and cf_chrono_map is None:
+            continue
+        cur_lab = lab_pu if var.pu_debias else lab
+        feats_v, _ = _ft_variant(store, cur_lab.train_keys, var, cf_chrono_map, ac_chrono_map)
+        ens = train_ensemble(cfg, feats_v, cur_lab, var, epochs=epochs)
         for p, (keys, gains) in pools.items():
-            sc = ensemble_scores(ens, *_ft(store, keys))["mean"]
+            fp, pkw = _ft_variant(store, keys, var, cf_chrono_map, ac_chrono_map)
+            sc = ensemble_scores(ens, fp.omar, fp.mulan, device=dev, **pkw)["mean"]
             res[p][v] = metrics(sc, gains)
-        res["chrono/sticky"][v] = _sticky(ensemble_scores(ens, *_ft(store, sticky))["mean"], sticky_lab)
+        fst, skw = _ft_variant(store, sticky, var, cf_chrono_map, ac_chrono_map)
+        st_out = ensemble_scores(ens, fst.omar, fst.mulan, device=dev, **skw)
+        res["chrono/sticky"][v] = _sticky(_sticky_score_from_out(st_out, var), sticky_lab)
+        if veto_keys:
+            fv, vkw = _ft_variant(store, veto_keys, var, cf_chrono_map, ac_chrono_map)
+            v_out = ensemble_scores(ens, fv.omar, fv.mulan, device=dev, **vkw)
+            v_sc = _veto_score_from_out(v_out, var)
+            res["veto/skip-vs-play"][v] = veto_metrics(v_sc, veto_is_play_arr)
+            if veto_in_art_idx:
+                res["veto/within-liked-artists"][v] = veto_metrics(
+                    v_sc[veto_in_art_idx], veto_is_play_arr[veto_in_art_idx]
+                )
         log.info("chrono %s: all ndcg %.3f auc %.3f | new ndcg %.3f auc %.3f | sticky auc %.3f", v,
                  res["chrono/all"][v]["ndcg@20"], res["chrono/all"][v]["auc"], res["chrono/new"][v]["ndcg@20"],
                  res["chrono/new"][v]["auc"], res["chrono/sticky"][v]["auc"])
+        comb_sel = res["chrono/new"][v]["ndcg@20"] + 0.5 * res["chrono/all"][v]["ndcg@20"]
+        if comb_sel > best_chrono_ndcg:
+            best_chrono_ndcg = comb_sel
+            best_chrono_ens = ens
+            best_chrono_var = var
+        del feats_v, fp, fst
+        if veto_keys:
+            del fv
+        gc.collect()
+
+    # Chronological next-session / cross-artist session eval (Tier A: Tiny HSTU vs zero-param exp_centroid)
+    if eval_session and best_chrono_ens is not None and best_chrono_var is not None:
+        from eigenrhythm.model.session import (
+            build_chronological_sequences,
+            eval_next_session,
+            train_session_encoder,
+        )
+        all_uni_k = list(uni.keys)
+        k2i = {k: i for i, k in enumerate(all_uni_k)}
+        cf_map_sess = None
+        ac_map_sess = None
+        if (best_chrono_var.use_cf_projector or best_chrono_var.use_acarec) and cf_chrono_map is not None:
+            miss_k = [k for k in all_uni_k if k not in cf_chrono_map]
+            if miss_k and proj_c is not None:
+                mv = project_store(proj_c, store, miss_k, device=dev)
+                for ii, mk in enumerate(miss_k):
+                    cf_chrono_map[mk] = mv[ii]
+            cf_map_sess = cf_chrono_map
+            ac_map_sess = ac_chrono_map
+        fu, ukw = _ft_variant(store, all_uni_k, best_chrono_var, cf_map_sess, ac_map_sess)
+        sc_u = ensemble_scores(best_chrono_ens, fu.omar, fu.mulan, device=dev, **ukw)
+        del fu, ukw
+        gc.collect()
+        froz_u = frozen_vectors(store, all_uni_k, ref_keys=lab.train_keys)
+        item_vecs = np.concatenate([sc_u["emb"], 0.5 * froz_u[:, :256]], axis=1).astype(np.float32)
+        gap_s = int(cfg.get("listening.session_gap_minutes", 30)) * 60
+        tr_seq, te_seq = build_chronological_sequences(uni, k2i, cutoff=cutoff, session_gap_s=gap_s)
+        sess_m, sess_train_info = train_session_encoder(item_vecs, tr_seq, device=dev)
+        if sess_m is not None and te_seq:
+            local_mask = np.array([k.startswith("track:") for k in all_uni_k], dtype=bool)
+            sess_cross = eval_next_session(
+                sess_m, item_vecs, sc_u["mean"], te_seq,
+                pool_mask=local_mask, artist_of_idx=list(uni.artist),
+                cross_artist_only=True, blend_alpha=0.50, in_session_only=True,
+                exclude_self_repeat=True, k=20, device=dev,
+            )
+            sess_in = eval_next_session(
+                sess_m, item_vecs, sc_u["mean"], te_seq,
+                pool_mask=local_mask, artist_of_idx=list(uni.artist),
+                cross_artist_only=False, blend_alpha=0.50, in_session_only=True,
+                exclude_self_repeat=True, k=20, device=dev,
+            )
+            report["next_session"] = {
+                "base_variant": best_chrono_var.name,
+                "train": sess_train_info,
+                "cross_artist": sess_cross,
+                "in_session": sess_in,
+            }
+            log.info("session/next-cross-artist (%s): %s", best_chrono_var.name, json.dumps(sess_cross))
+
     dora_variants: list[str] = []
     if dora_chrono_store is not None:
-        # leak-free chrono head-to-head on identical pre-cutoff split & labels
         for p, (keys, gains) in pools.items():
             res[p]["dora-mean-cosine"] = metrics(mean_cosine_scores(dora_chrono_store, lab, keys), gains)
         res["chrono/sticky"]["dora-mean-cosine"] = _sticky(mean_cosine_scores(dora_chrono_store, lab, sticky), sticky_lab)
@@ -231,17 +533,12 @@ def run_eval(cfg: Config, out: str = "docs/EVAL.md", variants: list[str] | None 
                     res[p][label_v] = metrics(sc, gains)
                 res["chrono/sticky"][label_v] = _sticky(ensemble_scores(ens_d, *_ft(dora_chrono_store, sticky))["mean"], sticky_lab)
                 dora_variants.append(label_v)
-                log.info("chrono %s: all ndcg %.3f auc %.3f | new ndcg %.3f auc %.3f | sticky auc %.3f", label_v,
-                         res["chrono/all"][label_v]["ndcg@20"], res["chrono/all"][label_v]["auc"],
-                         res["chrono/new"][label_v]["ndcg@20"], res["chrono/new"][label_v]["auc"],
-                         res["chrono/sticky"][label_v]["auc"])
     report["protocols"].update(res)
 
     # ------------------------------------------------ unseen artists
     played_artists = sorted({art_of[k] for k in local})
     held = {a for a in played_artists if _hash_holdout(a)}
     lab_a = make_labels(cfg, uni, end, exclude_artists=held, include_feedback=False)
-    feats_a = Feats(store, lab_a.train_keys)
     pool = [k for k in local if art_of[k] in held]
     gains = np.array([np.log2(1 + len(uni.plays.get(k, []))) for k in pool])
     st = [k for k in prev if art_of[k] in held and uni.plays.get(k)]
@@ -249,12 +546,68 @@ def run_eval(cfg: Config, out: str = "docs/EVAL.md", variants: list[str] | None 
     ra = {"artist/local": {}, "artist/sticky": {}}
     ra["artist/local"]["mean-cosine"] = metrics(mean_cosine_scores(store, lab_a, pool), gains)
     ra["artist/sticky"]["mean-cosine"] = _sticky(mean_cosine_scores(store, lab_a, st), st_lab)
+
+    # CRITICAL LEAK-FREE ISOLATION: exclude ALL held-out artists from CF projector AND mask ACARec to 0!
+    cf_artist_map: dict[str, np.ndarray] | None = None
+    ac_artist_map: dict[str, tuple[np.ndarray, bool]] | None = None
+    if need_cf:
+        from eigenrhythm.model.taste_projector import (
+            build_acarec_artist_embeddings,
+            project_store,
+            train_taste_projector,
+        )
+        proj_a, proj_a_info = train_taste_projector(
+            cfg.path("paths.db"), store, exclude_artists=held, device=dev, use_stems=store.has_v2
+        )
+        report["cf_projector_artist"] = {**proj_a_info, "n_held_artists_excluded": len(held)}
+        if proj_a is not None:
+            all_a_k = sorted(set(lab_a.train_keys) | set(pool) | set(st))
+            # Held-out artists are scored PURELY from audio + stems (zero CF edges, ACARec masked to 0!)
+            proj_vecs_a = project_store(proj_a, store, all_a_k, device=dev)
+            cf_artist_map = {k: proj_vecs_a[i] for i, k in enumerate(all_a_k)}
+            ac_a_arr, ac_a_msk = build_acarec_artist_embeddings(
+                cfg.path("paths.db"), all_a_k, cf_artist_map, exclude_artists=held
+            )
+            ac_artist_map = {k: (ac_a_arr[i], bool(ac_a_msk[i])) for i, k in enumerate(all_a_k)}
+            ra["artist/local"]["cf-proj-cosine"] = metrics(
+                cf_proj_cosine_scores(cf_artist_map, lab_a, pool, store=store, dual_weight=0.55), gains
+            )
+            ra["artist/sticky"]["cf-proj-cosine"] = _sticky(
+                cf_proj_cosine_scores(cf_artist_map, lab_a, st, store=store, dual_weight=0.55), st_lab
+            )
+            log.info("artist cf-proj-cosine (audio-only cold-start): ndcg %.3f auc %.3f sticky %.3f",
+                     ra["artist/local"]["cf-proj-cosine"]["ndcg@20"], ra["artist/local"]["cf-proj-cosine"]["auc"],
+                     ra["artist/sticky"]["cf-proj-cosine"]["auc"])
+
+    lab_a_pu = lab_a
+    if cf_artist_map is not None and proj_a is not None:
+        miss_a = [k for k in lab_a_pu.train_keys if k not in cf_artist_map]
+        if miss_a:
+            mv = project_store(proj_a, store, miss_a, device=dev)
+            for ii, mk in enumerate(miss_a):
+                cf_artist_map[mk] = mv[ii]
+            ac_m_arr, ac_m_msk = build_acarec_artist_embeddings(
+                cfg.path("paths.db"), miss_a, cf_artist_map, exclude_artists=held
+            )
+            for ii, mk in enumerate(miss_a):
+                ac_artist_map[mk] = (ac_m_arr[ii], bool(ac_m_msk[ii]))
+
     for v in variants:
-        ens = train_ensemble(cfg, feats_a, lab_a, VARIANTS[v], epochs=epochs)
-        ra["artist/local"][v] = metrics(ensemble_scores(ens, *_ft(store, pool))["mean"], gains)
-        ra["artist/sticky"][v] = _sticky(ensemble_scores(ens, *_ft(store, st))["mean"], st_lab)
+        var = VARIANTS[v]
+        if (var.use_cf_projector or var.use_acarec) and cf_artist_map is None:
+            continue
+        cur_lab_a = lab_a_pu if var.pu_debias else lab_a
+        feats_a, _ = _ft_variant(store, cur_lab_a.train_keys, var, cf_artist_map, ac_artist_map)
+        ens = train_ensemble(cfg, feats_a, cur_lab_a, var, epochs=epochs)
+        fp, pkw = _ft_variant(store, pool, var, cf_artist_map, ac_artist_map)
+        fst, skw = _ft_variant(store, st, var, cf_artist_map, ac_artist_map)
+        ra["artist/local"][v] = metrics(ensemble_scores(ens, fp.omar, fp.mulan, device=dev, **pkw)["mean"], gains)
+        st_out_a = ensemble_scores(ens, fst.omar, fst.mulan, device=dev, **skw)
+        ra["artist/sticky"][v] = _sticky(_sticky_score_from_out(st_out_a, var), st_lab)
         log.info("artist %s: ndcg %.3f auc %.3f sticky %.3f", v, ra["artist/local"][v]["ndcg@20"],
                  ra["artist/local"][v]["auc"], ra["artist/sticky"][v]["auc"])
+        del feats_a, fp, fst
+        gc.collect()
     if dora_artist_store is not None:
         ra["artist/local"]["dora-mean-cosine"] = metrics(mean_cosine_scores(dora_artist_store, lab_a, pool), gains)
         ra["artist/sticky"]["dora-mean-cosine"] = _sticky(mean_cosine_scores(dora_artist_store, lab_a, st), st_lab)
@@ -266,8 +619,6 @@ def run_eval(cfg: Config, out: str = "docs/EVAL.md", variants: list[str] | None 
                 ra["artist/sticky"][label_v] = _sticky(ensemble_scores(ens_d, *_ft(dora_artist_store, st))["mean"], st_lab)
                 if label_v not in dora_variants:
                     dora_variants.append(label_v)
-                log.info("artist %s: ndcg %.3f auc %.3f sticky %.3f", label_v, ra["artist/local"][label_v]["ndcg@20"],
-                         ra["artist/local"][label_v]["auc"], ra["artist/sticky"][label_v]["auc"])
     report["protocols"].update(ra)
     report["artist_holdout"] = {"held_artists": len(held), "artists_total": len(played_artists),
                                 "held_local_tracks": len(pool), "held_previews": len(st),
@@ -276,12 +627,14 @@ def run_eval(cfg: Config, out: str = "docs/EVAL.md", variants: list[str] | None 
                                 "ql_skip_neg_train": int((lab_a.skip_penalty > 0).sum())}
     report["seconds"] = round(time.time() - t0)
     has_dora = (dora_chrono_store is not None) or (dora_artist_store is not None)
-    report["variants"] = list(variants) + (["dora-mean-cosine"] + dora_variants if has_dora else [])
+    cf_prefix = ["cf-proj-cosine"] if (cf_chrono_map is not None or cf_artist_map is not None) else []
+    report["variants"] = cf_prefix + list(variants) + (["dora-mean-cosine"] + dora_variants if has_dora else [])
     report["dora_chrono_dir"] = dora_chrono_p
     report["dora_artist_dir"] = dora_artist_p
     Path(cfg.resolve("data/eval_results.json")).write_text(json.dumps(report, indent=2, default=float))
     write_markdown(cfg, report, out)
     return {"cutoff": report["cutoff"], "seconds": report["seconds"],
+            "next_session": report.get("next_session"),
             "summary": {p: {m: {k: round(v[k], 4) for k in ("ndcg@20", "recall@50", "auc") if k in v and v[k] is not None}
                             for m, v in r.items()} for p, r in report["protocols"].items()}}
 
@@ -313,10 +666,17 @@ def write_markdown(cfg: Config, rep: dict, out: str) -> None:
              "p2": "(7) phase 2 full: + multi-aspect section floor pooling",
              "p3-preview-aug": "(8) phase 3 step A: frozen + 30s-preview domain-gap aug",
              "p3": "(9) phase 3 full (frozen): + preview aug + gated residual anchor",
+             "cf-proj-cosine": "(P5-S3a) global CF SigLIP+SVD projector (zero-head cosine, audio-only)",
+             "p5-pu-ple": "(P5-5.1) Tier S1+S2: PU 3-tier negs + skip-contrastive + REACTA/PLE-lite 3 heads",
+             "p5-cf-acarec": "(P5-5.2) + Tier S3: Global CF SigLIP+SVD + ACARec artist-catalog (50% drop)",
+             "p5-stem-temporal": "(P5-5.3s) Tier S4: Energy-gated Signed MaxSim over 4-stem + K=6 temporal (no CF)",
+             "p5-maxsim-cf": "(P5-5.3c) + Tier S3(CF only, no ACARec): Signed MaxSim + 4-stem + K=6 temporal + audio-only CF",
+             "p5-perceiver-v2": "(P5-5.3a) + Tier S4: Factorized 4-stem + K=6 temporal Perceiver MIL + veto + CF + ACARec",
+             "p5-maxsim-v2": "(P5-5.3b) + Tier S4: Parameter-lean Energy-gated Signed MaxSim + veto + CF + ACARec",
              "dora-mean-cosine": "(10) DoRA OMAR-RQ mean-cosine (leak-free zero-head)",
              "dora-p2": "(11) DoRA OMAR-RQ + phase 2 head",
              "dora-p3": "(12) DoRA OMAR-RQ + phase 3 head (preview aug + gated anchor)",
-             "full": "phase 3 full",
+             "full": "phase 5 production winner (Signed MaxSim + 4-stem + K=6 temporal)",
              "full-no-hardneg": "full minus in-album hard negatives",
              "full-no-infonce": "full minus session InfoNCE",
              "full-no-grl": "full minus artist GRL",
@@ -364,6 +724,48 @@ def write_markdown(cfg: Config, rep: dict, out: str) -> None:
                 v = r[m]
                 L.append(f"| {names.get(m, m)} | {_fmt(v['auc'])} [{_fmt(v['auc_ci'][0], 2)}, {_fmt(v['auc_ci'][1], 2)}] |")
         L.append("")
+    for vp, vtitle in [("veto/skip-vs-play", "explicit skip veto: real skips vs completed plays (all artists)"),
+                       ("veto/within-liked-artists", "explicit skip veto: real skips vs completed plays (within liked artists)")]:
+        vr = P.get(vp)
+        if vr:
+            any_v = next(iter(vr.values()))
+            L += [f"## {vtitle}", "",
+                  f"pool {any_v['n']} tracks ({any_v['n_play']} completed plays, {any_v['n_skip']} verified skips; 100% excluded from chrono training).", "",
+                  "| method | Play-vs-Skip ROC-AUC | Skip PR-AUC | Skip-Suppression@20 |", "|---|---|---|---|"]
+            for m in methods:
+                if m in vr:
+                    v = vr[m]
+                    ci = v.get("auc_ci", (float("nan"), float("nan")))
+                    L.append(f"| {names.get(m, m)} | {_fmt(v['auc'])} [{_fmt(ci[0], 2)}, {_fmt(ci[1], 2)}] "
+                             f"| {_fmt(v['pr_auc'])} | {_fmt(v['skip_supp@20'])} |")
+            L.append("")
+    ns = rep.get("next_session")
+    if ns:
+        for skey, stitle in (("cross_artist", "session/next-cross-artist (Tier A: tiny HSTU vs zero-param exp-decay centroid, strictly different artist)"),
+                             ("in_session", "chronological in-session next-track (all non-repeat transitions)")):
+            ins = ns.get(skey, {})
+            if ins.get("n_eval", 0) <= 0:
+                continue
+            k = ins.get("k", 20)
+            L += [
+                f"## {stitle}",
+                "",
+                f"base static ranker: `{ns.get('base_variant')}`. strictly `< {rep['cutoff']}` train "
+                f"({ns.get('train', {}).get('n_train', 0)} transitions), `>= {rep['cutoff']}` test "
+                f"({ins['n_eval']} transitions over {ins['pool_size']} local tracks).",
+                "",
+                f"| method | Hit@{k} | NDCG@{k} | MRR |",
+                "|---|---|---|---|",
+            ]
+            for key_m, label_m in (("static", "static global ranker"),
+                                   ("exp_centroid", "zero-param exp-decay session centroid + skip-subtraction"),
+                                   ("exp_blended", "static + exp-decay centroid blended"),
+                                   ("session", "tiny HSTU causal session transformer only (d=128)"),
+                                   ("blended", f"static + tiny HSTU blended (alpha={ins.get('blend_alpha', 0.50)})")):
+                if key_m in ins:
+                    row = ins[key_m]
+                    L.append(f"| {label_m} | {_fmt(row.get(f'hit@{k}'))} | {_fmt(row.get(f'ndcg@{k}'))} | {_fmt(row.get('mrr'))} |")
+            L.append("")
     L += ["## protocol notes", "",
           "- labels come only from real listening (youtube music watch history, last.fm when configured). "
           "takeout playlists are never read. owning a file is not a positive.",

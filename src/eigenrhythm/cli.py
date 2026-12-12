@@ -177,6 +177,10 @@ def cmd_find(cfg, args):
         genre=args.genre,
         label=args.label,
         vibe=args.vibe,
+        drums_like=args.drums_like,
+        melody_like=args.melody_like,
+        vocals_like=args.vocals_like,
+        no_vocals=args.no_vocals,
         limit=args.limit,
         include_heard=args.include_heard,
     ))
@@ -184,7 +188,9 @@ def cmd_find(cfg, args):
 
 def cmd_feed(cfg, args):
     from eigenrhythm.model.recommend import write_demo_recommendations
-    _print(write_demo_recommendations(cfg, args.out, n=args.limit))
+    _print(write_demo_recommendations(
+        cfg, args.out, n=args.limit, use_session=args.session, session_weight=args.session_weight
+    ))
 
 
 def cmd_fetch(cfg, args):
@@ -319,11 +325,15 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--dora-artist-dir", help="optional leak-free unseen-artist DoRA store directory")
     p.set_defaults(fn=cmd_eval)
 
-    p = sub.add_parser("find", help="targeted discovery by --artist, --genre, --label, or --vibe")
+    p = sub.add_parser("find", help="targeted discovery by --artist, --genre, --label, --vibe, or stem arithmetic")
     p.add_argument("--artist")
     p.add_argument("--genre")
     p.add_argument("--label")
     p.add_argument("--vibe")
+    p.add_argument("--drums-like", help="zero-shot stem arithmetic: match drums stem of a reference track/artist")
+    p.add_argument("--melody-like", help="zero-shot stem arithmetic: match melody/other stem of a reference track/artist")
+    p.add_argument("--vocals-like", help="zero-shot stem arithmetic: match vocals stem of a reference track/artist")
+    p.add_argument("--no-vocals", action="store_true", help="filter to instrumental / vocal-free tracks")
     p.add_argument("--limit", type=int, default=20)
     p.add_argument("--include-heard", action="store_true")
     p.set_defaults(fn=cmd_find)
@@ -332,6 +342,8 @@ def main(argv: list[str] | None = None) -> int:
         p = sub.add_parser(alias, help="generate ranked daily/deep-cuts/outside-scene feeds")
         p.add_argument("--out", default="data/demo_recommendations.json")
         p.add_argument("--limit", type=int, default=20)
+        p.add_argument("--session", action="store_true", help="blend recent-session mood context into ranking")
+        p.add_argument("--session-weight", type=float, default=0.35, help="weight of live session mood bonus")
         p.set_defaults(fn=cmd_feed)
 
     p = sub.add_parser("fetch", help="download top picks via slskd with automatic FFT transcode verification")

@@ -5,6 +5,10 @@ Supports filtering and ranking by any combination of:
 - `--genre`: genre/tag/query match (+ MuQ-MuLan text-audio similarity when embeddings exist)
 - `--label`: indie label / provenance match (`mb-label:`, `discogs-label:`, `quodlibet_tracks.label`)
 - `--vibe`: free-text MuQ-MuLan text-audio similarity combined with the learned taste score
+- `--drums-like`: zero-shot stem arithmetic matching the `drums` stem of a reference track/artist
+- `--melody-like`: zero-shot stem arithmetic matching the `other` (melody/harmony) stem of a reference track/artist
+- `--vocals-like`: zero-shot stem arithmetic matching the `vocals` stem of a reference track/artist
+- `--no-vocals`: exclude tracks with active vocals (using `stem_active` + `vocal_presence_ratio`)
 - `--limit`: number of items to return
 - `--include-heard`: include tracks already in the user's library / listening history
 """
@@ -36,6 +40,51 @@ def _match_text(needle: str, haystack: str | None, threshold: float = 75.0) -> b
     return fuzz.partial_ratio(n, h) >= threshold
 
 
+def _resolve_reference_key(con, query: str, store) -> tuple[str, str] | None:
+    """Resolve a human query ('Artist - Title', 'Title', or 'Artist') to an embedded store key."""
+    q = (query or "").strip()
+    if not q:
+        return None
+    q_low = q.casefold()
+    best_k, best_label, best_sc = None, "", 0.0
+    for tbl, prefix in (("tracks", "track"), ("candidates", "candidate")):
+        for r in con.execute(f"SELECT id, artist, title FROM {tbl}"):
+            k = f"{prefix}:{r['id']}"
+            if not store.has(k) or (store.has_v2 and k not in store.v2_index):
+                continue
+            art = r["artist"] or ""
+            tit = r["title"] or ""
+            full = f"{art} - {tit}".strip()
+            sc = max(
+                fuzz.ratio(q_low, full.casefold()),
+                fuzz.ratio(q_low, tit.casefold()),
+                fuzz.ratio(q_low, art.casefold()) * 0.92,
+                fuzz.token_set_ratio(q_low, full.casefold()) * 0.96,
+            )
+            if sc > best_sc:
+                best_sc = sc
+                best_k = k
+                best_label = full
+    if best_k is not None and best_sc >= 55.0:
+        return best_k, best_label
+    return None
+
+
+def _stem_unit_vectors(store, keys: list[str], stem_idx: int) -> tuple[np.ndarray, np.ndarray]:
+    """Return (unit_vecs (N, C), present_mask (N,)) for one stem index (0=drums, 1=bass, 2=other, 3=vocals)."""
+    v2 = store.get_v2_arrays(keys)
+    st = v2["omar_stems"][:, :, stem_idx].astype(np.float32)    # (N, S, G, C)
+    act = v2["stem_active"][:, :, stem_idx].astype(np.float32)  # (N, S)
+    # Pool across depth groups, then active-weighted mean across sections
+    st_g = st.mean(axis=2)                                       # (N, S, C)
+    w = act[:, :, None]                                          # (N, S, 1)
+    denom = np.maximum(w.sum(axis=1), 1e-6)
+    pooled = (st_g * w).sum(axis=1) / denom                      # (N, C)
+    present = act.sum(axis=1) > 0
+    norms = np.linalg.norm(pooled, axis=1, keepdims=True) + 1e-8
+    return pooled / norms, present
+
+
 def find_tracks(
     cfg: Config,
     *,
@@ -43,13 +92,17 @@ def find_tracks(
     genre: str | None = None,
     label: str | None = None,
     vibe: str | None = None,
+    drums_like: str | None = None,
+    melody_like: str | None = None,
+    vocals_like: str | None = None,
+    no_vocals: bool = False,
     limit: int = 20,
     include_heard: bool = False,
     taste_weight: float = 0.35,
     store=None,
     text_encoder: Callable[[list[str]], np.ndarray] | None = None,
 ) -> dict:
-    """Search and rank tracks/candidates by artist, genre, label, and/or MuQ-MuLan vibe."""
+    """Search and rank tracks/candidates by artist, genre, label, MuQ-MuLan vibe, and zero-shot stem arithmetic."""
     con = connect(cfg.path("paths.db"))
     heard = None if include_heard else HeardIndex(con)
 
@@ -92,7 +145,7 @@ def find_tracks(
             "best_section": SECTIONS[r["best_section"]] if r["best_section"] is not None else None,
         })
 
-    # 2. local tracks (included when include_heard=True OR when explicitly searching artist/genre/label/vibe and no candidates match)
+    # 2. local tracks (included when include_heard=True)
     if include_heard:
         t_rows = con.execute(
             "SELECT t.id, t.artist, t.title, t.album, t.duration, "
@@ -119,7 +172,6 @@ def find_tracks(
                 "uncertainty": float(r["std"]) if r["std"] is not None else 0.0,
                 "best_section": SECTIONS[r["best_section"]] if r["best_section"] is not None else None,
             })
-    con.close()
 
     # apply metadata filters
     filtered = pool
@@ -137,24 +189,78 @@ def find_tracks(
             or _match_text(label, it["query"], threshold=80.0)
         ]
 
-    # vibe / genre text-audio similarity via MuQ-MuLan (offline)
+    # load store once if needed for vibe/genre or stem arithmetic
+    need_stem = bool(drums_like or melody_like or vocals_like or no_vocals)
     text_query = " ".join(p for p in (vibe, genre) if p).strip()
+    if (text_query or need_stem) and store is None:
+        from eigenrhythm.model.data import load_store
+        store = load_store(cfg.path("paths.embeddings_dir"))
+
+    # zero-shot stem arithmetic (--drums-like / --melody-like / --vocals-like / --no-vocals)
+    stem_sim_by_key: dict[str, float] = {}
+    stem_refs_resolved: dict[str, str] = {}
+    if need_stem and store is not None and store.has_v2:
+        # Filter to items that have v2 stem arrays
+        v2_items = [it for it in filtered if it["key"] in store.v2_index]
+        if no_vocals and v2_items:
+            v2_arr = store.get_v2_arrays([it["key"] for it in v2_items])
+            voc_act = v2_arr["stem_active"][:, :, 3].mean(axis=1)  # fraction of sections with active vocals
+            voc_rat = v2_arr["dynamics"][:, :, 7].astype(np.float32).mean(axis=1)  # vocal_presence_ratio
+            v2_items = [
+                it for it, va, vr in zip(v2_items, voc_act, voc_rat)
+                if (va < 0.34) or (vr < 0.10)
+            ]
+            filtered = v2_items
+
+        stem_specs = [
+            ("drums", 0, drums_like),
+            ("melody", 2, melody_like),
+            ("vocals", 3, vocals_like),
+        ]
+        active_specs = [(nm, idx, q) for nm, idx, q in stem_specs if q]
+        if active_specs and filtered:
+            cand_keys = [it["key"] for it in filtered if it["key"] in store.v2_index]
+            if cand_keys:
+                acc_sim = np.zeros(len(cand_keys), dtype=np.float32)
+                acc_cnt = np.zeros(len(cand_keys), dtype=np.float32)
+                ref_keys_excl: set[str] = set()
+                for nm, s_idx, q in active_specs:
+                    ref = _resolve_reference_key(con, q, store)
+                    if ref is None:
+                        continue
+                    rk, rlabel = ref
+                    stem_refs_resolved[nm] = rlabel
+                    ref_keys_excl.add(rk)
+                    r_vec, r_pres = _stem_unit_vectors(store, [rk], s_idx)
+                    if not r_pres[0]:
+                        continue
+                    c_vecs, c_pres = _stem_unit_vectors(store, cand_keys, s_idx)
+                    sims = (c_vecs @ r_vec[0]).astype(np.float32)
+                    # Penalize candidates missing the queried stem (e.g., instrumental when --vocals-like given)
+                    sims = np.where(c_pres, sims, sims - 0.5)
+                    acc_sim += sims
+                    acc_cnt += 1.0
+                if (acc_cnt > 0).any():
+                    avg_sim = acc_sim / np.maximum(acc_cnt, 1.0)
+                    for k, sv in zip(cand_keys, avg_sim):
+                        if k not in ref_keys_excl:
+                            stem_sim_by_key[k] = float(sv)
+                    filtered = [it for it in filtered if it["key"] in stem_sim_by_key]
+
+    con.close()
+
+    # vibe / genre text-audio similarity via MuQ-MuLan (offline)
     sim_by_key: dict[str, float] = {}
-    if text_query:
-        if store is None:
-            from eigenrhythm.model.data import load_store
-            store = load_store(cfg.path("paths.embeddings_dir"))
-        if len(store):
-            qvec = _embed_query_text(cfg, text_query, text_encoder=text_encoder)
-            if qvec is not None:
-                mulan = store.mulan.astype(np.float32).mean(1)
-                mulan = mulan / (np.linalg.norm(mulan, axis=1, keepdims=True) + 1e-8)
-                sims = mulan @ qvec
-                for idx, k in enumerate(store.keys):
-                    sim_by_key[k] = float(sims[idx])
+    if text_query and store is not None and len(store):
+        qvec = _embed_query_text(cfg, text_query, text_encoder=text_encoder)
+        if qvec is not None:
+            mulan = store.mulan.astype(np.float32).mean(1)
+            mulan = mulan / (np.linalg.norm(mulan, axis=1, keepdims=True) + 1e-8)
+            sims = mulan @ qvec
+            for idx, k in enumerate(store.keys):
+                sim_by_key[k] = float(sims[idx])
 
     if genre and not vibe:
-        # keep items matching genre tag/query OR top text-audio matches if embeddings exist
         meta_hits = [
             it for it in filtered
             if _match_text(genre, it["genre"], threshold=75.0)
@@ -163,13 +269,25 @@ def find_tracks(
         if meta_hits:
             filtered = meta_hits
 
-    # rank: combine text similarity (when vibe/genre query used) + normalized taste score
+    # rank: combine stem similarity + text similarity + normalized taste score
     if filtered:
         raw_scores = np.array([it["score"] for it in filtered], dtype=np.float32)
         s_scale = float(np.abs(raw_scores).max()) + 1e-6
         for it in filtered:
             norm_taste = it["score"] / s_scale
-            if text_query and it["key"] in sim_by_key:
+            has_txt = bool(text_query and it["key"] in sim_by_key)
+            has_st = it["key"] in stem_sim_by_key
+            if has_st and has_txt:
+                st_s = stem_sim_by_key[it["key"]]
+                tx_s = sim_by_key[it["key"]]
+                it["stem_similarity"] = round(st_s, 4)
+                it["similarity"] = round(tx_s, 4)
+                it["rank_score"] = float(0.60 * st_s + 0.40 * tx_s + taste_weight * norm_taste)
+            elif has_st:
+                st_s = stem_sim_by_key[it["key"]]
+                it["stem_similarity"] = round(st_s, 4)
+                it["rank_score"] = float(st_s + taste_weight * norm_taste)
+            elif has_txt:
                 sim = sim_by_key[it["key"]]
                 it["similarity"] = round(sim, 4)
                 it["rank_score"] = float(sim + taste_weight * norm_taste)
@@ -197,6 +315,11 @@ def find_tracks(
             "genre": genre,
             "label": label,
             "vibe": vibe,
+            "drums_like": drums_like,
+            "melody_like": melody_like,
+            "vocals_like": vocals_like,
+            "no_vocals": no_vocals,
+            "stem_refs_resolved": stem_refs_resolved,
             "include_heard": include_heard,
         },
         "total_matched": len(filtered),

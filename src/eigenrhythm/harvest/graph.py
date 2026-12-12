@@ -141,7 +141,7 @@ class MusicBrainzClient:
         return best if best and best_sc >= 85 else None
 
     def label_releases(self, label_mbid: str, limit: int = 35, offset: int = 0) -> tuple[int, list[dict]]:
-        data = self.get("release", label=label_mbid, inc="artist-credits", limit=limit, offset=offset)
+        data = self.get("release", label=label_mbid, inc="artist-credits+release-groups", limit=limit, offset=offset)
         return int(data.get("release-count") or 0), data.get("releases", [])
 
     def label_artist_count(self, label_mbid: str) -> int | None:
@@ -154,7 +154,7 @@ class MusicBrainzClient:
     def release_details(self, release_mbid: str) -> dict:
         if not _UUID_RE.match(release_mbid or ""):
             return {}
-        return self.get(f"release/{release_mbid}", inc="labels+recordings+artist-credits")
+        return self.get(f"release/{release_mbid}", inc="labels+recordings+artist-credits+release-groups")
 
     def artist_info(self, artist_mbid: str) -> dict:
         if not _UUID_RE.match(artist_mbid or ""):
@@ -427,12 +427,222 @@ def resolve_artist_tracks(http: Http, cfg: Config, heard: HeardIndex, artist_nam
     return picked
 
 
+# ---------------------------------------------------------------- Graph edge persistence
+
+
+def save_graph_edges(con, edges: list[tuple[str, str, str, float, str]]) -> int:
+    """Persist catalog-level graph edges (src_artist, edge_type, target, weight, source) into graph_edges."""
+    if not edges:
+        return 0
+    cleaned: dict[tuple[str, str, str], tuple[float, str]] = {}
+    for src, etype, tgt, w, prov in edges:
+        s = norm_artist(src)
+        t = (tgt or "").strip().casefold()
+        if not s or not t or len(s) < 2 or len(t) < 2:
+            continue
+        if etype == "neighbor":
+            t = norm_artist(tgt)
+            if not t or s == t:
+                continue
+        key = (s, etype, t)
+        prev = cleaned.get(key)
+        if prev is None or float(w) > prev[0]:
+            cleaned[key] = (float(w), prov)
+    if not cleaned:
+        return 0
+    con.executemany(
+        "INSERT INTO graph_edges (src_artist, edge_type, target, weight, source) VALUES (?,?,?,?,?) "
+        "ON CONFLICT(src_artist, edge_type, target) DO UPDATE SET "
+        "weight = MAX(graph_edges.weight, excluded.weight), "
+        "source = CASE WHEN excluded.weight > graph_edges.weight THEN excluded.source ELSE graph_edges.source END",
+        [(s, et, t, w, p) for (s, et, t), (w, p) in cleaned.items()],
+    )
+    con.commit()
+    return len(cleaned)
+
+
+def populate_local_graph_edges(con) -> dict:
+    """Extract purely catalog-level graph edges already present in library.db (zero listening counts used)."""
+    edges: list[tuple[str, str, str, float, str]] = []
+
+    # 1. Indie labels & release-group MBIDs from quodlibet_tracks
+    for r in con.execute(
+        "SELECT t.artist, t.album_artist, q.label, q.mb_album_id "
+        "FROM tracks t JOIN quodlibet_tracks q ON q.track_id=t.id"
+    ):
+        arts = set(split_artists(r["artist"])) | ({norm_artist(r["artist"])} if r["artist"] else set())
+        arts.discard("")
+        arts.discard("various artists")
+        if r["label"]:
+            for part in str(r["label"]).splitlines():
+                p = part.strip()
+                if not _is_generic_label(p):
+                    lk = p.casefold()
+                    for a in arts:
+                        edges.append((a, "label", lk, 1.0, "quodlibet"))
+        if r["mb_album_id"]:
+            mbid = str(r["mb_album_id"]).strip().splitlines()[0].strip().lower()
+            if _UUID_RE.match(mbid):
+                for a in arts:
+                    edges.append((a, "release_group", mbid, 1.0, "quodlibet"))
+
+    # 2. Multi-artist compilation folders/albums & co-credited artist collaborations in tracks
+    folder_artists: dict[str, set[str]] = defaultdict(set)
+    album_artists: dict[str, set[str]] = defaultdict(set)
+    for r in con.execute("SELECT folder, album, artist FROM tracks WHERE artist IS NOT NULL AND artist != ''"):
+        arts = [a for a in split_artists(r["artist"]) if a and a != "various artists"]
+        if not arts:
+            na = norm_artist(r["artist"])
+            if na and na != "various artists":
+                arts = [na]
+        for a in arts:
+            if r["folder"]:
+                folder_artists[r["folder"].casefold()].add(a)
+            if r["album"] and len(r["album"].strip()) >= 3:
+                album_artists[r["album"].strip().casefold()].add(a)
+        if len(arts) >= 2:
+            for i in range(len(arts)):
+                for j in range(i + 1, len(arts)):
+                    edges.append((arts[i], "neighbor", arts[j], 1.2, "collab"))
+                    edges.append((arts[j], "neighbor", arts[i], 1.2, "collab"))
+
+    for fkey, aset in folder_artists.items():
+        if 3 <= len(aset) <= 150:
+            ck = f"folder:{fkey}"
+            for a in aset:
+                edges.append((a, "compilation", ck, 1.0, "local_comp"))
+    for akey, aset in album_artists.items():
+        if 3 <= len(aset) <= 150:
+            ck = f"album:{akey}"
+            for a in aset:
+                edges.append((a, "compilation", ck, 1.0, "local_comp"))
+
+    # 3. MusicBrainz album MBIDs from lastfm_scrobbles (catalog artist <-> release co-appearance)
+    mb_album_arts: dict[str, set[str]] = defaultdict(set)
+    for r in con.execute(
+        "SELECT artist, album_mbid FROM lastfm_scrobbles WHERE album_mbid IS NOT NULL AND album_mbid != ''"
+    ):
+        mbid = str(r["album_mbid"]).strip().lower()
+        if not _UUID_RE.match(mbid):
+            continue
+        for a in split_artists(r["artist"]) or [norm_artist(r["artist"])]:
+            if a and a != "various artists":
+                mb_album_arts[mbid].add(a)
+    for mbid, aset in mb_album_arts.items():
+        if 2 <= len(aset) <= 150:
+            for a in aset:
+                edges.append((a, "release_group", mbid, 1.0, "lastfm_mbid"))
+
+    # 4. Candidate provenance & co-credits (mb-label:, mb-comp:, hop1:, hop2:, slskd-peer:)
+    for r in con.execute("SELECT artist, query FROM candidates WHERE artist IS NOT NULL AND artist != ''"):
+        arts = [a for a in split_artists(r["artist"]) if a and a != "various artists"]
+        if not arts:
+            na = norm_artist(r["artist"])
+            if na and na != "various artists":
+                arts = [na]
+        if len(arts) >= 2:
+            for i in range(len(arts)):
+                for j in range(i + 1, len(arts)):
+                    edges.append((arts[i], "neighbor", arts[j], 1.0, "cand_collab"))
+                    edges.append((arts[j], "neighbor", arts[i], 1.0, "cand_collab"))
+        q = (r["query"] or "").strip()
+        if not q or ":" not in q:
+            continue
+        pref, val = q.split(":", 1)
+        pref_l = pref.casefold()
+        val_s = val.strip()
+        if not val_s:
+            continue
+        if pref_l in ("mb-label", "discogs-label") and not _is_generic_label(val_s):
+            for a in arts:
+                edges.append((a, "label", val_s.casefold(), 1.0, pref_l))
+        elif pref_l == "mb-comp":
+            for a in arts:
+                edges.append((a, "compilation", f"mb:{val_s.casefold()}", 1.0, "mb-comp"))
+        elif pref_l in ("hop1", "hop2"):
+            na_seed = norm_artist(val_s)
+            if na_seed:
+                w = 1.0 if pref_l == "hop1" else 0.7
+                for a in arts:
+                    edges.append((a, "neighbor", na_seed, w, pref_l))
+                    edges.append((na_seed, "neighbor", a, w, pref_l))
+        elif pref_l == "slskd-peer":
+            for a in arts:
+                edges.append((a, "peer_folder", val_s.casefold(), 1.0, "slskd"))
+
+    n_saved = save_graph_edges(con, edges)
+    counts = dict(con.execute("SELECT edge_type, COUNT(*) FROM graph_edges GROUP BY edge_type").fetchall())
+    return {"saved": n_saved, "by_type": counts}
+
+
+def enrich_catalog_neighbors(
+    cfg: Config,
+    *,
+    limit_artists: int = 450,
+    http: Http | None = None,
+    transport: httpx.BaseTransport | None = None,
+) -> dict:
+    """Politely fetch catalog-level Deezer /related artist neighbors for library & history artists
+    not yet present in graph_edges. Purely catalog metadata (zero user listening labels)."""
+    con = connect(cfg.path("paths.db"))
+    base = cfg.get("harvest.deezer_base", "https://api.deezer.com")
+    ua = cfg.get("harvest.user_agent", "eigenrhythm/0.5 (+https://github.com/)")
+    http = http or Http(ua, min_interval=0.11, transport=transport)
+
+    already = {
+        r[0] for r in con.execute(
+            "SELECT DISTINCT src_artist FROM graph_edges WHERE edge_type='neighbor' AND source='deezer_rel'"
+        )
+    }
+    artists: dict[str, str] = {}
+    for r in con.execute("SELECT artist FROM tracks WHERE artist IS NOT NULL AND artist != ''"):
+        disp = _clean_artist_display(r["artist"])
+        na = norm_artist(disp)
+        if na and len(na) >= 2 and na not in already and na not in artists:
+            artists[na] = disp
+    for r in con.execute("SELECT artist FROM candidates WHERE bucket='history' AND artist IS NOT NULL AND artist != ''"):
+        disp = _clean_artist_display(r["artist"])
+        na = norm_artist(disp)
+        if na and len(na) >= 2 and na not in already and na not in artists:
+            artists[na] = disp
+
+    todo = list(artists.items())[:limit_artists]
+    edges: list[tuple[str, str, str, float, str]] = []
+    queried = matched = 0
+    for na, disp in todo:
+        queried += 1
+        res = http.json(f"{base}/search/artist", q=disp, limit=5).get("data", [])
+        best = max(res, key=lambda a: fuzz.ratio(norm_artist(a.get("name")), na), default=None)
+        if not best or fuzz.ratio(norm_artist(best.get("name")), na) < 88:
+            continue
+        matched += 1
+        rel = http.json(f"{base}/artist/{best['id']}/related", limit=25).get("data", [])
+        for rank_i, a in enumerate(rel):
+            nb = norm_artist(a.get("name") or "")
+            if not nb or nb == na or len(nb) < 2:
+                continue
+            w = 1.0 / (1.0 + 0.08 * rank_i)
+            edges.append((na, "neighbor", nb, w, "deezer_rel"))
+            edges.append((nb, "neighbor", na, w, "deezer_rel"))
+        if queried % 50 == 0 and edges:
+            save_graph_edges(con, edges)
+            edges.clear()
+            log.info("catalog neighbor enrich %d/%d (matched=%d)", queried, len(todo), matched)
+
+    if edges:
+        save_graph_edges(con, edges)
+    total = con.execute("SELECT COUNT(*) FROM graph_edges WHERE edge_type='neighbor'").fetchone()[0]
+    con.close()
+    return {"queried": queried, "matched": matched, "neighbor_edges_total": total}
+
+
 # ---------------------------------------------------------------- Graph harvesters
 
 
 def harvest_label_compilation_graph(
     con, mb: MusicBrainzClient, http: Http, cfg: Config, heard: HeardIndex,
     discogs: DiscogsClient | None = None,
+    allow_unresolved: bool = False,
 ) -> tuple[list[dict], dict]:
     """walk indie labels and multi-artist compilations from the user's library via MusicBrainz (+ optional Discogs)."""
     max_labels = int(cfg.get("harvest.mb_max_labels", 16))
@@ -441,9 +651,11 @@ def harvest_label_compilation_graph(
     max_label_artists = int(cfg.get("harvest.max_label_artists", 500))
     per_label_cap = int(cfg.get("harvest.max_per_label", 32))
     per_artist = int(cfg.get("harvest.graph_per_artist", 3))
+    max_peers_per_label = int(cfg.get("harvest.max_peers_per_label", 28))
 
     discovered_labels: dict[str, tuple[str, str | None]] = {}  # lower_name -> (display_name, mbid_or_None)
     peer_artists: dict[str, dict] = {}  # norm_artist -> {name, query, titles, label_key}
+    graph_edges: list[tuple[str, str, str, float, str]] = []
 
     # A. seed labels directly from DB tags (skip dominant single-label monopoly via cap below)
     for lname, _ in seed_labels_from_db(con, limit=max_labels):
@@ -456,13 +668,17 @@ def harvest_label_compilation_graph(
         if not rel:
             continue
         rel_title = rel.get("title") or alb_mbid[:8]
+        rg_id = (rel.get("release-group") or {}).get("id")
+        rel_labels: list[str] = []
         # harvest labels from this release
         for li in rel.get("label-info", []):
             lb = li.get("label") or {}
             lname = (lb.get("name") or "").strip()
             lmbid = lb.get("id")
-            if lname and not _is_generic_label(lname) and lname.casefold() not in discovered_labels:
-                discovered_labels[lname.casefold()] = (lname, lmbid)
+            if lname and not _is_generic_label(lname):
+                rel_labels.append(lname.casefold())
+                if lname.casefold() not in discovered_labels:
+                    discovered_labels[lname.casefold()] = (lname, lmbid)
         # extract all track-level credited artists on multi-artist compilations
         track_artists: dict[str, list[tuple[str, str]]] = defaultdict(list)
         for med in rel.get("media", []):
@@ -478,14 +694,21 @@ def harvest_label_compilation_graph(
                         track_artists[na].append((aname, tr_title))
         if len(track_artists) >= 4:
             comp_count += 1
+            comp_key = f"mb:{rel_title.casefold()}"
             for na, items in track_artists.items():
+                # persist catalog edges for ALL artists on the compilation (bridges heard <-> unheard)
+                graph_edges.append((na, "compilation", comp_key, 1.0, "mb-comp"))
+                if rg_id:
+                    graph_edges.append((na, "release_group", rg_id.lower(), 1.0, "mb-comp"))
+                for lk in rel_labels:
+                    graph_edges.append((na, "label", lk, 1.0, "mb-comp"))
                 if na in heard.heard_artists:
                     continue
                 aname = items[0][0]
                 titles = [t for _, t in items if t]
                 entry = peer_artists.setdefault(na, {"name": aname, "query": f"mb-comp:{rel_title}",
                                                      "titles": [], "label_key": f"comp:{rel_title.casefold()}"})
-                entry["titles"].extend(titles[:4])
+                entry["titles"].extend(titles[:5])
 
     # C. walk indie labels on MusicBrainz -> find peer artists on those exact labels!
     labels_walked = 0
@@ -497,7 +720,7 @@ def harvest_label_compilation_graph(
             lmbid = lb.get("id")
         if not lmbid:
             continue
-        total_rel, rels = mb.label_releases(lmbid, limit=35)
+        total_rel, rels = mb.label_releases(lmbid, limit=60)
         if total_rel > max_label_releases:
             log.info("skipping megacorp label %s (%d releases > %d)", lname, total_rel, max_label_releases)
             continue
@@ -519,6 +742,8 @@ def harvest_label_compilation_graph(
         labels_walked += 1
         label_peers = 0
         for rel in rels:
+            rg_id = (rel.get("release-group") or {}).get("id")
+            rtitle = (rel.get("title") or "").strip()
             for credit in rel.get("artist-credit", []):
                 if not isinstance(credit, dict):
                     continue
@@ -526,14 +751,20 @@ def harvest_label_compilation_graph(
                 na = norm_artist(aname)
                 if not na or na == "various artists" or len(na) < 2:
                     continue
+                graph_edges.append((na, "label", lkey, 1.0, "mb-label"))
+                if rg_id:
+                    graph_edges.append((na, "release_group", rg_id.lower(), 1.0, "mb-label"))
                 if na in heard.heard_artists:
                     continue
                 if na not in peer_artists:
-                    peer_artists[na] = {"name": aname, "query": f"mb-label:{lname}", "titles": [], "label_key": lkey}
+                    peer_artists[na] = {"name": aname, "query": f"mb-label:{lname}",
+                                        "titles": [rtitle] if rtitle else [], "label_key": lkey}
                     label_peers += 1
-                    if label_peers >= 14:
+                    if label_peers >= max_peers_per_label:
                         break
-            if label_peers >= 14:
+                elif rtitle and len(peer_artists[na]["titles"]) < 5:
+                    peer_artists[na]["titles"].append(rtitle)
+            if label_peers >= max_peers_per_label:
                 break
         # optional Discogs supplement for the same indie label
         if discogs is not None and label_peers < 10:
@@ -541,8 +772,12 @@ def harvest_label_compilation_graph(
                 na = norm_artist(aname)
                 if not na or na in heard.heard_artists or na in peer_artists:
                     continue
+                graph_edges.append((na, "label", lkey, 1.0, "discogs"))
                 peer_artists[na] = {"name": aname, "query": f"discogs-label:{lname}", "titles": [], "label_key": lkey}
         log.info("mb label %-28s releases=%4d new_peers=%d", lname[:28], total_rel, label_peers)
+
+    if graph_edges:
+        save_graph_edges(con, graph_edges)
 
     # D. resolve playable previews for discovered label/compilation peer artists (enforcing per-label cap!)
     out: list[dict] = []
@@ -556,6 +791,29 @@ def harvest_label_compilation_graph(
             per_artist=per_artist, prefer_deep=True, exclude_heard_artists=True,
             target_titles=info["titles"],
         )
+        # if underground MB peer isn't on Deezer/iTunes, emit concrete MB titles for yt-dlp full-track resolution
+        if allow_unresolved and not picks and info["titles"]:
+            import hashlib
+            seen_t = set()
+            for tt in info["titles"][:per_artist]:
+                nt = norm_title(tt)
+                if not nt or nt in seen_t or heard.heard(info["name"], tt):
+                    continue
+                seen_t.add(nt)
+                sid = hashlib.sha1(f"{na}:{nt}".encode()).hexdigest()[:16]
+                picks.append({
+                    "source": "musicbrainz",
+                    "source_id": f"mb:{sid}",
+                    "bucket": "deep_cut",
+                    "query": info["query"],
+                    "artist": info["name"],
+                    "title": tt,
+                    "album": None,
+                    "duration": None,
+                    "link": None,
+                    "preview_url": None,
+                    "rank": 0,
+                })
         for c in picks:
             if per_label_tracks[lk] >= per_label_cap:
                 break
@@ -568,6 +826,7 @@ def harvest_label_compilation_graph(
         "compilations_walked": comp_count,
         "peer_artists_found": len(peer_artists),
         "tracks_resolved": len(out),
+        "graph_edges_saved": len(graph_edges),
     }
     return out, stats
 
@@ -585,10 +844,12 @@ def harvest_two_hop_neighborhood(
     max_hop1 = int(cfg.get("harvest.max_hop1_artists", 55))
     max_hop2 = int(cfg.get("harvest.max_hop2_artists", 95))
     per_artist = int(cfg.get("harvest.graph_per_artist", 3))
+    hop2_seeds = int(cfg.get("harvest.hop2_seed_count", max(30, min(max_hop1, 80))))
 
     seeds = ranked_user_artists(con, limit=n_seeds)
     hop1_score: Counter[int] = Counter()
     hop1_meta: dict[int, tuple[str, str, int]] = {}  # id -> (name, seed_name, nb_fan)
+    graph_edges: list[tuple[str, str, str, float, str]] = []
 
     for sname, sweight in seeds:
         res = http.json(f"{base}/search/artist", q=sname, limit=5).get("data", [])
@@ -597,11 +858,16 @@ def harvest_two_hop_neighborhood(
         if not best or fuzz.ratio(norm_artist(best["name"]), na) < 88:
             continue
         rel = http.json(f"{base}/artist/{best['id']}/related", limit=25).get("data", [])
-        for a in rel:
+        for rank_i, a in enumerate(rel):
             aname = a.get("name") or ""
             fans = int(a.get("nb_fan") or 0)
             ana = norm_artist(aname)
-            if not ana or ana in heard.heard_artists or fans > max_fans:
+            if not ana or len(ana) < 2:
+                continue
+            w = 1.0 / (1.0 + 0.08 * rank_i)
+            graph_edges.append((na, "neighbor", ana, w, "deezer_rel"))
+            graph_edges.append((ana, "neighbor", na, w, "deezer_rel"))
+            if ana in heard.heard_artists or fans > max_fans:
                 continue
             aid = int(a["id"])
             # prefer underground peers connected to multiple user seeds, mildly downweighting huge acts
@@ -624,19 +890,28 @@ def harvest_two_hop_neighborhood(
     # hop-2 walk from top hop-1 peers -> outside-scene underground discovery
     hop2_score: Counter[int] = Counter()
     hop2_meta: dict[int, tuple[str, str, int]] = {}
-    for aid in top_hop1[:30]:
+    for aid in top_hop1[:hop2_seeds]:
         h1_name = hop1_meta[aid][0]
-        rel = http.json(f"{base}/artist/{aid}/related", limit=20).get("data", [])
-        for a in rel:
+        h1_na = norm_artist(h1_name)
+        rel = http.json(f"{base}/artist/{aid}/related", limit=25).get("data", [])
+        for rank_i, a in enumerate(rel):
             aname = a.get("name") or ""
             fans = int(a.get("nb_fan") or 0)
             ana = norm_artist(aname)
-            if not ana or ana in heard.heard_artists or ana in hop1_names or fans > max_fans:
+            if not ana or len(ana) < 2:
+                continue
+            w = 0.85 / (1.0 + 0.08 * rank_i)
+            graph_edges.append((h1_na, "neighbor", ana, w, "deezer_rel"))
+            graph_edges.append((ana, "neighbor", h1_na, w, "deezer_rel"))
+            if ana in heard.heard_artists or ana in hop1_names or fans > max_fans:
                 continue
             aid2 = int(a["id"])
             fan_pen = 1.0 / (1.0 + math.log1p(fans / 10_000.0))
             hop2_score[aid2] += fan_pen
             hop2_meta.setdefault(aid2, (aname, h1_name, fans))
+
+    if graph_edges:
+        save_graph_edges(con, graph_edges)
 
     top_hop2 = [aid for aid, _ in hop2_score.most_common(max_hop2)]
     out_out: list[dict] = []
@@ -653,6 +928,7 @@ def harvest_two_hop_neighborhood(
         "hop1_tracks": len(deep_out),
         "hop2_artists": len(top_hop2),
         "hop2_tracks": len(out_out),
+        "graph_edges_saved": len(graph_edges),
     }
     return deep_out, out_out, stats
 
@@ -721,12 +997,13 @@ def harvest_graph(
     mb: MusicBrainzClient | None = None,
     discogs: DiscogsClient | None = None,
     include_slskd: bool = False,
+    allow_unresolved: bool = False,
     transport: httpx.BaseTransport | None = None,
     mb_transport: httpx.BaseTransport | None = None,
 ) -> tuple[list[dict], dict]:
     """run the full genre-agnostic underground graph harvester and return (unique_candidates, stats)."""
     con = connect(cfg.path("paths.db"))
-    ua = cfg.get("harvest.user_agent", "music-discovery/0.2 (+https://github.com/)")
+    ua = cfg.get("harvest.user_agent", "eigenrhythm/0.5 (+https://github.com/)")
     http = http or Http(ua, transport=transport)
     mb = mb or MusicBrainzClient(ua, base_url=cfg.get("harvest.musicbrainz_base", "https://musicbrainz.org/ws/2"),
                                  transport=mb_transport)
@@ -735,9 +1012,12 @@ def harvest_graph(
         if d_tok:
             discogs = DiscogsClient(d_tok, ua)
     heard = HeardIndex(con)
+    local_graph_stats = populate_local_graph_edges(con)
 
     # 1. MusicBrainz label & compilation co-appearance graph
-    c_mb, st_mb = harvest_label_compilation_graph(con, mb, http, cfg, heard, discogs=discogs)
+    c_mb, st_mb = harvest_label_compilation_graph(
+        con, mb, http, cfg, heard, discogs=discogs, allow_unresolved=allow_unresolved
+    )
 
     # 2. 2-hop artist neighborhood graph (hop-1 deep_cut + hop-2 outside)
     c_h1, c_h2, st_hop = harvest_two_hop_neighborhood(con, http, cfg, heard)
@@ -745,7 +1025,7 @@ def harvest_graph(
     # 3. TF-IDF niche-tag outside discovery
     c_tags, st_tags = harvest_niche_tag_discovery(con, mb, http, cfg, heard)
 
-    # 4. Known-artist deep cuts (capped at 3 per artist, least-popular first)
+    # 4. Known-artist deep cuts (capped per artist, least-popular first)
     top_known = [a for a, _ in ranked_user_artists(con, limit=int(cfg.get("harvest.deep_cut_artists", 50)))]
     c_known = harvest_deep_cuts(http, cfg, heard, top_known)
     for c in c_known:
@@ -778,6 +1058,7 @@ def harvest_graph(
         uniq.append(c)
 
     stats = {
+        "local_graph": local_graph_stats,
         "mb_graph": st_mb,
         "two_hop": st_hop,
         "niche_tags": st_tags,

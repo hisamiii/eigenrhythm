@@ -125,6 +125,42 @@ def _ytdlp_queries(artist: str, title: str, url: str | None = None) -> list[str]
     return [f"ytsearch1:{q} audio", f"scsearch1:{q}"]
 
 
+def _ytdlp_metadata_matches(artist: str, title: str, info: dict) -> bool:
+    """Verify yt-dlp search result actually matches requested artist + title (prevents random YouTube hits)."""
+    if not info:
+        return True
+    nt = norm_title(title)
+    na = norm_artist(artist)
+    if not nt:
+        return True
+    parts = [
+        str(info.get("title") or ""),
+        str(info.get("track") or ""),
+        str(info.get("artist") or ""),
+        str(info.get("uploader") or ""),
+        str(info.get("channel") or ""),
+        str(info.get("creator") or ""),
+    ]
+    blob = norm_title(" ".join(p for p in parts if p))
+    if not blob:
+        return True
+    t_sim = max(
+        fuzz.partial_ratio(nt, blob),
+        fuzz.token_set_ratio(nt, blob),
+    )
+    if t_sim < 72:
+        return False
+    if na and len(na) >= 3:
+        a_blob = norm_artist(" ".join(p for p in parts if p))
+        a_sim = max(
+            fuzz.partial_ratio(na, a_blob),
+            fuzz.token_set_ratio(na, a_blob),
+        )
+        if a_sim < 62 and t_sim < 90:
+            return False
+    return True
+
+
 def resolve_ytdlp(
     artist: str,
     title: str,
@@ -133,6 +169,9 @@ def resolve_ytdlp(
     url: str | None = None,
     timeout_s: int = 90,
     runner=subprocess.run,
+    min_duration: int = 20,
+    max_duration: int = 900,
+    verify_match: bool = True,
 ) -> ResolvedAudio | None:
     """Resolve full audio via `yt-dlp` (Bandcamp / SoundCloud / YouTube / YouTube Music).
 
@@ -161,7 +200,7 @@ def resolve_ytdlp(
                 "--quiet",
                 "--print-json",
                 "-f", "bestaudio/best",
-                "--match-filter", "duration >= 20 & duration <= 900",
+                "--match-filter", f"duration >= {int(min_duration)} & duration <= {int(max_duration)}",
                 "-o", tpl,
                 target,
             ]
@@ -183,6 +222,10 @@ def resolve_ytdlp(
                         break
                     except json.JSONDecodeError:
                         pass
+
+            if verify_match and url is None and not _ytdlp_metadata_matches(artist, title, info):
+                log.debug("yt-dlp mismatch rejected for %s - %s (got %r)", artist, title, info.get("title"))
+                continue
 
             files = [p for p in Path(tmpdir).iterdir() if p.is_file() and p.stat().st_size > 1024]
             if not files:
@@ -395,3 +438,126 @@ def resolve_track(
         else:
             log.warning("unknown audio resolver %r; ignoring", name)
     return None
+
+
+def upgrade_candidates_full_audio(
+    cfg: Config,
+    *,
+    candidate_ids: list[int] | None = None,
+    limit: int | None = None,
+    workers: int = 8,
+    min_duration: int = 45,
+    max_duration: int = 720,
+    timeout_s: int = 55,
+    buckets: tuple[str, ...] = ("deep_cut", "outside"),
+    include_already_preview: bool = True,
+) -> dict:
+    """Resolve real full-track 3x15s structural chunks (`early`, `peak`, `late`) via `yt-dlp` for
+    unheard candidates, immediately discarding temporary full downloads so disk stays clean.
+
+    Prioritizes:
+      1) candidates with NO audio yet (e.g. underground MusicBrainz tracks absent from Deezer/iTunes)
+      2) existing scored 30s-only candidates (highest score first)
+      3) remaining 30s-only candidates (diverse round-robin by artist)
+    """
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+    from eigenrhythm.db import connect
+
+    if not _ytdlp_bin(cfg):
+        return {"ok": 0, "failed": 0, "skipped": 0, "error": "yt-dlp not found"}
+
+    chunks_dir = cfg.path("paths.chunks_dir")
+    chunks_dir.mkdir(parents=True, exist_ok=True)
+    con = connect(cfg.path("paths.db"))
+
+    if candidate_ids is not None:
+        ph = ",".join("?" for _ in candidate_ids)
+        rows = con.execute(
+            f"SELECT c.id, c.artist, c.title, c.preview_path, c.audio_kind, c.link, c.bucket, "
+            f"COALESCE(s.mean, -99.0) AS score "
+            f"FROM candidates c LEFT JOIN scores s ON s.item_type='candidate' AND s.item_id=c.id "
+            f"WHERE c.id IN ({ph}) AND COALESCE(c.audio_kind, '') != 'full_3x15s'",
+            candidate_ids,
+        ).fetchall()
+    else:
+        bph = ",".join("?" for _ in buckets)
+        cond = "" if include_already_preview else "AND (c.preview_path IS NULL OR c.preview_path = '')"
+        rows = con.execute(
+            f"SELECT c.id, c.artist, c.title, c.preview_path, c.audio_kind, c.link, c.bucket, "
+            f"COALESCE(s.mean, -99.0) AS score, "
+            f"(SELECT COUNT(*) FROM chunks ch WHERE ch.item_type='candidate' AND ch.item_id=c.id) AS n_chunks "
+            f"FROM candidates c LEFT JOIN scores s ON s.item_type='candidate' AND s.item_id=c.id "
+            f"WHERE c.bucket IN ({bph}) AND COALESCE(c.audio_kind, '') != 'full_3x15s' {cond} "
+            f"ORDER BY (CASE WHEN c.preview_path IS NULL OR c.preview_path = '' THEN 0 "
+            f"               WHEN s.mean IS NOT NULL THEN 1 ELSE 2 END) ASC, "
+            f"score DESC, c.id ASC",
+            buckets,
+        ).fetchall()
+
+    tasks = [dict(r) for r in rows if r["artist"] and r["title"]]
+    if limit is not None:
+        tasks = tasks[:limit]
+
+    ok = fail = 0
+    upgraded_ids: list[int] = []
+    t0 = time.time()
+
+    def _work(row: dict):
+        cid = int(row["id"])
+        prefix = chunks_dir / f"c{cid:06d}"
+        res = resolve_ytdlp(
+            row["artist"],
+            row["title"],
+            cfg,
+            out_prefix=prefix,
+            url=None,
+            timeout_s=timeout_s,
+            min_duration=min_duration,
+            max_duration=max_duration,
+            verify_match=True,
+        )
+        return cid, row, res
+
+    with ThreadPoolExecutor(max_workers=max(1, workers)) as ex:
+        futs = [ex.submit(_work, r) for r in tasks]
+        for idx, fut in enumerate(as_completed(futs), 1):
+            try:
+                cid, row, res = fut.result()
+            except Exception as e:  # noqa: BLE001
+                fail += 1
+                log.debug("full-audio worker exception: %s", e)
+                continue
+            if res is None or not res.chunks or len(res.chunks) != 3:
+                fail += 1
+            else:
+                for ch in res.chunks:
+                    con.execute(
+                        "INSERT OR REPLACE INTO chunks VALUES (?,?,?,?,?,?,?)",
+                        ("candidate", cid, ch["k"], ch["start"], ch["kind"], ch["path"], ch["energy"]),
+                    )
+                new_prev = row["preview_path"] or res.preview_path
+                new_link = row["link"] or res.link
+                con.execute(
+                    "UPDATE candidates SET audio_kind='full_3x15s', duration=COALESCE(?, duration), "
+                    "preview_path=COALESCE(preview_path, ?), link=COALESCE(link, ?) WHERE id=?",
+                    (res.duration, new_prev, new_link, cid),
+                )
+                ok += 1
+                upgraded_ids.append(cid)
+            if idx % 25 == 0 or idx == len(tasks):
+                con.commit()
+                rate = idx / max(time.time() - t0, 1e-6)
+                log.info(
+                    "full-audio resolve %d/%d (ok=%d fail=%d, %.1f/min)",
+                    idx, len(tasks), ok, fail, rate * 60.0,
+                )
+
+    con.commit()
+    con.close()
+    return {
+        "attempted": len(tasks),
+        "ok": ok,
+        "failed": fail,
+        "upgraded_ids": upgraded_ids,
+        "seconds": round(time.time() - t0, 1),
+    }

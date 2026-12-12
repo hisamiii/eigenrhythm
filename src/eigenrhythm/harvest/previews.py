@@ -320,8 +320,9 @@ def download_preview(client: httpx.Client, url: str, dest: Path) -> bool:
 
 
 def harvest(cfg: Config, download: bool = True, transport: httpx.BaseTransport | None = None,
-            mode: str = "graph", include_slskd: bool = False) -> dict:
-    """harvest unheard candidate previews.
+            mode: str = "graph", include_slskd: bool = False,
+            allow_unresolved: bool = False, full_audio_limit: int = 0) -> dict:
+    """harvest unheard candidate previews (and optional full 3x15s audio via yt-dlp).
 
     mode='graph' (default): genre-agnostic underground graph crawler (MusicBrainz label & compilation
     co-appearance + 2-hop artist neighborhood + TF-IDF niche-tag discovery + known-artist deep cuts).
@@ -331,7 +332,9 @@ def harvest(cfg: Config, download: bool = True, transport: httpx.BaseTransport |
     graph_stats: dict = {}
     if mode == "graph":
         from eigenrhythm.harvest.graph import harvest_graph
-        uniq, graph_stats = harvest_graph(cfg, http=http, include_slskd=include_slskd, transport=transport)
+        uniq, graph_stats = harvest_graph(
+            cfg, http=http, include_slskd=include_slskd, allow_unresolved=allow_unresolved, transport=transport
+        )
         artists_queried = graph_stats.get("two_hop", {}).get("seeds_walked", 0)
     else:
         heard = HeardIndex(con)
@@ -350,7 +353,8 @@ def harvest(cfg: Config, download: bool = True, transport: httpx.BaseTransport |
         con.execute(
             "INSERT INTO candidates (source, source_id, bucket, query, artist, title, album, duration, link, "
             "preview_url, norm_artist, norm_title, harvested_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?) "
-            "ON CONFLICT(source, source_id) DO UPDATE SET preview_url=excluded.preview_url, "
+            "ON CONFLICT(source, source_id) DO UPDATE SET "
+            "preview_url=COALESCE(excluded.preview_url, candidates.preview_url), "
             "bucket=excluded.bucket, query=excluded.query",
             (c["source"], c["source_id"], c["bucket"], c["query"], c["artist"], c["title"], c["album"],
              c["duration"], c["link"], c["preview_url"], norm_artist(c["artist"]), norm_title(c["title"]), now))
@@ -369,9 +373,16 @@ def harvest(cfg: Config, download: bool = True, transport: httpx.BaseTransport |
         with ThreadPoolExecutor(8) as ex:
             for cid, path in ex.map(dl, rows):
                 if path:
-                    con.execute("UPDATE candidates SET preview_path=? WHERE id=?", (path, cid))
+                    con.execute(
+                        "UPDATE candidates SET preview_path=?, audio_kind=COALESCE(audio_kind, 'preview_30s') WHERE id=?",
+                        (path, cid),
+                    )
                     n_dl += 1
         con.commit()
+    full_stats = None
+    if full_audio_limit > 0:
+        from eigenrhythm.harvest.resolvers import upgrade_candidates_full_audio
+        full_stats = upgrade_candidates_full_audio(cfg, limit=full_audio_limit)
     by_bucket = dict(con.execute(
         "SELECT bucket, COUNT(*) FROM candidates WHERE preview_path IS NOT NULL GROUP BY 1").fetchall())
     con.close()
@@ -379,4 +390,6 @@ def harvest(cfg: Config, download: bool = True, transport: httpx.BaseTransport |
            "with_preview": by_bucket}
     if graph_stats:
         res["graph"] = graph_stats
+    if full_stats is not None:
+        res["full_audio"] = full_stats
     return res

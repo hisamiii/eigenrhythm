@@ -167,6 +167,46 @@ CREATE TABLE IF NOT EXISTS skip_events (
 );
 CREATE INDEX IF NOT EXISTS idx_skip_track ON skip_events(track_id);
 
+CREATE TABLE IF NOT EXISTS graph_edges (
+    src_artist TEXT NOT NULL,
+    edge_type TEXT NOT NULL,
+    target TEXT NOT NULL,
+    weight REAL NOT NULL DEFAULT 1.0,
+    source TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (src_artist, edge_type, target)
+);
+CREATE INDEX IF NOT EXISTS idx_graph_src ON graph_edges(src_artist);
+CREATE INDEX IF NOT EXISTS idx_graph_target ON graph_edges(edge_type, target);
+
+CREATE TABLE IF NOT EXISTS lb_similar_artists (
+    ref_mbid TEXT NOT NULL,
+    ref_artist TEXT NOT NULL DEFAULT '',
+    sim_mbid TEXT NOT NULL,
+    sim_artist TEXT NOT NULL,
+    score REAL NOT NULL,
+    algorithm TEXT NOT NULL DEFAULT '',
+    fetched_at REAL,
+    PRIMARY KEY (ref_mbid, sim_mbid)
+);
+CREATE INDEX IF NOT EXISTS idx_lbsa_ref ON lb_similar_artists(ref_artist);
+CREATE INDEX IF NOT EXISTS idx_lbsa_sim ON lb_similar_artists(sim_artist);
+
+CREATE TABLE IF NOT EXISTS lb_similar_recordings (
+    ref_mbid TEXT NOT NULL,
+    ref_artist TEXT NOT NULL DEFAULT '',
+    ref_title TEXT NOT NULL DEFAULT '',
+    sim_mbid TEXT NOT NULL,
+    sim_artist TEXT NOT NULL,
+    sim_title TEXT NOT NULL,
+    release_name TEXT,
+    score REAL NOT NULL,
+    algorithm TEXT NOT NULL DEFAULT '',
+    fetched_at REAL,
+    PRIMARY KEY (ref_mbid, sim_mbid)
+);
+CREATE INDEX IF NOT EXISTS idx_lbsr_ref ON lb_similar_recordings(ref_artist, ref_title);
+CREATE INDEX IF NOT EXISTS idx_lbsr_sim ON lb_similar_recordings(sim_artist, sim_title);
+
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
 """
 
@@ -183,6 +223,9 @@ def connect(path: str | Path) -> sqlite3.Connection:
     cols = {r[1] for r in con.execute("PRAGMA table_info(lastfm_scrobbles)")}
     if "album_mbid" not in cols:
         con.execute("ALTER TABLE lastfm_scrobbles ADD COLUMN album_mbid TEXT")
+    cand_cols = {r[1] for r in con.execute("PRAGMA table_info(candidates)")}
+    if "audio_kind" not in cand_cols:
+        con.execute("ALTER TABLE candidates ADD COLUMN audio_kind TEXT")
     return con
 
 
