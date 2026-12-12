@@ -48,6 +48,7 @@ class SignedMaxSimMember(nn.Module):
         cf_dim: int = 0,
         acarec_dim: int = 0,
         use_ple_heads: bool = True,
+        dynamicity_dim: int = 0,
     ):
         super().__init__()
         self.dim = dim
@@ -61,6 +62,7 @@ class SignedMaxSimMember(nn.Module):
         self.cf_dim = int(cf_dim)
         self.acarec_dim = int(acarec_dim)
         self.use_ple_heads = bool(use_ple_heads)
+        self.dynamicity_dim = int(dynamicity_dim)
         self.K = prototypes
 
         # Lean single-linear token encoders (much lower capacity than Perceiver -> resists 1-user overfit)
@@ -115,6 +117,12 @@ class SignedMaxSimMember(nn.Module):
         self.actr_head = nn.Linear(dim, 1)
         self.artist_head = nn.Linear(dim, max(n_artists, 1))
 
+        # Step-3 upgrade: lightweight per-user linear + quadratic sweet-spot dynamicity branch
+        if self.dynamicity_dim > 0:
+            self.dyn_sweet_head = nn.Linear(self.dynamicity_dim * 2, 1, bias=False)
+            nn.init.zeros_(self.dyn_sweet_head.weight)
+            self.dyn_sweet_gate = nn.Parameter(torch.tensor(0.35))
+
     def _encode_mix(self, omar: torch.Tensor, mulan: torch.Tensor) -> torch.Tensor:
         w = torch.softmax(self.group_logits, dim=0)
         if omar.ndim == 4:
@@ -148,6 +156,7 @@ class SignedMaxSimMember(nn.Module):
         cf_emb: torch.Tensor | None = None,
         artist_cf_emb: torch.Tensor | None = None,
         artist_cf_mask: torch.Tensor | None = None,
+        dynamicity: torch.Tensor | None = None,
     ) -> dict:
         B = omar.shape[0]
         S = omar.shape[1]
@@ -237,6 +246,13 @@ class SignedMaxSimMember(nn.Module):
         else:
             appeal_score = pos_score
 
+        dyn_bonus = torch.zeros(B, device=tok.device, dtype=tok.dtype)
+        if self.dynamicity_dim > 0 and dynamicity is not None:
+            dz = dynamicity.float().clamp(-4.0, 4.0)
+            d_feat = torch.cat([dz, dz.pow(2) - 1.0], dim=-1)
+            dyn_bonus = self.dyn_sweet_gate.clamp(-1.5, 1.5) * self.dyn_sweet_head(d_feat).squeeze(-1)
+            appeal_score = appeal_score + dyn_bonus
+
         # Prototype-weighted embedding & section attention for compatibility + downstream session tokens
         p_resp = torch.softmax(proto_scores / tau, dim=-1)  # (B, K_pos)
         tok_w = torch.softmax(sim_pos_masked * 6.0, dim=-1)  # (B, K_pos, T_all)
@@ -274,5 +290,6 @@ class SignedMaxSimMember(nn.Module):
             "section_att": sec_att,
             "actr": self.actr_head(emb).squeeze(-1),
             "max_veto": max_veto,
+            "dyn_bonus": dyn_bonus,
             "artist_logits": self.artist_head(grad_reverse(emb, grl_lambda)),
         }
