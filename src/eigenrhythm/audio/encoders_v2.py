@@ -28,6 +28,34 @@ DYNAMICS_DIM = 16
 OMAR_DEFAULT = "mtg-upf/omar-rq-multifeature-25hz-fsq"
 MULAN_DEFAULT = "OpenMuQ/MuQ-MuLan-large"
 GROUPS_DEFAULT = [[0, 7], [8, 15], [16, 23]]
+OMAR_TARGET_RMS_DB = -16.0
+
+
+def rms_normalize_chunks(
+    wav: torch.Tensor,
+    *,
+    target_db: float = OMAR_TARGET_RMS_DB,
+    min_rms: float = 1e-4,
+    knee: float = 0.85,
+) -> torch.Tensor:
+    """RMS-normalize audio chunks (..., T) to `target_db` with smooth soft-clipping to [-1, 1].
+
+    Silent chunks (`rms < min_rms`) are left strictly zero so silent stems stay zeroed.
+    Call AFTER `compute_chunk_dynamics` so raw `mix_db` / `stem_db` remain untouched.
+    """
+    x = wav.float()
+    rms = torch.sqrt(x.pow(2).mean(dim=-1, keepdim=True) + 1e-12)
+    target_rms = float(10.0 ** (target_db / 20.0))
+    active = rms >= float(min_rms)
+    gain = torch.where(active, target_rms / rms.clamp(min=float(min_rms)), torch.zeros_like(rms))
+    y = x * gain
+    # Smooth C1 soft-clipper above `knee` so loud transients saturate strictly inside (-1, 1)
+    k = float(knee)
+    headroom = max(1.0 - k, 1e-4)
+    ay = y.abs()
+    clipped = torch.sign(y) * (k + headroom * torch.tanh((ay - k) / headroom))
+    y = torch.where(ay > k, clipped, y)
+    return torch.where(active, y, torch.zeros_like(y)).to(wav.dtype)
 
 
 def _autocast(device: str, amp: str):
@@ -208,10 +236,20 @@ class StemSeparator:
 class OmarTemporalEncoder:
     """OMAR-RQ encoder extracting both K=6 uniform temporal sub-tokens and pooled depth groups."""
 
-    def __init__(self, model_id: str = OMAR_DEFAULT, groups=None, device: str = "cuda", amp: str = "fp16"):
+    def __init__(
+        self,
+        model_id: str = OMAR_DEFAULT,
+        groups=None,
+        device: str = "cuda",
+        amp: str = "fp16",
+        rms_norm_omar: bool = True,
+        target_rms_db: float = OMAR_TARGET_RMS_DB,
+    ):
         from omar_rq import get_model
         self.device = device
         self.amp = amp if device.startswith("cuda") else "fp32"
+        self.rms_norm_omar = bool(rms_norm_omar)
+        self.target_rms_db = float(target_rms_db)
         self.model = get_model(model_id=model_id, device=device).eval()
         self.groups = [tuple(g) for g in (groups or GROUPS_DEFAULT)]
         self.layers = sorted({l for a, b in self.groups for l in range(a, b + 1)})
@@ -222,6 +260,8 @@ class OmarTemporalEncoder:
         """wav (B, T) -> (pooled (B, G, C), temporal (B, K, G, C))."""
         if wav.device.type != self.device.split(":")[0]:
             wav = wav.to(self.device, non_blocking=True)
+        if self.rms_norm_omar:
+            wav = rms_normalize_chunks(wav, target_db=self.target_rms_db)
         with _autocast(self.device, self.amp):
             h = self.model.extract_embeddings(wav, layers=set(self.layers))
         h = h.float()
@@ -236,6 +276,8 @@ class OmarTemporalEncoder:
         """wav (B, T) -> pooled (B, G, C)."""
         if wav.device.type != self.device.split(":")[0]:
             wav = wav.to(self.device, non_blocking=True)
+        if self.rms_norm_omar:
+            wav = rms_normalize_chunks(wav, target_db=self.target_rms_db)
         with _autocast(self.device, self.amp):
             h = self.model.extract_embeddings(wav, layers=set(self.layers))
         h = h.float().mean(dim=2)
@@ -365,6 +407,7 @@ def extract_v2_manifest(
     omar_batch: int = 128,
     ckpt_every: int = 500,
     run_mulan: bool = True,
+    rms_norm_omar: bool = True,
     log_every: int = 5,
 ) -> dict:
     """Process items in batches: HTDemucs 4-stem -> dynamics + stem_active -> OMAR mix temporal
@@ -388,6 +431,7 @@ def extract_v2_manifest(
         "dynamics_dim": DYNAMICS_DIM,
         "demucs_amp": sep.amp,
         "omar_amp": omar.amp,
+        "rms_norm_omar": bool(rms_norm_omar),
         "mulan_amp": mulan.amp if (mulan is not None and run_mulan) else "skipped",
         "time": time.time(),
     })
@@ -451,21 +495,25 @@ def extract_v2_manifest(
 
             # 1. HTDemucs 4-stem separation (stays on GPU)
             stems = _run_chunked(sep.separate, x, sep_state, to_cpu=False)  # (N_ch, 4, T)
-            # 2. Free 16-dim dynamics + stem_active mask on GPU
+            # 2. Free 16-dim dynamics + stem_active mask on RAW un-normalized waveforms first!
             dyn, act = compute_chunk_dynamics(x, stems)                      # (N_ch, 16), (N_ch, 4) bool
 
-            # 3. Full-mix OMAR-RQ with K=6 temporal sub-tokens
+            # 3. Full-mix OMAR-RQ with K=6 temporal sub-tokens (RMS-normalized to prevent loudness PC1)
+            x_omar = rms_normalize_chunks(x) if rms_norm_omar else x
             om_pool, om_temp = _run_chunked(
-                lambda w: omar.extract_mix(w, temporal_k=temporal_k), x, om_state, to_cpu=True
+                lambda w: omar.extract_mix(w, temporal_k=temporal_k), x_omar, om_state, to_cpu=True
             )
+            del x_omar
 
-            # 4. Per-stem OMAR-RQ ONLY on active stems (skip silent stems!)
+            # 4. Per-stem OMAR-RQ ONLY on active stems (skip silent stems; RMS-normalize active stems)
             n_ch = x.shape[0]
             act_flat = act.reshape(-1)
             active_idx = torch.nonzero(act_flat, as_tuple=False).squeeze(-1)
             stems_emb_flat = torch.zeros((n_ch * 4, n_g, 1024), dtype=torch.float32)
             if active_idx.numel() > 0:
                 stems_flat = stems.reshape(n_ch * 4, -1)[active_idx]
+                if rms_norm_omar:
+                    stems_flat = rms_normalize_chunks(stems_flat)
                 act_embs = _run_chunked(omar.extract_pooled, stems_flat, om_state, to_cpu=True)
                 stems_emb_flat[active_idx.cpu()] = act_embs
                 del stems_flat, act_embs
@@ -529,9 +577,11 @@ if __name__ == "__main__":
     ap.add_argument("--ckpt-every", type=int, default=500)
     ap.add_argument("--smoke", help="optional smoke manifest json")
     ap.add_argument("--smoke-only", action="store_true")
+    ap.add_argument("--no-rms-norm-omar", action="store_true", help="disable -16 dB RMS normalization before OMAR-RQ")
     a = ap.parse_args()
 
     groups = json.loads(a.groups)
+    rms_norm_omar = not a.no_rms_norm_omar
     dev = "cuda" if torch.cuda.is_available() else "cpu"
     if dev == "cuda":
         torch.backends.cuda.matmul.allow_tf32 = True
@@ -543,7 +593,9 @@ if __name__ == "__main__":
 
     t_init = time.time()
     sep = StemSeparator("htdemucs", device=dev, amp=a.amp)
-    om = OmarTemporalEncoder(a.omar, groups=groups, device=dev, amp="fp16" if a.amp != "fp32" else "fp32")
+    om = OmarTemporalEncoder(
+        a.omar, groups=groups, device=dev, amp="fp16" if a.amp != "fp32" else "fp32", rms_norm_omar=rms_norm_omar
+    )
     mu = MulanEncoder(a.mulan, device=dev, amp="bf16" if a.amp != "fp32" else "fp32") if need_mulan_any else None
     print(f"[encoders_v2] models loaded on {dev} in {time.time() - t_init:.1f}s (mulan={mu is not None})", flush=True)
 
@@ -561,7 +613,7 @@ if __name__ == "__main__":
         extract_v2_manifest(
             sm_items, a.chunks, sm_dir, sep=sep, omar=om, mulan=mu, part="smoke",
             temporal_k=a.temporal_k, batch_chunks=6, omar_batch=24, ckpt_every=10,
-            run_mulan=(mu is not None),
+            run_mulan=(mu is not None), rms_norm_omar=rms_norm_omar,
         )
         sm_files = sorted(Path(sm_dir).glob("ckpt_v2_smoke_*.npz"))
         d = np.load(sm_files[0])
@@ -582,7 +634,7 @@ if __name__ == "__main__":
         res = extract_v2_manifest(
             items, a.chunks, a.out, sep=sep, omar=om, mulan=mu, part=part,
             temporal_k=a.temporal_k, batch_chunks=a.batch_chunks, omar_batch=a.omar_batch,
-            ckpt_every=a.ckpt_every, run_mulan=run_mu,
+            ckpt_every=a.ckpt_every, run_mulan=run_mu, rms_norm_omar=rms_norm_omar,
         )
         print("[encoders_v2] done", part, json.dumps(res), flush=True)
     print("[encoders_v2] ALL DONE", flush=True)
