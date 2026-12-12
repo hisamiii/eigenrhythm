@@ -21,6 +21,37 @@ from torch import nn
 from eigenrhythm.model.perceiver import grad_reverse, stem_energy_gate
 
 
+class ConcaveDynamicityHead(nn.Module):
+    """Bounded, strictly concave dynamicity sweet-spot head (Phase 6c Bug #4 fix).
+
+    Prevents the Phase 6 `z^2 - 1` outlier explosion (where unconstrained linear weights learned
+    convex U-shapes that rocketed |z|>=3 tracks into top-20):
+      1. Squashes inputs via `u = tanh(dz / 2)` strictly into (-1, 1).
+      2. Enforces non-positive quadratic curvature `-alpha * (u - tanh(mu))^2` with `alpha >= 0`.
+      3. Bounds total output via `max_bonus * tanh(lin - quad)` in (-max_bonus, +max_bonus).
+      4. Zero-initialized output (`dyn_bonus == 0` at step 0) with live gradients on step 1.
+    """
+
+    def __init__(self, dim: int, max_bonus: float = 0.5):
+        super().__init__()
+        self.dim = int(dim)
+        self.max_bonus = float(max_bonus)
+        self.weight = nn.Parameter(torch.zeros(1, self.dim))
+        self.mu = nn.Parameter(torch.zeros(self.dim))
+        self.raw_alpha = nn.Parameter(torch.full((self.dim,), -1.5))
+        # Straight-through non-negative gate initialized at 0.0 -> exact 0 output at init, grad=1
+        self.quad_gate = nn.Parameter(torch.tensor(0.0))
+
+    def forward(self, dz: torch.Tensor) -> torch.Tensor:
+        u = torch.tanh(dz.float() / 2.0)
+        lin = F.linear(u, self.weight).squeeze(-1)
+        gate_pos = (self.quad_gate.clamp(min=0.0) - self.quad_gate).detach() + self.quad_gate
+        alpha = F.softplus(self.raw_alpha) * gate_pos
+        sweet = torch.tanh(self.mu)
+        quad = (alpha * (u - sweet).pow(2)).sum(dim=-1)
+        return self.max_bonus * torch.tanh(lin - quad)
+
+
 class SignedMaxSimMember(nn.Module):
     def __init__(
         self,
@@ -117,11 +148,10 @@ class SignedMaxSimMember(nn.Module):
         self.actr_head = nn.Linear(dim, 1)
         self.artist_head = nn.Linear(dim, max(n_artists, 1))
 
-        # Step-3 upgrade: lightweight per-user linear + quadratic sweet-spot dynamicity branch
+        # Phase 6c Bug #4 fix: bounded, strictly concave dynamicity sweet-spot head
         if self.dynamicity_dim > 0:
-            self.dyn_sweet_head = nn.Linear(self.dynamicity_dim * 2, 1, bias=False)
-            nn.init.zeros_(self.dyn_sweet_head.weight)
-            self.dyn_sweet_gate = nn.Parameter(torch.tensor(0.35))
+            self.dyn_sweet_head = ConcaveDynamicityHead(self.dynamicity_dim, max_bonus=0.5)
+            self.dyn_sweet_gate = nn.Parameter(torch.tensor(1.0))
 
     def _encode_mix(self, omar: torch.Tensor, mulan: torch.Tensor) -> torch.Tensor:
         w = torch.softmax(self.group_logits, dim=0)
@@ -248,9 +278,8 @@ class SignedMaxSimMember(nn.Module):
 
         dyn_bonus = torch.zeros(B, device=tok.device, dtype=tok.dtype)
         if self.dynamicity_dim > 0 and dynamicity is not None:
-            dz = dynamicity.float().clamp(-4.0, 4.0)
-            d_feat = torch.cat([dz, dz.pow(2) - 1.0], dim=-1)
-            dyn_bonus = self.dyn_sweet_gate.clamp(-1.5, 1.5) * self.dyn_sweet_head(d_feat).squeeze(-1)
+            gate = self.dyn_sweet_gate.clamp(0.0, 1.5)
+            dyn_bonus = (gate * self.dyn_sweet_head(dynamicity)).to(tok.dtype)
             appeal_score = appeal_score + dyn_bonus
 
         # Prototype-weighted embedding & section attention for compatibility + downstream session tokens

@@ -25,6 +25,7 @@ from torch import nn
 
 from eigenrhythm.model.signed_maxsim import SignedMaxSimMember
 from eigenrhythm.model.taste_projector import GlobalTasteProjector
+from eigenrhythm.model.whitening import fit_whiten_matrix
 
 log = logging.getLogger(__name__)
 
@@ -775,25 +776,28 @@ class PrecomputedCatalogTensors:
         self.ac_emb = ac_emb.astype(np.float32) if ac_emb is not None else None
         self.ac_mask = ac_mask.astype(bool) if ac_mask is not None else None
 
-        # Precompute frozen anchor vectors (audio-only AND audio+CF)
+        # Precompute frozen anchor vectors (Phase 6c Bug #1 & #2 fix: PCA-whitened MuQ-MuLan primary
+        # + down-weighted whitened OMAR-RQ, avoiding unwhitened MuLan cone and 96.7% loudness PC1!)
         om_pooled = np.asarray(omar_temporal, dtype=np.float32).mean(axis=(1, 2, 3))  # (N, 1024)
-        om_p_mu = om_pooled.mean(axis=0, keepdims=True)
-        om_p_sd = om_pooled.std(axis=0, keepdims=True) + 1e-6
-        om_p_n = (om_pooled - om_p_mu) / om_p_sd
-        om_p_n /= np.linalg.norm(om_p_n, axis=1, keepdims=True) + 1e-8
-
         mu_pooled = np.asarray(mulan, dtype=np.float32).mean(axis=1)  # (N, 512)
-        mu_p_n = mu_pooled / (np.linalg.norm(mu_pooled, axis=1, keepdims=True) + 1e-8)
+        if N >= 32:
+            mu_p_n, _ = fit_whiten_matrix(mu_pooled, k=min(384, mu_pooled.shape[1]), lam=5e-4, seed=seed)
+            om_p_n, _ = fit_whiten_matrix(om_pooled, k=min(256, om_pooled.shape[1]), lam=0.05, seed=seed)
+        else:
+            om_p_n = (om_pooled - om_pooled.mean(axis=0, keepdims=True)) / (om_pooled.std(axis=0, keepdims=True) + 1e-6)
+            om_p_n /= np.linalg.norm(om_p_n, axis=1, keepdims=True) + 1e-8
+            mu_c = mu_pooled - mu_pooled.mean(axis=0, keepdims=True)
+            mu_p_n = mu_c / (np.linalg.norm(mu_c, axis=1, keepdims=True) + 1e-8)
 
         self.omar_vec = om_p_n.astype(np.float32)
         self.mulan_vec = mu_p_n.astype(np.float32)
-        a_only = np.concatenate([om_p_n, mu_p_n], axis=1)
+        a_only = np.concatenate([mu_p_n, 0.20 * om_p_n], axis=1)
         a_only /= np.linalg.norm(a_only, axis=1, keepdims=True) + 1e-8
         self.anchor_audio = a_only.astype(np.float32)
 
         if self.cf_emb is not None:
             cf_n = self.cf_emb / (np.linalg.norm(self.cf_emb, axis=1, keepdims=True) + 1e-8)
-            a_cf = np.concatenate([om_p_n, mu_p_n, cf_n], axis=1)
+            a_cf = np.concatenate([mu_p_n, cf_n, 0.20 * om_p_n], axis=1)
             a_cf /= np.linalg.norm(a_cf, axis=1, keepdims=True) + 1e-8
             self.anchor_audio_cf = a_cf.astype(np.float32)
         else:
@@ -942,17 +946,22 @@ def train_user_eigenrhythm_members(
     pos_plays = np.array([play_counts[int(i)] for i in pos_idxs], dtype=np.int64)
     seen_artists = {int(track_artist_id[i]) for i in pos_idxs}
 
-    # PU-safe background negative pool: acoustically distant tracks NOT by user's seen artists
+    # Phase 6c Bug #5 fix: mixed uniform + in-genre hard-negative mining (replaces easy-only q<=0.40)
     is_unseen_art = np.array([int(a) not in seen_artists for a in track_artist_id], dtype=bool)
     cand_bg = np.where(is_unseen_art)[0]
     rng = np.random.default_rng(cfg.seed + user_seed_offset)
     if len(cand_bg) > 0:
-        thr = float(np.quantile(z_anc[cand_bg], cfg.pu_safe_quantile))
-        safe_bg = cand_bg[z_anc[cand_bg] <= thr]
-        if len(safe_bg) < 32:
-            safe_bg = cand_bg
-        n_bg = min(cfg.pu_bg_count, len(safe_bg))
-        bg_idxs = rng.choice(safe_bg, size=n_bg, replace=False).astype(np.int64)
+        q_lo, q_hi = np.quantile(z_anc[cand_bg], [0.55, 0.97])
+        hard_bg = cand_bg[(z_anc[cand_bg] >= q_lo) & (z_anc[cand_bg] <= q_hi)]
+        if len(hard_bg) < 32:
+            hard_bg = cand_bg
+        n_bg = min(cfg.pu_bg_count, len(cand_bg))
+        n_hard = min(n_bg // 2, len(hard_bg))
+        pick_hard = rng.choice(hard_bg, size=n_hard, replace=False)
+        rem_pool = cand_bg[~np.isin(cand_bg, pick_hard)]
+        n_unif = min(n_bg - n_hard, len(rem_pool))
+        pick_unif = rng.choice(rem_pool, size=n_unif, replace=False) if n_unif > 0 else np.zeros(0, dtype=np.int64)
+        bg_idxs = np.concatenate([pick_hard, pick_unif]).astype(np.int64)
     else:
         bg_idxs = np.zeros(0, dtype=np.int64)
 
@@ -1009,7 +1018,8 @@ def train_user_eigenrhythm_members(
             use_stems=True,
             n_stems=4,
             dynamics_dim=16,
-            use_veto=True,
+            # Phase 6c Bug #5 fix: disable veto when user has zero explicit negative/skip labels
+            use_veto=False,
             cf_dim=cf_dim,
             acarec_dim=ac_dim,
             use_ple_heads=True,

@@ -1,0 +1,152 @@
+"""Unsupervised catalog PCA/ZCA whitening utilities (strictly zero user labels).
+
+Fixes two critical audio representation failures identified in the Phase 6 audit:
+  1. `MuQ-MuLan` anisotropy: raw embeddings sit in a narrow cone (mean pairwise cosine ~0.42,
+     99.4% variance in top 64 dims). Shrunk PCA whitening restores isotropic subgenre/timbre geometry.
+  2. `OMAR-RQ` loudness PC1: raw embeddings put 84-97% of variance in PC1 (r~0.96 with mix_db).
+     Shrunk PCA whitening rescales PC1 to unit variance alongside all remaining acoustic axes.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import numpy as np
+
+
+def _l2_normalize(x: np.ndarray, axis: int = -1, eps: float = 1e-8) -> np.ndarray:
+    n = np.linalg.norm(x, axis=axis, keepdims=True)
+    return x / np.maximum(n, eps)
+
+
+@dataclass
+class PCAWhitener:
+    """Unsupervised shrunk PCA whitener fitted strictly on unlabeled catalog audio."""
+
+    mean: np.ndarray        # (1, D) float64
+    components: np.ndarray  # (D, K) float64
+    inv_scale: np.ndarray   # (1, K) float64
+    eigenvalues: np.ndarray # (K,) float64
+    k: int
+    lam: float
+    power: float = 0.5
+    drop_pc1: bool = False
+
+    @classmethod
+    def fit(
+        cls,
+        X: np.ndarray,
+        *,
+        k: int = 384,
+        lam: float = 1e-3,
+        power: float = 0.5,
+        drop_pc1: bool = False,
+        max_samples: int | None = None,
+        seed: int = 7,
+    ) -> "PCAWhitener":
+        """Fit shrunk PCA whitening `(X - mu) @ V_k / (eig_k + lam)^power` strictly on catalog `X`."""
+        arr = np.asarray(X, dtype=np.float64)
+        if arr.ndim != 2:
+            arr = arr.reshape(-1, arr.shape[-1])
+        N, D = arr.shape
+        if max_samples is not None and N > max_samples:
+            rng = np.random.default_rng(seed)
+            sel = rng.choice(N, size=max_samples, replace=False)
+            fit_x = arr[sel]
+        else:
+            fit_x = arr
+
+        mu = fit_x.mean(axis=0, keepdims=True)
+        Xc = fit_x - mu
+        # Thin SVD via covariance eigen-decomposition when N >> D (much faster & exact for D <= 1024)
+        n_fit = fit_x.shape[0]
+        if n_fit > D * 2:
+            cov = (Xc.T @ Xc) / max(n_fit, 1)
+            cov = 0.5 * (cov + cov.T)
+            eigvals, eigvecs = np.linalg.eigh(cov)
+            order = np.argsort(eigvals)[::-1]
+            eigvals = np.maximum(eigvals[order], 0.0)
+            vt = eigvecs[:, order].T
+        else:
+            _, s, vt = np.linalg.svd(Xc, full_matrices=False)
+            eigvals = (s ** 2) / max(n_fit, 1)
+
+        start = 1 if (drop_pc1 and len(eigvals) > 1) else 0
+        end = min(start + int(k), len(eigvals))
+        V = vt[start:end].T.copy()  # (D, k_eff)
+        eig_k = eigvals[start:end].copy()
+        inv_scale = (eig_k + float(lam)) ** (-float(power))
+        return cls(
+            mean=mu,
+            components=V,
+            inv_scale=inv_scale[None, :],
+            eigenvalues=eig_k,
+            k=int(end - start),
+            lam=float(lam),
+            power=float(power),
+            drop_pc1=bool(drop_pc1),
+        )
+
+    def transform(self, X: np.ndarray, *, l2_norm: bool = True) -> np.ndarray:
+        """Project arbitrary `(..., D)` array into whitened `(..., K)` float32 space."""
+        arr = np.asarray(X, dtype=np.float64)
+        orig_shape = arr.shape[:-1]
+        flat = arr.reshape(-1, arr.shape[-1])
+        proj = ((flat - self.mean) @ self.components) * self.inv_scale
+        if l2_norm:
+            proj = _l2_normalize(proj, axis=1)
+        return proj.reshape(*orig_shape, self.k).astype(np.float32)
+
+
+def fit_whiten_matrix(
+    X: np.ndarray,
+    *,
+    k: int = 384,
+    lam: float = 1e-3,
+    power: float = 0.5,
+    drop_pc1: bool = False,
+    l2_norm: bool = True,
+    max_samples: int | None = None,
+    seed: int = 7,
+) -> tuple[np.ndarray, PCAWhitener]:
+    """Convenience wrapper: fit PCAWhitener on `X` and return `(X_whitened, whitener)`."""
+    w = PCAWhitener.fit(
+        X, k=k, lam=lam, power=power, drop_pc1=drop_pc1, max_samples=max_samples, seed=seed
+    )
+    return w.transform(X, l2_norm=l2_norm), w
+
+
+def rank_quantile_bounded(X: np.ndarray) -> np.ndarray:
+    """Transform each feature column via empirical rank-quantile -> inverse-normal -> tanh(z / 2).
+
+    Maps every column smoothly into (-1, 1) with zero heavy-tail outliers, strictly unsupervised
+    over the catalog.
+    """
+    arr = np.asarray(X, dtype=np.float64)
+    if arr.ndim == 1:
+        arr = arr[:, None]
+        squeeze = True
+    else:
+        squeeze = False
+    N, D = arr.shape
+    out = np.zeros((N, D), dtype=np.float32)
+    if N <= 1:
+        return out[:, 0] if squeeze else out
+
+    # Approximate inverse normal CDF (Beasley-Springer-Moro / Acklam rational approximation)
+    # Using scipy.special.ndtri if available, else fast erfcinv fallback via torch.erfinv
+    import torch
+
+    for d in range(D):
+        col = np.nan_to_num(arr[:, d], nan=0.0, posinf=0.0, neginf=0.0)
+        if np.std(col) < 1e-12:
+            out[:, d] = 0.0
+            continue
+        order = np.argsort(col, kind="mergesort")
+        ranks = np.empty(N, dtype=np.float64)
+        ranks[order] = (np.arange(N, dtype=np.float64) + 0.5) / float(N)
+        # Uniform (0, 1) -> standard normal -> tanh(z / 2) in (-1, 1)
+        u_clip = np.clip(2.0 * ranks - 1.0, -0.999999, 0.999999)
+        z = np.sqrt(2.0) * torch.erfinv(torch.from_numpy(u_clip)).numpy()
+        out[:, d] = np.tanh(z / 2.0).astype(np.float32)
+    return out[:, 0] if squeeze else out

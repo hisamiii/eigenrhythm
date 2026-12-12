@@ -28,6 +28,7 @@ from torch import nn
 
 from eigenrhythm.db import connect
 from eigenrhythm.model.data import EmbeddingStore, primary_artist
+from eigenrhythm.model.whitening import fit_whiten_matrix
 from eigenrhythm.textnorm import norm_artist, norm_title, split_artists
 
 log = logging.getLogger(__name__)
@@ -132,8 +133,14 @@ class GlobalTasteProjector(nn.Module):
         omar_stems: torch.Tensor | None = None,
         stem_active: torch.Tensor | None = None,
         dynamics: torch.Tensor | None = None,
+        *,
+        noise_std: float = 0.0,
     ) -> torch.Tensor:
-        """Encode audio+stems+dynamics -> L2-normalized (B, proj_dim) in global CF taste space."""
+        """Encode audio+stems+dynamics -> L2-normalized (B, proj_dim) in global CF taste space.
+
+        When `noise_std > 0` during training, adds Gaussian jitter strictly AFTER per-modality
+        standardization so low-variance inputs like raw MuQ-MuLan (std~0.0435) are not drowned out.
+        """
         if omar.ndim == 5:
             # (B, S, K, G, C) -> mean over K temporal sub-tokens for track summary
             omar = omar.float().mean(dim=2)
@@ -143,6 +150,9 @@ class GlobalTasteProjector(nn.Module):
 
         om_n = (omar - self.om_mu) / self.om_sd
         mu_n = (mulan - self.mu_mu) / self.mu_sd
+        if self.training and noise_std > 0.0:
+            om_n = om_n + float(noise_std) * torch.randn_like(om_n)
+            mu_n = mu_n + float(noise_std) * torch.randn_like(mu_n)
 
         # Mix hierarchical depth fusion: mean + max over sections captures both texture & peak drop
         w_m = torch.softmax(self.mix_glogits, dim=0)
@@ -155,6 +165,8 @@ class GlobalTasteProjector(nn.Module):
 
         if self.use_stems and omar_stems is not None and stem_active is not None:
             st = (omar_stems.float() - self.st_mu) / self.st_sd  # (B, S, 4, G, C)
+            if self.training and noise_std > 0.0:
+                st = st + float(noise_std) * torch.randn_like(st)
             act = stem_active.float()                            # (B, S, 4)
             # Collapse S sections via active-masked mean BEFORE per-stem linear projections (3x faster)
             a_exp = act.unsqueeze(-1).unsqueeze(-1)              # (B, S, 4, 1, 1)
@@ -459,11 +471,22 @@ def train_taste_projector(
     art_codes = np.array([art_map[a] for a in ds.artist_of], dtype=np.int64)
 
     # Pre-compute frozen acoustic vectors strictly on training items for geometry-preservation reg
+    # Phase 6c Bug #1 & #2 fix: PCA-whiten MuQ-MuLan (primary) + down-weighted whitened OMAR-RQ
     with torch.no_grad():
-        om_m = om_all.mean(dim=(1, 2))
-        om_m = F.normalize((om_m - om_m.mean(0, keepdim=True)) / (om_m.std(0, keepdim=True) + 1e-6), dim=-1)
-        mu_m = F.normalize(mu_all.mean(dim=1), dim=-1)
-        froz_all = F.normalize(torch.cat([om_m, mu_m], dim=-1), dim=-1)
+        mu_pool = mu_all.mean(dim=1).cpu().numpy()
+        om_pool = om_all.mean(dim=(1, 2)).cpu().numpy()
+        if len(mu_pool) >= 32:
+            mu_w, _ = fit_whiten_matrix(mu_pool, k=min(256, mu_pool.shape[1]), lam=1e-3, seed=seed)
+            om_w, _ = fit_whiten_matrix(om_pool, k=min(256, om_pool.shape[1]), lam=0.05, seed=seed)
+            froz_np = np.concatenate([mu_w, 0.20 * om_w], axis=1)
+            froz_np /= np.linalg.norm(froz_np, axis=1, keepdims=True) + 1e-8
+            froz_all = torch.from_numpy(froz_np.astype(np.float32))
+        else:
+            om_m = om_all.mean(dim=(1, 2))
+            om_m = F.normalize((om_m - om_m.mean(0, keepdim=True)) / (om_m.std(0, keepdim=True) + 1e-6), dim=-1)
+            mu_bar = mu_all.mean(dim=1)
+            mu_m = F.normalize(mu_bar - mu_bar.mean(0, keepdim=True), dim=-1)
+            froz_all = F.normalize(torch.cat([mu_m, 0.20 * om_m], dim=-1), dim=-1)
 
     model = model.to(device)
     p_probs = ds.weights.astype(np.float64)
@@ -497,13 +520,10 @@ def train_taste_projector(
 
         oa, ma, sa, aa, da = _slice_batch(a_idx)
         ob, mb, sb, ab_act, db = _slice_batch(b_idx)
-        oa = oa + 0.04 * torch.randn_like(oa)
-        ob = ob + 0.04 * torch.randn_like(ob)
-        ma = ma + 0.04 * torch.randn_like(ma)
-        mb = mb + 0.04 * torch.randn_like(mb)
 
-        za = model(oa, ma, sa, aa, da)  # (B, D)
-        zb = model(ob, mb, sb, ab_act, db)
+        # Phase 6c Bug #3 fix: add jitter strictly AFTER standardization inside model.forward()!
+        za = model(oa, ma, sa, aa, da, noise_std=0.04)  # (B, D)
+        zb = model(ob, mb, sb, ab_act, db, noise_std=0.04)
 
         scale = model.logit_scale.exp().clamp(1.0, 40.0)
         sim = za @ zb.T                 # (B, B)

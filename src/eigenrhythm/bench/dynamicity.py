@@ -20,6 +20,8 @@ from __future__ import annotations
 
 import numpy as np
 
+from eigenrhythm.model.whitening import PCAWhitener, rank_quantile_bounded
+
 DYNAMICITY_NAMES = (
     "step_mean_g0",
     "step_mean_g1",
@@ -35,6 +37,8 @@ DYNAMICITY_NAMES = (
     "loudness_flux_var",
 )
 DYNAMICITY_DIM = len(DYNAMICITY_NAMES)
+DYNAMICITY_V2_NAMES = DYNAMICITY_NAMES + ("mulan_xchunk_div",)
+DYNAMICITY_V2_DIM = len(DYNAMICITY_V2_NAMES)
 
 
 def _l2_norm(x: np.ndarray, axis: int = -1, eps: float = 1e-8) -> np.ndarray:
@@ -48,29 +52,74 @@ def compute_dynamicity_features(
     stem_active: np.ndarray | None = None,
     dynamics: np.ndarray | None = None,
     *,
+    mulan: np.ndarray | None = None,
+    whiten_omar: bool = True,
+    whiten_k: int = 256,
+    whiten_lam_frac: float = 0.05,
+    bounded_transform: bool = False,
     batch_size: int = 512,
+    seed: int = 7,
 ) -> np.ndarray:
-    """Compute (N, 12) float32 universal intra-track dynamicity features in streaming batches.
+    """Compute universal intra-track dynamicity features in streaming batches.
 
-    Args:
-        omar_temporal: (N, S, K, G, C) array (fp16 or fp32), typically S=3, K=6, G=3, C=1024
-        omar_stems: optional (N, S, 4, G, C) array
-        stem_active: optional (N, S, 4) bool array
-        dynamics: optional (N, S, 16) array (indices 4:8 = stem shares, 8 = mix_db, 10 = flux_mean)
-
-    Returns:
-        (N, 12) float32 finite array.
+    When `whiten_omar=True` and `N >= 32`, fits strictly unsupervised catalog PCA whitening per
+    OMAR depth group (and active stems) before computing cosine distances so loudness PC1
+    (84-97% raw variance) does not dominate temporal divergence. When `mulan` is provided,
+    appends `mulan_xchunk_div` (cross-section divergence in whitened MuQ-MuLan space, dim=13).
+    When `bounded_transform=True`, applies catalog rank-quantile -> `tanh(z / 2)` into (-1, 1).
     """
-    N, S, K, G, _ = omar_temporal.shape
+    N, S, K, G, C = omar_temporal.shape
     if G != 3:
         raise ValueError(f"expected 3 OMAR depth groups, got {G}")
-    out = np.zeros((N, DYNAMICITY_DIM), dtype=np.float32)
+    out_dim = DYNAMICITY_V2_DIM if mulan is not None else DYNAMICITY_DIM
+    out = np.zeros((N, out_dim), dtype=np.float32)
+
+    # Unsupervised catalog PCA whiteners (only when catalog is large enough to estimate covariance)
+    do_whiten = bool(whiten_omar and N >= 32 and C >= 16)
+    om_whiteners: list[PCAWhitener] | None = None
+    st_whitener: PCAWhitener | None = None
+    mu_whitener: PCAWhitener | None = None
+    if do_whiten:
+        rng = np.random.default_rng(seed)
+        sub = rng.choice(N, size=min(N, 2048), replace=False)
+        ot_sub = np.asarray(omar_temporal[sub], dtype=np.float32)  # (sub, S, K, G, C)
+        om_whiteners = []
+        k_eff = min(whiten_k, C)
+        for g in range(G):
+            flat_g = ot_sub[:, :, :, g, :].reshape(-1, C)
+            # Use eig[1]-scaled shrinkage so loudness PC1 is normalized to unit scale
+            tmp_c = flat_g.astype(np.float64) - flat_g.astype(np.float64).mean(axis=0, keepdims=True)
+            cov_g = (tmp_c.T @ tmp_c) / max(len(tmp_c), 1)
+            eigs_g = np.sort(np.linalg.eigvalsh(cov_g))[::-1]
+            lam_g = float(max(whiten_lam_frac * float(eigs_g[min(1, len(eigs_g) - 1)]), 1e-4))
+            om_whiteners.append(PCAWhitener.fit(flat_g, k=k_eff, lam=lam_g, max_samples=6000, seed=seed + g))
+        if omar_stems is not None:
+            st_sub = np.asarray(omar_stems[sub], dtype=np.float32).mean(axis=3)  # (sub, S, 4, C)
+            if stem_active is not None:
+                act_sub = np.asarray(stem_active[sub], dtype=bool)
+                st_valid = st_sub[act_sub]
+            else:
+                st_valid = st_sub.reshape(-1, C)
+            if len(st_valid) >= 32:
+                st_whitener = PCAWhitener.fit(st_valid, k=min(192, C), lam=0.01, max_samples=6000, seed=seed + 10)
+        if mulan is not None:
+            mu_sub = np.asarray(mulan[sub], dtype=np.float32).reshape(-1, mulan.shape[-1])
+            mu_whitener = PCAWhitener.fit(mu_sub, k=min(256, mulan.shape[-1]), lam=1e-3, max_samples=6000, seed=seed + 20)
 
     for i0 in range(0, N, batch_size):
         i1 = min(N, i0 + batch_size)
         ot = np.asarray(omar_temporal[i0:i1], dtype=np.float32)  # (B, S, K, 3, C)
         B = ot.shape[0]
-        ot_n = _l2_norm(ot, axis=-1)
+
+        if om_whiteners is not None:
+            # Whiten per depth group -> L2-normalized (B, S, K, 3, k_eff)
+            ot_w = np.stack([om_whiteners[g].transform(ot[:, :, :, g, :], l2_norm=True) for g in range(G)], axis=3)
+            ot_n = ot_w
+            sec_raw = ot.mean(axis=2)  # (B, S, 3, C)
+            sec_mean = np.stack([om_whiteners[g].transform(sec_raw[:, :, g, :], l2_norm=True) for g in range(G)], axis=2)
+        else:
+            ot_n = _l2_norm(ot, axis=-1)
+            sec_mean = _l2_norm(ot.mean(axis=2), axis=-1)
 
         # 1. Bar-to-bar consecutive step cosine distance (1 - cos) per depth group
         if K >= 2:
@@ -80,7 +129,6 @@ def compute_dynamicity_features(
             out[i0:i1, 3:6] = dist_step.max(axis=2).mean(axis=1)        # step_max_g0..2
 
         # 2. Cross-section (early / peak / late) pairwise cosine divergence per depth group
-        sec_mean = _l2_norm(ot.mean(axis=2), axis=-1)                   # (B, S, 3, C)
         if S >= 2:
             pair_dists = []
             for a in range(S):
@@ -99,10 +147,14 @@ def compute_dynamicity_features(
                 flux_m = dn[:, :, 10]                                   # (B, S)
                 out[i0:i1, 11] = 0.5 * (mix_db.std(axis=1) + flux_m.std(axis=1))
 
-        # 4. Cross-section timbre drift within active stems
+        # 4. Cross-section timbre drift within active stems (in whitened stem space when available)
         if omar_stems is not None and S >= 2:
             st = np.asarray(omar_stems[i0:i1], dtype=np.float32)        # (B, S, 4, 3, C)
-            st_p = _l2_norm(st.mean(axis=3), axis=-1)                   # (B, S, 4, C)
+            st_avg = st.mean(axis=3)                                    # (B, S, 4, C)
+            if st_whitener is not None:
+                st_p = st_whitener.transform(st_avg, l2_norm=True)
+            else:
+                st_p = _l2_norm(st_avg, axis=-1)
             act = (
                 np.asarray(stem_active[i0:i1], dtype=bool)
                 if stem_active is not None
@@ -118,4 +170,17 @@ def compute_dynamicity_features(
                     den += both.sum(axis=-1)
             out[i0:i1, 10] = np.where(den > 0, num / np.maximum(den, 1.0), 0.0)
 
-    return np.nan_to_num(out, nan=0.0, posinf=0.0, neginf=0.0)
+        # 5. Cross-section divergence in whitened MuQ-MuLan space (semantic/genre evolution)
+        if mulan is not None and S >= 2:
+            mu_b = np.asarray(mulan[i0:i1], dtype=np.float32)           # (B, S, Dm)
+            mu_n = mu_whitener.transform(mu_b, l2_norm=True) if mu_whitener is not None else _l2_norm(mu_b, axis=-1)
+            m_dists = []
+            for a in range(S):
+                for b in range(a + 1, S):
+                    m_dists.append(np.clip(1.0 - (mu_n[:, a] * mu_n[:, b]).sum(axis=-1), 0.0, 2.0))
+            out[i0:i1, 12] = np.mean(m_dists, axis=0)
+
+    out = np.nan_to_num(out, nan=0.0, posinf=0.0, neginf=0.0)
+    if bounded_transform:
+        return rank_quantile_bounded(out)
+    return out
