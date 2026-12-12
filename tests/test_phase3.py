@@ -4,10 +4,8 @@ uncertainty/familiarity-gated residual anchor, generic-tag spam filtering, and z
 from __future__ import annotations
 
 import time
-from types import SimpleNamespace
 from unittest.mock import patch
 
-import numpy as np
 import pytest
 import torch
 from torch import nn
@@ -16,7 +14,7 @@ from eigenrhythm.audio.colab_dora import build_dora_splits, run_colab_dora
 from eigenrhythm.config import config_from_dict
 from eigenrhythm.db import connect
 from eigenrhythm.harvest.graph import extract_niche_tags, is_generic_tag, is_generic_tag_seed
-from eigenrhythm.model.data import EmbeddingStore, build_universe, load_store, make_labels
+from eigenrhythm.model.data import build_universe, load_store, make_labels
 from eigenrhythm.model.dora import (
     DoRALinear,
     dora_modules,
@@ -27,7 +25,6 @@ from eigenrhythm.model.dora import (
     save_dora_adapter,
     set_dora_enabled,
 )
-from eigenrhythm.model.perceiver import TasteEnsemble
 from eigenrhythm.model.recommend import rank_bucket
 from eigenrhythm.model.train import (
     VARIANTS,

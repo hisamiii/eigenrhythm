@@ -465,8 +465,14 @@ class EigenRhythmEncoderV1(nn.Module):
         aux_global = torch.cat([aux_stats.mean(dim=1), aux_stats.amax(dim=1)], dim=-1)  # (B, 8)
 
         # 2. Per-stem, per-token RMS activity gates (4 stems: drums, bass, other, vocals)
+        # Use relative per-segment loudness (clip-mean subtracted) so stem_active is strictly
+        # loudness-invariant while dynamics_head below keeps true raw loudness in aux_global.
         stems_only_h = stream_h[:, 1:5]  # (B, 4, K, d_model)
-        aux_k_exp = aux_seg.unsqueeze(1).expand(-1, 4, -1, -1)  # (B, 4, K, 4)
+        aux_seg_rel = torch.cat(
+            [aux_seg[:, :, 0:1] - aux_seg[:, :, 0:1].mean(dim=1, keepdim=True), aux_seg[:, :, 1:]],
+            dim=-1,
+        )
+        aux_k_exp = aux_seg_rel.unsqueeze(1).expand(-1, 4, -1, -1)  # (B, 4, K, 4)
         gate_in = torch.cat([stems_only_h, aux_k_exp], dim=-1)  # (B, 4, K, d_model + 4)
         stem_active_logits = self.stem_gate_head(gate_in).squeeze(-1).transpose(1, 2).contiguous()  # (B, K, 4)
         stem_active = torch.sigmoid(stem_active_logits)

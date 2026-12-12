@@ -170,14 +170,14 @@ def to_signed_maxsim_inputs(
     # Mix temporal tokens: (B, S, K, G=1, D)
     omar = stream_compact[:, :, 0, :, :].unsqueeze(3)
 
-    # 4 stem tokens active-weighted across K -> (B, S, 4, G=1, D)
+    # 4 stem tokens active-weighted across K -> (B, S, 4, G=1, D) (unit-norm active, exact 0 inactive)
     stems_k = stream_compact[:, :, 1:5, :, :]          # (B, S, 4, K, D)
     w = stem_active.transpose(-2, -1).unsqueeze(-1)    # (B, S, 4, K, 1)
     denom = w.sum(dim=3).clamp(min=1e-5)               # (B, S, 4, 1)
     stems_pooled = (stems_k * w).sum(dim=3) / denom    # (B, S, 4, D)
-    omar_stems = stems_pooled.unsqueeze(3)             # (B, S, 4, G=1, D)
-
     stem_act_chunk = stem_active.mean(dim=2) >= active_threshold  # (B, S, 4) bool
+    stems_pooled = torch.nn.functional.normalize(stems_pooled, dim=-1) * stem_act_chunk.unsqueeze(-1).float()
+    omar_stems = stems_pooled.unsqueeze(3)             # (B, S, 4, G=1, D)
     # Inject stem_active mean into dynamics_16[..., 4:8] so stem_energy_gate matches predicted activity
     raw_dyn = dynamics_16.clone()
     raw_dyn[..., 4:8] = stem_active.mean(dim=2).clamp(0.0, 1.0)
@@ -302,11 +302,13 @@ class EncoderV1Store:
             # (B, S, K, G=1, D)
             out["omar_temporal"] = streams[:, :, 0, :, :][:, :, :, None, :]
         if "omar_stems" in want and streams is not None and act_prob is not None:
-            # Active-weighted mean over K -> (B, S, 4, G=1, D)
+            # Active-weighted mean over K -> (B, S, 4, G=1, D) (unit-norm active, exact 0 inactive)
             stems_k = streams[:, :, 1:5, :, :]  # (B, S, 4, K, D)
             w = act_prob.transpose(0, 1, 3, 2)[..., None]  # (B, S, 4, K, 1)
             denom = np.maximum(w.sum(axis=3), 1e-5)
             pooled = (stems_k * w).sum(axis=3) / denom
+            act_mask = (act_prob.mean(axis=2) >= self.active_threshold)[..., None].astype(np.float32)
+            pooled = (pooled / np.maximum(np.linalg.norm(pooled, axis=-1, keepdims=True), 1e-8)) * act_mask
             out["omar_stems"] = pooled[:, :, :, None, :]
         if "stem_active" in want and act_prob is not None:
             out["stem_active"] = act_prob.mean(axis=2) >= self.active_threshold  # (B, S, 4) bool

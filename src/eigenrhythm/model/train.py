@@ -201,12 +201,20 @@ def apply_preview_domain_aug(
     omar_stems: torch.Tensor | None = None,
     stem_active: torch.Tensor | None = None,
     dynamics: torch.Tensor | None = None,
+    raw_dynamics: torch.Tensor | None = None,
 ):
     """30s-preview domain-gap augmentation: with probability `prob` per item, replace all S sections
     with jittered copies of one randomly chosen section so full-song multi-section training transfers
-    cleanly to 30s preview clips whose 3 windows are near-identical."""
+    cleanly to 30s preview clips whose 3 windows are near-identical.
+
+    Jitter is scaled relative to each tensor's per-coordinate signal std so low-variance embeddings
+    (e.g. unit-norm MuQ-MuLan) are never overwhelmed by noise.
+    """
     has_extra = (omar_stems is not None) or (stem_active is not None) or (dynamics is not None)
+    has_raw_dyn = raw_dynamics is not None
     if prob <= 0.0 or omar.shape[0] == 0 or omar.shape[1] <= 1:
+        if has_raw_dyn:
+            return omar, mulan, omar_stems, stem_active, dynamics, raw_dynamics
         if has_extra:
             return omar, mulan, omar_stems, stem_active, dynamics
         return omar, mulan
@@ -214,6 +222,8 @@ def apply_preview_domain_aug(
     dev = omar.device
     mask = torch.rand(B, device=dev, generator=generator) < prob
     if not mask.any():
+        if has_raw_dyn:
+            return omar, mulan, omar_stems, stem_active, dynamics, raw_dynamics
         if has_extra:
             return omar, mulan, omar_stems, stem_active, dynamics
         return omar, mulan
@@ -227,27 +237,35 @@ def apply_preview_domain_aug(
         o_rep = omar[sel, sec_idx].unsqueeze(1).expand(-1, S, -1, -1).clone()
     m_rep = mulan[sel, sec_idx].unsqueeze(1).expand(-1, S, -1).clone()
     if jitter_std > 0.0:
-        o_rep = o_rep + torch.empty_like(o_rep).normal_(0.0, jitter_std, generator=generator)
-        m_rep = m_rep + torch.empty_like(m_rep).normal_(0.0, jitter_std, generator=generator)
+        o_sd = float(omar.detach().std().clamp(min=1e-4).item())
+        m_sd = float(mulan.detach().std().clamp(min=1e-4).item())
+        o_rep = o_rep + torch.empty_like(o_rep).normal_(0.0, jitter_std * o_sd, generator=generator)
+        m_rep = m_rep + torch.empty_like(m_rep).normal_(0.0, jitter_std * m_sd, generator=generator)
     o_out[sel] = o_rep
     m_out[sel] = m_rep
-    if not has_extra:
+    if not has_extra and not has_raw_dyn:
         return o_out, m_out
     st_out = omar_stems.clone() if omar_stems is not None else None
     act_out = stem_active.clone() if stem_active is not None else None
     dyn_out = dynamics.clone() if dynamics is not None else None
+    raw_dyn_out = raw_dynamics.clone() if raw_dynamics is not None else None
     if st_out is not None:
         st_rep = omar_stems[sel, sec_idx].unsqueeze(1).expand(-1, S, -1, -1, -1).clone()
         if jitter_std > 0.0:
-            st_rep = st_rep + torch.empty_like(st_rep).normal_(0.0, jitter_std, generator=generator)
+            st_sd = float(omar_stems.detach().std().clamp(min=1e-4).item())
+            st_rep = st_rep + torch.empty_like(st_rep).normal_(0.0, jitter_std * st_sd, generator=generator)
         st_out[sel] = st_rep
     if act_out is not None:
         act_out[sel] = stem_active[sel, sec_idx].unsqueeze(1).expand(-1, S, -1)
     if dyn_out is not None:
         dyn_rep = dynamics[sel, sec_idx].unsqueeze(1).expand(-1, S, -1).clone()
         if jitter_std > 0.0:
-            dyn_rep = dyn_rep + torch.empty_like(dyn_rep).normal_(0.0, jitter_std * 0.5, generator=generator)
+            dn_sd = float(dynamics.detach().std().clamp(min=1e-4).item())
+            dyn_rep = dyn_rep + torch.empty_like(dyn_rep).normal_(0.0, jitter_std * 0.5 * dn_sd, generator=generator)
         dyn_out[sel] = dyn_rep
+    if raw_dyn_out is not None:
+        raw_dyn_out[sel] = raw_dynamics[sel, sec_idx].unsqueeze(1).expand(-1, S, -1)
+        return o_out, m_out, st_out, act_out, dyn_out, raw_dyn_out
     return o_out, m_out, st_out, act_out, dyn_out
 
 
@@ -302,15 +320,49 @@ def _device(cfg: Config) -> str:
 def fit_frozen_anchor(feats: Feats, lab: SplitLabels, use_mulan: bool = True,
                       k_protos: int = 8, proto_weight: float = 0.25,
                       proto_tau: float = 0.20, pure_actr: bool = False) -> dict[str, torch.Tensor]:
-    """fit calibrated frozen multi-prototype cosine anchor strictly on training items."""
+    """fit calibrated frozen multi-prototype cosine anchor strictly on training items.
+
+    Adaptively corrects raw representation pathologies when detected strictly on training items:
+      - If MuQ-MuLan exhibits cone anisotropy (`||mean(unit_mulan)||^2 > 0.15`), centers `mulan`
+        by its training mean before L2-normalization.
+      - If OMAR-RQ exhibits a dominant PC1 (explained variance > 0.30, e.g. 84.5% loudness PC1),
+        shrinks PC1 by 85% before L2-normalization.
+      - Down-weights OMAR (`0.25`) relative to MuQ-MuLan (`1.0`) when both are active.
+    """
     om_raw = feats.omar.float().mean(dim=2) if feats.omar.ndim == 5 else feats.omar.float()
     om_sec = om_raw.mean(dim=2)                                    # (N,S,od)
     anc_om_mu = om_sec.mean(dim=(0, 1), keepdim=True)
     anc_om_sd = om_sec.std(dim=(0, 1), keepdim=True) + 1e-6
-    om_n = F.normalize((om_sec - anc_om_mu) / anc_om_sd, dim=-1)
-    parts = [om_n]
+    om_z = (om_sec - anc_om_mu) / anc_om_sd
+    od = om_z.shape[-1]
+    anc_om_pc1 = torch.zeros(od, dtype=torch.float32)
+    om_pc1_shrink = 0.85
+    pc1_ratio = 0.0
+    if om_z.shape[0] >= 16:
+        om_flat = om_z.reshape(-1, od)
+        try:
+            _u, s_vals, v = torch.svd_lowrank(om_flat, q=1, niter=4)
+            total_energy = float(om_flat.pow(2).sum().item())
+            pc1_ratio = float((s_vals[0].item() ** 2) / max(total_energy, 1e-8))
+            if pc1_ratio > 0.30:
+                anc_om_pc1 = F.normalize(v[:, 0], dim=0)
+                proj1 = torch.einsum("bsd,d->bs", om_z, anc_om_pc1).unsqueeze(-1) * anc_om_pc1.view(1, 1, -1)
+                om_z = om_z - om_pc1_shrink * proj1
+        except Exception:  # noqa: BLE001
+            pass
+    om_n = F.normalize(om_z, dim=-1)
+    mu_raw = feats.mulan.float()
+    mu_unit_mean = F.normalize(mu_raw, dim=-1).mean(dim=(0, 1))
+    cone_anisotropy = float(mu_unit_mean.pow(2).sum().item())
+    if mu_raw.shape[0] >= 16 and cone_anisotropy > 0.15:
+        anc_mu_mu = mu_raw.mean(dim=(0, 1), keepdim=True)
+    else:
+        anc_mu_mu = torch.zeros((1, 1, mu_raw.shape[-1]), dtype=torch.float32)
+    downweight_om = use_mulan and (pc1_ratio > 0.30 or cone_anisotropy > 0.15 or mu_raw.shape[-1] >= 128)
+    om_w = 0.25 if downweight_om else 1.0
+    parts = [om_w * om_n]
     if use_mulan:
-        parts.append(F.normalize(feats.mulan.float(), dim=-1))
+        parts.append(F.normalize(mu_raw - anc_mu_mu, dim=-1))
     if feats.cf_emb is not None:
         cf_s = F.normalize(feats.cf_emb.float(), dim=-1).unsqueeze(1).expand(-1, om_n.shape[1], -1)
         parts.append(cf_s)
@@ -390,6 +442,9 @@ def fit_frozen_anchor(feats: Feats, lab: SplitLabels, use_mulan: bool = True,
     return {
         "anc_om_mu": anc_om_mu,
         "anc_om_sd": anc_om_sd,
+        "anc_om_pc1": anc_om_pc1,
+        "anc_om_weight": torch.tensor(float(om_w)),
+        "anc_mu_mu": anc_mu_mu,
         "anc_centroid": cent_t,
         "anc_protos": prot_t,
         "anc_mu": anc_mu,
@@ -810,7 +865,12 @@ def train_member(cfg: Config, feats: Feats, lab: SplitLabels, variant: Variant, 
         idx = np.concatenate([hi, lo])
         o, m, st, act, dn, raw_dn, cf, ac, acm = _fetch(idx, apply_ac_drop=True)
         if variant.preview_aug_prob > 0.0:
-            if st is not None or act is not None or dn is not None:
+            if raw_dn is not None:
+                o, m, st, act, dn, raw_dn = apply_preview_domain_aug(
+                    o, m, prob=variant.preview_aug_prob, jitter_std=variant.preview_aug_jitter,
+                    omar_stems=st, stem_active=act, dynamics=dn, raw_dynamics=raw_dn,
+                )
+            elif st is not None or act is not None or dn is not None:
                 o, m, st, act, dn = apply_preview_domain_aug(
                     o, m, prob=variant.preview_aug_prob, jitter_std=variant.preview_aug_jitter,
                     omar_stems=st, stem_active=act, dynamics=dn,
@@ -820,10 +880,18 @@ def train_member(cfg: Config, feats: Feats, lab: SplitLabels, variant: Variant, 
                     o, m, prob=variant.preview_aug_prob, jitter_std=variant.preview_aug_jitter
                 )
         if variant.noise_std > 0:
-            o = o + variant.noise_std * torch.randn_like(o)
-            m = m + variant.noise_std * torch.randn_like(m)
+            # Scale Gaussian jitter relative to per-tensor signal std so raw low-variance inputs
+            # are never drowned out, and mask stem noise strictly to active stems!
+            o_sd = o.detach().std().clamp(min=1e-4)
+            m_sd = m.detach().std().clamp(min=1e-4)
+            o = o + (variant.noise_std * o_sd) * torch.randn_like(o)
+            m = m + (variant.noise_std * m_sd) * torch.randn_like(m)
             if st is not None:
-                st = st + variant.noise_std * torch.randn_like(st)
+                st_sd = st.detach().std().clamp(min=1e-4)
+                st_noise = (variant.noise_std * st_sd) * torch.randn_like(st)
+                if act is not None:
+                    st_noise = st_noise * act.unsqueeze(-1).unsqueeze(-1).float()
+                st = st + st_noise
         lam = variant.grl_lambda_max * (2 / (1 + math.exp(-10 * step / total)) - 1) if variant.grl else 0.0
         with autocast_ctx(dev, cfg.get("model.amp", "auto")):
             out = model(
@@ -1043,6 +1111,9 @@ def train_ensemble(cfg: Config, feats: Feats, lab: SplitLabels, variant: Variant
         ens.residual_alpha.fill_(float(variant.residual_alpha))
         ens.anc_om_mu.copy_(anchor["anc_om_mu"])
         ens.anc_om_sd.copy_(anchor["anc_om_sd"])
+        ens.anc_om_pc1.copy_(anchor["anc_om_pc1"])
+        ens.anc_om_weight.copy_(anchor["anc_om_weight"])
+        ens.anc_mu_mu.copy_(anchor["anc_mu_mu"])
         ens.anc_centroid.copy_(anchor["anc_centroid"])
         ens.anc_protos.copy_(anchor["anc_protos"])
         ens.anc_mu.copy_(anchor["anc_mu"])
@@ -1139,7 +1210,10 @@ def load_ensemble(path: Path) -> tuple[TasteEnsemble, dict]:
                         arch=ck.get("arch", "perceiver"), **ck["kw"])
     ens.register_buffer("cal_mu", torch.zeros(ck["n"]))
     ens.register_buffer("cal_sd", torch.ones(ck["n"]))
-    ens.load_state_dict(ck["state"])
+    missing, unexpected = ens.load_state_dict(ck["state"], strict=False)
+    allowed_missing = {"anc_om_pc1", "anc_om_weight", "anc_om_pc1_shrink", "anc_mu_mu"}
+    if unexpected or (set(missing) - allowed_missing):
+        raise RuntimeError(f"incompatible ensemble checkpoint: missing={missing}, unexpected={unexpected}")
     ens.eval()
     return ens, ck["meta"]
 
@@ -1153,6 +1227,8 @@ def train_production(cfg: Config, variant_name: str = "full", train_session: boo
     cutoff = int(time.time()) + 1
     lab = make_labels(cfg, uni, cutoff)
     variant = VARIANTS[variant_name]
+    if variant.pu_debias:
+        lab = make_pu_labels(cfg, store, lab)
     dev = _device(cfg)
 
     projector = None

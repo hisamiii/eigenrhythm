@@ -477,7 +477,7 @@ def train_taste_projector(
         om_pool = om_all.mean(dim=(1, 2)).cpu().numpy()
         if len(mu_pool) >= 32:
             mu_w, _ = fit_whiten_matrix(mu_pool, k=min(256, mu_pool.shape[1]), lam=1e-3, seed=seed)
-            om_w, _ = fit_whiten_matrix(om_pool, k=min(256, om_pool.shape[1]), lam=0.05, seed=seed)
+            om_w, _ = fit_whiten_matrix(om_pool, k=min(256, om_pool.shape[1]), lam=0.05, drop_pc1=True, seed=seed)
             froz_np = np.concatenate([mu_w, 0.20 * om_w], axis=1)
             froz_np /= np.linalg.norm(froz_np, axis=1, keepdims=True) + 1e-8
             froz_all = torch.from_numpy(froz_np.astype(np.float32))

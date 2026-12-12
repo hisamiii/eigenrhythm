@@ -361,11 +361,12 @@ class TasteMember(nn.Module):
         z = torch.einsum("bkt,btd->bkd", att, v)  # (B, K, dim)
 
         tau = self.log_tau.exp().clamp(0.05, 5.0)
-        s = self.scale * (F.normalize(z, dim=-1) * p_norm).sum(-1) + self.proto_bias
+        scale = self.scale.abs().clamp(1.0, 12.0)
+        s = scale * (F.normalize(z, dim=-1) * p_norm).sum(-1) + self.proto_bias
         s_att = tau * torch.logsumexp(s / tau, dim=-1)
 
         v_norm = F.normalize(v, dim=-1)
-        tok_proto = self.scale * torch.einsum("btd,kd->btk", v_norm, p_norm) + self.proto_bias
+        tok_proto = scale * torch.einsum("btd,kd->btk", v_norm, p_norm) + self.proto_bias
         tok_scores = tau * torch.logsumexp(tok_proto / tau, dim=-1)  # (B, T_all)
 
         n_mix = S * K_t
@@ -392,9 +393,14 @@ class TasteMember(nn.Module):
         if self.use_chamfer:
             mb_n = F.normalize(self.moment_bank, dim=-1)
             sim_m = torch.einsum("btd,md->btm", v_norm, mb_n)
-            best_m = self.chamfer_tau * torch.logsumexp(sim_m / self.chamfer_tau, dim=-1)
+            best_m = self.chamfer_tau * (
+                torch.logsumexp(sim_m / self.chamfer_tau, dim=-1) - math.log(mb_n.shape[0])
+            )
             best_m = best_m.masked_fill(~tok_mask, -1e4)
-            chamfer_score = self.chamfer_tau * torch.logsumexp(best_m / self.chamfer_tau, dim=-1)
+            n_valid_t = tok_mask.float().sum(dim=-1).clamp(min=1.0)
+            chamfer_score = self.chamfer_tau * (
+                torch.logsumexp(best_m / self.chamfer_tau, dim=-1) - torch.log(n_valid_t)
+            )
             peak_appeal = peak_appeal + self.chamfer_weight.clamp(-1.0, 2.0) * chamfer_score
 
         # Energy-gated negative-prototype veto (soft-AND-NOT over mix + vocals stem)
@@ -409,8 +415,11 @@ class TasteMember(nn.Module):
             else:
                 v_cand_tok = v_norm[:, :n_mix]
                 v_cand_gate = tok_egate[:, :n_mix]
-            neg_sim = torch.einsum("btd,md->btm", v_cand_tok, np_norm) * v_cand_gate.unsqueeze(-1)
-            neg_max = neg_sim.max(dim=1).values  # (B, K_neg)
+            neg_raw = torch.einsum("btd,md->btm", v_cand_tok, np_norm)
+            active_v = v_cand_gate.unsqueeze(-1) > 1e-4
+            neg_gated = torch.where(active_v, neg_raw * v_cand_gate.unsqueeze(-1), torch.full_like(neg_raw, -1e4))
+            has_any_v = active_v.any(dim=1)
+            neg_max = torch.where(has_any_v, neg_gated.max(dim=1).values, torch.zeros_like(neg_raw[:, 0, :]))
             veto_per_p = F.softplus(self.neg_scale.abs().clamp(0.5, 10.0) * (neg_max - self.neg_thresh))
             lam_v = F.softplus(self.raw_veto_lambda).clamp(0.05, 2.5)
             max_veto = veto_per_p.mean(dim=-1)
@@ -493,6 +502,10 @@ class TasteEnsemble(nn.Module):
         self.register_buffer("residual_alpha", torch.tensor(1.0))
         self.register_buffer("anc_om_mu", torch.zeros(1, 1, od))
         self.register_buffer("anc_om_sd", torch.ones(1, 1, od))
+        self.register_buffer("anc_om_pc1", torch.zeros(od))
+        self.register_buffer("anc_om_weight", torch.tensor(0.25 if kw.get("use_mulan", True) else 1.0))
+        self.register_buffer("anc_om_pc1_shrink", torch.tensor(0.85))
+        self.register_buffer("anc_mu_mu", torch.zeros(1, 1, md))
         self.register_buffer("anc_centroid", torch.zeros(ad))
         self.register_buffer("anc_protos", torch.zeros(anchor_protos, ad))
         self.register_buffer("anc_mu", torch.tensor(0.0))
@@ -522,10 +535,16 @@ class TasteEnsemble(nn.Module):
         """return (calibrated frozen multi-prototype anchor score (B,), prototype familiarity max-cosine (B,))."""
         om_raw = omar.float().mean(dim=2) if omar.ndim == 5 else omar.float()
         om_s = (om_raw.mean(dim=2) - self.anc_om_mu) / self.anc_om_sd
+        if float(self.anc_om_pc1.norm().item()) > 0.5:
+            pc1 = F.normalize(self.anc_om_pc1.float(), dim=0)
+            proj1 = torch.einsum("bsd,d->bs", om_s, pc1).unsqueeze(-1) * pc1.view(1, 1, -1)
+            om_s = om_s - self.anc_om_pc1_shrink * proj1
         om_s = F.normalize(om_s, dim=-1)
-        parts = [om_s]
+        om_w = float(self.anc_om_weight.item()) if self.kw.get("use_mulan", True) else 1.0
+        parts = [om_w * om_s]
         if self.kw.get("use_mulan", True):
-            parts.append(F.normalize(mulan.float(), dim=-1))
+            mu_c = mulan.float() - self.anc_mu_mu
+            parts.append(F.normalize(mu_c, dim=-1))
         if self.kw.get("cf_dim", 0) > 0:
             if cf_emb is not None:
                 cf_s = F.normalize(cf_emb.float(), dim=-1).unsqueeze(1).expand(-1, om_s.shape[1], -1)

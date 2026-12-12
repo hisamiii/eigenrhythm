@@ -168,8 +168,9 @@ class CausalSessionTransformer(nn.Module):
         for blk in self.blocks:
             h = blk(h, pad_mask, rel_dt)
 
-        # Pick the last valid position per sequence
-        lengths = pad_mask.long().sum(dim=1).clamp(min=1) - 1
+        # Pick the last valid position per sequence (works for both left-aligned and right-aligned masks)
+        pos_idx = torch.arange(L, device=h.device).unsqueeze(0)
+        lengths = (pos_idx * pad_mask.long()).max(dim=1).values
         last_h = h[torch.arange(B, device=h.device), lengths]
         last_h = self.out_norm(last_h)
 
@@ -337,7 +338,9 @@ def train_session_encoder(
         sel = rng.choice(N, size=B, replace=N < B, p=sample_p)
         b_h = torch.from_numpy(h_idx[sel]).to(device)
         b_v = V_dev[b_h]                                        # (B, L, D)
-        b_v = b_v + 0.03 * torch.randn_like(b_v)
+        # Scale Gaussian jitter to unit-norm coordinate std (1 / sqrt(D)) so SNR <= 0.12 for all D
+        eff_noise_std = 0.12 / math.sqrt(item_dim)
+        b_v = F.normalize(b_v + eff_noise_std * torch.randn_like(b_v), dim=-1)
         b_ctx = torch.from_numpy(h_ctx[sel]).to(device)
         b_msk = torch.from_numpy(h_msk[sel]).to(device)
         b_ts = torch.from_numpy(h_ts[sel]).to(device)

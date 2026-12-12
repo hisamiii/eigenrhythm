@@ -647,7 +647,6 @@ def train_dora_split(
     print(f"[dora-remote] [{split_name}] epoch 00 (frozen) {json.dumps(ep0)}", flush=True)
 
     epochs = int(cfg.get("epochs", 7))
-    vram_gb = (torch.cuda.get_device_properties(0).total_memory / 1e9) if device.startswith("cuda") else 32.0
     batch_pairs = int(cfg.get("batch_pairs", 24))
     bg_batch = int(cfg.get("bg_batch", 12))
     steps_per_epoch = int(cfg.get("steps_per_epoch", 45))

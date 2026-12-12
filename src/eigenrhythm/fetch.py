@@ -22,7 +22,7 @@ from eigenrhythm.config import Config
 from eigenrhythm.db import connect
 from eigenrhythm.harvest.previews import HeardIndex
 from eigenrhythm.harvest.resolvers import _wait_for_slskd_file
-from eigenrhythm.harvest.slskd_client import Candidate, SlskdClient, rank_candidates
+from eigenrhythm.harvest.slskd_client import Candidate, SlskdClient
 from eigenrhythm.model.recommend import rank_bucket
 
 log = logging.getLogger(__name__)

@@ -15,6 +15,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -45,6 +46,32 @@ _BOT_GATE_MARKERS = ("captcha", "cloudflare", "403", "forbidden", "verify you ar
 def _is_gated_error(stderr: str) -> bool:
     low = (stderr or "").casefold()
     return any(m in low for m in _BOT_GATE_MARKERS)
+
+
+_PAGE_ARTIST_PREFIX_RE = re.compile(
+    r"^(?:discography\s+of|music\s*\|\s*|stream\s+)(.+)$", re.IGNORECASE
+)
+_PAGE_ARTIST_SUFFIX_RE = re.compile(
+    r"^(.+?)(?:\s*(?:\||-|–|—)\s*bandcamp|\s+music(?:\s*\|\s*listen.*)?)$", re.IGNORECASE
+)
+
+
+def _clean_page_artist(raw: str) -> str:
+    """Strip Bandcamp/SoundCloud page-title wrappers such as 'Discography of usao' -> 'usao'."""
+    s = (raw or "").strip()
+    if not s:
+        return ""
+    for _ in range(3):
+        prev = s
+        m = _PAGE_ARTIST_PREFIX_RE.match(s)
+        if m:
+            s = m.group(1).strip()
+        m2 = _PAGE_ARTIST_SUFFIX_RE.match(s)
+        if m2:
+            s = m2.group(1).strip()
+        if s == prev:
+            break
+    return s
 
 
 def insert_candidates_dedup(
@@ -307,7 +334,7 @@ def enumerate_ytdlp_page(
     if not raw_entries:
         return [], "no_entries"
 
-    page_artist = (data.get("uploader") or data.get("channel") or data.get("title") or "").strip()
+    page_artist = _clean_page_artist(data.get("uploader") or data.get("channel") or data.get("title") or "")
     out: list[dict] = []
     album_urls: list[str] = []
     for e in raw_entries[:max_tracks]:
@@ -325,7 +352,7 @@ def enumerate_ytdlp_page(
         if dur is not None and (float(dur) < 30 or float(dur) > 900):
             continue
         title = (e.get("track") or e.get("title") or "").strip()
-        artist = (e.get("artist") or e.get("uploader") or e.get("creator") or page_artist or "").strip()
+        artist = _clean_page_artist(e.get("artist") or e.get("uploader") or e.get("creator") or page_artist or "")
         # Bandcamp flat-playlist /track/<slug> entries often omit title; derive placeholder from URL slug
         if not title and "bandcamp.com/track/" in t_url_s.casefold():
             slug = t_url_s.rstrip("/").rsplit("/", 1)[-1].replace("-", " ").strip()

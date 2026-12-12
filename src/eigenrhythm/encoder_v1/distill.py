@@ -43,11 +43,13 @@ def cosine_smooth_l1_loss(
     cosine_weight: float = 0.7,
     l1_weight: float = 0.3,
 ) -> torch.Tensor:
-    """AM-RADIO-style joint cosine + normalized Smooth-L1 distillation loss along last dim."""
+    """AM-RADIO-style joint cosine + dimension-invariant Smooth-L1 distillation loss along last dim."""
     p_n = F.normalize(pred.float(), dim=-1)
     t_n = F.normalize(target.float(), dim=-1)
     cos_l = 1.0 - (p_n * t_n).sum(dim=-1)
-    l1_l = F.smooth_l1_loss(p_n, t_n, reduction="none", beta=0.1).mean(dim=-1)
+    # Scale unit-norm coordinates by sqrt(D) so Smooth-L1 stays O(1) across D=256/512/1024
+    scale_d = math.sqrt(float(p_n.shape[-1]))
+    l1_l = F.smooth_l1_loss(p_n * scale_d, t_n * scale_d, reduction="none", beta=0.5).mean(dim=-1)
     per_elem = cosine_weight * cos_l + l1_weight * l1_l
 
     if mask is not None:
@@ -59,32 +61,71 @@ def cosine_smooth_l1_loss(
     return per_elem.mean()
 
 
-def relational_affinity_loss(student_emb: torch.Tensor, teacher_emb: torch.Tensor) -> torch.Tensor:
-    """Preserve pairwise cosine similarity geometry inside the compact 256-d serving space."""
+def relational_affinity_loss(
+    student_emb: torch.Tensor,
+    teacher_emb: torch.Tensor,
+    *,
+    center_teacher: bool = True,
+) -> torch.Tensor:
+    """Preserve pairwise cosine similarity geometry inside the compact 256-d serving space.
+
+    Centers `teacher_emb` across the batch when `center_teacher=True` and `B >= 4` so anisotropic
+    teacher cones (e.g. raw MuQ-MuLan or loudness-dominated OMAR-RQ) do not collapse target affinities.
+    """
     if student_emb.shape[0] < 2:
         return student_emb.sum() * 0.0
     s_n = F.normalize(student_emb.float(), dim=-1)
-    t_n = F.normalize(teacher_emb.float(), dim=-1)
+    t = teacher_emb.float()
+    if center_teacher and t.shape[0] >= 4:
+        t = t - t.mean(dim=0, keepdim=True)
+    t_n = F.normalize(t, dim=-1)
     s_sim = s_n @ s_n.T
     t_sim = t_n @ t_n.T
     return F.mse_loss(s_sim, t_sim)
 
 
 class AMRadioMultiTeacherLoss(nn.Module):
-    """Uncertainty-weighted AM-RADIO multi-teacher distillation loss for Stage 1."""
+    """Prior-calibrated uncertainty-weighted AM-RADIO multi-teacher distillation loss for Stage 1.
+
+    Critical Phase 6d signal-math safeguards:
+      1. Prior teacher weights (`DEFAULT_TEACHER_WEIGHTS`) prioritize `mulan` (2.5) and
+         MuLan-primary `compact_rel` (1.5) over `mix_omar` (0.5) / `stem_omar` (0.5) so Stage 1
+         never spends 80% of its gradient budget matching raw OMAR-RQ's loudness PC1.
+      2. Tight `log_var_bounds=(-0.7, 1.5)` prevent an easy narrow-cone teacher from hijacking
+         uncertainty precision weights over an isotropic whitened teacher.
+      3. `compact_rel` preserves a MuQ-MuLan-primary (0.80) + OMAR (0.20) centered relational
+         affinity matrix instead of raw OMAR-RQ alone.
+    """
 
     TEACHER_KEYS = ("mix_omar", "stem_omar", "mulan", "stem_gate", "dynamics", "compact_rel")
+    DEFAULT_TEACHER_WEIGHTS: dict[str, float] = {
+        "mulan": 2.5,
+        "compact_rel": 1.5,
+        "stem_gate": 1.0,
+        "dynamics": 0.6,
+        "mix_omar": 0.5,
+        "stem_omar": 0.5,
+    }
 
     def __init__(
         self,
         *,
         use_uncertainty_weighting: bool = True,
+        teacher_weights: dict[str, float] | None = None,
         init_log_vars: dict[str, float] | None = None,
-        log_var_bounds: tuple[float, float] = (-2.0, 2.5),
+        log_var_bounds: tuple[float, float] = (-0.7, 1.5),
+        compact_rel_mulan_weight: float = 0.80,
+        center_relational_teachers: bool = True,
     ):
         super().__init__()
         self.use_uncertainty_weighting = bool(use_uncertainty_weighting)
         self.lo, self.hi = float(log_var_bounds[0]), float(log_var_bounds[1])
+        self.compact_rel_mulan_weight = float(compact_rel_mulan_weight)
+        self.center_relational_teachers = bool(center_relational_teachers)
+        self.teacher_weights = {
+            k: float((teacher_weights or {}).get(k, self.DEFAULT_TEACHER_WEIGHTS[k]))
+            for k in self.TEACHER_KEYS
+        }
         init = init_log_vars or {}
         self.log_vars = nn.ParameterDict({
             k: nn.Parameter(torch.tensor(float(init.get(k, 0.0)), dtype=torch.float32))
@@ -95,15 +136,17 @@ class AMRadioMultiTeacherLoss(nn.Module):
         total = None
         weights: dict[str, float] = {}
         for k, raw_l in losses.items():
+            prior_w = self.teacher_weights.get(k, 1.0)
             if self.use_uncertainty_weighting:
                 lv = self.log_vars[k].clamp(self.lo, self.hi)
                 prec = torch.exp(-lv)
+                eff_w = prior_w * prec
                 # Offset by -lo so uncertainty penalty stays >= 0 even when log_var < 0
-                term = prec * raw_l + 0.5 * (lv - self.lo)
-                weights[k] = float(prec.detach().item())
+                term = eff_w * raw_l + 0.5 * prior_w * (lv - self.lo)
+                weights[k] = float(eff_w.detach().item())
             else:
-                term = raw_l
-                weights[k] = 1.0
+                term = prior_w * raw_l
+                weights[k] = float(prior_w)
             total = term if total is None else (total + term)
         assert total is not None
         return total, weights
@@ -162,8 +205,9 @@ class AMRadioMultiTeacherLoss(nn.Module):
             pred_stems = t_mean[:, 1:5].mean(dim=2)  # (B, 4, 1024)
             l_stem = cosine_smooth_l1_loss(pred_stems, tgt_stems, mask=(act_chunk > 0.1))
 
-        # 3. MuQ-MuLan 512-d music-text distillation
-        l_mulan = cosine_smooth_l1_loss(out["mulan_emb"], targets["mulan"].float())
+        # 3. MuQ-MuLan 512-d music-text distillation (prefers pre-whitened target when provided)
+        tgt_mulan = targets.get("mulan_whitened", targets["mulan"]).float()
+        l_mulan = cosine_smooth_l1_loss(out["mulan_emb"], tgt_mulan)
 
         # 4. Per-stem, per-token RMS activity gate head (BCE + MSE against HTDemucs ground truth)
         bce_gate = F.binary_cross_entropy_with_logits(out["stem_active_logits"], act_k.clamp(0.0, 1.0))
@@ -175,9 +219,22 @@ class AMRadioMultiTeacherLoss(nn.Module):
         if "trajectory" in targets and targets["trajectory"] is not None:
             l_dyn = l_dyn + 0.5 * F.smooth_l1_loss(out["trajectory"], targets["trajectory"].float(), beta=0.1)
 
-        # 6. Compact 256-d relational geometry preservation against full-mix teacher space
+        # 6. Compact 256-d relational geometry preservation against MuQ-MuLan-primary + OMAR fusion
+        # (prevents compact serving bottleneck from collapsing onto raw OMAR-RQ loudness PC1!)
         compact_mix_pool = out["stream_compact"][:, 0].mean(dim=1)  # (B, 256)
-        l_rel = relational_affinity_loss(compact_mix_pool, mix_teacher_pool)
+        mu_rel = tgt_mulan
+        om_rel = targets.get("omar_mix_whitened", mix_teacher_pool).float()
+        if om_rel.ndim > 2:
+            om_rel = om_rel.reshape(B, -1, om_rel.shape[-1]).mean(dim=1)
+        if self.center_relational_teachers and B >= 4:
+            mu_rel = mu_rel - mu_rel.mean(dim=0, keepdim=True)
+            om_rel = om_rel - om_rel.mean(dim=0, keepdim=True)
+        w_mu = self.compact_rel_mulan_weight
+        w_om = max(0.0, 1.0 - w_mu)
+        fused_teacher_pool = torch.cat(
+            [w_mu * F.normalize(mu_rel, dim=-1), w_om * F.normalize(om_rel, dim=-1)], dim=-1
+        )
+        l_rel = relational_affinity_loss(compact_mix_pool, fused_teacher_pool, center_teacher=False)
 
         losses = {
             "mix_omar": l_mix,

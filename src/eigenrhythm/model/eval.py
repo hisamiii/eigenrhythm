@@ -33,7 +33,7 @@ import torch
 
 from eigenrhythm.config import Config
 from eigenrhythm.model.data import build_universe, load_store, make_labels
-from eigenrhythm.model.train import VARIANTS, Feats, ensemble_scores, make_pu_labels, train_ensemble
+from eigenrhythm.model.train import VARIANTS, Feats, ensemble_scores, train_ensemble
 
 log = logging.getLogger(__name__)
 

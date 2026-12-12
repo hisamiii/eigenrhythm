@@ -149,6 +149,7 @@ def main() -> None:
         start_step = int(st.get("step", 0))
         print(f"[p7] resumed from step={{start_step}}", flush=True)
 
+    anchor_model = None
     if CFG["stage"] == "stage1":
         criterion = AMRadioMultiTeacherLoss(use_uncertainty_weighting=True).to(device)
     else:
@@ -156,6 +157,16 @@ def main() -> None:
             anchor_weight=float(CFG["anchor_weight"]),
             svd_weight=float(CFG["svd_weight"]),
         ).to(device)
+        anchor_model = build_encoder_v1(CFG["tier"], with_teacher_heads=False).to(device)
+        anchor_p = WORK / "anchor.pt"
+        if anchor_p.exists():
+            ast = torch.load(anchor_p, map_location="cpu", weights_only=True)
+            anchor_model.load_state_dict(ast["model"], strict=False)
+        else:
+            anchor_model.load_state_dict(model.state_dict(), strict=False)
+        anchor_model.eval()
+        for p in anchor_model.parameters():
+            p.requires_grad_(False)
 
     params = list(model.parameters()) + list(criterion.parameters())
     opt = torch.optim.AdamW(params, lr=float(CFG["lr"]), weight_decay=float(CFG["weight_decay"]))
@@ -197,7 +208,13 @@ def main() -> None:
                         continue
                     oa = {{k: v[:half] for k, v in out.items()}}
                     ob = {{k: v[half : 2 * half] for k, v in out.items()}}
-                    loss, metrics = criterion(oa, ob)
+                    anchor_a = anchor_b = None
+                    if anchor_model is not None:
+                        with torch.no_grad():
+                            a_out = anchor_model(audio[: 2 * half], return_teacher=False)
+                            anchor_a = {{k: v[:half] for k, v in a_out.items()}}
+                            anchor_b = {{k: v[half : 2 * half] for k, v in a_out.items()}}
+                    loss, metrics = criterion(oa, ob, anchor_a=anchor_a, anchor_b=anchor_b)
             (loss / accum).backward()
             if (step + 1) % accum == 0:
                 torch.nn.utils.clip_grad_norm_(params, 1.0)
@@ -318,6 +335,8 @@ def run_colab_encoder_train(
 
         if plan["resume_ckpt"] and Path(plan["resume_ckpt"]).exists():
             _colab(cfg, "upload", "-s", sess, plan["resume_ckpt"], f"{REMOTE}/resume.pt")
+        if tcfg.anchor_ckpt and Path(tcfg.anchor_ckpt).exists():
+            _colab(cfg, "upload", "-s", sess, tcfg.anchor_ckpt, f"{REMOTE}/anchor.pt")
 
         for sp in sorted(Path(shard_dir).glob(tcfg.shard_glob)):
             _colab(cfg, "upload", "-s", sess, str(sp), f"{REMOTE}/shards/{sp.name}")

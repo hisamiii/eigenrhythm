@@ -267,8 +267,11 @@ class SignedMaxSimMember(nn.Module):
             else:
                 v_tok = z_norm[:, :n_mix]
                 v_gate = tok_egate[:, :n_mix]
-            neg_sim = torch.einsum("btd,md->btm", v_tok, p_neg) * v_gate.unsqueeze(-1)
-            neg_max = neg_sim.max(dim=1).values  # (B, K_neg)
+            neg_raw = torch.einsum("btd,md->btm", v_tok, p_neg)
+            active_v = v_gate.unsqueeze(-1) > 1e-4
+            neg_gated = torch.where(active_v, neg_raw * v_gate.unsqueeze(-1), torch.full_like(neg_raw, -1e4))
+            has_any_v = active_v.any(dim=1)
+            neg_max = torch.where(has_any_v, neg_gated.max(dim=1).values, torch.zeros_like(neg_raw[:, 0, :]))
             veto_p = F.softplus(self.neg_scale.abs().clamp(0.5, 10.0) * (neg_max - self.neg_thresh))
             lam_v = F.softplus(self.raw_veto_lambda).clamp(0.05, 2.5)
             max_veto = veto_p.mean(dim=-1)

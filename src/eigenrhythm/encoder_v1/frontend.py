@@ -132,6 +132,8 @@ class StereoMultiResFrontend(nn.Module):
         n_mels_side: int = 48,
         n_cqt_bins: int = 84,
         n_energy_feats: int = 12,
+        normalize_loudness: bool = True,
+        target_rms: float = 0.1,
     ):
         super().__init__()
         self.sample_rate = int(sample_rate)
@@ -142,6 +144,8 @@ class StereoMultiResFrontend(nn.Module):
         self.n_mels_side = int(n_mels_side)
         self.n_cqt_bins = int(n_cqt_bins)
         self.n_energy_feats = int(n_energy_feats)
+        self.normalize_loudness = bool(normalize_loudness)
+        self.target_rms = float(target_rms)
         self.out_channels = self.n_mels_mid + self.n_mels_side + self.n_cqt_bins + self.n_energy_feats
 
         self.register_buffer("win_short", torch.hann_window(self.n_fft_short), persistent=False)
@@ -291,8 +295,23 @@ class StereoMultiResFrontend(nn.Module):
             aux_stats: `(B, T_frames, 4)` frame-level `[log_rms, crest, flux, stereo_width]`.
         """
         st = ensure_stereo(audio)  # (B, 2, T)
-        left = st[:, 0, :]
-        right = st[:, 1, :]
+        raw_mid = 0.5 * (st[:, 0, :] + st[:, 1, :])
+
+        # Loudness-invariant input normalization for semantic/stem/backbone features (target RMS -20 dBFS)
+        # while preserving true raw clip loudness in aux_stats[..., 0] for the dedicated dynamics head.
+        if self.normalize_loudness:
+            clip_rms = torch.sqrt(raw_mid.pow(2).mean(dim=-1, keepdim=True) + 1e-8)  # (B, 1)
+            norm_gain = torch.where(
+                clip_rms > 1e-5,
+                self.target_rms / clip_rms.clamp(min=1e-5),
+                torch.ones_like(clip_rms),
+            ).clamp(0.01, 100.0)
+            st_in = st * norm_gain.unsqueeze(-1)
+        else:
+            st_in = st
+
+        left = st_in[:, 0, :]
+        right = st_in[:, 1, :]
         mid = 0.5 * (left + right)
         side = 0.5 * (left - right)
 
@@ -317,6 +336,14 @@ class StereoMultiResFrontend(nn.Module):
         energy_feats, aux_stats = self._frame_energy_crest(
             left, right, mid, side, mid_pwr, side_pwr, mid_mel
         )
+
+        # Restore raw un-normalized frame log-RMS into aux_stats[..., 0] so dynamics_head keeps true mix_db
+        if self.normalize_loudness:
+            t_use = n_frames * self.hop_length
+            raw_sq = raw_mid[:, :t_use].pow(2).unsqueeze(1)
+            raw_rms_f = torch.sqrt(F.avg_pool1d(raw_sq, kernel_size=self.hop_length, stride=self.hop_length).squeeze(1) + 1e-7)
+            raw_log_rms = torch.log(raw_rms_f + 1e-5) / 10.0
+            aux_stats = torch.cat([raw_log_rms.unsqueeze(-1), aux_stats[:, :, 1:]], dim=-1)
 
         # Concatenate all 240 acoustic channels and normalize per frame
         cat = torch.cat([mid_mel, side_mel, cqt_log, energy_feats], dim=-1)  # (B, Frames, 240)

@@ -151,11 +151,16 @@ class WhitenedCFProjector(nn.Module):
         noise_std: float = 0.0,
     ) -> torch.Tensor:
         if self.training and noise_std > 0.0:
-            # All inputs are already unit-norm whitened / standardized -> safe calibrated jitter!
-            mu_sharp = mu_sharp + float(noise_std) * torch.randn_like(mu_sharp)
-            mu_smooth = mu_smooth + float(noise_std) * torch.randn_like(mu_smooth)
-            omar_w = omar_w + float(noise_std) * torch.randn_like(omar_w)
-            stems_w = stems_w + float(noise_std) * torch.randn_like(stems_w)
+            # Scale jitter relative to each input's per-coordinate std (1/sqrt(D) for unit-norm views)
+            # so noise/signal ratio stays strictly calibrated (<= noise_std) regardless of embedding dim!
+            def _rel_jitter(t: torch.Tensor) -> torch.Tensor:
+                t_sd = t.detach().std().clamp(min=1e-4)
+                return F.normalize(t + (float(noise_std) * t_sd) * torch.randn_like(t), dim=-1)
+
+            mu_sharp = _rel_jitter(mu_sharp)
+            mu_smooth = _rel_jitter(mu_smooth)
+            omar_w = _rel_jitter(omar_w)
+            stems_w = _rel_jitter(stems_w)
         a = torch.sigmoid(self.skip_w)
         base = F.normalize(a * mu_sharp + (1.0 - a) * mu_smooth, dim=-1)
         if self.skip_proj is not None:
@@ -180,7 +185,7 @@ def train_whitened_cf_projector(
     batch_size: int = 256,
     lr: float = 1.2e-3,
     geo_weight: float = 0.45,
-    noise_std: float = 0.035,
+    noise_std: float = 0.12,
     device: str = "cpu",
     seed: int = 7,
 ) -> tuple[WhitenedCFProjector, np.ndarray]:

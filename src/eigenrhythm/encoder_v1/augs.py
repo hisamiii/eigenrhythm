@@ -176,7 +176,7 @@ def apply_eq_tilt(
     _B, _C, T = x.shape
     spec = torch.fft.rfft(x, dim=-1)
     n_f = spec.shape[-1]
-    freqs = torch.linspace(20.0, sample_rate / 2.0, n_f, device=x.device, dtype=x.dtype)
+    freqs = torch.linspace(0.0, sample_rate / 2.0, n_f, device=x.device, dtype=x.dtype).clamp(min=20.0)
     # Pivot around 1 kHz on log-frequency scale
     log_pos = torch.log2(freqs / 1000.0) / math.log2((sample_rate / 2.0) / 1000.0)
     gain_db = torch.clamp(log_pos, -1.0, 1.0) * (float(tilt_db) * 0.5)

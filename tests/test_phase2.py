@@ -6,7 +6,6 @@ from __future__ import annotations
 
 import pickle
 import time
-from pathlib import Path
 from unittest.mock import patch
 
 import httpx
@@ -20,17 +19,14 @@ from eigenrhythm.config import config_from_dict
 from eigenrhythm.db import connect
 from eigenrhythm.harvest.graph import (
     MusicBrainzClient,
-    extract_niche_tags,
     harvest_graph,
     seed_labels_from_db,
 )
 from eigenrhythm.harvest.previews import HeardIndex, Http
 from eigenrhythm.harvest.slskd_client import SlskdClient
 from eigenrhythm.harvest.slskd_neighbors import (
-    discover_peer_neighbors,
     harvest_slskd_neighbors,
     parse_shared_path,
-    sample_peer_tracks,
 )
 from eigenrhythm.ingest.lastfm import import_csv, read_csv
 from eigenrhythm.ingest.quodlibet import import_quodlibet

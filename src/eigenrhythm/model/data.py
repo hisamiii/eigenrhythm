@@ -408,7 +408,7 @@ def make_labels(cfg: Config, uni: Universe, cutoff: int, exclude_artists: set[st
     for j, i in enumerate(keep):
         if uni.source[i] == 0:
             tid = int(uni.keys[i].split(":")[1])
-            pc[tid] = int(n_plays[j])
+            pc[tid] = int(total_plays[j])
             folder_of[tid] = uni.group[i]
     hn_ids = _hard_negs(pc, folder_of, int(cfg.get("listening.hard_negative_max_plays", 1)),
                         int(cfg.get("listening.hard_negative_sibling_min_plays", 5)))
