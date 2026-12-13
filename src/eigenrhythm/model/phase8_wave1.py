@@ -27,6 +27,7 @@ import math
 import os
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
+from typing import Any
 
 import numpy as np
 import scipy.linalg
@@ -448,6 +449,33 @@ class InductiveLowRankCFProjector(nn.Module):
         return z_unit
 
 
+class _Entmax15FenchelYoungLoss(torch.autograd.Function):
+    """Exact 1.5-Entmax Fenchel-Young loss (`W1-FK-1` fix: strictly live grad `p - e_y` whenever `p_y < 1`)."""
+
+    @staticmethod
+    def forward(ctx: Any, logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
+        p = _entmax15(logits, dim=-1)
+        # Fenchel-Young loss: Omega*(z) - <z, e_y> where Omega*(z) = <p, z> + H_1.5(p),
+        # with Tsallis 1.5-entropy H_1.5(p) = (1 - sum(p^1.5)) / (1.5 * 0.5) = (4/3)*(1 - sum(p^1.5)).
+        omega_star = (p * logits).sum(dim=-1) + (4.0 / 3.0) * (1.0 - (p.clamp(min=0.0) ** 1.5).sum(dim=-1))
+        z_y = logits.gather(1, targets.unsqueeze(1)).squeeze(1)
+        ctx.save_for_backward(p, targets)
+        return (omega_star - z_y).clamp(min=0.0).mean()
+
+    @staticmethod
+    def backward(ctx: Any, grad_output: torch.Tensor) -> tuple[torch.Tensor, None]:
+        p, targets = ctx.saved_tensors
+        B = p.shape[0]
+        grad_z = p.clone()
+        grad_z.scatter_add_(1, targets.unsqueeze(1), -torch.ones((B, 1), dtype=p.dtype, device=p.device))
+        return grad_z * (grad_output / float(max(B, 1))), None
+
+
+def entmax15_fenchel_young_loss(logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
+    """Compute exact 1.5-Entmax Fenchel-Young loss with non-vanishing gradient `p - e_y`."""
+    return _Entmax15FenchelYoungLoss.apply(logits, targets)
+
+
 @torch.no_grad()
 def _eval_inductive_artist_val_auc(
     model: InductiveLowRankCFProjector,
@@ -649,13 +677,14 @@ def train_inductive_cf_projector(
         sig_mat = sig_mat.masked_fill(same_art, 0.0)
         loss_sig = sig_mat.sum() / float(max(B, 1))
 
-        # 2. Symmetric InfoNCE / LSEPair / SEMCo 1.5-entmax
+        # 2. Symmetric InfoNCE / LSEPair / SEMCo 1.5-entmax Fenchel-Young
         if use_entmax:
             inf_logits = sim.masked_fill(same_art, -1e4)
-            p_row = _entmax15(inf_logits, dim=1)
-            p_col = _entmax15(inf_logits.T, dim=1)
-            # Sparse margin loss encouraging diagonal probability mass under 1.5-entmax
-            loss_nce = 0.5 * (-(p_row.diagonal().clamp(min=1e-6).log()).mean() - (p_col.diagonal().clamp(min=1e-6).log()).mean())
+            tgt = torch.arange(B, device=device)
+            loss_nce = 0.5 * (
+                entmax15_fenchel_young_loss(inf_logits, tgt)
+                + entmax15_fenchel_young_loss(inf_logits.T, tgt)
+            )
         elif use_lsepair:
             # LSEPair (`2602.12727`): log-sum-exp smooth hard-negative aggregation with FALCON weights
             log_neg_w = torch.log(neg_w_mat.clamp(min=1e-4))
@@ -782,17 +811,31 @@ class XViewRankFuser:
         self.k_overlap = int(k_overlap)
 
     @staticmethod
-    def _compute_overlap_codes(z_views: list[np.ndarray], k_overlap: int) -> np.ndarray:
+    def _compute_overlap_codes(
+        z_views: list[np.ndarray],
+        k_overlap: int,
+        candidate_pools: list[np.ndarray] | None = None,
+    ) -> np.ndarray:
         """Return `(U, N)` integer bitmask in `[0, 2^V)` indicating Top-`k_overlap` view membership."""
         V = len(z_views)
         U, N = z_views[0].shape
-        k_eff = min(int(k_overlap), max(N - 1, 1))
         codes = np.zeros((U, N), dtype=np.int32)
-        for vi in range(V):
-            sc = z_views[vi]
-            # Per-row threshold at k_eff-th largest score
-            thresh = np.partition(sc, N - k_eff, axis=1)[:, N - k_eff : N - k_eff + 1]
-            codes |= (sc >= thresh).astype(np.int32) << vi
+        if candidate_pools is not None:
+            for ui in range(U):
+                pool = candidate_pools[ui]
+                if len(pool) == 0:
+                    continue
+                k_eff = min(int(k_overlap), max(len(pool) - 1, 1))
+                for vi in range(V):
+                    sc_p = z_views[vi][ui, pool]
+                    th = float(np.partition(sc_p, len(pool) - k_eff)[len(pool) - k_eff])
+                    codes[ui, pool] |= (sc_p >= th).astype(np.int32) << vi
+        else:
+            k_eff = min(int(k_overlap), max(N - 1, 1))
+            for vi in range(V):
+                sc = z_views[vi]
+                thresh = np.partition(sc, N - k_eff, axis=1)[:, N - k_eff : N - k_eff + 1]
+                codes |= (sc >= thresh).astype(np.int32) << vi
         return codes
 
     @classmethod
@@ -807,45 +850,57 @@ class XViewRankFuser:
         l2_reg: float = 50.0,
         bonus_shrink: float = 150.0,
         nonneg_weights: bool = True,
+        seed: int = 7,
     ) -> "XViewRankFuser":
-        """Fit closed-form `RidgeRank` weights + shrinkage `XViewRank` overlap bonuses strictly on val."""
+        """Fit closed-form `RidgeRank` weights + unbiased `XViewRank` overlap bonuses (`W1-FK-2` fix)."""
         V = len(val_view_scores)
         z_views = [zscore_rows(v) for v in val_view_scores]
-        codes = cls._compute_overlap_codes(z_views, k_overlap)
+        codes = cls._compute_overlap_codes(z_views, k_overlap, candidate_pools=val_candidate_pools)
         n_cells = 1 << V
+        rng = np.random.default_rng(seed)
 
-        # Build compact candidate rows (all positives + top-k_sample union negatives per val user)
+        # 1. Fit RidgeRank linear weights on top-k_sample + positives
         X_rows: list[np.ndarray] = []
-        C_rows: list[np.ndarray] = []
         y_rows: list[np.ndarray] = []
+        # 2. Fit XViewRank overlap-cell bonuses strictly on UNBIASED full-pool / uniform samples
+        #    so cell 0 has ZERO positive-only sampling bias (`W1-FK-2` fix)!
+        X_ub_rows: list[np.ndarray] = []
+        C_ub_rows: list[np.ndarray] = []
+        y_ub_rows: list[np.ndarray] = []
         avg_sc = sum(z_views) / float(V)
 
         for ui, (tgts, pool) in enumerate(zip(val_targets, val_candidate_pools)):
             if not tgts or len(pool) == 0:
                 continue
+            tg_arr = np.fromiter(tgts, dtype=np.int64, count=len(tgts))
             k_eff = min(int(k_sample), len(pool))
             top_p = pool[np.argpartition(-avg_sc[ui, pool], k_eff - 1)[:k_eff]] if len(pool) > k_eff else pool
-            sel = np.unique(np.concatenate([top_p, np.fromiter(tgts, dtype=np.int64, count=len(tgts))]))
-            # Keep only items in pool
-            in_p = np.isin(sel, pool)
-            sel = sel[in_p]
+            sel = np.unique(np.concatenate([top_p, tg_arr]))
+            sel = sel[np.isin(sel, pool)]
             if len(sel) == 0:
                 continue
-            yv = np.isin(sel, np.fromiter(tgts, dtype=np.int64, count=len(tgts))).astype(np.float32)
+            yv = np.isin(sel, tg_arr).astype(np.float32)
             if yv.sum() <= 0:
                 continue
-            # Center targets within user for ranking-focused RidgeRank readout (`2609.34192`)
             yv_c = yv - yv.mean()
             xv = np.stack([z_views[vi][ui, sel] for vi in range(V)], axis=1)
             X_rows.append(xv)
-            C_rows.append(codes[ui, sel])
             y_rows.append(yv_c)
+
+            # Unbiased pool sample for overlap bonuses (uniform subsample of pool if large, no forced pos bias!)
+            if len(pool) <= 800:
+                ub = pool
+            else:
+                ub = rng.choice(pool, size=800, replace=False)
+            y_ub = np.isin(ub, tg_arr).astype(np.float32)
+            X_ub_rows.append(np.stack([z_views[vi][ui, ub] for vi in range(V)], axis=1))
+            C_ub_rows.append(codes[ui, ub])
+            y_ub_rows.append(y_ub - y_ub.mean())
 
         if not X_rows:
             return cls(V, np.ones(V, dtype=np.float32) / float(V), np.zeros(n_cells, dtype=np.float32), k_overlap=k_overlap)
 
         X_mat = np.concatenate(X_rows, axis=0).astype(np.float64)
-        C_vec = np.concatenate(C_rows, axis=0)
         y_vec = np.concatenate(y_rows, axis=0).astype(np.float64)
 
         # 1. Closed-form RidgeRank linear weights over views
@@ -860,18 +915,21 @@ class XViewRankFuser:
         else:
             w = w / w_sum
 
-        # 2. Shrinkage-regularized overlap-cell residual bonus (XViewRank)
-        pred_lin = X_mat @ w
-        # Scale pred_lin to target variance so residual bonus is on z-score scale
-        alpha_sc = float((pred_lin @ y_vec) / max(float(pred_lin @ pred_lin), 1e-8))
-        resid = (y_vec - alpha_sc * pred_lin) / max(alpha_sc, 1e-4)
+        # 2. Shrinkage-regularized overlap-cell residual bonus on unbiased pool sample
+        # Scale residual by target std (NOT 1/alpha_sc, which explodes to 1000x under null targets!)
+        X_ub = np.concatenate(X_ub_rows, axis=0).astype(np.float64)
+        C_ub = np.concatenate(C_ub_rows, axis=0)
+        y_ub_v = np.concatenate(y_ub_rows, axis=0).astype(np.float64)
+        pred_ub = X_ub @ w
+        alpha_sc = max(float((pred_ub @ y_ub_v) / max(float(pred_ub @ pred_ub), 1e-8)), 0.0)
+        y_sd = max(float(y_ub_v.std()), 0.05)
+        resid = (y_ub_v - alpha_sc * pred_ub) / y_sd
         bonus = np.zeros(n_cells, dtype=np.float64)
         for c in range(n_cells):
-            m = C_vec == c
+            m = C_ub == c
             cnt = int(m.sum())
             if cnt > 0:
                 bonus[c] = float(resid[m].sum()) / (float(cnt) + float(bonus_shrink))
-        # Clamp overlap bonus cleanly so rare cells never destabilize rankings
         bonus = np.clip(bonus - float(bonus[0]), -0.35, 0.50)
         return cls(V, w.astype(np.float32), bonus.astype(np.float32), k_overlap=k_overlap)
 
@@ -1452,8 +1510,10 @@ WAVE1_S2_CLEAN_FEATURES: tuple[str, ...] = (
     "within_art_rank_inv",
 )
 
-# Indices of CF-dependent features masked during 35% CF-modality dropout (`VLM2Rec` / `MAMEX`)
-WAVE1_CF_FEATURE_INDICES: tuple[int, ...] = (3, 4, 10, 11, 12, 17, 18, 21, 30, 32, 34, 38)
+# Indices of CF-dependent features masked during 35% CF-modality dropout (`VLM2Rec` / `MAMEX`).
+# Includes ALL CF-derived proxies (`W1-BUG-1` fix): `stage1_gap_top1` (2), `ridge_view_std` (9),
+# `post_sigma_z` (25), `post_t_stat_z` (26, corr=0.9997 with `cf_s_ridge_z`!), and `within_art_rank_inv` (42).
+WAVE1_CF_FEATURE_INDICES: tuple[int, ...] = (2, 3, 4, 9, 10, 11, 12, 17, 18, 21, 25, 26, 30, 32, 34, 38, 42)
 
 
 @torch.no_grad()
@@ -1949,8 +2009,10 @@ def train_glop_mlp500(
             ab = A_t[idx] if A_t is not None else None
             vm = (ab >= 0) if ab is not None else None
 
-            # CF-modality dropout (`VLM2Rec`/`MAMEX`, FM-3 anti-collapse):
-            # On `cf_dropout_prob` of training users, zero CF columns and replace stage1_z with pure audio!
+            # CF-modality dropout (`VLM2Rec`/`MAMEX`, FM-3 + W1-BUG-1 anti-collapse):
+            # On `cf_dropout_prob` of training users, zero ALL CF columns & CF-derived proxies,
+            # and replace `stage1_z` (0), `stage1_global_z` (1), `stage1_gap_top1` (2), and
+            # `post_t_stat_z` (26) with pure audio!
             if cf_dropout_prob > 0.0 and valid_cf_idx:
                 drop_u = torch.rand(xb.shape[0]) < float(cf_dropout_prob)
                 if drop_u.any():
@@ -1958,8 +2020,13 @@ def train_glop_mlp500(
                         xb[drop_u, :, ci] = 0.0
                     if PA_t is not None:
                         pab = PA_t[idx]
-                        xb[drop_u, :, 0] = pab[drop_u]
-                        xb[drop_u, :, 1] = pab[drop_u]
+                        pa_d = pab[drop_u]
+                        xb[drop_u, :, 0] = pa_d
+                        xb[drop_u, :, 1] = pa_d
+                        if F_dim > 2:
+                            xb[drop_u, :, 2] = pa_d - pa_d.max(dim=1, keepdim=True).values
+                        if F_dim > 26:
+                            xb[drop_u, :, 26] = pa_d
 
             logits = model(xb)
             ips_b = None
@@ -2080,6 +2147,12 @@ def decoupled_within_artist_pick(
     cap = max(int(max_per_artist), 1)
     w_a = float(np.clip(w_within_audio, 0.0, 1.0))
 
+    # Precompute global-pool z-scores (`W1-BUG-6` fix: prevents 2-track artist `[+1, -1]` degeneracy!)
+    pool_d = discovery_scores[pool].astype(np.float64)
+    pool_a = pure_audio_scores[pool].astype(np.float64)
+    d_mu, d_sd = float(pool_d.mean()), float(pool_d.std()) + 1e-6
+    a_mu, a_sd = float(pool_a.mean()), float(pool_a.std()) + 1e-6
+
     for a, g_list in art_groups.items():
         if len(g_list) == 1:
             g0 = g_list[0]
@@ -2091,8 +2164,8 @@ def decoupled_within_artist_pick(
         arr_g = np.asarray(g_list, dtype=np.int64)
         d_s = discovery_scores[arr_g].astype(np.float64)
         a_s = pure_audio_scores[arr_g].astype(np.float64)
-        d_z = (d_s - d_s.mean()) / (d_s.std() + 1e-6)
-        a_z = (a_s - a_s.mean()) / (a_s.std() + 1e-6)
+        d_z = (d_s - d_mu) / d_sd
+        a_z = (a_s - a_mu) / a_sd
         comb = (1.0 - w_a) * d_z + w_a * a_z
         w_ord = arr_g[np.argsort(-comb, kind="mergesort")]
 

@@ -483,25 +483,41 @@ def combine_track_and_artist_coherence(
     n_other = compute_artist_other_counts(track_artist_id)
     has_sib = n_other > 0.0
     if variance_preserve and np.any(has_sib):
-        # Z-score LOO artist scores across the full catalog (preserving multi-track mean offset!)
-        # and normalize each track by exact analytical std sqrt(1 + beta_eff^2 + 2*beta_eff*rho_ta)
-        # so thin (1-track) and deep (50-track) artists share exact unit variance (zero count-variance inflation!).
+        # Depth-conditioned variance normalization (`W1-BUG-2` / `FM-2` fix):
+        # Averaging `n_other` sibling tracks shrinks track noise and inflates `std(ar)` by up to
+        # 2.3x on deep mainstream artists (`16+` tracks). Standardize `ar_scores` per depth bucket
+        # BEFORE combining with `tz` via exact analytical std `sqrt(1 + b^2 + 2*b*rho_ta)` so every
+        # artist-depth bucket shares identical unit variance (zero depth-variance inflation!).
         az = zscore_rows(ar_scores)
+        depth_bins = (
+            (n_other == 1.0),
+            (n_other == 2.0),
+            (n_other >= 3.0) & (n_other <= 5.0),
+            (n_other >= 6.0) & (n_other <= 15.0),
+            (n_other >= 16.0),
+        )
+        az_dn = az.copy()
+        for bmask in depth_bins:
+            if int(bmask.sum()) >= 8:
+                sub = az[:, bmask]
+                sd_b = sub.std(axis=1, keepdims=True)
+                mu_b = sub.mean(axis=1, keepdims=True)
+                az_dn[:, bmask] = (sub - mu_b) / np.maximum(sd_b, 1e-4) + mu_b
+
         beta_eff = (
             float(beta) * (1.0 - np.exp(-n_other / float(tau)))
             if tau > 0.0
             else np.where(has_sib, float(beta), 0.0).astype(np.float32)
         )
         tz_m = tz[:, has_sib]
-        az_m = az[:, has_sib]
+        az_m = az_dn[:, has_sib]
         tz_mc = tz_m - tz_m.mean(axis=1, keepdims=True)
         az_mc = az_m - az_m.mean(axis=1, keepdims=True)
         denom = np.sqrt((tz_mc * tz_mc).sum(axis=1) * (az_mc * az_mc).sum(axis=1)) + 1e-6
         rho_ta = np.clip((tz_mc * az_mc).sum(axis=1) / denom, -0.5, 0.99).astype(np.float32)
         b_row = beta_eff[None, :]
         std_eff = np.sqrt(np.maximum(1.0 + b_row * b_row + 2.0 * b_row * rho_ta[:, None], 1e-6))
-        # Preserve multi-track mean level while removing variance inflation!
-        comb = (tz + b_row * az) / std_eff
+        comb = (tz + b_row * az_dn) / std_eff
         return comb.astype(np.float32)
 
     az = zscore_rows(ar_scores)

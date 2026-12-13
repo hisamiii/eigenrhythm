@@ -149,8 +149,10 @@ def test_rdlae_and_woodbury_fease_zero_leakage(tmp_path: Path):
     assert B_wb.shape == (80, 80)
     assert np.isfinite(B_wb).all()
     assert np.allclose(np.diag(B_wb), 0.0)
-    # Zero-play tracks receive non-zero audio side-feature couplings under FEASE
-    assert float(np.abs(B_wb[0]).sum()) > 1e-4
+    # Excluded tracks receive exact 0.0 coupling under W1-BUG-3 strict zero-leakage,
+    # while allowed tracks receive non-zero FEASE audio + CF couplings
+    assert np.allclose(B_wb[list(excl_t)], 0.0)
+    assert float(np.abs(B_wb[2]).sum()) > 1e-4
 
 
 def test_eb_ridge_precision_and_unified_v3_integration(tmp_path: Path):
