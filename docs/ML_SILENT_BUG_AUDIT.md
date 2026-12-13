@@ -1,0 +1,424 @@
+# EigenRhythm Silent ML Bug & Teacher Extraction Audit
+
+**Scope**: Full line-by-line audit of `src/eigenrhythm/` (commit `1457f73` on `master`) plus the live `#530` Phase 7 v1.2 bundle (`data/phase7_v12/eigenrhythm_src.tar.gz`, `local_pack/bench_teachers_core.npz`, `local_pack/bench_omar_temporal.npy`, `local_pack/bench_omar_stems.npy`, and `local_pack/stage2_cf_targets.npz`), cross-checked against upstream Hugging Face / GitHub configs and source code for `mtg-upf/omar-rq-multifeature-25hz-fsq`, `OpenMuQ/MuQ-MuLan-large`, `m-a-p/MERT-v1-330M`, `laion/larger_clap_music`, and `laion/clap2-large-audioxl-s1B`.
+
+**Methodology**: Static line-by-line review of every audio, teacher extraction, whitening, retrieval, reranker, foundation model, distillation, training, evaluation, and personal-library module, backed by read-only local CPU numerical checks against the actual cached tensors (zero modifications to `data/`, zero Colab/GPU calls).
+
+---
+
+## Executive Summary & Urgent Triage
+
+### 1. Live `#530` `encoder_v1` (v1.2) Stop-Ship Findings
+
+Five independent bugs directly degrade the currently running `#530` distillation / Stage-2 CF training, plus `phase7_eval.py` contains fatal API crashes and a 5-fold data leak that will fire immediately upon local evaluation:
+
+1. **[CRITICAL] Raw un-centered / un-whitened teacher targets cause trivial constant-mean collapse in Stage 1 (`bench_teachers_core.npz`, `bench_omar_temporal.npy`, `bench_omar_stems.npy`, `encoder_v1/distill.py:80-95`)**:
+   - Measured directly on `data/phase7_v12/local_pack/`: random-pair cosine similarity is **`0.9974`** in `bench_omar_stems.npy`, **`0.9613`** (`const_mean_cos = 0.9808`) in `bench_omar_temporal.npy`, **`0.9472`** (`const_mean_cos = 0.9736`) in `mert_330m`, **`0.7407`** (`const_mean_cos = 0.8594`) in `clap2_l` (raw 960-d), and **`0.3629`** (`const_mean_cos = 0.5985`) in `mulan`.
+   - `Stage1DistillLoss.cosine_smooth_l1_loss` computes `1 - cos(pred, target)` on these raw vectors without subtracting the catalog mean or whitening PC1. A constant-vector student achieves `cos = 0.9987` on `stem_omar`, `0.9808` on `mix_omar`, and `0.9736` on `mert_330m`, causing homoscedastic `log_vars` to pin at `-0.7` and spending 96-99.7% of gradient energy reproducing the static loudness/mean bias instead of discriminative track differences.
+2. **[CRITICAL] `Stage2SigLIPTasteLoss` passes `pair_weights` as BCE target `y` instead of loss weight (`encoder_v1/distill.py:461-472`)**:
+   - On the real `stage2_cf_targets.npz` (`N = 195,848` pairs), **`78.92%` of positive CF pairs have `weight < 0.50`** (`mean = 0.4135, median = 0.3756`), and **`33.68%` have `weight < 0.30`**.
+   - Minimizing `BCE(logit, y = pw)` pushes positive pairs toward `logit* = log(pw / (1 - pw))` (median **`-0.508`**, negative for 78.9% of all positives!), actively repelling genuine co-listened pairs.
+3. **[CRITICAL] `StereoMultiResFrontend` joint 240-channel per-frame `layer_norm` causes massive Mono-vs-Stereo domain shift (`encoder_v1/frontend.py:339-341` in both `master` v1.1 and live `#530` v1.2)**:
+   - On mono `.opus` chunks (`bench_p6`, `bench_underground_1k`, personal library), `side = 0` pins all 48 `side_mel` channels to `log(1e-6) = -13.8155` (`-1.865` post-norm), inflating the 240-channel variance by `6.6x`.
+   - Verified empirically on identical stereo vs mono-folded audio: **`mid_mel` std collapses to `0.388x` (2.58x compression)**, **`cqt_log` std collapses to `0.388x`**, and stereo-vs-mono `mid_mel` cosine similarity drops to **`0.3157`**. Training on stereo FMA/Jamendo MP3s and serving/evaluating on mono `.opus` chunks feeds a severely shifted distribution.
+4. **[CRITICAL] Stage-1 augmentations destroy `K=6` temporal and `dynamics_16` target alignment (`encoder_v1/augs.py:91-95`, `datasets.py:477-484, 554-557`, `train_colab.py:220-221`)**:
+   - Default `DomainAugConfig` applies `p_time_shift=0.75, max_shift_sec=1.5` (circular `torch.roll` shifting up to 60% of a 2.5s `K=6` sub-token and wrapping the tail onto `k=0`!) and `p_loudness=0.80` (`+/- 6 dB` + soft-limit) while `omar_mix (K=6)` and `dynamics_16` targets remain unshifted/un-jittered.
+5. **[CRITICAL] `bench/phase7_eval.py` (inside `eigenrhythm_src.tar.gz`) has 6 fatal API crashes + an 88.1% Stage-2 leakage in its "Strict 5-Fold 0-Play Artist Audit"**:
+   - `evaluate_model_1k` (`phase7_eval.py:468`), `select_stratified_commercial_subset` (`:583`), `compute_win_rates` (`:593`), `fast_rank_subset_artist_capped(cap=)` (`:774`), `rank_metrics_from_top(ks=)` (`:778`), and swapped `fast_roc_auc(y_bin, sc)` (`:785`, raises `IndexError`) will all crash at runtime; `ips_debiased_ndcg_at_k` (`:781`) receives probability `p_ips` in `[1e-4, 1.0]` instead of raw play counts (nullifying IPS debiasing); `ug1k` EASE^R (`:807-818`) computes unnormalized low-rank Ridge `I - lam*P` instead of `-P / diag(P)` with zero diagonal; and the 258-user 5-fold audit (`:609-654`) evaluates the single `cf_emb` checkpoint whose Stage-2 targets already contain **`1,327 / 1,506` (`88.1%`)** of the 5-fold held-out artists.
+
+### 2. Top Teacher Extraction & Core Pipeline Findings (Outside `#530`)
+
+1. **[CRITICAL] System-wide `mix_db = dynamics[:, 0]` (`drums_db`) bug across 7 files (`phase6e.py`, `phase6f.py`, `phase6f_probes.py`, `phase6g.py`, `bench_1k_p6.py`, `personal_p6f.py`, `phase7_eval.py`)**:
+   - `encoders_v2.py:169-171` stores `drums_db` at index `0` and `mix_db` at index `8`. Only `r = 0.6645` correlates them. On whitened `mert_330m`, using `col 0` underreports true loudness correlation by **`3.23x`** (`0.0554` vs `0.1790`), while on raw `mert_330m` it flags drum presence (`0.6113`) as a loudness confound (`0.4616` true).
+2. **[CRITICAL] `external_lb_cf.py:725-737, 945-957` `if i < int(j):` drops directed RDLAE/EASE neighbors asymmetrically by track index**:
+   - Verified on real `stage2_cf_targets.npz` (`149,574` pure RDLAE pairs): a track's own kept neighbor out-degree collapses **`22.17x`** from index decile 0 (`39.46`) to decile 9 (`1.78`), starving the last 30% of the catalog of **`1.63x`** fewer total CF training pairs.
+3. **[CRITICAL] `unified_v3.py:319-331` & `heads_v2.py:234-243` CF projector SigLIP `B^2` denominator bug + unmasked in-batch positive collisions**:
+   - `loss_sig` divides by `~B^2` (`~147k`) instead of `B` (`384`), crushing SigLIP gradient by `~200x` vs InfoNCE.
+   - `same_art` fails to mask `ia[i] == ia[j]` or `ib[i] == ib[j]` off-diagonal collisions (`59.2` unmasked collisions/batch at `B=384`, affecting `14.2%` of rows).
+4. **[CRITICAL] `setrank_v2.py:607, 835-851, 905-910, 962-968` `valid_mask=None` at inference + `same_art_bias` dead by default**:
+   - Default `n_inducing=24 > 0` disables `self.use_artist_bias` completely, and `predict_setrank_v2` passes `ab=None -> valid_mask=None`.
+5. **[HIGH] Crippled teacher extraction across OMAR-RQ, MuQ-MuLan, MERT-330M, CLAP, and CLAP2-L**:
+   - **OMAR-RQ**: Double `rms_normalize_chunks` + double soft-clipping in `encoders_v2.py` (`11.78 dB` distortion SNR on high-crest audio); zero RMS norm in daily `audio/encoders.py` (train/serve skew); `bench_p6/embeddings_v2/omar.npy` was extracted pre-RMS-norm (`pc1 = 0.9707`, `r(mix_db) = 0.9660`).
+   - **MuQ-MuLan**: Upstream `OpenMuQ/MuQ-MuLan-large` hardcodes `use_layer_idx = -1` (last layer only) projected through text-contrastive bottleneck (`rand_cos = 0.3629`), leaving raw mid-layer `MuQ-large` SSL features untapped; `(lat1 + lat2) * 0.5` is never re-normalized (`min norm = 0.791`).
+   - **MERT-330M & CLAP2-L**: Both truncate 15s chunks to `max_s=10.0` (discarding 33% of audio, including `[25s, 30s]` of every 30s preview), hard-clip `np.clip(mono * gain, -1, 1)` instead of soft-limiting, and `MERT_GROUPS = ((4, 9), (12, 17), (20, 25))` drops layers `9, 10, 11` (peak semantic layers in MERT-330M) and `17, 18, 19`. All `.opus` chunks are 24 kHz mono (~32.5 kbps, 12 kHz Nyquist) upsampled to 32 kHz (CLAP2-L) and 48 kHz (CLAP) with an empty 12-16/24 kHz band.
+
+---
+
+## Master Severity Index
+
+| ID | Severity | Subsystem | Location | Summary | Verified |
+|---|---|---|---|---|---|
+| P7-01 | CRITICAL | `encoder_v1` (#530) | `local_pack/*.npy,npz`, `distill.py:80-95` | Raw un-centered teacher targets (`rand_cos` up to `0.9974`) -> constant-mean collapse | CPU check 4, 7a |
+| P7-02 | CRITICAL | `encoder_v1` (#530) | `encoder_v1/distill.py:461-472` | `pair_weights` passed as BCE target `y` -> 78.92% of positive CF pairs pushed to negative logits | CPU check 5 |
+| P7-03 | CRITICAL | `encoder_v1` (#530) | `encoder_v1/frontend.py:339-341` | Joint 240-ch `layer_norm` compresses mono `mid_mel`/`cqt_log` std to `0.388x` (`cos=0.3157`) | CPU check 3 |
+| P7-04 | CRITICAL | `encoder_v1` (#530) | `encoder_v1/train_colab.py:243-255` | Stage-2 Colab worker pairs random unrelated tracks as positive pairs | Code trace |
+| P7-05 | CRITICAL | `encoder_v1` (#530) | `encoder_v1/datasets.py:527-561` | `ShardedTarDistillDataset` missing `get_worker_info()` sharding + zero shuffling | Code trace |
+| P7-06 | CRITICAL | `encoder_v1` (#530) | `encoder_v1/train_colab.py:206-214,257-284` | `sched.step()` runs 2x slow (WSD decay never triggers); resume drops opt/sched/`log_vars`; WD on scalars/norms; no `GradScaler` | Code trace |
+| P7-07 | CRITICAL | `encoder_v1` (#530) | `encoder_v1/augs.py:91-95`, `datasets.py:477-484` | Circular `1.5s` time-shift & `+/-6 dB` loudness aug breaks `K=6` temporal & `dynamics_16` targets | Code trace |
+| P7-08 | CRITICAL | `encoder_v1` (#530) | `bench/phase7_eval.py` (v1.2 tar) | 6 fatal API crashes, swapped `fast_roc_auc`, broken IPS/EASE^R, 88.1% 5-fold Stage-2 leakage | CPU check 4, 6d |
+| AUD-01 | CRITICAL | Audio / Bench | 7 files (`phase6e..g`, `bench_1k_p6`, `personal_p6f`, `phase7_eval`) | `dynamics[:, 0]` (`drums_db`) used as `mix_db` (`dynamics[:, 8]`) | CPU check 1, 7c |
+| RET-01 | CRITICAL | CF / Retrieval | `bench/external_lb_cf.py:725-737,945-957` | `if i < int(j):` drops late-index RDLAE/EASE neighbors (`22.17x` out-deg, `1.63x` total-deg bias) | CPU check 7d |
+| RET-02 | CRITICAL | CF / Retrieval | `model/unified_v3.py:319-331`, `heads_v2.py:234-243` | SigLIP `B^2` denominator (`~200x` dilution) + unmasked in-batch collisions (`59.2/batch` at `B=384`) | CPU check 5 |
+| RET-03 | CRITICAL | Stage-2 Reranker | `model/setrank_v2.py:607,835-851,905-910,962-968` | `same_art_bias` dead when `n_inducing>0`; `predict_setrank_v2` passes `valid_mask=None` | CPU check 6b |
+| LEG-01 | CRITICAL | Phase 5 Projector | `model/taste_projector.py:544-555` | Same `pair_weights` as BCE target `y` bug as `encoder_v1` | Code trace |
+| P7-09 | HIGH | `encoder_v1` (#530) | `encoder_v1/distill.py:264-268` (v1.2) | `has_stems=False` batches still drift `log_vars["stem_*"]` to `-0.7` (`2.01x` weight inflation) | Code trace |
+| P7-10 | HIGH | `encoder_v1` (#530) | `encoder_v1/model.py:367-382` | 16x scale mismatch between `stream_projs` (LN) and `group_projs` (no LN on unit vec) | Code trace |
+| P7-11 | HIGH | `encoder_v1` (#530) | `encoder_v1/datasets.py:440-443` | Raw 960-d `clap2_l` fallback crashes 512-d `clap2_emb` head unless pre-whitened | CPU check 4 |
+| AUD-02 | HIGH | Audio / OMAR-RQ | `audio/encoders_v2.py:263-280,502-517` & `encoders.py` | Double `rms_normalize_chunks` (`11.78 dB` SNR loss on high-crest) + zero RMS norm in daily `encoders.py` | CPU check 2 |
+| AUD-03 | HIGH | Teachers | `bench/extract_teachers_p6e.py`, `p6f_probes.py` | 10s truncation of 15s chunks, MERT skips layers 9-11 & 17-19, hard clip `[-1,1]`, 12 kHz Opus Nyquist | Code + HF spec |
+| AUD-04 | HIGH | Teachers / MuQ | `audio/encoders.py:126-135`, `encoders_v2.py:295-302` | MuQ-MuLan last-layer `-1` bottleneck only; un-renormalized `(lat1+lat2)*0.5` (`min norm 0.791`) | CPU check 4 + HF |
+| RET-04 | HIGH | Retrieval / CSLS | `model/unified_v3.py:657,727-732`, `reranker_v1.py:231-235` | One-sided CSLS misses history `r_hub[idxs]` (100% identical top-k to local kNN) + wrong `r_hub` on LOO | CPU check 6c |
+| RET-05 | HIGH | Stage-2 Reranker | `bench/phase6g.py:315-330,517-518,943-945,1036-1038` | `sr_1t` trained on LOO-base features/pool, tested on 1-track; 5-view Ridge train vs 6-view+CSLS eval; dead `top20_skip_rate` | Code trace |
+| RET-06 | HIGH | Stage-2 Reranker | `model/reranker_v1.py:147-176,303-326` | Ignores `v3_cfg` adaptive shrinkage; `ListNetRerankerMLP` lacks padding mask, early stop, scheduler | Code trace |
+| RET-07 | HIGH | Heads / CSLS | `model/heads_v2.py:56-58,463,826` | `compute_csls_hubness` uses `topk[:,1:]` without `-inf` diagonal; `LeanSignedMaxSimV2` uses `views[0]` hub for all views | Code trace |
+| EVL-01 | HIGH | Personal Pipeline | `bench/personal_p6f.py:315,412,416-418,706-728` | `drums_db` as `mix_db`; bench-fitted PCAWhitener on personal OMAR (`norm 11.48 vs 8.42`); previews un-reranked; skips dropped | CPU check 7b |
+| P7-12 | MEDIUM | `encoder_v1` (#530) | `encoder_v1/distill.py:466-469` | Stage-2 `siglip_loss` lacks `ia[i]==ia[j]` / `ib[i]==ib[j]` collision masking (`26.1/batch` at `B=256`) | CPU check 5 |
+| AUD-05 | MEDIUM | Audio / Demucs | `audio/encoders_v2.py:217-227` | HTDemucs `overlap=0.05` (seam artifacts), `shifts=1` (non-deterministic), duplicated mono stereo | Code trace |
+| AUD-06 | MEDIUM | Audio / OMAR-RQ | `omar-rq` upstream `conformer.py` | Causal Conformer causes `k=0` vs `k=5` norm/context asymmetry (`13.12 -> 12.80`) | CPU check 4 |
+| RET-08 | MEDIUM | Retrieval / Blend | `model/unified_v3.py:745-793` | `known_artist_boost`/`known_track_boost` scale shifts ~2x between `beta > 0` and `beta == 0` | Code trace |
+| RET-09 | MEDIUM | Whitening | `model/whitening.py:145-147` | `rank_quantile_bounded` breaks ties by row index instead of average rank | Code trace |
+| RET-10 | MEDIUM | Stage-2 Reranker | `model/setrank_v2.py:746-757` | `bce_weight=0.20` gradient is `0.017x` of ListNet (`0.00019` on top-20) due to 497/500 negative ratio | CPU check 6a |
+| EVL-02 | MEDIUM | Bench / EASE^R | `bench/bench_1k_p6.py:741-789` | `tune_external_easer_l2` includes `val_users` inside `G_base = X.T @ X` (val hyperparam leak) | Code trace |
+| EVL-03 | MEDIUM | Prod Eval / Rec | `model/eval.py:47,249-251`, `recommend.py:129`, `find.py:73-86,303` | `cf_proj_cosine_scores` shape mismatch on missing keys; raw `.casefold()` artist caps; raw OMAR stems in `find.py` | Code trace |
+
+---
+
+## Section 1: Phase 7 `encoder_v1` Foundation Model, Live `#530` Distillation & Eval Pipeline
+
+### P7-01 [CRITICAL] Raw Un-Centered / Un-Whitened Teacher Targets in Live `#530` Cause Trivial Constant-Mean Collapse
+- **Locations**:
+  - `data/phase7_v12/local_pack/bench_teachers_core.npz` (`mert_330m`, `clap2_l`, `mulan`)
+  - `data/phase7_v12/local_pack/bench_omar_temporal.npy`
+  - `data/phase7_v12/local_pack/bench_omar_stems.npy`
+  - `src/eigenrhythm/encoder_v1/distill.py:80-95` (`cosine_smooth_l1_loss`) and v1.2 `distill.py`
+- **Mechanism**:
+  `cosine_smooth_l1_loss(pred, target)` directly L2-normalizes raw `pred` and raw `target` without centering by the catalog mean or projecting out the dominant loudness/anisotropy PC1:
+  ```python
+  p_n = F.normalize(pred, dim=-1)
+  t_n = F.normalize(target, dim=-1)
+  return (1.0 - (p_n * t_n).sum(dim=-1)).mean() + 0.25 * F.smooth_l1_loss(p_n, t_n, beta=0.1)
+  ```
+  However, the cached teacher arrays packed into `data/phase7_v12/local_pack/` are **completely raw**:
+  - **`bench_omar_stems.npy`** `(8198, 3, 4, 3, 1024)`: random-pair cosine = **`0.9974`**, `pc1_var = 0.8171` (even after L2 norm!).
+  - **`bench_omar_temporal.npy`** `(8198, 3, 6, 3, 1024)`: random-pair cosine = **`0.9613`**, constant-mean cosine = **`0.9808`**, raw `pc1_var = 0.9667`, `r(mix_db) = 0.9616`!
+  - **`mert_330m`** `(8198, 3, 3, 1024)`: element mean `+2.1793`, std `7.9367`, norm `256.58`, random-pair cosine = **`0.9472`**, constant-mean cosine = **`0.9736`** (`group 0: 0.9600`, `group 1: 0.9561`, `group 2: 0.9782`).
+  - **`clap2_l`** `(8198, 3, 960)`: random-pair cosine = **`0.7407`**, constant-mean cosine = **`0.8594`**.
+  - **`mulan`** `(8198, 3, 512)`: random-pair cosine = **`0.3629`**, constant-mean cosine = **`0.5985`**.
+  Because every track points inside a razor-thin cone around the teacher's mean/loudness vector, a student outputting a static bias vector immediately drives `stem_omar` loss to `~0.0013`, `mix_omar` to `~0.019`, and `mert` to `~0.026`. Combined with homoscedastic `log_vars` uncertainty weighting (`0.5 * exp(-lv) * raw_l`), the tiny raw losses pin `log_vars` to `-0.7` and waste 96-99.7% of gradient norm fitting the static offset instead of inter-track musical structure. Even if the student learns small residual perturbations, `phase7_eval.py` later PCA-whitens the student's `mulan`/`clap2`/`stream_mix` outputs, amplifying whatever tiny noise sits orthogonal to that mean vector.
+- **Fix**: Fit per-teacher `(mean, PCAWhitener)` strictly on the Stage-1 training split (`drop_pc1=True` for `omar_temporal` and `omar_stems`; centered `PCAWhitener(power=0.5, eps_ratio=0.005)` for `mert_330m`, `clap2_l` -> 512-d, and `mulan`), and distill onto those isotropic unit-norm targets (or center-and-normalize inside `cosine_smooth_l1_loss` using saved training-set whitening matrices).
+
+### P7-02 [CRITICAL] `Stage2SigLIPTasteLoss` Passes `pair_weights` as BCE Target `y` Instead of Loss Weight
+- **Location**: `src/eigenrhythm/encoder_v1/distill.py:461-472` (identical in `master` v1.1 and live `#530` v1.2) and `src/eigenrhythm/encoder_v1/datasets.py:660`
+- **Mechanism**:
+  ```python
+  if pair_weights is not None:
+      pw = pair_weights.float().to(logits.device).clamp(0.15, 1.0)
+      y = torch.diagonal_scatter(y, pw)
+  bce = F.binary_cross_entropy_with_logits(logits, y, reduction="none")
+  ```
+  Passing continuous edge confidence `pw in [0.15, 1.0]` as the **label** `y` in binary cross-entropy changes the optimal logit from `+inf` to `logit* = log(pw / (1 - pw))`. Whenever `pw < 0.50`, `logit* < 0`!
+- **Empirical Proof (CPU Check 5 on real `data/phase7_v12/local_pack/stage2_cf_targets.npz`)**:
+  - Across all `195,848` Stage-2 CF pairs: `mean = 0.4135, median = 0.3756, p25 = 0.2602, p75 = 0.4875`.
+  - **`78.92%` of positive CF pairs have `w < 0.50`** and are actively pushed toward **negative logits / negative cosine similarities**!
+  - **`33.68%` have `w < 0.30`**, pushed toward `logit < -0.85`.
+  - Median implied optimal logit is **`-0.508`**.
+  - Furthermore, `datasets.py:660` normalizes `w / max_w`, which on heavy-tailed RDLAE weights pushes the bulk of edges toward `0.15` (`logit* = -1.735`).
+- **Fix**: Keep binary targets `y = torch.eye(B)` (`1.0` for positives, `0.0` for negatives), and apply `pair_weights` strictly as a multiplicative sample weight on the positive diagonal loss term: `loss_pos = (bce_diag * pw).sum() / pw.sum().clamp(min=1e-6)`.
+
+### P7-03 [CRITICAL] `StereoMultiResFrontend` Joint 240-Channel `layer_norm` Breaks Mono-vs-Stereo Parity
+- **Location**: `src/eigenrhythm/encoder_v1/frontend.py:339-341` (both `master` v1.1 and live `#530` v1.2, and `extract_stft_features_numpy` in v1.2)
+- **Mechanism**:
+  `StereoMultiResFrontend` concatenates 4 heterogeneous feature groups into 240 channels (`mid_mel[0:96]`, `side_mel[96:144]`, `cqt_log[144:228]`, `energy[228:240]`) and applies a single `F.layer_norm` across all 240 channels per frame.
+  When input audio is mono (all `bench_p6`, `bench_underground_1k`, and personal library `.opus` chunks are mono duplicated to 2 channels via `np.repeat(y, 2, axis=1)`), `side = 0.5 * (L - R) = 0`, so all 48 `side_mel` channels sit flat at `log(1e-6) = -13.8155` (vs `~-6` on stereo FMA/Jamendo tracks). Those 48 extreme negative values drag the 240-channel mean down and inflate the 240-channel std by `~2.58x`, crushing the scale of `mid_mel`, `cqt_log`, and `energy`!
+- **Empirical Proof (CPU Check 3 on identical stereo vs mono-folded 24 kHz audio, both v1.1 & live v1.2)**:
+  - `mid_mel[0:96]`: stereo `mean=-0.507, std=0.753` -> mono `mean=+0.225, std=0.292` (**std ratio = `0.388x`**, **cosine similarity = `0.3157`**, `mean_abs_diff = 0.849`).
+  - `cqt_log[144:228]`: stereo `std=0.967` -> mono `std=0.375` (**std ratio = `0.388x`**).
+  - `energy[228:240]`: stereo `std=0.115` -> mono `std=0.045` (**std ratio = `0.389x`**).
+  - `side_mel[96:144]`: stereo `mean=-0.461, std=0.645` -> mono `mean=-1.865, std=0.004`.
+- **Fix**: Normalize each feature block independently (`layer_norm` separately on `mid_mel`, `cqt_log`, and `energy`; for `side_mel`, compute relative to `mid_mel` energy or zero-mask when `||side|| < 1e-5` instead of letting `log(1e-6)` pollute the shared norm). During training, also randomly mono-fold stereo FMA/Jamendo tracks with `p=0.50`.
+
+### P7-04 [CRITICAL] Stage-2 Colab Worker Pairs Random Unrelated Tracks as Positive Pairs
+- **Location**: `src/eigenrhythm/encoder_v1/train_colab.py:243-255`
+- **Mechanism**:
+  In `stage == "stage2"`, `train_colab.py` reads independent single tracks from `ShardedTarDistillDataset`, splits the batch in half (`audio[:half]` vs `audio[half:2*half]`), and calls `criterion(oa, ob)` with `y_matrix=None, pair_weights=None, artist_a=None, artist_b=None`. Inside `Stage2SigLIPTasteLoss`, `y_matrix=None` defaults to `torch.eye(half)`, treating random unrelated pairs `(track[i], track[i + B/2])` as `y = 1.0` positive CF matches!
+- **Fix**: Stage 2 must iterate over `Stage2CFPairAudioDataset` (returning genuine CF pairs `(audio_a, audio_b, weight, artist_a, artist_b, svd_a, svd_b)`), never `ShardedTarDistillDataset` sliced in half.
+
+### P7-05 [CRITICAL] `ShardedTarDistillDataset` Missing `get_worker_info()` Sharding + Zero Shuffling
+- **Location**: `src/eigenrhythm/encoder_v1/datasets.py:527-561` & `src/eigenrhythm/encoder_v1/train_colab.py:223-228`
+- **Mechanism**:
+  `ShardedTarDistillDataset` subclasses `IterableDataset` but never calls `torch.utils.data.get_worker_info()`. When `train_colab.py:226` creates `DataLoader(ds, batch_size=..., num_workers=2)`, both workers open the exact same tar shards in identical sorted order from index 0, yielding 100% duplicate samples per batch and zero shuffling across epochs.
+- **Fix**: Partition `self.shards` by `worker_info.id :: worker_info.num_workers`, shuffle shard order per epoch using a seeded epoch RNG, and maintain a local sample shuffle buffer (`buffer_size=512`).
+
+### P7-06 [CRITICAL] `train_colab.py` Scheduler, Resume, Weight-Decay & FP16 Bugs
+- **Location**: `src/eigenrhythm/encoder_v1/train_colab.py:170-186, 206-214, 257-284`
+- **Mechanism**:
+  1. **WSD decay never triggers (`:208-214, 257-267`)**: `step` increments every microbatch up to `max_steps`, while `sched.step()` only fires when `(step + 1) % accum == 0`. With default `accum=2`, the scheduler only reaches `0.50 * total_steps`, never reaching `decay_start = 0.85 * total_steps` and staying stuck at peak plateau LR until training ends.
+  2. **Broken resume (`:178-186, 274-284`)**: Checkpoints save `model`, `ema`, `step`, `cfg`, but omit `optimizer`, `scheduler`, and `criterion.state_dict()` (`log_vars`, `logit_scale`, `logit_bias`). Resuming resets LR to step-0 warmup, wipes AdamW first/second moments, and resets all learned `log_vars` to `0.0`.
+  3. **Weight decay on scalars & norms (`:206-207`)**: A single parameter group applies `weight_decay=0.05` to `criterion.log_vars`, `Stage2SigLIPTasteLoss.logit_scale`/`logit_bias`, `PerHeadLayerWeighting.logits`, and every `RMSNorm`/`LayerNorm`/bias tensor, shrinking learnable temperatures and layer-weighting logits toward zero.
+  4. **FP16 without `GradScaler` (`:170-171`)**: Selecting `amp="fp16"` runs `torch.amp.autocast(dtype=torch.float16)` without `torch.amp.GradScaler`, risking silent gradient underflow to zero.
+- **Fix**: Track optimizer steps (`opt_step`) separately from microbatches and pass `total_opt_steps` to `WSD`; save/restore `opt`, `sched`, and `criterion` state dicts; split AdamW into decay vs no-decay (`ndim < 2` or norm/logit/bias/log_var) param groups; attach `GradScaler(enabled=(amp == "fp16"))`.
+
+### P7-07 [CRITICAL] Stage-1 Augmentations Break `K=6` Temporal & `dynamics_16` Target Alignment
+- **Location**: `src/eigenrhythm/encoder_v1/augs.py:91-95`, `datasets.py:477-484, 554-557`, `train_colab.py:220-221`
+- **Mechanism**:
+  During Stage-1 distillation, `DomainInvarianceAugmentor` defaults to `p_time_shift=0.75, max_shift_sec=1.5` (circular `torch.roll` shifting up to 60% of a 2.5s `K=6` sub-token and wrapping the last 1.5s of the chunk onto `k=0`!) and `p_loudness=0.80` (`+/- 6 dB` gain + tanh soft-limit). Meanwhile, `omar_mix (K=6, 3, 1024)` and `dynamics_16` (`mix_db`, crest factor, per-stem dB) targets were extracted on the **unshifted, un-jittered** audio. Additionally, `ShardedTarDistillDataset` sets `random_crop=True` for audio longer than 15s, decoupling the cropped window from fixed teacher targets.
+- **Fix**: Disable circular `time_shift` (`p_time_shift=0.0`) and `random_crop` during Stage-1 teacher distillation (or shift/extract targets synchronously); if loudness jitter is active, either disable it on batches supervising `dynamics_16` or adjust target dB columns (`[0..3, 8]`) by the exact applied gain in dB.
+
+### P7-08 [CRITICAL] Live `bench/phase7_eval.py` (in `eigenrhythm_src.tar.gz`) Has 6 Runtime Crashes, Broken Baselines & 88.1% 5-Fold Data Leakage
+- **Location**: `eigenrhythm/bench/phase7_eval.py` inside `data/phase7_v12/eigenrhythm_src.tar.gz`
+- **Mechanism**:
+  1. **Fatal crash #1 (`:468-474`)**: Calls `evaluate_model_1k(s_c, s_r, eval_users, arts, ..., artist_cap=cap)` with 13 positional args and wrong kwarg `artist_cap`, whereas `bench_1k_p6.py:455` defines `evaluate_model_1k(eval_users, cold_scores, r6_scores, *, ..., max_per_artist=None)` returning `(summary, pu)` tuple (not a single dict).
+  2. **Fatal crash #2 (`:583`)**: Calls `select_stratified_commercial_subset(eval_users, n_total=300, seed=2026)`, whereas `bench_1k_p6.py:797` accepts `(eval_users, *, n_per_tier=100)`.
+  3. **Fatal crash #3 (`:593-606`)**: Passes raw `np.ndarray` to `compute_win_rates`, which expects `dict[str, np.ndarray]` (`bench_1k_p6.py:651`).
+  4. **Fatal crash #4 (`:774`)**: Calls `fast_rank_subset_artist_capped(..., cap=cap)` instead of `max_per_artist=cap`.
+  5. **Fatal crash #5 (`:778-783`)**: Calls `rank_metrics_from_top(..., ks=(20,))` and indexes `rm["ndcg@20"]`, `rm["hit@20"]`; actual signature is `(top_indices, targets, k_ndcg=20, k_rec=50)` returning `{"ndcg", "recall", "mrr"}`.
+  6. **Fatal crash #6 (`:784-785`)**: Swapped arguments `fast_roc_auc(y_bin, sc[cands])` instead of `fast_roc_auc(sc[cands], y_bin)`. Verified in CPU Check 6d: raises `IndexError: arrays used as indices must be of integer (or boolean) type`.
+  7. **Silent IPS corruption (`:763, 781`)**: Passes probability `p_ips in [1e-4, 1.0]` into `ips_debiased_ndcg_at_k` which computes `1 / sqrt(plays + 1)`. Every item gets weight in `[0.707, 1.0]`, collapsing IPS-NDCG into plain unweighted NDCG.
+  8. **Broken `ug1k` EASE^R baseline (`:807-818`)**: Computes `(U_sp @ K_mat) = X_u @ Z (Z^T Z + lam I)^{-1} Z^T = X_u (I - lam P)`, omitting both the column normalization `-P / diag(P)` and the zero-diagonal Lagrangian constraint (`diag(B) = 0`).
+  9. **Silent 5-fold data leakage (`:609-654`)**: Evaluates the single `encoder_v1` checkpoint as a "Strict 5-Fold 0-Play Artist Audit on 258-user corpus". Verified in CPU Check 4: while `held_r6_indices` has `0/2,049` overlap with `stage2_cf_targets.npz`, **`1,327 / 1,506` (`88.1%`) of the 258-user 5-fold held-out test artists are ALREADY inside `stage2_cf_targets.npz`**! Only `bench_underground_1k` and Regime 6 are genuinely 0-play for `encoder_v1`.
+  10. **Silent audio zeroing fallback (`:203-209`)**: If `sr != 24000`, tries `import torchaudio.functional as AF` (not installed on CPU `.venv`), caught by bare `except Exception` and silently replaced with an all-zero waveform!
+  11. **Wrong loudness column (`:414`)**: Overrides `raw_loudness` with `pack.dynamics[:, 0]` (`drums_db`) instead of `[:, 8]` (`mix_db`).
+- **Fix**: Fix all 6 signatures, swap `fast_roc_auc(sc[cands], y_bin)`, pass raw `pop_cnt` to `ips_debiased_ndcg_at_k`, implement proper EASE^R with `-P / diag(P)` and zero diagonal (or Woodbury diagonal correction), replace `torchaudio` fallback with `scipy.signal.resample_poly`, fix `pack.dynamics[:, 8]`, and label the 258-user eval honestly as non-disjoint from Stage-2 CF (using `ug1k` + Regime 6 as the true zero-play artist/track audits).
+
+### P7-09 [HIGH] `has_stems=False` Batches Drift `log_vars["stem_omar"]` and `log_vars["stem_gate"]` to Clamp `-0.7`
+- **Location**: Live v1.2 `encoder_v1/distill.py:264-268` (`_combine`) and stem masking block
+- **Mechanism**:
+  When a Stage-1 batch comes from stem-free audio (`has_stems=False`, e.g., FMA/MTG-Jamendo batches without HTDemucs targets), `l_stem = 0.0` and `l_gate = 0.0`, yet `_combine` still adds `0.5 * prior_w * (lv - lo)` to the total loss. With zero data term (`0.5 * exp(-lv) * 0 = 0`), gradient descent monotonically drives `log_vars["stem_omar"]` and `log_vars["stem_gate"]` down to `lo = -0.7`, inflating their weight by `exp(+0.7) = 2.01x` whenever a real stem batch arrives. Similarly, `compact_rel` (MSE of cosine matrix, `~0.01-0.05`) and `dynamics` (`smooth_l1(beta=0.1)`, `~0.01-0.05`) have optimal `lv* = log(2 * raw_l) << -0.7`, pinning both against the clamp.
+- **Fix**: Skip `_combine` completely (zero contribution and zero gradient to `lv`) whenever a head has zero active samples in the batch (`mask.sum() == 0`), and normalize each head's raw loss scale before homoscedastic weighting.
+
+### P7-10 [HIGH] 16x Scale Mismatch in `TeacherDistillProjector` Collapses Depth-Group Diversity at Init
+- **Location**: `src/eigenrhythm/encoder_v1/model.py:367-382` (both v1.1 & v1.2)
+- **Mechanism**:
+  `TeacherDistillProjector` computes `stream_projs[s](x)` (which includes `nn.LayerNorm(256)` -> per-element std `~1.0`) and adds `group_projs[g](compact)` (a bare `nn.Linear(256, 256)` with **no** `LayerNorm`, fed unit-norm `compact` of per-element std `1/sqrt(256) = 0.0625`). At initialization, `stream_projs` is `~16x` larger than `group_projs`, drowning out depth-group conditioning across the 3 OMAR-RQ layer groups.
+- **Fix**: Add `nn.LayerNorm(d_compact)` inside `group_projs` or normalize both branches before addition.
+
+### P7-11 [HIGH] 960-d Raw `clap2_l` Shape Mismatch Against 512-d `clap2_emb` Head
+- **Location**: `src/eigenrhythm/encoder_v1/datasets.py:440-443` & `data/phase7_v12/local_pack/bench_teachers_core.npz`
+- **Mechanism**:
+  `bench_teachers_core.npz` stores raw `clap2_l` with shape `(8198, 3, 960)` (`datasets.py:440-443` falls back to `clap2_l.npy` when `clap2_l_whitened.npy` is absent). Unless the remote training script explicitly projects 960-d -> 512-d (e.g., via PCAWhitener) before calling `Stage1DistillLoss`, `cosine_smooth_l1_loss` either crashes against the 512-d `clap2_emb` head or requires an extra linear head that discards whitening.
+- **Fix**: Pre-whiten `clap2_l` to `(N, 3, 512)` isotropic unit vectors (`PCAWhitener(k=512, power=0.5, eps_ratio=0.005)`) in the Stage-1 local pack and assert `shape[-1] == 512` at dataset load time.
+
+### P7-12 [MEDIUM] `Stage2SigLIPTasteLoss` Missing Same-Anchor / Same-Target Off-Diagonal Collision Masking
+- **Location**: `src/eigenrhythm/encoder_v1/distill.py:466-469`
+- **Mechanism**:
+  `ignore` only checks `artist_a[i] == artist_b[j]`. When two sampled pairs in a `B=256` batch share an anchor (`ia[i] == ia[j]`) or target (`ib[i] == ib[j]`), their cross-pair `(ia[i], ib[j])` is treated as a hard negative even though it shares a node with a sampled positive edge. Verified in CPU Check 5: **`26.1` unmasked collisions/batch** at `B=256`, affecting **`9.6%` of rows**.
+- **Fix**: Pass `(idx_a, idx_b)` and mask `(idx_a[:, None] == idx_a[None, :]) | (idx_b[:, None] == idx_b[None, :])` (off-diagonal) or check the full positive adjacency matrix for all `(i, j)` pairs in the batch.
+
+---
+
+## Section 2: Audio Preprocessing & Multi-Teacher Extraction (OMAR-RQ, MuQ, MERT-330M, CLAP, CLAP2-L, HTDemucs)
+
+### AUD-01 [CRITICAL] System-Wide `mix_db = dynamics[:, 0]` (`drums_db`) Indexing Bug Across 7 Files
+- **Locations**:
+  - Definition (`CORRECT`): `src/eigenrhythm/audio/encoders_v2.py:169-171` -> `[0..3] = stem_db` (`[0]` = `drums_db`, `[1]` = `bass_db`, `[2]` = `other_db`, `[3]` = `vocals_db`), `[4..7] = stem_ratios`, **`[8] = mix_db`**.
+  - Mis-documented (`WRONG`): `src/eigenrhythm/bench/fast_eval.py:192` (`# (N, 16) float32 (raw mean, col 0 = mix_db)`).
+  - Buggy call sites (`WRONG`): `phase6e.py:71, 354`, `phase6f.py:311`, `phase6f_probes.py:643`, `phase6g.py:769`, `bench_1k_p6.py:1963`, `personal_p6f.py:412`, and `phase7_eval.py:414` (v1.2 tar).
+- **Empirical Proof (CPU Checks 1 & 7c on `data/bench_p6/embeddings_v2/` and `data/embeddings_v2/`)**:
+  - `bench_p6`: `col 0 (drums_db)` has `mean = -0.39, std = 0.26, p05 = -1.00` (silent drums on acoustic/classical/ambient tracks!) vs `col 8 (mix_db)` `mean = -0.18, std = 0.08, p05 = -0.34`. Pearson `r(col0, col8) = 0.6645` (`0.6493` on personal library).
+  - On **raw teachers**, `check_embedding_health` reports:
+    - `omar.npy`: `loud_corr(WRONG drums_db) = 0.6505` vs `loud_corr(TRUE mix_db) = 0.9660`!
+    - `mert_330m.npy`: `loud_corr(WRONG drums_db) = 0.6113` (flags **drum presence** as loudness!) vs `loud_corr(TRUE mix_db) = 0.4616`.
+  - On **whitened teachers (`drop_pc1=False`)**, `check_embedding_health` severely **underreports** real loudness leakage:
+    - `mert_330m`: `0.0554` (WRONG) vs **`0.1790` (TRUE, `3.23x` higher)**
+    - `mulan`: `0.1103` (WRONG) vs **`0.1885` (TRUE, `1.71x` higher)**
+    - `clap2_l`: `0.0631` (WRONG) vs **`0.1024` (TRUE, `1.62x` higher)**
+- **Fix**: Replace `dynamics[:, 0]` with `dynamics[:, 8]` in all 7 files and fix the docstring in `fast_eval.py:192`.
+
+### AUD-02 [HIGH] Double RMS Normalization + Double Soft-Clipping in `encoders_v2.py` & Zero RMS Norm in Daily `encoders.py`
+- **Locations**:
+  - `src/eigenrhythm/audio/encoders_v2.py:263-264, 279-280, 502, 515-517`
+  - `src/eigenrhythm/audio/encoders.py:66-100` (used by `audio/embed.py`)
+- **Mechanism**:
+  1. In `extract_v2_manifest`, `encoders_v2.py:502` calls `rms_normalize_chunks(wavs)` before passing `wavs_norm` to `omar.extract_mix` (`:263-264`) and `omar.extract_pooled` (`:279-280`), which EACH call `rms_normalize_chunks` a **second time** internally (same for active stems at `:515-517`). On high-crest tracks or sparse stems (drums, vocals), pass 1 soft-clips peaks (`tanh`), lowering RMS below `-16 dBFS`; pass 2 boosts the already-clipped signal again and soft-clips a second time.
+  2. Verified in **CPU Check 2**: on high-crest percussive/acoustic audio (`rms_in = -27.78 dB`), pass 1 produces `-18.82 dB` (`peak=1.0000`), and pass 2 re-boosts to `-17.23 dB` with `max|w2 - w1| = 0.2508` and **`diff_SNR = 11.78 dB`**! Even on brickwall-mastered `bench_p6` Deezer previews, `max|w2 - w1|` reached `0.0350`.
+  3. Meanwhile, `audio/encoders.py` (used for daily local embedding in `audio/embed.py`) does **no** RMS normalization at all, AND `bench_p6/embeddings_v2/omar.npy` (`pc1 = 0.9707`, `r(mix_db) = 0.9660`) and `data/embeddings_v2/omar_temporal.npy` (`pc1 = 0.5924`, `r(mix_db) = 0.8819`) were clearly extracted before RMS normalization took effect (confirmed by `meta.json` lacking any `rms_normalize` field and `r(mix_db) = 0.9660`). Upstream `mtg-upf/omar-rq-multifeature-25hz-fsq` `config.gin` confirms `Waveform.norm_mean = None` (raw unnormalized waveform into a linear patch projection of size 960), which is the exact root cause of OMAR-RQ's 97% loudness PC1!
+- **Fix**: Remove the outer `rms_normalize_chunks` calls in `extract_v2_manifest` (or add `already_normalized=True` flag) so audio is normalized exactly once; apply identical single-pass RMS normalization in `audio/encoders.py` so daily serving matches v2 extraction.
+
+### AUD-03 [HIGH] Crippled MERT-330M, CLAP, and CLAP2-L Extraction (10s Truncation, Skipped Semantic Layers, Hard Clipping, 12 kHz Opus Bandwidth)
+- **Locations**:
+  - `src/eigenrhythm/bench/extract_teachers_p6e.py:66, 69, 97, 103, 151-159`
+  - `src/eigenrhythm/bench/extract_teachers_p6f_probes.py:81, 109`
+- **Mechanism**:
+  1. **33% audio truncation (`max_s=10.0`)**: Both scripts slice every 15.0s chunk to `10.0s`, discarding the last 5 seconds of every early/peak/late chunk. Because 30s previews are chunked at `[0-15s, 7.5-22.5s, 15-30s]`, truncating to 10s completely drops `[25s, 30s]` of every track (and drops `[10s, 15s]` of full tracks' peak/late sections). Upstream `m-a-p/MERT-v1-330M` and `laion/clap2-large-audioxl-s1B` (NaFlex ViT, `audio_seq_len=1504`) support full 15s natively!
+  2. **MERT-330M drops its peak semantic layers (`extract_teachers_p6e.py:66`)**: `MERT_GROUPS = ((4, 9), (12, 17), (20, 25))` uses half-open Python slices `[4:9]` (layers 4-8), `[12:17]` (layers 12-16), `[20:25]` (layers 20-24), **completely dropping layers `9, 10, 11` and `17, 18, 19`**. In MERT-v1-330M (24 Transformer layers, `hidden_states` 0..24), layers 7-12 are empirically the strongest genre/mood/semantic music layers!
+  3. **Hard clipping (`extract_teachers_p6e.py:97`, `p6f_probes.py:81`)**: Both scripts normalize RMS to `-16 dBFS` and then run `np.clip(mono * gain, -1.0, 1.0)`, introducing harsh odd-harmonic distortion on every high-crest acoustic/jazz/classical track (unlike `encoders_v2.py`'s smooth `tanh` soft-limiter).
+  4. **12 kHz Nyquist ceiling on upsampled `.opus` chunks**: `audio/chunks.py` writes mono 24 kHz Ogg/Opus (~32.5 kbps, hard low-pass at `12 kHz`). Upsampling to 48 kHz (CLAP expects up to 14 kHz) and 32 kHz (CLAP2-L expects up to 16 kHz) creates an unnatural dead band above 12 kHz (`[12, 16] kHz` for CLAP2-L, `[12, 14] kHz` for CLAP).
+- **Fix**: Extract full 15.0s chunks for MERT-330M and CLAP2-L; cover contiguous MERT layer bands `((4, 11), (11, 18), (18, 25))` (or store per-layer means to learn optimal layer weights); replace `np.clip` with `tanh` soft-limiting; when re-chunking from lossless/FLAC/320k sources for Phase 7+ teachers, decode directly or store 32-48 kHz stereo chunks.
+
+### AUD-04 [HIGH] `OpenMuQ/MuQ-MuLan-large` Last-Layer Bottleneck & Un-Renormalized Window Mean
+- **Locations**: `src/eigenrhythm/audio/encoders.py:126-135`, `src/eigenrhythm/audio/encoders_v2.py:295-302`
+- **Mechanism**:
+  1. Verified from upstream `OpenMuQ/MuQ-MuLan-large` (`config.json`, `muq_mulan/models/audio.py`): `MuQ-MuLan` instantiates `OpenMuQ/MuQ-large-msd-iter` with **`use_layer_idx: -1`** (last layer only!) and projects it through a 512-d text-contrastive bottleneck. Text-aligned contrastive heads induce strong cone anisotropy (`rand_cos = 0.3629`, `const_mean_cos = 0.5985`) and discard fine acoustic texture present in mid-layers (layers 4-9 of 12) of pure `MuQ-large`.
+  2. Both `encoders.py:134` and `encoders_v2.py:301` average two unit-norm 10s sub-windows (`0-10s` and `5-15s`) via `(lat1 + lat2) * 0.5` **without re-normalizing**. Verified in **CPU Check 4**: `mulan.npy` chunk norms range down to **`0.7910`** (`p05 = 0.9580`), silently down-weighting dynamic/contrasting sections when chunks are averaged into track embeddings!
+- **Fix**: Re-normalize `F.normalize(lat1 + lat2, dim=-1)` in both `encoders.py` and `encoders_v2.py`. For Phase 7+ teacher quality, extract pure `OpenMuQ/MuQ-large-msd-iter` mid-layer representations (layers 5-9) alongside `MuQ-MuLan` text-aligned embeddings.
+
+### AUD-05 [MEDIUM] HTDemucs `overlap=0.05`, Non-Deterministic `shifts=1`, and Duplicated Mono Input
+- **Location**: `src/eigenrhythm/audio/encoders_v2.py:217-227`
+- **Mechanism**: `StemSeparator.separate` uses `overlap=0.05` (HTDemucs default is `0.25`), introducing cross-fade seam artifacts inside 15s chunks (HTDemucs segment length is ~7.8s, so every 15s chunk splits across 2 segments), `shifts=1` (adds random shift non-determinism across runs unless seeded per track), and duplicates mono audio to 2 identical channels (`expand(-1, 2, -1)`) for a stereo separation model.
+- **Fix**: Use `overlap=0.25` and `shifts=0` (or deterministic per-chunk seed); feed native stereo audio when available.
+
+### AUD-06 [MEDIUM] Upstream OMAR-RQ Causal Conformer Context Asymmetry Across `K=6` Sub-Tokens
+- **Location**: Upstream `mtg-upf/omar-rq-multifeature-25hz-fsq` (`config.gin`: `is_causal = True`) + `encoders_v2.py:258-276`
+- **Mechanism**: Upstream OMAR-RQ uses a **causal** Conformer (`24` layers, `24 kHz`, patch `960` = `25 Hz`). Sub-token `k=0` (`[0, 2.5s]`) sees almost zero left context, while `k=5` (`[12.5, 15.0s]`) sees the full 15s history. Verified in **CPU Check 4**: `omar_temporal` norms decay monotonically across `k=0..5`: `[13.123, 13.028, 12.964, 12.898, 12.848, 12.803]`. Meanwhile `encoder_v1` predicts `K=6` tokens using **bidirectional** attention without accounting for this causal context ramp.
+- **Fix**: Acceptable if `omar_temporal` targets are per-sub-token centered/whitened (P7-01), or use bidirectional teacher features (MERT/MuQ) for temporal arc distillation.
+
+---
+
+## Section 3: Retrieval, CF Projectors, EB-Ridge, CSLS, Whitening & Stage-2 Rerankers
+
+### RET-01 [CRITICAL] `external_lb_cf.py` `if i < int(j):` Asymmetrically Drops CF Pairs for Late-Indexed Tracks
+- **Location**: `src/eigenrhythm/bench/external_lb_cf.py:725-737` (EASE) and `:945-957` (RDLAE)
+- **Mechanism**:
+  Inside the per-track `for i in range(N):` top-`k=35` neighbor loop, the code guards deduplication with:
+  ```python
+  for j, w in zip(nbrs, vals):
+      if i < int(j):
+          pairs.append((i, int(j)))
+  ```
+  Because EASE/RDLAE `B` is **directed and asymmetric** (tail track `i` has popular track `j` in its top-35, whereas popular track `j` does NOT have tail track `i` in its top-35), discarding `i > j` throws away **100% of track `N-1`'s own top-35 neighbors** while keeping **100% of track `0`'s own top-35 neighbors**!
+- **Empirical Proof (CPU Check 7d on real `stage2_cf_targets.npz`, `149,574` pure RDLAE pairs)**:
+  - `100.0%` of pairs satisfy `p[:, 0] < p[:, 1]`.
+  - **Own kept out-degree (`col 0`) by track-index decile**: `[39.46, 33.32, 28.12, 23.16, 18.27, 13.92, 11.00, 8.52, 4.93, 1.78]` -> **`22.17x` drop from decile 0 to decile 9!**
+  - **Total pair degree by track-index decile**: `[44.83, 43.45, 42.78, 42.67, 41.20, 38.65, 30.13, 26.05, 27.67, 27.49]` -> **`1.63x` systematic CF training starvation** on the last 30% of catalog tracks (which in `bench_p6` are disproportionately long-tail / late-inserted tracks!).
+- **Fix**: Canonicalize every directed neighbor edge `(a, b) = (min(i, j), max(i, j))` into a dict `pair_w[(a, b)] = max(pair_w.get((a, b), 0.0), w)` (or sum/average) instead of `if i < int(j):`.
+
+### RET-02 [CRITICAL] `AttentiveStatsCFProjector` & `WhitenedCFProjector` SigLIP `B^2` Denominator Bug + Unmasked In-Batch Collisions
+- **Locations**: `src/eigenrhythm/model/unified_v3.py:319-331`, `src/eigenrhythm/model/heads_v2.py:234-243`
+- **Mechanism**:
+  1. **`B^2` SigLIP denominator**: `loss_sig = sig_mat.sum() / (~same_art).float().sum().clamp(min=1.0)` divides the total `B x B` SigLIP sum by `~B^2` (`~147,000` at `B=384`) instead of `B` (`384`, per Zhai et al. SigLIP). This crushes `loss_sig` gradient by `~200x` relative to `loss_nce`, biases `logit_bias` strongly negative (since 99.7% of terms are negatives), and wastes the `0.40 * loss_sig` loss term.
+  2. **Unmasked in-batch positive collisions**: `same_art` only masks `(art[ia[i]] == art[ib[j]]) | (ia[i] == ib[j])`. It never masks `ia[i] == ia[j]` or `ib[i] == ib[j]` (or genuine graph edges `(ia[i], ib[j])` that happen to appear off-diagonal). Because pairs are sampled with popularity/weight probability `p_probs`, popular anchors/targets repeat frequently in `B=384` batches, creating contradictory gradients (simultaneously pulling the same positive pair together on the diagonal and pushing it apart off-diagonal).
+- **Empirical Proof (CPU Check 5 at `B=384` on real RDLAE pairs)**:
+  - Average **`59.2` unmasked same-anchor/target off-diagonal collisions per batch**, corrupting **`14.2%` of all rows** in every gradient step!
+- **Fix**: Divide `sig_mat` by `B` (or average positive and negative terms separately with balanced weighting); mask `(ia[:, None] == ia[None, :]) | (ib[:, None] == ib[None, :])` (off-diagonal) and any true off-diagonal edges present in `pos_adj`.
+
+### RET-03 [CRITICAL] `SetRankV2` `same_art_bias` Dead by Default & `valid_mask=None` at Inference/Val
+- **Location**: `src/eigenrhythm/model/setrank_v2.py:607, 764, 835-851, 882-884, 905-910, 962-968`
+- **Mechanism**:
+  1. `SetRankV2.__init__` defaults to `n_inducing=24` (`:607`), which forces `self.use_artist_bias = False` (verified in **CPU Check 6b**: `default n_inducing=24 -> use_artist_bias=False`; only `n_inducing=0` enables it). Every `ISABSetRankBlock` completely ignores `same_art_mask`, making the artist-aware attention architecture dead code in all default runs!
+  2. In `predict_setrank_v2` (`:962-968`), `ab = None` when `not model.use_artist_bias`, which forces `vm = None` even when `train_setrank_v2` passed a non-None `valid_mask` (`:882-884`)! Any padded candidate slots (`len(cands) < K`) attend freely during inference.
+- **Fix**: Always build and pass `valid_mask` independently of `use_artist_bias` in both `train_setrank_v2` and `predict_setrank_v2`; if artist-context attention is desired with ISAB, inject same-artist context via an explicit per-candidate artist-group pooled residual (mean/max of same-artist candidates in the Top-K list) or set `n_inducing=0` for `K <= 200`.
+
+### RET-04 [HIGH] One-Sided CSLS Ignores History Hubness + Wrong `r_hub` on LOO Artist Centroids
+- **Locations**: `src/eigenrhythm/model/unified_v3.py:657, 727-732`, `src/eigenrhythm/model/reranker_v1.py:231-235`
+- **Mechanism**:
+  1. `sim_c = sim - alpha * rh.unsqueeze(1)` subtracts only the **candidate** hubness `rh[c]`, omitting the **history item** hubness `rh[idxs]`. Because `rh[c]` is constant across all `L` user history columns for a given candidate row `c`, `torch.topk(sim_c, kk, dim=1)` selects the **exact same `kk` history tracks** as plain `local` kNN! Verified in **CPU Check 6c**: **`100.00%` identical top-12 history indices**. Thus hub items inside the user's own history are never penalized when computing local similarity.
+  2. At `unified_v3.py:727-732`, when scoring leave-one-out artist centroids `loo_e`, `score_view` passes track-level `spec.r_hub` as `eval_r_hub`, even though `loo_e` is a unit-normalized average of multiple tracks (whose hubness distribution differs from single tracks).
+- **Fix**: Subtract both sides: `sim_c = 2.0 * sim - alpha * rh.unsqueeze(1) - alpha * rh[idxs].unsqueeze(0)` (exact Conneau et al. CSLS); recompute `r_hub` for `loo_e` against the catalog (or set `eval_r_hub` from `loo_e @ catalog.T`).
+
+### RET-05 [HIGH] `phase6g.py` Stage-2 SetRank Train/Test Mismatch & Dead Veto Metric Key
+- **Location**: `src/eigenrhythm/bench/phase6g.py:315-330, 517-518, 943-945, 1036-1038`
+- **Mechanism**:
+  1. `sr_1t_m` and `sr_1t_r` (1-track SetRank models) are trained on `X_tr_m[:, :, :F1]`, whose `stage1_z` features (cols 0..3) and Top-500 candidate pool were generated by **LOO artist-coherence Stage-1** (`use_art_coh_base=True`), yet evaluated on **1-track Stage-1** scores and candidate pools!
+  2. `_build_setrank_dataset_chunked` (`:315-330`) builds training Stage-1 scores using pure 5-view Ridge (`0%` CSLS, `0%` `mu_m`, `0%` `omar`/`stems`), whereas evaluation Stage-1 uses 88% 6-view Ridge + 12% CSLS.
+  3. `phase6g.py:517-518` reads `vm_all.get("top20_skip_rate", 0.0)`, which does not exist in `veto_metrics` (returns `"skip_supp@20"`), silently logging `0.0`.
+- **Fix**: Generate `sr_1t` training pools/features with `use_art_coh_base=False`; use the exact Stage-1 `EigenRhythmUnifiedV3` scorer (including CSLS and all views) when building Stage-2 training datasets; fix key name to `"skip_supp@20"`.
+
+### RET-06 [HIGH] `reranker_v1.py` Ignores `v3_cfg` Adaptive Shrinkage & Lacks Padding Mask / Early Stop
+- **Location**: `src/eigenrhythm/model/reranker_v1.py:147-150, 174-176, 303-326`
+- **Mechanism**:
+  `build_top_k_rerank_features` never accepts or forwards `v3_cfg` to `fast_ridge_weights_for_view`, silently ignoring Phase 6g's adaptive shrinkage/EB-mix config. `train_listnet_mlp_reranker` assumes fixed-width `K` with no padding mask if `len(cands) < K`, has no validation split / early stopping, and uses constant LR with no scheduler.
+- **Fix**: Thread `v3_cfg` into `fast_ridge_weights_for_view`; add a boolean `valid_mask` (masking padded logits to `-1e9` before `log_softmax`), cosine LR decay, and validation early stopping.
+
+### RET-07 [HIGH] `heads_v2.py` Hubness Self-Exclusion Bug & Wrong Multi-View Hub Subtraction
+- **Location**: `src/eigenrhythm/model/heads_v2.py:56-58, 463, 826`
+- **Mechanism**:
+  1. `compute_csls_hubness` (`:56-58`) computes `topk(sim, kk + 1)[:, 1:]` instead of masking the diagonal to `-inf`. If two catalog tracks have identical embeddings (duplicates/remasters) or a track has zero norm (so self-sim `0.0` is NOT the argmax!), `[:, 1:]` either retains the self-match or drops a valid neighbor.
+  2. `LeanSignedMaxSimV2` (`:463`) subtracts `views[0]`'s single `hub_vec` from **every** view `vi` (`sim_vi - 0.5 * hub_vec`), applying MuLan's hubness vector to OMAR-RQ, MERT, and stems!
+- **Fix**: Explicitly fill the diagonal block `sim[row_i, col_i] = -1e9` before `topk(..., kk)`; pass per-view hubness vectors `hub_vecs[vi]` in `LeanSignedMaxSimV2`.
+
+### RET-08 [MEDIUM] `unified_v3.py` `known_artist_boost` / `known_track_boost` ~2x Scale Shift Between `beta > 0` and `beta == 0`
+- **Location**: `src/eigenrhythm/model/unified_v3.py:745-793`
+- **Mechanism**: When `artist_coherence_beta > 0`, `combine_track_and_artist_coherence` z-scores the combined output (`std = 1.0`). When `beta == 0`, the raw weighted average of per-view z-scores has `std ~ 0.5-0.65` (since views are imperfectly correlated), making additive `known_artist_boost` and `known_track_boost` effectively `~1.7-2.0x` stronger in the `beta == 0` regime.
+- **Fix**: Always z-score the combined Stage-1 score before adding `known_artist_boost` / `known_track_boost` (or scale boosts by the score row std).
+
+### RET-09 [MEDIUM] `rank_quantile_bounded` Tie-Breaking Depends on Catalog Row Index
+- **Location**: `src/eigenrhythm/model/whitening.py:145-147`
+- **Mechanism**: `order = np.argsort(x, kind="mergesort")` assigns strictly increasing ranks `0, 1, ..., N-1` even to tied values (e.g., all tracks with `0` drums or identical quantized dynamicity values). Identical feature values get mapped to completely different quantiles depending on catalog row index!
+- **Fix**: Use average ranks for ties (`scipy.stats.rankdata(x, method="average")`, or a 5-line NumPy equivalent).
+
+### RET-10 [MEDIUM] `SetRankV2` `bce_weight=0.20` Auxiliary Head Contributes Near-Zero Top-20 Gradient at `K=500`
+- **Location**: `src/eigenrhythm/model/setrank_v2.py:746-757`
+- **Empirical Proof (CPU Check 6a on `B=32, K=500`, 3 positives + 497 negatives)**:
+  - `ListNet (w=1.00)`: `total_grad = 0.05086` (`top20 = 0.05055`)
+  - `LambdaRank (w=0.35)`: `total_grad = 0.02292` (`top20 = 0.02269`, `0.45x` of ListNet - healthy)
+  - `BCE (w=0.20)`: `total_grad = 0.00086` (`top20 = 0.00019`, **`0.017x` of ListNet**) because averaging over `K=500` items with only ~3 positives dilutes positive BCE gradients by ~160x even with `pos_weight=4.0`.
+- **Fix**: Normalize positive and negative BCE terms separately (or scale `pos_weight` proportionally to `(K - n_pos) / n_pos`) if binary calibration is desired.
+
+---
+
+## Section 4: Evaluation, Benchmark Splits & Personal Library Pipelines
+
+### EVL-01 [HIGH] `personal_p6f.py` Multiple Silent Quality Leaks (Wrong `mix_db`, Cross-Domain PCAWhitener, Un-Reranked Previews, Dropped Skips)
+- **Location**: `src/eigenrhythm/bench/personal_p6f.py:315, 412, 416-418, 706-728`
+- **Mechanism**:
+  1. **Wrong loudness column (`:412`)**: `p_db = p_dyn[:, 0]` (`drums_db` instead of `mix_db = p_dyn[:, 8]`).
+  2. **Bench-to-personal distribution shift (`:416-418`)**: Applies `bench_p6`-fitted `PCAWhitener(drop_pc1=True)` directly to personal `omar_temporal`. Verified in **CPU Check 7b**: `bench_p6` OMAR has `norm = 11.483, pc1 = 0.9667, r(mix_db) = 0.9616` vs personal OMAR `norm = 8.416, pc1 = 0.5924, r(mix_db) = 0.8819` (while PC1 direction aligns at `|cos| = 0.9828`, the variance spectrum and mean norm differ by `36%`, distorting whitening eigenvalues on personal FLACs!).
+  3. **Previews never reranked (`:706-728`)**: Stage-2 ListNet reranker is only applied to local track pools (`chrono_all_idx`, `a_pool_idx`), leaving `chrono/sticky` and `artist/sticky` 30s preview candidates un-reranked.
+  4. **Explicit personal skips silently discarded (`:315`)**: `if intensity <= 0: continue` drops all Quod Libet / user skip negatives instead of passing them to `user_neg_items` (crippling personal skip vetoing!).
+- **Fix**: Use `p_dyn[:, 8]` for `mix_db`; L2-normalize before `PCAWhitener` and refit or adapt whitening statistics on personal+candidate embeddings; run the Stage-2 reranker on preview pools too; pass `intensity < 0` items to `user_neg_items`.
+
+### EVL-02 [MEDIUM] `bench_1k_p6.py` `tune_external_easer_l2` Validation Leakage Inside `G_base`
+- **Location**: `src/eigenrhythm/bench/bench_1k_p6.py:741-789`
+- **Mechanism**: `val_users` are sampled from `train_npz_path`, yet `tune_external_easer_l2` builds `G_base = (X.T @ X)` over **all** users in `train_npz_path` (including `val_users`'s full histories, i.e., their held-out test tracks!). Evaluating `X_val @ B` against `val_users`'s test tracks biases L2 selection toward under-regularization (smaller `lam`).
+- **Fix**: Exclude `val_users`'s local indices from `X` before forming `G_base`.
+
+### EVL-03 [MEDIUM] Production Eval & Recommendation Bugs (`eval.py`, `recommend.py`, `find.py`)
+- **Locations**: `src/eigenrhythm/model/eval.py:47, 249-251`, `src/eigenrhythm/model/recommend.py:129`, `src/eigenrhythm/find.py:73-86, 303`
+- **Mechanism**:
+  1. **`eval.py:249-251`**: `cf_proj_cosine_scores` filters `keys` by `k in cf_map` without filtering `w = np.exp(lab.actr[played])` -> shape mismatch error whenever any played key is absent from `cf_map`.
+  2. **`recommend.py:129` & `find.py:303`**: Artist diversity caps key on raw `artist.casefold()` instead of `norm_artist` / `primary_artist`, allowing `"Artist"`, `"Artist feat. X"`, and `"The Artist"` to bypass the per-artist cap.
+  3. **`find.py:73-86`**: Zero-shot stem arithmetic (`--drums-like`, `--melody-like`, `--vocals-like`) averages raw un-whitened `omar_stems` (which we proved has **`0.9974`** random-pair cosine similarity and `81.7%` PC1 dominance!), causing stem search to match stem loudness rather than drum/vocal timbre.
+- **Fix**: Filter `w` jointly with `k in cf_map`; key artist caps on `primary_artist(artist)`; center and drop PC1 (or PCA-whiten) `omar_stems` per stem in `find.py`.
+
+---
+
+## Section 5: Legacy Phase 5/6 Perceiver, TasteProjector & Session Models
+
+### LEG-01 [CRITICAL] `GlobalTasteProjector` (`model/taste_projector.py`) Has the Same `pair_weights`-as-BCE-Target Bug
+- **Location**: `src/eigenrhythm/model/taste_projector.py:439, 544-555`
+- **Mechanism**:
+  ```python
+  norm_w = np.clip(ds.weights / max_w, 0.15, 1.0)
+  y_mat[diag] = np.maximum(y_mat[diag], norm_w[sel])
+  bce = F.binary_cross_entropy_with_logits(logits_sig, y_t, reduction="none")
+  ```
+  Every graph/label/low-score ListenBrainz edge with `norm_w < 0.50` (e.g., `graph_neighbor` `w <= 0.9` divided by `max_w = 4.0` -> `y_t = 0.225`) is pushed toward a **negative** logit (`logit(0.225) = -1.24`). This is the upstream origin of bug `P7-02` in `encoder_v1/distill.py`.
+- **Fix**: Use binary `y_t = 1.0` for all positive edges and use `norm_w` strictly as the per-pair loss weight.
+
+---
+
+## Section 6: Summary of Local Read-Only CPU Empirical Verifications
+
+All checks were executed locally on CPU via `uv run python` strictly read-only against `/home/q/Development/Projects/music-discovery/data/`:
+
+| Check | Target | Key Measured Result |
+|---|---|---|
+| Check 1 | `bench_p6` & `personal` `dynamics.npy` + raw teachers | `r(col0 drums_db, col8 mix_db) = 0.6645` (`bench_p6`), `0.6493` (`personal`). Raw `omar.npy`: `pc1 = 0.9707`, `loud_corr(col0) = 0.6505` vs `loud_corr(col8) = 0.9660`. Raw `mert_330m.npy`: `loud_corr(col0) = 0.6113` vs `loud_corr(col8) = 0.4616`. |
+| Check 2 | `encoders_v2.rms_normalize_chunks` 1x vs 2x | High-crest synth (`-27.78 dB`): 1x -> `-18.82 dB`, 2x -> `-17.23 dB`, `max|w2-w1| = 0.2508`, **`diff_SNR = 11.78 dB`**. 50 real `bench_p6` `.opus` chunks: `max|w2-w1| = 0.0350`. |
+| Check 3 | `StereoMultiResFrontend` (both v1.1 & live #530 v1.2) | Stereo vs mono-folded identical audio: **`mid_mel` std ratio = `0.388x`**, **`cos = 0.3157`** (`mean_abs_diff = 0.849`); `cqt_log` std ratio = `0.388x`; `side_mel` pinned at `-1.865` (`std = 0.004`). |
+| Check 4 | Live `#530` `bench_teachers_core.npz` + `omar_temporal` + `mulan` + 5-fold overlap | `mert_330m` `rand_cos = 0.9472` (`const_mean_cos = 0.9736`); `clap2_l` `(8198,3,960)` `rand_cos = 0.7407` (`const_mean_cos = 0.8594`); `mulan` `rand_cos = 0.3629` (`min norm = 0.7910`); `omar_temporal` `k=0..5` norms `[13.123..12.803]`. `held_r6` overlap = `0/2049`, but **5-fold test artist overlap = `1,327 / 1,506` (`88.1%`)**. |
+| Check 5 | Live `#530` `stage2_cf_targets.npz` weights + batch collisions | **`78.92%`** of `195,848` CF pairs have `w < 0.50` (`33.68% < 0.30`), median optimal logit = **`-0.508`**. Unmasked same-anchor/target collisions: **`59.2/batch` (`14.2%` of rows)** at `B=384`, **`26.1/batch` (`9.6%` of rows)** at `B=256`. |
+| Check 6 | `SetRankV2` + CSLS + `phase7_eval.py:785` | `SetRankV2` default `n_inducing=24 -> use_artist_bias=False`; `K=500` `BCE` grad = `0.017x` of ListNet (`LambdaRank = 0.451x`). One-sided CSLS top-12 indices **`100.00%` identical** to plain local kNN. Swapped `fast_roc_auc(y_bin, sc)` raises **`IndexError`**. |
+| Check 7 | Live `#530` `bench_omar_*.npy`, personal OMAR, whitened teachers, RDLAE deciles | `bench_omar_temporal`: **`rand_cos = 0.9613`, `const_mean_cos = 0.9808`**; `bench_omar_stems`: **`rand_cos = 0.9974`**. Personal vs bench OMAR: norm `8.416` vs `11.483` (`PC1 |cos| = 0.9828`). Whitened `mert_330m`: `col0` corr `0.0554` vs `col8` **`0.1790` (`3.23x`)**. Pure RDLAE out-degree decile 0 vs 9: `39.46` vs `1.78` (**`22.17x`**), total degree `44.83` vs `27.49` (**`1.63x`**). |
+
+---
+
+## Section 7: Prioritized Remediation Roadmap
+
+### P0: Stop-Ship Fixes Before / Immediately After `#530`
+1. **Fix `Stage2SigLIPTasteLoss` (`P7-02`, `P7-12`)**: Keep `y = eye(B)` binary and use `pair_weights` strictly as a loss weight; add same-anchor/same-target collision masking.
+2. **Center & whiten all Stage-1 teacher targets (`P7-01`, `P7-11`)**: Pre-whiten `bench_omar_temporal`, `bench_omar_stems` (`drop_pc1=True`), `mert_330m`, `clap2_l` (`960 -> 512`), and `mulan` so every teacher target has `rand_cos ~ 0.0` before `cosine_smooth_l1_loss`.
+3. **Fix `StereoMultiResFrontend` per-block normalization (`P7-03`)**: Normalize `mid_mel`, `cqt_log`, `energy`, and `side_mel` separately + add `p=0.5` mono-fold aug in training.
+4. **Fix `train_colab.py` & `datasets.py` (`P7-04`, `P7-05`, `P7-06`, `P7-07`, `P7-09`)**: Wire `Stage2CFPairAudioDataset` into Stage 2, add `get_worker_info()` sharding + shuffling, step WSD on optimizer steps, save/restore full resume state, exclude norms/scalars from weight decay, disable circular `time_shift` in Stage 1, and mask `log_vars` updates when `has_stems=False`.
+5. **Fix `phase7_eval.py` (`P7-08`)**: Repair all 6 API crashes, swap `fast_roc_auc`, fix IPS input and `ug1k` EASE^R, fix `dynamics[:, 8]`, and remove the leaky 5-fold Stage-2 claim.
+
+### P1: High-ROI Teacher Extraction, Stage-1 & Stage-2 Quality Fixes
+1. **Fix `mix_db = dynamics[:, 8]` everywhere (`AUD-01`)** across all 7 files.
+2. **Fix `external_lb_cf.py` `if i < int(j):` (`RET-01`)** and rebuild RDLAE pairs symmetrically (recovers late-index/long-tail CF coverage).
+3. **Fix `unified_v3.py` / `heads_v2.py` CF projector (`RET-02`)**: Fix SigLIP `B^2` denominator and off-diagonal collision masking.
+4. **Fix `unified_v3.py` two-sided CSLS (`RET-04`)** and `heads_v2.py` diagonal masking (`RET-07`).
+5. **Fix `SetRankV2` (`RET-03`, `RET-05`)**: Always pass `valid_mask` at inference, fix `sr_1t` train/test mismatch, and match Stage-1 feature builder (`6-view + CSLS`).
+6. **Upgrade teacher extraction (`AUD-02`, `AUD-03`, `AUD-04`)**: Eliminate double RMS norm in `encoders_v2.py` (and add single-pass RMS norm to `encoders.py`); extract full 15s chunks for MERT-330M (with contiguous layers `4..24` including 9-11) and CLAP2-L with smooth soft-clipping; re-normalize MuLan `(lat1 + lat2)` and evaluate raw `MuQ-large` mid-layers (`5-9`).
+
+### P2: Production & Personal Library Cleanups
+1. Fix `personal_p6f.py` (`EVL-01`), `taste_projector.py` (`LEG-01`), `find.py` stem whitening & `eval.py`/`recommend.py` (`EVL-03`), `whitening.py` tie ranks (`RET-09`), and `bench_1k_p6.py` EASE^R validation exclusion (`EVL-02`).
