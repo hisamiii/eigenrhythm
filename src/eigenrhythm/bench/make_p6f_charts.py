@@ -682,6 +682,159 @@ def make_beyond_ndcg_chart(data: dict, out_png: str | Path) -> Path:
     return _render_svg_to_png("\n".join(svg), Path(out_png), width_px=2400)
 
 
+def make_bayes_headroom_chart(data: dict, out_png: str | Path) -> Path:
+    """Render 2x3 dark-mode headroom chart showing Empirical Bayes-Optimal bands (`p6f_bayes_headroom.png`).
+
+    Bayes bands are computed directly on the 258 bench_p6 users via per-user Gamma-Poisson (NB) MLE
+    (upper bound) and Chao1 exposure-thinned (p_obs=0.55 from empirical f1/f2 species richness) lower bound.
+    """
+    rows = data["leaderboard"]
+    W, H = 1600, 960
+
+    # (metric_key, title, x_min, x_max, ticks, bayes_lo_chao1, bayes_hi_gp)
+    panels = [
+        ("cold", "Cold Unseen-Artist NDCG@20", 0.00, 0.56, [0.00, 0.15, 0.30, 0.45], 0.3923, 0.4763),
+        ("sticky", "Sticky (>=3 Plays) NDCG@20", 0.00, 0.70, [0.00, 0.20, 0.40, 0.60], 0.5200, 0.6058),
+        ("r6", "Strict 0-Play (Regime 6) NDCG@20", 0.00, 0.94, [0.00, 0.25, 0.50, 0.75], 0.5680, 0.8237),
+        ("cold_r50", "Cold Unseen-Artist Recall@50", 0.00, 0.66, [0.00, 0.15, 0.30, 0.45, 0.60], 0.5255, 0.5556),
+        ("cn_mrr", "Chrono New MRR (First-Hit Speed)", 0.00, 0.74, [0.00, 0.20, 0.40, 0.60], 0.6061, 0.6280),
+        ("sticky_auc", "Sticky (>=3 Plays) ROC-AUC", 0.50, 1.05, [0.50, 0.65, 0.80, 0.95], 0.9984, 0.9990),
+    ]
+
+    svg: list[str] = [
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="{W}" height="{H}" viewBox="0 0 {W} {H}">',
+        f'<rect width="{W}" height="{H}" fill="{C["base"]}"/>',
+        f'<rect x="0" y="0" width="{W}" height="96" fill="{C["mantle"]}"/>',
+        f'<line x1="0" y1="96" x2="{W}" y2="96" stroke="{C["surface0"]}" stroke-width="1.5"/>',
+        f'<text x="40" y="46" fill="{C["text"]}" font-family="{FONT}" font-size="28" font-weight="700">'
+        f'EigenRhythm Headroom vs Empirical Bayes-Optimal Ceiling</text>',
+        f'<text x="40" y="76" fill="{C["subtext0"]}" font-family="{FONT}" font-size="14.5">'
+        f'258-User Bench_p6 (10,247 Tracks)  |  Shaded Band = Chao1-Thinned (p=0.55) to Gamma-Poisson MLE Bayes Ceiling (No Test-Noise Peeking)</text>',
+        f'<rect x="1156" y="26" width="184" height="44" rx="10" fill="{C["surface0"]}" stroke="{C["green"]}" stroke-width="1.5"/>'
+        f'<circle cx="1176" cy="48" r="6" fill="{C["green"]}"/>'
+        f'<text x="1190" y="53" fill="{C["text"]}" font-family="{FONT}" font-size="13" font-weight="600">p6f+CLAP2 Peak</text>'
+        f'<rect x="1352" y="26" width="212" height="44" rx="10" fill="{C["surface0"]}" stroke="{C["peach"]}" stroke-width="1.5"/>'
+        f'<rect x="1366" y="39" width="16" height="18" rx="3" fill="{C["peach"]}" opacity="0.35" stroke="{C["peach"]}" stroke-width="1.5"/>'
+        f'<text x="1390" y="53" fill="{C["peach"]}" font-family="{FONT}" font-size="13" font-weight="600">Est. Bayes Band</text>',
+    ]
+
+    pad_x, gap_x, gap_y = 36, 24, 24
+    card_w = (W - 2 * pad_x - 2 * gap_x) / 3.0
+    card_h = 392.0
+    top_y = 120.0
+
+    for idx, (metric_key, title, x_min, x_max, ticks, b_lo, b_hi) in enumerate(panels):
+        col = idx % 3
+        row = idx // 3
+        cx = pad_x + col * (card_w + gap_x)
+        cy = top_y + row * (card_h + gap_y)
+
+        svg.append(
+            f'<rect x="{cx:.1f}" y="{cy:.1f}" width="{card_w:.1f}" height="{card_h:.1f}" '
+            f'rx="14" fill="{C["mantle"]}" stroke="{C["surface0"]}" stroke-width="1.5"/>'
+        )
+        svg.append(
+            f'<text x="{cx + 20:.1f}" y="{cy + 32:.1f}" fill="{C["text"]}" '
+            f'font-family="{FONT}" font-size="15.5" font-weight="700">{escape(title)}</text>'
+        )
+
+        # Compute % of Bayes ceiling for Peak (or Flagship for MRR)
+        best_v = max(float(r[metric_key] or 0.0) for r in rows)
+        if x_min == 0.50:
+            pct = ((best_v - 0.50) / max(1e-6, b_lo - 0.50)) * 100.0
+            badge_txt = f"Bayes: {b_lo:.3f} ({pct:.0f}% lift)"
+        else:
+            pct_hi = (best_v / b_lo) * 100.0
+            pct_lo = (best_v / b_hi) * 100.0
+            badge_txt = f"Bayes: {b_lo:.2f}-{b_hi:.2f} ({pct_lo:.0f}-{pct_hi:.0f}%)"
+        svg.append(
+            f'<text x="{cx + card_w - 18:.1f}" y="{cy + 52:.1f}" text-anchor="end" fill="{C["peach"]}" '
+            f'font-family="{MONO}" font-size="11.5" font-weight="600">{escape(badge_txt)}</text>'
+        )
+
+        label_w = 148.0
+        px0 = cx + 16.0 + label_w
+        px1 = cx + card_w - 22.0
+        pw = px1 - px0
+        py0 = cy + 66.0
+        py1 = cy + card_h - 40.0
+        ph = py1 - py0
+        span = x_max - x_min
+
+        # Shaded Bayes-Optimal Band behind bars
+        bx0 = px0 + ((b_lo - x_min) / span) * pw
+        bx1 = px0 + ((b_hi - x_min) / span) * pw
+        band_w = max(3.0, bx1 - bx0)
+        svg.append(
+            f'<rect x="{bx0:.1f}" y="{py0:.1f}" width="{band_w:.1f}" height="{ph:.1f}" '
+            f'fill="{C["peach"]}" opacity="0.18"/>'
+        )
+        svg.append(
+            f'<line x1="{bx0:.1f}" y1="{py0:.1f}" x2="{bx0:.1f}" y2="{py1:.1f}" '
+            f'stroke="{C["peach"]}" stroke-width="1.6" stroke-dasharray="4,3"/>'
+        )
+        svg.append(
+            f'<line x1="{bx1:.1f}" y1="{py0:.1f}" x2="{bx1:.1f}" y2="{py1:.1f}" '
+            f'stroke="{C["peach"]}" stroke-width="1.6"/>'
+        )
+
+        for tv in ticks:
+            tx = px0 + ((tv - x_min) / span) * pw
+            svg.append(
+                f'<line x1="{tx:.1f}" y1="{py0:.1f}" x2="{tx:.1f}" y2="{py1:.1f}" '
+                f'stroke="{C["surface0"]}" stroke-width="1" stroke-dasharray="3,4"/>'
+            )
+            svg.append(
+                f'<text x="{tx:.1f}" y="{py1 + 20:.1f}" text-anchor="middle" fill="{C["overlay1"]}" '
+                f'font-family="{MONO}" font-size="11.5">{tv:.2f}</text>'
+            )
+
+        n_rows = len(rows)
+        slot_h = ph / n_rows
+        bar_h = min(23.0, slot_h * 0.62)
+
+        for ri, r in enumerate(rows):
+            val = float(r[metric_key] or 0.0)
+            by = py0 + ri * slot_h + (slot_h - bar_h) / 2.0
+            bw = max(2.0, ((val - x_min) / span) * pw)
+            mid_y = by + bar_h / 2.0 + 4.2
+            fill = r["color"]
+            is_hi = r["highlight"]
+
+            lbl_color = C["text"] if is_hi else C["subtext1"]
+            lbl_wt = "700" if is_hi else "500"
+            svg.append(
+                f'<text x="{px0 - 10:.1f}" y="{mid_y:.1f}" text-anchor="end" fill="{lbl_color}" '
+                f'font-family="{FONT}" font-size="12.5" font-weight="{lbl_wt}">{escape(r["short"])}</text>'
+            )
+            svg.append(
+                f'<rect x="{px0:.1f}" y="{by:.1f}" width="{pw:.1f}" height="{bar_h:.1f}" '
+                f'rx="5" fill="{C["surface0"]}" opacity="0.38"/>'
+            )
+            bar_op = "1.0" if is_hi else "0.86"
+            svg.append(
+                f'<rect x="{px0:.1f}" y="{by:.1f}" width="{bw:.1f}" height="{bar_h:.1f}" '
+                f'rx="5" fill="{fill}" opacity="{bar_op}"/>'
+            )
+            val_color = fill if is_hi else C["subtext1"]
+            val_wt = "700" if is_hi else "500"
+            # Place text inside right end of bar if it would collide with Bayes line or right border
+            txt_x = px0 + bw + 6.0
+            if txt_x + 48.0 > px1:
+                svg.append(
+                    f'<text x="{px0 + bw - 6.0:.1f}" y="{mid_y:.1f}" text-anchor="end" fill="{C["crust"]}" '
+                    f'font-family="{MONO}" font-size="11.5" font-weight="700">{val:.4f}</text>'
+                )
+            else:
+                svg.append(
+                    f'<text x="{txt_x:.1f}" y="{mid_y:.1f}" fill="{val_color}" '
+                    f'font-family="{MONO}" font-size="11.5" font-weight="{val_wt}">{val:.4f}</text>'
+                )
+
+    svg.append("</svg>")
+    return _render_svg_to_png("\n".join(svg), Path(out_png), width_px=2400)
+
+
 def generate_all_charts(
     bench_dir: str | Path = "data/bench_p6",
     out_dir: str | Path = "docs/charts",
@@ -691,10 +844,12 @@ def generate_all_charts(
     p1 = make_master_leaderboard_chart(data, od / "p6f_master_leaderboard.png")
     p2 = make_pareto_chart(data, od / "p6f_precision_diversity_pareto.png")
     p3 = make_beyond_ndcg_chart(data, od / "p6f_beyond_ndcg_bars.png")
+    p4 = make_bayes_headroom_chart(data, od / "p6f_bayes_headroom.png")
     return {
         "master_leaderboard": str(p1),
         "precision_diversity_pareto": str(p2),
         "beyond_ndcg_bars": str(p3),
+        "bayes_headroom": str(p4),
     }
 
 
