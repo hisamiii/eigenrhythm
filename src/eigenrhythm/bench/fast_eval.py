@@ -97,6 +97,74 @@ def fast_rank_subset(scores: np.ndarray, candidate_indices: np.ndarray, top_k: i
     return candidate_indices[sub_order]
 
 
+def fast_rank_subset_artist_capped(
+    scores: np.ndarray,
+    candidate_indices: np.ndarray,
+    track_artist_id: np.ndarray,
+    *,
+    top_k: int = 100,
+    max_per_artist: int | None = None,
+) -> np.ndarray:
+    """Top-k ranking with optional greedy per-artist cap (`max_per_artist` tracks per artist)."""
+    if max_per_artist is None or max_per_artist <= 0:
+        return fast_rank_subset(scores, candidate_indices, top_k=top_k)
+    n = len(candidate_indices)
+    if n == 0:
+        return np.zeros(0, dtype=np.int64)
+    k = min(int(top_k), n)
+    cap = int(max_per_artist)
+    # Fast path: inspect top pool first; fall back to full sort only if needed
+    pool_k = min(n, max(k * 8, 400))
+    pool = fast_rank_subset(scores, candidate_indices, top_k=pool_k)
+    chosen: list[int] = []
+    counts: dict[int, int] = {}
+    for idx in pool:
+        aid = int(track_artist_id[int(idx)])
+        c = counts.get(aid, 0)
+        if c < cap:
+            chosen.append(int(idx))
+            counts[aid] = c + 1
+            if len(chosen) >= k:
+                return np.asarray(chosen, dtype=np.int64)
+    if pool_k < n:
+        full = fast_rank_subset(scores, candidate_indices, top_k=n)
+        chosen = []
+        counts = {}
+        for idx in full:
+            aid = int(track_artist_id[int(idx)])
+            c = counts.get(aid, 0)
+            if c < cap:
+                chosen.append(int(idx))
+                counts[aid] = c + 1
+                if len(chosen) >= k:
+                    break
+    return np.asarray(chosen, dtype=np.int64)
+
+
+def compute_top_k_diversity(
+    top_indices: np.ndarray,
+    track_artist_id: np.ndarray,
+    diversity_emb: np.ndarray,
+    *,
+    k: int = 20,
+) -> tuple[float, float]:
+    """Compute `(unique_artists@k, ILD@k)` on `top_indices[:k]` using unit-norm `diversity_emb`."""
+    sl = top_indices[:k]
+    m = len(sl)
+    if m == 0:
+        return 0.0, 0.0
+    uniq_art = float(len({int(track_artist_id[int(i)]) for i in sl}))
+    if m < 2:
+        return uniq_art, 0.0
+    E = np.asarray(diversity_emb[sl], dtype=np.float32)
+    norms = np.linalg.norm(E, axis=1, keepdims=True)
+    E = E / np.maximum(norms, 1e-8)
+    sim = E @ E.T
+    triu = sim[np.triu_indices(m, k=1)]
+    ild = float(np.mean(1.0 - np.clip(triu, -1.0, 1.0)))
+    return uniq_art, ild
+
+
 def _pack_csr(lists: list[np.ndarray], dtype) -> tuple[np.ndarray, np.ndarray]:
     ptrs = np.zeros(len(lists) + 1, dtype=np.int64)
     for i, arr in enumerate(lists):
@@ -249,19 +317,24 @@ def evaluate_scores(
     temporal_scores: np.ndarray | None = None,
     cold_scores: np.ndarray | None = None,
     r6_scores: np.ndarray | None = None,
+    diversity_emb: np.ndarray | None = None,
+    max_per_artist: int | None = None,
     n_boot: int = 500,
     seed: int = 7,
 ) -> dict:
-    """Evaluate `(U, N)` score matrices across all regimes + true-discovery metrics in ~1-2s on CPU."""
+    """Evaluate `(U, N)` score matrices across all regimes + true-discovery + diversity metrics in ~1-2s on CPU."""
     t0 = time.time()
     N, U = pack.N, pack.U
     all_idx = np.arange(N, dtype=np.int64)
+    arts = pack.track_artist_id
+    div_emb = pack.mu_mid if diversity_emb is None else np.asarray(diversity_emb, dtype=np.float32)
     out: dict = {}
 
     if temporal_scores is not None:
         ov_nd, ov_rc = [], []
         nw_nd, nw_rc = [], []
         lt_nd = []
+        ua_nw, ild_nw = [], []
         for ui in range(U):
             sc = temporal_scores[ui]
             if pack.t_overall_test[ui]:
@@ -273,15 +346,23 @@ def evaluate_scores(
             if pack.t_train_set[ui]:
                 unheard[list(pack.t_train_set[ui])] = False
             uh_idx = np.where(unheard)[0]
+            top_nw = fast_rank_subset_artist_capped(
+                sc, uh_idx, arts, top_k=50, max_per_artist=max_per_artist
+            )
+            ua_v, ild_v = compute_top_k_diversity(top_nw, arts, div_emb, k=20)
+            ua_nw.append(ua_v)
+            ild_nw.append(ild_v)
             if pack.t_new_test[ui]:
-                top_nw = fast_rank_subset(sc, uh_idx, top_k=50)
                 rm_n = rank_metrics_from_top(top_nw, pack.t_new_test[ui], k_ndcg=20, k_rec=50)
                 nw_nd.append(rm_n["ndcg"])
                 nw_rc.append(rm_n["recall"])
                 lt_tgts = {ti for ti in pack.t_new_test[ui] if pack.long_tail_mask[ti]}
                 if lt_tgts:
                     lt_uh = uh_idx[pack.long_tail_mask[uh_idx]]
-                    rm_lt = rank_metrics_from_top(fast_rank_subset(sc, lt_uh, top_k=20), lt_tgts, k_ndcg=20, k_rec=20)
+                    top_lt = fast_rank_subset_artist_capped(
+                        sc, lt_uh, arts, top_k=20, max_per_artist=max_per_artist
+                    )
+                    rm_lt = rank_metrics_from_top(top_lt, lt_tgts, k_ndcg=20, k_rec=20)
                     lt_nd.append(rm_lt["ndcg"])
         out["overall_chrono"] = {
             "ndcg@20": bootstrap_ci(ov_nd, n_boot=n_boot, seed=seed),
@@ -293,13 +374,19 @@ def evaluate_scores(
         }
         out["long_tail"] = {
             "long_tail_ndcg@20": bootstrap_ci(lt_nd, n_boot=n_boot, seed=seed),
+            "unique_artists@20": bootstrap_ci(ua_nw, n_boot=n_boot, seed=seed),
+            "ild@20": bootstrap_ci(ild_nw, n_boot=n_boot, seed=seed),
+        }
+        out["diversity"] = {
+            "unique_artists@20": out["long_tail"]["unique_artists@20"],
+            "ild@20": out["long_tail"]["ild@20"],
         }
 
     if cold_scores is not None:
         c_nd, c_rc, c_auc = [], [], []
         st_nd, st_auc = [], []
         ips_nd = []
-        arts = pack.track_artist_id
+        ua_cd, ild_cd = [], []
         for ui in range(U):
             tgts = pack.c_test_tracks[ui]
             if not tgts:
@@ -308,7 +395,9 @@ def evaluate_scores(
             seen_a = pack.c_seen_artists[ui]
             seen_arr = np.fromiter(seen_a, dtype=np.int64, count=len(seen_a)) if seen_a else np.zeros(0, dtype=np.int64)
             cand_c = np.where(~np.isin(arts, seen_arr))[0]
-            top_c = fast_rank_subset(sc, cand_c, top_k=50)
+            top_c = fast_rank_subset_artist_capped(
+                sc, cand_c, arts, top_k=50, max_per_artist=max_per_artist
+            )
             rm_c = rank_metrics_from_top(top_c, tgts, k_ndcg=20, k_rec=50)
             tgt_arr = np.fromiter(tgts, dtype=np.int64, count=len(tgts))
             pos_m = np.isin(cand_c, tgt_arr)
@@ -316,6 +405,9 @@ def evaluate_scores(
             c_nd.append(rm_c["ndcg"])
             c_rc.append(rm_c["recall"])
             c_auc.append(auc_c)
+            ua_c, ild_c = compute_top_k_diversity(top_c, arts, div_emb, k=20)
+            ua_cd.append(ua_c)
+            ild_cd.append(ild_c)
 
             # True-Discovery Metric 1: IPS Popularity-Debiased cold_unseen_artist NDCG@20
             ips_nd.append(ips_debiased_ndcg_at_k(top_c, tgts, pack.global_train_plays, k=20))
@@ -342,6 +434,10 @@ def evaluate_scores(
         out["cold_ips_debiased"] = {
             "ips_ndcg@20": bootstrap_ci(ips_nd, n_boot=n_boot, seed=seed),
         }
+        out["cold_diversity"] = {
+            "unique_artists@20": bootstrap_ci(ua_cd, n_boot=n_boot, seed=seed),
+            "ild@20": bootstrap_ci(ild_cd, n_boot=n_boot, seed=seed),
+        }
 
     if r6_scores is not None:
         r6_nd, r6_rc, r6_auc = [], [], []
@@ -351,7 +447,12 @@ def evaluate_scores(
             if not tgts:
                 continue
             sc = r6_scores[ui]
-            top_r6 = rank_subset_tiebreak(sc, held, top_k=50, seed=seed + ui * 31)
+            if max_per_artist is not None and max_per_artist > 0:
+                top_r6 = fast_rank_subset_artist_capped(
+                    sc, held, arts, top_k=50, max_per_artist=max_per_artist
+                )
+            else:
+                top_r6 = rank_subset_tiebreak(sc, held, top_k=50, seed=seed + ui * 31)
             rm = rank_metrics_from_top(top_r6, tgts, k_ndcg=20, k_rec=50)
             tgt_arr = np.fromiter(tgts, dtype=np.int64, count=len(tgts))
             pos_m = np.isin(held, tgt_arr)
@@ -947,6 +1048,16 @@ def main() -> None:
     )
     print(f"  IPS cold NDCG@20         = {res['cold_ips_debiased']['ips_ndcg@20']['mean']:.4f}")
     print(f"  zero_play R6 NDCG@20/AUC = {res['zero_play_cold_start']['ndcg@20']['mean']:.4f} / {res['zero_play_cold_start']['roc_auc']['mean']:.4f}")
+    if "diversity" in res:
+        print(
+            f"  diversity (new)          = unique_artists@20={res['diversity']['unique_artists@20']['mean']:.2f}, "
+            f"ILD@20={res['diversity']['ild@20']['mean']:.4f}"
+        )
+    if "cold_diversity" in res:
+        print(
+            f"  diversity (cold)         = unique_artists@20={res['cold_diversity']['unique_artists@20']['mean']:.2f}, "
+            f"ILD@20={res['cold_diversity']['ild@20']['mean']:.4f}"
+        )
     td = pack.reference_scoreboards.get("true_discovery_baselines")
     if td:
         print("\nTrue-Discovery Baselines (cached in fast_pack.npz):")

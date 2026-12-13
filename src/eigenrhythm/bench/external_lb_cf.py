@@ -36,6 +36,23 @@ from eigenrhythm.textnorm import norm_artist, norm_title
 log = logging.getLogger(__name__)
 
 LB_INCREMENTAL_BASE = "https://data.metabrainz.org/pub/musicbrainz/listenbrainz/incremental/"
+LB_FULLEXPORT_BASE = "https://data.metabrainz.org/pub/musicbrainz/listenbrainz/fullexport/"
+
+
+def discover_latest_fullexport_listens_url() -> str | None:
+    """Discover the latest full ListenBrainz listens `.tar.zst` dump URL."""
+    html = urllib.request.urlopen(LB_FULLEXPORT_BASE, timeout=30).read().decode("utf-8", errors="replace")
+    dirs = sorted(set(re.findall(r'href="(listenbrainz-dump-\d+-\d{8}-\d{6}-full/)"', html)))
+    for d in reversed(dirs):
+        try:
+            sub = urllib.request.urlopen(LB_FULLEXPORT_BASE + d, timeout=20).read().decode("utf-8", errors="replace")
+        except Exception as e:  # noqa: BLE001
+            log.warning("skipping fullexport %s: %s", d, e)
+            continue
+        m = re.search(r'href="(listenbrainz-listens-dump-[^"]+\.tar\.zst)"', sub)
+        if m:
+            return LB_FULLEXPORT_BASE + d + m.group(1)
+    return None
 
 
 def discover_recent_daily_dumps(n_days: int = 10, min_mb: int = 100) -> list[str]:
@@ -120,9 +137,14 @@ def load_catalog_matcher_and_exclusions(bench_dir: Path) -> dict:
     }
 
 
-def _stream_one_dump_worker(args: tuple[str, set[str], dict[str, int], dict[str, int], dict[tuple[str, str], int]]) -> dict:
-    """Stream one `.tar.zst` daily ListenBrainz dump in memory and return matched per-user counts."""
-    url, excluded_users, art_to_id, mbid_to_idx, at_to_idx = args
+def _stream_one_dump_worker(args: tuple) -> dict:
+    """Stream one `.tar.zst` ListenBrainz dump in memory and return matched per-user counts."""
+    if len(args) == 5:
+        url, excluded_users, art_to_id, mbid_to_idx, at_to_idx = args
+        max_seconds = None
+        target_users = None
+    else:
+        url, excluded_users, art_to_id, mbid_to_idx, at_to_idx, max_seconds, target_users = args
     t0 = time.time()
     # Pipeline: curl -sL --retry 3 <url> | zstdcat | tar -xO --wildcards '*/listens/*'
     p_curl = subprocess.Popen(
@@ -147,8 +169,9 @@ def _stream_one_dump_worker(args: tuple[str, set[str], dict[str, int], dict[str,
     p_curl.stdout.close()
     p_zstd.stdout.close()
 
-    # Fast local caches for artist normalization so repeated artist strings normalize only once!
-    na_cache: dict[str, int] = {}  # raw artist_name -> artist_id or -1
+    # Fast local caches so repeated artist / track strings normalize only once!
+    na_cache: dict[str, tuple[int, str]] = {}  # raw artist_name -> (artist_id or -1, norm_artist)
+    at_raw_cache: dict[tuple[str, str], int] = {}  # (raw artist, raw title) -> track_idx or -1
     user_tracks: dict[str, Counter[int]] = defaultdict(Counter)
     user_artists: dict[str, Counter[int]] = defaultdict(Counter)
     n_lines = 0
@@ -162,6 +185,11 @@ def _stream_one_dump_worker(args: tuple[str, set[str], dict[str, int], dict[str,
             if not raw_line or raw_line[0] != 123:  # '{'
                 continue
             n_lines += 1
+            if (max_seconds is not None or target_users is not None) and (n_lines & 65535) == 0:
+                if max_seconds is not None and (time.time() - t0) >= float(max_seconds):
+                    break
+                if target_users is not None and len(user_artists) >= int(target_users):
+                    break
             try:
                 ev = loads(raw_line)
             except Exception:  # noqa: BLE001
@@ -188,23 +216,31 @@ def _stream_one_dump_worker(args: tuple[str, set[str], dict[str, int], dict[str,
 
             # 2. Cached artist lookup -> gates title normalization (95%+ lines skipped in O(1)!)
             a_raw = tm.get("artist_name")
-            aid = -1
             if isinstance(a_raw, str) and a_raw:
-                aid = na_cache.get(a_raw, -2)
-                if aid == -2:
+                cached_a = na_cache.get(a_raw)
+                if cached_a is None:
                     na = norm_artist(a_raw)
                     aid = art_to_id.get(na, -1)
-                    if len(na_cache) < 250000:
-                        na_cache[a_raw] = aid
+                    cached_a = (aid, na)
+                    if len(na_cache) < 300000:
+                        na_cache[a_raw] = cached_a
+                else:
+                    aid, na = cached_a
                 if aid >= 0:
                     user_artists[uname][aid] += 1
                     n_a_hit += 1
                     if t_idx is None:
                         t_raw = tm.get("track_name")
                         if isinstance(t_raw, str) and t_raw:
-                            na = norm_artist(a_raw)
-                            nt = norm_title(t_raw)
-                            t_idx = at_to_idx.get((na, nt))
+                            key_rt = (a_raw, t_raw)
+                            hit_i = at_raw_cache.get(key_rt, -2)
+                            if hit_i == -2:
+                                nt = norm_title(t_raw)
+                                hit_i = at_to_idx.get((na, nt), -1)
+                                if len(at_raw_cache) < 400000:
+                                    at_raw_cache[key_rt] = hit_i
+                            if hit_i >= 0:
+                                t_idx = hit_i
 
             if t_idx is not None:
                 user_tracks[uname][t_idx] += 1
@@ -213,7 +249,9 @@ def _stream_one_dump_worker(args: tuple[str, set[str], dict[str, int], dict[str,
         p_tar.stdout.close()
         for p in (p_tar, p_zstd, p_curl):
             try:
-                p.wait(timeout=10)
+                if max_seconds is not None or target_users is not None:
+                    p.kill()
+                p.wait(timeout=5)
             except Exception:  # noqa: BLE001
                 p.kill()
 
@@ -257,16 +295,18 @@ def harvest_external_listenbrainz(
     max_workers: int = 4,
     min_track_items: int = 2,
     min_artist_items: int = 2,
+    target_unique_users: int = 0,
+    fullexport_max_seconds: float = 360.0,
 ) -> dict:
-    """Stream `n_days` recent public ListenBrainz dumps -> `data/bench_p6/external_lb_10k.npz`."""
+    """Stream `n_days` recent public ListenBrainz dumps (+ bounded fullexport fallback if `target_unique_users` unmet)."""
     t0 = time.time()
     out_p = out_path or (bench_dir / "external_lb_10k.npz")
     cat = load_catalog_matcher_and_exclusions(bench_dir)
     excluded_users: set[str] = cat["excluded_users"]
     urls = discover_recent_daily_dumps(n_days=n_days)
     log.info(
-        "harvesting %d ListenBrainz daily dumps (excluding %d corpus/benchmark users, matching %d tracks / %d artists)...",
-        len(urls), len(excluded_users), cat["N"], cat["A"],
+        "harvesting %d ListenBrainz daily dumps (excluding %d corpus/benchmark users, matching %d tracks / %d artists, target_users=%d)...",
+        len(urls), len(excluded_users), cat["N"], cat["A"], target_unique_users,
     )
 
     merged_tracks: dict[str, Counter[int]] = defaultdict(Counter)
@@ -279,7 +319,7 @@ def harvest_external_listenbrainz(
         (u, excluded_users, cat["art_to_id"], cat["mbid_to_idx"], cat["at_to_idx"])
         for u in urls
     ]
-    with ProcessPoolExecutor(max_workers=min(max_workers, len(urls))) as ex:
+    with ProcessPoolExecutor(max_workers=min(max_workers, max(len(urls), 1))) as ex:
         for res in ex.map(_stream_one_dump_worker, worker_args):
             total_lines += res["n_lines"]
             total_excl_skipped += res["n_excl_skipped"]
@@ -294,10 +334,45 @@ def harvest_external_listenbrainz(
                 "track_hits": res["n_track_hits"],
                 "artist_hits": res["n_artist_hits"],
             })
+            cur_u = len(set(merged_tracks.keys()) | set(merged_artists.keys()))
             log.info(
-                "  done %s in %.1fs: %d lines, %d track hits, %d artist hits (cum users: %d track / %d artist)",
+                "  done %s in %.1fs: %d lines, %d track hits, %d artist hits (cum users: %d total / %d track / %d artist)",
                 res["url"], res["seconds"], res["n_lines"], res["n_track_hits"], res["n_artist_hits"],
-                len(merged_tracks), len(merged_artists),
+                cur_u, len(merged_tracks), len(merged_artists),
+            )
+
+    # If incremental dumps alone did not reach `target_unique_users`, supplement cleanly from fullexport!
+    cur_unique = len(set(merged_tracks.keys()) | set(merged_artists.keys()))
+    if target_unique_users > 0 and cur_unique < target_unique_users:
+        full_url = discover_latest_fullexport_listens_url()
+        if full_url:
+            need = int(target_unique_users - cur_unique) + 15000
+            log.info(
+                "incremental dumps yielded %d unique users (< target %d); streaming bounded fullexport (%s, max %.0fs)...",
+                cur_unique, target_unique_users, full_url.rsplit("/", 1)[-1], fullexport_max_seconds,
+            )
+            res = _stream_one_dump_worker((
+                full_url, excluded_users, cat["art_to_id"], cat["mbid_to_idx"], cat["at_to_idx"],
+                float(fullexport_max_seconds), int(need),
+            ))
+            total_lines += res["n_lines"]
+            total_excl_skipped += res["n_excl_skipped"]
+            for u, c in res["user_tracks"].items():
+                merged_tracks[u].update(c)
+            for u, c in res["user_artists"].items():
+                merged_artists[u].update(c)
+            dump_logs.append({
+                "file": res["url"],
+                "seconds": res["seconds"],
+                "lines": res["n_lines"],
+                "track_hits": res["n_track_hits"],
+                "artist_hits": res["n_artist_hits"],
+                "bounded_fullexport": True,
+            })
+            log.info(
+                "  done bounded fullexport in %.1fs: %d lines, %d track hits, %d artist hits (cum unique users: %d)",
+                res["seconds"], res["n_lines"], res["n_track_hits"], res["n_artist_hits"],
+                len(set(merged_tracks.keys()) | set(merged_artists.keys())),
             )
 
     # HARD ZERO-LEAKAGE ASSERTION: ZERO benchmark/corpus usernames anywhere!
@@ -699,6 +774,351 @@ def build_external_ease_cf_pairs_and_svd(
     }
 
 
+def compute_external_rdlae_fease_matrix(
+    ext_npz_path: str | Path,
+    *,
+    audio_side_features: np.ndarray | None = None,
+    exclude_track_ids: set[int] | None = None,
+    exclude_artist_ids: set[int] | None = None,
+    ease_l2: float = 25.0,
+    prop_alpha: float = 0.65,
+    prop_beta: float | None = None,
+    rdlae_xi: float = 0.45,
+    fease_gamma: float = 0.0,
+    woodbury_rank: int = 0,
+    seed: int = 7,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, dict]:
+    """Compute item-item precision matrix B via Propensity-Weighted RDLAE + optional Woodbury FEASE.
+
+    Combines:
+      - Sigmoid-log propensity column scaling (arXiv:2512.20896): `p_j = sigmoid(alpha * log(c_j + 1) + beta)`
+      - Relaxed diagonal RDLAE (arXiv:2305.12922): `s_j = max(l2, (1 - xi) / P_jj)` so long-tail tracks
+        are not zeroed relative to hubs
+      - Optional joint audio side-feature Gram FEASE (arXiv:2504.02288) with optional low-rank Woodbury
+        identity solver (`woodbury_rank > 0`) for catalogs `M > 15k`.
+
+    Zero-leakage guarantee: `exclude_track_ids` and `exclude_artist_ids` are zeroed out strictly BEFORE
+    forming any Gram matrix, SVD, or Cholesky/Woodbury inversion.
+    """
+    import torch
+
+    with np.load(ext_npz_path, allow_pickle=False) as d:
+        t_ptr = np.asarray(d["t_ptr"], dtype=np.int64)
+        t_idx = np.asarray(d["t_idx"], dtype=np.int32)
+        t_cnt = np.asarray(d["t_cnt"], dtype=np.int32)
+        track_artist_id = np.asarray(d["track_artist_id"], dtype=np.int64)
+        meta = json.loads(bytes(d["meta_json"]).decode("utf-8"))
+
+    N = len(track_artist_id)
+    excl_t = set(int(x) for x in (exclude_track_ids or ()))
+    excl_a = set(int(x) for x in (exclude_artist_ids or ()))
+
+    allow_track = np.ones(N, dtype=bool)
+    if excl_t:
+        allow_track[list(excl_t)] = False
+    if excl_a:
+        allow_track &= ~np.isin(track_artist_id, list(excl_a))
+
+    U_t = len(t_ptr) - 1
+    keep_t = allow_track[t_idx]
+    row_t = np.repeat(np.arange(U_t, dtype=np.int32), np.diff(t_ptr))[keep_t]
+    col_t = t_idx[keep_t]
+    val_t = np.log1p(t_cnt[keep_t].astype(np.float32))
+    X_t = sparse.csr_matrix((val_t, (row_t, col_t)), shape=(U_t, N), dtype=np.float32)
+
+    nnz = np.diff(X_t.indptr)
+    X_t = X_t[(nnz >= 2) & (nnz <= 1500)]
+    u_sc = 1.0 / np.sqrt(np.maximum(np.diff(X_t.indptr), 1).astype(np.float32))
+    X_tn = sparse.diags(u_sc) @ X_t
+
+    if prop_alpha > 0.0:
+        item_pop = np.asarray(X_t.getnnz(axis=0), dtype=np.float64)
+        log_c = np.log1p(item_pop)
+        pos_mask = (item_pop > 0) & allow_track
+        beta = (
+            float(-prop_alpha * np.median(log_c[pos_mask]))
+            if (prop_beta is None and pos_mask.any())
+            else float(prop_beta or 0.0)
+        )
+        z = np.clip(prop_alpha * log_c + beta, -10.0, 10.0)
+        p_j = np.clip(1.0 / (1.0 + np.exp(-z)), 0.12, 0.98)
+        col_scale = (1.0 / np.sqrt(p_j)).astype(np.float32)
+        col_scale[~allow_track] = 0.0
+        if pos_mask.any():
+            col_scale /= float(np.median(col_scale[pos_mask]))
+        X_use = X_tn @ sparse.diags(col_scale)
+    else:
+        X_use = X_tn
+
+    lam = float(ease_l2)
+    diag_idx = torch.arange(N)
+
+    if woodbury_rank > 0:
+        from scipy.sparse.linalg import svds
+
+        r_eff = min(int(woodbury_rank), min(X_use.shape) - 2)
+        _, s_sv, vt_sv = svds(X_use, k=r_eff, random_state=seed)
+        order = np.argsort(s_sv)[::-1]
+        Z_cf = (vt_sv[order].T * s_sv[order][None, :]).astype(np.float32)
+        if not allow_track.all():
+            Z_cf[~allow_track] = 0.0
+        z_parts = [torch.from_numpy(Z_cf)]
+        if fease_gamma > 0.0 and audio_side_features is not None:
+            z_parts.append(float(np.sqrt(fease_gamma)) * torch.from_numpy(np.asarray(audio_side_features, dtype=np.float32)))
+        Z = torch.cat(z_parts, dim=1)
+        R = Z.shape[1]
+        M = Z.T @ Z
+        M[torch.arange(R), torch.arange(R)] += lam
+        L_m = torch.linalg.cholesky(M)
+        K = torch.cholesky_solve(Z.T, L_m)
+        P_t = -(Z @ K) / lam
+        P_t[diag_idx, diag_idx] += 1.0 / lam
+        del Z, M, L_m, K
+    else:
+        G = (X_use.T @ X_use).toarray().astype(np.float32)
+        if not allow_track.all():
+            G[~allow_track, :] = 0.0
+            G[:, ~allow_track] = 0.0
+        G_t = torch.from_numpy(G)
+        if fease_gamma > 0.0 and audio_side_features is not None:
+            F_aud = torch.from_numpy(np.asarray(audio_side_features, dtype=np.float32))
+            G_t = G_t + float(fease_gamma) * (F_aud @ F_aud.T)
+        G_t[diag_idx, diag_idx] += lam
+        L_chol = torch.linalg.cholesky(G_t)
+        P_t = torch.cholesky_inverse(L_chol)
+        del G, G_t, L_chol
+
+    p_diag = P_t.diagonal().clamp(min=1e-6)
+    if rdlae_xi > 0.0:
+        s_diag = torch.maximum(torch.full_like(p_diag, lam), (1.0 - float(rdlae_xi)) / p_diag)
+        B_t = -P_t * s_diag.unsqueeze(0)
+    else:
+        B_t = -P_t / p_diag.unsqueeze(0)
+    B_t[diag_idx, diag_idx] = 0.0
+    B_mat = B_t.numpy().astype(np.float32)
+    del P_t, B_t
+    return B_mat, allow_track, track_artist_id, meta
+
+
+def build_external_rdlae_fease_cf_pairs_and_svd(
+    ext_npz_path: str | Path,
+    *,
+    audio_side_features: np.ndarray | None = None,
+    exclude_track_ids: set[int] | None = None,
+    exclude_artist_ids: set[int] | None = None,
+    ease_l2: float = 25.0,
+    prop_alpha: float = 0.65,
+    rdlae_xi: float = 0.45,
+    fease_gamma: float = 0.0,
+    woodbury_rank: int = 0,
+    top_k_per_track: int = 35,
+    svd_dim: int = 384,
+    seed: int = 7,
+) -> dict:
+    """Build strictly leak-free cross-artist pairs + spectral SVD targets via Propensity-RDLAE / FEASE."""
+    import torch
+
+    excl_t = set(int(x) for x in (exclude_track_ids or ()))
+    excl_a = set(int(x) for x in (exclude_artist_ids or ()))
+    B_mat, allow_track, track_artist_id, meta = compute_external_rdlae_fease_matrix(
+        ext_npz_path,
+        audio_side_features=audio_side_features,
+        exclude_track_ids=excl_t,
+        exclude_artist_ids=excl_a,
+        ease_l2=ease_l2,
+        prop_alpha=prop_alpha,
+        rdlae_xi=rdlae_xi,
+        fease_gamma=fease_gamma,
+        woodbury_rank=woodbury_rank,
+        seed=seed,
+    )
+    N = len(track_artist_id)
+    B_sym = np.maximum(0.5 * (B_mat + B_mat.T), 0.0)
+    del B_mat
+    B_sym[track_artist_id[:, None] == track_artist_id[None, :]] = 0.0
+    if not allow_track.all():
+        B_sym[~allow_track, :] = 0.0
+        B_sym[:, ~allow_track] = 0.0
+
+    pair_rows: list[tuple[int, int]] = []
+    pair_w: list[float] = []
+    for i in range(N):
+        if not allow_track[i]:
+            continue
+        row = B_sym[i]
+        nz = np.where(row > 1e-4)[0]
+        if len(nz) == 0:
+            continue
+        k = min(int(top_k_per_track), len(nz))
+        top_k = nz[np.argpartition(-row[nz], k - 1)[:k]] if len(nz) > k else nz
+        for j in top_k:
+            if i < int(j):
+                pair_rows.append((i, int(j)))
+                pair_w.append(float(row[j]))
+
+    pairs = np.array(pair_rows, dtype=np.int64) if pair_rows else np.zeros((0, 2), dtype=np.int64)
+    weights = np.array(pair_w, dtype=np.float32) if pair_w else np.zeros(0, dtype=np.float32)
+
+    if len(pairs) > 0:
+        flat_p = pairs.ravel()
+        if excl_t:
+            assert set(int(x) for x in flat_p).isdisjoint(excl_t), "LEAKAGE: excluded track in RDLAE pairs!"
+        if excl_a:
+            assert set(int(track_artist_id[x]) for x in flat_p).isdisjoint(excl_a), "LEAKAGE: excluded artist in RDLAE pairs!"
+        assert np.all(track_artist_id[pairs[:, 0]] != track_artist_id[pairs[:, 1]]), "same-artist pair found!"
+
+    row_sum = B_sym.sum(axis=1)
+    svd_mask = (row_sum > 1e-3) & allow_track
+    svd_target = np.zeros((N, svd_dim), dtype=np.float32)
+    if svd_mask.sum() > 8:
+        k_eff = min(int(svd_dim), int(svd_mask.sum()) - 2)
+        torch.manual_seed(seed)
+        U_s, S_s, _ = torch.svd_lowrank(torch.from_numpy(B_sym), q=k_eff, niter=3)
+        emb_s = (U_s * torch.sqrt(S_s.clamp(min=0.0)).unsqueeze(0)).numpy().astype(np.float32)
+        emb_s[~svd_mask] = 0.0
+        norms = np.linalg.norm(emb_s, axis=1, keepdims=True)
+        emb_s = np.where(norms > 1e-6, emb_s / np.maximum(norms, 1e-8), 0.0)
+        svd_target[:, :k_eff] = emb_s.astype(np.float32)
+        if excl_t:
+            assert np.all(svd_target[list(excl_t)] == 0.0), "LEAKAGE: excluded track has non-zero SVD target!"
+
+    return {
+        "pairs": pairs,
+        "weights": weights,
+        "svd_target": svd_target,
+        "svd_mask": svd_mask,
+        "n_pairs": int(len(pairs)),
+        "n_svd_covered_tracks": int(svd_mask.sum()),
+        "meta": meta,
+    }
+
+
+def fit_external_taste_precision(
+    emb: np.ndarray,
+    ext_npz_path: str | Path,
+    *,
+    exclude_track_ids: set[int] | None = None,
+    exclude_artist_ids: set[int] | None = None,
+    max_users: int = 25000,
+    min_items: int = 4,
+    eig_floor: float = 0.05,
+    seed: int = 7,
+) -> np.ndarray:
+    """Estimate Ledoit-Wolf shrunk cross-user taste precision `Sigma_taste^{-1}` for EB-Ridge.
+
+    Strictly strips `exclude_track_ids` (Regime 6) and `exclude_artist_ids` (strict 5-fold audit)
+    from external LB user histories BEFORE computing user taste vectors.
+    """
+    from sklearn.covariance import LedoitWolf
+
+    N, D = emb.shape
+    with np.load(ext_npz_path, allow_pickle=False) as d:
+        t_ptr = np.asarray(d["t_ptr"], dtype=np.int64)
+        t_idx = np.asarray(d["t_idx"], dtype=np.int32)
+        t_cnt = np.asarray(d["t_cnt"], dtype=np.int32)
+        track_artist_id = np.asarray(d["track_artist_id"], dtype=np.int64)
+
+    allow = np.ones(N, dtype=bool)
+    if exclude_track_ids:
+        allow[list(int(x) for x in exclude_track_ids)] = False
+    if exclude_artist_ids:
+        allow &= ~np.isin(track_artist_id, list(int(x) for x in exclude_artist_ids))
+
+    U_t = len(t_ptr) - 1
+    keep = allow[t_idx]
+    row = np.repeat(np.arange(U_t, dtype=np.int32), np.diff(t_ptr))[keep]
+    col = t_idx[keep]
+    val = np.log1p(t_cnt[keep].astype(np.float32))
+    X = sparse.csr_matrix((val, (row, col)), shape=(U_t, N), dtype=np.float32)
+    nnz = np.diff(X.indptr)
+    valid = np.where((nnz >= min_items) & (nnz <= 1500))[0]
+    rng = np.random.default_rng(seed)
+    if len(valid) > max_users:
+        valid = rng.choice(valid, size=max_users, replace=False)
+    if len(valid) < max(32, D // 4):
+        return np.eye(D, dtype=np.float32)
+
+    T = X[valid] @ np.asarray(emb, dtype=np.float32)
+    norms = np.linalg.norm(T, axis=1, keepdims=True)
+    ok = norms[:, 0] > 1e-6
+    T = T[ok] / norms[ok]
+    lw = LedoitWolf(assume_centered=False).fit(T.astype(np.float64))
+    cov = lw.covariance_
+    tr_scale = float(np.trace(cov)) / float(D)
+    cov_norm = cov / max(tr_scale, 1e-8)
+    evals, evecs = np.linalg.eigh(cov_norm)
+    evals = np.maximum(evals, float(eig_floor))
+    prec = (evecs * (1.0 / evals)[None, :]) @ evecs.T
+    prec = prec * (float(D) / float(np.trace(prec)))
+    return prec.astype(np.float32)
+
+
+def sample_external_unseen_artist_users(
+    ext_npz_path: str | Path,
+    track_artist_id: np.ndarray,
+    *,
+    n_users: int = 3500,
+    min_tracks: int = 16,
+    max_tracks: int = 400,
+    min_artists: int = 8,
+    exclude_track_ids: set[int] | None = None,
+    exclude_artist_ids: set[int] | None = None,
+    seed: int = 7,
+) -> list[dict]:
+    """Sample real external ListenBrainz users with strict 80/20 unseen-artist splits (0/939 corpus users)."""
+    rng = np.random.default_rng(seed)
+    N = len(track_artist_id)
+    allow = np.ones(N, dtype=bool)
+    if exclude_track_ids:
+        allow[list(int(x) for x in exclude_track_ids)] = False
+    if exclude_artist_ids:
+        allow &= ~np.isin(track_artist_id, list(int(x) for x in exclude_artist_ids))
+
+    with np.load(ext_npz_path, allow_pickle=False) as d:
+        t_ptr = np.asarray(d["t_ptr"], dtype=np.int64)
+        t_idx = np.asarray(d["t_idx"], dtype=np.int32)
+        t_cnt = np.asarray(d["t_cnt"], dtype=np.int32)
+
+    U_ext = len(t_ptr) - 1
+    perm = rng.permutation(U_ext)
+    out: list[dict] = []
+    for u in perm:
+        p0, p1 = int(t_ptr[u]), int(t_ptr[u + 1])
+        L = p1 - p0
+        if L < min_tracks or L > max_tracks:
+            continue
+        idxs = t_idx[p0:p1]
+        cnts = t_cnt[p0:p1]
+        m = allow[idxs]
+        idxs = idxs[m].astype(np.int64)
+        cnts = cnts[m].astype(np.float32)
+        if len(idxs) < min_tracks:
+            continue
+        arts = track_artist_id[idxs]
+        uniq_a = np.unique(arts)
+        if len(uniq_a) < min_artists:
+            continue
+        n_hold = max(2, int(round(0.20 * len(uniq_a))))
+        hold_a = set(rng.choice(uniq_a, size=n_hold, replace=False).tolist())
+        is_hold = np.array([int(a) in hold_a for a in arts], dtype=bool)
+        if is_hold.sum() < 2 or (~is_hold).sum() < 10:
+            continue
+        tr_idx = idxs[~is_hold]
+        tr_w = np.log1p(cnts[~is_hold]).astype(np.float32)
+        te_idx = idxs[is_hold]
+        te_cnt = cnts[is_hold]
+        seen_a = set(int(a) for a in track_artist_id[tr_idx])
+        out.append({
+            "train_items": (tr_idx, tr_w),
+            "seen_artists": seen_a,
+            "test_tracks": set(int(x) for x in te_idx),
+            "test_plays": {int(x): float(c) for x, c in zip(te_idx, te_cnt)},
+        })
+        if len(out) >= n_users:
+            break
+    return out
+
+
 def main() -> None:
     import argparse
 
@@ -708,10 +1128,19 @@ def main() -> None:
     ap.add_argument("--out", default=None)
     ap.add_argument("--days", type=int, default=10)
     ap.add_argument("--workers", type=int, default=4)
+    ap.add_argument("--target-users", type=int, default=0)
+    ap.add_argument("--fullexport-max-seconds", type=float, default=360.0)
     args = ap.parse_args()
     bdir = Path(args.bench_dir)
     out_p = Path(args.out) if args.out else (bdir / "external_lb_10k.npz")
-    meta = harvest_external_listenbrainz(bdir, out_p, n_days=args.days, max_workers=args.workers)
+    meta = harvest_external_listenbrainz(
+        bdir,
+        out_p,
+        n_days=args.days,
+        max_workers=args.workers,
+        target_unique_users=args.target_users,
+        fullexport_max_seconds=args.fullexport_max_seconds,
+    )
     print(json.dumps(meta, indent=2))
 
 

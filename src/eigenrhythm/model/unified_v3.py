@@ -392,6 +392,7 @@ class UnifiedViewSpec:
     ridge_bg: float = 3.0
     knn_ks: tuple[int, ...] = (5, 15)
     csls_alpha: float = 0.22
+    eb_prec: np.ndarray | None = None  # Optional (D, D) Ledoit-Wolf Sigma_taste^{-1} for EB-Ridge
 
 
 @dataclass
@@ -403,6 +404,7 @@ class UnifiedV3Config:
     rec_pow: float = 1.5
     dyn_weight: float = 0.0          # Optional bounded concave dynamicity bonus weight
     artist_coherence_beta: float = 0.0  # Leave-one-out pure-audio artist-centroid coherence weight
+    eb_mix: float = 0.0              # Blend weight in [0, 1] for Empirical Bayes Sigma_taste^{-1} prior
 
 
 @torch.no_grad()
@@ -433,9 +435,14 @@ def _score_one_view_unified(
     if need_r:
         G_all = (E_tr.T @ E_tr) / float(max(N, 1))
         I = torch.eye(D, dtype=torch.float32)
+        if spec.eb_prec is not None and cfg.eb_mix > 0.0:
+            eb_m = float(cfg.eb_mix)
+            P_reg = (1.0 - eb_m) * I + eb_m * torch.from_numpy(np.asarray(spec.eb_prec, dtype=np.float32))
+        else:
+            P_reg = I
         W = torch.zeros((U, D), dtype=torch.float32)
     else:
-        G_all = I = W = None
+        G_all = P_reg = W = None
 
     out_loc = np.zeros((U, N), dtype=np.float32) if need_l else None
     out_csls = np.zeros((U, N), dtype=np.float32) if need_c else None
@@ -460,7 +467,7 @@ def _score_one_view_unified(
                 w_r *= np.array([1.0 / (cm[int(a)] ** float(cfg.ridge_art_alpha)) for a in arts], dtype=np.float64)
             wr_t = torch.from_numpy((w_r / (w_r.mean() + 1e-8)).astype(np.float32))
             Xw = Xp * torch.sqrt(wr_t).unsqueeze(1)
-            A = Xw.T @ Xw + (float(spec.ridge_bg) * L) * G_all + float(spec.ridge_lam) * I
+            A = Xw.T @ Xw + (float(spec.ridge_bg) * L) * G_all + float(spec.ridge_lam) * P_reg
             b = Xp.T @ wr_t
             try:
                 W[ui] = torch.linalg.solve(A, b)
