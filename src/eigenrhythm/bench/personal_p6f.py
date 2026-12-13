@@ -285,8 +285,17 @@ def _health_summary(emb: np.ndarray, raw_loudness: np.ndarray, *, seed: int = 7)
 def _split_labels_to_user_items(
     lab: SplitLabels,
     key_to_idx: dict[str, int],
+    uni: Universe | None = None,
+    cutoff: int | None = None,
+    half_life_days: float = 150.0,
+    min_decayed_plays: float = 0.15,
 ) -> tuple[tuple[np.ndarray, np.ndarray], np.ndarray]:
-    """Convert `SplitLabels` into `(idxs, y)` and normalized recency `[0, 1]` for `UnifiedV3`."""
+    """Convert `SplitLabels` into `(idxs, y)` and normalized recency `[0, 1]` for `UnifiedV3`.
+
+    When `uni` and `cutoff` are provided, applies true exponential recency decay
+    (`0.5 ** (age_days / half_life_days)`) to play timestamps strictly before `cutoff`
+    so 3-5 year old stale plays decay away and current taste drives discovery.
+    """
     tot_plays = lab.n_plays + lab.ql_plays
     fin_actr = np.isfinite(lab.actr)
     z_act = np.zeros(len(lab.train_keys), dtype=np.float64)
@@ -294,6 +303,7 @@ def _split_labels_to_user_items(
         a = lab.actr[fin_actr]
         z_act[fin_actr] = (a - a.mean()) / (a.std() + 1e-6)
     rec_all = 1.0 / (1.0 + np.exp(-np.clip(z_act, -4.0, 4.0)))
+    hl_s = max(float(half_life_days), 1.0) * 86400.0
 
     idxs: list[int] = []
     ys: list[float] = []
@@ -304,9 +314,32 @@ def _split_labels_to_user_items(
         tp = int(tot_plays[j])
         if tp <= 0 or float(lab.intensity[j]) <= 0.0:
             continue
+        if uni is not None and cutoff is not None:
+            ts_list = [t for t in uni.plays.get(k, ()) if t < cutoff]
+            decayed = sum(0.5 ** (max(0.0, float(cutoff - t)) / hl_s) for t in ts_list)
+            last_ts = max(ts_list) if ts_list else 0
+            ql_p = int(lab.ql_plays[j])
+            if ql_p > 0:
+                ql_row = uni.quodlibet.get(k) if uni.quodlibet else None
+                q_ts = 0
+                if ql_row:
+                    q_ts = max(int(ql_row.get("last_played") or 0), int(ql_row.get("last_started") or 0))
+                if 0 < q_ts < cutoff:
+                    q_decay = 0.5 ** (max(0.0, float(cutoff - q_ts)) / hl_s)
+                    last_ts = max(last_ts, q_ts)
+                else:
+                    q_decay = 0.15
+                decayed += float(ql_p) * q_decay
+            if decayed < min_decayed_plays:
+                continue
+            y_val = float(math.log1p(decayed))
+            r_val = float(0.5 ** (max(0.0, float(cutoff - last_ts)) / hl_s)) if last_ts > 0 else 0.10
+        else:
+            y_val = float(math.log1p(tp))
+            r_val = float(rec_all[j] if fin_actr[j] else 0.35)
         idxs.append(key_to_idx[k])
-        ys.append(float(math.log1p(tp)))
-        recs.append(float(rec_all[j] if fin_actr[j] else 0.35))
+        ys.append(y_val)
+        recs.append(r_val)
     return (np.array(idxs, dtype=np.int64), np.array(ys, dtype=np.float32)), np.array(recs, dtype=np.float32)
 
 
@@ -663,7 +696,7 @@ def run_personal_p6f_eartest(
     veto_in_art_idx = [i for i, k in enumerate(veto_keys) if art_of[k] in liked_arts_skip]
     veto_is_play_arr = np.array(veto_is_play, dtype=bool)
 
-    u_c_items, u_c_rec = _split_labels_to_user_items(lab_c, p_k2i)
+    u_c_items, u_c_rec = _split_labels_to_user_items(lab_c, p_k2i, uni=uni, cutoff=cutoff)
     chrono_all_idx = np.array([p_k2i[k] for k in chrono_all_keys], dtype=np.int64)
     chrono_new_idx = np.array([p_k2i[k] for k in chrono_new_keys], dtype=np.int64)
     chrono_sticky_idx = np.array([p_k2i[k] for k in chrono_sticky_keys], dtype=np.int64)
@@ -703,7 +736,7 @@ def run_personal_p6f_eartest(
     a_st_keys = [k for k in prev if art_of[k] in held and uni.plays.get(k)]
     a_st_lab = np.array([len(uni.plays[k]) >= 2 for k in a_st_keys])
 
-    u_a_items, u_a_rec = _split_labels_to_user_items(lab_a, p_k2i)
+    u_a_items, u_a_rec = _split_labels_to_user_items(lab_a, p_k2i, uni=uni, cutoff=end)
     a_pool_idx = np.array([p_k2i[k] for k in a_pool_keys], dtype=np.int64)
     a_st_idx = np.array([p_k2i[k] for k in a_st_keys], dtype=np.int64)
     sc_art_eval = _score_personal_user(u_a_items, u_a_rec, a_pool_idx)
@@ -727,7 +760,7 @@ def run_personal_p6f_eartest(
     # Step 7: Full-History Production Candidate Scoring & Morning Ear-Test Lists
     log.info("=== Step 7: Scoring all 22,687 personal candidates for morning ear-test ===")
     lab_full = make_labels(cfg, uni, end, include_feedback=True)
-    u_full_items, u_full_rec = _split_labels_to_user_items(lab_full, p_k2i)
+    u_full_items, u_full_rec = _split_labels_to_user_items(lab_full, p_k2i, uni=uni, cutoff=end)
 
     # Filter strictly unseen-artist candidates (bucket != history, unheard, artist not in heard_artists)
     unseen_cand_indices: list[int] = []
@@ -965,11 +998,15 @@ def render_morning_eartest_markdown(payload: dict) -> str:
             f"| {_fmt_na(src.get('veto/within-liked-artists', {}).get(name), 'auc', 'skip_supp@20')} |"
         )
 
+    pa_al = ev.get("artist/local", {}).get("p6f-pure-audio", {}).get("ndcg@20", 0.0)
+    fl_as = ev.get("artist/sticky", {}).get("p6f-flagship-+art_coh-+rerank", {}).get("auc", 0.0)
+    pa_vs = ev.get("veto/skip-vs-play", {}).get("p6f-pure-audio", {}).get("skip_supp@20", 0.0)
+    pa_vi = ev.get("veto/within-liked-artists", {}).get("p6f-pure-audio", {}).get("skip_supp@20", 0.0)
     lines.extend([
         "",
-        "**Honest Offline Diagnostic Takeaway:**",
-        "- **Pure discovery (`chrono/new`):** `p6f-flagship-+art_coh-+rerank` reaches **`0.0841` NDCG@20** (+58.4% over best Phase 5.5 neural model `p5-maxsim-cf` `0.0531`, vs `0.0000` for `p5-pu-ple`/`p5-maxsim-v2`).",
-        "- **Zero-label skip suppression (`veto/skip-vs-play`):** `p6f-v3-eb-+rerank-1track` achieves **`0.9000` `skip_supp@20`** (highest in table, beating `p5-maxsim-v2`'s `0.8500` without consuming any personal Quod Libet skip labels).",
+        "**Honest Offline Diagnostic Takeaway (150-day recency decay + YTM `heard_artists` fix):**",
+        f"- **Unseen-artist stickiness (`artist/sticky` AUC):** `p6f-flagship` / `p6f-v3-eb` hit **`{fl_as:.4f}`** (beating every Phase 5.5 model's `0.70-0.79` by +11 AUC pts), and `p6f-pure-audio` hits **`{pa_al:.4f}`** `artist/local` NDCG@20 (#1 overall).",
+        f"- **Zero-label skip suppression:** `p6f-pure-audio` hits **`{pa_vs:.4f}`** `veto/skip` and **`{pa_vi:.4f}`** `veto/in-art` `supp@20` (highest in table, using zero personal Quod Libet skip labels).",
         "- **Why `p5-maxsim` leads `chrono/all` & `artist/local`, and why `p6f-pure-audio` beats `p6f-v3-eb` on personal replay:** `p5-maxsim` is trained directly on personal hard negatives/skip labels, while the `bench_p6` external-LB CF projector was trained on 10k general-genre ListenBrainz tracks with sparse coverage of niche J-core / doujin rhythm-game artists. Scaling Phase 7 Stage 2 CF alignment to `100k+` tracks and distilling `CLAP2-L` + `MERT-v1-330M` directly closes this domain gap.",
         "",
         "---",

@@ -154,9 +154,13 @@ class HeardIndex:
         for r in rows:
             for a in {norm_artist(r["artist"]), norm_artist(r["album_artist"]), *split_artists(r["artist"])}:
                 self._add(a, norm_title(r["title"]))
-        for r in con.execute("SELECT norm_artist, norm_title, title FROM ytm_plays WHERE is_music > 0"):
-            self._add(r["norm_artist"], r["norm_title"])
-            self._add("", norm_title(r["title"]))
+        ytm_artists: set[str] = set()
+        for r in con.execute("SELECT artist, norm_artist, norm_title, title FROM ytm_plays WHERE is_music > 0"):
+            for a in {r["norm_artist"], *split_artists(r["artist"])}:
+                if a:
+                    self._add(a, r["norm_title"])
+                    ytm_artists.add(a)
+            self._add("", r["norm_title"])
         lfm_artists: set[str] = set()
         for r in con.execute("SELECT artist, norm_artist, norm_title, title FROM lastfm_scrobbles"):
             for a in {r["norm_artist"], *split_artists(r["artist"])}:
@@ -174,7 +178,7 @@ class HeardIndex:
         self.library_artists = {norm_artist(r["artist"]) for r in rows} | {
             a for r in rows for a in split_artists(r["artist"])}
         self.library_artists.discard("")
-        self.heard_artists = self.library_artists | lfm_artists
+        self.heard_artists = self.library_artists | ytm_artists | lfm_artists
 
     def _add(self, a: str, t: str) -> None:
         if not t:

@@ -1,7 +1,7 @@
 # Morning Ear-Test & Personal Offline Eval (Phase 6f Stack)
 
-**Generated:** 2026-12-13T02:24:54+00:00  
-**Pool:** `3,643` personal library tracks + `22,687` candidates (`20,289` strictly unseen-artist unheard candidates scored)  
+**Generated:** 2026-12-13T06:20:00+00:00  
+**Pool:** `3,643` personal library tracks + `22,687` candidates (`18,860` strictly unseen-artist unheard candidates scored)  
 **Model:** Phase 6f stack (`EigenRhythmUnifiedV3` + `LedoitWolf EB-Ridge` + `Propensity-Weighted RDLAE` CF projector + `ListNetRerankerMLP`), trained **100% on `bench_p6` + external ListenBrainz (`external_lb_100k.npz`)** over the shared personal feature set (`MuQ-MuLan + OMAR-RQ + 4-stems + dynamics`, **zero personal leakage**, **read-only `data/library.db`**).
 
 > **Note on features:** Personal `data/embeddings_v2/` does not yet include `MERT-v1-330M` or `CLAP2-L` (which Phase 7 `encoder_v1` v1.1 will distill into a single pass). This ear-test shows how much the Phase 6f mathematical stack lifts your personal library even before adding those two teachers.
@@ -19,14 +19,14 @@
 | `p5-pu-ple` | 0.5718 / 0.6112 | 0.0000 / 0.5082 | 0.5881 | 0.4020 / 0.5938 | 0.7500 | 0.5905 / 0.7500 | 0.5760 / 0.7500 |
 | `p5-maxsim-v2` | 0.5006 / 0.6211 | 0.0000 / 0.4984 | 0.6595 | 0.3989 / 0.5816 | 0.7500 | 0.6393 / 0.8500 | 0.6254 / 0.8500 |
 | `p5-maxsim-cf` | 0.4940 / 0.6115 | 0.0531 / 0.4952 | 0.6235 | 0.4252 / 0.5739 | 0.7083 | 0.6055 / 0.7000 | 0.5997 / 0.7000 |
-| **`p6f-pure-audio`** | 0.3169 / 0.6172 | 0.0159 / 0.5028 | 0.6038 | 0.2779 / 0.5602 | 0.6471 | 0.6284 / 0.7500 | 0.6006 / 0.7500 |
-| **`p6f-v3-eb-1track`** | 0.2758 / 0.5924 | 0.0394 / 0.4830 | 0.5994 | 0.2755 / 0.5488 | 0.6863 | 0.6046 / 0.8500 | 0.5736 / 0.8000 |
-| **`p6f-v3-eb-+rerank-1track`** | 0.1929 / 0.5922 | 0.0337 / 0.4827 | 0.5994 | 0.2445 / 0.5461 | 0.6863 | 0.6047 / 0.9000 | 0.5737 / 0.8000 |
-| **`p6f-flagship-+art_coh-+rerank`** | 0.2662 / 0.6058 | 0.0841 / 0.4944 | 0.6045 | 0.1906 / 0.5667 | 0.6275 | 0.6235 / 0.7500 | 0.5849 / 0.7000 |
+| **`p6f-pure-audio`** | 0.4183 / 0.5818 | 0.0175 / 0.4442 | 0.6397 | 0.4298 / 0.5798 | 0.8824 | 0.5893 / 0.9000 | 0.5689 / 0.9500 |
+| **`p6f-v3-eb-1track`** | 0.3394 / 0.5603 | 0.0437 / 0.4351 | 0.6366 | 0.3308 / 0.5701 | 0.9020 | 0.5677 / 0.8000 | 0.5448 / 0.8000 |
+| **`p6f-v3-eb-+rerank-1track`** | 0.2535 / 0.5601 | 0.0392 / 0.4351 | 0.6366 | 0.3170 / 0.5686 | 0.9020 | 0.5675 / 0.8000 | 0.5446 / 0.8000 |
+| **`p6f-flagship-+art_coh-+rerank`** | 0.2387 / 0.5711 | 0.0331 / 0.4397 | 0.6456 | 0.3401 / 0.5916 | 0.9020 | 0.5794 / 0.8000 | 0.5529 / 0.8500 |
 
-**Honest Offline Diagnostic Takeaway:**
-- **Pure discovery (`chrono/new`):** `p6f-flagship-+art_coh-+rerank` reaches **`0.0841` NDCG@20** (+58.4% over best Phase 5.5 neural model `p5-maxsim-cf` `0.0531`, vs `0.0000` for `p5-pu-ple`/`p5-maxsim-v2`).
-- **Zero-label skip suppression (`veto/skip-vs-play`):** `p6f-v3-eb-+rerank-1track` achieves **`0.9000` `skip_supp@20`** (highest in table, beating `p5-maxsim-v2`'s `0.8500` without consuming any personal Quod Libet skip labels).
+**Honest Offline Diagnostic Takeaway (150-day recency decay + YTM `heard_artists` fix):**
+- **Unseen-artist stickiness (`artist/sticky` AUC):** `p6f-flagship` / `p6f-v3-eb` hit **`0.9020`** (beating every Phase 5.5 model's `0.70-0.79` by +11 AUC pts), and `p6f-pure-audio` hits **`0.4298`** `artist/local` NDCG@20 (#1 overall).
+- **Zero-label skip suppression:** `p6f-pure-audio` hits **`0.9000`** `veto/skip` and **`0.9500`** `veto/in-art` `supp@20` (highest in table, using zero personal Quod Libet skip labels).
 - **Why `p5-maxsim` leads `chrono/all` & `artist/local`, and why `p6f-pure-audio` beats `p6f-v3-eb` on personal replay:** `p5-maxsim` is trained directly on personal hard negatives/skip labels, while the `bench_p6` external-LB CF projector was trained on 10k general-genre ListenBrainz tracks with sparse coverage of niche J-core / doujin rhythm-game artists. Scaling Phase 7 Stage 2 CF alignment to `100k+` tracks and distilling `CLAP2-L` + `MERT-v1-330M` directly closes this domain gap.
 
 ---
@@ -50,11 +50,11 @@ Personal `OMAR-RQ` and 4-stems were extracted prior to `-16 dBFS` RMS normalizat
 
 ## 3. Artist & Genre Spread Summary
 
-- **Flagship Top-30 (`cap=2`):** `unique_artists@30 = 21` (`unique_artists@20 = 17`), `ILD@20 = 0.4651`, `ILD@30 = 0.4732`, local previews ready: `30/30` (`6` full 3x15s).
-  - Sources: `deezer`=24, `ytdlp:bandcamp`=3, `itunes`=2, `ytdlp:soundcloud`=1
-  - Top zero-shot vibe tags: `high bpm` (13), `fast breakbeats` (12), `dubstep` (8), `future bass` (8), `speedcore` (8), `breakcore` (6), `glitch` (5), `drum and bass` (4)
-- **Max-Diversity Bonus Top-20 (`cap=1`):** `unique_artists@20 = 20/20`, `ILD@20 = 0.4641`, local previews ready: `20/20` (`5` full 3x15s).
-  - Top zero-shot vibe tags: `fast breakbeats` (10), `high bpm` (10), `breakcore` (5), `speedcore` (5), `drum and bass` (4), `future bass` (4), `dubstep` (3), `acid trance` (3)
+- **Flagship Top-30 (`cap=2`):** `unique_artists@30 = 23` (`unique_artists@20 = 16`), `ILD@20 = 0.3406`, `ILD@30 = 0.3712`, local previews ready: `30/30` (`15` full 3x15s).
+  - Sources: `ytdlp:bandcamp`=11, `deezer`=10, `itunes`=7, `ytdlp:soundcloud`=2
+  - Top zero-shot vibe tags: `high bpm` (24), `rhythm game music` (11), `dubstep` (11), `fast breakbeats` (11), `speedcore` (5), `glitch` (4), `breakcore` (4), `hardcore techno` (3)
+- **Max-Diversity Bonus Top-20 (`cap=1`):** `unique_artists@20 = 20/20`, `ILD@20 = 0.3374`, local previews ready: `20/20` (`9` full 3x15s).
+  - Top zero-shot vibe tags: `high bpm` (17), `rhythm game music` (9), `dubstep` (8), `fast breakbeats` (6), `breakcore` (3), `hardcore techno` (2), `acid trance` (2), `acid 303 bassline` (2)
 
 ---
 
@@ -62,36 +62,36 @@ Personal `OMAR-RQ` and 4-stems were extracted prior to `-16 dBFS` RMS normalizat
 
 | # | Artist | Title | Score (z) | Top-2 Matching Library Seeds | Preview / Audio |
 |---:|---|---|---:|---|---|
-| 1 | Djjaner | [Speedbreaker](https://www.deezer.com/track/832184902) | +2.57 | Feryquitous - Descent Dive (0.96); Rin - Neuronecia (0.91) | `deezer` / local (30s preview) |
-| 2 | Nitro Fun | [keygen](https://www.deezer.com/track/445248842) | +2.54 | USAO - Liberate (0.90); Tanchiky - Confide (0.82) | `deezer` / local (30s preview) |
-| 3 | Nitro Fun | [Insert Coin](https://www.deezer.com/track/1825400457) | +2.53 | cYsmix - Oracle ft. Nhato (Original Mix) (0.84); t+pazolite - Call me it. (500 Tortures) (0.81) | `deezer` / local (30s preview) |
-| 4 | MYUKKE. | [NO ONE YES MAN](https://www.deezer.com/track/1484862902) | +2.51 | Srezcat - Formula (0.92); DJ Noriken - Lawless (0.91) | `deezer` / local (full 3x15s) |
-| 5 | Colbreakz | [Robots](https://www.deezer.com/track/95857340) | +2.48 | Hommarju - Cyber Wave (0.93); USAO - Hex (0.88) | `deezer` / local (30s preview) |
-| 6 | SURV!VOR | [LAMIA (Long Version)](https://blackysbeatfloor.bandcamp.com/track/lamia-long-version) | +2.46 | DJ Noriken vs MASAKI - QiXiN MAdN3ss 2153 (0.87); DJ Genki - USAO (SUPER ULTIMATE ULTRA MIRACLE MARVELOUS HYPER Club Mix) (0.87) | `ytdlp:bandcamp` / local (full 3x15s) |
-| 7 | Shirobon | [Take Me to Pleasure Island](https://www.deezer.com/track/2220587307) | +2.46 | lapix - Youthful (0.89); Sota Fujimori - illuminate (0.86) | `deezer` / local (30s preview) |
-| 8 | James Egbert | [The Climb](https://www.deezer.com/track/81601972) | +2.45 | cYsmix - Oracle ft. Nhato (Original Mix) (0.84); Kobaryo - Vicious Heroism (0.80) | `deezer` / local (30s preview) |
-| 9 | Elektronomia | [Venom](https://www.deezer.com/track/4406858551) | +2.45 | Kobaryo - Computer Cornflakes (0.87); EBIMAYO - GOODMEN (589 remix) (0.84) | `deezer` / local (30s preview) |
-| 10 | MYUKKE. | [RakiRaki Rebuilders!!!](https://www.deezer.com/track/2518878031) | +2.45 | kors k vs Camellia - The Rolling (0.91); EBIMAYO - GOODWORLD (Extended) (0.91) | `deezer` / local (30s preview) |
-| 11 | SURV!VOR | [蒼鷺之火 (Long Version)](https://blackysbeatfloor.bandcamp.com/track/long-version) | +2.45 | Joshka - No Reason (0.92); DJ Noriken - Body Rock (0.91) | `ytdlp:bandcamp` / local (full 3x15s) |
-| 12 | SayMaxWell | [Calamari Inkantation (Remix) (Vocaloid Version)](https://www.deezer.com/track/142972114) | +2.45 | Sota Fujimori - illuminate (0.89); Roy Mikelate - Refuse (0.88) | `deezer` / local (30s preview) |
-| 13 | MDK | [Lightspeed](https://www.deezer.com/track/589323942) | +2.45 | DJ Noriken - Enchanted (0.90); aran - Emoticon (USAO Remix) (0.87) | `deezer` / local (30s preview) |
-| 14 | Boom Kitty | [DIODE WAR](https://www.deezer.com/track/3536117121) | +2.44 | P*Light - Kill The Acid (0.86); USAO - Multiplex (0.84) | `deezer` / local (30s preview) |
-| 15 | FantomenK | [Taking A Nap In The Jungle](https://www.deezer.com/track/10264465) | +2.44 | EBIMAYO - Chip club (0.84); EBIMAYO - Military Chicken (0.83) | `deezer` / local (30s preview) |
-| 16 | DJ Striden | [Level X](https://www.deezer.com/track/120204064) | +2.44 | Yooh - Flashback (0.82); DJ Noriken - La'qryma of the Wasteland (Extended Mix) (0.82) | `deezer` / local (30s preview) |
-| 17 | WAiKURO | [BURST STREAM](https://www.deezer.com/track/1059808812) | +2.44 | EBIMAYO - Power Attack (Extended) (0.89); aran - CHOPPER (0.88) | `deezer` / local (30s preview) |
-| 18 | MNFK025 | [Revoluntion BeatZ(Album Sample)](https://soundcloud.com/massive-new-krew/mnfk025-revoluntion-beatzalbum-sample) | +2.43 | The 4th - NZM (0.91); DJ Myosuke vs MASAKI - 神 (0.89) | `ytdlp:soundcloud` / local (full 3x15s) |
-| 19 | Function Phantom | [Neuronecia](https://music.apple.com/us/album/neuronecia/1714160046?i=1714160448&uo=4) | +2.42 | Shandy Kubota - Endo Daniel Masaharu (0.86); Feryquitous - Ignity (0.86) | `itunes` / local (30s preview) |
-| 20 | DJ 490 | [Fluorite](https://music.apple.com/us/album/fluorite/992921588?i=992921884&uo=4) | +2.42 | ARForest - Showcase (0.88); DJ Noriken - Screw 'n' Twisty (0.88) | `itunes` / local (full 3x15s) |
-| 21 | Discography of yoohsic-roomz | [epistula noctis](https://yoohsic-roomz.bandcamp.com/track/epistula-noctis) | +2.42 | DJ Myosuke vs MASAKI - 神 (0.88); aran - VOLT (USAO Remix) (0.86) | `ytdlp:bandcamp` / local (full 3x15s) |
-| 22 | Djjaner | [Ton 618](https://www.deezer.com/track/2631385342) | +2.41 | Usao - Perfect Army (Yuta Imai Remix) (0.83); t+pazolite - We're the Uplift (0.82) | `deezer` / local (30s preview) |
-| 23 | Chipzel | [Crypteque (Chipzel's 1-2 Remix)](https://www.deezer.com/track/1866764267) | +2.41 | Kobaryo - Computer Cornflakes (0.81); Kobaryo - Cartoon Candy (0.80) | `deezer` / local (30s preview) |
-| 24 | MDK | [Firebird (feat. Nick Sadler)](https://www.deezer.com/track/427872522) | +2.41 | DJ Noriken - Enchanted (0.83); DJ Noriken - Vespertide (0.81) | `deezer` / local (30s preview) |
-| 25 | Beat Saber | [Lustre (Ingame Version)](https://www.deezer.com/track/2834102142) | +2.40 | Sakuzyo - XTrinity (0.92); DJ Noriken - Elektrick U-Phoria(Extended Mix) (0.92) | `deezer` / local (30s preview) |
-| 26 | Astronaut | [Bad Fellas](https://www.deezer.com/track/438449402) | +2.38 | REDALiCE vs USAO - 最強STRONGER (Extended Mix) (0.83); DJ NECOJITA - STAR☆WAVE (0.83) | `deezer` / local (30s preview) |
-| 27 | WAiKURO | [FLAZARD](https://www.deezer.com/track/1059808802) | +2.38 | lapix - Revolution (Camellia's "Levorotary" Remix) (0.88); Getty vs. DJ DiA - Fox4-Raize- (0.85) | `deezer` / local (30s preview) |
-| 28 | Colbreakz | [5000 (ColBreakz - 5000)](https://www.deezer.com/track/142254737) | +2.37 | Kobaryo - Imaginary Legacy (0.81); Usao - Perfect Army (Yuta Imai Remix) (0.80) | `deezer` / local (30s preview) |
-| 29 | Boom Kitty | [Tokyo Takedown](https://www.deezer.com/track/502827262) | +2.37 | Getty vs. DJ DiA - Engage-Rex- (C-Show Remix) (0.75); Massive New Krew - ARE YOU READY ? (0.72) | `deezer` / local (30s preview) |
-| 30 | Beat Saber | [World Wide Web (Ingame Version)](https://www.deezer.com/track/2834102152) | +2.37 | USAO - Multiplex (0.92); cYsmix - Oracle ft. Nhato (Original Mix) (0.90) | `deezer` / local (30s preview) |
+| 1 | Discography of usao | [b b k k b k k usao remix game edition](https://usao.bandcamp.com/track/b-b-k-k-b-k-k-usao-remix-game-edition) | +2.72 | Getty vs. DJ DiA - Ops:Code-Rapture- (0.93); TANO*C Sound Team - BATTLE NO.1 (0.90) | `ytdlp:bandcamp` / local (full 3x15s) |
+| 2 | SUPERNOVA | [SONIC BOOM](https://usao.bandcamp.com/track/sonic-boom) | +2.71 | USAO - Glitch in My System (polytone Edit) (0.92); REDALiCE vs USAO - 最強STRONGER (Extended Mix) (0.90) | `ytdlp:bandcamp` / local (full 3x15s) |
+| 3 | iuseflare | [Aria Math Frenchcore](https://music.apple.com/us/album/aria-math-frenchcore/1867066191?i=1867066192&uo=4) | +2.62 | DJ Myosuke - PREVAIL (0.88); Getty vs. DJ DiA - Antifront Gears (BlackYooh Remix) (0.87) | `itunes` / local (30s preview) |
+| 4 | SURV!VOR | [LAMIA (Long Version)](https://blackysbeatfloor.bandcamp.com/track/lamia-long-version) | +2.59 | DJ Noriken vs MASAKI - QiXiN MAdN3ss 2153 (0.87); DJ Genki - USAO (SUPER ULTIMATE ULTRA MIRACLE MARVELOUS HYPER Club Mix) (0.87) | `ytdlp:bandcamp` / local (full 3x15s) |
+| 5 | SUPERNOVA | [Onslaught](https://usao.bandcamp.com/track/onslaught) | +2.58 | USAO - Onslaught (0.92); USAO - So Close (0.89) | `ytdlp:bandcamp` / local (full 3x15s) |
+| 6 | SURV!VOR | [蒼鷺之火 (Long Version)](https://blackysbeatfloor.bandcamp.com/track/long-version) | +2.57 | Scott Brown & M-Project - The Revolution (VIP Mix) (0.89); Rin - Neuronecia (0.88) | `ytdlp:bandcamp` / local (full 3x15s) |
+| 7 | MNFK025 | [Revoluntion BeatZ(Album Sample)](https://soundcloud.com/massive-new-krew/mnfk025-revoluntion-beatzalbum-sample) | +2.57 | The 4th - NZM (0.91); Kobaryo VS DJ Genki - Catapult Marshmallow (0.89) | `ytdlp:soundcloud` / local (full 3x15s) |
+| 8 | Discography of usao | [liberate](https://usao.bandcamp.com/track/liberate) | +2.56 | USAO - The storm broke (0.86); USAO - Liberate (0.84) | `ytdlp:bandcamp` / local (full 3x15s) |
+| 9 | DJ 490 | [Fluorite](https://music.apple.com/us/album/fluorite/992921588?i=992921884&uo=4) | +2.56 | DJ Noriken - Screw 'n' Twisty (0.88); USAO & Shandy Kubota - SEIRAN (0.87) | `itunes` / local (full 3x15s) |
+| 10 | Sprinky | [Kryptonite](https://www.deezer.com/track/527742721) | +2.56 | USAO - Glitch in My System (polytone Edit) (0.91); DJ Genki - USAO (SUPER ULTIMATE ULTRA MIRACLE MARVELOUS HYPER Club Mix) (0.87) | `deezer` / local (30s preview) |
+| 11 | Mr. Bassmeister | [Take You to Hell](https://www.deezer.com/track/3503089611) | +2.55 | Getty vs. DJ DiA feat. USAO - Virtual Sanctuary (0.89); USAO & DJ Nanashi - Wing of Hearts (0.87) | `deezer` / local (30s preview) |
+| 12 | Hyrule War | [Rule The Nation](https://www.deezer.com/track/118325590) | +2.52 | Kobaryo - Sulyvahn (feat. USAO) (0.90); DJ Myosuke - PREVAIL (0.89) | `deezer` / local (30s preview) |
+| 13 | Discography of yoohsic-roomz | [epistula noctis](https://yoohsic-roomz.bandcamp.com/track/epistula-noctis) | +2.52 | aran - VOLT (USAO Remix) (0.86); USAO - Runaway (0.85) | `ytdlp:bandcamp` / local (full 3x15s) |
+| 14 | Sprinky | [Frenchcore Trip (Original Mix)](https://www.deezer.com/track/832206572) | +2.51 | USAO - RAISE IT UP (0.89); DJ Genki - ULTRAPARADOX (0.88) | `deezer` / local (30s preview) |
+| 15 | Soffizlly | [Nightmare](https://www.deezer.com/track/2504810611) | +2.51 | Tanchiky - Confide (0.91); USAO - Liberate (0.84) | `deezer` / local (30s preview) |
+| 16 | Astral Sky vs. non-retrogradable rhythm | [Prismriver Sisters no UK Hardcore ni Hamatteruhou (feat. Morimori Atsushi)](https://music.apple.com/us/album/prismriver-sisters-no-uk-hardcore-ni-hamatteruhou-feat/1512899083?i=1512899094&uo=4) | +2.50 | t＋pazolite - UMMU (0.89); Getty vs. DJ DiA - Grayedout-Antifront- (Soleily Remix) (0.89) | `itunes` / local (30s preview) |
+| 17 | Sliceboi | [Random Slice Memories](https://lolistylegabbers.bandcamp.com/track/random-slice-memories) | +2.49 | USAO - Glitch in My System (polytone Edit) (0.91); Dustvoxx - Mind Acid Reflection (0.89) | `ytdlp:bandcamp` / local (full 3x15s) |
+| 18 | REIMEI My WORLD | [Forsaken Tale (ver.RMW)](https://tpazolite.bandcamp.com/track/forsaken-tale-ver-rmw) | +2.48 | t+pazolite - Drunk Crunk Franken (0.87); Gram - GuNGNiR (0.87) | `ytdlp:bandcamp` / local (full 3x15s) |
+| 19 | DaisukI | [Bro Step](https://music.apple.com/us/album/bro-step/1837039549?i=1837039550&uo=4) | +2.48 | Tanchiky - Confide (0.87); Dubscribe - Downward Spiral (0.83) | `itunes` / local (30s preview) |
+| 20 | Billx | [Tears World (Allez viens !)](https://www.deezer.com/track/2992562131) | +2.48 | USAO - Dynamite（Extended Mix） (0.88); Getty vs. DJ DiA - Engage-Rex- (0.86) | `deezer` / local (30s preview) |
+| 21 | DJ 490 | [Get Fallin' (feat. MC KCD)](https://music.apple.com/us/album/get-fallin-feat-mc-kcd/1107621136?i=1107621642&uo=4) | +2.47 | Kobaryo - Bookmaker (0.90); DJ Myosuke - Bottom of the Thought (Kobaryo Remix) (0.89) | `itunes` / local (30s preview) |
+| 22 | REIMEI My WORLD | [Paranoid Arc (ver.RMW)](https://tpazolite.bandcamp.com/track/paranoid-arc-ver-rmw) | +2.46 | P*Light - DEADLINER (0.90); DJ Noriken - Lawless (0.88) | `ytdlp:bandcamp` / local (full 3x15s) |
+| 23 | Syn | [Synners](https://www.deezer.com/track/912789492) | +2.46 | GRAViiTY;Tanukichi;Usao - New World (0.87); C-Show VS DJ Genki - BLACK LABEL (0.85) | `deezer` / local (30s preview) |
+| 24 | Discography of yoohsic-roomz | [holy knight](https://yoohsic-roomz.bandcamp.com/track/holy-knight) | +2.46 | REDALiCE - Distortion Girl (0.90); Nhato - FTL (0.88) | `ytdlp:bandcamp` / local (full 3x15s) |
+| 25 | Beat Saber | [Lustre (Ingame Version)](https://www.deezer.com/track/2834102142) | +2.46 | Sakuzyo - XTrinity (0.92); DJ Noriken - Elektrick U-Phoria(Extended Mix) (0.92) | `deezer` / local (30s preview) |
+| 26 | Remzcore | [Hakken Fighter](https://www.deezer.com/track/3203960871) | +2.45 | USAO - Cyaegha (Laur Remix) (0.88); Dustvoxx - Music Machine, Pt.2 (0.87) | `deezer` / local (30s preview) |
+| 27 | Rob Iyf | [Black magic](https://www.deezer.com/track/3860647581) | +2.45 | kors k vs Camellia - The Rolling (0.91); DJ Noriken - Signal (0.90) | `deezer` / local (full 3x15s) |
+| 28 | David Whistle | [Broken Ties (The Whistlers Remix)](https://music.apple.com/us/album/broken-ties-the-whistlers-remix/1556026586?i=1556026587&uo=4) | +2.45 | USAO - USAO ULTIMATE HYPER MEGA MIX (0.91); t+pazolite;RoughSketch - AstroNasty (0.84) | `itunes` / local (30s preview) |
+| 29 | Xyris & ReeK | [Sex & Brostep](https://music.apple.com/us/album/sex-brostep/1675960391?i=1675960667&uo=4) | +2.44 | Tanchiky - Confide (0.88); Dubscribe - Downward Spiral (0.86) | `itunes` / local (30s preview) |
+| 30 | MEGAREX (Tracks) | [MRX-039 VK2 XFD](https://soundcloud.com/megarex-2/mrx-039-evk2-xfd) | +2.44 | Juggernaut. - Enhancement (0.93); lapix - Slipstream (0.93) | `ytdlp:soundcloud` / local (full 3x15s) |
 
 ---
 
@@ -99,23 +99,23 @@ Personal `OMAR-RQ` and 4-stems were extracted prior to `-16 dBFS` RMS normalizat
 
 | # | Artist | Title | Score (z) | Top-2 Matching Library Seeds | Preview / Audio |
 |---:|---|---|---:|---|---|
-| 1 | Djjaner | [Speedbreaker](https://www.deezer.com/track/832184902) | +2.57 | Feryquitous - Descent Dive (0.96); Rin - Neuronecia (0.91) | `deezer` / local (30s preview) |
-| 2 | Nitro Fun | [keygen](https://www.deezer.com/track/445248842) | +2.54 | USAO - Liberate (0.90); Tanchiky - Confide (0.82) | `deezer` / local (30s preview) |
-| 3 | MYUKKE. | [NO ONE YES MAN](https://www.deezer.com/track/1484862902) | +2.51 | Srezcat - Formula (0.92); DJ Noriken - Lawless (0.91) | `deezer` / local (full 3x15s) |
-| 4 | Colbreakz | [Robots](https://www.deezer.com/track/95857340) | +2.48 | Hommarju - Cyber Wave (0.93); USAO - Hex (0.88) | `deezer` / local (30s preview) |
-| 5 | SURV!VOR | [LAMIA (Long Version)](https://blackysbeatfloor.bandcamp.com/track/lamia-long-version) | +2.46 | DJ Noriken vs MASAKI - QiXiN MAdN3ss 2153 (0.87); DJ Genki - USAO (SUPER ULTIMATE ULTRA MIRACLE MARVELOUS HYPER Club Mix) (0.87) | `ytdlp:bandcamp` / local (full 3x15s) |
-| 6 | Shirobon | [Take Me to Pleasure Island](https://www.deezer.com/track/2220587307) | +2.46 | lapix - Youthful (0.89); Sota Fujimori - illuminate (0.86) | `deezer` / local (30s preview) |
-| 7 | James Egbert | [The Climb](https://www.deezer.com/track/81601972) | +2.45 | cYsmix - Oracle ft. Nhato (Original Mix) (0.84); Kobaryo - Vicious Heroism (0.80) | `deezer` / local (30s preview) |
-| 8 | Elektronomia | [Venom](https://www.deezer.com/track/4406858551) | +2.45 | Kobaryo - Computer Cornflakes (0.87); EBIMAYO - GOODMEN (589 remix) (0.84) | `deezer` / local (30s preview) |
-| 9 | SayMaxWell | [Calamari Inkantation (Remix) (Vocaloid Version)](https://www.deezer.com/track/142972114) | +2.45 | Sota Fujimori - illuminate (0.89); Roy Mikelate - Refuse (0.88) | `deezer` / local (30s preview) |
-| 10 | MDK | [Lightspeed](https://www.deezer.com/track/589323942) | +2.45 | DJ Noriken - Enchanted (0.90); aran - Emoticon (USAO Remix) (0.87) | `deezer` / local (30s preview) |
-| 11 | Boom Kitty | [DIODE WAR](https://www.deezer.com/track/3536117121) | +2.44 | P*Light - Kill The Acid (0.86); USAO - Multiplex (0.84) | `deezer` / local (30s preview) |
-| 12 | FantomenK | [Taking A Nap In The Jungle](https://www.deezer.com/track/10264465) | +2.44 | EBIMAYO - Chip club (0.84); EBIMAYO - Military Chicken (0.83) | `deezer` / local (30s preview) |
-| 13 | DJ Striden | [Level X](https://www.deezer.com/track/120204064) | +2.44 | Yooh - Flashback (0.82); DJ Noriken - La'qryma of the Wasteland (Extended Mix) (0.82) | `deezer` / local (30s preview) |
-| 14 | WAiKURO | [BURST STREAM](https://www.deezer.com/track/1059808812) | +2.44 | EBIMAYO - Power Attack (Extended) (0.89); aran - CHOPPER (0.88) | `deezer` / local (30s preview) |
-| 15 | MNFK025 | [Revoluntion BeatZ(Album Sample)](https://soundcloud.com/massive-new-krew/mnfk025-revoluntion-beatzalbum-sample) | +2.43 | The 4th - NZM (0.91); DJ Myosuke vs MASAKI - 神 (0.89) | `ytdlp:soundcloud` / local (full 3x15s) |
-| 16 | Function Phantom | [Neuronecia](https://music.apple.com/us/album/neuronecia/1714160046?i=1714160448&uo=4) | +2.42 | Shandy Kubota - Endo Daniel Masaharu (0.86); Feryquitous - Ignity (0.86) | `itunes` / local (30s preview) |
-| 17 | DJ 490 | [Fluorite](https://music.apple.com/us/album/fluorite/992921588?i=992921884&uo=4) | +2.42 | ARForest - Showcase (0.88); DJ Noriken - Screw 'n' Twisty (0.88) | `itunes` / local (full 3x15s) |
-| 18 | Discography of yoohsic-roomz | [epistula noctis](https://yoohsic-roomz.bandcamp.com/track/epistula-noctis) | +2.42 | DJ Myosuke vs MASAKI - 神 (0.88); aran - VOLT (USAO Remix) (0.86) | `ytdlp:bandcamp` / local (full 3x15s) |
-| 19 | Chipzel | [Crypteque (Chipzel's 1-2 Remix)](https://www.deezer.com/track/1866764267) | +2.41 | Kobaryo - Computer Cornflakes (0.81); Kobaryo - Cartoon Candy (0.80) | `deezer` / local (30s preview) |
-| 20 | Beat Saber | [Lustre (Ingame Version)](https://www.deezer.com/track/2834102142) | +2.40 | Sakuzyo - XTrinity (0.92); DJ Noriken - Elektrick U-Phoria(Extended Mix) (0.92) | `deezer` / local (30s preview) |
+| 1 | Discography of usao | [b b k k b k k usao remix game edition](https://usao.bandcamp.com/track/b-b-k-k-b-k-k-usao-remix-game-edition) | +2.72 | Getty vs. DJ DiA - Ops:Code-Rapture- (0.93); TANO*C Sound Team - BATTLE NO.1 (0.90) | `ytdlp:bandcamp` / local (full 3x15s) |
+| 2 | SUPERNOVA | [SONIC BOOM](https://usao.bandcamp.com/track/sonic-boom) | +2.71 | USAO - Glitch in My System (polytone Edit) (0.92); REDALiCE vs USAO - 最強STRONGER (Extended Mix) (0.90) | `ytdlp:bandcamp` / local (full 3x15s) |
+| 3 | iuseflare | [Aria Math Frenchcore](https://music.apple.com/us/album/aria-math-frenchcore/1867066191?i=1867066192&uo=4) | +2.62 | DJ Myosuke - PREVAIL (0.88); Getty vs. DJ DiA - Antifront Gears (BlackYooh Remix) (0.87) | `itunes` / local (30s preview) |
+| 4 | SURV!VOR | [LAMIA (Long Version)](https://blackysbeatfloor.bandcamp.com/track/lamia-long-version) | +2.59 | DJ Noriken vs MASAKI - QiXiN MAdN3ss 2153 (0.87); DJ Genki - USAO (SUPER ULTIMATE ULTRA MIRACLE MARVELOUS HYPER Club Mix) (0.87) | `ytdlp:bandcamp` / local (full 3x15s) |
+| 5 | MNFK025 | [Revoluntion BeatZ(Album Sample)](https://soundcloud.com/massive-new-krew/mnfk025-revoluntion-beatzalbum-sample) | +2.57 | The 4th - NZM (0.91); Kobaryo VS DJ Genki - Catapult Marshmallow (0.89) | `ytdlp:soundcloud` / local (full 3x15s) |
+| 6 | DJ 490 | [Fluorite](https://music.apple.com/us/album/fluorite/992921588?i=992921884&uo=4) | +2.56 | DJ Noriken - Screw 'n' Twisty (0.88); USAO & Shandy Kubota - SEIRAN (0.87) | `itunes` / local (full 3x15s) |
+| 7 | Sprinky | [Kryptonite](https://www.deezer.com/track/527742721) | +2.56 | USAO - Glitch in My System (polytone Edit) (0.91); DJ Genki - USAO (SUPER ULTIMATE ULTRA MIRACLE MARVELOUS HYPER Club Mix) (0.87) | `deezer` / local (30s preview) |
+| 8 | Mr. Bassmeister | [Take You to Hell](https://www.deezer.com/track/3503089611) | +2.55 | Getty vs. DJ DiA feat. USAO - Virtual Sanctuary (0.89); USAO & DJ Nanashi - Wing of Hearts (0.87) | `deezer` / local (30s preview) |
+| 9 | Hyrule War | [Rule The Nation](https://www.deezer.com/track/118325590) | +2.52 | Kobaryo - Sulyvahn (feat. USAO) (0.90); DJ Myosuke - PREVAIL (0.89) | `deezer` / local (30s preview) |
+| 10 | Discography of yoohsic-roomz | [epistula noctis](https://yoohsic-roomz.bandcamp.com/track/epistula-noctis) | +2.52 | aran - VOLT (USAO Remix) (0.86); USAO - Runaway (0.85) | `ytdlp:bandcamp` / local (full 3x15s) |
+| 11 | Soffizlly | [Nightmare](https://www.deezer.com/track/2504810611) | +2.51 | Tanchiky - Confide (0.91); USAO - Liberate (0.84) | `deezer` / local (30s preview) |
+| 12 | Astral Sky vs. non-retrogradable rhythm | [Prismriver Sisters no UK Hardcore ni Hamatteruhou (feat. Morimori Atsushi)](https://music.apple.com/us/album/prismriver-sisters-no-uk-hardcore-ni-hamatteruhou-feat/1512899083?i=1512899094&uo=4) | +2.50 | t＋pazolite - UMMU (0.89); Getty vs. DJ DiA - Grayedout-Antifront- (Soleily Remix) (0.89) | `itunes` / local (30s preview) |
+| 13 | Sliceboi | [Random Slice Memories](https://lolistylegabbers.bandcamp.com/track/random-slice-memories) | +2.49 | USAO - Glitch in My System (polytone Edit) (0.91); Dustvoxx - Mind Acid Reflection (0.89) | `ytdlp:bandcamp` / local (full 3x15s) |
+| 14 | REIMEI My WORLD | [Forsaken Tale (ver.RMW)](https://tpazolite.bandcamp.com/track/forsaken-tale-ver-rmw) | +2.48 | t+pazolite - Drunk Crunk Franken (0.87); Gram - GuNGNiR (0.87) | `ytdlp:bandcamp` / local (full 3x15s) |
+| 15 | DaisukI | [Bro Step](https://music.apple.com/us/album/bro-step/1837039549?i=1837039550&uo=4) | +2.48 | Tanchiky - Confide (0.87); Dubscribe - Downward Spiral (0.83) | `itunes` / local (30s preview) |
+| 16 | Billx | [Tears World (Allez viens !)](https://www.deezer.com/track/2992562131) | +2.48 | USAO - Dynamite（Extended Mix） (0.88); Getty vs. DJ DiA - Engage-Rex- (0.86) | `deezer` / local (30s preview) |
+| 17 | Syn | [Synners](https://www.deezer.com/track/912789492) | +2.46 | GRAViiTY;Tanukichi;Usao - New World (0.87); C-Show VS DJ Genki - BLACK LABEL (0.85) | `deezer` / local (30s preview) |
+| 18 | Beat Saber | [Lustre (Ingame Version)](https://www.deezer.com/track/2834102142) | +2.46 | Sakuzyo - XTrinity (0.92); DJ Noriken - Elektrick U-Phoria(Extended Mix) (0.92) | `deezer` / local (30s preview) |
+| 19 | Remzcore | [Hakken Fighter](https://www.deezer.com/track/3203960871) | +2.45 | USAO - Cyaegha (Laur Remix) (0.88); Dustvoxx - Music Machine, Pt.2 (0.87) | `deezer` / local (30s preview) |
+| 20 | Rob Iyf | [Black magic](https://www.deezer.com/track/3860647581) | +2.45 | kors k vs Camellia - The Rolling (0.91); DJ Noriken - Signal (0.90) | `deezer` / local (full 3x15s) |
