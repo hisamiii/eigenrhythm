@@ -583,3 +583,146 @@ All checks were executed locally on CPU via `uv run python` strictly read-only a
 - **`harvest/graph.py:347-350` (`_artist_embedding_clusters`)**: Clusters user library artists via k-means over **raw un-whitened `omar`** (97% loudness PC1) concatenated with `mulan`, grouping artists by loudness rather than genre/style.
 - **`bench/baselines.py:505-514, 785`**: `train_bench_cf_projector` repeats the `B^2` SigLIP denominator and unmasked collision bugs (`RET-02`); `PrecomputedCatalogTensors` (`:785`) omits `drop_pc1=True` on raw OMAR-RQ.
 - **`bench/dynamicity.py:104`**: Fits one single `PCAWhitener` across all 4 stems pooled together (top PCs encode stem identity rather than within-stem timbre drift).
+
+---
+
+# Round 3 Deep Addendum: Live `#530` v1.2 Audit, Remaining Modules, Personal Pipeline Leaks & Test Blind Spots
+
+Round 3 audited the live `#530` worktree (`/home/q/.local/share/seimei/worktrees/05e1344c-eigenrhythm-p7-distill/`), every remaining untouched module in `src/eigenrhythm/` (`ingest/`, `harvest/`, `db.py`, `find.py`, `textnorm.py`, `model/data.py`, `model/eval.py`, `model/bandit.py`, `model/session.py`, `model/recommend.py`, `model/setrank_v2.py`, `model/reranker_v1.py`, `encoder_v1/compat.py`, `audio/quality.py`, `audio/embed.py`, `audio/dora_remote.py`, `server/app.py`), the `tests/` suite for tautological ML tests, and deep numerical/tie-breaking/split edge cases (`bf16` autocast matmul downcast, Barron softmax/BCE saturation, OMAR-RQ fp16 dynamic range, tie-breaking, and chronological splits).
+
+**Round 3 New Findings Totals:** **6 CRITICAL**, **9 HIGH**, **2 MEDIUM** (bringing cumulative Rounds 1+2+3 totals to **25 CRITICAL**, **27 HIGH**, **12 MEDIUM**).
+
+---
+
+## Section 11: Live `#530` (`encoder_v1` v1.2) Fresh Bugs & Remaining Gaps
+
+> **Verified already fixed in live `#530`**: `RMSNorm` & `AttentiveStatsPool` fp32 upcast (`V12-01`), independent per-stream `FreqTimeConv2dStem` norms (`V12-02`), `quantize_dynamic(per_channel=True, QInt8)` + `min_cosine=0.995` (`V12-03`), `ug1k` `dyn_ug_raw` col-0 fix & reflect-padding in `_decode_and_stft_track` (`UG1K-04`), and `import torch.nn.functional as F` in `tests/test_phase7_eval.py`. The 3 bugs below remain live in `#530`.
+
+### P7-13 [CRITICAL] Guaranteed Crash (`TypeError` + Reversed Tuple Unpack) in Live `#530` `phase7_eval.py`
+- **Location**: Live `#530` `src/eigenrhythm/bench/phase7_eval.py:686-696` vs `src/eigenrhythm/model/unified_v3.py:249-350`
+- **Mechanism**:
+  1. `evaluate_encoder_v1_on_bench_p6` calls `cf_f_emb, _ = train_attentive_stats_cf_projector(..., out_dim=256, epochs=25, seed=seed + fi)`.
+  2. `train_attentive_stats_cf_projector` accepts `proj_dim: int = 512` and `steps: int = 1200` (it has NO `out_dim` and NO `epochs` parameters -> immediate `TypeError`!).
+  3. Its return signature is `tuple[AttentiveStatsCFProjector, np.ndarray]` (`(model, emb)`), NOT `(emb, model)`. Unpacking `cf_f_emb, _` assigns the PyTorch `nn.Module` to `cf_f_emb` and discards the embeddings!
+- **Empirical Proof (CPU Check R3-1)**: `inspect.signature(train_attentive_stats_cf_projector)` confirms `has out_dim: False`, `has epochs: False`, return annotation `tuple[AttentiveStatsCFProjector, np.ndarray]`.
+- **Fix**: Replace with `_, cf_f_emb = train_attentive_stats_cf_projector(..., proj_dim=256, steps=600, seed=seed + fi)` and add a dry-run test in `tests/test_phase7_eval.py` that actually executes `evaluate_encoder_v1_on_bench_p6` on a tiny synthetic pack.
+
+### P7-14 [CRITICAL] `train_colab.py` Stage 2 Never Wires P7-12 / FM-1 / PureSVD Inputs + Unnormalized `pair_weights` Shrinks Positives `2.43x`
+- **Locations**: Live `#530` `src/eigenrhythm/encoder_v1/train_colab.py:322-325, 434, 472-484` and `src/eigenrhythm/encoder_v1/distill.py:551-552`
+- **Mechanism**:
+  1. `#530` added `idx_a`, `idx_b`, `neg_weight_matrix`, `svd_target_a`, and `svd_target_b` to `Stage2SigLIPTasteLoss` (`distill.py:511-583`) and built signed negative RDLAE edges (`FM-1`) in `stage2_cf_targets.npz`, yet `train_colab.py:322-325` calls `criterion(oa, ob, pair_weights=pw, artist_a=art_a, artist_b=art_b, anchor_a=anchor_a, anchor_b=anchor_b)` passing NONE of `idx_a`, `idx_b`, `neg_weight_matrix`, or `svd_target`. Moreover, `run_colab_encoder_train` (`:434, 472-484`) requires `n_shards > 0` and never uploads `stage2_pairs.json` / `stage2_cf_targets.npz` to Colab.
+  2. In `distill.py:551-552`, `weight_mat = torch.diagonal_scatter(weight_mat, pw)` places raw `pair_weights` directly on positive pairs while every negative gets weight `1.0` (or up to `2.5` with `neg_weight_matrix`) without mean-normalizing `pw`.
+- **Empirical Proof (CPU Check R3-2)**: On live `data/phase7_v12/local_pack/stage2_cf_targets.npz` (`286,953` pairs), `weights.mean() = 0.4118` (`median = 0.3635`, `77.32% < 0.50`). Placing unnormalized `pw` against `1.0` negatives silently down-weights all positive CF edges by **`2.43x`** (optimal logit bias shift `log(0.4118) = -0.887`).
+- **Fix**: Wire `idx_a`, `idx_b`, `neg_weight_matrix`, `svd_target_a`, `svd_target_b` in `train_colab.py` (and upload Stage-2 pair artifacts when `stage == "stage2"`). Mean-normalize `pw = pw / pw.mean().clamp(min=1e-4)` before scattering onto `weight_mat` so relative pair confidence is preserved without shifting global pos/neg balance.
+
+### P7-15 [HIGH] `torch.amp.autocast("cuda", dtype=bfloat16)` Silently Downcasts `.float()` Matmuls (`@`) Inside Stage 1 & Stage 2 Losses
+- **Locations**: Live `#530` `src/eigenrhythm/encoder_v1/distill.py:198-199, 534-540` and `src/eigenrhythm/encoder_v1/train_colab.py:303-325`
+- **Mechanism**: `train_colab.py:303-325` calls `criterion(...)` inside `with torch.amp.autocast("cuda", dtype=amp_dtype):`. Although `relational_affinity_loss` (`:193-199`) and `Stage2SigLIPTasteLoss.siglip_loss` (`:534-540`) explicitly call `.float()` on `s_n`, `t_n`, `za_n`, `zb_n`, PyTorch autocast **overrides fp32 inputs at `aten::mm` (`@`) and silently casts them back to `bfloat16`** (7 mantissa bits)!
+- **Empirical Proof (CPU Check R3-3)**: Under `torch.amp.autocast("cpu", dtype=torch.bfloat16)`, `za_f.dtype == torch.float32` yet `(za_f @ zb_f.T).dtype == torch.bfloat16`, producing `max_sim_err = 8.35e-4` (`14,000x` larger than fp32's `5.96e-8`) and `max_logit_err = 0.0334` at `scale=40` (up to `0.156` near `sim=0.5`). Wrapping in `torch.amp.autocast(..., enabled=False)` restores exact `torch.float32` (`5.96e-8` error).
+- **Fix**: Wrap `AMRadioMultiTeacherLoss.forward`, `relational_affinity_loss`, and `Stage2SigLIPTasteLoss.siglip_loss` in `with torch.amp.autocast(device_type=za.device.type, enabled=False):` (or move `criterion(...)` outside the autocast context in `train_colab.py`).
+
+---
+
+## Section 12: Personal Library, Text Normalization, Ingestion & Serving Bugs
+
+### PERS-01 [CRITICAL] 42.1% (`172 / 409`) of Personal `veto/skip-vs-play` Eval Tracks Leaked From Pre-Cutoff Training + Unfiltered Feedback/Skip Timestamps
+- **Locations**: `src/eigenrhythm/model/eval.py:311-349` and `src/eigenrhythm/model/data.py:277-282, 345-360, 393-403`
+- **Mechanism**:
+  1. `eval.py:328-346` builds `veto/skip-vs-play` (documented as `"100% excluded from chrono training"` at `:733`) by skipping ONLY tracks with `0 < max(last_played, last_started) < cutoff` in Quod Libet. It NEVER checks `tr_counts[k] == 0` (pre-cutoff YTM/Last.fm plays) AND uses lifetime cumulative `q["play_count"]` whenever `last_ev >= cutoff`.
+  2. `eval.py:316` defines `chrono/new` ("never-played-before local tracks") using ONLY `tr_counts[k] == 0` (`uni.plays`), ignoring `lab.ql_plays > 0` / `lab.ql_skips > 0` that `make_labels` (`include_quodlibet=True` default) already injected into pre-cutoff training labels!
+  3. `model/data.py:277-282, 393-403`: `build_universe` aggregates `feedback` and `skip_events` across all time with zero `ts` column stored, so any `make_labels(..., cutoff=..., include_feedback=True)` leaks all post-cutoff feedback & Spotify skips across the chronological boundary.
+- **Empirical Proof (CPU Check R3-6 on live read-only `data/library.db`, 3,643 tracks)**:
+  - **`172 / 409 (42.1%)`** of `veto/skip-vs-play` evaluation tracks ALREADY had pre-cutoff YTM plays in the chrono training set!
+  - (On the current DB snapshot, `chrono/new` QL leak count is `0` only because current QL timestamps are `>= cutoff` or `0`, but the code path leaks immediately for any user with pre-cutoff QL plays.)
+- **Fix**: Filter `veto_keys` by `tr_counts[k] == 0` (and require `added >= cutoff` or strictly post-cutoff skips), filter `chrono/new` by `tr_counts[k] == 0 and ql_plays_map[k] == 0 and ql_skips_map[k] == 0`, and store `(ts, delta)` pairs in `Universe.feedback` so `make_labels` filters `ts < cutoff`.
+
+### PERS-02 [CRITICAL] Multi-Artist Compilation Folders Poison `hard_negatives` (`45.1%` of Entire Personal Library!)
+- **Locations**: `src/eigenrhythm/ingest/matching.py:305-319` and `src/eigenrhythm/model/data.py:406-425, 460-468`
+- **Mechanism**: `hard_negatives` / `_hard_negs` groups tracks strictly by `folder` (and in `matching.py` by `("album", norm_artist, norm_album)` without excluding empty `norm_album == ""` or root folder `"."`). If ANY single track in a folder has `>= 5` plays (`sibling_min`), **every other track in that folder** with `<= 1` play is marked `hard_negative = 1` and paired in `hn_pairs` ("same mastering, same artist, same era, the user had them and still skipped them").
+- **Empirical Proof (CPU Check R3-6 on live read-only `data/library.db`)**:
+  - **`1,643 / 3,643` (`45.1%` of the user's entire local library!)** are labeled `hard_negative = 1`!
+  - Root cause: massive multi-artist rhythm-game compilations sitting in single folders (`SOUND VOLTEX ...` with **273 tracks**, `beatmania IIDX 25` with **113 tracks**, `beatmania IIDX 26` with **101 tracks**, `WACCA COMPLETE ALBUM` with **96 tracks**, `The Obsidia Collection` with **55 tracks**). Playing 1 song 5 times in a 273-track various-artists compilation marks 272 unrelated tracks by other artists as explicit hard negatives!
+- **Fix**: Require `same primary artist` (not just same `folder`), skip empty `norm_album == ""` / root folder `"."`, and cap eligible album group size (e.g., `2 <= len(tids) <= 30`) so various-artists compilations and flat download folders never manufacture false hard negatives.
+
+### TEXT-01 [CRITICAL] `textnorm.py` `_FEAT` Regex `\bwith\b.*$` Empties & Truncates Real Track Titles + `split_artists` Fragments Band Names
+- **Locations**: `src/eigenrhythm/textnorm.py:9, 29, 40, 54-57` (used by `ingest/matching.py`, `harvest/previews.py`, `model/data.py`, `bench/corpus.py`)
+- **Mechanism**:
+  1. `_FEAT = re.compile(r"\b(feat\.?|ft\.?|featuring|with)\b.*$", re.I)` is applied unconditionally inside BOTH `norm_artist` and `norm_title`! Any song title starting with `"With ..."` becomes `""` (empty string -> **unmatchable** by `Matcher.match` at `matching.py:109` and **silently dropped** during benchmark corpus ingestion!), and any title containing `" with "` loses everything after `"with"`, causing unrelated songs to collide (`"Dancing With Myself"` == `"Dancing With Tears In My Eyes"` == `"dancing"`).
+  2. `split_artists` (`textnorm.py:56`) unconditionally splits on `,`, `&`, `/`, `and`, `x`, shattering real single-entity band names (`"Above & Beyond"` -> `["above", "beyond"]`, `"Chase & Status"` -> `["chase", "status"]`, `"Tyler, the Creator"` -> `["tyler", "creator"]`, `"AC/DC"` -> `["ac", "dc"]`, `"Simon and Garfunkel"` -> `["simon", "garfunkel"]`). Because `model/data.py:206` uses `split_artists(name)[0]` as `primary_artist` and `HeardIndex` indexes every fragment, unrelated artists collide and leak across artist holdout splits.
+- **Empirical Proof (CPU Checks R3-5 & R3-6/A)**:
+  - Personal `library.db`: **`10` tracks truncated**, **`4` real library tracks reduced to `""`** (`'With You Friends'`, `'With You, Friends (Long Drive)'`, `'with U'`, `'with U(FULL Ver)'`) so they can NEVER match listening history!
+  - `bench_p6` (`N=10,247`): **`70` titles truncated** by `\bwith\b.*$`.
+  - `ug1k` (`N=17,303`): **`103` titles truncated** by `\bwith\b.*$` (and all `"With ..."` titles were silently dropped at ingest because `norm_title == ""`).
+- **Fix**: Remove bare `with` from `_FEAT` (only strip parenthetical `(with ...)` or `[with ...]`, which `_BRACKETS` already handles for titles), and in `split_artists` split only on explicit collaboration markers (`feat.`, `ft.`, `featuring`, `;`, ` vs. `) unless corroborated against known artist entities (or keep full normalized artist name alongside primary tokens).
+
+### SERV-01 [CRITICAL] `find.py` Zero-Shot Stem Arithmetic Uses Raw Uncentered `omar_stems` (`median=0.9979`), Drowned `42.4x` by `norm_taste`
+- **Locations**: `src/eigenrhythm/find.py:73-86, 237-241, 257-261, 280-294`
+- **Mechanism**:
+  1. `_stem_unit_vectors` computes raw unit-norm cosines directly on `v2["omar_stems"]` without mean-centering or PC1 loudness removal (`drop_pc1=True`).
+  2. `find_tracks` (`:285-289`) blends raw stem cosine `st_s` directly with `taste_weight * norm_taste` (`0.35 * [-1, +1]`, span `0.70`), and similarly blends raw MuQ-MuLan text cosine `tx_s` (without hubness subtraction, unlike `recommend.py:90`) directly with `0.35 * norm_taste`.
+- **Empirical Proof (CPU Check R3-9 on real `bench_p6/embeddings_v2/omar_stems.npy` drums)**:
+  - Raw `_stem_unit_vectors` drums cosine across 500 tracks: **`min = 0.8699`, `median = 0.9979`, `max = 0.9999`, `p95 - p05 spread = 0.0165`**!
+  - Blending `st_s` (`spread = 0.0165`) + `0.35 * norm_taste` (`spread = 0.7000`) makes `norm_taste` **`42.4x` stronger** than stem similarity, while the remaining `2%` stem signal is dominated by loudness PC1!
+- **Fix**: Center + ZCA/PCA-whiten `omar_stems` per stem with `drop_pc1=True` before cosine scoring, subtract MuLan text hubness (matching `recommend.py:90`), and z-score `st_s`, `tx_s`, and `taste` over the candidate pool before weighted linear blending.
+
+### SERV-02 [HIGH] `encoder_v1/compat.py` Overwrites `dynamics_16[..., 4:8]` (`stem_energy_ratio`) With `stem_active` Probability & Drops `clap2_emb`
+- **Locations**: `src/eigenrhythm/encoder_v1/compat.py:181-183, 234-374`
+- **Mechanism**: Both `to_signed_maxsim_inputs` (`:182-183`) and `EncoderV1Store.get_v2_arrays` (`:316-318`) overwrite `dynamics[..., 4:8]` (which represents `stem_energy_ratio` summing to `~1.0` in `audio/encoders_v2.py`) with `stem_active.mean(dim=2)` (independent `[0, 1]` presence probabilities summing to `~3.8`). This corrupts `SignedMaxSimMember`'s energy-proportional stem gating AND breaks `find_tracks --no-vocals` (`find.py:208, 211`, which checks `dynamics[:, :, 7] < 0.10` expecting vocal energy share, not vocal activity probability!). Additionally, `EncoderV1Store` stores only 6 of v1.2's 7 serving outputs, silently discarding `clap2_emb`.
+- **Fix**: Keep `dynamics_16[..., 4:8]` untouched (already predicted directly by `encoder_v1`'s `dynamics_head`), use `stem_active` solely for the boolean/probabilistic `stem_active` mask, and add `clap2_q` / `clap2_scale` to `EncoderV1Store`.
+
+### SERV-03 [HIGH] `model/bandit.py` Unbounded Additive Reward + Permanent Retrain Double-Counting + Schema Default Mismatch
+- **Locations**: `src/eigenrhythm/model/bandit.py:32-37, 77-82`, `src/eigenrhythm/model/recommend.py:67-68`, `src/eigenrhythm/model/data.py:398-403`, `src/eigenrhythm/db.py:100`
+- **Mechanism**:
+  1. `posterior()` computes `post_mu = mu + alpha - beta`, adding raw cumulative reward sums directly onto a unit-variance z-score `mu` with zero averaging or conjugate prior shrinkage (10 plays adds `+3.5` sigma permanently).
+  2. `make_labels` (`data.py:398-403`) folds `feedback` rows into `actr`/`intensity` on every `mdisc train`, yet `score_all` (`recommend.py:67-68`) never resets or decays `bandit_arms.alpha`/`beta` -> feedback is permanently **double-counted** (baked into `mu` AND re-added via `alpha - beta`).
+  3. `db.py:100` defines `DEFAULT 1` for `alpha, beta` while `bandit.py:33` assumes `0, 0` (shrinking `post_sd` by `0.577x` on any row inserted via schema default).
+- **Fix**: Use a proper Normal-Normal conjugate update (`post_mu = (tau0 * mu + sum_r) / (tau0 + n)`), decay/reset `bandit_arms` reward counters for feedback timestamps `<= model_trained_at` on retrain, and align `db.py:100` defaults to `0`.
+
+---
+
+## Section 13: Ranking, Tie-Breaking, Eval & Reranker Loss Bugs
+
+### RANK-01 [HIGH] `bench_1k_p6.py` `max_per_artist` Short-Circuits & Disables `tiebreak_zeros=True` (Sparse API / R6 Index Bias)
+- **Location**: `src/eigenrhythm/bench/bench_1k_p6.py:522-527, 582-587, 594-597` and `src/eigenrhythm/bench/fast_eval.py:100-141`
+- **Mechanism**: All three ranking blocks (`cold`, `long_tail`, `r6`) use `if max_per_artist is not None and max_per_artist > 0: fast_rank_subset_artist_capped(...) elif tiebreak_zeros: rank_subset_tiebreak(...)`. Whenever `max_per_artist` is enabled (`cap=2` / `cap=1`) on sparse models (`ease_r` on R6, commercial APIs), `tiebreak_zeros=True` is silently ignored and `fast_rank_subset_artist_capped` breaks all `0.0` ties deterministically via `argpartition` + `mergesort`.
+- **Empirical Proof (CPU Check R3-7)**: On flat-zero scores (`N=2000`, `cap=2`), `fast_rank_subset_artist_capped` deterministically returns the exact same indices (`[1976, 1977, 1978, ...]`) across every run/user.
+- **Fix**: Add `tiebreak_zeros: bool = False, seed: int = 0` directly inside `fast_rank_subset_artist_capped` (randomly permuting zero-tied tail candidates before enforcing the artist cap) and pass `tiebreak_zeros` through in `bench_1k_p6.py`.
+
+### RANK-02 [HIGH] Four Silent Eval Bugs in `model/eval.py` (`pr_auc` 200x Tie Inflation, `cf_proj_cosine_scores` Crash, `froz_u[:, :256]` Slice, Deterministic Ties)
+- **Locations**: `src/eigenrhythm/model/eval.py:44-58, 147-157, 249-252, 495-496`
+- **Mechanism**:
+  1. `pr_auc` (`:147-157`) sorts ties by index (`np.argsort(-scores, kind="mergesort")`) without grouping equal scores, reproducing the exact `UG1K-02` flat-zero inflation bug (`1.0000` vs true `0.0050` on early positives -> **`200x` inflation**, verified in CPU Check R3-B!).
+  2. `cf_proj_cosine_scores` (`:249-252`): `keys` filters `if p and k in cf_map` while `w = np.exp(lab.actr[played])` does NOT filter `k in cf_map` -> `ValueError` shape mismatch whenever any played track is absent from `cf_map`.
+  3. Session encoder feature construction (`:495-496`): `froz_u[:, :256]` takes the first 256 raw unrotated dimensions of `[omar_1024, mulan_512]`, discarding 75% of OMAR-RQ and 100% of MuQ-MuLan!
+  4. `ndcg_at_k` / `recall_at_k` / `veto_metrics` (`:44-58, 169`) use deterministic `np.argsort(-scores)` with no tie-breaking.
+- **Fix**: Use tie-grouped PR-AUC (matching `sklearn.metrics.average_precision_score`), filter `w` with the exact same mask as `keys` in `cf_proj_cosine_scores`, project `froz_u` via PCA/whitening instead of `[:, :256]`, and apply seeded tie-breaking on tied scores.
+
+### RANK-03 [HIGH] `model/session.py` Optimistic Tie-Breaking Awards `rank = 1` (`Hit@20 = 1.0`, `MRR = 1.0`) on Degenerate Zero Scores
+- **Location**: `src/eigenrhythm/model/session.py:468-470, 503`
+- **Mechanism**: `rank = int((arr > tgt_sc).sum()) + 1` counts only strictly greater scores. Whenever `exp_qs[bi]` has near-zero norm (`:468`, e.g., opposing plays/skips cancel) or a model emits constant scores, `arr == 0.0` everywhere -> `(arr > 0.0).sum() == 0` -> **`rank = 1`, `Hit@20 = 1.0`, `NDCG@20 = 1.0`, `MRR = 1.0`** (verified in CPU Check R3-8)!
+- **Fix**: Compute average/expected tie rank `n_gt = int((arr > tgt_sc).sum()); n_eq = int((arr == tgt_sc).sum()); rank = n_gt + 0.5 * (n_eq + 1)` (or add deterministic seeded tie-break jitter).
+
+### RANK-04 [HIGH] `SetRankV2` & `ListNetRerankerMLP` Zero-Positive List Dilution, 50:1-100:1 BCE Negative Dominance & Graded-vs-Binary Val Mismatch
+- **Locations**: `src/eigenrhythm/model/setrank_v2.py:688-712, 809` and `src/eigenrhythm/model/reranker_v1.py:322-327`
+- **Mechanism**:
+  1. In `setrank_listwise_loss` (`:697-710`), lists with `y_m.sum() == 0` contribute `0.0` to `loss_listnet` (diluting `.mean()` across batch `B`), while `loss_bce` still pushes all `K=500` logits to `-inf` on those zero-positive lists!
+  2. Both `setrank_v2.py:703-710` and `reranker_v1.py:325-327` compute unweighted-negative BCE over `K=500` lists with `~1%` positives (`pos_w = where(y>0, y, 1.0)` -> `50:1` to `100:1` negative dominance in BCE), driving the linear bias to `~ -4.5`.
+  3. `setrank_v2.py:809` (`_eval_val_ndcg20`) computes **binary** `1.0 if yv[p] > 0 else 0.0` for early stopping even when trained on graded `{0, 1, 3}` sticky targets.
+- **Fix**: Mask `has_pos = y_m.sum(dim=1) > 0` before averaging `loss_listnet` and `loss_bce`, scale `pos_weight` inversely with positive density (or use focal/balanced BCE), and evaluate graded gains (`yv[p]`) in `_eval_val_ndcg20` when sticky gains are active.
+
+---
+
+## Section 14: Test Suite Blind Spots & Verified-Clean Numerical Checks
+
+### TEST-01 [HIGH] Tautological ML Tests That Allowed 25+ CRITICAL Bugs Past CI
+1. **`tests/test_ml_guardrails.py:107`**: The guardrail test itself indexes `dyn_mm[sel].mean(axis=1)[:, 0]` (`drums_db`) instead of `[:, 8]` (`mix_db`), propagating the column-0 myth into `fast_eval.py`, `phase6f.py`, and `phase7_eval.py`.
+2. **`tests/test_encoder_v1.py:262-304`**: Tests `Stage2SigLIPTasteLoss` with `weights=[1.0, 0.8, 0.5, 0.3]` using ONLY `losses[-1] < losses[0]` (which passed even when `w < 0.5` actively pushed positive pairs apart!). Never tests `has_stems=False` (`log_vars` runaway), never tests `mid_mel`/`cqt_log` invariance between `stereo_wide` and `0.5*(L+R)` mono fold-down, and never tests `ShardedTarDistillDataset` under `num_workers=2`.
+3. **`tests/test_bench_1k_p6.py:108-191`**: Never tests `evaluate_model_1k` with `max_per_artist=2` + `tiebreak_zeros=True` on flat-zero scores (hiding `RANK-01`).
+4. **`tests/test_phase6e_unified.py:165-244`**: Tests `build_external_ease_cf_pairs_and_svd` only on `N=60` (`600` pairs << `max_pairs=3_000_000`), completely missing the `RET-01` `22.17x` late-index starvation bug.
+5. **Live `#530` `tests/test_phase7_eval.py:194-265`**: Dry-runs only low-level helpers (`evaluate_model_1k`, `fast_rank_subset_artist_capped`) and never invokes `evaluate_encoder_v1_on_bench_p6`, allowing `P7-13` (`out_dim=256, epochs=25` `TypeError` + reversed tuple unpack) to pass CI.
+
+### NUM-01 [LOW / MEDIUM] Verified-Clean Deep Numerical Checks (Zero False Positives)
+- **Barron / `bf16` Softmax & BCE Saturation Check (CPU Check R3-4 & R3-C)**: Tested `F.log_softmax` (`K=500`, `span=[-20, +20]`) and `F.binary_cross_entropy_with_logits` (`B=256`, `scale=20`, `bias=-8`) in `bfloat16` vs `float32`. PyTorch accumulates reductions internally in `fp32`: `ListNet grad_cos = 0.999992`, `SigLIP neg_grad_zero_frac = 0.000`, `Softmax bf16_exact_zero_frac = 0.000`. The REAL `bf16` precision hazard in this codebase is `P7-15` (autocast downcasting `@` matmuls inside loss functions), NOT `log_softmax` underflow.
+- **OMAR-RQ `fp16` Dynamic Range Check (CPU Check R3-10)**: On real `bench_p6/embeddings_v2/omar.npy` (`4,000` tracks), `max_abs = 2.71`, `mean_norm = 12.04`, `p99_norm = 28.52`, `n_nonfinite = 0` (no fp16 overflow occurred in stored embeddings). Still, `audio/encoders_v2.py:244` defaults `OmarTemporalEncoder(amp="fp16")` while `MulanEncoder` (`:288`) uses `amp="bf16"`; switching `OmarTemporalEncoder` to `amp="bf16"` on Ampere+ GPUs eliminates any future fp16 DeepNorm drift risk (`LOW`).
+- **Simultaneous Timestamps in `bench/eval_suite.py:88-117` (`make_temporal_split`)**: Verified clean; `make_temporal_split` explicitly partitions on strict `< cutoff_ts` vs `>= cutoff_ts` with `uniq_ts` check (`0` timestamp overlap possible). Note `eval_suite.py:336-337` (`rank_subset`) uses unstable `argpartition`/`argsort` without zero-tie randomization (`MEDIUM` if invoked on sparse baselines).
+
