@@ -1,23 +1,18 @@
-"""Phase 8 Wave 1 Local CPU TIER-1 ML Upgrades (`A02`, `A03`, `A04`, `A05`, `A08`, `A27`, `A28`).
+"""Phase 8 Wave 1 Verified Promoted Winners (`A02a`, `A03`, `A04a`, `A05`, `A08`, `A28a`).
 
-Implements modular, strictly leak-free, 100% CPU-fast upgrades targeting every proven failure mode
-from `docs/FAILURE_MODES_DEEP_AUDIT.md` (`FM-1..FM-9`) and `docs/ADVERSARIAL_RESEARCH_AUDIT_2026.md`:
-  - `A02` + `A27`: Low-rank inductive CF projector (`InductiveLowRankCFProjector`) with signed
-    negative RDLAE/DEQL hard negatives (`B_ij < -tau`), `FALCON` false-negative down-weighting,
-    `LSEPair` multi-positive aggregation, pre-norm variance control, and strict artist-held-out
-    validation early stopping (fixes `FM-1` 2.7x 0-play-artist collapse).
-  - `A08` + `A28`: Pre-L2 whitened norm Mahalanobis atypicality `log(||z_white||)` (`2609.23117`),
-    5-step Anchor-Bank Dual Bank Sinkhorn Normalization (`AnchorBankDBSN`, `2508.02538`),
-    `XViewRank` (`2610.20122`) overlap-conditioned fusion + `RidgeRank` (`2609.34192`), and
-    lightweight `LHFUserRouter`.
-  - `A04`: Clean Stage-2 `GloPMLP500` (`2612.02056`) trained strictly on OOF-artist `cf_s` +
-    CF-modality dropout (`VLM2Rec`/`MAMEX`), cap-feasible `cap=2` LambdaRank, `Mult-IPS`
-    progressive bi-weighting (`2609.35041`), zero `art_log_depth` leakage, and decoupled
-    audio-driven within-artist track picking + remaster deduplication (`FM-3`, `FM-4`).
-  - `A05`: Exact closed-form Ridge posterior std `sqrt(x^T A_u^{-1} x)`, history-length +
-    posterior t-stat calibration (`HistoryCalibrator`), Split Conformal Stage-1 pool sizing
-    `K_u` (`2610.12937`), greedy Cholesky `MAP-DPP` with submodular multi-interest mode-coverage
-    (`mode_coverage_map_dpp_select`), and geodesic `Spherical Steering` (`2602.08169`).
+Contains only the promoted, zero-leakage CPU-fast components retained after Wave 1 / Wave 2A
+falsification and bug-gate audits:
+  - `A02a`: Low-rank inductive CF projector (`InductiveLowRankCFProjector`) with signed
+    negative RDLAE/DEQL hard negatives, `FALCON` false-negative down-weighting, `LSEPair`
+    aggregation, pre-norm variance control, and artist-held-out early stopping.
+  - `A08` + `A28a`: Pre-L2 whitened norm Mahalanobis atypicality `log(||z_white||)`,
+    5-step Anchor-Bank Dual Bank Sinkhorn Normalization (`AnchorBankDBSN`), and clean
+    closed-form `RidgeRankFuser`.
+  - `A04a`: Clean Stage-2 `GloPMLP500` with complete CF-modality dropout (`W1-BUG-1`),
+    cap-feasible `cap=2` LambdaRank, `Mult-IPS` bi-weighting, zero `art_log_depth`, and
+    remaster-deduplicated artist-capped slate selection (`remaster_dedup_capped_select`).
+  - `A05`: Exact closed-form Ridge posterior std `sqrt(x^T A_u^{-1} x)`, `HistoryCalibrator`,
+    and greedy Cholesky `MAP-DPP` with submodular multi-interest mode-coverage.
 """
 
 from __future__ import annotations
@@ -27,7 +22,6 @@ import math
 import os
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
-from typing import Any
 
 import numpy as np
 import scipy.linalg
@@ -323,28 +317,8 @@ class AnchorBankDBSN:
 
 
 # ---------------------------------------------------------------------------
-# 3. A02 + A27: Inductive Low-Rank CF Projector (`FALCON` + `LSEPair` + Signed Hard Negs)
+# 3. A02a: Inductive Low-Rank CF Projector (`FALCON` + `LSEPair` + Signed Hard Negs)
 # ---------------------------------------------------------------------------
-
-
-def _entmax15(x: torch.Tensor, dim: int = -1) -> torch.Tensor:
-    """Exact closed-form 1.5-entmax sparse probability projection (Peters et al. / SEMCo)."""
-    # Scale by 0.5 as in standard 1.5-entmax formulation
-    z = x * 0.5
-    z_sorted, _ = torch.sort(z, dim=dim, descending=True)
-    k = torch.arange(1, z.shape[dim] + 1, device=z.device, dtype=z.dtype)
-    view_shape = [1] * z.ndim
-    view_shape[dim] = -1
-    k = k.view(view_shape)
-    mean_k = torch.cumsum(z_sorted, dim=dim) / k
-    mean_sq = torch.cumsum(z_sorted * z_sorted, dim=dim) / k
-    var_k = (mean_sq - mean_k * mean_k).clamp(min=0.0)
-    tau_k = mean_k - torch.sqrt(((1.0 - k * var_k).clamp(min=0.0)) / k)
-    support = z_sorted > tau_k
-    k_star = support.sum(dim=dim, keepdim=True).clamp(min=1)
-    tau_star = torch.gather(tau_k, dim, k_star - 1)
-    p = (z - tau_star).clamp(min=0.0).pow(2)
-    return p / p.sum(dim=dim, keepdim=True).clamp(min=1e-8)
 
 
 class InductiveLowRankCFProjector(nn.Module):
@@ -449,33 +423,6 @@ class InductiveLowRankCFProjector(nn.Module):
         return z_unit
 
 
-class _Entmax15FenchelYoungLoss(torch.autograd.Function):
-    """Exact 1.5-Entmax Fenchel-Young loss (`W1-FK-1` fix: strictly live grad `p - e_y` whenever `p_y < 1`)."""
-
-    @staticmethod
-    def forward(ctx: Any, logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
-        p = _entmax15(logits, dim=-1)
-        # Fenchel-Young loss: Omega*(z) - <z, e_y> where Omega*(z) = <p, z> + H_1.5(p),
-        # with Tsallis 1.5-entropy H_1.5(p) = (1 - sum(p^1.5)) / (1.5 * 0.5) = (4/3)*(1 - sum(p^1.5)).
-        omega_star = (p * logits).sum(dim=-1) + (4.0 / 3.0) * (1.0 - (p.clamp(min=0.0) ** 1.5).sum(dim=-1))
-        z_y = logits.gather(1, targets.unsqueeze(1)).squeeze(1)
-        ctx.save_for_backward(p, targets)
-        return (omega_star - z_y).clamp(min=0.0).mean()
-
-    @staticmethod
-    def backward(ctx: Any, grad_output: torch.Tensor) -> tuple[torch.Tensor, None]:
-        p, targets = ctx.saved_tensors
-        B = p.shape[0]
-        grad_z = p.clone()
-        grad_z.scatter_add_(1, targets.unsqueeze(1), -torch.ones((B, 1), dtype=p.dtype, device=p.device))
-        return grad_z * (grad_output / float(max(B, 1))), None
-
-
-def entmax15_fenchel_young_loss(logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
-    """Compute exact 1.5-Entmax Fenchel-Young loss with non-vanishing gradient `p - e_y`."""
-    return _Entmax15FenchelYoungLoss.apply(logits, targets)
-
-
 @torch.no_grad()
 def _eval_inductive_artist_val_auc(
     model: InductiveLowRankCFProjector,
@@ -539,7 +486,6 @@ def train_inductive_cf_projector(
     falcon_strength: float = 0.50,
     norm_var_weight: float = 0.05,
     use_lsepair: bool = True,
-    use_entmax: bool = False,
     noise_std: float = 0.15,
     view_dropout: float = 0.10,
     val_artist_frac: float = 0.12,
@@ -677,15 +623,8 @@ def train_inductive_cf_projector(
         sig_mat = sig_mat.masked_fill(same_art, 0.0)
         loss_sig = sig_mat.sum() / float(max(B, 1))
 
-        # 2. Symmetric InfoNCE / LSEPair / SEMCo 1.5-entmax Fenchel-Young
-        if use_entmax:
-            inf_logits = sim.masked_fill(same_art, -1e4)
-            tgt = torch.arange(B, device=device)
-            loss_nce = 0.5 * (
-                entmax15_fenchel_young_loss(inf_logits, tgt)
-                + entmax15_fenchel_young_loss(inf_logits.T, tgt)
-            )
-        elif use_lsepair:
+        # 2. Symmetric InfoNCE / LSEPair
+        if use_lsepair:
             # LSEPair (`2602.12727`): log-sum-exp smooth hard-negative aggregation with FALCON weights
             log_neg_w = torch.log(neg_w_mat.clamp(min=1e-4))
             neg_logits = (sim + log_neg_w).masked_fill(~neg_m, -1e9)
@@ -784,59 +723,20 @@ def train_inductive_cf_projector(
 
 
 # ---------------------------------------------------------------------------
-# 4. A28: `XViewRank` (`2610.20122`) + `RidgeRank` (`2609.34192`) + `LHF` Router
+# 4. A28a: Clean Closed-Form `RidgeRank` (`2609.34192`)
 # ---------------------------------------------------------------------------
 
 
-class XViewRankFuser:
-    """Overlap-conditioned multi-view score fusion (`XViewRank` `2610.20122` + `RidgeRank` `2609.34192`).
+class RidgeRankFuser:
+    """Closed-form shrinkage-regularized linear multi-view score fuser (`A28a`, `2609.34192`).
 
-    Takes `V` orthogonal Stage-1 score views `(U, N)` (e.g., `EB-Ridge CF`, `Pure Audio`,
-    `DBSN Acoustic`, `Local Top-k`), computes per-item Top-`K_ov` membership bitmask `s in [0, 2^V)`,
-    and fits shrinkage-regularized linear `RidgeRank` weights + overlap-cell bonus multipliers strictly
-    on internal validation users (`<0.2 ms/user` CPU at inference!).
+    Fits non-negative normalized view weights strictly on disjoint internal validation users
+    and fuses `V` z-scored Stage-1 views `(U, N)` in `<0.1 ms/user` CPU.
     """
 
-    def __init__(
-        self,
-        n_views: int,
-        base_weights: np.ndarray,
-        overlap_bonus: np.ndarray,
-        *,
-        k_overlap: int = 200,
-    ):
+    def __init__(self, n_views: int, base_weights: np.ndarray):
         self.n_views = int(n_views)
         self.base_weights = np.asarray(base_weights, dtype=np.float32)
-        self.overlap_bonus = np.asarray(overlap_bonus, dtype=np.float32)  # (2^V,)
-        self.k_overlap = int(k_overlap)
-
-    @staticmethod
-    def _compute_overlap_codes(
-        z_views: list[np.ndarray],
-        k_overlap: int,
-        candidate_pools: list[np.ndarray] | None = None,
-    ) -> np.ndarray:
-        """Return `(U, N)` integer bitmask in `[0, 2^V)` indicating Top-`k_overlap` view membership."""
-        V = len(z_views)
-        U, N = z_views[0].shape
-        codes = np.zeros((U, N), dtype=np.int32)
-        if candidate_pools is not None:
-            for ui in range(U):
-                pool = candidate_pools[ui]
-                if len(pool) == 0:
-                    continue
-                k_eff = min(int(k_overlap), max(len(pool) - 1, 1))
-                for vi in range(V):
-                    sc_p = z_views[vi][ui, pool]
-                    th = float(np.partition(sc_p, len(pool) - k_eff)[len(pool) - k_eff])
-                    codes[ui, pool] |= (sc_p >= th).astype(np.int32) << vi
-        else:
-            k_eff = min(int(k_overlap), max(N - 1, 1))
-            for vi in range(V):
-                sc = z_views[vi]
-                thresh = np.partition(sc, N - k_eff, axis=1)[:, N - k_eff : N - k_eff + 1]
-                codes |= (sc >= thresh).astype(np.int32) << vi
-        return codes
 
     @classmethod
     def fit(
@@ -845,30 +745,17 @@ class XViewRankFuser:
         val_targets: list[set[int]],
         val_candidate_pools: list[np.ndarray],
         *,
-        k_overlap: int = 200,
         k_sample: int = 400,
         l2_reg: float = 50.0,
-        bonus_shrink: float = 150.0,
         nonneg_weights: bool = True,
-        seed: int = 7,
-    ) -> "XViewRankFuser":
-        """Fit closed-form `RidgeRank` weights + unbiased `XViewRank` overlap bonuses (`W1-FK-2` fix)."""
+    ) -> "RidgeRankFuser":
+        """Fit closed-form `RidgeRank` linear weights over `V` Stage-1 views."""
         V = len(val_view_scores)
         z_views = [zscore_rows(v) for v in val_view_scores]
-        codes = cls._compute_overlap_codes(z_views, k_overlap, candidate_pools=val_candidate_pools)
-        n_cells = 1 << V
-        rng = np.random.default_rng(seed)
-
-        # 1. Fit RidgeRank linear weights on top-k_sample + positives
-        X_rows: list[np.ndarray] = []
-        y_rows: list[np.ndarray] = []
-        # 2. Fit XViewRank overlap-cell bonuses strictly on UNBIASED full-pool / uniform samples
-        #    so cell 0 has ZERO positive-only sampling bias (`W1-FK-2` fix)!
-        X_ub_rows: list[np.ndarray] = []
-        C_ub_rows: list[np.ndarray] = []
-        y_ub_rows: list[np.ndarray] = []
         avg_sc = sum(z_views) / float(V)
 
+        X_rows: list[np.ndarray] = []
+        y_rows: list[np.ndarray] = []
         for ui, (tgts, pool) in enumerate(zip(val_targets, val_candidate_pools)):
             if not tgts or len(pool) == 0:
                 continue
@@ -882,119 +769,30 @@ class XViewRankFuser:
             yv = np.isin(sel, tg_arr).astype(np.float32)
             if yv.sum() <= 0:
                 continue
-            yv_c = yv - yv.mean()
-            xv = np.stack([z_views[vi][ui, sel] for vi in range(V)], axis=1)
-            X_rows.append(xv)
-            y_rows.append(yv_c)
-
-            # Unbiased pool sample for overlap bonuses (uniform subsample of pool if large, no forced pos bias!)
-            if len(pool) <= 800:
-                ub = pool
-            else:
-                ub = rng.choice(pool, size=800, replace=False)
-            y_ub = np.isin(ub, tg_arr).astype(np.float32)
-            X_ub_rows.append(np.stack([z_views[vi][ui, ub] for vi in range(V)], axis=1))
-            C_ub_rows.append(codes[ui, ub])
-            y_ub_rows.append(y_ub - y_ub.mean())
+            X_rows.append(np.stack([z_views[vi][ui, sel] for vi in range(V)], axis=1))
+            y_rows.append(yv - yv.mean())
 
         if not X_rows:
-            return cls(V, np.ones(V, dtype=np.float32) / float(V), np.zeros(n_cells, dtype=np.float32), k_overlap=k_overlap)
+            return cls(V, np.ones(V, dtype=np.float32) / float(V))
 
         X_mat = np.concatenate(X_rows, axis=0).astype(np.float64)
         y_vec = np.concatenate(y_rows, axis=0).astype(np.float64)
-
-        # 1. Closed-form RidgeRank linear weights over views
         G = X_mat.T @ X_mat + float(l2_reg) * np.eye(V, dtype=np.float64)
-        rhs = X_mat.T @ y_vec
-        w = np.linalg.solve(G, rhs)
+        w = np.linalg.solve(G, X_mat.T @ y_vec)
         if nonneg_weights:
             w = np.maximum(w, 0.0)
         w_sum = float(w.sum())
-        if w_sum <= 1e-8:
-            w = np.ones(V, dtype=np.float64) / float(V)
-        else:
-            w = w / w_sum
+        w = (np.ones(V, dtype=np.float64) / float(V)) if w_sum <= 1e-8 else (w / w_sum)
+        return cls(V, w.astype(np.float32))
 
-        # 2. Shrinkage-regularized overlap-cell residual bonus on unbiased pool sample
-        # Scale residual by target std (NOT 1/alpha_sc, which explodes to 1000x under null targets!)
-        X_ub = np.concatenate(X_ub_rows, axis=0).astype(np.float64)
-        C_ub = np.concatenate(C_ub_rows, axis=0)
-        y_ub_v = np.concatenate(y_ub_rows, axis=0).astype(np.float64)
-        pred_ub = X_ub @ w
-        alpha_sc = max(float((pred_ub @ y_ub_v) / max(float(pred_ub @ pred_ub), 1e-8)), 0.0)
-        y_sd = max(float(y_ub_v.std()), 0.05)
-        resid = (y_ub_v - alpha_sc * pred_ub) / y_sd
-        bonus = np.zeros(n_cells, dtype=np.float64)
-        for c in range(n_cells):
-            m = C_ub == c
-            cnt = int(m.sum())
-            if cnt > 0:
-                bonus[c] = float(resid[m].sum()) / (float(cnt) + float(bonus_shrink))
-        bonus = np.clip(bonus - float(bonus[0]), -0.35, 0.50)
-        return cls(V, w.astype(np.float32), bonus.astype(np.float32), k_overlap=k_overlap)
-
-    def fuse(self, view_scores: list[np.ndarray], *, bonus_scale: float = 1.0) -> np.ndarray:
-        """Fuse `V` score matrices `(U, N)` in `<0.2 ms/user` CPU."""
+    def fuse(self, view_scores: list[np.ndarray]) -> np.ndarray:
+        """Fuse `V` score matrices `(U, N)` via learned linear weights."""
         z_views = [zscore_rows(v) for v in view_scores]
         out = np.zeros_like(z_views[0], dtype=np.float32)
         for vi, w_i in enumerate(self.base_weights):
             if w_i != 0.0:
                 out += np.float32(w_i) * z_views[vi]
-        if bonus_scale > 0.0 and float(np.max(np.abs(self.overlap_bonus))) > 1e-6:
-            codes = self._compute_overlap_codes(z_views, self.k_overlap)
-            out += np.float32(bonus_scale) * self.overlap_bonus[codes]
         return out
-
-
-class LHFUserRouter(nn.Module):
-    """Lightweight `<500`-param per-user view router (`A08`, `2606.29947`).
-
-    Routes `[log(L), genre/audio_entropy, audio_dispersion, mean_atypicality]` into residual
-    per-user view weights over `V` Stage-1 views, shrunk toward the global prior weights.
-    """
-
-    def __init__(self, n_user_feats: int, n_views: int, hidden: int = 16):
-        super().__init__()
-        self.net = nn.Sequential(
-            nn.Linear(n_user_feats, hidden),
-            nn.GELU(),
-            nn.Linear(hidden, n_views),
-        )
-        nn.init.zeros_(self.net[-1].weight)
-        nn.init.zeros_(self.net[-1].bias)
-        self.base_logits = nn.Parameter(torch.zeros(n_views))
-
-    def forward(self, u_feats: torch.Tensor) -> torch.Tensor:
-        return torch.softmax(self.base_logits.unsqueeze(0) + 0.5 * torch.tanh(self.net(u_feats)), dim=-1)
-
-
-def extract_user_router_features(
-    user_items: list[tuple[np.ndarray, np.ndarray]],
-    audio_emb: np.ndarray,
-    atypicality: np.ndarray,
-) -> np.ndarray:
-    """Compute `(U, 4)` normalized user features `[log1p(L), entropy, dispersion, mean_atyp]`."""
-    U = len(user_items)
-    E = np.asarray(audio_emb, dtype=np.float32)
-    at = np.asarray(atypicality, dtype=np.float32)
-    raw = np.zeros((U, 4), dtype=np.float32)
-    for ui, (idxs, y) in enumerate(user_items):
-        L = len(idxs)
-        if L == 0:
-            continue
-        Xp = E[idxs]
-        w = np.maximum(np.asarray(y, dtype=np.float32), 1e-4)
-        wn = w / float(w.sum())
-        c = wn @ Xp
-        c_norm = float(np.linalg.norm(c)) + 1e-8
-        cos_c = Xp @ (c / c_norm)
-        ent = float(1.0 - np.dot(wn, cos_c))
-        disp = float(np.std(cos_c))
-        m_atyp = float(np.dot(wn, at[idxs]))
-        raw[ui] = [math.log1p(L), ent, disp, m_atyp]
-    mu = raw.mean(axis=0, keepdims=True)
-    sd = raw.std(axis=0, keepdims=True) + 1e-5
-    return ((raw - mu) / sd).astype(np.float32)
 
 
 # ---------------------------------------------------------------------------
@@ -1162,125 +960,6 @@ def compute_ece(probs: np.ndarray, labels: np.ndarray, *, n_bins: int = 10) -> f
         if cnt > 0:
             ece += (cnt / float(n)) * abs(float(p[m].mean()) - float(y[m].mean()))
     return float(ece)
-
-
-class SplitConformalPoolSizer:
-    """Split Conformal adaptive Stage-1 candidate pool sizer `K_u in [k_min, k_max]` (`2610.12937`).
-
-    Routes wider pools (`up to k_max`) to high-entropy / obscure / sparse users while shrinking
-    easy mono-genre users (`down to k_min`), maintaining exact mean budget `mean(K_u) == k_budget`.
-    """
-
-    def __init__(
-        self,
-        coef: np.ndarray,
-        intercept: float,
-        feat_mean: np.ndarray,
-        feat_std: np.ndarray,
-        scale_mult: float,
-        k_min: int = 150,
-        k_max: int = 1200,
-        k_budget: int = 500,
-    ):
-        self.coef = np.asarray(coef, dtype=np.float64)
-        self.intercept = float(intercept)
-        self.feat_mean = np.asarray(feat_mean, dtype=np.float64)
-        self.feat_std = np.asarray(feat_std, dtype=np.float64)
-        self.scale_mult = float(scale_mult)
-        self.k_min = int(k_min)
-        self.k_max = int(k_max)
-        self.k_budget = int(k_budget)
-
-    @classmethod
-    def fit(
-        cls,
-        val_user_feats: np.ndarray,
-        val_target_ranks: list[np.ndarray],
-        *,
-        k_min: int = 150,
-        k_max: int = 1200,
-        k_budget: int = 500,
-        target_quantile: float = 0.65,
-    ) -> "SplitConformalPoolSizer":
-        """Fit conformal log-rank model on internal validation users and calibrate exact mean budget."""
-        X = np.asarray(val_user_feats, dtype=np.float64)
-        mu = X.mean(axis=0)
-        sd = X.std(axis=0) + 1e-6
-        Xn = (X - mu) / sd
-
-        # Per-user conformal nonconformity score: `target_quantile`-th rank among user's true targets
-        y_rank = np.zeros(len(val_target_ranks), dtype=np.float64)
-        ok = np.zeros(len(val_target_ranks), dtype=bool)
-        for i, rk in enumerate(val_target_ranks):
-            if len(rk) > 0:
-                y_rank[i] = float(np.quantile(rk, target_quantile))
-                ok[i] = True
-        if ok.sum() < 16:
-            return cls(np.zeros(X.shape[1]), math.log(k_budget), mu, sd, 1.0, k_min, k_max, k_budget)
-
-        y_log = np.log(np.clip(y_rank[ok], 10.0, 5000.0))
-        Xf = np.column_stack([Xn[ok], np.ones(int(ok.sum()), dtype=np.float64)])
-        reg = np.eye(Xf.shape[1], dtype=np.float64) * 10.0
-        reg[-1, -1] = 1e-4
-        w = np.linalg.solve(Xf.T @ Xf + reg, Xf.T @ y_log)
-        coef, intercept = w[:-1], float(w[-1])
-
-        # Binary search multiplicative factor so mean(clip(mult * exp(pred), k_min, k_max)) == k_budget
-        raw_k = np.exp(np.clip(Xn @ coef + intercept, math.log(10.0), math.log(5000.0)))
-        lo_m, hi_m = 0.05, 20.0
-        for _ in range(40):
-            mid = 0.5 * (lo_m + hi_m)
-            mean_k = float(np.mean(np.clip(raw_k * mid, k_min, k_max)))
-            if mean_k < k_budget:
-                lo_m = mid
-            else:
-                hi_m = mid
-        return cls(coef, intercept, mu, sd, 0.5 * (lo_m + hi_m), k_min, k_max, k_budget)
-
-    def predict_k(self, user_feats: np.ndarray) -> np.ndarray:
-        X = np.asarray(user_feats, dtype=np.float64)
-        Xn = (X - self.feat_mean[None, :]) / self.feat_std[None, :]
-        raw_k = np.exp(np.clip(Xn @ self.coef + self.intercept, math.log(10.0), math.log(5000.0)))
-        return np.rint(np.clip(raw_k * self.scale_mult, self.k_min, self.k_max)).astype(np.int64)
-
-
-def spherical_steer_skip(
-    w_pos: np.ndarray,
-    neg_embs: np.ndarray,
-    neg_weights: np.ndarray | None = None,
-    *,
-    strength: float = 0.35,
-    max_angle_rad: float = 0.70,
-) -> np.ndarray:
-    """5-line geodesic `Spherical Steering` (`arXiv:2602.08169`) rotating user vector away from skips on S^{d-1}."""
-    w = np.asarray(w_pos, dtype=np.float64)
-    w_norm = float(np.linalg.norm(w))
-    if w_norm < 1e-8 or len(neg_embs) == 0 or strength <= 0.0:
-        return w.astype(np.float32)
-    u = w / w_norm
-
-    Xn = np.asarray(neg_embs, dtype=np.float64)
-    Xn = Xn / np.maximum(np.linalg.norm(Xn, axis=1, keepdims=True), 1e-8)
-    nw = np.ones(len(Xn), dtype=np.float64) if neg_weights is None else np.maximum(np.asarray(neg_weights, dtype=np.float64), 0.0)
-    if float(nw.sum()) <= 1e-12:
-        return w.astype(np.float32)
-    v_neg = (nw @ Xn) / float(nw.sum())
-    vn_norm = float(np.linalg.norm(v_neg))
-    if vn_norm < 1e-8:
-        return w.astype(np.float32)
-    v_neg = v_neg / vn_norm
-
-    # Project negative direction onto tangent space T_u S^{d-1} and rotate geodesically AWAY from it
-    proj = float(np.dot(v_neg, u))
-    tang = v_neg - proj * u
-    t_norm = float(np.linalg.norm(tang))
-    if t_norm < 1e-8:
-        return w.astype(np.float32)
-    e_tang = tang / t_norm
-    # Only steer proportionally to positive overlap + base strength
-    theta = min(float(max_angle_rad), float(strength) * max(proj + 0.35, 0.0))
-    u_steered = math.cos(theta) * u - math.sin(theta) * e_tang
-    return (u_steered * w_norm).astype(np.float32)
 
 
 def mode_coverage_map_dpp_select(
@@ -2096,82 +1775,46 @@ def predict_glop_mlp500(model: GloPMLP500, X: np.ndarray, *, batch_size: int = 2
     return out
 
 
-def decoupled_within_artist_pick(
-    discovery_scores: np.ndarray,
-    pure_audio_scores: np.ndarray,
+def remaster_dedup_capped_select(
+    scores: np.ndarray,
     cand_indices: np.ndarray,
     arts: np.ndarray,
     *,
     top_k: int = 20,
     max_per_artist: int = 2,
-    w_within_audio: float = 0.35,
     artists_str: list[str] | None = None,
     titles_str: list[str] | None = None,
     audio_emb: np.ndarray | None = None,
     slate_cos_thresh: float = 0.92,
 ) -> np.ndarray:
-    """Decouple artist discovery from audio-driven within-artist track picking + remaster dedup (`A04`).
+    """Rank candidates by `scores` with artist cap and remaster/near-duplicate deduplication.
 
-    Fixes the "right artist, wrong 2 tracks" failure mode under `cap=2` / `cap=1`:
-      1. Rank artists strictly by their best Stage-2 discovery score (preserving artist discovery!).
-      2. Within each selected artist, filter out remasters/near-duplicates (`dedup_remaster_indices`)
-         and rank that artist's tracks by `(1 - w_within_audio) * z_art(discovery) + w_within_audio * z_art(pure_audio)`
-         so the 1-2 slots go to the tracks whose pure track-level audio best fits the user!
-      3. Assign the selected tracks cleanly back to the Top-K slate in artist-priority order.
+    Preserves pure ranking order (no forced `w_within_audio` swap) while filtering spam/digest
+    titles and collapsing remaster/acoustic near-duplicates within each artist.
     """
     if len(cand_indices) == 0 or top_k <= 0:
         return np.zeros(0, dtype=np.int64)
 
-    # First consider top-300 candidates for fast artist grouping
-    sc_c = discovery_scores[cand_indices].astype(np.float64)
+    sc_c = scores[cand_indices].astype(np.float64)
     m_lim = min(300, len(cand_indices))
     if len(cand_indices) > m_lim:
         part = np.argpartition(-sc_c, m_lim - 1)[:m_lim]
-        ord_p = part[np.argsort(-sc_c[part], kind="mergesort")]
-        pool = cand_indices[ord_p]
+        pool = cand_indices[part[np.argsort(-sc_c[part], kind="mergesort")]]
     else:
         pool = cand_indices[np.argsort(-sc_c, kind="mergesort")]
 
-    # Group pool indices by artist while preserving best discovery score per artist
     art_groups: dict[int, list[int]] = defaultdict(list)
-    art_best_sc: dict[int, float] = {}
     for gidx in pool:
         gi = int(gidx)
-        a = int(arts[gi])
-        art_groups[a].append(gi)
-        if a not in art_best_sc:
-            art_best_sc[a] = float(discovery_scores[gi])
+        art_groups[int(arts[gi])].append(gi)
 
-    # Within each artist with >= 2 tracks, pick top `cap` non-remaster tracks using audio-driven scoring!
-    picked_with_score: list[tuple[float, int]] = []
     cap = max(int(max_per_artist), 1)
-    w_a = float(np.clip(w_within_audio, 0.0, 1.0))
-
-    # Precompute global-pool z-scores (`W1-BUG-6` fix: prevents 2-track artist `[+1, -1]` degeneracy!)
-    pool_d = discovery_scores[pool].astype(np.float64)
-    pool_a = pure_audio_scores[pool].astype(np.float64)
-    d_mu, d_sd = float(pool_d.mean()), float(pool_d.std()) + 1e-6
-    a_mu, a_sd = float(pool_a.mean()), float(pool_a.std()) + 1e-6
-
-    for a, g_list in art_groups.items():
-        if len(g_list) == 1:
-            g0 = g_list[0]
-            if titles_str is not None and g0 < len(titles_str) and is_spam_or_digest_title(titles_str[g0]):
-                continue
-            picked_with_score.append((float(discovery_scores[g0]), g0))
-            continue
-
+    picked_with_score: list[tuple[float, int]] = []
+    for g_list in art_groups.values():
         arr_g = np.asarray(g_list, dtype=np.int64)
-        d_s = discovery_scores[arr_g].astype(np.float64)
-        a_s = pure_audio_scores[arr_g].astype(np.float64)
-        d_z = (d_s - d_mu) / d_sd
-        a_z = (a_s - a_mu) / a_sd
-        comb = (1.0 - w_a) * d_z + w_a * a_z
-        w_ord = arr_g[np.argsort(-comb, kind="mergesort")]
-
         if artists_str is not None and titles_str is not None:
-            w_ord = dedup_remaster_indices(
-                w_ord,
+            kept = dedup_remaster_indices(
+                arr_g,
                 artists_str,
                 titles_str,
                 embeddings=audio_emb,
@@ -2180,15 +1823,14 @@ def decoupled_within_artist_pick(
                 top_k=cap,
             )
         else:
-            w_ord = w_ord[:cap]
-
-        # Preserve exact artist discovery priority while placing the audio-best track at slot #1 of this artist!
-        # Slot 0 gets the artist's peak discovery score (sorted_d[0]); slot 1 gets sorted_d[1], etc.
-        d_sorted = np.sort(d_s)[::-1]
-        for slot_i, gi in enumerate(w_ord[:cap]):
-            slot_score = float(d_sorted[min(slot_i, len(d_sorted) - 1)])
-            picked_with_score.append((slot_score, int(gi)))
+            if titles_str is not None:
+                arr_g = np.asarray(
+                    [gi for gi in arr_g if not (gi < len(titles_str) and is_spam_or_digest_title(titles_str[gi]))],
+                    dtype=np.int64,
+                )
+            kept = arr_g[:cap]
+        for gi in kept[:cap]:
+            picked_with_score.append((float(scores[gi]), int(gi)))
 
     picked_with_score.sort(key=lambda t: -t[0])
-    out = [gi for _, gi in picked_with_score[:top_k]]
-    return np.asarray(out, dtype=np.int64)
+    return np.asarray([gi for _, gi in picked_with_score[:top_k]], dtype=np.int64)
