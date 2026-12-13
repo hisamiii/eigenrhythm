@@ -922,7 +922,8 @@ def compute_external_rdlae_fease_matrix(
     # Support-adaptive L^3AE audio scaling: sparse/underground items receive stronger audio regularization
     aud_t: torch.Tensor | None = None
     if fease_gamma > 0.0 and audio_side_features is not None:
-        F_np = np.asarray(audio_side_features, dtype=np.float32)
+        F_np = np.asarray(audio_side_features, dtype=np.float32).copy()
+        F_np[~allow_track] = 0.0
         if l3ae_support_c0 > 0.0:
             sup_w = 1.0 / np.sqrt(1.0 + item_pop / float(l3ae_support_c0))
             sup_w[~allow_track] = 0.0

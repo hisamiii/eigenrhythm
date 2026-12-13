@@ -781,15 +781,19 @@ def run_bench_p6_wave1(
         cf_fi = np.asarray(fold5_data[f"cf_ind_f{fi}"], dtype=np.float32)
         r_fi = compute_csls_hubness(cf_fi, 20)
         pm_fi = {
-            "cf_s": fit_debiased_taste_precision(cf_fi, ext_tr, exclude_artist_ids=excl_a, ips_gamma=0.45, cond_max=10.0, seed=seed + fi),
-            "cf_ind": fit_debiased_taste_precision(cf_fi, ext_tr, exclude_artist_ids=excl_a, ips_gamma=0.45, cond_max=10.0, seed=seed + fi),
-            **{k: precs_deb[k] for k in ("mu_s", "mu_m", "mert_s", "clap2_s")},
+            k: fit_debiased_taste_precision(arr, ext_tr, exclude_artist_ids=excl_a, ips_gamma=0.45, cond_max=10.0, seed=seed + fi)
+            for k, arr in (
+                ("cf_s", cf_fi), ("cf_ind", cf_fi),
+                ("mu_s", vp6["mu_s"]), ("mu_m", vp6["mu_m"]), ("mert_s", vp6["mert_s"]), ("clap2_s", vp6["clap2_s"]),
+            )
         }
         allow_fi = ~np.isin(arts, f_arts)
         bgm_fi = {
-            "cf_s": compute_exposure_background_gram(cf_fi, pop_p6, eta=0.50, allow_mask=allow_fi),
-            "cf_ind": compute_exposure_background_gram(cf_fi, pop_p6, eta=0.50, allow_mask=allow_fi),
-            **{k: gpop_main[k] for k in ("mu_s", "mu_m", "mert_s", "clap2_s")},
+            k: compute_exposure_background_gram(arr, pop_p6, eta=0.50, allow_mask=allow_fi)
+            for k, arr in (
+                ("cf_s", cf_fi), ("cf_ind", cf_fi),
+                ("mu_s", vp6["mu_s"]), ("mu_m", vp6["mu_m"]), ("mert_s", vp6["mert_s"]), ("clap2_s", vp6["clap2_s"]),
+            )
         }
         m_fi = EigenRhythmUnifiedV3(_make_s1_specs(cf_fi, r_fi, cf_fi, r_fi, pm_fi, bgm_fi, w_cfs=0.34, w_cfi=0.34), cfg_s1)
 
@@ -1233,15 +1237,19 @@ def run_ug1k_wave1(
         cf_fi = np.asarray(ufold5[f"cf_ind_f{fi}"], dtype=np.float32)
         r_fi = compute_csls_hubness(cf_fi, 20)
         pm_fi = {
-            "cf_s": fit_debiased_taste_precision(cf_fi, ext_npz, exclude_artist_ids=excl_a, ips_gamma=0.45, cond_max=10.0, seed=seed + fi),
-            "cf_ind": fit_debiased_taste_precision(cf_fi, ext_npz, exclude_artist_ids=excl_a, ips_gamma=0.45, cond_max=10.0, seed=seed + fi),
-            **{k: precs_m[k] for k in ("mu_s", "mu_m", "mert_s", "clap2_s")},
+            k: fit_debiased_taste_precision(arr, ext_npz, exclude_artist_ids=excl_a, ips_gamma=0.45, cond_max=10.0, seed=seed + fi)
+            for k, arr in (
+                ("cf_s", cf_fi), ("cf_ind", cf_fi),
+                ("mu_s", vug["mu_s"]), ("mu_m", vug["mu_m"]), ("mert_s", vug["mert_s"]), ("clap2_s", vug["clap2_s"]),
+            )
         }
         allow_fi = ~np.isin(arts, f_arts)
         bgm_fi = {
-            "cf_s": compute_exposure_background_gram(cf_fi, pop_ug, eta=0.45, allow_mask=allow_fi),
-            "cf_ind": compute_exposure_background_gram(cf_fi, pop_ug, eta=0.45, allow_mask=allow_fi),
-            **{k: gpop_m[k] for k in ("mu_s", "mu_m", "mert_s", "clap2_s")},
+            k: compute_exposure_background_gram(arr, pop_ug, eta=0.45, allow_mask=allow_fi)
+            for k, arr in (
+                ("cf_s", cf_fi), ("cf_ind", cf_fi),
+                ("mu_s", vug["mu_s"]), ("mu_m", vug["mu_m"]), ("mert_s", vug["mert_s"]), ("clap2_s", vug["clap2_s"]),
+            )
         }
         m_fi = EigenRhythmUnifiedV3(_make_ug_specs(cf_fi, r_fi, cf_fi, r_fi, pm_fi, bgm_fi, w_cfs=0.35, w_cfi=0.35), cfg_t)
 
