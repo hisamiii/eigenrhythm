@@ -274,6 +274,7 @@ def _build_setrank_dataset_chunked(
     exclude_track_ids: set[int] | None = None,
     exclude_artist_ids: set[int] | None = None,
     chunk_size: int = 1000,
+    stage1_model: EigenRhythmUnifiedV3 | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Build `(U, top_k, F_all)` float32 features, `(U, top_k)` graded y, and `(U, top_k)` artist IDs in low-RAM chunks."""
     U = len(users)
@@ -313,31 +314,40 @@ def _build_setrank_dataset_chunked(
         W_mert = fast_ridge_weights_for_view(E_mert, sub_items, track_artist_id, prec_mat=precs.get("mert_s"), v3_cfg=v3_cfg)
         W_c2 = fast_ridge_weights_for_view(E_c2, sub_items, track_artist_id, prec_mat=precs.get("clap2_s"), v3_cfg=v3_cfg)
 
-        s_tr = (
-            0.58 * zscore_rows(W_cf @ E_cf.T)
-            + 0.10 * zscore_rows(W_cfm @ E_cfm.T)
-            + 0.16 * zscore_rows(W_mu @ E_mu.T)
-            + 0.08 * zscore_rows(W_mert @ E_mert.T)
-            + 0.08 * zscore_rows(W_c2 @ E_c2.T)
-        ).astype(np.float32)
-
-        if use_art_coh_base and v3_cfg.artist_coherence_beta > 0.0:
-            s_ar = (
-                0.64 * zscore_rows(W_cf @ loo_cf.T)
-                + 0.18 * zscore_rows(W_mu @ loo_mu.T)
-                + 0.09 * zscore_rows(W_mert @ loo_mert.T)
-                + 0.09 * zscore_rows(W_c2 @ loo_c2.T)
-            ).astype(np.float32)
-            base_sc = combine_track_and_artist_coherence(
-                s_tr,
-                s_ar,
+        if stage1_model is not None:
+            # Exact serving Stage-1 scorer (includes all views + CSLS + LOO coherence parity, RET-05)
+            base_sc = stage1_model.score(
+                sub_items,
                 track_artist_id,
-                beta=v3_cfg.artist_coherence_beta,
-                tau=v3_cfg.artist_coherence_tau,
-                scale_preserve=v3_cfg.artist_coherence_scale_preserve,
+                artist_coherence_beta=(v3_cfg.artist_coherence_beta if use_art_coh_base else 0.0),
+                artist_coherence_tau=v3_cfg.artist_coherence_tau,
             )
         else:
-            base_sc = s_tr
+            s_tr = (
+                0.58 * zscore_rows(W_cf @ E_cf.T)
+                + 0.10 * zscore_rows(W_cfm @ E_cfm.T)
+                + 0.16 * zscore_rows(W_mu @ E_mu.T)
+                + 0.08 * zscore_rows(W_mert @ E_mert.T)
+                + 0.08 * zscore_rows(W_c2 @ E_c2.T)
+            ).astype(np.float32)
+
+            if use_art_coh_base and v3_cfg.artist_coherence_beta > 0.0:
+                s_ar = (
+                    0.64 * zscore_rows(W_cf @ loo_cf.T)
+                    + 0.18 * zscore_rows(W_mu @ loo_mu.T)
+                    + 0.09 * zscore_rows(W_mert @ loo_mert.T)
+                    + 0.09 * zscore_rows(W_c2 @ loo_c2.T)
+                ).astype(np.float32)
+                base_sc = combine_track_and_artist_coherence(
+                    s_tr,
+                    s_ar,
+                    track_artist_id,
+                    beta=v3_cfg.artist_coherence_beta,
+                    tau=v3_cfg.artist_coherence_tau,
+                    scale_preserve=v3_cfg.artist_coherence_scale_preserve,
+                )
+            else:
+                base_sc = s_tr
 
         cands_chunk: list[np.ndarray] = []
         y_chunk = np.zeros((len(sub_u), top_k), dtype=np.float32)
@@ -532,11 +542,15 @@ def run_readonly_library_skip_subspace_check(project_root: Path, *, seed: int = 
             oof[val_m] = sc[veto_idx[val_m]]
         vm_all = veto_metrics(oof, veto_is_play_arr)
         vm_in = veto_metrics(oof[veto_in_art_idx], veto_is_play_arr[veto_in_art_idx])
+        supp_all = float(vm_all.get("skip_supp@20", 0.0))
+        supp_in = float(vm_in.get("skip_supp@20", 0.0))
         sweep[label] = {
             "veto_skip_auc": round(float(vm_all["auc"]), 5),
             "veto_in_art_auc": round(float(vm_in["auc"]), 5),
-            "veto_skip_top20_err": round(float(vm_all.get("top20_skip_rate", 0.0)), 5),
-            "veto_in_art_top20_err": round(float(vm_in.get("top20_skip_rate", 0.0)), 5),
+            "veto_skip_supp@20": round(supp_all, 5),
+            "veto_in_art_skip_supp@20": round(supp_in, 5),
+            "veto_skip_top20_err": round(1.0 - supp_all, 5),
+            "veto_in_art_top20_err": round(1.0 - supp_in, 5),
         }
 
     base_s = sweep["baseline_no_neg"]
@@ -787,7 +801,7 @@ def run_phase6g_benchmark(
     held_r6_indices = np.asarray(pack.held_r6_indices, dtype=np.int64)
     held_r6_set = {int(x) for x in held_r6_indices}
     N = pack.N
-    mix_db = pack.dynamics[:, 0]
+    mix_db = pack.dynamics[:, 8]
 
     # -----------------------------------------------------------------------
     # STEP 1: Verify Zero-Leakage 1,000-User Eval Split & Internal Val Split
@@ -962,9 +976,23 @@ def run_phase6g_benchmark(
             A_tr_m = np.asarray(dt["A"], dtype=np.int64)
     else:
         X_tr_m, Y_tr_m, A_tr_m = _build_setrank_dataset_chunked(
-            sr_train_users_m, views_rr_m, precs_main, arts, cfg_p6g, top_k=top_k, use_art_coh_base=True, chunk_size=1000
+            sr_train_users_m, views_rr_m, precs_main, arts, cfg_p6g, top_k=top_k, use_art_coh_base=True, chunk_size=1000,
+            stage1_model=u_p6g_m,
         )
         np.savez(tr_main_cache, X=X_tr_m.astype(np.float16), Y=Y_tr_m.astype(np.float16), A=A_tr_m.astype(np.int32))
+
+    tr_1t_main_cache = p6g_cache / f"setrank_tr_v2_1t_main_{n_setrank_train_main}_k{top_k}.npz"
+    if tr_1t_main_cache.exists():
+        with np.load(tr_1t_main_cache, allow_pickle=False) as dt:
+            X_tr_1m = np.asarray(dt["X"], dtype=np.float32)
+            Y_tr_1m = np.asarray(dt["Y"], dtype=np.float32)
+            A_tr_1m = np.asarray(dt["A"], dtype=np.int64)
+    else:
+        X_tr_1m, Y_tr_1m, A_tr_1m = _build_setrank_dataset_chunked(
+            sr_train_users_m, views_rr_m, precs_main, arts, cfg_p6g, top_k=top_k, use_art_coh_base=False, chunk_size=1000,
+            stage1_model=u_p6g_m,
+        )
+        np.savez(tr_1t_main_cache, X=X_tr_1m.astype(np.float16), Y=Y_tr_1m.astype(np.float16), A=A_tr_1m.astype(np.int32))
 
     tr_r6_cache = p6g_cache / f"setrank_tr_v2_r6_{n_setrank_train_r6}_k{top_k}.npz"
     if tr_r6_cache.exists():
@@ -976,9 +1004,22 @@ def run_phase6g_benchmark(
     else:
         X_tr_r, Y_tr_r, A_tr_r = _build_setrank_dataset_chunked(
             sr_train_users_r, views_rr_r, precs_r6, arts, cfg_p6g, top_k=top_k, use_art_coh_base=True,
-            exclude_track_ids=held_r6_set, chunk_size=1000,
+            exclude_track_ids=held_r6_set, chunk_size=1000, stage1_model=u_p6g_r,
         )
         np.savez(tr_r6_cache, X=X_tr_r.astype(np.float16), Y=Y_tr_r.astype(np.float16), A=A_tr_r.astype(np.int32))
+
+    tr_1t_r6_cache = p6g_cache / f"setrank_tr_v2_1t_r6_{n_setrank_train_r6}_k{top_k}.npz"
+    if tr_1t_r6_cache.exists():
+        with np.load(tr_1t_r6_cache, allow_pickle=False) as dt:
+            X_tr_1r = np.asarray(dt["X"], dtype=np.float32)
+            Y_tr_1r = np.asarray(dt["Y"], dtype=np.float32)
+            A_tr_1r = np.asarray(dt["A"], dtype=np.int64)
+    else:
+        X_tr_1r, Y_tr_1r, A_tr_1r = _build_setrank_dataset_chunked(
+            sr_train_users_r, views_rr_r, precs_r6, arts, cfg_p6g, top_k=top_k, use_art_coh_base=False,
+            exclude_track_ids=held_r6_set, chunk_size=1000, stage1_model=u_p6g_r,
+        )
+        np.savez(tr_1t_r6_cache, X=X_tr_1r.astype(np.float16), Y=Y_tr_1r.astype(np.float16), A=A_tr_1r.astype(np.int32))
 
     # Build internal validation Top-500 features & labels (for early stopping + alpha tuning!)
     n_art_slots = int(arts.max()) + 1 if len(arts) else 1
@@ -1080,15 +1121,15 @@ def run_phase6g_benchmark(
 
     F1 = SETRANK_SINGLE_TRACK_FEATURE_COUNT
     sr_art_m, sr_art_m_meta = _load_or_train_sr("setrank_v2b_art_main", X_tr_m, Y_tr_m, A_tr_m, X_val_ac, val_yc_a, A_val_ac, sr_cfg_main)
-    sr_1t_m, sr_1t_m_meta = _load_or_train_sr("setrank_v2b_1t_main", X_tr_m[:, :, :F1], Y_tr_m, A_tr_m, X_val_1c, val_yc_1, A_val_1c, sr_cfg_1t)
+    sr_1t_m, sr_1t_m_meta = _load_or_train_sr("setrank_v2b_1t_main", X_tr_1m[:, :, :F1], Y_tr_1m, A_tr_1m, X_val_1c, val_yc_1, A_val_1c, sr_cfg_1t)
     sr_art_r, sr_art_r_meta = _load_or_train_sr("setrank_v2b_art_r6", X_tr_r, Y_tr_r, A_tr_r, X_val_ar, val_yr_a, A_val_ar, sr_cfg_r6)
-    sr_1t_r, sr_1t_r_meta = _load_or_train_sr("setrank_v2b_1t_r6", X_tr_r[:, :, :F1], Y_tr_r, A_tr_r, X_val_1r, val_yr_1, A_val_1r, sr_cfg_r6)
+    sr_1t_r, sr_1t_r_meta = _load_or_train_sr("setrank_v2b_1t_r6", X_tr_1r[:, :, :F1], Y_tr_1r, A_tr_1r, X_val_1r, val_yr_1, A_val_1r, sr_cfg_r6)
 
     # Tune splicing alphas strictly on the 600 internal validation users!
-    alpha_sr_am, _ = _tune_splice_alpha_internal(val_loo_c, val_cc_a, predict_setrank_v2(sr_art_m, X_val_ac), val_users_int, arts, max_per_artist=2)
-    alpha_sr_1m, _ = _tune_splice_alpha_internal(val_1t_c, val_cc_1, predict_setrank_v2(sr_1t_m, X_val_1c), val_users_int, arts, max_per_artist=None)
-    alpha_sr_ar, _ = _tune_splice_alpha_internal(val_loo_r, val_rc_a, predict_setrank_v2(sr_art_r, X_val_ar), val_users_int, arts, is_r6=True, held_r6_indices=held_r6_indices, max_per_artist=2)
-    alpha_sr_1r, _ = _tune_splice_alpha_internal(val_1t_r, val_rc_1, predict_setrank_v2(sr_1t_r, X_val_1r), val_users_int, arts, is_r6=True, held_r6_indices=held_r6_indices, max_per_artist=None)
+    alpha_sr_am, _ = _tune_splice_alpha_internal(val_loo_c, val_cc_a, predict_setrank_v2(sr_art_m, X_val_ac, cand_arts=A_val_ac), val_users_int, arts, max_per_artist=2)
+    alpha_sr_1m, _ = _tune_splice_alpha_internal(val_1t_c, val_cc_1, predict_setrank_v2(sr_1t_m, X_val_1c, cand_arts=A_val_1c), val_users_int, arts, max_per_artist=None)
+    alpha_sr_ar, _ = _tune_splice_alpha_internal(val_loo_r, val_rc_a, predict_setrank_v2(sr_art_r, X_val_ar, cand_arts=A_val_ar), val_users_int, arts, is_r6=True, held_r6_indices=held_r6_indices, max_per_artist=2)
+    alpha_sr_1r, _ = _tune_splice_alpha_internal(val_1t_r, val_rc_1, predict_setrank_v2(sr_1t_r, X_val_1r, cand_arts=A_val_1r), val_users_int, arts, is_r6=True, held_r6_indices=held_r6_indices, max_per_artist=None)
     alpha_mlp_am, _ = _tune_splice_alpha_internal(val_loo_c, val_cc_a, predict_listnet_reranker(mlp500_m, X_val_ac), val_users_int, arts, max_per_artist=2)
     alpha_mlp_ar, _ = _tune_splice_alpha_internal(val_loo_r, val_rc_a, predict_listnet_reranker(mlp500_r, X_val_ar), val_users_int, arts, is_r6=True, held_r6_indices=held_r6_indices, max_per_artist=2)
     log.info("Internal-val tuned splice alphas: SetRank(art=%.2f, 1t=%.2f, r6_art=%.2f, r6_1t=%.2f) | MLP500(art=%.2f, r6=%.2f)",
@@ -1103,20 +1144,20 @@ def run_phase6g_benchmark(
 
     W_ev_c = _precompute_setrank_W(c_train_items, views_rr_m, precs_main, cfg_p6g)
     W_ev_r = _precompute_setrank_W(r6_train_items, views_rr_r, precs_r6, cfg_p6g)
-    X_ev_1c, _, _ = build_setrank_features(c_train_items, ev_cc_1, s1_ad_1t_c, views_rr_m, arts, precs=precs_main, v3_cfg=cfg_p6g, include_artist_features=False, catalog_aux=aux_m, precomputed_W=W_ev_c)
-    X_ev_1r, _, _ = build_setrank_features(r6_train_items, ev_rc_1, s1_ad_1t_r, views_rr_r, arts, precs=precs_r6, v3_cfg=cfg_p6g, include_artist_features=False, catalog_aux=aux_r, precomputed_W=W_ev_r)
-    X_ev_ac, _, _ = build_setrank_features(c_train_items, ev_cc_a, s1_ad_loo_c, views_rr_m, arts, precs=precs_main, v3_cfg=cfg_p6g, include_artist_features=True, catalog_aux=aux_m, precomputed_W=W_ev_c)
-    X_ev_ar, _, _ = build_setrank_features(r6_train_items, ev_rc_a, s1_ad_loo_r, views_rr_r, arts, precs=precs_r6, v3_cfg=cfg_p6g, include_artist_features=True, catalog_aux=aux_r, precomputed_W=W_ev_r)
+    X_ev_1c, A_ev_1c, _ = build_setrank_features(c_train_items, ev_cc_1, s1_ad_1t_c, views_rr_m, arts, precs=precs_main, v3_cfg=cfg_p6g, include_artist_features=False, catalog_aux=aux_m, precomputed_W=W_ev_c)
+    X_ev_1r, A_ev_1r, _ = build_setrank_features(r6_train_items, ev_rc_1, s1_ad_1t_r, views_rr_r, arts, precs=precs_r6, v3_cfg=cfg_p6g, include_artist_features=False, catalog_aux=aux_r, precomputed_W=W_ev_r)
+    X_ev_ac, A_ev_ac, _ = build_setrank_features(c_train_items, ev_cc_a, s1_ad_loo_c, views_rr_m, arts, precs=precs_main, v3_cfg=cfg_p6g, include_artist_features=True, catalog_aux=aux_m, precomputed_W=W_ev_c)
+    X_ev_ar, A_ev_ar, _ = build_setrank_features(r6_train_items, ev_rc_a, s1_ad_loo_r, views_rr_r, arts, precs=precs_r6, v3_cfg=cfg_p6g, include_artist_features=True, catalog_aux=aux_r, precomputed_W=W_ev_r)
 
     # Top-500 MLP baseline on upgraded Stage-1
     s2_mlp_c = splice_top_k_scores(s1_ad_loo_c, ev_cc_a, predict_listnet_reranker(mlp500_m, X_ev_ac), alpha=alpha_mlp_am)
     s2_mlp_r = splice_top_k_scores(s1_ad_loo_r, ev_rc_a, predict_listnet_reranker(mlp500_r, X_ev_ar), alpha=alpha_mlp_ar)
 
     # Top-500 Cross-Candidate SetRankV2
-    s2_sr_1t_c = splice_top_k_scores(s1_ad_1t_c, ev_cc_1, predict_setrank_v2(sr_1t_m, X_ev_1c), alpha=alpha_sr_1m)
-    s2_sr_1t_r = splice_top_k_scores(s1_ad_1t_r, ev_rc_1, predict_setrank_v2(sr_1t_r, X_ev_1r), alpha=alpha_sr_1r)
-    s2_sr_art_c = splice_top_k_scores(s1_ad_loo_c, ev_cc_a, predict_setrank_v2(sr_art_m, X_ev_ac), alpha=alpha_sr_am)
-    s2_sr_art_r = splice_top_k_scores(s1_ad_loo_r, ev_rc_a, predict_setrank_v2(sr_art_r, X_ev_ar), alpha=alpha_sr_ar)
+    s2_sr_1t_c = splice_top_k_scores(s1_ad_1t_c, ev_cc_1, predict_setrank_v2(sr_1t_m, X_ev_1c, cand_arts=A_ev_1c), alpha=alpha_sr_1m)
+    s2_sr_1t_r = splice_top_k_scores(s1_ad_1t_r, ev_rc_1, predict_setrank_v2(sr_1t_r, X_ev_1r, cand_arts=A_ev_1r), alpha=alpha_sr_1r)
+    s2_sr_art_c = splice_top_k_scores(s1_ad_loo_c, ev_cc_a, predict_setrank_v2(sr_art_m, X_ev_ac, cand_arts=A_ev_ac), alpha=alpha_sr_am)
+    s2_sr_art_r = splice_top_k_scores(s1_ad_loo_r, ev_rc_a, predict_setrank_v2(sr_art_r, X_ev_ar, cand_arts=A_ev_ar), alpha=alpha_sr_ar)
 
     scores_cold_6g: dict[str, np.ndarray] = {
         "p6g_a1_s1_reweight_1track": s1_rew_c,

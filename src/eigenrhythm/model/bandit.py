@@ -29,12 +29,55 @@ REWARD = {
 }
 
 
-def posterior(mu: np.ndarray, sigma: np.ndarray, alpha: np.ndarray, beta: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """alpha / beta hold accumulated positive / negative reward (both start at 0 here)."""
-    n = alpha + beta
-    post_mu = mu + alpha - beta
-    post_sd = sigma / np.sqrt(1.0 + n) + 0.05
+def posterior(
+    mu: np.ndarray,
+    sigma: np.ndarray,
+    alpha: np.ndarray,
+    beta: np.ndarray,
+    *,
+    prior_strength: float = 2.0,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Normal-Normal conjugate posterior update (SERV-03).
+
+    `alpha` / `beta` hold accumulated positive / negative reward since the last model retrain (both start at 0).
+    Shrinks `(alpha - beta)` by `(prior_strength + n)` so repeated plays stay bounded instead of drifting unboundedly.
+    """
+    mu_f = np.asarray(mu, dtype=np.float64)
+    sd_f = np.asarray(sigma, dtype=np.float64)
+    a_f = np.asarray(alpha, dtype=np.float64)
+    b_f = np.asarray(beta, dtype=np.float64)
+    n = np.maximum(a_f + b_f, 0.0)
+    tau0 = float(max(prior_strength, 1e-6))
+    post_mu = (tau0 * mu_f + (a_f - b_f)) / (tau0 + n)
+    post_sd = sd_f / np.sqrt(1.0 + n) + 0.05
     return post_mu, post_sd
+
+
+def reset_arms_on_retrain(con, trained_before_ts: float | None = None) -> int:
+    """Reset/decay bandit arm counters for feedback already folded into retrained model weights (SERV-03)."""
+    if trained_before_ts is None:
+        cur = con.execute("UPDATE bandit_arms SET alpha = 0.0, beta = 0.0 WHERE alpha != 0.0 OR beta != 0.0")
+        con.commit()
+        return int(cur.rowcount)
+    # Recompute arm alpha/beta strictly from post-training feedback events only
+    con.execute("UPDATE bandit_arms SET alpha = 0.0, beta = 0.0")
+    rows = con.execute(
+        "SELECT item_type, item_id, action, value FROM feedback WHERE ts > ?",
+        (float(trained_before_ts),),
+    ).fetchall()
+    n_updated = 0
+    for t, i, action, value in rows:
+        if action not in REWARD:
+            continue
+        r = REWARD[action] * (1.0 if value is None else float(value))
+        con.execute("INSERT OR IGNORE INTO bandit_arms (item_type, item_id, alpha, beta) VALUES (?,?,0,0)", (t, i))
+        if r >= 0:
+            con.execute("UPDATE bandit_arms SET alpha = alpha + ? WHERE item_type=? AND item_id=?", (r, t, i))
+        else:
+            con.execute("UPDATE bandit_arms SET beta = beta + ? WHERE item_type=? AND item_id=?", (-r, t, i))
+        n_updated += 1
+    con.commit()
+    return n_updated
 
 
 def thompson(mu, sigma, alpha, beta, rng: np.random.Generator | None = None) -> np.ndarray:

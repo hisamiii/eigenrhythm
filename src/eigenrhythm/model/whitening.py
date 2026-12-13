@@ -10,6 +10,7 @@ Fixes two critical audio representation failures identified in the Phase 6 audit
 from __future__ import annotations
 
 from dataclasses import dataclass
+from pathlib import Path
 
 import numpy as np
 
@@ -97,6 +98,41 @@ class PCAWhitener:
             proj = _l2_normalize(proj, axis=1)
         return proj.reshape(*orig_shape, self.k).astype(np.float32)
 
+    def to_dict(self) -> dict[str, np.ndarray]:
+        """Serialize whitener parameters to a plain dict of NumPy arrays (safe for np.savez)."""
+        return {
+            "mean": np.asarray(self.mean, dtype=np.float64),
+            "components": np.asarray(self.components, dtype=np.float64),
+            "inv_scale": np.asarray(self.inv_scale, dtype=np.float64),
+            "eigenvalues": np.asarray(self.eigenvalues, dtype=np.float64),
+            "meta": np.asarray([self.k, self.lam, self.power, 1.0 if self.drop_pc1 else 0.0], dtype=np.float64),
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, np.ndarray]) -> "PCAWhitener":
+        """Reconstruct a `PCAWhitener` from `to_dict()` / `.npz` arrays."""
+        meta = np.asarray(data["meta"], dtype=np.float64).ravel()
+        return cls(
+            mean=np.asarray(data["mean"], dtype=np.float64),
+            components=np.asarray(data["components"], dtype=np.float64),
+            inv_scale=np.asarray(data["inv_scale"], dtype=np.float64),
+            eigenvalues=np.asarray(data["eigenvalues"], dtype=np.float64),
+            k=int(round(float(meta[0]))),
+            lam=float(meta[1]),
+            power=float(meta[2]),
+            drop_pc1=bool(meta[3] >= 0.5),
+        )
+
+    def save(self, path: str | Path) -> None:
+        """Save whitener parameters to an `.npz` file."""
+        np.savez(path, **self.to_dict())
+
+    @classmethod
+    def load(cls, path: str | Path) -> "PCAWhitener":
+        """Load whitener parameters from an `.npz` file."""
+        with np.load(path, allow_pickle=False) as d:
+            return cls.from_dict({k: d[k] for k in d.files})
+
 
 def fit_whiten_matrix(
     X: np.ndarray,
@@ -143,8 +179,16 @@ def rank_quantile_bounded(X: np.ndarray) -> np.ndarray:
             out[:, d] = 0.0
             continue
         order = np.argsort(col, kind="mergesort")
+        s_col = col[order]
+        # Average rank for ties (RET-09): identical values receive identical quantiles regardless of row index
+        avg_pos = np.empty(N, dtype=np.float64)
+        breaks = np.flatnonzero(s_col[1:] != s_col[:-1]) + 1
+        starts = np.concatenate(([0], breaks))
+        ends = np.concatenate((breaks, [N]))
+        for s_i, e_i in zip(starts, ends):
+            avg_pos[s_i:e_i] = 0.5 * float(s_i + e_i - 1)
         ranks = np.empty(N, dtype=np.float64)
-        ranks[order] = (np.arange(N, dtype=np.float64) + 0.5) / float(N)
+        ranks[order] = (avg_pos + 0.5) / float(N)
         # Uniform (0, 1) -> standard normal -> tanh(z / 2) in (-1, 1)
         u_clip = np.clip(2.0 * ranks - 1.0, -0.999999, 0.999999)
         z = np.sqrt(2.0) * torch.erfinv(torch.from_numpy(u_clip)).numpy()

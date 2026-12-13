@@ -25,7 +25,7 @@ from eigenrhythm.config import Config
 from eigenrhythm.db import connect
 from eigenrhythm.harvest.previews import HeardIndex
 from eigenrhythm.model.recommend import SECTIONS
-from eigenrhythm.textnorm import norm_artist
+from eigenrhythm.textnorm import is_spam_or_digest_title, norm_artist, norm_title, primary_artist_key
 
 log = logging.getLogger(__name__)
 
@@ -70,19 +70,78 @@ def _resolve_reference_key(con, query: str, store) -> tuple[str, str] | None:
     return None
 
 
-def _stem_unit_vectors(store, keys: list[str], stem_idx: int) -> tuple[np.ndarray, np.ndarray]:
-    """Return (unit_vecs (N, C), present_mask (N,)) for one stem index (0=drums, 1=bass, 2=other, 3=vocals)."""
-    v2 = store.get_v2_arrays(keys)
+def _pool_raw_stem_vectors(store, keys: list[str], stem_idx: int) -> tuple[np.ndarray, np.ndarray]:
+    """Return raw active-weighted `(pooled (N, C), present (N,))` for one stem index."""
+    v2 = store.get_v2_arrays(keys, fields=("omar_stems", "stem_active"))
     st = v2["omar_stems"][:, :, stem_idx].astype(np.float32)    # (N, S, G, C)
     act = v2["stem_active"][:, :, stem_idx].astype(np.float32)  # (N, S)
-    # Pool across depth groups, then active-weighted mean across sections
     st_g = st.mean(axis=2)                                       # (N, S, C)
     w = act[:, :, None]                                          # (N, S, 1)
     denom = np.maximum(w.sum(axis=1), 1e-6)
     pooled = (st_g * w).sum(axis=1) / denom                      # (N, C)
     present = act.sum(axis=1) > 0
-    norms = np.linalg.norm(pooled, axis=1, keepdims=True) + 1e-8
-    return pooled / norms, present
+    return pooled, present
+
+
+def _get_stem_deconfounder(store, stem_idx: int) -> tuple[np.ndarray | None, np.ndarray | None]:
+    """Compute/cache `(mean_vec (1, C), pc1_vec (1, C) | None)` over catalog active stems (SERV-01)."""
+    cache = getattr(store, "_find_stem_deconfound_cache", None)
+    if cache is None:
+        cache = {}
+        try:
+            setattr(store, "_find_stem_deconfound_cache", cache)
+        except Exception:  # noqa: BLE001
+            pass
+    if stem_idx in cache:
+        return cache[stem_idx]
+
+    v2_keys = list(getattr(store, "v2_keys", None) or getattr(store, "keys", ()))
+    if len(v2_keys) < 3:
+        cache[stem_idx] = (None, None)
+        return None, None
+    # Sample up to 2048 catalog items deterministically for fast O(1) mean + PC1 estimation
+    if len(v2_keys) > 2048:
+        step = max(1, len(v2_keys) // 2048)
+        sample_keys = v2_keys[::step][:2048]
+    else:
+        sample_keys = v2_keys
+    pooled, present = _pool_raw_stem_vectors(store, sample_keys, stem_idx)
+    active_vecs = pooled[present]
+    if len(active_vecs) < 3:
+        cache[stem_idx] = (None, None)
+        return None, None
+    mu = active_vecs.mean(axis=0, keepdims=True).astype(np.float32)
+    xc = (active_vecs - mu).astype(np.float64)
+    pc1: np.ndarray | None = None
+    if len(active_vecs) >= 8 and float(np.var(xc)) > 1e-10:
+        # Remove dominant loudness/anisotropy PC1 (r ~ 0.9974 in raw omar_stems!)
+        if xc.shape[0] > xc.shape[1]:
+            cov = (xc.T @ xc) / max(len(xc), 1)
+            cov = 0.5 * (cov + cov.T)
+            eigvals, eigvecs = np.linalg.eigh(cov)
+            pc1 = eigvecs[:, -1:].T.astype(np.float32)
+        else:
+            _, _, vt = np.linalg.svd(xc, full_matrices=False)
+            pc1 = vt[0:1].astype(np.float32)
+    cache[stem_idx] = (mu, pc1)
+    return mu, pc1
+
+
+def _stem_unit_vectors(store, keys: list[str], stem_idx: int) -> tuple[np.ndarray, np.ndarray]:
+    """Return centered & PC1-deconfounded `(unit_vecs (N, C), present_mask (N,))` for one stem (SERV-01)."""
+    pooled, present = _pool_raw_stem_vectors(store, keys, stem_idx)
+    mu, pc1 = _get_stem_deconfounder(store, stem_idx)
+    if mu is not None:
+        centered = pooled - mu
+        if pc1 is not None:
+            centered = centered - (centered @ pc1.T) * pc1
+        # Keep non-degenerate vectors; fall back to raw pooled only if centering collapsed everything to 0
+        cnorms = np.linalg.norm(centered, axis=1, keepdims=True)
+        vec = np.where(cnorms > 1e-6, centered, pooled)
+    else:
+        vec = pooled
+    norms = np.linalg.norm(vec, axis=1, keepdims=True) + 1e-8
+    return (vec / norms).astype(np.float32), present
 
 
 def find_tracks(
@@ -123,7 +182,9 @@ def find_tracks(
         if not include_heard:
             if r["bucket"] == "history":
                 continue
-            if heard and heard.heard(r["artist"] or "", r["title"] or ""):
+            if is_spam_or_digest_title(r["title"]):
+                continue
+            if heard and heard.heard(r["artist"] or "", r["title"] or "", link=r["link"], source_seed=r["query"]):
                 continue
         pool.append({
             "id": f"c{r['id']}",
@@ -208,7 +269,7 @@ def find_tracks(
             voc_rat = v2_arr["dynamics"][:, :, 7].astype(np.float32).mean(axis=1)  # vocal_presence_ratio
             v2_items = [
                 it for it, va, vr in zip(v2_items, voc_act, voc_rat)
-                if (va < 0.34) or (vr < 0.10)
+                if (va < 0.34) and (vr < 0.10)
             ]
             filtered = v2_items
 
@@ -257,6 +318,9 @@ def find_tracks(
             mulan = store.mulan.astype(np.float32).mean(1)
             mulan = mulan / (np.linalg.norm(mulan, axis=1, keepdims=True) + 1e-8)
             sims = mulan @ qvec
+            # SERV-01: subtract catalog text hubness mean (matching recommend.py:90)
+            if len(sims) >= 8:
+                sims = sims - float(np.mean(sims))
             for idx, k in enumerate(store.keys):
                 sim_by_key[k] = float(sims[idx])
 
@@ -269,41 +333,64 @@ def find_tracks(
         if meta_hits:
             filtered = meta_hits
 
-    # rank: combine stem similarity + text similarity + normalized taste score
+    # rank: z-score stem similarity, text similarity, and taste over candidate pool before blending (SERV-01)
     if filtered:
         raw_scores = np.array([it["score"] for it in filtered], dtype=np.float32)
-        s_scale = float(np.abs(raw_scores).max()) + 1e-6
-        for it in filtered:
-            norm_taste = it["score"] / s_scale
+        if len(filtered) >= 2 and float(raw_scores.std()) > 1e-6:
+            z_taste = (raw_scores - float(raw_scores.mean())) / (float(raw_scores.std()) + 1e-6)
+        else:
+            s_scale = float(np.abs(raw_scores).max()) + 1e-6
+            z_taste = raw_scores / s_scale
+
+        st_vals = [stem_sim_by_key[it["key"]] for it in filtered if it["key"] in stem_sim_by_key]
+        st_mu = float(np.mean(st_vals)) if len(st_vals) >= 2 else 0.0
+        st_sd = float(np.std(st_vals)) if len(st_vals) >= 2 else 0.0
+
+        tx_vals = [sim_by_key[it["key"]] for it in filtered if text_query and it["key"] in sim_by_key]
+        tx_mu = float(np.mean(tx_vals)) if len(tx_vals) >= 2 else 0.0
+        tx_sd = float(np.std(tx_vals)) if len(tx_vals) >= 2 else 0.0
+
+        for idx_it, it in enumerate(filtered):
+            norm_taste = float(z_taste[idx_it])
             has_txt = bool(text_query and it["key"] in sim_by_key)
             has_st = it["key"] in stem_sim_by_key
             if has_st and has_txt:
-                st_s = stem_sim_by_key[it["key"]]
-                tx_s = sim_by_key[it["key"]]
-                it["stem_similarity"] = round(st_s, 4)
-                it["similarity"] = round(tx_s, 4)
+                st_raw = stem_sim_by_key[it["key"]]
+                tx_raw = sim_by_key[it["key"]]
+                st_s = (st_raw - st_mu) / (st_sd + 1e-6) if st_sd > 1e-6 else st_raw
+                tx_s = (tx_raw - tx_mu) / (tx_sd + 1e-6) if tx_sd > 1e-6 else tx_raw
+                it["stem_similarity"] = round(st_raw, 4)
+                it["similarity"] = round(tx_raw, 4)
                 it["rank_score"] = float(0.60 * st_s + 0.40 * tx_s + taste_weight * norm_taste)
             elif has_st:
-                st_s = stem_sim_by_key[it["key"]]
-                it["stem_similarity"] = round(st_s, 4)
+                st_raw = stem_sim_by_key[it["key"]]
+                st_s = (st_raw - st_mu) / (st_sd + 1e-6) if st_sd > 1e-6 else st_raw
+                it["stem_similarity"] = round(st_raw, 4)
                 it["rank_score"] = float(st_s + taste_weight * norm_taste)
             elif has_txt:
-                sim = sim_by_key[it["key"]]
-                it["similarity"] = round(sim, 4)
-                it["rank_score"] = float(sim + taste_weight * norm_taste)
+                tx_raw = sim_by_key[it["key"]]
+                tx_s = (tx_raw - tx_mu) / (tx_sd + 1e-6) if tx_sd > 1e-6 else tx_raw
+                it["similarity"] = round(tx_raw, 4)
+                it["rank_score"] = float(tx_s + taste_weight * norm_taste)
             else:
                 it["rank_score"] = float(it["score"])
         filtered.sort(key=lambda it: it["rank_score"], reverse=True)
 
-    # cap per-artist unless searching for a specific artist
+    # cap per-artist using normalized primary_artist_key (EVL-03) and dedup same-artist remasters (FM-4)
     out = []
     per_artist: dict[str, int] = {}
+    seen_titles: set[tuple[str, str]] = set()
     for it in filtered:
+        ak = primary_artist_key(it["artist"]) or it["artist"].casefold()
+        nt = norm_title(it["title"])
         if not artist:
-            ak = it["artist"].casefold()
+            if nt and (ak, nt) in seen_titles:
+                continue
             if per_artist.get(ak, 0) >= 2:
                 continue
             per_artist[ak] = per_artist.get(ak, 0) + 1
+            if nt:
+                seen_titles.add((ak, nt))
         item = {k: v for k, v in it.items() if k not in ("key", "rank_score")}
         out.append(item)
         if len(out) >= limit:

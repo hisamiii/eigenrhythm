@@ -502,16 +502,21 @@ def train_bench_cf_projector(
         b_id = torch.from_numpy(track_artist_id[ib]).to(device)
         i_t = torch.from_numpy(ia).to(device)
         j_t = torch.from_numpy(ib).to(device)
-        same_art = (a_id[:, None] == b_id[None, :]) | (i_t[:, None] == j_t[None, :])
+        same_art = (
+            (a_id[:, None] == b_id[None, :])
+            | (i_t[:, None] == j_t[None, :])
+            | (i_t[:, None] == i_t[None, :])
+            | (j_t[:, None] == j_t[None, :])
+        )
         same_art.fill_diagonal_(False)
 
-        # SigLIP pairwise loss + cross-artist symmetric InfoNCE
+        # SigLIP pairwise loss (normalized by B, not B^2) + cross-artist symmetric InfoNCE
         B = za.shape[0]
         labels = 2.0 * torch.eye(B, device=device) - 1.0
         sig_logits = sim + model.logit_bias
         sig_mat = F.softplus(-labels * sig_logits)
         sig_mat = sig_mat.masked_fill(same_art, 0.0)
-        loss_sig = sig_mat.sum() / (~same_art).float().sum().clamp(min=1.0)
+        loss_sig = sig_mat.sum() / float(max(B, 1))
 
         inf_logits = sim.masked_fill(same_art, -1e9)
         tgt = torch.arange(B, device=device)
@@ -782,7 +787,7 @@ class PrecomputedCatalogTensors:
         mu_pooled = np.asarray(mulan, dtype=np.float32).mean(axis=1)  # (N, 512)
         if N >= 32:
             mu_p_n, _ = fit_whiten_matrix(mu_pooled, k=min(384, mu_pooled.shape[1]), lam=5e-4, seed=seed)
-            om_p_n, _ = fit_whiten_matrix(om_pooled, k=min(256, om_pooled.shape[1]), lam=0.05, seed=seed)
+            om_p_n, _ = fit_whiten_matrix(om_pooled, k=min(256, om_pooled.shape[1]), lam=0.05, drop_pc1=True, seed=seed)
         else:
             om_p_n = (om_pooled - om_pooled.mean(axis=0, keepdims=True)) / (om_pooled.std(axis=0, keepdims=True) + 1e-6)
             om_p_n /= np.linalg.norm(om_p_n, axis=1, keepdims=True) + 1e-8

@@ -500,7 +500,10 @@ def eval_next_session(
                     arr[same_art_mask] = -1e9
                     arr[tgt_p] = sc[tgt_p]
                 tgt_sc = arr[tgt_p]
-                rank = int((arr > tgt_sc).sum()) + 1
+                # Expected average tie rank (RANK-03): all-zero/constant scores get (P+1)/2, never optimistic rank=1!
+                n_gt = int((arr > tgt_sc).sum())
+                n_eq = int((arr == tgt_sc).sum())
+                rank = float(n_gt) + 0.5 * float(n_eq + 1)
                 if rank <= k:
                     hits[name] += 1
                     ndcgs[name] += 1.0 / math.log2(rank + 1.0)

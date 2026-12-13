@@ -974,7 +974,7 @@ class CatalogMatcher:
                 return exact
 
         vtoks = version_tokens(raw_title) if raw_title else frozenset()
-        ck = (code, na, nt, vtoks)
+        ck = (code, na, nt, vtoks, tuple(arts_to_try))
         if ck in self._track_cache:
             return self._track_cache[ck]
 

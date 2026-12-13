@@ -11,7 +11,8 @@ import numpy as np
 
 from eigenrhythm.config import Config
 from eigenrhythm.db import connect
-from eigenrhythm.model.bandit import thompson
+from eigenrhythm.model.bandit import posterior, reset_arms_on_retrain, thompson
+from eigenrhythm.textnorm import is_spam_or_digest_title, norm_title, primary_artist_key
 
 log = logging.getLogger(__name__)
 
@@ -66,6 +67,8 @@ def score_all(cfg: Config, ens, store, version: str, projector=None) -> int:
         emb_chunks.append(res["emb"].astype(np.float16))
     con.execute("DELETE FROM scores")
     con.executemany("INSERT OR REPLACE INTO scores VALUES (?,?,?,?,?,?)", rows)
+    # SERV-03: reset bandit arm accumulators already folded into newly trained scores
+    reset_arms_on_retrain(con)
     con.commit()
     emb_all = np.concatenate(emb_chunks, axis=0) if emb_chunks else np.zeros((0, 1), dtype=np.float16)
     np.save(cfg.path("paths.models_dir") / "taste_emb.npy", emb_all)
@@ -108,7 +111,20 @@ def rank_bucket(con, bucket: str, n: int, explore: bool = True, seed: int | None
     rows = [r for r in candidate_rows(con, bucket)
             if r["status"] != "deleted" and not (bucket == "outside" and is_generic_tag_seed(r.get("query")))]
     if heard is not None:
-        rows = [r for r in rows if not heard.heard(r["artist"] or "", r["title"] or "")]
+        filtered_rows = []
+        for r in rows:
+            art = r["artist"] or ""
+            tit = r["title"] or ""
+            if is_spam_or_digest_title(tit):
+                continue
+            if heard.heard(art, tit, link=r.get("link"), source_seed=r.get("query")):
+                continue
+            if bucket == "outside" and hasattr(heard, "is_known_artist") and heard.is_known_artist(
+                art, link=r.get("link"), source_seed=r.get("query")
+            ):
+                continue
+            filtered_rows.append(r)
+        rows = filtered_rows
     if not rows:
         return []
     mu = np.array([r["mean"] for r in rows], dtype=np.float64)
@@ -120,16 +136,21 @@ def rank_bucket(con, bucket: str, n: int, explore: bool = True, seed: int | None
     if explore:
         theta = thompson(mu, sd, a, b, np.random.default_rng(seed))
     else:
-        theta = mu + a - b
+        theta, _ = posterior(mu, sd, a, b)
     order = np.argsort(-theta)
-    # artist diversity: at most 2 per artist in a crate
-    out, per_artist = [], {}
+    # artist diversity (EVL-03) + remaster dedup (FM-4): at most 2 per primary artist & 1 per base title
+    out, per_artist, seen_titles = [], {}, set()
     for j in order:
         r = rows[j]
-        key = (r["artist"] or "").casefold()
+        key = primary_artist_key(r["artist"]) or (r["artist"] or "").casefold()
+        nt = norm_title(r["title"])
+        if nt and (key, nt) in seen_titles:
+            continue
         if per_artist.get(key, 0) >= 2:
             continue
         per_artist[key] = per_artist.get(key, 0) + 1
+        if nt:
+            seen_titles.add((key, nt))
         r["theta"] = float(theta[j])
         if session_bonus:
             r["session_bonus"] = round(float(session_bonus.get(f"candidate:{r['id']}", 0.0)), 4)
@@ -168,8 +189,10 @@ def write_demo_recommendations(cfg: Config, out: str = "data/demo_recommendation
         from eigenrhythm.harvest.graph import is_generic_tag_seed
         unheard_pool = [r for r in candidate_rows(con, bucket)
                         if r["status"] != "deleted"
+                        and not is_spam_or_digest_title(r["title"])
                         and not (bucket == "outside" and is_generic_tag_seed(r.get("query")))
-                        and not heard.heard(r["artist"] or "", r["title"] or "")]
+                        and not heard.heard(r["artist"] or "", r["title"] or "", link=r.get("link"), source_seed=r.get("query"))
+                        and not (bucket == "outside" and heard.is_known_artist(r["artist"] or "", link=r.get("link"), source_seed=r.get("query")))]
         result[f"{name}_pool"] = len(unheard_pool)
     con.close()
     p = cfg.resolve(out)

@@ -68,7 +68,7 @@ log = logging.getLogger(__name__)
 def build_multiteacher_audio_views(bench_dir: Path, pack: FastEvalPack, *, seed: int = 7) -> tuple[dict[str, np.ndarray], dict[str, dict]]:
     """Build strictly unsupervised, health-verified whitened views for all available audio teachers."""
     v2_dir = bench_dir / "embeddings_v2"
-    mix_db = pack.dynamics[:, 0]
+    mix_db = pack.dynamics[:, 8]
     views: dict[str, np.ndarray] = {}
     health: dict[str, dict] = {}
 
@@ -354,7 +354,7 @@ def run_phase6e_benchmark(bench_dir: Path, *, seed: int = 7, run_strict_5fold_au
     users = data["users"]
     U, N = pack.U, pack.N
     neutral_emb = data["neutral_emb"]
-    mix_db = pack.dynamics[:, 0]
+    mix_db = pack.dynamics[:, 8]
 
     t_splits = [make_temporal_split(u.listens, train_frac=0.80) for u in users]
     c_splits = [make_cold_artist_split(u.listens, pack.track_artist_id, holdout_frac=0.20, seed=42 + i) for i, u in enumerate(users)]

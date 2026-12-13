@@ -660,6 +660,9 @@ def build_external_ease_cf_pairs_and_svd(
     ease_l2: float = 25.0,
     top_k_per_track: int = 35,
     svd_dim: int = 384,
+    preserve_negative_edges: bool = False,
+    neg_top_k_per_track: int = 10,
+    neg_threshold: float = 1e-4,
     seed: int = 7,
 ) -> dict:
     """Build de-confounded cross-artist `EASE^R`-precision pairs + spectral SVD targets from external LB users.
@@ -712,17 +715,19 @@ def build_external_ease_cf_pairs_and_svd(
     P_t = torch.cholesky_inverse(L_chol)
     B_t = -P_t / P_t.diagonal().clamp(min=1e-6).unsqueeze(0)
     B_t[diag_idx, diag_idx] = 0.0
-    B_sym = (0.5 * (B_t + B_t.T)).clamp(min=0.0).numpy()
+    B_signed = (0.5 * (B_t + B_t.T)).numpy().astype(np.float32)
     del G, G_t, L_chol, P_t, B_t
 
     # Strictly zero out same-artist blocks AND any disallowed track!
-    B_sym[track_artist_id[:, None] == track_artist_id[None, :]] = 0.0
+    B_signed[track_artist_id[:, None] == track_artist_id[None, :]] = 0.0
     if not allow_track.all():
-        B_sym[~allow_track, :] = 0.0
-        B_sym[:, ~allow_track] = 0.0
+        B_signed[~allow_track, :] = 0.0
+        B_signed[:, ~allow_track] = 0.0
 
-    pair_rows: list[tuple[int, int]] = []
-    pair_w: list[float] = []
+    B_sym = np.maximum(B_signed, 0.0)
+
+    # Symmetric union canonicalization (RET-01): never drop directed neighbors by index order!
+    edge_w: dict[tuple[int, int], float] = {}
     for i in range(N):
         if not allow_track[i]:
             continue
@@ -733,12 +738,55 @@ def build_external_ease_cf_pairs_and_svd(
         k = min(int(top_k_per_track), len(nz))
         top_k = nz[np.argpartition(-row[nz], k - 1)[:k]] if len(nz) > k else nz
         for j in top_k:
-            if i < int(j):
-                pair_rows.append((i, int(j)))
-                pair_w.append(float(row[j]))
+            jj = int(j)
+            if i == jj:
+                continue
+            a, b = (i, jj) if i < jj else (jj, i)
+            w_ij = float(row[jj])
+            if w_ij > edge_w.get((a, b), 0.0):
+                edge_w[(a, b)] = w_ij
 
-    pairs = np.array(pair_rows, dtype=np.int64) if pair_rows else np.zeros((0, 2), dtype=np.int64)
-    weights = np.array(pair_w, dtype=np.float32) if pair_w else np.zeros(0, dtype=np.float32)
+    if edge_w:
+        sorted_edges = sorted(edge_w.items())
+        pairs = np.array([e[0] for e in sorted_edges], dtype=np.int64)
+        weights = np.array([e[1] for e in sorted_edges], dtype=np.float32)
+    else:
+        pairs = np.zeros((0, 2), dtype=np.int64)
+        weights = np.zeros(0, dtype=np.float32)
+
+    neg_pairs = np.zeros((0, 2), dtype=np.int64)
+    neg_weights = np.zeros(0, dtype=np.float32)
+    if preserve_negative_edges:
+        neg_edge_w: dict[tuple[int, int], float] = {}
+        B_neg = np.maximum(-B_signed, 0.0)
+        for i in range(N):
+            if not allow_track[i]:
+                continue
+            row_n = B_neg[i]
+            nz_n = np.where(row_n > float(neg_threshold))[0]
+            if len(nz_n) == 0:
+                continue
+            kn = min(int(neg_top_k_per_track), len(nz_n))
+            top_n = nz_n[np.argpartition(-row_n[nz_n], kn - 1)[:kn]] if len(nz_n) > kn else nz_n
+            for j in top_n:
+                jj = int(j)
+                if i == jj:
+                    continue
+                a, b = (i, jj) if i < jj else (jj, i)
+                w_ij = float(row_n[jj])
+                if w_ij > neg_edge_w.get((a, b), 0.0):
+                    neg_edge_w[(a, b)] = w_ij
+        if neg_edge_w:
+            sorted_neg = sorted(neg_edge_w.items())
+            neg_pairs = np.array([e[0] for e in sorted_neg], dtype=np.int64)
+            neg_weights = np.array([e[1] for e in sorted_neg], dtype=np.float32)
+            flat_n = neg_pairs.ravel()
+            if excl_t:
+                assert set(int(x) for x in flat_n).isdisjoint(excl_t), "LEAKAGE: excluded track in EASE^R neg pairs!"
+            if excl_a:
+                assert set(int(track_artist_id[x]) for x in flat_n).isdisjoint(excl_a), "LEAKAGE: excluded artist in EASE^R neg pairs!"
+            assert np.all(track_artist_id[neg_pairs[:, 0]] != track_artist_id[neg_pairs[:, 1]]), "same-artist neg pair!"
+    del B_signed
 
     # Hard zero-leakage assertions!
     if len(pairs) > 0:
@@ -764,7 +812,7 @@ def build_external_ease_cf_pairs_and_svd(
         if excl_t:
             assert np.all(svd_target[list(excl_t)] == 0.0), "LEAKAGE: excluded track has non-zero SVD target!"
 
-    return {
+    out_ease = {
         "pairs": pairs,
         "weights": weights,
         "svd_target": svd_target,
@@ -773,6 +821,11 @@ def build_external_ease_cf_pairs_and_svd(
         "n_svd_covered_tracks": int(svd_mask.sum()),
         "meta": meta,
     }
+    if preserve_negative_edges:
+        out_ease["neg_pairs"] = neg_pairs
+        out_ease["neg_weights"] = neg_weights
+        out_ease["n_neg_pairs"] = int(len(neg_pairs))
+    return out_ease
 
 
 def compute_external_rdlae_fease_matrix(
@@ -914,6 +967,9 @@ def build_external_rdlae_fease_cf_pairs_and_svd(
     woodbury_rank: int = 0,
     top_k_per_track: int = 35,
     svd_dim: int = 384,
+    preserve_negative_edges: bool = False,
+    neg_top_k_per_track: int = 10,
+    neg_threshold: float = 1e-4,
     seed: int = 7,
 ) -> dict:
     """Build strictly leak-free cross-artist pairs + spectral SVD targets via Propensity-RDLAE / FEASE."""
@@ -934,15 +990,17 @@ def build_external_rdlae_fease_cf_pairs_and_svd(
         seed=seed,
     )
     N = len(track_artist_id)
-    B_sym = np.maximum(0.5 * (B_mat + B_mat.T), 0.0)
+    B_signed = (0.5 * (B_mat + B_mat.T)).astype(np.float32)
     del B_mat
-    B_sym[track_artist_id[:, None] == track_artist_id[None, :]] = 0.0
+    B_signed[track_artist_id[:, None] == track_artist_id[None, :]] = 0.0
     if not allow_track.all():
-        B_sym[~allow_track, :] = 0.0
-        B_sym[:, ~allow_track] = 0.0
+        B_signed[~allow_track, :] = 0.0
+        B_signed[:, ~allow_track] = 0.0
 
-    pair_rows: list[tuple[int, int]] = []
-    pair_w: list[float] = []
+    B_sym = np.maximum(B_signed, 0.0)
+
+    # Symmetric union canonicalization (RET-01): never drop directed neighbors by index order!
+    edge_w: dict[tuple[int, int], float] = {}
     for i in range(N):
         if not allow_track[i]:
             continue
@@ -953,12 +1011,55 @@ def build_external_rdlae_fease_cf_pairs_and_svd(
         k = min(int(top_k_per_track), len(nz))
         top_k = nz[np.argpartition(-row[nz], k - 1)[:k]] if len(nz) > k else nz
         for j in top_k:
-            if i < int(j):
-                pair_rows.append((i, int(j)))
-                pair_w.append(float(row[j]))
+            jj = int(j)
+            if i == jj:
+                continue
+            a, b = (i, jj) if i < jj else (jj, i)
+            w_ij = float(row[jj])
+            if w_ij > edge_w.get((a, b), 0.0):
+                edge_w[(a, b)] = w_ij
 
-    pairs = np.array(pair_rows, dtype=np.int64) if pair_rows else np.zeros((0, 2), dtype=np.int64)
-    weights = np.array(pair_w, dtype=np.float32) if pair_w else np.zeros(0, dtype=np.float32)
+    if edge_w:
+        sorted_edges = sorted(edge_w.items())
+        pairs = np.array([e[0] for e in sorted_edges], dtype=np.int64)
+        weights = np.array([e[1] for e in sorted_edges], dtype=np.float32)
+    else:
+        pairs = np.zeros((0, 2), dtype=np.int64)
+        weights = np.zeros(0, dtype=np.float32)
+
+    neg_pairs = np.zeros((0, 2), dtype=np.int64)
+    neg_weights = np.zeros(0, dtype=np.float32)
+    if preserve_negative_edges:
+        neg_edge_w: dict[tuple[int, int], float] = {}
+        B_neg = np.maximum(-B_signed, 0.0)
+        for i in range(N):
+            if not allow_track[i]:
+                continue
+            row_n = B_neg[i]
+            nz_n = np.where(row_n > float(neg_threshold))[0]
+            if len(nz_n) == 0:
+                continue
+            kn = min(int(neg_top_k_per_track), len(nz_n))
+            top_n = nz_n[np.argpartition(-row_n[nz_n], kn - 1)[:kn]] if len(nz_n) > kn else nz_n
+            for j in top_n:
+                jj = int(j)
+                if i == jj:
+                    continue
+                a, b = (i, jj) if i < jj else (jj, i)
+                w_ij = float(row_n[jj])
+                if w_ij > neg_edge_w.get((a, b), 0.0):
+                    neg_edge_w[(a, b)] = w_ij
+        if neg_edge_w:
+            sorted_neg = sorted(neg_edge_w.items())
+            neg_pairs = np.array([e[0] for e in sorted_neg], dtype=np.int64)
+            neg_weights = np.array([e[1] for e in sorted_neg], dtype=np.float32)
+            flat_n = neg_pairs.ravel()
+            if excl_t:
+                assert set(int(x) for x in flat_n).isdisjoint(excl_t), "LEAKAGE: excluded track in RDLAE neg pairs!"
+            if excl_a:
+                assert set(int(track_artist_id[x]) for x in flat_n).isdisjoint(excl_a), "LEAKAGE: excluded artist in RDLAE neg pairs!"
+            assert np.all(track_artist_id[neg_pairs[:, 0]] != track_artist_id[neg_pairs[:, 1]]), "same-artist neg pair!"
+    del B_signed
 
     if len(pairs) > 0:
         flat_p = pairs.ravel()
@@ -983,7 +1084,7 @@ def build_external_rdlae_fease_cf_pairs_and_svd(
         if excl_t:
             assert np.all(svd_target[list(excl_t)] == 0.0), "LEAKAGE: excluded track has non-zero SVD target!"
 
-    return {
+    out_rdlae = {
         "pairs": pairs,
         "weights": weights,
         "svd_target": svd_target,
@@ -992,6 +1093,11 @@ def build_external_rdlae_fease_cf_pairs_and_svd(
         "n_svd_covered_tracks": int(svd_mask.sum()),
         "meta": meta,
     }
+    if preserve_negative_edges:
+        out_rdlae["neg_pairs"] = neg_pairs
+        out_rdlae["neg_weights"] = neg_weights
+        out_rdlae["n_neg_pairs"] = int(len(neg_pairs))
+    return out_rdlae
 
 
 @lru_cache(maxsize=4)
@@ -1142,6 +1248,7 @@ def sample_external_unseen_artist_users(
         te_cnt = cnts[is_hold]
         seen_a = set(int(a) for a in track_artist_id[tr_idx])
         out.append({
+            "user_idx": int(u),
             "train_items": (tr_idx, tr_w),
             "seen_artists": seen_a,
             "test_tracks": set(int(x) for x in te_idx),

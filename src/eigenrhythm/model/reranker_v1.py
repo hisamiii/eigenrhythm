@@ -107,6 +107,7 @@ def build_top_k_rerank_features(
     rec_boost: float = 0.0,
     precs: dict[str, np.ndarray] | None = None,
     eb_mix: float = 0.0,
+    v3_cfg: UnifiedV3Config | None = None,
     include_artist_features: bool = True,
 ) -> tuple[np.ndarray, list[str]]:
     """Extract fast per-candidate scalar features `(U, K, F)` over Top-K candidates per user."""
@@ -138,9 +139,9 @@ def build_top_k_rerank_features(
     else:
         loo_cf = loo_mu = loo_mert = coh_cf = coh_mu = None
 
-    W_cf = fast_ridge_weights_for_view(E_cf, user_items, track_artist_id, prec_mat=(precs or {}).get("cf_s"), eb_mix=eb_mix, user_recs=user_recs, rec_boost=rec_boost)
-    W_mu = fast_ridge_weights_for_view(E_mu, user_items, track_artist_id, prec_mat=(precs or {}).get("mu_s"), eb_mix=eb_mix, user_recs=user_recs, rec_boost=rec_boost)
-    W_mert = fast_ridge_weights_for_view(E_mert, user_items, track_artist_id, prec_mat=(precs or {}).get("mert_s"), eb_mix=eb_mix, user_recs=user_recs, rec_boost=rec_boost)
+    W_cf = fast_ridge_weights_for_view(E_cf, user_items, track_artist_id, prec_mat=(precs or {}).get("cf_s"), eb_mix=eb_mix, user_recs=user_recs, rec_boost=rec_boost, v3_cfg=v3_cfg)
+    W_mu = fast_ridge_weights_for_view(E_mu, user_items, track_artist_id, prec_mat=(precs or {}).get("mu_s"), eb_mix=eb_mix, user_recs=user_recs, rec_boost=rec_boost, v3_cfg=v3_cfg)
+    W_mert = fast_ridge_weights_for_view(E_mert, user_items, track_artist_id, prec_mat=(precs or {}).get("mert_s"), eb_mix=eb_mix, user_recs=user_recs, rec_boost=rec_boost, v3_cfg=v3_cfg)
 
     E_cf_t = torch.from_numpy(E_cf)
     N = E_cf_t.shape[0]
@@ -224,11 +225,28 @@ def build_top_k_rerank_features(
             raw_cf5, raw_cf15 = _topk_wmean_pair(sim_cf, k5, k15, w, w_norm)
             f_cf5 = _zn(raw_cf5)
             f_cf15 = _zn(raw_cf15)
-            f_cfc15 = _zn(raw_cf15 - np.float32(0.22) * r_cf[cands])
-            f_mu15 = _zn(_topk_wmean_one(sim_mu, k15, w, w_norm) - np.float32(0.22) * r_mu[cands])
-            f_me15 = _zn(_topk_wmean_one(Ec_mert @ Xp_mert.T, k15, w, w_norm) - np.float32(0.22) * r_mert[cands])
-            raw_om15 = _topk_wmean_one(E_omar[cands] @ E_omar[idxs].T, k15, w, w_norm) - np.float32(0.22) * r_omar[cands]
-            raw_st15 = _topk_wmean_one(E_stems[cands] @ E_stems[idxs].T, k15, w, w_norm) - np.float32(0.22) * r_stems[cands]
+            # Two-sided CSLS (RET-04): penalize both history hubness r[idxs] and candidate hubness r[cands]
+            a_csls = np.float32(0.22)
+            f_cfc15 = _zn(
+                _topk_wmean_one(np.float32(2.0) * sim_cf - a_csls * r_cf[idxs][None, :], k15, w, w_norm)
+                - a_csls * r_cf[cands]
+            )
+            f_mu15 = _zn(
+                _topk_wmean_one(np.float32(2.0) * sim_mu - a_csls * r_mu[idxs][None, :], k15, w, w_norm)
+                - a_csls * r_mu[cands]
+            )
+            f_me15 = _zn(
+                _topk_wmean_one(np.float32(2.0) * (Ec_mert @ Xp_mert.T) - a_csls * r_mert[idxs][None, :], k15, w, w_norm)
+                - a_csls * r_mert[cands]
+            )
+            raw_om15 = (
+                _topk_wmean_one(np.float32(2.0) * (E_omar[cands] @ E_omar[idxs].T) - a_csls * r_omar[idxs][None, :], k15, w, w_norm)
+                - a_csls * r_omar[cands]
+            )
+            raw_st15 = (
+                _topk_wmean_one(np.float32(2.0) * (E_stems[cands] @ E_stems[idxs].T) - a_csls * r_stems[idxs][None, :], k15, w, w_norm)
+                - a_csls * r_stems[cands]
+            )
             f_omst = _zn(np.float32(0.5) * raw_om15 + np.float32(0.5) * raw_st15)
 
             s_t = sim_cf * np.float32(1.0 / 0.15) + np.log(np.maximum(w_norm, 1e-12))[None, :]
@@ -307,17 +325,26 @@ def train_listnet_mlp_reranker(
     X_tr: np.ndarray,
     y_tr: np.ndarray,
     *,
+    valid_mask: np.ndarray | None = None,
+    X_val: np.ndarray | None = None,
+    y_val: np.ndarray | None = None,
+    val_valid_mask: np.ndarray | None = None,
     hidden_dim: int = 64,
     epochs: int = 18,
     batch_size: int = 128,
     lr: float = 2e-3,
+    patience: int = 5,
     seed: int = 7,
 ) -> ListNetRerankerMLP:
-    """Train `ListNetRerankerMLP` with play-count graded ListNet + weighted BCE loss."""
+    """Train `ListNetRerankerMLP` with masked graded ListNet + balanced BCE, cosine LR, and optional early stop."""
     torch.manual_seed(seed)
-    has_pos = y_tr.sum(axis=1) > 0.0
+    y_arr = np.asarray(y_tr, dtype=np.float32)
+    vm_arr = np.asarray(valid_mask, dtype=bool) if valid_mask is not None else None
+    y_eff = np.where(vm_arr, y_arr, 0.0) if vm_arr is not None else y_arr
+    has_pos = y_eff.sum(axis=1) > 0.0
     X = torch.from_numpy(np.asarray(X_tr[has_pos], dtype=np.float32))
-    Y = torch.from_numpy(np.asarray(y_tr[has_pos], dtype=np.float32))
+    Y = torch.from_numpy(np.asarray(y_eff[has_pos], dtype=np.float32))
+    VM = torch.from_numpy(vm_arr[has_pos]) if vm_arr is not None else None
     U_ok, _, F_dim = X.shape
     model = ListNetRerankerMLP(F_dim, hidden_dim=hidden_dim, dropout=0.25)
     if U_ok == 0:
@@ -325,25 +352,70 @@ def train_listnet_mlp_reranker(
         return model
 
     opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=0.03)
+    steps_per_ep = max(1, (U_ok + batch_size - 1) // batch_size)
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, epochs * steps_per_ep), eta_min=lr * 0.05)
     rng = np.random.default_rng(seed)
 
-    model.train()
+    def _list_loss(logits: torch.Tensor, yb: torch.Tensor, vmb: torch.Tensor | None) -> torch.Tensor:
+        if vmb is not None:
+            logits_m = logits.masked_fill(~vmb, -1e4)
+            yb_m = yb.masked_fill(~vmb, 0.0)
+        else:
+            logits_m = logits
+            yb_m = yb
+        hp = yb_m.sum(dim=1) > 0.0
+        if not hp.any():
+            return logits.sum() * 0.0
+        l_hp = logits_m[hp]
+        y_hp = yb_m[hp]
+        p_tgt = y_hp / y_hp.sum(dim=1, keepdim=True).clamp(min=1e-6)
+        loss_list = -(p_tgt * F.log_softmax(l_hp, dim=-1)).sum(dim=-1).mean()
+        # Balanced pos/neg BCE (prevents 50:1-100:1 negative dominance at K=200..500)
+        vm_hp = vmb[hp] if vmb is not None else torch.ones_like(y_hp, dtype=torch.bool)
+        bce_raw = F.binary_cross_entropy_with_logits(logits[hp], (y_hp > 0.0).float(), reduction="none")
+        pos_m = vm_hp & (y_hp > 0.0)
+        neg_m = vm_hp & (y_hp <= 0.0)
+        pos_bce = (bce_raw * y_hp)[pos_m].sum() / y_hp[pos_m].sum().clamp(min=1e-6) if pos_m.any() else logits.sum() * 0.0
+        neg_bce = bce_raw[neg_m].mean() if neg_m.any() else logits.sum() * 0.0
+        loss_bce = 0.5 * pos_bce + 0.5 * neg_bce
+        return 0.75 * loss_list + 0.25 * loss_bce
+
+    best_state = None
+    best_val = float("inf")
+    no_imp = 0
+    X_vt = torch.from_numpy(np.asarray(X_val, dtype=np.float32)) if X_val is not None else None
+    Y_vt = torch.from_numpy(np.asarray(y_val, dtype=np.float32)) if y_val is not None else None
+    VM_vt = torch.from_numpy(np.asarray(val_valid_mask, dtype=bool)) if val_valid_mask is not None else None
+
     for _ in range(epochs):
+        model.train()
         perm = rng.permutation(U_ok)
         for i0 in range(0, U_ok, batch_size):
             idx = perm[i0 : i0 + batch_size]
             xb = X[idx]
             yb = Y[idx]
+            vmb = VM[idx] if VM is not None else None
             logits = model(xb)
-            p_tgt = yb / yb.sum(dim=1, keepdim=True).clamp(min=1e-6)
-            loss_list = -(p_tgt * F.log_softmax(logits, dim=-1)).sum(dim=-1).mean()
-            pos_w = torch.where(yb > 0, yb, torch.ones_like(yb))
-            loss_bce = F.binary_cross_entropy_with_logits(logits, (yb > 0).float(), weight=pos_w)
-            loss = 0.75 * loss_list + 0.25 * loss_bce
+            loss = _list_loss(logits, yb, vmb)
             opt.zero_grad(set_to_none=True)
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             opt.step()
+            sched.step()
+        if X_vt is not None and Y_vt is not None and len(X_vt) > 0:
+            model.eval()
+            with torch.no_grad():
+                v_loss = float(_list_loss(model(X_vt), Y_vt, VM_vt).item())
+            if v_loss < best_val - 1e-5:
+                best_val = v_loss
+                best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+                no_imp = 0
+            else:
+                no_imp += 1
+                if no_imp >= patience:
+                    break
+    if best_state is not None:
+        model.load_state_dict(best_state)
     model.eval()
     return model
 

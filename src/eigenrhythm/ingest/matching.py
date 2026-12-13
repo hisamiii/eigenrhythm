@@ -302,17 +302,32 @@ def session_pairs(plays: list[tuple[int, int | None]], gap_s: int, window: int =
     return pairs
 
 
-def hard_negatives(con, play_count: dict[int, int], max_plays: int, sibling_min: int) -> set[int]:
-    """tracks with <= max_plays plays sharing an album folder (or album-artist) with a track played
-    >= sibling_min times. these are the most informative negatives: same mastering, same artist,
-    same era, the user had them and still skipped them."""
+def hard_negatives(
+    con,
+    play_count: dict[int, int],
+    max_plays: int,
+    sibling_min: int,
+    *,
+    max_group_size: int = 30,
+) -> set[int]:
+    """tracks with <= max_plays plays sharing an album folder & primary artist (or artist + non-empty album)
+    with a track played >= sibling_min times. caps album group size (`max_group_size`) so multi-artist
+    compilations and flat download folders never manufacture false hard negatives (PERS-02)."""
     groups: dict[tuple, list[int]] = defaultdict(list)
-    for r in con.execute("SELECT id, folder, norm_album, norm_artist FROM tracks"):
-        groups[("folder", r["folder"])].append(r["id"])
-        groups[("album", r["norm_artist"], r["norm_album"])].append(r["id"])
+    for r in con.execute("SELECT id, folder, norm_album, norm_artist, artist FROM tracks"):
+        parts = split_artists(r["artist"])
+        pa = parts[0] if parts else (r["norm_artist"] or "").strip()
+        if not pa or pa == "various artists":
+            continue
+        folder = (r["folder"] or "").strip()
+        if folder and folder != ".":
+            groups[("folder_artist", folder, pa)].append(r["id"])
+        alb = (r["norm_album"] or "").strip()
+        if alb:
+            groups[("album_artist", pa, alb)].append(r["id"])
     out: set[int] = set()
     for ids in groups.values():
-        if len(ids) < 2:
+        if not (2 <= len(ids) <= int(max_group_size)):
             continue
         if max(play_count.get(i, 0) for i in ids) >= sibling_min:
             out |= {i for i in ids if play_count.get(i, 0) <= max_plays}

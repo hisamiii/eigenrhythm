@@ -656,7 +656,7 @@ def run_phase6f_probes_benchmark(
     users = data["users"]
     U, N = pack.U, pack.N
     neutral_emb = data["neutral_emb"]
-    mix_db = pack.dynamics[:, 0]
+    mix_db = pack.dynamics[:, 8]
     arts = pack.track_artist_id
     ext_npz = bench_dir / "external_lb_100k.npz"
     if not ext_npz.exists():

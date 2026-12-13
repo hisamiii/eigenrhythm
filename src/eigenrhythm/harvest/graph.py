@@ -335,7 +335,8 @@ def _artist_embedding_clusters(
     if not tid_to_row:
         return {}
 
-    art_vecs: dict[str, list[np.ndarray]] = defaultdict(list)
+    art_om: dict[str, list[np.ndarray]] = defaultdict(list)
+    art_mu: dict[str, list[np.ndarray]] = defaultdict(list)
     want = set(artist_keys)
     for r in con.execute("SELECT id, artist FROM tracks WHERE artist IS NOT NULL AND artist != ''"):
         row_i = tid_to_row.get(int(r["id"]))
@@ -346,14 +347,25 @@ def _artist_embedding_clusters(
             continue
         om = omar[row_i].mean(axis=(0, 1)) if omar.ndim == 4 else omar[row_i].reshape(-1)
         mu = mulan[row_i].mean(axis=0) if mulan.ndim == 3 else mulan[row_i].reshape(-1)
-        om = om / (np.linalg.norm(om) + 1e-8)
-        mu = mu / (np.linalg.norm(mu) + 1e-8)
-        art_vecs[na].append(np.concatenate([om, mu], axis=0))
+        art_om[na].append(np.asarray(om, dtype=np.float32))
+        art_mu[na].append(np.asarray(mu, dtype=np.float32))
 
-    if len(art_vecs) < 6:
+    if len(art_mu) < 6:
         return {}
-    ordered_na = sorted(art_vecs.keys())
-    X = np.stack([np.mean(art_vecs[na], axis=0) for na in ordered_na], axis=0)
+    ordered_na = sorted(art_mu.keys())
+    X_mu = np.stack([np.mean(art_mu[na], axis=0) for na in ordered_na], axis=0)
+    X_om = np.stack([np.mean(art_om[na], axis=0) for na in ordered_na], axis=0)
+    # Center MuLan and drop loudness PC1 from OMAR-RQ before clustering (MISC-01)
+    X_mu = X_mu - X_mu.mean(axis=0, keepdims=True)
+    X_mu /= np.linalg.norm(X_mu, axis=1, keepdims=True) + 1e-8
+    X_om = X_om - X_om.mean(axis=0, keepdims=True)
+    if len(ordered_na) >= 8:
+        _, _, vt = np.linalg.svd(X_om.astype(np.float64), full_matrices=False)
+        pc1 = vt[0:1].astype(np.float32)
+        X_om = X_om - (X_om @ pc1.T) * pc1
+    X_om /= np.linalg.norm(X_om, axis=1, keepdims=True) + 1e-8
+    X = np.concatenate([X_mu, 0.35 * X_om], axis=1)
+    X /= np.linalg.norm(X, axis=1, keepdims=True) + 1e-8
     k = min(max(2, n_clusters), max(2, len(ordered_na) // 4))
     labels = _kmeans_cosine(X, k=k, seed=42)
     return {na: int(lbl) for na, lbl in zip(ordered_na, labels)}

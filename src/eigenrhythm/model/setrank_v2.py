@@ -615,6 +615,7 @@ class ISABSetRankBlock(nn.Module):
         n_inducing: int = 24,
         ffn_mult: int = 2,
         dropout: float = 0.15,
+        use_artist_bias: bool = True,
     ):
         super().__init__()
         self.inducing = nn.Parameter(torch.randn(1, int(n_inducing), d_model) * (1.0 / math.sqrt(d_model)))
@@ -623,6 +624,11 @@ class ISABSetRankBlock(nn.Module):
         self.norm_h = RMSNorm(d_model)
         self.norm_x2 = RMSNorm(d_model)
         self.mab_decode = MultiheadCrossAttention(d_model, n_heads, dropout=dropout)
+        self.use_artist_bias = bool(use_artist_bias)
+        if self.use_artist_bias:
+            self.norm_art = RMSNorm(d_model)
+            self.art_proj = nn.Linear(d_model, d_model)
+            self.art_gate = nn.Parameter(torch.zeros(1))
         self.norm_ffn = RMSNorm(d_model)
         ffn_dim = int(d_model * ffn_mult)
         self.ffn = nn.Sequential(
@@ -643,12 +649,22 @@ class ISABSetRankBlock(nn.Module):
         ind = self.inducing.expand(x.shape[0], -1, -1)
         h = ind + self.mab_encode(ind, self.norm_x1(x), key_pad_mask=key_pad_mask)
         x = x + self.mab_decode(self.norm_x2(x), self.norm_h(h))
+        if self.use_artist_bias and same_art_mask is not None:
+            # Explicit permutation-equivariant same-artist sibling pooled residual (RET-03)
+            other_same = same_art_mask.clone()
+            other_same.diagonal(dim1=1, dim2=2).zero_()
+            if key_pad_mask is not None and key_pad_mask.any():
+                other_same = other_same & (~key_pad_mask[:, None, :])
+            other_f = other_same.to(x.dtype)
+            cnt = other_f.sum(dim=-1, keepdim=True)
+            art_mean = torch.bmm(other_f, self.norm_art(x)) / cnt.clamp(min=1.0)
+            x = x + self.art_gate * self.art_proj(art_mean) * (cnt > 0.0).to(x.dtype)
         x = x + self.ffn(self.norm_ffn(x))
         return x
 
 
 class SetRankV2(nn.Module):
-    """Lean ~70K-106K-param 2-layer Cross-Candidate Self-Attention Reranker over Top-500 candidates."""
+    """Lean ~70K-115K-param 2-layer Cross-Candidate Self-Attention Reranker over Top-500 candidates."""
 
     def __init__(
         self,
@@ -668,7 +684,7 @@ class SetRankV2(nn.Module):
         self.d_model = int(d_model)
         self.n_inducing = int(n_inducing)
         self.stage1_col_idx = int(stage1_col_idx)
-        self.use_artist_bias = bool(use_artist_bias) and (self.n_inducing <= 0)
+        self.use_artist_bias = bool(use_artist_bias)
 
         self.in_proj = nn.Sequential(
             nn.Linear(in_dim, d_model),
@@ -682,6 +698,7 @@ class SetRankV2(nn.Module):
                     n_inducing=self.n_inducing,
                     ffn_mult=ffn_mult,
                     dropout=dropout,
+                    use_artist_bias=self.use_artist_bias,
                 )
                 for _ in range(int(n_layers))
             ])
@@ -757,23 +774,30 @@ def setrank_listwise_loss(
         logits_m = logits
         y_m = y
 
-    # 1. Graded ListNet (distribution matching over Top-K)
-    y_sum = y_m.sum(dim=1, keepdim=True).clamp(min=1e-6)
-    p_tgt = y_m / y_sum
-    loss_listnet = -(p_tgt * F.log_softmax(logits_m / float(temp), dim=-1)).sum(dim=-1).mean()
-
-    # 2. Weighted BCE calibration (preserves global PR-AUC & probability sharpness)
-    if bce_weight > 0.0:
-        pos_w = torch.where(y_m > 0.0, y_m, torch.ones_like(y_m))
-        if valid_mask is not None:
-            pos_w = pos_w * valid_mask.float()
-            loss_bce = (
-                F.binary_cross_entropy_with_logits(logits, (y_m > 0.0).float(), reduction="none") * pos_w
-            ).sum() / valid_mask.float().sum().clamp(min=1.0)
-        else:
-            loss_bce = F.binary_cross_entropy_with_logits(logits, (y_m > 0.0).float(), weight=pos_w)
+    # 1. Graded ListNet (distribution matching over Top-K; mask out zero-positive lists so they never dilute mean!)
+    has_pos = y_m.sum(dim=1) > 0.0
+    if has_pos.any():
+        y_pos_lists = y_m[has_pos]
+        l_pos_lists = logits_m[has_pos]
+        y_sum = y_pos_lists.sum(dim=1, keepdim=True).clamp(min=1e-6)
+        p_tgt = y_pos_lists / y_sum
+        loss_listnet = -(p_tgt * F.log_softmax(l_pos_lists / float(temp), dim=-1)).sum(dim=-1).mean()
     else:
-        loss_bce = torch.tensor(0.0, device=logits.device)
+        loss_listnet = logits.sum() * 0.0
+
+    # 2. Balanced pos/neg BCE calibration (avoids 497:3 negative dilution & excludes zero-positive lists)
+    if bce_weight > 0.0 and has_pos.any():
+        l_b = logits[has_pos]
+        y_b = y_m[has_pos]
+        vm_b = valid_mask[has_pos] if valid_mask is not None else torch.ones_like(y_b, dtype=torch.bool)
+        bce_raw = F.binary_cross_entropy_with_logits(l_b, (y_b > 0.0).float(), reduction="none")
+        pos_m = vm_b & (y_b > 0.0)
+        neg_m = vm_b & (y_b <= 0.0)
+        pos_bce = (bce_raw * y_b)[pos_m].sum() / y_b[pos_m].sum().clamp(min=1e-6) if pos_m.any() else logits.sum() * 0.0
+        neg_bce = bce_raw[neg_m].mean() if neg_m.any() else logits.sum() * 0.0
+        loss_bce = 0.5 * pos_bce + 0.5 * neg_bce
+    else:
+        loss_bce = logits.sum() * 0.0
 
     if lambdarank_weight <= 0.0:
         return float(listnet_weight) * loss_listnet + float(bce_weight) * loss_bce
@@ -870,8 +894,10 @@ def _eval_val_ndcg20(
             top20 = chosen
         else:
             top20 = order[:20].tolist()
-        dcg = sum((1.0 if yv[p] > 0.0 else 0.0) / math.log2(r + 2.0) for r, p in enumerate(top20))
-        idcg = sum(1.0 / math.log2(r + 2.0) for r in range(min(20, pos_cnt)))
+        # Graded NDCG@20 (RANK-04): matches binary NDCG on {0, 1} targets and properly rewards sticky gains on {0, 1, 3}
+        dcg = sum(float(yv[p]) / math.log2(r + 2.0) for r, p in enumerate(top20) if yv[p] > 0.0)
+        ideal_gains = np.sort(yv[yv > 0.0])[::-1][:20]
+        idcg = sum(float(g) / math.log2(r + 2.0) for r, g in enumerate(ideal_gains))
         nds.append(dcg / max(idcg, 1e-8))
     return float(np.mean(nds)) if nds else 0.0
 
@@ -898,7 +924,7 @@ def train_setrank_v2(
     Y_t = torch.from_numpy(np.asarray(y_tr[has_pos], dtype=np.float32))
     A_t = (
         torch.from_numpy(np.asarray(cand_arts_tr[has_pos], dtype=np.int64))
-        if (cand_arts_tr is not None and use_artist_bias)
+        if cand_arts_tr is not None
         else None
     )
     U_ok, K, F_dim = X_t.shape
@@ -912,7 +938,7 @@ def train_setrank_v2(
         n_inducing=c.n_inducing,
         dropout=c.dropout,
         stage1_col_idx=0,
-        use_artist_bias=use_artist_bias and (A_t is not None) and (c.n_inducing <= 0),
+        use_artist_bias=use_artist_bias and (A_t is not None),
     )
     if U_ok == 0:
         model.eval()
@@ -943,8 +969,9 @@ def train_setrank_v2(
             idx = perm[i0 : i0 + c.batch_size]
             xb = X_t[idx]
             yb = Y_t[idx]
-            ab = A_t[idx] if A_t is not None else None
-            vm = (ab >= 0) if ab is not None else None
+            ab_raw = A_t[idx] if A_t is not None else None
+            vm = (ab_raw >= 0) if ab_raw is not None else None
+            ab = ab_raw if model.use_artist_bias else None
             logits = model(xb, cand_artist_ids=ab, valid_mask=vm)
             loss = setrank_listwise_loss(
                 logits,
@@ -969,7 +996,7 @@ def train_setrank_v2(
             val_preds = predict_setrank_v2(
                 model,
                 X_val,
-                cand_arts=cand_arts_val if (use_artist_bias and cand_arts_val is not None) else None,
+                cand_arts=cand_arts_val,
                 batch_size=64,
             )
             v_unc = _eval_val_ndcg20(val_preds, y_val)
@@ -1023,11 +1050,13 @@ def predict_setrank_v2(
     for i0 in range(0, U, batch_size):
         i1 = min(U, i0 + batch_size)
         xb = torch.from_numpy(np.asarray(X[i0:i1], dtype=np.float32))
-        ab = (
+        ab_raw = (
             torch.from_numpy(np.asarray(cand_arts[i0:i1], dtype=np.int64))
-            if (cand_arts is not None and model.use_artist_bias)
+            if cand_arts is not None
             else None
         )
-        vm = (ab >= 0) if ab is not None else None
+        # Always enforce padding mask independently of use_artist_bias (RET-03)
+        vm = (ab_raw >= 0) if ab_raw is not None else None
+        ab = ab_raw if (ab_raw is not None and model.use_artist_bias) else None
         out[i0:i1] = model(xb, cand_artist_ids=ab, valid_mask=vm).numpy().astype(np.float32)
     return out

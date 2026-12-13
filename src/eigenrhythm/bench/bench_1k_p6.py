@@ -543,7 +543,15 @@ def evaluate_model_1k(
             cand = np.arange(N, dtype=np.int64)
 
         if max_per_artist is not None and max_per_artist > 0:
-            top100 = fast_rank_subset_artist_capped(sc, cand, arts, top_k=100, max_per_artist=max_per_artist)
+            top100 = fast_rank_subset_artist_capped(
+                sc,
+                cand,
+                arts,
+                top_k=100,
+                max_per_artist=max_per_artist,
+                tiebreak_zeros=tiebreak_zeros,
+                seed=seed + ui_int * 31,
+            )
         elif tiebreak_zeros:
             top100 = rank_subset_tiebreak(sc, cand, top_k=100, seed=seed + ui_int * 31)
         else:
@@ -610,7 +618,15 @@ def evaluate_model_1k(
         if lt_tgts:
             lt_cand = cand[long_tail_mask[cand]]
             if max_per_artist is not None and max_per_artist > 0:
-                top_lt = fast_rank_subset_artist_capped(sc, lt_cand, arts, top_k=20, max_per_artist=max_per_artist)
+                top_lt = fast_rank_subset_artist_capped(
+                    sc,
+                    lt_cand,
+                    arts,
+                    top_k=20,
+                    max_per_artist=max_per_artist,
+                    tiebreak_zeros=tiebreak_zeros,
+                    seed=seed + ui_int * 37,
+                )
             elif tiebreak_zeros:
                 top_lt = rank_subset_tiebreak(sc, lt_cand, top_k=20, seed=seed + ui_int * 37)
             else:
@@ -622,7 +638,15 @@ def evaluate_model_1k(
             r6_tgts = u["r6_test_tracks"]
             sc_r = r6_scores[ui_int]
             if max_per_artist is not None and max_per_artist > 0:
-                top_r = fast_rank_subset_artist_capped(sc_r, held_r6_indices, arts, top_k=50, max_per_artist=max_per_artist)
+                top_r = fast_rank_subset_artist_capped(
+                    sc_r,
+                    held_r6_indices,
+                    arts,
+                    top_k=50,
+                    max_per_artist=max_per_artist,
+                    tiebreak_zeros=True,
+                    seed=seed + ui_int * 43,
+                )
             else:
                 top_r = rank_subset_tiebreak(sc_r, held_r6_indices, top_k=50, seed=seed + ui_int * 43)
             rm_r = rank_metrics_from_top(top_r, r6_tgts, k_ndcg=20, k_rec=50)
@@ -781,8 +805,9 @@ def tune_external_easer_l2(
     track_artist_id: np.ndarray,
     *,
     grid: tuple[float, ...] = (150.0, 500.0, 1500.0, 3000.0),
+    exclude_user_indices: set[int] | None = None,
 ) -> tuple[float, dict[str, float]]:
-    """Tune EASE^R L2 strictly on internal validation users sampled from the 40k train pool."""
+    """Tune EASE^R L2 strictly on internal validation users excluded from G_base (EVL-02)."""
     with np.load(train_npz_path, allow_pickle=False) as d:
         t_ptr = np.asarray(d["t_ptr"], dtype=np.int64)
         t_idx = np.asarray(d["t_idx"], dtype=np.int32)
@@ -790,8 +815,24 @@ def tune_external_easer_l2(
         N = len(d["track_artist_id"])
 
     U_t = len(t_ptr) - 1
+    excl_u = set(int(x) for x in (exclude_user_indices or ()))
+    for u in val_users:
+        if "user_idx" in u:
+            excl_u.add(int(u["user_idx"]))
     row = np.repeat(np.arange(U_t, dtype=np.int32), np.diff(t_ptr))
-    X = sparse.csr_matrix((np.log1p(t_cnt.astype(np.float32)), (row, t_idx)), shape=(U_t, N), dtype=np.float32)
+    if excl_u:
+        keep_u = np.ones(U_t, dtype=bool)
+        for uid in excl_u:
+            if 0 <= uid < U_t:
+                keep_u[uid] = False
+        keep_e = keep_u[row]
+        X = sparse.csr_matrix(
+            (np.log1p(t_cnt[keep_e].astype(np.float32)), (row[keep_e], t_idx[keep_e])),
+            shape=(U_t, N),
+            dtype=np.float32,
+        )
+    else:
+        X = sparse.csr_matrix((np.log1p(t_cnt.astype(np.float32)), (row, t_idx)), shape=(U_t, N), dtype=np.float32)
     G_base = (X.T @ X).toarray().astype(np.float32)
 
     X_val = np.zeros((len(val_users), N), dtype=np.float32)
@@ -1997,7 +2038,7 @@ def run_bench_1k_p6(
     held_r6_set = {int(x) for x in held_r6_indices}
     arts = np.asarray(pack_ref.track_artist_id, dtype=np.int64)
     N = pack_ref.N
-    mix_db = pack_ref.dynamics[:, 0]
+    mix_db = pack_ref.dynamics[:, 8]
 
     log.info("=== STEP 1: Strict Zero-Leakage 1,000-User Split & Filtered 40,956-User Train Set ===")
     eval_users, eval_orig_ids, split_summary = sample_stratified_1k_users(

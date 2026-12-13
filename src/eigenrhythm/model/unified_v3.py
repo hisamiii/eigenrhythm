@@ -320,14 +320,19 @@ def train_attentive_stats_cf_projector(
         sim_raw = za @ zb.T
         sim = sim_raw * scale
 
-        # Mask out same-artist or identical-track off-diagonals as false negatives
-        same_art = (t_art[ia][:, None] == t_art[ib][None, :]) | (ia[:, None] == ib[None, :])
+        # Mask out same-artist, identical-track, and same-anchor/target off-diagonal collisions (RET-02)
+        same_art = (
+            (t_art[ia][:, None] == t_art[ib][None, :])
+            | (ia[:, None] == ib[None, :])
+            | (ia[:, None] == ia[None, :])
+            | (ib[:, None] == ib[None, :])
+        )
         same_art.fill_diagonal_(False)
 
-        # 1. SigLIP pairwise loss
+        # 1. SigLIP pairwise loss (normalized by B, not B^2, per Zhai et al.)
         labels = 2.0 * torch.eye(B, device=device) - 1.0
         sig_mat = F.softplus(-labels * (sim + model.logit_bias)).masked_fill(same_art, 0.0)
-        loss_sig = sig_mat.sum() / (~same_art).float().sum().clamp(min=1.0)
+        loss_sig = sig_mat.sum() / float(max(B, 1))
 
         # 2. Symmetric InfoNCE loss
         inf_logits = sim.masked_fill(same_art, -1e9)
@@ -856,10 +861,15 @@ def _score_one_view_unified(
     E_ev_np = E_tr_np if eval_emb is None else np.ascontiguousarray(eval_emb, dtype=np.float32)
     E_tr = torch.from_numpy(E_tr_np)
     E_ev = E_tr if eval_emb is None else torch.from_numpy(E_ev_np)
-    rh_src = spec.r_hub if eval_r_hub is None else eval_r_hub
+    rh_ev_src = spec.r_hub if eval_r_hub is None else eval_r_hub
+    rh_tr_t = (
+        torch.from_numpy(np.asarray(spec.r_hub, dtype=np.float32))
+        if (spec.r_hub is not None and spec.csls_alpha > 0.0)
+        else None
+    )
     csls_shift_np = (
-        (float(spec.csls_alpha) * np.asarray(rh_src, dtype=np.float32))
-        if (rh_src is not None and spec.csls_alpha > 0.0)
+        (float(spec.csls_alpha) * np.asarray(rh_ev_src, dtype=np.float32))
+        if (rh_ev_src is not None and spec.csls_alpha > 0.0)
         else None
     )
 
@@ -922,6 +932,29 @@ def _score_one_view_unified(
             use_s_full = (N <= 20_000) and (total_refs > N)
             S_full = (E_tr @ E_ev.T) if use_s_full else None
 
+            def _topk_weighted_mean(sim_mat: torch.Tensor, wb_t: torch.Tensor, L: int) -> np.ndarray:
+                kk_max = min(max_k, L)
+                if kk_max < L:
+                    vals, ix = torch.topk(sim_mat, kk_max, dim=0, sorted=need_sort)
+                else:
+                    if need_sort:
+                        vals, ix = torch.sort(sim_mat, dim=0, descending=True)
+                    else:
+                        vals = sim_mat
+                        ix = None
+                acc = torch.zeros(N, dtype=torch.float32)
+                if ix is not None:
+                    tw_all = wb_t[ix]
+                    for k in knn_ks:
+                        kk = min(k, L)
+                        vk = vals[:kk]
+                        tw = tw_all[:kk]
+                        acc.add_((vk * tw).sum(dim=0) / (tw.sum(dim=0) + 1e-8))
+                else:
+                    wn = wb_t / (wb_t.sum() + 1e-8)
+                    acc.add_(wn @ vals)
+                return (acc * inv_n_ks).numpy()
+
             def _score_knn_chunk(u_chunk: list[int]) -> None:
                 for ui in u_chunk:
                     idxs = user_items[ui][0]
@@ -933,30 +966,7 @@ def _score_one_view_unified(
                     else:
                         sim_t = E_tr[idxs] @ E_ev.T  # (L, N)
 
-                    kk_max = min(max_k, L)
-                    if kk_max < L:
-                        vals, ix = torch.topk(sim_t, kk_max, dim=0, sorted=need_sort)
-                    else:
-                        if need_sort:
-                            vals, ix = torch.sort(sim_t, dim=0, descending=True)
-                        else:
-                            vals = sim_t
-                            ix = None
-
-                    acc = torch.zeros(N, dtype=torch.float32)
-                    if ix is not None:
-                        tw_all = wb_t[ix]
-                        for k in knn_ks:
-                            kk = min(k, L)
-                            vk = vals[:kk]
-                            tw = tw_all[:kk]
-                            acc.add_((vk * tw).sum(dim=0) / (tw.sum(dim=0) + 1e-8))
-                    else:
-                        # Single k >= L: exact weighted average across all L rows
-                        wn = wb_t / (wb_t.sum() + 1e-8)
-                        acc.add_(wn @ vals)
-                    res_base = (acc * inv_n_ks).numpy()
-
+                    neg_pen = None
                     neg_info = neg_list[ui]
                     if neg_info is not None:
                         n_idx, n_wt = neg_info
@@ -965,14 +975,27 @@ def _score_one_view_unified(
                         vn, inx = torch.topk(sim_n, kn, dim=0, sorted=False)
                         twn = n_wt[inx]
                         neg_pen = (float(cfg.neg_local_penalty) * ((vn * twn).sum(dim=0) / (twn.sum(dim=0) + 1e-8))).numpy()
-                        res_base = res_base - neg_pen
 
                     if out_loc is not None:
-                        out_loc[ui] = res_base
+                        res_loc = _topk_weighted_mean(sim_t, wb_t, L)
+                        if neg_pen is not None:
+                            res_loc = res_loc - neg_pen
+                        out_loc[ui] = res_loc
+
                     if out_csls is not None:
-                        # Subtracting a per-catalog-track constant `csls_alpha * r_hub` does not
-                        # change top-k history neighbors; subtracting after weighted mean is exact!
-                        out_csls[ui] = (res_base - csls_shift_np) if csls_shift_np is not None else res_base
+                        # Exact two-sided CSLS (RET-04): 2*sim(i, j) - alpha*r_tr(i) - alpha*r_ev(j).
+                        # r_tr(i) varies across history rows so it directly affects top-k selection;
+                        # r_ev(j) is constant across rows so subtracting after weighted mean is exact.
+                        if rh_tr_t is not None:
+                            sim_c = 2.0 * sim_t - float(spec.csls_alpha) * rh_tr_t[idxs].unsqueeze(1)
+                            res_csls = _topk_weighted_mean(sim_c, wb_t, L)
+                        else:
+                            res_csls = _topk_weighted_mean(sim_t, wb_t, L)
+                        if csls_shift_np is not None:
+                            res_csls = res_csls - csls_shift_np
+                        if neg_pen is not None:
+                            res_csls = res_csls - neg_pen
+                        out_csls[ui] = res_csls
 
             n_cpu = os.cpu_count() or 4
             # Memory-latency-bound S_full[idxs] + topk scales cleanly across SMT threads (32 on Zen 5)
@@ -1005,12 +1028,35 @@ class EigenRhythmUnifiedV3:
         self.views = views
         self.cfg = cfg or UnifiedV3Config()
         self._loo_cache: dict[str, np.ndarray] = {}
+        self._loo_rhub_cache: dict[str, np.ndarray] = {}
 
     def _get_loo_emb(self, spec: UnifiedViewSpec, track_artist_id: np.ndarray) -> np.ndarray:
         if spec.name not in self._loo_cache:
             loo_e, _ = make_loo_artist_embeddings(spec.emb, track_artist_id)
             self._loo_cache[spec.name] = loo_e
         return self._loo_cache[spec.name]
+
+    @torch.no_grad()
+    def _get_loo_rhub(self, spec: UnifiedViewSpec, loo_e: np.ndarray, k: int = 20) -> np.ndarray | None:
+        if spec.r_hub is None:
+            return None
+        if spec.name not in self._loo_rhub_cache:
+            N = loo_e.shape[0]
+            if N <= 1:
+                self._loo_rhub_cache[spec.name] = np.zeros(N, dtype=np.float32)
+            else:
+                kk = min(k, N - 1)
+                Q = torch.from_numpy(np.ascontiguousarray(loo_e, dtype=np.float32))
+                K_mat = torch.from_numpy(np.ascontiguousarray(spec.emb, dtype=np.float32))
+                r = np.zeros(N, dtype=np.float32)
+                for i0 in range(0, N, 1024):
+                    i1 = min(N, i0 + 1024)
+                    sim = Q[i0:i1] @ K_mat.T
+                    rows = torch.arange(i1 - i0)
+                    sim[rows, rows + i0] = -1e9
+                    r[i0:i1] = torch.topk(sim, kk, dim=1, sorted=False).values.mean(dim=1).numpy()
+                self._loo_rhub_cache[spec.name] = r
+        return self._loo_rhub_cache[spec.name]
 
     def score_components(
         self,
@@ -1046,10 +1092,11 @@ class EigenRhythmUnifiedV3:
 
             if compute_artist_coherence and art_tot is not None:
                 loo_e = self._get_loo_emb(spec, track_artist_id)
+                loo_rhub = self._get_loo_rhub(spec, loo_e) if spec.w_csls > 0.0 else None
                 # Reuse exact solved Ridge weights W_cached when scoring LOO artist audio centroids!
                 asr, asl, asc = _score_one_view_unified(
                     spec, user_items, user_recs, track_artist_id, self.cfg,
-                    eval_emb=loo_e, eval_r_hub=spec.r_hub,
+                    eval_emb=loo_e, eval_r_hub=loo_rhub,
                     user_neg_items=user_neg_items,
                     precomputed_W=W_cached,
                 )
@@ -1108,7 +1155,9 @@ class EigenRhythmUnifiedV3:
                 scale_preserve=self.cfg.artist_coherence_scale_preserve,
             )
         else:
-            out = tr_sc
+            # Always z-score when beta == 0 so known_artist_boost / known_track_boost share the
+            # exact same unit-variance scale as the beta > 0 path (RET-08).
+            out = zscore_rows(tr_sc) if (ka_boost > 0.0 or kt_boost > 0.0) else tr_sc
 
         if ka_boost > 0.0:
             # Add AFTER z-scoring so every unseen-artist track (`user_artist_plays == 0`) has EXACTLY 0.0 delta!

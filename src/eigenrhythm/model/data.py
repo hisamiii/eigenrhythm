@@ -125,6 +125,15 @@ class EmbeddingStore:
         out_s = np.zeros((n, 3, 4, G, C), dtype=np.float16) if "omar_stems" in want else None
         out_a = np.zeros((n, 3, 4), dtype=bool) if "stem_active" in want else None
         out_d = np.zeros((n, 3, D), dtype=np.float16) if "dynamics" in want else None
+        dyn_fallback: np.ndarray | None = None
+        if out_d is not None and len(self.dynamics) > 0:
+            # SERV-04: impute missing v2 dynamics with catalog mean rather than 0.0 (+5.77 sigma OOD!)
+            cached_mean = getattr(self, "_v2_dyn_mean_cache", None)
+            if cached_mean is None:
+                n_samp = min(len(self.dynamics), 4096)
+                cached_mean = np.asarray(self.dynamics[:n_samp], dtype=np.float32).mean(axis=(0, 1)).astype(np.float16)
+                self._v2_dyn_mean_cache = cached_mean
+            dyn_fallback = cached_mean
         for i, k in enumerate(keys):
             j = self.v2_index.get(k)
             if j is not None:
@@ -136,8 +145,11 @@ class EmbeddingStore:
                     out_a[i] = self.stem_active[j]
                 if out_d is not None:
                     out_d[i] = self.dynamics[j]
-            elif k in self.index and out_t is not None:
-                out_t[i] = self.omar[self.index[k]][:, None, :, :]
+            else:
+                if k in self.index and out_t is not None:
+                    out_t[i] = self.omar[self.index[k]][:, None, :, :]
+                if out_d is not None and dyn_fallback is not None:
+                    out_d[i] = dyn_fallback[None, :]
         out = {}
         if out_t is not None:
             out["omar_temporal"] = out_t
@@ -220,6 +232,7 @@ class Universe:
     all_artists: list[set[str]] = field(default_factory=list)  # all credited artists (for leak-free holdout)
     quodlibet: dict[str, dict] = field(default_factory=dict)   # key -> {play_count, skip_count, last_played, last_started, rating}
     durations: dict[str, float] = field(default_factory=dict)  # key -> track duration in seconds (for D2Q)
+    feedback_events: dict[str, list[tuple[float, float]]] = field(default_factory=dict)  # key -> [(ts, delta)] (PERS-01)
 
 
 def build_universe(cfg: Config, store: EmbeddingStore) -> Universe:
@@ -275,22 +288,41 @@ def build_universe(cfg: Config, store: EmbeddingStore) -> Universe:
     allp += [(ts, lb_pm.get(pid)) for pid, ts in con.execute("SELECT id, ts FROM listenbrainz_listens")]
     allp.sort(key=lambda p: p[0])
     fb: dict[str, float] = defaultdict(float)
-    for t, i, action, value in con.execute("SELECT item_type, item_id, action, value FROM feedback"):
+    fb_events: dict[str, list[tuple[float, float]]] = defaultdict(list)
+    for ts, t, i, action, value in con.execute("SELECT ts, item_type, item_id, action, value FROM feedback"):
         delta = FEEDBACK_WEIGHTS.get(action, 0.0)
-        fb[f"{t}:{i}"] += delta if value is None else delta * float(value)
-    for tid, n_skips in con.execute("SELECT track_id, COUNT(*) FROM skip_events GROUP BY track_id"):
-        fb[f"track:{tid}"] += FEEDBACK_WEIGHTS["skipped"] * float(n_skips)
+        eff = delta if value is None else delta * float(value)
+        if eff != 0.0:
+            key = f"{t}:{i}"
+            fb[key] += eff
+            fb_events[key].append((float(ts or 0.0), float(eff)))
+    for ts, tid in con.execute("SELECT ts, track_id FROM skip_events"):
+        key = f"track:{tid}"
+        eff = float(FEEDBACK_WEIGHTS["skipped"])
+        fb[key] += eff
+        fb_events[key].append((float(ts or 0.0), eff))
     ql: dict[str, dict] = {}
-    for r in con.execute("SELECT track_id, play_count, skip_count, last_played, last_started, rating FROM quodlibet_tracks"):
+    ql_cols = {r[1] for r in con.execute("PRAGMA table_info(quodlibet_tracks)").fetchall()}
+    has_added = "added" in ql_cols
+    q_sel = (
+        "SELECT track_id, play_count, skip_count, last_played, last_started, added, rating FROM quodlibet_tracks"
+        if has_added
+        else "SELECT track_id, play_count, skip_count, last_played, last_started, rating FROM quodlibet_tracks"
+    )
+    for r in con.execute(q_sel):
         ql[f"track:{r['track_id']}"] = {
             "play_count": int(r["play_count"] or 0),
             "skip_count": int(r["skip_count"] or 0),
             "last_played": int(r["last_played"]) if r["last_played"] else 0,
             "last_started": int(r["last_started"]) if r["last_started"] else 0,
+            "added": int(r["added"]) if (has_added and r["added"]) else 0,
             "rating": float(r["rating"]) if r["rating"] is not None else None,
         }
     con.close()
-    return Universe(keys, np.array(source), artist, group, dict(plays), allp, dict(fb), all_artists, ql, durations)
+    return Universe(
+        keys, np.array(source), artist, group, dict(plays), allp, dict(fb),
+        all_artists, ql, durations, dict(fb_events),
+    )
 
 
 @dataclass
@@ -394,31 +426,51 @@ def make_labels(cfg: Config, uni: Universe, cutoff: int, exclude_artists: set[st
         for j in range(len(keys)):
             if np.isfinite(ql_rating[j]):
                 intensity[j] += (ql_rating[j] - 0.5) * 4.0
-        if uni.feedback:
-            for k, v in uni.feedback.items():
+        # PERS-01: filter feedback & skip_events strictly by ts < cutoff when timestamps are available
+        if uni.feedback_events:
+            fb_filtered: dict[str, float] = {}
+            for k, evs in uni.feedback_events.items():
+                v = sum(delta for ts_ev, delta in evs if ts_ev < cutoff)
+                if v != 0.0:
+                    fb_filtered[k] = v
+        else:
+            fb_filtered = uni.feedback or {}
+        if fb_filtered:
+            for k, v in fb_filtered.items():
                 if k in kidx and v != 0:
                     j = kidx[k]
                     base = actr[j] if np.isfinite(actr[j]) else -6.0
                     actr[j] = base + v  # explicit/implicit feedback shifts memory activation
                     intensity[j] += v
 
-    # hard negatives by album folder (local tracks only)
+    # hard negatives by (album folder, primary artist) with compilation-size cap (PERS-02)
     pc = {}
-    folder_of = {}
+    group_of: dict[int, tuple[str, str]] = {}
     for j, i in enumerate(keep):
         if uni.source[i] == 0:
             tid = int(uni.keys[i].split(":")[1])
             pc[tid] = int(total_plays[j])
-            folder_of[tid] = uni.group[i]
-    hn_ids = _hard_negs(pc, folder_of, int(cfg.get("listening.hard_negative_max_plays", 1)),
-                        int(cfg.get("listening.hard_negative_sibling_min_plays", 5)))
+            f_str = (uni.group[i] or "").strip()
+            art_str = (uni.artist[i] or "").strip()
+            if f_str and f_str != "." and art_str:
+                group_of[tid] = (f_str, art_str)
+    max_grp = int(cfg.get("listening.hard_negative_max_group_size", 30))
+    hn_ids = _hard_negs(
+        pc,
+        group_of,
+        int(cfg.get("listening.hard_negative_max_plays", 1)),
+        int(cfg.get("listening.hard_negative_sibling_min_plays", 5)),
+        max_group_size=max_grp,
+    )
     hard = np.array([k.startswith("track:") and int(k.split(":")[1]) in hn_ids for k in keys])
-    by_folder = defaultdict(list)
-    for tid, f in folder_of.items():
-        by_folder[f].append(tid)
+    by_folder: dict[tuple[str, str], list[int]] = defaultdict(list)
+    for tid, grp in group_of.items():
+        by_folder[grp].append(tid)
     hn_pairs = []
     sib_min = int(cfg.get("listening.hard_negative_sibling_min_plays", 5))
-    for f, tids in by_folder.items():
+    for grp, tids in by_folder.items():
+        if not (2 <= len(tids) <= max_grp):
+            continue
         hi = [t for t in tids if pc[t] >= sib_min]
         lo = [t for t in tids if t in hn_ids]
         hn_pairs += [(kidx[f"track:{a}"], kidx[f"track:{b}"]) for a in hi for b in lo]
@@ -457,13 +509,22 @@ def _actr_with_clock(clock_plays, played, cutoff, decay, cap_h) -> dict[str, flo
     return {k: actr_activation(np.array(v), ref, decay) for k, v in by.items()}
 
 
-def _hard_negs(pc: dict[int, int], folder_of: dict[int, str], max_plays: int, sib_min: int) -> set[int]:
+def _hard_negs(
+    pc: dict[int, int],
+    folder_of: dict[int, str | tuple[str, str]],
+    max_plays: int,
+    sib_min: int,
+    *,
+    max_group_size: int = 30,
+) -> set[int]:
     groups = defaultdict(list)
     for tid, f in folder_of.items():
+        if not f or f == ".":
+            continue
         groups[f].append(tid)
     out = set()
     for tids in groups.values():
-        if len(tids) > 1 and max(pc[t] for t in tids) >= sib_min:
+        if 2 <= len(tids) <= int(max_group_size) and max(pc[t] for t in tids) >= sib_min:
             out |= {t for t in tids if pc[t] <= max_plays}
     return out
 
