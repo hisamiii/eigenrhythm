@@ -343,3 +343,189 @@ Run four tight parallelizable bake-offs on top of the clean Wave-1 baseline; **k
 2. **Re-Extract Winning Teachers Cleanly:** Full 15s chunks, single-pass RMS norm, `tanh` soft-clip, `32-48 kHz` lossless/high-bitrate sources where available (breaking the 12 kHz Opus ceiling from `AUD-03`), on-the-fly `EP`/`ALF` token unmuting, using ONLY Wave-1/2 promoted teachers.
 3. **Train Final `encoder_v2` (`nano` + `base`) & Export Per-Channel `QInt8` ONNX:** Combine Wave-0 hygiene + Wave-1 `C-RADIOv4`/`DINOv3 Gram`/`Dispersive`/`CWD` + ONLY Wave-2 winning encoder blocks (`Looped`/`AttnRes`/`Mamba-3`/`jepa_surprise` if promoted!).
 4. **Final Multi-Ruler Verification & Personal Ear-Test:** Verify simultaneously on cleaned `bench_p6` (1k + macro-bucket + cap-feasible), strict 5-fold 0-play-artist, cleaned `bench_underground_1k` (422 overlapping artists masked), `session_next_258`, PU-clean personal `chrono/new`, `library.db` skip veto, and a clean zero-leakage personal morning ear-test!
+
+
+---
+
+# Part II Addendum: Adversarial Audit of `FRONTIER_RESEARCH_2026.md` Part III (65 Net-New 2026 Papers, 205 Total) & `#554` Round 3 Bugs
+
+**Date:** 2026-12-13  
+**Audited Additions:**
+1. `FRONTIER_RESEARCH_2026.md` Part III (`commit 02b0054`, Pillars 5 through 10, 65 net-new 2026 papers, bringing cumulative frontier total to 205 papers).
+2. `ML_SILENT_BUG_AUDIT.md` Round 3 (`6` new CRITICAL, `9` new HIGH, `2` new MEDIUM bugs, bringing cumulative totals to `25 CRITICAL / 27 HIGH / 12 MEDIUM`).
+
+---
+
+## 4. Round 3 `#554` Critical Impact on Wave 0 & Benchmark Validity
+
+Before auditing a single Part III paper, `#554` Round 3 uncovered **four new stop-ship findings** that directly alter Wave 0 and invalidate unpatched local micro-tests:
+
+1. **Personal Skip-Veto Benchmark Contamination (`PERS-01`, CRITICAL) & Compilation Poisoning (`PERS-02`, CRITICAL):**
+   - **`42.1%` (`172/409`)** of personal `veto/skip-vs-play` eval tracks ALREADY had pre-cutoff YTM training plays (`tr_counts[k] > 0`), and `feedback`/`skip_events` store zero timestamps.
+   - **`45.1%` (`1,643/3,643`)** of the entire personal library was falsely marked `hard_negative = 1` because multi-artist rhythm-game compilations (`SOUND VOLTEX` 273 tracks, `beatmania IIDX` 113 tracks) share one folder.
+   - **Audit Consequence:** Every skip-veto micro-test across Part I, Part II, and Part III (`Taste2LoRA`, `Music Flamingo`, `TAPE`, `MSAF`, `Opposing Skip`, `Spherical Steering`, `jepa_surprise`) MUST run strictly on the **leakage-fixed `PERS-01`/`PERS-02` split**, never the contaminated `0.5935` baseline.
+2. **Live `#530` Crashes & Silent Precision Loss (`P7-13`, `P7-14`, `P7-15`):**
+   - `phase7_eval.py:686-696` has a guaranteed `TypeError` (`out_dim`/`epochs`) + reversed tuple unpack `(model, emb)` (`P7-13`).
+   - `train_colab.py` Stage 2 never wires `idx_a`, `idx_b`, `neg_weight_matrix`, or `svd_target_a/b`, and unnormalized `pair_weights` (`mean=0.4118`) shrinks positive CF edges by **`2.43x`** (`P7-14`).
+   - `torch.amp.autocast("cuda", dtype=bfloat16)` overrides `.float()` at `@` matmuls inside loss functions (`14,000x` similarity error, up to `0.156` logit error; `P7-15`). By contrast, `NUM-01` verified PyTorch `bf16` `log_softmax` and BCE reductions are clean (`fp32` internal accumulation).
+3. **Production Serving & Matching Breakage (`TEXT-01`, `SERV-01`, `SERV-02`, `SERV-03`):**
+   - `_FEAT` regex `\bwith\b.*$` empties `"With ..."` titles (`4` real personal tracks reduced to `""`, `70` `bench_p6` and `103` `ug1k` titles truncated) and `split_artists` shatters `"Above & Beyond"`, `"Chase & Status"`, `"AC/DC"` (`TEXT-01`).
+   - `find.py` zero-shot stem search uses raw uncentered `omar_stems` (`median=0.9979`, `p95-p05=0.0165`), drowned **`42.4x`** by `norm_taste` (`SERV-01`).
+   - `encoder_v1/compat.py` overwrites `dynamics_16[..., 4:8]` (`stem_energy_ratio`) with `stem_active` probabilities (breaking `--no-vocals`) and drops `clap2_emb` (`SERV-02`).
+   - `bandit.py` permanently double-counts retrained feedback and conflicts with `db.py` schema default `1` vs `0` (`SERV-03`).
+4. **Silent Ranking/Tie-Breaking Inflation (`RANK-01..04`, `TEST-01`):**
+   - `max_per_artist` disables `tiebreak_zeros=True` (`RANK-01`); `eval.py` `pr_auc` inflates flat-zero scores `200x` and slices raw `froz_u[:, :256]` (`RANK-02`); `session.py` awards `rank=1 / Hit@20=1.0` on degenerate zero scores (`RANK-03`); `SetRankV2` dilutes zero-positive lists and validates binary NDCG on graded targets (`RANK-04`); `test_ml_guardrails.py:107` itself tests wrong `col 0` (`TEST-01`).
+
+---
+
+## 5. Part III Web Citation Integrity Audit (Caught Errors & Domain Stretches)
+
+Live web verification of Part III's 2026 arXiv claims confirmed most core papers as real (`PolyNSD` `2512.00242`, `DNSD` `2605.19021`, `HypRQ-VAE` `2609.03369`, `BusemannFormer` `2611.27167`, `Hyper3-CLIP` `2608.29313`, `How Hyperbolic Are VLMs?` `2611.13384`, `AsymRec` `2605.14512`, `HyVol` `2609.15320`, `MIPIC` `2604.24374`, `FALCON` `2505.11192`, `SigLIP Minimizers` `2509.18552`, `LSEPair` `2602.12727`, `SDE` `2602.09066`, `Bootleg` `2603.15553`, `FIM-PP` `2509.24762`, `HoloMambaRec` `2601.08360`, `TAPE` `2610.40759`, `WEALY` `2510.08176`, `AudioSphere` `2611.09275`, `XViewRank` `2610.20122`, `RidgeRank` `2609.34192`, `Mult-IPS` `2609.35041`, `Condorcet->Nash` `2503.10990`, `WaveScat` `2602.02980`, `Fourier is Frontier` `2608.19843`, `CIBM` `2602.14626`), while catching **six critical citation errors or domain stretches**:
+
+| Cited ID / Claim | Actual Verified Reality | Audit Action |
+|---|---|---|
+| **`arXiv:2604.01531`** (`RankUp`, Tencent) | Wrong ID (points to radiometer RFI diffusion!). Real paper *"RankUp: Towards High-rank Representations for Large Scale Advertising Recommender Systems"* exists separately. | Quarantine wrong ID; evaluate technique on merits (`TIER-2`). |
+| **`arXiv:2611.03362`** (Cosine Pop-Bias Proof) | Wrong ID (points to *"Optimal bounds for design curves on the torus"*!). Real paper *"Theoretical Grounds for Popularity Bias in Two-Tower Models Trained with Cosine-Based Loss"* exists separately. | Quarantine wrong ID; keep valid norm-control math (`TIER-1`). |
+| **`arXiv:2611.11142`** (`Harmonic Circuit`) | Wrong ID (points to mod p Hecke algebras!) **AND** real paper is mechanistic interpretability of **symbolic MIDI/ABC text LLMs (`ChatMusician`, `MuPT`)**, NOT waveform audio! | **`TIER-4: HARD-WALL KILL`** as waveform distillation target. |
+| **`arXiv:2610.26824`** (`SpecMRL`) | Unindexed / unverified arXiv ID (zero search hits even by title). | Do not cite; promote verified `MIPIC` (`2604.24374`) to `TIER-1` instead. |
+| **`arXiv:2609.03369`** (`HypRQ-VAE`) | Real paper by Longfeng Wu et al. (*Long-Tail-Aware Generative RecSys*), conflated with a separate Zhang et al. differential-length codebook subtitle. | Correct attribution; defer discrete SIDs (`TIER-3`), micro-test continuous Lorentz radius (`TIER-2`). |
+| **`arXiv:2602.02980`** (`WaveScat`) | Real paper, specifically for **speech deepfake detection** (not electronic music LFOs). | Strip hype; test 2nd-order scattering modulation physics strictly as `TIER-2`. |
+
+---
+
+## 6. Part III Calibrated Verdict Table (A27 - A41)
+
+| ID | Part III Proposal / Moonshot | Pillar | Failure-Source Class | Calibrated Verdict | 10-30 Min Falsification / Gate |
+|---|---|---|---|---|---|
+| **A27** | **`FALCON` FN Cancel (`2505.11192`) + `LSEPair` Multi-Pos (`2602.12727`) + `SigLIP` Init (`2509.18552`) + Cosine Norm Control + `Mult-IPS` (`2609.35041`)** | `P7.2`, `P10.2` | `(B) SOFT` | **`TIER-1: IMMEDIATE`** | 15m CPU/GPU: `>= +0.008` `Q1`/`IPS Cold`, `>= +0.005` 5-fold NDCG |
+| **A28** | **`XViewRank` Overlap-Conditioned Fusion (`2610.20122`) + `RidgeRank` (`2609.34192`)** | `P10.1` | `(B) SOFT` | **`TIER-1: IMMEDIATE`** | 10m CPU: `>= +0.004` macro Stage-1 NDCG, `>= +0.010` R@200 |
+| **A29** | **`MIPIC` Intra-Relational MRL Self-Distillation (`2604.24374`)** | `P7.1` | `(B) SOFT` | **`TIER-1: IMMEDIATE`** | 15m GPU/CPU: `d=64` retains `>= 96%` of `d=256` R@200 |
+| **A30** | **`PolyNSD` (`2512.00242`) + `DNSD` (`2605.19021`) Zero-CF Multi-View Audio Sheaf Diffusion** | `P6.1` | `(B) SOFT` | **`TIER-2: CHEAP FALSIFY`** | 15m CPU: `>= +0.012` Worst-100 AUC or `>= +0.015` `electronic`/`Q1` R@200 |
+| **A31** | **`WEALY` Whisper-Decoder Zero-ASR Lyric & Language Embeddings (`2510.08176`)** | `P9.2` | `(B) SOFT` | **`TIER-2: CHEAP FALSIFY`** | 20m Colab: `>= +0.010` `hiphop_rnb` NDCG or `>= +0.012` Worst-100 AUC |
+| **A32** | **`TAPE` (`2610.40759`) & `Fx-Encoder++` (`2507.02273`) Production/Mastering DNA (`fx_dna_32`)** | `P9.1` | `(B) SOFT` | **`TIER-2: CHEAP FALSIFY`** | 20m Colab: `\|r(mix_db)\| < 0.15`, `>= +0.025` clean `PERS-01` skip AUC |
+| **A33** | **`WaveScat` 2nd-Order Modulation Scattering (`2602.02980`) + `Fourier is Frontier` (`2608.19843`)** | `P10.4` | `(B) SOFT` | **`TIER-2: CHEAP FALSIFY`** | 15m CPU: `>= +0.005` `electronic` Pure-Audio NDCG, `< 2 ms` ONNX |
+| **A34** | **`HyVol` Shared-Space Hypergraph Gramian-Volume Consensus (`2609.15320`)** | `P6.2` | `(B) SOFT` | **`TIER-2: CHEAP FALSIFY`** | 15m CPU/GPU: `>= +0.004` macro NDCG or `>= +0.005` multi-head cos |
+| **A35** | **`CIBM` Concept Bottleneck (`2602.14626`) + `RankUp` + `SDE` (`2602.09066`) + `Bootleg` (`2603.15553`)** | `P7.3`, `P10.5` | `(B) SOFT` | **`TIER-2: CHEAP FALSIFY`** | 20m GPU: `CIBM` `-20%` artist leak; `RankUp`/`Bootleg` `>= +0.005` cos |
+| **A36** | **Condorcet-to-Nash Low-Rank Multi-Facet Crate Lottery (`2503.10990`)** | `P10.3` | `(B) SOFT` | **`TIER-2: CHEAP FALSIFY`** | 15m CPU: beats `MAP-DPP` by `>= +0.005` on `Q4` eclectic NDCG |
+| **A37** | **`Hyper3-CLIP` Tiny 64-d Lorentz Entailment Head (`2608.29313`) + `Dual-Horizon` Session Tokens (`2601.03479`)** | `P5.2`, `P8.2` | `(B) SOFT` | **`TIER-2: CHEAP FALSIFY`** | 15-20m CPU: Lorentz beats `S3` `\|rho\|` by `>= +0.08`; Dual-H `+0.015` session |
+| **A38** | **`HypRQ-VAE` (`2609.03369`) / `BusemannFormer` (`2611.27167`) / `AsymRec` (`2605.14512`) / `FIM-PP` (`2509.24762`) / `HoloMambaRec` (`2601.08360`)** | `P5.1/3`, `P8.1/2` | `(B) SOFT` | **`TIER-3: DEFER`** | Revisit at `1M+` catalog scale or dense multi-year timestamp corpora |
+| **A39** | **`AudioSphere` (`2611.09275`) / `GRAM` Stereo Spatial MAE & `ChordNet` (`2602.19778`)** | `P9.3` | `(B) SOFT` | **`TIER-3: DEFER`** | Blocked on migrating mono `.opus` chunks (`side=0`) to stereo in Wave 3 |
+| **A40** | **`Harmonic Circuit` (`2611.11142` wrong ID) as Waveform Audio Distillation Target** | `P9.3` | **`(A) HARD WALL`** | **`TIER-4: HARD-WALL KILL`** | Symbolic MIDI/ABC LLM circuit analysis; non-transferable to raw waveforms |
+| **A41** | **Unaligned Cross-Space `HyVol` Determinant (`det(V V^T)` on mismatched dims) & Unverified `SpecMRL` (`2610.26824`) Citation** | `P6.2`, `P7.1` | **`(A) HARD WALL`** | **`TIER-4: HARD-WALL KILL`** | Math impossibility without shared-space projection (`A34`) + unindexed ID |
+
+---
+
+## 7. Deep Part III Audits (Red-Team + Hard/Soft Split + Steelman + 10-30 Min Tests)
+
+### Newly Promoted `TIER-1: HIGH-CONVICTION IMMEDIATE`
+
+#### A27. `FALCON` False-Negative Cancellation + `LSEPair` Multi-Positive + `SigLIP` Minimizer Init + Cosine Norm Control + `Mult-IPS` (`P7.2`, `P10.2`)
+- **Red-Team Attack:** (a) **Wrong ID caught:** `arXiv:2611.03362` points to design curves on the torus (real two-tower cosine popularity-bias proof exists separately); (b) **Hard-negative collision risk:** Naive `FALCON` (`2505.11192`) masks off-diagonal pairs with high acoustic similarity, which could accidentally excuse **true explicit hard negatives (`B_ij < -tau`)** from `A02` (acoustically similar tracks listeners actively separate!); (c) **IPS variance:** Naive IPS reweighting explodes gradients on 2-user tail tracks.
+- **Failure-Source Separation:** **(B) SOFT / IMPLEMENTATION-DEPENDENT RISK.** Trivial to guard cleanly inside our Wave-0 `Stage2SigLIPTasteLoss` rewrite.
+- **Steelman & 15-Min Falsification Test:** (1) Combine `FALCON` adaptive FN down-weighting (strictly EXCLUDING explicit `B_ij < -tau` hard negatives!) with `LSEPair` (`2602.12727`) multi-positive batch aggregation and `2509.18552` exact `(temp, bias)` initialization; (2) add explicit **pre-normalization embedding norm-variance penalty** (`lambda_norm * Var(||z_pre||)`) so rare `Q1` tracks receive identical angular step sizes to mainstream tracks; (3) apply **`Mult-IPS` Progressive Bi-Weighting (`2609.35041`)** ramping listwise IPS weight linearly `0 -> target` in Stage-2 `GloP-MLP500`.
+  - **GO Threshold:** `>= +0.008` `Q1` obscure / `IPS Cold` NDCG@20 AND `>= +0.005` strict 5-fold 0-play-artist NDCG@20 at zero serving cost.
+- **Verdict:** **`TIER-1: HIGH-CONVICTION IMMEDIATE`**.
+
+#### A28. `XViewRank` Overlap-Conditioned Multi-View Score Fusion (`2610.20122`) + `RidgeRank` (`2609.34192`) (`P10.1`)
+- **Red-Team Attack:** With `V` views, an unrestricted `2^V` overlap lookup table overfits rare combinations on `600` internal val users, and `XViewRank` was validated on sparse/dense LLM text retrieval where view overlap is crisp (`BM25` vs dense), whereas music Stage-1 views are all dense cosine/ridge scores.
+- **Failure-Source Separation:** **(B) SOFT / IMPLEMENTATION-DEPENDENT RISK.** Thresholding each view at Top-200 membership yields a clean `2^4 = 16`-cell overlap signature regularized back toward linear blending.
+- **Steelman & 10-Min CPU Falsification Test:** Define Top-200 membership indicators across `V=4` orthogonal Stage-1 views (`EB-Ridge cf_oof`, `Pure Audio CLAP2+MuLan`, `DBSN stems+omar`, `Local Top-3` or `PolyNSD`), fit shrinkage-regularized overlap multipliers + `RidgeRank` closed-form linear score readout strictly on the 600 disjoint internal val users (`<0.2 ms/user` CPU).
+  - **GO Threshold:** `>= +0.004` macro-equalized Stage-1 NDCG@20 AND `>= +0.010` Recall@200 over Wave-1 linear Stage-1 blend with zero 5-fold regression.
+- **Verdict:** **`TIER-1: HIGH-CONVICTION IMMEDIATE`**.
+
+#### A29. `MIPIC` Intra-Relational MRL Self-Distillation (`2604.24374`) (`P7.1`)
+- **Red-Team Attack:** `SpecMRL` (`arXiv:2610.26824`) is unindexed/unverified and MUST NOT be promoted blindly. Adding naive MSE self-distillation from `d=256 -> d=64` fails because norms and cosine variance scale as `1/sqrt(d)` (confirmed by `FM-10`).
+- **Failure-Source Separation:** **(B) SOFT / IMPLEMENTATION-DEPENDENT RISK.** `MIPIC`'s top-`k` CKA / relational KL alignment is scale-invariant and verified real (`2604.24374`).
+- **Steelman & 15-Min Falsification Test:** Inside `Stage2SigLIPTasteLoss`, add `MIPIC` top-`k` relational KL/CKA self-distillation matching batch neighbor rankings of `cf_emb[:, :256].detach()` into `cf_emb[:, :128]` and `cf_emb[:, :64]` (paired with per-prefix `(scale_d, bias_d)` from Wave 0!).
+  - **GO Threshold:** `d=64` coarse `cf_emb` retains `>= 96%` of `d=256` `Recall@200` on `bench_p6` and `ug1k` (`0` extra serving FLOPs).
+- **Verdict:** **`TIER-1: HIGH-CONVICTION IMMEDIATE`**.
+
+---
+
+### Newly Promoted `TIER-2: HIGH-UPSIDE CHEAP FALSIFICATION`
+
+#### A30. `PolyNSD` (`2512.00242`) + `DNSD` (`2605.19021`) Zero-CF Multi-View Audio Cellular Sheaf Diffusion (`P6.1`)
+- **Red-Team Attack:** (a) **Hub leakage on sparse catalogs:** On `10k`-track `bench_p6`, `stems_w` has `max_hub = 341` and `omar_w` has `9.9%` antihubs (`FM-5`); running 3-hop diffusion on raw kNN graphs floods obscure subgraphs with mainstream pop hubs; (b) **Preview-vs-full graph disconnection:** In `library.db`, full tracks (`local_full`) and 30s previews separate at `0.768-0.909` AUC (`FM-5`), creating two weakly linked components unless preview-invariance is applied first; (c) **Over-parameterized restriction maps** can overfit 10k nodes.
+- **Failure-Source Separation:** **(B) SOFT / IMPLEMENTATION-DEPENDENT RISK.** Using **100% audio-only** edges is strictly legal for `Strict R6`, and pruning with mutual-kNN/`DBSN` directly stops hub leakage!
+- **Steelman & 15-Min CPU Falsification Test:** Build a 100% zero-CF 4-view **mutual-kNN + `DBSN`-normalized** sparse graph (`k=12` per view: `cf_oof`, `mulan`, `drums+bass`, `vocals+other`) on `bench_p6`. Use lightweight **diagonal restriction maps** (4 learned per-view scalars + signed skip attenuation on `vocals` edges!) and run `PolyNSD` degree `K=2..3` Chebyshev recurrence (`<3 ms` sparse CPU SpMV) fused with `EB-Ridge` via `XViewRank`.
+  - **GO Threshold:** `>= +0.012` Worst-100 ROC-AUC **OR** `>= +0.015` `electronic`/`Q1` Recall@200 **AND** `>= +0.006` strict 5-fold 0-play-artist NDCG@20.
+- **Verdict:** **`TIER-2: HIGH-UPSIDE CHEAP FALSIFICATION`** (Top Wave-2 CPU priority!).
+
+#### A31. `WEALY` Whisper-Decoder Zero-ASR Audio Lyric & Language Embeddings (`2510.08176`) (`P9.2`)
+- **Red-Team Attack:** (a) `WEALY` was built for *audio-to-lyrics matching*, not taste similarity; (b) Whisper hallucinates gibberish on instrumental tracks (`37.3%` of `electronic`) and distorted/screamed metal vocals; (c) `15s` chunks often hit an instrumental intro/chorus with zero lyrics; (d) running `Whisper-large-v3` on 100k tracks adds real Colab extraction cost.
+- **Failure-Source Separation:** **(B) SOFT / IMPLEMENTATION-DEPENDENT RISK.** `hiphop_rnb` is empirically **`1.49x` over-represented in Worst-100 failures**, where lyric cadence, slang, and language (`Japanese` vs `English` vs `Spanish`) are genuinely invisible to pure-timbre encoders!
+- **Steelman & 20-Min Colab A100 Falsification Test:** Run frozen `Whisper-small` / `medium` strictly on `bench_p6` chunks gated by `stem_active[:, vocal] > 0.3` (zero instrumental runs!), mean-pool penultimate decoder hidden states (`WEALY`), Ledoit-Wolf whiten, and measure **residual orthogonal lift** added onto `CLAP2-L + MuQ-MuLan + MERT-v2` on `hiphop_rnb`, `pop`, Worst-100, and multilingual tracks.
+  - **GO Threshold:** `>= +0.010` `hiphop_rnb` Cold/Pure-Audio NDCG@20 **OR** `>= +0.012` Worst-100 ROC-AUC.
+- **Verdict:** **`TIER-2: HIGH-UPSIDE CHEAP FALSIFICATION`** (Top Wave-2 Colab probe!).
+
+#### A32. `TAPE` (`2610.40759`) & `Fx-Encoder++` (`2507.02273`) Production/Mastering DNA (`fx_dna_32`) (`P9.1`)
+- **Red-Team Attack:** **`bench_p6` chunks are 32.5 kbps 24 kHz mono Opus (12 kHz hard Nyquist ceiling, `AUD-03`)!** Heavy lossy Opus coding + mono fold-down destroys subtle high-frequency air EQ, analog saturation harmonics, and stereo reverb imaging, risking `TAPE` encoding codec/loudness artifacts instead of musical production DNA.
+- **Failure-Source Separation:** **(B) SOFT / IMPLEMENTATION-DEPENDENT RISK.** Mid-band EQ tilt, dynamic compression pumping, and mono reverb decay still survive below 12 kHz, and local personal tracks are lossless FLACs!
+- **Steelman & 20-Min Colab Falsification Test:** Extract `TAPE` embeddings on `-20 dBFS` normalized `bench_p6` (`electronic`/`rock_indie`) AND leakage-fixed `PERS-01` `library.db` `n=556` in-album skip pairs (testing both lossless FLAC and 32k Opus!). First verify loudness cleanliness (`|r(fx_dna, mix_db)| < 0.15`), then test residual lift on top of `CLAP2-L + MERT-v2`.
+  - **GO Threshold:** `|r(mix_db)| < 0.15` **AND** (`>= +0.025` clean `PERS-01` within-artist skip AUC **OR** `>= +0.008` `electronic`/`rock_indie` Pure-Audio NDCG@20).
+- **Verdict:** **`TIER-2: HIGH-UPSIDE CHEAP FALSIFICATION`**.
+
+#### A33. `WaveScat` 2nd-Order Modulation Scattering (`2602.02980`) + `Fourier is Frontier` (`2608.19843`) (`P10.4`)
+- **Red-Team Attack:** `WaveScat` (`2602.02980`) was actually designed for **speech deepfake detection** (not music LFOs), and `encoder_v1`'s `FreqTimeConv2dStem` + 12-layer Conformer already learns multi-scale temporal modulations natively over `16 Hz` frames, so hand-crafted scattering coefficients may be redundant while adding CPU frontend latency.
+- **Failure-Source Separation:** **(B) SOFT / IMPLEMENTATION-DEPENDENT RISK.** Purely empirical signal-physics question on `electronic` (`0.0222` Pure Audio) and `ug1k` `jazz_ambient_exp`.
+- **Steelman & 15-Min CPU Falsification Test:** Compute parameter-free 2nd-order `1-32 Hz` amplitude-modulation scattering descriptors (`32-d` summary via pure real 1D Conv1d Morlet filters) directly on `bench_p6` `electronic` & `ug1k` `jazz_ambient_exp` audio chunks (zero encoder training!) and measure residual ridge lift over `CLAP2-L + OMAR-RQ + dynamics_16`, plus ONNX Conv1d latency.
+  - **GO Threshold:** `>= +0.005` `electronic` Pure-Audio NDCG@20 (or `>= +0.015` AUC) **AND** `< 2 ms` ONNX CPU overhead.
+- **Verdict:** **`TIER-2: HIGH-UPSIDE CHEAP FALSIFICATION`**.
+
+#### A34. `HyVol` Shared-Space Hypergraph Gramian-Volume Consensus (`2609.15320`) (`P6.2`)
+- **Red-Team Attack:** Computing `det(G)` across heterogeneous spaces (`cf_384`, `mulan_512`, `clap2_512`, `stems_256`) directly is mathematically invalid (`A41`), and near-collinear modalities make `det(G)` numerically brittle.
+- **Failure-Source Separation:** **(B) SOFT / IMPLEMENTATION-DEPENDENT RISK** once projected into a shared aligned space with Tikhonov jitter (`G + 1e-3 I`).
+- **Steelman & 15-Min CPU/GPU Falsification Test:** Project `[cf_oof, mulan, clap2, omar]` via Procrustes/CCA into a shared 128-d space and add `log det(G_cand_user + 1e-3 I)` as a 1-scalar multimodal consensus feature in Stage-2 `GloP-MLP500` (and test training-time `HyVol` loss over aligned `encoder_v1` heads).
+  - **GO Threshold:** `>= +0.004` macro-equalized Stage-2 NDCG@20 **OR** `>= +0.005` Stage-1 held-out multi-head cosine.
+- **Verdict:** **`TIER-2: HIGH-UPSIDE CHEAP FALSIFICATION`**.
+
+#### A35. `CIBM` Concept Bottleneck (`2602.14626`) + `RankUp` (ID Corrected) + `SDE` (`2602.09066`) + `Bootleg` (`2603.15553`) (`P7.3`, `P10.5`)
+- **Red-Team Attack:** `arXiv:2604.01531` is a wrong ID; `SDE` batch SVD adds GPU overhead and overlaps with Wave-1's `Dispersive Loss` + `P7-01` pre-whitening; `Bootleg` self-distillation adds value mainly on teacher-free unlabeled data; over-tight `CIBM` KL penalties can degrade head MSE.
+- **Failure-Source Separation:** **(B) SOFT / IMPLEMENTATION-DEPENDENT RISK.**
+- **Steelman & 20-Min GPU Falsification Test:** On 2,000-step `nano` ablation: (1) apply lightweight `CIBM` variational bottleneck strictly to `stem_active` & `dynamics_16` (checking artist-ID leakage probe vs MSE); (2) test `RankUp` randomized feature-split + `Bootleg` internal hidden self-distillation on teacher-free FMA/Jamendo batches on top of `Dispersive Loss`.
+  - **GO Threshold:** `CIBM` cuts artist-ID probe accuracy in `dynamics_16`/`stem_active` by `>= 20%` with `<= 0.5%` MSE loss; `RankUp`/`Bootleg` adds `>= +0.005` held-out cosine beyond `Dispersive Loss`.
+- **Verdict:** **`TIER-2: HIGH-UPSIDE CHEAP FALSIFICATION`**.
+
+#### A36. Condorcet-to-Nash Low-Rank Multi-Facet Crate Lottery (`2503.10990`) (`P10.3`)
+- **Red-Team Attack:** Estimating an unconstrained `200 x 200` pairwise dominance matrix `P(i > j | u)` per user from sparse `L=25-90` plays creates noisy fake cycles that hurt `NDCG@20` vs deterministic `MAP-DPP`.
+- **Failure-Source Separation:** **(B) SOFT / IMPLEMENTATION-DEPENDENT RISK.** Low-rank multi-facet tournament scoring eliminates estimation noise!
+- **Steelman & 15-Min CPU Falsification Test:** Form the `200 x 200` skew-symmetric win matrix directly from 5 calibrated Stage-2 facets `(cf_relevance, pure_audio_fit, minority_cluster_fit, novelty_atypicality, artist_freshness)` via smooth majority voting (`<0.5 ms` CPU), solve for the Nash / Maximal Lottery `p*` via 20-step multiplicative weights, and rank Top-20 by `p*` on `Q4` hyper-eclectic users vs `MAP-DPP`.
+  - **GO Threshold:** Beats `MAP-DPP` by `>= +0.005` on `Q4` eclectic Flagship NDCG@20 at equal-or-better `Genre KL@20` & `ua@20`.
+- **Verdict:** **`TIER-2: HIGH-UPSIDE CHEAP FALSIFICATION`**.
+
+#### A37. `Hyper3-CLIP` Tiny 64-d Lorentz Entailment Head (`2608.29313`) & `Dual-Horizon` Session Tokens (`2601.03479`) (`P5.2`, `P8.2`)
+- **Red-Team Attack:** (a) **`arXiv:2611.13384` (Nov 2026)** proved standard hyperbolic VLMs collapse near the origin where Euclidean dot products match them, and `S3` (`log(||z_white||)`, `TIER-1`) already provides a free Euclidean undergroundness radius; (b) `Dual-Horizon` session tokens only help on timestamped session streams, not static snapshots.
+- **Failure-Source Separation:** **(B) SOFT / IMPLEMENTATION-DEPENDENT RISK.**
+- **Steelman & 15-20 Min CPU Falsification Test:** (1) Train a tiny fp32 64-d Lorentz entailment head on frozen `bench_p6` embeddings enforcing `chunk < track < artist < macro_genre` (checking Gromov delta-hyperbolicity!) -> **GO** if Lorentz radius beats `S3` undergroundness `|rho|` by `>= +0.08` OR lifts hierarchical `--vibe` recall@20 by `>= +0.03`; (2) test `K=8` compressed long-term tokens + exact last 16 plays/skips on `session_next_258` (with `RANK-03` tie-break fixed!) & PU-clean `chrono/new` -> **GO** if `>= +0.015` `session_next_258` `Hit@20`/`MRR`.
+- **Verdict:** **`TIER-2: HIGH-UPSIDE CHEAP FALSIFICATION`**.
+
+---
+
+### Newly Deferred (`TIER-3`) & Hard-Wall Kills (`TIER-4`)
+
+- **A38 (`TIER-3: DEFER`):** `HypRQ-VAE` (`2609.03369`) discrete SIDs, `BusemannFormer` (`2611.27167`), `AsymRec` (`2605.14512`), `FIM-PP` (`2509.24762`), and `HoloMambaRec` (`2601.08360`) FFT circular binding. Discrete generative IDs still lose on item cold-start (`2603.29845`) and are premature below `1M+` tracks; `FIM-PP` requires dense multi-year timestamp corpora beyond `bench_p6`; FFT holographic binding adds cross-talk noise when simple 256-d linear projections already run `<1 ms` at `L <= 500`.
+- **A39 (`TIER-3: DEFER`):** `AudioSphere` (`2611.09275`) / `GRAM` (`2506.00934`) Spatial Stereo MAE & `ChordNet` (`2602.19778`). **100% of current `bench_p6`, `ug1k`, and `personal` `.opus` chunks are MONO (`side == 0`)**, giving zero stereo spatial signal until Wave 3 stereo re-chunking! `ChordNet` overlaps with `MERT-v2`/`OMAR-RQ` tonal layers (`2608.14819`).
+- **A40 (`TIER-4: PROVEN HARD-WALL KILL`):** **`Harmonic Circuit` (`2611.11142` wrong ID) as Waveform Distillation Target.** Web verification proved `2611.11142` is a pure-math Hecke algebra paper, and the real paper analyzes internal attention circuits of **symbolic MIDI/ABC text LLMs (`ChatMusician`, `MuPT`)**: non-transferable to raw polyphonic audio waveforms without symbolic transcription.
+- **A41 (`TIER-4: PROVEN HARD-WALL KILL`):** **Unaligned Cross-Space `HyVol` Determinant & Unverified `SpecMRL` (`2610.26824`).** Computing `det(V V^T)` across mismatched embedding spaces (`384-d`, `512-d`, `256-d`) is mathematically ill-posed without shared-space projection (`A34`); `arXiv:2610.26824` is unindexed and quarantined (verified `MIPIC` `2604.24374` promoted in `A29`).
+
+---
+
+## 8. Updated Unified Post-#530 Execution Ladder (All 205 Papers + 11 FMs + 64 Bugs)
+
+### Wave 0 Delta (Add Immediately to Local CPU Hygiene Gate)
+- **Live `#530` fixes:** Fix `phase7_eval.py:686` `TypeError`/tuple unpack (`P7-13`), wire `idx_a`/`idx_b`/`neg_weight_matrix`/`svd_target` + mean-normalize `pair_weights` (`P7-14`), wrap loss matmuls in `autocast(enabled=False)` (`P7-15`).
+- **Personal & serving fixes:** Filter `PERS-01` `veto/skip-vs-play` by `tr_counts[k]==0` + timestamped feedback/skips; restrict `PERS-02` `hard_negatives` to same primary artist + `2 <= len <= 30`; fix `TEXT-01` `\bwith\b` & `split_artists`; whiten + z-score `find.py` stems (`SERV-01`); stop overwriting `dynamics_16[..., 4:8]` & keep `clap2_emb` in `compat.py` (`SERV-02`); fix `bandit.py` conjugate update + retrain reset + `db.py` default `0` (`SERV-03`).
+- **Ranking & CI fixes:** Pass `tiebreak_zeros` through `fast_rank_subset_artist_capped` (`RANK-01`); fix `eval.py` tie-grouped `pr_auc` & `froz_u` (`RANK-02`); fix `session.py` average tie rank (`RANK-03`); mask zero-positive lists & graded val NDCG in `SetRankV2` (`RANK-04`); upgrade tautological ML tests (`TEST-01`).
+
+### Wave 1 Delta (High-Conviction Core ML & Teacher Squeezing)
+- **Add `A27` (`FALCON` FN cancellation excluding `B_ij < -tau` + `LSEPair` + `SigLIP` minimizer init + pre-norm variance penalty + `Mult-IPS` progressive bi-weighting)** directly into the Wave-1 `Stage2SigLIPTasteLoss` & `GloP-MLP500` upgrade.
+- **Add `A28` (`XViewRank` overlap-conditioned multi-view fusion + `RidgeRank`)** into Stage-1 (`<0.2 ms` CPU).
+- **Add `A29` (`MIPIC` top-`k` CKA self-distillation `d256 -> d64`)** into `encoder_v1.3` Stage-2 MRL loss.
+
+### Wave 2 Delta (Fast 10-30 Min Falsification Sprint Additions)
+- **Top CPU Additions:** **`A30` (`PolyNSD` mutual-kNN/`DBSN` zero-CF 4-view audio sheaf diffusion)** fused via `XViewRank`; **`A33` (`WaveScat` 1-32 Hz modulation scattering on `electronic`)**; **`A34` (shared-space `HyVol`)**; **`A36` (low-rank multi-facet Condorcet-Nash crate lottery on `Q4`)**; **`A37` (64-d Lorentz entailment head + Dual-Horizon session tokens)**.
+- **Top Colab Additions:** **`A31` (`WEALY` Whisper-decoder lyric probe on vocal `bench_p6` tracks targeting `hiphop_rnb` Worst-100)**; **`A32` (`TAPE` FX DNA probe on clean `PERS-01` skip pairs & `electronic`)**; **`A35` (`CIBM` concept bottleneck + `RankUp`/`Bootleg` on 2k-step `nano`)**.
+
+### Wave 3 Delta (Full-Scale Synthesis & Re-Distillation)
+- Upgrade `chunks.py` to native **stereo `32-48 kHz` lossless-decoded chunks** where source audio allows (breaking BOTH the `12 kHz` Opus ceiling `AUD-03` AND unblocking `AudioSphere` stereo spatial MAE `A39` + full-fidelity `TAPE` mastering DNA `A32` if Wave 2 validates them!).
+- Train final `encoder_v2` (`nano` + `base`) on the `200k+`-user `DEQL`/`ASPIRE`/`L^3AE` graph using ONLY Wave-1/2 promoted teachers, losses (`C-RADIOv4` + `DINOv3` Gram + `Dispersive` + `FALCON`/`LSEPair`/`MIPIC` + `CWD`), and architecture winners, exporting per-channel `QInt8` ONNX validated across every cleaned, leakage-free ruler.
