@@ -529,3 +529,104 @@ Live web verification of Part III's 2026 arXiv claims confirmed most core papers
 ### Wave 3 Delta (Full-Scale Synthesis & Re-Distillation)
 - Upgrade `chunks.py` to native **stereo `32-48 kHz` lossless-decoded chunks** where source audio allows (breaking BOTH the `12 kHz` Opus ceiling `AUD-03` AND unblocking `AudioSphere` stereo spatial MAE `A39` + full-fidelity `TAPE` mastering DNA `A32` if Wave 2 validates them!).
 - Train final `encoder_v2` (`nano` + `base`) on the `200k+`-user `DEQL`/`ASPIRE`/`L^3AE` graph using ONLY Wave-1/2 promoted teachers, losses (`C-RADIOv4` + `DINOv3` Gram + `Dispersive` + `FALCON`/`LSEPair`/`MIPIC` + `CWD`), and architecture winners, exporting per-channel `QInt8` ONNX validated across every cleaned, leakage-free ruler.
+
+
+---
+
+# Part III (Final) Addendum: Adversarial Audit of `FRONTIER_RESEARCH_2026.md` Part IV (58 Net-New Papers, 263 Total) & `#556` Audio Input / Spread Research
+
+**Date:** 2026-12-13  
+**Audited Additions:**
+1. `FRONTIER_RESEARCH_2026.md` Part IV (`commit 92a0ddf`, Pillars 11 through 16, 58 net-new live title-verified papers, bringing total frontier coverage to **263 papers**).
+2. `AUDIO_INPUT_AND_SPREAD_RESEARCH.md` (`#556`, `commit 6d4c79c`, local empirical audit of `340` real audio files, `25` paired FLAC->Opus transcodes, `10,247`-track chunk ablation, `26,330`-item preview-vs-full leakage probe, and `32 kHz` dual-res stereo STFT / `AggNet` architecture).
+
+---
+
+## 9. Citation Verification & Cross-Report Collision Catches (Part IV + `#556`)
+
+1. **Part IV & `#556` Citation Integrity Result (100% Clean on Checked IDs!):** Every spot-checked arXiv ID in Part IV (`2610.29621`, `2609.38455`, `2606.26473`, `2611.08130`, `2512.18099`, `2605.04613`, `2602.15012`, `2611.22392`, `2608.25521`, `2609.35034`, `2605.21066`, `2601.05590`, `2502.08606`, `2605.27346`, `2611.15463`, `2604.18360`) and `#556` (`2608.10659` `DINO-A`, `2601.12594` `SLAP`, `2604.20847` `TASTE`) verified verbatim against live titles!
+   - **Two Domain-Nuance Catches Found:** (a) `AdaM-Rec` (`2609.38455`) is an **LLM-based agentic modality router** (NOT a `<0.2 ms` CPU numerical gate); (b) `VocalParse` (`2605.04613`) is a **chain-of-thought Large Audio Language Model** emitting symbolic vocal scores (far heavier offline than `WEALY` `Whisper-small` decoder hidden states).
+2. **Three High-Impact `#556` vs `#554` Engineering Collisions Caught:**
+   - **Collision 1 (New Mono-vs-Stereo Shift Trap in `#556` P1-1):** Adding `16`-band `ILD`, `16`-band `ICC_cos`, and `16`-band `IPD_sin` onto `encoder_v1` introduces a fresh mono discontinuity (`ICC_cos = 1.0`, `ILD = 0`, `IPD = 0` on mono files vs `ICC = 0.48` on stereo!). Unless every branch has **independent per-branch norms** (`P7-03`/`V12-02`) AND explicitly masks `spatial` + `side_mel` when `||side|| < 1e-5` (plus `p=0.50` mono-fold aug), legacy mono `24 kHz` chunks will suffer the exact `0.388x` shift bug all over again!
+   - **Collision 2 (`#556` P1-1 Broken `0.999` INT8 Parity Gate & `1.38x` Stem Width):** `#556` P1-1 expands input channels from `240 -> ~332` (`1.38x` wider `FreqTimeConv2dStem`) and specifies `min_cosine >= 0.999` on INT8, which `#554` `V12-03` ALREADY proved fails on trained SwiGLU projections (`0.992` per-tensor -> `0.999` only on untrained Gaussian weights; use `per_channel=True, QInt8` with `min_cosine >= 0.995` on trained weights!).
+   - **Collision 3 (`#556` P2-2 Intro Skip Eval Uses Leaky `0.5935` Baseline):** `#556` P2-2 benchmarks the `0-12s` intro skip head against Phase 6g's `0.5935` AUC on `library.db` `n=556`, which `#554` `PERS-01` proved had `42.1%` (`172/409`) pre-cutoff training leakage. It MUST evaluate on the cleaned `PERS-01`/`PERS-02` split!
+3. **Validation & Refinement of Earlier `TIER-4` Kill `A25`:** `#556` empirically confirmed the **`0.9126` AUC preview-vs-full domain leak** that motivated killing native 4-min `3 Hz` encoders (`A25`), while introducing a genuinely valid steelman: **`2x15s` non-overlapping previews (`-33%` compute, `0.000` NDCG loss!) + factorized `z_core` (preview=full invariant via `DINO-A`) + coverage-gated `alpha(cov) * z_arc` (`0.0` neutral prior on 30s previews, active on `5x12s` full tracks)**.
+
+---
+
+## 10. Part IV & `#556` Calibrated Verdict Table (A42 - A54)
+
+| ID | Proposal / Moonshot | Source | Failure-Source Class | Calibrated Verdict | 10-30 Min Falsification / Gate |
+|---|---|---|---|---|---|
+| **A42** | **`48 kHz` Stereo `88k` Opus (`lvl=0.85`) Cache + `2x15s` Non-Overlapping Previews + Chronological Chunk Sort + `P0-2` Dynamicity Fix** | `#556` `P0-1/2` | `(B) SOFT` | **`TIER-1: IMMEDIATE`** | 5m CPU: domain leak `0.9126 -> <=0.55`; 500-trk stereo `CLAP2`/`Demucs` lift |
+| **A43** | **`32 kHz` Dual-Res Stereo STFT (`n_fft=512` + `4096`) + `ILD/ICC/IPD` + `avg_pool2d` HPSS + K-Weighted LUFS (w/ Per-Branch Mono-Safe Norms!)** | `#556` `P1-1` | `(B) SOFT` | **`TIER-1: IMMEDIATE`** | 15m CPU ONNX: `2x15s <=260 ms`, stereo/mono `mid_mel` cos `>=0.999`, `per_channel QInt8` |
+| **A44** | **Two-Stage Cascading Distillation (`Teachers -> base 115M -> nano 18M`, `2502.08606`, `2604.08880`)** | `P16.1` | `(B) SOFT` | **`TIER-1: IMMEDIATE`** | `nano` from `base + 20%` anchor beats direct giant-teacher `nano` at `<=0.3x` GPU |
+| **A45** | **Same-Track Stem-Drop Counterfactual Mixup + `TRACE` (`2611.15463`) Audit + `2606.26473` "Broken-Q" Gate Audit + `ED-DR` (`2609.35034`) SQLite Logging + `EchoTrace` Rollout** | `P11.2`, `P14.1/2`, `P16.2` | `(B) SOFT` | **`TIER-1: IMMEDIATE`** | Zero serving cost; `TRACE` vocal-drop `<0.1` / drums `>0.95`; `2` SQLite cols logged |
+| **A46** | **Offline Stage-1 Separator Upgrade: `HTDemucs` -> `SCNet-XL` / `SubRoformer` (`2611.08130`, `2607.23395`, `2609.04224`) on Stereo Chunks** | `P12.1a` | `(B) SOFT` | **`TIER-1: IMMEDIATE`** | 15m colab probe (200 stereo trks): lower vocal bleed + `>=+0.005` `electronic` AUC at `<=1.5x` time |
+| **A47** | **`5x12s` Salience Spread + Variable-Bag `AggNet` (`z_core + alpha(cov)*z_arc`) + `DINO-A` Local-to-Global (`2608.10659`)** | `#556` `P1-2` | `(B) SOFT` | **`TIER-2: CHEAP FALSIFY`** | 25m probe on 5.3k full trks: `z_core` leak `<=0.58`, `5x12s` beats `2x15s` by `>=+0.005` NDCG |
+| **A48** | **Dedicated `0-12s` Intro Skip-Trigger Head (on Cleaned `PERS-01` Split!)** | `#556` `P2-2` | `(B) SOFT` | **`TIER-2: CHEAP FALSIFY`** | 15m CPU on clean `PERS-01` full tracks: `>=+0.030` within-artist skip AUC |
+| **A49** | **Reliability-Aware Gaussian PoE (`2610.29621`, Audited by `2606.26473` Broken-Q!)** | `P11.1`, `P11.2` | `(B) SOFT` | **`TIER-2: CHEAP FALSIFY`** | 15m CPU: `>=+0.004` macro NDCG over `LHF+XViewRank` AND Broken-Q shuffle drop `>=-0.004` |
+| **A50** | **`DealRank` `16x32` Parallel Listwise Schedule (`2611.22392`) + `AnchorQE` IPS-Weighted PRF (`2608.25521`) + `Adaptive Re-Ranking` (`2606.25249`)** | `P15.1`, `P15.2` | `(B) SOFT` | **`TIER-2: CHEAP FALSIFY`** | 15m CPU: `AnchorQE` `>=+0.010` `light`/`Q1` R@200; `DealRank` `>=5x` speedup at `<=0.001` loss |
+| **A51** | **`CAPE` D-Optimal Onboarding (`2602.15012`) + Conservative Multi-Dueling Slate IDS (`2603.18972`, `2610.36708`, `2607.15577`) + `DIF`/`PUID`/`CausalULTR` + Beat-Aligned Stem-Swap (`MERIT`) + `AuroLA`/`OEA` `--vibe` Exclusions** | `P13.1/2`, `P14.2`, `P16.2` | `(B) SOFT` | **`TIER-2: CHEAP FALSIFY`** | 15-20m each: `CAPE` 10-tap `>=75%` light NDCG; Slate IDS `-15%` regret; `DIF` `+0.005` IPS |
+| **A52** | **`SAM Audio` + `SAJ` Open-Vocab Separation (`2512.18099`), `VocalParse` LALM (`2605.04613`), `Qwen3-ASR`/`omniASR` (`2511.09690`)** | `P12.1b`, `P12.2` | `(B) SOFT` | **`TIER-3: DEFER`** | Revisit only after `SCNet-XL` + `MERT-v2` (`electronic`) & `WEALY` (`A31`) finish |
+| **A53** | **`AdaM-Rec` (`2609.38455`) Literal LLM-Agentic Modality Routing in Stage-1/2 Serving** | `P11.2` | **`(A) HARD WALL`** | **`TIER-4: HARD-WALL KILL`** | LLM agent incompatible with `<10 ms` local CPU, zero-LLM serving constraint |
+| **A54** | **`Apollo` (`2409.08514`) `>16 kHz` Restoration on `32 kHz` Pipeline + Legacy 50%-Overlapping `3x15s` Preview Slicing (`0/7.5/15s`)** | `P12.2`, `#556` | **`(A) HARD WALL`** | **`TIER-4: HARD-WALL KILL`** | Nyquist discards `>16 kHz` synthesized air (`2.4 dB` gap below `16 kHz`); `3x15s` `+50%` cost for `-0.0001` NDCG |
+
+---
+
+## 11. Deep Audits of Key `#556` & Part IV Proposals
+
+### Newly Promoted `TIER-1: HIGH-CONVICTION IMMEDIATE`
+
+#### A42 & A43. `#556` Audio Pipeline Overhaul (`48 kHz` Stereo `88k` Opus + `2x15s` Previews + `32 kHz` Dual-Res Stereo STFT + `P0-2` Dynamicity Fix)
+- **Red-Team Attack:** (a) Switching from `24 kHz` mono `32k` Opus to `48 kHz` stereo `88k` Opus requires re-chunking `bench_p6` from raw `data/previews/` (`~61.8 GiB / 100k` tracks: trivial on NVMe, zero cloud cost); (b) `#556`'s proposed `332`-channel dual-res STFT (`n_fft=512` + `4096` + `ILD/ICC/IPD` + `HPSS` + K-LUFS) will recreate the `P7-03`/`V12-02` mono-vs-stereo shift bug unless `spatial` (`ILD/ICC/IPD`) and `side_mel` are independently normalized AND zero-masked when `||side|| < 1e-5`; (c) `#556`'s `min_cosine >= 0.999` INT8 assertion fails on trained SwiGLU weights (`V12-03` -> use `per_channel=True, QInt8` and `>= 0.995` on trained checkpoints).
+- **Failure-Source Separation:** **(B) SOFT / IMPLEMENTATION-DEPENDENT RISK.** The physical gains (`12-16 kHz` Mid LSD `71.89 -> 1.40 dB`, Side LSD `130.69 -> 2.35 dB`, `C1-C3` bass cosine `0.929 -> 0.747`, native `32 kHz` `CLAP2-L` parity, `-33%` preview compute via `2x15s`, and fixing `0.9126` AUC dynamicity leakage!) are empirically proven on real `eigenrhythm` audio files!
+- **Steelman & Verification Gate:** Fix `P0-2` dynamicity (`<5 min` CPU -> leakage AUC `<= 0.55`), sort `chunks.py` chronologically (`18.5%` inverted peaks fixed!), switch preview chunking to `2x15s` non-overlapping `48 kHz` stereo `lvl=0.85` Opus, and benchmark the per-branch-normalized `32 kHz` dual-res frontend on `flowz13` ONNX `per_channel QInt8` (`2x15s <= 260 ms`, stereo-vs-mono `mid_mel`/`cqt` cos `>= 0.999`).
+- **Verdict:** **`TIER-1: HIGH-CONVICTION IMMEDIATE`**.
+
+#### A44, A45 & A46. Cascading Distillation (`base -> nano`), Same-Track Stem-Drop + `TRACE` / `Broken-Q` / `ED-DR` Hygiene, & `SCNet-XL` / `SubRoformer` Offline Separator
+- **Red-Team Attack:** (a) Pure `base -> nano` distillation can inherit `base`'s blind spots unless anchored by `20%` ground-truth `CLAP2-L` + `cf_emb` targets; (b) cross-track stem swaps clash rhythmically without beat-grid alignment (defer cross-track swap to `TIER-2`, promote zero-artifact **same-track stem-drop** to `TIER-1`!); (c) `SubRoformer` is heavier than `SCNet-XL` on Colab (use `SCNet-XL` for bulk 100k tracks, probe throughput vs bleed on 200 stereo tracks first!).
+- **Failure-Source Separation:** **(B) SOFT / IMPLEMENTATION-DEPENDENT RISK.** All three add **ZERO serving FLOPs** while cutting `nano` Colab GPU cost by `~5x`, enforcing causal stem purity (`TRACE`), preventing decorative gates (`2606.26473`), and capturing unbiased online OPE propensities (`ED-DR` 2 SQLite columns).
+- **Verdict:** **`TIER-1: HIGH-CONVICTION IMMEDIATE`**.
+
+### Top Newly Promoted `TIER-2: HIGH-UPSIDE CHEAP FALSIFICATION`
+
+- **A47 (`AggNet` `z_core + alpha(cov)*z_arc` + `5x12s` Spread + `DINO-A`):** Cleanly solves `A25`'s hard wall by keeping `z_core` preview=full invariant (`<= 0.58` leakage AUC) and gating `z_arc` to `0.0` on 30s previews! Only `TIER-2` (not `TIER-1`) because `bench_p6`/`ug1k` are 100% previews, so its upside must be falsified on our `5,377` full-audio local + `ytdlp` tracks (`>= +0.005` NDCG@20 or `>= +0.010` AUC over `2x15s` crops of the same tracks).
+- **A48 (`0-12s` Intro Skip Head on Clean `PERS-01` Split):** Tests whether true intro acoustics (currently 100% unheard!) lift within-artist skip AUC by `>= +0.030` on leakage-free full tracks.
+- **A49 (Reliability-Aware Gaussian PoE `2610.29621` + Broken-Q Audit `2606.26473`):** 15-min CPU test proving whether per-track Gaussian precision gating beats `LHF + XViewRank` AND survives test-time reliability shuffling.
+- **A50 (`DealRank` `16x32` Schedule `2611.22392` + `AnchorQE` IPS-PRF `2608.25521`):** Two 15-min zero-GPU CPU probes: `AnchorQE` attacks light/obscure `Recall@200` (`>= +0.010` Go gate); `DealRank` cuts any winning set-reranker's CPU latency by `5x-10x` (`<= 0.001` NDCG drop).
+- **A51 (`CAPE` D-Optimal Onboarding, Conservative Slate IDS, `DIF`/`PUID`/`CausalULTR`, Beat-Aligned `MERIT` Stem-Swap, `AuroLA`/`OEA` `--vibe` Exclusions):** Each has a clean 15-20 min falsification harness with strict Go/No-Go gates (see Verdict Table `A51`).
+
+### Newly Confirmed `TIER-3` Defers & `TIER-4` Hard-Wall Kills
+
+- **A52 (`TIER-3: DEFER`):** `SAM Audio` + `SAJ` (test `SCNet-XL` + `MERT-v2` + `ACE-Step 1.5` first), `VocalParse` CoT LALM & `Qwen3-ASR`/`omniASR` (falsify lightweight `WEALY` `A31` first!).
+- **A53 (`TIER-4: HARD-WALL KILL`):** **`AdaM-Rec` (`2609.38455`) literal LLM-agentic routing**: incompatible with `<10 ms` local CPU, zero-LLM serving (numerical reliability gating lives cleanly in `A49`).
+- **A54 (`TIER-4: HARD-WALL KILL`):** (1) **`Apollo` (`2409.08514`) `>16 kHz` bandwidth restoration on `32 kHz` pipeline** (Nyquist discards `>16 kHz` synthesized harmonics while raw previews already sit within `2.4 dB` of lossless across `12-16 kHz`); (2) **legacy 50%-overlapping `3x15s` preview slicing (`0/7.5/15s`)** (`+50%` compute/storage for `-0.0001` Cold NDCG & `-0.0022` R6 vs `2x15s` non-overlapping).
+
+---
+
+## 12. Final Locked Unified Post-#530 Execution Ladder ("Killing God" Blueprint: All 263 Papers + 11 FMs + 64 Bugs + `#556` Audio Physics)
+
+This is the single, final, conflict-free execution order synthesizing every verified finding across `#550`/`#552` (Parts I-IV), `#551`, `#554` (Rounds 1-3), and `#556`:
+
+### Wave 0: Zero-GPU Bug, Leakage, Audio-Hygiene & Ruler Lock (1-2 Days, Local CPU)
+1. **Fix all 64 `#554` bugs (Rounds 1-3):** `P7-01..15`, `V12-01..04`, `AUD-01..04`, `RET-01..10`, `UG1K-01..07`, `PERS-01..02` (clean skip-veto split & artist-scoped `hard_negatives`!), `TEXT-01` (`\bwith\b` & `split_artists`), `SERV-01..03`, `RANK-01..04`, `TEST-01`.
+2. **Entity/Remaster Dedup & Preview Hygiene (`FM-4`, `#556` P0-2):** Atomic artist credits, Bandcamp/SC/`source_seed` blocks, acoustic dup gates (`cos > 0.96` / `0.92`), within-domain dynamicity normalization (domain-leakage AUC `0.9126 -> <= 0.55`), chronological `chunks.py` sorting, `2` SQLite `ED-DR` propensity columns (`A45`).
+3. **Lock Honest Rulers (`FM-11`):** Macro-bucket-equalized NDCG@20, cap-feasible `IDCG@20`, split `R6_unseen_artist`, mandatory 5-fold 0-play-artist, clean `ug1k` (`422` overlapping artists masked), clean `PERS-01` skip-veto, and PU-clean personal `chrono/new`.
+
+### Wave 1: High-Conviction Core ML, `32 kHz` Stereo Audio & Teacher-Squeezing (`TIER-1`, 2-3 Days CPU + Short Colab Probe)
+1. **Audio & Frontend Lock (`A42`, `A43`: Local CPU First):** Upgrade `chunks.py` to `48 kHz` stereo `88k` Opus (`lvl=0.85`) with `2x15s` non-overlapping previews; implement `32 kHz` dual-res stereo STFT (`n_fft=512` + `4096`) + `ILD/ICC/IPD` + `avg_pool2d` HPSS + K-LUFS with **strict per-branch mono-safe norms** (`P7-03`/`V12-02`) + `per_channel=True QInt8` ONNX benchmark (`2x15s <= 260 ms`).
+2. **Retrieval, Debiasing & Stage-2 (`A02..A05`, `A08`, `A27..A29`: Local CPU):** `DEQL` ($b>0$) + mild `L^3AE` + signed `B_ij < -tau` hard negatives + low-rank inductive CF projector (`SEMCo` $\alpha$-entmax, 5-fold OOF early stop); `IPS P_eb` (`cond <= 10`) + `G_pop` + `scale_preserve=True` + anchor-bank `DBSN` + retained `log(||z_white||)` (`S3`) + `LHF` + `XViewRank`/`RidgeRank`; `GloP-MLP500` (5-fold OOF `cf_s` + 35% CF dropout + cap-feasible LambdaRank + `Mult-IPS` + `FALCON`/`LSEPair` + `MIPIC`); closed-form `EB-Ridge` calibration, `LinTS` + Sherman-Morrison + wired fatigue, Sequential Conformal `K_u`, greedy `MAP-DPP`, `Spherical Steering`, and `Broken-Q` (`2606.26473`) + `EchoTrace` audits.
+3. **Short Colab A100 Teacher & Separator Probe (`A06`, `A07`, `A44..A46`):** On 500 stereo `bench_p6` tracks (`48k` stereo `88k` Opus), probe `SCNet-XL`/`SubRoformer` vs `HTDemucs`, `MERT-v2-30s`/`FullSong` vs fixed `MERT-v1-330M`, `CLAP2-L` `PE` mid-layers + `NaFlex` `K=6`, and `2608.14819` pitch-equivariance layer routing. Lock Stage-1/2 `encoder_v1.3` recipe: `C-RADIOv4` + `DINOv3` Gram + `Dispersive` + `FALCON`/`LSEPair`/`MIPIC` + `CWD` + same-track stem-drop (`TRACE` gate) + **Cascading Distillation (`Teachers -> base 115M -> nano 18M`)**.
+
+### Wave 2: Fast 10-30 Min Moonshot Falsification Sprint (`TIER-2`, 1-2 Days, Strict Go/No-Go Gates)
+1. **Stage-2 & Test-Time Compute Bake-Off (CPU):** `Taste2LoRA` (`A09`) vs `Mini-TastePFN`/`Mini-WHALE` (`A10`) vs `STRM` (`A11`) + `DealRank` `16x32` (`A50`) + `AnchorQE` IPS-PRF (`A50`) + Reliability-Aware Gaussian PoE w/ `Broken-Q` (`A49`) + `Moirai 2.0` quantiles & `CRAM` (`A19`) + Condorcet-Nash (`A36`).
+2. **Zero-CF Graph, Memory & Flow Bridges (CPU):** `PolyNSD` mutual-kNN/`DBSN` 4-view audio sheaf diffusion (`A30`, top CPU moonshot!) + `SimFSQ Engram` vs `UltraMemV2-ResMem` (`A13`) + 1-step `MeanFlow`/`DiffCold`/`JiT` (`A14`) + `CSRv2`/`PopSteer`/`Rabtriever`/`HyVol` (`A19`, `A34`) + `64-d` Lorentz head (`A37`).
+3. **Full-Track, Temporal, Skip & Signal Micro-Tests (CPU):** `5x12s` `AggNet` + `DINO-A` (`A47`), `0-12s` intro skip head on clean `PERS-01` (`A48`), `KRA` + `GemiRec` + Dual-Horizon (`A18`, `A37`), `MSAF`/`Opposing`/`CaIRec` (`A19`), `WaveScat` 1-32 Hz (`A33`), `TurboQuant` 3-bit + `LEMUR` (`A16`), `CAPE` onboarding + Slate IDS + `DIF`/`PUID` (`A51`).
+4. **Encoder & Exotic Teacher Micro-Ablations (Colab A100, 2k-step `nano`):** Middle-block looped Conformer (`2610.40325`, `A12`), `Block AttnRes`/`DIFF V2`/chunk-parallel `Mamba-3` (`A15`, after 5m ONNX gate), `CIBM`/`RankUp`/`Bootleg`/action-free `jepa_surprise` (`A19`, `A35`), beat-aligned `MERIT` stem-swap (`A51`), plus targeted probes of **`WEALY` Whisper-decoder lyrics (`A31`, `hiphop_rnb`!)**, **`ACE-Step 1.5` DiT (`A17`, `electronic`)**, **`TAPE` FX DNA (`A32`)**, **`HeartCodec`/`HeartCLAP` (`A17`)**, and **`Music Flamingo` on 556 clean `PERS-01` skip pairs (`A17`)**.
+
+### Wave 3: Full-Scale Synthesis & Re-Distillation Against the Bayes Boundary (Phase 8 Final)
+1. **Widen Cultural Supervision (`B2` Wall):** Scale external ListenBrainz CF graph to **`200k+` users** (`DEQL` + `ASPIRE` multi-hop bandpass + `L^3AE` + signed `B_ij < -tau` hard negatives + MusicBrainz/Discogs label/scene tags).
+2. **Re-Extract Winning Teachers Cleanly:** `48 kHz` stereo `88k` Opus (`2x15s` previews, `5x12s` chronological salience spread on full tracks), single-pass RMS / K-LUFS norm, `SCNet-XL`/`SubRoformer` stereo stems, `EP`/`ALF` unmuted tokens, using ONLY Wave-1/2 promoted teachers.
+3. **Train Final `encoder_v2` (`base 115M` -> Cascading `nano 18M`) & Export Per-Channel `QInt8` ONNX:** Combine Wave-0 hygiene + Wave-1 `32 kHz` dual-res stereo frontend & loss stack + ONLY Wave-2 promoted architecture/objective winners (plus `AudioSphere` stereo spatial MAE `A39` now unblocked by stereo chunks!).
+4. **Final Multi-Ruler Ship Verification:** Simultaneously clear every cleaned, leakage-free ruler (`bench_p6` 1k + macro-bucket + cap-feasible, strict 5-fold 0-play-artist, masked `ug1k`, `session_next_258`, clean `PERS-01` skip-veto, PU-clean `chrono/new`, `TRACE` stem counterfactual audit, `Broken-Q` gate audit, and zero-leakage personal ear-test).
