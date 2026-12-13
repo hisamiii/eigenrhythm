@@ -80,6 +80,14 @@ def load_chart_metrics(bench_dir: str | Path = "data/bench_p6") -> dict:
             "r6": _g(m, "zero_play_cold_start", "ndcg@20"),
             "new_ua": _g(m, "long_tail_and_diversity", "unique_artists@20"),
             "ild": _g(m, "long_tail_and_diversity", "ild@20"),
+            "cold_auc": _g(m, "cold_unseen_artist", "roc_auc"),
+            "sticky_auc": _g(m, "cold_sticky_adoption_p3", "roc_auc"),
+            "r6_auc": _g(m, "zero_play_cold_start", "roc_auc"),
+            "cold_r50": _g(m, "cold_unseen_artist", "recall@50"),
+            "cn_mrr": _g(m, "chrono_new", "mrr"),
+            "r6_r50": _g(m, "zero_play_cold_start", "recall@50"),
+            "novelty": _g(m, "long_tail_and_diversity", "novelty@20"),
+            "cal_kl": _g(m, "long_tail_and_diversity", "calibration_kl@20"),
         }
 
     leaderboard = [
@@ -93,6 +101,14 @@ def load_chart_metrics(bench_dir: str | Path = "data/bench_p6") -> dict:
             "ips": float(refs["deezer_radio_api"]["ips_cold_ndcg@20"]),
             "lt": _g(p6_raw["models"]["deezer_radio_api"], "long_tail_and_diversity", "long_tail_ndcg@20"),
             "r6": _g(r6_p6b["deezer_radio_api"], "ndcg@20"),
+            "cold_auc": float(refs["deezer_radio_api"]["cold_roc_auc"]),
+            "sticky_auc": float(refs["deezer_radio_api"]["sticky_p3_roc_auc"]),
+            "r6_auc": _g(r6_p6b["deezer_radio_api"], "roc_auc"),
+            "cold_r50": _g(p6_raw["models"]["deezer_radio_api"], "cold_unseen_artist", "recall@50"),
+            "cn_mrr": _g(p6_raw["models"]["deezer_radio_api"], "chrono_new", "mrr"),
+            "r6_r50": _g(r6_p6b["deezer_radio_api"], "recall@50"),
+            "novelty": _g(p6_raw["models"]["deezer_radio_api"], "long_tail_and_diversity", "novelty@20"),
+            "cal_kl": _g(p6_raw["models"]["deezer_radio_api"], "long_tail_and_diversity", "calibration_kl@20"),
         },
         {
             "label": "YTM Radio API",
@@ -104,6 +120,14 @@ def load_chart_metrics(bench_dir: str | Path = "data/bench_p6") -> dict:
             "ips": float(refs["ytm_radio_api"]["ips_cold_ndcg@20"]),
             "lt": _g(p6b["models"]["ytm_radio_api"], "long_tail_and_diversity", "long_tail_ndcg@20"),
             "r6": _g(r6_p6b["ytm_radio_api"], "ndcg@20"),
+            "cold_auc": float(refs["ytm_radio_api"]["cold_roc_auc"]),
+            "sticky_auc": float(refs["ytm_radio_api"]["sticky_p3_roc_auc"]),
+            "r6_auc": _g(r6_p6b["ytm_radio_api"], "roc_auc"),
+            "cold_r50": _g(p6b["models"]["ytm_radio_api"], "cold_unseen_artist", "recall@50"),
+            "cn_mrr": _g(p6b["models"]["ytm_radio_api"], "chrono_new", "mrr"),
+            "r6_r50": _g(r6_p6b["ytm_radio_api"], "recall@50"),
+            "novelty": _g(p6b["models"]["ytm_radio_api"], "long_tail_and_diversity", "novelty@20"),
+            "cal_kl": _g(p6b["models"]["ytm_radio_api"], "long_tail_and_diversity", "calibration_kl@20"),
         },
         {
             "label": "Tidal v2 API",
@@ -115,6 +139,14 @@ def load_chart_metrics(bench_dir: str | Path = "data/bench_p6") -> dict:
             "ips": float(refs["tidal_v2_api"]["ips_cold_ndcg@20"]),
             "lt": _g(p6b["models"]["tidal_v2_api"], "long_tail_and_diversity", "long_tail_ndcg@20"),
             "r6": _g(r6_p6b["tidal_v2_api"], "ndcg@20"),
+            "cold_auc": float(refs["tidal_v2_api"]["cold_roc_auc"]),
+            "sticky_auc": float(refs["tidal_v2_api"]["sticky_p3_roc_auc"]),
+            "r6_auc": _g(r6_p6b["tidal_v2_api"], "roc_auc"),
+            "cold_r50": _g(p6b["models"]["tidal_v2_api"], "cold_unseen_artist", "recall@50"),
+            "cn_mrr": _g(p6b["models"]["tidal_v2_api"], "chrono_new", "mrr"),
+            "r6_r50": _g(r6_p6b["tidal_v2_api"], "recall@50"),
+            "novelty": _g(p6b["models"]["tidal_v2_api"], "long_tail_and_diversity", "novelty@20"),
+            "cal_kl": _g(p6b["models"]["tidal_v2_api"], "long_tail_and_diversity", "calibration_kl@20"),
         },
         {
             "label": "Pure Audio (p6f+CLAP2-L)",
@@ -541,6 +573,115 @@ def make_pareto_chart(data: dict, out_png: str | Path) -> Path:
     return _render_svg_to_png("\n".join(svg), Path(out_png), width_px=2400)
 
 
+def make_beyond_ndcg_chart(data: dict, out_png: str | Path) -> Path:
+    """Render 2x3 dark-mode bar chart for ROC-AUC, Recall@50, and Chrono-New MRR (`p6f_beyond_ndcg_bars.png`)."""
+    rows = data["leaderboard"]
+    W, H = 1600, 960
+
+    panels = [
+        ("cold_auc", "Cold Unseen-Artist ROC-AUC", 0.50, 0.92, [0.50, 0.60, 0.70, 0.80, 0.90]),
+        ("sticky_auc", "Sticky Adoption (>=3) ROC-AUC", 0.50, 0.95, [0.50, 0.60, 0.70, 0.80, 0.90]),
+        ("r6_auc", "Strict 0-Play (Regime 6) ROC-AUC", 0.50, 0.96, [0.50, 0.65, 0.80, 0.90]),
+        ("cold_r50", "Cold Unseen-Artist Recall@50", 0.00, 0.21, [0.00, 0.05, 0.10, 0.15, 0.20]),
+        ("cn_mrr", "Chrono New MRR (First-Hit Speed)", 0.00, 0.24, [0.00, 0.06, 0.12, 0.18, 0.24]),
+        ("r6_r50", "Strict 0-Play (Regime 6) Recall@50", 0.00, 0.54, [0.00, 0.15, 0.30, 0.45]),
+    ]
+
+    svg: list[str] = [
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="{W}" height="{H}" viewBox="0 0 {W} {H}">',
+        f'<rect width="{W}" height="{H}" fill="{C["base"]}"/>',
+        f'<rect x="0" y="0" width="{W}" height="96" fill="{C["mantle"]}"/>',
+        f'<line x1="0" y1="96" x2="{W}" y2="96" stroke="{C["surface0"]}" stroke-width="1.5"/>',
+        f'<text x="40" y="46" fill="{C["text"]}" font-family="{FONT}" font-size="28" font-weight="700">'
+        f'EigenRhythm Phase 6f + CLAP2-L: Beyond NDCG (ROC-AUC, Recall@50, MRR)</text>',
+        f'<text x="40" y="76" fill="{C["subtext0"]}" font-family="{FONT}" font-size="14.5">'
+        f'258-User Unseen-Artist Benchmark (10,247 Tracks)  |  Genre Calibration KL@20: Flagship 0.967 (#1 lowest) vs YTM 1.052 / Tidal 1.070</text>',
+        f'<rect x="1140" y="26" width="198" height="44" rx="10" fill="{C["surface0"]}" stroke="{C["blue"]}" stroke-width="1.5"/>'
+        f'<circle cx="1160" cy="48" r="6" fill="{C["blue"]}"/>'
+        f'<text x="1174" y="53" fill="{C["text"]}" font-family="{FONT}" font-size="13" font-weight="600">Flagship (cap=2)</text>'
+        f'<rect x="1354" y="26" width="206" height="44" rx="10" fill="{C["surface0"]}" stroke="{C["green"]}" stroke-width="1.5"/>'
+        f'<circle cx="1374" cy="48" r="6" fill="{C["green"]}"/>'
+        f'<text x="1388" y="53" fill="{C["text"]}" font-family="{FONT}" font-size="13" font-weight="600">Peak (cap=None)</text>',
+    ]
+
+    pad_x, gap_x, gap_y = 36, 24, 24
+    card_w = (W - 2 * pad_x - 2 * gap_x) / 3.0
+    card_h = 392.0
+    top_y = 120.0
+
+    for idx, (metric_key, title, x_min, x_max, ticks) in enumerate(panels):
+        col = idx % 3
+        row = idx // 3
+        cx = pad_x + col * (card_w + gap_x)
+        cy = top_y + row * (card_h + gap_y)
+
+        svg.append(
+            f'<rect x="{cx:.1f}" y="{cy:.1f}" width="{card_w:.1f}" height="{card_h:.1f}" '
+            f'rx="14" fill="{C["mantle"]}" stroke="{C["surface0"]}" stroke-width="1.5"/>'
+        )
+        svg.append(
+            f'<text x="{cx + 20:.1f}" y="{cy + 34:.1f}" fill="{C["text"]}" '
+            f'font-family="{FONT}" font-size="16" font-weight="700">{escape(title)}</text>'
+        )
+
+        label_w = 148.0
+        px0 = cx + 16.0 + label_w
+        px1 = cx + card_w - 66.0
+        pw = px1 - px0
+        py0 = cy + 56.0
+        py1 = cy + card_h - 40.0
+        ph = py1 - py0
+
+        span = x_max - x_min
+        for tv in ticks:
+            tx = px0 + ((tv - x_min) / span) * pw
+            svg.append(
+                f'<line x1="{tx:.1f}" y1="{py0:.1f}" x2="{tx:.1f}" y2="{py1:.1f}" '
+                f'stroke="{C["surface0"]}" stroke-width="1" stroke-dasharray="3,4"/>'
+            )
+            svg.append(
+                f'<text x="{tx:.1f}" y="{py1 + 20:.1f}" text-anchor="middle" fill="{C["overlay1"]}" '
+                f'font-family="{MONO}" font-size="11.5">{tv:.2f}</text>'
+            )
+
+        n_rows = len(rows)
+        slot_h = ph / n_rows
+        bar_h = min(24.0, slot_h * 0.62)
+
+        for ri, r in enumerate(rows):
+            val = float(r[metric_key] or 0.0)
+            by = py0 + ri * slot_h + (slot_h - bar_h) / 2.0
+            bw = max(2.0, ((val - x_min) / span) * pw)
+            mid_y = by + bar_h / 2.0 + 4.5
+            fill = r["color"]
+            is_hi = r["highlight"]
+
+            lbl_color = C["text"] if is_hi else C["subtext1"]
+            lbl_wt = "700" if is_hi else "500"
+            svg.append(
+                f'<text x="{px0 - 10:.1f}" y="{mid_y:.1f}" text-anchor="end" fill="{lbl_color}" '
+                f'font-family="{FONT}" font-size="12.5" font-weight="{lbl_wt}">{escape(r["short"])}</text>'
+            )
+            svg.append(
+                f'<rect x="{px0:.1f}" y="{by:.1f}" width="{pw:.1f}" height="{bar_h:.1f}" '
+                f'rx="5" fill="{C["surface0"]}" opacity="0.45"/>'
+            )
+            bar_op = "1.0" if is_hi else "0.86"
+            svg.append(
+                f'<rect x="{px0:.1f}" y="{by:.1f}" width="{bw:.1f}" height="{bar_h:.1f}" '
+                f'rx="5" fill="{fill}" opacity="{bar_op}"/>'
+            )
+            val_color = fill if is_hi else C["subtext1"]
+            val_wt = "700" if is_hi else "500"
+            svg.append(
+                f'<text x="{px0 + bw + 7:.1f}" y="{mid_y:.1f}" fill="{val_color}" '
+                f'font-family="{MONO}" font-size="12" font-weight="{val_wt}">{val:.4f}</text>'
+            )
+
+    svg.append("</svg>")
+    return _render_svg_to_png("\n".join(svg), Path(out_png), width_px=2400)
+
+
 def generate_all_charts(
     bench_dir: str | Path = "data/bench_p6",
     out_dir: str | Path = "docs/charts",
@@ -549,7 +690,12 @@ def generate_all_charts(
     od = Path(out_dir)
     p1 = make_master_leaderboard_chart(data, od / "p6f_master_leaderboard.png")
     p2 = make_pareto_chart(data, od / "p6f_precision_diversity_pareto.png")
-    return {"master_leaderboard": str(p1), "precision_diversity_pareto": str(p2)}
+    p3 = make_beyond_ndcg_chart(data, od / "p6f_beyond_ndcg_bars.png")
+    return {
+        "master_leaderboard": str(p1),
+        "precision_diversity_pareto": str(p2),
+        "beyond_ndcg_bars": str(p3),
+    }
 
 
 if __name__ == "__main__":
