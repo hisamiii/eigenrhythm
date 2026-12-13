@@ -720,8 +720,9 @@ def build_external_ease_cf_pairs_and_svd(
         B_sym[~allow_track, :] = 0.0
         B_sym[:, ~allow_track] = 0.0
 
-    pair_rows: list[tuple[int, int]] = []
-    pair_w: list[float] = []
+    # Canonicalized symmetric union across both endpoints' top-k lists so
+    # late-indexed tracks are never starved by low-index hubs (RET-01 / UG1K-08).
+    pair_map: dict[tuple[int, int], float] = {}
     for i in range(N):
         if not allow_track[i]:
             continue
@@ -732,12 +733,21 @@ def build_external_ease_cf_pairs_and_svd(
         k = min(int(top_k_per_track), len(nz))
         top_k = nz[np.argpartition(-row[nz], k - 1)[:k]] if len(nz) > k else nz
         for j in top_k:
-            if i < int(j):
-                pair_rows.append((i, int(j)))
-                pair_w.append(float(row[j]))
+            jj = int(j)
+            if i == jj:
+                continue
+            key = (i, jj) if i < jj else (jj, i)
+            w = float(row[jj])
+            if w > pair_map.get(key, 0.0):
+                pair_map[key] = w
 
-    pairs = np.array(pair_rows, dtype=np.int64) if pair_rows else np.zeros((0, 2), dtype=np.int64)
-    weights = np.array(pair_w, dtype=np.float32) if pair_w else np.zeros(0, dtype=np.float32)
+    if pair_map:
+        pair_rows = sorted(pair_map.keys())
+        pairs = np.array(pair_rows, dtype=np.int64)
+        weights = np.array([pair_map[k] for k in pair_rows], dtype=np.float32)
+    else:
+        pairs = np.zeros((0, 2), dtype=np.int64)
+        weights = np.zeros(0, dtype=np.float32)
 
     # Hard zero-leakage assertions!
     if len(pairs) > 0:
@@ -940,8 +950,9 @@ def build_external_rdlae_fease_cf_pairs_and_svd(
         B_sym[~allow_track, :] = 0.0
         B_sym[:, ~allow_track] = 0.0
 
-    pair_rows: list[tuple[int, int]] = []
-    pair_w: list[float] = []
+    # Canonicalized symmetric union across both endpoints' top-k lists so
+    # late-indexed tracks are never starved by low-index hubs (RET-01 / UG1K-08).
+    pair_map: dict[tuple[int, int], float] = {}
     for i in range(N):
         if not allow_track[i]:
             continue
@@ -952,12 +963,21 @@ def build_external_rdlae_fease_cf_pairs_and_svd(
         k = min(int(top_k_per_track), len(nz))
         top_k = nz[np.argpartition(-row[nz], k - 1)[:k]] if len(nz) > k else nz
         for j in top_k:
-            if i < int(j):
-                pair_rows.append((i, int(j)))
-                pair_w.append(float(row[j]))
+            jj = int(j)
+            if i == jj:
+                continue
+            key = (i, jj) if i < jj else (jj, i)
+            w = float(row[jj])
+            if w > pair_map.get(key, 0.0):
+                pair_map[key] = w
 
-    pairs = np.array(pair_rows, dtype=np.int64) if pair_rows else np.zeros((0, 2), dtype=np.int64)
-    weights = np.array(pair_w, dtype=np.float32) if pair_w else np.zeros(0, dtype=np.float32)
+    if pair_map:
+        pair_rows = sorted(pair_map.keys())
+        pairs = np.array(pair_rows, dtype=np.int64)
+        weights = np.array([pair_map[k] for k in pair_rows], dtype=np.float32)
+    else:
+        pairs = np.zeros((0, 2), dtype=np.int64)
+        weights = np.zeros(0, dtype=np.float32)
 
     if len(pairs) > 0:
         flat_p = pairs.ravel()
