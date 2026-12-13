@@ -108,32 +108,26 @@ def fast_rank_subset_artist_capped(
     tiebreak_zeros: bool = False,
     seed: int = 0,
 ) -> np.ndarray:
-    """Top-k ranking with optional greedy per-artist cap and seeded tie-breaking on zero/tied tails (RANK-01)."""
+    """Top-k ranking with optional greedy per-artist cap (`max_per_artist` tracks per artist).
+
+    When `tiebreak_zeros=True`, tied scores (including flat-zero tails on sparse commercial APIs
+    or Regime 6 baselines) are broken randomly via `seed` before applying the artist cap
+    (prevents `RANK-01` index-order bias).
+    """
     n = len(candidate_indices)
     if n == 0:
         return np.zeros(0, dtype=np.int64)
+    if max_per_artist is None or max_per_artist <= 0:
+        if tiebreak_zeros:
+            return rank_subset_tiebreak(scores, candidate_indices, top_k=top_k, seed=seed)
+        return fast_rank_subset(scores, candidate_indices, top_k=top_k)
+    k = min(int(top_k), n)
+    cap = int(max_per_artist)
     if tiebreak_zeros:
-        sc_raw = np.asarray(scores[candidate_indices], dtype=np.float64)
-        nz_mask = sc_raw > 0.0
-        nz_idx = candidate_indices[nz_mask]
-        z_idx = candidate_indices[~nz_mask]
-        rng = np.random.default_rng(seed)
-        if len(z_idx) > 1:
-            z_idx = z_idx[rng.permutation(len(z_idx))]
-        if len(nz_idx) > 0:
-            nz_sc = sc_raw[nz_mask]
-            # Small deterministic tie-break jitter on equal non-zero scores? Preserve exact sort on strictly distinct non-zero scores
-            nz_ord = np.argsort(-nz_sc, kind="mergesort")
-            ordered = np.concatenate([nz_idx[nz_ord], z_idx])
-        else:
-            ordered = z_idx
-        if max_per_artist is None or max_per_artist <= 0:
-            return ordered[: min(int(top_k), n)]
-        k = min(int(top_k), n)
-        cap = int(max_per_artist)
+        full = rank_subset_tiebreak(scores, candidate_indices, top_k=n, seed=seed)
         chosen: list[int] = []
         counts: dict[int, int] = {}
-        for idx in ordered:
+        for idx in full:
             aid = int(track_artist_id[int(idx)])
             c = counts.get(aid, 0)
             if c < cap:
@@ -142,11 +136,6 @@ def fast_rank_subset_artist_capped(
                 if len(chosen) >= k:
                     break
         return np.asarray(chosen, dtype=np.int64)
-
-    if max_per_artist is None or max_per_artist <= 0:
-        return fast_rank_subset(scores, candidate_indices, top_k=top_k)
-    k = min(int(top_k), n)
-    cap = int(max_per_artist)
     # Fast path: inspect top pool first; fall back to full sort only if needed
     pool_k = min(n, max(k * 8, 400))
     pool = fast_rank_subset(scores, candidate_indices, top_k=pool_k)
@@ -508,7 +497,8 @@ def evaluate_scores(
             sc = r6_scores[ui]
             if max_per_artist is not None and max_per_artist > 0:
                 top_r6 = fast_rank_subset_artist_capped(
-                    sc, held, arts, top_k=50, max_per_artist=max_per_artist
+                    sc, held, arts, top_k=50, max_per_artist=max_per_artist,
+                    tiebreak_zeros=True, seed=seed + ui * 31,
                 )
             else:
                 top_r6 = rank_subset_tiebreak(sc, held, top_k=50, seed=seed + ui * 31)

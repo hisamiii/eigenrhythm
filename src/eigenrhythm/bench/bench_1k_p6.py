@@ -887,14 +887,20 @@ def supplement_commercial_caches_for_subset(
     bench_dir: Path,
     cache_dir: Path,
     eval_users: list[dict],
-    subset_indices: np.ndarray,
+    subset_indices: np.ndarray | None,
     cat_meta: list[dict],
     *,
     top_k_seeds: int = 5,
+    include_r6_seeds: bool = False,
     max_wall_seconds: float = 240.0,
     fetch_missing: bool = True,
+    checkpoint_every: int = 50,
 ) -> tuple[dict, dict, dict, dict]:
-    """Load read-only `api_cache/*` and optionally fetch missing top-K seeds for the 300-user subset into `cache_dir`."""
+    """Load read-only `api_cache/*` and optionally fetch missing top-K seeds into `cache_dir`.
+
+    Strictly READ-ONLY on `bench_dir/api_cache/*` and `corpus.sqlite`; writes atomically ONLY
+    to `cache_dir/api_overlay_ytm.json` and `cache_dir/api_overlay_tidal.json`.
+    """
     dz_cache = json.loads((bench_dir / "api_cache" / "deezer_artist_recs.json").read_text())
     ytm_base = json.loads((bench_dir / "api_cache" / "ytm_radio_cache.json").read_text())
     tidal_base = json.loads((bench_dir / "api_cache" / "tidal_v2_cache.json").read_text())
@@ -922,10 +928,12 @@ def supplement_commercial_caches_for_subset(
         "similar_artists": {**(tidal_base.get("similar_artists") or {}), **(td_ov.get("similar_artists") or {})},
     }
 
-    # Collect unique top-K seed tracks & artists across the 300-user subset's cold training splits
+    u_indices = np.arange(len(eval_users), dtype=np.int64) if subset_indices is None else np.asarray(subset_indices, dtype=np.int64)
+
+    # Collect unique top-K seed tracks & artists across selected users' cold (and optionally R6) training splits
     seed_t_idxs: set[int] = set()
     seed_art_map: dict[str, str] = {}
-    for ui in subset_indices:
+    for ui in u_indices:
         u = eval_users[int(ui)]
         idxs, cnts = u["c_train_items"][0], u["c_train_counts"]
         order = np.argsort(-cnts)
@@ -933,22 +941,44 @@ def supplement_commercial_caches_for_subset(
             ti_i = int(ti)
             seed_t_idxs.add(ti_i)
             seed_art_map.setdefault(cat_meta[ti_i]["norm_artist"], cat_meta[ti_i]["artist"])
+        if include_r6_seeds:
+            r_idxs, r_w = u["r6_train_items"]
+            r_order = np.argsort(-r_w)
+            for ti in r_idxs[r_order[:top_k_seeds]]:
+                ti_i = int(ti)
+                seed_t_idxs.add(ti_i)
+                seed_art_map.setdefault(cat_meta[ti_i]["norm_artist"], cat_meta[ti_i]["artist"])
 
     miss_ytm_tr = [cat_meta[i] for i in sorted(seed_t_idxs) if str(cat_meta[i]["track_id"]) not in ytm_merged]
     miss_ytm_art = [(na, raw) for na, raw in sorted(seed_art_map.items()) if na not in ytm_rel]
     miss_td_tr = [cat_meta[i] for i in sorted(seed_t_idxs) if str(cat_meta[i]["track_id"]) not in td_merged["track_by_track_id"]]
+    miss_td_st_pre = sorted({
+        td_merged["track_by_track_id"][str(cat_meta[i]["track_id"])]["tidal_track_id"]
+        for i in seed_t_idxs
+        if (td_merged["track_by_track_id"].get(str(cat_meta[i]["track_id"])) or {}).get("tidal_track_id")
+        and td_merged["track_by_track_id"][str(cat_meta[i]["track_id"])]["tidal_track_id"] not in td_merged["similar_tracks"]
+    })
+    miss_td_sa_pre = sorted({
+        td_merged["track_by_track_id"][str(cat_meta[i]["track_id"])]["tidal_artist_ids"][0]
+        for i in seed_t_idxs
+        if (td_merged["track_by_track_id"].get(str(cat_meta[i]["track_id"])) or {}).get("tidal_artist_ids")
+        and td_merged["track_by_track_id"][str(cat_meta[i]["track_id"])]["tidal_artist_ids"][0] not in td_merged["similar_artists"]
+    })
 
     log.info(
-        "Commercial API 300-user top-%d seeds (%d unique tracks, %d unique artists): missing YTM tracks=%d, YTM rel_art=%d, Tidal tracks=%d",
-        top_k_seeds, len(seed_t_idxs), len(seed_art_map), len(miss_ytm_tr), len(miss_ytm_art), len(miss_td_tr),
+        "Commercial API %d-user top-%d seeds (%d unique tracks, %d unique artists, include_r6=%s): "
+        "missing YTM tracks=%d, YTM rel_art=%d, Tidal tracks=%d, Tidal sim_tracks=%d, Tidal sim_artists=%d",
+        len(u_indices), top_k_seeds, len(seed_t_idxs), len(seed_art_map), include_r6_seeds,
+        len(miss_ytm_tr), len(miss_ytm_art), len(miss_td_tr), len(miss_td_st_pre), len(miss_td_sa_pre),
     )
 
     t0 = time.monotonic()
     deadline = t0 + float(max_wall_seconds)
 
-    if fetch_missing and (miss_ytm_tr or miss_ytm_art or miss_td_tr):
+    if fetch_missing and (miss_ytm_tr or miss_ytm_art or miss_td_tr or miss_td_st_pre or miss_td_sa_pre):
         def _fetch_ytm_worker() -> None:
             import requests
+            from rapidfuzz import fuzz
             from ytmusicapi import YTMusic
 
             rate_lock = threading.Lock()
@@ -958,7 +988,7 @@ def supplement_commercial_caches_for_subset(
             def _pace() -> None:
                 with rate_lock:
                     now = time.monotonic()
-                    w = 0.13 - (now - last_ts[0])
+                    w = 0.14 - (now - last_ts[0])
                     if w > 0:
                         time.sleep(w)
                     last_ts[0] = time.monotonic()
@@ -970,7 +1000,7 @@ def supplement_commercial_caches_for_subset(
                     orig_req = sess.request
 
                     def _req(method, url, **kwargs):
-                        kwargs.setdefault("timeout", 15.0)
+                        kwargs.setdefault("timeout", 20.0)
                         return orig_req(method, url, **kwargs)
 
                     sess.request = _req  # type: ignore[method-assign]
@@ -985,25 +1015,29 @@ def supplement_commercial_caches_for_subset(
                 ytm = _get_ytm()
                 want_a, want_t, want_vt = m["norm_artist"], m["norm_title"], version_tokens(m["title"])
                 best_c, best_sc = None, -1.0
-                for att in range(2):
+                search_ok = False
+                for att in range(4):
                     try:
                         _pace()
-                        for cand in (ytm.search(f"{m['artist']} {m['title']}", filter="songs", limit=6) or []):
+                        for cand in (ytm.search(f"{m['artist']} {m['title']}", filter="songs", limit=8) or []):
                             if not cand.get("videoId"):
                                 continue
                             sc = _score_ytm_candidate(cand, want_a, want_t, want_vt)
                             if sc > best_sc:
                                 best_sc, best_c = sc, cand
+                        search_ok = True
                         break
                     except Exception as e:  # noqa: BLE001
-                        log.debug("ytm search retry %s: %s", tid_s, e)
-                        if att == 0:
-                            time.sleep(0.6)
+                        log.debug("ytm search retry %d %s: %s", att + 1, tid_s, e)
+                        time.sleep(min(12.0, 1.0 * (2**att)))
+                if not search_ok:
+                    return None
                 if best_c is None or best_sc < 62.0:
                     return tid_s, {"seed_video_id": None, "match_score": round(max(best_sc, 0.0), 2), "status": "not_found", "radio": []}
                 vid = best_c["videoId"]
                 radio_out: list[dict] = []
-                for att in range(2):
+                radio_ok = False
+                for att in range(4):
                     try:
                         _pace()
                         wp = ytm.get_watch_playlist(videoId=vid, radio=True, limit=30) or {}
@@ -1015,43 +1049,64 @@ def supplement_commercial_caches_for_subset(
                             if ent["norm_artist"] and ent["norm_title"]:
                                 radio_out.append(ent)
                                 rank += 1
+                        radio_ok = True
                         break
                     except Exception as e:  # noqa: BLE001
-                        log.debug("ytm radio retry %s: %s", tid_s, e)
-                        if att == 0:
-                            time.sleep(0.6)
+                        log.debug("ytm radio retry %d %s: %s", att + 1, tid_s, e)
+                        time.sleep(min(12.0, 1.2 * (2**att)))
+                if not radio_ok:
+                    return None
                 return tid_s, {"seed_video_id": vid, "match_score": round(best_sc, 2), "status": "ok" if radio_out else "empty_radio", "radio": radio_out}
 
             def _do_artist(na: str, raw: str) -> tuple[str, dict] | None:
                 if time.monotonic() >= deadline:
                     return None
                 ytm = _get_ytm()
-                bid = None
-                try:
-                    _pace()
-                    res = ytm.search(raw, filter="artists", limit=5) or []
-                    for c in res:
-                        if c.get("browseId"):
-                            bid = c["browseId"]
-                            break
-                except Exception as e:  # noqa: BLE001
-                    log.debug("ytm artist search failed %s: %s", na, e)
-                    return na, {"browse_id": None, "related": []}
-                if not bid:
-                    return na, {"browse_id": None, "related": []}
+                best_cand, best_sc = None, -1.0
+                search_ok = False
+                for att in range(4):
+                    try:
+                        _pace()
+                        res = ytm.search(raw, filter="artists", limit=5) or []
+                        for c in res:
+                            bid_c = c.get("browseId")
+                            cname = c.get("artist") or ""
+                            cna = norm_artist(cname)
+                            if not bid_c or not cna:
+                                continue
+                            sc = float(fuzz.token_sort_ratio(na, cna))
+                            if sc > best_sc:
+                                best_sc, best_cand = sc, c
+                        search_ok = True
+                        break
+                    except Exception as e:  # noqa: BLE001
+                        log.debug("ytm artist search retry %d %s: %s", att + 1, na, e)
+                        time.sleep(min(12.0, 1.0 * (2**att)))
+                if not search_ok:
+                    return None
+                if best_cand is None or best_sc < 72.0:
+                    return na, {"browse_id": None, "match_score": round(max(best_sc, 0.0), 2), "status": "not_found", "related": []}
+                bid = str(best_cand["browseId"])
                 rel_out: list[dict] = []
-                try:
-                    _pace()
-                    info = ytm.get_artist(bid) or {}
-                    rel_sec = (info.get("related") or {}).get("results") or []
-                    for rk, item in enumerate(rel_sec):
-                        r_nm = item.get("title") or item.get("artist") or ""
-                        r_na = norm_artist(r_nm)
-                        if r_na:
-                            rel_out.append({"artist": r_nm, "norm_artist": r_na, "rank_idx": rk})
-                except Exception as e:  # noqa: BLE001
-                    log.debug("ytm get_artist failed %s: %s", na, e)
-                return na, {"browse_id": bid, "related": rel_out}
+                art_ok = False
+                for att in range(4):
+                    try:
+                        _pace()
+                        info = ytm.get_artist(bid) or {}
+                        rel_sec = (info.get("related") or {}).get("results") or []
+                        for rk, item in enumerate(rel_sec):
+                            r_nm = item.get("title") or item.get("artist") or ""
+                            r_na = norm_artist(r_nm)
+                            if r_na:
+                                rel_out.append({"artist": r_nm, "norm_artist": r_na, "rank_idx": rk})
+                        art_ok = True
+                        break
+                    except Exception as e:  # noqa: BLE001
+                        log.debug("ytm get_artist retry %d %s: %s", att + 1, na, e)
+                        time.sleep(min(12.0, 1.2 * (2**att)))
+                if not art_ok:
+                    return None
+                return na, {"browse_id": bid, "match_score": round(best_sc, 2), "status": "ok" if rel_out else "empty_related", "related": rel_out}
 
             if miss_ytm_tr and time.monotonic() < deadline:
                 with ThreadPoolExecutor(max_workers=6) as ex:
@@ -1064,27 +1119,34 @@ def supplement_commercial_caches_for_subset(
                             ytm_ov["tracks"][k] = v
                             ytm_merged[k] = v
                             done += 1
-                            if done % 100 == 0:
+                            if done % checkpoint_every == 0:
                                 _atomic_write_json(ytm_ov_p, ytm_ov)
                                 log.info("  YTM overlay tracks: %d/%d", done, len(miss_ytm_tr))
                 _atomic_write_json(ytm_ov_p, ytm_ov)
+                log.info("  YTM overlay tracks finished: %d/%d", done, len(miss_ytm_tr))
 
             if miss_ytm_art and time.monotonic() < deadline:
                 with ThreadPoolExecutor(max_workers=6) as ex:
                     futs = [ex.submit(_do_artist, na, raw) for na, raw in miss_ytm_art]
+                    done_a = 0
                     for fut in as_completed(futs):
                         res = fut.result()
                         if res is not None:
                             k, v = res
                             ytm_ov["related_artists"][k] = v
                             ytm_rel[k] = v
+                            done_a += 1
+                            if done_a % checkpoint_every == 0:
+                                _atomic_write_json(ytm_ov_p, ytm_ov)
+                                log.info("  YTM overlay related_artists: %d/%d", done_a, len(miss_ytm_art))
                 _atomic_write_json(ytm_ov_p, ytm_ov)
+                log.info("  YTM overlay related_artists finished: %d/%d", done_a, len(miss_ytm_art))
 
         def _fetch_tidal_worker() -> None:
             # 1. Deezer ISRCs for missing Tidal tracks
             todo_isrc = [m for m in miss_td_tr if str(m["track_id"]) not in td_merged["isrc_by_track_id"]]
             if todo_isrc and time.monotonic() < deadline:
-                dz = PoliteClient(min_interval=0.11, timeout=15.0)
+                dz = PoliteClient(min_interval=0.115, timeout=20.0)
                 try:
                     def _get_isrc(m: dict) -> tuple[str, str] | None:
                         if time.monotonic() >= deadline:
@@ -1094,18 +1156,26 @@ def supplement_commercial_caches_for_subset(
                         if dtid <= 0:
                             return tid_s, ""
                         d = dz.get_json(f"{DZ_BASE}/track/{dtid}")
-                        return tid_s, ((d or {}).get("isrc") or "").strip().upper()
+                        if d is None:
+                            return None
+                        return tid_s, (d.get("isrc") or "").strip().upper()
 
                     with ThreadPoolExecutor(max_workers=6) as ex:
+                        done_i = 0
                         for fut in as_completed([ex.submit(_get_isrc, m) for m in todo_isrc]):
                             res = fut.result()
                             if res is not None:
                                 k, v = res
                                 td_ov["isrc_by_track_id"][k] = v
                                 td_merged["isrc_by_track_id"][k] = v
+                                done_i += 1
+                                if done_i % (checkpoint_every * 2) == 0:
+                                    _atomic_write_json(td_ov_p, td_ov)
+                                    log.info("  Tidal overlay Deezer ISRCs: %d/%d", done_i, len(todo_isrc))
                 finally:
                     dz.close()
                 _atomic_write_json(td_ov_p, td_ov)
+                log.info("  Tidal overlay Deezer ISRCs finished: %d/%d", done_i, len(todo_isrc))
 
             if time.monotonic() >= deadline:
                 return
@@ -1115,13 +1185,15 @@ def supplement_commercial_caches_for_subset(
                 log.warning("Skipping Tidal live overlay fetch (credentials unavailable): %s", e)
                 return
 
-            tidal = TidalV2Client(cid, csec, min_interval=0.15, timeout=15.0)
+            tidal = TidalV2Client(cid, csec, min_interval=0.16, timeout=20.0)
             try:
                 # 2. Batch ISRC lookup (20/req)
                 todo_lkp: list[tuple[str, str]] = []
                 for m in miss_td_tr:
                     tid_s = str(m["track_id"])
                     if tid_s in td_merged["track_by_track_id"]:
+                        continue
+                    if tid_s not in td_merged["isrc_by_track_id"]:
                         continue
                     isrc = td_merged["isrc_by_track_id"].get(tid_s, "")
                     if isrc:
@@ -1144,15 +1216,21 @@ def supplement_commercial_caches_for_subset(
                         )
                         td_ov["track_by_track_id"][tid_s] = ent
                         td_merged["track_by_track_id"][tid_s] = ent
+                    if ((b0 // 20) + 1) % 15 == 0:
+                        _atomic_write_json(td_ov_p, td_ov)
+                        log.info("  Tidal overlay batch ISRC: %d/%d", min(b0 + 20, len(todo_lkp)), len(todo_lkp))
                 _atomic_write_json(td_ov_p, td_ov)
+                if todo_lkp:
+                    log.info("  Tidal overlay batch ISRC finished: %d", len(todo_lkp))
 
-                # 3. Similar tracks & artists for newly matched Tidal IDs
+                # 3. Similar tracks & artists for ALL matched Tidal seed IDs missing from cache
                 need_tids = sorted({
                     td_merged["track_by_track_id"][str(cat_meta[i]["track_id"])]["tidal_track_id"]
                     for i in seed_t_idxs
                     if (td_merged["track_by_track_id"].get(str(cat_meta[i]["track_id"])) or {}).get("tidal_track_id")
                 })
                 todo_st = [t for t in need_tids if t not in td_merged["similar_tracks"]]
+
                 def _td_sim_tracks(tid_val: str) -> list[dict] | None:
                     if time.monotonic() >= deadline:
                         return None
@@ -1166,20 +1244,23 @@ def supplement_commercial_caches_for_subset(
                 if todo_st and time.monotonic() < deadline:
                     with ThreadPoolExecutor(max_workers=4) as ex:
                         futs = {ex.submit(_td_sim_tracks, t): t for t in todo_st}
-                        for done, fut in enumerate(as_completed(futs), 1):
+                        done_st = 0
+                        for fut in as_completed(futs):
                             t = futs[fut]
                             try:
                                 val = fut.result()
                             except Exception as e:  # noqa: BLE001
                                 log.debug("tidal similar_tracks err %s: %s", t, e)
-                                val = []
+                                continue
                             if val is not None:
                                 td_ov["similar_tracks"][t] = val
                                 td_merged["similar_tracks"][t] = val
-                            if done % 100 == 0:
-                                _atomic_write_json(td_ov_p, td_ov)
-                                log.info("  Tidal overlay similarTracks: %d/%d", done, len(todo_st))
+                                done_st += 1
+                                if done_st % checkpoint_every == 0:
+                                    _atomic_write_json(td_ov_p, td_ov)
+                                    log.info("  Tidal overlay similarTracks: %d/%d", done_st, len(todo_st))
                     _atomic_write_json(td_ov_p, td_ov)
+                    log.info("  Tidal overlay similarTracks finished: %d/%d", done_st, len(todo_st))
 
                 need_aids = sorted({
                     td_merged["track_by_track_id"][str(cat_meta[i]["track_id"])]["tidal_artist_ids"][0]
@@ -1190,17 +1271,23 @@ def supplement_commercial_caches_for_subset(
                 if todo_sa and time.monotonic() < deadline:
                     with ThreadPoolExecutor(max_workers=4) as ex:
                         futs = {ex.submit(_td_sim_artists, a): a for a in todo_sa}
+                        done_sa = 0
                         for fut in as_completed(futs):
                             a = futs[fut]
                             try:
                                 val = fut.result()
                             except Exception as e:  # noqa: BLE001
                                 log.debug("tidal similar_artists err %s: %s", a, e)
-                                val = []
+                                continue
                             if val is not None:
                                 td_ov["similar_artists"][a] = val
                                 td_merged["similar_artists"][a] = val
+                                done_sa += 1
+                                if done_sa % checkpoint_every == 0:
+                                    _atomic_write_json(td_ov_p, td_ov)
+                                    log.info("  Tidal overlay similarArtists: %d/%d", done_sa, len(todo_sa))
                     _atomic_write_json(td_ov_p, td_ov)
+                    log.info("  Tidal overlay similarArtists finished: %d/%d", done_sa, len(todo_sa))
             finally:
                 tidal.close()
 
@@ -1215,14 +1302,30 @@ def supplement_commercial_caches_for_subset(
     ytm_sub_hit = sum(1 for i in seed_t_idxs if str(cat_meta[i]["track_id"]) in ytm_merged)
     ytm_art_hit = sum(1 for na in seed_art_map if na in ytm_rel)
     td_sub_hit = sum(1 for i in seed_t_idxs if str(cat_meta[i]["track_id"]) in td_merged["track_by_track_id"])
+    td_matched_tids = sorted({
+        td_merged["track_by_track_id"][str(cat_meta[i]["track_id"])]["tidal_track_id"]
+        for i in seed_t_idxs
+        if (td_merged["track_by_track_id"].get(str(cat_meta[i]["track_id"])) or {}).get("tidal_track_id")
+    })
+    td_matched_aids = sorted({
+        td_merged["track_by_track_id"][str(cat_meta[i]["track_id"])]["tidal_artist_ids"][0]
+        for i in seed_t_idxs
+        if (td_merged["track_by_track_id"].get(str(cat_meta[i]["track_id"])) or {}).get("tidal_artist_ids")
+    })
+    td_st_hit = sum(1 for t in td_matched_tids if t in td_merged["similar_tracks"])
+    td_sa_hit = sum(1 for a in td_matched_aids if a in td_merged["similar_artists"])
     dz_all_hit = sum(1 for m in cat_meta if str(m.get("deezer_artist_id") or 0) in dz_cache)
     cov_stats = {
-        "subset_n_users": len(subset_indices),
+        "subset_n_users": len(u_indices),
         "subset_top_k_seeds": int(top_k_seeds),
+        "include_r6_seeds": bool(include_r6_seeds),
         "subset_unique_seed_tracks": len(seed_t_idxs),
+        "subset_unique_seed_artists": len(seed_art_map),
         "ytm_subset_seed_track_coverage_pct": round(100.0 * ytm_sub_hit / max(len(seed_t_idxs), 1), 2),
         "ytm_subset_seed_artist_coverage_pct": round(100.0 * ytm_art_hit / max(len(seed_art_map), 1), 2),
         "tidal_subset_seed_track_coverage_pct": round(100.0 * td_sub_hit / max(len(seed_t_idxs), 1), 2),
+        "tidal_subset_similar_tracks_coverage_pct": round(100.0 * td_st_hit / max(len(td_matched_tids), 1), 2),
+        "tidal_subset_similar_artists_coverage_pct": round(100.0 * td_sa_hit / max(len(td_matched_aids), 1), 2),
         "deezer_catalog_track_artist_coverage_pct": round(100.0 * dz_all_hit / max(len(cat_meta), 1), 2),
         "overlay_wall_seconds": round(time.monotonic() - t0, 1),
     }
