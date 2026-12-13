@@ -138,6 +138,8 @@ def test_base_and_nano_parameter_budgets_and_forward_shapes():
     assert out_n["stem_active"].shape == (1, 6, 4)
     assert out_n["stem_active_chunk"].shape == (1, 4)
     assert out_n["mulan_emb"].shape == (1, 512)
+    assert out_n["clap2_teacher"].shape == (1, 512)
+    assert out_n["mert_teacher_groups"].shape == (1, 3, 1024)
     assert out_n["cf_emb"].shape == (1, 256)
     assert out_n["cf_svd"].shape == (1, 64)
     assert out_n["dynamics_16"].shape == (1, 16)
@@ -163,6 +165,8 @@ def test_nano_and_tiny_backward_pass_gradients():
         + out["stream_teacher_groups"].pow(2).mean()
         + out["stem_active_logits"].pow(2).mean()
         + out["mulan_emb"].pow(2).mean()
+        + out["clap2_teacher"].pow(2).mean()
+        + out["mert_teacher_groups"].pow(2).mean()
         + out["cf_emb"].pow(2).mean()
         + out["cf_svd"].pow(2).mean()
         + out["dynamics_16"].pow(2).mean()
@@ -518,9 +522,11 @@ def test_colab_train_safety_and_dry_run(tmp_path):
     dry = run_colab_encoder_train(cfg, tcfg, tmp_path / "shards", tmp_path / "ckpts", dry_run=True)
     assert dry["dry_run"] is True and dry["script_bytes"] > 500
 
-    # Reject disallowed GPU (T4) and unsafe session names
+    # Reject disallowed GPUs (T4, L4) and unsafe session names
     with pytest.raises(ValueError):
         ColabTrainConfig(gpus=("T4",)).validate()
+    with pytest.raises(ValueError):
+        ColabTrainConfig(gpus=("L4",)).validate()
     with pytest.raises(ValueError):
         ColabTrainConfig(session="--all").validate()
     with pytest.raises(ValueError):
@@ -672,10 +678,12 @@ def test_onnx_export_fp32_fp16_int8_parity_and_dynamic_batch(tmp_path):
 
     p32 = verify_onnx_parity(model, fp32_p, test_audio=x_b1, min_cosine=0.999)
     p16 = verify_onnx_parity(model, fp16_p, test_audio=x_b1, min_cosine=0.999)
-    p8 = verify_onnx_parity(model, int8_p, test_audio=x_b1, min_cosine=0.99)
+    p8 = verify_onnx_parity(model, int8_p, test_audio=x_b1, min_cosine=0.999)
     # Also verify dynamic batch B=2 on INT8 graph
-    p8_b2 = verify_onnx_parity(model, int8_p, test_audio=x_b2, min_cosine=0.99)
+    p8_b2 = verify_onnx_parity(model, int8_p, test_audio=x_b2, min_cosine=0.999)
 
-    for rep, thresh in ((p32, 0.999), (p16, 0.999), (p8, 0.99), (p8_b2, 0.99)):
+    for rep, thresh in ((p32, 0.999), (p16, 0.999), (p8, 0.999), (p8_b2, 0.999)):
         assert set(rep.keys()) == set(ONNX_OUTPUT_NAMES)
         assert all(v["cosine"] >= thresh for v in rep.values())
+        assert set(rep["cf_emb"]["mrl_cosines"].keys()) == {"d64", "d128", "d256"}
+        assert all(c >= thresh for c in rep["cf_emb"]["mrl_cosines"].values())

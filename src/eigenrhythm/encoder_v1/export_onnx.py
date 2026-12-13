@@ -20,6 +20,7 @@ import torch
 from eigenrhythm.encoder_v1.compat import compute_storage_footprint
 from eigenrhythm.encoder_v1.frontend import CHUNK_SAMPLES
 from eigenrhythm.encoder_v1.model import (
+    MRL_CF_DIMS,
     EigenRhythmEncoderV1,
     EncoderV1ServingWrapper,
     build_encoder_v1,
@@ -148,19 +149,36 @@ def quantize_dynamic_int8_onnx(
     int8_path: str | Path,
     *,
     op_types: list[str] | None = None,
+    keep_frontend_fp32: bool = True,
 ) -> Path:
-    """Apply dynamic INT8 weight quantization (`QUInt8`) via `onnxruntime.quantization`."""
+    """Apply dynamic INT8 weight quantization (`QUInt8`) via `onnxruntime.quantization`.
+
+    Keeps the frontend DSP filterbank MatMuls (`mid_proj_fb`, `mel_side_fb`) in FP32 by default
+    because power spectrograms span >10 orders of magnitude; excluding those 2 tiny constant
+    filterbank nodes preserves `> 0.9998` INT8 cosine parity across all 6 serving heads and
+    nested MRL `cf_emb[:64, :128, :256]` prefixes with virtually zero size overhead.
+    """
+    import onnx
     from onnxruntime.quantization import QuantType, quantize_dynamic
 
     src = Path(fp32_path)
     dst = Path(int8_path)
     dst.parent.mkdir(parents=True, exist_ok=True)
     ops = op_types or ["MatMul", "Gemm"]
+    nodes_to_exclude: list[str] = []
+    if keep_frontend_fp32:
+        proto = onnx.load(str(src), load_external_data=False)
+        nodes_to_exclude = [
+            n.name
+            for n in proto.graph.node
+            if n.op_type in ops and any("frontend." in inp for inp in n.input)
+        ]
     quantize_dynamic(
         model_input=str(src),
         model_output=str(dst),
         weight_type=QuantType.QUInt8,
         op_types_to_quantize=ops,
+        nodes_to_exclude=nodes_to_exclude or None,
     )
     return dst
 
@@ -186,8 +204,10 @@ def verify_onnx_parity(
     test_audio: torch.Tensor | None = None,
     chunk_samples: int = CHUNK_SAMPLES,
     min_cosine: float = 0.999,
+    mrl_dims: tuple[int, ...] = MRL_CF_DIMS,
+    intra_threads: int | None = None,
 ) -> dict[str, dict[str, float]]:
-    """Compare PyTorch vs ONNX Runtime outputs across all 6 serving tensors."""
+    """Compare PyTorch vs ONNX Runtime outputs across all 6 serving tensors + MRL `cf_emb` prefixes."""
     model = model.eval().cpu()
     if test_audio is None:
         gen = torch.Generator().manual_seed(42)
@@ -195,20 +215,37 @@ def verify_onnx_parity(
 
     with torch.no_grad():
         pt_outs = model.forward_serving(test_audio)
-    sess = _make_ort_session(onnx_path)
+    sess = _make_ort_session(onnx_path, intra_threads=intra_threads)
     ort_outs = sess.run(ONNX_OUTPUT_NAMES, {"audio": test_audio.numpy()})
 
-    report: dict[str, dict[str, float]] = {}
+    report: dict[str, dict] = {}
     for name, pt_t, ort_a in zip(ONNX_OUTPUT_NAMES, pt_outs, ort_outs):
         pt_a = pt_t.numpy()
         cos = _cosine_similarity_np(pt_a, ort_a)
         max_abs = float(np.max(np.abs(pt_a - ort_a)))
         mean_abs = float(np.mean(np.abs(pt_a - ort_a)))
-        report[name] = {
+        entry: dict = {
             "cosine": round(cos, 6),
             "max_abs_diff": round(max_abs, 6),
             "mean_abs_diff": round(mean_abs, 6),
         }
+        if name == "cf_emb":
+            mrl_cos: dict[str, float] = {}
+            for d in mrl_dims:
+                di = int(d)
+                if 0 < di <= pt_a.shape[-1]:
+                    p_pre = pt_a[..., :di]
+                    o_pre = ort_a[..., :di]
+                    p_pre = p_pre / np.maximum(np.linalg.norm(p_pre, axis=-1, keepdims=True), 1e-8)
+                    o_pre = o_pre / np.maximum(np.linalg.norm(o_pre, axis=-1, keepdims=True), 1e-8)
+                    c_pre = _cosine_similarity_np(p_pre, o_pre)
+                    mrl_cos[f"d{di}"] = round(c_pre, 6)
+                    if c_pre < min_cosine:
+                        raise AssertionError(
+                            f"ONNX MRL parity failed for cf_emb[:{di}] ({onnx_path}): cosine={c_pre:.6f} < {min_cosine}"
+                        )
+            entry["mrl_cosines"] = mrl_cos
+        report[name] = entry
         if cos < min_cosine:
             raise AssertionError(
                 f"ONNX parity failed for {name!r} ({onnx_path}): cosine={cos:.6f} < {min_cosine}"
@@ -287,13 +324,13 @@ def export_and_benchmark_tier(
     gen = torch.Generator().manual_seed(99)
     test_audio = torch.randn(1, 2, CHUNK_SAMPLES, generator=gen, dtype=torch.float32)
 
-    parity_fp32 = verify_onnx_parity(model, fp32_p, test_audio=test_audio, min_cosine=0.999)
+    parity_fp32 = verify_onnx_parity(model, fp32_p, test_audio=test_audio, min_cosine=0.999, intra_threads=intra_threads)
     bench_fp32 = benchmark_onnx_cpu(fp32_p, warmup=warmup, runs=runs, intra_threads=intra_threads)
 
     fp16_info: dict | None = None
     if include_fp16:
         convert_fp32_to_fp16_weights_onnx(fp32_p, fp16_p)
-        parity_fp16 = verify_onnx_parity(model, fp16_p, test_audio=test_audio, min_cosine=0.999)
+        parity_fp16 = verify_onnx_parity(model, fp16_p, test_audio=test_audio, min_cosine=0.999, intra_threads=intra_threads)
         fp16_info = {
             "path": str(fp16_p),
             "size_mb": _file_size_mb(fp16_p),
@@ -302,7 +339,7 @@ def export_and_benchmark_tier(
         }
 
     quantize_dynamic_int8_onnx(fp32_p, int8_p)
-    parity_int8 = verify_onnx_parity(model, int8_p, test_audio=test_audio, min_cosine=0.99)
+    parity_int8 = verify_onnx_parity(model, int8_p, test_audio=test_audio, min_cosine=0.999, intra_threads=intra_threads)
     bench_int8 = benchmark_onnx_cpu(int8_p, warmup=warmup, runs=runs, intra_threads=intra_threads)
 
     return {

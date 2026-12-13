@@ -1,12 +1,14 @@
-"""Resumable Colab A100/H100 Training Driver for EigenRhythmEncoderV1 (Stage 1 & Stage 2).
+"""Resumable Colab Training Driver for EigenRhythmEncoderV1 v1.1 (Stage 1 & Stage 2).
 
-Hard safety invariants (matching `colab_v2.py` & `colab_bulk.py`):
-  - ONLY requests accelerators from `ALLOWED_GPUS = ("A100", "H100", "G4")` (NEVER T4).
+Hard safety invariants:
+  - ONLY requests accelerators from `ALLOWED_GPUS = ("H100", "G4", "A100", "V6E1")` in exact
+    snipe priority order (STRICTLY NO `L4` and NO `T4` fallback!).
   - ONLY stops our own explicitly named session (e.g. `eigenrhythm-p7`) via
     `stop_named_colab_session(cfg, sess)` inside `finally:` — NEVER `colab stop --all`,
     NEVER touches unnamed `[?]` or foreign sessions on a shared account!
-  - Atomic periodic checkpointing downloaded locally and verified finite so VM preemption never
-    loses training progress.
+  - Uses `AdamW + WSD (Warmup-Stable-Decay) + ModelEMA` for anytime-interruptible checkpoints.
+  - Supports fixed-shape batching (`drop_last=True`, static `chunk_samples`) for `V6E1` TPU
+    XLA compilation readiness alongside CUDA BF16.
   - Zero Colab subprocesses are invoked at import time or during `build_colab_train_plan(...)` /
     `generate_remote_train_script(...)` dry-runs.
 """
@@ -33,12 +35,14 @@ from eigenrhythm.config import Config
 
 log = logging.getLogger(__name__)
 
-ALLOWED_GPUS = ("A100", "H100", "G4")
+# Exact priority sniping order: H100 -> G4 -> A100 -> V6E1 (ZERO L4/T4 fallback!)
+ALLOWED_GPUS: tuple[str, ...] = ("H100", "G4", "A100", "V6E1")
+FORBIDDEN_GPUS: tuple[str, ...] = ("L4", "T4")
 
 
 @dataclass
 class ColabTrainConfig:
-    stage: str = "stage1"                 # "stage1" (AM-RADIO distill) or "stage2" (SigLIP CF)
+    stage: str = "stage1"                 # "stage1" (AM-RADIO distill) or "stage2" (SigLIP + MRL CF)
     tier: str = "base"                    # "base" (~115M) or "nano" (~18M)
     session: str = "eigenrhythm-p7"
     gpus: tuple[str, ...] = ALLOWED_GPUS
@@ -48,8 +52,12 @@ class ColabTrainConfig:
     weight_decay: float = 0.05
     max_steps: int = 20_000
     warmup_steps: int = 1_000
+    decay_frac: float = 0.15              # WSD final cosine decay fraction (anytime stable plateau before it)
+    min_lr_ratio: float = 0.05
+    ema_decay: float = 0.999              # Exponential Moving Average decay
     ckpt_every: int = 500
     amp: str = "bf16"
+    fixed_batch_shape: bool = True        # drop_last=True + static chunk shape for V6E1 TPU XLA readiness
     max_hours: float = 6.0
     seed: int = 7
     resume_ckpt: str | None = None
@@ -66,9 +74,18 @@ class ColabTrainConfig:
         sess = (self.session or "").strip()
         if not sess or sess.startswith("-") or sess == "--all":
             raise ValueError(f"Invalid Colab session name: {self.session!r}")
+        if not self.gpus:
+            raise ValueError("At least one accelerator must be specified in gpus")
         for g in self.gpus:
-            if g not in ALLOWED_GPUS:
-                raise ValueError(f"Disallowed GPU {g!r}; allowed={ALLOWED_GPUS}")
+            gu = str(g).upper()
+            if gu in FORBIDDEN_GPUS or g not in ALLOWED_GPUS:
+                raise ValueError(
+                    f"Disallowed accelerator {g!r}; allowed={ALLOWED_GPUS} (L4/T4 strictly forbidden)"
+                )
+        if not (0.0 < float(self.decay_frac) <= 0.5):
+            raise ValueError(f"decay_frac must be in (0, 0.5], got {self.decay_frac}")
+        if not (0.0 <= float(self.ema_decay) < 1.0):
+            raise ValueError(f"ema_decay must be in [0, 1), got {self.ema_decay}")
         if self.stage == "stage2" and not self.anchor_ckpt:
             log.warning("Stage 2 configured without anchor_ckpt; acoustic anchor will self-copy initial weights")
 
@@ -92,20 +109,20 @@ def verify_checkpoint_finite(ckpt_path: str | Path) -> dict:
         "step": int(state.get("step", 0)),
         "stage": state.get("stage"),
         "tier": state.get("tier"),
+        "has_ema": bool("ema" in state),
         "n_tensors": n_tensors,
         "size_mb": round(p.stat().st_size / (1024.0 ** 2), 2),
     }
 
 
 def generate_remote_train_script(tcfg: ColabTrainConfig) -> str:
-    """Generate self-contained remote Python training entrypoint for Colab A100/H100 execution."""
+    """Generate self-contained remote Python training entrypoint for Colab H100/G4/A100/V6E1 execution."""
     tcfg.validate()
     cfg_json = json.dumps(asdict(tcfg), indent=2)
     return f'''#!/usr/bin/env python3
-"""Auto-generated remote Colab training worker for EigenRhythmEncoderV1 ({tcfg.stage}/{tcfg.tier})."""
+"""Auto-generated remote Colab training worker for EigenRhythmEncoderV1 v1.1 ({tcfg.stage}/{tcfg.tier})."""
 import glob
 import json
-import math
 import os
 import sys
 import time
@@ -117,7 +134,12 @@ from torch.utils.data import DataLoader
 sys.path.insert(0, "{REMOTE}/src")
 from eigenrhythm.encoder_v1.augs import DomainInvarianceAugmentor
 from eigenrhythm.encoder_v1.datasets import ShardedTarDistillDataset
-from eigenrhythm.encoder_v1.distill import AMRadioMultiTeacherLoss, Stage2SigLIPTasteLoss
+from eigenrhythm.encoder_v1.distill import (
+    AMRadioMultiTeacherLoss,
+    ModelEMA,
+    Stage2SigLIPTasteLoss,
+    build_wsd_scheduler,
+)
 from eigenrhythm.encoder_v1.model import build_encoder_v1
 
 CFG = json.loads("""{cfg_json}""")
@@ -132,20 +154,33 @@ def save_ckpt_atomic(path: Path, payload: dict) -> None:
     os.replace(tmp, path)
 
 
+def _resolve_device():
+    if torch.cuda.is_available():
+        return torch.device("cuda"), "cuda", None
+    try:
+        import torch_xla.core.xla_model as xm  # type: ignore[import-not-found]
+        return xm.xla_device(), "xla", xm
+    except Exception:
+        return torch.device("cpu"), "cpu", None
+
+
 def main() -> None:
     torch.manual_seed(int(CFG["seed"]))
-    device = "cuda" if torch.cuda.is_available() else "cpu"
+    device, dev_kind, xm = _resolve_device()
     amp_dtype = torch.bfloat16 if CFG["amp"] == "bf16" else torch.float16
-    use_amp = device == "cuda" and CFG["amp"] in ("bf16", "fp16")
-    print(f"[p7] device={{device}} stage={{CFG['stage']}} tier={{CFG['tier']}} amp={{CFG['amp']}}", flush=True)
+    use_cuda_amp = dev_kind == "cuda" and CFG["amp"] in ("bf16", "fp16")
+    print(f"[p7] device={{dev_kind}} stage={{CFG['stage']}} tier={{CFG['tier']}} amp={{CFG['amp']}} fixed_batch={{CFG['fixed_batch_shape']}}", flush=True)
 
     model = build_encoder_v1(CFG["tier"], with_teacher_heads=True).to(device)
+    ema = ModelEMA(model, decay=float(CFG["ema_decay"])) if float(CFG["ema_decay"]) > 0.0 else None
     start_step = 0
 
     resume_p = WORK / "resume.pt"
     if resume_p.exists():
         st = torch.load(resume_p, map_location="cpu", weights_only=True)
         model.load_state_dict(st["model"], strict=False)
+        if ema is not None and "ema" in st:
+            ema.load_state_dict(st["ema"])
         start_step = int(st.get("step", 0))
         print(f"[p7] resumed from step={{start_step}}", flush=True)
 
@@ -170,23 +205,27 @@ def main() -> None:
 
     params = list(model.parameters()) + list(criterion.parameters())
     opt = torch.optim.AdamW(params, lr=float(CFG["lr"]), weight_decay=float(CFG["weight_decay"]))
+    sched = build_wsd_scheduler(
+        opt,
+        warmup_steps=int(CFG["warmup_steps"]),
+        total_steps=int(CFG["max_steps"]),
+        decay_frac=float(CFG["decay_frac"]),
+        min_lr_ratio=float(CFG["min_lr_ratio"]),
+    )
 
-    def lr_lambda(step: int) -> float:
-        warm = max(1, int(CFG["warmup_steps"]))
-        total = max(warm + 1, int(CFG["max_steps"]))
-        if step < warm:
-            return float(step + 1) / float(warm)
-        prog = min(1.0, float(step - warm) / float(total - warm))
-        return 0.05 + 0.95 * 0.5 * (1.0 + math.cos(math.pi * prog))
-
-    sched = torch.optim.lr_scheduler.LambdaLR(opt, lr_lambda)
     shards = sorted(glob.glob(str(WORK / "shards" / CFG["shard_glob"])))
     if not shards:
         raise RuntimeError(f"No shards found under {{WORK / 'shards'}} matching {{CFG['shard_glob']}}")
 
     aug = DomainInvarianceAugmentor(seed=int(CFG["seed"]))
     ds = ShardedTarDistillDataset(shards, augmentor=aug, random_crop=True)
-    loader = DataLoader(ds, batch_size=int(CFG["batch_size"]), num_workers=2)
+    # Fixed-shape batching (`drop_last=True`) prevents V6E1 TPU XLA graph recompilation stalls
+    loader = DataLoader(
+        ds,
+        batch_size=int(CFG["batch_size"]),
+        num_workers=2,
+        drop_last=bool(CFG["fixed_batch_shape"]),
+    )
 
     step = start_step
     accum = max(1, int(CFG["grad_accum"]))
@@ -195,14 +234,13 @@ def main() -> None:
 
     while step < int(CFG["max_steps"]):
         for batch in loader:
-            audio = batch["audio"].to(device, non_blocking=True)
-            teachers = {{k: v.to(device, non_blocking=True) for k, v in batch.get("teachers", {{}}).items()}}
-            with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
+            audio = batch["audio"].to(device, non_blocking=(dev_kind == "cuda"))
+            teachers = {{k: v.to(device, non_blocking=(dev_kind == "cuda")) for k, v in batch.get("teachers", {{}}).items()}}
+            with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_cuda_amp):
                 out = model(audio, return_teacher=True)
                 if CFG["stage"] == "stage1":
                     loss, metrics = criterion(out, teachers)
                 else:
-                    # Pair adjacent batch halves in streaming Stage 2 mode when explicit pairs aren't unpacked
                     half = audio.shape[0] // 2
                     if half < 1:
                         continue
@@ -218,23 +256,32 @@ def main() -> None:
             (loss / accum).backward()
             if (step + 1) % accum == 0:
                 torch.nn.utils.clip_grad_norm_(params, 1.0)
-                opt.step()
+                if xm is not None:
+                    xm.optimizer_step(opt)
+                else:
+                    opt.step()
                 sched.step()
+                if ema is not None:
+                    ema.update(model)
                 opt.zero_grad(set_to_none=True)
             step += 1
             if step % 25 == 0 or step == int(CFG["max_steps"]):
                 dt = time.time() - t0
-                print(f"[p7] step={{step}}/{{CFG['max_steps']}} loss={{metrics['loss_total']:.4f}} dt={{dt:.1f}}s", flush=True)
+                lr_now = opt.param_groups[0]["lr"]
+                print(f"[p7] step={{step}}/{{CFG['max_steps']}} lr={{lr_now:.2e}} loss={{metrics['loss_total']:.4f}} dt={{dt:.1f}}s", flush=True)
             if step % int(CFG["ckpt_every"]) == 0 or step == int(CFG["max_steps"]):
                 ck_p = CKPT_DIR / f"ckpt_{{CFG['stage']}}_{{CFG['tier']}}_step_{{step:06d}}.pt"
-                save_ckpt_atomic(ck_p, {{
+                payload = {{
                     "step": step,
                     "stage": CFG["stage"],
                     "tier": CFG["tier"],
                     "cfg": model.cfg.to_dict(),
                     "model": {{k: v.cpu() for k, v in model.state_dict().items()}},
                     "metrics": metrics,
-                }})
+                }}
+                if ema is not None:
+                    payload["ema"] = ema.state_dict()
+                save_ckpt_atomic(ck_p, payload)
                 print(f"[p7] saved {{ck_p.name}}", flush=True)
             if step >= int(CFG["max_steps"]):
                 break
@@ -265,11 +312,21 @@ def build_colab_train_plan(
         "tier": tcfg.tier,
         "session": tcfg.session,
         "allowed_gpus": list(tcfg.gpus),
+        "optimizer": f"AdamW + WSD (decay_frac={tcfg.decay_frac}) + EMA (decay={tcfg.ema_decay})",
+        "fixed_batch_shape": bool(tcfg.fixed_batch_shape),
         "n_shards": len(shards),
         "total_shard_mb": round(sum(p.stat().st_size for p in shards) / (1024.0 ** 2), 2),
         "resume_ckpt": latest_ckpt,
         "cleanup_policy": f"stop_named_colab_session(cfg, {tcfg.session!r}) only (never --all)",
     }
+
+
+def _allocate_colab_accelerator(cfg: Config, sess: str, accel: str) -> None:
+    """Request one accelerator (`H100`/`G4`/`A100` GPU or `V6E1` TPU) on a named Colab session."""
+    if accel.upper().startswith("V6E"):
+        _colab(cfg, "new", "-s", sess, "--tpu", accel, timeout=300)
+    else:
+        _colab(cfg, "new", "-s", sess, "--gpu", accel, timeout=300)
 
 
 def run_colab_encoder_train(
@@ -280,7 +337,7 @@ def run_colab_encoder_train(
     *,
     dry_run: bool = False,
 ) -> dict:
-    """Launch resumable Stage 1 or Stage 2 training on Colab A100/H100 with strict named-session cleanup.
+    """Launch resumable Stage 1 or Stage 2 training on Colab (`H100 -> G4 -> A100 -> V6E1`) with strict cleanup.
 
     IMPORTANT: Never runs `--all` on stop; always cleans up ONLY `tcfg.session` in `finally:`.
     Set `dry_run=True` to inspect the validated plan and remote script without touching Colab.
@@ -305,19 +362,19 @@ def run_colab_encoder_train(
     t0 = time.time()
     result: dict = {"plan": plan, "downloaded_ckpts": []}
 
-    # Allocate named session on allowed GPUs only (A100 / H100 / G4)
+    # Allocate named session on allowed accelerators only (`H100 -> G4 -> A100 -> V6E1`, NO L4/T4!)
     gpu_used = None
     last_err = None
-    for gpu in tcfg.gpus:
+    for accel in tcfg.gpus:
         try:
-            _colab(cfg, "new", "-s", sess, "--gpu", gpu, timeout=300)
-            gpu_used = gpu
+            _allocate_colab_accelerator(cfg, sess, accel)
+            gpu_used = accel
             break
         except RuntimeError as e:
             last_err = e
-            log.warning("GPU %s unavailable for session %s: %s", gpu, sess, str(e)[-180:])
+            log.warning("Accelerator %s unavailable for session %s: %s", accel, sess, str(e)[-180:])
     if gpu_used is None:
-        raise RuntimeError(f"Could not allocate any allowed GPU {tcfg.gpus}: {last_err}")
+        raise RuntimeError(f"Could not allocate any allowed accelerator {tcfg.gpus}: {last_err}")
     result["gpu"] = gpu_used
 
     try:
@@ -341,7 +398,6 @@ def run_colab_encoder_train(
         for sp in sorted(Path(shard_dir).glob(tcfg.shard_glob)):
             _colab(cfg, "upload", "-s", sess, str(sp), f"{REMOTE}/shards/{sp.name}")
 
-        # Launch training in background on remote VM so log/checkpoint sync runs continuously
         launch_cmd = (
             f"import subprocess; "
             f"subprocess.Popen(['python3', '{REMOTE}/train_worker.py'], "

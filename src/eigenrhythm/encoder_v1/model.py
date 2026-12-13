@@ -1,19 +1,21 @@
-"""EigenRhythmEncoderV1: Two-Tier Standalone Foundation Audio Encoder (Zero HTDemucs at Inference).
+"""EigenRhythmEncoderV1 (v1.1): Two-Tier Standalone Foundation Audio Encoder (Zero HTDemucs at Inference).
+
+Minimalist battle-hardened v1.1 upgrades (zero speculative bloat — NO LAST looping, NO TTT,
+NO Delta-MHAR, NO mHC, NO register tokens, NO CLAP-music, NO Audiobox Aesthetics):
+  - Fused single `n_fft=2048` stereo STFT front-end (`StereoMultiResFrontend`)
+  - Unshared RoPE Macaron Conformer backbone with RMSNorm `QK-Norm` (BF16 attention stability)
+  - Per-head learned `WavLM`/`MERT`-style softmax layer-weighting (`nn.Parameter(torch.zeros(L))`
+    per serving head family — 12 floats/head) so timbre/stem/semantic/CF heads pull from optimal depth
+  - Matryoshka (`MRL`) nested `[64, 128, 256]` `cf_emb` head for 64-d INT8 indexing (~64 MB / 1M tracks)
+  - Verified Phase 6f->7 Stage 1 training-only teacher heads:
+      * `MuQ-MuLan` (`512-d`, whitened — serving head `mulan_emb`)
+      * `CLAP2-L` (`laion/clap2-large-audioxl-s1B`, `512-d`, whitened `drop_pc1=True, power=0.50`)
+      * `MERT-v1-330M` (`3` layer groups x `1024-d`)
+      * Loudness-clean `OMAR-RQ` (mix + 4-stems `K=6 x G=3 x 1024-d`)
 
 Config tiers:
-  - `base` (~100-130M serving params): desktop/laptop local inference (CPU / GPU / NPU / ONNX).
-  - `nano` (~15-20M serving params): phone / ultra-fast local ONNX INT8 tier.
-
-Single forward pass on stereo/mono 24 kHz 15s audio produces all 5 factorized outputs:
-  1. `stream_compact`: `(B, 5, K=6, 256)` disentangled (`mix`, `drums`, `bass`, `other`, `vocals`)
-     temporal sub-tokens (+ optional `stream_teacher` `(B, 5, K=6, G=3, 1024)` during Stage 1).
-  2. `stem_active`: `(B, K=6, 4)` per-stem, per-token RMS activity gates in `[0, 1]`
-     (in `drums, bass, other, vocals` order; instrumental tracks produce `vocal_activity ~= 0`).
-  3. `mulan_emb`: `(B, 512)` L2-normalized `MuQ-MuLan`-aligned music-text embedding.
-  4. `cf_emb`: `(B, 256)` L2-normalized global CF taste-aligned track embedding.
-  5. `dynamics_16`: `(B, 16)` + `trajectory`: `(B, 6)` universal structural/dynamicity scalars
-     (`bar_switchup`, `section_evolution`, `peak_drop_jump`, `stem_breathing`, `crest_punch`,
-      `stereo_width`).
+  - `base` (~115M serving params, 100-125M tier): desktop/laptop local inference (CPU / GPU / NPU / ONNX).
+  - `nano` (~18M serving params, 18-25M tier): phone / ultra-fast local ONNX INT8 tier.
 """
 
 from __future__ import annotations
@@ -27,6 +29,7 @@ from torch import nn
 
 from eigenrhythm.encoder_v1.frontend import (
     CHUNK_SAMPLES,
+    FUSED_N_FFT,
     HOP_LENGTH,
     SAMPLE_RATE,
     StereoMultiResFrontend,
@@ -42,20 +45,30 @@ TRAJECTORY_NAMES = (
     "crest_punch",
     "stereo_width",
 )
+MRL_CF_DIMS: tuple[int, ...] = (64, 128, 256)
+VERIFIED_STAGE1_TEACHER_NAMES: tuple[str, ...] = (
+    "MuQ-MuLan",
+    "CLAP2-L",
+    "MERT-v1-330M",
+    "OMAR-RQ-mix",
+    "OMAR-RQ-4stems",
+)
 
 
 @dataclass
 class EncoderV1Config:
     tier: str = "base"
+    arch_version: str = "v1.1"
     sample_rate: int = SAMPLE_RATE
     hop_length: int = HOP_LENGTH
     chunk_samples: int = CHUNK_SAMPLES
+    n_fft: int = FUSED_N_FFT
     # Front-end dimensions
     n_mels_mid: int = 96
     n_mels_side: int = 48
     n_cqt_bins: int = 84
     n_energy_feats: int = 12
-    # Conformer backbone
+    # Conformer backbone (unshared RoPE Macaron Conformer + QK-Norm + Per-Head Layer Weighting)
     d_model: int = 768
     n_layers: int = 12
     n_heads: int = 12
@@ -64,23 +77,29 @@ class EncoderV1Config:
     subsampling_mid: int = 384
     dropout: float = 0.1
     max_seq_len: int = 1024
+    use_qk_norm: bool = True
+    use_layer_weighting: bool = True
     # Factorized output dimensions
     temporal_k: int = 6
     n_streams: int = 5
     compact_dim: int = 256
     mulan_dim: int = 512
     cf_dim: int = 256
+    mrl_dims: tuple[int, ...] = MRL_CF_DIMS
     dynamics_dim: int = 16
     trajectory_dim: int = 6
     # Optional Stage 1 teacher projection dims (excluded from ONNX serving export)
     teacher_omar_dim: int = 1024
     teacher_n_groups: int = 3
+    teacher_clap2_dim: int = 512
+    teacher_mert_dim: int = 1024
+    teacher_mert_groups: int = 3
     svd_dim: int = 64
     with_teacher_heads: bool = True
 
     @classmethod
     def base(cls, *, with_teacher_heads: bool = True) -> EncoderV1Config:
-        """~112M serving params (100-130M tier) for desktop/laptop local inference."""
+        """~115M serving params (100-125M tier) for desktop/laptop local inference."""
         return cls(
             tier="base",
             d_model=768,
@@ -95,7 +114,7 @@ class EncoderV1Config:
 
     @classmethod
     def nano(cls, *, with_teacher_heads: bool = True) -> EncoderV1Config:
-        """~17.5M serving params (15-20M tier) for phone / ultra-fast local ONNX INT8."""
+        """~18M serving params (18-25M tier) for phone / ultra-fast local ONNX INT8."""
         return cls(
             tier="nano",
             d_model=320,
@@ -109,7 +128,23 @@ class EncoderV1Config:
         )
 
     def to_dict(self) -> dict:
-        return asdict(self)
+        d = asdict(self)
+        d["mrl_dims"] = list(self.mrl_dims)
+        return d
+
+
+def extract_mrl_prefixes(
+    cf_emb: torch.Tensor,
+    dims: tuple[int, ...] = MRL_CF_DIMS,
+) -> dict[int, torch.Tensor]:
+    """Slice and L2-normalize Matryoshka (`MRL`) nested `[64, 128, 256]` prefixes from `cf_emb`."""
+    max_d = int(cf_emb.shape[-1])
+    out: dict[int, torch.Tensor] = {}
+    for d in dims:
+        di = int(d)
+        if 0 < di <= max_d:
+            out[di] = F.normalize(cf_emb[..., :di], dim=-1)
+    return out
 
 
 def _build_rope_cache(max_len: int, head_dim: int, base: float = 10_000.0) -> tuple[torch.Tensor, torch.Tensor]:
@@ -130,6 +165,37 @@ def _apply_rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.
     s = sin[:, :, :t, :]
     x1, x2 = x.chunk(2, dim=-1)
     return torch.cat([x1 * c - x2 * s, x1 * s + x2 * c], dim=-1)
+
+
+class RMSNorm(nn.Module):
+    """Pure-PyTorch RMSNorm (100% ONNX opset 18 friendly, zero custom ops)."""
+
+    def __init__(self, dim: int, eps: float = 1e-6):
+        super().__init__()
+        self.dim = int(dim)
+        self.eps = float(eps)
+        self.weight = nn.Parameter(torch.ones(self.dim))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        rms_inv = torch.rsqrt(x.pow(2).mean(dim=-1, keepdim=True) + self.eps)
+        return (x * rms_inv) * self.weight
+
+
+class PerHeadLayerWeighting(nn.Module):
+    """WavLM/MERT-style learned softmax layer weighting over all `L` Conformer blocks (`L` floats/head)."""
+
+    def __init__(self, num_layers: int):
+        super().__init__()
+        self.num_layers = int(num_layers)
+        self.logits = nn.Parameter(torch.zeros(self.num_layers))
+
+    def weights(self) -> torch.Tensor:
+        return torch.softmax(self.logits, dim=0)
+
+    def forward(self, stacked_layers: torch.Tensor) -> torch.Tensor:
+        """Aggregate `stacked_layers: (B, L, T, D)` -> `(B, T, D)` via learned softmax weights."""
+        w = torch.softmax(self.logits, dim=0)  # (L,)
+        return (stacked_layers * w.view(1, self.num_layers, 1, 1)).sum(dim=1)
 
 
 class ConvSubsamplingStem(nn.Module):
@@ -153,9 +219,9 @@ class ConvSubsamplingStem(nn.Module):
 
 
 class RoPEMultiHeadAttention(nn.Module):
-    """Multi-head self-attention with real-valued RoPE (100% ONNX & INT8 friendly)."""
+    """Multi-head self-attention with RMSNorm QK-Norm + real-valued RoPE (100% ONNX & INT8 friendly)."""
 
-    def __init__(self, d_model: int, n_heads: int, dropout: float = 0.1):
+    def __init__(self, d_model: int, n_heads: int, dropout: float = 0.1, *, use_qk_norm: bool = True):
         super().__init__()
         assert d_model % n_heads == 0, f"d_model={d_model} not divisible by n_heads={n_heads}"
         self.d_model = d_model
@@ -163,8 +229,11 @@ class RoPEMultiHeadAttention(nn.Module):
         self.head_dim = d_model // n_heads
         assert self.head_dim % 2 == 0, f"head_dim={self.head_dim} must be even for RoPE"
         self.scale = 1.0 / math.sqrt(self.head_dim)
+        self.use_qk_norm = bool(use_qk_norm)
 
         self.qkv = nn.Linear(d_model, 3 * d_model)
+        self.q_norm = RMSNorm(self.head_dim) if self.use_qk_norm else nn.Identity()
+        self.k_norm = RMSNorm(self.head_dim) if self.use_qk_norm else nn.Identity()
         self.out_proj = nn.Linear(d_model, d_model)
         self.attn_drop = nn.Dropout(dropout)
         self.out_drop = nn.Dropout(dropout)
@@ -176,8 +245,8 @@ class RoPEMultiHeadAttention(nn.Module):
         k = qkv[:, :, 1].transpose(1, 2)
         v = qkv[:, :, 2].transpose(1, 2)
 
-        q = _apply_rope(q, cos, sin)
-        k = _apply_rope(k, cos, sin)
+        q = _apply_rope(self.q_norm(q), cos, sin)
+        k = _apply_rope(self.k_norm(k), cos, sin)
 
         attn = torch.matmul(q, k.transpose(-2, -1)) * self.scale
         attn = self.attn_drop(torch.softmax(attn, dim=-1))
@@ -227,15 +296,24 @@ class ConformerFFN(nn.Module):
 
 
 class RoPEConformerBlock(nn.Module):
-    """Order-aware Macaron Conformer block with RoPE MHSA + depthwise ConvModule."""
+    """Order-aware Macaron Conformer block with QK-Norm RoPE MHSA + depthwise ConvModule."""
 
-    def __init__(self, d_model: int, n_heads: int, ffn_dim: int, conv_kernel: int = 15, dropout: float = 0.1):
+    def __init__(
+        self,
+        d_model: int,
+        n_heads: int,
+        ffn_dim: int,
+        conv_kernel: int = 15,
+        dropout: float = 0.1,
+        *,
+        use_qk_norm: bool = True,
+    ):
         super().__init__()
         self.ln_ff1 = nn.LayerNorm(d_model)
         self.ff1 = ConformerFFN(d_model, ffn_dim, dropout)
 
         self.ln_attn = nn.LayerNorm(d_model)
-        self.attn = RoPEMultiHeadAttention(d_model, n_heads, dropout)
+        self.attn = RoPEMultiHeadAttention(d_model, n_heads, dropout, use_qk_norm=use_qk_norm)
 
         self.ln_conv = nn.LayerNorm(d_model)
         self.conv = ConformerConvModule(d_model, conv_kernel, dropout)
@@ -304,8 +382,25 @@ class TeacherDistillProjector(nn.Module):
         return grouped, grouped.mean(dim=3)
 
 
+class MERTTeacherProjector(nn.Module):
+    """Stage 1 training-only projector into `MERT-v1-330M` 3 depth-group 1024-d teacher space."""
+
+    def __init__(self, in_dim: int, n_groups: int = 3, teacher_dim: int = 1024):
+        super().__init__()
+        self.n_groups = int(n_groups)
+        self.teacher_dim = int(teacher_dim)
+        self.norm = nn.LayerNorm(in_dim)
+        self.group_heads = nn.ModuleList([nn.Linear(in_dim, teacher_dim) for _ in range(self.n_groups)])
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """`(B, in_dim)` -> `(B, G=3, 1024)` L2-normalized per depth group."""
+        h = self.norm(x)
+        outs = torch.stack([head(h) for head in self.group_heads], dim=1)
+        return F.normalize(outs, dim=-1)
+
+
 class EigenRhythmEncoderV1(nn.Module):
-    """Standalone foundation audio encoder replacing HTDemucs + OMAR-RQ + MuQ-MuLan in one pass."""
+    """Standalone foundation audio encoder (v1.1) replacing HTDemucs + multi-teacher stack in one pass."""
 
     def __init__(self, cfg: EncoderV1Config | None = None):
         super().__init__()
@@ -315,6 +410,7 @@ class EigenRhythmEncoderV1(nn.Module):
         self.frontend = StereoMultiResFrontend(
             sample_rate=c.sample_rate,
             hop_length=c.hop_length,
+            n_fft=c.n_fft,
             n_mels_mid=c.n_mels_mid,
             n_mels_side=c.n_mels_side,
             n_cqt_bins=c.n_cqt_bins,
@@ -328,10 +424,32 @@ class EigenRhythmEncoderV1(nn.Module):
         self.register_buffer("rope_sin", sin, persistent=False)
 
         self.layers = nn.ModuleList([
-            RoPEConformerBlock(c.d_model, c.n_heads, c.ffn_dim, c.conv_kernel, c.dropout)
+            RoPEConformerBlock(
+                c.d_model,
+                c.n_heads,
+                c.ffn_dim,
+                c.conv_kernel,
+                c.dropout,
+                use_qk_norm=c.use_qk_norm,
+            )
             for _ in range(c.n_layers)
         ])
         self.final_norm = nn.LayerNorm(c.d_model)
+
+        # Per-head learned WavLM/MERT-style softmax layer-weighting (L floats per target head!)
+        self.use_layer_weighting = bool(c.use_layer_weighting)
+        if self.use_layer_weighting:
+            self.layer_w_stream = PerHeadLayerWeighting(c.n_layers)
+            self.layer_w_gate = PerHeadLayerWeighting(c.n_layers)
+            self.layer_w_mulan = PerHeadLayerWeighting(c.n_layers)
+            self.layer_w_cf = PerHeadLayerWeighting(c.n_layers)
+            self.layer_w_dynamics = PerHeadLayerWeighting(c.n_layers)
+        else:
+            self.layer_w_stream = None
+            self.layer_w_gate = None
+            self.layer_w_mulan = None
+            self.layer_w_cf = None
+            self.layer_w_dynamics = None
 
         # 1. 5-Stream Disentangled Temporal Sub-Token Head (mix, drums, bass, other, vocals) x K=6
         self.stream_queries = nn.Parameter(torch.randn(c.n_streams, c.d_model) / math.sqrt(c.d_model))
@@ -362,7 +480,7 @@ class EigenRhythmEncoderV1(nn.Module):
             nn.Linear(c.d_model, c.mulan_dim),
         )
 
-        # 4. Global CF taste-aligned 256-d track embedding head
+        # 4. Global CF taste-aligned MRL-nested [64, 128, 256] track embedding head
         cf_in = 2 * c.d_model + c.n_streams * c.compact_dim + 4
         self.cf_head = nn.Sequential(
             nn.LayerNorm(cf_in),
@@ -385,13 +503,24 @@ class EigenRhythmEncoderV1(nn.Module):
             nn.Linear(c.d_model // 4, c.trajectory_dim),
         )
 
-        # Optional Stage 1/Stage 2 training-only heads (never needed at ONNX inference)
-        self.teacher_proj: TeacherDistillProjector | None = (
-            TeacherDistillProjector(c.compact_dim, c.n_streams, c.teacher_n_groups, c.teacher_omar_dim)
-            if c.with_teacher_heads
-            else None
-        )
-        self.svd_head = nn.Linear(c.cf_dim, c.svd_dim, bias=False) if c.with_teacher_heads else None
+        # Optional Stage 1 / Stage 2 training-only teacher adaptor heads (NEVER in ONNX serving graph!)
+        if c.with_teacher_heads:
+            self.teacher_proj: TeacherDistillProjector | None = TeacherDistillProjector(
+                c.compact_dim, c.n_streams, c.teacher_n_groups, c.teacher_omar_dim
+            )
+            self.clap2_teacher_head: nn.Module | None = nn.Sequential(
+                nn.LayerNorm(2 * c.d_model),
+                nn.Linear(2 * c.d_model, c.teacher_clap2_dim),
+            )
+            self.mert_teacher_head: MERTTeacherProjector | None = MERTTeacherProjector(
+                2 * c.d_model, n_groups=c.teacher_mert_groups, teacher_dim=c.teacher_mert_dim
+            )
+            self.svd_head: nn.Linear | None = nn.Linear(c.cf_dim, c.svd_dim, bias=False)
+        else:
+            self.teacher_proj = None
+            self.clap2_teacher_head = None
+            self.mert_teacher_head = None
+            self.svd_head = None
 
     def _segment_reshape(self, x: torch.Tensor, k: int) -> torch.Tensor:
         """Partition `(B, T, D)` evenly into `(B, K, W, D)` with clean tail pad if T % K != 0."""
@@ -404,6 +533,26 @@ class EigenRhythmEncoderV1(nn.Module):
             T = T + pad_n
         return x.reshape(B, k, T // k, D)
 
+    def _stream_attend(self, h_seq: torch.Tensor, k: int) -> torch.Tensor:
+        """Pool `(B, T, D)` into 5 disentangled streams over `K` segments -> `(B, 5, K, D)`."""
+        h_seg = self._segment_reshape(h_seq, k)  # (B, K, W, d_model)
+        q_scale = 1.0 / math.sqrt(self.cfg.d_model)
+        att_logits = torch.matmul(h_seg, self.stream_queries.transpose(0, 1)) * q_scale
+        att_w = torch.softmax(att_logits, dim=2)
+        return torch.matmul(att_w.transpose(-2, -1), h_seg).transpose(1, 2).contiguous()
+
+    def get_layer_weights(self) -> dict[str, list[float]]:
+        """Inspect learned softmax layer weights per serving head (diagnostic / interpretability)."""
+        if not self.use_layer_weighting:
+            return {}
+        return {
+            "stream": [round(float(v), 4) for v in self.layer_w_stream.weights().detach().cpu()],
+            "gate": [round(float(v), 4) for v in self.layer_w_gate.weights().detach().cpu()],
+            "mulan": [round(float(v), 4) for v in self.layer_w_mulan.weights().detach().cpu()],
+            "cf": [round(float(v), 4) for v in self.layer_w_cf.weights().detach().cpu()],
+            "dynamics": [round(float(v), 4) for v in self.layer_w_dynamics.weights().detach().cpu()],
+        }
+
     def forward_serving(
         self, audio: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -413,7 +562,7 @@ class EigenRhythmEncoderV1(nn.Module):
             stream_compact: `(B, 5, K=6, 256)` L2-normalized
             stem_active:    `(B, K=6, 4)` probabilities in `[0, 1]`
             mulan_emb:      `(B, 512)` L2-normalized
-            cf_emb:         `(B, 256)` L2-normalized
+            cf_emb:         `(B, 256)` L2-normalized (MRL-nested `[64, 128, 256]` prefixes!)
             dynamics_16:    `(B, 16)`
             trajectory:     `(B, 6)`
         """
@@ -442,19 +591,24 @@ class EigenRhythmEncoderV1(nn.Module):
             cos, sin = _build_rope_cache(h.shape[1], c.d_model // c.n_heads)
             cos, sin = cos.to(h.device, h.dtype), sin.to(h.device, h.dtype)
 
+        layer_outs: list[torch.Tensor] = []
         for blk in self.layers:
             h = blk(h, cos, sin)
-        h = self.final_norm(h)  # (B, T_seq, d_model)
+            layer_outs.append(h)
+
+        if self.use_layer_weighting:
+            stacked = torch.stack(layer_outs, dim=1)  # (B, L, T_seq, d_model)
+            h_stream = self.final_norm(self.layer_w_stream(stacked))
+            h_gate = self.final_norm(self.layer_w_gate(stacked))
+            h_mulan = self.final_norm(self.layer_w_mulan(stacked))
+            h_cf = self.final_norm(self.layer_w_cf(stacked))
+            h_dyn = self.final_norm(self.layer_w_dynamics(stacked))
+        else:
+            h_last = self.final_norm(h)
+            h_stream = h_gate = h_mulan = h_cf = h_dyn = h_last
 
         # 1. 5-Stream Disentangled Attentive Pooling inside each of the K=6 temporal windows
-        h_seg = self._segment_reshape(h, K)  # (B, K, W, d_model)
-        q_scale = 1.0 / math.sqrt(c.d_model)
-        # (B, K, W, d_model) @ (d_model, 5) -> (B, K, W, 5)
-        att_logits = torch.matmul(h_seg, self.stream_queries.transpose(0, 1)) * q_scale
-        att_w = torch.softmax(att_logits, dim=2)  # softmax over W frames inside each segment
-        # Weighted sum over W -> (B, K, 5, d_model) -> (B, 5, K, d_model)
-        stream_h = torch.matmul(att_w.transpose(-2, -1), h_seg).transpose(1, 2).contiguous()
-
+        stream_h = self._stream_attend(h_stream, K)  # (B, 5, K, d_model)
         stream_raw = torch.stack(
             [proj(stream_h[:, s]) for s, proj in enumerate(self.stream_projs)], dim=1
         )  # (B, 5, K, compact_dim)
@@ -467,7 +621,8 @@ class EigenRhythmEncoderV1(nn.Module):
         # 2. Per-stem, per-token RMS activity gates (4 stems: drums, bass, other, vocals)
         # Use relative per-segment loudness (clip-mean subtracted) so stem_active is strictly
         # loudness-invariant while dynamics_head below keeps true raw loudness in aux_global.
-        stems_only_h = stream_h[:, 1:5]  # (B, 4, K, d_model)
+        gate_stream_h = self._stream_attend(h_gate, K) if self.use_layer_weighting else stream_h
+        stems_only_h = gate_stream_h[:, 1:5]  # (B, 4, K, d_model)
         aux_seg_rel = torch.cat(
             [aux_seg[:, :, 0:1] - aux_seg[:, :, 0:1].mean(dim=1, keepdim=True), aux_seg[:, :, 1:]],
             dim=-1,
@@ -478,19 +633,21 @@ class EigenRhythmEncoderV1(nn.Module):
         stem_active = torch.sigmoid(stem_active_logits)
         stem_active_chunk = stem_active.mean(dim=1)  # (B, 4)
 
-        # Global sequence attentive stats
-        g_pool = self.global_pool(h)  # (B, 2 * d_model)
+        # Global sequence attentive stats (per head family via learned layer weights)
+        g_mulan = self.global_pool(h_mulan)  # (B, 2 * d_model)
+        g_cf = self.global_pool(h_cf) if self.use_layer_weighting else g_mulan
+        g_dyn = self.global_pool(h_dyn) if self.use_layer_weighting else g_mulan
 
         # 3. MuQ-MuLan 512-d music-text aligned embedding
-        mulan_emb = F.normalize(self.mulan_head(g_pool), dim=-1)  # (B, 512)
+        mulan_emb = F.normalize(self.mulan_head(g_mulan), dim=-1)  # (B, 512)
 
-        # 4. Global CF taste-aligned 256-d track embedding
+        # 4. Global CF taste-aligned 256-d MRL-nested [64, 128, 256] track embedding
         stream_summary = stream_compact.mean(dim=2).reshape(h.shape[0], -1)  # (B, 5 * 256)
-        cf_in = torch.cat([g_pool, stream_summary, stem_active_chunk], dim=-1)
+        cf_in = torch.cat([g_cf, stream_summary, stem_active_chunk], dim=-1)
         cf_emb = F.normalize(self.cf_head(cf_in), dim=-1)  # (B, 256)
 
         # 5. Intra-track structural / dynamicity heads
-        dynamics_16 = self.dynamics_head(torch.cat([g_pool, aux_global], dim=-1))  # (B, 16)
+        dynamics_16 = self.dynamics_head(torch.cat([g_dyn, aux_global], dim=-1))  # (B, 16)
 
         # Direct differentiable universal trajectory scalars (refined via bounded residual MLP)
         mix_k = stream_compact[:, 0]  # (B, K, 256), unit-norm
@@ -507,7 +664,7 @@ class EigenRhythmEncoderV1(nn.Module):
             [bar_switchup, section_evolution, peak_drop_jump, stem_breathing, crest_punch, stereo_width],
             dim=-1,
         )  # (B, 6)
-        traj_delta = 0.25 * torch.tanh(self.trajectory_delta(torch.cat([g_pool, traj_raw], dim=-1)))
+        traj_delta = 0.25 * torch.tanh(self.trajectory_delta(torch.cat([g_dyn, traj_raw], dim=-1)))
         trajectory = traj_raw + traj_delta
 
         out: dict[str, torch.Tensor] = {
@@ -516,7 +673,7 @@ class EigenRhythmEncoderV1(nn.Module):
             "stem_active": stem_active,                # (B, K=6, 4)
             "stem_active_chunk": stem_active_chunk,    # (B, 4)
             "mulan_emb": mulan_emb,                    # (B, 512)
-            "cf_emb": cf_emb,                          # (B, 256)
+            "cf_emb": cf_emb,                          # (B, 256) (MRL nested [64, 128, 256])
             "dynamics_16": dynamics_16,                # (B, 16)
             "trajectory": trajectory,                  # (B, 6)
         }
@@ -525,6 +682,11 @@ class EigenRhythmEncoderV1(nn.Module):
             t_grp, t_mean = self.teacher_proj(stream_compact)
             out["stream_teacher_groups"] = t_grp  # (B, 5, K=6, 3, 1024)
             out["stream_teacher"] = t_mean        # (B, 5, K=6, 1024)
+        if return_teacher and self.clap2_teacher_head is not None:
+            out["clap2_teacher"] = F.normalize(self.clap2_teacher_head(g_mulan), dim=-1)  # (B, 512)
+        if return_teacher and self.mert_teacher_head is not None:
+            g_stream = self.global_pool(h_stream)
+            out["mert_teacher_groups"] = self.mert_teacher_head(g_stream)  # (B, 3, 1024)
         if return_teacher and self.svd_head is not None:
             out["cf_svd"] = F.normalize(self.svd_head(cf_emb), dim=-1)  # (B, 64)
         return out
@@ -533,10 +695,9 @@ class EigenRhythmEncoderV1(nn.Module):
         """Return exact parameter counts split by serving backbone vs training-only teacher heads."""
         total = sum(p.numel() for p in self.parameters())
         teacher_only = 0
-        if self.teacher_proj is not None:
-            teacher_only += sum(p.numel() for p in self.teacher_proj.parameters())
-        if self.svd_head is not None:
-            teacher_only += sum(p.numel() for p in self.svd_head.parameters())
+        for mod in (self.teacher_proj, self.clap2_teacher_head, self.mert_teacher_head, self.svd_head):
+            if mod is not None:
+                teacher_only += sum(p.numel() for p in mod.parameters())
         serving = total - teacher_only
         backbone = sum(p.numel() for p in self.layers.parameters())
         stem = sum(p.numel() for p in self.stem.parameters()) + sum(p.numel() for p in self.frontend.parameters())
@@ -565,7 +726,7 @@ class EncoderV1ServingWrapper(nn.Module):
 
 
 def build_encoder_v1(tier: str = "base", *, with_teacher_heads: bool = True) -> EigenRhythmEncoderV1:
-    """Factory helper for `base` (~113M serving params) and `nano` (~17.5M serving params)."""
+    """Factory helper for `base` (~115M serving params) and `nano` (~18M serving params)."""
     t = tier.strip().lower()
     if t == "base":
         return EigenRhythmEncoderV1(EncoderV1Config.base(with_teacher_heads=with_teacher_heads))

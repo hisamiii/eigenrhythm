@@ -23,7 +23,7 @@ from pathlib import Path
 import numpy as np
 import soundfile as sf
 import torch
-from torch.utils.data import Dataset, IterableDataset
+from torch.utils.data import Dataset, IterableDataset, Sampler
 
 from eigenrhythm.encoder_v1.augs import DomainInvarianceAugmentor, random_crop_or_shift
 from eigenrhythm.encoder_v1.frontend import CHUNK_SAMPLES, SAMPLE_RATE
@@ -306,7 +306,19 @@ def build_mtg_jamendo_manifest(
 def _load_teacher_npz(path: str | Path) -> dict[str, torch.Tensor]:
     with np.load(path, allow_pickle=False) as d:
         out: dict[str, torch.Tensor] = {}
-        for k in ("omar_mix", "omar_stems", "stem_active", "mulan", "dynamics", "trajectory"):
+        for k in (
+            "omar_mix",
+            "omar_mix_whitened",
+            "omar_stems",
+            "stem_active",
+            "mulan",
+            "mulan_whitened",
+            "clap2",
+            "clap2_whitened",
+            "mert",
+            "dynamics",
+            "trajectory",
+        ):
             if k in d.files:
                 out[k] = torch.from_numpy(np.array(d[k], dtype=np.float32))
         return out
@@ -424,6 +436,13 @@ class EmbeddingsV2TeacherDataset(Dataset):
         self.omar_stems = np.load(self.v2_dir / "omar_stems.npy", mmap_mode="r")        # (N, S, 4, G, 1024)
         self.stem_active = np.load(self.v2_dir / "stem_active.npy", mmap_mode="r")      # (N, S, 4)
         self.dynamics = np.load(self.v2_dir / "dynamics.npy", mmap_mode="r")            # (N, S, 16)
+        # Optional v1.1 verified teachers (CLAP2-L whitened & MERT-v1-330M layer groups)
+        clap2_p = self.v2_dir / "clap2_l_whitened.npy"
+        if not clap2_p.exists():
+            clap2_p = self.v2_dir / "clap2_l.npy"
+        self.clap2 = np.load(clap2_p, mmap_mode="r") if clap2_p.exists() else None
+        mert_p = self.v2_dir / "mert_330m.npy"
+        self.mert = np.load(mert_p, mmap_mode="r") if mert_p.exists() else None
 
         # Load legacy MuQ-MuLan vectors aligned by key
         self.mulan_by_key: dict[str, np.ndarray] = {}
@@ -463,16 +482,23 @@ class EmbeddingsV2TeacherDataset(Dataset):
         )
         if self.augmentor is not None:
             wav = self.augmentor(wav)
+        teachers = {
+            "omar_mix": torch.from_numpy(np.array(self.omar_temporal[row, sec_i], dtype=np.float32)),
+            "omar_stems": torch.from_numpy(np.array(self.omar_stems[row, sec_i], dtype=np.float32)),
+            "stem_active": torch.from_numpy(np.array(self.stem_active[row, sec_i], dtype=np.float32)),
+            "dynamics": torch.from_numpy(np.array(self.dynamics[row, sec_i], dtype=np.float32)),
+            "mulan": torch.from_numpy(np.array(self.mulan_by_key[key][sec_i], dtype=np.float32)),
+        }
+        if self.clap2 is not None:
+            c2 = self.clap2[row, sec_i] if self.clap2.ndim == 3 else self.clap2[row]
+            teachers["clap2"] = torch.from_numpy(np.array(c2, dtype=np.float32))
+        if self.mert is not None:
+            mt = self.mert[row, sec_i] if self.mert.ndim == 4 else self.mert[row]
+            teachers["mert"] = torch.from_numpy(np.array(mt, dtype=np.float32))
         return {
             "track_id": f"{key}:s{sec_i}",
             "audio": wav,
-            "teachers": {
-                "omar_mix": torch.from_numpy(np.array(self.omar_temporal[row, sec_i], dtype=np.float32)),
-                "omar_stems": torch.from_numpy(np.array(self.omar_stems[row, sec_i], dtype=np.float32)),
-                "stem_active": torch.from_numpy(np.array(self.stem_active[row, sec_i], dtype=np.float32)),
-                "dynamics": torch.from_numpy(np.array(self.dynamics[row, sec_i], dtype=np.float32)),
-                "mulan": torch.from_numpy(np.array(self.mulan_by_key[key][sec_i], dtype=np.float32)),
-            },
+            "teachers": teachers,
         }
 
 
@@ -669,3 +695,256 @@ def pack_audio_teacher_shards(
         if on_progress is not None:
             on_progress(min(start + len(batch), len(records)), len(records))
     return shards
+
+
+# ---------------------------------------------------------------------------
+# DINO-Style `e-means` Cluster-Balanced Curation & Hard-Negative Loader (v1.1)
+# ---------------------------------------------------------------------------
+
+
+def fit_emeans_clusters(
+    embeddings: np.ndarray,
+    k: int,
+    *,
+    n_iter: int = 20,
+    batch_size: int = 4096,
+    seed: int = 7,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Fit spherical k-means / `faiss.contrib.e_means` clusters for DINO-style dataset curation.
+
+    Uses `faiss.contrib.e_means` (or `faiss.Kmeans`) when `faiss` is installed, falling back to a
+    deterministic mini-batch spherical k-means implementation in pure NumPy/PyTorch so zero extra
+    dependencies are required.
+
+    Returns:
+        cluster_ids: `(N,)` int64 cluster assignments in `[0, k_eff)`
+        centroids: `(k_eff, D)` unit-norm float32 centroids
+    """
+    arr = np.asarray(embeddings, dtype=np.float32)
+    if arr.ndim != 2 or arr.shape[0] == 0:
+        raise ValueError(f"Expected non-empty 2D embeddings, got shape {arr.shape}")
+    N, D = arr.shape
+    k_eff = max(1, min(int(k), N))
+    norms = np.linalg.norm(arr, axis=1, keepdims=True)
+    X = np.ascontiguousarray(arr / np.maximum(norms, 1e-8), dtype=np.float32)
+
+    if k_eff == 1:
+        c0 = X.mean(axis=0, keepdims=True)
+        c0 /= np.maximum(np.linalg.norm(c0, axis=1, keepdims=True), 1e-8)
+        return np.zeros(N, dtype=np.int64), c0.astype(np.float32)
+
+    # Fast path: FAISS `e_means` (arXiv:2611.09501) or `faiss.Kmeans` if installed
+    try:
+        import faiss  # type: ignore[import-not-found]
+
+        if hasattr(faiss, "contrib") and hasattr(faiss.contrib, "e_means"):
+            centroids, _ = faiss.contrib.e_means.emeans(
+                X, k_eff, niter=int(n_iter), spherical=True, seed=int(seed)
+            )
+            centroids = np.asarray(centroids, dtype=np.float32)
+        else:
+            km = faiss.Kmeans(D, k_eff, niter=int(n_iter), spherical=True, seed=int(seed), verbose=False)
+            km.train(X)
+            centroids = np.asarray(km.centroids, dtype=np.float32)
+        centroids /= np.maximum(np.linalg.norm(centroids, axis=1, keepdims=True), 1e-8)
+        idx = faiss.IndexFlatIP(D)
+        idx.add(centroids)
+        _, assign = idx.search(X, 1)
+        return assign[:, 0].astype(np.int64), centroids.astype(np.float32)
+    except Exception:  # noqa: BLE001
+        pass
+
+    # Pure NumPy/PyTorch mini-batch spherical k-means fallback (k-means++ seeding + empty re-seed)
+    rng = np.random.default_rng(seed)
+    X_t = torch.from_numpy(X)
+
+    # Fast k-means++ seeding over a bounded subsample for O(k * D) speed
+    sub_n = min(N, max(k_eff * 8, 4096))
+    sub_idx = rng.choice(N, size=sub_n, replace=False) if sub_n < N else np.arange(N)
+    X_sub = X[sub_idx]
+    cents = np.empty((k_eff, D), dtype=np.float32)
+    cents[0] = X_sub[int(rng.integers(0, sub_n))]
+    min_dist = np.full(sub_n, np.inf, dtype=np.float32)
+    for ci in range(1, k_eff):
+        d_new = np.maximum(0.0, 1.0 - X_sub @ cents[ci - 1])
+        min_dist = np.minimum(min_dist, d_new)
+        probs = min_dist.astype(np.float64)
+        s = probs.sum()
+        if s <= 1e-12:
+            pick = int(rng.integers(0, sub_n))
+        else:
+            pick = int(rng.choice(sub_n, p=probs / s))
+        cents[ci] = X_sub[pick]
+
+    C_t = torch.from_numpy(cents)
+    bs = min(N, max(int(batch_size), k_eff * 2))
+    counts = torch.ones(k_eff, dtype=torch.float32)
+
+    for it in range(max(1, int(n_iter))):
+        if bs < N:
+            sel = torch.from_numpy(rng.choice(N, size=bs, replace=False))
+            xb = X_t[sel]
+        else:
+            xb = X_t
+        sims = xb @ C_t.T  # (bs, k_eff)
+        best_c = sims.argmax(dim=1)
+
+        # Accumulate mini-batch updates + empty-cluster donor re-seeding
+        sums = torch.zeros_like(C_t)
+        sums.index_add_(0, best_c, xb)
+        b_cnt = torch.bincount(best_c, minlength=k_eff).float()
+        non_empty = b_cnt > 0
+        if non_empty.any():
+            lr_c = (b_cnt[non_empty] / (counts[non_empty] + b_cnt[non_empty])).unsqueeze(1)
+            mean_b = sums[non_empty] / b_cnt[non_empty].unsqueeze(1)
+            C_t[non_empty] = (1.0 - lr_c) * C_t[non_empty] + lr_c * mean_b
+            counts[non_empty] += b_cnt[non_empty]
+        # Re-seed any empty cluster to the worst-covered point in the batch
+        empty_ids = torch.where(~non_empty)[0]
+        if len(empty_ids) > 0 and it < max(1, int(n_iter)) - 1:
+            worst = sims.amax(dim=1).argsort()[: len(empty_ids)]
+            C_t[empty_ids] = xb[worst]
+            counts[empty_ids] = 1.0
+        C_t = torch.nn.functional.normalize(C_t, dim=-1)
+
+    # Final exact assignment over full dataset in chunks
+    assign_out = np.empty(N, dtype=np.int64)
+    for i0 in range(0, N, 8192):
+        i1 = min(N, i0 + 8192)
+        assign_out[i0:i1] = (X_t[i0:i1] @ C_t.T).argmax(dim=1).numpy()
+    return assign_out, C_t.numpy().astype(np.float32)
+
+
+def deduplicate_by_cluster(
+    embeddings: np.ndarray,
+    cluster_ids: np.ndarray,
+    *,
+    cos_threshold: float = 0.985,
+) -> np.ndarray:
+    """Greedy within-cluster near-duplicate removal returning boolean keep mask `(N,)`."""
+    arr = np.asarray(embeddings, dtype=np.float32)
+    N = arr.shape[0]
+    X = arr / np.maximum(np.linalg.norm(arr, axis=1, keepdims=True), 1e-8)
+    cids = np.asarray(cluster_ids, dtype=np.int64)
+    keep = np.ones(N, dtype=bool)
+    by_c: dict[int, list[int]] = {}
+    for i, c in enumerate(cids.tolist()):
+        by_c.setdefault(c, []).append(i)
+    for idxs in by_c.values():
+        if len(idxs) <= 1:
+            continue
+        kept_local: list[int] = []
+        for idx in idxs:
+            if not kept_local:
+                kept_local.append(idx)
+                continue
+            sims = X[kept_local] @ X[idx]
+            if float(sims.max()) >= float(cos_threshold):
+                keep[idx] = False
+            else:
+                kept_local.append(idx)
+    return keep
+
+
+def compute_cluster_balanced_weights(
+    cluster_ids: np.ndarray,
+    *,
+    beta: float = 0.15,
+    keep_mask: np.ndarray | None = None,
+) -> np.ndarray:
+    """Compute DINO-style inverse-power cluster-balanced sampling weights `w_i ~ |c_i|^(beta - 1)`.
+
+    - `beta = 0.0`: strictly uniform probability per non-empty cluster (maximum niche boost)
+    - `beta = 0.15` (default): gentle inverse-power balancing preventing both mainstream dominance
+      and singleton-noise oversampling
+    - `beta = 1.0`: uniform probability per track
+    """
+    cids = np.asarray(cluster_ids, dtype=np.int64)
+    N = len(cids)
+    if N == 0:
+        return np.zeros(0, dtype=np.float64)
+    mask = np.ones(N, dtype=bool) if keep_mask is None else np.asarray(keep_mask, dtype=bool)
+    if not mask.any():
+        return np.zeros(N, dtype=np.float64)
+
+    active_c = cids[mask]
+    uniq, counts = np.unique(active_c, return_counts=True)
+    count_map = dict(zip(uniq.tolist(), counts.tolist()))
+    weights = np.zeros(N, dtype=np.float64)
+    exp = float(beta) - 1.0
+    for i in np.where(mask)[0]:
+        c_sz = count_map[int(cids[i])]
+        weights[i] = float(c_sz) ** exp
+    w_sum = weights.sum()
+    if w_sum > 0:
+        weights /= w_sum
+    return weights
+
+
+class ClusterBalancedCuratedSampler(Sampler[int]):
+    """DINO-style `e-means` cluster-balanced PyTorch `Sampler` for FMA + Jamendo + LB curation.
+
+    Ensures mainstream genres never drown out underground niches, with optional cluster-local
+    hard-negative batch grouping (`cluster_batch_frac > 0`) for Stage 2 SigLIP training.
+    """
+
+    def __init__(
+        self,
+        cluster_ids: np.ndarray,
+        *,
+        num_samples: int | None = None,
+        beta: float = 0.15,
+        keep_mask: np.ndarray | None = None,
+        seed: int = 7,
+    ):
+        self.cluster_ids = np.asarray(cluster_ids, dtype=np.int64)
+        self.beta = float(beta)
+        self.seed = int(seed)
+        self.epoch = 0
+        self.weights = compute_cluster_balanced_weights(
+            self.cluster_ids, beta=self.beta, keep_mask=keep_mask
+        )
+        self.valid_indices = np.where(self.weights > 0.0)[0]
+        self.num_samples = int(num_samples) if num_samples is not None else int(len(self.valid_indices))
+        self._by_cluster: dict[int, np.ndarray] = {}
+        for c in np.unique(self.cluster_ids[self.valid_indices]):
+            self._by_cluster[int(c)] = self.valid_indices[self.cluster_ids[self.valid_indices] == c]
+
+    def set_epoch(self, epoch: int) -> None:
+        self.epoch = int(epoch)
+
+    def sample_cluster_hard_negative_batch(
+        self,
+        batch_size: int,
+        *,
+        clusters_per_batch: int = 4,
+        seed: int | None = None,
+    ) -> list[int]:
+        """Draw a cluster-local hard-negative minibatch (multiple items from `clusters_per_batch` clusters)."""
+        rng = np.random.default_rng(self.seed + self.epoch if seed is None else seed)
+        c_keys = np.array(sorted(self._by_cluster.keys()), dtype=np.int64)
+        c_probs = np.array([len(self._by_cluster[int(c)]) ** self.beta for c in c_keys], dtype=np.float64)
+        c_probs /= c_probs.sum() + 1e-12
+        k_c = max(1, min(int(clusters_per_batch), len(c_keys)))
+        chosen_c = rng.choice(c_keys, size=k_c, replace=False, p=c_probs)
+        per_c = max(1, int(batch_size) // k_c)
+        batch: list[int] = []
+        for ci, c in enumerate(chosen_c):
+            members = self._by_cluster[int(c)]
+            need = int(batch_size) - len(batch) if ci == k_c - 1 else per_c
+            picked = rng.choice(members, size=need, replace=len(members) < need)
+            batch.extend(int(x) for x in picked)
+        return batch[: int(batch_size)]
+
+    def __iter__(self) -> Iterator[int]:
+        rng = np.random.default_rng(self.seed + self.epoch)
+        self.epoch += 1
+        if len(self.valid_indices) == 0 or self.num_samples <= 0:
+            return iter([])
+        probs = self.weights[self.valid_indices]
+        probs = probs / (probs.sum() + 1e-12)
+        drawn = rng.choice(self.valid_indices, size=self.num_samples, replace=True, p=probs)
+        return iter(int(i) for i in drawn.tolist())
+
+    def __len__(self) -> int:
+        return self.num_samples

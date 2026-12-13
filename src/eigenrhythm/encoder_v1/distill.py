@@ -1,38 +1,157 @@
-"""Two-Stage Training & Distillation Pipeline for EigenRhythmEncoderV1.
+"""Two-Stage Training & Distillation Pipeline for EigenRhythmEncoderV1 (v1.1).
 
-Stage 1 (`AM-RADIO`-style Multi-Teacher Distillation):
-  - Joint cosine + smooth-L1 distillation against:
-      1. `OMAR-RQ` full-mix `K=6` temporal x `G=3` depth-group (`1024-d`) embeddings
-      2. `HTDemucs` 4-stem `OMAR-RQ` (`drums, bass, other, vocals`) embeddings, strictly masked by
-         ground-truth `stem_active` so silent stems never corrupt stem projections
-      3. `MuQ-MuLan` 512-d music-text embeddings
-      4. Ground-truth `HTDemucs` stem RMS activity gates (BCE + MSE) so instrumental tracks yield
-         `vocal_activity ~= 0` with zero `HTDemucs` at inference
-      5. 16-d dynamics + 6-d universal structural trajectory scalars (Smooth-L1)
-      6. Compact-space relational geometry preservation (pairwise cosine affinity inside the 256-d
-         serving bottleneck matches the teacher cosine affinity matrix)
-  - Per-teacher homoscedastic uncertainty weighting (`exp(-s_i) * L_i + s_i`, clamped) so no single
-    teacher dominates gradient magnitude.
+Stage 1 (`AM-RADIO`-style Verified Multi-Teacher Distillation):
+  - Verified Phase 6f->7 teacher ensemble (NO `CLAP-music`, NO `Meta Audiobox Aesthetics`):
+      1. `MuQ-MuLan` (`512-d`, whitened) -> serving head `mulan_emb`
+      2. `CLAP2-L` (`laion/clap2-large-audioxl-s1B`, `512-d` whitened `drop_pc1=True, power=0.50`)
+         -> Stage 1 head `clap2_teacher`
+      3. `MERT-v1-330M` (`3` layer groups x `1024-d`) -> Stage 1 head `mert_teacher_groups`
+      4. Loudness-clean `OMAR-RQ` full-mix (`K=6 x G=3 x 1024`) + `HTDemucs` 4-stems (strictly
+         masked by ground-truth `stem_active`)
+      5. Ground-truth `HTDemucs` stem RMS activity gates (`0.65 * BCE + 0.35 * MSE`)
+      6. 16-d dynamics + 6-d universal structural trajectory scalars (`Smooth-L1`)
+      7. Compact-space relational geometry preservation (prioritizing `MuQ-MuLan` + `CLAP2-L` +
+         whitened `OMAR-RQ`)
+  - Per-teacher homoscedastic uncertainty weighting (`exp(-s_i) * L_i + 0.5*(s_i - lo)`, clamped).
 
-Stage 2 (End-to-End Global `ListenBrainz` `SigLIP` Taste Alignment + Stage 1 Acoustic Anchor):
-  - Graded pairwise `SigLIP` loss (`arXiv:2303.15343`) over global `ListenBrainz`
-    `similar-recordings` / `similar-artists` + `MusicBrainz` graph pairs (same-artist off-diagonal
-    pairs masked so they are never treated as false negatives).
+Stage 2 (End-to-End Global `ListenBrainz` `SigLIP` Taste Alignment + MRL `[64, 128, 256]` + Anchor):
+  - Matryoshka (`MRL`) nested `[64, 128, 256]` L2-normalized prefix `SigLIP` supervision on `cf_emb`
+    so downstream catalogs can index 64-d INT8 embeddings cleanly (`~64 MB / 1M tracks`).
   - Optional spectral PureSVD / ELSA macro-scene cosine anchor (`cf_svd` head).
   - Stage 1 acoustic anchor regularization on `stream_compact`, `stem_active`, `mulan_emb`, and
-    `dynamics_16` so global CF fine-tuning closes the MIR-to-RecSys gap WITHOUT forgetting
-    fine-grained timbre, vocal activity gating, or stem disentanglement.
+    `dynamics_16`.
+
+Optimization (`AdamW + WSD + EMA`):
+  - `build_wsd_lr_lambda` / `build_wsd_scheduler`: Warmup-Stable-Decay LR schedule enabling clean
+    anytime interruptible Colab checkpoints (replacing speculative `SF-NorMuon`).
+  - `ModelEMA`: Exponential Moving Average shadow weights for smooth distillation & serving parity.
 """
 
 from __future__ import annotations
 
+import copy
 import math
+from collections.abc import Callable
 
 import torch
 import torch.nn.functional as F
 from torch import nn
 
-from eigenrhythm.encoder_v1.model import EigenRhythmEncoderV1
+from eigenrhythm.encoder_v1.model import MRL_CF_DIMS, EigenRhythmEncoderV1, extract_mrl_prefixes
+
+
+# ---------------------------------------------------------------------------
+# 1. Optimization Utilities: WSD (Warmup-Stable-Decay) Scheduler & Model EMA
+# ---------------------------------------------------------------------------
+
+
+def build_wsd_lr_lambda(
+    warmup_steps: int,
+    total_steps: int,
+    *,
+    decay_frac: float = 0.15,
+    min_lr_ratio: float = 0.05,
+) -> Callable[[int], float]:
+    """Warmup-Stable-Decay (WSD) LR multiplier schedule for anytime-interruptible Colab training.
+
+    Phases over `[0, total_steps]`:
+      1. Warmup `[0, warmup_steps)`: linear ramp `1/warmup -> 1.0`
+      2. Stable `[warmup_steps, decay_start)`: constant `1.0` (optimal anytime checkpoint plateau)
+      3. Decay `[decay_start, total_steps]`: smooth cosine decay `1.0 -> min_lr_ratio`
+    """
+    warm = max(1, int(warmup_steps))
+    tot = max(warm + 1, int(total_steps))
+    df = min(0.5, max(0.01, float(decay_frac)))
+    min_r = min(1.0, max(0.0, float(min_lr_ratio)))
+    decay_steps = max(1, int(round(tot * df)))
+    decay_start = max(warm, tot - decay_steps)
+
+    def _lr_mult(step: int) -> float:
+        s = max(0, int(step))
+        if s < warm:
+            return float(s + 1) / float(warm)
+        if s < decay_start:
+            return 1.0
+        prog = min(1.0, float(s - decay_start) / float(max(1, tot - decay_start)))
+        return min_r + (1.0 - min_r) * 0.5 * (1.0 + math.cos(math.pi * prog))
+
+    return _lr_mult
+
+
+def build_wsd_scheduler(
+    optimizer: torch.optim.Optimizer,
+    *,
+    warmup_steps: int,
+    total_steps: int,
+    decay_frac: float = 0.15,
+    min_lr_ratio: float = 0.05,
+) -> torch.optim.lr_scheduler.LambdaLR:
+    """Create a `LambdaLR` implementing Warmup-Stable-Decay (WSD)."""
+    return torch.optim.lr_scheduler.LambdaLR(
+        optimizer,
+        lr_lambda=build_wsd_lr_lambda(
+            warmup_steps=warmup_steps,
+            total_steps=total_steps,
+            decay_frac=decay_frac,
+            min_lr_ratio=min_lr_ratio,
+        ),
+    )
+
+
+class ModelEMA:
+    """Exponential Moving Average (EMA) weight tracker with warmup-adjusted decay."""
+
+    def __init__(self, model: nn.Module, *, decay: float = 0.999):
+        self.decay = float(decay)
+        self.num_updates = 0
+        self.shadow: dict[str, torch.Tensor] = {
+            k: v.detach().clone()
+            for k, v in model.state_dict().items()
+            if isinstance(v, torch.Tensor)
+        }
+
+    def current_decay(self) -> float:
+        return min(self.decay, (1.0 + self.num_updates) / (10.0 + self.num_updates))
+
+    @torch.no_grad()
+    def update(self, model: nn.Module) -> float:
+        self.num_updates += 1
+        d = self.current_decay()
+        for k, v in model.state_dict().items():
+            if k not in self.shadow:
+                self.shadow[k] = v.detach().clone()
+                continue
+            src = v.detach()
+            dst = self.shadow[k]
+            if dst.device != src.device:
+                dst = dst.to(src.device)
+                self.shadow[k] = dst
+            if src.is_floating_point():
+                dst.mul_(d).add_(src, alpha=1.0 - d)
+            else:
+                dst.copy_(src)
+        return d
+
+    @torch.no_grad()
+    def copy_to(self, model: nn.Module) -> None:
+        model.load_state_dict(self.shadow, strict=False)
+
+    def state_dict(self) -> dict:
+        return {
+            "decay": self.decay,
+            "num_updates": self.num_updates,
+            "shadow": {k: v.detach().cpu() for k, v in self.shadow.items()},
+        }
+
+    def load_state_dict(self, state: dict) -> None:
+        self.decay = float(state.get("decay", self.decay))
+        self.num_updates = int(state.get("num_updates", 0))
+        self.shadow = {k: copy.deepcopy(v) for k, v in state.get("shadow", {}).items()}
+
+
+# ---------------------------------------------------------------------------
+# 2. Distillation & Relational Losses
+# ---------------------------------------------------------------------------
 
 
 def cosine_smooth_l1_loss(
@@ -85,21 +204,26 @@ def relational_affinity_loss(
 
 
 class AMRadioMultiTeacherLoss(nn.Module):
-    """Prior-calibrated uncertainty-weighted AM-RADIO multi-teacher distillation loss for Stage 1.
+    """Prior-calibrated uncertainty-weighted AM-RADIO multi-teacher distillation loss (v1.1).
 
-    Critical Phase 6d signal-math safeguards:
-      1. Prior teacher weights (`DEFAULT_TEACHER_WEIGHTS`) prioritize `mulan` (2.5) and
-         MuLan-primary `compact_rel` (1.5) over `mix_omar` (0.5) / `stem_omar` (0.5) so Stage 1
-         never spends 80% of its gradient budget matching raw OMAR-RQ's loudness PC1.
-      2. Tight `log_var_bounds=(-0.7, 1.5)` prevent an easy narrow-cone teacher from hijacking
-         uncertainty precision weights over an isotropic whitened teacher.
-      3. `compact_rel` preserves a MuQ-MuLan-primary (0.80) + OMAR (0.20) centered relational
-         affinity matrix instead of raw OMAR-RQ alone.
+    Verified Stage 1 teacher set (`MuQ-MuLan` + `CLAP2-L` + `MERT-v1-330M` + loudness-clean `OMAR-RQ`
+    mix & 4-stems). `CLAP-music` and `Meta Audiobox Aesthetics` are permanently excluded.
     """
 
-    TEACHER_KEYS = ("mix_omar", "stem_omar", "mulan", "stem_gate", "dynamics", "compact_rel")
+    TEACHER_KEYS = (
+        "mix_omar",
+        "stem_omar",
+        "mulan",
+        "clap2",
+        "mert",
+        "stem_gate",
+        "dynamics",
+        "compact_rel",
+    )
     DEFAULT_TEACHER_WEIGHTS: dict[str, float] = {
         "mulan": 2.5,
+        "clap2": 2.5,
+        "mert": 1.6,
         "compact_rel": 1.5,
         "stem_gate": 1.0,
         "dynamics": 0.6,
@@ -141,7 +265,6 @@ class AMRadioMultiTeacherLoss(nn.Module):
                 lv = self.log_vars[k].clamp(self.lo, self.hi)
                 prec = torch.exp(-lv)
                 eff_w = prior_w * prec
-                # Offset by -lo so uncertainty penalty stays >= 0 even when log_var < 0
                 term = eff_w * raw_l + 0.5 * prior_w * (lv - self.lo)
                 weights[k] = float(eff_w.detach().item())
             else:
@@ -156,13 +279,15 @@ class AMRadioMultiTeacherLoss(nn.Module):
         out: dict[str, torch.Tensor],
         targets: dict[str, torch.Tensor],
     ) -> tuple[torch.Tensor, dict[str, float]]:
-        """Compute Stage 1 multi-teacher distillation loss.
+        """Compute Stage 1 multi-teacher distillation loss over verified v1.1 teachers.
 
         Expected keys in `targets` (all float/bool tensors matching batch `B`):
-          - `omar_mix`: `(B, K=6, G=3, 1024)` or `(B, K=6, 1024)`
+          - `omar_mix`: `(B, K=6, G=3, 1024)` or `(B, K=6, 1024)` (loudness-clean)
           - `omar_stems`: `(B, 4, G=3, 1024)` or `(B, 4, K=6, G=3, 1024)`
           - `stem_active`: `(B, 4)` or `(B, K=6, 4)` float/bool ground-truth RMS activity gates
-          - `mulan`: `(B, 512)`
+          - `mulan` (or `mulan_whitened`): `(B, 512)`
+          - `clap2` (or `clap2_whitened`, optional for legacy callers): `(B, 512)` whitened CLAP2-L
+          - `mert` (optional for legacy callers): `(B, 3, 1024)` or `(B, 1024)` MERT-v1-330M
           - `dynamics`: `(B, 16)`
           - optional `trajectory`: `(B, 6)`
         """
@@ -184,7 +309,7 @@ class AMRadioMultiTeacherLoss(nn.Module):
 
         # 2. 4-stem OMAR-RQ distillation (masked strictly by active stems!)
         tgt_stems = targets["omar_stems"].float()
-        tgt_act = targets["stem_active"].float()  # (B, 4) or (B, K, 4)
+        tgt_act = targets["stem_active"].float()
         if tgt_act.ndim == 2:
             act_k = tgt_act.unsqueeze(1).expand(B, K, 4)
             act_chunk = tgt_act
@@ -193,16 +318,14 @@ class AMRadioMultiTeacherLoss(nn.Module):
             act_chunk = tgt_act.mean(dim=1)
 
         if tgt_stems.ndim == 4:
-            # Chunk-level 4-stem teacher (B, 4, G, 1024) — matches data/embeddings_v2/omar_stems!
-            pred_stems = t_grp[:, 1:5].mean(dim=2)  # (B, 4, G, 1024)
+            pred_stems = t_grp[:, 1:5].mean(dim=2)
             st_mask = (act_chunk > 0.1).unsqueeze(-1).expand(B, 4, G)
             l_stem = cosine_smooth_l1_loss(pred_stems, tgt_stems, mask=st_mask)
         elif tgt_stems.ndim == 5:
-            # Per-token 4-stem teacher (B, 4, K, G, 1024)
             st_mask = (act_k.transpose(1, 2) > 0.1).unsqueeze(-1).expand(B, 4, K, G)
             l_stem = cosine_smooth_l1_loss(t_grp[:, 1:5], tgt_stems, mask=st_mask)
         else:
-            pred_stems = t_mean[:, 1:5].mean(dim=2)  # (B, 4, 1024)
+            pred_stems = t_mean[:, 1:5].mean(dim=2)
             l_stem = cosine_smooth_l1_loss(pred_stems, tgt_stems, mask=(act_chunk > 0.1))
 
         # 3. MuQ-MuLan 512-d music-text distillation (prefers pre-whitened target when provided)
@@ -219,8 +342,13 @@ class AMRadioMultiTeacherLoss(nn.Module):
         if "trajectory" in targets and targets["trajectory"] is not None:
             l_dyn = l_dyn + 0.5 * F.smooth_l1_loss(out["trajectory"], targets["trajectory"].float(), beta=0.1)
 
-        # 6. Compact 256-d relational geometry preservation against MuQ-MuLan-primary + OMAR fusion
-        # (prevents compact serving bottleneck from collapsing onto raw OMAR-RQ loudness PC1!)
+        # 6. Verified Phase 6f-probes teachers: CLAP2-L (512-d whitened) & MERT-v1-330M (3 x 1024-d)
+        tgt_clap2 = targets.get("clap2_whitened", targets.get("clap2"))
+        has_clap2 = tgt_clap2 is not None and "clap2_teacher" in out
+        tgt_mert = targets.get("mert")
+        has_mert = tgt_mert is not None and "mert_teacher_groups" in out
+
+        # 7. Compact 256-d relational geometry preservation against semantic teachers + OMAR
         compact_mix_pool = out["stream_compact"][:, 0].mean(dim=1)  # (B, 256)
         mu_rel = tgt_mulan
         om_rel = targets.get("omar_mix_whitened", mix_teacher_pool).float()
@@ -231,12 +359,16 @@ class AMRadioMultiTeacherLoss(nn.Module):
             om_rel = om_rel - om_rel.mean(dim=0, keepdim=True)
         w_mu = self.compact_rel_mulan_weight
         w_om = max(0.0, 1.0 - w_mu)
-        fused_teacher_pool = torch.cat(
-            [w_mu * F.normalize(mu_rel, dim=-1), w_om * F.normalize(om_rel, dim=-1)], dim=-1
-        )
+        rel_parts = [w_mu * F.normalize(mu_rel, dim=-1), w_om * F.normalize(om_rel, dim=-1)]
+        if has_clap2:
+            c2_rel = tgt_clap2.float()
+            if self.center_relational_teachers and B >= 4:
+                c2_rel = c2_rel - c2_rel.mean(dim=0, keepdim=True)
+            rel_parts.append(0.65 * F.normalize(c2_rel, dim=-1))
+        fused_teacher_pool = torch.cat(rel_parts, dim=-1)
         l_rel = relational_affinity_loss(compact_mix_pool, fused_teacher_pool, center_teacher=False)
 
-        losses = {
+        losses: dict[str, torch.Tensor] = {
             "mix_omar": l_mix,
             "stem_omar": l_stem,
             "mulan": l_mulan,
@@ -244,23 +376,35 @@ class AMRadioMultiTeacherLoss(nn.Module):
             "dynamics": l_dyn,
             "compact_rel": l_rel,
         }
+        if has_clap2:
+            losses["clap2"] = cosine_smooth_l1_loss(out["clap2_teacher"], tgt_clap2.float())
+        if has_mert:
+            tm = tgt_mert.float()
+            if tm.ndim == 3:
+                losses["mert"] = cosine_smooth_l1_loss(out["mert_teacher_groups"], tm)
+            else:
+                losses["mert"] = cosine_smooth_l1_loss(out["mert_teacher_groups"].mean(dim=1), tm)
+
         total, weights = self._combine(losses)
         metrics = {f"loss_{k}": float(v.detach().item()) for k, v in losses.items()}
-        metrics.update({f"weight_{k}": w for k, w in weights.items()})
+        for k in self.TEACHER_KEYS:
+            if k in weights:
+                metrics[f"weight_{k}"] = weights[k]
+            else:
+                metrics[f"weight_{k}"] = 0.0
         metrics["loss_total"] = float(total.detach().item())
         return total, metrics
 
 
 class Stage2SigLIPTasteLoss(nn.Module):
-    """Stage 2 Global ListenBrainz SigLIP Taste Alignment + Stage 1 Acoustic Anchor Regularization.
+    """Stage 2 Global ListenBrainz SigLIP Taste Alignment + MRL `[64, 128, 256]` + Acoustic Anchor.
 
     Combines:
-      1. Graded pairwise SigLIP loss (`arXiv:2303.15343`) over `(z_a, z_b)` with graded targets
-         `y_ij in [0, 1]` and same-artist off-diagonal masking.
+      1. Matryoshka (`MRL`) nested `[64, 128, 256]` L2-normalized prefix graded pairwise SigLIP loss
+         (`arXiv:2303.15343`) over `(cf_emb_a[:d], cf_emb_b[:d])` with same-artist off-diagonal masking.
       2. Optional spectral PureSVD / ELSA macro-scene cosine anchor (`cf_svd` vs `svd_targets`).
       3. Stage 1 acoustic anchor regularization over `stream_compact`, `stem_active`, `mulan_emb`,
-         and `dynamics_16` so fine-tuning NEVER degrades timbre, stem disentanglement, or zero-shot
-         MuQ-MuLan vibe search.
+         and `dynamics_16`.
     """
 
     def __init__(
@@ -270,12 +414,23 @@ class Stage2SigLIPTasteLoss(nn.Module):
         init_bias: float = -2.0,
         anchor_weight: float = 1.0,
         svd_weight: float = 0.25,
+        mrl_dims: tuple[int, ...] = MRL_CF_DIMS,
+        mrl_weights: tuple[float, ...] | None = None,
     ):
         super().__init__()
         self.logit_scale = nn.Parameter(torch.tensor(math.log(init_scale), dtype=torch.float32))
         self.logit_bias = nn.Parameter(torch.tensor(float(init_bias), dtype=torch.float32))
         self.anchor_weight = float(anchor_weight)
         self.svd_weight = float(svd_weight)
+        self.mrl_dims = tuple(int(d) for d in mrl_dims)
+        if mrl_weights is None:
+            raw_w = [1.0 for _ in self.mrl_dims]
+        else:
+            if len(mrl_weights) != len(self.mrl_dims):
+                raise ValueError("mrl_weights must match length of mrl_dims")
+            raw_w = [float(w) for w in mrl_weights]
+        w_sum = sum(raw_w) or 1.0
+        self.mrl_weights = tuple(w / w_sum for w in raw_w)
 
     def siglip_loss(
         self,
@@ -322,6 +477,40 @@ class Stage2SigLIPTasteLoss(nn.Module):
         loss_neg = bce[neg_m].mean() if neg_m.any() else logits.sum() * 0.0
         return loss_pos + loss_neg
 
+    def mrl_siglip_loss(
+        self,
+        za_full: torch.Tensor,
+        zb_full: torch.Tensor,
+        *,
+        pair_weights: torch.Tensor | None = None,
+        artist_a: torch.Tensor | None = None,
+        artist_b: torch.Tensor | None = None,
+        y_matrix: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, dict[str, float]]:
+        """Matryoshka (`MRL`) nested `[64, 128, 256]` L2-normalized prefix SigLIP loss."""
+        pa = extract_mrl_prefixes(za_full, self.mrl_dims)
+        pb = extract_mrl_prefixes(zb_full, self.mrl_dims)
+        if not pa:
+            l0 = self.siglip_loss(
+                za_full, zb_full, pair_weights=pair_weights, artist_a=artist_a, artist_b=artist_b, y_matrix=y_matrix
+            )
+            return l0, {f"loss_siglip_d{za_full.shape[-1]}": float(l0.detach().item())}
+
+        total = None
+        w_acc = 0.0
+        per_dim: dict[str, float] = {}
+        for d, w in zip(self.mrl_dims, self.mrl_weights):
+            if d not in pa:
+                continue
+            ld = self.siglip_loss(
+                pa[d], pb[d], pair_weights=pair_weights, artist_a=artist_a, artist_b=artist_b, y_matrix=y_matrix
+            )
+            per_dim[f"loss_siglip_d{d}"] = float(ld.detach().item())
+            total = (w * ld) if total is None else (total + w * ld)
+            w_acc += w
+        assert total is not None
+        return total / max(w_acc, 1e-8), per_dim
+
     def acoustic_anchor_loss(
         self,
         out: dict[str, torch.Tensor],
@@ -348,7 +537,7 @@ class Stage2SigLIPTasteLoss(nn.Module):
         svd_target_a: torch.Tensor | None = None,
         svd_target_b: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, dict[str, float]]:
-        l_siglip = self.siglip_loss(
+        l_siglip, mrl_metrics = self.mrl_siglip_loss(
             out_a["cf_emb"],
             out_b["cf_emb"],
             pair_weights=pair_weights,
@@ -357,7 +546,7 @@ class Stage2SigLIPTasteLoss(nn.Module):
             y_matrix=y_matrix,
         )
         total = l_siglip
-        metrics: dict[str, float] = {"loss_siglip": float(l_siglip.detach().item())}
+        metrics: dict[str, float] = {"loss_siglip": float(l_siglip.detach().item()), **mrl_metrics}
 
         # Stage 1 acoustic anchor regularization
         if self.anchor_weight > 0.0 and (anchor_a is not None or anchor_b is not None):
@@ -399,9 +588,11 @@ def stage1_train_step(
     audio: torch.Tensor,
     targets: dict[str, torch.Tensor],
     *,
+    scheduler: torch.optim.lr_scheduler.LRScheduler | None = None,
+    ema: ModelEMA | None = None,
     grad_clip: float = 1.0,
 ) -> dict[str, float]:
-    """Run one Stage 1 multi-teacher distillation optimization step."""
+    """Run one Stage 1 multi-teacher distillation optimization step (with optional WSD + EMA)."""
     model.train()
     optimizer.zero_grad(set_to_none=True)
     out = model(audio, return_teacher=True)
@@ -412,6 +603,10 @@ def stage1_train_step(
             list(model.parameters()) + list(criterion.parameters()), grad_clip
         )
     optimizer.step()
+    if scheduler is not None:
+        scheduler.step()
+    if ema is not None:
+        metrics["ema_decay"] = float(ema.update(model))
     return metrics
 
 
@@ -428,9 +623,11 @@ def stage2_train_step(
     anchor_model: EigenRhythmEncoderV1 | None = None,
     svd_target_a: torch.Tensor | None = None,
     svd_target_b: torch.Tensor | None = None,
+    scheduler: torch.optim.lr_scheduler.LRScheduler | None = None,
+    ema: ModelEMA | None = None,
     grad_clip: float = 1.0,
 ) -> dict[str, float]:
-    """Run one Stage 2 global CF SigLIP alignment step with frozen Stage 1 acoustic anchor."""
+    """Run one Stage 2 global CF SigLIP + MRL alignment step (with optional WSD + EMA)."""
     model.train()
     optimizer.zero_grad(set_to_none=True)
     need_svd = svd_target_a is not None and svd_target_b is not None
@@ -461,4 +658,8 @@ def stage2_train_step(
             list(model.parameters()) + list(criterion.parameters()), grad_clip
         )
     optimizer.step()
+    if scheduler is not None:
+        scheduler.step()
+    if ema is not None:
+        metrics["ema_decay"] = float(ema.update(model))
     return metrics

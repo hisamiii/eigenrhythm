@@ -1,11 +1,12 @@
-"""Rich Stereo + Multi-Resolution Acoustic Front-End for EigenRhythmEncoderV1.
+"""Fused Single-STFT Stereo Acoustic Front-End for EigenRhythmEncoderV1 (v1.1).
 
 Takes stereo `(B, 2, T)` or mono `(B, T)` / `(B, 1, T)` 24 kHz audio chunks (15s = 360,000 samples)
-and extracts a 240-channel multi-resolution acoustic representation at 96 Hz (`hop_length=250` ->
-1,440 frames per 15s chunk, cleanly divisible by Conformer stride=6 into 240 tokens = 6 * 40):
+and extracts a 240-channel acoustic representation at 96 Hz (`hop_length=250` -> 1,440 frames per
+15s chunk, cleanly divisible by Conformer stride=6 into 240 tokens = 6 * 40) in ONE fused stereo
+`n_fft=2048` STFT pass (eliminating the redundant dual `n_fft=1024` + `n_fft=2048` STFT passes):
 
-  1. Mid log-Mel spectrogram (96 bins, n_fft=1024)       -> core timbre, vocals, transients
-  2. Side log-Mel spectrogram (48 bins, n_fft=1024)      -> stereo width, panning, spatial reverb
+  1. Mid log-Mel spectrogram (96 bins, n_fft=2048)       -> core timbre, vocals, transients
+  2. Side log-Mel spectrogram (48 bins, n_fft=2048)      -> stereo width, panning, spatial reverb
   3. CQT-like log-frequency bank (84 semitones, C1..B7,  -> pitch-equivariant harmony & basslines
      n_fft=2048 for 11.7 Hz harmonic resolution)
   4. Multi-scale frame energy / crest / onset / stereo   -> mastering punch, dynamics, drops
@@ -27,6 +28,7 @@ SAMPLE_RATE = 24_000
 CHUNK_SECONDS = 15
 CHUNK_SAMPLES = SAMPLE_RATE * CHUNK_SECONDS  # 360,000
 HOP_LENGTH = 250  # 10.417 ms -> 96 Hz -> exact 1,440 frames per 15s chunk
+FUSED_N_FFT = 2048
 
 
 def _hz_to_mel(hz: torch.Tensor) -> torch.Tensor:
@@ -120,26 +122,27 @@ def ensure_stereo(audio: torch.Tensor) -> torch.Tensor:
 
 
 class StereoMultiResFrontend(nn.Module):
-    """Stereo mid/side log-Mel + CQT log-frequency + multi-scale energy/crest acoustic front-end."""
+    """Fused single `n_fft=2048` stereo mid/side log-Mel + CQT + multi-scale energy/crest front-end."""
 
     def __init__(
         self,
         sample_rate: int = SAMPLE_RATE,
         hop_length: int = HOP_LENGTH,
-        n_fft_short: int = 1024,
-        n_fft_long: int = 2048,
+        n_fft: int = FUSED_N_FFT,
         n_mels_mid: int = 96,
         n_mels_side: int = 48,
         n_cqt_bins: int = 84,
         n_energy_feats: int = 12,
         normalize_loudness: bool = True,
         target_rms: float = 0.1,
+        # Deprecated kwargs accepted gracefully for backward compatibility
+        n_fft_short: int | None = None,
+        n_fft_long: int | None = None,
     ):
         super().__init__()
         self.sample_rate = int(sample_rate)
         self.hop_length = int(hop_length)
-        self.n_fft_short = int(n_fft_short)
-        self.n_fft_long = int(n_fft_long)
+        self.n_fft = int(n_fft_long if n_fft_long is not None else n_fft)
         self.n_mels_mid = int(n_mels_mid)
         self.n_mels_side = int(n_mels_side)
         self.n_cqt_bins = int(n_cqt_bins)
@@ -148,67 +151,59 @@ class StereoMultiResFrontend(nn.Module):
         self.target_rms = float(target_rms)
         self.out_channels = self.n_mels_mid + self.n_mels_side + self.n_cqt_bins + self.n_energy_feats
 
-        self.register_buffer("win_short", torch.hann_window(self.n_fft_short), persistent=False)
-        self.register_buffer("win_long", torch.hann_window(self.n_fft_long), persistent=False)
+        self.register_buffer("window", torch.hann_window(self.n_fft), persistent=False)
 
-        self.register_buffer(
-            "mel_mid_fb",
-            build_mel_filterbank(self.sample_rate, self.n_fft_short, self.n_mels_mid, f_min=20.0),
-            persistent=False,
-        )
-        self.register_buffer(
-            "mel_side_fb",
-            build_mel_filterbank(self.sample_rate, self.n_fft_short, self.n_mels_side, f_min=40.0),
-            persistent=False,
-        )
-        self.register_buffer(
-            "cqt_fb",
-            build_cqt_logfreq_filterbank(self.sample_rate, self.n_fft_long, self.n_cqt_bins),
-            persistent=False,
-        )
+        mel_mid_fb = build_mel_filterbank(self.sample_rate, self.n_fft, self.n_mels_mid, f_min=20.0)
+        mel_side_fb = build_mel_filterbank(self.sample_rate, self.n_fft, self.n_mels_side, f_min=40.0)
+        cqt_fb = build_cqt_logfreq_filterbank(self.sample_rate, self.n_fft, self.n_cqt_bins)
 
-        # Precompute 4-band frequency masks for short FFT (sub <120Hz, bass 120-350Hz, mid 350-2.5k, air >4k)
-        n_short_bins = self.n_fft_short // 2 + 1
-        freqs = torch.linspace(0.0, self.sample_rate / 2.0, n_short_bins)
+        # 4-band frequency masks at n_fft=2048 (sub <120Hz, bass 120-350Hz, mid 350-2.5k, air >4k)
+        n_bins = self.n_fft // 2 + 1
+        freqs = torch.linspace(0.0, self.sample_rate / 2.0, n_bins)
         band_defs = [(20.0, 120.0), (120.0, 350.0), (350.0, 2500.0), (4000.0, self.sample_rate / 2.0)]
-        band_mat = torch.zeros((n_short_bins, 4), dtype=torch.float32)
+        band_mat = torch.zeros((n_bins, 4), dtype=torch.float32)
         for bi, (lo, hi) in enumerate(band_defs):
             mask = (freqs >= lo) & (freqs <= hi)
             w = mask.float()
             band_mat[:, bi] = w / torch.clamp(w.sum(), min=1.0)
-        self.register_buffer("band_mat", band_mat, persistent=False)
+
+        # Fuse all mid-spectrum projections (Mel + CQT + 4 energy bands) into ONE single matmul!
+        mid_proj_fb = torch.cat([mel_mid_fb, cqt_fb, band_mat], dim=1)  # (1025, 96 + 84 + 4 = 184)
+        self.register_buffer("mid_proj_fb", mid_proj_fb, persistent=False)
+        self.register_buffer("mel_side_fb", mel_side_fb, persistent=False)
 
         # Normalize raw front-end channels with learnable affine scale/shift (LayerNorm over C)
         self.feat_norm = nn.LayerNorm(self.out_channels)
 
-    def _stft_power(self, x: torch.Tensor, n_fft: int, window: torch.Tensor) -> torch.Tensor:
-        """Compute STFT power spectrogram `(B, T_frames, n_fft // 2 + 1)` with exact `T // hop` frames."""
-        # Pad symmetrically so center=False produces exact frame count = T // hop_length
-        pad_total = n_fft - self.hop_length
+    def _fused_stereo_stft_power(self, mid: torch.Tensor, side: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Compute Mid and Side power spectrograms `(B, Frames, n_fft // 2 + 1)` in ONE batched STFT pass."""
+        B = mid.shape[0]
+        ms = torch.cat([mid, side], dim=0)  # (2*B, T)
+        pad_total = self.n_fft - self.hop_length
         pad_l = pad_total // 2
         pad_r = pad_total - pad_l
-        x_pad = F.pad(x, (pad_l, pad_r), mode="constant", value=0.0)
+        ms_pad = F.pad(ms, (pad_l, pad_r), mode="constant", value=0.0)
         spec_c = torch.stft(
-            x_pad,
-            n_fft=n_fft,
+            ms_pad,
+            n_fft=self.n_fft,
             hop_length=self.hop_length,
-            win_length=n_fft,
-            window=window,
+            win_length=self.n_fft,
+            window=self.window,
             center=False,
             return_complex=True,
         )
-        spec_ri = torch.view_as_real(spec_c)  # (B, F, Frames, 2)
-        pwr = spec_ri[..., 0].pow(2) + spec_ri[..., 1].pow(2)  # (B, F, Frames)
-        return pwr.transpose(1, 2)  # (B, Frames, F)
+        spec_ri = torch.view_as_real(spec_c)  # (2*B, F, Frames, 2)
+        pwr = (spec_ri[..., 0].pow(2) + spec_ri[..., 1].pow(2)).transpose(1, 2)  # (2*B, Frames, F)
+        return pwr[:B], pwr[B:]
 
     def _frame_energy_crest(
         self,
         left: torch.Tensor,
         right: torch.Tensor,
         mid: torch.Tensor,
-        side: torch.Tensor,
         mid_pwr: torch.Tensor,
         side_pwr: torch.Tensor,
+        band_e: torch.Tensor,
         mid_log_mel: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Compute 12-d multi-scale frame energy, crest punch, band balance, flux, and stereo descriptors.
@@ -248,8 +243,7 @@ class StereoMultiResFrontend(nn.Module):
         # Local transient delta (short RMS minus long RMS -> drops & hits)
         rms_jump = torch.clamp(log_rms_short - log_rms_long, -1.0, 1.0)
 
-        # 4 multi-band log energies (sub, bass, mid, air)
-        band_e = torch.matmul(mid_pwr, self.band_mat)  # (B, Frames, 4)
+        # 4 multi-band log energies (sub, bass, mid, air) from fused mid projection
         band_log = torch.log(band_e + 1e-6) / 10.0
 
         # Spectral flux onset punch from positive log-Mel frame differences
@@ -285,7 +279,7 @@ class StereoMultiResFrontend(nn.Module):
         return energy_feats, aux_stats
 
     def forward(self, audio: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """Extract multi-resolution stereo features.
+        """Extract fused single-STFT stereo features.
 
         Args:
             audio: `(B, 2, T)` stereo or `(B, T)` / `(B, 1, T)` mono float audio at 24 kHz.
@@ -315,26 +309,22 @@ class StereoMultiResFrontend(nn.Module):
         mid = 0.5 * (left + right)
         side = 0.5 * (left - right)
 
-        # Short-window STFT for crisp transients & stereo Mid/Side Mel
-        mid_pwr = self._stft_power(mid, self.n_fft_short, self.win_short)    # (B, Frames, 513)
-        side_pwr = self._stft_power(side, self.n_fft_short, self.win_short)  # (B, Frames, 513)
+        # Single fused n_fft=2048 stereo STFT pass for Mid + Side power spectrograms
+        mid_pwr, side_pwr = self._fused_stereo_stft_power(mid, side)  # each (B, Frames, 1025)
+        n_frames = mid_pwr.shape[1]
 
-        # Long-window STFT for harmonic CQT log-frequency resolution
-        mid_pwr_long = self._stft_power(mid, self.n_fft_long, self.win_long)  # (B, Frames, 1025)
+        # Single fused GEMM for Mid Mel (96) + CQT (84) + 4-band energies (4)
+        mid_all = torch.matmul(mid_pwr, self.mid_proj_fb)  # (B, Frames, 184)
+        mid_mel_e = mid_all[:, :, : self.n_mels_mid]
+        cqt_e = mid_all[:, :, self.n_mels_mid : self.n_mels_mid + self.n_cqt_bins]
+        band_e = mid_all[:, :, self.n_mels_mid + self.n_cqt_bins :]
 
-        # Align exact frame count if input T was not an exact multiple of hop_length
-        n_frames = min(mid_pwr.shape[1], mid_pwr_long.shape[1])
-        mid_pwr = mid_pwr[:, :n_frames, :]
-        side_pwr = side_pwr[:, :n_frames, :]
-        mid_pwr_long = mid_pwr_long[:, :n_frames, :]
-
-        # Log-compressed filterbanks (log1p-style floor keeps silence smooth & finite)
-        mid_mel = torch.log(torch.matmul(mid_pwr, self.mel_mid_fb) + 1e-6)      # (B, Frames, 96)
-        side_mel = torch.log(torch.matmul(side_pwr, self.mel_side_fb) + 1e-6)   # (B, Frames, 48)
-        cqt_log = torch.log(torch.matmul(mid_pwr_long, self.cqt_fb) + 1e-6)     # (B, Frames, 84)
+        mid_mel = torch.log(mid_mel_e + 1e-6)                                  # (B, Frames, 96)
+        side_mel = torch.log(torch.matmul(side_pwr, self.mel_side_fb) + 1e-6)  # (B, Frames, 48)
+        cqt_log = torch.log(cqt_e + 1e-6)                                      # (B, Frames, 84)
 
         energy_feats, aux_stats = self._frame_energy_crest(
-            left, right, mid, side, mid_pwr, side_pwr, mid_mel
+            left, right, mid, mid_pwr, side_pwr, band_e, mid_mel
         )
 
         # Restore raw un-normalized frame log-RMS into aux_stats[..., 0] so dynamics_head keeps true mix_db
