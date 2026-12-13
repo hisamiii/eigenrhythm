@@ -2546,14 +2546,14 @@ def run_unified_wave2a_stack(
     """Evaluate the strictly val-promoted Unified Wave-2A Winner Stack across ALL 4 rulers.
 
     Promoted components (all cleared disjoint internal val without regressing strict 5-fold or IPS):
-      - Stage-1: Clean Wave-1 debiased views + `W1-BUG-2` depth-variance-preserved LOO + `A50` `AnchorQE` IPS-PRF
-      - Stage-2: Fixed `W1-BUG-1` complete CF-dropout + `acp` anti-collapse + val-weighted blend of:
+      - Stage-1: Clean Wave-1 debiased views + `W1-BUG-2` depth-variance-preserved LOO (`AnchorQE` KILLED as placebo)
+      - Stage-2: Fixed `W1-BUG-1` complete CF-dropout (including `pair_sims[..., 0]` CF cosine) + `acp` anti-collapse + val-weighted blend of:
         * `A11` `STRM-Set-T2` (`5,840` params, looped recursive set refinement)
         * `A10` `Mini-WHALE` (`Wukong + HSTU`, `0.05 ms/u` CPU, strong R6 + `ug1k` Cold)
         * `A10` `Mini-TastePFN` (`bench_p6`, coordinate-free pairwise cross-attention, +11.4% 5-fold)
-        * `A11` `STRM-Pointwise-T2` (`ug1k`, zero R6 density shift)
+        * `A11` `STRM-Pointwise-T2` (`ug1k`, zero R6 density shift) + `A50` `DealRank-16x32` (`ug1k`)
       - Slate: `A05` `MAP-DPP + Mode-Coverage` (beat `Condorcet-Nash` cleanly)
-      - Personal: `A18` `KRA` (`hl=14d, fl=0.15`) + `A05` `Spherical Steering` (from `exp9_a18_kra_personal.json`).
+      - Personal: `A18` `KRA` (`hl=14d, fl=0.15`) for temporal `chrono/new` drift (`KRA + Spherical Steering` veto retracted as confounded).
     """
     from eigenrhythm.bench.eval_suite import bootstrap_ci
     from eigenrhythm.bench.underground_1k.evaluate import compute_win_rate
@@ -2581,13 +2581,9 @@ def run_unified_wave2a_stack(
     embs_p6_o = {"cf": p6["f5_a02"]["oof_cf_ind_g"], "mu": vp6["mu_s"], "c2": vp6["clap2_s"], "mert": vp6["mert_s"]}
     embs_p6_r6 = {"cf": p6["cf_r6_warm_s"], "mu": vp6["mu_s"], "c2": vp6["clap2_s"], "mert": vp6["mert_s"]}
 
-    # Stage-1 + AnchorQE IPS-PRF (`A50`)
-    val_seen_m = [np.isin(arts_p6, list(u["seen_artists"])) for u in p6["val_users"]]
-    ev_seen_m = [np.isin(arts_p6, list(u["c_seen_artists"])) for u in p6["eval_users"]]
-    W_prf_v, _ = anchor_qe_prf_score(p6["cf_warm_s"], s1_p6["W_cf_val"], val_seen_m, p6["pop_p6"], top_m=10, alpha_max=0.25, coh_thresh=0.40)
-    W_prf_e, _ = anchor_qe_prf_score(p6["cf_warm_s"], s1_p6["W_cf_ev"], ev_seen_m, p6["pop_p6"], top_m=10, alpha_max=0.25, coh_thresh=0.40)
-    s1_p6_aqe_val = 0.85 * zscore_rows(s1_p6["base_s1_val"]) + 0.15 * zscore_rows((W_prf_v @ p6["cf_warm_s"].T).astype(np.float32))
-    s1_p6_aqe_ev = 0.85 * zscore_rows(s1_p6["base_s1_eval"]) + 0.15 * zscore_rows((W_prf_e @ p6["cf_warm_s"].T).astype(np.float32))
+    # Clean W1-BUG-2 depth-variance-preserved Stage-1 base (`AnchorQE` KILLED as placebo per #568)
+    s1_p6_clean_val = s1_p6["base_s1_val"].astype(np.float32)
+    s1_p6_clean_ev = s1_p6["base_s1_eval"].astype(np.float32)
 
     # Train promoted Stage-2 heads on bench_p6 with fixed W1-BUG-1 complete CF-dropout!
     m_p6_strm, _ = train_stage2_ranker(
@@ -2632,7 +2628,7 @@ def run_unified_wave2a_stack(
     c_val_l = [s2_p6["C_val"][i] for i in range(len(s2_p6["C_val"]))]
     for ws, ww, wp in ((0.50, 0.25, 0.25), (0.45, 0.20, 0.35), (0.60, 0.20, 0.20), (0.35, 0.30, 0.35), (0.40, 0.30, 0.30)):
         comb = ws * pv_s + ww * pv_w + wp * pv_p
-        sp_v = splice_top_k_scores(s1_p6_aqe_val, c_val_l, comb, alpha=0.85)
+        sp_v = splice_top_k_scores(s1_p6_clean_val, c_val_l, comb, alpha=0.85)
         nd_v = _eval_val_scores_fast(sp_v, p6["val_users"], p6["val_pools"], arts_p6, cap=2)["ndcg@20"]
         if nd_v > best_p6_v:
             best_p6_v = nd_v
@@ -2653,7 +2649,7 @@ def run_unified_wave2a_stack(
 
     c_te_l = [s2_p6["C_te"][i] for i in range(len(s2_p6["C_te"]))]
     c_r6_l = [s2_p6["C_r6"][i] for i in range(len(s2_p6["C_r6"]))]
-    sc_p6_w2 = splice_top_k_scores(s1_p6_aqe_ev, c_te_l, pe_comb, alpha=0.85)
+    sc_p6_w2 = splice_top_k_scores(s1_p6_clean_ev, c_te_l, pe_comb, alpha=0.85)
     sc_p6_r6_w2 = splice_top_k_scores(s1_p6["base_s1_r6"], c_r6_l, pr_comb, alpha=0.85)
 
     p6_models: dict[str, dict] = {}
@@ -2673,7 +2669,7 @@ def run_unified_wave2a_stack(
                  r["sticky_p3"]["ndcg@20"]["mean"], c["ips_cold_ndcg@20"]["mean"], c["long_tail_ndcg@20"]["mean"],
                  r["zero_play_r6"]["ndcg@20"]["mean"], c["roc_auc"]["mean"], c["unique_artists@20"]["mean"], c["ild@20"]["mean"], c["catalog_coverage@20_pct"])
 
-    _rec_p6("w2_p6_s1_anchorqe_cap2", s1_p6_aqe_ev, s1_p6["base_s1_r6"], cap=2)
+    _rec_p6("w2_p6_s1_clean_cap2", s1_p6_clean_ev, s1_p6["base_s1_r6"], cap=2)
     _rec_p6("w2_p6_unified_cap2", sc_p6_w2, sc_p6_r6_w2, cap=2)
     _rec_p6("w2_p6_unified_peak", sc_p6_w2, sc_p6_r6_w2, cap=None)
     _rec_p6("w2_p6_unified_cap1", sc_p6_w2, sc_p6_r6_w2, cap=1)
@@ -2858,17 +2854,40 @@ def run_unified_wave2a_stack(
              ug_f5_res["clean_stage1"]["cold_ndcg@20"]["mean"], ug_f5_res["clean_stage1"]["sticky_ndcg@20"]["mean"], ug_f5_res["clean_stage1"]["hit@20"]["mean"],
              ug_f5_res["wave2a_unified"]["cold_ndcg@20"]["mean"], ug_f5_res["wave2a_unified"]["sticky_ndcg@20"]["mean"], ug_f5_res["wave2a_unified"]["ips_ndcg@20"]["mean"], ug_f5_res["wave2a_unified"]["hit@20"]["mean"])
 
-    # CPU latency of unified Stage-2 stacks
-    lat_p6_ms = round(
-        _cpu_latency_ms_per_user(m_p6_strm, s2_p6["X_val"], cand_arts=s2_p6["A_val"])
-        + _cpu_latency_ms_per_user(m_p6_whale, s2_p6["X_val"]),
-        3,
+    # Full end-to-end CPU latency of ALL models in unified Stage-2 stacks (including `_build_pair_sims_coord_free`!)
+    B_lat = min(32, len(s2_p6["X_val"]))
+    lat_p6_strm = _cpu_latency_ms_per_user(m_p6_strm, s2_p6["X_val"], cand_arts=s2_p6["A_val"])
+    lat_p6_whale = _cpu_latency_ms_per_user(m_p6_whale, s2_p6["X_val"])
+    # Warmup + time `_build_pair_sims_coord_free` strictly on CPU
+    for _ in range(2):
+        ps_lat_cpu = _build_pair_sims_coord_free(
+            s2_p6["C_val"][:B_lat], s2_p6["h_val_idx"][:B_lat], s2_p6["h_val_w"][:B_lat], s2_p6["h_val_mask"][:B_lat],
+            embs_p6_m, device="cpu",
+        )
+    t_ps0 = time.perf_counter()
+    for _ in range(5):
+        ps_lat_cpu = _build_pair_sims_coord_free(
+            s2_p6["C_val"][:B_lat], s2_p6["h_val_idx"][:B_lat], s2_p6["h_val_w"][:B_lat], s2_p6["h_val_mask"][:B_lat],
+            embs_p6_m, device="cpu",
+        )
+    lat_p6_pair_sims = round(1000.0 * (time.perf_counter() - t_ps0) / float(5 * B_lat), 4)
+    lat_p6_pfn = _cpu_latency_ms_per_user(
+        m_p6_pfn, s2_p6["X_val"][:B_lat], cand_arts=s2_p6["A_val"][:B_lat],
+        extra={"pair_sims": ps_lat_cpu.astype(np.float32), "u_hist_mask": s2_p6["h_val_mask"][:B_lat]},
     )
-    lat_ug_ms = round(
-        _cpu_latency_ms_per_user(m_ug_whale, s2_ug["X_u_val"])
-        + _cpu_latency_ms_per_user(m_ug_strm_pt, s2_ug["X_u_val"])
-        + _cpu_latency_ms_per_user(m_ug_dr, s2_ug["X_u_val"]),
-        3,
+    lat_p6_total_ms = round(lat_p6_strm + lat_p6_whale + lat_p6_pair_sims + lat_p6_pfn, 3)
+    log.info(
+        "  [Unified p6 CPU latency] STRM=%.3f + WHALE=%.3f + pair_sims=%.3f + TastePFN=%.3f => total=%.3f ms/u",
+        lat_p6_strm, lat_p6_whale, lat_p6_pair_sims, lat_p6_pfn, lat_p6_total_ms,
+    )
+
+    lat_ug_whale = _cpu_latency_ms_per_user(m_ug_whale, s2_ug["X_u_val"])
+    lat_ug_strm = _cpu_latency_ms_per_user(m_ug_strm_pt, s2_ug["X_u_val"])
+    lat_ug_dr = _cpu_latency_ms_per_user(m_ug_dr, s2_ug["X_u_val"])
+    lat_ug_ms = round(lat_ug_whale + lat_ug_strm + lat_ug_dr, 3)
+    log.info(
+        "  [Unified ug1k CPU latency] WHALE=%.3f + STRM-Pt=%.3f + DealRank=%.3f => total=%.3f ms/u",
+        lat_ug_whale, lat_ug_strm, lat_ug_dr, lat_ug_ms,
     )
 
     out = {
@@ -2876,7 +2895,16 @@ def run_unified_wave2a_stack(
         "p6_unified": {
             "val_weights": {"strm_set_t2": ws_p6, "mini_whale": ww_p6, "mini_tastepfn": wp_p6},
             "val_cap2_ndcg20": round(best_p6_v, 5),
-            "stage2_core_cpu_ms_per_user": lat_p6_ms,
+            "unseen_d16_d0_ratio": round(float(s1_p6.get("unseen_d16_d0_ratio", 0.0)), 4),
+            "full_d16_d0_ratio": round(float(s1_p6.get("full_d16_d0_ratio", 0.0)), 4),
+            "acp": 0.10,
+            "stage2_total_cpu_ms_per_user": lat_p6_total_ms,
+            "stage2_cpu_ms_breakdown": {
+                "strm_set_t2": round(lat_p6_strm, 4),
+                "mini_whale": round(lat_p6_whale, 4),
+                "pair_sims_cpu": round(lat_p6_pair_sims, 4),
+                "mini_tastepfn": round(lat_p6_pfn, 4),
+            },
             "models_1k": p6_models,
             "win_rates_1k": p6_win_rates,
             "strict_5fold_clean": p6_f5_res,
@@ -2884,7 +2912,13 @@ def run_unified_wave2a_stack(
         "ug1k_unified": {
             "val_weights": {"mini_whale": ww_u, "strm_pointwise_t2": ws_u, "dealrank_16x32": wd_u},
             "val_peak_ndcg20": round(best_ug_v, 5),
-            "stage2_cpu_ms_per_user": lat_ug_ms,
+            "acp": 0.20,
+            "stage2_total_cpu_ms_per_user": lat_ug_ms,
+            "stage2_cpu_ms_breakdown": {
+                "mini_whale": round(lat_ug_whale, 4),
+                "strm_pointwise_t2": round(lat_ug_strm, 4),
+                "dealrank_16x32": round(lat_ug_dr, 4),
+            },
             "models_1k": ug_models,
             "per_genre_1k": ug_pg,
             "per_tier_1k": ug_pt,
@@ -2936,7 +2970,7 @@ def generate_wave2_editorial_chart(
         f'<svg xmlns="http://www.w3.org/2000/svg" width="{W}" height="{H}" viewBox="0 0 {W} {H}">',
         f'<rect width="{W}" height="{H}" fill="{PAL["bg"]}"/>',
         f'<text x="64" y="68" fill="{PAL["ink"]}" font-family="{FONT}" font-size="32" font-weight="800">EigenRhythm Phase 8 Wave 2A</text>',
-        f'<text x="64" y="98" fill="{PAL["sub"]}" font-family="{FONT}" font-size="15.5">Local fast falsification winners (STRM-Set-T2 + Mini-WHALE + Mini-TastePFN + AnchorQE + KRA) · zero-leakage #560 bug-gate verified</text>',
+        f'<text x="64" y="98" fill="{PAL["sub"]}" font-family="{FONT}" font-size="15.5">Local fast falsification winners (STRM-T2 + Mini-WHALE + Mini-TastePFN + DealRank + KRA) · #560/#568 gate verified</text>',
     ]
     col_xs = [64.0, 594.0, 1124.0]
     pw = 492.0
@@ -2994,20 +3028,20 @@ def generate_wave2_editorial_chart(
         ("W2A Unified Cold", _g(ug_f5["wave2a_unified"], "cold_ndcg@20"), PAL["peak"], "peak"),
     ])
 
-    # Panel 6: Personal A18 KRA Drift & Artist-Grouped Veto (ROC-AUC)
+    # Panel 6: Personal A18 KRA Temporal Drift (ROC-AUC; supervised veto retracted as confounded per #568)
     ch_w1 = float(pers.get("pu_clean_chrono_new_vs_skips_auc", {}).get("wave1_static_eb_ridge", 0.4361))
+    ch_kra30 = float(pers.get("pu_clean_chrono_new_vs_skips_auc", {}).get("kra_decay_only_hl30_fl15", {}).get("auc", 0.5040))
     ch_kra = float(pers.get("pu_clean_chrono_new_vs_skips_auc", {}).get("kra_precut_tuned", {}).get("auc", 0.5101))
     ch_kra0 = float(pers.get("pu_clean_chrono_new_vs_skips_auc", {}).get("kra_session_hl14_sg150_fl00", {}).get("auc", 0.5437))
     vt_w1 = float(pers.get("veto_artist_grouped_5fold_oof", {}).get("control_w1_static_no_neg", {}).get("veto_skip_auc", 0.4336))
     vt_kra = float(pers.get("veto_artist_grouped_5fold_oof", {}).get("kra_tuned_no_neg", {}).get("veto_skip_auc", 0.5402))
-    vt_ks = float(pers.get("veto_artist_grouped_5fold_oof", {}).get("kra_tuned_spherical_steer_art5f", {}).get("veto_skip_auc", 0.6780))
-    _draw_panel(svg, x=col_xs[2], y=row2_y, w=pw, title="Personal library.db A18 KRA (ROC-AUC)", rows=[
-        ("W1 chrono/new", ch_w1, PAL["baseline"], "base"),
-        ("W1 veto (no neg)", vt_w1, PAL["baseline"], "base"),
-        ("KRA chrono (fl=0.15)", ch_kra, PAL["cap"], "cap"),
+    _draw_panel(svg, x=col_xs[2], y=row2_y, w=pw, title="Personal library.db A18 KRA Drift (AUC)", rows=[
+        ("W1 static veto (no neg)", vt_w1, PAL["baseline"], "base"),
+        ("W1 static chrono/new", ch_w1, PAL["baseline"], "base"),
+        ("KRA chrono (hl=30d)", ch_kra30, PAL["prev"], "prev"),
+        ("KRA chrono (hl=14d, fl=.15)", ch_kra, PAL["cap"], "cap"),
         ("KRA veto (no neg)", vt_kra, PAL["cap"], "cap"),
-        ("KRA chrono (fl=0.0)", ch_kra0, PAL["peak"], "peak"),
-        ("KRA + Steer (art-5f)", vt_ks, PAL["peak"], "peak"),
+        ("KRA chrono (hl=14d, fl=0)", ch_kra0, PAL["peak"], "peak"),
     ], x_min=0.35)
 
     svg.append("</svg>")

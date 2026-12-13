@@ -145,6 +145,7 @@ def build_p6_wave2_cache(
     seed: int = 7,
     force: bool = False,
     fold5_only: bool = False,
+    skip_fold5: bool = False,
 ) -> dict[str, Path]:
     """Cache all `bench_p6` Stage-1 views, Stage-2 Top-500 features, and 5-fold matrices."""
     t0 = time.time()
@@ -289,15 +290,40 @@ def build_p6_wave2_cache(
             sm[a] = True
         val_pools.append(np.flatnonzero(~sm[arts]))
 
+    # W1-BUG-2 fix: replace raw depth-inflated `*_ar` (2.33x std ratio) with depth-variance-preserved LOO
+    # `combine_track_and_artist_coherence(..., variance_preserve=True)` before RidgeRank fusion!
+    beta_p6_loo = 0.25
+    val_loo = combine_track_and_artist_coherence(val_tr, val_ar, arts, beta=beta_p6_loo, tau=0.0, variance_preserve=True)
+    s1_loo = combine_track_and_artist_coherence(s1_tr, s1_ar, arts, beta=beta_p6_loo, tau=0.0, variance_preserve=True)
+    s1_r6_loo = combine_track_and_artist_coherence(s1_r6_tr, s1_r6_ar, arts, beta=beta_p6_loo, tau=0.0, variance_preserve=True)
+
     xvr_p6 = XViewRankFuser.fit(
-        [val_tr, val_ar, val_aud, val_dbsn],
+        [val_tr, val_loo, val_aud, val_dbsn],
         [u["test_tracks"] for u in val_users],
         val_pools,
         k_overlap=200, k_sample=400, l2_reg=80.0, bonus_shrink=200.0,
     )
-    base_s1_val = xvr_p6.fuse([val_tr, val_ar, val_aud, val_dbsn], bonus_scale=0.0)
-    base_s1_eval = xvr_p6.fuse([s1_tr, s1_ar, s1_aud, s1_dbsn], bonus_scale=0.0)
-    base_s1_r6 = xvr_p6.fuse([s1_r6_tr, s1_r6_ar, s1_r6_aud, s1_r6_dbsn], bonus_scale=0.0)
+    base_s1_val = xvr_p6.fuse([val_tr, val_loo, val_aud, val_dbsn], bonus_scale=0.0)
+    base_s1_eval = xvr_p6.fuse([s1_tr, s1_loo, s1_aud, s1_dbsn], bonus_scale=0.0)
+    base_s1_r6 = xvr_p6.fuse([s1_r6_tr, s1_r6_loo, s1_r6_aud, s1_r6_dbsn], bonus_scale=0.0)
+
+    # Verify W1-BUG-2 zero depth-variance inflation on unseen-artist cold-start pool (d16+/d0 <= 1.05)
+    from eigenrhythm.model.unified_v3 import compute_artist_other_counts
+    n_other_p6 = compute_artist_other_counts(arts)
+    m0_p6 = n_other_p6 == 0
+    m16_p6 = n_other_p6 >= 15
+    u0_vals, u16_vals = [], []
+    for ui, u in enumerate(eval_users):
+        unseen_m = ~np.isin(arts, list(u["c_seen_artists"]))
+        u0_vals.append(base_s1_eval[ui, unseen_m & m0_p6])
+        u16_vals.append(base_s1_eval[ui, unseen_m & m16_p6])
+    unseen_d16_d0 = float(np.concatenate(u16_vals).std() / max(float(np.concatenate(u0_vals).std()), 1e-6))
+    full_d16_d0 = float(base_s1_eval[:, m16_p6].std() / max(float(base_s1_eval[:, m0_p6].std()), 1e-6))
+    log.info(
+        "[p6 cache] W1-BUG-2 depth std check (beta=%.2f, w=%s): unseen d16+/d0=%.4f (<=1.05), full d16+/d0=%.4f",
+        beta_p6_loo, np.round(xvr_p6.base_weights, 4).tolist(), unseen_d16_d0, full_d16_d0,
+    )
+    assert unseen_d16_d0 <= 1.05, f"W1-BUG-2 violated: unseen d16+/d0 = {unseen_d16_d0:.4f} > 1.05"
 
     # Individual view scores for Soft PoE gating (`A49`)
     val_vdict = _score_single_views(sp_main, val_items, arts, cfg_s1)
@@ -320,6 +346,9 @@ def build_p6_wave2_cache(
 
     s1_dict: dict[str, Any] = {
         "ridgerank_weights": xvr_p6.base_weights.astype(np.float32),
+        "p6_loo_beta": np.float32(beta_p6_loo),
+        "unseen_d16_d0_ratio": np.float32(unseen_d16_d0),
+        "full_d16_d0_ratio": np.float32(full_d16_d0),
         "val_tr": val_tr.astype(np.float16), "val_ar": val_ar.astype(np.float16),
         "val_aud": val_aud.astype(np.float16), "val_dbsn": val_dbsn.astype(np.float16),
         "base_s1_val": base_s1_val.astype(np.float32),
@@ -373,9 +402,10 @@ def build_p6_wave2_cache(
                 bsc = use_base_sc[i0:i1]
             else:
                 tr_c, ar_c = s1_model.score_components(sub_items, arts, compute_artist_coherence=True)
+                loo_c = combine_track_and_artist_coherence(tr_c, ar_c, arts, beta=beta_p6_loo, tau=0.0, variance_preserve=True)
                 aud_c = m_pure_aud.score(sub_items, arts)
                 db_c = 0.5 * zscore_rows(db_st.score_users_topk(vp6["stems_w"], sub_items)) + 0.5 * zscore_rows(db_om.score_users_topk(vp6["omar_w"], sub_items))
-                bsc = xvr_p6.fuse([tr_c, ar_c, aud_c, db_c], bonus_scale=0.0)
+                bsc = xvr_p6.fuse([tr_c, loo_c, aud_c, db_c], bonus_scale=0.0)
             sub_cands: list[np.ndarray] = []
             for j, u in enumerate(sub_u):
                 sa = u["seen_artists"] if "seen_artists" in u else u["c_seen_artists"]
@@ -460,6 +490,10 @@ def build_p6_wave2_cache(
         h_r6_idx=h_r6[0], h_r6_w=h_r6[1], h_r6_mask=h_r6[2],
     )
     log.info("[p6 cache] Saved %s (%.1fs)", p_s2.name, time.time() - t0)
+
+    if skip_fold5 and p_f5.exists():
+        log.info("[p6 cache] Skipping already-clean %s (--skip-fold5). Done in %.1fs!", p_f5.name, time.time() - t0)
+        return {"s1": p_s1, "s2": p_s2, "fold5": p_f5}
 
     # 3. Strict 5-fold 0-play-artist Stage-1 & Stage-2 cache (n=4,967 user-folds)
     log.info("[p6 cache] Caching strict 5-fold 0-play-artist matrices...")
@@ -1111,11 +1145,12 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser(description="Build Phase 8 Wave 2A Stage-1/Stage-2 caches")
     ap.add_argument("--which", choices=("all", "p6", "ug1k", "fold5"), default="all")
     ap.add_argument("--force", action="store_true")
+    ap.add_argument("--skip-fold5", action="store_true")
     args = ap.parse_args()
     if args.which == "fold5":
         rebuild_clean_fold5_caches()
     else:
         if args.which in ("all", "p6"):
-            build_p6_wave2_cache(force=args.force)
+            build_p6_wave2_cache(force=args.force, skip_fold5=args.skip_fold5)
         if args.which in ("all", "ug1k"):
             build_ug1k_wave2_cache(force=args.force)

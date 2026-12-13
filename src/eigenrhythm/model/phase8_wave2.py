@@ -359,6 +359,10 @@ def train_stage2_ranker(
                             xb[drop_u, :, 2] = pa_d - pa_d.max(dim=1, keepdim=True).values
                         if F_dim > 26:
                             xb[drop_u, :, 26] = pa_d
+                    if "pair_sims" in ex_b:
+                        ps_d = ex_b["pair_sims"].clone()
+                        ps_d[drop_u, ..., 0] = 0.0
+                        ex_b["pair_sims"] = ps_d
 
             out = model(xb, cand_arts=ab, **ex_b) if _accepts_kwargs(model) else model(xb)
             aux_loss = None

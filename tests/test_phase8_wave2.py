@@ -50,6 +50,49 @@ def test_w1_bug1_cf_dropout_masks_all_cf_proxies() -> None:
         assert req in masked, f"Missing CF proxy {req} in WAVE1_CF_FEATURE_INDICES"
 
 
+def test_w1_bug1_cf_dropout_masks_pair_sims_cf_channel() -> None:
+    """#568 fix: cf_dropout_prob=1.0 must zero pair_sims[..., 0] (CF cosine) while preserving audio channels."""
+    seen_cf_max = []
+    seen_aud_min = []
+
+    class _SpyPFN(torch.nn.Module):
+        accepts_extra_kwargs = True
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.w = torch.nn.Linear(43, 1)
+
+        def forward(
+            self,
+            x: torch.Tensor,
+            cand_arts: torch.Tensor | None = None,
+            pair_sims: torch.Tensor | None = None,
+            u_hist_mask: torch.Tensor | None = None,
+        ) -> torch.Tensor:
+            if self.training and pair_sims is not None:
+                seen_cf_max.append(float(pair_sims[..., 0].abs().max().item()))
+                seen_aud_min.append(float(pair_sims[..., 1:].abs().max().item()))
+            return self.w(x).squeeze(-1)
+
+    rng = np.random.default_rng(11)
+    B, K, L_h = 8, 24, 6
+    X = rng.standard_normal((B, K, 43)).astype(np.float32)
+    Y = np.zeros((B, K), dtype=np.float32)
+    Y[:, :2] = 1.0
+    A = np.tile(np.arange(K, dtype=np.int64), (B, 1))
+    PA = rng.standard_normal((B, K)).astype(np.float32)
+    ps = np.ones((B, K, L_h, 5), dtype=np.float32) * 0.75
+    hm = np.ones((B, L_h), dtype=bool)
+    train_stage2_ranker(
+        _SpyPFN(),
+        X, Y, A, pure_aud_tr=PA,
+        extra_tr={"pair_sims": ps, "u_hist_mask": hm},
+        cf_dropout_prob=1.0, epochs=1, batch_size=8, seed=11, device="cpu",
+    )
+    assert seen_cf_max and max(seen_cf_max) == 0.0, f"CF channel leaked through pair_sims: {seen_cf_max}"
+    assert seen_aud_min and min(seen_aud_min) > 0.5, f"Audio channels should remain intact: {seen_aud_min}"
+
+
 def test_w1_bug2_depth_conditioned_variance_preserve() -> None:
     """W1-BUG-2: Depth-1 and Depth-16+ artists must share matched std after variance_preserve LOO."""
     rng = np.random.default_rng(7)
