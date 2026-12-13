@@ -346,10 +346,6 @@ def test_dbsn_self_masking_crushes_hubness_without_antihub_explosion() -> None:
     assert after["antihub_pct"] < 10.0
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="Confirmed Wave-1 bug (external_lb_cf.py:924-930): FEASE with l3ae_support_c0=0.0 does not zero F_np[~allow_track]",
-)
 def test_bug_fease_c0_zero_leaks_held_artist_audio(tmp_path: Path) -> None:
     p_clean = tmp_path / "clean.npz"
     p_corrupt = tmp_path / "corrupt.npz"
@@ -391,10 +387,6 @@ def test_bug_a02b_entmax15_nll_dead_gradients() -> None:
     assert zero_grad_frac < 0.05
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="Confirmed Wave-1 false-kill bug (phase8_wave1.py:827-875): XViewRank cell-0 positive-only sampling biases all non-zero cells negative under null targets",
-)
 def test_bug_a28b_xviewrank_cell0_sampling_bias_under_null() -> None:
     rng = np.random.default_rng(7)
     U, N = 80, 600
@@ -406,10 +398,6 @@ def test_bug_a28b_xviewrank_cell0_sampling_bias_under_null() -> None:
     assert float(np.mean(fuser.overlap_bonus[1:])) > -0.05
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="Confirmed Wave-1 bug (phase8_wave1.py:1456): WAVE1_CF_FEATURE_INDICES omits post_t_stat_z (26) and stage1_gap_top1 (2), leaking CF through CF-dropout",
-)
 def test_bug_a04a_cf_dropout_masks_all_cf_derived_features() -> None:
     masked_names = {WAVE1_S2_CLEAN_FEATURES[i] for i in WAVE1_CF_FEATURE_INDICES}
     assert "post_t_stat_z" in masked_names
@@ -417,10 +405,6 @@ def test_bug_a04a_cf_dropout_masks_all_cf_derived_features() -> None:
     assert "post_sigma_z" in masked_names
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="Confirmed Wave-1 bug (phase8_wave1.py:2094-2096): within-artist z-scoring of 2-track artists makes w_within_audio < 0.50 a mathematical no-op",
-)
 def test_bug_a04b_within_artist_two_track_zscore_degeneracy() -> None:
     disc = np.array([10.0, 9.99, 5.0, 4.0], dtype=np.float32)
     pure_aud = np.array([-5.0, +5.0, 0.0, 0.0], dtype=np.float32)
