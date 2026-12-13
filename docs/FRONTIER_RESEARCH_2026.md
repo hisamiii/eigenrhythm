@@ -453,3 +453,227 @@ flowchart TD
 4. **Test `M4` (1-Step `MeanFlow` + `DiffCold` multi-hypothesis CF bridge) + `S5` (`L^3AE` closed-form audio-regularized RDLAE) on Worst-100 & Strict `R6`:** Directly attacks the #1 worst failure mode (`train_test_audio_cos = 0.0109`) and `electronic` CF sparsity.
 5. **Run `S4` (`arXiv:2608.14819` pitch-transposition equivariance probe) across all 24 layers of `OMAR-RQ` & `MERT-v2`:** Replaces arbitrary `0-7 / 8-15 / 16-23` fixed group slicing with mathematically optimal tonal/timbral/semantic layer routing.
 6. **Benchmark `M5` (`TurboQuant` 3-bit + `LEMUR` single-vector MaxSim) locally on `100k` vectors:** Validates 25x-50x index shrink and sub-millisecond multi-stream Stage-1 retrieval on `flowz13`.
+
+
+---
+
+# Part II: Round 2 Deep-Dive (Net-New Late-2025 / December 2026 Frontier Transfers)
+
+**Scope of Part II:** Strictly non-overlapping with Part I. Zero repetition of Round 1 items and explicitly excluding continual-learning / In-Place TTT schemes in favor of **immediately testable mechanisms pushing directly toward the Bayes-optimal boundary** across four pillars: (1) late-2026 Looped / Recursive-Depth Transformers & Adaptive Compute, (2) Parametric Conditional Memory & Post-Training Knowledge Injection, (3) Deep Music Taste, Perceptual Modeling, Skip Psychology & Conformal Calibration, and (4) Wild Cross-Domain 2026 Transfers (Vision SSL, Time-Series/Bio-Signal Foundation Models, and Optimizers/Losses beyond Barron's Oct 2026 softmax fix).
+
+---
+
+## 9. Pillar 1: 2026 Looped / Recursive-Depth Transformers & Adaptive Compute
+
+Prior audits killed 2025 looped proposals (`LAST`, `LoopCD-Hidden`) because 2025 looped transformers suffered from training instability, loop drift/overshooting, full-model weight-sharing bottlenecks, and wasted max-depth compute on easy inputs. Between **May and November 2026**, a wave of breakthroughs solved every one of those failure modes - making shared-weight recursive depth genuinely viable for making an **18M `nano` / 50M `base-loop` encoder or a tiny Stage-2 ranker punch like a 10x larger model**.
+
+### P1.1. Middle-Block Loop Scaling, Shared-Memory Loops & Audio Flow-Matching Recurrence
+- **2026 Citations & Sources:**
+  - **How to Loop Your Transformer:** *"How to Loop Your Transformer: Loop Scaling, Specialization, and Parallel Inference"*, Oct 2026 - [arXiv:2610.13809](https://arxiv.org/abs/2610.13809)
+  - **Shared Memory in Looped Transformers:** *"The Surprising Effectiveness of Shared Memory in Looped Transformers"*, Oct 2026 - [arXiv:2610.02383](https://arxiv.org/abs/2610.02383)
+  - **Loop Routing Mechanics:** *"Shared Weights, Selected Computations: How Looped Transformers Route What Each Loop Does"*, Sep 2026 - [arXiv:2609.39892](https://arxiv.org/abs/2609.39892)
+  - **Audio-Proven Looped Architecture:** *"Depth through Recurrence: Looped Transformers for Flow-Matching TTS"*, Sep 2026 - [arXiv:2609.29768](https://arxiv.org/abs/2609.29768)
+- **What Changed vs 2024-2025:** `2610.13809` systematically mapped dense loop scaling up to 1B+ params and proved that **middle-block looping** (unshared entry + unshared exit layers wrapping a weight-tied looped core) decisively beats full-model looping, while `2610.02383` proved **reusing Loop-1 attention memory across subsequent loops cuts memory >75% AND improves validation loss**, and `2609.29768` validated block-cycling recurrence directly on audio!
+- **Concrete Transfer to `eigenrhythm`:**
+  - Redesign `encoder_v1` `base` (12 unshared Conformer layers, `114.9M` params) as a **Middle-Block Looped Conformer (`2 unshared acoustic-entry layers + 4-layer shared core looped 3x + 2 unshared head-exit layers`)**:
+    - Effective depth jumps from **12 layers -> 16 layers** while serving weights shrink from **`114.9M -> ~65M`** (`INT8 ONNX: 119.7 MB -> ~68 MB`)!
+    - On `nano`: `2 entry + 3-layer core looped 4x + 2 exit` = **16 effective layers at ~13M params (`~15 MB` INT8 ONNX)**!
+    - Unshared entry layers specialize in raw stereo STFT/CQT acoustics; unshared exit layers specialize in the 5 heterogeneous heads (`stream`, `stem_active`, `mulan`, `cf`, `dynamics`); the looped core performs multi-step polyphonic/harmonic disambiguation (exactly matching `2609.39892`'s multi-hop state routing!).
+- **Expected Upside:** 1.5x-2x smaller ONNX footprint AND deeper effective representation capacity for dense polyphonic/electronic mixes (**B4**, **B5**).
+- **Open Risks:** Latency scales with loop count `K_loops` (wall-clock CPU time is proportional to effective depth `16`, not unique params `8`), unless paired with P1.3 adaptive early exit!
+
+### P1.2. `STRM` + `PTRM` + `TAPS`: Tiny Recursive Stage-2 Reranker (`<200K` Params)
+- **2026 Citations & Sources:**
+  - **STRM:** *"Simpler Tiny Recursive Models"*, Nov 2026 - [arXiv:2611.23677](https://arxiv.org/abs/2611.23677) (replaces complex nested dual-state `TRM` with single-state uniform recursion + **exponential moving state updates with jittered rates + slow-updating readout channels**, beating `TRM` on ARC-AGI / Sudoku-Extreme / PPBench!)
+  - **PTRM:** *"Probabilistic Tiny Recursive Model"*, May 2026 - [arXiv:2605.19943](https://arxiv.org/abs/2605.19943) (escapes deterministic fixed-point traps via stochastic Gaussian noise exploration + Q-head early stopping)
+  - **TAPS:** *"Scheduling Recursive Reasoning in Looped Transformers"*, Sep 2026 - [arXiv:2609.36653](https://arxiv.org/abs/2609.36653) (Trajectory Adaptive Progress-Fluctuation Scheduler dynamically tuning step size across iterations to eliminate stagnation/overshooting)
+- **What Changed vs 2024-2025:** 2025 `TRM` / `HRM` required brittle nested inner/outer loops and collapsed into premature deterministic fixed points. Late-2026 `STRM`, `PTRM`, and `TAPS` stripped away all complexity into a rock-solid **single-state EMA-jittered recursive core + slow readout channel + adaptive step-size scheduler**.
+- **Concrete Transfer to `eigenrhythm`:**
+  - Build a **2-Layer `STRM` Recursive Stage-2 Set Reranker (`~120K` params)** over the Top-500 candidates:
+    - Each recursion step `t = 1..6` iteratively refines candidate relevance AND cross-candidate diversity/artist-cap interactions using `STRM`'s jittered EMA state update (`h_{t+1} = (1 - alpha_t) h_t + alpha_t f_theta(h_t, x)`) and slow-updating readout channel!
+    - Because a 2-layer shared core has tiny parameter count (`~120K` vs over-parameterized deep Transformers), it resists overfitting on 10k-40k ListenBrainz users while executing **6-step iterative global listwise reasoning** (e.g., Step 1-2: calibrate user taste centroid; Step 3-4: propagate artist coherence & skip-veto contrast; Step 5-6: resolve `cap=2` & diversity competition!).
+- **Expected Upside:** Attacks **B1** (Stage-2 Oracle Gap `0.1614 -> 0.6573`) with strong inductive bias against overfitting (`Strict R6` safety!).
+- **Open Risks:** Backprop through 6 loops can be noisy unless truncated to final 2 steps with `STRM` slow-readout detachment; test directly against `MLP500` on `bench_p6` CPU in <1 day!
+
+### P1.3. `Adaptive-Depth Is a Finishing Stage` + `TaH2` + `AlterNet` + `Mixture-of-Recursions (MoR)`
+- **2026 Citations & Sources:**
+  - **Fixed-First Adaptive Depth:** *"Adaptive-Depth Is a Finishing Stage"*, Oct 2026 - [arXiv:2610.14252](https://arxiv.org/abs/2610.14252) (proves training fixed depth first and adding adaptive halting ONLY in a brief final stage eliminates dynamic-depth instability!)
+  - **TaH2:** You et al., *"Improving Test-Time Scaling with Adaptive Looped Transformers"*, Sep 2026 - [arXiv:2609.35748](https://arxiv.org/abs/2609.35748) (lookahead depth supervision allocates extra loops strictly to hard tokens/items)
+  - **Dynamic Looped LMs:** *"Enabling Dynamic Computation in Looped LMs"*, Oct 2026 - [arXiv:2610.09013](https://arxiv.org/abs/2610.09013) (heterogeneous per-token depth routing cutting FLOPs & memory up to 30%)
+  - **AlterNet:** Kastius, *"AlterNet: Adaptive-Depth Mixture-of-Experts with Learned Halting for Elastic Inference"*, Nov 2026 - [arXiv:2611.08741](https://arxiv.org/abs/2611.08741)
+  - **Mixture-of-Recursions (MoR):** *"Mixture-of-Recursions: Learning Dynamic Recursive Depths for Adaptive Token-Level Computation"*, Jul 2025 / 2026 - [arXiv:2507.10524](https://arxiv.org/abs/2507.10524)
+- **Concrete Transfer to `eigenrhythm`:**
+  - **Elastic Audio Indexing & User Ranking:** Train a looped `encoder_v1` (`4-layer core`) or `STRM` Stage-2 reranker at fixed `K=3` loops first, then run a short `Adaptive-Depth Finishing Stage` (`2610.14252`) with `TaH2` lookahead halting (`2609.35748`):
+    - Clean acoustic folk / mainstream pop tracks exit after **1-2 loops** (`2x` faster CPU indexing!).
+    - Dense polyphonic metal / hyper-detailed `electronic` / ambiguous skip-boundary tracks run **4-6 loops**!
+    - In Stage-2: confident mono-genre users exit in 1 pass; hyper-eclectic `Q4` / light `25-40` users get 4-6 recursive refinement passes!
+- **Expected Upside:** Cuts average CPU indexing FLOPs ~30-40% while concentrating extra depth on the exact hard slices (`electronic`, `Q4`, light users) where `eigenrhythm` currently loses NDCG.
+- **Open Risks:** Dynamic per-item exit complicates fixed-shape batching (`V6E1` TPU / batched ONNX); use **chunk/track-level adaptive halting** (not intra-batch token halting) for clean batched CPU/ONNX serving!
+
+---
+
+## 10. Pillar 2: 2026 Parametric Conditional Memory & Post-Training Knowledge Injection
+
+Round 1 introduced DeepSeek's hash-based `Engram` (`2601.07372`), noting one major caveat for audio: **hashing continuous audio risks boundary jitter**. Tracing 2026 forward citations and ByteDance Seed / Meta FAIR memory-layer lineages solves that exact flaw and unlocks `O(1)` cultural/scene/acoustic knowledge injection onto frozen encoders and rankers!
+
+### P2.1. `UltraMemV2` Continuous Tucker-Decomposed Memory Tables (Solving Continuous-Audio Hash Jitter!)
+- **2026 Citations & Sources:**
+  - **UltraMemV2:** ByteDance Seed, *"UltraMemV2: Memory Networks Scaling to 120B Parameters with Superior Long-Context Learning"*, Aug 2025 / 2026 - [arXiv:2508.18756](https://arxiv.org/abs/2508.18756) (superseding `UltraMem` [arXiv:2411.12364](https://arxiv.org/abs/2411.12364), `PEER` [arXiv:2407.04153](https://arxiv.org/abs/2407.04153), and Meta `Memory Layers at Scale` [arXiv:2412.09764](https://arxiv.org/abs/2412.09764))
+- **What Changed vs `Engram` / 2024 PKM:** Unlike discrete N-gram hashing (`Engram`), `UltraMemV2` addresses massive sparse memory tables (`N = 10^5..10^6` value slots) via **continuous Tucker-decomposed bilinear query-key matching** (`q_1^T K_1` combined with `q_2^T K_2` via a small core tensor), selecting Top-`k` (`k=8..16`) slots smoothly and differentiably with **zero hash-collision jitter** and **parallel memory-computation execution** (prefetching values from host RAM while attention runs!).
+- **Concrete Transfer to `eigenrhythm`:**
+  - Attach a **`50M-150M` int8 `UltraMemV2` Cultural-Acoustic Memory Layer** (stored in mmap RAM, `<1 ms` CPU lookup, **zero dense FLOPs**) right after `encoder_v1`'s Conformer (or inside Stage-1/Stage-2)!
+  - What does it store? Fine-grained **micro-scene, label, era, production-lineage, and subgenre-to-CF bridge prototypes** (`65,536` to `262,144` continuous acoustic-keyed memory slots learned across 100k+ ListenBrainz users & 500k+ tracks!).
+  - When a brand-new 0-play `Strict R6` track arrives, its continuous `encoder_v1` audio query smoothly retrieves the Top-16 matching micro-scene memory slots (e.g., *"2008 Japanese doujin hardcore + 175 BPM supersaw + high-crest mastering"* -> emits the exact collaborative bridge vector!), packing **10x-50x more cultural/scene knowledge** than a 256-d dense MLP can memorize!
+- **Expected Upside:** Directly attacks **B2** (acoustic-disconnect cultural bridges) and **B4** (`electronic` & `Q1` underground niches that get smoothed out by dense weight decay in small encoders), at **O(1) CPU FLOPs**!
+- **Open Risks:** Memory slot dead-codebook collapse during training (solve via `UltraMemV2`'s auxiliary load-balancing / Tucker-rank regularization); ~100 MB mmap table suits desktop/server rather than tiny phone binaries.
+
+### P2.2. `From Lookups to Lessons` (`arXiv:2611.00450`, Nov 2026): Distilling Offline CF kNN into Parametric Additive Residuals
+- **2026 Citation:** *"From Lookups to Lessons: Turning Retrieved Knowledge into Parametric Memory"*, Nov 2026 - [arXiv:2611.00450](https://arxiv.org/abs/2611.00450) (and *Parametric Knowledge Injection in RAG*, [arXiv:2510.14045](https://arxiv.org/abs/2510.14045))
+- **What Changed vs 2024-2025:** Classic kNN-LM / hybrid CF systems had to keep a gigantic behavioral datastore online at inference time (impossible for `eigenrhythm`'s strict zero-CF-lookup unseen-track constraint!). `2611.00450` (Nov 2026) bypasses online datastores completely by training a compact **parametric residual memory module offline** over retrieved evidence to emit an **additive logit / representation residual** directly from input features!
+- **Concrete Transfer to `eigenrhythm`:**
+  - Offline on the 40k-200k ListenBrainz training graph, compute the exact **residual gap** `r_i = z_warm_RDLAE(i) - z_base_audio_proj(i)` (literally the exact collaborative bridge information that the audio encoder MISSED for track `i`!).
+  - Train a dedicated **`2611.00450`-style Parametric Residual Memory (`UltraMemV2` / sparse codebook)** strictly on predicting that non-linear residual `r_i` from multi-stream audio + `CLAP2` + `MERT-v2` + `dynamics_16` + whitened atypicality `||z_white||`!
+  - At test time on unseen tracks (`Strict R6`), the base encoder outputs `z_base` and the parametric memory adds `alpha * r_hat(audio)` - **zero online CF datastore, zero test-time leakage**, explicitly targeting the residual error left behind by Stage-2 `SigLIP`!
+- **Expected Upside:** High-precision attack on **B2** (Worst-100 acoustic disconnect) and **B4 (`Q1` obscure / `R6`)** because the memory capacity is 100% dedicated to the *unexplained collaborative residual* rather than wasting slots re-learning coarse genre!
+- **Open Risks:** Must regularize residual magnitude `alpha` by retrieval confidence (entropy of Top-`k` Tucker key weights) so truly out-of-manifold tracks default safely to `r_hat = 0`.
+
+### P2.3. `BiSpace` (`arXiv:2611.12151`, Nov 2026) & Frozen-Backbone Persistent Memory Adapters (`2603.16413` / `2603.22329`)
+- **2026 Citations:**
+  - **BiSpace:** *"Decoupled Knowledge Retrieval and Compact Memory Enable Reliable Lifelong Model Editing"*, Nov 2026 - [arXiv:2611.12151](https://arxiv.org/abs/2611.12151)
+  - **Frozen-Backbone Memory Adapters:** H. Jeong, *"Trained Persistent Memory for Frozen Encoder-Decoder LLMs"* ([arXiv:2603.16413](https://arxiv.org/abs/2603.16413), Mar 2026) & *"Decoder-Only"* ([arXiv:2603.22329](https://arxiv.org/abs/2603.22329), Mar 2026); plus Meta FAIR *Sparse Memory Finetuning* ([arXiv:2510.15103](https://arxiv.org/abs/2510.15103))
+- **Concrete Transfer to `eigenrhythm`:**
+  - `eigenrhythm`'s frozen audio encoder (`encoder_v1`) must NEVER require re-embedding a 100k-track local library when new underground scenes emerge or when a user updates ListenBrainz CF graphs!
+  - Using **`BiSpace`'s decoupled query-routing + compact sparse-codebook value space (`2611.12151`)**, new post-2026 micro-genres, Bandcamp label clusters, or user-curated scene bridges can be injected as compact **post-training memory patches** sitting *on top of frozen cached embeddings* with zero re-embedding and zero interference with existing genres!
+- **Expected Upside:** Solves long-term catalog staleness and niche scene patching at `<5 MB` patch size and zero re-indexing cost.
+- **Open Risks:** Patch boundaries require careful calibration against the base cosine space so patched scenes don't hijack global Top-20 rankings.
+
+---
+
+## 11. Pillar 3: Deep Music Taste, Perceptual Modeling, Skip Psychology & Conformal Calibration (2026 SOTA)
+
+Standard RecSys treats tracks as static points in an embedding space. Real human music taste is governed by **vocal-vs-accompaniment mix chemistry, genre-invariant production aesthetics, emotional/arousal trajectory continuity, opposing skip patterns, sonic fatigue, and per-user uncertainty calibration**. Four 2026 breakthroughs directly attack `eigenrhythm`'s weakest real-world signals (**B1**, **B3**, **B4**):
+
+### P3.1. ICASSP 2026 ASAE & ISMIR 2026 Genre-Invariant Aesthetics (`Multi-Stem Attention` + Fixing the `Audiobox` Shortcut Bug!)
+- **2026 Citations:**
+  - **MSAF Song Aesthetics:** *"Song Aesthetics Evaluation with Multi-Stem Attention and Hierarchical Uncertainty Modeling"*, Jan 2026, ICASSP 2026 ASAE - [arXiv:2601.12222](https://arxiv.org/abs/2601.12222)
+  - **Genre Bias or Aesthetic Perception?:** *"Genre Bias or Aesthetic Perception?"*, Jul 2026, ISMIR 2026 - [arXiv:2607.13903](https://arxiv.org/abs/2607.13903)
+  - **APEX:** *"APEX: Aesthetic-Informed Popularity Prediction"*, May 2026 - [arXiv:2605.03395](https://arxiv.org/abs/2605.03395)
+  - **Human Preference Reward Alignment:** *"Improving Text-to-Music Generation with Human Preference Rewards"*, Jun 2026 - [arXiv:2606.21670](https://arxiv.org/abs/2606.21670)
+- **What Changed vs Rejected `Meta Audiobox Aesthetics`:** Earlier `eigenrhythm` probes killed `facebook/audiobox-aesthetics` because it failed on underground/metal/electronic users. **ISMIR 2026 (`arXiv:2607.13903`) just diagnosed the exact bug**: naive aesthetic models learn a **genre shortcut** (systematically awarding high scores to glossy pop and punishing raw punk/black-metal/lo-fi electronic)! Meanwhile, **ICASSP 2026 (`arXiv:2601.12222`)** proved that true perceptual quality lives in **Multi-Stem Attention Fusion (`MSAF`)** modeling the *interaction between vocals and accompaniment* plus hierarchical uncertainty!
+- **Concrete Transfer to `eigenrhythm`:**
+  1. **Vocal-to-Accompaniment Cross-Stem Attention (`MSAF`):** `encoder_v1` already outputs 5 streams (`mix, drums, bass, other, vocals`), yet `SignedMaxSim` scores each stream independently! Add a lightweight **Cross-Stem Chemistry Head** (`vocals` cross-attending over `drums+bass+other`, gated by `stem_active`) capturing *mix coherence, vocal-instrumental clash, and production clarity* - a prime reason listeners loop Track A and skip Track B on the exact same album (**B3** `0.5821` within-artist veto AUC)!
+  2. **Within-Genre Standardized Aesthetic Residuals (`2607.13903`):** Any perceptual/production/dynamics quality scalar (`crest_punch`, `stereo_width`, `vocal_clarity`) MUST be **z-scored within its local acoustic neighborhood / genre cluster** (removing pop-shortcut bias completely!) so raw underground techno is judged against underground techno, not Taylor Swift!
+- **Expected Upside:** Unlocks production/mixing & vocal-chemistry preference modeling without re-introducing mainstream pop bias (**B3**, **B4**).
+- **Open Risks:** Within-cluster z-scoring needs reliable local cluster density (use `AST` Semantic IDs or `e-means` clusters).
+
+### P3.2. Dynamic Affective & Arousal Transition Forecasting (`arXiv:2610.23063`, `NarraScore`, Emotion-Aligned MusicLLMs)
+- **2026 Citations:**
+  - **Dynamic Arousal Forecasting:** *"Known Music, Unknown Response: Leakage-Audited Dynamic Arousal Forecasting With Scheduled Future Music"*, Oct 2026 - [arXiv:2610.23063](https://arxiv.org/abs/2610.23063)
+  - **NarraScore:** *"NarraScore: Bridging Visual Narrative and Musical Dynamics via Hierarchical Affective Control"*, Feb 2026 - [arXiv:2602.09070](https://arxiv.org/abs/2602.09070)
+  - **Emotion-Aligned MusicLLM:** *"Aligning MusicLLM with Emotion using Instruction Tuning and Feedback-Driven Alignment"*, Jun 2026 - [arXiv:2606.24123](https://arxiv.org/abs/2606.24123)
+- **What Changed vs 2024-2025:** Prior Music Emotion Recognition (MER) produced a single static mood tag per song. `2610.23063` (Oct 2026) models **within-song positional arousal trajectories** on `MuQ` embeddings and forecasts the listener's **upcoming arousal shift** from scheduled future segments ("local cycles - global accumulation" across intro -> verse -> pre-chorus -> drop -> outro).
+- **Concrete Transfer to `eigenrhythm`:**
+  1. **Intro-to-Outro Session Continuity & Shock Detection:** `eigenrhythm` already computes `early`, `peak`, and `late` chunks! Distill a tiny 2-d **per-window `(Valence, Arousal)` trajectory head** `(K=6, 2)` from `MuQ` + `2606.24123` offline labels.
+  2. During live playback / session sequencing (`overall_chrono`, `daily` crate, `/api/radio/{id}`), score **transition smoothness**: `delta_arousal = |A_early(candidate) - A_late(current_track)|` AND match the user's **preferred intra-track arc** (`A_peak - A_early`: slow-build atmospheric arcs vs instant high-arousal hooks!).
+- **Expected Upside:** Directly targets **B3 (first-15s skips caused by jarring mood/arousal whiplash)** and improves live listening-session flow & `overall_chrono` NDCG!
+- **Open Risks:** Consensus Valence-Arousal labels average across listeners (one person's relaxing black metal is another's high-arousal panic); calibrate user-relative arousal delta against the user's own historical VA baseline!
+
+### P3.3. Skip Psychology: Dual Opposing Positive/Negative Encoders & Interest-Aware Sonic Fatigue
+- **2026 Citations:**
+  - **Opposing Sequential Patterns:** Ivanova et al., *"Benefiting from Negative yet Informative Feedback by Contrasting Opposing Sequential Patterns"*, RecSys - [arXiv:2508.14786](https://arxiv.org/abs/2508.14786)
+  - **User Fatigue Gating:** Li et al., *"Modeling User Fatigue for Sequential Recommendation"* - [arXiv:2405.11764](https://arxiv.org/abs/2405.11764)
+  - **Explicit Negative Feedback in Music Personalization:** Mei et al., UMAP - [arXiv:2406.04488](https://arxiv.org/abs/2406.04488)
+  - **Implicit Music Feedback Survey (TORS 2026):** E. Epure et al. (Deezer Research), *"Music Recommendation with Large Language Models: Challenges, Opportunities, and Evaluation"*, updated mid-2026 - [arXiv:2511.16478](https://arxiv.org/abs/2511.16478)
+- **Concrete Transfer to `eigenrhythm`:**
+  - `p6g`'s closed-form negative-subspace Ridge treats all skips as one static linear repulsion (`0.5935` veto AUC). In reality, **skips have two opposite psychological causes**:
+    1. **True Aversion (Veto):** Disliked vocal timbre, tempo, or production -> model via **`2508.14786`'s Dual Opposing Pattern Contrast** (separate positive-taste and negative-veto encoders trained with opposing-pattern contrastive margin, specifically on **in-album hard-negative pairs**!).
+    2. **Transient Sonic Fatigue (`2405.11764`):** The user *likes* this sound, but they just heard 4 near-identical tracks in the last 15 minutes! Add a zero-param **Interest-Aware Sonic Fatigue Penalty** in `bandit.py` and Stage-2: penalize candidates whose audio cosine to the last `3` played tracks exceeds a user-calibrated saturation threshold `tau_fatigue` (learned per user from repeat-listening propensity!).
+- **Expected Upside:** Disentangles permanent vetoes from temporary session fatigue (**B3**), lifting `veto/skip-vs-play` AUC and preventing `daily` crates from feeling repetitive even when `unique_artists@20` is high!
+- **Open Risks:** Heavy repeat-listeners (who intentionally loop 1 micro-genre for 3 hours) must have low fatigue weight -> make `tau_fatigue` explicitly proportional to the user's empirical within-session audio dispersion!
+
+### P3.4. Sequential Conformal Calibration (`arXiv:2610.12937`) & Calibrated Modality Imputation (`CaIRec`, `2607.26720`)
+- **2026 Citations:**
+  - **Sequential Conformal Calibration:** *"Sequential Conformal Calibration under Recursive Selection"*, Oct 2026 - [arXiv:2610.12937](https://arxiv.org/abs/2610.12937)
+  - **CaIRec:** R. Liu et al., *"CaIRec: Calibrated Modality Imputation for Incomplete Multimodal Recommendation"*, Jul 2026 - [arXiv:2607.26720](https://arxiv.org/abs/2607.26720)
+  - **FairRec Conformal Decoding:** Z. Wu & J. He (UIUC), *"Conformal Fair Decoding for LLM Recommenders"*, Nov 2026 - [arXiv:2611.10285](https://arxiv.org/abs/2611.10285)
+- **Concrete Transfer to `eigenrhythm` (High-Leverage, Zero-GPU Testable Now!):**
+  1. **Per-User Conformal Adaptive Retrieval Cutoff `K_u` (`2610.12937`):** Currently `p6g` sends a fixed `Top-500` pool to Stage-2 for every user, even though confident mono-genre users already hit `99%` recall in `Top-200`, while high-entropy `Q4` / obscure `Q1` / `electronic` users still miss `15-20%` of hits at `Top-500`! Using **Sequential Conformal Calibration (`2610.12937`)** calibrated on disjoint internal val users (`600`), dynamically set each user's Stage-1 candidate set size `K_u in [150, 1200]` to guarantee finite-sample Stage-1 hit probability `>= 1 - alpha` at the **same average CPU budget**!
+  2. **Structural Modality Imputation (`CaIRec`, `2607.26720`):** When a track is **instrumental** (`vocal_active ~= 0`) or only has a **30s preview** (missing `early`/`late` sections), zero-filling the missing stream/section vectors distorts distance geometry! Apply `CaIRec`'s **Structural Imputation Calibration (SIC)** to project missing stream/section slots onto calibrated geometry-preserving neutral subspaces!
+- **Expected Upside:** Directly lifts Stage-1 `Recall@K_u` on `Q1` obscure, `electronic`, and `Q4` eclectic users at zero extra average CPU latency, and eliminates zero-vector geometry distortion on instrumental electronic tracks!
+- **Open Risks:** Conformal scores must be computed strictly on held-out calibration folds (zero leakage) and verified under popularity/genre shift.
+
+---
+
+## 12. Pillar 4: Wild Cross-Domain 2026 Transfers (Vision SSL, Time-Series/Bio-Signal FMs, Optimizers & Generative-to-Discriminative)
+
+The biggest non-obvious leaps often come from borrowing clean mathematical mechanisms invented for **computer vision, time-series forecasting, EEG/ECG bio-signals, and matrix optimization**:
+
+### P4.1. `DINOv3` Gram Anchoring + Meta `Perception Encoder` Intermediate Alignment + `FeatSharp`/`JAFAR` Upsampling
+- **2026 Citations:**
+  - **DINOv3:** Siméoni et al. (Meta AI), *"DINOv3"*, Aug 2025 / 2026 - [arXiv:2508.10104](https://arxiv.org/abs/2508.10104) (**Gram Anchoring** prevents dense local feature degradation during prolonged global training!)
+  - **Perception Encoder (`PE`):** D. Bolya et al. (Meta AI), *"Perception Encoder: The best visual embeddings are not at the output of the network"*, NeurIPS 2025/2026 - [arXiv:2504.13181](https://arxiv.org/abs/2504.13181)
+  - **FeatSharp:** Ranzinger et al. (NVIDIA), *"FeatSharp: Your Vision Model Features, Sharper"* - [arXiv:2502.16025](https://arxiv.org/abs/2502.16025)
+  - **JAFAR:** *"JAFAR: Jack up Any Feature at Any Resolution"*, NeurIPS 2025/2026 - [arXiv:2506.11136](https://arxiv.org/abs/2506.11136)
+- **Concrete Transfer to `eigenrhythm` (3 Immediately Actionable Goldmines!):**
+  1. **`DINOv3` Gram Anchoring for Stage-2 `ListenBrainz` CF Fine-Tuning (`2508.10104`):** In `encoder_v1` Stage 2, anchoring `stream_compact` to Stage 1 via naive vector cosine locks down coordinates and resists CF adaptation, whereas weak anchoring degrades dense timbre/stem geometry! Replace vector cosine anchoring with **`DINOv3` Gram Anchoring**: penalize `|| G_stage2 - G_stage1 ||_F^2` where `G = H H^T` is the **intra-track `(30 x 30)` frame-stream Gram matrix**! Because Gram matrices are **orthogonal-rotation invariant**, `encoder_v1` can freely rotate its global space onto the ListenBrainz CF manifold while keeping local timbre/rhythm/stem relative geometry 100% crisp!
+  2. **Meta `Perception Encoder` Probe on `CLAP2-L` & `MuQ-MuLan` (`2504.13181`):** `PE` proved that in contrastively trained ViTs, the **final output layer over-specializes to noisy text captions**, while layers `L-4` to `L-2` hold massively richer general representations! Immediately probe intermediate `NaFlex` ViT layers (`layers 16, 18, 20, 22`) of `laion/clap2-large-audioxl-s1B` on `bench_p6` - could beat final-layer `CLAP2-L` (`+19.7%` Cold) for **zero extra model cost**!
+  3. **`JAFAR` Asymmetric Feature Upsampling (`2506.11136`):** Use high-resolution `16 Hz` STFT/CQT queries attending over coarse `10s` `CLAP2-L` / `MuQ-MuLan` semantic keys with Spatial Feature Transform (SFT) modulation to upsample global text-audio semantics onto crisp **frame-level distillation targets** for `encoder_v1`!
+- **Expected Upside:** Higher Stage-2 CF alignment without acoustic degradation + potential free lift on `CLAP2-L` intermediate layers!
+- **Open Risks:** `PE` intermediate layers are unaligned with the text tower, so keep the final layer for `--vibe` text queries and use intermediate layers strictly for audio-to-CF / audio-to-audio taste!
+
+### P4.2. Time-Series & Bio-Signal Foundation Models (`Chronos-2`, `Moirai 2.0`, `TiRex`, `CodeBrain`, `LAMAE`, `Long-Horizon ECG`)
+- **2026 Citations:**
+  - **Chronos-2:** Amazon Science, *"Chronos-2: From Univariate to Universal Forecasting"* - [arXiv:2510.15821](https://arxiv.org/abs/2510.15821) / [arXiv:2610.41956](https://arxiv.org/abs/2610.41956) (**Group Attention** across parallel correlated channels & covariates!)
+  - **Moirai 2.0:** Salesforce AI, *"Moirai 2.0: When Less Is More for Time Series Forecasting"* - [arXiv:2511.11698](https://arxiv.org/abs/2511.11698) (**Continuous Multi-Quantile Prediction**!)
+  - **TiRex:** NX-AI (Hochreiter Lab), *"TiRex: Zero-Shot Forecasting Across Long and Short Horizons"* - [arXiv:2505.23719](https://arxiv.org/abs/2505.23719) (`xLSTM` + Contiguous Patch Masking)
+  - **CodeBrain (ICLR 2026):** Ma et al., *"CodeBrain: Bridging Decoupled Tokenizer and Multi-Scale Architecture for EEG Foundation Model"* - [arXiv:2506.09110](https://arxiv.org/abs/2506.09110) (`TFDual-Tokenizer` decoupling time vs frequency!)
+  - **LAMAE (ICLR 2026):** Vandenhirtz et al., *"Foundation Model for Cardiac Time Series via Masked Latent Attention"* - [arXiv:2603.26475](https://arxiv.org/abs/2603.26475) (cross-lead permutation-invariant latent attention)
+  - **Long-Horizon 10s Snapshot Extension (May 2026):** Tang et al., *"Extending Pretrained 10-Second ECG Foundation Models to Longer Horizons"* - [arXiv:2605.16975](https://arxiv.org/abs/2605.16975) (plug-in adapter stretching fixed 10s snapshot encoders to arbitrary long recordings **without retraining the backbone!**)
+- **Concrete Transfer to `eigenrhythm`:**
+  1. **Continuous Multi-Quantile Taste Uncertainty (`Moirai 2.0`, `2511.11698`):** Right now `eigenrhythm` trains a **5-member ensemble** (`5x` training + `5x` serving cost) just to get an epistemic std for Thompson exploration! Replacing scalar MSE/ListNet with a **Multi-Quantile Pinball Head** outputting `[q10, q25, q50, q75, q90]` of a candidate's utility distribution in **ONE single forward pass** gives (a) `5x` lower training/serving cost, (b) asymmetric tail-upside (`q90 - q50` = **"deep-cut gem upside"** vs `q50 - q10` = **"skip downside risk"**!), and (c) native Thompson/UCB exploration directly from `q90`!
+  2. **Zero-Retrain Long-Horizon Plug-In (`2605.16975`, May 2026):** Directly adapts frozen `10s/15s` snapshot encoders (`CLAP2-L`, `MuQ-MuLan`, `encoder_v1`) to arbitrary **3-6 minute full-length tracks** via a tiny parameter-efficient hierarchical temporal aggregator trained over frozen window outputs - solving 3x15s chunk blindness **without retraining `encoder_v1` from scratch!**
+  3. **Cross-Stem Group / Latent Attention (`Chronos-2` `2510.15821` + `LAMAE` `2603.26475`):** Run lightweight cross-stream Group Attention across `encoder_v1`'s 5 streams (`mix, drums, bass, other, vocals`) + `dynamics_16` covariates so drum transients, basslines, and vocals share cross-channel context natively!
+- **Expected Upside:** `5x` cheaper uncertainty estimation + asymmetric upside/skip-risk scoring (`q90` vs `q10`) + turnkey full-song extension for existing frozen 15s encoders!
+- **Open Risks:** Pinball quantile loss needs calibration on implicit binary/count labels (best trained on continuous ACT-R / play-count targets + calibrated logits).
+
+### P4.3. 2026 Optimizers, Losses & Generative-to-Discriminative Tricks (Beyond Barron's Oct 2026 Softmax Fix)
+- **2026 Citations:**
+  - **Dispersive Loss (ICLR 2026):** R. Wang & K. He (MIT CSAIL), *"Diffuse and Disperse: Image Generation with Representation Regularization"* - [arXiv:2506.09027](https://arxiv.org/abs/2506.09027) (plug-and-play hidden-layer dispersion loss requiring **zero positive pairs, zero external data, zero extra params**!)
+  - **JiT (`x`-Prediction on Manifold):** T. Li & K. He, *"Back to Basics: Let Denoising Generative Models Denoise"* - [arXiv:2511.13720](https://arxiv.org/abs/2511.13720) + **PixelREPA** ([arXiv:2603.14366](https://arxiv.org/abs/2603.14366)) + **REPA-E** ([arXiv:2504.10483](https://arxiv.org/abs/2504.10483)) + **RAE** ([arXiv:2510.11690](https://arxiv.org/abs/2510.11690))
+  - **Cautious Weight Decay (`CWD`, ICLR 2026):** Chen et al., *"Cautious Weight Decay"* - [arXiv:2510.12402](https://arxiv.org/abs/2510.12402) (1-line optimizer-agnostic drop-in: apply weight decay ONLY when parameter sign matches update sign!)
+  - **The Polar Express (ICLR 2026) & `Dion3` (Aug 2026) & `Orth-Dion` (May 2026):** Amsel et al. ([arXiv:2505.16932](https://arxiv.org/abs/2505.16932)); *"Dion3: Full-Stack Orthogonal Updates"* ([arXiv:2608.11612](https://arxiv.org/abs/2608.11612)); *"Orth-Dion"* ([arXiv:2605.16341](https://arxiv.org/abs/2605.16341))
+- **Concrete Transfer to `eigenrhythm`:**
+  1. **3-Line Kaiming He `Dispersive Loss` (`2506.09027`):** Add `L_disp = log E_{i!=j}[exp(-||h_i - h_j||^2 / tau)]` on intermediate Conformer layers (Stage 1 & Stage 2) and on `cf_emb` / Stage-2 reranker hidden layers! Prevents representation collapse and actively pushes sparse underground `Q1` & `electronic` tracks apart into well-separated hyperspherical regions **without requiring any positive pairs**!
+  2. **`JiT` Clean `x`-Prediction for Cold-Start Flow Transport (`2511.13720`):** When implementing Moonshot M4 (`DiffCold`/`SourceFlow` audio -> multi-hypothesis CF bridge), predict the clean target CF vector **`x`-prediction** directly (instead of noisy `eps`-prediction) - exploits the low-dimensional collaborative manifold directly with zero separate VAE!
+  3. **1-Line `Cautious Weight Decay` (`2510.12402`):** Drop directly into `encoder_v1`'s `AdamW + WSD + ModelEMA` loop (`mask = (update * param) > 0; param -= lr * wd * param * mask`) for free validation loss & generalization lift across both Stage 1 and Stage 2!
+  4. **`Polar Express` / `Dion3` (`2505.16932` / `2608.11612`):** Optimal `bf16` minimax matrix orthogonalization for fast Phase 7 Colab H100/A100 training when scaling to 150k+ tracks.
+- **Expected Upside:** Higher hidden-space rank & underground/electronic separation (`Dispersive Loss`), cleaner `x`-prediction manifold transport (`JiT`), and free convergence/generalization gains (`CWD`) with almost zero implementation risk.
+- **Open Risks:** `Dispersive Loss` weight `lambda_disp` must stay small (`0.01-0.05`) so it doesn't push genuinely similar same-artist tracks apart.
+
+---
+
+## 13. Round 2 Master Synthesis Matrix & Bayes-Optimal Priority Queue
+
+| ID | Round 2 Discovery | Verified Citation | Target Bottleneck | Axis (Quality vs Compute/Mem) | Testable Upside Toward Bayes-Optimal | CPU / Edge Fit | Primary Risk |
+|---|---|---|---|---|---|---|---|
+| **P1.1** | **Middle-Block Looped Conformer + Shared-Mem Loops** | `Loop Scaling` ([2610.13809](https://arxiv.org/abs/2610.13809)), `SharedMem` ([2610.02383](https://arxiv.org/abs/2610.02383)), `AudioLoop` ([2609.29768](https://arxiv.org/abs/2609.29768)) | **B4, B5** | **Memory (`~45%` smaller ONNX) + 16L Depth** | Deeper polyphonic separation at smaller binary | ONNX opset-18 native | Wall-clock latency scales with loop count without P1.3 |
+| **P1.2** | **`STRM` + `PTRM` + `TAPS` Recursive Stage-2 Ranker** | `STRM` ([2611.23677](https://arxiv.org/abs/2611.23677)), `PTRM` ([2605.19943](https://arxiv.org/abs/2605.19943)), `TAPS` ([2609.36653](https://arxiv.org/abs/2609.36653)) | **B1** (Stage-2 Oracle) | **Quality (120K params, 6-step listwise)** | `+0.015..+0.04` Stage-2 NDCG with strong `R6` safety | `<8 ms` CPU | Multi-step backprop tuning (use `STRM` EMA readout) |
+| **P1.3** | **Fixed-First Adaptive Depth (`TaH2` + `AlterNet` + `MoR`)** | `Finishing Stage` ([2610.14252](https://arxiv.org/abs/2610.14252)), `TaH2` ([2609.35748](https://arxiv.org/abs/2609.35748)), `DynLoop` ([2610.09013](https://arxiv.org/abs/2610.09013)), `AlterNet` ([2611.08741](https://arxiv.org/abs/2611.08741)) | **B4, B5** | **Compute (`-30%..-40%` avg FLOPs) + Quality** | Extra loops strictly on hard `electronic`/`Q4` items | Track-level batching | Intra-batch token exit breaks TPU fixed shapes |
+| **P2.1** | **`UltraMemV2` Continuous Tucker Cultural Memory** | `UltraMemV2` ([2508.18756](https://arxiv.org/abs/2508.18756)), `UltraMem` ([2411.12364](https://arxiv.org/abs/2411.12364)) | **B2, B4** (`electronic`/`Q1`) | **Capacity (`100M+` `O(1)` mmap) + Zero Hash Jitter** | Smooth continuous acoustic -> micro-scene bridge | Desktop/Laptop mmap (`<1 ms`) | Slot collapse without Tucker load-balancing |
+| **P2.2** | **`From Lookups to Lessons` Parametric Residual Memory** | `Lookups->Lessons` ([2611.00450](https://arxiv.org/abs/2611.00450)), `P-RAG` ([2510.14045](https://arxiv.org/abs/2510.14045)) | **B2, B4 (`R6`)** | **Quality (Zero-CF residual bridge)** | Captures non-linear `RDLAE - audio` gap on `R6` | `<1 ms` CPU | Must gate residual by lookup entropy on OOD tracks |
+| **P2.3** | **`BiSpace` Post-Training Scene Patching** | `BiSpace` ([2611.12151](https://arxiv.org/abs/2611.12151)), `PersistentMem` ([2603.16413](https://arxiv.org/abs/2603.16413)) | **B5** (Zero Re-Embedding) | **Compute (0 re-index) + Freshness** | Patch new scenes onto frozen cached catalog | `<5 MB` patch | Calibration drift against unpatched catalog |
+| **P3.1** | **ICASSP `MSAF` Vocal-Accomp Chemistry + Genre-Invariant Aesthetics** | `MSAF` ([2601.12222](https://arxiv.org/abs/2601.12222)), `GenreBias` ([2607.13903](https://arxiv.org/abs/2607.13903)), `APEX` ([2605.03395](https://arxiv.org/abs/2605.03395)) | **B3** (Within-Artist Skips) | **Quality (Kills pop-shortcut bug)** | Mix/vocal chemistry lifting `0.5821` veto AUC | Tiny cross-stem head | Cluster z-scoring needs stable genre/AST clusters |
+| **P3.2** | **Dynamic Arousal Forecasting (`early->late` Shock)** | `ArousalForecast` ([2610.23063](https://arxiv.org/abs/2610.23063)), `NarraScore` ([2602.09070](https://arxiv.org/abs/2602.09070)), `EmoMusicLLM` ([2606.24123](https://arxiv.org/abs/2606.24123)) | **B3** (15s Skips), Session Flow | **Quality (Session trajectory)** | Prevents jarring track-to-track arousal whiplash | 2-d `(V,A)` head | Listener-relative baseline calibration needed |
+| **P3.3** | **Opposing Pos/Neg Encoders + Sonic Fatigue Gate** | `Opposing` ([2508.14786](https://arxiv.org/abs/2508.14786)), `Fatigue` ([2405.11764](https://arxiv.org/abs/2405.11764)), `Epure` ([2511.16478](https://arxiv.org/abs/2511.16478)) | **B3** (Veto vs Fatigue) | **Quality (Skip disentanglement)** | Separates permanent vetoes from transient loop fatigue | `<0.5 ms` CPU | Must scale fatigue gate by user repeat propensity |
+| **P3.4** | **Sequential Conformal `K_u` + `CaIRec` Missing-Stem Imputation** | `SeqConformal` ([2610.12937](https://arxiv.org/abs/2610.12937)), `CaIRec` ([2607.26720](https://arxiv.org/abs/2607.26720)), `FairRec` ([2611.10285](https://arxiv.org/abs/2611.10285)) | **B1, B4** (`Q1`/`electronic`/`Q4`) | **Quality + Same Avg CPU Budget** | Adaptive `K_u in [150,1200]` + clean instrumental geometry | Zero extra avg CPU | Requires strict held-out calibration split |
+| **P4.1** | **`DINOv3` Gram Anchoring + `PE` Intermediate `CLAP2` + `JAFAR`** | `DINOv3` ([2508.10104](https://arxiv.org/abs/2508.10104)), `PE` ([2504.13181](https://arxiv.org/abs/2504.13181)), `FeatSharp` ([2502.16025](https://arxiv.org/abs/2502.16025)), `JAFAR` ([2506.11136](https://arxiv.org/abs/2506.11136)) | **B4, B5** (Stage-2 Acoustic Preservation) | **Quality (Rotation-invariant anchor)** | Free `CLAP2` mid-layer lift + crisp Stage-2 stems | Zero serving cost | Keep final `CLAP2` layer for text `--vibe` alignment |
+| **P4.2** | **`Moirai 2.0` Multi-Quantile Uncertainty + `Chronos-2` Group Attn + `2605.16975` Full-Song Plug-In** | `Moirai 2.0` ([2511.11698](https://arxiv.org/abs/2511.11698)), `Chronos-2` ([2510.15821](https://arxiv.org/abs/2510.15821)), `LongECG` ([2605.16975](https://arxiv.org/abs/2605.16975)), `LAMAE` ([2603.26475](https://arxiv.org/abs/2603.26475)), `CodeBrain` ([2506.09110](https://arxiv.org/abs/2506.09110)) | **B5** (`5x` ensemble cost & 3x15s limit) | **Compute (`5x` cheaper uncertainty) + Full-Song** | Asymmetric `q90` gem upside / `q10` skip risk + 0-retrain 4-min plug-in | Superb on CPU | Quantile calibration on sparse binary plays |
+| **P4.3** | **`Dispersive Loss` + `JiT` `x`-Pred + `CWD` + `Polar Express`/`Dion3`** | `Dispersive` ([2506.09027](https://arxiv.org/abs/2506.09027)), `JiT` ([2511.13720](https://arxiv.org/abs/2511.13720)), `CWD` ([2510.12402](https://arxiv.org/abs/2510.12402)), `PolarExp` ([2505.16932](https://arxiv.org/abs/2505.16932)), `Dion3` ([2608.11612](https://arxiv.org/abs/2608.11612)) | **B2, B4, B5** | **Quality (Zero-pair dispersion + 1-line CWD)** | Better `Q1`/`electronic` spread + cleaner flow transport | Zero inference cost | Keep `lambda_disp` modest (`0.01-0.05`) |
+
+### Top-5 Round 2 Fast-Falsification Probes (Ranked by Proximity to Bayes-Optimal Boundary)
+
+1. **Meta `Perception Encoder` (`2504.13181`) Intermediate-Layer Probe on `laion/clap2-large-audioxl-s1B` (Local CPU/10k `bench_p6`, Zero Training):** Test `CLAP2-L` layers `16, 18, 20, 22` vs final output layer `24` (with `power=0.50` whitening + retained `||z_white||`). Zero extra serving cost if an intermediate layer beats final-layer `CLAP2-L`!
+2. **`DINOv3` Gram Anchoring (`2508.10104`) + `Dispersive Loss` (`2506.09027`) + `Cautious Weight Decay` (`2510.12402`) in `encoder_v1` Stage 1/2:** Literally ~20 lines of PyTorch total, zero serving latency, directly fixes Stage-2 acoustic degradation and underground `Q1`/`electronic` dimensional collapse!
+3. **Sequential Conformal Adaptive `K_u` (`2610.12937`) + `Moirai 2.0` Multi-Quantile Head (`2511.11698`) + `STRM` 2-Layer Recursive Stage-2 Ranker (`2611.23677`) on `bench_p6` (100% Local CPU):** Directly attacks the `+0.50` Stage-2 Oracle Gap and `5x` ensemble cost with mathematical recall coverage guarantees and strong `R6` regularization!
+4. **`UltraMemV2` Continuous Tucker Residual Memory (`2508.18756` + `2611.00450`) on `bench_p6` Worst-100 & `Strict R6`:** Tests whether packing 100k+ continuous-keyed micro-scene residual slots into an `O(1)` lookup table cracks the `train_test_audio_cos = 0.0109` cultural-bridge wall with zero online CF lookup!
+5. **Middle-Block Looped Conformer (`2610.13809` + `2610.14252` Fixed-First Adaptive Depth) vs Static 12-Layer `encoder_v1`:** Clean iso-parameter / iso-FLOP ablation proving whether `2 + 4x3 + 2` middle-block looping makes `nano` (18M) and `base` (`~65M` looped) dominate static depth on dense polyphonic mixes!
