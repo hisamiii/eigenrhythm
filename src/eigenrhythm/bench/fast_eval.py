@@ -105,20 +105,42 @@ def fast_rank_subset_artist_capped(
     *,
     top_k: int = 100,
     max_per_artist: int | None = None,
+    tiebreak_zeros: bool = False,
+    seed: int = 0,
 ) -> np.ndarray:
-    """Top-k ranking with optional greedy per-artist cap (`max_per_artist` tracks per artist)."""
+    """Top-k ranking with optional greedy per-artist cap (`max_per_artist` tracks per artist).
+
+    When `tiebreak_zeros=True`, tied scores (including flat-zero tails on sparse commercial APIs
+    or Regime 6 baselines) are broken randomly via `seed` before applying the artist cap
+    (prevents `RANK-01` index-order bias).
+    """
     if max_per_artist is None or max_per_artist <= 0:
+        if tiebreak_zeros:
+            return rank_subset_tiebreak(scores, candidate_indices, top_k=top_k, seed=seed)
         return fast_rank_subset(scores, candidate_indices, top_k=top_k)
     n = len(candidate_indices)
     if n == 0:
         return np.zeros(0, dtype=np.int64)
     k = min(int(top_k), n)
     cap = int(max_per_artist)
+    if tiebreak_zeros:
+        full = rank_subset_tiebreak(scores, candidate_indices, top_k=n, seed=seed)
+        chosen: list[int] = []
+        counts: dict[int, int] = {}
+        for idx in full:
+            aid = int(track_artist_id[int(idx)])
+            c = counts.get(aid, 0)
+            if c < cap:
+                chosen.append(int(idx))
+                counts[aid] = c + 1
+                if len(chosen) >= k:
+                    break
+        return np.asarray(chosen, dtype=np.int64)
     # Fast path: inspect top pool first; fall back to full sort only if needed
     pool_k = min(n, max(k * 8, 400))
     pool = fast_rank_subset(scores, candidate_indices, top_k=pool_k)
-    chosen: list[int] = []
-    counts: dict[int, int] = {}
+    chosen = []
+    counts = {}
     for idx in pool:
         aid = int(track_artist_id[int(idx)])
         c = counts.get(aid, 0)
@@ -475,7 +497,8 @@ def evaluate_scores(
             sc = r6_scores[ui]
             if max_per_artist is not None and max_per_artist > 0:
                 top_r6 = fast_rank_subset_artist_capped(
-                    sc, held, arts, top_k=50, max_per_artist=max_per_artist
+                    sc, held, arts, top_k=50, max_per_artist=max_per_artist,
+                    tiebreak_zeros=True, seed=seed + ui * 31,
                 )
             else:
                 top_r6 = rank_subset_tiebreak(sc, held, top_k=50, seed=seed + ui * 31)

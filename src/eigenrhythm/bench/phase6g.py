@@ -555,17 +555,38 @@ def run_readonly_library_skip_subspace_check(project_root: Path, *, seed: int = 
 
 
 # ---------------------------------------------------------------------------
-# 4. Catppuccin Mocha 1,000-User Leaderboard Chart (`bench_1k_p6g_leaderboard.png`)
+# 4. Warm-Paper Editorial 1,000-User Leaderboard Chart (`bench_1k_p6g_leaderboard.png`)
 # ---------------------------------------------------------------------------
+
+EDITORIAL = {
+    "bg": "#faf9f5",
+    "ink": "#161618",
+    "sub": "#6b6e76",
+    "tick": "#9a9da6",
+    "rule": "#e4e2dc",
+    "grid": "#eeece6",
+    "muted": "#cfcdc6",
+    "easer": "#a3a19a",
+    "cap2": "#23252a",
+    "peak": "#d94e2a",
+}
 
 
 def make_1k_p6g_leaderboard_chart(
     results_1k_ref: dict,
     results_p6g: dict,
     out_png: str | Path,
+    *,
+    results_comm_1k: dict | None = None,
+    subtitle: str | None = None,
 ) -> Path:
-    """Render pixel-clean 2x3 Catppuccin Mocha 1,000-user leaderboard chart including Phase 6g."""
+    """Render minimalist warm-paper editorial 2x3 1,000-user leaderboard chart.
+
+    Zero SaaS cards/clutter: `#faf9f5` warm paper, `#161618` ink, `#cfcdc6` muted commercial
+    baselines, `#a3a19a` EASE^R, `#23252a` EigenRhythm (cap=2), and `#d94e2a` vermilion Peak.
+    """
     m_ref = results_1k_ref["models_1k"]
+    m_comm = (results_comm_1k or {}).get("models_1k") or m_ref
     m_6g = results_p6g["models_1k"]
 
     def _g(d: dict, *keys: str) -> float:
@@ -574,12 +595,21 @@ def make_1k_p6g_leaderboard_chart(
             cur = cur[k]
         return float(cur["mean"] if isinstance(cur, dict) and "mean" in cur else cur)
 
-    def _row(src: dict, key: str, short: str, color: str, highlight: bool = False) -> dict:
+    def _row(
+        src: dict,
+        key: str,
+        label: str,
+        bar_color: str,
+        *,
+        label_bold: bool = False,
+        val_color: str | None = None,
+    ) -> dict:
         m = src[key]
         return {
-            "short": short,
-            "color": color,
-            "highlight": highlight,
+            "label": label,
+            "bar_color": bar_color,
+            "label_bold": label_bold,
+            "val_color": val_color or (EDITORIAL["ink"] if label_bold else EDITORIAL["sub"]),
             "cold": _g(m, "cold_unseen_artist", "ndcg@20"),
             "sticky": _g(m, "sticky_p3", "ndcg@20"),
             "ips": _g(m, "ips_cold", "ndcg@20"),
@@ -588,152 +618,127 @@ def make_1k_p6g_leaderboard_chart(
             "r6": _g(m, "zero_play_r6", "ndcg@20"),
         }
 
-    # Pick promoted Phase 6g flagship & peak keys
     k_flag = results_p6g["promoted_models"]["flagship_cap2_key"]
     k_peak = results_p6g["promoted_models"]["peak_key"]
 
     rows = [
-        _row(m_ref, "deezer_radio", "Deezer", MOCHA["overlay1"]),
-        _row(m_ref, "ytm_radio", "YTM Radio", MOCHA["sky"]),
-        _row(m_ref, "tidal_v2", "Tidal v2", MOCHA["yellow"]),
-        _row(m_ref, "pure_audio", "Pure Audio", MOCHA["teal"]),
-        _row(m_ref, "ease_r", "EASE^R (40k CF)", MOCHA["peach"]),
-        _row(m_ref, "p6f_clap2_flagship_cap2", "p6f+CLAP2 (cap=2)", MOCHA["mauve"]),
-        _row(m_ref, "p6f_clap2_peak", "p6f+CLAP2 (Peak)", MOCHA["pink"]),
-        _row(m_6g, k_flag, "Phase 6g (cap=2)", MOCHA["blue"], True),
-        _row(m_6g, k_peak, "Phase 6g (Peak)", MOCHA["green"], True),
+        _row(m_comm, "deezer_radio", "Deezer", EDITORIAL["muted"]),
+        _row(m_comm, "ytm_radio", "YouTube Music", EDITORIAL["muted"]),
+        _row(m_comm, "tidal_v2", "Tidal", EDITORIAL["muted"]),
+        _row(m_ref, "ease_r", "EASE^R (CF)", EDITORIAL["easer"]),
+        _row(m_6g, k_flag, "EigenRhythm (cap=2)", EDITORIAL["cap2"], label_bold=True, val_color=EDITORIAL["ink"]),
+        _row(m_6g, k_peak, "EigenRhythm", EDITORIAL["peak"], label_bold=True, val_color=EDITORIAL["peak"]),
     ]
 
-    W, H = 1660, 1020
+    W, H = 1600, 863
     FONT = "Inter, 'DejaVu Sans', 'Liberation Sans', sans-serif"
     MONO = "'JetBrains Mono', 'DejaVu Sans Mono', monospace"
 
-    def _xmax(key: str, lo: float, floor_max: float) -> float:
+    def _panel_axis(key: str, lo: float, step: float, floor_hi: float) -> tuple[float, float, list[float]]:
         mv = max(r[key] for r in rows)
-        return max(floor_max, math.ceil((mv * 1.14 - lo) * 20.0) / 20.0 + lo)
-
-    c_max = _xmax("cold", 0.0, 0.22)
-    s_max = _xmax("sticky", 0.0, 0.22)
-    i_max = _xmax("ips", 0.0, 0.13)
-    ap_max = _xmax("cold_ap", 0.0, 0.14)
-    r6_max = _xmax("r6", 0.0, 0.42)
-
-    def _ticks(lo: float, hi: float, step: float) -> list[float]:
-        out = []
+        hi = max(floor_hi, math.ceil((mv * 1.02) / step) * step)
+        ticks: list[float] = []
         v = lo
-        while v <= hi - 0.35 * step:
-            out.append(round(v, 3))
+        while v <= hi + 1e-6:
+            ticks.append(round(v, 4))
             v += step
-        return out
+        return lo, round(hi, 4), ticks
+
+    c_lo, c_hi, c_ticks = _panel_axis("cold", 0.00, 0.05, 0.20)
+    s_lo, s_hi, s_ticks = _panel_axis("sticky", 0.00, 0.05, 0.20)
+    i_lo, i_hi, i_ticks = _panel_axis("ips", 0.00, 0.03, 0.09)
+    ap_lo, ap_hi, ap_ticks = _panel_axis("cold_ap", 0.00, 0.04, 0.12)
+    r6_lo, r6_hi, r6_ticks = _panel_axis("r6", 0.00, 0.10, 0.30)
 
     panels = [
-        ("cold", "Cold Unseen-Artist NDCG@20", 0.00, c_max, _ticks(0.0, c_max, 0.05)),
-        ("sticky", "Sticky (>=3 Plays) NDCG@20", 0.00, s_max, _ticks(0.0, s_max, 0.05)),
-        ("ips", "IPS Popularity-Debiased Cold NDCG@20", 0.00, i_max, _ticks(0.0, i_max, 0.03)),
-        ("cold_auc", "Cold Unseen-Artist ROC-AUC", 0.50, 0.96, [0.50, 0.60, 0.70, 0.80, 0.90]),
-        ("cold_ap", "Cold Unseen-Artist PR-AUC", 0.00, ap_max, _ticks(0.0, ap_max, 0.03)),
-        ("r6", "Strict 0-Play Cold Start (Regime 6)", 0.00, r6_max, _ticks(0.0, r6_max, 0.10)),
+        ("cold", "Cold Discovery (NDCG@20)", c_lo, c_hi, c_ticks),
+        ("sticky", "Sticky >=3 Plays (NDCG@20)", s_lo, s_hi, s_ticks),
+        ("ips", "IPS Debiased Cold (NDCG@20)", i_lo, i_hi, i_ticks),
+        ("cold_auc", "Cold ROC-AUC", 0.50, 0.90, [0.50, 0.65, 0.80, 0.90]),
+        ("cold_ap", "Cold PR-AUC", ap_lo, ap_hi, ap_ticks),
+        ("r6", "0-Play Tracks (NDCG@20)", r6_lo, r6_hi, r6_ticks),
     ]
 
-    f_cov = m_6g[k_flag]["diversity_and_catalog"]["catalog_coverage@20_pct"]
-    wr_t = results_p6g["win_rates_flagship_cap2_300_commercial"].get("tidal_v2", {})
-    wr_nd = (wr_t.get("ndcg@20") or {}).get("win_rate_nontie_pct", 0.0)
-    wr_auc = (wr_t.get("roc_auc") or {}).get("win_rate_all_pct", 0.0)
+    sub_text = subtitle or "1,000 held-out users · 10,247 tracks · audio-only inference · 100% API seed coverage"
 
     svg: list[str] = [
         f'<svg xmlns="http://www.w3.org/2000/svg" width="{W}" height="{H}" viewBox="0 0 {W} {H}">',
-        f'<rect width="{W}" height="{H}" fill="{MOCHA["base"]}"/>',
-        f'<rect x="0" y="0" width="{W}" height="104" fill="{MOCHA["mantle"]}"/>',
-        f'<line x1="0" y1="104" x2="{W}" y2="104" stroke="{MOCHA["surface0"]}" stroke-width="1.5"/>',
+        f'<rect width="{W}" height="{H}" fill="{EDITORIAL["bg"]}"/>',
         (
-            f'<text x="36" y="44" fill="{MOCHA["text"]}" font-family="{FONT}" font-size="25" font-weight="700">'
-            f'EigenRhythm Phase 6g: 1,000-User Zero-Leakage Frontier Leaderboard</text>'
+            f'<text x="68" y="72" fill="{EDITORIAL["ink"]}" font-family="{FONT}" '
+            f'font-size="29" font-weight="700" letter-spacing="-0.4">EigenRhythm</text>'
         ),
         (
-            f'<text x="36" y="76" fill="{MOCHA["subtext0"]}" font-family="{FONT}" font-size="13.5">'
-            f'1,000 Held-Out Users (10,247 Tracks, 100% Audio-Only Inference)  |  Coverage@20: {f_cov:.1f}%  |  Win Rate vs Tidal v2: {wr_nd:.1f}% NDCG / {wr_auc:.1f}% AUC</text>'
-        ),
-        (
-            f'<rect x="1206" y="28" width="204" height="44" rx="10" fill="{MOCHA["surface0"]}" stroke="{MOCHA["blue"]}" stroke-width="1.5"/>'
-            f'<circle cx="1226" cy="50" r="6" fill="{MOCHA["blue"]}"/>'
-            f'<text x="1240" y="55" fill="{MOCHA["text"]}" font-family="{FONT}" font-size="13" font-weight="600">Phase 6g (cap=2)</text>'
-            f'<rect x="1424" y="28" width="200" height="44" rx="10" fill="{MOCHA["surface0"]}" stroke="{MOCHA["green"]}" stroke-width="1.5"/>'
-            f'<circle cx="1444" cy="50" r="6" fill="{MOCHA["green"]}"/>'
-            f'<text x="1458" y="55" fill="{MOCHA["text"]}" font-family="{FONT}" font-size="13" font-weight="600">Phase 6g (Peak)</text>'
+            f'<text x="68" y="99" fill="{EDITORIAL["sub"]}" font-family="{FONT}" '
+            f'font-size="14" font-weight="400">{escape(sub_text)}</text>'
         ),
     ]
 
-    pad_x, gap_x, gap_y = 36.0, 22.0, 22.0
-    card_w = (W - 2 * pad_x - 2 * gap_x) / 3.0
-    card_h = 420.0
-    top_y = 128.0
+    margin_x = 68.0
+    col_gap = 56.0
+    col_w = (W - 2.0 * margin_x - 2.0 * col_gap) / 3.0  # 450.67
+    row_tops = (146.0, 516.0)
+    label_w = 153.0
+    val_pad = 64.0
+    bar_h = 20.4
+    slot_h = 42.3
 
     for idx, (metric_key, title, x_min, x_max, ticks) in enumerate(panels):
         col = idx % 3
         row = idx // 3
-        cx = pad_x + col * (card_w + gap_x)
-        cy = top_y + row * (card_h + gap_y)
+        cx = margin_x + col * (col_w + col_gap)
+        cy = row_tops[row]
 
         svg.append(
-            f'<rect x="{cx:.1f}" y="{cy:.1f}" width="{card_w:.1f}" height="{card_h:.1f}" '
-            f'rx="14" fill="{MOCHA["mantle"]}" stroke="{MOCHA["surface0"]}" stroke-width="1.5"/>'
-        )
-        svg.append(
-            f'<text x="{cx + 18:.1f}" y="{cy + 32:.1f}" fill="{MOCHA["text"]}" '
+            f'<text x="{cx:.1f}" y="{cy:.1f}" fill="{EDITORIAL["ink"]}" '
             f'font-family="{FONT}" font-size="15.5" font-weight="700">{escape(title)}</text>'
         )
+        rule_y = cy + 12.0
+        svg.append(
+            f'<line x1="{cx:.1f}" y1="{rule_y:.1f}" x2="{cx + col_w:.1f}" y2="{rule_y:.1f}" '
+            f'stroke="{EDITORIAL["rule"]}" stroke-width="1"/>'
+        )
 
-        label_w = 148.0
-        px0 = cx + 14.0 + label_w
-        px1 = cx + card_w - 64.0
+        px0 = cx + label_w
+        px1 = cx + col_w - val_pad
         pw = px1 - px0
-        py0 = cy + 52.0
-        py1 = cy + card_h - 36.0
-        ph = py1 - py0
-        span = x_max - x_min
+        py0 = rule_y + 18.0
+        n_rows = len(rows)
+        py1 = py0 + n_rows * slot_h - (slot_h - bar_h) * 0.4
+        span = max(x_max - x_min, 1e-6)
 
         for tv in ticks:
             tx = px0 + ((tv - x_min) / span) * pw
             svg.append(
-                f'<line x1="{tx:.1f}" y1="{py0:.1f}" x2="{tx:.1f}" y2="{py1:.1f}" '
-                f'stroke="{MOCHA["surface0"]}" stroke-width="1" stroke-dasharray="3,4"/>'
+                f'<line x1="{tx:.1f}" y1="{py0 - 4.0:.1f}" x2="{tx:.1f}" y2="{py1 + 8.0:.1f}" '
+                f'stroke="{EDITORIAL["grid"]}" stroke-width="1"/>'
             )
             svg.append(
-                f'<text x="{tx:.1f}" y="{py1 + 19:.1f}" text-anchor="middle" fill="{MOCHA["overlay1"]}" '
+                f'<text x="{tx:.1f}" y="{py1 + 26.0:.1f}" text-anchor="middle" fill="{EDITORIAL["tick"]}" '
                 f'font-family="{MONO}" font-size="11">{tv:.2f}</text>'
             )
-
-        n_rows = len(rows)
-        slot_h = ph / n_rows
-        bar_h = min(20.0, slot_h * 0.62)
 
         for ri, r in enumerate(rows):
             val = float(r[metric_key])
             by = py0 + ri * slot_h + (slot_h - bar_h) / 2.0
-            bw = max(2.0, min((val - x_min) / span, 1.0) * pw)
-            mid_y = by + bar_h / 2.0 + 4.0
-            fill = r["color"]
-            is_hi = r["highlight"]
+            bw = max(2.0, min(max(val - x_min, 0.0) / span, 1.06) * pw)
+            mid_y = by + bar_h / 2.0 + 4.2
+            is_bold = r["label_bold"]
 
-            lbl_color = MOCHA["text"] if is_hi else MOCHA["subtext1"]
-            lbl_wt = "700" if is_hi else "500"
+            lbl_color = EDITORIAL["ink"] if is_bold else EDITORIAL["sub"]
+            lbl_wt = "700" if is_bold else "400"
             svg.append(
-                f'<text x="{px0 - 10:.1f}" y="{mid_y:.1f}" text-anchor="end" fill="{lbl_color}" '
-                f'font-family="{FONT}" font-size="12" font-weight="{lbl_wt}">{escape(r["short"])}</text>'
-            )
-            svg.append(
-                f'<rect x="{px0:.1f}" y="{by:.1f}" width="{pw:.1f}" height="{bar_h:.1f}" '
-                f'rx="5" fill="{MOCHA["surface0"]}" opacity="0.45"/>'
+                f'<text x="{px0 - 12.0:.1f}" y="{mid_y:.1f}" text-anchor="end" fill="{lbl_color}" '
+                f'font-family="{FONT}" font-size="12.5" font-weight="{lbl_wt}">{escape(r["label"])}</text>'
             )
             svg.append(
                 f'<rect x="{px0:.1f}" y="{by:.1f}" width="{bw:.1f}" height="{bar_h:.1f}" '
-                f'rx="5" fill="{fill}" opacity="{"1.0" if is_hi else "0.85"}"/>'
+                f'rx="3" fill="{r["bar_color"]}"/>'
             )
-            val_color = fill if is_hi else MOCHA["subtext1"]
-            val_wt = "700" if is_hi else "500"
+            val_wt = "700" if is_bold else "400"
             svg.append(
-                f'<text x="{px0 + bw + 6:.1f}" y="{mid_y:.1f}" fill="{val_color}" '
-                f'font-family="{MONO}" font-size="11.5" font-weight="{val_wt}">{val:.4f}</text>'
+                f'<text x="{px0 + bw + 8.0:.1f}" y="{mid_y:.1f}" fill="{r["val_color"]}" '
+                f'font-family="{MONO}" font-size="11.5" font-weight="{val_wt}">{val:.3f}</text>'
             )
 
     svg.append("</svg>")

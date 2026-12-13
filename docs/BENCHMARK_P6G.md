@@ -2,7 +2,7 @@
 
 **Date:** 2026-12-13  
 **Runtime:** 100% local CPU (`nice -n 5`, `torch.set_num_threads(8)`, zero Colab GPU)  
-**Primary Artifacts:** `data/bench_p6/results_p6g.json` | [`src/eigenrhythm/model/unified_v3.py`](../src/eigenrhythm/model/unified_v3.py) | [`src/eigenrhythm/model/setrank_v2.py`](../src/eigenrhythm/model/setrank_v2.py) | [`src/eigenrhythm/bench/phase6g.py`](../src/eigenrhythm/bench/phase6g.py) | [`tests/test_phase6g.py`](../tests/test_phase6g.py) | [`docs/charts/bench_1k_p6g_leaderboard.png`](charts/bench_1k_p6g_leaderboard.png)
+**Primary Artifacts:** `data/bench_p6/results_p6g.json` | `data/bench_p6/results_p6g_1k_comm.json` | [`src/eigenrhythm/model/unified_v3.py`](../src/eigenrhythm/model/unified_v3.py) | [`src/eigenrhythm/model/setrank_v2.py`](../src/eigenrhythm/model/setrank_v2.py) | [`src/eigenrhythm/bench/phase6g.py`](../src/eigenrhythm/bench/phase6g.py) | [`src/eigenrhythm/bench/bench_1k_comm.py`](../src/eigenrhythm/bench/bench_1k_comm.py) | [`tests/test_phase6g.py`](../tests/test_phase6g.py) | [`docs/charts/bench_1k_p6g_leaderboard.png`](charts/bench_1k_p6g_leaderboard.png)
 
 ![EigenRhythm Phase 6g 1,000-User Zero-Leakage Frontier Leaderboard](charts/bench_1k_p6g_leaderboard.png)
 
@@ -38,9 +38,10 @@ Directly targeting the bottlenecks exposed in [`docs/BENCHMARK_1K_FAILURE_AUDIT.
 
 | Model (`n = 1,000` Held-Out Users) | Cold NDCG@20 `[95% CI]` | ROC-AUC | PR-AUC | MRR | Hit@5 / @10 / @20 | Rec@20 / @50 / @100 | Sticky (`>=3`) | IPS Cold | Long-Tail | Strict R6 |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| `Deezer Radio` *(ref)* | 0.0550 `[0.0478, 0.0625]` | 0.7833 | 0.0403 | 0.1117 | .164 / .242 / .330 | .033 / .076 / .126 | 0.0532 | 0.0315 | 0.0550 | 0.1728 |
-| `YTM Radio` *(ref)* | 0.1070 `[0.0969, 0.1166]` | 0.7981 | 0.0624 | 0.2154 | .320 / .424 / .530 | .075 / .138 / .209 | 0.1006 | 0.0499 | 0.0518 | **0.3278** |
-| `Tidal v2` *(ref)* | 0.1155 `[0.1042, 0.1262]` | 0.7757 | 0.0673 | 0.2274 | .310 / .415 / .519 | .076 / .133 / .197 | 0.1124 | 0.0579 | 0.0540 | 0.2340 |
+| `Deezer Radio` *(100% 1k seeds)* | 0.0550 `[0.0478, 0.0625]` | 0.7833 | 0.0403 | 0.1117 | .164 / .242 / .330 | .033 / .076 / .126 | 0.0532 | 0.0315 | 0.0550 | 0.1728 |
+| `YTM Radio + Related` *(100% 1k seeds)* | 0.1088 `[0.0991, 0.1188]` | 0.8261 | 0.0623 | 0.2196 | .314 / .418 / .527 | .077 / .135 / .212 | 0.1027 | 0.0525 | 0.0515 | 0.3249 |
+| `YTM Radio` *(100% 1k seeds)* | 0.1128 `[0.1029, 0.1235]` | 0.8211 | 0.0656 | 0.2268 | .324 / .435 / .543 | .081 / .145 / .223 | 0.1052 | 0.0532 | 0.0526 | **0.3434** |
+| `Tidal v2` *(100% 1k seeds)* | 0.1291 `[0.1177, 0.1416]` | 0.8186 | 0.0742 | 0.2495 | .356 / .458 / .557 | .087 / .151 / .226 | 0.1301 | 0.0631 | 0.0604 | 0.2568 |
 | `Pure Audio` *(ref)* | 0.0492 `[0.0434, 0.0552]` | 0.7780 | 0.0295 | 0.1132 | .175 / .247 / .348 | .034 / .066 / .111 | 0.0453 | 0.0327 | 0.0340 | 0.2400 |
 | `EASE^R` (40k warm CF) *(ref)* | 0.1552 `[0.1424, 0.1681]` | 0.6906 | 0.0772 | 0.3036 | .401 / .520 / **.630** | .104 / .169 / .230 | 0.1684 | 0.0870 | **0.1287** | 0.0164 |
 | `p6f+CLAP2 Stage-1` *(ref)* | 0.1248 `[0.1144, 0.1360]` | 0.8496 | 0.0743 | 0.2271 | .331 / .445 / .560 | .095 / .165 / .239 | 0.1180 | 0.0811 | 0.0640 | 0.2440 |
@@ -70,18 +71,18 @@ Directly targeting the bottlenecks exposed in [`docs/BENCHMARK_1K_FAILURE_AUDIT.
 | `p6g` Promoted Peak (`MLP500, cap=None`) | **10.24** | **0.8532** | 5.82 | **0.1723** | 34.3% (`3,510` trk) | 0.8577 |
 | `p6g` SetRankV2 (`Peak`) | **10.53** | **0.8505** | 5.84 | **0.1691** | 34.1% (`3,490` trk) | 0.8580 |
 
-*Catalog health:* Phase 6g improves `ua@20`, `ILD@20` (`+0.0149`), and `Genre Calibration KL@20` (`0.1435 -> 0.1293`) over `p6f+CLAP2`, while still delivering **2.5x** `YTM Radio` coverage (`32.4%` vs `13.0%`) and **1.5x** `Tidal v2` coverage (`21.4%`).
+*Catalog health:* Phase 6g improves `ua@20`, `ILD@20` (`+0.0149`), and `Genre Calibration KL@20` (`0.1435 -> 0.1293`) over `p6f+CLAP2`, while still delivering **2.5x** `YTM Radio` coverage (`32.4%` vs `12.8%`) and **1.5x** `Tidal v2` coverage (`21.4%`, `2,197` tracks) at 100% 1,000-user top-5 seed coverage.
 
-### 2c. 300-User Stratified Commercial API Win Rates (100% Top-5 Seed Coverage)
+### 2c. Full 1,000-User Commercial API Comparison & Win Rates (100% Top-5 Seed Coverage)
 
-On the stratified 300-user subset (`100` light / `100` medium / `100` heavy), `p6g` Flagship (`cap=2`) scores **`0.1585`** Cold NDCG@20 / `0.8667` AUC / `0.1737` Sticky / `0.0858` IPS (Peak: **`0.1807`** NDCG@20 / `0.2016` Sticky / `0.0976` IPS) vs `Tidal v2` (`0.1145`), `YTM Radio` (`0.1060`), `YTM+Related` (`0.1036`), and `Deezer` (`0.0485`):
+All 1,000 held-out mainstream users have **100.0% top-5 seed coverage** across both Cold Unseen-Artist and Strict 0-Play R6 splits (`3,074` unique seed tracks, `1,000` unique seed artists; `100.0%` YTM track radio & related artists, `100.0%` Tidal v2 ISRC + `similarTracks` + `similarArtists`, `100.0%` Deezer Radio/Related; scored with unbiased `tiebreak_zeros=True` after the `RANK-01` fix; saved in `data/bench_p6/results_p6g_1k_comm.json`, zero 300-user subset asterisk). Even after full-seed backfill lifts `Tidal v2` (`0.1155 -> 0.1291`) and `YTM Radio` (`0.1070 -> 0.1128`), 100% audio-only Phase 6g leads decisively on every primary discovery metric (`Flagship cap=2`: **`0.1614`** canonical / `0.1605` paired recompute; `Peak`: **`0.1837`** canonical / `0.1833` paired recompute):
 
-| Competitor (`n = 300`) | Flagship (`cap=2`) Non-Tie NDCG Win Rate (W-T-L) | Flagship ROC-AUC Win Rate | Peak (`cap=None`) Non-Tie NDCG Win Rate (W-T-L) |
-|---|---:|---:|---:|
-| vs **`Tidal v2`** | **64.9%** (`137-89-74`, up from 61.8%) | **80.7%** (up from 79.0%) | **69.0%** (`145-90-65`, up from 63.4%) |
-| vs **`YTM Radio`** | **65.4%** (`136-92-72`, up from 64.6%) | **77.0%** (up from 74.7%) | **68.6%** (`142-93-65`, up from 67.0%) |
-| vs **`YTM Radio + Related`** | **68.6%** (`140-96-64`, up from 65.7%) | **74.7%** (up from 73.0%) | **70.4%** (`145-94-61`, up from 66.7%) |
-| vs **`Deezer Radio`** | **86.1%** (`167-106-27`, up from 85.1%) | **81.3%** (vs 81.7%) | **85.1%** (`166-105-29`) |
+| Competitor (`n = 1,000`, 100% Top-5 Seeds) | Flagship (`cap=2`) Non-Tie NDCG Win Rate (W-T-L) | Flagship ROC-AUC / PR-AUC Win Rate | Flagship IPS / Sticky Non-Tie Win Rate | Peak (`cap=None`) Non-Tie NDCG Win Rate (W-T-L) |
+|---|---:|---:|---:|---:|
+| vs **`Tidal v2`** (`0.1291` NDCG / `0.8186` AUC) | **61.0%** (`433-290-277`, `+0.0314`) | **72.5%** / **66.8%** | **63.5%** / **66.2%** | **65.1%** (`456-300-244`, `+0.0542`) |
+| vs **`YTM Radio`** (`0.1128` NDCG / `0.8211` AUC) | **66.2%** (`467-294-239`, `+0.0476`) | **72.5%** / **67.5%** | **69.5%** / **70.6%** | **67.3%** (`471-300-229`, `+0.0705`) |
+| vs **`YTM Radio + Related`** (`0.1088` NDCG / `0.8261` AUC) | **67.6%** (`471-303-226`, `+0.0517`) | **71.3%** / **69.9%** | **70.0%** / **71.1%** | **68.7%** (`476-307-217`, `+0.0745`) |
+| vs **`Deezer Radio`** (`0.0550` NDCG / `0.7833` AUC) | **84.2%** (`560-335-105`, `+0.1055`) | **81.4%** / **83.9%** | **80.5%** / **83.6%** | **84.8%** (`553-348-99`, `+0.1283`) |
 
 ### 2d. Failure-Mode Slice Verification (History Length & Macro-Genre, `n = 1,000`)
 
