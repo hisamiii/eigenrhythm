@@ -422,3 +422,164 @@ All checks were executed locally on CPU via `uv run python` strictly read-only a
 
 ### P2: Production & Personal Library Cleanups
 1. Fix `personal_p6f.py` (`EVL-01`), `taste_projector.py` (`LEG-01`), `find.py` stem whitening & `eval.py`/`recommend.py` (`EVL-03`), `whitening.py` tie ranks (`RET-09`), and `bench_1k_p6.py` EASE^R validation exclusion (`EVL-02`).
+
+
+---
+
+# Round 2 Deep Audit Addendum (`#537` `underground_1k`, `encoder_v1` v1.2 Math & ONNX/INT8, Commercial API Matching & Data-Integrity Sweep)
+
+**Round 2 Scope**:
+1. Full line-by-line read-only audit of the live `#537` worktree (`/home/q/.local/share/seimei/worktrees/937cf09e-eigenrhythm-underground-1k/src/eigenrhythm/bench/underground_1k/*`) and `data/bench_underground_1k/`.
+2. Deep mathematical and numerical audit of live `#530` `encoder_v1` v1.2 (`RMSNorm`, `RoPEGQAAttention`, `SwiGLUConformerFFN`, `FreqTimeConv2dStem`, `AttentiveStatsPool`, PocketFFT external STFT, and ONNX FP16 / Dynamic INT8 quantization).
+3. Remaining modules (`bench/frontier_apis.py`, `bench/api_cache.py`, `bench/dynamicity.py`, `bench/eval_suite.py`, `bench/frontier_models.py`, `bench/baselines.py`, `harvest/graph.py`, `harvest/previews.py`, `ingest/matching.py`, `textnorm.py`, `audio/chunks.py`).
+4. Exhaustive read-only data-integrity sweep across all 53,880 tracks in `bench_p6` (`10,247`), `bench_underground_1k` (`17,303`), `personal` (`26,330`), and `fast_pack_p6f.npz` (NaNs, Infs, fp16 saturation, zero-norm rows, silent chunks, duplicate remasters, cross-artist audio duplicates, and artist-name collisions).
+
+---
+
+## Round 2 Master Severity Index
+
+| ID | Severity | Subsystem | Location | Summary | Verified |
+|---|---|---|---|---|---|
+| UG1K-01 | CRITICAL | `#537` Commercial APIs | `underground_1k/commercial_apis.py:56-58`, `evaluate.py:1132` | `collect_api_subset_seeds` uses `seed=42+local_0..249` instead of `42+orig_0..999` -> 29.5% of top-6 cold seeds differ across 90.4% of 250u users | CPU check R2-3 (537-A) |
+| UG1K-02 | CRITICAL | `#537` Eval Metrics | `underground_1k/evaluate.py:96-105` | `fast_pr_auc` uses `mergesort` with zero tie-averaging -> up to 85x PR-AUC inflation (`0.1190` vs `0.0014`) on flat-zero sparse models | CPU check R2-3 (537-B) |
+| UG1K-03 | CRITICAL | `#537` 5-Fold Audit | `underground_1k/evaluate.py:1102, 1306` | `strict_5fold_0play_artist_audit` ranks over 5x smaller `fold_pool` (~3,460 tracks vs ~16,900) -> ~1.75x NDCG@20 inflation | CPU check R2-3 (537-C) |
+| UG1K-04 | CRITICAL | `#537` x `#530` Phase 7 | `phase7_eval.py:194-209, 764` + `underground_1k/corpus.py:920-948` | `ug1k` chunks are `48 kHz / 10.0s` (not `24 kHz / 15s`) -> `torchaudio` missing silently returns 100% all-zero silence for all 17,303 tracks, plus 33% zero-padding & `dynamics[:, 8]` `IndexError` on 8-d array | CPU check R2-3 (537-E) |
+| UG1K-05 | CRITICAL | `#537` Deezer API | `underground_1k/commercial_apis.py:119` | Calls `norm_artist(t.get("title"))` instead of `norm_title(...)` on Deezer radio titles -> drops leading `"the "` and fails to strip version/feat noise | Code trace |
+| UG1K-06 | HIGH | `#537` 250u Subset | `underground_1k/corpus.py:1602, 1639-1642` | 250u API subset selects top-41 heaviest power users per genre (`med 515` tracks vs `296` for 750u, `1.74x` heavier), inflating 250u scores +21-27% | CPU check R2-3 (537-D) |
+| UG1K-07 | HIGH | `#537` Eval / Audit | `underground_1k/commercial_apis.py:493`, `evaluate.py:296-299,563,844,985` | `art_to_dz` overwrites valid Deezer ID with `0`; `ips_debiased_ndcg_at_k` uses 1k bench plays instead of external LB plays; `+art_coh` lacks `tau=2.0` shrinkage; `cap=2` is a 100% no-op (`max=2` tracks/artist); R6 leaks seen-artist siblings | CPU check R2-2 |
+| V12-01 | CRITICAL | `encoder_v1` v1.2 | `v12_model.py:197-199, 490-493` | `RMSNorm` and `AttentiveStatsPool` lack `fp32` upcast -> under fp16 a single `|x| > 256` silently zeroes out the entire 768-d token (`isfinite=True`!) | CPU check R2-4 |
+| V12-02 | HIGH | `encoder_v1` v1.2 | `v12_model.py:298` (`FreqTimeConv2dStem`) | Second joint 240-ch `feat_norm = RMSNorm(240)` STILL rescales mono `mid_mel` by `1.1193x` vs stereo even after fixing `StereoMultiResFrontend` | CPU check R2-4 |
+| V12-03 | HIGH | `encoder_v1` v1.2 ONNX | `v12_export_onnx.py:171-177, 372` | `quantize_dynamic` uses `per_channel=False` `QUInt8` + asserts `min_cosine >= 0.999` on INT8 -> drops to `0.9920` on SwiGLU outlier matrices (`0.99925` with `per_channel=True`) | CPU check R2-4 |
+| V12-04 | HIGH | `encoder_v1` v1.2 | `v12_model.py:741-746, 763-780` | Single shared `stem_gate_head` (no stem ID embedding, reuses `stream_queries` on `h_gate`) + single shared `final_norm` & `global_pool` across all 6 layer-weighted heads | Code trace |
+| DATA-01 | HIGH | Catalog / TextNorm | `textnorm.py:9, 12`, `bench_p6`, `ug1k` | `remaster(ed)?( \d{4})?` misses `"2004 Remaster"` -> `161` audio dup pairs (`cos > 0.999`) in `bench_p6` (`44` cross-artist, leaking into `9` cold-unseen-artist users!) + `29` in `ug1k`; `\bwith\b` truncates band names (`"In Love With a Ghost" -> "in love"`, `"My Life with the Thrill Kill Kult" -> "my life"`) | CPU check R2-2 |
+| DATA-02 | HIGH | Cross-Bench Overlap | `bench_p6` vs `bench_underground_1k` | `422 / 12,097` (`3.49%`) artists and `109 / 17,303` tracks overlap between `bench_p6` and `ug1k` (contradicting `phase7_eval.py`'s "0% seen tracks/artists" claim); `0/1000` user overlap verified clean | CPU check R2-5 |
+| DATA-03 | MEDIUM | Embeddings / Audio | `bench_p6`, `personal` `dynamics.npy` | `0` NaNs / `0` Infs / `0` zero-norm rows across all 53,880 tracks (clean!), but `11` silent chunks (`3` all-silent tracks) in `bench_p6` and `7` (`2` all-silent tracks) in `personal` | CPU check R2-1 |
+| MISC-01 | MEDIUM | Commercial Match / Graph | `frontier_apis.py:924, 977`, `harvest/graph.py:347-350`, `baselines.py:514, 785`, `dynamicity.py:104` | `split_artists` called on already-normalized `norm_artist` (never splits); `CatalogMatcher` cache key omits `extra_artists`; `harvest/graph.py` clusters artists on raw loudness-dominated OMAR; `baselines.py` repeats `B^2` SigLIP / collision bugs; `dynamicity.py` pools all 4 stems in one PCAWhitener | Code trace |
+
+---
+
+## Section 8: Live `#537` `bench_underground_1k` Worktree Audit (Read-Only)
+
+### UG1K-01 [CRITICAL] `collect_api_subset_seeds` Uses Local Index `0..249` Instead of Original `0..999` for Cold-Split Seed
+- **Location**: `src/eigenrhythm/bench/underground_1k/commercial_apis.py:56-58` and `evaluate.py:1132-1145` (in `#537` worktree)
+- **Mechanism**:
+  In `evaluate.py:276`, the ground-truth unseen-artist split for user `ui` (`0..999`) uses `seed = 42 + ui`. When Stage 5 evaluates the 250-user API subset (`evaluate.py:1132`), it slices `api_users = [corpus["users"][i] for i in api_indices]` (length 250) and passes it to `score_and_audit_commercial_apis` -> `collect_api_subset_seeds`, which runs:
+  ```python
+  for ui, u in enumerate(api_users):
+      csp = make_cold_artist_split(u.listens, track_artist_id, holdout_frac=0.20, seed=42 + ui)
+  ```
+  Because `ui` here is `0..249` instead of `api_indices[ui]` (`0..999`), the cached API seeds are collected from the **wrong 80/20 artist split**! Scoring then runs on the true `api_c_items`, causing silent cache misses on the commercial APIs (`YTM Radio`, `Tidal v2`, `Deezer Radio`) whenever a user's true top-6 training seeds were held out in the mismatched split. (Note: `run_ug1k_stage45_merge:1424` passes all 1,000 users so `ui == orig_ui` matches there, but the 250-user path in `run_ug1k_benchmark:1132` is affected.)
+- **Empirical Proof (CPU Check R2-3 / 537-A on real `bench_underground_1k/corpus.sqlite`)**:
+  - **`443 / 1,500` (`29.5%`) of top-6 cold-split seeds differ** between `seed = 42 + local_ui` and `seed = 42 + orig_ui`, affecting **`226 / 250` (`90.4%`) of the 250 API subset users**!
+- **Fix**: Pass `api_c_items`, `api_t_items`, `api_r6_items` directly into `collect_api_subset_seeds` (or pass `orig_user_indices`) instead of recomputing splits inside `commercial_apis.py`.
+
+### UG1K-02 [CRITICAL] `fast_pr_auc` Uses `mergesort` Without Tie Handling, Massively Distorting Sparse API / Zero-Score PR-AUC
+- **Location**: `src/eigenrhythm/bench/underground_1k/evaluate.py:96-105`
+- **Mechanism**:
+  `order = np.argsort(-scores, kind="mergesort")` breaks all ties by catalog `track_id` index order. On sparse commercial APIs (`YTM`, `Tidal`, `Deezer`) and `EASE^R`/`Popularity` in Regime 6 (where 95-100% of candidates have `score == 0.0`), `fast_pr_auc` awards huge precision to whichever zero-scored positives happen to have low catalog indices!
+- **Empirical Proof (CPU Check R2-3 / 537-B)**:
+  - On 3,460 flat-zero candidates with 5 positives: early-index positives yield `ug1k fast_pr_auc = 0.1190` vs true exact AP = `0.0014` (**`85x` inflation!**); late-index positives yield `0.0009` (`36%` deflation).
+- **Fix**: Use tie-grouped exact Average Precision (matching `sklearn.metrics.average_precision_score` as in `bench_1k_p6.py:431`).
+
+### UG1K-03 [CRITICAL] `strict_5fold_0play_artist_audit` Ranks Over a 5x Smaller Candidate Pool (`fold_pool`), Inflating NDCG@20 by ~1.75x
+- **Location**: `src/eigenrhythm/bench/underground_1k/evaluate.py:1102-1114` and `:1306-1318`
+- **Mechanism**:
+  In `cold_unseen_artist` (`:549`), candidates are ALL unseen-artist tracks (`~16,900` tracks). In `strict_5fold_0play_artist_audit` (`:1102`), `fold_pool = np.where(np.isin(arts, list(excl_a_set)))[0]` restricts the candidate pool to ONLY the 20% held-out fold tracks (`~3,460` tracks, 5x fewer distractors!).
+- **Empirical Proof (CPU Check R2-3 / 537-C)**:
+  - For an identical score distribution (`10` positives, `mean +2.2`), shrinking the candidate pool from `16,900` to `3,460` inflates `NDCG@20` from **`0.2113` to `0.3707` (`1.75x` artificial inflation)**! Comparing `strict_5fold` NDCG@20 directly against `cold_unseen_artist` NDCG@20 is invalid.
+- **Fix**: Score and rank held-out fold targets against the FULL unseen-artist candidate pool `~np.isin(arts, seen_artists)` (just like `phase6g.py` and `cold_unseen_artist`), not `fold_pool` alone.
+
+### UG1K-04 [CRITICAL] `ug1k` 48 kHz / 10.0s Chunks Trigger All-Zero Silence + `IndexError` in `phase7_eval.py`
+- **Locations**: `underground_1k/corpus.py:920-948`, `underground_1k/extract_colab.py:126-164`, and `bench/phase7_eval.py:194-209, 764` (v1.2 tar)
+- **Empirical Proof (CPU Check R2-3 / 537-E on 10 real `bench_underground_1k/chunks/*.opus` files)**:
+  - Actual `ug1k` chunks are **`48,000 Hz`**, **`10.0s`** (`dynamics.npy` shape `(17303, 3, 8)` with `mix_db` at col `0`).
+  - `phase7_eval.py:203-209`: sees `sr == 48000 != 24000`, tries `import torchaudio.functional as AF` (not installed in CPU `.venv`), catches `ModuleNotFoundError` in bare `except Exception`, and **silently returns all-zero waveforms for all 17,303 tracks**!
+  - Even after fixing resampling, `phase7_eval.py:194-207` copies 10.0s into a 15.0s zero buffer (`360,000` samples), turning the final 5.0s (`480/1440` frames, `k=4, 5`) into digital silence (`log(1e-6) = -13.82` across all 240 channels!).
+  - And `phase7_eval.py:764` indexes `dynamics.mean(axis=1)[:, 8]` on an 8-column array -> immediate **`IndexError`**.
+- **Fix**: Use `scipy.signal.resample_poly(w, 1, 2, axis=-1)` (48k -> 24k); loop/reflect-pad or run dynamic-length 10s inference on 10s chunks instead of zero-padding 33% silence; index `[:, 0]` when `dynamics.shape[-1] == 8`.
+
+### UG1K-05 [CRITICAL] `cache_ug1k_deezer` Calls `norm_artist` Instead of `norm_title` on Track Titles
+- **Location**: `src/eigenrhythm/bench/underground_1k/commercial_apis.py:119`
+- **Mechanism**: `"norm_title": norm_artist(t.get("title") or "")` strips leading `"the "` from titles (breaking `"The End"`, `"The River"`, etc.) and fails to strip bracketed `(Remastered)` / `(Radio Edit)` noise, causing silent track-matching misses inside `map_deezer_scores`.
+- **Fix**: Import and call `norm_title(t.get("title") or "")`.
+
+### UG1K-06 [HIGH] 250-User Commercial API Subset Selects Top-41 Heaviest Power Users Per Genre (Not Stratified!)
+- **Location**: `src/eigenrhythm/bench/underground_1k/corpus.py:1602, 1639-1642`
+- **Empirical Proof (CPU Check R2-3 / 537-D)**:
+  - `corpus.py:1602` sorts qualifying users descending by `(matched_artists, matched_tracks)`, and `:1641` takes `sel_by_g[g][:41]` for `is_api_subset=1`.
+  - Result: the 250 API subset users have **median `515` tracks / `450` artists** vs **median `296` tracks / `256` artists** for the remaining 750 users (**`1.74x` heavier power users!**). That directly explains why `models_250_api_subset` scores **`+21-27%` higher** than `models_1000_users` (`eigenrhythm_flagship_cap2`: `0.2551` vs `0.2102`; `pure_audio_1track`: `0.1822` vs `0.1440`).
+- **Fix**: Sample `api_subset` uniformly (or stratified by activity quartiles) within each macro-genre rather than taking the top-41 slice of a richness-sorted list.
+
+### UG1K-07 [HIGH] Additional `#537` Subtle Evaluation & Coverage Audit Flaws
+- **Locations**: `underground_1k/commercial_apis.py:493`, `underground_1k/evaluate.py:296-299, 563, 844, 985, 1046-1048`
+- **Mechanisms**:
+  1. `commercial_apis.py:493`: `art_to_dz = {m["norm_artist"]: int(m.get("deezer_artist_id") or 0) for m in catalog_meta}` overwrites a valid non-zero Deezer artist ID with `0` whenever a later track by the same artist came from iTunes/SoundCloud, inflating reported Deezer artist miss rates.
+  2. `evaluate.py:296-299, 563`: `ips_debiased_ndcg_at_k` weights positives by `corpus["global_train_plays"]` (summed from the 1,000 benchmark users' temporal train splits, sparse and cross-user coupled) instead of `ext_track_plays` (disjoint external LB plays).
+  3. `evaluate.py:844, 985, 1101`: Combines track + artist coherence via raw `zscore_rows(eb) + beta * zscore_rows(art)` **without** `tau=2.0` artist-size shrinkage (`combine_track_and_artist_coherence`). Since `art` is `0.0` for 1-track artists (which are a huge share of `ug1k`), z-scoring shifts all 1-track artists by `-mean(art)/std(art)`.
+  4. **Artist cap `cap=2` is a 100% no-op on `ug1k`**: Verified in CPU Check R2-2: `100.0%` of `ug1k`'s `12,097` artists have `<= 2` tracks (`max = 2`), which is why `eigenrhythm_flagship_cap2` (`0.21018`) and `eigenrhythm_peak_capNone` (`0.21018`) are identical to 5 decimal places.
+  5. **Regime 6 (`zero_play_cold_start`) tests seen-artist sibling transfer**: Because `make_zero_play_holdout` holds out 20% of *tracks* rather than *artists*, `r6_train_items` retains the user's sibling tracks by the same artist; LOO artist coherence (`+art_coh`) matches the held-out track's sibling directly to itself in the user's training history (explaining why `+art_coh` jumps `+0.062` on R6 while slightly hurting `cold_unseen_artist` on `pure_audio`).
+
+---
+
+## Section 9: `encoder_v1` v1.2 Deep Architecture, Numerical Precision & ONNX/INT8 Audit
+
+### V12-01 [CRITICAL] `RMSNorm` & `AttentiveStatsPool` Lack `fp32` Upcast -> Silent Zero-Collapse Under `fp16` & Drift Under `bf16`
+- **Location**: Live v1.2 `encoder_v1/model.py:197-199` (`RMSNorm.forward`) and `:490-493` (`AttentiveStatsPool.forward`)
+- **Mechanism**:
+  ```python
+  rms_inv = torch.rsqrt(x.pow(2).mean(dim=-1, keepdim=True) + self.eps)
+  return (x * rms_inv) * self.weight
+  ```
+  Neither `RMSNorm` nor `AttentiveStatsPool` upcasts `x` to `torch.float32` before squaring and averaging.
+- **Empirical Proof (CPU Check R2-4 & Confirmation Check)**:
+  - In `fp16`, when a single channel hits `|x| = 300` (`300^2 = 90000 > 65504 -> Inf`), `rsqrt(Inf) = 0.0`, so `x * 0.0 = 0.0` **silently zeroes out the ENTIRE 768-dim token (`max_abs = 0.000000`) while `torch.isfinite(y).all() == True`!** Completely invisible to NaN/Inf assertions!
+  - In `bf16` at small activation scale (`std=0.02`), naive `bf16` RMSNorm increases max abs error from `0.0237` (fp32 upcast) to `0.0299` across each of the 60 RMSNorm layers.
+- **Fix**: Compute `xf = x.float(); y = xf * torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + self.eps); return (y * self.weight.float()).to(x.dtype)` (and same `float()` upcast inside `AttentiveStatsPool`).
+
+### V12-02 [HIGH] `FreqTimeConv2dStem` Joint `feat_norm = RMSNorm(240)` Perpetuates Mono-vs-Stereo Shift
+- **Location**: Live v1.2 `encoder_v1/model.py:251, 298`
+- **Mechanism**: Even after fixing `StereoMultiResFrontend` (`P7-03`) to normalize each feature block separately and zero out `side_mel` on mono inputs, `FreqTimeConv2dStem.forward` immediately applies a second joint `RMSNorm(240)` over `[mid_mel(96), side_mel(48), cqt_log(84), energy(12)]`.
+- **Empirical Proof (CPU Check R2-4 / V12-B)**: When `side_mel == 0` (mono) vs `std == 1` (stereo), `RMSNorm(240)` inflates mono `mid_mel` and `cqt_log` std by **`1.1193x`** (`sqrt(240 / 192) = 1.1180x`).
+- **Fix**: Replace joint `feat_norm = RMSNorm(240)` with 4 independent branch norms (`RMSNorm(96)`, `RMSNorm(48)`, `RMSNorm(84)`, `RMSNorm(12)`).
+
+### V12-03 [HIGH] Dynamic INT8 Export Uses `per_channel=False` `QUInt8` & Asserts `min_cosine >= 0.999`
+- **Location**: Live v1.2 `encoder_v1/export_onnx.py:171-177, 372`
+- **Mechanism**: `quantize_dynamic(..., weight_type=QuantType.QUInt8)` defaults to **`per_channel=False`** (one single quantization scale for an entire `768 x 2304` QKV or SwiGLU matrix), yet `export_and_benchmark_tier:372` asserts `min_cosine=0.999` on the INT8 graph! The smoke test passed (`0.99985`) ONLY because it tested untrained Gaussian weights. Trained SwiGLU projections consistently develop channel outliers.
+- **Empirical Proof (CPU Check R2-4 / V12-D)**: On a `768 x 1152` matrix with 4 outlier channels (`15x`), `per_channel=False` `QUInt8` drops non-outlier cosine to **`0.99200`** (failing the `0.999` assertion!) while `per_channel=True` holds **`0.99925`** (`10.7x` lower cosine error).
+- **Fix**: Set `per_channel=True` (and `weight_type=QuantType.QInt8` for symmetric signed weights) in `quantize_dynamic`, and use `min_cosine=0.995` for INT8 verification while keeping `0.999` for FP32/FP16.
+
+### V12-04 [HIGH] Shared `stem_gate_head`, `final_norm`, and `global_pool` Bottleneck Per-Head Layer Weighting
+- **Location**: Live v1.2 `encoder_v1/model.py:741-746, 763-780`
+- **Mechanism**:
+  1. `stem_gate_head` is a single shared MLP across all 4 stems (`drums, bass, other, vocals`) with no stem-identity embedding, and `gate_stream_h = self._stream_attend(h_gate, K)` reuses `self.stream_queries` (trained on `h_stream` for OMAR distillation) on `h_gate` (a different layer-weighted mixture).
+  2. All 6 layer-weighted heads (`stream`, `gate`, `mulan`, `clap2`, `cf`, `dynamics`) share ONE `self.final_norm` weight vector and ONE `self.global_pool` (`AttentiveStatsPool`), forcing every head to attend to identical frames in the same normalized subspace and undermining per-head layer specialization.
+- **Fix**: Add a learnable `(4, d_model)` stem-ID embedding (or 4 lightweight gate heads) and give each global head family its own `RMSNorm` + `AttentiveStatsPool` (~0.5% extra params).
+
+---
+
+## Section 10: Deep Data-Integrity, Deduplication & Remaining Module Findings
+
+### DATA-01 [HIGH] Remaster Regex Misses `"YYYY Remaster"` + `\bwith\b` Truncates Band Names -> Cross-Artist Cold-Start Leakage
+- **Locations**: `src/eigenrhythm/textnorm.py:9, 12`, `bench_p6`, `bench_underground_1k`
+- **Empirical Proof (CPU Check R2-2 & Confirmation Check)**:
+  1. `_NOISE` (`textnorm.py:12`) uses `remaster(ed)?( \d{4})?`, which misses **`2004 Remaster` / `2011 Remastered Version` / `2015 Remaster`** (year BEFORE `remaster`). Result: **`161` near-identical audio duplicate pairs (`mulan cos > 0.999`) in `bench_p6`** (e.g., `Fleetwood Mac - Dreams` vs `Dreams - 2004 Remaster`, `cos = 1.0`) and **`29` in `ug1k`** (`Tito & Tarantula - After Dark` vs `After Dark - 2015 Remaster`, `cos = 1.0`; `You & Me Song` vs `You and Me Song`, `cos = 1.0`).
+  2. **`44` of the `161` `bench_p6` audio-duplicate pairs sit under DIFFERENT artist IDs**, directly leaking exact audio (`cos > 0.999`) across **`9` users (`10` pairs)** in `bench_p6`'s 258-user `cold_unseen_artist` train/test split!
+  3. `_FEAT` (`textnorm.py:9`) includes `with`, truncating real band names: `'In Love With a Ghost' -> 'in love'` (`bench_p6`), `'My Life with the Thrill Kill Kult' -> 'my life'`, `'Away With Words' -> 'away'`, `'Good With Grenades' -> 'good'`, `'We Butter The Bread With Butter' -> 'we butter the bread'` (`ug1k`).
+  4. `ug1k` collapses **`98` distinct `artist_mbid`s** onto identical `norm_artist` strings (merging unrelated homonymous bands like `"The Birthday Party"`, `"Irene"`, `"The Feeling"`).
+- **Fix**: Update `_NOISE` to `(?:\b\d{4}\s+)?remaster(?:ed)?(?:\s+\d{4})?(?:\s+version)?\b`; restrict `with` in `_FEAT` to parenthetical/delimited collaboration patterns (not mid-band-name `with`); deduplicate catalogs by audio cosine `> 0.998` before building benchmark splits; key `track_artist_id` on `artist_mbid` when present before falling back to `norm_artist`.
+
+### DATA-02 [HIGH] `bench_p6` vs `bench_underground_1k` Catalog Overlap (`422` Artists, `109` Tracks)
+- **Empirical Proof (Confirmation Check)**:
+  - `bench_p6` and `bench_underground_1k` share **`422 / 12,097` (`3.49%`) artists** and **`109 / 17,303` exact tracks** (while user overlap is verified **`0 / 1,000`**).
+  - Because `phase7_eval.py:689` claims `bench_underground_1k` is `"(0% seen tracks/artists!)"` for `encoder_v1` (which trained on 80% of `bench_p6`), evaluation on `ug1k` should either mask out those `422` overlapping artists or exclude them from `bench_train_manifest.json`.
+
+### DATA-03 [MEDIUM] Clean Finite Arrays Across All 53,880 Tracks, Plus Minor Silent-Chunk Contamination
+- **Empirical Proof (CPU Check R2-1)**:
+  - **Verified clean**: `0` NaNs, `0` Infs, and `0` zero-norm track/chunk embeddings across every `.npy` in `bench_p6` (`10,247`), `ug1k` (`17,303`), `personal` (`26,330`), and `fast_pack_p6f.npz`.
+  - **Minor contamination**: `11` silent chunks (`<-57 dB`, `3` all-silent tracks) in `bench_p6` and `7` silent chunks (`2` all-silent tracks) in `personal` (`0` in `ug1k`, thanks to `corpus.py:928` `rms < 1e-4` gate). `mert_330m.npy` has fp16 `absmax = 286.75` (`ULP = 0.25` at `~256`).
+
+### MISC-01 [MEDIUM] Remaining Subtle Bugs in Commercial Matching, Harvester Clustering & Baselines
+- **`bench/frontier_apis.py:924` (`CatalogMatcher.match_artist`)**: Calls `split_artists(cand)` on already-normalized `norm_artist` strings (where `&`, `,`, `/` were already replaced with spaces by `norm_artist`), so multi-artist strings never split. Also `:977` cache key `ck = (code, na, nt, vtoks)` omits `extra_artists`.
+- **`harvest/graph.py:347-350` (`_artist_embedding_clusters`)**: Clusters user library artists via k-means over **raw un-whitened `omar`** (97% loudness PC1) concatenated with `mulan`, grouping artists by loudness rather than genre/style.
+- **`bench/baselines.py:505-514, 785`**: `train_bench_cf_projector` repeats the `B^2` SigLIP denominator and unmasked collision bugs (`RET-02`); `PrecomputedCatalogTensors` (`:785`) omits `drop_pc1=True` on raw OMAR-RQ.
+- **`bench/dynamicity.py:104`**: Fits one single `PCAWhitener` across all 4 stems pooled together (top PCs encode stem identity rather than within-stem timbre drift).
