@@ -167,7 +167,11 @@ def test_zero_leakage_deql_l3ae_artgraph_precision_gpop_and_projector(tmp_path: 
     assert np.array_equal(o1["pairs"], o2["pairs"])
     assert float(np.max(np.abs(o1["weights"] - o2["weights"]))) < 1e-5
     assert np.array_equal(o1["neg_pairs"], o2["neg_pairs"])
-    assert float(np.max(np.abs(o1["svd_target"] - o2["svd_target"]))) < 1e-4
+    # SVD columns are unique up to +-1 sign flip under BLAS thread-order rounding.
+    assert float(np.max(np.abs(o1["svd_target"] @ o1["svd_target"].T - o2["svd_target"] @ o2["svd_target"].T))) < 1e-4
+    col_signs = np.where((o1["svd_target"] * o2["svd_target"]).sum(axis=0) >= 0.0, 1.0, -1.0).astype(np.float32)
+    svd2_aligned = o2["svd_target"] * col_signs
+    assert float(np.max(np.abs(o1["svd_target"] - svd2_aligned))) < 1e-4
 
     # 2. Debiased P_eb precision matrix
     p1 = fit_debiased_taste_precision(aud, p_clean, exclude_artist_ids=excl_a, n_clusters=4, seed=7)
@@ -205,7 +209,7 @@ def test_zero_leakage_deql_l3ae_artgraph_precision_gpop_and_projector(tmp_path: 
         arts,
         neg_pairs=o2["neg_pairs"],
         neg_weights=o2["neg_weights"],
-        svd_target=o2["svd_target"],
+        svd_target=svd2_aligned,
         svd_mask=o2["svd_mask"],
         proj_dim=32,
         rank=8,
