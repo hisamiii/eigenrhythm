@@ -54,7 +54,10 @@ def compute_csls_hubness(emb: np.ndarray, k: int = 20, chunk_size: int = 1024) -
     for i0 in range(0, N, chunk_size):
         i1 = min(N, i0 + chunk_size)
         sim = E[i0:i1] @ E.T
-        topv = torch.topk(sim, kk + 1, dim=1).values[:, 1:]  # exclude self
+        # Mask exact self-diagonal so unsorted topk excludes self cleanly without needing sorted=True
+        rows = torch.arange(i1 - i0)
+        sim[rows, rows + i0] = -1e9
+        topv = torch.topk(sim, kk, dim=1, sorted=False).values
         r[i0:i1] = topv.mean(dim=1).numpy()
     return r
 

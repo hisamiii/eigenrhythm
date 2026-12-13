@@ -207,28 +207,84 @@ def rank_metrics_from_top(ranked: np.ndarray, targets: set[int], k_ndcg: int = 2
     return {"ndcg": float(ndcg), "recall": float(recall), "mrr": float(mrr)}
 
 
-def fast_roc_auc(scores: np.ndarray, pos_mask: np.ndarray) -> float:
-    """Exact rank-based ROC-AUC (Mann-Whitney U) handling ties cleanly."""
-    n_pos = int(pos_mask.sum())
-    n_neg = len(pos_mask) - n_pos
+def roc_auc_from_sorted_desc(
+    sorted_desc: np.ndarray,
+    pos_sorted_desc: np.ndarray,
+    *,
+    distinct_desc: np.ndarray | None = None,
+) -> float:
+    """Exact rank-based ROC-AUC (Mann-Whitney U) from pre-sorted descending scores, handling ties cleanly."""
+    n = len(sorted_desc)
+    n_pos = int(pos_sorted_desc.sum())
+    n_neg = n - n_pos
     if n_pos == 0 or n_neg == 0:
         return 0.5
-    order = np.argsort(scores, kind="mergesort")
-    sorted_s = scores[order]
-    # Average ranks for ties (1-indexed)
-    ranks = np.empty(len(scores), dtype=np.float64)
-    i = 0
-    n = len(scores)
-    while i < n:
-        j = i
-        while j + 1 < n and sorted_s[j + 1] == sorted_s[i]:
-            j += 1
-        avg_r = 0.5 * (i + j) + 1.0
-        ranks[i : j + 1] = avg_r
-        i = j + 1
-    pos_ranks = ranks[pos_mask[order]].sum()
+    if distinct_desc is None:
+        distinct_desc = np.flatnonzero(sorted_desc[1:] != sorted_desc[:-1])
+    # Fast path when all scores are distinct (common for continuous model scores):
+    # descending index i corresponds to ascending 1-based rank (n - i).
+    if len(distinct_desc) == n - 1:
+        pos_idx = np.flatnonzero(pos_sorted_desc)
+        pos_ranks = float(n_pos * n - int(pos_idx.sum()))
+    else:
+        # Descending group [a, b) corresponds to ascending 1-based ranks [n - b + 1, n - a],
+        # whose exact mean rank is n + 0.5 - 0.5 * (a + b).
+        starts = np.empty(len(distinct_desc) + 1, dtype=np.int64)
+        ends = np.empty(len(distinct_desc) + 1, dtype=np.int64)
+        starts[0] = 0
+        starts[1:] = distinct_desc + 1
+        ends[:-1] = distinct_desc + 1
+        ends[-1] = n
+        cs = np.empty(n + 1, dtype=np.int64)
+        cs[0] = 0
+        np.cumsum(pos_sorted_desc, out=cs[1:])
+        pos_in_g = cs[ends] - cs[starts]
+        nz = pos_in_g > 0
+        avg_r = float(n) + 0.5 - 0.5 * (starts[nz] + ends[nz])
+        pos_ranks = float(np.dot(pos_in_g[nz], avg_r))
     u = pos_ranks - n_pos * (n_pos + 1) / 2.0
     return float(u / (n_pos * n_neg))
+
+
+def average_precision_from_sorted_desc(
+    sorted_desc: np.ndarray,
+    pos_sorted_desc: np.ndarray,
+    *,
+    distinct_desc: np.ndarray | None = None,
+) -> float:
+    """Exact tie-aware PR-AUC (Average Precision) matching `sklearn.metrics.average_precision_score`."""
+    n = len(sorted_desc)
+    n_pos = int(pos_sorted_desc.sum())
+    if n_pos == 0 or n_pos == n:
+        return 0.0
+    if distinct_desc is None:
+        distinct_desc = np.flatnonzero(sorted_desc[1:] != sorted_desc[:-1])
+    tps = np.cumsum(pos_sorted_desc, dtype=np.int64)
+    if len(distinct_desc) == n - 1:
+        pos_idx = np.flatnonzero(pos_sorted_desc)
+        return float(np.sum(tps[pos_idx] / (pos_idx + 1.0)) / float(n_pos))
+    thr_idx = np.empty(len(distinct_desc) + 1, dtype=np.int64)
+    thr_idx[:-1] = distinct_desc
+    thr_idx[-1] = n - 1
+    tps_u = tps[thr_idx]
+    delta_tp = np.empty_like(tps_u)
+    delta_tp[0] = tps_u[0]
+    delta_tp[1:] = np.diff(tps_u)
+    nz = delta_tp > 0
+    prec = tps_u[nz] / (thr_idx[nz] + 1.0)
+    return float(np.dot(delta_tp[nz], prec) / float(n_pos))
+
+
+def fast_roc_auc(scores: np.ndarray, pos_mask: np.ndarray) -> float:
+    """Exact rank-based ROC-AUC (Mann-Whitney U) handling ties cleanly (vectorized NumPy)."""
+    pm = np.asarray(pos_mask, dtype=bool)
+    n_pos = int(pm.sum())
+    n_neg = len(pm) - n_pos
+    if n_pos == 0 or n_neg == 0:
+        return 0.5
+    sc = np.asarray(scores)
+    order = np.argsort(-sc, kind="quicksort")
+    return roc_auc_from_sorted_desc(sc[order], pm[order])
 
 
 def fit_catalog_taste_clusters(audio_emb: np.ndarray, k_clusters: int = 16, seed: int = 7) -> np.ndarray:

@@ -31,6 +31,64 @@ log = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 
 
+def _pca_eigenbasis(Z: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Return `(eig_desc, V_desc)` for centered `(N, D)` float64 `Z` using fast cov+eigh when `N > 2*D`."""
+    N, D = Z.shape
+    denom = float(max(N - 1, 1))
+    if N > D * 2:
+        cov = (Z.T @ Z) / denom
+        cov = 0.5 * (cov + cov.T)
+        eigvals, eigvecs = np.linalg.eigh(cov)
+        order = np.argsort(eigvals)[::-1]
+        eig = np.maximum(eigvals[order], 0.0)
+        V = eigvecs[:, order]
+    else:
+        _, S, Vt = np.linalg.svd(Z, full_matrices=False)
+        eig = (S**2) / denom
+        V = Vt.T
+    # Deterministic sign canonicalization (largest-magnitude entry positive per column)
+    if V.size > 0:
+        max_idx = np.argmax(np.abs(V), axis=0)
+        signs = np.where(V[max_idx, np.arange(V.shape[1])] < 0.0, -1.0, 1.0)
+        V = V * signs[None, :]
+    return eig, V
+
+
+def pca_whiten_multi_scale(
+    emb: np.ndarray,
+    eps_ratios: list[float] | tuple[float, ...],
+    *,
+    power: float = 0.5,
+    n_components: int | None = None,
+) -> list[np.ndarray]:
+    """Compute regularized PCA-whitening across multiple `eps_ratios` using ONE shared eigendecomposition."""
+    X = np.asarray(emb, dtype=np.float64)
+    if X.ndim == 3:
+        X = X.mean(axis=1)
+    N, _D = X.shape
+    if N < 2:
+        out = X.astype(np.float32)
+        out /= np.linalg.norm(out, axis=1, keepdims=True) + 1e-8
+        return [out.copy() for _ in eps_ratios]
+
+    X = X / (np.linalg.norm(X, axis=1, keepdims=True) + 1e-8)
+    Z = X - X.mean(axis=0, keepdims=True)
+    eig, V = _pca_eigenbasis(Z)
+    k = len(eig) if n_components is None else max(1, min(int(n_components), len(eig)))
+    Z_proj = Z @ V[:, :k]  # (N, k) computed once!
+    eig_k = eig[:k]
+    mean_eig = float(np.mean(eig))
+
+    outs: list[np.ndarray] = []
+    for eps_ratio in eps_ratios:
+        eps = max(float(eps_ratio) * mean_eig, 1e-6)
+        scale = (eig_k + eps) ** (-float(power))
+        W = Z_proj * scale[None, :]
+        W /= np.linalg.norm(W, axis=1, keepdims=True) + 1e-8
+        outs.append(W.astype(np.float32))
+    return outs
+
+
 def pca_whiten_embeddings(
     emb: np.ndarray,
     *,
@@ -44,33 +102,12 @@ def pca_whiten_embeddings(
     shrinkage `eps = eps_ratio * mean(eig)` to remove hubness/anisotropy without amplifying
     trailing noise, and L2-normalizes every track vector.
     """
-    X = np.asarray(emb, dtype=np.float64)
-    if X.ndim == 3:
-        # Pool multi-chunk embeddings (N, S, D) -> (N, D)
-        X = X.mean(axis=1)
-    N, D = X.shape
-    if N < 2:
-        out = X.astype(np.float32)
-        out /= np.linalg.norm(out, axis=1, keepdims=True) + 1e-8
-        return out
-
-    # L2-normalize before centering so chunk energy differences don't skew covariance
-    X = X / (np.linalg.norm(X, axis=1, keepdims=True) + 1e-8)
-    mu = X.mean(axis=0, keepdims=True)
-    Z = X - mu
-
-    # Thin SVD on (N, D)
-    _, S, Vt = np.linalg.svd(Z, full_matrices=False)
-    eig = (S**2) / max(N - 1, 1)
-    k = len(eig) if n_components is None else max(1, min(int(n_components), len(eig)))
-    V_k = Vt[:k].T  # (D, k)
-    eig_k = eig[:k]
-
-    eps = max(float(eps_ratio) * float(np.mean(eig)), 1e-6)
-    scale = (eig_k + eps) ** (-float(power))
-    W = Z @ V_k * scale[None, :]  # (N, k)
-    W /= np.linalg.norm(W, axis=1, keepdims=True) + 1e-8
-    return W.astype(np.float32)
+    return pca_whiten_multi_scale(
+        emb,
+        (eps_ratio,),
+        power=power,
+        n_components=n_components,
+    )[0]
 
 
 # ---------------------------------------------------------------------------

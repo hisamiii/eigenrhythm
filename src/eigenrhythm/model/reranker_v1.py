@@ -15,6 +15,8 @@ Consumes fast scalar features over the Top-200 candidates retrieved by `EigenRhy
 from __future__ import annotations
 
 import math
+import os
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 import torch
@@ -24,8 +26,8 @@ from torch import nn
 from eigenrhythm.model.heads_v2 import zscore_rows
 from eigenrhythm.model.unified_v3 import (
     UnifiedV3Config,
-    compute_adaptive_eb_params,
     make_loo_artist_embeddings,
+    solve_eb_ridge_weights_fast,
 )
 
 SINGLE_TRACK_FEATURE_COUNT = 20
@@ -78,54 +80,19 @@ def fast_ridge_weights_for_view(
     v3_cfg: UnifiedV3Config | None = None,
 ) -> np.ndarray:
     """Compute per-user (EB-)Ridge weight matrix `(U, D)` for one view in float32."""
-    U = len(user_items)
-    N, D = emb.shape
-    E = torch.from_numpy(np.asarray(emb, dtype=np.float32))
-    G_all = (E.T @ E) / float(max(N, 1))
-    I = torch.eye(D, dtype=torch.float32)
-    P_eb = torch.from_numpy(np.asarray(prec_mat, dtype=np.float32)) if prec_mat is not None else None
-    use_adaptive = v3_cfg is not None and v3_cfg.adaptive_shrinkage
-    if not use_adaptive:
-        if P_eb is not None and eb_mix > 0.0:
-            P_reg_fixed = (1.0 - float(eb_mix)) * I + float(eb_mix) * P_eb
-        else:
-            P_reg_fixed = I
-    else:
-        P_reg_fixed = None
-
-    W = torch.zeros((U, D), dtype=torch.float32)
-    for ui, (idxs, y) in enumerate(user_items):
-        L = len(idxs)
-        if L == 0:
-            continue
-        if use_adaptive and v3_cfg is not None:
-            lam_eff, eb_eff, art_a_eff = compute_adaptive_eb_params(L, lam, v3_cfg)
-        else:
-            lam_eff, eb_eff, art_a_eff = float(lam), float(eb_mix), float(art_alpha)
-        w = np.asarray(y, dtype=np.float64).copy()
-        if rec_boost > 0.0 and user_recs is not None and len(user_recs[ui]) == L:
-            w *= 1.0 + float(rec_boost) * (np.asarray(user_recs[ui], dtype=np.float64) ** 1.5)
-        if art_a_eff > 0.0:
-            arts = track_artist_id[idxs]
-            ua, cnt = np.unique(arts, return_counts=True)
-            cm = dict(zip(ua.tolist(), cnt.tolist()))
-            w *= np.array([1.0 / (cm[int(a)] ** float(art_a_eff)) for a in arts], dtype=np.float64)
-        wr_t = torch.from_numpy((w / (w.mean() + 1e-8)).astype(np.float32))
-        Xp = E[torch.from_numpy(idxs)]
-        Xw = Xp * torch.sqrt(wr_t).unsqueeze(1)
-        if P_reg_fixed is not None:
-            P_reg = P_reg_fixed
-        elif P_eb is not None and eb_eff > 0.0:
-            P_reg = (1.0 - eb_eff) * I + eb_eff * P_eb
-        else:
-            P_reg = I
-        A = Xw.T @ Xw + (float(bg) * L) * G_all + float(lam_eff) * P_reg
-        b = Xp.T @ wr_t
-        try:
-            W[ui] = torch.linalg.solve(A, b)
-        except RuntimeError:
-            W[ui] = b / (float(L) + float(lam_eff))
-    return W.numpy().astype(np.float32)
+    return solve_eb_ridge_weights_fast(
+        emb,
+        user_items,
+        track_artist_id,
+        prec_mat=prec_mat,
+        eb_mix=eb_mix,
+        lam=lam,
+        bg=bg,
+        art_alpha=art_alpha,
+        user_recs=user_recs,
+        rec_boost=rec_boost,
+        v3_cfg=v3_cfg,
+    )
 
 
 @torch.no_grad()
@@ -187,83 +154,131 @@ def build_top_k_rerank_features(
     def _zn(x: np.ndarray) -> np.ndarray:
         return ((x - x.mean()) / (x.std() + 1e-6)).astype(np.float32)
 
-    for ui, (idxs, y) in enumerate(user_items):
-        cands = cand_indices_per_user[ui]
-        k_act = len(cands)
-        L = len(idxs)
-        if L == 0 or k_act == 0:
-            continue
-        w = np.asarray(y, dtype=np.float32).copy()
-        if rec_boost > 0.0 and user_recs is not None and len(user_recs[ui]) == L:
-            w *= (1.0 + float(rec_boost) * (np.asarray(user_recs[ui], dtype=np.float32) ** 1.5))
-        w_norm = w / (w.sum() + 1e-8)
+    def _topk_wmean_one(sim_m: np.ndarray, kk: int, w: np.ndarray, w_norm: np.ndarray) -> np.ndarray:
+        L_m = sim_m.shape[1]
+        if kk >= L_m:
+            return (sim_m @ w_norm).astype(np.float32)
+        part = np.argpartition(-sim_m, kk - 1, axis=1)[:, :kk]
+        vals = np.take_along_axis(sim_m, part, axis=1)
+        tw = w[part]
+        return ((vals * tw).sum(axis=1) / (tw.sum(axis=1) + 1e-8)).astype(np.float32)
 
-        Xp_cf = E_cf[idxs]
-        Xp_mu = E_mu[idxs]
-        Xp_mert = E_mert[idxs]
-        u_mean_mu = Xp_mu.mean(axis=0)
-        u_mean_mu /= np.linalg.norm(u_mean_mu) + 1e-8
-        u_ent = float(1.0 - np.mean(Xp_mu @ u_mean_mu))
-        u_llen = float(math.log1p(L))
+    def _topk_wmean_pair(sim_m: np.ndarray, k_lo: int, k_hi: int, w: np.ndarray, w_norm: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        L_m = sim_m.shape[1]
+        if k_hi >= L_m:
+            r_hi = (sim_m @ w_norm).astype(np.float32)
+            r_lo = r_hi if k_lo >= L_m else _topk_wmean_one(sim_m, k_lo, w, w_norm)
+            return r_lo, r_hi
+        part_hi = np.argpartition(-sim_m, k_hi - 1, axis=1)[:, :k_hi]
+        vals_hi = np.take_along_axis(sim_m, part_hi, axis=1)
+        tw_hi = w[part_hi]
+        r_hi = ((vals_hi * tw_hi).sum(axis=1) / (tw_hi.sum(axis=1) + 1e-8)).astype(np.float32)
+        if k_lo >= k_hi:
+            return r_hi, r_hi
+        sub_lo = np.argpartition(-vals_hi, k_lo - 1, axis=1)[:, :k_lo]
+        vals_lo = np.take_along_axis(vals_hi, sub_lo, axis=1)
+        tw_lo = np.take_along_axis(tw_hi, sub_lo, axis=1)
+        r_lo = ((vals_lo * tw_lo).sum(axis=1) / (tw_lo.sum(axis=1) + 1e-8)).astype(np.float32)
+        return r_lo, r_hi
 
-        st_mask = np.asarray(y, dtype=np.float32) >= (math.log(4.0) - 1e-3)
-        st_idxs = idxs[st_mask] if st_mask.any() else idxs[np.argsort(-y)[: max(1, min(5, L))]]
+    def _process_chunk(u_indices: list[int]) -> None:
+        st_thresh = np.float32(math.log(4.0) - 1e-3)
+        for ui in u_indices:
+            idxs, y = user_items[ui]
+            cands = cand_indices_per_user[ui]
+            k_act = len(cands)
+            L = len(idxs)
+            if L == 0 or k_act == 0:
+                continue
+            y_f32 = np.asarray(y, dtype=np.float32)
+            w = y_f32.copy()
+            if rec_boost > 0.0 and user_recs is not None and len(user_recs[ui]) == L:
+                w *= 1.0 + float(rec_boost) * (np.asarray(user_recs[ui], dtype=np.float32) ** 1.5)
+            w_norm = w / (w.sum() + 1e-8)
 
-        f_v3 = _zn(base_v3_scores[ui, cands])
-        f_cfr = _zn(E_cf[cands] @ W_cf[ui])
-        f_mur = _zn(E_mu[cands] @ W_mu[ui])
-        f_mer = _zn(E_mert[cands] @ W_mert[ui])
+            # Gather candidate and history views ONCE per user (avoids redundant fancy-indexing copies)
+            Ec_cf = E_cf[cands]
+            Ec_mu = E_mu[cands]
+            Ec_mert = E_mert[cands]
+            Xp_cf = E_cf[idxs]
+            Xp_mu = E_mu[idxs]
+            Xp_mert = E_mert[idxs]
 
-        def _topk_wmean(sim_m: np.ndarray, kk: int, *, _L: int = L, _w: np.ndarray = w, _wn: np.ndarray = w_norm) -> np.ndarray:
-            if kk >= _L:
-                return (sim_m @ _wn).astype(np.float32)
-            part = np.argpartition(-sim_m, kk - 1, axis=1)[:, :kk]
-            vals = np.take_along_axis(sim_m, part, axis=1)
-            tw = _w[part]
-            tw /= tw.sum(axis=1, keepdims=True) + 1e-8
-            return (vals * tw).sum(axis=1).astype(np.float32)
+            u_mean_mu = Xp_mu.mean(axis=0)
+            u_mean_mu /= np.linalg.norm(u_mean_mu) + 1e-8
+            u_ent = float(1.0 - np.mean(Xp_mu @ u_mean_mu))
+            u_llen = float(math.log1p(L))
 
-        k5 = min(5, L)
-        k15 = min(15, L)
-        sim_cf = E_cf[cands] @ Xp_cf.T
-        f_cf5 = _zn(_topk_wmean(sim_cf, k5))
-        f_cf15 = _zn(_topk_wmean(sim_cf, k15))
-        f_cfc15 = _zn(_topk_wmean(sim_cf - 0.22 * r_cf[cands, None], k15))
-        f_mu15 = _zn(_topk_wmean(E_mu[cands] @ Xp_mu.T - 0.22 * r_mu[cands, None], k15))
-        f_me15 = _zn(_topk_wmean(E_mert[cands] @ Xp_mert.T - 0.22 * r_mert[cands, None], k15))
-        sim_om = E_omar[cands] @ E_omar[idxs].T - 0.22 * r_omar[cands, None]
-        sim_st = E_stems[cands] @ E_stems[idxs].T - 0.22 * r_stems[cands, None]
-        f_omst = _zn(0.5 * _topk_wmean(sim_om, k15) + 0.5 * _topk_wmean(sim_st, k15))
+            st_mask = y_f32 >= st_thresh
+            st_pos = np.flatnonzero(st_mask) if st_mask.any() else np.argsort(-y)[: max(1, min(5, L))]
 
-        s_t = sim_cf / 0.15 + np.log(np.maximum(w_norm, 1e-12))[None, :]
-        m_s = s_t.max(axis=1, keepdims=True)
-        log_pu = m_s[:, 0] + np.log(np.sum(np.exp(s_t - m_s), axis=1) + 1e-12)
-        f_kde = _zn(log_pu - 0.7 * cat_kde_cf_np[cands])
+            f_v3 = _zn(base_v3_scores[ui, cands])
+            f_cfr = _zn(Ec_cf @ W_cf[ui])
+            f_mur = _zn(Ec_mu @ W_mu[ui])
+            f_mer = _zn(Ec_mert @ W_mert[ui])
 
-        ks = min(3, len(st_idxs))
-        f_st_cf = _zn(np.partition(E_cf[cands] @ E_cf[st_idxs].T, -ks, axis=1)[:, -ks:].mean(axis=1))
-        f_st_mu = _zn(np.partition(E_mu[cands] @ E_mu[st_idxs].T, -ks, axis=1)[:, -ks:].mean(axis=1))
+            k5 = min(5, L)
+            k15 = min(15, L)
+            sim_cf = Ec_cf @ Xp_cf.T
+            sim_mu = Ec_mu @ Xp_mu.T
+            raw_cf5, raw_cf15 = _topk_wmean_pair(sim_cf, k5, k15, w, w_norm)
+            f_cf5 = _zn(raw_cf5)
+            f_cf15 = _zn(raw_cf15)
+            f_cfc15 = _zn(raw_cf15 - np.float32(0.22) * r_cf[cands])
+            f_mu15 = _zn(_topk_wmean_one(sim_mu, k15, w, w_norm) - np.float32(0.22) * r_mu[cands])
+            f_me15 = _zn(_topk_wmean_one(Ec_mert @ Xp_mert.T, k15, w, w_norm) - np.float32(0.22) * r_mert[cands])
+            raw_om15 = _topk_wmean_one(E_omar[cands] @ E_omar[idxs].T, k15, w, w_norm) - np.float32(0.22) * r_omar[cands]
+            raw_st15 = _topk_wmean_one(E_stems[cands] @ E_stems[idxs].T, k15, w, w_norm) - np.float32(0.22) * r_stems[cands]
+            f_omst = _zn(np.float32(0.5) * raw_om15 + np.float32(0.5) * raw_st15)
 
-        cols = [
-            f_v3, f_cfr, f_mur, f_mer,
-            f_cf5, f_cf15, f_cfc15,
-            f_mu15, f_me15, f_omst,
-            f_kde, f_st_cf, f_st_mu,
-            _zn(r_cf[cands]), _zn(r_mu[cands]),
-            np.full(k_act, u_llen, dtype=np.float32),
-            np.full(k_act, u_ent, dtype=np.float32),
-            u_ent * f_cfr, u_ent * f_mur, u_ent * f_mer,
-        ]
-        if include_artist_features and loo_cf is not None and loo_mu is not None and loo_mert is not None:
-            cols.extend([
-                _zn(loo_cf[cands] @ W_cf[ui]),
-                _zn(loo_mu[cands] @ W_mu[ui]),
-                _zn(loo_mert[cands] @ W_mert[ui]),
-                _zn(_topk_wmean(loo_cf[cands] @ Xp_cf.T, k15)),
-                coh_cf[cands],
-                coh_mu[cands],
-            ])
-        feats[ui, :k_act, :] = np.stack(cols, axis=1)
+            s_t = sim_cf * np.float32(1.0 / 0.15) + np.log(np.maximum(w_norm, 1e-12))[None, :]
+            m_s = s_t.max(axis=1, keepdims=True)
+            log_pu = m_s[:, 0] + np.log(np.sum(np.exp(s_t - m_s), axis=1) + 1e-12)
+            f_kde = _zn(log_pu - np.float32(0.7) * cat_kde_cf_np[cands])
+
+            # Reuse columns of `sim_cf` & `sim_mu` directly for sticky MaxSim (zero extra GEMMs!)
+            ks = min(3, len(st_pos))
+            sim_st_cf = sim_cf[:, st_pos]
+            sim_st_mu = sim_mu[:, st_pos]
+            raw_st_cf = sim_st_cf.mean(axis=1) if ks >= len(st_pos) else np.partition(sim_st_cf, -ks, axis=1)[:, -ks:].mean(axis=1)
+            raw_st_mu = sim_st_mu.mean(axis=1) if ks >= len(st_pos) else np.partition(sim_st_mu, -ks, axis=1)[:, -ks:].mean(axis=1)
+            f_st_cf = _zn(raw_st_cf)
+            f_st_mu = _zn(raw_st_mu)
+
+            cols = [
+                f_v3, f_cfr, f_mur, f_mer,
+                f_cf5, f_cf15, f_cfc15,
+                f_mu15, f_me15, f_omst,
+                f_kde, f_st_cf, f_st_mu,
+                _zn(r_cf[cands]), _zn(r_mu[cands]),
+                np.full(k_act, u_llen, dtype=np.float32),
+                np.full(k_act, u_ent, dtype=np.float32),
+                u_ent * f_cfr, u_ent * f_mur, u_ent * f_mer,
+            ]
+            if include_artist_features and loo_cf is not None and loo_mu is not None and loo_mert is not None:
+                Lc_cf = loo_cf[cands]
+                cols.extend([
+                    _zn(Lc_cf @ W_cf[ui]),
+                    _zn(loo_mu[cands] @ W_mu[ui]),
+                    _zn(loo_mert[cands] @ W_mert[ui]),
+                    _zn(_topk_wmean_one(Lc_cf @ Xp_cf.T, k15, w, w_norm)),
+                    coh_cf[cands],
+                    coh_mu[cands],
+                ])
+            feats[ui, :k_act, :] = np.stack(cols, axis=1)
+
+    n_cpu = os.cpu_count() or 4
+    n_workers = min(32, max(1, n_cpu))
+    if U >= 32 and n_workers > 1:
+        try:
+            from threadpoolctl import threadpool_limits as _tp_limits
+        except Exception:  # noqa: BLE001
+            from contextlib import nullcontext as _tp_limits  # type: ignore[assignment]
+        u_chunks = [list(range(i, U, n_workers)) for i in range(n_workers)]
+        with _tp_limits(limits=1), ThreadPoolExecutor(max_workers=n_workers) as ex:
+            list(ex.map(_process_chunk, u_chunks))
+    else:
+        _process_chunk(list(range(U)))
     return feats, f_names
 
 

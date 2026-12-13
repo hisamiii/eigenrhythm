@@ -54,16 +54,19 @@ def encode_opus(pcm: np.ndarray, sr: int, out: Path, bitrate: str, nice: int = 1
 
 def frame_features(y: np.ndarray, sr: int, hop_s: float = 0.05) -> tuple[np.ndarray, np.ndarray]:
     """per-frame rms (dB) and spectral-flux onset strength at hop_s resolution."""
+    import scipy.fft
+
     hop = int(sr * hop_s)
     n_fft = 2048
-    if len(y) < n_fft:
-        y = np.pad(y, (0, n_fft - len(y)))
-    n = 1 + (len(y) - n_fft) // hop
-    idx = np.arange(n_fft)[None, :] + hop * np.arange(n)[:, None]
-    frames = y[idx] * np.hanning(n_fft)[None, :].astype(np.float32)
-    rms = np.sqrt(np.mean(frames ** 2, axis=1) + 1e-10)
-    mag = np.log1p(np.abs(np.fft.rfft(frames, axis=1)) * 10)
-    flux = np.maximum(np.diff(mag, axis=0, prepend=mag[:1]), 0).sum(axis=1)
+    yf = np.asarray(y, dtype=np.float32)
+    if len(yf) < n_fft:
+        yf = np.pad(yf, (0, n_fft - len(yf)))
+    win = np.hanning(n_fft).astype(np.float32)
+    # Zero-copy strided window view + single-precision PocketFFT (avoids ~78 MB int64 idx & fp64 upcast)
+    frames = np.lib.stride_tricks.sliding_window_view(yf, n_fft)[::hop] * win[None, :]
+    rms = np.sqrt(np.mean(frames * frames, axis=1) + np.float32(1e-10))
+    mag = np.log1p(np.abs(scipy.fft.rfft(frames, axis=1, workers=1)) * np.float32(10.0))
+    flux = np.maximum(np.diff(mag, axis=0, prepend=mag[:1]), np.float32(0.0)).sum(axis=1)
     return 20 * np.log10(rms + 1e-8), flux
 
 

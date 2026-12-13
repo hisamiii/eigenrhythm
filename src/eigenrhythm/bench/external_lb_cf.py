@@ -26,6 +26,7 @@ import time
 import urllib.request
 from collections import Counter, defaultdict
 from concurrent.futures import ProcessPoolExecutor
+from functools import lru_cache
 from pathlib import Path
 
 import numpy as np
@@ -993,6 +994,46 @@ def build_external_rdlae_fease_cf_pairs_and_svd(
     }
 
 
+@lru_cache(maxsize=4)
+def _load_filtered_taste_csr(
+    resolved_path: str,
+    mtime_ns: int,
+    file_size: int,
+    n_items: int,
+    excl_tracks: frozenset[int],
+    excl_artists: frozenset[int],
+    max_users: int,
+    min_items: int,
+    seed: int,
+) -> sparse.csr_matrix:
+    """Cached filtered external user-item CSR matrix for multi-view precision estimation."""
+    del mtime_ns, file_size  # part of cache key only
+    with np.load(resolved_path, allow_pickle=False) as d:
+        t_ptr = np.asarray(d["t_ptr"], dtype=np.int64)
+        t_idx = np.asarray(d["t_idx"], dtype=np.int32)
+        t_cnt = np.asarray(d["t_cnt"], dtype=np.int32)
+        track_artist_id = np.asarray(d["track_artist_id"], dtype=np.int64)
+
+    allow = np.ones(n_items, dtype=bool)
+    if excl_tracks:
+        allow[list(excl_tracks)] = False
+    if excl_artists:
+        allow &= ~np.isin(track_artist_id, list(excl_artists))
+
+    U_t = len(t_ptr) - 1
+    keep = allow[t_idx]
+    row = np.repeat(np.arange(U_t, dtype=np.int32), np.diff(t_ptr))[keep]
+    col = t_idx[keep]
+    val = np.log1p(t_cnt[keep].astype(np.float32))
+    X = sparse.csr_matrix((val, (row, col)), shape=(U_t, n_items), dtype=np.float32)
+    nnz = np.diff(X.indptr)
+    valid = np.where((nnz >= min_items) & (nnz <= 1500))[0]
+    rng = np.random.default_rng(seed)
+    if len(valid) > max_users:
+        valid = rng.choice(valid, size=max_users, replace=False)
+    return X[valid].tocsr()
+
+
 def fit_external_taste_precision(
     emb: np.ndarray,
     ext_npz_path: str | Path,
@@ -1012,33 +1053,25 @@ def fit_external_taste_precision(
     from sklearn.covariance import LedoitWolf
 
     N, D = emb.shape
-    with np.load(ext_npz_path, allow_pickle=False) as d:
-        t_ptr = np.asarray(d["t_ptr"], dtype=np.int64)
-        t_idx = np.asarray(d["t_idx"], dtype=np.int32)
-        t_cnt = np.asarray(d["t_cnt"], dtype=np.int32)
-        track_artist_id = np.asarray(d["track_artist_id"], dtype=np.int64)
-
-    allow = np.ones(N, dtype=bool)
-    if exclude_track_ids:
-        allow[list(int(x) for x in exclude_track_ids)] = False
-    if exclude_artist_ids:
-        allow &= ~np.isin(track_artist_id, list(int(x) for x in exclude_artist_ids))
-
-    U_t = len(t_ptr) - 1
-    keep = allow[t_idx]
-    row = np.repeat(np.arange(U_t, dtype=np.int32), np.diff(t_ptr))[keep]
-    col = t_idx[keep]
-    val = np.log1p(t_cnt[keep].astype(np.float32))
-    X = sparse.csr_matrix((val, (row, col)), shape=(U_t, N), dtype=np.float32)
-    nnz = np.diff(X.indptr)
-    valid = np.where((nnz >= min_items) & (nnz <= 1500))[0]
-    rng = np.random.default_rng(seed)
-    if len(valid) > max_users:
-        valid = rng.choice(valid, size=max_users, replace=False)
-    if len(valid) < max(32, D // 4):
+    p = Path(ext_npz_path).resolve()
+    st = p.stat()
+    excl_t = frozenset(int(x) for x in exclude_track_ids) if exclude_track_ids else frozenset()
+    excl_a = frozenset(int(x) for x in exclude_artist_ids) if exclude_artist_ids else frozenset()
+    X_valid = _load_filtered_taste_csr(
+        str(p),
+        st.st_mtime_ns,
+        st.st_size,
+        N,
+        excl_t,
+        excl_a,
+        int(max_users),
+        int(min_items),
+        int(seed),
+    )
+    if X_valid.shape[0] < max(32, D // 4):
         return np.eye(D, dtype=np.float32)
 
-    T = X[valid] @ np.asarray(emb, dtype=np.float32)
+    T = X_valid @ np.asarray(emb, dtype=np.float32)
     norms = np.linalg.norm(T, axis=1, keepdims=True)
     ok = norms[:, 0] > 1e-6
     T = T[ok] / norms[ok]

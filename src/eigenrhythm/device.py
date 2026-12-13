@@ -11,11 +11,35 @@ from __future__ import annotations
 
 import contextlib
 import logging
+import os
 from typing import Any
 
 import torch
 
 log = logging.getLogger(__name__)
+
+
+def physical_cpu_count(max_cores: int = 16) -> int:
+    """Return physical-core count heuristic (capped at `max_cores`) for BLAS/PyTorch GEMMs."""
+    n_cpu = os.cpu_count() or 4
+    phys = n_cpu // 2 if n_cpu >= 8 else n_cpu
+    return max(1, min(int(max_cores), phys))
+
+
+def configure_cpu_threads(
+    *,
+    blas_threads: int | None = None,
+    torch_threads: int | None = None,
+) -> dict[str, int]:
+    """Configure PyTorch OpenMP and NumPy/SciPy BLAS thread pools to physical cores (avoids SMT livelocks)."""
+    n_blas = int(blas_threads) if blas_threads is not None else physical_cpu_count()
+    n_torch = int(torch_threads) if torch_threads is not None else physical_cpu_count()
+    torch.set_num_threads(max(1, n_torch))
+    with contextlib.suppress(ImportError, RuntimeError):
+        from threadpoolctl import threadpool_limits
+
+        threadpool_limits(limits=max(1, n_blas), user_api="blas")
+    return {"blas_threads": n_blas, "torch_threads": int(torch.get_num_threads())}
 
 
 def is_rocm() -> bool:

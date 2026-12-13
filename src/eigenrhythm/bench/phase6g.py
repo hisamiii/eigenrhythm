@@ -81,6 +81,7 @@ from eigenrhythm.bench.phase6e import (
 from eigenrhythm.bench.phase6f import _full_evaluate_model_p6f
 from eigenrhythm.bench.phase6f_probes import whiten_clap2_views
 from eigenrhythm.config import load_config
+from eigenrhythm.device import configure_cpu_threads
 from eigenrhythm.model.data import load_store, make_labels
 from eigenrhythm.model.eval import veto_metrics
 from eigenrhythm.model.heads_v2 import compute_csls_hubness, zscore_rows
@@ -340,9 +341,17 @@ def _build_setrank_dataset_chunked(
 
         cands_chunk: list[np.ndarray] = []
         y_chunk = np.zeros((len(sub_u), top_k), dtype=np.float32)
+        n_art_slots = int(track_artist_id.max()) + 1 if len(track_artist_id) else 1
         for j, u in enumerate(sub_u):
-            seen_arr = np.fromiter(u["seen_artists"], dtype=np.int64, count=len(u["seen_artists"]))
-            pool = np.where((~np.isin(track_artist_id, seen_arr)) & allow)[0]
+            seen_a = u["seen_artists"]
+            if seen_a:
+                seen_mask = np.zeros(n_art_slots, dtype=bool)
+                for a_id in seen_a:
+                    if 0 <= int(a_id) < n_art_slots:
+                        seen_mask[int(a_id)] = True
+                pool = np.flatnonzero((~seen_mask[track_artist_id]) & allow)
+            else:
+                pool = np.flatnonzero(allow)
             tk = fast_rank_subset(base_sc[j], pool, top_k=top_k)
             cands_chunk.append(tk)
             tp = u["test_plays"]
@@ -388,19 +397,31 @@ def _tune_splice_alpha_internal(
     best_a = alpha_grid[0]
     best_obj = -1.0
     res: dict[str, float] = {}
+    n_art_slots = int(arts.max()) + 1 if len(arts) else 1
+    precomp_eval: list[tuple[int, set[int], np.ndarray]] = []
+    for ui, u in enumerate(val_users):
+        if is_r6:
+            tgts = u["r6_test_tracks"]
+            if not tgts or held_r6_indices is None:
+                continue
+            cand = held_r6_indices
+        else:
+            tgts = u["c_test_tracks"]
+            seen_a = u["c_seen_artists"]
+            if seen_a:
+                seen_mask = np.zeros(n_art_slots, dtype=bool)
+                for a_id in seen_a:
+                    if 0 <= int(a_id) < n_art_slots:
+                        seen_mask[int(a_id)] = True
+                cand = np.flatnonzero(~seen_mask[arts])
+            else:
+                cand = np.arange(len(arts), dtype=np.int64)
+        precomp_eval.append((ui, tgts, cand))
+
     for a in alpha_grid:
         sp = splice_top_k_scores(base_val_scores, val_cands, val_preds, alpha=a)
         nd_u, nd_c = [], []
-        for ui, u in enumerate(val_users):
-            if is_r6:
-                tgts = u["r6_test_tracks"]
-                if not tgts or held_r6_indices is None:
-                    continue
-                cand = held_r6_indices
-            else:
-                tgts = u["c_test_tracks"]
-                seen_arr = np.fromiter(u["c_seen_artists"], dtype=np.int64, count=len(u["c_seen_artists"]))
-                cand = np.where(~np.isin(arts, seen_arr))[0]
+        for ui, tgts, cand in precomp_eval:
             t_u = fast_rank_subset(sp[ui], cand, top_k=20)
             nd_u.append(rank_metrics_from_top(t_u, tgts, k_ndcg=20, k_rec=20)["ndcg"])
             if max_per_artist is not None and max_per_artist > 0:
@@ -745,7 +766,7 @@ def run_phase6g_benchmark(
 ) -> dict:
     """Run full Phase 6g ablation ladder + 1,000-user & 258-user benchmarks -> `results_p6g.json`."""
     t_start = time.time()
-    torch.set_num_threads(8)
+    configure_cpu_threads(torch_threads=8, blas_threads=16)
 
     bdir = Path(bench_dir)
     cache_1k = bdir / "bench_1k_cache"
@@ -960,13 +981,37 @@ def run_phase6g_benchmark(
         np.savez(tr_r6_cache, X=X_tr_r.astype(np.float16), Y=Y_tr_r.astype(np.float16), A=A_tr_r.astype(np.int32))
 
     # Build internal validation Top-500 features & labels (for early stopping + alpha tuning!)
+    n_art_slots = int(arts.max()) + 1 if len(arts) else 1
+
+    def _precompute_setrank_W(user_items_list, views_dict, precs_dict, v3_cfg_use, *, user_recs=None, rec_boost=0.0):
+        return {
+            k: fast_ridge_weights_for_view(
+                views_dict[k],
+                user_items_list,
+                arts,
+                user_recs=user_recs,
+                rec_boost=rec_boost,
+                prec_mat=precs_dict.get(k),
+                v3_cfg=v3_cfg_use,
+            )
+            for k in ("cf_s", "cf_m", "mu_s", "mert_s", "clap2_s")
+        }
+
     def _make_user_cands_and_y(users_list, base_c, base_r):
         cc, rc = [], []
         yc = np.zeros((len(users_list), top_k), dtype=np.float32)
         yr = np.zeros((len(users_list), top_k), dtype=np.float32)
         for ui, u in enumerate(users_list):
-            seen_arr = np.fromiter(u["c_seen_artists"], dtype=np.int64, count=len(u["c_seen_artists"]))
-            tc = fast_rank_subset(base_c[ui], np.where(~np.isin(arts, seen_arr))[0], top_k=top_k)
+            seen_a = u["c_seen_artists"]
+            if seen_a:
+                seen_mask = np.zeros(n_art_slots, dtype=bool)
+                for a_id in seen_a:
+                    if 0 <= int(a_id) < n_art_slots:
+                        seen_mask[int(a_id)] = True
+                pool_c = np.flatnonzero(~seen_mask[arts])
+            else:
+                pool_c = np.arange(len(arts), dtype=np.int64)
+            tc = fast_rank_subset(base_c[ui], pool_c, top_k=top_k)
             tr = fast_rank_subset(base_r[ui], held_r6_indices, top_k=top_k)
             cc.append(tc)
             rc.append(tr)
@@ -984,10 +1029,12 @@ def run_phase6g_benchmark(
     val_cc_1, val_rc_1, val_yc_1, val_yr_1 = _make_user_cands_and_y(val_users_int, val_1t_c, val_1t_r)
     val_cc_a, val_rc_a, val_yc_a, val_yr_a = _make_user_cands_and_y(val_users_int, val_loo_c, val_loo_r)
 
-    X_val_1c, A_val_1c, _ = build_setrank_features(val_c_items, val_cc_1, val_1t_c, views_rr_m, arts, precs=precs_main, v3_cfg=cfg_p6g, include_artist_features=False, catalog_aux=aux_m)
-    X_val_1r, A_val_1r, _ = build_setrank_features(val_r6_items, val_rc_1, val_1t_r, views_rr_r, arts, precs=precs_r6, v3_cfg=cfg_p6g, include_artist_features=False, catalog_aux=aux_r)
-    X_val_ac, A_val_ac, _ = build_setrank_features(val_c_items, val_cc_a, val_loo_c, views_rr_m, arts, precs=precs_main, v3_cfg=cfg_p6g, include_artist_features=True, catalog_aux=aux_m)
-    X_val_ar, A_val_ar, _ = build_setrank_features(val_r6_items, val_rc_a, val_loo_r, views_rr_r, arts, precs=precs_r6, v3_cfg=cfg_p6g, include_artist_features=True, catalog_aux=aux_r)
+    W_val_c = _precompute_setrank_W(val_c_items, views_rr_m, precs_main, cfg_p6g)
+    W_val_r = _precompute_setrank_W(val_r6_items, views_rr_r, precs_r6, cfg_p6g)
+    X_val_1c, A_val_1c, _ = build_setrank_features(val_c_items, val_cc_1, val_1t_c, views_rr_m, arts, precs=precs_main, v3_cfg=cfg_p6g, include_artist_features=False, catalog_aux=aux_m, precomputed_W=W_val_c)
+    X_val_1r, A_val_1r, _ = build_setrank_features(val_r6_items, val_rc_1, val_1t_r, views_rr_r, arts, precs=precs_r6, v3_cfg=cfg_p6g, include_artist_features=False, catalog_aux=aux_r, precomputed_W=W_val_r)
+    X_val_ac, A_val_ac, _ = build_setrank_features(val_c_items, val_cc_a, val_loo_c, views_rr_m, arts, precs=precs_main, v3_cfg=cfg_p6g, include_artist_features=True, catalog_aux=aux_m, precomputed_W=W_val_c)
+    X_val_ar, A_val_ar, _ = build_setrank_features(val_r6_items, val_rc_a, val_loo_r, views_rr_r, arts, precs=precs_r6, v3_cfg=cfg_p6g, include_artist_features=True, catalog_aux=aux_r, precomputed_W=W_val_r)
 
     # Train Top-500 MLP baseline on the EXACT same users & features (fair Stage-2 comparator!)
     log.info("Training apples-to-apples Top-%d ListNetRerankerMLP on %d main / %d R6 users...", top_k, len(X_tr_m), len(X_tr_r))
@@ -1054,10 +1101,12 @@ def run_phase6g_benchmark(
     ev_cc_1, ev_rc_1, _, _ = _make_user_cands_and_y(eval_users, s1_ad_1t_c, s1_ad_1t_r)
     ev_cc_a, ev_rc_a, _, _ = _make_user_cands_and_y(eval_users, s1_ad_loo_c, s1_ad_loo_r)
 
-    X_ev_1c, _, _ = build_setrank_features(c_train_items, ev_cc_1, s1_ad_1t_c, views_rr_m, arts, precs=precs_main, v3_cfg=cfg_p6g, include_artist_features=False, catalog_aux=aux_m)
-    X_ev_1r, _, _ = build_setrank_features(r6_train_items, ev_rc_1, s1_ad_1t_r, views_rr_r, arts, precs=precs_r6, v3_cfg=cfg_p6g, include_artist_features=False, catalog_aux=aux_r)
-    X_ev_ac, _, _ = build_setrank_features(c_train_items, ev_cc_a, s1_ad_loo_c, views_rr_m, arts, precs=precs_main, v3_cfg=cfg_p6g, include_artist_features=True, catalog_aux=aux_m)
-    X_ev_ar, _, _ = build_setrank_features(r6_train_items, ev_rc_a, s1_ad_loo_r, views_rr_r, arts, precs=precs_r6, v3_cfg=cfg_p6g, include_artist_features=True, catalog_aux=aux_r)
+    W_ev_c = _precompute_setrank_W(c_train_items, views_rr_m, precs_main, cfg_p6g)
+    W_ev_r = _precompute_setrank_W(r6_train_items, views_rr_r, precs_r6, cfg_p6g)
+    X_ev_1c, _, _ = build_setrank_features(c_train_items, ev_cc_1, s1_ad_1t_c, views_rr_m, arts, precs=precs_main, v3_cfg=cfg_p6g, include_artist_features=False, catalog_aux=aux_m, precomputed_W=W_ev_c)
+    X_ev_1r, _, _ = build_setrank_features(r6_train_items, ev_rc_1, s1_ad_1t_r, views_rr_r, arts, precs=precs_r6, v3_cfg=cfg_p6g, include_artist_features=False, catalog_aux=aux_r, precomputed_W=W_ev_r)
+    X_ev_ac, _, _ = build_setrank_features(c_train_items, ev_cc_a, s1_ad_loo_c, views_rr_m, arts, precs=precs_main, v3_cfg=cfg_p6g, include_artist_features=True, catalog_aux=aux_m, precomputed_W=W_ev_c)
+    X_ev_ar, _, _ = build_setrank_features(r6_train_items, ev_rc_a, s1_ad_loo_r, views_rr_r, arts, precs=precs_r6, v3_cfg=cfg_p6g, include_artist_features=True, catalog_aux=aux_r, precomputed_W=W_ev_r)
 
     # Top-500 MLP baseline on upgraded Stage-1
     s2_mlp_c = splice_top_k_scores(s1_ad_loo_c, ev_cc_a, predict_listnet_reranker(mlp500_m, X_ev_ac), alpha=alpha_mlp_am)
@@ -1358,22 +1407,33 @@ def run_phase6g_benchmark(
             uh = np.ones(N, dtype=bool)
             if pack.t_train_set[ui]:
                 uh[list(pack.t_train_set[ui])] = False
-            tc.append(fast_rank_subset(bt[ui], np.where(uh)[0], top_k=top_k))
-            seen_arr = np.fromiter(pack.c_seen_artists[ui], dtype=np.int64, count=len(pack.c_seen_artists[ui]))
-            cc.append(fast_rank_subset(bc[ui], np.where(~np.isin(arts, seen_arr))[0], top_k=top_k))
+            tc.append(fast_rank_subset(bt[ui], np.flatnonzero(uh), top_k=top_k))
+            seen_a = pack.c_seen_artists[ui]
+            if seen_a:
+                seen_mask = np.zeros(n_art_slots, dtype=bool)
+                for a_id in seen_a:
+                    if 0 <= int(a_id) < n_art_slots:
+                        seen_mask[int(a_id)] = True
+                pool_c = np.flatnonzero(~seen_mask[arts])
+            else:
+                pool_c = np.arange(N, dtype=np.int64)
+            cc.append(fast_rank_subset(bc[ui], pool_c, top_k=top_k))
             rc.append(fast_rank_subset(br[ui], held_r6_indices, top_k=top_k))
         return tc, cc, rc
 
     tc258_1, cc258_1, rc258_1 = _build_258_cands(s258_1t_t, s258_1t_c, s258_1t_r)
     tc258_a, cc258_a, rc258_a = _build_258_cands(s258_loo_t, s258_loo_c, s258_loo_r)
 
-    X258_t1, _, _ = build_setrank_features(pack.t_train_items, tc258_1, s258_1t_t, views258_rr_m, arts, user_recs=pack.t_train_rec, rec_boost=0.45, precs=precs258_m, v3_cfg=cfg258_t, include_artist_features=False, catalog_aux=aux258_m)
-    X258_c1, _, _ = build_setrank_features(pack.c_train_items, cc258_1, s258_1t_c, views258_rr_m, arts, user_recs=pack.c_train_rec, rec_boost=0.45, precs=precs258_m, v3_cfg=cfg258_t, include_artist_features=False, catalog_aux=aux258_m)
-    X258_r1, _, _ = build_setrank_features(pack.r6_train_items, rc258_1, s258_1t_r, views258_rr_r, arts, precs=precs258_r, v3_cfg=cfg258_r, include_artist_features=False, catalog_aux=aux258_r)
+    W258_t = _precompute_setrank_W(pack.t_train_items, views258_rr_m, precs258_m, cfg258_t, user_recs=pack.t_train_rec, rec_boost=0.45)
+    W258_c = _precompute_setrank_W(pack.c_train_items, views258_rr_m, precs258_m, cfg258_t, user_recs=pack.c_train_rec, rec_boost=0.45)
+    W258_r = _precompute_setrank_W(pack.r6_train_items, views258_rr_r, precs258_r, cfg258_r)
+    X258_t1, _, _ = build_setrank_features(pack.t_train_items, tc258_1, s258_1t_t, views258_rr_m, arts, user_recs=pack.t_train_rec, rec_boost=0.45, precs=precs258_m, v3_cfg=cfg258_t, include_artist_features=False, catalog_aux=aux258_m, precomputed_W=W258_t)
+    X258_c1, _, _ = build_setrank_features(pack.c_train_items, cc258_1, s258_1t_c, views258_rr_m, arts, user_recs=pack.c_train_rec, rec_boost=0.45, precs=precs258_m, v3_cfg=cfg258_t, include_artist_features=False, catalog_aux=aux258_m, precomputed_W=W258_c)
+    X258_r1, _, _ = build_setrank_features(pack.r6_train_items, rc258_1, s258_1t_r, views258_rr_r, arts, precs=precs258_r, v3_cfg=cfg258_r, include_artist_features=False, catalog_aux=aux258_r, precomputed_W=W258_r)
 
-    X258_ta, _, _ = build_setrank_features(pack.t_train_items, tc258_a, s258_loo_t, views258_rr_m, arts, user_recs=pack.t_train_rec, rec_boost=0.45, precs=precs258_m, v3_cfg=cfg258_t, include_artist_features=True, catalog_aux=aux258_m)
-    X258_ca, _, _ = build_setrank_features(pack.c_train_items, cc258_a, s258_loo_c, views258_rr_m, arts, user_recs=pack.c_train_rec, rec_boost=0.45, precs=precs258_m, v3_cfg=cfg258_t, include_artist_features=True, catalog_aux=aux258_m)
-    X258_ra, _, _ = build_setrank_features(pack.r6_train_items, rc258_a, s258_loo_r, views258_rr_r, arts, precs=precs258_r, v3_cfg=cfg258_r, include_artist_features=True, catalog_aux=aux258_r)
+    X258_ta, _, _ = build_setrank_features(pack.t_train_items, tc258_a, s258_loo_t, views258_rr_m, arts, user_recs=pack.t_train_rec, rec_boost=0.45, precs=precs258_m, v3_cfg=cfg258_t, include_artist_features=True, catalog_aux=aux258_m, precomputed_W=W258_t)
+    X258_ca, _, _ = build_setrank_features(pack.c_train_items, cc258_a, s258_loo_c, views258_rr_m, arts, user_recs=pack.c_train_rec, rec_boost=0.45, precs=precs258_m, v3_cfg=cfg258_t, include_artist_features=True, catalog_aux=aux258_m, precomputed_W=W258_c)
+    X258_ra, _, _ = build_setrank_features(pack.r6_train_items, rc258_a, s258_loo_r, views258_rr_r, arts, precs=precs258_r, v3_cfg=cfg258_r, include_artist_features=True, catalog_aux=aux258_r, precomputed_W=W258_r)
 
     sr258_1t_t = splice_top_k_scores(s258_1t_t, tc258_1, predict_setrank_v2(sr_1t_m, X258_t1), alpha=alpha_sr_1m)
     sr258_1t_c = splice_top_k_scores(s258_1t_c, cc258_1, predict_setrank_v2(sr_1t_m, X258_c1), alpha=alpha_sr_1m)

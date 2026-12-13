@@ -49,7 +49,7 @@ from eigenrhythm.bench.fast_eval import (
     ips_debiased_ndcg_at_k,
     load_fast_pack,
 )
-from eigenrhythm.bench.frontier_models import pca_whiten_embeddings
+from eigenrhythm.bench.frontier_models import pca_whiten_embeddings, pca_whiten_multi_scale
 from eigenrhythm.model.diagnostics import check_embedding_health
 from eigenrhythm.model.heads_v2 import compute_csls_hubness, zscore_rows
 from eigenrhythm.model.unified_v3 import (
@@ -91,12 +91,13 @@ def build_multiteacher_audio_views(bench_dir: Path, pack: FastEvalPack, *, seed:
             "mean_pair_cosine": round(rep["mean_pair_cosine"], 5),
         }
 
-    # 1. MuQ-MuLan full-512 multi-scale + temporal section stats
+    # 1. MuQ-MuLan full-512 multi-scale + temporal section stats (single shared eigendecomposition!)
     mulan_3 = np.asarray(np.load(v2_dir / "mulan.npy", mmap_mode="r"), dtype=np.float32)
     mu_mean = mulan_3.mean(axis=1)
-    _register("mu_s", pca_whiten_embeddings(mu_mean, eps_ratio=0.002, power=0.5))
-    _register("mu_m", pca_whiten_embeddings(mu_mean, eps_ratio=0.025, power=0.5))
-    _register("mu_l", pca_whiten_embeddings(mu_mean, eps_ratio=0.12, power=0.5), compute_hub=False)
+    mu_s, mu_m, mu_l = pca_whiten_multi_scale(mu_mean, (0.002, 0.025, 0.12), power=0.5)
+    _register("mu_s", mu_s)
+    _register("mu_m", mu_m)
+    _register("mu_l", mu_l, compute_hub=False)
     _register("mu_st", build_temporal_stats_embedding(mulan_3, k=512, eps_ratio=0.005, seed=seed))
 
     # 2. Loudness-clean OMAR-RQ & 4-stems (from fast_pack, already drop_pc1=True!)
@@ -108,8 +109,9 @@ def build_multiteacher_audio_views(bench_dir: Path, pack: FastEvalPack, *, seed:
     if clap_p.exists():
         clap_3 = np.asarray(np.load(clap_p, mmap_mode="r"), dtype=np.float32)
         clap_mean = clap_3.mean(axis=1)
-        _register("clap_s", pca_whiten_embeddings(clap_mean, eps_ratio=0.005, power=0.5))
-        _register("clap_m", pca_whiten_embeddings(clap_mean, eps_ratio=0.05, power=0.5))
+        clap_s, clap_m = pca_whiten_multi_scale(clap_mean, (0.005, 0.05), power=0.5)
+        _register("clap_s", clap_s)
+        _register("clap_m", clap_m)
         _register("clap_st", build_temporal_stats_embedding(clap_3, k=384, eps_ratio=0.01, seed=seed))
         log.info("loaded & whitened CLAP-music: %s", clap_3.shape)
 
@@ -129,8 +131,9 @@ def build_multiteacher_audio_views(bench_dir: Path, pack: FastEvalPack, *, seed:
             g_parts.append(wg)
         mert_cat = np.concatenate(g_parts, axis=1)  # (N, 768)
         mert_cat /= np.linalg.norm(mert_cat, axis=1, keepdims=True) + 1e-8
-        _register("mert_s", pca_whiten_embeddings(mert_cat, eps_ratio=0.005, power=0.5, n_components=512))
-        _register("mert_m", pca_whiten_embeddings(mert_cat, eps_ratio=0.05, power=0.5, n_components=512))
+        mert_s, mert_m = pca_whiten_multi_scale(mert_cat, (0.005, 0.05), power=0.5, n_components=512)
+        _register("mert_s", mert_s)
+        _register("mert_m", mert_m)
 
         mstd_p = v2_dir / "mert_330m_std.npy"
         if mstd_p.exists():

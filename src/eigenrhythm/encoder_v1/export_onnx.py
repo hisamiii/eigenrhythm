@@ -188,10 +188,14 @@ def _make_ort_session(onnx_path: str | Path, intra_threads: int | None = None):
 
     so = ort.SessionOptions()
     so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+    so.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+    so.enable_mem_pattern = True
     if intra_threads is None:
-        # Use physical core count heuristic (half of logical SMT threads on Zen/x86, capped at 16)
+        # Measured sweet spot on multi-core Zen 5 / x86 CPUs: half of physical cores (capped at 8)
+        # avoids thread-sync overhead on single-chunk STFT + medium Conformer MatMuls.
         n_cpu = os.cpu_count() or 4
-        intra_threads = max(1, min(16, n_cpu // 2 if n_cpu >= 8 else n_cpu))
+        phys = n_cpu // 2 if n_cpu >= 8 else n_cpu
+        intra_threads = max(1, min(8, phys))
     so.intra_op_num_threads = int(intra_threads)
     so.inter_op_num_threads = 1
     return ort.InferenceSession(str(onnx_path), sess_options=so, providers=["CPUExecutionProvider"])

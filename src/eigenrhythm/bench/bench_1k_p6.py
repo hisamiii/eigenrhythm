@@ -39,16 +39,16 @@ import numpy as np
 import torch
 from scipy import sparse
 from scipy.stats import spearmanr
-from sklearn.metrics import average_precision_score
 
 from eigenrhythm.bench.api_cache import map_deezer_scores
 from eigenrhythm.bench.corpus import DZ_BASE, PoliteClient
 from eigenrhythm.bench.eval_p6b import rank_subset_tiebreak
 from eigenrhythm.bench.eval_suite import (
+    average_precision_from_sorted_desc,
     bootstrap_ci,
-    fast_roc_auc,
     fit_catalog_taste_clusters,
     rank_metrics_from_top,
+    roc_auc_from_sorted_desc,
 )
 from eigenrhythm.bench.external_lb_cf import (
     build_external_ease_cf_pairs_and_svd,
@@ -85,6 +85,7 @@ from eigenrhythm.bench.phase6f_probes import (
     build_clap2_extra_rerank_features,
     whiten_clap2_views,
 )
+from eigenrhythm.device import configure_cpu_threads
 from eigenrhythm.model.diagnostics import check_embedding_health
 from eigenrhythm.model.heads_v2 import compute_csls_hubness, zscore_rows
 from eigenrhythm.model.reranker_v1 import (
@@ -424,11 +425,14 @@ def load_catalog_meta_and_genres(bench_dir: Path) -> tuple[list[dict], np.ndarra
 
 
 def average_precision_exact(scores: np.ndarray, pos_mask: np.ndarray) -> float:
-    """Exact PR-AUC (Average Precision) handling ties analytically via sklearn."""
-    n_pos = int(pos_mask.sum())
-    if n_pos == 0 or n_pos == len(pos_mask):
+    """Exact PR-AUC (Average Precision) handling ties analytically (matches sklearn to <=1e-12)."""
+    pm = np.asarray(pos_mask, dtype=bool)
+    n_pos = int(pm.sum())
+    if n_pos == 0 or n_pos == len(pm):
         return 0.0
-    return float(average_precision_score(pos_mask.astype(np.int32), scores.astype(np.float64)))
+    sc = np.asarray(scores, dtype=np.float64)
+    order = np.argsort(-sc, kind="quicksort")
+    return average_precision_from_sorted_desc(sc[order], pm[order])
 
 
 def gini_coefficient(counts: np.ndarray) -> float:
@@ -510,6 +514,13 @@ def evaluate_model_1k(
 
     top20_counts = np.zeros(N, dtype=np.int64)
     n_clusters = int(cluster_ids.max()) + 1
+    has_neg_art = bool(N > 0 and int(arts.min()) < 0)
+    n_art_max = max(int(arts.max()), 0) + 1 if N > 0 else 0
+    seen_art_mask = np.zeros(n_art_max, dtype=bool)
+    pos_full = np.zeros(N, dtype=bool)
+    st_full = np.zeros(N, dtype=bool)
+    r6_full = np.zeros(N, dtype=bool)
+    neg_log2_pop = -np.log2((train_user_pop.astype(np.float64) + 1.0) / (float(n_train_users) + 1.0))
 
     for pos_i, ui in enumerate(u_indices):
         ui_int = int(ui)
@@ -517,7 +528,19 @@ def evaluate_model_1k(
         tgts = u["c_test_tracks"]
         sc = cold_scores[ui_int]
         seen_arr = np.fromiter(u["c_seen_artists"], dtype=np.int64, count=len(u["c_seen_artists"]))
-        cand = np.where(~np.isin(arts, seen_arr))[0]
+        if len(seen_arr) > 0:
+            if has_neg_art:
+                cand = np.flatnonzero(~np.isin(arts, seen_arr))
+            else:
+                valid_seen = seen_arr[(seen_arr >= 0) & (seen_arr < n_art_max)]
+                if len(valid_seen) > 0:
+                    seen_art_mask[valid_seen] = True
+                    cand = np.flatnonzero(~seen_art_mask[arts])
+                    seen_art_mask[valid_seen] = False
+                else:
+                    cand = np.arange(N, dtype=np.int64)
+        else:
+            cand = np.arange(N, dtype=np.int64)
 
         if max_per_artist is not None and max_per_artist > 0:
             top100 = fast_rank_subset_artist_capped(sc, cand, arts, top_k=100, max_per_artist=max_per_artist)
@@ -531,13 +554,21 @@ def evaluate_model_1k(
 
         rm = rank_metrics_from_top(top100, tgts, k_ndcg=20, k_rec=50)
         tgt_arr = np.fromiter(tgts, dtype=np.int64, count=len(tgts))
-        pos_m = np.isin(cand, tgt_arr)
-        cand_sc = sc[cand]
+        pos_full[tgt_arr] = True
+        pos_m = pos_full[cand]
+        pos_full[tgt_arr] = False
+
+        # Single descending sort of `cand_sc` shared across cold ROC/PR-AUC & sticky ROC/PR-AUC!
+        cand_sc = np.asarray(sc[cand], dtype=np.float64)
+        ord_c = np.argsort(-cand_sc, kind="quicksort")
+        s_desc = cand_sc[ord_c]
+        dist_c = np.flatnonzero(s_desc[1:] != s_desc[:-1])
+        pos_sorted = pos_m[ord_c]
 
         pu["ndcg@20"][pos_i] = rm["ndcg"]
         pu["mrr"][pos_i] = rm["mrr"]
-        pu["roc_auc"][pos_i] = fast_roc_auc(cand_sc, pos_m)
-        pu["pr_auc"][pos_i] = average_precision_exact(cand_sc, pos_m)
+        pu["roc_auc"][pos_i] = roc_auc_from_sorted_desc(s_desc, pos_sorted, distinct_desc=dist_c)
+        pu["pr_auc"][pos_i] = average_precision_from_sorted_desc(s_desc, pos_sorted, distinct_desc=dist_c)
         pu["hit@5"][pos_i] = 1.0 if any(int(x) in tgts for x in top100[:5]) else 0.0
         pu["hit@10"][pos_i] = 1.0 if any(int(x) in tgts for x in top100[:10]) else 0.0
         pu["hit@20"][pos_i] = 1.0 if any(int(x) in tgts for x in top20) else 0.0
@@ -552,28 +583,27 @@ def evaluate_model_1k(
         ua, ild = compute_top_k_diversity(top20, arts, neutral_emb, k=20)
         pu["unique_artists@20"][pos_i] = ua
         pu["ild@20"][pos_i] = ild
-        probs_pop = (train_user_pop[top20].astype(np.float64) + 1.0) / (float(n_train_users) + 1.0)
-        pu["novelty@20"][pos_i] = float(np.mean(-np.log2(probs_pop)))
+        pu["novelty@20"][pos_i] = float(np.mean(neg_log2_pop[top20]))
 
         q_gen = track_genre_probs[top20].mean(axis=0).astype(np.float64)
         q_gen /= max(q_gen.sum(), 1e-12)
         pu["genre_kl@20"][pos_i] = _calibration_kl(user_genre_dists[ui_int], q_gen)
 
-        q_cl = np.zeros(n_clusters, dtype=np.float64)
-        for tid in top20:
-            q_cl[int(cluster_ids[tid])] += 1.0
+        q_cl = np.bincount(cluster_ids[top20], minlength=n_clusters).astype(np.float64)
         q_cl /= max(len(top20), 1)
         pu["cluster_kl@20"][pos_i] = _calibration_kl(user_cluster_dists[ui_int], q_cl)
 
-        # Sticky (>= 3 plays)
+        # Sticky (>= 3 plays) — reuses `s_desc`, `ord_c`, `dist_c` with zero extra sorts!
         st_tgts = u["c_sticky_test_tracks"]
         if st_tgts:
             rm_st = rank_metrics_from_top(top100, st_tgts, k_ndcg=20, k_rec=50)
             st_arr = np.fromiter(st_tgts, dtype=np.int64, count=len(st_tgts))
-            st_pos = np.isin(cand, st_arr)
+            st_full[st_arr] = True
+            st_sorted = st_full[cand][ord_c]
+            st_full[st_arr] = False
             pu["sticky_ndcg@20"][pos_i] = rm_st["ndcg"]
-            pu["sticky_roc_auc"][pos_i] = fast_roc_auc(cand_sc, st_pos)
-            pu["sticky_pr_auc"][pos_i] = average_precision_exact(cand_sc, st_pos)
+            pu["sticky_roc_auc"][pos_i] = roc_auc_from_sorted_desc(s_desc, st_sorted, distinct_desc=dist_c)
+            pu["sticky_pr_auc"][pos_i] = average_precision_from_sorted_desc(s_desc, st_sorted, distinct_desc=dist_c)
 
         # Long-Tail unseen-artist discovery
         lt_tgts = {t for t in tgts if long_tail_mask[t]}
@@ -587,7 +617,7 @@ def evaluate_model_1k(
                 top_lt = fast_rank_subset(sc, lt_cand, top_k=20)
             pu["long_tail_ndcg@20"][pos_i] = rank_metrics_from_top(top_lt, lt_tgts, k_ndcg=20, k_rec=20)["ndcg"]
 
-        # Strict 0-Play Regime 6
+        # Strict 0-Play Regime 6 — single sort shared across R6 ROC-AUC & PR-AUC!
         if r6_scores is not None and u["r6_test_tracks"]:
             r6_tgts = u["r6_test_tracks"]
             sc_r = r6_scores[ui_int]
@@ -597,11 +627,18 @@ def evaluate_model_1k(
                 top_r = rank_subset_tiebreak(sc_r, held_r6_indices, top_k=50, seed=seed + ui_int * 43)
             rm_r = rank_metrics_from_top(top_r, r6_tgts, k_ndcg=20, k_rec=50)
             r6_arr = np.fromiter(r6_tgts, dtype=np.int64, count=len(r6_tgts))
-            r6_pos = np.isin(held_r6_indices, r6_arr)
+            r6_full[r6_arr] = True
+            r6_pos = r6_full[held_r6_indices]
+            r6_full[r6_arr] = False
+            r6_sc = np.asarray(sc_r[held_r6_indices], dtype=np.float64)
+            ord_r = np.argsort(-r6_sc, kind="quicksort")
+            sr_desc = r6_sc[ord_r]
+            dist_r = np.flatnonzero(sr_desc[1:] != sr_desc[:-1])
+            r6_sorted = r6_pos[ord_r]
             pu["r6_ndcg@20"][pos_i] = rm_r["ndcg"]
             pu["r6_recall@50"][pos_i] = rm_r["recall"]
-            pu["r6_roc_auc"][pos_i] = fast_roc_auc(sc_r[held_r6_indices], r6_pos)
-            pu["r6_pr_auc"][pos_i] = average_precision_exact(sc_r[held_r6_indices], r6_pos)
+            pu["r6_roc_auc"][pos_i] = roc_auc_from_sorted_desc(sr_desc, r6_sorted, distinct_desc=dist_r)
+            pu["r6_pr_auc"][pos_i] = average_precision_from_sorted_desc(sr_desc, r6_sorted, distinct_desc=dist_r)
 
     covered_tracks = int((top20_counts > 0).sum())
     summary = {
@@ -1946,7 +1983,7 @@ def run_bench_1k_p6(
 ) -> dict:
     """Run full 1,000-user zero-leakage stress test + failure dissection -> `results_1k_p6.json`."""
     t_start = time.time()
-    torch.set_num_threads(8)
+    configure_cpu_threads(torch_threads=8, blas_threads=16)
 
     cache_dir = bench_dir / "bench_1k_cache"
     cache_dir.mkdir(parents=True, exist_ok=True)
