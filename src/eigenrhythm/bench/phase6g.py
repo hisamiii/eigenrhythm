@@ -38,7 +38,6 @@ import torch
 from eigenrhythm.bench.api_cache import map_deezer_scores
 from eigenrhythm.bench.bench_1k_p6 import (
     MACRO_GENRES,
-    MOCHA,
     compute_stage1_stage2_headroom,
     compute_user_traits,
     compute_win_rates,
