@@ -22,7 +22,11 @@ import torch.nn.functional as F
 from torch import nn
 
 from eigenrhythm.model.heads_v2 import zscore_rows
-from eigenrhythm.model.unified_v3 import make_loo_artist_embeddings
+from eigenrhythm.model.unified_v3 import (
+    UnifiedV3Config,
+    compute_adaptive_eb_params,
+    make_loo_artist_embeddings,
+)
 
 SINGLE_TRACK_FEATURE_COUNT = 20
 
@@ -71,6 +75,7 @@ def fast_ridge_weights_for_view(
     art_alpha: float = 0.25,
     user_recs: list[np.ndarray] | None = None,
     rec_boost: float = 0.0,
+    v3_cfg: UnifiedV3Config | None = None,
 ) -> np.ndarray:
     """Compute per-user (EB-)Ridge weight matrix `(U, D)` for one view in float32."""
     U = len(user_items)
@@ -78,32 +83,48 @@ def fast_ridge_weights_for_view(
     E = torch.from_numpy(np.asarray(emb, dtype=np.float32))
     G_all = (E.T @ E) / float(max(N, 1))
     I = torch.eye(D, dtype=torch.float32)
-    if prec_mat is not None and eb_mix > 0.0:
-        P_reg = (1.0 - float(eb_mix)) * I + float(eb_mix) * torch.from_numpy(np.asarray(prec_mat, dtype=np.float32))
+    P_eb = torch.from_numpy(np.asarray(prec_mat, dtype=np.float32)) if prec_mat is not None else None
+    use_adaptive = v3_cfg is not None and v3_cfg.adaptive_shrinkage
+    if not use_adaptive:
+        if P_eb is not None and eb_mix > 0.0:
+            P_reg_fixed = (1.0 - float(eb_mix)) * I + float(eb_mix) * P_eb
+        else:
+            P_reg_fixed = I
     else:
-        P_reg = I
+        P_reg_fixed = None
+
     W = torch.zeros((U, D), dtype=torch.float32)
     for ui, (idxs, y) in enumerate(user_items):
         L = len(idxs)
         if L == 0:
             continue
+        if use_adaptive and v3_cfg is not None:
+            lam_eff, eb_eff, art_a_eff = compute_adaptive_eb_params(L, lam, v3_cfg)
+        else:
+            lam_eff, eb_eff, art_a_eff = float(lam), float(eb_mix), float(art_alpha)
         w = np.asarray(y, dtype=np.float64).copy()
         if rec_boost > 0.0 and user_recs is not None and len(user_recs[ui]) == L:
             w *= 1.0 + float(rec_boost) * (np.asarray(user_recs[ui], dtype=np.float64) ** 1.5)
-        if art_alpha > 0.0:
+        if art_a_eff > 0.0:
             arts = track_artist_id[idxs]
             ua, cnt = np.unique(arts, return_counts=True)
             cm = dict(zip(ua.tolist(), cnt.tolist()))
-            w *= np.array([1.0 / (cm[int(a)] ** float(art_alpha)) for a in arts], dtype=np.float64)
+            w *= np.array([1.0 / (cm[int(a)] ** float(art_a_eff)) for a in arts], dtype=np.float64)
         wr_t = torch.from_numpy((w / (w.mean() + 1e-8)).astype(np.float32))
         Xp = E[torch.from_numpy(idxs)]
         Xw = Xp * torch.sqrt(wr_t).unsqueeze(1)
-        A = Xw.T @ Xw + (float(bg) * L) * G_all + float(lam) * P_reg
+        if P_reg_fixed is not None:
+            P_reg = P_reg_fixed
+        elif P_eb is not None and eb_eff > 0.0:
+            P_reg = (1.0 - eb_eff) * I + eb_eff * P_eb
+        else:
+            P_reg = I
+        A = Xw.T @ Xw + (float(bg) * L) * G_all + float(lam_eff) * P_reg
         b = Xp.T @ wr_t
         try:
             W[ui] = torch.linalg.solve(A, b)
         except RuntimeError:
-            W[ui] = b / (float(L) + float(lam))
+            W[ui] = b / (float(L) + float(lam_eff))
     return W.numpy().astype(np.float32)
 
 
@@ -193,12 +214,12 @@ def build_top_k_rerank_features(
         f_mur = _zn(E_mu[cands] @ W_mu[ui])
         f_mer = _zn(E_mert[cands] @ W_mert[ui])
 
-        def _topk_wmean(sim_m: np.ndarray, kk: int) -> np.ndarray:
-            if kk >= L:
-                return (sim_m @ w_norm).astype(np.float32)
+        def _topk_wmean(sim_m: np.ndarray, kk: int, *, _L: int = L, _w: np.ndarray = w, _wn: np.ndarray = w_norm) -> np.ndarray:
+            if kk >= _L:
+                return (sim_m @ _wn).astype(np.float32)
             part = np.argpartition(-sim_m, kk - 1, axis=1)[:, :kk]
             vals = np.take_along_axis(sim_m, part, axis=1)
-            tw = w[part]
+            tw = _w[part]
             tw /= tw.sum(axis=1, keepdims=True) + 1e-8
             return (vals * tw).sum(axis=1).astype(np.float32)
 

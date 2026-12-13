@@ -32,7 +32,6 @@ from eigenrhythm.bench.frontier_models import pca_whiten_embeddings
 from eigenrhythm.model.heads_v2 import score_concave_dynamicity_ridge, zscore_rows
 from eigenrhythm.model.whitening import PCAWhitener
 
-
 # ---------------------------------------------------------------------------
 # 1. Unsupervised Temporal-Statistics Pooling & Embedding-Level LOO Centroids
 # ---------------------------------------------------------------------------
@@ -53,7 +52,7 @@ def build_temporal_stats_embedding(
     arr = np.asarray(seq_emb, dtype=np.float32)
     if arr.ndim != 3:
         raise ValueError(f"Expected 3D (N, T, D) array, got shape {arr.shape}")
-    N, T, D = arr.shape
+    N, T, _D = arr.shape
     norms = np.linalg.norm(arr, axis=-1, keepdims=True)
     unit = arr / np.maximum(norms, 1e-8)
 
@@ -88,7 +87,7 @@ def make_loo_artist_embeddings(
     unit-norm parity so multi-track vs single-track artists suffer ZERO variance or count bias.
     """
     arr = np.asarray(emb, dtype=np.float64)
-    N, D = arr.shape
+    _N, D = arr.shape
     arts = np.asarray(track_artist_id, dtype=np.int64)
     uniq, inv, cnts = np.unique(arts, return_inverse=True, return_counts=True)
     A = len(uniq)
@@ -404,7 +403,128 @@ class UnifiedV3Config:
     rec_pow: float = 1.5
     dyn_weight: float = 0.0          # Optional bounded concave dynamicity bonus weight
     artist_coherence_beta: float = 0.0  # Leave-one-out pure-audio artist-centroid coherence weight
+    artist_coherence_tau: float = 0.0   # Depth backoff tau: beta_eff(n) = beta * (1 - exp(-n / tau)); 0 = disabled
+    artist_coherence_scale_preserve: bool = False  # If True, uses (1+beta-beta_eff)*tz + beta_eff*az instead of tz + beta_eff*az
     eb_mix: float = 0.0              # Blend weight in [0, 1] for Empirical Bayes Sigma_taste^{-1} prior
+    # Optional history-length-adaptive EB-Ridge regularization (Phase 6g)
+    adaptive_shrinkage: bool = False
+    lam_light: float = 20.0          # Regularization scale as history length L -> 0
+    lam_heavy: float = 6.0           # Regularization scale as history length L -> inf
+    lam_ref_len: float = 60.0        # Smooth rational midpoint L_ref for length adaptation
+    eb_mix_light: float = 0.72       # EB prior blend for light users (L << L_ref)
+    eb_mix_heavy: float = 0.35       # EB prior blend for heavy users (L >> L_ref)
+    art_alpha_light: float | None = None  # Optional higher artist-balance alpha for light users
+    # Optional known-artist / known-track affinity for full-radio / overall_chrono mode (strictly 0.0 on unseen artists!)
+    known_artist_boost: float = 0.0
+    known_track_boost: float = 0.0
+    # Optional closed-form negative / skip-subspace Ridge & local repulsion parameters (Phase 6g)
+    neg_ridge_alpha: float = 0.50    # Relative Gram weight of negative/skipped items (keeps A strictly SPD)
+    neg_ridge_target: float = 0.50   # Negative target magnitude in RHS b = Xp^T wp - alpha * target * Xn^T vn
+    neg_local_penalty: float = 0.25  # Optional local/CSLS repulsion weight for skipped items
+
+
+def compute_adaptive_eb_params(
+    hist_len: int,
+    base_lam: float,
+    cfg: UnifiedV3Config,
+) -> tuple[float, float, float]:
+    """Return `(lam_eff, eb_mix_eff, art_alpha_eff)` for a user with history length `hist_len`."""
+    if not cfg.adaptive_shrinkage:
+        return float(base_lam), float(cfg.eb_mix), float(cfg.ridge_art_alpha)
+    ref = max(float(cfg.lam_ref_len), 1.0)
+    w_light = ref / (ref + float(max(int(hist_len), 1)))
+    lam_eff = (float(cfg.lam_heavy) + (float(cfg.lam_light) - float(cfg.lam_heavy)) * w_light) * (float(base_lam) / 10.0)
+    lam_eff = max(lam_eff, 1e-3)
+    eb_eff = float(cfg.eb_mix_heavy) + (float(cfg.eb_mix_light) - float(cfg.eb_mix_heavy)) * w_light
+    eb_eff = float(np.clip(eb_eff, 0.0, 1.0))
+    art_a = float(cfg.ridge_art_alpha)
+    if cfg.art_alpha_light is not None:
+        art_a = art_a + (float(cfg.art_alpha_light) - art_a) * w_light
+    return lam_eff, eb_eff, art_a
+
+
+def compute_artist_other_counts(track_artist_id: np.ndarray) -> np.ndarray:
+    """Return per-track count `n_other` of OTHER catalog tracks sharing the same artist (`count - 1`)."""
+    arts = np.asarray(track_artist_id, dtype=np.int64)
+    _, inv, cnts = np.unique(arts, return_inverse=True, return_counts=True)
+    return np.maximum(cnts[inv] - 1, 0).astype(np.float32)
+
+
+def combine_track_and_artist_coherence(
+    tr_scores: np.ndarray,
+    ar_scores: np.ndarray,
+    track_artist_id: np.ndarray,
+    *,
+    beta: float,
+    tau: float = 0.0,
+    scale_preserve: bool = True,
+) -> np.ndarray:
+    """Combine track & LOO artist-centroid scores with optional smooth depth backoff `beta_eff(n) = beta*(1-exp(-n/tau))`."""
+    tz = zscore_rows(tr_scores)
+    if beta <= 0.0:
+        return tz.astype(np.float32)
+    az = zscore_rows(ar_scores)
+    if tau <= 0.0:
+        return (tz + float(beta) * az).astype(np.float32)
+    n_other = compute_artist_other_counts(track_artist_id)
+    beta_eff = float(beta) * (1.0 - np.exp(-n_other / float(tau)))  # (N,)
+    if scale_preserve:
+        # Keeps exact scale `(1 + beta)` for both thin (`n=0`) and deep (`n->inf`) artists (zero count bias!)
+        return ((1.0 + float(beta) - beta_eff[None, :]) * tz + beta_eff[None, :] * az).astype(np.float32)
+    return (tz + beta_eff[None, :] * az).astype(np.float32)
+
+
+def compute_known_artist_log_plays(
+    user_items: list[tuple[np.ndarray, np.ndarray]],
+    track_artist_id: np.ndarray,
+) -> np.ndarray:
+    """Compute `(U, N)` matrix of `log1p(user_artist_plays)` from training histories.
+
+    Invariant: for every track whose artist does NOT appear in the user's training history,
+    `user_artist_plays == 0`, so `log1p(0) == 0.0` identically.
+    """
+    U = len(user_items)
+    arts = np.asarray(track_artist_id, dtype=np.int64)
+    N = len(arts)
+    out = np.zeros((U, N), dtype=np.float32)
+    if U == 0 or N == 0:
+        return out
+    n_art = int(arts.max()) + 1
+    for ui, (idxs, y) in enumerate(user_items):
+        if len(idxs) == 0:
+            continue
+        # `y` is typically `log1p(play_count)`; `expm1(max(y, 0))` recovers raw play counts cleanly.
+        plays = np.expm1(np.maximum(np.asarray(y, dtype=np.float64), 0.0))
+        art_plays = np.zeros(n_art, dtype=np.float64)
+        np.add.at(art_plays, arts[idxs], plays)
+        out[ui] = np.log1p(art_plays[arts]).astype(np.float32)
+    return out
+
+
+def compute_known_track_log_plays(
+    user_items: list[tuple[np.ndarray, np.ndarray]],
+    n_tracks: int,
+    *,
+    user_recs: list[np.ndarray] | None = None,
+    rec_boost: float = 0.45,
+    rec_pow: float = 1.5,
+) -> np.ndarray:
+    """Compute `(U, N)` matrix of recency-weighted `log1p(user_track_plays)` from training histories.
+
+    Invariant: for every unheard track (all of `chrono_new`, `cold_unseen_artist`, `Sticky`, `IPS`,
+    and held-out `Regime 6`), `user_track_plays == 0`, so this matrix is `0.0` identically.
+    """
+    U = len(user_items)
+    out = np.zeros((U, int(n_tracks)), dtype=np.float32)
+    for ui, (idxs, y) in enumerate(user_items):
+        L = len(idxs)
+        if L == 0:
+            continue
+        w = np.maximum(np.asarray(y, dtype=np.float64), 0.0)
+        if rec_boost > 0.0 and user_recs is not None and len(user_recs[ui]) == L:
+            w = w * (1.0 + float(rec_boost) * (np.asarray(user_recs[ui], dtype=np.float64) ** float(rec_pow)))
+        out[ui, idxs] = w.astype(np.float32)
+    return out
 
 
 @torch.no_grad()
@@ -417,13 +537,16 @@ def _score_one_view_unified(
     *,
     eval_emb: np.ndarray | None = None,
     eval_r_hub: np.ndarray | None = None,
-) -> tuple[np.ndarray | None, np.ndarray | None, np.ndarray | None]:
+    user_neg_items: list[tuple[np.ndarray, np.ndarray]] | None = None,
+    precomputed_W: torch.Tensor | None = None,
+    return_W: bool = False,
+) -> tuple[np.ndarray | None, np.ndarray | None, np.ndarray | None] | tuple[np.ndarray | None, np.ndarray | None, np.ndarray | None, torch.Tensor | None]:
     """Compute (ridge, local_knn, csls_knn) score matrices `(U, N)` for one view in float32."""
     need_r = spec.w_ridge > 0.0
     need_l = spec.w_local > 0.0
     need_c = spec.w_csls > 0.0
     if not (need_r or need_l or need_c):
-        return None, None, None
+        return (None, None, None, None) if return_W else (None, None, None)
 
     U = len(user_items)
     N, D = spec.emb.shape
@@ -432,71 +555,121 @@ def _score_one_view_unified(
     rh_src = spec.r_hub if eval_r_hub is None else eval_r_hub
     rh = torch.from_numpy(np.asarray(rh_src, dtype=np.float32)) if (rh_src is not None and spec.csls_alpha > 0.0) else None
 
-    if need_r:
+    solve_r = need_r and (precomputed_W is None)
+    if solve_r:
         G_all = (E_tr.T @ E_tr) / float(max(N, 1))
         I = torch.eye(D, dtype=torch.float32)
-        if spec.eb_prec is not None and cfg.eb_mix > 0.0:
-            eb_m = float(cfg.eb_mix)
-            P_reg = (1.0 - eb_m) * I + eb_m * torch.from_numpy(np.asarray(spec.eb_prec, dtype=np.float32))
+        P_eb = torch.from_numpy(np.asarray(spec.eb_prec, dtype=np.float32)) if spec.eb_prec is not None else None
+        if not cfg.adaptive_shrinkage:
+            if P_eb is not None and cfg.eb_mix > 0.0:
+                eb_m = float(cfg.eb_mix)
+                P_reg_fixed = (1.0 - eb_m) * I + eb_m * P_eb
+            else:
+                P_reg_fixed = I
         else:
-            P_reg = I
+            P_reg_fixed = None
         W = torch.zeros((U, D), dtype=torch.float32)
     else:
-        G_all = P_reg = W = None
+        G_all = I = P_eb = P_reg_fixed = None
+        W = precomputed_W
 
     out_loc = np.zeros((U, N), dtype=np.float32) if need_l else None
     out_csls = np.zeros((U, N), dtype=np.float32) if need_c else None
 
-    for ui, (idxs, y) in enumerate(user_items):
-        L = len(idxs)
-        if L == 0:
-            continue
-        w_base = np.asarray(y, dtype=np.float64).copy()
-        if cfg.rec_boost > 0.0 and user_recs is not None and len(user_recs[ui]) == L:
-            w_base *= 1.0 + float(cfg.rec_boost) * (np.asarray(user_recs[ui], dtype=np.float64) ** float(cfg.rec_pow))
+    if solve_r or need_l or need_c:
+        for ui, (idxs, y) in enumerate(user_items):
+            L = len(idxs)
+            if L == 0:
+                continue
+            w_base = np.asarray(y, dtype=np.float64).copy()
+            if cfg.rec_boost > 0.0 and user_recs is not None and len(user_recs[ui]) == L:
+                w_base *= 1.0 + float(cfg.rec_boost) * (np.asarray(user_recs[ui], dtype=np.float64) ** float(cfg.rec_pow))
 
-        wb_t = torch.from_numpy((w_base / (w_base.mean() + 1e-8)).astype(np.float32))
-        Xp = E_tr[torch.from_numpy(idxs)]
+            wb_t = torch.from_numpy((w_base / (w_base.mean() + 1e-8)).astype(np.float32))
+            Xp = E_tr[torch.from_numpy(idxs)]
 
-        if need_r:
-            w_r = w_base.copy()
-            if cfg.ridge_art_alpha > 0.0:
-                arts = track_artist_id[idxs]
-                ua, cnt = np.unique(arts, return_counts=True)
-                cm = dict(zip(ua.tolist(), cnt.tolist()))
-                w_r *= np.array([1.0 / (cm[int(a)] ** float(cfg.ridge_art_alpha)) for a in arts], dtype=np.float64)
-            wr_t = torch.from_numpy((w_r / (w_r.mean() + 1e-8)).astype(np.float32))
-            Xw = Xp * torch.sqrt(wr_t).unsqueeze(1)
-            A = Xw.T @ Xw + (float(spec.ridge_bg) * L) * G_all + float(spec.ridge_lam) * P_reg
-            b = Xp.T @ wr_t
-            try:
-                W[ui] = torch.linalg.solve(A, b)
-            except RuntimeError:
-                W[ui] = b / (float(L) + float(spec.ridge_lam))
+            neg_idxs = None
+            neg_w_t = None
+            Xn = None
+            if user_neg_items is not None and ui < len(user_neg_items):
+                n_idx_raw, n_w_raw = user_neg_items[ui]
+                if len(n_idx_raw) > 0:
+                    neg_idxs = np.asarray(n_idx_raw, dtype=np.int64)
+                    nw_arr = np.maximum(np.asarray(n_w_raw, dtype=np.float64), 0.0)
+                    if float(nw_arr.sum()) > 0.0:
+                        neg_w_t = torch.from_numpy((nw_arr / (nw_arr.mean() + 1e-8)).astype(np.float32))
+                        Xn = E_tr[torch.from_numpy(neg_idxs)]
 
-        if need_l or need_c:
-            sim = E_ev @ Xp.T  # (N, L)
-            if need_l:
-                acc = torch.zeros(N, dtype=torch.float32)
-                for k in spec.knn_ks:
-                    kk = min(int(k), L)
-                    vals, ix = torch.topk(sim, kk, dim=1)
-                    tw = wb_t[ix]
-                    tw = tw / (tw.sum(dim=1, keepdim=True) + 1e-8)
-                    acc += (vals * tw).sum(dim=1)
-                out_loc[ui] = (acc / float(len(spec.knn_ks))).numpy()
-            if need_c:
-                sim_c = sim - float(spec.csls_alpha) * rh.unsqueeze(1) if rh is not None else sim
-                acc_c = torch.zeros(N, dtype=torch.float32)
-                for k in spec.knn_ks:
-                    kk = min(int(k), L)
-                    vc, ic = torch.topk(sim_c, kk, dim=1)
-                    twc = wb_t[ic]
-                    twc = twc / (twc.sum(dim=1, keepdim=True) + 1e-8)
-                    acc_c += (vc * twc).sum(dim=1)
-                out_csls[ui] = (acc_c / float(len(spec.knn_ks))).numpy()
+            if solve_r and W is not None:
+                lam_eff, eb_eff, art_alpha_eff = compute_adaptive_eb_params(L, spec.ridge_lam, cfg)
+                w_r = w_base.copy()
+                if art_alpha_eff > 0.0:
+                    arts = track_artist_id[idxs]
+                    ua, cnt = np.unique(arts, return_counts=True)
+                    cm = dict(zip(ua.tolist(), cnt.tolist()))
+                    w_r *= np.array([1.0 / (cm[int(a)] ** float(art_alpha_eff)) for a in arts], dtype=np.float64)
+                wr_t = torch.from_numpy((w_r / (w_r.mean() + 1e-8)).astype(np.float32))
+                Xw = Xp * torch.sqrt(wr_t).unsqueeze(1)
+                if P_reg_fixed is not None:
+                    P_reg = P_reg_fixed
+                elif P_eb is not None and eb_eff > 0.0:
+                    P_reg = (1.0 - eb_eff) * I + eb_eff * P_eb
+                else:
+                    P_reg = I
+                A = Xw.T @ Xw + (float(spec.ridge_bg) * L) * G_all + float(lam_eff) * P_reg
+                b = Xp.T @ wr_t
+                if Xn is not None and neg_w_t is not None and cfg.neg_ridge_alpha > 0.0:
+                    # Exact weighted least squares with negative target on skipped items:
+                    # adds positive-semidefinite skip-subspace Gram term to A and negative target to b!
+                    alpha_n = float(cfg.neg_ridge_alpha)
+                    Xnw = Xn * torch.sqrt(alpha_n * neg_w_t).unsqueeze(1)
+                    A = A + Xnw.T @ Xnw
+                    if cfg.neg_ridge_target > 0.0:
+                        b = b - (alpha_n * float(cfg.neg_ridge_target)) * (Xn.T @ neg_w_t)
+                try:
+                    W[ui] = torch.linalg.solve(A, b)
+                except RuntimeError:
+                    W[ui] = b / (float(L) + float(lam_eff))
 
-    out_r = (W @ E_ev.T).numpy().astype(np.float32) if need_r else None
+            if need_l or need_c:
+                sim = E_ev @ Xp.T  # (N, L)
+                neg_pen = None
+                if Xn is not None and neg_w_t is not None and cfg.neg_local_penalty > 0.0:
+                    sim_n = E_ev @ Xn.T  # (N, L_neg)
+                    kn = min(5, Xn.shape[0])
+                    vn, inx = torch.topk(sim_n, kn, dim=1)
+                    twn = neg_w_t[inx]
+                    twn = twn / (twn.sum(dim=1, keepdim=True) + 1e-8)
+                    neg_pen = float(cfg.neg_local_penalty) * (vn * twn).sum(dim=1)
+                if need_l:
+                    acc = torch.zeros(N, dtype=torch.float32)
+                    for k in spec.knn_ks:
+                        kk = min(int(k), L)
+                        vals, ix = torch.topk(sim, kk, dim=1)
+                        tw = wb_t[ix]
+                        tw = tw / (tw.sum(dim=1, keepdim=True) + 1e-8)
+                        acc += (vals * tw).sum(dim=1)
+                    res_l = acc / float(len(spec.knn_ks))
+                    if neg_pen is not None:
+                        res_l = res_l - neg_pen
+                    out_loc[ui] = res_l.numpy()
+                if need_c:
+                    sim_c = sim - float(spec.csls_alpha) * rh.unsqueeze(1) if rh is not None else sim
+                    acc_c = torch.zeros(N, dtype=torch.float32)
+                    for k in spec.knn_ks:
+                        kk = min(int(k), L)
+                        vc, ic = torch.topk(sim_c, kk, dim=1)
+                        twc = wb_t[ic]
+                        twc = twc / (twc.sum(dim=1, keepdim=True) + 1e-8)
+                        acc_c += (vc * twc).sum(dim=1)
+                    res_c = acc_c / float(len(spec.knn_ks))
+                    if neg_pen is not None:
+                        res_c = res_c - neg_pen
+                    out_csls[ui] = res_c.numpy()
+
+    out_r = (W @ E_ev.T).numpy().astype(np.float32) if (need_r and W is not None) else None
+    if return_W:
+        return out_r, out_loc, out_csls, W
     return out_r, out_loc, out_csls
 
 
@@ -524,6 +697,7 @@ class EigenRhythmUnifiedV3:
         user_recs: list[np.ndarray] | None = None,
         dynamicity_v2: np.ndarray | None = None,
         compute_artist_coherence: bool = False,
+        user_neg_items: list[tuple[np.ndarray, np.ndarray]] | None = None,
     ) -> tuple[np.ndarray, np.ndarray | None]:
         """Return `(track_scores (U, N), loo_artist_centroid_scores (U, N) | None)`."""
         U = len(user_items)
@@ -533,7 +707,10 @@ class EigenRhythmUnifiedV3:
         w_sum = 0.0
 
         for spec in self.views:
-            sr, sl, sc = _score_one_view_unified(spec, user_items, user_recs, track_artist_id, self.cfg)
+            sr, sl, sc, W_cached = _score_one_view_unified(
+                spec, user_items, user_recs, track_artist_id, self.cfg,
+                user_neg_items=user_neg_items, return_W=True,
+            )
             if sr is not None:
                 track_tot += float(spec.w_ridge) * zscore_rows(sr)
                 w_sum += float(spec.w_ridge)
@@ -546,10 +723,12 @@ class EigenRhythmUnifiedV3:
 
             if compute_artist_coherence and art_tot is not None:
                 loo_e = self._get_loo_emb(spec, track_artist_id)
-                # Score exact unit-norm leave-one-out artist audio centroids using the EXACT SAME user weights!
+                # Reuse exact solved Ridge weights W_cached when scoring LOO artist audio centroids!
                 asr, asl, asc = _score_one_view_unified(
                     spec, user_items, user_recs, track_artist_id, self.cfg,
                     eval_emb=loo_e, eval_r_hub=spec.r_hub,
+                    user_neg_items=user_neg_items,
+                    precomputed_W=W_cached,
                 )
                 if asr is not None:
                     art_tot += float(spec.w_ridge) * zscore_rows(asr)
@@ -577,19 +756,53 @@ class EigenRhythmUnifiedV3:
         user_recs: list[np.ndarray] | None = None,
         dynamicity_v2: np.ndarray | None = None,
         artist_coherence_beta: float | None = None,
+        artist_coherence_tau: float | None = None,
+        known_artist_boost: float | None = None,
+        known_track_boost: float | None = None,
+        user_neg_items: list[tuple[np.ndarray, np.ndarray]] | None = None,
     ) -> np.ndarray:
-        """Compute final unified `(U, N)` score matrix (with optional LOO artist coherence)."""
+        """Compute final unified `(U, N)` score matrix (with optional LOO artist coherence & known-artist affinity)."""
         beta = float(self.cfg.artist_coherence_beta if artist_coherence_beta is None else artist_coherence_beta)
+        tau = float(self.cfg.artist_coherence_tau if artist_coherence_tau is None else artist_coherence_tau)
+        ka_boost = float(self.cfg.known_artist_boost if known_artist_boost is None else known_artist_boost)
+        kt_boost = float(self.cfg.known_track_boost if known_track_boost is None else known_track_boost)
+
         tr_sc, ar_sc = self.score_components(
             user_items,
             track_artist_id,
             user_recs=user_recs,
             dynamicity_v2=dynamicity_v2,
             compute_artist_coherence=(beta > 0.0),
+            user_neg_items=user_neg_items,
         )
         if beta > 0.0 and ar_sc is not None:
-            return (zscore_rows(tr_sc) + beta * zscore_rows(ar_sc)).astype(np.float32)
-        return tr_sc
+            out = combine_track_and_artist_coherence(
+                tr_sc,
+                ar_sc,
+                track_artist_id,
+                beta=beta,
+                tau=tau,
+                scale_preserve=self.cfg.artist_coherence_scale_preserve,
+            )
+        else:
+            out = tr_sc
+
+        if ka_boost > 0.0:
+            # Add AFTER z-scoring so every unseen-artist track (`user_artist_plays == 0`) has EXACTLY 0.0 delta!
+            out = (out + ka_boost * compute_known_artist_log_plays(user_items, track_artist_id)).astype(np.float32)
+        if kt_boost > 0.0:
+            out = (
+                out
+                + kt_boost
+                * compute_known_track_log_plays(
+                    user_items,
+                    out.shape[1],
+                    user_recs=user_recs,
+                    rec_boost=self.cfg.rec_boost,
+                    rec_pow=self.cfg.rec_pow,
+                )
+            ).astype(np.float32)
+        return out
 
     def build_session_embedding(self) -> np.ndarray:
         """Concatenate weighted unit-norm views for Regime 4 exponential-recency session scoring."""
