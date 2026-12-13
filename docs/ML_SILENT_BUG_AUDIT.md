@@ -726,3 +726,109 @@ Round 3 audited the live `#530` worktree (`/home/q/.local/share/seimei/worktrees
 - **OMAR-RQ `fp16` Dynamic Range Check (CPU Check R3-10)**: On real `bench_p6/embeddings_v2/omar.npy` (`4,000` tracks), `max_abs = 2.71`, `mean_norm = 12.04`, `p99_norm = 28.52`, `n_nonfinite = 0` (no fp16 overflow occurred in stored embeddings). Still, `audio/encoders_v2.py:244` defaults `OmarTemporalEncoder(amp="fp16")` while `MulanEncoder` (`:288`) uses `amp="bf16"`; switching `OmarTemporalEncoder` to `amp="bf16"` on Ampere+ GPUs eliminates any future fp16 DeepNorm drift risk (`LOW`).
 - **Simultaneous Timestamps in `bench/eval_suite.py:88-117` (`make_temporal_split`)**: Verified clean; `make_temporal_split` explicitly partitions on strict `< cutoff_ts` vs `>= cutoff_ts` with `uniq_ts` check (`0` timestamp overlap possible). Note `eval_suite.py:336-337` (`rank_subset`) uses unstable `argpartition`/`argsort` without zero-tie randomization (`MEDIUM` if invoked on sparse baselines).
 
+---
+
+# Round 4 Deep Addendum: Live `#530` / `#537` / `#555` Post-Fix Verification, Personal Ear-Test, Ingestion & End-to-End CLI Serving
+
+Round 4 performed a live read-only verification of all three active worktrees AFTER Rounds 1-3 bug intercepts (`#530` `feat/p7-distill-v12`, `#537` `feat/bench-underground-1k`, and `#555` `perf/iteration-speed-audit` across 16 modified ML files), plus an exhaustive sweep of every remaining untouched file (`audio/chunks.py`, `ingest/lists.py`, `ingest/takeout.py`, `ingest/lastfm.py`, `ingest/listenbrainz.py`, `bench/personal_p6f.py`, `bench/api_cache.py`, `server/opensubsonic.py`, `cli.py`, `model/train.py`, `model/whitening.py`) and end-to-end brand-new track serving.
+
+**Round 4 New Findings Totals:** **4 CRITICAL**, **6 HIGH**, **2 MEDIUM** (bringing cumulative Rounds 1+2+3+4 totals to **29 CRITICAL**, **33 HIGH**, **14 MEDIUM**).
+
+---
+
+## Section 15: Live `#530` Post-Fix Verification (3 Fresh Colab Crashes + OOM)
+
+> **Verified fixed in live `#530`**: `P7-13` (`phase7_eval.py:689` now unpacks `_, cf_f_emb` with `proj_dim=256, steps=600`), `P7-14` (`distill.py:571-573` mean-normalizes `pw`, `train_colab.py` wires `idx_a`/`idx_b`/`neg_w_mat`/`svd_a`/`svd_b`), `P7-15` (`distill.py:548` wraps `siglip_loss` in `autocast(enabled=False)` and `train_colab.py` calls `criterion` outside autocast), and `SERV-02` (`compat.py` preserves `dynamics[..., 4:8]` and adds `clap2_q`). However, the fresh Stage-2 rewrite introduced **3 guaranteed crashes** and **1 OOM bomb**:
+
+### P7-16 [CRITICAL] Live `#530` Generated Colab Worker Crashes on Startup (`NameError: np`, `ModuleNotFoundError`, `default_collate KeyError`) + Dense `N x N` OOM
+- **Locations**: Live `#530` `src/eigenrhythm/encoder_v1/train_colab.py:158-183, 287, 293, 504-506`, `src/eigenrhythm/encoder_v1/__init__.py:13, 85`, `src/eigenrhythm/encoder_v1/datasets.py:673-675`
+- **Mechanism**:
+  1. **Missing `import numpy as np` (`train_colab.py:158-167, 287`)**: The generated Stage-2 worker script imports only `glob, json, os, sys, time, Path, torch, DataLoader`, yet line `287` executes `svd_by_key = {k: np.asarray(v, dtype=np.float32) ...}` -> immediate **`NameError: name 'np' is not defined`** whenever `svd_by_key` is non-empty!
+  2. **Guaranteed `ModuleNotFoundError` on Colab for BOTH Stage 1 & Stage 2 (`train_colab.py:504-506` + `encoder_v1/__init__.py:13, 85`)**: `run_colab_encoder_train` uploads ONLY `encoder_v1/*.py` into `{REMOTE}/src/eigenrhythm/encoder_v1/`. On Colab, the very first `from eigenrhythm.encoder_v1.augs import ...` executes `encoder_v1/__init__.py`, which eagerly imports `compat.py` (top-level `from eigenrhythm.model.signed_maxsim import SignedMaxSimMember`) and `train_colab.py` (top-level `from eigenrhythm.audio.colab_bulk import ...` and `from eigenrhythm.config import Config`). None of `eigenrhythm.model`, `eigenrhythm.audio`, or `eigenrhythm.config` are uploaded -> instant `ModuleNotFoundError` on startup!
+  3. **Partial `svd_by_key` `DataLoader` `KeyError` (`datasets.py:673-675`)**: `Stage2CFPairAudioDataset.__getitem__` conditionally sets `out["svd_a"]` / `out["svd_b"]` only when both keys exist in `svd_by_key`. Whenever a batch mixes covered and uncovered tracks, PyTorch's `default_collate` immediately crashes with **`KeyError('svd_a')`**!
+  4. **Dense `N x N` `neg_lut` OOM (`train_colab.py:293`)**: `neg_lut = torch.zeros((n_keys, n_keys), dtype=torch.float32)` allocates `4 * n_keys^2` bytes (`10.81 GB` RAM at `N=53,880`; `37.25 GB` at `N=100,000`) for a sparse negative edge list (`~100k` edges).
+- **Empirical Proof (CPU Checks R4-1 & R4-2)**: Verified `generated script imports numpy: False`, `uses np.asarray: True`, `encoder_v1/__init__.py` eager import chain to un-uploaded modules, `default_collate([sample_with, sample_without]) -> KeyError('svd_a')`, and `10.81 GB / 37.25 GB` dense RAM footprint.
+- **Fix**: Add `import numpy as np` to the generated script; lazy-import `compat`/`train_colab` in `encoder_v1/__init__.py` (or upload needed modules / remove `train_colab` import from remote worker); always return `svd_a`/`svd_b` + boolean `svd_mask_a`/`svd_mask_b` (zeros when absent) and mask `l_svd` in `distill.py:731-733` by `svd_mask`; replace dense `neg_lut` with a sparse `dict[tuple[int, int], float]` lookup (`< 5 MB`).
+
+### P7-17 [HIGH] Live `#530` `Stage2SigLIPTasteLoss` `l_svd` Unmasked Zero-Norm Targets Dilute PureSVD Supervision
+- **Location**: Live `#530` `src/eigenrhythm/encoder_v1/distill.py:731-735`
+- **Mechanism**: `tgt_svd = F.normalize(torch.cat([svd_target_a, svd_target_b], dim=0).float(), dim=-1); l_svd = (1.0 - (pred_svd * tgt_svd).sum(dim=-1)).mean()`. Any track with `svd_mask == False` (`svd_target == 0.0`) produces `1.0 - 0.0 = 1.0` constant loss with zero gradient, diluting the mean gradient over real SVD-covered tracks.
+- **Fix**: Mask by `valid = tgt_raw.norm(dim=-1) > 1e-6` and average `(1.0 - cos)[valid].mean()` (with `pred_svd.float()`).
+
+---
+
+## Section 16: Live `#537` (`underground_1k`) & Live `#555` (`perf-profiler`) Audits
+
+### UG1K-08 [CRITICAL / HIGH] Live `#537` Still Has Unfixed `RET-01` Hub Starvation + Stale Unhashed `ug1k_cf_embeddings.npz` + Sparse `ease_r` Deterministic Ties
+- **Locations**: Live `#537` `src/eigenrhythm/bench/external_lb_cf.py:954-957` and `src/eigenrhythm/bench/underground_1k/evaluate.py:643-646, 925, 969, 986-997`
+- **Mechanism**:
+  1. `#537` branched from `371bd7f` and never pulled the `RET-01` fix into `external_lb_cf.py:954-957` (`if i < int(j): pair_rows.append(...)`). On a realistic hub-and-spoke catalog where popular hubs sit at lower indices and niche underground tracks at higher indices, `if i < j` starves late-index niche tracks completely.
+  2. `evaluate.py:986-997` reloads `data/bench_underground_1k/ug1k_cf_embeddings.npz` (timestamp `Dec 13 12:08`, built with the buggy `RET-01` pairs!) with **zero cache-key, git/code hash, or mtime check**.
+  3. `evaluate.py:969, 925` evaluates `ease_r_ext_lb` (which has large zero-score tails on underground tracks) and `popularity_ext_lb` with `is_sparse_api=False`, so `cold_unseen_artist` (`:643-646`), `chrono_new` (`:606`), `long_tail` (`:622, 678`), and `pop_tier` (`:707`) fall into `fast_rank_subset` (deterministic index-order tie-breaking instead of `rank_subset_tiebreak`).
+- **Empirical Proof (CPU Check R4-8 & Hub Check)**: On a 2,000-track hub-skewed graph (`top_k=35`), `#537`'s `if i < j` leaves the last decile with **`mean_deg = 0.00` (`100%` zero-degree tracks!)** vs **`mean_deg = 35.00` (`0%` zero-degree)** for symmetric union.
+- **Fix**: Port `#530`'s symmetric-union `RET-01` fix into `#537` `external_lb_cf.py`, invalidate/delete `ug1k_cf_embeddings.npz` (and add a config/source-mtime cache key), and pass `tiebreak_zeros=True` / `is_sparse_api=True` for `ease_r_ext_lb` and `popularity_ext_lb`.
+
+### PERF-01 [MEDIUM] Live `#555` (`perf/iteration-speed-audit`) Verification: Core Math Exact, Two Subtle Bounds/Cache Edge Cases
+- **Verified numerically exact (CPU Checks R4-3 & Woodbury Check)**:
+  - `eval_suite.py` `roc_auc_from_sorted_desc` vs reference Mann-Whitney U: **`abs_err = 0.00e+00`** across continuous, heavy-ties, and all-zeros.
+  - `unified_v3.py` Woodbury simultaneous-diagonalization EB-Ridge (`solve_eb_ridge_weights_fast`) vs direct `np.linalg.solve`: **`max_abs_diff = 4.47e-08`**.
+  - `unified_v3.py` CSLS per-catalog constant shift pull-out and `heads_v2.py` self-diagonal mask: exact.
+- **Subtle Edge Case 1 (`#555` `bench_1k_p6.py:532` & `fast_eval.py:401`)**: `seen_art_mask[seen_arr] = True; ~seen_art_mask[arts]` lacks the `0 <= a_id < n_art_max` guard that `#555` added in `phase6g.py:350`. Verified in CPU Check R4-4: any negative `-1` unknown artist ID aliases `seen_art_mask[-1]` (the last artist `n_art_max - 1`) and gets wrongly excluded; any `seen_arr` ID `>= n_art_max` throws `IndexError`.
+- **Subtle Edge Case 2 (`#555` `bench/phase6g.py:310-314` + `bench/external_lb_cf.py:997`)**: `phase6g.py` reuses `precomputed_W` across views with default `lam=10.0` (consistent today, but silently breaks if per-view `ridge_lam` ever differs across `cf_s` vs `cf_m`); `_load_filtered_taste_csr` (`@lru_cache(maxsize=4)`) retains up to 4 large CSR matrices in RSS across 5-fold runs unless cleared between folds.
+
+---
+
+## Section 17: Personal Ear-Test (`personal_p6f.py`) & End-to-End CLI Serving Bugs
+
+### PERS-03 [CRITICAL] `bench/personal_p6f.py` Disables Whitening via `352x-440x` Oversized `lam`, Skips Rerankers on Sticky Eval, and Leaks 42.1% Veto Tracks
+- **Location**: `src/eigenrhythm/bench/personal_p6f.py:222-223, 399, 412, 475-476, 514-537, 620, 673-745`
+- **Mechanism**:
+  1. **`352.7x` / `440.8x` over-regularized whitening (`:222-223, 475-476`)**: `SharedFeatureBundle.fit` passes absolute `lam=0.002` and `lam=0.025` on unit-norm `mulan` (and `lam=0.005` / `0.04` on unit-norm `b_cf_raw`) instead of scaling by `mean_eig` (`eps_ratio * mean_eig`). On `bench_p6` `mulan.npy`, `mean_eig = 0.001134`, so true `eps_ratio=0.005` is `lam = 5.67e-6` and `eps_ratio=0.05` is `lam = 5.67e-5`. Using `lam=0.002` / `0.025` is `352.7x` / `440.8x` too large, suppressing whitening across 95% of dimensions!
+  2. **Rerankers never run on `chrono/sticky` or `artist/sticky` (`:706, 721, 742, 745`)**: `_score_personal_user` reranks ONLY `chrono_all_idx` / `a_pool_idx` (local `source=0` tracks), then evaluates `chrono/sticky` and `artist/sticky` on completely disjoint preview indices (`source=1`) whose scores were never touched by the reranker!
+  3. **Train/inference mismatch + un-shrunk 1-track artist coherence (`:514-537, 620, 633-638`)**: `mlp_art` is trained on 3-view 1-track `ext_base` (no artist coherence), then fed 7-view `sc_coh_v` with un-shrunk `ART_BETA * zscore_rows(sc_art)` (duplicating 1-track artists with `beta_eff=0.45` instead of `0.0`).
+  4. **Copies `PERS-01` 42.1% `veto/skip-vs-play` leak (`:677-695`)**, audits loudness health on wrong column `p_db = p_dyn[:, 0]` (`drums_db` instead of `mix_db`, `:412`), and crashes with `KeyError` at `:399` (`store.v2_rows(p_keys)`) on any newly embedded track absent from `embeddings_v2/`.
+- **Empirical Proof (CPU Check R4-6 on real `bench_p6/embeddings_v2/mulan.npy`)**:
+  - `raw_mulan`: `pc1=0.1273`, `top10_var=0.6919`
+  - `personal_p6f` `lam=0.002` (`352.7x` high): `pc1=0.0367`, `top10_var=0.3269`
+  - `personal_p6f` `lam=0.025` (`440.8x` high): `pc1=0.0758`, `top10_var=0.5379` (barely whitened!)
+  - True `eps_ratio=0.005` (`lam=5.67e-6`): `pc1=0.0079`, **`top10_var=0.0870`** (`4x` to `6x` better isotropy!).
+- **Fix**: Scale `lam = eps_ratio * mean_eig` in `SharedFeatureBundle.fit` and `w_cf_s`/`w_cf_m`, use `combine_track_and_artist_coherence` with `tau=2.0`, train `mlp_art` on matching Stage-1 features, run `_score_personal_user` on `chrono_sticky_idx` / `a_st_idx`, fix `p_db = p_dyn[:, 8]`, and guard `v2_rows` for tracks missing from `embeddings_v2`.
+
+### SERV-04 [CRITICAL] Brand-New Tracks Added via `mdisc daily` Receive All-Zero Stems & `+5.77 Sigma` OOD Zero-Dynamics
+- **Locations**: `src/eigenrhythm/cli.py:136-158`, `src/eigenrhythm/audio/embed.py:36-55`, `src/eigenrhythm/model/data.py:124-149`, `src/eigenrhythm/model/recommend.py:21-65`, `src/eigenrhythm/model/whitening.py:23-99`
+- **Mechanism**:
+  1. `mdisc daily` runs `embed_local`, which calls v1 `audio/encoders.py:embed_manifest` and writes ONLY `data/embeddings/local_*.npz` (`omar + mulan`), never updating `data/embeddings_v2/`.
+  2. When `train_production` (`variant="full"`, `use_stems=True, use_temporal=True`) and `score_all` score those new tracks while `store.has_v2 == True`, `store.get_v2_arrays` fills missing v2 tracks with `omar_stems = 0`, `stem_active = False`, and **`dynamics = 0.0` (all 16 dims zero!)**.
+  3. Meanwhile, `PCAWhitener` (`model/whitening.py`) has zero `save`/`load` serialization, so the Phase 6f/6g pipeline cannot serialize its whiteners/projectors to score brand-new unseen tracks incrementally without a full refit.
+- **Empirical Proof (CPU Check R4-9 on real `data/embeddings_v2/dynamics.npy`)**: Substituting `0.0` for missing `dynamics` lands **`+5.77 sigma`** out of distribution (`mix_db` `+2.34 sigma`, `other_db` `+3.11 sigma`, `vocals_db` `+1.84 sigma`, `bass_db` `+1.64 sigma`, `drums_db` `+1.48 sigma`)!
+- **Fix**: Compute v2 `dynamics` (cheap CPU DSP) and `omar_temporal` (already free from `OmarEncoder.extract_with_temporal`) in `embed_local` (or impute missing `dynamics` with the training catalog mean rather than `0.0`, and transition `embed_local` to `encoder_v1` INT8 ONNX once shipped); add `PCAWhitener.to_dict()` / `from_dict()` `.npz` serialization.
+
+### SERV-05 [HIGH] OpenSubsonic `submission=false` ("Now Playing" at `t=0s`) Rewards Every Skipped Track With Positive `+0.35` Feedback
+- **Location**: `src/eigenrhythm/server/opensubsonic.py:186-199`
+- **Mechanism**: In the Subsonic/OpenSubsonic API spec, `/rest/scrobble?id=...&submission=false` is a **"Now Playing" start-of-playback ping at `t = 0s`**, sent by Feishin, Symfonium, Supersonic, and Finamp the instant playback begins. Line `193` maps `submission=false` to `action = "played"` -> `bandit.record_feedback(..., "played")`, permanently writing `+0.35` positive reward into `feedback` and `bandit_arms.alpha` even when the user skips the song 2 seconds later!
+- **Fix**: Treat `submission=false` as a no-op (or record only a `now_playing` timestamp without positive reward); record positive `"completed"` feedback only on `submission=true`.
+
+---
+
+## Section 18: Ingestion & File-Overwrite Corruption Bugs
+
+### ING-01 [CRITICAL] `ingest/lists.py` Overwrites Previous CSV Lists' Chunk Audio on Disk + Re-Harvesting Destroys `bucket='history'`
+- **Locations**: `src/eigenrhythm/ingest/lists.py:101, 114-129` and `src/eigenrhythm/harvest/previews.py:360-362`
+- **Mechanism**:
+  1. `ingest/lists.py:101` writes resolved chunks to `chunks_dir / f"list_{idx:05d}"` (`idx` resets to `0` on every CSV import!). Importing a second CSV list overwrites `list_00000_{0,1,2}.opus` on disk with completely different songs while previously imported candidate IDs in SQLite still point to those overwritten paths.
+  2. Both `ingest/lists.py:116` and `harvest/previews.py:362` execute `ON CONFLICT(source, source_id) DO UPDATE SET ... bucket=excluded.bucket, query=excluded.query`. If a track already exists with `bucket='history'` (linked to `history_plays` for training!), re-harvesting overwrites `bucket='history'` to `'outside'`/`'deep_cut'`, removing it from `Universe` (`WHERE bucket='history'`) and leaking an already-heard track into discovery buckets!
+- **Fix**: Key chunk filenames by deterministic hash of `(source, source_id)` (or DB `c{cid:06d}` after insert), and guard SQL upsert with `bucket = CASE WHEN candidates.bucket = 'history' THEN 'history' ELSE excluded.bucket END`.
+
+### ING-02 [HIGH] `ingest/takeout.py` Silently Ignores Numeric/Non-EU Timezones (`UTC+2`, `GMT+02:00`, `IST`) + `ingest/listenbrainz.py` Pollutes `recording_mbid` With MessyBrainz `recording_msid`
+- **Locations**: `src/eigenrhythm/ingest/takeout.py:26-38` and `src/eigenrhythm/ingest/listenbrainz.py:31, 113-124`
+- **Mechanism**:
+  1. `takeout.py:28, 37`: `_DATE` matches only `[A-Z]{2,5}` and `_TZ.get(m.group(2), 0)` silently defaults unknown abbreviations (`IST`, `AEST`, `KST`, `SGT`, `BRT`) and ignores numeric offsets (`UTC+2`, `GMT+02:00`), parsing all of them as `UTC+0`.
+  2. `listenbrainz.py:31` falls back to MessyBrainz `rec.get("recording_msid")` when `recording_mbid` is absent. Because `msid` matches UUID regex `_UUID_RE`, `harvest_listenbrainz_cf` queries ListenBrainz Labs with non-MBID UUIDs and caches empty results. Also `listenbrainz.py:113-124` stops paginating on `ts <= newest_existing`, permanently preventing historical backfill after any partial `pages=1` sync.
+- **Empirical Proof (CPU Check R4-7)**: `parse_date` returns the exact same Unix timestamp `1765570500` for `"Dec 12, 2025, 8:15:00 PM UTC+2"`, `"GMT+02:00"`, `"IST"`, and `"UTC"` (2h to 5.5h timestamp corruption, breaking `dedup_s=120` cross-source dedup and session boundaries).
+- **Fix**: Parse explicit `[+-]HH(:?MM)?` offsets and `zoneinfo` / complete IANA timezone map in `takeout.py`; store ONLY genuine `recording_mbid` (never `recording_msid`) in `listenbrainz.py`; use `min_ts`/`max_ts` cursors properly so backfill can fetch older listens.
+
+### ING-03 [MEDIUM] Verified-Clean `audio/chunks.py` Opus Rate + Short-Track Zero-Padding Note
+- **Verified clean (CPU Check R4-5)**: `sf.read` on real `.opus` chunks in `data/chunks/` and `data/bench_p6/chunks/` returns exact `sr = 24000, samples = 360000, dur = 15.000s` (no 48 kHz header mismatch in libsndfile).
+- **Subtle edge case (`audio/chunks.py:105-118`)**: Tracks/previews shorter than `15.0s` get zero-padded (`np.pad(..., constant)`) with digital silence on all 3 identical `start=0.0` chunks rather than reflect-padded.
+
+
