@@ -835,6 +835,144 @@ def make_bayes_headroom_chart(data: dict, out_png: str | Path) -> Path:
     return _render_svg_to_png("\n".join(svg), Path(out_png), width_px=2400)
 
 
+def make_1k_leaderboard_chart(
+    bench_dir: str | Path = "data/bench_p6",
+    out_png: str | Path = "docs/charts/bench_1k_leaderboard.png",
+) -> Path:
+    """Render 2x3 dark-mode 1,000-user frontier leaderboard chart (`bench_1k_leaderboard.png`)."""
+    p1k = json.loads((Path(bench_dir) / "results_1k_p6.json").read_text())
+    m1k = p1k["models_1k"]
+
+    def _row(key: str, short: str, color: str, highlight: bool = False) -> dict:
+        m = m1k[key]
+        return {
+            "short": short,
+            "color": color,
+            "highlight": highlight,
+            "cold": _g(m, "cold_unseen_artist", "ndcg@20"),
+            "sticky": _g(m, "sticky_p3", "ndcg@20"),
+            "ips": _g(m, "ips_cold", "ndcg@20"),
+            "cold_auc": _g(m, "cold_unseen_artist", "roc_auc"),
+            "cold_ap": _g(m, "cold_unseen_artist", "pr_auc"),
+            "r6": _g(m, "zero_play_r6", "ndcg@20"),
+        }
+
+    rows = [
+        _row("deezer_radio", "Deezer", C["overlay1"]),
+        _row("ytm_radio", "YTM Radio", C["sky"]),
+        _row("tidal_v2", "Tidal v2", C["yellow"]),
+        _row("pure_audio", "Pure Audio", C["teal"]),
+        _row("ease_r", "EASE^R (40k CF)", C["peach"]),
+        _row("p6e_art_coh", "Phase 6e", C["mauve"]),
+        _row("p6f_clap2_flagship_cap2", "p6f+CLAP2 (cap=2)", C["blue"], True),
+        _row("p6f_clap2_peak", "p6f+CLAP2 (Peak)", C["green"], True),
+    ]
+
+    W, H = 1600, 960
+    panels = [
+        ("cold", "Cold Unseen-Artist NDCG@20", 0.00, 0.195, [0.00, 0.05, 0.10, 0.15]),
+        ("sticky", "Sticky (>=3 Plays) NDCG@20", 0.00, 0.195, [0.00, 0.05, 0.10, 0.15]),
+        ("ips", "IPS Popularity-Debiased Cold NDCG@20", 0.00, 0.115, [0.00, 0.03, 0.06, 0.09]),
+        ("cold_auc", "Cold Unseen-Artist ROC-AUC", 0.50, 0.93, [0.50, 0.60, 0.70, 0.80, 0.90]),
+        ("cold_ap", "Cold Unseen-Artist PR-AUC", 0.00, 0.118, [0.00, 0.03, 0.06, 0.09]),
+        ("r6", "Strict 0-Play Cold Start (Regime 6)", 0.00, 0.385, [0.00, 0.10, 0.20, 0.30]),
+    ]
+
+    svg: list[str] = [
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="{W}" height="{H}" viewBox="0 0 {W} {H}">',
+        f'<rect width="{W}" height="{H}" fill="{C["base"]}"/>',
+        f'<rect x="0" y="0" width="{W}" height="96" fill="{C["mantle"]}"/>',
+        f'<line x1="0" y1="96" x2="{W}" y2="96" stroke="{C["surface0"]}" stroke-width="1.5"/>',
+        f'<text x="40" y="46" fill="{C["text"]}" font-family="{FONT}" font-size="26" font-weight="700">'
+        f'EigenRhythm Phase 6f + CLAP2-L: 1,000-User Frontier Leaderboard</text>',
+        f'<text x="40" y="76" fill="{C["subtext0"]}" font-family="{FONT}" font-size="14.5">'
+        f'1,000 Held-Out Users (10,247 Tracks, 100% Audio-Only Inference)  |  Coverage@20: 35.9% (2.8x YTM, 1.7x Tidal)  |  Win Rate vs Tidal: 61.8% NDCG / 79.0% AUC</text>',
+        f'<rect x="1140" y="26" width="198" height="44" rx="10" fill="{C["surface0"]}" stroke="{C["blue"]}" stroke-width="1.5"/>'
+        f'<circle cx="1160" cy="48" r="6" fill="{C["blue"]}"/>'
+        f'<text x="1174" y="53" fill="{C["text"]}" font-family="{FONT}" font-size="13" font-weight="600">Flagship (cap=2)</text>'
+        f'<rect x="1354" y="26" width="206" height="44" rx="10" fill="{C["surface0"]}" stroke="{C["green"]}" stroke-width="1.5"/>'
+        f'<circle cx="1374" cy="48" r="6" fill="{C["green"]}"/>'
+        f'<text x="1388" y="53" fill="{C["text"]}" font-family="{FONT}" font-size="13" font-weight="600">Peak (cap=None)</text>',
+    ]
+
+    pad_x, gap_x, gap_y = 36, 24, 24
+    card_w = (W - 2 * pad_x - 2 * gap_x) / 3.0
+    card_h = 392.0
+    top_y = 120.0
+
+    for idx, (metric_key, title, x_min, x_max, ticks) in enumerate(panels):
+        col = idx % 3
+        row = idx // 3
+        cx = pad_x + col * (card_w + gap_x)
+        cy = top_y + row * (card_h + gap_y)
+
+        svg.append(
+            f'<rect x="{cx:.1f}" y="{cy:.1f}" width="{card_w:.1f}" height="{card_h:.1f}" '
+            f'rx="14" fill="{C["mantle"]}" stroke="{C["surface0"]}" stroke-width="1.5"/>'
+        )
+        svg.append(
+            f'<text x="{cx + 20:.1f}" y="{cy + 34:.1f}" fill="{C["text"]}" '
+            f'font-family="{FONT}" font-size="16" font-weight="700">{escape(title)}</text>'
+        )
+
+        label_w = 148.0
+        px0 = cx + 16.0 + label_w
+        px1 = cx + card_w - 66.0
+        pw = px1 - px0
+        py0 = cy + 56.0
+        py1 = cy + card_h - 40.0
+        ph = py1 - py0
+        span = x_max - x_min
+
+        for tv in ticks:
+            tx = px0 + ((tv - x_min) / span) * pw
+            svg.append(
+                f'<line x1="{tx:.1f}" y1="{py0:.1f}" x2="{tx:.1f}" y2="{py1:.1f}" '
+                f'stroke="{C["surface0"]}" stroke-width="1" stroke-dasharray="3,4"/>'
+            )
+            svg.append(
+                f'<text x="{tx:.1f}" y="{py1 + 20:.1f}" text-anchor="middle" fill="{C["overlay1"]}" '
+                f'font-family="{MONO}" font-size="11.5">{tv:.2f}</text>'
+            )
+
+        n_rows = len(rows)
+        slot_h = ph / n_rows
+        bar_h = min(21.0, slot_h * 0.62)
+
+        for ri, r in enumerate(rows):
+            val = float(r[metric_key] or 0.0)
+            by = py0 + ri * slot_h + (slot_h - bar_h) / 2.0
+            bw = max(2.0, ((val - x_min) / span) * pw)
+            mid_y = by + bar_h / 2.0 + 4.2
+            fill = r["color"]
+            is_hi = r["highlight"]
+
+            lbl_color = C["text"] if is_hi else C["subtext1"]
+            lbl_wt = "700" if is_hi else "500"
+            svg.append(
+                f'<text x="{px0 - 10:.1f}" y="{mid_y:.1f}" text-anchor="end" fill="{lbl_color}" '
+                f'font-family="{FONT}" font-size="12" font-weight="{lbl_wt}">{escape(r["short"])}</text>'
+            )
+            svg.append(
+                f'<rect x="{px0:.1f}" y="{by:.1f}" width="{pw:.1f}" height="{bar_h:.1f}" '
+                f'rx="5" fill="{C["surface0"]}" opacity="0.45"/>'
+            )
+            bar_op = "1.0" if is_hi else "0.86"
+            svg.append(
+                f'<rect x="{px0:.1f}" y="{by:.1f}" width="{bw:.1f}" height="{bar_h:.1f}" '
+                f'rx="5" fill="{fill}" opacity="{bar_op}"/>'
+            )
+            val_color = fill if is_hi else C["subtext1"]
+            val_wt = "700" if is_hi else "500"
+            svg.append(
+                f'<text x="{px0 + bw + 7:.1f}" y="{mid_y:.1f}" fill="{val_color}" '
+                f'font-family="{MONO}" font-size="11.5" font-weight="{val_wt}">{val:.4f}</text>'
+            )
+
+    svg.append("</svg>")
+    return _render_svg_to_png("\n".join(svg), Path(out_png), width_px=2400)
+
+
 def generate_all_charts(
     bench_dir: str | Path = "data/bench_p6",
     out_dir: str | Path = "docs/charts",
@@ -845,12 +983,16 @@ def generate_all_charts(
     p2 = make_pareto_chart(data, od / "p6f_precision_diversity_pareto.png")
     p3 = make_beyond_ndcg_chart(data, od / "p6f_beyond_ndcg_bars.png")
     p4 = make_bayes_headroom_chart(data, od / "p6f_bayes_headroom.png")
-    return {
+    out = {
         "master_leaderboard": str(p1),
         "precision_diversity_pareto": str(p2),
         "beyond_ndcg_bars": str(p3),
         "bayes_headroom": str(p4),
     }
+    if (Path(bench_dir) / "results_1k_p6.json").exists():
+        p5 = make_1k_leaderboard_chart(bench_dir, od / "bench_1k_leaderboard.png")
+        out["bench_1k_leaderboard"] = str(p5)
+    return out
 
 
 if __name__ == "__main__":
