@@ -5,7 +5,7 @@ Local-first standalone audio music discovery engine (`src/eigenrhythm`).
 ## Directory Map
 - `src/eigenrhythm/`: CLI (`cli.py`), config (`config.py`), DB (`db.py`), device (`device.py`), fetch/find/sync.
   - `audio/`: chunks, quality, OMAR-RQ/MuQ-MuLan embedding, Colab bulk/DoRA helpers.
-  - `bench/`: corpora, baselines, fast eval, Phase 6/8 ablations, chart scripts.
+  - `bench/`: frozen `eval_harness.py` (with hard gates), corpora, baselines, fast eval, charts.
   - `encoder_v1/`: standalone two-tier foundation audio encoder, distillation, ONNX export.
   - `harvest/`: graph/history discovery, ListenBrainz CF, resolvers, `slskd`.
   - `ingest/`: library scan + Last.fm, ListenBrainz, Spotify, Takeout, Quod Libet, CSV lists.
@@ -30,7 +30,7 @@ Local-first standalone audio music discovery engine (`src/eigenrhythm`).
 - **Zero leakage**: fit scalers, whitening, fusion, calibrators, and conformal thresholds strictly on disjoint train/val folds, artists, and users; never tune on test users or unseen artists.
 - **Read-only datasets**: open `data/library.db` with `mode=ro`; never mutate `data/library.db`, `corpus.sqlite`, or `data/bench_p6/results_*.json`. Write new outputs under `data/<experiment>/`.
 - **Feature contract**: `dynamics[:, 8]` = `mix_db`.
-- **Sanity checks**: verify zero-grad (no dead params), codebook utilization (no collapse), and base-AUC parity before trusting or promoting runs.
+- **Eval harness & hard gates**: run all ML experiments via `bench/eval_harness.py` (`fit`/`score`/`latency_ms`) and pass `run_hard_gates(...)` (`assert_zero_leakage`, `assert_depth_variance_flat <= 1.05`, `assert_beats_placebo_and_null`, `assert_neural_health < 5%` dead grads / `> 70%` codebook util) before logging results or killing neural models.
 - **Standalone**: zero `seimei` coupling; keep paths/knobs in `config.toml` and secrets in `*_file` keys.
 - **Shared Colab**: never run `colab stop --all` or touch `[?]` sessions.
 - **HF cache**: `hisamiii/eigenrhythm-cache`.

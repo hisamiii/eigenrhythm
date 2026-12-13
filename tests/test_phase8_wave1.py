@@ -20,20 +20,16 @@ from eigenrhythm.model.phase8_wave1 import (
     GloPMLP500,
     HistoryCalibrator,
     InductiveLowRankCFProjector,
-    LHFUserRouter,
-    SplitConformalPoolSizer,
-    XViewRankFuser,
+    RidgeRankFuser,
     build_wave1_stage2_features,
     cap_feasible_lambdarank_loss,
     compute_ece,
     compute_ridge_posterior_std,
     compute_whitened_atypicality,
-    decoupled_within_artist_pick,
-    extract_user_router_features,
     measure_hubness_stats,
     mode_coverage_map_dpp_select,
     predict_glop_mlp500,
-    spherical_steer_skip,
+    remaster_dedup_capped_select,
     train_glop_mlp500,
     train_inductive_cf_projector,
     whiten_spectral_decay,
@@ -198,7 +194,7 @@ def test_a03_debiased_precision_gpop_and_variance_preserving_loo(tmp_path: Path)
     assert abs(std_deep - std_single) < 0.20
 
 
-def test_a08_atypicality_dbsn_and_a28_xviewrank() -> None:
+def test_a08_atypicality_dbsn_and_a28_ridgerank() -> None:
     rng = np.random.default_rng(19)
     # Construct anisotropic matrix with a clear hub vector + outliers
     X = rng.standard_normal((240, 32)).astype(np.float32)
@@ -219,27 +215,17 @@ def test_a08_atypicality_dbsn_and_a28_xviewrank() -> None:
     assert db_h["max_hub"] <= raw_h["max_hub"]
     assert db_h["k10_skew"] < raw_h["k10_skew"] + 0.5
 
-    # XViewRank / RidgeRank fit & fuse
+    # Clean RidgeRank fit & fuse (A28a)
     U, N = 24, 100
     v1 = rng.standard_normal((U, N)).astype(np.float32)
     v2 = rng.standard_normal((U, N)).astype(np.float32)
     tgts = [{0, 1, 2} for _ in range(U)]
-    # Make view 1 informative on targets {0, 1, 2}
     v1[:, :3] += 3.0
     pools = [np.arange(N, dtype=np.int64) for _ in range(U)]
-    fuser = XViewRankFuser.fit([v1, v2], tgts, pools, k_overlap=20, k_sample=40, l2_reg=10.0)
+    fuser = RidgeRankFuser.fit([v1, v2], tgts, pools, k_sample=40, l2_reg=10.0)
     assert fuser.base_weights[0] > fuser.base_weights[1]
-    fused = fuser.fuse([v1, v2], bonus_scale=0.5)
+    fused = fuser.fuse([v1, v2])
     assert fused.shape == (U, N) and np.all(np.isfinite(fused))
-
-    # LHFUserRouter
-    u_items = [(np.array([0, 1, 2, 3, 4], dtype=np.int64), np.ones(5, dtype=np.float32)) for _ in range(6)]
-    uf = extract_user_router_features(u_items, X, atyp)
-    assert uf.shape == (6, 4)
-    router = LHFUserRouter(4, 3, hidden=8)
-    w_r = router(torch.from_numpy(uf))
-    assert w_r.shape == (6, 3)
-    assert torch.allclose(w_r.sum(dim=-1), torch.ones(6), atol=1e-5)
 
 
 def test_a04_cap_feasible_lambdarank_glop_and_within_artist_pick() -> None:
@@ -270,10 +256,9 @@ def test_a04_cap_feasible_lambdarank_glop_and_within_artist_pick() -> None:
     preds = predict_glop_mlp500(model, X)
     assert preds.shape == (B, K) and np.all(np.isfinite(preds))
 
-    # Decoupled within-artist track picking with remaster dedup
+    # Remaster dedup + artist-capped slate selection (no forced w_within_audio)
     N = 12
     disc = np.array([5.0, 4.9, 4.8, 4.7, 4.0, 3.9, 3.0, 2.9, 2.0, 1.9, 1.0, 0.9], dtype=np.float32)
-    pure_a = np.array([0.1, 0.2, 5.0, 4.5, 1.0, 4.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0], dtype=np.float32)
     a_ids = np.array([0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4], dtype=np.int64)
     a_str = ["David Bowie"] * 4 + ["New Order"] * 2 + [f"Art {i}" for i in range(6)]
     t_str = [
@@ -285,16 +270,14 @@ def test_a04_cap_feasible_lambdarank_glop_and_within_artist_pick() -> None:
         "Bizarre Love Triangle",
         "T1", "T2", "T3", "T4", "T5", "T6",
     ]
-    picked = decoupled_within_artist_pick(
-        disc, pure_a, np.arange(N, dtype=np.int64), a_ids,
-        top_k=6, max_per_artist=2, w_within_audio=0.60,
-        artists_str=a_str, titles_str=t_str,
+    picked = remaster_dedup_capped_select(
+        disc, np.arange(N, dtype=np.int64), a_ids,
+        top_k=6, max_per_artist=2, artists_str=a_str, titles_str=t_str,
     )
     assert len(picked) == 6
     # Artist 0 should NOT pick both Starman (0) and Starman 2012 Remaster (1)!
     assert not (0 in picked and 1 in picked)
-    # Artist 0 should pick Moonage Daydream (2) due to strong pure_audio fit!
-    assert 2 in picked[:3]
+    assert 0 in picked and 2 in picked
 
 
 def test_a04_stage2_feature_builder_no_art_log_depth() -> None:
@@ -332,7 +315,7 @@ def test_a04_stage2_feature_builder_no_art_log_depth() -> None:
     assert np.all(np.isfinite(feats))
 
 
-def test_a05_posterior_calibration_conformal_dpp_spherical_and_lints() -> None:
+def test_a05_posterior_calibration_dpp_and_lints() -> None:
     rng = np.random.default_rng(31)
     N, D = 100, 24
     E = rng.standard_normal((N, D)).astype(np.float32)
@@ -358,15 +341,7 @@ def test_a05_posterior_calibration_conformal_dpp_spherical_and_lints() -> None:
     assert probs.shape == (n_cal,)
     assert compute_ece(probs, y_h) < 0.15
 
-    # 3. SplitConformalPoolSizer
-    uf = rng.standard_normal((40, 2))
-    ranks = [rng.integers(5, 400, size=8) for _ in range(40)]
-    sizer = SplitConformalPoolSizer.fit(uf, ranks, k_min=150, k_max=1200, k_budget=500)
-    ks = sizer.predict_k(uf)
-    assert ks.min() >= 150 and ks.max() <= 1200
-    assert abs(float(ks.mean()) - 500.0) < 25.0
-
-    # 4. Mode-Coverage MAP-DPP selection
+    # 3. Mode-Coverage MAP-DPP selection
     sc = rng.standard_normal(N).astype(np.float32)
     sel = mode_coverage_map_dpp_select(
         sc, np.arange(N, dtype=np.int64), E, arts,
@@ -375,19 +350,10 @@ def test_a05_posterior_calibration_conformal_dpp_spherical_and_lints() -> None:
     )
     assert len(sel) == 20
     assert len(set(sel.tolist())) == 20
-    # Artist cap=2 strictly respected
     _, cnts = np.unique(arts[sel], return_counts=True)
     assert int(cnts.max()) <= 2
 
-    # 5. Geodesic Spherical Steering moves vector strictly away from skipped direction while preserving norm
-    w_pos = rng.standard_normal(D).astype(np.float32)
-    neg_e = (w_pos[None, :] / np.linalg.norm(w_pos) + 0.2 * rng.standard_normal((3, D))).astype(np.float32)
-    w_st = spherical_steer_skip(w_pos, neg_e, strength=0.4)
-    assert math.isclose(float(np.linalg.norm(w_st)), float(np.linalg.norm(w_pos)), rel_tol=1e-4)
-    neg_mean = neg_e.mean(axis=0)
-    assert float(w_st @ neg_mean) < float(w_pos @ neg_mean)
-
-    # 6. EBRidgeLinTS exact Sherman-Morrison parity + impression fatigue
+    # 4. EBRidgeLinTS exact Sherman-Morrison parity + impression fatigue
     A = (E[:10].T @ E[:10]) + 5.0 * np.eye(D, dtype=np.float32)
     b = E[:10].sum(axis=0)
     ts = EBRidgeLinTS(A, b)

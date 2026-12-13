@@ -1,13 +1,10 @@
-"""Mechanical ML bug-gate invariant tests for Phase 8 Wave 1 (master b0acce7).
+"""Mechanical ML bug-gate invariant tests for promoted Wave 1 / Wave 2A modules.
 
-Verifies both classes of silent ML bugs:
+Verifies:
   1. Zero-leakage invariance: corrupting/permuting held-out artists changes train outputs by 0.0.
-  2. Shuffled-target null tests: randomizing targets drops RidgeRank, GloPMLP500, and Spherical
-     Steering to chance (~0.50 AUC / uniform weights).
+  2. Shuffled-target null tests: randomizing targets drops RidgeRank and GloPMLP500 to chance.
   3. 1-batch overfit and gradient-flow health for InductiveLowRankCFProjector and GloPMLP500.
-  4. Strict xfail(strict=True) executable reproducers for confirmed Wave-1 bugs (FEASE c0=0 leak,
-     A02b 1.5-Entmax dead gradients, A28b XViewRank cell-0 sampling bias, A04a CF-dropout unmasked
-     CF proxies, A04b 2-track artist swap degeneracy).
+  4. Verified bug fixes: FEASE c0=0 zero-leakage and complete CF-dropout proxy masking.
 """
 
 from __future__ import annotations
@@ -17,7 +14,6 @@ import math
 from pathlib import Path
 
 import numpy as np
-import pytest
 import torch
 
 from eigenrhythm.bench.eval_suite import fast_roc_auc
@@ -32,13 +28,10 @@ from eigenrhythm.model.phase8_wave1 import (
     AnchorBankDBSN,
     GloPMLP500,
     InductiveLowRankCFProjector,
-    XViewRankFuser,
-    _entmax15,
+    RidgeRankFuser,
     cap_feasible_lambdarank_loss,
-    decoupled_within_artist_pick,
     measure_hubness_stats,
     predict_glop_mlp500,
-    spherical_steer_skip,
     train_glop_mlp500,
     train_inductive_cf_projector,
 )
@@ -220,18 +213,18 @@ def test_zero_leakage_deql_l3ae_artgraph_precision_gpop_and_projector(tmp_path: 
     assert float(np.max(np.abs(emb1[~held_m] - emb2[~held_m]))) < 1e-5
 
 
-def test_shuffled_target_null_ridgerank_glop_and_spherical_steering() -> None:
-    """Shuffling targets must drive RidgeRank, GloPMLP500, and Spherical Steering to chance."""
+def test_shuffled_target_null_ridgerank_and_glop() -> None:
+    """Shuffling targets must drive RidgeRank and GloPMLP500 to chance."""
     rng = np.random.default_rng(13)
 
-    # 1. RidgeRank on random targets collapses to uniform or near-chance AUC (~0.50)
+    # 1. RidgeRank on random targets collapses to near-chance AUC (~0.50)
     U, N = 60, 120
     v1 = rng.standard_normal((U, N)).astype(np.float32)
     v2 = rng.standard_normal((U, N)).astype(np.float32)
     pools = [np.arange(N, dtype=np.int64) for _ in range(U)]
     null_tgts = [set(rng.choice(N, size=4, replace=False).tolist()) for _ in range(U)]
-    fuser = XViewRankFuser.fit([v1[:40], v2[:40]], null_tgts[:40], pools[:40], k_overlap=20, k_sample=40, l2_reg=20.0)
-    fused_te = fuser.fuse([v1[40:], v2[40:]], bonus_scale=0.0)
+    fuser = RidgeRankFuser.fit([v1[:40], v2[:40]], null_tgts[:40], pools[:40], k_sample=40, l2_reg=20.0)
+    fused_te = fuser.fuse([v1[40:], v2[40:]])
     aucs_rr = [
         fast_roc_auc(fused_te[i], np.isin(np.arange(N), list(null_tgts[40 + i])))
         for i in range(20)
@@ -258,24 +251,6 @@ def test_shuffled_target_null_ridgerank_glop_and_spherical_steering() -> None:
     p_null = predict_glop_mlp500(m_null, X_syn[120:])
     aucs_glop = [fast_roc_auc(p_null[i], Y_syn[120 + i] > 0) for i in range(40)]
     assert 0.38 <= float(np.mean(aucs_glop)) <= 0.62
-
-    # 3. Spherical Steering 5-fold OOF on random binary labels yields ~0.50 AUC
-    E = rng.standard_normal((200, 32)).astype(np.float32)
-    E /= np.linalg.norm(E, axis=1, keepdims=True)
-    w_pos = rng.standard_normal(32).astype(np.float32)
-    w_pos /= np.linalg.norm(w_pos)
-    folds = rng.integers(0, 5, size=200)
-    aucs_sp = []
-    for _ in range(10):
-        y_rand = rng.integers(0, 2, size=200).astype(bool)
-        oof = np.zeros(200, dtype=np.float32)
-        for fi in range(5):
-            vm = folds == fi
-            neg_e = E[(~vm) & (~y_rand)]
-            w_st = spherical_steer_skip(w_pos, neg_e, strength=0.40)
-            oof[vm] = E[vm] @ w_st
-        aucs_sp.append(fast_roc_auc(oof, y_rand))
-    assert 0.42 <= float(np.mean(aucs_sp)) <= 0.58
 
 
 def test_one_batch_overfit_and_gradient_health_wave1_modules() -> None:
@@ -369,46 +344,8 @@ def test_bug_fease_c0_zero_leaks_held_artist_audio(tmp_path: Path) -> None:
     assert float(np.max(np.abs(o1["svd_target"] - o2["svd_target"]))) == 0.0
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="Confirmed Wave-1 false-kill bug (phase8_wave1.py:658): -log(entmax15(z)_y) has >50% zero gradients instead of Fenchel-Young loss",
-)
-def test_bug_a02b_entmax15_nll_dead_gradients() -> None:
-    torch.manual_seed(7)
-    B = 384
-    za = torch.nn.functional.normalize(torch.randn(B, 384), dim=-1)
-    zb = torch.nn.functional.normalize(0.40 * za + math.sqrt(1.0 - 0.16) * torch.randn(B, 384), dim=-1)
-    sim = (za @ zb.T) * 14.0
-    sim.requires_grad_(True)
-    p = _entmax15(sim, dim=1)
-    loss = -(p.diagonal().clamp(min=1e-6).log()).mean()
-    loss.backward()
-    zero_grad_frac = float((sim.grad.diagonal() == 0.0).float().mean().item())
-    assert zero_grad_frac < 0.05
-
-
-def test_bug_a28b_xviewrank_cell0_sampling_bias_under_null() -> None:
-    rng = np.random.default_rng(7)
-    U, N = 80, 600
-    views = [rng.standard_normal((U, N)).astype(np.float32) for _ in range(4)]
-    pools = [np.arange(N, dtype=np.int64) for _ in range(U)]
-    null_tgts = [set(rng.choice(N, size=5, replace=False).tolist()) for _ in range(U)]
-    fuser = XViewRankFuser.fit(views, null_tgts, pools, k_overlap=100, k_sample=150, l2_reg=50.0, bonus_shrink=50.0)
-    # Under null random targets, overlap bonuses should be near 0.0, NOT uniformly negative!
-    assert float(np.mean(fuser.overlap_bonus[1:])) > -0.05
-
-
 def test_bug_a04a_cf_dropout_masks_all_cf_derived_features() -> None:
     masked_names = {WAVE1_S2_CLEAN_FEATURES[i] for i in WAVE1_CF_FEATURE_INDICES}
     assert "post_t_stat_z" in masked_names
     assert "stage1_gap_top1" in masked_names
     assert "post_sigma_z" in masked_names
-
-
-def test_bug_a04b_within_artist_two_track_zscore_degeneracy() -> None:
-    disc = np.array([10.0, 9.99, 5.0, 4.0], dtype=np.float32)
-    pure_aud = np.array([-5.0, +5.0, 0.0, 0.0], dtype=np.float32)
-    arts = np.array([0, 0, 1, 2], dtype=np.int64)
-    picked = decoupled_within_artist_pick(disc, pure_aud, np.arange(4), arts, top_k=2, max_per_artist=1, w_within_audio=0.35)
-    # Track 1 has a +10.0 audio advantage vs only -0.01 discovery gap, yet cannot win for any w < 0.50!
-    assert int(picked[0]) == 1
