@@ -677,3 +677,276 @@ The biggest non-obvious leaps often come from borrowing clean mathematical mecha
 3. **Sequential Conformal Adaptive `K_u` (`2610.12937`) + `Moirai 2.0` Multi-Quantile Head (`2511.11698`) + `STRM` 2-Layer Recursive Stage-2 Ranker (`2611.23677`) on `bench_p6` (100% Local CPU):** Directly attacks the `+0.50` Stage-2 Oracle Gap and `5x` ensemble cost with mathematical recall coverage guarantees and strong `R6` regularization!
 4. **`UltraMemV2` Continuous Tucker Residual Memory (`2508.18756` + `2611.00450`) on `bench_p6` Worst-100 & `Strict R6`:** Tests whether packing 100k+ continuous-keyed micro-scene residual slots into an `O(1)` lookup table cracks the `train_test_audio_cos = 0.0109` cultural-bridge wall with zero online CF lookup!
 5. **Middle-Block Looped Conformer (`2610.13809` + `2610.14252` Fixed-First Adaptive Depth) vs Static 12-Layer `encoder_v1`:** Clean iso-parameter / iso-FLOP ablation proving whether `2 + 4x3 + 2` middle-block looping makes `nano` (18M) and `base` (`~65M` looped) dominate static depth on dense polyphonic mixes!
+
+
+---
+
+# Part III: Round 3 Exhaustive Frontier Compendium (Uncharted 2026 Territories)
+
+**Scope of Part III:** Strictly zero overlap with the 140 verified arXiv papers already covered in Parts I and II, continuing to exclude In-Place TTT / continual-learning schemes, and pushing 2-3 hops deep across six remaining high-leverage 2026 frontiers: (5) Non-Euclidean / Hyperbolic / Lorentz / Entailment & Asymmetric Geometry, (6) Acoustic-Manifold Graphs, Hypergraphs, Cellular Sheaves & Zero-CF Label Propagation, (7) 2026 Contrastive Debiasing, Spectral Matryoshka & Multi-Positive Geometry, (8) Continuous-Time Point Processes, Holographic SSMs & Session Intent Dynamics, (9) Zero-Metadata Audio Physics (Mastering/FX DNA, Whisper Lyric Semantics, Harmonic Circuits & Spatial MAE), and (10) Pure Wild-Card Cross-Domain 2026 Breakthroughs (Causal Popularity Proofs, Condorcet-to-Nash Intransitive Ranking, Wavelet/Fourier Front-Ends, Information-Bottleneck Concept Heads & Overlap-Conditioned Rank Fusion).
+
+---
+
+## 14. Pillar 5: Non-Euclidean, Hyperbolic, Lorentz, Entailment & Asymmetric Geometry (2026 SOTA)
+
+Music taxonomies and underground scenes are inherently **exponentially branching trees and asymmetric partial orders** (`electronic -> hardcore -> UK hardcore / J-core -> makina`, and *"loving obscure artist X entails loving parent scene Y, while loving mainstream pop Y does NOT entail loving obscure X"*). Flat Euclidean/hyperspherical inner products are symmetric and suffer exponential volume distortion on deep trees.
+
+### P5.1. `HypRQ-VAE` (ICML 2026) & `BusemannFormer` (NeurIPS 2026) & `HexFormer` (Jan 2026)
+- **2026 Citations & Sources:**
+  - **HypRQ-VAE:** Zhang et al., *"Hyperbolic RQ-VAE enhanced Generative Recommendation with Differential-Length Codebook Strategy"*, ICML 2026 - [arXiv:2609.03369](https://arxiv.org/abs/2609.03369)
+  - **BusemannFormer:** Yao et al., *"BusemannFormer: Horospherical Self-Attention for Hyperbolic Graph Transformers"*, Nov 2026, NeurIPS 2026 - [arXiv:2611.27167](https://arxiv.org/abs/2611.27167)
+  - **HexFormer:** Alyoussef et al., *"HexFormer: Hyperbolic Vision Transformer with Exponential Map Aggregation"*, Jan 2026 - [arXiv:2601.19849](https://arxiv.org/abs/2601.19849)
+  - **Text Has Curvature:** Grover & Meta, ICML 2026 - [arXiv:2602.13418](https://arxiv.org/abs/2602.13418)
+- **What Changed vs 2024-2025:** Early hyperbolic neural nets suffered from unstable Mobius centroid averaging and fixed-depth codebooks. In 2026, **`HypRQ-VAE` (ICML 2026)** paired hyperbolic residual quantization with **differential-length codebooks** (short codes near the hyperbolic origin for broad mainstream genres, deep codes near the boundary for hyperspecific underground scenes!), while **`BusemannFormer` (NeurIPS 2026)** replaced unstable hyperbolic centroids with **Horospherical Self-Attention (HSA)** using closed-form Busemann depth functions!
+- **Concrete Transfer to `eigenrhythm`:**
+  - Upgrade Part I's Semantic ID head (`AST`/`DIGER`) to a **Lorentz-space Differential-Length `HypRQ-VAE` head** (`2609.03369`): tracks naturally self-organize by **specificity radius `r`** (mainstream pop near origin, obscure `Q1` underground micro-scenes near boundary!), giving `eigenrhythm` both a tree-exact discrete ID AND a continuous **hyperbolic specificity radius** directly attacking **B4 (`Q1` underground `-28%` R@200 gap)**!
+- **Open Risks:** Hyperbolic operations near the boundary (`||x|| -> 1`) require `fp32` clamping (keep Lorentz coordinates `fp32` in the tiny 64-d head while keeping the Conformer INT8).
+
+### P5.2. `Hyper3-CLIP` + `HyperAlign` Entailment Cones & The Late-2026 Hyperbolicity Collapse Warning
+- **2026 Citations & Sources:**
+  - **Hyper3-CLIP:** *"Hyper3-CLIP: Hierarchy-Conditioned Hyperbolic Vision-Language Training"*, Aug 2026 - [arXiv:2608.29313](https://arxiv.org/abs/2608.29313)
+  - **HyperAlign:** *"HyperAlign: Hyperbolic Entailment Cones for Adaptive Text-to-Image Alignment Assessment"*, Jan 2026 - [arXiv:2601.04614](https://arxiv.org/abs/2601.04614)
+  - **Critical Late-2026 Audit:** *"How Hyperbolic Are Hyperbolic Vision-Language Models?"*, Nov 2026 - [arXiv:2611.13384](https://arxiv.org/abs/2611.13384)
+- **What Changed vs 2024-2025:** `2611.13384` (Nov 2026) exposed a crucial failure mode in 2024-2025 hyperbolic CLIPs (`MERU`, `HyCoCLIP`): under standard training, their exponential maps collapse near the origin and behave almost identically to Euclidean dot products! **`Hyper3-CLIP` (`2608.29313`)** and **`HyperAlign` (`2601.04614`)** fix this by enforcing **explicit multi-granular global-local-part entailment cones**!
+- **Concrete Transfer to `eigenrhythm`:**
+  - Train a tiny Lorentz Entailment Head on `encoder_v1` enforcing the **true physical containment hierarchy of music**: `individual stem (drums/vocals) < 15s chunk < full track < artist centroid < micro-scene / text vibe`!
+  - Enables **asymmetric entailment queries** in `find --vibe`: searching `"hardcore"` retrieves its entire entailment cone (`J-core`, `UK hardcore`, `gabber`, `makina`), while searching `"fast euphoric supersaw makina"` stays razor-tight near the boundary!
+- **Open Risks:** Per `2611.13384`, must actively monitor **Gromov delta-hyperbolicity & radius variance** during training so the Lorentz map never collapses to flat Euclidean space!
+
+### P5.3. `AsymRec` (`2605.14512`) & Geometric Hubness Asymmetry (`2606.28330`)
+- **2026 Citations & Sources:**
+  - **AsymRec:** *"Asymmetric Generative Recommendation via Kronecker Residual Bridge and Multi-Faceted Hierarchical Quantization"*, May 2026 - [arXiv:2605.14512](https://arxiv.org/abs/2605.14512)
+  - **Geometric Hubness & Asymmetry:** *"Geometric Hubness and Asymmetry in High-Dimensional Spaces"*, Jun 2026 - [arXiv:2606.28330](https://arxiv.org/abs/2606.28330)
+- **Concrete Transfer to `eigenrhythm`:**
+  - `2606.28330` proves why high-dimensional kNN graphs suffer severe **asymmetric hubness** (certain generic "centroid" tracks appear in everyone's Top-200 while niche tracks are unreachable), mathematically explaining why `p6g` needed `12% CSLS` alongside `EB-Ridge`!
+  - `AsymRec` (`2605.14512`) decouples **continuous dense history inputs** from **multi-faceted discrete quantized target outputs** via a **Kronecker Residual Bridge (KRB)**, eliminating the symmetry bottleneck and reducing popularity hubness without re-encoding the static gallery catalog!
+- **Expected Upside:** Higher `Catalog Coverage@20` (`32.4% -> 45%+`) and lower `Gini@20` while protecting `Cold NDCG@20` (**B4**).
+- **Open Risks:** Asymmetric user/gallery calibration must be tuned strictly on unseen artists (`Strict R6`) so asymmetric biases don't memorize warm hubs.
+
+---
+
+## 15. Pillar 6: Acoustic-Manifold Graphs, Hypergraphs, Cellular Sheaves & Zero-CF Label Propagation (2026 SOTA)
+
+**Key Architectural Insight:** `eigenrhythm` strictly forbids test-time collaborative-filtering track IDs (`Strict R6`). However, the **pure-audio multi-view kNN / hypergraph manifold across all 10k-100k catalog tracks** uses ZERO CF IDs and is 100% legal at inference time! Right now `eigenrhythm` scores every candidate inductively (one track at a time against a user vector), throwing away the **curved multi-hop acoustic manifold** connecting catalog tracks!
+
+### P6.1. `PolyNSD` (`2512.00242`), `DNSD` (`2605.19021`) & `HetSheaf` (`2409.08036`): Cellular Sheaf Diffusion on Zero-CF Audio Graphs
+- **2026 Citations & Sources:**
+  - **PolyNSD:** *"Polynomial Neural Sheaf Diffusion: A Spectral Filtering Approach on Cellular Sheaves"*, Dec 2025 / 2026 - [arXiv:2512.00242](https://arxiv.org/abs/2512.00242) (fast degree-`K` Chebyshev polynomial recurrence with lightweight diagonal restriction maps - **zero SVD overhead!**)
+  - **DNSD:** *"Deep Neural Sheaf Diffusion"*, May 2026 - [arXiv:2605.19021](https://arxiv.org/abs/2605.19021) (replaces vanishing sheaf Laplacian with gated normalized sheaf adjacency to prevent oversmoothing!)
+  - **HetSheaf:** *"Heterogeneous Sheaf Neural Networks"* - [arXiv:2409.08036](https://arxiv.org/abs/2409.08036) (`10x` fewer params on heterogeneous recommendation graphs!)
+- **What Changed vs Standard GNNs / Naive Label Propagation:** Naive kNN label propagation fails on music audio graphs because music graphs are **heterophilic** (Track A and Track B share identical 140 BPM breakbeats along a `drums` edge, yet Track B has harsh screaming vocals the user hates!). Cellular Sheaf Diffusion (`PolyNSD` / `HetSheaf`) attaches lightweight **learned diagonal restriction maps `F_{u->e}`** per edge type (`drums-kNN`, `harmony-kNN`, `mulan-kNN`, `cf-kNN`), transporting user preference vectors **only along compatible acoustic subspaces** while blocking incompatible ones!
+- **Concrete Transfer to `eigenrhythm`:**
+  - Pre-build a **100% Audio-Only Multi-View Sparse kNN Graph** (`k=15` neighbors per track across 4 views: `cf_emb`, `mulan_emb`, `drums+bass`, `vocals+other`) over the local catalog (`10k-100k` tracks).
+  - Given user `u`'s `L` played (+) and skipped (-) tracks as seed signals on the graph, run a **`PolyNSD` degree-`K=3` polynomial sheaf diffusion pass** (`<3 ms` sparse SpMV on CPU!) to propagate signed taste across **2-3 curved acoustic hops** (e.g., smoothly bridging `ambient -> IDM -> microhouse` even when direct 1-hop cosine is near zero, while blocking vocal clashes via diagonal restriction maps)!
+- **Expected Upside:** Directly attacks **B2** (multi-hop bridges on zero-CF catalogs!) and **B4** (`electronic` & `Q1` obscure tracks where direct linear dot products fail) with zero test-time CF IDs!
+- **Open Risks:** Sparse hub edges can still leak mainstream pop into obscure subgraphs unless edges are symmetrically CSLS/mutual-kNN pruned before sheaf diffusion!
+
+### P6.2. `HyVol` (`2609.15320`, Sep 2026) & `Hyper-M2RAG` (`2608.16628`, Aug 2026): Hypergraph Gramian-Volume Retrieval
+- **2026 Citations & Sources:**
+  - **HyVol:** *"Hypergraph-Regularized Gramian Volumes for Multimodal Retrieval"*, Sep 2026 - [arXiv:2609.15320](https://arxiv.org/abs/2609.15320)
+  - **Hyper-M2RAG:** *"Hyper-M2RAG: Multimodal Hypergraph Retrieval-Augmented Generation"*, Aug 2026 - [arXiv:2608.16628](https://arxiv.org/abs/2608.16628)
+  - **GFM-RAG / GraFPrint:** [arXiv:2502.01113](https://arxiv.org/abs/2502.01113); [arXiv:2501.12035](https://arxiv.org/abs/2501.12035)
+- **What Changed vs Pairwise Cosine:** Pairwise cosine (`cos(a, b)`) only measures 2-way agreement. **`HyVol` (Sep 2026)** computes the **Gramian Volume (`sqrt(det(G))`)** spanned by `M` modalities simultaneously, regularized over **multi-way semantic hyperedges** (connecting tracks sharing a joint combination of tempo, key, instrumentation, album, or session co-listen!). Minimizing Gramian volume aligns **all `M` views (audio mix + 4 stems + `CLAP2` + `MuQ-MuLan` + `cf_emb`) simultaneously** rather than summing conflicting pairwise cosines!
+- **Concrete Transfer to `eigenrhythm`:**
+  - Replace the sum of pairwise cosine terms in `encoder_v1` Stage-1/Stage-2 alignment with a **Gramian Volume loss (`HyVol`)** across `(stream_mix, mulan_emb, clap2_emb, cf_emb)` regularized over session/album hyperedges!
+  - In Stage-2 Reranking, compute the **Gramian Volume** between `[user_taste_vec, candidate_cf, candidate_mulan, candidate_best_stem]` as a 1-scalar **multi-modal consensus feature** (low volume = all modalities agree the candidate fits!).
+- **Expected Upside:** Cleaner multi-modal agreement scoring in Stage-2 and stronger multi-teacher geometry in `encoder_v1`.
+- **Open Risks:** Determinant computation on noisy/collinear modalities needs Tikhonov jitter (`det(G + eps * I)`) for numerical stability.
+
+---
+
+## 16. Pillar 7: 2026 Contrastive Learning, Spectral Matryoshka, False-Negative Cancellation & Self-Distillation
+
+### P7.1. `SpecMRL` (`2610.26824`, Oct 2026) & `CSR / CSRv2` (`2503.01776`, ICLR 2026) & `MIPIC` (`2604.24374`, ACL 2026)
+- **2026 Citations & Sources:**
+  - **SpecMRL:** *"SpecMRL: Redesign Matryoshka Representation Learning within Parametric Spectrum"*, Oct 2026 - [arXiv:2610.26824](https://arxiv.org/abs/2610.26824)
+  - **CSR / CSRv2:** *"Beyond Matryoshka: Revisiting Sparse Coding for Adaptive Representation"*, ICLR 2026 - [arXiv:2503.01776](https://arxiv.org/abs/2503.01776)
+  - **MIPIC:** *"MIPIC: Matryoshka Representation Learning via Self-Distilled Intra-Relational Alignment and Progressive Information Chaining"*, Apr 2026, ACL Findings - [arXiv:2604.24374](https://arxiv.org/abs/2604.24374)
+- **What Changed vs `encoder_v1` v1.1 Standard MRL:** `encoder_v1` v1.1 literally just added standard coordinate-space Matryoshka `[64, 128, 256]` on `cf_emb`.
+  - **`SpecMRL` (Oct 2026)** proves arbitrary coordinate-prefix ordering is severely suboptimal: ordering prefix readouts inside a **learned parametric spectral basis** lets **`d=128` beat full `d=256` baseline performance!**
+  - **`CSR / CSRv2` (ICLR 2026)** replaces dense MRL truncation with a tiny **post-hoc Contrastive Sparse Autoencoder (`k`-sparse top-`k` activations)** over *frozen* embeddings - beating MRL in BOTH retrieval accuracy and CPU speed (sparse inverted-index scoring!) with **zero backbone retraining!**
+  - **`MIPIC` (`2604.24374`)** uses **top-`k` CKA intra-relational self-distillation** from `d=256 -> d=64` so the 64-d coarse vector preserves exact neighborhood rankings of the 256-d full vector!
+- **Concrete Transfer to `eigenrhythm`:**
+  1. **Zero-Retrain CPU Test (`CSR` `2503.01776`):** Fit a lightweight Top-`k=32` `CSR` sparse coder over existing frozen `bench_p6` (`CLAP2-L + MuQ-MuLan + OMAR-RQ`) vectors to test whether sparse interpretable audio atoms beat dense 512-d vectors on `electronic` & `Q1`!
+  2. **Phase 7 Upgrade (`SpecMRL` + `MIPIC`):** Upgrade `cf_emb`'s `[64, 128, 256]` MRL loss with `SpecMRL` spectral basis ordering + `MIPIC` top-`k` CKA self-distillation (`d256 -> d64`), making the `~63 MiB` / 1M-track 64-d coarse index near-lossless!
+- **Open Risks:** `CSR` sparse inverted indexes require careful posting-list pruning when `k` exceeds 64 active atoms per track.
+
+### P7.2. `FALCON` (`2505.11192`), `SigLIP` Global Minimizers (`2509.18552`) & Multi-Positive `LSEPair` (`2602.12727`)
+- **2026 Citations & Sources:**
+  - **SigLIP 2:** Tschannen et al. (Google DeepMind) - [arXiv:2502.14786](https://arxiv.org/abs/2502.14786)
+  - **FALCON:** *"FALCON: False-Negative Aware Learning of Contrastive Negatives in Vision-Language Alignment"*, CVPR - [arXiv:2505.11192](https://arxiv.org/abs/2505.11192) (explicitly validated inside `SigLIP 2`!)
+  - **GloFND:** *"Discovering Global False Negatives On the Fly"* - [arXiv:2502.20612](https://arxiv.org/abs/2502.20612)
+  - **Sigmoid Contrastive Theory:** Bangachev et al., *"Global Minimizers of Sigmoid Contrastive Loss"*, updated 2026 - [arXiv:2509.18552](https://arxiv.org/abs/2509.18552)
+  - **Multi-Positive Dense Retrieval:** B. Wang et al., *"Training Dense Retrievers with Multiple Positive Passages"*, Feb 2026 - [arXiv:2602.12727](https://arxiv.org/abs/2602.12727) (`LSEPair` / `SumMargLH`); also `QCMP-CL` ([arXiv:2605.11707](https://arxiv.org/abs/2605.11707)) and `RankGR` ([arXiv:2602.05739](https://arxiv.org/abs/2602.05739))
+- **Concrete Transfer to `eigenrhythm`:**
+  - Right now `encoder_v1` Stage-2 (`Stage2SigLIPTasteLoss`) only masks *same-artist* off-diagonal pairs, treating **different artists from the exact same underground scene inside the batch as hard negatives** (massive false-negative corruption!).
+  - Plug **`FALCON`'s adaptive false-negative scheduler (`2505.11192`)** + **`LSEPair` multi-positive objective (`2602.12727`)** directly into `Stage2SigLIPTasteLoss` (using frozen Stage-1 audio similarity + 2-hop ListenBrainz co-occurrence to identify and down-weight false negatives on the fly!) and initialize `(temperature, bias)` using `2509.18552`'s exact global-minimizer constellation scaling!
+- **Expected Upside:** Cleaner Stage-2 collaborative geometry, preventing same-scene underground artists from being pushed apart (**B4** `Q1` & `electronic`).
+- **Open Risks:** Over-aggressive false-negative masking can accidentally excuse true hard negatives (same genre, disliked style); calibrate threshold on disjoint internal val!
+
+### P7.3. `RankUp` (`2604.01531`, Tencent), `SDE` (`2602.09066`), `Bootleg` (`2603.15553`) & ICML 2026 Multimodal Alignment-Uniformity Decoupling
+- **2026 Citations & Sources:**
+  - **RankUp:** J. Chen et al. (Tencent), *"RankUp: Towards High-rank Representations for Large Scale Recommender Systems"*, Apr 2026 - [arXiv:2604.01531](https://arxiv.org/abs/2604.01531)
+  - **SDE:** *"Spectral Disentanglement and Enhancement: A Dual-domain Contrastive Framework"*, Feb 2026 - [arXiv:2602.09066](https://arxiv.org/abs/2602.09066)
+  - **Bootleg:** S. C. Lowe et al., *"Self-Distillation of Hidden Layers for Self-Supervised Representation Learning"*, Mar 2026 - [arXiv:2603.15553](https://arxiv.org/abs/2603.15553)
+  - **ICML 2026 Alignment-Uniformity Theory:** Y. Cai et al., *"The Geometric Mechanics of Contrastive Representation Learning"*, Jan 2026, ICML 2026 - [arXiv:2601.19597](https://arxiv.org/abs/2601.19597); W. Yin et al., *"Towards Uniformity and Alignment for Multimodal Representation Learning"*, Feb 2026, ICML 2026 - [arXiv:2602.09507](https://arxiv.org/abs/2602.09507)
+  - **ASPECT:** Z. Li et al., *"Robust Graph Representation Learning via Adaptive Spectral Contrast"*, Apr 2026 - [arXiv:2604.01878](https://arxiv.org/abs/2604.01878)
+- **Concrete Transfer to `eigenrhythm`:**
+  - **`RankUp` (`2604.01531`)** cures dimensional collapse in deep recommender networks via **randomized permutation feature splitting** + effective-rank monitoring - directly applicable to `encoder_v1`'s `cf_emb` bottleneck AND `MLP500`/`SetRankV2` hidden representations!
+  - **`SDE` (`2602.09066`) + `2602.09507` (ICML 2026)** decouples conflicting alignment vs uniformity gradients across multimodal spaces (`audio <-> text <-> CF`) via SVD spectral partitioning, preventing narrow-cone collapse without post-hoc whitening!
+  - **`Bootleg` (`2603.15553`)** lets `encoder_v1` self-distill from multiple internal hidden layers simultaneously on unlabeled FMA/Jamendo audio without extra teacher cost!
+- **Open Risks:** SVD inside every training batch adds GPU compute -> run `SDE` spectral partitioning asynchronously every `N=20` steps or via randomized power iteration.
+
+---
+
+## 17. Pillar 8: Continuous-Time Point Processes, Holographic SSMs & Multi-Horizon Session Dynamics (2026 SOTA)
+
+`eigenrhythm` currently summarizes a user's multi-year timestamped history with one hardcoded cognitive formula (`ACT-R` `d=0.5` with 12h cap) and `<30 min` flat session pairs. Real listening exhibits **irregular continuous-time bursts (album binges vs shuffle exploration), periodic daily/weekly rituals, and multi-horizon intent shifts**.
+
+### P8.1. `FIM-PP` (`2509.24762`, ICLR 2026): In-Context Foundation Inference for Temporal Point Processes (Superseding Fixed ACT-R!)
+- **2026 Citation:** *"In-Context Learning of Temporal Point Processes with Foundation Inference Models"*, ICLR 2026 - [arXiv:2509.24762](https://arxiv.org/abs/2509.24762)
+- **What Changed vs Fixed ACT-R (`d=0.5`):** `ACT-R` assumes every user and every song decays with the exact same static power law `t^-0.5`. **`FIM-PP` (ICLR 2026)** is a pretrained **Foundation Inference Model for Hawkes / Temporal Point Processes**: given ANY user's irregular timestamped `(timestamp, item_cluster, play_vs_skip)` event stream in-context, it performs **zero-shot amortized Bayesian TPP inference** with zero per-user training!
+- **Concrete Transfer to `eigenrhythm`:**
+  - Replace hardcoded `ACT-R` base-level activation with a tiny **In-Context Hawkes/TPP Weighter (`MusicFIM-PP`)** pretrained on synthetic + real ListenBrainz timestamp streams:
+    - Automatically distinguishes **short-term self-exciting album binges** (intense 2-hour loop that saturates tomorrow) vs **persistent steady-state core favorites** (replayed 2x/month for 3 years) vs **abandoned past eras** (zero plays in 18 months)!
+    - Outputs **horizon-conditioned taste weights** `w_u(i, delta_t)` for BOTH immediate next-song radio (`delta_t = 5 min`) AND weekly discovery crates (`delta_t = 7 days`)!
+- **Expected Upside:** Major lift on chronological evaluation (`overall_chrono`), `rediscover` crates, and live `library.db` scrobble streams where timestamp geometry carries massive signal!
+- **Open Risks:** Static ListenBrainz snapshot benchmarks without fine timestamps won't capture its full gain; benchmark primarily on `overall_chrono` and timestamped `Last.fm`/`Spotify` histories.
+
+### P8.2. `HoloMambaRec` (`2601.08360`, Jan 2026) + Personalization Token Compression (`2601.03479`) + `DACT` (`2603.29705`)
+- **2026 Citations & Sources:**
+  - **HoloMambaRec:** A. Parthasarathy et al., *"HoloMambaRec: Scalable Sequential Recommendation under Latency and Memory Constraints"*, Jan 2026 - [arXiv:2601.08360](https://arxiv.org/abs/2601.08360)
+  - **Personalization Token Compression:** *"Efficient Long-Term User Interest via Personalization"*, Jan 2026, ICDM - [arXiv:2601.03479](https://arxiv.org/abs/2601.03479)
+  - **DACT:** *"DACT: Drift-Aware Continual Tokenization for Generative Recommendation"*, Mar 2026 - [arXiv:2603.29705](https://arxiv.org/abs/2603.29705)
+  - **Cross-Channel Session Intent:** *"From Clicks to Intent"*, Jun 2026 - [arXiv:2606.26277](https://arxiv.org/abs/2606.26277)
+- **Concrete Transfer to `eigenrhythm`:**
+  - **`HoloMambaRec` Holographic Binding (`2601.08360`):** Instead of concatenating `(cf_emb, mulan_emb, stem_summary, time_of_day, play_vs_skip_role, completion_ratio)` into a bloated 2048-d vector, bind them via **parameter-free FFT circular convolution (`F^-1(F(a) * F(b))`)** into ONE compact 256-d holographic vector fed into a linear-time Mamba/SSM session encoder!
+  - **Dual-Horizon Token Split (`2601.03479`):** Compress a user's multi-year history (`L=500..5000`) into `K=8` learned long-term personalization tokens concatenated directly with the exact **last 16 plays/skips** (`<30 min` album-binge vs shuffle session context), giving Stage-2 simultaneous micro-session sensitivity and macro-taste memory at constant `O(1)` latency!
+- **Expected Upside:** Unifies multi-year taste + live 30-minute session intent (e.g., *coding-ambient mode* vs *gym-hardcore mode*) in `<2 ms` on CPU!
+- **Open Risks:** Circular-convolution binding introduces cross-talk noise if too many roles (>4) are superimposed without clean role keys.
+
+---
+
+## 18. Pillar 9: Deep Audio-Derived Musical Physics & Multimodal Extraction (2026 SOTA)
+
+Zero metadata required - extracting **production/mastering DNA, vocal lyric semantics & language, harmonic circuits, and 3D stereo soundstage** directly from raw waveforms attacks `eigenrhythm`'s deepest content blind spots (`hiphop_rnb` 1.49x over-represented in worst-100, `electronic` 0.0222 pure audio, within-artist skips 0.5821):
+
+### P9.1. `TAPE` (`2610.40759`, Oct 2026) & `Fx-Encoder++` (`2507.02273`) & `Sequential Stem Blending` (`2608.05506`): Production & Mastering DNA
+- **2026 Citations & Sources:**
+  - **TAPE:** *"TAPE: Learning General Audio Effect Representations"*, Oct 2026 - [arXiv:2610.40759](https://arxiv.org/abs/2610.40759) (extracts EQ, compression, waveshaping/saturation, and reverb chain embeddings directly from reference audio in 1 forward pass!)
+  - **Fx-Encoder++:** *"Fx-Encoder++: Extracting Instrument-Wise Audio Effects Representations from Mixtures"* - [arXiv:2507.02273](https://arxiv.org/abs/2507.02273)
+  - **Sequential Stem Blending:** *"Rethinking Automatic Music Mixing as Sequential Stem Blending"*, Aug 2026 - [arXiv:2608.05506](https://arxiv.org/abs/2608.05506)
+- **Concrete Transfer to `eigenrhythm`:**
+  - Listeners across shoegaze, lo-fi hip-hop, analog techno, black metal, and audiophile jazz often share fierce preferences for **production/mastering aesthetics** (tape saturation, cavernous plate reverb, heavy sidechain pumping, brickwalled vs dynamic mastering) across completely unrelated genres!
+  - Distill `TAPE` (`2610.40759`) / `Fx-Encoder++` (`2507.02273`) offline into a compact **`fx_dna_32` serving head** inside `encoder_v1` (zero extra inference cost!). Note: compute `fx_dna_32` BEFORE codec augmentation or make it invariant strictly to lossy bitrate while preserving EQ/reverb/compression/saturation!
+- **Expected Upside:** Adds an orthogonal **mix-engineering / sonic-aesthetic axis** boosting within-artist skip discrimination (**B3**) and cross-genre underground discovery (**B2**, **B4 `electronic`/`rock_indie`**)!
+- **Open Risks:** Must prevent `fx_dna_32` from overfitting mastering era/loudness shortcuts (normalize loudness to `-20 dBFS` as `encoder_v1` v1.1 already does!).
+
+### P9.2. `WEALY` (`2510.08176`, ICASSP 2026): Whisper Decoder Embeddings for Zero-ASR Audio Lyric & Language Semantics
+- **2026 Citation:** Mancini et al., *"WEALY: Leveraging Whisper Embeddings for Audio-based Lyrics Matching"*, ICASSP 2026 - [arXiv:2510.08176](https://arxiv.org/abs/2510.08176)
+- **Delta vs Explicit Lyrics ASR:** Running full ASR + LLM lyric pipelines is slow, breaks on multilingual/screamed vocals, and hallucinates wildly on instrumentals. **`WEALY` (ICASSP 2026)** bypasses transcription completely by extracting **frozen Whisper decoder hidden states** directly from vocal chunks to build contrastive **audio-based semantic lyric embeddings**!
+- **Concrete Transfer to `eigenrhythm`:**
+  - `hiphop_rnb` is **`1.49x` over-represented in `eigenrhythm`'s worst-100 acoustic-disconnect failures** (`BENCHMARK_1K_FAILURE_AUDIT.md`)! Why? Because hip-hop, indie folk, J-pop/J-rock, and singer-songwriter fans connect tracks via **language, lyrical theme, slang, and vocal flow/cadence** even when the instrumental beat changes completely!
+  - Offline during Stage-1 distillation, run `Whisper` (or `HeartTranscriptor` from Part I) strictly on chunks gated by `stem_active[:, vocal] > 0.3` (zero instrumental hallucination!) and distill `WEALY` decoder embeddings into a compact **`lyric_emb_128` head** inside `encoder_v1`!
+- **Expected Upside:** Directly attacks **B2 (Worst-100 `hiphop_rnb` 1.49x failure regime!)** AND enables implicit language/cadence matching (`Japanese vs English vs Spanish vocals`) with zero metadata or external lyric APIs!
+- **Open Risks:** Masked loss strictly when `stem_active[:, vocal] > 0.3` is mandatory so instrumental tracks never train noisy Whisper hallucinations into `lyric_emb_128`.
+
+### P9.3. `ChordNet` (`2602.19778`), `Harmonic Circuit` (`2611.11142`), `MusicSTAR` (`2611.16937`) & `GRAM`/`AudioSphere` Stereo MAE
+- **2026 Citations & Sources:**
+  - **ChordNet:** Phan et al., *"Enhancing Automatic Chord Recognition via Pseudo-Labeling and Knowledge Distillation"*, Feb 2026 - [arXiv:2602.19778](https://arxiv.org/abs/2602.19778)
+  - **Harmonic Circuit:** *"Harmonic Circuit: Chord Progression Lies in a Sparse Principal Information Flow"*, Nov 2026 - [arXiv:2611.11142](https://arxiv.org/abs/2611.11142)
+  - **MusicSTAR:** *"MusicSTAR: Structure-Aware Temporal Attention Routing"*, Nov 2026 - [arXiv:2611.16937](https://arxiv.org/abs/2611.16937) (explicit groove/pace perceptual routing) & *"Can Music Generation Models Tap Along?"* ([arXiv:2611.06346](https://arxiv.org/abs/2611.06346))
+  - **GRAM & AudioSphere (Spatial Audio MAE):** *"GRAM: Spatial General-Purpose Audio Representation Models"* ([arXiv:2506.00934](https://arxiv.org/abs/2506.00934)); *"AudioSphere: Towards Self-Supervised Spatial Audio Representation Models"*, Nov 2026 - [arXiv:2611.09275](https://arxiv.org/abs/2611.09275)
+- **Concrete Transfer to `eigenrhythm`:**
+  - **Joint Stereo Mid/Side Intensity Masking (`AudioSphere` `2611.09275` + `GRAM` `2506.00934`):** `encoder_v1` already computes stereo Mid + Side log-Mel! Adding `AudioSphere`'s **joint spatiotemporal + stereo-intensity masking** auxiliary SSL objective teaches `encoder_v1` true stereo soundstage imaging, panning choreography, and room depth (zero extra serving params!).
+  - **Harmonic Progression & Groove Distillation (`ChordNet` `2602.19778` + `Harmonic Circuit` `2611.11142`):** Distill frame-level chord-transition entropy & groove syncopation profiles directly into `encoder_v1`'s `other`/`bass`/`trajectory_6` heads!
+- **Open Risks:** Stereo spatial cues drop to zero on mono-only 30s previews; maintain exact mono invariance (`side = 0`) via random mono fold-down augmentation (`augs.py`).
+
+---
+
+## 19. Pillar 10: Pure Wild-Card Cross-Domain 2026 Breakthroughs (Causal, Game AI, Information Theory, Wavelets & Rank Fusion)
+
+### P10.1. `XViewRank` (`2610.20122`, Oct 2026) & `RidgeRank` (`2609.34192`, Sep 2026): Overlap-Conditioned & Closed-Form Rank Fusion
+- **2026 Citations & Sources:**
+  - **XViewRank:** *"XViewRank: Overlap-Conditioned Score Fusion for Multi-View Retrieval"*, Oct 2026 - [arXiv:2610.20122](https://arxiv.org/abs/2610.20122)
+  - **RidgeRank:** *"RidgeRank"*, Sep 2026 - [arXiv:2609.34192](https://arxiv.org/abs/2609.34192) (closed-form score fusion rules + shallow linear readouts recovering missing relevance signals dynamically!)
+- **Concrete Transfer to `eigenrhythm` (Immediate Zero-GPU CPU Experiment!):**
+  - Instead of linear blending (`0.88 * EB-Ridge + 0.12 * CSLS`) or static RRF across heterogeneous Stage-1 views (`EB-Ridge`, `CSLS`, `Pure Audio`, `LEMUR` multi-stream, `PolyNSD` sheaf diffusion), **`XViewRank` (`2610.20122`)** conditions the fusion weight on **exact candidate view-overlap patterns** (a candidate surfacing simultaneously in BOTH `EB-Ridge` AND `Pure Audio` AND `Sheaf Diffusion` receives a calibrated non-linear consensus boost, whereas single-view candidates are weighted by that view's reliability!).
+  - Pair with **`RidgeRank` (`2609.34192`)** closed-form dynamic feature readout directly inside Stage-2 for sub-millisecond CPU reranking!
+- **Expected Upside:** Free, instant Stage-1 Recall@200 / NDCG@20 boost on `bench_p6` with zero neural training!
+- **Open Risks:** Overlap lookup table must be calibrated on disjoint internal val (`600` users) with smoothing so rare 3-view overlaps don't overfit.
+
+### P10.2. Nov 2026 Mathematical Proof of Cosine Two-Tower Popularity Bias (`2611.03362`) + `Mult-IPS` Progressive Bi-Weighting (`2609.35041`)
+- **2026 Citations & Sources:**
+  - **Cosine Popularity Bias Proof:** *"Theoretical Grounds for Popularity Bias in Two-Tower Models Trained with Cosine-Based Loss"*, Nov 2026 - [arXiv:2611.03362](https://arxiv.org/abs/2611.03362)
+  - **Mult-IPS Bi-Weighting:** *"Mitigating Popularity Bias in Recommendation with Global Listwise Learning and Progressive Bi-Weighting"*, Sep 2026, ACM TOIS - [arXiv:2609.35041](https://arxiv.org/abs/2609.35041)
+  - **Self-Calibration in Listwise Rerankers:** [arXiv:2411.04602](https://arxiv.org/abs/2411.04602)
+- **What Changed vs Naive L2-Normalized Cosine:** Everyone assumed L2-normalizing embeddings before cosine/SigLIP loss eliminated popularity bias. **`arXiv:2611.03362` (Nov 2026) proves that assumption FALSE**: under SGD + cosine/InfoNCE loss, pre-normalization embedding norms of popular items inflate asymmetrically, causing smaller effective angular steps and pulling popular items into high-density hubs (directly explaining `eigenrhythm`'s `Q1` obscure `-0.056` AUC deficit vs `Q4` mainstream!).
+- **Concrete Transfer to `eigenrhythm`:**
+  1. Fix Stage-2 `SigLIP` training by applying **norm-controlled hyperspherical updates (projected SGD / explicit norm-variance penalty)** per `2611.03362` so rare underground `Q1` tracks get the exact same angular step size as popular tracks!
+  2. Train Stage-2 rerankers with **`Mult-IPS` Progressive Bi-Weighting (`2609.35041`)** - smoothly ramping global listwise IPS propensity weights from `0 -> target` across epochs to lift `IPS Cold` and `Long-Tail` without exploding gradient variance!
+- **Expected Upside:** Directly closes the `-0.056` `Q1` obscure vs `Q4` mainstream AUC gap and lifts `IPS Cold` & `Long-Tail` NDCG (**B4**)!
+- **Open Risks:** Excessive IPS weighting hurts raw `Cold NDCG@20` on mainstream users; progressive Bi-Weighting controls this tradeoff cleanly.
+
+### P10.3. Game-Theoretic Intransitive Ranking: From Condorcet Paradox to Nash Equilibrium (`2503.10990`)
+- **2026 Citation:** *"Statistical Impossibility and Possibility of Aligning LLMs with Human Preferences: From Condorcet Paradox to Nash Equilibrium"*, [arXiv:2503.10990](https://arxiv.org/abs/2503.10990) (updated Apr 2026)
+- **Wild Cross-Domain Insight:** Every standard recommender assumes **transitive scalar utility** (`score(A) > score(B) > score(C)`). Real eclectic music listeners have **intransitive preferences (Condorcet cycles)**: across multi-facet dimensions `(groove, melody, vocal vibe, novelty, mood)`, Track A beats B, B beats C, and C beats A! No single scalar Bradley-Terry / `MLP500` score can represent a Condorcet cycle!
+- **Concrete Transfer to `eigenrhythm`:**
+  - Train a tiny **antisymmetric pairwise preference head** `P(i > j | u)` over Top-200 candidates (`M x M` skew-symmetric win-probability matrix, `<1 ms` CPU matmul using low-rank bilinear form `u_L^T v_R - u_R^T v_L`!), and solve for the **Nash Equilibrium / Maximal Lottery mixed strategy `p*`** (`<1 ms` multiplicative-weights update)!
+  - Sampling or ordering the 20-track `daily` crate from `p*` naturally balances conflicting facets of hyper-eclectic `Q4` taste (impossible for scalar scoring!) AND yields **theoretically optimal stochastic exploration**!
+- **Expected Upside:** Attacks **B4 (hyper-eclectic `Q4` `-0.0315` AUC drop)** and natively unifies multi-facet preference + crate diversity!
+- **Open Risks:** Pairwise win-probability matrix estimation needs well-calibrated negative/skip pairs to avoid noisy cycles.
+
+### P10.4. Signal-Physics Front-Ends (`Fourier is Frontier` `2608.19843`, `WaveScat` `2602.02980`, `Wavelet as Tokenizer` `2606.02631`)
+- **2026 Citations & Sources:**
+  - **Fourier is Frontier:** Wang & Dai, *"Fourier is Frontier: Frequency-Aware Autoencoding for High-Fidelity Music Reconstruction"*, Aug 2026 - [arXiv:2608.19843](https://arxiv.org/abs/2608.19843)
+  - **WaveScat:** Xuan et al., *"WaveScat: Wavelet Scattering Front-Ends with Self-Supervised Features"*, Feb-Oct 2026 - [arXiv:2602.02980](https://arxiv.org/abs/2602.02980)
+  - **Wavelet as Tokenizer:** Ding, *"Wavelet as Tokenizer: Preliminary Results on a Shared Wavelet Token Schema for Natural Signals"*, Jun 2026 - [arXiv:2606.02631](https://arxiv.org/abs/2606.02631)
+- **Concrete Transfer to `eigenrhythm`:**
+  - Augment `encoder_v1`'s `12-ch` energy/crest descriptors with **2nd-order Wavelet Scattering modulation coefficients (`WaveScat` `2602.02980`)** (exact, parameter-free, mathematically **deformation-stable to small tempo/pitch/codec warps** and explicitly capturing **amplitude-modulation rates from 1 Hz to 32 Hz**: tremolo, sidechain pumping, hi-hat rolls, synth LFO wobble, vibrato!).
+  - Look at why `electronic` (`0.0222` Pure Audio) struggles with plain log-Mel/CQT: plain spectrograms average out modulation rates! Second-order wavelet scattering captures **exact rhythmic/LFO modulation physics** in `<2 ms` CPU with zero learned params!
+- **Expected Upside:** Direct physical upgrade for **B4 (`electronic` LFO/sidechain/groove separation)** and codec-invariance (**B5**).
+- **Open Risks:** Verify ONNX opset-18 export of lightweight Morlet/Gabor filterbank convolutions (straightforward 1D real Conv1d ops!).
+
+### P10.5. Information Theory & Predictive Coding (`Concepts' Information Bottleneck` `2602.14626`, `Generalized Synergy IB` `2509.26327`, `Rate-Distortion Geometry` `2603.01568`, `Brain-Aligned Predictive Coding` `2610.37327`)
+- **2026 Citations & Sources:**
+  - **Concepts' Information Bottleneck (`CIBM`, ICLR 2026):** Galliamov et al., *"Concepts' Information Bottleneck Models"*, Feb 2026 - [arXiv:2602.14626](https://arxiv.org/abs/2602.14626)
+  - **Generalized Synergy IB (ICLR 2026):** Westphal et al., *"A Generalized Information Bottleneck Theory of Deep Learning"* - [arXiv:2509.26327](https://arxiv.org/abs/2509.26327)
+  - **Human vs Neural Rate-Distortion Geometry:** *"Same Compression Principle, Different Geometry: Rate-Distortion Signatures Dissociate Biological and Artificial Systems"*, Mar 2026 - [arXiv:2603.01568](https://arxiv.org/abs/2603.01568) (plus `Rate-Distortion-Complexity` [arXiv:2602.14481](https://arxiv.org/abs/2602.14481) & `IB is NP-hard` [arXiv:2610.22272](https://arxiv.org/abs/2610.22272))
+  - **Predictive Coding & Energy Neurocomputation:** *"Local learning is all you need: brain-aligned predictive coding networks"*, Oct 2026 - [arXiv:2610.37327](https://arxiv.org/abs/2610.37327); [arXiv:2606.03584](https://arxiv.org/abs/2606.03584); [arXiv:2605.02675](https://arxiv.org/abs/2605.02675); [arXiv:2604.05042](https://arxiv.org/abs/2604.05042)
+- **Concrete Transfer to `eigenrhythm`:**
+  - **`Concepts' Information Bottleneck` (`2602.14626`, ICLR 2026):** Apply explicit IB leakage regularization (`min I(X; C) - beta I(C; Y)`) to `encoder_v1`'s interpretable concept heads (`stem_active`, `dynamics_16`, `trajectory_6`, `fx_dna_32`, `critique_16`), ensuring they carry **minimal sufficient concept signal without leaking artist/mastering shortcuts** -> dramatically cleaner user-facing interventions (`--no-vocals`, `--drums-like`, skip-reason controls) and smoother human-like rate-distortion trade-offs (`2603.01568`)!
+- **Open Risks:** Over-tight IB bottleneck (`small beta`) can over-compress subtle nuances; monitor downstream `bench_p6` linear-probe accuracy per head.
+
+---
+
+## 20. Round 3 Master Synthesis Matrix & Immediate High-Upside Test Queue
+
+| ID | Round 3 Discovery | Verified Citation | Target Bottleneck | Axis (Quality vs Cost/Scale) | Testable Upside Toward Bayes-Optimal | CPU / Edge Fit | Primary Risk |
+|---|---|---|---|---|---|---|---|
+| **P5.1** | **`HypRQ-VAE` + `BusemannFormer` Hyperbolic Tree IDs** | `HypRQ-VAE` ([2609.03369](https://arxiv.org/abs/2609.03369) ICML 2026), `BusemannFormer` ([2611.27167](https://arxiv.org/abs/2611.27167) NeurIPS 2026), `HexFormer` ([2601.19849](https://arxiv.org/abs/2601.19849)) | **B4** (`Q1` Underground) | **Quality + Tree-Exact 4B IDs** | Differential-length underground specificity radius | Tiny `fp32` 64-d head | Boundary numerical clamping near `||x||->1` |
+| **P5.2** | **`Hyper3-CLIP` + `HyperAlign` Entailment Cones** | `Hyper3-CLIP` ([2608.29313](https://arxiv.org/abs/2608.29313)), `HyperAlign` ([2601.04614](https://arxiv.org/abs/2601.04614)), Audit ([2611.13384](https://arxiv.org/abs/2611.13384)) | `--vibe` & Stem-to-Scene Hierarchy | **Quality (Asymmetric entailment)** | `stem < track < artist < scene` containment | Lightweight Lorentz head | Identity collapse if curvature unmonitored ([2611.13384](https://arxiv.org/abs/2611.13384)) |
+| **P5.3** | **`AsymRec` Kronecker Bridge + Hubness Audit** | `AsymRec` ([2605.14512](https://arxiv.org/abs/2605.14512)), `Hubness` ([2606.28330](https://arxiv.org/abs/2606.28330)) | **B4** (`Coverage`/`Gini`) | **Quality (Kills hubness)** | `Coverage@20` `32% -> 45%+` on frozen gallery | Zero gallery re-encode | Must verify strict `R6` unseen-item calibration |
+| **P6.1** | **`PolyNSD` + `DNSD` Zero-CF Audio Sheaf Diffusion** | `PolyNSD` ([2512.00242](https://arxiv.org/abs/2512.00242)), `DNSD` ([2605.19021](https://arxiv.org/abs/2605.19021)), `HetSheaf` ([2409.08036](https://arxiv.org/abs/2409.08036)) | **B2, B4** (Zero-CF Multi-Hop) | **Quality (Curved audio manifold)** | 2-3 hop taste bridges across zero-CF audio kNN | `<3 ms` sparse CPU SpMV | Hub edge leakage -> mutual-kNN/CSLS edge prune |
+| **P6.2** | **`HyVol` Hypergraph Gramian-Volume Alignment** | `HyVol` ([2609.15320](https://arxiv.org/abs/2609.15320)), `Hyper-M2RAG` ([2608.16628](https://arxiv.org/abs/2608.16628)) | **B1, B5** (Multi-Modal Consensus) | **Quality (`N`-way alignment)** | Joint `(mix+stems+CLAP2+CF)` consensus scalar | `<0.1 ms` small `det(G)` | Needs Tikhonov `eps*I` jitter for stability |
+| **P7.1** | **`SpecMRL` Spectral MRL + `CSR` Sparse Coding + `MIPIC`** | `SpecMRL` ([2610.26824](https://arxiv.org/abs/2610.26824)), `CSR` ([2503.01776](https://arxiv.org/abs/2503.01776) ICLR 2026), `MIPIC` ([2604.24374](https://arxiv.org/abs/2604.24374)) | **B5** (`MRL-64` Lossless Shrink) | **Memory (`2x` smaller @ higher acc)** | `d=128` beats full `d=256`; zero-retrain `CSR` | Faster CPU sparse IP | Posting-list pruning when active `k > 64` |
+| **P7.2** | **`FALCON` False-Negative Cancel + `LSEPair` Multi-Pos** | `FALCON` ([2505.11192](https://arxiv.org/abs/2505.11192)), `SigLIP Theory` ([2509.18552](https://arxiv.org/abs/2509.18552)), `MultiPos` ([2602.12727](https://arxiv.org/abs/2602.12727)) | **B4** (`Q1`/`electronic` Stage-2) | **Quality (Fixes Stage-2 `SigLIP` FN bug)** | Stops pushing same-scene artists apart in batches | Zero serving cost | Threshold tuning vs true hard negatives |
+| **P7.3** | **`RankUp` + `SDE` Spectral Contrast + `Bootleg`** | `RankUp` ([2604.01531](https://arxiv.org/abs/2604.01531)), `SDE` ([2602.09066](https://arxiv.org/abs/2602.09066)), `Bootleg` ([2603.15553](https://arxiv.org/abs/2603.15553)), `ICML26` ([2601.19597](https://arxiv.org/abs/2601.19597), [2602.09507](https://arxiv.org/abs/2602.09507)) | **B4, B5** (Dimensional Collapse) | **Quality (High effective rank)** | Eliminates cone/rank collapse natively in train | Zero serving cost | Run `SDE` SVD asynchronously every `N` steps |
+| **P8.1** | **`FIM-PP` In-Context Hawkes/TPP Foundation Model** | `FIM-PP` ([2509.24762](https://arxiv.org/abs/2509.24762) ICLR 2026) | `overall_chrono` & Live Streams | **Quality (Supersedes fixed ACT-R `d=0.5`)** | Distinguishes binges vs core favs vs past eras | `<2 ms` CPU/user | Gains require fine timestamps (`chrono`/`library.db`) |
+| **P8.2** | **`HoloMambaRec` Circular Binding + Dual-Horizon Tokens** | `HoloMambaRec` ([2601.08360](https://arxiv.org/abs/2601.08360)), `LongTerm` ([2601.03479](https://arxiv.org/abs/2601.03479)), `DACT` ([2603.29705](https://arxiv.org/abs/2603.29705)) | **B1, B3** (Session vs Long-Term) | **Memory (`O(1)` dim) + Quality** | Binds audio+stems+time+skip into 256-d SSM state | `<2 ms` CPU | Binding crosstalk if >4 roles superimposed |
+| **P9.1** | **`TAPE` + `Fx-Encoder++` Production/Mastering DNA** | `TAPE` ([2610.40759](https://arxiv.org/abs/2610.40759)), `Fx-Enc++` ([2507.02273](https://arxiv.org/abs/2507.02273)), `SeqMix` ([2608.05506](https://arxiv.org/abs/2608.05506)) | **B3, B4** (`electronic`/`rock_indie`) | **Quality (Orthogonal mix/FX axis)** | Captures reverb/saturation/compression taste DNA | Tiny `32-d` aux head | Guard against loudness/era shortcut leakage |
+| **P9.2** | **`WEALY` Whisper-Decoder Zero-ASR Audio Lyrics** | `WEALY` ([2510.08176](https://arxiv.org/abs/2510.08176) ICASSP 2026) | **B2** (`hiphop_rnb` 1.49x Worst-100!) | **Quality (Zero-metadata lyric bridge)** | Bridges artists by language/lyrics/vocal cadence | Tiny `128-d` aux head | Strictly mask to `stem_active[:, vocal] > 0.3`! |
+| **P9.3** | **`AudioSphere`/`GRAM` Stereo MAE + `ChordNet`/`Harmonic Circuit`** | `AudioSphere` ([2611.09275](https://arxiv.org/abs/2611.09275)), `GRAM` ([2506.00934](https://arxiv.org/abs/2506.00934)), `ChordNet` ([2602.19778](https://arxiv.org/abs/2602.19778)), `Harmonic` ([2611.11142](https://arxiv.org/abs/2611.11142)) | **B4** (Soundstage & Harmony) | **Quality (Zero serving params)** | True 3D stereo imaging & chord-progression flow | Zero serving cost | Keep random mono fold-down invariance |
+| **P10.1** | **`XViewRank` Overlap Fusion + `RidgeRank`** | `XViewRank` ([2610.20122](https://arxiv.org/abs/2610.20122)), `RidgeRank` ([2609.34192](https://arxiv.org/abs/2609.34192)) | **B1, B2** (Stage-1/2 Fusion) | **Quality (Zero-train instant win)** | Non-linear multi-view overlap consensus boost | `<0.2 ms` CPU | Smooth rare overlap cells on internal val |
+| **P10.2** | **Cosine Pop-Bias Fix + `Mult-IPS` Progressive Bi-Weighting** | `PopBiasProof` ([2611.03362](https://arxiv.org/abs/2611.03362)), `Mult-IPS` ([2609.35041](https://arxiv.org/abs/2609.35041)) | **B4** (`Q1` `-0.056` AUC gap!) | **Quality (Closes underground gap)** | Norm-controlled SGD + listwise IPS debiasing | Zero inference cost | Progressive ramp avoids variance spikes |
+| **P10.3** | **Condorcet-to-Nash Intransitive Crate Lottery** | `Condorcet->Nash` ([2503.10990](https://arxiv.org/abs/2503.10990)) | **B4** (Hyper-eclectic `Q4`) | **Quality (Intransitive taste)** | Solves cyclic multi-facet preference trade-offs | `<1 ms` CPU LP/MWU | Pairwise matrix calibration on sparse users |
+| **P10.4** | **`WaveScat` 2nd-Order Modulation Scattering + `Fourier is Frontier`** | `WaveScat` ([2602.02980](https://arxiv.org/abs/2602.02980)), `Fourier` ([2608.19843](https://arxiv.org/abs/2608.19843)), `WaveletTok` ([2606.02631](https://arxiv.org/abs/2606.02631)) | **B4** (`electronic` LFO/sidechain) | **Quality (Parameter-free physics)** | Captures 1-32 Hz groove/LFO/pumping modulations | `<2 ms` real Conv1d | Verify clean ONNX opset-18 export |
+| **P10.5** | **`Concepts' Information Bottleneck` (`CIBM`)** | `CIBM` ([2602.14626](https://arxiv.org/abs/2602.14626) ICLR 2026), `SynergyIB` ([2509.26327](https://arxiv.org/abs/2509.26327)), `RDGeom` ([2603.01568](https://arxiv.org/abs/2603.01568)) | Clean `--no-vocals` / `--drums-like` | **Quality (Zero shortcut leakage)** | Minimal sufficient intervenable concept heads | Zero serving cost | Tune `beta` against downstream probe accuracy |
+
+### Top-5 Immediate Round 3 Fast-Falsification Probes (Zero GPU / Pre-Phase-7)
+
+1. **`PolyNSD` Zero-CF Multi-View Audio Sheaf Diffusion (`2512.00242`) + `XViewRank` Overlap-Conditioned Fusion (`2610.20122`) on `bench_p6` (100% Local CPU):** Literally builds a pure-audio 4-view kNN graph over the existing `10,247`-track cache and tests 2-3 hop sheaf propagation + overlap-conditioned fusion with `EB-Ridge` on Worst-100 & `Q1` obscure users!
+2. **`WEALY` Whisper-Decoder Lyric Embeddings (`2510.08176`) + `TAPE` Audio-FX DNA (`2610.40759`) Probe on `bench_p6` (`hiphop_rnb` 1.49x & `electronic` 1.43x Worst-100 regimes):** Tests whether adding zero-metadata lyric semantics + mastering/FX DNA breaks the two worst genre failure regimes!
+3. **`SpecMRL` (`2610.26824`) + `FALCON` False-Negative Cancellation (`2505.11192`) + Norm-Controlled Cosine SGD (`2611.03362`) inside `encoder_v1` Stage-2 `SigLIP`:** Three ~10-line drop-ins fixing MRL spectral ordering, underground false-negative repulsion, and cosine popularity-norm inflation simultaneously!
+4. **Zero-Retrain `CSR` Top-`k` Sparse Autoencoder (`2503.01776`) + `HyVol` Gramian-Volume Consensus (`2609.15320`) on Frozen `bench_p6` Vectors (Local CPU):** Immediate falsification of whether sparse interpretable audio atoms & multi-modal determinant consensus lift Stage-1/Stage-2 on `electronic` and `Q1`!
+5. **`WaveScat` 2nd-Order Modulation Coefficients (`2602.02980`) in `encoder_v1` Frontend + `Mult-IPS` Progressive Bi-Weighting (`2609.35041`) + Condorcet-Nash Crate Solver (`2503.10990`):** Parameter-free modulation physics for `electronic` + mathematically debiased & intransitive eclectic crate construction!
