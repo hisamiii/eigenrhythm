@@ -838,18 +838,23 @@ def compute_external_rdlae_fease_matrix(
     prop_alpha: float = 0.65,
     prop_beta: float | None = None,
     rdlae_xi: float = 0.45,
+    deql_b: float = 0.0,
     fease_gamma: float = 0.0,
+    l3ae_support_c0: float = 0.0,
+    use_artist_graph: bool = False,
+    artist_graph_weight: float = 0.35,
     woodbury_rank: int = 0,
     seed: int = 7,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, dict]:
-    """Compute item-item precision matrix B via Propensity-Weighted RDLAE + optional Woodbury FEASE.
+    """Compute item-item precision matrix B via Propensity-Weighted RDLAE / DEQL + optional L^3AE / FEASE.
 
     Combines:
       - Sigmoid-log propensity column scaling (arXiv:2512.20896): `p_j = sigmoid(alpha * log(c_j + 1) + beta)`
-      - Relaxed diagonal RDLAE (arXiv:2305.12922): `s_j = max(l2, (1 - xi) / P_jj)` so long-tail tracks
-        are not zeroed relative to hubs
-      - Optional joint audio side-feature Gram FEASE (arXiv:2504.02288) with optional low-rank Woodbury
-        identity solver (`woodbury_rank > 0`) for catalogs `M > 15k`.
+      - Relaxed diagonal RDLAE (arXiv:2305.12922) + DEQL b > 0 diagonal dropout boost (arXiv:2603.07402)
+      - Optional joint audio side-feature Gram FEASE / support-adaptive L^3AE (arXiv:2508.13500) where
+        sparse/underground tracks (`c_j` small) receive stronger audio regularization without washing out
+        dense warm cross-genre CF bridges
+      - Optional strictly leak-free artist-level co-listening graph blend when `a_ptr`/`a_idx`/`a_cnt` exist.
 
     Zero-leakage guarantee: `exclude_track_ids` and `exclude_artist_ids` are zeroed out strictly BEFORE
     forming any Gram matrix, SVD, or Cholesky/Woodbury inversion.
@@ -862,6 +867,13 @@ def compute_external_rdlae_fease_matrix(
         t_cnt = np.asarray(d["t_cnt"], dtype=np.int32)
         track_artist_id = np.asarray(d["track_artist_id"], dtype=np.int64)
         meta = json.loads(bytes(d["meta_json"]).decode("utf-8"))
+        has_artist_csr = ("a_ptr" in d) and ("a_idx" in d) and ("a_cnt" in d)
+        if use_artist_graph and has_artist_csr:
+            a_ptr = np.asarray(d["a_ptr"], dtype=np.int64)
+            a_idx = np.asarray(d["a_idx"], dtype=np.int32)
+            a_cnt = np.asarray(d["a_cnt"], dtype=np.int32)
+        else:
+            a_ptr = a_idx = a_cnt = None
 
     N = len(track_artist_id)
     excl_t = set(int(x) for x in (exclude_track_ids or ()))
@@ -884,9 +896,9 @@ def compute_external_rdlae_fease_matrix(
     X_t = X_t[(nnz >= 2) & (nnz <= 1500)]
     u_sc = 1.0 / np.sqrt(np.maximum(np.diff(X_t.indptr), 1).astype(np.float32))
     X_tn = sparse.diags(u_sc) @ X_t
+    item_pop = np.asarray(X_t.getnnz(axis=0), dtype=np.float64)
 
     if prop_alpha > 0.0:
-        item_pop = np.asarray(X_t.getnnz(axis=0), dtype=np.float64)
         log_c = np.log1p(item_pop)
         pos_mask = (item_pop > 0) & allow_track
         beta = (
@@ -907,6 +919,16 @@ def compute_external_rdlae_fease_matrix(
     lam = float(ease_l2)
     diag_idx = torch.arange(N)
 
+    # Support-adaptive L^3AE audio scaling: sparse/underground items receive stronger audio regularization
+    aud_t: torch.Tensor | None = None
+    if fease_gamma > 0.0 and audio_side_features is not None:
+        F_np = np.asarray(audio_side_features, dtype=np.float32)
+        if l3ae_support_c0 > 0.0:
+            sup_w = 1.0 / np.sqrt(1.0 + item_pop / float(l3ae_support_c0))
+            sup_w[~allow_track] = 0.0
+            F_np = F_np * sup_w.astype(np.float32)[:, None]
+        aud_t = torch.from_numpy(F_np)
+
     if woodbury_rank > 0:
         from scipy.sparse.linalg import svds
 
@@ -917,27 +939,38 @@ def compute_external_rdlae_fease_matrix(
         if not allow_track.all():
             Z_cf[~allow_track] = 0.0
         z_parts = [torch.from_numpy(Z_cf)]
-        if fease_gamma > 0.0 and audio_side_features is not None:
-            z_parts.append(float(np.sqrt(fease_gamma)) * torch.from_numpy(np.asarray(audio_side_features, dtype=np.float32)))
+        if aud_t is not None:
+            z_parts.append(float(np.sqrt(fease_gamma)) * aud_t)
         Z = torch.cat(z_parts, dim=1)
         R = Z.shape[1]
-        M = Z.T @ Z
-        M[torch.arange(R), torch.arange(R)] += lam
+        # DEQL diagonal boost: d_vec = lam + deql_b * diag(Z Z^T)
+        if deql_b > 0.0:
+            g_diag = (Z * Z).sum(dim=1)
+            d_vec = (lam + float(deql_b) * g_diag).clamp(min=1e-4)
+        else:
+            d_vec = torch.full((N,), lam, dtype=torch.float32)
+        inv_d = 1.0 / d_vec
+        Z_scaled = Z * inv_d.unsqueeze(1)
+        M = Z.T @ Z_scaled
+        M[torch.arange(R), torch.arange(R)] += 1.0
         L_m = torch.linalg.cholesky(M)
-        K = torch.cholesky_solve(Z.T, L_m)
-        P_t = -(Z @ K) / lam
-        P_t[diag_idx, diag_idx] += 1.0 / lam
-        del Z, M, L_m, K
+        K = torch.cholesky_solve(Z_scaled.T, L_m)
+        P_t = -(Z_scaled @ K)
+        P_t[diag_idx, diag_idx] += inv_d
+        del Z, Z_scaled, M, L_m, K
     else:
         G = (X_use.T @ X_use).toarray().astype(np.float32)
         if not allow_track.all():
             G[~allow_track, :] = 0.0
             G[:, ~allow_track] = 0.0
         G_t = torch.from_numpy(G)
-        if fease_gamma > 0.0 and audio_side_features is not None:
-            F_aud = torch.from_numpy(np.asarray(audio_side_features, dtype=np.float32))
-            G_t = G_t + float(fease_gamma) * (F_aud @ F_aud.T)
-        G_t[diag_idx, diag_idx] += lam
+        if aud_t is not None:
+            G_t = G_t + float(fease_gamma) * (aud_t @ aud_t.T)
+        if deql_b > 0.0:
+            g_diag = G_t.diagonal().clone()
+            G_t[diag_idx, diag_idx] += lam + float(deql_b) * g_diag
+        else:
+            G_t[diag_idx, diag_idx] += lam
         L_chol = torch.linalg.cholesky(G_t)
         P_t = torch.cholesky_inverse(L_chol)
         del G, G_t, L_chol
@@ -951,6 +984,87 @@ def compute_external_rdlae_fease_matrix(
     B_t[diag_idx, diag_idx] = 0.0
     B_mat = B_t.numpy().astype(np.float32)
     del P_t, B_t
+
+    # Optional strictly leak-free artist-level DEQL/RDLAE graph augmentation (e.g., for sparse ug1k)
+    if use_artist_graph and a_ptr is not None and a_idx is not None and a_cnt is not None and artist_graph_weight > 0.0:
+        A_n = int(track_artist_id.max()) + 1
+        allow_art = np.ones(A_n, dtype=bool)
+        if excl_a:
+            for ea in excl_a:
+                if 0 <= ea < A_n:
+                    allow_art[ea] = False
+        if excl_t:
+            # Strict zero-leakage: exclude every artist that owns any excluded track!
+            for et in excl_t:
+                a_et = int(track_artist_id[et])
+                if 0 <= a_et < A_n:
+                    allow_art[a_et] = False
+        U_a = len(a_ptr) - 1
+        keep_a = (a_idx < A_n) & allow_art[np.minimum(a_idx, A_n - 1)]
+        row_a = np.repeat(np.arange(U_a, dtype=np.int32), np.diff(a_ptr))[keep_a]
+        col_a = a_idx[keep_a]
+        val_a = np.log1p(a_cnt[keep_a].astype(np.float32))
+        X_a = sparse.csr_matrix((val_a, (row_a, col_a)), shape=(U_a, A_n), dtype=np.float32)
+        nnz_a = np.diff(X_a.indptr)
+        X_a = X_a[(nnz_a >= 2) & (nnz_a <= 1500)]
+        ua_sc = 1.0 / np.sqrt(np.maximum(np.diff(X_a.indptr), 1).astype(np.float32))
+        X_an = sparse.diags(ua_sc) @ X_a
+        if prop_alpha > 0.0:
+            apop = np.asarray(X_a.getnnz(axis=0), dtype=np.float64)
+            alog = np.log1p(apop)
+            apm = (apop > 0) & allow_art
+            abeta = float(-prop_alpha * np.median(alog[apm])) if apm.any() else 0.0
+            az = np.clip(prop_alpha * alog + abeta, -10.0, 10.0)
+            apj = np.clip(1.0 / (1.0 + np.exp(-az)), 0.12, 0.98)
+            asc = (1.0 / np.sqrt(apj)).astype(np.float32)
+            asc[~allow_art] = 0.0
+            if apm.any():
+                asc /= float(np.median(asc[apm]))
+            X_au = X_an @ sparse.diags(asc)
+        else:
+            X_au = X_an
+
+        from scipy.sparse.linalg import svds as _svds_a
+
+        ra_eff = min(max(int(woodbury_rank), 384), min(X_au.shape) - 2)
+        _, sa_sv, vta_sv = _svds_a(X_au, k=ra_eff, random_state=seed + 31)
+        a_ord = np.argsort(sa_sv)[::-1]
+        Za = (vta_sv[a_ord].T * sa_sv[a_ord][None, :]).astype(np.float32)
+        Za[~allow_art] = 0.0
+        Za_t = torch.from_numpy(Za)
+        lam_a = float(ease_l2)
+        da_vec = (lam_a + float(deql_b) * (Za_t * Za_t).sum(dim=1)).clamp(min=1e-4) if deql_b > 0.0 else torch.full((A_n,), lam_a, dtype=torch.float32)
+        inv_da = 1.0 / da_vec
+        Za_sc = Za_t * inv_da.unsqueeze(1)
+        Ma = Za_t.T @ Za_sc
+        Ma[torch.arange(ra_eff), torch.arange(ra_eff)] += 1.0
+        La_m = torch.linalg.cholesky(Ma)
+        Ka = torch.cholesky_solve(Za_sc.T, La_m)
+        Pa_t = -(Za_sc @ Ka)
+        Pa_t[torch.arange(A_n), torch.arange(A_n)] += inv_da
+        pa_diag = Pa_t.diagonal().clamp(min=1e-6)
+        if rdlae_xi > 0.0:
+            sa_diag = torch.maximum(torch.full_like(pa_diag, lam_a), (1.0 - float(rdlae_xi)) / pa_diag)
+            Ba_t = -Pa_t * sa_diag.unsqueeze(0)
+        else:
+            Ba_t = -Pa_t / pa_diag.unsqueeze(0)
+        Ba_t[torch.arange(A_n), torch.arange(A_n)] = 0.0
+        Ba_np = (0.5 * (Ba_t + Ba_t.T)).numpy().astype(np.float32)
+        del Za_t, Za_sc, Ma, La_m, Ka, Pa_t, Ba_t
+        # Normalize artist-level matrix scale to match track-level scale before blending
+        t_std = float(np.std(B_mat)) + 1e-8
+        a_std = float(np.std(Ba_np)) + 1e-8
+        w_a = float(artist_graph_weight) * (t_std / a_std)
+        # Map artist-artist affinities cleanly onto allowed tracks (strictly zeroing disallowed tracks!)
+        art_ids_i = track_artist_id
+        for i0 in range(0, N, 1024):
+            i1 = min(N, i0 + 1024)
+            B_mat[i0:i1] += w_a * Ba_np[art_ids_i[i0:i1]][:, art_ids_i]
+        if not allow_track.all():
+            B_mat[~allow_track, :] = 0.0
+            B_mat[:, ~allow_track] = 0.0
+        np.fill_diagonal(B_mat, 0.0)
+
     return B_mat, allow_track, track_artist_id, meta
 
 
@@ -963,16 +1077,21 @@ def build_external_rdlae_fease_cf_pairs_and_svd(
     ease_l2: float = 25.0,
     prop_alpha: float = 0.65,
     rdlae_xi: float = 0.45,
+    deql_b: float = 0.0,
     fease_gamma: float = 0.0,
+    l3ae_support_c0: float = 0.0,
+    use_artist_graph: bool = False,
+    artist_graph_weight: float = 0.35,
     woodbury_rank: int = 0,
     top_k_per_track: int = 35,
     svd_dim: int = 384,
     preserve_negative_edges: bool = False,
     neg_top_k_per_track: int = 10,
     neg_threshold: float = 1e-4,
+    neg_audio_priority_emb: np.ndarray | None = None,
     seed: int = 7,
 ) -> dict:
-    """Build strictly leak-free cross-artist pairs + spectral SVD targets via Propensity-RDLAE / FEASE."""
+    """Build strictly leak-free cross-artist pairs + spectral SVD targets via Propensity-RDLAE / DEQL / L^3AE."""
     import torch
 
     excl_t = set(int(x) for x in (exclude_track_ids or ()))
@@ -985,7 +1104,11 @@ def build_external_rdlae_fease_cf_pairs_and_svd(
         ease_l2=ease_l2,
         prop_alpha=prop_alpha,
         rdlae_xi=rdlae_xi,
+        deql_b=deql_b,
         fease_gamma=fease_gamma,
+        l3ae_support_c0=l3ae_support_c0,
+        use_artist_graph=use_artist_graph,
+        artist_graph_weight=artist_graph_weight,
         woodbury_rank=woodbury_rank,
         seed=seed,
     )
@@ -1032,6 +1155,10 @@ def build_external_rdlae_fease_cf_pairs_and_svd(
     if preserve_negative_edges:
         neg_edge_w: dict[tuple[int, int], float] = {}
         B_neg = np.maximum(-B_signed, 0.0)
+        aud_u = None
+        if neg_audio_priority_emb is not None and len(neg_audio_priority_emb) == N:
+            ae = np.asarray(neg_audio_priority_emb, dtype=np.float32)
+            aud_u = ae / np.maximum(np.linalg.norm(ae, axis=1, keepdims=True), 1e-8)
         for i in range(N):
             if not allow_track[i]:
                 continue
@@ -1040,7 +1167,13 @@ def build_external_rdlae_fease_cf_pairs_and_svd(
             if len(nz_n) == 0:
                 continue
             kn = min(int(neg_top_k_per_track), len(nz_n))
-            top_n = nz_n[np.argpartition(-row_n[nz_n], kn - 1)[:kn]] if len(nz_n) > kn else nz_n
+            if aud_u is not None and len(nz_n) > kn:
+                # Prioritize hard negatives: strong negative precision AND acoustically confusable (A02)
+                cos_n = np.clip(aud_u[nz_n] @ aud_u[i], 0.0, 1.0)
+                score_n = row_n[nz_n] * (0.25 + cos_n)
+                top_n = nz_n[np.argpartition(-score_n, kn - 1)[:kn]]
+            else:
+                top_n = nz_n[np.argpartition(-row_n[nz_n], kn - 1)[:kn]] if len(nz_n) > kn else nz_n
             for j in top_n:
                 jj = int(j)
                 if i == jj:
@@ -1190,6 +1323,133 @@ def fit_external_taste_precision(
     prec = (evecs * (1.0 / evals)[None, :]) @ evecs.T
     prec = prec * (float(D) / float(np.trace(prec)))
     return prec.astype(np.float32)
+
+
+def fit_debiased_taste_precision(
+    emb: np.ndarray,
+    ext_npz_path: str | Path,
+    *,
+    exclude_track_ids: set[int] | None = None,
+    exclude_artist_ids: set[int] | None = None,
+    max_users: int = 25000,
+    min_items: int = 4,
+    ips_gamma: float = 0.45,
+    n_clusters: int = 16,
+    cluster_balance_power: float = 0.50,
+    eig_damp: float = 0.50,
+    cond_max: float = 10.0,
+    seed: int = 7,
+) -> np.ndarray:
+    """Estimate IPS + cluster-balanced, eigenvalue-damped taste precision `P_eb` (A03, cond <= cond_max).
+
+    Fixes FM-2 (`Spearman(x^T P_eb x, log1p(pop)) = -0.7269`, `cond = 98.5`) by:
+      1. Propensity-weighting item columns by `pop_j^{-ips_gamma}` before forming user centroids.
+      2. Reweighting external users via `e-means` inverse cluster density (`n_c^{-cluster_balance_power}`)
+         so mainstream pop/metal listeners cannot outvote niche electronic/jazz listeners 10:1.
+      3. Power-damping covariance eigenvalues (`evals ** eig_damp`) and clamping the precision condition
+         number to `cond_max` (`<= 10.0`), while preserving `trace(P_eb) = D`.
+    """
+    from sklearn.cluster import MiniBatchKMeans
+
+    N, D = emb.shape
+    p = Path(ext_npz_path).resolve()
+    st = p.stat()
+    excl_t = frozenset(int(x) for x in exclude_track_ids) if exclude_track_ids else frozenset()
+    excl_a = frozenset(int(x) for x in exclude_artist_ids) if exclude_artist_ids else frozenset()
+    X_valid = _load_filtered_taste_csr(
+        str(p),
+        st.st_mtime_ns,
+        st.st_size,
+        N,
+        excl_t,
+        excl_a,
+        int(max_users),
+        int(min_items),
+        int(seed),
+    )
+    if X_valid.shape[0] < max(32, D // 4):
+        return np.eye(D, dtype=np.float32)
+
+    # 1. Item-level IPS weighting
+    if ips_gamma > 0.0:
+        pop = np.asarray(X_valid.getnnz(axis=0), dtype=np.float64)
+        w_item = np.where(pop > 0, (pop + 1.0) ** (-float(ips_gamma)), 0.0).astype(np.float32)
+        nz_w = w_item[w_item > 0]
+        if len(nz_w) > 0:
+            w_item /= float(np.median(nz_w))
+        X_use = X_valid @ sparse.diags(w_item)
+    else:
+        X_use = X_valid
+
+    T = X_use @ np.asarray(emb, dtype=np.float32)
+    norms = np.linalg.norm(T, axis=1, keepdims=True)
+    ok = norms[:, 0] > 1e-6
+    T = (T[ok] / norms[ok]).astype(np.float64)
+    U_ok = T.shape[0]
+    if U_ok < max(32, D // 4):
+        return np.eye(D, dtype=np.float32)
+
+    # 2. Genre/taste-cluster inverse-density user weighting (e-means style balancing)
+    u_w = np.ones(U_ok, dtype=np.float64)
+    if n_clusters >= 2 and cluster_balance_power > 0.0 and U_ok >= n_clusters * 16:
+        km = MiniBatchKMeans(n_clusters=int(n_clusters), random_state=int(seed), batch_size=2048, n_init=3)
+        labels = km.fit_predict(T.astype(np.float32))
+        cnts = np.bincount(labels, minlength=int(n_clusters)).astype(np.float64)
+        u_w = np.maximum(cnts[labels], 1.0) ** (-float(cluster_balance_power))
+    u_w /= max(float(u_w.sum()), 1e-12)
+
+    # 3. Weighted Ledoit-Wolf style oracle shrinkage covariance -> power-damped precision (cond <= cond_max)
+    cov = (T.T * u_w[None, :]) @ T
+    cov = 0.5 * (cov + cov.T)
+    tr_scale = float(np.trace(cov)) / float(D)
+    cov_norm = cov / max(tr_scale, 1e-8)
+    # Mild analytical shrinkage toward I (alpha = 0.08) for finite-sample stability
+    cov_norm = 0.92 * cov_norm + 0.08 * np.eye(D, dtype=np.float64)
+
+    evals, evecs = np.linalg.eigh(cov_norm)
+    evals = np.maximum(evals, 1e-6)
+    if eig_damp != 1.0:
+        evals = evals ** float(eig_damp)
+    # Enforce exact cond_max bound on precision eigenvalues
+    max_ev = float(evals.max())
+    min_floor = max_ev / max(float(cond_max), 1.0)
+    evals = np.maximum(evals, min_floor)
+    prec = (evecs * (1.0 / evals)[None, :]) @ evecs.T
+    prec = 0.5 * (prec + prec.T)
+    prec = prec * (float(D) / max(float(np.trace(prec)), 1e-8))
+    return prec.astype(np.float32)
+
+
+def compute_exposure_background_gram(
+    emb: np.ndarray,
+    track_pop: np.ndarray,
+    *,
+    eta: float = 0.50,
+    allow_mask: np.ndarray | None = None,
+) -> np.ndarray:
+    """Compute exposure/popularity-weighted background Gram `G_pop` (A03, FM-2).
+
+    Replacing uniform `G_all = E^T E / N` with `G_pop = sum_i w_i e_i e_i^T` where
+    `w_i proportional to (1 + log1p(pop_i))^eta` penalizes over-exposed mainstream directions
+    during per-user Ridge solving, lifting IPS Cold & Long-Tail NDCG.
+    """
+    E = np.asarray(emb, dtype=np.float32)
+    N, D = E.shape
+    pop = np.maximum(np.asarray(track_pop, dtype=np.float64), 0.0)
+    if len(pop) != N:
+        raise ValueError(f"track_pop length {len(pop)} != emb rows {N}")
+    w = (1.0 + np.log1p(pop)) ** float(eta)
+    if allow_mask is not None:
+        m = np.asarray(allow_mask, dtype=bool)
+        w = np.where(m, w, 0.0)
+    w_sum = float(w.sum())
+    if w_sum <= 1e-12:
+        G = (E.T @ E) / float(max(N, 1))
+    else:
+        wn = (w / w_sum).astype(np.float32)
+        G = (E * wn[:, None]).T @ E
+    G = 0.5 * (G + G.T)
+    return G.astype(np.float32)
 
 
 def sample_external_unseen_artist_users(

@@ -401,6 +401,7 @@ class UnifiedViewSpec:
     knn_ks: tuple[int, ...] = (5, 15)
     csls_alpha: float = 0.22
     eb_prec: np.ndarray | None = None  # Optional (D, D) Ledoit-Wolf Sigma_taste^{-1} for EB-Ridge
+    bg_gram: np.ndarray | None = None  # Optional (D, D) exposure/popularity-weighted background Gram G_pop (A03)
 
 
 @dataclass
@@ -414,6 +415,7 @@ class UnifiedV3Config:
     artist_coherence_beta: float = 0.0  # Leave-one-out pure-audio artist-centroid coherence weight
     artist_coherence_tau: float = 0.0   # Depth backoff tau: beta_eff(n) = beta * (1 - exp(-n / tau)); 0 = disabled
     artist_coherence_scale_preserve: bool = False  # If True, uses (1+beta-beta_eff)*tz + beta_eff*az instead of tz + beta_eff*az
+    artist_coherence_variance_preserve: bool = False  # If True (A03), divides by sqrt(1 + beta_eff^2 + 2*beta_eff*rho_ta) for exact unit std
     eb_mix: float = 0.0              # Blend weight in [0, 1] for Empirical Bayes Sigma_taste^{-1} prior
     # Optional history-length-adaptive EB-Ridge regularization (Phase 6g)
     adaptive_shrinkage: bool = False
@@ -467,15 +469,44 @@ def combine_track_and_artist_coherence(
     beta: float,
     tau: float = 0.0,
     scale_preserve: bool = True,
+    variance_preserve: bool = False,
 ) -> np.ndarray:
-    """Combine track & LOO artist-centroid scores with optional smooth depth backoff `beta_eff(n) = beta*(1-exp(-n/tau))`."""
+    """Combine track & LOO artist-centroid scores with optional smooth depth backoff `beta_eff(n) = beta*(1-exp(-n/tau))`.
+
+    When `variance_preserve=True` (A03 / FM-2 fix), normalizes each track by exact analytical standard
+    deviation `sqrt(1 + beta_eff^2 + 2 * beta_eff * rho_ta)` so 1-track underground artists and
+    50-track mainstream artists share identical variance (zero popularity variance-inflation leakage).
+    """
     tz = zscore_rows(tr_scores)
     if beta <= 0.0:
         return tz.astype(np.float32)
+    n_other = compute_artist_other_counts(track_artist_id)
+    has_sib = n_other > 0.0
+    if variance_preserve and np.any(has_sib):
+        # Z-score LOO artist scores across the full catalog (preserving multi-track mean offset!)
+        # and normalize each track by exact analytical std sqrt(1 + beta_eff^2 + 2*beta_eff*rho_ta)
+        # so thin (1-track) and deep (50-track) artists share exact unit variance (zero count-variance inflation!).
+        az = zscore_rows(ar_scores)
+        beta_eff = (
+            float(beta) * (1.0 - np.exp(-n_other / float(tau)))
+            if tau > 0.0
+            else np.where(has_sib, float(beta), 0.0).astype(np.float32)
+        )
+        tz_m = tz[:, has_sib]
+        az_m = az[:, has_sib]
+        tz_mc = tz_m - tz_m.mean(axis=1, keepdims=True)
+        az_mc = az_m - az_m.mean(axis=1, keepdims=True)
+        denom = np.sqrt((tz_mc * tz_mc).sum(axis=1) * (az_mc * az_mc).sum(axis=1)) + 1e-6
+        rho_ta = np.clip((tz_mc * az_mc).sum(axis=1) / denom, -0.5, 0.99).astype(np.float32)
+        b_row = beta_eff[None, :]
+        std_eff = np.sqrt(np.maximum(1.0 + b_row * b_row + 2.0 * b_row * rho_ta[:, None], 1e-6))
+        # Preserve multi-track mean level while removing variance inflation!
+        comb = (tz + b_row * az) / std_eff
+        return comb.astype(np.float32)
+
     az = zscore_rows(ar_scores)
     if tau <= 0.0:
         return (tz + float(beta) * az).astype(np.float32)
-    n_other = compute_artist_other_counts(track_artist_id)
     beta_eff = float(beta) * (1.0 - np.exp(-n_other / float(tau)))  # (N,)
     if scale_preserve:
         # Keeps exact scale `(1 + beta)` for both thin (`n=0`) and deep (`n->inf`) artists (zero count bias!)
@@ -592,6 +623,7 @@ def solve_eb_ridge_weights_fast(
     rec_pow: float = 1.5,
     v3_cfg: UnifiedV3Config | None = None,
     user_neg_items: list[tuple[np.ndarray, np.ndarray]] | None = None,
+    bg_gram: np.ndarray | None = None,
 ) -> np.ndarray:
     """Fast exact per-user (EB-)Ridge solver `(U, D)` float32 using Woodbury identity & parallel Cholesky.
 
@@ -652,7 +684,10 @@ def solve_eb_ridge_weights_fast(
     if not active_users:
         return W
 
-    G_all = ((E_np.T @ E_np) / np.float32(max(N, 1))).astype(np.float32)
+    if bg_gram is not None:
+        G_all = np.ascontiguousarray(bg_gram, dtype=np.float32)
+    else:
+        G_all = ((E_np.T @ E_np) / np.float32(max(N, 1))).astype(np.float32)
     G_all = np.float32(0.5) * (G_all + G_all.T)
     I_np = np.eye(D, dtype=np.float32)
     P_eb = np.ascontiguousarray(prec_mat, dtype=np.float32) if prec_mat is not None else None
@@ -729,7 +764,7 @@ def solve_eb_ridge_weights_fast(
     #   - c_L == 1: direct (D, D) Cholesky + 1-RHS solve (4x fewer FLOPs than inverting M_L!)
     #   - c_L >= 2 and c_L * L < D: factor M_L once + solve c_L * L columns + LxL Woodbury
     #   - c_L * L >= D: invert M_L once + matmul + LxL Woodbury
-    if wb_users and P_eb is not None:
+    if wb_users and P_eb is not None and use_adaptive:
         try:
             by_L: dict[int, list[int]] = defaultdict(list)
             for ui in wb_users:
@@ -889,6 +924,7 @@ def _score_one_view_unified(
             rec_pow=cfg.rec_pow,
             v3_cfg=cfg,
             user_neg_items=user_neg_items,
+            bg_gram=spec.bg_gram,
         )
         W: torch.Tensor | None = torch.from_numpy(W_np)
     else:
@@ -1153,6 +1189,7 @@ class EigenRhythmUnifiedV3:
                 beta=beta,
                 tau=tau,
                 scale_preserve=self.cfg.artist_coherence_scale_preserve,
+                variance_preserve=self.cfg.artist_coherence_variance_preserve,
             )
         else:
             # Always z-score when beta == 0 so known_artist_boost / known_track_boost share the
