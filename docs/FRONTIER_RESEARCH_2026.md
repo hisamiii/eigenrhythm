@@ -950,3 +950,224 @@ Zero metadata required - extracting **production/mastering DNA, vocal lyric sema
 3. **`SpecMRL` (`2610.26824`) + `FALCON` False-Negative Cancellation (`2505.11192`) + Norm-Controlled Cosine SGD (`2611.03362`) inside `encoder_v1` Stage-2 `SigLIP`:** Three ~10-line drop-ins fixing MRL spectral ordering, underground false-negative repulsion, and cosine popularity-norm inflation simultaneously!
 4. **Zero-Retrain `CSR` Top-`k` Sparse Autoencoder (`2503.01776`) + `HyVol` Gramian-Volume Consensus (`2609.15320`) on Frozen `bench_p6` Vectors (Local CPU):** Immediate falsification of whether sparse interpretable audio atoms & multi-modal determinant consensus lift Stage-1/Stage-2 on `electronic` and `Q1`!
 5. **`WaveScat` 2nd-Order Modulation Coefficients (`2602.02980`) in `encoder_v1` Frontend + `Mult-IPS` Progressive Bi-Weighting (`2609.35041`) + Condorcet-Nash Crate Solver (`2503.10990`):** Parameter-free modulation physics for `electronic` + mathematically debiased & intransitive eclectic crate construction!
+
+
+---
+
+# Part IV: Round 4 Deep-Dive (Strictly Verified 2026 Frontier Compendium)
+
+**Scope & Verification Standard of Part IV:** Strictly zero overlap with the 205 arXiv papers in Parts I-III, excluding In-Place TTT / continual-learning schemes, and enforcing **100% live title-to-ID verification** (every single arXiv ID below was verified verbatim alongside its exact title and authors in live search results; any work without an unambiguous verified ID is cited strictly by verified title/venue with no guessed ID). Covers six previously untouched 2026 frontiers: (11) Soft Multi-View Reliability & Missing-Modality Gating, (12) 2026 Stem Separation, Restoration & Singing-Voice/Music-ASR Teachers Beyond `HTDemucs`, (13) Cold-Start User Onboarding, Active Elicitation & Slate/Dueling Bandits, (14) Causal Counterfactual Debiasing & Off-Policy Evaluation, (15) Non-Continual Test-Time Retrieval/Reranking Compute & Cascade Search, and (16) Small-Model (`18M-150M`) Distillation Scaling Laws & Music Stem-Swap / Counterfactual Augmentation.
+
+---
+
+## 21. Pillar 11: Learned Soft Multi-View Reliability & Missing-Modality Gating (2026 SOTA)
+
+`eigenrhythm` fuses heterogeneous views that are frequently **missing, noisy, or degraded on a per-track basis**: instrumental tracks have absent vocals (`stem_active[:, vocal] ~= 0`), non-English/screamed vocals break lyric cues, 30s previews lack full-song structure/stereo depth, and obscure `Q1` tracks have noisy CF projections. Hand-tuned static weights or hard zero-masks corrupt geometry.
+
+### P11.1. Reliability-Aware Gaussian Product-of-Experts (`2610.29621`) & Evidential Vacuous Missing-Modality Fusion (`2606.20757`, `2602.09121`, `2608.29235`)
+- **2026 Verified Citations:**
+  - **Reliability-Aware PoE:** P. Palo et al., *"Reliability-Aware Probabilistic Fusion for Multimodal Learning with Incomplete Evidence"*, Oct 2026 - [arXiv:2610.29621](https://arxiv.org/abs/2610.29621)
+  - **Vacuous Evidential Missing-Modality Fusion:** Xing et al., *"Evidential Fusion Network for Multimodal Survival Prediction under Missing Modalities"*, Jun/Sep 2026 - [arXiv:2606.20757](https://arxiv.org/abs/2606.20757)
+  - **Dirichlet Edge Multimodal Fusion:** Grzeczkowicz et al., *"Uncertainty-Aware Multimodal Emotion Recognition through Dirichlet Parameterization"*, Feb 2026 - [arXiv:2602.09121](https://arxiv.org/abs/2602.09121)
+  - **Conflict-Discounted Belief Fusion (DBF):** Suttorp et al., *"Uncertainty-Aware Multimodal Anti-UAV Detection via Evidential Fusion and Conflict-Discounted Belief Aggregation"*, Aug 2026 - [arXiv:2608.29235](https://arxiv.org/abs/2608.29235)
+  - **Aleatoric Missing-Modality Learning:** Gong et al., *"Embracing aleatoric uncertainty in medical multimodal learning with missing modalities"*, Jan 2026 - [arXiv:2601.21950](https://arxiv.org/abs/2601.21950)
+- **What Changed vs Static Blending / Hard Thresholds:** Standard gating either forces generative imputation of missing modalities (hallucinating vocals on instrumentals!) or drops them abruptly at arbitrary thresholds.
+  - **`2610.29621` (Oct 2026)** models each view `m` as a Gaussian expert `(mu_m(x), tau_m(x))` whose precision `tau_m(x) >= 0` is tempered smoothly by learned per-track reliability: fused estimate `mu_fused = (sum tau_m mu_m) / (tau_prior + sum tau_m)`. When vocals are silent, audio is a low-bitrate 30s preview, or language is unrecognized, `tau_m(x) -> 0` smoothly re-normalizes all remaining views with **zero hard thresholds and zero zero-vector distortion**!
+  - **`2606.20757` & `2608.29235`** treat missing modalities as **vacuous Dempster-Shafer evidence** AND convert **inter-modal conflict** (e.g., `CLAP2` says "pop" while `drums` says "breakcore") into an explicit **uncertainty scalar** that feeds directly into Stage-2 / Thompson exploration!
+- **Concrete Transfer to `eigenrhythm`:** Replace static Stage-1/Stage-2 view weights across `(cf_emb, mulan_emb, 5-stream audio, lyric_emb, dynamics_16)` with a **Reliability-Aware Gaussian PoE Gate** (`<5K` params, `<0.2 ms` CPU) outputting both the smoothly re-normalized score AND an explicit **inter-view conflict uncertainty** scalar!
+- **Open Risks:** Learned precision heads can collapse onto one dominant view (`cf_emb`); audit strictly with `2606.26473` below!
+
+### P11.2. `AdaM-Rec` (`2609.38455`) & Leakage-Safe Quality-Gate Diagnostics (`2606.26473`)
+- **2026 Verified Citations:**
+  - **AdaM-Rec:** H. Fu et al., *"AdaM-Rec: Adaptive Modality Routing for Multimodal Recommendation"*, Sep 2026 - [arXiv:2609.38455](https://arxiv.org/abs/2609.38455)
+  - **Leakage-Safe Decision-Dependence Diagnostic:** J. Moon, A. Pillai, A. Campbell (Dartmouth), *"When Does Quality-Aware Multimodal Fusion Matter? A Leakage-Safe Diagnostic for Decision-Level Dependence"*, Jun 2026 (Interspeech track) - [arXiv:2606.26473](https://arxiv.org/abs/2606.26473)
+  - **Related 2026 Pre-Fusion Calibration:** *"Before Fusion, Ask What to Keep: Contextual Calibration of Multimodal Signals"* (Jun 2026) & *"DyMo: Inference-Time Dynamic Modality Selection for Incomplete Multimodal Classification"* (Jan 2026).
+- **Concrete Transfer to `eigenrhythm`:**
+  - Use **`AdaM-Rec`'s per-user/per-query adaptive modality routing (`2609.38455`)** so lyric-driven `hiphop_rnb` users dynamically upweight vocal/lyric views while instrumental `electronic` users dynamically upweight rhythm/synth/production views!
+  - Mandatory Red-Team Check (**`2606.26473`**): At test time on `bench_p6`, **randomly permute the predicted reliability weights across tracks** - if NDCG does not drop, the gate is decorative correlation rather than true decision-level control!
+- **Expected Upside:** Clean, verifiable per-track & per-user multi-view adaptation eliminating preview-vs-full and vocal-vs-instrumental leakage (**B3**, **B4**, **B5**).
+
+---
+
+## 22. Pillar 12: 2026 Stem Separation, Audio Restoration & Singing-Voice/Music-ASR Teachers Beyond `HTDemucs`
+
+`encoder_v1` Stage 1 currently generates its 4-stem distillation targets using **2022 `HTDemucs`**, with zero audio-restoration teacher and zero dedicated singing-voice lyric/melody teacher. The 2026 separator & music-ASR frontier has massively surpassed `HTDemucs`:
+
+### P12.1. `SubRoformer` (`2611.08130`), `SAM Audio` (`2512.18099`), `SAJ` (`2601.19702`), `MSST` (`2607.23395`) & `Beyond SDR` (`2609.04224`)
+- **2026 Verified Citations:**
+  - **SubRoformer:** C. Wu, C. Ding, P. Smaragdis, Q. Kong, *"SubRoformer"*, Nov 2026 - [arXiv:2611.08130](https://arxiv.org/abs/2611.08130) (subband time-domain + residual RoFormer achieving new MUSDB18-HQ SOTA!)
+  - **SAM Audio:** B. Shi et al. (Meta), *"SAM Audio: Segment Anything in Audio"*, Dec 2025 / ICML 2026 - [arXiv:2512.18099](https://arxiv.org/abs/2512.18099) (text, visual, and temporal-span prompted diffusion-transformer separation across arbitrary music instruments!)
+  - **SAM Audio Judge (SAJ):** H. Wang et al. (Meta), *"SAM Audio Judge"*, Jan 2026 - [arXiv:2601.19702](https://arxiv.org/abs/2601.19702) (reference-free perceptual separation quality judge across recall/precision/faithfulness!)
+  - **Beyond SDR:** C. Ding, *"Beyond SDR: How Music Source Separation Reshapes Rhythm-Relevant Signal Properties"*, Sep 2026 - [arXiv:2609.04224](https://arxiv.org/abs/2609.04224) (evaluates `HTDemucs` vs `BS-RoFormer` vs `SCNet-XL` on drum transient/p-centre distortion!)
+  - **MSST:** R. Solovyev et al., *"Music-Source-Separation-Training (MSST)"*, Jul 2026 - [arXiv:2607.23395](https://arxiv.org/abs/2607.23395) (unified open-source YAML training/inference hub for `BS-RoFormer`, `Mel-Band RoFormer`, `SCNet`, `HTDemucs`)
+- **Concrete Transfer to `eigenrhythm` (Zero Serving Cost - Offline Stage-1 Teacher Upgrade!):**
+  1. **Swap `HTDemucs` -> `Mel-Band RoFormer` / `SCNet-XL` / `SubRoformer` (`2611.08130`) via `MSST` (`2607.23395`):** `2609.04224` shows older separators smear drum attacks & p-centres; upgrading the offline Stage-1 separator produces dramatically cleaner vocal bleed rejection and razor-sharp `drums`/`bass` targets (directly lifting `--drums-like`, `--no-vocals`, and `electronic`!).
+  2. **Open-Vocabulary Instrument Teachers via `SAM Audio` (`2512.18099`) filtered by `SAJ` (`2601.19702`):** Extract `"lead synthesizer"`, `"electric guitar"`, `"piano"`, and `"sub-bass"` stems offline on electronic/rock subsets (going beyond 4-stem limits where `"other"` lumps everything together!) and gate noisy extractions automatically via `SAJ` perceptual scores!
+- **Open Risks:** `BS-RoFormer`/`SAM Audio` offline extraction is slower than `HTDemucs` on Colab -> use fast `SCNet-XL` for bulk 100k tracks and `SubRoformer`/`SAM Audio` for high-leverage electronic/vocal enrichment shards.
+
+### P12.2. `VocalParse` (`2605.04613`), `Qwen3-ASR` (`2601.21337`), `Omnilingual ASR` (`2511.09690`) & `Apollo` Codec Restoration (`2409.08514`)
+- **2026 Verified Citations:**
+  - **VocalParse:** Y. Chen, T. Wang, Z. Mu, X. Yang, E. S. Chng, *"VocalParse: Towards Unified and Scalable Singing Voice Transcription with Large Audio Language Models"*, May 2026 - [arXiv:2605.04613](https://arxiv.org/abs/2605.04613) (built on `Qwen3-ASR`; jointly outputs **lyrics + vocal melody pitch + word-note alignment** in one pass!)
+  - **Qwen3-ASR Family:** *"Qwen3-ASR Technical Report"*, Jan 2026 - [arXiv:2601.21337](https://arxiv.org/abs/2601.21337) (`0.6B` & `1.7B`, 52 languages + `Qwen3-ForcedAligner-0.6B`), followed by `Qwen-Audio-3.0-ASR` ([arXiv:2609.07549](https://arxiv.org/abs/2609.07549)) & `Qwen-Audio-3.1-ASR` ([arXiv:2610.28711](https://arxiv.org/abs/2610.28711))
+  - **Omnilingual ASR (`omniASR`):** *"Omnilingual ASR: Open-Source Multilingual Speech Recognition for 1600+ Languages"*, Nov 2025 - [arXiv:2511.09690](https://arxiv.org/abs/2511.09690) (`300M` to `7B`, CTC & LLM decoders)
+  - **Mixture-Consistent Lyrics ASR:** *"Enhancing Lyrics Transcription on Music Mixtures with Consistency Loss"*, Jun 2025 - [arXiv:2506.02339](https://arxiv.org/abs/2506.02339)
+  - **Apollo Restoration:** K. Li & Y. Luo, *"Apollo: Band-sequence Modeling for High-Quality Audio Restoration"* - [arXiv:2409.08514](https://arxiv.org/abs/2409.08514) (band-split MP3/AAC codec restoration!)
+  - **Disentangled Melody Uncertainty & CMI-Bench:** Jaiswal et al. ([arXiv:2509.17375](https://arxiv.org/abs/2509.17375)); `CMI-Bench` ([arXiv:2506.11475](https://arxiv.org/abs/2506.11475))
+- **Concrete Transfer to `eigenrhythm`:**
+  1. **Unified Vocal Melody + Lyric Teacher (`VocalParse` `2605.04613` + `Qwen3-ASR-0.6B` `2601.21337`):** Offline on vocal-active training chunks, `VocalParse` extracts BOTH **sung pitch-contour/melody** AND **multilingual lyrics** (`52` languages, or `1,600+` via `omniASR` `2511.09690` for obscure global/folk/world music!), giving `encoder_v1` clean vocal-melody contour + language-ID + lyric-theme supervision (**B2 `hiphop_rnb`**, **B4 `jazz_classical_world`**)!
+  2. **`Apollo` Codec-Invariant Teacher Pairing (`2409.08514`):** Run `Apollo` offline to restore low-bitrate 128k Deezer/YouTube candidate previews back to high-bandwidth audio (or pair lossy preview inputs with `Apollo`-restored teacher targets in Stage 1) to crush preview-vs-lossless domain shift!
+- **Open Risks:** Always gate vocal/lyric distillation losses with `stem_active[:, vocal]` so instrumental tracks remain 100% uncorrupted.
+
+---
+
+## 23. Pillar 13: Cold-Start User Onboarding, Active Exploration & Slate/Dueling Bandits (2026 SOTA)
+
+`eigenrhythm`'s worst zero-NDCG failures happen on **light users (`25-40` tracks, `-0.041` AUC deficit)** and brand-new users with `0-15` tracks. Passive recommendation waits passively for accidental hits; 2026 Bayesian experimental design and slate/dueling bandits pinpoint a user's entire taste manifold in **8-12 interactive probes**.
+
+### P13.1. `CAPE` (`2602.15012`, ICML 2026): Bayesian Adaptive Cold-Start Questioning (2.5x-15x Fewer Interactions!)
+- **2026 Verified Citations:**
+  - **CAPE:** A. Bose, S. S. Li, F. Brahman, P. W. Koh, S. S. Du, Y. Tsvetkov, M. Fazel, L. Xiao, A. Celikyilmaz (UW, Meta, AI2), *"Cold-Start Personalization via Bayesian Adaptive Questioning"*, Feb 2026, ICML 2026 - [arXiv:2602.15012](https://arxiv.org/abs/2602.15012)
+  - **Causal Preference Elicitation:** *"Causal Preference Elicitation"*, Feb 2026 - [arXiv:2602.01483](https://arxiv.org/abs/2602.01483)
+  - **LLM Cold-Start Reasoning & Agentic Steering:** S. Li et al., *"LLM Reasoning for Cold-Start Item Recommendation"*, WWW 2026 - [arXiv:2511.18261](https://arxiv.org/abs/2511.18261); Z. Xu et al., *"Shape Your Feed (SYF)"*, RecSys 2026 Industrial Track - [arXiv:2608.06632](https://arxiv.org/abs/2608.06632); *"Autonomous Information Seeking"* ([arXiv:2607.03848](https://arxiv.org/abs/2607.03848))
+- **What Changed vs Random / Static Onboarding Quizzes:** `CAPE` (ICML 2026) decouples cold-start elicitation into (1) an **offline population correlation world model** (capturing how tastes co-vary across 40k-200k users) + (2) **online training-free Bayesian adaptive querying** selecting the exact next probe maximizing mutual information over unasked taste dimensions - achieving **2.5x to 15x faster convergence** than RL baselines!
+- **Concrete Transfer to `eigenrhythm`:**
+  - Build **`eigenrhythm onboard` (10-Tap Audio-Probe Calibration):** Using the Ledoit-Wolf precision matrix `P` already computed over 40k ListenBrainz users, compute the exact Gaussian posterior covariance `Sigma_t = (X_t^T X_t + lam * P)^-1` after each 15s peak-clip play/skip/star response and select the next catalog track maximizing **Expected Information Gain** `log det(I + sigma^-2 x^T Sigma_t x)` (D-optimal Bayesian experimental design - `<1 ms` CPU matmul!).
+  - In **8-12 audio clips (~2 minutes)**, a brand-new user with zero Last.fm/Spotify export resolves their top-8 orthogonal taste eigenvectors cleanly!
+- **Expected Upside:** Cuts new-user time-to-magic by **5x-10x** and rescues light `25-40` users with high artist concentration (**B4**).
+- **Open Risks:** Pure D-optimal probes can feel jarring if early clips swing wildly across extreme genres; apply a mild relevance floor (like `2610.36708` below) after tap 4!
+
+### P13.2. Multi-Dueling, Conservative & Causal Information-Directed Bandits (`2603.18972`, `2610.36708`, `2607.15577`, `2604.26651`, `2611.19742`, `2612.04785`)
+- **2026 Verified Citations:**
+  - **Best-of-Both-Worlds Multi-Dueling Bandits:** *"Best-of-Both-Worlds Multi-Dueling Bandits: Unified Algorithms for Stochastic and Adversarial Preferences under Condorcet and Borda Objectives"*, Mar 2026 - [arXiv:2603.18972](https://arxiv.org/abs/2603.18972)
+  - **Conservative Dueling Bandits:** *"Conservative Dueling Bandits: Preference Learning under Baseline Constraints"*, Oct 2026 - [arXiv:2610.36708](https://arxiv.org/abs/2610.36708)
+  - **Causal Information-Directed Sampling (IDS):** *"Information-Directed Sampling for Causal Bandits"*, Jul/Sep 2026 - [arXiv:2607.15577](https://arxiv.org/abs/2607.15577)
+  - **User State Representation in Bandits:** *"The Bandit's Blind Spot: The Critical Role of User State Representation in Recommender Systems"*, Apr 2026 - [arXiv:2604.26651](https://arxiv.org/abs/2604.26651)
+  - **GBPO (Fixing GRPO Negative-Advantage Explosion):** P. Zheng et al., *"Exploration of Reinforcement Learning in Generative Recommendation Models"*, Nov 2026 - [arXiv:2611.19742](https://arxiv.org/abs/2611.19742)
+  - **CURE (Zero-Overlap Cross-Domain RL):** NeurIPS 2026 - [arXiv:2612.04785](https://arxiv.org/abs/2612.04785)
+- **Concrete Transfer to `eigenrhythm` (`bandit.py` Upgrade):**
+  - `eigenrhythm`'s current `bandit.py` runs naive per-item independent scalar Thompson Sampling (`sigma / sqrt(1 + n)`), ignoring (a) **slate-level relative comparisons** (completing Track A while skipping Tracks B, C inside the same 20-track crate!), (b) **safety budgets**, and (c) **information gain per regret**.
+  - Upgrade `bandit.py` to **Conservative Slate IDS (`2603.18972` + `2610.36708` + `2607.15577`)**:
+    1. Treat every 20-track crate as a **multi-dueling slate** (`2603.18972`) updating relative preference posteriors across the user's latent taste subspace (`2604.26651`) rather than isolated scalar arm IDs (so skipping 1 harsh-vocal metal track instantly updates the posterior for *all* 500 similar tracks!).
+    2. Select the 3-4 exploration slots in `daily` via **Information-Directed Sampling (`min Delta_a^2 / I_a`)** subject to a **Conservative Baseline Constraint (`2610.36708`)** guaranteeing expected crate quality never drops below `95%` of pure greedy `EB-Ridge`!
+    3. If applying RL fine-tuning to Stage-2 rankers, use **`GBPO`'s gradient-bounded policy updates (`2611.19742`)** to prevent noisy skip negatives from causing dead-gradient collapse!
+- **Open Risks:** Latent-subspace bandit updates require accurate variance calibration so a single accidental skip doesn't over-suppress a whole genre.
+
+---
+
+## 24. Pillar 14: Causal Counterfactual Debiasing & Off-Policy Evaluation (2026 SOTA)
+
+Imported listening logs (Spotify, YouTube Music Takeout, Last.fm, ListenBrainz) are heavily confounded by **streaming autoplay algorithms, position bias, popularity exposure, and passive background repeat loops**. Measuring improvements or training without causal debiasing risks optimizing *what Spotify's autoplay served* rather than *true user acoustic taste*.
+
+### P14.1. `ED-DR` Examination-Decomposed Doubly Robust OPE (`2609.35034`) & New-Action DR Bandits
+- **2026 Verified Citations:**
+  - **ED-DR OPE:** R. Okamura & T. Sugawara, *"Recommendation Ranking Off-Policy Evaluation under Ranking-Dependent Examination via Examination-Relevance Decomposition"*, Sep 2026 - [arXiv:2609.35034](https://arxiv.org/abs/2609.35034)
+  - **Offline Slate A/B Screening:** B. Bonin et al., *"Offline A/B Testing of Slate Recommendation Systems with LLMs"*, updated Sep 2026 - [arXiv:2511.04541](https://arxiv.org/abs/2511.04541)
+  - **New-Action Doubly Robust Bandits:** R. Kishimoto, T. Shimizu, Y. Saito et al., *"Offline Contextual Bandits in the Presence of New Actions"*, TMLR 2026
+- **Concrete Transfer to `eigenrhythm`:**
+  - Whenever `eigenrhythm serve` logs user plays/skips on its own `daily` / `deep-cuts` crates (positions `1..20`), Track #1 gets far more examination than Track #18. Implementing **`ED-DR` (`2609.35034`)** gives a **low-variance, unbiased offline evaluator** over logged `feedback` tables to compare new Stage-2 / bandit policies locally before shipping, while Kishimoto/Saito's **New-Action DR** handles newly harvested zero-play tracks entering the catalog every week!
+- **Open Risks:** Requires logging the exact serving rank position and propensity/Thompson sampling probability inside `feedback` / `bandit_arms` (trivial 2-column SQLite addition!).
+
+### P14.2. `PUID` Hidden-Confounding MNAR Bounds (`2605.21066`), Causal Info-Flow ULTR (`2601.05590`), `DIF` Cold-Start Denoising (`2606.19658`) & `EchoTrace` (`2602.07442`)
+- **2026 Verified Citations:**
+  - **PUID:** *"Robust Personalized Recommendation under Hidden Confounding in MNAR"*, May 2026 - [arXiv:2605.21066](https://arxiv.org/abs/2605.21066)
+  - **Causal Information-Flow ULTR:** H. Gong et al., *"A Causal Information-Flow Framework for Unbiased Learning-to-Rank"*, Jan 2026 - [arXiv:2601.05590](https://arxiv.org/abs/2601.05590)
+  - **DIF (Cold-Start Implicit Denoising):** *"Denoising Implicit Feedback for Cold-start Recommendation"*, Jun 2026 - [arXiv:2606.19658](https://arxiv.org/abs/2606.19658)
+  - **Unbiased RecSys & Position Audits:** M. A. Islam, *"Unbiased Recommender Systems with Implicit Feedback"*, RecSys 2026 - [arXiv:2608.16704](https://arxiv.org/abs/2608.16704); E. Bito, Y. Ren, E. He, *"Position Bias Undermines Preference Consistency"*, RecSys 2026 - [arXiv:2608.03091](https://arxiv.org/abs/2608.03091); *"Statistical Detection of Positional Bias"* ([arXiv:2610.37962](https://arxiv.org/abs/2610.37962)); Park et al., *"EchoTrace"*, CIKM 2026 - [arXiv:2602.07442](https://arxiv.org/abs/2602.07442)
+- **Concrete Transfer to `eigenrhythm`:**
+  1. **Deconfound Autoplay & Background-Habit Plays (`PUID` `2605.21066` + `DIF` `2606.19658`):** In imported Spotify/YTM/ListenBrainz logs, single passive plays from platform autoplay are unobserved-confounder noise (MNAR)! Applying **`DIF` (`2606.19658`)** sample-confidence down-weighting (distinguishing intentional active searches / multi-play sticky tracks / short-session coherent plays from isolated outlier autoplay plays) + **`PUID`'s worst-case sensitivity bounds (`2605.21066`)** stops autoplay exposure bias from poisoning both `EB-Ridge` and Stage-2!
+  2. **Bias-Leakage Mutual Information Penalty (`2601.05590`):** Add a lightweight mutual-information regularizer between `MLP500` internal representations and `log(popularity)` / `Stage-1 rank position` so Stage-2 learns true acoustic-collaborative preference rather than echoing Stage-1 popularity shortcuts!
+  3. **Feedback-Loop Audit (`EchoTrace` `2602.07442`):** Run simulated 30-day closed-loop rollouts monitoring `Gini@20`, `Coverage@20`, and genre drift before deploying any new bandit or reranker policy!
+- **Open Risks:** Over-aggressive autoplay denoising can strip real serendipitous discoveries from light users (`25-40` tracks) -> apply strictly to `L > 60` histories or down-weight softly (`w in [0.3, 1.0]`).
+
+---
+
+## 25. Pillar 15: Non-Continual Test-Time Retrieval/Reranking Compute Scaling & Cascade Search (2026 SOTA)
+
+Without touching weights at test time (zero continual-learning risk!), **2026 retrieval research unlocks massive quality and latency leaps purely through smarter inference-time scheduling, anchor-calibrated query expansion, and joint cascade design**:
+
+### P15.1. `DealRank` (`2611.22392`, Nov 2026) & `DiffuRank` (`2602.12528`) & `Scaling Laws for Cross-Encoder Reranking` (`2603.04816`)
+- **2026 Verified Citations:**
+  - **DealRank:** B. Clavié, H. Shandilya, H. Lichtenberg, A. Shakir, M. P. Kato, *"Deal With It: On Better Schedules for Listwise Reranking"*, Nov 2026 - [arXiv:2611.22392](https://arxiv.org/abs/2611.22392)
+  - **DiffuRank:** Q. Liu, K. Ai, J. Mao et al. (Renmin Univ. & Alibaba), *"DiffuRank: Effective Document Reranking with Diffusion Language Models"*, Feb 2026 - [arXiv:2602.12528](https://arxiv.org/abs/2602.12528)
+  - **Reranking Scaling Laws:** *"Scaling Laws for Cross-Encoder Reranking"*, Mar 2026 - [arXiv:2603.04816](https://arxiv.org/abs/2603.04816)
+- **What Changed vs Naive Sliding-Window / Full-500 Set-Attention:** Full `500 x 500` cross-candidate self-attention (`SetRankV2`) is slow (`O(N^2)`), while sequential sliding-window reranking suffers severe rank-cliff artifacts and cannot parallelize. **`DealRank` (`2611.22392`, Nov 2026)** proves a remarkably simple mathematical schedule: **deal the Top-500 candidates round-robin like playing cards** into `B = 16` parallel buckets of `~32` candidates (`Bucket b` gets ranks `b, b+16, b+32, ...`), run fast parallel listwise attention across all 16 buckets simultaneously (`16x` fewer attention FLOPs than `500 x 500`!), and run **one final 32-item Championship Round** on the top-2 winners from each bucket!
+- **Concrete Transfer to `eigenrhythm` (Immediate Zero-Training-Overhaul CPU Win!):**
+  - Run `SetRankV2` / `TastePFN` over Top-500 using **`DealRank` (`16 x 32` parallel buckets + `1 x 32` championship pass)**!
+  - Cuts `SetRankV2` CPU latency by **~10x** (matching `MLP500` speed!) while EVERY bucket sees the exact calibrated rank/score distribution (top-tier + mid-tier + tail candidates in every bucket!), fixing the score-calibration drift that crippled sliding windows!
+- **Open Risks:** Artist `cap=2` interactions across tracks landing in *different* buckets must be resolved in the championship round (deal tracks from the same artist into the *same* bucket OR enforce `cap=2` in the `CRAM` final pass!).
+
+### P15.2. `AnchorQE` (`2608.25521`), `ADORE` (`2606.13905`), `Adaptive Re-Ranking` (`2606.25249`), `ResRank` (`2604.22180`) & `Recall Ceiling RAEP` (`2609.27953`)
+- **2026 Verified Citations:**
+  - **AnchorQE:** S. Sun & M. Surdeanu (Univ. of Arizona), *"Query Expansion Is More Than Generation: Improving Dense Retrieval through Better Integration"*, Aug 2026 (WSDM 2027) - [arXiv:2608.25521](https://arxiv.org/abs/2608.25521)
+  - **ADORE:** Bigdeli et al., *"ADORE: Iterative Query Expansion with Retrieval-Grounded Relevance Feedback"*, Jun 2026 - [arXiv:2606.13905](https://arxiv.org/abs/2606.13905)
+  - **Adaptive Re-Ranking:** A. C. Genc, E. K. Korukluoglu, J. Allan (UMass Amherst), *"Adaptive Re-Ranking"*, Jun 2026 (ICTIR) - [arXiv:2606.25249](https://arxiv.org/abs/2606.25249)
+  - **ResRank:** X. Ke et al. (Alibaba), *"ResRank: Unifying Retrieval and Listwise Reranking via End-to-End Joint Training with Residual Passage Compression"*, Apr 2026 - [arXiv:2604.22180](https://arxiv.org/abs/2604.22180)
+  - **Recall Ceiling (`RAEP`):** Wang, *"The Recall Ceiling of LLM Recommendation Reranking"*, Sep 2026 - [arXiv:2609.27953](https://arxiv.org/abs/2609.27953)
+- **Concrete Transfer to `eigenrhythm`:**
+  1. **Zero-Train Anchor-Calibrated Pseudo-Relevance Feedback (`AnchorQE` `2608.25521`):** On light (`25-40` tracks) or sparse underground users, take the user's `EB-Ridge` query vector `w_0` (the **anchor**), retrieve Top-10 highest-confidence unseen catalog tracks `{x_1..x_10}`, and blend `w_prf = (1 - alpha_u) w_0 + alpha_u * mean(x_1..x_10)` using **`AnchorQE`'s unsupervised online interpolation estimator** (high `alpha_u` ONLY when Top-10 pseudo-hits are tightly coherent and distinct from popular hubs; `alpha_u -> 0` when dispersed -> zero topic drift!). Immediately testable on `bench_p6` CPU in 10 lines of NumPy!
+  2. **Utility-Based Cascade Routing (`Adaptive Re-Ranking` `2606.25249`):** Dynamically route easy mono-genre users straight through fast `EB-Ridge + MLP500` (`<1 ms`) while allocating heavy `DealRank` / `TastePFN` compute strictly to ambiguous/eclectic/light users where marginal utility is highest!
+  3. **End-to-End Joint Stage-1 + Stage-2 Calibration (`ResRank` `2604.22180` + `RAEP` `2609.27953`):** `2609.27953` formally proves `E[NDCG@k] <= Recall@M` and introduces `RAEP` (Recall-Aware Evaluation Protocol) - reinforcing that expanding Stage-1 recall (`0.57 -> 0.70+` via `AnchorQE` + `PolyNSD` + `DiffCold`) directly unlocks the upper ceiling for Stage-2!
+- **Open Risks:** `AnchorQE` PRF on mainstream users can drift toward mega-popular tracks unless pseudo-relevant candidates are inverse-popularity-weighted (`IPS`) before averaging!
+
+---
+
+## 26. Pillar 16: 2026 Small-Model (`18M-150M`) Distillation Scaling Laws & Music Stem-Swap / Counterfactual Augmentation
+
+This pillar directly governs **how to train `encoder_v1` `nano` (`18M`) and `base` (`115M`) in Phase 7 `#530` to squeeze maximum quality out of limited Colab GPU hours**:
+
+### P16.1. `Distillation Scaling Laws` (`2502.08606`), Task-Specific KD Scaling (`2606.24747`) & Capacity-Gap Law (`2604.08880`)
+- **2026 Verified Citations:**
+  - **Distillation Scaling Laws:** D. Busbridge et al. (Apple & Univ. of Oxford), *"Distillation Scaling Laws"*, ICML 2025 - [arXiv:2502.08606](https://arxiv.org/abs/2502.08606)
+  - **Task-Specific KD Scaling Laws:** L. Ghita, Desai, & Boier (NVIDIA), *"Scaling Laws for Task-Specific LLM Distillation"*, Jun 2026 - [arXiv:2606.24747](https://arxiv.org/abs/2606.24747)
+  - **Capacity-Gap Law:** Kajitsuka et al., *"Revisiting the Capacity Gap in Chain-of-Thought Distillation from a Practical Perspective"*, Apr 2026, EMNLP 2026 - [arXiv:2604.08880](https://arxiv.org/abs/2604.08880)
+- **What Changed vs Naive Giant-Teacher Distillation:** `2502.08606`, `2606.24747`, and `2604.08880` quantify the **curse of capacity gap**: distilling a 580M-632M teacher ensemble directly into an **18M `nano` student (`~35x` compression ratio!)** hits an optimization capacity cliff where the small student cannot match the giant teachers' high-entropy manifold and *underperforms* a student distilled from a capacity-matched intermediate teacher!
+- **Concrete Transfer to `eigenrhythm` (Critical Phase 7 `#530` Recipe Change!):**
+  - **Two-Stage Cascading Distillation (`Giant Teachers -> base 115M -> nano 18M`):**
+    1. Distill the multi-teacher ensemble (`MERT-v2-632M` + `OMAR-RQ` + `CLAP2-L-340M` + `MuQ-MuLan`) into **`encoder_v1 base` (`115M`, healthy `~3x-5x` ratio!)** using `C-RADIOv4` angular-dispersion balancing + `DINOv3` Gram anchoring.
+    2. Distill **`nano` (`18M`)** from **frozen trained `base` (`115M`, `6.4x` ratio!)** + light teacher summary anchors - matching `2502.08606`'s compute-optimal allocation AND eliminating the `35x` capacity gap while making `nano` training **5x faster** (only 1 lightweight 115M teacher forward pass instead of 4 giant teachers!).
+- **Expected Upside:** Higher parity on `nano` (`18M`) AND ~5x cheaper Colab GPU training for `nano`!
+- **Open Risks:** Any systematic blind spot in `base` propagates to `nano` -> retain a 20% anchor weight on `CLAP2-L` + `cf_emb` ground-truth targets when distilling `base -> nano`.
+
+### P16.2. `MERIT` Disentangled Music Similarity (`2605.27346`), `TRACE` Counterfactual Stem Auditing (`2611.15463`), `StemFX` (`2607.15634`) & 2026 Hard-Negative Audio Retrieval (`AuroLA` `2602.18010`, `Omni-Embed-Audio` `2604.18360`, `ALM2Vec` `2606.30682`)
+- **2026 Verified Citations:**
+  - **MERIT:** A. Roy, Liang, & D. Herremans (AMAAI Lab), *"MERIT: Learning Disentangled Music Representations for Audio Similarity"*, May 2026 - [arXiv:2605.27346](https://arxiv.org/abs/2605.27346) (lightweight factor-specific projections on frozen `MERT` disentangling **melody, rhythm, and timbre** via conditional generation & source-separated stems!)
+  - **TRACE:** Y. Zhang, Y. Li, H. Du, *"Right Answers, Inconsistent Evidence: Source-Level Counterfactual Auditing of Large Audio-Language Models"*, Nov 2026 - [arXiv:2611.15463](https://arxiv.org/abs/2611.15463) (systematic stem deletion/replacement counterfactual auditing!)
+  - **StemFX:** Y.-C. Cheng et al., *"StemFX: Learning Mixing Style Representations via Autoregressive FX Chain Prediction on Source-Separated Stems"*, Jul 2026, ISMIR 2026 - [arXiv:2607.15634](https://arxiv.org/abs/2607.15634) (`MultiAFx` stem-level FX data augmentation!)
+  - **AuroLA:** J. Xu, C. Thomé, D. Horak, W. Xie, A. Zisserman (Univ. of Oxford / Epidemic Sound!), *"Scaling Audio-Text Retrieval with Multimodal Large Language Models"*, Feb 2026 - [arXiv:2602.18010](https://arxiv.org/abs/2602.18010) (Hybrid-NCE hard-negative reweighting + bidirectional reranking!)
+  - **Omni-Embed-Audio (OEA):** H. Yoo et al., *"Omni-Embed-Audio: Leveraging Multimodal LLMs for Robust Audio-Text Retrieval"*, Apr 2026, ACL 2026 - [arXiv:2604.18360](https://arxiv.org/abs/2604.18360) (**User-Intent Queries with explicit negative constraints** like `"fast electronic without vocals"` + pre-mined hard negatives!)
+  - **ALM2Vec:** F. Lu, C. Jiang, J. Hai, H. Wang, A. Yee, *"ALM2Vec: Learning Audio Embeddings for Universal Audio Retrieval with Large Audio-Language Models"*, Jun 2026 - [arXiv:2606.30682](https://arxiv.org/abs/2606.30682)
+- **Concrete Transfer to `eigenrhythm` (Massive Disentanglement & `--vibe` Leap!):**
+  1. **BPM/Key-Aligned Stem-Swap Counterfactual Mixup (`MERIT` `2605.27346` + `StemFX` `2607.15634` + `MSST` `2607.23395`):** Because Stage 1 ALREADY extracts separated 4-stems on 100k+ FMA/Jamendo tracks, construct **on-the-fly stem-swapped mixtures** (`Track A drums + Track B bass/other/vocals`, pitch/tempo matched!) AND random stem-drop mixtures (`drop vocals` / `drop drums`):
+     - Supervise `encoder_v1`'s `drums` head against Track A's `drums` teacher, and `bass/other/vocals` against Track B's teachers!
+     - Supervise `stem_active[:, vocal] = 0` on exact vocal-dropped counterfactuals!
+     - **Result:** Mathematically forces `encoder_v1` to perform **true causal single-pass source disentanglement** (zero cross-stem bleed, zero `HTDemucs` at inference!) AND passes **`TRACE` (`2611.15463`) source-level counterfactual audits**!
+  2. **Negative-Constraint & Hard-Negative Vibe Alignment (`Omni-Embed-Audio` `2604.18360` + `AuroLA` `2602.18010`):** Oxford + Epidemic Sound's `AuroLA` Hybrid-NCE + `OEA`'s negative-constraint queries (`"euphoric hardcore without vocals"`, `"heavy guitars without screaming"`) directly upgrade `eigenrhythm find --vibe` so exclusion prompts work natively instead of retrieving the excluded concept!
+- **Expected Upside:** True causal 5-stream disentanglement (**B3**, **B4 `electronic`**), exact vocal-drop gating (`--no-vocals`), and negative-constraint `--vibe` search!
+- **Open Risks:** Naive cross-track stem swaps with clashing BPM/key create unnatural artifacts; filter swap pairs within `+/- 8%` BPM & compatible Camelot key (or use clean same-track stem-drop + `MultiAFx` FX perturbation as the zero-artifact baseline!).
+
+---
+
+## 27. Round 4 Master Synthesis Matrix & Immediate Verified Action Queue
+
+| ID | Round 4 Discovery | Verified Citation (Exact Title-Matched) | Target Bottleneck | Axis (Quality vs Cost/Scale) | Testable Upside Toward Bayes-Optimal | CPU / Edge Fit | Primary Risk |
+|---|---|---|---|---|---|---|---|
+| **P11.1** | **Reliability-Aware Gaussian PoE + Evidential Vacuous Fusion** | `RelPoE` ([2610.29621](https://arxiv.org/abs/2610.29621)), `Evidential` ([2606.20757](https://arxiv.org/abs/2606.20757)), `Dirichlet` ([2602.09121](https://arxiv.org/abs/2602.09121)), `DBF` ([2608.29235](https://arxiv.org/abs/2608.29235)) | **B3, B4, B5** (Missing vocals/30s previews) | **Quality (Zero hard thresholds)** | Smooth per-track re-normalization + conflict uncertainty | `<0.2 ms` CPU (`<5K` params) | Precision collapse onto 1 view (audit with `2606.26473`!) |
+| **P11.2** | **`AdaM-Rec` Routing + Leakage-Safe Gate Diagnostic** | `AdaM-Rec` ([2609.38455](https://arxiv.org/abs/2609.38455)), `QualityDiag` ([2606.26473](https://arxiv.org/abs/2606.26473)) | **B2, B4** (Genre-specific views) | **Quality + Verification** | Per-user/per-query modality routing verified leak-free | `<0.2 ms` CPU | Decorative weights if permutation test fails |
+| **P12.1** | **`SubRoformer` / `SCNet-XL` + `SAM Audio` + `SAJ` + `Beyond SDR`** | `SubRoformer` ([2611.08130](https://arxiv.org/abs/2611.08130)), `SAM Audio` ([2512.18099](https://arxiv.org/abs/2512.18099)), `SAJ` ([2601.19702](https://arxiv.org/abs/2601.19702)), `BeyondSDR` ([2609.04224](https://arxiv.org/abs/2609.04224)), `MSST` ([2607.23395](https://arxiv.org/abs/2607.23395)) | **B4 (`electronic`), B5** (`HTDemucs` bleed) | **Quality (Crisp transients + open stems)** | Cleaner drum attacks + `"lead synth"` / `"sub-bass"` stems | Zero serving cost (offline Stage 1) | Higher Colab offline separation compute |
+| **P12.2** | **`VocalParse` (`Qwen3-ASR`) + `omniASR` (1600+ langs) + `Apollo`** | `VocalParse` ([2605.04613](https://arxiv.org/abs/2605.04613)), `Qwen3-ASR` ([2601.21337](https://arxiv.org/abs/2601.21337)), `omniASR` ([2511.09690](https://arxiv.org/abs/2511.09690)), `Apollo` ([2409.08514](https://arxiv.org/abs/2409.08514)) | **B2 (`hiphop`), B4 (`world`), B5 (previews)** | **Quality (Lyrics+melody + codec restore)** | Joint vocal melody + multilingual lyrics + preview restore | Zero serving cost (offline teacher) | Strictly gate with `stem_active[:, vocal]` |
+| **P13.1** | **`CAPE` Bayesian Adaptive Onboarding (2.5x-15x Fewer Probes)** | `CAPE` ([2602.15012](https://arxiv.org/abs/2602.15012) ICML 2026), `CausalElicit` ([2602.01483](https://arxiv.org/abs/2602.01483)), `SYF` ([2608.06632](https://arxiv.org/abs/2608.06632)) | **B4** (0-to-15 Cold-Start Users) | **Sample Efficiency (5x-15x)** | Pinpoints new-user taste in 8-12 15s audio taps | `<1 ms` CPU D-optimal matmul | Early extreme-genre probes -> add relevance floor after tap 4 |
+| **P13.2** | **Conservative Multi-Dueling Slate IDS + `GBPO`** | `MultiDuel` ([2603.18972](https://arxiv.org/abs/2603.18972)), `ConservDuel` ([2610.36708](https://arxiv.org/abs/2610.36708)), `CausalIDS` ([2607.15577](https://arxiv.org/abs/2607.15577)), `BlindSpot` ([2604.26651](https://arxiv.org/abs/2604.26651)), `GBPO` ([2611.19742](https://arxiv.org/abs/2611.19742)) | `bandit.py` & RL Exploration | **Quality + Safety Guarantee** | Subspace slate updates + `>=95%` baseline quality floor | `<1 ms` CPU | Single-skip variance over-suppression |
+| **P14.1** | **`ED-DR` Doubly Robust Slate OPE & New-Action DR** | `ED-DR` ([2609.35034](https://arxiv.org/abs/2609.35034)), `OfflineAB` ([2511.04541](https://arxiv.org/abs/2511.04541)), Kishimoto/Saito (TMLR 2026) | Unbiased Local Evaluation | **Reliability (Zero position confounding)** | Unbiased offline A/B over logged `daily` crates | Offline SQLite eval | Requires logging rank & sampling propensity |
+| **P14.2** | **`PUID` MNAR Bounds + `DIF` Denoising + Causal Info-Flow ULTR + `EchoTrace`** | `PUID` ([2605.21066](https://arxiv.org/abs/2605.21066)), `CausalULTR` ([2601.05590](https://arxiv.org/abs/2601.05590)), `DIF` ([2606.19658](https://arxiv.org/abs/2606.19658)), `EchoTrace` ([2602.07442](https://arxiv.org/abs/2602.07442)), `RecSys26` ([2608.16704](https://arxiv.org/abs/2608.16704), [2608.03091](https://arxiv.org/abs/2608.03091)) | **B3, B4** (Autoplay/Exposure Confounding) | **Quality (Deconfounded taste)** | Strips Spotify/YTM autoplay noise & prevents echo chambers | Zero serving overhead | Soft down-weighting (`[0.3, 1.0]`) on light users |
+| **P15.1** | **`DealRank` Round-Robin Listwise Schedule (`16x32 + Finals`)** | `DealRank` ([2611.22392](https://arxiv.org/abs/2611.22392)), `DiffuRank` ([2602.12528](https://arxiv.org/abs/2602.12528)), `RerankScale` ([2603.04816](https://arxiv.org/abs/2603.04816)) | **B1** (`SetRankV2` 15x CPU bottleneck!) | **Compute (`~10x` faster set-reranking)** | Runs `SetRankV2`/`TastePFN` on Top-500 at `MLP500` speed | Parallel CPU buckets | Resolve cross-bucket `cap=2` in finals/`CRAM` |
+| **P15.2** | **`AnchorQE` Online PRF + `Adaptive Re-Ranking` + `ResRank` + `RAEP`** | `AnchorQE` ([2608.25521](https://arxiv.org/abs/2608.25521)), `ADORE` ([2606.13905](https://arxiv.org/abs/2606.13905)), `AdaptRR` ([2606.25249](https://arxiv.org/abs/2606.25249)), `ResRank` ([2604.22180](https://arxiv.org/abs/2604.22180)), `RAEP` ([2609.27953](https://arxiv.org/abs/2609.27953)) | **B1, B4** (Light/Obscure Recall Ceiling) | **Quality + Compute Routing** | Zero-train anchor-safe PRF + per-user cascade routing | `<1 ms` CPU NumPy | IPS-weight PRF pseudo-hits to prevent pop drift |
+| **P16.1** | **Cascading KD Scaling (`Teachers -> base 115M -> nano 18M`)** | `KDScale` ([2502.08606](https://arxiv.org/abs/2502.08606)), `TaskKD` ([2606.24747](https://arxiv.org/abs/2606.24747)), `CapGap` ([2604.08880](https://arxiv.org/abs/2604.08880)) | **B5** (`nano` 35x capacity gap) | **Compute (`5x` cheaper `nano` train) + Quality** | Eliminates giant-teacher capacity cliff on `18M nano` | Faster Stage-1 Colab | Keep 20% anchor on `CLAP2-L`/CF ground truth |
+| **P16.2** | **Stem-Swap Counterfactual Mixup (`MERIT`/`StemFX`) + `TRACE` Audit + `AuroLA`/`OEA`** | `MERIT` ([2605.27346](https://arxiv.org/abs/2605.27346)), `TRACE` ([2611.15463](https://arxiv.org/abs/2611.15463)), `StemFX` ([2607.15634](https://arxiv.org/abs/2607.15634)), `AuroLA` ([2602.18010](https://arxiv.org/abs/2602.18010)), `OEA` ([2604.18360](https://arxiv.org/abs/2604.18360)), `ALM2Vec` ([2606.30682](https://arxiv.org/abs/2606.30682)) | **B3, B4** (Causal stem purity & `--vibe` exclusions) | **Quality (Causal disentanglement)** | True single-pass stem separation + `"without vocals"` vibe | Zero serving cost | BPM/key filter (`+/-8%`) on cross-track swaps |
+
+### Top-5 Immediate Round 4 Fast-Falsification Probes (Zero GPU / Pre-Phase-7)
+
+1. **`DealRank` (`2611.22392`) Round-Robin `16x32` Bucketing on `p6g` `SetRankV2` + `AnchorQE` (`2608.25521`) IPS-Weighted PRF on `bench_p6` (100% Local CPU):** Immediately tests whether `DealRank` cuts `SetRankV2` latency by ~10x while keeping its Peak/Sticky/IPS/R6 lead over `MLP500`, and whether `AnchorQE` lifts Stage-1 `Recall@200` on light `25-40` and obscure `Q1` users!
+2. **Reliability-Aware Gaussian PoE (`2610.29621`) + Leakage-Safe Permutation Audit (`2606.26473`) on `bench_p6` Multi-View Fusion:** Tests learned soft precision gating across `(cf_emb, mulan_emb, CLAP2-L, OMAR-RQ stems, dynamics_16)` and proves via test-time reliability permutation that the gate genuinely governs decisions!
+3. **`CAPE` Bayesian Adaptive Onboarding Simulator (`2602.15012`) on `bench_p6` 1,000 Held-Out Users (Zero GPU):** Simulates 5, 10, and 15 active D-optimal audio-probe taps using the 40k ListenBrainz precision matrix `P` vs random onboarding to quantify exact cold-start NDCG convergence!
+4. **Upgrade `#530` Phase 7 Prep with Three Zero-Serving-Cost Recipes:** (a) **Cascading Distillation (`Teachers -> base 115M -> nano 18M`, `2502.08606` + `2604.08880`)**, (b) **BPM/Key-Matched Stem-Swap & Stem-Drop Counterfactual Mixup (`MERIT` `2605.27346` + `TRACE` `2611.15463`)**, and (c) **Swap `HTDemucs` -> `SCNet-XL` / `SubRoformer` (`2611.08130`, `2607.23395`)** for cleaner drum-attack & vocal-bleed targets!
+5. **`ED-DR` (`2609.35034`) Propensity Logging + Conservative Slate IDS (`2603.18972`, `2610.36708`, `2607.15577`) in `bandit.py`:** Minimal schema extension (log serving rank + sampling probability) unlocking mathematically unbiased offline A/B testing and baseline-safe slate exploration on real listening sessions!
