@@ -256,6 +256,195 @@ def test_drop60_stratified_token_drop_and_rope_position_preservation() -> None:
     assert torch.allclose(o_eval, o_tail, atol=1e-6)
 
 
+def test_drop60_forward_features_threads_rope_pos_ids_end_to_end() -> None:
+    """Kill mutant M5b: verify `EigenRhythmEncoderV2.forward_features` threads `active_pos_ids` into `self.layers`."""
+    torch.manual_seed(58)
+    cfg = _make_compact_upper_cfg("hybrid_diffv2_drop60_qknorm", with_teacher_heads=False)
+    m = EigenRhythmEncoderV2(cfg)
+    feats = torch.randn(2, int(m.frontend.out_channels), 360)  # 360 frames -> 60 tokens (K=6 -> 24 kept @ 60% drop)
+    aux = torch.randn(2, 360, 4)
+
+    # 1. Train mode with automatic 60% token dropping: spy every upper layer & attention module
+    seen_layer_pos: list[torch.Tensor | None] = []
+    seen_attn_pos: list[torch.Tensor | None] = []
+    hooks = []
+    for blk in m.layers:
+        hooks.append(
+            blk.register_forward_pre_hook(
+                lambda _mod, args, kwargs: seen_layer_pos.append(
+                    kwargs.get("pos_ids") if "pos_ids" in kwargs else (args[3] if len(args) > 3 else None)
+                ),
+                with_kwargs=True,
+            )
+        )
+        hooks.append(
+            blk.attn.register_forward_pre_hook(
+                lambda _mod, args, kwargs: seen_attn_pos.append(
+                    kwargs.get("pos_ids") if "pos_ids" in kwargs else (args[3] if len(args) > 3 else None)
+                ),
+                with_kwargs=True,
+            )
+        )
+
+    m.train()
+    m.set_token_drop_ratio(0.60)
+    try:
+        with torch.no_grad():
+            _ = m.forward_features(feats, aux, return_teacher=False)
+    finally:
+        for h in hooks:
+            h.remove()
+
+    assert len(seen_layer_pos) == len(m.layers)
+    assert len(seen_attn_pos) == len(m.layers)
+    ref_pos = seen_layer_pos[0]
+    assert ref_pos is not None, "M5b regression: forward_features passed pos_ids=None under 60% train drop"
+    assert ref_pos.shape == (2, 24)
+    for b in range(2):
+        row = ref_pos[b].tolist()
+        assert row == sorted(set(row)) and 0 <= row[0] and row[-1] < 60
+        for seg in range(6):
+            assert sum(seg * 10 <= p < (seg + 1) * 10 for p in row) == 4
+    for lp, ap in zip(seen_layer_pos, seen_attn_pos):
+        assert lp is not None and torch.equal(lp, ref_pos)
+        assert ap is not None and torch.equal(ap, ref_pos)
+
+    # 2. Deterministic behavioral check: passing non-contiguous dropped `pos_ids` must match manual
+    #    RoPE-indexed upper execution and diverge meaningfully from forcing `pos_ids=None` inside `self.layers`.
+    m.eval()
+    with torch.no_grad():
+        out_real = m.forward_features(feats, aux, return_teacher=False, pos_ids=ref_pos)["mulan_emb"]
+
+        # Replicate upper stack manually with true `ref_pos` vs forced `pos_ids=None` mutant
+        h = m.stem(feats)
+        cos, sin = m.rope_cos, m.rope_sin
+        early_outs = []
+        for eblk in m.early_layers:
+            h = eblk(h)
+            early_outs.append(h)
+
+        h_true = gather_sequence_tokens(h, ref_pos)
+        outs_true = [gather_sequence_tokens(eo, ref_pos) for eo in early_outs]
+        for blk in m.layers:
+            h_true = blk(h_true, cos, sin, pos_ids=ref_pos)
+            outs_true.append(h_true)
+
+        h_none = gather_sequence_tokens(h, ref_pos)
+        outs_none = [gather_sequence_tokens(eo, ref_pos) for eo in early_outs]
+        for blk in m.layers:
+            h_none = blk(h_none, cos, sin, pos_ids=None)
+            outs_none.append(h_none)
+
+        def _mulan_from_layers(layer_outs: list[torch.Tensor]) -> torch.Tensor:
+            stacked = torch.stack(layer_outs, dim=1)
+            h_m = m.head_norms["mulan"](m.layer_w_mulan(stacked))
+            return torch.nn.functional.normalize(m.mulan_head(m.pool_mulan(h_m)), dim=-1)
+
+        out_manual_true = _mulan_from_layers(outs_true)
+        out_manual_none = _mulan_from_layers(outs_none)
+
+    assert torch.allclose(out_real, out_manual_true, atol=1e-5), (
+        f"M5b regression: forward_features diverged from RoPE-indexed reference ({(out_real - out_manual_true).abs().max().item()})"
+    )
+    assert float((out_real - out_manual_none).abs().max().item()) > 1e-3, (
+        "M5b regression: forward_features matched pos_ids=None contiguous mutant"
+    )
+
+
+def test_block_attnres_forward_features_depth_causality_and_accumulation() -> None:
+    """Kill mutants M3c & M3d: verify exact BlockAttnRes accumulation (`len==g+2`), evolution, and depth causality."""
+    torch.manual_seed(77)
+    cfg = _make_compact_upper_cfg("hybrid_diffv2_drop45_attnres_qknorm", with_teacher_heads=False)
+    cfg.n_layers = 6
+    cfg.attnres_block_size = 2  # 3 gates: g=0 after L1, g=1 after L3, g=2 after L5
+    m = EigenRhythmEncoderV2(cfg).eval()
+    assert len(m.attnres_gates) == 3
+
+    feats = torch.randn(2, int(m.frontend.out_channels), 240)
+    aux = torch.randn(2, 240, 4)
+
+    def _run_and_capture() -> tuple[torch.Tensor, list[tuple[torch.Tensor, list[torch.Tensor], torch.Tensor]], torch.Tensor]:
+        captured: list[list[tuple[torch.Tensor, list[torch.Tensor], torch.Tensor]]] = [[] for _ in m.attnres_gates]
+        early_last_out: list[torch.Tensor] = []
+        hooks = []
+        hooks.append(
+            m.early_layers[-1].register_forward_hook(lambda _mod, _inp, out: early_last_out.append(out.detach().clone()))
+        )
+        for g, gate in enumerate(m.attnres_gates):
+            def _make_hook(idx: int):
+                def _hook(_mod, inp, out):
+                    cur_h, prev_blocks = inp
+                    captured[idx].append((
+                        cur_h.detach().clone(),
+                        [b.detach().clone() for b in prev_blocks],
+                        out.detach().clone(),
+                    ))
+                return _hook
+            hooks.append(gate.register_forward_hook(_make_hook(g)))
+        try:
+            with torch.no_grad():
+                emb = m.forward_features(feats, aux, return_teacher=False)["mulan_emb"]
+        finally:
+            for h in hooks:
+                h.remove()
+        assert len(early_last_out) == 1
+        for g in range(len(m.attnres_gates)):
+            assert len(captured[g]) == 1, f"Gate {g} expected 1 call, got {len(captured[g])}"
+        return early_last_out[0], [c[0] for c in captured], emb
+
+    h_upper_in, base_gates, base_emb = _run_and_capture()
+
+    # 1. Exact block_states accumulation: len(prev_blocks) == g + 2 (kills M3d missing append & M3c extra append)
+    for g, (cur_h, prev_blocks, gate_out) in enumerate(base_gates):
+        assert len(prev_blocks) == g + 2, f"Gate {g} expected {g + 2} block states, got {len(prev_blocks)}"
+        assert torch.equal(prev_blocks[0], h_upper_in), f"Gate {g} prev_blocks[0] must equal upper-stack entry state"
+        assert torch.equal(prev_blocks[-1], cur_h), f"Gate {g} prev_blocks[-1] must equal pre-gate current block state"
+        # Non-trivial evolution across blocks
+        assert float((prev_blocks[-1] - prev_blocks[0]).abs().max().item()) > 1e-2
+        if g > 0:
+            assert float((prev_blocks[g + 1] - prev_blocks[g]).abs().max().item()) > 1e-2
+        assert float((gate_out - cur_h).abs().max().item()) > 1e-3
+
+    # 2. Strict depth causality (kills M3c future-layer leakage):
+    #    Perturbing final upper layer `layers[-1]` must leave gates 0 and 1 bitwise identical (inputs + outputs),
+    #    while gate 2 (which runs after `layers[-1]`) and final embedding must change.
+    saved_last = m.layers[-1].ff.w3.weight.detach().clone()
+    try:
+        with torch.no_grad():
+            m.layers[-1].ff.w3.weight.add_(1.0)
+        _, pert_last_gates, pert_last_emb = _run_and_capture()
+    finally:
+        with torch.no_grad():
+            m.layers[-1].ff.w3.weight.copy_(saved_last)
+
+    for g in (0, 1):
+        base_cur, base_prev, base_out = base_gates[g]
+        pert_cur, pert_prev, pert_out = pert_last_gates[g]
+        assert torch.equal(base_cur, pert_cur), f"M3c causality leak into gate {g} cur_h from layers[-1]"
+        assert len(base_prev) == len(pert_prev)
+        for p_idx, (bp, pp) in enumerate(zip(base_prev, pert_prev)):
+            assert torch.equal(bp, pp), f"M3c causality leak into gate {g} prev_blocks[{p_idx}] from layers[-1]"
+        assert torch.equal(base_out, pert_out), f"M3c causality leak into gate {g} output from layers[-1]"
+    assert float((base_gates[2][2] - pert_last_gates[2][2]).abs().max().item()) > 1e-2
+    assert float((base_emb - pert_last_emb).abs().max().item()) > 1e-3
+
+    # Also verify perturbing middle layer `layers[2]` leaves gate 0 bitwise identical while changing gates 1 & 2
+    saved_mid = m.layers[2].ff.w3.weight.detach().clone()
+    try:
+        with torch.no_grad():
+            m.layers[2].ff.w3.weight.add_(1.0)
+        _, pert_mid_gates, _ = _run_and_capture()
+    finally:
+        with torch.no_grad():
+            m.layers[2].ff.w3.weight.copy_(saved_mid)
+
+    assert torch.equal(base_gates[0][0], pert_mid_gates[0][0])
+    assert all(torch.equal(bp, pp) for bp, pp in zip(base_gates[0][1], pert_mid_gates[0][1]))
+    assert torch.equal(base_gates[0][2], pert_mid_gates[0][2])
+    assert float((base_gates[1][2] - pert_mid_gates[1][2]).abs().max().item()) > 1e-2
+    assert float((base_gates[2][2] - pert_mid_gates[2][2]).abs().max().item()) > 1e-2
+
+
 def test_upper_ablation_presets_param_ratios_and_flops() -> None:
     """All 4 full-scale #580 presets must sit tightly around ~22.5M serving params with expected FLOP ordering."""
     serving = {}

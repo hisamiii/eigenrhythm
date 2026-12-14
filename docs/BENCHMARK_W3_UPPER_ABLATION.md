@@ -42,7 +42,7 @@ Direct inspection of `src/eigenrhythm/encoder_v2/backbone.py` (commit `5536905`,
 |---|---:|---:|---:|---|---:|---:|---:|---:|
 | `#580` anchor `hybrid_diffv2_drop45_qknorm` | `210.22s` | `555` | `63.36` | Yes (`488..555`) | `0.40905` (`0.7419 / 0.2186 / 0.2667`) | `0.75565` | `0.06871 / 0.07242` | `8.57173` (`+0.43829`) |
 | `#579` iso-step snapshot (`S_iso=632`) | `223.06s` | `632` | `65.16` | No (pre-tail) | `0.42852` (`0.7603 / 0.2434 / 0.2818`) | `0.76360` | `0.06796 / n/a` | `8.58337`* (`seed+51`) |
-| `#579` full iso-wall run (`330s`) | `330.39s` | `897` | `65.16` | Yes (`793..897`) | `0.44278` (`0.7749 / 0.2613 / 0.2922`) | `0.76386` | `0.07331 / 0.07024` | `8.57030` (`+0.43972`) |
+| `#579` full iso-wall run (`330s`) | `330.38s` | `897` | `65.16` | Yes (`793..897`) | `0.44278` (`0.7749 / 0.2613 / 0.2922`) | `0.76386` | `0.07331 / 0.07024` | `8.57030` (`+0.43972`) |
 
 - Reproducibility check: `#580`'s `210s` anchor (`63.36 trk/s`, `22.49M` serving params, `0.059%` GPU dead grads) closely tracks `#579`'s throughput (`65.16 trk/s`) and scales monotonically with step budget (`555 -> 632 -> 897` steps: `val_cos 0.4091 -> 0.4285 -> 0.4428`; `#579`'s `632`-step snapshot also stayed at higher cosine LR on a `330s` schedule vs `#580`'s `210s` schedule decaying to `3e-5` by step `555`).
 - QK-Norm toggle verification: `use_qk_norm=True` vs `use_qk_norm=False` scale-invariance and SDPA/ONNX parity are directly mutant-tested in `tests/test_w3_upper_ablation.py`; a separate 210s `use_qk_norm=False` GPU training run was not executed since `#579` already locked `use_qk_norm=True` with zero instability across all 4 backbones.
