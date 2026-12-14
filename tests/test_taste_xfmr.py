@@ -563,6 +563,85 @@ def test_causal_heard_section_mask_ood_completion_and_legacy_disable() -> None:
         PackerConfig(section_span_mode="invalid_mode")
 
 
+def test_causal_heard_section_mask_nan_inf_completion_finite_forward_and_grads() -> None:
+    """Verify `completion_ratio = NaN / ±inf` yields `k==0` mask, finite outputs, and finite `skip_kv_fuse` grads."""
+    K = 6
+    special_comp = torch.tensor([[float("nan"), float("-inf"), float("inf")]], dtype=torch.float32)
+    mask = build_heard_section_mask(special_comp, K)
+    assert mask.shape == (1, 3, K) and mask.dtype == torch.bool
+    expected_k0 = torch.tensor([True, False, False, False, False, False], dtype=torch.bool)
+    expected_all = torch.ones(K, dtype=torch.bool)
+    assert torch.equal(mask[0, 0], expected_k0), f"NaN must map to k==0 only, got {mask[0, 0]}"
+    assert torch.equal(mask[0, 1], expected_k0), f"-inf must map to k==0 only, got {mask[0, 1]}"
+    assert torch.equal(mask[0, 2], expected_all), f"+inf must map to all K sections, got {mask[0, 2]}"
+
+    B, T, C = 2, 4, 4
+    nan_comp = torch.tensor(
+        [
+            [0.85, float("nan"), 0.12, float("inf")],
+            [float("nan"), float("-inf"), 0.90, 0.20],
+        ],
+        dtype=torch.float32,
+    )
+    hm = torch.ones(B, T, dtype=torch.bool)
+
+    for causal_mask in (True, False):
+        for dtype in (torch.float32, torch.bfloat16):
+            torch.manual_seed(43)
+            model = UserTasteTransformer(
+                TasteXfmrConfig.tiny(dropout=0.0, causal_heard_section_mask=causal_mask)
+            ).to(dtype=dtype)
+            ha = _make_random_audio((B, T), seed=131, dtype=dtype)
+            he = _make_engagement(B, T, completion=nan_comp, seed=132, dtype=dtype)
+            ca = _make_random_audio((B, C), seed=133, dtype=dtype)
+
+            out = model(ha, he, hm, cand_audio=ca)
+            for key in ("hist_ctx", "user_pos_queries", "user_neg_queries", "veto_penalty", "logits"):
+                assert torch.all(torch.isfinite(out[key])), (
+                    f"Non-finite {key} for NaN completion_ratio (causal={causal_mask}, dtype={dtype})"
+                )
+            assert torch.all(out["veto_penalty"] <= 0.0)
+
+            loss = out["logits"].sum() + out["veto_penalty"].sum()
+            loss.backward()
+
+            # Explicitly verify skip_kv_fuse receives finite non-None grads (zero NaN poisoning)
+            skip_fuse_checked = 0
+            for name, p in model.skip_veto_head.skip_kv_fuse.named_parameters():
+                assert p.grad is not None, f"Missing grad in skip_kv_fuse.{name}"
+                assert torch.all(torch.isfinite(p.grad)), (
+                    f"Non-finite grad in skip_kv_fuse.{name} (causal={causal_mask}, dtype={dtype})"
+                )
+                skip_fuse_checked += 1
+            assert skip_fuse_checked > 0
+
+            for name, p in model.named_parameters():
+                if p.grad is not None:
+                    assert torch.all(torch.isfinite(p.grad)), (
+                        f"Non-finite grad in {name} (causal={causal_mask}, dtype={dtype})"
+                    )
+
+    # Confirm NaN event in causal mode strictly isolates unheard sections k=1..5 (exact 0.0 diff)
+    torch.manual_seed(44)
+    model_c = UserTasteTransformer(TasteXfmrConfig.tiny(dropout=0.0, causal_heard_section_mask=True)).eval()
+    ha1 = _make_random_audio((B, T), seed=141)
+    ha2 = TrackAudioFeatures(
+        stream_compact=ha1.stream_compact.clone(),
+        trajectory=ha1.trajectory.clone(),
+        dynamics_16=ha1.dynamics_16.clone(),
+        stem_active=ha1.stem_active.clone(),
+    )
+    ha2.stream_compact[0, 1, :, 1:, :] = -7.0 * ha2.stream_compact[0, 1, :, 1:, :] + 3.0
+    ha2.stem_active[0, 1, 1:, :] = 1.0 - ha2.stem_active[0, 1, 1:, :]
+    he_nan = _make_engagement(B, T, completion=nan_comp, seed=142)
+    ca_nan = _make_random_audio((B, C), seed=143)
+    with torch.no_grad():
+        o1 = model_c(ha1, he_nan, hm, cand_audio=ca_nan)
+        o2 = model_c(ha2, he_nan, hm, cand_audio=ca_nan)
+    for key in ("hist_ctx", "user_pos_queries", "user_neg_queries", "veto_penalty", "logits"):
+        assert float((o1[key] - o2[key]).abs().max().item()) == 0.0
+
+
 # ---------------------------------------------------------------------------
 # 5. End-to-End Audio-to-Taste Fine-Tuning Hook (Real `EncoderV2Base`)
 # ---------------------------------------------------------------------------

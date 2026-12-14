@@ -617,6 +617,16 @@ class CrossTasteBlock(nn.Module):
 # ---------------------------------------------------------------------------
 
 
+def _sanitize_completion_ratio(
+    completion_ratio: torch.Tensor,
+    *,
+    device: torch.device | None = None,
+) -> torch.Tensor:
+    """Sanitize `completion_ratio` to finite fp32 values in `[0.0, 1.0]` (`NaN`/`-inf` -> `0.0`, `+inf` -> `1.0`)."""
+    t = completion_ratio.to(device=device, dtype=torch.float32) if device is not None else completion_ratio.float()
+    return torch.nan_to_num(t, nan=0.0, posinf=1.0, neginf=0.0).clamp(0.0, 1.0)
+
+
 def build_heard_section_mask(
     completion_ratio: torch.Tensor,
     temporal_k: int,
@@ -625,15 +635,18 @@ def build_heard_section_mask(
 
     Assumes the `K` song sections span `[0%, 100%]` of the track (or clip relative to
     `completion_ratio`) in chronological order:
-      - `n_heard = ceil(clamp(completion_ratio, 0, 1) * K).clamp(1, K)`
+      - `comp_safe = nan_to_num(completion_ratio.float(), nan=0.0, posinf=1.0, neginf=0.0).clamp(0.0, 1.0)`
+      - `n_heard = ceil(comp_safe * K).clamp(1, K)`
       - Section `k` is heard iff `k < n_heard`.
-      - `completion_ratio <= 0.0` always retains `k=0` valid (prevents all-False softmax/SDPA NaN).
-      - Out-of-domain values (e.g. `-0.1`, `1.5`) clamp safely to `[0.0, 1.0]`.
+      - `completion_ratio <= 0.0` (and `NaN`/`-inf`) always retain `k=0` valid (prevents all-False
+        softmax/SDPA NaN and platform-dependent `NaN -> int64` cast UB).
+      - Out-of-domain values (e.g. `-0.1`, `1.5`, `±inf`) clamp safely to `[0.0, 1.0]`.
     """
     K = int(temporal_k)
     if K < 1:
         raise ValueError(f"temporal_k must be >= 1, got {temporal_k}")
-    n_heard = torch.ceil(completion_ratio.float().clamp(0.0, 1.0) * float(K)).long().clamp(1, K)
+    comp_safe = _sanitize_completion_ratio(completion_ratio)
+    n_heard = torch.ceil(comp_safe * float(K)).long().clamp(1, K)
     k_idx = torch.arange(K, device=completion_ratio.device).view(*([1] * completion_ratio.ndim), K)
     return k_idx < n_heard.unsqueeze(-1)
 
@@ -839,7 +852,7 @@ class ImplicitEngagementTokenizer(nn.Module):
 
     def build_features(self, eng: ImplicitEngagement) -> torch.Tensor:
         """Transform raw continuous behavioral signals into normalized 18-D feature tensor `(B, T, 18)`."""
-        comp = eng.completion_ratio.float().clamp(0.0, 1.0)
+        comp = _sanitize_completion_ratio(eng.completion_ratio)
         comp_sq = comp * comp
         soft_skip = ((self.skip_threshold - comp) / self.skip_threshold).clamp(0.0, 1.0)
         is_skip = (comp < self.skip_threshold).float()
@@ -1033,12 +1046,12 @@ class SkipVetoHead(nn.Module):
           `neg_queries (B, M_neg, d_section)`, `neg_weights (B, M_neg)`, `has_skips (B,) bool`.
         """
         B, T, K, D = hist_sec_hidden.shape
-        comp_clamped = completion_ratio.to(device=hist_ctx.device, dtype=torch.float32).clamp(0.0, 1.0)
-        skip_event_mask = hist_mask.bool() & (comp_clamped < self.skip_threshold)  # (B, T)
+        comp_safe = _sanitize_completion_ratio(completion_ratio, device=hist_ctx.device)
+        skip_event_mask = hist_mask.bool() & (comp_safe < self.skip_threshold)  # (B, T)
         has_skips = skip_event_mask.any(dim=-1)  # (B,)
 
         skip_severity = (
-            (self.skip_threshold - comp_clamped) / self.skip_threshold
+            (self.skip_threshold - comp_safe) / self.skip_threshold
         ).clamp(0.0, 1.0)
         sev_exp = skip_severity[:, :, None, None].expand(B, T, K, 1).to(dtype=hist_ctx.dtype)
         ctx_exp = hist_ctx.unsqueeze(2).expand(B, T, K, D)
@@ -1054,7 +1067,7 @@ class SkipVetoHead(nn.Module):
             kv_mask = (skip_event_mask.unsqueeze(2) & heard_mask).reshape(B, T * K)
             kv_flat = kv_flat.masked_fill(~kv_mask.unsqueeze(-1), 0.0)
         elif self.causal_heard_section_mask:
-            heard_mask = build_heard_section_mask(comp_clamped, K)
+            heard_mask = build_heard_section_mask(comp_safe, K)
             kv_mask = (skip_event_mask.unsqueeze(2) & heard_mask).reshape(B, T * K)
             kv_flat = kv_flat.masked_fill(~kv_mask.unsqueeze(-1), 0.0)
         else:
@@ -1283,7 +1296,7 @@ class UserTasteTransformer(nn.Module):
 
         # Positive taste queries cross-attend over history with engagement-weighted attention bias
         # (completed & replayed tracks get positive attention prior; skipped tracks get negative prior).
-        comp = hist_engagement.completion_ratio.to(device=hist_ctx.device, dtype=torch.float32).clamp(0.0, 1.0)
+        comp = _sanitize_completion_ratio(hist_engagement.completion_ratio, device=hist_ctx.device)
         plays = torch.log1p(hist_engagement.play_count.to(device=hist_ctx.device, dtype=torch.float32).clamp(min=0.0))
         eng_signal = (comp - float(self.cfg.skip_threshold)) + 0.15 * plays
         pos_bias = (self.pos_eng_bias_scale * eng_signal)[:, None, None, :]  # (B, 1, 1, T)
