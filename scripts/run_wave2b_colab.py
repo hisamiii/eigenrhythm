@@ -4,17 +4,24 @@
 Launches `scripts/wave2b_remote_worker.py` on a sniped Colab GPU VM with strict
 anti-waste discipline learned from `#530`:
   1. Multi-round sniping across `G4 -> A100:HM -> A100 -> H100` (default 6 rounds
-     with stepped backoff) and NEVER falling back to `L4` in round 1 (default
-     `--allow-l4-after-rounds 0` = refuse `L4` entirely unless explicitly enabled;
-     `T4` is permanently forbidden).
-  2. 2.5-minute (`150s`) kernel heartbeat so Colab never reaps an active VM during
-     long teacher extraction or 2k-step `nano` micro-ablations.
-  3. NEVER stop a warm VM on Python script exception in `finally:`: teardown via
+     with stepped backoff; `A100:HM` uses `--gpu A100 --high-mem`) and NEVER falling
+     back to `L4` in round 1 (default `--allow-l4-after-rounds 0` = refuse `L4`
+     entirely unless explicitly enabled; `T4` is permanently forbidden).
+  2. Full `src/eigenrhythm` + `scripts/wave2b_remote_worker.py` tarball upload with
+     immediate remote import check, pip dependency bootstrap, and HF cache pull from
+     `hisamiii/eigenrhythm-cache` (`phase7_v12/` + `wave3_pack/`).
+  3. PID-monitored shell launcher writing `/content/worker.pid` and guaranteed
+     `/content/status` (`OK` or `FAILED: ...`) via shell trap + Python top-level
+     handler; polling checks `os.path.exists('/content/status')` and `kill -0 pid`
+     so a dead worker aborts immediately instead of heartbeating a dead VM.
+  4. 2.5-minute (`150s`) kernel heartbeat + transient-error resilience across
+     downloads, JSON reads, HF pushes, execs, and heartbeats.
+  5. NEVER stop a warm VM on Python script exception in `finally:`: teardown via
      `stop_named_colab_session(cfg, session)` ONLY runs on clean completion AND
      explicit `--stop-on-done` (and NEVER calls `--all` or touches `[?]` sessions).
-  4. Incremental HF cache push to `hisamiii/eigenrhythm-cache/wave2b_probes/` after
+  6. Incremental HF cache push to `hisamiii/eigenrhythm-cache/wave2b_probes/` after
      EVERY completed probe so zero work is lost on crash or preemption.
-  5. `--dry-run`: validates snipe plan and runs synthetic 2-step CPU smoke of every
+  7. `--dry-run`: validates snipe plan and runs synthetic 2-step CPU smoke of every
      Wave 2B architecture module + `eval_harness.py` hard gate locally in `<15s`
      with ZERO Colab calls and ZERO HF uploads.
 """
@@ -27,7 +34,9 @@ import logging
 import os
 import re
 import shlex
+import subprocess
 import sys
+import tarfile
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -67,6 +76,8 @@ DEFAULT_SNIPE_ROUNDS = 6
 DEFAULT_BACKOFF_SCHEDULE_S: tuple[float, ...] = (15.0, 30.0, 45.0, 60.0, 90.0, 120.0)
 HEARTBEAT_INTERVAL_S = 150.0  # 2.5 minutes exact kernel heartbeat
 DEFAULT_SESSION = "eigenrhythm-wave2b"
+DEFAULT_HM_FLAG = "--high-mem"
+REMOTE_DATA_CACHE = f"{REMOTE}/data_cache"
 
 
 @dataclass(frozen=True)
@@ -75,7 +86,7 @@ class AcceleratorSpec:
     gpu_name: str
     high_mem: bool = False
 
-    def colab_new_args(self, session: str, *, hm_flag: str = "--high-ram") -> tuple[str, ...]:
+    def colab_new_args(self, session: str, *, hm_flag: str = DEFAULT_HM_FLAG) -> tuple[str, ...]:
         args = ["new", "-s", session, "--gpu", self.gpu_name]
         if self.high_mem:
             args.append(hm_flag)
@@ -90,7 +101,7 @@ def parse_accel_spec(raw: str) -> AcceleratorSpec:
     high_mem = False
     if ":" in token:
         base, suffix = token.split(":", 1)
-        if suffix not in ("HM", "HIGHMEM", "HIGH-RAM"):
+        if suffix not in ("HM", "HIGHMEM", "HIGH-MEM"):
             raise ValueError(f"Unknown accelerator suffix in {raw!r}; expected ':HM'")
         high_mem = True
     else:
@@ -117,13 +128,17 @@ class Wave2BDriverConfig:
     seed: int = 7
     run_id: str = "wave2b_run"
     out_dir: Path = Path("data/wave2b_probes")
+    remote_data_dir: str = REMOTE_DATA_CACHE
     hf_repo: str = HF_CACHE_REPO
     hf_prefix: str = HF_WAVE2B_PREFIX
+    hf_phase7_prefix: str = "phase7_v12"
+    hf_wave3_prefix: str = "wave3_pack"
     push_hf: bool = True
     stop_on_done: bool = False  # NEVER stop warm VM unless explicitly requested AND clean!
     reuse_session: bool = False
     strict_mamba_kernel: bool = False
-    hm_flag: str = "--high-ram"
+    skip_bootstrap: bool = False
+    hm_flag: str = DEFAULT_HM_FLAG
 
     def validate(self) -> None:
         sess = (self.session or "").strip()
@@ -168,7 +183,6 @@ def build_snipe_plan(dcfg: Wave2BDriverConfig) -> dict[str, Any]:
         round_gpus = list(primary)
         if int(dcfg.allow_l4_after_rounds) > 0 and r > int(dcfg.allow_l4_after_rounds):
             round_gpus.append(L4_GPU)
-        # Safety assertion: L4 is strictly forbidden in round 1
         assert not (r == 1 and L4_GPU in round_gpus), "L4 must NEVER appear in round 1"
         if r <= len(DEFAULT_BACKOFF_SCHEDULE_S) and float(dcfg.backoff_base_s) == 15.0:
             wait_s = DEFAULT_BACKOFF_SCHEDULE_S[r - 1]
@@ -183,6 +197,7 @@ def build_snipe_plan(dcfg: Wave2BDriverConfig) -> dict[str, Any]:
     return {
         "session": dcfg.session,
         "primary_gpus": primary,
+        "hm_flag": dcfg.hm_flag,
         "snipe_rounds": int(dcfg.snipe_rounds),
         "allow_l4_after_rounds": int(dcfg.allow_l4_after_rounds),
         "l4_allowed_in_any_round": any(L4_GPU in rp["gpus"] for rp in rounds_plan),
@@ -190,6 +205,7 @@ def build_snipe_plan(dcfg: Wave2BDriverConfig) -> dict[str, Any]:
         "heartbeat_interval_s": float(dcfg.heartbeat_interval_s),
         "stop_on_done": bool(dcfg.stop_on_done),
         "stop_on_exception": False,
+        "remote_data_dir": dcfg.remote_data_dir,
         "hf_cache_target": f"{dcfg.hf_repo}/{dcfg.hf_prefix}/{dcfg.run_id}/",
         "probes": list(dcfg.probes),
         "steps": int(dcfg.steps),
@@ -214,7 +230,13 @@ def snipe_colab_gpu(
             spec = parse_accel_spec(g_label)
             args = spec.colab_new_args(dcfg.session, hm_flag=dcfg.hm_flag)
             try:
-                log.info("[wave2b-snipe] round %d/%d trying %s (session=%s)", r_idx, dcfg.snipe_rounds, spec.label, dcfg.session)
+                log.info(
+                    "[wave2b-snipe] round %d/%d trying %s (session=%s)",
+                    r_idx,
+                    dcfg.snipe_rounds,
+                    spec.label,
+                    dcfg.session,
+                )
                 colab_fn(cfg, *args, timeout=300)
                 attempts.append({"round": r_idx, "gpu": spec.label, "ok": True})
                 return {"gpu": spec.label, "round": r_idx, "attempts": attempts}
@@ -238,37 +260,252 @@ def snipe_colab_gpu(
     )
 
 
+def build_remote_payload_tarball(dst_tar_gz: Path, *, repo_root: Path = _REPO_ROOT) -> Path:
+    """Pack full `src/eigenrhythm` tree + `scripts/wave2b_remote_worker.py` into a tarball.
+
+    Ensures `eigenrhythm.bench.eval_harness` and all transitive `eigenrhythm.*` imports
+    work identically on a fresh Colab VM with zero `ModuleNotFoundError`.
+    """
+    dst = Path(dst_tar_gz)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst.with_name(f".tmp_{dst.name}")
+
+    src_pkg = repo_root / "src" / "eigenrhythm"
+    worker_py = repo_root / "scripts" / "wave2b_remote_worker.py"
+    if not src_pkg.is_dir():
+        raise FileNotFoundError(f"Missing package directory: {src_pkg}")
+    if not worker_py.is_file():
+        raise FileNotFoundError(f"Missing remote worker script: {worker_py}")
+
+    def _tar_filter(ti: tarfile.TarInfo) -> tarfile.TarInfo | None:
+        parts = Path(ti.name).parts
+        if "__pycache__" in parts or ti.name.endswith(".pyc") or ti.name.endswith(".pyo"):
+            return None
+        return ti
+
+    with tarfile.open(tmp, "w:gz") as tf:
+        tf.add(src_pkg, arcname="src/eigenrhythm", filter=_tar_filter)
+        tf.add(worker_py, arcname="scripts/wave2b_remote_worker.py")
+    os.replace(tmp, dst)
+    return dst
+
+
+def build_remote_launcher_script(dcfg: Wave2BDriverConfig) -> str:
+    """Generate shell launcher with dep bootstrap, HF cache pull, PID file, and crash-safe status trap."""
+    worker_args = [
+        "python3",
+        f"{REMOTE}/scripts/wave2b_remote_worker.py",
+        "--out-dir",
+        f"{REMOTE}/out",
+        "--data-dir",
+        dcfg.remote_data_dir,
+        "--probes",
+        ",".join(dcfg.probes),
+        "--steps",
+        str(int(dcfg.steps)),
+        "--seed",
+        str(int(dcfg.seed)),
+        "--run-id",
+        dcfg.run_id,
+        "--status-file",
+        f"{REMOTE}/status",
+    ]
+    if dcfg.strict_mamba_kernel:
+        worker_args.append("--strict-mamba-kernel")
+    worker_cmd = " ".join(shlex.quote(a) for a in worker_args)
+
+    bootstrap_block = ""
+    if not dcfg.skip_bootstrap:
+        bootstrap_block = f"""
+echo "[wave2b-boot] checking python deps..."
+python3 - <<'PY'
+import importlib.util, subprocess, sys
+core = [
+    ("soundfile", "soundfile"),
+    ("huggingface_hub", "huggingface_hub"),
+    ("transformers", "transformers"),
+    ("open_clip", "open_clip_torch>=4.2.1"),
+    ("scipy", "scipy"),
+    ("sklearn", "scikit-learn"),
+]
+missing = [pkg for mod, pkg in core if importlib.util.find_spec(mod) is None]
+if missing:
+    print("[wave2b-boot] pip install core:", missing, flush=True)
+    subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", *missing])
+optional = [
+    ("demucs", "demucs"),
+    ("audio_separator", "audio-separator"),
+]
+for mod, pkg in optional:
+    if importlib.util.find_spec(mod) is None:
+        r = subprocess.run([sys.executable, "-m", "pip", "install", "-q", pkg], check=False)
+        print(f"[wave2b-boot] optional {{pkg}} rc={{r.returncode}}", flush=True)
+PY
+
+echo "[wave2b-boot] syncing HF cache ({dcfg.hf_repo}: {dcfg.hf_phase7_prefix}/ + {dcfg.hf_wave3_prefix}/)..."
+python3 - <<'PY'
+import os
+from pathlib import Path
+from huggingface_hub import snapshot_download
+
+data_root = Path({dcfg.remote_data_dir!r})
+data_root.mkdir(parents=True, exist_ok=True)
+repo_id = {dcfg.hf_repo!r}
+for pref in ({dcfg.hf_phase7_prefix!r}, {dcfg.hf_wave3_prefix!r}):
+    try:
+        snapshot_download(
+            repo_id=repo_id,
+            repo_type="dataset",
+            local_dir=str(data_root),
+            allow_patterns=[f"{{pref}}/*"],
+        )
+        print(f"[wave2b-boot] synced {{repo_id}}/{{pref}}", flush=True)
+    except Exception as exc:
+        print(f"[wave2b-boot] WARN snapshot_download {{pref}} failed: {{exc}}", flush=True)
+PY
+"""
+
+    return f"""#!/usr/bin/env bash
+set -uo pipefail
+echo $$ > {REMOTE}/worker.pid
+rm -f {REMOTE}/status
+
+write_fail_status() {{
+  local rc=$?
+  if [ ! -f {REMOTE}/status ]; then
+    if [ "$rc" -eq 0 ]; then
+      printf 'OK\\n' > {REMOTE}/.status.tmp && mv {REMOTE}/.status.tmp {REMOTE}/status
+    else
+      printf 'FAILED: launcher_exit=%s\\n' "$rc" > {REMOTE}/.status.tmp && mv {REMOTE}/.status.tmp {REMOTE}/status
+    fi
+  fi
+}}
+trap write_fail_status EXIT
+
+export PYTHONPATH="{REMOTE}/src:{REMOTE}/scripts:${{PYTHONPATH:-}}"
+mkdir -p {REMOTE}/out {shlex.quote(dcfg.remote_data_dir)}
+{bootstrap_block}
+echo "[wave2b-boot] verifying package imports..."
+python3 -c "import eigenrhythm.bench.eval_harness, wave2b_remote_worker; print('WAVE2B_IMPORT_OK')"
+
+echo "[wave2b-boot] starting worker..."
+{worker_cmd}
+rc=$?
+if [ ! -f {REMOTE}/status ]; then
+  if [ "$rc" -eq 0 ]; then
+    printf 'OK\\n' > {REMOTE}/.status.tmp && mv {REMOTE}/.status.tmp {REMOTE}/status
+  else
+    printf 'FAILED: worker_exit=%s\\n' "$rc" > {REMOTE}/.status.tmp && mv {REMOTE}/.status.tmp {REMOTE}/status
+  fi
+fi
+exit "$rc"
+"""
+
+
+def _exec_with_retry(
+    cfg: Config,
+    sess: str,
+    code: str,
+    *,
+    colab_fn: Callable[..., str] = _colab,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    timeout: int = 120,
+    tries: int = 4,
+) -> str:
+    """Retry transient Colab kernel exec errors/timeouts before failing."""
+    last_err: Exception | None = None
+    for attempt in range(max(1, int(tries))):
+        try:
+            return colab_fn(cfg, "exec", "-s", sess, input=code, timeout=timeout)
+        except (RuntimeError, subprocess.TimeoutExpired, OSError) as exc:
+            last_err = exc
+            log.warning("[wave2b] exec attempt %d/%d failed: %s", attempt + 1, tries, str(exc)[-200:])
+            if attempt + 1 < tries:
+                sleep_fn(min(10.0 * (attempt + 1), 30.0))
+    raise RuntimeError(f"Colab kernel exec failed after {tries} attempts: {last_err}")
+
+
 def _upload_wave2b_payload(
+    cfg: Config,
+    dcfg: Wave2BDriverConfig,
+    stage_dir: Path,
+    *,
+    colab_fn: Callable[..., str] = _colab,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> Path:
+    """Pack and upload full `src/eigenrhythm` + worker tarball + shell launcher; verify imports."""
+    sess = dcfg.session
+    stage_dir.mkdir(parents=True, exist_ok=True)
+    tar_local = build_remote_payload_tarball(stage_dir / "wave2b_payload.tar.gz")
+    launcher_local = stage_dir / "launch_wave2b.sh"
+    launcher_local.write_text(build_remote_launcher_script(dcfg), encoding="utf-8")
+
+    _exec_with_retry(
+        cfg,
+        sess,
+        (
+            f"import os; os.makedirs('{REMOTE}/out', exist_ok=True); "
+            f"os.makedirs({dcfg.remote_data_dir!r}, exist_ok=True); print('WAVE2B_DIRS_OK')\n"
+        ),
+        colab_fn=colab_fn,
+        sleep_fn=sleep_fn,
+    )
+    colab_fn(cfg, "upload", "-s", sess, str(tar_local), f"{REMOTE}/wave2b_payload.tar.gz", timeout=300)
+    colab_fn(cfg, "upload", "-s", sess, str(launcher_local), f"{REMOTE}/launch_wave2b.sh", timeout=120)
+
+    unpack_and_verify = (
+        "import os, subprocess, sys, tarfile\n"
+        f"with tarfile.open('{REMOTE}/wave2b_payload.tar.gz', 'r:gz') as tf:\n"
+        f"    tf.extractall('{REMOTE}')\n"
+        f"os.chmod('{REMOTE}/launch_wave2b.sh', 0o755)\n"
+        f"env = dict(os.environ, PYTHONPATH='{REMOTE}/src:{REMOTE}/scripts')\n"
+        "subprocess.check_call([sys.executable, '-c', "
+        "'import eigenrhythm.bench.eval_harness, wave2b_remote_worker; print(\"WAVE2B_TAR_IMPORT_OK\")'], env=env)\n"
+    )
+    _exec_with_retry(cfg, sess, unpack_and_verify, colab_fn=colab_fn, sleep_fn=sleep_fn, timeout=180)
+    return tar_local
+
+
+def _check_remote_status_and_liveness(
     cfg: Config,
     sess: str,
     *,
     colab_fn: Callable[..., str] = _colab,
-) -> None:
-    """Upload minimal standalone Wave 2B worker + `encoder_v1` + `eval_harness.py` to Colab."""
-    mkdir_code = (
-        f"import os; "
-        f"os.makedirs('{REMOTE}/out', exist_ok=True); "
-        f"os.makedirs('{REMOTE}/scripts', exist_ok=True); "
-        f"os.makedirs('{REMOTE}/src/eigenrhythm/encoder_v1', exist_ok=True); "
-        f"os.makedirs('{REMOTE}/src/eigenrhythm/bench', exist_ok=True); "
-        f"print('WAVE2B_READY')\n"
+) -> str:
+    """Check `/content/status` (`test -f`) and `/content/worker.pid` (`kill -0`) cleanly.
+
+    Returns one of: `"STATUS_READY"`, `"ALIVE"`, `"DEAD_NO_STATUS"`, or `"TRANSIENT_ERROR"`.
+    """
+    probe_code = (
+        "import os\n"
+        f"if os.path.isfile('{REMOTE}/status'):\n"
+        "    print('WAVE2B_STATE:STATUS_READY')\n"
+        "else:\n"
+        f"    pid_p = '{REMOTE}/worker.pid'\n"
+        "    if not os.path.isfile(pid_p):\n"
+        "        print('WAVE2B_STATE:ALIVE')\n"
+        "    else:\n"
+        "        try:\n"
+        "            pid = int(open(pid_p).read().strip())\n"
+        "            os.kill(pid, 0)\n"
+        "            print('WAVE2B_STATE:ALIVE')\n"
+        "        except ProcessLookupError:\n"
+        "            print('WAVE2B_STATE:DEAD_NO_STATUS')\n"
+        "        except Exception:\n"
+        "            print('WAVE2B_STATE:ALIVE')\n"
     )
-    colab_fn(cfg, "exec", "-s", sess, input=mkdir_code, timeout=120)
-
-    # Upload worker script
-    worker_src = _REPO_ROOT / "scripts" / "wave2b_remote_worker.py"
-    colab_fn(cfg, "upload", "-s", sess, str(worker_src), f"{REMOTE}/scripts/wave2b_remote_worker.py", timeout=180)
-
-    # Upload package __init__ + encoder_v1 + eval_harness
-    pkg_init = _REPO_ROOT / "src" / "eigenrhythm" / "__init__.py"
-    if pkg_init.exists():
-        colab_fn(cfg, "upload", "-s", sess, str(pkg_init), f"{REMOTE}/src/eigenrhythm/__init__.py", timeout=120)
-    enc_dir = _REPO_ROOT / "src" / "eigenrhythm" / "encoder_v1"
-    for pyf in sorted(enc_dir.glob("*.py")):
-        colab_fn(cfg, "upload", "-s", sess, str(pyf), f"{REMOTE}/src/eigenrhythm/encoder_v1/{pyf.name}", timeout=180)
-    eh_file = _REPO_ROOT / "src" / "eigenrhythm" / "bench" / "eval_harness.py"
-    if eh_file.exists():
-        colab_fn(cfg, "upload", "-s", sess, str(eh_file), f"{REMOTE}/src/eigenrhythm/bench/eval_harness.py", timeout=180)
+    try:
+        out = colab_fn(cfg, "exec", "-s", sess, input=probe_code, check=False, timeout=60)
+    except Exception as exc:
+        log.warning("[wave2b] transient liveness check error: %s", str(exc)[-200:])
+        return "TRANSIENT_ERROR"
+    if "WAVE2B_STATE:STATUS_READY" in out:
+        return "STATUS_READY"
+    if "WAVE2B_STATE:DEAD_NO_STATUS" in out:
+        return "DEAD_NO_STATUS"
+    if "WAVE2B_STATE:ALIVE" in out:
+        return "ALIVE"
+    return "TRANSIENT_ERROR"
 
 
 def _extract_probe_filenames(ls_output: str) -> list[str]:
@@ -294,7 +531,8 @@ def run_wave2b_colab(
       - NEVER stops a warm VM in `finally:` on ANY Python/worker/network exception.
       - ONLY stops our explicitly named session when `completed_cleanly and dcfg.stop_on_done`.
       - Pushes each completed `probe_<id>.json` to `hisamiii/eigenrhythm-cache/wave2b_probes/`
-        immediately as soon as it finishes.
+        immediately as soon as it finishes (retried cleanly on transient blips).
+      - Checks worker PID liveness (`kill -0`) + `isfile('/content/status')` every poll.
       - Sends a 2.5-minute (`150s`) kernel heartbeat while polling.
     """
     plan = build_snipe_plan(dcfg)
@@ -325,7 +563,12 @@ def run_wave2b_colab(
         cfg = load_config()
 
     sess = dcfg.session
-    bal0, _ = balance_fn(cfg)
+    try:
+        bal0, _ = balance_fn(cfg)
+    except Exception as exc:
+        log.warning("[wave2b] initial balance check failed (continuing): %s", str(exc)[-180:])
+        bal0 = None
+
     t0 = time_fn()
     gpu_used = "reused"
     snipe_info: dict[str, Any] | None = None
@@ -341,59 +584,62 @@ def run_wave2b_colab(
     vm_stopped = False
 
     def _sync_and_push_probes() -> None:
-        ls_out = colab_fn(cfg, "ls", "-s", sess, f"{REMOTE}/out", check=False, timeout=120)
+        try:
+            ls_out = colab_fn(cfg, "ls", "-s", sess, f"{REMOTE}/out", check=False, timeout=120)
+        except Exception as exc:
+            log.warning("[wave2b] transient ls /out error: %s", str(exc)[-200:])
+            return
         for fname in _extract_probe_filenames(ls_out):
-            if fname in downloaded_probes:
-                continue
             dst = out_dir / fname
-            colab_fn(cfg, "download", "-s", sess, f"{REMOTE}/out/{fname}", str(dst), timeout=300)
-            if not dst.exists() or dst.stat().st_size == 0:
-                continue
-            payload = json.loads(dst.read_text(encoding="utf-8"))
+            if fname not in downloaded_probes:
+                try:
+                    colab_fn(cfg, "download", "-s", sess, f"{REMOTE}/out/{fname}", str(dst), timeout=300)
+                except Exception as exc:
+                    log.warning("[wave2b] transient download error for %s: %s", fname, str(exc)[-200:])
+                    continue
+                if not dst.exists() or dst.stat().st_size == 0:
+                    continue
+                try:
+                    payload = json.loads(dst.read_text(encoding="utf-8"))
+                except Exception as exc:
+                    log.warning("[wave2b] partial/invalid JSON in %s (will retry next poll): %s", fname, exc)
+                    continue
+                downloaded_probes.add(fname)
+            else:
+                try:
+                    payload = json.loads(dst.read_text(encoding="utf-8"))
+                except Exception:
+                    continue
+
             pid = str(payload.get("probe_id") or fname.removeprefix("probe_").removesuffix(".json"))
-            downloaded_probes.add(fname)
             if dcfg.push_hf and pid not in pushed_probes:
-                push_info = hf_push_fn(
-                    dst,
-                    probe_id=pid,
-                    run_id=dcfg.run_id,
-                    repo_id=dcfg.hf_repo,
-                    prefix=dcfg.hf_prefix,
-                )
-                pushed_probes[pid] = str(push_info.get("remote_path", f"{dcfg.hf_prefix}/{dcfg.run_id}/{pid}/{fname}"))
-                log.info("[wave2b] incrementally pushed %s -> %s", pid, pushed_probes[pid])
+                try:
+                    push_info = hf_push_fn(
+                        dst,
+                        probe_id=pid,
+                        run_id=dcfg.run_id,
+                        repo_id=dcfg.hf_repo,
+                        prefix=dcfg.hf_prefix,
+                    )
+                    pushed_probes[pid] = str(
+                        push_info.get("remote_path", f"{dcfg.hf_prefix}/{dcfg.run_id}/{pid}/{fname}")
+                    )
+                    log.info("[wave2b] incrementally pushed %s -> %s", pid, pushed_probes[pid])
+                except Exception as exc:
+                    log.warning("[wave2b] transient HF push failure for %s (will retry): %s", pid, str(exc)[-200:])
 
     try:
-        _upload_wave2b_payload(cfg, sess, colab_fn=colab_fn)
-
-        worker_argv = [
-            "python3",
-            f"{REMOTE}/scripts/wave2b_remote_worker.py",
-            "--out-dir",
-            f"{REMOTE}/out",
-            "--probes",
-            ",".join(dcfg.probes),
-            "--steps",
-            str(int(dcfg.steps)),
-            "--seed",
-            str(int(dcfg.seed)),
-            "--run-id",
-            dcfg.run_id,
-            "--status-file",
-            f"{REMOTE}/status",
-        ]
-        if dcfg.strict_mamba_kernel:
-            worker_argv.append("--strict-mamba-kernel")
+        stage_dir = out_dir / ".stage_upload"
+        _upload_wave2b_payload(cfg, dcfg, stage_dir, colab_fn=colab_fn, sleep_fn=sleep_fn)
 
         launch_code = (
-            "import os, subprocess; "
-            f"env = dict(os.environ, PYTHONPATH='{REMOTE}/src'); "
-            f"subprocess.Popen({worker_argv!r}, env=env, "
+            "import subprocess\n"
+            f"subprocess.Popen(['bash', '{REMOTE}/launch_wave2b.sh'], "
             f"stdout=open('{REMOTE}/log.txt', 'w'), stderr=subprocess.STDOUT, "
-            "start_new_session=True); "
+            "start_new_session=True)\n"
             "print('WAVE2B_LAUNCHED')\n"
         )
-        colab_fn(cfg, "exec", "-s", sess, input=launch_code, timeout=120)
+        _exec_with_retry(cfg, sess, launch_code, colab_fn=colab_fn, sleep_fn=sleep_fn, timeout=120)
 
         last_heartbeat = time_fn()
         stage_status = out_dir / ".remote_status"
@@ -403,34 +649,52 @@ def run_wave2b_colab(
             sleep_fn(float(dcfg.poll_interval_s))
             _sync_and_push_probes()
 
-            # 2.5-minute (150s) kernel heartbeat to prevent Colab idle reap
+            # 2.5-minute (150s) kernel heartbeat wrapped against transient timeouts
             now = time_fn()
             if now - last_heartbeat >= float(dcfg.heartbeat_interval_s):
-                colab_fn(cfg, "exec", "-s", sess, input="print('wave2b-heartbeat')\n", check=False, timeout=45)
-                heartbeats_sent += 1
+                try:
+                    colab_fn(cfg, "exec", "-s", sess, input="print('wave2b-heartbeat')\n", check=False, timeout=45)
+                    heartbeats_sent += 1
+                except Exception as exc:
+                    log.warning("[wave2b] transient heartbeat error (continuing): %s", str(exc)[-180:])
                 last_heartbeat = now
 
-            colab_fn(cfg, "download", "-s", sess, f"{REMOTE}/log.txt", str(log_local), check=False, timeout=120)
-            root_ls = colab_fn(cfg, "ls", "-s", sess, REMOTE, check=False, timeout=120)
-            if "status" in root_ls.split():
+            try:
+                colab_fn(cfg, "download", "-s", sess, f"{REMOTE}/log.txt", str(log_local), check=False, timeout=120)
+            except Exception as exc:
+                log.warning("[wave2b] transient log.txt download error: %s", str(exc)[-180:])
+
+            state_flag = _check_remote_status_and_liveness(cfg, sess, colab_fn=colab_fn)
+            if state_flag == "STATUS_READY":
                 colab_fn(cfg, "download", "-s", sess, f"{REMOTE}/status", str(stage_status), timeout=120)
                 _sync_and_push_probes()
                 st_txt = stage_status.read_text(encoding="utf-8").strip()
                 if st_txt != "OK":
                     raise RuntimeError(f"Wave 2B remote worker failed with status={st_txt!r} (warm VM kept alive!)")
-                # Download & push final summary if present
                 sum_dst = out_dir / "wave2b_summary.json"
-                colab_fn(cfg, "download", "-s", sess, f"{REMOTE}/out/wave2b_summary.json", str(sum_dst), check=False, timeout=120)
-                if sum_dst.exists() and sum_dst.stat().st_size > 0 and dcfg.push_hf:
-                    hf_push_fn(
-                        sum_dst,
-                        probe_id="summary",
-                        run_id=dcfg.run_id,
-                        repo_id=dcfg.hf_repo,
-                        prefix=dcfg.hf_prefix,
+                try:
+                    colab_fn(
+                        cfg, "download", "-s", sess, f"{REMOTE}/out/wave2b_summary.json", str(sum_dst), check=False, timeout=120
                     )
+                    if sum_dst.exists() and sum_dst.stat().st_size > 0 and dcfg.push_hf:
+                        hf_push_fn(
+                            sum_dst,
+                            probe_id="summary",
+                            run_id=dcfg.run_id,
+                            repo_id=dcfg.hf_repo,
+                            prefix=dcfg.hf_prefix,
+                        )
+                except Exception as exc:
+                    log.warning("[wave2b] summary download/push warning: %s", str(exc)[-200:])
                 completed_cleanly = True
                 break
+
+            if state_flag == "DEAD_NO_STATUS":
+                _sync_and_push_probes()
+                raise RuntimeError(
+                    "Wave 2B remote worker PID exited unexpectedly without writing /content/status "
+                    "(aborted polling immediately; warm VM kept alive!)"
+                )
 
             if time_fn() - t0 > float(dcfg.max_hours) * 3600.0:
                 raise TimeoutError(f"Wave 2B Colab run exceeded {dcfg.max_hours:.1f}h (warm VM kept alive!)")
@@ -487,6 +751,7 @@ def main(argv: list[str] | None = None) -> int:
         default=0,
         help="Optional round count after which L4 fallback is permitted (0 = strictly refuse L4; never round 1)",
     )
+    ap.add_argument("--hm-flag", default=DEFAULT_HM_FLAG, help="Colab high-memory flag for :HM specs (default: --high-mem)")
     ap.add_argument("--heartbeat-s", type=float, default=HEARTBEAT_INTERVAL_S, help="Kernel heartbeat seconds (default: 150s = 2.5m)")
     ap.add_argument("--poll-s", type=float, default=20.0)
     ap.add_argument("--max-hours", type=float, default=6.0)
@@ -495,12 +760,14 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--seed", type=int, default=7)
     ap.add_argument("--run-id", default="wave2b_run")
     ap.add_argument("--out-dir", type=Path, default=Path("data/wave2b_probes"))
+    ap.add_argument("--remote-data-dir", default=REMOTE_DATA_CACHE)
     ap.add_argument("--hf-repo", default=HF_CACHE_REPO)
     ap.add_argument("--hf-prefix", default=HF_WAVE2B_PREFIX)
     ap.add_argument("--no-hf-push", action="store_true", help="Disable incremental HF cache push per completed probe")
     ap.add_argument("--stop-on-done", action="store_true", help="Stop named session ONLY on clean completion (never on error)")
     ap.add_argument("--reuse-session", action="store_true", help="Attach to an existing warm named session instead of sniping")
     ap.add_argument("--strict-mamba-kernel", action="store_true", help="Skip Mamba-3 if CUDA mamba_ssm kernel is missing")
+    ap.add_argument("--skip-bootstrap", action="store_true", help="Skip remote pip install / HF snapshot sync")
     ap.add_argument("--dry-run", action="store_true", help="Validate snipe plan & run synthetic 2-step CPU smoke (<15s, zero Colab/HF)")
     args = ap.parse_args(argv)
 
@@ -511,6 +778,7 @@ def main(argv: list[str] | None = None) -> int:
         gpus=gpus,
         snipe_rounds=args.rounds,
         allow_l4_after_rounds=args.allow_l4_after_rounds,
+        hm_flag=args.hm_flag,
         heartbeat_interval_s=args.heartbeat_s,
         poll_interval_s=args.poll_s,
         max_hours=args.max_hours,
@@ -519,12 +787,14 @@ def main(argv: list[str] | None = None) -> int:
         seed=args.seed,
         run_id=args.run_id,
         out_dir=args.out_dir,
+        remote_data_dir=args.remote_data_dir,
         hf_repo=args.hf_repo,
         hf_prefix=args.hf_prefix,
         push_hf=not args.no_hf_push,
         stop_on_done=bool(args.stop_on_done),
         reuse_session=bool(args.reuse_session),
         strict_mamba_kernel=bool(args.strict_mamba_kernel),
+        skip_bootstrap=bool(args.skip_bootstrap),
     )
 
     res = run_wave2b_colab(None, dcfg, dry_run=bool(args.dry_run))
@@ -535,6 +805,7 @@ def main(argv: list[str] | None = None) -> int:
                     "dry_run": True,
                     "l4_allowed_in_any_round": res["plan"]["l4_allowed_in_any_round"],
                     "primary_gpus": res["plan"]["primary_gpus"],
+                    "hm_flag": res["plan"]["hm_flag"],
                     "snipe_rounds": res["plan"]["snipe_rounds"],
                     "heartbeat_interval_s": res["plan"]["heartbeat_interval_s"],
                     "stop_on_exception": res["plan"]["stop_on_exception"],

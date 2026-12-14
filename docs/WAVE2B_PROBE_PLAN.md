@@ -12,13 +12,16 @@
 
 Learned directly from `#530` CU waste and idle kernel reaps:
 
-1. **Multi-Round Hard GPU Snipe Priority:** `G4 -> A100:HM -> A100 -> H100` across **6 rounds** with stepped backoff (`15s, 30s, 45s, 60s, 90s, 120s`).
+1. **Multi-Round Hard GPU Snipe Priority:** `G4 -> A100:HM -> A100 -> H100` (`A100:HM` maps to `--gpu A100 --high-mem`) across **6 rounds** with stepped backoff (`15s, 30s, 45s, 60s, 90s, 120s`).
 2. **Strict `L4` / `T4` Refusal:**
    - `T4` is **permanently forbidden**.
    - `L4` is **refused in all rounds by default** (`--allow-l4-after-rounds 0`) and is **NEVER permitted in round 1** even when `--allow-l4-after-rounds N` (`N >= 1`) is explicitly passed.
-3. **2.5-Minute (`150s`) Kernel Heartbeat:** Driver executes a lightweight heartbeat (`print('wave2b-heartbeat')`) every `150s` during polling so Colab never reaps a busy GPU kernel while only Contents API polling is active.
-4. **NEVER Stop a Warm VM on Script Exception:** Inside `finally:`, `stop_named_colab_session(cfg, session)` is executed **ONLY** when `completed_cleanly == True` AND `--stop-on-done` was explicitly passed. On any worker error, timeout, or Python exception, the warm sniped VM stays alive for instant `--reuse-session` re-attach without burning CU re-sniping. Teardown NEVER runs `colab stop --all` and NEVER touches `[?]` or foreign sessions.
-5. **Incremental HF Cache Push Per Completed Probe:** Immediately after each probe writes its atomic `probe_<probe_id>.json` verdict, the driver downloads and pushes it to `hisamiii/eigenrhythm-cache/wave2b_probes/<run_id>/<probe_id>/probe_<probe_id>.json`. Crash or preemption during probe `k` loses zero results from probes `1 .. k-1`, and `--resume` skips already-completed probes automatically.
+3. **Full Tarball Payload, Bootstrap & PID Liveness:**
+   - Uploads the complete `src/eigenrhythm` tree + `scripts/wave2b_remote_worker.py` tarball, verifies `import eigenrhythm.bench.eval_harness, wave2b_remote_worker` before launch, installs missing Colab deps, and pulls `hisamiii/eigenrhythm-cache` (`phase7_v12/` + `wave3_pack/`).
+   - Remote launcher writes `/content/worker.pid` and uses an `EXIT` trap so `/content/status` (`OK` or `FAILED: ...`) is guaranteed even on immediate import/OOM crashes. Polling verifies `os.path.isfile('/content/status')` and `os.kill(pid, 0)` so a dead worker aborts polling immediately.
+4. **2.5-Minute (`150s`) Kernel Heartbeat & Transient Error Resilience:** Driver sends a `150s` heartbeat and wraps downloads, JSON parsing, HF pushes, execs, and heartbeats so transient network/timeout blips retry cleanly without aborting.
+5. **NEVER Stop a Warm VM on Script Exception:** Inside `finally:`, `stop_named_colab_session(cfg, session)` is executed **ONLY** when `completed_cleanly == True` AND `--stop-on-done` was explicitly passed. On any worker error, timeout, or Python exception, the warm sniped VM stays alive for instant `--reuse-session` re-attach without burning CU re-sniping. Teardown NEVER runs `colab stop --all` and NEVER touches `[?]` or foreign sessions.
+6. **Incremental HF Cache Push & Zero Live Synthetic Fallback:** Immediately after each probe writes its atomic `probe_<probe_id>.json` verdict, the driver downloads and pushes it to `hisamiii/eigenrhythm-cache/wave2b_probes/<run_id>/<probe_id>/probe_<probe_id>.json`. Live mode (`dry_run=False`) strictly forbids synthetic Gaussian fallback and fails/skips loudly if real data or `>=32 kHz` audio (`A43`) is absent.
 
 ---
 
@@ -56,7 +59,7 @@ Every probe MUST pass all applicable `eval_harness.py` gates before a `promote` 
 | `A31_A46_sep_vocal_teachers` | **A46:** Lower vocal bleed than `HTDemucs` AND throughput `<= 1.50x` AND (`p6` `electronic` AUC `>= +0.005` OR `ug1k` NDCG@20 `>= +0.004`). **A31:** (`ug1k` `hiphop_rap` `>= +0.008` OR `ug1k 41-500` `>= +0.005` OR `p6` `hiphop_rnb` `>= +0.010`) AND worst instrumental genre (`electronic`, `jazz`) delta `>= -0.002`. | Fails Gate 1/3 OR regresses instrumental genres `< -0.002` OR `> 1.50x` separator slowdown. |
 | `A12_looped_conformer_loopcd` | (`val_cos >= +0.005` OR `MTT` AUC `>= +0.004` OR `p6` NDCG@20 `>= +0.004`) AND `wall_ratio <= 1.15x` AND passes Gate 1/3/4. | Fails any gate or exceeds `1.15x` wall-clock without clearing lift threshold. |
 | `A15_attnres_diffv2_mamba3` | Per variant (`block_attnres`, `diff_v2`, `mamba3`): (`val_cos >= +0.004` OR `MTT`/`p6` `>= +0.004`) AND `wall_ratio <= 1.25x`. (`mamba3` emits `skip` under `--strict-mamba-kernel` if CUDA kernel absent.) | Fails gate or exceeds `1.25x` latency budget. |
-| `A43_32khz_dualres_stft` | (`val_cos >= +0.004` OR `MTT`/`p6` `>= +0.004`) AND `mono_mid_cos >= 0.999` AND `mono_spatial_max == 0.0` AND `wall_ratio <= 1.25x`. | Any mono-vs-stereo feature shift (`cos < 0.999` or non-zero spatial leak) OR insufficient lift. |
+| `A43_32khz_dualres_stft` | (`val_cos >= +0.004` OR `MTT`/`p6` `>= +0.004`) AND `mono_mid_and_energy_cos >= 0.999` AND `mono_spatial_max == 0.0` AND `wall_ratio <= 1.25x` (on `>=32 kHz` source audio; auto-skips if pack is `<=24 kHz` like `wave3_pack`). | Any mono-vs-stereo feature shift (`cos < 0.999` or non-zero spatial leak) OR insufficient lift. |
 | `A47_5x12s_aggnet` | (`val_cos >= +0.004` OR `p6` NDCG@20 `>= +0.005` OR `MTT` `>= +0.004`) AND `z_core` preview-vs-full `domain_leak_auc <= 0.58`. | `z_core` leaks preview vs full (`AUC > 0.58`) OR insufficient lift. |
 
 ---
