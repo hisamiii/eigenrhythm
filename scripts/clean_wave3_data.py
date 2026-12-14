@@ -75,13 +75,17 @@ FMA_NON_MUSIC_FIELD_SFX: frozenset[str] = frozenset(
     }
 )
 
-# Genres that do not rescue a pure "Noise" track into a musical subgenre
-FMA_NOISE_NON_RESCUE: frozenset[str] = frozenset(
+# Complete set of non-music FMA genres: a track is ONLY dropped if ALL of its
+# assigned genres belong to this set (so Ambient, Experimental, Electroacoustic,
+# Contemporary Classical, Electronic, Rock, etc. are never wiped out).
+FMA_NON_MUSIC_ALL: frozenset[str] = (
+    FMA_NON_MUSIC_SPEECH | FMA_NON_MUSIC_FIELD_SFX | frozenset({"Noise", "Unclassifiable"})
+)
+
+JAMENDO_NON_MUSIC_GENRES: frozenset[str] = frozenset(
     {
-        "Noise",
-        "Experimental",
-        "Avant-Garde",
-        "Unclassifiable",
+        "genre---noise",
+        "genre---soundscapes",
     }
 )
 
@@ -148,16 +152,19 @@ class AudioHygieneConfig:
     min_rms_dbfs: float = -45.0
     max_silent_window_frac: float = 0.80
     silent_window_dbfs: float = -50.0
-    max_clipped_sample_frac: float = 0.02
+    max_clipped_sample_frac: float = 0.05
     clip_threshold: float = 0.999
-    max_clip_run: int = 64
+    max_clip_run_ms: float = 5.0
     max_dc_offset: float = 0.05
     broken_ch_dead_rms: float = 1e-4
     broken_ch_live_rms: float = 1e-2
     broken_ch_antiphase_corr: float = -0.95
     white_noise_flatness: float = 0.65
     white_noise_max_rms_cv: float = 0.12
+    white_noise_passband_lo_hz: float = 100.0
+    white_noise_passband_hi_hz: float = 12000.0
     dedup_spectral_fp: bool = True
+    fp_max_hamming_bits: int = 4
 
 
 def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
@@ -277,11 +284,14 @@ def analyze_pcm_dsp(
     global_rms = float(np.sqrt(np.mean(mono * mono) + 1e-12))
     rms_dbfs = float(20.0 * np.log10(max(global_rms, 1e-12)))
 
-    # 1-second window RMS distribution
+    # 1-second window RMS distribution (safe for clips shorter than 1.0s)
     win_n = max(int(sr), 1)
-    n_win = max(1, n_frames // win_n)
-    trimmed = mono[: n_win * win_n].reshape(n_win, win_n)
-    win_rms = np.sqrt(np.mean(trimmed * trimmed, axis=1) + 1e-12)
+    if n_frames >= win_n:
+        n_win = n_frames // win_n
+        trimmed = mono[: n_win * win_n].reshape(n_win, win_n)
+        win_rms = np.sqrt(np.mean(trimmed * trimmed, axis=1) + 1e-12)
+    else:
+        win_rms = np.array([global_rms], dtype=np.float32)
     win_dbfs = 20.0 * np.log10(np.maximum(win_rms, 1e-12))
     silent_frac = float(np.mean(win_dbfs < cfg.silent_window_dbfs))
     rms_cv = float(np.std(win_rms) / max(float(np.mean(win_rms)), 1e-8))
@@ -305,31 +315,35 @@ def analyze_pcm_dsp(
             if ch_corr < cfg.broken_ch_antiphase_corr:
                 reasons.append("broken_channel")
 
-    # Severe digital clipping
+    # Severe digital clipping (>= 5% clipped samples OR >= max_clip_run_ms continuous rail-clipping)
     abs_arr = np.abs(arr)
     clipped_mask = abs_arr >= cfg.clip_threshold
     clip_frac = float(np.mean(clipped_mask))
+    max_clip_run_samples = max(1, int(round(sr * (cfg.max_clip_run_ms / 1000.0))))
     max_run = 0
     if clip_frac > 0.0:
-        # Check channel 0 (and channel 1 if stereo)
         for c in range(min(n_ch, 2)):
             rlen = _longest_true_run(clipped_mask[:, c])
             if rlen > max_run:
                 max_run = rlen
-    if clip_frac > cfg.max_clipped_sample_frac or max_run >= cfg.max_clip_run:
+    if clip_frac >= cfg.max_clipped_sample_frac or max_run >= max_clip_run_samples:
         reasons.append("severe_clipping")
 
-    # Spectral flatness (Wiener entropy) on Welch-averaged PSD over 16 evenly spaced 1024-sample frames
-    # (Averaging power across frames before log avoids the single-frame Exp(1) e^-gamma = 0.561 bias.)
+    # Spectral flatness (Wiener entropy) on Welch-averaged PSD strictly inside active audio passband
+    # (100 Hz .. min(12 kHz, 0.45*sr)) so Opus low-pass filtering at 48 kHz does not zero upper bins.
     n_fft = 1024
     flatness = 0.0
     if n_frames >= n_fft and global_rms >= 1e-5:
         starts = np.linspace(0, n_frames - n_fft, 16, dtype=np.int64)
         win_fn = np.hanning(n_fft).astype(np.float32)
-        psd_acc = np.zeros(n_fft // 2, dtype=np.float64)
+        lo_bin = max(1, int(round(cfg.white_noise_passband_lo_hz * n_fft / sr)))
+        hi_hz = min(cfg.white_noise_passband_hi_hz, 0.45 * sr)
+        hi_bin = min(n_fft // 2, max(lo_bin + 8, int(round(hi_hz * n_fft / sr))))
+        psd_acc = np.zeros(hi_bin - lo_bin, dtype=np.float64)
         for st in starts:
             fr = mono[st : st + n_fft] * win_fn
-            psd_acc += (np.abs(np.fft.rfft(fr)) ** 2).astype(np.float64)[1:]  # skip DC
+            pw = (np.abs(np.fft.rfft(fr)) ** 2).astype(np.float64)
+            psd_acc += pw[lo_bin:hi_bin]
         psd = psd_acc / float(len(starts))
         mean_pw = float(np.mean(psd))
         if mean_pw > 1e-10:
@@ -378,10 +392,13 @@ def _scan_one_shard_worker(args: tuple[str, dict[str, Any]]) -> dict[str, Any]:
                 records.append({"stem": stem, "shard": sp.name, "ok": False, "reasons": ["corrupt_or_nonfinite"], "fingerprint": ""})
                 continue
             raw = fobj.read()
+            err_msg = ""
             try:
                 pcm, sr = sf.read(io.BytesIO(raw), dtype="float32", always_2d=True)
                 res = analyze_pcm_dsp(pcm, int(sr), cfg)
-            except Exception:  # noqa: BLE001
+            except Exception as exc:  # noqa: BLE001
+                err_msg = f"{type(exc).__name__}: {exc}"
+                log.warning("DSP decode/audit failed on %s/%s: %s", sp.name, stem, err_msg)
                 res = {"ok": False, "reasons": ["corrupt_or_nonfinite"], "metrics": {}, "fingerprint": ""}
             records.append(
                 {
@@ -391,6 +408,7 @@ def _scan_one_shard_worker(args: tuple[str, dict[str, Any]]) -> dict[str, Any]:
                     "reasons": list(res["reasons"]),
                     "metrics": res.get("metrics", {}),
                     "fingerprint": res.get("fingerprint", ""),
+                    "error": err_msg,
                 }
             )
     return {
@@ -399,6 +417,21 @@ def _scan_one_shard_worker(args: tuple[str, dict[str, Any]]) -> dict[str, Any]:
         "seconds": round(time.time() - t0, 2),
         "records": records,
     }
+
+
+def _fp_pigeonhole_keys(fp_int: int) -> tuple[tuple[int, int], ...]:
+    """Split a 64-bit hash into 5 disjoint bit chunks (13,13,13,13,12).
+
+    By pigeonhole principle, any two 64-bit hashes with Hamming distance <= 4
+    are guaranteed to share at least one chunk key.
+    """
+    return (
+        (0, (fp_int >> 51) & 0x1FFF),
+        (1, (fp_int >> 38) & 0x1FFF),
+        (2, (fp_int >> 25) & 0x1FFF),
+        (3, (fp_int >> 12) & 0x1FFF),
+        (4, fp_int & 0xFFF),
+    )
 
 
 def scan_audio_shards_dsp(
@@ -426,24 +459,42 @@ def scan_audio_shards_dsp(
             shard_timings.append({"shard": res["shard"], "n_tracks": res["n_tracks"], "seconds": res["seconds"]})
             all_recs.extend(res["records"])
 
-    # Deterministic order by (shard, stem) for spectral fingerprint dedup
+    # Deterministic order by (shard, stem) for Hamming-tolerant spectral fingerprint dedup
     all_recs.sort(key=lambda r: (r["shard"], r["stem"]))
     reason_counts: Counter[str] = Counter()
-    seen_fp: dict[str, str] = {}
+    fp_buckets: dict[tuple[int, int], list[tuple[int, str]]] = defaultdict(list)
     dropped_stems: dict[str, list[str]] = {}
+    dropped_metrics: dict[str, dict[str, Any]] = {}
+    errors: dict[str, str] = {}
     kept_stems: list[str] = []
+    max_hamming = int(cfg.fp_max_hamming_bits)
 
     for rec in all_recs:
         stem = rec["stem"]
         reasons = list(rec["reasons"])
         fp = rec.get("fingerprint", "")
+        if rec.get("error"):
+            errors[stem] = str(rec["error"])
         if not reasons and cfg.dedup_spectral_fp and fp and fp != "0" * 16:
-            if fp in seen_fp:
+            fp_int = int(fp, 16)
+            bkeys = _fp_pigeonhole_keys(fp_int)
+            is_dup = False
+            for bk in bkeys:
+                for prev_int, _prev_stem in fp_buckets.get(bk, ()):
+                    if (fp_int ^ prev_int).bit_count() <= max_hamming:
+                        is_dup = True
+                        break
+                if is_dup:
+                    break
+            if is_dup:
                 reasons.append("dsp_spectral_duplicate")
             else:
-                seen_fp[fp] = stem
+                for bk in bkeys:
+                    fp_buckets[bk].append((fp_int, stem))
         if reasons:
             dropped_stems[stem] = reasons
+            if rec.get("metrics"):
+                dropped_metrics[stem] = rec["metrics"]
             for r in reasons:
                 reason_counts[r] += 1
         else:
@@ -453,7 +504,7 @@ def scan_audio_shards_dsp(
     n_total = len(all_recs)
     n_drop = len(dropped_stems)
     report: dict[str, Any] = {
-        "schema_version": "wave3_audio_dsp_audit_v1",
+        "schema_version": "wave3_audio_dsp_audit_v2",
         "built_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "wall_seconds": wall_s,
         "tracks_per_second": round(n_total / max(wall_s, 1e-3), 1),
@@ -467,6 +518,8 @@ def scan_audio_shards_dsp(
         "config": cfg_dict,
         "shard_timings": shard_timings,
         "dropped_stems": dropped_stems,
+        "dropped_metrics": dropped_metrics,
+        "errors": errors,
     }
     if out_path is not None:
         _atomic_write_json(out_path, report)
@@ -478,18 +531,20 @@ def scan_audio_shards_dsp(
 # ---------------------------------------------------------------------------
 
 
-def _load_fma_genre_sets(
+def _load_fma_metadata(
     tracks_csv: Path,
     genres_csv: Path,
     target_fma_ids: set[str],
-) -> dict[str, set[str]]:
-    """Map 6-digit FMA track ID -> set of genre titles (top + subgenres)."""
+) -> dict[str, dict[str, Any]]:
+    """Map 6-digit FMA track ID -> assigned genres (fallback genre_top), norm_album, orig_duration_s."""
+    from eigenrhythm.textnorm import norm_title
+
     gid_to_title: dict[int, str] = {}
     with genres_csv.open("r", encoding="utf-8", errors="replace", newline="") as f:
         for r in csv.DictReader(f):
             gid_to_title[int(r["genre_id"])] = r["title"].strip()
 
-    out: dict[str, set[str]] = {}
+    out: dict[str, dict[str, Any]] = {}
     with tracks_csv.open("r", encoding="utf-8", errors="replace", newline="") as f:
         reader = csv.reader(f)
         h0 = next(reader)
@@ -499,16 +554,16 @@ def _load_fma_genre_sets(
         ci = {n: i for i, n in enumerate(cols)}
         i_gt = ci["track.genre_top"]
         i_gs = ci["track.genres"]
+        i_alb = ci.get("album.title", -1)
+        i_dur = ci.get("track.duration", -1)
         for row in reader:
             if not row or not row[0].strip().isdigit():
                 continue
             tid6 = f"{int(row[0].strip()):06d}"
             if tid6 not in target_fma_ids:
                 continue
+            # Use track's explicit assigned subgenres; only fall back to track.genre_top when empty.
             gset: set[str] = set()
-            gt = row[i_gt].strip() if i_gt < len(row) else ""
-            if gt:
-                gset.add(gt)
             raw_gs = row[i_gs].strip() if i_gs < len(row) else ""
             if raw_gs:
                 try:
@@ -516,7 +571,22 @@ def _load_fma_genre_sets(
                         gset.add(gid_to_title.get(int(g), str(g)))
                 except Exception:  # noqa: BLE001
                     pass
-            out[tid6] = gset
+            if not gset:
+                gt = row[i_gt].strip() if i_gt < len(row) else ""
+                if gt:
+                    gset.add(gt)
+            alb_raw = row[i_alb].strip() if (0 <= i_alb < len(row)) else ""
+            orig_dur = 0.0
+            if 0 <= i_dur < len(row) and row[i_dur].strip():
+                try:
+                    orig_dur = float(row[i_dur].strip())
+                except ValueError:
+                    orig_dur = 0.0
+            out[tid6] = {
+                "genres": gset,
+                "norm_album": norm_title(alb_raw) if alb_raw else "",
+                "orig_duration_s": orig_dur,
+            }
     return out
 
 
@@ -562,9 +632,9 @@ def build_audio_clean_mask(
             elif r.get("source") == "mtg_jamendo_raw30s":
                 jam_ids.add(str(r["track_id"]))
 
-    fma_genres: dict[str, set[str]] = {}
+    fma_meta: dict[str, dict[str, Any]] = {}
     if fma_tracks_csv and fma_genres_csv and fma_tracks_csv.exists() and fma_genres_csv.exists():
-        fma_genres = _load_fma_genre_sets(fma_tracks_csv, fma_genres_csv, fma_ids)
+        fma_meta = _load_fma_metadata(fma_tracks_csv, fma_genres_csv, fma_ids)
 
     jam_tags: dict[str, set[str]] = {}
     if jamendo_tsv and jamendo_tsv.exists():
@@ -577,7 +647,7 @@ def build_audio_clean_mask(
 
     # Deterministic order by track_id for deduplication
     rows_sorted = sorted(rows, key=lambda r: (str(r.get("track_id", "")), -int(r.get("opus_bytes", 0))))
-    seen_meta_key: dict[tuple[str, str, int], str] = {}
+    seen_meta_key: dict[tuple[str, str, str, int], str] = {}
 
     reason_counts: Counter[str] = Counter()
     source_stats: dict[str, dict[str, int]] = defaultdict(lambda: {"total": 0, "kept": 0, "dropped": 0})
@@ -593,6 +663,8 @@ def build_audio_clean_mask(
         ob = int(r.get("opus_bytes", 0))
         na = str(r.get("norm_artist", "")).strip()
         nt = str(r.get("norm_title", "")).strip()
+        norm_album = str(r.get("norm_album", "")).strip()
+        orig_dur = dur
         source_stats[src]["total"] += 1
 
         reasons: list[str] = []
@@ -602,20 +674,30 @@ def build_audio_clean_mask(
         if ob > 0 and ob < cfg.min_opus_bytes:
             reasons.append("tiny_opus_payload")
 
-        if src == "fma_large" and fma_genres:
+        if src == "fma_large" and fma_meta:
             tid6 = tid.split(":")[1]
-            gset = fma_genres.get(tid6, set())
-            if cfg.drop_fma_speech and (gset & FMA_NON_MUSIC_SPEECH):
-                reasons.append("fma_non_music_speech_radio")
-            if cfg.drop_fma_field_sfx and (gset & FMA_NON_MUSIC_FIELD_SFX):
-                reasons.append("fma_non_music_field_collage_sfx")
-            if cfg.drop_fma_pure_noise and ("Noise" in gset) and gset.issubset(FMA_NOISE_NON_RESCUE):
-                reasons.append("fma_pure_noise_only")
+            fm = fma_meta.get(tid6, {})
+            gset: set[str] = fm.get("genres", set())
+            if fm.get("norm_album"):
+                norm_album = str(fm["norm_album"])
+            if float(fm.get("orig_duration_s", 0.0)) > 0.0:
+                orig_dur = float(fm["orig_duration_s"])
+            # Musical-genre rescue: ONLY drop if ALL assigned genres are non-music!
+            if gset and gset.issubset(FMA_NON_MUSIC_ALL):
+                if cfg.drop_fma_speech and (gset & FMA_NON_MUSIC_SPEECH):
+                    reasons.append("fma_non_music_speech_radio")
+                if cfg.drop_fma_field_sfx and (gset & FMA_NON_MUSIC_FIELD_SFX):
+                    reasons.append("fma_non_music_field_collage_sfx")
+                if cfg.drop_fma_pure_noise and ("Noise" in gset):
+                    reasons.append("fma_pure_noise_only")
         elif src == "mtg_jamendo_raw30s" and jam_tags:
             tset = jam_tags.get(tid, set())
             if cfg.drop_jamendo_pure_noise and tset:
                 has_noise = bool(tset & JAMENDO_NON_MUSIC_NOISE_TAGS)
-                musical_genres = {t for t in tset if t.startswith("genre---") and t not in {"genre---noise", "genre---experimental", "genre---ambient", "genre---darkambient"}}
+                # Ambient, darkambient, and experimental are legitimate musical genres!
+                musical_genres = {
+                    t for t in tset if t.startswith("genre---") and t not in JAMENDO_NON_MUSIC_GENRES
+                }
                 has_instrument = any(t.startswith("instrument---") for t in tset)
                 if has_noise and not musical_genres and not has_instrument:
                     reasons.append("jamendo_pure_noise_only")
@@ -628,16 +710,22 @@ def build_audio_clean_mask(
                 if dr not in reasons:
                     reasons.append(dr)
 
-        # Metadata + rounded duration near-duplicate dedup (only among otherwise-kept tracks)
+        # Metadata + album + duration dedup (30s-cap-safe: never collapse distinct albums on capped 30s clips)
         if not reasons and cfg.dedup_metadata_duration and na and nt:
             if len(nt) > 2 and nt not in GENERIC_PLACEHOLDER_TITLES:
-                # 0.5-second duration bucket
-                dur_bucket = int(round(dur * 2.0))
-                mkey = (na, nt, dur_bucket)
-                if mkey in seen_meta_key:
-                    reasons.append("near_duplicate_meta_duration")
+                if dur >= 29.9:
+                    if norm_album:
+                        mkey = (na, nt, norm_album, int(round(orig_dur)))
+                        if mkey in seen_meta_key:
+                            reasons.append("near_duplicate_meta_duration")
+                        else:
+                            seen_meta_key[mkey] = stem
                 else:
-                    seen_meta_key[mkey] = stem
+                    mkey = (na, nt, norm_album, int(round(dur * 2.0)))
+                    if mkey in seen_meta_key:
+                        reasons.append("near_duplicate_meta_duration")
+                    else:
+                        seen_meta_key[mkey] = stem
 
         if reasons:
             drop_reasons_by_stem[stem] = reasons
@@ -653,7 +741,7 @@ def build_audio_clean_mask(
     n_kept = len(keep_stems)
     n_drop = n_total - n_kept
     summary: dict[str, Any] = {
-        "schema_version": "wave3_audio_clean_mask_v1",
+        "schema_version": "wave3_audio_clean_mask_v2",
         "built_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "wall_seconds": round(time.time() - t0, 2),
         "n_total": n_total,
@@ -662,7 +750,7 @@ def build_audio_clean_mask(
         "kept_pct": round(100.0 * n_kept / max(n_total, 1), 3),
         "drop_pct": round(100.0 * n_drop / max(n_total, 1), 3),
         "metadata_coverage": {
-            "fma_genres_matched": len(fma_genres),
+            "fma_genres_matched": len(fma_meta),
             "jamendo_tags_matched": len(jam_tags),
             "dsp_drops_merged": len(dsp_drops),
         },
@@ -955,6 +1043,247 @@ TASTE_PRESETS: dict[str, TasteHygieneConfig] = {
 }
 
 
+def assert_r6_zero_leakage(
+    allow_r6: np.ndarray,
+    held_r6_ids: set[int] | np.ndarray,
+    r6_prec_objs: list[Any],
+    r6_gram_objs: list[Any],
+    non_r6_prec_objs: list[Any] | None = None,
+    non_r6_gram_objs: list[Any] | None = None,
+) -> None:
+    """Assert strictly zero held-out R6 track leakage in allow mask, P_eb, and G_pop."""
+    held_arr = np.array(sorted(int(x) for x in held_r6_ids), dtype=np.int64)
+    if held_arr.size > 0 and bool(np.any(allow_r6[held_arr])):
+        raise AssertionError("LEAKAGE: held-out R6 track is True in allow_r6 mask!")
+    if non_r6_prec_objs:
+        bad_prec = {id(x) for x in non_r6_prec_objs if x is not None}
+        for obj in r6_prec_objs:
+            if obj is not None and id(obj) in bad_prec:
+                raise AssertionError("LEAKAGE: specs_r6 reuses non-R6 eb_prec fit on held-out R6 tracks!")
+    if non_r6_gram_objs:
+        bad_gram = {id(x) for x in non_r6_gram_objs if x is not None}
+        for obj in r6_gram_objs:
+            if obj is not None and id(obj) in bad_gram:
+                raise AssertionError("LEAKAGE: specs_r6 reuses non-R6 bg_gram fit on held-out R6 tracks!")
+
+
+def _strip_users_from_npz(
+    in_npz: Path,
+    out_npz: Path,
+    drop_t_user_mask: np.ndarray,
+) -> None:
+    """Write a copy of `in_npz` with `drop_t_user_mask` users removed from `t_*` (for internal val split)."""
+    with np.load(in_npz, allow_pickle=False) as d:
+        t_ptr = np.asarray(d["t_ptr"], dtype=np.int64)
+        t_idx = np.asarray(d["t_idx"], dtype=np.int32)
+        t_cnt = np.asarray(d["t_cnt"], dtype=np.int32)
+        t_src = np.asarray(d["t_source_id"], dtype=np.int8) if "t_source_id" in d else np.zeros(len(t_ptr) - 1, dtype=np.int8)
+        keep_u = ~drop_t_user_mask
+        deg = np.diff(t_ptr)
+        kept_idx = np.flatnonzero(keep_u)
+        new_deg = deg[kept_idx]
+        new_ptr = np.zeros(len(kept_idx) + 1, dtype=np.int64)
+        np.cumsum(new_deg, out=new_ptr[1:])
+        entry_keep = np.repeat(keep_u, deg)
+        save_kwargs: dict[str, Any] = {k: d[k] for k in d.files}
+        save_kwargs["t_ptr"] = new_ptr
+        save_kwargs["t_idx"] = t_idx[entry_keep]
+        save_kwargs["t_cnt"] = t_cnt[entry_keep]
+        save_kwargs["t_source_id"] = t_src[kept_idx]
+    out_npz.parent.mkdir(parents=True, exist_ok=True)
+    tmp_npz = out_npz.with_name(f".tmp_{out_npz.name}")
+    np.savez_compressed(tmp_npz, **save_kwargs)
+    os.replace(tmp_npz, out_npz)
+
+
+def select_taste_preset_on_internal_val(
+    data_dir: Path,
+    out_dir: Path,
+    *,
+    candidates: list[str] | None = None,
+    n_val_users: int = 500,
+    seed: int = 7,
+) -> dict[str, Any]:
+    """Select the best taste-hygiene preset strictly on a disjoint internal validation split.
+
+    Holds out `n_val_users` clean `src==0` users from the external training matrix
+    (`external_lb_wave3_ug1k.npz`, already 100% disjoint from `ug1k` and `bench_p6`
+    test users), strips them from the training matrix, applies each hygiene preset
+    strictly to the remaining train-only matrix, and scores unseen-artist NDCG@20
+    on the held-out internal validation users. Zero test-user access.
+    """
+    import torch
+    from eigenrhythm.bench.external_lb_cf import (
+        compute_exposure_background_gram,
+        fit_debiased_taste_precision,
+    )
+    from eigenrhythm.bench.fast_eval import fast_rank_subset
+    from eigenrhythm.bench.phase6g import make_p6g_v3_config
+    from eigenrhythm.bench.underground_1k.evaluate import extended_rank_metrics
+    from eigenrhythm.model.heads_v2 import compute_csls_hubness
+    from eigenrhythm.model.unified_v3 import EigenRhythmUnifiedV3, UnifiedViewSpec
+
+    scripts_dir = _REPO_ROOT / "scripts"
+    if str(scripts_dir) not in sys.path:
+        sys.path.insert(0, str(scripts_dir))
+    from prepare_wave3_pack import _fit_fast_inductive_cf_embedding  # noqa: E402
+
+    torch.set_num_threads(16)
+    t0 = time.time()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    w1_dir = data_dir / "phase8_wave1"
+    w3_dir = data_dir / "wave3_dataprep"
+    ug_npz = w3_dir / "external_lb_wave3_ug1k.npz"
+
+    with np.load(ug_npz, allow_pickle=False) as d:
+        t_ptr = np.asarray(d["t_ptr"], dtype=np.int64)
+        t_idx = np.asarray(d["t_idx"], dtype=np.int32)
+        t_cnt = np.asarray(d["t_cnt"], dtype=np.int32)
+        t_src = np.asarray(d["t_source_id"], dtype=np.int8)
+        ug_arts = np.asarray(d["track_artist_id"], dtype=np.int32)
+    n_ug = len(ug_arts)
+    u_total = len(t_ptr) - 1
+
+    # Select clean src==0 external users with >= 8 tracks across >= 4 distinct artists
+    eligible: list[int] = []
+    for u in np.flatnonzero(t_src == 0).tolist():
+        p0, p1 = int(t_ptr[u]), int(t_ptr[u + 1])
+        if p1 - p0 < 8:
+            continue
+        if len(set(ug_arts[t_idx[p0:p1]].tolist())) >= 4:
+            eligible.append(int(u))
+    rng = np.random.default_rng(seed)
+    chosen_val_u = sorted(rng.choice(eligible, size=min(n_val_users, len(eligible)), replace=False).tolist())
+    val_mask = np.zeros(u_total, dtype=bool)
+    val_mask[chosen_val_u] = True
+
+    # Build 50/50 artist-disjoint internal val queries (strictly unseen-artist cold-start!)
+    val_train_items: list[tuple[np.ndarray, np.ndarray]] = []
+    val_seen_artists: list[set[int]] = []
+    val_test_tracks: list[set[int]] = []
+    for u in chosen_val_u:
+        p0, p1 = int(t_ptr[u]), int(t_ptr[u + 1])
+        items = t_idx[p0:p1]
+        cnts = t_cnt[p0:p1]
+        u_arts = sorted(set(ug_arts[items].tolist()))
+        perm_a = rng.permutation(u_arts)
+        half = len(u_arts) // 2
+        seen_a = set(int(a) for a in perm_a[:half].tolist())
+        is_seen = np.isin(ug_arts[items], list(seen_a))
+        tr_i = items[is_seen].astype(np.int64)
+        tr_w = np.log1p(cnts[is_seen].astype(np.float32))
+        te_t = set(int(x) for x in items[~is_seen].tolist())
+        if len(tr_i) >= 2 and len(te_t) >= 1:
+            val_train_items.append((tr_i, tr_w))
+            val_seen_artists.append(seen_a)
+            val_test_tracks.append(te_t)
+
+    # Strip internal val users from training matrix before any hygiene or fitting
+    val_tmp_dir = out_dir / "_internal_val_tmp"
+    val_tmp_dir.mkdir(parents=True, exist_ok=True)
+    train_only_raw = val_tmp_dir / "train_only_raw.npz"
+    _strip_users_from_npz(ug_npz, train_only_raw, val_mask)
+
+    vug = dict(np.load(w1_dir / "cache_ug1k_views.npz", allow_pickle=False))
+    ug_audio_views = [vug["mu_s"], vug["mu_m"], vug["mert_s"], vug["clap2_s"], vug["omar_w"]]
+    ug_aud_side = np.concatenate([vug["mu_s"][:, :128], vug["clap2_s"][:, :128]], axis=1).astype(np.float32)
+    ug_aud_side /= np.linalg.norm(ug_aud_side, axis=1, keepdims=True) + 1e-8
+
+    # In-domain P_eb / G_pop fit strictly on train_only_raw (excluding val users!)
+    with np.load(train_only_raw, allow_pickle=False) as d:
+        s0_mask = d["t_source_id"] == 0
+        s0_deg = np.diff(d["t_ptr"])
+        s0_entries = np.repeat(s0_mask, s0_deg)
+        pop_val = np.zeros(n_ug, dtype=np.float64)
+        np.add.at(pop_val, np.asarray(d["t_idx"][s0_entries], dtype=np.int64), 1.0)
+
+    cand_names = candidates or ["conservative", "moderate", "surgical"]
+    variant_paths: dict[str, Path] = {"raw_wave3": train_only_raw}
+    for pname in cand_names:
+        out_p = val_tmp_dir / f"train_only_{pname}.npz"
+        clean_taste_matrix(train_only_raw, out_p, cfg=TASTE_PRESETS[pname])
+        variant_paths[pname] = out_p
+
+    cfg_val = make_p6g_v3_config(rec_boost=0.0, artist_coherence_beta=0.0)
+    all_idx = np.arange(n_ug, dtype=np.int64)
+    val_scores: dict[str, Any] = {}
+    for vname, npz_p in variant_paths.items():
+        t_v = time.time()
+        z_warm, z_ind, _ = _fit_fast_inductive_cf_embedding(
+            npz_p,
+            ug_audio_views,
+            ug_aud_side,
+            ug_arts,
+            use_artist_graph=True,
+            artist_graph_weight=0.35,
+            ease_l2=25.0,
+            woodbury_rank=384,
+            svd_dim=256,
+            source_balance_ratio=0.15,
+            seed=seed,
+        )
+        p_cf = fit_debiased_taste_precision(z_warm, train_only_raw, ips_gamma=0.45, cond_max=10.0, seed=seed)
+        p_ind = fit_debiased_taste_precision(z_ind, train_only_raw, ips_gamma=0.45, cond_max=10.0, seed=seed)
+        g_cf = compute_exposure_background_gram(z_warm, pop_val, eta=0.45)
+        g_ind = compute_exposure_background_gram(z_ind, pop_val, eta=0.45)
+        r_w = compute_csls_hubness(z_warm, 20)
+        r_i = compute_csls_hubness(z_ind, 20)
+        specs_cf = [
+            UnifiedViewSpec("cf_s", z_warm, r_w, w_ridge=0.65, w_csls=0.05, ridge_lam=10.0, ridge_bg=3.0, eb_prec=p_cf, bg_gram=g_cf),
+            UnifiedViewSpec("cf_ind", z_ind, r_i, w_ridge=0.30, ridge_lam=10.0, ridge_bg=3.0, eb_prec=p_ind, bg_gram=g_ind),
+        ]
+        sc_cf, _ = EigenRhythmUnifiedV3(specs_cf, cfg_val).score_components(val_train_items, ug_arts)
+        nds = []
+        for ui in range(len(val_train_items)):
+            cand = all_idx[~np.isin(ug_arts, list(val_seen_artists[ui]))]
+            top20 = fast_rank_subset(sc_cf[ui], cand, top_k=20)
+            nds.append(extended_rank_metrics(top20, val_test_tracks[ui])["ndcg@20"])
+        val_scores[vname] = {
+            "internal_val_cf_cold_ndcg@20": round(float(np.mean(nds)), 5),
+            "n_val_users": len(nds),
+            "seconds": round(time.time() - t_v, 1),
+        }
+        log.info("  [internal-val %s] %s", vname, json.dumps(val_scores[vname]))
+
+    # Clean up temporary stripped npz files
+    for p_tmp in val_tmp_dir.glob("*.npz"):
+        try:
+            p_tmp.unlink()
+        except OSError:
+            pass
+    try:
+        val_tmp_dir.rmdir()
+    except OSError:
+        pass
+
+    winner = max(val_scores.keys(), key=lambda k: val_scores[k]["internal_val_cf_cold_ndcg@20"])
+    report = {
+        "schema_version": "wave3_internal_val_selection_v1",
+        "built_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "seed": seed,
+        "n_val_users": len(val_train_items),
+        "disjoint_from_test_users": True,
+        "scores": val_scores,
+        "selected_preset": winner,
+        "wall_seconds": round(time.time() - t0, 1),
+    }
+    _atomic_write_json(out_dir / "wave3_internal_val_selection.json", report)
+    return report
+
+
+def _aggregate_seed_metrics(per_seed: dict[str, dict[str, Any]], metric_keys: list[str]) -> dict[str, Any]:
+    """Compute mean and sample std across seeds for each metric key."""
+    agg: dict[str, Any] = {}
+    for mk in metric_keys:
+        vals = [float(per_seed[s][mk]) for s in per_seed if mk in per_seed[s]]
+        if vals:
+            agg[mk] = {
+                "mean": round(float(np.mean(vals)), 5),
+                "std": round(float(np.std(vals, ddof=0)), 5),
+            }
+    return agg
+
+
 def eval_taste_hygiene_cf(
     data_dir: Path,
     out_dir: Path,
@@ -962,9 +1291,9 @@ def eval_taste_hygiene_cf(
     presets: list[str] | None = None,
     run_ug1k: bool = True,
     run_p6: bool = True,
-    seed: int = 7,
+    seeds: list[int] | None = None,
 ) -> dict[str, Any]:
-    """Measure zero-leakage before-vs-after inductive CF on ug1k and bench_p6 (including IPS)."""
+    """Measure zero-leakage before-vs-after inductive CF on ug1k and bench_p6 across seeds."""
     import torch
     from eigenrhythm.bench.bench_1k_p6 import sample_stratified_1k_users
     from eigenrhythm.bench.external_lb_cf import (
@@ -991,10 +1320,11 @@ def eval_taste_hygiene_cf(
     ug_dir = data_dir / "bench_underground_1k"
     w3_dir = data_dir / "wave3_dataprep"
 
-    chosen = presets or ["conservative", "moderate", "moderate_min3"]
+    chosen = presets or ["surgical"]
+    seed_list = seeds or [7, 17, 27]
     results: dict[str, Any] = {
-        "schema_version": "wave3_taste_hygiene_cf_v1",
-        "seed": seed,
+        "schema_version": "wave3_taste_hygiene_cf_v2",
+        "seeds": seed_list,
         "built_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "presets": {k: asdict(TASTE_PRESETS[k]) for k in chosen},
         "clean_stats": {},
@@ -1016,155 +1346,193 @@ def eval_taste_hygiene_cf(
             results["clean_stats"][f"p6_{pname}"] = st
             p6_paths[pname] = pp
 
-    # Part A: bench_underground_1k
+    # Part A: bench_underground_1k (strictly leak-free R6 across all audio & CF views!)
     if run_ug1k:
-        log.info("[eval-cf] Evaluating ug1k before vs after taste hygiene...")
-        corpus = load_ug1k_corpus(ug_dir, r6_seed=seed)
-        ug_arts = corpus["track_artist_id"]
-        n_ug = corpus["N"]
-        held_r6_ug = corpus["held_r6_set"]
-        held_r6_ug_arr = np.array(sorted(held_r6_ug), dtype=np.int64)
+        log.info("[eval-cf] Evaluating ug1k across seeds %s...", seed_list)
         vug = dict(np.load(w1_dir / "cache_ug1k_views.npz", allow_pickle=False))
         ug_audio_views = [vug["mu_s"], vug["mu_m"], vug["mert_s"], vug["clap2_s"], vug["omar_w"]]
         ug_aud_side = np.concatenate([vug["mu_s"][:, :128], vug["clap2_s"][:, :128]], axis=1).astype(np.float32)
         ug_aud_side /= np.linalg.norm(ug_aud_side, axis=1, keepdims=True) + 1e-8
-        ug_tier_ultra = np.asarray(corpus["is_ultra_ug"], dtype=bool)
-        ug_tier_indie = ~ug_tier_ultra
-        ug_plays = np.asarray(
-            corpus["ext_track_plays"] if float(np.sum(corpus["ext_track_plays"])) > 0 else corpus["global_train_plays"],
-            dtype=np.float64,
-        )
-
         peb_npz = ug_dir / "external_lb_underground.npz"
-        with np.load(peb_npz, allow_pickle=False) as d:
-            pop_ug = np.zeros(n_ug, dtype=np.float64)
-            np.add.at(pop_ug, np.asarray(d["t_idx"], dtype=np.int64), 1.0)
-
-        p_mu = fit_debiased_taste_precision(vug["mu_s"], peb_npz, ips_gamma=0.45, cond_max=10.0, seed=seed)
-        p_mert = fit_debiased_taste_precision(vug["mert_s"], peb_npz, ips_gamma=0.45, cond_max=10.0, seed=seed)
-        p_c2 = fit_debiased_taste_precision(vug["clap2_s"], peb_npz, ips_gamma=0.45, cond_max=10.0, seed=seed)
-        g_mu = compute_exposure_background_gram(vug["mu_s"], pop_ug, eta=0.45)
-        g_mert = compute_exposure_background_gram(vug["mert_s"], pop_ug, eta=0.45)
-        g_c2 = compute_exposure_background_gram(vug["clap2_s"], pop_ug, eta=0.45)
-
         cfg_ug = make_p6g_v3_config(rec_boost=0.45, artist_coherence_beta=0.0)
         cfg_ug_r6 = make_p6g_v3_config(rec_boost=0.0, artist_coherence_beta=0.0)
-        allow_r6 = np.ones(n_ug, dtype=bool)
-        allow_r6[held_r6_ug_arr] = False
-        all_idx = np.arange(n_ug, dtype=np.int64)
 
-        ug_out: dict[str, Any] = {}
-        for vname, npz_p in ug_paths.items():
-            t_v = time.time()
-            z_warm, z_ind, fit_info = _fit_fast_inductive_cf_embedding(
-                npz_p,
-                ug_audio_views,
-                ug_aud_side,
-                ug_arts,
-                use_artist_graph=True,
-                artist_graph_weight=0.35,
-                ease_l2=25.0,
-                woodbury_rank=384,
-                svd_dim=256,
-                source_balance_ratio=0.15,
-                seed=seed,
+        ug_per_variant: dict[str, dict[str, Any]] = {v: {} for v in ug_paths}
+        for seed in seed_list:
+            corpus = load_ug1k_corpus(ug_dir, r6_seed=seed)
+            ug_arts = corpus["track_artist_id"]
+            n_ug = corpus["N"]
+            held_r6_ug = corpus["held_r6_set"]
+            held_r6_ug_arr = np.array(sorted(held_r6_ug), dtype=np.int64)
+            ug_tier_ultra = np.asarray(corpus["is_ultra_ug"], dtype=bool)
+            ug_tier_indie = ~ug_tier_ultra
+            ug_plays = np.asarray(
+                corpus["ext_track_plays"] if float(np.sum(corpus["ext_track_plays"])) > 0 else corpus["global_train_plays"],
+                dtype=np.float64,
             )
-            z_r6_warm, z_r6_ind, fit_r6_info = _fit_fast_inductive_cf_embedding(
-                npz_p,
-                ug_audio_views,
-                ug_aud_side,
-                ug_arts,
-                exclude_track_ids=held_r6_ug,
-                use_artist_graph=True,
-                artist_graph_weight=0.35,
-                ease_l2=25.0,
-                woodbury_rank=384,
-                svd_dim=256,
-                source_balance_ratio=0.15,
-                seed=seed + 10,
-            )
+            with np.load(peb_npz, allow_pickle=False) as d:
+                pop_ug = np.zeros(n_ug, dtype=np.float64)
+                np.add.at(pop_ug, np.asarray(d["t_idx"], dtype=np.int64), 1.0)
 
-            p_cf = fit_debiased_taste_precision(z_warm, peb_npz, ips_gamma=0.45, cond_max=10.0, seed=seed)
-            p_ind = fit_debiased_taste_precision(z_ind, peb_npz, ips_gamma=0.45, cond_max=10.0, seed=seed)
-            g_cf = compute_exposure_background_gram(z_warm, pop_ug, eta=0.45)
-            g_ind = compute_exposure_background_gram(z_ind, pop_ug, eta=0.45)
-            r_w = compute_csls_hubness(z_warm, 20)
-            r_i = compute_csls_hubness(z_ind, 20)
+            # Full-catalog audio view precision & background Gram (for non-R6 cold eval)
+            p_mu = fit_debiased_taste_precision(vug["mu_s"], peb_npz, ips_gamma=0.45, cond_max=10.0, seed=seed)
+            p_mert = fit_debiased_taste_precision(vug["mert_s"], peb_npz, ips_gamma=0.45, cond_max=10.0, seed=seed)
+            p_c2 = fit_debiased_taste_precision(vug["clap2_s"], peb_npz, ips_gamma=0.45, cond_max=10.0, seed=seed)
+            g_mu = compute_exposure_background_gram(vug["mu_s"], pop_ug, eta=0.45)
+            g_mert = compute_exposure_background_gram(vug["mert_s"], pop_ug, eta=0.45)
+            g_c2 = compute_exposure_background_gram(vug["clap2_s"], pop_ug, eta=0.45)
 
-            specs_ug = [
-                UnifiedViewSpec("cf_s", z_warm, r_w, w_ridge=0.48 * 0.88, w_csls=0.45 * 0.12, ridge_lam=10.0, ridge_bg=3.0, eb_prec=p_cf, bg_gram=g_cf),
-                UnifiedViewSpec("cf_ind", z_ind, r_i, w_ridge=0.22 * 0.88, w_csls=0.25 * 0.12, ridge_lam=10.0, ridge_bg=3.0, eb_prec=p_ind, bg_gram=g_ind),
-                UnifiedViewSpec("mu_s", vug["mu_s"], vug["r_mu_s"], w_ridge=0.14 * 0.88, w_csls=0.12 * 0.12, ridge_lam=10.0, ridge_bg=3.0, eb_prec=p_mu, bg_gram=g_mu),
-                UnifiedViewSpec("mert_s", vug["mert_s"], vug["r_mert_s"], w_ridge=0.08 * 0.88, w_csls=0.08 * 0.12, ridge_lam=10.0, ridge_bg=3.0, eb_prec=p_mert, bg_gram=g_mert),
-                UnifiedViewSpec("clap2_s", vug["clap2_s"], vug["r_clap2_s"], w_ridge=0.08 * 0.88, w_csls=0.08 * 0.12, ridge_lam=10.0, ridge_bg=3.0, eb_prec=p_c2, bg_gram=g_c2),
-            ]
-            sc_ug, _ = EigenRhythmUnifiedV3(specs_ug, cfg_ug).score_components(
-                corpus["c_train_items"], ug_arts, user_recs=corpus["c_train_rec"]
-            )
-            specs_cf_only = [
-                UnifiedViewSpec("cf_s", z_warm, r_w, w_ridge=0.65, w_csls=0.05, ridge_lam=10.0, ridge_bg=3.0, eb_prec=p_cf, bg_gram=g_cf),
-                UnifiedViewSpec("cf_ind", z_ind, r_i, w_ridge=0.30, ridge_lam=10.0, ridge_bg=3.0, eb_prec=p_ind, bg_gram=g_ind),
-            ]
-            sc_ug_cf, _ = EigenRhythmUnifiedV3(specs_cf_only, cfg_ug).score_components(
-                corpus["c_train_items"], ug_arts, user_recs=corpus["c_train_rec"]
-            )
+            # Strictly R6-excluded audio view precision & background Gram (zero R6 leakage!)
+            allow_r6 = np.ones(n_ug, dtype=bool)
+            allow_r6[held_r6_ug_arr] = False
+            p_r6_mu = fit_debiased_taste_precision(vug["mu_s"], peb_npz, exclude_track_ids=held_r6_ug, ips_gamma=0.45, cond_max=10.0, seed=seed + 10)
+            p_r6_mert = fit_debiased_taste_precision(vug["mert_s"], peb_npz, exclude_track_ids=held_r6_ug, ips_gamma=0.45, cond_max=10.0, seed=seed + 10)
+            p_r6_c2 = fit_debiased_taste_precision(vug["clap2_s"], peb_npz, exclude_track_ids=held_r6_ug, ips_gamma=0.45, cond_max=10.0, seed=seed + 10)
+            g_r6_mu = compute_exposure_background_gram(vug["mu_s"], pop_ug, eta=0.45, allow_mask=allow_r6)
+            g_r6_mert = compute_exposure_background_gram(vug["mert_s"], pop_ug, eta=0.45, allow_mask=allow_r6)
+            g_r6_c2 = compute_exposure_background_gram(vug["clap2_s"], pop_ug, eta=0.45, allow_mask=allow_r6)
+            all_idx = np.arange(n_ug, dtype=np.int64)
 
-            p_r6_cf = fit_debiased_taste_precision(z_r6_warm, peb_npz, exclude_track_ids=held_r6_ug, ips_gamma=0.45, cond_max=10.0, seed=seed + 10)
-            p_r6_ind = fit_debiased_taste_precision(z_r6_ind, peb_npz, exclude_track_ids=held_r6_ug, ips_gamma=0.45, cond_max=10.0, seed=seed + 10)
-            g_r6_cf = compute_exposure_background_gram(z_r6_warm, pop_ug, eta=0.45, allow_mask=allow_r6)
-            g_r6_ind = compute_exposure_background_gram(z_r6_ind, pop_ug, eta=0.45, allow_mask=allow_r6)
-            specs_r6 = [
-                UnifiedViewSpec("cf_s", z_r6_warm, compute_csls_hubness(z_r6_warm, 20), w_ridge=0.48 * 0.88, w_csls=0.45 * 0.12, ridge_lam=10.0, ridge_bg=3.0, eb_prec=p_r6_cf, bg_gram=g_r6_cf),
-                UnifiedViewSpec("cf_ind", z_r6_ind, compute_csls_hubness(z_r6_ind, 20), w_ridge=0.22 * 0.88, w_csls=0.25 * 0.12, ridge_lam=10.0, ridge_bg=3.0, eb_prec=p_r6_ind, bg_gram=g_r6_ind),
-                UnifiedViewSpec("mu_s", vug["mu_s"], vug["r_mu_s"], w_ridge=0.14 * 0.88, w_csls=0.12 * 0.12, ridge_lam=10.0, ridge_bg=3.0, eb_prec=p_mu, bg_gram=g_mu),
-                UnifiedViewSpec("mert_s", vug["mert_s"], vug["r_mert_s"], w_ridge=0.08 * 0.88, w_csls=0.08 * 0.12, ridge_lam=10.0, ridge_bg=3.0, eb_prec=p_mert, bg_gram=g_mert),
-                UnifiedViewSpec("clap2_s", vug["clap2_s"], vug["r_clap2_s"], w_ridge=0.08 * 0.88, w_csls=0.08 * 0.12, ridge_lam=10.0, ridge_bg=3.0, eb_prec=p_c2, bg_gram=g_c2),
-            ]
-            sc_ug_r6, _ = EigenRhythmUnifiedV3(specs_r6, cfg_ug_r6).score_components(corpus["r6_train_items"], ug_arts)
+            for vname, npz_p in ug_paths.items():
+                t_v = time.time()
+                z_warm, z_ind, fit_info = _fit_fast_inductive_cf_embedding(
+                    npz_p,
+                    ug_audio_views,
+                    ug_aud_side,
+                    ug_arts,
+                    use_artist_graph=True,
+                    artist_graph_weight=0.35,
+                    ease_l2=25.0,
+                    woodbury_rank=384,
+                    svd_dim=256,
+                    source_balance_ratio=0.15,
+                    seed=seed,
+                )
+                z_r6_warm, z_r6_ind, fit_r6_info = _fit_fast_inductive_cf_embedding(
+                    npz_p,
+                    ug_audio_views,
+                    ug_aud_side,
+                    ug_arts,
+                    exclude_track_ids=held_r6_ug,
+                    use_artist_graph=True,
+                    artist_graph_weight=0.35,
+                    ease_l2=25.0,
+                    woodbury_rank=384,
+                    svd_dim=256,
+                    source_balance_ratio=0.15,
+                    seed=seed + 10,
+                )
 
-            nd_all, nd_cf_all, nd_ips, nd_u540, nd_i41500, nd_r6 = [], [], [], [], [], []
-            for ui in range(corpus["U"]):
-                seen_a = corpus["c_splits"][ui].seen_artists
-                cand = all_idx[~np.isin(ug_arts, list(seen_a))]
-                tgts = corpus["c_splits"][ui].test_tracks
-                top20 = fast_rank_subset(sc_ug[ui], cand, top_k=20)
-                nd_all.append(extended_rank_metrics(top20, tgts)["ndcg@20"])
-                nd_ips.append(ips_debiased_ndcg_at_k(top20, tgts, ug_plays, k=20))
-                top20_cf = fast_rank_subset(sc_ug_cf[ui], cand, top_k=20)
-                nd_cf_all.append(extended_rank_metrics(top20_cf, tgts)["ndcg@20"])
+                p_cf = fit_debiased_taste_precision(z_warm, peb_npz, ips_gamma=0.45, cond_max=10.0, seed=seed)
+                p_ind = fit_debiased_taste_precision(z_ind, peb_npz, ips_gamma=0.45, cond_max=10.0, seed=seed)
+                g_cf = compute_exposure_background_gram(z_warm, pop_ug, eta=0.45)
+                g_ind = compute_exposure_background_gram(z_ind, pop_ug, eta=0.45)
+                r_w = compute_csls_hubness(z_warm, 20)
+                r_i = compute_csls_hubness(z_ind, 20)
 
-                t_ultra = {t for t in tgts if ug_tier_ultra[t]}
-                if t_ultra:
-                    cand_u = cand[ug_tier_ultra[cand]]
-                    nd_u540.append(extended_rank_metrics(fast_rank_subset(sc_ug[ui], cand_u, top_k=20), t_ultra)["ndcg@20"])
-                t_indie = {t for t in tgts if ug_tier_indie[t]}
-                if t_indie:
-                    cand_i = cand[ug_tier_indie[cand]]
-                    nd_i41500.append(extended_rank_metrics(fast_rank_subset(sc_ug[ui], cand_i, top_k=20), t_indie)["ndcg@20"])
+                specs_ug = [
+                    UnifiedViewSpec("cf_s", z_warm, r_w, w_ridge=0.48 * 0.88, w_csls=0.45 * 0.12, ridge_lam=10.0, ridge_bg=3.0, eb_prec=p_cf, bg_gram=g_cf),
+                    UnifiedViewSpec("cf_ind", z_ind, r_i, w_ridge=0.22 * 0.88, w_csls=0.25 * 0.12, ridge_lam=10.0, ridge_bg=3.0, eb_prec=p_ind, bg_gram=g_ind),
+                    UnifiedViewSpec("mu_s", vug["mu_s"], vug["r_mu_s"], w_ridge=0.14 * 0.88, w_csls=0.12 * 0.12, ridge_lam=10.0, ridge_bg=3.0, eb_prec=p_mu, bg_gram=g_mu),
+                    UnifiedViewSpec("mert_s", vug["mert_s"], vug["r_mert_s"], w_ridge=0.08 * 0.88, w_csls=0.08 * 0.12, ridge_lam=10.0, ridge_bg=3.0, eb_prec=p_mert, bg_gram=g_mert),
+                    UnifiedViewSpec("clap2_s", vug["clap2_s"], vug["r_clap2_s"], w_ridge=0.08 * 0.88, w_csls=0.08 * 0.12, ridge_lam=10.0, ridge_bg=3.0, eb_prec=p_c2, bg_gram=g_c2),
+                ]
+                sc_ug, _ = EigenRhythmUnifiedV3(specs_ug, cfg_ug).score_components(
+                    corpus["c_train_items"], ug_arts, user_recs=corpus["c_train_rec"]
+                )
+                specs_cf_only = [
+                    UnifiedViewSpec("cf_s", z_warm, r_w, w_ridge=0.65, w_csls=0.05, ridge_lam=10.0, ridge_bg=3.0, eb_prec=p_cf, bg_gram=g_cf),
+                    UnifiedViewSpec("cf_ind", z_ind, r_i, w_ridge=0.30, ridge_lam=10.0, ridge_bg=3.0, eb_prec=p_ind, bg_gram=g_ind),
+                ]
+                sc_ug_cf, _ = EigenRhythmUnifiedV3(specs_cf_only, cfg_ug).score_components(
+                    corpus["c_train_items"], ug_arts, user_recs=corpus["c_train_rec"]
+                )
 
-                rt = corpus["r6_test_tracks"][ui]
-                if rt:
-                    r6_seen = corpus["r6_seen_artists"][ui]
-                    r6_cand = held_r6_ug_arr[~np.isin(ug_arts[held_r6_ug_arr], list(r6_seen))] if r6_seen else held_r6_ug_arr
-                    nd_r6.append(extended_rank_metrics(fast_rank_subset(sc_ug_r6[ui], r6_cand, top_k=20), rt)["ndcg@20"])
+                p_r6_cf = fit_debiased_taste_precision(z_r6_warm, peb_npz, exclude_track_ids=held_r6_ug, ips_gamma=0.45, cond_max=10.0, seed=seed + 10)
+                p_r6_ind = fit_debiased_taste_precision(z_r6_ind, peb_npz, exclude_track_ids=held_r6_ug, ips_gamma=0.45, cond_max=10.0, seed=seed + 10)
+                g_r6_cf = compute_exposure_background_gram(z_r6_warm, pop_ug, eta=0.45, allow_mask=allow_r6)
+                g_r6_ind = compute_exposure_background_gram(z_r6_ind, pop_ug, eta=0.45, allow_mask=allow_r6)
+                assert_r6_zero_leakage(
+                    allow_r6,
+                    held_r6_ug,
+                    [p_r6_cf, p_r6_ind, p_r6_mu, p_r6_mert, p_r6_c2],
+                    [g_r6_cf, g_r6_ind, g_r6_mu, g_r6_mert, g_r6_c2],
+                    non_r6_prec_objs=[p_cf, p_ind, p_mu, p_mert, p_c2],
+                    non_r6_gram_objs=[g_cf, g_ind, g_mu, g_mert, g_c2],
+                )
+                specs_r6 = [
+                    UnifiedViewSpec("cf_s", z_r6_warm, compute_csls_hubness(z_r6_warm, 20), w_ridge=0.48 * 0.88, w_csls=0.45 * 0.12, ridge_lam=10.0, ridge_bg=3.0, eb_prec=p_r6_cf, bg_gram=g_r6_cf),
+                    UnifiedViewSpec("cf_ind", z_r6_ind, compute_csls_hubness(z_r6_ind, 20), w_ridge=0.22 * 0.88, w_csls=0.25 * 0.12, ridge_lam=10.0, ridge_bg=3.0, eb_prec=p_r6_ind, bg_gram=g_r6_ind),
+                    UnifiedViewSpec("mu_s", vug["mu_s"], vug["r_mu_s"], w_ridge=0.14 * 0.88, w_csls=0.12 * 0.12, ridge_lam=10.0, ridge_bg=3.0, eb_prec=p_r6_mu, bg_gram=g_r6_mu),
+                    UnifiedViewSpec("mert_s", vug["mert_s"], vug["r_mert_s"], w_ridge=0.08 * 0.88, w_csls=0.08 * 0.12, ridge_lam=10.0, ridge_bg=3.0, eb_prec=p_r6_mert, bg_gram=g_r6_mert),
+                    UnifiedViewSpec("clap2_s", vug["clap2_s"], vug["r_clap2_s"], w_ridge=0.08 * 0.88, w_csls=0.08 * 0.12, ridge_lam=10.0, ridge_bg=3.0, eb_prec=p_r6_c2, bg_gram=g_r6_c2),
+                ]
+                sc_ug_r6, _ = EigenRhythmUnifiedV3(specs_r6, cfg_ug_r6).score_components(corpus["r6_train_items"], ug_arts)
 
-            ug_out[vname] = {
-                "cold_ndcg@20": round(float(np.mean(nd_all)), 5),
-                "cf_only_cold_ndcg@20": round(float(np.mean(nd_cf_all)), 5),
-                "ips_cold_ndcg@20": round(float(np.mean(nd_ips)), 5),
-                "ultra_5_40_ndcg@20": round(float(np.mean(nd_u540)), 5),
-                "indie_41_500_ndcg@20": round(float(np.mean(nd_i41500)), 5),
-                "strict_r6_ndcg@20": round(float(np.mean(nd_r6)), 5),
-                "fit_info": fit_info,
-                "fit_r6_info": fit_r6_info,
-                "seconds": round(time.time() - t_v, 1),
+                nd_all, nd_cf_all, nd_ips, nd_u540, nd_i41500, nd_r6 = [], [], [], [], [], []
+                for ui in range(corpus["U"]):
+                    seen_a = corpus["c_splits"][ui].seen_artists
+                    cand = all_idx[~np.isin(ug_arts, list(seen_a))]
+                    tgts = corpus["c_splits"][ui].test_tracks
+                    top20 = fast_rank_subset(sc_ug[ui], cand, top_k=20)
+                    nd_all.append(extended_rank_metrics(top20, tgts)["ndcg@20"])
+                    nd_ips.append(ips_debiased_ndcg_at_k(top20, tgts, ug_plays, k=20))
+                    top20_cf = fast_rank_subset(sc_ug_cf[ui], cand, top_k=20)
+                    nd_cf_all.append(extended_rank_metrics(top20_cf, tgts)["ndcg@20"])
+
+                    t_ultra = {t for t in tgts if ug_tier_ultra[t]}
+                    if t_ultra:
+                        cand_u = cand[ug_tier_ultra[cand]]
+                        nd_u540.append(extended_rank_metrics(fast_rank_subset(sc_ug[ui], cand_u, top_k=20), t_ultra)["ndcg@20"])
+                    t_indie = {t for t in tgts if ug_tier_indie[t]}
+                    if t_indie:
+                        cand_i = cand[ug_tier_indie[cand]]
+                        nd_i41500.append(extended_rank_metrics(fast_rank_subset(sc_ug[ui], cand_i, top_k=20), t_indie)["ndcg@20"])
+
+                    rt = corpus["r6_test_tracks"][ui]
+                    if rt:
+                        r6_seen = corpus["r6_seen_artists"][ui]
+                        r6_cand = held_r6_ug_arr[~np.isin(ug_arts[held_r6_ug_arr], list(r6_seen))] if r6_seen else held_r6_ug_arr
+                        nd_r6.append(extended_rank_metrics(fast_rank_subset(sc_ug_r6[ui], r6_cand, top_k=20), rt)["ndcg@20"])
+
+                ug_per_variant[vname][str(seed)] = {
+                    "cold_ndcg@20": round(float(np.mean(nd_all)), 5),
+                    "cf_only_cold_ndcg@20": round(float(np.mean(nd_cf_all)), 5),
+                    "ips_cold_ndcg@20": round(float(np.mean(nd_ips)), 5),
+                    "ultra_5_40_ndcg@20": round(float(np.mean(nd_u540)), 5),
+                    "indie_41_500_ndcg@20": round(float(np.mean(nd_i41500)), 5),
+                    "strict_r6_ndcg@20": round(float(np.mean(nd_r6)), 5),
+                    "r6_zero_leak_verified": True,
+                    "fit_info": fit_info,
+                    "fit_r6_info": fit_r6_info,
+                    "seconds": round(time.time() - t_v, 1),
+                }
+                log.info(
+                    "  [ug1k seed=%d %s] %s",
+                    seed,
+                    vname,
+                    json.dumps({k: v for k, v in ug_per_variant[vname][str(seed)].items() if not k.startswith("fit_")}),
+                )
+
+        ug_mkeys = [
+            "cold_ndcg@20",
+            "cf_only_cold_ndcg@20",
+            "ips_cold_ndcg@20",
+            "ultra_5_40_ndcg@20",
+            "indie_41_500_ndcg@20",
+            "strict_r6_ndcg@20",
+        ]
+        results["ug1k"] = {
+            vname: {
+                "summary": _aggregate_seed_metrics(per_s, ug_mkeys),
+                "by_seed": per_s,
             }
-            log.info("  [ug1k %s] %s", vname, json.dumps({k: v for k, v in ug_out[vname].items() if not k.startswith("fit_")}))
-        results["ug1k"] = ug_out
+            for vname, per_s in ug_per_variant.items()
+        }
 
-    # Part B: bench_p6 clean strict 5-fold 0-play-artist (including IPS)
+    # Part B: bench_p6 clean strict 5-fold 0-play-artist across seeds (including IPS)
     if run_p6:
-        log.info("[eval-cf] Evaluating bench_p6 clean strict 5-fold before vs after taste hygiene...")
+        log.info("[eval-cf] Evaluating bench_p6 clean strict 5-fold across seeds %s...", seed_list)
         pack = load_fast_pack(p6_dir / "fast_pack_p6f.npz")
         p6_arts = pack.track_artist_id
         p6_plays = np.asarray(pack.global_train_plays, dtype=np.float64)
@@ -1175,92 +1543,104 @@ def eval_taste_hygiene_cf(
         p6_audio_views = [vp6["mu_s"], vp6["mu_m"], vp6["mert_s"], vp6["clap2_s"], vp6["omar_w"]]
         p6_aud_side = np.concatenate([vp6["mu_s"][:, :128], vp6["clap2_s"][:, :128]], axis=1).astype(np.float32)
         p6_aud_side /= np.linalg.norm(p6_aud_side, axis=1, keepdims=True) + 1e-8
-
-        uniq_a = np.unique(p6_arts)
-        perm_a = np.random.default_rng(seed).permutation(uniq_a)
-        fold_artists = [set(int(x) for x in perm_a[fi::5].tolist()) for fi in range(5)]
-
         peb_npz_p6 = p6_dir / "bench_1k_cache" / "ext_lb_train_40k.npz"
         with np.load(peb_npz_p6, allow_pickle=False) as d:
             pop_p6 = np.zeros(n_p6, dtype=np.float64)
             np.add.at(pop_p6, np.asarray(d["t_idx"], dtype=np.int64), 1.0)
         cfg_p6 = make_p6g_v3_config(rec_boost=0.0, artist_coherence_beta=0.0)
+        uniq_a = np.unique(p6_arts)
 
-        p6_out: dict[str, Any] = {}
-        for vname, npz_p in p6_paths.items():
-            t_v = time.time()
-            f5_nd_comb: list[float] = []
-            f5_nd_cf: list[float] = []
-            f5_ips: list[float] = []
-            for fi in range(5):
-                excl_a = fold_artists[fi]
-                allow_fi = ~np.isin(p6_arts, list(excl_a))
-                cand_fi = np.flatnonzero(~allow_fi).astype(np.int64)
+        p6_per_variant: dict[str, dict[str, Any]] = {v: {} for v in p6_paths}
+        for seed in seed_list:
+            perm_a = np.random.default_rng(seed).permutation(uniq_a)
+            fold_artists = [set(int(x) for x in perm_a[fi::5].tolist()) for fi in range(5)]
 
-                _, z_ind_f, _ = _fit_fast_inductive_cf_embedding(
-                    npz_p,
-                    p6_audio_views,
-                    p6_aud_side,
-                    p6_arts,
-                    exclude_artist_ids=excl_a,
-                    use_artist_graph=True,
-                    artist_graph_weight=0.35,
-                    ease_l2=25.0,
-                    woodbury_rank=384,
-                    svd_dim=256,
-                    source_balance_ratio=0.15,
-                    seed=seed + fi,
-                )
-                p_ind = fit_debiased_taste_precision(z_ind_f, peb_npz_p6, exclude_artist_ids=excl_a, ips_gamma=0.45, cond_max=10.0, seed=seed + fi)
-                p_mu = fit_debiased_taste_precision(vp6["mu_s"], peb_npz_p6, exclude_artist_ids=excl_a, ips_gamma=0.45, cond_max=10.0, seed=seed + fi)
-                p_mert = fit_debiased_taste_precision(vp6["mert_s"], peb_npz_p6, exclude_artist_ids=excl_a, ips_gamma=0.45, cond_max=10.0, seed=seed + fi)
-                p_c2 = fit_debiased_taste_precision(vp6["clap2_s"], peb_npz_p6, exclude_artist_ids=excl_a, ips_gamma=0.45, cond_max=10.0, seed=seed + fi)
+            for vname, npz_p in p6_paths.items():
+                t_v = time.time()
+                f5_nd_comb: list[float] = []
+                f5_nd_cf: list[float] = []
+                f5_ips: list[float] = []
+                for fi in range(5):
+                    excl_a = fold_artists[fi]
+                    allow_fi = ~np.isin(p6_arts, list(excl_a))
+                    cand_fi = np.flatnonzero(~allow_fi).astype(np.int64)
 
-                g_ind = compute_exposure_background_gram(z_ind_f, pop_p6, eta=0.50, allow_mask=allow_fi)
-                g_mu = compute_exposure_background_gram(vp6["mu_s"], pop_p6, eta=0.50, allow_mask=allow_fi)
-                g_mert = compute_exposure_background_gram(vp6["mert_s"], pop_p6, eta=0.50, allow_mask=allow_fi)
-                g_c2 = compute_exposure_background_gram(vp6["clap2_s"], pop_p6, eta=0.50, allow_mask=allow_fi)
+                    _, z_ind_f, _ = _fit_fast_inductive_cf_embedding(
+                        npz_p,
+                        p6_audio_views,
+                        p6_aud_side,
+                        p6_arts,
+                        exclude_artist_ids=excl_a,
+                        use_artist_graph=True,
+                        artist_graph_weight=0.35,
+                        ease_l2=25.0,
+                        woodbury_rank=384,
+                        svd_dim=256,
+                        source_balance_ratio=0.15,
+                        seed=seed + fi,
+                    )
+                    p_ind = fit_debiased_taste_precision(z_ind_f, peb_npz_p6, exclude_artist_ids=excl_a, ips_gamma=0.45, cond_max=10.0, seed=seed + fi)
+                    p_mu = fit_debiased_taste_precision(vp6["mu_s"], peb_npz_p6, exclude_artist_ids=excl_a, ips_gamma=0.45, cond_max=10.0, seed=seed + fi)
+                    p_mert = fit_debiased_taste_precision(vp6["mert_s"], peb_npz_p6, exclude_artist_ids=excl_a, ips_gamma=0.45, cond_max=10.0, seed=seed + fi)
+                    p_c2 = fit_debiased_taste_precision(vp6["clap2_s"], peb_npz_p6, exclude_artist_ids=excl_a, ips_gamma=0.45, cond_max=10.0, seed=seed + fi)
 
-                u_items_f: list[tuple[np.ndarray, np.ndarray]] = []
-                u_tgts_f: list[set[int]] = []
-                for u in eval_users:
-                    tr_i, tr_w = u["c_train_items"]
-                    te_tracks = sorted(u["c_test_tracks"])
-                    all_u_i = np.concatenate([tr_i, np.array(te_tracks, dtype=np.int64)])
-                    all_u_w = np.concatenate([tr_w, np.array([np.log1p(u["c_test_plays"][t]) for t in te_tracks], dtype=np.float32)])
-                    in_fold = ~allow_fi[all_u_i]
-                    if int(in_fold.sum()) < 1 or int((~in_fold).sum()) < 5:
-                        continue
-                    u_items_f.append((all_u_i[~in_fold], all_u_w[~in_fold]))
-                    u_tgts_f.append(set(int(x) for x in all_u_i[in_fold].tolist()))
+                    g_ind = compute_exposure_background_gram(z_ind_f, pop_p6, eta=0.50, allow_mask=allow_fi)
+                    g_mu = compute_exposure_background_gram(vp6["mu_s"], pop_p6, eta=0.50, allow_mask=allow_fi)
+                    g_mert = compute_exposure_background_gram(vp6["mert_s"], pop_p6, eta=0.50, allow_mask=allow_fi)
+                    g_c2 = compute_exposure_background_gram(vp6["clap2_s"], pop_p6, eta=0.50, allow_mask=allow_fi)
 
-                r_i = compute_csls_hubness(z_ind_f, 20)
-                sp_comb = [
-                    UnifiedViewSpec("cf_ind", z_ind_f, r_i, w_ridge=0.45, w_csls=0.05, ridge_lam=10.0, ridge_bg=3.0, eb_prec=p_ind, bg_gram=g_ind),
-                    UnifiedViewSpec("mu_s", vp6["mu_s"], vp6["r_mu_s"], w_ridge=0.22, w_csls=0.03, ridge_lam=10.0, ridge_bg=3.0, eb_prec=p_mu, bg_gram=g_mu),
-                    UnifiedViewSpec("mert_s", vp6["mert_s"], vp6["r_mert_s"], w_ridge=0.14, ridge_lam=10.0, ridge_bg=3.0, eb_prec=p_mert, bg_gram=g_mert),
-                    UnifiedViewSpec("clap2_s", vp6["clap2_s"], vp6["r_clap2_s"], w_ridge=0.14, ridge_lam=10.0, ridge_bg=3.0, eb_prec=p_c2, bg_gram=g_c2),
-                ]
-                sp_cf = [
-                    UnifiedViewSpec("cf_ind", z_ind_f, r_i, w_ridge=0.90, w_csls=0.10, ridge_lam=10.0, ridge_bg=3.0, eb_prec=p_ind, bg_gram=g_ind),
-                ]
-                sc_comb, _ = EigenRhythmUnifiedV3(sp_comb, cfg_p6).score_components(u_items_f, p6_arts)
-                sc_cf, _ = EigenRhythmUnifiedV3(sp_cf, cfg_p6).score_components(u_items_f, p6_arts)
-                for ui_f, tgts in enumerate(u_tgts_f):
-                    top20 = fast_rank_subset(sc_comb[ui_f], cand_fi, top_k=20)
-                    f5_nd_comb.append(extended_rank_metrics(top20, tgts)["ndcg@20"])
-                    f5_ips.append(ips_debiased_ndcg_at_k(top20, tgts, p6_plays, k=20))
-                    f5_nd_cf.append(extended_rank_metrics(fast_rank_subset(sc_cf[ui_f], cand_fi, top_k=20), tgts)["ndcg@20"])
+                    u_items_f: list[tuple[np.ndarray, np.ndarray]] = []
+                    u_tgts_f: list[set[int]] = []
+                    for u in eval_users:
+                        tr_i, tr_w = u["c_train_items"]
+                        te_tracks = sorted(u["c_test_tracks"])
+                        all_u_i = np.concatenate([tr_i, np.array(te_tracks, dtype=np.int64)])
+                        all_u_w = np.concatenate([tr_w, np.array([np.log1p(u["c_test_plays"][t]) for t in te_tracks], dtype=np.float32)])
+                        in_fold = ~allow_fi[all_u_i]
+                        if int(in_fold.sum()) < 1 or int((~in_fold).sum()) < 5:
+                            continue
+                        u_items_f.append((all_u_i[~in_fold], all_u_w[~in_fold]))
+                        u_tgts_f.append(set(int(x) for x in all_u_i[in_fold].tolist()))
 
-            p6_out[vname] = {
-                "n_user_fold_evals": len(f5_nd_comb),
-                "clean_5fold_cold_ndcg@20": round(float(np.mean(f5_nd_comb)), 5),
-                "clean_5fold_cf_only_ndcg@20": round(float(np.mean(f5_nd_cf)), 5),
-                "clean_5fold_ips_ndcg@20": round(float(np.mean(f5_ips)), 5),
-                "seconds": round(time.time() - t_v, 1),
+                    r_i = compute_csls_hubness(z_ind_f, 20)
+                    sp_comb = [
+                        UnifiedViewSpec("cf_ind", z_ind_f, r_i, w_ridge=0.45, w_csls=0.05, ridge_lam=10.0, ridge_bg=3.0, eb_prec=p_ind, bg_gram=g_ind),
+                        UnifiedViewSpec("mu_s", vp6["mu_s"], vp6["r_mu_s"], w_ridge=0.22, w_csls=0.03, ridge_lam=10.0, ridge_bg=3.0, eb_prec=p_mu, bg_gram=g_mu),
+                        UnifiedViewSpec("mert_s", vp6["mert_s"], vp6["r_mert_s"], w_ridge=0.14, ridge_lam=10.0, ridge_bg=3.0, eb_prec=p_mert, bg_gram=g_mert),
+                        UnifiedViewSpec("clap2_s", vp6["clap2_s"], vp6["r_clap2_s"], w_ridge=0.14, ridge_lam=10.0, ridge_bg=3.0, eb_prec=p_c2, bg_gram=g_c2),
+                    ]
+                    sp_cf = [
+                        UnifiedViewSpec("cf_ind", z_ind_f, r_i, w_ridge=0.90, w_csls=0.10, ridge_lam=10.0, ridge_bg=3.0, eb_prec=p_ind, bg_gram=g_ind),
+                    ]
+                    sc_comb, _ = EigenRhythmUnifiedV3(sp_comb, cfg_p6).score_components(u_items_f, p6_arts)
+                    sc_cf, _ = EigenRhythmUnifiedV3(sp_cf, cfg_p6).score_components(u_items_f, p6_arts)
+                    for ui_f, tgts in enumerate(u_tgts_f):
+                        top20 = fast_rank_subset(sc_comb[ui_f], cand_fi, top_k=20)
+                        f5_nd_comb.append(extended_rank_metrics(top20, tgts)["ndcg@20"])
+                        f5_ips.append(ips_debiased_ndcg_at_k(top20, tgts, p6_plays, k=20))
+                        f5_nd_cf.append(extended_rank_metrics(fast_rank_subset(sc_cf[ui_f], cand_fi, top_k=20), tgts)["ndcg@20"])
+
+                p6_per_variant[vname][str(seed)] = {
+                    "n_user_fold_evals": len(f5_nd_comb),
+                    "clean_5fold_cold_ndcg@20": round(float(np.mean(f5_nd_comb)), 5),
+                    "clean_5fold_cf_only_ndcg@20": round(float(np.mean(f5_nd_cf)), 5),
+                    "clean_5fold_ips_ndcg@20": round(float(np.mean(f5_ips)), 5),
+                    "seconds": round(time.time() - t_v, 1),
+                }
+                log.info("  [p6 5-fold seed=%d %s] %s", seed, vname, json.dumps(p6_per_variant[vname][str(seed)]))
+
+        p6_mkeys = [
+            "clean_5fold_cold_ndcg@20",
+            "clean_5fold_cf_only_ndcg@20",
+            "clean_5fold_ips_ndcg@20",
+        ]
+        results["bench_p6_clean_5fold"] = {
+            vname: {
+                "summary": _aggregate_seed_metrics(per_s, p6_mkeys),
+                "by_seed": per_s,
             }
-            log.info("  [p6 5-fold %s] %s", vname, json.dumps(p6_out[vname]))
-        results["bench_p6_clean_5fold"] = p6_out
+            for vname, per_s in p6_per_variant.items()
+        }
 
     results["total_seconds"] = round(time.time() - t0, 1)
     _atomic_write_json(out_dir / "wave3_taste_hygiene_cf_report.json", results)
@@ -1297,13 +1677,20 @@ def main(argv: list[str] | None = None) -> int:
     p_tc.add_argument("--out-npz", type=Path, required=True)
     p_tc.add_argument("--preset", choices=sorted(TASTE_PRESETS.keys()), default="surgical")
 
+    p_vs = sub.add_parser("val-select", help="Select taste-hygiene preset strictly on disjoint internal val users")
+    p_vs.add_argument("--data-dir", type=Path, required=True)
+    p_vs.add_argument("--out-dir", type=Path, required=True)
+    p_vs.add_argument("--candidates", type=str, default="conservative,moderate,surgical")
+    p_vs.add_argument("--n-val-users", type=int, default=500)
+    p_vs.add_argument("--seed", type=int, default=7)
+
     p_ev = sub.add_parser("eval-cf", help="Run zero-leakage before-vs-after inductive CF benchmark on CPU")
     p_ev.add_argument("--data-dir", type=Path, required=True)
     p_ev.add_argument("--out-dir", type=Path, required=True)
-    p_ev.add_argument("--presets", type=str, default="conservative,moderate,moderate_min3")
+    p_ev.add_argument("--presets", type=str, default="surgical")
     p_ev.add_argument("--skip-ug1k", action="store_true")
     p_ev.add_argument("--skip-p6", action="store_true")
-    p_ev.add_argument("--seed", type=int, default=7)
+    p_ev.add_argument("--seeds", type=str, default="7,17,27")
 
     args = p.parse_args(argv)
     if args.cmd == "audio-mask":
@@ -1339,15 +1726,28 @@ def main(argv: list[str] | None = None) -> int:
         log.info("taste-clean (%s) done: %s", args.preset, json.dumps(res["track_stats"]["reasons"]))
         return 0
 
+    if args.cmd == "val-select":
+        cands = [s.strip() for s in args.candidates.split(",") if s.strip()]
+        res = select_taste_preset_on_internal_val(
+            args.data_dir,
+            args.out_dir,
+            candidates=cands,
+            n_val_users=args.n_val_users,
+            seed=args.seed,
+        )
+        log.info("val-select winner: %s (%s)", res["selected_preset"], json.dumps(res["scores"]))
+        return 0
+
     if args.cmd == "eval-cf":
         presets = [s.strip() for s in args.presets.split(",") if s.strip()]
+        seed_list = [int(s.strip()) for s in args.seeds.split(",") if s.strip()]
         eval_taste_hygiene_cf(
             args.data_dir,
             args.out_dir,
             presets=presets,
             run_ug1k=not args.skip_ug1k,
             run_p6=not args.skip_p6,
-            seed=args.seed,
+            seeds=seed_list,
         )
         return 0
 

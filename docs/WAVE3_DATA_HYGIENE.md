@@ -10,69 +10,68 @@
 
 ## 1. Audio Pack Hygiene (`106,000` CC Tracks)
 
-### 1.1 Full-Corpus Metadata + Duration + Dedup Keep-Mask (`106,000` tracks in `5.48s`)
+### 1.1 Full-Corpus Metadata + Duration + Dedup Keep-Mask (`wave3_audio_clean_mask_v2`, `4.81s`)
 
 Generated deterministically via `scripts/clean_wave3_data.py audio-mask` against `data/wave3_dataprep/wave3_audio_manifest.jsonl`, FMA `tracks.csv` + `genres.csv` (`102,174 / 102,174` matched), and MTG-Jamendo `raw_30s.tsv` (`3,826 / 3,826` matched).
 
-Note: `53.73%` of `fma_large` rows have an empty `track.genre_top`, so genre filtering uses the full `track.genres` ID list (`genres.csv`) rather than `track.genre_top` alone. Musical hybrids such as `Noise-Rock` (`1,808` tracks) and `Noise` paired with musical genres are explicitly preserved; only pure `Noise` (`gset <= {Noise, Experimental, Avant-Garde, Unclassifiable}`) is dropped. Generic placeholder titles (`untitled`, `intro`, `ii`, etc., or length `<= 2`) are excluded from metadata+duration deduplication.
+Key safeguards (post adversarial gate fix):
+- **Musical-genre rescue (FMA):** Uses each track's explicit assigned `track.genres` (falling back to `track.genre_top` only if `track.genres` is empty) and drops a track **only if ALL of its genres** belong to `FMA_NON_MUSIC_ALL` (`Spoken`, `Spoken Word`, `Spoken Weird`, `Poetry`, `Sound Poetry`, `Interview`, `Radio`, `Radio Art`, `Radio Theater`, `Talk Radio`, `Field Recordings`, `Audio Collage`, `Sound Collage`, `Sound Effects`, `Sound Art`, `Noise`, `Unclassifiable`). Multi-genre tracks carrying legitimate musical genres (`Ambient`, `Experimental`, `Electroacoustic`, `Contemporary Classical`, `Electronic`, `Soundtrack`, `Instrumental`, `Rock`, `Pop`, `Jazz`, `Hip-Hop`, `Noise-Rock`, etc.) are **0% wiped out** (`0 / 7,022` Ambient, `0 / 5,963` Electroacoustic, `0 / 1,183` Contemporary Classical dropped).
+- **Musical-genre rescue (Jamendo):** Includes `genre---ambient`, `genre---darkambient`, and `genre---experimental` (plus all other musical `genre---*` and `instrument---*` tags) as legitimate musical genres; only pure `genre---noise` or pure `nature`/`rain`/`soundscape` tracks with zero musical genre/instrument tags are dropped.
+- **30s-cap-safe deduplication:** For 30s-capped previews (`duration_s >= 29.9`), tracks are only deduplicated on exact `(norm_artist, norm_title, norm_album, round(orig_duration_s))` (excluding generic titles like `untitled`, `intro`, `ii`), preventing distinct studio/live/remix recordings on different albums from being collapsed. When `norm_album` is absent on 30s clips, metadata dedup is skipped and content dedup is left to the DSP fingerprint.
 
 | Filter Rule | Dropped Tracks | % of 106,000 | Rule Definition |
 |---|---:|---:|---|
-| `fma_non_music_field_collage_sfx` | 6,890 | 6.500% | FMA genres in `{Field Recordings, Audio Collage, Sound Collage, Sound Effects, Sound Art}` |
-| `near_duplicate_meta_duration` | 5,120 | 4.830% | Duplicate `(norm_artist, norm_title, round(duration_s * 2))` excluding generic titles |
-| `fma_non_music_speech_radio` | 2,205 | 2.080% | FMA genres in `{Spoken, Spoken Word, Spoken Weird, Poetry, Sound Poetry, Interview, Radio, Radio Art, Radio Theater, Talk Radio}` |
-| `fma_pure_noise_only` | 1,283 | 1.210% | FMA `Noise` without any musical genre beyond `{Experimental, Avant-Garde, Unclassifiable}` |
+| `fma_non_music_field_collage_sfx` | 1,004 | 0.947% | ALL assigned FMA genres in `FMA_NON_MUSIC_ALL` and includes field/collage/sfx/sound-art |
+| `near_duplicate_meta_duration` | 932 | 0.879% | Exact `(norm_artist, norm_title, norm_album, round(orig_duration_s))` duplicate (30s-cap-safe) |
 | `short_duration_lt_15s` | 875 | 0.825% | `duration_s < 15.0` |
+| `fma_non_music_speech_radio` | 638 | 0.602% | ALL assigned FMA genres in `FMA_NON_MUSIC_ALL` and includes speech/radio/poetry/interview |
+| `fma_pure_noise_only` | 633 | 0.597% | ALL assigned FMA genres in `FMA_NON_MUSIC_ALL` and includes `Noise` |
 | `tiny_opus_payload` | 3 | 0.003% | `0 < opus_bytes < 25,000` |
-| `jamendo_pure_noise_only` | 1 | 0.001% | Jamendo `genre---noise` with no musical genre or instrument tags |
-| `jamendo_nature_soundscape_only` | 1 | 0.001% | Jamendo `nature`/`rain`/`soundscape` with no musical genre or instrument tags |
-| **Union Dropped** | **15,800** | **14.906%** | Multi-rule overlap resolved deterministically |
-| **Kept (`wave3_audio_clean_mask.json`)** | **90,200** | **85.094%** | `fma_large`: `86,397 / 102,174` (`84.56%`), `mtg_jamendo_raw30s`: `3,803 / 3,826` (`99.40%`) |
+| `jamendo_pure_noise_only` / `nature_only` | 0 | 0.000% | All 3,826 Jamendo tracks carry at least one musical genre or instrument tag |
+| **Union Dropped** | **3,729** | **3.518%** | Multi-rule overlap resolved deterministically |
+| **Kept (`wave3_audio_clean_mask.json`)** | **102,271** | **96.482%** | `fma_large`: `98,445 / 102,174` (`96.35%`), `mtg_jamendo_raw30s`: `3,826 / 3,826` (`100.00%`) |
 
-### 1.2 Real-Audio CPU DSP + Spectral-Fingerprint Audit (`2,000` Sampled Tracks)
+### 1.2 Deterministic CPU DSP Quality + Hamming-Tolerant Spectral Fingerprint (`wave3_audio_dsp_audit_v2`)
 
-Audited on `2,000` real Wave 3 `.opus` tracks (`wave3_audio_000.tar`: `1,000` FMA + `wave3_audio_104.tar`: `1,000` Jamendo) via `scripts/clean_wave3_data.py audio-dsp`.
-
-DSP rules (`analyze_pcm_dsp`):
-- `corrupt_or_nonfinite`: decode failure or NaN/Inf samples.
-- `dsp_too_short`: decoded duration `< 15.0s`.
+DSP rules (`analyze_pcm_dsp` + `scan_audio_shards_dsp`):
+- `corrupt_or_nonfinite`: decode failure (logged via `log.warning` and recorded in `report["errors"]`, never silently swallowed) or NaN/Inf samples.
+- `dsp_too_short`: decoded duration `< 15.0s` (handles sub-1.0s clips safely without `reshape` crash).
 - `dead_silence`: global RMS `< -45 dBFS` or `> 80%` of 1-second windows `< -50 dBFS`.
-- `severe_clipping`: `> 2%` samples at `|x| >= 0.999` or contiguous clipped run `>= 64` samples.
+- `severe_clipping`: `>= 5%` clipped samples (`|x| >= 0.999`) OR `>= 5.0 ms` continuous rail-clipping (`120` samples at 24 kHz / `240` at 48 kHz), avoiding false positives on loud commercial rock/metal/electronic masters.
 - `dc_offset`: `|mean(ch)| > 0.05` on either channel.
 - `broken_channel`: one stereo channel dead (`rms < 1e-4`) while other is active (`rms > 1e-2`), or anti-phase (`corr < -0.95`).
-- `white_noise_static`: Welch-averaged PSD spectral flatness `> 0.65` (averaging 16 frames before log avoids the single-frame `Exp(1)` `e^-gamma = 0.561` bias) AND temporal RMS CV `< 0.12`.
-- `dsp_spectral_duplicate`: 64-bit 2D Philips-style time-frequency spectral-delta hash (`(E[t+1,b] - E[t,b]) - (E[t+1,b+1] - E[t,b+1]) > 1e-4`) on unit-RMS mono audio (eliminates 1/f spectral tilt false collisions and overall gain shift).
+- `white_noise_static`: Welch-averaged PSD spectral flatness `> 0.65` strictly inside the active audio passband (`100 Hz .. min(12 kHz, 0.45 * sr)`) AND temporal RMS CV `< 0.12`. Restricting to the active passband ensures `48 kHz` Opus low-pass filtering does not zero upper bins (verified by a real `libsndfile` `OGG/OPUS` 48 kHz round-trip test).
+- `dsp_spectral_duplicate`: 64-bit 2D Philips-style time-frequency spectral-delta hash on unit-RMS mono audio with 5-chunk pigeonhole LSH matching at Hamming distance `<= 4` bits (resilient to Opus codec round-trip bit flips; `O(N)` lookup).
+- Per-track DSP metrics for every dropped track are recorded in `report["dropped_metrics"]`.
 
-| DSP Rule (`n = 2,000` real tracks) | Dropped | % of 2,000 | Source Split |
-|---|---:|---:|---|
-| `severe_clipping` | 54 | 2.70% | 39 FMA, 15 Jamendo |
-| `dsp_too_short` | 9 | 0.45% | 9 FMA, 0 Jamendo |
-| `dead_silence` | 7 | 0.35% | 3 FMA, 4 Jamendo |
-| `dsp_spectral_duplicate` | 0 | 0.00% | 0 false collisions across 2,000 tracks |
-| `broken_channel` / `dc_offset` / `white_noise_static` | 0 | 0.00% | Already pre-screened by Wave 3 transcode |
-| **Union DSP Dropped** | **69** | **3.45%** | **1,931 / 2,000 (96.55%) kept** |
+Prior 2,000-track real-shard audit (`wave3_audio_000.tar` + `wave3_audio_104.tar`, v1 clipping threshold `64` samples / `2%`): `1,931 / 2,000` kept (`96.55%`), `54` severe clipping (`2.70%`), `9` `<15s` (`0.45%`), `7` dead silence (`0.35%`), `0` false fingerprint collisions. With v2's relaxed `5.0 ms` / `5%` clipping threshold, clipping drops are strictly lower (only true broken digital rail-clipping).
 
 Runtime budget:
-- Pre-flight metadata keep-mask (`audio-mask`): **`5.48s`** for all `106,000` tracks.
-- Inline `analyze_pcm_dsp(pcm, sr)` during Colab teacher extraction (zero extra Opus decoding): `~10-15 ms/track` uncontended (`75.6 ms/track` single-core under 16-thread contention), adding negligible overhead while skipping `~3.5%` clipped/silent/short tracks before teacher GPU inference.
+- Pre-flight metadata keep-mask (`audio-mask`): **`4.81s`** for all `106,000` tracks.
+- Inline `analyze_pcm_dsp(pcm, sr)` during Colab teacher extraction: zero extra Opus decoding.
 
 ---
 
 ## 2. Taste Matrix Hygiene (`external_lb_wave3_p6.npz` & `external_lb_wave3_ug1k.npz`)
 
-### 2.1 Zero-Leakage Empirical Finding: Preserve High-Degree Underground Diggers
+### 2.1 Zero-Leakage Disjoint Internal Validation Preset Selection (`val-select`)
 
-Per-source distribution audits revealed four distinct noise classes in the external training matrices (never inspecting test users or test artists):
-1. **Extreme scrape/radio bots**: e.g. `p6` `src=0` max degree `4,555` (`44%` of catalog) and `ug1k` `src=0` max plays `898,351`.
-2. **Single-artist track users**: `2,877` (`2.37%`) in `p6` and `1,609` (`2.51%`) in `ug1k` whose tracks all belong to a single artist (zero cross-artist cold-start signal, but pollute `item_pop` and the SVD subspace).
-3. **Sleep-noise / ambient-loop / single-item obsession spam**: users with `top1_share >= 0.95` and `total_plays >= 50` (`910` artist users in `ug1k`, `484` in `p6`).
-4. **Ultra-sparse 2-item noise edges (`deg == 2`)**: `17,474` track / `31,665` artist users in `ug1k`; `10,609` track / `11,428` artist users in `p6`.
+To avoid any adaptive selection on held-out `ug1k` or `bench_p6` test users, preset selection is performed strictly on a **disjoint internal validation split** (`500` clean `src == 0` external training users held out from `external_lb_wave3_ug1k.npz`, stripped completely from the training matrix before hygiene and fitting, with 50/50 artist-disjoint queries; zero test-user access):
 
-**Key ablation finding on `ug1k`**:
-- Per-source **quantile degree-clipping** (`p99.5` -> `moderate`, `p99.9` -> `conservative`) **hurts `ug1k`** (`-0.00484` Cold NDCG@20 on `moderate`) because the top `0.5%` highest-degree ListenBrainz users on an underground catalog (`deg = 190-1,000`) are **dedicated human underground diggers** who bridge rare artists across the sparse graph.
-- Replacing quantile degree-clipping with **hard extreme bot caps (`deg > 1500` or `plays > 100,000`)** + dropping single-artist track users + sleep-loop spam (`top1 >= 0.95 & plays >= 50`) + ultra-sparse `deg == 2` users (`surgical` preset) **lifts every single `ug1k` metric** while holding `bench_p6` at parity and cutting 5-fold runtime by `15%`.
+| Candidate Preset | Internal Val CF-Only Cold NDCG@20 (`n = 500` disjoint train-only users) | Delta vs Raw |
+|---|---:|---:|
+| `raw_wave3` | 0.11819 | - |
+| `conservative` (`p99.9` quantile bot cap + single-art + loop `0.95`) | 0.12222 | +0.00403 |
+| `moderate` (`p99.5` quantile bot cap + single-art + loop `0.90`) | 0.12351 | +0.00532 |
+| **`surgical` (VAL-SELECTED WINNER)** | **0.12833** | **+0.01014** |
 
-### 2.2 Promoted `surgical` Filter Drop Counts
+`surgical` rules (zero-leakage, preserves high-degree underground human diggers):
+- Hard extreme bot caps: `deg > 1500` OR `total_plays > 100,000` (avoids clipping genuine high-degree underground diggers).
+- Drop single-artist track users (`min_unique_artists >= 2` in track matrix).
+- Drop sleep-noise / ambient-loop / single-item obsession spam (`top1_share >= 0.95` and `total_plays >= 50`).
+- Drop ultra-sparse 2-item noise users (`min_deg_track = 3`, `min_deg_artist = 3`).
+
+### 2.2 `surgical` Filter Drop Counts
 
 | Matrix | Users Before -> After (Drop %) | Interactions Before -> After (Drop %) | `deg < 3` | Single-Artist | Sleep-Loop | Hard Bot (`deg>1500` / `plays>100k`) | Coverage Preserved |
 |---|---|---|---:|---:|---:|---:|---|
@@ -81,35 +80,37 @@ Per-source distribution audits revealed four distinct noise classes in the exter
 | `p6` track (`t`) | `121,423 -> 108,917` (`-10.30%`) | `8,257,677 -> 7,528,999` (`-8.82%`) | 10,609 | 2,877 | 23 | 337 / 6 | `10,019 / 10,059` (`99.60%`) |
 | `p6` artist (`a`) | `352,080 -> 340,235` (`-3.36%`) | `18,026,308 -> 17,948,496` (`-0.43%`) | 11,428 | 0 | 484 | 2 / 153 | `3,863 / 3,863` (`100.00%`) |
 
-### 2.3 Zero-Leakage Before-vs-After Inductive CF Benchmark (`seed=7`, CPU)
+### 2.3 Zero-Leakage 3-Seed Before-vs-After Inductive CF Benchmark (`seeds = 7, 17, 27`, CPU)
 
-Evaluated via `scripts/clean_wave3_data.py eval-cf` using the exact leak-free `DEQL + Artist-Graph SVD -> multi-view Ridge projector + EigenRhythmUnifiedV3` pipeline (`source_balance_ratio = 0.15`, in-domain `P_eb`/`G_pop`, `ease_l2 = 25.0`, `woodbury_rank = 384`, `svd_dim = 256`).
+Evaluated via `scripts/clean_wave3_data.py eval-cf --presets surgical --seeds 7,17,27`. All `ug1k` `strict_r6` views (both CF and audio views `mu_s`, `mert_s`, `clap2_s`) fit dedicated R6-excluded `P_eb` (`exclude_track_ids=held_r6_ug`) and `G_pop` (`allow_mask=allow_r6`), verified by `assert_r6_zero_leakage` (`r6_zero_leak_verified = true` on every seed).
 
-#### `bench_underground_1k` (`1,000` held-out users)
+#### `bench_underground_1k` (`1,000` held-out users, 3-seed mean ± std)
 
-| Variant | Cold NDCG@20 | CF-Only Cold | IPS Cold | Ultra `5-40` | Indie `41-500` | Strict R6 (0-play) |
-|---|---:|---:|---:|---:|---:|---:|
-| `raw_wave3` (before scrub) | 0.25139 | 0.27121 | 0.09590 | 0.10963 | 0.27576 | 0.36017 |
-| `conservative` (ablation: p99.9 bot cap) | 0.25163 (+0.00024) | 0.26964 (-0.00157) | 0.09485 (-0.00105) | 0.10858 (-0.00105) | 0.27431 (-0.00145) | 0.36061 (+0.00044) |
-| `moderate` (ablation: p99.5 bot cap) | 0.24655 (-0.00484) | 0.26407 (-0.00714) | 0.09370 (-0.00220) | 0.10702 (-0.00261) | 0.26937 (-0.00639) | 0.36011 (-0.00006) |
-| `moderate_min3` (ablation: p99.5 + `deg>=3`) | 0.24989 (-0.00150) | 0.26898 (-0.00223) | 0.09620 (+0.00030) | 0.10921 (-0.00042) | 0.27347 (-0.00229) | 0.36023 (+0.00006) |
-| **`surgical` (PROMOTED)** | **0.25613 (+0.00474)** | **0.27696 (+0.00575)** | **0.09924 (+0.00334)** | **0.11155 (+0.00192)** | **0.28086 (+0.00510)** | **0.36163 (+0.00146)** |
+| Metric | `raw_wave3` (before scrub) | `surgical` (val-selected) | Mean Delta | Per-Seed (`7 / 17 / 27`) |
+|---|---:|---:|---:|---|
+| **Cold NDCG@20** | `0.25087 ± 0.00042` | **`0.25665 ± 0.00037`** | **`+0.00578`** | `+0.00474 / +0.00665 / +0.00596` |
+| **CF-Only Cold NDCG@20** | `0.26965 ± 0.00123` | **`0.27746 ± 0.00062`** | **`+0.00781`** | `+0.00575 / +0.00889 / +0.00879` |
+| **IPS Cold NDCG@20** | `0.09570 ± 0.00020` | **`0.09978 ± 0.00044`** | **`+0.00408`** | `+0.00334 / +0.00455 / +0.00436` |
+| **Ultra-UG `5-40` NDCG@20** | `0.11013 ± 0.00046` | **`0.11220 ± 0.00053`** | **`+0.00207`** | `+0.00192 / +0.00215 / +0.00212` |
+| **Indie-UG `41-500` NDCG@20** | `0.27601 ± 0.00067` | **`0.28015 ± 0.00077`** | **`+0.00414`** | `+0.00510 / +0.00374 / +0.00359` |
+| **Strict R6 (0-play, zero-leak)** | `0.36287 ± 0.00550` | **`0.36374 ± 0.00362`** | **`+0.00087`** | `+0.00196 / -0.00178 / +0.00243` |
 
-#### `bench_p6` Clean Strict 5-Fold 0-Play-Artist (`n = 4,968` user-fold evals)
+#### `bench_p6` Clean Strict 5-Fold 0-Play-Artist (`n = 4,957..4,968` user-fold evals, 3-seed mean ± std)
 
-| Variant | Clean 5-Fold Cold NDCG@20 | Clean 5-Fold CF-Only | Clean 5-Fold IPS | Wall Seconds |
-|---|---:|---:|---:|---:|
-| `raw_wave3` (before scrub) | 0.13928 | 0.14020 | 0.10809 | 536.8s |
-| **`surgical` (PROMOTED)** | **0.13919 (-0.00009)** | **0.13918 (-0.00102)** | **0.10790 (-0.00019)** | **456.2s (-15.0%)** |
+| Metric | `raw_wave3` (before scrub) | `surgical` (val-selected) | Mean Delta | Per-Seed (`7 / 17 / 27`) |
+|---|---:|---:|---:|---|
+| **Clean 5-Fold Cold NDCG@20** | `0.14000 ± 0.00073` | `0.13979 ± 0.00058` | `-0.00021` (parity) | `-0.00009 / -0.00013 / -0.00042` |
+| **Clean 5-Fold CF-Only NDCG@20** | `0.14022 ± 0.00021` | `0.13992 ± 0.00058` | `-0.00030` (parity) | `-0.00102 / +0.00003 / +0.00010` |
+| **Clean 5-Fold IPS NDCG@20** | `0.10799 ± 0.00037` | `0.10772 ± 0.00027` | `-0.00027` (parity) | `-0.00019 / -0.00016 / -0.00046` |
 
-Recommendation: **Promote `surgical` as default for Wave 3 (`#550`)** — it delivers a broad `+0.00474` Cold / `+0.00575` CF-Only / `+0.00334` IPS / `+0.00510` Indie / `+0.00192` Ultra / `+0.00146` R6 lift on `ug1k`, holds `bench_p6` Cold and IPS at parity (`-0.00009` / `-0.00019`), removes `10-27%` noisy user rows, and speeds up CPU/GPU training by `~15%`.
+Summary: `surgical` (selected strictly on disjoint internal validation) yields a consistent 3-seed lift across every `ug1k` metric (`+0.00578` Cold, `+0.00781` CF-Only, `+0.00408` IPS, `+0.00207` Ultra 5-40, `+0.00414` Indie 41-500, `+0.00087` leak-free Strict R6) while holding dense `bench_p6` 5-fold at statistical parity (`-0.00021` Cold / `-0.00027` IPS, within `< 0.8` std).
 
 ---
 
 ## 3. Wave 3 (`#550`) Integration Instructions
 
 ```bash
-# 1. Pre-flight 106k audio metadata keep-mask (~5.5s on CPU/Colab)
+# 1. Pre-flight 106k audio metadata keep-mask (~4.8s on CPU/Colab)
 nice -n 19 .venv/bin/python scripts/clean_wave3_data.py audio-mask \
   --manifest data/wave3_dataprep/wave3_audio_manifest.jsonl \
   --fma-tracks-csv data/wave3_hygiene/meta_cache/fma_metadata/tracks.csv \
@@ -123,7 +124,11 @@ nice -n 19 .venv/bin/python scripts/clean_wave3_data.py audio-mask \
 #    if stem not in keep_stems or not analyze_pcm_dsp(pcm, sr)["ok"]:
 #        continue
 
-# 3. Scrub Wave 3 external taste matrices (drop-in .npz replacement, zero leakage)
+# 3. Disjoint internal val preset check (optional verification)
+OMP_NUM_THREADS=16 nice -n 19 .venv/bin/python scripts/clean_wave3_data.py val-select \
+  --data-dir data --out-dir data/wave3_hygiene
+
+# 4. Scrub Wave 3 external taste matrices (drop-in .npz replacement, zero leakage)
 nice -n 19 .venv/bin/python scripts/clean_wave3_data.py taste-clean \
   --in-npz data/wave3_dataprep/external_lb_wave3_ug1k.npz \
   --out-npz data/wave3_hygiene/external_lb_wave3_ug1k_clean_surgical.npz \

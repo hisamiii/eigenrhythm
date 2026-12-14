@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import io
 import json
 import sys
 import tarfile
 from pathlib import Path
 
 import numpy as np
+import pytest
 import soundfile as sf
 
 _SCRIPTS_DIR = Path(__file__).resolve().parents[1] / "scripts"
@@ -15,9 +17,12 @@ if str(_SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPTS_DIR))
 
 from clean_wave3_data import (  # noqa: E402
+    TASTE_PRESETS,
     AudioHygieneConfig,
     TasteHygieneConfig,
+    _fp_pigeonhole_keys,
     analyze_pcm_dsp,
+    assert_r6_zero_leakage,
     build_audio_clean_mask,
     clean_taste_matrix,
     compute_compact_fingerprint,
@@ -42,7 +47,6 @@ def test_dsp_clean_music_passes_and_fingerprint_is_gain_invariant() -> None:
     assert res["reasons"] == []
     assert len(res["fingerprint"]) == 16
 
-    # Gain-shifted copy collides on compact spectral fingerprint
     fp1 = compute_compact_fingerprint(pcm.mean(axis=1), sr)
     fp2 = compute_compact_fingerprint((0.5 * pcm).mean(axis=1), sr)
     fp_other = compute_compact_fingerprint(_make_clean_music_pcm(sr=sr, dur_s=18.0, freq=660.0).mean(axis=1), sr)
@@ -59,17 +63,26 @@ def test_dsp_flags_all_corrupt_and_low_snr_failure_modes() -> None:
     bad_nan[100, 0] = np.nan
     assert "corrupt_or_nonfinite" in analyze_pcm_dsp(bad_nan, sr)["reasons"]
 
-    # 2. Too short (< 15s)
+    # 2. Too short (< 15s) AND sub-1-second clip (must not crash reshape!)
     short_pcm = _make_clean_music_pcm(sr=sr, dur_s=8.0)
     assert "dsp_too_short" in analyze_pcm_dsp(short_pcm, sr)["reasons"]
+    sub_1s_pcm = _make_clean_music_pcm(sr=sr, dur_s=0.2)
+    res_sub1 = analyze_pcm_dsp(sub_1s_pcm, sr)
+    assert res_sub1["ok"] is False
+    assert "dsp_too_short" in res_sub1["reasons"]
 
     # 3. Dead silence
     silent = np.full((n, 2), 1e-6, dtype=np.float32)
     assert "dead_silence" in analyze_pcm_dsp(silent, sr)["reasons"]
 
-    # 4. Severe digital clipping
-    clipped = np.clip(_make_clean_music_pcm(sr=sr, dur_s=18.0) * 20.0, -1.0, 1.0)
-    assert "severe_clipping" in analyze_pcm_dsp(clipped, sr)["reasons"]
+    # 4. Severe digital clipping (continuous rail >= 5ms vs short 3ms transient)
+    short_clip = _make_clean_music_pcm(sr=sr, dur_s=18.0)
+    short_clip[1000 : 1000 + int(sr * 0.003), 0] = 1.0  # 3 ms (< 5 ms) -> passes
+    assert "severe_clipping" not in analyze_pcm_dsp(short_clip, sr)["reasons"]
+
+    long_clip = _make_clean_music_pcm(sr=sr, dur_s=18.0)
+    long_clip[1000 : 1000 + int(sr * 0.006), 0] = 1.0  # 6 ms (>= 5 ms) -> flagged
+    assert "severe_clipping" in analyze_pcm_dsp(long_clip, sr)["reasons"]
 
     # 5. DC offset
     dc_bad = _make_clean_music_pcm(sr=sr, dur_s=18.0) + 0.15
@@ -85,13 +98,26 @@ def test_dsp_flags_all_corrupt_and_low_snr_failure_modes() -> None:
     anti[:, 1] = -anti[:, 0]
     assert "broken_channel" in analyze_pcm_dsp(anti, sr)["reasons"]
 
-    # 8. Constant white-noise static
+    # 8. Constant white-noise static (PCM)
     rng = np.random.default_rng(42)
     white = (0.15 * rng.standard_normal((n, 2))).astype(np.float32)
     assert "white_noise_static" in analyze_pcm_dsp(white, sr)["reasons"]
 
 
-def test_scan_audio_shards_dsp_detects_duplicates_and_bad_tracks(tmp_path: Path) -> None:
+def test_dsp_white_noise_detected_after_real_48khz_ogg_opus_roundtrip() -> None:
+    """Real libsndfile OGG/OPUS round-trip at 48 kHz must still flag white-noise static."""
+    sr = 48000
+    rng = np.random.default_rng(123)
+    white = np.clip(0.15 * rng.standard_normal((sr * 18, 2)), -0.95, 0.95).astype(np.float32)
+    buf = io.BytesIO()
+    sf.write(buf, white, sr, format="OGG", subtype="OPUS", compression_level=0.85)
+    buf.seek(0)
+    decoded, dec_sr = sf.read(buf, dtype="float32", always_2d=True)
+    res = analyze_pcm_dsp(decoded, int(dec_sr))
+    assert "white_noise_static" in res["reasons"], f"Opus round-trip missed white noise: {res['metrics']}"
+
+
+def test_scan_audio_shards_dsp_hamming_dedup_and_error_recording(tmp_path: Path) -> None:
     sr = 24000
     clean = _make_clean_music_pcm(sr=sr, dur_s=18.0, freq=261.6)
     silent = np.zeros((sr * 18, 2), dtype=np.float32)
@@ -102,17 +128,29 @@ def test_scan_audio_shards_dsp_detects_duplicates_and_bad_tracks(tmp_path: Path)
             wav_p = tmp_path / f"{stem}.wav"
             sf.write(str(wav_p), arr, sr, subtype="FLOAT")
             tf.add(wav_p, arcname=f"{stem}.wav")
+        # Add corrupt bytes file to verify error is recorded instead of silently swallowed
+        bad_p = tmp_path / "trk_d_corrupt.opus"
+        bad_p.write_bytes(b"not a valid ogg opus stream")
+        tf.add(bad_p, arcname="trk_d_corrupt.opus")
 
     rep = scan_audio_shards_dsp([shard], out_path=tmp_path / "dsp_rep.json", workers=1)
-    assert rep["n_total"] == 3
+    assert rep["n_total"] == 4
     assert rep["n_kept"] == 1
-    assert rep["n_dropped"] == 2
+    assert rep["n_dropped"] == 3
     assert "dsp_spectral_duplicate" in rep["dropped_stems"]["trk_b_dup"]
     assert "dead_silence" in rep["dropped_stems"]["trk_c_silent"]
+    assert "corrupt_or_nonfinite" in rep["dropped_stems"]["trk_d_corrupt"]
+    assert "trk_d_corrupt" in rep["errors"] and rep["errors"]["trk_d_corrupt"]
+    assert "trk_c_silent" in rep["dropped_metrics"]
+
+    # Pigeonhole bucket guarantee for Hamming distance <= 4 bits
+    h1 = 0xA5A5_5A5A_F0F0_0F0F
+    h2 = h1 ^ ((1 << 2) | (1 << 17) | (1 << 35) | (1 << 60))  # exactly 4 flipped bits
+    assert (h1 ^ h2).bit_count() == 4
+    assert set(_fp_pigeonhole_keys(h1)) & set(_fp_pigeonhole_keys(h2))
 
 
-def test_build_audio_clean_mask_filters_non_music_and_dedups_safely(tmp_path: Path) -> None:
-    # Minimal FMA genres.csv
+def test_build_audio_clean_mask_rescues_musical_genres_and_30s_albums(tmp_path: Path) -> None:
     genres_csv = tmp_path / "genres.csv"
     genres_csv.write_text(
         "genre_id,parent,title,top_level\n"
@@ -121,24 +159,35 @@ def test_build_audio_clean_mask_filters_non_music_and_dedups_safely(tmp_path: Pa
         "3,0,Field Recordings,3\n"
         "4,0,Noise,4\n"
         "5,1,Noise-Rock,1\n"
-        "6,0,Experimental,6\n",
+        "6,0,Experimental,6\n"
+        "7,0,Ambient,7\n"
+        "8,0,Electroacoustic,8\n"
+        "9,0,Sound Art,9\n",
         encoding="utf-8",
     )
-    # Minimal FMA 3-header tracks.csv
     tracks_csv = tmp_path / "tracks.csv"
     tracks_csv.write_text(
-        ",track,track\n"
-        ",genre_top,genres\n"
-        "track_id,,\n"
-        "1,Rock,\"[1]\"\n"
-        "2,Spoken,\"[2]\"\n"
-        "3,,\"[3]\"\n"
-        "4,,\"[4, 6]\"\n"
-        "5,Rock,\"[1, 4, 5]\"\n"
-        "6,Rock,\"[1]\"\n"
-        "7,Rock,\"[1]\"\n"
-        "8,Rock,\"[1]\"\n"
-        "9,Rock,\"[1]\"\n",
+        ",album,track,track,track\n"
+        ",title,duration,genre_top,genres\n"
+        "track_id,,,,\n"
+        "1,Album One,180,Rock,\"[1]\"\n"
+        "2,Talk Show,120,Spoken,\"[2]\"\n"
+        "3,Field Tape,200,,\"[3]\"\n"
+        "4,Static Tape,150,,\"[4]\"\n"
+        "5,Ambient Field,240,,\"[7, 3]\"\n"
+        "6,Electroacoustic Art,300,,\"[8, 9]\"\n"
+        "7,Exp Spoken,210,,\"[6, 2]\"\n"
+        "8,Album One,180,Rock,\"[1]\"\n"
+        "9,Live Album,180,Rock,\"[1]\"\n"
+        "10,Short EP,9,Rock,\"[1]\"\n",
+        encoding="utf-8",
+    )
+    jam_tsv = tmp_path / "jamendo.tsv"
+    jam_tsv.write_text(
+        "TRACK_ID\tARTIST_ID\tALBUM_ID\tPATH\tDURATION\tTAGS\n"
+        "track_100\ta1\tal1\t00/100.mp3\t30.0\tgenre---noise\n"
+        "track_101\ta2\tal2\t00/101.mp3\t30.0\tgenre---ambient\tmood/theme---rain\n"
+        "track_102\ta3\tal3\t00/102.mp3\t30.0\tgenre---experimental\tgenre---noise\n",
         encoding="utf-8",
     )
     manifest = tmp_path / "manifest.jsonl"
@@ -147,44 +196,58 @@ def test_build_audio_clean_mask_filters_non_music_and_dedups_safely(tmp_path: Pa
         {"track_id": "fma:000002", "stem": "fma_000002", "source": "fma_large", "norm_artist": "talker", "norm_title": "podcast", "duration_s": 30.0, "opus_bytes": 300000},
         {"track_id": "fma:000003", "stem": "fma_000003", "source": "fma_large", "norm_artist": "field", "norm_title": "street", "duration_s": 30.0, "opus_bytes": 300000},
         {"track_id": "fma:000004", "stem": "fma_000004", "source": "fma_large", "norm_artist": "static", "norm_title": "harsh", "duration_s": 30.0, "opus_bytes": 300000},
-        {"track_id": "fma:000005", "stem": "fma_000005", "source": "fma_large", "norm_artist": "sonic", "norm_title": "noise rock anthem", "duration_s": 30.0, "opus_bytes": 300000},
-        {"track_id": "fma:000006", "stem": "fma_000006", "source": "fma_large", "norm_artist": "band a", "norm_title": "song one", "duration_s": 30.0, "opus_bytes": 295000},  # dup of 000001
-        {"track_id": "fma:000007", "stem": "fma_000007", "source": "fma_large", "norm_artist": "band b", "norm_title": "untitled", "duration_s": 30.0, "opus_bytes": 300000},
-        {"track_id": "fma:000008", "stem": "fma_000008", "source": "fma_large", "norm_artist": "band b", "norm_title": "untitled", "duration_s": 30.0, "opus_bytes": 300000},  # generic untitled kept
-        {"track_id": "fma:000009", "stem": "fma_000009", "source": "fma_large", "norm_artist": "band c", "norm_title": "jingle", "duration_s": 9.5, "opus_bytes": 100000},  # too short
+        {"track_id": "fma:000005", "stem": "fma_000005", "source": "fma_large", "norm_artist": "amb", "norm_title": "drift", "duration_s": 30.0, "opus_bytes": 300000},
+        {"track_id": "fma:000006", "stem": "fma_000006", "source": "fma_large", "norm_artist": "ea", "norm_title": "piece", "duration_s": 30.0, "opus_bytes": 300000},
+        {"track_id": "fma:000007", "stem": "fma_000007", "source": "fma_large", "norm_artist": "exp", "norm_title": "voice piece", "duration_s": 30.0, "opus_bytes": 300000},
+        {"track_id": "fma:000008", "stem": "fma_000008", "source": "fma_large", "norm_artist": "band a", "norm_title": "song one", "duration_s": 30.0, "opus_bytes": 295000},  # exact same album+dur -> dup
+        {"track_id": "fma:000009", "stem": "fma_000009", "source": "fma_large", "norm_artist": "band a", "norm_title": "song one", "duration_s": 30.0, "opus_bytes": 299000},  # different album -> KEPT!
+        {"track_id": "fma:000010", "stem": "fma_000010", "source": "fma_large", "norm_artist": "band c", "norm_title": "jingle", "duration_s": 9.5, "opus_bytes": 100000},
+        {"track_id": "jamendo:track_100", "stem": "jam_00_100", "source": "mtg_jamendo_raw30s", "norm_artist": "", "norm_title": "", "duration_s": 30.0, "opus_bytes": 300000},
+        {"track_id": "jamendo:track_101", "stem": "jam_00_101", "source": "mtg_jamendo_raw30s", "norm_artist": "", "norm_title": "", "duration_s": 30.0, "opus_bytes": 300000},
+        {"track_id": "jamendo:track_102", "stem": "jam_00_102", "source": "mtg_jamendo_raw30s", "norm_artist": "", "norm_title": "", "duration_s": 30.0, "opus_bytes": 300000},
     ]
     manifest.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
 
-    out_mask = tmp_path / "mask.json"
     res = build_audio_clean_mask(
         manifest,
-        out_mask,
+        tmp_path / "mask.json",
         fma_tracks_csv=tracks_csv,
         fma_genres_csv=genres_csv,
+        jamendo_tsv=jam_tsv,
         cfg=AudioHygieneConfig(),
     )
     kept = set(res["keep_stems"])
-    # Kept: 000001 (clean rock), 000005 (Noise-Rock rescued!), 000007 & 000008 (generic 'untitled' not deduped)
-    assert kept == {"fma_000001", "fma_000005", "fma_000007", "fma_000008"}
+    # Rescued: Ambient+Field (000005), Electroacoustic+SoundArt (000006), Experimental+Spoken (000007),
+    # different-album 30s track (000009), Jamendo ambient+rain (jam_00_101), Jamendo experimental+noise (jam_00_102)
+    assert kept == {
+        "fma_000001",
+        "fma_000005",
+        "fma_000006",
+        "fma_000007",
+        "fma_000009",
+        "jam_00_101",
+        "jam_00_102",
+    }
     assert "fma_non_music_speech_radio" in res["drop_reasons_by_stem"]["fma_000002"]
     assert "fma_non_music_field_collage_sfx" in res["drop_reasons_by_stem"]["fma_000003"]
     assert "fma_pure_noise_only" in res["drop_reasons_by_stem"]["fma_000004"]
-    assert "near_duplicate_meta_duration" in res["drop_reasons_by_stem"]["fma_000006"]
-    assert "short_duration_lt_15s" in res["drop_reasons_by_stem"]["fma_000009"]
+    assert "near_duplicate_meta_duration" in res["drop_reasons_by_stem"]["fma_000008"]
+    assert "short_duration_lt_15s" in res["drop_reasons_by_stem"]["fma_000010"]
+    assert "jamendo_pure_noise_only" in res["drop_reasons_by_stem"]["jam_00_100"]
 
 
-def test_clean_taste_matrix_drops_bots_loops_single_artist_and_preserves_zero_leakage(tmp_path: Path) -> None:
-    # 10 tracks across 5 artists (2 tracks per artist)
-    track_artist_id = np.array([0, 0, 1, 1, 2, 2, 3, 3, 4, 4], dtype=np.int32)
+def test_clean_taste_matrix_surgical_hard_caps_min3_and_zero_leakage(tmp_path: Path) -> None:
+    # 1600 tracks across 800 artists so we can test deg > 1500 hard cap directly
+    track_artist_id = np.arange(1600, dtype=np.int32) // 2
 
-    # Build 20 normal src=0 users + 3 pathological src=0 users:
-    #  - u20: single-artist track user (tracks 0, 1 both artist 0)
-    #  - u21: sleep-loop user (track 0 = 500 plays, track 2 = 1 play -> top1_share=0.998)
-    #  - u22: bot high-plays outlier (50,000 plays across 6 tracks)
-    t_rows = [([0, 2, 4], [2, 3, 1]) for _ in range(20)]
-    t_rows.append(([0, 1], [5, 4]))  # u20 single-artist
-    t_rows.append(([0, 2], [500, 1]))  # u21 sleep-loop
-    t_rows.append(([0, 2, 4, 6, 8], [10000, 10000, 10000, 10000, 10000]))  # u22 bot plays
+    # 10 normal src=0 users (deg=3 across 3 artists)
+    t_rows = [([0, 2, 4], [2, 3, 1]) for _ in range(10)]
+    t_rows.append(([0, 2], [2, 3]))  # u10: deg==2 (ultra-sparse -> dropped by min_deg=3)
+    t_rows.append(([0, 1, 0], [5, 4, 1]))  # placeholder replaced below
+    t_rows[-1] = ([0, 1], [5, 4])  # u11: single-artist track user
+    t_rows.append(([0, 2, 4], [500, 1, 1]))  # u12: sleep-loop (top1 >= 0.95 & plays >= 50)
+    t_rows.append(([0, 2, 4], [40000, 40000, 40000]))  # u13: hard plays > 100k bot
+    t_rows.append((list(range(1505)), [1] * 1505))  # u14: hard deg > 1500 bot
 
     t_ptr = np.zeros(len(t_rows) + 1, dtype=np.int64)
     t_idx = np.concatenate([np.array(r[0], dtype=np.int32) for r in t_rows])
@@ -192,9 +255,9 @@ def test_clean_taste_matrix_drops_bots_loops_single_artist_and_preserves_zero_le
     np.cumsum([len(r[0]) for r in t_rows], out=t_ptr[1:])
     t_src = np.zeros(len(t_rows), dtype=np.int8)
 
-    # Artist matrix: 20 normal users + 1 loop user
-    a_rows = [([0, 1, 2], [5, 4, 3]) for _ in range(20)]
-    a_rows.append(([0, 1], [1000, 1]))
+    a_rows = [([0, 1, 2], [5, 4, 3]) for _ in range(10)]
+    a_rows.append(([0, 1], [5, 4]))  # deg==2 -> dropped by min_deg=3
+    a_rows.append(([0, 1, 2], [1000, 1, 1]))  # sleep-loop
     a_ptr = np.zeros(len(a_rows) + 1, dtype=np.int64)
     a_idx = np.concatenate([np.array(r[0], dtype=np.int32) for r in a_rows])
     a_cnt = np.concatenate([np.array(r[1], dtype=np.int32) for r in a_rows])
@@ -221,27 +284,47 @@ def test_clean_taste_matrix_drops_bots_loops_single_artist_and_preserves_zero_le
         meta_json=np.frombuffer(json.dumps({"zero_overlap_verified": True}).encode("utf-8"), dtype=np.uint8),
     )
 
-    cfg = TasteHygieneConfig(
-        drop_single_artist_track_users=True,
-        bot_deg_quantile=0.99,
-        bot_plays_quantile=0.95,
-        bot_deg_min_floor=10,
-        loop_top1_share=0.90,
-        loop_min_plays=50,
-        min_deg_track=2,
-        min_deg_artist=2,
-    )
-    meta = clean_taste_matrix(in_npz, out_npz, cfg=cfg)
-    assert meta["track_stats"]["u_before"] == 23
-    assert meta["track_stats"]["u_after"] == 20
+    meta = clean_taste_matrix(in_npz, out_npz, cfg=TASTE_PRESETS["surgical"])
+    assert meta["track_stats"]["u_before"] == 15
+    assert meta["track_stats"]["u_after"] == 10
+    assert meta["track_stats"]["reasons"]["ultra_sparse_lt_min_deg"] == 2  # u10 + u11
     assert meta["track_stats"]["reasons"]["single_artist_track_user"] == 1
     assert meta["track_stats"]["reasons"]["sleep_loop_single_item_spam"] == 1
-    assert meta["track_stats"]["reasons"]["bot_high_plays"] >= 1
-    assert meta["artist_stats"]["u_after"] == 20
+    assert meta["track_stats"]["reasons"]["bot_high_plays"] == 1
+    assert meta["track_stats"]["reasons"]["bot_high_degree"] == 1
+    assert meta["artist_stats"]["u_after"] == 10
 
     with np.load(out_npz, allow_pickle=False) as d:
-        assert len(d["train_orig_ids"]) == 20
+        assert len(d["train_orig_ids"]) == 10
         assert set(d["train_orig_ids"].tolist()).isdisjoint(set(eval_orig_ids.tolist()))
         assert np.array_equal(d["eval_orig_ids"], eval_orig_ids)
-        assert int(d["train_user_pop"][0]) == 20
+        assert int(d["train_user_pop"][0]) == 10
         assert int(d["t_ptr"][-1]) == len(d["t_idx"])
+
+
+def test_assert_r6_zero_leakage_catches_mask_prec_and_gram_leaks() -> None:
+    allow_ok = np.array([True, False, True, False], dtype=bool)
+    held = {1, 3}
+    p_non = np.eye(4)
+    p_r6 = np.eye(4)
+    g_non = np.eye(4)
+    g_r6 = np.eye(4)
+
+    # Clean case passes
+    assert_r6_zero_leakage(allow_ok, held, [p_r6], [g_r6], [p_non], [g_non])
+
+    # Leaked allow mask fails
+    allow_bad = np.array([True, True, True, False], dtype=bool)
+    with pytest.raises(AssertionError, match="allow_r6"):
+        assert_r6_zero_leakage(allow_bad, held, [p_r6], [g_r6], [p_non], [g_non])
+
+    # Reused non-R6 eb_prec fails
+    with pytest.raises(AssertionError, match="eb_prec"):
+        assert_r6_zero_leakage(allow_ok, held, [p_non], [g_r6], [p_non], [g_non])
+
+    # Reused non-R6 bg_gram fails
+    with pytest.raises(AssertionError, match="bg_gram"):
+        assert_r6_zero_leakage(allow_ok, held, [p_r6], [g_non], [p_non], [g_non])
+
+    # Confirm TasteHygieneConfig default dataclass still constructs cleanly
+    assert TasteHygieneConfig().drop_single_artist_track_users is True
