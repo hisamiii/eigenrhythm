@@ -2,18 +2,22 @@
 """Colab GPU Orchestrator for Wave 3 One-Time Teacher Extraction (`#550`).
 
 HARD SAFETY INVARIANTS (aligned with `scripts/run_wave2b_colab.py` & `AGENTS.md`):
-  1. **Multi-round snipe priority**: `("G4", "A100:HM", "A100", "H100")` ONLY in round 1+.
+  1. **Multi-round snipe priority**: `("G4", "A100:HM", "A100", "H100", "H100:HM")` ONLY in round 1+.
      - `L4` is STRICTLY FORBIDDEN in round 1 (and disabled in all rounds by default unless
        explicitly opted in via `--allow-l4-after-rounds >= 2`).
      - `T4` is ALWAYS FORBIDDEN.
   2. **Shared Colab hygiene**: NEVER calls `colab stop --all`, NEVER touches `[?]` sessions.
-  3. **Warm-VM preservation on exception**: `finally:` NEVER stops the Colab VM on a Python,
+  3. **Foreground BUSY-kernel keepalive**: runs the worker directly in the foreground of
+     `colab exec -s <session> --timeout 0` (NEVER detached `nohup` / `start_new_session=True` on
+     an IDLE Jupyter kernel that Colab reaps after ~25-30m), streaming progress and <=60s
+     flushed heartbeats live.
+  4. **Warm-VM preservation on exception**: `finally:` NEVER stops the Colab VM on a Python,
      worker, or network exception (`stop_on_done=False` default; only stops named `-s <session>`
      when `completed_cleanly and stop_on_done`).
-  4. **Payload & secret hygiene**: packs full `src/eigenrhythm` + `scripts/` tarball, extracts
+  5. **Payload & secret hygiene**: packs full `src/eigenrhythm` + `scripts/` tarball, extracts
      cleanly into `/content`, bootstraps pip deps, and transfers HF token strictly via a `0600`
      file (`export HF_TOKEN="$(cat /content/.hf_token)"`, never printed or passed on CLI args).
-  5. **0-CU pre-flight mode (`--dry-run`)**: validates snipe plan with ZERO Colab CLI calls.
+  6. **0-CU pre-flight mode (`--dry-run`)**: validates snipe plan with ZERO Colab CLI calls.
 """
 
 from __future__ import annotations
@@ -23,6 +27,7 @@ import json
 import logging
 import os
 import shlex
+import subprocess
 import tarfile
 import tempfile
 import time
@@ -31,6 +36,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 
 from eigenrhythm.audio.colab_bulk import (
+    ENV,
     REMOTE,
     _colab,
     _exec_retry,
@@ -42,11 +48,12 @@ from scripts.w3_teacher_worker import resolve_assigned_shards, resolve_manifest_
 
 log = logging.getLogger("extract_w3_teachers_colab")
 
-DEFAULT_SNIPE_GPUS: tuple[str, ...] = ("G4", "A100:HM", "A100", "H100")
+DEFAULT_SNIPE_GPUS: tuple[str, ...] = ("G4", "A100:HM", "A100", "H100", "H100:HM")
 FORBIDDEN_ALWAYS_GPUS: tuple[str, ...] = ("T4",)
 DEFAULT_SNIPE_ROUNDS = 6
 DEFAULT_BACKOFF_SCHEDULE_S: tuple[float, ...] = (15.0, 30.0, 45.0, 60.0, 90.0, 120.0)
-HEARTBEAT_INTERVAL_S = 150.0
+HEARTBEAT_INTERVAL_S = 30.0
+MAX_HEARTBEAT_INTERVAL_S = 60.0
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 
 TEACHER_PIP_DEPS: tuple[str, ...] = (
@@ -99,7 +106,7 @@ class TeacherColabConfig:
     hf_repo: str = "hisamiii/eigenrhythm-cache"
     hf_out_prefix: str = "wave3_v2_teachers"
     shard_size: int = 2000
-    batch_size: int = 16
+    batch_size: int = 0  # 0 = auto VRAM-scaled (48 on 80-96GB G4/A100-80/H100, 32 on 40GB A100)
     clip_seconds: float = 15.0
     max_shards: int | None = None
     shard_start: int | None = None
@@ -107,7 +114,7 @@ class TeacherColabConfig:
     worker_idx: int = 0
     num_workers: int = 1
     skip_bootstrap: bool = False
-    poll_interval_s: float = 30.0
+    heartbeat_interval_s: float = HEARTBEAT_INTERVAL_S
 
 
 def validate_snipe_plan(
@@ -319,6 +326,95 @@ def upload_teacher_payload(
     return tar_local
 
 
+def _build_foreground_exec_code(heartbeat_s: float = HEARTBEAT_INTERVAL_S) -> str:
+    """Build foreground Jupyter-kernel runner code (NEVER detached nohup; streams logs + <=60s heartbeats)."""
+    hb = max(5.0, min(float(heartbeat_s), float(MAX_HEARTBEAT_INTERVAL_S)))
+    return (
+        "import os, pathlib, queue, subprocess, threading, time\n"
+        f"sf = pathlib.Path('{REMOTE}/w3_teachers_status')\n"
+        f"pf = pathlib.Path('{REMOTE}/w3_teachers.pid')\n"
+        f"lf = pathlib.Path('{REMOTE}/w3_teachers.log')\n"
+        "sf.unlink(missing_ok=True)\n"
+        f"proc = subprocess.Popen(['bash', '{REMOTE}/launch_w3_teachers.sh'], "
+        "stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)\n"
+        "pf.write_text(str(proc.pid))\n"
+        "print(f'FG_STARTED pid={proc.pid}', flush=True)\n"
+        "q = queue.Queue()\n"
+        "def _reader():\n"
+        "    with lf.open('w', encoding='utf-8', buffering=1) as logf:\n"
+        "        assert proc.stdout is not None\n"
+        "        for ln in proc.stdout:\n"
+        "            logf.write(ln)\n"
+        "            q.put(ln.rstrip('\\r\\n'))\n"
+        "    q.put(None)\n"
+        "t = threading.Thread(target=_reader, daemon=True)\n"
+        "t.start()\n"
+        "t0 = time.monotonic()\n"
+        "last_emit = t0\n"
+        "eof = False\n"
+        "while not eof:\n"
+        f"    wait_s = max(0.5, {hb:.1f} - (time.monotonic() - last_emit))\n"
+        "    try:\n"
+        "        item = q.get(timeout=wait_s)\n"
+        "        if item is None:\n"
+        "            eof = True\n"
+        "        elif item.strip():\n"
+        "            print('LOG::' + item[:400], flush=True)\n"
+        "            last_emit = time.monotonic()\n"
+        "    except queue.Empty:\n"
+        "        el = int(time.monotonic() - t0)\n"
+        "        print(f'HEARTBEAT::alive pid={proc.pid} elapsed={el}s', flush=True)\n"
+        "        last_emit = time.monotonic()\n"
+        "rc = proc.wait()\n"
+        "t.join(timeout=5.0)\n"
+        "pf.unlink(missing_ok=True)\n"
+        "if sf.exists():\n"
+        "    print('STATUS::' + sf.read_text().strip(), flush=True)\n"
+        "elif rc == 0:\n"
+        "    print('STATUS::OK', flush=True)\n"
+        "else:\n"
+        "    print(f'STATUS::FAILED: rc={rc}', flush=True)\n"
+    )
+
+
+def _colab_exec_foreground_stream(
+    cfg: Config,
+    session: str,
+    code: str,
+    *,
+    log_prefix: str | None = None,
+) -> str:
+    """Run foreground `colab exec -s <session> --timeout 0` and stream output live line-by-line."""
+    cmd = [cfg.get("colab.bin", "colab"), "exec", "-s", session, "--timeout", "0"]
+    log.info("$ %s", " ".join(shlex.quote(a) for a in cmd))
+    proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        bufsize=1,
+        env=ENV,
+    )
+    assert proc.stdin is not None and proc.stdout is not None
+    proc.stdin.write(code)
+    proc.stdin.close()
+    lines: list[str] = []
+    prefix = log_prefix or session
+    for raw_line in proc.stdout:
+        line = raw_line.rstrip("\r\n")
+        lines.append(line)
+        if line.startswith("LOG::"):
+            log.info("[%s] %s", prefix, line[5:])
+        elif line.strip():
+            log.info("[%s] %s", prefix, line)
+    rc = proc.wait()
+    out = "\n".join(lines)
+    if rc != 0:
+        raise RuntimeError(f"colab exec -s {session} --timeout 0 failed ({rc}): {out[-2000:]}")
+    return out
+
+
 def run_extract_colab(
     dcfg: TeacherColabConfig,
     *,
@@ -326,12 +422,17 @@ def run_extract_colab(
     dry_run: bool = False,
     colab_fn: Callable[..., str] = _colab,
     exec_fn: Callable[..., str] = _exec_retry,
+    foreground_exec_fn: Callable[..., str] | None = None,
     balance_fn: Callable[[Config], tuple[float | None, int | None]] = colab_balance,
     stop_fn: Callable[[Config, str], tuple[str, float | None, int | None]] = stop_named_colab_session,
     sleep_fn: Callable[[float], None] = time.sleep,
     repo_root: Path = _REPO_ROOT,
 ) -> dict:
-    """Validate plan (0 CU in dry_run) or dispatch detached teacher extraction to Colab."""
+    """Validate plan (0 CU in dry_run) or run foreground `--timeout 0` teacher extraction on Colab."""
+    if not (0.0 < float(dcfg.heartbeat_interval_s) <= float(MAX_HEARTBEAT_INTERVAL_S)):
+        raise ValueError(
+            f"heartbeat_interval_s must be in (0, {MAX_HEARTBEAT_INTERVAL_S}], got {dcfg.heartbeat_interval_s}"
+        )
     schedule = validate_snipe_plan(
         dcfg.snipe_gpus,
         snipe_rounds=dcfg.snipe_rounds,
@@ -357,6 +458,8 @@ def run_extract_colab(
         "reuse_session": bool(dcfg.reuse_session),
         "snipe_schedule": [[s.raw for s in rnd] for rnd in schedule],
         "round1_has_l4": any(s.gpu == "L4" for s in schedule[0]),
+        "execution_mode": "foreground_timeout_0",
+        "heartbeat_interval_s": float(dcfg.heartbeat_interval_s),
         "stop_on_done": bool(dcfg.stop_on_done),
         "stop_on_exception": False,  # HARD INVARIANT: never kill warm VM on Python exception
         "parallel_partition": {
@@ -399,43 +502,30 @@ def run_extract_colab(
                 repo_root=repo_root,
             )
 
-        launch_code = (
-            "from pathlib import Path; import subprocess\n"
-            f"p = subprocess.Popen(['bash', '{REMOTE}/launch_w3_teachers.sh'], "
-            f"stdout=open('{REMOTE}/w3_teachers.log', 'w'), stderr=subprocess.STDOUT, start_new_session=True)\n"
-            f"Path('{REMOTE}/w3_teachers.pid').write_text(str(p.pid))\n"
-            "print('LAUNCHED_PID', p.pid)\n"
-        )
-        exec_fn(resolved_cfg, dcfg.session, launch_code, timeout=120)
-
-        last_hb = time.monotonic()
+        fg_code = _build_foreground_exec_code(heartbeat_s=dcfg.heartbeat_interval_s)
         while True:
-            sleep_fn(float(dcfg.poll_interval_s))
-            now = time.monotonic()
-            hb_stmt = "print('w3-teachers-heartbeat')" if (now - last_hb) >= HEARTBEAT_INTERVAL_S else ""
-            if hb_stmt:
-                last_hb = now
-            poll_code = (
-                "import os, pathlib\n"
-                f"{hb_stmt}\n"
-                f"sf = pathlib.Path('{REMOTE}/w3_teachers_status')\n"
-                f"pf = pathlib.Path('{REMOTE}/w3_teachers.pid')\n"
-                "if sf.exists():\n"
-                "    print('STATUS::' + sf.read_text().strip())\n"
-                "else:\n"
-                "    pid = int(pf.read_text().strip()) if pf.exists() else -1\n"
-                "    try:\n"
-                "        os.kill(pid, 0)\n"
-                "        print('ALIVE::' + str(pid))\n"
-                "    except OSError:\n"
-                "        print('DEAD_NO_STATUS::' + str(pid))\n"
-            )
-            out = exec_fn(resolved_cfg, dcfg.session, poll_code, timeout=120)
+            if foreground_exec_fn is not None:
+                out = foreground_exec_fn(resolved_cfg, dcfg.session, fg_code)
+            elif exec_fn is not _exec_retry:
+                out = exec_fn(resolved_cfg, dcfg.session, fg_code, timeout=0)
+            else:
+                out = _colab_exec_foreground_stream(
+                    resolved_cfg,
+                    dcfg.session,
+                    fg_code,
+                    log_prefix=dcfg.session,
+                )
             if "STATUS::OK" in out:
                 completed_cleanly = True
                 break
             if "STATUS::FAILED" in out or "DEAD_NO_STATUS::" in out:
-                raise RuntimeError(f"Remote teacher worker failed (VM kept warm for inspection): {out.strip()}")
+                raise RuntimeError(f"Remote teacher worker failed (VM kept warm for inspection): {out.strip()[-800:]}")
+            if "ALIVE::" in out:
+                sleep_fn(1.0)
+                continue
+            raise RuntimeError(
+                f"Foreground colab exec ended without STATUS::OK (VM kept warm for inspection): {out.strip()[-800:]}"
+            )
 
         plan["completed_cleanly"] = True
         return plan
@@ -456,7 +546,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--hf-repo", default="hisamiii/eigenrhythm-cache")
     p.add_argument("--hf-out-prefix", default="wave3_v2_teachers")
     p.add_argument("--shard-size", type=int, default=2000)
-    p.add_argument("--batch-size", type=int, default=16)
+    p.add_argument("--batch-size", type=int, default=0)
     p.add_argument("--clip-seconds", type=float, default=15.0)
     p.add_argument("--max-shards", type=int, default=None)
     p.add_argument("--shard-start", type=int, default=None)
@@ -464,6 +554,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--worker-idx", type=int, default=0)
     p.add_argument("--num-workers", type=int, default=1)
     p.add_argument("--skip-bootstrap", action="store_true")
+    p.add_argument("--heartbeat-s", type=float, default=HEARTBEAT_INTERVAL_S)
     p.add_argument("--dry-run", action="store_true")
     return p.parse_args(argv)
 
@@ -490,6 +581,7 @@ def main(argv: list[str] | None = None) -> int:
         worker_idx=args.worker_idx,
         num_workers=args.num_workers,
         skip_bootstrap=args.skip_bootstrap,
+        heartbeat_interval_s=args.heartbeat_s,
     )
     res = run_extract_colab(dcfg, dry_run=args.dry_run)
     print(json.dumps(res, indent=2))

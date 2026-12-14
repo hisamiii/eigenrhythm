@@ -33,6 +33,7 @@ import hashlib
 import io
 import json
 import logging
+import math
 import os
 import re
 import tarfile
@@ -466,6 +467,69 @@ def apply_ep_alf_frozen_np(hs: np.ndarray, n_segments: int = TEMPORAL_K) -> np.n
     return (pooled / np.maximum(p_norm, 1e-6)).astype(np.float32)
 
 
+def apply_ep_alf_frozen_torch(hs: Any, n_segments: int = TEMPORAL_K) -> Any:
+    """Exact GPU/Torch `#573` Wave 2B A07 deterministic `EP/ALF` pooling (zero huge CPU transfer).
+
+    Accepts either a 4D `(N, L, T, D)` tensor or a sequence of `L` 3D `(N, T, D)` tensors.
+    Computes layer weights in a low-VRAM two-pass loop without allocating a giant `(N, 24, T, D)` fp32 copy.
+    """
+    import torch
+
+    if isinstance(hs, torch.Tensor):
+        if hs.ndim != 4:
+            raise ValueError(f"Expected 4D (N, L, T, D) hidden states, got shape {tuple(hs.shape)}")
+        layers = [hs[:, i] for i in range(hs.shape[1])]
+    else:
+        layers = list(hs)
+        if not layers or layers[0].ndim != 3:
+            raise ValueError("Expected non-empty sequence of 3D (N, T, D) hidden state tensors")
+
+    L = len(layers)
+    N, T, D = layers[0].shape
+    device = layers[0].device
+
+    if L > 1:
+        devs = []
+        for h in layers:
+            xf = h.float()
+            xn = xf / torch.linalg.vector_norm(xf, dim=-1, keepdim=True).clamp_min(1e-6)
+            lm = xn.mean(dim=1, keepdim=True)
+            devs.append(torch.linalg.vector_norm(xn - lm, dim=-1))
+        dev = torch.stack(devs, dim=1)  # (N, L, T)
+        dev_m = dev.mean(dim=1, keepdim=True)
+        dev_s = dev.std(dim=1, correction=0, keepdim=True).clamp_min(1e-6)
+        z_l = ((dev - dev_m) / dev_s).clamp(-4.0, 4.0)
+        w_l = torch.softmax(z_l, dim=1)
+
+        fused = torch.zeros((N, T, D), device=device, dtype=torch.float32)
+        for i, h in enumerate(layers):
+            xf = h.float()
+            xn = xf / torch.linalg.vector_norm(xf, dim=-1, keepdim=True).clamp_min(1e-6)
+            fused.addcmul_(xn, w_l[:, i, :].unsqueeze(-1))
+    else:
+        xf = layers[0].float()
+        fused = xf / torch.linalg.vector_norm(xf, dim=-1, keepdim=True).clamp_min(1e-6)
+
+    k = max(1, min(int(n_segments), T))
+    segs = torch.tensor_split(fused, k, dim=1)
+    seg_vecs = []
+    for seg in segs:
+        ts = seg.shape[1]
+        if ts == 1:
+            seg_vecs.append(seg[:, 0, :])
+            continue
+        sm = seg.mean(dim=1, keepdim=True)
+        sd = torch.linalg.vector_norm(seg - sm, dim=-1)
+        sd_m = sd.mean(dim=1, keepdim=True)
+        sd_s = sd.std(dim=1, correction=0, keepdim=True).clamp_min(1e-6)
+        z_t = ((sd - sd_m) / sd_s).clamp(-4.0, 4.0)
+        w_t = torch.softmax(z_t, dim=1)
+        seg_vecs.append((seg * w_t.unsqueeze(-1)).sum(dim=1))
+
+    pooled = torch.stack(seg_vecs, dim=1).mean(dim=1)
+    return pooled / torch.linalg.vector_norm(pooled, dim=-1, keepdim=True).clamp_min(1e-6)
+
+
 class TeacherWhitener:
     """Zero-leakage training-split-only centering + PC1 drop whitener for `OMAR-RQ` & `MERT` targets.
 
@@ -774,6 +838,58 @@ def _rms_norm_c1_softclip(wav: np.ndarray, target_db: float = -16.0, knee: float
     return y.astype(np.float32)
 
 
+def _rms_norm_c1_softclip_torch(wav: Any, target_db: float = -16.0, knee: float = 0.85) -> Any:
+    """Vectorized GPU/Torch equivalent of `_rms_norm_c1_softclip` along the last axis."""
+    import torch
+
+    x = wav.float()
+    rms = torch.sqrt(x.pow(2).mean(dim=-1, keepdim=True) + 1e-12)
+    target_rms = 10.0 ** (float(target_db) / 20.0)
+    y = torch.where(rms < 1e-4, torch.zeros_like(x), x * (target_rms / rms.clamp_min(1e-12)))
+    abs_y = y.abs()
+    span = max(1.0 - float(knee), 1e-6)
+    soft = torch.sign(y) * (float(knee) + span * torch.tanh((abs_y - float(knee)) / span))
+    return torch.where(abs_y > float(knee), soft, y)
+
+
+def select_teacher_batch_size(device: str = "cuda", requested: int = 0) -> tuple[int, int]:
+    """Select VRAM-saturated `(batch_size, omar_max_chunk)` for the active GPU."""
+    if not device.startswith("cuda"):
+        bsz = max(1, int(requested)) if int(requested) > 0 else 8
+        return bsz, max(16, bsz * 2)
+    try:
+        import torch
+
+        if not torch.cuda.is_available():
+            bsz = max(1, int(requested)) if int(requested) > 0 else 8
+            return bsz, max(16, bsz * 2)
+        vram_gb = float(torch.cuda.get_device_properties(0).total_memory) / 1e9
+        is_hip = getattr(torch.version, "hip", None) is not None
+    except Exception:
+        vram_gb = 40.0
+        is_hip = False
+
+    if int(requested) > 0:
+        bsz = int(requested)
+        if vram_gb >= 70.0 and not is_hip:
+            omar_chunk = 128
+        elif vram_gb >= 36.0 and not is_hip:
+            omar_chunk = 96
+        elif vram_gb >= 20.0:
+            omar_chunk = 48
+        else:
+            omar_chunk = 24
+        return bsz, max(bsz, omar_chunk)
+
+    if vram_gb >= 75.0 and not is_hip:
+        return 48, 128
+    if vram_gb >= 36.0 and not is_hip:
+        return 32, 96
+    if vram_gb >= 20.0:
+        return 16, 48
+    return 8, 24
+
+
 def _decode_opus_bytes(raw: bytes, target_sr: int = 24_000, max_seconds: float = 30.0) -> tuple[np.ndarray, int]:
     """Decode stereo OGG/OPUS bytes via soundfile into `(T, 2)` float32 at `target_sr`."""
     import soundfile as sf
@@ -795,109 +911,295 @@ def _decode_opus_bytes(raw: bytes, target_sr: int = 24_000, max_seconds: float =
 
 
 def extract_dynamics_and_gates(
-    mono24_raw: np.ndarray,
-    stems_24: np.ndarray,
+    mono24_raw: Any,
+    stems_24: Any,
     *,
     temporal_k: int = TEMPORAL_K,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Compute `dynamics_16` (`dynamics[:, 8] == mix_db`), chunk `stem_active`, and `(N, K, 4)` gates.
 
-    Converts numpy arrays to `torch.Tensor` BEFORE calling `compute_chunk_dynamics`
-    (`encoders_v2.py:90-118`) and returns clean float32/bool numpy arrays.
+    Accepts either numpy arrays or on-device `torch.Tensor`s (keeping STFT + RMS gates on GPU when
+    tensors live on CUDA) and returns clean float32/bool numpy arrays.
     """
     import torch
 
     from eigenrhythm.audio.encoders_v2 import compute_chunk_dynamics
 
-    mix_t = torch.from_numpy(np.ascontiguousarray(mono24_raw, dtype=np.float32))
-    stems_t = torch.from_numpy(np.ascontiguousarray(stems_24, dtype=np.float32))
-    dyn_t, stem_active_t = compute_chunk_dynamics(mix_t, stems_t)
-    dyn_16 = dyn_t.detach().cpu().numpy().astype(np.float32)
-    stem_active_chunk = stem_active_t.detach().cpu().numpy().astype(np.bool_)
+    mix_t = (
+        mono24_raw.float()
+        if isinstance(mono24_raw, torch.Tensor)
+        else torch.from_numpy(np.ascontiguousarray(mono24_raw, dtype=np.float32))
+    )
+    stems_t = (
+        stems_24.float()
+        if isinstance(stems_24, torch.Tensor)
+        else torch.from_numpy(np.ascontiguousarray(stems_24, dtype=np.float32))
+    )
+    with torch.no_grad():
+        dyn_t, stem_active_t = compute_chunk_dynamics(mix_t, stems_t)
+        N, n24 = int(mix_t.shape[0]), int(mix_t.shape[1])
+        seg_len = max(1, n24 // int(temporal_k))
+        stem_active_k_t = torch.zeros((N, int(temporal_k), 4), device=mix_t.device, dtype=torch.float32)
+        for k_i in range(int(temporal_k)):
+            s0 = k_i * seg_len
+            s1 = n24 if k_i == int(temporal_k) - 1 else (k_i + 1) * seg_len
+            mix_rms_k = torch.sqrt(mix_t[:, s0:s1].pow(2).mean(dim=-1, keepdim=True) + 1e-12)
+            st_rms_k = torch.sqrt(stems_t[:, :, s0:s1].pow(2).mean(dim=-1) + 1e-12)
+            rel = st_rms_k / mix_rms_k.clamp_min(1e-4)
+            act = ((st_rms_k >= 0.012) & (rel >= 0.055)).float()
+            stem_active_k_t[:, k_i, :] = (0.5 * act + 0.5 * (rel / 0.25).clamp(0.0, 1.0)).clamp(0.0, 1.0)
+        stem_active_k_t = stem_active_k_t * stem_active_t.unsqueeze(1).float()
 
-    N, n24 = mono24_raw.shape
-    seg_len = max(1, n24 // int(temporal_k))
-    stem_active_k = np.zeros((N, int(temporal_k), 4), dtype=np.float32)
-    for k_i in range(int(temporal_k)):
-        s0 = k_i * seg_len
-        s1 = n24 if k_i == int(temporal_k) - 1 else (k_i + 1) * seg_len
-        mix_rms_k = np.sqrt(np.mean(mono24_raw[:, s0:s1] ** 2, axis=-1, keepdims=True) + 1e-12)
-        st_rms_k = np.sqrt(np.mean(stems_24[:, :, s0:s1] ** 2, axis=-1) + 1e-12)
-        rel = st_rms_k / np.maximum(mix_rms_k, 1e-4)
-        act = ((st_rms_k >= 0.012) & (rel >= 0.055)).astype(np.float32)
-        stem_active_k[:, k_i, :] = np.clip(0.5 * act + 0.5 * np.clip(rel / 0.25, 0.0, 1.0), 0.0, 1.0)
-    stem_active_k *= stem_active_chunk[:, None, :].astype(np.float32)
+    dyn_16 = dyn_t.detach().float().cpu().numpy().astype(np.float32)
+    stem_active_chunk = stem_active_t.detach().bool().cpu().numpy().astype(np.bool_)
+    stem_active_k = stem_active_k_t.detach().float().cpu().numpy().astype(np.float32)
     return dyn_16, stem_active_chunk, stem_active_k
 
 
 def extract_omar_mix_and_stems(
     omar_model: Any,
-    mono24_raw: np.ndarray,
-    stems_24: np.ndarray,
+    mono24_raw: Any,
+    stems_24: Any,
     stem_active_chunk: np.ndarray,
     *,
     device: str = "cpu",
     temporal_k: int = TEMPORAL_K,
+    use_bf16: bool | None = None,
+    max_chunk: int = 128,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Extract `omar_mix_k (N, K, 1024)`, `omar_mix_g (N, 3, 1024)`, `omar_stems (N, 4, 1024)`.
 
-    Strictly honors `omar_rq.extract_embeddings(wav, layers=set(range(24)))` output layout:
-    **`(L=24, B, T_25, D=1024)`** (layer axis = 0, batch axis = 1, time axis = 2, dim = 3).
+    Concatenates mix + all active stems into a single batched GPU forward (chunked by `max_chunk`
+    under `bf16` autocast on CUDA) instead of 5 serial FP32 passes, while strictly honoring OMAR-RQ's
+    **`(L=24, B, T_25, D=1024)`** layer-first output layout.
     """
     import torch
     import torch.nn.functional as F
 
-    N = int(mono24_raw.shape[0])
-    mono24_norm = np.stack([_rms_norm_c1_softclip(mono24_raw[i]) for i in range(N)], axis=0)
+    mix_t = (
+        mono24_raw.to(device=device, dtype=torch.float32)
+        if isinstance(mono24_raw, torch.Tensor)
+        else torch.from_numpy(np.ascontiguousarray(mono24_raw, dtype=np.float32)).to(device)
+    )
+    stems_t = (
+        stems_24.to(device=device, dtype=torch.float32)
+        if isinstance(stems_24, torch.Tensor)
+        else torch.from_numpy(np.ascontiguousarray(stems_24, dtype=np.float32)).to(device)
+    )
+    N = int(mix_t.shape[0])
+    amp_enabled = device.startswith("cuda") if use_bf16 is None else (bool(use_bf16) and device.startswith("cuda"))
+    chunk_sz = max(1, int(max_chunk))
+
+    mix_norm = _rms_norm_c1_softclip_torch(mix_t)
+    stem_wavs: list[torch.Tensor] = []
+    stem_coords: list[tuple[int, int]] = []
+    for s in range(4):
+        act_idx = np.flatnonzero(stem_active_chunk[:, s] > 0)
+        if len(act_idx) == 0:
+            continue
+        idx_t = torch.from_numpy(act_idx).to(device=mix_t.device, dtype=torch.long)
+        stem_wavs.append(_rms_norm_c1_softclip_torch(stems_t[idx_t, s]))
+        for ii in act_idx.tolist():
+            stem_coords.append((ii, s))
+
+    all_wavs = torch.cat([mix_norm, *stem_wavs], dim=0) if stem_wavs else mix_norm
+    M_tot = int(all_wavs.shape[0])
+
+    omar_mix_k_t: torch.Tensor | None = None
+    omar_mix_g_t: torch.Tensor | None = None
+    omar_stems_t: torch.Tensor | None = None
+    D: int | None = None
+
+    with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=amp_enabled):
+        for c0 in range(0, M_tot, chunk_sz):
+            c1 = min(c0 + chunk_sz, M_tot)
+            B_c = c1 - c0
+            hs = omar_model.extract_embeddings(all_wavs[c0:c1], layers=set(range(24))).float()
+            if hs.ndim != 4 or hs.shape[0] != 24 or hs.shape[1] != B_c:
+                raise ValueError(
+                    f"Expected OMAR-RQ embeddings shape (24, {B_c}, T, D), got {tuple(hs.shape)}"
+                )
+            if D is None:
+                D = int(hs.shape[-1])
+                omar_mix_k_t = torch.zeros((N, int(temporal_k), D), device=mix_t.device, dtype=torch.float32)
+                omar_mix_g_t = torch.zeros((N, 3, D), device=mix_t.device, dtype=torch.float32)
+                omar_stems_t = torch.zeros((N, 4, D), device=mix_t.device, dtype=torch.float32)
+
+            # Mix slice overlap with [0, N)
+            m_lo = max(c0, 0)
+            m_hi = min(c1, N)
+            if m_hi > m_lo:
+                hm = hs[:, m_lo - c0 : m_hi - c0]  # (24, Bm, T_25, D)
+                g_mix = torch.stack([hm[lo : hi + 1].mean(dim=0) for lo, hi in OMAR_GROUPS], dim=1)
+                omar_mix_g_t[m_lo:m_hi] = F.normalize(g_mix.mean(dim=2), dim=-1)
+                mix_seq = g_mix.mean(dim=1)
+                splits = torch.tensor_split(mix_seq, int(temporal_k), dim=1)
+                omar_mix_k_t[m_lo:m_hi] = F.normalize(
+                    torch.stack([sp.mean(dim=1) for sp in splits], dim=1), dim=-1
+                )
+
+            # Active stems slice overlap with [N, M_tot)
+            s_lo = max(c0, N)
+            s_hi = min(c1, M_tot)
+            if s_hi > s_lo:
+                hst = hs[:, s_lo - c0 : s_hi - c0]  # (24, Bs, T_25, D)
+                st_pool = F.normalize(hst.mean(dim=(0, 2)), dim=-1)
+                coords = stem_coords[s_lo - N : s_hi - N]
+                tr_idx = torch.tensor([c[0] for c in coords], device=mix_t.device, dtype=torch.long)
+                st_idx = torch.tensor([c[1] for c in coords], device=mix_t.device, dtype=torch.long)
+                omar_stems_t[tr_idx, st_idx] = st_pool
+            del hs
+
+    assert omar_mix_k_t is not None and omar_mix_g_t is not None and omar_stems_t is not None
+    return (
+        omar_mix_k_t.cpu().numpy().astype(np.float32),
+        omar_mix_g_t.cpu().numpy().astype(np.float32),
+        omar_stems_t.cpu().numpy().astype(np.float32),
+    )
+
+
+def apply_demucs_fast_batched(
+    demucs_model: Any,
+    st44_t: Any,
+    *,
+    device: str = "cuda",
+    use_bf16: bool = True,
+    min_overlap: float = 0.05,
+    max_chunk: int = 32,
+) -> Any:
+    """Fast minimal-chunk batched `htdemucs_ft` returning mono stems `(N, 4, T)` fp32.
+
+    For 15.0s clips (`661,500` samples) and `HTDemucs` `segment = 7.8s` (`343,980` samples),
+    `demucs.apply.apply_model(..., split=True, overlap=0.25)` runs 3 chunks per sub-model (with a
+    padded short tail). This covers `[0, T)` with exact minimal unpadded chunks (`[0:343980]` and
+    `[317520:661500]`, 0.60s smooth triangular crossfade), batches chunks together up to
+    `max_chunk`, skips zero-weight stems per sub-model in `BagOfModels`, and reduces stereo->mono
+    immediately before overlap-add (mathematically identical by linearity, 2x less buffer VRAM).
+    """
+    import torch
+    import torch.nn.functional as F
+
+    def _center_trim(tensor: torch.Tensor, ref_len: int) -> torch.Tensor:
+        delta = int(tensor.shape[-1]) - int(ref_len)
+        if delta <= 0:
+            return tensor
+        return tensor[..., delta // 2 : tensor.shape[-1] - (delta - delta // 2)]
+
+    N, _C, length = st44_t.shape
+    amp_enabled = bool(use_bf16) and device.startswith("cuda")
+    chunk_cap = max(1, int(max_chunk))
+
+    if hasattr(demucs_model, "models") and hasattr(demucs_model, "weights"):
+        sub_pairs = list(zip(demucs_model.models, demucs_model.weights))
+        n_sources = len(demucs_model.sources)
+    else:
+        n_sources = len(demucs_model.sources)
+        sub_pairs = [(demucs_model, [1.0] * n_sources)]
+
+    estimates = torch.zeros((N, n_sources, length), device=st44_t.device, dtype=torch.float32)
+    totals = [0.0] * n_sources
 
     with torch.no_grad():
-        h_mix = omar_model.extract_embeddings(
-            torch.from_numpy(mono24_norm).to(device), layers=set(range(24))
-        ).float()
-        if h_mix.ndim != 4 or h_mix.shape[0] != 24 or h_mix.shape[1] != N:
-            raise ValueError(
-                f"Expected OMAR-RQ embeddings shape (24, {N}, T, D), got {tuple(h_mix.shape)}"
-            )
-        D = int(h_mix.shape[-1])
-        # Slice along layer axis 0 (NOT batch axis 1!) -> (N, G=3, T_25, D)
-        g_mix = torch.stack(
-            [h_mix[lo : hi + 1].mean(dim=0) for lo, hi in OMAR_GROUPS],
-            dim=1,
-        )
-        omar_mix_g = F.normalize(g_mix.mean(dim=2), dim=-1).cpu().numpy()  # (N, 3, D)
-        mix_seq = g_mix.mean(dim=1)  # (N, T_25, D)
-        splits = torch.tensor_split(mix_seq, int(temporal_k), dim=1)
-        omar_mix_k = F.normalize(
-            torch.stack([sp.mean(dim=1) for sp in splits], dim=1), dim=-1
-        ).cpu().numpy()  # (N, K, D)
-
-        omar_stems = np.zeros((N, 4, D), dtype=np.float32)
-        for s in range(4):
-            act_idx = np.flatnonzero(stem_active_chunk[:, s] > 0)
-            if len(act_idx) == 0:
+        for sub_model, model_weights in sub_pairs:
+            active_k = [k for k, w in enumerate(model_weights) if float(w) != 0.0]
+            if not active_k:
                 continue
-            s_wav = np.stack([_rms_norm_c1_softclip(stems_24[i, s]) for i in act_idx], axis=0)
-            hs_s = omar_model.extract_embeddings(
-                torch.from_numpy(s_wav).to(device), layers=set(range(24))
-            ).float()
-            if hs_s.ndim != 4 or hs_s.shape[0] != 24 or hs_s.shape[1] != len(act_idx):
-                raise ValueError(
-                    f"Expected OMAR-RQ stem embeddings shape (24, {len(act_idx)}, T, {D}), got {tuple(hs_s.shape)}"
-                )
-            # Mean over layers (dim=0) and time (dim=2) -> (B_active, D)
-            st_pool = F.normalize(hs_s.mean(dim=(0, 2)), dim=-1).cpu().numpy()
-            omar_stems[act_idx, s] = st_pool
+            seg_len = int(sub_model.samplerate * sub_model.segment)
+            if length <= seg_len:
+                valid_len = int(sub_model.valid_length(length)) if hasattr(sub_model, "valid_length") else seg_len
+                pad_tot = max(0, valid_len - length)
+                pad_l = pad_tot // 2
+                pad_r = pad_tot - pad_l
+                x_in = F.pad(st44_t, (pad_l, pad_r)) if pad_tot > 0 else st44_t
+                sub_mono = torch.zeros((N, len(active_k), length), device=st44_t.device, dtype=torch.float32)
+                for c0 in range(0, N, chunk_cap):
+                    c1 = min(c0 + chunk_cap, N)
+                    with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=amp_enabled):
+                        y = sub_model(x_in[c0:c1])
+                    y_trim = _center_trim(y, length)
+                    sub_mono[c0:c1] = y_trim[:, active_k].float().mean(dim=2)
+                del x_in
+                for j, k in enumerate(active_k):
+                    w_k = float(model_weights[k])
+                    estimates[:, k].add_(sub_mono[:, j], alpha=w_k)
+                    totals[k] += w_k
+                del sub_mono
+                continue
 
-    return omar_mix_k.astype(np.float32), omar_mix_g.astype(np.float32), omar_stems.astype(np.float32)
+            max_stride = int(round((1.0 - float(min_overlap)) * seg_len))
+            n_chunks = max(2, int(math.ceil((length - seg_len) / max(1, max_stride))) + 1)
+            offsets = [round(i * (length - seg_len) / (n_chunks - 1)) for i in range(n_chunks)]
+
+            half = seg_len // 2
+            weight = torch.cat([
+                torch.arange(1, half + 1, device=st44_t.device, dtype=torch.float32),
+                torch.arange(seg_len - half, 0, -1, device=st44_t.device, dtype=torch.float32),
+            ])
+            weight = weight / weight.max()
+
+            chunk_list = [st44_t[..., off : off + seg_len] for off in offsets]
+            batched_in = torch.cat(chunk_list, dim=0)  # (n_chunks * N, 2, seg_len)
+            del chunk_list
+            M_tot = int(batched_in.shape[0])
+
+            out_chunks_mono = torch.empty((M_tot, len(active_k), seg_len), device=st44_t.device, dtype=torch.float32)
+            for c0 in range(0, M_tot, chunk_cap):
+                c1 = min(c0 + chunk_cap, M_tot)
+                with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=amp_enabled):
+                    y = sub_model(batched_in[c0:c1])
+                out_chunks_mono[c0:c1] = y[:, active_k].float().mean(dim=2)
+            del batched_in
+
+            sub_acc = torch.zeros((N, len(active_k), length), device=st44_t.device, dtype=torch.float32)
+            sum_w = torch.zeros(length, device=st44_t.device, dtype=torch.float32)
+            for ci, off in enumerate(offsets):
+                sl = out_chunks_mono[ci * N : (ci + 1) * N]
+                sub_acc[..., off : off + seg_len].add_(sl * weight)
+                sum_w[off : off + seg_len].add_(weight)
+            del out_chunks_mono
+            sub_acc.div_(sum_w.clamp_min(1e-8))
+            for j, k in enumerate(active_k):
+                w_k = float(model_weights[k])
+                estimates[:, k].add_(sub_acc[:, j], alpha=w_k)
+                totals[k] += w_k
+            del sub_acc, sum_w
+
+    for k in range(n_sources):
+        if totals[k] > 0.0 and totals[k] != 1.0:
+            estimates[:, k].div_(totals[k])
+    return estimates
 
 
 class Wave3TeacherExtractor:
     """One-time GPU extractor for `MERT-v2-30s`, `CLAP2-L [7..10]`, `MuQ-MuLan`, `OMAR-RQ + htdemucs_ft`."""
 
-    def __init__(self, device: str = "cuda", *, batch_size: int = 16, clip_seconds: float = 15.0):
+    def __init__(
+        self,
+        device: str = "cuda",
+        *,
+        batch_size: int = 0,
+        clip_seconds: float = 15.0,
+        demucs_bf16: bool = True,
+        omar_bf16: bool = True,
+        omar_max_chunk: int | None = None,
+        demucs_max_chunk: int | None = None,
+        demucs_min_overlap: float = 0.05,
+        demucs_fast_batched: bool = True,
+    ):
         self.device = device
-        self.batch_size = int(batch_size)
+        sel_bsz, sel_chunk = select_teacher_batch_size(device, requested=batch_size)
+        self.batch_size = int(sel_bsz)
+        self.omar_max_chunk = int(omar_max_chunk) if omar_max_chunk is not None else int(sel_chunk)
+        self.demucs_max_chunk = (
+            int(demucs_max_chunk)
+            if demucs_max_chunk is not None
+            else (64 if sel_chunk >= 128 else (32 if sel_chunk >= 96 else (16 if sel_chunk >= 48 else 8)))
+        )
         self.clip_seconds = float(clip_seconds)
+        self.demucs_bf16 = bool(demucs_bf16)
+        self.omar_bf16 = bool(omar_bf16)
+        self.demucs_min_overlap = float(demucs_min_overlap)
+        self.demucs_fast_batched = bool(demucs_fast_batched)
         self._mert = None
         self._clap = None
         self._clap_preproc = None
@@ -908,6 +1210,7 @@ class Wave3TeacherExtractor:
         self._resamp_24_to_32 = None
         self._resamp_24_to_44 = None
         self._resamp_44_to_24 = None
+        self._clap_pool: ThreadPoolExecutor | None = None
 
     def _ensure_models(self) -> None:
         import torch
@@ -915,11 +1218,13 @@ class Wave3TeacherExtractor:
         os.environ.setdefault("USE_HUB_KERNELS", "0")
         if self.device.startswith("cuda"):
             if getattr(torch.version, "hip", None) is not None:
+                os.environ.setdefault("ROCFFT_RTC_PROCESS", "0")
                 torch.backends.cudnn.enabled = False
             else:
                 torch.set_float32_matmul_precision("high")
                 torch.backends.cuda.matmul.allow_tf32 = True
                 torch.backends.cudnn.allow_tf32 = True
+                torch.backends.cudnn.benchmark = True
             if self._resamp_24_to_32 is None:
                 try:
                     import torchaudio
@@ -930,6 +1235,9 @@ class Wave3TeacherExtractor:
                 except Exception as exc:
                     log.warning("torchaudio GPU resampler unavailable (%s); falling back to scipy resample_poly", exc)
 
+        if self._clap_pool is None:
+            self._clap_pool = ThreadPoolExecutor(max_workers=min(8, max(1, os.cpu_count() or 4)))
+
         import open_clip
         from demucs.pretrained import get_model as get_demucs_model
         from muq import MuQMuLan
@@ -938,7 +1246,12 @@ class Wave3TeacherExtractor:
 
         if self._mert is None:
             log.info("loading %s ...", MERT_V2_MODEL_ID)
-            self._mert = AutoModel.from_pretrained(MERT_V2_MODEL_ID, trust_remote_code=True).to(self.device).eval()
+            self._mert = (
+                AutoModel.from_pretrained(MERT_V2_MODEL_ID, trust_remote_code=True)
+                .to(self.device)
+                .eval()
+                .requires_grad_(False)
+            )
 
         if self._clap is None:
             log.info("loading %s (mid-layers %s) ...", CLAP2_MODEL_ID, CLAP2_MID_LAYERS)
@@ -947,7 +1260,7 @@ class Wave3TeacherExtractor:
                 pre = pre_raw()
             except TypeError:
                 pre = pre_raw
-            self._clap = mdl.to(self.device).eval()
+            self._clap = mdl.to(self.device).eval().requires_grad_(False)
             self._clap_preproc = pre
             for attr_path in (
                 "audio.encoder.vit.blocks",
@@ -971,17 +1284,22 @@ class Wave3TeacherExtractor:
 
         if self._mulan is None:
             log.info("loading %s ...", MULAN_MODEL_ID)
-            self._mulan = MuQMuLan.from_pretrained(MULAN_MODEL_ID).to(self.device).eval()
+            self._mulan = MuQMuLan.from_pretrained(MULAN_MODEL_ID).to(self.device).eval().requires_grad_(False)
 
         if self._omar is None:
             log.info("loading %s ...", OMAR_MODEL_ID)
-            self._omar = get_omar_model(model_id=OMAR_MODEL_ID, device=self.device).eval()
+            self._omar = get_omar_model(model_id=OMAR_MODEL_ID, device=self.device).eval().requires_grad_(False)
 
         if self._demucs is None:
             log.info("loading %s ...", DEMUCS_MODEL_ID)
-            self._demucs = get_demucs_model(DEMUCS_MODEL_ID).to(self.device).eval()
+            self._demucs = get_demucs_model(DEMUCS_MODEL_ID).to(self.device).eval().requires_grad_(False)
 
-    def extract_batch(self, stereo_24k_list: list[np.ndarray]) -> dict[str, np.ndarray]:
+    def extract_batch(
+        self,
+        stereo_24k_list: list[np.ndarray],
+        *,
+        profile_timings: dict[str, float] | None = None,
+    ) -> dict[str, np.ndarray]:
         """Extract all 4 promoted `#573` teachers + `dynamics_16` + `stem_active` for a batch of clips."""
         import torch
         import torch.nn.functional as F
@@ -994,6 +1312,15 @@ class Wave3TeacherExtractor:
         n24 = int(round(self.clip_seconds * 24_000))
         n32 = int(round(self.clip_seconds * 32_000))
         n44 = int(round(self.clip_seconds * 44_100))
+        is_cuda = self.device.startswith("cuda")
+
+        def _sync() -> None:
+            if profile_timings is not None and is_cuda:
+                torch.cuda.synchronize()
+
+        def _rec(stage: str, dt: float) -> None:
+            if profile_timings is not None:
+                profile_timings[stage] = profile_timings.get(stage, 0.0) + dt
 
         st24 = np.zeros((N, 2, n24), dtype=np.float32)
         for i, pcm in enumerate(stereo_24k_list):
@@ -1005,137 +1332,231 @@ class Wave3TeacherExtractor:
                 seg = np.pad(pcm, ((0, n24 - t), (0, 0)))
             st24[i] = seg.T
 
-        mono24_raw = st24.mean(axis=1)
+        st24_t = torch.from_numpy(st24).to(self.device, non_blocking=True)
+        mono24_t = st24_t.mean(dim=1)  # (N, n24) on GPU
 
-        # 1. MERT-v2-30s (raw unstandardized 24 kHz mono float32)
-        with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=self.device.startswith("cuda")):
-            x_mert = torch.from_numpy(mono24_raw).to(self.device)
-            m_out = self._mert(input_values=x_mert, output_hidden_states=True)
-            hs_list = list(m_out.hidden_states[-24:])
-            hs_np = torch.stack([h.float().cpu() for h in hs_list], dim=1).numpy()
-        mert_ep_alf = apply_ep_alf_frozen_np(hs_np, n_segments=TEMPORAL_K)
-        mert_groups = np.stack(
-            [hs_np[:, lo : hi + 1].mean(axis=(1, 2)) for lo, hi in MERT_GROUPS],
-            axis=1,
-        ).astype(np.float32)
-        mert_groups = mert_groups / np.maximum(np.linalg.norm(mert_groups, axis=-1, keepdims=True), 1e-6)
-
-        # 2. CLAP2-L mid-layers [7,8,9,10] + EP/ALF
-        clap_items: list[dict[str, torch.Tensor]] = []
+        # Launch async CPU CLAP2 NaFlex preprocessing immediately so it overlaps behind MERT + MuLan!
+        _sync()
+        t_cprep0 = time.perf_counter()
+        clap_futs = None
         if self._resamp_24_to_32 is not None:
             with torch.no_grad():
-                w32_batch = self._resamp_24_to_32(torch.from_numpy(mono24_raw).to(self.device)).float().cpu().numpy()
+                w32_t = self._resamp_24_to_32(mono24_t).float()
+                if w32_t.shape[-1] > n32:
+                    w32_t = w32_t[..., :n32]
+                elif w32_t.shape[-1] < n32:
+                    w32_t = F.pad(w32_t, (0, n32 - w32_t.shape[-1]))
+                w32_t = _rms_norm_c1_softclip_torch(w32_t, target_db=-16.0, knee=0.85)
+                w32_cpu = w32_t.cpu()
+                del w32_t
+            if self._clap_pool is not None and N > 1:
+                clap_futs = [
+                    self._clap_pool.submit(self._clap_preproc, (w32_cpu[i].unsqueeze(0), 32_000))
+                    for i in range(N)
+                ]
+        _rec("clap_preproc_launch", time.perf_counter() - t_cprep0)
+
+        # 1. MERT-v2-30s (raw unstandardized 24 kHz mono) + GPU EP/ALF (zero huge CPU transfer)
+        _sync()
+        t0 = time.perf_counter()
+        with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=is_cuda):
+            m_out = self._mert(input_values=mono24_t, output_hidden_states=True)
+            hs_list = list(m_out.hidden_states[-24:])
+        _sync()
+        _rec("mert_fwd", time.perf_counter() - t0)
+
+        t0 = time.perf_counter()
+        with torch.no_grad():
+            mert_ep_alf = apply_ep_alf_frozen_torch(hs_list, n_segments=TEMPORAL_K).cpu().numpy()
+            g_list = []
+            for lo, hi in MERT_GROUPS:
+                g_sum = torch.zeros((N, hs_list[0].shape[-1]), device=mono24_t.device, dtype=torch.float32)
+                for li in range(lo, hi + 1):
+                    g_sum.add_(hs_list[li].float().mean(dim=1))
+                g_sum.div_(hi - lo + 1)
+                g_list.append(F.normalize(g_sum, dim=-1, eps=1e-6))
+            mert_groups = torch.stack(g_list, dim=1).cpu().numpy()
+        del m_out, hs_list, g_list
+        _sync()
+        _rec("mert_ep_alf_gpu", time.perf_counter() - t0)
+
+        # 2. MuQ-MuLan (2x 10s overlapping windows batched into 1 GPU forward -> 512-d)
+        #    Runs before CLAP2 so CPU clap_preproc has full MERT + MuLan window to finish!
+        t0 = time.perf_counter()
+        n10 = min(n24, 240_000)
+        with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=is_cuda):
+            xm_2 = torch.cat([mono24_t[:, :n10], mono24_t[:, -n10:]], dim=0)
+            lats = self._mulan.mulan_module.get_audio_latents(xm_2).float()
+            mulan = F.normalize(lats[:N] + lats[N:], dim=-1, eps=1e-8).cpu().numpy()
+        del xm_2, lats
+        _sync()
+        _rec("mulan_fwd", time.perf_counter() - t0)
+
+        # 3. CLAP2-L mid-layers [7,8,9,10] + GPU EP/ALF (collect overlapped CPU preproc)
+        t0 = time.perf_counter()
+        if clap_futs is not None:
+            clap_items = [fut.result() for fut in clap_futs]
+            del clap_futs, w32_cpu
+        elif self._resamp_24_to_32 is not None:
+            clap_items = [self._clap_preproc((w32_cpu[i].unsqueeze(0), 32_000)) for i in range(N)]
+            del w32_cpu
         else:
-            w32_batch = None
-        for i in range(N):
-            if w32_batch is not None:
-                w32 = w32_batch[i]
-            else:
+            mono24_raw = st24.mean(axis=1)
+            clap_items = []
+            for i in range(N):
                 w32 = resample_poly(mono24_raw[i], 4, 3).astype(np.float32)
-            if len(w32) > n32:
-                w32 = w32[:n32]
-            elif len(w32) < n32:
-                w32 = np.pad(w32, (0, n32 - len(w32)))
-            w32 = _rms_norm_c1_softclip(w32, target_db=-16.0, knee=0.85)
-            clap_items.append(self._clap_preproc((torch.from_numpy(w32).unsqueeze(0), 32_000)))
+                if len(w32) > n32:
+                    w32 = w32[:n32]
+                elif len(w32) < n32:
+                    w32 = np.pad(w32, (0, n32 - len(w32)))
+                w32 = _rms_norm_c1_softclip(w32, target_db=-16.0, knee=0.85)
+                clap_items.append(self._clap_preproc((torch.from_numpy(w32).unsqueeze(0), 32_000)))
 
         clap_batch: dict[str, torch.Tensor] = {}
         for k in clap_items[0]:
             vals = [it[k].squeeze(0) if it[k].ndim >= 2 and it[k].shape[0] == 1 else it[k] for it in clap_items]
-            clap_batch[k] = pad_sequence(vals, batch_first=True).to(self.device)
+            clap_batch[k] = pad_sequence(vals, batch_first=True).to(self.device, non_blocking=True)
+        del clap_items
+        _sync()
+        _rec("clap_preproc_wait", time.perf_counter() - t0)
 
+        t0 = time.perf_counter()
         captured: dict[int, torch.Tensor] = {}
         hooks = []
         n_blk = len(self._clap_blocks)
         layer_ids = CLAP2_MID_LAYERS if n_blk <= 16 else (16, 18, 20, 22)
+
+        class _CLAPEarlyStop(Exception):
+            pass
+
         for li in layer_ids:
             def _make_hook(idx: int):
                 def _fn(_mod, _inp, out):
                     t_out = out[0] if isinstance(out, tuple) else out
-                    captured[idx] = t_out.detach().float().cpu()
+                    captured[idx] = t_out.detach()
+                    if len(captured) == len(layer_ids):
+                        raise _CLAPEarlyStop()
                 return _fn
             hooks.append(self._clap_blocks[li].register_forward_hook(_make_hook(li)))
         try:
-            with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=self.device.startswith("cuda")):
+            with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=is_cuda):
                 _ = self._clap.encode_audio(clap_batch, normalize=True)
+        except _CLAPEarlyStop:
+            pass
         finally:
             for hk in hooks:
                 hk.remove()
-        c_states = []
-        for li in layer_ids:
-            t = captured[li]
-            if t.ndim == 3 and t.shape[0] != N and t.shape[1] == N:
-                t = t.transpose(0, 1)
-            c_states.append(t)
-        clap_hs = torch.stack(c_states, dim=1).numpy()
-        clap2_mid = apply_ep_alf_frozen_np(clap_hs, n_segments=TEMPORAL_K)
+        with torch.no_grad():
+            c_states = []
+            for li in layer_ids:
+                t = captured[li]
+                if t.ndim == 3 and t.shape[0] != N and t.shape[1] == N:
+                    t = t.transpose(0, 1)
+                c_states.append(t)
+            clap2_mid = apply_ep_alf_frozen_torch(c_states, n_segments=TEMPORAL_K).cpu().numpy()
+        captured.clear()
+        del clap_batch, c_states
+        _sync()
+        _rec("clap_fwd", time.perf_counter() - t0)
 
-        # 3. MuQ-MuLan (2x 10s overlapping windows -> 512-d)
-        n10 = min(n24, 240_000)
-        with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=self.device.startswith("cuda")):
-            xm = torch.from_numpy(mono24_raw).to(self.device)
-            lat1 = self._mulan.mulan_module.get_audio_latents(xm[:, :n10]).float()
-            lat2 = self._mulan.mulan_module.get_audio_latents(xm[:, -n10:]).float()
-            mulan = F.normalize(lat1 + lat2, dim=-1, eps=1e-8).cpu().numpy()
-
-        # 4. htdemucs_ft stems + compute_chunk_dynamics BEFORE RMS-norm!
+        # 4. htdemucs_ft stems (fast 2-chunk batched bf16; STFT stays fp32) + on-GPU dynamics BEFORE RMS-norm!
+        t0 = time.perf_counter()
         if self._resamp_24_to_44 is not None and self._resamp_44_to_24 is not None:
             with torch.no_grad():
-                st44_t = self._resamp_24_to_44(torch.from_numpy(st24).to(self.device)).float()
+                st44_t = self._resamp_24_to_44(st24_t).float()
+                del st24_t
                 if st44_t.shape[-1] > n44:
                     st44_t = st44_t[..., :n44]
                 elif st44_t.shape[-1] < n44:
                     st44_t = F.pad(st44_t, (0, n44 - st44_t.shape[-1]))
-                sep = apply_model(
-                    self._demucs,
-                    st44_t,
-                    shifts=0,
-                    split=True,
-                    overlap=0.25,
-                    progress=False,
-                    device=self.device,
-                )
-                stems_mono44_t = sep.mean(dim=2).float()
+                if self.demucs_fast_batched:
+                    stems_mono44_t = apply_demucs_fast_batched(
+                        self._demucs,
+                        st44_t,
+                        device=self.device,
+                        use_bf16=self.demucs_bf16,
+                        min_overlap=self.demucs_min_overlap,
+                        max_chunk=self.demucs_max_chunk,
+                    )
+                else:
+                    with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=(is_cuda and self.demucs_bf16)):
+                        sep = apply_model(
+                            self._demucs,
+                            st44_t,
+                            shifts=0,
+                            split=True,
+                            overlap=0.25,
+                            progress=False,
+                            device=self.device,
+                        )
+                    stems_mono44_t = sep.mean(dim=2).float()
+                    del sep
+                del st44_t
                 stems_24_t = self._resamp_44_to_24(stems_mono44_t).float()
+                del stems_mono44_t
                 if stems_24_t.shape[-1] > n24:
                     stems_24_t = stems_24_t[..., :n24]
                 elif stems_24_t.shape[-1] < n24:
                     stems_24_t = F.pad(stems_24_t, (0, n24 - stems_24_t.shape[-1]))
-                stems_24 = stems_24_t.cpu().numpy().astype(np.float32)
         else:
+            del st24_t
             st44 = np.zeros((N, 2, n44), dtype=np.float32)
             for i in range(N):
                 for ch in range(2):
                     r44 = resample_poly(st24[i, ch], 147, 80).astype(np.float32)
                     st44[i, ch, : min(n44, len(r44))] = r44[:n44]
-            with torch.no_grad():
-                sep = apply_model(
+            st44_t = torch.from_numpy(st44).to(self.device)
+            if self.demucs_fast_batched:
+                stems_mono44 = apply_demucs_fast_batched(
                     self._demucs,
-                    torch.from_numpy(st44).to(self.device),
-                    shifts=0,
-                    split=True,
-                    overlap=0.25,
-                    progress=False,
+                    st44_t,
                     device=self.device,
-                )
-            stems_mono44 = sep.mean(dim=2).float().cpu().numpy()
-            stems_24 = np.zeros((N, 4, n24), dtype=np.float32)
+                    use_bf16=self.demucs_bf16,
+                    min_overlap=self.demucs_min_overlap,
+                    max_chunk=self.demucs_max_chunk,
+                ).cpu().numpy()
+            else:
+                with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=(is_cuda and self.demucs_bf16)):
+                    sep = apply_model(
+                        self._demucs,
+                        st44_t,
+                        shifts=0,
+                        split=True,
+                        overlap=0.25,
+                        progress=False,
+                        device=self.device,
+                    )
+                stems_mono44 = sep.mean(dim=2).float().cpu().numpy()
+                del sep
+            del st44_t
+            stems_24_np = np.zeros((N, 4, n24), dtype=np.float32)
             for i in range(N):
                 for s in range(4):
                     r24 = resample_poly(stems_mono44[i, s], 80, 147).astype(np.float32)
-                    stems_24[i, s, : min(n24, len(r24))] = r24[:n24]
+                    stems_24_np[i, s, : min(n24, len(r24))] = r24[:n24]
+            stems_24_t = torch.from_numpy(stems_24_np).to(self.device)
+        _sync()
+        _rec("demucs_fwd", time.perf_counter() - t0)
 
-        dyn_16, stem_active_chunk, stem_active_k = extract_dynamics_and_gates(mono24_raw, stems_24)
+        t0 = time.perf_counter()
+        dyn_16, stem_active_chunk, stem_active_k = extract_dynamics_and_gates(mono24_t, stems_24_t)
+        _sync()
+        _rec("dynamics_gpu", time.perf_counter() - t0)
 
-        # 5. OMAR-RQ mix + 4 stems with exact (24, B, T, 1024) layout
+        # 5. OMAR-RQ mix + active stems batched into 1 bf16 GPU pass with exact (24, B, T, 1024) layout
+        t0 = time.perf_counter()
         omar_mix_k, omar_mix_g, omar_stems = extract_omar_mix_and_stems(
             self._omar,
-            mono24_raw,
-            stems_24,
+            mono24_t,
+            stems_24_t,
             stem_active_chunk,
             device=self.device,
             temporal_k=TEMPORAL_K,
+            use_bf16=self.omar_bf16,
+            max_chunk=self.omar_max_chunk,
         )
+        _sync()
+        _rec("omar_batched", time.perf_counter() - t0)
 
         return {
             "mulan": mulan.astype(np.float32),
@@ -1168,7 +1589,7 @@ class ExtractionConfig:
     hf_out_prefix: str = HF_TEACHER_PREFIX_DEFAULT
     work_dir: str = "/content/w3_teachers_work"
     shard_size: int = 2000
-    batch_size: int = 16
+    batch_size: int = 0
     clip_seconds: float = 15.0
     device: str = "cuda"
     strict_collapsed: bool = True
@@ -1259,13 +1680,18 @@ def _list_remote_completed_shards(hf_repo: str, hf_prefix: str) -> set[int]:
 
         api = HfApi()
         files = api.list_repo_files(repo_id=hf_repo, repo_type="dataset")
-        done: set[int] = set()
-        pat = re.compile(rf"^{re.escape(hf_prefix)}/teacher_shard_(\d+)\.json$")
+        json_done: set[int] = set()
+        npz_done: set[int] = set()
+        pat = re.compile(rf"^{re.escape(hf_prefix)}/teacher_shard_(\d+)\.(json|npz)$")
         for fn in files:
             m = pat.match(fn)
             if m:
-                done.add(int(m.group(1)))
-        return done
+                idx = int(m.group(1))
+                if m.group(2) == "json":
+                    json_done.add(idx)
+                else:
+                    npz_done.add(idx)
+        return json_done & npz_done
     except Exception as exc:
         log.warning("Could not list remote HF shards (%s); resuming from local state only.", exc)
         return set()
@@ -1510,98 +1936,150 @@ def run_teacher_extraction(
     ext = extractor or Wave3TeacherExtractor(
         device=cfg.device, batch_size=cfg.batch_size, clip_seconds=cfg.clip_seconds
     )
+    bsz = max(1, int(getattr(ext, "batch_size", cfg.batch_size) or cfg.batch_size or 16))
+    log.info("Using batch_size=%d (requested=%d, device=%s)", bsz, int(cfg.batch_size), cfg.device)
+
+    todo_shards: list[int] = []
+    skipped_ids: list[int] = []
+    for s_idx in assigned_shards:
+        if s_idx in done_shards:
+            skipped_ids.append(s_idx)
+            continue
+        if cfg.max_shards is not None and len(todo_shards) >= int(cfg.max_shards):
+            break
+        todo_shards.append(s_idx)
+    skipped_resume = len(skipped_ids)
+    log.info(
+        "Shard plan: assigned=%d, skipped_resume=%d (%s), todo=%d/%d (worker %d/%d)",
+        len(assigned_shards),
+        skipped_resume,
+        ",".join(f"{i:04d}" for i in skipped_ids[:10]) + ("..." if len(skipped_ids) > 10 else ""),
+        len(todo_shards),
+        n_shards,
+        cfg.worker_idx,
+        cfg.num_workers,
+    )
 
     processed_now = 0
-    skipped_resume = 0
     total_evicted_tars = 0
 
-    for s_idx in assigned_shards:
-        if cfg.max_shards is not None and processed_now >= int(cfg.max_shards):
-            break
-        if s_idx in done_shards:
-            skipped_resume += 1
-            continue
-
-        chunk_rows = union_rows[s_idx * shard_sz : (s_idx + 1) * shard_sz]
-        M = len(chunk_rows)
-        tids = [str(r["track_id"]) for r in chunk_rows]
-        stems = [str(r["stem"]) for r in chunk_rows]
-        packs = [str(r["pack"]) for r in chunk_rows]
-
-        t_shard0 = time.monotonic()
-        pcms, dsp_ok, evicted = _decode_chunk_rows_streaming(
-            chunk_rows,
+    def _decode_shard_idx(idx: int):
+        rows = union_rows[idx * shard_sz : (idx + 1) * shard_sz]
+        t0 = time.monotonic()
+        pcms_, dsp_ok_, evicted_ = _decode_chunk_rows_streaming(
+            rows,
             hf_repo=cfg.hf_repo,
             tar_dir=work_d / "tars",
             tar_last_shard_idx=tar_last_shard_idx,
-            cur_shard_idx=s_idx,
+            cur_shard_idx=idx,
             evict_downloaded_tars=cfg.evict_downloaded_tars,
             clip_seconds=cfg.clip_seconds,
             audio_resolver=audio_resolver,
             tar_downloader=tar_downloader,
         )
-        t_dec = time.monotonic() - t_shard0
-        total_evicted_tars += len(evicted)
-        log.info(
-            "Shard %04d decoded %d tracks in %.1fs (dsp_ok=%d/%d, evicted_tars=%d)",
-            s_idx,
-            M,
-            t_dec,
-            int(dsp_ok.sum()),
-            M,
-            len(evicted),
-        )
+        return rows, pcms_, dsp_ok_, evicted_, time.monotonic() - t0
 
-        bsz = max(1, int(cfg.batch_size))
-        batch_outs: list[dict[str, np.ndarray]] = []
-        t_gpu0 = time.monotonic()
-        for b_idx, b0 in enumerate(range(0, M, bsz), start=1):
-            batch_outs.append(ext.extract_batch(pcms[b0 : b0 + bsz]))
-            done_n = min(b0 + bsz, M)
-            if b_idx % 25 == 0 or done_n == M:
-                el = max(time.monotonic() - t_gpu0, 1e-6)
-                log.info(
-                    "Shard %04d GPU progress: %d/%d tracks (%.2f tracks/s)",
-                    s_idx,
-                    done_n,
-                    M,
-                    done_n / el,
-                )
-        t_gpu = time.monotonic() - t_gpu0
-
-        merged: dict[str, np.ndarray] = {
-            k: np.concatenate([bo[k] for bo in batch_outs], axis=0)
-            for k in batch_outs[0]
-        }
-        masks = compute_teacher_quality_masks(merged, dsp_ok=dsp_ok)
-        t_up0 = time.monotonic()
-        npz_p, meta_p = save_teacher_shard(
-            out_d,
-            s_idx,
-            track_ids=tids,
-            stems=stems,
-            packs=packs,
-            embeddings=merged,
-            masks=masks,
-        )
+    def _upload_shard_pair(idx: int, npz_path: Path, meta_path: Path) -> tuple[int, float]:
+        t0 = time.monotonic()
         if cfg.upload_to_hf:
-            _upload_file_to_hf(npz_p, cfg.hf_repo, f"{cfg.hf_out_prefix}/{npz_p.name}")
-            _upload_file_to_hf(meta_p, cfg.hf_repo, f"{cfg.hf_out_prefix}/{meta_p.name}")
-        t_up = time.monotonic() - t_up0
-        t_tot = time.monotonic() - t_shard0
-        log.info(
-            "Shard %04d complete (tracks=%d, decode=%.1fs, gpu=%.1fs, save+upload=%.1fs, total=%.1fs, end2end=%.2f trk/s, gpu=%.2f trk/s)",
-            s_idx,
-            M,
-            t_dec,
-            t_gpu,
-            t_up,
-            t_tot,
-            M / max(t_tot, 1e-6),
-            M / max(t_gpu, 1e-6),
-        )
-        processed_now += 1
-        done_shards.add(s_idx)
+            _upload_file_to_hf(npz_path, cfg.hf_repo, f"{cfg.hf_out_prefix}/{npz_path.name}")
+            _upload_file_to_hf(meta_path, cfg.hf_repo, f"{cfg.hf_out_prefix}/{meta_path.name}")
+        return idx, time.monotonic() - t0
+
+    with ThreadPoolExecutor(max_workers=1) as prefetch_pool, ThreadPoolExecutor(max_workers=1) as upload_pool:
+        prefetch_fut = prefetch_pool.submit(_decode_shard_idx, todo_shards[0]) if todo_shards else None
+        pending_upload = None
+
+        for pos, s_idx in enumerate(todo_shards):
+            t_shard0 = time.monotonic()
+            assert prefetch_fut is not None
+            chunk_rows, pcms, dsp_ok, evicted, t_dec = prefetch_fut.result()
+            total_evicted_tars += len(evicted)
+            M = len(chunk_rows)
+            tids = [str(r["track_id"]) for r in chunk_rows]
+            stems = [str(r["stem"]) for r in chunk_rows]
+            packs = [str(r["pack"]) for r in chunk_rows]
+
+            # Immediately prefetch next shard in background while GPU processes current shard!
+            if pos + 1 < len(todo_shards):
+                prefetch_fut = prefetch_pool.submit(_decode_shard_idx, todo_shards[pos + 1])
+            else:
+                prefetch_fut = None
+
+            log.info(
+                "Shard %04d decoded %d tracks in %.1fs (dsp_ok=%d/%d, evicted_tars=%d)",
+                s_idx,
+                M,
+                t_dec,
+                int(dsp_ok.sum()),
+                M,
+                len(evicted),
+            )
+
+            batch_outs: list[dict[str, np.ndarray]] = []
+            t_gpu0 = time.monotonic()
+            for b_idx, b0 in enumerate(range(0, M, bsz), start=1):
+                batch_outs.append(ext.extract_batch(pcms[b0 : b0 + bsz]))
+                done_n = min(b0 + bsz, M)
+                if b_idx % 10 == 0 or done_n == M:
+                    el = max(time.monotonic() - t_gpu0, 1e-6)
+                    log.info(
+                        "Shard %04d GPU progress: %d/%d tracks (%.2f tracks/s, bsz=%d)",
+                        s_idx,
+                        done_n,
+                        M,
+                        done_n / el,
+                        bsz,
+                    )
+            t_gpu = time.monotonic() - t_gpu0
+            del pcms
+
+            merged: dict[str, np.ndarray] = {
+                k: np.concatenate([bo[k] for bo in batch_outs], axis=0)
+                for k in batch_outs[0]
+            }
+            masks = compute_teacher_quality_masks(merged, dsp_ok=dsp_ok)
+
+            # Join any prior background upload before queueing the next one
+            if pending_upload is not None:
+                prev_idx, prev_up_s = pending_upload.result()
+                done_shards.add(prev_idx)
+                log.info("Shard %04d async HF upload confirmed in %.1fs", prev_idx, prev_up_s)
+                pending_upload = None
+
+            t_save0 = time.monotonic()
+            npz_p, meta_p = save_teacher_shard(
+                out_d,
+                s_idx,
+                track_ids=tids,
+                stems=stems,
+                packs=packs,
+                embeddings=merged,
+                masks=masks,
+            )
+            t_save = time.monotonic() - t_save0
+            if cfg.upload_to_hf:
+                pending_upload = upload_pool.submit(_upload_shard_pair, s_idx, npz_p, meta_p)
+            else:
+                done_shards.add(s_idx)
+
+            t_tot = time.monotonic() - t_shard0
+            log.info(
+                "Shard %04d ready (tracks=%d, decode=%.1fs, gpu=%.1fs, save=%.1fs, wall=%.1fs, gpu=%.2f trk/s)",
+                s_idx,
+                M,
+                t_dec,
+                t_gpu,
+                t_save,
+                t_tot,
+                M / max(t_gpu, 1e-6),
+            )
+            processed_now += 1
+
+        if pending_upload is not None:
+            prev_idx, prev_up_s = pending_upload.result()
+            done_shards.add(prev_idx)
+            log.info("Shard %04d async HF upload confirmed in %.1fs", prev_idx, prev_up_s)
 
     assigned_set = set(assigned_shards)
     completed_assigned = sorted(done_shards & assigned_set)
@@ -1641,7 +2119,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--hf-out-prefix", default=HF_TEACHER_PREFIX_DEFAULT)
     p.add_argument("--work-dir", default="/content/w3_teachers_work")
     p.add_argument("--shard-size", type=int, default=2000)
-    p.add_argument("--batch-size", type=int, default=16)
+    p.add_argument("--batch-size", type=int, default=0)
     p.add_argument("--clip-seconds", type=float, default=15.0)
     p.add_argument("--device", default="cuda")
     p.add_argument("--no-auto-download-metadata", action="store_true")
