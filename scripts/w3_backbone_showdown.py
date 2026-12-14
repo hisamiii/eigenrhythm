@@ -991,7 +991,7 @@ def select_showdown_winner(results: dict[str, dict[str, Any]]) -> dict[str, Any]
 
     passing = [row for row in ranking if row["all_gates_passed"]]
     passing.sort(key=lambda r: (r["composite_delta"], r["val_cos_delta"], r["speedup_vs_conformer"]), reverse=True)
-    winner = passing[0]["backbone_type"] if passing else "conformer_diffv2"
+    winner: str | None = passing[0]["backbone_type"] if passing else None
 
     verdicts: dict[str, str] = {}
     for row in ranking:
@@ -1196,7 +1196,7 @@ def run_eval_mode(args: argparse.Namespace) -> Path:
     decision = select_showdown_winner(eval_results)
     winner_bt = decision["winner"]
     onnx_report: dict[str, Any] | None = None
-    if not args.skip_onnx:
+    if not args.skip_onnx and winner_bt is not None:
         print(f"Exporting winning backbone '{winner_bt}' to FP32 + INT8 ONNX for parity verification...", flush=True)
         ckpt = torch.load(args.out_dir / f"ckpt_{winner_bt}.pt", map_location="cpu", weights_only=False)
         win_cfg = EncoderV2Config(**{
@@ -1221,6 +1221,8 @@ def run_eval_mode(args: argparse.Namespace) -> Path:
             ),
             flush=True,
         )
+    elif not args.skip_onnx:
+        print("Skipping ONNX export: no candidate passed all hard gates.", flush=True)
 
     # Tidy disk: remove non-winner checkpoints and raw intermediate artifact dumps after full eval
     if not args.keep_intermediate:

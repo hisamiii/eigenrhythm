@@ -11,6 +11,8 @@ Covers:
 
 from __future__ import annotations
 
+import importlib.util
+import math
 from pathlib import Path
 
 import numpy as np
@@ -290,3 +292,150 @@ def test_winning_hybrid_diffv2_onnx_export_fp32_and_int8_parity(tmp_path: Path) 
     assert rep["int8_min_cosine"] >= 0.995, f"INT8 ONNX cosine parity degraded: {rep['int8_parity']}"
     assert Path(rep["fp32_onnx_path"]).is_file()
     assert Path(rep["int8_onnx_path"]).is_file()
+
+
+def _load_showdown_script_module():
+    script_path = Path(__file__).resolve().parents[1] / "scripts" / "w3_backbone_showdown.py"
+    spec = importlib.util.spec_from_file_location("w3_backbone_showdown_script", script_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _make_showdown_entry(
+    *,
+    val_cos: float,
+    mtt_auc: float,
+    p6_ndcg20: float,
+    bpp: float,
+    tps: float,
+    unified_pass: bool = True,
+    depth_pass: bool = True,
+    mtt_g3_pass: bool = True,
+    p6_g3_pass: bool = True,
+) -> dict:
+    return {
+        "training": {"tracks_per_sec": tps},
+        "iso_wall_time": {
+            "val_cos_macro": val_cos,
+            "mtt": {
+                "mtt_roc_auc": mtt_auc,
+                "gate1_zero_leakage": {"passed": True},
+                "gate3_beats_placebo_and_null": {"passed": mtt_g3_pass},
+            },
+            "bench_p6": {
+                "p6_ndcg20": p6_ndcg20,
+                "bits_per_play": bpp,
+                "gate1_tracks_zero_leakage": {"passed": True},
+                "gate1_users_zero_leakage": {"passed": True},
+                "gate2_depth_variance_flat": {"passed": depth_pass},
+                "gate3_beats_placebo_and_null": {"passed": p6_g3_pass},
+            },
+        },
+        "hard_gates": {"unified_all_four": {"passed": unified_pass}},
+    }
+
+
+def test_select_showdown_winner_hard_gate_precedence_and_all_fail_rejection() -> None:
+    """Kill mutant M3: failing hard gate must disqualify top scorer; all-fail must return winner=None."""
+    mod = _load_showdown_script_module()
+    select_showdown_winner = mod.select_showdown_winner
+
+    # (a1) Single-fail hard-gate precedence (unified_all_four fails on highest-scoring candidate)
+    res_single_fail = {
+        "conformer_diffv2": _make_showdown_entry(val_cos=0.41, mtt_auc=0.75, p6_ndcg20=0.065, bpp=8.59, tps=45.0),
+        "pure_rope_diffv2_drop45": _make_showdown_entry(val_cos=0.43, mtt_auc=0.76, p6_ndcg20=0.070, bpp=8.56, tps=68.0),
+        "hybrid_diffv2_drop45": _make_showdown_entry(
+            val_cos=0.49, mtt_auc=0.82, p6_ndcg20=0.095, bpp=8.40, tps=80.0, unified_pass=False
+        ),
+    }
+    dec_a1 = select_showdown_winner(res_single_fail)
+    assert dec_a1["winner"] == "pure_rope_diffv2_drop45"
+    assert dec_a1["verdicts"]["hybrid_diffv2_drop45"] == "KILL (hard gate fail)"
+    assert dec_a1["verdicts"]["pure_rope_diffv2_drop45"] == "PROMOTE"
+    assert dec_a1["verdicts"]["conformer_diffv2"] == "KILL"
+
+    # (a2) Downstream Gate 2 fail on highest-scoring candidate must also disqualify it
+    res_depth_fail = {
+        "conformer_diffv2": _make_showdown_entry(val_cos=0.41, mtt_auc=0.75, p6_ndcg20=0.065, bpp=8.59, tps=45.0),
+        "hybrid_diffv2_drop45": _make_showdown_entry(
+            val_cos=0.48, mtt_auc=0.80, p6_ndcg20=0.090, bpp=8.45, tps=70.0, depth_pass=False
+        ),
+    }
+    dec_a2 = select_showdown_winner(res_depth_fail)
+    assert dec_a2["winner"] == "conformer_diffv2"
+    assert dec_a2["verdicts"]["hybrid_diffv2_drop45"] == "KILL (hard gate fail)"
+    assert dec_a2["verdicts"]["conformer_diffv2"] == "PROMOTE"
+
+    # (b) All-gates-fail rejection: must return winner=None with zero PROMOTE verdicts
+    res_all_fail = {
+        "conformer_diffv2": _make_showdown_entry(
+            val_cos=0.41, mtt_auc=0.75, p6_ndcg20=0.065, bpp=8.59, tps=45.0, unified_pass=False
+        ),
+        "pure_rope_diffv2_drop45": _make_showdown_entry(
+            val_cos=0.43, mtt_auc=0.76, p6_ndcg20=0.070, bpp=8.56, tps=68.0, mtt_g3_pass=False
+        ),
+        "hybrid_diffv2_drop45": _make_showdown_entry(
+            val_cos=0.45, mtt_auc=0.77, p6_ndcg20=0.075, bpp=8.55, tps=65.0, p6_g3_pass=False
+        ),
+    }
+    dec_b = select_showdown_winner(res_all_fail)
+    assert dec_b["winner"] is None
+    assert all(v == "KILL (hard gate fail)" for v in dec_b["verdicts"].values())
+
+
+def test_diff_v2_attention_exact_subtraction_reference_sdpa_and_onnx(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Kill mutant M2b: verify exact `(a1 - sigmoid(lam) * a2) @ v` subtraction in both SDPA and ONNX branches."""
+    torch.manual_seed(19)
+    B, T, D, H = 2, 16, 64, 4
+    Dh = D // H
+    attn = DiffV2Attention(d_model=D, n_heads=H, dropout=0.0, use_qk_norm=True).eval()
+    cos, sin = _build_rope_cache(64, Dh)
+    x = torch.randn(B, T, D)
+    pos_dropped = torch.tensor(
+        [
+            [0, 3, 5, 9, 12, 15, 19, 22, 27, 31, 35, 40, 44, 49, 55, 61],
+            [1, 2, 7, 10, 14, 18, 21, 25, 29, 33, 38, 42, 46, 51, 58, 63],
+        ],
+        dtype=torch.long,
+    )
+
+    for pos_ids in (None, pos_dropped):
+        with torch.no_grad():
+            # Independent explicit mathematical reference
+            q1, q2 = attn.q_proj(x).chunk(2, dim=-1)
+            k1, k2 = attn.k_proj(x).chunk(2, dim=-1)
+            v = attn.v_proj(x).reshape(B, T, H, Dh).transpose(1, 2)
+            q1 = apply_rope_indexed(attn.q1_norm(q1.reshape(B, T, H, Dh).transpose(1, 2)), cos, sin, pos_ids)
+            q2 = apply_rope_indexed(attn.q2_norm(q2.reshape(B, T, H, Dh).transpose(1, 2)), cos, sin, pos_ids)
+            k1 = apply_rope_indexed(attn.k1_norm(k1.reshape(B, T, H, Dh).transpose(1, 2)), cos, sin, pos_ids)
+            k2 = apply_rope_indexed(attn.k2_norm(k2.reshape(B, T, H, Dh).transpose(1, 2)), cos, sin, pos_ids)
+            scale = 1.0 / math.sqrt(float(Dh))
+            a1 = torch.softmax(torch.matmul(q1, k1.transpose(-2, -1)) * scale, dim=-1)
+            a2 = torch.softmax(torch.matmul(q2, k2.transpose(-2, -1)) * scale, dim=-1)
+            lam = torch.sigmoid(attn.lambda_proj(x)).transpose(1, 2).unsqueeze(-1)
+
+            ref_sub = attn.out_proj(torch.matmul(a1 - lam * a2, v).transpose(1, 2).reshape(B, T, D))
+            ref_add = attn.out_proj(torch.matmul(a1 + lam * a2, v).transpose(1, 2).reshape(B, T, D))
+
+            # 1. PyTorch SDPA branch (`o1 - lam * o2`)
+            monkeypatch.setattr(torch.onnx, "is_in_onnx_export", lambda: False)
+            out_sdpa = attn(x, cos, sin, pos_ids=pos_ids)
+            assert torch.allclose(out_sdpa, ref_sub, atol=1e-5), (
+                f"SDPA DIFF V2 diverged from subtraction reference: {(out_sdpa - ref_sub).abs().max().item()}"
+            )
+            assert float((out_sdpa - ref_add).abs().max().item()) > 0.1, (
+                "SDPA DIFF V2 failed to separate subtraction from addition sign-flip mutant"
+            )
+
+            # 2. ONNX explicit matmul+softmax branch (`a1 - lam * a2`)
+            monkeypatch.setattr(torch.onnx, "is_in_onnx_export", lambda: True)
+            out_onnx = attn(x, cos, sin, pos_ids=pos_ids)
+            assert torch.allclose(out_onnx, ref_sub, atol=1e-5), (
+                f"ONNX DIFF V2 diverged from subtraction reference: {(out_onnx - ref_sub).abs().max().item()}"
+            )
+            assert float((out_onnx - ref_add).abs().max().item()) > 0.1, (
+                "ONNX DIFF V2 failed to separate subtraction from addition sign-flip mutant"
+            )
+            assert torch.allclose(out_sdpa, out_onnx, atol=1e-5)

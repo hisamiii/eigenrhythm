@@ -321,7 +321,8 @@ def evaluate_p6_pure_audio_and_bits(
     def _fit_user_cal(data: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
         sc_u = data["scores"]
         ym_u = data["y_ev"].astype(bool)
-        cal_valid = cal_u_mask & valid_u & (ym_u.sum(axis=1) > 0)
+        vu = data["valid_u"].astype(bool)
+        cal_valid = cal_u_mask & vu & (ym_u.sum(axis=1) > 0)
         cal_rep = calibrate_softmax_temperature(sc_u[cal_valid], ym_u[cal_valid])
         # Popularity prior fit strictly on calibration users (train-user play counts + smoothing)
         pop = ym_u[cal_u_mask].sum(axis=0).astype(np.float64) + 1.0
@@ -330,13 +331,13 @@ def evaluate_p6_pure_audio_and_bits(
 
     gate1_users = assert_zero_leakage(
         _fit_user_cal,
-        {"scores": scores_ev, "y_ev": y_ev},
+        {"scores": scores_ev, "y_ev": y_ev, "valid_u": valid_u},
         held_mask=eval_u_mask,
         atol=1e-6,
         seed=seed + 29,
     )
 
-    cal_art = _fit_user_cal({"scores": scores_ev, "y_ev": y_ev})
+    cal_art = _fit_user_cal({"scores": scores_ev, "y_ev": y_ev, "valid_u": valid_u})
     tau_cal = float(cal_art["tau"][0])
     pop_prior = cal_art["pop_prior"]
 
@@ -381,7 +382,7 @@ def evaluate_p6_pure_audio_and_bits(
         sp_ev, vp_u = _score_p6_pure_audio_users(zp, tr, u_y)
         act_p = vp_u & (y_ev.sum(axis=1) > 0)
         placebo_ndcg = fast_ndcg_at_k(sp_ev[act_p], y_ev[act_p], k=20)
-        cal_p = _fit_user_cal({"scores": sp_ev, "y_ev": y_ev})
+        cal_p = _fit_user_cal({"scores": sp_ev, "y_ev": y_ev, "valid_u": vp_u})
         act_pe = eval_u_mask & act_p
         bp_p = compute_bits_per_play_metrics(
             sp_ev[act_pe], y_ev[act_pe], tau=float(cal_p["tau"][0]), pop_prior=cal_p["pop_prior"]

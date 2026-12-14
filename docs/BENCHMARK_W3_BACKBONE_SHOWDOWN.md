@@ -20,7 +20,7 @@
 ### Locked `#550` `encoder_v2` `base` Backbone Recommendation: **PROMOTE `hybrid_diffv2_drop45`**
 1. **Dominates iso-wall-time quality across all 3 primary held-out benchmarks**: beats Wave 2B's `conformer_diffv2` by **`+0.02576` macro `val_cos`** (winning every single head: `mulan +0.02076`, `clap2 +0.03187`, `cf +0.02464`), **`+0.00455` `MTT` Top-50 ROC-AUC**, **`+0.00806` (`+12.4%` relative) `bench_p6` Pure-Audio NDCG@20** (`0.07024` vs `0.06488` on strictly held-out 60% eval users), and **`-0.01984` `bits_per_play`** (`+0.43972` bits/play saved vs popularity).
 2. **Proves why early local convs matter before AudioMAE token dropping**: `pure_rope_diffv2_drop45` (without early `ConvNeXt1D` blocks) was `6%` faster (`69.3` vs `65.2 trk/s`) and edged out `bits_per_play` (`8.5564` vs `8.5703`), **but regressed `-0.00329` on `MTT` ROC-AUC** (`0.75602` vs `0.75931`) and trailed on `val_cos` (`-0.00385`), `MTT` (`-0.00784`), and `bench_p6` NDCG@20 (`-0.00161` all users / `-0.00601` held-out eval users). Infusing local onset/timbral context via 2 fast `O(T)` `ConvNeXt1D` (`k=15`) blocks *before* dropping 45% of upper-stack tokens recovers and exceeds full-sequence tagging accuracy while keeping a **`1.42x` wall-clock speedup** (`~30%` Colab CU reduction on `#550` `base`).
-3. **Also beats `conformer_diffv2` at exact iso-step (`S_iso = 632` steps) in 33% less wall time**: even before entering the final 15% unmasked parity tail (`elapsed = 223.1s` vs `330.6s`), `hybrid_diffv2_drop45` already led `conformer_diffv2` on `val_cos` (`0.42852` vs `0.41702`, `+0.01150`), `MTT` (`0.76360` vs `0.75931`), `p6` NDCG@20 (`0.06796` vs `0.06525`), and `bits_per_play` (`8.58337` vs `8.59014`), showing 45% token dropping acts as both an accelerator and a regularizer.
+3. **Also beats `conformer_diffv2` at exact iso-step (`S_iso = 632` steps) in 33% less wall time**: even before entering the final 15% unmasked parity tail (`elapsed = 223.1s` vs `330.6s`), `hybrid_diffv2_drop45` already led `conformer_diffv2` on `val_cos` (`0.42852` vs `0.41702`, `+0.01150`), `MTT` (`0.76360` vs `0.75931`), and `p6` NDCG@20 (`0.06796` vs `0.06525`), showing 45% token dropping acts as both an accelerator and a regularizer. (Iso-step `bits_per_play` `8.58337` vs `8.59014` used different user calibration seeds `seed+51` vs `seed+71`; see Section 4 disclosure.)
 4. **Zero ONNX serving penalty**: at serving/eval (`token_drop_ratio = 0.0`), `hybrid_diffv2_drop45` exports cleanly to static-shape external-STFT ONNX with **exact `1.000000` FP32 cosine parity (`88.23 MB`, `max_abs_diff = 0.0`)** and **`0.999914` dynamic INT8 cosine parity (`24.42 MB`, `max_abs_diff = 0.003495`)** across all 7 serving tensors.
 
 ---
@@ -39,7 +39,7 @@
   - Optimizer & schedule: `AdamW(lr_max=3e-4, lr_min=3e-5, weight_decay=0.05)`, cosine decay with 5% warmup over wall-time progress, `batch_size = 24`, `bf16` autocast, grad clip `1.0`, all 10 Stage-1+CF distillation targets active (0 untrained heads).
   - AudioMAE token dropping: stratified per-segment 45% random dropping (`K = 6` windows x `40 -> 22` tokens = `132/240` kept) preserving exact original RoPE time positions `pos_ids` for `0..85%` of wall time (`280.5s`), then `token_drop_ratio = 0.0` for the **final 15% unmasked parity tail** (`280.5..330.0s`).
   - Frozen serving embeddings: concatenates only trained serving heads (`L2(mulan_emb) || L2(cf_emb) || L2(clap2_emb)`, `1280-d`), always evaluated on full unmasked `T = 240` sequences.
-  - Zero-leakage `bits_per_play` & `bits_saved_vs_pop`: deterministic disjoint user split (`40%` `cal_users` = `98` users / `60%` `eval_users` = `147` users). Both scalar temperature `tau` (`calibrate_softmax_temperature`) and smoothed popularity prior `pop_prior` are fit strictly on `cal_users` and scored unchanged on `eval_users` via `compute_bits_per_play_metrics` (`uniform_bits = 8.64386`, `pop_bits = 9.01002`).
+  - Zero-leakage `bits_per_play` & `bits_saved_vs_pop`: deterministic disjoint user split (`40%` `cal_users` = `98` users / `60%` `eval_users` = `147` users, `142` active with `>=1` train and eval positive). Both scalar temperature `tau` (`calibrate_softmax_temperature`) and smoothed popularity prior `pop_prior` are fit strictly on `cal_users` and scored unchanged on `eval_users` via `compute_bits_per_play_metrics` (`uniform_bits = 8.64386`, `pop_bits = 9.01002`).
 
 ---
 
@@ -74,14 +74,14 @@ MFU denominators (primary-source measured on this host):
 
 Snapshots captured at exact step `632` (`conformer_diffv2`'s final step) while pausing the training wall timer. Note: for the two `drop45` models, step `632` occurs *prior* to the final 15% unmasked parity tail (`in_unmasked_tail = False`) and uses `33%-36%` less GPU wall time (`210.2s` / `223.1s` vs `330.6s`).
 
-> **Split-seed disclosure for iso-step `bits_saved_vs_pop`:** During the live run, `iso_p6` used `seed+51` (`pop_bits = 8.871`) while `final_p6` used `seed+71` (`pop_bits = 9.010`), so `bits_saved_vs_pop` is strictly apples-to-apples across `pure_rope_diffv2_full`, `pure_rope_diffv2_drop45`, and `hybrid_diffv2_drop45` in the iso-step table, and across all 4 models in the iso-wall-time table. `scripts/w3_backbone_showdown.py` has since been updated to pass identical `seed+71` to both.
+> **Split-seed disclosure for iso-step `bits_per_play` & `bits_saved_vs_pop`:** During the live run, `conformer_diffv2`'s `step = 632` row is its final `seed+71` evaluation (`pop_bits = 9.010`, `bpp = 8.59014`), whereas the three faster models' iso-step snapshots (`pure_rope_diffv2_full`, `pure_rope_diffv2_drop45`, `hybrid_diffv2_drop45`) used `seed+51` (`pop_bits = 8.871`, `bpp = 8.59528 / 8.61590 / 8.58337`). Consequently, both iso-step `bits_per_play` and `bits_saved_vs_pop` are strictly apples-to-apples across those three faster models (`hybrid_diffv2_drop45` leads at `8.58337`), and not directly cross-comparable with `conformer_diffv2`'s `seed+71` `8.59014`; all 4 models share identical `seed+71` in the primary iso-wall-time table (Section 3.1). `scripts/w3_backbone_showdown.py` has since been updated to pass identical `seed+71` to both.
 
-| Candidate (at `step = 632`) | Elapsed GPU s | Unmasked Tail? | `val_cos` Macro (`mulan` / `clap2` / `cf`) | `MTT` ROC-AUC | `p6` NDCG@20 | `bits_per_play` |
+| Candidate (at `step = 632`) | Elapsed GPU s | Unmasked Tail? | `val_cos` Macro (`mulan` / `clap2` / `cf`) | `MTT` ROC-AUC | `p6` NDCG@20 | `bits_per_play` (user split seed) |
 |---|---:|---|---|---:|---:|---:|
-| `conformer_diffv2` | `330.63s` | Yes (always full) | `0.41702` (`0.7541 / 0.2294 / 0.2676`) | `0.75931` | `0.06525` | `8.59014` |
-| `pure_rope_diffv2_full` | `308.69s` | Yes (always full) | `0.41941` (`0.7552 / 0.2298 / 0.2732`) | `0.76129` | `0.07066` | `8.59528` |
-| `pure_rope_diffv2_drop45` | **`210.15s`** | No (pre-tail) | `0.42458` (`0.7561 / 0.2386 / 0.2791`) | **`0.76677`** | **`0.07273`** | `8.61590` |
-| **`hybrid_diffv2_drop45`** | `223.06s` | No (pre-tail) | **`0.42852` (`0.7603 / 0.2434 / 0.2818`)** | `0.76360` | `0.06796` | **`8.58337`** |
+| `conformer_diffv2` | `330.63s` | Yes (always full) | `0.41702` (`0.7541 / 0.2294 / 0.2676`) | `0.75931` | `0.06525` | `8.59014` (`seed+71`) |
+| `pure_rope_diffv2_full` | `308.69s` | Yes (always full) | `0.41941` (`0.7552 / 0.2298 / 0.2732`) | `0.76129` | `0.07066` | `8.59528` (`seed+51`) |
+| `pure_rope_diffv2_drop45` | **`210.15s`** | No (pre-tail) | `0.42458` (`0.7561 / 0.2386 / 0.2791`) | **`0.76677`** | **`0.07273`** | `8.61590` (`seed+51`) |
+| **`hybrid_diffv2_drop45`** | `223.06s` | No (pre-tail) | **`0.42852` (`0.7603 / 0.2434 / 0.2818`)** | `0.76360` | `0.06796` | `8.58337` (`seed+51`) |
 
 ---
 
