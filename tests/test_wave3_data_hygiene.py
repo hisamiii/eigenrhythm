@@ -441,8 +441,8 @@ def test_build_audio_clean_mask_preserves_empty_album_30s_tracks(tmp_path: Path)
     jam_tsv.write_text("TRACK_ID\tARTIST_ID\tALBUM_ID\tPATH\tDURATION\tTAGS\n", encoding="utf-8")
     manifest = tmp_path / "manifest.jsonl"
     rows = [
-        {"track_id": "fma:000001", "stem": "fma_000001", "source": "fma_large", "norm_artist": "same band", "norm_title": "untitled", "duration_s": 30.0, "opus_bytes": 300000},
-        {"track_id": "fma:000002", "stem": "fma_000002", "source": "fma_large", "norm_artist": "same band", "norm_title": "untitled", "duration_s": 30.0, "opus_bytes": 299000},
+        {"track_id": "fma:000001", "stem": "fma_000001", "source": "fma_large", "norm_artist": "same band", "norm_title": "epoch symbol", "duration_s": 30.0, "opus_bytes": 300000},
+        {"track_id": "fma:000002", "stem": "fma_000002", "source": "fma_large", "norm_artist": "same band", "norm_title": "epoch symbol", "duration_s": 30.0, "opus_bytes": 299000},
     ]
     manifest.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
 
