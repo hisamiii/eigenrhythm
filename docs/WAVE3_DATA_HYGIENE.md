@@ -56,14 +56,16 @@ Runtime budget:
 
 ### 2.1 Zero-Leakage Disjoint Internal Validation Preset Selection (`val-select`)
 
-To avoid any adaptive selection on held-out `ug1k` or `bench_p6` test users, preset selection is performed strictly on a **disjoint internal validation split** (`500` clean `src == 0` external training users held out from `external_lb_wave3_ug1k.npz`, stripped completely from the training matrix before hygiene and fitting, with 50/50 artist-disjoint queries; zero test-user access):
+To avoid any adaptive selection on held-out `ug1k` or `bench_p6` test users, preset selection is performed strictly on a **disjoint internal validation split** (`500` clean `src == 0` external training users held out from `external_lb_wave3_ug1k.npz`, stripped completely from `t_*` before hygiene and fitting, with 50/50 artist-disjoint queries and zero test-user access). Because `a_*` (`290,539` rows) has no aligned user-ID array to `t_*` (`64,217` rows), `_strip_users_from_npz` clears unaligned `a_*` rows (`a_ptr = [0]`, `len(a_idx) = 0`), recomputes `train_user_pop`/`train_play_sum` strictly from kept `t_*` rows, and `val-select` isolates the track-level CF graph (`use_artist_graph=False`) to guarantee **0% val-user leakage** (`wave3_internal_val_selection_v2`, `zero_val_leakage_verified = true`):
 
-| Candidate Preset | Internal Val CF-Only Cold NDCG@20 (`n = 500` disjoint train-only users) | Delta vs Raw |
+| Candidate Preset | Internal Val Track-CF Cold NDCG@20 (`n = 500` disjoint train-only users, `a_*` stripped) | Delta vs Raw |
 |---|---:|---:|
-| `raw_wave3` | 0.11819 | - |
-| `conservative` (`p99.9` quantile bot cap + single-art + loop `0.95`) | 0.12222 | +0.00403 |
-| `moderate` (`p99.5` quantile bot cap + single-art + loop `0.90`) | 0.12351 | +0.00532 |
-| **`surgical` (VAL-SELECTED WINNER)** | **0.12833** | **+0.01014** |
+| `raw_wave3` | 0.11525 | - |
+| `conservative` (`p99.9` quantile bot cap + single-art + loop `0.95`) | 0.11370 | -0.00155 |
+| `moderate` (`p99.5` quantile bot cap + single-art + loop `0.90`) | 0.11354 | -0.00171 |
+| **`surgical` (VAL-SELECTED WINNER, PROMOTED)** | **0.12014** | **+0.00489** |
+
+Verdict: **promote `surgical`**. Under zero-leakage track-level validation, per-source quantile degree-clipping (`conservative`, `moderate`) degrades NDCG@20 below raw (`-0.00155` / `-0.00171`) by removing high-degree human diggers, whereas `surgical` is the only candidate that improves over raw (`+0.00489`).
 
 `surgical` rules (zero-leakage, preserves high-degree underground human diggers):
 - Hard extreme bot caps: `deg > 1500` OR `total_plays > 100,000` (avoids clipping genuine high-degree underground diggers).

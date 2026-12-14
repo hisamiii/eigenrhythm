@@ -21,6 +21,7 @@ from clean_wave3_data import (  # noqa: E402
     AudioHygieneConfig,
     TasteHygieneConfig,
     _fp_pigeonhole_keys,
+    _strip_users_from_npz,
     analyze_pcm_dsp,
     assert_r6_zero_leakage,
     build_audio_clean_mask,
@@ -328,3 +329,130 @@ def test_assert_r6_zero_leakage_catches_mask_prec_and_gram_leaks() -> None:
 
     # Confirm TasteHygieneConfig default dataclass still constructs cleanly
     assert TasteHygieneConfig().drop_single_artist_track_users is True
+
+
+def test_strip_users_from_npz_zero_leakage_on_track_and_artist_graphs(tmp_path: Path) -> None:
+    """_strip_users_from_npz must clear unaligned a_* by default and support aligned a_* stripping."""
+    track_artist_id = np.array([0, 0, 1, 2, 3], dtype=np.int32)
+    t_ptr = np.array([0, 2, 4, 6], dtype=np.int64)
+    t_idx = np.array([0, 2, 1, 3, 2, 4], dtype=np.int32)
+    t_cnt = np.array([5, 3, 10, 7, 2, 4], dtype=np.int32)
+    t_src = np.array([0, 0, 0], dtype=np.int8)
+    a_ptr = np.array([0, 2, 4, 6, 8], dtype=np.int64)
+    a_idx = np.array([0, 1, 0, 2, 1, 3, 2, 3], dtype=np.int32)
+    a_cnt = np.array([5, 3, 10, 7, 2, 4, 1, 1], dtype=np.int32)
+    a_src = np.array([0, 0, 0, 1], dtype=np.int8)
+    train_orig_ids = np.array([10, 20, 30], dtype=np.int64)
+
+    in_npz = tmp_path / "in.npz"
+    np.savez_compressed(
+        in_npz,
+        t_ptr=t_ptr,
+        t_idx=t_idx,
+        t_cnt=t_cnt,
+        t_source_id=t_src,
+        a_ptr=a_ptr,
+        a_idx=a_idx,
+        a_cnt=a_cnt,
+        a_source_id=a_src,
+        track_artist_id=track_artist_id,
+        train_orig_ids=train_orig_ids,
+        train_user_pop=np.array([1, 1, 2, 1, 1], dtype=np.int64),
+        train_play_sum=np.array([5.0, 10.0, 5.0, 7.0, 4.0], dtype=np.float64),
+    )
+
+    # 1. Default (unaligned a_*): strips user 1 from t_* AND clears a_* completely
+    out_unaligned = tmp_path / "out_unaligned.npz"
+    _strip_users_from_npz(in_npz, out_unaligned, np.array([False, True, False], dtype=bool))
+    with np.load(out_unaligned, allow_pickle=False) as d:
+        assert len(d["t_ptr"]) - 1 == 2
+        assert np.array_equal(d["t_idx"], np.array([0, 2, 2, 4], dtype=np.int32))
+        assert np.array_equal(d["train_orig_ids"], np.array([10, 30], dtype=np.int64))
+        assert np.array_equal(d["train_user_pop"], np.array([1, 0, 2, 0, 1], dtype=np.int64))
+        assert np.array_equal(d["train_play_sum"], np.array([5.0, 0.0, 5.0, 0.0, 4.0], dtype=np.float64))
+        assert len(d["a_ptr"]) == 1 and int(d["a_ptr"][0]) == 0
+        assert len(d["a_idx"]) == 0 and len(d["a_cnt"]) == 0 and len(d["a_source_id"]) == 0
+
+    # 2. Explicit aligned drop_a_user_mask: strips specified rows from both t_* and a_*
+    out_aligned = tmp_path / "out_aligned.npz"
+    _strip_users_from_npz(
+        in_npz,
+        out_aligned,
+        np.array([False, True, False], dtype=bool),
+        drop_a_user_mask=np.array([False, True, False, True], dtype=bool),
+    )
+    with np.load(out_aligned, allow_pickle=False) as d:
+        assert len(d["t_ptr"]) - 1 == 2
+        assert len(d["a_ptr"]) - 1 == 2
+        assert np.array_equal(d["a_idx"], np.array([0, 1, 1, 3], dtype=np.int32))
+        assert np.array_equal(d["a_cnt"], np.array([5, 3, 2, 4], dtype=np.int32))
+
+
+def test_scan_audio_shards_dsp_catches_nonzero_hamming_opus_duplicate(tmp_path: Path) -> None:
+    """Real OGG/OPUS re-encode with 1..4-bit Hamming drift must still be caught as duplicate (kills M15)."""
+    sr = 48000
+    t = np.arange(sr * 18, dtype=np.float32) / float(sr)
+    rng = np.random.default_rng(7)
+    sig = (
+        0.20 * np.sin(2.0 * np.pi * (180.0 + 40.0 * np.sin(0.3 * t)) * t)
+        + 0.15 * np.sin(2.0 * np.pi * (440.0 + 25.0 * np.cos(0.7 * t)) * t)
+        + 0.10 * np.sin(2.0 * np.pi * (920.0 + 60.0 * np.sin(1.1 * t)) * t)
+        + 0.06 * np.sin(2.0 * np.pi * (1850.0 + 90.0 * np.cos(0.4 * t)) * t)
+        + 0.03 * rng.standard_normal(len(t)).astype(np.float32)
+    )
+    pcm = np.stack([sig, sig * 0.9], axis=1).astype(np.float32)
+
+    wav_p = tmp_path / "trk_a_orig.wav"
+    opus_p = tmp_path / "trk_b_opus_dup.opus"
+    sf.write(str(wav_p), pcm, sr, subtype="FLOAT")
+    sf.write(str(opus_p), pcm, sr, format="OGG", subtype="OPUS", compression_level=0.7)
+
+    dec_opus, dec_sr = sf.read(str(opus_p), dtype="float32", always_2d=True)
+    h_wav = int(compute_compact_fingerprint(pcm.mean(axis=1), sr), 16)
+    h_opus = int(compute_compact_fingerprint(dec_opus.mean(axis=1), int(dec_sr)), 16)
+    ham_dist = (h_wav ^ h_opus).bit_count()
+    assert 1 <= ham_dist <= 4, f"Expected non-zero 1..4-bit Hamming distance, got {ham_dist}"
+
+    shard = tmp_path / "wave3_audio_ham.tar"
+    with tarfile.open(shard, "w") as tf:
+        tf.add(wav_p, arcname="trk_a_orig.wav")
+        tf.add(opus_p, arcname="trk_b_opus_dup.opus")
+
+    rep = scan_audio_shards_dsp([shard], out_path=tmp_path / "dsp_ham.json", workers=1)
+    assert rep["n_total"] == 2
+    assert rep["n_kept"] == 1
+    assert "dsp_spectral_duplicate" in rep["dropped_stems"]["trk_b_opus_dup"]
+
+
+def test_build_audio_clean_mask_preserves_empty_album_30s_tracks(tmp_path: Path) -> None:
+    """Two 30s-clamped tracks with identical artist/title and empty album must NOT be collapsed (kills M16)."""
+    genres_csv = tmp_path / "genres.csv"
+    genres_csv.write_text("genre_id,parent,title,top_level\n1,0,Rock,1\n", encoding="utf-8")
+    tracks_csv = tmp_path / "tracks.csv"
+    tracks_csv.write_text(
+        ",album,track,track,track\n"
+        ",title,duration,genre_top,genres\n"
+        "track_id,,,,\n"
+        "1,,30,Rock,\"[1]\"\n"
+        "2,,30,Rock,\"[1]\"\n",
+        encoding="utf-8",
+    )
+    jam_tsv = tmp_path / "jamendo.tsv"
+    jam_tsv.write_text("TRACK_ID\tARTIST_ID\tALBUM_ID\tPATH\tDURATION\tTAGS\n", encoding="utf-8")
+    manifest = tmp_path / "manifest.jsonl"
+    rows = [
+        {"track_id": "fma:000001", "stem": "fma_000001", "source": "fma_large", "norm_artist": "same band", "norm_title": "untitled", "duration_s": 30.0, "opus_bytes": 300000},
+        {"track_id": "fma:000002", "stem": "fma_000002", "source": "fma_large", "norm_artist": "same band", "norm_title": "untitled", "duration_s": 30.0, "opus_bytes": 299000},
+    ]
+    manifest.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+
+    res = build_audio_clean_mask(
+        manifest,
+        tmp_path / "mask_empty_album.json",
+        fma_tracks_csv=tracks_csv,
+        fma_genres_csv=genres_csv,
+        jamendo_tsv=jam_tsv,
+        cfg=AudioHygieneConfig(),
+    )
+    assert set(res["keep_stems"]) == {"fma_000001", "fma_000002"}
+    assert res["n_dropped"] == 0

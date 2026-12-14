@@ -1071,25 +1071,85 @@ def _strip_users_from_npz(
     in_npz: Path,
     out_npz: Path,
     drop_t_user_mask: np.ndarray,
+    *,
+    drop_a_user_mask: np.ndarray | None = None,
+    drop_unaligned_artist_graph: bool = True,
 ) -> None:
-    """Write a copy of `in_npz` with `drop_t_user_mask` users removed from `t_*` (for internal val split)."""
+    """Write a copy of `in_npz` with held-out val users removed from `t_*` and `a_*`.
+
+    If `drop_a_user_mask` is provided (when `a_*` rows are aligned to known user IDs),
+    those rows are stripped from `a_*`. Otherwise, when `drop_unaligned_artist_graph`
+    is True (default), `a_*` is cleared to an empty CSR so unaligned artist-graph rows
+    cannot leak held-out validation users. `train_user_pop` and `train_play_sum` are
+    recomputed strictly from the kept `t_*` rows.
+    """
     with np.load(in_npz, allow_pickle=False) as d:
         t_ptr = np.asarray(d["t_ptr"], dtype=np.int64)
         t_idx = np.asarray(d["t_idx"], dtype=np.int32)
         t_cnt = np.asarray(d["t_cnt"], dtype=np.int32)
         t_src = np.asarray(d["t_source_id"], dtype=np.int8) if "t_source_id" in d else np.zeros(len(t_ptr) - 1, dtype=np.int8)
-        keep_u = ~drop_t_user_mask
+        drop_t = np.asarray(drop_t_user_mask, dtype=bool)
+        if len(drop_t) != len(t_ptr) - 1:
+            raise ValueError(f"drop_t_user_mask length {len(drop_t)} != t_users {len(t_ptr) - 1}")
+        keep_u = ~drop_t
         deg = np.diff(t_ptr)
         kept_idx = np.flatnonzero(keep_u)
         new_deg = deg[kept_idx]
         new_ptr = np.zeros(len(kept_idx) + 1, dtype=np.int64)
         np.cumsum(new_deg, out=new_ptr[1:])
         entry_keep = np.repeat(keep_u, deg)
+        new_t_idx = t_idx[entry_keep]
+        new_t_cnt = t_cnt[entry_keep]
         save_kwargs: dict[str, Any] = {k: d[k] for k in d.files}
         save_kwargs["t_ptr"] = new_ptr
-        save_kwargs["t_idx"] = t_idx[entry_keep]
-        save_kwargs["t_cnt"] = t_cnt[entry_keep]
+        save_kwargs["t_idx"] = new_t_idx
+        save_kwargs["t_cnt"] = new_t_cnt
         save_kwargs["t_source_id"] = t_src[kept_idx]
+
+        # Recompute track pop/play stats strictly from kept t_* rows
+        if "track_artist_id" in d:
+            n_tracks = len(d["track_artist_id"])
+            new_pop = np.zeros(n_tracks, dtype=np.int64)
+            new_psum = np.zeros(n_tracks, dtype=np.float64)
+            if new_t_idx.size > 0:
+                np.add.at(new_pop, new_t_idx, 1)
+                np.add.at(new_psum, new_t_idx, new_t_cnt.astype(np.float64))
+            save_kwargs["train_user_pop"] = new_pop
+            save_kwargs["train_play_sum"] = new_psum
+
+        if "train_orig_ids" in d:
+            orig_ids = np.asarray(d["train_orig_ids"], dtype=np.int64)
+            src0_mask = t_src == 0
+            if int(src0_mask.sum()) == len(orig_ids):
+                save_kwargs["train_orig_ids"] = orig_ids[keep_u[src0_mask]]
+
+        # Strip or drop a_* to guarantee 0% artist-graph leakage
+        if "a_ptr" in d and "a_idx" in d and "a_cnt" in d:
+            a_ptr = np.asarray(d["a_ptr"], dtype=np.int64)
+            a_idx = np.asarray(d["a_idx"], dtype=np.int32)
+            a_cnt = np.asarray(d["a_cnt"], dtype=np.int32)
+            a_src = np.asarray(d["a_source_id"], dtype=np.int8) if "a_source_id" in d else np.zeros(len(a_ptr) - 1, dtype=np.int8)
+            if drop_a_user_mask is not None:
+                drop_a = np.asarray(drop_a_user_mask, dtype=bool)
+                if len(drop_a) != len(a_ptr) - 1:
+                    raise ValueError(f"drop_a_user_mask length {len(drop_a)} != a_users {len(a_ptr) - 1}")
+                keep_a = ~drop_a
+                a_deg = np.diff(a_ptr)
+                kept_a_idx = np.flatnonzero(keep_a)
+                new_a_deg = a_deg[kept_a_idx]
+                new_a_ptr = np.zeros(len(kept_a_idx) + 1, dtype=np.int64)
+                np.cumsum(new_a_deg, out=new_a_ptr[1:])
+                a_entry_keep = np.repeat(keep_a, a_deg)
+                save_kwargs["a_ptr"] = new_a_ptr
+                save_kwargs["a_idx"] = a_idx[a_entry_keep]
+                save_kwargs["a_cnt"] = a_cnt[a_entry_keep]
+                save_kwargs["a_source_id"] = a_src[kept_a_idx]
+            elif drop_unaligned_artist_graph:
+                save_kwargs["a_ptr"] = np.zeros(1, dtype=np.int64)
+                save_kwargs["a_idx"] = np.zeros(0, dtype=np.int32)
+                save_kwargs["a_cnt"] = np.zeros(0, dtype=np.int32)
+                save_kwargs["a_source_id"] = np.zeros(0, dtype=np.int8)
+
     out_npz.parent.mkdir(parents=True, exist_ok=True)
     tmp_npz = out_npz.with_name(f".tmp_{out_npz.name}")
     np.savez_compressed(tmp_npz, **save_kwargs)
@@ -1178,11 +1238,18 @@ def select_taste_preset_on_internal_val(
             val_seen_artists.append(seen_a)
             val_test_tracks.append(te_t)
 
-    # Strip internal val users from training matrix before any hygiene or fitting
+    # Strip internal val users from training matrix before any hygiene or fitting.
+    # Because `a_*` has no aligned user-ID array to `t_*`, drop unaligned `a_*` rows
+    # and fit track-level CF (`use_artist_graph=False`) to guarantee 0% val-user leakage.
     val_tmp_dir = out_dir / "_internal_val_tmp"
     val_tmp_dir.mkdir(parents=True, exist_ok=True)
     train_only_raw = val_tmp_dir / "train_only_raw.npz"
-    _strip_users_from_npz(ug_npz, train_only_raw, val_mask)
+    _strip_users_from_npz(ug_npz, train_only_raw, val_mask, drop_unaligned_artist_graph=True)
+
+    with np.load(train_only_raw, allow_pickle=False) as d_chk:
+        assert len(d_chk["t_ptr"]) - 1 == int((~val_mask).sum()), "LEAKAGE: val users not stripped from t_*"
+        assert len(d_chk["a_ptr"]) - 1 == 0 and len(d_chk["a_idx"]) == 0, "LEAKAGE: unaligned a_* not cleared for val-select"
+        assert int(d_chk["train_user_pop"].sum()) == int(len(d_chk["t_idx"])), "LEAKAGE: train_user_pop not recomputed"
 
     vug = dict(np.load(w1_dir / "cache_ug1k_views.npz", allow_pickle=False))
     ug_audio_views = [vug["mu_s"], vug["mu_m"], vug["mert_s"], vug["clap2_s"], vug["omar_w"]]
@@ -1214,8 +1281,8 @@ def select_taste_preset_on_internal_val(
             ug_audio_views,
             ug_aud_side,
             ug_arts,
-            use_artist_graph=True,
-            artist_graph_weight=0.35,
+            use_artist_graph=False,
+            artist_graph_weight=0.0,
             ease_l2=25.0,
             woodbury_rank=384,
             svd_dim=256,
@@ -1258,11 +1325,14 @@ def select_taste_preset_on_internal_val(
 
     winner = max(val_scores.keys(), key=lambda k: val_scores[k]["internal_val_cf_cold_ndcg@20"])
     report = {
-        "schema_version": "wave3_internal_val_selection_v1",
+        "schema_version": "wave3_internal_val_selection_v2",
         "built_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "seed": seed,
         "n_val_users": len(val_train_items),
         "disjoint_from_test_users": True,
+        "artist_graph_stripped": True,
+        "use_artist_graph": False,
+        "zero_val_leakage_verified": True,
         "scores": val_scores,
         "selected_preset": winner,
         "wall_seconds": round(time.time() - t0, 1),
