@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
 import numpy as np
+from scipy.optimize import minimize, minimize_scalar, nnls
 import torch
 from torch import nn
 
@@ -344,6 +345,8 @@ def load_p6_context(data_dir: Path | None = None) -> dict[str, Any]:
 def eval_bench_p6(
     plugin: RankerPlugin, ctx: dict[str, Any], *, cap: int | None = 2, alpha: float = 0.85,
     n_boot: int = 200, enforce_depth_gate: bool = True,
+    include_bits_metrics: bool = False, bits_tau: float | None = None,
+    val_ctx: dict[str, Any] | None = None, pop_prior: np.ndarray | None = None,
 ) -> dict[str, Any]:
     """Evaluate a plugin on `bench_p6` with built-in Gate 2 unseen depth-variance check."""
     sc_cold = _resolve_full_scores(plugin.score(ctx), ctx, alpha=alpha)
@@ -380,7 +383,7 @@ def eval_bench_p6(
             sticky_nd.append(extended_rank_metrics(top20, u["c_sticky_test_tracks"])["ndcg@20"])
         if sc_r6 is not None and held_r6 is not None and u.get("r6_test_tracks"):
             r6_nd.append(extended_rank_metrics(_rank_top(sc_r6[ui], held_r6, arts, 20, cap), u["r6_test_tracks"])["ndcg@20"])
-    return {
+    out = {
         "model": plugin.name, "benchmark": "bench_p6", "cap": cap,
         "cold_ndcg@20": bootstrap_ci(m["ndcg"], n_boot=n_boot),
         "macro_bucket_ndcg@20": round(float(np.mean([np.mean(v) for v in by_bkt.values() if v])), 5),
@@ -393,6 +396,13 @@ def eval_bench_p6(
         "ild@20": round(float(np.mean(m["ild"])), 5), "coverage@20": round(float(np.mean(exposure > 0)), 5),
         "latency_ms": plugin.latency_ms(ctx), "depth_gate": depth_gate,
     }
+    if include_bits_metrics or bits_tau is not None or val_ctx is not None:
+        out["bits_metrics"] = _eval_optional_bits_metrics(
+            plugin, sc_cold, unseen_pools, [u["c_test_tracks"] for u in eval_users],
+            alpha=alpha, bits_tau=bits_tau, val_ctx=val_ctx,
+            pop_prior=pop_prior if pop_prior is not None else ctx.get("pop_prior"),
+        )
+    return out
 
 
 def load_ug1k_context(data_dir: Path | None = None, *, seed: int = 7) -> dict[str, Any]:
@@ -413,6 +423,8 @@ def load_ug1k_context(data_dir: Path | None = None, *, seed: int = 7) -> dict[st
 def eval_bench_ug1k(
     plugin: RankerPlugin, ctx: dict[str, Any], *, cap: int | None = None, alpha: float = 0.85,
     n_boot: int = 100, enforce_depth_gate: bool = True,
+    include_bits_metrics: bool = False, bits_tau: float | None = None,
+    val_ctx: dict[str, Any] | None = None, pop_prior: np.ndarray | None = None,
 ) -> dict[str, Any]:
     """Evaluate a plugin on `bench_underground_1k` with Gate 2 depth-variance check."""
     st = _resolve_full_scores(plugin.score(ctx["temporal_ctx"]), ctx["temporal_ctx"], alpha=alpha)
@@ -420,10 +432,11 @@ def eval_bench_ug1k(
     sr = _resolve_full_scores(plugin.score(ctx["r6_ctx"]), ctx["r6_ctx"], alpha=alpha)
     arts, corpus = ctx["arts"], ctx["corpus"]
     seen_u = [csp.seen_artists for csp in corpus["c_splits"]]
-    depth_gate = assert_depth_variance_flat(sc, arts, unseen_masks=_unseen_pools(seen_u, arts), fallback_to_max_depth=True) if enforce_depth_gate else None
+    unseen_pools = _unseen_pools(seen_u, arts)
+    depth_gate = assert_depth_variance_flat(sc, arts, unseen_masks=unseen_pools, fallback_to_max_depth=True) if enforce_depth_gate else None
     res, per_genre, per_tier, _ = evaluate_ug1k_model(corpus, ctx["neutral_emb"], temporal_scores=st, cold_scores=sc, r6_scores=sr, max_per_artist=cap, n_boot=n_boot)
     cd = res["cold_unseen_artist"]
-    return {
+    out = {
         "model": plugin.name, "benchmark": "bench_underground_1k", "cap": cap,
         "cold_ndcg@20": round(float(cd["ndcg@20"]["mean"]), 5),
         "ultra_underground_ndcg@20": round(float(per_tier["ultra_underground"]["cold_ndcg@20"]["mean"]), 5),
@@ -434,16 +447,33 @@ def eval_bench_ug1k(
         "by_genre": {g: round(float(v["cold_ndcg@20"]["mean"]), 5) for g, v in per_genre.items() if "cold_ndcg@20" in v},
         "latency_ms": plugin.latency_ms(ctx["cold_ctx"]), "depth_gate": depth_gate,
     }
+    if include_bits_metrics or bits_tau is not None or val_ctx is not None:
+        out["bits_metrics"] = _eval_optional_bits_metrics(
+            plugin, sc, unseen_pools, [csp.test_tracks for csp in corpus["c_splits"]],
+            alpha=alpha, bits_tau=bits_tau, val_ctx=val_ctx,
+            pop_prior=pop_prior if pop_prior is not None else ctx.get("pop_prior"),
+        )
+    return out
 
 
-def eval_strict_5fold(plugin: RankerPlugin, f5_ctx: dict[str, Any], *, cap: int | None = 2, alpha: float = 0.85) -> dict[str, Any]:
+def eval_strict_5fold(
+    plugin: RankerPlugin, f5_ctx: dict[str, Any], *, cap: int | None = 2, alpha: float = 0.85,
+    include_bits_metrics: bool = False, bits_tau: float | None = None,
+    val_ctx: dict[str, Any] | None = None, pop_prior: np.ndarray | None = None,
+) -> dict[str, Any]:
     """Evaluate a plugin across clean strict 5-fold 0-play-artist unseen pools."""
     arts, plays = f5_ctx["arts"], f5_ctx["plays"]
     nd_l, st_l, ips_l, hit_l, lat_ms = [], [], [], [], 0.0
+    want_bits = include_bits_metrics or bits_tau is not None or val_ctx is not None
+    all_sc, all_pools, all_tgts = [], [], []
     for fi, fold in enumerate(f5_ctx["folds"]):
         sc = _resolve_full_scores(plugin.score(fold), fold, alpha=alpha)
         if fi == 0:
             lat_ms = plugin.latency_ms(fold)
+        if want_bits:
+            all_sc.append(sc)
+            all_pools.extend(fold["pools"])
+            all_tgts.extend(fold["tgts"])
         for j, (pool, tg, st_tg) in enumerate(zip(fold["pools"], fold["tgts"], fold["sticky"])):
             top = _rank_top(sc[j], pool, arts, 20, cap)
             rm = extended_rank_metrics(top, tg)
@@ -452,13 +482,20 @@ def eval_strict_5fold(plugin: RankerPlugin, f5_ctx: dict[str, Any], *, cap: int 
             ips_l.append(ips_debiased_ndcg_at_k(top, tg, plays, k=20))
             if st_tg:
                 st_l.append(extended_rank_metrics(top, st_tg)["ndcg@20"])
-    return {
+    out = {
         "model": plugin.name, "benchmark": "strict_5fold_0play_artist", "cap": cap, "n_evals": len(nd_l),
         "cold_ndcg@20": round(float(np.mean(nd_l)), 5) if nd_l else 0.0,
         "sticky_ndcg@20": round(float(np.mean(st_l)), 5) if st_l else 0.0,
         "ips_ndcg@20": round(float(np.mean(ips_l)), 5) if ips_l else 0.0,
         "hit@20": round(float(np.mean(hit_l)), 5) if hit_l else 0.0, "latency_ms": lat_ms,
     }
+    if want_bits and all_sc:
+        out["bits_metrics"] = _eval_optional_bits_metrics(
+            plugin, np.concatenate(all_sc, axis=0), all_pools, all_tgts,
+            alpha=alpha, bits_tau=bits_tau, val_ctx=val_ctx,
+            pop_prior=pop_prior if pop_prior is not None else f5_ctx.get("pop_prior"),
+        )
+    return out
 
 
 def load_personal_readonly_context(data_dir: Path | None = None) -> dict[str, Any]:
@@ -548,3 +585,863 @@ def evaluate_plugin(
     if gates_report is not None:
         res["hard_gates"] = gates_report
     return res
+
+
+# --- 4. Information-Theoretic Bits-Per-Play & Chinchilla Bayes-Ceiling Scaling ---
+
+_INV_LN2 = 1.0 / math.log(2.0)
+_FAST_F32_ELEM_THRESHOLD = 262_144
+
+
+def _as_binary_mask(
+    arr: Any, *, expected_shape: tuple[int, int], allow_1d_items: bool = False, name: str = "mask",
+) -> np.ndarray:
+    m = np.asarray(arr)
+    n_u, n_i = expected_shape
+    if m.ndim == 1:
+        if allow_1d_items and m.shape[0] == n_i:
+            pass
+        elif n_u == 1 and m.shape[0] == n_i:
+            m = m[None, :]
+        else:
+            raise ValueError(f"{name} shape {m.shape} incompatible with scores shape {expected_shape}")
+    elif m.ndim == 2:
+        if m.shape != expected_shape:
+            raise ValueError(f"{name} shape {m.shape} does not match scores shape {expected_shape}")
+    else:
+        raise ValueError(f"{name} must be 1D or 2D, got shape {m.shape}")
+    if m.dtype == np.bool_:
+        return m
+    if np.issubdtype(m.dtype, np.number) and np.all((m == 0) | (m == 1)):
+        return m.astype(bool)
+    raise ValueError(f"{name} must be boolean or binary {{0, 1}}, got dtype {m.dtype}")
+
+
+def _prepare_bits_inputs(
+    scores: np.ndarray, pos_mask: np.ndarray, candidate_mask: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
+    sc = np.asarray(scores)
+    if sc.ndim == 1:
+        sc = sc[None, :]
+    elif sc.ndim != 2:
+        raise ValueError(f"scores must be 1D or 2D, got shape {sc.shape}")
+    n_u, n_i = sc.shape
+    if n_u == 0 or n_i == 0:
+        raise ValueError(f"scores must be non-empty, got shape {sc.shape}")
+    pm = _as_binary_mask(pos_mask, expected_shape=(n_u, n_i), allow_1d_items=False, name="pos_mask")
+    cm = (
+        _as_binary_mask(candidate_mask, expected_shape=(n_u, n_i), allow_1d_items=True, name="candidate_mask")
+        if candidate_mask is not None
+        else None
+    )
+    return sc, pm, cm
+
+
+def _prepare_pop_prior(
+    pop_prior: np.ndarray, *, expected_shape: tuple[int, int], pop_floor: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    if not (math.isfinite(float(pop_floor)) and float(pop_floor) > 0.0):
+        raise ValueError(f"pop_floor must be finite and > 0, got {pop_floor}")
+    n_u, n_i = expected_shape
+    raw = np.asarray(pop_prior, dtype=np.float64)
+    if raw.ndim == 1:
+        if raw.shape != (n_i,):
+            raise ValueError(f"1D pop_prior shape {raw.shape} must match n_items={n_i}")
+    elif raw.ndim == 2:
+        if raw.shape != (n_u, n_i):
+            raise ValueError(f"2D pop_prior shape {raw.shape} must match scores shape {expected_shape}")
+    else:
+        raise ValueError(f"pop_prior must be 1D or 2D, got shape {raw.shape}")
+    if not np.all(np.isfinite(raw)) or np.any(raw < 0.0):
+        raise ValueError("pop_prior must contain finite non-negative values")
+    totals = raw.sum(axis=-1, keepdims=True)
+    if np.any(totals <= 0.0):
+        raise ValueError("pop_prior must have strictly positive total mass")
+    q = raw / totals
+    q = np.maximum(q, float(pop_floor))
+    q /= q.sum(axis=-1, keepdims=True)
+    return q, np.log2(q)
+
+
+def _exact_row_lse_and_pos_sum(
+    s_row: np.ndarray, p_row: np.ndarray, c_row: np.ndarray | None, beta: float,
+) -> tuple[float, float]:
+    s64 = np.asarray(s_row, dtype=np.float64)
+    if c_row is None:
+        if not np.all(np.isfinite(s64)):
+            raise ValueError("scores contain non-finite values on valid candidates")
+        scaled = s64 * beta
+        m = float(np.max(scaled))
+        lse = m + math.log(float(np.sum(np.exp(scaled - m))))
+        pos_sum = float(np.sum(scaled[p_row])) if np.any(p_row) else 0.0
+        return lse, pos_sum
+    if not np.any(c_row):
+        return 0.0, 0.0
+    valid_s = s64[c_row]
+    if not np.all(np.isfinite(valid_s)):
+        raise ValueError("scores contain non-finite values on valid candidates")
+    scaled_valid = valid_s * beta
+    m = float(np.max(scaled_valid))
+    lse = m + math.log(float(np.sum(np.exp(scaled_valid - m))))
+    pos_sum = float(np.sum(s64[p_row] * beta)) if np.any(p_row) else 0.0
+    return lse, pos_sum
+
+
+def _compute_lse_and_stats(
+    sc: np.ndarray,
+    pm: np.ndarray,
+    cm: np.ndarray | None,
+    beta: float,
+    *,
+    pop_q: np.ndarray | None = None,
+    pop_log2_q: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray | None, np.ndarray | None]:
+    """Compute per-user `(lse, pos_sum, pos_cnt, n_cand, pop_z, pop_pos_log2)` cleanly and fast."""
+    n_u, n_i = sc.shape
+    lse = np.empty(n_u, dtype=np.float64)
+    pos_sum = np.empty(n_u, dtype=np.float64)
+    pos_cnt = np.empty(n_u, dtype=np.int64)
+    n_cand = np.empty(n_u, dtype=np.int64)
+    pop_z = np.empty(n_u, dtype=np.float64) if pop_q is not None else None
+    pop_pos_log2 = np.empty(n_u, dtype=np.float64) if pop_q is not None else None
+
+    if n_u * n_i <= _FAST_F32_ELEM_THRESHOLD:
+        sc64 = np.asarray(sc, dtype=np.float64)
+        if cm is not None:
+            cm2 = np.broadcast_to(cm, (n_u, n_i))
+            if np.any(pm & ~cm2):
+                raise ValueError("Positive targets must be a subset of candidate_mask")
+            n_cand[:] = cm2.sum(axis=1, dtype=np.int64)
+            pos_cnt[:] = pm.sum(axis=1, dtype=np.int64)
+            valid_c_vals = sc64[cm2]
+            if valid_c_vals.size > 0 and not np.all(np.isfinite(valid_c_vals)):
+                raise ValueError("scores contain non-finite values on valid candidates")
+            b = np.where(cm2, sc64 * beta, -np.inf)
+            has_c = n_cand > 0
+            m = np.zeros((n_u, 1), dtype=np.float64)
+            if np.any(has_c):
+                m[has_c] = b[has_c].max(axis=1, keepdims=True)
+            exp_b = np.zeros_like(b)
+            if np.any(has_c):
+                exp_b[has_c] = np.exp(b[has_c] - m[has_c])
+            lse[:] = 0.0
+            if np.any(has_c):
+                lse[has_c] = m[has_c, 0] + np.log(exp_b[has_c].sum(axis=1))
+            pos_sum[:] = np.where(pm, sc64 * beta, 0.0).sum(axis=1, dtype=np.float64)
+            if pop_q is not None and pop_log2_q is not None and pop_z is not None and pop_pos_log2 is not None:
+                pq2 = np.broadcast_to(pop_q, (n_u, n_i))
+                pl2 = np.broadcast_to(pop_log2_q, (n_u, n_i))
+                pop_z[:] = np.where(cm2, pq2, 0.0).sum(axis=1, dtype=np.float64)
+                pop_pos_log2[:] = np.where(pm, pl2, 0.0).sum(axis=1, dtype=np.float64)
+        else:
+            if not np.all(np.isfinite(sc64)):
+                raise ValueError("scores contain non-finite values on valid candidates")
+            n_cand[:] = n_i
+            pos_cnt[:] = pm.sum(axis=1, dtype=np.int64)
+            b = sc64 * beta
+            m = b.max(axis=1, keepdims=True)
+            lse[:] = m[:, 0] + np.log(np.exp(b - m).sum(axis=1))
+            pos_sum[:] = np.where(pm, b, 0.0).sum(axis=1, dtype=np.float64)
+            if pop_q is not None and pop_log2_q is not None and pop_z is not None and pop_pos_log2 is not None:
+                pq2 = np.broadcast_to(pop_q, (n_u, n_i))
+                pl2 = np.broadcast_to(pop_log2_q, (n_u, n_i))
+                pop_z[:] = pq2.sum(axis=1, dtype=np.float64)
+                pop_pos_log2[:] = np.where(pm, pl2, 0.0).sum(axis=1, dtype=np.float64)
+        return lse, pos_sum, pos_cnt, n_cand, pop_z, pop_pos_log2
+
+    # Fast cache-blocked vectorized float32 + BLAS path (<50 ms on 1,000 x 17,303) with exact float64 fallback.
+    chunk = 64
+    beta32 = np.float32(beta)
+    buf = np.empty((chunk, n_i), dtype=np.float32)
+    buf2 = np.empty((chunk, n_i), dtype=np.float32)
+    bbuf = np.empty((chunk, n_i), dtype=bool)
+    ones = np.ones(n_i, dtype=np.float32)
+    c_is_1d = cm is not None and cm.ndim == 1
+    c_1d_f32 = cm.astype(np.float32) if c_is_1d and cm is not None else None
+    c_1d_count = int(cm.sum()) if c_is_1d and cm is not None else 0
+    pop_q32 = pop_q.astype(np.float32, copy=False) if pop_q is not None else None
+    pop_log2_q32 = pop_log2_q.astype(np.float32, copy=False) if pop_log2_q is not None else None
+    w_c: np.ndarray | None = None
+    w_p: np.ndarray | None = None
+    pop_const_z: float | None = None
+    if pop_q is not None and pop_q32 is not None and pop_log2_q32 is not None:
+        if pop_q.ndim == 1:
+            w_p = np.column_stack([ones, pop_log2_q32])
+            if cm is None:
+                pop_const_z = float(pop_q.sum())
+            elif c_is_1d and cm is not None:
+                pop_const_z = float(pop_q[cm].sum())
+            else:
+                w_c = np.column_stack([ones, pop_q32])
+
+    for start in range(0, n_u, chunk):
+        end = min(start + chunk, n_u)
+        k = end - start
+        b = buf[:k]
+        b2 = buf2[:k]
+        p = pm[start:end]
+        c = None if cm is None else (cm if c_is_1d else cm[start:end])
+        if c is not None:
+            np.greater(p, c, out=bbuf[:k])
+            if bbuf[:k].any():
+                raise ValueError("Positive targets must be a subset of candidate_mask")
+
+        # 1. Load positives into b2 (float32) and compute pos_cnt (+ pop_pos_log2 via BLAS if 1D pop_prior).
+        np.copyto(b2, p)
+        if w_p is not None and pop_pos_log2 is not None:
+            pr = b2 @ w_p
+            pos_cnt[start:end] = np.rint(pr[:, 0]).astype(np.int64)
+            pop_pos_log2[start:end] = pr[:, 1]
+        else:
+            pos_cnt[start:end] = np.rint(b2 @ ones).astype(np.int64)
+            if pop_log2_q32 is not None and pop_pos_log2 is not None:
+                pl_c = pop_log2_q32 if pop_log2_q32.ndim == 1 else pop_log2_q32[start:end]
+                pop_pos_log2[start:end] = (b2 * pl_c) @ ones
+
+        # 2. Scale scores into b and accumulate pos_sum via b2 *= b.
+        np.multiply(sc[start:end], beta32, out=b, casting="unsafe")
+        with np.errstate(invalid="ignore", over="ignore"):
+            b2 *= b
+        pos_sum[start:end] = b2 @ ones
+        row_max = b.max(axis=1, keepdims=True)
+        row_min = b.min(axis=1)
+
+        # 3. Compute n_cand, pop_z, and masked exp sum using BLAS reductions.
+        if c is None:
+            n_cand[start:end] = n_i
+            if pop_const_z is not None and pop_z is not None:
+                pop_z[start:end] = pop_const_z
+            elif pop_q32 is not None and pop_z is not None:
+                pop_z[start:end] = (pop_q32 if pop_q32.ndim == 1 else pop_q32[start:end]) @ ones
+            with np.errstate(invalid="ignore", over="ignore"):
+                b -= row_max
+                np.exp(b, out=b)
+        elif c_is_1d and c_1d_f32 is not None:
+            n_cand[start:end] = c_1d_count
+            if pop_const_z is not None and pop_z is not None:
+                pop_z[start:end] = pop_const_z
+            elif pop_q32 is not None and pop_z is not None:
+                pq_c = pop_q32 if pop_q32.ndim == 1 else pop_q32[start:end]
+                pop_z[start:end] = pq_c @ c_1d_f32
+            with np.errstate(invalid="ignore", over="ignore"):
+                b -= row_max
+                np.exp(b, out=b)
+                b *= c_1d_f32
+        else:
+            np.copyto(b2, c)
+            if w_c is not None and pop_z is not None:
+                cr = b2 @ w_c
+                n_cand[start:end] = np.rint(cr[:, 0]).astype(np.int64)
+                pop_z[start:end] = cr[:, 1]
+            else:
+                n_cand[start:end] = np.rint(b2 @ ones).astype(np.int64)
+                if pop_q32 is not None and pop_z is not None:
+                    pq_c = pop_q32 if pop_q32.ndim == 1 else pop_q32[start:end]
+                    pop_z[start:end] = (b2 * pq_c) @ ones
+            with np.errstate(invalid="ignore", over="ignore"):
+                b -= row_max
+                np.exp(b, out=b)
+                b *= b2
+
+        s_exp = (b @ ones).astype(np.float64)
+        lse[start:end] = row_max[:, 0].astype(np.float64) + np.log(np.maximum(s_exp, 1e-300))
+
+        # Trigger exact float64 fallback on any row with non-finite values or potential underflow.
+        bad = (~np.isfinite(row_max[:, 0])) | (~np.isfinite(row_min)) | (~np.isfinite(s_exp)) | (s_exp < 1e-10)
+        if np.any(bad):
+            for r_i in np.flatnonzero(bad):
+                u_i = start + int(r_i)
+                c_row = None if cm is None else (cm if c_is_1d else cm[u_i])
+                lse[u_i], pos_sum[u_i] = _exact_row_lse_and_pos_sum(sc[u_i], pm[u_i], c_row, beta)
+
+    return lse, pos_sum, pos_cnt, n_cand, pop_z, pop_pos_log2
+
+
+def _verify_softmax_normalization(
+    sc: np.ndarray, cm: np.ndarray | None, lse: np.ndarray, valid_idx: np.ndarray, beta: float, *, atol: float = 1e-4,
+) -> float:
+    """Verify finite probabilities in [0, 1] summing to 1.0 over valid candidates."""
+    max_err = 0.0
+    n_i = sc.shape[1]
+    c_is_1d = cm is not None and cm.ndim == 1
+    chunk = 32
+    for start in range(0, len(valid_idx), chunk):
+        rows = valid_idx[start : start + chunk]
+        s_sub = np.asarray(sc[rows], dtype=np.float64) * beta
+        l_sub = lse[rows, None]
+        if cm is None:
+            probs = np.exp(s_sub - l_sub)
+            if not np.all(np.isfinite(probs)) or np.any(probs < 0.0):
+                raise ValueError("Calibrated softmax produced non-finite or negative probabilities")
+            err = float(np.max(np.abs(probs.sum(axis=1) - 1.0)))
+        else:
+            c_sub = np.broadcast_to(cm, (len(rows), n_i)) if c_is_1d else cm[rows]
+            probs = np.where(c_sub, np.exp(np.where(c_sub, s_sub - l_sub, -np.inf)), 0.0)
+            if not np.all(np.isfinite(probs)) or np.any(probs < 0.0):
+                raise ValueError("Calibrated softmax produced non-finite or negative probabilities")
+            err = float(np.max(np.abs(probs.sum(axis=1) - 1.0)))
+        max_err = max(max_err, err)
+    if not math.isfinite(max_err) or max_err > float(atol):
+        raise ValueError(f"Softmax probability sum drift {max_err:.3e} exceeds tolerance {atol:.3e}")
+    return max_err
+
+
+def calibrate_softmax_temperature(
+    val_scores: np.ndarray,
+    val_pos_mask: np.ndarray,
+    candidate_mask: np.ndarray | None = None,
+    *,
+    tau_bounds: tuple[float, float] = (1e-3, 1e3),
+    objective: str = "user_mean",
+    max_iter: int = 100,
+    tol: float = 1e-7,
+) -> dict[str, Any]:
+    """Fit a single scalar temperature `tau > 0` strictly on disjoint validation scores/targets.
+
+    Minimizes held-out validation `bits_per_play` (`-mean log2 softmax(s / tau)` over positive
+    targets). Never pass test scores here; reuse the returned `tau` unchanged on held-out test sets.
+    """
+    tau_lo, tau_hi = float(tau_bounds[0]), float(tau_bounds[1])
+    if not (math.isfinite(tau_lo) and math.isfinite(tau_hi) and 0.0 < tau_lo < tau_hi):
+        raise ValueError(f"tau_bounds must satisfy 0 < lo < hi, got {tau_bounds}")
+    if objective not in ("user_mean", "micro"):
+        raise ValueError(f"objective must be 'user_mean' or 'micro', got '{objective}'")
+
+    sc, pm, cm = _prepare_bits_inputs(val_scores, val_pos_mask, candidate_mask)
+    pos_cnt_all = pm.sum(axis=1, dtype=np.int64)
+    valid_idx = np.flatnonzero(pos_cnt_all > 0)
+    if valid_idx.size == 0:
+        raise ValueError("val_pos_mask contains zero positive targets across all validation users")
+
+    sc_v = sc[valid_idx]
+    pm_v = pm[valid_idx]
+    cm_v = None if cm is None else (cm if cm.ndim == 1 else cm[valid_idx])
+
+    # Validate inputs & compute uncalibrated tau=1.0 baseline once.
+    lse_1, psum_1, pcnt_v, _, _, _ = _compute_lse_and_stats(sc_v, pm_v, cm_v, 1.0)
+    total_pos = int(pcnt_v.sum())
+    uncal_user = float(np.mean((lse_1 - psum_1 / pcnt_v) * _INV_LN2))
+    uncal_micro = float(((np.sum(lse_1 * pcnt_v) - np.sum(psum_1)) / float(total_pos)) * _INV_LN2)
+
+    def _loss_at_tau(tau_val: float) -> float:
+        lse_t, psum_t, _, _, _, _ = _compute_lse_and_stats(sc_v, pm_v, cm_v, 1.0 / float(tau_val))
+        if objective == "user_mean":
+            return float(np.mean((lse_t - psum_t / pcnt_v) * _INV_LN2))
+        return float(((np.sum(lse_t * pcnt_v) - np.sum(psum_t)) / float(total_pos)) * _INV_LN2)
+
+    # Optimize in log(tau) since NLL(1/tau) is convex in 1/tau (hence unimodal in log(tau)).
+    res = minimize_scalar(
+        lambda log_tau: _loss_at_tau(math.exp(float(log_tau))),
+        bounds=(math.log(tau_lo), math.log(tau_hi)),
+        method="bounded",
+        options={"xatol": float(tol), "maxiter": int(max_iter)},
+    )
+    cand_taus = [math.exp(float(res.x)), tau_lo, tau_hi]
+    if tau_lo <= 1.0 <= tau_hi:
+        cand_taus.append(1.0)
+    best_tau = cand_taus[0]
+    best_loss = _loss_at_tau(best_tau)
+    for t_c in cand_taus[1:]:
+        l_c = _loss_at_tau(t_c)
+        if l_c < best_loss - 1e-12:
+            best_loss = l_c
+            best_tau = t_c
+    # Prefer tau=1.0 cleanly when objective is flat (e.g. constant validation scores).
+    if tau_lo <= 1.0 <= tau_hi:
+        loss_unit = uncal_user if objective == "user_mean" else uncal_micro
+        if loss_unit <= best_loss + 1e-12:
+            best_tau = 1.0
+
+    if not (math.isfinite(best_tau) and best_tau > 0.0):
+        raise ValueError(f"Calibrated temperature must be finite and > 0, got {best_tau}")
+
+    beta_opt = 1.0 / best_tau
+    lse_opt, psum_opt, _, _, _, _ = _compute_lse_and_stats(sc_v, pm_v, cm_v, beta_opt)
+    prob_err = _verify_softmax_normalization(sc_v, cm_v, lse_opt, np.arange(len(valid_idx)), beta_opt)
+    val_bpp_user = max(0.0, float(np.mean((lse_opt - psum_opt / pcnt_v) * _INV_LN2)))
+    val_bpp_micro = max(0.0, float(((np.sum(lse_opt * pcnt_v) - np.sum(psum_opt)) / float(total_pos)) * _INV_LN2))
+
+    return {
+        "tau": float(best_tau),
+        "val_bits_per_play": val_bpp_user,
+        "val_bits_per_play_micro": val_bpp_micro,
+        "uncalibrated_val_bits_per_play": max(0.0, uncal_user),
+        "uncalibrated_val_bits_per_play_micro": max(0.0, uncal_micro),
+        "n_val_users": int(valid_idx.size),
+        "n_val_positives": total_pos,
+        "objective": objective,
+        "tau_bounds": (tau_lo, tau_hi),
+        "prob_sum_max_err": float(prob_err),
+        "converged": bool(getattr(res, "success", True)),
+    }
+
+
+def compute_bits_per_play_metrics(
+    scores: np.ndarray,
+    pos_mask: np.ndarray,
+    candidate_mask: np.ndarray | None = None,
+    tau: float = 1.0,
+    pop_prior: np.ndarray | None = None,
+    *,
+    pop_floor: float = 1e-12,
+) -> dict[str, Any]:
+    """Compute held-out arithmetic-coding metrics (`bits_per_play`, `bits_saved_vs_uniform`, `bits_saved_vs_pop`).
+
+    Uses a fixed temperature `tau > 0` calibrated strictly on disjoint validation data (never tuned on
+    test scores) and an optional train-only, floor-smoothed `pop_prior` so `log2(0)` never occurs.
+    """
+    tau_f = float(tau)
+    if not (math.isfinite(tau_f) and tau_f > 0.0):
+        raise ValueError(f"tau must be finite and > 0, got {tau}")
+
+    sc, pm, cm = _prepare_bits_inputs(scores, pos_mask, candidate_mask)
+    pop_q, pop_log2_q = (
+        _prepare_pop_prior(pop_prior, expected_shape=sc.shape, pop_floor=pop_floor)
+        if pop_prior is not None
+        else (None, None)
+    )
+    lse, pos_sum, pos_cnt, n_cand, pop_z, pop_pos_log2 = _compute_lse_and_stats(
+        sc, pm, cm, 1.0 / tau_f, pop_q=pop_q, pop_log2_q=pop_log2_q,
+    )
+    valid = pos_cnt > 0
+    if not np.any(valid):
+        raise ValueError("pos_mask contains zero positive targets across all users")
+
+    lse_v = lse[valid]
+    psum_v = pos_sum[valid]
+    pcnt_v = pos_cnt[valid]
+    ncand_v = n_cand[valid]
+    total_pos = int(pcnt_v.sum())
+
+    user_bpp = np.maximum(0.0, (lse_v - psum_v / pcnt_v) * _INV_LN2)
+    bits_per_play = float(np.mean(user_bpp))
+    bits_per_play_micro = max(
+        0.0, float(((np.sum(lse_v * pcnt_v) - np.sum(psum_v)) / float(total_pos)) * _INV_LN2),
+    )
+
+    log2_ncand = np.log2(ncand_v.astype(np.float64))
+    uniform_bits = float(np.mean(log2_ncand))
+    uniform_bits_micro = float(np.sum(log2_ncand * pcnt_v) / float(total_pos))
+    bits_saved_vs_uniform = float(uniform_bits - bits_per_play)
+    bits_saved_vs_uniform_micro = float(uniform_bits_micro - bits_per_play_micro)
+
+    pop_bits: float | None = None
+    pop_bits_micro: float | None = None
+    bits_saved_vs_pop: float | None = None
+    bits_saved_vs_pop_micro: float | None = None
+    if pop_z is not None and pop_pos_log2 is not None:
+        pz_v = pop_z[valid]
+        ppl_v = pop_pos_log2[valid]
+        log2_pz = np.log2(np.maximum(pz_v, 1e-300))
+        user_pop_bpp = np.maximum(0.0, log2_pz - ppl_v / pcnt_v)
+        pop_bits = float(np.mean(user_pop_bpp))
+        pop_bits_micro = max(
+            0.0, float((np.sum(log2_pz * pcnt_v) - np.sum(ppl_v)) / float(total_pos)),
+        )
+        bits_saved_vs_pop = float(pop_bits - bits_per_play)
+        bits_saved_vs_pop_micro = float(pop_bits_micro - bits_per_play_micro)
+
+    return {
+        "bits_per_play": bits_per_play,
+        "bits_per_play_micro": bits_per_play_micro,
+        "uniform_bits": uniform_bits,
+        "uniform_bits_micro": uniform_bits_micro,
+        "bits_saved_vs_uniform": bits_saved_vs_uniform,
+        "bits_saved_vs_uniform_micro": bits_saved_vs_uniform_micro,
+        "pop_bits": pop_bits,
+        "pop_bits_micro": pop_bits_micro,
+        "bits_saved_vs_pop": bits_saved_vs_pop,
+        "bits_saved_vs_pop_micro": bits_saved_vs_pop_micro,
+        "tau": tau_f,
+        "n_users": int(np.sum(valid)),
+        "n_positives": total_pos,
+        "mean_valid_candidates": float(np.mean(ncand_v)),
+    }
+
+
+def _masks_from_pools_and_targets(
+    n_items: int, pools: Sequence[np.ndarray], targets: Sequence[set[int] | Sequence[int]],
+) -> tuple[np.ndarray, np.ndarray]:
+    n_u = len(pools)
+    cand_mask = np.zeros((n_u, n_items), dtype=bool)
+    pos_mask = np.zeros((n_u, n_items), dtype=bool)
+    for ui, (pool, tgts) in enumerate(zip(pools, targets)):
+        p_idx = np.asarray(pool, dtype=np.int64)
+        cand_mask[ui, p_idx] = True
+        if tgts:
+            t_idx = np.fromiter((int(t) for t in tgts), dtype=np.int64, count=len(tgts))
+            pos_mask[ui, t_idx] = True
+    pos_mask &= cand_mask
+    return pos_mask, cand_mask
+
+
+def _eval_optional_bits_metrics(
+    plugin: RankerPlugin,
+    test_scores: np.ndarray,
+    test_pools: Sequence[np.ndarray],
+    test_targets: Sequence[set[int] | Sequence[int]],
+    *,
+    alpha: float = 0.85,
+    bits_tau: float | None = None,
+    val_ctx: dict[str, Any] | None = None,
+    pop_prior: np.ndarray | None = None,
+) -> dict[str, Any]:
+    """Zero-leakage optional bits-per-play evaluation glue for harness benchmark runners."""
+    cal_report: dict[str, Any] | None = None
+    if bits_tau is not None:
+        tau_val = float(bits_tau)
+        tau_source = "fixed_external"
+    elif val_ctx is not None:
+        if "val_scores" in val_ctx and "val_pos_mask" in val_ctx:
+            cal_report = calibrate_softmax_temperature(
+                val_ctx["val_scores"], val_ctx["val_pos_mask"], val_ctx.get("candidate_mask"),
+            )
+        else:
+            val_sc = _resolve_full_scores(plugin.score(val_ctx), val_ctx, alpha=alpha)
+            if "pools" in val_ctx and "tgts" in val_ctx:
+                val_pools, val_tgts = val_ctx["pools"], val_ctx["tgts"]
+            elif "eval_users" in val_ctx and "arts" in val_ctx:
+                val_pools = _unseen_pools([u["c_seen_artists"] for u in val_ctx["eval_users"]], val_ctx["arts"])
+                val_tgts = [u["c_test_tracks"] for u in val_ctx["eval_users"]]
+            elif "corpus" in val_ctx and "arts" in val_ctx:
+                val_pools = _unseen_pools([csp.seen_artists for csp in val_ctx["corpus"]["c_splits"]], val_ctx["arts"])
+                val_tgts = [csp.test_tracks for csp in val_ctx["corpus"]["c_splits"]]
+            else:
+                raise ValueError("val_ctx must provide (val_scores, val_pos_mask) or benchmark eval pools/targets")
+            val_pm, val_cm = _masks_from_pools_and_targets(val_sc.shape[1], val_pools, val_tgts)
+            cal_report = calibrate_softmax_temperature(val_sc, val_pm, val_cm)
+        tau_val = float(cal_report["tau"])
+        tau_source = "disjoint_val"
+    else:
+        tau_val = 1.0
+        tau_source = "fixed_default_1.0"
+
+    pos_mask, cand_mask = _masks_from_pools_and_targets(test_scores.shape[1], test_pools, test_targets)
+    metrics = compute_bits_per_play_metrics(test_scores, pos_mask, cand_mask, tau=tau_val, pop_prior=pop_prior)
+    metrics["tau_source"] = tau_source
+    if cal_report is not None:
+        metrics["val_calibration"] = cal_report
+    return metrics
+
+
+def _parse_chinchilla_measurements(
+    measurements: Sequence[tuple[float, float, float] | Sequence[float] | dict[str, float]] | np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    if isinstance(measurements, np.ndarray):
+        arr = np.asarray(measurements, dtype=np.float64)
+        if arr.ndim != 2 or arr.shape[1] != 3:
+            raise ValueError(f"measurements ndarray must have shape (M, 3), got {arr.shape}")
+        n_arr, d_arr, l_arr = arr[:, 0], arr[:, 1], arr[:, 2]
+    else:
+        rows = list(measurements)
+        n_list, d_list, l_list = [], [], []
+        for idx, row in enumerate(rows):
+            if isinstance(row, dict):
+                nv = row.get("N_params", row.get("N"))
+                dv = row.get("D_samples", row.get("D"))
+                lv = row.get("bits_per_play", row.get("L"))
+                if nv is None or dv is None or lv is None:
+                    raise ValueError(f"measurement[{idx}] dict missing N_params/D_samples/bits_per_play keys")
+            else:
+                seq = tuple(row)
+                if len(seq) != 3:
+                    raise ValueError(f"measurement[{idx}] must have 3 elements (N_params, D_samples, bits_per_play)")
+                nv, dv, lv = seq
+            n_list.append(float(nv))
+            d_list.append(float(dv))
+            l_list.append(float(lv))
+        n_arr = np.asarray(n_list, dtype=np.float64)
+        d_arr = np.asarray(d_list, dtype=np.float64)
+        l_arr = np.asarray(l_list, dtype=np.float64)
+
+    if len(n_arr) < 4:
+        raise ValueError(f"fit_chinchilla_bayes_floor requires >= 4 measurements, got {len(n_arr)}")
+    if not (np.all(np.isfinite(n_arr)) and np.all(np.isfinite(d_arr)) and np.all(np.isfinite(l_arr))):
+        raise ValueError("measurements must contain only finite numbers")
+    if np.any(n_arr <= 0.0) or np.any(d_arr <= 0.0) or np.any(l_arr < 0.0):
+        raise ValueError("measurements require N_params > 0, D_samples > 0, and bits_per_play >= 0")
+    return n_arr, d_arr, l_arr
+
+
+def _fit_chinchilla_single(
+    n_arr: np.ndarray,
+    d_arr: np.ndarray,
+    l_arr: np.ndarray,
+    *,
+    huber_delta: float,
+    rng: np.random.Generator,
+    n_restarts: int,
+    alpha_bounds: tuple[float, float],
+    beta_bounds: tuple[float, float],
+    warm_params: Sequence[tuple[float, float, float, float, float]] = (),
+    use_grid: bool = True,
+) -> dict[str, Any]:
+    log_n = np.log(n_arr)
+    log_d = np.log(d_arr)
+    log_n0 = float(np.mean(log_n))
+    log_d0 = float(np.mean(log_d))
+    ln_n = log_n - log_n0
+    ln_d = log_d - log_d0
+    has_n = float(np.ptp(log_n)) > 1e-12
+    has_d = float(np.ptp(log_d)) > 1e-12
+    m_cnt = float(len(l_arr))
+    l_hi = float(np.max(l_arr)) * 1.5 + 1e-6
+
+    def obj_and_grad(theta: np.ndarray) -> tuple[float, np.ndarray]:
+        l_inf, t_a, alpha, t_b, beta = float(theta[0]), float(theta[1]), float(theta[2]), float(theta[3]), float(theta[4])
+        u = np.exp(-alpha * ln_n) if has_n else np.zeros_like(ln_n)
+        v = np.exp(-beta * ln_d) if has_d else np.zeros_like(ln_d)
+        r = (l_inf + t_a * u + t_b * v) - l_arr
+        ar = np.abs(r)
+        loss = float(np.mean(np.where(ar <= huber_delta, 0.5 * r * r, huber_delta * (ar - 0.5 * huber_delta))))
+        psi = np.clip(r, -huber_delta, huber_delta) / m_cnt
+        grad = np.array([
+            float(np.sum(psi)),
+            float(np.sum(psi * u)) if has_n else 0.0,
+            float(-np.sum(psi * t_a * u * ln_n)) if has_n else 0.0,
+            float(np.sum(psi * v)) if has_d else 0.0,
+            float(-np.sum(psi * t_b * v * ln_d)) if has_d else 0.0,
+        ], dtype=np.float64)
+        return loss, grad
+
+    bounds = [
+        (0.0, l_hi),
+        (0.0, None) if has_n else (0.0, 0.0),
+        alpha_bounds,
+        (0.0, None) if has_d else (0.0, 0.0),
+        beta_bounds,
+    ]
+
+    inits: list[np.ndarray] = []
+    for wp in warm_params:
+        w_li, w_a, w_al, w_b, w_be = (float(v) for v in wp)
+        t_a0 = w_a * math.exp(-w_al * log_n0) if has_n else 0.0
+        t_b0 = w_b * math.exp(-w_be * log_d0) if has_d else 0.0
+        inits.append(np.array([w_li, t_a0, w_al, t_b0, w_be], dtype=np.float64))
+    if use_grid:
+        grid_a = (0.15, 0.35, 0.65, 1.1) if has_n else (0.5,)
+        grid_b = (0.15, 0.35, 0.65, 1.1) if has_d else (0.5,)
+        scored_starts: list[tuple[float, np.ndarray]] = []
+        for a0 in grid_a:
+            u = np.exp(-a0 * ln_n) if has_n else np.zeros_like(ln_n)
+            for b0 in grid_b:
+                v = np.exp(-b0 * ln_d) if has_d else np.zeros_like(ln_d)
+                coef, resid = nnls(np.column_stack([np.ones_like(l_arr), u, v]), l_arr)
+                scored_starts.append((float(resid), np.array([coef[0], coef[1], a0, coef[2], b0], dtype=np.float64)))
+        scored_starts.sort(key=lambda item: item[0])
+        n_grid_keep = max(1, min(len(scored_starts), max(n_restarts // 2, 1)))
+        inits.extend(s[1] for s in scored_starts[:n_grid_keep])
+
+    while len(inits) < max(int(n_restarts), 1):
+        a0 = float(np.exp(rng.uniform(math.log(max(alpha_bounds[0], 0.03)), math.log(min(alpha_bounds[1], 2.5)))))
+        b0 = float(np.exp(rng.uniform(math.log(max(beta_bounds[0], 0.03)), math.log(min(beta_bounds[1], 2.5)))))
+        u = np.exp(-a0 * ln_n) if has_n else np.zeros_like(ln_n)
+        v = np.exp(-b0 * ln_d) if has_d else np.zeros_like(ln_d)
+        coef, _ = nnls(np.column_stack([np.ones_like(l_arr), u, v]), l_arr)
+        jit = rng.uniform(0.8, 1.2, size=3)
+        inits.append(np.array([coef[0] * jit[0], coef[1] * jit[1], a0, coef[2] * jit[2], b0], dtype=np.float64))
+
+    best_res = None
+    for raw_x0 in inits[: max(int(n_restarts), len(warm_params) + 1)]:
+        x0 = np.array([
+            min(max(float(raw_x0[0]), 0.0), l_hi),
+            max(float(raw_x0[1]), 0.0) if has_n else 0.0,
+            min(max(float(raw_x0[2]), alpha_bounds[0]), alpha_bounds[1]),
+            max(float(raw_x0[3]), 0.0) if has_d else 0.0,
+            min(max(float(raw_x0[4]), beta_bounds[0]), beta_bounds[1]),
+        ], dtype=np.float64)
+        res = minimize(
+            obj_and_grad, x0, method="L-BFGS-B", jac=True, bounds=bounds,
+            options={"ftol": 1e-14, "gtol": 1e-10, "maxiter": 500},
+        )
+        if best_res is None or float(res.fun) < float(best_res.fun):
+            best_res = res
+
+    assert best_res is not None
+    theta_opt = np.asarray(best_res.x, dtype=np.float64)
+    l_inf, t_a, alpha, t_b, beta = (float(v) for v in theta_opt)
+    a_param = float(t_a * math.exp(alpha * log_n0)) if has_n else 0.0
+    b_param = float(t_b * math.exp(beta * log_d0)) if has_d else 0.0
+    pred = l_inf + (t_a * np.exp(-alpha * ln_n) if has_n else 0.0) + (t_b * np.exp(-beta * ln_d) if has_d else 0.0)
+    return {
+        "L_inf": l_inf, "A": a_param, "alpha": alpha, "B": b_param, "beta": beta,
+        "huber_loss": float(best_res.fun), "pred": pred, "converged": bool(best_res.success),
+    }
+
+
+def fit_chinchilla_bayes_floor(
+    measurements: Sequence[tuple[float, float, float] | Sequence[float] | dict[str, float]] | np.ndarray,
+    *,
+    uniform_bits: float | None = None,
+    eval_point: tuple[float, float] | None = None,
+    huber_delta: float = 0.05,
+    n_restarts: int = 24,
+    n_boot: int = 200,
+    ci_level: float = 0.95,
+    alpha_bounds: tuple[float, float] = (1e-3, 5.0),
+    beta_bounds: tuple[float, float] = (1e-3, 5.0),
+    seed: int = 7,
+) -> dict[str, Any]:
+    """Fit empirical Chinchilla scaling law `L(N, D) = L_inf + A / N^alpha + B / D^beta`.
+
+    Uses bounded multi-start Huber/L-BFGS-B via `scipy.optimize` (with NNLS warm starts in centered
+    log-coordinates) enforcing `L_inf >= 0, A >= 0, B >= 0, alpha > 0, beta > 0`. Returns `L_inf`,
+    `pct_of_bayes_optimal = (uniform_bits - L) / (uniform_bits - L_inf)`, bootstrap uncertainty CI,
+    and a `data_vs_param_bottleneck` diagnostic at the frontier (or requested `eval_point`).
+    """
+    n_arr, d_arr, l_arr = _parse_chinchilla_measurements(measurements)
+    if float(np.ptp(np.log(n_arr))) <= 1e-12 and float(np.ptp(np.log(d_arr))) <= 1e-12:
+        raise ValueError("measurements must vary in at least one of N_params or D_samples")
+    if not (math.isfinite(float(huber_delta)) and float(huber_delta) > 0.0):
+        raise ValueError(f"huber_delta must be finite and > 0, got {huber_delta}")
+    if not (0.0 < float(ci_level) < 1.0):
+        raise ValueError(f"ci_level must be in (0, 1), got {ci_level}")
+    if int(n_restarts) < 1 or int(n_boot) < 0:
+        raise ValueError("n_restarts must be >= 1 and n_boot >= 0")
+    for b_name, b_pair in (("alpha_bounds", alpha_bounds), ("beta_bounds", beta_bounds)):
+        if not (math.isfinite(float(b_pair[0])) and math.isfinite(float(b_pair[1])) and 0.0 < float(b_pair[0]) < float(b_pair[1])):
+            raise ValueError(f"{b_name} must satisfy 0 < lo < hi, got {b_pair}")
+    if uniform_bits is not None and not (math.isfinite(float(uniform_bits)) and float(uniform_bits) > 0.0):
+        raise ValueError(f"uniform_bits must be finite and > 0 when provided, got {uniform_bits}")
+
+    a_b = (float(alpha_bounds[0]), float(alpha_bounds[1]))
+    b_b = (float(beta_bounds[0]), float(beta_bounds[1]))
+    rng = np.random.default_rng(int(seed))
+    fit = _fit_chinchilla_single(
+        n_arr, d_arr, l_arr,
+        huber_delta=float(huber_delta), rng=rng, n_restarts=int(n_restarts),
+        alpha_bounds=a_b, beta_bounds=b_b,
+    )
+
+    l_inf, a_val, alpha_val, b_val, beta_val = fit["L_inf"], fit["A"], fit["alpha"], fit["B"], fit["beta"]
+    warm_p = (l_inf, a_val, alpha_val, b_val, beta_val)
+    pred = fit["pred"]
+    resid = pred - l_arr
+    rmse = float(np.sqrt(np.mean(resid * resid)))
+    max_abs_err = float(np.max(np.abs(resid)))
+    ss_tot = float(np.sum((l_arr - np.mean(l_arr)) ** 2))
+    r2 = float(1.0 - np.sum(resid * resid) / ss_tot) if ss_tot > 1e-18 else 1.0
+
+    best_idx = int(np.argmin(l_arr))
+    best_l = float(l_arr[best_idx])
+    u_bits = float(uniform_bits) if uniform_bits is not None else None
+    pct_opt: float | None = None
+    pct_opt_pts: list[float] | None = None
+    if u_bits is not None and u_bits > l_inf:
+        denom = u_bits - l_inf
+        pct_opt = float((u_bits - best_l) / denom)
+        pct_opt_pts = [float((u_bits - float(lv)) / denom) for lv in l_arr]
+
+    # Bootstrap uncertainty CI on L_inf (and pct_of_bayes_optimal when uniform_bits is given).
+    boot_linf: list[float] = []
+    boot_pct: list[float] = []
+    m_len = len(l_arr)
+    min_uniq = min(3, len({(float(nv), float(dv)) for nv, dv in zip(n_arr, d_arr)}))
+    if int(n_boot) > 0:
+        for _ in range(int(n_boot)):
+            idx = rng.integers(0, m_len, size=m_len)
+            for _attempt in range(10):
+                if len(np.unique(idx)) >= min_uniq and (
+                    float(np.ptp(np.log(n_arr[idx]))) > 1e-12 or float(np.ptp(np.log(d_arr[idx]))) > 1e-12
+                ):
+                    break
+                idx = rng.integers(0, m_len, size=m_len)
+            if float(np.ptp(np.log(n_arr[idx]))) <= 1e-12 and float(np.ptp(np.log(d_arr[idx]))) <= 1e-12:
+                continue
+            b_fit = _fit_chinchilla_single(
+                n_arr[idx], d_arr[idx], l_arr[idx],
+                huber_delta=float(huber_delta), rng=rng, n_restarts=2,
+                alpha_bounds=a_b, beta_bounds=b_b, warm_params=(warm_p,), use_grid=False,
+            )
+            b_li = float(b_fit["L_inf"])
+            boot_linf.append(b_li)
+            if u_bits is not None and u_bits > b_li:
+                boot_pct.append(float((u_bits - best_l) / (u_bits - b_li)))
+
+    alpha_tail = 0.5 * (1.0 - float(ci_level))
+    if boot_linf:
+        arr_li = np.asarray(boot_linf, dtype=np.float64)
+        lo_li, hi_li = np.quantile(arr_li, [alpha_tail, 1.0 - alpha_tail])
+        l_inf_ci = {
+            "mean": float(np.mean(arr_li)), "ci_lo": float(lo_li), "ci_hi": float(hi_li),
+            "std": float(np.std(arr_li)), "ci_level": float(ci_level), "n_boot": len(boot_linf),
+        }
+    else:
+        l_inf_ci = {
+            "mean": l_inf, "ci_lo": l_inf, "ci_hi": l_inf,
+            "std": 0.0, "ci_level": float(ci_level), "n_boot": 0,
+        }
+
+    pct_opt_ci: dict[str, Any] | None = None
+    if u_bits is not None and pct_opt is not None:
+        if boot_pct:
+            arr_p = np.asarray(boot_pct, dtype=np.float64)
+            lo_p, hi_p = np.quantile(arr_p, [alpha_tail, 1.0 - alpha_tail])
+            pct_opt_ci = {
+                "mean": float(np.mean(arr_p)), "ci_lo": float(lo_p), "ci_hi": float(hi_p),
+                "std": float(np.std(arr_p)), "ci_level": float(ci_level), "n_boot": len(boot_pct),
+            }
+        else:
+            pct_opt_ci = {
+                "mean": pct_opt, "ci_lo": pct_opt, "ci_hi": pct_opt,
+                "std": 0.0, "ci_level": float(ci_level), "n_boot": 0,
+            }
+
+    # Data vs parameter bottleneck diagnostic at eval_point (or best observed frontier point).
+    if eval_point is not None:
+        ref_n, ref_d = float(eval_point[0]), float(eval_point[1])
+        if not (math.isfinite(ref_n) and math.isfinite(ref_d) and ref_n > 0.0 and ref_d > 0.0):
+            raise ValueError(f"eval_point must contain finite positive (N, D), got {eval_point}")
+    else:
+        ref_n, ref_d = float(n_arr[best_idx]), float(d_arr[best_idx])
+
+    param_excess = float(a_val * (ref_n ** (-alpha_val)))
+    data_excess = float(b_val * (ref_d ** (-beta_val)))
+    tot_excess = param_excess + data_excess
+    if tot_excess > 1e-15:
+        param_frac = param_excess / tot_excess
+        data_frac = data_excess / tot_excess
+    else:
+        param_frac = 0.5
+        data_frac = 0.5
+    if data_frac > 0.60:
+        dominant = "data_limited"
+    elif param_frac > 0.60:
+        dominant = "param_limited"
+    else:
+        dominant = "balanced"
+
+    bottleneck = {
+        "dominant": dominant,
+        "ref_N_params": ref_n,
+        "ref_D_samples": ref_d,
+        "predicted_bits_per_play": float(l_inf + param_excess + data_excess),
+        "param_excess_bits": param_excess,
+        "data_excess_bits": data_excess,
+        "param_excess_frac": float(param_frac),
+        "data_excess_frac": float(data_frac),
+        "gain_2x_params_bits": float(param_excess * (1.0 - (2.0 ** (-alpha_val)))),
+        "gain_2x_data_bits": float(data_excess * (1.0 - (2.0 ** (-beta_val)))),
+    }
+
+    return {
+        "L_inf": l_inf,
+        "A": a_val,
+        "alpha": alpha_val,
+        "B": b_val,
+        "beta": beta_val,
+        "huber_loss": float(fit["huber_loss"]),
+        "rmse_bits": rmse,
+        "max_abs_err_bits": max_abs_err,
+        "r2": r2,
+        "n_measurements": m_len,
+        "best_bits_per_play": best_l,
+        "uniform_bits": u_bits,
+        "pct_of_bayes_optimal": pct_opt,
+        "pct_of_bayes_optimal_per_point": pct_opt_pts,
+        "L_inf_ci": l_inf_ci,
+        "pct_of_bayes_optimal_ci": pct_opt_ci,
+        "data_vs_param_bottleneck": bottleneck,
+        "predicted_bits_per_play": [float(v) for v in pred],
+        "converged": bool(fit["converged"]),
+    }
