@@ -12,11 +12,14 @@ Implements the Wave 3 iso-wall-time backbone showdown candidates cleanly for dir
 
 from eigenrhythm.encoder_v2.backbone import (
     BACKBONE_TYPES,
+    UPPER_ABLATION_CANDIDATES,
+    BlockAttnResGate,
     ConvNeXt1DBlock,
     DiffV2Attention,
     EigenRhythmEncoderV2,
     EncoderV2Config,
     EncoderV2ServingWrapper,
+    LoopStepLoRAAdapter,
     PureRoPEDiffV2Block,
     RoPEConformerDiffV2Block,
     apply_rope_indexed,
@@ -28,11 +31,14 @@ from eigenrhythm.encoder_v2.backbone import (
 
 __all__ = [
     "BACKBONE_TYPES",
+    "UPPER_ABLATION_CANDIDATES",
+    "BlockAttnResGate",
     "ConvNeXt1DBlock",
     "DiffV2Attention",
     "EigenRhythmEncoderV2",
     "EncoderV2Config",
     "EncoderV2ServingWrapper",
+    "LoopStepLoRAAdapter",
     "PureRoPEDiffV2Block",
     "RoPEConformerDiffV2Block",
     "apply_rope_indexed",

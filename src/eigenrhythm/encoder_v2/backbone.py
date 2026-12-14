@@ -47,6 +47,13 @@ BACKBONE_TYPES: tuple[str, ...] = (
     "hybrid_diffv2_drop45",
 )
 
+UPPER_ABLATION_CANDIDATES: tuple[str, ...] = (
+    "hybrid_diffv2_drop45_qknorm",
+    "hybrid_diffv2_drop60_qknorm",
+    "hybrid_diffv2_drop45_attnres_qknorm",
+    "hybrid_diffv2_drop45_looped_upper_qknorm",
+)
+
 
 def apply_rope_indexed(
     x: torch.Tensor,
@@ -326,6 +333,51 @@ class ConvNeXt1DBlock(nn.Module):
         return x + h
 
 
+class BlockAttnResGate(nn.Module):
+    """Depth-wise Block Attention Residuals (`Block AttnRes`, arXiv:2603.15031) gate.
+
+    Computes token-conditioned + learned pseudo-query softmax attention over earlier block
+    summaries with RMSNorm-normalized keys (`k_norm`) so deeper layers do not drown out
+    earlier representations. Uses pure MatMul + Softmax ops for zero-custom-op ONNX parity.
+    """
+
+    def __init__(self, d_model: int):
+        super().__init__()
+        self.d_model = int(d_model)
+        self.q_norm = RMSNorm(self.d_model)
+        self.k_norm = RMSNorm(self.d_model)
+        self.q_proj = nn.Linear(self.d_model, self.d_model, bias=False)
+        self.pseudo_query = nn.Parameter(torch.zeros(self.d_model))
+        self.scale = 1.0 / math.sqrt(float(self.d_model))
+        self.alpha = nn.Parameter(torch.full((1,), 0.2))
+
+    def forward(self, cur_h: torch.Tensor, prev_blocks: list[torch.Tensor]) -> torch.Tensor:
+        q = self.q_proj(self.q_norm(cur_h)) + self.pseudo_query  # (B, T, D)
+        stack_v = torch.stack(prev_blocks, dim=2)  # (B, T, P, D)
+        stack_k = self.k_norm(stack_v)  # (B, T, P, D)
+        logits = torch.matmul(stack_k, q.unsqueeze(-1)).squeeze(-1) * self.scale  # (B, T, P)
+        weights = torch.softmax(logits, dim=-1)  # (B, T, P)
+        attended = torch.matmul(weights.unsqueeze(-2), stack_v).squeeze(-2)  # (B, T, D)
+        return cur_h + self.alpha * attended
+
+
+class LoopStepLoRAAdapter(nn.Module):
+    """Per-loop rank-r RMSNorm residual adapter enabling looped upper-stack step specialization."""
+
+    def __init__(self, d_model: int, rank: int = 8):
+        super().__init__()
+        self.d_model = int(d_model)
+        self.rank = int(rank)
+        self.norm = RMSNorm(self.d_model)
+        self.down = nn.Linear(self.d_model, self.rank, bias=False)
+        self.up = nn.Linear(self.rank, self.d_model, bias=False)
+        nn.init.normal_(self.up.weight, mean=0.0, std=0.02)
+        self.scale = nn.Parameter(torch.full((1,), 0.1))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return x + self.scale * self.up(F.silu(self.down(self.norm(x))))
+
+
 @dataclass
 class EncoderV2Config:
     tier: str = "nano"
@@ -354,6 +406,12 @@ class EncoderV2Config:
     dropout: float = 0.1
     max_seq_len: int = 1024
     use_qk_norm: bool = True
+    use_block_attnres: bool = False
+    attnres_block_size: int = 3
+    loop_upper_repeats: int = 1
+    loop_upper_entry: int = 3
+    loop_upper_exit: int = 3
+    loop_lora_rank: int = 8
     use_layer_weighting: bool = True
     # AudioMAE-style token dropping (training-only; 0.0 during unmasked tail & eval)
     token_drop_ratio: float = 0.0
@@ -385,10 +443,43 @@ class EncoderV2Config:
             self.n_kv_heads = self.n_heads
         if not (0.0 <= float(self.token_drop_ratio) < 1.0):
             raise ValueError(f"token_drop_ratio must be in [0, 1), got {self.token_drop_ratio}")
+        if int(self.attnres_block_size) < 1:
+            raise ValueError(f"attnres_block_size must be >= 1, got {self.attnres_block_size}")
+        if int(self.loop_upper_repeats) < 1:
+            raise ValueError(f"loop_upper_repeats must be >= 1, got {self.loop_upper_repeats}")
+        if int(self.loop_upper_repeats) > 1:
+            if int(self.loop_upper_entry) < 0 or int(self.loop_upper_exit) < 0:
+                raise ValueError(
+                    f"loop_upper_entry/exit must be >= 0, got {self.loop_upper_entry}/{self.loop_upper_exit}"
+                )
+            n_core = int(self.n_layers) - int(self.loop_upper_entry) - int(self.loop_upper_exit)
+            if n_core < 1:
+                raise ValueError(
+                    f"Looped upper stack requires >=1 middle core layer, got n_layers={self.n_layers}, "
+                    f"entry={self.loop_upper_entry}, exit={self.loop_upper_exit}"
+                )
+            if int(self.loop_lora_rank) < 1:
+                raise ValueError(f"loop_lora_rank must be >= 1, got {self.loop_lora_rank}")
+
+    @property
+    def n_loop_core_layers(self) -> int:
+        if int(self.loop_upper_repeats) <= 1:
+            return 0
+        return int(self.n_layers) - int(self.loop_upper_entry) - int(self.loop_upper_exit)
+
+    @property
+    def n_effective_upper_layers(self) -> int:
+        if int(self.loop_upper_repeats) <= 1:
+            return int(self.n_layers)
+        return (
+            int(self.loop_upper_entry)
+            + self.n_loop_core_layers * int(self.loop_upper_repeats)
+            + int(self.loop_upper_exit)
+        )
 
     @property
     def total_backbone_layers(self) -> int:
-        return int(self.n_early_layers) + int(self.n_layers)
+        return int(self.n_early_layers) + self.n_effective_upper_layers
 
     @classmethod
     def showdown_preset(cls, backbone_type: str, *, with_teacher_heads: bool = True) -> EncoderV2Config:
@@ -461,6 +552,32 @@ class EncoderV2Config:
             )
         raise ValueError(f"Unknown showdown backbone_type {backbone_type!r}; expected one of {BACKBONE_TYPES}")
 
+    @classmethod
+    def upper_ablation_preset(cls, candidate_name: str, *, with_teacher_heads: bool = True) -> EncoderV2Config:
+        """Parameter-matched (~22.5M serving) #580 upper-Transformer ablation presets on `hybrid_diffv2`."""
+        name = candidate_name.strip().lower()
+        base = cls.showdown_preset("hybrid_diffv2_drop45", with_teacher_heads=with_teacher_heads)
+        base.use_qk_norm = True
+        if name == "hybrid_diffv2_drop45_qknorm":
+            return base
+        if name == "hybrid_diffv2_drop60_qknorm":
+            base.token_drop_ratio = 0.60
+            return base
+        if name == "hybrid_diffv2_drop45_attnres_qknorm":
+            base.use_block_attnres = True
+            base.attnres_block_size = 3
+            return base
+        if name == "hybrid_diffv2_drop45_looped_upper_qknorm":
+            # Matched serving params (9 physical upper layers: 3 entry + 3 core x T=2 + 3 exit = 12 eff. layers)
+            base.loop_upper_repeats = 2
+            base.loop_upper_entry = 3
+            base.loop_upper_exit = 3
+            base.loop_lora_rank = 8
+            return base
+        raise ValueError(
+            f"Unknown upper ablation candidate {candidate_name!r}; expected one of {UPPER_ABLATION_CANDIDATES}"
+        )
+
     def to_dict(self) -> dict:
         d = asdict(self)
         d["mrl_dims"] = list(self.mrl_dims)
@@ -531,6 +648,25 @@ class EigenRhythmEncoderV2(nn.Module):
                 )
                 for _ in range(int(c.n_layers))
             ])
+
+        self.use_block_attnres = bool(c.use_block_attnres)
+        if self.use_block_attnres:
+            eff_upper = c.n_effective_upper_layers
+            self.attnres_block_size = max(1, min(int(c.attnres_block_size), max(1, eff_upper // 2)))
+            n_gates = max(1, eff_upper // self.attnres_block_size)
+            self.attnres_gates = nn.ModuleList([BlockAttnResGate(c.d_model) for _ in range(n_gates)])
+        else:
+            self.attnres_block_size = 0
+            self.attnres_gates = nn.ModuleList()
+
+        self.loop_upper_repeats = int(c.loop_upper_repeats)
+        if self.loop_upper_repeats > 1:
+            self.loop_adapters = nn.ModuleList([
+                LoopStepLoRAAdapter(c.d_model, rank=int(c.loop_lora_rank))
+                for _ in range(self.loop_upper_repeats)
+            ])
+        else:
+            self.loop_adapters = nn.ModuleList()
 
         self.head_norms = nn.ModuleDict({
             k: RMSNorm(c.d_model)
@@ -699,10 +835,40 @@ class EigenRhythmEncoderV2(nn.Module):
         else:
             layer_outs = list(early_outs)
 
-        # 3. Main DIFF V2 backbone layers
-        for blk in self.layers:
-            h = blk(h, cos, sin, pos_ids=active_pos_ids)
-            layer_outs.append(h)
+        # 3. Main DIFF V2 backbone layers (with optional middle-block looping & Block AttnRes)
+        block_states: list[torch.Tensor] = [h] if self.use_block_attnres else []
+        upper_idx = 0
+        gate_idx = 0
+
+        def _apply_upper_block(cur: torch.Tensor, blk: nn.Module) -> torch.Tensor:
+            nonlocal upper_idx, gate_idx
+            cur = blk(cur, cos, sin, pos_ids=active_pos_ids)
+            upper_idx += 1
+            if (
+                self.use_block_attnres
+                and (upper_idx % self.attnres_block_size == 0)
+                and gate_idx < len(self.attnres_gates)
+            ):
+                block_states.append(cur)
+                cur = self.attnres_gates[gate_idx](cur, block_states)
+                gate_idx += 1
+            layer_outs.append(cur)
+            return cur
+
+        if self.loop_upper_repeats == 1:
+            for blk in self.layers:
+                h = _apply_upper_block(h, blk)
+        else:
+            n_entry = int(c.loop_upper_entry)
+            core_end = int(c.n_layers) - int(c.loop_upper_exit)
+            for idx in range(n_entry):
+                h = _apply_upper_block(h, self.layers[idx])
+            for loop_idx in range(self.loop_upper_repeats):
+                h = self.loop_adapters[loop_idx](h)
+                for idx in range(n_entry, core_end):
+                    h = _apply_upper_block(h, self.layers[idx])
+            for idx in range(core_end, int(c.n_layers)):
+                h = _apply_upper_block(h, self.layers[idx])
 
         # 4. Per-head learned layer weighting & dedicated head norms
         if self.use_layer_weighting:
@@ -833,7 +999,12 @@ class EigenRhythmEncoderV2(nn.Module):
             if mod is not None:
                 teacher_only += sum(p.numel() for p in mod.parameters())
         serving = total - teacher_only
-        backbone = sum(p.numel() for p in self.layers.parameters()) + sum(p.numel() for p in self.early_layers.parameters())
+        backbone = (
+            sum(p.numel() for p in self.layers.parameters())
+            + sum(p.numel() for p in self.early_layers.parameters())
+            + sum(p.numel() for p in self.attnres_gates.parameters())
+            + sum(p.numel() for p in self.loop_adapters.parameters())
+        )
         stem = sum(p.numel() for p in self.stem.parameters()) + sum(p.numel() for p in self.frontend.parameters())
         heads = serving - backbone - stem
         return {
@@ -866,8 +1037,13 @@ class EncoderV2ServingWrapper(nn.Module):
 
 
 def build_encoder_v2(backbone_type: str, *, with_teacher_heads: bool = True) -> EigenRhythmEncoderV2:
-    """Factory helper for all 4 Wave 3 showdown architectures."""
-    return EigenRhythmEncoderV2(EncoderV2Config.showdown_preset(backbone_type, with_teacher_heads=with_teacher_heads))
+    """Factory helper for all Wave 3 showdown (#579) and upper-ablation (#580) architectures."""
+    bt = backbone_type.strip().lower()
+    if bt in UPPER_ABLATION_CANDIDATES:
+        cfg = EncoderV2Config.upper_ablation_preset(bt, with_teacher_heads=with_teacher_heads)
+    else:
+        cfg = EncoderV2Config.showdown_preset(bt, with_teacher_heads=with_teacher_heads)
+    return EigenRhythmEncoderV2(cfg)
 
 
 def estimate_encoder_v2_step_flops(
@@ -924,10 +1100,11 @@ def estimate_encoder_v2_step_flops(
         # depthwise conv + SwiGLU (w12: D->2*early_ffn, w3: early_ffn->D)
         fwd += 2.0 * B * T_full * (D * k_conv + 3 * D * int(cfg.early_ffn_dim))
 
-    # 3. Main DIFF V2 layers (at T_upper)
+    # 3. Main DIFF V2 layers (at T_upper; uses effective upper depth for looped stacks)
     q_dim = H * Dh
     kv_dim = Hkv * Dh
-    for _ in range(int(cfg.n_layers)):
+    eff_upper = cfg.n_effective_upper_layers
+    for _ in range(eff_upper):
         # DIFF V2 attention linear projections: q(2*q_dim), k(2*kv_dim), v(kv_dim), lam(H), out(D)
         attn_proj = D * (2 * q_dim + 2 * kv_dim + kv_dim + H + D)
         # DIFF V2 attention matmuls: 2x (Q @ K^T + A @ V) = 4 * H * T_upper^2 * Dh
@@ -942,6 +1119,18 @@ def estimate_encoder_v2_step_flops(
         else:
             # 1x SwiGLU FFN
             fwd += 2.0 * B * T_upper * (3 * D * ffn)
+
+    if int(cfg.loop_upper_repeats) > 1:
+        # Per-loop rank-r adapter: down (D -> r) + up (r -> D)
+        fwd += 2.0 * B * T_upper * int(cfg.loop_upper_repeats) * (2 * D * int(cfg.loop_lora_rank))
+
+    if bool(cfg.use_block_attnres):
+        bs = max(1, min(int(cfg.attnres_block_size), max(1, eff_upper // 2)))
+        n_gates = max(1, eff_upper // bs)
+        for gi in range(n_gates):
+            n_prev = gi + 2  # initial state + (gi + 1) completed blocks
+            # q_proj (D->D) + dot-products (n_prev * D) + weighted sum (n_prev * D)
+            fwd += 2.0 * B * T_upper * (D * D + 2 * n_prev * D)
 
     # 4. Serving + Teacher heads (approximate dominant linear ops)
     fwd += 2.0 * B * (
