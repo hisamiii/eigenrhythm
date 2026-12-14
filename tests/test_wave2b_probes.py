@@ -1,0 +1,547 @@
+"""Unit & CPU `--dry-run` tests for Phase 8 Wave 2B Colab GPU Probe Harness (#573).
+
+Strictly CPU-only: ZERO live Google Colab calls, ZERO HuggingFace network uploads,
+ZERO local GPU training. Verifies:
+  1. Hard GPU snipe discipline: `G4 -> A100:HM -> A100 -> H100`, multi-round backoff,
+     NEVER includes `L4` by default (`allow_l4_after_rounds=0`), NEVER includes `L4`
+     in round 1 even when explicitly enabled, and permanently forbids `T4`.
+  2. Warm VM preservation in `finally:`: NEVER stops a warm VM on remote worker error
+     or Python exception (even when `stop_on_done=True`), and ONLY stops the explicitly
+     named session on clean completion with `stop_on_done=True`.
+  3. 2.5-minute (150s) kernel heartbeat fires during polling.
+  4. Incremental HF cache push hook (`hisamiii/eigenrhythm-cache/wave2b_probes/`) fires
+     immediately per completed probe (preserving completed probes even if a later probe
+     fails).
+  5. Every Wave 2B architecture module (`A12` Middle-Block Looped Conformer + `LoopCD`,
+     `A15` `Block AttnRes` / `DIFF V2` / `Mamba-3` + graceful kernel skip, `A43` 32 kHz
+     dual-res stereo frontend + mono-safety, `A47` 5x12s `AggNet`, `A07` `EP` + `ALF`)
+     passes forward/backward + Gate 4 (`assert_neural_health`, `<5%` dead grads) and
+     Gate 1 (`assert_zero_leakage`).
+  6. Structured `promote` / `kill` verdicts & end-to-end `--dry-run` pass on CPU in `<15s`.
+"""
+
+from __future__ import annotations
+
+import json
+import sys
+import time
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import numpy as np
+import pytest
+import torch
+import torch.nn.functional as F
+
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(_REPO_ROOT / "scripts") not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT / "scripts"))
+
+from eigenrhythm.bench.eval_harness import assert_neural_health, assert_zero_leakage  # noqa: E402
+from eigenrhythm.encoder_v1.model import EigenRhythmEncoderV1  # noqa: E402
+from run_wave2b_colab import (  # noqa: E402
+    DEFAULT_SNIPE_GPUS,
+    HEARTBEAT_INTERVAL_S,
+    Wave2BDriverConfig,
+    build_snipe_plan,
+    parse_accel_spec,
+    run_wave2b_colab,
+    snipe_colab_gpu,
+)
+from wave2b_remote_worker import (  # noqa: E402
+    HF_CACHE_REPO,
+    HF_WAVE2B_PREFIX,
+    PROBE_ORDER,
+    AttentiveMultilayerFusion,
+    BlockAttnResNanoEncoder,
+    DiffV2NanoEncoder,
+    DualResStereo32kFrontend,
+    EfficientProbingPooling,
+    LoopCDProjector,
+    Mamba3NanoEncoder,
+    MiddleBlockLoopedNanoEncoder,
+    Nano32kDualResEncoder,
+    NanoMultiCropAggNet,
+    WorkerConfig,
+    _full_head_distill_loss,
+    _make_synthetic_batch,
+    _make_synthetic_teacher_probe_data,
+    apply_ep_alf_frozen_np,
+    apply_whitener,
+    evaluate_frozen_embedding_probe,
+    fit_train_only_ridge_probe,
+    fit_train_only_whitener,
+    make_nano_config,
+    run_probe_a15,
+    run_wave2b_suite,
+)
+
+
+# ---------------------------------------------------------------------------
+# 1. Hard GPU Snipe Discipline (Never L4 by Default, Never Round 1, Multi-Round)
+# ---------------------------------------------------------------------------
+
+
+def test_snipe_plan_never_includes_l4_or_t4_by_default() -> None:
+    dcfg = Wave2BDriverConfig()
+    plan = build_snipe_plan(dcfg)
+
+    assert tuple(plan["primary_gpus"]) == ("G4", "A100:HM", "A100", "H100")
+    assert plan["snipe_rounds"] == 6
+    assert plan["allow_l4_after_rounds"] == 0
+    assert plan["l4_allowed_in_any_round"] is False
+    assert plan["heartbeat_interval_s"] == HEARTBEAT_INTERVAL_S == 150.0
+    assert plan["stop_on_exception"] is False
+    for rp in plan["rounds"]:
+        assert "L4" not in rp["gpus"]
+        assert "T4" not in rp["gpus"]
+        assert rp["gpus"] == list(DEFAULT_SNIPE_GPUS)
+    # Non-final rounds have positive backoff
+    assert all(rp["backoff_after_round_s"] > 0 for rp in plan["rounds"][:-1])
+    assert plan["rounds"][-1]["backoff_after_round_s"] == 0.0
+
+
+def test_snipe_plan_l4_opt_in_never_in_round_one() -> None:
+    dcfg = Wave2BDriverConfig(snipe_rounds=5, allow_l4_after_rounds=3)
+    plan = build_snipe_plan(dcfg)
+    assert plan["l4_allowed_in_any_round"] is True
+    for rp in plan["rounds"]:
+        if rp["round"] <= 3:
+            assert "L4" not in rp["gpus"]
+        else:
+            assert rp["gpus"][-1] == "L4"
+    assert "L4" not in plan["rounds"][0]["gpus"]
+
+
+def test_snipe_rejects_l4_and_t4_in_primary_gpus() -> None:
+    with pytest.raises(ValueError, match="L4"):
+        Wave2BDriverConfig(gpus=("G4", "L4")).validate()
+    with pytest.raises(ValueError, match="T4|forbidden"):
+        Wave2BDriverConfig(gpus=("G4", "T4")).validate()
+    with pytest.raises(ValueError, match="Invalid Colab session"):
+        Wave2BDriverConfig(session="--all").validate()
+
+
+def test_parse_accel_spec_a100_high_mem_flags() -> None:
+    spec = parse_accel_spec("A100:HM")
+    assert spec.label == "A100:HM"
+    assert spec.gpu_name == "A100"
+    assert spec.high_mem is True
+    assert spec.colab_new_args("eigenrhythm-wave2b") == (
+        "new",
+        "-s",
+        "eigenrhythm-wave2b",
+        "--gpu",
+        "A100",
+        "--high-ram",
+    )
+
+
+def test_snipe_multi_round_retries_with_backoff_without_l4() -> None:
+    calls: list[tuple[str, ...]] = []
+    sleeps: list[float] = []
+
+    def fake_colab(_cfg: Any, *args: str, **_kw: Any) -> str:
+        calls.append(args)
+        # Fail round 1 completely (4 GPUs), succeed on round 2 A100:HM (attempt #6)
+        if len(calls) < 6:
+            raise RuntimeError("GPU unavailable")
+        return "OK"
+
+    dcfg = Wave2BDriverConfig(snipe_rounds=3, allow_l4_after_rounds=0)
+    res = snipe_colab_gpu(SimpleNamespace(), dcfg, colab_fn=fake_colab, sleep_fn=sleeps.append)
+    assert res["gpu"] == "A100:HM"
+    assert res["round"] == 2
+    assert len(calls) == 6
+    assert len(sleeps) == 1 and sleeps[0] > 0.0
+    assert all("L4" not in c for c in calls)
+
+
+# ---------------------------------------------------------------------------
+# 2. Warm VM Preservation in `finally:`, Heartbeat, & Incremental HF Push
+# ---------------------------------------------------------------------------
+
+
+def _make_mock_colab_harness(
+    tmp_path: Path,
+    *,
+    worker_status: str,
+    probe_sequence: list[list[str]],
+    fail_on_upload: bool = False,
+) -> tuple[Any, dict[str, Any]]:
+    """Deterministic fake Colab backend with zero subprocess/network activity."""
+    state: dict[str, Any] = {
+        "ls_out_calls": 0,
+        "root_ls_calls": 0,
+        "heartbeats": 0,
+        "stopped_sessions": [],
+        "pushed_files": [],
+        "now": 1000.0,
+    }
+
+    def fake_colab(_cfg: Any, *args: str, **kwargs: Any) -> str:
+        cmd = args[0]
+        if cmd == "new":
+            return "ALLOCATED"
+        if cmd == "upload":
+            if fail_on_upload:
+                raise RuntimeError("simulated upload error")
+            return "UPLOADED"
+        if cmd == "exec":
+            inp = str(kwargs.get("input") or "")
+            if "wave2b-heartbeat" in inp:
+                state["heartbeats"] += 1
+            return "OK"
+        if cmd == "ls":
+            target = args[-1]
+            if target.endswith("/out"):
+                idx = min(state["ls_out_calls"], len(probe_sequence) - 1)
+                state["ls_out_calls"] += 1
+                return " ".join(probe_sequence[idx])
+            state["root_ls_calls"] += 1
+            # Expose `status` once all probe waves have been listed
+            if state["root_ls_calls"] >= len(probe_sequence):
+                return "out scripts src log.txt status"
+            return "out scripts src log.txt"
+        if cmd == "download":
+            remote_p = args[-2]
+            local_dst = Path(args[-1])
+            local_dst.parent.mkdir(parents=True, exist_ok=True)
+            if remote_p.endswith("/status"):
+                local_dst.write_text(worker_status + "\n", encoding="utf-8")
+            elif remote_p.endswith(".json"):
+                pid = local_dst.name.removeprefix("probe_").removesuffix(".json")
+                local_dst.write_text(
+                    json.dumps({"probe_id": pid, "status": "completed", "verdict": "promote"}),
+                    encoding="utf-8",
+                )
+            else:
+                local_dst.write_text("remote log line\n", encoding="utf-8")
+            return "DOWNLOADED"
+        return ""
+
+    def fake_stop(_cfg: Any, sess: str) -> tuple[str, float | None, int | None]:
+        state["stopped_sessions"].append(sess)
+        return ("", 90.0, 0)
+
+    def fake_balance(_cfg: Any) -> tuple[float | None, int | None]:
+        return (100.0, 1)
+
+    def fake_hf_push(local_path: Path, **kw: Any) -> dict[str, Any]:
+        rec = {"file": local_path.name, **kw}
+        state["pushed_files"].append(rec)
+        return {"pushed": True, "remote_path": f"{kw['prefix']}/{kw['run_id']}/{kw['probe_id']}/{local_path.name}"}
+
+    def fake_sleep(dt: float) -> None:
+        state["now"] += max(float(dt), 80.0)
+
+    def fake_time() -> float:
+        return float(state["now"])
+
+    return (
+        {
+            "colab_fn": fake_colab,
+            "stop_session_fn": fake_stop,
+            "balance_fn": fake_balance,
+            "hf_push_fn": fake_hf_push,
+            "sleep_fn": fake_sleep,
+            "time_fn": fake_time,
+        },
+        state,
+    )
+
+
+def test_finally_never_stops_warm_vm_on_worker_error_and_preserves_incremental_hf_pushes(tmp_path: Path) -> None:
+    """Even with `stop_on_done=True`, a worker crash MUST keep the warm VM alive
+    while all previously completed probes were already incrementally pushed to HF."""
+    hooks, state = _make_mock_colab_harness(
+        tmp_path,
+        worker_status="ERROR: RuntimeError: OOM on probe 2",
+        probe_sequence=[
+            ["probe_A07_mert_v2_clap2_ep_alf.json"],
+            ["probe_A07_mert_v2_clap2_ep_alf.json"],
+        ],
+    )
+    dcfg = Wave2BDriverConfig(
+        session="eigenrhythm-wave2b-test",
+        out_dir=tmp_path / "out",
+        run_id="run_err",
+        stop_on_done=True,  # Even when requested, error MUST NOT stop warm VM!
+        poll_interval_s=80.0,
+        heartbeat_interval_s=150.0,
+    )
+    with pytest.raises(RuntimeError, match="warm VM kept alive"):
+        run_wave2b_colab(SimpleNamespace(), dcfg, dry_run=False, **hooks)
+
+    # Hard invariant: warm VM NEVER stopped on exception
+    assert state["stopped_sessions"] == []
+    # Hard invariant: probe 1 was already incrementally pushed to hisamiii/eigenrhythm-cache/wave2b_probes/
+    assert len(state["pushed_files"]) == 1
+    assert state["pushed_files"][0]["probe_id"] == "A07_mert_v2_clap2_ep_alf"
+    assert state["pushed_files"][0]["repo_id"] == HF_CACHE_REPO
+    assert state["pushed_files"][0]["prefix"] == HF_WAVE2B_PREFIX
+    # 2.5m heartbeat fired during polling
+    assert state["heartbeats"] >= 1
+
+
+def test_finally_never_stops_warm_vm_on_local_script_exception(tmp_path: Path) -> None:
+    hooks, state = _make_mock_colab_harness(
+        tmp_path,
+        worker_status="OK",
+        probe_sequence=[[]],
+        fail_on_upload=True,
+    )
+    dcfg = Wave2BDriverConfig(
+        session="eigenrhythm-wave2b-err2",
+        out_dir=tmp_path / "out",
+        stop_on_done=True,
+    )
+    with pytest.raises(RuntimeError, match="simulated upload error"):
+        run_wave2b_colab(SimpleNamespace(), dcfg, dry_run=False, **hooks)
+    assert state["stopped_sessions"] == []
+
+
+def test_clean_run_incremental_hf_push_per_probe_and_explicit_stop_on_done(tmp_path: Path) -> None:
+    hooks, state = _make_mock_colab_harness(
+        tmp_path,
+        worker_status="OK",
+        probe_sequence=[
+            ["probe_A07_mert_v2_clap2_ep_alf.json"],
+            ["probe_A07_mert_v2_clap2_ep_alf.json", "probe_A12_looped_conformer_loopcd.json"],
+        ],
+    )
+    dcfg = Wave2BDriverConfig(
+        session="eigenrhythm-wave2b-clean",
+        out_dir=tmp_path / "out",
+        run_id="run_ok",
+        stop_on_done=True,
+        poll_interval_s=80.0,
+        heartbeat_interval_s=150.0,
+    )
+    res = run_wave2b_colab(SimpleNamespace(), dcfg, dry_run=False, **hooks)
+    assert res["completed_cleanly"] is True
+    assert res["vm_stopped"] is True
+    # Only our explicitly named session was stopped (never --all)
+    assert state["stopped_sessions"] == ["eigenrhythm-wave2b-clean"]
+    # Each completed probe was pushed exactly once (+ summary)
+    pushed_ids = [p["probe_id"] for p in state["pushed_files"]]
+    assert "A07_mert_v2_clap2_ep_alf" in pushed_ids
+    assert "A12_looped_conformer_loopcd" in pushed_ids
+    assert pushed_ids.count("A07_mert_v2_clap2_ep_alf") == 1
+    assert pushed_ids.count("A12_looped_conformer_loopcd") == 1
+    assert state["heartbeats"] >= 1
+
+
+def test_worker_suite_incremental_hf_push_hook_fires_per_probe(tmp_path: Path) -> None:
+    pushed: list[str] = []
+
+    def fake_push(local_path: Path, **kw: Any) -> dict[str, Any]:
+        assert local_path.exists()
+        assert kw["repo_id"] == HF_CACHE_REPO
+        assert kw["prefix"] == HF_WAVE2B_PREFIX
+        pushed.append(str(kw["probe_id"]))
+        return {"pushed": True, "remote_path": f"{kw['prefix']}/{kw['run_id']}/{kw['probe_id']}/{local_path.name}"}
+
+    wcfg = WorkerConfig(
+        out_dir=tmp_path / "worker_out",
+        probes=("A07_mert_v2_clap2_ep_alf", "A31_A46_sep_vocal_teachers"),
+        steps=2,
+        dry_run=False,  # exercises HF push hook on CPU using synthetic fallback cache
+        push_hf=True,
+        run_id="unit_test_push",
+    )
+    summary = run_wave2b_suite(wcfg, hf_push_fn=fake_push)
+    assert pushed == ["A07_mert_v2_clap2_ep_alf", "A31_A46_sep_vocal_teachers", "summary"]
+    assert summary["probes"]["A07_mert_v2_clap2_ep_alf"]["hf_pushed"] is True
+    assert summary["probes"]["A31_A46_sep_vocal_teachers"]["hf_pushed"] is True
+
+
+# ---------------------------------------------------------------------------
+# 3. Nano Micro-Ablation Modules: Forward/Backward + Gate 4 + Gate 1
+# ---------------------------------------------------------------------------
+
+
+def _assert_module_passes_gate4(model: torch.nn.Module, cfg: Any, *, n_samples: int = 12_000, n_crops: int = 1) -> None:
+    model.train()
+    audio, targets = _make_synthetic_batch(
+        cfg, batch_size=2, n_samples=n_samples, device=torch.device("cpu"), seed=19, n_crops=n_crops
+    )
+    out = model(audio, return_teacher=True)
+    for k, v in out.items():
+        assert torch.isfinite(v).all(), f"Non-finite output in {k}"
+    loss = _full_head_distill_loss(out, targets)
+    assert torch.isfinite(loss)
+    model.zero_grad(set_to_none=True)
+    loss.backward()
+    rep = assert_neural_health(model, max_dead_grad_frac=0.05)
+    assert rep["passed"] is True
+    assert rep["dead_elem_frac"] < 0.05
+    assert rep["unconnected_tensor_frac"] == 0.0
+
+
+def test_a12_middle_block_looped_conformer_and_loopcd_pass_gate4() -> None:
+    cfg = make_nano_config(dry_run=True, with_teacher_heads=True)
+    # Verify weight sharing reduces backbone params vs unshared equivalent depth
+    base_10 = EigenRhythmEncoderV1(
+        make_nano_config(dry_run=True, with_teacher_heads=True).__class__(
+            **{**cfg.to_dict(), "mrl_dims": tuple(cfg.mrl_dims), "n_layers": 10}
+        )
+    )
+    looped = MiddleBlockLoopedNanoEncoder(cfg, n_entry=2, n_core=3, n_exit=2, n_loops=2, lora_rank=8)
+    base_bb = sum(p.numel() for p in base_10.layers.parameters())
+    loop_bb = (
+        sum(p.numel() for p in looped.entry_layers.parameters())
+        + sum(p.numel() for p in looped.core_layers.parameters())
+        + sum(p.numel() for p in looped.exit_layers.parameters())
+        + sum(p.numel() for p in looped.loop_adapters.parameters())
+    )
+    assert loop_bb < base_bb
+    _assert_module_passes_gate4(looped, cfg)
+
+    # Standalone LoopCDProjector Gate 4 check
+    proj = LoopCDProjector(in_dim=32, out_dim=32, hidden_dim=64, n_loops=2)
+    x = torch.randn(4, 32)
+    y = F.normalize(torch.randn(4, 32), dim=-1)
+    out_p = proj(x)
+    assert out_p.shape == (4, 32)
+    (1.0 - (out_p * y).sum(dim=-1)).mean().backward()
+    rep = assert_neural_health(proj, max_dead_grad_frac=0.05)
+    assert rep["passed"] is True
+
+
+def test_a15_block_attnres_diffv2_mamba3_pass_gate4_and_graceful_skip() -> None:
+    cfg = make_nano_config(dry_run=True, with_teacher_heads=True)
+    _assert_module_passes_gate4(BlockAttnResNanoEncoder(cfg, block_size=2), cfg)
+    _assert_module_passes_gate4(DiffV2NanoEncoder(cfg), cfg)
+    _assert_module_passes_gate4(Mamba3NanoEncoder(cfg, chunk_size=8), cfg)
+
+    # Verify graceful skip on CPU when strict CUDA mamba_ssm kernel is requested
+    res = run_probe_a15(
+        device=torch.device("cpu"),
+        steps=1,
+        dry_run=True,
+        seed=7,
+        strict_mamba_kernel=True,
+    )
+    assert res["sub_results"]["mamba3"]["status"] == "skipped"
+    assert res["sub_results"]["mamba3"]["verdict"] == "skip"
+    assert res["sub_results"]["block_attnres"]["gates"]["neural_health"]["passed"] is True
+    assert res["sub_results"]["diff_v2"]["gates"]["neural_health"]["passed"] is True
+
+
+def test_a43_32khz_dualres_frontend_mono_safe_and_passes_gate4() -> None:
+    cfg = make_nano_config(dry_run=True, with_teacher_heads=True)
+    model = Nano32kDualResEncoder(cfg)
+    assert isinstance(model.frontend, DualResStereo32kFrontend)
+    _assert_module_passes_gate4(model, cfg, n_samples=16_000)
+
+    # P7-03/V12-02 mono-safety invariant: stereo vs folded-mono mid_mel + short_mel + cqt cos >= 0.999
+    model.eval()
+    with torch.no_grad():
+        g = torch.Generator().manual_seed(43)
+        st = torch.randn((2, 2, 16_000), generator=g) * 0.25
+        mono = (0.5 * (st[:, 0:1, :] + st[:, 1:2, :])).expand(-1, 2, -1)
+        f_st, _ = model.frontend(st)
+        f_mo, _ = model.frontend(mono)
+        mid_cqt_ch = model.frontend.n_mels_mid + model.frontend.n_mels_short + model.frontend.n_cqt_bins
+        cos = F.cosine_similarity(f_st[:, :mid_cqt_ch].flatten(1), f_mo[:, :mid_cqt_ch].flatten(1), dim=-1).mean()
+        assert float(cos.item()) >= 0.999
+        side_start = mid_cqt_ch
+        side_end = side_start + model.frontend.n_mels_side + model.frontend.n_spatial_feats
+        assert float(f_mo[:, side_start:side_end].abs().max().item()) == 0.0
+
+
+def test_a47_5x12s_aggnet_coverage_gate_and_passes_gate4() -> None:
+    cfg = make_nano_config(dry_run=True, with_teacher_heads=True)
+    model = NanoMultiCropAggNet(cfg, arc_dim=32)
+    _assert_module_passes_gate4(model, cfg, n_samples=6_000, n_crops=5)
+
+    # Coverage gate alpha(cov) must be higher on 60s full tracks than 30s previews
+    model.eval()
+    with torch.no_grad():
+        x = torch.randn(2, 5, 2, 6_000) * 0.2
+        out_full = model(x, cov_span_s=torch.full((2, 1), 60.0))
+        out_prev = model(x[:, :1], cov_span_s=torch.full((2, 1), 30.0))
+        assert float(out_full["alpha_cov"].mean().item()) > 0.75
+        assert float(out_prev["alpha_cov"].mean().item()) < 0.25
+
+
+def test_a07_ep_alf_and_zero_leakage_gate1_and_placebo_kill() -> None:
+    # PyTorch EP + ALF Gate 4
+    ep = EfficientProbingPooling(32, n_queries=6)
+    alf = AttentiveMultilayerFusion(n_layers=6, d_model=32)
+    x = torch.randn(2, 6, 10, 32)
+    fused = alf(x)
+    k_tok, summ = ep(fused)
+    tk = F.normalize(torch.randn_like(k_tok), dim=-1)
+    ts = F.normalize(torch.randn_like(summ), dim=-1)
+    ((1.0 - (k_tok * tk).sum(-1)).mean() + (1.0 - (summ * ts).sum(-1)).mean()).backward()
+    assert assert_neural_health(ep, max_dead_grad_frac=0.05)["passed"] is True
+    assert assert_neural_health(alf, max_dead_grad_frac=0.05)["passed"] is True
+
+    # Deterministic frozen EP + ALF + Gate 1 zero-leakage check
+    syn = _make_synthetic_teacher_probe_data(n_tracks=160, dim=32, seed=29)
+    rng = np.random.default_rng(29)
+    raw = syn["cand_emb"][:, None, None, :] + rng.normal(scale=0.1, size=(160, 6, 8, 32)).astype(np.float32)
+    pooled = apply_ep_alf_frozen_np(raw, n_segments=4)
+    assert pooled.shape == (160, 32)
+    assert np.all(np.isfinite(pooled))
+
+    tr = syn["train_mask"]
+    held = ~tr
+
+    def clean_fit(data: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
+        ws = fit_train_only_whitener(data["X"][tr])
+        z = apply_whitener(data["X"][tr], ws)
+        W = fit_train_only_ridge_probe(z, data["Y"][tr])
+        return {"mean": ws["mean"], "W_white": ws["W"], "W_probe": W}
+
+    g1 = assert_zero_leakage(clean_fit, {"X": pooled, "Y": syn["y_tags"]}, held, atol=1e-5)
+    assert g1["passed"] is True
+
+    # Placebo control: identical candidate == baseline must produce delta_auc == 0.0
+    placebo_ev = evaluate_frozen_embedding_probe(
+        cand_emb=syn["base_emb"],
+        base_emb=syn["base_emb"],
+        train_mask=tr,
+        eval_labels=syn["y_tags"],
+        seed=29,
+    )
+    assert placebo_ev["delta_auc"] == 0.0
+
+
+# ---------------------------------------------------------------------------
+# 4. End-to-End CPU `--dry-run` (<15s, Zero Colab, Zero HF)
+# ---------------------------------------------------------------------------
+
+
+def test_end_to_end_dry_run_passes_on_cpu_under_15s(tmp_path: Path) -> None:
+    dcfg = Wave2BDriverConfig(
+        out_dir=tmp_path / "dry_out",
+        run_id="dry_e2e",
+        seed=7,
+    )
+    t0 = time.perf_counter()
+    res = run_wave2b_colab(None, dcfg, dry_run=True)
+    dt = time.perf_counter() - t0
+
+    assert dt < 15.0, f"--dry-run took {dt:.2f}s (limit < 15s)"
+    assert res["dry_run"] is True
+    assert res["colab_calls"] == 0
+    assert res["hf_uploads"] == 0
+    assert res["plan"]["l4_allowed_in_any_round"] is False
+
+    smoke = res["smoke_summary"]
+    assert set(smoke["probes"].keys()) == set(PROBE_ORDER)
+    for pid in PROBE_ORDER:
+        p = smoke["probes"][pid]
+        assert p["status"] == "completed"
+        assert p["verdict"] in ("promote", "kill")
+        assert p["gates"]["zero_leakage"]["passed"] is True
+        probe_file = tmp_path / "dry_out" / f"probe_{pid}.json"
+        assert probe_file.exists()
+        loaded = json.loads(probe_file.read_text(encoding="utf-8"))
+        assert loaded["probe_id"] == pid
+
+    assert (tmp_path / "dry_out" / "wave2b_summary.json").exists()
