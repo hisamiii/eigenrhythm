@@ -897,6 +897,7 @@ class EncoderV2Base(nn.Module):
         *,
         return_teacher: bool = False,
         pos_ids: torch.Tensor | None = None,
+        include_cf: bool = True,
     ) -> dict[str, torch.Tensor]:
         """Forward pass from precomputed STFT features `(B, 240, T_f)` + `aux_stats (B, T_f, 4)`."""
         if self._stage2_frozen_trunk and not torch.onnx.is_in_onnx_export():
@@ -909,20 +910,21 @@ class EncoderV2Base(nn.Module):
                 feats, aux_stats, return_teacher=return_teacher, pos_ids=pos_ids
             )
 
-        cf_emb, cf_svd = self.cf_branch(
-            stacked,
-            last_hidden,
-            stream_compact=out["stream_compact"],
-            stem_active_chunk=out["stem_active_chunk"],
-            mulan_emb=out["mulan_emb"],
-            clap2_emb=out["clap2_emb"],
-            mert_emb=out["mert_emb"],
-            detach_trunk=self._stage2_frozen_trunk,
-            return_svd=return_teacher,
-        )
-        out["cf_emb"] = cf_emb
-        if cf_svd is not None:
-            out["cf_svd"] = cf_svd
+        if include_cf:
+            cf_emb, cf_svd = self.cf_branch(
+                stacked,
+                last_hidden,
+                stream_compact=out["stream_compact"],
+                stem_active_chunk=out["stem_active_chunk"],
+                mulan_emb=out["mulan_emb"],
+                clap2_emb=out["clap2_emb"],
+                mert_emb=out["mert_emb"],
+                detach_trunk=self._stage2_frozen_trunk,
+                return_svd=return_teacher,
+            )
+            out["cf_emb"] = cf_emb
+            if cf_svd is not None:
+                out["cf_svd"] = cf_svd
         return out
 
     def forward_serving_features(
@@ -968,13 +970,24 @@ class EncoderV2Base(nn.Module):
 
     def forward(
         self,
-        audio: torch.Tensor,
+        audio: torch.Tensor | None = None,
         *,
+        feats: torch.Tensor | None = None,
+        aux_stats: torch.Tensor | None = None,
         return_teacher: bool = False,
         pos_ids: torch.Tensor | None = None,
+        include_cf: bool = True,
     ) -> dict[str, torch.Tensor]:
-        feats, aux_stats = self.frontend(audio)
-        return self.forward_features(feats, aux_stats, return_teacher=return_teacher, pos_ids=pos_ids)
+        if feats is None or aux_stats is None:
+            assert audio is not None, "Either audio or (feats, aux_stats) must be supplied"
+            feats, aux_stats = self.frontend(audio)
+        return self.forward_features(
+            feats,
+            aux_stats,
+            return_teacher=return_teacher,
+            pos_ids=pos_ids,
+            include_cf=include_cf,
+        )
 
     def get_layer_weights(self) -> dict[str, list[float]]:
         if not self.use_layer_weighting:
