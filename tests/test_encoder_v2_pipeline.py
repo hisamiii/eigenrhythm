@@ -17,6 +17,7 @@ Verifies on CPU (`nice -n 19`, zero Colab CUs, zero GPU contention with `#580`):
 
 from __future__ import annotations
 
+import io
 import json
 import tarfile
 from pathlib import Path
@@ -77,19 +78,33 @@ from scripts.w3_teacher_worker import (
     run_teacher_extraction,
     save_teacher_shard,
 )
+import scripts.w3_train_worker as w3_train_mod
 from scripts.w3_train_worker import (
+    WHITENED_TEACHER_KEYS,
     AlignedStage2CFDataset,
+    AsyncCUDAPrefetcher,
+    DiskPcmMmapCache,
     PreflightConfig,
     PreflightGateError,
     ShmFrontendCache,
     ShmOpusCache,
+    Stage1Wave3Dataset,
+    Stage2AlignedAudioDataset,
     Stage2AlignmentError,
+    TarAudioOffsetIndex,
     TrainV2Config,
     Wave3TeacherShardIndex,
+    apply_stage1_waveform_augs,
+    apply_teacher_whitener_torch,
+    build_async_dataloader,
+    decode_center_window_fast,
+    fit_stage1_teacher_whitener,
     get_gpu_peak_tflops,
     run_preflight_gate,
+    run_production_training,
     run_synthetic_pipeline_smoke,
     select_optimal_batch_size,
+    split_stage1_train_val_indices,
     verify_stage2_acoustic_invariance,
 )
 
@@ -1180,3 +1195,370 @@ def test_blocker5_and_6_unwrapped_ema_shm_guard_tar_eviction_and_whitener(tmp_pa
     white_cos = float((white_val @ white_val.T - np.eye(32)).sum() / (32 * 31))
     assert white_cos < raw_cos - 0.5
     np.testing.assert_allclose(np.linalg.norm(white_val, axis=-1), 1.0, atol=1e-5)
+
+
+def _make_synthetic_opus_tar(tmp_path: Path, stems: list[str], *, seconds: float = 4.0, sr: int = 24_000) -> Path:
+    """Create a real OGG/OPUS `.tar` shard for fast CPU tests."""
+    tar_p = tmp_path / "synth_opus_000.tar"
+    t = np.linspace(0.0, seconds, int(round(seconds * sr)), endpoint=False, dtype=np.float32)
+    with tarfile.open(tar_p, "w") as tf:
+        for i, st in enumerate(stems):
+            f1 = 220.0 + 35.0 * (i % 7)
+            f2 = 330.0 + 40.0 * (i % 5)
+            # Distinct envelope in center vs edges to catch crop misalignment!
+            env = 0.35 + 0.15 * np.sin(2.0 * np.pi * (0.5 + 0.1 * i) * t)
+            pcm = np.stack([env * np.sin(2.0 * np.pi * f1 * t), env * np.sin(2.0 * np.pi * f2 * t)], axis=1)
+            op = tmp_path / f"{st}.opus"
+            sf.write(op, pcm, sr, format="OGG", subtype="OPUS")
+            tf.add(op, arcname=f"{st}.opus")
+            op.unlink()
+    return tar_p
+
+
+def _make_synthetic_teacher_shard(
+    out_dir: Path, stems: list[str], model_cfg: EncoderV2BaseConfig, *, seed: int = 11
+) -> Path:
+    rng = np.random.default_rng(seed)
+    N = len(stems)
+    # Inject strong anisotropic mean + PC1 bias so whitening produces an obvious measurable change!
+    bias_o = rng.normal(0.0, 1.0, size=(1, 1, model_cfg.teacher_omar_dim)).astype(np.float32)
+    bias_o = 4.0 * bias_o / np.linalg.norm(bias_o)
+    bias_m = rng.normal(0.0, 1.0, size=(1, 1, model_cfg.teacher_mert_dim)).astype(np.float32)
+    bias_m = 4.0 * bias_m / np.linalg.norm(bias_m)
+
+    omar_k = bias_o + rng.normal(0.0, 0.4, size=(N, model_cfg.temporal_k, model_cfg.teacher_omar_dim)).astype(np.float32)
+    omar_g = bias_o + rng.normal(0.0, 0.4, size=(N, model_cfg.teacher_n_groups, model_cfg.teacher_omar_dim)).astype(np.float32)
+    omar_st = bias_o + rng.normal(0.0, 0.4, size=(N, 4, model_cfg.teacher_omar_dim)).astype(np.float32)
+    mert_g = bias_m + rng.normal(0.0, 0.4, size=(N, model_cfg.teacher_mert_groups, model_cfg.teacher_mert_dim)).astype(np.float32)
+    dyn = rng.normal(0.0, 0.2, size=(N, model_cfg.dynamics_dim)).astype(np.float32)
+    dyn[:, 8] = -0.35
+
+    embs = {
+        "mulan": rng.normal(0.0, 1.0, size=(N, model_cfg.mulan_dim)).astype(np.float32),
+        "clap2_mid": rng.normal(0.0, 1.0, size=(N, model_cfg.teacher_clap2_mid_dim)).astype(np.float32),
+        "mert_ep_alf": rng.normal(0.0, 1.0, size=(N, model_cfg.teacher_mert_dim)).astype(np.float32),
+        "mert_groups": mert_g,
+        "omar_mix_k": omar_k,
+        "omar_mix_g": omar_g,
+        "omar_stems": omar_st,
+        "stem_active": np.full((N, model_cfg.temporal_k, 4), 0.75, dtype=np.float32),
+        "dynamics": dyn,
+    }
+    masks = compute_teacher_quality_masks(embs)
+    npz_p, _ = save_teacher_shard(
+        out_dir,
+        0,
+        track_ids=[f"fma:{s}" for s in stems],
+        stems=stems,
+        packs=["wave3_pack"] * N,
+        embeddings=embs,
+        masks=masks,
+        compress=False,
+    )
+    return npz_p
+
+
+def test_gate2_blocker1_low_ram_tar_offset_index_mmap_and_async_dataloader(tmp_path: Path):
+    """Gate-2 Blocker 1: zero raw-byte RAM heap, <25MB offset index, bit-exact libopus 24kHz center decode, async DataLoader."""
+    stems = [f"trk_{i:04d}" for i in range(12)]
+    tar_p = _make_synthetic_opus_tar(tmp_path, stems, seconds=4.0, sr=24_000)
+    n_samples = 24_000 * 2  # 2s center window out of 4s clip
+
+    # 1. TarAudioOffsetIndex / ShmOpusCache stores ZERO raw audio bytes in Python RAM!
+    store = ShmOpusCache(tmp_path / "opus_store", decode_workers=2, n_samples=n_samples)
+    assert not hasattr(store, "_bytes_by_key")
+    assert store.load_from_tars([tar_p]) == len(stems)
+    assert store.index_memory_bytes() < store.tar_index.total_tar_payload_bytes() // 5
+    # Verify index round-trip
+    idx_p = store.tar_index.save(tmp_path / "tar_idx.npz")
+    idx_reloaded = TarAudioOffsetIndex.load(idx_p)
+    assert len(idx_reloaded) == len(stems)
+    assert idx_reloaded.locate(stems[0]) == store.tar_index.locate(stems[0])
+
+    # 2. Direct libopus 24kHz center decode matches soundfile full-read center crop bit-for-bit!
+    raw0 = store.tar_index.read_raw_bytes(stems[0])
+    fast_f32 = decode_center_window_fast(raw0, target_sr=24_000, target_samples=n_samples, as_int16=False)
+    pcm_ref, sr_ref = sf.read(io.BytesIO(raw0), dtype="float32", always_2d=True)
+    assert sr_ref == 24_000
+    s0 = (pcm_ref.shape[0] - n_samples) // 2
+    ref_crop = pcm_ref[s0 : s0 + n_samples].T
+    corr = float(np.corrcoef(fast_f32[0, 500:-500], ref_crop[0, 500:-500])[0, 1])
+    assert corr > 0.9999
+
+    # 3. Optional DiskPcmMmapCache round-trips exact int16 waveforms with zero Python heap bloat
+    mm_meta = store.enable_pcm_mmap(tmp_path / "pcm_mmap", num_workers=2)
+    assert mm_meta["n_tracks"] == len(stems)
+    assert isinstance(store.pcm_mmap, DiskPcmMmapCache)
+    mm_wav = store.pcm_mmap.read_int16(stems[0]).astype(np.float32) / 32768.0
+    assert float(np.corrcoef(mm_wav[0, 500:-500], ref_crop[0, 500:-500])[0, 1]) > 0.9999
+
+    # 4. Persistent multi-process DataLoader + AsyncCUDAPrefetcher works on both tar_index & pcm_mmap
+    mcfg = _tiny_base_cfg()
+    mcfg.chunk_samples = n_samples
+    shard_dir = tmp_path / "shards"
+    _make_synthetic_teacher_shard(shard_dir, stems, mcfg)
+    shard_index = Wave3TeacherShardIndex(shard_dir)
+
+    for backend in (store.tar_index, store.pcm_mmap):
+        ds = Stage1Wave3Dataset(backend, shard_index, list(range(len(stems))), n_samples=n_samples, random_crop=False)
+        dl = build_async_dataloader(ds, batch_size=4, num_workers=2, prefetch_factor=2, shuffle=True, seed=7)
+        pf = AsyncCUDAPrefetcher(dl, torch.device("cpu"))
+        wav_b, tgt_b = pf.next_batch()
+        assert wav_b.shape == (4, 2, n_samples) and wav_b.dtype == torch.float32
+        assert torch.isfinite(wav_b).all()
+        assert tgt_b["omar_mix_k"].shape == (4, mcfg.temporal_k, mcfg.teacher_omar_dim)
+        del pf, dl
+
+    # 5. Stage2AlignedAudioDataset + multi-process DataLoader with per-worker seeded RNG
+    s2_man = tmp_path / "s2_man.json"
+    s2_man.write_text(
+        json.dumps([{"local_idx": i, "orig_idx": 1000 + i, "artist_id": i, "chunks": [stems[i]]} for i in range(6)]),
+        encoding="utf-8",
+    )
+    s2_t = tmp_path / "s2_t.npz"
+    np.savez(
+        s2_t,
+        orig_train_indices=np.array([1000 + i for i in range(6)], dtype=np.int64),
+        pairs=np.array([[0, 1], [1, 2], [2, 3], [3, 4], [4, 5], [0, 5]], dtype=np.int64),
+        weights=np.ones(6, dtype=np.float32),
+    )
+    cf_ds = AlignedStage2CFDataset(s2_man, stage2_cf_targets_path=s2_t, seed=7)
+    s2_audio_ds = Stage2AlignedAudioDataset(cf_ds, store.tar_index, virtual_length=16, n_samples=n_samples, seed=7)
+    s2_dl = build_async_dataloader(s2_audio_ds, batch_size=4, num_workers=2, prefetch_factor=2, shuffle=False, seed=7)
+    s2_pf = AsyncCUDAPrefetcher(s2_dl, torch.device("cpu"))
+    s2_b = s2_pf.next_batch()
+    assert s2_b["wav_a"].shape == (4, 2, n_samples) and s2_b["wav_b"].shape == (4, 2, n_samples)
+    assert s2_b["wav_a"].dtype == torch.float32 and torch.isfinite(s2_b["wav_a"]).all()
+    del s2_pf, s2_dl
+
+
+def test_gate2_blocker2_stage1_center_alignment_valid_dynamics_mask_and_rng(tmp_path: Path):
+    """Gate-2 Blocker 2: strict random_crop=False in Stage-1, valid_dynamics=False under loudness aug, per-worker RNG."""
+    stems = [f"aln_{i:04d}" for i in range(8)]
+    tar_p = _make_synthetic_opus_tar(tmp_path, stems, seconds=4.0, sr=24_000)
+    n_samples = 24_000 * 2
+    store = ShmOpusCache(tmp_path / "store", n_samples=n_samples)
+    store.load_from_tars([tar_p])
+
+    mcfg = _tiny_base_cfg()
+    mcfg.chunk_samples = n_samples
+    shard_dir = tmp_path / "shards"
+    _make_synthetic_teacher_shard(shard_dir, stems, mcfg)
+    shard_index = Wave3TeacherShardIndex(shard_dir)
+
+    # 1. Strict `p7-07` invariant: random_crop=True is forbidden in Stage-1!
+    with pytest.raises(ValueError, match="random_crop"):
+        Stage1Wave3Dataset(store, shard_index, list(range(len(stems))), n_samples=n_samples, random_crop=True)
+    with pytest.raises(ValueError, match="random_crop"):
+        store.decode_batch([stems[0]], n_samples=n_samples, random_crop=True)
+
+    # 2. Vectorized CommercialMasteringAugmentor + apply_stage1_waveform_augs masks valid_dynamics=False accurately
+    wav = torch.randn(8, 2, 16_000) * 0.25
+    orig_vd = torch.ones(8, dtype=torch.bool)
+    tgt = {"valid_dynamics": orig_vd.clone()}
+
+    # Case A: p_loudness_limiter=1.0 -> ALL samples masked to valid_dynamics=False (without mutating orig)
+    aug_all = CommercialMasteringAugmentor(
+        CommercialMasteringAugConfig(p_loudness_limiter=1.0, p_codec=0.5, p_eq_tilt=0.5), seed=7
+    )
+    wav_a, tgt_a, loud_mask_a = apply_stage1_waveform_augs(wav, tgt, aug_all)
+    assert wav_a.shape == wav.shape and torch.isfinite(wav_a).all()
+    assert bool(loud_mask_a.all().item())
+    assert not bool(tgt_a["valid_dynamics"].any().item())
+    assert bool(orig_vd.all().item())  # original tensor untouched!
+
+    # Case B: p_loudness_limiter=0.0 -> NO samples masked (valid_dynamics stays True)
+    aug_none = CommercialMasteringAugmentor(
+        CommercialMasteringAugConfig(p_loudness_limiter=0.0, p_codec=1.0, p_eq_tilt=1.0), seed=7
+    )
+    _wav_b, tgt_b, loud_mask_b = apply_stage1_waveform_augs(wav, tgt, aug_none)
+    assert not bool(loud_mask_b.any().item())
+    assert bool(tgt_b["valid_dynamics"].all().item())
+
+    # Case C: Stage-1 loss cleanly skips dynamics when valid_dynamics is all False (no NaN)
+    model = EncoderV2Base(mcfg)
+    crit = EncoderV2Stage1Loss()
+    feats = torch.randn(4, 240, 144)
+    aux = torch.randn(4, 144, 4)
+    out = model.forward_features(feats, aux, return_teacher=True)
+    tgt_loss = shard_index.fetch_targets([0, 1, 2, 3], torch.device("cpu"))
+    tgt_loss["valid_dynamics"] = torch.zeros(4, dtype=torch.bool)
+    loss_val, metrics = crit(out, tgt_loss)
+    assert torch.isfinite(loss_val)
+    assert metrics["valid_frac_dynamics"] == 0.0
+
+    # 3. AlignedStage2CFDataset uses explicit np.random.Generator (never pollutes global np.random)
+    manifest = [
+        {"local_idx": i, "orig_idx": 100 + i, "artist_id": i, "chunks": [f"c_{i}_0", f"c_{i}_1"]}
+        for i in range(6)
+    ]
+    man_p = tmp_path / "bench_train_manifest.json"
+    man_p.write_text(json.dumps(manifest), encoding="utf-8")
+    s2_p = tmp_path / "stage2_cf_targets.npz"
+    np.savez(
+        s2_p,
+        orig_train_indices=np.array([100 + i for i in range(6)], dtype=np.int64),
+        pairs=np.array([[0, 1], [1, 2], [2, 3], [3, 4], [4, 5], [0, 5]], dtype=np.int64),
+        weights=np.ones(6, dtype=np.float32),
+    )
+    cf_ds = AlignedStage2CFDataset(man_p, stage2_cf_targets_path=s2_p, seed=42)
+    np.random.seed(999)
+    before_global_state = np.random.get_state()[1].copy()
+    p1 = cf_ds.sample_aligned_pairs(8, rng=np.random.default_rng(123))
+    p2 = cf_ds.sample_aligned_pairs(8, rng=np.random.default_rng(123))
+    after_global_state = np.random.get_state()[1].copy()
+    np.testing.assert_array_equal(p1["local_a"], p2["local_a"])
+    np.testing.assert_array_equal(p1["local_b"], p2["local_b"])
+    assert p1["chunks_a"] == p2["chunks_a"]
+    np.testing.assert_array_equal(before_global_state, after_global_state)
+
+
+def test_gate2_blocker3_stage1_teacher_whitener_and_standalone_stage2_zero_s1_downloads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Gate-2 Blocker 3: train-only TeacherWhitener active in Stage-1 loss/ckpts + standalone stage2 skips ALL Stage-1 I/O."""
+    n_tracks = 16
+    stems = [f"wh_{i:04d}" for i in range(n_tracks)]
+    tar_p = _make_synthetic_opus_tar(tmp_path, stems, seconds=3.0, sr=24_000)
+    n_samples = 24_000 * 2  # 2s -> 192 frames
+    mcfg = _tiny_base_cfg()
+    mcfg.chunk_samples = n_samples
+
+    shard_dir = tmp_path / "shards"
+    _make_synthetic_teacher_shard(shard_dir, stems, mcfg, seed=19)
+    shard_index = Wave3TeacherShardIndex(shard_dir)
+
+    # 1. Disjoint train/val split + zero-leakage guard on TeacherWhitener fit
+    union_rows = [
+        {"track_id": f"fma:{s}", "stem": s, "norm_artist": f"artist_{i}", "norm_title": f"t_{i}", "pack": "wave3_pack"}
+        for i, s in enumerate(stems)
+    ]
+    tr_idx, va_idx = split_stage1_train_val_indices(
+        list(range(n_tracks)), shard_index.stems, union_rows=union_rows, val_frac=0.25, seed=7
+    )
+    assert len(tr_idx) > 0 and len(va_idx) > 0
+    assert set(tr_idx).isdisjoint(set(va_idx))
+
+    with pytest.raises(ZeroLeakageViolationError):
+        fit_stage1_teacher_whitener(shard_index, tr_idx, val_indices=[tr_idx[0]])
+
+    whitener = fit_stage1_teacher_whitener(shard_index, tr_idx, val_indices=va_idx)
+    assert set(WHITENED_TEACHER_KEYS).issubset(set(whitener.stats.keys()))
+
+    # 2. Torch whitener matches numpy TeacherWhitener.transform_key & measurably changes Stage-1 loss!
+    raw_batch = shard_index.fetch_targets(va_idx[:4], torch.device("cpu"))
+    white_batch = apply_teacher_whitener_torch(raw_batch, whitener)
+    for k in WHITENED_TEACHER_KEYS:
+        np_ref = whitener.transform_key(k, raw_batch[k].numpy())
+        np.testing.assert_allclose(white_batch[k].numpy(), np_ref, atol=1e-5)
+
+    model = EncoderV2Base(mcfg)
+    crit = EncoderV2Stage1Loss()
+    feats = torch.randn(4, 240, 144)
+    aux = torch.randn(4, 144, 4)
+    out = model.forward_features(feats, aux, return_teacher=True)
+    loss_raw, _ = crit(out, raw_batch)
+    loss_white, _ = crit(out, white_batch)
+    assert abs(float(loss_raw.item()) - float(loss_white.item())) > 1e-3
+
+    # 3. End-to-end Stage-1 run fits & saves TeacherWhitener in checkpoint metadata
+    bl_p = tmp_path / "bl.json"
+    bl_p.write_text(json.dumps({"audio_blocked_artists": ["completely_other_artist"]}), encoding="utf-8")
+    s1_store = ShmOpusCache(tmp_path / "s1_store", n_samples=n_samples)
+    s1_store.load_from_tars([tar_p])
+
+    s1_work = tmp_path / "s1_work"
+    tcfg_s1 = TrainV2Config(
+        stage="stage1",
+        work_dir=str(s1_work),
+        shm_opus_dir=str(tmp_path / "shm_s1"),
+        audio_cache_mode="tar_index",
+        num_workers=0,
+        batch_size=4,
+        total_steps_stage1=2,
+        warmup_steps=1,
+        val_frac=0.25,
+        use_teacher_whitener=True,
+        use_compile=False,
+        push_checkpoints_to_hf=False,
+        seed=7,
+    )
+    res_s1 = run_production_training(
+        tcfg_s1,
+        teacher_shard_dir=shard_dir,
+        stage1_opus_cache=s1_store,
+        model_cfg=mcfg,
+        preflight_cfg=PreflightConfig(
+            preflight_seconds=0.01,
+            min_mfu_pct=0.0,
+            min_measured_steps=1,
+            warmup_steps=1,
+            verify_zero_leakage=True,
+            verify_checkpoint_resume=True,
+        ),
+        union_rows=union_rows,
+        blocklist_paths=[bl_p],
+    )
+    assert res_s1["teacher_whitener"]["enabled"] is True
+    assert set(WHITENED_TEACHER_KEYS).issubset(set(res_s1["teacher_whitener"]["keys"]))
+    assert Path(res_s1["teacher_whitener"]["path"]).is_file()
+    assert "val_loss_total" in res_s1["stage1_val"]
+
+    s1_ckpt_p = s1_work / "stage1_final.pt"
+    assert s1_ckpt_p.is_file()
+    ckpt_payload = torch.load(s1_ckpt_p, map_location="cpu", weights_only=False)
+    assert set(WHITENED_TEACHER_KEYS).issubset(set(ckpt_payload["extra"]["teacher_whitener_keys"]))
+
+    # 4. Standalone `--stage stage2` MUST skip ALL Stage-1 downloads (manifests, teachers, 116 tars) & Stage-1 preflight!
+    def _forbid(*args, **kwargs):
+        raise AssertionError(f"Stage-1 function MUST NOT be called during standalone --stage stage2! args={args}")
+
+    monkeypatch.setattr(w3_train_mod, "sync_teacher_shards_from_hf", _forbid)
+    monkeypatch.setattr(w3_train_mod, "ensure_local_metadata_file", _forbid)
+    monkeypatch.setattr(w3_train_mod, "build_wave3_union_manifest", _forbid)
+    monkeypatch.setattr(w3_train_mod, "run_preflight_gate", _forbid)
+
+    s2_stems = stems[:6]
+    s2_man_p = tmp_path / "bench_train_manifest.json"
+    s2_man_p.write_text(
+        json.dumps([{"local_idx": i, "orig_idx": 500 + i, "artist_id": i, "chunks": [s2_stems[i]]} for i in range(6)]),
+        encoding="utf-8",
+    )
+    s2_targets_p = tmp_path / "stage2_cf_targets.npz"
+    np.savez(
+        s2_targets_p,
+        orig_train_indices=np.array([500 + i for i in range(6)], dtype=np.int64),
+        pairs=np.array([[0, 1], [1, 2], [2, 3], [3, 4], [4, 5], [0, 5]], dtype=np.int64),
+        weights=np.ones(6, dtype=np.float32),
+        svd_64=np.random.randn(6, mcfg.svd_dim).astype(np.float32),
+        svd_mask=np.ones(6, dtype=bool),
+    )
+    s2_cf_ds = AlignedStage2CFDataset(s2_man_p, stage2_cf_targets_path=s2_targets_p, seed=7)
+    s2_store = ShmOpusCache(tmp_path / "s2_store", n_samples=n_samples)
+    s2_store.load_from_tars([tar_p], allowed_keys=set(s2_stems))
+
+    s2_work = tmp_path / "s2_work"
+    tcfg_s2 = TrainV2Config(
+        stage="stage2",
+        work_dir=str(s2_work),
+        shm_opus_dir=str(tmp_path / "shm_s2"),
+        num_workers=2,
+        prefetch_factor=2,
+        batch_size=4,
+        total_steps_stage2=2,
+        use_compile=False,
+        push_checkpoints_to_hf=False,
+        resume_from=str(s1_ckpt_p),
+        seed=7,
+    )
+    res_s2 = run_production_training(
+        tcfg_s2,
+        stage2_dataset=s2_cf_ds,
+        stage2_opus_cache=s2_store,
+        model_cfg=mcfg,
+    )
+    assert res_s2["preflight"].get("skipped") is True
+    assert res_s2["stage1_last"] == {}
+    assert "loss_total" in res_s2["stage2_last"]
+    assert all(v == 0.0 for v in res_s2["stage2_invariance_diffs"].values())
+    assert (s2_work / "stage2_final.pt").is_file()

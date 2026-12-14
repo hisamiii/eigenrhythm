@@ -36,13 +36,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from eigenrhythm.encoder_v1.augs import (
-    CODEC_PROFILES,
-    apply_eq_tilt,
-    apply_loudness_jitter,
-    apply_stereo_width_jitter,
-    simulate_lossy_codec,
-)
+from eigenrhythm.encoder_v1.augs import CODEC_PROFILES
 from eigenrhythm.encoder_v1.distill import (
     ModelEMA,
     Stage2SigLIPTasteLoss,
@@ -729,21 +723,100 @@ class CommercialMasteringAugConfig:
 
 
 class CommercialMasteringAugmentor:
-    """Pure-PyTorch commercial-mastering waveform augmentor (LUFS / EQ / limiter / codec)."""
+    """Batch-vectorized pure-PyTorch commercial-mastering augmentor (LUFS / EQ / limiter / codec).
+
+    Runs fully vectorized on GPU or CPU tensor batches `(B, 2, T)` (single batched STFT/iSTFT for
+    codec subset, single batched rFFT/irFFT for EQ subset, elementwise stereo & loudness/limiter).
+    Use `apply_with_mask(audio)` in Stage-1 training to obtain the exact `(B,) bool` mask of
+    samples whose loudness/dynamics were modified so `valid_dynamics` can be masked cleanly.
+    """
 
     def __init__(self, cfg: CommercialMasteringAugConfig | None = None, seed: int = 7):
         self.cfg = cfg or CommercialMasteringAugConfig()
         self.gen = torch.Generator(device="cpu")
         self.gen.manual_seed(int(seed))
 
-    def _u(self, lo: float, hi: float) -> float:
-        return lo + (hi - lo) * float(torch.rand(1, generator=self.gen).item())
+    def _rand_vec(self, n: int) -> torch.Tensor:
+        return torch.rand((int(n),), generator=self.gen, device="cpu", dtype=torch.float32)
 
-    def _p(self, prob: float) -> bool:
-        return float(torch.rand(1, generator=self.gen).item()) < float(prob)
+    def _uniform_vec(self, n: int, lo: float, hi: float) -> torch.Tensor:
+        return float(lo) + (float(hi) - float(lo)) * self._rand_vec(n)
 
-    def __call__(self, audio: torch.Tensor) -> torch.Tensor:
-        """Apply commercial-mastering augmentations to `(B, 2, T)` float tensor on CPU or GPU."""
+    def _apply_batched_codec(
+        self,
+        x_sub: torch.Tensor,
+        bitrates: list[int],
+        *,
+        n_fft: int = 1024,
+        hop_length: int = 256,
+    ) -> torch.Tensor:
+        Bc, C, T = x_sub.shape
+        device = x_sub.device
+        dtype = x_sub.dtype
+        nyq = float(self.cfg.sample_rate) / 2.0
+
+        cutoffs = torch.tensor(
+            [min(CODEC_PROFILES.get(int(br), CODEC_PROFILES[128])[0], nyq * 0.99) for br in bitrates],
+            device=device,
+            dtype=dtype,
+        )
+        q_steps = torch.tensor(
+            [CODEC_PROFILES.get(int(br), CODEC_PROFILES[128])[1] for br in bitrates],
+            device=device,
+            dtype=dtype,
+        )
+        side_attens = torch.tensor(
+            [CODEC_PROFILES.get(int(br), CODEC_PROFILES[128])[2] for br in bitrates],
+            device=device,
+            dtype=dtype,
+        )
+
+        win = torch.hann_window(n_fft, device=device, dtype=dtype)
+        spec = torch.stft(
+            x_sub.reshape(Bc * C, T), n_fft=n_fft, hop_length=hop_length, window=win, return_complex=True
+        )
+        n_freqs = spec.shape[1]
+        n_frames = spec.shape[2]
+        freqs = torch.linspace(0.0, nyq, n_freqs, device=device, dtype=dtype)
+
+        slope = max(nyq * 0.025, 200.0)
+        # (Bc, 1, F, 1)
+        lp_mask = torch.sigmoid((cutoffs.view(Bc, 1, 1, 1) - freqs.view(1, 1, n_freqs, 1)) / slope)
+
+        spec4 = spec.reshape(Bc, C, n_freqs, n_frames)
+        mag = spec4.abs()
+        phase = torch.angle(spec4)
+
+        frame_scale = mag.amax(dim=2, keepdim=True).clamp(min=1e-5)
+        freq_weight = (0.5 + 1.5 * (freqs / nyq)).view(1, 1, n_freqs, 1)
+        step = q_steps.view(Bc, 1, 1, 1) * frame_scale * freq_weight
+        mag_q = mag + (torch.round(mag / step) * step - mag).detach()
+        mag_q = mag_q * lp_mask
+
+        spec_q = torch.polar(mag_q, phase)
+        mid_s = 0.5 * (spec_q[:, 0] + spec_q[:, 1])
+        side_s = 0.5 * (spec_q[:, 0] - spec_q[:, 1])
+        hf_side_scale = 1.0 - (1.0 - side_attens.view(Bc, 1, 1)) * (freqs / nyq).clamp(0.0, 1.0).view(1, n_freqs, 1)
+        side_s = side_s * hf_side_scale
+        spec_out = torch.stack([mid_s + side_s, mid_s - side_s], dim=1).reshape(Bc * C, n_freqs, n_frames)
+        return torch.istft(spec_out, n_fft=n_fft, hop_length=hop_length, window=win, length=T).reshape(Bc, C, T)
+
+    def _apply_batched_eq_tilt(self, x_sub: torch.Tensor, tilts_db: torch.Tensor) -> torch.Tensor:
+        Bc, _C, T = x_sub.shape
+        device = x_sub.device
+        dtype = x_sub.dtype
+        spec = torch.fft.rfft(x_sub, dim=-1)
+        n_f = spec.shape[-1]
+        nyq = float(self.cfg.sample_rate) / 2.0
+        freqs = torch.linspace(0.0, nyq, n_f, device=device, dtype=dtype).clamp(min=20.0)
+        log_pos = torch.log2(freqs / 1000.0) / math.log2(nyq / 1000.0)
+        log_pos = torch.clamp(log_pos, -1.0, 1.0).view(1, 1, n_f)
+        gain_db = log_pos * (tilts_db.to(device=device, dtype=dtype).view(Bc, 1, 1) * 0.5)
+        gain_lin = torch.pow(10.0, gain_db / 20.0)
+        return torch.fft.irfft(spec * gain_lin, n=T, dim=-1)
+
+    def apply_with_mask(self, audio: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Apply batch-vectorized mastering augs and return `(augmented_audio, loudness_modified_mask)`."""
         c = self.cfg
         x = audio.float()
         if x.ndim == 2:
@@ -751,29 +824,60 @@ class CommercialMasteringAugmentor:
             unbatched = True
         else:
             unbatched = False
+        B = int(x.shape[0])
+        device = x.device
+        y = x.clone()
 
-        outs: list[torch.Tensor] = []
-        for i in range(x.shape[0]):
-            xi = x[i]
-            if self._p(c.p_codec):
-                bi = int(torch.randint(0, len(c.bitrates_kbps), (1,), generator=self.gen).item())
-                xi = simulate_lossy_codec(xi, bitrate_kbps=c.bitrates_kbps[bi], sample_rate=c.sample_rate)
-            if self._p(c.p_eq_tilt):
-                xi = apply_eq_tilt(xi, tilt_db=self._u(*c.eq_tilt_db_range), sample_rate=c.sample_rate)
-            if self._p(c.p_mono_fold):
-                xi = apply_stereo_width_jitter(xi, width=0.0)
-            elif self._p(c.p_stereo_jitter):
-                xi = apply_stereo_width_jitter(xi, width=self._u(0.45, 1.35))
-            if self._p(c.p_loudness_limiter):
-                gain_db = self._u(*c.loudness_db_range)
-                drive_db = self._u(*c.limiter_drive_db_range)
-                # Mastering drive + soft-clip brickwall ceiling, then trim back by drive_db
-                driven = apply_loudness_jitter(xi, gain_db=gain_db + drive_db, soft_limit=True)
-                xi = driven * math.pow(10.0, -drive_db / 20.0)
-            outs.append(xi)
+        # 1. Batched lossy codec simulation on selected subset
+        codec_mask = self._rand_vec(B) < float(c.p_codec)
+        if bool(codec_mask.any().item()):
+            c_idx = torch.nonzero(codec_mask, as_tuple=False).squeeze(-1)
+            br_inds = torch.randint(0, len(c.bitrates_kbps), (int(c_idx.numel()),), generator=self.gen).tolist()
+            bitrates = [int(c.bitrates_kbps[bi]) for bi in br_inds]
+            c_idx_dev = c_idx.to(device=device)
+            y.index_copy_(0, c_idx_dev, self._apply_batched_codec(y.index_select(0, c_idx_dev), bitrates))
 
-        y = torch.stack(outs, dim=0).to(dtype=audio.dtype)
-        return y.squeeze(0) if unbatched else y
+        # 2. Batched EQ tilt on selected subset
+        eq_mask = self._rand_vec(B) < float(c.p_eq_tilt)
+        if bool(eq_mask.any().item()):
+            e_idx = torch.nonzero(eq_mask, as_tuple=False).squeeze(-1)
+            tilts = self._uniform_vec(int(e_idx.numel()), *c.eq_tilt_db_range)
+            e_idx_dev = e_idx.to(device=device)
+            y.index_copy_(0, e_idx_dev, self._apply_batched_eq_tilt(y.index_select(0, e_idx_dev), tilts))
+
+        # 3. Vectorized Mid/Side stereo width & mono fold-down
+        mono_mask = self._rand_vec(B) < float(c.p_mono_fold)
+        jitter_mask = (~mono_mask) & (self._rand_vec(B) < float(c.p_stereo_jitter))
+        if bool((mono_mask | jitter_mask).any().item()):
+            widths = torch.ones((B,), dtype=torch.float32)
+            if bool(jitter_mask.any().item()):
+                widths[jitter_mask] = self._uniform_vec(int(jitter_mask.sum().item()), 0.45, 1.35)
+            widths[mono_mask] = 0.0
+            w_dev = widths.to(device=device, dtype=y.dtype).view(B, 1)
+            mid = 0.5 * (y[:, 0] + y[:, 1])
+            side = 0.5 * (y[:, 0] - y[:, 1]) * w_dev
+            y = torch.stack([mid + side, mid - side], dim=1)
+
+        # 4. Vectorized loudness gain + brickwall soft-limiter (tracks exact loudness_modified mask!)
+        loud_mask_cpu = self._rand_vec(B) < float(c.p_loudness_limiter)
+        loud_mask_dev = loud_mask_cpu.to(device=device)
+        if bool(loud_mask_cpu.any().item()):
+            gain_db = self._uniform_vec(B, *c.loudness_db_range).to(device=device, dtype=y.dtype)
+            drive_db = self._uniform_vec(B, *c.limiter_drive_db_range).to(device=device, dtype=y.dtype)
+            drive_scale = torch.pow(10.0, (gain_db + drive_db) / 20.0).view(B, 1, 1)
+            trim_scale = torch.pow(10.0, -drive_db / 20.0).view(B, 1, 1)
+            y_loud = (torch.tanh((y * drive_scale) * 0.98) / 0.98) * trim_scale
+            y = torch.where(loud_mask_dev.view(B, 1, 1), y_loud, y)
+
+        y = y.to(dtype=audio.dtype)
+        if unbatched:
+            return y.squeeze(0), loud_mask_dev.squeeze(0)
+        return y, loud_mask_dev
+
+    def __call__(self, audio: torch.Tensor) -> torch.Tensor:
+        """Apply commercial-mastering augmentations to `(B, 2, T)` float tensor on CPU or GPU."""
+        y, _loud_mask = self.apply_with_mask(audio)
+        return y
 
 
 def compute_active_drop_ratio(

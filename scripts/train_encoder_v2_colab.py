@@ -53,7 +53,7 @@ log = logging.getLogger("train_encoder_v2_colab")
 
 TRAIN_PIP_DEPS: tuple[str, ...] = (
     "soundfile",
-    "scipy",
+    "soxr",
     "huggingface_hub",
     "onnx",
     "onnxruntime",
@@ -88,6 +88,7 @@ class TrainColabConfig:
     use_fp8: bool = False
     preflight_seconds: float = 30.0
     min_mfu_pct: float = 40.0
+    resume_from: str | None = None
     skip_bootstrap: bool = False
     poll_interval_s: float = 30.0
 
@@ -96,6 +97,7 @@ def _build_remote_train_script(dcfg: TrainColabConfig) -> str:
     qk_flag = "--use-qk-norm" if dcfg.use_qk_norm else "--no-qk-norm"
     attnres_flag = "--use-block-attnres" if dcfg.use_block_attnres else ""
     fp8_flag = "--use-fp8" if dcfg.use_fp8 else ""
+    resume_flag = f'  --resume-from "{dcfg.resume_from}" \\\n' if dcfg.resume_from else ""
     deps = " ".join(TRAIN_PIP_DEPS)
     boot_block = "" if dcfg.skip_bootstrap else f"pip install -q --no-input {deps}\n"
     stage2_args = (
@@ -138,7 +140,7 @@ cd "{REMOTE}"
   --unmasked-tail-frac {float(dcfg.unmasked_tail_frac)} \\
   --preflight-seconds {float(dcfg.preflight_seconds)} \\
   --min-mfu-pct {float(dcfg.min_mfu_pct)} \\
-  {fp8_flag}
+{resume_flag}  {fp8_flag}
 echo "OK" > "$STATUS_FILE"
 """
 
@@ -330,6 +332,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--use-fp8", action="store_true", default=False)
     p.add_argument("--preflight-seconds", type=float, default=30.0)
     p.add_argument("--min-mfu-pct", type=float, default=40.0)
+    p.add_argument("--resume-from", default=None)
     p.add_argument("--skip-bootstrap", action="store_true")
     p.add_argument("--dry-run", action="store_true")
     return p.parse_args(argv)
@@ -364,6 +367,7 @@ def main(argv: list[str] | None = None) -> int:
         use_fp8=args.use_fp8,
         preflight_seconds=args.preflight_seconds,
         min_mfu_pct=args.min_mfu_pct,
+        resume_from=args.resume_from,
         skip_bootstrap=args.skip_bootstrap,
     )
     res = run_train_colab(dcfg, dry_run=args.dry_run)
