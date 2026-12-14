@@ -2240,6 +2240,27 @@ def _discover_audio_separator_model(sep: Any, keywords: tuple[str, ...] | str, f
     return fallback
 
 
+def _build_separator_and_wealy_embeddings(
+    embed_fn: Callable[[list[np.ndarray], np.ndarray], np.ndarray],
+    ht_stems: list[np.ndarray],
+    cand_stems_map: dict[str, list[np.ndarray]],
+    vocal_active: np.ndarray,
+    *,
+    gate_threshold: float = VOCAL_ACTIVITY_GATE_THRESHOLD,
+) -> tuple[np.ndarray, dict[str, np.ndarray]]:
+    """Embed HTDemucs and candidate separators on IDENTICAL track indices for A46,
+    and derive strictly vocal-gated (`> gate_threshold`) WEALY embeddings for A31."""
+    n_tracks = len(ht_stems)
+    all_indices = np.arange(n_tracks, dtype=np.int64)
+    sep_embs: dict[str, np.ndarray] = {}
+    ht_full = embed_fn(ht_stems, all_indices)
+    sep_embs["htdemucs"] = ht_full
+    for sk, stems_s in cand_stems_map.items():
+        sep_embs[sk] = embed_fn(stems_s, all_indices)
+    wealy_gated = _apply_vocal_activity_gate(ht_full, vocal_active, threshold=gate_threshold)
+    return wealy_gated, sep_embs
+
+
 def _extract_a31_a46_live(
     wavs_44k: list[np.ndarray],
     device: torch.device,
@@ -2411,11 +2432,14 @@ def _extract_a31_a46_live(
                     embs_out[int(idx)] = vec.astype(np.float32)
             return embs_out if embs_out is not None else np.zeros((n_tracks, 1024), dtype=np.float32)
 
-        wealy_ht = _embed_whisper_stems(vocal_stems_16k, active_indices)
+        wealy_ht, built_sep_embs = _build_separator_and_wealy_embeddings(
+            _embed_whisper_stems,
+            vocal_stems_16k,
+            cand_vocal_stems_16k,
+            vocal_active,
+        )
         vocal_embs_by_model["WEALY_whisper_decoder"] = wealy_ht
-        sep_embs_by_sep["htdemucs"] = wealy_ht
-        for sk, stems_s in cand_vocal_stems_16k.items():
-            sep_embs_by_sep[sk] = _embed_whisper_stems(stems_s, np.arange(n_tracks))
+        sep_embs_by_sep.update(built_sep_embs)
         teacher_ab["WEALY_whisper_decoder"] = {
             "vocal_gated": True,
             "n_active_tracks": int(len(active_indices)),
@@ -2734,6 +2758,22 @@ def _optional_absent_head_param_names(model: nn.Module, avail_targets: set[str])
     return ignored
 
 
+def _select_trained_serving_emb(
+    out: dict[str, torch.Tensor],
+    trained_targets: set[str] | None = None,
+) -> torch.Tensor:
+    """Concatenate only serving heads that were actually trained (skip absent heads like `cf`)."""
+    parts: list[torch.Tensor] = []
+    if (trained_targets is None or "cf" in trained_targets) and "cf_emb" in out:
+        parts.append(F.normalize(out["cf_emb"].float(), dim=-1))
+    if (trained_targets is None or "mulan" in trained_targets) and "mulan_emb" in out:
+        parts.append(F.normalize(out["mulan_emb"].float(), dim=-1))
+    if not parts:
+        fallback_k = "mulan_emb" if "mulan_emb" in out else next(iter(out))
+        parts.append(F.normalize(out[fallback_k].float(), dim=-1))
+    return torch.cat(parts, dim=-1)
+
+
 def _extract_nano_embeddings_on_audio_dir(
     model: nn.Module,
     cfg: EncoderV1Config,
@@ -2744,8 +2784,9 @@ def _extract_nano_embeddings_on_audio_dir(
     n_samples: int,
     n_crops: int = 1,
     batch_size: int = 32,
+    trained_targets: set[str] | None = None,
 ) -> np.ndarray:
-    """Fast frozen inference of trained `nano` model on keyed `p6`/`MTT` audio -> `(N, cf_dim + mulan_dim)`."""
+    """Fast frozen inference of trained `nano` model on keyed `p6`/`MTT` audio (trained heads only)."""
     model.eval()
     max_s = 30.0 if (n_crops > 1 or n_samples > cfg.sample_rate * 20) else float(n_samples) / float(cfg.sample_rate)
     wavs = _load_keyed_audio_concat(
@@ -2769,7 +2810,7 @@ def _extract_nano_embeddings_on_audio_dir(
             x = torch.stack(batch_t, dim=0).to(device, non_blocking=use_amp)
             with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp):
                 out = model(x, return_teacher=False)
-            emb = torch.cat([F.normalize(out["cf_emb"].float(), dim=-1), F.normalize(out["mulan_emb"].float(), dim=-1)], dim=-1)
+            emb = _select_trained_serving_emb(out, trained_targets=trained_targets)
             chunks.append(emb.cpu().numpy().astype(np.float32))
     return np.concatenate(chunks, axis=0)
 
@@ -2991,7 +3032,7 @@ def run_micro_ablation_steps(
                         head_preds["clap2"].append(vo["clap2_teacher"].float().cpu())
                         head_tgts["clap2"].append(vt["clap2"].float().cpu())
                     primary_tgt = vt["mulan"] if "mulan" in vt else (vt["cf"] if "cf" in vt else next(iter(vt.values())))
-                    ve.append(torch.cat([vo["cf_emb"], vo["mulan_emb"]], dim=-1).float().cpu().numpy())
+                    ve.append(_select_trained_serving_emb(vo, trained_targets=avail_targets).cpu().numpy())
                     v_tgt_arr.append(primary_tgt.float().cpu().numpy())
                     if n_crops > 1 and sum(c.shape[0] for c in saved_crops) < 128:
                         saved_crops.append(va.detach().cpu())
@@ -3092,11 +3133,13 @@ def run_micro_ablation_steps(
                     out_dict["_p6_emb"] = _extract_nano_embeddings_on_audio_dir(
                         model, cfg, in_dir / "a07_p6_audio", [str(x) for x in ld["p6_keys"].tolist()],
                         device=device, n_samples=n_samples, n_crops=n_crops,
+                        trained_targets=avail_targets,
                     )
                 if (in_dir / "a07_mtt_audio").is_dir() and "mtt_keys" in ld.files:
                     out_dict["_mtt_emb"] = _extract_nano_embeddings_on_audio_dir(
                         model, cfg, in_dir / "a07_mtt_audio", [str(x) for x in ld["mtt_keys"].tolist()],
                         device=device, n_samples=n_samples, n_crops=n_crops,
+                        trained_targets=avail_targets,
                     )
     return out_dict
 
@@ -3193,10 +3236,12 @@ def run_probe_a07(
     data_dir: Path | None,
     dry_run: bool,
     seed: int = 7,
+    blend_weight: float = 0.5,
 ) -> dict[str, Any]:
     """A07: MERT-v2-FullSong/30s + CLAP2-L mid-layers (16-22) / NaFlex + EP/ALF."""
     t0 = time.perf_counter()
     thr = PROMOTE_THRESHOLDS["A07_mert_v2_clap2_ep_alf"]
+    eval_blend_weight = 0.75 if dry_run else float(blend_weight)
 
     # Smoke-verify PyTorch EP + ALF modules pass Gate 4 neural health
     d_tok = 32 if dry_run else 64
@@ -3369,6 +3414,7 @@ def run_probe_a07(
                 eval_labels=d["p6_labels"],
                 user_eval_labels=d["p6_user_labels"] if "p6_user_labels" in d.files else None,
                 track_artist_id=d["p6_artist_id"] if "p6_artist_id" in d.files else None,
+                blend_weight=eval_blend_weight,
                 seed=seed,
             )
             mertfs_p6_eval = evaluate_frozen_embedding_probe(
@@ -3377,6 +3423,7 @@ def run_probe_a07(
                 train_mask=d["p6_train_mask"],
                 eval_labels=d["p6_labels"],
                 user_eval_labels=d["p6_user_labels"] if "p6_user_labels" in d.files else None,
+                blend_weight=eval_blend_weight,
                 seed=seed + 4,
             )
             mert_mtt_eval = evaluate_frozen_embedding_probe(
@@ -3384,6 +3431,7 @@ def run_probe_a07(
                 base_emb=d["mtt_base_emb"],
                 train_mask=d["mtt_train_mask"],
                 eval_labels=d["mtt_labels"],
+                blend_weight=eval_blend_weight,
                 seed=seed + 1,
             )
             # Isolated EP/ALF vs plain MERT-v2 comparison (if available)
@@ -3395,6 +3443,7 @@ def run_probe_a07(
                     train_mask=d["p6_train_mask"],
                     eval_labels=d["p6_labels"],
                     user_eval_labels=d["p6_user_labels"] if "p6_user_labels" in d.files else None,
+                    blend_weight=eval_blend_weight,
                     seed=seed + 8,
                 )
             mertfs_mtt_eval = None
@@ -3404,6 +3453,7 @@ def run_probe_a07(
                     base_emb=d["mtt_base_emb"],
                     train_mask=d["mtt_train_mask"],
                     eval_labels=d["mtt_labels"],
+                    blend_weight=eval_blend_weight,
                     seed=seed + 9,
                 )
             clap_p6_eval = evaluate_frozen_embedding_probe(
@@ -3412,6 +3462,7 @@ def run_probe_a07(
                 train_mask=d["p6_train_mask"],
                 eval_labels=d["p6_labels"],
                 user_eval_labels=d["p6_user_labels"] if "p6_user_labels" in d.files else None,
+                blend_weight=eval_blend_weight,
                 seed=seed + 2,
             )
             clap_ug1k_eval = evaluate_frozen_embedding_probe(
@@ -3420,6 +3471,7 @@ def run_probe_a07(
                 train_mask=d["ug1k_train_mask"],
                 eval_labels=d["ug1k_labels"],
                 user_eval_labels=d["ug1k_user_labels"] if "ug1k_user_labels" in d.files else None,
+                blend_weight=eval_blend_weight,
                 seed=seed + 3,
             )
             clap_mtt_eval = None
@@ -3429,6 +3481,7 @@ def run_probe_a07(
                     base_emb=d["mtt_clap2_final"],
                     train_mask=d["mtt_train_mask"],
                     eval_labels=d["mtt_labels"],
+                    blend_weight=eval_blend_weight,
                     seed=seed + 6,
                 )
             if "p6_elec_jazz_auc_delta" in d.files:
@@ -3440,6 +3493,7 @@ def run_probe_a07(
                     base_emb=d["mert_v1_base"],
                     train_mask=d["p6_train_mask"],
                     eval_labels=d["p6_labels"][:, ej_cols],
+                    blend_weight=eval_blend_weight,
                     seed=seed + 7,
                 )
                 mert_elec_jazz_delta = float(ej_eval["delta_auc"])
@@ -3532,6 +3586,7 @@ def run_probe_a07(
             "clap2_ug1k": clap_ug1k_eval,
             "clap2_mtt": clap_mtt_eval,
             "clap2_hooked_layers": clap2_hooked_layers,
+            "eval_blend_weight": float(eval_blend_weight),
         },
         "deltas": {
             "mert_v2_30s_p6_ndcg20": round(mert30_ndcg_d, 5),
@@ -3553,6 +3608,65 @@ def _apply_vocal_activity_gate(vocal_emb: np.ndarray, vocal_activity: np.ndarray
     """Zero out vocal/lyric teacher embeddings on instrumental tracks (`stem_active[:, vocal] <= 0.30`)."""
     mask = (np.asarray(vocal_activity, dtype=np.float32) > float(threshold)).astype(np.float32)[:, None]
     return (np.asarray(vocal_emb, dtype=np.float32) * mask).astype(np.float32)
+
+
+def _select_best_a31_model_train_only(
+    per_model_raw_embs: dict[str, np.ndarray],
+    base_emb: np.ndarray,
+    vocal_activity: np.ndarray,
+    train_mask: np.ndarray,
+    y_tags: np.ndarray,
+    *,
+    artist_id: np.ndarray | None = None,
+    blend_weight: float = 0.25,
+    seed: int = 7,
+) -> tuple[str | None, dict[str, float]]:
+    """Select the best A31 vocal teacher STRICTLY on an internal train-only split (never touching `~train_mask`)."""
+    if not per_model_raw_embs:
+        return None, {}
+    tr_idx = np.flatnonzero(np.asarray(train_mask, dtype=bool))
+    n_tr = len(tr_idx)
+    if n_tr < 6:
+        first_k = next(iter(per_model_raw_embs))
+        return first_k, {first_k: 0.0}
+
+    tr_arts = np.asarray(artist_id)[tr_idx] if artist_id is not None and len(artist_id) == len(train_mask) else None
+    in_tr_rel, in_va_rel = _artist_disjoint_split_indices(
+        n_tr,
+        artist_ids=tr_arts,
+        explicit_train_mask=None,
+        target_val_tracks=max(2, int(round(0.25 * n_tr))),
+        seed=seed + 131,
+    )
+    in_tr = tr_idx[in_tr_rel]
+    in_va = tr_idx[in_va_rel]
+    base_arr = np.asarray(base_emb, dtype=np.float32)
+    y_arr = np.asarray(y_tags, dtype=np.float32)
+
+    wb = fit_train_only_whitener(base_arr[in_tr])
+    zb_tr = apply_whitener(base_arr[in_tr], wb)
+    zb_va = apply_whitener(base_arr[in_va], wb)
+    Wb = fit_train_only_ridge_probe(zb_tr, y_arr[in_tr], alpha=10.0)
+    sc_b_va = zb_va @ Wb
+    base_va_auc = fast_macro_roc_auc(sc_b_va, y_arr[in_va])
+
+    train_cv_scores: dict[str, float] = {}
+    best_key: str | None = None
+    best_score = -999.0
+    bw = float(blend_weight)
+    for m_safe, m_raw in per_model_raw_embs.items():
+        m_gated = _apply_vocal_activity_gate(m_raw, vocal_activity)
+        wc = fit_train_only_whitener(m_gated[in_tr])
+        zc_tr = apply_whitener(m_gated[in_tr], wc)
+        zc_va = apply_whitener(m_gated[in_va], wc)
+        Wc = fit_train_only_ridge_probe(zc_tr, y_arr[in_tr], alpha=10.0)
+        sc_c_va = (1.0 - bw) * sc_b_va + bw * (zc_va @ Wc)
+        d_auc = round(fast_macro_roc_auc(sc_c_va, y_arr[in_va]) - base_va_auc, 5)
+        train_cv_scores[m_safe] = d_auc
+        if d_auc > best_score:
+            best_score = d_auc
+            best_key = m_safe
+    return best_key, train_cv_scores
 
 
 def run_probe_a31_a46(
@@ -3641,6 +3755,7 @@ def run_probe_a31_a46(
             y_tags = d["labels"]
             u_labels = d["user_labels"]
             genres = d["genres"]
+            artist_id = d["artist_id"] if "artist_id" in d.files else None
             p6_hiphop_rnb_delta_preset = float(d["p6_hiphop_rnb_delta"]) if "p6_hiphop_rnb_delta" in d.files else None
             sep_metrics = json.loads(str(d["sep_metrics_json"])) if "sep_metrics_json" in d.files else {}
             teacher_ab = json.loads(str(d["teacher_ab_json"])) if "teacher_ab_json" in d.files else {}
@@ -3656,6 +3771,7 @@ def run_probe_a31_a46(
         p6_hiphop_rnb_delta_preset = p6_hiphop_rnb_delta
         per_model_raw_embs = {}
         per_sep_embs = {}
+        artist_id = syn_sep["artist_ids"]
 
     held = ~np.asarray(tr, dtype=bool)
     voc_gate_bool = np.asarray(vocal_activity, dtype=np.float32) > VOCAL_ACTIVITY_GATE_THRESHOLD
@@ -3709,11 +3825,18 @@ def run_probe_a31_a46(
                 out_g[gname] = 0.0
         return out_g
 
-    # Evaluate every extracted A31 ASR model independently with strict vocal gating!
+    # Select best A31 model STRICTLY via internal train-only split (never on held-out eval!)
     per_model_evals: dict[str, Any] = {}
-    best_a31_emb = vocal_emb_gated
-    best_a31_key = None
-    best_a31_score = -999.0
+    best_a31_key, a31_train_cv_scores = _select_best_a31_model_train_only(
+        per_model_raw_embs,
+        base_emb,
+        vocal_activity,
+        tr,
+        y_tags,
+        artist_id=artist_id,
+        blend_weight=0.25,
+        seed=seed + 17,
+    )
     for m_safe, m_raw in per_model_raw_embs.items():
         m_gated = _apply_vocal_activity_gate(m_raw, vocal_activity)
         m_ev = evaluate_frozen_embedding_probe(
@@ -3726,17 +3849,15 @@ def run_probe_a31_a46(
             "delta_ndcg20": m_ev.get("delta_ndcg20", 0.0),
             "candidate_auc": m_ev["candidate_auc"],
             "baseline_auc": m_ev["baseline_auc"],
+            "train_cv_delta_auc": a31_train_cv_scores.get(m_safe, 0.0),
             "per_genre_auc_delta": m_gd,
         }
-        sc_rank = float(m_ev.get("delta_ndcg20", 0.0)) + float(m_ev["delta_auc"])
-        if sc_rank > best_a31_score:
-            best_a31_score = sc_rank
-            best_a31_emb = m_gated
-            best_a31_key = m_safe
-    if best_a31_key is not None:
-        vocal_emb_gated = best_a31_emb
+    if best_a31_key is not None and best_a31_key in per_model_raw_embs:
+        vocal_emb_gated = _apply_vocal_activity_gate(per_model_raw_embs[best_a31_key], vocal_activity)
         teacher_ab["per_model_evals"] = per_model_evals
         teacher_ab["best_model"] = best_a31_key
+        teacher_ab["selection_method"] = "train_only_inner_split"
+        teacher_ab["train_cv_scores"] = a31_train_cv_scores
 
     # Evaluate every extracted A46 separator's downstream stem embedding independently
     per_sep_evals: dict[str, Any] = {}
@@ -3862,7 +3983,7 @@ def run_probe_a31_a46(
             "a31_indie_auc": float(a31_genre_deltas.get("indie", 0.0)),
             "a31_folk_auc": float(a31_genre_deltas.get("folk", 0.0)),
             "a31_metal_auc": float(a31_genre_deltas.get("metal", 0.0)),
-            "a31_p6_hiphop_rnb_ndcg20": round(p6_hiphop_rnb_delta, 5),
+            "a31_p6_hiphop_rnb_auc": round(p6_hiphop_rnb_delta, 5),
             "a31_worst_instrumental_auc": round(worst_inst, 5),
         },
         "thresholds": thr,
@@ -3929,14 +4050,21 @@ def _evaluate_nano_variant_vs_baseline(
     mtt_d: float | None = round(float(mtt_eval["delta_auc"]), 5) if mtt_eval is not None else None
     p6_d: float | None = round(float(p6_eval["delta_ndcg20"]), 5) if p6_eval is not None else None
 
+    g1_ok = bool(gate1.get("passed", False))
+    g4_ok = bool(variant_metrics.get("gate4_neural_health", {}).get("passed", False))
+    # Strict hard-gate precedence: Gate 1, Gate 3 (`g3_cos_ok`), and Gate 4 MUST ALL pass
+    # before ANY variant can emit `"promote"` (never allow `p6_d` or `mtt_d` to override Gate 3!).
     lift_ok = bool(
         g3_cos_ok
-        or (mtt_d is not None and mtt_d >= float(thresholds.get("mtt_auc_delta", 0.004)))
-        or (p6_d is not None and p6_d >= float(thresholds.get("p6_ndcg_delta", 0.004)))
+        and (
+            val_cos_delta >= float(thresholds.get("val_cos_delta", 0.004))
+            or (mtt_d is not None and mtt_d >= float(thresholds.get("mtt_auc_delta", 0.004)))
+            or (p6_d is not None and p6_d >= float(thresholds.get("p6_ndcg_delta", 0.004)))
+        )
     )
     wall_ok = wall_ratio <= float(thresholds.get("max_wall_ratio", 1.25))
     all_extra_ok = all(bool(v) for v in (extra_checks or {}).values())
-    verdict = "promote" if (lift_ok and wall_ok and all_extra_ok) else "kill"
+    verdict = "promote" if (g1_ok and g3_cos_ok and g4_ok and lift_ok and wall_ok and all_extra_ok) else "kill"
 
     return {
         "variant": variant_name,
@@ -4391,6 +4519,79 @@ class WorkerConfig:
     strict_mamba_kernel: bool = False
 
 
+def reconcile_probe_verdict_with_hard_gates(probe_res: dict[str, Any]) -> dict[str, Any]:
+    """Ensure a serialized probe dict never keeps `verdict == 'promote'` if a top-level hard gate failed."""
+    out = dict(probe_res)
+    gates = out.get("gates")
+    if isinstance(gates, dict) and out.get("verdict") == "promote":
+        failed_gates = [
+            gk for gk in ("zero_leakage", "placebo_and_null", "neural_health")
+            if isinstance(gates.get(gk), dict) and gates[gk].get("passed") is False
+        ]
+        if failed_gates:
+            out["raw_historical_verdict"] = out["verdict"]
+            out["verdict"] = "kill"
+            out["verdict_correction_note"] = (
+                f"Corrected under strict hard-gate precedence (failed: {', '.join(failed_gates)}); "
+                "raw per-probe JSON preserved as historical Colab output."
+            )
+    return out
+
+
+def build_wave2b_summary(
+    out_dir: Path,
+    *,
+    run_id: str,
+    device_type: str,
+    dry_run: bool,
+    steps: int,
+    seed: int,
+    wall_seconds: float,
+    current_results: dict[str, Any],
+    merge_existing: bool = True,
+) -> dict[str, Any]:
+    """Build canonical `wave2b_summary.json`, merging existing `probe_*.json` from earlier subset runs."""
+    merged: dict[str, Any] = {}
+    if merge_existing and out_dir.is_dir():
+        for pid in PROBE_ORDER:
+            if pid in current_results:
+                continue
+            p_path = out_dir / f"probe_{pid}.json"
+            if not p_path.is_file():
+                continue
+            try:
+                loaded = json.loads(p_path.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            if (
+                isinstance(loaded, dict)
+                and loaded.get("probe_id") == pid
+                and bool(loaded.get("dry_run", False)) == bool(dry_run)
+            ):
+                merged[pid] = reconcile_probe_verdict_with_hard_gates(loaded)
+
+    for pid, res in current_results.items():
+        merged[pid] = reconcile_probe_verdict_with_hard_gates(res)
+
+    ordered_pids = [pid for pid in PROBE_ORDER if pid in merged]
+    for pid in sorted(merged):
+        if pid not in ordered_pids:
+            ordered_pids.append(pid)
+
+    ordered_probes = {pid: merged[pid] for pid in ordered_pids}
+    return {
+        "run_id": run_id,
+        "device": device_type,
+        "dry_run": bool(dry_run),
+        "steps": int(steps),
+        "seed": int(seed),
+        "wall_seconds": round(float(wall_seconds), 4),
+        "statuses": {pid: ordered_probes[pid]["status"] for pid in ordered_pids},
+        "verdicts": {pid: ordered_probes[pid]["verdict"] for pid in ordered_pids},
+        "probes": ordered_probes,
+    }
+
+
 def run_wave2b_suite(
     wcfg: WorkerConfig,
     *,
@@ -4556,17 +4757,17 @@ def run_wave2b_suite(
             flush=True,
         )
 
-    summary = {
-        "run_id": wcfg.run_id,
-        "device": device.type,
-        "dry_run": wcfg.dry_run,
-        "steps": eff_steps,
-        "seed": wcfg.seed,
-        "wall_seconds": round(time.perf_counter() - t_suite, 4),
-        "statuses": {pid: results[pid]["status"] for pid in wcfg.probes},
-        "verdicts": {pid: results[pid]["verdict"] for pid in wcfg.probes},
-        "probes": results,
-    }
+    summary = build_wave2b_summary(
+        out_dir,
+        run_id=wcfg.run_id,
+        device_type=device.type,
+        dry_run=wcfg.dry_run,
+        steps=eff_steps,
+        seed=wcfg.seed,
+        wall_seconds=time.perf_counter() - t_suite,
+        current_results=results,
+        merge_existing=True,
+    )
     summary_path = out_dir / "wave2b_summary.json"
     _atomic_write_json(summary_path, summary)
     if wcfg.push_hf and not wcfg.dry_run:

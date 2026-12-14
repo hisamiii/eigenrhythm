@@ -88,9 +88,84 @@ def _connect_ro(db_path: Path) -> sqlite3.Connection:
     return sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
 
 
+def _normalize_bare_artist_name(name: str | None, fallback: str) -> str:
+    """Return normalized bare artist name with any legacy source prefix (`ug::`/`p6::`) stripped."""
+    raw = (name or "").strip().lower()
+    for pref in ("ug::", "p6::"):
+        if raw.startswith(pref):
+            raw = raw[len(pref) :].strip()
+    return raw if raw else fallback.strip().lower()
+
+
 def _artist_hash_int(name: str) -> int:
     h = hashlib.blake2b((name or "").strip().lower().encode("utf-8"), digest_size=8).digest()
     return int.from_bytes(h, "little") & ((1 << 62) - 1)
+
+
+def _assign_a31_artist_ids_and_split(
+    items: list[dict[str, Any]],
+    *,
+    train_frac: float = 0.65,
+    seed: int = 7,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Hash bare normalized artist names across sources (`ug1k` + `p6`) and build a strictly artist-disjoint split."""
+    raw_artists = [str(it.get("artist", "")).strip().lower() for it in items]
+    for a in raw_artists:
+        if a.startswith(("ug::", "p6::")):
+            raise ValueError(f"Source-prefixed artist name breaks cross-source artist disjointness: {a!r}")
+    artist_ids = np.array([_artist_hash_int(a) for a in raw_artists], dtype=np.int64)
+    train_mask = _artist_disjoint_split(artist_ids, train_frac=train_frac, seed=seed)
+    tr_names = {raw_artists[i] for i in range(len(items)) if train_mask[i]}
+    ev_names = {raw_artists[i] for i in range(len(items)) if not train_mask[i]}
+    assert len(tr_names & ev_names) == 0, f"Cross-source bare artist overlap: {sorted(tr_names & ev_names)[:5]}"
+    return artist_ids, train_mask
+
+
+def _load_p6_holdout_artist_hashes(data_root: Path, out_dir: Path | None = None) -> set[int]:
+    """Return hashed bare artist IDs belonging to the `bench_p6` held-out evaluation split."""
+    if out_dir is not None and (out_dir / "a07_labels.npz").is_file():
+        with np.load(out_dir / "a07_labels.npz", allow_pickle=False) as ld:
+            if "p6_artist_id" in ld.files and "p6_train_mask" in ld.files:
+                return set(int(x) for x in ld["p6_artist_id"][~np.asarray(ld["p6_train_mask"], dtype=bool)].tolist())
+
+    p6_db = data_root / "bench_p6" / "corpus.sqlite"
+    p7_manifest_path = data_root / "phase7_v12" / "local_pack" / "bench_train_manifest.json"
+    if not (p6_db.is_file() and p7_manifest_path.is_file()):
+        return set()
+    p7_man = json.loads(p7_manifest_path.read_text(encoding="utf-8"))
+    p7_track_keys = {m["key"] for m in p7_man}
+    con_p6 = _connect_ro(p6_db)
+    tr_rows = con_p6.execute(
+        "SELECT track_id, norm_artist FROM catalog_tracks WHERE chunk_status='ok'"
+    ).fetchall()
+    con_p6.close()
+    p6_tid_to_artist = {int(tid): _normalize_bare_artist_name(art, f"unknown_{tid}") for tid, art in tr_rows}
+    p7_artists = {
+        p6_tid_to_artist[int(k.split(":")[1])]
+        for k in p7_track_keys
+        if int(k.split(":")[1]) in p6_tid_to_artist
+    }
+    holdout_artists = {art for art in p6_tid_to_artist.values() if art not in p7_artists}
+    return {_artist_hash_int(art) for art in holdout_artists}
+
+
+def _filter_excluded_artist_cids(
+    cids: list[int],
+    cand_artists: dict[int, str],
+    excluded_artist_hashes: set[int],
+) -> tuple[list[int], int]:
+    """Filter out candidate IDs whose bare normalized artist hash is in `excluded_artist_hashes`."""
+    if not excluded_artist_hashes:
+        return list(cids), 0
+    kept: list[int] = []
+    n_excluded = 0
+    for cid in cids:
+        bare = _normalize_bare_artist_name(cand_artists.get(cid), f"cand_{cid}")
+        if _artist_hash_int(bare) in excluded_artist_hashes:
+            n_excluded += 1
+        else:
+            kept.append(cid)
+    return kept, n_excluded
 
 
 def _l2_norm(x: np.ndarray) -> np.ndarray:
@@ -462,7 +537,7 @@ def build_a31_a46_pack(data_root: Path, out_dir: Path, *, seed: int = 7) -> dict
                 "source": "ug1k",
                 "genre": UG1K_TO_CANON_GENRE[raw_g],
                 "is_ug1k_41_500": bool(pt == "ultra_underground"),
-                "artist": f"ug::{art}",
+                "artist": _normalize_bare_artist_name(art, f"ug_{tid}"),
                 "emb": _l2_norm(emb),
                 "vocal_prior": -1.0,
                 "users": {f"ug::{u}" for u in ug_track_users[tid]},
@@ -528,7 +603,7 @@ def build_a31_a46_pack(data_root: Path, out_dir: Path, *, seed: int = 7) -> dict
                 "source": "p6",
                 "genre": g_name,
                 "is_ug1k_41_500": False,
-                "artist": f"p6::{p6_tid_to_art.get(tid, f'unk_{tid}')}",
+                "artist": _normalize_bare_artist_name(p6_tid_to_art.get(tid), f"unk_{tid}"),
                 "emb": _l2_norm(emb),
                 "vocal_prior": voc_prior,
                 "users": {f"p6::{u}" for u in p6_tid_users[tid]},
@@ -538,9 +613,8 @@ def build_a31_a46_pack(data_root: Path, out_dir: Path, *, seed: int = 7) -> dict
             })
 
     n = len(items)
-    artist_ids = np.array([_artist_hash_int(it["artist"]) for it in items], dtype=np.int64)
-    # Artist-disjoint split stratified roughly across the whole set
-    train_mask = _artist_disjoint_split(artist_ids, train_frac=0.65, seed=seed + 107)
+    # Hash bare normalized artist names (no `ug::`/`p6::` prefix!) so shared artists never split across train/eval
+    artist_ids, train_mask = _assign_a31_artist_ids_and_split(items, train_frac=0.65, seed=seed + 107)
     g_to_idx = {g: i for i, g in enumerate(A31_GENRE_LIST)}
     labels = np.zeros((n, len(A31_GENRE_LIST)), dtype=np.float32)
     for i, it in enumerate(items):
@@ -593,11 +667,26 @@ def build_a31_a46_pack(data_root: Path, out_dir: Path, *, seed: int = 7) -> dict
     }
 
 
-def build_a43_stereo44k_pack(data_root: Path, out_dir: Path, *, n_tracks: int = 1200, seed: int = 7) -> dict[str, Any]:
-    """Build 1,200 real 44.1 kHz STEREO 30s MP3 previews + real teachers for A43 (32 kHz DualRes STFT)."""
+def build_a43_stereo44k_pack(
+    data_root: Path,
+    out_dir: Path,
+    *,
+    n_tracks: int = 1200,
+    seed: int = 7,
+    excluded_artist_hashes: set[int] | None = None,
+) -> dict[str, Any]:
+    """Build 1,200 real 44.1 kHz STEREO 30s MP3 previews + real teachers for A43 (32 kHz DualRes STFT).
+
+    Explicitly excludes `bench_p6` holdout artists so downstream `p6` evaluation has zero artist leakage.
+    """
     rng = np.random.default_rng(seed + 211)
     a43_dir = out_dir / "a43_stereo44k"
     a43_dir.mkdir(parents=True, exist_ok=True)
+    excl_hashes = (
+        _load_p6_holdout_artist_hashes(data_root, out_dir=out_dir)
+        if excluded_artist_hashes is None
+        else set(excluded_artist_hashes)
+    )
 
     previews_dir = data_root / "previews"
     preview_map: dict[int, Path] = {}
@@ -626,18 +715,24 @@ def build_a43_stereo44k_pack(data_root: Path, out_dir: Path, *, n_tracks: int = 
     }
     con_lib.close()
 
-    valid_cids = [
+    raw_valid_cids = [
         cid for cid in sorted(preview_map)
         if f"candidate:{cid}" in cand_row and f"candidate:{cid}" in ev2_row
     ]
+    valid_cids, n_excl_p6 = _filter_excluded_artist_cids(raw_valid_cids, cand_artists, excl_hashes)
     rng.shuffle(valid_cids)
     selected = sorted(valid_cids[: min(int(n_tracks), len(valid_cids))])
 
     n = len(selected)
     keys = np.array([f"c{cid:06d}" for cid in selected], dtype=str)
     filenames = np.array([f"c{cid:06d}.mp3" for cid in selected], dtype=str)
-    artist_ids = np.array([_artist_hash_int(cand_artists.get(cid, f"cand_{cid}")) for cid in selected], dtype=np.int64)
+    artist_ids = np.array(
+        [_artist_hash_int(_normalize_bare_artist_name(cand_artists.get(cid), f"cand_{cid}")) for cid in selected],
+        dtype=np.int64,
+    )
     train_mask = _artist_disjoint_split(artist_ids, train_frac=0.8333, seed=seed + 223)
+    p6_train_overlap = len(set(int(a) for a in artist_ids[train_mask].tolist()) & excl_hashes)
+    assert p6_train_overlap == 0, f"A43 train overlapped {p6_train_overlap} bench_p6 holdout artists!"
 
     mulan_arr = np.empty((n, 512), dtype=np.float16)
     omar_temp_arr = np.empty((n, 6, 3, 1024), dtype=np.float16)
@@ -683,6 +778,8 @@ def build_a43_stereo44k_pack(data_root: Path, out_dir: Path, *, n_tracks: int = 
         "n_val": int((~train_mask).sum()),
         "n_artists": int(len(np.unique(artist_ids))),
         "artist_overlap": 0,
+        "excluded_p6_holdout_candidates": int(n_excl_p6),
+        "p6_holdout_train_overlap": int(p6_train_overlap),
         "tars": [tar0, tar1],
     }
 

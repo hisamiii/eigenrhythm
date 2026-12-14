@@ -838,3 +838,427 @@ def test_phase7_v12_remote_schema_and_clap2_sequential_blocks(tmp_path: Path) ->
     sf.write(str(a43_dir / "audio" / "c000001.wav"), np.zeros((44_100, 2), dtype=np.float32), 44_100)
     a43_found = discover_a43_stereo44k_pack(tmp_path)
     assert a43_found is not None and a43_found[2] == 44_100
+
+
+# ---------------------------------------------------------------------------
+# 7. Adversarial Gate Mutant-Killing & Split/Selection Hygiene Tests (#573)
+# ---------------------------------------------------------------------------
+
+
+def _make_nano_metrics_stub(
+    *,
+    val_cosine: float,
+    val_placebo_cosine: float = 0.01,
+    val_null_cosine: float = 0.35,
+    wall_seconds: float = 350.0,
+    params: int = 22_500_000,
+    gate4_passed: bool = True,
+    seed: int = 7,
+) -> dict[str, Any]:
+    rng = np.random.default_rng(seed)
+    n_val = 40
+    emb = rng.standard_normal((n_val, 32)).astype(np.float32)
+    emb /= np.linalg.norm(emb, axis=1, keepdims=True) + 1e-8
+    tgt = rng.standard_normal((n_val, 16)).astype(np.float32)
+    tgt /= np.linalg.norm(tgt, axis=1, keepdims=True) + 1e-8
+    return {
+        "val_cosine": float(val_cosine),
+        "val_placebo_cosine": float(val_placebo_cosine),
+        "val_null_cosine": float(val_null_cosine),
+        "wall_seconds": float(wall_seconds),
+        "params": int(params),
+        "gate4_neural_health": {
+            "passed": bool(gate4_passed),
+            "unconnected_tensor_frac": 0.0,
+            "dead_elem_frac": 0.0 if gate4_passed else 0.25,
+        },
+        "_val_embeddings": emb,
+        "_val_teacher_targets": tgt,
+    }
+
+
+def test_gate3_and_nano_verdict_enforce_hard_gate_precedence_and_kill_mutants_m1_m5() -> None:
+    from wave2b_remote_worker import _evaluate_nano_variant_vs_baseline, _gate3_check
+
+    # Kill m1 (`_gate3_check` always passes): must fail when below baseline+delta, placebo, or null
+    ok_low, rep_low = _gate3_check(
+        candidate_score=0.75853, baseline_score=0.78906, placebo_score=-0.01485, null_scores=0.43983, min_delta=0.004
+    )
+    assert ok_low is False and rep_low["passed"] is False
+
+    ok_pl, rep_pl = _gate3_check(
+        candidate_score=0.76, baseline_score=0.75, placebo_score=0.77, null_scores=[0.50, 0.50, 0.50], min_delta=0.004
+    )
+    assert ok_pl is False and rep_pl["passed"] is False
+
+    ok_null, rep_null = _gate3_check(
+        candidate_score=0.76, baseline_score=0.75, placebo_score=0.75, null_scores=[0.80, 0.80, 0.80], min_delta=0.004
+    )
+    assert ok_null is False and rep_null["passed"] is False
+
+    ok_good, rep_good = _gate3_check(
+        candidate_score=0.76, baseline_score=0.75, placebo_score=0.75, null_scores=[0.50, 0.50, 0.50], min_delta=0.004
+    )
+    assert ok_good is True and rep_good["passed"] is True
+
+    # Kill m5 (hardcoded `verdict="promote"`) + exact A43 regression case:
+    # val_cos < 0 (`-0.03053`) with positive `p6_d > 0.004` (`+0.01440`) MUST emit `"kill"`!
+    thr_a43 = PROMOTE_THRESHOLDS["A43_32khz_dualres_stft"]
+    base_a43 = _make_nano_metrics_stub(val_cosine=0.78906, wall_seconds=331.8, seed=11)
+    cand_a43 = _make_nano_metrics_stub(
+        val_cosine=0.75853, val_placebo_cosine=-0.01485, val_null_cosine=0.43983, wall_seconds=354.7, seed=12
+    )
+    res_a43 = _evaluate_nano_variant_vs_baseline(
+        probe_id="A43_32khz_dualres_stft",
+        variant_name="32khz_dualres_stereo_stft",
+        variant_metrics=cand_a43,
+        base_metrics=base_a43,
+        thresholds=thr_a43,
+        mtt_eval={"delta_auc": -0.02941},
+        p6_eval={"delta_ndcg20": 0.01440},
+        extra_checks={"mono_safe_mid_and_energy": True},
+        seed=43,
+    )
+    assert res_a43["val_cos_delta"] < 0.0
+    assert res_a43["p6_probe_ndcg20_delta"] == 0.0144
+    assert res_a43["gates"]["placebo_and_null"]["passed"] is False
+    assert res_a43["verdict"] == "kill"
+
+    # Even with huge MTT + p6 lift, failing Gate 3 MUST still emit `"kill"`
+    res_override = _evaluate_nano_variant_vs_baseline(
+        probe_id="A43_32khz_dualres_stft",
+        variant_name="override_attempt",
+        variant_metrics=cand_a43,
+        base_metrics=base_a43,
+        thresholds=thr_a43,
+        mtt_eval={"delta_auc": 0.05},
+        p6_eval={"delta_ndcg20": 0.05},
+        extra_checks={"mono_safe_mid_and_energy": True},
+        seed=44,
+    )
+    assert res_override["verdict"] == "kill"
+
+    # Passing Gate 3 + Gate 1 + Gate 4 + wall_ratio + extra_checks emits `"promote"`
+    cand_good = _make_nano_metrics_stub(
+        val_cosine=0.80100, val_placebo_cosine=0.01, val_null_cosine=0.40, wall_seconds=380.0, seed=13
+    )
+    res_good = _evaluate_nano_variant_vs_baseline(
+        probe_id="A15_attnres_diffv2_mamba3",
+        variant_name="diff_v2",
+        variant_metrics=cand_good,
+        base_metrics=base_a43,
+        thresholds=PROMOTE_THRESHOLDS["A15_attnres_diffv2_mamba3"],
+        mtt_eval={"delta_auc": -0.008},
+        p6_eval={"delta_ndcg20": 0.0015},
+        extra_checks={"ok": True},
+        seed=45,
+    )
+    assert res_good["gates"]["placebo_and_null"]["passed"] is True
+    assert res_good["verdict"] == "promote"
+
+    # Failing wall_ratio or extra_checks or Gate 4 MUST emit `"kill"` even when Gate 3 passes
+    cand_slow = _make_nano_metrics_stub(
+        val_cosine=0.80100, val_placebo_cosine=0.01, val_null_cosine=0.40, wall_seconds=500.0, seed=14
+    )
+    assert (
+        _evaluate_nano_variant_vs_baseline(
+            probe_id="A15_attnres_diffv2_mamba3",
+            variant_name="slow",
+            variant_metrics=cand_slow,
+            base_metrics=base_a43,
+            thresholds=PROMOTE_THRESHOLDS["A15_attnres_diffv2_mamba3"],
+            seed=46,
+        )["verdict"]
+        == "kill"
+    )
+    assert (
+        _evaluate_nano_variant_vs_baseline(
+            probe_id="A15_attnres_diffv2_mamba3",
+            variant_name="extra_fail",
+            variant_metrics=cand_good,
+            base_metrics=base_a43,
+            thresholds=PROMOTE_THRESHOLDS["A15_attnres_diffv2_mamba3"],
+            extra_checks={"mono_safe": False},
+            seed=47,
+        )["verdict"]
+        == "kill"
+    )
+    cand_bad_g4 = _make_nano_metrics_stub(
+        val_cosine=0.80100, val_placebo_cosine=0.01, val_null_cosine=0.40, wall_seconds=380.0, gate4_passed=False, seed=15
+    )
+    assert (
+        _evaluate_nano_variant_vs_baseline(
+            probe_id="A15_attnres_diffv2_mamba3",
+            variant_name="bad_g4",
+            variant_metrics=cand_bad_g4,
+            base_metrics=base_a43,
+            thresholds=PROMOTE_THRESHOLDS["A15_attnres_diffv2_mamba3"],
+            seed=48,
+        )["verdict"]
+        == "kill"
+    )
+
+
+def test_frozen_probe_placebo_kills_zero_placebo_mutant_m3() -> None:
+    from wave2b_remote_worker import _gate3_check
+
+    # Informative base embeddings so baseline_auc is well above 0.50 chance (~0.80+)
+    syn = _make_synthetic_teacher_probe_data(n_tracks=200, dim=24, n_tags=6, signal_boost=0.40, seed=31)
+    rng = np.random.default_rng(31)
+    strong_base = syn["latent"] + rng.normal(scale=0.35, size=syn["latent"].shape).astype(np.float32)
+    strong_base /= np.linalg.norm(strong_base, axis=1, keepdims=True) + 1e-8
+    strong_cand = syn["latent"] + rng.normal(scale=0.15, size=syn["latent"].shape).astype(np.float32)
+    strong_cand /= np.linalg.norm(strong_cand, axis=1, keepdims=True) + 1e-8
+
+    ev = evaluate_frozen_embedding_probe(
+        cand_emb=strong_cand,
+        base_emb=strong_base,
+        train_mask=syn["train_mask"],
+        eval_labels=syn["y_tags"],
+        blend_weight=0.5,
+        seed=31,
+    )
+    # Kills m3 (`placebo_scores = 0`, which produces placebo_auc == 0.50 instead of baseline_auc > 0.70!)
+    assert ev["baseline_auc"] > 0.70
+    assert ev["placebo_auc"] > 0.70
+    assert abs(ev["placebo_auc"] - ev["baseline_auc"]) <= 1e-4
+
+    # Degraded candidate (pure noise) must NOT beat placebo in Gate 3
+    noise_cand = rng.standard_normal(strong_base.shape).astype(np.float32)
+    ev_bad = evaluate_frozen_embedding_probe(
+        cand_emb=noise_cand,
+        base_emb=strong_base,
+        train_mask=syn["train_mask"],
+        eval_labels=syn["y_tags"],
+        blend_weight=0.5,
+        seed=31,
+    )
+    assert abs(ev_bad["placebo_auc"] - ev_bad["baseline_auc"]) <= 1e-4
+    g3_ok, _ = _gate3_check(
+        candidate_score=ev_bad["candidate_auc"],
+        baseline_score=ev_bad["baseline_auc"],
+        placebo_score=ev_bad["placebo_auc"],
+        null_scores=ev_bad["null_aucs"],
+    )
+    assert g3_ok is False
+
+
+def test_wave2b_summary_merges_existing_probes_and_reconciles_hard_gates(tmp_path: Path) -> None:
+    out_dir = tmp_path / "merge_out"
+    out_dir.mkdir(parents=True)
+
+    # Pre-populate A31_A46 (earlier run) and historical A43 (with failed Gate 3 + stale "promote")
+    (out_dir / "probe_A31_A46_sep_vocal_teachers.json").write_text(
+        json.dumps({
+            "probe_id": "A31_A46_sep_vocal_teachers",
+            "status": "completed",
+            "verdict": "kill",
+            "dry_run": True,
+        }),
+        encoding="utf-8",
+    )
+    (out_dir / "probe_A43_32khz_dualres_stft.json").write_text(
+        json.dumps({
+            "probe_id": "A43_32khz_dualres_stft",
+            "status": "completed",
+            "verdict": "promote",
+            "dry_run": True,
+            "gates": {
+                "zero_leakage": {"passed": True},
+                "placebo_and_null": {"passed": False, "violation": "candidate <= baseline"},
+                "neural_health": {"passed": True},
+            },
+        }),
+        encoding="utf-8",
+    )
+
+    # Run only a 1-probe subset (`A07`); summary MUST retain A31_A46 & A43 and fix A43's verdict!
+    wcfg = WorkerConfig(
+        out_dir=out_dir,
+        probes=("A07_mert_v2_clap2_ep_alf",),
+        steps=1,
+        dry_run=True,
+        run_id="merge_test",
+    )
+    summary = run_wave2b_suite(wcfg)
+    assert list(summary["probes"].keys()) == [
+        "A07_mert_v2_clap2_ep_alf",
+        "A31_A46_sep_vocal_teachers",
+        "A43_32khz_dualres_stft",
+    ]
+    assert summary["verdicts"]["A31_A46_sep_vocal_teachers"] == "kill"
+    assert summary["verdicts"]["A43_32khz_dualres_stft"] == "kill"
+    assert summary["probes"]["A43_32khz_dualres_stft"]["raw_historical_verdict"] == "promote"
+    assert summary["probes"]["A07_mert_v2_clap2_ep_alf"]["metrics"]["eval_blend_weight"] == 0.75
+
+    # Verify A31 dry-run uses renamed `a31_p6_hiphop_rnb_auc` key
+    a31_dry = run_probe_a31_a46(device=torch.device("cpu"), data_dir=None, dry_run=True, seed=7)
+    assert "a31_p6_hiphop_rnb_auc" in a31_dry["deltas"]
+    assert "a31_p6_hiphop_rnb_ndcg20" not in a31_dry["deltas"]
+
+
+def test_a46_symmetric_gating_a43_trained_heads_and_a31_train_only_selection() -> None:
+    from wave2b_remote_worker import (
+        _build_separator_and_wealy_embeddings,
+        _select_best_a31_model_train_only,
+        _select_trained_serving_emb,
+    )
+
+    # 1. A46 symmetric gating: HTDemucs and MelRoformer MUST embed identical index sets, while WEALY is gated
+    n = 12
+    ht_stems = [np.ones(16, dtype=np.float32) * (i + 1) for i in range(n)]
+    mel_stems = [np.ones(16, dtype=np.float32) * (i + 101) for i in range(n)]
+    vocal_active = np.array([0.05 if i % 2 == 0 else 0.85 for i in range(n)], dtype=np.float32)
+    seen_indices: list[np.ndarray] = []
+
+    def fake_embed(stems_list: list[np.ndarray], idx_list: np.ndarray) -> np.ndarray:
+        seen_indices.append(np.asarray(idx_list, dtype=np.int64).copy())
+        out = np.zeros((len(stems_list), 4), dtype=np.float32)
+        for idx in idx_list:
+            out[int(idx)] = float(stems_list[int(idx)][0])
+        return out
+
+    wealy_gated, sep_map = _build_separator_and_wealy_embeddings(
+        fake_embed, ht_stems, {"melroformer": mel_stems}, vocal_active
+    )
+    assert len(seen_indices) == 2
+    assert np.array_equal(seen_indices[0], np.arange(n))
+    assert np.array_equal(seen_indices[1], np.arange(n))
+    assert np.all(sep_map["htdemucs"][vocal_active <= 0.30] > 0.0)
+    assert np.all(sep_map["melroformer"][vocal_active <= 0.30] > 0.0)
+    assert np.all(wealy_gated[vocal_active <= 0.30] == 0.0)
+    assert np.allclose(wealy_gated[vocal_active > 0.30], sep_map["htdemucs"][vocal_active > 0.30])
+
+    # 2. A43 trained-only serving heads: omit untrained `cf_emb` when `"cf"` absent from trained_targets
+    out_tensors = {
+        "cf_emb": torch.full((4, 256), float("nan")),
+        "mulan_emb": torch.randn(4, 512),
+    }
+    emb_mulan_only = _select_trained_serving_emb(out_tensors, trained_targets={"mulan", "dynamics"})
+    assert emb_mulan_only.shape == (4, 512)
+    assert torch.isfinite(emb_mulan_only).all()
+    assert torch.allclose(emb_mulan_only, F.normalize(out_tensors["mulan_emb"], dim=-1))
+
+    out_both = {"cf_emb": torch.randn(4, 256), "mulan_emb": torch.randn(4, 512)}
+    emb_both = _select_trained_serving_emb(out_both, trained_targets={"mulan", "cf"})
+    assert emb_both.shape == (4, 768)
+
+    # 3. A31 train-only model selection: corrupting held-out (`~train_mask`) labels/embs MUST NOT change selection!
+    syn = _make_synthetic_teacher_probe_data(n_tracks=160, dim=16, n_tags=6, seed=41)
+    rng = np.random.default_rng(41)
+    tr = syn["train_mask"]
+    held = ~tr
+    voc_act = np.full(160, 0.85, dtype=np.float32)
+    models_a = {
+        "good_model": (syn["latent"] + rng.normal(scale=0.05, size=syn["latent"].shape)).astype(np.float32),
+        "noisy_model": rng.standard_normal(syn["cand_emb"].shape).astype(np.float32),
+    }
+    k1, cv1 = _select_best_a31_model_train_only(
+        models_a, syn["base_emb"], voc_act, tr, syn["y_tags"], artist_id=syn["artist_ids"], seed=41
+    )
+    # Arbitrarily corrupt held-out rows in BOTH embeddings and labels
+    y_mut = syn["y_tags"].copy()
+    y_mut[held] = 1.0 - y_mut[held]
+    models_b = {
+        "good_model": models_a["good_model"].copy(),
+        "noisy_model": models_a["noisy_model"].copy(),
+    }
+    models_b["good_model"][held] = -999.0
+    models_b["noisy_model"][held] = syn["latent"][held]
+    k2, cv2 = _select_best_a31_model_train_only(
+        models_b, syn["base_emb"], voc_act, tr, y_mut, artist_id=syn["artist_ids"], seed=41
+    )
+    assert k1 == k2 == "good_model"
+    assert cv1 == cv2
+
+
+def test_build_wave2b_inputs_artist_split_kills_prefix_mutant_m6_and_excludes_p6_holdout(tmp_path: Path) -> None:
+    import sqlite3
+
+    import build_wave2b_inputs as bwi
+
+    # Build minimal synthetic ug1k + p6 fixture with 15 SHARED bare artist names across ug1k and p6!
+    data_root = tmp_path / "data_root"
+    ug_dir = data_root / "bench_underground_1k"
+    p6_dir = data_root / "bench_p6"
+    for d in (ug_dir / "embeddings_v2", ug_dir / "chunks", p6_dir / "embeddings_v2", p6_dir / "chunks"):
+        d.mkdir(parents=True)
+
+    shared_artists = [f"shared_artist_{i:02d}" for i in range(15)]
+    ug_artists = shared_artists + [f"ug_only_{i:02d}" for i in range(9)]  # 24 tracks
+    p6_artists = shared_artists + [f"p6_only_{i:02d}" for i in range(9)]  # 24 tracks
+
+    rng = np.random.default_rng(7)
+    # ug1k fixture
+    con_ug = sqlite3.connect(ug_dir / "corpus.sqlite")
+    con_ug.execute("CREATE TABLE catalog_tracks (track_id INT, norm_artist TEXT, macro_genre TEXT, pop_tier TEXT, chunk_status TEXT)")
+    con_ug.execute("CREATE TABLE user_listens (user_name TEXT, track_id INT)")
+    ug_keys = []
+    for idx, art in enumerate(ug_artists):
+        tid = idx + 1
+        g = bwi.UG1K_GENRES[idx % len(bwi.UG1K_GENRES)]
+        con_ug.execute("INSERT INTO catalog_tracks VALUES (?, ?, ?, 'ultra_underground', 'ok')", (tid, art, g))
+        con_ug.execute("INSERT INTO user_listens VALUES (?, ?)", (f"u_{idx % 4}", tid))
+        ug_keys.append(f"track:{tid}")
+        (ug_dir / "chunks" / f"u{tid:06d}_0.opus").write_bytes(b"OggS0")
+        (ug_dir / "chunks" / f"u{tid:06d}_1.opus").write_bytes(b"OggS1")
+    con_ug.commit()
+    con_ug.close()
+    (ug_dir / "embeddings_v2" / "keys.json").write_text(json.dumps(ug_keys), encoding="utf-8")
+    np.save(ug_dir / "embeddings_v2" / "mulan.npy", rng.standard_normal((len(ug_keys), 2, 8)).astype(np.float32))
+    np.save(ug_dir / "embeddings_v2" / "clap2_l.npy", rng.standard_normal((len(ug_keys), 2, 8)).astype(np.float32))
+
+    # p6 fixture
+    con_p6 = sqlite3.connect(p6_dir / "corpus.sqlite")
+    con_p6.execute("CREATE TABLE catalog_tracks (track_id INT, norm_artist TEXT, chunk_status TEXT)")
+    con_p6.execute("CREATE TABLE users (user_name TEXT, genre_bucket TEXT, accepted INT)")
+    con_p6.execute("CREATE TABLE user_listens (user_name TEXT, track_id INT)")
+    p6_buckets = ("hiphop_rnb", "electronic", "pop")
+    for bi, b in enumerate(p6_buckets):
+        con_p6.execute("INSERT INTO users VALUES (?, ?, 1)", (f"pu_{bi}", b))
+    p6_keys = []
+    for idx, art in enumerate(p6_artists):
+        tid = idx + 1
+        con_p6.execute("INSERT INTO catalog_tracks VALUES (?, ?, 'ok')", (tid, art))
+        con_p6.execute("INSERT INTO user_listens VALUES (?, ?)", (f"pu_{idx % 3}", tid))
+        p6_keys.append(f"track:{tid}")
+        (p6_dir / "chunks" / f"b{tid:06d}_0.opus").write_bytes(b"OggS0")
+    con_p6.commit()
+    con_p6.close()
+    (p6_dir / "embeddings_v2" / "keys.json").write_text(json.dumps(p6_keys), encoding="utf-8")
+    np.save(p6_dir / "embeddings_v2" / "mulan.npy", rng.standard_normal((len(p6_keys), 3, 8)).astype(np.float32))
+    np.save(p6_dir / "embeddings_v2" / "clap2_l.npy", rng.standard_normal((len(p6_keys), 3, 8)).astype(np.float32))
+    np.save(p6_dir / "embeddings_v2" / "stem_active.npy", np.ones((len(p6_keys), 3, 4), dtype=np.float32) * 0.6)
+
+    # Multi-seed check across 8 seeds: kills m6 (`ug::` / `p6::` prefix breaking cross-source disjointness!)
+    key_to_bare_art = {f"ug_u{i + 1:06d}": a for i, a in enumerate(ug_artists)}
+    key_to_bare_art.update({f"p6_b{i + 1:06d}": a for i, a in enumerate(p6_artists)})
+    for sd in range(8):
+        out_dir = tmp_path / f"out_seed_{sd}"
+        out_dir.mkdir(parents=True)
+        bwi.build_a31_a46_pack(data_root, out_dir, seed=sd)
+        with np.load(out_dir / "a31_a46_labels.npz", allow_pickle=False) as ld:
+            keys = [str(k) for k in ld["keys"].tolist()]
+            aids = ld["artist_id"]
+            tr = ld["train_mask"]
+        bare_arts = [key_to_bare_art[k] for k in keys]
+        # Same bare artist across ug1k and p6 MUST map to identical artist_id!
+        seen_aid: dict[str, int] = {}
+        for ba, aid in zip(bare_arts, aids.tolist()):
+            if ba in seen_aid:
+                assert seen_aid[ba] == aid, f"Artist {ba!r} got different hashes across sources!"
+            seen_aid[ba] = aid
+        tr_bare = {bare_arts[i] for i in range(len(keys)) if tr[i]}
+        ev_bare = {bare_arts[i] for i in range(len(keys)) if not tr[i]}
+        assert len(tr_bare & ev_bare) == 0, f"Seed {sd}: shared artist leaked across train/eval: {tr_bare & ev_bare}"
+
+    # Verify `_assign_a31_artist_ids_and_split` rejects legacy `ug::`/`p6::` prefixes loudly
+    with pytest.raises(ValueError, match="Source-prefixed artist"):
+        bwi._assign_a31_artist_ids_and_split([{"artist": "ug::foo"}, {"artist": "p6::foo"}])
+
+    # Verify A43 `p6` holdout artist exclusion removes all overlapping artists
+    holdout_hashes = {bwi._artist_hash_int(a) for a in ("dr peacock", "kenshi yonezu", "soulfly")}
+    cand_map = {1: "dr peacock", 2: "kenshi yonezu", 3: "soulfly", 4: "aphex twin", 5: "boards of canada"}
+    kept, n_excl = bwi._filter_excluded_artist_cids([1, 2, 3, 4, 5], cand_map, holdout_hashes)
+    assert kept == [4, 5]
+    assert n_excl == 3
