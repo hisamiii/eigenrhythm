@@ -13,12 +13,14 @@ embeddings (`stream_compact`, `trajectory`, `dynamics_16`, `stem_active`) with:
 """
 
 from eigenrhythm.taste_xfmr.data_packer import (
+    SECTION_SPAN_MODES,
     InteractionEvent,
     MemmapSequenceShardReader,
     PackerConfig,
     UserSequenceRecord,
     ZeroLeakageBlocklist,
     ZeroLeakagePackError,
+    assert_chronological_section_contract,
     collapse_artist_text,
     extract_artist_keys,
     inventory_local_user_datasets,
@@ -43,6 +45,7 @@ from eigenrhythm.taste_xfmr.model import (
     TasteXfmrConfig,
     TrackAudioFeatures,
     UserTasteTransformer,
+    build_heard_section_mask,
     configure_end_to_end_finetuning,
 )
 
@@ -76,6 +79,7 @@ def __getattr__(name: str):
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 __all__ = [
+    "SECTION_SPAN_MODES",
     "AudioToTasteBridge",
     "CatalogAudioStore",
     "CausalDiffV2Attention",
@@ -103,6 +107,8 @@ __all__ = [
     "UserTasteTransformer",
     "ZeroLeakageBlocklist",
     "ZeroLeakagePackError",
+    "assert_chronological_section_contract",
+    "build_heard_section_mask",
     "build_taste_dataloaders",
     "collapse_artist_text",
     "collate_taste_batch",

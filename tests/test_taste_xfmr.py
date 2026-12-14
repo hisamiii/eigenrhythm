@@ -39,6 +39,7 @@ from eigenrhythm.taste_xfmr.data_packer import (
     PackerConfig,
     UserSequenceRecord,
     ZeroLeakageBlocklist,
+    assert_chronological_section_contract,
     collapse_artist_text,
     inventory_local_user_datasets,
     iter_lfm2b_tsv,
@@ -55,6 +56,7 @@ from eigenrhythm.taste_xfmr.model import (
     TasteXfmrConfig,
     TrackAudioFeatures,
     UserTasteTransformer,
+    build_heard_section_mask,
     configure_end_to_end_finetuning,
 )
 from eigenrhythm.taste_xfmr.train import (
@@ -364,6 +366,203 @@ def test_skip_veto_polarity_zero_when_no_skips_and_lowers_skip_matching_candidat
         assert torch.all(veto_pair[1] == 0.0)
 
 
+def test_causal_heard_section_mask_zero_unheard_leakage_and_grad_contract() -> None:
+    """Adversarial causal heard-section contract for RawAudioSectionTokenizer + SkipVetoHead.
+
+    Scope contract:
+      - Section-indexed history features (`stream_compact[..., k, :]`, `stem_active[..., k, :]`)
+        for unheard sections `k >= n_heard = ceil(clamp(completion_ratio, 0, 1) * K).clamp(1, K)`
+        must have exact `0.0` forward diff and exact `0.0` backward gradient on `hist_ctx`,
+        `user_pos_queries`, `user_neg_queries`, and `veto_penalty`.
+      - Track-level global summaries (`dynamics_16`, `trajectory`, optional `global_acoustic`) are
+        clip-level descriptors (not section-indexed) and remain outside per-section masking.
+      - Candidates always use `section_valid_mask=None` (all `K` sections active).
+    """
+    torch.manual_seed(29)
+    cfg = TasteXfmrConfig.tiny(dropout=0.0, causal_heard_section_mask=True)
+    assert cfg.causal_heard_section_mask is True
+    model = UserTasteTransformer(cfg).eval()
+    B, T, C, K = 2, 4, 5, cfg.temporal_k
+    assert K == 6
+
+    # Direct helper checks (including OOD bounds and k=0 floor at 0.0)
+    probe_comp = torch.tensor([[-0.1, 0.0, 0.10, 0.25, 0.50, 1.0, 1.5]], dtype=torch.float32)
+    m = build_heard_section_mask(probe_comp, K)
+    assert m.shape == (1, 7, K) and m.dtype == torch.bool
+    expected_n = [1, 1, 1, 2, 3, 6, 6]
+    for idx, n_h in enumerate(expected_n):
+        assert int(m[0, idx].sum().item()) == n_h
+        assert bool(m[0, idx, :n_h].all().item()) is True
+        if n_h < K:
+            assert bool(m[0, idx, n_h:].any().item()) is False
+    with pytest.raises(ValueError, match="temporal_k"):
+        build_heard_section_mask(probe_comp, 0)
+
+    # Event t=1 is skipped at 0.10 -> n_heard=1 (unheard k=1..5);
+    # Event t=2 is skipped at 0.25 -> n_heard=2 (unheard k=2..5);
+    # Event t=3 is partial non-skip at 0.45 -> n_heard=3 (unheard k=3..5).
+    comp = torch.tensor(
+        [
+            [0.95, 0.10, 0.25, 0.45],
+            [0.90, 0.15, 0.00, 0.85],
+        ],
+        dtype=torch.float32,
+    )
+    ha1 = _make_random_audio((B, T), seed=101)
+    he = _make_engagement(B, T, completion=comp, seed=102)
+    hm = torch.ones(B, T, dtype=torch.bool)
+    ca = _make_random_audio((B, C), seed=103)
+
+    # 1. Perturb ONLY unheard sections k >= n_heard on skipped & partial history events
+    ha_unheard = TrackAudioFeatures(
+        stream_compact=ha1.stream_compact.clone(),
+        trajectory=ha1.trajectory.clone(),
+        dynamics_16=ha1.dynamics_16.clone(),
+        stem_active=ha1.stem_active.clone(),
+    )
+    # User 0: t=1 (n_heard=1 -> perturb 1:), t=2 (n_heard=2 -> perturb 2:), t=3 (n_heard=3 -> perturb 3:)
+    ha_unheard.stream_compact[0, 1, :, 1:, :] = -9.0 * ha_unheard.stream_compact[0, 1, :, 1:, :] + 3.5
+    ha_unheard.stem_active[0, 1, 1:, :] = 1.0 - ha_unheard.stem_active[0, 1, 1:, :]
+    ha_unheard.stream_compact[0, 2, :, 2:, :] = 5.0 * ha_unheard.stream_compact[0, 2, :, 2:, :] - 2.0
+    ha_unheard.stem_active[0, 2, 2:, :] = 1.0 - ha_unheard.stem_active[0, 2, 2:, :]
+    ha_unheard.stream_compact[0, 3, :, 3:, :] = -4.0 * ha_unheard.stream_compact[0, 3, :, 3:, :] + 1.2
+    ha_unheard.stem_active[0, 3, 3:, :] = 1.0 - ha_unheard.stem_active[0, 3, 3:, :]
+    # User 1: t=1 (0.15 -> n_heard=1), t=2 (0.00 -> n_heard=1)
+    ha_unheard.stream_compact[1, 1, :, 1:, :] = 7.0 * ha_unheard.stream_compact[1, 1, :, 1:, :] - 1.5
+    ha_unheard.stem_active[1, 1, 1:, :] = 1.0 - ha_unheard.stem_active[1, 1, 1:, :]
+    ha_unheard.stream_compact[1, 2, :, 1:, :] = -6.0 * ha_unheard.stream_compact[1, 2, :, 1:, :] + 2.0
+    ha_unheard.stem_active[1, 2, 1:, :] = 1.0 - ha_unheard.stem_active[1, 2, 1:, :]
+
+    with torch.no_grad():
+        out1 = model(ha1, he, hm, cand_audio=ca)
+        out_unheard = model(ha_unheard, he, hm, cand_audio=ca)
+
+    for key in ("hist_ctx", "user_pos_queries", "user_neg_queries", "veto_penalty", "logits"):
+        diff = float((out1[key] - out_unheard[key]).abs().max().item())
+        assert diff == 0.0, f"Unheard sections leaked into {key}: max_abs_diff={diff:.3e}"
+
+    # Direct SkipVetoHead isolation check (fixed hist_ctx, perturbed unheard hist_sec_hidden)
+    with torch.no_grad():
+        enc1 = model.encode_history_causal(ha1, he, hm)
+        sec_h_pert = enc1["hist_sec_hidden"].clone()
+        sec_h_pert[0, 1, 1:, :] = -8.0 * sec_h_pert[0, 1, 1:, :] + 4.0
+        sec_h_pert[0, 2, 2:, :] = 6.0 * sec_h_pert[0, 2, 2:, :] - 3.0
+        neg_q1, _, _ = model.skip_veto_head.encode_skip_prototypes(
+            enc1["hist_ctx"], enc1["hist_sec_hidden"], comp, hm
+        )
+        neg_q2, _, _ = model.skip_veto_head.encode_skip_prototypes(
+            enc1["hist_ctx"], sec_h_pert, comp, hm
+        )
+        assert float((neg_q1 - neg_q2).abs().max().item()) == 0.0
+
+    # 2. Perturbing HEARD section k < n_heard must produce max_abs_diff > 1e-4 & nonzero gradient
+    ha_heard = TrackAudioFeatures(
+        stream_compact=ha1.stream_compact.clone(),
+        trajectory=ha1.trajectory.clone(),
+        dynamics_16=ha1.dynamics_16.clone(),
+        stem_active=ha1.stem_active.clone(),
+    )
+    ha_heard.stream_compact[0, 1, :, 0, :] = -5.0 * ha_heard.stream_compact[0, 1, :, 0, :] + 2.0
+    ha_heard.stem_active[0, 1, 0, :] = 1.0 - ha_heard.stem_active[0, 1, 0, :]
+    with torch.no_grad():
+        out_heard = model(ha_heard, he, hm, cand_audio=ca)
+    for key in ("hist_ctx", "user_pos_queries", "user_neg_queries", "veto_penalty"):
+        diff = float((out1[key] - out_heard[key]).abs().max().item())
+        assert diff > 1e-4, f"Heard section perturbation had negligible effect on {key}: {diff:.3e}"
+
+    # Backward gradient contract: unheard k >= n_heard gets exact 0.0 grad; heard k < n_heard gets > 0 grad
+    ha_grad = TrackAudioFeatures(
+        stream_compact=ha1.stream_compact.clone().detach().requires_grad_(True),
+        trajectory=ha1.trajectory.clone().detach(),
+        dynamics_16=ha1.dynamics_16.clone().detach(),
+        stem_active=ha1.stem_active.clone().detach().requires_grad_(True),
+    )
+    out_g = model(ha_grad, he, hm, cand_audio=ca)
+    loss_g = (
+        out_g["hist_ctx"].sum()
+        + out_g["user_pos_queries"].sum()
+        + out_g["user_neg_queries"].sum()
+        + out_g["veto_penalty"].sum()
+    )
+    loss_g.backward()
+    assert ha_grad.stream_compact.grad is not None and ha_grad.stem_active.grad is not None
+    # User 0, event t=1 (comp=0.10 -> n_heard=1): k=1..5 must have exact 0.0 grad, k=0 must have > 0 grad
+    assert float(ha_grad.stream_compact.grad[0, 1, :, 1:, :].abs().max().item()) == 0.0
+    assert float(ha_grad.stem_active.grad[0, 1, 1:, :].abs().max().item()) == 0.0
+    assert float(ha_grad.stream_compact.grad[0, 1, :, 0, :].abs().max().item()) > 0.0
+    assert float(ha_grad.stem_active.grad[0, 1, 0, :].abs().max().item()) > 0.0
+    # User 0, event t=2 (comp=0.25 -> n_heard=2): k=2..5 must have exact 0.0 grad, k=0..1 must have > 0 grad
+    assert float(ha_grad.stream_compact.grad[0, 2, :, 2:, :].abs().max().item()) == 0.0
+    assert float(ha_grad.stem_active.grad[0, 2, 2:, :].abs().max().item()) == 0.0
+    assert float(ha_grad.stream_compact.grad[0, 2, :, :2, :].abs().max().item()) > 0.0
+
+
+def test_causal_heard_section_mask_ood_completion_and_legacy_disable() -> None:
+    """Verify OOD completion_ratio (`-0.1`, `0.0`, `1.5`) stays finite (fp32 + bf16) and `False` keeps legacy path."""
+    torch.manual_seed(37)
+    B, T, C = 2, 4, 4
+    ood_comp = torch.tensor(
+        [
+            [-0.1, 0.0, 1.5, 0.10],
+            [0.0, -0.1, 0.0, 1.5],
+        ],
+        dtype=torch.float32,
+    )
+    hm = torch.ones(B, T, dtype=torch.bool)
+
+    for dtype in (torch.float32, torch.bfloat16):
+        model = UserTasteTransformer(TasteXfmrConfig.tiny(dropout=0.0, causal_heard_section_mask=True)).to(dtype=dtype)
+        ha = _make_random_audio((B, T), seed=111, dtype=dtype)
+        he = _make_engagement(B, T, completion=ood_comp, seed=112, dtype=dtype)
+        ca = _make_random_audio((B, C), seed=113, dtype=dtype)
+        out = model(ha, he, hm, cand_audio=ca)
+        for key in ("hist_ctx", "user_pos_queries", "user_neg_queries", "veto_penalty", "logits"):
+            assert torch.all(torch.isfinite(out[key])), f"Non-finite {key} in {dtype} for OOD completion_ratio"
+        assert torch.all(out["veto_penalty"] <= 0.0)
+        assert bool(out["has_skips"].all().item()) is True
+        out["logits"].sum().backward()
+        for name, p in model.named_parameters():
+            if p.grad is not None:
+                assert torch.all(torch.isfinite(p.grad)), f"Non-finite grad in {name} ({dtype})"
+
+    # Legacy mode (`causal_heard_section_mask=False`): explicitly preserves full-K pooling & full-K skip KV
+    # (e.g. for non-chronological single-chunk preview embeddings), and proves unmasked path WOULD leak.
+    torch.manual_seed(38)
+    m_legacy = UserTasteTransformer(TasteXfmrConfig.tiny(dropout=0.0, causal_heard_section_mask=False)).eval()
+    ha_a = _make_random_audio((1, T), seed=120)
+    ha_b = TrackAudioFeatures(
+        stream_compact=ha_a.stream_compact.clone(),
+        trajectory=ha_a.trajectory.clone(),
+        dynamics_16=ha_a.dynamics_16.clone(),
+        stem_active=ha_a.stem_active.clone(),
+    )
+    ha_b.stream_compact[0, 1, :, 1:, :] = -6.0 * ha_b.stream_compact[0, 1, :, 1:, :] + 2.5
+    ha_b.stem_active[0, 1, 1:, :] = 1.0 - ha_b.stem_active[0, 1, 1:, :]
+    comp_leg = torch.tensor([[0.90, 0.10, 0.85, 0.92]], dtype=torch.float32)
+    he_leg = _make_engagement(1, T, completion=comp_leg, seed=121)
+    hm_leg = torch.ones(1, T, dtype=torch.bool)
+    ca_leg = _make_random_audio((1, C), seed=122)
+
+    with torch.no_grad():
+        out_leg_a = m_legacy(ha_a, he_leg, hm_leg, cand_audio=ca_leg)
+        out_leg_b = m_legacy(ha_b, he_leg, hm_leg, cand_audio=ca_leg)
+        # In legacy unmasked mode, perturbing k=1..5 changes both hist_ctx and user_neg_queries
+        assert float((out_leg_a["hist_ctx"] - out_leg_b["hist_ctx"]).abs().max().item()) > 0.1
+        assert float((out_leg_a["user_neg_queries"] - out_leg_b["user_neg_queries"]).abs().max().item()) > 0.05
+        # Verify RawAudioSectionTokenizer matches unmasked legacy call bit-for-bit
+        _, _, tok_none = m_legacy.audio_tokenizer(ha_a, section_valid_mask=None)
+        _, _, tok_default = m_legacy.audio_tokenizer(ha_a)
+        assert float((tok_none - tok_default).abs().max().item()) == 0.0
+
+    # Section contract assertion in data_packer.py
+    assert_chronological_section_contract("full_track_chronological", temporal_k=6, causal_heard_section_mask=True)
+    assert_chronological_section_contract("single_chunk_preview", temporal_k=6, causal_heard_section_mask=False)
+    with pytest.raises(ValueError, match="full_track_chronological"):
+        assert_chronological_section_contract("single_chunk_preview", temporal_k=6, causal_heard_section_mask=True)
+    with pytest.raises(ValueError, match="section_span_mode"):
+        PackerConfig(section_span_mode="invalid_mode")
+
+
 # ---------------------------------------------------------------------------
 # 5. End-to-End Audio-to-Taste Fine-Tuning Hook (Real `EncoderV2Base`)
 # ---------------------------------------------------------------------------
@@ -630,6 +829,9 @@ def test_zero_leakage_packer_rejects_eval_users_and_tracks_and_preserves_causal_
     assert man["leakage_audit"]["overlap_eval_users"] == 0
     assert man["leakage_audit"]["overlap_eval_tracks"] == 0
     assert man["counts"]["total_users"] == 1
+    assert man["section_contract"]["section_span_mode"] == "full_track_chronological"
+    assert man["section_contract"]["temporal_k"] == 6
+    assert man["section_contract"]["causal_heard_section_mask_valid"] is True
     assert man["counts"]["total_real_skips"] == 1
     assert man["counts"]["total_synthetic_skips"] == 0
     assert man["leakage_audit"]["rejected_users_by_reason"]["blocked_username"] == 1

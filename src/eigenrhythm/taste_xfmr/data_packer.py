@@ -15,6 +15,12 @@ Builds deterministic, memory-mapped (`.npy` CSR) user-sequence shards with:
      (`external_lb_wave3_p6_clean_surgical.npz`, `external_lb_wave3_ug1k_clean_surgical.npz`)
      today AND exposes clean streaming iterators for full `LFM-2b`, `Spotify MPD`, and
      `ListenBrainz` dumps up to `1M+` users without schema changes.
+  5. **Full-track chronological `K=6` section contract**: `TasteXfmrConfig.causal_heard_section_mask=True`
+     maps `completion_ratio` in `[0, 1]` to heard sections `k < ceil(clamp(completion_ratio, 0, 1) * K)`.
+     This mapping is physically causal ONLY when catalog audio `K=6` sections span `[0%, 100%]` of
+     each track chronologically (or the exact clip `completion_ratio` is measured against). Packs built
+     for single-chunk middle previews must declare `section_span_mode="single_chunk_preview"` and
+     disable `causal_heard_section_mask=False`.
 """
 
 from __future__ import annotations
@@ -86,6 +92,37 @@ ID_TO_SOURCE_NAME: dict[int, str] = {v: k for k, v in SOURCE_NAME_TO_ID.items()}
 SPLIT_TRAIN = 0
 SPLIT_VAL = 1
 SPLIT_TEST = 2
+
+SECTION_SPAN_MODES: tuple[str, ...] = (
+    "full_track_chronological",
+    "single_chunk_preview",
+)
+
+
+def assert_chronological_section_contract(
+    section_span_mode: str,
+    *,
+    temporal_k: int = 6,
+    causal_heard_section_mask: bool = True,
+) -> None:
+    """Assert the full-track chronological `K`-section contract required by causal heard-section masking.
+
+    Raises `ValueError` fail-closed if `section_span_mode` is unknown, `temporal_k < 1`, or
+    `causal_heard_section_mask=True` is paired with non-chronological single-chunk preview sections.
+    """
+    if section_span_mode not in SECTION_SPAN_MODES:
+        raise ValueError(
+            f"section_span_mode must be one of {SECTION_SPAN_MODES}, got {section_span_mode!r}"
+        )
+    if int(temporal_k) < 1:
+        raise ValueError(f"temporal_k must be >= 1, got {temporal_k}")
+    if causal_heard_section_mask and section_span_mode != "full_track_chronological":
+        raise ValueError(
+            "causal_heard_section_mask=True requires section_span_mode='full_track_chronological' "
+            f"(K={temporal_k} sections spanning [0%, 100%] of the track chronologically); "
+            f"got section_span_mode={section_span_mode!r}. Set causal_heard_section_mask=False "
+            "for non-chronological single-chunk preview embeddings."
+        )
 
 
 class ZeroLeakagePackError(RuntimeError):
@@ -866,6 +903,11 @@ class PackerConfig:
     synthetic_skip_rate: float = 0.0  # 0.0 => pure observed events; >0 => tagged synthetic skips
     n_catalog_items: int = 10_247  # used only when synthetic_skip_rate > 0
     strict_zero_leakage: bool = True
+    # Full-track chronological K=6 section contract required for causal_heard_section_mask=True.
+    # Set section_span_mode="single_chunk_preview" only when paired catalog embeddings come from
+    # a single non-full-track chunk (and disable TasteXfmrConfig.causal_heard_section_mask=False).
+    temporal_k: int = 6
+    section_span_mode: str = "full_track_chronological"
 
     def __post_init__(self) -> None:
         if self.split_mode not in ("next_item", "next_session"):
@@ -878,6 +920,11 @@ class PackerConfig:
             raise ValueError("val_user_frac and test_user_frac must be in [0, 0.5)")
         if not (0.0 <= self.synthetic_skip_rate <= 0.5):
             raise ValueError("synthetic_skip_rate must be in [0.0, 0.5]")
+        assert_chronological_section_contract(
+            self.section_span_mode,
+            temporal_k=self.temporal_k,
+            causal_heard_section_mask=False,
+        )
 
 
 def _deterministic_user_seed(global_seed: int, source_name: str, user_key: str) -> int:
@@ -1254,6 +1301,15 @@ def pack_user_sequences(
     manifest = {
         "schema_version": "taste_xfmr_shards_v1",
         "config": asdict(pc),
+        "section_contract": {
+            "temporal_k": int(pc.temporal_k),
+            "section_span_mode": str(pc.section_span_mode),
+            "causal_heard_section_mask_valid": (pc.section_span_mode == "full_track_chronological"),
+            "contract": (
+                "K chronological sections span [0%, 100%] of each track (or clip relative to "
+                "completion_ratio); required when TasteXfmrConfig.causal_heard_section_mask=True."
+            ),
+        },
         "counts": {
             "total_users": total_users,
             "train_users": int(split_counts[SPLIT_TRAIN]),

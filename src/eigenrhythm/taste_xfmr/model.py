@@ -174,6 +174,10 @@ class TasteXfmrConfig:
 
     # Engagement, MaxSim, Skip-Veto & temperature calibration
     skip_threshold: float = 0.30
+    # Mask unheard song sections k >= ceil(clamp(completion_ratio, 0, 1) * K) on history events
+    # in both RawAudioSectionTokenizer and SkipVetoHead. Assumes K sections span [0%, 100%] of
+    # the track/clip chronologically (set False only for non-chronological single-chunk previews).
+    causal_heard_section_mask: bool = True
     max_veto_penalty: float = 6.0
     veto_init_margin: float = 0.25
     veto_init_beta: float = 4.0
@@ -613,6 +617,27 @@ class CrossTasteBlock(nn.Module):
 # ---------------------------------------------------------------------------
 
 
+def build_heard_section_mask(
+    completion_ratio: torch.Tensor,
+    temporal_k: int,
+) -> torch.Tensor:
+    """Compute boolean mask `(*lead, K)` of sections causally heard given `completion_ratio`.
+
+    Assumes the `K` song sections span `[0%, 100%]` of the track (or clip relative to
+    `completion_ratio`) in chronological order:
+      - `n_heard = ceil(clamp(completion_ratio, 0, 1) * K).clamp(1, K)`
+      - Section `k` is heard iff `k < n_heard`.
+      - `completion_ratio <= 0.0` always retains `k=0` valid (prevents all-False softmax/SDPA NaN).
+      - Out-of-domain values (e.g. `-0.1`, `1.5`) clamp safely to `[0.0, 1.0]`.
+    """
+    K = int(temporal_k)
+    if K < 1:
+        raise ValueError(f"temporal_k must be >= 1, got {temporal_k}")
+    n_heard = torch.ceil(completion_ratio.float().clamp(0.0, 1.0) * float(K)).long().clamp(1, K)
+    k_idx = torch.arange(K, device=completion_ratio.device).view(*([1] * completion_ratio.ndim), K)
+    return k_idx < n_heard.unsqueeze(-1)
+
+
 class RawAudioSectionTokenizer(nn.Module):
     """Converts raw `encoder_v2_base` embeddings into `K` song-section tokens + track token.
 
@@ -667,8 +692,21 @@ class RawAudioSectionTokenizer(nn.Module):
     def forward(
         self,
         audio: TrackAudioFeatures,
+        section_valid_mask: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Encode raw `TrackAudioFeatures` with arbitrary leading dims `(*lead)`.
+
+        Args:
+          audio: raw `TrackAudioFeatures` with leading shape `(*lead)`.
+          section_valid_mask: optional `(*lead, K)` boolean mask indicating which chronological
+            sections were causally heard (used for history events only; `None` for candidates).
+            When provided, masked sections (`False`) are excluded from `pool_scorer` softmax
+            (`-1e9` in fp32) and zeroed before pooling into `track_token`, guaranteeing zero
+            forward/backward influence of unheard section features (`stream_compact[..., k, :]`,
+            `stem_active[..., k, :]`) on `track_token` and downstream `hist_ctx`. At least `k=0`
+            is always kept valid to prevent all-False softmax NaNs. Track-level global summaries
+            (`dynamics_16`, `trajectory`, optional `global_acoustic`) are clip-level descriptors
+            rather than section-indexed tokens and remain unmasked.
 
         Returns:
           - `section_tokens`: `(*lead, K, d_section)` L2-normalized for `MaxSim` & `SkipVeto`
@@ -698,6 +736,18 @@ class RawAudioSectionTokenizer(nn.Module):
         lead = sc.shape[:-3]
         K = self.temporal_k
         flat_n = math.prod(lead) if lead else 1
+
+        valid_f: torch.Tensor | None = None
+        if section_valid_mask is not None:
+            if tuple(section_valid_mask.shape) != (*lead, K):
+                raise ValueError(
+                    f"section_valid_mask shape must be {(*lead, K)}, got {tuple(section_valid_mask.shape)}"
+                )
+            valid_f = section_valid_mask.to(device=sc.device, dtype=torch.bool).reshape(flat_n, K)
+            has_any = valid_f.any(dim=-1)
+            if (~has_any).any():
+                valid_f = valid_f.clone()
+                valid_f[~has_any, 0] = True
 
         sc_f = sc.reshape(flat_n, self.n_streams, K, self.compact_dim)
         sa_f = sa.reshape(flat_n, K, self.n_stems_gate).clamp(0.0, 1.0)
@@ -738,9 +788,18 @@ class RawAudioSectionTokenizer(nn.Module):
         # L2-normalized section tokens for ColBERT MaxSim & SkipVeto matching
         sec_tok = F.normalize(self.section_head(sec_h).float(), dim=-1, eps=1e-6).to(dtype=sec_h.dtype)
 
-        # Attentive pooling across K sections + dynamics/trajectory residual
-        pool_w = torch.softmax(self.pool_scorer(sec_h).float(), dim=1).to(dtype=sec_h.dtype)  # (N, K, 1)
-        pooled = (sec_h * pool_w).sum(dim=1)  # (N, D)
+        # Attentive pooling across K sections (restricted to valid/heard sections when masked)
+        # + track-level dynamics/trajectory residual.
+        pool_logits = self.pool_scorer(sec_h).float()  # (N, K, 1) in fp32 (bf16-safe)
+        if valid_f is not None:
+            valid_col = valid_f.unsqueeze(-1)  # (N, K, 1)
+            pool_logits = pool_logits.masked_fill(~valid_col, -1e9)
+            pool_w = torch.softmax(pool_logits, dim=1).masked_fill(~valid_col, 0.0).to(dtype=sec_h.dtype)
+            sec_h_pool = sec_h.masked_fill(~valid_col, 0.0)
+            pooled = (sec_h_pool * pool_w).sum(dim=1)  # (N, D)
+        else:
+            pool_w = torch.softmax(pool_logits, dim=1).to(dtype=sec_h.dtype)  # (N, K, 1)
+            pooled = (sec_h * pool_w).sum(dim=1)  # (N, D)
         dyn_traj_res = self.dyn_traj_proj(torch.cat([dyn_f, traj_f], dim=-1))
         track_tok = self.track_out_norm(pooled + dyn_traj_res)
 
@@ -915,6 +974,7 @@ class SkipVetoHead(nn.Module):
         super().__init__()
         self.cfg = cfg
         self.skip_threshold = float(cfg.skip_threshold)
+        self.causal_heard_section_mask = bool(cfg.causal_heard_section_mask)
         self.max_veto_penalty = float(cfg.max_veto_penalty)
         self.n_neg_queries = int(cfg.n_neg_queries)
 
@@ -954,30 +1014,51 @@ class SkipVetoHead(nn.Module):
         hist_sec_hidden: torch.Tensor,
         completion_ratio: torch.Tensor,
         hist_mask: torch.Tensor,
+        *,
+        heard_section_mask: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Cross-attend negative-taste prototypes over section tokens of skipped history events.
 
         Args:
           hist_ctx: `(B, T, D)` causal history states.
           hist_sec_hidden: `(B, T, K, D)` raw audio section hidden states for history tracks.
-          completion_ratio: `(B, T)` in `[0, 1]`.
+          completion_ratio: `(B, T)` in `[0, 1]` (clamped safely for OOD values).
           hist_mask: `(B, T)` boolean valid history mask.
+          heard_section_mask: optional `(B, T, K)` boolean mask of causally heard sections.
+            When omitted and `cfg.causal_heard_section_mask=True`, computed via
+            `build_heard_section_mask(completion_ratio, K)` so unheard sections `k >= n_heard`
+            are strictly excluded from skip-veto cross-attention.
 
         Returns:
           `neg_queries (B, M_neg, d_section)`, `neg_weights (B, M_neg)`, `has_skips (B,) bool`.
         """
         B, T, K, D = hist_sec_hidden.shape
-        skip_event_mask = hist_mask.bool() & (completion_ratio < self.skip_threshold)  # (B, T)
+        comp_clamped = completion_ratio.to(device=hist_ctx.device, dtype=torch.float32).clamp(0.0, 1.0)
+        skip_event_mask = hist_mask.bool() & (comp_clamped < self.skip_threshold)  # (B, T)
         has_skips = skip_event_mask.any(dim=-1)  # (B,)
 
         skip_severity = (
-            (self.skip_threshold - completion_ratio.float()) / self.skip_threshold
+            (self.skip_threshold - comp_clamped) / self.skip_threshold
         ).clamp(0.0, 1.0)
         sev_exp = skip_severity[:, :, None, None].expand(B, T, K, 1).to(dtype=hist_ctx.dtype)
         ctx_exp = hist_ctx.unsqueeze(2).expand(B, T, K, D)
         kv_tok = self.skip_kv_fuse(torch.cat([hist_sec_hidden, ctx_exp, sev_exp], dim=-1))
         kv_flat = kv_tok.reshape(B, T * K, D)
-        kv_mask = skip_event_mask.unsqueeze(2).expand(B, T, K).reshape(B, T * K)
+
+        if heard_section_mask is not None:
+            if tuple(heard_section_mask.shape) != (B, T, K):
+                raise ValueError(
+                    f"heard_section_mask shape must be {(B, T, K)}, got {tuple(heard_section_mask.shape)}"
+                )
+            heard_mask = heard_section_mask.to(device=hist_ctx.device, dtype=torch.bool)
+            kv_mask = (skip_event_mask.unsqueeze(2) & heard_mask).reshape(B, T * K)
+            kv_flat = kv_flat.masked_fill(~kv_mask.unsqueeze(-1), 0.0)
+        elif self.causal_heard_section_mask:
+            heard_mask = build_heard_section_mask(comp_clamped, K)
+            kv_mask = (skip_event_mask.unsqueeze(2) & heard_mask).reshape(B, T * K)
+            kv_flat = kv_flat.masked_fill(~kv_mask.unsqueeze(-1), 0.0)
+        else:
+            kv_mask = skip_event_mask.unsqueeze(2).expand(B, T, K).reshape(B, T * K)
 
         q = self.neg_prototypes.to(dtype=hist_ctx.dtype).unsqueeze(0).expand(B, self.n_neg_queries, D)
         for blk in self.cross_blocks:
@@ -1129,10 +1210,21 @@ class UserTasteTransformer(nn.Module):
     ) -> dict[str, torch.Tensor]:
         """Run the causal RoPE + `DIFF V2` history encoder over `(B, T)` user interactions.
 
-        Strictly causal: output `hist_ctx[:, t]` depends ONLY on history indices `0..t` (and never
-        on any index `> t`).
+        Strictly causal across both event time (`hist_ctx[:, t]` depends ONLY on history indices
+        `0..t`, never `> t`) and within-track section time (when `cfg.causal_heard_section_mask=True`,
+        history event `t` pools only sections `k < ceil(clamp(completion_ratio[t], 0, 1) * K)`
+        with `k=0` always retained).
         """
-        sec_tokens, sec_hidden, track_tokens = self.audio_tokenizer(hist_audio)
+        heard_mask: torch.Tensor | None = None
+        if self.cfg.causal_heard_section_mask:
+            heard_mask = build_heard_section_mask(
+                hist_engagement.completion_ratio.to(device=hist_audio.stream_compact.device),
+                self.cfg.temporal_k,
+            )
+        sec_tokens, sec_hidden, track_tokens = self.audio_tokenizer(
+            hist_audio,
+            section_valid_mask=heard_mask,
+        )
         x = self.engagement_tokenizer(track_tokens, hist_engagement)
         mask_b = hist_mask.to(device=x.device, dtype=torch.bool)
         x = x * mask_b.unsqueeze(-1).to(dtype=x.dtype)
