@@ -45,6 +45,7 @@ import tarfile
 import threading
 import time
 import unicodedata
+import urllib.parse
 from collections import Counter, defaultdict
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
 from dataclasses import asdict
@@ -64,6 +65,8 @@ if str(_REPO_ROOT) not in sys.path:
 from eigenrhythm.harvest.previews import _kana_romaji  # noqa: E402
 from eigenrhythm.model.phase8_wave2 import resolve_data_dir  # noqa: E402
 from eigenrhythm.textnorm import (  # noqa: E402
+    _PROTECTED_BANDS,
+    fold as textnorm_fold,
     is_spam_or_digest_title,
     norm_artist,
     norm_title,
@@ -381,29 +384,146 @@ _LATIN_FOLD_TABLE = str.maketrans(
     }
 )
 _KANA_PRESENT_RE = re.compile(r"[\u3040-\u30ff]")
+_CJK_PRESENT_RE = re.compile(r"[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]")
+_COLLAPSE_NON_ALNUM_RE = re.compile(r"[\W_]+", re.UNICODE)
+_BACKING_BAND_LEAD_RE = re.compile(r"^(.+?)\s+(?:and|&|\+)\s+the\s+.+$", re.I)
+_LEAKAGE_CREDIT_SPLIT_RE = re.compile(
+    r"\s+(?:x|×|\+|vs\.?|feat\.?|ft\.?|featuring|&|and)\s+|[,;/]",
+    re.I,
+)
+_DEEZER_URL_ID_RE = re.compile(r"deezer\.com/(?:[a-z]{2}/)?artist/(\d+)", re.I)
+_ITUNES_URL_ID_RE = re.compile(r"music\.apple\.com/(?:[a-z]{2}/)?artist/(?:[^/]+/)?(\d+)", re.I)
+
+try:
+    import pykakasi as _pykakasi_mod  # type: ignore[import-not-found]
+
+    _KAKASI = _pykakasi_mod.kakasi()
+except Exception:  # noqa: BLE001
+    _KAKASI = None
 
 
 def strip_diacritics_nfkd(s: str | None) -> str:
-    """Fold Latin ligatures/strokes and strip all NFKD combining diacritical marks."""
+    """Fold Latin ligatures/strokes and strip NFKD combining diacritics while preserving Japanese kana."""
     if not s:
         return ""
     folded = s.translate(_LATIN_FOLD_TABLE)
-    decomposed = unicodedata.normalize("NFKD", folded)
-    return "".join(ch for ch in decomposed if unicodedata.category(ch) != "Mn")
+    out: list[str] = []
+    for ch in folded:
+        if "\u3040" <= ch <= "\u30ff":
+            # Preserve Japanese dakuten/handakuten (e.g. ダ/ガ) so kana is not corrupted
+            out.append(ch)
+        else:
+            decomposed = unicodedata.normalize("NFKD", ch)
+            out.append("".join(c for c in decomposed if unicodedata.category(c) != "Mn"))
+    return "".join(out)
 
 
 def norm_artist_nfkd(s: str | None) -> str:
-    """NFKD diacritic-stripped `norm_artist` (collapses `Sisqó`/`Sisqo`, `Beyoncé`/`Beyonce`, etc.)."""
+    """NFKD diacritic-stripped `norm_artist` (collapses `Sisqó`/`Sisqo`, `Beyoncé`/`Beyonce`, `œ`/`oe`, etc.)."""
     return norm_artist(strip_diacritics_nfkd(s))
 
 
 def norm_title_nfkd(s: str | None) -> str:
-    """NFKD diacritic-stripped `norm_title`."""
+    """NFKD diacritic-stripped `norm_title` (collapses `générale`/`generale`, `cœur`/`coeur`, etc.)."""
     return norm_title(strip_diacritics_nfkd(s))
 
 
+def collapse_artist_key(s: str | None) -> str:
+    """Space/punctuation-collapsed NFKD artist key; guards short `< 4`-char ASCII tokens."""
+    na = norm_artist_nfkd(s)
+    if not na:
+        return ""
+    collapsed = _COLLAPSE_NON_ALNUM_RE.sub("", na)
+    if not collapsed:
+        return ""
+    if collapsed.isascii() and len(collapsed) < 4:
+        return ""
+    return collapsed
+
+
+def _romanize_cjk_variants(raw_token: str) -> set[str]:
+    """Generate kana/kanji romanized variants (using `_kana_romaji` and optional `pykakasi`)."""
+    out: set[str] = set()
+    if not raw_token or not _CJK_PRESENT_RE.search(raw_token):
+        return out
+    if _KANA_PRESENT_RE.search(raw_token):
+        rom = norm_artist_nfkd(_kana_romaji(raw_token))
+        if rom:
+            out.add(rom)
+    if _KAKASI is not None:
+        try:
+            parts = _KAKASI.convert(raw_token)
+            hep = " ".join(str(p.get("hepburn") or "").strip() for p in parts if p.get("hepburn"))
+            rom_k = norm_artist_nfkd(hep)
+            if rom_k:
+                out.add(rom_k)
+                toks = rom_k.split()
+                if len(toks) == 2:
+                    out.add(f"{toks[1]} {toks[0]}")
+        except Exception:  # noqa: BLE001
+            pass
+    return out
+
+
+def _flip_sort_name(sort_name: str) -> str:
+    """Convert MusicBrainz `'Last, First'` sort-name into `'First Last'`."""
+    if "," not in sort_name:
+        return ""
+    parts = [p.strip() for p in sort_name.split(",", 1)]
+    if len(parts) == 2 and parts[0] and parts[1]:
+        return f"{parts[1]} {parts[0]}"
+    return ""
+
+
+def _split_leakage_credits(raw: str) -> list[str]:
+    """Split multi-artist and backing-band credits strictly for zero-leakage exclusion.
+
+    Unlike library-facing `split_artists`, this ALSO extracts the lead artist before
+    `and the` / `& the` / `+ the` (e.g. `D'Angelo and The Vanguard` -> `D'Angelo`) and
+    splits `x` / `×` / `&` / `and` collaborations (while keeping protected atomic bands intact).
+    """
+    if not raw:
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+
+    def _add(tok: str) -> None:
+        t = tok.strip()
+        if t and t not in seen:
+            seen.add(t)
+            out.append(t)
+
+    for tok in split_artists(raw):
+        _add(tok)
+
+    folded = textnorm_fold(raw)
+    if folded in _PROTECTED_BANDS:
+        return out
+
+    # Always extract lead artist from "Lead and the Backing Band" / "Lead & the Backing Band"
+    m_lead = _BACKING_BAND_LEAD_RE.match(folded)
+    if m_lead:
+        lead = m_lead.group(1).strip()
+        if lead:
+            _add(lead)
+            for sub in split_artists(lead):
+                _add(sub)
+
+    # Also split on collaboration delimiters (`x`, `×`, `+`, `&`, `and`, `,`, `;`, `/`)
+    for chunk in _LEAKAGE_CREDIT_SPLIT_RE.split(folded):
+        c = chunk.strip()
+        if not c or c == folded:
+            continue
+        if c in _PROTECTED_BANDS:
+            _add(c)
+            continue
+        if len(c) >= 3 or not c.isascii():
+            _add(c)
+    return out
+
+
 def _expand_artist_variants(raw_token: str) -> set[str]:
-    """Expand an artist string into normalized, NFKD-stripped, and kana-romanized keys."""
+    """Expand an artist string into normalized, NFKD-stripped, and CJK-romanized keys."""
     out: set[str] = set()
     if not raw_token:
         return out
@@ -411,10 +531,7 @@ def _expand_artist_variants(raw_token: str) -> set[str]:
         v = fn(raw_token)
         if v:
             out.add(v)
-    if _KANA_PRESENT_RE.search(raw_token):
-        rom = norm_artist(_kana_romaji(raw_token))
-        if rom:
-            out.add(rom)
+    out.update(_romanize_cjk_variants(raw_token))
     return out
 
 
@@ -428,7 +545,7 @@ def extract_title_featured_artists(title_raw: str | None) -> list[str]:
         raw_chunk = (m.group(1) or m.group(2) or "").strip()
         if not raw_chunk:
             continue
-        for tok in split_artists(raw_chunk):
+        for tok in _split_leakage_credits(raw_chunk):
             for v in _expand_artist_variants(tok):
                 if v not in seen:
                     seen.add(v)
@@ -441,19 +558,29 @@ def extract_title_featured_artists(title_raw: str | None) -> list[str]:
 
 
 def extract_candidate_artists(artist_raw: str | None, title_raw: str | None = None) -> set[str]:
-    """Return full set of normalized, NFKD diacritic-stripped, atomic split, and featured artists."""
+    """Return full set of normalized, NFKD diacritic-stripped, credit-split, and featured artists."""
     tokens: set[str] = set()
     if artist_raw:
         tokens.update(_expand_artist_variants(artist_raw))
-        for a in split_artists(artist_raw):
+        for a in _split_leakage_credits(artist_raw):
             tokens.update(_expand_artist_variants(a))
-        for a in split_artists(strip_diacritics_nfkd(artist_raw)):
+        for a in _split_leakage_credits(strip_diacritics_nfkd(artist_raw)):
             tokens.update(_expand_artist_variants(a))
     if title_raw:
         for a in extract_title_featured_artists(title_raw):
             if a:
                 tokens.add(a)
     return tokens
+
+
+def extract_collapsed_artist_keys(artist_raw: str | None, title_raw: str | None = None) -> set[str]:
+    """Return space/punctuation-collapsed NFKD artist keys (`>=4` ASCII chars or non-ASCII)."""
+    keys: set[str] = set()
+    for tok in extract_candidate_artists(artist_raw, title_raw):
+        ck = collapse_artist_key(tok)
+        if ck:
+            keys.add(ck)
+    return keys
 
 
 def is_non_vocal_or_spam_title(title_raw: str | None, album_raw: str | None = None) -> bool:
@@ -489,9 +616,9 @@ def _add_artist_and_title(
         if raw_a:
             raw_s = str(raw_a)
             arts.update(_expand_artist_variants(raw_s))
-            for tok in split_artists(raw_s):
+            for tok in _split_leakage_credits(raw_s):
                 arts.update(_expand_artist_variants(tok))
-            for tok in split_artists(strip_diacritics_nfkd(raw_s)):
+            for tok in _split_leakage_credits(strip_diacritics_nfkd(raw_s)):
                 arts.update(_expand_artist_variants(tok))
     if title_raw:
         for tok in extract_title_featured_artists(str(title_raw)):
@@ -512,6 +639,112 @@ def _add_artist_and_title(
             at_set.add(f"{a}|||{nt}")
 
 
+def resolve_cjk_eval_aliases(
+    cjk_mbid_sources: dict[str, set[str]],
+    cache_path: Path,
+    *,
+    allow_network: bool = True,
+) -> dict[str, dict[str, Any]]:
+    """Resolve official MusicBrainz aliases + ListenBrainz Deezer/iTunes IDs for CJK eval MBIDs.
+
+    Uses MusicBrainz batch `arid:(...)` queries (25 MBIDs/call) + ListenBrainz bulk
+    `/1/metadata/artist/?artist_mbids=...` (50 MBIDs/call) and caches results locally.
+    """
+    cache: dict[str, dict[str, Any]] = {}
+    if cache_path.exists():
+        try:
+            cache = json.loads(cache_path.read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001
+            cache = {}
+
+    missing = sorted(m for m in cjk_mbid_sources if m and m not in cache)
+    if not missing or not allow_network:
+        return cache
+
+    log.info("[cjk-aliases] resolving %d uncached CJK eval artist MBIDs via MusicBrainz + ListenBrainz...", len(missing))
+    mb_cli = PoliteHttpClient("EigenRhythm/1.0 ( https://github.com/hisamiii )", min_interval_s=1.1, timeout_s=15.0)
+    lb_cli = PoliteHttpClient("EigenRhythm/1.0 ( https://github.com/hisamiii )", min_interval_s=0.35, timeout_s=15.0)
+    try:
+        for i in range(0, len(missing), 25):
+            batch = missing[i : i + 25]
+            q = "arid:(" + " OR ".join(batch) + ")"
+            url = "https://musicbrainz.org/ws/2/artist/?" + urllib.parse.urlencode(
+                {"query": q, "fmt": "json", "limit": 25}
+            )
+            data = mb_cli.get_json(url, retries=4)
+            found_in_batch: set[str] = set()
+            for art in data.get("artists", ()):
+                aid = str(art.get("id") or "").strip().lower()
+                if not aid:
+                    continue
+                found_in_batch.add(aid)
+                names: list[str] = []
+                for field in (art.get("name"), art.get("sort-name")):
+                    if field and str(field).strip():
+                        names.append(str(field).strip())
+                        flipped = _flip_sort_name(str(field).strip())
+                        if flipped:
+                            names.append(flipped)
+                for al in art.get("aliases", ()):
+                    for af in (al.get("name"), al.get("sort-name")):
+                        if af and str(af).strip():
+                            names.append(str(af).strip())
+                            flipped = _flip_sort_name(str(af).strip())
+                            if flipped:
+                                names.append(flipped)
+                cache[aid] = {
+                    "aliases": sorted(set(names)),
+                    "deezer_artist_ids": [],
+                    "itunes_artist_ids": [],
+                }
+            for aid in batch:
+                if aid not in found_in_batch:
+                    cache.setdefault(aid, {"aliases": [], "deezer_artist_ids": [], "itunes_artist_ids": []})
+
+        for i in range(0, len(missing), 50):
+            batch = missing[i : i + 50]
+            url = "https://api.listenbrainz.org/1/metadata/artist/?" + urllib.parse.urlencode(
+                {"artist_mbids": ",".join(batch)}
+            )
+            try:
+                lb_cli._wait()
+                r = lb_cli._client.get(url)
+                if r.status_code != 200:
+                    continue
+                items = r.json()
+                if not isinstance(items, list):
+                    continue
+                for item in items:
+                    aid = str(item.get("artist_mbid") or item.get("mbid") or "").strip().lower()
+                    if not aid:
+                        continue
+                    entry = cache.setdefault(aid, {"aliases": [], "deezer_artist_ids": [], "itunes_artist_ids": []})
+                    if item.get("name"):
+                        if str(item["name"]).strip() not in entry["aliases"]:
+                            entry["aliases"].append(str(item["name"]).strip())
+                    rels = item.get("rels") or {}
+                    dz_ids = set(int(x) for x in entry.get("deezer_artist_ids", ()))
+                    it_ids = set(int(x) for x in entry.get("itunes_artist_ids", ()))
+                    for rv in rels.values():
+                        if not isinstance(rv, str):
+                            continue
+                        for m in _DEEZER_URL_ID_RE.finditer(rv):
+                            dz_ids.add(int(m.group(1)))
+                        for m in _ITUNES_URL_ID_RE.finditer(rv):
+                            it_ids.add(int(m.group(1)))
+                    entry["deezer_artist_ids"] = sorted(dz_ids)
+                    entry["itunes_artist_ids"] = sorted(it_ids)
+            except Exception:  # noqa: BLE001
+                continue
+    finally:
+        mb_cli.close()
+        lb_cli.close()
+
+    _atomic_write_json(cache_path, cache)
+    log.info("[cjk-aliases] cached %d CJK eval MBID entries -> %s", len(cache), cache_path)
+    return cache
+
+
 def _table_exists(con: sqlite3.Connection, table_name: str) -> bool:
     row = con.execute(
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
@@ -520,27 +753,27 @@ def _table_exists(con: sqlite3.Connection, table_name: str) -> bool:
     return row is not None
 
 
-def build_vocal_boost_blocklist(data_dir: Path, out_dir: Path) -> dict[str, Any]:
-    """Build strict zero-leakage exclusion index across all eval sets and personal library.db.
+def _column_exists(con: sqlite3.Connection, table_name: str, col_name: str) -> bool:
+    if not _table_exists(con, table_name):
+        return False
+    return any(r[1] == col_name for r in con.execute(f"PRAGMA table_info({table_name})"))
 
-    Excludes 100% of normalized artists, atomic split artists, `(norm_artist, norm_title)`,
-    MusicBrainz IDs, and Deezer artist IDs across:
-      1. `bench_p6` (`corpus.sqlite` `catalog_tracks` + `raw_listens` + `artist_deezer_cache`,
-         plus `wave3_blocklist.json` `p6_held_r6_*`)
-      2. `bench_underground_1k` (`corpus.sqlite` `catalog_tracks` + `artist_deezer_meta`)
-      3. `MagnaTagATune` (`academic_suite/mtt/clip_info_final.csv`)
-      4. `Spotify MPD` sealed eval (`academic_suite/spotify_mpd_sealed/`, verified aligned
-         with `bench_p6` catalog)
-      5. Personal `library.db` (strictly `mode=ro`: `tracks`, `quodlibet_tracks`,
-         `ytm_plays`, `lastfm_scrobbles`, `spotify_plays`, `listenbrainz_listens`,
-         `candidates`, `lb_similar_artists`, `lb_similar_recordings`)
-    """
+
+def build_vocal_boost_blocklist(
+    data_dir: Path,
+    out_dir: Path,
+    *,
+    resolve_cjk_aliases: bool = False,
+) -> dict[str, Any]:
+    """Build strict zero-leakage exclusion index across all eval sets and personal library.db."""
     t0 = time.time()
     per_source_artists: dict[str, set[str]] = defaultdict(set)
     per_source_at: dict[str, set[str]] = defaultdict(set)
     blocked_rec_mbids: set[str] = set()
     blocked_art_mbids: set[str] = set()
     blocked_deezer_artist_ids: set[int] = set()
+    blocked_itunes_artist_ids: set[int] = set()
+    cjk_mbid_sources: dict[str, set[str]] = defaultdict(set)
 
     # 1. bench_p6 (full catalog_tracks + raw_listens + artist_deezer_cache)
     p6_db = data_dir / "bench_p6" / "corpus.sqlite"
@@ -562,6 +795,8 @@ def build_vocal_boost_blocklist(data_dir: Path, out_dir: Path) -> dict[str, Any]
                 blocked_rec_mbids.add(rmb)
             if amb:
                 blocked_art_mbids.add(amb)
+                if r["artist"] and _CJK_PRESENT_RE.search(str(r["artist"])):
+                    cjk_mbid_sources[amb].add("bench_p6")
             if r["deezer_artist_id"] is not None:
                 try:
                     blocked_deezer_artist_ids.add(int(r["deezer_artist_id"]))
@@ -581,6 +816,8 @@ def build_vocal_boost_blocklist(data_dir: Path, out_dir: Path) -> dict[str, Any]
                     blocked_rec_mbids.add(rmb)
                 if amb:
                     blocked_art_mbids.add(amb)
+                    if r["artist"] and _CJK_PRESENT_RE.search(str(r["artist"])):
+                        cjk_mbid_sources[amb].add("bench_p6")
         if _table_exists(con_p6, "artist_deezer_cache"):
             for r in con_p6.execute("SELECT norm_artist, deezer_name, deezer_artist_id FROM artist_deezer_cache"):
                 _add_artist_and_title(
@@ -633,6 +870,8 @@ def build_vocal_boost_blocklist(data_dir: Path, out_dir: Path) -> dict[str, Any]
                 blocked_rec_mbids.add(rmb)
             if amb:
                 blocked_art_mbids.add(amb)
+                if r["artist"] and _CJK_PRESENT_RE.search(str(r["artist"])):
+                    cjk_mbid_sources[amb].add("ug1k")
             if r["deezer_artist_id"] is not None:
                 try:
                     blocked_deezer_artist_ids.add(int(r["deezer_artist_id"]))
@@ -710,13 +949,27 @@ def build_vocal_boost_blocklist(data_dir: Path, out_dir: Path) -> dict[str, Any]
                         per_source_artists["library_db"], per_source_at["library_db"],
                     )
         if _table_exists(con_lib, "quodlibet_tracks"):
-            for r in con_lib.execute("SELECT mb_artist_id, mb_track_id FROM quodlibet_tracks"):
-                amb = (r["mb_artist_id"] or "").strip().lower()
-                rmb = (r["mb_track_id"] or "").strip().lower()
-                if amb:
-                    blocked_art_mbids.add(amb)
-                if rmb:
-                    blocked_rec_mbids.add(rmb)
+            if _column_exists(con_lib, "quodlibet_tracks", "track_id") and _column_exists(con_lib, "tracks", "id"):
+                for r in con_lib.execute(
+                    "SELECT t.artist, q.mb_artist_id, q.mb_track_id "
+                    "FROM quodlibet_tracks q LEFT JOIN tracks t ON t.id = q.track_id"
+                ):
+                    amb = (r["mb_artist_id"] or "").strip().lower()
+                    rmb = (r["mb_track_id"] or "").strip().lower()
+                    if amb:
+                        blocked_art_mbids.add(amb)
+                        if r["artist"] and _CJK_PRESENT_RE.search(str(r["artist"])):
+                            cjk_mbid_sources[amb].add("library_db")
+                    if rmb:
+                        blocked_rec_mbids.add(rmb)
+            else:
+                for r in con_lib.execute("SELECT mb_artist_id, mb_track_id FROM quodlibet_tracks"):
+                    amb = (r["mb_artist_id"] or "").strip().lower()
+                    rmb = (r["mb_track_id"] or "").strip().lower()
+                    if amb:
+                        blocked_art_mbids.add(amb)
+                    if rmb:
+                        blocked_rec_mbids.add(rmb)
         for tbl in ("ytm_plays", "spotify_plays", "listenbrainz_listens", "candidates"):
             if _table_exists(con_lib, tbl):
                 for r in con_lib.execute(f"SELECT artist, norm_artist, title, norm_title FROM {tbl}"):
@@ -761,11 +1014,44 @@ def build_vocal_boost_blocklist(data_dir: Path, out_dir: Path) -> dict[str, Any]
     finally:
         con_lib.close()
 
-    # Build strict union across all 5 sources
+    # 6. Merge official MusicBrainz CJK aliases + ListenBrainz cross-profile Deezer/iTunes IDs
+    cjk_cache_path = out_dir / "mb_cjk_aliases_cache.json"
+    cjk_aliases_added = 0
+    if cjk_mbid_sources and (resolve_cjk_aliases or cjk_cache_path.exists()):
+        mb_cache = resolve_cjk_eval_aliases(cjk_mbid_sources, cjk_cache_path, allow_network=resolve_cjk_aliases)
+        for amb, srcs in cjk_mbid_sources.items():
+            entry = mb_cache.get(amb)
+            if not entry:
+                continue
+            for dz_i in entry.get("deezer_artist_ids", ()):
+                blocked_deezer_artist_ids.add(int(dz_i))
+            for it_i in entry.get("itunes_artist_ids", ()):
+                blocked_itunes_artist_ids.add(int(it_i))
+            for alias_name in entry.get("aliases", ()):
+                if not alias_name:
+                    continue
+                for src_key in srcs:
+                    _add_artist_and_title(
+                        alias_name, None, None, None,
+                        per_source_artists[src_key], per_source_at[src_key],
+                    )
+                    if src_key == "bench_p6":
+                        _add_artist_and_title(
+                            alias_name, None, None, None,
+                            per_source_artists["spotify_mpd_eval"], per_source_at["spotify_mpd_eval"],
+                        )
+                cjk_aliases_added += 1
+
+    # Build strict union across all 5 sources (exact/NFKD + space/punctuation-collapsed)
     all_artists: set[str] = set()
     all_at: set[str] = set()
-    for s in per_source_artists.values():
+    per_source_collapsed: dict[str, set[str]] = {}
+    all_artists_collapsed: set[str] = set()
+    for src_k, s in per_source_artists.items():
         all_artists |= s
+        col_s = {ck for a in s if (ck := collapse_artist_key(a))}
+        per_source_collapsed[src_k] = col_s
+        all_artists_collapsed |= col_s
     for s in per_source_at.values():
         all_at |= s
     all_artists.discard("")
@@ -780,36 +1066,45 @@ def build_vocal_boost_blocklist(data_dir: Path, out_dir: Path) -> dict[str, Any]
         "spotify_mpd_eval_artists": len(per_source_artists["spotify_mpd_eval"]),
         "library_db_artists": len(per_source_artists["library_db"]),
         "library_db_artist_titles": len(per_source_at["library_db"]),
+        "cjk_eval_mbids_tracked": len(cjk_mbid_sources),
+        "cjk_aliases_ingested": cjk_aliases_added,
         "union_blocked_artists": len(all_artists),
+        "union_blocked_artists_collapsed": len(all_artists_collapsed),
         "union_blocked_artist_titles": len(all_at),
         "union_blocked_recording_mbids": len(blocked_rec_mbids),
         "union_blocked_artist_mbids": len(blocked_art_mbids),
         "union_blocked_deezer_artist_ids": len(blocked_deezer_artist_ids),
+        "union_blocked_itunes_artist_ids": len(blocked_itunes_artist_ids),
     }
     checksums = {
         "union_blocked_artists": _sha256_sorted_strings(all_artists),
+        "union_blocked_artists_collapsed": _sha256_sorted_strings(all_artists_collapsed),
         "union_blocked_artist_titles": _sha256_sorted_strings(all_at),
         "union_blocked_recording_mbids": _sha256_sorted_strings(blocked_rec_mbids),
         "union_blocked_artist_mbids": _sha256_sorted_strings(blocked_art_mbids),
         "union_blocked_deezer_artist_ids": _sha256_sorted_strings([str(x) for x in blocked_deezer_artist_ids]),
+        "union_blocked_itunes_artist_ids": _sha256_sorted_strings([str(x) for x in blocked_itunes_artist_ids]),
     }
 
     full_payload: dict[str, Any] = {
-        "schema_version": "wave3_vocal_boost_blocklist_v1",
+        "schema_version": "wave3_vocal_boost_blocklist_v2",
         "built_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "wall_seconds": round(time.time() - t0, 2),
         "counts": counts,
         "checksums_sha256": checksums,
         "spotify_mpd_eval_verification": mpd_verification,
         "blocked_artists": sorted(all_artists),
+        "blocked_artists_collapsed": sorted(all_artists_collapsed),
         "blocked_artist_titles": sorted(all_at),
         "blocked_recording_mbids": sorted(blocked_rec_mbids),
         "blocked_artist_mbids": sorted(blocked_art_mbids),
         "blocked_deezer_artist_ids": sorted(blocked_deezer_artist_ids),
+        "blocked_itunes_artist_ids": sorted(blocked_itunes_artist_ids),
         "per_source_artists": {k: sorted(v) for k, v in per_source_artists.items()},
+        "per_source_artists_collapsed": {k: sorted(v) for k, v in per_source_collapsed.items()},
     }
     summary_payload: dict[str, Any] = {
-        "schema_version": "wave3_vocal_boost_blocklist_summary_v1",
+        "schema_version": "wave3_vocal_boost_blocklist_summary_v2",
         "built_utc": full_payload["built_utc"],
         "wall_seconds": full_payload["wall_seconds"],
         "counts": counts,
@@ -828,13 +1123,27 @@ class BlocklistIndex:
 
     def __init__(self, payload: dict[str, Any]) -> None:
         self.blocked_artists: set[str] = set(payload.get("blocked_artists", ()))
+        if "blocked_artists_collapsed" in payload:
+            self.blocked_artists_collapsed: set[str] = set(payload.get("blocked_artists_collapsed", ()))
+        else:
+            self.blocked_artists_collapsed = {ck for a in self.blocked_artists if (ck := collapse_artist_key(a))}
         self.blocked_artist_titles: set[str] = set(payload.get("blocked_artist_titles", ()))
         self.blocked_recording_mbids: set[str] = set(payload.get("blocked_recording_mbids", ()))
         self.blocked_artist_mbids: set[str] = set(payload.get("blocked_artist_mbids", ()))
         self.blocked_deezer_artist_ids: set[int] = {int(x) for x in payload.get("blocked_deezer_artist_ids", ())}
+        self.blocked_itunes_artist_ids: set[int] = {int(x) for x in payload.get("blocked_itunes_artist_ids", ())}
         self.per_source_artists: dict[str, set[str]] = {
             k: set(v) for k, v in payload.get("per_source_artists", {}).items()
         }
+        if "per_source_artists_collapsed" in payload:
+            self.per_source_artists_collapsed: dict[str, set[str]] = {
+                k: set(v) for k, v in payload.get("per_source_artists_collapsed", {}).items()
+            }
+        else:
+            self.per_source_artists_collapsed = {
+                k: {ck for a in v if (ck := collapse_artist_key(a))}
+                for k, v in self.per_source_artists.items()
+            }
 
     @classmethod
     def from_file(cls, path: Path) -> "BlocklistIndex":
@@ -849,12 +1158,19 @@ class BlocklistIndex:
         artist_mbid: str | None = None,
         artist_mbids: list[str] | tuple[str, ...] | set[str] | None = None,
         deezer_artist_id: int | None = None,
+        itunes_artist_id: int | None = None,
     ) -> tuple[bool, str]:
-        """Return `(blocked, reason)` checking MBIDs, Deezer ID, NFKD-folded artists, and (artist, title)."""
+        """Return `(blocked, reason)` checking MBIDs, platform IDs, NFKD/collapsed/split artists, and `(artist, title)`."""
         if deezer_artist_id is not None:
             try:
                 if int(deezer_artist_id) in self.blocked_deezer_artist_ids:
                     return True, "blocked_deezer_artist_id"
+            except (TypeError, ValueError):
+                pass
+        if itunes_artist_id is not None:
+            try:
+                if int(itunes_artist_id) in self.blocked_itunes_artist_ids:
+                    return True, "blocked_itunes_artist_id"
             except (TypeError, ValueError):
                 pass
         if recording_mbid and str(recording_mbid).strip().lower() in self.blocked_recording_mbids:
@@ -870,6 +1186,9 @@ class BlocklistIndex:
         for a in cand_artists:
             if a in self.blocked_artists:
                 return True, "blocked_artist"
+            ck = collapse_artist_key(a)
+            if ck and ck in self.blocked_artists_collapsed:
+                return True, "blocked_artist_collapsed"
 
         cand_titles = {t for t in (norm_title(title_raw or ""), norm_title_nfkd(title_raw or "")) if t}
         for nt in cand_titles:
@@ -880,10 +1199,11 @@ class BlocklistIndex:
 
 
 def load_wave3_pack_dedup_index(data_dir: Path) -> dict[str, set[str]]:
-    """Load existing local `wave3_pack` audio manifest for cross-pack deduplication."""
+    """Load existing local `wave3_pack` audio manifest with full NFKD + ligature cross-pack dedup."""
     manifest_p = data_dir / "wave3_dataprep" / "wave3_audio_manifest.jsonl"
     track_ids: set[str] = set()
     artist_titles: set[str] = set()
+    collapsed_artist_titles: set[str] = set()
     if manifest_p.exists():
         with manifest_p.open("r", encoding="utf-8") as fh:
             for line in fh:
@@ -893,11 +1213,49 @@ def load_wave3_pack_dedup_index(data_dir: Path) -> dict[str, set[str]]:
                 tid = str(row.get("track_id", "")).strip()
                 if tid:
                     track_ids.add(tid)
-                na = str(row.get("norm_artist", "")).strip()
-                nt = str(row.get("norm_title", "")).strip()
-                if na and nt and len(nt) > 2 and nt not in GENERIC_PLACEHOLDER_TITLES:
-                    artist_titles.add(f"{na}|||{nt}")
-    return {"track_ids": track_ids, "artist_titles": artist_titles}
+                na_raw = str(row.get("norm_artist", "")).strip()
+                nt_raw = str(row.get("norm_title", "")).strip()
+                na_nfkd = norm_artist_nfkd(na_raw)
+                nt_nfkd = norm_title_nfkd(nt_raw)
+                if nt_nfkd and len(nt_nfkd) > 2 and nt_nfkd not in GENERIC_PLACEHOLDER_TITLES:
+                    for na_k in {na_raw, na_nfkd}:
+                        if na_k:
+                            artist_titles.add(f"{na_k}|||{nt_nfkd}")
+                            if nt_raw:
+                                artist_titles.add(f"{na_k}|||{nt_raw}")
+                    ck = collapse_artist_key(na_raw)
+                    if ck:
+                        collapsed_artist_titles.add(f"{ck}|||{nt_nfkd}")
+    return {
+        "track_ids": track_ids,
+        "artist_titles": artist_titles,
+        "collapsed_artist_titles": collapsed_artist_titles,
+    }
+
+
+def _extract_itunes_artist_id_from_row(row: dict[str, Any]) -> int | None:
+    aid_str = str(row.get("artist_id") or "")
+    if aid_str.startswith("itunes_artist:"):
+        val = aid_str.split(":", 1)[1].strip()
+        if val.isdigit():
+            return int(val)
+    return None
+
+
+def _is_wave3_pack_dup(na: str, nt: str, tid: str, w3_dedup: dict[str, set[str]]) -> tuple[bool, str]:
+    if tid and tid in w3_dedup.get("track_ids", set()):
+        return True, "wave3_pack_track_id"
+    na_nfkd = norm_artist_nfkd(na)
+    nt_nfkd = norm_title_nfkd(nt)
+    if nt_nfkd and len(nt_nfkd) > 2 and nt_nfkd not in GENERIC_PLACEHOLDER_TITLES:
+        if na_nfkd and f"{na_nfkd}|||{nt_nfkd}" in w3_dedup.get("artist_titles", set()):
+            return True, "wave3_pack_artist_title_nfkd"
+        if na and nt and f"{na}|||{nt}" in w3_dedup.get("artist_titles", set()):
+            return True, "wave3_pack_artist_title_nfkd"
+        ck = collapse_artist_key(na)
+        if ck and f"{ck}|||{nt_nfkd}" in w3_dedup.get("collapsed_artist_titles", set()):
+            return True, "wave3_pack_artist_title_collapsed"
+    return False, ""
 
 
 # ---------------------------------------------------------------------------
@@ -2588,6 +2946,257 @@ def expand_vocal_boost_via_related_graph(
 
 
 # ---------------------------------------------------------------------------
+# 8c. Prune & Repack Existing Local Shards (Zero Re-Downloading!)
+# ---------------------------------------------------------------------------
+
+
+def _check_manifest_row_leakage(
+    row: dict[str, Any],
+    blocklist: BlocklistIndex,
+) -> tuple[bool, str, dict[str, bool]]:
+    """Check one manifest row against the tightened blocklist across all dimensions."""
+    na = str(row.get("norm_artist", "")).strip()
+    nt = str(row.get("norm_title", "")).strip()
+    amb = str(row.get("artist_mbid", "")).strip().lower()
+    amb_list = [str(m).strip().lower() for m in (row.get("artist_mbids") or ()) if str(m).strip()]
+    if amb and amb not in amb_list:
+        amb_list.append(amb)
+    rmb = str(row.get("recording_mbid", "")).strip().lower()
+    dz_aid = row.get("deezer_artist_id")
+    it_aid = _extract_itunes_artist_id_from_row(row)
+    extra_tokens = [str(t).strip() for t in (row.get("artist_tokens") or ()) if str(t).strip()]
+
+    blocked, reason = blocklist.is_blocked(
+        na,
+        nt,
+        recording_mbid=rmb or None,
+        artist_mbids=amb_list,
+        deezer_artist_id=dz_aid,
+        itunes_artist_id=it_aid,
+    )
+    if not blocked and extra_tokens:
+        for tok in extra_tokens:
+            b2, r2 = blocklist.is_blocked(tok, nt)
+            if b2:
+                blocked, reason = b2, r2
+                break
+
+    check_tokens: set[str] = set()
+    check_collapsed: set[str] = set()
+    for tok in extra_tokens:
+        for v in extract_candidate_artists(tok, None):
+            check_tokens.add(v)
+            ck = collapse_artist_key(v)
+            if ck:
+                check_collapsed.add(ck)
+    if na:
+        for v in extract_candidate_artists(na, nt):
+            check_tokens.add(v)
+            ck = collapse_artist_key(v)
+            if ck:
+                check_collapsed.add(ck)
+
+    src_hits: dict[str, bool] = {}
+    for src_name, aset in blocklist.per_source_artists.items():
+        cset = blocklist.per_source_artists_collapsed.get(src_name, set())
+        hit = bool((check_tokens & aset) or (check_collapsed & cset))
+        src_hits[src_name] = hit
+        if hit and not blocked:
+            blocked, reason = True, f"per_source_{src_name}"
+    return blocked, reason, src_hits
+
+
+def prune_and_repack_vocal_boost(
+    data_dir: Path,
+    out_dir: Path,
+    blocklist_path: Path,
+    *,
+    max_commercial_per_artist: int = 6,
+    tracks_per_shard: int = 1000,
+) -> dict[str, Any]:
+    """Prune existing local shards against tightened blocklist, wave3_pack NFKD/ligature dedup,
+    and commercial `<= max_commercial_per_artist` cap, then repack cleanly without re-downloading.
+    """
+    t0 = time.time()
+    blocklist = BlocklistIndex.from_file(blocklist_path)
+    w3_dedup = load_wave3_pack_dedup_index(data_dir)
+    manifest_path = out_dir / "wave3_vocal_boost_manifest.jsonl"
+    shards_dir = out_dir / "audio_shards"
+    if not manifest_path.exists():
+        raise FileNotFoundError(f"missing manifest: {manifest_path}")
+
+    rows = [json.loads(line) for line in manifest_path.open("r", encoding="utf-8") if line.strip()]
+    drop_counts: Counter[str] = Counter()
+    dropped_examples: dict[str, list[str]] = defaultdict(list)
+    comm_artist_counts: Counter[str] = Counter()
+    kept_rows: list[dict[str, Any]] = []
+    seen_tids: set[str] = set()
+
+    for r in rows:
+        tid = str(r["track_id"])
+        na = str(r.get("norm_artist", "")).strip()
+        nt = str(r.get("norm_title", "")).strip()
+        src = str(r.get("source", ""))
+
+        if tid in seen_tids:
+            drop_counts["duplicate_track_id"] += 1
+            continue
+
+        blocked, reason, _ = _check_manifest_row_leakage(r, blocklist)
+        if blocked:
+            drop_counts[reason] += 1
+            if len(dropped_examples[reason]) < 12:
+                dropped_examples[reason].append(f"{tid}:{na}|{nt}")
+            continue
+
+        is_w3_dup, w3_reason = _is_wave3_pack_dup(na, nt, tid, w3_dedup)
+        if is_w3_dup:
+            drop_counts[w3_reason] += 1
+            if len(dropped_examples[w3_reason]) < 12:
+                dropped_examples[w3_reason].append(f"{tid}:{na}|{nt}")
+            continue
+
+        if src != "gtsinger":
+            cap_key = collapse_artist_key(na) or norm_artist_nfkd(na) or na
+            if cap_key and comm_artist_counts[cap_key] >= max_commercial_per_artist:
+                drop_counts["commercial_artist_cap_gt_6"] += 1
+                if len(dropped_examples["commercial_artist_cap_gt_6"]) < 12:
+                    dropped_examples["commercial_artist_cap_gt_6"].append(f"{tid}:{na}|{nt}")
+                continue
+            if cap_key:
+                comm_artist_counts[cap_key] += 1
+
+        seen_tids.add(tid)
+        kept_rows.append(r)
+
+    kept_by_old_shard: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for r in kept_rows:
+        kept_by_old_shard[str(r["shard"])].append(r)
+
+    repack_dir = out_dir / "audio_shards_repack_tmp"
+    shutil.rmtree(repack_dir, ignore_errors=True)
+    repack_dir.mkdir(parents=True, exist_ok=True)
+
+    new_manifest_rows: list[dict[str, Any]] = []
+    shard_idx = 0
+    cur_tf: tarfile.TarFile | None = None
+    cur_shard_name = ""
+    cur_count = 0
+
+    def _open_next_shard() -> None:
+        nonlocal shard_idx, cur_tf, cur_shard_name, cur_count
+        if cur_tf is not None:
+            cur_tf.close()
+        cur_shard_name = f"wave3_vocal_boost_{shard_idx:03d}.tar"
+        cur_tf = tarfile.open(repack_dir / cur_shard_name, "w")
+        cur_count = 0
+        shard_idx += 1
+
+    old_shards = sorted(shards_dir.glob("wave3_vocal_boost_*.tar"))
+    for old_sp in old_shards:
+        want_rows = kept_by_old_shard.get(old_sp.name, [])
+        if not want_rows:
+            continue
+        want_by_arc = {str(r["arcname"]): r for r in want_rows}
+        with tarfile.open(old_sp, "r") as src_tf:
+            for member in src_tf.getmembers():
+                row_meta = want_by_arc.get(member.name)
+                if row_meta is None:
+                    continue
+                fobj = src_tf.extractfile(member)
+                if fobj is None:
+                    continue
+                if cur_tf is None or cur_count >= tracks_per_shard:
+                    _open_next_shard()
+                assert cur_tf is not None
+                cur_tf.addfile(member, fobj)
+                cur_count += 1
+                updated = dict(row_meta)
+                updated["shard"] = cur_shard_name
+                new_manifest_rows.append(updated)
+
+    if cur_tf is not None:
+        cur_tf.close()
+
+    assert len(new_manifest_rows) == len(kept_rows), (
+        f"repack mismatch: wrote {len(new_manifest_rows)} != kept {len(kept_rows)}"
+    )
+
+    new_shard_names = {p.name for p in repack_dir.glob("wave3_vocal_boost_*.tar")}
+    for p in sorted(repack_dir.glob("wave3_vocal_boost_*.tar")):
+        os.replace(p, shards_dir / p.name)
+    for old_p in sorted(shards_dir.glob("wave3_vocal_boost_*.tar")):
+        if old_p.name not in new_shard_names:
+            old_p.unlink()
+    shutil.rmtree(repack_dir, ignore_errors=True)
+
+    tmp_mp = manifest_path.with_suffix(".jsonl.tmp")
+    with tmp_mp.open("w", encoding="utf-8") as mfh:
+        for r in new_manifest_rows:
+            mfh.write(json.dumps(r, separators=(",", ":")) + "\n")
+    os.replace(tmp_mp, manifest_path)
+
+    final_shards = sorted(shards_dir.glob("wave3_vocal_boost_*.tar"))
+    src_counts = Counter(r.get("source", "unknown") for r in new_manifest_rows)
+    genre_counts = Counter(r.get("genre_bucket", "unknown") for r in new_manifest_rows)
+    sf_counts = Counter(
+        r.get("storefront", "")
+        for r in new_manifest_rows
+        if r.get("source") == "itunes_preview" and r.get("storefront")
+    )
+    uniq_artists = len({r.get("norm_artist", "") for r in new_manifest_rows if r.get("norm_artist")})
+    total_gb = round(sum(p.stat().st_size for p in final_shards) / (1024 ** 3), 3)
+    avg_kbps = round(
+        8.0 * sum(int(r.get("opus_bytes", 0)) for r in new_manifest_rows)
+        / max(1.0, sum(float(r.get("duration_s", 0.0)) for r in new_manifest_rows))
+        / 1000.0,
+        2,
+    )
+    summary: dict[str, Any] = {
+        "schema_version": "wave3_vocal_boost_v2",
+        "built_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "wall_seconds": round(time.time() - t0, 2),
+        "total_clean_tracks": len(new_manifest_rows),
+        "unique_norm_artists": uniq_artists,
+        "max_commercial_tracks_per_artist": max(comm_artist_counts.values()) if comm_artist_counts else 0,
+        "total_shards": len(final_shards),
+        "total_shard_size_gb": total_gb,
+        "avg_opus_kbps": avg_kbps,
+        "codec": {
+            "format": "OGG/OPUS",
+            "samplerate_hz": OPUS_SAMPLE_RATE,
+            "channels": OPUS_CHANNELS,
+            "bitrate": "48k_vbr",
+            "compression_level": OPUS_COMPRESSION_LEVEL,
+        },
+        "counts_by_source": dict(sorted(src_counts.items(), key=lambda kv: -kv[1])),
+        "counts_by_genre_bucket": dict(sorted(genre_counts.items(), key=lambda kv: -kv[1])),
+        "itunes_storefronts": dict(sorted(sf_counts.items())),
+        "prune_repack_report": {
+            "tracks_before": len(rows),
+            "tracks_after": len(new_manifest_rows),
+            "tracks_pruned": len(rows) - len(new_manifest_rows),
+            "drop_counts": dict(sorted(drop_counts.items(), key=lambda kv: -kv[1])),
+            "dropped_examples": dict(dropped_examples),
+        },
+        "zero_leakage_verified": False,
+        "post_pack_dsp_verified": False,
+    }
+    _atomic_write_json(out_dir / "wave3_vocal_boost_summary.json", summary)
+    log.info(
+        "PRUNE-REPACK COMPLETE: %d -> %d tracks (%d pruned), %d shards (%.3f GB) in %.2fs | drops=%s",
+        len(rows),
+        len(new_manifest_rows),
+        len(rows) - len(new_manifest_rows),
+        len(final_shards),
+        total_gb,
+        summary["wall_seconds"],
+        dict(drop_counts),
+    )
+    return summary
+
+
+# ---------------------------------------------------------------------------
 # 9. Post-Pack Independent Zero-Leakage & DSP Hygiene Verification Gate
 # ---------------------------------------------------------------------------
 
@@ -2598,8 +3207,10 @@ def verify_vocal_boost_pack(
     blocklist_path: Path,
     *,
     dsp_workers: int = 16,
+    max_commercial_per_artist: int = 6,
 ) -> dict[str, Any]:
-    """Deterministically prove 0 leakage across all 5 exclusion sets AND 0 DSP/spectral-dup issues."""
+    """Deterministically prove 0 leakage across all 5 exclusion sets, 0 wave3_pack NFKD/ligature dups,
+    commercial artist cap <= 6, AND 0 DSP/spectral-dup issues across all packed tar shards."""
     t0 = time.time()
     blocklist = BlocklistIndex.from_file(blocklist_path)
     w3_dedup = load_wave3_pack_dedup_index(data_dir)
@@ -2614,6 +3225,7 @@ def verify_vocal_boost_pack(
     per_source_overlaps: dict[str, int] = {k: 0 for k in blocklist.per_source_artists}
     wave3_tid_overlaps = 0
     wave3_at_overlaps = 0
+    comm_artist_counts: Counter[str] = Counter()
 
     with manifest_path.open("r", encoding="utf-8") as fh:
         for line in fh:
@@ -2630,50 +3242,35 @@ def verify_vocal_boost_pack(
 
             na = str(r.get("norm_artist", "")).strip()
             nt = str(r.get("norm_title", "")).strip()
-            amb = str(r.get("artist_mbid", "")).strip().lower()
-            amb_list = [str(m).strip().lower() for m in (r.get("artist_mbids") or ()) if str(m).strip()]
-            if amb and amb not in amb_list:
-                amb_list.append(amb)
-            rmb = str(r.get("recording_mbid", "")).strip().lower()
-            dz_aid = r.get("deezer_artist_id")
-            extra_tokens = [str(t).strip() for t in (r.get("artist_tokens") or ()) if str(t).strip()]
 
-            blocked, reason = blocklist.is_blocked(
-                na,
-                nt,
-                recording_mbid=rmb or None,
-                artist_mbids=amb_list,
-                deezer_artist_id=dz_aid,
-            )
-            if not blocked and extra_tokens:
-                for tok in extra_tokens:
-                    b2, r2 = blocklist.is_blocked(tok, nt)
-                    if b2:
-                        blocked, reason = b2, r2
-                        break
+            blocked, reason, src_hits = _check_manifest_row_leakage(r, blocklist)
             if blocked:
                 overlaps[reason] += 1
-            check_tokens = set()
-            for tok in extra_tokens:
-                check_tokens.update(_expand_artist_variants(tok))
-            if na:
-                check_tokens.update(extract_candidate_artists(na, nt))
-            for src_name, aset in blocklist.per_source_artists.items():
-                if check_tokens & aset:
+            for src_name, hit in src_hits.items():
+                if hit:
                     per_source_overlaps[src_name] += 1
 
-            if tid in w3_dedup["track_ids"]:
-                wave3_tid_overlaps += 1
-            if na and nt and len(nt) > 2 and nt not in GENERIC_PLACEHOLDER_TITLES:
-                if f"{na}|||{nt}" in w3_dedup["artist_titles"]:
+            is_w3_dup, w3_reason = _is_wave3_pack_dup(na, nt, tid, w3_dedup)
+            if is_w3_dup:
+                if w3_reason == "wave3_pack_track_id":
+                    wave3_tid_overlaps += 1
+                else:
                     wave3_at_overlaps += 1
+
+            if str(r.get("source", "")) != "gtsinger":
+                cap_key = collapse_artist_key(na) or norm_artist_nfkd(na) or na
+                if cap_key:
+                    comm_artist_counts[cap_key] += 1
 
     total_leak_hits = sum(overlaps.values()) + sum(per_source_overlaps.values())
     assert total_leak_hits == 0, f"ZERO-LEAKAGE VIOLATION: overlaps={dict(overlaps)} per_source={per_source_overlaps}"
     assert wave3_tid_overlaps == 0, f"wave3_pack track_id overlap: {wave3_tid_overlaps}"
-    assert wave3_at_overlaps == 0, f"wave3_pack (artist,title) overlap: {wave3_at_overlaps}"
+    assert wave3_at_overlaps == 0, f"wave3_pack NFKD/ligature (artist,title) overlap: {wave3_at_overlaps}"
+    max_comm_art = max(comm_artist_counts.values()) if comm_artist_counts else 0
+    assert max_comm_art <= max_commercial_per_artist, (
+        f"commercial artist cap violation: max={max_comm_art} > {max_commercial_per_artist}"
+    )
 
-    # Full post-pack DSP & 2D spectral-delta fingerprint Hamming <= 4 audit via clean_wave3_data.py
     shard_paths = sorted((out_dir / "audio_shards").glob("wave3_vocal_boost_*.tar"))
     assert len(shard_paths) > 0, f"no tar shards found in {out_dir / 'audio_shards'}"
     dsp_report_path = out_dir / "wave3_vocal_boost_hygiene_report.json"
@@ -2692,13 +3289,14 @@ def verify_vocal_boost_pack(
     assert len(dsp_report["errors"]) == 0, f"post-pack DSP decode errors: {len(dsp_report['errors'])}"
 
     report: dict[str, Any] = {
-        "schema_version": "wave3_vocal_boost_verification_v1",
+        "schema_version": "wave3_vocal_boost_verification_v2",
         "built_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "wall_seconds": round(time.time() - t0, 2),
         "ok": True,
         "total_tracks_verified": len(rows),
         "unique_track_ids": len(seen_track_ids),
         "unique_norm_artists": len({r.get("norm_artist", "") for r in rows if r.get("norm_artist")}),
+        "max_commercial_tracks_per_artist": max_comm_art,
         "shards_count": len(shard_paths),
         "zero_leakage": {
             "passed": True,
@@ -2706,7 +3304,7 @@ def verify_vocal_boost_pack(
             "by_reason": dict(overlaps),
             "by_exclusion_source": per_source_overlaps,
             "wave3_pack_track_id_overlap": 0,
-            "wave3_pack_artist_title_overlap": 0,
+            "wave3_pack_artist_title_nfkd_overlap": 0,
         },
         "dsp_hygiene": {
             "passed": True,
@@ -2741,6 +3339,7 @@ def upload_vocal_boost_to_hf(
     *,
     repo_id: str = HF_CACHE_REPO,
     prefix: str = HF_VOCAL_BOOST_PREFIX,
+    resync_shards: bool = False,
 ) -> dict[str, Any]:
     """Upload verified manifests, reports, and tar shards strictly under `wave3_vocal_boost/`."""
     from huggingface_hub import HfApi
@@ -2784,8 +3383,14 @@ def upload_vocal_boost_to_hf(
 
     shards_dir = out_dir / "audio_shards"
     local_shards = sorted(shards_dir.glob("wave3_vocal_boost_*.tar"))
-    to_upload = [p for p in local_shards if f"{prefix}/audio_shards/{p.name}" not in existing_remote]
-    log.info("uploading %d/%d tar shards to %s/%s/audio_shards/...", len(to_upload), len(local_shards), repo_id, prefix)
+    local_shard_names = {p.name for p in local_shards}
+    to_upload = (
+        list(local_shards)
+        if resync_shards
+        else [p for p in local_shards if f"{prefix}/audio_shards/{p.name}" not in existing_remote]
+    )
+    log.info("uploading %d/%d tar shards to %s/%s/audio_shards/ (resync=%s)...",
+             len(to_upload), len(local_shards), repo_id, prefix, resync_shards)
     batch_sz = 10
     for b0 in range(0, len(to_upload), batch_sz):
         batch = to_upload[b0 : b0 + batch_sz]
@@ -2800,18 +3405,36 @@ def upload_vocal_boost_to_hf(
             commit_message=f"{prefix}: upload audio shards {batch[0].name}..{batch[-1].name}",
         )
 
+    deleted_obsolete: list[str] = []
+    if resync_shards:
+        remote_prefix_shards = sorted(
+            f for f in existing_remote if f.startswith(f"{prefix}/audio_shards/") and f.endswith(".tar")
+        )
+        for rf in remote_prefix_shards:
+            fname = Path(rf).name
+            if fname not in local_shard_names:
+                log.info("deleting obsolete remote shard %s", rf)
+                api.delete_file(
+                    path_in_repo=rf,
+                    repo_id=repo_id,
+                    repo_type="dataset",
+                    commit_message=f"{prefix}: remove obsolete repacked shard {fname}",
+                )
+                deleted_obsolete.append(rf)
+
     final_remote = set(api.list_repo_files(repo_id, repo_type="dataset"))
     wave3_pack_after = sorted(f for f in final_remote if f.startswith("wave3_pack/"))
     assert wave3_pack_before == wave3_pack_after, "SAFETY VIOLATION: wave3_pack/ changed during upload!"
     remote_shards = sorted(f for f in final_remote if f.startswith(f"{prefix}/audio_shards/") and f.endswith(".tar"))
-    assert len(remote_shards) >= len(local_shards), (
-        f"HF upload incomplete: {len(remote_shards)} remote shards < {len(local_shards)} local"
+    assert len(remote_shards) == len(local_shards), (
+        f"HF upload mismatch: {len(remote_shards)} remote shards != {len(local_shards)} local"
     )
 
     res = {
         "repo_id": repo_id,
         "prefix": prefix,
         "uploaded_top_files": uploaded_top,
+        "deleted_obsolete_shards": deleted_obsolete,
         "total_remote_vocal_boost_files": len([f for f in final_remote if f.startswith(f"{prefix}/")]),
         "total_remote_audio_shards": len(remote_shards),
         "wave3_pack_untouched_verified": True,
@@ -2837,7 +3460,8 @@ def main() -> None:
     ap.add_argument("--out-dir", default=None, help="Output dir (default: <data-dir>/wave3_vocal_boost)")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
-    sub.add_parser("blocklist", help="Build strict zero-leakage exclusion index (read-only)")
+    p_bl = sub.add_parser("blocklist", help="Build strict zero-leakage exclusion index (read-only)")
+    p_bl.add_argument("--resolve-cjk-aliases", action="store_true", help="Query MusicBrainz+ListenBrainz for CJK eval aliases")
 
     p_b = sub.add_parser("build", help="Harvest, filter, transcode, DSP-clean, dedup, and pack tar shards")
     p_b.add_argument("--target-tracks", type=int, default=18000)
@@ -2859,11 +3483,17 @@ def main() -> None:
     p_e.add_argument("--max-wall-minutes", type=float, default=12.0)
     p_e.add_argument("--max-per-artist", type=int, default=6)
 
+    p_pr = sub.add_parser("prune-repack", help="Prune existing local shards against tightened blocklist, dedup, and <=6 cap")
+    p_pr.add_argument("--max-commercial-per-artist", type=int, default=6)
+    p_pr.add_argument("--tracks-per-shard", type=int, default=1000)
+
     p_v = sub.add_parser("verify", help="Run deterministic zero-leakage + full post-pack DSP hygiene audit")
     p_v.add_argument("--workers", type=int, default=16)
+    p_v.add_argument("--max-commercial-per-artist", type=int, default=6)
 
     p_u = sub.add_parser("upload", help="Verify and upload strictly to hisamiii/eigenrhythm-cache/wave3_vocal_boost/")
     p_u.add_argument("--workers", type=int, default=16)
+    p_u.add_argument("--resync-shards", action="store_true")
 
     args = ap.parse_args()
     data_dir = resolve_data_dir(args.data_dir)
@@ -2871,7 +3501,7 @@ def main() -> None:
     bl_path = out_dir / "wave3_vocal_boost_blocklist.json"
 
     if args.cmd == "blocklist":
-        res = build_vocal_boost_blocklist(data_dir, out_dir)
+        res = build_vocal_boost_blocklist(data_dir, out_dir, resolve_cjk_aliases=args.resolve_cjk_aliases)
         print(json.dumps(res["counts"], indent=2))
     elif args.cmd == "build":
         if not bl_path.exists():
@@ -2908,12 +3538,29 @@ def main() -> None:
             max_per_artist=args.max_per_artist,
         )
         print(json.dumps(res, indent=2))
+    elif args.cmd == "prune-repack":
+        if not bl_path.exists():
+            build_vocal_boost_blocklist(data_dir, out_dir)
+        res = prune_and_repack_vocal_boost(
+            data_dir,
+            out_dir,
+            bl_path,
+            max_commercial_per_artist=args.max_commercial_per_artist,
+            tracks_per_shard=args.tracks_per_shard,
+        )
+        print(json.dumps(res, indent=2))
     elif args.cmd == "verify":
-        res = verify_vocal_boost_pack(data_dir, out_dir, bl_path, dsp_workers=args.workers)
+        res = verify_vocal_boost_pack(
+            data_dir,
+            out_dir,
+            bl_path,
+            dsp_workers=args.workers,
+            max_commercial_per_artist=args.max_commercial_per_artist,
+        )
         print(json.dumps(res, indent=2))
     elif args.cmd == "upload":
         verify_vocal_boost_pack(data_dir, out_dir, bl_path, dsp_workers=args.workers)
-        res = upload_vocal_boost_to_hf(out_dir)
+        res = upload_vocal_boost_to_hf(out_dir, resync_shards=args.resync_shards)
         print(json.dumps(res, indent=2))
 
 

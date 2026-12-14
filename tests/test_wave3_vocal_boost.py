@@ -17,12 +17,15 @@ from scripts.prepare_wave3_vocal_boost import (
     OPUS_SAMPLE_RATE,
     BlocklistIndex,
     SpectralFingerprintIndex,
+    _is_wave3_pack_dup,
     build_vocal_boost_blocklist,
+    collapse_artist_key,
     extract_candidate_artists,
     extract_title_featured_artists,
     is_non_vocal_or_spam_title,
     load_wave3_pack_dedup_index,
     norm_artist_nfkd,
+    prune_and_repack_vocal_boost,
     strip_diacritics_nfkd,
     transcode_and_dsp_check_opus,
     verify_vocal_boost_pack,
@@ -78,12 +81,26 @@ def _build_fixture_data_dir(root: Path) -> Path:
         "'rec-mbid-naganuma', 'art-mbid-naganuma', 67890)"
     )
     con_p6.execute(
+        "INSERT INTO catalog_tracks VALUES (4, \"D'Angelo\", 'd angelo', 'Lady', 'lady', "
+        "'rec-mbid-dangelo', 'art-mbid-dangelo', 5004)"
+    )
+    con_p6.execute(
+        "INSERT INTO catalog_tracks VALUES (5, 'Mag.Lo', 'mag lo', 'Never', 'never', "
+        "'rec-mbid-maglo', 'art-mbid-maglo', 55501)"
+    )
+    con_p6.execute(
+        "INSERT INTO catalog_tracks VALUES (6, 'KAS:ST', 'kas st', 'Hold Me', 'hold me', "
+        "'rec-mbid-kasst', 'art-mbid-kasst', 55502)"
+    )
+    con_p6.execute(
         "INSERT INTO raw_listens VALUES ('SZA & Kendrick Lamar', 'sza kendrick lamar', 'All The Stars', "
         "'all the stars', 'rec-mbid-p6-raw', 'art-mbid-p6-raw')"
     )
     con_p6.commit()
     con_p6.close()
-    (data_dir / "bench_p6" / "embeddings_v2" / "keys.json").write_text(json.dumps(["t:1", "t:2", "t:3"]), encoding="utf-8")
+    (data_dir / "bench_p6" / "embeddings_v2" / "keys.json").write_text(
+        json.dumps([f"t:{i}" for i in range(1, 7)]), encoding="utf-8"
+    )
 
     # 2. ug1k corpus.sqlite
     con_ug = sqlite3.connect(data_dir / "bench_underground_1k" / "corpus.sqlite")
@@ -94,6 +111,34 @@ def _build_fixture_data_dir(root: Path) -> Path:
     con_ug.execute(
         "INSERT INTO catalog_tracks VALUES (10, 'Underground Vocalist', 'underground vocalist', 'Night Echo', "
         "'night echo', 'rec-mbid-ug-1', 'art-mbid-ug-1', 998877)"
+    )
+    con_ug.execute(
+        "INSERT INTO catalog_tracks VALUES (11, '国分友里恵', '国分友里恵', 'Just A Joke', 'just a joke', "
+        "'rec-mbid-kokubu', 'a3f55e11-ec5e-48f4-98aa-af67e8244a22', 111564182)"
+    )
+    con_ug.execute(
+        "INSERT INTO catalog_tracks VALUES (12, 'JUSTB', 'justb', 'Damage', 'damage', "
+        "'rec-mbid-justb', 'art-mbid-justb', 55503)"
+    )
+    con_ug.execute(
+        "INSERT INTO catalog_tracks VALUES (13, 'Fat Nick', 'fat nick', 'Track', 'track', "
+        "'rec-mbid-fatnick', 'art-mbid-fatnick', 55504)"
+    )
+    con_ug.execute(
+        "INSERT INTO catalog_tracks VALUES (14, 'A Pink', 'a pink', 'Track', 'track', "
+        "'rec-mbid-apink', 'art-mbid-apink', 55505)"
+    )
+    con_ug.execute(
+        "INSERT INTO catalog_tracks VALUES (15, 'HELLO VENUS', 'hello venus', 'Track', 'track', "
+        "'rec-mbid-hv', 'art-mbid-hv', 55506)"
+    )
+    con_ug.execute(
+        "INSERT INTO catalog_tracks VALUES (16, 'Wretch32', 'wretch32', 'Track', 'track', "
+        "'rec-mbid-w32', 'art-mbid-w32', 55507)"
+    )
+    con_ug.execute(
+        "INSERT INTO catalog_tracks VALUES (17, 'Mad Child', 'mad child', 'Track', 'track', "
+        "'rec-mbid-mc', 'art-mbid-mc', 55508)"
     )
     con_ug.commit()
     con_ug.close()
@@ -106,15 +151,15 @@ def _build_fixture_data_dir(root: Path) -> Path:
         encoding="utf-8",
     )
 
-    # 4. Spotify MPD sealed eval (aligned to bench_p6 3-track catalog)
+    # 4. Spotify MPD sealed eval (aligned to bench_p6 6-track catalog)
     (data_dir / "academic_suite" / "spotify_mpd_sealed" / "sealed_mpd_manifest.json").write_text(
-        json.dumps({"n_catalog_tracks": 3, "n_test_users": 1000}),
+        json.dumps({"n_catalog_tracks": 6, "n_test_users": 1000}),
         encoding="utf-8",
     )
     np.savez(
         data_dir / "academic_suite" / "spotify_mpd_sealed" / "sealed_mpd_split.npz",
-        track_artist_id=np.array([0, 1, 2], dtype=np.int32),
-        zero_train_artist_mask=np.array([True, False, True], dtype=bool),
+        track_artist_id=np.array([0, 1, 2, 3, 4, 5], dtype=np.int32),
+        zero_train_artist_mask=np.array([True, False, True, False, True, False], dtype=bool),
     )
 
     # 5. Personal library.db
@@ -130,18 +175,32 @@ def _build_fixture_data_dir(root: Path) -> Path:
     con_lib.commit()
     con_lib.close()
 
-    # 6. Existing wave3_pack audio manifest (for cross-pack dedup)
+    # 6. Existing wave3_pack audio manifest (including diacritics & ligatures for cross-pack dedup)
+    w3_rows = [
+        {
+            "track_id": "jamendo:track_12345",
+            "stem": "jam_12_12345",
+            "source": "mtg_jamendo_raw30s",
+            "norm_artist": "existing cc artist",
+            "norm_title": "already packed track",
+        },
+        {
+            "track_id": "fma:098111",
+            "stem": "fma_098111",
+            "source": "fma_large",
+            "norm_artist": "infecticide",
+            "norm_title": "bagarre générale",
+        },
+        {
+            "track_id": "fma:131831",
+            "stem": "fma_131831",
+            "source": "fma_large",
+            "norm_artist": "infecticide",
+            "norm_title": "le monopole du cœur",
+        },
+    ]
     (data_dir / "wave3_dataprep" / "wave3_audio_manifest.jsonl").write_text(
-        json.dumps(
-            {
-                "track_id": "jamendo:track_12345",
-                "stem": "jam_12_12345",
-                "source": "mtg_jamendo_raw30s",
-                "norm_artist": "existing cc artist",
-                "norm_title": "already packed track",
-            }
-        )
-        + "\n",
+        "".join(json.dumps(r) + "\n" for r in w3_rows),
         encoding="utf-8",
     )
     return data_dir
@@ -170,6 +229,57 @@ def test_artist_normalization_splitting_and_featured_extraction() -> None:
     assert norm_artist_nfkd("Röyksopp") == "royksopp"
     assert norm_artist_nfkd("Måneskin") == "maneskin"
     assert strip_diacritics_nfkd("Łukasz Østergaard") == "Lukasz Ostergaard"
+    # Ligatures and Japanese dakuten preservation
+    assert strip_diacritics_nfkd("le monopole du cœur") == "le monopole du coeur"
+    assert strip_diacritics_nfkd("ワンダーガールズ") == "ワンダーガールズ"
+    # Space/punctuation collapse with <4 char ASCII guard
+    assert collapse_artist_key("Mag.Lo") == "maglo"
+    assert collapse_artist_key("KAS:ST") == "kasst"
+    assert collapse_artist_key("国分 友里恵") == "国分友里恵"
+    assert collapse_artist_key("Jo") == ""
+
+
+def test_space_collapse_credit_split_cjk_alias_and_ligature_wave3_dedup(tmp_path: Path) -> None:
+    """Regression suite for all 4 adversarial gate blockers (#577 / 28c6e01a)."""
+    data_dir = _build_fixture_data_dir(tmp_path)
+    out_dir = tmp_path / "out"
+    out_dir.mkdir(parents=True)
+    # Seed local MusicBrainz CJK alias cache (offline deterministic test!)
+    (out_dir / "mb_cjk_aliases_cache.json").write_text(
+        json.dumps(
+            {
+                "a3f55e11-ec5e-48f4-98aa-af67e8244a22": {
+                    "aliases": ["国分友里恵", "Yurie Kokubu", "Kokubu, Yurie"],
+                    "deezer_artist_ids": [4455107],
+                    "itunes_artist_ids": [670876444],
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    payload = build_vocal_boost_blocklist(data_dir, out_dir, resolve_cjk_aliases=False)
+    bl = BlocklistIndex(payload)
+
+    # 1. Space/punctuation-collapsed eval matches (all 9 gate examples)
+    for cand in ("just b", "maglo", "kasst", "fatnick", "apink", "hellovenus", "wretch 32", "madchild", "国分 友里恵"):
+        blocked, reason = bl.is_blocked(cand, "Any Song")
+        assert blocked is True, f"expected space-collapsed block for {cand!r}, got reason={reason!r}"
+
+    # 2. `and the` / `& the` / `x` credit splitting
+    assert bl.is_blocked("D'Angelo and The Vanguard", "Really Love")[0] is True
+    assert bl.is_blocked("kasst x ajfrmthe8", "dpd")[0] is True
+
+    # 3. CJK MusicBrainz alias + cross-profile Deezer/iTunes ID blocking
+    assert bl.is_blocked("Yurie Kokubu", "Just A Joke")[0] is True
+    assert bl.is_blocked("Yurie Kokubu", "Refrain")[0] is True
+    assert bl.is_blocked("Unknown Alias", "Song", deezer_artist_id=4455107)[0] is True
+    assert bl.is_blocked("Unknown Alias", "Song", itunes_artist_id=670876444)[0] is True
+
+    # 4. wave3_pack NFKD + ligature cross-pack dedup (`générale`/`generale`, `cœur`/`coeur`)
+    w3 = load_wave3_pack_dedup_index(data_dir)
+    assert _is_wave3_pack_dup("infecticide", "bagarre generale", "deezer:111384252", w3)[0] is True
+    assert _is_wave3_pack_dup("infecticide", "le monopole du coeur", "deezer:131062350", w3)[0] is True
+    assert _is_wave3_pack_dup("unseen band", "brand new song", "deezer:999999", w3)[0] is False
 
 
 def test_diacritic_and_mbid_romanization_exclusion(tmp_path: Path) -> None:
@@ -274,11 +384,41 @@ def test_transcode_dsp_gate_and_spectral_fp_dedup(tmp_path: Path) -> None:
     assert rec["opus_bytes"] >= cfg.min_opus_bytes
     assert len(rec["fingerprint"]) == 16
 
-    # B. Dead silence clip -> rejected by DSP gate
+    # B. Dead silence clip (peak=1e-6 -> caught by pre-transcode guard)
     silent_wav = tmp_path / "silent.wav"
     sf.write(str(silent_wav), np.full((OPUS_SAMPLE_RATE * 18, 2), 1e-6, dtype=np.float32), OPUS_SAMPLE_RATE)
     res_sil = transcode_and_dsp_check_opus((str(silent_wav), str(tmp_path / "sil.opus"), dict(meta, stem="sil"), cfg_dict))
     assert res_sil["ok"] is False
+
+    # B2. M4 mutant killer: 18s signals with peak >> 1e-5 AND opus_bytes >= 25_000 that MUST fail analyze_pcm_dsp!
+    #   (i) Severe AC rail clipping (12x overdriven harmonic wave -> passes pre-checks, fails severe_clipping in DSP)
+    clip_wave = np.clip(12.0 * _make_synthetic_music_pcm(OPUS_SAMPLE_RATE, 18.0, base_hz=220.0), -1.0, 1.0).astype(np.float32)
+    clip_wav = tmp_path / "clipped.wav"
+    sf.write(str(clip_wav), clip_wave, OPUS_SAMPLE_RATE, subtype="PCM_16")
+    res_clip = transcode_and_dsp_check_opus((str(clip_wav), str(tmp_path / "clipped.opus"), dict(meta, stem="clipped"), cfg_dict))
+    assert res_clip["ok"] is False
+    assert "severe_clipping" in res_clip["reasons"]
+    assert not (tmp_path / "clipped.opus").exists()
+
+    #   (ii) Stationary broadband white noise (peak ~0.85 >> 1e-5, large opus payload -> fails white_noise_static in DSP)
+    rng_wn = np.random.default_rng(7)
+    wn_pcm = (0.20 * rng_wn.standard_normal((OPUS_SAMPLE_RATE * 18, 2))).clip(-0.85, 0.85).astype(np.float32)
+    wn_wav = tmp_path / "white_noise.wav"
+    sf.write(str(wn_wav), wn_pcm, OPUS_SAMPLE_RATE, subtype="PCM_16")
+    res_wn = transcode_and_dsp_check_opus((str(wn_wav), str(tmp_path / "wn.opus"), dict(meta, stem="wn"), cfg_dict))
+    assert res_wn["ok"] is False
+    assert "white_noise_static" in res_wn["reasons"]
+    assert not (tmp_path / "wn.opus").exists()
+
+    #   (iii) Anti-phase broken stereo channel (peak ~0.85 >> 1e-5, large opus payload -> fails broken_channel in DSP)
+    anti_pcm = _make_synthetic_music_pcm(OPUS_SAMPLE_RATE, 18.0, base_hz=261.63)
+    anti_pcm[:, 1] = -anti_pcm[:, 0]
+    anti_wav = tmp_path / "antiphase.wav"
+    sf.write(str(anti_wav), anti_pcm, OPUS_SAMPLE_RATE, subtype="PCM_16")
+    res_anti = transcode_and_dsp_check_opus((str(anti_wav), str(tmp_path / "anti.opus"), dict(meta, stem="anti"), cfg_dict))
+    assert res_anti["ok"] is False
+    assert "broken_channel" in res_anti["reasons"]
+    assert not (tmp_path / "anti.opus").exists()
 
     # C. Too short (<15s) clip -> rejected
     short_wav = tmp_path / "short.wav"
@@ -376,3 +516,74 @@ def test_verify_pack_passes_clean_and_fails_on_leaked_artist(tmp_path: Path) -> 
     manifest_p.write_text(json.dumps(leaked_diac_row) + "\n", encoding="utf-8")
     with pytest.raises(AssertionError, match="ZERO-LEAKAGE VIOLATION"):
         verify_vocal_boost_pack(data_dir, out_dir, bl_path, dsp_workers=1)
+
+    # Inject a wave3_pack NFKD/ligature duplicate (`bagarre generale` vs `bagarre générale`) -> MUST fail verify!
+    w3_dup_row = dict(row)
+    w3_dup_row["norm_artist"] = "infecticide"
+    w3_dup_row["artist_tokens"] = ["infecticide"]
+    w3_dup_row["norm_title"] = "bagarre generale"
+    manifest_p.write_text(json.dumps(w3_dup_row) + "\n", encoding="utf-8")
+    with pytest.raises(AssertionError, match="wave3_pack NFKD/ligature"):
+        verify_vocal_boost_pack(data_dir, out_dir, bl_path, dsp_workers=1)
+
+
+def test_prune_and_repack_enforces_blocklist_dedup_and_commercial_cap(tmp_path: Path) -> None:
+    """Verify prune_and_repack drops eval leaks, wave3_pack ligature dups, and >6 commercial tracks/artist."""
+    data_dir = _build_fixture_data_dir(tmp_path)
+    out_dir = tmp_path / "vocal_boost"
+    build_vocal_boost_blocklist(data_dir, out_dir, resolve_cjk_aliases=False)
+    bl_path = out_dir / "wave3_vocal_boost_blocklist.json"
+
+    shards_dir = out_dir / "audio_shards"
+    shards_dir.mkdir(parents=True)
+    shard_p = shards_dir / "wave3_vocal_boost_000.tar"
+
+    # Create 9 distinct audio tracks: 7 for one clean commercial artist (7th must be pruned by <=6 cap),
+    # 1 space-collapsed leak (`maglo`), and 1 wave3_pack ligature dup (`infecticide` / `le monopole du coeur`).
+    specs = [
+        (f"dz_cap_{i}", f"deezer:900{i}", "clean prolific singer", f"song {i}", 180.0 + 35.0 * i)
+        for i in range(7)
+    ] + [
+        ("dz_leak", "deezer:9901", "maglo", "never", 520.0),
+        ("dz_w3dup", "deezer:9902", "infecticide", "le monopole du coeur", 610.0),
+    ]
+    manifest_rows = []
+    with tarfile.open(shard_p, "w") as tf:
+        for stem, tid, artist, title, base_hz in specs:
+            wav_p = tmp_path / f"{stem}.wav"
+            opus_p = tmp_path / f"{stem}.opus"
+            sf.write(str(wav_p), _make_synthetic_music_pcm(OPUS_SAMPLE_RATE, 18.0, base_hz), OPUS_SAMPLE_RATE, subtype="PCM_16")
+            meta = {
+                "track_id": tid,
+                "stem": stem,
+                "source": "deezer_preview",
+                "genre_bucket": "pop",
+                "artist_tokens": [artist],
+                "norm_artist": artist,
+                "norm_title": title,
+            }
+            res = transcode_and_dsp_check_opus((str(wav_p), str(opus_p), meta, asdict(AudioHygieneConfig())))
+            assert res["ok"] is True
+            tf.add(opus_p, arcname=f"{stem}.opus")
+            r = {k: v for k, v in res["record"].items() if k != "opus_path"}
+            r["shard"] = shard_p.name
+            r["arcname"] = f"{stem}.opus"
+            manifest_rows.append(r)
+
+    manifest_p = out_dir / "wave3_vocal_boost_manifest.jsonl"
+    manifest_p.write_text("".join(json.dumps(r) + "\n" for r in manifest_rows), encoding="utf-8")
+
+    summary = prune_and_repack_vocal_boost(data_dir, out_dir, bl_path, max_commercial_per_artist=6, tracks_per_shard=4)
+    assert summary["total_clean_tracks"] == 6
+    assert summary["max_commercial_tracks_per_artist"] == 6
+    assert summary["total_shards"] == 2
+    pr = summary["prune_repack_report"]["drop_counts"]
+    assert pr.get("blocked_artist_collapsed", 0) == 1
+    assert pr.get("wave3_pack_artist_title_nfkd", 0) == 1
+    assert pr.get("commercial_artist_cap_gt_6", 0) == 1
+
+    # Repacked shards must pass full verify cleanly
+    ver = verify_vocal_boost_pack(data_dir, out_dir, bl_path, dsp_workers=1, max_commercial_per_artist=6)
+    assert ver["ok"] is True
+    assert ver["total_tracks_verified"] == 6
+    assert ver["max_commercial_tracks_per_artist"] == 6
