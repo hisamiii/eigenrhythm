@@ -39,6 +39,7 @@ import tarfile
 import time
 import unicodedata
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -904,13 +905,30 @@ class Wave3TeacherExtractor:
         self._mulan = None
         self._omar = None
         self._demucs = None
+        self._resamp_24_to_32 = None
+        self._resamp_24_to_44 = None
+        self._resamp_44_to_24 = None
 
     def _ensure_models(self) -> None:
         import torch
 
         os.environ.setdefault("USE_HUB_KERNELS", "0")
-        if self.device.startswith("cuda") and getattr(torch.version, "hip", None) is not None:
-            torch.backends.cudnn.enabled = False
+        if self.device.startswith("cuda"):
+            if getattr(torch.version, "hip", None) is not None:
+                torch.backends.cudnn.enabled = False
+            else:
+                torch.set_float32_matmul_precision("high")
+                torch.backends.cuda.matmul.allow_tf32 = True
+                torch.backends.cudnn.allow_tf32 = True
+            if self._resamp_24_to_32 is None:
+                try:
+                    import torchaudio
+
+                    self._resamp_24_to_32 = torchaudio.transforms.Resample(24_000, 32_000).to(self.device).eval()
+                    self._resamp_24_to_44 = torchaudio.transforms.Resample(24_000, 44_100).to(self.device).eval()
+                    self._resamp_44_to_24 = torchaudio.transforms.Resample(44_100, 24_000).to(self.device).eval()
+                except Exception as exc:
+                    log.warning("torchaudio GPU resampler unavailable (%s); falling back to scipy resample_poly", exc)
 
         import open_clip
         from demucs.pretrained import get_model as get_demucs_model
@@ -1004,8 +1022,16 @@ class Wave3TeacherExtractor:
 
         # 2. CLAP2-L mid-layers [7,8,9,10] + EP/ALF
         clap_items: list[dict[str, torch.Tensor]] = []
+        if self._resamp_24_to_32 is not None:
+            with torch.no_grad():
+                w32_batch = self._resamp_24_to_32(torch.from_numpy(mono24_raw).to(self.device)).float().cpu().numpy()
+        else:
+            w32_batch = None
         for i in range(N):
-            w32 = resample_poly(mono24_raw[i], 4, 3).astype(np.float32)
+            if w32_batch is not None:
+                w32 = w32_batch[i]
+            else:
+                w32 = resample_poly(mono24_raw[i], 4, 3).astype(np.float32)
             if len(w32) > n32:
                 w32 = w32[:n32]
             elif len(w32) < n32:
@@ -1053,27 +1079,51 @@ class Wave3TeacherExtractor:
             mulan = F.normalize(lat1 + lat2, dim=-1, eps=1e-8).cpu().numpy()
 
         # 4. htdemucs_ft stems + compute_chunk_dynamics BEFORE RMS-norm!
-        st44 = np.zeros((N, 2, n44), dtype=np.float32)
-        for i in range(N):
-            for ch in range(2):
-                r44 = resample_poly(st24[i, ch], 147, 80).astype(np.float32)
-                st44[i, ch, : min(n44, len(r44))] = r44[:n44]
-        with torch.no_grad():
-            sep = apply_model(
-                self._demucs,
-                torch.from_numpy(st44).to(self.device),
-                shifts=0,
-                split=True,
-                overlap=0.25,
-                progress=False,
-                device=self.device,
-            )
-        stems_mono44 = sep.mean(dim=2).float().cpu().numpy()
-        stems_24 = np.zeros((N, 4, n24), dtype=np.float32)
-        for i in range(N):
-            for s in range(4):
-                r24 = resample_poly(stems_mono44[i, s], 80, 147).astype(np.float32)
-                stems_24[i, s, : min(n24, len(r24))] = r24[:n24]
+        if self._resamp_24_to_44 is not None and self._resamp_44_to_24 is not None:
+            with torch.no_grad():
+                st44_t = self._resamp_24_to_44(torch.from_numpy(st24).to(self.device)).float()
+                if st44_t.shape[-1] > n44:
+                    st44_t = st44_t[..., :n44]
+                elif st44_t.shape[-1] < n44:
+                    st44_t = F.pad(st44_t, (0, n44 - st44_t.shape[-1]))
+                sep = apply_model(
+                    self._demucs,
+                    st44_t,
+                    shifts=0,
+                    split=True,
+                    overlap=0.25,
+                    progress=False,
+                    device=self.device,
+                )
+                stems_mono44_t = sep.mean(dim=2).float()
+                stems_24_t = self._resamp_44_to_24(stems_mono44_t).float()
+                if stems_24_t.shape[-1] > n24:
+                    stems_24_t = stems_24_t[..., :n24]
+                elif stems_24_t.shape[-1] < n24:
+                    stems_24_t = F.pad(stems_24_t, (0, n24 - stems_24_t.shape[-1]))
+                stems_24 = stems_24_t.cpu().numpy().astype(np.float32)
+        else:
+            st44 = np.zeros((N, 2, n44), dtype=np.float32)
+            for i in range(N):
+                for ch in range(2):
+                    r44 = resample_poly(st24[i, ch], 147, 80).astype(np.float32)
+                    st44[i, ch, : min(n44, len(r44))] = r44[:n44]
+            with torch.no_grad():
+                sep = apply_model(
+                    self._demucs,
+                    torch.from_numpy(st44).to(self.device),
+                    shifts=0,
+                    split=True,
+                    overlap=0.25,
+                    progress=False,
+                    device=self.device,
+                )
+            stems_mono44 = sep.mean(dim=2).float().cpu().numpy()
+            stems_24 = np.zeros((N, 4, n24), dtype=np.float32)
+            for i in range(N):
+                for s in range(4):
+                    r24 = resample_poly(stems_mono44[i, s], 80, 147).astype(np.float32)
+                    stems_24[i, s, : min(n24, len(r24))] = r24[:n24]
 
         dyn_16, stem_active_chunk, stem_active_k = extract_dynamics_and_gates(mono24_raw, stems_24)
 
@@ -1291,22 +1341,46 @@ def _decode_chunk_rows_streaming(
         for ri in row_indices:
             wanted[str(chunk_rows[ri]["arcname"])].append(ri)
 
+        raw_items: list[tuple[list[int], bytes]] = []
         with tarfile.open(local_tar, "r") as tf:
             for member in tf:
                 if member.name not in wanted:
                     continue
                 fobj = tf.extractfile(member)
                 raw_bytes = fobj.read() if fobj is not None else b""
-                for ri in wanted[member.name]:
-                    try:
-                        pcm, sr = _decode_opus_bytes(raw_bytes, target_sr=24_000, max_seconds=30.0)
-                        dsp_res = analyze_pcm_dsp(pcm, sr)
-                        dsp_ok[ri] = bool(dsp_res["ok"])
+                raw_items.append((wanted[member.name], raw_bytes))
+
+        n24_clip = int(round(clip_seconds * 24_000))
+
+        def _decode_one(item: tuple[list[int], bytes]) -> tuple[list[int], np.ndarray, bool]:
+            ris, raw_b = item
+            try:
+                pcm, sr = _decode_opus_bytes(raw_b, target_sr=24_000, max_seconds=30.0)
+                dsp_res = analyze_pcm_dsp(pcm, sr)
+                ok = bool(dsp_res["ok"])
+                # Trim to middle clip_seconds AFTER full-clip DSP check (bit-identical to extract_batch slice, 2x less RAM)
+                t = pcm.shape[0]
+                if t > n24_clip:
+                    s0 = (t - n24_clip) // 2
+                    pcm = np.ascontiguousarray(pcm[s0 : s0 + n24_clip])
+                return ris, pcm, ok
+            except Exception as exc:
+                log.warning("Decode error on %s in %s: %s", chunk_rows[ris[0]].get("stem"), hf_tar_path, exc)
+                return ris, fallback_zeros, False
+
+        n_dec_workers = min(8, max(1, os.cpu_count() or 4))
+        if n_dec_workers > 1 and len(raw_items) > 1:
+            with ThreadPoolExecutor(max_workers=n_dec_workers) as pool:
+                for ris, pcm, ok in pool.map(_decode_one, raw_items):
+                    for ri in ris:
+                        dsp_ok[ri] = ok
                         pcms[ri] = pcm
-                    except Exception as exc:
-                        log.warning("Decode error on %s in %s: %s", chunk_rows[ri].get("stem"), hf_tar_path, exc)
-                        dsp_ok[ri] = False
-                        pcms[ri] = fallback_zeros
+        else:
+            for item in raw_items:
+                ris, pcm, ok = _decode_one(item)
+                for ri in ris:
+                    dsp_ok[ri] = ok
+                    pcms[ri] = pcm
 
         # Fill any missing arcnames cleanly
         for ri in row_indices:
@@ -1454,6 +1528,7 @@ def run_teacher_extraction(
         stems = [str(r["stem"]) for r in chunk_rows]
         packs = [str(r["pack"]) for r in chunk_rows]
 
+        t_shard0 = time.monotonic()
         pcms, dsp_ok, evicted = _decode_chunk_rows_streaming(
             chunk_rows,
             hf_repo=cfg.hf_repo,
@@ -1465,18 +1540,41 @@ def run_teacher_extraction(
             audio_resolver=audio_resolver,
             tar_downloader=tar_downloader,
         )
+        t_dec = time.monotonic() - t_shard0
         total_evicted_tars += len(evicted)
+        log.info(
+            "Shard %04d decoded %d tracks in %.1fs (dsp_ok=%d/%d, evicted_tars=%d)",
+            s_idx,
+            M,
+            t_dec,
+            int(dsp_ok.sum()),
+            M,
+            len(evicted),
+        )
 
         bsz = max(1, int(cfg.batch_size))
         batch_outs: list[dict[str, np.ndarray]] = []
-        for b0 in range(0, M, bsz):
+        t_gpu0 = time.monotonic()
+        for b_idx, b0 in enumerate(range(0, M, bsz), start=1):
             batch_outs.append(ext.extract_batch(pcms[b0 : b0 + bsz]))
+            done_n = min(b0 + bsz, M)
+            if b_idx % 25 == 0 or done_n == M:
+                el = max(time.monotonic() - t_gpu0, 1e-6)
+                log.info(
+                    "Shard %04d GPU progress: %d/%d tracks (%.2f tracks/s)",
+                    s_idx,
+                    done_n,
+                    M,
+                    done_n / el,
+                )
+        t_gpu = time.monotonic() - t_gpu0
 
         merged: dict[str, np.ndarray] = {
             k: np.concatenate([bo[k] for bo in batch_outs], axis=0)
             for k in batch_outs[0]
         }
         masks = compute_teacher_quality_masks(merged, dsp_ok=dsp_ok)
+        t_up0 = time.monotonic()
         npz_p, meta_p = save_teacher_shard(
             out_d,
             s_idx,
@@ -1489,6 +1587,19 @@ def run_teacher_extraction(
         if cfg.upload_to_hf:
             _upload_file_to_hf(npz_p, cfg.hf_repo, f"{cfg.hf_out_prefix}/{npz_p.name}")
             _upload_file_to_hf(meta_p, cfg.hf_repo, f"{cfg.hf_out_prefix}/{meta_p.name}")
+        t_up = time.monotonic() - t_up0
+        t_tot = time.monotonic() - t_shard0
+        log.info(
+            "Shard %04d complete (tracks=%d, decode=%.1fs, gpu=%.1fs, save+upload=%.1fs, total=%.1fs, end2end=%.2f trk/s, gpu=%.2f trk/s)",
+            s_idx,
+            M,
+            t_dec,
+            t_gpu,
+            t_up,
+            t_tot,
+            M / max(t_tot, 1e-6),
+            M / max(t_gpu, 1e-6),
+        )
         processed_now += 1
         done_shards.add(s_idx)
 
