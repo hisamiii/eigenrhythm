@@ -436,11 +436,15 @@ class EmbeddingsV2TeacherDataset(Dataset):
         self.omar_stems = np.load(self.v2_dir / "omar_stems.npy", mmap_mode="r")        # (N, S, 4, G, 1024)
         self.stem_active = np.load(self.v2_dir / "stem_active.npy", mmap_mode="r")      # (N, S, 4)
         self.dynamics = np.load(self.v2_dir / "dynamics.npy", mmap_mode="r")            # (N, S, 16)
-        # Optional v1.1 verified teachers (CLAP2-L whitened & MERT-v1-330M layer groups)
+        # Optional v1.2 verified teachers (require pre-whitened 512-d CLAP2-L, never raw 960-d!)
         clap2_p = self.v2_dir / "clap2_l_whitened.npy"
-        if not clap2_p.exists():
-            clap2_p = self.v2_dir / "clap2_l.npy"
-        self.clap2 = np.load(clap2_p, mmap_mode="r") if clap2_p.exists() else None
+        if clap2_p.exists():
+            c2_arr = np.load(clap2_p, mmap_mode="r")
+            if c2_arr.shape[-1] != 512:
+                raise ValueError(f"Expected 512-d whitened CLAP2-L targets in {clap2_p}, got shape {c2_arr.shape}")
+            self.clap2 = c2_arr
+        else:
+            self.clap2 = None
         mert_p = self.v2_dir / "mert_330m.npy"
         self.mert = np.load(mert_p, mmap_mode="r") if mert_p.exists() else None
 
@@ -503,9 +507,11 @@ class EmbeddingsV2TeacherDataset(Dataset):
 
 
 class ShardedTarDistillDataset(IterableDataset):
-    """Sequential `.tar` shard streamer for high-throughput Colab A100/H100 training.
+    """Sequential `.tar` shard streamer for high-throughput Colab GPU/TPU training.
 
     Each tar shard contains paired `<stem>.<audio_ext>` and optional `<stem>.npz` teacher files.
+    Supports multi-worker sharding (`get_worker_info()`), per-epoch shard shuffling, and a local
+    shuffle buffer so workers never duplicate samples across batches.
     """
 
     def __init__(
@@ -515,7 +521,10 @@ class ShardedTarDistillDataset(IterableDataset):
         sample_rate: int = SAMPLE_RATE,
         chunk_samples: int = CHUNK_SAMPLES,
         augmentor: DomainInvarianceAugmentor | None = None,
-        random_crop: bool = True,
+        random_crop: bool = False,
+        shuffle_shards: bool = True,
+        shuffle_buffer: int = 256,
+        seed: int = 7,
     ):
         super().__init__()
         self.shard_paths = [Path(p) for p in shard_paths]
@@ -523,9 +532,16 @@ class ShardedTarDistillDataset(IterableDataset):
         self.chunk_samples = int(chunk_samples)
         self.augmentor = augmentor
         self.random_crop = bool(random_crop)
+        self.shuffle_shards = bool(shuffle_shards)
+        self.shuffle_buffer = max(0, int(shuffle_buffer))
+        self.seed = int(seed)
+        self._epoch = 0
 
-    def __iter__(self) -> Iterator[dict]:
-        for sp in self.shard_paths:
+    def set_epoch(self, epoch: int) -> None:
+        self._epoch = int(epoch)
+
+    def _raw_iter(self, shards: list[Path], rng: np.random.Generator) -> Iterator[dict]:
+        for sp in shards:
             if not sp.exists():
                 continue
             pending_audio: dict[str, bytes] = {}
@@ -546,7 +562,11 @@ class ShardedTarDistillDataset(IterableDataset):
                     elif ext == ".npz":
                         pending_teacher[stem] = data
 
-            for stem, aud_bytes in pending_audio.items():
+            stems = list(pending_audio.keys())
+            if self.shuffle_shards and len(stems) > 1:
+                rng.shuffle(stems)
+            for stem in stems:
+                aud_bytes = pending_audio[stem]
                 wav = load_stereo_audio(
                     io.BytesIO(aud_bytes),
                     target_sr=self.sample_rate,
@@ -559,6 +579,34 @@ class ShardedTarDistillDataset(IterableDataset):
                 if stem in pending_teacher:
                     item["teachers"] = _load_teacher_npz(io.BytesIO(pending_teacher[stem]))
                 yield item
+
+    def __iter__(self) -> Iterator[dict]:
+        wi = torch.utils.data.get_worker_info()
+        shards = list(self.shard_paths)
+        epoch = self._epoch
+        self._epoch += 1
+        rng = np.random.default_rng(self.seed + epoch * 1009 + (wi.id if wi is not None else 0))
+        if self.shuffle_shards and len(shards) > 1:
+            order = rng.permutation(len(shards))
+            shards = [shards[int(i)] for i in order]
+        if wi is not None and wi.num_workers > 1:
+            shards = shards[wi.id :: wi.num_workers]
+
+        if self.shuffle_buffer <= 1:
+            yield from self._raw_iter(shards, rng)
+            return
+
+        buf: list[dict] = []
+        for item in self._raw_iter(shards, rng):
+            buf.append(item)
+            if len(buf) >= self.shuffle_buffer:
+                pick = int(rng.integers(0, len(buf)))
+                buf[pick], buf[-1] = buf[-1], buf[pick]
+                yield buf.pop()
+        while buf:
+            pick = int(rng.integers(0, len(buf)))
+            buf[pick], buf[-1] = buf[-1], buf[pick]
+            yield buf.pop()
 
 
 @dataclass
@@ -587,7 +635,12 @@ class Stage2CFPairAudioDataset(Dataset):
             p for p in pairs if p.key_a in audio_path_by_key and p.key_b in audio_path_by_key
         ]
         self.audio_path_by_key = {k: str(v) for k, v in audio_path_by_key.items()}
+        self.key_to_idx = {k: i for i, k in enumerate(sorted(self.audio_path_by_key.keys()))}
         self.svd_by_key = svd_by_key or {}
+        self.svd_dim = 0
+        if self.svd_by_key:
+            first_v = next(iter(self.svd_by_key.values()))
+            self.svd_dim = int(np.asarray(first_v).shape[-1])
         self.sample_rate = int(sample_rate)
         self.chunk_samples = int(chunk_samples)
         self.augmentor = augmentor
@@ -618,10 +671,26 @@ class Stage2CFPairAudioDataset(Dataset):
             "weight": torch.tensor(float(pr.weight), dtype=torch.float32),
             "artist_a": torch.tensor(int(pr.artist_a), dtype=torch.long),
             "artist_b": torch.tensor(int(pr.artist_b), dtype=torch.long),
+            "idx_a": torch.tensor(int(self.key_to_idx[pr.key_a]), dtype=torch.long),
+            "idx_b": torch.tensor(int(self.key_to_idx[pr.key_b]), dtype=torch.long),
         }
-        if pr.key_a in self.svd_by_key and pr.key_b in self.svd_by_key:
-            out["svd_a"] = torch.from_numpy(np.asarray(self.svd_by_key[pr.key_a], dtype=np.float32))
-            out["svd_b"] = torch.from_numpy(np.asarray(self.svd_by_key[pr.key_b], dtype=np.float32))
+        # P7-16 fix: ALWAYS emit fixed-shape svd_a/svd_b + boolean masks when svd_by_key is provided
+        # so DataLoader default_collate never crashes with KeyError('svd_a') on partially covered batches!
+        if self.svd_dim > 0:
+            has_a = pr.key_a in self.svd_by_key
+            has_b = pr.key_b in self.svd_by_key
+            out["svd_a"] = (
+                torch.from_numpy(np.asarray(self.svd_by_key[pr.key_a], dtype=np.float32))
+                if has_a
+                else torch.zeros(self.svd_dim, dtype=torch.float32)
+            )
+            out["svd_b"] = (
+                torch.from_numpy(np.asarray(self.svd_by_key[pr.key_b], dtype=np.float32))
+                if has_b
+                else torch.zeros(self.svd_dim, dtype=torch.float32)
+            )
+            out["has_svd_a"] = torch.tensor(has_a, dtype=torch.bool)
+            out["has_svd_b"] = torch.tensor(has_b, dtype=torch.bool)
         return out
 
 
@@ -751,7 +820,7 @@ def fit_emeans_clusters(
         idx.add(centroids)
         _, assign = idx.search(X, 1)
         return assign[:, 0].astype(np.int64), centroids.astype(np.float32)
-    except Exception:  # noqa: BLE001
+    except Exception:  # noqa: BLE001, S110
         pass
 
     # Pure NumPy/PyTorch mini-batch spherical k-means fallback (k-means++ seeding + empty re-seed)
@@ -905,7 +974,7 @@ class ClusterBalancedCuratedSampler(Sampler[int]):
             self.cluster_ids, beta=self.beta, keep_mask=keep_mask
         )
         self.valid_indices = np.where(self.weights > 0.0)[0]
-        self.num_samples = int(num_samples) if num_samples is not None else int(len(self.valid_indices))
+        self.num_samples = int(num_samples) if num_samples is not None else len(self.valid_indices)
         self._by_cluster: dict[int, np.ndarray] = {}
         for c in np.unique(self.cluster_ids[self.valid_indices]):
             self._by_cluster[int(c)] = self.valid_indices[self.cluster_ids[self.valid_indices] == c]

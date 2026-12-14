@@ -30,27 +30,45 @@ from eigenrhythm.encoder_v1.distill import (
     stage1_train_step,
     stage2_train_step,
 )
-from eigenrhythm.encoder_v1.frontend import CHUNK_SAMPLES, FUSED_N_FFT, SAMPLE_RATE, StereoMultiResFrontend
+from eigenrhythm.encoder_v1.frontend import (
+    CHUNK_SAMPLES,
+    FUSED_N_FFT,
+    SAMPLE_RATE,
+    StereoMultiResFrontend,
+    extract_stft_features_numpy,
+)
 from eigenrhythm.encoder_v1.model import (
     MRL_CF_DIMS,
     VERIFIED_STAGE1_TEACHER_NAMES,
     EigenRhythmEncoderV1,
     EncoderV1Config,
+    FreqTimeConv2dStem,
     PerHeadLayerWeighting,
     RMSNorm,
+    RoPEGQAAttention,
+    SwiGLUConformerFFN,
+    build_encoder_v1,
     extract_mrl_prefixes,
 )
-from eigenrhythm.encoder_v1.train_colab import ALLOWED_GPUS, FORBIDDEN_GPUS, ColabTrainConfig, generate_remote_train_script
+from eigenrhythm.encoder_v1.train_colab import (
+    ALLOWED_GPUS,
+    FORBIDDEN_GPUS,
+    ColabTrainConfig,
+    generate_remote_train_script,
+)
 
 
 def _tiny_v11_cfg(*, with_teacher_heads: bool = True) -> EncoderV1Config:
     return EncoderV1Config(
-        tier="tiny_v11",
+        tier="tiny_v12",
         d_model=64,
         n_layers=3,
         n_heads=4,
-        ffn_dim=128,
+        n_kv_heads=2,
+        ffn_dim=96,
         conv_kernel=7,
+        stem_c2d=8,
+        stem_c_aux=16,
         subsampling_mid=48,
         dropout=0.0,
         use_qk_norm=True,
@@ -63,16 +81,33 @@ def test_v1_1_qk_norm_and_per_head_layer_weighting():
     torch.manual_seed(0)
     model = EigenRhythmEncoderV1(_tiny_v11_cfg(with_teacher_heads=False)).eval()
 
-    # Every Conformer attention block must have RMSNorm QK-Norm
+    # v1.2 checks: 2D Freq-Time Conv stem, GQA, SwiGLU, RMSNorm everywhere (zero LayerNorm!)
+    assert isinstance(model.stem, FreqTimeConv2dStem)
+    for m in model.modules():
+        assert not isinstance(m, torch.nn.LayerNorm), f"v1.2 must use RMSNorm everywhere, found {m}"
+
+    # Every Conformer attention block must have RMSNorm QK-Norm, GQA, and SwiGLU FFN
     for blk in model.layers:
+        assert isinstance(blk.attn, RoPEGQAAttention)
+        assert blk.attn.n_heads == 4 and blk.attn.n_kv_heads == 2
         assert isinstance(blk.attn.q_norm, RMSNorm)
         assert isinstance(blk.attn.k_norm, RMSNorm)
+        assert isinstance(blk.ff1, SwiGLUConformerFFN)
+        assert isinstance(blk.ff2, SwiGLUConformerFFN)
 
-    # Every serving head family has its own PerHeadLayerWeighting(L)
+    # Verify base & nano clean GQA geometry (12Q/4KV on base, 6Q/2KV on nano, head_dim=64)
+    base_cfg = EncoderV1Config.base()
+    nano_cfg = EncoderV1Config.nano()
+    assert (base_cfg.n_heads, base_cfg.n_kv_heads, base_cfg.d_model // base_cfg.n_heads) == (12, 4, 64)
+    assert (nano_cfg.n_heads, nano_cfg.n_kv_heads, nano_cfg.d_model // nano_cfg.n_heads) == (6, 2, 64)
+    assert build_encoder_v1("nano", with_teacher_heads=False).layers[0].attn.n_kv_heads == 2
+
+    # Every serving head family has its own PerHeadLayerWeighting(L) (including promoted clap2_emb!)
     for mod in (
         model.layer_w_stream,
         model.layer_w_gate,
         model.layer_w_mulan,
+        model.layer_w_clap2,
         model.layer_w_cf,
         model.layer_w_dynamics,
     ):
@@ -80,17 +115,68 @@ def test_v1_1_qk_norm_and_per_head_layer_weighting():
         assert mod.logits.shape == (3,)
 
     lw0 = model.get_layer_weights()
-    assert set(lw0.keys()) == {"stream", "gate", "mulan", "cf", "dynamics"}
+    assert set(lw0.keys()) == {"stream", "gate", "mulan", "clap2", "cf", "dynamics"}
     assert all(abs(sum(v) - 1.0) < 1e-3 for v in lw0.values())
 
-    # Shifting layer_w_mulan must change mulan_emb while leaving stream_compact strictly unchanged
+    # Shifting layer_w_mulan must change mulan_emb while leaving stream_compact & clap2_emb strictly unchanged
     x = torch.randn(1, 2, SAMPLE_RATE)
     with torch.no_grad():
         out_a = model(x)
+        assert "clap2_emb" in out_a and out_a["clap2_emb"].shape == (1, 512)
         model.layer_w_mulan.logits.copy_(torch.tensor([-5.0, 0.0, 5.0]))
         out_b = model(x)
     assert torch.allclose(out_a["stream_compact"], out_b["stream_compact"], atol=1e-6)
+    assert torch.allclose(out_a["clap2_emb"], out_b["clap2_emb"], atol=1e-6)
     assert not torch.allclose(out_a["mulan_emb"], out_b["mulan_emb"], atol=1e-3)
+
+
+def test_v1_2_numpy_pocketfft_frontend_parity_and_forward_features():
+    fe = StereoMultiResFrontend().eval()
+    model = EigenRhythmEncoderV1(_tiny_v11_cfg(with_teacher_heads=False)).eval()
+    gen = torch.Generator().manual_seed(77)
+    x = torch.randn(2, 2, SAMPLE_RATE * 2, generator=gen, dtype=torch.float32)
+
+    with torch.no_grad():
+        pt_feats, pt_aux = fe(x)
+        np_feats, np_aux = extract_stft_features_numpy(x.numpy())
+        out_audio = model(x)
+        out_feats = model.forward_features(torch.from_numpy(np_feats), torch.from_numpy(np_aux))
+
+    def _cos(a: np.ndarray, b: np.ndarray) -> float:
+        af = a.reshape(-1).astype(np.float64)
+        bf = b.reshape(-1).astype(np.float64)
+        return float(np.dot(af, bf) / (np.linalg.norm(af) * np.linalg.norm(bf) + 1e-12))
+
+    assert _cos(pt_feats.numpy(), np_feats) > 0.99999
+    assert _cos(pt_aux.numpy(), np_aux) > 0.99999
+    for k in ("stream_compact", "stem_active", "mulan_emb", "clap2_emb", "cf_emb", "dynamics_16", "trajectory"):
+        assert _cos(out_audio[k].numpy(), out_feats[k].numpy()) > 0.99999
+
+
+def test_v1_2_has_stems_masking_for_cc_tracks():
+    torch.manual_seed(9)
+    model = EigenRhythmEncoderV1(_tiny_v11_cfg(with_teacher_heads=True))
+    crit = AMRadioMultiTeacherLoss(use_uncertainty_weighting=False)
+    audio = torch.randn(2, 2, SAMPLE_RATE)
+    targets = {
+        "omar_mix": torch.randn(2, 6, 3, 1024),
+        "omar_stems": torch.randn(2, 4, 3, 1024),
+        "stem_active": torch.ones(2, 4),
+        "has_stems": torch.tensor([True, False]),
+        "mulan": torch.randn(2, 512),
+        "clap2": torch.randn(2, 512),
+        "mert": torch.randn(2, 3, 1024),
+        "dynamics": torch.randn(2, 16),
+    }
+    model.eval()
+    with torch.no_grad():
+        out = model(audio, return_teacher=True)
+        l1, _ = crit(out, targets)
+        t2 = {k: v.clone() for k, v in targets.items()}
+        t2["omar_stems"][1] = 1234.0
+        t2["stem_active"][1] = 0.0
+        l2, _ = crit(out, t2)
+    assert torch.allclose(l1, l2, atol=1e-5), "item with has_stems=False must be strictly masked"
 
 
 def test_v1_1_fused_single_stft_frontend_shape_and_mono_invariance():

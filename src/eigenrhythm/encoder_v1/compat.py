@@ -178,8 +178,7 @@ def to_signed_maxsim_inputs(
     stem_act_chunk = stem_active.mean(dim=2) >= active_threshold  # (B, S, 4) bool
     stems_pooled = torch.nn.functional.normalize(stems_pooled, dim=-1) * stem_act_chunk.unsqueeze(-1).float()
     omar_stems = stems_pooled.unsqueeze(3)             # (B, S, 4, G=1, D)
-    # SERV-02: preserve predicted dynamics_16[..., 4:8] (stem_energy_ratio summing to ~1.0);
-    # never overwrite with independent [0, 1] stem_active probabilities!
+    # SERV-02 fix: preserve dynamics_16[..., 4:8] (stem_energy_ratio) intact; NEVER overwrite with stem_active prob!
     raw_dyn = dynamics_16.clone()
 
     return {
@@ -244,8 +243,8 @@ class EncoderV1Store:
     cf_scale: np.ndarray          # (N,) fp16
     dynamics: np.ndarray          # (N, S, 16) fp16
     trajectory: np.ndarray        # (N, S, 6) fp16
-    clap2_q: np.ndarray | None = None      # optional (N, S, 512) int8 (SERV-02)
-    clap2_scale: np.ndarray | None = None  # optional (N, S) fp16
+    clap2_q: np.ndarray | None = None      # (N, S, 512) int8 (v1.2 serving head, SERV-02)
+    clap2_scale: np.ndarray | None = None  # (N, S) fp16
     active_threshold: float = 0.35
     meta: dict = field(default_factory=dict)
     index: dict[str, int] = field(default_factory=dict)
@@ -285,7 +284,7 @@ class EncoderV1Store:
 
     @property
     def clap2_emb(self) -> np.ndarray | None:
-        """Optional dequantized `(N, S, 512)` float32 CLAP2-L embeddings (SERV-02)."""
+        """Dequantized `(N, S, 512)` float32 whitened CLAP2-L embeddings (v1.2 serving head)."""
         if self.clap2_q is None or self.clap2_scale is None:
             return None
         return dequantize_int8_symmetric(self.clap2_q, self.clap2_scale)
@@ -322,8 +321,10 @@ class EncoderV1Store:
         if "stem_active" in want and act_prob is not None:
             out["stem_active"] = act_prob.mean(axis=2) >= self.active_threshold  # (B, S, 4) bool
         if "dynamics" in want:
-            # SERV-02: preserve dynamics_16[..., 4:8] (stem_energy_ratio); do NOT overwrite with stem_active!
+            # SERV-02 fix: preserve dynamics_16[..., 4:8] (`stem_energy_ratio`) intact for --no-vocals & SignedMaxSim!
             out["dynamics"] = self.dynamics[idx].astype(np.float32).copy()
+        if "clap2_l" in want and self.clap2_q is not None and self.clap2_scale is not None:
+            out["clap2_l"] = dequantize_int8_symmetric(self.clap2_q[idx], self.clap2_scale[idx])
         return out
 
     def get_signed_maxsim_batch(self, keys: list[str], device: str = "cpu") -> dict[str, torch.Tensor]:

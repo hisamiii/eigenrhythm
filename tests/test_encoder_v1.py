@@ -87,14 +87,17 @@ from eigenrhythm.find import find_tracks
 
 
 def _tiny_cfg(*, with_teacher_heads: bool = True) -> EncoderV1Config:
-    """Fast tiny config with identical interfaces for rapid CPU gradient/ONNX unit tests."""
+    """Fast tiny config with identical v1.2 interfaces for rapid CPU gradient/ONNX unit tests."""
     return EncoderV1Config(
         tier="tiny_test",
         d_model=64,
         n_layers=2,
         n_heads=4,
-        ffn_dim=128,
+        n_kv_heads=2,
+        ffn_dim=96,
         conv_kernel=7,
+        stem_c2d=8,
+        stem_c_aux=16,
         subsampling_mid=48,
         dropout=0.0,
         with_teacher_heads=with_teacher_heads,
@@ -138,7 +141,7 @@ def test_base_and_nano_parameter_budgets_and_forward_shapes():
     assert out_n["stem_active"].shape == (1, 6, 4)
     assert out_n["stem_active_chunk"].shape == (1, 4)
     assert out_n["mulan_emb"].shape == (1, 512)
-    assert out_n["clap2_teacher"].shape == (1, 512)
+    assert out_n["clap2_emb"].shape == (1, 512)
     assert out_n["mert_teacher_groups"].shape == (1, 3, 1024)
     assert out_n["cf_emb"].shape == (1, 256)
     assert out_n["cf_svd"].shape == (1, 64)
@@ -165,7 +168,7 @@ def test_nano_and_tiny_backward_pass_gradients():
         + out["stream_teacher_groups"].pow(2).mean()
         + out["stem_active_logits"].pow(2).mean()
         + out["mulan_emb"].pow(2).mean()
-        + out["clap2_teacher"].pow(2).mean()
+        + out["clap2_emb"].pow(2).mean()
         + out["mert_teacher_groups"].pow(2).mean()
         + out["cf_emb"].pow(2).mean()
         + out["cf_svd"].pow(2).mean()
@@ -634,6 +637,9 @@ def test_signed_maxsim_and_find_cli_compatibility(tmp_path):
     cf = np.zeros((3, 256), dtype=np.float32)
     cf[:, 0] = 1.0
     dyn = np.zeros((3, 1, 16), dtype=np.float32)
+    dyn[0, 0, 4:8] = [0.45, 0.30, 0.25, 0.0]   # ref: instrumental
+    dyn[1, 0, 4:8] = [0.45, 0.30, 0.25, 0.0]   # match: instrumental
+    dyn[2, 0, 4:8] = [0.25, 0.20, 0.20, 0.35]  # vocal track: 35% vocal energy share
     traj = np.zeros((3, 1, 6), dtype=np.float32)
 
     store = EncoderV1Store.from_float_arrays(
@@ -671,6 +677,13 @@ def test_onnx_export_fp32_fp16_int8_parity_and_dynamic_batch(tmp_path):
     assert fp32_p.exists() and fp16_p.exists() and int8_p.exists()
     assert fp16_p.stat().st_size < fp32_p.stat().st_size
     assert int8_p.stat().st_size < fp32_p.stat().st_size
+
+    # Verify v1.2 external-STFT graph contains ZERO STFT/DFT ops (Hexagon HTP static-shape native)
+    import onnx
+
+    proto = onnx.load(str(int8_p), load_external_data=False)
+    op_types = {n.op_type for n in proto.graph.node}
+    assert "STFT" not in op_types and "DFT" not in op_types
 
     gen = torch.Generator().manual_seed(123)
     x_b1 = torch.randn(1, 2, chunk_n, generator=gen)

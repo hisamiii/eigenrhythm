@@ -134,6 +134,38 @@ class PCAWhitener:
             return cls.from_dict({k: d[k] for k in d.files})
 
 
+def zca_whiten_drop_pc1(
+    X: np.ndarray,
+    *,
+    eps_ratio: float = 0.005,
+    power: float = 0.50,
+    drop_pc1: bool = True,
+    max_samples: int | None = 40_000,
+    seed: int = 7,
+) -> tuple[np.ndarray, dict[str, np.ndarray]]:
+    """Unsupervised L2-norm + ZCA whitening (`drop_pc1=True`, `power=0.50`) preserving original basis & dim `D`.
+
+    Maps anisotropic / loudness-dominated raw teacher arrays (`rand_cos` up to `0.997`) to isotropic
+    unit-norm targets (`|rand_cos| < 0.05`, `pc1_var_ratio < 0.05`) in the original `D`-dim space.
+    """
+    arr = np.asarray(X, dtype=np.float64)
+    orig_shape = arr.shape[:-1]
+    D = int(arr.shape[-1])
+    flat = arr.reshape(-1, D)
+    flat_n = _l2_normalize(flat, axis=1)
+    xc = flat_n - flat_n.mean(axis=0, keepdims=True)
+    mean_eig = float(np.sum(xc * xc) / max((flat_n.shape[0] - 1) * D, 1))
+    lam = max(float(eps_ratio) * mean_eig, 1e-6)
+    k_eff = min(D - (1 if drop_pc1 else 0), flat_n.shape[0] - 2)
+    wh = PCAWhitener.fit(
+        flat_n, k=k_eff, lam=lam, power=power, drop_pc1=drop_pc1, max_samples=max_samples, seed=seed
+    )
+    zca_mat = (wh.components * wh.inv_scale) @ wh.components.T  # (D, D)
+    proj = (flat_n - wh.mean) @ zca_mat
+    proj = _l2_normalize(proj, axis=1).reshape(*orig_shape, D).astype(np.float32)
+    return proj, {"mean": wh.mean.astype(np.float32), "zca_mat": zca_mat.astype(np.float32)}
+
+
 def fit_whiten_matrix(
     X: np.ndarray,
     *,

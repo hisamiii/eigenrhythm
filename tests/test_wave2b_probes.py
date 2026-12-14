@@ -678,7 +678,7 @@ def test_a47_5x12s_aggnet_unit_norm_renorm_and_coverage_gate() -> None:
         assert float(out_full["alpha_cov"].mean().item()) > 0.75
         assert float(out_prev["alpha_cov"].mean().item()) < 0.25
         # Verify L2 re-normalization after multi-crop averaging
-        for k in ("mulan_emb", "cf_emb", "stream_compact", "clap2_teacher", "mert_teacher_groups", "cf_svd"):
+        for k in ("mulan_emb", "clap2_emb", "cf_emb", "stream_compact", "mert_teacher_groups", "cf_svd"):
             norms = out_full[k].norm(dim=-1)
             assert torch.allclose(norms, torch.ones_like(norms), atol=1e-4), f"{k} norm drifted from 1.0"
 

@@ -1,4 +1,4 @@
-"""Phase 7 Standalone Foundation Audio Encoder (`eigenrhythm-encoder-v1` v1.1)."""
+"""Phase 7 Standalone Foundation Audio Encoder (`eigenrhythm-encoder-v1` v1.2)."""
 
 from eigenrhythm.encoder_v1.augs import (
     CODEC_PROFILES,
@@ -9,15 +9,6 @@ from eigenrhythm.encoder_v1.augs import (
     apply_stereo_width_jitter,
     random_crop_or_shift,
     simulate_lossy_codec,
-)
-from eigenrhythm.encoder_v1.compat import (
-    EncoderV1Store,
-    compute_storage_footprint,
-    dequantize_int8_symmetric,
-    make_signed_maxsim_for_encoder_v1,
-    pool_sections_to_track_compact,
-    quantize_int8_symmetric,
-    to_signed_maxsim_inputs,
 )
 from eigenrhythm.encoder_v1.datasets import (
     AudioTrackRecord,
@@ -61,6 +52,7 @@ from eigenrhythm.encoder_v1.frontend import (
     build_cqt_logfreq_filterbank,
     build_mel_filterbank,
     ensure_stereo,
+    extract_stft_features_numpy,
 )
 from eigenrhythm.encoder_v1.model import (
     MRL_CF_DIMS,
@@ -71,22 +63,47 @@ from eigenrhythm.encoder_v1.model import (
     EigenRhythmEncoderV1,
     EncoderV1Config,
     EncoderV1ServingWrapper,
+    FreqTimeConv2dStem,
     MERTTeacherProjector,
     PerHeadLayerWeighting,
     RMSNorm,
+    RoPEGQAAttention,
+    SwiGLUConformerFFN,
     TeacherDistillProjector,
     build_encoder_v1,
     extract_mrl_prefixes,
 )
-from eigenrhythm.encoder_v1.train_colab import (
-    ALLOWED_GPUS,
-    FORBIDDEN_GPUS,
-    ColabTrainConfig,
-    build_colab_train_plan,
-    generate_remote_train_script,
-    run_colab_encoder_train,
-    verify_checkpoint_finite,
-)
+
+# P7-16 fix: Lazy-import compat & train_colab so standalone Colab uploads containing only
+# `encoder_v1/*.py` never fail on external `eigenrhythm.model` / `eigenrhythm.audio` imports!
+_LAZY_SUBMODULE_EXPORTS: dict[str, tuple[str, str]] = {
+    "EncoderV1Store": ("compat", "EncoderV1Store"),
+    "compute_storage_footprint": ("compat", "compute_storage_footprint"),
+    "dequantize_int8_symmetric": ("compat", "dequantize_int8_symmetric"),
+    "make_signed_maxsim_for_encoder_v1": ("compat", "make_signed_maxsim_for_encoder_v1"),
+    "pool_sections_to_track_compact": ("compat", "pool_sections_to_track_compact"),
+    "quantize_int8_symmetric": ("compat", "quantize_int8_symmetric"),
+    "to_signed_maxsim_inputs": ("compat", "to_signed_maxsim_inputs"),
+    "ALLOWED_GPUS": ("train_colab", "ALLOWED_GPUS"),
+    "FORBIDDEN_GPUS": ("train_colab", "FORBIDDEN_GPUS"),
+    "ColabTrainConfig": ("train_colab", "ColabTrainConfig"),
+    "build_colab_train_plan": ("train_colab", "build_colab_train_plan"),
+    "generate_remote_train_script": ("train_colab", "generate_remote_train_script"),
+    "run_colab_encoder_train": ("train_colab", "run_colab_encoder_train"),
+    "verify_checkpoint_finite": ("train_colab", "verify_checkpoint_finite"),
+}
+
+
+def __getattr__(name: str):
+    if name in _LAZY_SUBMODULE_EXPORTS:
+        import importlib
+
+        submod_name, attr_name = _LAZY_SUBMODULE_EXPORTS[name]
+        mod = importlib.import_module(f"eigenrhythm.encoder_v1.{submod_name}")
+        val = getattr(mod, attr_name)
+        globals()[name] = val
+        return val
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 __all__ = [
     "ALLOWED_GPUS",
@@ -115,16 +132,19 @@ __all__ = [
     "EncoderV1ServingWrapper",
     "EncoderV1Store",
     "FMALargeDataset",
+    "FreqTimeConv2dStem",
     "MERTTeacherProjector",
     "MTGJamendoDataset",
     "ModelEMA",
     "OpenCCAudioDataset",
     "PerHeadLayerWeighting",
     "RMSNorm",
+    "RoPEGQAAttention",
     "ShardedTarDistillDataset",
     "Stage2CFPairAudioDataset",
     "Stage2SigLIPTasteLoss",
     "StereoMultiResFrontend",
+    "SwiGLUConformerFFN",
     "TeacherDistillProjector",
     "apply_eq_tilt",
     "apply_loudness_jitter",
@@ -145,6 +165,7 @@ __all__ = [
     "dequantize_int8_symmetric",
     "ensure_stereo",
     "extract_mrl_prefixes",
+    "extract_stft_features_numpy",
     "fit_emeans_clusters",
     "generate_remote_train_script",
     "load_manifest_jsonl",

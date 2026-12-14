@@ -915,15 +915,38 @@ def _load_frontend_for_onnx(
         pair = _extract_feat_norm_from_file(cand)
         if pair is not None:
             w, b = pair
-            if w.shape != tuple(frontend.feat_norm.weight.shape) or b.shape != tuple(frontend.feat_norm.bias.shape):
-                raise ValueError(
-                    f"Frontend feat_norm shape mismatch in {cand}: got {w.shape}/{b.shape}, "
-                    f"expected {tuple(frontend.feat_norm.weight.shape)}"
-                )
-            with torch.no_grad():
-                frontend.feat_norm.weight.copy_(torch.from_numpy(w))
-                frontend.feat_norm.bias.copy_(torch.from_numpy(b))
-            return frontend, {
+            exp_dim = int(getattr(frontend, "out_channels", 240))
+            if hasattr(frontend, "feat_norm"):
+                if w.shape != tuple(frontend.feat_norm.weight.shape) or b.shape != tuple(frontend.feat_norm.bias.shape):
+                    raise ValueError(
+                        f"Frontend feat_norm shape mismatch in {cand}: got {w.shape}/{b.shape}, "
+                        f"expected {tuple(frontend.feat_norm.weight.shape)}"
+                    )
+                with torch.no_grad():
+                    frontend.feat_norm.weight.copy_(torch.from_numpy(w))
+                    frontend.feat_norm.bias.copy_(torch.from_numpy(b))
+                fe_out: Any = frontend
+            else:
+                if w.shape != (exp_dim,) or b.shape != (exp_dim,):
+                    raise ValueError(
+                        f"Frontend feat_norm shape mismatch in {cand}: got {w.shape}/{b.shape}, expected ({exp_dim},)"
+                    )
+                w_t = torch.from_numpy(w).view(1, exp_dim, 1)
+                b_t = torch.from_numpy(b).view(1, exp_dim, 1)
+
+                class _AffineFrontend(nn.Module):
+                    def __init__(self, inner: nn.Module, wt: torch.Tensor, bt: torch.Tensor) -> None:
+                        super().__init__()
+                        self.inner = inner
+                        self.register_buffer("w_t", wt)
+                        self.register_buffer("b_t", bt)
+
+                    def forward(self, audio: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+                        feats, aux = self.inner(audio)
+                        return feats * self.w_t.to(feats.device, feats.dtype) + self.b_t.to(feats.device, feats.dtype), aux
+
+                fe_out = _AffineFrontend(frontend, w_t, b_t).eval()
+            return fe_out, {
                 "frontend_weights_loaded": True,
                 "frontend_source": str(cand),
                 "allow_untrained_frontend": False,
