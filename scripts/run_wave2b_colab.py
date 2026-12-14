@@ -125,6 +125,7 @@ class Wave2BDriverConfig:
     max_hours: float = 6.0
     probes: tuple[str, ...] = PROBE_ORDER
     steps: int = 2000
+    batch_size: int = 24
     seed: int = 7
     run_id: str = "wave2b_run"
     out_dir: Path = Path("data/wave2b_probes")
@@ -303,6 +304,8 @@ def build_remote_launcher_script(dcfg: Wave2BDriverConfig) -> str:
         ",".join(dcfg.probes),
         "--steps",
         str(int(dcfg.steps)),
+        "--batch-size",
+        str(int(dcfg.batch_size)),
         "--seed",
         str(int(dcfg.seed)),
         "--run-id",
@@ -786,6 +789,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--max-hours", type=float, default=6.0)
     ap.add_argument("--probes", default=",".join(PROBE_ORDER), help="Comma-separated Wave 2B probe IDs")
     ap.add_argument("--steps", type=int, default=2000, help="Steps per nano micro-ablation (2 in --dry-run)")
+    ap.add_argument("--batch-size", type=int, default=24, help="Live CUDA batch size for nano ablations (2 in --dry-run)")
     ap.add_argument("--seed", type=int, default=7)
     ap.add_argument("--run-id", default="wave2b_run")
     ap.add_argument("--out-dir", type=Path, default=Path("data/wave2b_probes"))
@@ -813,6 +817,7 @@ def main(argv: list[str] | None = None) -> int:
         max_hours=args.max_hours,
         probes=probes,
         steps=args.steps,
+        batch_size=args.batch_size,
         seed=args.seed,
         run_id=args.run_id,
         out_dir=args.out_dir,

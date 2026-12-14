@@ -68,6 +68,7 @@ from wave2b_remote_worker import (  # noqa: E402
     MiddleBlockLoopedNanoEncoder,
     Nano32kDualResEncoder,
     NanoMultiCropAggNet,
+    Phase7V12ArrayDataset,
     ProbeSkippedError,
     WorkerConfig,
     _extract_clean_multi_crops,
@@ -220,6 +221,7 @@ def test_remote_launcher_script_has_pid_trap_bootstrap_hf_auth_and_phase7_only()
     assert "trap write_fail_status EXIT" in sh
     assert "/content/status" in sh
     assert "--data-dir /content/data_cache" in sh
+    assert "--batch-size 24" in sh
     assert "phase7_v12" in sh
     assert "allow_patterns=[f\"{pref}/*\"]" in sh or "allow_patterns=[f'{pref}/*']" in sh
     assert ".hf_token" in sh and "chmod 600" in sh
@@ -254,6 +256,51 @@ def test_discover_real_distill_shards_rejects_audio_only_and_wave3_tars(tmp_path
     tr_s, va_s, _ = discover_real_distill_shards(tmp_path)
     assert [p.name for p in tr_s] == ["teacher_shard_000.tar"]
     assert [p.name for p in va_s] == ["teacher_shard_000.tar"]
+
+
+def test_phase7_array_dataset_exact_key_matching_and_clap2_960_to_512_projection(tmp_path: Path) -> None:
+    import soundfile as sf
+
+    pack_dir = tmp_path / "phase7_v12" / "local_pack"
+    audio_dir = pack_dir / "audio"
+    audio_dir.mkdir(parents=True)
+
+    # Create 6 real WAV files; 5 match keys (including via cc_manifest.json), 1 key has NO matching audio!
+    rng = np.random.default_rng(7)
+    keys = ["track:0", "track:1", "track:2", "chunk_alias_3", "track:4", "missing_track:99"]
+    for i, fname in enumerate(["track_0.wav", "track_1.wav", "track_2.wav", "file_three.wav", "track_4.wav"]):
+        wav = (rng.standard_normal((24_000, 2)) * 0.1).astype(np.float32)
+        sf.write(str(audio_dir / fname), wav, 24_000)
+
+    (pack_dir / "cc_manifest.json").write_text(
+        json.dumps([{"chunk_id": "chunk_alias_3", "filename": "file_three.wav"}]),
+        encoding="utf-8",
+    )
+    np.savez(
+        pack_dir / "bench_teachers_core.npz",
+        keys=np.array(keys),
+        mulan=rng.standard_normal((6, 512)).astype(np.float32),
+        clap2_l=rng.standard_normal((6, 960)).astype(np.float32),
+    )
+
+    # Must raise loudly when matched pairs < min_matched (default 64; never silent modulo pairing!)
+    with pytest.raises(RuntimeError, match="Refusing silent modulo fallback"):
+        Phase7V12ArrayDataset(pack_dir, audio_dir, np.arange(6), min_matched=64)
+
+    # Exact matching filters out `missing_track:99` (5 matched, 0 wrong pairings) and projects 960 -> 512!
+    ds = Phase7V12ArrayDataset(pack_dir, audio_dir, np.arange(6), chunk_samples=24_000, min_matched=5)
+    assert len(ds) == 5
+    assert [r for r, _, _ in ds.matched_pairs] == [0, 1, 2, 3, 4]
+    item = ds[3]
+    assert item["track_id"] == "chunk_alias_3"
+    assert item["teachers"]["clap2"].shape == (512,)
+    assert abs(float(item["teachers"]["clap2"].norm().item()) - 1.0) < 1e-4
+
+    # Also verify explicit `whiteners_v12.npz` 960 -> 512 projection path
+    W_fixed = rng.standard_normal((960, 512)).astype(np.float32)
+    np.savez(pack_dir / "whiteners_v12.npz", clap2_mean=np.zeros(960, dtype=np.float32), clap2_W=W_fixed)
+    ds_w = Phase7V12ArrayDataset(pack_dir, audio_dir, np.arange(6), chunk_samples=24_000, min_matched=5)
+    assert ds_w[0]["teachers"]["clap2"].shape == (512,)
 
 
 # ---------------------------------------------------------------------------

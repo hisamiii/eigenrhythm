@@ -1399,12 +1399,59 @@ def _tar_has_npz_teachers(tar_path: Path) -> bool:
     return False
 
 
+def _fit_train_only_dim_projector(
+    arr: np.ndarray,
+    train_indices: np.ndarray,
+    *,
+    target_dim: int = 512,
+    whiteners_path: Path | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Build a zero-leakage `(mean, proj_matrix)` mapping `in_dim -> target_dim` (e.g. CLAP2 960 -> 512).
+
+    Prefers pre-fitted `whiteners_v12.npz` when present; otherwise fits a strictly train-only
+    PCA/SVD projection on `arr[train_indices]` (with deterministic QR extension if `N_tr < target_dim`).
+    """
+    in_dim = int(arr.shape[-1])
+    if whiteners_path is not None and whiteners_path.is_file():
+        with np.load(whiteners_path, allow_pickle=False) as wd:
+            mu = None
+            for mk in ("clap2_mean", "clap2_l_mean", "clap2_mu"):
+                if mk in wd.files and wd[mk].shape[-1] == in_dim:
+                    mu = np.asarray(wd[mk], dtype=np.float32).reshape(1, in_dim)
+                    break
+            for wk in ("clap2_W", "clap2_proj", "clap2_pca", "clap2_l_W", "clap2_l_proj"):
+                if wk in wd.files:
+                    W = np.asarray(wd[wk], dtype=np.float32)
+                    if W.shape == (in_dim, target_dim):
+                        return (mu if mu is not None else np.zeros((1, in_dim), dtype=np.float32)), W
+                    if W.shape == (target_dim, in_dim):
+                        return (mu if mu is not None else np.zeros((1, in_dim), dtype=np.float32)), W.T
+
+    tr_slice = np.asarray(arr[train_indices], dtype=np.float64).reshape(-1, in_dim)
+    mu = tr_slice.mean(axis=0, keepdims=True)
+    xc = tr_slice - mu
+    _, _, vt = np.linalg.svd(xc, full_matrices=False)
+    basis = vt[: min(target_dim, vt.shape[0])].T  # (in_dim, r)
+    if basis.shape[1] < target_dim:
+        # Deterministic orthogonal completion when train subset has fewer rows than target_dim
+        rng = np.random.default_rng(1337)
+        extra = rng.standard_normal((in_dim, target_dim - basis.shape[1]))
+        q, _ = np.linalg.qr(np.concatenate([basis, extra], axis=1))
+        basis = q[:, :target_dim]
+    return mu.astype(np.float32), basis.astype(np.float32)
+
+
+def _normalize_audio_key(raw: str) -> str:
+    return str(raw).strip().replace("/", "_").replace(":", "_").lower()
+
+
 class Phase7V12ArrayDataset(torch.utils.data.Dataset):
     """Dataset reading `#530` `phase7_v12` paired audio + `.npy`/`.npz` teacher store.
 
-    Matches `phase7_v12/local_pack/` (`bench_teachers_core.npz`, `bench_omar_temporal.npy`,
-    `bench_omar_stems.npy`, `stage2_cf_targets.npz`) and optional `phase7_v12/fma_teachers/*.npy`
-    + `whiteners_v12.npz`.
+    Enforces exact `(audio_path, teacher_row)` key matching (handling `cc_manifest.json`
+    `chunk_id`/filename/stem; ZERO silent `row % len(...)` modulo mismatching!), and
+    projects raw `960-d` `clap2_l` into `target_clap2_dim` (`512-d`) using `whiteners_v12.npz`
+    or a strictly train-only PCA/SVD projection.
     """
 
     def __init__(
@@ -1417,14 +1464,18 @@ class Phase7V12ArrayDataset(torch.utils.data.Dataset):
         chunk_samples: int = 24_000 * 15,
         n_crops: int = 1,
         crop_samples: int | None = None,
+        target_clap2_dim: int = 512,
+        clap2_projector: tuple[np.ndarray, np.ndarray] | None = None,
+        train_indices_for_proj: np.ndarray | None = None,
+        min_matched: int = 64,
     ):
         self.pack_dir = Path(pack_dir)
         self.audio_dir = Path(audio_dir)
-        self.indices = np.asarray(indices, dtype=np.int64)
         self.sample_rate = int(sample_rate)
         self.chunk_samples = int(chunk_samples)
         self.n_crops = int(n_crops)
         self.crop_samples = int(crop_samples or chunk_samples)
+        self.target_clap2_dim = int(target_clap2_dim)
 
         core_p = self.pack_dir / "bench_teachers_core.npz"
         with np.load(core_p, allow_pickle=False) as d:
@@ -1447,18 +1498,75 @@ class Phase7V12ArrayDataset(torch.utils.data.Dataset):
                         self.cf_targets = np.array(cfd[ck], dtype=np.float32)
                         break
 
-        self.audio_files = sorted(
+        # Exact normalized audio lookup (stem, filename, normalized key, and cc_manifest.json)
+        audio_files = sorted(
             p for ext in ("*.opus", "*.flac", "*.wav", "*.ogg", "*.mp3") for p in self.audio_dir.glob(ext)
         )
-        self.audio_by_stem = {p.stem: p for p in self.audio_files}
+        audio_lookup: dict[str, Path] = {}
+        for p in audio_files:
+            audio_lookup[p.name] = p
+            audio_lookup[p.stem] = p
+            audio_lookup[_normalize_audio_key(p.stem)] = p
+            audio_lookup[_normalize_audio_key(p.name)] = p
+
+        for man_p in (self.pack_dir / "cc_manifest.json", self.pack_dir.parent / "cc_manifest.json"):
+            if man_p.is_file():
+                try:
+                    raw_man = json.loads(man_p.read_text(encoding="utf-8"))
+                    entries = raw_man if isinstance(raw_man, list) else raw_man.get("items", raw_man.get("tracks", []))
+                    for ent in entries:
+                        if not isinstance(ent, dict):
+                            continue
+                        fname = ent.get("filename") or ent.get("audio_file") or ent.get("path")
+                        if not fname:
+                            continue
+                        fp = audio_lookup.get(Path(str(fname)).name) or audio_lookup.get(Path(str(fname)).stem)
+                        if fp is None:
+                            continue
+                        for id_field in ("chunk_id", "key", "track_id", "id"):
+                            val = ent.get(id_field)
+                            if val is not None:
+                                audio_lookup[str(val)] = fp
+                                audio_lookup[_normalize_audio_key(str(val))] = fp
+                except Exception:
+                    pass
+
+        req_idx = np.asarray(indices, dtype=np.int64)
+        matched: list[tuple[int, str, Path]] = []
+        for row in req_idx.tolist():
+            if row < 0 or row >= len(self.keys):
+                continue
+            key = self.keys[row]
+            fp = audio_lookup.get(key) or audio_lookup.get(_normalize_audio_key(key))
+            if fp is not None:
+                matched.append((row, key, fp))
+        if len(matched) < int(min_matched):
+            raise RuntimeError(
+                f"Phase7V12ArrayDataset exact key matching found only {len(matched)}/{len(req_idx)} "
+                f"matched (audio, teacher) pairs (minimum required: {min_matched}). "
+                "Refusing silent modulo fallback to prevent pairing mismatched audio and teacher rows."
+            )
+        self.matched_pairs = matched
+        self.indices = np.asarray([r for r, _, _ in matched], dtype=np.int64)
+
+        # CLAP2 960-d -> 512-d projection (whiteners_v12.npz or strictly train-only PCA)
+        self.clap2_projector: tuple[np.ndarray, np.ndarray] | None = clap2_projector
+        if self.clap2 is not None and int(self.clap2.shape[-1]) != self.target_clap2_dim and self.clap2_projector is None:
+            w_path = None
+            for cand_w in (self.pack_dir / "whiteners_v12.npz", self.pack_dir.parent / "whiteners_v12.npz"):
+                if cand_w.is_file():
+                    w_path = cand_w
+                    break
+            fit_idx = train_indices_for_proj if train_indices_for_proj is not None else self.indices
+            self.clap2_projector = _fit_train_only_dim_projector(
+                self.clap2, np.asarray(fit_idx, dtype=np.int64), target_dim=self.target_clap2_dim, whiteners_path=w_path
+            )
 
     def __len__(self) -> int:
-        return int(len(self.indices))
+        return len(self.matched_pairs)
 
     def __getitem__(self, pos: int) -> dict[str, Any]:
-        row = int(self.indices[pos])
-        key = self.keys[row] if row < len(self.keys) else str(row)
-        p = self.audio_by_stem.get(key) or self.audio_files[row % max(len(self.audio_files), 1)]
+        row, key, p = self.matched_pairs[pos]
         wav_np = _load_audio_resampled(
             p,
             target_sr=self.sample_rate,
@@ -1482,7 +1590,12 @@ class Phase7V12ArrayDataset(torch.utils.data.Dataset):
             teachers["mulan"] = torch.from_numpy(v.mean(axis=0) if v.ndim == 2 else v)
         if self.clap2 is not None:
             v = self.clap2[row]
-            teachers["clap2"] = torch.from_numpy(v.mean(axis=0) if v.ndim == 2 else v)
+            c_vec = v.mean(axis=0) if v.ndim == 2 else v
+            if self.clap2_projector is not None:
+                mu_c, W_c = self.clap2_projector
+                c_vec = ((c_vec[None, :] - mu_c) @ W_c)[0]
+                c_vec = c_vec / max(float(np.linalg.norm(c_vec)), 1e-8)
+            teachers["clap2"] = torch.from_numpy(c_vec.astype(np.float32))
         if self.mert is not None:
             v = self.mert[row]
             teachers["mert"] = torch.from_numpy(v.mean(axis=0) if v.ndim == 3 else v)
@@ -1791,7 +1904,9 @@ def _extract_a31_a46_live(
 
     inst_mask = vocal_active < 0.10
 
-    # 2. SCNet-XL & Mel-Band-Roformer via `audio_separator` with checkpoint discovery
+    # 2. SCNet-XL & Mel-Band-Roformer via `audio_separator` inside TemporaryDirectory (auto-cleanup!)
+    import tempfile
+
     for sep_key, kw, fallback_ckpt in (
         ("scnet_xl", "scnet", "scnet_xl_ihf.ckpt"),
         ("melroformer", "roformer", "model_bs_roformer_ep_317_sdr_12.9755.ckpt"),
@@ -1799,32 +1914,36 @@ def _extract_a31_a46_live(
         try:
             from audio_separator.separator import Separator  # type: ignore[import-not-found]
 
-            sep = Separator(output_single_stem="Vocals")
-            ckpt_fn = _discover_audio_separator_model(sep, kw, fallback_ckpt)
-            if not ckpt_fn:
-                raise ProbeSkippedError(f"No supported audio-separator checkpoint matched {kw!r}")
-            t_s = time.perf_counter()
-            sep.load_model(model_filename=ckpt_fn)
-            s_bleeds: list[float] = []
-            for wi, p in enumerate(audio_files):
-                out_files = sep.separate(str(p))
-                if out_files and bool(inst_mask[wi]):
-                    v_arr = _load_audio_resampled(Path(out_files[0]), target_sr=spec_sep["separator_sr"], max_s=15.0, mono=True, rms_norm=False)
-                    m_arr = _load_audio_resampled(p, target_sr=spec_sep["separator_sr"], max_s=15.0, mono=True, rms_norm=False)
-                    v_rms = float(np.sqrt(np.mean(v_arr * v_arr) + 1e-12))
-                    m_rms = float(np.sqrt(np.mean(m_arr * m_arr) + 1e-12))
-                    s_bleeds.append(20.0 * math.log10(max(v_rms / max(m_rms, 1e-6), 1e-6)))
-            sec_trk = (time.perf_counter() - t_s) / max(n_tracks, 1)
-            ht_sec = max(float(sep_metrics.get("htdemucs", {}).get("sec_per_track", sec_trk)), 1e-6)
-            sep_metrics[sep_key] = {
-                "checkpoint": ckpt_fn,
-                "vocal_bleed_db": round(float(np.mean(s_bleeds)), 3) if s_bleeds else 0.0,
-                "n_instrumental_tracks": int(inst_mask.sum()),
-                "sec_per_track": round(sec_trk, 4),
-                "throughput_ratio": round(sec_trk / ht_sec, 4),
-                "available": True,
-            }
-            del sep
+            with tempfile.TemporaryDirectory(prefix=f"wave2b_{sep_key}_") as tmp_sep_dir:
+                sep = Separator(output_dir=tmp_sep_dir, output_single_stem="Vocals")
+                ckpt_fn = _discover_audio_separator_model(sep, kw, fallback_ckpt)
+                if not ckpt_fn:
+                    raise ProbeSkippedError(f"No supported audio-separator checkpoint matched {kw!r}")
+                t_s = time.perf_counter()
+                sep.load_model(model_filename=ckpt_fn)
+                s_bleeds: list[float] = []
+                for wi, p in enumerate(audio_files):
+                    out_files = sep.separate(str(p))
+                    if out_files and bool(inst_mask[wi]):
+                        out_p = Path(out_files[0])
+                        if not out_p.is_absolute():
+                            out_p = Path(tmp_sep_dir) / out_p
+                        v_arr = _load_audio_resampled(out_p, target_sr=spec_sep["separator_sr"], max_s=15.0, mono=True, rms_norm=False)
+                        m_arr = _load_audio_resampled(p, target_sr=spec_sep["separator_sr"], max_s=15.0, mono=True, rms_norm=False)
+                        v_rms = float(np.sqrt(np.mean(v_arr * v_arr) + 1e-12))
+                        m_rms = float(np.sqrt(np.mean(m_arr * m_arr) + 1e-12))
+                        s_bleeds.append(20.0 * math.log10(max(v_rms / max(m_rms, 1e-6), 1e-6)))
+                sec_trk = (time.perf_counter() - t_s) / max(n_tracks, 1)
+                ht_sec = max(float(sep_metrics.get("htdemucs", {}).get("sec_per_track", sec_trk)), 1e-6)
+                sep_metrics[sep_key] = {
+                    "checkpoint": ckpt_fn,
+                    "vocal_bleed_db": round(float(np.mean(s_bleeds)), 3) if s_bleeds else 0.0,
+                    "n_instrumental_tracks": int(inst_mask.sum()),
+                    "sec_per_track": round(sec_trk, 4),
+                    "throughput_ratio": round(sec_trk / ht_sec, 4),
+                    "available": True,
+                }
+                del sep
         except Exception as exc:
             sep_metrics[sep_key] = {"available": False, "skip_reason": str(exc)[-180:]}
         finally:
@@ -2030,7 +2149,7 @@ def run_micro_ablation_steps(
     n_samples: int = 24_000,
     n_crops: int = 1,
     include_preview_s1_step: bool = False,
-    batch_size: int = 2,
+    batch_size: int | None = None,
     lr: float = 3e-4,
     amp_bf16: bool | None = None,
     train_shards: list[Path] | None = None,
@@ -2042,9 +2161,9 @@ def run_micro_ablation_steps(
 
     In live mode (`dry_run=False`), requires real `phase7_v12` teacher-bearing shards OR
     a `phase7_v12` array pack (raising `RuntimeError` loudly if missing; ZERO silent
-    synthetic fallback!). Evaluates `>= 256` held-out validation tracks in live mode,
-    computes an explicit step-0 untrained `val_placebo_cosine` (never aliased to baseline),
-    and returns actual trained model embeddings + held-out audio crops for downstream gates.
+    synthetic fallback!), defaults to `batch_size=24` (`2` only in `--dry-run`) so A100/G4
+    GPUs are not starved, evaluates `>= 256` held-out validation tracks, and computes an
+    explicit step-0 untrained `val_placebo_cosine`.
     """
     has_real = bool((train_shards and val_shards) or array_pack is not None)
     if not dry_run and not has_real:
@@ -2053,6 +2172,7 @@ def run_micro_ablation_steps(
             "or array pack; synthetic Gaussian batches are strictly forbidden outside `--dry-run`."
         )
 
+    eff_bs = (2 if dry_run else 24) if batch_size is None else int(batch_size)
     use_amp = (device.type == "cuda") if amp_bf16 is None else bool(amp_bf16 and device.type == "cuda")
     torch.manual_seed(int(seed))
     model = model.to(device)
@@ -2076,13 +2196,16 @@ def run_micro_ablation_steps(
             tr_ds = Phase7V12ArrayDataset(
                 pack_dir, audio_dir, tr_idx, sample_rate=cfg.sample_rate,
                 chunk_samples=n_samples, n_crops=n_crops, crop_samples=n_samples,
+                target_clap2_dim=cfg.teacher_clap2_dim,
             )
             va_ds = Phase7V12ArrayDataset(
                 pack_dir, audio_dir, va_idx, sample_rate=cfg.sample_rate,
                 chunk_samples=n_samples, n_crops=n_crops, crop_samples=n_samples,
+                target_clap2_dim=cfg.teacher_clap2_dim,
+                clap2_projector=tr_ds.clap2_projector,
             )
-            train_loader = DataLoader(tr_ds, batch_size=batch_size, num_workers=0, shuffle=True, drop_last=True)
-            val_loader = DataLoader(va_ds, batch_size=batch_size, num_workers=0, shuffle=False, drop_last=False)
+            train_loader = DataLoader(tr_ds, batch_size=eff_bs, num_workers=0, shuffle=True, drop_last=True)
+            val_loader = DataLoader(va_ds, batch_size=eff_bs, num_workers=0, shuffle=False, drop_last=False)
             data_source = "phase7_v12_array_pack"
         else:
             from eigenrhythm.encoder_v1.datasets import ShardedTarDistillDataset
@@ -2101,8 +2224,8 @@ def run_micro_ablation_steps(
                 chunk_samples=req_samples,
                 random_crop=False,
             )
-            train_loader = DataLoader(tr_ds, batch_size=batch_size, num_workers=0, drop_last=True)
-            val_loader = DataLoader(va_ds, batch_size=batch_size, num_workers=0, drop_last=False)
+            train_loader = DataLoader(tr_ds, batch_size=eff_bs, num_workers=0, drop_last=True)
+            val_loader = DataLoader(va_ds, batch_size=eff_bs, num_workers=0, drop_last=False)
             data_source = "phase7_v12_sharded_tar"
 
     def _prep_audio(raw_a: torch.Tensor) -> torch.Tensor:
@@ -2122,10 +2245,10 @@ def run_micro_ablation_steps(
         seen = 0
         with torch.no_grad():
             if dry_run:
-                n_batches = max(4, (target_val_tracks + max(batch_size, 4) - 1) // max(batch_size, 4))
+                n_batches = max(4, (target_val_tracks + max(eff_bs, 4) - 1) // max(eff_bs, 4))
                 for vi in range(n_batches):
                     va, vt = _make_synthetic_batch(
-                        cfg, batch_size=max(batch_size, 4), n_samples=n_samples,
+                        cfg, batch_size=max(eff_bs, 4), n_samples=n_samples,
                         device=device, seed=seed + 50_000 + vi, n_crops=n_crops,
                     )
                     vo = mdl(va, return_teacher=True)
@@ -2174,7 +2297,7 @@ def run_micro_ablation_steps(
     for st in range(max(1, int(steps))):
         if dry_run:
             audio, targets = _make_synthetic_batch(
-                cfg, batch_size=batch_size, n_samples=n_samples,
+                cfg, batch_size=eff_bs, n_samples=n_samples,
                 device=device, seed=seed + st, n_crops=n_crops,
             )
         else:
@@ -2884,6 +3007,7 @@ def run_probe_a12(
     train_shards: list[Path] | None = None,
     val_shards: list[Path] | None = None,
     array_pack: tuple[Path, Path] | None = None,
+    batch_size: int | None = None,
 ) -> dict[str, Any]:
     """A12: Middle-Block Looped Conformer (T=2) + LoopCD looped inductive projector."""
     t0 = time.perf_counter()
@@ -2895,7 +3019,7 @@ def run_probe_a12(
         base_model = EigenRhythmEncoderV1(cfg)
         base_metrics = run_micro_ablation_steps(
             base_model, cfg, steps=steps, device=device, dry_run=dry_run, seed=seed, n_samples=n_samples,
-            train_shards=train_shards, val_shards=val_shards, array_pack=array_pack,
+            batch_size=batch_size, train_shards=train_shards, val_shards=val_shards, array_pack=array_pack,
         )
 
     n_entry, n_core, n_exit = (1, 2, 1) if dry_run else (2, 3, 2)
@@ -2904,7 +3028,7 @@ def run_probe_a12(
     )
     loop_metrics = run_micro_ablation_steps(
         loop_model, cfg, steps=steps, device=device, dry_run=dry_run, seed=seed, n_samples=n_samples,
-        train_shards=train_shards, val_shards=val_shards, array_pack=array_pack,
+        batch_size=batch_size, train_shards=train_shards, val_shards=val_shards, array_pack=array_pack,
     )
 
     comp = _evaluate_nano_variant_vs_baseline(
@@ -2951,6 +3075,7 @@ def run_probe_a15(
     train_shards: list[Path] | None = None,
     val_shards: list[Path] | None = None,
     array_pack: tuple[Path, Path] | None = None,
+    batch_size: int | None = None,
 ) -> dict[str, Any]:
     """A15: Block AttnRes / DIFF V2 attention / Mamba-3 (honest backend reporting + graceful skip)."""
     t0 = time.perf_counter()
@@ -2962,7 +3087,7 @@ def run_probe_a15(
         base_model = EigenRhythmEncoderV1(cfg)
         base_metrics = run_micro_ablation_steps(
             base_model, cfg, steps=steps, device=device, dry_run=dry_run, seed=seed, n_samples=n_samples,
-            train_shards=train_shards, val_shards=val_shards, array_pack=array_pack,
+            batch_size=batch_size, train_shards=train_shards, val_shards=val_shards, array_pack=array_pack,
         )
 
     sub_results: dict[str, Any] = {}
@@ -2970,7 +3095,7 @@ def run_probe_a15(
     m_attnres = BlockAttnResNanoEncoder(cfg, block_size=2)
     r_attnres = run_micro_ablation_steps(
         m_attnres, cfg, steps=steps, device=device, dry_run=dry_run, seed=seed, n_samples=n_samples,
-        train_shards=train_shards, val_shards=val_shards, array_pack=array_pack,
+        batch_size=batch_size, train_shards=train_shards, val_shards=val_shards, array_pack=array_pack,
     )
     sub_results["block_attnres"] = _evaluate_nano_variant_vs_baseline(
         probe_id="A15_attnres_diffv2_mamba3",
@@ -2984,7 +3109,7 @@ def run_probe_a15(
     m_diffv2 = DiffV2NanoEncoder(cfg)
     r_diffv2 = run_micro_ablation_steps(
         m_diffv2, cfg, steps=steps, device=device, dry_run=dry_run, seed=seed, n_samples=n_samples,
-        train_shards=train_shards, val_shards=val_shards, array_pack=array_pack,
+        batch_size=batch_size, train_shards=train_shards, val_shards=val_shards, array_pack=array_pack,
     )
     sub_results["diff_v2"] = _evaluate_nano_variant_vs_baseline(
         probe_id="A15_attnres_diffv2_mamba3",
@@ -3009,7 +3134,7 @@ def run_probe_a15(
         m_mamba3 = Mamba3NanoEncoder(cfg, chunk_size=8 if dry_run else 16, use_cuda_kernel=mamba_cuda_ok)
         r_mamba3 = run_micro_ablation_steps(
             m_mamba3, cfg, steps=steps, device=device, dry_run=dry_run, seed=seed, n_samples=n_samples,
-            train_shards=train_shards, val_shards=val_shards, array_pack=array_pack,
+            batch_size=batch_size, train_shards=train_shards, val_shards=val_shards, array_pack=array_pack,
         )
         m3_eval = _evaluate_nano_variant_vs_baseline(
             probe_id="A15_attnres_diffv2_mamba3",
@@ -3059,6 +3184,7 @@ def run_probe_a43(
     val_shards: list[Path] | None = None,
     array_pack: tuple[Path, Path] | None = None,
     source_sample_rate: int = 32_000,
+    batch_size: int | None = None,
 ) -> dict[str, Any]:
     """A43: 32 kHz stereo dual-res STFT vs 24 kHz baseline nano (+ full mid+energy mono-safety).
 
@@ -3080,13 +3206,13 @@ def run_probe_a43(
         base_model = EigenRhythmEncoderV1(cfg)
         base_metrics = run_micro_ablation_steps(
             base_model, cfg, steps=steps, device=device, dry_run=dry_run, seed=seed, n_samples=n_samples_24k,
-            train_shards=train_shards, val_shards=val_shards, array_pack=array_pack,
+            batch_size=batch_size, train_shards=train_shards, val_shards=val_shards, array_pack=array_pack,
         )
 
     m32 = Nano32kDualResEncoder(cfg)
     r32 = run_micro_ablation_steps(
         m32, m32.cfg, steps=steps, device=device, dry_run=dry_run, seed=seed, n_samples=n_samples_32k,
-        train_shards=train_shards, val_shards=val_shards, array_pack=array_pack,
+        batch_size=batch_size, train_shards=train_shards, val_shards=val_shards, array_pack=array_pack,
     )
 
     m32.eval()
@@ -3150,6 +3276,7 @@ def run_probe_a47(
     train_shards: list[Path] | None = None,
     val_shards: list[Path] | None = None,
     array_pack: tuple[Path, Path] | None = None,
+    batch_size: int | None = None,
 ) -> dict[str, Any]:
     """A47: 5x12s multi-crop + factorized AggNet vs dedicated `1x30s` single-crop baseline nano.
 
@@ -3165,13 +3292,14 @@ def run_probe_a47(
     base_1x30_model = EigenRhythmEncoderV1(cfg)
     base_1x30_metrics = run_micro_ablation_steps(
         base_1x30_model, cfg, steps=steps, device=device, dry_run=dry_run, seed=seed, n_samples=n_samples_1x30,
-        n_crops=1, train_shards=train_shards, val_shards=val_shards, array_pack=array_pack,
+        n_crops=1, batch_size=batch_size, train_shards=train_shards, val_shards=val_shards, array_pack=array_pack,
     )
 
     m_agg = NanoMultiCropAggNet(cfg, arc_dim=32)
     r_agg = run_micro_ablation_steps(
         m_agg, cfg, steps=steps, device=device, dry_run=dry_run, seed=seed, n_samples=n_samples_5x12,
-        n_crops=5, include_preview_s1_step=True, train_shards=train_shards, val_shards=val_shards, array_pack=array_pack,
+        n_crops=5, include_preview_s1_step=True, batch_size=batch_size,
+        train_shards=train_shards, val_shards=val_shards, array_pack=array_pack,
     )
 
     # Preview-vs-full domain-leakage test on `z_core` using REAL held-out crops in live mode!
@@ -3245,6 +3373,7 @@ class WorkerConfig:
     out_dir: Path
     probes: tuple[str, ...] = PROBE_ORDER
     steps: int = 2000
+    batch_size: int = 24
     seed: int = 7
     dry_run: bool = False
     data_dir: Path | None = None
@@ -3266,6 +3395,7 @@ def run_wave2b_suite(
     out_dir.mkdir(parents=True, exist_ok=True)
     device = torch.device("cpu") if wcfg.dry_run else torch.device("cuda" if torch.cuda.is_available() else "cpu")
     eff_steps = 2 if wcfg.dry_run else int(wcfg.steps)
+    eff_bs = 2 if wcfg.dry_run else int(wcfg.batch_size)
     push_cb = hf_push_fn or default_hf_push_file
 
     t_suite = time.perf_counter()
@@ -3297,7 +3427,8 @@ def run_wave2b_suite(
             base_model = EigenRhythmEncoderV1(cfg)
             base_15s_cache = run_micro_ablation_steps(
                 base_model, cfg, steps=eff_steps, device=device, dry_run=wcfg.dry_run,
-                seed=wcfg.seed, n_samples=n_samp, train_shards=tr_sh, val_shards=va_sh, array_pack=arr_pk,
+                seed=wcfg.seed, n_samples=n_samp, batch_size=eff_bs,
+                train_shards=tr_sh, val_shards=va_sh, array_pack=arr_pk,
             )
         return base_15s_cache
 
@@ -3312,7 +3443,7 @@ def run_wave2b_suite(
                 results[pid] = cached
                 continue
 
-        print(f"[wave2b] starting probe {pid} (device={device.type}, steps={eff_steps}, dry_run={wcfg.dry_run})", flush=True)
+        print(f"[wave2b] starting probe {pid} (device={device.type}, steps={eff_steps}, bs={eff_bs}, dry_run={wcfg.dry_run})", flush=True)
         t_p = time.perf_counter()
         try:
             if pid == "A07_mert_v2_clap2_ep_alf":
@@ -3323,27 +3454,28 @@ def run_wave2b_suite(
                 tr_sh, va_sh, arr_pk, _ = _get_live_distill_data()
                 res = run_probe_a12(
                     device=device, steps=eff_steps, dry_run=wcfg.dry_run, seed=wcfg.seed,
-                    base_metrics=_get_base_15s_metrics(), train_shards=tr_sh, val_shards=va_sh, array_pack=arr_pk,
+                    base_metrics=_get_base_15s_metrics(), train_shards=tr_sh, val_shards=va_sh,
+                    array_pack=arr_pk, batch_size=eff_bs,
                 )
             elif pid == "A15_attnres_diffv2_mamba3":
                 tr_sh, va_sh, arr_pk, _ = _get_live_distill_data()
                 res = run_probe_a15(
                     device=device, steps=eff_steps, dry_run=wcfg.dry_run, seed=wcfg.seed,
                     base_metrics=_get_base_15s_metrics(), strict_mamba_kernel=wcfg.strict_mamba_kernel,
-                    train_shards=tr_sh, val_shards=va_sh, array_pack=arr_pk,
+                    train_shards=tr_sh, val_shards=va_sh, array_pack=arr_pk, batch_size=eff_bs,
                 )
             elif pid == "A43_32khz_dualres_stft":
                 tr_sh, va_sh, arr_pk, src_sr = _get_live_distill_data()
                 res = run_probe_a43(
                     device=device, steps=eff_steps, dry_run=wcfg.dry_run, seed=wcfg.seed,
                     base_metrics=_get_base_15s_metrics(), train_shards=tr_sh, val_shards=va_sh,
-                    array_pack=arr_pk, source_sample_rate=src_sr,
+                    array_pack=arr_pk, source_sample_rate=src_sr, batch_size=eff_bs,
                 )
             elif pid == "A47_5x12s_aggnet":
                 tr_sh, va_sh, arr_pk, _ = _get_live_distill_data()
                 res = run_probe_a47(
                     device=device, steps=eff_steps, dry_run=wcfg.dry_run, seed=wcfg.seed,
-                    train_shards=tr_sh, val_shards=va_sh, array_pack=arr_pk,
+                    train_shards=tr_sh, val_shards=va_sh, array_pack=arr_pk, batch_size=eff_bs,
                 )
             else:
                 raise ValueError(f"Unhandled probe {pid!r}")
@@ -3438,6 +3570,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--data-dir", type=Path, default=None)
     ap.add_argument("--probes", default=",".join(PROBE_ORDER), help="Comma-separated subset of probe IDs")
     ap.add_argument("--steps", type=int, default=2000, help="Training steps for nano micro-ablations (2 in --dry-run)")
+    ap.add_argument("--batch-size", type=int, default=24, help="Live CUDA batch size for nano ablations (2 in --dry-run)")
     ap.add_argument("--seed", type=int, default=7)
     ap.add_argument("--run-id", default="wave2b_run")
     ap.add_argument("--dry-run", action="store_true", help="Run fast synthetic 2-step CPU smoke of all probes (<15s)")
@@ -3454,6 +3587,7 @@ def main(argv: list[str] | None = None) -> int:
         out_dir=args.out_dir,
         probes=probes,
         steps=args.steps,
+        batch_size=args.batch_size,
         seed=args.seed,
         dry_run=bool(args.dry_run),
         data_dir=args.data_dir,
