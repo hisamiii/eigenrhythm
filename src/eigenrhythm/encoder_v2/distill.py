@@ -1,0 +1,1072 @@
+"""Wave 3 `encoder_v2` Stage-1 & Non-Forgetting Stage-2 Distillation Pipeline (`#550`).
+
+Upgrades over `encoder_v1/distill.py`:
+  1. **Per-head failure masking (`sanitize_teacher_target`)**: cleanly masks invalid, `NaN`/`Inf`,
+     zero-norm, hubness-outlier, or non-vocal stem teacher targets per head without dropping whole
+     tracks and with zero `NaN` gradient leakage.
+  2. **Explicit `OMAR-RQ` / stem non-starvation loss-floor & balanced head weights**: raises
+     `mix_omar` and `stem_omar` priors from `0.5` -> `1.8`, tightens `log_var_bounds` to
+     `(-0.5, 0.7)`, and enforces hard per-head effective-weight floors (`>= 1.0` for `mix_omar`,
+     `stem_omar`, `mert`, `clap2`, `mulan`) so `OMAR-RQ`/stems never starve.
+  3. **Promoted `#573` teachers**: distills `MERT-v2-30s` (`EP/ALF` + depth groups),
+     `CLAP2-L` mid-layers `[7,8,9,10]` (`EP/ALF` + whitened 512-d), `MuQ-MuLan`, `OMAR-RQ`
+     full-mix + `htdemucs_ft` 4-stems, `stem_active`, and `dynamics_16` (`dynamics[:, 8] = mix_db`).
+  4. **Non-forgetting Stage-2 CF training**: freezes 100% of the Stage-1 acoustic trunk & heads
+     and trains ONLY `model.cf_branch` with Matryoshka (`MRL`) `d64/128/256` SigLIP 2 + FALCON
+     false-negative downweighting (using frozen Stage-1 `mulan`/`clap2`/`mert` cosines with zero
+     extra anchor forward pass!).
+  5. **GPU-friendly augmentations**: vectorized `FeatureSpecAugment` (for cached `fp16` frontends)
+     and `CommercialMasteringAugmentor` (LUFS loudness / mastering limiter / EQ tilt / codec /
+     stereo width) + raw-audio unmasked parity tail scheduling.
+  6. **Exact atomic checkpoint save/resume** including model, optimizer, scheduler, criterion, EMA,
+     and full RNG states.
+"""
+
+from __future__ import annotations
+
+import math
+import os
+import random
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, ClassVar
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+from torch import nn
+
+from eigenrhythm.encoder_v1.augs import (
+    CODEC_PROFILES,
+    apply_eq_tilt,
+    apply_loudness_jitter,
+    apply_stereo_width_jitter,
+    simulate_lossy_codec,
+)
+from eigenrhythm.encoder_v1.distill import (
+    ModelEMA,
+    Stage2SigLIPTasteLoss,
+    build_adamw_param_groups,
+    build_wsd_lr_lambda,
+    build_wsd_scheduler,
+    cosine_smooth_l1_loss,
+    dispersive_loss,
+    relational_affinity_loss,
+)
+from eigenrhythm.encoder_v1.frontend import SAMPLE_RATE
+from eigenrhythm.encoder_v2.model import EncoderV2Base
+
+# ---------------------------------------------------------------------------
+# 1. Per-Head Target Sanitization & Masking (Zero-NaN Guarantee)
+# ---------------------------------------------------------------------------
+
+
+def sanitize_teacher_target(
+    target: torch.Tensor,
+    valid_mask: torch.Tensor | None = None,
+    *,
+    min_norm: float = 1e-6,
+    max_norm: float = 1e4,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Replace any non-finite values with 0.0 and return `(clean_target, item_valid_mask)`.
+
+    `item_valid_mask` has shape `target.shape[:-1]` (bool) and is True iff every element along
+    the last dimension is finite, its L2 norm lies in `(min_norm, max_norm]`, and any caller-
+    supplied `valid_mask` (shape `(B,)` or `target.shape[:-1]`) is True.
+    """
+    t = target.float()
+    finite_elem = torch.isfinite(t)
+    clean = torch.where(finite_elem, t, torch.zeros_like(t))
+    finite_vec = finite_elem.all(dim=-1)
+    norms = clean.norm(dim=-1)
+    norm_ok = (norms > float(min_norm)) & (norms <= float(max_norm))
+    ok = finite_vec & norm_ok
+
+    if valid_mask is not None:
+        vm = valid_mask.to(device=t.device, dtype=torch.bool)
+        while vm.ndim < ok.ndim:
+            vm = vm.unsqueeze(-1)
+        ok = ok & vm.expand_as(ok)
+    return clean, ok
+
+
+def sanitize_scalar_target(
+    target: torch.Tensor,
+    valid_mask: torch.Tensor | None = None,
+    *,
+    max_abs: float = 1e4,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Sanitize non-embedding scalar targets (e.g. `dynamics_16`, `stem_active`) per item."""
+    t = target.float()
+    finite_elem = torch.isfinite(t) & (t.abs() <= float(max_abs))
+    clean = torch.where(finite_elem, t, torch.zeros_like(t))
+    ok = finite_elem.all(dim=-1) if t.ndim >= 2 else finite_elem
+    if valid_mask is not None:
+        vm = valid_mask.to(device=t.device, dtype=torch.bool)
+        while vm.ndim < ok.ndim:
+            vm = vm.unsqueeze(-1)
+        ok = ok & vm.expand_as(ok)
+    return clean, ok
+
+
+def _amp_dev_type(t: torch.Tensor) -> str:
+    return "cuda" if t.device.type == "cuda" else "cpu"
+
+
+# ---------------------------------------------------------------------------
+# 2. Stage-1 Multi-Teacher Loss with Non-Starvation Floors & Failure Masking
+# ---------------------------------------------------------------------------
+
+
+class EncoderV2Stage1Loss(nn.Module):
+    """Wave 3 Stage-1 distillation loss for `#573` promoted teachers with non-starvation floors.
+
+    Guarantees:
+      1. `mix_omar` and `stem_omar` never starve (`DEFAULT_TEACHER_WEIGHTS = 1.8`, hard floor
+         `>= 1.0`, tightened uncertainty `log_var_bounds = (-0.5, 0.7)`).
+      2. Invalid / `NaN` / hubness-outlier / non-vocal teacher targets are cleanly masked per head
+         without dropping whole tracks or polluting gradients.
+    """
+
+    TEACHER_KEYS: tuple[str, ...] = (
+        "mulan",
+        "clap2",
+        "mert",
+        "mix_omar",
+        "stem_omar",
+        "stem_gate",
+        "compact_rel",
+        "dynamics",
+    )
+    DEFAULT_TEACHER_WEIGHTS: ClassVar[dict[str, float]] = {
+        "mulan": 2.0,
+        "clap2": 2.0,
+        "mert": 2.0,
+        "mix_omar": 1.8,
+        "stem_omar": 1.8,
+        "stem_gate": 1.2,
+        "compact_rel": 1.2,
+        "dynamics": 0.8,
+    }
+    DEFAULT_WEIGHT_FLOORS: ClassVar[dict[str, float]] = {
+        "mulan": 1.0,
+        "clap2": 1.0,
+        "mert": 1.0,
+        "mix_omar": 1.0,
+        "stem_omar": 1.0,
+        "stem_gate": 0.7,
+        "compact_rel": 0.6,
+        "dynamics": 0.4,
+    }
+    DISPERSION_KEYS: tuple[str, ...] = ("mulan", "clap2", "mert", "mix_omar", "stem_omar")
+
+    def __init__(
+        self,
+        *,
+        use_uncertainty_weighting: bool = True,
+        teacher_weights: dict[str, float] | None = None,
+        weight_floors: dict[str, float] | None = None,
+        log_var_bounds: tuple[float, float] = (-0.5, 0.7),
+        use_angular_dispersion_norm: bool = True,
+        disp_momentum: float = 0.05,
+        dispersive_weight: float = 0.03,
+        center_relational_teachers: bool = True,
+    ):
+        super().__init__()
+        self.use_uncertainty_weighting = bool(use_uncertainty_weighting)
+        self.lo, self.hi = float(log_var_bounds[0]), float(log_var_bounds[1])
+        self.use_angular_dispersion_norm = bool(use_angular_dispersion_norm)
+        self.disp_momentum = float(disp_momentum)
+        self.dispersive_weight = float(dispersive_weight)
+        self.center_relational_teachers = bool(center_relational_teachers)
+
+        self.teacher_weights = {
+            k: float((teacher_weights or {}).get(k, self.DEFAULT_TEACHER_WEIGHTS[k]))
+            for k in self.TEACHER_KEYS
+        }
+        self.weight_floors = {
+            k: float((weight_floors or {}).get(k, self.DEFAULT_WEIGHT_FLOORS[k]))
+            for k in self.TEACHER_KEYS
+        }
+        self.log_vars = nn.ParameterDict({
+            k: nn.Parameter(torch.tensor(0.0, dtype=torch.float32))
+            for k in self.TEACHER_KEYS
+        })
+        for k in self.DISPERSION_KEYS:
+            self.register_buffer(f"disp_ema_{k}", torch.tensor(1.0, dtype=torch.float32))
+
+    def effective_weight_tensor(self, key: str) -> torch.Tensor:
+        """Compute floor-protected effective weight for head `key`."""
+        prior_w = self.teacher_weights.get(key, 1.0)
+        floor_w = self.weight_floors.get(key, 0.0)
+        if not self.use_uncertainty_weighting:
+            return torch.tensor(max(prior_w, floor_w), dtype=torch.float32, device=self.log_vars[key].device)
+        lv = self.log_vars[key].clamp(self.lo, self.hi)
+        raw_eff = prior_w * torch.exp(-lv)
+        return torch.clamp(raw_eff, min=floor_w)
+
+    def _angular_disp_scale(
+        self,
+        key: str,
+        clean_target: torch.Tensor,
+        valid_mask: torch.Tensor,
+    ) -> torch.Tensor:
+        buf: torch.Tensor = getattr(self, f"disp_ema_{key}")
+        if not self.use_angular_dispersion_norm:
+            return buf.new_ones(())
+        t = clean_target.detach().float()
+        vm = valid_mask.detach().bool()
+        if t.ndim > 2:
+            B = t.shape[0]
+            t_flat = t.reshape(B, -1, t.shape[-1])
+            vm_flat = vm.reshape(B, -1)
+            w = vm_flat.float().unsqueeze(-1)
+            t = (t_flat * w).sum(dim=1) / w.sum(dim=1).clamp(min=1.0)
+            vm = vm_flat.any(dim=1)
+        if int(vm.sum().item()) >= 4:
+            tv = F.normalize(t[vm], dim=-1)
+            nv = tv.shape[0]
+            sim = tv @ tv.T
+            off_sum = sim.sum() - sim.diagonal().sum()
+            mean_cos = off_sum / float(nv * (nv - 1))
+            batch_disp = (1.0 - mean_cos).clamp(0.15, 1.50)
+            if self.training:
+                m = self.disp_momentum
+                buf.mul_(1.0 - m).add_(m * batch_disp)
+        return buf.clamp(0.15, 1.50)
+
+    def _combine(
+        self,
+        losses: dict[str, torch.Tensor],
+        active_flags: dict[str, torch.Tensor],
+        *,
+        return_metrics: bool = True,
+    ) -> tuple[torch.Tensor, dict[str, float]]:
+        total: torch.Tensor | None = None
+        weights: dict[str, float] = {}
+        for k, raw_l in losses.items():
+            prior_w = self.teacher_weights.get(k, 1.0)
+            act = active_flags.get(k)
+            eff_w = self.effective_weight_tensor(k)
+            if self.use_uncertainty_weighting:
+                lv = self.log_vars[k].clamp(self.lo, self.hi)
+                term = eff_w * raw_l + 0.5 * prior_w * (lv - self.lo)
+            else:
+                term = eff_w * raw_l
+
+            if act is not None:
+                term = term * act
+                if return_metrics:
+                    weights[k] = float((eff_w * act).detach().item())
+            elif return_metrics:
+                weights[k] = float(eff_w.detach().item())
+            total = term if total is None else (total + term)
+        assert total is not None
+        return total, weights
+
+    def forward(
+        self,
+        out: dict[str, torch.Tensor],
+        targets: dict[str, torch.Tensor],
+        *,
+        return_metrics: bool = True,
+    ) -> tuple[torch.Tensor, dict[str, float]]:
+        if "stream_teacher_groups" not in out:
+            raise ValueError("Stage 1 distillation requires encoder forward(..., return_teacher=True)")
+        with torch.amp.autocast(device_type=_amp_dev_type(out["stream_teacher_groups"]), enabled=False):
+            return self._forward_fp32(out, targets, return_metrics=return_metrics)
+
+    def _forward_fp32(
+        self,
+        out: dict[str, torch.Tensor],
+        targets: dict[str, torch.Tensor],
+        *,
+        return_metrics: bool = True,
+    ) -> tuple[torch.Tensor, dict[str, float]]:
+        t_grp = out["stream_teacher_groups"].float()  # (B, 5, K, G, 1024)
+        t_mean = out["stream_teacher"].float()        # (B, 5, K, 1024)
+        B, _, K, G, _ = t_grp.shape
+        device = t_grp.device
+        zero = t_grp.new_zeros(())
+        active_flags: dict[str, torch.Tensor] = {}
+        valid_fracs: dict[str, float] = {}
+
+        # 1. MuQ-MuLan (512-d)
+        tgt_mulan_raw = targets.get("mulan_whitened", targets.get("mulan"))
+        if tgt_mulan_raw is not None:
+            mu_clean, mu_ok = sanitize_teacher_target(tgt_mulan_raw, targets.get("valid_mulan"))
+            mu_has = (mu_ok.float().sum() > 0.0).float()
+            l_mulan = cosine_smooth_l1_loss(out["mulan_emb"], mu_clean, mask=mu_ok)
+            l_mulan = l_mulan / self._angular_disp_scale("mulan", mu_clean, mu_ok)
+            active_flags["mulan"] = mu_has
+            valid_fracs["mulan"] = float(mu_ok.float().mean().item())
+        else:
+            mu_clean = None
+            mu_ok = torch.zeros(B, dtype=torch.bool, device=device)
+            l_mulan = zero
+            active_flags["mulan"] = zero
+            valid_fracs["mulan"] = 0.0
+
+        # 2. CLAP2-L mid-layers [7,8,9,10] + EP/ALF (1024-d) and/or 512-d whitened
+        tgt_clap2_mid = targets.get("clap2_mid")
+        tgt_clap2_512 = targets.get("clap2_whitened", targets.get("clap2"))
+        c2_vm = targets.get("valid_clap2")
+        clap2_terms: list[torch.Tensor] = []
+        c2_ok_any = torch.zeros(B, dtype=torch.bool, device=device)
+        c2_rel_vec: torch.Tensor | None = None
+        if tgt_clap2_mid is not None and "clap2_mid_teacher" in out:
+            c2m_clean, c2m_ok = sanitize_teacher_target(tgt_clap2_mid, c2_vm)
+            c2_ok_any = c2_ok_any | c2m_ok
+            c2_rel_vec = c2m_clean
+            lm = cosine_smooth_l1_loss(out["clap2_mid_teacher"], c2m_clean, mask=c2m_ok)
+            clap2_terms.append(lm / self._angular_disp_scale("clap2", c2m_clean, c2m_ok))
+        if tgt_clap2_512 is not None and "clap2_emb" in out:
+            c2s_clean, c2s_ok = sanitize_teacher_target(tgt_clap2_512, c2_vm)
+            c2_ok_any = c2_ok_any | c2s_ok
+            if c2_rel_vec is None:
+                c2_rel_vec = c2s_clean
+            ls = cosine_smooth_l1_loss(out["clap2_emb"], c2s_clean, mask=c2s_ok)
+            clap2_terms.append(ls / self._angular_disp_scale("clap2", c2s_clean, c2s_ok))
+        if clap2_terms:
+            l_clap2 = sum(clap2_terms) / float(len(clap2_terms))
+            active_flags["clap2"] = (c2_ok_any.float().sum() > 0.0).float()
+            valid_fracs["clap2"] = float(c2_ok_any.float().mean().item())
+        else:
+            l_clap2 = zero
+            active_flags["clap2"] = zero
+            valid_fracs["clap2"] = 0.0
+
+        # 3. MERT-v2-30s (EP/ALF 1024-d + optional 3-group 1024-d + optional 512-d whitened)
+        tgt_mert_ep = targets.get("mert_ep_alf")
+        tgt_mert_grp = targets.get("mert_groups", targets.get("mert"))
+        tgt_mert_512 = targets.get("mert_whitened")
+        mert_vm = targets.get("valid_mert")
+        mert_terms: list[torch.Tensor] = []
+        mert_ok_any = torch.zeros(B, dtype=torch.bool, device=device)
+        if tgt_mert_ep is not None and "mert_teacher_ep_alf" in out:
+            me_clean, me_ok = sanitize_teacher_target(tgt_mert_ep, mert_vm)
+            mert_ok_any = mert_ok_any | me_ok
+            l_me = cosine_smooth_l1_loss(out["mert_teacher_ep_alf"], me_clean, mask=me_ok)
+            mert_terms.append(l_me / self._angular_disp_scale("mert", me_clean, me_ok))
+        if tgt_mert_grp is not None and "mert_teacher_groups" in out:
+            mg_clean, mg_ok = sanitize_teacher_target(tgt_mert_grp, mert_vm)
+            mert_ok_any = mert_ok_any | (mg_ok.any(dim=-1) if mg_ok.ndim > 1 else mg_ok)
+            pred_mg = out["mert_teacher_groups"] if mg_clean.ndim == 3 else out["mert_teacher_groups"].mean(dim=1)
+            l_mg = cosine_smooth_l1_loss(pred_mg, mg_clean, mask=mg_ok)
+            mert_terms.append(l_mg / self._angular_disp_scale("mert", mg_clean, mg_ok))
+        if tgt_mert_512 is not None and "mert_emb" in out:
+            ms_clean, ms_ok = sanitize_teacher_target(tgt_mert_512, mert_vm)
+            mert_ok_any = mert_ok_any | ms_ok
+            l_ms = cosine_smooth_l1_loss(out["mert_emb"], ms_clean, mask=ms_ok)
+            mert_terms.append(l_ms / self._angular_disp_scale("mert", ms_clean, ms_ok))
+        if mert_terms:
+            l_mert = sum(mert_terms) / float(len(mert_terms))
+            active_flags["mert"] = (mert_ok_any.float().sum() > 0.0).float()
+            valid_fracs["mert"] = float(mert_ok_any.float().mean().item())
+        else:
+            l_mert = zero
+            active_flags["mert"] = zero
+            valid_fracs["mert"] = 0.0
+
+        # 4. Full-mix OMAR-RQ (supports full (B, K, G, 1024), mean (B, K, 1024), or factorized K + G)
+        tgt_mix_raw = targets.get("omar_mix")
+        tgt_mix_k_raw = targets.get("omar_mix_k")
+        tgt_mix_g_raw = targets.get("omar_mix_g")
+        om_vm = targets.get("valid_omar_mix")
+        mix_pool_rel: torch.Tensor | None = None
+        mix_ok_item = torch.zeros(B, dtype=torch.bool, device=device)
+        if tgt_mix_raw is not None:
+            mx_clean, mx_ok = sanitize_teacher_target(tgt_mix_raw, om_vm)
+            if mx_clean.ndim == 4:
+                l_mix_raw = cosine_smooth_l1_loss(t_grp[:, 0], mx_clean, mask=mx_ok)
+                mix_pool_rel = mx_clean.mean(dim=(1, 2))
+                mix_ok_item = mx_ok.any(dim=(1, 2))
+            else:
+                l_mix_raw = cosine_smooth_l1_loss(t_mean[:, 0], mx_clean, mask=mx_ok)
+                mix_pool_rel = mx_clean.mean(dim=1)
+                mix_ok_item = mx_ok.any(dim=1)
+            l_mix = l_mix_raw / self._angular_disp_scale("mix_omar", mx_clean, mx_ok)
+            active_flags["mix_omar"] = (mx_ok.float().sum() > 0.0).float()
+            valid_fracs["mix_omar"] = float(mix_ok_item.float().mean().item())
+        elif tgt_mix_k_raw is not None:
+            mk_clean, mk_ok = sanitize_teacher_target(tgt_mix_k_raw, om_vm)
+            l_mk = cosine_smooth_l1_loss(t_mean[:, 0], mk_clean, mask=mk_ok)
+            l_mix_raw = l_mk
+            if tgt_mix_g_raw is not None:
+                mg_clean, mg_ok = sanitize_teacher_target(tgt_mix_g_raw, om_vm)
+                pred_mix_g = t_grp[:, 0].mean(dim=1)  # (B, G, 1024)
+                l_mg = cosine_smooth_l1_loss(pred_mix_g, mg_clean, mask=mg_ok)
+                l_mix_raw = 0.65 * l_mk + 0.35 * l_mg
+            mix_pool_rel = mk_clean.mean(dim=1)
+            mix_ok_item = mk_ok.any(dim=1)
+            l_mix = l_mix_raw / self._angular_disp_scale("mix_omar", mk_clean, mk_ok)
+            active_flags["mix_omar"] = (mk_ok.float().sum() > 0.0).float()
+            valid_fracs["mix_omar"] = float(mix_ok_item.float().mean().item())
+        else:
+            l_mix = zero
+            active_flags["mix_omar"] = zero
+            valid_fracs["mix_omar"] = 0.0
+
+        # 5. 4-stem OMAR-RQ + HTDemucs activity gates (with per-stem failure/non-vocal masking!)
+        tgt_stems_raw = targets.get("omar_stems")
+        tgt_act_raw = targets.get("stem_active")
+        valid_stems_item = targets.get("valid_omar_stems", targets.get("has_stems"))
+        stem_valid_mask = targets.get("stem_valid_mask")  # optional (B, 4) bool (e.g. non-vocal mask)
+        if tgt_stems_raw is not None and tgt_act_raw is not None:
+            act_clean, act_item_ok = sanitize_scalar_target(tgt_act_raw, targets.get("valid_stem_active", valid_stems_item))
+            if act_clean.ndim == 2:
+                act_k = act_clean.unsqueeze(1).expand(B, K, 4)
+                act_chunk = act_clean
+                act_ok_b = act_item_ok
+            else:
+                act_k = act_clean
+                act_chunk = act_clean.mean(dim=1)
+                act_ok_b = act_item_ok.all(dim=1)
+
+            if valid_stems_item is not None:
+                item_stem_ok = valid_stems_item.to(device=device, dtype=torch.bool) & act_ok_b
+            else:
+                item_stem_ok = act_ok_b
+
+            per_stem_ok = item_stem_ok[:, None].expand(B, 4)
+            if stem_valid_mask is not None:
+                per_stem_ok = per_stem_ok & stem_valid_mask.to(device=device, dtype=torch.bool)
+
+            st_clean, st_vec_ok = sanitize_teacher_target(tgt_stems_raw)
+            if st_clean.ndim == 4:
+                # (B, 4, G, 1024)
+                pred_stems = t_grp[:, 1:5].mean(dim=2)
+                st_mask = ((act_chunk > 0.1) & per_stem_ok).unsqueeze(-1).expand(B, 4, G) & st_vec_ok
+                l_stem_raw = cosine_smooth_l1_loss(pred_stems, st_clean, mask=st_mask)
+            elif st_clean.ndim == 5:
+                # (B, 4, K, G, 1024)
+                st_mask = ((act_k.transpose(1, 2) > 0.1) & per_stem_ok[:, :, None]).unsqueeze(-1).expand(B, 4, K, G) & st_vec_ok
+                l_stem_raw = cosine_smooth_l1_loss(t_grp[:, 1:5], st_clean, mask=st_mask)
+            else:
+                # (B, 4, 1024)
+                pred_stems = t_mean[:, 1:5].mean(dim=2)
+                st_mask = (act_chunk > 0.1) & per_stem_ok & st_vec_ok
+                l_stem_raw = cosine_smooth_l1_loss(pred_stems, st_clean, mask=st_mask)
+
+            l_stem = l_stem_raw / self._angular_disp_scale("stem_omar", st_clean, st_mask)
+            active_flags["stem_omar"] = (st_mask.float().sum() > 0.0).float()
+            valid_fracs["stem_omar"] = float(st_mask.float().mean().item())
+
+            # Per-stem RMS activity gate (masked by act_ok_b)
+            w_st = act_ok_b.float()[:, None, None]
+            denom_st = (w_st.sum() * float(K * 4)).clamp(min=1.0)
+            act_clamped = act_k.clamp(0.0, 1.0)
+            bce_gate = (
+                F.binary_cross_entropy_with_logits(out["stem_active_logits"].float(), act_clamped, reduction="none") * w_st
+            ).sum() / denom_st
+            mse_gate = (
+                F.mse_loss(out["stem_active"].float(), act_clamped, reduction="none") * w_st
+            ).sum() / denom_st
+            l_gate = 0.65 * bce_gate + 0.35 * mse_gate
+            active_flags["stem_gate"] = (act_ok_b.float().sum() > 0.0).float()
+            valid_fracs["stem_gate"] = float(act_ok_b.float().mean().item())
+        else:
+            l_stem = zero
+            l_gate = zero
+            active_flags["stem_omar"] = zero
+            active_flags["stem_gate"] = zero
+            valid_fracs["stem_omar"] = 0.0
+            valid_fracs["stem_gate"] = 0.0
+
+        # 6. Dynamics (16-d, dynamics[:, 8] = mix_db) + optional trajectory (6-d)
+        tgt_dyn_raw = targets.get("dynamics")
+        if tgt_dyn_raw is not None:
+            dyn_clean, dyn_ok = sanitize_scalar_target(tgt_dyn_raw, targets.get("valid_dynamics", targets.get("dynamics_mask")))
+            raw_dyn = F.smooth_l1_loss(out["dynamics_16"].float(), dyn_clean, beta=0.1, reduction="none").mean(dim=-1)
+            dm = dyn_ok.float()
+            l_dyn = (raw_dyn * dm).sum() / dm.sum().clamp(min=1.0)
+            active_flags["dynamics"] = (dm.sum() > 0.0).float()
+            valid_fracs["dynamics"] = float(dm.mean().item())
+        else:
+            l_dyn = zero
+            active_flags["dynamics"] = zero
+            valid_fracs["dynamics"] = 0.0
+
+        if "trajectory" in targets and targets["trajectory"] is not None:
+            tr_clean, tr_ok = sanitize_scalar_target(targets["trajectory"])
+            if bool(tr_ok.any().item()):
+                raw_tr = F.smooth_l1_loss(out["trajectory"].float(), tr_clean, beta=0.1, reduction="none").mean(dim=-1)
+                l_dyn = l_dyn + 0.5 * ((raw_tr * tr_ok.float()).sum() / tr_ok.float().sum().clamp(min=1.0))
+
+        # 7. Compact 256-d relational geometry preservation across valid teachers
+        compact_mix_pool = out["stream_compact"][:, 0].mean(dim=1).float()
+        rel_mask = torch.ones(B, dtype=torch.bool, device=device)
+        rel_parts: list[torch.Tensor] = []
+        if mu_clean is not None and int(mu_ok.sum().item()) >= 4:
+            rel_mask = rel_mask & mu_ok
+            rel_parts.append(("mulan", 0.70, mu_clean))
+        if c2_rel_vec is not None and int(c2_ok_any.sum().item()) >= 4:
+            rel_mask = rel_mask & c2_ok_any
+            rel_parts.append(("clap2", 0.65, c2_rel_vec))
+        if mix_pool_rel is not None and int(mix_ok_item.sum().item()) >= 4:
+            rel_mask = rel_mask & mix_ok_item
+            rel_parts.append(("omar", 0.50, mix_pool_rel))
+
+        if rel_parts and int(rel_mask.sum().item()) >= 4:
+            fused_list: list[torch.Tensor] = []
+            for _name, w_rel, vec in rel_parts:
+                v = vec[rel_mask].float()
+                if self.center_relational_teachers and v.shape[0] >= 4:
+                    v = v - v.mean(dim=0, keepdim=True)
+                fused_list.append(w_rel * F.normalize(v, dim=-1))
+            fused_teacher = torch.cat(fused_list, dim=-1)
+            l_rel = relational_affinity_loss(compact_mix_pool[rel_mask], fused_teacher, center_teacher=False)
+            active_flags["compact_rel"] = t_grp.new_ones(())
+            valid_fracs["compact_rel"] = float(rel_mask.float().mean().item())
+        else:
+            l_rel = zero
+            active_flags["compact_rel"] = zero
+            valid_fracs["compact_rel"] = 0.0
+
+        losses: dict[str, torch.Tensor] = {
+            "mulan": l_mulan,
+            "clap2": l_clap2,
+            "mert": l_mert,
+            "mix_omar": l_mix,
+            "stem_omar": l_stem,
+            "stem_gate": l_gate,
+            "compact_rel": l_rel,
+            "dynamics": l_dyn,
+        }
+        total, weights = self._combine(losses, active_flags=active_flags, return_metrics=return_metrics)
+
+        # Dispersive repulsion on active serving heads (prevents anisotropic cone collapse)
+        l_disp = zero
+        if self.dispersive_weight > 0.0 and B >= 4:
+            disp_parts = [
+                dispersive_loss(compact_mix_pool),
+                dispersive_loss(out["mulan_emb"]),
+                dispersive_loss(out["clap2_emb"]),
+                dispersive_loss(out["mert_emb"]),
+            ]
+            l_disp = sum(disp_parts) / float(len(disp_parts))
+            total = total + self.dispersive_weight * l_disp
+
+        if not return_metrics:
+            return total, {}
+        metrics: dict[str, float] = {f"loss_{k}": float(v.detach().item()) for k, v in losses.items()}
+        metrics["loss_dispersive"] = float(l_disp.detach().item())
+        w_sum = sum(weights.values()) or 1.0
+        for k in self.TEACHER_KEYS:
+            wk = weights.get(k, 0.0)
+            metrics[f"weight_{k}"] = wk
+            metrics[f"weight_share_{k}"] = wk / w_sum
+            metrics[f"valid_frac_{k}"] = valid_fracs.get(k, 0.0)
+        metrics["loss_total"] = float(total.detach().item())
+        return total, metrics
+
+
+# ---------------------------------------------------------------------------
+# 3. Non-Forgetting Stage-2 Loss & Step
+# ---------------------------------------------------------------------------
+
+
+class EncoderV2Stage2Loss(nn.Module):
+    """Non-forgetting Stage-2 CF loss: MRL d64/128/256 SigLIP 2 + FALCON on frozen acoustic heads.
+
+    Because the Stage-1 trunk is frozen (`model.enter_stage2_frozen_trunk()`), acoustic heads are
+    already bit-for-bit invariant (`max_abs_diff == 0.0`), so `anchor_weight = 0.0` (saving ~40%
+    Stage-2 compute) while `mulan_emb`/`clap2_emb`/`mert_emb` supply exact zero-cost FALCON
+    false-negative downweighting!
+    """
+
+    def __init__(
+        self,
+        *,
+        init_scale: float = 10.0,
+        init_bias: float = -4.0,
+        hard_neg_weight: float = 2.5,
+        dispersive_weight: float = 0.03,
+        falcon_thresh: float = 0.55,
+        falcon_alpha: float = 0.80,
+        svd_weight: float = 0.25,
+        mrl_dims: tuple[int, ...] = (64, 128, 256),
+        mrl_weights: tuple[float, ...] | None = None,
+    ):
+        super().__init__()
+        self.core = Stage2SigLIPTasteLoss(
+            init_scale=init_scale,
+            init_bias=init_bias,
+            hard_neg_weight=hard_neg_weight,
+            anchor_weight=0.0,
+            gram_anchor_weight=0.0,
+            dispersive_weight=dispersive_weight,
+            falcon_thresh=falcon_thresh,
+            falcon_alpha=falcon_alpha,
+            svd_weight=svd_weight,
+            mrl_dims=mrl_dims,
+            mrl_weights=mrl_weights,
+        )
+
+    def forward(
+        self,
+        out_a: dict[str, torch.Tensor],
+        out_b: dict[str, torch.Tensor],
+        *,
+        pair_weights: torch.Tensor | None = None,
+        artist_a: torch.Tensor | None = None,
+        artist_b: torch.Tensor | None = None,
+        idx_a: torch.Tensor | None = None,
+        idx_b: torch.Tensor | None = None,
+        y_matrix: torch.Tensor | None = None,
+        neg_weight_matrix: torch.Tensor | None = None,
+        extra_ignore_mask: torch.Tensor | None = None,
+        svd_target_a: torch.Tensor | None = None,
+        svd_target_b: torch.Tensor | None = None,
+        return_metrics: bool = True,
+    ) -> tuple[torch.Tensor, dict[str, float]]:
+        # Compute FALCON false-negative similarity directly from frozen Stage-1 acoustic embeddings
+        with torch.no_grad(), torch.amp.autocast(device_type=_amp_dev_type(out_a["cf_emb"]), enabled=False):
+            sim_parts: list[torch.Tensor] = []
+            for key in ("mulan_emb", "clap2_emb", "mert_emb"):
+                if key in out_a and key in out_b:
+                    za = F.normalize(out_a[key].detach().float(), dim=-1)
+                    zb = F.normalize(out_b[key].detach().float(), dim=-1)
+                    sim_parts.append(za @ zb.T)
+            audio_sim = (sum(sim_parts) / float(len(sim_parts))) if sim_parts else None
+
+        return self.core(
+            out_a,
+            out_b,
+            pair_weights=pair_weights,
+            artist_a=artist_a,
+            artist_b=artist_b,
+            idx_a=idx_a,
+            idx_b=idx_b,
+            y_matrix=y_matrix,
+            neg_weight_matrix=neg_weight_matrix,
+            audio_sim_matrix=audio_sim,
+            extra_ignore_mask=extra_ignore_mask,
+            anchor_a=None,
+            anchor_b=None,
+            svd_target_a=svd_target_a,
+            svd_target_b=svd_target_b,
+            return_metrics=return_metrics,
+        )
+
+
+# ---------------------------------------------------------------------------
+# 4. GPU SpecAugment + Commercial-Mastering Augs + Token-Drop Schedule
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class SpecAugmentConfig:
+    p_apply: float = 0.85
+    n_freq_masks: int = 2
+    max_freq_width: int = 16
+    n_time_masks: int = 2
+    max_time_width: int = 96
+    # Mask spectral channels (0..227: Mid-Mel + Side-Mel + CQT), keep 12 energy descriptors intact
+    n_spectral_channels: int = 228
+
+
+class FeatureSpecAugment(nn.Module):
+    """Fast GPU-vectorized SpecAugment on precomputed `(B, 240, T_frames)` frontend tensors."""
+
+    def __init__(self, cfg: SpecAugmentConfig | None = None):
+        super().__init__()
+        self.cfg = cfg or SpecAugmentConfig()
+
+    def forward(
+        self,
+        feats: torch.Tensor,
+        *,
+        generator: torch.Generator | None = None,
+    ) -> torch.Tensor:
+        if not self.training or self.cfg.p_apply <= 0.0:
+            return feats
+        B, C, T = feats.shape
+        device = feats.device
+        spec_c = min(C, int(self.cfg.n_spectral_channels))
+        out = feats.clone()
+
+        apply_mask = torch.rand(B, device=device, generator=generator) < float(self.cfg.p_apply)
+        if not bool(apply_mask.any().item()):
+            return out
+
+        c_idx = torch.arange(spec_c, device=device).view(1, spec_c, 1)
+        t_idx = torch.arange(T, device=device).view(1, 1, T)
+        keep = torch.ones((B, spec_c, T), dtype=torch.bool, device=device)
+
+        max_fw = min(int(self.cfg.max_freq_width), max(1, spec_c // 4))
+        for _ in range(int(self.cfg.n_freq_masks)):
+            w = torch.randint(0, max_fw + 1, (B, 1, 1), device=device, generator=generator)
+            f0 = torch.randint(0, max(1, spec_c - max_fw + 1), (B, 1, 1), device=device, generator=generator)
+            m = (c_idx >= f0) & (c_idx < (f0 + w))
+            keep = keep & (~(m & apply_mask.view(B, 1, 1)))
+
+        max_tw = min(int(self.cfg.max_time_width), max(1, T // 6))
+        for _ in range(int(self.cfg.n_time_masks)):
+            w = torch.randint(0, max_tw + 1, (B, 1, 1), device=device, generator=generator)
+            t0 = torch.randint(0, max(1, T - max_tw + 1), (B, 1, 1), device=device, generator=generator)
+            m = (t_idx >= t0) & (t_idx < (t0 + w))
+            keep = keep & (~(m & apply_mask.view(B, 1, 1)))
+
+        out[:, :spec_c, :] = torch.where(keep, out[:, :spec_c, :], torch.zeros_like(out[:, :spec_c, :]))
+        return out
+
+
+@dataclass
+class CommercialMasteringAugConfig:
+    """Commercial-mastering waveform augmentations: LUFS gain, limiter, EQ tilt, codec, stereo."""
+
+    sample_rate: int = SAMPLE_RATE
+    p_loudness_limiter: float = 0.65
+    loudness_db_range: tuple[float, float] = (-6.0, 6.0)
+    limiter_drive_db_range: tuple[float, float] = (0.0, 4.0)
+    p_eq_tilt: float = 0.55
+    eq_tilt_db_range: tuple[float, float] = (-4.5, 4.5)
+    p_codec: float = 0.55
+    bitrates_kbps: tuple[int, ...] = tuple(sorted(CODEC_PROFILES.keys()))
+    p_stereo_jitter: float = 0.45
+    p_mono_fold: float = 0.25
+
+
+class CommercialMasteringAugmentor:
+    """Pure-PyTorch commercial-mastering waveform augmentor (LUFS / EQ / limiter / codec)."""
+
+    def __init__(self, cfg: CommercialMasteringAugConfig | None = None, seed: int = 7):
+        self.cfg = cfg or CommercialMasteringAugConfig()
+        self.gen = torch.Generator(device="cpu")
+        self.gen.manual_seed(int(seed))
+
+    def _u(self, lo: float, hi: float) -> float:
+        return lo + (hi - lo) * float(torch.rand(1, generator=self.gen).item())
+
+    def _p(self, prob: float) -> bool:
+        return float(torch.rand(1, generator=self.gen).item()) < float(prob)
+
+    def __call__(self, audio: torch.Tensor) -> torch.Tensor:
+        """Apply commercial-mastering augmentations to `(B, 2, T)` float tensor on CPU or GPU."""
+        c = self.cfg
+        x = audio.float()
+        if x.ndim == 2:
+            x = x.unsqueeze(0)
+            unbatched = True
+        else:
+            unbatched = False
+
+        outs: list[torch.Tensor] = []
+        for i in range(x.shape[0]):
+            xi = x[i]
+            if self._p(c.p_codec):
+                bi = int(torch.randint(0, len(c.bitrates_kbps), (1,), generator=self.gen).item())
+                xi = simulate_lossy_codec(xi, bitrate_kbps=c.bitrates_kbps[bi], sample_rate=c.sample_rate)
+            if self._p(c.p_eq_tilt):
+                xi = apply_eq_tilt(xi, tilt_db=self._u(*c.eq_tilt_db_range), sample_rate=c.sample_rate)
+            if self._p(c.p_mono_fold):
+                xi = apply_stereo_width_jitter(xi, width=0.0)
+            elif self._p(c.p_stereo_jitter):
+                xi = apply_stereo_width_jitter(xi, width=self._u(0.45, 1.35))
+            if self._p(c.p_loudness_limiter):
+                gain_db = self._u(*c.loudness_db_range)
+                drive_db = self._u(*c.limiter_drive_db_range)
+                # Mastering drive + soft-clip brickwall ceiling, then trim back by drive_db
+                driven = apply_loudness_jitter(xi, gain_db=gain_db + drive_db, soft_limit=True)
+                xi = driven * math.pow(10.0, -drive_db / 20.0)
+            outs.append(xi)
+
+        y = torch.stack(outs, dim=0).to(dtype=audio.dtype)
+        return y.squeeze(0) if unbatched else y
+
+
+def compute_active_drop_ratio(
+    step: int,
+    total_steps: int,
+    base_drop_ratio: float,
+    *,
+    unmasked_tail_frac: float = 0.15,
+) -> float:
+    """Return `base_drop_ratio` for `[0, 1 - tail_frac)` and `0.0` during the final unmasked tail."""
+    tot = max(1, int(total_steps))
+    tail_frac = min(0.5, max(0.0, float(unmasked_tail_frac)))
+    tail_start = int(math.floor(tot * (1.0 - tail_frac)))
+    if int(step) >= tail_start:
+        return 0.0
+    return float(base_drop_ratio)
+
+
+def in_raw_audio_parity_tail(
+    step: int,
+    total_steps: int,
+    *,
+    tail_frac: float = 0.15,
+) -> bool:
+    """True during the final 15% unmasked / raw-audio parity tail."""
+    tot = max(1, int(total_steps))
+    tf = min(0.5, max(0.0, float(tail_frac)))
+    return int(step) >= int(math.floor(tot * (1.0 - tf)))
+
+
+# ---------------------------------------------------------------------------
+# 5. Optimizer, Train Steps & Exact Checkpoint Save / Resume
+# ---------------------------------------------------------------------------
+
+
+def build_v2_adamw(
+    model: EncoderV2Base,
+    criterion: nn.Module | None,
+    *,
+    lr: float = 3e-4,
+    weight_decay: float = 0.05,
+    betas: tuple[float, float] = (0.9, 0.95),
+    eps: float = 1e-8,
+    fused: bool | None = None,
+    stage: str = "stage1",
+) -> torch.optim.AdamW:
+    """Construct `AdamW(fused=True)` on CUDA (CPU-safe fallback) with exact Stage-1/2 param groups."""
+    if stage == "stage2" and not model.stage2_frozen_trunk:
+        model.enter_stage2_frozen_trunk()
+    groups = build_adamw_param_groups(model, criterion, lr=lr, weight_decay=weight_decay, cautious=False)
+    any_cuda = any(p.is_cuda for g in groups for p in g["params"])
+    use_fused = any_cuda if fused is None else (bool(fused) and any_cuda)
+    return torch.optim.AdamW(groups, lr=lr, betas=betas, eps=eps, fused=use_fused)
+
+
+def stage1_v2_train_step(
+    model: EncoderV2Base,
+    criterion: EncoderV2Stage1Loss,
+    optimizer: torch.optim.Optimizer,
+    *,
+    targets: dict[str, torch.Tensor],
+    audio: torch.Tensor | None = None,
+    feats: torch.Tensor | None = None,
+    aux_stats: torch.Tensor | None = None,
+    spec_aug: FeatureSpecAugment | None = None,
+    scheduler: torch.optim.lr_scheduler.LRScheduler | None = None,
+    ema: ModelEMA | None = None,
+    grad_clip: float = 1.0,
+    amp_dtype: torch.dtype | None = None,
+) -> dict[str, float]:
+    """Run one Stage-1 distillation step from either raw audio OR precomputed `(feats, aux_stats)`."""
+    model.train()
+    optimizer.zero_grad(set_to_none=True)
+    dev_t = audio if audio is not None else feats
+    assert dev_t is not None, "Either audio or (feats, aux_stats) must be supplied"
+    dev_type = _amp_dev_type(dev_t)
+    use_amp = amp_dtype is not None and dev_type == "cuda"
+
+    with torch.amp.autocast(device_type=dev_type, dtype=amp_dtype or torch.bfloat16, enabled=use_amp):
+        if feats is not None and aux_stats is not None:
+            f_in = spec_aug(feats) if spec_aug is not None else feats
+            out = model.forward_features(f_in, aux_stats, return_teacher=True)
+        else:
+            assert audio is not None
+            out = model(audio, return_teacher=True)
+        loss, metrics = criterion(out, targets)
+
+    loss.backward()
+    if grad_clip > 0.0:
+        params = [p for p in model.parameters() if p.requires_grad] + [
+            p for p in criterion.parameters() if p.requires_grad
+        ]
+        grad_norm = float(torch.nn.utils.clip_grad_norm_(params, grad_clip).item())
+        metrics["grad_norm"] = grad_norm
+    optimizer.step()
+    if scheduler is not None:
+        scheduler.step()
+    if ema is not None:
+        metrics["ema_decay"] = float(ema.update(model))
+    return metrics
+
+
+def stage2_v2_train_step(
+    model: EncoderV2Base,
+    criterion: EncoderV2Stage2Loss,
+    optimizer: torch.optim.Optimizer,
+    *,
+    audio_a: torch.Tensor | None = None,
+    audio_b: torch.Tensor | None = None,
+    feats_a: torch.Tensor | None = None,
+    aux_a: torch.Tensor | None = None,
+    feats_b: torch.Tensor | None = None,
+    aux_b: torch.Tensor | None = None,
+    pair_weights: torch.Tensor | None = None,
+    artist_a: torch.Tensor | None = None,
+    artist_b: torch.Tensor | None = None,
+    idx_a: torch.Tensor | None = None,
+    idx_b: torch.Tensor | None = None,
+    y_matrix: torch.Tensor | None = None,
+    neg_weight_matrix: torch.Tensor | None = None,
+    svd_target_a: torch.Tensor | None = None,
+    svd_target_b: torch.Tensor | None = None,
+    scheduler: torch.optim.lr_scheduler.LRScheduler | None = None,
+    grad_clip: float = 1.0,
+    amp_dtype: torch.dtype | None = None,
+) -> dict[str, float]:
+    """Run one non-forgetting Stage-2 CF step (strictly frozen Stage-1 trunk)."""
+    if not model.stage2_frozen_trunk:
+        model.enter_stage2_frozen_trunk()
+    model.train()  # keeps Stage-1 modules in .eval() and trains ONLY cf_branch
+    optimizer.zero_grad(set_to_none=True)
+    need_svd = svd_target_a is not None and svd_target_b is not None
+
+    dev_t = audio_a if audio_a is not None else feats_a
+    assert dev_t is not None, "Either (audio_a, audio_b) or (feats_a, aux_a, feats_b, aux_b) required"
+    dev_type = _amp_dev_type(dev_t)
+    use_amp = amp_dtype is not None and dev_type == "cuda"
+
+    with torch.amp.autocast(device_type=dev_type, dtype=amp_dtype or torch.bfloat16, enabled=use_amp):
+        if feats_a is not None and aux_a is not None and feats_b is not None and aux_b is not None:
+            out_a = model.forward_features(feats_a, aux_a, return_teacher=need_svd)
+            out_b = model.forward_features(feats_b, aux_b, return_teacher=need_svd)
+        else:
+            assert audio_a is not None and audio_b is not None
+            out_a = model(audio_a, return_teacher=need_svd)
+            out_b = model(audio_b, return_teacher=need_svd)
+
+        loss, metrics = criterion(
+            out_a,
+            out_b,
+            pair_weights=pair_weights,
+            artist_a=artist_a,
+            artist_b=artist_b,
+            idx_a=idx_a,
+            idx_b=idx_b,
+            y_matrix=y_matrix,
+            neg_weight_matrix=neg_weight_matrix,
+            svd_target_a=svd_target_a,
+            svd_target_b=svd_target_b,
+        )
+
+    loss.backward()
+    if grad_clip > 0.0:
+        params = model.stage2_trainable_parameters() + [
+            p for p in criterion.parameters() if p.requires_grad
+        ]
+        metrics["grad_norm"] = float(torch.nn.utils.clip_grad_norm_(params, grad_clip).item())
+    optimizer.step()
+    if scheduler is not None:
+        scheduler.step()
+    return metrics
+
+
+def _capture_rng_state() -> dict[str, Any]:
+    state: dict[str, Any] = {
+        "python": random.getstate(),
+        "numpy": np.random.get_state(),
+        "torch_cpu": torch.get_rng_state(),
+    }
+    if torch.cuda.is_available():
+        state["torch_cuda"] = torch.cuda.get_rng_state_all()
+    return state
+
+
+def _restore_rng_state(state: dict[str, Any] | None) -> None:
+    if not state:
+        return
+    if "python" in state:
+        random.setstate(state["python"])
+    if "numpy" in state:
+        np.random.set_state(state["numpy"])
+    if "torch_cpu" in state:
+        t = state["torch_cpu"]
+        if isinstance(t, torch.Tensor):
+            torch.set_rng_state(t.cpu().to(torch.uint8))
+    if "torch_cuda" in state and torch.cuda.is_available():
+        torch.cuda.set_rng_state_all([s.cpu().to(torch.uint8) for s in state["torch_cuda"]])
+
+
+def save_v2_checkpoint(
+    path: str | Path,
+    *,
+    model: EncoderV2Base,
+    optimizer: torch.optim.Optimizer | None = None,
+    scheduler: torch.optim.lr_scheduler.LRScheduler | None = None,
+    criterion: nn.Module | None = None,
+    ema: ModelEMA | None = None,
+    step: int = 0,
+    stage: str = "stage1",
+    extra: dict[str, Any] | None = None,
+) -> Path:
+    """Atomically save a full resumable `encoder_v2` checkpoint (weights, opt, sched, EMA, RNG)."""
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    # Unwrap torch.compile `_orig_mod` transparently if compiled
+    raw_model = getattr(model, "_orig_mod", model)
+    payload: dict[str, Any] = {
+        "schema_version": "encoder_v2_ckpt_v1",
+        "step": int(step),
+        "stage": str(stage),
+        "stage2_frozen_trunk": bool(raw_model.stage2_frozen_trunk),
+        "drop_ratio": float(raw_model.drop_ratio),
+        "cfg": raw_model.cfg.to_dict(),
+        "model_state": {k: v.detach().cpu() for k, v in raw_model.state_dict().items()},
+        "optimizer_state": optimizer.state_dict() if optimizer is not None else None,
+        "scheduler_state": scheduler.state_dict() if scheduler is not None else None,
+        "criterion_state": criterion.state_dict() if criterion is not None else None,
+        "ema_state": ema.state_dict() if ema is not None else None,
+        "rng_state": _capture_rng_state(),
+        "extra": dict(extra or {}),
+    }
+    tmp = p.with_name(f".tmp_{os.getpid()}_{p.name}")
+    torch.save(payload, tmp)
+    os.replace(tmp, p)
+    return p
+
+
+def load_v2_checkpoint(
+    path: str | Path,
+    *,
+    model: EncoderV2Base,
+    optimizer: torch.optim.Optimizer | None = None,
+    scheduler: torch.optim.lr_scheduler.LRScheduler | None = None,
+    criterion: nn.Module | None = None,
+    ema: ModelEMA | None = None,
+    restore_rng: bool = True,
+    map_location: str | torch.device = "cpu",
+) -> dict[str, Any]:
+    """Load an `encoder_v2` checkpoint and restore exact model/opt/sched/EMA/RNG states."""
+    ckpt = torch.load(Path(path), map_location=map_location, weights_only=False)
+    raw_model = getattr(model, "_orig_mod", model)
+    raw_model.load_state_dict(ckpt["model_state"], strict=True)
+    if ckpt.get("stage2_frozen_trunk", False):
+        raw_model.enter_stage2_frozen_trunk()
+    else:
+        raw_model.exit_stage2_frozen_trunk()
+        if "drop_ratio" in ckpt:
+            raw_model.set_drop_ratio(float(ckpt["drop_ratio"]))
+    if optimizer is not None and ckpt.get("optimizer_state") is not None:
+        optimizer.load_state_dict(ckpt["optimizer_state"])
+    if scheduler is not None and ckpt.get("scheduler_state") is not None:
+        scheduler.load_state_dict(ckpt["scheduler_state"])
+    if criterion is not None and ckpt.get("criterion_state") is not None:
+        criterion.load_state_dict(ckpt["criterion_state"])
+    if ema is not None and ckpt.get("ema_state") is not None:
+        ema.load_state_dict(ckpt["ema_state"])
+    if restore_rng:
+        _restore_rng_state(ckpt.get("rng_state"))
+    return {
+        "step": int(ckpt.get("step", 0)),
+        "stage": str(ckpt.get("stage", "stage1")),
+        "cfg": ckpt.get("cfg", {}),
+        "extra": ckpt.get("extra", {}),
+    }
+
+
+__all__ = [
+    "CommercialMasteringAugConfig",
+    "CommercialMasteringAugmentor",
+    "EncoderV2Stage1Loss",
+    "EncoderV2Stage2Loss",
+    "FeatureSpecAugment",
+    "ModelEMA",
+    "SpecAugmentConfig",
+    "build_v2_adamw",
+    "build_wsd_lr_lambda",
+    "build_wsd_scheduler",
+    "compute_active_drop_ratio",
+    "in_raw_audio_parity_tail",
+    "load_v2_checkpoint",
+    "sanitize_scalar_target",
+    "sanitize_teacher_target",
+    "save_v2_checkpoint",
+    "stage1_v2_train_step",
+    "stage2_v2_train_step",
+]

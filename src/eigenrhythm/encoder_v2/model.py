@@ -1,0 +1,1224 @@
+"""Wave 3 `encoder_v2` `base` Production Model (`#550`).
+
+Implements the promoted `hybrid_diffv2_drop45` foundation audio encoder (~115-135M serving params)
+with modular `#580` architecture hooks, promoted `#573` multi-teacher readout heads, a strictly
+non-forgetting Stage-2 CF adapter branch, and zero-parameter external-STFT ONNX serving parity.
+
+Key components:
+  1. **Stateless Frontend**: `StereoMultiResFrontend` (0 learned parameters, exact PocketFFT parity).
+  2. **Promoted Trunk (`hybrid_diffv2_drop45`)**:
+     - `FreqTimeConv2dStem` (`240 -> d_model`, stride 6 -> 240 tokens / 15s, 480 tokens / 30s)
+     - Early local `ConvNeXt1DBlock` layers (full unmasked sequence before token dropping)
+     - Upper Pure RoPE `DIFF V2` Transformer stack (`PureRoPEDiffV2Block`) with stratified
+       AudioMAE random token dropping (`drop_ratio`, exact RoPE `pos_ids`) + 15% unmasked tail
+     - Modular `#580` config hooks:
+         * `use_qk_norm: bool` (per-head RMSNorm QK-Norm in `DiffV2Attention`)
+         * `drop_ratio: float` (AudioMAE upper-stack token drop ratio, default `0.45`)
+         * `use_block_attnres: bool` (optional Wave 2B A15a `BlockAttnResGate` residual routing)
+         * `loop_upper_repeats: int` (optional Wave 2B A12 weight-shared looped upper core with
+           per-loop `LoopStepLoRAAdapter` specialization; `1` = standard unshared stack)
+     - `PerHeadLayerWeighting` across all effective trunk layers per acoustic head family.
+  3. **Multi-Query / Per-Stem Cross-Attention Readout + `#573` Promoted Teacher Heads**:
+     - `MultiQueryStemCrossAttention`: multi-head per-stem cross-attention over `K=6` temporal
+       windows producing `stream_compact (B, 5, K, 256)` (`mix, drums, bass, other, vocals`)
+       and dedicated `stem_active (B, K, 4)` gate logits/probabilities.
+     - Promoted `#573` acoustic heads:
+         * `mulan_emb (B, 512)` -> `MuQ-MuLan`
+         * `clap2_emb (B, 512)` + Stage-1 `clap2_mid_teacher (B, 1024)` -> `CLAP2-L` `[7,8,9,10]` + EP/ALF
+         * `mert_emb (B, 512)` + Stage-1 `mert_teacher_ep_alf (B, 1024)` + `mert_teacher_groups (B, 3, 1024)`
+           -> `MERT-v2-30s` + EP/ALF
+         * `stream_teacher_groups (B, 5, K, 3, 1024)` + `stream_teacher (B, 5, K, 1024)`
+           -> `OMAR-RQ` + `htdemucs_ft` stems
+     - `dynamics_16 (B, 16)` (preserving `dynamics[:, 8] = mix_db`) + `trajectory (B, 6)`.
+  4. **Non-Forgetting Stage-2 CF Branch (`Stage2NonForgettingCFBranch`)**:
+     - Sits strictly downstream of the frozen Stage-1 trunk with its own `PerHeadLayerWeighting`,
+       residual LoRA bottleneck adapter stack (`CFResidualLoRAAdapter`), `AttentiveStatsPool`,
+       and Matryoshka (`MRL`) `d64/128/256` `cf_head`.
+     - Calling `enter_stage2_frozen_trunk()` freezes every Stage-1 parameter and locks Stage-1
+       modules in `.eval()` mode, mathematically guaranteeing `max_abs_diff == 0.0` (100.0%
+       preservation) on `mulan_emb`, `clap2_emb`, `mert_emb`, `stream_compact`, `stem_active`,
+       `dynamics_16`, and `trajectory` across arbitrary Stage-2 optimization steps.
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import asdict, dataclass
+
+import torch
+import torch.nn.functional as F
+from torch import nn
+
+from eigenrhythm.encoder_v1.frontend import (
+    CHUNK_SAMPLES,
+    FUSED_N_FFT,
+    HOP_LENGTH,
+    SAMPLE_RATE,
+    StereoMultiResFrontend,
+)
+from eigenrhythm.encoder_v1.model import (
+    MRL_CF_DIMS,
+    AttentiveStatsPool,
+    FreqTimeConv2dStem,
+    MERTTeacherProjector,
+    PerHeadLayerWeighting,
+    RMSNorm,
+    TeacherDistillProjector,
+    _build_rope_cache,
+    extract_mrl_prefixes,
+)
+from eigenrhythm.encoder_v2.backbone import (
+    ConvNeXt1DBlock,
+    PureRoPEDiffV2Block,
+    gather_sequence_tokens,
+    sample_token_drop_indices,
+)
+
+ONNX_V2_INPUT_NAMES: tuple[str, ...] = ("feats", "aux_stats")
+ONNX_V2_OUTPUT_NAMES: tuple[str, ...] = (
+    "stream_compact",
+    "stem_active",
+    "mulan_emb",
+    "clap2_emb",
+    "mert_emb",
+    "cf_emb",
+    "dynamics_16",
+    "trajectory",
+)
+
+
+class BlockAttnResGate(nn.Module):
+    """Wave 2B A15a Block AttnRes cross-block attention gate (`#580` modular hook)."""
+
+    def __init__(self, d_model: int):
+        super().__init__()
+        self.d_model = int(d_model)
+        self.norm = RMSNorm(self.d_model)
+        self.q_proj = nn.Linear(self.d_model, self.d_model, bias=False)
+        self.scale = 1.0 / math.sqrt(float(self.d_model))
+        self.alpha = nn.Parameter(torch.full((1,), 0.2, dtype=torch.float32))
+
+    def forward(self, cur_h: torch.Tensor, prev_blocks: list[torch.Tensor]) -> torch.Tensor:
+        q = self.q_proj(self.norm(cur_h))  # (B, T, D)
+        stack_k = torch.stack(prev_blocks, dim=2)  # (B, T, P, D)
+        scores = (q.unsqueeze(2) * stack_k).sum(dim=-1) * self.scale  # (B, T, P)
+        w = torch.softmax(scores, dim=-1)  # (B, T, P)
+        agg = (w.unsqueeze(-1) * stack_k).sum(dim=2)  # (B, T, D)
+        return cur_h + self.alpha.to(cur_h.dtype) * agg
+
+
+class LoopStepLoRAAdapter(nn.Module):
+    """Per-loop lightweight residual LoRA specialization for looped upper stacks (`#580` hook)."""
+
+    def __init__(self, d_model: int, rank: int = 16):
+        super().__init__()
+        r = max(4, int(rank))
+        self.norm = RMSNorm(d_model)
+        self.down = nn.Linear(d_model, r, bias=False)
+        self.up = nn.Linear(r, d_model, bias=False)
+        nn.init.normal_(self.up.weight, mean=0.0, std=0.02)
+        # Non-zero init ensures live step-1 gradients for Gate 4 neural health
+        self.scale = nn.Parameter(torch.full((1,), 0.1, dtype=torch.float32))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        h = self.up(F.silu(self.down(self.norm(x))))
+        return x + self.scale.to(x.dtype) * h
+
+
+class MultiQueryStemCrossAttention(nn.Module):
+    """Multi-head per-stem cross-attention readout over `K` temporal segments (ONNX-safe).
+
+    Each learned query (`mix, drums, bass, other, vocals` or 4 stems for gating) performs
+    multi-head cross-attention against all tokens within each temporal segment `(B, K, W, D)`
+    to produce `(B, n_queries, K, D)` with zero custom ops and exact ONNX parity.
+    """
+
+    def __init__(
+        self,
+        d_model: int,
+        n_queries: int,
+        n_heads: int = 4,
+        dropout: float = 0.0,
+    ):
+        super().__init__()
+        if d_model % n_heads != 0:
+            raise ValueError(f"d_model={d_model} must be divisible by n_heads={n_heads}")
+        self.d_model = int(d_model)
+        self.n_queries = int(n_queries)
+        self.n_heads = int(n_heads)
+        self.head_dim = self.d_model // self.n_heads
+        self.scale = 1.0 / math.sqrt(float(self.head_dim))
+
+        self.queries = nn.Parameter(torch.randn(self.n_queries, self.d_model) / math.sqrt(float(self.d_model)))
+        self.norm_kv = RMSNorm(self.d_model)
+        self.q_proj = nn.Linear(self.d_model, self.d_model)
+        self.k_proj = nn.Linear(self.d_model, self.d_model)
+        self.v_proj = nn.Linear(self.d_model, self.d_model)
+        self.out_proj = nn.Linear(self.d_model, self.d_model)
+        self.attn_drop = nn.Dropout(float(dropout))
+
+    def forward(self, h_seg: torch.Tensor) -> torch.Tensor:
+        """Cross-attend `(B, K, W, D)` -> `(B, n_queries, K, D)`."""
+        B, K, W, D = h_seg.shape
+        H, Dh = self.n_heads, self.head_dim
+        Q = self.n_queries
+
+        kv = self.norm_kv(h_seg)
+        # Queries: (Q, D) -> (1, 1, H, Q, Dh) -> (B, K, H, Q, Dh)
+        q = self.q_proj(self.queries).reshape(1, 1, Q, H, Dh).permute(0, 1, 3, 2, 4)
+        k = self.k_proj(kv).reshape(B, K, W, H, Dh).permute(0, 1, 3, 2, 4)
+        v = self.v_proj(kv).reshape(B, K, W, H, Dh).permute(0, 1, 3, 2, 4)
+
+        logits = torch.matmul(q, k.transpose(-2, -1)) * self.scale  # (B, K, H, Q, W)
+        w = self.attn_drop(torch.softmax(logits, dim=-1))
+        out = torch.matmul(w, v)  # (B, K, H, Q, Dh)
+        out = out.permute(0, 3, 1, 2, 4).reshape(B, Q, K, D)
+        return self.out_proj(out)
+
+
+class CFResidualLoRAAdapterBlock(nn.Module):
+    """Residual LoRA bottleneck + local depthwise mixing adapter strictly inside Stage-2 CF branch."""
+
+    def __init__(self, d_model: int, rank: int = 64, dropout: float = 0.1):
+        super().__init__()
+        r = max(8, int(rank))
+        self.norm1 = RMSNorm(d_model)
+        self.down = nn.Linear(d_model, r, bias=False)
+        self.act = nn.SiLU()
+        self.dw = nn.Conv1d(r, r, kernel_size=7, padding=3, groups=r)
+        self.drop = nn.Dropout(float(dropout))
+        self.up = nn.Linear(r, d_model, bias=False)
+        nn.init.normal_(self.up.weight, mean=0.0, std=0.02)
+        self.alpha = nn.Parameter(torch.full((1,), 0.2, dtype=torch.float32))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        h = self.act(self.down(self.norm1(x)))
+        h = h + self.dw(h.transpose(1, 2)).transpose(1, 2)
+        h = self.up(self.drop(self.act(h)))
+        return x + self.alpha.to(x.dtype) * h
+
+
+class Stage2NonForgettingCFBranch(nn.Module):
+    """Isolated Stage-2 CF branch: reads frozen multi-layer trunk + acoustic heads without mutating them.
+
+    Produces Matryoshka (`MRL`) nested `[64, 128, 256]` `cf_emb` (and optional training-only `cf_svd`)
+    while preserving 100.0% (`max_abs_diff == 0.0`) of Stage-1 acoustic `mulan`, `clap2`, `mert`,
+    `stream_compact`, `stem_active`, `dynamics_16`, and `trajectory` outputs.
+    """
+
+    def __init__(
+        self,
+        *,
+        d_model: int,
+        n_total_layers: int,
+        n_streams: int,
+        compact_dim: int,
+        mulan_dim: int,
+        clap2_dim: int,
+        mert_dim: int,
+        cf_dim: int = 256,
+        adapter_layers: int = 2,
+        adapter_rank: int = 64,
+        dropout: float = 0.1,
+        use_layer_weighting: bool = True,
+        with_svd_head: bool = True,
+        svd_dim: int = 64,
+    ):
+        super().__init__()
+        self.use_layer_weighting = bool(use_layer_weighting)
+        self.layer_w_cf = PerHeadLayerWeighting(n_total_layers) if self.use_layer_weighting else None
+        self.in_norm = RMSNorm(d_model)
+        self.adapters = nn.ModuleList([
+            CFResidualLoRAAdapterBlock(d_model, rank=adapter_rank, dropout=dropout)
+            for _ in range(max(1, int(adapter_layers)))
+        ])
+        self.out_norm = RMSNorm(d_model)
+        self.pool_cf = AttentiveStatsPool(d_model)
+
+        # Fuse pooled adapted sequence + frozen acoustic embeddings + stream/stem summaries
+        cf_in = 2 * d_model + n_streams * compact_dim + mulan_dim + clap2_dim + mert_dim + 4
+        hidden = max(512, d_model)
+        self.cf_head = nn.Sequential(
+            RMSNorm(cf_in),
+            nn.Linear(cf_in, hidden),
+            nn.SiLU(),
+            nn.Dropout(float(dropout)),
+            nn.Linear(hidden, cf_dim),
+        )
+        self.svd_head: nn.Linear | None = nn.Linear(cf_dim, svd_dim, bias=False) if with_svd_head else None
+
+    def forward(
+        self,
+        stacked_layers: torch.Tensor,
+        last_hidden: torch.Tensor,
+        *,
+        stream_compact: torch.Tensor,
+        stem_active_chunk: torch.Tensor,
+        mulan_emb: torch.Tensor,
+        clap2_emb: torch.Tensor,
+        mert_emb: torch.Tensor,
+        detach_trunk: bool = False,
+        return_svd: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        if detach_trunk:
+            stacked_layers = stacked_layers.detach()
+            last_hidden = last_hidden.detach()
+            stream_compact = stream_compact.detach()
+            stem_active_chunk = stem_active_chunk.detach()
+            mulan_emb = mulan_emb.detach()
+            clap2_emb = clap2_emb.detach()
+            mert_emb = mert_emb.detach()
+
+        h = self.layer_w_cf(stacked_layers) if self.layer_w_cf is not None else last_hidden
+        h = self.in_norm(h)
+        for blk in self.adapters:
+            h = blk(h)
+        h = self.out_norm(h)
+        g_cf = self.pool_cf(h)
+
+        B = g_cf.shape[0]
+        stream_summary = stream_compact.mean(dim=2).reshape(B, -1)
+        cf_in = torch.cat(
+            [g_cf, stream_summary, mulan_emb, clap2_emb, mert_emb, stem_active_chunk],
+            dim=-1,
+        )
+        cf_emb = F.normalize(self.cf_head(cf_in), dim=-1)
+        cf_svd = (
+            F.normalize(self.svd_head(cf_emb), dim=-1)
+            if (return_svd and self.svd_head is not None)
+            else None
+        )
+        return cf_emb, cf_svd
+
+
+@dataclass
+class EncoderV2BaseConfig:
+    """Production `encoder_v2` `base`-only config with modular `#580` ablation hooks.
+
+    Default `.base()` preset targets ~124M serving parameters (inside the 115-135M window)
+    using the `#579` promoted `hybrid_diffv2_drop45` trunk.
+    """
+
+    tier: str = "base"
+    backbone_type: str = "hybrid_diffv2_drop45"
+    arch_version: str = "v2.1-w3-base"
+    sample_rate: int = SAMPLE_RATE
+    hop_length: int = HOP_LENGTH
+    chunk_samples: int = CHUNK_SAMPLES
+    n_fft: int = FUSED_N_FFT
+
+    # Stateless frontend dimensions (0 learned parameters)
+    n_mels_mid: int = 96
+    n_mels_side: int = 48
+    n_cqt_bins: int = 84
+    n_energy_feats: int = 12
+    stem_c2d: int = 32
+    stem_c_aux: int = 96
+
+    # Promoted hybrid_diffv2_drop45 base trunk (~124M serving params)
+    d_model: int = 768
+    n_early_layers: int = 2
+    n_layers: int = 12
+    n_heads: int = 12
+    n_kv_heads: int | None = 12
+    ffn_dim: int = 2048
+    early_ffn_dim: int = 2048
+    conv_kernel: int = 15
+    dropout: float = 0.1
+    max_seq_len: int = 1024
+    use_layer_weighting: bool = True
+
+    # ---- Modular `#580` Architecture Hooks (drop-in ready before final launch gate) ----
+    use_qk_norm: bool = True
+    drop_ratio: float = 0.45
+    use_block_attnres: bool = False
+    attnres_block_size: int = 2
+    loop_upper_repeats: int = 1
+    loop_entry_layers: int = 2
+    loop_exit_layers: int = 2
+    loop_lora_rank: int = 16
+    stratified_segment_drop: bool = True
+
+    # Multi-query / per-stem cross-attention readout + serving dims
+    readout_heads: int = 4
+    temporal_k: int = 6
+    n_streams: int = 5
+    compact_dim: int = 256
+    mulan_dim: int = 512
+    clap2_dim: int = 512
+    mert_dim: int = 512
+    cf_dim: int = 256
+    mrl_dims: tuple[int, ...] = MRL_CF_DIMS
+    dynamics_dim: int = 16
+    trajectory_dim: int = 6
+
+    # Non-forgetting Stage-2 CF adapter branch
+    cf_adapter_layers: int = 2
+    cf_adapter_rank: int = 64
+
+    # Stage-1 promoted `#573` teacher projection dims (training-only, excluded from ONNX)
+    teacher_omar_dim: int = 1024
+    teacher_n_groups: int = 3
+    teacher_mert_dim: int = 1024
+    teacher_mert_groups: int = 3
+    teacher_clap2_mid_dim: int = 1024
+    svd_dim: int = 64
+    with_teacher_heads: bool = True
+
+    def __post_init__(self) -> None:
+        if self.tier != "base":
+            raise ValueError(f"encoder_v2 production pipeline is base-only (got tier={self.tier!r})")
+        if self.n_kv_heads is None:
+            self.n_kv_heads = self.n_heads
+        if self.n_heads % self.n_kv_heads != 0:
+            raise ValueError(f"n_heads={self.n_heads} must be divisible by n_kv_heads={self.n_kv_heads}")
+        if self.d_model % self.n_heads != 0:
+            raise ValueError(f"d_model={self.d_model} must be divisible by n_heads={self.n_heads}")
+        if self.d_model % self.readout_heads != 0:
+            raise ValueError(f"d_model={self.d_model} must be divisible by readout_heads={self.readout_heads}")
+        if not (0.0 <= float(self.drop_ratio) < 1.0):
+            raise ValueError(f"drop_ratio must be in [0.0, 1.0), got {self.drop_ratio}")
+        if int(self.loop_upper_repeats) < 1:
+            raise ValueError(f"loop_upper_repeats must be >= 1, got {self.loop_upper_repeats}")
+        if int(self.attnres_block_size) < 1:
+            raise ValueError(f"attnres_block_size must be >= 1, got {self.attnres_block_size}")
+        if int(self.loop_upper_repeats) > 1:
+            min_needed = int(self.loop_entry_layers) + int(self.loop_exit_layers) + 1
+            if int(self.n_layers) < min_needed:
+                raise ValueError(
+                    f"loop_upper_repeats={self.loop_upper_repeats} requires n_layers >= {min_needed} "
+                    f"(entry={self.loop_entry_layers}, exit={self.loop_exit_layers}), got {self.n_layers}"
+                )
+
+    @property
+    def token_drop_ratio(self) -> float:
+        """Backward-compatible alias for `drop_ratio`."""
+        return float(self.drop_ratio)
+
+    @property
+    def n_core_layers(self) -> int:
+        if int(self.loop_upper_repeats) <= 1:
+            return 0
+        return int(self.n_layers) - int(self.loop_entry_layers) - int(self.loop_exit_layers)
+
+    @property
+    def effective_upper_layers(self) -> int:
+        if int(self.loop_upper_repeats) <= 1:
+            return int(self.n_layers)
+        return (
+            int(self.loop_entry_layers)
+            + self.n_core_layers * int(self.loop_upper_repeats)
+            + int(self.loop_exit_layers)
+        )
+
+    @property
+    def total_backbone_layers(self) -> int:
+        return int(self.n_early_layers) + self.effective_upper_layers
+
+    @classmethod
+    def base(
+        cls,
+        *,
+        use_qk_norm: bool = True,
+        drop_ratio: float = 0.45,
+        use_block_attnres: bool = False,
+        loop_upper_repeats: int = 1,
+        with_teacher_heads: bool = True,
+    ) -> EncoderV2BaseConfig:
+        """Canonical `encoder_v2_base` (~124M serving params) preset with `#580` hook overrides."""
+        return cls(
+            tier="base",
+            backbone_type="hybrid_diffv2_drop45",
+            d_model=768,
+            n_early_layers=2,
+            n_layers=12,
+            n_heads=12,
+            n_kv_heads=12,
+            ffn_dim=2048,
+            early_ffn_dim=2048,
+            stem_c2d=32,
+            stem_c_aux=96,
+            readout_heads=6,
+            use_qk_norm=bool(use_qk_norm),
+            drop_ratio=float(drop_ratio),
+            use_block_attnres=bool(use_block_attnres),
+            loop_upper_repeats=int(loop_upper_repeats),
+            with_teacher_heads=bool(with_teacher_heads),
+        )
+
+    def to_dict(self) -> dict:
+        d = asdict(self)
+        d["mrl_dims"] = list(self.mrl_dims)
+        return d
+
+    @classmethod
+    def from_dict(cls, data: dict) -> EncoderV2BaseConfig:
+        d = dict(data)
+        if "mrl_dims" in d:
+            d["mrl_dims"] = tuple(int(x) for x in d["mrl_dims"])
+        return cls(**d)
+
+
+class EncoderV2Base(nn.Module):
+    """Wave 3 production `encoder_v2` `base` foundation audio encoder (`#550`)."""
+
+    ACOUSTIC_HEAD_FAMILIES: tuple[str, ...] = ("stream", "gate", "mulan", "clap2", "mert", "dynamics")
+
+    def __init__(self, cfg: EncoderV2BaseConfig | None = None):
+        super().__init__()
+        self.cfg = cfg or EncoderV2BaseConfig.base()
+        c = self.cfg
+        self.drop_ratio = float(c.drop_ratio)
+        self._stage2_frozen_trunk: bool = False
+
+        # 1. Zero-parameter stateless external-STFT frontend
+        self.frontend = StereoMultiResFrontend(
+            sample_rate=c.sample_rate,
+            hop_length=c.hop_length,
+            n_fft=c.n_fft,
+            n_mels_mid=c.n_mels_mid,
+            n_mels_side=c.n_mels_side,
+            n_cqt_bins=c.n_cqt_bins,
+            n_energy_feats=c.n_energy_feats,
+        )
+        self.stem = FreqTimeConv2dStem(
+            n_mels_mid=c.n_mels_mid,
+            n_mels_side=c.n_mels_side,
+            n_cqt_bins=c.n_cqt_bins,
+            n_energy_feats=c.n_energy_feats,
+            c2d=c.stem_c2d,
+            c_aux=c.stem_c_aux,
+            d_model=c.d_model,
+        )
+
+        cos, sin = _build_rope_cache(c.max_seq_len, c.d_model // c.n_heads)
+        self.register_buffer("rope_cos", cos, persistent=False)
+        self.register_buffer("rope_sin", sin, persistent=False)
+
+        # 2. Early local ConvNeXt1D blocks (full unmasked sequence prior to AudioMAE drop)
+        self.early_layers = nn.ModuleList([
+            ConvNeXt1DBlock(c.d_model, c.early_ffn_dim, kernel_size=c.conv_kernel, dropout=c.dropout)
+            for _ in range(int(c.n_early_layers))
+        ])
+
+        # 3. Upper Pure RoPE DIFF V2 Transformer stack (+ #580 modular hooks)
+        self.layers = nn.ModuleList([
+            PureRoPEDiffV2Block(
+                c.d_model,
+                c.n_heads,
+                c.ffn_dim,
+                c.dropout,
+                n_kv_heads=c.n_kv_heads,
+                use_qk_norm=c.use_qk_norm,
+            )
+            for _ in range(int(c.n_layers))
+        ])
+
+        # #580 Hook: optional per-loop LoRA specialization when loop_upper_repeats > 1
+        if int(c.loop_upper_repeats) > 1:
+            self.loop_adapters = nn.ModuleList([
+                LoopStepLoRAAdapter(c.d_model, rank=c.loop_lora_rank)
+                for _ in range(int(c.loop_upper_repeats))
+            ])
+        else:
+            self.loop_adapters = nn.ModuleList()
+
+        # #580 Hook: optional Block AttnRes gates across upper-stack blocks
+        self.use_block_attnres = bool(c.use_block_attnres)
+        self.attnres_block_size = int(c.attnres_block_size)
+        if self.use_block_attnres:
+            eff_u = c.effective_upper_layers
+            n_gates = max(1, (eff_u - 1) // self.attnres_block_size)
+            self.attnres_gates = nn.ModuleList([BlockAttnResGate(c.d_model) for _ in range(n_gates)])
+        else:
+            self.attnres_gates = nn.ModuleList()
+
+        # 4. Per-head-family RMSNorm & PerHeadLayerWeighting (acoustic heads only; CF lives in cf_branch)
+        self.head_norms = nn.ModuleDict({k: RMSNorm(c.d_model) for k in self.ACOUSTIC_HEAD_FAMILIES})
+        n_tot = c.total_backbone_layers
+        self.use_layer_weighting = bool(c.use_layer_weighting)
+        if self.use_layer_weighting:
+            self.layer_weights = nn.ModuleDict({
+                k: PerHeadLayerWeighting(n_tot) for k in self.ACOUSTIC_HEAD_FAMILIES
+            })
+        else:
+            self.layer_weights = nn.ModuleDict()
+
+        # 5. Multi-query / per-stem cross-attention readout
+        self.stream_cross_attn = MultiQueryStemCrossAttention(
+            c.d_model, n_queries=c.n_streams, n_heads=c.readout_heads, dropout=c.dropout
+        )
+        self.stream_projs = nn.ModuleList([
+            nn.Sequential(RMSNorm(c.d_model), nn.Linear(c.d_model, c.compact_dim))
+            for _ in range(c.n_streams)
+        ])
+
+        self.gate_cross_attn = MultiQueryStemCrossAttention(
+            c.d_model, n_queries=4, n_heads=c.readout_heads, dropout=c.dropout
+        )
+        self.stem_id_emb = nn.Parameter(torch.randn(4, c.d_model) * 0.02)
+        self.stem_gate_head = nn.Sequential(
+            RMSNorm(c.d_model + 4),
+            nn.Linear(c.d_model + 4, c.d_model // 2),
+            nn.SiLU(),
+            nn.Linear(c.d_model // 2, 1),
+        )
+
+        # 6. Dedicated attentive stats pooling + promoted `#573` acoustic serving heads
+        self.pool_mulan = AttentiveStatsPool(c.d_model)
+        self.pool_clap2 = AttentiveStatsPool(c.d_model)
+        self.pool_mert = AttentiveStatsPool(c.d_model)
+        self.pool_dynamics = AttentiveStatsPool(c.d_model)
+
+        self.mulan_head = nn.Sequential(
+            RMSNorm(2 * c.d_model),
+            nn.Linear(2 * c.d_model, c.d_model),
+            nn.SiLU(),
+            nn.Linear(c.d_model, c.mulan_dim),
+        )
+        clap2_mid = max(256, c.d_model // 2)
+        self.clap2_head = nn.Sequential(
+            RMSNorm(2 * c.d_model),
+            nn.Linear(2 * c.d_model, clap2_mid),
+            nn.SiLU(),
+            nn.Linear(clap2_mid, c.clap2_dim),
+        )
+        mert_mid = max(256, c.d_model // 2)
+        self.mert_head = nn.Sequential(
+            RMSNorm(2 * c.d_model),
+            nn.Linear(2 * c.d_model, mert_mid),
+            nn.SiLU(),
+            nn.Linear(mert_mid, c.mert_dim),
+        )
+
+        self.dynamics_head = nn.Sequential(
+            RMSNorm(2 * c.d_model + 8),
+            nn.Linear(2 * c.d_model + 8, c.d_model // 2),
+            nn.SiLU(),
+            nn.Linear(c.d_model // 2, c.dynamics_dim),
+        )
+        self.trajectory_delta = nn.Sequential(
+            RMSNorm(2 * c.d_model + c.trajectory_dim),
+            nn.Linear(2 * c.d_model + c.trajectory_dim, c.d_model // 4),
+            nn.SiLU(),
+            nn.Linear(c.d_model // 4, c.trajectory_dim),
+        )
+
+        # 7. Dedicated Non-Forgetting Stage-2 CF Branch (MRL d64/128/256)
+        self.cf_branch = Stage2NonForgettingCFBranch(
+            d_model=c.d_model,
+            n_total_layers=n_tot,
+            n_streams=c.n_streams,
+            compact_dim=c.compact_dim,
+            mulan_dim=c.mulan_dim,
+            clap2_dim=c.clap2_dim,
+            mert_dim=c.mert_dim,
+            cf_dim=c.cf_dim,
+            adapter_layers=c.cf_adapter_layers,
+            adapter_rank=c.cf_adapter_rank,
+            dropout=c.dropout,
+            use_layer_weighting=c.use_layer_weighting,
+            with_svd_head=c.with_teacher_heads,
+            svd_dim=c.svd_dim,
+        )
+
+        # 8. Stage-1 training-only teacher adaptor heads (NEVER in ONNX serving graph!)
+        if c.with_teacher_heads:
+            self.teacher_proj: TeacherDistillProjector | None = TeacherDistillProjector(
+                c.compact_dim, c.n_streams, c.teacher_n_groups, c.teacher_omar_dim
+            )
+            self.mert_ep_alf_proj: nn.Module | None = nn.Sequential(
+                RMSNorm(c.mert_dim),
+                nn.Linear(c.mert_dim, c.teacher_mert_dim),
+            )
+            self.mert_teacher_groups_proj: MERTTeacherProjector | None = MERTTeacherProjector(
+                2 * c.d_model, n_groups=c.teacher_mert_groups, teacher_dim=c.teacher_mert_dim
+            )
+            self.clap2_mid_proj: nn.Module | None = nn.Sequential(
+                RMSNorm(c.clap2_dim),
+                nn.Linear(c.clap2_dim, c.teacher_clap2_mid_dim),
+            )
+        else:
+            self.teacher_proj = None
+            self.mert_ep_alf_proj = None
+            self.mert_teacher_groups_proj = None
+            self.clap2_mid_proj = None
+
+    @property
+    def stage2_frozen_trunk(self) -> bool:
+        return self._stage2_frozen_trunk
+
+    @property
+    def token_drop_ratio(self) -> float:
+        return float(self.drop_ratio)
+
+    def set_drop_ratio(self, ratio: float) -> None:
+        """Dynamically adjust training token-drop ratio (e.g., 0.45 -> 0.0 for final 15% unmasked tail)."""
+        r = float(ratio)
+        if not (0.0 <= r < 1.0):
+            raise ValueError(f"drop_ratio must be in [0.0, 1.0), got {ratio}")
+        self.drop_ratio = r
+
+    set_token_drop_ratio = set_drop_ratio
+
+    def _stage1_modules(self) -> list[nn.Module]:
+        mods: list[nn.Module] = [
+            self.frontend,
+            self.stem,
+            self.early_layers,
+            self.layers,
+            self.loop_adapters,
+            self.attnres_gates,
+            self.head_norms,
+            self.layer_weights,
+            self.stream_cross_attn,
+            self.stream_projs,
+            self.gate_cross_attn,
+            self.stem_gate_head,
+            self.pool_mulan,
+            self.pool_clap2,
+            self.pool_mert,
+            self.pool_dynamics,
+            self.mulan_head,
+            self.clap2_head,
+            self.mert_head,
+            self.dynamics_head,
+            self.trajectory_delta,
+        ]
+        for opt in (self.teacher_proj, self.mert_ep_alf_proj, self.mert_teacher_groups_proj, self.clap2_mid_proj):
+            if opt is not None:
+                mods.append(opt)
+        return mods
+
+    def enter_stage2_frozen_trunk(self) -> None:
+        """Freeze 100% of Stage-1 trunk + acoustic heads; unfreeze ONLY `self.cf_branch`."""
+        self._stage2_frozen_trunk = True
+        self.drop_ratio = 0.0
+        for p in self.parameters():
+            p.requires_grad = False
+        for m in self._stage1_modules():
+            m.eval()
+        for p in self.cf_branch.parameters():
+            p.requires_grad = True
+        self.cf_branch.train()
+
+    def exit_stage2_frozen_trunk(self) -> None:
+        """Restore full-model trainability (Stage-1 / end-to-end)."""
+        self._stage2_frozen_trunk = False
+        for p in self.parameters():
+            p.requires_grad = True
+
+    def stage2_trainable_parameters(self) -> list[nn.Parameter]:
+        """Return strictly the Stage-2 CF branch trainable parameters."""
+        return [p for p in self.cf_branch.parameters() if p.requires_grad]
+
+    def train(self, mode: bool = True) -> EncoderV2Base:
+        """Keep frozen Stage-1 trunk strictly in `.eval()` during Stage-2 so acoustic heads are bit-invariant."""
+        super().train(mode)
+        if self._stage2_frozen_trunk:
+            for m in self._stage1_modules():
+                m.eval()
+            self.cf_branch.train(mode)
+        return self
+
+    def _segment_reshape(self, x: torch.Tensor, k: int) -> torch.Tensor:
+        B, T, D = x.shape
+        rem = T % k
+        if rem != 0:
+            pad_n = k - rem
+            tail = x[:, -1:, :].expand(B, pad_n, D)
+            x = torch.cat([x, tail], dim=1)
+            T = T + pad_n
+        return x.reshape(B, k, T // k, D)
+
+    def _run_upper_stack(
+        self,
+        h: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        pos_ids: torch.Tensor | None,
+    ) -> list[torch.Tensor]:
+        c = self.cfg
+        upper_outs: list[torch.Tensor] = []
+        block_states: list[torch.Tensor] = [h]
+        step_idx = 0
+
+        def _apply_step(blk: nn.Module, cur: torch.Tensor) -> torch.Tensor:
+            nonlocal step_idx
+            if self.use_block_attnres and step_idx > 0 and (step_idx % self.attnres_block_size == 0):
+                gate_idx = min(len(self.attnres_gates) - 1, (step_idx // self.attnres_block_size) - 1)
+                cur = self.attnres_gates[gate_idx](cur, block_states)
+            cur = blk(cur, cos, sin, pos_ids=pos_ids)
+            if self.use_block_attnres and ((step_idx + 1) % self.attnres_block_size == 0):
+                block_states.append(cur)
+            step_idx += 1
+            return cur
+
+        if int(c.loop_upper_repeats) <= 1:
+            for blk in self.layers:
+                h = _apply_step(blk, h)
+                upper_outs.append(h)
+            return upper_outs
+
+        n_entry = int(c.loop_entry_layers)
+        n_exit = int(c.loop_exit_layers)
+        n_layers = len(self.layers)
+        entry_end = n_entry
+        exit_start = n_layers - n_exit
+
+        for li in range(entry_end):
+            h = _apply_step(self.layers[li], h)
+            upper_outs.append(h)
+
+        for rep in range(int(c.loop_upper_repeats)):
+            adapter = self.loop_adapters[rep]
+            for li in range(entry_end, exit_start):
+                h = _apply_step(self.layers[li], h)
+                h = adapter(h)
+                upper_outs.append(h)
+
+        for li in range(exit_start, n_layers):
+            h = _apply_step(self.layers[li], h)
+            upper_outs.append(h)
+
+        return upper_outs
+
+    def _forward_acoustic_trunk(
+        self,
+        feats: torch.Tensor,
+        aux_stats: torch.Tensor,
+        *,
+        return_teacher: bool = False,
+        pos_ids: torch.Tensor | None = None,
+    ) -> tuple[dict[str, torch.Tensor], torch.Tensor, torch.Tensor]:
+        c = self.cfg
+        K = c.temporal_k
+
+        h = self.stem(feats)  # (B, T_seq, d_model)
+        B, T_seq, _ = h.shape
+
+        if T_seq <= self.rope_cos.shape[2]:
+            cos, sin = self.rope_cos, self.rope_sin
+        else:
+            cos, sin = _build_rope_cache(T_seq, c.d_model // c.n_heads)
+            cos, sin = cos.to(h.device, h.dtype), sin.to(h.device, h.dtype)
+
+        # 1. Early local ConvNeXt1D blocks on full unmasked sequence
+        early_outs: list[torch.Tensor] = []
+        for eblk in self.early_layers:
+            h = eblk(h)
+            early_outs.append(h)
+
+        # 2. Optional AudioMAE stratified token dropping before upper Pure RoPE DIFF V2 stack
+        active_pos_ids: torch.Tensor | None = None
+        if not torch.onnx.is_in_onnx_export():
+            if pos_ids is not None:
+                active_pos_ids = pos_ids.to(device=h.device, dtype=torch.long)
+            elif (
+                self.training
+                and not self._stage2_frozen_trunk
+                and self.drop_ratio > 0.0
+            ):
+                active_pos_ids = sample_token_drop_indices(
+                    B,
+                    T_seq,
+                    self.drop_ratio,
+                    n_segments=K if c.stratified_segment_drop else None,
+                    device=h.device,
+                )
+
+        if active_pos_ids is not None:
+            h = gather_sequence_tokens(h, active_pos_ids)
+            layer_outs: list[torch.Tensor] = [gather_sequence_tokens(eo, active_pos_ids) for eo in early_outs]
+        else:
+            layer_outs = list(early_outs)
+
+        # 3. Upper DIFF V2 stack (with optional Block AttnRes & looped core)
+        upper_outs = self._run_upper_stack(h, cos, sin, active_pos_ids)
+        layer_outs.extend(upper_outs)
+        last_hidden = layer_outs[-1]
+        stacked = torch.stack(layer_outs, dim=1)  # (B, L_tot, T_cur, D)
+
+        # 4. Per-head learned layer weighting + dedicated head norms
+        def _select_head(name: str) -> torch.Tensor:
+            if self.use_layer_weighting:
+                return self.head_norms[name](self.layer_weights[name](stacked))
+            return self.head_norms[name](last_hidden)
+
+        h_stream = _select_head("stream")
+        h_gate = _select_head("gate")
+        h_mulan = _select_head("mulan")
+        h_clap2 = _select_head("clap2")
+        h_mert = _select_head("mert")
+        h_dyn = _select_head("dynamics")
+
+        # 5. Multi-query / per-stem cross-attention readout
+        stream_h = self.stream_cross_attn(self._segment_reshape(h_stream, K))  # (B, 5, K, D)
+        stream_raw = torch.stack([proj(stream_h[:, s]) for s, proj in enumerate(self.stream_projs)], dim=1)
+        stream_compact = F.normalize(stream_raw, dim=-1)  # (B, 5, K, 256)
+
+        aux_seg = self._segment_reshape(aux_stats, K).mean(dim=2)
+        aux_global = torch.cat([aux_stats.mean(dim=1), aux_stats.amax(dim=1)], dim=-1)
+
+        stems_gate_h = self.gate_cross_attn(self._segment_reshape(h_gate, K)) + self.stem_id_emb.view(1, 4, 1, -1)
+        aux_seg_rel = torch.cat(
+            [aux_seg[:, :, 0:1] - aux_seg[:, :, 0:1].mean(dim=1, keepdim=True), aux_seg[:, :, 1:]],
+            dim=-1,
+        )
+        aux_k_exp = aux_seg_rel.unsqueeze(1).expand(-1, 4, -1, -1)
+        gate_in = torch.cat([stems_gate_h, aux_k_exp], dim=-1)
+        stem_active_logits = self.stem_gate_head(gate_in).squeeze(-1).transpose(1, 2).contiguous()  # (B, K, 4)
+        stem_active = torch.sigmoid(stem_active_logits)
+        stem_active_chunk = stem_active.mean(dim=1)  # (B, 4)
+
+        # 6. Global acoustic serving heads
+        g_mulan = self.pool_mulan(h_mulan)
+        g_clap2 = self.pool_clap2(h_clap2)
+        g_mert = self.pool_mert(h_mert)
+        g_dyn = self.pool_dynamics(h_dyn)
+
+        mulan_emb = F.normalize(self.mulan_head(g_mulan), dim=-1)
+        clap2_emb = F.normalize(self.clap2_head(g_clap2), dim=-1)
+        mert_emb = F.normalize(self.mert_head(g_mert), dim=-1)
+        dynamics_16 = self.dynamics_head(torch.cat([g_dyn, aux_global], dim=-1))
+
+        # Structural trajectory (deterministic core + bounded residual delta)
+        mix_k = stream_compact[:, 0]
+        adj_cos = (mix_k[:, 1:, :] * mix_k[:, :-1, :]).sum(dim=-1)
+        bar_switchup = (1.0 - adj_cos).mean(dim=-1)
+        section_evolution = 1.0 - (mix_k[:, 0, :] * mix_k[:, -1, :]).sum(dim=-1)
+        seg_rms = aux_seg[:, :, 0]
+        peak_drop_jump = F.relu(seg_rms[:, 1:] - seg_rms[:, :-1]).amax(dim=-1)
+        stem_breathing = stem_active.std(dim=1, unbiased=False).mean(dim=-1)
+        crest_punch = aux_seg[:, :, 1].mean(dim=-1)
+        stereo_width = aux_seg[:, :, 3].mean(dim=-1)
+
+        traj_raw = torch.stack(
+            [bar_switchup, section_evolution, peak_drop_jump, stem_breathing, crest_punch, stereo_width],
+            dim=-1,
+        )
+        traj_delta = 0.25 * torch.tanh(self.trajectory_delta(torch.cat([g_dyn, traj_raw], dim=-1)))
+        trajectory = traj_raw + traj_delta
+
+        out: dict[str, torch.Tensor] = {
+            "stream_compact": stream_compact,
+            "stem_active_logits": stem_active_logits,
+            "stem_active": stem_active,
+            "stem_active_chunk": stem_active_chunk,
+            "mulan_emb": mulan_emb,
+            "clap2_emb": clap2_emb,
+            "mert_emb": mert_emb,
+            "dynamics_16": dynamics_16,
+            "trajectory": trajectory,
+        }
+
+        if return_teacher:
+            if self.teacher_proj is not None:
+                t_grp, t_mean = self.teacher_proj(stream_compact)
+                out["stream_teacher_groups"] = t_grp
+                out["stream_teacher"] = t_mean
+            if self.mert_ep_alf_proj is not None:
+                out["mert_teacher_ep_alf"] = F.normalize(self.mert_ep_alf_proj(mert_emb), dim=-1)
+            if self.mert_teacher_groups_proj is not None:
+                out["mert_teacher_groups"] = self.mert_teacher_groups_proj(g_mert)
+            if self.clap2_mid_proj is not None:
+                out["clap2_mid_teacher"] = F.normalize(self.clap2_mid_proj(clap2_emb), dim=-1)
+
+        return out, stacked, last_hidden
+
+    def forward_features(
+        self,
+        feats: torch.Tensor,
+        aux_stats: torch.Tensor,
+        *,
+        return_teacher: bool = False,
+        pos_ids: torch.Tensor | None = None,
+    ) -> dict[str, torch.Tensor]:
+        """Forward pass from precomputed STFT features `(B, 240, T_f)` + `aux_stats (B, T_f, 4)`."""
+        if self._stage2_frozen_trunk and not torch.onnx.is_in_onnx_export():
+            with torch.no_grad():
+                out, stacked, last_hidden = self._forward_acoustic_trunk(
+                    feats, aux_stats, return_teacher=return_teacher, pos_ids=pos_ids
+                )
+        else:
+            out, stacked, last_hidden = self._forward_acoustic_trunk(
+                feats, aux_stats, return_teacher=return_teacher, pos_ids=pos_ids
+            )
+
+        cf_emb, cf_svd = self.cf_branch(
+            stacked,
+            last_hidden,
+            stream_compact=out["stream_compact"],
+            stem_active_chunk=out["stem_active_chunk"],
+            mulan_emb=out["mulan_emb"],
+            clap2_emb=out["clap2_emb"],
+            mert_emb=out["mert_emb"],
+            detach_trunk=self._stage2_frozen_trunk,
+            return_svd=return_teacher,
+        )
+        out["cf_emb"] = cf_emb
+        if cf_svd is not None:
+            out["cf_svd"] = cf_svd
+        return out
+
+    def forward_serving_features(
+        self,
+        feats: torch.Tensor,
+        aux_stats: torch.Tensor,
+    ) -> tuple[
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+    ]:
+        out = self.forward_features(feats, aux_stats, return_teacher=False)
+        return (
+            out["stream_compact"],
+            out["stem_active"],
+            out["mulan_emb"],
+            out["clap2_emb"],
+            out["mert_emb"],
+            out["cf_emb"],
+            out["dynamics_16"],
+            out["trajectory"],
+        )
+
+    def forward_serving(
+        self, audio: torch.Tensor
+    ) -> tuple[
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+    ]:
+        feats, aux_stats = self.frontend(audio)
+        return self.forward_serving_features(feats, aux_stats)
+
+    def forward(
+        self,
+        audio: torch.Tensor,
+        *,
+        return_teacher: bool = False,
+        pos_ids: torch.Tensor | None = None,
+    ) -> dict[str, torch.Tensor]:
+        feats, aux_stats = self.frontend(audio)
+        return self.forward_features(feats, aux_stats, return_teacher=return_teacher, pos_ids=pos_ids)
+
+    def get_layer_weights(self) -> dict[str, list[float]]:
+        if not self.use_layer_weighting:
+            return {}
+        out = {
+            k: [round(float(v), 4) for v in mod.weights().detach().cpu()]
+            for k, mod in self.layer_weights.items()
+        }
+        if self.cf_branch.layer_w_cf is not None:
+            out["cf"] = [round(float(v), 4) for v in self.cf_branch.layer_w_cf.weights().detach().cpu()]
+        return out
+
+    def count_parameters(self) -> dict[str, int]:
+        total = sum(p.numel() for p in self.parameters())
+        frontend_params = sum(p.numel() for p in self.frontend.parameters())
+        teacher_only = 0
+        for mod in (
+            self.teacher_proj,
+            self.mert_ep_alf_proj,
+            self.mert_teacher_groups_proj,
+            self.clap2_mid_proj,
+            self.cf_branch.svd_head,
+        ):
+            if mod is not None:
+                teacher_only += sum(p.numel() for p in mod.parameters())
+        serving = total - teacher_only
+        backbone = (
+            sum(p.numel() for p in self.early_layers.parameters())
+            + sum(p.numel() for p in self.layers.parameters())
+            + sum(p.numel() for p in self.loop_adapters.parameters())
+            + sum(p.numel() for p in self.attnres_gates.parameters())
+        )
+        stem = sum(p.numel() for p in self.stem.parameters()) + frontend_params
+        cf_branch_serving = sum(p.numel() for p in self.cf_branch.parameters()) - (
+            sum(p.numel() for p in self.cf_branch.svd_head.parameters())
+            if self.cf_branch.svd_head is not None
+            else 0
+        )
+        acoustic_heads = serving - backbone - stem - cf_branch_serving
+        return {
+            "serving": serving,
+            "teacher_only": teacher_only,
+            "total": total,
+            "frontend": frontend_params,
+            "stem_and_frontend": stem,
+            "backbone": backbone,
+            "acoustic_heads": acoustic_heads,
+            "cf_branch_serving": cf_branch_serving,
+        }
+
+
+class EncoderV2BaseServingWrapper(nn.Module):
+    """External-STFT ONNX export wrapper exposing strictly the 8 serving tensors (zero teacher heads)."""
+
+    def __init__(self, encoder: EncoderV2Base, *, external_stft: bool = True):
+        super().__init__()
+        self.encoder = encoder
+        self.external_stft = bool(external_stft)
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        aux_stats: torch.Tensor | None = None,
+    ) -> tuple[
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+    ]:
+        if self.external_stft:
+            assert aux_stats is not None, "aux_stats required when external_stft=True"
+            return self.encoder.forward_serving_features(x, aux_stats)
+        return self.encoder.forward_serving(x)
+
+
+def build_encoder_v2_base(
+    *,
+    use_qk_norm: bool = True,
+    drop_ratio: float = 0.45,
+    use_block_attnres: bool = False,
+    loop_upper_repeats: int = 1,
+    with_teacher_heads: bool = True,
+) -> EncoderV2Base:
+    """Factory helper for the canonical Wave 3 `encoder_v2_base` (~124M serving params)."""
+    cfg = EncoderV2BaseConfig.base(
+        use_qk_norm=use_qk_norm,
+        drop_ratio=drop_ratio,
+        use_block_attnres=use_block_attnres,
+        loop_upper_repeats=loop_upper_repeats,
+        with_teacher_heads=with_teacher_heads,
+    )
+    return EncoderV2Base(cfg)
+
+
+def estimate_encoder_v2_base_step_flops(
+    cfg: EncoderV2BaseConfig,
+    batch_size: int,
+    *,
+    seq_len: int = 240,
+    active_drop_ratio: float | None = None,
+    stage: str = "stage1",
+) -> float:
+    """Estimate forward + backward FLOPs per training step for MFU calculation.
+
+    Counts exact dense GEMMs, Conv2d stem, ConvNeXt1D early blocks, DIFF V2 QK^T/AV attention
+    (accounting for `loop_upper_repeats`, `use_block_attnres`, and `active_drop_ratio`),
+    multi-query cross-attention readout, serving/teacher heads, and CF branch.
+    """
+    B = int(batch_size)
+    T_full = int(seq_len)
+    dr = float(cfg.drop_ratio if active_drop_ratio is None else active_drop_ratio)
+    if dr <= 0.0 or stage == "stage2":
+        T_upper = T_full
+    elif cfg.stratified_segment_drop and (T_full % cfg.temporal_k == 0):
+        w = T_full // cfg.temporal_k
+        T_upper = cfg.temporal_k * max(1, min(w, int(round(w * (1.0 - dr)))))
+    else:
+        T_upper = max(1, min(T_full, int(round(T_full * (1.0 - dr)))))
+
+    D = int(cfg.d_model)
+    H = int(cfg.n_heads)
+    Hkv = int(cfg.n_kv_heads or H)
+    Dh = D // H
+    ffn = int(cfg.ffn_dim)
+    k_conv = int(cfg.conv_kernel)
+    T_frames = T_full * 6
+
+    fwd_trunk = 0.0
+    # 1. Stem
+    c1 = max(8, cfg.stem_c2d // 2)
+    c2 = cfg.stem_c2d
+    ca = cfg.stem_c_aux
+    fwd_trunk += 2.0 * B * (1 * c1 * 3 * 5 * 48 * (T_frames // 2) + c1 * c2 * 3 * 5 * 16 * T_full)
+    fwd_trunk += 2.0 * B * (1 * c1 * 3 * 5 * 42 * (T_frames // 2) + c1 * c2 * 3 * 5 * 14 * T_full)
+    aux_in = cfg.n_mels_side + cfg.n_energy_feats
+    fwd_trunk += 2.0 * B * (aux_in * ca * 5 * (T_frames // 2) + ca * ca * 5 * T_full)
+    fuse_in = (16 + 14) * c2 + ca
+    fwd_trunk += 2.0 * B * T_full * fuse_in * D
+
+    # 2. Early ConvNeXt1D blocks (full sequence)
+    for _ in range(int(cfg.n_early_layers)):
+        fwd_trunk += 2.0 * B * T_full * (D * k_conv + 3 * D * int(cfg.early_ffn_dim))
+
+    # 3. Upper DIFF V2 blocks (at T_upper, respecting effective looped depth)
+    q_dim = H * Dh
+    kv_dim = Hkv * Dh
+    eff_u = cfg.effective_upper_layers
+    for _ in range(eff_u):
+        attn_proj = D * (2 * q_dim + 2 * kv_dim + kv_dim + H + D)
+        attn_qk_av = 4.0 * H * T_upper * T_upper * Dh
+        fwd_trunk += 2.0 * B * (T_upper * attn_proj + attn_qk_av)
+        fwd_trunk += 2.0 * B * T_upper * (3 * D * ffn)
+    if cfg.use_block_attnres:
+        n_gates = max(1, (eff_u - 1) // int(cfg.attnres_block_size))
+        fwd_trunk += 2.0 * B * T_upper * n_gates * (D * D)
+    if int(cfg.loop_upper_repeats) > 1:
+        fwd_trunk += 2.0 * B * T_upper * cfg.n_core_layers * int(cfg.loop_upper_repeats) * (2 * D * cfg.loop_lora_rank)
+
+    # 4. Acoustic readout + heads
+    fwd_trunk += 2.0 * B * (
+        T_upper * (2 * 3 * D * D)  # stream + gate cross-attn KV projections
+        + T_upper * (4 * (D * (D // 2)))  # 4x AttentiveStatsPool
+        + cfg.n_streams * cfg.temporal_k * D * cfg.compact_dim
+        + 2 * D * D + D * cfg.mulan_dim
+        + 2 * D * (D // 2) + (D // 2) * cfg.clap2_dim
+        + 2 * D * (D // 2) + (D // 2) * cfg.mert_dim
+        + (2 * D + 8) * (D // 2) + (D // 2) * cfg.dynamics_dim
+    )
+    if cfg.with_teacher_heads and stage == "stage1":
+        fwd_trunk += 2.0 * B * (
+            cfg.n_streams * cfg.temporal_k * cfg.compact_dim * cfg.teacher_omar_dim * (1 + cfg.teacher_n_groups)
+            + cfg.mert_dim * cfg.teacher_mert_dim
+            + 2 * D * cfg.teacher_mert_dim * cfg.teacher_mert_groups
+            + cfg.clap2_dim * cfg.teacher_clap2_mid_dim
+        )
+
+    # 5. Stage-2 CF branch
+    cf_in = 2 * D + cfg.n_streams * cfg.compact_dim + cfg.mulan_dim + cfg.clap2_dim + cfg.mert_dim + 4
+    cf_hidden = max(512, D)
+    fwd_cf = 2.0 * B * (
+        int(cfg.cf_adapter_layers) * T_upper * (2 * D * cfg.cf_adapter_rank + cfg.cf_adapter_rank * 7)
+        + T_upper * (D * (D // 2))
+        + cf_in * cf_hidden + cf_hidden * cfg.cf_dim
+    )
+    if stage == "stage2":
+        # Trunk runs under torch.no_grad() (1x fwd only); CF branch runs fwd + bwd (3x)
+        return float(fwd_trunk + 3.0 * fwd_cf)
+    # Stage-1 trains acoustic trunk (3x fwd)
+    return float(3.0 * (fwd_trunk + fwd_cf))
+
+
+__all__ = [
+    "MRL_CF_DIMS",
+    "ONNX_V2_INPUT_NAMES",
+    "ONNX_V2_OUTPUT_NAMES",
+    "BlockAttnResGate",
+    "CFResidualLoRAAdapterBlock",
+    "EncoderV2Base",
+    "EncoderV2BaseConfig",
+    "EncoderV2BaseServingWrapper",
+    "LoopStepLoRAAdapter",
+    "MultiQueryStemCrossAttention",
+    "Stage2NonForgettingCFBranch",
+    "build_encoder_v2_base",
+    "estimate_encoder_v2_base_step_flops",
+    "extract_mrl_prefixes",
+]
