@@ -19,6 +19,7 @@ Covers:
 from __future__ import annotations
 
 import json
+import sqlite3
 import subprocess
 from pathlib import Path
 
@@ -30,6 +31,7 @@ from torch import nn
 
 from eigenrhythm.bench.academic_suite import DISJOINT_MPD_SLICES_100
 from eigenrhythm.bench.eval_harness import assert_neural_health
+from eigenrhythm.encoder_v2.model import EncoderV2Base, EncoderV2BaseConfig
 from eigenrhythm.model.phase8_wave2 import resolve_data_dir
 from eigenrhythm.taste_xfmr.data_packer import (
     InteractionEvent,
@@ -37,11 +39,14 @@ from eigenrhythm.taste_xfmr.data_packer import (
     PackerConfig,
     UserSequenceRecord,
     ZeroLeakageBlocklist,
+    collapse_artist_text,
     inventory_local_user_datasets,
     iter_lfm2b_tsv,
     iter_listenbrainz_jsonl,
     iter_spotify_mpd_slices,
     iter_wave3_surgical_csr,
+    normalize_artist,
+    normalize_title,
     pack_user_sequences,
 )
 from eigenrhythm.taste_xfmr.model import (
@@ -53,15 +58,22 @@ from eigenrhythm.taste_xfmr.model import (
     configure_end_to_end_finetuning,
 )
 from eigenrhythm.taste_xfmr.train import (
+    CatalogAudioStore,
+    TasteModelEMA,
     TastePreflightConfig,
     TastePreflightError,
+    TasteTrainConfig,
     TasteXfmrLoss,
     TasteXfmrRankerPlugin,
     build_cosine_warmup_scheduler,
+    build_taste_dataloaders,
     evaluate_taste_xfmr_bits,
+    load_taste_checkpoint,
     make_synthetic_taste_batch,
     run_single_train_step,
     run_taste_preflight_gate,
+    save_catalog_audio_npz,
+    train_taste_xfmr,
 )
 from scripts.train_taste_xfmr_colab import (
     TasteColabConfig,
@@ -117,8 +129,11 @@ def _make_engagement(
 
 
 def test_exact_param_counts_base_and_large_and_zero_embeddings() -> None:
+    assert TasteXfmrConfig() == TasteXfmrConfig.base()
+    m_default = UserTasteTransformer()
     m_base = UserTasteTransformer(TasteXfmrConfig.base())
     m_large = UserTasteTransformer(TasteXfmrConfig.large())
+    assert m_default.param_count() == m_base.param_count()
 
     m_base.assert_no_item_id_tables()
     m_large.assert_no_item_id_tables()
@@ -350,68 +365,94 @@ def test_skip_veto_polarity_zero_when_no_skips_and_lowers_skip_matching_candidat
 
 
 # ---------------------------------------------------------------------------
-# 5. End-to-End Audio-to-Taste Fine-Tuning Hook
+# 5. End-to-End Audio-to-Taste Fine-Tuning Hook (Real `EncoderV2Base`)
 # ---------------------------------------------------------------------------
 
 
-class _MockEncoderV2(nn.Module):
-    """Minimal mock exposing `upper_layers` and `forward_features` matching `EncoderV2Base`."""
-
-    def __init__(self, n_layers: int = 4, d: int = 32):
-        super().__init__()
-        self.stem = nn.Linear(16, d)
-        self.upper_layers = nn.ModuleList([nn.Linear(d, d) for _ in range(n_layers)])
-        self.stream_compact_head = nn.Linear(d, 5 * 6 * 256)
-        self.dynamics_head = nn.Linear(d, 16)
-        self.trajectory_head = nn.Linear(d, 6)
-        self.stem_active_head = nn.Linear(d, 6 * 4)
-
-    def forward_features(self, feats: torch.Tensor, aux_stats: torch.Tensor, return_teacher: bool = False):
-        h = self.stem(feats.mean(dim=-1))
-        for layer in self.upper_layers:
-            h = F.silu(layer(h))
-        B = h.shape[0]
-        return {
-            "stream_compact": F.normalize(self.stream_compact_head(h).view(B, 5, 6, 256), dim=-1),
-            "dynamics_16": self.dynamics_head(h),
-            "trajectory": self.trajectory_head(h),
-            "stem_active": torch.sigmoid(self.stem_active_head(h).view(B, 6, 4)),
-        }
-
-
-def test_end_to_end_audio_to_taste_finetuning_hook() -> None:
+def test_end_to_end_audio_to_taste_finetuning_hook_real_encoder_v2_base() -> None:
+    """Verify top-N unfreezing + readout head gradients against a real tiny `EncoderV2Base`."""
     torch.manual_seed(31)
-    enc = _MockEncoderV2(n_layers=4, d=32)
+    ecfg = EncoderV2BaseConfig(
+        d_model=64,
+        n_early_layers=1,
+        n_layers=3,
+        n_heads=4,
+        n_kv_heads=4,
+        ffn_dim=128,
+        early_ffn_dim=128,
+        readout_heads=4,
+        drop_ratio=0.0,
+        with_teacher_heads=False,
+    )
+    enc = EncoderV2Base(ecfg)
     taste = UserTasteTransformer(TasteXfmrConfig.tiny())
 
-    # Case 1: unfreeze_top_n=0 freezes 100% of audio encoder params
+    # Fail-closed AttributeError if expected EncoderV2Base modules are missing
+    with pytest.raises(AttributeError):
+        configure_end_to_end_finetuning(nn.Sequential(nn.Linear(4, 4)), unfreeze_top_n=1)
+
+    class _MissingReadoutEnc(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.layers = nn.ModuleList([nn.Linear(4, 4)])
+
+    with pytest.raises(AttributeError, match="stream_cross_attn"):
+        configure_end_to_end_finetuning(_MissingReadoutEnc(), unfreeze_top_n=1)
+
+    # Case 1: unfreeze_top_n=0 freezes 100% of real EncoderV2Base params
     rep0 = configure_end_to_end_finetuning(enc, unfreeze_top_n=0)
     assert rep0["trainable_audio_params"] == 0
     assert all(not p.requires_grad for p in enc.parameters())
 
-    # Case 2: unfreeze_top_n=2 unfreezes ONLY upper_layers[2], upper_layers[3] + readout heads
+    # Case 2: unfreeze_top_n=2 unfreezes ONLY layers[1], layers[2] + exact EncoderV2Base readout modules
     bridge = AudioToTasteBridge(enc, taste, unfreeze_top_n=2, unfreeze_readout_heads=True)
     assert bridge.finetune_report["trainable_audio_params"] > 0
+    expected_unfrozen = {
+        "layers[1]",
+        "layers[2]",
+        "stream_cross_attn",
+        "stream_projs",
+        "gate_cross_attn",
+        "stem_id_emb",
+        "stem_gate_head",
+        "pool_dynamics",
+        "dynamics_head",
+        "trajectory_delta",
+        "head_norms[stream]",
+        "head_norms[gate]",
+        "head_norms[dynamics]",
+        "layer_weights[stream]",
+        "layer_weights[gate]",
+        "layer_weights[dynamics]",
+    }
+    assert expected_unfrozen.issubset(set(bridge.finetune_report["unfrozen_modules"]))
     assert all(not p.requires_grad for p in enc.stem.parameters())
-    assert all(not p.requires_grad for p in enc.upper_layers[0].parameters())
-    assert all(not p.requires_grad for p in enc.upper_layers[1].parameters())
-    assert all(p.requires_grad for p in enc.upper_layers[2].parameters())
-    assert all(p.requires_grad for p in enc.upper_layers[3].parameters())
+    assert all(not p.requires_grad for p in enc.early_layers.parameters())
+    assert all(not p.requires_grad for p in enc.layers[0].parameters())
+    assert all(not p.requires_grad for p in enc.cf_branch.parameters())
+    assert all(p.requires_grad for p in enc.layers[1].parameters())
+    assert all(p.requires_grad for p in enc.layers[2].parameters())
+    assert enc.stem_id_emb.requires_grad is True
 
-    B, T, C = 2, 4, 3
-    hf = torch.randn(B, T, 16, 8)
-    ha = torch.randn(B, T, 8, 4)
-    cf = torch.randn(B, C, 16, 8)
-    ca = torch.randn(B, C, 8, 4)
-    he = _make_engagement(B, T, seed=32)
+    # Real backward pass (T_frames=72 => 12 tokens => W=2 tokens per K=6 segment so attention Q/K get grads!)
+    B, T, C = 1, 2, 2
+    hf = torch.randn(B, T, 240, 72)
+    ha = torch.randn(B, T, 72, 4)
+    cf = torch.randn(B, C, 240, 72)
+    ca = torch.randn(B, C, 72, 4)
+    he = _make_engagement(B, T, completion=torch.tensor([[0.08, 0.92]]), seed=32)
     hm = torch.ones(B, T, dtype=torch.bool)
     out = bridge(hf, ha, he, hm, cf, ca)
     out["logits"].sum().backward()
 
-    assert enc.upper_layers[0].weight.grad is None
-    assert enc.upper_layers[1].weight.grad is None
-    assert enc.upper_layers[2].weight.grad is not None and torch.all(torch.isfinite(enc.upper_layers[2].weight.grad))
-    assert enc.upper_layers[3].weight.grad is not None and torch.all(torch.isfinite(enc.upper_layers[3].weight.grad))
+    # 100% of unfrozen params must receive finite non-zero gradients; 100% of frozen params must stay grad=None
+    for name, p in enc.named_parameters():
+        if p.requires_grad:
+            assert p.grad is not None, f"Unfrozen EncoderV2Base param missing grad: {name}"
+            assert torch.all(torch.isfinite(p.grad)), f"Non-finite grad in {name}"
+            assert float(p.grad.abs().max().item()) > 0.0, f"Zero grad in unfrozen param: {name}"
+        else:
+            assert p.grad is None, f"Frozen EncoderV2Base param received grad: {name}"
 
 
 # ---------------------------------------------------------------------------
@@ -670,8 +711,71 @@ def test_streaming_1m_hooks_lfm2b_mpd_listenbrainz_and_synthetic_skips(tmp_path:
     assert man["counts"]["total_synthetic_skips"] >= 3
 
 
+def test_hardened_artist_title_normalization_and_synthetic_skip_artist_blocking(tmp_path: Path) -> None:
+    """Verify hardened diacritic/ligature/punctuation/the/collab/collapsed blocking & synth skip artist checks."""
+    assert normalize_artist("The Weeknd") == "weeknd"
+    assert normalize_artist("The Smashing Pumpkins") == "smashing pumpkins"
+    assert normalize_artist("Tyler, The Creator") == "tyler the creator"
+    assert normalize_artist("Beyoncé") == normalize_artist("Beyonce") == "beyonce"
+    assert normalize_artist("Cœur de Pirate") == "coeur de pirate"
+    assert normalize_artist("Weiß") == "weiss"
+    assert collapse_artist_text(normalize_artist("AC/DC")) == collapse_artist_text(normalize_artist("ACDC")) == "acdc"
+    assert normalize_title("Blinding Lights (2020 Remastered) [feat. Guest]") == "blinding lights"
+
+    bl = ZeroLeakageBlocklist()
+    for a in ("The Weeknd", "The Smashing Pumpkins", "Tyler, The Creator", "Beyoncé", "AC/DC", "Bob Marley"):
+        bl.add_blocked_track(artist=a)
+
+    for probe_a, probe_t in (
+        ("The Weeknd", "Blinding Lights"),
+        ("Weeknd", "Starboy"),
+        ("The Smashing Pumpkins", "1979"),
+        ("Smashing Pumpkins", "Tonight"),
+        ("Tyler, The Creator", "EARFQUAKE"),
+        ("Tyler The Creator", "Igor"),
+        ("Beyonce", "Halo"),
+        ("Beyoncé", "Halo"),
+        ("AC/DC", "Back in Black"),
+        ("ACDC", "Back in Black"),
+        ("Bob Marley & The Wailers", "Three Little Birds"),
+        ("Bob Marley and The Wailers", "Exodus"),
+        ("Random Artist x The Weeknd", "Collab Track"),
+        ("Random Artist", "Some Song (feat. Beyoncé)"),
+    ):
+        blocked, _ = bl.is_track_blocked(artist=probe_a, title=probe_t)
+        assert blocked is True, f"Failed to block hardened variant: artist={probe_a!r}, title={probe_t!r}"
+
+    # Verify synthetic skip sampling strictly enforces `blocked_artist_ids` even when track_idx is not blocked!
+    bl_art = ZeroLeakageBlocklist()
+    bl_art.add_blocked_track(catalog="p6", artist_id=99)
+    # 20 items: items 10..19 belong to blocked artist_id=99; items 0..9 belong to clean artist_id=1
+    track_artist_id = np.array([1] * 10 + [99] * 10, dtype=np.int64)
+    recs = [
+        UserSequenceRecord(
+            f"u_{u}",
+            "listenbrainz_2026_clean",
+            "p6",
+            [InteractionEvent(item_idx=i, play_count=2.0, artist_id=1) for i in range(4)],
+        )
+        for u in range(12)
+    ]
+    man = pack_user_sequences(
+        recs,
+        tmp_path / "synth_art_guard",
+        blocklist=bl_art,
+        cfg=PackerConfig(seed=13, min_history_len=3, synthetic_skip_rate=0.5, n_catalog_items=20),
+        catalog_track_artist_ids={"p6": track_artist_id},
+    )
+    assert man["leakage_audit"]["zero_overlap_verified"] is True
+    assert man["leakage_audit"]["overlap_breakdown"]["artist_ids"] == 0
+    assert man["counts"]["total_synthetic_skips"] > 0
+    rd = MemmapSequenceShardReader(tmp_path / "synth_art_guard/shards/shard_0000")
+    all_packed = set(int(i) for i in rd.hist_item_idx) | set(int(i) for i in rd.target_item_idx)
+    assert all_packed.isdisjoint(set(range(10, 20))), f"Synthetic skip leaked blocked artist tracks: {all_packed}"
+
+
 def test_local_wave3_surgical_pack_smoke_zero_leakage(tmp_path: Path) -> None:
-    """Bounded read-only smoke test on real local surgical p6 NPZ (skipped cleanly if data absent)."""
+    """Bounded read-only audit on real bench_p6 held_r6 (2,049), ug1k (25,200), library.db, & surgical p6."""
     data_dir = resolve_data_dir()
     p6_npz = data_dir / "wave3_hygiene/external_lb_wave3_p6_clean_surgical.npz"
     if not p6_npz.is_file():
@@ -683,26 +787,185 @@ def test_local_wave3_surgical_pack_smoke_zero_leakage(tmp_path: Path) -> None:
     bl = ZeroLeakageBlocklist.from_data_dir(data_dir, block_p6_held_r6_tracks=True)
     assert len(bl.blocked_track_indices["p6"]) == 2049
     assert len(bl.blocked_mpd_pids) == 3000
+    assert any("library.db" in s for s in bl.loaded_sources)
+    assert bl.is_user_blocked("personal_library")[0] is True
 
+    # Real read-only audit: 0 / 2,049 bench_p6 held_r6 bypasses via raw artist+title
+    w3_bl = json.loads((data_dir / "wave3_dataprep/wave3_blocklist.json").read_text(encoding="utf-8"))
+    r6_norm_set = set(w3_bl["p6_held_r6_artist_titles"])
+    conn_p6 = sqlite3.connect(f"file:{data_dir / 'bench_p6/corpus.sqlite'}?mode=ro", uri=True)
+    try:
+        p6_checked = 0
+        for art, tit, na, nt in conn_p6.execute("SELECT artist, title, norm_artist, norm_title FROM catalog_tracks"):
+            if f"{na}|||{nt}" in r6_norm_set:
+                p6_checked += 1
+                assert bl.is_track_blocked(artist=art, title=tit)[0] is True, f"p6 held_r6 bypassed: {art} - {tit}"
+        assert p6_checked == 2049
+    finally:
+        conn_p6.close()
+
+    # Real read-only audit: 0 / 25,200 ug1k catalog bypasses via raw artist+title
+    conn_ug = sqlite3.connect(f"file:{data_dir / 'bench_underground_1k/corpus.sqlite'}?mode=ro", uri=True)
+    try:
+        ug_checked = 0
+        for art, tit in conn_ug.execute("SELECT artist, title FROM catalog_tracks"):
+            ug_checked += 1
+            assert bl.is_track_blocked(artist=art, title=tit)[0] is True, f"ug1k bypassed: {art} - {tit}"
+        assert ug_checked == 25200
+    finally:
+        conn_ug.close()
+
+    with np.load(p6_npz, allow_pickle=False) as z:
+        p6_arts = z["track_artist_id"].copy()
     recs = iter_wave3_surgical_csr(p6_npz, catalog="p6", max_users=200, min_interactions=4)
     man = pack_user_sequences(
         recs,
         tmp_path / "p6_smoke",
         blocklist=bl,
         cfg=PackerConfig(seed=2026, min_history_len=3, max_history_len=64, synthetic_skip_rate=0.10, n_catalog_items=10_247),
+        catalog_track_artist_ids={"p6": p6_arts},
     )
     assert man["leakage_audit"]["zero_overlap_verified"] is True
     assert man["leakage_audit"]["overlap_eval_users"] == 0
     assert man["leakage_audit"]["overlap_eval_tracks"] == 0
+    assert all(v == 0 for v in man["leakage_audit"]["overlap_breakdown"].values())
     assert man["counts"]["total_users"] > 100
 
 
 # ---------------------------------------------------------------------------
-# 8. Colab Orchestrator `--dry-run` (0 CU) & `bash -n` Safety
+# 8. Real Packed-Shard DataLoader, Multi-Step Training, EMA & Checkpoint Resume
 # ---------------------------------------------------------------------------
 
 
-def test_colab_dry_run_snipe_rules_and_bash_syntax(tmp_path: Path) -> None:
+def test_end_to_end_shard_training_ema_eval_and_checkpoint_resume(tmp_path: Path) -> None:
+    """Verify 2-step packed-shard training + EMA + disjoint-val bits_per_play + checkpoint save/reload."""
+    torch.manual_seed(61)
+    n_items = 24
+    cat_audio = _make_random_audio((n_items,), seed=61)
+    cat_npz = save_catalog_audio_npz(tmp_path / "shards/catalog_audio.npz", cat_audio)
+
+    # Pack 24 synthetic users with real skips into zero-leakage memmap shards (train + val splits)
+    recs: list[UserSequenceRecord] = []
+    for u in range(24):
+        evs = [
+            InteractionEvent(
+                item_idx=(u + k) % n_items,
+                play_count=float(1 + (k % 3)),
+                timestamp=float(1000 + k * 250),
+                completion_ratio=0.08 if k == 0 else 0.92,
+            )
+            for k in range(6)
+        ]
+        recs.append(UserSequenceRecord(f"shard_u_{u}", "listenbrainz_full_stream", "syn", evs, has_real_timestamps=True))
+
+    shard_dir = tmp_path / "shards"
+    man = pack_user_sequences(
+        recs,
+        shard_dir,
+        blocklist=ZeroLeakageBlocklist(),
+        cfg=PackerConfig(seed=61, min_history_len=3, max_history_len=8, val_user_frac=0.25, test_user_frac=0.0),
+    )
+    assert man["counts"]["train_users"] >= 8
+    assert man["counts"]["val_users"] >= 2
+
+    store = CatalogAudioStore.from_path(cat_npz)
+    train_loader, val_loader, pop_prior, _ = build_taste_dataloaders(
+        shard_dir,
+        store,
+        batch_size=4,
+        hist_len=6,
+        n_candidates=8,
+        seed=61,
+    )
+    assert val_loader is not None
+    assert pop_prior.shape == (n_items,)
+    assert np.isclose(pop_prior.sum(), 1.0)
+
+    work_dir = tmp_path / "train_out"
+    model = UserTasteTransformer(TasteXfmrConfig.tiny())
+    summary = train_taste_xfmr(
+        model,
+        train_loader,
+        val_loader=val_loader,
+        pop_prior=pop_prior,
+        tcfg=TasteTrainConfig(
+            preset="tiny",
+            batch_size=4,
+            hist_len=6,
+            n_candidates=8,
+            steps=2,
+            warmup_steps=1,
+            lr=1e-3,
+            use_bf16=False,
+            eval_every=2,
+            ckpt_every=2,
+            log_every=1,
+            seed=61,
+        ),
+        preflight_cfg=TastePreflightConfig(
+            preflight_seconds=0.05,
+            min_measured_steps=1,
+            warmup_steps=1,
+            enforce_mfu_on_cpu=False,
+        ),
+        work_dir=work_dir,
+        manifest_path=shard_dir / "manifest.json",
+        device="cpu",
+        run_preflight=True,
+    )
+    assert summary["steps_completed"] == 2
+    assert summary["preflight"]["passed"] is True
+    assert summary["final_loss"] is not None and np.isfinite(summary["final_loss"])
+    assert summary["best_val_bits_per_play"] is not None and summary["best_val_bits_per_play"] > 0.0
+    assert Path(summary["ckpt_latest"]).is_file()
+    assert Path(summary["ckpt_best"]).is_file()
+    assert (work_dir / "train_summary.json").is_file()
+
+    # Reload checkpoint into fresh model + EMA and verify exact parameter restoration + step resume
+    m_reload = UserTasteTransformer(TasteXfmrConfig.tiny())
+    ema_reload = TasteModelEMA(m_reload)
+    ck = load_taste_checkpoint(summary["ckpt_latest"], model=m_reload, ema=ema_reload, restore_rng=True)
+    assert ck["step"] == 2
+    assert ema_reload.num_updates == 2
+    for k, v in model.state_dict().items():
+        assert float((v - m_reload.state_dict()[k]).abs().max().item()) == 0.0
+
+    # Resume for 1 additional step (step 2 -> step 3) cleanly
+    summary_resumed = train_taste_xfmr(
+        m_reload,
+        train_loader,
+        val_loader=val_loader,
+        pop_prior=pop_prior,
+        tcfg=TasteTrainConfig(
+            preset="tiny",
+            batch_size=4,
+            hist_len=6,
+            n_candidates=8,
+            steps=3,
+            warmup_steps=1,
+            lr=1e-3,
+            use_bf16=False,
+            eval_every=3,
+            ckpt_every=3,
+            log_every=1,
+            seed=61,
+        ),
+        work_dir=work_dir,
+        manifest_path=shard_dir / "manifest.json",
+        resume_from=summary["ckpt_latest"],
+        device="cpu",
+        run_preflight=False,
+    )
+    assert summary_resumed["start_step"] == 2
+    assert summary_resumed["steps_completed"] == 3
+
+
+# ---------------------------------------------------------------------------
+# 9. Colab Orchestrator `--dry-run` (0 CU), HF Shard Sync & `bash -n` Safety
+# ---------------------------------------------------------------------------
+
+
+def test_colab_dry_run_snipe_rules_hf_shard_sync_and_bash_syntax(tmp_path: Path) -> None:
     calls: list[tuple] = []
 
     def _forbidden_colab(*args, **kwargs):
@@ -720,11 +983,16 @@ def test_colab_dry_run_snipe_rules_and_bash_syntax(tmp_path: Path) -> None:
         assert lo <= plan["n_params"] <= hi
         assert plan["snipe_schedule"][0] == ["G4", "A100:HM", "A100", "H100"]
 
-        # Verify remote bash script syntax with `bash -n` and secret hygiene
+        # Verify remote bash script syntax with `bash -n`, HF shard download wiring, and secret hygiene
         script_txt = build_remote_taste_launch_script(dcfg)
         assert "colab stop --all" not in script_txt
         assert "chmod 600" in script_txt
         assert "set -euo pipefail" in script_txt
+        assert "snapshot_download" in script_txt
+        assert dcfg.hf_shards_prefix in script_txt
+        assert 'test -f "$SHARD_DIR/manifest.json"' in script_txt
+        assert "--catalog-audio-path" in script_txt
+        assert "--push-hf" in script_txt
         sh_path = tmp_path / f"launch_{preset}.sh"
         sh_path.write_text(script_txt, encoding="utf-8")
         res = subprocess.run(["bash", "-n", str(sh_path)], capture_output=True, text=True, check=False)

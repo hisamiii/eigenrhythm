@@ -23,10 +23,11 @@ import bz2
 import gzip
 import hashlib
 import json
+import re
 import sqlite3
 import unicodedata
 from collections import Counter, defaultdict
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
@@ -34,6 +35,40 @@ from typing import Any
 import numpy as np
 
 from eigenrhythm.bench.academic_suite import DISJOINT_MPD_SLICES_100
+from eigenrhythm.textnorm import (
+    norm_artist as _textnorm_artist,
+    norm_title as _textnorm_title,
+    split_artists as _textnorm_split_artists,
+)
+
+
+_LIGATURE_TABLE = str.maketrans(
+    {
+        "œ": "oe",
+        "Œ": "oe",
+        "æ": "ae",
+        "Æ": "ae",
+        "ß": "ss",
+        "ẞ": "ss",
+        "ø": "o",
+        "Ø": "o",
+        "đ": "d",
+        "Đ": "d",
+        "ł": "l",
+        "Ł": "l",
+        "þ": "th",
+        "Þ": "th",
+    }
+)
+_EXTRA_ARTIST_SPLIT_RE = re.compile(
+    r"\s*(?:\band\s+the\b|&\s*the\b|\bx\b(?=\s)|×|\bfeat\.?\b|\bft\.?\b|\bfeaturing\b|&|,)\s*",
+    re.I,
+)
+_TITLE_FEAT_RE = re.compile(
+    r"(?:[\(\[\{]\s*(?:feat\.?|ft\.?|featuring|with)\s+([^\)\]\}]+)[\)\]\}]|"
+    r"\b(?:feat\.?|ft\.?|featuring)\s+([^\(\[\{\-–—]+))",
+    re.I,
+)
 
 
 SOURCE_NAME_TO_ID: dict[str, int] = {
@@ -57,12 +92,96 @@ class ZeroLeakagePackError(RuntimeError):
     """Raised fail-closed whenever an eval user or eval track leaks into packed shards."""
 
 
-def normalize_text(text: str | None) -> str:
-    """NFKD-normalize and casefold artist/title/username text for blocklist matching."""
+def _fold_diacritics_and_ligatures(text: str | None) -> str:
+    """Fold European ligatures and strip NFKD combining diacritics (`Mn`), preserving kana dakuten."""
     if not text:
         return ""
-    s = unicodedata.normalize("NFKD", str(text)).strip().lower()
+    s = str(text).strip().translate(_LIGATURE_TABLE)
+    out_chars: list[str] = []
+    for ch in s:
+        cp = ord(ch)
+        if 0x3040 <= cp <= 0x30FF:
+            out_chars.append(ch)
+            continue
+        decomp = unicodedata.normalize("NFKD", ch)
+        out_chars.append("".join(c for c in decomp if unicodedata.category(c) != "Mn"))
+    return "".join(out_chars)
+
+
+def normalize_text(text: str | None) -> str:
+    """Hardened NFKD + ligature-folded + casefolded whitespace-normalized text (usernames/general)."""
+    if not text:
+        return ""
+    s = _fold_diacritics_and_ligatures(text).casefold().strip()
     return " ".join(s.split())
+
+
+def normalize_artist(text: str | None) -> str:
+    """Canonical Wave-3 hardened artist normalization (diacritics, ligatures, punctuation, leading 'the ')."""
+    if not text:
+        return ""
+    return _textnorm_artist(_fold_diacritics_and_ligatures(text))
+
+
+def normalize_title(text: str | None) -> str:
+    """Canonical Wave-3 hardened title normalization (diacritics, ligatures, brackets, noise, punctuation)."""
+    if not text:
+        return ""
+    return _textnorm_title(_fold_diacritics_and_ligatures(text))
+
+
+def collapse_artist_text(norm_artist_str: str) -> str:
+    """Space/punctuation-collapsed artist key matching `#577` (`>= 4` ASCII chars or non-ASCII)."""
+    c = norm_artist_str.replace(" ", "").replace("_", "")
+    if not c:
+        return ""
+    if c.isascii() and len(c) < 4:
+        return ""
+    return c
+
+
+def extract_artist_keys(
+    artist: str | None,
+    title: str | None = None,
+    *,
+    include_extra_splits: bool = True,
+) -> tuple[set[str], set[str]]:
+    """Extract `(norm_keys, collapsed_keys)` covering full name, atomic splits, `& the`/`and the`/`x`/`feat.`, and title feats."""
+    norm_keys: set[str] = set()
+    collapsed_keys: set[str] = set()
+
+    def _add_norm(val: str) -> None:
+        if not val:
+            return
+        norm_keys.add(val)
+        col = collapse_artist_text(val)
+        if col:
+            collapsed_keys.add(col)
+
+    if artist:
+        folded = _fold_diacritics_and_ligatures(artist)
+        _add_norm(_textnorm_artist(folded))
+        for tok in _textnorm_split_artists(folded):
+            _add_norm(tok)
+        if include_extra_splits:
+            for part in _EXTRA_ARTIST_SPLIT_RE.split(folded):
+                p_norm = _textnorm_artist(part)
+                if p_norm and (not p_norm.isascii() or len(p_norm) >= 2):
+                    _add_norm(p_norm)
+
+    if title:
+        folded_t = _fold_diacritics_and_ligatures(title)
+        for m in _TITLE_FEAT_RE.finditer(folded_t):
+            feat_raw = m.group(1) or m.group(2) or ""
+            for tok in _textnorm_split_artists(feat_raw):
+                _add_norm(tok)
+            if include_extra_splits:
+                for part in _EXTRA_ARTIST_SPLIT_RE.split(feat_raw):
+                    p_norm = _textnorm_artist(part)
+                    if p_norm and (not p_norm.isascii() or len(p_norm) >= 2):
+                        _add_norm(p_norm)
+
+    return norm_keys, collapsed_keys
 
 
 def _sha256_sorted_strings(items: Iterable[str]) -> str:
@@ -203,7 +322,9 @@ class ZeroLeakageBlocklist:
     blocked_track_indices: dict[str, set[int]] = field(default_factory=lambda: defaultdict(set))
     blocked_artist_ids: dict[str, set[int]] = field(default_factory=lambda: defaultdict(set))
     blocked_artists_norm: set[str] = field(default_factory=set)
+    blocked_artists_collapsed: set[str] = field(default_factory=set)
     blocked_artist_titles_norm: set[str] = field(default_factory=set)
+    blocked_artist_titles_collapsed: set[str] = field(default_factory=set)
     blocked_rec_mbids: set[str] = field(default_factory=set)
     blocked_art_mbids: set[str] = field(default_factory=set)
     loaded_sources: list[str] = field(default_factory=list)
@@ -238,17 +359,37 @@ class ZeroLeakageBlocklist:
         if catalog is not None and artist_id is not None:
             self.blocked_artist_ids[str(catalog)].add(int(artist_id))
         if artist:
-            na = normalize_text(artist)
-            if na:
-                self.blocked_artists_norm.add(na)
+            # Store canonical full & atomic split artist keys (never shatter protected bands in blocklist)
+            norm_keys, col_keys = extract_artist_keys(artist, title=title, include_extra_splits=False)
+            self.blocked_artists_norm.update(norm_keys)
+            self.blocked_artists_collapsed.update(col_keys)
             if title:
-                nt = normalize_text(title)
-                if na and nt:
-                    self.blocked_artist_titles_norm.add(f"{na}|||{nt}")
+                nt = normalize_title(title)
+                if nt:
+                    for nk in norm_keys:
+                        self.blocked_artist_titles_norm.add(f"{nk}|||{nt}")
+                    for ck in col_keys:
+                        self.blocked_artist_titles_collapsed.add(f"{ck}|||{nt}")
         if rec_mbid:
             self.blocked_rec_mbids.add(str(rec_mbid).strip().lower())
         if art_mbid:
             self.blocked_art_mbids.add(str(art_mbid).strip().lower())
+
+    def add_blocked_artist_title_key(self, raw_at: str) -> None:
+        """Ingest a pre-formatted `artist|||title` blocklist entry through hardened normalization."""
+        if "|||" in raw_at:
+            raw_a, raw_t = raw_at.split("|||", 1)
+            na = normalize_artist(raw_a)
+            nt = normalize_title(raw_t)
+            if na and nt:
+                self.blocked_artist_titles_norm.add(f"{na}|||{nt}")
+                ca = collapse_artist_text(na)
+                if ca:
+                    self.blocked_artist_titles_collapsed.add(f"{ca}|||{nt}")
+        else:
+            s = normalize_text(raw_at)
+            if s:
+                self.blocked_artist_titles_norm.add(s)
 
     def is_user_blocked(
         self,
@@ -289,14 +430,21 @@ class ZeroLeakageBlocklist:
             return True, "blocked_rec_mbid"
         if art_mbid and str(art_mbid).strip().lower() in self.blocked_art_mbids:
             return True, "blocked_art_mbid"
-        if artist:
-            na = normalize_text(artist)
-            if na and na in self.blocked_artists_norm:
+        if artist or title:
+            norm_keys, col_keys = extract_artist_keys(artist, title=title, include_extra_splits=True)
+            if norm_keys & self.blocked_artists_norm:
                 return True, "blocked_artist_norm"
+            if col_keys & self.blocked_artists_collapsed:
+                return True, "blocked_artist_collapsed"
             if title:
-                nt = normalize_text(title)
-                if na and nt and f"{na}|||{nt}" in self.blocked_artist_titles_norm:
-                    return True, "blocked_artist_title_norm"
+                nt = normalize_title(title)
+                if nt:
+                    for nk in norm_keys:
+                        if f"{nk}|||{nt}" in self.blocked_artist_titles_norm:
+                            return True, "blocked_artist_title_norm"
+                    for ck in col_keys:
+                        if f"{ck}|||{nt}" in self.blocked_artist_titles_collapsed:
+                            return True, "blocked_artist_title_collapsed"
         return False, ""
 
     def audit_fingerprint(self) -> dict[str, Any]:
@@ -309,7 +457,9 @@ class ZeroLeakageBlocklist:
                 "blocked_track_indices": {k: len(v) for k, v in sorted(self.blocked_track_indices.items())},
                 "blocked_artist_ids": {k: len(v) for k, v in sorted(self.blocked_artist_ids.items())},
                 "blocked_artists_norm": len(self.blocked_artists_norm),
+                "blocked_artists_collapsed": len(self.blocked_artists_collapsed),
                 "blocked_artist_titles_norm": len(self.blocked_artist_titles_norm),
+                "blocked_artist_titles_collapsed": len(self.blocked_artist_titles_collapsed),
                 "blocked_rec_mbids": len(self.blocked_rec_mbids),
                 "blocked_art_mbids": len(self.blocked_art_mbids),
             },
@@ -318,6 +468,7 @@ class ZeroLeakageBlocklist:
                 "blocked_orig_user_ids": _sha256_sorted_strings(str(i) for i in self.blocked_orig_user_ids),
                 "blocked_mpd_pids": _sha256_sorted_strings(str(i) for i in self.blocked_mpd_pids),
                 "blocked_artists_norm": _sha256_sorted_strings(self.blocked_artists_norm),
+                "blocked_artists_collapsed": _sha256_sorted_strings(self.blocked_artists_collapsed),
             },
             "loaded_sources": list(self.loaded_sources),
         }
@@ -329,12 +480,13 @@ class ZeroLeakageBlocklist:
         *,
         block_p6_held_r6_tracks: bool = True,
         block_ug1k_eval_tracks: bool = False,
+        block_personal_library_tracks: bool = False,
     ) -> ZeroLeakageBlocklist:
         """Assemble full zero-leakage blocklist strictly read-only from local data directory."""
         root = Path(data_dir)
         bl = cls()
 
-        # 1. Canonical Wave 3 blocklist JSON
+        # 1. Canonical Wave 3 blocklist JSON (hardened normalization + collapsed keys)
         w3_bl = root / "wave3_dataprep/wave3_blocklist.json"
         if w3_bl.is_file():
             d = json.loads(w3_bl.read_text(encoding="utf-8"))
@@ -343,12 +495,12 @@ class ZeroLeakageBlocklist:
                     bl.add_blocked_user(username=str(u))
             for uid in d.get("p6_eval_1k_orig_ids", []):
                 bl.add_blocked_user(orig_user_id=int(uid))
-            for key in ("p6_held_r6_artists", "audio_blocked_artists"):
+            for key in ("p6_held_r6_artists", "ug1k_catalog_artists", "audio_blocked_artists"):
                 for a in d.get(key, []):
-                    bl.blocked_artists_norm.add(normalize_text(str(a)))
-            for key in ("p6_held_r6_artist_titles", "audio_blocked_artist_titles"):
+                    bl.add_blocked_track(artist=str(a))
+            for key in ("p6_held_r6_artist_titles", "ug1k_catalog_artist_titles", "audio_blocked_artist_titles"):
                 for at in d.get(key, []):
-                    bl.blocked_artist_titles_norm.add(normalize_text(str(at)))
+                    bl.add_blocked_artist_title_key(str(at))
             for m in d.get("audio_blocked_rec_mbids", []):
                 bl.blocked_rec_mbids.add(str(m).strip().lower())
             for m in d.get("audio_blocked_art_mbids", []):
@@ -367,7 +519,7 @@ class ZeroLeakageBlocklist:
                         bl.blocked_artist_ids["p6"].update(int(arts[i]) for i in r6 if 0 <= i < len(arts))
             bl.loaded_sources.append(str(fp6))
 
-        # 3. Bench P6 & UG1K SQLite eval users (strictly mode=ro)
+        # 3. Bench P6 & UG1K SQLite eval users & catalog metadata (strictly mode=ro)
         for rel, cat in (
             ("bench_p6/corpus.sqlite", "p6"),
             ("bench_underground_1k/corpus.sqlite", "ug1k"),
@@ -383,14 +535,43 @@ class ZeroLeakageBlocklist:
                     for (uname,) in conn.execute(f"SELECT [{uname_col}] FROM users").fetchall():
                         if uname:
                             bl.add_blocked_user(username=str(uname))
-                if cat == "ug1k" and block_ug1k_eval_tracks:
-                    n_cat = int(conn.execute("SELECT COUNT(*) FROM catalog_tracks").fetchone()[0])
-                    bl.blocked_track_indices["ug1k"].update(range(n_cat))
+                if cat == "ug1k":
+                    rows = conn.execute(
+                        "SELECT artist, title, recording_mbid, artist_mbid FROM catalog_tracks"
+                    ).fetchall()
+                    for art, tit, rmb, amb in rows:
+                        bl.add_blocked_track(artist=art, title=tit, rec_mbid=rmb, art_mbid=amb)
+                    if block_ug1k_eval_tracks:
+                        bl.blocked_track_indices["ug1k"].update(range(len(rows)))
             finally:
                 conn.close()
             bl.loaded_sources.append(str(dbp))
 
-        # 4. Sealed Spotify MPD eval split playlists & slices
+        # 4. Personal `library.db` (strictly mode=ro): always isolate personal user handles
+        lib_db = root / "library.db"
+        if lib_db.is_file():
+            conn = _open_sqlite_ro(lib_db)
+            try:
+                bl.add_blocked_user(username="personal_library")
+                bl.add_blocked_user(username="local_personal_user")
+                # Discover personal Last.fm/ListenBrainz handles from local export filenames & meta table
+                for csv_p in sorted(root.glob("lastfm_*.csv")):
+                    handle = csv_p.stem[len("lastfm_") :].strip()
+                    if handle:
+                        bl.add_blocked_user(username=handle)
+                tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+                if "meta" in tables:
+                    for k, v in conn.execute("SELECT key, value FROM meta").fetchall():
+                        if k and any(tok in str(k).lower() for tok in ("user", "handle", "account")) and v:
+                            bl.add_blocked_user(username=str(v))
+                if block_personal_library_tracks and "tracks" in tables:
+                    for art, tit in conn.execute("SELECT artist, title FROM tracks").fetchall():
+                        bl.add_blocked_track(artist=art, title=tit)
+            finally:
+                conn.close()
+            bl.loaded_sources.append(str(lib_db))
+
+        # 5. Sealed Spotify MPD eval split playlists & slices
         mpd_npz = root / "academic_suite/spotify_mpd_sealed/sealed_mpd_split.npz"
         if mpd_npz.is_file():
             with np.load(mpd_npz, allow_pickle=True) as z:
@@ -765,6 +946,7 @@ def pack_user_sequences(
     *,
     blocklist: ZeroLeakageBlocklist,
     cfg: PackerConfig | None = None,
+    catalog_track_artist_ids: Mapping[str, Sequence[int] | np.ndarray] | None = None,
 ) -> dict[str, Any]:
     """Pack multi-source user interaction sequences into zero-leakage memmap shards + `manifest.json`."""
     pc = cfg if cfg is not None else PackerConfig()
@@ -780,7 +962,48 @@ def pack_user_sequences(
     seen_users_packed: set[str] = set()
     seen_orig_ids_packed: set[int] = set()
     seen_mpd_pids_packed: set[int] = set()
+    seen_mpd_slices_packed: set[str] = set()
     seen_items_by_catalog: dict[str, set[int]] = defaultdict(set)
+    seen_artist_ids_by_catalog: dict[str, set[int]] = defaultdict(set)
+    seen_artists_norm: set[str] = set()
+    seen_artists_collapsed: set[str] = set()
+    seen_artist_titles_norm: set[str] = set()
+    seen_artist_titles_collapsed: set[str] = set()
+    seen_rec_mbids: set[str] = set()
+    seen_art_mbids: set[str] = set()
+
+    # Track -> artist mapping for enforcing blocked_artist_ids during synthetic skip sampling
+    cat_art_arrays: dict[str, np.ndarray] = {
+        str(k): np.asarray(v, dtype=np.int64) for k, v in (catalog_track_artist_ids or {}).items()
+    }
+    observed_item_artist: dict[str, dict[int, int]] = defaultdict(dict)
+
+    def _lookup_artist_id(catalog: str, item_idx: int) -> int | None:
+        arr = cat_art_arrays.get(catalog)
+        if arr is not None and 0 <= item_idx < len(arr):
+            return int(arr[item_idx])
+        return observed_item_artist[catalog].get(item_idx)
+
+    def _record_packed_event_audit(catalog: str, ev: InteractionEvent) -> None:
+        seen_items_by_catalog[catalog].add(int(ev.item_idx))
+        aid = ev.artist_id if ev.artist_id is not None else _lookup_artist_id(catalog, int(ev.item_idx))
+        if aid is not None:
+            seen_artist_ids_by_catalog[catalog].add(int(aid))
+        if ev.artist or ev.title:
+            nks, cks = extract_artist_keys(ev.artist, title=ev.title, include_extra_splits=True)
+            seen_artists_norm.update(nks)
+            seen_artists_collapsed.update(cks)
+            if ev.title:
+                nt = normalize_title(ev.title)
+                if nt:
+                    for nk in nks:
+                        seen_artist_titles_norm.add(f"{nk}|||{nt}")
+                    for ck in cks:
+                        seen_artist_titles_collapsed.add(f"{ck}|||{nt}")
+        if ev.rec_mbid:
+            seen_rec_mbids.add(str(ev.rec_mbid).strip().lower())
+        if ev.art_mbid:
+            seen_art_mbids.add(str(ev.art_mbid).strip().lower())
 
     buf = _new_shard_buffer()
     shard_metas: list[dict[str, Any]] = []
@@ -804,10 +1027,13 @@ def pack_user_sequences(
         # Filter events strictly against eval track/artist/MBID blocklist
         clean_evs: list[InteractionEvent] = []
         for ev in rec.events:
+            if ev.artist_id is not None:
+                observed_item_artist[rec.catalog][int(ev.item_idx)] = int(ev.artist_id)
+            ev_artist_id = ev.artist_id if ev.artist_id is not None else _lookup_artist_id(rec.catalog, int(ev.item_idx))
             t_blocked, t_reason = blocklist.is_track_blocked(
                 catalog=rec.catalog,
                 track_idx=ev.item_idx,
-                artist_id=ev.artist_id,
+                artist_id=ev_artist_id,
                 artist=ev.artist,
                 title=ev.title,
                 rec_mbid=ev.rec_mbid,
@@ -897,28 +1123,38 @@ def pack_user_sequences(
             hist_dprev.append(float(max(0.0, float(dt_i))))
             hist_sess.append(int(sb_i))
             hist_synth.append(0)
-            seen_items_by_catalog[rec.catalog].add(int(ev.item_idx))
+            _record_packed_event_audit(rec.catalog, ev)
 
-        # Optional explicitly-tagged synthetic skip injection (strictly avoiding blocked/positive items)
+        # Optional explicitly-tagged synthetic skip injection (strictly avoiding blocked tracks & artists)
         if pc.synthetic_skip_rate > 0.0 and pc.n_catalog_items > 0:
             n_synth = max(1, int(round(len(hist_items) * pc.synthetic_skip_rate)))
             n_synth = min(n_synth, max(0, pc.max_history_len - len(hist_items)))
             user_pos_set = set(hist_items) | {int(e.item_idx) for e in tgt_evs}
-            cat_blocked = blocklist.blocked_track_indices.get(rec.catalog, set())
+            cat_blocked_tracks = blocklist.blocked_track_indices.get(rec.catalog, set())
+            cat_blocked_arts = blocklist.blocked_artist_ids.get(rec.catalog, set())
             for _ in range(n_synth):
-                for _attempt in range(16):
+                for _attempt in range(32):
                     cand = int(rng.integers(0, pc.n_catalog_items))
-                    if cand not in user_pos_set and cand not in cat_blocked:
-                        hist_items.append(cand)
-                        hist_comp.append(float(rng.uniform(0.02, max(0.03, pc.skip_threshold - 0.03))))
-                        hist_plays.append(1.0)
-                        hist_rec.append(float(rng.uniform(60.0, 86400.0)))
-                        hist_dprev.append(float(rng.uniform(10.0, 120.0)))
-                        hist_sess.append(0)
-                        hist_synth.append(1)
-                        seen_items_by_catalog[rec.catalog].add(cand)
-                        total_synth_skips += 1
-                        break
+                    if cand in user_pos_set or cand in cat_blocked_tracks:
+                        continue
+                    cand_art_id = _lookup_artist_id(rec.catalog, cand)
+                    if cand_art_id is not None and cand_art_id in cat_blocked_arts:
+                        continue
+                    # Fail-closed when blocked_artist_ids exist for this catalog and artist mapping is unknown
+                    if cat_blocked_arts and cand_art_id is None:
+                        continue
+                    hist_items.append(cand)
+                    hist_comp.append(float(rng.uniform(0.02, max(0.03, pc.skip_threshold - 0.03))))
+                    hist_plays.append(1.0)
+                    hist_rec.append(float(rng.uniform(60.0, 86400.0)))
+                    hist_dprev.append(float(rng.uniform(10.0, 120.0)))
+                    hist_sess.append(0)
+                    hist_synth.append(1)
+                    seen_items_by_catalog[rec.catalog].add(cand)
+                    if cand_art_id is not None:
+                        seen_artist_ids_by_catalog[rec.catalog].add(cand_art_id)
+                    total_synth_skips += 1
+                    break
 
         tgt_items: list[int] = []
         tgt_comp: list[float] = []
@@ -930,7 +1166,7 @@ def pack_user_sequences(
                 else float(np.clip(0.68 + 0.12 * np.log1p(max(ev.play_count, 1.0)), 0.70, 1.0))
             )
             tgt_comp.append(comp)
-            seen_items_by_catalog[rec.catalog].add(int(ev.item_idx))
+            _record_packed_event_audit(rec.catalog, ev)
 
         split_id = _assign_user_split(pc.seed, rec.source_name, rec.user_key, pc.val_user_frac, pc.test_user_frac)
         src_id = SOURCE_NAME_TO_ID.get(rec.source_name, 0)
@@ -955,6 +1191,8 @@ def pack_user_sequences(
             seen_orig_ids_packed.add(int(rec.orig_user_id))
         if rec.mpd_pid is not None:
             seen_mpd_pids_packed.add(int(rec.mpd_pid))
+        if rec.mpd_slice is not None:
+            seen_mpd_slices_packed.add(str(rec.mpd_slice))
         per_source_users[rec.source_name] += 1
         split_counts[split_id] += 1
         total_users += 1
@@ -970,20 +1208,47 @@ def pack_user_sequences(
         sd = shards_root / f"shard_{len(shard_metas):04d}"
         shard_metas.append(_flush_shard(sd, buf))
 
-    # Post-pack independent zero-leakage verification pass
+    # Post-pack independent zero-leakage verification pass across all user/track/artist/MBID/slice keys
+    overlap_mpd_slices = len(seen_mpd_slices_packed & blocklist.blocked_mpd_slices)
     overlap_users = (
         len(seen_users_packed & blocklist.blocked_usernames)
         + len(seen_orig_ids_packed & blocklist.blocked_orig_user_ids)
         + len(seen_mpd_pids_packed & blocklist.blocked_mpd_pids)
+        + overlap_mpd_slices
     )
-    overlap_tracks = sum(
+    overlap_track_idx = sum(
         len(items & blocklist.blocked_track_indices.get(cat, set()))
         for cat, items in seen_items_by_catalog.items()
+    )
+    overlap_artist_ids = sum(
+        len(arts & blocklist.blocked_artist_ids.get(cat, set()))
+        for cat, arts in seen_artist_ids_by_catalog.items()
+    )
+    overlap_artists_norm = len(seen_artists_norm & blocklist.blocked_artists_norm)
+    overlap_artists_collapsed = len(seen_artists_collapsed & blocklist.blocked_artists_collapsed)
+    overlap_artist_titles = (
+        len(seen_artist_titles_norm & blocklist.blocked_artist_titles_norm)
+        + len(seen_artist_titles_collapsed & blocklist.blocked_artist_titles_collapsed)
+    )
+    overlap_mbids = (
+        len(seen_rec_mbids & blocklist.blocked_rec_mbids)
+        + len(seen_art_mbids & blocklist.blocked_art_mbids)
+    )
+    overlap_tracks = (
+        overlap_track_idx
+        + overlap_artist_ids
+        + overlap_artists_norm
+        + overlap_artists_collapsed
+        + overlap_artist_titles
+        + overlap_mbids
     )
     if pc.strict_zero_leakage and (overlap_users > 0 or overlap_tracks > 0):
         raise ZeroLeakagePackError(
             f"Post-pack zero-leakage audit FAILED: overlap_eval_users={overlap_users}, "
-            f"overlap_eval_tracks={overlap_tracks}"
+            f"overlap_eval_tracks={overlap_tracks} "
+            f"(track_idx={overlap_track_idx}, artist_ids={overlap_artist_ids}, "
+            f"artists_norm={overlap_artists_norm}, artists_collapsed={overlap_artists_collapsed}, "
+            f"artist_titles={overlap_artist_titles}, mbids={overlap_mbids}, mpd_slices={overlap_mpd_slices})"
         )
 
     manifest = {
@@ -1004,6 +1269,15 @@ def pack_user_sequences(
             "zero_overlap_verified": (overlap_users == 0 and overlap_tracks == 0),
             "overlap_eval_users": overlap_users,
             "overlap_eval_tracks": overlap_tracks,
+            "overlap_breakdown": {
+                "mpd_slices": overlap_mpd_slices,
+                "track_indices": overlap_track_idx,
+                "artist_ids": overlap_artist_ids,
+                "artists_norm": overlap_artists_norm,
+                "artists_collapsed": overlap_artists_collapsed,
+                "artist_titles": overlap_artist_titles,
+                "mbids": overlap_mbids,
+            },
             "rejected_users_by_reason": dict(rejected_users),
             "rejected_events_by_reason": dict(rejected_events),
             "blocklist_fingerprint": blocklist.audit_fingerprint(),

@@ -16,11 +16,12 @@ import argparse
 import copy
 import json
 import math
+import os
 import random
 import tempfile
 import time
 from collections.abc import Callable
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -29,6 +30,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 from torch import nn
+from torch.utils.data import DataLoader, Dataset
 
 from eigenrhythm.bench.eval_harness import (
     assert_neural_health,
@@ -36,6 +38,11 @@ from eigenrhythm.bench.eval_harness import (
     compute_bits_per_play_metrics,
     measure_latency_ms,
     run_hard_gates,
+)
+from eigenrhythm.taste_xfmr.data_packer import (
+    SPLIT_TRAIN,
+    SPLIT_VAL,
+    MemmapSequenceShardReader,
 )
 from eigenrhythm.taste_xfmr.model import (
     ImplicitEngagement,
@@ -442,8 +449,478 @@ class TasteTrainConfig:
     use_bf16: bool = True
     use_compile: bool = False
     seed: int = 42
+    ema_decay: float = 0.999
+    eval_every: int = 500
+    eval_max_batches: int = 32
     ckpt_every: int = 1_000
     log_every: int = 50
+    push_hf: bool = False
+    hf_repo: str = "hisamiii/eigenrhythm-cache"
+    hf_ckpt_prefix: str = "phase9_taste_xfmr_checkpoints"
+    num_workers: int = 0
+
+
+# ---------------------------------------------------------------------------
+# Catalog Audio Store, Packed-Shard Dataset & DataLoader
+# ---------------------------------------------------------------------------
+
+
+class CatalogAudioStore:
+    """Zero-copy/memmap-backed store of raw `encoder_v2_base` item embeddings for shard training.
+
+    Supports loading from:
+      - An `.npz` archive (`stream_compact`, `trajectory`, `dynamics_16`, `stem_active`,
+        optional `global_acoustic`), OR
+      - A directory of `.npy` memmaps with those same base names, OR
+      - An in-memory `TrackAudioFeatures` bundle.
+    """
+
+    def __init__(
+        self,
+        *,
+        stream_compact: np.ndarray | torch.Tensor,
+        trajectory: np.ndarray | torch.Tensor,
+        dynamics_16: np.ndarray | torch.Tensor,
+        stem_active: np.ndarray | torch.Tensor,
+        global_acoustic: np.ndarray | torch.Tensor | None = None,
+    ):
+        self.stream_compact = (
+            stream_compact.detach().cpu().numpy() if isinstance(stream_compact, torch.Tensor) else stream_compact
+        )
+        self.trajectory = trajectory.detach().cpu().numpy() if isinstance(trajectory, torch.Tensor) else trajectory
+        self.dynamics_16 = dynamics_16.detach().cpu().numpy() if isinstance(dynamics_16, torch.Tensor) else dynamics_16
+        self.stem_active = stem_active.detach().cpu().numpy() if isinstance(stem_active, torch.Tensor) else stem_active
+        self.global_acoustic = (
+            global_acoustic.detach().cpu().numpy()
+            if isinstance(global_acoustic, torch.Tensor)
+            else global_acoustic
+        )
+        self.n_items = int(self.stream_compact.shape[0])
+        if (
+            int(self.trajectory.shape[0]) != self.n_items
+            or int(self.dynamics_16.shape[0]) != self.n_items
+            or int(self.stem_active.shape[0]) != self.n_items
+        ):
+            raise ValueError("CatalogAudioStore arrays must share identical leading item count N")
+
+    @classmethod
+    def from_path(cls, path: str | Path) -> CatalogAudioStore:
+        p = Path(path)
+        if p.is_dir():
+            glob_p = p / "global_acoustic.npy"
+            return cls(
+                stream_compact=np.load(p / "stream_compact.npy", mmap_mode="r"),
+                trajectory=np.load(p / "trajectory.npy", mmap_mode="r"),
+                dynamics_16=np.load(p / "dynamics_16.npy", mmap_mode="r"),
+                stem_active=np.load(p / "stem_active.npy", mmap_mode="r"),
+                global_acoustic=np.load(glob_p, mmap_mode="r") if glob_p.is_file() else None,
+            )
+        if p.is_file():
+            with np.load(p, allow_pickle=False) as z:
+                return cls(
+                    stream_compact=z["stream_compact"].copy(),
+                    trajectory=z["trajectory"].copy(),
+                    dynamics_16=z["dynamics_16"].copy(),
+                    stem_active=z["stem_active"].copy(),
+                    global_acoustic=z["global_acoustic"].copy() if "global_acoustic" in z else None,
+                )
+        raise FileNotFoundError(f"CatalogAudioStore path not found: {p}")
+
+    @classmethod
+    def from_track_audio_features(cls, audio: TrackAudioFeatures) -> CatalogAudioStore:
+        return cls(
+            stream_compact=audio.stream_compact,
+            trajectory=audio.trajectory,
+            dynamics_16=audio.dynamics_16,
+            stem_active=audio.stem_active,
+            global_acoustic=audio.global_acoustic,
+        )
+
+    def gather(self, indices: np.ndarray | torch.Tensor) -> TrackAudioFeatures:
+        idx = np.asarray(indices, dtype=np.int64)
+        idx_clamped = np.clip(idx, 0, self.n_items - 1)
+        return TrackAudioFeatures(
+            stream_compact=torch.from_numpy(np.asarray(self.stream_compact[idx_clamped], dtype=np.float32)),
+            trajectory=torch.from_numpy(np.asarray(self.trajectory[idx_clamped], dtype=np.float32)),
+            dynamics_16=torch.from_numpy(np.asarray(self.dynamics_16[idx_clamped], dtype=np.float32)),
+            stem_active=torch.from_numpy(np.asarray(self.stem_active[idx_clamped], dtype=np.float32)),
+            global_acoustic=(
+                torch.from_numpy(np.asarray(self.global_acoustic[idx_clamped], dtype=np.float32))
+                if self.global_acoustic is not None
+                else None
+            ),
+        )
+
+
+def save_catalog_audio_npz(path: str | Path, audio: TrackAudioFeatures, *, fp16: bool = True) -> Path:
+    """Save raw `encoder_v2_base` item catalog features to an `.npz` file."""
+    out_p = Path(path)
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+    dt = np.float16 if fp16 else np.float32
+    arrays: dict[str, np.ndarray] = {
+        "stream_compact": audio.stream_compact.detach().cpu().numpy().astype(dt),
+        "trajectory": audio.trajectory.detach().cpu().numpy().astype(dt),
+        "dynamics_16": audio.dynamics_16.detach().cpu().numpy().astype(dt),
+        "stem_active": audio.stem_active.detach().cpu().numpy().astype(dt),
+    }
+    if audio.global_acoustic is not None:
+        arrays["global_acoustic"] = audio.global_acoustic.detach().cpu().numpy().astype(dt)
+    tmp_p = out_p.with_suffix(".tmp.npz")
+    np.savez(tmp_p, **arrays)
+    tmp_p.replace(out_p)
+    return out_p
+
+
+class PackedTasteSequenceDataset(Dataset):
+    """Zero-copy memmap PyTorch Dataset over packed zero-leakage user sequence shards."""
+
+    def __init__(
+        self,
+        shard_dir: str | Path,
+        catalog_store: CatalogAudioStore,
+        *,
+        split_id: int = SPLIT_TRAIN,
+        hist_len: int = 64,
+        n_candidates: int = 128,
+        skip_threshold: float = 0.30,
+        blocked_track_indices: set[int] | None = None,
+        seed: int = 42,
+    ):
+        self.shard_root = Path(shard_dir)
+        self.manifest_path = self.shard_root / "manifest.json"
+        if not self.manifest_path.is_file():
+            raise FileNotFoundError(f"Packed shard manifest.json missing at {self.manifest_path}")
+        self.manifest = json.loads(self.manifest_path.read_text(encoding="utf-8"))
+        audit = self.manifest.get("leakage_audit", {})
+        if not bool(audit.get("zero_overlap_verified", False)):
+            raise TastePreflightError(f"Refusing to load unverified/leaked shard manifest: {audit}")
+
+        self.catalog = catalog_store
+        self.split_id = int(split_id)
+        self.hist_len = int(hist_len)
+        self.n_candidates = int(n_candidates)
+        self.skip_threshold = float(skip_threshold)
+        self.seed = int(seed)
+        self.epoch = 0
+
+        self.readers: list[MemmapSequenceShardReader] = []
+        self.index_map: list[tuple[int, int]] = []
+        for s_idx, sm in enumerate(self.manifest.get("shards", [])):
+            rd = MemmapSequenceShardReader(self.shard_root / "shards" / sm["shard_name"])
+            self.readers.append(rd)
+            splits = np.asarray(rd.user_split)
+            for u_idx in np.flatnonzero(splits == self.split_id):
+                self.index_map.append((s_idx, int(u_idx)))
+
+        # Build pool of valid non-blocked candidate track indices for negative sampling
+        blocked = set(int(i) for i in (blocked_track_indices or set()))
+        self.valid_neg_pool = np.asarray(
+            [i for i in range(self.catalog.n_items) if i not in blocked],
+            dtype=np.int64,
+        )
+        if self.valid_neg_pool.size == 0:
+            raise ValueError("No valid non-blocked items available for candidate sampling")
+
+    def set_epoch(self, epoch: int) -> None:
+        self.epoch = int(epoch)
+
+    def compute_train_pop_prior(self) -> np.ndarray:
+        """Compute train-split item popularity counts strictly from `SPLIT_TRAIN` shards."""
+        counts = np.ones(self.catalog.n_items, dtype=np.float64)  # Laplace smoothing >= 1
+        for rd in self.readers:
+            splits = np.asarray(rd.user_split)
+            for u_idx in np.flatnonzero(splits == SPLIT_TRAIN):
+                hs, he = int(rd.user_ptr[u_idx]), int(rd.user_ptr[u_idx + 1])
+                ts, te = int(rd.target_ptr[u_idx]), int(rd.target_ptr[u_idx + 1])
+                h_it = np.asarray(rd.hist_item_idx[hs:he], dtype=np.int64)
+                t_it = np.asarray(rd.target_item_idx[ts:te], dtype=np.int64)
+                for arr in (h_it, t_it):
+                    ok = (arr >= 0) & (arr < self.catalog.n_items)
+                    if np.any(ok):
+                        np.add.at(counts, arr[ok], 1.0)
+        return counts / float(counts.sum())
+
+    def __len__(self) -> int:
+        return len(self.index_map)
+
+    def __getitem__(self, idx: int) -> dict[str, Any]:
+        s_idx, u_idx = self.index_map[idx]
+        u = self.readers[s_idx].get_user(u_idx)
+
+        # Take most recent `hist_len` causal history events and left-align with boolean `hist_mask`
+        h_items_raw = u["hist_item_idx"][-self.hist_len :]
+        h_comp_raw = u["hist_completion"][-self.hist_len :]
+        h_plays_raw = u["hist_play_count"][-self.hist_len :]
+        h_rec_raw = u["hist_recency_sec"][-self.hist_len :]
+        h_dt_raw = u["hist_delta_prev_sec"][-self.hist_len :]
+        h_sb_raw = u["hist_session_boundary"][-self.hist_len :]
+        n_h = len(h_items_raw)
+
+        T = self.hist_len
+        h_items = np.zeros(T, dtype=np.int64)
+        h_comp = np.zeros(T, dtype=np.float32)
+        h_plays = np.zeros(T, dtype=np.float32)
+        h_rec = np.zeros(T, dtype=np.float32)
+        h_dt = np.zeros(T, dtype=np.float32)
+        h_sb = np.zeros(T, dtype=np.float32)
+        h_mask = np.zeros(T, dtype=np.bool_)
+        if n_h > 0:
+            h_items[:n_h] = np.clip(h_items_raw, 0, self.catalog.n_items - 1)
+            h_comp[:n_h] = h_comp_raw
+            h_plays[:n_h] = h_plays_raw
+            h_rec[:n_h] = h_rec_raw
+            h_dt[:n_h] = h_dt_raw
+            h_sb[:n_h] = h_sb_raw.astype(np.float32)
+            h_mask[:n_h] = True
+
+        # Assemble candidate pool: positives + explicit skip-veto negatives + sampled negatives
+        C = self.n_candidates
+        tgt_items = [int(i) for i in u["target_item_idx"] if 0 <= int(i) < self.catalog.n_items]
+        if not tgt_items:
+            tgt_items = [int(self.valid_neg_pool[0])]
+        # Cap positives to leave room for negatives
+        max_pos = max(1, min(len(tgt_items), max(1, C // 4)))
+        pos_list = list(dict.fromkeys(tgt_items[:max_pos]))
+        pos_set = set(pos_list)
+
+        # Any skipped track in history provides direct skip-veto candidate supervision
+        skipped_hist = [
+            int(it)
+            for it, comp in zip(h_items[:n_h], h_comp[:n_h])
+            if float(comp) < self.skip_threshold and int(it) not in pos_set
+        ]
+        skip_list = list(dict.fromkeys(skipped_hist))[: max(0, min(2, C - len(pos_list)))]
+        used = pos_set | set(skip_list)
+
+        rng = np.random.default_rng(self.seed + self.epoch * 1_000_003 + idx * 97 + self.split_id * 17)
+        n_needed = max(0, C - len(pos_list) - len(skip_list))
+        neg_list: list[int] = []
+        if n_needed > 0:
+            # Sample quickly without replacement where possible
+            pool = self.valid_neg_pool
+            draw = rng.choice(pool, size=min(len(pool), n_needed + len(used) + 8), replace=(len(pool) < n_needed + len(used)))
+            for d in draw:
+                di = int(d)
+                if di not in used:
+                    used.add(di)
+                    neg_list.append(di)
+                    if len(neg_list) >= n_needed:
+                        break
+            while len(neg_list) < n_needed:
+                neg_list.append(int(pool[int(rng.integers(0, len(pool)))]))
+
+        cand_items = np.zeros(C, dtype=np.int64)
+        pos_mask = np.zeros(C, dtype=np.bool_)
+        skip_cand_mask = np.zeros(C, dtype=np.bool_)
+        cand_valid_mask = np.zeros(C, dtype=np.bool_)
+
+        cur = 0
+        for it in pos_list:
+            cand_items[cur] = it
+            pos_mask[cur] = True
+            cand_valid_mask[cur] = True
+            cur += 1
+        for it in skip_list:
+            cand_items[cur] = it
+            skip_cand_mask[cur] = True
+            cand_valid_mask[cur] = True
+            cur += 1
+        for it in neg_list[: C - cur]:
+            cand_items[cur] = it
+            cand_valid_mask[cur] = True
+            cur += 1
+
+        return {
+            "hist_audio": self.catalog.gather(h_items),
+            "hist_engagement": ImplicitEngagement(
+                completion_ratio=torch.from_numpy(h_comp),
+                play_count=torch.from_numpy(h_plays),
+                recency_sec=torch.from_numpy(h_rec),
+                delta_prev_sec=torch.from_numpy(h_dt),
+                session_boundary=torch.from_numpy(h_sb),
+            ),
+            "hist_mask": torch.from_numpy(h_mask),
+            "cand_audio": self.catalog.gather(cand_items),
+            "cand_item_idx": torch.from_numpy(cand_items),
+            "pos_mask": torch.from_numpy(pos_mask),
+            "cand_valid_mask": torch.from_numpy(cand_valid_mask),
+            "skip_cand_mask": torch.from_numpy(skip_cand_mask),
+        }
+
+
+def collate_taste_batch(samples: list[dict[str, Any]]) -> dict[str, Any]:
+    """Collate per-user `PackedTasteSequenceDataset` samples into a batched tensor dict."""
+    def _stack_audio(key: str) -> TrackAudioFeatures:
+        items = [s[key] for s in samples]
+        has_g = items[0].global_acoustic is not None
+        return TrackAudioFeatures(
+            stream_compact=torch.stack([a.stream_compact for a in items], dim=0),
+            trajectory=torch.stack([a.trajectory for a in items], dim=0),
+            dynamics_16=torch.stack([a.dynamics_16 for a in items], dim=0),
+            stem_active=torch.stack([a.stem_active for a in items], dim=0),
+            global_acoustic=torch.stack([a.global_acoustic for a in items], dim=0) if has_g else None,
+        )
+
+    engs = [s["hist_engagement"] for s in samples]
+    return {
+        "hist_audio": _stack_audio("hist_audio"),
+        "hist_engagement": ImplicitEngagement(
+            completion_ratio=torch.stack([e.completion_ratio for e in engs], dim=0),
+            play_count=torch.stack([e.play_count for e in engs], dim=0),
+            recency_sec=torch.stack([e.recency_sec for e in engs], dim=0),
+            delta_prev_sec=torch.stack([e.delta_prev_sec for e in engs], dim=0),
+            session_boundary=torch.stack([e.session_boundary for e in engs], dim=0),
+        ),
+        "hist_mask": torch.stack([s["hist_mask"] for s in samples], dim=0),
+        "cand_audio": _stack_audio("cand_audio"),
+        "cand_item_idx": torch.stack([s["cand_item_idx"] for s in samples], dim=0),
+        "pos_mask": torch.stack([s["pos_mask"] for s in samples], dim=0),
+        "cand_valid_mask": torch.stack([s["cand_valid_mask"] for s in samples], dim=0),
+        "skip_cand_mask": torch.stack([s["skip_cand_mask"] for s in samples], dim=0),
+    }
+
+
+def _move_batch_to_device(batch: dict[str, Any], device: torch.device) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for k, v in batch.items():
+        if isinstance(v, (TrackAudioFeatures, ImplicitEngagement)):
+            out[k] = v.to(device=device)
+        elif isinstance(v, torch.Tensor):
+            out[k] = v.to(device=device, non_blocking=(device.type == "cuda"))
+        else:
+            out[k] = v
+    return out
+
+
+def build_taste_dataloaders(
+    shard_dir: str | Path,
+    catalog_store: CatalogAudioStore,
+    *,
+    batch_size: int = 256,
+    hist_len: int = 64,
+    n_candidates: int = 128,
+    skip_threshold: float = 0.30,
+    blocked_track_indices: set[int] | None = None,
+    num_workers: int = 0,
+    seed: int = 42,
+) -> tuple[DataLoader, DataLoader | None, np.ndarray, dict[str, Any]]:
+    """Build train & disjoint-val DataLoaders plus train-only item popularity prior."""
+    train_ds = PackedTasteSequenceDataset(
+        shard_dir,
+        catalog_store,
+        split_id=SPLIT_TRAIN,
+        hist_len=hist_len,
+        n_candidates=n_candidates,
+        skip_threshold=skip_threshold,
+        blocked_track_indices=blocked_track_indices,
+        seed=seed,
+    )
+    if len(train_ds) == 0:
+        raise ValueError(f"Zero SPLIT_TRAIN users found in shard_dir={shard_dir}")
+    val_ds = PackedTasteSequenceDataset(
+        shard_dir,
+        catalog_store,
+        split_id=SPLIT_VAL,
+        hist_len=hist_len,
+        n_candidates=n_candidates,
+        skip_threshold=skip_threshold,
+        blocked_track_indices=blocked_track_indices,
+        seed=seed + 10_000,
+    )
+    pop_prior = train_ds.compute_train_pop_prior()
+
+    train_loader = DataLoader(
+        train_ds,
+        batch_size=min(int(batch_size), len(train_ds)),
+        shuffle=True,
+        drop_last=False,
+        num_workers=int(num_workers),
+        collate_fn=collate_taste_batch,
+    )
+    val_loader = (
+        DataLoader(
+            val_ds,
+            batch_size=min(int(batch_size), len(val_ds)),
+            shuffle=False,
+            drop_last=False,
+            num_workers=int(num_workers),
+            collate_fn=collate_taste_batch,
+        )
+        if len(val_ds) > 0
+        else None
+    )
+    return train_loader, val_loader, pop_prior, train_ds.manifest
+
+
+# ---------------------------------------------------------------------------
+# Exponential Moving Average (`TasteModelEMA`) & Optional HF Checkpoint Push
+# ---------------------------------------------------------------------------
+
+
+class TasteModelEMA:
+    """Unwrapped FP32 Exponential Moving Average over `UserTasteTransformer` parameters."""
+
+    def __init__(self, model: UserTasteTransformer, decay: float = 0.999):
+        self.decay = float(decay)
+        raw = getattr(model, "_orig_mod", model)
+        self.shadow: dict[str, torch.Tensor] = {
+            k: v.detach().float().clone() for k, v in raw.state_dict().items()
+        }
+        self.num_updates = 0
+
+    @torch.no_grad()
+    def update(self, model: UserTasteTransformer) -> None:
+        self.num_updates += 1
+        eff_decay = min(self.decay, (1.0 + self.num_updates) / (10.0 + self.num_updates))
+        raw = getattr(model, "_orig_mod", model)
+        for k, v in raw.state_dict().items():
+            if not v.is_floating_point():
+                self.shadow[k] = v.detach().clone()
+            else:
+                self.shadow[k].mul_(eff_decay).add_(v.detach().float(), alpha=1.0 - eff_decay)
+
+    @contextmanager
+    def apply_to(self, model: UserTasteTransformer):
+        raw = getattr(model, "_orig_mod", model)
+        backup = {k: v.detach().clone() for k, v in raw.state_dict().items()}
+        try:
+            raw.load_state_dict({k: v.to(device=backup[k].device, dtype=backup[k].dtype) for k, v in self.shadow.items()})
+            yield raw
+        finally:
+            raw.load_state_dict(backup)
+
+    def state_dict(self) -> dict[str, Any]:
+        return {"decay": self.decay, "num_updates": self.num_updates, "shadow": self.shadow}
+
+    def load_state_dict(self, state: dict[str, Any]) -> None:
+        self.decay = float(state.get("decay", self.decay))
+        self.num_updates = int(state.get("num_updates", 0))
+        self.shadow = {k: v.detach().clone() for k, v in state["shadow"].items()}
+
+
+def push_checkpoint_to_hf(
+    ckpt_path: str | Path,
+    *,
+    hf_repo: str,
+    hf_ckpt_prefix: str,
+    filename: str | None = None,
+) -> str | None:
+    """Incrementally push an atomic checkpoint file to HF dataset repo when `HF_TOKEN` is present."""
+    token = os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN")
+    if not token:
+        return None
+    from huggingface_hub import HfApi
+
+    p = Path(ckpt_path)
+    rel_name = filename or p.name
+    path_in_repo = f"{hf_ckpt_prefix.strip('/')}/{rel_name}"
+    HfApi(token=token).upload_file(
+        path_or_fileobj=str(p),
+        path_in_repo=path_in_repo,
+        repo_id=hf_repo,
+        repo_type="dataset",
+    )
+    return path_in_repo
 
 
 @dataclass
@@ -529,10 +1006,11 @@ def save_taste_checkpoint(
     model: UserTasteTransformer,
     optimizer: torch.optim.Optimizer,
     scheduler: torch.optim.lr_scheduler.LRScheduler | None = None,
+    ema: TasteModelEMA | None = None,
     step: int = 0,
     extra: dict[str, Any] | None = None,
 ) -> Path:
-    """Save deterministic checkpoint with model config, weights, optimizer, scheduler, and RNG states."""
+    """Save deterministic atomic checkpoint with model, EMA, optimizer, scheduler, and RNG states."""
     out_p = Path(path)
     out_p.parent.mkdir(parents=True, exist_ok=True)
     raw_model = getattr(model, "_orig_mod", model)
@@ -541,6 +1019,7 @@ def save_taste_checkpoint(
         "step": int(step),
         "model_cfg": raw_model.cfg.to_dict(),
         "model_state": raw_model.state_dict(),
+        "ema_state": ema.state_dict() if ema is not None else None,
         "optimizer_state": optimizer.state_dict(),
         "scheduler_state": scheduler.state_dict() if scheduler is not None else None,
         "rng_python": random.getstate(),
@@ -561,13 +1040,16 @@ def load_taste_checkpoint(
     model: UserTasteTransformer,
     optimizer: torch.optim.Optimizer | None = None,
     scheduler: torch.optim.lr_scheduler.LRScheduler | None = None,
+    ema: TasteModelEMA | None = None,
     restore_rng: bool = True,
     map_location: str | torch.device = "cpu",
 ) -> dict[str, Any]:
-    """Load deterministic checkpoint and optionally restore Python/NumPy/Torch/CUDA RNG states."""
+    """Load deterministic checkpoint and optionally restore EMA and Python/NumPy/Torch/CUDA RNG states."""
     ckpt = torch.load(Path(path), map_location=map_location, weights_only=False)
     raw_model = getattr(model, "_orig_mod", model)
     raw_model.load_state_dict(ckpt["model_state"])
+    if ema is not None and ckpt.get("ema_state") is not None:
+        ema.load_state_dict(ckpt["ema_state"])
     if optimizer is not None and ckpt.get("optimizer_state") is not None:
         optimizer.load_state_dict(ckpt["optimizer_state"])
     if scheduler is not None and ckpt.get("scheduler_state") is not None:
@@ -908,6 +1390,304 @@ def run_single_train_step(
     return metrics
 
 
+@torch.no_grad()
+def evaluate_val_loader_bits(
+    model: UserTasteTransformer,
+    val_loader: DataLoader,
+    *,
+    pop_prior: np.ndarray | None = None,
+    device: torch.device | str = "cpu",
+    use_bf16: bool = False,
+    max_batches: int = 32,
+) -> dict[str, Any]:
+    """Evaluate disjoint validation loader `bits_per_play` & `bits_saved_vs_pop` via `eval_harness.py`."""
+    model.eval()
+    dev = torch.device(device)
+    scores_list: list[np.ndarray] = []
+    pos_list: list[np.ndarray] = []
+    cand_valid_list: list[np.ndarray] = []
+    pop_list: list[np.ndarray] = []
+
+    amp_ctx = (
+        torch.autocast(device_type=dev.type, dtype=torch.bfloat16)
+        if use_bf16 and dev.type in ("cuda", "cpu")
+        else nullcontext()
+    )
+    for b_idx, batch in enumerate(val_loader):
+        if b_idx >= int(max_batches):
+            break
+        b_dev = _move_batch_to_device(batch, dev)
+        with amp_ctx:
+            out = model(
+                b_dev["hist_audio"],
+                b_dev["hist_engagement"],
+                b_dev["hist_mask"],
+                cand_audio=b_dev["cand_audio"],
+            )
+        scores_list.append(out["logits"].float().cpu().numpy())
+        pos_list.append(batch["pos_mask"].numpy().astype(bool))
+        cand_valid_list.append(batch["cand_valid_mask"].numpy().astype(bool))
+        if pop_prior is not None and "cand_item_idx" in batch:
+            c_idx = batch["cand_item_idx"].numpy()
+            pop_list.append(pop_prior[np.clip(c_idx, 0, len(pop_prior) - 1)])
+
+    scores = np.concatenate(scores_list, axis=0)
+    pos_mask = np.concatenate(pos_list, axis=0)
+    cand_mask = np.concatenate(cand_valid_list, axis=0)
+    pop_mat = np.concatenate(pop_list, axis=0) if pop_list else None
+
+    # Calibrate tau on the first half of disjoint val users, evaluate on second half when >= 4 users
+    n_u = scores.shape[0]
+    if n_u >= 4:
+        mid = n_u // 2
+        cal = calibrate_softmax_temperature(scores[:mid], pos_mask[:mid], cand_mask[:mid])
+        tau = float(cal["tau"])
+        metrics = compute_bits_per_play_metrics(
+            scores[mid:],
+            pos_mask[mid:],
+            cand_mask[mid:],
+            tau=tau,
+            pop_prior=pop_mat[mid:] if pop_mat is not None else None,
+        )
+    else:
+        metrics = compute_bits_per_play_metrics(
+            scores,
+            pos_mask,
+            cand_mask,
+            tau=1.0,
+            pop_prior=pop_mat,
+        )
+    return metrics
+
+
+def train_taste_xfmr(
+    model: UserTasteTransformer,
+    train_loader: DataLoader,
+    *,
+    val_loader: DataLoader | None = None,
+    pop_prior: np.ndarray | None = None,
+    tcfg: TasteTrainConfig | None = None,
+    loss_cfg: TasteLossConfig | None = None,
+    preflight_cfg: TastePreflightConfig | None = None,
+    work_dir: str | Path = "data/phase9_taste_xfmr",
+    manifest_path: str | Path | None = None,
+    resume_from: str | Path | None = None,
+    device: str | torch.device = "cpu",
+    run_preflight: bool = True,
+) -> dict[str, Any]:
+    """Full multi-step/multi-epoch training loop (`bf16`, `AdamW`, cosine LR, `TasteModelEMA`, eval, atomic ckpt)."""
+    cfg = tcfg or TasteTrainConfig(preset=model.cfg.preset)
+    dev = torch.device(device)
+    gpu_name = torch.cuda.get_device_name(0) if dev.type == "cuda" else "CPU"
+    use_bf16 = bool(cfg.use_bf16) and dev.type in ("cuda", "cpu")
+
+    torch.manual_seed(int(cfg.seed))
+    np.random.seed(int(cfg.seed))
+    random.seed(int(cfg.seed))
+
+    model = model.to(dev)
+    model.assert_no_item_id_tables()
+    crit = TasteXfmrLoss(loss_cfg)
+    opt = torch.optim.AdamW(
+        model.parameters(),
+        lr=float(cfg.lr),
+        weight_decay=float(cfg.weight_decay),
+        fused=(dev.type == "cuda"),
+    )
+    sched = build_cosine_warmup_scheduler(
+        opt,
+        warmup_steps=int(cfg.warmup_steps),
+        total_steps=int(cfg.steps),
+        min_lr_ratio=float(cfg.min_lr_ratio),
+    )
+    ema = TasteModelEMA(model, decay=float(cfg.ema_decay))
+
+    out_dir = Path(work_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    start_step = 0
+    best_val_bpp = float("inf")
+    if resume_from is not None:
+        ck = load_taste_checkpoint(
+            resume_from,
+            model=model,
+            optimizer=opt,
+            scheduler=sched,
+            ema=ema,
+            restore_rng=True,
+            map_location=dev,
+        )
+        start_step = int(ck.get("step", 0))
+        best_val_bpp = float(ck.get("extra", {}).get("best_val_bits_per_play", float("inf")))
+
+    # Grab one real batch for fail-closed preflight gate before committing training steps
+    preflight_report: dict[str, Any] | None = None
+    if run_preflight:
+        probe_batch = _move_batch_to_device(next(iter(train_loader)), dev)
+        p_b = int(probe_batch["hist_mask"].shape[0])
+        p_t = int(probe_batch["hist_mask"].shape[1])
+        p_c = int(probe_batch["pos_mask"].shape[1])
+        preflight_report = run_taste_preflight_gate(
+            model=model,
+            criterion=crit,
+            optimizer=opt,
+            scheduler=sched,
+            step_fn=lambda: run_single_train_step(
+                model, crit, opt, probe_batch, use_bf16=use_bf16, grad_clip=float(cfg.grad_clip), scheduler=sched
+            ),
+            batch_size=p_b,
+            hist_len=p_t,
+            n_candidates=p_c,
+            gpu_name=gpu_name,
+            preflight_cfg=preflight_cfg or TastePreflightConfig(),
+            manifest_path=manifest_path,
+            report_path=out_dir / "preflight_report.json",
+        )
+
+    epoch = 0
+    if hasattr(train_loader.dataset, "set_epoch"):
+        train_loader.dataset.set_epoch(epoch)
+    data_iter = iter(train_loader)
+
+    def _next_batch() -> dict[str, Any]:
+        nonlocal epoch, data_iter
+        try:
+            return next(data_iter)
+        except StopIteration:
+            epoch += 1
+            if hasattr(train_loader.dataset, "set_epoch"):
+                train_loader.dataset.set_epoch(epoch)
+            data_iter = iter(train_loader)
+            return next(data_iter)
+
+    grad_accum = max(1, int(cfg.grad_accum_steps))
+    loss_history: list[dict[str, float]] = []
+    eval_history: list[dict[str, Any]] = []
+    ckpt_latest: Path | None = None
+    ckpt_best: Path | None = None
+    pushed_hf_paths: list[str] = []
+
+    amp_ctx_factory = (
+        (lambda: torch.autocast(device_type=dev.type, dtype=torch.bfloat16))
+        if use_bf16
+        else (lambda: nullcontext())
+    )
+
+    for step in range(start_step + 1, int(cfg.steps) + 1):
+        model.train()
+        opt.zero_grad(set_to_none=True)
+        step_metrics: dict[str, float] = {}
+        for _acc in range(grad_accum):
+            batch = _move_batch_to_device(_next_batch(), dev)
+            with amp_ctx_factory():
+                out = model(
+                    batch["hist_audio"],
+                    batch["hist_engagement"],
+                    batch["hist_mask"],
+                    cand_audio=batch.get("cand_audio"),
+                    cand_sections=batch.get("cand_sections"),
+                )
+                loss, m = crit(
+                    out,
+                    batch["pos_mask"],
+                    cand_valid_mask=batch.get("cand_valid_mask"),
+                    log_q_correction=batch.get("log_q_correction"),
+                    skip_cand_mask=batch.get("skip_cand_mask"),
+                )
+            (loss / float(grad_accum)).backward()
+            step_metrics = m
+
+        if float(cfg.grad_clip) > 0.0:
+            torch.nn.utils.clip_grad_norm_(model.parameters(), float(cfg.grad_clip))
+        opt.step()
+        sched.step()
+        ema.update(model)
+
+        step_metrics["step"] = float(step)
+        step_metrics["lr"] = float(opt.param_groups[0]["lr"])
+        if step == 1 or step % max(1, int(cfg.log_every)) == 0 or step == int(cfg.steps):
+            loss_history.append(step_metrics)
+
+        # Periodic disjoint-val evaluation using EMA weights
+        if val_loader is not None and int(cfg.eval_every) > 0 and (step % int(cfg.eval_every) == 0 or step == int(cfg.steps)):
+            with ema.apply_to(model):
+                val_bits = evaluate_val_loader_bits(
+                    model,
+                    val_loader,
+                    pop_prior=pop_prior,
+                    device=dev,
+                    use_bf16=use_bf16,
+                    max_batches=int(cfg.eval_max_batches),
+                )
+            val_bits["step"] = step
+            eval_history.append(val_bits)
+            val_bpp = float(val_bits["bits_per_play"])
+            if val_bpp < best_val_bpp:
+                best_val_bpp = val_bpp
+                ckpt_best = save_taste_checkpoint(
+                    out_dir / "ckpt_best.pt",
+                    model=model,
+                    optimizer=opt,
+                    scheduler=sched,
+                    ema=ema,
+                    step=step,
+                    extra={"best_val_bits_per_play": best_val_bpp, "val_bits": val_bits},
+                )
+                if cfg.push_hf:
+                    pushed = push_checkpoint_to_hf(
+                        ckpt_best, hf_repo=cfg.hf_repo, hf_ckpt_prefix=cfg.hf_ckpt_prefix, filename="ckpt_best.pt"
+                    )
+                    if pushed:
+                        pushed_hf_paths.append(pushed)
+
+        # Periodic atomic checkpoint save + optional incremental HF push
+        if int(cfg.ckpt_every) > 0 and (step % int(cfg.ckpt_every) == 0 or step == int(cfg.steps)):
+            ckpt_latest = save_taste_checkpoint(
+                out_dir / "ckpt_latest.pt",
+                model=model,
+                optimizer=opt,
+                scheduler=sched,
+                ema=ema,
+                step=step,
+                extra={"best_val_bits_per_play": best_val_bpp, "last_metrics": step_metrics},
+            )
+            step_ckpt = save_taste_checkpoint(
+                out_dir / f"ckpt_step_{step:07d}.pt",
+                model=model,
+                optimizer=opt,
+                scheduler=sched,
+                ema=ema,
+                step=step,
+                extra={"best_val_bits_per_play": best_val_bpp, "last_metrics": step_metrics},
+            )
+            if cfg.push_hf:
+                for cp, fn in ((ckpt_latest, "ckpt_latest.pt"), (step_ckpt, step_ckpt.name)):
+                    pushed = push_checkpoint_to_hf(
+                        cp, hf_repo=cfg.hf_repo, hf_ckpt_prefix=cfg.hf_ckpt_prefix, filename=fn
+                    )
+                    if pushed:
+                        pushed_hf_paths.append(pushed)
+
+    summary = {
+        "schema_version": "taste_xfmr_train_summary_v1",
+        "preset": model.cfg.preset,
+        "n_params": model.param_count(),
+        "gpu_name": gpu_name,
+        "start_step": start_step,
+        "steps_completed": int(cfg.steps),
+        "epochs_cycled": epoch + 1,
+        "final_loss": loss_history[-1]["loss_total"] if loss_history else None,
+        "best_val_bits_per_play": best_val_bpp if math.isfinite(best_val_bpp) else None,
+        "ckpt_latest": str(ckpt_latest) if ckpt_latest else None,
+        "ckpt_best": str(ckpt_best) if ckpt_best else None,
+        "pushed_hf_paths": pushed_hf_paths,
+        "eval_history": eval_history,
+        "preflight": preflight_report,
+    }
+    (out_dir / "train_summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    return summary
+
+
 # ---------------------------------------------------------------------------
 # Worker CLI (`python3 -m eigenrhythm.taste_xfmr.train`)
 # ---------------------------------------------------------------------------
@@ -917,6 +1697,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Train Phase 9 Raw-Embedding User-Taste Transformer (#581).")
     p.add_argument("--preset", choices=("tiny", "base", "large"), default="base")
     p.add_argument("--shard-dir", type=str, default=None, help="Packed zero-leakage sequence shard directory.")
+    p.add_argument("--catalog-audio-path", type=str, default=None, help="Path to raw encoder_v2_base catalog embeddings (.npz or .npy dir).")
     p.add_argument("--work-dir", type=str, default="data/phase9_taste_xfmr")
     p.add_argument("--batch-size", type=int, default=256)
     p.add_argument("--hist-len", type=int, default=64)
@@ -924,11 +1705,17 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--steps", type=int, default=20_000)
     p.add_argument("--warmup-steps", type=int, default=500)
     p.add_argument("--lr", type=float, default=6e-4)
+    p.add_argument("--grad-accum-steps", type=int, default=1)
+    p.add_argument("--ema-decay", type=float, default=0.999)
+    p.add_argument("--eval-every", type=int, default=500)
+    p.add_argument("--ckpt-every", type=int, default=1_000)
     p.add_argument("--preflight-seconds", type=float, default=30.0)
     p.add_argument("--min-mfu-pct", type=float, default=35.0)
     p.add_argument("--resume-from", type=str, default=None)
     p.add_argument("--hf-repo", type=str, default="hisamiii/eigenrhythm-cache")
     p.add_argument("--hf-ckpt-prefix", type=str, default="phase9_taste_xfmr_checkpoints")
+    p.add_argument("--push-hf", action="store_true", default=False)
+    p.add_argument("--num-workers", type=int, default=0)
     p.add_argument("--device", type=str, default="auto")
     p.add_argument("--dry-run", action="store_true", help="CPU-only preflight + schema validation (0 CU).")
     return p.parse_args(argv)
@@ -941,7 +1728,7 @@ def main(argv: list[str] | None = None) -> int:
     model.assert_no_item_id_tables()
 
     if args.dry_run:
-        # Strictly CPU-only dry-run validation (never touches CUDA/ROCm or Colab)
+        # Strictly CPU-only dry-run validation (fast, never touches CUDA/ROCm or Colab)
         tiny_or_sel = copy.deepcopy(mcfg)
         b_sz = min(int(args.batch_size), 4)
         h_len = min(int(args.hist_len), 8)
@@ -983,59 +1770,67 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(summary, indent=2))
         return 0
 
+    if not args.shard_dir:
+        raise ValueError("--shard-dir is required for non-dry-run training")
+    shard_dir = Path(args.shard_dir)
+    cat_path = (
+        Path(args.catalog_audio_path)
+        if args.catalog_audio_path
+        else (shard_dir / "catalog_audio.npz")
+    )
+    catalog_store = CatalogAudioStore.from_path(cat_path)
+    train_loader, val_loader, pop_prior, _ = build_taste_dataloaders(
+        shard_dir,
+        catalog_store,
+        batch_size=int(args.batch_size),
+        hist_len=int(args.hist_len),
+        n_candidates=int(args.n_candidates),
+        skip_threshold=float(mcfg.skip_threshold),
+        num_workers=int(args.num_workers),
+    )
+
     if args.device == "auto":
         dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     else:
         dev = torch.device(args.device)
-    gpu_name = torch.cuda.get_device_name(0) if dev.type == "cuda" else "CPU"
-    model = model.to(dev)
-    opt = torch.optim.AdamW(
-        model.parameters(),
-        lr=float(args.lr),
-        weight_decay=0.05,
-        fused=(dev.type == "cuda"),
-    )
-    sched = build_cosine_warmup_scheduler(opt, warmup_steps=int(args.warmup_steps), total_steps=int(args.steps))
-    crit = TasteXfmrLoss()
-    start_step = 0
-    if args.resume_from:
-        ck = load_taste_checkpoint(
-            args.resume_from, model=model, optimizer=opt, scheduler=sched, restore_rng=True, map_location=dev
-        )
-        start_step = int(ck.get("step", 0))
 
-    work_dir = Path(args.work_dir)
-    work_dir.mkdir(parents=True, exist_ok=True)
-    # Fail-closed preflight before full training
-    probe_batch = make_synthetic_taste_batch(
-        mcfg,
+    tcfg = TasteTrainConfig(
+        preset=args.preset,
         batch_size=int(args.batch_size),
         hist_len=int(args.hist_len),
         n_candidates=int(args.n_candidates),
+        steps=int(args.steps),
+        warmup_steps=int(args.warmup_steps),
+        lr=float(args.lr),
+        grad_accum_steps=int(args.grad_accum_steps),
+        ema_decay=float(args.ema_decay),
+        eval_every=int(args.eval_every),
+        ckpt_every=int(args.ckpt_every),
+        push_hf=bool(args.push_hf),
+        hf_repo=args.hf_repo,
+        hf_ckpt_prefix=args.hf_ckpt_prefix,
+        num_workers=int(args.num_workers),
+        use_bf16=(dev.type == "cuda"),
+    )
+    pfc = TastePreflightConfig(
+        preflight_seconds=float(args.preflight_seconds),
+        min_mfu_pct=float(args.min_mfu_pct),
+        verify_zero_leakage=True,
+    )
+    summary = train_taste_xfmr(
+        model,
+        train_loader,
+        val_loader=val_loader,
+        pop_prior=pop_prior,
+        tcfg=tcfg,
+        preflight_cfg=pfc,
+        work_dir=args.work_dir,
+        manifest_path=shard_dir / "manifest.json",
+        resume_from=args.resume_from,
         device=dev,
-        seed=42,
+        run_preflight=True,
     )
-    run_taste_preflight_gate(
-        model=model,
-        criterion=crit,
-        optimizer=opt,
-        scheduler=sched,
-        step_fn=lambda: run_single_train_step(
-            model, crit, opt, probe_batch, use_bf16=(dev.type == "cuda"), grad_clip=1.0, scheduler=sched
-        ),
-        batch_size=int(args.batch_size),
-        hist_len=int(args.hist_len),
-        n_candidates=int(args.n_candidates),
-        gpu_name=gpu_name,
-        preflight_cfg=TastePreflightConfig(
-            preflight_seconds=float(args.preflight_seconds),
-            min_mfu_pct=float(args.min_mfu_pct),
-            verify_zero_leakage=(args.shard_dir is not None),
-        ),
-        manifest_path=(Path(args.shard_dir) / "manifest.json") if args.shard_dir else None,
-        report_path=work_dir / "preflight_report.json",
-    )
-    print(f"Preflight passed on {gpu_name}; ready from step {start_step}/{args.steps}")
+    print(json.dumps(summary, indent=2))
     return 0
 
 

@@ -71,6 +71,7 @@ class TasteColabConfig:
     hf_shards_prefix: str = "phase9_taste_shards"
     hf_ckpt_prefix: str = "phase9_taste_xfmr_checkpoints"
     shard_dir: str = f"{REMOTE}/p9_taste_shards"
+    catalog_audio_path: str = f"{REMOTE}/p9_taste_shards/catalog_audio.npz"
     work_dir: str = f"{REMOTE}/p9_taste_work"
     # High-MFU training knobs
     batch_size: int = 256
@@ -79,6 +80,10 @@ class TasteColabConfig:
     steps: int = 20_000
     warmup_steps: int = 500
     lr: float = 6e-4
+    ema_decay: float = 0.999
+    eval_every: int = 500
+    ckpt_every: int = 1_000
+    push_hf: bool = True
     preflight_seconds: float = 30.0
     min_mfu_pct: float = 35.0
     resume_from: str | None = None
@@ -87,11 +92,53 @@ class TasteColabConfig:
 
 
 def build_remote_taste_launch_script(dcfg: TasteColabConfig) -> str:
-    """Build POSIX/bash remote launch script with trap fail-status and 0600 HF_TOKEN hygiene."""
+    """Build POSIX/bash remote launch script with HF shard sync, trap fail-status, and 0600 HF_TOKEN hygiene."""
     deps = " ".join(TASTE_PIP_DEPS)
     boot_block = "" if dcfg.skip_bootstrap else f"pip install -q --no-input {deps}\n"
     resume_arg = f"  --resume-from {shlex.quote(dcfg.resume_from)} \\\n" if dcfg.resume_from else ""
     shard_arg = f"  --shard-dir {shlex.quote(dcfg.shard_dir)} \\\n" if dcfg.shard_dir else ""
+    cat_arg = f"  --catalog-audio-path {shlex.quote(dcfg.catalog_audio_path)} \\\n" if dcfg.catalog_audio_path else ""
+    push_flag = "  --push-hf \\\n" if dcfg.push_hf else ""
+    shard_sync_block = ""
+    if dcfg.hf_shards_prefix and dcfg.shard_dir:
+        prefix_clean = dcfg.hf_shards_prefix.strip("/")
+        shard_sync_block = f"""SHARD_DIR={shlex.quote(dcfg.shard_dir)}
+if [[ ! -f "$SHARD_DIR/manifest.json" ]]; then
+  mkdir -p "$SHARD_DIR"
+  HF_SHARD_STAGE="{REMOTE}/_hf_shard_stage"
+  mkdir -p "$HF_SHARD_STAGE"
+  python3 - <<'PY_HF_SYNC'
+import os, shutil
+from pathlib import Path
+from huggingface_hub import snapshot_download
+
+repo_id = {dcfg.hf_repo!r}
+prefix = {prefix_clean!r}
+stage = Path("{REMOTE}/_hf_shard_stage")
+target = Path({dcfg.shard_dir!r})
+token = os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN") or None
+snapshot_download(
+    repo_id=repo_id,
+    repo_type="dataset",
+    allow_patterns=[f"{{prefix}}/*", f"{{prefix}}/**"],
+    local_dir=str(stage),
+    token=token,
+)
+src_dir = stage / prefix
+if not src_dir.is_dir():
+    raise FileNotFoundError(f"Downloaded HF prefix missing: {{src_dir}}")
+for item in src_dir.iterdir():
+    dst = target / item.name
+    if dst.exists():
+        if dst.is_dir():
+            shutil.rmtree(dst)
+        else:
+            dst.unlink()
+    shutil.move(str(item), str(dst))
+PY_HF_SYNC
+fi
+test -f "$SHARD_DIR/manifest.json" || {{ echo "ERROR: missing $SHARD_DIR/manifest.json after HF sync" >&2; exit 2; }}
+"""
     return f"""#!/usr/bin/env bash
 set -euo pipefail
 STATUS_FILE="{REMOTE}/p9_taste_status"
@@ -110,20 +157,23 @@ if [[ -f "{REMOTE}/.hf_token" ]]; then
 fi
 export PYTHONPATH="{REMOTE}/src:{REMOTE}:${{PYTHONPATH:-}}"
 cd "{REMOTE}"
-{boot_block}python3 -m eigenrhythm.taste_xfmr.train \\
+{boot_block}{shard_sync_block}python3 -m eigenrhythm.taste_xfmr.train \\
   --preset {shlex.quote(dcfg.preset)} \\
-{shard_arg}  --work-dir {shlex.quote(dcfg.work_dir)} \\
+{shard_arg}{cat_arg}  --work-dir {shlex.quote(dcfg.work_dir)} \\
   --batch-size {int(dcfg.batch_size)} \\
   --hist-len {int(dcfg.hist_len)} \\
   --n-candidates {int(dcfg.n_candidates)} \\
   --steps {int(dcfg.steps)} \\
   --warmup-steps {int(dcfg.warmup_steps)} \\
   --lr {float(dcfg.lr)} \\
+  --ema-decay {float(dcfg.ema_decay)} \\
+  --eval-every {int(dcfg.eval_every)} \\
+  --ckpt-every {int(dcfg.ckpt_every)} \\
   --preflight-seconds {float(dcfg.preflight_seconds)} \\
   --min-mfu-pct {float(dcfg.min_mfu_pct)} \\
   --hf-repo {shlex.quote(dcfg.hf_repo)} \\
   --hf-ckpt-prefix {shlex.quote(dcfg.hf_ckpt_prefix)} \\
-{resume_arg}  --device cuda
+{push_flag}{resume_arg}  --device cuda
 echo "OK" > "$STATUS_FILE"
 """
 
@@ -307,6 +357,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--hf-shards-prefix", default="phase9_taste_shards")
     p.add_argument("--hf-ckpt-prefix", default="phase9_taste_xfmr_checkpoints")
     p.add_argument("--shard-dir", default=f"{REMOTE}/p9_taste_shards")
+    p.add_argument("--catalog-audio-path", default=f"{REMOTE}/p9_taste_shards/catalog_audio.npz")
     p.add_argument("--work-dir", default=f"{REMOTE}/p9_taste_work")
     p.add_argument("--batch-size", type=int, default=256)
     p.add_argument("--hist-len", type=int, default=64)
@@ -314,6 +365,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--steps", type=int, default=20_000)
     p.add_argument("--warmup-steps", type=int, default=500)
     p.add_argument("--lr", type=float, default=6e-4)
+    p.add_argument("--ema-decay", type=float, default=0.999)
+    p.add_argument("--eval-every", type=int, default=500)
+    p.add_argument("--ckpt-every", type=int, default=1_000)
+    p.add_argument("--no-push-hf", dest="push_hf", action="store_false", default=True)
     p.add_argument("--preflight-seconds", type=float, default=30.0)
     p.add_argument("--min-mfu-pct", type=float, default=35.0)
     p.add_argument("--resume-from", default=None)
@@ -338,6 +393,7 @@ def main(argv: list[str] | None = None) -> int:
         hf_shards_prefix=args.hf_shards_prefix,
         hf_ckpt_prefix=args.hf_ckpt_prefix,
         shard_dir=args.shard_dir,
+        catalog_audio_path=args.catalog_audio_path,
         work_dir=args.work_dir,
         batch_size=int(args.batch_size),
         hist_len=int(args.hist_len),
@@ -345,6 +401,10 @@ def main(argv: list[str] | None = None) -> int:
         steps=int(args.steps),
         warmup_steps=int(args.warmup_steps),
         lr=float(args.lr),
+        ema_decay=float(args.ema_decay),
+        eval_every=int(args.eval_every),
+        ckpt_every=int(args.ckpt_every),
+        push_hf=bool(args.push_hf),
         preflight_seconds=float(args.preflight_seconds),
         min_mfu_pct=float(args.min_mfu_pct),
         resume_from=args.resume_from,

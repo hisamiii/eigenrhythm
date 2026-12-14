@@ -83,9 +83,15 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     streams: list[Iterator[UserSequenceRecord]] = []
+    catalog_track_artist_ids: dict[str, object] = {}
     if args.catalog in ("p6", "both"):
         p6_npz = data_dir / "wave3_hygiene/external_lb_wave3_p6_clean_surgical.npz"
         if p6_npz.is_file():
+            import numpy as _np
+
+            with _np.load(p6_npz, allow_pickle=False) as _z:
+                if "track_artist_id" in _z:
+                    catalog_track_artist_ids["p6"] = _z["track_artist_id"].copy()
             streams.append(
                 iter_wave3_surgical_csr(
                     p6_npz,
@@ -97,6 +103,11 @@ def main(argv: list[str] | None = None) -> int:
     if args.catalog in ("ug1k", "both"):
         ug_npz = data_dir / "wave3_hygiene/external_lb_wave3_ug1k_clean_surgical.npz"
         if ug_npz.is_file():
+            import numpy as _np
+
+            with _np.load(ug_npz, allow_pickle=False) as _z:
+                if "track_artist_id" in _z:
+                    catalog_track_artist_ids["ug1k"] = _z["track_artist_id"].copy()
             streams.append(
                 iter_wave3_surgical_csr(
                     ug_npz,
@@ -131,6 +142,7 @@ def main(argv: list[str] | None = None) -> int:
         args.output_dir,
         blocklist=blocklist,
         cfg=pc,
+        catalog_track_artist_ids=catalog_track_artist_ids,
     )
     print(json.dumps(manifest, indent=2))
     return 0

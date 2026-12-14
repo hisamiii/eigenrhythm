@@ -154,12 +154,12 @@ class TasteXfmrConfig:
     n_stems_gate: int = 4
     global_acoustic_dim: int = 0
 
-    # Backbone dimensions
-    d_model: int = 384
+    # Backbone dimensions (defaults aligned 1:1 with `TasteXfmrConfig.base()`, 10.27M params)
+    d_model: int = 320
     d_section: int = 256
-    n_heads: int = 6
-    n_kv_heads: int = 6
-    ffn_dim: int = 1024
+    n_heads: int = 5
+    n_kv_heads: int = 5
+    ffn_dim: int = 896
     n_layers: int = 3
     n_pos_cross_layers: int = 2
     n_neg_cross_layers: int = 1
@@ -1289,17 +1289,61 @@ class UserTasteTransformer(nn.Module):
 # ---------------------------------------------------------------------------
 
 
+_ENCODER_V2_CORE_READOUT_ATTRS: tuple[str, ...] = (
+    "stream_cross_attn",
+    "stream_projs",
+    "gate_cross_attn",
+    "stem_id_emb",
+    "stem_gate_head",
+    "pool_dynamics",
+    "dynamics_head",
+    "trajectory_delta",
+)
+_ENCODER_V2_GLOBAL_READOUT_ATTRS: tuple[str, ...] = (
+    "pool_mulan",
+    "mulan_head",
+    "pool_clap2",
+    "clap2_head",
+    "pool_mert",
+    "mert_head",
+)
+_ENCODER_V2_CORE_FAMILIES: tuple[str, ...] = ("stream", "gate", "dynamics")
+_ENCODER_V2_GLOBAL_FAMILIES: tuple[str, ...] = ("mulan", "clap2", "mert")
+
+
+def _require_attr(obj: nn.Module, name: str) -> Any:
+    if not hasattr(obj, name):
+        raise AttributeError(
+            f"audio_encoder ({type(obj).__name__}) is missing required EncoderV2Base attribute {name!r}"
+        )
+    return getattr(obj, name)
+
+
+def _unfreeze_module_or_param(obj: Any, name: str) -> None:
+    if isinstance(obj, nn.Parameter):
+        obj.requires_grad = True
+    elif isinstance(obj, nn.Module):
+        for p in obj.parameters():
+            p.requires_grad = True
+    else:
+        raise AttributeError(
+            f"Expected nn.Module or nn.Parameter for {name!r}, got {type(obj).__name__}"
+        )
+
+
 def configure_end_to_end_finetuning(
     audio_encoder: nn.Module,
     *,
     unfreeze_top_n: int = 0,
     unfreeze_readout_heads: bool = True,
+    include_global_heads: bool = False,
 ) -> dict[str, Any]:
-    """Freeze `encoder_v2_base` and optionally unfreeze only its top `N` transformer layers.
+    """Freeze `EncoderV2Base` and optionally unfreeze only its top `N` transformer layers + readout heads.
 
-    Safe no-op (`unfreeze_top_n=0`) freezes the entire audio encoder for pure feature-extraction
-    training; `unfreeze_top_n > 0` enables joint end-to-end audio-to-taste fine-tuning of the
-    upper `N` `PureRoPEDiffV2Block` layers (and acoustic readout heads if requested).
+    Fail-closed against real `EncoderV2Base` module structure: raises `AttributeError` if any
+    expected trunk (`layers`) or acoustic readout module/parameter (`stream_cross_attn`,
+    `stream_projs`, `gate_cross_attn`, `stem_id_emb`, `stem_gate_head`, `pool_dynamics`,
+    `dynamics_head`, `trajectory_delta`, `head_norms`, `layer_weights`) is missing.
     """
     n = int(unfreeze_top_n)
     if n < 0:
@@ -1308,38 +1352,52 @@ def configure_end_to_end_finetuning(
     for p in audio_encoder.parameters():
         p.requires_grad = False
 
+    upper = _require_attr(audio_encoder, "layers")
+    if not isinstance(upper, nn.ModuleList):
+        raise AttributeError(
+            f"audio_encoder.layers must be nn.ModuleList, got {type(upper).__name__}"
+        )
+
     unfrozen_modules: list[str] = []
-    upper = getattr(audio_encoder, "upper_layers", None)
-    if upper is None:
-        upper = getattr(audio_encoder, "layers", None)
 
     if n > 0:
-        if upper is None or not isinstance(upper, nn.ModuleList):
-            raise ValueError(
-                "audio_encoder must expose `upper_layers` (or `layers`) ModuleList for top-N unfreezing"
-            )
         start_idx = max(0, len(upper) - n)
         for idx in range(start_idx, len(upper)):
-            for p in upper[idx].parameters():
-                p.requires_grad = True
-            unfrozen_modules.append(f"upper_layers[{idx}]")
+            _unfreeze_module_or_param(upper[idx], f"layers[{idx}]")
+            unfrozen_modules.append(f"layers[{idx}]")
 
         if unfreeze_readout_heads:
-            for head_name in (
-                "stream_cross_attn",
-                "stream_compact_head",
-                "stem_gate_cross_attn",
-                "stem_active_head",
-                "dynamics_head",
-                "trajectory_head",
-                "layer_weights",
-                "head_norms",
-            ):
-                sub = getattr(audio_encoder, head_name, None)
-                if isinstance(sub, nn.Module):
-                    for p in sub.parameters():
-                        p.requires_grad = True
-                    unfrozen_modules.append(head_name)
+            readout_attrs = list(_ENCODER_V2_CORE_READOUT_ATTRS)
+            families = list(_ENCODER_V2_CORE_FAMILIES)
+            if include_global_heads:
+                readout_attrs.extend(_ENCODER_V2_GLOBAL_READOUT_ATTRS)
+                families.extend(_ENCODER_V2_GLOBAL_FAMILIES)
+
+            for attr in readout_attrs:
+                sub = _require_attr(audio_encoder, attr)
+                _unfreeze_module_or_param(sub, attr)
+                unfrozen_modules.append(attr)
+
+            head_norms = _require_attr(audio_encoder, "head_norms")
+            if not isinstance(head_norms, nn.ModuleDict):
+                raise AttributeError(f"audio_encoder.head_norms must be nn.ModuleDict, got {type(head_norms).__name__}")
+            for fam in families:
+                if fam not in head_norms:
+                    raise AttributeError(f"audio_encoder.head_norms missing required family key {fam!r}")
+                _unfreeze_module_or_param(head_norms[fam], f"head_norms[{fam}]")
+                unfrozen_modules.append(f"head_norms[{fam}]")
+
+            layer_weights = _require_attr(audio_encoder, "layer_weights")
+            if not isinstance(layer_weights, nn.ModuleDict):
+                raise AttributeError(
+                    f"audio_encoder.layer_weights must be nn.ModuleDict, got {type(layer_weights).__name__}"
+                )
+            if getattr(audio_encoder, "use_layer_weighting", len(layer_weights) > 0):
+                for fam in families:
+                    if fam not in layer_weights:
+                        raise AttributeError(f"audio_encoder.layer_weights missing required family key {fam!r}")
+                    _unfreeze_module_or_param(layer_weights[fam], f"layer_weights[{fam}]")
+                    unfrozen_modules.append(f"layer_weights[{fam}]")
 
     trainable_params = sum(p.numel() for p in audio_encoder.parameters() if p.requires_grad)
     total_params = sum(p.numel() for p in audio_encoder.parameters())
@@ -1356,7 +1414,7 @@ class AudioToTasteBridge(nn.Module):
 
     Supports both frozen audio extraction (`unfreeze_top_n=0`, runs encoder under `torch.no_grad()`)
     and joint end-to-end fine-tuning (`unfreeze_top_n > 0`, backpropagates taste gradients into the
-    top `N` `encoder_v2_base` transformer layers).
+    top `N` `encoder_v2_base` transformer layers + active acoustic readout modules).
     """
 
     def __init__(
@@ -1376,6 +1434,7 @@ class AudioToTasteBridge(nn.Module):
             self.audio_encoder,
             unfreeze_top_n=unfreeze_top_n,
             unfreeze_readout_heads=unfreeze_readout_heads,
+            include_global_heads=include_global_heads,
         )
         self.unfreeze_top_n = int(unfreeze_top_n)
 
