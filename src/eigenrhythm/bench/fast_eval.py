@@ -189,7 +189,7 @@ class FastEvalPack:
     omar_w: np.ndarray            # (N, 256) float32 (drop_pc1=True loudness-clean!)
     stems_w: np.ndarray           # (N, 256) float32 (drop_pc1=True per stem!)
     dynamicity_v2: np.ndarray     # (N, 13) float32
-    dynamics: np.ndarray          # (N, 16) float32 (raw mean, col 0 = mix_db)
+    dynamics: np.ndarray          # (N, 16) float32 (raw mean, col 0 = drums_db, col 8 = mix_db)
     dynamics_w: np.ndarray        # (N, 16) float32
     r_sharp: np.ndarray           # (N,) float32
     r_mid: np.ndarray             # (N,) float32

@@ -178,9 +178,8 @@ def to_signed_maxsim_inputs(
     stem_act_chunk = stem_active.mean(dim=2) >= active_threshold  # (B, S, 4) bool
     stems_pooled = torch.nn.functional.normalize(stems_pooled, dim=-1) * stem_act_chunk.unsqueeze(-1).float()
     omar_stems = stems_pooled.unsqueeze(3)             # (B, S, 4, G=1, D)
-    # Inject stem_active mean into dynamics_16[..., 4:8] so stem_energy_gate matches predicted activity
+    # SERV-02 fix: preserve dynamics_16[..., 4:8] (stem_energy_ratio) intact; NEVER overwrite with stem_active prob!
     raw_dyn = dynamics_16.clone()
-    raw_dyn[..., 4:8] = stem_active.mean(dim=2).clamp(0.0, 1.0)
 
     return {
         "omar": omar,
@@ -244,6 +243,8 @@ class EncoderV1Store:
     cf_scale: np.ndarray          # (N,) fp16
     dynamics: np.ndarray          # (N, S, 16) fp16
     trajectory: np.ndarray        # (N, S, 6) fp16
+    clap2_q: np.ndarray | None = None      # (N, S, 512) int8 (v1.2 serving head, SERV-02)
+    clap2_scale: np.ndarray | None = None  # (N, S) fp16
     active_threshold: float = 0.35
     meta: dict = field(default_factory=dict)
     index: dict[str, int] = field(default_factory=dict)
@@ -281,6 +282,13 @@ class EncoderV1Store:
         """Dequantized `(N, 256)` float32 global CF embeddings for fast coarse retrieval."""
         return dequantize_int8_symmetric(self.cf_q, self.cf_scale)
 
+    @property
+    def clap2_emb(self) -> np.ndarray | None:
+        """Dequantized `(N, S, 512)` float32 whitened CLAP2-L embeddings (v1.2 serving head)."""
+        if self.clap2_q is None or self.clap2_scale is None:
+            return None
+        return dequantize_int8_symmetric(self.clap2_q, self.clap2_scale)
+
     def get_v2_arrays(
         self,
         keys: list[str],
@@ -313,10 +321,10 @@ class EncoderV1Store:
         if "stem_active" in want and act_prob is not None:
             out["stem_active"] = act_prob.mean(axis=2) >= self.active_threshold  # (B, S, 4) bool
         if "dynamics" in want:
-            dyn = self.dynamics[idx].astype(np.float32).copy()
-            if act_prob is not None and dyn.shape[-1] >= 8:
-                dyn[..., 4:8] = act_prob.mean(axis=2)
-            out["dynamics"] = dyn
+            # SERV-02 fix: preserve dynamics_16[..., 4:8] (`stem_energy_ratio`) intact for --no-vocals & SignedMaxSim!
+            out["dynamics"] = self.dynamics[idx].astype(np.float32).copy()
+        if "clap2_l" in want and self.clap2_q is not None and self.clap2_scale is not None:
+            out["clap2_l"] = dequantize_int8_symmetric(self.clap2_q[idx], self.clap2_scale[idx])
         return out
 
     def get_signed_maxsim_batch(self, keys: list[str], device: str = "cpu") -> dict[str, torch.Tensor]:
@@ -340,6 +348,7 @@ class EncoderV1Store:
         dynamics_16: np.ndarray,
         trajectory: np.ndarray,
         *,
+        clap2_emb: np.ndarray | None = None,
         active_threshold: float = 0.35,
         meta: dict | None = None,
     ) -> EncoderV1Store:
@@ -350,6 +359,8 @@ class EncoderV1Store:
             mulan_emb = mulan_emb[:, None, ...]
             dynamics_16 = dynamics_16[:, None, ...]
             trajectory = trajectory[:, None, ...]
+            if clap2_emb is not None and clap2_emb.ndim == 2:
+                clap2_emb = clap2_emb[:, None, ...]
         if cf_emb.ndim == 3:
             cf_emb = cf_emb.mean(axis=1)
             cf_emb = cf_emb / (np.linalg.norm(cf_emb, axis=-1, keepdims=True) + 1e-8)
@@ -358,6 +369,7 @@ class EncoderV1Store:
         aq = quantize_prob_uint8(stem_active)
         mq, ms = quantize_int8_symmetric(mulan_emb)
         cq, cs = quantize_int8_symmetric(cf_emb)
+        c2q, c2s = quantize_int8_symmetric(clap2_emb) if clap2_emb is not None else (None, None)
         return cls(
             keys=list(keys),
             stream_q=sq,
@@ -369,6 +381,8 @@ class EncoderV1Store:
             cf_scale=cs,
             dynamics=np.asarray(dynamics_16, dtype=np.float16),
             trajectory=np.asarray(trajectory, dtype=np.float16),
+            clap2_q=c2q,
+            clap2_scale=c2s,
             active_threshold=active_threshold,
             meta=dict(meta or {}),
         )
@@ -388,6 +402,9 @@ class EncoderV1Store:
             "dynamics": self.dynamics,
             "trajectory": self.trajectory,
         }
+        if self.clap2_q is not None and self.clap2_scale is not None:
+            arrays["clap2_q"] = self.clap2_q
+            arrays["clap2_scale"] = self.clap2_scale
         sizes: dict[str, int] = {}
         for name, arr in arrays.items():
             target = d / f"{name}.npy"
@@ -426,6 +443,8 @@ class EncoderV1Store:
             cf_scale=np.load(d / "cf_scale.npy", mmap_mode=mode),
             dynamics=np.load(d / "dynamics.npy", mmap_mode=mode),
             trajectory=np.load(d / "trajectory.npy", mmap_mode=mode),
+            clap2_q=np.load(d / "clap2_q.npy", mmap_mode=mode) if (d / "clap2_q.npy").exists() else None,
+            clap2_scale=np.load(d / "clap2_scale.npy", mmap_mode=mode) if (d / "clap2_scale.npy").exists() else None,
             active_threshold=float(meta.get("active_threshold", 0.35)),
             meta=meta,
         )

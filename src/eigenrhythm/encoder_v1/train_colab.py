@@ -32,6 +32,7 @@ from eigenrhythm.audio.colab_bulk import (
     stop_named_colab_session,
 )
 from eigenrhythm.config import Config
+from eigenrhythm.encoder_v1.distill import build_adamw_param_groups  # noqa: F401
 
 log = logging.getLogger(__name__)
 
@@ -65,6 +66,8 @@ class ColabTrainConfig:
     anchor_weight: float = 1.0
     svd_weight: float = 0.25
     shard_glob: str = "shard_*.tar"
+    stage2_pairs_path: str | None = None  # optional local stage2_pairs.json uploaded for Stage 2
+    stage2_targets_npz: str | None = None  # optional local stage2_cf_targets.npz (FM-1 neg_pairs + SVD)
 
     def validate(self) -> None:
         if self.stage not in ("stage1", "stage2"):
@@ -120,7 +123,7 @@ def generate_remote_train_script(tcfg: ColabTrainConfig) -> str:
     tcfg.validate()
     cfg_json = json.dumps(asdict(tcfg), indent=2)
     return f'''#!/usr/bin/env python3
-"""Auto-generated remote Colab training worker for EigenRhythmEncoderV1 v1.1 ({tcfg.stage}/{tcfg.tier})."""
+"""Auto-generated remote Colab training worker for EigenRhythmEncoderV1 v1.2 ({tcfg.stage}/{tcfg.tier})."""
 import glob
 import json
 import os
@@ -128,16 +131,23 @@ import sys
 import time
 from pathlib import Path
 
+import numpy as np
 import torch
 from torch.utils.data import DataLoader
 
 sys.path.insert(0, "{REMOTE}/src")
-from eigenrhythm.encoder_v1.augs import DomainInvarianceAugmentor
-from eigenrhythm.encoder_v1.datasets import ShardedTarDistillDataset
+from eigenrhythm.encoder_v1.augs import DomainAugConfig, DomainInvarianceAugmentor
+from eigenrhythm.encoder_v1.datasets import (
+    CFPairRecord,
+    ShardedTarDistillDataset,
+    Stage2CFPairAudioDataset,
+)
 from eigenrhythm.encoder_v1.distill import (
     AMRadioMultiTeacherLoss,
     ModelEMA,
     Stage2SigLIPTasteLoss,
+    apply_cautious_weight_decay,
+    build_adamw_param_groups,
     build_wsd_scheduler,
 )
 from eigenrhythm.encoder_v1.model import build_encoder_v1
@@ -169,20 +179,11 @@ def main() -> None:
     device, dev_kind, xm = _resolve_device()
     amp_dtype = torch.bfloat16 if CFG["amp"] == "bf16" else torch.float16
     use_cuda_amp = dev_kind == "cuda" and CFG["amp"] in ("bf16", "fp16")
+    scaler = torch.amp.GradScaler("cuda", enabled=(dev_kind == "cuda" and CFG["amp"] == "fp16"))
     print(f"[p7] device={{dev_kind}} stage={{CFG['stage']}} tier={{CFG['tier']}} amp={{CFG['amp']}} fixed_batch={{CFG['fixed_batch_shape']}}", flush=True)
 
     model = build_encoder_v1(CFG["tier"], with_teacher_heads=True).to(device)
     ema = ModelEMA(model, decay=float(CFG["ema_decay"])) if float(CFG["ema_decay"]) > 0.0 else None
-    start_step = 0
-
-    resume_p = WORK / "resume.pt"
-    if resume_p.exists():
-        st = torch.load(resume_p, map_location="cpu", weights_only=True)
-        model.load_state_dict(st["model"], strict=False)
-        if ema is not None and "ema" in st:
-            ema.load_state_dict(st["ema"])
-        start_step = int(st.get("step", 0))
-        print(f"[p7] resumed from step={{start_step}}", flush=True)
 
     anchor_model = None
     if CFG["stage"] == "stage1":
@@ -203,88 +204,179 @@ def main() -> None:
         for p in anchor_model.parameters():
             p.requires_grad_(False)
 
-    params = list(model.parameters()) + list(criterion.parameters())
-    opt = torch.optim.AdamW(params, lr=float(CFG["lr"]), weight_decay=float(CFG["weight_decay"]))
+    param_groups = build_adamw_param_groups(
+        model, criterion, lr=float(CFG["lr"]), weight_decay=float(CFG["weight_decay"]), cautious=True
+    )
+    all_params = [p for g in param_groups for p in g["params"]]
+    opt = torch.optim.AdamW(param_groups, betas=(0.9, 0.95), fused=(dev_kind == "cuda"))
+    total_opt_steps = max(1, int(CFG["max_steps"]))
     sched = build_wsd_scheduler(
         opt,
         warmup_steps=int(CFG["warmup_steps"]),
-        total_steps=int(CFG["max_steps"]),
+        total_steps=total_opt_steps,
         decay_frac=float(CFG["decay_frac"]),
         min_lr_ratio=float(CFG["min_lr_ratio"]),
     )
 
-    shards = sorted(glob.glob(str(WORK / "shards" / CFG["shard_glob"])))
-    if not shards:
-        raise RuntimeError(f"No shards found under {{WORK / 'shards'}} matching {{CFG['shard_glob']}}")
+    opt_step = 0
+    resume_p = WORK / "resume.pt"
+    if resume_p.exists():
+        st = torch.load(resume_p, map_location="cpu", weights_only=False)
+        model.load_state_dict(st["model"], strict=False)
+        if "criterion" in st:
+            criterion.load_state_dict(st["criterion"], strict=False)
+        if "optimizer" in st:
+            opt.load_state_dict(st["optimizer"])
+        if "scheduler" in st:
+            sched.load_state_dict(st["scheduler"])
+        if ema is not None and "ema" in st:
+            ema.load_state_dict(st["ema"])
+        opt_step = int(st.get("step", 0))
+        print(f"[p7] resumed full state from opt_step={{opt_step}}", flush=True)
 
-    aug = DomainInvarianceAugmentor(seed=int(CFG["seed"]))
-    ds = ShardedTarDistillDataset(shards, augmentor=aug, random_crop=True)
-    # Fixed-shape batching (`drop_last=True`) prevents V6E1 TPU XLA graph recompilation stalls
-    loader = DataLoader(
-        ds,
-        batch_size=int(CFG["batch_size"]),
-        num_workers=2,
-        drop_last=bool(CFG["fixed_batch_shape"]),
-    )
+    if CFG["stage"] == "stage1":
+        shards = sorted(glob.glob(str(WORK / "shards" / CFG["shard_glob"])))
+        if not shards:
+            raise RuntimeError(f"No shards found under {{WORK / 'shards'}} matching {{CFG['shard_glob']}}")
+        # Stage-1 safe augs: zero circular time-shift & loudness jitter so K=6 & dynamics_16 stay aligned!
+        aug = DomainInvarianceAugmentor(DomainAugConfig.stage1_safe(), seed=int(CFG["seed"]))
+        ds = ShardedTarDistillDataset(
+            shards, augmentor=aug, random_crop=False, shuffle_shards=True, shuffle_buffer=256, seed=int(CFG["seed"])
+        )
+        loader = DataLoader(
+            ds,
+            batch_size=int(CFG["batch_size"]),
+            num_workers=2,
+            drop_last=bool(CFG["fixed_batch_shape"]),
+        )
+    else:
+        pairs_p = WORK / "stage2_pairs.json"
+        if not pairs_p.exists():
+            raise RuntimeError(f"Stage 2 requires real CF pairs manifest at {{pairs_p}} (never random track halves)")
+        p_meta = json.loads(pairs_p.read_text())
+        pair_recs = [CFPairRecord(**r) for r in p_meta["pairs"]]
+        svd_by_key = {{k: np.asarray(v, dtype=np.float32) for k, v in p_meta.get("svd_by_key", {{}}).items()}}
+        aug = DomainInvarianceAugmentor(seed=int(CFG["seed"]))
+        ds = Stage2CFPairAudioDataset(pair_recs, p_meta["audio_path_by_key"], svd_by_key=svd_by_key or None, augmentor=aug)
+        # P7-16 fix: compact sparse dict lookup (<5 MB even at 100k tracks; zero dense N x N OOM!)
+        neg_edges: dict[tuple[int, int], float] = {{}}
+        for np_row in p_meta.get("neg_pairs", []):
+            ka, kb, nw = np_row["key_a"], np_row["key_b"], float(np_row.get("weight", 1.0))
+            if ka in ds.key_to_idx and kb in ds.key_to_idx:
+                ia_n, ib_n = ds.key_to_idx[ka], ds.key_to_idx[kb]
+                lo, hi = (ia_n, ib_n) if ia_n < ib_n else (ib_n, ia_n)
+                if nw > neg_edges.get((lo, hi), 0.0):
+                    neg_edges[(lo, hi)] = nw
+        loader = DataLoader(
+            ds,
+            batch_size=int(CFG["batch_size"]),
+            shuffle=True,
+            num_workers=2,
+            drop_last=bool(CFG["fixed_batch_shape"]),
+        )
 
-    step = start_step
     accum = max(1, int(CFG["grad_accum"]))
+    micro = 0
     t0 = time.time()
     opt.zero_grad(set_to_none=True)
 
-    while step < int(CFG["max_steps"]):
+    while opt_step < total_opt_steps:
         for batch in loader:
-            audio = batch["audio"].to(device, non_blocking=(dev_kind == "cuda"))
-            teachers = {{k: v.to(device, non_blocking=(dev_kind == "cuda")) for k, v in batch.get("teachers", {{}}).items()}}
-            with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_cuda_amp):
-                out = model(audio, return_teacher=True)
-                if CFG["stage"] == "stage1":
-                    loss, metrics = criterion(out, teachers)
-                else:
-                    half = audio.shape[0] // 2
-                    if half < 1:
-                        continue
-                    oa = {{k: v[:half] for k, v in out.items()}}
-                    ob = {{k: v[half : 2 * half] for k, v in out.items()}}
+            micro += 1
+            if CFG["stage"] == "stage1":
+                audio = batch["audio"].to(device, non_blocking=(dev_kind == "cuda"))
+                teachers = {{k: v.to(device, non_blocking=(dev_kind == "cuda")) for k, v in batch.get("teachers", {{}}).items()}}
+                with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_cuda_amp):
+                    out = model(audio, return_teacher=True)
+                # P7-15 fix: compute loss strictly outside autocast so all `@` matmuls stay exact fp32!
+                loss, metrics = criterion(out, teachers)
+            else:
+                aa = batch["audio_a"].to(device, non_blocking=(dev_kind == "cuda"))
+                ab = batch["audio_b"].to(device, non_blocking=(dev_kind == "cuda"))
+                pw = batch["weight"].to(device, non_blocking=(dev_kind == "cuda"))
+                art_a = batch["artist_a"].to(device, non_blocking=(dev_kind == "cuda"))
+                art_b = batch["artist_b"].to(device, non_blocking=(dev_kind == "cuda"))
+                ia_cpu = batch["idx_a"].long()
+                ib_cpu = batch["idx_b"].long()
+                idx_a = ia_cpu.to(device, non_blocking=(dev_kind == "cuda"))
+                idx_b = ib_cpu.to(device, non_blocking=(dev_kind == "cuda"))
+                neg_w_mat = None
+                if neg_edges:
+                    bsz = len(ia_cpu)
+                    nm = torch.zeros((bsz, bsz), dtype=torch.float32)
+                    ia_l = ia_cpu.tolist()
+                    ib_l = ib_cpu.tolist()
+                    for ri, u_i in enumerate(ia_l):
+                        for ci, v_j in enumerate(ib_l):
+                            lo, hi = (u_i, v_j) if u_i < v_j else (v_j, u_i)
+                            w_neg = neg_edges.get((lo, hi))
+                            if w_neg is not None:
+                                nm[ri, ci] = w_neg
+                    neg_w_mat = nm.to(device, non_blocking=(dev_kind == "cuda"))
+                svd_a = batch["svd_a"].to(device, non_blocking=(dev_kind == "cuda")) if "svd_a" in batch else None
+                svd_b = batch["svd_b"].to(device, non_blocking=(dev_kind == "cuda")) if "svd_b" in batch else None
+                with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_cuda_amp):
+                    oa = model(aa, return_teacher=True)
+                    ob = model(ab, return_teacher=True)
                     anchor_a = anchor_b = None
                     if anchor_model is not None:
                         with torch.no_grad():
-                            a_out = anchor_model(audio[: 2 * half], return_teacher=False)
-                            anchor_a = {{k: v[:half] for k, v in a_out.items()}}
-                            anchor_b = {{k: v[half : 2 * half] for k, v in a_out.items()}}
-                    loss, metrics = criterion(oa, ob, anchor_a=anchor_a, anchor_b=anchor_b)
-            (loss / accum).backward()
-            if (step + 1) % accum == 0:
-                torch.nn.utils.clip_grad_norm_(params, 1.0)
+                            anchor_a = anchor_model(aa, return_teacher=False)
+                            anchor_b = anchor_model(ab, return_teacher=False)
+                # P7-14 & P7-15 fix: wire idx_a/idx_b/neg_weight_matrix/svd_target outside autocast (exact fp32)!
+                loss, metrics = criterion(
+                    oa, ob, pair_weights=pw, artist_a=art_a, artist_b=art_b,
+                    idx_a=idx_a, idx_b=idx_b, neg_weight_matrix=neg_w_mat,
+                    anchor_a=anchor_a, anchor_b=anchor_b,
+                    svd_target_a=svd_a, svd_target_b=svd_b,
+                )
+            scaled = loss / accum
+            if scaler.is_enabled():
+                scaler.scale(scaled).backward()
+            else:
+                scaled.backward()
+
+            if micro % accum == 0:
+                if scaler.is_enabled():
+                    scaler.unscale_(opt)
+                torch.nn.utils.clip_grad_norm_(all_params, 1.0)
+                apply_cautious_weight_decay(opt)
                 if xm is not None:
                     xm.optimizer_step(opt)
+                elif scaler.is_enabled():
+                    scaler.step(opt)
+                    scaler.update()
                 else:
                     opt.step()
                 sched.step()
                 if ema is not None:
                     ema.update(model)
                 opt.zero_grad(set_to_none=True)
-            step += 1
-            if step % 25 == 0 or step == int(CFG["max_steps"]):
-                dt = time.time() - t0
-                lr_now = opt.param_groups[0]["lr"]
-                print(f"[p7] step={{step}}/{{CFG['max_steps']}} lr={{lr_now:.2e}} loss={{metrics['loss_total']:.4f}} dt={{dt:.1f}}s", flush=True)
-            if step % int(CFG["ckpt_every"]) == 0 or step == int(CFG["max_steps"]):
-                ck_p = CKPT_DIR / f"ckpt_{{CFG['stage']}}_{{CFG['tier']}}_step_{{step:06d}}.pt"
-                payload = {{
-                    "step": step,
-                    "stage": CFG["stage"],
-                    "tier": CFG["tier"],
-                    "cfg": model.cfg.to_dict(),
-                    "model": {{k: v.cpu() for k, v in model.state_dict().items()}},
-                    "metrics": metrics,
-                }}
-                if ema is not None:
-                    payload["ema"] = ema.state_dict()
-                save_ckpt_atomic(ck_p, payload)
-                print(f"[p7] saved {{ck_p.name}}", flush=True)
-            if step >= int(CFG["max_steps"]):
-                break
+                opt_step += 1
+
+                if opt_step % 25 == 0 or opt_step == total_opt_steps:
+                    dt = time.time() - t0
+                    lr_now = opt.param_groups[0]["lr"]
+                    print(f"[p7] step={{opt_step}}/{{total_opt_steps}} lr={{lr_now:.2e}} loss={{metrics['loss_total']:.4f}} dt={{dt:.1f}}s", flush=True)
+                if opt_step % int(CFG["ckpt_every"]) == 0 or opt_step == total_opt_steps:
+                    ck_p = CKPT_DIR / f"ckpt_{{CFG['stage']}}_{{CFG['tier']}}_step_{{opt_step:06d}}.pt"
+                    payload = {{
+                        "step": opt_step,
+                        "stage": CFG["stage"],
+                        "tier": CFG["tier"],
+                        "cfg": model.cfg.to_dict(),
+                        "model": {{k: v.cpu() for k, v in model.state_dict().items()}},
+                        "criterion": {{k: v.cpu() for k, v in criterion.state_dict().items()}},
+                        "optimizer": opt.state_dict(),
+                        "scheduler": sched.state_dict(),
+                        "metrics": metrics,
+                    }}
+                    if ema is not None:
+                        payload["ema"] = ema.state_dict()
+                    save_ckpt_atomic(ck_p, payload)
+                    print(f"[p7] saved {{ck_p.name}}", flush=True)
+                if opt_step >= total_opt_steps:
+                    break
 
     (WORK / "status").write_text("OK\\n")
     print("[p7] DONE", flush=True)
@@ -347,8 +439,10 @@ def run_colab_encoder_train(
     if dry_run:
         return {"dry_run": True, "plan": plan, "script_bytes": len(script_src.encode("utf-8"))}
 
-    if plan["n_shards"] == 0:
+    if tcfg.stage == "stage1" and plan["n_shards"] == 0:
         raise RuntimeError(f"No training shards found in {shard_dir} matching {tcfg.shard_glob!r}")
+    if tcfg.stage == "stage2" and not tcfg.stage2_pairs_path and not (Path(shard_dir) / "stage2_pairs.json").exists():
+        raise RuntimeError(f"Stage 2 requires stage2_pairs.json in {shard_dir} or tcfg.stage2_pairs_path")
 
     sess = tcfg.session
     cdir = Path(local_ckpt_dir)
@@ -394,6 +488,11 @@ def run_colab_encoder_train(
             _colab(cfg, "upload", "-s", sess, plan["resume_ckpt"], f"{REMOTE}/resume.pt")
         if tcfg.anchor_ckpt and Path(tcfg.anchor_ckpt).exists():
             _colab(cfg, "upload", "-s", sess, tcfg.anchor_ckpt, f"{REMOTE}/anchor.pt")
+        s2_pairs_src = Path(tcfg.stage2_pairs_path) if tcfg.stage2_pairs_path else (Path(shard_dir) / "stage2_pairs.json")
+        if tcfg.stage == "stage2" and s2_pairs_src.exists():
+            _colab(cfg, "upload", "-s", sess, str(s2_pairs_src), f"{REMOTE}/stage2_pairs.json")
+        if tcfg.stage2_targets_npz and Path(tcfg.stage2_targets_npz).exists():
+            _colab(cfg, "upload", "-s", sess, tcfg.stage2_targets_npz, f"{REMOTE}/stage2_cf_targets.npz")
 
         for sp in sorted(Path(shard_dir).glob(tcfg.shard_glob)):
             _colab(cfg, "upload", "-s", sess, str(sp), f"{REMOTE}/shards/{sp.name}")

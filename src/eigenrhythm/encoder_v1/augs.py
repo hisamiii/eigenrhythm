@@ -47,9 +47,23 @@ class DomainAugConfig:
     p_eq_tilt: float = 0.50
     eq_tilt_db_range: tuple[float, float] = (-4.0, 4.0)
     p_stereo_jitter: float = 0.50
-    p_mono_fold: float = 0.25
+    p_mono_fold: float = 0.50
     p_time_shift: float = 0.75
     max_shift_sec: float = 1.5
+
+    @classmethod
+    def stage1_safe(cls, *, chunk_samples: int = CHUNK_SAMPLES) -> DomainAugConfig:
+        """Stage-1 teacher-aligned config: disables circular time-shift & loudness jitter so K=6 & dynamics_16 stay aligned."""
+        return cls(
+            chunk_samples=chunk_samples,
+            p_codec=0.55,
+            p_loudness=0.0,
+            p_eq_tilt=0.50,
+            p_stereo_jitter=0.40,
+            p_mono_fold=0.50,
+            p_time_shift=0.0,
+            max_shift_sec=0.0,
+        )
 
 
 def _to_batched_stereo(audio: torch.Tensor) -> tuple[torch.Tensor, bool]:

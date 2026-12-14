@@ -32,6 +32,7 @@ from __future__ import annotations
 import copy
 import math
 from collections.abc import Callable
+from typing import ClassVar
 
 import torch
 import torch.nn.functional as F
@@ -39,10 +40,68 @@ from torch import nn
 
 from eigenrhythm.encoder_v1.model import MRL_CF_DIMS, EigenRhythmEncoderV1, extract_mrl_prefixes
 
-
 # ---------------------------------------------------------------------------
 # 1. Optimization Utilities: WSD (Warmup-Stable-Decay) Scheduler & Model EMA
 # ---------------------------------------------------------------------------
+
+
+def build_adamw_param_groups(
+    model: nn.Module,
+    criterion: nn.Module | None,
+    *,
+    lr: float,
+    weight_decay: float,
+    cautious: bool = False,
+) -> list[dict]:
+    """Split parameters into weight-decay vs no-decay (excluding 0D/1D tensors, norms, biases, and loss scalars).
+
+    When `cautious=True`, stores `cwd_weight_decay` and sets AdamW's unconditional `weight_decay=0.0`
+    so `apply_cautious_weight_decay(opt)` (`arXiv:2510.12402`) applies WD strictly where `grad * param > 0`.
+    """
+    decay: list[nn.Parameter] = []
+    no_decay: list[nn.Parameter] = []
+    no_decay_tokens = ("bias", "norm", "ln_", "logits", "log_vars", "logit_scale", "logit_bias")
+
+    for name, p in model.named_parameters():
+        if not p.requires_grad:
+            continue
+        lname = name.lower()
+        if p.ndim < 2 or any(tok in lname for tok in no_decay_tokens):
+            no_decay.append(p)
+        else:
+            decay.append(p)
+    if criterion is not None:
+        for p in criterion.parameters():
+            if p.requires_grad:
+                no_decay.append(p)
+    groups: list[dict] = []
+    if decay:
+        g_dec: dict = {
+            "params": decay,
+            "lr": float(lr),
+            "weight_decay": 0.0 if cautious else float(weight_decay),
+        }
+        if cautious:
+            g_dec["cwd_weight_decay"] = float(weight_decay)
+        groups.append(g_dec)
+    if no_decay:
+        groups.append({"params": no_decay, "lr": float(lr), "weight_decay": 0.0, "cwd_weight_decay": 0.0})
+    return groups
+
+
+@torch.no_grad()
+def apply_cautious_weight_decay(optimizer: torch.optim.Optimizer) -> None:
+    """Cautious Weight Decay (`arXiv:2510.12402`): apply decoupled WD strictly where `grad * param > 0`."""
+    for group in optimizer.param_groups:
+        wd = float(group.get("cwd_weight_decay", 0.0))
+        lr = float(group.get("lr", 0.0))
+        if wd <= 0.0 or lr <= 0.0:
+            continue
+        for p in group["params"]:
+            if p.grad is None:
+                continue
+            mask = (p.grad * p.data) > 0
+            p.data.addcmul_(p.data, mask.to(p.dtype), value=-lr * wd)
 
 
 def build_wsd_lr_lambda(
@@ -63,7 +122,7 @@ def build_wsd_lr_lambda(
     tot = max(warm + 1, int(total_steps))
     df = min(0.5, max(0.01, float(decay_frac)))
     min_r = min(1.0, max(0.0, float(min_lr_ratio)))
-    decay_steps = max(1, int(round(tot * df)))
+    decay_steps = max(1, round(tot * df))
     decay_start = max(warm, tot - decay_steps)
 
     def _lr_mult(step: int) -> float:
@@ -173,11 +232,37 @@ def cosine_smooth_l1_loss(
 
     if mask is not None:
         m = mask.float()
-        denom = m.sum()
-        if denom <= 0:
-            return pred.sum() * 0.0
-        return (per_elem * m).sum() / denom
+        return (per_elem * m).sum() / m.sum().clamp(min=1.0)
     return per_elem.mean()
+
+
+def _amp_dev_type(t: torch.Tensor) -> str:
+    return "cuda" if t.device.type == "cuda" else "cpu"
+
+
+def dispersive_loss(emb: torch.Tensor, *, temperature: float = 0.5) -> torch.Tensor:
+    """Kaiming He `Dispersive Loss` (`arXiv:2506.09027`): InfoNCE-without-positives batch repulsion in fp32."""
+    if emb.shape[0] < 2:
+        return emb.sum() * 0.0
+    with torch.amp.autocast(device_type=_amp_dev_type(emb), enabled=False):
+        B = emb.shape[0]
+        z = F.normalize(emb.float(), dim=-1)
+        sim = (z @ z.T) / float(temperature)
+        eye = torch.eye(B, dtype=torch.bool, device=emb.device)
+        sim = sim.masked_fill(eye, -1e4)
+        # log(mean_{i != j} exp(sim_ij / tau)) = logsumexp(off_diag) - log(B*(B-1))
+        return torch.logsumexp(sim.reshape(-1), dim=0) - math.log(float(B * (B - 1)))
+
+
+def dinov3_gram_anchor_loss(student_stream: torch.Tensor, anchor_stream: torch.Tensor) -> torch.Tensor:
+    """`DINOv3` Gram anchoring (`arXiv:2508.10104`): anchor intra-track `(S*K x S*K)` cosine Gram matrix in fp32."""
+    with torch.amp.autocast(device_type=_amp_dev_type(student_stream), enabled=False):
+        B = student_stream.shape[0]
+        s_tok = F.normalize(student_stream.float().reshape(B, -1, student_stream.shape[-1]), dim=-1)
+        a_tok = F.normalize(anchor_stream.detach().float().reshape(B, -1, anchor_stream.shape[-1]), dim=-1)
+        g_s = torch.bmm(s_tok, s_tok.transpose(1, 2))
+        g_a = torch.bmm(a_tok, a_tok.transpose(1, 2))
+        return F.mse_loss(g_s, g_a)
 
 
 def relational_affinity_loss(
@@ -190,17 +275,19 @@ def relational_affinity_loss(
 
     Centers `teacher_emb` across the batch when `center_teacher=True` and `B >= 4` so anisotropic
     teacher cones (e.g. raw MuQ-MuLan or loudness-dominated OMAR-RQ) do not collapse target affinities.
+    Runs strictly outside autocast (P7-15 fix) so `@` matmuls stay exact float32 under bf16 training.
     """
     if student_emb.shape[0] < 2:
         return student_emb.sum() * 0.0
-    s_n = F.normalize(student_emb.float(), dim=-1)
-    t = teacher_emb.float()
-    if center_teacher and t.shape[0] >= 4:
-        t = t - t.mean(dim=0, keepdim=True)
-    t_n = F.normalize(t, dim=-1)
-    s_sim = s_n @ s_n.T
-    t_sim = t_n @ t_n.T
-    return F.mse_loss(s_sim, t_sim)
+    with torch.amp.autocast(device_type=_amp_dev_type(student_emb), enabled=False):
+        s_n = F.normalize(student_emb.float(), dim=-1)
+        t = teacher_emb.float()
+        if center_teacher and t.shape[0] >= 4:
+            t = t - t.mean(dim=0, keepdim=True)
+        t_n = F.normalize(t, dim=-1)
+        s_sim = s_n @ s_n.T
+        t_sim = t_n @ t_n.T
+        return F.mse_loss(s_sim, t_sim)
 
 
 class AMRadioMultiTeacherLoss(nn.Module):
@@ -220,7 +307,7 @@ class AMRadioMultiTeacherLoss(nn.Module):
         "dynamics",
         "compact_rel",
     )
-    DEFAULT_TEACHER_WEIGHTS: dict[str, float] = {
+    DEFAULT_TEACHER_WEIGHTS: ClassVar[dict[str, float]] = {
         "mulan": 2.5,
         "clap2": 2.5,
         "mert": 1.6,
@@ -231,6 +318,8 @@ class AMRadioMultiTeacherLoss(nn.Module):
         "stem_omar": 0.5,
     }
 
+    DISPERSION_KEYS = ("mulan", "clap2", "mert", "mix_omar", "stem_omar")
+
     def __init__(
         self,
         *,
@@ -240,12 +329,18 @@ class AMRadioMultiTeacherLoss(nn.Module):
         log_var_bounds: tuple[float, float] = (-0.7, 1.5),
         compact_rel_mulan_weight: float = 0.80,
         center_relational_teachers: bool = True,
+        use_angular_dispersion_norm: bool = True,
+        disp_momentum: float = 0.05,
+        dispersive_weight: float = 0.03,
     ):
         super().__init__()
         self.use_uncertainty_weighting = bool(use_uncertainty_weighting)
         self.lo, self.hi = float(log_var_bounds[0]), float(log_var_bounds[1])
         self.compact_rel_mulan_weight = float(compact_rel_mulan_weight)
         self.center_relational_teachers = bool(center_relational_teachers)
+        self.use_angular_dispersion_norm = bool(use_angular_dispersion_norm)
+        self.disp_momentum = float(disp_momentum)
+        self.dispersive_weight = float(dispersive_weight)
         self.teacher_weights = {
             k: float((teacher_weights or {}).get(k, self.DEFAULT_TEACHER_WEIGHTS[k]))
             for k in self.TEACHER_KEYS
@@ -255,21 +350,67 @@ class AMRadioMultiTeacherLoss(nn.Module):
             k: nn.Parameter(torch.tensor(float(init.get(k, 0.0)), dtype=torch.float32))
             for k in self.TEACHER_KEYS
         })
+        # C-RADIOv4 (2601.17237): running angular-dispersion EMA per cosine teacher so wide-cone
+        # teachers (OMAR-RQ / MERT) never drown out narrow-cone contrastive teachers (CLAP2-L / MuLan).
+        for k in self.DISPERSION_KEYS:
+            self.register_buffer(f"disp_ema_{k}", torch.tensor(1.0, dtype=torch.float32))
 
-    def _combine(self, losses: dict[str, torch.Tensor]) -> tuple[torch.Tensor, dict[str, float]]:
+    def _angular_disp_scale(self, key: str, target_tensor: torch.Tensor) -> torch.Tensor:
+        buf: torch.Tensor = getattr(self, f"disp_ema_{key}")
+        if not self.use_angular_dispersion_norm:
+            return buf.new_ones(())
+        t_flat = target_tensor.detach().float()
+        if t_flat.ndim > 2:
+            t_flat = t_flat.reshape(t_flat.shape[0], -1, t_flat.shape[-1]).mean(dim=1)
+        B = t_flat.shape[0]
+        if B >= 4:
+            norms = t_flat.norm(dim=-1)
+            valid = norms > 1e-6
+            if int(valid.sum().item()) >= 4:
+                tv = F.normalize(t_flat[valid], dim=-1)
+                nv = tv.shape[0]
+                sim = tv @ tv.T
+                off_sum = sim.sum() - sim.diagonal().sum()
+                mean_cos = off_sum / float(nv * (nv - 1))
+                batch_disp = (1.0 - mean_cos).clamp(0.10, 1.50)
+                if self.training:
+                    m = self.disp_momentum
+                    buf.mul_(1.0 - m).add_(m * batch_disp)
+                return buf.clamp(0.15, 1.50)
+        return buf.clamp(0.15, 1.50)
+
+    def _combine(
+        self,
+        losses: dict[str, torch.Tensor],
+        active_flags: dict[str, torch.Tensor] | None = None,
+        *,
+        return_metrics: bool = True,
+    ) -> tuple[torch.Tensor, dict[str, float]]:
         total = None
         weights: dict[str, float] = {}
+        flags = active_flags or {}
         for k, raw_l in losses.items():
             prior_w = self.teacher_weights.get(k, 1.0)
+            act = flags.get(k)
             if self.use_uncertainty_weighting:
                 lv = self.log_vars[k].clamp(self.lo, self.hi)
                 prec = torch.exp(-lv)
                 eff_w = prior_w * prec
                 term = eff_w * raw_l + 0.5 * prior_w * (lv - self.lo)
-                weights[k] = float(eff_w.detach().item())
+                if act is not None:
+                    term = term * act
+                    if return_metrics:
+                        weights[k] = float((eff_w * act).detach().item())
+                elif return_metrics:
+                    weights[k] = float(eff_w.detach().item())
             else:
                 term = prior_w * raw_l
-                weights[k] = float(prior_w)
+                if act is not None:
+                    term = term * act
+                    if return_metrics:
+                        weights[k] = float(prior_w * float(act.detach().item()))
+                elif return_metrics:
+                    weights[k] = float(prior_w)
             total = term if total is None else (total + term)
         assert total is not None
         return total, weights
@@ -278,6 +419,8 @@ class AMRadioMultiTeacherLoss(nn.Module):
         self,
         out: dict[str, torch.Tensor],
         targets: dict[str, torch.Tensor],
+        *,
+        return_metrics: bool = True,
     ) -> tuple[torch.Tensor, dict[str, float]]:
         """Compute Stage 1 multi-teacher distillation loss over verified v1.1 teachers.
 
@@ -294,6 +437,16 @@ class AMRadioMultiTeacherLoss(nn.Module):
         if "stream_teacher_groups" not in out:
             raise ValueError("Stage 1 distillation requires encoder forward(..., return_teacher=True)")
 
+        with torch.amp.autocast(device_type=_amp_dev_type(out["stream_teacher_groups"]), enabled=False):
+            return self._forward_fp32(out, targets, return_metrics=return_metrics)
+
+    def _forward_fp32(
+        self,
+        out: dict[str, torch.Tensor],
+        targets: dict[str, torch.Tensor],
+        *,
+        return_metrics: bool = True,
+    ) -> tuple[torch.Tensor, dict[str, float]]:
         t_grp = out["stream_teacher_groups"]  # (B, 5, K, G, 1024)
         t_mean = out["stream_teacher"]        # (B, 5, K, 1024)
         B, _, K, G, _ = t_grp.shape
@@ -307,44 +460,87 @@ class AMRadioMultiTeacherLoss(nn.Module):
             l_mix = cosine_smooth_l1_loss(t_mean[:, 0], tgt_mix)
             mix_teacher_pool = tgt_mix.mean(dim=1)
 
-        # 2. 4-stem OMAR-RQ distillation (masked strictly by active stems!)
-        tgt_stems = targets["omar_stems"].float()
-        tgt_act = targets["stem_active"].float()
-        if tgt_act.ndim == 2:
-            act_k = tgt_act.unsqueeze(1).expand(B, K, 4)
-            act_chunk = tgt_act
-        else:
-            act_k = tgt_act
-            act_chunk = tgt_act.mean(dim=1)
+        # 2. 4-stem OMAR-RQ distillation (masked strictly by active stems and optional `has_stems`!)
+        has_stems_mask = targets.get("has_stems")
+        tgt_stems = targets.get("omar_stems")
+        tgt_act = targets.get("stem_active")
+        active_flags: dict[str, torch.Tensor] = {}
+        if tgt_stems is not None and tgt_act is not None:
+            tgt_stems = tgt_stems.float()
+            tgt_act = tgt_act.float()
+            if tgt_act.ndim == 2:
+                act_k = tgt_act.unsqueeze(1).expand(B, K, 4)
+                act_chunk = tgt_act
+            else:
+                act_k = tgt_act
+                act_chunk = tgt_act.mean(dim=1)
 
-        if tgt_stems.ndim == 4:
-            pred_stems = t_grp[:, 1:5].mean(dim=2)
-            st_mask = (act_chunk > 0.1).unsqueeze(-1).expand(B, 4, G)
-            l_stem = cosine_smooth_l1_loss(pred_stems, tgt_stems, mask=st_mask)
-        elif tgt_stems.ndim == 5:
-            st_mask = (act_k.transpose(1, 2) > 0.1).unsqueeze(-1).expand(B, 4, K, G)
-            l_stem = cosine_smooth_l1_loss(t_grp[:, 1:5], tgt_stems, mask=st_mask)
+            item_stem_ok = (
+                has_stems_mask.to(device=tgt_stems.device, dtype=torch.bool)
+                if has_stems_mask is not None
+                else torch.ones(B, dtype=torch.bool, device=tgt_stems.device)
+            )
+            has_any_stem = (item_stem_ok.float().sum() > 0.0).float()
+            if tgt_stems.ndim == 4:
+                pred_stems = t_grp[:, 1:5].mean(dim=2)
+                st_mask = ((act_chunk > 0.1) & item_stem_ok[:, None]).unsqueeze(-1).expand(B, 4, G)
+                l_stem = cosine_smooth_l1_loss(pred_stems, tgt_stems, mask=st_mask)
+            elif tgt_stems.ndim == 5:
+                st_mask = ((act_k.transpose(1, 2) > 0.1) & item_stem_ok[:, None, None]).unsqueeze(-1).expand(B, 4, K, G)
+                l_stem = cosine_smooth_l1_loss(t_grp[:, 1:5], tgt_stems, mask=st_mask)
+            else:
+                pred_stems = t_mean[:, 1:5].mean(dim=2)
+                st_mask = (act_chunk > 0.1) & item_stem_ok[:, None]
+                l_stem = cosine_smooth_l1_loss(pred_stems, tgt_stems, mask=st_mask)
+            has_any_active_stem = (st_mask.float().sum() > 0.0).float()
+
+            # 4. Per-stem, per-token RMS activity gate head (static-shape masked BCE + MSE, XLA & CUDA friendly)
+            w_st = item_stem_ok.float()[:, None, None]
+            denom_st = (w_st.sum() * float(K * 4)).clamp(min=1.0)
+            act_clamped = act_k.clamp(0.0, 1.0)
+            bce_gate = (
+                F.binary_cross_entropy_with_logits(out["stem_active_logits"], act_clamped, reduction="none") * w_st
+            ).sum() / denom_st
+            mse_gate = (
+                F.mse_loss(out["stem_active"], act_clamped, reduction="none") * w_st
+            ).sum() / denom_st
+            l_gate = 0.65 * bce_gate + 0.35 * mse_gate
+            # Zero out both data term and log_var regularizer when no stem-labeled item is in the batch!
+            active_flags["stem_omar"] = has_any_active_stem
+            active_flags["stem_gate"] = has_any_stem
         else:
-            pred_stems = t_mean[:, 1:5].mean(dim=2)
-            l_stem = cosine_smooth_l1_loss(pred_stems, tgt_stems, mask=(act_chunk > 0.1))
+            l_stem = t_grp.sum() * 0.0
+            l_gate = out["stem_active"].sum() * 0.0
+            zero_flag = t_grp.new_zeros(())
+            active_flags["stem_omar"] = zero_flag
+            active_flags["stem_gate"] = zero_flag
 
         # 3. MuQ-MuLan 512-d music-text distillation (prefers pre-whitened target when provided)
         tgt_mulan = targets.get("mulan_whitened", targets["mulan"]).float()
         l_mulan = cosine_smooth_l1_loss(out["mulan_emb"], tgt_mulan)
 
-        # 4. Per-stem, per-token RMS activity gate head (BCE + MSE against HTDemucs ground truth)
-        bce_gate = F.binary_cross_entropy_with_logits(out["stem_active_logits"], act_k.clamp(0.0, 1.0))
-        mse_gate = F.mse_loss(out["stem_active"], act_k.clamp(0.0, 1.0))
-        l_gate = 0.65 * bce_gate + 0.35 * mse_gate
-
-        # 5. Dynamics (16-d) + optional trajectory (6-d) distillation
-        l_dyn = F.smooth_l1_loss(out["dynamics_16"], targets["dynamics"].float(), beta=0.1)
+        # 5. Dynamics (16-d) + optional trajectory (6-d) distillation (supports optional `dynamics_mask`!)
+        if "dynamics" in targets and targets["dynamics"] is not None:
+            dyn_mask = targets.get("dynamics_mask")
+            raw_dyn_l = F.smooth_l1_loss(out["dynamics_16"], targets["dynamics"].float(), beta=0.1, reduction="none")
+            if dyn_mask is not None:
+                dm = dyn_mask.to(device=raw_dyn_l.device, dtype=torch.float32)
+                if dm.ndim == 1:
+                    dm = dm[:, None].expand_as(raw_dyn_l)
+                l_dyn = (raw_dyn_l * dm).sum() / dm.sum().clamp(min=1.0)
+                active_flags["dynamics"] = (dm.sum() > 0.0).float()
+            else:
+                l_dyn = raw_dyn_l.mean()
+        else:
+            l_dyn = out["dynamics_16"].sum() * 0.0
+            active_flags["dynamics"] = out["dynamics_16"].new_zeros(())
         if "trajectory" in targets and targets["trajectory"] is not None:
             l_dyn = l_dyn + 0.5 * F.smooth_l1_loss(out["trajectory"], targets["trajectory"].float(), beta=0.1)
 
-        # 6. Verified Phase 6f-probes teachers: CLAP2-L (512-d whitened) & MERT-v1-330M (3 x 1024-d)
+        # 6. Verified teachers: CLAP2-L (512-d whitened serving head `clap2_emb`) & MERT-v1-330M (3 x 1024-d)
         tgt_clap2 = targets.get("clap2_whitened", targets.get("clap2"))
-        has_clap2 = tgt_clap2 is not None and "clap2_teacher" in out
+        clap2_pred = out.get("clap2_emb", out.get("clap2_teacher"))
+        has_clap2 = tgt_clap2 is not None and clap2_pred is not None
         tgt_mert = targets.get("mert")
         has_mert = tgt_mert is not None and "mert_teacher_groups" in out
 
@@ -368,25 +564,49 @@ class AMRadioMultiTeacherLoss(nn.Module):
         fused_teacher_pool = torch.cat(rel_parts, dim=-1)
         l_rel = relational_affinity_loss(compact_mix_pool, fused_teacher_pool, center_teacher=False)
 
+        # C-RADIOv4 (2601.17237): normalize each cosine teacher loss by its running angular dispersion sigma^(k)
+        l_mix_n = l_mix / self._angular_disp_scale("mix_omar", mix_teacher_pool)
+        l_stem_n = (
+            l_stem / self._angular_disp_scale("stem_omar", tgt_stems)
+            if (tgt_stems is not None and tgt_act is not None)
+            else l_stem
+        )
+        l_mulan_n = l_mulan / self._angular_disp_scale("mulan", tgt_mulan)
+
         losses: dict[str, torch.Tensor] = {
-            "mix_omar": l_mix,
-            "stem_omar": l_stem,
-            "mulan": l_mulan,
+            "mix_omar": l_mix_n,
+            "stem_omar": l_stem_n,
+            "mulan": l_mulan_n,
             "stem_gate": l_gate,
             "dynamics": l_dyn,
             "compact_rel": l_rel,
         }
         if has_clap2:
-            losses["clap2"] = cosine_smooth_l1_loss(out["clap2_teacher"], tgt_clap2.float())
+            c2_tgt_f = tgt_clap2.float()
+            losses["clap2"] = cosine_smooth_l1_loss(clap2_pred, c2_tgt_f) / self._angular_disp_scale("clap2", c2_tgt_f)
         if has_mert:
             tm = tgt_mert.float()
-            if tm.ndim == 3:
-                losses["mert"] = cosine_smooth_l1_loss(out["mert_teacher_groups"], tm)
-            else:
-                losses["mert"] = cosine_smooth_l1_loss(out["mert_teacher_groups"].mean(dim=1), tm)
+            raw_mert = (
+                cosine_smooth_l1_loss(out["mert_teacher_groups"], tm)
+                if tm.ndim == 3
+                else cosine_smooth_l1_loss(out["mert_teacher_groups"].mean(dim=1), tm)
+            )
+            losses["mert"] = raw_mert / self._angular_disp_scale("mert", tm)
 
-        total, weights = self._combine(losses)
+        total, weights = self._combine(losses, active_flags=active_flags, return_metrics=return_metrics)
+        # Kaiming He Dispersive Loss (2506.09027): gentle student-space repulsion preventing cone collapse
+        l_disp = out["mulan_emb"].new_zeros(())
+        if self.dispersive_weight > 0.0 and B >= 4:
+            disp_parts = [dispersive_loss(compact_mix_pool), dispersive_loss(out["mulan_emb"])]
+            if has_clap2 and clap2_pred is not None:
+                disp_parts.append(dispersive_loss(clap2_pred))
+            l_disp = sum(disp_parts) / float(len(disp_parts))
+            total = total + self.dispersive_weight * l_disp
+
+        if not return_metrics:
+            return total, {}
         metrics = {f"loss_{k}": float(v.detach().item()) for k, v in losses.items()}
+        metrics["loss_dispersive"] = float(l_disp.detach().item())
         for k in self.TEACHER_KEYS:
             if k in weights:
                 metrics[f"weight_{k}"] = weights[k]
@@ -397,32 +617,56 @@ class AMRadioMultiTeacherLoss(nn.Module):
 
 
 class Stage2SigLIPTasteLoss(nn.Module):
-    """Stage 2 Global ListenBrainz SigLIP Taste Alignment + MRL `[64, 128, 256]` + Acoustic Anchor.
+    """Stage 2 Global ListenBrainz SigLIP 2 Taste Alignment + MRL `[64, 128, 256]` + Acoustic Anchor.
 
     Combines:
-      1. Matryoshka (`MRL`) nested `[64, 128, 256]` L2-normalized prefix graded pairwise SigLIP loss
-         (`arXiv:2303.15343`) over `(cf_emb_a[:d], cf_emb_b[:d])` with same-artist off-diagonal masking.
+      1. Properly normalized SigLIP 2 (`sum / B`, zero `+log(B)` bias distortion, FM-10 fix) over
+         Matryoshka (`MRL`) nested `[64, 128, 256]` L2-normalized prefixes with **per-prefix**
+         learnable `(logit_scale_d, logit_bias_d)` (fixing 4x cosine variance mismatch between
+         d=64 and d=256), strict binary targets `y = 1.0` weighted by `pair_weights` (P7-02 fix),
+         same-artist & same-node off-diagonal masking (P7-12 fix), and explicit negative-RDLAE
+         (`B_ij < 0`) hard-negative weighting (FM-1 fix).
       2. Optional spectral PureSVD / ELSA macro-scene cosine anchor (`cf_svd` vs `svd_targets`).
       3. Stage 1 acoustic anchor regularization over `stream_compact`, `stem_active`, `mulan_emb`,
-         and `dynamics_16`.
+         `clap2_emb`, and `dynamics_16`.
     """
 
     def __init__(
         self,
         *,
-        init_scale: float = 12.0,
-        init_bias: float = -2.0,
+        init_scale: float = 10.0,
+        init_bias: float = -4.0,
+        hard_neg_weight: float = 2.5,
         anchor_weight: float = 1.0,
+        gram_anchor_weight: float = 0.50,
+        dispersive_weight: float = 0.03,
+        falcon_thresh: float = 0.55,
+        falcon_alpha: float = 0.80,
         svd_weight: float = 0.25,
         mrl_dims: tuple[int, ...] = MRL_CF_DIMS,
         mrl_weights: tuple[float, ...] | None = None,
     ):
         super().__init__()
+        self.mrl_dims = tuple(int(d) for d in mrl_dims)
+        # Per-MRL-prefix temperature & bias (FM-10 fix: d=64 has 4x higher random cosine variance than d=256)
+        self.logit_scale_by_dim = nn.ParameterDict({
+            str(d): nn.Parameter(torch.tensor(math.log(init_scale), dtype=torch.float32))
+            for d in self.mrl_dims
+        })
+        self.logit_bias_by_dim = nn.ParameterDict({
+            str(d): nn.Parameter(torch.tensor(float(init_bias), dtype=torch.float32))
+            for d in self.mrl_dims
+        })
+        # Fallback parameters for non-MRL dimensions (e.g., direct siglip_loss calls with arbitrary D)
         self.logit_scale = nn.Parameter(torch.tensor(math.log(init_scale), dtype=torch.float32))
         self.logit_bias = nn.Parameter(torch.tensor(float(init_bias), dtype=torch.float32))
+        self.hard_neg_weight = float(hard_neg_weight)
         self.anchor_weight = float(anchor_weight)
+        self.gram_anchor_weight = float(gram_anchor_weight)
+        self.dispersive_weight = float(dispersive_weight)
+        self.falcon_thresh = float(falcon_thresh)
+        self.falcon_alpha = float(falcon_alpha)
         self.svd_weight = float(svd_weight)
-        self.mrl_dims = tuple(int(d) for d in mrl_dims)
         if mrl_weights is None:
             raw_w = [1.0 for _ in self.mrl_dims]
         else:
@@ -432,6 +676,12 @@ class Stage2SigLIPTasteLoss(nn.Module):
         w_sum = sum(raw_w) or 1.0
         self.mrl_weights = tuple(w / w_sum for w in raw_w)
 
+    def _get_scale_bias(self, dim: int, dim_key: str | None = None) -> tuple[torch.Tensor, torch.Tensor]:
+        key = dim_key if dim_key is not None else str(int(dim))
+        if key in self.logit_scale_by_dim:
+            return self.logit_scale_by_dim[key], self.logit_bias_by_dim[key]
+        return self.logit_scale, self.logit_bias
+
     def siglip_loss(
         self,
         za: torch.Tensor,
@@ -440,42 +690,89 @@ class Stage2SigLIPTasteLoss(nn.Module):
         pair_weights: torch.Tensor | None = None,
         artist_a: torch.Tensor | None = None,
         artist_b: torch.Tensor | None = None,
+        idx_a: torch.Tensor | None = None,
+        idx_b: torch.Tensor | None = None,
         y_matrix: torch.Tensor | None = None,
+        neg_weight_matrix: torch.Tensor | None = None,
+        audio_sim_matrix: torch.Tensor | None = None,
+        extra_ignore_mask: torch.Tensor | None = None,
+        dim_key: str | None = None,
     ) -> torch.Tensor:
-        """Graded pairwise SigLIP loss on L2-normalized `(B, D)` batch pairs `(za, zb)`."""
+        """Normalized SigLIP 2 binary loss (`sum / n_pos`) on L2-normalized `(B, D)` batch pairs.
+
+        Fixes both P7-02 (binary `y = 1.0` on positives weighted by `pair_weights`) and FM-10
+        (standard SigLIP 2 `/ n_pos` normalization eliminating the `+log(B)` split-mean bias shift,
+        per-MRL-prefix `(scale_d, bias_d)`, and explicit negative-RDLAE hard-negative weighting).
+        """
         B = za.shape[0]
         device = za.device
-        za_n = F.normalize(za.float(), dim=-1)
-        zb_n = F.normalize(zb.float(), dim=-1)
+        with torch.amp.autocast(device_type=_amp_dev_type(za), enabled=False):
+            za_n = F.normalize(za.float(), dim=-1)
+            zb_n = F.normalize(zb.float(), dim=-1)
 
-        scale = self.logit_scale.exp().clamp(1.0, 40.0)
-        sim = za_n @ zb_n.T  # (B, B)
-        logits = scale * sim + self.logit_bias
+            scale_p, bias_p = self._get_scale_bias(za.shape[-1], dim_key=dim_key)
+            scale = scale_p.float().exp().clamp(1.0, 40.0)
+            sim = za_n @ zb_n.T  # (B, B) strictly fp32 (P7-15 fix!)
+            logits = scale * sim + bias_p.float()
 
-        eye = torch.eye(B, dtype=torch.bool, device=device)
-        if y_matrix is not None:
-            y = y_matrix.to(device=device, dtype=torch.float32)
-        else:
-            y = torch.zeros((B, B), dtype=torch.float32, device=device)
-            if pair_weights is not None:
-                pw = pair_weights.to(device=device, dtype=torch.float32).clamp(0.15, 1.0)
-                y = torch.diagonal_scatter(y, pw)
+            eye = torch.eye(B, dtype=torch.bool, device=device)
+            weight_mat = torch.ones((B, B), dtype=torch.float32, device=device)
+            if y_matrix is not None:
+                y_raw = y_matrix.to(device=device, dtype=torch.float32)
+                y = (y_raw > 0.0).float()
+                pos_raw = y_raw.clamp(0.15, 1.0)
+                pos_mean = (pos_raw * y).sum() / y.sum().clamp(min=1.0)
+                pos_norm = pos_raw / pos_mean.clamp(min=1e-4)
+                weight_mat = torch.where(y_raw > 0.0, pos_norm, weight_mat)
             else:
-                y = torch.diagonal_scatter(y, torch.ones(B, device=device))
+                y = eye.float()
+                if pair_weights is not None:
+                    # P7-14 fix: mean-normalize positive weights to 1.0 so relative confidence is preserved
+                    # without down-weighting all positives vs 1.0 negatives (preventing -0.887 bias shift!).
+                    pw = pair_weights.to(device=device, dtype=torch.float32).clamp(0.15, 1.0)
+                    pw = pw / pw.mean().clamp(min=1e-4)
+                    weight_mat = torch.diagonal_scatter(weight_mat, pw)
 
-        ignore = torch.zeros((B, B), dtype=torch.bool, device=device)
-        if artist_a is not None and artist_b is not None:
-            same_art = artist_a.to(device).unsqueeze(1) == artist_b.to(device).unsqueeze(0)
-            ignore = same_art & (~eye) & (y <= 0.0)
+            # FM-1: Upweight explicit negative RDLAE conditional-precision edges (B_ij < 0) as hard negatives
+            is_explicit_hard_neg = torch.zeros((B, B), dtype=torch.bool, device=device)
+            if neg_weight_matrix is not None and self.hard_neg_weight > 1.0:
+                nw = neg_weight_matrix.to(device=device, dtype=torch.float32).clamp(0.0, 1.0)
+                is_explicit_hard_neg = nw > 0.0
+                neg_boost = 1.0 + (self.hard_neg_weight - 1.0) * nw
+                weight_mat = torch.where(y <= 0.0, weight_mat * neg_boost, weight_mat)
 
-        valid = ~ignore
-        bce = F.binary_cross_entropy_with_logits(logits, y, reduction="none")
-        pos_m = valid & (y > 0.0)
-        neg_m = valid & (y <= 0.0)
+            # A27 FALCON (2505.11192): soft-downweight unlabeled high-audio-cosine false negatives,
+            # STRICTLY excluding explicit B_ij < 0 hard negatives (so listener-separated acoustic twins keep full weight!).
+            if audio_sim_matrix is not None and self.falcon_alpha > 0.0:
+                asim = audio_sim_matrix.to(device=device, dtype=torch.float32)
+                excess = ((asim - self.falcon_thresh) / max(1.0 - self.falcon_thresh, 1e-4)).clamp(0.0, 1.0)
+                fn_keep = (1.0 - self.falcon_alpha * excess).clamp(min=0.15)
+                apply_fn = (y <= 0.0) & (~eye) & (~is_explicit_hard_neg)
+                weight_mat = torch.where(apply_fn, weight_mat * fn_keep, weight_mat)
 
-        loss_pos = (bce * (0.5 + y))[pos_m].mean() if pos_m.any() else logits.sum() * 0.0
-        loss_neg = bce[neg_m].mean() if neg_m.any() else logits.sum() * 0.0
-        return loss_pos + loss_neg
+            ignore = torch.zeros((B, B), dtype=torch.bool, device=device)
+            if artist_a is not None and artist_b is not None:
+                aa = artist_a.to(device)
+                ab = artist_b.to(device)
+                same_art = aa.unsqueeze(1) == ab.unsqueeze(0)
+                ignore = ignore | (same_art & (~eye) & (y <= 0.0))
+            if idx_a is not None and idx_b is not None:
+                ia = idx_a.to(device)
+                ib = idx_b.to(device)
+                same_node = (
+                    (ia.unsqueeze(1) == ia.unsqueeze(0))
+                    | (ib.unsqueeze(1) == ib.unsqueeze(0))
+                    | (ia.unsqueeze(1) == ib.unsqueeze(0))
+                )
+                ignore = ignore | (same_node & (~eye) & (y <= 0.0))
+            if extra_ignore_mask is not None:
+                ignore = ignore | (extra_ignore_mask.to(device=device, dtype=torch.bool) & (~eye) & (y <= 0.0))
+
+            valid_f = (~ignore).float()
+            bce = F.binary_cross_entropy_with_logits(logits, y, reduction="none")
+            # Standard normalized SigLIP 2 formulation: sum over all valid (B x B) pairs divided by n_pos (= B)
+            n_pos = ((~ignore) & (y > 0.0)).float().sum().clamp(min=1.0)
+            return (bce * weight_mat * valid_f).sum() / n_pos
 
     def mrl_siglip_loss(
         self,
@@ -485,16 +782,32 @@ class Stage2SigLIPTasteLoss(nn.Module):
         pair_weights: torch.Tensor | None = None,
         artist_a: torch.Tensor | None = None,
         artist_b: torch.Tensor | None = None,
+        idx_a: torch.Tensor | None = None,
+        idx_b: torch.Tensor | None = None,
         y_matrix: torch.Tensor | None = None,
+        neg_weight_matrix: torch.Tensor | None = None,
+        audio_sim_matrix: torch.Tensor | None = None,
+        extra_ignore_mask: torch.Tensor | None = None,
+        return_metrics: bool = True,
     ) -> tuple[torch.Tensor, dict[str, float]]:
-        """Matryoshka (`MRL`) nested `[64, 128, 256]` L2-normalized prefix SigLIP loss."""
+        """Matryoshka (`MRL`) nested `[64, 128, 256]` L2-normalized prefix SigLIP 2 loss."""
         pa = extract_mrl_prefixes(za_full, self.mrl_dims)
         pb = extract_mrl_prefixes(zb_full, self.mrl_dims)
         if not pa:
             l0 = self.siglip_loss(
-                za_full, zb_full, pair_weights=pair_weights, artist_a=artist_a, artist_b=artist_b, y_matrix=y_matrix
+                za_full,
+                zb_full,
+                pair_weights=pair_weights,
+                artist_a=artist_a,
+                artist_b=artist_b,
+                idx_a=idx_a,
+                idx_b=idx_b,
+                y_matrix=y_matrix,
+                neg_weight_matrix=neg_weight_matrix,
+                audio_sim_matrix=audio_sim_matrix,
+                extra_ignore_mask=extra_ignore_mask,
             )
-            return l0, {f"loss_siglip_d{za_full.shape[-1]}": float(l0.detach().item())}
+            return l0, ({f"loss_siglip_d{za_full.shape[-1]}": float(l0.detach().item())} if return_metrics else {})
 
         total = None
         w_acc = 0.0
@@ -503,9 +816,21 @@ class Stage2SigLIPTasteLoss(nn.Module):
             if d not in pa:
                 continue
             ld = self.siglip_loss(
-                pa[d], pb[d], pair_weights=pair_weights, artist_a=artist_a, artist_b=artist_b, y_matrix=y_matrix
+                pa[d],
+                pb[d],
+                pair_weights=pair_weights,
+                artist_a=artist_a,
+                artist_b=artist_b,
+                idx_a=idx_a,
+                idx_b=idx_b,
+                y_matrix=y_matrix,
+                neg_weight_matrix=neg_weight_matrix,
+                audio_sim_matrix=audio_sim_matrix,
+                extra_ignore_mask=extra_ignore_mask,
+                dim_key=str(d),
             )
-            per_dim[f"loss_siglip_d{d}"] = float(ld.detach().item())
+            if return_metrics:
+                per_dim[f"loss_siglip_d{d}"] = float(ld.detach().item())
             total = (w * ld) if total is None else (total + w * ld)
             w_acc += w
         assert total is not None
@@ -516,12 +841,20 @@ class Stage2SigLIPTasteLoss(nn.Module):
         out: dict[str, torch.Tensor],
         anchor: dict[str, torch.Tensor],
     ) -> torch.Tensor:
-        """Keep Stage 1 disentangled streams, stem gates, MuLan, and dynamics anchored during Stage 2."""
+        """Keep Stage 1 disentangled streams (coordinate + DINOv3 Gram), stem gates, MuLan, CLAP2, and dynamics anchored."""
         l_stream = cosine_smooth_l1_loss(out["stream_compact"], anchor["stream_compact"].detach())
         l_mulan = cosine_smooth_l1_loss(out["mulan_emb"], anchor["mulan_emb"].detach())
-        l_gate = F.mse_loss(out["stem_active"], anchor["stem_active"].detach().clamp(0.0, 1.0))
-        l_dyn = F.smooth_l1_loss(out["dynamics_16"], anchor["dynamics_16"].detach(), beta=0.1)
-        return l_stream + l_mulan + 0.5 * l_gate + 0.25 * l_dyn
+        l_gate = F.mse_loss(out["stem_active"].float(), anchor["stem_active"].detach().float().clamp(0.0, 1.0))
+        l_dyn = F.smooth_l1_loss(out["dynamics_16"].float(), anchor["dynamics_16"].detach().float(), beta=0.1)
+        total = l_stream + l_mulan + 0.5 * l_gate + 0.25 * l_dyn
+        if self.gram_anchor_weight > 0.0:
+            # DINOv3 (2508.10104): preserve intra-track (30x30) stream/time cosine Gram matrix during Stage-2 CF alignment!
+            total = total + self.gram_anchor_weight * dinov3_gram_anchor_loss(
+                out["stream_compact"], anchor["stream_compact"]
+            )
+        if "clap2_emb" in out and "clap2_emb" in anchor:
+            total = total + cosine_smooth_l1_loss(out["clap2_emb"], anchor["clap2_emb"].detach())
+        return total
 
     def forward(
         self,
@@ -531,22 +864,57 @@ class Stage2SigLIPTasteLoss(nn.Module):
         pair_weights: torch.Tensor | None = None,
         artist_a: torch.Tensor | None = None,
         artist_b: torch.Tensor | None = None,
+        idx_a: torch.Tensor | None = None,
+        idx_b: torch.Tensor | None = None,
         y_matrix: torch.Tensor | None = None,
+        neg_weight_matrix: torch.Tensor | None = None,
+        audio_sim_matrix: torch.Tensor | None = None,
+        extra_ignore_mask: torch.Tensor | None = None,
         anchor_a: dict[str, torch.Tensor] | None = None,
         anchor_b: dict[str, torch.Tensor] | None = None,
         svd_target_a: torch.Tensor | None = None,
         svd_target_b: torch.Tensor | None = None,
+        return_metrics: bool = True,
     ) -> tuple[torch.Tensor, dict[str, float]]:
+        # Auto-compute frozen Stage-1 acoustic similarity matrix for FALCON FN downweighting when anchor_a/b provided
+        if audio_sim_matrix is None and self.falcon_alpha > 0.0 and anchor_a is not None and anchor_b is not None:
+            with torch.no_grad(), torch.amp.autocast(device_type=_amp_dev_type(out_a["cf_emb"]), enabled=False):
+                mu_a = F.normalize(anchor_a["mulan_emb"].float(), dim=-1)
+                mu_b = F.normalize(anchor_b["mulan_emb"].float(), dim=-1)
+                if "clap2_emb" in anchor_a and "clap2_emb" in anchor_b:
+                    c2_a = F.normalize(anchor_a["clap2_emb"].float(), dim=-1)
+                    c2_b = F.normalize(anchor_b["clap2_emb"].float(), dim=-1)
+                    audio_sim_matrix = 0.5 * (mu_a @ mu_b.T + c2_a @ c2_b.T)
+                else:
+                    audio_sim_matrix = mu_a @ mu_b.T
+
         l_siglip, mrl_metrics = self.mrl_siglip_loss(
             out_a["cf_emb"],
             out_b["cf_emb"],
             pair_weights=pair_weights,
             artist_a=artist_a,
             artist_b=artist_b,
+            idx_a=idx_a,
+            idx_b=idx_b,
             y_matrix=y_matrix,
+            neg_weight_matrix=neg_weight_matrix,
+            audio_sim_matrix=audio_sim_matrix,
+            extra_ignore_mask=extra_ignore_mask,
+            return_metrics=return_metrics,
         )
         total = l_siglip
-        metrics: dict[str, float] = {"loss_siglip": float(l_siglip.detach().item()), **mrl_metrics}
+        metrics: dict[str, float] = (
+            {"loss_siglip": float(l_siglip.detach().item()), **mrl_metrics} if return_metrics else {}
+        )
+
+        # Kaiming He Dispersive Loss (2506.09027) on Stage-2 CF embeddings
+        if self.dispersive_weight > 0.0 and out_a["cf_emb"].shape[0] >= 4:
+            l_disp = 0.5 * (dispersive_loss(out_a["cf_emb"]) + dispersive_loss(out_b["cf_emb"]))
+            total = total + self.dispersive_weight * l_disp
+            if return_metrics:
+                metrics["loss_dispersive"] = float(l_disp.detach().item())
+        elif return_metrics:
+            metrics["loss_dispersive"] = 0.0
 
         # Stage 1 acoustic anchor regularization
         if self.anchor_weight > 0.0 and (anchor_a is not None or anchor_b is not None):
@@ -557,11 +925,12 @@ class Stage2SigLIPTasteLoss(nn.Module):
                 parts.append(self.acoustic_anchor_loss(out_b, anchor_b))
             l_anchor = sum(parts) / float(len(parts))
             total = total + self.anchor_weight * l_anchor
-            metrics["loss_anchor"] = float(l_anchor.detach().item())
-        else:
+            if return_metrics:
+                metrics["loss_anchor"] = float(l_anchor.detach().item())
+        elif return_metrics:
             metrics["loss_anchor"] = 0.0
 
-        # Optional spectral PureSVD / ELSA macro-anchor
+        # Optional spectral PureSVD / ELSA macro-anchor (P7-17 fix: strictly mask zero-norm missing-SVD rows!)
         if (
             self.svd_weight > 0.0
             and "cf_svd" in out_a
@@ -569,15 +938,20 @@ class Stage2SigLIPTasteLoss(nn.Module):
             and svd_target_a is not None
             and svd_target_b is not None
         ):
-            pred_svd = torch.cat([out_a["cf_svd"], out_b["cf_svd"]], dim=0)
-            tgt_svd = F.normalize(torch.cat([svd_target_a, svd_target_b], dim=0).float(), dim=-1)
-            l_svd = (1.0 - (pred_svd * tgt_svd).sum(dim=-1)).mean()
+            pred_svd = F.normalize(torch.cat([out_a["cf_svd"], out_b["cf_svd"]], dim=0).float(), dim=-1)
+            tgt_raw = torch.cat([svd_target_a, svd_target_b], dim=0).float()
+            valid_f = (tgt_raw.norm(dim=-1) > 1e-6).float()
+            tgt_svd = F.normalize(tgt_raw, dim=-1)
+            per_item = 1.0 - (pred_svd * tgt_svd).sum(dim=-1)
+            l_svd = (per_item * valid_f).sum() / valid_f.sum().clamp(min=1.0)
             total = total + self.svd_weight * l_svd
-            metrics["loss_svd"] = float(l_svd.detach().item())
-        else:
+            if return_metrics:
+                metrics["loss_svd"] = float(l_svd.detach().item())
+        elif return_metrics:
             metrics["loss_svd"] = 0.0
 
-        metrics["loss_total"] = float(total.detach().item())
+        if return_metrics:
+            metrics["loss_total"] = float(total.detach().item())
         return total, metrics
 
 
@@ -620,6 +994,8 @@ def stage2_train_step(
     pair_weights: torch.Tensor | None = None,
     artist_a: torch.Tensor | None = None,
     artist_b: torch.Tensor | None = None,
+    idx_a: torch.Tensor | None = None,
+    idx_b: torch.Tensor | None = None,
     anchor_model: EigenRhythmEncoderV1 | None = None,
     svd_target_a: torch.Tensor | None = None,
     svd_target_b: torch.Tensor | None = None,
@@ -647,6 +1023,8 @@ def stage2_train_step(
         pair_weights=pair_weights,
         artist_a=artist_a,
         artist_b=artist_b,
+        idx_a=idx_a,
+        idx_b=idx_b,
         anchor_a=anchor_a,
         anchor_b=anchor_b,
         svd_target_a=svd_target_a,

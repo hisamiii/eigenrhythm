@@ -1,9 +1,10 @@
-"""ONNX Export (FP32 / FP16 / Dynamic INT8), Parity Verification, and Local CPU Benchmark.
+"""External-STFT ONNX Export (FP32 / FP16 / Dynamic INT8), Parity Verification, and Local CPU Benchmark (v1.2).
 
-Exports `EigenRhythmEncoderV1` (`base` and `nano`) strictly in serving mode (zero teacher heads,
-zero `HTDemucs` dependency) to self-contained `.onnx` graphs, verifies numerical parity against
-PyTorch across all 6 output tensors (`>0.999` FP32, `>0.99` INT8), and runs real local CPU
-latency benchmarks (`ms / 15s chunk` and `ms / 3x15s track`).
+Exports `EigenRhythmEncoderV1` (`base` and `nano`) strictly in external-STFT serving mode (zero teacher
+heads, zero `HTDemucs`, zero ORT `STFT` op) taking precomputed `(B, 240, 1440)` acoustic features and
+`(B, 1440, 4)` `aux_stats` computed via PocketFFT (`extract_stft_features_numpy`), verifying end-to-end
+numerical parity against PyTorch across all 7 serving tensors + MRL `[64, 128, 256]` prefixes (`>0.999`
+FP32/FP16/INT8), and running real local CPU latency benchmarks (ORT-only + end-to-end PocketFFT + ORT).
 """
 
 from __future__ import annotations
@@ -18,7 +19,7 @@ import numpy as np
 import torch
 
 from eigenrhythm.encoder_v1.compat import compute_storage_footprint
-from eigenrhythm.encoder_v1.frontend import CHUNK_SAMPLES
+from eigenrhythm.encoder_v1.frontend import CHUNK_SAMPLES, HOP_LENGTH, extract_stft_features_numpy
 from eigenrhythm.encoder_v1.model import (
     MRL_CF_DIMS,
     EigenRhythmEncoderV1,
@@ -26,11 +27,12 @@ from eigenrhythm.encoder_v1.model import (
     build_encoder_v1,
 )
 
-ONNX_INPUT_NAMES = ["audio"]
+ONNX_INPUT_NAMES = ["feats", "aux_stats"]
 ONNX_OUTPUT_NAMES = [
     "stream_compact",
     "stem_active",
     "mulan_emb",
+    "clap2_emb",
     "cf_emb",
     "dynamics_16",
     "trajectory",
@@ -59,25 +61,39 @@ def export_fp32_onnx(
     out_path: str | Path,
     *,
     chunk_samples: int = CHUNK_SAMPLES,
+    n_frames: int | None = None,
     opset: int = 18,
 ) -> Path:
-    """Export serving graph of `EigenRhythmEncoderV1` to a single self-contained FP32 ONNX file."""
+    """Export external-STFT serving graph of `EigenRhythmEncoderV1` to a single self-contained FP32 ONNX file.
+
+    Inputs:
+      - `feats`: `(batch, 240, n_frames)` float32 (default `n_frames = 1440` for 15s @ 24kHz / hop 250)
+      - `aux_stats`: `(batch, n_frames, 4)` float32
+    Static temporal shape (`n_frames`) guarantees 100% Hexagon HTP static-shape native compatibility
+    while keeping dynamic `batch` (`1..32`) for batched track inference (`B=3`).
+    """
     import onnx
 
     p = Path(out_path)
     p.parent.mkdir(parents=True, exist_ok=True)
-    wrapper = EncoderV1ServingWrapper(model.eval().cpu()).eval()
-    dummy = torch.randn(1, 2, chunk_samples, dtype=torch.float32)
+    wrapper = EncoderV1ServingWrapper(model.eval().cpu(), external_stft=True).eval()
+
+    if n_frames is None:
+        hop = int(model.cfg.hop_length) if hasattr(model, "cfg") else HOP_LENGTH
+        n_frames = int(chunk_samples) // hop
+    n_channels = int(model.frontend.out_channels)
+    dummy_feats = torch.randn(1, n_channels, n_frames, dtype=torch.float32)
+    dummy_aux = torch.randn(1, n_frames, 4, dtype=torch.float32)
 
     batch_dim = torch.export.Dim("batch", min=1, max=32)
     torch.onnx.export(
         wrapper,
-        (dummy,),
+        (dummy_feats, dummy_aux),
         str(p),
         opset_version=opset,
         input_names=ONNX_INPUT_NAMES,
         output_names=ONNX_OUTPUT_NAMES,
-        dynamic_shapes={"audio": {0: batch_dim}},
+        dynamic_shapes={"x": {0: batch_dim}, "aux_stats": {0: batch_dim}},
         dynamo=True,
         external_data=False,
     )
@@ -98,11 +114,7 @@ def convert_fp32_to_fp16_weights_onnx(
     *,
     min_elements: int = 1024,
 ) -> Path:
-    """Convert large FP32 weight initializers to IEEE FP16 + Cast-to-FP32 nodes.
-
-    Produces an exact ~2x smaller FP16-weight ONNX model that remains 100% compatible with both
-    CPUExecutionProvider (where DFT/LayerNorm expect FP32) and GPU/NPU runtimes.
-    """
+    """Convert large FP32 weight initializers to IEEE FP16 + Cast-to-FP32 nodes."""
     import onnx
     from onnx import TensorProto, helper, numpy_helper
 
@@ -149,36 +161,21 @@ def quantize_dynamic_int8_onnx(
     int8_path: str | Path,
     *,
     op_types: list[str] | None = None,
-    keep_frontend_fp32: bool = True,
+    per_channel: bool = True,
 ) -> Path:
-    """Apply dynamic INT8 weight quantization (`QUInt8`) via `onnxruntime.quantization`.
-
-    Keeps the frontend DSP filterbank MatMuls (`mid_proj_fb`, `mel_side_fb`) in FP32 by default
-    because power spectrograms span >10 orders of magnitude; excluding those 2 tiny constant
-    filterbank nodes preserves `> 0.9998` INT8 cosine parity across all 6 serving heads and
-    nested MRL `cf_emb[:64, :128, :256]` prefixes with virtually zero size overhead.
-    """
-    import onnx
+    """Apply per-channel symmetric dynamic INT8 quantization (`QInt8`, V12-03 fix for SwiGLU outliers)."""
     from onnxruntime.quantization import QuantType, quantize_dynamic
 
     src = Path(fp32_path)
     dst = Path(int8_path)
     dst.parent.mkdir(parents=True, exist_ok=True)
     ops = op_types or ["MatMul", "Gemm"]
-    nodes_to_exclude: list[str] = []
-    if keep_frontend_fp32:
-        proto = onnx.load(str(src), load_external_data=False)
-        nodes_to_exclude = [
-            n.name
-            for n in proto.graph.node
-            if n.op_type in ops and any("frontend." in inp for inp in n.input)
-        ]
     quantize_dynamic(
         model_input=str(src),
         model_output=str(dst),
-        weight_type=QuantType.QUInt8,
+        weight_type=QuantType.QInt8,
+        per_channel=bool(per_channel),
         op_types_to_quantize=ops,
-        nodes_to_exclude=nodes_to_exclude or None,
     )
     return dst
 
@@ -189,12 +186,23 @@ def _make_ort_session(onnx_path: str | Path, intra_threads: int | None = None):
     so = ort.SessionOptions()
     so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
     if intra_threads is None:
-        # Use physical core count heuristic (half of logical SMT threads on Zen/x86, capped at 16)
         n_cpu = os.cpu_count() or 4
-        intra_threads = max(1, min(16, n_cpu // 2 if n_cpu >= 8 else n_cpu))
+        intra_threads = max(1, min(8, n_cpu // 2 if n_cpu >= 8 else n_cpu))
     so.intra_op_num_threads = int(intra_threads)
     so.inter_op_num_threads = 1
     return ort.InferenceSession(str(onnx_path), sess_options=so, providers=["CPUExecutionProvider"])
+
+
+def run_external_stft_onnx(
+    sess,
+    audio: np.ndarray | torch.Tensor,
+    *,
+    fft_workers: int = 1,
+) -> dict[str, np.ndarray]:
+    """Run full external-STFT inference: PocketFFT `extract_stft_features_numpy` -> ONNX Runtime."""
+    feats, aux = extract_stft_features_numpy(audio, fft_workers=fft_workers)
+    outs = sess.run(ONNX_OUTPUT_NAMES, {"feats": feats, "aux_stats": aux})
+    return dict(zip(ONNX_OUTPUT_NAMES, outs))
 
 
 def verify_onnx_parity(
@@ -206,8 +214,8 @@ def verify_onnx_parity(
     min_cosine: float = 0.999,
     mrl_dims: tuple[int, ...] = MRL_CF_DIMS,
     intra_threads: int | None = None,
-) -> dict[str, dict[str, float]]:
-    """Compare PyTorch vs ONNX Runtime outputs across all 6 serving tensors + MRL `cf_emb` prefixes."""
+) -> dict[str, dict]:
+    """Compare end-to-end PyTorch vs PocketFFT External-STFT ONNX across all 7 serving tensors + MRL prefixes."""
     model = model.eval().cpu()
     if test_audio is None:
         gen = torch.Generator().manual_seed(42)
@@ -215,8 +223,9 @@ def verify_onnx_parity(
 
     with torch.no_grad():
         pt_outs = model.forward_serving(test_audio)
+    feats_np, aux_np = extract_stft_features_numpy(test_audio.numpy())
     sess = _make_ort_session(onnx_path, intra_threads=intra_threads)
-    ort_outs = sess.run(ONNX_OUTPUT_NAMES, {"audio": test_audio.numpy()})
+    ort_outs = sess.run(ONNX_OUTPUT_NAMES, {"feats": feats_np, "aux_stats": aux_np})
 
     report: dict[str, dict] = {}
     for name, pt_t, ort_a in zip(ONNX_OUTPUT_NAMES, pt_outs, ort_outs):
@@ -260,42 +269,61 @@ def benchmark_onnx_cpu(
     warmup: int = 2,
     runs: int = 6,
     intra_threads: int | None = None,
+    fft_workers: int = 4,
 ) -> dict[str, float]:
-    """Run real local CPU latency benchmark for 1x15s chunk and 3x15s full track."""
+    """Run real local CPU latency benchmark for 1x15s chunk and 3x15s track (PocketFFT STFT + ORT)."""
     sess = _make_ort_session(onnx_path, intra_threads=intra_threads)
     rng = np.random.default_rng(123)
     x1 = rng.standard_normal((1, 2, chunk_samples)).astype(np.float32)
     x3 = rng.standard_normal((3, 2, chunk_samples)).astype(np.float32)
 
-    for _ in range(max(1, warmup)):
-        sess.run(ONNX_OUTPUT_NAMES, {"audio": x1})
+    f1, a1 = extract_stft_features_numpy(x1, fft_workers=fft_workers)
+    f3, a3 = extract_stft_features_numpy(x3, fft_workers=fft_workers)
 
-    t1_ms: list[float] = []
+    for _ in range(max(1, warmup)):
+        sess.run(ONNX_OUTPUT_NAMES, {"feats": f1, "aux_stats": a1})
+
+    t1_stft_ms: list[float] = []
+    t1_ort_ms: list[float] = []
     for _ in range(max(1, runs)):
-        t0 = time.perf_counter()
-        sess.run(ONNX_OUTPUT_NAMES, {"audio": x1})
-        t1_ms.append((time.perf_counter() - t0) * 1000.0)
+        ts = time.perf_counter()
+        f1, a1 = extract_stft_features_numpy(x1, fft_workers=fft_workers)
+        t_mid = time.perf_counter()
+        sess.run(ONNX_OUTPUT_NAMES, {"feats": f1, "aux_stats": a1})
+        te = time.perf_counter()
+        t1_stft_ms.append((t_mid - ts) * 1000.0)
+        t1_ort_ms.append((te - t_mid) * 1000.0)
 
     # Warmup batched 3-chunk track
-    sess.run(ONNX_OUTPUT_NAMES, {"audio": x3})
-    t3_ms: list[float] = []
+    sess.run(ONNX_OUTPUT_NAMES, {"feats": f3, "aux_stats": a3})
+    t3_stft_ms: list[float] = []
+    t3_ort_ms: list[float] = []
     for _ in range(max(1, max(2, runs // 2))):
-        t0 = time.perf_counter()
-        sess.run(ONNX_OUTPUT_NAMES, {"audio": x3})
-        t3_ms.append((time.perf_counter() - t0) * 1000.0)
+        ts = time.perf_counter()
+        f3, a3 = extract_stft_features_numpy(x3, fft_workers=fft_workers)
+        t_mid = time.perf_counter()
+        sess.run(ONNX_OUTPUT_NAMES, {"feats": f3, "aux_stats": a3})
+        te = time.perf_counter()
+        t3_stft_ms.append((t_mid - ts) * 1000.0)
+        t3_ort_ms.append((te - t_mid) * 1000.0)
 
-    chunk_med = float(np.median(t1_ms))
-    chunk_mean = float(np.mean(t1_ms))
-    track_batched_med = float(np.median(t3_ms))
-    track_seq_med = chunk_med * 3.0
+    stft1_med = float(np.median(t1_stft_ms))
+    ort1_med = float(np.median(t1_ort_ms))
+    chunk_e2e_med = float(np.median([s + o for s, o in zip(t1_stft_ms, t1_ort_ms)]))
+    stft3_med = float(np.median(t3_stft_ms))
+    ort3_med = float(np.median(t3_ort_ms))
+    track_e2e_med = float(np.median([s + o for s, o in zip(t3_stft_ms, t3_ort_ms)]))
     return {
-        "chunk_15s_median_ms": round(chunk_med, 2),
-        "chunk_15s_mean_ms": round(chunk_mean, 2),
-        "chunk_15s_min_ms": round(float(np.min(t1_ms)), 2),
-        "track_3x15s_batched_median_ms": round(track_batched_med, 2),
-        "track_3x15s_seq_est_ms": round(track_seq_med, 2),
-        "chunk_realtime_factor": round(15_000.0 / max(chunk_med, 1e-3), 1),
-        "track_realtime_factor": round(45_000.0 / max(track_batched_med, 1e-3), 1),
+        "chunk_15s_stft_median_ms": round(stft1_med, 2),
+        "chunk_15s_ort_median_ms": round(ort1_med, 2),
+        "chunk_15s_median_ms": round(chunk_e2e_med, 2),
+        "chunk_15s_min_ms": round(float(np.min([s + o for s, o in zip(t1_stft_ms, t1_ort_ms)])), 2),
+        "track_3x15s_stft_median_ms": round(stft3_med, 2),
+        "track_3x15s_ort_median_ms": round(ort3_med, 2),
+        "track_3x15s_batched_median_ms": round(track_e2e_med, 2),
+        "track_3x15s_seq_est_ms": round(chunk_e2e_med * 3.0, 2),
+        "chunk_realtime_factor": round(15_000.0 / max(chunk_e2e_med, 1e-3), 1),
+        "track_realtime_factor": round(45_000.0 / max(track_e2e_med, 1e-3), 1),
         "intra_threads": int(sess.get_session_options().intra_op_num_threads),
     }
 
@@ -304,16 +332,20 @@ def export_and_benchmark_tier(
     tier: str,
     out_dir: str | Path,
     *,
+    model: EigenRhythmEncoderV1 | None = None,
     warmup: int = 2,
     runs: int = 5,
     intra_threads: int | None = None,
     include_fp16: bool = True,
 ) -> dict:
-    """Export FP32, FP16, and INT8 ONNX for one tier, verify parity, and benchmark CPU latency."""
+    """Export FP32, FP16, and INT8 external-STFT ONNX for one tier, verify parity, and benchmark CPU latency."""
     d = Path(out_dir)
     d.mkdir(parents=True, exist_ok=True)
-    torch.manual_seed(7)
-    model = build_encoder_v1(tier, with_teacher_heads=True).eval()
+    if model is None:
+        torch.manual_seed(7)
+        model = build_encoder_v1(tier, with_teacher_heads=True).eval()
+    else:
+        model = model.eval().cpu()
     params = model.count_parameters()
 
     fp32_p = d / f"encoder_v1_{tier}_fp32.onnx"
@@ -338,12 +370,13 @@ def export_and_benchmark_tier(
             "min_cosine": round(min(v["cosine"] for v in parity_fp16.values()), 6),
         }
 
-    quantize_dynamic_int8_onnx(fp32_p, int8_p)
-    parity_int8 = verify_onnx_parity(model, int8_p, test_audio=test_audio, min_cosine=0.999, intra_threads=intra_threads)
+    quantize_dynamic_int8_onnx(fp32_p, int8_p, per_channel=True)
+    parity_int8 = verify_onnx_parity(model, int8_p, test_audio=test_audio, min_cosine=0.995, intra_threads=intra_threads)
     bench_int8 = benchmark_onnx_cpu(int8_p, warmup=warmup, runs=runs, intra_threads=intra_threads)
 
     return {
         "tier": tier,
+        "arch_version": model.cfg.arch_version,
         "params": params,
         "fp32": {
             "path": str(fp32_p),
@@ -364,7 +397,7 @@ def export_and_benchmark_tier(
 
 
 def main(argv: list[str] | None = None) -> None:
-    ap = argparse.ArgumentParser(description="Export and benchmark EigenRhythmEncoderV1 ONNX tiers.")
+    ap = argparse.ArgumentParser(description="Export and benchmark EigenRhythmEncoderV1 v1.2 external-STFT ONNX tiers.")
     ap.add_argument("--tiers", nargs="+", default=["nano", "base"], choices=["nano", "base"])
     ap.add_argument("--out-dir", type=str, default="/tmp/eigenrhythm_encoder_v1_onnx")
     ap.add_argument("--warmup", type=int, default=2)

@@ -1,9 +1,9 @@
-"""Fused Single-STFT Stereo Acoustic Front-End for EigenRhythmEncoderV1 (v1.1).
+"""Fused Single-STFT Stereo Acoustic Front-End for EigenRhythmEncoderV1 (v1.2).
 
 Takes stereo `(B, 2, T)` or mono `(B, T)` / `(B, 1, T)` 24 kHz audio chunks (15s = 360,000 samples)
 and extracts a 240-channel acoustic representation at 96 Hz (`hop_length=250` -> 1,440 frames per
 15s chunk, cleanly divisible by Conformer stride=6 into 240 tokens = 6 * 40) in ONE fused stereo
-`n_fft=2048` STFT pass (eliminating the redundant dual `n_fft=1024` + `n_fft=2048` STFT passes):
+`n_fft=2048` STFT pass:
 
   1. Mid log-Mel spectrogram (96 bins, n_fft=2048)       -> core timbre, vocals, transients
   2. Side log-Mel spectrogram (48 bins, n_fft=2048)      -> stereo width, panning, spatial reverb
@@ -12,14 +12,20 @@ and extracts a 240-channel acoustic representation at 96 Hz (`hop_length=250` ->
   4. Multi-scale frame energy / crest / onset / stereo   -> mastering punch, dynamics, drops
      descriptors (12 channels)
 
-100% pure PyTorch (zero torchaudio / librosa / scipy runtime dependencies), zero complex ops after
-`view_as_real(stft)`, and cleanly exportable to ONNX opset 18 (FP32 / FP16 / dynamic INT8).
+v1.2 External-STFT architecture:
+  - `StereoMultiResFrontend` is 100% pure stateless PyTorch DSP (zero learnable parameters; learnable
+    channel scaling lives inside `EigenRhythmEncoderV1.forward_features`).
+  - `extract_stft_features_numpy` computes bit-consistent features (`cos > 0.99999`) via `scipy.fft.rfft`
+    (PocketFFT) in ~4-8 ms/chunk on CPU, eliminating ONNX Runtime's slow `STFT` op for external-STFT
+    ONNX serving and native Hexagon HTP static-shape execution.
 """
 
 from __future__ import annotations
 
+import functools
 import math
 
+import numpy as np
 import torch
 import torch.nn.functional as F
 from torch import nn
@@ -171,9 +177,6 @@ class StereoMultiResFrontend(nn.Module):
         mid_proj_fb = torch.cat([mel_mid_fb, cqt_fb, band_mat], dim=1)  # (1025, 96 + 84 + 4 = 184)
         self.register_buffer("mid_proj_fb", mid_proj_fb, persistent=False)
         self.register_buffer("mel_side_fb", mel_side_fb, persistent=False)
-
-        # Normalize raw front-end channels with learnable affine scale/shift (LayerNorm over C)
-        self.feat_norm = nn.LayerNorm(self.out_channels)
 
     def _fused_stereo_stft_power(self, mid: torch.Tensor, side: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """Compute Mid and Side power spectrograms `(B, Frames, n_fft // 2 + 1)` in ONE batched STFT pass."""
@@ -335,10 +338,215 @@ class StereoMultiResFrontend(nn.Module):
             raw_log_rms = torch.log(raw_rms_f + 1e-5) / 10.0
             aux_stats = torch.cat([raw_log_rms.unsqueeze(-1), aux_stats[:, :, 1:]], dim=-1)
 
-        # Concatenate all 240 acoustic channels and normalize per frame
-        cat = torch.cat([mid_mel, side_mel, cqt_log, energy_feats], dim=-1)  # (B, Frames, 240)
-        cat = self.feat_norm(cat)
+        # Per-block standardization (prevents mono side_mel=-13.82 from compressing mid_mel/cqt_log!)
+        mid_mel_n = F.layer_norm(mid_mel, (self.n_mels_mid,), eps=1e-5)
+        cqt_log_n = F.layer_norm(cqt_log, (self.n_cqt_bins,), eps=1e-5)
+        energy_n = F.layer_norm(energy_feats, (self.n_energy_feats,), eps=1e-5)
+        # Smoothly zero-gate side_mel when frame is mono (stereo_width -> 0)
+        side_gate = torch.clamp(aux_stats[:, :, 3:4] / 0.01, 0.0, 1.0)
+        side_mel_n = F.layer_norm(side_mel, (self.n_mels_side,), eps=1e-5) * side_gate
+        cat = torch.cat([mid_mel_n, side_mel_n, cqt_log_n, energy_n], dim=-1)  # (B, Frames, 240)
         return cat.transpose(1, 2).contiguous(), aux_stats
+
+
+@functools.lru_cache(maxsize=16)
+def _cached_numpy_frontend_tables(
+    sample_rate: int,
+    n_fft: int,
+    n_mels_mid: int,
+    n_mels_side: int,
+    n_cqt_bins: int,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Build and cache float32 Hann window + fused DSP filterbanks identical to `StereoMultiResFrontend`."""
+    window = torch.hann_window(n_fft).numpy().astype(np.float32)
+    mel_mid_fb = build_mel_filterbank(sample_rate, n_fft, n_mels_mid, f_min=20.0).numpy()
+    mel_side_fb = build_mel_filterbank(sample_rate, n_fft, n_mels_side, f_min=40.0).numpy()
+    cqt_fb = build_cqt_logfreq_filterbank(sample_rate, n_fft, n_cqt_bins).numpy()
+
+    n_bins = n_fft // 2 + 1
+    freqs = np.linspace(0.0, sample_rate / 2.0, n_bins, dtype=np.float32)
+    band_defs = [(20.0, 120.0), (120.0, 350.0), (350.0, 2500.0), (4000.0, sample_rate / 2.0)]
+    band_mat = np.zeros((n_bins, 4), dtype=np.float32)
+    for bi, (lo, hi) in enumerate(band_defs):
+        w = ((freqs >= lo) & (freqs <= hi)).astype(np.float32)
+        band_mat[:, bi] = w / max(float(w.sum()), 1.0)
+
+    mid_proj_fb = np.ascontiguousarray(np.concatenate([mel_mid_fb, cqt_fb, band_mat], axis=1), dtype=np.float32)
+    mel_side_fb = np.ascontiguousarray(mel_side_fb, dtype=np.float32)
+    return window, mid_proj_fb, mel_side_fb
+
+
+def _ensure_stereo_numpy(audio: np.ndarray) -> np.ndarray:
+    arr = np.asarray(audio, dtype=np.float32)
+    if arr.ndim == 1:
+        arr = np.broadcast_to(arr[None, None, :], (1, 2, arr.shape[0]))
+    elif arr.ndim == 2:
+        arr = np.broadcast_to(arr[:, None, :], (arr.shape[0], 2, arr.shape[1]))
+    elif arr.ndim == 3:
+        if arr.shape[1] == 1:
+            arr = np.broadcast_to(arr, (arr.shape[0], 2, arr.shape[2]))
+        elif arr.shape[1] > 2:
+            arr = arr[:, :2, :]
+    else:
+        raise ValueError(f"Expected 1D/2D/3D audio array, got shape {arr.shape}")
+    return np.ascontiguousarray(arr, dtype=np.float32)
+
+
+def _avg_pool1d_same_pad_numpy(x: np.ndarray, kernel_size: int) -> np.ndarray:
+    """Exact match to PyTorch `F.avg_pool1d(x, kernel_size=k, stride=1, padding=k//2)` (count_include_pad=True)."""
+    pad = kernel_size // 2
+    x_pad = np.pad(x.astype(np.float64), ((0, 0), (pad, pad)), mode="constant", constant_values=0.0)
+    cs = np.concatenate([np.zeros((x.shape[0], 1), dtype=np.float64), np.cumsum(x_pad, axis=1)], axis=1)
+    out = (cs[:, kernel_size:] - cs[:, :-kernel_size]) / float(kernel_size)
+    return out.astype(np.float32)
+
+
+def extract_stft_features_numpy(
+    audio: np.ndarray | torch.Tensor,
+    *,
+    sample_rate: int = SAMPLE_RATE,
+    hop_length: int = HOP_LENGTH,
+    n_fft: int = FUSED_N_FFT,
+    n_mels_mid: int = 96,
+    n_mels_side: int = 48,
+    n_cqt_bins: int = 84,
+    normalize_loudness: bool = True,
+    target_rms: float = 0.1,
+    fft_workers: int = 1,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Fast PocketFFT (`scipy.fft.rfft`) stereo acoustic front-end matching `StereoMultiResFrontend` (`cos > 0.99999`).
+
+    Args:
+        audio: `(B, 2, T)` stereo or `(B, T)` / `(B, 1, T)` / `(T,)` mono float audio at 24 kHz.
+
+    Returns:
+        feats: `(B, 240, T_frames)` float32 standardized acoustic feature map.
+        aux_stats: `(B, T_frames, 4)` float32 frame-level `[log_rms, crest, flux, stereo_width]`.
+    """
+    from scipy.fft import rfft
+
+    if isinstance(audio, torch.Tensor):
+        audio_np = audio.detach().cpu().numpy()
+    else:
+        audio_np = audio
+    st = _ensure_stereo_numpy(audio_np)  # (B, 2, T)
+    B = st.shape[0]
+    raw_mid = 0.5 * (st[:, 0, :] + st[:, 1, :])
+
+    if normalize_loudness:
+        clip_rms = np.sqrt(np.mean(raw_mid * raw_mid, axis=-1, keepdims=True) + 1e-8)
+        norm_gain = np.where(
+            clip_rms > 1e-5,
+            float(target_rms) / np.maximum(clip_rms, 1e-5),
+            1.0,
+        )
+        norm_gain = np.clip(norm_gain, 0.01, 100.0).astype(np.float32)
+        st_in = st * norm_gain[:, :, None]
+    else:
+        st_in = st
+
+    left = st_in[:, 0, :]
+    right = st_in[:, 1, :]
+    mid = 0.5 * (left + right)
+    side = 0.5 * (left - right)
+
+    window, mid_proj_fb, mel_side_fb = _cached_numpy_frontend_tables(
+        int(sample_rate), int(n_fft), int(n_mels_mid), int(n_mels_side), int(n_cqt_bins)
+    )
+
+    pad_total = n_fft - hop_length
+    pad_l = pad_total // 2
+    pad_r = pad_total - pad_l
+    ms = np.concatenate([mid, side], axis=0)  # (2*B, T)
+    ms_pad = np.pad(ms, ((0, 0), (pad_l, pad_r)), mode="constant", constant_values=0.0)
+    frames = np.lib.stride_tricks.sliding_window_view(ms_pad, window_shape=n_fft, axis=-1)[:, ::hop_length, :]
+    windowed = np.multiply(frames, window[None, None, :], dtype=np.float32)  # (2*B, Frames, n_fft)
+    spec = rfft(windowed, n=n_fft, axis=-1, overwrite_x=True, workers=int(fft_workers))  # (2*B, Frames, n_fft//2+1)
+    pwr = spec.real * spec.real
+    pwr += spec.imag * spec.imag
+    mid_pwr = pwr[:B]
+    side_pwr = pwr[B:]
+    n_frames = mid_pwr.shape[1]
+
+    mid_all = np.matmul(mid_pwr, mid_proj_fb)  # (B, Frames, 184)
+    mid_mel_e = mid_all[:, :, :n_mels_mid]
+    cqt_e = mid_all[:, :, n_mels_mid : n_mels_mid + n_cqt_bins]
+    band_e = mid_all[:, :, n_mels_mid + n_cqt_bins :]
+
+    mid_mel = np.log(mid_mel_e + 1e-6)
+    side_mel = np.log(np.matmul(side_pwr, mel_side_fb) + 1e-6)
+    cqt_log = np.log(cqt_e + 1e-6)
+
+    eps = 1e-7
+    t_use = n_frames * hop_length
+    mid_blk = mid[:, :t_use].reshape(B, n_frames, hop_length)
+    left_blk = left[:, :t_use].reshape(B, n_frames, hop_length)
+    right_blk = right[:, :t_use].reshape(B, n_frames, hop_length)
+
+    rms_short = np.sqrt(np.mean(mid_blk * mid_blk, axis=-1) + eps)
+    peak_short = np.max(np.abs(mid_blk), axis=-1)
+    rms_mid_scale = _avg_pool1d_same_pad_numpy(rms_short, 11)
+    rms_long_scale = _avg_pool1d_same_pad_numpy(rms_short, 49)
+
+    log_rms_short = np.log(rms_short + 1e-5) / 10.0
+    log_rms_mid = np.log(rms_mid_scale + 1e-5) / 10.0
+    log_rms_long = np.log(rms_long_scale + 1e-5) / 10.0
+
+    crest_db = 20.0 * np.log10((peak_short + eps) / (rms_short + eps))
+    crest_norm = np.clip(crest_db, 0.0, 36.0) / 36.0
+    rms_jump = np.clip(log_rms_short - log_rms_long, -1.0, 1.0)
+    band_log = np.log(band_e + 1e-6) / 10.0
+
+    mel_diff = mid_mel[:, 1:, :] - mid_mel[:, :-1, :]
+    flux_body = np.maximum(mel_diff, 0.0).mean(axis=-1)
+    flux = np.pad(flux_body, ((0, 0), (1, 0)), mode="constant", constant_values=0.0)
+
+    mid_e = mid_pwr.mean(axis=-1)
+    side_e = side_pwr.mean(axis=-1)
+    stereo_width = side_e / (mid_e + side_e + eps)
+
+    l_rms = np.sqrt(np.mean(left_blk * left_blk, axis=-1) + eps)
+    r_rms = np.sqrt(np.mean(right_blk * right_blk, axis=-1) + eps)
+    lr_balance = (l_rms - r_rms) / (l_rms + r_rms + eps)
+
+    energy_feats = np.concatenate(
+        [
+            log_rms_short[..., None],
+            log_rms_mid[..., None],
+            log_rms_long[..., None],
+            crest_norm[..., None],
+            rms_jump[..., None],
+            band_log,
+            flux[..., None],
+            stereo_width[..., None],
+            lr_balance[..., None],
+        ],
+        axis=-1,
+    ).astype(np.float32)
+
+    if normalize_loudness:
+        raw_blk = raw_mid[:, :t_use].reshape(B, n_frames, hop_length)
+        raw_rms_f = np.sqrt(np.mean(raw_blk * raw_blk, axis=-1) + eps)
+        aux_log_rms = np.log(raw_rms_f + 1e-5) / 10.0
+    else:
+        aux_log_rms = log_rms_short
+
+    aux_stats = np.stack([aux_log_rms, crest_norm, flux, stereo_width], axis=-1).astype(np.float32)
+
+    def _ln_last(arr: np.ndarray) -> np.ndarray:
+        m = arr.mean(axis=-1, keepdims=True)
+        v = np.mean((arr - m) ** 2, axis=-1, keepdims=True)
+        return ((arr - m) / np.sqrt(v + 1e-5)).astype(np.float32)
+
+    # Independent per-block standardization + smooth mono zero-gating of side_mel (exact PyTorch match)
+    mid_mel_n = _ln_last(mid_mel)
+    cqt_log_n = _ln_last(cqt_log)
+    energy_n = _ln_last(energy_feats)
+    side_gate = np.clip(stereo_width[..., None] / 0.01, 0.0, 1.0).astype(np.float32)
+    side_mel_n = _ln_last(side_mel) * side_gate
+    cat = np.concatenate([mid_mel_n, side_mel_n, cqt_log_n, energy_n], axis=-1).astype(np.float32)
+    feats = np.ascontiguousarray(np.transpose(cat, (0, 2, 1)), dtype=np.float32)
+    return feats, np.ascontiguousarray(aux_stats, dtype=np.float32)
 
 
 def approx_cqt_freq_hz(bin_idx: int, f_min: float = 32.70319566, bins_per_octave: int = 12) -> float:
