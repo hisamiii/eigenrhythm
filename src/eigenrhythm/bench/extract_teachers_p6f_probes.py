@@ -75,11 +75,21 @@ import torchaudio
 from torch.nn.utils.rnn import pad_sequence
 
 TARGET_RMS = 10.0 ** (-16.0 / 20.0)  # -16 dBFS exact loudness normalization
+SOFT_CLIP_KNEE = 0.85
 AES_AXES = ("CE", "CU", "PC", "PQ")
 
 
-def load_opus_mono_32k(path: Path, max_s: float = 10.0) -> np.ndarray:
-    """Decode .opus to float32 mono at 32 kHz (exact 10.0s) with -16 dBFS RMS norm."""
+def _soft_clip_np(y: np.ndarray, knee: float = SOFT_CLIP_KNEE) -> np.ndarray:
+    """Smooth C1 tanh soft-clipper above `knee` so transients saturate strictly inside (-1, 1)."""
+    k = float(knee)
+    headroom = max(1.0 - k, 1e-4)
+    ay = np.abs(y)
+    clipped = np.sign(y) * (k + headroom * np.tanh((ay - k) / headroom))
+    return np.where(ay > k, clipped, y).astype(np.float32)
+
+
+def load_opus_mono_32k(path: Path, max_s: float = 15.0) -> np.ndarray:
+    """Decode .opus to float32 mono at 32 kHz (full 15.0s) with -16 dBFS RMS norm and soft-clipping."""
     target_sr = 32000
     n_want = int(round(target_sr * max_s))
     try:
@@ -106,7 +116,7 @@ def load_opus_mono_32k(path: Path, max_s: float = 10.0) -> np.ndarray:
     rms = float(np.sqrt(np.mean(mono * mono) + 1e-12))
     if rms > 1e-5:
         gain = float(np.clip(TARGET_RMS / rms, 0.05, 20.0))
-        mono = np.clip(mono * gain, -1.0, 1.0)
+        mono = _soft_clip_np(mono * gain)
     return mono.astype(np.float32)
 
 

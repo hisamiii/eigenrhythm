@@ -104,7 +104,7 @@ def test_real_bench_p6_embeddings_v2_health_gate():
     sel = np.sort(rng.choice(N, size=min(2048, N), replace=False))
     mulan_raw = np.asarray(mulan_mm[sel], dtype=np.float32).mean(axis=1)        # (M, 512)
     omar_raw = np.asarray(omar_mm[sel], dtype=np.float32).mean(axis=(1, 2))     # (M, 1024)
-    mix_db = np.asarray(dyn_mm[sel], dtype=np.float32).mean(axis=1)[:, 0]       # (M,)
+    mix_db = np.asarray(dyn_mm[sel], dtype=np.float32).mean(axis=1)[:, 8]       # (M,) col 8 = mix_db
 
     # Raw embeddings MUST fail the health gate (proves the diagnostic catches real production bugs!)
     raw_mu_rep = check_embedding_health(mulan_raw, raw_loudness=mix_db)

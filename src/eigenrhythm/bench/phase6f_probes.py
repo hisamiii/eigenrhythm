@@ -135,12 +135,28 @@ def whiten_clap2_views(
     c_raw_norm = c_mean / (np.linalg.norm(c_mean, axis=1, keepdims=True) + 1e-8)
     _audit("clap2_raw", c_raw_norm)
 
-    # Required PCA-whitening (`drop_pc1=True, power=0.50`)
-    clap2_s = _pca_whiten_drop_pc1(c_mean, k=512, eps_ratio=0.005, power=0.50, drop_pc1=True, seed=seed)
-    clap2_m = _pca_whiten_drop_pc1(c_mean, k=512, eps_ratio=0.05, power=0.50, drop_pc1=True, seed=seed)
+    # Required PCA-whitening (`drop_pc1=True, power=0.50`) — single shared eigendecomposition for c_mean!
+    c_arr = np.asarray(c_mean, dtype=np.float64)
+    c_arr = c_arr / (np.linalg.norm(c_arr, axis=1, keepdims=True) + 1e-8)
+    c_xc = c_arr - c_arr.mean(axis=0, keepdims=True)
+    c_mean_eig = float(np.sum(c_xc * c_xc) / max((c_arr.shape[0] - 1) * c_arr.shape[1], 1))
+    k_max = min(512, c_arr.shape[1] - 1, c_arr.shape[0] - 2)
+    wh_base = PCAWhitener.fit(c_arr, k=k_max, lam=max(0.005 * c_mean_eig, 1e-6), power=0.50, drop_pc1=True, seed=seed)
+    c_proj = (c_arr - wh_base.mean) @ wh_base.components  # (N, k_max)
+
+    def _from_c_proj(k_use: int, eps_ratio: float) -> np.ndarray:
+        ke = min(int(k_use), wh_base.k)
+        lam = max(float(eps_ratio) * c_mean_eig, 1e-6)
+        sc = (wh_base.eigenvalues[:ke] + lam) ** (-0.50)
+        out = c_proj[:, :ke] * sc[None, :]
+        out /= np.maximum(np.linalg.norm(out, axis=1, keepdims=True), 1e-8)
+        return out.astype(np.float32)
+
+    clap2_s = _from_c_proj(512, 0.005)
+    clap2_m = _from_c_proj(512, 0.05)
 
     # Temporal stats view across the 3 chunks (mean + std + delta), also whitened with drop_pc1=True
-    p_m = _pca_whiten_drop_pc1(c_mean, k=256, eps_ratio=0.01, power=0.50, drop_pc1=True, seed=seed)
+    p_m = _from_c_proj(256, 0.01)
     p_s = _pca_whiten_drop_pc1(c_std, k=128, eps_ratio=0.02, power=0.50, drop_pc1=True, seed=seed + 1)
     p_d = _pca_whiten_drop_pc1(c_delta, k=128, eps_ratio=0.02, power=0.50, drop_pc1=True, seed=seed + 2)
     cat_st = np.concatenate([p_m, 0.50 * p_s, 0.35 * p_d], axis=1)
@@ -640,7 +656,7 @@ def run_phase6f_probes_benchmark(
     users = data["users"]
     U, N = pack.U, pack.N
     neutral_emb = data["neutral_emb"]
-    mix_db = pack.dynamics[:, 0]
+    mix_db = pack.dynamics[:, 8]
     arts = pack.track_artist_id
     ext_npz = bench_dir / "external_lb_100k.npz"
     if not ext_npz.exists():

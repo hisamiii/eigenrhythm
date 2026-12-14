@@ -190,10 +190,13 @@ def build_opensubsonic_router(eng, cfg, token: str | None, feeds: dict[str, str]
             t, i = parse_fid(id)
         except HTTPException:
             return _subsonic_response(request, ok=False, err_code=70, err_msg=f"Bad id {id!r}")
-        action = "completed" if submission else "played"
+        # SERV-05: submission=false is a "Now Playing" start-of-playback ping at t=0s;
+        # never award positive reward before playback actually completes!
+        if not submission:
+            return _subsonic_response(request)
         con = eng.con()
         try:
-            bandit.record_feedback(con, t, i, action, None, "opensubsonic")
+            bandit.record_feedback(con, t, i, "completed", None, "opensubsonic")
         finally:
             con.close()
         return _subsonic_response(request)

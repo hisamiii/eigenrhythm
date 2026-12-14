@@ -35,9 +35,19 @@ def pending_manifest(cfg: Config, what: str = "all") -> list[dict]:
 
 def embed_local(cfg: Config, what: str = "all") -> dict:
     from eigenrhythm.audio.encoders import embed_manifest
+    from eigenrhythm.model.data import load_store
     man = pending_manifest(cfg, what)
     if not man:
         return {"pending": 0}
+    store = load_store(cfg.path("paths.embeddings_dir"))
+    has_v2 = bool(store.has_v2)
+    temporal_k = 6 if has_v2 else 0
+    if has_v2:
+        log.warning(
+            "embed_local: data/embeddings_v2/ is active; %d new track(s) will receive v1 OMAR+MuLan "
+            "(with temporal_k=6) and catalog-mean-imputed dynamics until v2/encoder_v1 extraction runs.",
+            len(man),
+        )
     dev = resolve_device(cfg.get("model.device", "auto"))
     if dev == "cpu":
         torch.set_num_threads(max(1, torch.get_num_threads()))
@@ -49,7 +59,8 @@ def embed_local(cfg: Config, what: str = "all") -> dict:
         dora_path = None
     res = embed_manifest(man, str(cfg.path("paths.chunks_dir")), str(out), omar_id=cfg.get("encoders.omar_model"),
                          groups=cfg.get("encoders.omar_layer_groups"), mulan_id=cfg.get("encoders.mulan_model"),
-                         device=dev, batch=12, dora_path=dora_path)
+                         device=dev, batch=12, dora_path=dora_path, temporal_k=temporal_k)
     res["pending"] = len(man)
     res["dora_adapter"] = str(dora_path) if dora_path else None
+    res["v2_missing_warning"] = has_v2
     return res

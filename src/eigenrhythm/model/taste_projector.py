@@ -533,24 +533,35 @@ def train_taste_projector(
         a_art = art_codes[a_idx]
         b_art = art_codes[b_idx]
         same_art = (a_art[:, None] == b_art[None, :])
-        same_item = (a_idx[:, None] == b_idx[None, :])
+        same_item = (
+            (a_idx[:, None] == b_idx[None, :])
+            | (a_idx[:, None] == a_idx[None, :])
+            | (b_idx[:, None] == b_idx[None, :])
+        )
         y_mat = np.zeros((B, B), dtype=np.float32)
         for r_i in range(B):
             adj = pos_adj[int(a_idx[r_i])]
             for c_j in range(B):
                 y_mat[r_i, c_j] = adj.get(int(b_idx[c_j]), 0.0)
         diag = np.eye(B, dtype=bool)
-        # Ensure diagonal pairs carry their exact graded weight (0.15..1.0)
+        # Ensure diagonal pairs carry their exact graded sample weight (0.15..1.0)
         y_mat[diag] = np.maximum(y_mat[diag], norm_w[sel])
-        # Mask same-artist off-diagonal pairs (not true negatives)
+        # Mask same-artist and same-anchor/target off-diagonal pairs (not true negatives)
         ignore = (same_art | same_item) & (~diag) & (y_mat <= 0.0)
 
-        y_t = torch.from_numpy(y_mat).to(device)
+        w_t = torch.from_numpy(y_mat).to(device)
+        y_bin = (w_t > 0.0).float()
         valid_m = torch.from_numpy(~ignore).to(device)
-        bce = F.binary_cross_entropy_with_logits(logits_sig, y_t, reduction="none")
-        pos_m = valid_m & (y_t > 0.0)
-        neg_m = valid_m & (y_t <= 0.0)
-        loss_pos = (bce * (0.5 + y_t))[pos_m].mean() if pos_m.any() else torch.tensor(0.0, device=device)
+        # LEG-01: keep binary labels y in {0, 1} so weak positives are NEVER pushed negative;
+        # apply edge confidence `w_t` strictly as a multiplicative sample weight on positives.
+        bce = F.binary_cross_entropy_with_logits(logits_sig, y_bin, reduction="none")
+        pos_m = valid_m & (w_t > 0.0)
+        neg_m = valid_m & (w_t <= 0.0)
+        loss_pos = (
+            (bce * w_t)[pos_m].sum() / w_t[pos_m].sum().clamp(min=1e-6)
+            if pos_m.any()
+            else torch.tensor(0.0, device=device)
+        )
         loss_neg = bce[neg_m].mean() if neg_m.any() else torch.tensor(0.0, device=device)
         loss = loss_pos + loss_neg
 

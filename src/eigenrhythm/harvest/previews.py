@@ -22,7 +22,13 @@ from rapidfuzz import fuzz
 
 from eigenrhythm.config import Config
 from eigenrhythm.db import connect
-from eigenrhythm.textnorm import norm_artist, norm_title, split_artists
+from eigenrhythm.textnorm import (
+    extract_url_artist_slugs,
+    is_spam_or_digest_title,
+    norm_artist,
+    norm_title,
+    split_artists,
+)
 
 log = logging.getLogger(__name__)
 
@@ -186,10 +192,36 @@ class HeardIndex:
         self.pairs.add((a, t))
         self.by_artist.setdefault(a, []).append(t)
 
-    def heard(self, artist: str, title: str) -> bool:
+    def is_known_artist(
+        self,
+        artist: str,
+        *,
+        link: str | None = None,
+        source_seed: str | None = None,
+    ) -> bool:
+        """Return True if artist, Bandcamp subdomain, SoundCloud slug, or source_seed matches any heard artist (FM-4)."""
+        arts = set(split_artists(artist))
+        na = norm_artist(artist)
+        if na:
+            arts.add(na)
+        arts |= extract_url_artist_slugs(link, source_seed)
+        return bool(arts & self.heard_artists)
+
+    def heard(
+        self,
+        artist: str,
+        title: str,
+        *,
+        link: str | None = None,
+        source_seed: str | None = None,
+    ) -> bool:
+        if is_spam_or_digest_title(title):
+            return True
         t = norm_title(title)
-        arts = split_artists(artist) or [norm_artist(artist)]
+        arts = list(dict.fromkeys([*(split_artists(artist) or [norm_artist(artist)]), *extract_url_artist_slugs(link, source_seed)]))
         for a in arts:
+            if not a:
+                continue
             if (a, t) in self.pairs:
                 return True
             for known in self.by_artist.get(a, []):
@@ -359,7 +391,8 @@ def harvest(cfg: Config, download: bool = True, transport: httpx.BaseTransport |
             "preview_url, norm_artist, norm_title, harvested_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?) "
             "ON CONFLICT(source, source_id) DO UPDATE SET "
             "preview_url=COALESCE(excluded.preview_url, candidates.preview_url), "
-            "bucket=excluded.bucket, query=excluded.query",
+            "bucket=CASE WHEN candidates.bucket='history' THEN 'history' ELSE excluded.bucket END, "
+            "query=CASE WHEN candidates.bucket='history' THEN candidates.query ELSE excluded.query END",
             (c["source"], c["source_id"], c["bucket"], c["query"], c["artist"], c["title"], c["album"],
              c["duration"], c["link"], c["preview_url"], norm_artist(c["artist"]), norm_title(c["title"]), now))
     con.commit()

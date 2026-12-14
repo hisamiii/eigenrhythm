@@ -97,7 +97,7 @@ CREATE TABLE IF NOT EXISTS feedback (
 
 CREATE TABLE IF NOT EXISTS bandit_arms (
     item_type TEXT NOT NULL, item_id INTEGER NOT NULL,
-    alpha REAL NOT NULL DEFAULT 1, beta REAL NOT NULL DEFAULT 1,
+    alpha REAL NOT NULL DEFAULT 0, beta REAL NOT NULL DEFAULT 0,
     n_shown INTEGER NOT NULL DEFAULT 0, last_shown REAL,
     status TEXT NOT NULL DEFAULT 'new',
     PRIMARY KEY (item_type, item_id)

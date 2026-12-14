@@ -32,6 +32,29 @@ CHUNK_S = 15
 OMAR_DEFAULT = "mtg-upf/omar-rq-multifeature-25hz-fsq"
 MULAN_DEFAULT = "OpenMuQ/MuQ-MuLan-large"
 GROUPS_DEFAULT = [[0, 7], [8, 15], [16, 23]]
+OMAR_TARGET_RMS_DB = -16.0
+
+
+def rms_normalize_chunks(
+    wav: torch.Tensor,
+    *,
+    target_db: float = OMAR_TARGET_RMS_DB,
+    min_rms: float = 1e-4,
+    knee: float = 0.85,
+) -> torch.Tensor:
+    """Single-pass RMS normalization to `target_db` with smooth C1 tanh soft-clipping to (-1, 1)."""
+    x = wav.float()
+    rms = torch.sqrt(x.pow(2).mean(dim=-1, keepdim=True) + 1e-12)
+    target_rms = float(10.0 ** (target_db / 20.0))
+    active = rms >= float(min_rms)
+    gain = torch.where(active, target_rms / rms.clamp(min=float(min_rms)), torch.zeros_like(rms))
+    y = x * gain
+    k = float(knee)
+    headroom = max(1.0 - k, 1e-4)
+    ay = y.abs()
+    clipped = torch.sign(y) * (k + headroom * torch.tanh((ay - k) / headroom))
+    y = torch.where(ay > k, clipped, y)
+    return torch.where(active, y, torch.zeros_like(y)).to(wav.dtype)
 
 
 def _autocast(device: str, amp: str):
@@ -64,10 +87,13 @@ def load_chunk(path: str, n: int = SR * CHUNK_S) -> np.ndarray:
 
 class OmarEncoder:
     def __init__(self, model_id: str = OMAR_DEFAULT, groups=None, device: str = "cpu", amp: str = "fp32",
-                 dora_path: str | Path | None = None):
+                 dora_path: str | Path | None = None, rms_norm_omar: bool = True,
+                 target_rms_db: float = OMAR_TARGET_RMS_DB):
         from omar_rq import get_model
         self.device = device
         self.amp = amp if device.startswith("cuda") else "fp32"
+        self.rms_norm_omar = bool(rms_norm_omar)
+        self.target_rms_db = float(target_rms_db)
         self.model = get_model(model_id=model_id, device=device).eval()
         self.dora_info = None
         if dora_path:
@@ -95,19 +121,29 @@ class OmarEncoder:
         return pooled, temporal
 
     @torch.inference_mode()
-    def extract_with_temporal(self, wav: torch.Tensor, temporal_k: int = 6) -> tuple[torch.Tensor, torch.Tensor]:
+    def extract_with_temporal(
+        self,
+        wav: torch.Tensor,
+        temporal_k: int = 6,
+        *,
+        already_normalized: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         """wav (B, T) at 24 kHz -> (pooled (B, G, C), temporal (B, K, G, C)) float32."""
         if wav.device.type != self.device.split(":")[0]:
             wav = wav.to(self.device, non_blocking=True)
+        if self.rms_norm_omar and not already_normalized:
+            wav = rms_normalize_chunks(wav, target_db=self.target_rms_db)
         with _autocast(self.device, self.amp):
             h = self.model.extract_embeddings(wav, layers=set(self.layers))
         return self._pool_groups_temporal(h, temporal_k)
 
     @torch.inference_mode()
-    def __call__(self, wav: torch.Tensor) -> torch.Tensor:
+    def __call__(self, wav: torch.Tensor, *, already_normalized: bool = False) -> torch.Tensor:
         """wav (B, T) at 24 kHz -> (B, G, C) float32."""
         if wav.device.type != self.device.split(":")[0]:
             wav = wav.to(self.device, non_blocking=True)
+        if self.rms_norm_omar and not already_normalized:
+            wav = rms_normalize_chunks(wav, target_db=self.target_rms_db)
         with _autocast(self.device, self.amp):
             h = self.model.extract_embeddings(wav, layers=set(self.layers))
         h = h.float().mean(dim=2)  # (L, B, C): time-mean per layer in fp32
@@ -124,7 +160,7 @@ class MulanEncoder:
 
     @torch.inference_mode()
     def audio(self, wav: torch.Tensor) -> torch.Tensor:
-        """wav (B, 15 s) -> (B, 512): mean of the 0-10 s and 5-15 s window latents."""
+        """wav (B, 15 s) -> (B, 512): unit-normalized mean of the 0-10 s and 5-15 s window latents."""
         n10 = SR * 10
         if wav.device.type != self.device.split(":")[0]:
             wav = wav.to(self.device, non_blocking=True)
@@ -132,7 +168,7 @@ class MulanEncoder:
         with _autocast(self.device, self.amp):
             lat1 = self.model.mulan_module.get_audio_latents(wav[:, :n10]).float()
             lat2 = self.model.mulan_module.get_audio_latents(wav[:, -n10:]).float()
-        return (lat1 + lat2) * 0.5
+        return torch.nn.functional.normalize(lat1 + lat2, dim=-1, eps=1e-8)
 
     @torch.inference_mode()
     def text(self, texts: list[str]) -> torch.Tensor:
@@ -248,8 +284,8 @@ def embed_manifest(manifest: list[dict], chunks_root: str, out_path: str, *, oma
     mu_state = {"max_b": per_batch * 3}
     meta = json.dumps({"omar": omar_id, "groups": groups or GROUPS_DEFAULT, "mulan": mulan_id,
                        "dora": str(dora_path) if dora_path else None, "temporal_k": int(temporal_k),
-                       "run_mulan": bool(run_mulan), "device": device,
-                       "omar_amp": omar.amp, "mulan_amp": mu_amp, "time": time.time()})
+                       "run_mulan": bool(run_mulan), "rms_norm_omar": bool(getattr(omar, "rms_norm_omar", True)),
+                       "device": device, "omar_amp": omar.amp, "mulan_amp": mu_amp, "time": time.time()})
 
     def load_item(m):
         return np.stack([load_chunk(os.path.join(chunks_root, c)) for c in m["chunks"]])

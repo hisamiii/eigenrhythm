@@ -65,6 +65,7 @@ from eigenrhythm.model.unified_v3 import (
     EigenRhythmUnifiedV3,
     UnifiedV3Config,
     UnifiedViewSpec,
+    combine_track_and_artist_coherence,
     train_attentive_stats_cf_projector,
 )
 from eigenrhythm.model.whitening import PCAWhitener
@@ -137,11 +138,19 @@ def build_universe_readonly(db_path: str | Path, store: EmbeddingStore) -> Unive
         allp += [(ts, lb_pm.get(pid)) for pid, ts in con.execute("SELECT id, ts FROM listenbrainz_listens")]
         allp.sort(key=lambda p: p[0])
         fb: dict[str, float] = defaultdict(float)
-        for t, i, action, value in con.execute("SELECT item_type, item_id, action, value FROM feedback"):
+        fb_events: dict[str, list[tuple[float, float]]] = defaultdict(list)
+        for ts, t, i, action, value in con.execute("SELECT ts, item_type, item_id, action, value FROM feedback"):
             delta = FEEDBACK_WEIGHTS.get(action, 0.0)
-            fb[f"{t}:{i}"] += delta if value is None else delta * float(value)
-        for tid, n_skips in con.execute("SELECT track_id, COUNT(*) FROM skip_events GROUP BY track_id"):
-            fb[f"track:{tid}"] += FEEDBACK_WEIGHTS["skipped"] * float(n_skips)
+            eff = delta if value is None else delta * float(value)
+            if eff != 0.0:
+                key = f"{t}:{i}"
+                fb[key] += eff
+                fb_events[key].append((float(ts or 0.0), float(eff)))
+        for ts, tid in con.execute("SELECT ts, track_id FROM skip_events"):
+            key = f"track:{tid}"
+            eff = float(FEEDBACK_WEIGHTS["skipped"])
+            fb[key] += eff
+            fb_events[key].append((float(ts or 0.0), eff))
         ql: dict[str, dict] = {}
         for r in con.execute("SELECT track_id, play_count, skip_count, last_played, last_started, rating FROM quodlibet_tracks"):
             ql[f"track:{r['track_id']}"] = {
@@ -153,7 +162,10 @@ def build_universe_readonly(db_path: str | Path, store: EmbeddingStore) -> Unive
             }
     finally:
         con.close()
-    return Universe(keys, np.array(source), artist, group, dict(plays), allp, dict(fb), all_artists, ql, durations)
+    return Universe(
+        keys, np.array(source), artist, group, dict(plays), allp, dict(fb),
+        all_artists, ql, durations, dict(fb_events),
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -195,6 +207,26 @@ def _pool_masked_stems_per_stem(omar_stems: np.ndarray, stem_active: np.ndarray)
     return out
 
 
+def _fit_eps_ratio_whitener(
+    X: np.ndarray,
+    *,
+    k: int,
+    eps_ratio: float,
+    power: float = 0.5,
+    drop_pc1: bool = False,
+    seed: int = 7,
+) -> PCAWhitener:
+    """Fit PCAWhitener with shrinkage `lam = eps_ratio * mean_eig` (fixes PERS-03 350x-440x over-regularization)."""
+    arr = np.asarray(X, dtype=np.float64)
+    if arr.ndim != 2:
+        arr = arr.reshape(-1, arr.shape[-1])
+    xc = arr - arr.mean(axis=0, keepdims=True)
+    # Trace of sample covariance = mean squared centered norm; mean eigenvalue = trace / D
+    mean_eig = float(np.mean(np.sum(xc * xc, axis=1)) / max(arr.shape[1], 1))
+    lam = max(float(eps_ratio) * mean_eig, 1e-6)
+    return PCAWhitener.fit(arr, k=k, lam=lam, power=power, drop_pc1=drop_pc1, seed=seed)
+
+
 @dataclass
 class SharedFeatureBundle:
     """Whiteners fitted strictly on `bench_p6` (`10,247` items), applied identically to personal items."""
@@ -219,16 +251,22 @@ class SharedFeatureBundle:
     ) -> SharedFeatureBundle:
         mu_mean = np.asarray(mulan_3, dtype=np.float32).mean(axis=1)
         mu_st_raw = _build_temporal_stats_raw(mulan_3)
-        w_mu_s = PCAWhitener.fit(mu_mean, k=512, lam=0.002, power=0.5, drop_pc1=False, seed=seed)
-        w_mu_m = PCAWhitener.fit(mu_mean, k=512, lam=0.025, power=0.5, drop_pc1=False, seed=seed)
-        w_mu_st = PCAWhitener.fit(mu_st_raw, k=384, lam=0.005, power=0.5, drop_pc1=False, seed=seed)
-        w_omar = PCAWhitener.fit(omar_mean, k=384, lam=0.01, power=0.5, drop_pc1=True, seed=seed)
+        # PERS-03: scale lam by mean eigenvalue (`eps_ratio * mean_eig`) instead of raw 0.002/0.025!
+        w_mu_s = _fit_eps_ratio_whitener(mu_mean, k=512, eps_ratio=0.005, power=0.5, drop_pc1=False, seed=seed)
+        w_mu_m = _fit_eps_ratio_whitener(mu_mean, k=512, eps_ratio=0.05, power=0.5, drop_pc1=False, seed=seed)
+        w_mu_st = _fit_eps_ratio_whitener(mu_st_raw, k=384, eps_ratio=0.01, power=0.5, drop_pc1=False, seed=seed)
+        # EVL-01: L2-normalize OMAR before PCAWhitener to align norm scale across bench vs personal FLACs
+        om_unit = np.asarray(omar_mean, dtype=np.float32)
+        om_unit = om_unit / np.maximum(np.linalg.norm(om_unit, axis=1, keepdims=True), 1e-8)
+        w_omar = _fit_eps_ratio_whitener(om_unit, k=384, eps_ratio=0.01, power=0.5, drop_pc1=True, seed=seed)
         w_stems = []
         for si in range(4):
-            xs = stems_4[:, si, :]
-            active_rows = np.linalg.norm(xs, axis=1) > 1e-4
-            fit_xs = xs[active_rows] if active_rows.sum() >= 256 else xs
-            w_stems.append(PCAWhitener.fit(fit_xs, k=96, lam=0.01, power=0.5, drop_pc1=True, seed=seed + si))
+            xs = np.asarray(stems_4[:, si, :], dtype=np.float32)
+            norms = np.linalg.norm(xs, axis=1, keepdims=True)
+            active_rows = norms[:, 0] > 1e-4
+            xs_u = np.where(norms > 1e-4, xs / np.maximum(norms, 1e-8), 0.0)
+            fit_xs = xs_u[active_rows] if active_rows.sum() >= 256 else xs_u
+            w_stems.append(_fit_eps_ratio_whitener(fit_xs, k=96, eps_ratio=0.01, power=0.5, drop_pc1=True, seed=seed + si))
         dyn = np.nan_to_num(np.asarray(dynamics_mean, dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0)
         d_mean = dyn.mean(axis=0, keepdims=True)
         d_std = dyn.std(axis=0, keepdims=True) + 1e-5
@@ -246,13 +284,17 @@ class SharedFeatureBundle:
         mu_s = self.w_mu_s.transform(mu_mean, l2_norm=True)
         mu_m = self.w_mu_m.transform(mu_mean, l2_norm=True)
         mu_st = self.w_mu_st.transform(mu_st_raw, l2_norm=True)
-        omar_w = self.w_omar.transform(omar_mean, l2_norm=True)
+        om_unit = np.asarray(omar_mean, dtype=np.float32)
+        om_unit = om_unit / np.maximum(np.linalg.norm(om_unit, axis=1, keepdims=True), 1e-8)
+        omar_w = self.w_omar.transform(om_unit, l2_norm=True)
 
         stem_parts = []
         for si in range(4):
-            xs = stems_4[:, si, :]
-            active = (np.linalg.norm(xs, axis=1, keepdims=True) > 1e-4).astype(np.float32)
-            proj = self.w_stems[si].transform(xs, l2_norm=True) * active
+            xs = np.asarray(stems_4[:, si, :], dtype=np.float32)
+            norms = np.linalg.norm(xs, axis=1, keepdims=True)
+            active = (norms > 1e-4).astype(np.float32)
+            xs_u = np.where(norms > 1e-4, xs / np.maximum(norms, 1e-8), 0.0)
+            proj = self.w_stems[si].transform(xs_u, l2_norm=True) * active
             stem_parts.append(proj)
         stems_cat = np.concatenate(stem_parts, axis=1).astype(np.float32)
         snorm = np.linalg.norm(stems_cat, axis=1, keepdims=True)
@@ -343,6 +385,27 @@ def _split_labels_to_user_items(
     return (np.array(idxs, dtype=np.int64), np.array(ys, dtype=np.float32)), np.array(recs, dtype=np.float32)
 
 
+def _split_labels_to_neg_items(
+    lab: SplitLabels,
+    key_to_idx: dict[str, int],
+) -> tuple[np.ndarray, np.ndarray]:
+    """Extract explicit personal skip/negative items (`intensity < 0` or `skip_penalty > 0`) for user_neg_items (EVL-01)."""
+    neg_idxs: list[int] = []
+    neg_ws: list[float] = []
+    for j, k in enumerate(lab.train_keys):
+        if k not in key_to_idx:
+            continue
+        inten = float(lab.intensity[j])
+        spen = float(lab.skip_penalty[j]) if len(lab.skip_penalty) > j else 0.0
+        if inten < 0.0:
+            neg_idxs.append(key_to_idx[k])
+            neg_ws.append(max(-inten, 0.25))
+        elif spen > 0.0 and inten <= 0.0:
+            neg_idxs.append(key_to_idx[k])
+            neg_ws.append(spen)
+    return np.array(neg_idxs, dtype=np.int64), np.array(neg_ws, dtype=np.float32)
+
+
 def _sticky_metrics(scores: np.ndarray, labels: np.ndarray) -> dict:
     return {
         "auc": roc_auc(scores, labels),
@@ -396,20 +459,31 @@ def run_personal_p6f_eartest(
     p_k2i = {k: i for i, k in enumerate(p_keys)}
     p_mulan = store.mulan.astype(np.float32)
     p_omar = store.omar.astype(np.float32).mean(axis=(1, 2))
-    v2_rows = store.v2_rows(p_keys)
-    # Build aligned personal v2 stems/dynamics in chunks
+    # PERS-03: guard against tracks present in v1 store but missing from embeddings_v2 (no KeyError!)
     p_stems = np.zeros((N_p, 4, 1024), dtype=np.float32)
     p_dyn = np.zeros((N_p, 16), dtype=np.float32)
     p_stem_act = np.zeros((N_p, 4), dtype=np.float32)
-    for i0 in range(0, N_p, 2048):
-        i1 = min(N_p, i0 + 2048)
-        rr = v2_rows[i0:i1]
-        st_chunk = np.asarray(store.omar_stems[rr], dtype=np.float32)
-        ac_chunk = np.asarray(store.stem_active[rr], dtype=bool)
-        p_stems[i0:i1] = _pool_masked_stems_per_stem(st_chunk, ac_chunk)
-        p_dyn[i0:i1] = np.asarray(store.dynamics[rr], dtype=np.float32).mean(axis=1)
-        p_stem_act[i0:i1] = ac_chunk.astype(np.float32).mean(axis=1)
-    p_db = p_dyn[:, 0]
+    v2_present_mask = np.zeros(N_p, dtype=bool)
+    v2_idx_arr = np.full(N_p, -1, dtype=np.int64)
+    if store.has_v2:
+        for i_k, k in enumerate(p_keys):
+            r2 = store.v2_index.get(k)
+            if r2 is not None:
+                v2_idx_arr[i_k] = r2
+                v2_present_mask[i_k] = True
+        present_pos = np.flatnonzero(v2_present_mask)
+        for j0 in range(0, len(present_pos), 2048):
+            pos_chunk = present_pos[j0 : j0 + 2048]
+            rr = v2_idx_arr[pos_chunk]
+            st_chunk = np.asarray(store.omar_stems[rr], dtype=np.float32)
+            ac_chunk = np.asarray(store.stem_active[rr], dtype=bool)
+            p_stems[pos_chunk] = _pool_masked_stems_per_stem(st_chunk, ac_chunk)
+            p_dyn[pos_chunk] = np.asarray(store.dynamics[rr], dtype=np.float32).mean(axis=1)
+            p_stem_act[pos_chunk] = ac_chunk.astype(np.float32).mean(axis=1)
+        if not v2_present_mask.all() and v2_present_mask.any():
+            # Impute missing v2 dynamics with catalog mean rather than 0.0 (+5.77 sigma OOD)
+            p_dyn[~v2_present_mask] = p_dyn[v2_present_mask].mean(axis=0, keepdims=True)
+    p_db = p_dyn[:, 8]
 
     # Fit shared whiteners strictly on bench_p6 (ZERO personal data!)
     log.info("=== Step 2: Fitting shared PCAWhiteners strictly on bench_p6 (10,247 items) ===")
@@ -472,8 +546,8 @@ def run_personal_p6f_eartest(
             batch_v = [torch.from_numpy(v[i0:i1]) for v in p_proj_inputs]
             p_cf_raw[i0:i1] = proj_model(batch_v).numpy()
 
-    w_cf_s = PCAWhitener.fit(b_cf_raw, k=512, lam=0.005, power=0.5, drop_pc1=False, seed=seed)
-    w_cf_m = PCAWhitener.fit(b_cf_raw, k=512, lam=0.04, power=0.5, drop_pc1=False, seed=seed)
+    w_cf_s = _fit_eps_ratio_whitener(b_cf_raw, k=512, eps_ratio=0.005, power=0.5, drop_pc1=False, seed=seed)
+    w_cf_m = _fit_eps_ratio_whitener(b_cf_raw, k=512, eps_ratio=0.05, power=0.5, drop_pc1=False, seed=seed)
     b_cf_s = w_cf_s.transform(b_cf_raw, l2_norm=True)
     b_cf_m = w_cf_m.transform(b_cf_raw, l2_norm=True)
     p_cf_s = w_cf_s.transform(p_cf_raw, l2_norm=True)
@@ -612,14 +686,29 @@ def run_personal_p6f_eartest(
         u_items: tuple[np.ndarray, np.ndarray],
         u_rec: np.ndarray,
         cand_pool_indices: np.ndarray,
+        u_neg_items: tuple[np.ndarray, np.ndarray] | None = None,
     ) -> dict[str, np.ndarray]:
         """Score full personal catalog for one user split and apply Top-200 rerankers on `cand_pool_indices`."""
-        sc_pure = v3_pure.score([u_items], p_arts, user_recs=[u_rec])[0]
-        sc_1t, sc_art = v3_p6f.score_components([u_items], p_arts, user_recs=[u_rec], compute_artist_coherence=True)
+        neg_arg = [u_neg_items] if (u_neg_items is not None and len(u_neg_items[0]) > 0) else None
+        sc_pure = v3_pure.score([u_items], p_arts, user_recs=[u_rec], user_neg_items=neg_arg)[0]
+        sc_1t, sc_art = v3_p6f.score_components(
+            [u_items], p_arts, user_recs=[u_rec], compute_artist_coherence=True, user_neg_items=neg_arg
+        )
         sc_1t_v = sc_1t[0]
-        sc_coh_v = (zscore_rows(sc_1t) + ART_BETA * zscore_rows(sc_art))[0]
+        # PERS-03: use depth-shrunk combine_track_and_artist_coherence(tau=2.0) instead of un-shrunk sum!
+        sc_coh_mat = combine_track_and_artist_coherence(
+            sc_1t, sc_art, p_arts, beta=ART_BETA, tau=2.0, scale_preserve=True
+        )
+        sc_coh_v = sc_coh_mat[0]
 
         k_eff = min(K_TOP, len(cand_pool_indices))
+        if k_eff == 0:
+            return {
+                "p6f-pure-audio": sc_pure,
+                "p6f-v3-eb-1track": sc_1t_v,
+                "p6f-v3-eb-+rerank-1track": sc_1t_v,
+                "p6f-flagship-+art_coh-+rerank": sc_coh_v,
+            }
         top_1t = fast_rank_subset(sc_1t_v, cand_pool_indices, top_k=k_eff)
         top_coh = fast_rank_subset(sc_coh_v, cand_pool_indices, top_k=k_eff)
 
@@ -631,11 +720,11 @@ def run_personal_p6f_eartest(
         sc_1t_rr = splice_top_k_scores(sc_1t, [top_1t], p_1t)[0]
 
         X_coh, _ = build_top_k_rerank_features(
-            [u_items], [top_coh], sc_coh_v[None, :], p_rr_views, p_arts,
+            [u_items], [top_coh], sc_coh_mat, p_rr_views, p_arts,
             user_recs=[u_rec], rec_boost=0.45, precs=rr_precs, eb_mix=EB_MIX, include_artist_features=True,
         )
         p_coh = predict_listnet_reranker(mlp_art, X_coh)
-        sc_coh_rr = splice_top_k_scores(sc_coh_v[None, :], [top_coh], p_coh)[0]
+        sc_coh_rr = splice_top_k_scores(sc_coh_mat, [top_coh], p_coh)[0]
 
         return {
             "p6f-pure-audio": sc_pure,
@@ -661,20 +750,27 @@ def run_personal_p6f_eartest(
     lab_c = make_labels(cfg, uni, cutoff, include_feedback=False)
     tr_counts = {k: _counts(k, 0, cutoff) for k in local}
     te_counts = {k: _counts(k, cutoff, end) for k in uni.keys}
+    ql_plays_map = dict(zip(lab_c.train_keys, lab_c.ql_plays.tolist()))
+    ql_skips_map = dict(zip(lab_c.train_keys, lab_c.ql_skips.tolist()))
 
     chrono_all_keys = local
     chrono_all_gains = np.array([np.log2(1 + te_counts[k]) for k in chrono_all_keys])
-    chrono_new_keys = [k for k in local if tr_counts[k] == 0]
+    chrono_new_keys = [
+        k for k in local
+        if tr_counts[k] == 0 and ql_plays_map.get(k, 0) == 0 and ql_skips_map.get(k, 0) == 0
+    ]
     chrono_new_gains = np.array([np.log2(1 + te_counts[k]) for k in chrono_new_keys])
     chrono_sticky_keys = [k for k in prev if uni.plays.get(k) and uni.plays[k][0] >= cutoff]
     chrono_sticky_lab = np.array([te_counts[k] >= 2 for k in chrono_sticky_keys])
 
-    # Veto skip-vs-play protocol (exact match to src/eigenrhythm/model/eval.py)
+    # Veto skip-vs-play protocol (PERS-01: strictly exclude pre-cutoff played/QL tracks!)
     veto_keys: list[str] = []
     veto_is_play: list[bool] = []
     art_has_play: set[str] = set()
     art_has_skip: set[str] = set()
     for k in local:
+        if tr_counts.get(k, 0) > 0 or ql_plays_map.get(k, 0) > 0 or ql_skips_map.get(k, 0) > 0:
+            continue
         q = uni.quodlibet.get(k)
         if not q:
             continue
@@ -697,14 +793,16 @@ def run_personal_p6f_eartest(
     veto_is_play_arr = np.array(veto_is_play, dtype=bool)
 
     u_c_items, u_c_rec = _split_labels_to_user_items(lab_c, p_k2i, uni=uni, cutoff=cutoff)
+    u_c_neg = _split_labels_to_neg_items(lab_c, p_k2i)
     chrono_all_idx = np.array([p_k2i[k] for k in chrono_all_keys], dtype=np.int64)
     chrono_new_idx = np.array([p_k2i[k] for k in chrono_new_keys], dtype=np.int64)
     chrono_sticky_idx = np.array([p_k2i[k] for k in chrono_sticky_keys], dtype=np.int64)
     veto_idx = np.array([p_k2i[k] for k in veto_keys], dtype=np.int64)
 
-    # Rerank strictly inside each evaluation pool (chrono/all vs chrono/new)
-    sc_c_all = _score_personal_user(u_c_items, u_c_rec, chrono_all_idx)
-    sc_c_new = _score_personal_user(u_c_items, u_c_rec, chrono_new_idx)
+    # Rerank strictly inside EACH evaluation pool (including chrono/sticky previews, PERS-03!)
+    sc_c_all = _score_personal_user(u_c_items, u_c_rec, chrono_all_idx, u_neg_items=u_c_neg)
+    sc_c_new = _score_personal_user(u_c_items, u_c_rec, chrono_new_idx, u_neg_items=u_c_neg)
+    sc_c_sticky = _score_personal_user(u_c_items, u_c_rec, chrono_sticky_idx, u_neg_items=u_c_neg)
 
     eval_protocols: dict[str, dict] = {
         "chrono/all": {},
@@ -718,7 +816,7 @@ def run_personal_p6f_eartest(
     for mname in sc_c_all:
         eval_protocols["chrono/all"][mname] = metrics(sc_c_all[mname][chrono_all_idx], chrono_all_gains)
         eval_protocols["chrono/new"][mname] = metrics(sc_c_new[mname][chrono_new_idx], chrono_new_gains)
-        eval_protocols["chrono/sticky"][mname] = _sticky_metrics(sc_c_all[mname][chrono_sticky_idx], chrono_sticky_lab)
+        eval_protocols["chrono/sticky"][mname] = _sticky_metrics(sc_c_sticky[mname][chrono_sticky_idx], chrono_sticky_lab)
         if len(veto_idx) > 0:
             vs = sc_c_all[mname][veto_idx]
             eval_protocols["veto/skip-vs-play"][mname] = veto_metrics(vs, veto_is_play_arr)
@@ -737,12 +835,14 @@ def run_personal_p6f_eartest(
     a_st_lab = np.array([len(uni.plays[k]) >= 2 for k in a_st_keys])
 
     u_a_items, u_a_rec = _split_labels_to_user_items(lab_a, p_k2i, uni=uni, cutoff=end)
+    u_a_neg = _split_labels_to_neg_items(lab_a, p_k2i)
     a_pool_idx = np.array([p_k2i[k] for k in a_pool_keys], dtype=np.int64)
     a_st_idx = np.array([p_k2i[k] for k in a_st_keys], dtype=np.int64)
-    sc_art_eval = _score_personal_user(u_a_items, u_a_rec, a_pool_idx)
+    sc_art_eval = _score_personal_user(u_a_items, u_a_rec, a_pool_idx, u_neg_items=u_a_neg)
+    sc_art_sticky = _score_personal_user(u_a_items, u_a_rec, a_st_idx, u_neg_items=u_a_neg)
     for mname in sc_art_eval:
         eval_protocols["artist/local"][mname] = metrics(sc_art_eval[mname][a_pool_idx], a_pool_gains)
-        eval_protocols["artist/sticky"][mname] = _sticky_metrics(sc_art_eval[mname][a_st_idx], a_st_lab)
+        eval_protocols["artist/sticky"][mname] = _sticky_metrics(sc_art_sticky[mname][a_st_idx], a_st_lab)
 
     # Load Phase 5.5 baseline eval_results.json for side-by-side comparison
     p55_ref = {}

@@ -99,7 +99,10 @@ def test_perceiver_shapes_and_grl():
 def test_bandit_posterior():
     mu, sd = np.array([0.0, 0.0]), np.array([1.0, 1.0])
     pm, ps = bandit.posterior(mu, sd, np.array([2.0, 0.0]), np.array([0.0, 1.0]))
-    assert pm[0] == 2.0 and pm[1] == -1.0 and ps[0] < 1.0
+    # Normal-Normal conjugate update (SERV-03): bounded in [-1, +1] around prior mu=0
+    assert np.isclose(pm[0], 0.5) and np.isclose(pm[1], -1.0 / 3.0) and ps[0] < 1.0
+    pm_huge, _ = bandit.posterior(np.array([0.0]), np.array([1.0]), np.array([100.0]), np.array([0.0]))
+    assert pm_huge[0] < 1.0  # never drifts unboundedly on repeated plays
     th = bandit.thompson(np.array([5.0, -5.0]), np.array([0.1, 0.1]), np.zeros(2), np.zeros(2),
                          np.random.default_rng(0))
     assert th[0] > th[1]

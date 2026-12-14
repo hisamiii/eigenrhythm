@@ -54,7 +54,10 @@ def compute_csls_hubness(emb: np.ndarray, k: int = 20, chunk_size: int = 1024) -
     for i0 in range(0, N, chunk_size):
         i1 = min(N, i0 + chunk_size)
         sim = E[i0:i1] @ E.T
-        topv = torch.topk(sim, kk + 1, dim=1).values[:, 1:]  # exclude self
+        # Mask exact self-diagonal so unsorted topk excludes self cleanly without needing sorted=True
+        rows = torch.arange(i1 - i0)
+        sim[rows, rows + i0] = -1e9
+        topv = torch.topk(sim, kk, dim=1, sorted=False).values
         r[i0:i1] = topv.mean(dim=1).numpy()
     return r
 
@@ -231,12 +234,17 @@ def train_whitened_cf_projector(
         scale = model.logit_scale.exp().clamp(1.0, 35.0)
         sim_raw = za @ zb.T
         sim = sim_raw * scale
-        same_art = (t_art[ia][:, None] == t_art[ib][None, :]) | (ia[:, None] == ib[None, :])
+        same_art = (
+            (t_art[ia][:, None] == t_art[ib][None, :])
+            | (ia[:, None] == ib[None, :])
+            | (ia[:, None] == ia[None, :])
+            | (ib[:, None] == ib[None, :])
+        )
         same_art.fill_diagonal_(False)
 
         labels = 2.0 * torch.eye(B, device=device) - 1.0
         sig_mat = F.softplus(-labels * (sim + model.logit_bias)).masked_fill(same_art, 0.0)
-        loss_sig = sig_mat.sum() / (~same_art).float().sum().clamp(min=1.0)
+        loss_sig = sig_mat.sum() / float(max(B, 1))
 
         inf_logits = sim.masked_fill(same_art, -1e9)
         tgt = torch.arange(B, device=device)
@@ -445,13 +453,14 @@ class LeanSignedMaxSimV2(nn.Module):
     def score_views(
         self,
         view_tensors: list[torch.Tensor],
-        hub_vec: torch.Tensor | None = None,
+        hub_vec: torch.Tensor | list[torch.Tensor | None] | None = None,
         dyn_vec: torch.Tensor | None = None,
     ) -> torch.Tensor:
         vw = torch.softmax(self.view_logits, dim=0)
         scale = self.log_scale.exp().clamp(2.0, 14.0)
         tau = self.log_tau.exp().clamp(0.18, 2.0)
         gw = self.global_w.clamp(0.20, 2.0)
+        is_hub_list = isinstance(hub_vec, (list, tuple))
         cw = self.csls_w.clamp(0.0, 0.70) if hub_vec is not None else 0.0
 
         tot = torch.zeros(view_tensors[0].shape[0], device=view_tensors[0].device, dtype=torch.float32)
@@ -459,9 +468,10 @@ class LeanSignedMaxSimV2(nn.Module):
             z = view_tensors[vi]
             pn = F.normalize(self.protos[vi], dim=-1)
             gn = F.normalize(self.g_vecs[vi], dim=-1)
-            if hub_vec is not None:
-                sim_p = (z @ pn.T - cw * hub_vec.unsqueeze(-1)) * scale + self.p_bias[vi]
-                sim_g = (z @ gn - cw * hub_vec) * scale
+            hv = hub_vec[vi] if (is_hub_list and vi < len(hub_vec)) else (None if is_hub_list else (hub_vec if vi == 0 else None))
+            if hv is not None:
+                sim_p = (z @ pn.T - cw * hv.unsqueeze(-1)) * scale + self.p_bias[vi]
+                sim_g = (z @ gn - cw * hv) * scale
             else:
                 sim_p = (z @ pn.T) * scale + self.p_bias[vi]
                 sim_g = (z @ gn) * scale

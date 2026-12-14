@@ -41,6 +41,7 @@ from eigenrhythm.bench.eval_suite import (
     make_cold_artist_split,
     make_temporal_split,
     rank_metrics_from_top,
+    roc_auc_from_sorted_desc,
 )
 from eigenrhythm.bench.frontier_apis import make_zero_play_holdout
 from eigenrhythm.bench.phase6c import make_stratified_user_folds
@@ -104,20 +105,42 @@ def fast_rank_subset_artist_capped(
     *,
     top_k: int = 100,
     max_per_artist: int | None = None,
+    tiebreak_zeros: bool = False,
+    seed: int = 0,
 ) -> np.ndarray:
-    """Top-k ranking with optional greedy per-artist cap (`max_per_artist` tracks per artist)."""
-    if max_per_artist is None or max_per_artist <= 0:
-        return fast_rank_subset(scores, candidate_indices, top_k=top_k)
+    """Top-k ranking with optional greedy per-artist cap (`max_per_artist` tracks per artist).
+
+    When `tiebreak_zeros=True`, tied scores (including flat-zero tails on sparse commercial APIs
+    or Regime 6 baselines) are broken randomly via `seed` before applying the artist cap
+    (prevents `RANK-01` index-order bias).
+    """
     n = len(candidate_indices)
     if n == 0:
         return np.zeros(0, dtype=np.int64)
+    if max_per_artist is None or max_per_artist <= 0:
+        if tiebreak_zeros:
+            return rank_subset_tiebreak(scores, candidate_indices, top_k=top_k, seed=seed)
+        return fast_rank_subset(scores, candidate_indices, top_k=top_k)
     k = min(int(top_k), n)
     cap = int(max_per_artist)
+    if tiebreak_zeros:
+        full = rank_subset_tiebreak(scores, candidate_indices, top_k=n, seed=seed)
+        chosen: list[int] = []
+        counts: dict[int, int] = {}
+        for idx in full:
+            aid = int(track_artist_id[int(idx)])
+            c = counts.get(aid, 0)
+            if c < cap:
+                chosen.append(int(idx))
+                counts[aid] = c + 1
+                if len(chosen) >= k:
+                    break
+        return np.asarray(chosen, dtype=np.int64)
     # Fast path: inspect top pool first; fall back to full sort only if needed
     pool_k = min(n, max(k * 8, 400))
     pool = fast_rank_subset(scores, candidate_indices, top_k=pool_k)
-    chosen: list[int] = []
-    counts: dict[int, int] = {}
+    chosen = []
+    counts = {}
     for idx in pool:
         aid = int(track_artist_id[int(idx)])
         c = counts.get(aid, 0)
@@ -189,7 +212,7 @@ class FastEvalPack:
     omar_w: np.ndarray            # (N, 256) float32 (drop_pc1=True loudness-clean!)
     stems_w: np.ndarray           # (N, 256) float32 (drop_pc1=True per stem!)
     dynamicity_v2: np.ndarray     # (N, 13) float32
-    dynamics: np.ndarray          # (N, 16) float32 (raw mean, col 0 = drums_db, col 8 = mix_db)
+    dynamics: np.ndarray          # (N, 16) float32 (raw mean, col 0..3 = stem_db, col 8 = mix_db)
     dynamics_w: np.ndarray        # (N, 16) float32
     r_sharp: np.ndarray           # (N,) float32
     r_mid: np.ndarray             # (N,) float32
@@ -387,21 +410,44 @@ def evaluate_scores(
         st_nd, st_auc = [], []
         ips_nd = []
         ua_cd, ild_cd = [], []
+        has_neg_art = bool(N > 0 and int(arts.min()) < 0)
+        n_art_max = max(int(arts.max()), 0) + 1 if N > 0 else 0
+        seen_art_mask = np.zeros(n_art_max, dtype=bool)
+        pos_full = np.zeros(N, dtype=bool)
         for ui in range(U):
             tgts = pack.c_test_tracks[ui]
             if not tgts:
                 continue
             sc = cold_scores[ui]
             seen_a = pack.c_seen_artists[ui]
-            seen_arr = np.fromiter(seen_a, dtype=np.int64, count=len(seen_a)) if seen_a else np.zeros(0, dtype=np.int64)
-            cand_c = np.where(~np.isin(arts, seen_arr))[0]
+            if seen_a:
+                seen_arr = np.fromiter(seen_a, dtype=np.int64, count=len(seen_a))
+                if has_neg_art:
+                    cand_c = np.flatnonzero(~np.isin(arts, seen_arr))
+                else:
+                    valid_seen = seen_arr[(seen_arr >= 0) & (seen_arr < n_art_max)]
+                    if len(valid_seen) > 0:
+                        seen_art_mask[valid_seen] = True
+                        cand_c = np.flatnonzero(~seen_art_mask[arts])
+                        seen_art_mask[valid_seen] = False
+                    else:
+                        cand_c = all_idx
+            else:
+                cand_c = all_idx
             top_c = fast_rank_subset_artist_capped(
                 sc, cand_c, arts, top_k=50, max_per_artist=max_per_artist
             )
             rm_c = rank_metrics_from_top(top_c, tgts, k_ndcg=20, k_rec=50)
             tgt_arr = np.fromiter(tgts, dtype=np.int64, count=len(tgts))
-            pos_m = np.isin(cand_c, tgt_arr)
-            auc_c = fast_roc_auc(sc[cand_c], pos_m)
+            pos_full[tgt_arr] = True
+            pos_m = pos_full[cand_c]
+            pos_full[tgt_arr] = False
+
+            cand_sc = np.asarray(sc[cand_c], dtype=np.float64)
+            ord_c = np.argsort(-cand_sc, kind="quicksort")
+            s_desc = cand_sc[ord_c]
+            dist_c = np.flatnonzero(s_desc[1:] != s_desc[:-1])
+            auc_c = roc_auc_from_sorted_desc(s_desc, pos_m[ord_c], distinct_desc=dist_c)
             c_nd.append(rm_c["ndcg"])
             c_rc.append(rm_c["recall"])
             c_auc.append(auc_c)
@@ -417,9 +463,11 @@ def evaluate_scores(
             if sticky_tgts:
                 rm_st = rank_metrics_from_top(top_c, sticky_tgts, k_ndcg=20, k_rec=50)
                 st_arr = np.fromiter(sticky_tgts, dtype=np.int64, count=len(sticky_tgts))
-                st_pos = np.isin(cand_c, st_arr)
+                pos_full[st_arr] = True
+                st_sorted = pos_full[cand_c][ord_c]
+                pos_full[st_arr] = False
                 st_nd.append(rm_st["ndcg"])
-                st_auc.append(fast_roc_auc(sc[cand_c], st_pos))
+                st_auc.append(roc_auc_from_sorted_desc(s_desc, st_sorted, distinct_desc=dist_c))
 
         out["cold_unseen_artist"] = {
             "ndcg@20": bootstrap_ci(c_nd, n_boot=n_boot, seed=seed),
@@ -449,7 +497,8 @@ def evaluate_scores(
             sc = r6_scores[ui]
             if max_per_artist is not None and max_per_artist > 0:
                 top_r6 = fast_rank_subset_artist_capped(
-                    sc, held, arts, top_k=50, max_per_artist=max_per_artist
+                    sc, held, arts, top_k=50, max_per_artist=max_per_artist,
+                    tiebreak_zeros=True, seed=seed + ui * 31,
                 )
             else:
                 top_r6 = rank_subset_tiebreak(sc, held, top_k=50, seed=seed + ui * 31)

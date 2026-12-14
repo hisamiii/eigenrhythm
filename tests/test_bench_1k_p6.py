@@ -189,3 +189,119 @@ def test_metrics_pr_auc_gini_win_rates_and_headroom(tmp_path: Path) -> None:
     kn = score_local_knn_probe(emb, hub, u_items, k=5)
     assert mc.shape == (U, N) and np.isfinite(mc).all()
     assert kn.shape == (U, N) and np.isfinite(kn).all()
+
+
+def test_rank01_tiebreak_zeros_not_short_circuited_under_artist_cap(tmp_path: Path) -> None:
+    """Regression test for RANK-01: `max_per_artist` must honor `tiebreak_zeros=True` on flat-zero scores."""
+    from eigenrhythm.bench.fast_eval import fast_rank_subset_artist_capped
+
+    N = 400
+    arts = np.arange(N, dtype=np.int64) // 4  # 100 artists, 4 tracks each
+    cand = np.arange(N, dtype=np.int64)
+    zeros = np.zeros(N, dtype=np.float32)
+
+    # Without tiebreak_zeros, repeated seeds yield identical deterministic index-order prefix;
+    # WITH tiebreak_zeros=True, different seeds must yield different random permutations while honoring cap=2.
+    t_a = fast_rank_subset_artist_capped(zeros, cand, arts, top_k=20, max_per_artist=2, tiebreak_zeros=True, seed=101)
+    t_b = fast_rank_subset_artist_capped(zeros, cand, arts, top_k=20, max_per_artist=2, tiebreak_zeros=True, seed=202)
+    assert len(t_a) == 20 and len(t_b) == 20
+    assert not np.array_equal(t_a, t_b), "RANK-01 regression: flat-zero artist-capped ranking ignored seed!"
+    for top in (t_a, t_b):
+        _, cnts = np.unique(arts[top], return_counts=True)
+        assert int(cnts.max()) <= 2
+
+    # Strictly positive scores must still stay ahead of the randomized zero tail
+    sparse_sc = np.zeros(N, dtype=np.float32)
+    sparse_sc[8] = 5.0
+    sparse_sc[9] = 4.0
+    sparse_sc[10] = 3.0  # 3rd track of same artist (arts[8..10] == 2) -> must be skipped under cap=2!
+    sparse_sc[20] = 2.0
+    top_sp = fast_rank_subset_artist_capped(sparse_sc, cand, arts, top_k=20, max_per_artist=2, tiebreak_zeros=True, seed=7)
+    assert list(top_sp[:3]) == [8, 9, 20]
+    assert 10 not in set(top_sp.tolist())
+
+    # End-to-end check inside evaluate_model_1k with max_per_artist=2 + tiebreak_zeros=True on flat zeros:
+    # if RANK-01 regresses, all users get the same deterministic top-20 indices -> low catalog coverage (~20/N).
+    ext_p = _make_synthetic_ext_npz(tmp_path, n_users=40, n_tracks=300, n_artists=60)
+    held_r6 = np.arange(0, 60, dtype=np.int64)
+    eval_users, _, _ = sample_stratified_1k_users(
+        ext_p, held_r6, n_light=4, n_medium=4, n_heavy_mid=2, n_heavy_super=2, seed=13
+    )
+    U, N2 = len(eval_users), 300
+    arts2 = np.arange(N2, dtype=np.int64) % 60
+    rng = np.random.default_rng(7)
+    emb2 = rng.normal(size=(N2, 8)).astype(np.float32)
+    emb2 /= np.linalg.norm(emb2, axis=1, keepdims=True) + 1e-8
+    train_pop = np.ones(N2, dtype=np.int64)
+    train_plays = np.ones(N2, dtype=np.float64)
+    lt_mask = np.ones(N2, dtype=bool)
+    cl_ids = np.arange(N2, dtype=np.int64) % 4
+    u_cl = [np.full(4, 0.25) for _ in range(U)]
+    t_gp = np.full((N2, 6), 1.0 / 6.0, dtype=np.float32)
+    u_gp = [np.full(6, 1.0 / 6.0) for _ in range(U)]
+    z_mat = np.zeros((U, N2), dtype=np.float32)
+
+    s_tb, _ = evaluate_model_1k(
+        eval_users, z_mat, z_mat,
+        track_artist_id=arts2, neutral_emb=emb2,
+        train_user_pop=train_pop, train_play_sum=train_plays, n_train_users=50,
+        long_tail_mask=lt_mask, held_r6_indices=held_r6,
+        cluster_ids=cl_ids, user_cluster_dists=u_cl,
+        track_genre_probs=t_gp, user_genre_dists=u_gp,
+        max_per_artist=2, tiebreak_zeros=True, n_boot=20, seed=7,
+    )
+    # 12 users * 20 random picks across ~240 candidates should cover far more than 60 tracks (deterministic cap=2 covers ~25-40)
+    assert s_tb["diversity_and_catalog"]["catalog_coverage@20_tracks"] > 100
+    assert s_tb["cold_unseen_artist"]["roc_auc"]["mean"] == pytest.approx(0.5, abs=1e-6)
+
+
+def test_editorial_leaderboard_chart_renders_warm_paper_png(tmp_path: Path) -> None:
+    """Verify warm-paper editorial 1k leaderboard chart renders cleanly and honors `results_comm_1k`."""
+    import shutil
+
+    from PIL import Image
+
+    from eigenrhythm.bench.phase6g import make_1k_p6g_leaderboard_chart
+
+    if shutil.which("rsvg-convert") is None:
+        pytest.skip("rsvg-convert not installed")
+
+    def _entry(cold: float, stk: float, ips: float, auc: float, ap: float, r6: float) -> dict:
+        return {
+            "cold_unseen_artist": {"ndcg@20": {"mean": cold}, "roc_auc": {"mean": auc}, "pr_auc": {"mean": ap}},
+            "sticky_p3": {"ndcg@20": {"mean": stk}},
+            "ips_cold": {"ndcg@20": {"mean": ips}},
+            "zero_play_r6": {"ndcg@20": {"mean": r6}},
+        }
+
+    ref = {
+        "models_1k": {
+            "deezer_radio": _entry(0.055, 0.053, 0.032, 0.783, 0.040, 0.173),
+            "ytm_radio": _entry(0.107, 0.101, 0.050, 0.798, 0.062, 0.328),
+            "tidal_v2": _entry(0.116, 0.112, 0.058, 0.776, 0.067, 0.234),
+            "ease_r": _entry(0.155, 0.168, 0.087, 0.691, 0.077, 0.016),
+        }
+    }
+    comm = {
+        "models_1k": {
+            "deezer_radio": _entry(0.055, 0.053, 0.032, 0.783, 0.040, 0.173),
+            "ytm_radio": _entry(0.118, 0.112, 0.055, 0.805, 0.068, 0.340),
+            "tidal_v2": _entry(0.125, 0.121, 0.062, 0.790, 0.072, 0.250),
+        }
+    }
+    p6g = {
+        "promoted_models": {"flagship_cap2_key": "p6g_flag", "peak_key": "p6g_peak"},
+        "models_1k": {
+            "p6g_flag": _entry(0.161, 0.157, 0.087, 0.873, 0.113, 0.263),
+            "p6g_peak": _entry(0.184, 0.180, 0.098, 0.873, 0.113, 0.302),
+        },
+    }
+
+    out_png = tmp_path / "leaderboard.png"
+    make_1k_p6g_leaderboard_chart(ref, p6g, out_png, results_comm_1k=comm)
+    assert out_png.exists() and out_png.stat().st_size > 20_000
+    img = Image.open(out_png).convert("RGB")
+    assert img.size[0] == 2400
+    assert img.getpixel((0, 0)) == (250, 249, 245)  # #faf9f5 warm-paper bg
+
+

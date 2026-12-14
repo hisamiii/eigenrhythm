@@ -63,10 +63,21 @@ import torch.nn.functional as F
 from transformers import AutoModel, ClapModel, ClapProcessor, Wav2Vec2FeatureExtractor
 
 TARGET_RMS = 10.0 ** (-16.0 / 20.0)  # -16 dBFS exact loudness normalization
-MERT_GROUPS = ((4, 9), (12, 17), (20, 25))  # early/timbre, mid/harmonic, late/semantic (hidden_states len=25)
+SOFT_CLIP_KNEE = 0.85
+# Contiguous layer bands covering peak semantic layers 9-11 & 17-19 (preserving 3-group shape for cached .npy compat)
+MERT_GROUPS = ((4, 11), (11, 18), (18, 25))  # early/timbre [4..10], mid/semantic [11..17], late [18..24]
 
 
-def load_opus_mono(path: Path, target_sr: int, max_s: float = 10.0) -> np.ndarray:
+def _soft_clip_np(y: np.ndarray, knee: float = SOFT_CLIP_KNEE) -> np.ndarray:
+    """Smooth C1 tanh soft-clipper above `knee` so transients saturate strictly inside (-1, 1)."""
+    k = float(knee)
+    headroom = max(1.0 - k, 1e-4)
+    ay = np.abs(y)
+    clipped = np.sign(y) * (k + headroom * np.tanh((ay - k) / headroom))
+    return np.where(ay > k, clipped, y).astype(np.float32)
+
+
+def load_opus_mono(path: Path, target_sr: int, max_s: float = 15.0) -> np.ndarray:
     """Decode .opus via ffmpeg/soundfile directly to float32 mono at `target_sr` with -16 dBFS RMS norm."""
     n_want = int(round(target_sr * max_s))
     try:
@@ -94,14 +105,14 @@ def load_opus_mono(path: Path, target_sr: int, max_s: float = 10.0) -> np.ndarra
     rms = float(np.sqrt(np.mean(mono * mono) + 1e-12))
     if rms > 1e-5:
         gain = float(np.clip(TARGET_RMS / rms, 0.05, 20.0))
-        mono = np.clip(mono * gain, -1.0, 1.0)
+        mono = _soft_clip_np(mono * gain)
     return mono.astype(np.float32)
 
 
-def decode_batch_48k_24k(paths: list[Path], pool: ThreadPoolExecutor) -> tuple[list[np.ndarray], np.ndarray]:
-    """Decode batch once at 48 kHz (-16 dBFS) and fast-decimate 2x -> 24 kHz for MERT."""
-    wavs_48 = list(pool.map(lambda p: load_opus_mono(p, 48000, 10.0), paths))
-    arr_48 = np.stack(wavs_48, axis=0)  # (B, 480000)
+def decode_batch_48k_24k(paths: list[Path], pool: ThreadPoolExecutor, max_s: float = 15.0) -> tuple[list[np.ndarray], np.ndarray]:
+    """Decode full 15s chunks once at 48 kHz (-16 dBFS) and fast-decimate 2x -> 24 kHz for MERT."""
+    wavs_48 = list(pool.map(lambda p: load_opus_mono(p, 48000, max_s), paths))
+    arr_48 = np.stack(wavs_48, axis=0)  # (B, int(48000 * max_s))
     # Clean anti-aliased 2x resample via torchaudio on CPU/GPU or polyphase average
     t48 = torch.from_numpy(arr_48)
     import torchaudio

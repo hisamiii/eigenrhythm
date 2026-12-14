@@ -8,6 +8,7 @@ and stores resolved candidates + chunks in `library.db`.
 from __future__ import annotations
 
 import csv
+import hashlib
 import logging
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -89,16 +90,19 @@ def harvest_list(
     query_tag = f"list:{Path(csv_path).stem}"
 
     for idx, entry in enumerate(entries):
-        if not include_heard and heard.heard(entry["artist"], entry["title"]):
+        if not include_heard and heard.heard(entry["artist"], entry["title"], link=entry.get("url")):
             skipped_heard += 1
             continue
+        # ING-01: deterministic unique chunk prefix so subsequent CSV imports NEVER overwrite earlier chunks!
+        uid_src = f"{query_tag}|{entry['artist']}|{entry['title']}|{entry.get('url') or ''}"
+        uid_hex = hashlib.sha1(uid_src.encode("utf-8")).hexdigest()[:12]
         res = resolve_track(
             entry["artist"],
             entry["title"],
             cfg,
             resolvers=resolvers,
             http=http,
-            out_prefix=chunks_dir / f"list_{idx:05d}",
+            out_prefix=chunks_dir / f"list_{uid_hex}",
             url=entry.get("url"),
             slskd_client=slskd_client,
         )
@@ -113,7 +117,8 @@ def harvest_list(
             "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
             "ON CONFLICT(source, source_id) DO UPDATE SET preview_url=COALESCE(excluded.preview_url, candidates.preview_url), "
             "preview_path=COALESCE(excluded.preview_path, candidates.preview_path), "
-            "bucket=excluded.bucket, query=excluded.query",
+            "bucket=CASE WHEN candidates.bucket='history' THEN 'history' ELSE excluded.bucket END, "
+            "query=CASE WHEN candidates.bucket='history' THEN candidates.query ELSE excluded.query END",
             (res.source, res.source_id, bkt, query_tag, res.artist, res.title, res.album or entry["album"],
              res.duration, res.link or entry["url"], res.preview_url, res.preview_path,
              norm_artist(res.artist), norm_title(res.title), now),

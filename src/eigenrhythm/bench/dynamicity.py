@@ -95,13 +95,22 @@ def compute_dynamicity_features(
             om_whiteners.append(PCAWhitener.fit(flat_g, k=k_eff, lam=lam_g, max_samples=6000, seed=seed + g))
         if omar_stems is not None:
             st_sub = np.asarray(omar_stems[sub], dtype=np.float32).mean(axis=3)  # (sub, S, 4, C)
-            if stem_active is not None:
-                act_sub = np.asarray(stem_active[sub], dtype=bool)
-                st_valid = st_sub[act_sub]
-            else:
-                st_valid = st_sub.reshape(-1, C)
-            if len(st_valid) >= 32:
-                st_whitener = PCAWhitener.fit(st_valid, k=min(192, C), lam=0.01, max_samples=6000, seed=seed + 10)
+            n_stems = st_sub.shape[2]
+            st_whiteners: list[PCAWhitener | None] = []
+            for st_i in range(n_stems):
+                st_i_arr = st_sub[:, :, st_i, :]  # (sub, S, C)
+                if stem_active is not None:
+                    act_i = np.asarray(stem_active[sub], dtype=bool)[:, :, st_i]
+                    st_valid = st_i_arr[act_i]
+                else:
+                    st_valid = st_i_arr.reshape(-1, C)
+                if len(st_valid) >= 32:
+                    st_whiteners.append(
+                        PCAWhitener.fit(st_valid, k=min(192, C), lam=0.01, drop_pc1=True, max_samples=6000, seed=seed + 10 + st_i)
+                    )
+                else:
+                    st_whiteners.append(None)
+            st_whitener = st_whiteners if any(w is not None for w in st_whiteners) else None
         if mulan is not None:
             mu_sub = np.asarray(mulan[sub], dtype=np.float32).reshape(-1, mulan.shape[-1])
             mu_whitener = PCAWhitener.fit(mu_sub, k=min(256, mulan.shape[-1]), lam=1e-3, max_samples=6000, seed=seed + 20)
@@ -152,7 +161,21 @@ def compute_dynamicity_features(
             st = np.asarray(omar_stems[i0:i1], dtype=np.float32)        # (B, S, 4, 3, C)
             st_avg = st.mean(axis=3)                                    # (B, S, 4, C)
             if st_whitener is not None:
-                st_p = st_whitener.transform(st_avg, l2_norm=True)
+                st_parts = []
+                for st_i, sw in enumerate(st_whitener):
+                    if sw is not None:
+                        st_parts.append(sw.transform(st_avg[:, :, st_i, :], l2_norm=True))
+                    else:
+                        st_parts.append(_l2_norm(st_avg[:, :, st_i, :], axis=-1))
+                # Pad/align dims if fallback mixed raw and whitened stems
+                d_max = max(p.shape[-1] for p in st_parts)
+                st_p = np.stack(
+                    [
+                        np.pad(p, ((0, 0), (0, 0), (0, d_max - p.shape[-1]))) if p.shape[-1] < d_max else p
+                        for p in st_parts
+                    ],
+                    axis=2,
+                )
             else:
                 st_p = _l2_norm(st_avg, axis=-1)
             act = (

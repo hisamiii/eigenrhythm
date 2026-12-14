@@ -23,9 +23,39 @@ _BODY = re.compile(r'mdl-typography--body-1">(.*?)</div>', re.S)
 _LINK = re.compile(r'<a href="([^"]*)">(.*?)</a>', re.S)
 _VID = re.compile(r"[?&]v=([\w-]{6,})")
 
-_TZ = {"UTC": 0, "GMT": 0, "CET": 1, "CEST": 2, "WET": 0, "WEST": 1, "EET": 2, "EEST": 3, "BST": 1,
-       "EST": -5, "EDT": -4, "CST": -6, "CDT": -5, "MST": -7, "MDT": -6, "PST": -8, "PDT": -7, "JST": 9}
-_DATE = re.compile(r"([A-Z][a-z]{2} \d{1,2}, \d{4}, \d{1,2}:\d{2}:\d{2}\s?[AP]M)\s+([A-Z]{2,5})")
+# Offset in minutes from UTC (ING-02: includes half-hour & non-EU timezones)
+_TZ_MIN: dict[str, int] = {
+    "UTC": 0, "GMT": 0, "Z": 0,
+    "WET": 0, "WEST": 60, "BST": 60,
+    "CET": 60, "CEST": 120,
+    "EET": 120, "EEST": 180,
+    "MSK": 180, "TRT": 180, "EAT": 180, "CAT": 120, "SAST": 120, "WAT": 60,
+    "GST": 240, "PKT": 300, "IST": 330, "NPT": 345, "ICT": 420, "WIB": 420,
+    "SGT": 480, "HKT": 480, "PHT": 480, "AWST": 480,
+    "JST": 540, "KST": 540,
+    "ACST": 570, "ACDT": 630, "AEST": 600, "AEDT": 660, "NZST": 720, "NZDT": 780,
+    "EST": -300, "EDT": -240, "CST": -360, "CDT": -300,
+    "MST": -420, "MDT": -360, "PST": -480, "PDT": -420,
+    "AST": -240, "ADT": -180, "NST": -210, "NDT": -150,
+    "AKST": -540, "AKDT": -480, "HST": -600,
+    "BRT": -180, "ART": -180, "CLT": -240, "COT": -300,
+}
+_DATE = re.compile(
+    r"([A-Z][a-z]{2} \d{1,2}, \d{4}, \d{1,2}:\d{2}:\d{2}\s?[AP]M)\s+"
+    r"((?:UTC|GMT)\s*[+-]\d{1,2}(?::?\d{2})?|[+-]\d{2}:?\d{2}|[A-Z]{1,5})",
+)
+_NUM_OFF = re.compile(r"^(?:UTC|GMT)?\s*([+-])(\d{1,2})(?::?(\d{2}))?$")
+
+
+def _tz_offset_minutes(tz_str: str) -> int:
+    tz = tz_str.strip().upper()
+    m_off = _NUM_OFF.match(tz)
+    if m_off:
+        sign = 1 if m_off.group(1) == "+" else -1
+        hh = int(m_off.group(2))
+        mm = int(m_off.group(3) or 0)
+        return sign * (hh * 60 + mm)
+    return _TZ_MIN.get(tz, 0)
 
 
 def parse_date(s: str) -> int | None:
@@ -34,8 +64,8 @@ def parse_date(s: str) -> int | None:
     if not m:
         return None
     dt = datetime.strptime(m.group(1).replace("  ", " "), "%b %d, %Y, %I:%M:%S %p")
-    off = _TZ.get(m.group(2), 0)
-    return int(dt.replace(tzinfo=timezone(timedelta(hours=off))).timestamp())
+    off_min = _tz_offset_minutes(m.group(2))
+    return int(dt.replace(tzinfo=timezone(timedelta(minutes=off_min))).timestamp())
 
 
 _GENRE_PREFIX = re.compile(r"^\s*[\[【][^\]】]{1,40}[\]】]\s*(?:-\s*)?")

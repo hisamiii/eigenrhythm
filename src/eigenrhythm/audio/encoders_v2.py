@@ -219,9 +219,9 @@ class StemSeparator:
             stems_44 = apply_model(
                 self.model,
                 stereo,
-                shifts=1,
+                shifts=0,
                 split=True,
-                overlap=0.05,
+                overlap=0.25,
                 progress=False,
                 device=self.device,
             )  # (B, 4, 2, T_44)
@@ -256,11 +256,17 @@ class OmarTemporalEncoder:
         self._lidx = {l: i for i, l in enumerate(self.layers)}
 
     @torch.inference_mode()
-    def extract_mix(self, wav: torch.Tensor, temporal_k: int = 6) -> tuple[torch.Tensor, torch.Tensor]:
+    def extract_mix(
+        self,
+        wav: torch.Tensor,
+        temporal_k: int = 6,
+        *,
+        already_normalized: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         """wav (B, T) -> (pooled (B, G, C), temporal (B, K, G, C))."""
         if wav.device.type != self.device.split(":")[0]:
             wav = wav.to(self.device, non_blocking=True)
-        if self.rms_norm_omar:
+        if self.rms_norm_omar and not already_normalized:
             wav = rms_normalize_chunks(wav, target_db=self.target_rms_db)
         with _autocast(self.device, self.amp):
             h = self.model.extract_embeddings(wav, layers=set(self.layers))
@@ -272,11 +278,16 @@ class OmarTemporalEncoder:
         return pooled, temporal
 
     @torch.inference_mode()
-    def extract_pooled(self, wav: torch.Tensor) -> torch.Tensor:
+    def extract_pooled(
+        self,
+        wav: torch.Tensor,
+        *,
+        already_normalized: bool = False,
+    ) -> torch.Tensor:
         """wav (B, T) -> pooled (B, G, C)."""
         if wav.device.type != self.device.split(":")[0]:
             wav = wav.to(self.device, non_blocking=True)
-        if self.rms_norm_omar:
+        if self.rms_norm_omar and not already_normalized:
             wav = rms_normalize_chunks(wav, target_db=self.target_rms_db)
         with _autocast(self.device, self.amp):
             h = self.model.extract_embeddings(wav, layers=set(self.layers))
@@ -299,7 +310,7 @@ class MulanEncoder:
         with _autocast(self.device, self.amp):
             lat1 = self.model.mulan_module.get_audio_latents(wav[:, :n10]).float()
             lat2 = self.model.mulan_module.get_audio_latents(wav[:, -n10:]).float()
-        return (lat1 + lat2) * 0.5
+        return torch.nn.functional.normalize(lat1 + lat2, dim=-1, eps=1e-8)
 
 
 def _run_chunked(fn, x: torch.Tensor, state: dict, to_cpu: bool = True):
@@ -498,14 +509,17 @@ def extract_v2_manifest(
             # 2. Free 16-dim dynamics + stem_active mask on RAW un-normalized waveforms first!
             dyn, act = compute_chunk_dynamics(x, stems)                      # (N_ch, 16), (N_ch, 4) bool
 
-            # 3. Full-mix OMAR-RQ with K=6 temporal sub-tokens (RMS-normalized to prevent loudness PC1)
-            x_omar = rms_normalize_chunks(x) if rms_norm_omar else x
+            # 3. Full-mix OMAR-RQ with K=6 temporal sub-tokens (single-pass RMS norm)
+            x_omar = rms_normalize_chunks(x, target_db=omar.target_rms_db) if rms_norm_omar else x
             om_pool, om_temp = _run_chunked(
-                lambda w: omar.extract_mix(w, temporal_k=temporal_k), x_omar, om_state, to_cpu=True
+                lambda w: omar.extract_mix(w, temporal_k=temporal_k, already_normalized=True),
+                x_omar,
+                om_state,
+                to_cpu=True,
             )
             del x_omar
 
-            # 4. Per-stem OMAR-RQ ONLY on active stems (skip silent stems; RMS-normalize active stems)
+            # 4. Per-stem OMAR-RQ ONLY on active stems (skip silent stems; single-pass RMS norm)
             n_ch = x.shape[0]
             act_flat = act.reshape(-1)
             active_idx = torch.nonzero(act_flat, as_tuple=False).squeeze(-1)
@@ -513,8 +527,13 @@ def extract_v2_manifest(
             if active_idx.numel() > 0:
                 stems_flat = stems.reshape(n_ch * 4, -1)[active_idx]
                 if rms_norm_omar:
-                    stems_flat = rms_normalize_chunks(stems_flat)
-                act_embs = _run_chunked(omar.extract_pooled, stems_flat, om_state, to_cpu=True)
+                    stems_flat = rms_normalize_chunks(stems_flat, target_db=omar.target_rms_db)
+                act_embs = _run_chunked(
+                    lambda w: omar.extract_pooled(w, already_normalized=True),
+                    stems_flat,
+                    om_state,
+                    to_cpu=True,
+                )
                 stems_emb_flat[active_idx.cpu()] = act_embs
                 del stems_flat, act_embs
             active_stem_sum += int(active_idx.numel())

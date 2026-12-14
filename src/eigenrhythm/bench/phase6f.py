@@ -308,7 +308,7 @@ def run_phase6f_benchmark(
     users = data["users"]
     U, N = pack.U, pack.N
     neutral_emb = data["neutral_emb"]
-    mix_db = pack.dynamics[:, 0]
+    mix_db = pack.dynamics[:, 8]
     arts = pack.track_artist_id
 
     t_splits = [make_temporal_split(u.listens, train_frac=0.80) for u in users]

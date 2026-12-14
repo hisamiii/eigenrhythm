@@ -18,7 +18,9 @@ from __future__ import annotations
 
 import logging
 import math
+import os
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 
 import numpy as np
@@ -229,148 +231,208 @@ def build_setrank_features(
     art_log_depth = aux["art_log_depth"]
     arts_all = np.asarray(track_artist_id, dtype=np.int64)
 
-    for ui, (idxs, y) in enumerate(user_items):
-        cands = cand_indices_per_user[ui]
-        k_act = len(cands)
-        L = len(idxs)
-        if L == 0 or k_act == 0:
-            continue
+    def _topk_wmean_one(sim_m: np.ndarray, kk: int, w: np.ndarray, w_norm: np.ndarray) -> np.ndarray:
+        L_m = sim_m.shape[1]
+        if kk >= L_m:
+            return (sim_m @ w_norm).astype(np.float32)
+        part = np.argpartition(-sim_m, kk - 1, axis=1)[:, :kk]
+        vals = np.take_along_axis(sim_m, part, axis=1)
+        tw = w[part]
+        return ((vals * tw).sum(axis=1) / (tw.sum(axis=1) + 1e-8)).astype(np.float32)
 
-        c_arts = arts_all[cands]
-        cand_arts[ui, :k_act] = c_arts
+    def _topk_wmean_pair(sim_m: np.ndarray, k_lo: int, k_hi: int, w: np.ndarray, w_norm: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        L_m = sim_m.shape[1]
+        if k_hi >= L_m:
+            r_hi = (sim_m @ w_norm).astype(np.float32)
+            r_lo = r_hi if k_lo >= L_m else _topk_wmean_one(sim_m, k_lo, w, w_norm)
+            return r_lo, r_hi
+        part_hi = np.argpartition(-sim_m, k_hi - 1, axis=1)[:, :k_hi]
+        vals_hi = np.take_along_axis(sim_m, part_hi, axis=1)
+        tw_hi = w[part_hi]
+        r_hi = ((vals_hi * tw_hi).sum(axis=1) / (tw_hi.sum(axis=1) + 1e-8)).astype(np.float32)
+        if k_lo >= k_hi:
+            return r_hi, r_hi
+        sub_lo = np.argpartition(-vals_hi, k_lo - 1, axis=1)[:, :k_lo]
+        vals_lo = np.take_along_axis(vals_hi, sub_lo, axis=1)
+        tw_lo = np.take_along_axis(tw_hi, sub_lo, axis=1)
+        r_lo = ((vals_lo * tw_lo).sum(axis=1) / (tw_lo.sum(axis=1) + 1e-8)).astype(np.float32)
+        return r_lo, r_hi
 
-        w = np.asarray(y, dtype=np.float32).copy()
-        if rec_boost > 0.0 and user_recs is not None and len(user_recs[ui]) == L:
-            w *= 1.0 + float(rec_boost) * (np.asarray(user_recs[ui], dtype=np.float32) ** 1.5)
-        w_norm = w / (w.sum() + 1e-8)
+    def _process_chunk(u_indices: list[int]) -> None:
+        st_thresh = np.float32(math.log(4.0) - 1e-3)
+        for ui in u_indices:
+            idxs, y = user_items[ui]
+            cands = cand_indices_per_user[ui]
+            k_act = len(cands)
+            L = len(idxs)
+            if L == 0 or k_act == 0:
+                continue
 
-        Xp_cf = E_cf[idxs]
-        Xp_mu = E_mu[idxs]
-        Xp_mert = E_mert[idxs]
-        Xp_c2 = E_c2[idxs]
+            c_arts = arts_all[cands]
+            cand_arts[ui, :k_act] = c_arts
 
-        # User context scalars
-        u_mean_mu = Xp_mu.mean(axis=0)
-        u_mean_mu /= np.linalg.norm(u_mean_mu) + 1e-8
-        u_ent = float(1.0 - np.mean(Xp_mu @ u_mean_mu))
-        u_llen = float(math.log1p(L))
-        _, u_acnt = np.unique(arts_all[idxs], return_counts=True)
-        u_top_share = float(u_acnt.max() / max(L, 1))
+            y_f32 = np.asarray(y, dtype=np.float32)
+            w = y_f32.copy()
+            if rec_boost > 0.0 and user_recs is not None and len(user_recs[ui]) == L:
+                w *= 1.0 + float(rec_boost) * (np.asarray(user_recs[ui], dtype=np.float32) ** 1.5)
+            w_norm = w / (w.sum() + 1e-8)
 
-        # Sticky plays (>= 3 plays -> log1p(3) = log(4) = 1.3863)
-        st_mask = np.asarray(y, dtype=np.float32) >= (math.log(4.0) - 1e-3)
-        st_idxs = idxs[st_mask] if st_mask.any() else idxs[np.argsort(-y)[: max(1, min(5, L))]]
+            # Gather candidate & history embeddings ONCE per user
+            Ec_cf = E_cf[cands]
+            Ec_mu = E_mu[cands]
+            Ec_mert = E_mert[cands]
+            Ec_c2 = E_c2[cands]
+            Xp_cf = E_cf[idxs]
+            Xp_mu = E_mu[idxs]
+            Xp_mert = E_mert[idxs]
+            Xp_c2 = E_c2[idxs]
 
-        # Group A: Stage-1 & multi-view EB-Ridge
-        s1_raw = base_stage1_scores[ui, cands].astype(np.float32)
-        s1_gz = base_gz[ui, cands].astype(np.float32)
-        f_s1_z = _zscore_1d(s1_raw)
-        f_s1_pct = _rank_pct_1d(s1_raw)
-        f_s1_gap = (s1_gz - float(s1_gz.max())).astype(np.float32)
+            # User context scalars
+            u_mean_mu = Xp_mu.mean(axis=0)
+            u_mean_mu /= np.linalg.norm(u_mean_mu) + 1e-8
+            u_ent = float(1.0 - np.mean(Xp_mu @ u_mean_mu))
+            u_llen = float(math.log1p(L))
+            _, u_acnt = np.unique(arts_all[idxs], return_counts=True)
+            u_top_share = float(u_acnt.max() / max(L, 1))
 
-        raw_cfr = (E_cf[cands] @ W_cf[ui]).astype(np.float32)
-        raw_cfmr = (E_cfm[cands] @ W_cfm[ui]).astype(np.float32)
-        raw_mur = (E_mu[cands] @ W_mu[ui]).astype(np.float32)
-        raw_mer = (E_mert[cands] @ W_mert[ui]).astype(np.float32)
-        raw_c2r = (E_c2[cands] @ W_c2[ui]).astype(np.float32)
+            # Sticky plays (>= 3 plays -> log1p(3) = log(4) = 1.3863)
+            st_mask = y_f32 >= st_thresh
+            st_pos = np.flatnonzero(st_mask) if st_mask.any() else np.argsort(-y)[: max(1, min(5, L))]
 
-        f_cfr = _zscore_1d(raw_cfr)
-        f_cfmr = _zscore_1d(raw_cfmr)
-        f_mur = _zscore_1d(raw_mur)
-        f_mer = _zscore_1d(raw_mer)
-        f_c2r = _zscore_1d(raw_c2r)
-        f_rstd = np.std(np.stack([f_cfr, f_cfmr, f_mur, f_mer, f_c2r], axis=0), axis=0).astype(np.float32)
+            # Group A: Stage-1 & multi-view EB-Ridge
+            s1_raw = base_stage1_scores[ui, cands].astype(np.float32)
+            s1_gz = base_gz[ui, cands].astype(np.float32)
+            f_s1_z = _zscore_1d(s1_raw)
+            f_s1_pct = _rank_pct_1d(s1_raw)
+            f_s1_gap = (s1_gz - float(s1_gz.max())).astype(np.float32)
 
-        # Group B: Local / CSLS / KDE / Sticky MaxSim
-        def _topk_wmean(sim_m: np.ndarray, kk: int, *, _L: int = L, _w: np.ndarray = w, _wn: np.ndarray = w_norm) -> np.ndarray:
-            if kk >= _L:
-                return (sim_m @ _wn).astype(np.float32)
-            part = np.argpartition(-sim_m, kk - 1, axis=1)[:, :kk]
-            vals = np.take_along_axis(sim_m, part, axis=1)
-            tw = _w[part]
-            tw /= tw.sum(axis=1, keepdims=True) + 1e-8
-            return (vals * tw).sum(axis=1).astype(np.float32)
+            raw_cfr = (Ec_cf @ W_cf[ui]).astype(np.float32)
+            raw_cfmr = (E_cfm[cands] @ W_cfm[ui]).astype(np.float32)
+            raw_mur = (Ec_mu @ W_mu[ui]).astype(np.float32)
+            raw_mer = (Ec_mert @ W_mert[ui]).astype(np.float32)
+            raw_c2r = (Ec_c2 @ W_c2[ui]).astype(np.float32)
 
-        k5 = min(5, L)
-        k15 = min(15, L)
-        sim_cf = E_cf[cands] @ Xp_cf.T
-        f_cf5 = _zscore_1d(_topk_wmean(sim_cf, k5))
-        f_cf15 = _zscore_1d(_topk_wmean(sim_cf, k15))
-        f_cfc15 = _zscore_1d(_topk_wmean(sim_cf - 0.22 * r_cf[cands, None], k15))
-        f_muc15 = _zscore_1d(_topk_wmean(E_mu[cands] @ Xp_mu.T - 0.22 * r_mu[cands, None], k15))
-        f_mec15 = _zscore_1d(_topk_wmean(E_mert[cands] @ Xp_mert.T - 0.22 * r_mert[cands, None], k15))
-        f_c2c15 = _zscore_1d(_topk_wmean(E_c2[cands] @ Xp_c2.T - 0.22 * r_c2[cands, None], k15))
-        sim_om = E_omar[cands] @ E_omar[idxs].T - 0.22 * r_omar[cands, None]
-        sim_st = E_stems[cands] @ E_stems[idxs].T - 0.22 * r_stems[cands, None]
-        f_omst = _zscore_1d(0.5 * _topk_wmean(sim_om, k15) + 0.5 * _topk_wmean(sim_st, k15))
+            f_cfr = _zscore_1d(raw_cfr)
+            f_cfmr = _zscore_1d(raw_cfmr)
+            f_mur = _zscore_1d(raw_mur)
+            f_mer = _zscore_1d(raw_mer)
+            f_c2r = _zscore_1d(raw_c2r)
+            f_rstd = np.std(np.stack([f_cfr, f_cfmr, f_mur, f_mer, f_c2r], axis=0), axis=0).astype(np.float32)
 
-        s_t = sim_cf / 0.15 + np.log(np.maximum(w_norm, 1e-12))[None, :]
-        m_s = s_t.max(axis=1, keepdims=True)
-        log_pu = m_s[:, 0] + np.log(np.sum(np.exp(s_t - m_s), axis=1) + 1e-12)
-        raw_kde = (log_pu - 0.7 * cat_kde_cf_np[cands]).astype(np.float32)
-        f_kde = _zscore_1d(raw_kde)
+            # Group B: Local / CSLS / KDE / Sticky MaxSim (subtracting row-constant r_hub AFTER topk!)
+            k5 = min(5, L)
+            k15 = min(15, L)
+            sim_cf = Ec_cf @ Xp_cf.T
+            sim_mu = Ec_mu @ Xp_mu.T
+            raw_cf5, raw_cf15 = _topk_wmean_pair(sim_cf, k5, k15, w, w_norm)
+            f_cf5 = _zscore_1d(raw_cf5)
+            f_cf15 = _zscore_1d(raw_cf15)
+            f_cfc15 = _zscore_1d(raw_cf15 - np.float32(0.22) * r_cf[cands])
+            f_muc15 = _zscore_1d(_topk_wmean_one(sim_mu, k15, w, w_norm) - np.float32(0.22) * r_mu[cands])
+            f_mec15 = _zscore_1d(_topk_wmean_one(Ec_mert @ Xp_mert.T, k15, w, w_norm) - np.float32(0.22) * r_mert[cands])
+            f_c2c15 = _zscore_1d(_topk_wmean_one(Ec_c2 @ Xp_c2.T, k15, w, w_norm) - np.float32(0.22) * r_c2[cands])
+            raw_om15 = _topk_wmean_one(E_omar[cands] @ E_omar[idxs].T, k15, w, w_norm) - np.float32(0.22) * r_omar[cands]
+            raw_st15 = _topk_wmean_one(E_stems[cands] @ E_stems[idxs].T, k15, w, w_norm) - np.float32(0.22) * r_stems[cands]
+            f_omst = _zscore_1d(np.float32(0.5) * raw_om15 + np.float32(0.5) * raw_st15)
 
-        ks = min(3, len(st_idxs))
-        raw_st_cf = np.partition(E_cf[cands] @ E_cf[st_idxs].T, -ks, axis=1)[:, -ks:].mean(axis=1).astype(np.float32)
-        raw_st_mu = np.partition(E_mu[cands] @ E_mu[st_idxs].T, -ks, axis=1)[:, -ks:].mean(axis=1).astype(np.float32)
-        f_st_cf = _zscore_1d(raw_st_cf)
-        f_st_mu = _zscore_1d(raw_st_mu)
+            s_t = sim_cf * np.float32(1.0 / 0.15) + np.log(np.maximum(w_norm, 1e-12))[None, :]
+            m_s = s_t.max(axis=1, keepdims=True)
+            log_pu = m_s[:, 0] + np.log(np.sum(np.exp(s_t - m_s), axis=1) + 1e-12)
+            raw_kde = (log_pu - np.float32(0.7) * cat_kde_cf_np[cands]).astype(np.float32)
+            f_kde = _zscore_1d(raw_kde)
 
-        cols = [
-            f_s1_z, s1_gz, f_s1_pct, f_s1_gap,
-            f_cfr, f_cfmr, f_mur, f_mer, f_c2r, f_rstd,
-            f_cf5, f_cf15, f_cfc15, f_muc15, f_mec15, f_c2c15, f_omst,
-            f_kde, f_st_cf, f_st_mu,
-            _zscore_1d(r_cf[cands]), _zscore_1d(r_mu[cands]),
-            _rank_pct_1d(raw_cfr), _rank_pct_1d(raw_mur), _rank_pct_1d(raw_c2r),
-            _rank_pct_1d(raw_kde), _rank_pct_1d(raw_st_cf),
-            np.full(k_act, u_llen, dtype=np.float32),
-            np.full(k_act, u_ent, dtype=np.float32),
-            np.full(k_act, u_top_share, dtype=np.float32),
-            (u_ent * f_cfr).astype(np.float32),
-            (u_ent * f_mur).astype(np.float32),
-            (u_ent * f_c2r).astype(np.float32),
-            (u_llen * f_cfr).astype(np.float32),
-        ]
+            # Reuse columns of `sim_cf` & `sim_mu` directly for sticky MaxSim (zero extra GEMMs!)
+            ks = min(3, len(st_pos))
+            sim_st_cf = sim_cf[:, st_pos]
+            sim_st_mu = sim_mu[:, st_pos]
+            raw_st_cf = (
+                sim_st_cf.mean(axis=1).astype(np.float32)
+                if ks >= len(st_pos)
+                else np.partition(sim_st_cf, -ks, axis=1)[:, -ks:].mean(axis=1).astype(np.float32)
+            )
+            raw_st_mu = (
+                sim_st_mu.mean(axis=1).astype(np.float32)
+                if ks >= len(st_pos)
+                else np.partition(sim_st_mu, -ks, axis=1)[:, -ks:].mean(axis=1).astype(np.float32)
+            )
+            f_st_cf = _zscore_1d(raw_st_cf)
+            f_st_mu = _zscore_1d(raw_st_mu)
 
-        if include_artist_features:
-            # Candidate-artist frequency, within-artist rank, best/mean Stage-1 score inside Top-K!
-            # Since `cands` is ordered by descending Stage-1 score, iterate in descending s1_raw order.
-            order_s1 = np.argsort(-s1_raw, kind="mergesort")
-            art_cnt_map: dict[int, int] = {}
-            art_best_s1: dict[int, float] = {}
-            art_sum_s1z: dict[int, float] = {}
-            within_rank = np.zeros(k_act, dtype=np.float32)
-            for pos in order_s1:
-                a_id = int(c_arts[pos])
-                r_in_art = art_cnt_map.get(a_id, 0)
-                within_rank[pos] = 1.0 / (1.0 + float(r_in_art))
-                art_cnt_map[a_id] = r_in_art + 1
-                if r_in_art == 0:
-                    art_best_s1[a_id] = float(s1_gz[pos])
-                art_sum_s1z[a_id] = art_sum_s1z.get(a_id, 0.0) + float(f_s1_z[pos])
+            cols = [
+                f_s1_z, s1_gz, f_s1_pct, f_s1_gap,
+                f_cfr, f_cfmr, f_mur, f_mer, f_c2r, f_rstd,
+                f_cf5, f_cf15, f_cfc15, f_muc15, f_mec15, f_c2c15, f_omst,
+                f_kde, f_st_cf, f_st_mu,
+                _zscore_1d(r_cf[cands]), _zscore_1d(r_mu[cands]),
+                _rank_pct_1d(raw_cfr), _rank_pct_1d(raw_mur), _rank_pct_1d(raw_c2r),
+                _rank_pct_1d(raw_kde), _rank_pct_1d(raw_st_cf),
+                np.full(k_act, u_llen, dtype=np.float32),
+                np.full(k_act, u_ent, dtype=np.float32),
+                np.full(k_act, u_top_share, dtype=np.float32),
+                (u_ent * f_cfr).astype(np.float32),
+                (u_ent * f_mur).astype(np.float32),
+                (u_ent * f_c2r).astype(np.float32),
+                (u_llen * f_cfr).astype(np.float32),
+            ]
 
-            art_freq = np.array([math.log1p(art_cnt_map[int(a)]) for a in c_arts], dtype=np.float32)
-            art_vs_best = np.array([float(s1_gz[i]) - art_best_s1[int(c_arts[i])] for i in range(k_act)], dtype=np.float32)
-            art_mean_z = np.array([art_sum_s1z[int(a)] / float(art_cnt_map[int(a)]) for a in c_arts], dtype=np.float32)
+            if include_artist_features:
+                # Vectorized candidate-artist frequency, within-artist rank, best/mean Stage-1 score inside Top-K!
+                order_s1 = np.argsort(-s1_raw, kind="mergesort")
+                sorted_arts = c_arts[order_s1]
+                _, inv_s, cnt_s = np.unique(sorted_arts, return_inverse=True, return_counts=True)
+                n_ua = len(cnt_s)
+                grp_ord = np.argsort(inv_s, kind="mergesort")
+                grp_starts = np.empty(n_ua, dtype=np.int64)
+                grp_starts[0] = 0
+                if n_ua > 1:
+                    np.cumsum(cnt_s[:-1], out=grp_starts[1:])
+                rank_in_grp = np.arange(k_act, dtype=np.float32) - np.repeat(grp_starts, cnt_s).astype(np.float32)
 
-            cols.extend([
-                _zscore_1d(loo_cf[cands] @ W_cf[ui]),
-                _zscore_1d(loo_mu[cands] @ W_mu[ui]),
-                _zscore_1d(loo_mert[cands] @ W_mert[ui]),
-                _zscore_1d(loo_c2[cands] @ W_c2[ui]),
-                _zscore_1d(_topk_wmean(loo_cf[cands] @ Xp_cf.T, k15)),
-                coh_cf[cands],
-                coh_mu[cands],
-                coh_c2[cands],
-                art_log_depth[cands],
-                art_freq,
-                within_rank,
-                art_vs_best,
-                art_mean_z,
-            ])
+                within_rank = np.empty(k_act, dtype=np.float32)
+                within_rank[order_s1[grp_ord]] = 1.0 / (1.0 + rank_in_grp)
 
-        feats[ui, :k_act, :] = np.stack(cols, axis=1)
+                art_freq = np.empty(k_act, dtype=np.float32)
+                art_freq[order_s1] = np.log1p(cnt_s[inv_s]).astype(np.float32)
+
+                best_s1_per_art = s1_gz[order_s1[grp_ord[grp_starts]]]
+                art_vs_best = np.empty(k_act, dtype=np.float32)
+                art_vs_best[order_s1] = (s1_gz[order_s1] - best_s1_per_art[inv_s]).astype(np.float32)
+
+                sum_s1z_per_art = np.bincount(inv_s, weights=f_s1_z[order_s1], minlength=n_ua)
+                art_mean_z = np.empty(k_act, dtype=np.float32)
+                art_mean_z[order_s1] = (sum_s1z_per_art[inv_s] / cnt_s[inv_s]).astype(np.float32)
+
+                Lc_cf = loo_cf[cands]
+                cols.extend([
+                    _zscore_1d(Lc_cf @ W_cf[ui]),
+                    _zscore_1d(loo_mu[cands] @ W_mu[ui]),
+                    _zscore_1d(loo_mert[cands] @ W_mert[ui]),
+                    _zscore_1d(loo_c2[cands] @ W_c2[ui]),
+                    _zscore_1d(_topk_wmean_one(Lc_cf @ Xp_cf.T, k15, w, w_norm)),
+                    coh_cf[cands],
+                    coh_mu[cands],
+                    coh_c2[cands],
+                    art_log_depth[cands],
+                    art_freq,
+                    within_rank,
+                    art_vs_best,
+                    art_mean_z,
+                ])
+
+            feats[ui, :k_act, :] = np.stack(cols, axis=1)
+
+    n_cpu = os.cpu_count() or 4
+    n_workers = min(32, max(1, n_cpu))
+    if U >= 32 and n_workers > 1:
+        try:
+            from threadpoolctl import threadpool_limits as _tp_limits
+        except Exception:  # noqa: BLE001
+            from contextlib import nullcontext as _tp_limits  # type: ignore[assignment]
+        u_chunks = [list(range(i, U, n_workers)) for i in range(n_workers)]
+        with _tp_limits(limits=1), ThreadPoolExecutor(max_workers=n_workers) as ex:
+            list(ex.map(_process_chunk, u_chunks))
+    else:
+        _process_chunk(list(range(U)))
 
     return feats, cand_arts, f_names
 
@@ -389,6 +451,8 @@ class RMSNorm(nn.Module):
         self.weight = nn.Parameter(torch.ones(dim))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if hasattr(F, "rms_norm"):
+            return F.rms_norm(x, (x.shape[-1],), self.weight, self.eps)
         norm = torch.rsqrt(x.pow(2).mean(dim=-1, keepdim=True) + self.eps)
         return x * norm * self.weight
 
@@ -551,6 +615,7 @@ class ISABSetRankBlock(nn.Module):
         n_inducing: int = 24,
         ffn_mult: int = 2,
         dropout: float = 0.15,
+        use_artist_bias: bool = True,
     ):
         super().__init__()
         self.inducing = nn.Parameter(torch.randn(1, int(n_inducing), d_model) * (1.0 / math.sqrt(d_model)))
@@ -559,6 +624,11 @@ class ISABSetRankBlock(nn.Module):
         self.norm_h = RMSNorm(d_model)
         self.norm_x2 = RMSNorm(d_model)
         self.mab_decode = MultiheadCrossAttention(d_model, n_heads, dropout=dropout)
+        self.use_artist_bias = bool(use_artist_bias)
+        if self.use_artist_bias:
+            self.norm_art = RMSNorm(d_model)
+            self.art_proj = nn.Linear(d_model, d_model)
+            self.art_gate = nn.Parameter(torch.zeros(1))
         self.norm_ffn = RMSNorm(d_model)
         ffn_dim = int(d_model * ffn_mult)
         self.ffn = nn.Sequential(
@@ -579,12 +649,22 @@ class ISABSetRankBlock(nn.Module):
         ind = self.inducing.expand(x.shape[0], -1, -1)
         h = ind + self.mab_encode(ind, self.norm_x1(x), key_pad_mask=key_pad_mask)
         x = x + self.mab_decode(self.norm_x2(x), self.norm_h(h))
+        if self.use_artist_bias and same_art_mask is not None:
+            # Explicit permutation-equivariant same-artist sibling pooled residual (RET-03)
+            other_same = same_art_mask.clone()
+            other_same.diagonal(dim1=1, dim2=2).zero_()
+            if key_pad_mask is not None and key_pad_mask.any():
+                other_same = other_same & (~key_pad_mask[:, None, :])
+            other_f = other_same.to(x.dtype)
+            cnt = other_f.sum(dim=-1, keepdim=True)
+            art_mean = torch.bmm(other_f, self.norm_art(x)) / cnt.clamp(min=1.0)
+            x = x + self.art_gate * self.art_proj(art_mean) * (cnt > 0.0).to(x.dtype)
         x = x + self.ffn(self.norm_ffn(x))
         return x
 
 
 class SetRankV2(nn.Module):
-    """Lean ~70K-106K-param 2-layer Cross-Candidate Self-Attention Reranker over Top-500 candidates."""
+    """Lean ~70K-115K-param 2-layer Cross-Candidate Self-Attention Reranker over Top-500 candidates."""
 
     def __init__(
         self,
@@ -604,7 +684,7 @@ class SetRankV2(nn.Module):
         self.d_model = int(d_model)
         self.n_inducing = int(n_inducing)
         self.stage1_col_idx = int(stage1_col_idx)
-        self.use_artist_bias = bool(use_artist_bias) and (self.n_inducing <= 0)
+        self.use_artist_bias = bool(use_artist_bias)
 
         self.in_proj = nn.Sequential(
             nn.Linear(in_dim, d_model),
@@ -618,6 +698,7 @@ class SetRankV2(nn.Module):
                     n_inducing=self.n_inducing,
                     ffn_mult=ffn_mult,
                     dropout=dropout,
+                    use_artist_bias=self.use_artist_bias,
                 )
                 for _ in range(int(n_layers))
             ])
@@ -693,23 +774,30 @@ def setrank_listwise_loss(
         logits_m = logits
         y_m = y
 
-    # 1. Graded ListNet (distribution matching over Top-K)
-    y_sum = y_m.sum(dim=1, keepdim=True).clamp(min=1e-6)
-    p_tgt = y_m / y_sum
-    loss_listnet = -(p_tgt * F.log_softmax(logits_m / float(temp), dim=-1)).sum(dim=-1).mean()
-
-    # 2. Weighted BCE calibration (preserves global PR-AUC & probability sharpness)
-    if bce_weight > 0.0:
-        pos_w = torch.where(y_m > 0.0, y_m, torch.ones_like(y_m))
-        if valid_mask is not None:
-            pos_w = pos_w * valid_mask.float()
-            loss_bce = (
-                F.binary_cross_entropy_with_logits(logits, (y_m > 0.0).float(), reduction="none") * pos_w
-            ).sum() / valid_mask.float().sum().clamp(min=1.0)
-        else:
-            loss_bce = F.binary_cross_entropy_with_logits(logits, (y_m > 0.0).float(), weight=pos_w)
+    # 1. Graded ListNet (distribution matching over Top-K; mask out zero-positive lists so they never dilute mean!)
+    has_pos = y_m.sum(dim=1) > 0.0
+    if has_pos.any():
+        y_pos_lists = y_m[has_pos]
+        l_pos_lists = logits_m[has_pos]
+        y_sum = y_pos_lists.sum(dim=1, keepdim=True).clamp(min=1e-6)
+        p_tgt = y_pos_lists / y_sum
+        loss_listnet = -(p_tgt * F.log_softmax(l_pos_lists / float(temp), dim=-1)).sum(dim=-1).mean()
     else:
-        loss_bce = torch.tensor(0.0, device=logits.device)
+        loss_listnet = logits.sum() * 0.0
+
+    # 2. Balanced pos/neg BCE calibration (avoids 497:3 negative dilution & excludes zero-positive lists)
+    if bce_weight > 0.0 and has_pos.any():
+        l_b = logits[has_pos]
+        y_b = y_m[has_pos]
+        vm_b = valid_mask[has_pos] if valid_mask is not None else torch.ones_like(y_b, dtype=torch.bool)
+        bce_raw = F.binary_cross_entropy_with_logits(l_b, (y_b > 0.0).float(), reduction="none")
+        pos_m = vm_b & (y_b > 0.0)
+        neg_m = vm_b & (y_b <= 0.0)
+        pos_bce = (bce_raw * y_b)[pos_m].sum() / y_b[pos_m].sum().clamp(min=1e-6) if pos_m.any() else logits.sum() * 0.0
+        neg_bce = bce_raw[neg_m].mean() if neg_m.any() else logits.sum() * 0.0
+        loss_bce = 0.5 * pos_bce + 0.5 * neg_bce
+    else:
+        loss_bce = logits.sum() * 0.0
 
     if lambdarank_weight <= 0.0:
         return float(listnet_weight) * loss_listnet + float(bce_weight) * loss_bce
@@ -806,8 +894,10 @@ def _eval_val_ndcg20(
             top20 = chosen
         else:
             top20 = order[:20].tolist()
-        dcg = sum((1.0 if yv[p] > 0.0 else 0.0) / math.log2(r + 2.0) for r, p in enumerate(top20))
-        idcg = sum(1.0 / math.log2(r + 2.0) for r in range(min(20, pos_cnt)))
+        # Graded NDCG@20 (RANK-04): matches binary NDCG on {0, 1} targets and properly rewards sticky gains on {0, 1, 3}
+        dcg = sum(float(yv[p]) / math.log2(r + 2.0) for r, p in enumerate(top20) if yv[p] > 0.0)
+        ideal_gains = np.sort(yv[yv > 0.0])[::-1][:20]
+        idcg = sum(float(g) / math.log2(r + 2.0) for r, g in enumerate(ideal_gains))
         nds.append(dcg / max(idcg, 1e-8))
     return float(np.mean(nds)) if nds else 0.0
 
@@ -834,7 +924,7 @@ def train_setrank_v2(
     Y_t = torch.from_numpy(np.asarray(y_tr[has_pos], dtype=np.float32))
     A_t = (
         torch.from_numpy(np.asarray(cand_arts_tr[has_pos], dtype=np.int64))
-        if (cand_arts_tr is not None and use_artist_bias)
+        if cand_arts_tr is not None
         else None
     )
     U_ok, K, F_dim = X_t.shape
@@ -848,7 +938,7 @@ def train_setrank_v2(
         n_inducing=c.n_inducing,
         dropout=c.dropout,
         stage1_col_idx=0,
-        use_artist_bias=use_artist_bias and (A_t is not None) and (c.n_inducing <= 0),
+        use_artist_bias=use_artist_bias and (A_t is not None),
     )
     if U_ok == 0:
         model.eval()
@@ -879,8 +969,9 @@ def train_setrank_v2(
             idx = perm[i0 : i0 + c.batch_size]
             xb = X_t[idx]
             yb = Y_t[idx]
-            ab = A_t[idx] if A_t is not None else None
-            vm = (ab >= 0) if ab is not None else None
+            ab_raw = A_t[idx] if A_t is not None else None
+            vm = (ab_raw >= 0) if ab_raw is not None else None
+            ab = ab_raw if model.use_artist_bias else None
             logits = model(xb, cand_artist_ids=ab, valid_mask=vm)
             loss = setrank_listwise_loss(
                 logits,
@@ -905,7 +996,7 @@ def train_setrank_v2(
             val_preds = predict_setrank_v2(
                 model,
                 X_val,
-                cand_arts=cand_arts_val if (use_artist_bias and cand_arts_val is not None) else None,
+                cand_arts=cand_arts_val,
                 batch_size=64,
             )
             v_unc = _eval_val_ndcg20(val_preds, y_val)
@@ -959,11 +1050,13 @@ def predict_setrank_v2(
     for i0 in range(0, U, batch_size):
         i1 = min(U, i0 + batch_size)
         xb = torch.from_numpy(np.asarray(X[i0:i1], dtype=np.float32))
-        ab = (
+        ab_raw = (
             torch.from_numpy(np.asarray(cand_arts[i0:i1], dtype=np.int64))
-            if (cand_arts is not None and model.use_artist_bias)
+            if cand_arts is not None
             else None
         )
-        vm = (ab >= 0) if ab is not None else None
+        # Always enforce padding mask independently of use_artist_bias (RET-03)
+        vm = (ab_raw >= 0) if ab_raw is not None else None
+        ab = ab_raw if (ab_raw is not None and model.use_artist_bias) else None
         out[i0:i1] = model(xb, cand_artist_ids=ab, valid_mask=vm).numpy().astype(np.float32)
     return out

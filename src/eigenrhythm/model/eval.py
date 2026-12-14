@@ -41,20 +41,30 @@ log = logging.getLogger(__name__)
 # ---------------------------------------------------------------- metrics
 
 
-def ndcg_at_k(scores: np.ndarray, gains: np.ndarray, k: int = 20) -> float:
+def _rank_desc_tiebreak(scores: np.ndarray, seed: int = 0) -> np.ndarray:
+    """Descending argsort with deterministic seeded tie-breaking for equal scores (RANK-02)."""
+    sc = np.asarray(scores, dtype=np.float64)
+    n = len(sc)
+    if n <= 1:
+        return np.arange(n, dtype=np.int64)
+    rng = np.random.default_rng(seed)
+    return np.lexsort((rng.random(n), -sc))
+
+
+def ndcg_at_k(scores: np.ndarray, gains: np.ndarray, k: int = 20, *, seed: int = 0) -> float:
     if gains.sum() <= 0:
         return float("nan")
-    order = np.argsort(-scores)[:k]
+    order = _rank_desc_tiebreak(scores, seed=seed)[:k]
     disc = 1 / np.log2(np.arange(2, k + 2))
     dcg = (gains[order] * disc[: len(order)]).sum()
     ideal = np.sort(gains)[::-1][:k]
     return float(dcg / (ideal * disc[: len(ideal)]).sum())
 
 
-def recall_at_k(scores: np.ndarray, rel: np.ndarray, k: int = 50) -> float:
+def recall_at_k(scores: np.ndarray, rel: np.ndarray, k: int = 50, *, seed: int = 0) -> float:
     if rel.sum() == 0:
         return float("nan")
-    top = np.argsort(-scores)[:k]
+    top = _rank_desc_tiebreak(scores, seed=seed)[:k]
     return float(rel[top].sum() / rel.sum())
 
 
@@ -145,19 +155,26 @@ def _load_optional_dora_store(cfg: Config, base_store, override: str | Path | No
 
 
 def pr_auc(scores: np.ndarray, labels: np.ndarray) -> float:
+    """Exact tie-grouped Average Precision (matches sklearn.metrics.average_precision_score, RANK-02)."""
     labels = np.asarray(labels, dtype=bool)
-    scores = np.asarray(scores, dtype=float)
+    scores = np.asarray(scores, dtype=np.float64)
     pos = int(labels.sum())
     if pos == 0 or pos == len(labels):
         return float("nan")
     order = np.argsort(-scores, kind="mergesort")
-    y = labels[order].astype(np.float64)
-    tp = np.cumsum(y)
-    prec = tp / np.arange(1, len(y) + 1)
-    return float((prec * y).sum() / pos)
+    s_desc = scores[order]
+    y_desc = labels[order].astype(np.float64)
+    distinct = np.flatnonzero(s_desc[1:] != s_desc[:-1])
+    thresh_idx = np.r_[distinct, len(y_desc) - 1]
+    tps = np.cumsum(y_desc)[thresh_idx]
+    fps = (1 + thresh_idx) - tps
+    prec = tps / np.maximum(tps + fps, 1e-12)
+    rec = tps / float(pos)
+    rec_prev = np.r_[0.0, rec[:-1]]
+    return float(np.sum((rec - rec_prev) * prec))
 
 
-def veto_metrics(scores: np.ndarray, is_play: np.ndarray, k: int = 20) -> dict:
+def veto_metrics(scores: np.ndarray, is_play: np.ndarray, k: int = 20, *, seed: int = 0) -> dict:
     """Evaluate skip-vs-play separation: higher `scores` = play, lower = skip."""
     is_play = np.asarray(is_play, dtype=bool)
     is_skip = ~is_play
@@ -166,7 +183,7 @@ def veto_metrics(scores: np.ndarray, is_play: np.ndarray, k: int = 20) -> dict:
     if n_skip == 0 or n_play == 0:
         return {"auc": float("nan"), "pr_auc": float("nan"), "skip_supp@20": float("nan"),
                 "n": int(len(scores)), "n_play": n_play, "n_skip": n_skip}
-    top_k = np.argsort(-scores)[: min(k, len(scores))]
+    top_k = _rank_desc_tiebreak(scores, seed=seed)[: min(k, len(scores))]
     skips_in_top = int(is_skip[top_k].sum())
     supp = 1.0 - (skips_in_top / max(1, min(k, n_skip)))
     return {
@@ -246,9 +263,11 @@ def cf_proj_cosine_scores(
     dual_weight: float = 0.0,
 ) -> np.ndarray:
     """Zero-head cosine in pure audio+stem CF-projected space (or dual-space [frozen, cf] when dual_weight > 0)."""
-    played = np.isfinite(lab.actr)
-    keys = [k for k, p in zip(lab.train_keys, played) if p and k in cf_map]
-    w = np.exp(lab.actr[played])
+    played_mask = np.isfinite(lab.actr) & np.array([k in cf_map for k in lab.train_keys], dtype=bool)
+    keys = [k for k, m in zip(lab.train_keys, played_mask) if m]
+    if not keys or not pool_keys:
+        return np.zeros(len(pool_keys), dtype=np.float32)
+    w = np.exp(lab.actr[played_mask])
     V_tr = np.stack([cf_map[k] for k in keys]).astype(np.float32)
     V_tr /= (np.linalg.norm(V_tr, axis=1, keepdims=True) + 1e-8)
     V_p = np.stack([cf_map[k] for k in pool_keys]).astype(np.float32)
@@ -311,9 +330,15 @@ def run_eval(cfg: Config, out: str = "docs/EVAL.md", variants: list[str] | None 
     lab = make_labels(cfg, uni, cutoff, include_feedback=False)
     tr_counts = {k: counts(k, 0, cutoff) for k in local}
     te_counts = {k: counts(k, cutoff, end) for k in uni.keys}
+    ql_plays_map = dict(zip(lab.train_keys, lab.ql_plays.tolist()))
+    ql_skips_map = dict(zip(lab.train_keys, lab.ql_skips.tolist()))
     pools = {
         "chrono/all": (local, np.array([np.log2(1 + te_counts[k]) for k in local])),
-        "chrono/new": ([k for k in local if tr_counts[k] == 0], None),
+        # PERS-01: exclude any track with pre-cutoff YTM/Last.fm OR Quod Libet plays/skips!
+        "chrono/new": (
+            [k for k in local if tr_counts[k] == 0 and ql_plays_map.get(k, 0) == 0 and ql_skips_map.get(k, 0) == 0],
+            None,
+        ),
     }
     pools["chrono/new"] = (pools["chrono/new"][0], np.array([np.log2(1 + te_counts[k]) for k in pools["chrono/new"][0]]))
     sticky = [k for k in prev if uni.plays.get(k) and uni.plays[k][0] >= cutoff]
@@ -326,6 +351,9 @@ def run_eval(cfg: Config, out: str = "docs/EVAL.md", variants: list[str] | None 
     art_has_play: set[str] = set()
     art_has_skip: set[str] = set()
     for k in local:
+        # PERS-01: strictly exclude any track that already appeared in pre-cutoff training plays or QL stats!
+        if tr_counts.get(k, 0) > 0 or ql_plays_map.get(k, 0) > 0 or ql_skips_map.get(k, 0) > 0:
+            continue
         q = uni.quodlibet.get(k)
         if not q:
             continue
@@ -493,7 +521,14 @@ def run_eval(cfg: Config, out: str = "docs/EVAL.md", variants: list[str] | None 
         del fu, ukw
         gc.collect()
         froz_u = frozen_vectors(store, all_uni_k, ref_keys=lab.train_keys)
-        item_vecs = np.concatenate([sc_u["emb"], 0.5 * froz_u[:, :256]], axis=1).astype(np.float32)
+        # RANK-02: project full [omar, mulan] frozen vectors via PCA instead of slicing raw [:256]
+        if len(froz_u) >= 8 and froz_u.shape[1] > 256:
+            from eigenrhythm.model.whitening import PCAWhitener
+            k_proj = min(256, len(froz_u) - 1, froz_u.shape[1])
+            froz_proj = PCAWhitener.fit(froz_u, k=k_proj, lam=1e-3, seed=7).transform(froz_u, l2_norm=True)
+        else:
+            froz_proj = froz_u
+        item_vecs = np.concatenate([sc_u["emb"], 0.5 * froz_proj], axis=1).astype(np.float32)
         gap_s = int(cfg.get("listening.session_gap_minutes", 30)) * 60
         tr_seq, te_seq = build_chronological_sequences(uni, k2i, cutoff=cutoff, session_gap_s=gap_s)
         sess_m, sess_train_info = train_session_encoder(item_vecs, tr_seq, device=dev)

@@ -28,8 +28,10 @@ def _extract_listen(rec: dict) -> tuple | None:
         return None
     album = (tm.get("release_name") or "").strip() or None
     info = tm.get("additional_info") or {}
-    rec_mbid = (info.get("recording_mbid") or rec.get("recording_msid") or "").strip() or None
-    rel_mbid = (info.get("release_mbid") or "").strip() or None
+    # ING-02: store ONLY genuine MusicBrainz recording_mbid (never MessyBrainz recording_msid!)
+    mbid_map = tm.get("mbid_mapping") or {}
+    rec_mbid = (info.get("recording_mbid") or mbid_map.get("recording_mbid") or "").strip() or None
+    rel_mbid = (info.get("release_mbid") or mbid_map.get("release_mbid") or "").strip() or None
     return (int(ts), artist, album, title, rec_mbid, rel_mbid, norm_artist(artist), norm_title(title))
 
 
@@ -67,9 +69,15 @@ def sync_api(
     user: str | None = None,
     pages: int = 0,
     count: int = 100,
+    backfill: bool = False,
+    max_ts: int | None = None,
     transport: httpx.BaseTransport | None = None,
 ) -> dict:
-    """Fetch listens from the public ListenBrainz API (`GET /1/user/{user}/listens`)."""
+    """Fetch listens from the public ListenBrainz API (`GET /1/user/{user}/listens`).
+
+    Set `backfill=True` (or pass explicit `max_ts`) to fetch historical listens older than the
+    oldest row already in SQLite without stopping on `newest_existing` (ING-02).
+    """
     username = (user or cfg.get("listenbrainz.user") or "").strip()
     if not username:
         return {"skipped": "listenbrainz.user not configured"}
@@ -80,10 +88,12 @@ def sync_api(
         headers["Authorization"] = f"Token {token}"
 
     con = connect(cfg.path("paths.db"))
-    newest_existing = con.execute("SELECT MAX(ts) FROM listenbrainz_listens").fetchone()[0]
+    newest_existing, oldest_existing = con.execute("SELECT MAX(ts), MIN(ts) FROM listenbrainz_listens").fetchone()
     inserted = 0
     fetched = 0
-    max_ts: int | None = None
+    cursor_max_ts: int | None = max_ts
+    if backfill and cursor_max_ts is None and oldest_existing is not None:
+        cursor_max_ts = int(oldest_existing)
     page = 0
 
     with httpx.Client(timeout=30, headers=headers, transport=transport) as client:
@@ -92,8 +102,8 @@ def sync_api(
             if pages and page > pages:
                 break
             params: dict = {"count": min(100, max(1, count))}
-            if max_ts is not None:
-                params["max_ts"] = max_ts
+            if cursor_max_ts is not None:
+                params["max_ts"] = cursor_max_ts
             r = client.get(f"{base}/user/{username}/listens", params=params)
             r.raise_for_status()
             payload = (r.json() or {}).get("payload") or {}
@@ -102,6 +112,7 @@ def sync_api(
                 break
             oldest_page_ts: int | None = None
             hit_existing = False
+            page_inserted = 0
             for rec in listens:
                 row = _extract_listen(rec)
                 if row is None:
@@ -110,7 +121,7 @@ def sync_api(
                 ts = row[0]
                 if oldest_page_ts is None or ts < oldest_page_ts:
                     oldest_page_ts = ts
-                if newest_existing is not None and ts <= newest_existing:
+                if not backfill and max_ts is None and newest_existing is not None and ts <= newest_existing:
                     hit_existing = True
                 cur = con.execute(
                     "INSERT OR IGNORE INTO listenbrainz_listens "
@@ -118,11 +129,14 @@ def sync_api(
                     "VALUES (?,?,?,?,?,?,?,?)",
                     row,
                 )
+                page_inserted += cur.rowcount
                 inserted += cur.rowcount
             con.commit()
             if hit_existing or oldest_page_ts is None or len(listens) < params["count"]:
                 break
-            max_ts = oldest_page_ts
+            if (backfill or max_ts is not None) and cursor_max_ts is not None and oldest_page_ts >= cursor_max_ts:
+                break
+            cursor_max_ts = oldest_page_ts
 
     total = con.execute("SELECT COUNT(*) FROM listenbrainz_listens").fetchone()[0]
     con.close()
