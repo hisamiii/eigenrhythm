@@ -388,10 +388,27 @@ def load_mtt_official_split(
         mtt_norm_arts = {norm_artist(a) for a in clip_artist.values() if a}
         bl_overlap = len(mtt_norm_arts & bl_arts)
 
+    tr_arts = {artist_ids[i] for i in tr}
+    va_arts = {artist_ids[i] for i in va}
+    te_arts = {artist_ids[i] for i in te}
+    unseen_te_idx = [int(i) for i in te if artist_ids[i] not in tr_arts]
+    artist_overlap_audit = {
+        "n_train_artists": len(tr_arts),
+        "n_val_artists": len(va_arts),
+        "n_test_artists": len(te_arts),
+        "overlap_train_val": len(tr_arts & va_arts),
+        "overlap_train_test": len(tr_arts & te_arts),
+        "overlap_val_test": len(va_arts & te_arts),
+        "n_test_artists_unseen_in_train": len(te_arts - tr_arts),
+        "n_test_clips_unseen_in_train": len(unseen_te_idx),
+        "n_test_clips_total": int(len(te)),
+    }
+
     split_hashes = {
         "train_clips_sha256": sha256_strings([clip_ids[i] for i in tr]),
         "val_clips_sha256": sha256_strings([clip_ids[i] for i in va]),
         "test_clips_sha256": sha256_strings([clip_ids[i] for i in te]),
+        "unseen_artist_test_clips_sha256": sha256_strings([clip_ids[i] for i in unseen_te_idx]),
         "tags_sha256": sha256_strings(tags),
     }
     audit = {
@@ -406,6 +423,7 @@ def load_mtt_official_split(
         "dropped_missing_or_corrupt": int(dropped_corrupt),
         "clip_overlap_check": overlap_rep,
         "folder_overlap_check": folder_rep,
+        "artist_overlap_audit": artist_overlap_audit,
         "wave3_blocklist_artist_overlap": int(bl_overlap),
     }
     return AudioProbeDataset(
@@ -423,24 +441,126 @@ def load_mtt_official_split(
     )
 
 
+def _normalize_jamendo_id(raw: str) -> str:
+    """Normalize Jamendo track/artist IDs across manifest and TSV conventions."""
+    s = str(raw or "").strip().lower()
+    for pfx in ("jamendo:", "jam_a:", "jam:", "artist_", "track_"):
+        if s.startswith(pfx):
+            s = s[len(pfx) :]
+    if s.isdigit():
+        return str(int(s))
+    return s
+
+
+def load_jamendo_excluded_ids(
+    data_dir: str | Path | None = None,
+    *,
+    extra_manifests: Sequence[str | Path] = (),
+) -> tuple[set[str], set[str]]:
+    """Collect Jamendo track_ids and artist_ids used in Wave-3/Phase-7 training manifests.
+
+    Strictly read-only. Prevents cross-shard artist leakage (since Jamendo shards by
+    `track_id % 100`, training artists from shards `00..19` also appear in shards `20..99`).
+    """
+    dd = resolve_data_dir(data_dir)
+    cand_paths: list[Path] = [
+        dd / "wave3_dataprep" / "wave3_audio_manifest.jsonl",
+        dd / "phase7_v12" / "fma_teachers" / "cc_manifest.json",
+    ] + [Path(p) for p in extra_manifests]
+
+    excl_tracks: set[str] = set()
+    excl_artists: set[str] = set()
+    for p in cand_paths:
+        if not p.exists():
+            continue
+        if p.suffix == ".jsonl":
+            with p.open("r", encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    if "jamendo" not in line and "jam_" not in line:
+                        continue
+                    try:
+                        rec = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    tid = _normalize_jamendo_id(rec.get("track_id", ""))
+                    aid = _normalize_jamendo_id(rec.get("artist_id", ""))
+                    if tid:
+                        excl_tracks.add(tid)
+                    if aid:
+                        excl_artists.add(aid)
+        elif p.suffix == ".json":
+            try:
+                raw = json.loads(p.read_text(encoding="utf-8"))
+            except json.JSONDecodeError:
+                continue
+            recs = raw if isinstance(raw, list) else raw.get("items", raw.get("records", []))
+            for rec in recs:
+                if not isinstance(rec, dict):
+                    continue
+                src = str(rec.get("source", "")).lower()
+                if "jamendo" not in src:
+                    continue
+                tid = _normalize_jamendo_id(rec.get("track_id", ""))
+                aid = _normalize_jamendo_id(rec.get("artist_id", ""))
+                if tid:
+                    excl_tracks.add(tid)
+                if aid:
+                    excl_artists.add(aid)
+    return excl_tracks, excl_artists
+
+
+def verify_jamendo_clean_against_excluded(
+    ds: AudioProbeDataset,
+    *,
+    exclude_track_ids: Sequence[str] | set[str] | frozenset[str] = (),
+    exclude_artist_ids: Sequence[str] | set[str] | frozenset[str] = (),
+) -> dict[str, Any]:
+    """Assert 0 kept Jamendo tracks or artists overlap training-manifest exclusions."""
+    et = {_normalize_jamendo_id(x) for x in exclude_track_ids if _normalize_jamendo_id(x)}
+    ea = {_normalize_jamendo_id(x) for x in exclude_artist_ids if _normalize_jamendo_id(x)}
+    bad_t = [cid for cid in ds.clip_ids if _normalize_jamendo_id(cid) in et]
+    bad_a = [aid for aid in ds.artist_ids if _normalize_jamendo_id(aid) in ea]
+    if bad_t or bad_a:
+        raise HardGateViolation(
+            f"MTG-Jamendo training leakage: {len(bad_t)} excluded track(s) and "
+            f"{len(bad_a)} excluded cross-shard artist clip(s) remained in dataset"
+        )
+    return {
+        "passed": True,
+        "excluded_track_overlap": 0,
+        "excluded_artist_overlap": 0,
+    }
+
+
 def load_jamendo_split0(
     jamendo_dir: str | Path,
     *,
     exclude_shards: frozenset[str] | set[str] = JAMENDO_TRAIN_USED_SHARDS,
-    exclude_track_ids: set[str] | None = None,
+    exclude_track_ids: set[str] | frozenset[str] | None = None,
+    exclude_artist_ids: set[str] | frozenset[str] | None = None,
+    check_audio_exists: bool = False,
+    min_audio_bytes: int = 1024,
 ) -> AudioProbeDataset:
-    """Load MTG-Jamendo Top-50 official split-0 TSVs with clean-shard leakage guard.
+    """Load MTG-Jamendo Top-50 official split-0 TSVs with clean-shard and artist-leak guard.
 
     By default excludes shards `00..19` (`phase7_v12` and `wave3` audio training shards)
-    so `encoder_v1`/`encoder_v2` probes remain strictly zero-leakage. Also enforces
-    zero track-ID and zero artist-ID overlap across train, val, and test splits.
+    AND supports `exclude_artist_ids` (since Jamendo shards by `track_id % 100`, training
+    artists from shards `00..19` also appear in shards `20..99`). Also enforces zero
+    track-ID and zero artist-ID overlap across train, val, and test splits.
     """
     root = Path(jamendo_dir)
     excl_sh = {f"{int(s):02d}" if str(s).isdigit() else str(s) for s in exclude_shards}
-    excl_tids = set(exclude_track_ids or ())
+    excl_tids = {_normalize_jamendo_id(x) for x in (exclude_track_ids or ()) if _normalize_jamendo_id(x)}
+    excl_aids = {_normalize_jamendo_id(x) for x in (exclude_artist_ids or ()) if _normalize_jamendo_id(x)}
+    audio_root = root / "audio" if (root / "audio").exists() else root
 
     parsed: dict[str, list[tuple[str, str, str, list[str]]]] = {}
     all_tags_set: set[str] = set()
+    dropped_shard = 0
+    dropped_track_excl = 0
+    dropped_artist_excl = 0
+    dropped_missing_audio = 0
+
     for split in ("train", "validation", "test"):
         tsv = root / f"autotagging_top50tags-{split}.tsv"
         if not tsv.exists():
@@ -457,9 +577,19 @@ def load_jamendo_split0(
                 rel = parts[3].strip()
                 shard = rel.split("/", 1)[0].zfill(2)
                 if shard in excl_sh:
+                    dropped_shard += 1
                     continue
-                if tid in excl_tids or f"jamendo:{tid}" in excl_tids:
+                if _normalize_jamendo_id(tid) in excl_tids:
+                    dropped_track_excl += 1
                     continue
+                if _normalize_jamendo_id(aid) in excl_aids:
+                    dropped_artist_excl += 1
+                    continue
+                if check_audio_exists:
+                    ap = audio_root / rel
+                    if not ap.exists() or ap.stat().st_size < int(min_audio_bytes):
+                        dropped_missing_audio += 1
+                        continue
                 tlist = [t.strip() for t in parts[5:] if t.strip()]
                 if not tlist:
                     continue
@@ -513,6 +643,12 @@ def load_jamendo_split0(
     audit = {
         "protocol": "mtg_jamendo_top50_split0",
         "excluded_shards": sorted(excl_sh),
+        "n_excluded_track_ids": len(excl_tids),
+        "n_excluded_artist_ids": len(excl_aids),
+        "dropped_shard": int(dropped_shard),
+        "dropped_excluded_track": int(dropped_track_excl),
+        "dropped_excluded_artist": int(dropped_artist_excl),
+        "dropped_missing_audio": int(dropped_missing_audio),
         "n_total_kept": len(clip_ids),
         "n_train": int(len(tr)),
         "n_val": int(len(va)),
@@ -521,7 +657,7 @@ def load_jamendo_split0(
         "track_overlap_check": track_ov,
         "artist_overlap_check": artist_ov,
     }
-    return AudioProbeDataset(
+    ds = AudioProbeDataset(
         name="mtg_jamendo_top50_split0",
         clip_ids=clip_ids,
         rel_paths=rel_paths,
@@ -534,6 +670,8 @@ def load_jamendo_split0(
         split_hashes=split_hashes,
         audit=audit,
     )
+    verify_jamendo_clean_against_excluded(ds, exclude_track_ids=excl_tids, exclude_artist_ids=excl_aids)
+    return ds
 
 
 def _l2_normalize_rows(x: np.ndarray, eps: float = 1e-8) -> np.ndarray:
@@ -642,49 +780,173 @@ def _decode_audio_stereo_24k(
     sample_rate: int = 24_000,
     chunk_samples: int = 360_000,
     n_chunks: int = 1,
-    target_rms_dbfs: float = -16.0,
 ) -> np.ndarray:
-    """Decode an audio file via `ffmpeg` to stereo `(n_chunks, 2, chunk_samples)` float32."""
-    cmd = [
-        "ffmpeg",
-        "-v",
-        "error",
-        "-i",
-        str(audio_path),
-        "-ac",
-        "2",
-        "-ar",
-        str(int(sample_rate)),
-        "-f",
-        "f32le",
-        "pipe:1",
-    ]
-    raw = subprocess.check_output(cmd, stderr=subprocess.DEVNULL)
-    wav = np.frombuffer(raw, dtype=np.float32)
-    if wav.size < 2:
-        return np.zeros((max(int(n_chunks), 1), 2, chunk_samples), dtype=np.float32)
-    n_frames = wav.size // 2
-    st = wav[: n_frames * 2].reshape(n_frames, 2).T.copy()  # (2, T)
+    """Decode raw stereo `(n_chunks, 2, chunk_samples)` float32 matching `load_stereo_audio`.
 
-    # RMS normalization matching EigenRhythm encoder frontend (-16 dBFS)
-    rms = float(np.sqrt(np.mean(st * st) + 1e-12))
-    target_rms = 10.0 ** (float(target_rms_dbfs) / 20.0)
-    if rms > 1e-6:
-        gain = min(target_rms / rms, 10.0)
-        st = np.clip(st * gain, -1.0, 1.0)
+    Passes raw decoded audio with zero pre-normalization or hard clipping so
+    `StereoMultiResFrontend` normalizes internally to -20 dBFS and preserves raw
+    `log_rms` in `aux_stats[..., 0]`.
+    """
+    from eigenrhythm.encoder_v1.datasets import _linear_resample_2d, load_stereo_audio
 
     k = max(int(n_chunks), 1)
+    if k == 1:
+        try:
+            t_wav = load_stereo_audio(
+                audio_path,
+                target_sr=int(sample_rate),
+                chunk_samples=int(chunk_samples),
+                random_crop=False,
+            )
+            return t_wav.numpy()[None, :, :].astype(np.float32)
+        except Exception:  # noqa: BLE001
+            pass
+
+    st: np.ndarray | None = None
+    try:
+        import soundfile as sf
+
+        y, sr = sf.read(str(audio_path), dtype="float32", always_2d=True)
+        if y.shape[0] > 0:
+            y2 = np.repeat(y, 2, axis=1) if y.shape[1] == 1 else y[:, :2]
+            wav = np.ascontiguousarray(y2.T, dtype=np.float32)
+            if int(sr) != int(sample_rate):
+                wav = _linear_resample_2d(wav, int(sr), int(sample_rate))
+            st = np.ascontiguousarray(wav, dtype=np.float32)
+    except Exception:  # noqa: BLE001
+        st = None
+
+    if st is None:
+        cmd = [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-i",
+            str(audio_path),
+            "-ac",
+            "2",
+            "-ar",
+            str(int(sample_rate)),
+            "-f",
+            "f32le",
+            "pipe:1",
+        ]
+        raw = subprocess.check_output(cmd, stderr=subprocess.DEVNULL)
+        wav_raw = np.frombuffer(raw, dtype=np.float32)
+        if wav_raw.size < 2:
+            return np.zeros((k, 2, chunk_samples), dtype=np.float32)
+        n_frames = wav_raw.size // 2
+        st = wav_raw[: n_frames * 2].reshape(n_frames, 2).T.copy()
+
+    n_frames = int(st.shape[1])
     if n_frames <= chunk_samples:
         padded = np.zeros((2, chunk_samples), dtype=np.float32)
         padded[:, :n_frames] = st
         return np.repeat(padded[None, :, :], k, axis=0)
 
     if k == 1:
-        start = max(0, (n_frames - chunk_samples) // 2)
+        start = (n_frames - chunk_samples) // 2
         return st[None, :, start : start + chunk_samples].astype(np.float32)
 
     starts = np.linspace(0, n_frames - chunk_samples, k, dtype=np.int64)
     return np.stack([st[:, int(s) : int(s) + chunk_samples] for s in starts], axis=0).astype(np.float32)
+
+
+def _extract_feat_norm_from_file(path: Path) -> tuple[np.ndarray, np.ndarray] | None:
+    """Extract `(feat_norm.weight, feat_norm.bias)` from a `.pt` checkpoint or `.npz` sidecar."""
+    if not path.exists():
+        return None
+    if path.suffix == ".npz":
+        with np.load(path, allow_pickle=False) as d:
+            for wk, bk in (
+                ("frontend.feat_norm.weight", "frontend.feat_norm.bias"),
+                ("feat_norm.weight", "feat_norm.bias"),
+                ("feat_norm_weight", "feat_norm_bias"),
+            ):
+                if wk in d.files and bk in d.files:
+                    return np.asarray(d[wk], dtype=np.float32), np.asarray(d[bk], dtype=np.float32)
+        return None
+    if path.suffix in (".pt", ".pth", ".ckpt"):
+        ck = torch.load(path, map_location="cpu", weights_only=False)
+        sd = ck.get("model", ck.get("state_dict", ck)) if isinstance(ck, dict) else {}
+        if not isinstance(sd, dict):
+            return None
+        for wk, bk in (
+            ("frontend.feat_norm.weight", "frontend.feat_norm.bias"),
+            ("feat_norm.weight", "feat_norm.bias"),
+        ):
+            if wk in sd and bk in sd:
+                w = sd[wk].detach().cpu().numpy().astype(np.float32)
+                b = sd[bk].detach().cpu().numpy().astype(np.float32)
+                return w, b
+    return None
+
+
+def _load_frontend_for_onnx(
+    onnx_path: Path,
+    *,
+    frontend_ckpt: str | Path | None = None,
+    allow_untrained_frontend: bool = False,
+) -> tuple[Any, dict[str, Any]]:
+    """Build `StereoMultiResFrontend` for `(feats, aux_stats)` ONNX graphs with trained `feat_norm`."""
+    from eigenrhythm.encoder_v1.frontend import StereoMultiResFrontend
+
+    frontend = StereoMultiResFrontend().eval()
+    candidates: list[Path] = []
+    if frontend_ckpt is not None:
+        cp = Path(frontend_ckpt)
+        if not cp.exists():
+            raise FileNotFoundError(f"Frontend checkpoint/sidecar not found: {cp}")
+        candidates.append(cp)
+    else:
+        stem = onnx_path.stem
+        parent = onnx_path.parent
+        candidates.extend(
+            [
+                parent / f"{stem}_frontend.npz",
+                parent / f"{stem}_frontend.pt",
+                parent / f"{stem}.pt",
+                parent / "frontend.npz",
+                parent / "frontend.pt",
+            ]
+        )
+
+    for cand in candidates:
+        pair = _extract_feat_norm_from_file(cand)
+        if pair is not None:
+            w, b = pair
+            if w.shape != tuple(frontend.feat_norm.weight.shape) or b.shape != tuple(frontend.feat_norm.bias.shape):
+                raise ValueError(
+                    f"Frontend feat_norm shape mismatch in {cand}: got {w.shape}/{b.shape}, "
+                    f"expected {tuple(frontend.feat_norm.weight.shape)}"
+                )
+            with torch.no_grad():
+                frontend.feat_norm.weight.copy_(torch.from_numpy(w))
+                frontend.feat_norm.bias.copy_(torch.from_numpy(b))
+            return frontend, {
+                "frontend_weights_loaded": True,
+                "frontend_source": str(cand),
+                "allow_untrained_frontend": False,
+            }
+
+    if allow_untrained_frontend:
+        log.warning(
+            "Running (feats, aux_stats) ONNX %s with UNTRAINED StereoMultiResFrontend feat_norm "
+            "(allowed explicitly for smoke tests only)",
+            onnx_path.name,
+        )
+        return frontend, {
+            "frontend_weights_loaded": False,
+            "frontend_source": None,
+            "allow_untrained_frontend": True,
+        }
+
+    raise ValueError(
+        f"ONNX model {onnx_path} expects external (feats, aux_stats) inputs, but no trained "
+        f"frontend.feat_norm weights were found (checked {[str(c) for c in candidates]}). "
+        f"Pass --frontend-ckpt pointing to a matching .pt/.npz with frontend.feat_norm weights, "
+        f"or pass --allow-untrained-frontend for smoke tests only."
+    )
 
 
 def extract_embeddings_from_onnx(
@@ -699,12 +961,16 @@ def extract_embeddings_from_onnx(
     chunk_seconds: int = 15,
     n_chunks: int = 1,
     batch_size: int = 16,
+    max_ort_batch: int = 32,
+    frontend_ckpt: str | Path | None = None,
+    allow_untrained_frontend: bool = False,
     intra_threads: int | None = None,
 ) -> tuple[np.ndarray, dict[str, Any]]:
     """Extract frozen track embeddings from an `encoder_v1`/`encoder_v2` ONNX model.
 
-    Plugin hook (`--encoder-onnx`) supporting `mulan_emb`, `cf_emb`, `stream_compact`,
-    or `concat` (concatenation of `mulan_emb`, `cf_emb`, and mean-pooled `stream_compact`).
+    Plugin hook (`--encoder-onnx`) supporting `mulan_emb`, `clap2_emb`, `cf_emb`,
+    `stream_compact`, or `concat`. Sub-batches ORT calls so effective batch size never
+    exceeds `max_ort_batch` (`32`, matching `export_onnx.py` `Dim("batch", max=32)`).
     """
     import onnxruntime as ort
 
@@ -728,10 +994,14 @@ def extract_embeddings_from_onnx(
 
     use_frontend_inputs = set(in_names) >= {"feats", "aux_stats"}
     frontend: Any = None
+    frontend_meta: dict[str, Any] = {"external_frontend": False}
     if use_frontend_inputs:
-        from eigenrhythm.encoder_v1.frontend import StereoMultiResFrontend
-
-        frontend = StereoMultiResFrontend().eval()
+        frontend, fm = _load_frontend_for_onnx(
+            p,
+            frontend_ckpt=frontend_ckpt,
+            allow_untrained_frontend=allow_untrained_frontend,
+        )
+        frontend_meta = {"external_frontend": True, **fm}
 
     if output_name == "concat":
         req_outs = [o for o in ("mulan_emb", "clap2_emb", "cf_emb", "stream_compact") if o in avail_outs]
@@ -745,41 +1015,51 @@ def extract_embeddings_from_onnx(
     chunk_samples = int(sample_rate) * int(chunk_seconds)
     audio_root = Path(audio_dir)
     n_items = len(rel_paths)
+    k_chunks = max(int(n_chunks), 1)
+    ort_cap = max(1, int(max_ort_batch))
+    # Ensure clips_per_batch * k_chunks <= max_ort_batch (32) whenever k_chunks <= max_ort_batch
+    eff_clip_bs = max(1, min(max(int(batch_size), 1), ort_cap // k_chunks if k_chunks <= ort_cap else 1))
     embs_list: list[np.ndarray] = []
     t0 = time.perf_counter()
     ort_ms_total = 0.0
 
-    for b0 in range(0, n_items, max(int(batch_size), 1)):
-        b_paths = rel_paths[b0 : b0 + batch_size]
+    for b0 in range(0, n_items, eff_clip_bs):
+        b_paths = rel_paths[b0 : b0 + eff_clip_bs]
         chunks = [
             _decode_audio_stereo_24k(
                 audio_root / rp,
                 sample_rate=sample_rate,
                 chunk_samples=chunk_samples,
-                n_chunks=n_chunks,
+                n_chunks=k_chunks,
             )
             for rp in b_paths
         ]
-        # (B, n_chunks, 2, T) -> (B * n_chunks, 2, T)
+        # (B, n_chunks, 2, T) -> (B * n_chunks, 2, T); sub-batch to <= max_ort_batch
         nb = len(chunks)
         x_in = np.concatenate(chunks, axis=0).astype(np.float32)
-        t_ort = time.perf_counter()
-        if use_frontend_inputs:
-            with torch.no_grad():
-                feats_t, aux_t = frontend(torch.from_numpy(x_in))
-            feed = {
-                "feats": feats_t.numpy().astype(np.float32),
-                "aux_stats": aux_t.numpy().astype(np.float32),
-            }
-        else:
-            feed = {in_names[0]: x_in}
-        outs = sess.run(req_outs, feed)
-        ort_ms_total += (time.perf_counter() - t_ort) * 1000.0
+        sub_outs_accum: list[list[np.ndarray]] = [[] for _ in req_outs]
+        for s0 in range(0, len(x_in), ort_cap):
+            x_sub = x_in[s0 : s0 + ort_cap]
+            t_ort = time.perf_counter()
+            if use_frontend_inputs:
+                with torch.no_grad():
+                    feats_t, aux_t = frontend(torch.from_numpy(x_sub))
+                feed = {
+                    "feats": feats_t.numpy().astype(np.float32),
+                    "aux_stats": aux_t.numpy().astype(np.float32),
+                }
+            else:
+                feed = {in_names[0]: x_sub}
+            outs_sub = sess.run(req_outs, feed)
+            ort_ms_total += (time.perf_counter() - t_ort) * 1000.0
+            for oi, arr in enumerate(outs_sub):
+                sub_outs_accum[oi].append(arr)
 
         parts = []
-        for arr in outs:
+        for acc in sub_outs_accum:
+            arr = np.concatenate(acc, axis=0) if len(acc) > 1 else acc[0]
             pooled = _pool_embedding_tensor(arr)  # (B * n_chunks, D)
-            pooled = pooled.reshape(nb, max(int(n_chunks), 1), -1).mean(axis=1)
+            pooled = pooled.reshape(nb, k_chunks, -1).mean(axis=1)
             parts.append(_l2_normalize_rows(pooled))
         embs_list.append(_l2_normalize_rows(np.concatenate(parts, axis=1)))
 
@@ -792,7 +1072,9 @@ def extract_embeddings_from_onnx(
         "n_clips": n_items,
         "dim": int(embs.shape[1]) if embs.ndim == 2 else 0,
         "chunk_seconds": int(chunk_seconds),
-        "n_chunks": int(n_chunks),
+        "n_chunks": int(k_chunks),
+        "max_ort_batch": int(ort_cap),
+        **frontend_meta,
         "wall_seconds": round(wall_s, 3),
         "ort_ms_per_clip": round(ort_ms_total / max(n_items, 1), 3),
         "total_ms_per_clip": round((wall_s * 1000.0) / max(n_items, 1), 3),
@@ -953,6 +1235,7 @@ def evaluate_audio_linear_probe(
     test_idx: np.ndarray,
     *,
     model_name: str,
+    artist_ids: Sequence[str] | None = None,
     probe_type: str = "logistic",
     reg_grid: Sequence[float] = (1e-4, 3e-4, 1e-3, 3e-3, 1e-2, 3e-2, 1e-1),
     n_boot: int = 200,
@@ -963,8 +1246,9 @@ def evaluate_audio_linear_probe(
 ) -> dict[str, Any]:
     """Fit frozen-embedding linear probe strictly on train, tune on val, test once.
 
-    Wires Gate 1 (`assert_zero_leakage`) and Gate 3 (`assert_beats_placebo_and_null`)
-    from `eigenrhythm.bench.eval_harness`.
+    Wires Gate 1 (`assert_zero_leakage`) directly onto the real probe fit path and
+    Gate 3 (`assert_beats_placebo_and_null`) from `eigenrhythm.bench.eval_harness`.
+    When `artist_ids` is provided, also evaluates the strictly unseen-in-train test artist slice.
     """
     t0 = time.perf_counter()
     Xf = _l2_normalize_rows(np.asarray(X, dtype=np.float32))
@@ -1006,6 +1290,26 @@ def evaluate_audio_linear_probe(
     m_te = _multilabel_auc_pr(sc_te, Yf[te])
     ci_te = _bootstrap_multilabel_ci(sc_te, Yf[te], n_boot=n_boot, seed=seed)
 
+    unseen_artist_test: dict[str, Any] | None = None
+    if artist_ids is not None and len(artist_ids) == len(Xf):
+        tr_arts = {str(artist_ids[i]) for i in tr}
+        unseen_mask = np.asarray([str(artist_ids[i]) not in tr_arts for i in te], dtype=bool)
+        if int(unseen_mask.sum()) >= 4:
+            sc_u = sc_te[unseen_mask]
+            y_u = Yf[te][unseen_mask]
+            m_u = _multilabel_auc_pr(sc_u, y_u)
+            ci_u = _bootstrap_multilabel_ci(sc_u, y_u, n_boot=n_boot, seed=seed + 17)
+            unseen_arts = {str(artist_ids[int(te[j])]) for j in np.flatnonzero(unseen_mask)}
+            unseen_artist_test = {
+                "n_clips": int(unseen_mask.sum()),
+                "n_artists": len(unseen_arts),
+                "n_valid_tags": int(m_u["n_valid_tags"]),
+                "macro_roc_auc": ci_u["macro_roc_auc"],
+                "macro_pr_auc": ci_u["macro_pr_auc"],
+                "micro_roc_auc": round(m_u["micro_roc_auc"], 5),
+                "micro_pr_auc": round(m_u["micro_pr_auc"], 5),
+            }
+
     # Controls: param=0 prior placebo (W=0 -> constant per-tag train prevalence) & label-shuffle null
     prior = Yf[tr].mean(axis=0, keepdims=True)
     sc_placebo = np.broadcast_to(prior, (len(te), Yf.shape[1])).astype(np.float32)
@@ -1015,17 +1319,17 @@ def evaluate_audio_linear_probe(
     for ni in range(max(int(n_null), 1)):
         rng_n = np.random.default_rng(int(seed) + 1000 + ni)
         perm = rng_n.permutation(len(tr))
-        mu_n, sd_n, W_n, b_n = _fit_ridge_probe_train_only(Xf[tr], Yf[tr][perm], max(best_reg, 1e-2))
+        mu_n, sd_n, W_n, b_n = _fit_one(Xf[tr], Yf[tr][perm], best_reg)
         sc_n = _predict(Xf[te], mu_n, sd_n, W_n, b_n)
         null_rocs.append(float(_multilabel_auc_pr(sc_n, Yf[te])["macro_roc_auc"]))
 
-    # Gate 1 (zero leakage): perturbing val+test rows must produce 0.0 diff on train artifacts
+    # Gate 1 (zero leakage): wire directly to the REAL `_fit_one` probe fit path
     held_mask = np.ones(len(Xf), dtype=bool)
     held_mask[tr] = False
 
     def _fit_artifact_fn(data: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
         t_idx = np.flatnonzero(~held_mask)
-        mu_a, sd_a, W_a, b_a = _fit_ridge_probe_train_only(data["X"][t_idx], data["Y"][t_idx], best_reg)
+        mu_a, sd_a, W_a, b_a = _fit_one(data["X"][t_idx], data["Y"][t_idx], best_reg)
         return {"mu": mu_a, "sd": sd_a, "W": W_a, "b": b_a}
 
     gates_rep: dict[str, Any] | None = None
@@ -1062,6 +1366,7 @@ def evaluate_audio_linear_probe(
         "test_macro_pr_auc": ci_te["macro_pr_auc"],
         "test_micro_roc_auc": round(m_te["micro_roc_auc"], 5),
         "test_micro_pr_auc": round(m_te["micro_pr_auc"], 5),
+        "unseen_artist_test": unseen_artist_test,
         "placebo_prior_roc_auc": round(placebo_roc, 5),
         "null_shuffle_roc_auc_mean": round(float(np.mean(null_rocs)), 5),
         "val_curve": val_curve,
@@ -1592,6 +1897,131 @@ def _build_stage2_candidates_and_features(
     return {"C": C, "A": A, "X": X, "Y": Y, "pure_aud": pure_aud}
 
 
+def fit_coldstart_bg_grams(
+    view_embs: dict[str, np.ndarray],
+    held_track_mask: np.ndarray,
+) -> dict[str, np.ndarray]:
+    """Fit per-view background Gram matrices strictly on non-held tracks (`~held_track_mask`)."""
+    keep = ~np.asarray(held_track_mask, dtype=bool)
+    n_keep = max(int(keep.sum()), 1)
+    return {
+        vn: (E[keep].astype(np.float64).T @ E[keep].astype(np.float64)) / float(n_keep)
+        for vn, E in view_embs.items()
+    }
+
+
+def fit_coldstart_train_pop_log(
+    user_track_counts: np.ndarray,
+    held_user_mask: np.ndarray,
+) -> np.ndarray:
+    """Fit external-train-only log popularity strictly from non-held users (`~held_user_mask`)."""
+    keep = ~np.asarray(held_user_mask, dtype=bool)
+    tr_pop = np.asarray(user_track_counts[keep], dtype=np.float64).sum(axis=0)
+    return np.log1p(np.maximum(tr_pop, 0.0)).astype(np.float32)
+
+
+def fit_coldstart_s2_scaler(
+    raw_X_all: np.ndarray,
+    held_user_mask: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Fit Stage-2 feature StandardScaler strictly on raw unscaled non-held user features."""
+    keep = ~np.asarray(held_user_mask, dtype=bool)
+    tr_x = np.asarray(raw_X_all[keep], dtype=np.float32)
+    mu = tr_x.mean(axis=(0, 1), keepdims=True).astype(np.float32)
+    sd = np.maximum(tr_x.std(axis=(0, 1), keepdims=True), 1e-6).astype(np.float32)
+    return mu, sd
+
+
+def _build_user_track_count_matrix(
+    users: Sequence[dict[str, Any]],
+    n_tracks: int,
+) -> np.ndarray:
+    """Build `(U, N)` float32 user-track interaction matrix for real Gate-1 popularity checks."""
+    mat = np.zeros((len(users), int(n_tracks)), dtype=np.float32)
+    for ui, u in enumerate(users):
+        for t in u["seed_tracks"]:
+            mat[ui, int(t)] += 1.0
+        for t in u["target_tracks"]:
+            mat[ui, int(t)] += 1.0
+    return mat
+
+
+def verify_coldstart_hard_gates(
+    *,
+    view_embs: dict[str, np.ndarray],
+    arts: np.ndarray,
+    zero_train_artist_mask: np.ndarray,
+    user_track_counts: np.ndarray,
+    raw_X_all: np.ndarray,
+    n_train_users: int,
+    scores: np.ndarray,
+    pools_te: Sequence[np.ndarray],
+    candidate_ndcg: float,
+    baseline_ndcg: float,
+    placebo_ndcg: float,
+    null_ndcgs: Sequence[float],
+    null_chance: float | None = None,
+    null_tol: float = 0.05,
+    seed: int = 42,
+) -> dict[str, Any]:
+    """Production `eval_harness` hard-gate verifier for Axis-2 cold-start models.
+
+    Wires Gate 1 (`assert_zero_leakage`) directly onto the real `fit_coldstart_train_pop_log`,
+    `fit_coldstart_s2_scaler` (on raw unscaled `raw_X_all`), and `fit_coldstart_bg_grams`
+    (on held-out `zero_train_artist_mask`) fit paths, plus Gate 2 (`assert_depth_variance_flat`)
+    and Gate 3 (`assert_beats_placebo_and_null`).
+    """
+    held_user_mask = np.zeros(len(raw_X_all), dtype=bool)
+    held_user_mask[int(n_train_users) :] = True
+    held_track_mask = np.asarray(zero_train_artist_mask, dtype=bool)[arts]
+
+    def _fit_real_user_artifacts(data: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
+        pop_log = fit_coldstart_train_pop_log(data["user_track_counts"], held_user_mask)
+        mu, sd = fit_coldstart_s2_scaler(data["raw_X_all"], held_user_mask)
+        return {"train_track_pop_log": pop_log, "s2_scaler_mean": mu, "s2_scaler_std": sd}
+
+    user_gate_rep = run_hard_gates(
+        zero_leakage={
+            "fit_fn": _fit_real_user_artifacts,
+            "clean_data": {"user_track_counts": user_track_counts, "raw_X_all": raw_X_all},
+            "held_mask": held_user_mask,
+            "atol": 1e-6,
+            "seed": int(seed),
+        },
+        depth_variance={
+            "scores": scores,
+            "track_artist_id": arts,
+            "unseen_masks": pools_te,
+            "max_ratio": 1.05,
+            "fallback_to_max_depth": True,
+        },
+        placebo_and_null={
+            "candidate_score": float(candidate_ndcg),
+            "baseline_score": float(baseline_ndcg),
+            "placebo_score": float(placebo_ndcg),
+            "null_scores": list(null_ndcgs),
+            "null_chance": null_chance,
+            "null_tol": float(null_tol),
+            "min_delta": 1e-4,
+        },
+    )
+
+    # Also enforce Gate 1 directly on the background Gram fit over held zero-train artists
+    if np.any(held_track_mask) and np.any(~held_track_mask):
+        bg_gate_rep = run_hard_gates(
+            zero_leakage={
+                "fit_fn": lambda embs_d: fit_coldstart_bg_grams(embs_d, held_track_mask),
+                "clean_data": view_embs,
+                "held_mask": held_track_mask,
+                "atol": 1e-6,
+                "seed": int(seed) + 1,
+            }
+        )
+        user_gate_rep["gates"]["zero_leakage_bg_grams"] = bg_gate_rep["gates"]["zero_leakage"]
+
+    return user_gate_rep
+
+
 def load_sealed_spotify_mpd_context(
     split_dir: str | Path,
     data_dir: str | Path | None = None,
@@ -1659,23 +2089,17 @@ def load_sealed_spotify_mpd_context(
     neutral_emb = _l2_normalize_rows(np.concatenate([view_embs[k][:, :256] for k in sorted(view_embs)], axis=1))
 
     # Zero-leakage background Gram fitted strictly on tracks of non-zero-train artists
-    bg_mask = ~zero_train_artist_mask[arts]
-    if int(bg_mask.sum()) < 64:
-        bg_mask = np.ones(len(arts), dtype=bool)
-    bg_grams = {
-        vn: (E[bg_mask].astype(np.float64).T @ E[bg_mask].astype(np.float64)) / float(max(int(bg_mask.sum()), 1))
-        for vn, E in view_embs.items()
-    }
+    held_track_mask = zero_train_artist_mask[arts]
+    if int((~held_track_mask).sum()) < 64:
+        held_track_mask = np.zeros(len(arts), dtype=bool)
+    bg_grams = fit_coldstart_bg_grams(view_embs, held_track_mask)
 
     # Zero-leakage external-train-only popularity (strictly from train_users!)
-    n_tracks = len(arts)
-    tr_pop = np.zeros(n_tracks, dtype=np.float64)
-    for u in tr_users:
-        for t in u["seed_tracks"]:
-            tr_pop[int(t)] += 1.0
-        for t in u["target_tracks"]:
-            tr_pop[int(t)] += 1.0
-    train_track_pop_log = np.log1p(tr_pop).astype(np.float32)
+    all_users = tr_users + va_users + te_users
+    user_track_counts = _build_user_track_count_matrix(all_users, len(arts))
+    held_user_mask = np.zeros(len(all_users), dtype=bool)
+    held_user_mask[len(tr_users) :] = True
+    train_track_pop_log = fit_coldstart_train_pop_log(user_track_counts, held_user_mask)
 
     pools_tr = _unseen_artist_pools(tr_users, arts)
     pools_va = _unseen_artist_pools(va_users, arts)
@@ -1754,9 +2178,11 @@ def load_sealed_spotify_mpd_context(
         te_users, pools_te, base_s1_te, vt_te, va_te, view_embs, arts, train_track_pop_log, top_k=top_k, include_train_pop=include_train_pop
     )
 
-    # Fit feature StandardScaler strictly on train_users X_tr!
-    x_mu = s2_tr["X"].mean(axis=(0, 1), keepdims=True).astype(np.float32)
-    x_sd = np.maximum(s2_tr["X"].std(axis=(0, 1), keepdims=True), 1e-6).astype(np.float32)
+    # Preserve raw unscaled Stage-2 features for genuine Gate 1 scaler leakage checks
+    raw_X_all = np.concatenate([s2_tr["X"], s2_va["X"], s2_te["X"]], axis=0).copy()
+
+    # Fit feature StandardScaler strictly on raw train_users X_tr!
+    x_mu, x_sd = fit_coldstart_s2_scaler(raw_X_all, held_user_mask)
     for pack in (s2_tr, s2_va, s2_te):
         pack["X"] = np.clip((pack["X"] - x_mu) / x_sd, -8.0, 8.0).astype(np.float32)
 
@@ -1768,6 +2194,8 @@ def load_sealed_spotify_mpd_context(
         "neutral_emb": neutral_emb,
         "view_embs": view_embs,
         "bg_grams": bg_grams,
+        "user_track_counts": user_track_counts,
+        "raw_X_all": raw_X_all,
         "train_track_pop_log": train_track_pop_log,
         "stage1_weights": best_w,
         "train_users": tr_users,
@@ -2064,76 +2492,81 @@ def run_external_coldstart_suite(
     ens_res_peak["model"] = "w2a_unified_ensemble_peak"
     results.append(ens_res_peak)
 
-    # 4. Run consolidated `eval_harness.run_hard_gates` on the external ruler
-    # Gate 1 (zero leakage across user partition): perturbing val+test user features/pop must
-    # yield 0.0 diff on external-train-only popularity and Stage-2 feature scaler.
-    all_X = np.concatenate([ctx["train_ctx"]["X_tr"], ctx["val_eval_ctx"]["X"], ctx["test_eval_ctx"]["X"]], axis=0)
-    held_user_mask = np.zeros(len(all_X), dtype=bool)
-    held_user_mask[len(ctx["train_ctx"]["X_tr"]) :] = True
-
-    def _fit_user_artifacts(data: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
-        tr_x = data["X"][~held_user_mask]
-        return {
-            "scaler_mean": tr_x.mean(axis=(0, 1)),
-            "scaler_std": np.maximum(tr_x.std(axis=(0, 1)), 1e-6),
+    # 4. Compute genuine Stage-2 shuffled-y_tr null (train Stage-2 ranker on permuted y_tr)
+    stage2_null_ndcgs: list[float] = []
+    y_tr_orig = ctx["train_ctx"]["y_tr"]
+    for ns in range(2):
+        rng_ns = np.random.default_rng(int(seed) + 900 + ns)
+        y_shuf = np.empty_like(y_tr_orig)
+        for ui in range(len(y_tr_orig)):
+            y_shuf[ui] = y_tr_orig[ui, rng_ns.permutation(y_tr_orig.shape[1])]
+        null_train_ctx = {
+            "X_tr": ctx["train_ctx"]["X_tr"],
+            "y_tr": y_shuf,
+            "cand_arts_tr": ctx["train_ctx"]["cand_arts_tr"],
+            "pure_aud_tr": ctx["train_ctx"]["pure_aud_tr"],
         }
+        null_kw = {
+            **common_kw,
+            "epochs": min(int(epochs), 12),
+            "audio_corr_penalty": 0.0,
+            "seed": int(seed) + 900 + ns,
+        }
+        torch.manual_seed(int(seed) + 900 + ns)
+        null_pl = Stage2RankerPlugin(
+            f"null_stage2_shuf_{ns}",
+            MiniWHALERanker(F, d_emb=32, n_fm=16, dropout=0.15),
+            train_kwargs=null_kw,
+            device=str(dev),
+        )
+        null_pl.fit(null_train_ctx)
+        sc_null_s2 = _resolve_scores_full(null_pl.score(ctx["test_eval_ctx"]), ctx["test_eval_ctx"], alpha=0.85)
+        nd_s2 = [
+            extended_rank_metrics(_rank_top(sc_null_s2[i], pools_te[i], arts, 20, 2), te_users[i]["target_tracks"])["ndcg@20"]
+            for i in range(U_te)
+        ]
+        stage2_null_ndcgs.append(float(np.mean(nd_s2)))
+    stage2_null_mean = float(np.mean(stage2_null_ndcgs))
 
+    # 5. Run consolidated `eval_harness.run_hard_gates` via production verifier
     ens_full_te = _resolve_scores_full(_ens_score(ctx["test_eval_ctx"]), ctx["test_eval_ctx"], alpha=0.85)
     ens_nd = float(ens_res_cap2["cold_ndcg@20"]["mean"])
     s1_nd = float(s1_res["cold_ndcg@20"]["mean"])
     pl_nd = float(placebo_s2_res["cold_ndcg@20"]["mean"])
     rand_nd = float(rand_res["cold_ndcg@20"]["mean"])
 
-    # Gate 3 checks Stage-1 vs random/null AND Wave-2A Unified vs Stage-1/placebo/null
-    gate_s1 = run_hard_gates(
-        zero_leakage={
-            "fit_fn": _fit_user_artifacts,
-            "clean_data": {"X": all_X},
-            "held_mask": held_user_mask,
-            "atol": 1e-6,
-            "seed": int(seed),
-        },
-        depth_variance={
-            "scores": ctx["base_s1_te"],
-            "track_artist_id": arts,
-            "unseen_masks": pools_te,
-            "max_ratio": 1.05,
-            "fallback_to_max_depth": True,
-        },
-        placebo_and_null={
-            "candidate_score": s1_nd,
-            "baseline_score": rand_nd,
-            "placebo_score": rand_nd,
-            "null_scores": null_ndcgs,
-            "null_chance": rand_nd,
-            "null_tol": 0.05,
-            "min_delta": 1e-4,
-        },
+    gate_s1 = verify_coldstart_hard_gates(
+        view_embs=ctx["view_embs"],
+        arts=arts,
+        zero_train_artist_mask=ctx["zero_train_artist_mask"],
+        user_track_counts=ctx["user_track_counts"],
+        raw_X_all=ctx["raw_X_all"],
+        n_train_users=len(ctx["train_users"]),
+        scores=ctx["base_s1_te"],
+        pools_te=pools_te,
+        candidate_ndcg=s1_nd,
+        baseline_ndcg=rand_nd,
+        placebo_ndcg=rand_nd,
+        null_ndcgs=null_ndcgs,
+        null_chance=rand_nd,
+        null_tol=0.05,
+        seed=int(seed),
     )
-    gate_w2a = run_hard_gates(
-        zero_leakage={
-            "fit_fn": _fit_user_artifacts,
-            "clean_data": {"X": all_X},
-            "held_mask": held_user_mask,
-            "atol": 1e-6,
-            "seed": int(seed),
-        },
-        depth_variance={
-            "scores": ens_full_te,
-            "track_artist_id": arts,
-            "unseen_masks": pools_te,
-            "max_ratio": 1.05,
-            "fallback_to_max_depth": True,
-        },
-        placebo_and_null={
-            "candidate_score": ens_nd,
-            "baseline_score": s1_nd,
-            "placebo_score": pl_nd,
-            "null_scores": null_ndcgs,
-            "null_chance": rand_nd,
-            "null_tol": 0.05,
-            "min_delta": 1e-4,
-        },
+    gate_w2a = verify_coldstart_hard_gates(
+        view_embs=ctx["view_embs"],
+        arts=arts,
+        zero_train_artist_mask=ctx["zero_train_artist_mask"],
+        user_track_counts=ctx["user_track_counts"],
+        raw_X_all=ctx["raw_X_all"],
+        n_train_users=len(ctx["train_users"]),
+        scores=ens_full_te,
+        pools_te=pools_te,
+        candidate_ndcg=ens_nd,
+        baseline_ndcg=s1_nd,
+        placebo_ndcg=pl_nd,
+        null_ndcgs=stage2_null_ndcgs,
+        null_chance=None,
+        seed=int(seed),
     )
 
     return {
@@ -2142,7 +2575,8 @@ def run_external_coldstart_suite(
         "manifest": ctx["manifest"],
         "stage1_weights": ctx["stage1_weights"],
         "placebo_stage2_zero_delta_ndcg@20": round(pl_nd, 5),
-        "label_shuffle_null_ndcg@20_mean": round(null_mean, 5),
+        "label_shuffle_null_stage1_ndcg@20_mean": round(null_mean, 5),
+        "label_shuffle_null_stage2_ndcg@20_mean": round(stage2_null_mean, 5),
         "results": results,
         "hard_gates": {
             "stage1_multi_audio": gate_s1,

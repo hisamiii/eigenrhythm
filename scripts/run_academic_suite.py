@@ -43,6 +43,7 @@ from eigenrhythm.bench.academic_suite import (  # noqa: E402
     evaluate_audio_linear_probe,
     extract_embeddings_from_onnx,
     load_embeddings_npz,
+    load_jamendo_excluded_ids,
     load_jamendo_split0,
     load_mtt_official_split,
     load_wave3_blocklist_ro,
@@ -246,7 +247,13 @@ def _load_audio_dataset(args: argparse.Namespace, data_dir: Path) -> tuple[Audio
         return ds, mtt_dir / "mp3"
     if args.dataset == "jamendo_top50":
         jdir = Path(args.jamendo_dir) if args.jamendo_dir else (data_dir / "academic_suite" / "jamendo")
-        ds = load_jamendo_split0(jdir)
+        excl_t, excl_a = load_jamendo_excluded_ids(data_dir)
+        ds = load_jamendo_split0(
+            jdir,
+            exclude_track_ids=excl_t,
+            exclude_artist_ids=excl_a,
+            check_audio_exists=not args.skip_audio_check,
+        )
         return ds, jdir / "audio"
     raise ValueError(f"Unknown dataset: {args.dataset}")
 
@@ -291,6 +298,8 @@ def cmd_extract_mtt(args: argparse.Namespace) -> dict[str, Any]:
             output_name=args.onnx_output,
             n_chunks=args.n_windows,
             batch_size=args.batch_size,
+            frontend_ckpt=args.frontend_ckpt,
+            allow_untrained_frontend=args.allow_untrained_frontend,
         )
         summary["extracted"][name] = meta
     else:
@@ -334,6 +343,8 @@ def cmd_probe_audio(args: argparse.Namespace) -> dict[str, Any]:
             output_name=args.onnx_output,
             n_chunks=args.n_windows,
             batch_size=args.batch_size,
+            frontend_ckpt=args.frontend_ckpt,
+            allow_untrained_frontend=args.allow_untrained_frontend,
         )
         targets.append((f"{name}:{args.onnx_output}", out_npz, "embeddings"))
     if args.embeddings_npz:
@@ -365,7 +376,7 @@ def cmd_probe_audio(args: argparse.Namespace) -> dict[str, Any]:
     for label, npz_p, ekey in targets:
         X, keep, meta = load_embeddings_npz(npz_p, ds.clip_ids, emb_key=ekey, allow_subset=args.allow_subset)
         if np.all(keep):
-            tr, va, te, Y = ds.train_idx, ds.val_idx, ds.test_idx, ds.labels
+            tr, va, te, Y, art_ids_eff = ds.train_idx, ds.val_idx, ds.test_idx, ds.labels, ds.artist_ids
         else:
             old_to_new = np.full(len(ds.clip_ids), -1, dtype=np.int64)
             old_to_new[np.flatnonzero(keep)] = np.arange(int(keep.sum()), dtype=np.int64)
@@ -374,6 +385,7 @@ def cmd_probe_audio(args: argparse.Namespace) -> dict[str, Any]:
             te = old_to_new[ds.test_idx]
             tr, va, te = tr[tr >= 0], va[va >= 0], te[te >= 0]
             Y = ds.labels[keep]
+            art_ids_eff = [ds.artist_ids[i] for i in np.flatnonzero(keep)]
 
         res = evaluate_audio_linear_probe(
             X,
@@ -382,6 +394,7 @@ def cmd_probe_audio(args: argparse.Namespace) -> dict[str, Any]:
             va,
             te,
             model_name=label,
+            artist_ids=art_ids_eff,
             probe_type=args.probe_type,
             n_boot=args.n_boot,
             n_null=args.n_null,
@@ -411,6 +424,7 @@ def cmd_probe_audio(args: argparse.Namespace) -> dict[str, Any]:
                 ds.val_idx,
                 ds.test_idx,
                 model_name=cat_name,
+                artist_ids=ds.artist_ids,
                 probe_type=args.probe_type,
                 n_boot=args.n_boot,
                 n_null=args.n_null,
@@ -472,10 +486,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_ext.add_argument("--encoders", nargs="+", default=["clap2", "mulan"])
     p_ext.add_argument("--encoder-onnx", default=None, help="Plugin ONNX path for encoder_v1/encoder_v2")
     p_ext.add_argument("--onnx-output", default="mulan_emb", help="ONNX output tensor (mulan_emb/cf_emb/stream_compact/concat)")
+    p_ext.add_argument("--frontend-ckpt", default=None, help="Checkpoint/.npz with trained frontend.feat_norm weights for (feats, aux_stats) ONNX")
+    p_ext.add_argument("--allow-untrained-frontend", action="store_true", help="Allow untrained StereoMultiResFrontend (smoke tests only)")
     p_ext.add_argument("--model-name", default=None)
     p_ext.add_argument("--out-npz", default=None)
     p_ext.add_argument("--batch-size", type=int, default=32)
-    p_ext.add_argument("--n-windows", type=int, default=2)
+    p_ext.add_argument("--n-windows", type=int, default=1)
     p_ext.add_argument("--workers", type=int, default=8)
     p_ext.add_argument("--max-clips", type=int, default=0, help="Optional cap for smoke checks (0 = all)")
     p_ext.add_argument("--force", action="store_true")
@@ -489,6 +505,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_pr.add_argument("--emb-key", default=None, help="Explicit key inside --embeddings-npz (or 'concat')")
     p_pr.add_argument("--encoder-onnx", default=None, help="Plugin ONNX path for encoder_v1/encoder_v2")
     p_pr.add_argument("--onnx-output", default="mulan_emb")
+    p_pr.add_argument("--frontend-ckpt", default=None, help="Checkpoint/.npz with trained frontend.feat_norm weights for (feats, aux_stats) ONNX")
+    p_pr.add_argument("--allow-untrained-frontend", action="store_true", help="Allow untrained StereoMultiResFrontend (smoke tests only)")
     p_pr.add_argument("--model-name", default=None)
     p_pr.add_argument("--n-windows", type=int, default=1)
     p_pr.add_argument("--batch-size", type=int, default=16)
