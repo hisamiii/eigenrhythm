@@ -28,9 +28,15 @@ from collections import Counter, defaultdict
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
 from pathlib import Path
 
-import httpx
+try:
+    import httpx
+except ImportError:  # pragma: no cover - optional for offline ROCm eval venvs
+    httpx = None  # type: ignore[assignment]
 import numpy as np
-from rapidfuzz import fuzz
+try:
+    from rapidfuzz import fuzz
+except ImportError:  # pragma: no cover - optional for offline ROCm eval venvs
+    fuzz = None  # type: ignore[assignment]
 
 from eigenrhythm.audio.chunks import choose_sections, decode_mono, encode_opus
 from eigenrhythm.bench.corpus import DZ_BASE, PoliteClient, valid_mbid

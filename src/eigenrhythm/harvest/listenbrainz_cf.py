@@ -19,7 +19,10 @@ import re
 import time
 from collections import Counter
 
-import httpx
+try:
+    import httpx
+except ImportError:  # pragma: no cover - optional for offline ROCm eval venvs
+    httpx = None  # type: ignore[assignment]
 
 from eigenrhythm.config import Config
 from eigenrhythm.db import connect

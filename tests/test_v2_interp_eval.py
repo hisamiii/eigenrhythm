@@ -1,0 +1,471 @@
+"""Unit tests for Wave 3 unified eval runner, mech-interp suite, and Chinchilla scaling-grid harness (#578)."""
+
+from __future__ import annotations
+
+import copy
+import math
+import sys
+from pathlib import Path
+
+import numpy as np
+import pytest
+import torch
+
+from eigenrhythm.bench.mech_interp import (
+    TopKSparseAutoencoder,
+    ablate_trunk_segments_live,
+    compute_layerwise_cka_matrix,
+    extract_trunk_layer_representations,
+    linear_cka,
+    make_disjoint_artist_split,
+    run_causal_head_and_segment_ablation,
+    run_layerwise_probes,
+    train_topk_sae_and_audit_shortcuts,
+)
+from eigenrhythm.bench.v2_suite import (
+    MPD_REGIME_LB_CF_TRANSFER,
+    MPD_REGIME_LB_CF_TRANSFER_EXT_POP,
+    MPD_REGIME_PURE_AUDIO_0PCT_CF,
+    compute_disjoint_bits_per_play,
+    render_v2_suite_markdown,
+    verify_stage1_vs_stage2_non_forgetting,
+)
+from eigenrhythm.encoder_v1.model import EigenRhythmEncoderV1, EncoderV1Config
+from eigenrhythm.encoder_v2.model import EncoderV2Base, EncoderV2BaseConfig
+
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
+from scripts.run_scaling_grid_colab import (  # noqa: E402
+    ScalingGridConfig,
+    build_scaling_grid_plan,
+    fit_scaling_grid_measurements,
+    run_scaling_grid_colab,
+    validate_scaling_grid_identifiability,
+)
+
+
+def _tiny_v2_cfg() -> EncoderV2BaseConfig:
+    return EncoderV2BaseConfig(
+        tier="base",
+        d_model=48,
+        n_early_layers=1,
+        n_layers=2,
+        n_heads=4,
+        n_kv_heads=4,
+        ffn_dim=96,
+        early_ffn_dim=96,
+        readout_heads=4,
+        stem_c2d=8,
+        stem_c_aux=16,
+        compact_dim=16,
+        mulan_dim=32,
+        clap2_dim=32,
+        mert_dim=32,
+        cf_dim=32,
+        cf_adapter_layers=1,
+        cf_adapter_rank=8,
+        drop_ratio=0.0,
+        with_teacher_heads=False,
+    )
+
+
+def _tiny_v1_cfg() -> EncoderV1Config:
+    return EncoderV1Config(
+        tier="nano",
+        d_model=48,
+        n_layers=2,
+        n_heads=4,
+        n_kv_heads=2,
+        ffn_dim=96,
+        stem_c2d=8,
+        stem_c_aux=16,
+        compact_dim=16,
+        mulan_dim=32,
+        clap2_dim=32,
+        cf_dim=32,
+        with_teacher_heads=False,
+    )
+
+
+# ---------------------------------------------------------------------------
+# 1. Top-k SAE Sparsity, Dead-Latent & Shortcut-Correlation Invariants
+# ---------------------------------------------------------------------------
+
+
+def test_topk_sae_sparsity_recon_and_shortcut_detection() -> None:
+    rng = np.random.default_rng(7)
+    n_samples, d_in = 600, 32
+    # Construct structured embeddings driven by 8 latent factors, including an injected shortcut factor.
+    factors = rng.standard_normal((n_samples, 8)).astype(np.float32)
+    basis = rng.standard_normal((8, d_in)).astype(np.float32)
+    basis /= np.linalg.norm(basis, axis=1, keepdims=True)
+    emb = factors @ basis + 0.05 * rng.standard_normal((n_samples, d_in)).astype(np.float32)
+    emb /= np.maximum(np.linalg.norm(emb, axis=1, keepdims=True), 1e-8)
+
+    # Injected popularity shortcut (strongly aligned with factor 0) + independent noise target
+    pop_shortcut = 2.5 * factors[:, 0] + 0.1 * rng.standard_normal(n_samples)
+    loud_shortcut = -1.8 * factors[:, 1] + 0.15 * rng.standard_normal(n_samples)
+    pure_noise = rng.standard_normal(n_samples)
+
+    arts = np.arange(n_samples, dtype=np.int64) // 3
+    tr_m, ev_m = make_disjoint_artist_split(arts, eval_frac=0.25, seed=7)
+
+    res = train_topk_sae_and_audit_shortcuts(
+        emb,
+        targets={
+            "popularity": pop_shortcut,
+            "loudness_mix_db": loud_shortcut,
+            "noise_control": pure_noise,
+        },
+        train_mask=tr_m,
+        eval_mask=ev_m,
+        n_latents=128,
+        k=8,
+        epochs=50,
+        batch_size=64,
+        lr=5e-3,
+        device="cpu",
+        seed=7,
+    )
+
+    assert res["recon_r2"] > 0.70, f"Expected strong SAE reconstruction R^2, got {res['recon_r2']}"
+    assert res["recon_cosine_sim"] > 0.85
+    assert 0.0 < res["l0_mean"] <= 8.0 + 1e-6
+    assert 0.0 <= res["dead_latent_frac"] < 0.90
+
+    pop_audit = res["shortcut_audit"]["popularity"]
+    loud_audit = res["shortcut_audit"]["loudness_mix_db"]
+    noise_audit = res["shortcut_audit"]["noise_control"]
+    assert pop_audit["max_abs_r"] > 0.45
+    assert pop_audit["sae_linear_probe_max_r2"] > 0.60
+    assert loud_audit["sae_linear_probe_max_r2"] > 0.60
+    assert noise_audit["sae_linear_probe_max_r2"] < 0.25
+
+
+def test_topk_sae_rejects_overlapping_train_eval_masks() -> None:
+    rng = np.random.default_rng(11)
+    emb = rng.standard_normal((40, 16)).astype(np.float32)
+    mask = np.ones(40, dtype=bool)
+    with pytest.raises(ValueError, match="disjoint"):
+        train_topk_sae_and_audit_shortcuts(emb, {"pop": rng.standard_normal(40)}, train_mask=mask, eval_mask=mask, n_latents=32, k=4, epochs=2)
+
+
+def test_topk_sae_module_enforces_unit_norm_decoder_and_exact_topk() -> None:
+    sae = TopKSparseAutoencoder(d_in=16, n_latents=64, k=6)
+    col_norms = sae.decoder.weight.norm(dim=0)
+    assert torch.allclose(col_norms, torch.ones_like(col_norms), atol=1e-5)
+    x = torch.randn(10, 16)
+    recon, lat, _ = sae(x)
+    assert recon.shape == x.shape
+    assert lat.shape == (10, 64)
+    assert int((lat > 0).sum(dim=1).max().item()) <= 6
+
+
+# ---------------------------------------------------------------------------
+# 2. Linear CKA Symmetry / Identity / Orthogonal Invariance & Trunk Extraction
+# ---------------------------------------------------------------------------
+
+
+def test_linear_cka_symmetry_identity_and_invariances() -> None:
+    rng = np.random.default_rng(42)
+    X = rng.standard_normal((120, 32))
+    Y = rng.standard_normal((120, 48))
+
+    assert linear_cka(X, X) == pytest.approx(1.0, abs=1e-9)
+    c_xy = linear_cka(X, Y)
+    c_yx = linear_cka(Y, X)
+    assert 0.0 <= c_xy <= 1.0
+    assert c_xy == pytest.approx(c_yx, abs=1e-9)
+
+    # Orthogonal rotation invariance
+    Q, _ = np.linalg.qr(rng.standard_normal((32, 32)))
+    assert linear_cka(X, X @ Q) == pytest.approx(1.0, abs=1e-7)
+    # Isotropic scaling invariance
+    assert linear_cka(X, 9.25 * X) == pytest.approx(1.0, abs=1e-9)
+
+    # Layer-wise CKA matrix properties
+    reps = [X, X @ Q + 0.15 * rng.standard_normal((120, 32)), Y]
+    cka_mat = compute_layerwise_cka_matrix(reps, other_layer_reps=reps)
+    mat = np.asarray(cka_mat["self_cka_matrix"])
+    assert mat.shape == (3, 3)
+    assert np.allclose(mat, mat.T, atol=1e-6)
+    assert np.allclose(np.diag(mat), 1.0, atol=1e-6)
+    assert np.allclose(cka_mat["cross_cka_diag"], 1.0, atol=1e-6)
+
+
+def test_trunk_layer_extraction_and_probes_v1_and_v2() -> None:
+    rng = np.random.default_rng(7)
+    feats = rng.standard_normal((24, 240, 144)).astype(np.float32) * 0.1
+    aux = rng.standard_normal((24, 144, 4)).astype(np.float32) * 0.1
+
+    m2 = EncoderV2Base(_tiny_v2_cfg())
+    names2, reps2 = extract_trunk_layer_representations(m2, feats, device="cpu", batch_size=8)
+    assert len(names2) == 1 + 1 + 2  # stem + 1 early + 2 upper
+    assert all(r.shape == (24, 48) for r in reps2)
+
+    drift = ablate_trunk_segments_live(m2, feats[:8], aux[:8], k_segments=4, mode="mean", device="cpu", batch_size=4)
+    assert len(drift["cosine_drift_by_window"]) == 4
+    assert all(v >= 0.0 for v in drift["cosine_drift_by_window"]["window_0"].values())
+
+    m1 = EigenRhythmEncoderV1(_tiny_v1_cfg())
+    names1, reps1 = extract_trunk_layer_representations(m1, feats, device="cpu", batch_size=8)
+    assert len(names1) == 1 + 2  # stem + 2 conformer layers
+    assert all(r.shape == (24, 48) for r in reps1)
+
+    tr_m = np.zeros(24, dtype=bool)
+    tr_m[:18] = True
+    ev_m = ~tr_m
+    y_reg = reps2[-1] @ rng.standard_normal(48)
+    y_cls = (y_reg > np.median(y_reg)).astype(np.float32)
+    probes = run_layerwise_probes(
+        reps2,
+        names2,
+        train_mask=tr_m,
+        eval_mask=ev_m,
+        regression_targets={"synth": y_reg},
+        classification_targets={"synth_bin": y_cls},
+        lam=1.0,
+    )
+    assert probes["regression"]["synth"]["peak_layer"] in names2
+    assert probes["classification"]["synth_bin"]["peak_roc_auc"] >= 0.5
+
+
+# ---------------------------------------------------------------------------
+# 3. Causal Head & Temporal Segment Ablation Delta Sensitivity
+# ---------------------------------------------------------------------------
+
+
+def test_causal_head_and_segment_ablation_sensitivity() -> None:
+    rng = np.random.default_rng(123)
+    n_tracks = 180
+    n_artists = 60
+    arts = np.repeat(np.arange(n_artists, dtype=np.int64), n_tracks // n_artists)
+    d = 24
+
+    # 10 distinct taste clusters (6 artists each: 2 seen + 4 unseen targets)
+    n_clusters = 10
+    centers = rng.standard_normal((n_clusters, d)).astype(np.float32)
+    centers /= np.linalg.norm(centers, axis=1, keepdims=True)
+    art_cluster = np.arange(n_artists) % n_clusters
+    trk_cluster = art_cluster[arts]
+
+    # Informative head (`cf_emb`) carries strong cluster signal concentrated in mid_chunk_1
+    cf_chunks = np.zeros((n_tracks, 3, d), dtype=np.float32)
+    cf_chunks[:, 0, :] = 0.25 * centers[trk_cluster] + 0.55 * rng.standard_normal((n_tracks, d))
+    cf_chunks[:, 1, :] = 2.00 * centers[trk_cluster] + 0.15 * rng.standard_normal((n_tracks, d))
+    cf_chunks[:, 2, :] = 0.25 * centers[trk_cluster] + 0.55 * rng.standard_normal((n_tracks, d))
+    cf_chunks /= np.maximum(np.linalg.norm(cf_chunks, axis=-1, keepdims=True), 1e-8)
+
+    # Weak secondary head (`mulan_emb`) + pure noise head (`stream_mix`)
+    mu_chunks = 0.20 * centers[trk_cluster][:, None, :] + 0.80 * rng.standard_normal((n_tracks, 3, d)).astype(np.float32)
+    mu_chunks /= np.maximum(np.linalg.norm(mu_chunks, axis=-1, keepdims=True), 1e-8)
+    noise_chunks = rng.standard_normal((n_tracks, 3, d)).astype(np.float32)
+    noise_chunks /= np.maximum(np.linalg.norm(noise_chunks, axis=-1, keepdims=True), 1e-8)
+
+    head_arrays = {"cf_emb": cf_chunks, "mulan_emb": mu_chunks, "stream_mix": noise_chunks}
+
+    def _make_users(n_u: int, seed_u: int):
+        r = np.random.default_rng(seed_u)
+        train_items, pools, targets = [], [], []
+        for ui in range(n_u):
+            cl = ui % n_clusters
+            cl_arts = np.where(art_cluster == cl)[0]
+            r.shuffle(cl_arts)
+            seen_a = set(int(a) for a in cl_arts[:2])
+            tgt_a = set(int(a) for a in cl_arts[2:])
+            tr_idx = np.where(np.isin(arts, list(seen_a)))[0]
+            te_idx = set(int(i) for i in np.where(np.isin(arts, list(tgt_a)))[0])
+            pool = np.where(~np.isin(arts, list(seen_a)))[0]
+            train_items.append((tr_idx, np.ones(len(tr_idx), dtype=np.float32)))
+            pools.append(pool)
+            targets.append(te_idx)
+        return train_items, pools, targets
+
+    te_items, te_pools, te_tgts = _make_users(30, 501)
+    va_items, va_pools, va_tgts = _make_users(24, 601)
+    pop_prior = np.ones(n_tracks, dtype=np.float64)
+
+    res = run_causal_head_and_segment_ablation(
+        head_arrays,
+        arts,
+        te_items,
+        te_pools,
+        te_tgts,
+        va_items,
+        va_pools,
+        va_tgts,
+        pop_prior=pop_prior,
+        head_weights={"cf_emb": 0.65, "mulan_emb": 0.20, "stream_mix": 0.15},
+        cap=2,
+        modes=("zero", "mean"),
+        seed=7,
+    )
+
+    assert res["baseline"]["cold_ndcg@20"] > 0.50
+    for mode in ("zero", "mean"):
+        cf_ab = res["head_ablation"][mode]["cf_emb"]
+        ns_ab = res["head_ablation"][mode]["stream_mix"]
+        # Ablating informative cf_emb must hurt NDCG@20 and worsen bits_per_play much more than noise head
+        assert cf_ab["delta_cold_ndcg@20"] < -0.10
+        assert cf_ab["delta_bits_per_play_fixed_tau"] > 0.05
+        assert cf_ab["delta_cold_ndcg@20"] < ns_ab["delta_cold_ndcg@20"]
+
+        # Ablating informative mid_chunk_1 must hurt more than early_chunk_0
+        mid_ab = res["temporal_segment_ablation"][mode]["mid_chunk_1"]
+        early_ab = res["temporal_segment_ablation"][mode]["early_chunk_0"]
+        assert mid_ab["delta_cold_ndcg@20"] < early_ab["delta_cold_ndcg@20"]
+
+
+# ---------------------------------------------------------------------------
+# 4. Chinchilla Scaling-Grid Identifiability & Zero-Colab `--dry-run`
+# ---------------------------------------------------------------------------
+
+
+def test_scaling_grid_identifiability_and_dry_run_zero_colab() -> None:
+    # Full 3x4 factorial grid must be strictly identifiable (|corr(log N, log D)| == 0.0 < 0.85)
+    gcfg = ScalingGridConfig(n_parallel_gpus=3, total_teacher_samples=100_000, seed=7)
+
+    def _forbidden_colab(*_args, **_kwargs):
+        raise AssertionError("Colab CLI must NEVER be called in --dry-run!")
+
+    plan = run_scaling_grid_colab(
+        gcfg,
+        dry_run=True,
+        verify_chinchilla_smoke=True,
+        colab_fn=_forbidden_colab,
+        exec_fn=_forbidden_colab,
+    )
+    assert plan["dry_run"] is True
+    assert plan["round1_has_l4"] is False
+    assert plan["stop_on_exception"] is False
+    assert plan["identifiability"]["identifiable"] is True
+    assert plan["identifiability"]["abs_log_nd_corr"] < 0.85
+    assert plan["identifiability"]["dof"] == 7
+    assert len(plan["cells"]) == 12
+    assert len(plan["worker_assignments"]) == 3
+
+    # Verify parameter tiers match 25M / 125M / 250M+
+    pc = plan["tier_param_counts"]
+    assert 20_000_000 <= pc["25m"]["serving"] <= 35_000_000
+    assert 115_000_000 <= pc["125m"]["serving"] <= 135_000_000
+    assert pc["250m"]["serving"] >= 250_000_000
+
+    # Synthetic Chinchilla recovery check
+    ch_fit = plan["chinchilla_smoke_fit"]["chinchilla_fit"]
+    assert ch_fit["identifiable"] is True
+    assert abs(ch_fit["L_inf"] - 8.20) < 0.15
+
+    # Reject collinear (N, D) design (|corr| == 1.0 >= 0.85)
+    with pytest.raises(ValueError, match="identifiability"):
+        validate_scaling_grid_identifiability(
+            [25e6, 50e6, 100e6, 125e6, 200e6, 250e6],
+            [10e3, 20e3, 40e3, 50e3, 80e3, 100e3],
+        )
+
+    # Reject underdetermined grid (< 6 unique points)
+    with pytest.raises(ValueError, match="identifiability"):
+        validate_scaling_grid_identifiability(
+            [25e6, 25e6, 125e6, 125e6],
+            [10e3, 50e3, 10e3, 50e3],
+        )
+
+    # Verify direct fit_scaling_grid_measurements rejects collinear data
+    with pytest.raises(ValueError, match="identifiability"):
+        fit_scaling_grid_measurements(
+            [(25e6, 10e3, 11.5), (50e6, 20e3, 10.8), (100e6, 40e3, 10.2), (125e6, 50e3, 10.0), (200e6, 80e3, 9.7), (250e6, 100e3, 9.5)]
+        )
+
+    # Ensure build_scaling_grid_plan balances across all 3 workers
+    p_direct = build_scaling_grid_plan(gcfg)
+    assert sum(w["n_cells"] for w in p_direct["worker_assignments"].values()) == 12
+
+
+# ---------------------------------------------------------------------------
+# 5. Unified Eval Suite: Non-Forgetting, Disjoint Bits-Per-Play & MPD Labels
+# ---------------------------------------------------------------------------
+
+
+def test_stage1_vs_stage2_non_forgetting_strict_check() -> None:
+    torch.manual_seed(7)
+    m_s1 = EncoderV2Base(_tiny_v2_cfg())
+    m_s2 = copy.deepcopy(m_s1)
+    m_s2.enter_stage2_frozen_trunk()
+
+    # Mutate ONLY Stage-2 CF branch parameters (simulating Stage-2 optimization)
+    with torch.no_grad():
+        for p in m_s2.cf_branch.parameters():
+            p.add_(0.05)
+
+    rep = verify_stage1_vs_stage2_non_forgetting(m_s1, m_s2, strict=True, device="cpu", seed=7)
+    assert rep["exact_zero_non_forgetting"] is True
+    assert rep["max_acoustic_abs_diff"] == 0.0
+    assert rep["cf_emb_max_abs_diff"] > 0.0
+    assert "mert_emb" in rep["checked_heads"]
+
+    # Mutating an acoustic head MUST trigger AssertionError under strict=True
+    m_bad = copy.deepcopy(m_s2)
+    with torch.no_grad():
+        next(m_bad.mulan_head.parameters()).add_(1e-3)
+    with pytest.raises(AssertionError, match="non-forgetting"):
+        verify_stage1_vs_stage2_non_forgetting(m_s1, m_bad, strict=True, device="cpu", seed=7)
+
+
+def test_disjoint_bits_per_play_and_mpd_cf_regime_labeling() -> None:
+    rng = np.random.default_rng(7)
+    n_u, n_items = 40, 200
+    val_scores = rng.standard_normal((n_u, n_items)).astype(np.float32)
+    test_scores = rng.standard_normal((n_u, n_items)).astype(np.float32)
+    val_pools = [np.arange(n_items, dtype=np.int64) for _ in range(n_u)]
+    test_pools = [np.arange(n_items, dtype=np.int64) for _ in range(n_u)]
+    val_targets = [{int(i) for i in np.argsort(-val_scores[u])[:5]} for u in range(n_u)]
+    test_targets = [{int(i) for i in np.argsort(-test_scores[u])[:5]} for u in range(n_u)]
+    pop_prior = np.linspace(1.0, 5.0, n_items)
+
+    m_good = compute_disjoint_bits_per_play(
+        val_scores, val_pools, val_targets, test_scores, test_pools, test_targets, pop_prior=pop_prior
+    )
+    m_rand = compute_disjoint_bits_per_play(
+        val_scores, val_pools, val_targets, rng.standard_normal((n_u, n_items)), test_pools, test_targets, pop_prior=pop_prior
+    )
+    assert m_good["tau_source"] == "disjoint_val"
+    assert m_good["bits_per_play"] < m_rand["bits_per_play"]
+    assert m_good["bits_saved_vs_uniform"] > 1.0
+    assert m_good["bits_saved_vs_pop"] is not None and math.isfinite(m_good["bits_saved_vs_pop"])
+
+    # Verify Spotify MPD regime labels remain strictly separated in markdown reports
+    fake_report = {
+        "model_name": "test_encoder",
+        "timestamp_utc": "2026-12-14T00:00:00Z",
+        "family": "encoder_v2",
+        "non_forgetting": {
+            "exact_zero_non_forgetting": True,
+            "max_acoustic_abs_diff": 0.0,
+            "cf_emb_max_abs_diff": 0.123,
+        },
+        "spotify_mpd": {
+            "regimes": {
+                "pure_audio_0pct_cf": {
+                    "cf_regime": MPD_REGIME_PURE_AUDIO_0PCT_CF,
+                    "stage2_strm_cap2": {"cold_ndcg@20": {"mean": 0.055}, "roc_auc": 0.78},
+                    "stage2_bits": {"bits_per_play": 11.2, "bits_saved_vs_uniform": 1.1, "bits_saved_vs_pop": 0.4, "tau": 0.5},
+                },
+                "cross_platform_lb_cf_transfer": {
+                    "cf_regime": MPD_REGIME_LB_CF_TRANSFER,
+                    "stage2_strm_cap2": {"cold_ndcg@20": {"mean": 0.091}, "roc_auc": 0.84},
+                    "stage2_bits": {"bits_per_play": 10.6, "bits_saved_vs_uniform": 1.7, "bits_saved_vs_pop": 1.0, "tau": 0.45},
+                },
+                "cross_platform_lb_cf_transfer_plus_ext_pop": {
+                    "cf_regime": MPD_REGIME_LB_CF_TRANSFER_EXT_POP,
+                    "stage2_strm_cap2": {"cold_ndcg@20": {"mean": 0.165}, "roc_auc": 0.86},
+                    "stage2_bits": {"bits_per_play": 9.9, "bits_saved_vs_uniform": 2.4, "bits_saved_vs_pop": 1.7, "tau": 0.42},
+                },
+            }
+        },
+    }
+    md = render_v2_suite_markdown(fake_report)
+    assert MPD_REGIME_PURE_AUDIO_0PCT_CF in md
+    assert MPD_REGIME_LB_CF_TRANSFER in md
+    assert MPD_REGIME_LB_CF_TRANSFER_EXT_POP in md
+    assert "exact_zero=True" in md
