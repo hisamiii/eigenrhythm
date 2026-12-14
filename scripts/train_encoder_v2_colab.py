@@ -74,9 +74,9 @@ class TrainColabConfig:
     hf_ckpt_prefix: str = "wave3_v2_checkpoints"
     hf_stage2_pack_prefix: str = "phase7_v12/local_pack"
     surgical_npz_hf_path: str = "wave3_hygiene/external_lb_wave3_p6_clean_surgical.npz"
-    # Modular `#580` architecture hooks
+    # Modular `#580` architecture hooks (promoted winner: `hybrid_diffv2_drop60_qknorm`)
     use_qk_norm: bool = True
-    drop_ratio: float = 0.45
+    drop_ratio: float = 0.60
     use_block_attnres: bool = False
     loop_upper_repeats: int = 1
     # High-MFU training knobs
@@ -99,7 +99,15 @@ def _build_remote_train_script(dcfg: TrainColabConfig) -> str:
     fp8_flag = "--use-fp8" if dcfg.use_fp8 else ""
     resume_flag = f'  --resume-from "{dcfg.resume_from}" \\\n' if dcfg.resume_from else ""
     deps = " ".join(TRAIN_PIP_DEPS)
-    boot_block = "" if dcfg.skip_bootstrap else f"pip install -q --no-input {deps}\n"
+    boot_block = (
+        ""
+        if dcfg.skip_bootstrap
+        else (
+            f"pip install -q --no-input {deps}\n"
+            'python3 -c "import ctypes.util, soxr; assert ctypes.util.find_library(\'opus\') is not None or soxr is not None" '
+            "|| (command -v apt-get >/dev/null 2>&1 && apt-get update -qq && apt-get install -y -qq libopus0 || true)\n"
+        )
+    )
     stage2_args = (
         f'  --stage2-pack-prefix "{dcfg.hf_stage2_pack_prefix}" \\\n'
         f'  --surgical-npz-hf-path "{dcfg.surgical_npz_hf_path}" \\\n'
@@ -320,7 +328,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     # Modular `#580` config hooks
     p.add_argument("--use-qk-norm", dest="use_qk_norm", action="store_true", default=True)
     p.add_argument("--no-qk-norm", dest="use_qk_norm", action="store_false")
-    p.add_argument("--drop-ratio", type=float, default=0.45)
+    p.add_argument("--drop-ratio", type=float, default=0.60)
     p.add_argument("--use-block-attnres", action="store_true", default=False)
     p.add_argument("--loop-upper-repeats", type=int, default=1)
     # High-MFU training knobs

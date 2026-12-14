@@ -68,7 +68,9 @@ from eigenrhythm.encoder_v1.model import (
     extract_mrl_prefixes,
 )
 from eigenrhythm.encoder_v2.backbone import (
+    BlockAttnResGate,
     ConvNeXt1DBlock,
+    LoopStepLoRAAdapter,
     PureRoPEDiffV2Block,
     gather_sequence_tokens,
     sample_token_drop_indices,
@@ -85,44 +87,6 @@ ONNX_V2_OUTPUT_NAMES: tuple[str, ...] = (
     "dynamics_16",
     "trajectory",
 )
-
-
-class BlockAttnResGate(nn.Module):
-    """Wave 2B A15a Block AttnRes cross-block attention gate (`#580` modular hook)."""
-
-    def __init__(self, d_model: int):
-        super().__init__()
-        self.d_model = int(d_model)
-        self.norm = RMSNorm(self.d_model)
-        self.q_proj = nn.Linear(self.d_model, self.d_model, bias=False)
-        self.scale = 1.0 / math.sqrt(float(self.d_model))
-        self.alpha = nn.Parameter(torch.full((1,), 0.2, dtype=torch.float32))
-
-    def forward(self, cur_h: torch.Tensor, prev_blocks: list[torch.Tensor]) -> torch.Tensor:
-        q = self.q_proj(self.norm(cur_h))  # (B, T, D)
-        stack_k = torch.stack(prev_blocks, dim=2)  # (B, T, P, D)
-        scores = (q.unsqueeze(2) * stack_k).sum(dim=-1) * self.scale  # (B, T, P)
-        w = torch.softmax(scores, dim=-1)  # (B, T, P)
-        agg = (w.unsqueeze(-1) * stack_k).sum(dim=2)  # (B, T, D)
-        return cur_h + self.alpha.to(cur_h.dtype) * agg
-
-
-class LoopStepLoRAAdapter(nn.Module):
-    """Per-loop lightweight residual LoRA specialization for looped upper stacks (`#580` hook)."""
-
-    def __init__(self, d_model: int, rank: int = 16):
-        super().__init__()
-        r = max(4, int(rank))
-        self.norm = RMSNorm(d_model)
-        self.down = nn.Linear(d_model, r, bias=False)
-        self.up = nn.Linear(r, d_model, bias=False)
-        nn.init.normal_(self.up.weight, mean=0.0, std=0.02)
-        # Non-zero init ensures live step-1 gradients for Gate 4 neural health
-        self.scale = nn.Parameter(torch.full((1,), 0.1, dtype=torch.float32))
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        h = self.up(F.silu(self.down(self.norm(x))))
-        return x + self.scale.to(x.dtype) * h
 
 
 class MultiQueryStemCrossAttention(nn.Module):
@@ -300,7 +264,7 @@ class EncoderV2BaseConfig:
     """
 
     tier: str = "base"
-    backbone_type: str = "hybrid_diffv2_drop45"
+    backbone_type: str = "hybrid_diffv2_drop60_qknorm"
     arch_version: str = "v2.1-w3-base"
     sample_rate: int = SAMPLE_RATE
     hop_length: int = HOP_LENGTH
@@ -328,9 +292,9 @@ class EncoderV2BaseConfig:
     max_seq_len: int = 1024
     use_layer_weighting: bool = True
 
-    # ---- Modular `#580` Architecture Hooks (drop-in ready before final launch gate) ----
+    # ---- Modular `#580` Architecture Hooks (promoted winner: `hybrid_diffv2_drop60_qknorm`) ----
     use_qk_norm: bool = True
-    drop_ratio: float = 0.45
+    drop_ratio: float = 0.60
     use_block_attnres: bool = False
     attnres_block_size: int = 2
     loop_upper_repeats: int = 1
@@ -420,15 +384,15 @@ class EncoderV2BaseConfig:
         cls,
         *,
         use_qk_norm: bool = True,
-        drop_ratio: float = 0.45,
+        drop_ratio: float = 0.60,
         use_block_attnres: bool = False,
         loop_upper_repeats: int = 1,
         with_teacher_heads: bool = True,
     ) -> EncoderV2BaseConfig:
-        """Canonical `encoder_v2_base` (~124M serving params) preset with `#580` hook overrides."""
+        """Canonical `encoder_v2_base` (~125M serving params) preset (`#580` `hybrid_diffv2_drop60_qknorm`)."""
         return cls(
             tier="base",
-            backbone_type="hybrid_diffv2_drop45",
+            backbone_type="hybrid_diffv2_drop60_qknorm",
             d_model=768,
             n_early_layers=2,
             n_layers=12,
@@ -1093,7 +1057,7 @@ class EncoderV2BaseServingWrapper(nn.Module):
 def build_encoder_v2_base(
     *,
     use_qk_norm: bool = True,
-    drop_ratio: float = 0.45,
+    drop_ratio: float = 0.60,
     use_block_attnres: bool = False,
     loop_upper_repeats: int = 1,
     with_teacher_heads: bool = True,
@@ -1210,12 +1174,10 @@ __all__ = [
     "MRL_CF_DIMS",
     "ONNX_V2_INPUT_NAMES",
     "ONNX_V2_OUTPUT_NAMES",
-    "BlockAttnResGate",
     "CFResidualLoRAAdapterBlock",
     "EncoderV2Base",
     "EncoderV2BaseConfig",
     "EncoderV2BaseServingWrapper",
-    "LoopStepLoRAAdapter",
     "MultiQueryStemCrossAttention",
     "Stage2NonForgettingCFBranch",
     "build_encoder_v2_base",

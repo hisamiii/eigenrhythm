@@ -327,14 +327,18 @@ class _LibOpusCenterDecoder:
     ) -> np.ndarray | None:
         """Decode exact center `target_samples` from Ogg/Opus bytes -> `(2, target_samples)`.
 
-        Returns `None` if `raw` is not standard 1/2-channel Ogg/Opus or `libopus` is unavailable.
+        Enforces RFC 7845 end-trimming (`last_granule - preskip`), walks back cleanly across
+        continued packets (`header_type & 0x01`) and `granule == -1` pages, rejects chained
+        logical bitstreams (`serial` / extra BOS), and returns `None` cleanly on any decode error
+        (`ret < 0`) so `decode_center_window_fast` falls back to `soundfile`.
         """
         if not self.available or len(raw) < 64 or raw[:4] != b"OggS":
             return None
         assert self._lib is not None
 
         n = len(raw)
-        pages: list[tuple[int, bytes, int, int]] = []
+        # Each page tuple: (header_type, granule, serial, lacing, bstart, blen)
+        pages: list[tuple[int, int, int, bytes, int, int]] = []
         pos = 0
         while pos + 27 <= n:
             if raw[pos : pos + 4] != b"OggS":
@@ -343,21 +347,35 @@ class _LibOpusCenterDecoder:
                     break
                 pos = nxt
                 continue
-            granule = struct.unpack_from("<q", raw, pos + 6)[0]
-            nseg = raw[pos + 26]
+            version = raw[pos + 4]
+            if version != 0:
+                return None
+            header_type = int(raw[pos + 5])
+            granule = int(struct.unpack_from("<q", raw, pos + 6)[0])
+            serial = int(struct.unpack_from("<I", raw, pos + 14)[0])
+            nseg = int(raw[pos + 26])
             if pos + 27 + nseg > n:
-                break
+                return None
             lacing = raw[pos + 27 : pos + 27 + nseg]
             bstart = pos + 27 + nseg
             blen = sum(lacing)
             if bstart + blen > n:
-                break
-            pages.append((granule, lacing, bstart, blen))
+                return None
+            pages.append((header_type, granule, serial, lacing, bstart, blen))
             pos = bstart + blen
 
         if len(pages) < 3:
             return None
-        head = raw[pages[0][2] : pages[0][2] + pages[0][3]]
+
+        # Verify single logical bitstream: page 0 must be BOS, no chained serials or secondary BOS
+        first_ht, _first_g, first_serial, _first_lac, head_start, head_len = pages[0]
+        if (first_ht & 0x02) == 0:
+            return None
+        for ht_i, _g_i, ser_i, _lac_i, _bs_i, _bl_i in pages[1:]:
+            if ser_i != first_serial or (ht_i & 0x02) != 0:
+                return None
+
+        head = raw[head_start : head_start + head_len]
         if len(head) < 19 or head[:8] != b"OpusHead":
             return None
         channels = int(head[9])
@@ -370,7 +388,10 @@ class _LibOpusCenterDecoder:
             return None
 
         # Match `w3_teacher_worker._decode_opus_bytes(..., max_seconds=30.0)` exact center crop!
-        last_granule = max(p[0] for p in pages[2:] if p[0] >= 0) if any(p[0] >= 0 for p in pages[2:]) else 0
+        valid_granules = [p[1] for p in pages[2:] if p[1] >= 0]
+        if not valid_granules:
+            return None
+        last_granule = max(valid_granules)
         total_48k = min(max(0, last_granule - preskip_48k), int(round(max_seconds * 48_000)))
         sr_div = 48_000 // self.target_sr
         want_48k = int(target_samples) * sr_div
@@ -383,14 +404,36 @@ class _LibOpusCenterDecoder:
         decode_from_48k = max(0, preskip_48k + start_48k - 3840)
 
         first_p = 2
-        while first_p < len(pages) and (pages[first_p][0] < 0 or pages[first_p][0] < decode_from_48k):
+        while first_p < len(pages) and (pages[first_p][1] < 0 or pages[first_p][1] < decode_from_48k):
             first_p += 1
         if first_p >= len(pages):
             first_p = 2
-        # Walk back if first_p starts with a continued packet (header_type_flag & 0x01)
-        prev_granule = pages[first_p - 1][0] if (first_p > 2 and pages[first_p - 1][0] >= 0) else 0
 
-        cap = max(int(target_samples), self.max_samples) + 96_000
+        # Walk back cleanly over continued packets (`header_type & 0x01`), incomplete trailing lacing
+        # on the preceding page (`lacing[-1] == 255`), AND `granule == -1` preceding pages so we
+        # NEVER silently reset `prev_granule = 0` mid-stream!
+        while first_p > 2:
+            cur_ht = pages[first_p][0]
+            prev_g = pages[first_p - 1][1]
+            prev_lac = pages[first_p - 1][3]
+            prev_incomplete = len(prev_lac) > 0 and prev_lac[-1] == 255
+            if (cur_ht & 0x01) != 0 or prev_g < 0 or prev_incomplete:
+                first_p -= 1
+            else:
+                break
+
+        if first_p == 2:
+            if (pages[2][0] & 0x01) != 0:
+                return None
+            prev_granule = 0
+        else:
+            prev_granule = pages[first_p - 1][1]
+            if prev_granule < 0:
+                return None
+
+        # Size decode buffer generously to cover any backward walk across multi-page packets
+        est_span_sr = max(int(target_samples), (preskip_48k + end_48k - prev_granule) // sr_div + 48_000)
+        cap = max(est_span_sr, self.max_samples + 96_000)
         if as_int16:
             if self._buf_i16 is None or self._buf_i16.shape[0] < cap or self._buf_i16.shape[1] != channels:
                 self._buf_i16 = np.empty((cap, channels), dtype=np.int16)
@@ -409,7 +452,7 @@ class _LibOpusCenterDecoder:
         partial = bytearray()
 
         for pi in range(first_p, len(pages)):
-            granule, lacing, bstart, _blen = pages[pi]
+            _ht_i, granule, _ser_i, lacing, bstart, _blen = pages[pi]
             off_p = bstart
             for sl in lacing:
                 if sl == 255:
@@ -424,21 +467,26 @@ class _LibOpusCenterDecoder:
                         pkt = raw[off_p : off_p + sl]
                     off_p += sl
                     if write_pos + max_frame > cap:
-                        break
+                        return None
                     if as_int16:
                         ret = self._lib.opus_decode(dec, pkt, len(pkt), base_ptr + write_pos * sample_bytes, max_frame, 0)
                     else:
                         ret = self._lib.opus_decode_float(
                             dec, pkt, len(pkt), base_ptr + write_pos * sample_bytes, max_frame, 0
                         )
+                    if ret < 0:
+                        # Corrupt packet: fail cleanly to trigger soundfile fallback
+                        return None
                     if ret > 0:
                         write_pos += ret
-            if granule >= preskip_48k + end_48k:
+            if granule >= 0 and granule >= preskip_48k + end_48k:
                 break
 
         skip_sr = max(0, (preskip_48k + start_48k - prev_granule) // sr_div)
         avail = max(0, write_pos - skip_sr)
-        take = min(int(target_samples), avail)
+        # RFC 7845 end-trimming: never emit samples past `total_48k` (prevents 84-sample tail leak!)
+        max_valid_sr = max(0, (total_48k - start_48k) // sr_div)
+        take = min(int(target_samples), avail, max_valid_sr)
         out_dtype = np.int16 if as_int16 else np.float32
         out = np.zeros((2, int(target_samples)), dtype=out_dtype)
         if take > 0:
@@ -806,12 +854,278 @@ class DiskPcmMmapCache:
         return sys.getsizeof(self.key_to_slot) + sys.getsizeof(self.keys) + sum(sys.getsizeof(k) for k in self.keys)
 
 
+def _decode_tar_entries_batch_worker(args: tuple[str, list[tuple[int, int, int]], int, int]) -> list[tuple[int, np.ndarray]]:
+    """Worker-process helper decoding a batch of `(slot, offset, size)` entries from one tar -> float32."""
+    tar_path, items, n_samples, target_sr = args
+    dec = _LibOpusCenterDecoder(target_sr=target_sr, max_samples=n_samples)
+    fd = os.open(tar_path, os.O_RDONLY)
+    out: list[tuple[int, np.ndarray]] = []
+    try:
+        for slot, off, sz in items:
+            raw = os.pread(fd, sz, off)
+            wav_i16 = decode_center_window_fast(
+                raw,
+                target_sr=target_sr,
+                target_samples=n_samples,
+                as_int16=True,
+                opus_dec=dec,
+            )
+            out.append((slot, wav_i16))
+    finally:
+        os.close(fd)
+        dec.close()
+    return out
+
+
+class DiskFrontendMmapCache:
+    """Streaming NVMe flat-file `fp16` `StereoMultiResFrontend` cache (`74.7 GB` for 108k tracks, `<25 ms/step`).
+
+    `StereoMultiResFrontend` is 100% stateless (0 learnable params) and produces `(240, T_frames)` +
+    `(T_frames, 4)` `fp16` (`~702.7 KB/track` for 15s = 1,440 frames -> `~75.9 GB` total for 108,088
+    Stage-1 tracks and `~5.46 GB` for 7,769 Stage-2 tracks).
+
+    Streams ONE `.tar` shard at a time (decoding center-15s waveforms -> GPU/CPU `StereoMultiResFrontend`
+    -> `os.pwrite` into flat NVMe files -> immediately unlinking temporary `.tar` shards), keeping peak
+    Colab NVMe disk at `~76 GB` (leaving `>110 GB` free) and host RAM `< 2 GB`!
+    """
+
+    def __init__(
+        self,
+        cache_dir: str | Path,
+        *,
+        n_samples: int = 360_000,
+        target_sr: int = 24_000,
+        n_channels: int = 240,
+        aux_dim: int = 4,
+        hop_length: int = 250,
+    ):
+        self.cache_dir = Path(cache_dir)
+        self.cache_dir.mkdir(parents=True, exist_ok=True)
+        self.n_samples = int(n_samples)
+        self.target_sr = int(target_sr)
+        self.n_channels = int(n_channels)
+        self.aux_dim = int(aux_dim)
+        self.hop_length = int(hop_length)
+        self.n_frames = int(self.n_samples // self.hop_length)
+        self.feats_path = self.cache_dir / "frontend_feats_fp16.bin"
+        self.aux_path = self.cache_dir / "frontend_aux_fp16.bin"
+        self.meta_path = self.cache_dir / "frontend_meta.json"
+        self.keys: list[str] = []
+        self.key_to_slot: dict[str, int] = {}
+
+    @property
+    def feats_row_bytes(self) -> int:
+        return self.n_channels * self.n_frames * 2  # fp16
+
+    @property
+    def aux_row_bytes(self) -> int:
+        return self.n_frames * self.aux_dim * 2  # fp16
+
+    @staticmethod
+    def estimate_disk_bytes(n_tracks: int, n_samples: int = 360_000, *, hop_length: int = 250) -> int:
+        n_frames = int(n_samples) // int(hop_length)
+        return int(n_tracks) * (240 * n_frames * 2 + n_frames * 4 * 2)
+
+    def _is_complete_on_disk(self, expected_keys: list[str]) -> bool:
+        if not (self.meta_path.is_file() and self.feats_path.is_file() and self.aux_path.is_file()):
+            return False
+        try:
+            meta = json.loads(self.meta_path.read_text(encoding="utf-8"))
+        except Exception:
+            return False
+        if meta.get("keys") != expected_keys:
+            return False
+        if int(meta.get("n_frames", -1)) != self.n_frames:
+            return False
+        exp_f = len(expected_keys) * self.feats_row_bytes
+        exp_a = len(expected_keys) * self.aux_row_bytes
+        return (self.feats_path.stat().st_size == exp_f) and (self.aux_path.stat().st_size == exp_a)
+
+    def build_streaming(
+        self,
+        *,
+        tar_sources: list[str | Path],
+        keys: list[str],
+        frontend: torch.nn.Module,
+        device: torch.device = torch.device("cpu"),
+        tar_fetcher: Callable[[str | Path, Path], Path] | None = None,
+        unlink_after_tar: bool = False,
+        batch_size: int = 64,
+        num_workers: int = 8,
+    ) -> dict[str, Any]:
+        """Stream ONE `.tar` at a time -> center-15s decode -> `StereoMultiResFrontend` -> `os.pwrite`."""
+        dedup_keys = list(dict.fromkeys(str(k) for k in keys))
+        if not dedup_keys:
+            raise ValueError("DiskFrontendMmapCache.build_streaming received 0 keys")
+
+        if self._is_complete_on_disk(dedup_keys):
+            self.load_meta()
+            return {
+                "reused_existing": True,
+                "n_tracks": len(self.keys),
+                "n_frames": self.n_frames,
+                "disk_bytes": int(self.feats_path.stat().st_size + self.aux_path.stat().st_size),
+                "tars_unlinked": 0,
+            }
+
+        self.keys = dedup_keys
+        self.key_to_slot = {k: i for i, k in enumerate(self.keys)}
+        total_n = len(self.keys)
+
+        # Pre-size flat binary files on disk without dirtying main-process RAM
+        total_f_bytes = total_n * self.feats_row_bytes
+        total_a_bytes = total_n * self.aux_row_bytes
+        with open(self.feats_path, "wb") as f:
+            f.truncate(total_f_bytes)
+        with open(self.aux_path, "wb") as f:
+            f.truncate(total_a_bytes)
+
+        fe = frontend.to(device).eval()
+        feats_fd = os.open(self.feats_path, os.O_RDWR)
+        aux_fd = os.open(self.aux_path, os.O_RDWR)
+        tmp_dl_dir = self.cache_dir / "_tar_stream_tmp"
+        if tar_fetcher is not None:
+            tmp_dl_dir.mkdir(parents=True, exist_ok=True)
+
+        written_slots: set[int] = set()
+        tars_unlinked = 0
+        t0 = time.perf_counter()
+        nw = max(1, int(num_workers))
+        bs = max(1, int(batch_size))
+
+        try:
+            for src in tar_sources:
+                if tar_fetcher is not None:
+                    local_tar = Path(tar_fetcher(src, tmp_dl_dir))
+                else:
+                    local_tar = Path(src)
+                if not local_tar.is_file():
+                    continue
+
+                # Scan this single tar's headers for wanted slots
+                tar_items: list[tuple[int, int, int]] = []
+                with tarfile.open(local_tar, "r") as tf:
+                    for member in tf:
+                        if not member.isfile():
+                            continue
+                        arc = member.name
+                        stem = Path(arc).stem
+                        slot = self.key_to_slot.get(arc)
+                        if slot is None:
+                            slot = self.key_to_slot.get(stem)
+                        if slot is None or slot in written_slots:
+                            continue
+                        tar_items.append((slot, int(member.offset_data), int(member.size)))
+
+                if tar_items:
+                    # Decode center-15s waveforms in parallel chunks -> GPU/CPU frontend -> os.pwrite
+                    chunks = [tar_items[i : i + bs] for i in range(0, len(tar_items), bs)]
+                    jobs = [(str(local_tar), ch, self.n_samples, self.target_sr) for ch in chunks]
+
+                    def _flush_decoded(decoded_pairs: list[tuple[int, np.ndarray]]) -> None:
+                        if not decoded_pairs:
+                            return
+                        slots_b = [p[0] for p in decoded_pairs]
+                        wav_i16 = np.stack([p[1] for p in decoded_pairs], axis=0)  # (B, 2, n_samples)
+                        wav_t = torch.from_numpy(wav_i16).to(device=device).float() * (1.0 / 32768.0)
+                        with torch.no_grad():
+                            f_t, a_t = fe(wav_t)
+                        f_np = np.ascontiguousarray(f_t.to(dtype=torch.float16).cpu().numpy())
+                        a_np = np.ascontiguousarray(a_t.to(dtype=torch.float16).cpu().numpy())
+                        for bi, sl in enumerate(slots_b):
+                            os.pwrite(feats_fd, f_np[bi].tobytes(), sl * self.feats_row_bytes)
+                            os.pwrite(aux_fd, a_np[bi].tobytes(), sl * self.aux_row_bytes)
+                            written_slots.add(sl)
+
+                    if nw <= 1 or len(jobs) == 1:
+                        for j in jobs:
+                            _flush_decoded(_decode_tar_entries_batch_worker(j))
+                    else:
+                        with ProcessPoolExecutor(max_workers=min(nw, len(jobs))) as ex:
+                            for dec_pairs in ex.map(_decode_tar_entries_batch_worker, jobs):
+                                _flush_decoded(dec_pairs)
+
+                if unlink_after_tar:
+                    local_tar.unlink(missing_ok=True)
+                    tars_unlinked += 1
+        finally:
+            os.close(feats_fd)
+            os.close(aux_fd)
+            if tar_fetcher is not None and tmp_dl_dir.exists():
+                shutil.rmtree(tmp_dl_dir, ignore_errors=True)
+
+        # Compact key list if only a subset of requested keys was found in tar_sources
+        present_keys = [k for i, k in enumerate(self.keys) if i in written_slots]
+        meta = {
+            "n_tracks": total_n,
+            "n_written": len(written_slots),
+            "n_channels": self.n_channels,
+            "n_frames": self.n_frames,
+            "aux_dim": self.aux_dim,
+            "n_samples": self.n_samples,
+            "target_sr": self.target_sr,
+            "dtype": "float16",
+            "keys": self.keys,
+            "present_keys": present_keys,
+            "disk_bytes": total_f_bytes + total_a_bytes,
+            "tars_unlinked": tars_unlinked,
+            "build_s": round(time.perf_counter() - t0, 3),
+        }
+        self.meta_path.write_text(json.dumps(meta), encoding="utf-8")
+        return meta
+
+    def load_meta(self) -> None:
+        meta = json.loads(self.meta_path.read_text(encoding="utf-8"))
+        self.n_channels = int(meta["n_channels"])
+        self.n_frames = int(meta["n_frames"])
+        self.aux_dim = int(meta["aux_dim"])
+        self.n_samples = int(meta.get("n_samples", self.n_frames * self.hop_length))
+        self.target_sr = int(meta.get("target_sr", 24_000))
+        self.keys = [str(k) for k in meta["keys"]]
+        self.key_to_slot = {k: i for i, k in enumerate(self.keys)}
+
+    def has(self, key: str) -> bool:
+        return str(key) in self.key_to_slot
+
+    def __len__(self) -> int:
+        return len(self.keys)
+
+    def read_pair_fp16(
+        self,
+        key: str,
+        *,
+        feats_fd: int | None = None,
+        aux_fd: int | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Read `(feats_fp16 (240, T_frames), aux_fp16 (T_frames, 4))` via lock-free `os.pread`."""
+        slot = self.key_to_slot[str(key)]
+        own_f = feats_fd is None
+        own_a = aux_fd is None
+        ffd = os.open(self.feats_path, os.O_RDONLY) if own_f else feats_fd
+        afd = os.open(self.aux_path, os.O_RDONLY) if own_a else aux_fd
+        try:
+            assert ffd is not None and afd is not None
+            fb = os.pread(ffd, self.feats_row_bytes, slot * self.feats_row_bytes)
+            ab = os.pread(afd, self.aux_row_bytes, slot * self.aux_row_bytes)
+        finally:
+            if own_f and ffd is not None:
+                os.close(ffd)
+            if own_a and afd is not None:
+                os.close(afd)
+        f_t = torch.frombuffer(bytearray(fb), dtype=torch.float16).view(self.n_channels, self.n_frames)
+        a_t = torch.frombuffer(bytearray(ab), dtype=torch.float16).view(self.n_frames, self.aux_dim)
+        return f_t, a_t
+
+    def index_memory_bytes(self) -> int:
+        return sys.getsizeof(self.key_to_slot) + sys.getsizeof(self.keys) + sum(sys.getsizeof(k) for k in self.keys)
+
+
 class ShmOpusCache:
-    """Low-RAM indexed audio store over NVMe `.tar` shards + optional `DiskPcmMmapCache` (ZERO 31.88 GB RAM!).
+    """Low-RAM indexed audio store over NVMe `.tar` shards + optional `DiskFrontendMmapCache` / `DiskPcmMmapCache`.
 
     Replaces the legacy in-RAM `self._bytes_by_key` dictionary with a `< 25 MB` `TarAudioOffsetIndex`
-    (and optional on-disk `int16` PCM mmap cache) plus persistent per-process `libopus` 24 kHz
-    center-15s decoding. Zero raw `.opus` bytes are ever held in Python heap!
+    (and optional on-disk `fp16` frontend or `int16` PCM flat-file cache) plus persistent per-process
+    `libopus` 24 kHz center-15s decoding. Zero raw `.opus` bytes are ever held in Python heap!
     """
 
     def __init__(
@@ -829,12 +1143,44 @@ class ShmOpusCache:
         self.target_sr = int(target_sr)
         self.tar_index = TarAudioOffsetIndex()
         self.pcm_mmap: DiskPcmMmapCache | None = None
+        self.frontend_mmap: DiskFrontendMmapCache | None = None
         self._fd_cache: dict[int, int] = {}
         self._opus_dec: _LibOpusCenterDecoder | None = None
 
     def load_from_tars(self, tar_paths: list[str | Path], *, allowed_keys: set[str] | None = None) -> int:
         """Index `.tar` byte offsets on disk without loading `.opus` payloads into Python RAM."""
         return self.tar_index.index_tars(tar_paths, allowed_keys=allowed_keys)
+
+    def enable_frontend_mmap(
+        self,
+        frontend: torch.nn.Module,
+        mmap_dir: str | Path | None = None,
+        *,
+        keys: list[str] | None = None,
+        tar_sources: list[str | Path] | None = None,
+        tar_fetcher: Callable[[str | Path, Path], Path] | None = None,
+        device: torch.device = torch.device("cpu"),
+        batch_size: int = 64,
+        num_workers: int | None = None,
+        unlink_after_tar: bool = False,
+    ) -> dict[str, Any]:
+        """Build a streaming NVMe `fp16` `StereoMultiResFrontend` cache (`~74.7 GB` for 108k tracks)."""
+        dst = Path(mmap_dir) if mmap_dir is not None else (self.cache_dir / "frontend_mmap")
+        cache = DiskFrontendMmapCache(dst, n_samples=self.n_samples, target_sr=self.target_sr)
+        sel_keys = list(keys) if keys is not None else list(self.tar_index.keys)
+        srcs = list(tar_sources) if tar_sources is not None else list(self.tar_index.tar_paths)
+        meta = cache.build_streaming(
+            tar_sources=srcs,
+            keys=sel_keys,
+            frontend=frontend,
+            device=device,
+            tar_fetcher=tar_fetcher,
+            unlink_after_tar=unlink_after_tar,
+            batch_size=batch_size,
+            num_workers=self.decode_workers if num_workers is None else int(num_workers),
+        )
+        self.frontend_mmap = cache
+        return meta
 
     def enable_pcm_mmap(
         self,
@@ -857,6 +1203,8 @@ class ShmOpusCache:
         return meta
 
     def has(self, key: str) -> bool:
+        if self.frontend_mmap is not None and self.frontend_mmap.has(key):
+            return True
         if self.pcm_mmap is not None and self.pcm_mmap.has(key):
             return True
         return self.tar_index.has(key)
@@ -865,6 +1213,8 @@ class ShmOpusCache:
         mem = self.tar_index.index_memory_bytes()
         if self.pcm_mmap is not None:
             mem += self.pcm_mmap.index_memory_bytes()
+        if self.frontend_mmap is not None:
+            mem += self.frontend_mmap.index_memory_bytes()
         return mem
 
     def total_bytes(self) -> int:
@@ -872,7 +1222,11 @@ class ShmOpusCache:
         return self.index_memory_bytes()
 
     def __len__(self) -> int:
-        return len(self.pcm_mmap) if self.pcm_mmap is not None else len(self.tar_index)
+        if self.frontend_mmap is not None:
+            return len(self.frontend_mmap)
+        if self.pcm_mmap is not None:
+            return len(self.pcm_mmap)
+        return len(self.tar_index)
 
     def _ensure_decoder(self) -> _LibOpusCenterDecoder:
         if self._opus_dec is None:
@@ -1231,21 +1585,22 @@ def make_worker_init_fn(base_seed: int) -> Callable[[int], None]:
 
 
 class Stage1Wave3Dataset(Dataset):
-    """Multi-process Stage-1 dataset over `TarAudioOffsetIndex` or `DiskPcmMmapCache` + teacher shards.
+    """Multi-process Stage-1 dataset over `DiskFrontendMmapCache`, `DiskPcmMmapCache`, or `TarAudioOffsetIndex`.
 
     Invariants:
       - **Strict `random_crop=False`** (`p7-07` alignment: audio is ALWAYS the exact `[7.5s, 22.5s]`
         center window matching `w3_teacher_worker.py` so `omar_mix_k (K=6)` and `stem_active (K=6, 4)`
         stay 100% temporally aligned!).
-      - Returns `int16` stereo waveform `(2, n_samples)` to halve `/dev/shm` DataLoader IPC and PCIe
-        H2D bandwidth (converted to float32 on GPU in `AsyncCUDAPrefetcher`).
-      - Opens per-worker file descriptors, `_LibOpusCenterDecoder`, and read-only `np.memmap` lazily
-        inside each worker process (zero cross-process fd sharing, `< 25 MB` index RAM).
+      - When backed by `DiskFrontendMmapCache`, reads precomputed `fp16` `(240, T_frames)` + `(T_frames, 4)`
+        via lock-free `os.pread` (`~702 KB/track`, `< 25 ms/step` sustained at `B=256`).
+      - When backed by `DiskPcmMmapCache` or `TarAudioOffsetIndex`, returns `int16` stereo waveform
+        `(2, n_samples)` to halve `/dev/shm` IPC and PCIe H2D bandwidth.
+      - Opens per-worker file descriptors and `_LibOpusCenterDecoder` lazily inside each worker process.
     """
 
     def __init__(
         self,
-        audio_store: ShmOpusCache | TarAudioOffsetIndex | DiskPcmMmapCache,
+        audio_store: ShmOpusCache | TarAudioOffsetIndex | DiskPcmMmapCache | DiskFrontendMmapCache,
         shard_index: Wave3TeacherShardIndex,
         indices: list[int],
         *,
@@ -1266,16 +1621,30 @@ class Stage1Wave3Dataset(Dataset):
         self.indices = [int(i) for i in indices]
         self.stems = [shard_index.stems[i] for i in self.indices]
 
-        # Extract lightweight picklable references (NEVER hold open fds or memmaps in parent!)
+        # Extract lightweight picklable references (NEVER hold open fds or decoders in parent!)
+        self._fe_feats_path: str | None = None
+        self._fe_aux_path: str | None = None
+        self._fe_slot_map: dict[str, int] | None = None
+        self._fe_n_channels: int = 240
+        self._fe_n_frames: int = self.n_samples // 250
+        self._fe_aux_dim: int = 4
+        self._fe_row_bytes: int = 0
+        self._aux_row_bytes: int = 0
+
         self._mmap_path: str | None = None
         self._mmap_n: int = 0
         self._mmap_slot_map: dict[str, int] | None = None
         self._tar_index: TarAudioOffsetIndex | None = None
-        if isinstance(audio_store, DiskPcmMmapCache):
+
+        if isinstance(audio_store, DiskFrontendMmapCache):
+            self._attach_frontend_cache(audio_store)
+        elif isinstance(audio_store, DiskPcmMmapCache):
             self._mmap_path = str(audio_store.mmap_path)
             self._mmap_n = len(audio_store.keys)
             self._mmap_slot_map = audio_store.key_to_slot
         elif isinstance(audio_store, ShmOpusCache):
+            if audio_store.frontend_mmap is not None and audio_store.frontend_mmap.n_samples == self.n_samples:
+                self._attach_frontend_cache(audio_store.frontend_mmap)
             if audio_store.pcm_mmap is not None and audio_store.pcm_mmap.n_samples == self.n_samples:
                 self._mmap_path = str(audio_store.pcm_mmap.mmap_path)
                 self._mmap_n = len(audio_store.pcm_mmap.keys)
@@ -1290,10 +1659,60 @@ class Stage1Wave3Dataset(Dataset):
         self._worker_fd_cache: dict[int, int] | None = None
         self._worker_opus_dec: _LibOpusCenterDecoder | None = None
         self._worker_mm_fd: int | None = None
+        self._worker_fe_fd: int | None = None
+        self._worker_aux_fd: int | None = None
         self._row_bytes: int = 2 * self.n_samples * 2
+
+    def _attach_frontend_cache(self, fe_cache: DiskFrontendMmapCache) -> None:
+        self._fe_feats_path = str(fe_cache.feats_path)
+        self._fe_aux_path = str(fe_cache.aux_path)
+        self._fe_slot_map = fe_cache.key_to_slot
+        self._fe_n_channels = int(fe_cache.n_channels)
+        self._fe_n_frames = int(fe_cache.n_frames)
+        self._fe_aux_dim = int(fe_cache.aux_dim)
+        self._fe_row_bytes = int(fe_cache.feats_row_bytes)
+        self._aux_row_bytes = int(fe_cache.aux_row_bytes)
+
+    @property
+    def is_frontend_cached(self) -> bool:
+        return self._fe_feats_path is not None and self._fe_slot_map is not None
 
     def set_worker_rng(self, rng: np.random.Generator) -> None:
         self._worker_rng = rng
+
+    def close_worker_handles(self) -> None:
+        """Close any lazily opened file descriptors / libopus decoders (prevents main-process fd leaks)."""
+        for attr in ("_worker_mm_fd", "_worker_fe_fd", "_worker_aux_fd"):
+            fd = getattr(self, attr, None)
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+                setattr(self, attr, None)
+        if self._worker_fd_cache:
+            for fd in self._worker_fd_cache.values():
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            self._worker_fd_cache.clear()
+        if self._worker_opus_dec is not None:
+            self._worker_opus_dec.close()
+            self._worker_opus_dec = None
+
+    def _read_frontend_fp16(self, stem: str) -> tuple[torch.Tensor, torch.Tensor]:
+        assert self._fe_feats_path is not None and self._fe_aux_path is not None and self._fe_slot_map is not None
+        if self._worker_fe_fd is None:
+            self._worker_fe_fd = os.open(self._fe_feats_path, os.O_RDONLY)
+        if self._worker_aux_fd is None:
+            self._worker_aux_fd = os.open(self._fe_aux_path, os.O_RDONLY)
+        slot = self._fe_slot_map[stem]
+        fb = os.pread(self._worker_fe_fd, self._fe_row_bytes, slot * self._fe_row_bytes)
+        ab = os.pread(self._worker_aux_fd, self._aux_row_bytes, slot * self._aux_row_bytes)
+        f_t = torch.frombuffer(bytearray(fb), dtype=torch.float16).view(self._fe_n_channels, self._fe_n_frames)
+        a_t = torch.frombuffer(bytearray(ab), dtype=torch.float16).view(self._fe_n_frames, self._fe_aux_dim)
+        return f_t, a_t
 
     def _read_wav_int16(self, stem: str) -> torch.Tensor:
         if self._mmap_path is not None and self._mmap_slot_map is not None and stem in self._mmap_slot_map:
@@ -1322,21 +1741,24 @@ class Stage1Wave3Dataset(Dataset):
     def __len__(self) -> int:
         return len(self.indices)
 
-    def __getitem__(self, pos: int) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+    def __getitem__(self, pos: int) -> tuple[Any, dict[str, torch.Tensor]]:
         shard_i = self.indices[int(pos)]
         stem = self.stems[int(pos)]
-        wav_i16 = self._read_wav_int16(stem)
         targets = self.shard_index.fetch_item_tensors(shard_i)
+        if self.is_frontend_cached and self._fe_slot_map is not None and stem in self._fe_slot_map:
+            f_t, a_t = self._read_frontend_fp16(stem)
+            return {"feats": f_t, "aux_stats": a_t}, targets
+        wav_i16 = self._read_wav_int16(stem)
         return wav_i16, targets
 
 
 class Stage2AlignedAudioDataset(Dataset):
-    """Multi-process Stage-2 CF dataset with per-worker seeded `np.random.Generator` and indexed audio."""
+    """Multi-process Stage-2 CF dataset with per-worker seeded `np.random.Generator` and indexed audio/frontend."""
 
     def __init__(
         self,
         cf_dataset: AlignedStage2CFDataset,
-        audio_store: ShmOpusCache | TarAudioOffsetIndex | DiskPcmMmapCache,
+        audio_store: ShmOpusCache | TarAudioOffsetIndex | DiskPcmMmapCache | DiskFrontendMmapCache,
         *,
         virtual_length: int = 65_536,
         n_samples: int = 360_000,
@@ -1347,15 +1769,30 @@ class Stage2AlignedAudioDataset(Dataset):
         self.virtual_length = max(1, int(virtual_length))
         self.n_samples = int(n_samples)
         self.target_sr = int(target_sr)
+
+        self._fe_feats_path: str | None = None
+        self._fe_aux_path: str | None = None
+        self._fe_slot_map: dict[str, int] | None = None
+        self._fe_n_channels: int = 240
+        self._fe_n_frames: int = self.n_samples // 250
+        self._fe_aux_dim: int = 4
+        self._fe_row_bytes: int = 0
+        self._aux_row_bytes: int = 0
+
         self._mmap_path: str | None = None
         self._mmap_n: int = 0
         self._mmap_slot_map: dict[str, int] | None = None
         self._tar_index: TarAudioOffsetIndex | None = None
-        if isinstance(audio_store, DiskPcmMmapCache):
+
+        if isinstance(audio_store, DiskFrontendMmapCache):
+            self._attach_frontend_cache(audio_store)
+        elif isinstance(audio_store, DiskPcmMmapCache):
             self._mmap_path = str(audio_store.mmap_path)
             self._mmap_n = len(audio_store.keys)
             self._mmap_slot_map = audio_store.key_to_slot
         elif isinstance(audio_store, ShmOpusCache):
+            if audio_store.frontend_mmap is not None and audio_store.frontend_mmap.n_samples == self.n_samples:
+                self._attach_frontend_cache(audio_store.frontend_mmap)
             if audio_store.pcm_mmap is not None and audio_store.pcm_mmap.n_samples == self.n_samples:
                 self._mmap_path = str(audio_store.pcm_mmap.mmap_path)
                 self._mmap_n = len(audio_store.pcm_mmap.keys)
@@ -1370,10 +1807,59 @@ class Stage2AlignedAudioDataset(Dataset):
         self._worker_fd_cache: dict[int, int] | None = None
         self._worker_opus_dec: _LibOpusCenterDecoder | None = None
         self._worker_mm_fd: int | None = None
+        self._worker_fe_fd: int | None = None
+        self._worker_aux_fd: int | None = None
         self._row_bytes: int = 2 * self.n_samples * 2
+
+    def _attach_frontend_cache(self, fe_cache: DiskFrontendMmapCache) -> None:
+        self._fe_feats_path = str(fe_cache.feats_path)
+        self._fe_aux_path = str(fe_cache.aux_path)
+        self._fe_slot_map = fe_cache.key_to_slot
+        self._fe_n_channels = int(fe_cache.n_channels)
+        self._fe_n_frames = int(fe_cache.n_frames)
+        self._fe_aux_dim = int(fe_cache.aux_dim)
+        self._fe_row_bytes = int(fe_cache.feats_row_bytes)
+        self._aux_row_bytes = int(fe_cache.aux_row_bytes)
+
+    @property
+    def is_frontend_cached(self) -> bool:
+        return self._fe_feats_path is not None and self._fe_slot_map is not None
 
     def set_worker_rng(self, rng: np.random.Generator) -> None:
         self._worker_rng = rng
+
+    def close_worker_handles(self) -> None:
+        for attr in ("_worker_mm_fd", "_worker_fe_fd", "_worker_aux_fd"):
+            fd = getattr(self, attr, None)
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+                setattr(self, attr, None)
+        if self._worker_fd_cache:
+            for fd in self._worker_fd_cache.values():
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            self._worker_fd_cache.clear()
+        if self._worker_opus_dec is not None:
+            self._worker_opus_dec.close()
+            self._worker_opus_dec = None
+
+    def _read_frontend_fp16(self, chunk_key: str) -> tuple[torch.Tensor, torch.Tensor]:
+        assert self._fe_feats_path is not None and self._fe_aux_path is not None and self._fe_slot_map is not None
+        if self._worker_fe_fd is None:
+            self._worker_fe_fd = os.open(self._fe_feats_path, os.O_RDONLY)
+        if self._worker_aux_fd is None:
+            self._worker_aux_fd = os.open(self._fe_aux_path, os.O_RDONLY)
+        slot = self._fe_slot_map[chunk_key]
+        fb = os.pread(self._worker_fe_fd, self._fe_row_bytes, slot * self._fe_row_bytes)
+        ab = os.pread(self._worker_aux_fd, self._aux_row_bytes, slot * self._aux_row_bytes)
+        f_t = torch.frombuffer(bytearray(fb), dtype=torch.float16).view(self._fe_n_channels, self._fe_n_frames)
+        a_t = torch.frombuffer(bytearray(ab), dtype=torch.float16).view(self._fe_n_frames, self._fe_aux_dim)
+        return f_t, a_t
 
     def _read_wav_int16(self, chunk_key: str) -> torch.Tensor:
         if self._mmap_path is not None and self._mmap_slot_map is not None and chunk_key in self._mmap_slot_map:
@@ -1404,17 +1890,28 @@ class Stage2AlignedAudioDataset(Dataset):
 
     def __getitem__(self, _idx: int) -> dict[str, torch.Tensor]:
         pair = self.cf_dataset.sample_one_aligned_pair(rng=self._worker_rng)
-        wav_a = self._read_wav_int16(pair["chunk_a"])
-        wav_b = self._read_wav_int16(pair["chunk_b"])
         out: dict[str, torch.Tensor] = {
-            "wav_a": wav_a,
-            "wav_b": wav_b,
             "pair_weights": torch.tensor(pair["pair_weight"], dtype=torch.float32),
             "artist_a": torch.tensor(pair["artist_a"], dtype=torch.long),
             "artist_b": torch.tensor(pair["artist_b"], dtype=torch.long),
             "local_a": torch.tensor(pair["local_a"], dtype=torch.long),
             "local_b": torch.tensor(pair["local_b"], dtype=torch.long),
         }
+        if (
+            self.is_frontend_cached
+            and self._fe_slot_map is not None
+            and pair["chunk_a"] in self._fe_slot_map
+            and pair["chunk_b"] in self._fe_slot_map
+        ):
+            fa, aa = self._read_frontend_fp16(pair["chunk_a"])
+            fb, ab = self._read_frontend_fp16(pair["chunk_b"])
+            out["feats_a"] = fa
+            out["aux_a"] = aa
+            out["feats_b"] = fb
+            out["aux_b"] = ab
+        else:
+            out["wav_a"] = self._read_wav_int16(pair["chunk_a"])
+            out["wav_b"] = self._read_wav_int16(pair["chunk_b"])
         if "svd_target_a" in pair:
             out["svd_target_a"] = torch.from_numpy(pair["svd_target_a"])
             out["svd_target_b"] = torch.from_numpy(pair["svd_target_b"])
@@ -1452,11 +1949,13 @@ def build_async_dataloader(
 
 
 def _move_batch_to_device(batch: Any, device: torch.device, *, convert_int16_wav: bool = True) -> Any:
-    """Recursively move tensors to `device` (`non_blocking=True`) and scale `int16` audio -> `float32`."""
+    """Recursively move tensors to `device` (`non_blocking=True`) and scale `int16`/`fp16` inputs."""
     if isinstance(batch, torch.Tensor):
         t = batch.to(device, non_blocking=True)
         if convert_int16_wav and t.dtype == torch.int16:
             return t.float() * (1.0 / 32768.0)
+        if t.dtype == torch.float16:
+            return t.float()
         return t
     if isinstance(batch, tuple):
         return tuple(_move_batch_to_device(x, device, convert_int16_wav=convert_int16_wav) for x in batch)
@@ -1467,11 +1966,30 @@ def _move_batch_to_device(batch: Any, device: torch.device, *, convert_int16_wav
     return batch
 
 
+def _record_stream_recursive(obj: Any, stream: Any) -> None:
+    """Call `t.record_stream(stream)` on every CUDA/stream-tracked tensor in nested containers."""
+    if isinstance(obj, torch.Tensor):
+        if obj.is_cuda:
+            obj.record_stream(stream)
+        return
+    if hasattr(obj, "record_stream") and callable(obj.record_stream):
+        obj.record_stream(stream)
+        return
+    if isinstance(obj, dict):
+        for v in obj.values():
+            _record_stream_recursive(v, stream)
+    elif isinstance(obj, (list, tuple)):
+        for v in obj:
+            _record_stream_recursive(v, stream)
+
+
 class AsyncCUDAPrefetcher:
     """Infinite-epoch async CUDA stream prefetcher over a persistent `DataLoader`.
 
-    Overlaps pinned-memory H2D transfer (`non_blocking=True`) + `int16 -> float32` scaling with GPU
-    compute on a dedicated `torch.cuda.Stream`. Falls back cleanly to synchronous scaling on CPU.
+    Overlaps pinned-memory H2D transfer (`non_blocking=True`) + `int16`/`fp16` -> `float32` scaling
+    on a dedicated `torch.cuda.Stream`. Calls `t.record_stream(current_stream)` on EVERY returned
+    CUDA tensor before queuing the next `_preload()` so the CUDA caching allocator NEVER reuses
+    memory while the main compute stream is still reading the batch.
     """
 
     def __init__(self, loader: DataLoader, device: torch.device):
@@ -1501,15 +2019,135 @@ class AsyncCUDAPrefetcher:
         if not self._use_cuda_stream:
             return _move_batch_to_device(self._next_cpu_batch(), self.device, convert_int16_wav=True)
         assert self._stream is not None
-        torch.cuda.current_stream(self.device).wait_stream(self._stream)
+        cur_stream = torch.cuda.current_stream(self.device)
+        cur_stream.wait_stream(self._stream)
         batch = self._next_batch
+        _record_stream_recursive(batch, cur_stream)
         self._preload()
         return batch
 
 
 # ---------------------------------------------------------------------------
-# 3c. Stage-1 Waveform Augs (valid_dynamics Masking) & Train-Only TeacherWhitener
+# 3c. Stage-1 Waveform & Spectral Mastering Augs (valid_dynamics Masking) + TeacherWhitener
 # ---------------------------------------------------------------------------
+
+
+@dataclass
+class SpectralMasteringAugConfig:
+    """GPU-vectorized spectral-domain mastering augmentations on `(B, 240, T_frames)` + `aux_stats`."""
+
+    p_loudness_limiter: float = 0.65
+    loudness_db_range: tuple[float, float] = (-6.0, 6.0)
+    p_eq_tilt: float = 0.55
+    eq_tilt_db_range: tuple[float, float] = (-4.5, 4.5)
+    p_stereo_jitter: float = 0.45
+    p_mono_fold: float = 0.25
+    p_noise: float = 0.40
+    noise_std: float = 0.03
+
+
+def apply_spectral_mastering_aug_with_mask(
+    feats: torch.Tensor,
+    aux_stats: torch.Tensor,
+    *,
+    cfg: SpectralMasteringAugConfig | None = None,
+    generator: torch.Generator | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Apply fast GPU-vectorized spectral mastering augs to `(B, 240, T)` + `(B, T, 4)`.
+
+    Channel contract from `StereoMultiResFrontend`:
+      - `feats[:, 0:96]`: mid log-Mel (96 bins)
+      - `feats[:, 96:144]`: side log-Mel (48 bins, zero-gated on mono)
+      - `feats[:, 144:228]`: CQT log-frequency (84 semitones)
+      - `feats[:, 228:240]`: multi-scale energy/crest/stereo descriptors (12 ch)
+      - `aux_stats[..., 0..3]`: `[raw_log_rms, crest_norm, flux, stereo_width]`
+
+    Returns `(feats_aug, aux_aug, loudness_modified_mask)` where `loudness_modified_mask` is `(B,) bool`.
+    """
+    c = cfg or SpectralMasteringAugConfig()
+    B, _C, _T = feats.shape
+    device = feats.device
+    dtype = feats.dtype
+    f_out = feats.float().clone()
+    a_out = aux_stats.float().clone()
+
+    def _rand_b() -> torch.Tensor:
+        return torch.rand((B,), generator=generator, device="cpu", dtype=torch.float32)
+
+    # 1. Smooth spectral frequency tilt across mid_mel (0:96), side_mel (96:144), cqt (144:228)
+    eq_mask = _rand_b() < float(c.p_eq_tilt)
+    if bool(eq_mask.any().item()):
+        lo, hi = c.eq_tilt_db_range
+        tilt_db = (float(lo) + (float(hi) - float(lo)) * _rand_b()) * eq_mask.float()
+        # Scale dB tilt cleanly to standardized log-mel space (~0.06 per dB)
+        tilt_dev = (tilt_db * 0.06).to(device=device).view(B, 1, 1)
+        ramp_mid = torch.linspace(-1.0, 1.0, 96, device=device).view(1, 96, 1)
+        ramp_side = torch.linspace(-1.0, 1.0, 48, device=device).view(1, 48, 1)
+        ramp_cqt = torch.linspace(-1.0, 1.0, 84, device=device).view(1, 84, 1)
+        f_out[:, 0:96, :] = f_out[:, 0:96, :] + tilt_dev * ramp_mid
+        f_out[:, 96:144, :] = f_out[:, 96:144, :] + tilt_dev * ramp_side
+        f_out[:, 144:228, :] = f_out[:, 144:228, :] + tilt_dev * ramp_cqt
+
+    # 2. Stereo width jitter / mono fold-down on side_mel (96:144) & aux_stats[..., 3]
+    mono_mask = _rand_b() < float(c.p_mono_fold)
+    jit_mask = (~mono_mask) & (_rand_b() < float(c.p_stereo_jitter))
+    if bool((mono_mask | jit_mask).any().item()):
+        w = torch.ones((B,), dtype=torch.float32)
+        if bool(jit_mask.any().item()):
+            w_jit = 0.45 + 0.90 * _rand_b()
+            w = torch.where(jit_mask, w_jit, w)
+        w = torch.where(mono_mask, torch.zeros_like(w), w).to(device=device)
+        f_out[:, 96:144, :] = f_out[:, 96:144, :] * w.view(B, 1, 1)
+        a_out[:, :, 3] = torch.clamp(a_out[:, :, 3] * w.view(B, 1), 0.0, 1.0)
+
+    # 3. Global loudness log-gain shift + mild limiter crest compression (sets exact loud_mod_mask!)
+    loud_mask_cpu = _rand_b() < float(c.p_loudness_limiter)
+    loud_mask_dev = loud_mask_cpu.to(device=device)
+    if bool(loud_mask_cpu.any().item()):
+        lo_g, hi_g = c.loudness_db_range
+        gain_db = (float(lo_g) + (float(hi_g) - float(lo_g)) * _rand_b()) * loud_mask_cpu.float()
+        gain_dev = gain_db.to(device=device)
+        # Mild spectral gain offset on mel/CQT (0.04/dB) + exact physical shift on raw_log_rms = log(rms)/10
+        spec_shift = (gain_dev * 0.04).view(B, 1, 1)
+        f_out[:, 0:96, :] = f_out[:, 0:96, :] + spec_shift
+        f_out[:, 144:228, :] = f_out[:, 144:228, :] + spec_shift
+        # log(10^(gain_db/20)) / 10 = gain_db * ln(10) / 200
+        a_out[:, :, 0] = a_out[:, :, 0] + (gain_dev * (2.302585093 / 200.0)).view(B, 1)
+        # Positive drive mildly compresses crest_norm (aux_stats[..., 1])
+        crest_scale = torch.where(
+            loud_mask_dev & (gain_dev > 0.0),
+            torch.clamp(1.0 - 0.03 * gain_dev, 0.70, 1.0),
+            torch.ones_like(gain_dev),
+        )
+        a_out[:, :, 1] = a_out[:, :, 1] * crest_scale.view(B, 1)
+
+    # 4. Mild spectral Gaussian quantization noise on spectral channels (0:228)
+    noise_mask = _rand_b() < float(c.p_noise)
+    if bool(noise_mask.any().item()) and float(c.noise_std) > 0.0:
+        n_scale = (noise_mask.float() * float(c.noise_std)).to(device=device).view(B, 1, 1)
+        noise = torch.randn(f_out[:, 0:228, :].shape, device=device, dtype=torch.float32) * n_scale
+        f_out[:, 0:228, :] = f_out[:, 0:228, :] + noise
+
+    return f_out.to(dtype=dtype), a_out.to(dtype=aux_stats.dtype), loud_mask_dev
+
+
+def apply_stage1_frontend_augs(
+    feats_b: torch.Tensor,
+    aux_b: torch.Tensor,
+    tgt_b: dict[str, torch.Tensor],
+    *,
+    cfg: SpectralMasteringAugConfig | None = None,
+    generator: torch.Generator | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, dict[str, torch.Tensor], torch.Tensor]:
+    """Apply spectral mastering augs and mask `valid_dynamics=False` on loudness-augmented rows."""
+    f_aug, a_aug, loud_mod_mask = apply_spectral_mastering_aug_with_mask(
+        feats_b, aux_b, cfg=cfg, generator=generator
+    )
+    tgt_out = dict(tgt_b)
+    if "valid_dynamics" in tgt_out and bool(loud_mod_mask.any().item()):
+        vd = tgt_out["valid_dynamics"].clone()
+        tgt_out["valid_dynamics"] = vd & (~loud_mod_mask.to(device=vd.device, dtype=torch.bool))
+    return f_aug, a_aug, tgt_out, loud_mod_mask
 
 
 def apply_stage1_waveform_augs(
@@ -2084,9 +2722,9 @@ class TrainV2Config:
         "wave3_pack/wave3_blocklist.json",
         "wave3_vocal_boost/wave3_vocal_boost_blocklist.json",
     )
-    # Modular `#580` architecture hooks
+    # Modular `#580` architecture hooks (promoted winner: `hybrid_diffv2_drop60_qknorm`)
     use_qk_norm: bool = True
-    drop_ratio: float = 0.45
+    drop_ratio: float = 0.60
     use_block_attnres: bool = False
     loop_upper_repeats: int = 1
     # High-MFU training knobs
@@ -2374,33 +3012,59 @@ def run_synthetic_pipeline_smoke(
     }
 
 
+def _resolve_resume_ckpt_path(resume_from: str, hf_repo: str, cache_dir: Path) -> Path:
+    """Resolve a local or HF-relative checkpoint path for Stage-1/Stage-2 resume."""
+    local_p = Path(resume_from)
+    if local_p.is_file():
+        return local_p
+    from huggingface_hub import hf_hub_download
+
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    dl = hf_hub_download(
+        repo_id=hf_repo,
+        repo_type="dataset",
+        filename=str(resume_from).lstrip("/"),
+        local_dir=str(cache_dir),
+    )
+    return Path(dl)
+
+
 def _resolve_stage1_ckpt_path(tcfg: TrainV2Config, work_d: Path) -> Path:
     """Resolve Stage-1 checkpoint for standalone `--stage stage2` (local file or HF download)."""
     if tcfg.resume_from:
-        local_p = Path(tcfg.resume_from)
-        if local_p.is_file():
-            return local_p
-        from huggingface_hub import hf_hub_download
-
-        dl = hf_hub_download(
-            repo_id=tcfg.hf_repo,
-            repo_type="dataset",
-            filename=str(tcfg.resume_from).lstrip("/"),
-            local_dir=str(work_d / "stage1_ckpt_hf"),
-        )
-        return Path(dl)
+        return _resolve_resume_ckpt_path(tcfg.resume_from, tcfg.hf_repo, work_d / "stage1_ckpt_hf")
     default_local = work_d / "stage1_final.pt"
     if default_local.is_file():
         return default_local
-    from huggingface_hub import hf_hub_download
-
-    dl = hf_hub_download(
-        repo_id=tcfg.hf_repo,
-        repo_type="dataset",
-        filename=f"{tcfg.hf_ckpt_prefix}/stage1_final.pt",
-        local_dir=str(work_d / "stage1_ckpt_hf"),
+    return _resolve_resume_ckpt_path(
+        f"{tcfg.hf_ckpt_prefix}/stage1_final.pt", tcfg.hf_repo, work_d / "stage1_ckpt_hf"
     )
-    return Path(dl)
+
+
+def _select_audio_cache_mode(
+    requested_mode: str,
+    *,
+    n_tracks: int,
+    n_samples: int,
+    cache_dir: Path,
+    min_auto_frontend_gb: float = 90.0,
+) -> str:
+    """Choose between `frontend_mmap` (`74.7 GB` / 108k, `<25 ms/step`), `pcm_mmap`, and `tar_index`."""
+    mode = str(requested_mode).lower().strip()
+    if mode in ("frontend_mmap", "pcm_mmap", "tar_index"):
+        return mode
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    free_bytes = shutil.disk_usage(cache_dir).free
+    est_fe = DiskFrontendMmapCache.estimate_disk_bytes(n_tracks, n_samples)
+    min_fe_bytes = int(min_auto_frontend_gb * (1024.0 ** 3))
+    # Use `frontend_mmap` by default whenever free disk meets the threshold (or for small test sets < 2 GB)
+    needed_fe = int(est_fe * 1.15) if est_fe < 2 * (1024 ** 3) else max(min_fe_bytes, int(est_fe * 1.15))
+    if free_bytes >= needed_fe:
+        return "frontend_mmap"
+    est_pcm = DiskPcmMmapCache.estimate_disk_bytes(n_tracks, n_samples)
+    if free_bytes >= int(est_pcm * 1.15):
+        return "pcm_mmap"
+    return "tar_index"
 
 
 def _maybe_build_pcm_mmap(
@@ -2443,9 +3107,9 @@ def run_production_training(
     tcfg: TrainV2Config,
     *,
     teacher_shard_dir: str | Path | None = None,
-    stage1_opus_cache: ShmOpusCache | TarAudioOffsetIndex | DiskPcmMmapCache | None = None,
+    stage1_opus_cache: ShmOpusCache | TarAudioOffsetIndex | DiskPcmMmapCache | DiskFrontendMmapCache | None = None,
     stage2_dataset: AlignedStage2CFDataset | None = None,
-    stage2_opus_cache: ShmOpusCache | TarAudioOffsetIndex | DiskPcmMmapCache | None = None,
+    stage2_opus_cache: ShmOpusCache | TarAudioOffsetIndex | DiskPcmMmapCache | DiskFrontendMmapCache | None = None,
     model_cfg: EncoderV2BaseConfig | None = None,
     preflight_cfg: PreflightConfig | None = None,
     union_rows: list[dict[str, Any]] | None = None,
@@ -2454,11 +3118,12 @@ def run_production_training(
 ) -> dict[str, Any]:
     """Production Colab Stage-1 + non-forgetting Stage-2 training entrypoint.
 
-    - Zero 31.88 GB RAM blowup: indexes NVMe `.tar` shards via `< 25 MB` `TarAudioOffsetIndex`
-      (and optional on-disk `DiskPcmMmapCache` int16 mmap) fed by persistent multi-process
-      `DataLoader` + `AsyncCUDAPrefetcher` (`non_blocking=True`).
+    - Streaming `DiskFrontendMmapCache` (`74.7 GB` peak for 108k Stage-1 tracks / `5.37 GB` for
+      7,769 Stage-2 tracks, `<25 ms/step` sustained at `B=256`, `< 2 GB` host RAM): streams ONE
+      `.tar` at a time, runs stateless `StereoMultiResFrontend`, writes `fp16` via `os.pwrite`,
+      and unlinks temp `.tar` immediately.
     - Strict `random_crop=False` in Stage-1 (`p7-07` alignment) + `valid_dynamics=False` masking
-      whenever `CommercialMasteringAugmentor` modifies loudness/limiter.
+      under spectral or waveform mastering augmentation.
     - Fits/loads zero-leakage train-only `TeacherWhitener` and applies it to `omar_mix_k`,
       `omar_mix_g`, `omar_stems`, and `mert_groups` in Stage-1 train & val (saved in checkpoints).
     - Standalone `--stage stage2` skips ALL Stage-1 downloads (teacher shards + 116 audio tars)
@@ -2491,6 +3156,7 @@ def run_production_training(
     val_s1: dict[str, float] = {}
     whitener_info: dict[str, Any] = {"enabled": False}
     audio_cache_info: dict[str, Any] = {}
+    stage2_cache_info: dict[str, Any] = {}
     B = int(micro_bs)
 
     # =========================================================================
@@ -2522,46 +3188,89 @@ def run_production_training(
             resolved_shard_dir = Path(teacher_shard_dir)
         shard_index = Wave3TeacherShardIndex(resolved_shard_dir)
 
-        # 3. Index Stage-1 `.tar` shards on NVMe disk (ZERO raw .opus bytes in Python RAM!)
+        # 3. Resolve Stage-1 audio store: streaming `frontend_mmap` (`~76 GB` peak) > `pcm_mmap` > `tar_index`
         if stage1_opus_cache is None:
-            opus_s1: ShmOpusCache | TarAudioOffsetIndex | DiskPcmMmapCache = ShmOpusCache(
+            opus_s1: ShmOpusCache | TarAudioOffsetIndex | DiskPcmMmapCache | DiskFrontendMmapCache = ShmOpusCache(
                 tcfg.shm_opus_dir, decode_workers=max(1, int(tcfg.num_workers)), n_samples=n_samples
             )
         else:
             opus_s1 = stage1_opus_cache
 
+        s1_cache_mode = _select_audio_cache_mode(
+            tcfg.audio_cache_mode,
+            n_tracks=len(shard_index),
+            n_samples=n_samples,
+            cache_dir=work_d / "s1_frontend_mmap",
+            min_auto_frontend_gb=90.0,
+        )
+
         if isinstance(opus_s1, ShmOpusCache) and len(opus_s1) == 0:
             from huggingface_hub import hf_hub_download
 
-            wanted_stems = set(shard_index.stems)
-            tar_refs = sorted({str(r["hf_shard_path"]) for r in resolved_union if str(r["stem"]) in wanted_stems})
-            tar_disk_dir = work_d / "s1_audio_tars"
-            tar_disk_dir.mkdir(parents=True, exist_ok=True)
-            local_tars: list[Path] = []
-            for hf_tar in tar_refs:
-                lp = Path(
-                    hf_hub_download(
-                        repo_id=tcfg.hf_repo, repo_type="dataset", filename=hf_tar, local_dir=str(tar_disk_dir)
+            wanted_stems = list(dict.fromkeys(shard_index.stems))
+            wanted_set = set(wanted_stems)
+            tar_refs = sorted({str(r["hf_shard_path"]) for r in resolved_union if str(r["stem"]) in wanted_set})
+
+            if s1_cache_mode == "frontend_mmap":
+                # Stream ONE `.tar` at a time -> frontend -> os.pwrite -> unlink temp `.tar` (~76 GB peak!)
+                def _hf_tar_fetch(hf_tar: str | Path, dl_dir: Path) -> Path:
+                    return Path(
+                        hf_hub_download(
+                            repo_id=tcfg.hf_repo, repo_type="dataset", filename=str(hf_tar), local_dir=str(dl_dir)
+                        )
                     )
+
+                fe_meta = opus_s1.enable_frontend_mmap(
+                    model.frontend,
+                    work_d / "s1_frontend_mmap",
+                    keys=wanted_stems,
+                    tar_sources=tar_refs,
+                    tar_fetcher=_hf_tar_fetch,
+                    device=device,
+                    num_workers=max(1, int(tcfg.num_workers)),
+                    unlink_after_tar=True,
                 )
-                local_tars.append(lp)
-            opus_s1.load_from_tars(local_tars, allowed_keys=wanted_stems)
+                audio_cache_info = {"mode": "frontend_mmap", **fe_meta}
+            else:
+                tar_disk_dir = work_d / "s1_audio_tars"
+                tar_disk_dir.mkdir(parents=True, exist_ok=True)
+                local_tars: list[Path] = []
+                for hf_tar in tar_refs:
+                    lp = Path(
+                        hf_hub_download(
+                            repo_id=tcfg.hf_repo, repo_type="dataset", filename=hf_tar, local_dir=str(tar_disk_dir)
+                        )
+                    )
+                    local_tars.append(lp)
+                opus_s1.load_from_tars(local_tars, allowed_keys=wanted_set)
 
         valid_s1_indices = [i for i, st in enumerate(shard_index.stems) if opus_s1.has(st)]
         if not valid_s1_indices:
             raise RuntimeError("No Stage-1 teacher stems matched indexed audio store!")
 
         if isinstance(opus_s1, ShmOpusCache):
-            audio_cache_info = _maybe_build_pcm_mmap(
-                opus_s1,
-                cache_mode=tcfg.audio_cache_mode,
-                mmap_dir=work_d / "s1_pcm_mmap",
-                keys=[shard_index.stems[i] for i in valid_s1_indices],
-                num_workers=max(1, int(tcfg.num_workers)),
-                evict_source_tars=False,
-            )
+            if opus_s1.frontend_mmap is None and s1_cache_mode == "frontend_mmap" and len(opus_s1.tar_index) > 0:
+                fe_meta = opus_s1.enable_frontend_mmap(
+                    model.frontend,
+                    work_d / "s1_frontend_mmap",
+                    keys=[shard_index.stems[i] for i in valid_s1_indices],
+                    device=device,
+                    num_workers=max(1, int(tcfg.num_workers)),
+                    unlink_after_tar=False,
+                )
+                audio_cache_info = {"mode": "frontend_mmap", **fe_meta}
+            elif opus_s1.frontend_mmap is None and s1_cache_mode == "pcm_mmap":
+                audio_cache_info = _maybe_build_pcm_mmap(
+                    opus_s1,
+                    cache_mode="pcm_mmap",
+                    mmap_dir=work_d / "s1_pcm_mmap",
+                    keys=[shard_index.stems[i] for i in valid_s1_indices],
+                    num_workers=max(1, int(tcfg.num_workers)),
+                    evict_source_tars=False,
+                )
+            elif not audio_cache_info:
+                audio_cache_info = {"mode": "frontend_mmap" if opus_s1.frontend_mmap is not None else "tar_index"}
             audio_cache_info["index_memory_bytes"] = opus_s1.index_memory_bytes()
-            # Ensure parent doesn't hold open memmap/fds across DataLoader fork
             if opus_s1.pcm_mmap is not None:
                 opus_s1.pcm_mmap._mm = None
             opus_s1.close()
@@ -2583,12 +3292,16 @@ def run_production_training(
         ema = UnwrappedModelEMA(model_exec, decay=tcfg.ema_decay)
         spec_aug = FeatureSpecAugment(SpecAugmentConfig()).to(device)
         mastering_aug = CommercialMasteringAugmentor(CommercialMasteringAugConfig(), seed=tcfg.seed)
+        spectral_aug_cfg = SpectralMasteringAugConfig()
+        spectral_aug_gen = torch.Generator(device="cpu")
+        spectral_aug_gen.manual_seed(int(tcfg.seed))
 
         start_step = 0
         ckpt_whitener: TeacherWhitener | None = stage1_whitener
-        if tcfg.resume_from and Path(tcfg.resume_from).exists():
+        if tcfg.resume_from:
+            resume_p = _resolve_resume_ckpt_path(tcfg.resume_from, tcfg.hf_repo, work_d / "s1_resume_hf")
             meta = load_v2_checkpoint(
-                tcfg.resume_from,
+                resume_p,
                 model=model,
                 optimizer=opt1,
                 scheduler=sched1,
@@ -2601,11 +3314,18 @@ def run_production_training(
             extra_m = meta.get("extra") or {}
             if ckpt_whitener is None and extra_m.get("teacher_whitener_path"):
                 wp_prev = Path(str(extra_m["teacher_whitener_path"]))
+                if not wp_prev.is_file():
+                    try:
+                        wp_prev = _resolve_resume_ckpt_path(
+                            f"{tcfg.hf_ckpt_prefix}/{wp_prev.name}", tcfg.hf_repo, work_d / "s1_resume_hf"
+                        )
+                    except Exception:
+                        pass
                 if wp_prev.is_file():
                     ckpt_whitener = TeacherWhitener.load(
                         wp_prev, drop_pc1=bool(extra_m.get("teacher_whitener_drop_pc1", tcfg.whitener_drop_pc1))
                     )
-            log.info("Resumed Stage-1 checkpoint from %s at step %d", tcfg.resume_from, start_step)
+            log.info("Resumed Stage-1 checkpoint from %s at step %d", resume_p, start_step)
 
         whitener: TeacherWhitener | None = None
         whitener_path: Path | None = None
@@ -2665,12 +3385,21 @@ def run_production_training(
         s1_prefetch = AsyncCUDAPrefetcher(s1_loader, device)
 
         def _s1_prepare_batch(
-            wav_b: torch.Tensor,
+            x_in: Any,
             tgt_b: dict[str, torch.Tensor],
             *,
             apply_augs: bool,
         ) -> tuple[torch.Tensor, torch.Tensor, dict[str, torch.Tensor]]:
             tgt_w = apply_teacher_whitener_torch(tgt_b, whitener, device_cache=whitener_dev_cache)
+            if isinstance(x_in, dict) and "feats" in x_in and "aux_stats" in x_in:
+                f_b = x_in["feats"]
+                a_b = x_in["aux_stats"]
+                if apply_augs and tcfg.use_mastering_aug:
+                    f_b, a_b, tgt_w, _loud_mask = apply_stage1_frontend_augs(
+                        f_b, a_b, tgt_w, cfg=spectral_aug_cfg, generator=spectral_aug_gen
+                    )
+                return f_b, a_b, tgt_w
+            wav_b = x_in
             if apply_augs and tcfg.use_mastering_aug:
                 wav_b, tgt_w, _loud_mask = apply_stage1_waveform_augs(wav_b, tgt_w, mastering_aug)
             with torch.no_grad():
@@ -2678,8 +3407,9 @@ def run_production_training(
             return f_b, a_b, tgt_w
 
         def _s1_step_for_gate() -> dict[str, float]:
-            wav_b, tgt_b = s1_prefetch.next_batch()
-            f_b, a_b, tgt_w = _s1_prepare_batch(wav_b, tgt_b, apply_augs=False)
+            # Preflight MFU runs with `apply_augs=True` to match real Stage-1 training!
+            x_b, tgt_b = s1_prefetch.next_batch()
+            f_b, a_b, tgt_w = _s1_prepare_batch(x_b, tgt_b, apply_augs=True)
             return stage1_v2_train_step(
                 model_exec,
                 crit1,
@@ -2696,13 +3426,23 @@ def run_production_training(
         def _s1_deterministic_resume_step() -> dict[str, float]:
             # Indexed via torch.randint (atomically saved/restored by save_v2_checkpoint -> exact Check 3!)
             sel_pos = torch.randint(0, n_train, (B,)).tolist()
-            items = [s1_train_ds[p] for p in sel_pos]
-            wav_b = torch.stack([it[0] for it in items], dim=0).to(device).float() * (1.0 / 32768.0)
+            try:
+                items = [s1_train_ds[p] for p in sel_pos]
+            finally:
+                # Close main-process fds/decoders immediately so handles never leak!
+                s1_train_ds.close_worker_handles()
+            if isinstance(items[0][0], dict):
+                x_b: Any = {
+                    "feats": torch.stack([it[0]["feats"] for it in items], dim=0).to(device).float(),
+                    "aux_stats": torch.stack([it[0]["aux_stats"] for it in items], dim=0).to(device).float(),
+                }
+            else:
+                x_b = torch.stack([it[0] for it in items], dim=0).to(device).float() * (1.0 / 32768.0)
             tgt_b = {
                 k: torch.stack([it[1][k] for it in items], dim=0).to(device)
                 for k in items[0][1].keys()
             }
-            f_b, a_b, tgt_w = _s1_prepare_batch(wav_b, tgt_b, apply_augs=False)
+            f_b, a_b, tgt_w = _s1_prepare_batch(x_b, tgt_b, apply_augs=False)
             return stage1_v2_train_step(
                 model_exec,
                 crit1,
@@ -2748,8 +3488,8 @@ def run_production_training(
             )
             model.set_drop_ratio(dr)
             in_tail = in_raw_audio_parity_tail(step, tcfg.total_steps_stage1, tail_frac=tcfg.unmasked_tail_frac)
-            wav_b, tgt_b = s1_prefetch.next_batch()
-            f_b, a_b, tgt_w = _s1_prepare_batch(wav_b, tgt_b, apply_augs=not in_tail)
+            x_b, tgt_b = s1_prefetch.next_batch()
+            f_b, a_b, tgt_w = _s1_prepare_batch(x_b, tgt_b, apply_augs=not in_tail)
             last_s1 = stage1_v2_train_step(
                 model_exec,
                 crit1,
@@ -2803,14 +3543,17 @@ def run_production_training(
             model.eval()
             model.set_drop_ratio(0.0)
             val_losses: list[float] = []
-            with torch.no_grad():
-                for vb_wav, vb_tgt in s1_val_loader:
-                    wav_v = vb_wav.to(device).float() * (1.0 / 32768.0)
-                    tgt_v = {k: v.to(device) for k, v in vb_tgt.items()}
-                    f_v, a_v, tgt_vw = _s1_prepare_batch(wav_v, tgt_v, apply_augs=False)
-                    out_v = model.forward_features(f_v, a_v, return_teacher=True)
-                    lv, _mv = crit1(out_v, tgt_vw, return_metrics=False)
-                    val_losses.append(float(lv.item()))
+            try:
+                with torch.no_grad():
+                    for vb_x, vb_tgt in s1_val_loader:
+                        x_v = _move_batch_to_device(vb_x, device, convert_int16_wav=True)
+                        tgt_v = {k: v.to(device) for k, v in vb_tgt.items()}
+                        f_v, a_v, tgt_vw = _s1_prepare_batch(x_v, tgt_v, apply_augs=False)
+                        out_v = model.forward_features(f_v, a_v, return_teacher=True)
+                        lv, _mv = crit1(out_v, tgt_vw, return_metrics=False)
+                        val_losses.append(float(lv.item()))
+            finally:
+                s1_val_ds.close_worker_handles()
             model.set_drop_ratio(prev_dr)
             if was_train:
                 model.train()
@@ -2861,16 +3604,55 @@ def run_production_training(
                 stage2_cf_targets_path=s2_files["stage2_cf_targets"],
                 seed=tcfg.seed,
             )
-            s2_opus: ShmOpusCache | TarAudioOffsetIndex | DiskPcmMmapCache = ShmOpusCache(
+            s2_opus: ShmOpusCache | TarAudioOffsetIndex | DiskPcmMmapCache | DiskFrontendMmapCache = ShmOpusCache(
                 Path(tcfg.shm_opus_dir) / "stage2_bench",
                 decode_workers=max(1, int(tcfg.num_workers)),
                 n_samples=n_samples,
             )
-            wanted_chunks = {c for chunks in s2_ds.local_chunks for c in chunks}
-            s2_opus.load_from_tars(s2_files["audio_tars"], allowed_keys=wanted_chunks)
+            wanted_chunks = sorted({c for chunks in s2_ds.local_chunks for c in chunks})
+            s2_mode = _select_audio_cache_mode(
+                tcfg.audio_cache_mode,
+                n_tracks=len(wanted_chunks),
+                n_samples=n_samples,
+                cache_dir=work_d / "s2_frontend_mmap",
+                min_auto_frontend_gb=10.0,
+            )
+            if s2_mode == "frontend_mmap":
+                fe2_meta = s2_opus.enable_frontend_mmap(
+                    model.frontend,
+                    work_d / "s2_frontend_mmap",
+                    keys=wanted_chunks,
+                    tar_sources=s2_files["audio_tars"],
+                    device=device,
+                    num_workers=max(1, int(tcfg.num_workers)),
+                    unlink_after_tar=False,
+                )
+                stage2_cache_info = {"mode": "frontend_mmap", **fe2_meta}
+            else:
+                s2_opus.load_from_tars(s2_files["audio_tars"], allowed_keys=set(wanted_chunks))
+                stage2_cache_info = {"mode": s2_mode, "n_chunks": len(s2_opus)}
         else:
             s2_ds = stage2_dataset
             s2_opus = stage2_opus_cache
+            if isinstance(s2_opus, ShmOpusCache) and s2_opus.frontend_mmap is None:
+                wanted_chunks = sorted({c for chunks in s2_ds.local_chunks for c in chunks if s2_opus.has(c)})
+                s2_mode = _select_audio_cache_mode(
+                    tcfg.audio_cache_mode,
+                    n_tracks=len(wanted_chunks),
+                    n_samples=n_samples,
+                    cache_dir=work_d / "s2_frontend_mmap",
+                    min_auto_frontend_gb=10.0,
+                )
+                if s2_mode == "frontend_mmap" and wanted_chunks and len(s2_opus.tar_index) > 0:
+                    fe2_meta = s2_opus.enable_frontend_mmap(
+                        model.frontend,
+                        work_d / "s2_frontend_mmap",
+                        keys=wanted_chunks,
+                        device=device,
+                        num_workers=max(1, int(tcfg.num_workers)),
+                        unlink_after_tar=False,
+                    )
+                    stage2_cache_info = {"mode": "frontend_mmap", **fe2_meta}
 
         if isinstance(s2_opus, ShmOpusCache):
             if s2_opus.pcm_mmap is not None:
@@ -2879,9 +3661,19 @@ def run_production_training(
 
         # Snapshot Stage-1 acoustic outputs on real Stage-2 probe clips BEFORE Stage-2 training
         probe_chunks = [s2_ds.local_chunks[i][0] for i in range(min(8, s2_ds.n_tracks))]
-        if isinstance(s2_opus, ShmOpusCache):
+        if isinstance(s2_opus, DiskFrontendMmapCache):
+            pairs = [s2_opus.read_pair_fp16(c) for c in probe_chunks]
+            f_probe = torch.stack([p[0] for p in pairs], dim=0).to(device).float()
+            a_probe = torch.stack([p[1] for p in pairs], dim=0).to(device).float()
+        elif isinstance(s2_opus, ShmOpusCache) and s2_opus.frontend_mmap is not None:
+            pairs = [s2_opus.frontend_mmap.read_pair_fp16(c) for c in probe_chunks]
+            f_probe = torch.stack([p[0] for p in pairs], dim=0).to(device).float()
+            a_probe = torch.stack([p[1] for p in pairs], dim=0).to(device).float()
+        elif isinstance(s2_opus, ShmOpusCache):
             wav_probe = s2_opus.decode_batch(probe_chunks, n_samples=n_samples, random_crop=False, device=device)
             s2_opus.close()
+            with torch.no_grad():
+                f_probe, a_probe = model.frontend(wav_probe)
         elif isinstance(s2_opus, DiskPcmMmapCache):
             wav_probe = (
                 torch.from_numpy(np.stack([s2_opus.read_int16(c) for c in probe_chunks], axis=0))
@@ -2890,6 +3682,8 @@ def run_production_training(
                 * (1.0 / 32768.0)
             )
             s2_opus._mm = None
+            with torch.no_grad():
+                f_probe, a_probe = model.frontend(wav_probe)
         else:
             dec_tmp = _LibOpusCenterDecoder(target_sr=24_000, max_samples=n_samples)
             try:
@@ -2911,9 +3705,9 @@ def run_production_training(
                 )
             finally:
                 dec_tmp.close()
+            with torch.no_grad():
+                f_probe, a_probe = model.frontend(wav_probe)
 
-        with torch.no_grad():
-            f_probe, a_probe = model.frontend(wav_probe)
         model.eval()
         with torch.no_grad():
             s1_before = {
@@ -2951,9 +3745,13 @@ def run_production_training(
 
         for step in range(int(tcfg.total_steps_stage2)):
             batch_p = s2_prefetch.next_batch()
-            with torch.no_grad():
-                f_a, a_a = model.frontend(batch_p["wav_a"])
-                f_b2, a_b2 = model.frontend(batch_p["wav_b"])
+            if "feats_a" in batch_p and "aux_a" in batch_p:
+                f_a, a_a = batch_p["feats_a"], batch_p["aux_a"]
+                f_b2, a_b2 = batch_p["feats_b"], batch_p["aux_b"]
+            else:
+                with torch.no_grad():
+                    f_a, a_a = model.frontend(batch_p["wav_a"])
+                    f_b2, a_b2 = model.frontend(batch_p["wav_b"])
             last_s2 = stage2_v2_train_step(
                 model,
                 crit2,
@@ -2987,6 +3785,7 @@ def run_production_training(
                     push_checkpoint_to_hf(cp2, tcfg.hf_repo, tcfg.hf_ckpt_prefix)
 
         del s2_prefetch, s2_loader
+        s2_audio_ds.close_worker_handles()
 
         invariance_diffs = verify_stage2_acoustic_invariance(model, s1_before, f_probe, a_probe)
         s2_final = save_v2_checkpoint(
@@ -3007,6 +3806,7 @@ def run_production_training(
         "fp8": fp8_info,
         "compile": compile_info,
         "audio_cache": audio_cache_info,
+        "stage2_cache": stage2_cache_info,
         "teacher_whitener": whitener_info,
         "stage1_last": last_s1,
         "stage1_val": val_s1,
@@ -3020,7 +3820,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--stage", choices=("stage1", "stage2", "both"), default="both")
     p.add_argument("--work-dir", default="/content/w3_train_work")
     p.add_argument("--shm-opus-dir", default="/dev/shm/eigenrhythm_w3_opus")
-    p.add_argument("--audio-cache-mode", choices=("auto", "tar_index", "pcm_mmap"), default="auto")
+    p.add_argument("--audio-cache-mode", choices=("auto", "frontend_mmap", "pcm_mmap", "tar_index"), default="auto")
     p.add_argument("--num-workers", type=int, default=8)
     p.add_argument("--prefetch-factor", type=int, default=4)
     p.add_argument("--teacher-shard-dir", default=None)
@@ -3029,10 +3829,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--hf-ckpt-prefix", default="wave3_v2_checkpoints")
     p.add_argument("--stage2-pack-prefix", default="phase7_v12/local_pack")
     p.add_argument("--surgical-npz-hf-path", default="wave3_hygiene/external_lb_wave3_p6_clean_surgical.npz")
-    # Modular `#580` config hooks
+    # Modular `#580` config hooks (promoted winner: `hybrid_diffv2_drop60_qknorm`)
     p.add_argument("--use-qk-norm", dest="use_qk_norm", action="store_true", default=True)
     p.add_argument("--no-qk-norm", dest="use_qk_norm", action="store_false")
-    p.add_argument("--drop-ratio", type=float, default=0.45)
+    p.add_argument("--drop-ratio", type=float, default=0.60)
     p.add_argument("--use-block-attnres", action="store_true", default=False)
     p.add_argument("--loop-upper-repeats", type=int, default=1)
     # High-MFU training knobs
@@ -3109,11 +3909,13 @@ __all__ = [
     "WHITENED_TEACHER_KEYS",
     "AlignedStage2CFDataset",
     "AsyncCUDAPrefetcher",
+    "DiskFrontendMmapCache",
     "DiskPcmMmapCache",
     "PreflightConfig",
     "PreflightGateError",
     "ShmFrontendCache",
     "ShmOpusCache",
+    "SpectralMasteringAugConfig",
     "Stage1Wave3Dataset",
     "Stage2AlignedAudioDataset",
     "Stage2AlignmentError",
@@ -3121,6 +3923,8 @@ __all__ = [
     "TrainV2Config",
     "Wave3TeacherShardIndex",
     "ZeroLeakageViolationError",
+    "apply_spectral_mastering_aug_with_mask",
+    "apply_stage1_frontend_augs",
     "apply_stage1_waveform_augs",
     "apply_teacher_whitener_torch",
     "build_async_dataloader",

@@ -83,17 +83,22 @@ from scripts.w3_train_worker import (
     WHITENED_TEACHER_KEYS,
     AlignedStage2CFDataset,
     AsyncCUDAPrefetcher,
+    DiskFrontendMmapCache,
     DiskPcmMmapCache,
     PreflightConfig,
     PreflightGateError,
     ShmFrontendCache,
     ShmOpusCache,
+    SpectralMasteringAugConfig,
     Stage1Wave3Dataset,
     Stage2AlignedAudioDataset,
     Stage2AlignmentError,
     TarAudioOffsetIndex,
     TrainV2Config,
     Wave3TeacherShardIndex,
+    _LibOpusCenterDecoder,
+    apply_spectral_mastering_aug_with_mask,
+    apply_stage1_frontend_augs,
     apply_stage1_waveform_augs,
     apply_teacher_whitener_torch,
     build_async_dataloader,
@@ -1562,3 +1567,374 @@ def test_gate2_blocker3_stage1_teacher_whitener_and_standalone_stage2_zero_s1_do
     assert "loss_total" in res_s2["stage2_last"]
     assert all(v == 0.0 for v in res_s2["stage2_invariance_diffs"].values())
     assert (s2_work / "stage2_final.pt").is_file()
+
+
+def test_gate3_blocker1_deduplicated_backbone_symbols_and_drop60_default():
+    """Gate-3 Blocker 1: deduplicated BlockAttnResGate/LoopStepLoRAAdapter + #580 promoted drop60 defaults."""
+    import eigenrhythm.encoder_v2 as enc_v2
+    import eigenrhythm.encoder_v2.backbone as bb
+    import eigenrhythm.encoder_v2.model as mod
+
+    assert enc_v2.BlockAttnResGate is bb.BlockAttnResGate
+    assert enc_v2.LoopStepLoRAAdapter is bb.LoopStepLoRAAdapter
+    assert mod.BlockAttnResGate is bb.BlockAttnResGate
+    assert mod.LoopStepLoRAAdapter is bb.LoopStepLoRAAdapter
+    assert "BlockAttnResGate" not in mod.__all__
+    assert "LoopStepLoRAAdapter" not in mod.__all__
+
+    # Promoted #580 winner: hybrid_diffv2_drop60_qknorm
+    base_cfg = EncoderV2BaseConfig.base()
+    assert base_cfg.backbone_type == "hybrid_diffv2_drop60_qknorm"
+    assert base_cfg.drop_ratio == 0.60
+    assert base_cfg.use_qk_norm is True
+    assert base_cfg.use_block_attnres is False
+    assert base_cfg.loop_upper_repeats == 1
+    assert TrainV2Config().drop_ratio == 0.60
+    assert TrainColabConfig().drop_ratio == 0.60
+
+
+def test_gate3_blocker2_streaming_frontend_mmap_spectral_aug_and_stage2_cache(tmp_path: Path):
+    """Gate-3 Blocker 2: streaming DiskFrontendMmapCache (unlink temp tar, fp16 parity), spectral aug mask, Stage-2 cache."""
+    # Verify exact disk sizing math: 108,088 tracks < 78 GB (~75.96 GB), Stage-2 7,769 tracks < 5.6 GB
+    est_s1_gb = DiskFrontendMmapCache.estimate_disk_bytes(108_088, 360_000) / (1024.0 ** 3)
+    est_s2_gb = DiskFrontendMmapCache.estimate_disk_bytes(7_769, 360_000) / (1024.0 ** 3)
+    assert 68.0 <= est_s1_gb <= 76.0
+    assert 4.8 <= est_s2_gb <= 5.6
+
+    stems = [f"fe_{i:04d}" for i in range(10)]
+    tar_src = _make_synthetic_opus_tar(tmp_path, stems, seconds=3.0, sr=24_000)
+    n_samples = 24_000 * 2
+    mcfg = _tiny_base_cfg()
+    mcfg.chunk_samples = n_samples
+    model = EncoderV2Base(mcfg)
+
+    # 1. Streaming build from fetched temp tar unlinks temp tar immediately & matches direct frontend
+    fetched_paths: list[Path] = []
+
+    def _fake_fetch(_src, dl_dir: Path) -> Path:
+        p = dl_dir / "temp_stream_000.tar"
+        p.write_bytes(tar_src.read_bytes())
+        fetched_paths.append(p)
+        return p
+
+    fe_cache = DiskFrontendMmapCache(tmp_path / "fe_mmap", n_samples=n_samples)
+    meta = fe_cache.build_streaming(
+        tar_sources=["wave3_pack/temp_stream_000.tar"],
+        keys=stems,
+        frontend=model.frontend,
+        device=torch.device("cpu"),
+        tar_fetcher=_fake_fetch,
+        unlink_after_tar=True,
+        batch_size=4,
+        num_workers=2,
+    )
+    assert meta["tars_unlinked"] == 1
+    assert len(fetched_paths) == 1 and not fetched_paths[0].exists()
+    assert meta["n_written"] == len(stems)
+
+    # Parity check against direct frontend on decoded center clip (exact fp16 + float32 cosine > 0.9999)
+    raw0 = TarAudioOffsetIndex()
+    raw0.index_tars([tar_src])
+    dec_chk = _LibOpusCenterDecoder(target_sr=24_000, max_samples=n_samples)
+    try:
+        wav0_i16 = (
+            torch.from_numpy(
+                decode_center_window_fast(
+                    raw0.read_raw_bytes(stems[0]), target_samples=n_samples, as_int16=True, opus_dec=dec_chk
+                )
+            )
+            .unsqueeze(0)
+            .float()
+            * (1.0 / 32768.0)
+        )
+    finally:
+        dec_chk.close()
+    wav0_f32 = torch.from_numpy(
+        decode_center_window_fast(raw0.read_raw_bytes(stems[0]), target_samples=n_samples, as_int16=False)
+    ).unsqueeze(0)
+    with torch.no_grad():
+        f_ref_i16, a_ref_i16 = model.frontend(wav0_i16)
+        f_ref, a_ref = model.frontend(wav0_f32)
+    f_got, a_got = fe_cache.read_pair_fp16(stems[0])
+    assert f_got.dtype == torch.float16 and a_got.dtype == torch.float16
+    assert float((f_got.float() - f_ref_i16.squeeze(0).half().float()).abs().max().item()) == 0.0
+    assert float((a_got.float() - a_ref_i16.squeeze(0).half().float()).abs().max().item()) == 0.0
+    cos_fe = float(torch.nn.functional.cosine_similarity(f_got.float().flatten(), f_ref.flatten(), dim=0).item())
+    assert cos_fe > 0.9999
+
+    # 2. Spectral mastering aug tracks exact loud_mod_mask and masks valid_dynamics=False cleanly
+    f_b = f_ref.repeat(6, 1, 1)
+    a_b = a_ref.repeat(6, 1, 1)
+    vd_orig = torch.ones(6, dtype=torch.bool)
+    gen = torch.Generator(device="cpu").manual_seed(7)
+    f_dir, a_dir, lm_dir = apply_spectral_mastering_aug_with_mask(
+        f_b, a_b, cfg=SpectralMasteringAugConfig(p_loudness_limiter=1.0), generator=gen
+    )
+    assert f_dir.shape == f_b.shape and a_dir.shape == a_b.shape and bool(lm_dir.all().item())
+    f_all, a_all, tgt_all, lm_all = apply_stage1_frontend_augs(
+        f_b,
+        a_b,
+        {"valid_dynamics": vd_orig.clone()},
+        cfg=SpectralMasteringAugConfig(p_loudness_limiter=1.0),
+        generator=gen,
+    )
+    assert f_all.shape == f_b.shape and a_all.shape == a_b.shape and torch.isfinite(f_all).all()
+    assert bool(lm_all.all().item())
+    assert not bool(tgt_all["valid_dynamics"].any().item())
+    assert bool(vd_orig.all().item())
+
+    _f_no, _a_no, tgt_no, lm_no = apply_stage1_frontend_augs(
+        f_b,
+        a_b,
+        {"valid_dynamics": vd_orig.clone()},
+        cfg=SpectralMasteringAugConfig(p_loudness_limiter=0.0, p_eq_tilt=1.0, p_noise=1.0),
+        generator=gen,
+    )
+    assert not bool(lm_no.any().item())
+    assert bool(tgt_no["valid_dynamics"].all().item())
+
+    # 3. End-to-end Stage-1 + Stage-2 run using `frontend_mmap` for BOTH Stage-1 & Stage-2
+    shard_dir = tmp_path / "shards"
+    _make_synthetic_teacher_shard(shard_dir, stems, mcfg, seed=23)
+    union_rows = [
+        {"track_id": f"fma:{s}", "stem": s, "norm_artist": f"art_{i}", "norm_title": f"t_{i}", "pack": "wave3_pack"}
+        for i, s in enumerate(stems)
+    ]
+    bl_p = tmp_path / "bl.json"
+    bl_p.write_text(json.dumps({"audio_blocked_artists": ["other_artist"]}), encoding="utf-8")
+
+    s1_store = ShmOpusCache(tmp_path / "s1_store", n_samples=n_samples)
+    s1_store.load_from_tars([tar_src])
+    s2_stems = stems[:6]
+    s2_man = tmp_path / "s2_man.json"
+    s2_man.write_text(
+        json.dumps([{"local_idx": i, "orig_idx": 700 + i, "artist_id": i, "chunks": [s2_stems[i]]} for i in range(6)]),
+        encoding="utf-8",
+    )
+    s2_t = tmp_path / "s2_t.npz"
+    np.savez(
+        s2_t,
+        orig_train_indices=np.array([700 + i for i in range(6)], dtype=np.int64),
+        pairs=np.array([[0, 1], [1, 2], [2, 3], [3, 4], [4, 5], [0, 5]], dtype=np.int64),
+        weights=np.ones(6, dtype=np.float32),
+    )
+    s2_cf_ds = AlignedStage2CFDataset(s2_man, stage2_cf_targets_path=s2_t, seed=7)
+    s2_store = ShmOpusCache(tmp_path / "s2_store", n_samples=n_samples)
+    s2_store.load_from_tars([tar_src], allowed_keys=set(s2_stems))
+
+    res = run_production_training(
+        TrainV2Config(
+            stage="both",
+            work_dir=str(tmp_path / "fe_work"),
+            shm_opus_dir=str(tmp_path / "fe_shm"),
+            audio_cache_mode="frontend_mmap",
+            num_workers=2,
+            prefetch_factor=2,
+            batch_size=4,
+            total_steps_stage1=2,
+            total_steps_stage2=2,
+            warmup_steps=1,
+            val_frac=0.2,
+            use_compile=False,
+            push_checkpoints_to_hf=False,
+            seed=7,
+        ),
+        teacher_shard_dir=shard_dir,
+        stage1_opus_cache=s1_store,
+        stage2_dataset=s2_cf_ds,
+        stage2_opus_cache=s2_store,
+        model_cfg=mcfg,
+        preflight_cfg=PreflightConfig(
+            preflight_seconds=0.01,
+            min_mfu_pct=0.0,
+            min_measured_steps=1,
+            warmup_steps=1,
+            verify_zero_leakage=True,
+            verify_checkpoint_resume=True,
+        ),
+        union_rows=union_rows,
+        blocklist_paths=[bl_p],
+    )
+    assert res["audio_cache"]["mode"] == "frontend_mmap"
+    assert res["stage2_cache"]["mode"] == "frontend_mmap"
+    assert all(v == 0.0 for v in res["stage2_invariance_diffs"].values())
+
+
+def test_gate3_blocker3_async_cuda_prefetcher_record_stream_ordering(monkeypatch: pytest.MonkeyPatch):
+    """Gate-3 Blocker 3: AsyncCUDAPrefetcher calls record_stream(cur_stream) on every tensor BEFORE _preload()."""
+    events: list[str] = []
+
+    class _FakeStream:
+        def __init__(self, name: str):
+            self.name = name
+
+        def wait_stream(self, other: object) -> None:
+            events.append(f"wait:{self.name}<-{getattr(other, 'name', '?')}")
+
+    class _FakeStreamCtx:
+        def __init__(self, stream: _FakeStream):
+            self.stream = stream
+
+        def __enter__(self):
+            events.append(f"enter:{self.stream.name}")
+            return self.stream
+
+        def __exit__(self, *args):
+            return False
+
+    class _TrackedTensor:
+        def __init__(self, name: str):
+            self.name = name
+            self.recorded_on: list[str] = []
+
+        def record_stream(self, stream: _FakeStream) -> None:
+            self.recorded_on.append(stream.name)
+            events.append(f"record_stream:{self.name}@{stream.name}")
+
+    cur_s = _FakeStream("main")
+    pre_s = _FakeStream("prefetch")
+
+    monkeypatch.setattr(torch.cuda, "Stream", lambda device=None: pre_s)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda device=None: cur_s)
+    monkeypatch.setattr(torch.cuda, "stream", lambda s: _FakeStreamCtx(s))
+
+    call_idx = {"n": 0}
+
+    def _fake_move(raw, _device, convert_int16_wav=True):
+        i = call_idx["n"]
+        call_idx["n"] += 1
+        return (
+            {"feats": _TrackedTensor(f"feats_{i}"), "aux_stats": _TrackedTensor(f"aux_{i}")},
+            {"mulan": _TrackedTensor(f"mulan_{i}"), "omar_mix_k": _TrackedTensor(f"omar_{i}")},
+        )
+
+    monkeypatch.setattr(w3_train_mod, "_move_batch_to_device", _fake_move)
+
+    # Fake loader yielding 3 dummy batches
+    pf = AsyncCUDAPrefetcher(["b0", "b1", "b2"], torch.device("cuda"))
+    events.clear()  # Ignore initial __init__ preload
+    x_b, t_b = pf.next_batch()
+
+    # Every tensor in both dicts must have record_stream("main") invoked BEFORE next enter:prefetch!
+    for tok in (x_b["feats"], x_b["aux_stats"], t_b["mulan"], t_b["omar_mix_k"]):
+        assert tok.recorded_on == ["main"]
+    next_preload_pos = events.index("enter:prefetch")
+    for name in ("feats_0", "aux_0", "mulan_0", "omar_0"):
+        pos = events.index(f"record_stream:{name}@main")
+        assert pos < next_preload_pos, f"record_stream for {name} happened AFTER _preload()!"
+    assert events[0] == "wait:main<-prefetch"
+
+
+def test_gate3_blocker4_libopus_ogg_end_trim_continued_granule_minus1_and_chained_fallback(tmp_path: Path):
+    """Gate-3 Blocker 4: RFC 7845 5.0s end-trim, continued/granule==-1 walkback, chained BOS & ret<0 fallback."""
+    sr = 24_000
+    dec = _LibOpusCenterDecoder(target_sr=sr, max_samples=sr * 6)
+    assert dec.available
+
+    # 1. RFC 7845 end-trimming on exact 5.0s clip into a 6.0s target buffer -> ZERO tail leak past 120,000!
+    n_5s = sr * 5
+    t5 = np.linspace(0.0, 5.0, n_5s, endpoint=False, dtype=np.float32)
+    pcm5 = np.stack([0.3 * np.sin(2.0 * np.pi * 440.0 * t5), 0.3 * np.sin(2.0 * np.pi * 554.0 * t5)], axis=1)
+    op5 = tmp_path / "clip_5s.opus"
+    sf.write(op5, pcm5, sr, format="OGG", subtype="OPUS")
+    raw5 = op5.read_bytes()
+
+    got6 = dec.decode_center(raw5, target_samples=sr * 6, as_int16=False)
+    assert got6 is not None and got6.shape == (2, sr * 6)
+    # Every sample strictly past 5.0s (index >= 120,000) MUST be exact zero (no 84-sample tail leak!)
+    assert float(np.abs(got6[:, n_5s:]).max()) == 0.0
+    ref5, _ = sf.read(io.BytesIO(raw5), dtype="float32", always_2d=True)
+    assert ref5.shape[0] == n_5s
+    assert float(np.abs(got6[:, 500 : n_5s - 500] - ref5[500 : n_5s - 500].T).max()) < 1e-4
+
+    # 2. Continued packet (`header_type & 0x01`) + `granule == -1` page right before seek target -> clean walkback!
+    # Encode an 18s clip, locate the page just before the center seek point, mark its granule = -1 and next page continued
+    n_18s = sr * 18
+    t18 = np.linspace(0.0, 18.0, n_18s, endpoint=False, dtype=np.float32)
+    pcm18 = np.stack([0.25 * np.sin(2.0 * np.pi * 220.0 * t18), 0.25 * np.sin(2.0 * np.pi * 330.0 * t18)], axis=1)
+    op18 = tmp_path / "clip_18s.opus"
+    sf.write(op18, pcm18, sr, format="OGG", subtype="OPUS")
+    raw18 = bytearray(op18.read_bytes())
+
+    # Scan page starts and set one middle page's granule to -1 (simulating packet spanning page boundary)
+    page_starts: list[int] = []
+    pos = 0
+    while pos + 27 <= len(raw18) and raw18[pos : pos + 4] == b"OggS":
+        page_starts.append(pos)
+        nseg = raw18[pos + 26]
+        blen = sum(raw18[pos + 27 : pos + 27 + nseg])
+        pos = pos + 27 + nseg + blen
+    assert len(page_starts) >= 6
+    mid_p = page_starts[len(page_starts) // 3]
+    import struct as _struct
+
+    _struct.pack_into("<q", raw18, mid_p + 6, -1)
+    got_g1 = dec.decode_center(bytes(raw18), target_samples=sr * 15, as_int16=False)
+    ref18, _ = sf.read(io.BytesIO(op18.read_bytes()), dtype="float32", always_2d=True)
+    s0 = (ref18.shape[0] - sr * 15) // 2
+    ref18_c = ref18[s0 : s0 + sr * 15].T
+    assert got_g1 is not None
+    assert float(np.corrcoef(got_g1[0, 2000:-2000], ref18_c[0, 2000:-2000])[0, 1]) > 0.9999
+
+    # 3. Chained Ogg logical bitstream (two concatenated streams / second BOS) -> returns None & fallback works
+    chained = raw5 + raw5
+    assert dec.decode_center(chained, target_samples=sr * 4, as_int16=False) is None
+    fb_wav = decode_center_window_fast(chained, target_sr=sr, target_samples=sr * 4, as_int16=False, opus_dec=dec)
+    assert fb_wav.shape == (2, sr * 4) and np.isfinite(fb_wav).all()
+
+    # 4. Corrupt Opus packet (`ret < 0`) -> returns None cleanly so fallback triggers
+    orig_lib = dec._lib
+
+    class _ErrLib:
+        def __getattr__(self, name):
+            if name in ("opus_decode", "opus_decode_float"):
+                return lambda *args: -4  # OPUS_INVALID_PACKET
+            return getattr(orig_lib, name)
+
+    try:
+        dec._lib = _ErrLib()
+        assert dec.decode_center(raw5, target_samples=sr * 4, as_int16=False) is None
+    finally:
+        dec._lib = orig_lib
+        dec.close()
+
+
+def test_gate3_secondary_hf_stage1_resume_and_clean_fd_close(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Gate-3 Secondary: Stage-1 HF `--resume-from` download support + clean main-process fd close."""
+    fake_ckpt = tmp_path / "remote_stage1.pt"
+    fake_ckpt.write_bytes(b"ckpt")
+    seen_calls: list[tuple[str, str]] = []
+
+    def _fake_dl(*, repo_id: str, repo_type: str, filename: str, local_dir: str) -> str:
+        seen_calls.append((repo_id, filename))
+        out = Path(local_dir) / Path(filename).name
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_bytes(b"ckpt")
+        return str(out)
+
+    import huggingface_hub
+
+    monkeypatch.setattr(huggingface_hub, "hf_hub_download", _fake_dl)
+    resolved = w3_train_mod._resolve_resume_ckpt_path(
+        "wave3_v2_checkpoints/stage1_step_001000.pt", "hisamiii/eigenrhythm-cache", tmp_path / "dl"
+    )
+    assert resolved.is_file()
+    assert seen_calls == [("hisamiii/eigenrhythm-cache", "wave3_v2_checkpoints/stage1_step_001000.pt")]
+
+    # Verify Stage1Wave3Dataset.close_worker_handles closes lazily opened fds cleanly
+    stems = ["fd_0000", "fd_0001"]
+    tar_p = _make_synthetic_opus_tar(tmp_path, stems, seconds=2.0, sr=24_000)
+    n_samples = 24_000
+    mcfg = _tiny_base_cfg()
+    mcfg.chunk_samples = n_samples
+    shard_dir = tmp_path / "fd_shards"
+    _make_synthetic_teacher_shard(shard_dir, stems, mcfg)
+    shard_index = Wave3TeacherShardIndex(shard_dir)
+    store = ShmOpusCache(tmp_path / "fd_store", n_samples=n_samples)
+    store.load_from_tars([tar_p])
+
+    ds = Stage1Wave3Dataset(store, shard_index, [0, 1], n_samples=n_samples, random_crop=False)
+    _ = ds[0]
+    assert ds._worker_opus_dec is not None and bool(ds._worker_fd_cache)
+    ds.close_worker_handles()
+    assert ds._worker_opus_dec is None and not ds._worker_fd_cache and ds._worker_mm_fd is None
