@@ -1,0 +1,737 @@
+"""Unit and ML-invariant tests for Phase 9 (`#581`) User-Taste Transformer.
+
+Covers:
+  - Exact parameter counts (~10M `base`, ~40-50M `large`) and `bf16` stability.
+  - Zero item-ID lookup tables & exact cold-start catalog permutation invariance.
+  - Strict causal history masking (forward perturbation + backward gradient zero-leakage).
+  - Multi-token song-section `MaxSim` monotonicity, best-section localization & non-collapse.
+  - Explicit token-level negative skip-veto polarity (`veto <= 0`), exact zero when no skips,
+    and monotonic score penalty on skip-matching candidates.
+  - End-to-end audio-to-taste fine-tuning hook (`AudioToTasteBridge`, top-N layer unfreezing).
+  - Multi-objective `TasteXfmrLoss`, Gate 4 neural health (`< 5%` dead grads), `eval_harness.py`
+    disjoint-val calibrated `bits_per_play` / `bits_saved_vs_pop`, and 30s preflight gate.
+  - Zero-leakage sequence packer (`ZeroLeakageBlocklist`, causal `next_item` / `next_session`,
+    real & tagged synthetic skips, `LFM-2b`/`MPD`/`ListenBrainz` streaming hooks, memmap reader).
+  - Colab orchestrator `--dry-run` (0 CU), round-1 L4/T4 rejection, `stop_on_exception=False`,
+    and `bash -n` remote launch script syntax safety.
+"""
+
+from __future__ import annotations
+
+import json
+import subprocess
+from pathlib import Path
+
+import numpy as np
+import pytest
+import torch
+import torch.nn.functional as F
+from torch import nn
+
+from eigenrhythm.bench.academic_suite import DISJOINT_MPD_SLICES_100
+from eigenrhythm.bench.eval_harness import assert_neural_health
+from eigenrhythm.model.phase8_wave2 import resolve_data_dir
+from eigenrhythm.taste_xfmr.data_packer import (
+    InteractionEvent,
+    MemmapSequenceShardReader,
+    PackerConfig,
+    UserSequenceRecord,
+    ZeroLeakageBlocklist,
+    inventory_local_user_datasets,
+    iter_lfm2b_tsv,
+    iter_listenbrainz_jsonl,
+    iter_spotify_mpd_slices,
+    iter_wave3_surgical_csr,
+    pack_user_sequences,
+)
+from eigenrhythm.taste_xfmr.model import (
+    AudioToTasteBridge,
+    ImplicitEngagement,
+    TasteXfmrConfig,
+    TrackAudioFeatures,
+    UserTasteTransformer,
+    configure_end_to_end_finetuning,
+)
+from eigenrhythm.taste_xfmr.train import (
+    TastePreflightConfig,
+    TastePreflightError,
+    TasteXfmrLoss,
+    TasteXfmrRankerPlugin,
+    build_cosine_warmup_scheduler,
+    evaluate_taste_xfmr_bits,
+    make_synthetic_taste_batch,
+    run_single_train_step,
+    run_taste_preflight_gate,
+)
+from scripts.train_taste_xfmr_colab import (
+    TasteColabConfig,
+    build_remote_taste_launch_script,
+    run_taste_train_colab,
+)
+
+
+def _make_random_audio(
+    lead_shape: tuple[int, ...],
+    *,
+    seed: int = 0,
+    dtype: torch.dtype = torch.float32,
+) -> TrackAudioFeatures:
+    g = torch.Generator().manual_seed(seed)
+    sc = F.normalize(torch.randn(*lead_shape, 5, 6, 256, generator=g), dim=-1).to(dtype)
+    traj = (torch.randn(*lead_shape, 6, generator=g) * 0.5).to(dtype)
+    dyn = (torch.randn(*lead_shape, 16, generator=g) * 0.5).to(dtype)
+    sa = torch.rand(*lead_shape, 6, 4, generator=g).to(dtype)
+    return TrackAudioFeatures(stream_compact=sc, trajectory=traj, dynamics_16=dyn, stem_active=sa)
+
+
+def _make_engagement(
+    B: int,
+    T: int,
+    *,
+    completion: torch.Tensor | None = None,
+    seed: int = 0,
+    dtype: torch.dtype = torch.float32,
+) -> ImplicitEngagement:
+    g = torch.Generator().manual_seed(seed)
+    comp = (
+        completion.to(dtype)
+        if completion is not None
+        else torch.rand(B, T, generator=g).clamp(0.4, 1.0).to(dtype)
+    )
+    sess = torch.zeros(B, T, dtype=dtype)
+    sess[:, 0] = 1.0
+    if T > 2:
+        sess[:, T // 2] = 1.0
+    return ImplicitEngagement(
+        completion_ratio=comp,
+        play_count=(1.0 + 3.0 * torch.rand(B, T, generator=g)).to(dtype),
+        recency_sec=torch.linspace(7200.0, 60.0, T).unsqueeze(0).expand(B, T).to(dtype),
+        delta_prev_sec=(30.0 + 300.0 * torch.rand(B, T, generator=g)).to(dtype),
+        session_boundary=sess,
+    )
+
+
+# ---------------------------------------------------------------------------
+# 1. Parameter Counts, Pure BF16 & Zero Item-ID Cold-Start Invariance
+# ---------------------------------------------------------------------------
+
+
+def test_exact_param_counts_base_and_large_and_zero_embeddings() -> None:
+    m_base = UserTasteTransformer(TasteXfmrConfig.base())
+    m_large = UserTasteTransformer(TasteXfmrConfig.large())
+
+    m_base.assert_no_item_id_tables()
+    m_large.assert_no_item_id_tables()
+    assert not any(isinstance(mod, nn.Embedding) for mod in m_base.modules())
+    assert not any(isinstance(mod, nn.Embedding) for mod in m_large.modules())
+
+    n_base = m_base.param_count()
+    n_large = m_large.param_count()
+    assert 9_500_000 <= n_base <= 11_000_000, f"base params out of ~10M window: {n_base:,}"
+    assert 40_000_000 <= n_large <= 50_000_000, f"large params out of 40-50M window: {n_large:,}"
+
+
+def test_pure_bf16_forward_backward_finite() -> None:
+    torch.manual_seed(11)
+    model = UserTasteTransformer(TasteXfmrConfig.tiny()).to(dtype=torch.bfloat16)
+    batch = make_synthetic_taste_batch(
+        model.cfg, batch_size=3, hist_len=6, n_candidates=5, dtype=torch.bfloat16, seed=11
+    )
+    out = model(
+        batch["hist_audio"],
+        batch["hist_engagement"],
+        batch["hist_mask"],
+        cand_audio=batch["cand_audio"],
+    )
+    assert out["logits"].dtype == torch.bfloat16
+    assert torch.all(torch.isfinite(out["logits"]))
+    crit = TasteXfmrLoss()
+    loss, metrics = crit(out, batch["pos_mask"], skip_cand_mask=batch["skip_cand_mask"])
+    assert torch.isfinite(loss)
+    loss.backward()
+    for name, p in model.named_parameters():
+        if p.grad is not None:
+            assert torch.all(torch.isfinite(p.grad)), f"Non-finite bf16 grad in {name}"
+    assert metrics["bits_per_play_train"] > 0.0
+
+
+def test_cold_start_catalog_permutation_invariance() -> None:
+    """Zero item-ID tables => permuting candidate track ordering/IDs yields identical scores."""
+    torch.manual_seed(3)
+    model = UserTasteTransformer(TasteXfmrConfig.tiny()).eval()
+    B, T, C = 3, 6, 9
+    ha = _make_random_audio((B, T), seed=1)
+    he = _make_engagement(B, T, seed=2)
+    hm = torch.ones(B, T, dtype=torch.bool)
+    cat = _make_random_audio((C,), seed=3)
+
+    perm = torch.tensor([4, 0, 7, 2, 8, 1, 6, 3, 5], dtype=torch.long)
+    cat_perm = cat.gather_leading(perm)
+
+    with torch.no_grad():
+        s_orig = model(ha, he, hm, cand_audio=cat)["logits"]
+        s_perm = model(ha, he, hm, cand_audio=cat_perm)["logits"]
+
+    max_diff = float((s_orig[:, perm] - s_perm).abs().max().item())
+    assert max_diff <= 1e-5, f"Cold-start permutation invariance violated: max_diff={max_diff:.3e}"
+
+
+# ---------------------------------------------------------------------------
+# 2. Strict Causal History Masking (Forward & Backward Zero Leakage)
+# ---------------------------------------------------------------------------
+
+
+def test_causal_history_masking_no_future_leakage() -> None:
+    """Perturbing future history items `t >= cut` must produce exact 0.0 diff on `0..cut-1`."""
+    torch.manual_seed(7)
+    model = UserTasteTransformer(TasteXfmrConfig.tiny(dropout=0.0)).eval()
+    B, T, cut = 2, 8, 4
+
+    ha1 = _make_random_audio((B, T), seed=10)
+    he1 = _make_engagement(B, T, seed=11)
+    hm = torch.ones(B, T, dtype=torch.bool)
+
+    # Corrupt everything at t >= cut
+    ha2 = TrackAudioFeatures(
+        stream_compact=ha1.stream_compact.clone(),
+        trajectory=ha1.trajectory.clone(),
+        dynamics_16=ha1.dynamics_16.clone(),
+        stem_active=ha1.stem_active.clone(),
+    )
+    ha2.stream_compact[:, cut:] = -7.0 * ha2.stream_compact[:, cut:] + 2.5
+    ha2.trajectory[:, cut:] = 9.0
+    ha2.dynamics_16[:, cut:] = -4.0
+    ha2.stem_active[:, cut:] = 1.0 - ha2.stem_active[:, cut:]
+
+    he2 = ImplicitEngagement(
+        completion_ratio=he1.completion_ratio.clone(),
+        play_count=he1.play_count.clone(),
+        recency_sec=he1.recency_sec.clone(),
+        delta_prev_sec=he1.delta_prev_sec.clone(),
+        session_boundary=he1.session_boundary.clone(),
+    )
+    he2.completion_ratio[:, cut:] = 0.05
+    he2.play_count[:, cut:] = 99.0
+    he2.session_boundary[:, cut:] = 1.0
+
+    with torch.no_grad():
+        ctx1 = model.encode_history_causal(ha1, he1, hm)["hist_ctx"]
+        ctx2 = model.encode_history_causal(ha2, he2, hm)["hist_ctx"]
+        prefix_diff = float((ctx1[:, :cut] - ctx2[:, :cut]).abs().max().item())
+        assert prefix_diff == 0.0, f"Future leaked into causal history prefix: diff={prefix_diff:.3e}"
+
+        # Prefix-truncated user-state scoring must be bit-identical
+        cat = _make_random_audio((5,), seed=12)
+        sc1 = model(ha1, he1, hm, cand_audio=cat, prefix_len=cut)["logits"]
+        sc2 = model(ha2, he2, hm, cand_audio=cat, prefix_len=cut)["logits"]
+        assert float((sc1 - sc2).abs().max().item()) == 0.0
+
+    # Backward gradient test: loss on hist_ctx[:, cut - 1] must send exact 0.0 grad to future [:, cut:]
+    ha_g = _make_random_audio((B, T), seed=13)
+    ha_g.stream_compact.requires_grad_(True)
+    ctx_g = model.encode_history_causal(ha_g, he1, hm)["hist_ctx"]
+    ctx_g[:, cut - 1].sum().backward()
+    assert ha_g.stream_compact.grad is not None
+    future_grad = float(ha_g.stream_compact.grad[:, cut:].abs().max().item())
+    past_grad = float(ha_g.stream_compact.grad[:, :cut].abs().max().item())
+    assert future_grad == 0.0, f"Future history received non-zero gradient: {future_grad:.3e}"
+    assert past_grad > 0.0
+
+
+# ---------------------------------------------------------------------------
+# 3. Multi-Token Song-Section MaxSim Monotonicity & Non-Collapse
+# ---------------------------------------------------------------------------
+
+
+def test_maxsim_monotonicity_and_section_non_collapse() -> None:
+    """Matching ONE killer chorus/drop section must strictly raise score & resist other-section noise."""
+    torch.manual_seed(19)
+    cfg = TasteXfmrConfig.tiny(maxsim_temp=0.0)
+    model = UserTasteTransformer(cfg).eval()
+    B, M, K, Ds = 2, cfg.n_pos_queries, cfg.temporal_k, cfg.d_section
+
+    # Construct orthogonal unit basis for user taste queries and unrelated distractor sections
+    eye = torch.eye(Ds)
+    q_pos = eye[:M].unsqueeze(0).expand(B, M, Ds).contiguous()  # orthogonal queries 0..M-1
+    q_w = torch.full((B, M), 1.0 / M)
+
+    # Candidate 0: all K sections orthogonal to queries (sim = 0)
+    # Candidate 1: section k=3 aligns partially (0.5) with query 0; other sections orthogonal
+    # Candidate 2: section k=3 aligns strongly (0.95) with query 0; other sections NEGATIVE (-0.8)
+    cand_sec = torch.zeros(B, 3, K, Ds)
+    distractor = eye[M + 1]
+    for c in range(3):
+        for k in range(K):
+            cand_sec[:, c, k, :] = distractor
+
+    # Partial alignment at section 3
+    v_med = F.normalize(0.5 * eye[0] + 0.866 * eye[M + 2], dim=-1)
+    cand_sec[:, 1, 3, :] = v_med
+
+    # Strong alignment at section 3, while sections != 3 oppose query 0 (proves MaxSim does not collapse to mean!)
+    v_hi = F.normalize(0.95 * eye[0] + 0.312 * eye[M + 2], dim=-1)
+    for k in range(K):
+        cand_sec[:, 2, k, :] = -eye[0]
+    cand_sec[:, 2, 3, :] = v_hi
+
+    with torch.no_grad():
+        scores, max_sim, best_idx = model.maxsim_head.score_sections(q_pos, q_w, cand_sec)
+
+    # Monotonicity: strong single-section match > partial match > orthogonal
+    assert torch.all(scores[:, 2] > scores[:, 1])
+    assert torch.all(scores[:, 1] > scores[:, 0])
+    # Exact localization of matching section k=3 for query 0
+    assert torch.all(best_idx[:, 1, 0] == 3)
+    assert torch.all(best_idx[:, 2, 0] == 3)
+    # Non-collapse: despite 5 opposing sections (-1.0), query 0's MaxSim on cand 2 stays ~ +0.95!
+    assert float(max_sim[0, 2, 0].item()) > 0.90
+
+
+# ---------------------------------------------------------------------------
+# 4. Explicit Token-Level Skip-Veto Polarity, Zero-Skip Invariant & Monotonicity
+# ---------------------------------------------------------------------------
+
+
+def test_skip_veto_polarity_zero_when_no_skips_and_lowers_skip_matching_candidate() -> None:
+    torch.manual_seed(23)
+    cfg = TasteXfmrConfig.tiny()
+    model = UserTasteTransformer(cfg).eval()
+    B, T, C = 2, 6, 4
+
+    ha = _make_random_audio((B, T), seed=20)
+    # User 0 has 2 skips (< 0.30); User 1 has ZERO skips (all >= 0.70)
+    comp = torch.tensor(
+        [
+            [0.05, 0.90, 0.12, 0.85, 0.95, 0.80],
+            [0.85, 0.90, 0.75, 0.88, 0.92, 0.80],
+        ],
+        dtype=torch.float32,
+    )
+    he = _make_engagement(B, T, completion=comp, seed=21)
+    hm = torch.ones(B, T, dtype=torch.bool)
+    ca = _make_random_audio((B, C), seed=22)
+
+    with torch.no_grad():
+        ustate = model.encode_user_state(ha, he, hm)
+        assert bool(ustate["has_skips"][0].item()) is True
+        assert bool(ustate["has_skips"][1].item()) is False
+
+        out = model.score_candidate_sections(ustate, model.encode_candidates(ca))
+        veto = out["veto_penalty"]
+        # Always <= 0 and bounded >= -max_veto_penalty
+        assert torch.all(veto <= 0.0)
+        assert torch.all(veto >= -cfg.max_veto_penalty - 1e-5)
+        # Exact 0.0 when user has zero skips
+        assert torch.all(veto[1] == 0.0)
+
+        # Now test strict veto monotonicity directly on user 0's negative skip prototypes:
+        # Candidate A matches user 0's first skip prototype on section 2; Candidate B is orthogonal.
+        neg_q0 = ustate["user_neg_queries"][0, 0]  # unit vector (Ds,)
+        # Find an orthogonal unit vector
+        ortho = torch.randn_like(neg_q0)
+        ortho = F.normalize(ortho - torch.dot(ortho, neg_q0) * neg_q0, dim=-1)
+
+        K, Ds = cfg.temporal_k, cfg.d_section
+        c_sec = ortho.view(1, 1, 1, Ds).expand(B, 2, K, Ds).clone()
+        # Inject hated acoustic element into Candidate 0, section 2
+        c_sec[0, 0, 2, :] = neg_q0
+
+        veto_pair, neg_match = model.skip_veto_head.compute_veto(
+            ustate["user_neg_queries"],
+            ustate["user_neg_weights"],
+            ustate["has_skips"],
+            c_sec,
+        )
+        # Skip-matching candidate (idx 0) gets strictly more negative penalty than clean candidate (idx 1)
+        assert float(neg_match[0, 0]) > float(neg_match[0, 1]) + 0.5
+        assert float(veto_pair[0, 0]) < float(veto_pair[0, 1]) < 0.0
+        # User 1 (no skips) still gets exact 0.0 on both
+        assert torch.all(veto_pair[1] == 0.0)
+
+
+# ---------------------------------------------------------------------------
+# 5. End-to-End Audio-to-Taste Fine-Tuning Hook
+# ---------------------------------------------------------------------------
+
+
+class _MockEncoderV2(nn.Module):
+    """Minimal mock exposing `upper_layers` and `forward_features` matching `EncoderV2Base`."""
+
+    def __init__(self, n_layers: int = 4, d: int = 32):
+        super().__init__()
+        self.stem = nn.Linear(16, d)
+        self.upper_layers = nn.ModuleList([nn.Linear(d, d) for _ in range(n_layers)])
+        self.stream_compact_head = nn.Linear(d, 5 * 6 * 256)
+        self.dynamics_head = nn.Linear(d, 16)
+        self.trajectory_head = nn.Linear(d, 6)
+        self.stem_active_head = nn.Linear(d, 6 * 4)
+
+    def forward_features(self, feats: torch.Tensor, aux_stats: torch.Tensor, return_teacher: bool = False):
+        h = self.stem(feats.mean(dim=-1))
+        for layer in self.upper_layers:
+            h = F.silu(layer(h))
+        B = h.shape[0]
+        return {
+            "stream_compact": F.normalize(self.stream_compact_head(h).view(B, 5, 6, 256), dim=-1),
+            "dynamics_16": self.dynamics_head(h),
+            "trajectory": self.trajectory_head(h),
+            "stem_active": torch.sigmoid(self.stem_active_head(h).view(B, 6, 4)),
+        }
+
+
+def test_end_to_end_audio_to_taste_finetuning_hook() -> None:
+    torch.manual_seed(31)
+    enc = _MockEncoderV2(n_layers=4, d=32)
+    taste = UserTasteTransformer(TasteXfmrConfig.tiny())
+
+    # Case 1: unfreeze_top_n=0 freezes 100% of audio encoder params
+    rep0 = configure_end_to_end_finetuning(enc, unfreeze_top_n=0)
+    assert rep0["trainable_audio_params"] == 0
+    assert all(not p.requires_grad for p in enc.parameters())
+
+    # Case 2: unfreeze_top_n=2 unfreezes ONLY upper_layers[2], upper_layers[3] + readout heads
+    bridge = AudioToTasteBridge(enc, taste, unfreeze_top_n=2, unfreeze_readout_heads=True)
+    assert bridge.finetune_report["trainable_audio_params"] > 0
+    assert all(not p.requires_grad for p in enc.stem.parameters())
+    assert all(not p.requires_grad for p in enc.upper_layers[0].parameters())
+    assert all(not p.requires_grad for p in enc.upper_layers[1].parameters())
+    assert all(p.requires_grad for p in enc.upper_layers[2].parameters())
+    assert all(p.requires_grad for p in enc.upper_layers[3].parameters())
+
+    B, T, C = 2, 4, 3
+    hf = torch.randn(B, T, 16, 8)
+    ha = torch.randn(B, T, 8, 4)
+    cf = torch.randn(B, C, 16, 8)
+    ca = torch.randn(B, C, 8, 4)
+    he = _make_engagement(B, T, seed=32)
+    hm = torch.ones(B, T, dtype=torch.bool)
+    out = bridge(hf, ha, he, hm, cf, ca)
+    out["logits"].sum().backward()
+
+    assert enc.upper_layers[0].weight.grad is None
+    assert enc.upper_layers[1].weight.grad is None
+    assert enc.upper_layers[2].weight.grad is not None and torch.all(torch.isfinite(enc.upper_layers[2].weight.grad))
+    assert enc.upper_layers[3].weight.grad is not None and torch.all(torch.isfinite(enc.upper_layers[3].weight.grad))
+
+
+# ---------------------------------------------------------------------------
+# 6. Losses, Gate 4 Neural Health, Eval Harness Bits-per-Play & 30s Preflight
+# ---------------------------------------------------------------------------
+
+
+def test_loss_neural_health_and_eval_harness_bits_per_play() -> None:
+    torch.manual_seed(41)
+    model = UserTasteTransformer(TasteXfmrConfig.tiny())
+    crit = TasteXfmrLoss()
+    opt = torch.optim.AdamW(model.parameters(), lr=1e-3)
+    batch = make_synthetic_taste_batch(model.cfg, batch_size=6, hist_len=8, n_candidates=10, seed=41)
+
+    metrics = run_single_train_step(model, crit, opt, batch, use_bf16=False)
+    assert metrics["loss_total"] > 0.0
+    assert metrics["loss_skip_veto"] >= 0.0
+
+    # Gate 4: < 5% dead gradients
+    nh = assert_neural_health(model, max_dead_grad_frac=0.05)
+    assert nh["passed"] is True
+    assert nh["dead_elem_frac"] < 0.05
+    assert nh["unconnected_tensor_frac"] == 0.0
+
+    # Eval harness disjoint-val calibration + held-out bits_per_play / bits_saved_vs_pop
+    plugin = TasteXfmrRankerPlugin("taste_xfmr_tiny", model, device="cpu", batch_size=4)
+    val_b = make_synthetic_taste_batch(model.cfg, batch_size=8, hist_len=6, n_candidates=12, seed=42)
+    test_b = make_synthetic_taste_batch(model.cfg, batch_size=8, hist_len=6, n_candidates=12, seed=43)
+    val_ctx = {
+        "hist_audio": val_b["hist_audio"],
+        "hist_engagement": val_b["hist_engagement"],
+        "hist_mask": val_b["hist_mask"],
+        "cand_audio": val_b["cand_audio"],
+        "pos_mask": val_b["pos_mask"].numpy(),
+    }
+    test_ctx = {
+        "hist_audio": test_b["hist_audio"],
+        "hist_engagement": test_b["hist_engagement"],
+        "hist_mask": test_b["hist_mask"],
+        "cand_audio": test_b["cand_audio"],
+        "pos_mask": test_b["pos_mask"].numpy(),
+    }
+    pop_prior = np.linspace(1.0, 5.0, 12, dtype=np.float64)
+    res = evaluate_taste_xfmr_bits(plugin, val_ctx, test_ctx, pop_prior=pop_prior)
+    assert res["val_calibration"]["tau"] > 0.0
+    assert res["test_bits"]["bits_per_play"] > 0.0
+    assert np.isfinite(res["test_bits"]["bits_saved_vs_pop"])
+    assert plugin.latency_ms(test_ctx) > 0.0
+
+
+def test_preflight_gate_passes_restores_weights_and_fails_closed_on_leakage(tmp_path: Path) -> None:
+    torch.manual_seed(51)
+    model = UserTasteTransformer(TasteXfmrConfig.tiny())
+    crit = TasteXfmrLoss()
+    opt = torch.optim.AdamW(model.parameters(), lr=1e-3)
+    sched = build_cosine_warmup_scheduler(opt, warmup_steps=2, total_steps=10)
+    batch = make_synthetic_taste_batch(model.cfg, batch_size=4, hist_len=6, n_candidates=8, seed=51)
+
+    init_snap = {k: v.detach().clone() for k, v in model.state_dict().items()}
+    good_man = tmp_path / "good_manifest.json"
+    good_man.write_text(
+        json.dumps({"leakage_audit": {"zero_overlap_verified": True, "overlap_eval_users": 0, "overlap_eval_tracks": 0}}),
+        encoding="utf-8",
+    )
+
+    rep = run_taste_preflight_gate(
+        model=model,
+        criterion=crit,
+        optimizer=opt,
+        scheduler=sched,
+        step_fn=lambda: run_single_train_step(model, crit, opt, batch, use_bf16=False, scheduler=sched),
+        batch_size=4,
+        hist_len=6,
+        n_candidates=8,
+        gpu_name="CPU",
+        preflight_cfg=TastePreflightConfig(
+            preflight_seconds=0.1,
+            min_measured_steps=2,
+            warmup_steps=1,
+            enforce_mfu_on_cpu=False,
+        ),
+        manifest_path=good_man,
+        report_path=tmp_path / "preflight_report.json",
+    )
+    assert rep["passed"] is True
+    assert rep["checkpoint_resume"]["max_param_diff"] == 0.0
+    assert rep["checkpoint_resume"]["loss_diff"] <= 1e-4
+    # Initial weights restored cleanly after preflight
+    for k, v in model.state_dict().items():
+        assert float((v - init_snap[k]).abs().max().item()) == 0.0
+
+    # Corrupted leakage manifest must fail closed
+    bad_man = tmp_path / "bad_manifest.json"
+    bad_man.write_text(
+        json.dumps({"leakage_audit": {"zero_overlap_verified": False, "overlap_eval_users": 3, "overlap_eval_tracks": 0}}),
+        encoding="utf-8",
+    )
+    with pytest.raises(TastePreflightError, match="zero_leakage"):
+        run_taste_preflight_gate(
+            model=model,
+            criterion=crit,
+            optimizer=opt,
+            scheduler=sched,
+            step_fn=lambda: run_single_train_step(model, crit, opt, batch, use_bf16=False, scheduler=sched),
+            batch_size=4,
+            hist_len=6,
+            n_candidates=8,
+            gpu_name="CPU",
+            preflight_cfg=TastePreflightConfig(
+                preflight_seconds=0.1, min_measured_steps=1, warmup_steps=1, enforce_mfu_on_cpu=False
+            ),
+            manifest_path=bad_man,
+        )
+
+
+# ---------------------------------------------------------------------------
+# 7. Zero-Leakage Sequence Packer & Multi-Source Streaming Hooks
+# ---------------------------------------------------------------------------
+
+
+def test_zero_leakage_packer_rejects_eval_users_and_tracks_and_preserves_causal_order(tmp_path: Path) -> None:
+    bl = ZeroLeakageBlocklist()
+    bl.add_blocked_user(username="EvalUser_P6", orig_user_id=9999, mpd_pid=123456)
+    bl.add_blocked_track(catalog="p6", track_idx=77, artist_id=555, artist="Heldout Artist", title="Secret Song", rec_mbid="deadbeef-mbid")
+
+    def _ev(idx: int, ts: float, comp: float = 0.9, **kw) -> InteractionEvent:
+        return InteractionEvent(item_idx=idx, play_count=2.0, timestamp=ts, completion_ratio=comp, **kw)
+
+    records = [
+        # Blocked by username (case/whitespace insensitive)
+        UserSequenceRecord("  evaluser_p6 ", "listenbrainz_2026_clean", "p6", [_ev(i, i * 100.0) for i in range(6)], has_real_timestamps=True),
+        # Blocked by orig_user_id
+        UserSequenceRecord("clean_u_bad_orig", "listenbrainz_2026_clean", "p6", [_ev(i, i * 100.0) for i in range(6)], orig_user_id=9999, has_real_timestamps=True),
+        # Blocked by MPD eval PID
+        UserSequenceRecord("mpd_bad_pid", "spotify_mpd_full_stream", "p6", [_ev(i, i * 100.0) for i in range(6)], mpd_pid=123456),
+        # Blocked by disjoint MPD eval slice
+        UserSequenceRecord("mpd_bad_slice", "spotify_mpd_full_stream", "p6", [_ev(i, i * 100.0) for i in range(6)], mpd_pid=777, mpd_slice=DISJOINT_MPD_SLICES_100[0]),
+        # Clean user whose history contains blocked track 77, blocked artist_id 555, blocked MBID, plus valid events
+        # Timestamps given out of order on purpose to verify chronological causal sorting + next_session split!
+        UserSequenceRecord(
+            "clean_user_ok",
+            "listenbrainz_full_stream",
+            "p6",
+            [
+                _ev(10, 5000.0, comp=0.95),  # session 2 (gap 4600s >= 1800s) -> target!
+                _ev(1, 100.0, comp=0.10),  # session 1 (real skip!)
+                _ev(77, 150.0, comp=0.90),  # BLOCKED track_idx
+                _ev(2, 200.0, comp=0.85),  # session 1
+                _ev(99, 250.0, comp=0.90, artist_id=555),  # BLOCKED artist_id
+                _ev(3, 300.0, comp=0.90),  # session 1
+                _ev(88, 350.0, comp=0.90, rec_mbid="DEADBEEF-MBID"),  # BLOCKED rec_mbid
+                _ev(4, 400.0, comp=0.92),  # session 1
+                _ev(11, 5200.0, comp=0.98),  # session 2 -> target!
+            ],
+            has_real_timestamps=True,
+        ),
+    ]
+
+    out_dir = tmp_path / "packed"
+    man = pack_user_sequences(
+        records,
+        out_dir,
+        blocklist=bl,
+        cfg=PackerConfig(
+            seed=7,
+            shard_size_users=10,
+            min_history_len=3,
+            split_mode="next_session",
+            session_gap_sec=1800.0,
+            synthetic_skip_rate=0.0,
+        ),
+    )
+
+    assert man["leakage_audit"]["zero_overlap_verified"] is True
+    assert man["leakage_audit"]["overlap_eval_users"] == 0
+    assert man["leakage_audit"]["overlap_eval_tracks"] == 0
+    assert man["counts"]["total_users"] == 1
+    assert man["counts"]["total_real_skips"] == 1
+    assert man["counts"]["total_synthetic_skips"] == 0
+    assert man["leakage_audit"]["rejected_users_by_reason"]["blocked_username"] == 1
+    assert man["leakage_audit"]["rejected_users_by_reason"]["blocked_orig_user_id"] == 1
+    assert man["leakage_audit"]["rejected_users_by_reason"]["blocked_mpd_pid"] == 1
+    assert man["leakage_audit"]["rejected_users_by_reason"]["blocked_mpd_eval_slice"] == 1
+
+    # Verify memmap readback & causal next_session split
+    reader = MemmapSequenceShardReader(out_dir / "shards/shard_0000")
+    assert len(reader) == 1
+    u0 = reader.get_user(0)
+    assert list(u0["hist_item_idx"]) == [1, 2, 3, 4]
+    assert list(u0["target_item_idx"]) == [10, 11]
+    assert float(u0["hist_completion"][0]) == pytest.approx(0.10, abs=1e-2)
+    assert int(u0["hist_is_synthetic_skip"][0]) == 0
+    assert 77 not in set(u0["hist_item_idx"]) | set(u0["target_item_idx"])
+    assert 99 not in set(u0["hist_item_idx"]) | set(u0["target_item_idx"])
+    assert 88 not in set(u0["hist_item_idx"]) | set(u0["target_item_idx"])
+
+
+def test_streaming_1m_hooks_lfm2b_mpd_listenbrainz_and_synthetic_skips(tmp_path: Path) -> None:
+    # 1. LFM-2b TSV hook
+    tsv = tmp_path / "lfm2b.tsv"
+    tsv.write_text(
+        "user_id\ttrack_id\ttimestamp\tcompletion_ratio\n"
+        "u1\tt0\t1000\t0.12\n"
+        "u1\tt1\t1200\t0.95\n"
+        "u1\tt2\t1400\t0.88\n"
+        "u1\tt3\t1600\t0.91\n",
+        encoding="utf-8",
+    )
+    lfm_recs = list(iter_lfm2b_tsv(tsv, track_lookup={"t0": 0, "t1": 1, "t2": 2, "t3": 3}))
+    assert len(lfm_recs) == 1 and lfm_recs[0].has_real_timestamps is True
+
+    # 2. Spotify MPD slice hook
+    mpd_dir = tmp_path / "mpd"
+    mpd_dir.mkdir()
+    (mpd_dir / "mpd.slice.0-999.json").write_text(
+        json.dumps(
+            {
+                "playlists": [
+                    {
+                        "pid": 42,
+                        "tracks": [
+                            {"track_uri": f"spotify:track:{i}", "artist_name": f"A{i}", "track_name": f"T{i}"}
+                            for i in range(5)
+                        ],
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    mpd_recs = list(
+        iter_spotify_mpd_slices(mpd_dir, track_lookup={f"spotify:track:{i}": i for i in range(5)})
+    )
+    assert len(mpd_recs) == 1 and mpd_recs[0].mpd_pid == 42
+
+    # 3. ListenBrainz JSONL hook (real completion ratio from listened_ms / duration_ms)
+    lb = tmp_path / "lb.jsonl"
+    lb_rows = [
+        {"user_name": "lb_user", "listened_at": 100 + i * 200, "track_metadata": {"additional_info": {"recording_mbid": f"m{i}", "duration_ms": 200000, "listened_ms": 20000 if i == 0 else 190000}}}
+        for i in range(5)
+    ]
+    lb.write_text("\n".join(json.dumps(r) for r in lb_rows), encoding="utf-8")
+    lb_recs = list(iter_listenbrainz_jsonl(lb, rec_mbid_lookup={f"m{i}": i for i in range(5)}))
+    assert len(lb_recs) == 1
+    assert lb_recs[0].events[0].completion_ratio == pytest.approx(0.10, abs=1e-4)
+
+    # Pack all 3 streams with synthetic_skip_rate=0.25 and verify tagged synthetic skips
+    man = pack_user_sequences(
+        lfm_recs + mpd_recs + lb_recs,
+        tmp_path / "multi_out",
+        blocklist=ZeroLeakageBlocklist(),
+        cfg=PackerConfig(seed=9, min_history_len=3, synthetic_skip_rate=0.25, n_catalog_items=100),
+    )
+    assert man["counts"]["total_users"] == 3
+    assert man["counts"]["total_real_skips"] == 2
+    assert man["counts"]["total_synthetic_skips"] >= 3
+
+
+def test_local_wave3_surgical_pack_smoke_zero_leakage(tmp_path: Path) -> None:
+    """Bounded read-only smoke test on real local surgical p6 NPZ (skipped cleanly if data absent)."""
+    data_dir = resolve_data_dir()
+    p6_npz = data_dir / "wave3_hygiene/external_lb_wave3_p6_clean_surgical.npz"
+    if not p6_npz.is_file():
+        pytest.skip("Local Wave 3 surgical p6 matrix not present")
+
+    inv = inventory_local_user_datasets(data_dir)
+    assert inv["trainable_interaction_matrices"]["wave3_p6_surgical"]["n_track_users"] > 100_000
+
+    bl = ZeroLeakageBlocklist.from_data_dir(data_dir, block_p6_held_r6_tracks=True)
+    assert len(bl.blocked_track_indices["p6"]) == 2049
+    assert len(bl.blocked_mpd_pids) == 3000
+
+    recs = iter_wave3_surgical_csr(p6_npz, catalog="p6", max_users=200, min_interactions=4)
+    man = pack_user_sequences(
+        recs,
+        tmp_path / "p6_smoke",
+        blocklist=bl,
+        cfg=PackerConfig(seed=2026, min_history_len=3, max_history_len=64, synthetic_skip_rate=0.10, n_catalog_items=10_247),
+    )
+    assert man["leakage_audit"]["zero_overlap_verified"] is True
+    assert man["leakage_audit"]["overlap_eval_users"] == 0
+    assert man["leakage_audit"]["overlap_eval_tracks"] == 0
+    assert man["counts"]["total_users"] > 100
+
+
+# ---------------------------------------------------------------------------
+# 8. Colab Orchestrator `--dry-run` (0 CU) & `bash -n` Safety
+# ---------------------------------------------------------------------------
+
+
+def test_colab_dry_run_snipe_rules_and_bash_syntax(tmp_path: Path) -> None:
+    calls: list[tuple] = []
+
+    def _forbidden_colab(*args, **kwargs):
+        calls.append(args)
+        raise AssertionError("dry_run must NEVER invoke Colab CLI")
+
+    for preset, lo, hi in (("base", 9_500_000, 11_000_000), ("large", 40_000_000, 50_000_000)):
+        dcfg = TasteColabConfig(preset=preset)
+        plan = run_taste_train_colab(dcfg, dry_run=True, colab_fn=_forbidden_colab)
+        assert len(calls) == 0
+        assert plan["dry_run"] is True
+        assert plan["round1_has_l4"] is False
+        assert plan["stop_on_exception"] is False
+        assert plan["zero_item_id_tables"] is True
+        assert lo <= plan["n_params"] <= hi
+        assert plan["snipe_schedule"][0] == ["G4", "A100:HM", "A100", "H100"]
+
+        # Verify remote bash script syntax with `bash -n` and secret hygiene
+        script_txt = build_remote_taste_launch_script(dcfg)
+        assert "colab stop --all" not in script_txt
+        assert "chmod 600" in script_txt
+        assert "set -euo pipefail" in script_txt
+        sh_path = tmp_path / f"launch_{preset}.sh"
+        sh_path.write_text(script_txt, encoding="utf-8")
+        res = subprocess.run(["bash", "-n", str(sh_path)], capture_output=True, text=True, check=False)
+        assert res.returncode == 0, f"bash -n failed: {res.stderr}"
+
+    # Round-1 L4 and T4 must be rejected fail-closed
+    with pytest.raises(ValueError):
+        run_taste_train_colab(TasteColabConfig(snipe_gpus=("L4", "A100")), dry_run=True)
+    with pytest.raises(ValueError):
+        run_taste_train_colab(TasteColabConfig(snipe_gpus=("T4",)), dry_run=True)
