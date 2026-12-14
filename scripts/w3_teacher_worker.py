@@ -906,6 +906,12 @@ class Wave3TeacherExtractor:
         self._demucs = None
 
     def _ensure_models(self) -> None:
+        import torch
+
+        os.environ.setdefault("USE_HUB_KERNELS", "0")
+        if self.device.startswith("cuda") and getattr(torch.version, "hip", None) is not None:
+            torch.backends.cudnn.enabled = False
+
         import open_clip
         from demucs.pretrained import get_model as get_demucs_model
         from muq import MuQMuLan
@@ -1120,6 +1126,81 @@ class ExtractionConfig:
     evict_downloaded_tars: bool = True
     upload_to_hf: bool = True
     max_shards: int | None = None
+    shard_start: int | None = None
+    shard_end: int | None = None
+    worker_idx: int = 0
+    num_workers: int = 1
+
+
+def resolve_assigned_shards(
+    n_shards: int,
+    *,
+    shard_start: int | None = None,
+    shard_end: int | None = None,
+    worker_idx: int = 0,
+    num_workers: int = 1,
+) -> list[int]:
+    """Compute strictly disjoint contiguous shard indices for single- or multi-GPU parallel extraction.
+
+    Uses contiguous block partitioning (not strided modulo) so each concurrent Colab worker downloads
+    and evicts its own disjoint slice of source `.tar` files without duplicate tar fetches.
+    """
+    n_tot = int(n_shards)
+    if n_tot < 0:
+        raise ValueError(f"n_shards must be >= 0, got {n_shards}")
+    nw = int(num_workers)
+    wi = int(worker_idx)
+    if nw < 1:
+        raise ValueError(f"num_workers must be >= 1, got {num_workers}")
+    if wi < 0 or wi >= nw:
+        raise ValueError(f"worker_idx must satisfy 0 <= worker_idx < num_workers ({nw}), got {worker_idx}")
+
+    has_range = (shard_start is not None) or (shard_end is not None)
+    if has_range and nw > 1:
+        raise ValueError(
+            "Cannot combine explicit --shard-start/--shard-end with --num-workers > 1; choose one partition mode"
+        )
+
+    if has_range:
+        lo = 0 if shard_start is None else int(shard_start)
+        hi = n_tot if shard_end is None else int(shard_end)
+        if lo < 0:
+            raise ValueError(f"shard_start must be >= 0, got {shard_start}")
+        if hi < lo:
+            raise ValueError(f"shard_end ({shard_end}) must be >= shard_start ({lo})")
+        return list(range(min(lo, n_tot), min(hi, n_tot)))
+
+    if nw == 1:
+        return list(range(n_tot))
+
+    base, rem = divmod(n_tot, nw)
+    lo = wi * base + min(wi, rem)
+    hi = lo + base + (1 if wi < rem else 0)
+    return list(range(lo, hi))
+
+
+def resolve_manifest_filename(
+    *,
+    shard_start: int | None = None,
+    shard_end: int | None = None,
+    worker_idx: int = 0,
+    num_workers: int = 1,
+) -> str:
+    """Return disjoint per-worker or per-range manifest filename to prevent HF manifest clobbering."""
+    nw = int(num_workers)
+    wi = int(worker_idx)
+    has_range = (shard_start is not None) or (shard_end is not None)
+    if has_range and nw > 1:
+        raise ValueError(
+            "Cannot combine explicit --shard-start/--shard-end with --num-workers > 1; choose one partition mode"
+        )
+    if nw > 1:
+        return f"extraction_manifest_w{wi}of{nw}.json"
+    if has_range:
+        lo_s = f"{0 if shard_start is None else int(shard_start):04d}"
+        hi_s = "end" if shard_end is None else f"{int(shard_end):04d}"
+        return f"extraction_manifest_s{lo_s}_{hi_s}.json"
+    return "extraction_manifest.json"
 
 
 def _list_remote_completed_shards(hf_repo: str, hf_prefix: str) -> set[int]:
@@ -1308,6 +1389,19 @@ def run_teacher_extraction(
     n_tot = len(union_rows)
     shard_sz = max(1, int(cfg.shard_size))
     n_shards = (n_tot + shard_sz - 1) // shard_sz
+    assigned_shards = resolve_assigned_shards(
+        n_shards,
+        shard_start=cfg.shard_start,
+        shard_end=cfg.shard_end,
+        worker_idx=cfg.worker_idx,
+        num_workers=cfg.num_workers,
+    )
+    manifest_filename = resolve_manifest_filename(
+        shard_start=cfg.shard_start,
+        shard_end=cfg.shard_end,
+        worker_idx=cfg.worker_idx,
+        num_workers=cfg.num_workers,
+    )
 
     if dry_run:
         return {
@@ -1315,18 +1409,21 @@ def run_teacher_extraction(
             "union_summary": union_summary,
             "leak_report": leak_report,
             "n_shards": n_shards,
+            "assigned_shards": assigned_shards,
+            "manifest_file": manifest_filename,
             "shard_size": shard_sz,
             "config": asdict(cfg),
         }
 
-    # Precompute last output shard referencing each source .tar for safe streaming eviction
+    # Precompute last output shard referencing each source .tar across THIS worker's assigned shards
     tar_last_shard_idx: dict[str, int] = {}
-    for idx_row, row in enumerate(union_rows):
-        tar_last_shard_idx[str(row["hf_shard_path"])] = idx_row // shard_sz
+    for s_idx in assigned_shards:
+        for row in union_rows[s_idx * shard_sz : (s_idx + 1) * shard_sz]:
+            tar_last_shard_idx[str(row["hf_shard_path"])] = s_idx
 
     # Check local + remote completed shards for exact resume
     done_shards: set[int] = set()
-    for s_idx in range(n_shards):
+    for s_idx in assigned_shards:
         mp = out_d / f"teacher_shard_{s_idx:04d}.json"
         np_p = out_d / f"teacher_shard_{s_idx:04d}.npz"
         if mp.exists() and np_p.exists():
@@ -1344,7 +1441,7 @@ def run_teacher_extraction(
     skipped_resume = 0
     total_evicted_tars = 0
 
-    for s_idx in range(n_shards):
+    for s_idx in assigned_shards:
         if cfg.max_shards is not None and processed_now >= int(cfg.max_shards):
             break
         if s_idx in done_shards:
@@ -1395,22 +1492,31 @@ def run_teacher_extraction(
         processed_now += 1
         done_shards.add(s_idx)
 
+    assigned_set = set(assigned_shards)
+    completed_assigned = sorted(done_shards & assigned_set)
     manifest = {
         "schema_version": TEACHER_SCHEMA_VERSION,
+        "manifest_file": manifest_filename,
+        "worker_idx": int(cfg.worker_idx),
+        "num_workers": int(cfg.num_workers),
+        "shard_start": cfg.shard_start,
+        "shard_end": cfg.shard_end,
+        "assigned_shards": assigned_shards,
         "union_summary": union_summary,
         "leak_report": leak_report,
         "n_shards_total": n_shards,
-        "n_shards_completed": len(done_shards),
+        "n_shards_assigned": len(assigned_shards),
+        "n_shards_completed": len(completed_assigned),
         "n_shards_processed_this_run": processed_now,
         "n_shards_skipped_resume": skipped_resume,
         "n_tars_evicted": total_evicted_tars,
-        "completed_shards": sorted(done_shards),
+        "completed_shards": completed_assigned,
         "updated_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     }
-    manifest_p = work_d / "extraction_manifest.json"
+    manifest_p = work_d / manifest_filename
     manifest_p.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
     if cfg.upload_to_hf:
-        _upload_file_to_hf(manifest_p, cfg.hf_repo, f"{cfg.hf_out_prefix}/extraction_manifest.json")
+        _upload_file_to_hf(manifest_p, cfg.hf_repo, f"{cfg.hf_out_prefix}/{manifest_filename}")
     return manifest
 
 
@@ -1431,6 +1537,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--no-evict-tars", action="store_true")
     p.add_argument("--no-upload", action="store_true")
     p.add_argument("--max-shards", type=int, default=None)
+    p.add_argument("--shard-start", type=int, default=None)
+    p.add_argument("--shard-end", type=int, default=None)
+    p.add_argument("--worker-idx", type=int, default=0)
+    p.add_argument("--num-workers", type=int, default=1)
     p.add_argument("--dry-run", action="store_true")
     return p.parse_args(argv)
 
@@ -1459,6 +1569,10 @@ def main(argv: list[str] | None = None) -> int:
         evict_downloaded_tars=not args.no_evict_tars,
         upload_to_hf=not args.no_upload,
         max_shards=args.max_shards,
+        shard_start=args.shard_start,
+        shard_end=args.shard_end,
+        worker_idx=args.worker_idx,
+        num_workers=args.num_workers,
     )
     res = run_teacher_extraction(cfg, dry_run=args.dry_run)
     print(json.dumps(res, indent=2))

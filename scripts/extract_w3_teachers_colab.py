@@ -22,6 +22,7 @@ import argparse
 import json
 import logging
 import os
+import shlex
 import tarfile
 import tempfile
 import time
@@ -37,6 +38,7 @@ from eigenrhythm.audio.colab_bulk import (
     stop_named_colab_session,
 )
 from eigenrhythm.config import Config, load_config
+from scripts.w3_teacher_worker import resolve_assigned_shards, resolve_manifest_filename
 
 log = logging.getLogger("extract_w3_teachers_colab")
 
@@ -50,13 +52,17 @@ _REPO_ROOT = Path(__file__).resolve().parent.parent
 TEACHER_PIP_DEPS: tuple[str, ...] = (
     "soundfile",
     "scipy",
-    "huggingface_hub",
-    "transformers",
-    "open_clip_torch",
-    "demucs",
+    "huggingface_hub>=0.34,<1",
+    "transformers>=4.45,<5",
+    "open_clip_torch>=4.2.1",
+    "einops",
+    "julius",
+    "dora-search",
+    "openunmix",
     "muq",
-    "omar-rq",
+    "omar-rq @ git+https://github.com/MTG/omar-rq",
 )
+TEACHER_NO_DEPS_PKGS: tuple[str, ...] = ("demucs",)
 
 
 @dataclass(frozen=True)
@@ -96,6 +102,10 @@ class TeacherColabConfig:
     batch_size: int = 16
     clip_seconds: float = 15.0
     max_shards: int | None = None
+    shard_start: int | None = None
+    shard_end: int | None = None
+    worker_idx: int = 0
+    num_workers: int = 1
     skip_bootstrap: bool = False
     poll_interval_s: float = 30.0
 
@@ -214,12 +224,26 @@ def snipe_colab_gpu(
 
 
 def _build_remote_launch_script(dcfg: TeacherColabConfig) -> str:
-    max_sh = f"--max-shards {int(dcfg.max_shards)}" if dcfg.max_shards is not None else ""
-    deps = " ".join(TEACHER_PIP_DEPS)
+    extra_flags: list[str] = []
+    if dcfg.max_shards is not None:
+        extra_flags.append(f"--max-shards {int(dcfg.max_shards)}")
+    if dcfg.shard_start is not None:
+        extra_flags.append(f"--shard-start {int(dcfg.shard_start)}")
+    if dcfg.shard_end is not None:
+        extra_flags.append(f"--shard-end {int(dcfg.shard_end)}")
+    if int(dcfg.num_workers) > 1 or int(dcfg.worker_idx) != 0:
+        extra_flags.append(f"--worker-idx {int(dcfg.worker_idx)}")
+        extra_flags.append(f"--num-workers {int(dcfg.num_workers)}")
+    extra_block = " ".join(extra_flags)
+    deps = " ".join(shlex.quote(p) for p in TEACHER_PIP_DEPS)
+    no_deps = " ".join(shlex.quote(p) for p in TEACHER_NO_DEPS_PKGS)
     boot_block = (
         ""
         if dcfg.skip_bootstrap
-        else f'pip install -q --no-input {deps}\n'
+        else (
+            f"pip install -q --no-input {deps}\n"
+            f"pip install -q --no-input --no-deps {no_deps}\n"
+        )
     )
     return f"""#!/usr/bin/env bash
 set -euo pipefail
@@ -237,6 +261,7 @@ if [[ -f "{REMOTE}/.hf_token" ]]; then
   export HF_TOKEN="$(cat "{REMOTE}/.hf_token")"
   export HUGGING_FACE_HUB_TOKEN="$HF_TOKEN"
 fi
+export USE_HUB_KERNELS=0
 export PYTHONPATH="{REMOTE}/src:{REMOTE}:${{PYTHONPATH:-}}"
 cd "{REMOTE}"
 {boot_block}python3 "{REMOTE}/scripts/w3_teacher_worker.py" \\
@@ -246,7 +271,7 @@ cd "{REMOTE}"
   --batch-size {int(dcfg.batch_size)} \\
   --clip-seconds {float(dcfg.clip_seconds)} \\
   --work-dir "{REMOTE}/w3_teachers_work" \\
-  {max_sh}
+  {extra_block}
 echo "OK" > "$STATUS_FILE"
 """
 
@@ -312,6 +337,20 @@ def run_extract_colab(
         snipe_rounds=dcfg.snipe_rounds,
         allow_l4_after_rounds=dcfg.allow_l4_after_rounds,
     )
+    # Fail-closed validation of parallel shard partitioning even in 0-CU dry-run
+    _ = resolve_assigned_shards(
+        max(1, int(dcfg.num_workers)),
+        shard_start=dcfg.shard_start,
+        shard_end=dcfg.shard_end,
+        worker_idx=dcfg.worker_idx,
+        num_workers=dcfg.num_workers,
+    )
+    manifest_file = resolve_manifest_filename(
+        shard_start=dcfg.shard_start,
+        shard_end=dcfg.shard_end,
+        worker_idx=dcfg.worker_idx,
+        num_workers=dcfg.num_workers,
+    )
     plan = {
         "dry_run": bool(dry_run),
         "session": dcfg.session,
@@ -320,6 +359,13 @@ def run_extract_colab(
         "round1_has_l4": any(s.gpu == "L4" for s in schedule[0]),
         "stop_on_done": bool(dcfg.stop_on_done),
         "stop_on_exception": False,  # HARD INVARIANT: never kill warm VM on Python exception
+        "parallel_partition": {
+            "worker_idx": int(dcfg.worker_idx),
+            "num_workers": int(dcfg.num_workers),
+            "shard_start": dcfg.shard_start,
+            "shard_end": dcfg.shard_end,
+            "manifest_file": manifest_file,
+        },
         "config": asdict(dcfg),
     }
     if dry_run:
@@ -413,6 +459,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--batch-size", type=int, default=16)
     p.add_argument("--clip-seconds", type=float, default=15.0)
     p.add_argument("--max-shards", type=int, default=None)
+    p.add_argument("--shard-start", type=int, default=None)
+    p.add_argument("--shard-end", type=int, default=None)
+    p.add_argument("--worker-idx", type=int, default=0)
+    p.add_argument("--num-workers", type=int, default=1)
     p.add_argument("--skip-bootstrap", action="store_true")
     p.add_argument("--dry-run", action="store_true")
     return p.parse_args(argv)
@@ -435,6 +485,10 @@ def main(argv: list[str] | None = None) -> int:
         batch_size=args.batch_size,
         clip_seconds=args.clip_seconds,
         max_shards=args.max_shards,
+        shard_start=args.shard_start,
+        shard_end=args.shard_end,
+        worker_idx=args.worker_idx,
+        num_workers=args.num_workers,
         skip_bootstrap=args.skip_bootstrap,
     )
     res = run_extract_colab(dcfg, dry_run=args.dry_run)

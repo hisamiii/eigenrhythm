@@ -56,6 +56,7 @@ TRAIN_PIP_DEPS: tuple[str, ...] = (
     "soxr",
     "huggingface_hub",
     "onnx",
+    "onnxscript",
     "onnxruntime",
 )
 

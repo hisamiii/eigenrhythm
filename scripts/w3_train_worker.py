@@ -3132,6 +3132,8 @@ def run_production_training(
     torch.manual_seed(int(tcfg.seed))
     np.random.seed(int(tcfg.seed))
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    if device.type == "cuda" and getattr(torch.version, "hip", None) is not None:
+        torch.backends.cudnn.enabled = False
     gpu_name = torch.cuda.get_device_name(0) if device.type == "cuda" else "CPU"
     vram_gb = (
         torch.cuda.get_device_properties(0).total_memory / (1024.0 ** 3)
@@ -3549,8 +3551,11 @@ def run_production_training(
                         x_v = _move_batch_to_device(vb_x, device, convert_int16_wav=True)
                         tgt_v = {k: v.to(device) for k, v in vb_tgt.items()}
                         f_v, a_v, tgt_vw = _s1_prepare_batch(x_v, tgt_v, apply_augs=False)
-                        out_v = model.forward_features(f_v, a_v, return_teacher=True)
-                        lv, _mv = crit1(out_v, tgt_vw, return_metrics=False)
+                        with torch.amp.autocast(
+                            "cuda", dtype=torch.bfloat16, enabled=(device.type == "cuda")
+                        ):
+                            out_v = model.forward_features(f_v, a_v, return_teacher=True)
+                            lv, _mv = crit1(out_v, tgt_vw, return_metrics=False)
                         val_losses.append(float(lv.item()))
             finally:
                 s1_val_ds.close_worker_handles()

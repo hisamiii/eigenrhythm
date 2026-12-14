@@ -55,11 +55,15 @@ from eigenrhythm.encoder_v2.model import (
     build_encoder_v2_base,
 )
 from scripts.extract_w3_teachers_colab import (
+    TEACHER_NO_DEPS_PKGS,
+    TEACHER_PIP_DEPS,
     TeacherColabConfig,
+    _build_remote_launch_script,
     run_extract_colab,
     validate_snipe_plan,
 )
 from scripts.train_encoder_v2_colab import (
+    TRAIN_PIP_DEPS,
     TrainColabConfig,
     run_train_colab,
 )
@@ -75,6 +79,8 @@ from scripts.w3_teacher_worker import (
     extract_omar_mix_and_stems,
     load_blocklist_sets,
     load_teacher_shard,
+    resolve_assigned_shards,
+    resolve_manifest_filename,
     run_teacher_extraction,
     save_teacher_shard,
 )
@@ -1938,3 +1944,141 @@ def test_gate3_secondary_hf_stage1_resume_and_clean_fd_close(tmp_path: Path, mon
     assert ds._worker_opus_dec is not None and bool(ds._worker_fd_cache)
     ds.close_worker_handles()
     assert ds._worker_opus_dec is None and not ds._worker_fd_cache and ds._worker_mm_fd is None
+
+
+def test_parallel_teacher_shard_splitting_and_colab_pip_bootstrap(tmp_path: Path):
+    """Verify disjoint parallel Colab shard splitting, zero manifest clobbering, and fixed pip bootstrap."""
+    # 1. Contiguous balanced partitioning over 56 shards across 4 workers -> exact disjoint union
+    parts = [resolve_assigned_shards(56, worker_idx=w, num_workers=4) for w in range(4)]
+    assert [len(p) for p in parts] == [14, 14, 14, 14]
+    flat = [s for p in parts for s in p]
+    assert flat == list(range(56)) and len(set(flat)) == 56
+    # Uneven shard count (55 across 4 -> 14, 14, 14, 13)
+    parts_55 = [resolve_assigned_shards(55, worker_idx=w, num_workers=4) for w in range(4)]
+    assert [len(p) for p in parts_55] == [14, 14, 14, 13]
+    assert [s for p in parts_55 for s in p] == list(range(55))
+    # Explicit range partitioning
+    assert resolve_assigned_shards(56, shard_start=10, shard_end=25) == list(range(10, 25))
+    assert resolve_assigned_shards(56, shard_start=50, shard_end=99) == list(range(50, 56))
+    # Disjoint manifest filenames prevent HF clobbering
+    m_names = [resolve_manifest_filename(worker_idx=w, num_workers=4) for w in range(4)]
+    assert m_names == [f"extraction_manifest_w{w}of4.json" for w in range(4)]
+    assert resolve_manifest_filename(shard_start=10, shard_end=25) == "extraction_manifest_s0010_0025.json"
+    assert resolve_manifest_filename() == "extraction_manifest.json"
+    # Fail-closed validation
+    with pytest.raises(ValueError, match="worker_idx"):
+        resolve_assigned_shards(10, worker_idx=4, num_workers=4)
+    with pytest.raises(ValueError, match="num_workers"):
+        resolve_assigned_shards(10, worker_idx=0, num_workers=0)
+    with pytest.raises(ValueError, match="Cannot combine"):
+        resolve_assigned_shards(10, shard_start=0, shard_end=5, worker_idx=0, num_workers=2)
+    with pytest.raises(ValueError, match="shard_end"):
+        resolve_assigned_shards(10, shard_start=6, shard_end=3)
+
+    # 2. End-to-end 2-worker disjoint extraction on shared output dir -> zero clobbering
+    pack_man = tmp_path / "pack.jsonl"
+    vb_man = tmp_path / "vb.jsonl"
+    mask_p = tmp_path / "mask.json"
+    bl_p = tmp_path / "bl.json"
+    rows = [
+        {"stem": f"tr_{i:02d}", "track_id": f"tid_{i:02d}", "norm_artist": f"art {i}", "norm_title": f"song {i}", "shard": f"s{i // 2:02d}.tar", "arcname": f"tr_{i:02d}.opus"}
+        for i in range(4)
+    ]
+    pack_man.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+    vb_man.write_text("", encoding="utf-8")
+    mask_p.write_text(json.dumps({"keep_stems": [r["stem"] for r in rows]}), encoding="utf-8")
+    bl_p.write_text(json.dumps({"blocked_artists": ["held out artist"]}), encoding="utf-8")
+
+    class _FakeExt:
+        def extract_batch(self, pcms):
+            n = len(pcms)
+            rng = np.random.default_rng(7)
+            u = lambda *sh: (lambda a: (a / np.maximum(np.linalg.norm(a, axis=-1, keepdims=True), 1e-6)).astype(np.float32))(rng.standard_normal(sh))
+            dyn = np.zeros((n, 16), dtype=np.float32)
+            dyn[:, 8] = -0.35
+            return {
+                "mulan": u(n, 512),
+                "clap2_mid": u(n, 1024),
+                "mert_ep_alf": u(n, 1024),
+                "mert_groups": u(n, 3, 1024),
+                "omar_mix_k": u(n, 6, 1024),
+                "omar_mix_g": u(n, 3, 1024),
+                "omar_stems": u(n, 4, 1024),
+                "stem_active": np.ones((n, 6, 4), dtype=np.float32),
+                "dynamics": dyn,
+            }
+
+    t = np.linspace(0.0, 2.0, 48_000, endpoint=False, dtype=np.float32)
+    tone = np.stack([0.2 * np.sin(2.0 * np.pi * 440.0 * t), 0.2 * np.sin(2.0 * np.pi * 660.0 * t)], axis=1)
+    work_shared = tmp_path / "shared_work"
+    res0 = run_teacher_extraction(
+        ExtractionConfig(
+            wave3_pack_manifest=str(pack_man),
+            audio_clean_mask_json=str(mask_p),
+            vocal_boost_manifest=str(vb_man),
+            blocklist_paths=(str(bl_p),),
+            work_dir=str(work_shared),
+            shard_size=2,
+            batch_size=2,
+            device="cpu",
+            auto_download_metadata=False,
+            upload_to_hf=False,
+            worker_idx=0,
+            num_workers=2,
+        ),
+        extractor=_FakeExt(),
+        audio_resolver=lambda _row: (tone, 24_000),
+    )
+    res1 = run_teacher_extraction(
+        ExtractionConfig(
+            wave3_pack_manifest=str(pack_man),
+            audio_clean_mask_json=str(mask_p),
+            vocal_boost_manifest=str(vb_man),
+            blocklist_paths=(str(bl_p),),
+            work_dir=str(work_shared),
+            shard_size=2,
+            batch_size=2,
+            device="cpu",
+            auto_download_metadata=False,
+            upload_to_hf=False,
+            worker_idx=1,
+            num_workers=2,
+        ),
+        extractor=_FakeExt(),
+        audio_resolver=lambda _row: (tone, 24_000),
+    )
+    assert res0["assigned_shards"] == [0] and res0["completed_shards"] == [0]
+    assert res1["assigned_shards"] == [1] and res1["completed_shards"] == [1]
+    assert res0["manifest_file"] == "extraction_manifest_w0of2.json"
+    assert res1["manifest_file"] == "extraction_manifest_w1of2.json"
+    assert (work_shared / "extraction_manifest_w0of2.json").is_file()
+    assert (work_shared / "extraction_manifest_w1of2.json").is_file()
+    assert (work_shared / "shards" / "teacher_shard_0000.npz").is_file()
+    assert (work_shared / "shards" / "teacher_shard_0001.npz").is_file()
+
+    # 3. Verify Colab launcher dry-run, remote script flags, and fixed pip deps
+    assert any("omar-rq @ git+https://github.com/MTG/omar-rq" in d for d in TEACHER_PIP_DEPS)
+    assert any("transformers>=4.45,<5" in d for d in TEACHER_PIP_DEPS)
+    assert any("open_clip_torch>=4.2.1" in d for d in TEACHER_PIP_DEPS)
+    assert "demucs" in TEACHER_NO_DEPS_PKGS and "demucs" not in TEACHER_PIP_DEPS
+    assert "onnxscript" in TRAIN_PIP_DEPS
+
+    dcfg = TeacherColabConfig(session="eigenrhythm-t2", worker_idx=2, num_workers=4)
+    plan = run_extract_colab(dcfg, dry_run=True)
+    assert plan["parallel_partition"] == {
+        "worker_idx": 2,
+        "num_workers": 4,
+        "shard_start": None,
+        "shard_end": None,
+        "manifest_file": "extraction_manifest_w2of4.json",
+    }
+    script = _build_remote_launch_script(dcfg)
+    assert "--worker-idx 2 --num-workers 4" in script
+    assert "export USE_HUB_KERNELS=0" in script
+    assert "--no-deps demucs" in script
+    assert "'omar-rq @ git+https://github.com/MTG/omar-rq'" in script
+    with pytest.raises(ValueError, match="Cannot combine"):
+        run_extract_colab(
+            TeacherColabConfig(session="eigenrhythm-t0", shard_start=0, shard_end=5, worker_idx=0, num_workers=2),
+            dry_run=True,
+        )
