@@ -392,11 +392,13 @@ def train_topk_sae_and_audit_shortcuts(
 # ---------------------------------------------------------------------------
 
 
-def linear_cka(X: np.ndarray, Y: np.ndarray, *, eps: float = 1e-12) -> float:
+def linear_cka(X: np.ndarray, Y: np.ndarray, *, eps: float = 1e-30) -> float:
     """Compute exact centered Linear CKA (Kornblith et al., 2019) in `[0, 1]`.
 
     Symmetric (`CKA(X, Y) == CKA(Y, X)`), `CKA(X, X) == 1.0`, invariant to orthogonal
-    transformations and isotropic scaling. Uses O(N*D^2) covariance formulation when D <= N.
+    transformations and isotropic scaling. Pre-normalizes centered matrices by their
+    Frobenius norms in `float64` before squaring so small-variance layers do not suffer
+    fourth-power underflow. Uses O(N*D^2) covariance formulation when D <= N.
     """
     Xa = np.asarray(X, dtype=np.float64)
     Ya = np.asarray(Y, dtype=np.float64)
@@ -407,6 +409,18 @@ def linear_cka(X: np.ndarray, Y: np.ndarray, *, eps: float = 1e-12) -> float:
 
     Xc = Xa - Xa.mean(axis=0, keepdims=True)
     Yc = Ya - Ya.mean(axis=0, keepdims=True)
+
+    thresh = float(eps)
+    frob_x = float(np.linalg.norm(Xc, ord="fro"))
+    frob_y = float(np.linalg.norm(Yc, ord="fro"))
+    raw_x = float(np.linalg.norm(Xa, ord="fro"))
+    raw_y = float(np.linalg.norm(Ya, ord="fro"))
+    tol_x = max(thresh, 1e-13 * raw_x)
+    tol_y = max(thresh, 1e-13 * raw_y)
+    if not (math.isfinite(frob_x) and math.isfinite(frob_y)) or frob_x <= tol_x or frob_y <= tol_y:
+        return 0.0
+    Xc = Xc / frob_x
+    Yc = Yc / frob_y
 
     n, dx = Xc.shape
     dy = Yc.shape[1]
@@ -424,10 +438,9 @@ def linear_cka(X: np.ndarray, Y: np.ndarray, *, eps: float = 1e-12) -> float:
         norm_x = math.sqrt(max(float(np.sum(kx * kx)), 0.0))
         norm_y = math.sqrt(max(float(np.sum(ky * ky)), 0.0))
 
-    denom = norm_x * norm_y
-    if denom <= float(eps):
+    if norm_x <= thresh or norm_y <= thresh:
         return 0.0
-    return float(min(1.0, max(0.0, hsic_xy / denom)))
+    return float(min(1.0, max(0.0, hsic_xy / (norm_x * norm_y))))
 
 
 def compute_layerwise_cka_matrix(
@@ -648,15 +661,16 @@ def _score_multihead_views_for_ablation(
             r_v = np.zeros(arr.shape[0], dtype=np.float32)
         else:
             emb_v = (arr / np.maximum(norms, 1e-8)).astype(np.float32)
+            max_col_std = float(emb_v.std(axis=0).max()) if emb_v.size else 0.0
             if k in ("mulan_emb", "clap2_emb", "mert_emb", "stream_mix", "stream_stems") and emb_v.shape[0] > 32:
-                # Check rank/variance before whitening (mean-ablation collapses variance to 0!)
-                if float(emb_v.std()) > 1e-6:
+                # Check per-feature variance across tracks before whitening (mean-ablation collapses axis-0 std to 0!)
+                if max_col_std > 1e-6:
                     k_dim = min(256 if k.startswith("stream") else 384, emb_v.shape[1], emb_v.shape[0] - 2)
                     emb_v = _pca_whiten_safe(emb_v, k=k_dim, eps_ratio=0.01, power=0.50, drop_pc1=False, seed=seed)
             r_v = compute_csls_hubness(emb_v, min(20, max(1, emb_v.shape[0] - 1)))
 
         w = weights.get(k, 0.1) / max(w_sum, 1e-8)
-        eb_p = None if (precs is None or is_zero or float(emb_v.std()) <= 1e-6) else precs.get(k)
+        eb_p = None if (precs is None or is_zero or float(emb_v.std(axis=0).max()) <= 1e-6) else precs.get(k)
         if eb_p is not None and eb_p.shape[0] != emb_v.shape[1]:
             eb_p = None
         specs.append(

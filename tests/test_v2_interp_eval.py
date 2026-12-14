@@ -38,11 +38,20 @@ if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
 from scripts.run_scaling_grid_colab import (  # noqa: E402
+    MAX_ABS_LOG_ND_CORR,
+    MODEL_SCALE_PRESETS,
     ScalingGridConfig,
+    _build_worker_batch_script,
     build_scaling_grid_plan,
     fit_scaling_grid_measurements,
     run_scaling_grid_colab,
     validate_scaling_grid_identifiability,
+)
+from scripts.w3_train_worker import (  # noqa: E402
+    TrainV2Config,
+    build_model_from_train_cfg,
+    parse_args as parse_w3_train_args,
+    subsample_stage1_train_indices,
 )
 
 
@@ -182,8 +191,26 @@ def test_linear_cka_symmetry_identity_and_invariances() -> None:
     # Orthogonal rotation invariance
     Q, _ = np.linalg.qr(rng.standard_normal((32, 32)))
     assert linear_cka(X, X @ Q) == pytest.approx(1.0, abs=1e-7)
-    # Isotropic scaling invariance
+    # Isotropic scaling invariance (including 1e-5 fourth-power underflow guard in both D<=N and D>N regimes)
     assert linear_cka(X, 9.25 * X) == pytest.approx(1.0, abs=1e-9)
+    assert linear_cka(1e-5 * X, 1e-5 * X) == pytest.approx(1.0, abs=1e-9)
+    assert linear_cka(1e-5 * X, 1e-5 * Y) == pytest.approx(c_xy, abs=1e-9)
+
+    X_wide = rng.standard_normal((24, 96))
+    Y_wide = rng.standard_normal((24, 128))
+    c_wide = linear_cka(X_wide, Y_wide)
+    assert linear_cka(1e-5 * X_wide, 1e-5 * X_wide) == pytest.approx(1.0, abs=1e-9)
+    assert linear_cka(1e-5 * X_wide, 1e-5 * Y_wide) == pytest.approx(c_wide, abs=1e-9)
+
+    # Translation / centering invariance (kills `cka_omit_centering` mutant on both D<=N and D>N paths)
+    huge_offset_x = np.full((1, 32), 1e4, dtype=np.float64)
+    huge_offset_y = np.full((1, 48), -5e3, dtype=np.float64)
+    assert linear_cka(X + huge_offset_x, Y + huge_offset_y) == pytest.approx(c_xy, abs=1e-7)
+    assert linear_cka(X_wide + 1e4, Y_wide - 5e3) == pytest.approx(c_wide, abs=1e-7)
+
+    # Zero / constant representation cleanly returns 0.0
+    assert linear_cka(np.zeros_like(X), X) == 0.0
+    assert linear_cka(np.ones_like(X) * 3.14, Y) == 0.0
 
     # Layer-wise CKA matrix properties
     reps = [X, X @ Q + 0.15 * rng.standard_normal((120, 32)), Y]
@@ -341,10 +368,18 @@ def test_scaling_grid_identifiability_and_dry_run_zero_colab() -> None:
     assert plan["round1_has_l4"] is False
     assert plan["stop_on_exception"] is False
     assert plan["identifiability"]["identifiable"] is True
-    assert plan["identifiability"]["abs_log_nd_corr"] < 0.85
+    assert MAX_ABS_LOG_ND_CORR == pytest.approx(0.70)
+    assert plan["identifiability"]["abs_log_nd_corr"] < 0.70
     assert plan["identifiability"]["dof"] == 7
     assert len(plan["cells"]) == 12
     assert len(plan["worker_assignments"]) == 3
+
+    # Verify worker batch script passes explicit (N, D) flags for every cell
+    script_txt = _build_worker_batch_script("w0", plan["cells"], gcfg)
+    for cell in plan["cells"]:
+        assert f'--model-preset "{cell["model_tier"]}"' in script_txt
+        assert f'--data-fraction {float(cell["data_fraction"])}' in script_txt
+        assert f'--max-train-tracks {int(cell["d_samples"])}' in script_txt
 
     # Verify parameter tiers match 25M / 125M / 250M+
     pc = plan["tier_param_counts"]
@@ -357,7 +392,15 @@ def test_scaling_grid_identifiability_and_dry_run_zero_colab() -> None:
     assert ch_fit["identifiable"] is True
     assert abs(ch_fit["L_inf"] - 8.20) < 0.15
 
-    # Reject collinear (N, D) design (|corr| == 1.0 >= 0.85)
+    # Reject moderately collinear (N, D) design with |corr| ~= 0.753 (>= 0.70 cap, < old 0.85 cap)
+    n_mod = [25e6, 25e6, 125e6, 125e6, 250e6, 250e6]
+    d_mod = [10e3, 28e3, 25e3, 52e3, 38e3, 100e3]
+    actual_corr = abs(float(np.corrcoef(np.log(n_mod), np.log(d_mod))[0, 1]))
+    assert 0.74 <= actual_corr <= 0.77, f"Expected |corr| ~= 0.753, got {actual_corr:.4f}"
+    with pytest.raises(ValueError, match="identifiability"):
+        validate_scaling_grid_identifiability(n_mod, d_mod)
+
+    # Reject collinear (N, D) design (|corr| == 1.0 >= 0.70)
     with pytest.raises(ValueError, match="identifiability"):
         validate_scaling_grid_identifiability(
             [25e6, 50e6, 100e6, 125e6, 200e6, 250e6],
@@ -380,6 +423,51 @@ def test_scaling_grid_identifiability_and_dry_run_zero_colab() -> None:
     # Ensure build_scaling_grid_plan balances across all 3 workers
     p_direct = build_scaling_grid_plan(gcfg)
     assert sum(w["n_cells"] for w in p_direct["worker_assignments"].values()) == 12
+
+
+def test_w3_train_worker_scaling_presets_and_deterministic_subsampling() -> None:
+    expected_serving = {
+        "25m": 24_846_210,
+        "125m": 125_025_302,
+        "250m": 283_956_658,
+    }
+    for tier, exp_n in expected_serving.items():
+        # Verify both --model-preset and --scaling-preset CLI aliases parse cleanly
+        args_a = parse_w3_train_args(["--model-preset", tier, "--data-fraction", "0.25", "--max-train-tracks", "500"])
+        args_b = parse_w3_train_args(["--scaling-preset", tier, "--data-fraction", "0.25", "--max-train-tracks", "500"])
+        assert args_a.model_preset == tier
+        assert args_b.model_preset == tier
+        assert args_a.data_fraction == pytest.approx(0.25)
+        assert args_a.max_train_tracks == 500
+
+        m = build_model_from_train_cfg(TrainV2Config(model_preset=tier, use_qk_norm=True, drop_ratio=0.60))
+        assert m.count_parameters()["serving"] == exp_n
+        # Must match run_scaling_grid_colab.MODEL_SCALE_PRESETS bit-for-bit
+        preset_cfg = MODEL_SCALE_PRESETS[tier].to_encoder_config(use_qk_norm=True, drop_ratio=0.60, with_teacher_heads=True)
+        assert m.cfg.to_dict() == preset_cfg.to_dict()
+
+    # Deterministic nested subsampling over Stage-1 train indices
+    full_idx = list(range(1000))
+    s12 = subsample_stage1_train_indices(full_idx, data_fraction=0.125, seed=7)
+    s25 = subsample_stage1_train_indices(full_idx, data_fraction=0.25, seed=7)
+    s50 = subsample_stage1_train_indices(full_idx, data_fraction=0.50, seed=7)
+    s25_repeat = subsample_stage1_train_indices(full_idx, data_fraction=0.25, seed=7)
+    assert len(s12) == 125
+    assert len(s25) == 250
+    assert len(s50) == 500
+    assert s25 == s25_repeat
+    assert set(s12).issubset(set(s25))
+    assert set(s25).issubset(set(s50))
+
+    # max_train_tracks caps below data_fraction cleanly
+    s_cap = subsample_stage1_train_indices(full_idx, data_fraction=0.50, max_train_tracks=100, seed=7)
+    assert len(s_cap) == 100
+    assert set(s_cap).issubset(set(s12))
+
+    with pytest.raises(ValueError, match="data_fraction"):
+        subsample_stage1_train_indices(full_idx, data_fraction=0.0, seed=7)
+    with pytest.raises(ValueError, match="max_train_tracks"):
+        subsample_stage1_train_indices(full_idx, data_fraction=1.0, max_train_tracks=0, seed=7)
 
 
 # ---------------------------------------------------------------------------
@@ -411,6 +499,19 @@ def test_stage1_vs_stage2_non_forgetting_strict_check() -> None:
     with pytest.raises(AssertionError, match="non-forgetting"):
         verify_stage1_vs_stage2_non_forgetting(m_s1, m_bad, strict=True, device="cpu", seed=7)
 
+    # Disjoint acoustic head keys MUST raise ValueError (never vacuously pass with empty per_head_diff)
+    class _EmptyHeadModel(torch.nn.Module):
+        def __init__(self, ref: torch.nn.Module) -> None:
+            super().__init__()
+            self.frontend = ref.frontend
+            self._p = torch.nn.Parameter(torch.zeros(1))
+
+        def forward_features(self, feats: torch.Tensor, aux: torch.Tensor, return_teacher: bool = False):
+            return {"cf_emb": torch.zeros((feats.shape[0], 32))}
+
+    with pytest.raises(ValueError, match="zero shared acoustic heads"):
+        verify_stage1_vs_stage2_non_forgetting(m_s1, _EmptyHeadModel(m_s1), strict=True, device="cpu", seed=7)
+
 
 def test_disjoint_bits_per_play_and_mpd_cf_regime_labeling() -> None:
     rng = np.random.default_rng(7)
@@ -433,6 +534,24 @@ def test_disjoint_bits_per_play_and_mpd_cf_regime_labeling() -> None:
     assert m_good["bits_per_play"] < m_rand["bits_per_play"]
     assert m_good["bits_saved_vs_uniform"] > 1.0
     assert m_good["bits_saved_vs_pop"] is not None and math.isfinite(m_good["bits_saved_vs_pop"])
+
+    # Disjoint-val tau invariance test (kills `eval_leakage_tau_on_test` mutant):
+    # Perturbing test_scores or test_targets MUST leave calibrated tau bit-for-bit identical,
+    # whereas rescaling val_scores MUST move tau.
+    m_test_scaled = compute_disjoint_bits_per_play(
+        val_scores, val_pools, val_targets, 10.0 * test_scores, test_pools, test_targets, pop_prior=pop_prior
+    )
+    m_test_flipped = compute_disjoint_bits_per_play(
+        val_scores, val_pools, val_targets, -5.0 * test_scores, test_pools, test_targets, pop_prior=pop_prior
+    )
+    assert m_test_scaled["tau"] == pytest.approx(m_good["tau"], rel=0.0, abs=0.0)
+    assert m_test_flipped["tau"] == pytest.approx(m_good["tau"], rel=0.0, abs=0.0)
+    assert m_rand["tau"] == pytest.approx(m_good["tau"], rel=0.0, abs=0.0)
+
+    m_val_scaled = compute_disjoint_bits_per_play(
+        10.0 * val_scores, val_pools, val_targets, test_scores, test_pools, test_targets, pop_prior=pop_prior
+    )
+    assert m_val_scaled["tau"] != pytest.approx(m_good["tau"], rel=0.05)
 
     # Verify Spotify MPD regime labels remain strictly separated in markdown reports
     fake_report = {

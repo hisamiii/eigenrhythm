@@ -2210,6 +2210,40 @@ def split_stage1_train_val_indices(
     return train_idx, val_idx
 
 
+def subsample_stage1_train_indices(
+    train_indices: list[int],
+    *,
+    data_fraction: float = 1.0,
+    max_train_tracks: int | None = None,
+    seed: int = 7,
+) -> list[int]:
+    """Deterministically subsample Stage-1 train indices for Chinchilla `(N, D)` scaling sweeps.
+
+    Uses a single seeded permutation over sorted train indices so nested fractions
+    (`0.125 < 0.25 < 0.50 < 1.00`) form strict nested subsets while leaving validation indices untouched.
+    """
+    frac = float(data_fraction)
+    if not (0.0 < frac <= 1.0) or not bool(np.isfinite(frac)):
+        raise ValueError(f"data_fraction must be in (0, 1], got {data_fraction!r}")
+    if max_train_tracks is not None and int(max_train_tracks) <= 0:
+        raise ValueError(f"max_train_tracks must be > 0, got {max_train_tracks!r}")
+    if not train_indices:
+        return []
+
+    target_n = len(train_indices)
+    if frac < 1.0:
+        target_n = max(1, int(round(len(train_indices) * frac)))
+    if max_train_tracks is not None:
+        target_n = min(target_n, int(max_train_tracks))
+    if target_n >= len(train_indices):
+        return list(train_indices)
+
+    base = np.asarray(sorted(int(i) for i in train_indices), dtype=np.int64)
+    rng = np.random.default_rng(int(seed) + 10_007)
+    perm = rng.permutation(base)
+    return sorted(int(i) for i in perm[:target_n].tolist())
+
+
 def fit_stage1_teacher_whitener(
     shard_index: Wave3TeacherShardIndex,
     train_indices: list[int],
@@ -2723,6 +2757,7 @@ class TrainV2Config:
         "wave3_vocal_boost/wave3_vocal_boost_blocklist.json",
     )
     # Modular `#580` architecture hooks (promoted winner: `hybrid_diffv2_drop60_qknorm`)
+    model_preset: str | None = None  # None/"base" | "25m" | "125m" | "250m"
     use_qk_norm: bool = True
     drop_ratio: float = 0.60
     use_block_attnres: bool = False
@@ -2742,8 +2777,10 @@ class TrainV2Config:
     compile_mode: str = "max-autotune"
     use_fp8: bool = False
     use_mastering_aug: bool = True
-    # Zero-leakage Stage-1 train/val split + TeacherWhitener
+    # Zero-leakage Stage-1 train/val split, scaling subsampling & TeacherWhitener
     val_frac: float = 0.02
+    data_fraction: float = 1.0
+    max_train_tracks: int | None = None
     use_teacher_whitener: bool = True
     whitener_drop_pc1: bool = True
     # Pre-flight hard gate
@@ -2790,18 +2827,92 @@ def verify_stage2_acoustic_invariance(
     return diffs
 
 
+SCALING_MODEL_PRESETS: dict[str, dict[str, int | str]] = {
+    "25m": {
+        "backbone_type": "scaling_25m_hybrid_diffv2",
+        "d_model": 384,
+        "n_early_layers": 2,
+        "n_layers": 8,
+        "n_heads": 6,
+        "n_kv_heads": 6,
+        "ffn_dim": 1024,
+        "early_ffn_dim": 1024,
+        "readout_heads": 6,
+        "stem_c2d": 24,
+        "stem_c_aux": 64,
+        "cf_adapter_rank": 32,
+    },
+    "125m": {
+        "backbone_type": "scaling_125m_hybrid_diffv2",
+        "d_model": 768,
+        "n_early_layers": 2,
+        "n_layers": 12,
+        "n_heads": 12,
+        "n_kv_heads": 12,
+        "ffn_dim": 2048,
+        "early_ffn_dim": 2048,
+        "readout_heads": 6,
+        "stem_c2d": 32,
+        "stem_c_aux": 96,
+        "cf_adapter_rank": 64,
+    },
+    "250m": {
+        "backbone_type": "scaling_250m_hybrid_diffv2",
+        "d_model": 1024,
+        "n_early_layers": 2,
+        "n_layers": 16,
+        "n_heads": 16,
+        "n_kv_heads": 16,
+        "ffn_dim": 2816,
+        "early_ffn_dim": 2816,
+        "readout_heads": 8,
+        "stem_c2d": 48,
+        "stem_c_aux": 128,
+        "cf_adapter_rank": 64,
+    },
+}
+
+
 def build_model_from_train_cfg(tcfg: TrainV2Config, *, model_cfg: EncoderV2BaseConfig | None = None) -> EncoderV2Base:
-    """Build `EncoderV2Base` honoring `#580` modular hooks from `TrainV2Config`."""
+    """Build `EncoderV2Base` honoring `#580` modular hooks and `#578` scaling presets from `TrainV2Config`."""
     if model_cfg is not None:
         cfg = copy.deepcopy(model_cfg)
     else:
-        cfg = EncoderV2BaseConfig.base(
-            use_qk_norm=tcfg.use_qk_norm,
-            drop_ratio=tcfg.drop_ratio,
-            use_block_attnres=tcfg.use_block_attnres,
-            loop_upper_repeats=tcfg.loop_upper_repeats,
-            with_teacher_heads=True,
-        )
+        preset_key = None if tcfg.model_preset is None else str(tcfg.model_preset).strip().lower()
+        if preset_key in (None, "", "base"):
+            cfg = EncoderV2BaseConfig.base(
+                use_qk_norm=tcfg.use_qk_norm,
+                drop_ratio=tcfg.drop_ratio,
+                use_block_attnres=tcfg.use_block_attnres,
+                loop_upper_repeats=tcfg.loop_upper_repeats,
+                with_teacher_heads=True,
+            )
+        elif preset_key in SCALING_MODEL_PRESETS:
+            spec = SCALING_MODEL_PRESETS[preset_key]
+            cfg = EncoderV2BaseConfig(
+                tier="base",
+                backbone_type=str(spec["backbone_type"]),
+                d_model=int(spec["d_model"]),
+                n_early_layers=int(spec["n_early_layers"]),
+                n_layers=int(spec["n_layers"]),
+                n_heads=int(spec["n_heads"]),
+                n_kv_heads=int(spec["n_kv_heads"]),
+                ffn_dim=int(spec["ffn_dim"]),
+                early_ffn_dim=int(spec["early_ffn_dim"]),
+                readout_heads=int(spec["readout_heads"]),
+                stem_c2d=int(spec["stem_c2d"]),
+                stem_c_aux=int(spec["stem_c_aux"]),
+                cf_adapter_rank=int(spec["cf_adapter_rank"]),
+                use_qk_norm=bool(tcfg.use_qk_norm),
+                drop_ratio=float(tcfg.drop_ratio),
+                use_block_attnres=bool(tcfg.use_block_attnres),
+                loop_upper_repeats=int(tcfg.loop_upper_repeats),
+                with_teacher_heads=True,
+            )
+        else:
+            raise ValueError(
+                f"Unknown model_preset {tcfg.model_preset!r}; expected one of ('base', '25m', '125m', '250m')"
+            )
     return EncoderV2Base(cfg)
 
 
@@ -3277,7 +3388,7 @@ def run_production_training(
                 opus_s1.pcm_mmap._mm = None
             opus_s1.close()
 
-        # 4. Deterministic zero-leakage Stage-1 train/val split + train-only TeacherWhitener
+        # 4. Deterministic zero-leakage Stage-1 train/val split + optional scaling subsampling + train-only TeacherWhitener
         train_s1_indices, val_s1_indices = split_stage1_train_val_indices(
             valid_s1_indices,
             shard_index.stems,
@@ -3285,7 +3396,23 @@ def run_production_training(
             val_frac=tcfg.val_frac,
             seed=tcfg.seed,
         )
+        n_train_full = len(train_s1_indices)
+        train_s1_indices = subsample_stage1_train_indices(
+            train_s1_indices,
+            data_fraction=tcfg.data_fraction,
+            max_train_tracks=tcfg.max_train_tracks,
+            seed=tcfg.seed,
+        )
         n_train = len(train_s1_indices)
+        if n_train < n_train_full:
+            log.info(
+                "Stage-1 scaling subsample: %d / %d train tracks (data_fraction=%.4f, max_train_tracks=%s, val=%d untouched)",
+                n_train,
+                n_train_full,
+                float(tcfg.data_fraction),
+                tcfg.max_train_tracks,
+                len(val_s1_indices),
+            )
         B = min(micro_bs, n_train)
 
         crit1 = EncoderV2Stage1Loss().to(device)
@@ -3834,7 +3961,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--hf-ckpt-prefix", default="wave3_v2_checkpoints")
     p.add_argument("--stage2-pack-prefix", default="phase7_v12/local_pack")
     p.add_argument("--surgical-npz-hf-path", default="wave3_hygiene/external_lb_wave3_p6_clean_surgical.npz")
-    # Modular `#580` config hooks (promoted winner: `hybrid_diffv2_drop60_qknorm`)
+    # Modular `#580` config hooks (promoted winner: `hybrid_diffv2_drop60_qknorm`) + `#578` scaling presets
+    p.add_argument(
+        "--model-preset",
+        "--scaling-preset",
+        dest="model_preset",
+        choices=("base", "25m", "125m", "250m"),
+        default=None,
+        help="Architecture size preset ('base', '25m', '125m', '250m' for Chinchilla scaling sweeps)",
+    )
     p.add_argument("--use-qk-norm", dest="use_qk_norm", action="store_true", default=True)
     p.add_argument("--no-qk-norm", dest="use_qk_norm", action="store_false")
     p.add_argument("--drop-ratio", type=float, default=0.60)
@@ -3847,6 +3982,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--warmup-steps", type=int, default=500)
     p.add_argument("--unmasked-tail-frac", type=float, default=0.15)
     p.add_argument("--val-frac", type=float, default=0.02)
+    p.add_argument("--data-fraction", type=float, default=1.0, help="Deterministic Stage-1 train fraction in (0, 1]")
+    p.add_argument("--max-train-tracks", type=int, default=None, help="Optional cap on Stage-1 train tracks")
     p.add_argument("--no-teacher-whitener", action="store_true", default=False)
     p.add_argument("--use-fp8", action="store_true", default=False)
     p.add_argument("--no-compile", action="store_true", default=False)
@@ -3874,6 +4011,7 @@ def main(argv: list[str] | None = None) -> int:
         hf_ckpt_prefix=args.hf_ckpt_prefix,
         stage2_pack_prefix=args.stage2_pack_prefix,
         surgical_npz_hf_path=args.surgical_npz_hf_path,
+        model_preset=args.model_preset,
         use_qk_norm=args.use_qk_norm,
         drop_ratio=args.drop_ratio,
         use_block_attnres=args.use_block_attnres,
@@ -3884,6 +4022,8 @@ def main(argv: list[str] | None = None) -> int:
         warmup_steps=args.warmup_steps,
         unmasked_tail_frac=args.unmasked_tail_frac,
         val_frac=args.val_frac,
+        data_fraction=args.data_fraction,
+        max_train_tracks=args.max_train_tracks,
         use_teacher_whitener=not args.no_teacher_whitener,
         use_compile=not args.no_compile,
         use_fp8=args.use_fp8,
@@ -3911,6 +4051,7 @@ def main(argv: list[str] | None = None) -> int:
 __all__ = [
     "GPU_PEAK_BF16_TFLOPS",
     "GPU_PEAK_FP8_TFLOPS",
+    "SCALING_MODEL_PRESETS",
     "WHITENED_TEACHER_KEYS",
     "AlignedStage2CFDataset",
     "AsyncCUDAPrefetcher",
@@ -3946,6 +4087,7 @@ __all__ = [
     "run_synthetic_pipeline_smoke",
     "select_optimal_batch_size",
     "split_stage1_train_val_indices",
+    "subsample_stage1_train_indices",
     "sync_stage2_pack_from_hf",
     "sync_teacher_shards_from_hf",
     "verify_stage2_acoustic_invariance",

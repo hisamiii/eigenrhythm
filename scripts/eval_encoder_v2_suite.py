@@ -132,6 +132,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--personal-emb-npz", default=None)
     p.add_argument("--extract-missing", action="store_true", help="Auto-extract missing catalog embedding caches from checkpoint(s)")
     p.add_argument("--suites", default="bench_p6,ug1k,mtt,spotify_mpd,personal", help="Comma-separated subset of suites")
+    p.add_argument("--merge-existing", action="store_true", help="Merge updated suites into an existing eval JSON report")
     p.add_argument("--no-strm", action="store_true", help="Skip STRM Stage-2 reranker training/eval (fast Stage-1 check)")
     p.add_argument("--no-5fold", action="store_true", help="Skip strict 5-fold 0-play-artist eval")
     p.add_argument("--n-boot", type=int, default=200)
@@ -207,6 +208,7 @@ def main(argv: list[str] | None = None) -> int:
         n_boot=args.n_boot,
         device=device,
         seed=args.seed,
+        merge_existing=args.merge_existing,
     )
     print(json.dumps({"artifacts": report["artifacts"], "elapsed_s": report["elapsed_s"], "non_forgetting": report["non_forgetting"]}, indent=2))
     return 0

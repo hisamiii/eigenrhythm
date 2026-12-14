@@ -15,6 +15,7 @@ checkpoints are provided, verifies exact acoustic head non-forgetting (`max_abs_
 
 from __future__ import annotations
 
+import gc
 import json
 import logging
 import math
@@ -273,7 +274,12 @@ def verify_stage1_vs_stage2_non_forgetting(
         per_head_diff[h] = diff
 
     cf_diff = float((out1["cf_emb"].detach().cpu().float() - out2["cf_emb"].detach().cpu().float()).abs().max().item())
-    max_acoustic_diff = max(per_head_diff.values()) if per_head_diff else 0.0
+    if not per_head_diff:
+        raise ValueError(
+            f"Stage-1 vs Stage-2 non-forgetting check found zero shared acoustic heads "
+            f"(expected subset of {heads}, out1={sorted(out1.keys())}, out2={sorted(out2.keys())})"
+        )
+    max_acoustic_diff = max(per_head_diff.values())
     exact_zero = bool(all(v == 0.0 for v in per_head_diff.values()))
 
     report = {
@@ -783,6 +789,10 @@ def evaluate_bench_p6_v2(
             device=device,
         )
         strm_m.fit({"X_tr": X_tr_m, "y_tr": Y_tr_m, "cand_arts_tr": A_tr_m, "X_val": X_vc, "y_val": y_vc, "cand_arts_val": A_vc})
+        X_tr_m_gate = X_tr_m[:32].copy()
+        A_tr_m_gate = A_tr_m[:32].copy()
+        del X_tr_m, Y_tr_m, C_tr_m, A_tr_m
+        gc.collect()
 
         strm_r = Stage2RankerPlugin(
             "strm_stage2_r6",
@@ -791,6 +801,8 @@ def evaluate_bench_p6_v2(
             device=device,
         )
         strm_r.fit({"X_tr": X_tr_r, "y_tr": Y_tr_r, "cand_arts_tr": A_tr_r, "X_val": X_vr, "y_val": y_vr, "cand_arts_val": A_vr})
+        del X_tr_r, Y_tr_r, C_tr_r, A_tr_r
+        gc.collect()
 
         v_pred_c = strm_m.score({"X": X_vc, "cand_arts": A_vc})
         v_pred_r = strm_r.score({"X": X_vr, "cand_arts": A_vr})
@@ -813,7 +825,7 @@ def evaluate_bench_p6_v2(
         # Hard gates on STRM Stage-2
         strm_m.model.train()
         strm_m.model.zero_grad(set_to_none=True)
-        strm_m.model(torch.from_numpy(X_tr_m[:32]), cand_arts=torch.from_numpy(A_tr_m[:32])).pow(2).mean().backward()
+        strm_m.model(torch.from_numpy(X_tr_m_gate), cand_arts=torch.from_numpy(A_tr_m_gate)).pow(2).mean().backward()
         rng_null = np.random.default_rng(seed + 777)
         null_ndcgs = []
         for _ in range(3):
@@ -823,15 +835,21 @@ def evaluate_bench_p6_v2(
                 extended_rank_metrics(fast_rank_subset_artist_capped(sn[i], test_pools[i], arts, top_k=20, max_per_artist=2), test_targets[i])["ndcg@20"]
                 for i in range(len(eval_users))
             ])))
-        held_mask_synth = np.zeros(len(arts), dtype=bool)
-        held_mask_synth[held_r6] = True
+        held_mask_r6 = np.zeros(len(arts), dtype=bool)
+        held_mask_r6[held_r6] = True
+
+        def _fit_r6_precision_gate(emb_in: np.ndarray) -> np.ndarray:
+            return fit_external_taste_precision(
+                emb_in, train_npz, exclude_track_ids=held_r6_set, max_users=20000, seed=seed + 10
+            )
+
         gates = run_hard_gates(
-            zero_leakage={"fit_fn": lambda x: np.mean(x[~held_mask_synth], axis=0), "clean_data": views_s2["mu_s"], "held_mask": held_mask_synth},
+            zero_leakage={"fit_fn": _fit_r6_precision_gate, "clean_data": views_s2["mu_s"], "held_mask": held_mask_r6},
             depth_variance={"scores": s2_c, "track_artist_id": arts, "unseen_masks": test_pools, "max_ratio": 1.05},
             placebo_and_null={
-                "candidate_score": res_s2_cap2["cold_ndcg@20"]["mean"],
+                "candidate_score": float(res_s2_cap2["cold_ndcg@20"]["mean"]),
                 "baseline_score": float(np.mean(null_ndcgs)),
-                "placebo_score": res_pa_cap2["cold_ndcg@20"]["mean"] if res_s2_cap2["cold_ndcg@20"]["mean"] > res_pa_cap2["cold_ndcg@20"]["mean"] + 1e-4 else None,
+                "placebo_score": float(res_pa_cap2["cold_ndcg@20"]["mean"]),
                 "null_scores": null_ndcgs,
             },
             neural_health={"model": strm_m.model, "max_dead_grad_frac": 0.05},
@@ -935,34 +953,51 @@ def evaluate_ug1k_v2(
     # Train-only popularity prior from external LB users (0 overlap with ug1k bench users).
     pop_ug = np.bincount(t_idx_u.astype(np.int64), minlength=n_tracks).astype(np.float64) + 1e-6
 
-    rng_u = np.random.default_rng(seed + 700)
-    ug_all_ext_u: list[dict[str, Any]] = []
-    for u_i in rng_u.permutation(len(t_ptr_u) - 1):
-        p0, p1 = int(t_ptr_u[u_i]), int(t_ptr_u[u_i + 1])
-        if (p1 - p0) < 15 or (p1 - p0) > 1200:
-            continue
-        idxs = t_idx_u[p0:p1].astype(np.int64)
-        cnts = t_cnt_u[p0:p1].astype(np.float32)
-        u_arts = arts[idxs]
-        uniq_a = np.unique(u_arts)
-        if len(uniq_a) < 8:
-            continue
-        n_hold = min(max(2, round(0.20 * len(uniq_a))), len(uniq_a) - 3)
-        hold_a = {int(a) for a in rng_u.choice(uniq_a, size=n_hold, replace=False)}
-        is_hold = np.array([int(a) in hold_a for a in u_arts], dtype=bool)
-        if int(is_hold.sum()) < 2 or int((~is_hold).sum()) < 8:
-            continue
-        tr_idx, te_idx = idxs[~is_hold], idxs[is_hold]
-        ug_all_ext_u.append({
-            "train_items": (tr_idx, np.log1p(cnts[~is_hold]).astype(np.float32)),
-            "seen_artists": {int(a) for a in arts[tr_idx]},
-            "test_tracks": {int(x) for x in te_idx},
-            "test_plays": {int(x): float(c) for x, c in zip(te_idx, cnts[is_hold])},
-        })
-        if len(ug_all_ext_u) >= 3400:
-            break
-    n_u_tr = int(0.82 * len(ug_all_ext_u))
-    ug_tr_u, ug_val_u = ug_all_ext_u[:n_u_tr], ug_all_ext_u[n_u_tr:]
+    def _sample_ug_ext_users(
+        exclude_track_ids: set[int] | None = None,
+        *,
+        max_users: int = 3400,
+        sample_seed: int = seed + 700,
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        rng_u = np.random.default_rng(sample_seed)
+        excl_mask = np.zeros(n_tracks, dtype=bool)
+        if exclude_track_ids:
+            excl_mask[np.fromiter(exclude_track_ids, dtype=np.int64, count=len(exclude_track_ids))] = True
+        all_u: list[dict[str, Any]] = []
+        for u_i in rng_u.permutation(len(t_ptr_u) - 1):
+            p0, p1 = int(t_ptr_u[u_i]), int(t_ptr_u[u_i + 1])
+            if (p1 - p0) < 15 or (p1 - p0) > 1200:
+                continue
+            idxs = t_idx_u[p0:p1].astype(np.int64)
+            cnts = t_cnt_u[p0:p1].astype(np.float32)
+            if exclude_track_ids:
+                keep = ~excl_mask[idxs]
+                idxs = idxs[keep]
+                cnts = cnts[keep]
+                if len(idxs) < 15:
+                    continue
+            u_arts = arts[idxs]
+            uniq_a = np.unique(u_arts)
+            if len(uniq_a) < 8:
+                continue
+            n_hold = min(max(2, round(0.20 * len(uniq_a))), len(uniq_a) - 3)
+            hold_a = {int(a) for a in rng_u.choice(uniq_a, size=n_hold, replace=False)}
+            is_hold = np.array([int(a) in hold_a for a in u_arts], dtype=bool)
+            if int(is_hold.sum()) < 2 or int((~is_hold).sum()) < 8:
+                continue
+            tr_idx, te_idx = idxs[~is_hold], idxs[is_hold]
+            all_u.append({
+                "train_items": (tr_idx, np.log1p(cnts[~is_hold]).astype(np.float32)),
+                "seen_artists": {int(a) for a in arts[tr_idx]},
+                "test_tracks": {int(x) for x in te_idx},
+                "test_plays": {int(x): float(c) for x, c in zip(te_idx, cnts[is_hold])},
+            })
+            if len(all_u) >= max_users:
+                break
+        n_u_tr_loc = int(0.82 * len(all_u))
+        return all_u[:n_u_tr_loc], all_u[n_u_tr_loc:]
+
+    ug_tr_u, ug_val_u = _sample_ug_ext_users(exclude_track_ids=None, max_users=3400, sample_seed=seed + 700)
     val_items_ug = [u["train_items"] for u in ug_val_u]
     val_pools_ug = [
         np.where(~np.isin(arts, np.fromiter(u["seen_artists"], dtype=np.int64, count=len(u["seen_artists"]))))[0]
@@ -1047,20 +1082,19 @@ def evaluate_ug1k_v2(
             "omar_w": views["omar_w"], "r_omar": views["r_omar_w"],
             "stems_w": views["stems_w"], "r_stems": views["r_stems_w"],
         }
+        # Strictly separate R6 views, aux, user histories, and STRM ranker excluding `held_r6_ug` (zero R6 leakage!)
+        views_ug_rr_r = {**views_ug_rr, "cf_s": cf_ug_sr, "r_cf_s": r_ug_sr, "cf_m": cf_ug_mr}
         aux_ug = precompute_catalog_setrank_aux(views_ug_rr, arts)
+        aux_ug_r = precompute_catalog_setrank_aux(views_ug_rr_r, arts)
+
+        ug_tr_u_r, ug_val_u_r = _sample_ug_ext_users(
+            exclude_track_ids=held_r6_ug, max_users=3400, sample_seed=seed + 1700
+        )
+
         X_utr, Y_utr, C_utr = _build_setrank_dataset_chunked(ug_tr_u, views_ug_rr, prec_ug_m, arts, cfg_ug, top_k=top_k, use_art_coh_base=True, chunk_size=700)
         X_uva, Y_uva, C_uva = _build_setrank_dataset_chunked(ug_val_u, views_ug_rr, prec_ug_m, arts, cfg_ug, top_k=top_k, use_art_coh_base=True, chunk_size=700)
-
-        c_t = np.asarray([fast_rank_subset(s1_t[i], np.arange(n_tracks), top_k=top_k) for i in range(len(t_items))], dtype=np.int64)
-        c_c = np.asarray([fast_rank_subset(s1_c[i], test_pools[i], top_k=top_k) for i in range(len(c_items))], dtype=np.int64)
-        c_r = np.asarray([fast_rank_subset(s1_r[i], corpus["held_r6_arr"], top_k=top_k) for i in range(len(r_items))], dtype=np.int64)
         c_va = np.asarray(C_uva, dtype=np.int64)
-        X_et, _, _ = build_setrank_features(t_items, [c_t[i] for i in range(len(c_t))], s1_t, views_ug_rr, arts, precs=prec_ug_m, v3_cfg=cfg_ug, include_artist_features=True, catalog_aux=aux_ug)
-        X_ec, _, _ = build_setrank_features(c_items, [c_c[i] for i in range(len(c_c))], s1_c, views_ug_rr, arts, precs=prec_ug_m, v3_cfg=cfg_ug, include_artist_features=True, catalog_aux=aux_ug)
-        X_er, _, _ = build_setrank_features(r_items, [c_r[i] for i in range(len(c_r))], s1_r, views_ug_rr, arts, precs=prec_ug_r, v3_cfg=cfg_ug, include_artist_features=True, catalog_aux=aux_ug)
-
         A_utr, A_uva = arts[np.asarray(C_utr, dtype=np.int64)], arts[c_va]
-        A_et, A_ec, A_er = arts[c_t], arts[c_c], arts[c_r]
         strm_ug = Stage2RankerPlugin(
             "ug1k_strm_s2",
             STRMStage2Ranker(X_utr.shape[-1], d_model=48, n_steps=2, dropout=0.10),
@@ -1068,13 +1102,37 @@ def evaluate_ug1k_v2(
             device=device,
         )
         strm_ug.fit({"X_tr": X_utr, "y_tr": Y_utr, "cand_arts_tr": A_utr, "X_val": X_uva, "y_val": Y_uva, "cand_arts_val": A_uva})
+        del X_utr, Y_utr, C_utr, A_utr
+        gc.collect()
+
+        X_utr_r, Y_utr_r, C_utr_r = _build_setrank_dataset_chunked(ug_tr_u_r, views_ug_rr_r, prec_ug_r, arts, cfg_ug, top_k=top_k, use_art_coh_base=True, exclude_track_ids=held_r6_ug, chunk_size=700)
+        X_uva_r, Y_uva_r, C_uva_r = _build_setrank_dataset_chunked(ug_val_u_r, views_ug_rr_r, prec_ug_r, arts, cfg_ug, top_k=top_k, use_art_coh_base=True, exclude_track_ids=held_r6_ug, chunk_size=700)
+        c_va_r = np.asarray(C_uva_r, dtype=np.int64)
+        A_utr_r, A_uva_r = arts[np.asarray(C_utr_r, dtype=np.int64)], arts[c_va_r]
+        strm_ug_r = Stage2RankerPlugin(
+            "ug1k_strm_s2_r6",
+            STRMStage2Ranker(X_utr_r.shape[-1], d_model=48, n_steps=2, dropout=0.10),
+            train_kwargs={"epochs": 12, "batch_size": 128, "lr": 1.5e-3, "weight_decay": 0.04, "cap": 2, "seed": seed + 10, "cf_dropout_prob": 0.25},
+            device=device,
+        )
+        strm_ug_r.fit({"X_tr": X_utr_r, "y_tr": Y_utr_r, "cand_arts_tr": A_utr_r, "X_val": X_uva_r, "y_val": Y_uva_r, "cand_arts_val": A_uva_r})
+        del X_utr_r, Y_utr_r, C_utr_r, A_utr_r, X_uva_r, Y_uva_r, C_uva_r, A_uva_r, c_va_r
+        gc.collect()
+
+        c_t = np.asarray([fast_rank_subset(s1_t[i], np.arange(n_tracks), top_k=top_k) for i in range(len(t_items))], dtype=np.int64)
+        c_c = np.asarray([fast_rank_subset(s1_c[i], test_pools[i], top_k=top_k) for i in range(len(c_items))], dtype=np.int64)
+        c_r = np.asarray([fast_rank_subset(s1_r[i], corpus["held_r6_arr"], top_k=top_k) for i in range(len(r_items))], dtype=np.int64)
+        X_et, _, _ = build_setrank_features(t_items, [c_t[i] for i in range(len(c_t))], s1_t, views_ug_rr, arts, precs=prec_ug_m, v3_cfg=cfg_ug, include_artist_features=True, catalog_aux=aux_ug)
+        X_ec, _, _ = build_setrank_features(c_items, [c_c[i] for i in range(len(c_c))], s1_c, views_ug_rr, arts, precs=prec_ug_m, v3_cfg=cfg_ug, include_artist_features=True, catalog_aux=aux_ug)
+        X_er, _, _ = build_setrank_features(r_items, [c_r[i] for i in range(len(c_r))], s1_r, views_ug_rr_r, arts, precs=prec_ug_r, v3_cfg=cfg_ug, include_artist_features=True, catalog_aux=aux_ug_r)
+        A_et, A_ec, A_er = arts[c_t], arts[c_c], arts[c_r]
 
         alpha_ug = 0.75
         p_va = strm_ug.score({"X": X_uva, "cand_arts": A_uva})
         s2_val = splice_top_k_scores(s1_val, [c_va[i] for i in range(len(c_va))], p_va, alpha=alpha_ug)
         p_t = strm_ug.score({"X": X_et, "cand_arts": A_et})
         p_c = strm_ug.score({"X": X_ec, "cand_arts": A_ec})
-        p_r = strm_ug.score({"X": X_er, "cand_arts": A_er})
+        p_r = strm_ug_r.score({"X": X_er, "cand_arts": A_er})
         s2_t = splice_top_k_scores(s1_t, [c_t[i] for i in range(len(c_t))], p_t, alpha=alpha_ug)
         s2_c = splice_top_k_scores(s1_c, [c_c[i] for i in range(len(c_c))], p_c, alpha=alpha_ug)
         s2_r = splice_top_k_scores(s1_r, [c_r[i] for i in range(len(c_r))], p_r, alpha=alpha_ug)
@@ -1565,23 +1623,29 @@ def run_encoder_v2_eval_suite(
     n_boot: int = 200,
     device: str = "cpu",
     seed: int = 7,
+    merge_existing: bool = False,
 ) -> dict[str, Any]:
     """Run the unified honest evaluation suite and emit JSON + markdown reports."""
     if str(device).startswith("cuda") and getattr(torch.version, "hip", None):
         torch.backends.cudnn.enabled = False
     out_dir.mkdir(parents=True, exist_ok=True)
     t0 = time.perf_counter()
-    report: dict[str, Any] = {
+    json_path = out_dir / f"{model_name}_eval_suite.json"
+    md_path = out_dir / f"{model_name}_eval_suite.md"
+    report: dict[str, Any] = {}
+    if merge_existing and json_path.is_file():
+        report = json.loads(json_path.read_text(encoding="utf-8"))
+    report.update({
         "model_name": str(model_name),
         "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-        "family": "unknown",
+        "family": report.get("family", "unknown"),
         "checkpoints": {
-            "stage1": str(stage1_ckpt) if stage1_ckpt else None,
-            "stage2": str(stage2_ckpt) if stage2_ckpt else None,
+            "stage1": str(stage1_ckpt) if stage1_ckpt else report.get("checkpoints", {}).get("stage1"),
+            "stage2": str(stage2_ckpt) if stage2_ckpt else report.get("checkpoints", {}).get("stage2"),
         },
-        "non_forgetting": None,
-        "encoder_neural_health": None,
-    }
+        "non_forgetting": report.get("non_forgetting"),
+        "encoder_neural_health": report.get("encoder_neural_health"),
+    })
 
     m1 = m2 = None
     if stage1_ckpt is not None:
@@ -1620,10 +1684,15 @@ def run_encoder_v2_eval_suite(
         loss.backward()
         report["encoder_neural_health"] = assert_neural_health(primary_m, max_dead_grad_frac=0.05)
         primary_m.eval()
+        primary_m.zero_grad(set_to_none=True)
+        del x_dbg, out_dbg, loss
+
+    del m1, m2, primary_m
+    gc.collect()
+    if str(device).startswith("cuda") and torch.cuda.is_available():
+        torch.cuda.empty_cache()
 
     suite_set = {s.strip().lower() for s in suites}
-    json_path = out_dir / f"{model_name}_eval_suite.json"
-    md_path = out_dir / f"{model_name}_eval_suite.md"
 
     if "bench_p6" in suite_set and p6_s2_emb_npz is not None:
         log.info("Running bench_p6 suite...")
@@ -1638,6 +1707,9 @@ def run_encoder_v2_eval_suite(
             device=device,
         )
         _atomic_write_json(json_path, report)
+        gc.collect()
+        if str(device).startswith("cuda") and torch.cuda.is_available():
+            torch.cuda.empty_cache()
 
     if "ug1k" in suite_set and ug1k_emb_npz is not None:
         log.info("Running ug1k suite...")

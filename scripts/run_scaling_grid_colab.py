@@ -7,7 +7,7 @@ and wires measured held-out `bits_per_play` directly into `eval_harness.fit_chin
 
 HARD SAFETY INVARIANTS:
   1. `--dry-run` makes ZERO Colab calls (0 CU) and validates both snipe schedule & `(N, D)`
-     identifiability (`|corr(log N, log D)| < 0.85`, `dof >= 1`).
+     identifiability (`|corr(log N, log D)| < 0.70`, `dof >= 1`).
   2. Multi-round snipe priority strictly matches `train_encoder_v2_colab.py`:
      `("G4", "A100:HM", "A100", "H100")` in round 1+, `L4` forbidden in round 1, `T4` always forbidden.
   3. NEVER calls `colab stop --all`, NEVER touches `[?]` sessions, NEVER kills warm VMs on exception.
@@ -58,7 +58,7 @@ log = logging.getLogger("run_scaling_grid_colab")
 
 DEFAULT_DATA_FRACTIONS: tuple[float, ...] = (0.125, 0.25, 0.50, 1.00)
 DEFAULT_MODEL_TIERS: tuple[str, ...] = ("25m", "125m", "250m")
-MAX_ABS_LOG_ND_CORR: float = 0.85
+MAX_ABS_LOG_ND_CORR: float = 0.70
 
 
 @dataclass(frozen=True)
@@ -228,7 +228,7 @@ def validate_scaling_grid_identifiability(
     Guarantees:
       - `n_unique_N >= min_unique_n` and `n_unique_D >= min_unique_d`
       - `n_unique_points >= min_unique_points` (`dof = n_unique_points - 5 >= 1`)
-      - `|corr(log N, log D)| < max_abs_log_nd_corr` (default `0.85`)
+      - `|corr(log N, log D)| < max_abs_log_nd_corr` (default `0.70`)
     """
     n_arr = np.asarray(n_values, dtype=np.float64)
     d_arr = np.asarray(d_values, dtype=np.float64)
@@ -427,9 +427,12 @@ def _build_worker_batch_script(worker_name: str, cells: Sequence[dict[str, Any]]
     for cell in cells:
         cid = cell["cell_id"]
         lines.extend([
-            f'echo "=== SCALING CELL {cid} (N={cell["n_params_serving"]}, D={cell["d_samples"]}) ==="',
+            f'echo "=== SCALING CELL {cid} (tier={cell["model_tier"]}, frac={cell["data_fraction"]}, N={cell["n_params_serving"]}, D={cell["d_samples"]}) ==="',
             f'python3 "{REMOTE}/scripts/w3_train_worker.py" \\',
             '  --stage both \\',
+            f'  --model-preset "{cell["model_tier"]}" \\',
+            f'  --data-fraction {float(cell["data_fraction"])} \\',
+            f'  --max-train-tracks {int(cell["d_samples"])} \\',
             f'  --hf-repo "{gcfg.hf_repo}" \\',
             f'  --hf-teachers-prefix "{gcfg.hf_teachers_prefix}" \\',
             f'  --hf-ckpt-prefix "{cell["hf_ckpt_subdir"]}" \\',

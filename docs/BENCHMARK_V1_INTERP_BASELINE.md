@@ -22,8 +22,8 @@ All softmax temperatures (`val tau`) were calibrated strictly on disjoint valida
 | `bench_p6` Stage-1 Cold (`cap=2`) | Encoder CF | `0.0610` | `0.8577` | `11.6959` | `+1.5296` | `+0.4919` | `0.873` | *TBD (`encoder_v2`)* |
 | `bench_p6` STRM Stage-2 (`cap=2`) | LB-CF + STRM | `0.1162` (`peak 0.1391`) | `0.8513` | `11.6177` | `+1.6078` | `+0.5701` | `1.162` | *TBD (`encoder_v2`)* |
 | `bench_p6` Strict 5-Fold 0-Play-Artist (`cap=2`) | `0%-CF` | `0.0174` (`sticky 0.0223`) | n/a | n/a | n/a | n/a | n/a | *TBD (`encoder_v2`)* |
-| `ug1k` Zero-Shot Stage-1 | Encoder CF | `0.1193` (`Ultra 0.0698`) | `0.8237` | `12.8442` | `+1.1915` | `+1.5493` | `1.114` | *TBD (`encoder_v2`)* |
-| `ug1k` STRM Stage-2 | Ext-LB + STRM | `0.1496` (`Ultra 0.0761`) | `0.8189` | `12.8441` | `+1.1916` | `+1.5494` | `1.233` | *TBD (`encoder_v2`)* |
+| `ug1k` Zero-Shot Stage-1 | Encoder CF | `0.1193` (`Ultra 0.0698`, `R6 0.3061`) | `0.8237` | `12.8442` | `+1.1915` | `+1.5493` | `1.114` | *TBD (`encoder_v2`)* |
+| `ug1k` STRM Stage-2 | Ext-LB + STRM (R6 leak-free) | `0.1496` (`Ultra 0.0761`, `R6 0.3284`) | `0.8189` | `12.8441` | `+1.1916` | `+1.5494` | `1.233` | *TBD (`encoder_v2`)* |
 | `Spotify MPD` Pure-Audio (`STRM cap=2`) | `0%-CF (pure_audio_stage1)` | `0.0495` (`ZTA 0.0534`) | `0.8673` | `11.5659` | `+1.7379` | `-0.9419` | `1.042` | *TBD (`encoder_v2`)* |
 | `Spotify MPD` LB-CF Transfer (`STRM cap=2`) | `LB-CF transfer (no_ext_pop)` | `0.0898` (`ZTA 0.1113`) | `0.9065` | `10.9439` | `+2.3599` | `-0.3199` | `0.971` | *TBD (`encoder_v2`)* |
 | `Spotify MPD` LB-CF + Ext-Pop (`STRM cap=2`) | `LB-CF transfer (+ ext_pop)` | `0.1616` (`ZTA 0.0823`) | `0.9103` | `10.4638` | `+2.8400` | `+0.1602` | `0.845` | *TBD (`encoder_v2`)* |
@@ -55,7 +55,7 @@ All softmax temperatures (`val tau`) were calibrated strictly on disjoint valida
 
 ## 2. Pillar 1: Top-k Sparse Autoencoder (SAE) Shortcut Auditor
 
-Trained 5 Top-k SAEs (`n_latents = 2,048`, `k = 32`, `AuxK = 1/32`, 40 epochs on Radeon 8060S) strictly on 80% disjoint artists of `bench_p6` (`8,197` train tracks) and audited on the held-out 20% unseen artists (`2,050` eval tracks).
+Trained 5 Top-k SAEs (`n_latents = 2,048`, `k = 32`, `AuxK = 1/32`, 40 epochs on Radeon 8060S) strictly on 80% disjoint artists of `bench_p6` (`8,398` train tracks) and audited on the held-out 20% unseen artists (`1,849` eval tracks).
 
 | Head | Recon $R^2$ | Recon Cos | $L_0$ | Dead % | Pop `max\|r\|` (Probe $R^2$) | `mix_db` `max\|r\|` (Probe $R^2$) | `dyn_16` `max\|r\|` (Probe $R^2$) | Tempo/Energy `max\|r\|` | Genre `max\|r\|` | Vocals `max\|r\|` (Probe $R^2$) |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -79,16 +79,21 @@ Extracted mean-pooled hidden representations across all 13 trunk stages (`stem` 
 | Trunk Stage | S1 vs S2 Cross-CKA | Adj CKA (`l -> l+1`) | Loudness `mix_db` ($R^2$) | Vocal Activity ($R^2$) | Crest Punch ($R^2$) | Macro Genre (ROC-AUC) | Vocal Binary (ROC-AUC) | Popularity ($R^2$) |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
 | `stem` | `0.9982` | `0.8278` | `0.4570` | `0.3781` | `0.5301` | `0.6320` | `0.8031` | `-0.5803` |
-| `layer_1` | `0.9698` | `0.9278` | `0.517+` | high | **`0.7138` (peak)** | mid | high | `< 0` |
-| `layer_2` | `0.9568` | `0.9352` | **`0.5370` (peak)** | **`0.8885` (peak)** | high | mid | high | `< 0` |
-| `layer_4` | `0.9305` | `0.8921` | decaying | high | decaying | rising | **`0.9612` (peak)** | `< 0` |
+| `layer_0` | `0.9804` | `0.9115` | `0.5278` | `0.7269` | `0.5829` | `0.6325` | `0.8786` | `-0.7417` |
+| `layer_1` | `0.9698` | `0.9278` | `0.5099` | `0.8291` | **`0.7138` (peak)** | `0.6431` | `0.8490` | `-0.7848` |
+| `layer_2` | `0.9568` | `0.9352` | **`0.5370` (peak)** | **`0.8885` (peak)** | `0.6755` | `0.6414` | `0.8854` | `-0.7101` |
+| `layer_3` | `0.9470` | `0.9204` | `0.4537` | `0.8792` | `0.6240` | `0.6551` | `0.9289` | `-0.7840` |
+| `layer_4` | `0.9305` | `0.8921` | `0.4114` | `0.7916` | `0.5146` | `0.6820` | **`0.9612` (peak)** | `-0.6650` |
 | `layer_5` | `0.8906` | `0.8347` | `0.3380` | `0.7841` | `0.4106` | **`0.6971` (peak)** | `0.9495` | `-0.3739` |
-| `layer_7` | `0.7338` | `0.6680` | decaying | decaying | decaying | mid | high | `< 0` |
-| `layer_8` | `0.5371` | `0.4789` | low | low | low | decaying | decaying | `< 0` |
-| `layer_11` | **`0.0000`** | n/a | `0.0414` | `0.1758` | `-0.1128` | `0.6217` | `0.8281` | `-0.1975` |
+| `layer_6` | `0.7973` | `0.6680` | `0.3598` | `0.6944` | `0.3243` | `0.6775` | `0.9404` | `-0.4981` |
+| `layer_7` | `0.7338` | `0.4789` | `0.2666` | `0.6466` | `0.0732` | `0.6529` | `0.9104` | `-0.5484` |
+| `layer_8` | `0.5371` | `0.5006` | `0.2177` | `0.4037` | `0.0290` | `0.6742` | `0.9115` | `-0.5905` |
+| `layer_9` | `0.5416` | `0.9823` | `-0.1624` | `0.2033` | `-0.1449` | `0.6615` | `0.8678` | `-0.3167` |
+| `layer_10` | `0.5489` | `0.9658` | `0.1006` | `0.1915` | `0.0162` | `0.6446` | `0.8348` | `-0.2170` |
+| `layer_11` | **`0.4804`** | n/a | `0.0414` | `0.1758` | `-0.1128` | `0.6217` | `0.8281` | `-0.1975` |
 
 ### Depth & Forgetting Takeaways
-1. **Direct mechanistic proof of Stage-2 upper-trunk drift in `v1.2`**: `S1 vs S2 cross-CKA` falls from `0.998` at `stem` to `0.891` at `layer_5`, `0.537` at `layer_8`, and `0.000` at `layer_11`. All serving heads place low learned softmax weight on `layer_9..layer_11` (`0.045-0.072`), while `clap2` peaks at `layer_5/6` (`0.169/0.183`), `mulan` at `layer_6/7` (`0.135/0.130`), and `stream` at `layer_0/1` (`0.260/0.141`).
+1. **Direct mechanistic proof of Stage-2 upper-trunk drift in `v1.2`**: `S1 vs S2 cross-CKA` falls from `0.9982` at `stem` to `0.8906` at `layer_5`, `0.5371` at `layer_8`, and `0.4804` at `layer_11`. All serving heads place low learned softmax weight on `layer_9..layer_11` (`0.045-0.072`), while `clap2` peaks at `layer_5/6` (`0.169/0.183`), `mulan` at `layer_6/7` (`0.135/0.130`), and `stream` at `layer_0/1` (`0.260/0.141`).
 2. **Clean acoustic-to-semantic hierarchy**: Low-level mastering/energy (`crest_punch` peak `layer_1`, `mix_db` peak `layer_2`, `vocal_activity` peak `layer_2`) lives in early blocks; high-level semantics (`vocal_presence_binary` peak `layer_4 = 0.9612 AUC`, `macro_genre_tags` peak `layer_5 = 0.6971 AUC`) peak right in the mid-trunk where `mulan` and `clap2` attend.
 3. **Zero linear popularity encoding in trunk**: `popularity_log` probe $R^2 < 0$ at every single trunk layer (`stem` through `layer_11`).
 
@@ -137,6 +142,6 @@ Measured exact `bench_p6` 1k `cold_ndcg@20` and disjoint-val calibrated `bits_pe
 
 Verified via `scripts/run_scaling_grid_colab.py --dry-run --verify-chinchilla-smoke`:
 - **Grid**: 3 model tiers (`25m = 24.85M`, `125m = 125.03M`, `250m = 283.96M` serving params) x 4 data fractions (`12.5%`, `25%`, `50%`, `100%` of `115k` cached HF teacher shards) = **12 cells**, `dof = 7`.
-- **Identifiability Gate**: `|corr(log N, log D)| = 0.0000 < 0.85` (PASS).
+- **Identifiability Gate**: `|corr(log N, log D)| = 0.0000 < 0.70` (PASS).
 - **Parallel 3-GPU LPT Load Balance**: `w0 = 418.1 PFLOPs` (5 cells), `w1 = 416.6 PFLOPs` (4 cells), `w2 = 427.0 PFLOPs` (3 cells); round-1 snipe strictly `("G4", "A100:HM", "A100", "H100")` (`round1_has_l4 = False`, `stop_on_exception = False`).
 - **Synthetic `fit_chinchilla_bayes_floor` Recovery**: True `L_inf = 8.20` -> recovered `8.2156` (95% CI `[8.158, 8.267]`, `R^2 = 0.999995`, `identifiable = True`).
