@@ -20,9 +20,11 @@ from eigenrhythm.bench.eval_suite import fast_roc_auc, rank_metrics_from_top
 from eigenrhythm.bench.fast_eval import fast_rank_subset_artist_capped, ips_debiased_ndcg_at_k
 from eigenrhythm.bench.phase7_eval import (
     _decode_and_stft_track,
+    audit_catalog_mbid_and_nfkd_overlap,
     build_encoder_v1_views,
     load_v12_checkpoint,
     make_phase7_editorial_chart,
+    normalize_artist_nfkd,
 )
 from eigenrhythm.encoder_v1.augs import DomainAugConfig
 from eigenrhythm.encoder_v1.datasets import AudioTrackRecord, ShardedTarDistillDataset, pack_audio_teacher_shards
@@ -308,27 +310,38 @@ def test_load_v12_checkpoint_and_build_views(tmp_path: Path):
 
 
 def test_make_phase7_editorial_chart_smoke(tmp_path: Path):
-    def _dummy_m(v: float) -> dict:
-        return {
-            "cold_unseen_artist": {"ndcg@20": {"mean": v}, "roc_auc": {"mean": 0.75 + v}, "pr_auc": {"mean": v * 0.6}},
-            "sticky_p3": {"ndcg@20": {"mean": v * 0.98}},
-            "ips_cold": {"ndcg@20": {"mean": v * 0.55}},
-            "zero_play_r6": {"ndcg@20": {"mean": v * 1.6}},
-        }
-
-    res_1k = {"models_1k": {"deezer_radio": _dummy_m(0.055), "ytm_radio": _dummy_m(0.107), "tidal_v2": _dummy_m(0.116), "ease_r": _dummy_m(0.155)}}
-    res_p6g = {"promoted_models": {"peak_key": "p6g_peak"}, "models_1k": {"p6g_peak": _dummy_m(0.184)}}
     res_p7 = {
-        "onnx": {
-            "base": {"int8": {"size_mb": 112.4, "bench_optimal_threads": {"chunk_15s_median_ms": 109.0}}},
-            "nano": {"int8": {"size_mb": 19.8, "bench_optimal_threads": {"chunk_15s_median_ms": 48.0}}},
-        },
+        "onnx_base": {"int8": {"size_mb": 113.51, "bench_optimal_threads": {"chunk_15s_median_ms": 81.87}}},
+        "rocm_latency": {"batch8_bf16_ms_per_track": 32.33},
         "bench_p6": {
-            "base": {"flagship_cap2": _dummy_m(0.158), "peak": _dummy_m(0.179)},
-            "nano": {"flagship_cap2": _dummy_m(0.145), "peak": _dummy_m(0.162)},
+            "flagship_cap2": {"cold_ndcg@20": {"mean": 0.1100}},
+            "peak": {"cold_ndcg@20": {"mean": 0.1312}},
+        },
+        "bench_underground_1k": {
+            "zero_shot_stage1": {"cold_ndcg@20": 0.1193, "ultra_underground_ndcg@20": 0.0698},
+            "ext_lb_stage2_strm": {"cold_ndcg@20": 0.1496, "ultra_underground_ndcg@20": 0.0756},
+        },
+        "academic_suite": {
+            "magnatagatune_official_12_1_3": {
+                "encoder_v1_base_concat": {
+                    "test_macro_roc_auc": {"mean": 0.9127},
+                    "unseen_artist_test": {"macro_roc_auc": {"mean": 0.9100}},
+                }
+            },
+            "spotify_mpd_standalone": {
+                "base_s1_pure_audio": {"stage2_strm_peak": {"cold_ndcg@20": {"mean": 0.0538}}},
+                "base_s2_cross_platform_lb_cf": {
+                    "stage2_strm_cap2": {"cold_ndcg@20": {"mean": 0.0870}},
+                    "stage2_strm_peak": {"cold_ndcg@20": {"mean": 0.0935}},
+                },
+                "base_s2_cross_platform_lb_cf_plus_ext_pop": {
+                    "stage2_strm_cap2": {"cold_ndcg@20": {"mean": 0.1648}},
+                    "stage2_strm_peak": {"cold_ndcg@20": {"mean": 0.1719}},
+                },
+            },
         },
     }
-    out_png = make_phase7_editorial_chart(res_p7, res_p6g, res_1k, tmp_path / "p7_chart.png")
+    out_png = make_phase7_editorial_chart(res_p7, tmp_path / "p7_chart.png")
     assert out_png.exists() and out_png.stat().st_size > 10_000
 
 
@@ -634,29 +647,73 @@ def test_wave1_a06_a27_cradiov4_dinov3_dispersive_cwd_and_falcon():
     assert abs(float(p.data[1]) - (-2.0)) < 1e-6 and abs(float(p.data[2]) - 2.0) < 1e-6  # untouched!
 
     # 5. FALCON (A27) downweights unlabeled high-audio-sim off-diagonal negatives while preserving explicit B_ij < 0 hard negs!
+    # Use orthonormal basis rows so (a.grad[0] * zb[1]).sum() isolates ONLY the (0, 1) negative pair with strictly positive sign!
     crit2 = Stage2SigLIPTasteLoss(init_scale=10.0, init_bias=-3.0, hard_neg_weight=2.5, falcon_thresh=0.55, falcon_alpha=0.80)
-    za = F.normalize(torch.randn(8, 64), dim=-1)
-    zb = F.normalize(torch.randn(8, 64), dim=-1)
+    za = torch.eye(8, 64, dtype=torch.float32)
+    zb = torch.eye(8, 64, dtype=torch.float32)
     asim = torch.zeros((8, 8))
     asim[0, 1] = 0.95  # very high acoustic similarity on off-diagonal (0, 1)
 
     a_no_f = za.clone().detach().requires_grad_(True)
     crit2.siglip_loss(a_no_f, zb, dim_key="64").backward()
     g_base = float((a_no_f.grad[0] * zb[1]).sum())
+    assert g_base > 0.0, f"Off-diagonal negative repulsion gradient must be strictly positive, got {g_base}"
 
-    # Unlabeled acoustic twin -> FALCON reduces repulsion gradient!
+    # Unlabeled acoustic twin -> FALCON strictly reduces positive repulsion magnitude!
     a_fal = za.clone().detach().requires_grad_(True)
     crit2.siglip_loss(a_fal, zb, audio_sim_matrix=asim, dim_key="64").backward()
     g_fal = float((a_fal.grad[0] * zb[1]).sum())
-    assert g_fal < g_base * 0.5, f"FALCON must downweight unlabeled acoustic twin repulsion: base={g_base} vs fal={g_fal}"
+    assert g_fal > 0.0, f"FALCON gradient must keep positive repulsion sign, got {g_fal}"
+    assert abs(g_fal) < abs(g_base) * 0.5, f"FALCON must downweight unlabeled acoustic twin repulsion: base={g_base} vs fal={g_fal}"
 
-    # Explicit B_ij < 0 hard negative -> MUST NOT be downweighted by FALCON (keeps full hard_neg_weight repulsion!)
+    # Negative control: disabling FALCON (falcon_alpha=0.0) must fail the downweighting check!
+    crit_no_fal = Stage2SigLIPTasteLoss(init_scale=10.0, init_bias=-3.0, hard_neg_weight=2.5, falcon_thresh=0.55, falcon_alpha=0.0)
+    a_fal_off = za.clone().detach().requires_grad_(True)
+    crit_no_fal.siglip_loss(a_fal_off, zb, audio_sim_matrix=asim, dim_key="64").backward()
+    g_fal_off = float((a_fal_off.grad[0] * zb[1]).sum())
+    assert abs(g_fal_off - g_base) < 1e-6 and not (abs(g_fal_off) < abs(g_base) * 0.5)
+
+    # Explicit B_ij < 0 hard negative -> MUST NOT be downweighted by FALCON (keeps full 2.5x hard_neg_weight repulsion!)
     neg_m = torch.zeros((8, 8))
     neg_m[0, 1] = 1.0
     a_hn = za.clone().detach().requires_grad_(True)
     crit2.siglip_loss(a_hn, zb, neg_weight_matrix=neg_m, audio_sim_matrix=asim, dim_key="64").backward()
     g_hn = float((a_hn.grad[0] * zb[1]).sum())
-    assert g_hn > g_base * 1.5, f"Explicit B_ij < 0 hard negative must bypass FALCON downweighting: base={g_base} vs hn={g_hn}"
+    assert g_hn > 0.0, f"Hard-negative gradient must be strictly positive, got {g_hn}"
+    assert abs(g_hn) > abs(g_base) * 1.5, f"Explicit B_ij < 0 hard negative must bypass FALCON: base={g_base} vs hn={g_hn}"
+    assert g_hn == pytest.approx(2.5 * g_base, rel=1e-4)
+
+    # Negative control: disabling neg_weight_matrix must fail the hard-negative boost check!
+    a_hn_off = za.clone().detach().requires_grad_(True)
+    crit2.siglip_loss(a_hn_off, zb, neg_weight_matrix=None, audio_sim_matrix=asim, dim_key="64").backward()
+    g_hn_off = float((a_hn_off.grad[0] * zb[1]).sum())
+    assert g_hn_off == pytest.approx(g_fal, rel=1e-5) and not (abs(g_hn_off) > abs(g_base) * 1.5)
+
+
+def test_mbid_and_nfkd_dedup_catches_diacritic_and_romanization_aliases():
+    """Verify primary-source MBID + NFKD diacritic dedup catches exact recording, artist MBID, and diacritic aliases."""
+    assert normalize_artist_nfkd("Sisqó") == normalize_artist_nfkd("Sisqo") == "sisqo"
+    assert normalize_artist_nfkd("Som Imaginário") == normalize_artist_nfkd("Som Imaginario") == "som imaginario"
+    assert normalize_artist_nfkd("José Larralde") == normalize_artist_nfkd("Jose Larralde") == "jose larralde"
+
+    train_recs = [
+        {"track_id": 6600, "artist": "UK", "norm_artist": "uk", "title": "In The Dead Of Night", "recording_mbid": "rec-uk-1", "artist_mbid": "art-uk"},
+        {"track_id": 101, "artist": "Hideki Naganuma", "norm_artist": "hideki naganuma", "title": "A", "recording_mbid": "rec-hn-1", "artist_mbid": "art-hn"},
+        {"track_id": 102, "artist": "Sisqo", "norm_artist": "sisqo", "title": "B", "recording_mbid": "rec-sq-1", "artist_mbid": "art-sq"},
+    ]
+    eval_recs = [
+        {"track_id": 18272, "artist": "U.K.", "norm_artist": "u.k.", "title": "In The Dead Of Night", "recording_mbid": "rec-uk-1", "artist_mbid": "art-uk", "pop_tier": "indie_underground"},
+        {"track_id": 201, "artist": "長沼英樹", "norm_artist": "長沼英樹", "title": "C", "recording_mbid": "rec-hn-2", "artist_mbid": "art-hn", "pop_tier": "ultra_underground"},
+        {"track_id": 202, "artist": "Sisqó", "norm_artist": "sisqó", "title": "D", "recording_mbid": "rec-sq-2", "artist_mbid": "", "pop_tier": "ultra_underground"},
+        {"track_id": 203, "artist": "Unique Artist", "norm_artist": "unique artist", "title": "E", "recording_mbid": "rec-u-1", "artist_mbid": "art-u", "pop_tier": "ultra_underground"},
+    ]
+    rep = audit_catalog_mbid_and_nfkd_overlap(train_recs, eval_recs)
+    assert len(rep["exact_norm_artist_overlaps"]) == 0  # string-only exact norm_artist misses all 3!
+    assert len(rep["recording_mbid_overlaps"]) == 1
+    assert rep["artist_mbid_overlap_count"] == 2
+    assert rep["artist_mbid_overlap_track_count"] == 2
+    assert rep["artist_mbid_overlap_ultra_track_count"] == 1
+    assert len(rep["nfkd_artist_overlaps"]) == 1 and rep["nfkd_artist_overlaps"][0][0] == "sisqo"
 
 
 @pytest.mark.skipif(
@@ -677,15 +734,42 @@ def test_local_pack_zero_leakage_and_whitened_stems():
         n_rdlae = int(d["n_rdlae_pairs"])
         neg_pairs = d["neg_pairs"]
         assert set(int(x) for x in orig.tolist()).isdisjoint(r6), "R6 track leaked into local_pack!"
-        # DATA-02: verify 0% artist overlap with bench_underground_1k!
+        # DATA-02: verify exact norm_artist disjointness AND audit primary-source MBID + NFKD overlap with ug1k (17,303)
         bl = json.loads((p / "dedup_blocklist.json").read_text())
         ug_arts = set(bl["ug1k_artists"])
         keys_p6 = json.loads(Path("/home/q/Development/Projects/music-discovery/data/bench_p6/embeddings_v2/keys.json").read_text())
+        train_tids_p6 = {int(keys_p6[int(o)].split(":")[1]) for o in orig.tolist()}
         con = sqlite3.connect("file:/home/q/Development/Projects/music-discovery/data/bench_p6/corpus.sqlite?mode=ro", uri=True)
-        tid_art = {int(tid): (na or "").strip().lower() for tid, na in con.execute("SELECT track_id, norm_artist FROM catalog_tracks")}
+        p6_rows = con.execute("SELECT track_id, artist, title, norm_artist, recording_mbid, artist_mbid FROM catalog_tracks").fetchall()
         con.close()
-        train_arts = {tid_art[int(keys_p6[int(o)].split(":")[1])] for o in orig.tolist()}
-        assert train_arts.isdisjoint(ug_arts), f"DATA-02 ug1k artist overlap in local_pack: {len(train_arts & ug_arts)}"
+        train_recs = [
+            {"track_id": int(tid), "artist": a, "title": t, "norm_artist": na, "recording_mbid": rmb, "artist_mbid": amb}
+            for tid, a, t, na, rmb, amb in p6_rows
+            if int(tid) in train_tids_p6
+        ]
+        train_arts = {(r["norm_artist"] or "").strip().lower() for r in train_recs}
+        assert train_arts.isdisjoint(ug_arts), f"DATA-02 ug1k exact norm_artist overlap in local_pack: {len(train_arts & ug_arts)}"
+
+        ug_emb_p = Path("/home/q/Development/Projects/music-discovery/data/phase7_v12/emb_ug1k_base_s2_rocm.npz")
+        ug_db_p = Path("/home/q/Development/Projects/music-discovery/data/bench_underground_1k/corpus.sqlite")
+        if ug_emb_p.exists() and ug_db_p.exists():
+            with np.load(ug_emb_p, allow_pickle=False) as du:
+                ug_eval_tids = {int(k.split(":")[1]) for k in du["keys"].tolist()}
+            con_u = sqlite3.connect(f"file:{ug_db_p}?mode=ro", uri=True)
+            ug_rows = con_u.execute("SELECT track_id, artist, title, norm_artist, recording_mbid, artist_mbid, pop_tier FROM catalog_tracks").fetchall()
+            con_u.close()
+            eval_recs = [
+                {"track_id": int(tid), "artist": a, "title": t, "norm_artist": na, "recording_mbid": rmb, "artist_mbid": amb, "pop_tier": pt}
+                for tid, a, t, na, rmb, amb, pt in ug_rows
+                if int(tid) in ug_eval_tids
+            ]
+            mbid_rep = audit_catalog_mbid_and_nfkd_overlap(train_recs, eval_recs)
+            # Audited frozen v1.2 local_pack residual MBID/NFKD alias overlap (disclosed in BENCHMARK_PHASE7_V1.md: 0.11%)
+            assert len(mbid_rep["recording_mbid_overlaps"]) <= 1
+            assert mbid_rep["artist_mbid_overlap_count"] <= 15
+            assert mbid_rep["artist_mbid_overlap_track_count"] <= 19
+            assert mbid_rep["artist_mbid_overlap_ultra_track_count"] <= 5
+            assert len(mbid_rep["nfkd_artist_overlaps"]) <= 3
         # RET-01: late-index decile retains full top_k=45 symmetric degree (vs old 3.1 / 22.17x collapse!)
         rdlae_p = pairs[:n_rdlae]
         deg = np.bincount(rdlae_p.ravel(), minlength=len(orig))
