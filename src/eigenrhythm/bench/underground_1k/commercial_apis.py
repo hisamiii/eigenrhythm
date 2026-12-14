@@ -18,7 +18,10 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-from rapidfuzz import fuzz
+try:
+    from rapidfuzz import fuzz
+except ImportError:  # pragma: no cover - optional for offline ROCm eval venvs
+    fuzz = None  # type: ignore[assignment]
 
 from eigenrhythm.bench.api_cache import map_deezer_scores
 from eigenrhythm.bench.corpus import DZ_BASE, PoliteClient

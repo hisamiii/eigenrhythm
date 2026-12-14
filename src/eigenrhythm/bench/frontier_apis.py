@@ -21,9 +21,15 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any
 
-import httpx
+try:
+    import httpx
+except ImportError:  # pragma: no cover - optional for offline ROCm eval venvs
+    httpx = None  # type: ignore[assignment]
 import numpy as np
-from rapidfuzz import fuzz
+try:
+    from rapidfuzz import fuzz
+except ImportError:  # pragma: no cover - optional for offline ROCm eval venvs
+    fuzz = None  # type: ignore[assignment]
 
 from eigenrhythm.bench.corpus import DZ_BASE, PoliteClient
 from eigenrhythm.textnorm import norm_artist, norm_title, split_artists, version_tokens

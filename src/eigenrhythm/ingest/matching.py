@@ -15,7 +15,10 @@ from collections import defaultdict
 from dataclasses import dataclass
 
 import numpy as np
-from rapidfuzz import fuzz, process
+try:
+    from rapidfuzz import fuzz, process
+except ImportError:  # pragma: no cover - optional for offline ROCm eval venvs
+    fuzz = process = None  # type: ignore[assignment]
 
 from eigenrhythm.config import Config
 from eigenrhythm.db import connect, set_meta

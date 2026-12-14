@@ -17,8 +17,14 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-import httpx
-from rapidfuzz import fuzz
+try:
+    import httpx
+except ImportError:  # pragma: no cover - optional for offline ROCm eval venvs
+    httpx = None  # type: ignore[assignment]
+try:
+    from rapidfuzz import fuzz
+except ImportError:  # pragma: no cover - optional for offline ROCm eval venvs
+    fuzz = None  # type: ignore[assignment]
 
 from eigenrhythm.config import Config
 from eigenrhythm.db import connect
