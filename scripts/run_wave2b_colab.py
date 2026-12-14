@@ -324,6 +324,7 @@ echo "[wave2b-boot] checking python deps..."
 python3 - <<'PY'
 import importlib.util, subprocess, sys
 core = [
+    ("rapidfuzz", "rapidfuzz"),
     ("soundfile", "soundfile"),
     ("huggingface_hub", "huggingface_hub"),
     ("transformers", "transformers"),
@@ -336,13 +337,17 @@ if missing:
     print("[wave2b-boot] pip install core:", missing, flush=True)
     subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", *missing])
 optional = [
-    ("demucs", "demucs"),
-    ("audio_separator", "audio-separator"),
+    ("demucs", ["demucs"]),
+    ("onnxruntime", ["onnxruntime-gpu"]),
+    ("audio_separator", ["audio-separator"]),
+    ("qwen_asr", ["--no-deps", "qwen-asr", "qwen-omni-utils"]),
 ]
-for mod, pkg in optional:
+for mod, pkg_args in optional:
     if importlib.util.find_spec(mod) is None:
-        r = subprocess.run([sys.executable, "-m", "pip", "install", "-q", pkg], check=False)
-        print(f"[wave2b-boot] optional {{pkg}} rc={{r.returncode}}", flush=True)
+        r = subprocess.run([sys.executable, "-m", "pip", "install", "-q", *pkg_args], check=False)
+        if r.returncode != 0 and pkg_args == ["onnxruntime-gpu"]:
+            r = subprocess.run([sys.executable, "-m", "pip", "install", "-q", "onnxruntime"], check=False)
+        print(f"[wave2b-boot] optional {{pkg_args}} rc={{r.returncode}}", flush=True)
 PY
 
 echo "[wave2b-boot] configuring HF auth (no token printed)..."
@@ -354,9 +359,9 @@ if [ -f {REMOTE}/.hf_token ]; then
   export HF_TOKEN="$(cat {REMOTE}/.hf_token)"
 fi
 
-echo "[wave2b-boot] syncing HF cache ({dcfg.hf_repo}: {dcfg.hf_phase7_prefix}/* ONLY; skipping 32.5 GB audio-only wave3_pack)..."
+echo "[wave2b-boot] syncing HF cache ({dcfg.hf_repo}: {dcfg.hf_phase7_prefix}/local_pack/*, whiteners_v12.npz, wave2b_inputs/* ONLY; skipping 32.5 GB wave3_pack & checkpoints/*.pt)..."
 python3 - <<'PY'
-import os
+import os, tarfile
 from pathlib import Path
 from huggingface_hub import snapshot_download
 
@@ -365,17 +370,50 @@ data_root.mkdir(parents=True, exist_ok=True)
 repo_id = {dcfg.hf_repo!r}
 token = os.environ.get("HF_TOKEN") or None
 pref = {dcfg.hf_phase7_prefix!r}
+patterns = [
+    f"{{pref}}/local_pack/*",
+    f"{{pref}}/checkpoints/whiteners_v12.npz",
+    "wave2b_inputs/*",
+    "wave2b_inputs/*/*",
+]
 try:
     snapshot_download(
         repo_id=repo_id,
         repo_type="dataset",
         local_dir=str(data_root),
-        allow_patterns=[f"{{pref}}/*"],
+        allow_patterns=patterns,
         token=token,
     )
-    print(f"[wave2b-boot] synced {{repo_id}}/{{pref}}/*", flush=True)
+    print(f"[wave2b-boot] synced {{repo_id}} patterns={{patterns}}", flush=True)
 except Exception as exc:
-    print(f"[wave2b-boot] WARN snapshot_download {{pref}} failed: {{exc}}", flush=True)
+    print(f"[wave2b-boot] WARN snapshot_download failed: {{exc}}", flush=True)
+
+def _unpack_tars(tar_paths, dst_dir):
+    dst_dir = Path(dst_dir)
+    marker = dst_dir / ".unpacked"
+    if marker.is_file():
+        return
+    tar_paths = [Path(p) for p in tar_paths if Path(p).is_file()]
+    if not tar_paths:
+        return
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    n_files = 0
+    for tp in sorted(tar_paths):
+        with tarfile.open(tp, "r:*") as tf:
+            for m in tf:
+                if m.isfile():
+                    tf.extract(m, path=dst_dir)
+                    n_files += 1
+    marker.write_text(f"ok:{{n_files}}\\n", encoding="utf-8")
+    print(f"[wave2b-boot] unpacked {{len(tar_paths)}} tars ({{n_files}} files) -> {{dst_dir}}", flush=True)
+
+_unpack_tars((data_root / pref / "local_pack").glob("bench_audio_*.tar"), data_root / pref / "local_pack" / "audio")
+w2 = data_root / "wave2b_inputs"
+_unpack_tars([w2 / "a07_p6_audio.tar"], w2 / "a07_p6_audio")
+_unpack_tars([w2 / "a07_ug1k_audio.tar"], w2 / "a07_ug1k_audio")
+_unpack_tars([w2 / "a07_mtt_audio.tar"], w2 / "a07_mtt_audio")
+_unpack_tars([w2 / "a31_a46_audio.tar"], w2 / "a31_a46_audio")
+_unpack_tars((w2 / "a43_stereo44k").glob("a43_audio_*.tar"), w2 / "a43_stereo44k" / "audio")
 PY
 """
 
