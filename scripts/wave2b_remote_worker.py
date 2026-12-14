@@ -45,7 +45,6 @@ from eigenrhythm.encoder_v1.frontend import (  # noqa: E402
     ensure_stereo,
 )
 from eigenrhythm.encoder_v1.model import (  # noqa: E402
-    ConvSubsamplingStem,
     EigenRhythmEncoderV1,
     EncoderV1Config,
     RMSNorm,
@@ -664,24 +663,29 @@ class MiddleBlockLoopedNanoEncoder(EigenRhythmEncoderV1):
         h_last_raw = layer_outs[-1]
         if self.use_layer_weighting:
             stacked = torch.stack(layer_outs, dim=1)
-            h_stream = self.final_norm(self.layer_w_stream(stacked))
-            h_gate = self.final_norm(self.layer_w_gate(stacked))
-            h_mulan = self.final_norm(self.layer_w_mulan(stacked))
-            h_cf = self.final_norm(self.layer_w_cf(stacked))
-            h_dyn = self.final_norm(self.layer_w_dynamics(stacked))
+            h_stream = self.head_norms["stream"](self.layer_w_stream(stacked))
+            h_gate = self.head_norms["gate"](self.layer_w_gate(stacked))
+            h_mulan = self.head_norms["mulan"](self.layer_w_mulan(stacked))
+            h_clap2 = self.head_norms["clap2"](self.layer_w_clap2(stacked))
+            h_cf = self.head_norms["cf"](self.layer_w_cf(stacked))
+            h_dyn = self.head_norms["dynamics"](self.layer_w_dynamics(stacked))
         else:
-            h_last = self.final_norm(h_last_raw)
-            h_stream = h_gate = h_mulan = h_cf = h_dyn = h_last
+            h_stream = self.head_norms["stream"](h_last_raw)
+            h_gate = self.head_norms["gate"](h_last_raw)
+            h_mulan = self.head_norms["mulan"](h_last_raw)
+            h_clap2 = self.head_norms["clap2"](h_last_raw)
+            h_cf = self.head_norms["cf"](h_last_raw)
+            h_dyn = self.head_norms["dynamics"](h_last_raw)
 
-        stream_h = self._stream_attend(h_stream, K)
+        stream_h = self._stream_attend(h_stream, K, self.stream_queries)
         stream_raw = torch.stack([proj(stream_h[:, s]) for s, proj in enumerate(self.stream_projs)], dim=1)
         stream_compact = F.normalize(stream_raw, dim=-1)
 
         aux_seg = self._segment_reshape(aux_stats, K).mean(dim=2)
         aux_global = torch.cat([aux_stats.mean(dim=1), aux_stats.amax(dim=1)], dim=-1)
 
-        gate_stream_h = self._stream_attend(h_gate, K) if self.use_layer_weighting else stream_h
-        stems_only_h = gate_stream_h[:, 1:5]
+        gate_stream_h = self._stream_attend(h_gate, K, self.gate_queries)
+        stems_only_h = gate_stream_h + self.stem_id_emb.view(1, 4, 1, -1)
         aux_seg_rel = torch.cat(
             [aux_seg[:, :, 0:1] - aux_seg[:, :, 0:1].mean(dim=1, keepdim=True), aux_seg[:, :, 1:]],
             dim=-1,
@@ -692,11 +696,13 @@ class MiddleBlockLoopedNanoEncoder(EigenRhythmEncoderV1):
         stem_active = torch.sigmoid(stem_active_logits)
         stem_active_chunk = stem_active.mean(dim=1)
 
-        g_mulan = self.global_pool(h_mulan)
-        g_cf = self.global_pool(h_cf) if self.use_layer_weighting else g_mulan
-        g_dyn = self.global_pool(h_dyn) if self.use_layer_weighting else g_mulan
+        g_mulan = self.pool_mulan(h_mulan)
+        g_clap2 = self.pool_clap2(h_clap2)
+        g_cf = self.pool_cf(h_cf)
+        g_dyn = self.pool_dynamics(h_dyn)
 
         mulan_emb = F.normalize(self.mulan_head(g_mulan), dim=-1)
+        clap2_emb = F.normalize(self.clap2_head(g_clap2), dim=-1)
         stream_summary = stream_compact.mean(dim=2).reshape(h_last_raw.shape[0], -1)
         cf_emb = F.normalize(self.cf_head(torch.cat([g_cf, stream_summary, stem_active_chunk], dim=-1)), dim=-1)
         dynamics_16 = self.dynamics_head(torch.cat([g_dyn, aux_global], dim=-1))
@@ -723,6 +729,7 @@ class MiddleBlockLoopedNanoEncoder(EigenRhythmEncoderV1):
             "stem_active": stem_active,
             "stem_active_chunk": stem_active_chunk,
             "mulan_emb": mulan_emb,
+            "clap2_emb": clap2_emb,
             "cf_emb": cf_emb,
             "dynamics_16": dynamics_16,
             "trajectory": trajectory,
@@ -731,11 +738,9 @@ class MiddleBlockLoopedNanoEncoder(EigenRhythmEncoderV1):
             t_grp, t_mean = self.teacher_proj(stream_compact)
             out["stream_teacher_groups"] = t_grp
             out["stream_teacher"] = t_mean
-        if return_teacher and self.clap2_teacher_head is not None:
-            out["clap2_teacher"] = F.normalize(self.clap2_teacher_head(g_mulan), dim=-1)
-        if return_teacher and self.mert_teacher_head is not None:
-            g_stream = self.global_pool(h_stream)
-            out["mert_teacher_groups"] = self.mert_teacher_head(g_stream)
+        if return_teacher and self.mert_teacher_head is not None and self.pool_mert is not None:
+            g_mert = self.pool_mert(h_stream)
+            out["mert_teacher_groups"] = self.mert_teacher_head(g_mert)
         if return_teacher and self.svd_head is not None:
             out["cf_svd"] = F.normalize(self.svd_head(cf_emb), dim=-1)
         return out
@@ -1197,7 +1202,20 @@ class Nano32kDualResEncoder(EigenRhythmEncoderV1):
         )
         super().__init__(c32)
         self.frontend = DualResStereo32kFrontend(sample_rate=32_000, hop_length=320)
-        self.stem = ConvSubsamplingStem(self.frontend.out_channels, c32.subsampling_mid, c32.d_model)
+
+        class _Conv1dSubStem(nn.Module):
+            def __init__(self, in_ch: int, mid_ch: int, d_model: int) -> None:
+                super().__init__()
+                self.conv1 = nn.Conv1d(in_ch, mid_ch, kernel_size=5, stride=2, padding=2)
+                self.conv2 = nn.Conv1d(mid_ch, d_model, kernel_size=5, stride=2, padding=2)
+                self.norm = RMSNorm(d_model)
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                h = F.silu(self.conv1(x))
+                h = F.silu(self.conv2(h))
+                return self.norm(h.transpose(1, 2).contiguous())
+
+        self.stem = _Conv1dSubStem(self.frontend.out_channels, c32.subsampling_mid, c32.d_model)
 
 
 class AggNetTrackPool(nn.Module):
@@ -1252,6 +1270,7 @@ _UNIT_NORM_OUTPUT_KEYS = frozenset({
     "stream_compact",
     "mulan_emb",
     "cf_emb",
+    "clap2_emb",
     "clap2_teacher",
     "mert_teacher_groups",
     "cf_svd",
@@ -2053,8 +2072,16 @@ def _full_head_distill_loss(out: dict[str, torch.Tensor], targets: dict[str, tor
                     loss = loss + (1.0 - (pred_st * F.normalize(ost, dim=-1)).sum(dim=-1)).mean()
                 elif ost.ndim == 4 and ost.shape == pred_st.mean(dim=2).shape:
                     loss = loss + (1.0 - (F.normalize(pred_st.mean(dim=2), dim=-1) * F.normalize(ost, dim=-1)).sum(dim=-1)).mean()
-    if "clap2_teacher" in out and "clap2" in targets:
-        loss = loss + (1.0 - (out["clap2_teacher"] * F.normalize(targets["clap2"], dim=-1)).sum(dim=-1)).mean()
+    clap2_key = "clap2_emb" if "clap2_emb" in out else ("clap2_teacher" if "clap2_teacher" in out else None)
+    if clap2_key is not None and "clap2" in targets:
+        c2_p = out[clap2_key]
+        c2_t = targets["clap2"]
+        if c2_t.shape[-1] < c2_p.shape[-1]:
+            reps = (c2_p.shape[-1] + c2_t.shape[-1] - 1) // c2_t.shape[-1]
+            c2_t = c2_t.repeat(1, reps)[..., : c2_p.shape[-1]]
+        elif c2_t.shape[-1] > c2_p.shape[-1]:
+            c2_t = c2_t[..., : c2_p.shape[-1]]
+        loss = loss + (1.0 - (c2_p * F.normalize(c2_t, dim=-1)).sum(dim=-1)).mean()
     if "mert_teacher_groups" in out and "mert_groups" in targets:
         mg = targets["mert_groups"]
         if mg.ndim == 2:
