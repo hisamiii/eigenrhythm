@@ -4,7 +4,9 @@
 Extracts all 4 `#573` promoted teachers ONCE over the exact zero-leakage union of:
   - `#576` clean `wave3_pack` (`102,271` kept tracks via `wave3_audio_clean_mask.json`)
   - `#577` `wave3_vocal_boost` (`9,462` tracks via `wave3_vocal_boost_manifest.jsonl`)
-  = `~111,733` zero-leakage tracks (asserting `0` eval overlap on startup before decoding a single clip).
+with hardened NFKD + ligature + space-collapsed (`strict_collapsed=True`) eval blocklist filtering
+and a fail-closed startup zero-leakage gate (`0` overlaps allowed across exact, NFKD, collapsed,
+MBID, Deezer ID, and iTunes ID).
 
 Promoted `#573` teacher ensemble:
   1. `m-a-p/MERT-v2-30s` (24 kHz mono, raw unstandardized float32) -> 24 layers -> `EP/ALF` (`1024-d`)
@@ -13,13 +15,15 @@ Promoted `#573` teacher ensemble:
      hooks -> `EP/ALF` (`1024-d`).
   3. `OpenMuQ/MuQ-MuLan-large` (24 kHz mono, 2x overlapping 10s windows) -> `512-d`.
   4. `htdemucs_ft` (44.1 kHz stereo -> 4 stems `drums, bass, other, vocals` -> 24 kHz mono) +
-     `compute_chunk_dynamics` BEFORE RMS-norm (`dynamics[:, 8] == mix_db`!) + `stem_active (K=6, 4)` +
-     `mtg-upf/omar-rq-multifeature-25hz-fsq` (24 kHz `-16 dBFS` RMS-norm) -> factorized compact
-     `omar_mix_k (K=6, 1024)`, `omar_mix_g (G=3, 1024)`, and `omar_stems (4, 1024)`.
+     `compute_chunk_dynamics` on `torch.Tensor` BEFORE RMS-norm (`dynamics[:, 8] == mix_db`!) +
+     `stem_active (K=6, 4)` + `mtg-upf/omar-rq-multifeature-25hz-fsq` (`(24, B, T, 1024)` layer-first
+     layout!) -> factorized compact `omar_mix_k (K=6, 1024)`, `omar_mix_g (G=3, 1024)`, and
+     `omar_stems (4, 1024)`.
 
-Saves resume-safe compact `fp16` shards (~2-3 GB total across all ~111.7k tracks) + per-head
-validity / outlier / non-vocal failure masks incrementally to:
-    `hisamiii/eigenrhythm-cache/wave3_v2_teachers/`
+Streams each downloaded audio `.tar` shard ONCE in sequential order and immediately evicts
+temporary `.tar` files once all their tracks are extracted. Auto-downloads missing manifests,
+clean masks, and blocklists from `hisamiii/eigenrhythm-cache` when absent locally, and saves
+resume-safe compact `fp16` shards + per-head failure masks to `wave3_v2_teachers/`.
 """
 
 from __future__ import annotations
@@ -34,6 +38,7 @@ import re
 import tarfile
 import time
 import unicodedata
+from collections import defaultdict
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -63,7 +68,7 @@ class ZeroLeakageViolationError(RuntimeError):
 
 
 # ---------------------------------------------------------------------------
-# 1. Text Normalization & Zero-Leakage Union Loader (#576 + #577)
+# 1. Text Normalization, Fail-Closed Blocklists & Zero-Leakage Union Loader
 # ---------------------------------------------------------------------------
 
 _LIGATURE_TABLE = str.maketrans({
@@ -90,7 +95,6 @@ def normalize_text_nfkd(text: str | None) -> str:
     s = str(text).strip().translate(_LIGATURE_TABLE)
     out_chars: list[str] = []
     for ch in s:
-        # Preserve Japanese katakana/hiragana dakuten/handakuten blocks cleanly
         cp = ord(ch)
         if 0x3040 <= cp <= 0x30FF:
             out_chars.append(ch)
@@ -122,20 +126,140 @@ def _iter_jsonl(path: Path) -> list[dict[str, Any]]:
     return rows
 
 
+def load_blocklist_sets(
+    blocklist_paths: list[str | Path],
+) -> dict[str, set[str]]:
+    """Fail-closed loader for eval exclusion sets (`wave3_blocklist.json` & `wave3_vocal_boost_blocklist.json`).
+
+    Raises `FileNotFoundError` immediately if ANY requested blocklist file is missing.
+    """
+    if not blocklist_paths:
+        raise FileNotFoundError("Zero-leakage blocklist_paths cannot be empty")
+    resolved: list[Path] = []
+    missing: list[str] = []
+    for bp in blocklist_paths:
+        p = Path(bp)
+        if not p.is_file():
+            missing.append(str(p))
+        else:
+            resolved.append(p)
+    if missing:
+        raise FileNotFoundError(
+            f"FAIL-CLOSED: required eval blocklist file(s) missing: {missing}"
+        )
+
+    artists: set[str] = set()
+    artists_collapsed: set[str] = set()
+    artist_titles: set[str] = set()
+    art_mbids: set[str] = set()
+    rec_mbids: set[str] = set()
+    deezer_ids: set[str] = set()
+    itunes_ids: set[str] = set()
+
+    for p in resolved:
+        doc = json.loads(p.read_text(encoding="utf-8"))
+        for key in (
+            "audio_blocked_artists",
+            "blocked_artists",
+            "p6_held_r6_artists",
+            "ug1k_catalog_artists",
+        ):
+            for a in doc.get(key, []):
+                na = normalize_text_nfkd(a)
+                if na:
+                    artists.add(na)
+                    ca = collapse_artist_text(na)
+                    if ca:
+                        artists_collapsed.add(ca)
+        for ca in doc.get("blocked_artists_collapsed", []):
+            if ca:
+                cs = collapse_artist_text(normalize_text_nfkd(str(ca)))
+                if cs:
+                    artists_collapsed.add(cs)
+                artists_collapsed.add(str(ca).strip().lower())
+        for key in (
+            "audio_blocked_artist_titles",
+            "blocked_artist_titles",
+            "p6_held_r6_artist_titles",
+            "ug1k_catalog_artist_titles",
+        ):
+            for at in doc.get(key, []):
+                s = str(at)
+                if "|||" in s:
+                    a, t = s.split("|||", 1)
+                    artist_titles.add(f"{normalize_text_nfkd(a)}|||{normalize_text_nfkd(t)}")
+                else:
+                    artist_titles.add(normalize_text_nfkd(s))
+        for key in ("audio_blocked_art_mbids", "blocked_artist_mbids"):
+            for m in doc.get(key, []):
+                if m:
+                    art_mbids.add(str(m).strip().lower())
+        for key in ("audio_blocked_rec_mbids", "blocked_recording_mbids"):
+            for m in doc.get(key, []):
+                if m:
+                    rec_mbids.add(str(m).strip().lower())
+        for did in doc.get("blocked_deezer_artist_ids", []):
+            if did is not None:
+                deezer_ids.add(str(did).strip())
+        for iid in doc.get("blocked_itunes_artist_ids", []):
+            if iid is not None:
+                itunes_ids.add(str(iid).strip())
+
+    return {
+        "artists": artists,
+        "artists_collapsed": artists_collapsed,
+        "artist_titles": artist_titles,
+        "art_mbids": art_mbids,
+        "rec_mbids": rec_mbids,
+        "deezer_ids": deezer_ids,
+        "itunes_ids": itunes_ids,
+    }
+
+
+def _row_blocklist_reason(
+    row: dict[str, Any],
+    bl: dict[str, set[str]],
+    *,
+    strict_collapsed: bool = True,
+) -> str | None:
+    na = normalize_text_nfkd(row.get("norm_artist", ""))
+    nt = normalize_text_nfkd(row.get("norm_title", ""))
+    if na and na in bl["artists"]:
+        return f"blocked_artist:{na}"
+    if strict_collapsed and na:
+        ca = collapse_artist_text(na)
+        if ca and ca in bl["artists_collapsed"]:
+            return f"blocked_artist_collapsed:{ca}"
+    if na and nt and f"{na}|||{nt}" in bl["artist_titles"]:
+        return f"blocked_artist_title:{na}|||{nt}"
+    for amb in [row.get("artist_mbid")] + list(row.get("artist_mbids") or []):
+        if amb and str(amb).strip().lower() in bl["art_mbids"]:
+            return f"blocked_artist_mbid:{amb}"
+    rmb = row.get("recording_mbid")
+    if rmb and str(rmb).strip().lower() in bl["rec_mbids"]:
+        return f"blocked_recording_mbid:{rmb}"
+    did = row.get("deezer_artist_id")
+    if did is not None and str(did).strip() in bl["deezer_ids"]:
+        return f"blocked_deezer_artist_id:{did}"
+    iid = row.get("itunes_artist_id")
+    if iid is not None and str(iid).strip() in bl["itunes_ids"]:
+        return f"blocked_itunes_artist_id:{iid}"
+    return None
+
+
 def build_wave3_union_manifest(
     wave3_pack_manifest: str | Path,
     audio_clean_mask_json: str | Path,
     vocal_boost_manifest: str | Path,
     *,
     filter_blocklist_paths: list[str | Path] | None = None,
-    strict_collapsed: bool = False,
+    strict_collapsed: bool = True,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Build exact deterministic union of `#576` clean `wave3_pack` + `#577` `wave3_vocal_boost`.
 
-    When `filter_blocklist_paths` is supplied, deterministically drops any track matching the
-    hardened NFKD/ligature/MBID/ID eval blocklists (e.g. legacy diacritic leaks in `wave3_pack`)
-    and records `n_blocklist_filtered` in `summary_stats`. `assert_zero_eval_overlap` should
-    still be called unconditionally afterwards as a fail-closed startup gate.
+    Defaults to `strict_collapsed=True` when `filter_blocklist_paths` is supplied so all
+    space-collapsed eval artist overlaps (`50footwave`, `terminal 11`, `cromagnon`, `_ghost`, etc.)
+    are strictly excluded from the training union.
     """
     pack_p = Path(wave3_pack_manifest)
     mask_p = Path(audio_clean_mask_json)
@@ -198,7 +322,7 @@ def build_wave3_union_manifest(
         union.append(item)
         n_vb_kept += 1
 
-    # Deterministic shard-grouped ordering for sequential tar streaming
+    # Deterministic shard-grouped ordering for single-pass sequential tar streaming
     union.sort(key=lambda r: (r["pack"], str(r["shard"]), str(r["stem"])))
 
     summary = {
@@ -209,131 +333,24 @@ def build_wave3_union_manifest(
         "n_vocal_boost_kept": n_vb_kept,
         "n_cross_pack_dups_skipped": n_dup_skipped,
         "n_blocklist_filtered": n_blocklist_filtered,
+        "strict_collapsed": bool(strict_collapsed),
         "n_union_total": len(union),
     }
     return union, summary
-
-
-def load_blocklist_sets(
-    blocklist_paths: list[str | Path],
-) -> dict[str, set[str]]:
-    """Load unified eval exclusion sets from `wave3_blocklist.json` and/or `wave3_vocal_boost_blocklist.json`."""
-    artists: set[str] = set()
-    artists_collapsed: set[str] = set()
-    artist_titles: set[str] = set()
-    art_mbids: set[str] = set()
-    rec_mbids: set[str] = set()
-    deezer_ids: set[str] = set()
-    itunes_ids: set[str] = set()
-
-    for bp in blocklist_paths:
-        p = Path(bp)
-        if not p.exists():
-            continue
-        doc = json.loads(p.read_text(encoding="utf-8"))
-        for key in (
-            "audio_blocked_artists",
-            "blocked_artists",
-            "p6_held_r6_artists",
-            "ug1k_catalog_artists",
-        ):
-            for a in doc.get(key, []):
-                na = normalize_text_nfkd(a)
-                if na:
-                    artists.add(na)
-                    ca = collapse_artist_text(na)
-                    if ca:
-                        artists_collapsed.add(ca)
-        for ca in doc.get("blocked_artists_collapsed", []):
-            if ca:
-                artists_collapsed.add(str(ca).strip().lower())
-        for key in (
-            "audio_blocked_artist_titles",
-            "blocked_artist_titles",
-            "p6_held_r6_artist_titles",
-            "ug1k_catalog_artist_titles",
-        ):
-            for at in doc.get(key, []):
-                s = str(at)
-                if "|||" in s:
-                    a, t = s.split("|||", 1)
-                    artist_titles.add(f"{normalize_text_nfkd(a)}|||{normalize_text_nfkd(t)}")
-                else:
-                    artist_titles.add(normalize_text_nfkd(s))
-        for key in ("audio_blocked_art_mbids", "blocked_artist_mbids"):
-            for m in doc.get(key, []):
-                if m:
-                    art_mbids.add(str(m).strip().lower())
-        for key in ("audio_blocked_rec_mbids", "blocked_recording_mbids"):
-            for m in doc.get(key, []):
-                if m:
-                    rec_mbids.add(str(m).strip().lower())
-        for did in doc.get("blocked_deezer_artist_ids", []):
-            if did is not None:
-                deezer_ids.add(str(did).strip())
-        for iid in doc.get("blocked_itunes_artist_ids", []):
-            if iid is not None:
-                itunes_ids.add(str(iid).strip())
-
-    return {
-        "artists": artists,
-        "artists_collapsed": artists_collapsed,
-        "artist_titles": artist_titles,
-        "art_mbids": art_mbids,
-        "rec_mbids": rec_mbids,
-        "deezer_ids": deezer_ids,
-        "itunes_ids": itunes_ids,
-    }
-
-
-def _row_blocklist_reason(
-    row: dict[str, Any],
-    bl: dict[str, set[str]],
-    *,
-    strict_collapsed: bool = False,
-) -> str | None:
-    na = normalize_text_nfkd(row.get("norm_artist", ""))
-    nt = normalize_text_nfkd(row.get("norm_title", ""))
-    if na and na in bl["artists"]:
-        return f"blocked_artist:{na}"
-    if strict_collapsed and na:
-        ca = collapse_artist_text(na)
-        if ca and ca in bl["artists_collapsed"]:
-            return f"blocked_artist_collapsed:{ca}"
-    if na and nt and f"{na}|||{nt}" in bl["artist_titles"]:
-        return f"blocked_artist_title:{na}|||{nt}"
-    for amb in [row.get("artist_mbid")] + list(row.get("artist_mbids") or []):
-        if amb and str(amb).strip().lower() in bl["art_mbids"]:
-            return f"blocked_artist_mbid:{amb}"
-    rmb = row.get("recording_mbid")
-    if rmb and str(rmb).strip().lower() in bl["rec_mbids"]:
-        return f"blocked_recording_mbid:{rmb}"
-    did = row.get("deezer_artist_id")
-    if did is not None and str(did).strip() in bl["deezer_ids"]:
-        return f"blocked_deezer_artist_id:{did}"
-    iid = row.get("itunes_artist_id")
-    if iid is not None and str(iid).strip() in bl["itunes_ids"]:
-        return f"blocked_itunes_artist_id:{iid}"
-    return None
 
 
 def assert_zero_eval_overlap(
     union_rows: list[dict[str, Any]],
     blocklist_paths: list[str | Path],
     *,
-    strict_collapsed: bool = False,
+    strict_collapsed: bool = True,
 ) -> dict[str, Any]:
-    """Startup hard gate: assert 0 overlap between training union tracks and eval blocklists.
+    """Startup fail-closed gate: assert 0 overlap across exact, NFKD, collapsed, MBID, & artist IDs.
 
-    Raises `ZeroLeakageViolationError` immediately if ANY overlap is detected.
-    Note: `strict_collapsed=True` also enforces space-collapsed artist matching across all tracks.
+    Raises `FileNotFoundError` if ANY requested blocklist is missing, and
+    `ZeroLeakageViolationError` immediately if ANY overlap is detected.
     """
-    existing = [Path(p) for p in blocklist_paths if Path(p).exists()]
-    if not existing:
-        raise FileNotFoundError(
-            f"Zero-leakage startup assertion requires at least one existing blocklist JSON; got {blocklist_paths}"
-        )
-    bl = load_blocklist_sets(existing)
+    bl = load_blocklist_sets(list(blocklist_paths))
     hits: list[dict[str, str]] = []
 
     for row in union_rows:
@@ -358,39 +375,62 @@ def assert_zero_eval_overlap(
         "passed": True,
         "n_checked": len(union_rows),
         "n_overlaps": 0,
-        "blocklist_files": [str(p) for p in existing],
+        "strict_collapsed": bool(strict_collapsed),
+        "blocklist_files": [str(Path(p)) for p in blocklist_paths],
         "n_blocked_artists": len(bl["artists"]),
+        "n_blocked_artists_collapsed": len(bl["artists_collapsed"]),
         "n_blocked_artist_titles": len(bl["artist_titles"]),
     }
 
 
+def ensure_local_metadata_file(
+    local_or_hf_path: str | Path,
+    *,
+    hf_repo: str = HF_CACHE_REPO_DEFAULT,
+    hf_filename: str | None = None,
+    cache_dir: str | Path = "/content/w3_meta_cache",
+    download_fn: Any | None = None,
+) -> Path:
+    """Return local path if present; otherwise auto-download from HF cache repo (fail-closed)."""
+    p = Path(local_or_hf_path)
+    if p.is_file():
+        return p
+    remote_name = hf_filename or str(local_or_hf_path).lstrip("/")
+    if download_fn is not None:
+        dl = download_fn(repo_id=hf_repo, repo_type="dataset", filename=remote_name, local_dir=str(cache_dir))
+        out = Path(dl)
+    else:
+        from huggingface_hub import hf_hub_download
+
+        dl = hf_hub_download(
+            repo_id=hf_repo,
+            repo_type="dataset",
+            filename=remote_name,
+            local_dir=str(cache_dir),
+        )
+        out = Path(dl)
+    if not out.is_file():
+        raise FileNotFoundError(f"Failed to resolve metadata file {remote_name!r} from {hf_repo!r}")
+    return out
+
+
 # ---------------------------------------------------------------------------
-# 2. Deterministic EP/ALF Pooling (#573) & Per-Head Quality / Failure Masks
+# 2. Deterministic EP/ALF Pooling, Per-Head Quality Masks & Train-Only Whitening
 # ---------------------------------------------------------------------------
 
 
 def apply_ep_alf_frozen_np(hs: np.ndarray, n_segments: int = TEMPORAL_K) -> np.ndarray:
-    """Exact `#573` Wave 2B A07 deterministic `EP/ALF` pooling on `(N, L, T, D)` -> `(N, D)` fp32.
-
-    1. L2-normalize every token along `axis=-1` (critical: `MERT-v2` raw `||h|| ~ 40`).
-    2. ALF: temporal RMS deviation from layer time-mean -> z-score across layers -> clip `[-4, 4]`
-       -> softmax across layers -> fused `(N, T, D)`.
-    3. EP: split into `n_segments` windows -> within each segment compute L2 deviation from
-       segment mean -> z-score across segment tokens -> clip `[-4, 4]` -> softmax -> weighted sum
-       -> mean across segments -> L2-normalize `(N, D)`.
-    """
+    """Exact `#573` Wave 2B A07 deterministic `EP/ALF` pooling on `(N, L, T, D)` -> `(N, D)` fp32."""
     x = np.asarray(hs, dtype=np.float32)
     if x.ndim != 4:
         raise ValueError(f"Expected 4D (N, L, T, D) hidden states, got shape {x.shape}")
-    N, L, T, D = x.shape
+    _N, L, T, _D = x.shape
 
-    # 1. Token L2-normalization
     tok_norm = np.linalg.norm(x, axis=-1, keepdims=True)
     x_n = x / np.maximum(tok_norm, 1e-6)
 
-    # 2. ALF across layers
-    layer_mean = x_n.mean(axis=2, keepdims=True)  # (N, L, 1, D)
-    dev = np.linalg.norm(x_n - layer_mean, axis=-1)  # (N, L, T)
+    layer_mean = x_n.mean(axis=2, keepdims=True)
+    dev = np.linalg.norm(x_n - layer_mean, axis=-1)
     if L > 1:
         dev_m = dev.mean(axis=1, keepdims=True)
         dev_s = np.maximum(dev.std(axis=1, keepdims=True), 1e-6)
@@ -398,11 +438,10 @@ def apply_ep_alf_frozen_np(hs: np.ndarray, n_segments: int = TEMPORAL_K) -> np.n
         z_l = z_l - z_l.max(axis=1, keepdims=True)
         w_l = np.exp(z_l)
         w_l = w_l / np.maximum(w_l.sum(axis=1, keepdims=True), 1e-8)
-        fused = (x_n * w_l[..., None]).sum(axis=1)  # (N, T, D)
+        fused = (x_n * w_l[..., None]).sum(axis=1)
     else:
         fused = x_n[:, 0]
 
-    # 3. EP across temporal segments
     k = max(1, min(int(n_segments), T))
     segs = np.array_split(fused, k, axis=1)
     seg_vecs: list[np.ndarray] = []
@@ -412,18 +451,94 @@ def apply_ep_alf_frozen_np(hs: np.ndarray, n_segments: int = TEMPORAL_K) -> np.n
             seg_vecs.append(seg[:, 0, :])
             continue
         sm = seg.mean(axis=1, keepdims=True)
-        sd = np.linalg.norm(seg - sm, axis=-1)  # (N, ts)
+        sd = np.linalg.norm(seg - sm, axis=-1)
         sd_m = sd.mean(axis=1, keepdims=True)
         sd_s = np.maximum(sd.std(axis=1, keepdims=True), 1e-6)
         z_t = np.clip((sd - sd_m) / sd_s, -4.0, 4.0)
         z_t = z_t - z_t.max(axis=1, keepdims=True)
         w_t = np.exp(z_t)
         w_t = w_t / np.maximum(w_t.sum(axis=1, keepdims=True), 1e-8)
-        seg_vecs.append((seg * w_t[..., None]).sum(axis=1))  # (N, D)
+        seg_vecs.append((seg * w_t[..., None]).sum(axis=1))
 
-    pooled = np.mean(np.stack(seg_vecs, axis=1), axis=1)  # (N, D)
+    pooled = np.mean(np.stack(seg_vecs, axis=1), axis=1)
     p_norm = np.linalg.norm(pooled, axis=-1, keepdims=True)
     return (pooled / np.maximum(p_norm, 1e-6)).astype(np.float32)
+
+
+class TeacherWhitener:
+    """Zero-leakage training-split-only centering + PC1 drop whitener for `OMAR-RQ` & `MERT` targets.
+
+    Removes anisotropic cone bias (global mean + dominant PC1 loudness/hubness axis) strictly fit
+    on training-split valid vectors only, then L2-renormalizes.
+    """
+
+    def __init__(self, drop_pc1: bool = True):
+        self.drop_pc1 = bool(drop_pc1)
+        self.stats: dict[str, dict[str, np.ndarray]] = {}
+
+    def fit_key(self, key: str, train_vecs: np.ndarray, valid_mask: np.ndarray | None = None) -> None:
+        x = np.asarray(train_vecs, dtype=np.float32)
+        D = x.shape[-1]
+        flat = x.reshape(-1, D)
+        fin = np.all(np.isfinite(flat), axis=1) & (np.linalg.norm(np.where(np.isfinite(flat), flat, 0.0), axis=1) > 1e-6)
+        if valid_mask is not None:
+            vm = np.broadcast_to(np.asarray(valid_mask, dtype=bool), x.shape[:-1]).reshape(-1)
+            fin = fin & vm
+        valid_x = flat[fin]
+        if valid_x.shape[0] < 4:
+            self.stats[key] = {
+                "mean": np.zeros((D,), dtype=np.float32),
+                "pc1": np.zeros((D,), dtype=np.float32),
+            }
+            return
+        mu = valid_x.mean(axis=0, dtype=np.float64).astype(np.float32)
+        xc = (valid_x - mu).astype(np.float32)
+        pc1 = np.zeros((D,), dtype=np.float32)
+        if self.drop_pc1:
+            # Top right singular vector via fast randomized / thin SVD on <= 16k subsample
+            sub = xc if xc.shape[0] <= 16_384 else xc[:: max(1, xc.shape[0] // 16_384)]
+            _u, _s, vt = np.linalg.svd(sub, full_matrices=False)
+            pc1 = vt[0].astype(np.float32)
+            pc1_n = float(np.linalg.norm(pc1))
+            if pc1_n > 1e-8:
+                pc1 = pc1 / pc1_n
+        self.stats[key] = {"mean": mu, "pc1": pc1}
+
+    def transform_key(self, key: str, vecs: np.ndarray) -> np.ndarray:
+        if key not in self.stats:
+            raise KeyError(f"TeacherWhitener has not been fit on key {key!r}")
+        x = np.asarray(vecs, dtype=np.float32)
+        mu = self.stats[key]["mean"]
+        pc1 = self.stats[key]["pc1"]
+        fin = np.all(np.isfinite(x), axis=-1, keepdims=True)
+        safe = np.where(np.isfinite(x), x, 0.0)
+        orig_nz = np.linalg.norm(safe, axis=-1, keepdims=True) > 1e-6
+        y = safe - mu
+        if self.drop_pc1 and float(np.linalg.norm(pc1)) > 1e-6:
+            proj = np.sum(y * pc1, axis=-1, keepdims=True) * pc1
+            y = y - proj
+        norms = np.linalg.norm(y, axis=-1, keepdims=True)
+        y = y / np.maximum(norms, 1e-6)
+        return np.where(fin & orig_nz, y, 0.0).astype(np.float32)
+
+    def save(self, path: str | Path) -> Path:
+        p = Path(path)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        payload: dict[str, np.ndarray] = {}
+        for k, d in self.stats.items():
+            payload[f"{k}__mean"] = d["mean"]
+            payload[f"{k}__pc1"] = d["pc1"]
+        np.savez(p, **payload)
+        return p
+
+    @classmethod
+    def load(cls, path: str | Path, *, drop_pc1: bool = True) -> TeacherWhitener:
+        w = cls(drop_pc1=drop_pc1)
+        with np.load(Path(path), allow_pickle=False) as z:
+            keys = sorted({f.rsplit("__", 1)[0] for f in z.files if "__" in f})
+            for k in keys:
+                w.stats[k] = {"mean": z[f"{k}__mean"].astype(np.float32), "pc1": z[f"{k}__pc1"].astype(np.float32)}
+        return w
 
 
 def _embedding_validity_mask(
@@ -439,7 +554,6 @@ def _embedding_validity_mask(
     flat = x.reshape(N, -1)
     finite = np.all(np.isfinite(flat), axis=1)
 
-    # Collapse middle dims for vector-level norm & hubness check
     vec = x if x.ndim == 2 else x.reshape(N, -1, x.shape[-1]).mean(axis=1)
     vec_safe = np.where(np.isfinite(vec), vec, 0.0)
     norms = np.linalg.norm(vec_safe, axis=-1)
@@ -450,13 +564,11 @@ def _embedding_validity_mask(
     valid_idx = np.flatnonzero(ok)
     if len(valid_idx) >= 16:
         vn = vec_safe[valid_idx] / np.maximum(norms[valid_idx, None], 1e-8)
-        # Check centered hubness collapse: tracks collapsing onto identical degenerate vector
         centroid = vn.mean(axis=0, keepdims=True)
         c_norm = float(np.linalg.norm(centroid))
         if c_norm > 1e-6:
             c_unit = centroid / c_norm
             cos_c = (vn @ c_unit.T).reshape(-1)
-            # Only flag extreme collapse hubs above hubness_cos_thresh AND > 5 MAD above median
             med = float(np.median(cos_c))
             mad = float(np.median(np.abs(cos_c - med))) + 1e-6
             flagged = (cos_c >= float(hubness_cos_thresh)) & ((cos_c - med) / (1.4826 * mad) > 5.0)
@@ -500,14 +612,13 @@ def compute_teacher_quality_masks(
             masks[f"valid_{head_key}"] = np.zeros(N, dtype=bool)
             masks[f"hubness_outlier_{head_key}"] = np.zeros(N, dtype=bool)
 
-    # Stem activity & per-stem validity (explicitly masks non-vocal / silent / failed stems!)
     if "stem_active" in shard_arrays and "omar_stems" in shard_arrays:
         sa = np.asarray(shard_arrays["stem_active"], dtype=np.float32)
         sa_fin = np.all(np.isfinite(sa.reshape(N, -1)), axis=1)
         sa_safe = np.where(np.isfinite(sa), sa, 0.0)
-        sa_chunk = sa_safe.mean(axis=1) if sa_safe.ndim == 3 else sa_safe  # (N, 4)
+        sa_chunk = sa_safe.mean(axis=1) if sa_safe.ndim == 3 else sa_safe
 
-        st = np.asarray(shard_arrays["omar_stems"], dtype=np.float32)  # (N, 4, D) or (N, 4, G, D)
+        st = np.asarray(shard_arrays["omar_stems"], dtype=np.float32)
         stem_valid = np.zeros((N, 4), dtype=bool)
         for s in range(4):
             st_s = st[:, s]
@@ -525,11 +636,13 @@ def compute_teacher_quality_masks(
         masks["valid_omar_stems"] = np.zeros(N, dtype=bool)
         masks["non_vocal_mask"] = np.ones(N, dtype=bool)
 
-    # Dynamics 16-d (preserving feature contract: dynamics[:, 8] == mix_db)
     if "dynamics" in shard_arrays:
         dyn = np.asarray(shard_arrays["dynamics"], dtype=np.float32)
-        dyn_fin = np.all(np.isfinite(dyn), axis=1) & (np.max(np.abs(np.where(np.isfinite(dyn), dyn, 0.0)), axis=1) < 1e4)
+        dyn_fin = np.all(np.isfinite(dyn), axis=1) & (
+            np.max(np.abs(np.where(np.isfinite(dyn), dyn, 0.0)), axis=1) < 1e4
+        )
         mix_db = np.where(np.isfinite(dyn[:, 8]), dyn[:, 8], -999.0)
+        # Accepts scaled [-1.0, 0.0] from compute_chunk_dynamics as well as raw dB [-100, 20]
         mix_db_ok = (mix_db >= -100.0) & (mix_db <= 20.0)
         masks["valid_dynamics"] = base_ok & dyn_fin & mix_db_ok
     else:
@@ -576,11 +689,19 @@ def save_teacher_shard(
         "stems": np.asarray(stems, dtype="U64"),
         "packs": np.asarray(packs, dtype="U32"),
     }
-    fp16_keys = {"mulan", "clap2_mid", "mert_ep_alf", "mert_groups", "omar_mix_k", "omar_mix_g", "omar_stems", "stem_active"}
+    fp16_keys = {
+        "mulan",
+        "clap2_mid",
+        "mert_ep_alf",
+        "mert_groups",
+        "omar_mix_k",
+        "omar_mix_g",
+        "omar_stems",
+        "stem_active",
+    }
     for k, v in embeddings.items():
         arr = np.asarray(v)
         if k in fp16_keys:
-            # Clamp extreme values before fp16 cast while preserving NaNs for explicit mask audit
             arr32 = arr.astype(np.float32)
             fin = np.isfinite(arr32)
             arr_clamped = np.where(fin, np.clip(arr32, -65504.0, 65504.0), 0.0)
@@ -596,7 +717,6 @@ def save_teacher_shard(
         np.savez_compressed(tmp_npz, **payload)
     else:
         np.savez(tmp_npz, **payload)
-    # numpy appends .npz only if suffix doesn't already end with .npz
     os.replace(tmp_npz, npz_path)
 
     valid_rates = {
@@ -633,7 +753,7 @@ def load_teacher_shard(npz_path: str | Path) -> dict[str, np.ndarray]:
 
 
 # ---------------------------------------------------------------------------
-# 4. GPU 4-Teacher Runtime Extractor (Lazy-Loaded on Colab GPU)
+# 4. GPU 4-Teacher Runtime Helpers (Exact Tensor / OMAR-RQ Layout)
 # ---------------------------------------------------------------------------
 
 
@@ -673,6 +793,103 @@ def _decode_opus_bytes(raw: bytes, target_sr: int = 24_000, max_seconds: float =
     return pcm, sr
 
 
+def extract_dynamics_and_gates(
+    mono24_raw: np.ndarray,
+    stems_24: np.ndarray,
+    *,
+    temporal_k: int = TEMPORAL_K,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Compute `dynamics_16` (`dynamics[:, 8] == mix_db`), chunk `stem_active`, and `(N, K, 4)` gates.
+
+    Converts numpy arrays to `torch.Tensor` BEFORE calling `compute_chunk_dynamics`
+    (`encoders_v2.py:90-118`) and returns clean float32/bool numpy arrays.
+    """
+    import torch
+
+    from eigenrhythm.audio.encoders_v2 import compute_chunk_dynamics
+
+    mix_t = torch.from_numpy(np.ascontiguousarray(mono24_raw, dtype=np.float32))
+    stems_t = torch.from_numpy(np.ascontiguousarray(stems_24, dtype=np.float32))
+    dyn_t, stem_active_t = compute_chunk_dynamics(mix_t, stems_t)
+    dyn_16 = dyn_t.detach().cpu().numpy().astype(np.float32)
+    stem_active_chunk = stem_active_t.detach().cpu().numpy().astype(np.bool_)
+
+    N, n24 = mono24_raw.shape
+    seg_len = max(1, n24 // int(temporal_k))
+    stem_active_k = np.zeros((N, int(temporal_k), 4), dtype=np.float32)
+    for k_i in range(int(temporal_k)):
+        s0 = k_i * seg_len
+        s1 = n24 if k_i == int(temporal_k) - 1 else (k_i + 1) * seg_len
+        mix_rms_k = np.sqrt(np.mean(mono24_raw[:, s0:s1] ** 2, axis=-1, keepdims=True) + 1e-12)
+        st_rms_k = np.sqrt(np.mean(stems_24[:, :, s0:s1] ** 2, axis=-1) + 1e-12)
+        rel = st_rms_k / np.maximum(mix_rms_k, 1e-4)
+        act = ((st_rms_k >= 0.012) & (rel >= 0.055)).astype(np.float32)
+        stem_active_k[:, k_i, :] = np.clip(0.5 * act + 0.5 * np.clip(rel / 0.25, 0.0, 1.0), 0.0, 1.0)
+    stem_active_k *= stem_active_chunk[:, None, :].astype(np.float32)
+    return dyn_16, stem_active_chunk, stem_active_k
+
+
+def extract_omar_mix_and_stems(
+    omar_model: Any,
+    mono24_raw: np.ndarray,
+    stems_24: np.ndarray,
+    stem_active_chunk: np.ndarray,
+    *,
+    device: str = "cpu",
+    temporal_k: int = TEMPORAL_K,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Extract `omar_mix_k (N, K, 1024)`, `omar_mix_g (N, 3, 1024)`, `omar_stems (N, 4, 1024)`.
+
+    Strictly honors `omar_rq.extract_embeddings(wav, layers=set(range(24)))` output layout:
+    **`(L=24, B, T_25, D=1024)`** (layer axis = 0, batch axis = 1, time axis = 2, dim = 3).
+    """
+    import torch
+    import torch.nn.functional as F
+
+    N = int(mono24_raw.shape[0])
+    mono24_norm = np.stack([_rms_norm_c1_softclip(mono24_raw[i]) for i in range(N)], axis=0)
+
+    with torch.no_grad():
+        h_mix = omar_model.extract_embeddings(
+            torch.from_numpy(mono24_norm).to(device), layers=set(range(24))
+        ).float()
+        if h_mix.ndim != 4 or h_mix.shape[0] != 24 or h_mix.shape[1] != N:
+            raise ValueError(
+                f"Expected OMAR-RQ embeddings shape (24, {N}, T, D), got {tuple(h_mix.shape)}"
+            )
+        D = int(h_mix.shape[-1])
+        # Slice along layer axis 0 (NOT batch axis 1!) -> (N, G=3, T_25, D)
+        g_mix = torch.stack(
+            [h_mix[lo : hi + 1].mean(dim=0) for lo, hi in OMAR_GROUPS],
+            dim=1,
+        )
+        omar_mix_g = F.normalize(g_mix.mean(dim=2), dim=-1).cpu().numpy()  # (N, 3, D)
+        mix_seq = g_mix.mean(dim=1)  # (N, T_25, D)
+        splits = torch.tensor_split(mix_seq, int(temporal_k), dim=1)
+        omar_mix_k = F.normalize(
+            torch.stack([sp.mean(dim=1) for sp in splits], dim=1), dim=-1
+        ).cpu().numpy()  # (N, K, D)
+
+        omar_stems = np.zeros((N, 4, D), dtype=np.float32)
+        for s in range(4):
+            act_idx = np.flatnonzero(stem_active_chunk[:, s] > 0)
+            if len(act_idx) == 0:
+                continue
+            s_wav = np.stack([_rms_norm_c1_softclip(stems_24[i, s]) for i in act_idx], axis=0)
+            hs_s = omar_model.extract_embeddings(
+                torch.from_numpy(s_wav).to(device), layers=set(range(24))
+            ).float()
+            if hs_s.ndim != 4 or hs_s.shape[0] != 24 or hs_s.shape[1] != len(act_idx):
+                raise ValueError(
+                    f"Expected OMAR-RQ stem embeddings shape (24, {len(act_idx)}, T, {D}), got {tuple(hs_s.shape)}"
+                )
+            # Mean over layers (dim=0) and time (dim=2) -> (B_active, D)
+            st_pool = F.normalize(hs_s.mean(dim=(0, 2)), dim=-1).cpu().numpy()
+            omar_stems[act_idx, s] = st_pool
+
+    return omar_mix_k.astype(np.float32), omar_mix_g.astype(np.float32), omar_stems.astype(np.float32)
+
+
 class Wave3TeacherExtractor:
     """One-time GPU extractor for `MERT-v2-30s`, `CLAP2-L [7..10]`, `MuQ-MuLan`, `OMAR-RQ + htdemucs_ft`."""
 
@@ -708,8 +925,12 @@ class Wave3TeacherExtractor:
                 pre = pre_raw
             self._clap = mdl.to(self.device).eval()
             self._clap_preproc = pre
-            # Locate 12-layer NaFlexViT blocks
-            for attr_path in ("audio.encoder.vit.blocks", "audio.trunk.blocks", "audio.blocks", "audio.transformer.resblocks"):
+            for attr_path in (
+                "audio.encoder.vit.blocks",
+                "audio.trunk.blocks",
+                "audio.blocks",
+                "audio.transformer.resblocks",
+            ):
                 cur: Any = self._clap
                 ok = True
                 for part in attr_path.split("."):
@@ -744,15 +965,12 @@ class Wave3TeacherExtractor:
         from scipy.signal import resample_poly
         from torch.nn.utils.rnn import pad_sequence
 
-        from eigenrhythm.audio.encoders_v2 import compute_chunk_dynamics
-
         self._ensure_models()
         N = len(stereo_24k_list)
         n24 = int(round(self.clip_seconds * 24_000))
         n32 = int(round(self.clip_seconds * 32_000))
         n44 = int(round(self.clip_seconds * 44_100))
 
-        # Align all clips to exact clip_seconds (center crop if longer, zero-pad if shorter)
         st24 = np.zeros((N, 2, n24), dtype=np.float32)
         for i, pcm in enumerate(stereo_24k_list):
             t = pcm.shape[0]
@@ -761,16 +979,16 @@ class Wave3TeacherExtractor:
                 seg = pcm[s0 : s0 + n24]
             else:
                 seg = np.pad(pcm, ((0, n24 - t), (0, 0)))
-            st24[i] = seg.T  # (2, n24)
+            st24[i] = seg.T
 
-        mono24_raw = st24.mean(axis=1)  # (N, n24)
+        mono24_raw = st24.mean(axis=1)
 
-        # 1. MERT-v2-30s (raw unstandardized 24 kHz mono float32) -> EP/ALF (1024) + 3 groups (3, 1024)
+        # 1. MERT-v2-30s (raw unstandardized 24 kHz mono float32)
         with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=self.device.startswith("cuda")):
             x_mert = torch.from_numpy(mono24_raw).to(self.device)
             m_out = self._mert(input_values=x_mert, output_hidden_states=True)
             hs_list = list(m_out.hidden_states[-24:])
-            hs_np = torch.stack([h.float().cpu() for h in hs_list], dim=1).numpy()  # (N, 24, T, 1024)
+            hs_np = torch.stack([h.float().cpu() for h in hs_list], dim=1).numpy()
         mert_ep_alf = apply_ep_alf_frozen_np(hs_np, n_segments=TEMPORAL_K)
         mert_groups = np.stack(
             [hs_np[:, lo : hi + 1].mean(axis=(1, 2)) for lo, hi in MERT_GROUPS],
@@ -778,7 +996,7 @@ class Wave3TeacherExtractor:
         ).astype(np.float32)
         mert_groups = mert_groups / np.maximum(np.linalg.norm(mert_groups, axis=-1, keepdims=True), 1e-6)
 
-        # 2. CLAP2-L mid-layers [7,8,9,10] + EP/ALF (32 kHz mono, -16 dBFS C1 soft-clip)
+        # 2. CLAP2-L mid-layers [7,8,9,10] + EP/ALF
         clap_items: list[dict[str, torch.Tensor]] = []
         for i in range(N):
             w32 = resample_poly(mono24_raw[i], 4, 3).astype(np.float32)
@@ -817,10 +1035,10 @@ class Wave3TeacherExtractor:
             if t.ndim == 3 and t.shape[0] != N and t.shape[1] == N:
                 t = t.transpose(0, 1)
             c_states.append(t)
-        clap_hs = torch.stack(c_states, dim=1).numpy()  # (N, 4, T_tok, D)
+        clap_hs = torch.stack(c_states, dim=1).numpy()
         clap2_mid = apply_ep_alf_frozen_np(clap_hs, n_segments=TEMPORAL_K)
 
-        # 3. MuQ-MuLan (24 kHz mono, 2x 10s overlapping windows -> 512-d)
+        # 3. MuQ-MuLan (2x 10s overlapping windows -> 512-d)
         n10 = min(n24, 240_000)
         with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=self.device.startswith("cuda")):
             xm = torch.from_numpy(mono24_raw).to(self.device)
@@ -828,7 +1046,7 @@ class Wave3TeacherExtractor:
             lat2 = self._mulan.mulan_module.get_audio_latents(xm[:, -n10:]).float()
             mulan = F.normalize(lat1 + lat2, dim=-1, eps=1e-8).cpu().numpy()
 
-        # 4. htdemucs_ft stems (44.1 kHz stereo -> 4 stems -> 24 kHz mono) + dynamics BEFORE RMS-norm!
+        # 4. htdemucs_ft stems + compute_chunk_dynamics BEFORE RMS-norm!
         st44 = np.zeros((N, 2, n44), dtype=np.float32)
         for i in range(N):
             for ch in range(2):
@@ -843,50 +1061,25 @@ class Wave3TeacherExtractor:
                 overlap=0.25,
                 progress=False,
                 device=self.device,
-            )  # (N, 4, 2, n44)
-        stems_mono44 = sep.mean(dim=2).float().cpu().numpy()  # (N, 4, n44)
+            )
+        stems_mono44 = sep.mean(dim=2).float().cpu().numpy()
         stems_24 = np.zeros((N, 4, n24), dtype=np.float32)
         for i in range(N):
             for s in range(4):
                 r24 = resample_poly(stems_mono44[i, s], 80, 147).astype(np.float32)
                 stems_24[i, s, : min(n24, len(r24))] = r24[:n24]
 
-        # CRITICAL INVARIANT: compute_chunk_dynamics BEFORE RMS-norm so dynamics[:, 8] == mix_db!
-        dyn_16, stem_active_chunk = compute_chunk_dynamics(mono24_raw, stems_24)
-        # Segment-level (N, K=6, 4) RMS activity gates
-        seg_len = n24 // TEMPORAL_K
-        stem_active_k = np.zeros((N, TEMPORAL_K, 4), dtype=np.float32)
-        for k_i in range(TEMPORAL_K):
-            s0 = k_i * seg_len
-            s1 = (k_i + 1) * seg_len
-            mix_rms_k = np.sqrt(np.mean(mono24_raw[:, s0:s1] ** 2, axis=-1, keepdims=True) + 1e-12)
-            st_rms_k = np.sqrt(np.mean(stems_24[:, :, s0:s1] ** 2, axis=-1) + 1e-12)  # (N, 4)
-            rel = st_rms_k / np.maximum(mix_rms_k, 1e-4)
-            act = ((st_rms_k >= 0.012) & (rel >= 0.055)).astype(np.float32)
-            # Soft blend with clipped relative energy ratio for smooth BCE+MSE targets
-            stem_active_k[:, k_i, :] = np.clip(0.5 * act + 0.5 * np.clip(rel / 0.25, 0.0, 1.0), 0.0, 1.0)
-        # Keep chunk-level mask consistent when a stem is completely absent
-        stem_active_k *= (stem_active_chunk[:, None, :] > 0.0).astype(np.float32)
+        dyn_16, stem_active_chunk, stem_active_k = extract_dynamics_and_gates(mono24_raw, stems_24)
 
-        # 5. OMAR-RQ mix (K=6, 1024) + (G=3, 1024) and 4-stem (4, 1024) on -16 dBFS RMS-norm audio
-        mono24_norm = np.stack([_rms_norm_c1_softclip(mono24_raw[i]) for i in range(N)], axis=0)
-        with torch.no_grad():
-            h_mix = self._omar.extract_embeddings(torch.from_numpy(mono24_norm).to(self.device), layers=set(range(24))).float()
-            # h_mix: (N, 24, T_25, 1024)
-            g_mix = torch.stack([h_mix[:, lo : hi + 1].mean(dim=1) for lo, hi in OMAR_GROUPS], dim=1)  # (N, 3, T_25, 1024)
-            omar_mix_g = F.normalize(g_mix.mean(dim=2), dim=-1).cpu().numpy()  # (N, 3, 1024)
-            splits = torch.tensor_split(g_mix.mean(dim=1), TEMPORAL_K, dim=1)
-            omar_mix_k = F.normalize(torch.stack([sp.mean(dim=1) for sp in splits], dim=1), dim=-1).cpu().numpy()
-
-            omar_stems = np.zeros((N, 4, 1024), dtype=np.float32)
-            for s in range(4):
-                act_idx = np.flatnonzero(stem_active_chunk[:, s] > 0.0)
-                if len(act_idx) == 0:
-                    continue
-                s_wav = np.stack([_rms_norm_c1_softclip(stems_24[i, s]) for i in act_idx], axis=0)
-                hs_s = self._omar.extract_embeddings(torch.from_numpy(s_wav).to(self.device), layers=set(range(24))).float()
-                st_pool = F.normalize(hs_s.mean(dim=(1, 2)), dim=-1).cpu().numpy()
-                omar_stems[act_idx, s] = st_pool
+        # 5. OMAR-RQ mix + 4 stems with exact (24, B, T, 1024) layout
+        omar_mix_k, omar_mix_g, omar_stems = extract_omar_mix_and_stems(
+            self._omar,
+            mono24_raw,
+            stems_24,
+            stem_active_chunk,
+            device=self.device,
+            temporal_k=TEMPORAL_K,
+        )
 
         return {
             "mulan": mulan.astype(np.float32),
@@ -897,12 +1090,12 @@ class Wave3TeacherExtractor:
             "omar_mix_g": omar_mix_g.astype(np.float32),
             "omar_stems": omar_stems.astype(np.float32),
             "stem_active": stem_active_k.astype(np.float32),
-            "dynamics": np.asarray(dyn_16, dtype=np.float32),
+            "dynamics": dyn_16.astype(np.float32),
         }
 
 
 # ---------------------------------------------------------------------------
-# 5. Resume-Safe Shard Loop + Incremental HF Upload
+# 5. Resume-Safe Streaming Tar Shard Loop + Incremental HF Upload & Eviction
 # ---------------------------------------------------------------------------
 
 
@@ -922,6 +1115,9 @@ class ExtractionConfig:
     batch_size: int = 16
     clip_seconds: float = 15.0
     device: str = "cuda"
+    strict_collapsed: bool = True
+    auto_download_metadata: bool = True
+    evict_downloaded_tars: bool = True
     upload_to_hf: bool = True
     max_shards: int | None = None
 
@@ -956,35 +1152,159 @@ def _upload_file_to_hf(local_path: Path, hf_repo: str, remote_path: str) -> None
     )
 
 
+def _decode_chunk_rows_streaming(
+    chunk_rows: list[dict[str, Any]],
+    *,
+    hf_repo: str,
+    tar_dir: Path,
+    tar_last_shard_idx: dict[str, int],
+    cur_shard_idx: int,
+    evict_downloaded_tars: bool,
+    clip_seconds: float,
+    audio_resolver: Any | None = None,
+    tar_downloader: Any | None = None,
+) -> tuple[list[np.ndarray], np.ndarray, list[Path]]:
+    """Decode all tracks in `chunk_rows`, opening each `.tar` ONCE per tar file and evicting when finished."""
+    from scripts.clean_wave3_data import analyze_pcm_dsp
+
+    M = len(chunk_rows)
+    pcms: list[np.ndarray | None] = [None] * M
+    dsp_ok = np.zeros(M, dtype=bool)
+    evicted_tars: list[Path] = []
+    fallback_zeros = np.zeros((int(round(clip_seconds * 24_000)), 2), dtype=np.float32)
+
+    if audio_resolver is not None:
+        for i, row in enumerate(chunk_rows):
+            try:
+                pcm, sr = audio_resolver(row)
+                dsp_res = analyze_pcm_dsp(pcm, sr)
+                dsp_ok[i] = bool(dsp_res["ok"])
+                pcms[i] = pcm
+            except Exception as exc:
+                log.warning("Decode error on %s: %s", row.get("stem"), exc)
+                dsp_ok[i] = False
+                pcms[i] = fallback_zeros
+        return [p if p is not None else fallback_zeros for p in pcms], dsp_ok, evicted_tars
+
+    # Group row indices by source tar so every .tar is opened ONCE sequentially
+    by_tar: dict[str, list[int]] = defaultdict(list)
+    for i, row in enumerate(chunk_rows):
+        by_tar[str(row["hf_shard_path"])].append(i)
+
+    tar_dir.mkdir(parents=True, exist_ok=True)
+    for hf_tar_path, row_indices in by_tar.items():
+        if tar_downloader is not None:
+            local_tar = Path(tar_downloader(hf_tar_path, tar_dir))
+        else:
+            from huggingface_hub import hf_hub_download
+
+            local_tar = Path(
+                hf_hub_download(
+                    repo_id=hf_repo,
+                    repo_type="dataset",
+                    filename=hf_tar_path,
+                    local_dir=str(tar_dir),
+                )
+            )
+        wanted: dict[str, list[int]] = defaultdict(list)
+        for ri in row_indices:
+            wanted[str(chunk_rows[ri]["arcname"])].append(ri)
+
+        with tarfile.open(local_tar, "r") as tf:
+            for member in tf:
+                if member.name not in wanted:
+                    continue
+                fobj = tf.extractfile(member)
+                raw_bytes = fobj.read() if fobj is not None else b""
+                for ri in wanted[member.name]:
+                    try:
+                        pcm, sr = _decode_opus_bytes(raw_bytes, target_sr=24_000, max_seconds=30.0)
+                        dsp_res = analyze_pcm_dsp(pcm, sr)
+                        dsp_ok[ri] = bool(dsp_res["ok"])
+                        pcms[ri] = pcm
+                    except Exception as exc:
+                        log.warning("Decode error on %s in %s: %s", chunk_rows[ri].get("stem"), hf_tar_path, exc)
+                        dsp_ok[ri] = False
+                        pcms[ri] = fallback_zeros
+
+        # Fill any missing arcnames cleanly
+        for ri in row_indices:
+            if pcms[ri] is None:
+                log.warning("Missing arcname %s in %s", chunk_rows[ri].get("arcname"), hf_tar_path)
+                dsp_ok[ri] = False
+                pcms[ri] = fallback_zeros
+
+        # Evict temporary downloaded tar once its last referencing output shard has completed
+        if evict_downloaded_tars and cur_shard_idx >= tar_last_shard_idx.get(hf_tar_path, cur_shard_idx):
+            try:
+                if local_tar.is_file():
+                    local_tar.unlink()
+                    evicted_tars.append(local_tar)
+            except OSError as exc:
+                log.warning("Failed to evict temp tar %s: %s", local_tar, exc)
+
+    return [p if p is not None else fallback_zeros for p in pcms], dsp_ok, evicted_tars
+
+
 def run_teacher_extraction(
     cfg: ExtractionConfig,
     *,
     extractor: Any | None = None,
     audio_resolver: Any | None = None,
+    tar_downloader: Any | None = None,
+    metadata_downloader: Any | None = None,
     dry_run: bool = False,
 ) -> dict[str, Any]:
-    """Run resume-safe one-time teacher extraction across the exact Wave 3 union."""
+    """Run resume-safe one-time teacher extraction across the exact Wave 3 zero-leakage union."""
     work_d = Path(cfg.work_dir)
     out_d = work_d / "shards"
+    meta_d = work_d / "meta_cache"
     out_d.mkdir(parents=True, exist_ok=True)
 
-    # 1. Build exact union (#576 clean wave3_pack + #577 wave3_vocal_boost) with hardened blocklist scrub
+    # 0. Auto-download missing manifests/clean-mask/blocklists from HF cache when enabled
+    if cfg.auto_download_metadata:
+        pack_p = ensure_local_metadata_file(
+            cfg.wave3_pack_manifest, hf_repo=cfg.hf_repo, cache_dir=meta_d, download_fn=metadata_downloader
+        )
+        mask_p = ensure_local_metadata_file(
+            cfg.audio_clean_mask_json, hf_repo=cfg.hf_repo, cache_dir=meta_d, download_fn=metadata_downloader
+        )
+        vb_p = ensure_local_metadata_file(
+            cfg.vocal_boost_manifest, hf_repo=cfg.hf_repo, cache_dir=meta_d, download_fn=metadata_downloader
+        )
+        bl_paths = [
+            ensure_local_metadata_file(
+                bp, hf_repo=cfg.hf_repo, cache_dir=meta_d, download_fn=metadata_downloader
+            )
+            for bp in cfg.blocklist_paths
+        ]
+    else:
+        pack_p = Path(cfg.wave3_pack_manifest)
+        mask_p = Path(cfg.audio_clean_mask_json)
+        vb_p = Path(cfg.vocal_boost_manifest)
+        bl_paths = [Path(bp) for bp in cfg.blocklist_paths]
+
+    # 1. Build exact union (#576 + #577) with hardened NFKD + collapsed blocklist scrub
     union_rows, union_summary = build_wave3_union_manifest(
-        cfg.wave3_pack_manifest,
-        cfg.audio_clean_mask_json,
-        cfg.vocal_boost_manifest,
-        filter_blocklist_paths=list(cfg.blocklist_paths),
+        pack_p,
+        mask_p,
+        vb_p,
+        filter_blocklist_paths=bl_paths,
+        strict_collapsed=cfg.strict_collapsed,
     )
-    # 2. Mandatory zero-leakage startup assertion BEFORE any audio decode / GPU compute
-    leak_report = assert_zero_eval_overlap(union_rows, list(cfg.blocklist_paths))
+    # 2. Mandatory fail-closed zero-leakage startup assertion BEFORE any audio decode / GPU compute
+    leak_report = assert_zero_eval_overlap(
+        union_rows, bl_paths, strict_collapsed=cfg.strict_collapsed
+    )
     log.info(
-        "Union verified ZERO-LEAKAGE: %d total tracks (wave3_pack=%d, vocal_boost=%d).",
+        "Union verified ZERO-LEAKAGE (strict_collapsed=%s): %d total tracks (wave3_pack=%d, vocal_boost=%d, filtered=%d).",
+        cfg.strict_collapsed,
         union_summary["n_union_total"],
         union_summary["n_wave3_pack_kept"],
         union_summary["n_vocal_boost_kept"],
+        union_summary["n_blocklist_filtered"],
     )
 
-    # Partition into deterministic shards
     n_tot = len(union_rows)
     shard_sz = max(1, int(cfg.shard_size))
     n_shards = (n_tot + shard_sz - 1) // shard_sz
@@ -998,6 +1318,11 @@ def run_teacher_extraction(
             "shard_size": shard_sz,
             "config": asdict(cfg),
         }
+
+    # Precompute last output shard referencing each source .tar for safe streaming eviction
+    tar_last_shard_idx: dict[str, int] = {}
+    for idx_row, row in enumerate(union_rows):
+        tar_last_shard_idx[str(row["hf_shard_path"])] = idx_row // shard_sz
 
     # Check local + remote completed shards for exact resume
     done_shards: set[int] = set()
@@ -1015,27 +1340,9 @@ def run_teacher_extraction(
         device=cfg.device, batch_size=cfg.batch_size, clip_seconds=cfg.clip_seconds
     )
 
-    from scripts.clean_wave3_data import analyze_pcm_dsp
-
     processed_now = 0
     skipped_resume = 0
-    tar_cache: dict[str, Path] = {}
-
-    def _default_resolve_audio(row: dict[str, Any]) -> tuple[np.ndarray, int]:
-        from huggingface_hub import hf_hub_download
-
-        hf_path = row["hf_shard_path"]
-        if hf_path not in tar_cache:
-            tar_cache[hf_path] = Path(
-                hf_hub_download(repo_id=cfg.hf_repo, repo_type="dataset", filename=hf_path, local_dir=str(work_d / "tars"))
-            )
-        with tarfile.open(tar_cache[hf_path], "r") as tf:
-            member = tf.extractfile(row["arcname"])
-            if member is None:
-                raise KeyError(f"Missing {row['arcname']} in {hf_path}")
-            return _decode_opus_bytes(member.read(), target_sr=24_000, max_seconds=30.0)
-
-    resolver = audio_resolver or _default_resolve_audio
+    total_evicted_tars = 0
 
     for s_idx in range(n_shards):
         if cfg.max_shards is not None and processed_now >= int(cfg.max_shards):
@@ -1050,20 +1357,19 @@ def run_teacher_extraction(
         stems = [str(r["stem"]) for r in chunk_rows]
         packs = [str(r["pack"]) for r in chunk_rows]
 
-        pcms: list[np.ndarray] = []
-        dsp_ok = np.zeros(M, dtype=bool)
-        for i, row in enumerate(chunk_rows):
-            try:
-                pcm, sr = resolver(row)
-                dsp_res = analyze_pcm_dsp(pcm, sr)
-                dsp_ok[i] = bool(dsp_res["ok"])
-                pcms.append(pcm)
-            except Exception as exc:
-                log.warning("Decode error on %s: %s", row.get("stem"), exc)
-                dsp_ok[i] = False
-                pcms.append(np.zeros((int(round(cfg.clip_seconds * 24_000)), 2), dtype=np.float32))
+        pcms, dsp_ok, evicted = _decode_chunk_rows_streaming(
+            chunk_rows,
+            hf_repo=cfg.hf_repo,
+            tar_dir=work_d / "tars",
+            tar_last_shard_idx=tar_last_shard_idx,
+            cur_shard_idx=s_idx,
+            evict_downloaded_tars=cfg.evict_downloaded_tars,
+            clip_seconds=cfg.clip_seconds,
+            audio_resolver=audio_resolver,
+            tar_downloader=tar_downloader,
+        )
+        total_evicted_tars += len(evicted)
 
-        # Batched teacher extraction
         bsz = max(1, int(cfg.batch_size))
         batch_outs: list[dict[str, np.ndarray]] = []
         for b0 in range(0, M, bsz):
@@ -1097,6 +1403,7 @@ def run_teacher_extraction(
         "n_shards_completed": len(done_shards),
         "n_shards_processed_this_run": processed_now,
         "n_shards_skipped_resume": skipped_resume,
+        "n_tars_evicted": total_evicted_tars,
         "completed_shards": sorted(done_shards),
         "updated_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     }
@@ -1120,6 +1427,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--batch-size", type=int, default=16)
     p.add_argument("--clip-seconds", type=float, default=15.0)
     p.add_argument("--device", default="cuda")
+    p.add_argument("--no-auto-download-metadata", action="store_true")
+    p.add_argument("--no-evict-tars", action="store_true")
     p.add_argument("--no-upload", action="store_true")
     p.add_argument("--max-shards", type=int, default=None)
     p.add_argument("--dry-run", action="store_true")
@@ -1145,6 +1454,9 @@ def main(argv: list[str] | None = None) -> int:
         batch_size=args.batch_size,
         clip_seconds=args.clip_seconds,
         device=args.device,
+        strict_collapsed=True,
+        auto_download_metadata=not args.no_auto_download_metadata,
+        evict_downloaded_tars=not args.no_evict_tars,
         upload_to_hf=not args.no_upload,
         max_shards=args.max_shards,
     )

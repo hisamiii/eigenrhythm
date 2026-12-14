@@ -18,12 +18,15 @@ Verifies on CPU (`nice -n 19`, zero Colab CUs, zero GPU contention with `#580`):
 from __future__ import annotations
 
 import json
+import tarfile
 from pathlib import Path
 
 import numpy as np
 import pytest
+import soundfile as sf
 import torch
 
+from eigenrhythm.config import Config
 from eigenrhythm.encoder_v1.distill import ModelEMA, build_wsd_scheduler
 from eigenrhythm.encoder_v2.distill import (
     CommercialMasteringAugConfig,
@@ -32,6 +35,7 @@ from eigenrhythm.encoder_v2.distill import (
     EncoderV2Stage2Loss,
     FeatureSpecAugment,
     SpecAugmentConfig,
+    UnwrappedModelEMA,
     build_v2_adamw,
     compute_active_drop_ratio,
     in_raw_audio_parity_tail,
@@ -60,21 +64,29 @@ from scripts.train_encoder_v2_colab import (
 )
 from scripts.w3_teacher_worker import (
     ExtractionConfig,
+    TeacherWhitener,
     ZeroLeakageViolationError,
     apply_ep_alf_frozen_np,
     assert_zero_eval_overlap,
     build_wave3_union_manifest,
     compute_teacher_quality_masks,
+    extract_dynamics_and_gates,
+    extract_omar_mix_and_stems,
+    load_blocklist_sets,
     load_teacher_shard,
     run_teacher_extraction,
     save_teacher_shard,
 )
 from scripts.w3_train_worker import (
+    AlignedStage2CFDataset,
     PreflightConfig,
     PreflightGateError,
-    SurgicalTastePairSampler,
+    ShmFrontendCache,
+    ShmOpusCache,
+    Stage2AlignmentError,
     TrainV2Config,
     Wave3TeacherShardIndex,
+    get_gpu_peak_tflops,
     run_preflight_gate,
     run_synthetic_pipeline_smoke,
     select_optimal_batch_size,
@@ -257,35 +269,39 @@ def test_zero_leakage_union_loading_and_overlap_abort(tmp_path: Path):
 
 
 def test_real_wave3_union_manifests_zero_overlap_if_present():
-    """Verify real read-only #576 + #577 union (111,733 raw) catches legacy NFKD leaks and filters cleanly to 0 overlap."""
+    """Verify real #576 + #577 union catches legacy NFKD + 137 collapsed leaks and filters cleanly to 0 overlap."""
     data_root = Path("/home/q/Development/Projects/music-discovery/data")
     pack_m = data_root / "wave3_dataprep/wave3_audio_manifest.jsonl"
     mask_j = data_root / "wave3_hygiene/wave3_audio_clean_mask.json"
     vb_m = data_root / "wave3_vocal_boost/wave3_vocal_boost_manifest.jsonl"
     bl1 = data_root / "wave3_dataprep/wave3_blocklist.json"
     bl2 = data_root / "wave3_vocal_boost/wave3_vocal_boost_blocklist.json"
-    if not (pack_m.exists() and mask_j.exists() and vb_m.exists() and bl1.exists()):
+    if not (pack_m.exists() and mask_j.exists() and vb_m.exists() and bl1.exists() and bl2.exists()):
         pytest.skip("Local Wave 3 manifests not present")
 
-    # 1. Raw unfiltered union matches exact documented #576 + #577 counts (102,271 + 9,462 = 111,733)
     raw_union, raw_summary = build_wave3_union_manifest(pack_m, mask_j, vb_m)
     assert raw_summary["n_wave3_pack_kept"] == 102_271
     assert raw_summary["n_vocal_boost_kept"] == 9_462
     assert raw_summary["n_union_total"] == 111_733
 
-    # 2. Hardened NFKD+ligature gate catches legacy diacritic leaks in raw wave3_pack (e.g. Erlend Øye)
+    # Hardened NFKD+collapsed gate catches legacy diacritic & collapsed leaks in raw wave3_pack
     with pytest.raises(ZeroLeakageViolationError):
-        assert_zero_eval_overlap(raw_union, [bl1])
+        assert_zero_eval_overlap(raw_union, [bl1, bl2], strict_collapsed=True)
 
-    # 3. Blocklist-filtered union achieves exact 0 eval overlaps against BOTH #576 and #577 blocklists!
-    bls = [p for p in (bl1, bl2) if p.exists()]
-    clean_union, clean_summary = build_wave3_union_manifest(
-        pack_m, mask_j, vb_m, filter_blocklist_paths=bls
+    # Filtered with default strict_collapsed=True removes exact + NFKD + collapsed (~137 extra) to 0 overlap
+    clean_uncollapsed, sum_uncol = build_wave3_union_manifest(
+        pack_m, mask_j, vb_m, filter_blocklist_paths=[bl1, bl2], strict_collapsed=False
     )
-    assert clean_summary["n_vocal_boost_kept"] == 9_462  # #577 vocal boost already had 0 leaks!
-    assert clean_summary["n_blocklist_filtered"] >= 38
-    rep = assert_zero_eval_overlap(clean_union, bls)
-    assert rep["passed"] is True and rep["n_overlaps"] == 0
+    clean_strict, sum_strict = build_wave3_union_manifest(
+        pack_m, mask_j, vb_m, filter_blocklist_paths=[bl1, bl2], strict_collapsed=True
+    )
+    assert sum_strict["n_vocal_boost_kept"] == 9_462
+    assert sum_strict["n_blocklist_filtered"] > sum_uncol["n_blocklist_filtered"]  # excludes collapsed leaks too!
+    rep = assert_zero_eval_overlap(clean_strict, [bl1, bl2], strict_collapsed=True)
+    assert rep["passed"] is True and rep["n_overlaps"] == 0 and rep["strict_collapsed"] is True
+    # Confirm uncollapsed set still had collapsed leaks caught by strict_collapsed=True
+    with pytest.raises(ZeroLeakageViolationError, match="blocked_artist_collapsed"):
+        assert_zero_eval_overlap(clean_uncollapsed, [bl1, bl2], strict_collapsed=True)
 
 
 # ---------------------------------------------------------------------------
@@ -555,7 +571,31 @@ def test_preflight_gate_fail_closed_mfu_and_leakage(tmp_path: Path):
     def _step():
         return stage1_v2_train_step(model, crit, opt, targets=targets, feats=feats, aux_stats=aux, scheduler=sched)
 
-    # 1. Fail-closed abort when measured MFU < min_mfu_pct (using realistic A100 312 TFLOPS on CPU -> ~0.001% < 40%)
+    # 1. Fail-closed abort when verify_zero_leakage=True but union_rows=None!
+    with pytest.raises(PreflightGateError, match="zero_leakage_failed"):
+        run_preflight_gate(
+            model=model,
+            criterion=crit,
+            optimizer=opt,
+            scheduler=sched,
+            step_fn=_step,
+            batch_size=4,
+            seq_len=24,
+            stage="stage1",
+            gpu_name="CPU",
+            preflight_cfg=PreflightConfig(
+                preflight_seconds=0.05,
+                min_mfu_pct=0.0,
+                min_measured_steps=2,
+                warmup_steps=1,
+                verify_zero_leakage=True,
+                peak_tflops_override=1e-6,
+            ),
+            union_rows=None,
+            blocklist_paths=None,
+        )
+
+    # 2. Fail-closed abort when measured MFU < min_mfu_pct (using realistic A100 312 TFLOPS on CPU -> ~0.001% < 40%)
     rep_fail = tmp_path / "pf_fail.json"
     with pytest.raises(PreflightGateError, match="mfu_below_gate"):
         run_preflight_gate(
@@ -573,6 +613,7 @@ def test_preflight_gate_fail_closed_mfu_and_leakage(tmp_path: Path):
                 min_mfu_pct=40.0,
                 min_measured_steps=2,
                 warmup_steps=1,
+                verify_zero_leakage=False,
             ),
             report_path=rep_fail,
         )
@@ -582,7 +623,7 @@ def test_preflight_gate_fail_closed_mfu_and_leakage(tmp_path: Path):
     assert doc["checks"]["checkpoint_resume"]["passed"] is True
     assert doc["checks"]["omar_non_starvation"]["passed"] is True
 
-    # 2. Pass cleanly when peak_tflops_override matches tiny CPU test model
+    # 3. Pass cleanly when peak_tflops_override matches tiny CPU test model
     rep_ok = tmp_path / "pf_ok.json"
     res = run_preflight_gate(
         model=model,
@@ -599,6 +640,7 @@ def test_preflight_gate_fail_closed_mfu_and_leakage(tmp_path: Path):
             min_mfu_pct=40.0,
             min_measured_steps=2,
             warmup_steps=1,
+            verify_zero_leakage=False,
             peak_tflops_override=1e-6,
         ),
         report_path=rep_ok,
@@ -734,13 +776,16 @@ def test_colab_snipe_safety_and_zero_cu_dry_run():
         "loop_upper_repeats": 2,
     }
 
-    # Verify batch saturation selector on A100/H100/G4
+    # Verify batch saturation selector on A100/H100/G4 and exact Blackwell RTX PRO 6000 peak TFLOPS
     assert select_optimal_batch_size("NVIDIA H100 80GB HBM3", 80.0) == (512, 1)
     assert select_optimal_batch_size("NVIDIA A100-SXM4-40GB", 40.0) == (256, 1)
-    assert select_optimal_batch_size("NVIDIA RTX PRO 6000 G4", 48.0) == (256, 1)
+    assert select_optimal_batch_size("NVIDIA RTX PRO 6000 Blackwell Server Edition", 96.0) == (512, 1)
+    assert get_gpu_peak_tflops("NVIDIA RTX PRO 6000 Blackwell Server Edition", use_fp8=False) == 500.0
+    assert get_gpu_peak_tflops("NVIDIA RTX PRO 6000 Blackwell Server Edition", use_fp8=True) == 1000.0
+    assert get_gpu_peak_tflops("NVIDIA A100-SXM4-80GB", use_fp8=False) == 312.0
 
 
-def test_end_to_end_synthetic_smoke_augs_and_surgical_sampler(tmp_path: Path):
+def test_end_to_end_synthetic_smoke_and_augs(tmp_path: Path):
     # Verify token drop -> 15% unmasked/raw-audio parity tail schedule
     assert compute_active_drop_ratio(0, 100, 0.50, unmasked_tail_frac=0.15) == 0.50
     assert compute_active_drop_ratio(84, 100, 0.50, unmasked_tail_frac=0.15) == 0.50
@@ -758,27 +803,14 @@ def test_end_to_end_synthetic_smoke_augs_and_surgical_sampler(tmp_path: Path):
     f_in = torch.ones(2, 240, 144)
     f_out = sa(f_in)
     assert f_out.shape == f_in.shape
-    assert float(f_out[:, 228:, :].min().item()) == 1.0  # 12 energy descriptors preserved
-
-    # Verify SurgicalTastePairSampler on a synthetic CSR surgical npz
-    surg_p = tmp_path / "surgical.npz"
-    np.savez(
-        surg_p,
-        t_ptr=np.array([0, 3, 6], dtype=np.int64),
-        t_idx=np.array([0, 1, 2, 1, 2, 3], dtype=np.int32),
-        t_cnt=np.array([5, 3, 2, 4, 1, 6], dtype=np.int32),
-        track_artist_id=np.array([10, 11, 12, 13], dtype=np.int32),
-    )
-    sampler = SurgicalTastePairSampler(surg_p, seed=7)
-    pairs = sampler.sample_pairs(8)
-    assert pairs["idx_a"].shape == (8,) and np.all(pairs["idx_a"] != pairs["idx_b"])
+    assert float(f_out[:, 228:, :].min().item()) == 1.0
 
     # Full synthetic Stage-1 + Pre-Flight + Stage-2 smoke run
     cfg = _tiny_base_cfg(drop_ratio=0.45)
     tcfg = TrainV2Config(
         stage="both",
         work_dir=str(tmp_path / "work"),
-        shm_cache_dir=str(tmp_path / "shm"),
+        shm_opus_dir=str(tmp_path / "shm_opus"),
         batch_size=4,
         total_steps_stage1=4,
         total_steps_stage2=3,
@@ -797,11 +829,354 @@ def test_end_to_end_synthetic_smoke_augs_and_surgical_sampler(tmp_path: Path):
             min_mfu_pct=40.0,
             min_measured_steps=2,
             warmup_steps=1,
+            verify_zero_leakage=False,
             peak_tflops_override=1e-6,
         ),
     )
     assert res["preflight"]["passed"] is True
     assert res["stage1_steps"] == 4
-    assert res["stage1_last"]["active_drop_ratio"] == 0.0  # final step entered 15% unmasked tail!
+    assert res["stage1_last"]["active_drop_ratio"] == 0.0
     assert res["stage2_steps"] == 3
     assert all(v == 0.0 for v in res["stage2_invariance_diffs"].values())
+
+
+# ---------------------------------------------------------------------------
+# 10. Adversarial Gate Regression Suite (Blockers 1-6 + Secondary Fixes)
+# ---------------------------------------------------------------------------
+
+
+def test_blocker1_mocked_colab_launchers_non_dry_run_and_warm_vm_on_failure(tmp_path: Path):
+    """Verify real variadic `_colab`, tarball contents, `.hf_token` safety, Stage-2 args, & warm-VM retention."""
+    tok_file = tmp_path / "secret_hf_token"
+    tok_file.write_text("hf_test_secret_do_not_print", encoding="utf-8")
+    cfg = Config(raw={"hf": {"token_file": str(tok_file)}}, root=tmp_path)
+
+    for launcher_kind in ("teacher", "train"):
+        colab_calls: list[tuple[tuple, dict]] = []
+        exec_calls: list[str] = []
+        stop_calls: list[str] = []
+        uploaded_tar_members: list[str] = []
+        uploaded_launcher_text: list[str] = []
+
+        snipe_attempt = {"n": 0}
+
+        def _fake_colab(_cfg, *args, **kwargs):
+            colab_calls.append((args, kwargs))
+            if args and args[0] == "new":
+                snipe_attempt["n"] += 1
+                if snipe_attempt["n"] == 1:
+                    raise RuntimeError("G4 unavailable")
+                return "created"
+            if args and args[0] == "upload":
+                local_p = Path(args[3])
+                if local_p.suffix == ".gz":
+                    with tarfile.open(local_p, "r:gz") as tf:
+                        uploaded_tar_members.extend(tf.getnames())
+                elif local_p.suffix == ".sh":
+                    uploaded_launcher_text.append(local_p.read_text(encoding="utf-8"))
+                return "uploaded"
+            return "ok"
+
+        poll_n = {"n": 0}
+
+        def _fake_exec(_cfg, sess, code, timeout=120):
+            exec_calls.append(code)
+            if "STATUS::" in code:
+                poll_n["n"] += 1
+                return "ALIVE::123" if poll_n["n"] == 1 else "STATUS::OK"
+            return "PAYLOAD_OK True True"
+
+        def _fake_stop(_cfg, sess):
+            stop_calls.append(sess)
+            return ("stopped", 100.0, 0)
+
+        if launcher_kind == "teacher":
+            res = run_extract_colab(
+                TeacherColabConfig(session="s-teach", stop_on_done=False),
+                cfg=cfg,
+                dry_run=False,
+                colab_fn=_fake_colab,
+                exec_fn=_fake_exec,
+                balance_fn=lambda _c: (1000.0, 1),
+                stop_fn=_fake_stop,
+                sleep_fn=lambda _s: None,
+            )
+            assert res["sniped_gpu"] == "A100:HM"
+            assert "scripts/w3_teacher_worker.py" in uploaded_tar_members
+            assert "scripts/clean_wave3_data.py" in uploaded_tar_members
+        else:
+            res = run_train_colab(
+                TrainColabConfig(session="s-train", stage="both", stop_on_done=False),
+                cfg=cfg,
+                dry_run=False,
+                colab_fn=_fake_colab,
+                exec_fn=_fake_exec,
+                balance_fn=lambda _c: (1000.0, 1),
+                stop_fn=_fake_stop,
+                sleep_fn=lambda _s: None,
+            )
+            assert res["sniped_gpu"] == "A100:HM"
+            assert "scripts/w3_train_worker.py" in uploaded_tar_members
+            assert "--stage2-pack-prefix" in uploaded_launcher_text[0]
+            assert "--surgical-npz-hf-path" in uploaded_launcher_text[0]
+
+        assert res["completed_cleanly"] is True
+        assert "src/eigenrhythm/encoder_v2/model.py" in uploaded_tar_members
+        assert any(a[0] == "upload" and a[4].endswith("/.hf_token") for a, _kw in colab_calls)
+        # Secret value must NEVER appear in launcher script or exec code!
+        assert "hf_test_secret_do_not_print" not in uploaded_launcher_text[0]
+        assert all("hf_test_secret_do_not_print" not in c for c in exec_calls)
+        assert stop_calls == []
+
+    # Worker failure MUST NOT stop warm VM even when stop_on_done=True!
+    stop_on_err: list[str] = []
+
+    def _fail_exec(_cfg, _sess, code, timeout=120):
+        if "STATUS::" in code:
+            return "STATUS::FAILED: rc=1"
+        return "ok"
+
+    with pytest.raises(RuntimeError, match="VM kept warm"):
+        run_train_colab(
+            TrainColabConfig(session="s-warm", reuse_session=True, stop_on_done=True),
+            cfg=cfg,
+            dry_run=False,
+            colab_fn=lambda *_a, **_kw: "ok",
+            exec_fn=_fail_exec,
+            balance_fn=lambda _c: (1000.0, 1),
+            stop_fn=lambda _c, s: (stop_on_err.append(s) or ("stopped", 0.0, 0)),
+            sleep_fn=lambda _s: None,
+        )
+    assert stop_on_err == []
+
+
+def test_blocker2_real_compute_chunk_dynamics_and_omar_24_b_t_d_layout():
+    """Verify real `compute_chunk_dynamics` tensor path & OMAR-RQ `(24, N, T, 1024)` layer-first slicing."""
+    rng = np.random.default_rng(17)
+    N = 3  # Strictly <= 16 (where old batch-axis bug crashed!)
+    n24 = 24_000 * 3
+    stems_24 = rng.normal(0.0, 0.08, size=(N, 4, n24)).astype(np.float32)
+    # Make track 0 non-vocal (silent vocals stem) and track 2 silent bass
+    stems_24[0, 3, :] = 0.0
+    stems_24[2, 1, :] = 0.0
+    mono24_raw = stems_24.sum(axis=1)
+
+    dyn_16, stem_active_chunk, stem_active_k = extract_dynamics_and_gates(mono24_raw, stems_24)
+    assert dyn_16.shape == (N, 16) and np.all(np.isfinite(dyn_16))
+    assert -1.0 <= float(dyn_16[:, 8].min()) <= 0.0  # scaled mix_db contract
+    assert stem_active_chunk.shape == (N, 4) and stem_active_chunk.dtype == np.bool_
+    assert not bool(stem_active_chunk[0, 3])  # non-vocal detected
+    assert stem_active_k.shape == (N, 6, 4)
+
+    class _MockOmar24First:
+        def extract_embeddings(self, wav: torch.Tensor, layers: set[int]) -> torch.Tensor:
+            assert layers == set(range(24))
+            B = wav.shape[0]
+            # Exact real OMAR-RQ layout: (24, B, T_25=30, D=1024)
+            g = torch.Generator().manual_seed(100 + B)
+            return torch.randn(24, B, 30, 1024, generator=g, dtype=torch.float32)
+
+    omar_mix_k, omar_mix_g, omar_stems = extract_omar_mix_and_stems(
+        _MockOmar24First(), mono24_raw, stems_24, stem_active_chunk, device="cpu"
+    )
+    assert omar_mix_k.shape == (N, 6, 1024)
+    assert omar_mix_g.shape == (N, 3, 1024)
+    assert omar_stems.shape == (N, 4, 1024)
+    np.testing.assert_allclose(np.linalg.norm(omar_mix_k, axis=-1), 1.0, atol=1e-5)
+    np.testing.assert_allclose(np.linalg.norm(omar_mix_g, axis=-1), 1.0, atol=1e-5)
+    # Inactive stem stays strictly 0.0; active stems are unit-norm
+    assert float(np.linalg.norm(omar_stems[0, 3])) == 0.0
+    assert abs(float(np.linalg.norm(omar_stems[1, 3])) - 1.0) < 1e-5
+
+
+def test_blocker3_fail_closed_missing_blocklist_and_strict_collapsed(tmp_path: Path):
+    """Missing required blocklist MUST raise FileNotFoundError; strict_collapsed=True catches collapsed artists."""
+    valid_bl = tmp_path / "bl.json"
+    valid_bl.write_text(
+        json.dumps({"audio_blocked_artists": ["50 Foot Wave", "Terminal 11"], "blocked_artists_collapsed": ["cromagnon"]}),
+        encoding="utf-8",
+    )
+    missing_bl = tmp_path / "does_not_exist.json"
+
+    with pytest.raises(FileNotFoundError, match="FAIL-CLOSED"):
+        load_blocklist_sets([valid_bl, missing_bl])
+    with pytest.raises(FileNotFoundError, match="FAIL-CLOSED"):
+        assert_zero_eval_overlap([{"stem": "a", "norm_artist": "clean"}], [valid_bl, missing_bl])
+
+    # Default strict_collapsed=True catches space-collapsed leaks ("50footwave", "terminal11", "cro-magnon")
+    for bad_art in ("50footwave", "terminal11", "cro-magnon"):
+        with pytest.raises(ZeroLeakageViolationError, match="blocked_artist_collapsed"):
+            assert_zero_eval_overlap([{"stem": "s1", "track_id": "t1", "norm_artist": bad_art}], [valid_bl])
+
+
+def test_blocker4_stage2_aligned_cf_bijection_and_zero_holdout_leak(tmp_path: Path):
+    """AlignedStage2CFDataset enforces exact orig_idx bijection (NO `% n_tracks`) and blocks held-out tracks."""
+    # Non-contiguous train orig_idx = [2, 5, 9, 14]; held-out orig_idx = [0, 1, 3, 7, 99]
+    manifest = [
+        {"local_idx": 0, "orig_idx": 2, "key": "track:2", "artist_id": 100, "chunks": ["b000002_0.opus"]},
+        {"local_idx": 1, "orig_idx": 5, "key": "track:5", "artist_id": 101, "chunks": ["b000005_0.opus"]},
+        {"local_idx": 2, "orig_idx": 9, "key": "track:9", "artist_id": 102, "chunks": ["b000009_0.opus"]},
+        {"local_idx": 3, "orig_idx": 14, "key": "track:14", "artist_id": 103, "chunks": ["b000014_0.opus"]},
+    ]
+    man_p = tmp_path / "bench_train_manifest.json"
+    man_p.write_text(json.dumps(manifest), encoding="utf-8")
+
+    s2_p = tmp_path / "stage2_cf_targets.npz"
+    np.savez(
+        s2_p,
+        orig_train_indices=np.array([2, 5, 9, 14], dtype=np.int32),
+        svd_64=np.random.randn(4, 64).astype(np.float32),
+        svd_mask=np.array([True, True, True, False]),
+    )
+    # Surgical NPZ mixes train orig_ids (2, 5, 9, 14) with held-out orig_ids (0, 3, 99)
+    surg_p = tmp_path / "surgical.npz"
+    np.savez(
+        surg_p,
+        t_ptr=np.array([0, 4, 7], dtype=np.int64),
+        t_idx=np.array([2, 99, 5, 3, 9, 14, 0], dtype=np.int32),
+        t_cnt=np.array([5, 10, 3, 8, 4, 6, 9], dtype=np.int32),
+    )
+
+    ds = AlignedStage2CFDataset(man_p, surgical_npz_path=surg_p, stage2_cf_targets_path=s2_p, blocked_orig_ids={0, 3, 99})
+    assert ds.n_dropped_unaligned_interactions == 3
+    assert ds.n_kept_aligned_interactions == 4
+
+    pairs = ds.sample_aligned_pairs(16)
+    for la, oa, ch_a, lb, ob, ch_b in zip(
+        pairs["local_a"], pairs["orig_a"], pairs["chunks_a"], pairs["local_b"], pairs["orig_b"], pairs["chunks_b"]
+    ):
+        assert manifest[la]["orig_idx"] == oa and oa not in {0, 3, 99}
+        assert manifest[lb]["orig_idx"] == ob and ob not in {0, 3, 99}
+        assert ch_a == manifest[la]["chunks"][0] and ch_b == manifest[lb]["chunks"][0]
+
+    # Must FAIL if a blocked held-out orig_idx appears in manifest!
+    with pytest.raises(Stage2AlignmentError, match="ZERO-LEAKAGE ABORT"):
+        AlignedStage2CFDataset(man_p, surgical_npz_path=surg_p, blocked_orig_ids={5})
+
+    # Must FAIL if stage2_cf_targets orig_train_indices mismatches manifest!
+    bad_s2 = tmp_path / "bad_s2.npz"
+    np.savez(bad_s2, orig_train_indices=np.array([2, 5, 9, 999], dtype=np.int32))
+    with pytest.raises(Stage2AlignmentError, match="orig_train_indices"):
+        AlignedStage2CFDataset(man_p, stage2_cf_targets_path=bad_s2)
+
+    # Also verify against real local phase7_v12 + surgical NPZ if present
+    data_root = Path("/home/q/Development/Projects/music-discovery/data")
+    real_man = data_root / "phase7_v12/local_pack/bench_train_manifest.json"
+    real_s2 = data_root / "phase7_v12/local_pack/stage2_cf_targets.npz"
+    real_surg = data_root / "wave3_hygiene/external_lb_wave3_p6_clean_surgical.npz"
+    if real_man.exists() and real_s2.exists() and real_surg.exists():
+        rds = AlignedStage2CFDataset(real_man, surgical_npz_path=real_surg, stage2_cf_targets_path=real_s2)
+        assert rds.n_tracks == 7769
+        assert rds.n_dropped_unaligned_interactions > 1_000_000  # held-out p6/R6 tracks strictly dropped!
+        rp = rds.sample_aligned_pairs(8)
+        assert len(rp["chunks_a"]) == 8
+
+
+def test_blocker5_and_6_unwrapped_ema_shm_guard_tar_eviction_and_whitener(tmp_path: Path):
+    """Verify UnwrappedModelEMA, ShmFrontendCache 8GB guard, ShmOpusCache, tar eviction, & TeacherWhitener."""
+    # 1. UnwrappedModelEMA strips `_orig_mod` wrapper (torch.compile compatibility)
+    base_m = torch.nn.Linear(8, 4)
+
+    class _FakeCompiled(torch.nn.Module):
+        def __init__(self, orig):
+            super().__init__()
+            self._orig_mod = orig
+
+    wrapped = _FakeCompiled(base_m)
+    ema = UnwrappedModelEMA(wrapped, decay=0.9)
+    assert all(not k.startswith("_orig_mod.") for k in ema.shadow.keys())
+    before_w = ema.shadow["weight"].clone()
+    with torch.no_grad():
+        base_m.weight.add_(5.0)
+    ema.update(wrapped)
+    assert all(not k.startswith("_orig_mod.") for k in ema.shadow.keys())
+    assert float((ema.shadow["weight"] - before_w).abs().max().item()) > 0.1
+
+    # 2. ShmFrontendCache refuses oversized dense fp16 allocation
+    guard_cache = ShmFrontendCache(tmp_path / "guard", max_bytes=1024)
+    with pytest.raises(MemoryError, match="ShmOpusCache"):
+        guard_cache.populate_from_arrays(np.zeros((2, 240, 144), dtype=np.float16), np.zeros((2, 144, 4), dtype=np.float16))
+
+    # 3. Real .tar streaming + ShmOpusCache decode + tar eviction in run_teacher_extraction
+    sr = 24_000
+    t = np.linspace(0.0, 16.0, 16 * sr, endpoint=False, dtype=np.float32)
+    env = 0.5 + 0.4 * np.sin(2.0 * np.pi * 0.4 * t)
+    pcm = np.stack([0.25 * env * np.sin(2.0 * np.pi * 220.0 * t), 0.25 * env * np.sin(2.0 * np.pi * 330.0 * t)], axis=1)
+    opus_p = tmp_path / "fma_000001.opus"
+    sf.write(opus_p, pcm, sr, format="OGG", subtype="OPUS")
+    src_tar = tmp_path / "src_000.tar"
+    with tarfile.open(src_tar, "w") as tf:
+        tf.add(opus_p, arcname="fma_000001.opus")
+
+    opus_cache = ShmOpusCache(tmp_path / "opus_shm", decode_workers=2)
+    assert opus_cache.load_from_tars([src_tar], allowed_keys={"fma_000001"}) == 1
+    dec = opus_cache.decode_batch(["fma_000001"], n_samples=24_000 * 3, random_crop=False)
+    assert dec.shape == (1, 2, 24_000 * 3) and torch.isfinite(dec).all()
+
+    # Streaming tar eviction during teacher extraction
+    pack_m = tmp_path / "p.jsonl"
+    mask_j = tmp_path / "m.json"
+    vb_m = tmp_path / "v.jsonl"
+    bl_j = tmp_path / "b.json"
+    row = {"track_id": "fma:000001", "stem": "fma_000001", "norm_artist": "clean", "norm_title": "t1", "shard": "s0.tar", "arcname": "fma_000001.opus"}
+    pack_m.write_text(json.dumps(row) + "\n", encoding="utf-8")
+    mask_j.write_text(json.dumps({"keep_stems": ["fma_000001"]}), encoding="utf-8")
+    vb_m.write_text("", encoding="utf-8")
+    bl_j.write_text(json.dumps({"audio_blocked_artists": ["other"]}), encoding="utf-8")
+
+    dl_tar = tmp_path / "dl_copy.tar"
+    dl_tar.write_bytes(src_tar.read_bytes())
+
+    class _MinExt:
+        def extract_batch(self, pcms):
+            B = len(pcms)
+            dyn = np.zeros((B, 16), dtype=np.float32)
+            dyn[:, 8] = -0.3
+            return {
+                "mulan": np.ones((B, 64), dtype=np.float32),
+                "clap2_mid": np.ones((B, 64), dtype=np.float32),
+                "mert_ep_alf": np.ones((B, 64), dtype=np.float32),
+                "mert_groups": np.ones((B, 3, 64), dtype=np.float32),
+                "omar_mix_k": np.ones((B, 6, 64), dtype=np.float32),
+                "omar_mix_g": np.ones((B, 3, 64), dtype=np.float32),
+                "omar_stems": np.ones((B, 4, 64), dtype=np.float32),
+                "stem_active": np.full((B, 6, 4), 0.7, dtype=np.float32),
+                "dynamics": dyn,
+            }
+
+    res_evict = run_teacher_extraction(
+        ExtractionConfig(
+            wave3_pack_manifest=str(pack_m),
+            audio_clean_mask_json=str(mask_j),
+            vocal_boost_manifest=str(vb_m),
+            blocklist_paths=(str(bl_j),),
+            work_dir=str(tmp_path / "evict_work"),
+            shard_size=4,
+            batch_size=2,
+            auto_download_metadata=False,
+            evict_downloaded_tars=True,
+            upload_to_hf=False,
+        ),
+        extractor=_MinExt(),
+        tar_downloader=lambda _hf, _dir: dl_tar,
+    )
+    assert res_evict["n_tars_evicted"] == 1
+    assert not dl_tar.exists()
+
+    # 4. Train-only TeacherWhitener removes mean + PC1 anisotropy and round-trips cleanly
+    rng = np.random.default_rng(42)
+    pc1_dir = rng.standard_normal((1, 64)).astype(np.float32)
+    pc1_dir /= np.linalg.norm(pc1_dir)
+    raw_train = (5.0 * pc1_dir + rng.normal(0.0, 0.5, size=(64, 64))).astype(np.float32)
+    raw_val = (5.0 * pc1_dir + rng.normal(0.0, 0.5, size=(32, 64))).astype(np.float32)
+    raw_n = raw_val / np.linalg.norm(raw_val, axis=-1, keepdims=True)
+    raw_cos = float((raw_n @ raw_n.T - np.eye(32)).sum() / (32 * 31))
+
+    w = TeacherWhitener(drop_pc1=True)
+    w.fit_key("omar_mix_k", raw_train)  # fit strictly on train split!
+    wp = w.save(tmp_path / "whitener.npz")
+    w2 = TeacherWhitener.load(wp)
+    white_val = w2.transform_key("omar_mix_k", raw_val)
+    white_cos = float((white_val @ white_val.T - np.eye(32)).sum() / (32 * 31))
+    assert white_cos < raw_cos - 0.5
+    np.testing.assert_allclose(np.linalg.norm(white_val, axis=-1), 1.0, atol=1e-5)

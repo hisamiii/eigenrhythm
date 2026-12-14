@@ -10,9 +10,12 @@ HARD SAFETY INVARIANTS (aligned with `scripts/run_wave2b_colab.py` & `AGENTS.md`
   3. **Warm-VM preservation on exception**: `finally:` NEVER kills a warm VM on a Python,
      pre-flight gate, or network exception (`stop_on_done=False` default; only stops named
      `-s <session>` if `completed_cleanly and stop_on_done`).
-  4. **Modular `#580` config hooks**: passes `--use-qk-norm` / `--no-qk-norm`, `--drop-ratio`,
+  4. **Payload & secret hygiene**: uploads full `src/eigenrhythm` + `scripts/` tarball, creates
+     `{REMOTE}/scripts`, bootstraps pip deps, passes `HF_TOKEN` via `0600` file (never printed),
+     and wires Stage-2 aligned pack + `--surgical-npz` args cleanly for `--stage stage2|both`.
+  5. **Modular `#580` config hooks**: passes `--use-qk-norm` / `--no-qk-norm`, `--drop-ratio`,
      `--use-block-attnres`, `--loop-upper-repeats` cleanly into `w3_train_worker.py`.
-  5. **0-CU pre-flight mode (`--dry-run`)**: prints full validated snipe + model + MFU plan with
+  6. **0-CU pre-flight mode (`--dry-run`)**: prints full validated snipe + model + MFU plan with
      ZERO Colab CLI calls.
 """
 
@@ -21,7 +24,9 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import tempfile
 import time
+from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
@@ -32,17 +37,27 @@ from eigenrhythm.audio.colab_bulk import (
     colab_balance,
     stop_named_colab_session,
 )
-from eigenrhythm.config import Config
+from eigenrhythm.config import Config, load_config
 from scripts.extract_w3_teachers_colab import (
-    DEFAULT_BACKOFF_SCHEDULE_S,
     DEFAULT_SNIPE_GPUS,
     DEFAULT_SNIPE_ROUNDS,
     HEARTBEAT_INTERVAL_S,
-    AcceleratorSpec,
+    _REPO_ROOT,
+    build_w3_payload_tarball,
+    resolve_hf_token_file,
+    snipe_colab_gpu,
     validate_snipe_plan,
 )
 
 log = logging.getLogger("train_encoder_v2_colab")
+
+TRAIN_PIP_DEPS: tuple[str, ...] = (
+    "soundfile",
+    "scipy",
+    "huggingface_hub",
+    "onnx",
+    "onnxruntime",
+)
 
 
 @dataclass
@@ -57,6 +72,8 @@ class TrainColabConfig:
     hf_repo: str = "hisamiii/eigenrhythm-cache"
     hf_teachers_prefix: str = "wave3_v2_teachers"
     hf_ckpt_prefix: str = "wave3_v2_checkpoints"
+    hf_stage2_pack_prefix: str = "phase7_v12/local_pack"
+    surgical_npz_hf_path: str = "wave3_hygiene/external_lb_wave3_p6_clean_surgical.npz"
     # Modular `#580` architecture hooks
     use_qk_norm: bool = True
     drop_ratio: float = 0.45
@@ -71,34 +88,20 @@ class TrainColabConfig:
     use_fp8: bool = False
     preflight_seconds: float = 30.0
     min_mfu_pct: float = 40.0
+    skip_bootstrap: bool = False
     poll_interval_s: float = 30.0
-
-
-def _snipe_colab_gpu(cfg: Config, dcfg: TrainColabConfig) -> AcceleratorSpec:
-    schedule = validate_snipe_plan(
-        dcfg.snipe_gpus,
-        snipe_rounds=dcfg.snipe_rounds,
-        allow_l4_after_rounds=dcfg.allow_l4_after_rounds,
-    )
-    for r_idx, round_specs in enumerate(schedule, start=1):
-        for spec in round_specs:
-            log.info("[snipe round %d/%d] trying %s on session %s ...", r_idx, len(schedule), spec.raw, dcfg.session)
-            res = _colab(cfg, spec.colab_new_args(dcfg.session), timeout=300, check=False)
-            if res.returncode == 0:
-                log.info("Sniped %s cleanly on session %s!", spec.raw, dcfg.session)
-                return spec
-            log.warning("Snipe miss %s (rc=%d): %s", spec.raw, res.returncode, (res.stderr or "")[-200:])
-        if r_idx < len(schedule):
-            delay = DEFAULT_BACKOFF_SCHEDULE_S[min(r_idx - 1, len(DEFAULT_BACKOFF_SCHEDULE_S) - 1)]
-            log.info("Round %d exhausted; sleeping %.1fs before next snipe round...", r_idx, delay)
-            time.sleep(delay)
-    raise RuntimeError(f"Failed to allocate GPU after {len(schedule)} rounds for session {dcfg.session!r}")
 
 
 def _build_remote_train_script(dcfg: TrainColabConfig) -> str:
     qk_flag = "--use-qk-norm" if dcfg.use_qk_norm else "--no-qk-norm"
     attnres_flag = "--use-block-attnres" if dcfg.use_block_attnres else ""
     fp8_flag = "--use-fp8" if dcfg.use_fp8 else ""
+    deps = " ".join(TRAIN_PIP_DEPS)
+    boot_block = "" if dcfg.skip_bootstrap else f"pip install -q --no-input {deps}\n"
+    stage2_args = (
+        f'  --stage2-pack-prefix "{dcfg.hf_stage2_pack_prefix}" \\\n'
+        f'  --surgical-npz-hf-path "{dcfg.surgical_npz_hf_path}" \\\n'
+    )
     return f"""#!/usr/bin/env bash
 set -euo pipefail
 STATUS_FILE="{REMOTE}/w3_train_status"
@@ -110,14 +113,20 @@ write_fail_status() {{
   fi
 }}
 trap write_fail_status EXIT
+if [[ -f "{REMOTE}/.hf_token" ]]; then
+  chmod 600 "{REMOTE}/.hf_token"
+  export HF_TOKEN="$(cat "{REMOTE}/.hf_token")"
+  export HUGGING_FACE_HUB_TOKEN="$HF_TOKEN"
+fi
 export PYTHONPATH="{REMOTE}/src:{REMOTE}:${{PYTHONPATH:-}}"
-python3 "{REMOTE}/w3_train_worker.py" \\
+cd "{REMOTE}"
+{boot_block}python3 "{REMOTE}/scripts/w3_train_worker.py" \\
   --stage "{dcfg.stage}" \\
   --hf-repo "{dcfg.hf_repo}" \\
   --hf-teachers-prefix "{dcfg.hf_teachers_prefix}" \\
   --hf-ckpt-prefix "{dcfg.hf_ckpt_prefix}" \\
-  --work-dir "{REMOTE}/w3_train_work" \\
-  --shm-cache-dir "/dev/shm/eigenrhythm_w3_feats" \\
+{stage2_args}  --work-dir "{REMOTE}/w3_train_work" \\
+  --shm-opus-dir "/dev/shm/eigenrhythm_w3_opus" \\
   {qk_flag} \\
   --drop-ratio {float(dcfg.drop_ratio)} \\
   {attnres_flag} \\
@@ -134,7 +143,61 @@ echo "OK" > "$STATUS_FILE"
 """
 
 
-def run_train_colab(dcfg: TrainColabConfig, *, dry_run: bool = False) -> dict:
+def upload_train_payload(
+    cfg: Config,
+    dcfg: TrainColabConfig,
+    stage_dir: Path,
+    *,
+    colab_fn: Callable[..., str] = _colab,
+    exec_fn: Callable[..., str] = _exec_retry,
+    repo_root: Path = _REPO_ROOT,
+) -> Path:
+    """Pack and upload `src/eigenrhythm` + `scripts/`, train launcher, and `.hf_token` cleanly."""
+    stage_dir.mkdir(parents=True, exist_ok=True)
+    tar_local = build_w3_payload_tarball(
+        stage_dir / "w3_train_payload.tar.gz",
+        script_names=("w3_train_worker.py", "w3_teacher_worker.py", "clean_wave3_data.py"),
+        repo_root=repo_root,
+    )
+    launcher_local = stage_dir / "launch_w3_train.sh"
+    launcher_local.write_text(_build_remote_train_script(dcfg), encoding="utf-8")
+
+    colab_fn(cfg, "upload", "-s", dcfg.session, str(tar_local), f"{REMOTE}/w3_train_payload.tar.gz", timeout=300)
+    colab_fn(cfg, "upload", "-s", dcfg.session, str(launcher_local), f"{REMOTE}/launch_w3_train.sh", timeout=120)
+
+    tok_src = resolve_hf_token_file(cfg, stage_dir)
+    if tok_src is not None:
+        colab_fn(cfg, "upload", "-s", dcfg.session, str(tok_src), f"{REMOTE}/.hf_token", timeout=120)
+
+    unpack_code = (
+        "import os, pathlib, sys, tarfile\n"
+        f"pathlib.Path('{REMOTE}/scripts').mkdir(parents=True, exist_ok=True)\n"
+        f"with tarfile.open('{REMOTE}/w3_train_payload.tar.gz', 'r:gz') as tf:\n"
+        f"    tf.extractall('{REMOTE}')\n"
+        f"if os.path.isfile('{REMOTE}/.hf_token'):\n"
+        f"    os.chmod('{REMOTE}/.hf_token', 0o600)\n"
+        f"sys.path.insert(0, '{REMOTE}/src')\n"
+        f"sys.path.insert(0, '{REMOTE}')\n"
+        "import eigenrhythm.encoder_v2.model as _m\n"
+        "import scripts.w3_train_worker as _w\n"
+        "print('PAYLOAD_OK', bool(_m), bool(_w))\n"
+    )
+    exec_fn(cfg, dcfg.session, unpack_code, timeout=180)
+    return tar_local
+
+
+def run_train_colab(
+    dcfg: TrainColabConfig,
+    *,
+    cfg: Config | None = None,
+    dry_run: bool = False,
+    colab_fn: Callable[..., str] = _colab,
+    exec_fn: Callable[..., str] = _exec_retry,
+    balance_fn: Callable[[Config], tuple[float | None, int | None]] = colab_balance,
+    stop_fn: Callable[[Config, str], tuple[str, float | None, int | None]] = stop_named_colab_session,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    repo_root: Path = _REPO_ROOT,
+) -> dict:
     """Validate plan (0 CU in dry_run) or dispatch detached high-MFU training to Colab."""
     schedule = validate_snipe_plan(
         dcfg.snipe_gpus,
@@ -155,38 +218,55 @@ def run_train_colab(dcfg: TrainColabConfig, *, dry_run: bool = False) -> dict:
             "use_block_attnres": bool(dcfg.use_block_attnres),
             "loop_upper_repeats": int(dcfg.loop_upper_repeats),
         },
+        "stage2_pack": {
+            "hf_stage2_pack_prefix": dcfg.hf_stage2_pack_prefix,
+            "surgical_npz_hf_path": dcfg.surgical_npz_hf_path,
+        },
         "config": asdict(dcfg),
     }
     if dry_run:
         return plan
 
-    cfg = Config.load()
-    pre_bal = colab_balance(cfg)
+    resolved_cfg = cfg if cfg is not None else load_config()
+    pre_bal = balance_fn(resolved_cfg)
     log.info("Pre-launch Colab balance: %s", pre_bal)
 
     if not dcfg.reuse_session:
-        _snipe_colab_gpu(cfg, dcfg)
+        spec = snipe_colab_gpu(
+            resolved_cfg,
+            session=dcfg.session,
+            snipe_gpus=dcfg.snipe_gpus,
+            snipe_rounds=dcfg.snipe_rounds,
+            allow_l4_after_rounds=dcfg.allow_l4_after_rounds,
+            colab_fn=colab_fn,
+            sleep_fn=sleep_fn,
+        )
+        plan["sniped_gpu"] = spec.raw
 
     completed_cleanly = False
     try:
-        repo_root = Path(__file__).resolve().parent.parent
-        worker_local = repo_root / "scripts" / "w3_train_worker.py"
-        _colab(cfg, ["upload", "-s", dcfg.session, str(worker_local), f"{REMOTE}/w3_train_worker.py"], timeout=120)
+        with tempfile.TemporaryDirectory(prefix="w3_train_stage_") as td:
+            upload_train_payload(
+                resolved_cfg,
+                dcfg,
+                Path(td),
+                colab_fn=colab_fn,
+                exec_fn=exec_fn,
+                repo_root=repo_root,
+            )
 
-        launch_sh = _build_remote_train_script(dcfg)
         launch_code = (
             "from pathlib import Path; import subprocess\n"
-            f"Path('{REMOTE}/launch_w3_train.sh').write_text({launch_sh!r})\n"
             f"p = subprocess.Popen(['bash', '{REMOTE}/launch_w3_train.sh'], "
             f"stdout=open('{REMOTE}/w3_train.log', 'w'), stderr=subprocess.STDOUT, start_new_session=True)\n"
             f"Path('{REMOTE}/w3_train.pid').write_text(str(p.pid))\n"
             "print('LAUNCHED_PID', p.pid)\n"
         )
-        _exec_retry(cfg, dcfg.session, launch_code, timeout=120)
+        exec_fn(resolved_cfg, dcfg.session, launch_code, timeout=120)
 
         last_hb = time.monotonic()
         while True:
-            time.sleep(float(dcfg.poll_interval_s))
+            sleep_fn(float(dcfg.poll_interval_s))
             now = time.monotonic()
             hb_stmt = "print('w3-train-heartbeat')" if (now - last_hb) >= HEARTBEAT_INTERVAL_S else ""
             if hb_stmt:
@@ -206,7 +286,7 @@ def run_train_colab(dcfg: TrainColabConfig, *, dry_run: bool = False) -> dict:
                 "    except OSError:\n"
                 "        print('DEAD_NO_STATUS::' + str(pid))\n"
             )
-            out = _exec_retry(cfg, dcfg.session, poll_code, timeout=120)
+            out = exec_fn(resolved_cfg, dcfg.session, poll_code, timeout=120)
             if "STATUS::OK" in out:
                 completed_cleanly = True
                 break
@@ -218,7 +298,7 @@ def run_train_colab(dcfg: TrainColabConfig, *, dry_run: bool = False) -> dict:
     finally:
         # HARD INVARIANT: NEVER kill a warm VM on Python/worker exception; NEVER call `colab stop --all`
         if completed_cleanly and dcfg.stop_on_done:
-            stop_named_colab_session(cfg, dcfg.session)
+            stop_fn(resolved_cfg, dcfg.session)
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -233,6 +313,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--hf-repo", default="hisamiii/eigenrhythm-cache")
     p.add_argument("--hf-teachers-prefix", default="wave3_v2_teachers")
     p.add_argument("--hf-ckpt-prefix", default="wave3_v2_checkpoints")
+    p.add_argument("--stage2-pack-prefix", default="phase7_v12/local_pack")
+    p.add_argument("--surgical-npz-hf-path", default="wave3_hygiene/external_lb_wave3_p6_clean_surgical.npz")
     # Modular `#580` config hooks
     p.add_argument("--use-qk-norm", dest="use_qk_norm", action="store_true", default=True)
     p.add_argument("--no-qk-norm", dest="use_qk_norm", action="store_false")
@@ -248,6 +330,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--use-fp8", action="store_true", default=False)
     p.add_argument("--preflight-seconds", type=float, default=30.0)
     p.add_argument("--min-mfu-pct", type=float, default=40.0)
+    p.add_argument("--skip-bootstrap", action="store_true")
     p.add_argument("--dry-run", action="store_true")
     return p.parse_args(argv)
 
@@ -267,6 +350,8 @@ def main(argv: list[str] | None = None) -> int:
         hf_repo=args.hf_repo,
         hf_teachers_prefix=args.hf_teachers_prefix,
         hf_ckpt_prefix=args.hf_ckpt_prefix,
+        hf_stage2_pack_prefix=args.stage2_pack_prefix,
+        surgical_npz_hf_path=args.surgical_npz_hf_path,
         use_qk_norm=args.use_qk_norm,
         drop_ratio=args.drop_ratio,
         use_block_attnres=args.use_block_attnres,
@@ -279,6 +364,7 @@ def main(argv: list[str] | None = None) -> int:
         use_fp8=args.use_fp8,
         preflight_seconds=args.preflight_seconds,
         min_mfu_pct=args.min_mfu_pct,
+        skip_bootstrap=args.skip_bootstrap,
     )
     res = run_train_colab(dcfg, dry_run=args.dry_run)
     print(json.dumps(res, indent=2))

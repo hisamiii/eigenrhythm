@@ -809,6 +809,21 @@ def in_raw_audio_parity_tail(
 # ---------------------------------------------------------------------------
 
 
+class UnwrappedModelEMA(ModelEMA):
+    """`ModelEMA` that always unwraps `torch.compile`'s `_orig_mod` so shadow keys never duplicate."""
+
+    def __init__(self, model: nn.Module, *, decay: float = 0.999):
+        super().__init__(getattr(model, "_orig_mod", model), decay=decay)
+
+    @torch.no_grad()
+    def update(self, model: nn.Module) -> float:
+        return super().update(getattr(model, "_orig_mod", model))
+
+    @torch.no_grad()
+    def copy_to(self, model: nn.Module) -> None:
+        super().copy_to(getattr(model, "_orig_mod", model))
+
+
 def build_v2_adamw(
     model: EncoderV2Base,
     criterion: nn.Module | None,
@@ -872,7 +887,7 @@ def stage1_v2_train_step(
     if scheduler is not None:
         scheduler.step()
     if ema is not None:
-        metrics["ema_decay"] = float(ema.update(model))
+        metrics["ema_decay"] = float(ema.update(getattr(model, "_orig_mod", model)))
     return metrics
 
 
@@ -1058,6 +1073,7 @@ __all__ = [
     "FeatureSpecAugment",
     "ModelEMA",
     "SpecAugmentConfig",
+    "UnwrappedModelEMA",
     "build_v2_adamw",
     "build_wsd_lr_lambda",
     "build_wsd_scheduler",

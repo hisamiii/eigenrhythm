@@ -10,8 +10,10 @@ HARD SAFETY INVARIANTS (aligned with `scripts/run_wave2b_colab.py` & `AGENTS.md`
   3. **Warm-VM preservation on exception**: `finally:` NEVER stops the Colab VM on a Python,
      worker, or network exception (`stop_on_done=False` default; only stops named `-s <session>`
      when `completed_cleanly and stop_on_done`).
-  4. **0-CU pre-flight mode (`--dry-run`)**: validates snipe plan, union manifests, and zero-leakage
-     blocklists locally with ZERO Colab CLI invocations.
+  4. **Payload & secret hygiene**: packs full `src/eigenrhythm` + `scripts/` tarball, extracts
+     cleanly into `/content`, bootstraps pip deps, and transfers HF token strictly via a `0600`
+     file (`export HF_TOKEN="$(cat /content/.hf_token)"`, never printed or passed on CLI args).
+  5. **0-CU pre-flight mode (`--dry-run`)**: validates snipe plan with ZERO Colab CLI calls.
 """
 
 from __future__ import annotations
@@ -19,7 +21,11 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import os
+import tarfile
+import tempfile
 import time
+from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
@@ -30,7 +36,7 @@ from eigenrhythm.audio.colab_bulk import (
     colab_balance,
     stop_named_colab_session,
 )
-from eigenrhythm.config import Config
+from eigenrhythm.config import Config, load_config
 
 log = logging.getLogger("extract_w3_teachers_colab")
 
@@ -39,6 +45,18 @@ FORBIDDEN_ALWAYS_GPUS: tuple[str, ...] = ("T4",)
 DEFAULT_SNIPE_ROUNDS = 6
 DEFAULT_BACKOFF_SCHEDULE_S: tuple[float, ...] = (15.0, 30.0, 45.0, 60.0, 90.0, 120.0)
 HEARTBEAT_INTERVAL_S = 150.0
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+
+TEACHER_PIP_DEPS: tuple[str, ...] = (
+    "soundfile",
+    "scipy",
+    "huggingface_hub",
+    "transformers",
+    "open_clip_torch",
+    "demucs",
+    "muq",
+    "omar-rq",
+)
 
 
 @dataclass(frozen=True)
@@ -70,7 +88,7 @@ class TeacherColabConfig:
     reuse_session: bool = False
     snipe_gpus: tuple[str, ...] = DEFAULT_SNIPE_GPUS
     snipe_rounds: int = DEFAULT_SNIPE_ROUNDS
-    allow_l4_after_rounds: int = 0  # 0 = NEVER allow L4; >=2 = only after N rounds of G4/A100/H100
+    allow_l4_after_rounds: int = 0
     stop_on_done: bool = False  # NEVER kill warm VM unless explicitly requested & completed cleanly
     hf_repo: str = "hisamiii/eigenrhythm-cache"
     hf_out_prefix: str = "wave3_v2_teachers"
@@ -78,6 +96,7 @@ class TeacherColabConfig:
     batch_size: int = 16
     clip_seconds: float = 15.0
     max_shards: int | None = None
+    skip_bootstrap: bool = False
     poll_interval_s: float = 30.0
 
 
@@ -87,13 +106,7 @@ def validate_snipe_plan(
     snipe_rounds: int = DEFAULT_SNIPE_ROUNDS,
     allow_l4_after_rounds: int = 0,
 ) -> list[list[AcceleratorSpec]]:
-    """Validate GPU snipe constraints and expand per-round accelerator schedule.
-
-    Hard invariants:
-      - `T4` is forbidden in every round.
-      - `L4` is STRICTLY FORBIDDEN in primary `snipe_gpus` and in Round 1.
-      - If `allow_l4_after_rounds > 0`, it MUST be `>= 2` so round 1 never touches `L4`.
-    """
+    """Validate GPU snipe constraints and expand per-round accelerator schedule."""
     if int(snipe_rounds) < 1:
         raise ValueError(f"snipe_rounds must be >= 1, got {snipe_rounds}")
     if int(allow_l4_after_rounds) == 1:
@@ -119,29 +132,95 @@ def validate_snipe_plan(
     return schedule
 
 
-def _snipe_colab_gpu(cfg: Config, dcfg: TeacherColabConfig) -> AcceleratorSpec:
+def build_w3_payload_tarball(
+    dst_tar_gz: str | Path,
+    *,
+    script_names: tuple[str, ...],
+    repo_root: Path = _REPO_ROOT,
+) -> Path:
+    """Pack full `src/eigenrhythm` + required `scripts/*.py` cleanly into a `.tar.gz` archive."""
+    dst = Path(dst_tar_gz)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    src_pkg = repo_root / "src" / "eigenrhythm"
+    if not src_pkg.is_dir():
+        raise FileNotFoundError(f"Missing package directory: {src_pkg}")
+
+    def _tar_filter(ti: tarfile.TarInfo) -> tarfile.TarInfo | None:
+        parts = Path(ti.name).parts
+        if "__pycache__" in parts or ti.name.endswith(".pyc") or ti.name.endswith(".pyo"):
+            return None
+        return ti
+
+    tmp = dst.with_name(f".tmp_{os.getpid()}_{dst.name}")
+    with tarfile.open(tmp, "w:gz") as tf:
+        tf.add(src_pkg, arcname="src/eigenrhythm", filter=_tar_filter)
+        for sname in script_names:
+            sp = repo_root / "scripts" / sname
+            if not sp.is_file():
+                raise FileNotFoundError(f"Missing script for remote payload: {sp}")
+            tf.add(sp, arcname=f"scripts/{sname}", filter=_tar_filter)
+    os.replace(tmp, dst)
+    return dst
+
+
+def resolve_hf_token_file(cfg: Config, stage_dir: Path) -> Path | None:
+    """Resolve HF token file path without ever printing or passing the secret on CLI args."""
+    cfg_tok = cfg.get("hf.token_file") or cfg.get("huggingface.token_file")
+    if cfg_tok:
+        p = Path(str(cfg_tok)).expanduser()
+        if p.is_file():
+            return p
+    if os.environ.get("HF_TOKEN"):
+        tmp = stage_dir / ".hf_token_upload"
+        tmp.write_text(os.environ["HF_TOKEN"].strip(), encoding="utf-8")
+        os.chmod(tmp, 0o600)
+        return tmp
+    default_hf = Path.home() / ".cache" / "huggingface" / "token"
+    if default_hf.is_file():
+        return default_hf
+    return None
+
+
+def snipe_colab_gpu(
+    cfg: Config,
+    *,
+    session: str,
+    snipe_gpus: tuple[str, ...],
+    snipe_rounds: int,
+    allow_l4_after_rounds: int = 0,
+    colab_fn: Callable[..., str] = _colab,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> AcceleratorSpec:
+    """Multi-round GPU snipe using real variadic `_colab(cfg, *args, check=True, timeout=300)`."""
     schedule = validate_snipe_plan(
-        dcfg.snipe_gpus,
-        snipe_rounds=dcfg.snipe_rounds,
-        allow_l4_after_rounds=dcfg.allow_l4_after_rounds,
+        snipe_gpus,
+        snipe_rounds=snipe_rounds,
+        allow_l4_after_rounds=allow_l4_after_rounds,
     )
     for r_idx, round_specs in enumerate(schedule, start=1):
         for spec in round_specs:
-            log.info("[snipe round %d/%d] trying %s on session %s ...", r_idx, len(schedule), spec.raw, dcfg.session)
-            res = _colab(cfg, spec.colab_new_args(dcfg.session), timeout=300, check=False)
-            if res.returncode == 0:
-                log.info("Sniped %s cleanly on session %s!", spec.raw, dcfg.session)
+            log.info("[snipe round %d/%d] trying %s on session %s ...", r_idx, len(schedule), spec.raw, session)
+            try:
+                colab_fn(cfg, *spec.colab_new_args(session), check=True, timeout=300)
+                log.info("Sniped %s cleanly on session %s!", spec.raw, session)
                 return spec
-            log.warning("Snipe miss %s (rc=%d): %s", spec.raw, res.returncode, (res.stderr or "")[-200:])
+            except RuntimeError as exc:
+                log.warning("Snipe miss %s: %s", spec.raw, str(exc)[-240:])
         if r_idx < len(schedule):
             delay = DEFAULT_BACKOFF_SCHEDULE_S[min(r_idx - 1, len(DEFAULT_BACKOFF_SCHEDULE_S) - 1)]
             log.info("Round %d exhausted; sleeping %.1fs before next snipe round...", r_idx, delay)
-            time.sleep(delay)
-    raise RuntimeError(f"Failed to allocate GPU after {len(schedule)} rounds for session {dcfg.session!r}")
+            sleep_fn(delay)
+    raise RuntimeError(f"Failed to allocate GPU after {len(schedule)} rounds for session {session!r}")
 
 
 def _build_remote_launch_script(dcfg: TeacherColabConfig) -> str:
-    max_sh = f"--max-shards {dcfg.max_shards}" if dcfg.max_shards is not None else ""
+    max_sh = f"--max-shards {int(dcfg.max_shards)}" if dcfg.max_shards is not None else ""
+    deps = " ".join(TEACHER_PIP_DEPS)
+    boot_block = (
+        ""
+        if dcfg.skip_bootstrap
+        else f'pip install -q --no-input {deps}\n'
+    )
     return f"""#!/usr/bin/env bash
 set -euo pipefail
 STATUS_FILE="{REMOTE}/w3_teachers_status"
@@ -153,8 +232,14 @@ write_fail_status() {{
   fi
 }}
 trap write_fail_status EXIT
+if [[ -f "{REMOTE}/.hf_token" ]]; then
+  chmod 600 "{REMOTE}/.hf_token"
+  export HF_TOKEN="$(cat "{REMOTE}/.hf_token")"
+  export HUGGING_FACE_HUB_TOKEN="$HF_TOKEN"
+fi
 export PYTHONPATH="{REMOTE}/src:{REMOTE}:${{PYTHONPATH:-}}"
-python3 "{REMOTE}/w3_teacher_worker.py" \\
+cd "{REMOTE}"
+{boot_block}python3 "{REMOTE}/scripts/w3_teacher_worker.py" \\
   --hf-repo "{dcfg.hf_repo}" \\
   --hf-out-prefix "{dcfg.hf_out_prefix}" \\
   --shard-size {int(dcfg.shard_size)} \\
@@ -166,7 +251,61 @@ echo "OK" > "$STATUS_FILE"
 """
 
 
-def run_extract_colab(dcfg: TeacherColabConfig, *, dry_run: bool = False) -> dict:
+def upload_teacher_payload(
+    cfg: Config,
+    dcfg: TeacherColabConfig,
+    stage_dir: Path,
+    *,
+    colab_fn: Callable[..., str] = _colab,
+    exec_fn: Callable[..., str] = _exec_retry,
+    repo_root: Path = _REPO_ROOT,
+) -> Path:
+    """Pack and upload `src/eigenrhythm` + `scripts/`, launcher script, and `.hf_token` cleanly."""
+    stage_dir.mkdir(parents=True, exist_ok=True)
+    tar_local = build_w3_payload_tarball(
+        stage_dir / "w3_teachers_payload.tar.gz",
+        script_names=("w3_teacher_worker.py", "clean_wave3_data.py"),
+        repo_root=repo_root,
+    )
+    launcher_local = stage_dir / "launch_w3_teachers.sh"
+    launcher_local.write_text(_build_remote_launch_script(dcfg), encoding="utf-8")
+
+    colab_fn(cfg, "upload", "-s", dcfg.session, str(tar_local), f"{REMOTE}/w3_teachers_payload.tar.gz", timeout=300)
+    colab_fn(cfg, "upload", "-s", dcfg.session, str(launcher_local), f"{REMOTE}/launch_w3_teachers.sh", timeout=120)
+
+    tok_src = resolve_hf_token_file(cfg, stage_dir)
+    if tok_src is not None:
+        colab_fn(cfg, "upload", "-s", dcfg.session, str(tok_src), f"{REMOTE}/.hf_token", timeout=120)
+
+    unpack_code = (
+        "import os, pathlib, sys, tarfile\n"
+        f"pathlib.Path('{REMOTE}/scripts').mkdir(parents=True, exist_ok=True)\n"
+        f"with tarfile.open('{REMOTE}/w3_teachers_payload.tar.gz', 'r:gz') as tf:\n"
+        f"    tf.extractall('{REMOTE}')\n"
+        f"if os.path.isfile('{REMOTE}/.hf_token'):\n"
+        f"    os.chmod('{REMOTE}/.hf_token', 0o600)\n"
+        f"sys.path.insert(0, '{REMOTE}/src')\n"
+        f"sys.path.insert(0, '{REMOTE}')\n"
+        "import eigenrhythm.encoder_v2.model as _m\n"
+        "import scripts.w3_teacher_worker as _w\n"
+        "print('PAYLOAD_OK', bool(_m), bool(_w))\n"
+    )
+    exec_fn(cfg, dcfg.session, unpack_code, timeout=180)
+    return tar_local
+
+
+def run_extract_colab(
+    dcfg: TeacherColabConfig,
+    *,
+    cfg: Config | None = None,
+    dry_run: bool = False,
+    colab_fn: Callable[..., str] = _colab,
+    exec_fn: Callable[..., str] = _exec_retry,
+    balance_fn: Callable[[Config], tuple[float | None, int | None]] = colab_balance,
+    stop_fn: Callable[[Config, str], tuple[str, float | None, int | None]] = stop_named_colab_session,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    repo_root: Path = _REPO_ROOT,
+) -> dict:
     """Validate plan (0 CU in dry_run) or dispatch detached teacher extraction to Colab."""
     schedule = validate_snipe_plan(
         dcfg.snipe_gpus,
@@ -186,35 +325,46 @@ def run_extract_colab(dcfg: TeacherColabConfig, *, dry_run: bool = False) -> dic
     if dry_run:
         return plan
 
-    cfg = Config.load()
-    pre_bal = colab_balance(cfg)
+    resolved_cfg = cfg if cfg is not None else load_config()
+    pre_bal = balance_fn(resolved_cfg)
     log.info("Pre-launch Colab balance: %s", pre_bal)
 
     if not dcfg.reuse_session:
-        _snipe_colab_gpu(cfg, dcfg)
+        spec = snipe_colab_gpu(
+            resolved_cfg,
+            session=dcfg.session,
+            snipe_gpus=dcfg.snipe_gpus,
+            snipe_rounds=dcfg.snipe_rounds,
+            allow_l4_after_rounds=dcfg.allow_l4_after_rounds,
+            colab_fn=colab_fn,
+            sleep_fn=sleep_fn,
+        )
+        plan["sniped_gpu"] = spec.raw
 
     completed_cleanly = False
     try:
-        repo_root = Path(__file__).resolve().parent.parent
-        worker_local = repo_root / "scripts" / "w3_teacher_worker.py"
-        hygiene_local = repo_root / "scripts" / "clean_wave3_data.py"
-        _colab(cfg, ["upload", "-s", dcfg.session, str(worker_local), f"{REMOTE}/w3_teacher_worker.py"], timeout=120)
-        _colab(cfg, ["upload", "-s", dcfg.session, str(hygiene_local), f"{REMOTE}/scripts/clean_wave3_data.py"], timeout=120)
+        with tempfile.TemporaryDirectory(prefix="w3_teacher_stage_") as td:
+            upload_teacher_payload(
+                resolved_cfg,
+                dcfg,
+                Path(td),
+                colab_fn=colab_fn,
+                exec_fn=exec_fn,
+                repo_root=repo_root,
+            )
 
-        launch_sh = _build_remote_launch_script(dcfg)
         launch_code = (
             "from pathlib import Path; import subprocess\n"
-            f"Path('{REMOTE}/launch_w3_teachers.sh').write_text({launch_sh!r})\n"
             f"p = subprocess.Popen(['bash', '{REMOTE}/launch_w3_teachers.sh'], "
             f"stdout=open('{REMOTE}/w3_teachers.log', 'w'), stderr=subprocess.STDOUT, start_new_session=True)\n"
             f"Path('{REMOTE}/w3_teachers.pid').write_text(str(p.pid))\n"
             "print('LAUNCHED_PID', p.pid)\n"
         )
-        _exec_retry(cfg, dcfg.session, launch_code, timeout=120)
+        exec_fn(resolved_cfg, dcfg.session, launch_code, timeout=120)
 
         last_hb = time.monotonic()
         while True:
-            time.sleep(float(dcfg.poll_interval_s))
+            sleep_fn(float(dcfg.poll_interval_s))
             now = time.monotonic()
             hb_stmt = "print('w3-teachers-heartbeat')" if (now - last_hb) >= HEARTBEAT_INTERVAL_S else ""
             if hb_stmt:
@@ -234,7 +384,7 @@ def run_extract_colab(dcfg: TeacherColabConfig, *, dry_run: bool = False) -> dic
                 "    except OSError:\n"
                 "        print('DEAD_NO_STATUS::' + str(pid))\n"
             )
-            out = _exec_retry(cfg, dcfg.session, poll_code, timeout=120)
+            out = exec_fn(resolved_cfg, dcfg.session, poll_code, timeout=120)
             if "STATUS::OK" in out:
                 completed_cleanly = True
                 break
@@ -246,7 +396,7 @@ def run_extract_colab(dcfg: TeacherColabConfig, *, dry_run: bool = False) -> dic
     finally:
         # HARD INVARIANT: NEVER kill a warm VM on Python/worker exception; NEVER call `colab stop --all`
         if completed_cleanly and dcfg.stop_on_done:
-            stop_named_colab_session(cfg, dcfg.session)
+            stop_fn(resolved_cfg, dcfg.session)
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -263,6 +413,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--batch-size", type=int, default=16)
     p.add_argument("--clip-seconds", type=float, default=15.0)
     p.add_argument("--max-shards", type=int, default=None)
+    p.add_argument("--skip-bootstrap", action="store_true")
     p.add_argument("--dry-run", action="store_true")
     return p.parse_args(argv)
 
@@ -284,6 +435,7 @@ def main(argv: list[str] | None = None) -> int:
         batch_size=args.batch_size,
         clip_seconds=args.clip_seconds,
         max_shards=args.max_shards,
+        skip_bootstrap=args.skip_bootstrap,
     )
     res = run_extract_colab(dcfg, dry_run=args.dry_run)
     print(json.dumps(res, indent=2))
