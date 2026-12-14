@@ -223,7 +223,7 @@ def test_remote_launcher_script_has_pid_trap_bootstrap_hf_auth_and_phase7_only()
     assert "--data-dir /content/data_cache" in sh
     assert "--batch-size 24" in sh
     assert "phase7_v12" in sh
-    assert "allow_patterns=[f\"{pref}/*\"]" in sh or "allow_patterns=[f'{pref}/*']" in sh
+    assert "local_pack/*" in sh and "wave2b_inputs/*" in sh and "whiteners_v12.npz" in sh
     assert ".hf_token" in sh and "chmod 600" in sh
     assert "import eigenrhythm.bench.eval_harness, wave2b_remote_worker" in sh
 
@@ -766,3 +766,75 @@ def test_end_to_end_dry_run_passes_on_cpu_under_15s(tmp_path: Path) -> None:
         assert loaded["probe_id"] == pid
 
     assert (tmp_path / "dry_out" / "wave2b_summary.json").exists()
+
+
+def test_phase7_v12_remote_schema_and_clap2_sequential_blocks(tmp_path: Path) -> None:
+    import soundfile as sf
+    import torch.nn as nn
+    from wave2b_remote_worker import _find_clap2_blocks, discover_a43_stereo44k_pack
+
+    # 1. Verify actual HF phase7_v12/local_pack schema (bench_train_manifest, _w stems, svd_256/64, clap2_comp/inv)
+    pack_dir = tmp_path / "phase7_v12" / "local_pack"
+    ckpt_dir = tmp_path / "phase7_v12" / "checkpoints"
+    audio_dir = pack_dir / "audio"
+    audio_dir.mkdir(parents=True)
+    ckpt_dir.mkdir(parents=True)
+
+    rng = np.random.default_rng(11)
+    manifest = []
+    for i in range(6):
+        wav = (rng.standard_normal((24_000, 1)) * 0.1).astype(np.float32)
+        sf.write(str(audio_dir / f"b{i:06d}_0.wav"), wav, 24_000)
+        sf.write(str(audio_dir / f"b{i:06d}_1.wav"), wav, 24_000)
+        manifest.append({"local_idx": i, "key": f"track:{i}", "artist_id": i // 2, "chunks": [f"b{i:06d}_0.wav", f"b{i:06d}_1.wav"]})
+    (pack_dir / "bench_train_manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    np.savez(
+        pack_dir / "bench_teachers_core.npz",
+        mulan=rng.standard_normal((6, 2, 512)).astype(np.float32),
+        clap2_l=rng.standard_normal((6, 2, 960)).astype(np.float32),
+        mert_330m=rng.standard_normal((6, 2, 3, 1024)).astype(np.float32),
+        stem_active=np.ones((6, 2, 4), dtype=np.bool_),
+        dynamics=rng.standard_normal((6, 2, 16)).astype(np.float32),
+    )
+    np.save(pack_dir / "bench_omar_temporal.npy", rng.standard_normal((6, 2, 6, 3, 1024)).astype(np.float16))
+    np.save(pack_dir / "bench_omar_stems_w.npy", rng.standard_normal((6, 2, 4, 3, 1024)).astype(np.float16))
+    np.savez(
+        pack_dir / "stage2_cf_targets.npz",
+        svd_256=rng.standard_normal((6, 256)).astype(np.float32),
+        svd_64=rng.standard_normal((6, 64)).astype(np.float32),
+        svd_mask=np.ones(6, dtype=np.bool_),
+        track_artist_id=np.array([0, 0, 1, 1, 2, 2], dtype=np.int32),
+    )
+    np.savez(
+        ckpt_dir / "whiteners_v12.npz",
+        clap2_mean=np.zeros((1, 960), dtype=np.float64),
+        clap2_comp=rng.standard_normal((960, 512)).astype(np.float64),
+        clap2_inv=np.ones((1, 512), dtype=np.float64),
+    )
+
+    ds = Phase7V12ArrayDataset(pack_dir, audio_dir, np.arange(6), chunk_samples=24_000, min_matched=6, concat_chunks=True)
+    assert ds.available_teacher_keys() == {
+        "cf", "cf_svd", "clap2", "dynamics", "mert_groups", "mulan", "omar_mix", "omar_stems", "stem_active", "trajectory"
+    }
+    item = ds[0]
+    assert item["teachers"]["clap2"].shape == (512,)
+    assert item["teachers"]["cf"].shape == (256,)
+    assert item["teachers"]["cf_svd"].shape == (64,)
+    assert item["teachers"]["trajectory"].shape == (6,)
+
+    # 2. Verify `_find_clap2_blocks` finds 12-layer `nn.Sequential` under `audio.encoder.vit.blocks`
+    dummy_clap = nn.Module()
+    dummy_clap.audio = nn.Module()
+    dummy_clap.audio.encoder = nn.Module()
+    dummy_clap.audio.encoder.vit = nn.Module()
+    dummy_clap.audio.encoder.vit.blocks = nn.Sequential(*[nn.Identity() for _ in range(12)])
+    found_blocks = _find_clap2_blocks(dummy_clap)
+    assert found_blocks is dummy_clap.audio.encoder.vit.blocks and len(found_blocks) == 12
+
+    # 3. Verify `discover_a43_stereo44k_pack` detects 44.1 kHz stereo pack
+    a43_dir = tmp_path / "wave2b_inputs" / "a43_stereo44k"
+    (a43_dir / "audio").mkdir(parents=True)
+    np.savez(a43_dir / "a43_teachers.npz", keys=np.array(["c000001"]))
+    sf.write(str(a43_dir / "audio" / "c000001.wav"), np.zeros((44_100, 2), dtype=np.float32), 44_100)
+    a43_found = discover_a43_stereo44k_pack(tmp_path)
+    assert a43_found is not None and a43_found[2] == 44_100
