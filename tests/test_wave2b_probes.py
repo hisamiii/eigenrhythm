@@ -57,6 +57,7 @@ from wave2b_remote_worker import (  # noqa: E402
     HF_CACHE_REPO,
     HF_WAVE2B_PREFIX,
     PROBE_ORDER,
+    PROMOTE_THRESHOLDS,
     AttentiveMultilayerFusion,
     BlockAttnResNanoEncoder,
     DiffV2NanoEncoder,
@@ -69,11 +70,13 @@ from wave2b_remote_worker import (  # noqa: E402
     NanoMultiCropAggNet,
     ProbeSkippedError,
     WorkerConfig,
+    _extract_clean_multi_crops,
     _full_head_distill_loss,
     _make_synthetic_batch,
     _make_synthetic_teacher_probe_data,
     apply_ep_alf_frozen_np,
     apply_whitener,
+    discover_real_distill_shards,
     evaluate_frozen_embedding_probe,
     fit_train_only_ridge_probe,
     fit_train_only_whitener,
@@ -210,7 +213,7 @@ def test_remote_payload_tarball_unpacks_and_imports_in_isolated_dir(tmp_path: Pa
     assert "ISOLATED_IMPORT_OK" in proc.stdout
 
 
-def test_remote_launcher_script_has_pid_trap_bootstrap_and_data_dir() -> None:
+def test_remote_launcher_script_has_pid_trap_bootstrap_hf_auth_and_phase7_only() -> None:
     dcfg = Wave2BDriverConfig(run_id="r42", remote_data_dir="/content/data_cache")
     sh = build_remote_launcher_script(dcfg)
     assert "/content/worker.pid" in sh
@@ -218,8 +221,39 @@ def test_remote_launcher_script_has_pid_trap_bootstrap_and_data_dir() -> None:
     assert "/content/status" in sh
     assert "--data-dir /content/data_cache" in sh
     assert "phase7_v12" in sh
-    assert "wave3_pack" in sh
+    assert "allow_patterns=[f\"{pref}/*\"]" in sh or "allow_patterns=[f'{pref}/*']" in sh
+    assert ".hf_token" in sh and "chmod 600" in sh
     assert "import eigenrhythm.bench.eval_harness, wave2b_remote_worker" in sh
+
+
+def test_discover_real_distill_shards_rejects_audio_only_and_wave3_tars(tmp_path: Path) -> None:
+    # Audio-only wave3_pack tar must NEVER be selected
+    w3 = tmp_path / "wave3_pack" / "audio_shards"
+    w3.mkdir(parents=True)
+    with tarfile.open(w3 / "wave3_audio_000.tar", "w") as tf:
+        dummy = tmp_path / "a.opus"
+        dummy.write_bytes(b"OggS")
+        tf.add(dummy, arcname="trk0.opus")
+
+    # Audio-only phase7_v12 tar without `.npz` teachers must also be rejected
+    p7 = tmp_path / "phase7_v12" / "shards"
+    p7.mkdir(parents=True)
+    with tarfile.open(p7 / "audio_only.tar", "w") as tf:
+        tf.add(dummy, arcname="trk0.opus")
+
+    with pytest.raises(RuntimeError, match="teacher-bearing"):
+        discover_real_distill_shards(tmp_path)
+
+    # Teacher-bearing tar with paired `.npz` IS accepted
+    npz_f = tmp_path / "trk0.npz"
+    np.savez(npz_f, mulan=np.zeros(4, dtype=np.float32))
+    with tarfile.open(p7 / "teacher_shard_000.tar", "w") as tf:
+        tf.add(dummy, arcname="trk0.opus")
+        tf.add(npz_f, arcname="trk0.npz")
+
+    tr_s, va_s, _ = discover_real_distill_shards(tmp_path)
+    assert [p.name for p in tr_s] == ["teacher_shard_000.tar"]
+    assert [p.name for p in va_s] == ["teacher_shard_000.tar"]
 
 
 # ---------------------------------------------------------------------------
@@ -582,6 +616,13 @@ def test_a47_5x12s_aggnet_unit_norm_renorm_and_coverage_gate() -> None:
     model = NanoMultiCropAggNet(cfg, arc_dim=32)
     _assert_module_passes_gate4(model, cfg, n_samples=6_000, n_crops=5)
 
+    # Verify clean multi-crop extraction within 30s (zero artificial silence padding!)
+    wav_30s = torch.ones((2, 24_000 * 30), dtype=torch.float32)
+    crops = _extract_clean_multi_crops(wav_30s, n_crops=5, crop_samples=24_000 * 12)
+    assert crops.shape == (5, 2, 24_000 * 12)
+    assert float(crops.min().item()) == 1.0  # zero silent zero-padding!
+    assert PROMOTE_THRESHOLDS["A47_5x12s_aggnet"]["max_wall_ratio"] == 2.80
+
     model.eval()
     with torch.no_grad():
         x = torch.randn(2, 5, 2, 6_000) * 0.2
@@ -660,6 +701,13 @@ def test_end_to_end_dry_run_passes_on_cpu_under_15s(tmp_path: Path) -> None:
 
     smoke = res["smoke_summary"]
     assert set(smoke["probes"].keys()) == set(PROBE_ORDER)
+    # A07 reports MERT-v2-30s and MERT-v2-FullSong separately
+    a07_sv = smoke["probes"]["A07_mert_v2_clap2_ep_alf"]["sub_verdicts"]
+    assert {"MERT_v2_30s_EP_ALF", "MERT_v2_FullSong_EP_ALF", "CLAP2_mid_NaFlex_EP_ALF"} <= set(a07_sv)
+    # Nano ablations report honest None for MTT/p6 when real caches absent (never fake stem_active proxy)
+    assert smoke["probes"]["A12_looped_conformer_loopcd"]["deltas"]["mtt_probe_auc"] is None
+    assert smoke["probes"]["A12_looped_conformer_loopcd"]["deltas"]["p6_probe_ndcg20"] is None
+    assert "val_placebo_cosine" in smoke["probes"]["A12_looped_conformer_loopcd"]["metrics"]
     for pid in PROBE_ORDER:
         p = smoke["probes"][pid]
         assert p["status"] == "completed"

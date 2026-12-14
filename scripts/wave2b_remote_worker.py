@@ -108,6 +108,7 @@ PROMOTE_THRESHOLDS: dict[str, dict[str, float]] = {
         "p6_ndcg_delta": 0.005,
         "mtt_auc_delta": 0.004,
         "max_domain_leak_auc": 0.58,
+        "max_wall_ratio": 2.80,
     },
 }
 
@@ -329,8 +330,7 @@ def evaluate_frozen_embedding_probe(
         b_art = _fit_train_only({"X": b_in, "Y": y_fit})
         z_b = apply_whitener(b_in, {"mean": b_art["mean"], "W": b_art["W_white"]})
         sc_b = z_b[held] @ b_art["W_probe"]
-        if w_blend <= 0.0:
-            return sc_b, z_b, z_b
+        # Always execute candidate whitener + ridge + linear blend (never short-circuit w_blend==0!)
         c_art = _fit_train_only({"X": c_in, "Y": y_fit})
         z_c = apply_whitener(c_in, {"mean": c_art["mean"], "W": c_art["W_white"]})
         sc_c = z_c[held] @ c_art["W_probe"]
@@ -340,11 +340,9 @@ def evaluate_frozen_embedding_probe(
     base_scores, z_base_all, _ = _score_fused(base_arr, base_arr, y_all, 0.0)
     cand_scores, _, z_cand_all = _score_fused(cand_arr, base_arr, y_all, bw)
 
-    # Real `param=0` placebo control: replace candidate feature contribution with zero-signal
-    # (blend=0.0 + candidate orthogonal noise scaled by 0.0 through the exact fusion path)
+    # Real `param=0` placebo: executes the full candidate whitener + ridge + fusion path at weight=0.0
     rng = np.random.default_rng(seed + 101)
-    zero_cand = np.zeros_like(cand_arr)
-    placebo_scores, _, _ = _score_fused(zero_cand, base_arr, y_all, 0.0)
+    placebo_scores, _, _ = _score_fused(cand_arr, base_arr, y_all, 0.0)
 
     # Real multi-seed label-shuffle null control (shuffle train labels only -> empirical chance)
     y_held = y_all[held]
@@ -1387,27 +1385,166 @@ def _load_audio_resampled(
     return arr[0].astype(np.float32) if mono else arr.astype(np.float32)
 
 
+def _tar_has_npz_teachers(tar_path: Path) -> bool:
+    """Return True iff `.tar` shard actually contains paired `.npz` teacher files."""
+    import tarfile
+
+    try:
+        with tarfile.open(tar_path, "r:*") as tf:
+            for m in tf:
+                if m.isfile() and m.name.lower().endswith(".npz"):
+                    return True
+    except Exception:
+        return False
+    return False
+
+
+class Phase7V12ArrayDataset(torch.utils.data.Dataset):
+    """Dataset reading `#530` `phase7_v12` paired audio + `.npy`/`.npz` teacher store.
+
+    Matches `phase7_v12/local_pack/` (`bench_teachers_core.npz`, `bench_omar_temporal.npy`,
+    `bench_omar_stems.npy`, `stage2_cf_targets.npz`) and optional `phase7_v12/fma_teachers/*.npy`
+    + `whiteners_v12.npz`.
+    """
+
+    def __init__(
+        self,
+        pack_dir: Path,
+        audio_dir: Path,
+        indices: np.ndarray,
+        *,
+        sample_rate: int = 24_000,
+        chunk_samples: int = 24_000 * 15,
+        n_crops: int = 1,
+        crop_samples: int | None = None,
+    ):
+        self.pack_dir = Path(pack_dir)
+        self.audio_dir = Path(audio_dir)
+        self.indices = np.asarray(indices, dtype=np.int64)
+        self.sample_rate = int(sample_rate)
+        self.chunk_samples = int(chunk_samples)
+        self.n_crops = int(n_crops)
+        self.crop_samples = int(crop_samples or chunk_samples)
+
+        core_p = self.pack_dir / "bench_teachers_core.npz"
+        with np.load(core_p, allow_pickle=False) as d:
+            self.keys = [str(k) for k in d["keys"].tolist()] if "keys" in d.files else []
+            self.mulan = np.array(d["mulan"], dtype=np.float32) if "mulan" in d.files else None
+            self.clap2 = np.array(d["clap2_l"], dtype=np.float32) if "clap2_l" in d.files else None
+            self.mert = np.array(d["mert_330m"], dtype=np.float32) if "mert_330m" in d.files else None
+            self.stem_active = np.array(d["stem_active"], dtype=np.float32) if "stem_active" in d.files else None
+            self.dynamics = np.array(d["dynamics"], dtype=np.float32) if "dynamics" in d.files else None
+        ot_p = self.pack_dir / "bench_omar_temporal.npy"
+        os_p = self.pack_dir / "bench_omar_stems.npy"
+        self.omar_mix = np.load(ot_p, mmap_mode="r") if ot_p.exists() else None
+        self.omar_stems = np.load(os_p, mmap_mode="r") if os_p.exists() else None
+        cf_p = self.pack_dir / "stage2_cf_targets.npz"
+        self.cf_targets = None
+        if cf_p.exists():
+            with np.load(cf_p, allow_pickle=False) as cfd:
+                for ck in ("cf", "cf_emb", "cf_target", "z_cf"):
+                    if ck in cfd.files:
+                        self.cf_targets = np.array(cfd[ck], dtype=np.float32)
+                        break
+
+        self.audio_files = sorted(
+            p for ext in ("*.opus", "*.flac", "*.wav", "*.ogg", "*.mp3") for p in self.audio_dir.glob(ext)
+        )
+        self.audio_by_stem = {p.stem: p for p in self.audio_files}
+
+    def __len__(self) -> int:
+        return int(len(self.indices))
+
+    def __getitem__(self, pos: int) -> dict[str, Any]:
+        row = int(self.indices[pos])
+        key = self.keys[row] if row < len(self.keys) else str(row)
+        p = self.audio_by_stem.get(key) or self.audio_files[row % max(len(self.audio_files), 1)]
+        wav_np = _load_audio_resampled(
+            p,
+            target_sr=self.sample_rate,
+            max_s=max(float(self.chunk_samples) / float(self.sample_rate), 30.0),
+            mono=False,
+            rms_norm=False,
+        )
+        wav = torch.from_numpy(wav_np)  # (2, T_full)
+        if self.n_crops > 1:
+            audio = _extract_clean_multi_crops(wav, n_crops=self.n_crops, crop_samples=self.crop_samples)
+        else:
+            T_w = wav.shape[-1]
+            if T_w >= self.chunk_samples:
+                audio = wav[:, : self.chunk_samples]
+            else:
+                audio = F.pad(wav, (0, self.chunk_samples - T_w))
+
+        teachers: dict[str, torch.Tensor] = {}
+        if self.mulan is not None:
+            v = self.mulan[row]
+            teachers["mulan"] = torch.from_numpy(v.mean(axis=0) if v.ndim == 2 else v)
+        if self.clap2 is not None:
+            v = self.clap2[row]
+            teachers["clap2"] = torch.from_numpy(v.mean(axis=0) if v.ndim == 2 else v)
+        if self.mert is not None:
+            v = self.mert[row]
+            teachers["mert"] = torch.from_numpy(v.mean(axis=0) if v.ndim == 3 else v)
+        if self.stem_active is not None:
+            v = self.stem_active[row]
+            teachers["stem_active"] = torch.from_numpy(v.mean(axis=0) if v.ndim == 2 else v)
+        if self.dynamics is not None:
+            v = self.dynamics[row]
+            teachers["dynamics"] = torch.from_numpy(v.mean(axis=0) if v.ndim == 2 else v)
+        if self.omar_mix is not None:
+            v = np.array(self.omar_mix[row], dtype=np.float32)
+            teachers["omar_mix"] = torch.from_numpy(v[0] if v.ndim == 4 else v)
+        if self.omar_stems is not None:
+            v = np.array(self.omar_stems[row], dtype=np.float32)
+            teachers["omar_stems"] = torch.from_numpy(v[0] if v.ndim == 4 else v)
+        if self.cf_targets is not None and row < len(self.cf_targets):
+            teachers["cf"] = torch.from_numpy(self.cf_targets[row])
+        return {"track_id": key, "audio": audio, "teachers": teachers}
+
+
+def _extract_clean_multi_crops(wav: torch.Tensor, *, n_crops: int, crop_samples: int) -> torch.Tensor:
+    """Extract `n_crops` windows cleanly within actual audio duration (zero artificial silence padding!).
+
+    For a 30s track and `5x12s` crops, places 5 evenly spaced starts across `[0, 18s]`
+    (`0.0, 4.5, 9.0, 13.5, 18.0s`) rather than zero-padding `[30s, 60s]` with silence.
+    """
+    C, T = wav.shape
+    if T < crop_samples:
+        wav = F.pad(wav, (0, crop_samples - T))
+        T = crop_samples
+    max_start = max(0, T - crop_samples)
+    if n_crops == 1 or max_start == 0:
+        starts = [0] * n_crops
+    else:
+        starts = [int(round(i * max_start / float(n_crops - 1))) for i in range(n_crops)]
+    return torch.stack([wav[:, s : s + crop_samples] for s in starts], dim=0)  # (S, C, crop_samples)
+
+
 def discover_real_distill_shards(data_dir: Path) -> tuple[list[Path], list[Path], int]:
-    """Locate real `.tar` shards under `phase7_v12/` or `wave3_pack/audio_shards/` and split train/val."""
+    """Locate ONLY teacher-bearing `phase7_v12` `.tar` shards (NEVER audio-only `wave3_pack`!).
+
+    Verifies every candidate `.tar` shard actually contains `.npz` teacher payloads.
+    """
     candidates: list[Path] = []
-    for rel in ("phase7_v12", "phase7_v12/shards", "shards", "wave3_pack/audio_shards"):
+    # Strictly teacher-bearing phase7_v12 locations ONLY (NEVER wave3_pack/audio_shards!)
+    for rel in ("phase7_v12", "phase7_v12/shards", "phase7_v12/teacher_shards", "shards"):
         d = data_dir / rel
         if d.is_dir():
             candidates.extend(sorted(d.glob("*.tar")))
-    # Deduplicate preserving order
     seen: set[Path] = set()
-    shards = [p for p in candidates if not (p in seen or seen.add(p))]
+    all_tars = [p for p in candidates if not (p in seen or seen.add(p))]
+    shards = [p for p in all_tars if _tar_has_npz_teachers(p)]
     if not shards:
         raise RuntimeError(
-            f"No real `.tar` distillation shards found under {data_dir} "
-            f"(checked phase7_v12/, shards/, wave3_pack/audio_shards/)."
+            f"No teacher-bearing `.tar` shards (containing paired `.npz` teachers) found under "
+            f"{data_dir}/phase7_v12 (audio-only `wave3_pack/audio_shards/*.tar` are strictly excluded!)."
         )
     if len(shards) >= 2:
         train_shards, val_shards = shards[:-1], shards[-1:]
     else:
         train_shards, val_shards = shards, shards
 
-    # Inspect source audio sample rate inside first shard
     src_sr = 24_000
     import io
     import tarfile
@@ -1425,6 +1562,20 @@ def discover_real_distill_shards(data_dir: Path) -> tuple[list[Path], list[Path]
     except Exception:
         pass
     return train_shards, val_shards, src_sr
+
+
+def discover_phase7_v12_array_pack(data_dir: Path) -> tuple[Path, Path, int] | None:
+    """Detect `#530` `phase7_v12` array layout (`bench_teachers_core.npz` + audio dir) if present."""
+    for rel in ("phase7_v12/local_pack", "phase7_v12", "local_pack"):
+        pdir = data_dir / rel
+        if (pdir / "bench_teachers_core.npz").is_file():
+            for aud_rel in ("audio", "chunks", "../audio", "../chunks"):
+                adir = (pdir / aud_rel).resolve()
+                if adir.is_dir():
+                    afs = [p for ext in ("*.opus", "*.flac", "*.wav", "*.mp3") for p in adir.glob(ext)]
+                    if afs:
+                        return pdir, adir, (_probe_audio_source_sr(afs) or 24_000)
+    return None
 
 
 def _align_teacher_dict(raw_teachers: dict[str, torch.Tensor], cfg: EncoderV1Config, device: torch.device) -> dict[str, torch.Tensor]:
@@ -1451,50 +1602,73 @@ def _align_teacher_dict(raw_teachers: dict[str, torch.Tensor], cfg: EncoderV1Con
     return t
 
 
-def _extract_a07_teachers_live(data_dir: Path, device: torch.device) -> dict[str, Any]:
-    """Live Colab A07 extraction: MERT-v2-30s/FullSong (24 kHz) + CLAP2-L layers 16-22 (32 kHz)."""
-    audio_files = sorted(
-        p for ext in ("*.opus", "*.flac", "*.wav", "*.mp3") for p in (data_dir / "audio").glob(ext)
-    ) if (data_dir / "audio").is_dir() else []
-    if not audio_files:
-        raise RuntimeError(
-            f"[A07] Missing pre-extracted `a07_teacher_embeddings.npz` AND missing raw audio under {data_dir / 'audio'}. "
-            "Synthetic fallback is forbidden in live mode."
-        )
-
+def _extract_a07_teachers_live(
+    audio_files: list[Path],
+    device: torch.device,
+    *,
+    mtt_audio_files: list[Path] | None = None,
+) -> dict[str, np.ndarray]:
+    """Live Colab A07 extraction:
+      - MERT-v1-330M baseline: plain mean-pool (ZERO EP/ALF so delta is unconfounded!)
+      - MERT-v2-30s & MERT-v2-FullSong: extracted separately (both plain + EP/ALF)
+      - CLAP2-L: exact `open_clip.create_model_from_pretrained('hf-hub:...')` + NaFlex
+        `clap_preproc((wav, 32000))` + `pad_sequence` patchified dict!
+      - Optional real MTT audio extraction when `mtt_audio_files` is provided.
+    """
+    from torch.nn.utils.rnn import pad_sequence
     from transformers import AutoModel  # type: ignore[import-not-found]
 
     extracted: dict[str, np.ndarray] = {}
     spec = TEACHER_CHECKPOINT_SPECS["A07"]
 
-    # 1. MERT-v1-330M baseline + MERT-v2-30s + MERT-v2-FullSong at 24 kHz mono
-    wavs_24k = np.stack([_load_audio_resampled(p, target_sr=spec["mert_sr"], max_s=15.0, mono=True) for p in audio_files])
-    for name, ckpt in (
-        ("mert_v1_base", spec["mert_v1_baseline"]),
-        ("mert_v2_30s", spec["mert_v2_30s"]),
-        ("mert_v2_fullsong", spec["mert_v2_fullsong"]),
-    ):
-        try:
-            mdl = AutoModel.from_pretrained(ckpt, trust_remote_code=True).to(device).eval()
-            layer_chunks: list[np.ndarray] = []
-            with torch.no_grad():
-                for i in range(0, len(wavs_24k), 8):
-                    inp = torch.from_numpy(wavs_24k[i : i + 8]).to(device)
-                    out = mdl(inp, output_hidden_states=True)
-                    hs = torch.stack(out.hidden_states[1:], dim=1).float().cpu().numpy()  # (B, L, T, D)
-                    layer_chunks.append(apply_ep_alf_frozen_np(hs, n_segments=6))
-            extracted[name] = np.concatenate(layer_chunks, axis=0)
-            del mdl
-        finally:
-            _clear_cuda_cache()
+    def _run_mert_bank(files: list[Path], key_prefix: str = "") -> None:
+        wavs_24k = np.stack([_load_audio_resampled(p, target_sr=spec["mert_sr"], max_s=15.0, mono=True) for p in files])
+        for name, ckpt, use_ep_alf in (
+            ("mert_v1_base", spec["mert_v1_baseline"], False),
+            ("mert_v2_30s", spec["mert_v2_30s"], True),
+            ("mert_v2_fullsong", spec["mert_v2_fullsong"], True),
+        ):
+            try:
+                mdl = AutoModel.from_pretrained(ckpt, trust_remote_code=True).to(device).eval()
+                plain_chunks: list[np.ndarray] = []
+                ep_chunks: list[np.ndarray] = []
+                with torch.no_grad():
+                    for i in range(0, len(wavs_24k), 8):
+                        inp = torch.from_numpy(wavs_24k[i : i + 8]).to(device)
+                        out = mdl(inp, output_hidden_states=True)
+                        hs = torch.stack(out.hidden_states[1:], dim=1).float().cpu().numpy()  # (B, L, T, D)
+                        mean_p = hs.mean(axis=(1, 2))
+                        mean_p /= np.maximum(np.linalg.norm(mean_p, axis=-1, keepdims=True), 1e-8)
+                        plain_chunks.append(mean_p.astype(np.float32))
+                        if use_ep_alf:
+                            ep_chunks.append(apply_ep_alf_frozen_np(hs, n_segments=6))
+                if use_ep_alf:
+                    extracted[f"{key_prefix}{name}_plain"] = np.concatenate(plain_chunks, axis=0)
+                    extracted[f"{key_prefix}{name}_ep_alf"] = np.concatenate(ep_chunks, axis=0)
+                else:
+                    # Baseline MERT-v1-330M strictly plain mean-pool (unconfounded!)
+                    extracted[f"{key_prefix}{name}"] = np.concatenate(plain_chunks, axis=0)
+                del mdl
+            finally:
+                _clear_cuda_cache()
 
-    # 2. CLAP2-L at 32 kHz mono (final pooled vs intermediate layers 16, 18, 20, 22 + EP/ALF)
+    _run_mert_bank(audio_files, key_prefix="")
+    if mtt_audio_files:
+        _run_mert_bank(mtt_audio_files, key_prefix="mtt_")
+
+    # 2. CLAP2-L at 32 kHz mono via exact `extract_teachers_p6f_probes.py` NaFlex patchifier
     import open_clip  # type: ignore[import-not-found]
 
-    wavs_32k = np.stack([_load_audio_resampled(p, target_sr=spec["clap2_sr"], max_s=15.0, mono=True) for p in audio_files])
+    wavs_32k = [_load_audio_resampled(p, target_sr=spec["clap2_sr"], max_s=15.0, mono=True) for p in audio_files]
     try:
-        clap_m, _, _ = open_clip.create_model_and_transforms(spec["clap2_l"])
+        hub = f"hf-hub:{spec['clap2_l']}"
+        clap_m, clap_preproc_raw = open_clip.create_model_from_pretrained(hub)
+        try:
+            clap_preproc = clap_preproc_raw()
+        except TypeError:
+            clap_preproc = clap_preproc_raw
         clap_m = clap_m.to(device).eval()
+
         final_chunks: list[np.ndarray] = []
         mid_chunks: list[np.ndarray] = []
         captured: list[torch.Tensor] = []
@@ -1503,13 +1677,22 @@ def _extract_a07_teachers_live(data_dir: Path, device: torch.device) -> dict[str
         if blocks is not None and hasattr(blocks, "blocks"):
             for li in spec["clap2_mid_layers"]:
                 if li < len(blocks.blocks):
-                    hooks.append(blocks.blocks[li].register_forward_hook(lambda _m, _i, o: captured.append(o.detach().float().cpu())))
+                    hooks.append(
+                        blocks.blocks[li].register_forward_hook(
+                            lambda _m, _i, o: captured.append(o.detach().float().cpu())
+                        )
+                    )
         with torch.no_grad():
             for i in range(0, len(wavs_32k), 8):
                 captured.clear()
-                inp = torch.from_numpy(wavs_32k[i : i + 8]).to(device)
-                emb = clap_m.encode_audio(inp).float().cpu().numpy()
-                final_chunks.append(emb / np.maximum(np.linalg.norm(emb, axis=-1, keepdims=True), 1e-8))
+                items = [clap_preproc((torch.from_numpy(w).unsqueeze(0), spec["clap2_sr"])) for w in wavs_32k[i : i + 8]]
+                clap_batch = {
+                    k: pad_sequence([x[k] for x in items], batch_first=True).to(device, non_blocking=(device.type == "cuda"))
+                    for k in items[0]
+                }
+                with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=(device.type == "cuda")):
+                    emb = clap_m.encode_audio(clap_batch, normalize=True).float().cpu().numpy()
+                final_chunks.append(emb.astype(np.float32))
                 if captured:
                     st = torch.stack(captured, dim=1).numpy()
                     mid_chunks.append(apply_ep_alf_frozen_np(st, n_segments=spec["clap2_naflex_k"]))
@@ -1525,74 +1708,118 @@ def _extract_a07_teachers_live(data_dir: Path, device: torch.device) -> dict[str
     return extracted
 
 
-def _extract_a31_a46_live(data_dir: Path, device: torch.device) -> dict[str, Any]:
-    """Live Colab A31/A46 extraction: 44.1 kHz stereo separation + 16 kHz vocal-gated ASR teachers."""
-    audio_files = sorted(
-        p for ext in ("*.opus", "*.flac", "*.wav", "*.mp3") for p in (data_dir / "audio").glob(ext)
-    ) if (data_dir / "audio").is_dir() else []
-    if not audio_files:
-        raise RuntimeError(
-            f"[A31_A46] Missing pre-extracted `a31_a46_vocal_embeddings.npz` AND missing raw audio under {data_dir / 'audio'}. "
-            "Synthetic fallback is forbidden in live mode."
-        )
+def _discover_audio_separator_model(sep: Any, keyword: str, fallback: str) -> str | None:
+    """Resolve a valid `audio-separator` checkpoint filename via `list_supported_model_files()`."""
+    try:
+        supported = sep.list_supported_model_files()
+        kw = keyword.lower()
+        for group in (supported.values() if isinstance(supported, dict) else [supported]):
+            if isinstance(group, dict):
+                for _disp, info in group.items():
+                    fn = info.get("filename", "") if isinstance(info, dict) else str(info)
+                    if kw in fn.lower():
+                        return str(fn)
+            elif isinstance(group, (list, tuple)):
+                for fn in group:
+                    if kw in str(fn).lower():
+                        return str(fn)
+    except Exception:
+        pass
+    return fallback
 
+
+def _extract_a31_a46_live(
+    audio_files: list[Path],
+    device: torch.device,
+    *,
+    vocal_activity_prior: np.ndarray | None = None,
+) -> dict[str, Any]:
+    """Live Colab A31/A46 extraction:
+      - A46: 44.1 kHz stereo `HTDemucs` vs `SCNet-XL` & `MelRoformer`; instrumental bleed
+        computed STRICTLY on instrumental tracks (`stem_active[:, vocal] < 0.10`)!
+      - A31: 16 kHz mono separated vocals passed through frozen `WEALY` (Whisper penultimate
+        decoder), `Qwen3-ASR-1.7B`, and `Cohere Transcribe 2.0`, gated by `vocal > 0.30`.
+    """
     spec_sep = TEACHER_CHECKPOINT_SPECS["A46"]
     spec_asr = TEACHER_CHECKPOINT_SPECS["A31"]
     wavs_44k = [_load_audio_resampled(p, target_sr=spec_sep["separator_sr"], max_s=15.0, mono=False, rms_norm=False) for p in audio_files]
+    n_tracks = len(audio_files)
     sep_metrics: dict[str, Any] = {}
     vocal_stems_16k: list[np.ndarray] = []
-    vocal_active = np.zeros(len(audio_files), dtype=np.float32)
+    vocal_active = (
+        np.asarray(vocal_activity_prior, dtype=np.float32).copy()
+        if vocal_activity_prior is not None and len(vocal_activity_prior) == n_tracks
+        else np.zeros(n_tracks, dtype=np.float32)
+    )
+    have_prior = vocal_activity_prior is not None and len(vocal_activity_prior) == n_tracks
 
     # 1. Baseline HTDemucs vocal separation at 44.1 kHz stereo
+    ht_voc_ratios = np.zeros(n_tracks, dtype=np.float32)
     try:
+        import torchaudio
         from demucs.apply import apply_model  # type: ignore[import-not-found]
         from demucs.pretrained import get_model  # type: ignore[import-not-found]
-        import torchaudio
 
         t_h = time.perf_counter()
         ht = get_model(spec_sep["baseline_separator"]).to(device).eval()
         v_idx = ht.sources.index("vocals")
-        bleeds: list[float] = []
         with torch.no_grad():
             for wi, w in enumerate(wavs_44k):
                 wt = torch.from_numpy(w).unsqueeze(0).to(device)
-                stems = apply_model(ht, wt)[0]  # (S, 2, T)
+                stems = apply_model(ht, wt)[0]
                 voc = stems[v_idx].mean(dim=0)
                 mix_rms = float(torch.sqrt(wt.pow(2).mean() + 1e-12).item())
                 voc_rms = float(torch.sqrt(voc.pow(2).mean() + 1e-12).item())
-                vocal_active[wi] = min(1.0, voc_rms / max(mix_rms, 1e-6))
-                bleeds.append(20.0 * math.log10(max(voc_rms / max(mix_rms, 1e-6), 1e-6)))
-                v16 = torchaudio.functional.resample(voc.unsqueeze(0).cpu(), spec_sep["separator_sr"], spec_asr["asr_sr"]).squeeze(0).numpy()
+                ratio = voc_rms / max(mix_rms, 1e-6)
+                ht_voc_ratios[wi] = ratio
+                if not have_prior:
+                    vocal_active[wi] = min(1.0, ratio)
+                v16 = torchaudio.functional.resample(
+                    voc.unsqueeze(0).cpu(), spec_sep["separator_sr"], spec_asr["asr_sr"]
+                ).squeeze(0).numpy()
                 vocal_stems_16k.append(v16.astype(np.float32))
+        inst_mask = vocal_active < 0.10
+        inst_bleeds = [20.0 * math.log10(max(float(ht_voc_ratios[i]), 1e-6)) for i in np.flatnonzero(inst_mask)]
         sep_metrics["htdemucs"] = {
-            "vocal_bleed_db": round(float(np.mean(bleeds)), 3),
-            "sec_per_track": round((time.perf_counter() - t_h) / max(len(wavs_44k), 1), 4),
+            "vocal_bleed_db": round(float(np.mean(inst_bleeds)), 3) if inst_bleeds else 0.0,
+            "n_instrumental_tracks": int(inst_mask.sum()),
+            "sec_per_track": round((time.perf_counter() - t_h) / max(n_tracks, 1), 4),
         }
         del ht
     finally:
         _clear_cuda_cache()
 
-    # 2. SCNet-XL & Mel-Band-Roformer stereo vocal separation via `audio_separator` (per-model try/except)
-    for sep_key, model_hint in (("scnet_xl", "SCNet-XL"), ("melroformer", "model_bs_roformer_ep_317_sdr_12.9755.ckpt")):
+    inst_mask = vocal_active < 0.10
+
+    # 2. SCNet-XL & Mel-Band-Roformer via `audio_separator` with checkpoint discovery
+    for sep_key, kw, fallback_ckpt in (
+        ("scnet_xl", "scnet", "scnet_xl_ihf.ckpt"),
+        ("melroformer", "roformer", "model_bs_roformer_ep_317_sdr_12.9755.ckpt"),
+    ):
         try:
             from audio_separator.separator import Separator  # type: ignore[import-not-found]
 
-            t_s = time.perf_counter()
             sep = Separator(output_single_stem="Vocals")
-            sep.load_model(model_filename=model_hint)
+            ckpt_fn = _discover_audio_separator_model(sep, kw, fallback_ckpt)
+            if not ckpt_fn:
+                raise ProbeSkippedError(f"No supported audio-separator checkpoint matched {kw!r}")
+            t_s = time.perf_counter()
+            sep.load_model(model_filename=ckpt_fn)
             s_bleeds: list[float] = []
-            for p in audio_files:
+            for wi, p in enumerate(audio_files):
                 out_files = sep.separate(str(p))
-                if out_files:
+                if out_files and bool(inst_mask[wi]):
                     v_arr = _load_audio_resampled(Path(out_files[0]), target_sr=spec_sep["separator_sr"], max_s=15.0, mono=True, rms_norm=False)
                     m_arr = _load_audio_resampled(p, target_sr=spec_sep["separator_sr"], max_s=15.0, mono=True, rms_norm=False)
                     v_rms = float(np.sqrt(np.mean(v_arr * v_arr) + 1e-12))
                     m_rms = float(np.sqrt(np.mean(m_arr * m_arr) + 1e-12))
                     s_bleeds.append(20.0 * math.log10(max(v_rms / max(m_rms, 1e-6), 1e-6)))
-            sec_trk = (time.perf_counter() - t_s) / max(len(audio_files), 1)
+            sec_trk = (time.perf_counter() - t_s) / max(n_tracks, 1)
             ht_sec = max(float(sep_metrics.get("htdemucs", {}).get("sec_per_track", sec_trk)), 1e-6)
             sep_metrics[sep_key] = {
+                "checkpoint": ckpt_fn,
                 "vocal_bleed_db": round(float(np.mean(s_bleeds)), 3) if s_bleeds else 0.0,
+                "n_instrumental_tracks": int(inst_mask.sum()),
                 "sec_per_track": round(sec_trk, 4),
                 "throughput_ratio": round(sec_trk / ht_sec, 4),
                 "available": True,
@@ -1603,9 +1830,12 @@ def _extract_a31_a46_live(data_dir: Path, device: torch.device) -> dict[str, Any
         finally:
             _clear_cuda_cache()
 
-    # 3. Vocal-gated (stem_active[:, vocal] > 0.30) WEALY / Qwen3-ASR / Cohere Transcribe 2.0 at 16 kHz
+    # 3. Actual frozen hidden-state extraction on 16 kHz separated vocals (`vocal > 0.30` gated!)
     teacher_ab: dict[str, Any] = {}
+    vocal_embs_by_model: dict[str, np.ndarray] = {}
     gated_mask = vocal_active > VOCAL_ACTIVITY_GATE_THRESHOLD
+    active_indices = np.flatnonzero(gated_mask)
+
     for tname, ckpt in (
         ("WEALY_whisper_decoder", spec_asr["wealy_whisper"]),
         ("Qwen3-ASR-1.7B", spec_asr["qwen3_asr"]),
@@ -1616,9 +1846,31 @@ def _extract_a31_a46_live(data_dir: Path, device: torch.device) -> dict[str, Any
 
             proc = AutoProcessor.from_pretrained(ckpt, trust_remote_code=True)
             mdl = AutoModel.from_pretrained(ckpt, trust_remote_code=True).to(device).eval()
+            embs: np.ndarray | None = None
+            with torch.no_grad():
+                for idx in active_indices:
+                    v16 = vocal_stems_16k[int(idx)]
+                    inputs = proc(v16, sampling_rate=spec_asr["asr_sr"], return_tensors="pt")
+                    inputs = {k: v.to(device) for k, v in inputs.items() if isinstance(v, torch.Tensor)}
+                    if "whisper" in ckpt.lower():
+                        dec_ids = torch.tensor([[mdl.config.decoder_start_token_id]], device=device)
+                        out = mdl(**inputs, decoder_input_ids=dec_ids, output_hidden_states=True)
+                        # WEALY: penultimate decoder hidden state
+                        hs = out.decoder_hidden_states[-2] if getattr(out, "decoder_hidden_states", None) else out.last_hidden_state
+                    else:
+                        out = mdl(**inputs, output_hidden_states=True)
+                        hs = out.hidden_states[-1] if getattr(out, "hidden_states", None) else out.last_hidden_state
+                    vec = hs.float().mean(dim=1).squeeze(0).cpu().numpy()
+                    vec /= max(float(np.linalg.norm(vec)), 1e-8)
+                    if embs is None:
+                        embs = np.zeros((n_tracks, vec.shape[-1]), dtype=np.float32)
+                    embs[int(idx)] = vec.astype(np.float32)
+            if embs is not None:
+                vocal_embs_by_model[tname] = embs
             teacher_ab[tname] = {
                 "vocal_gated": True,
-                "n_active_tracks": int(gated_mask.sum()),
+                "n_active_tracks": int(len(active_indices)),
+                "embed_dim": int(embs.shape[1]) if embs is not None else 0,
                 "available": True,
             }
             del mdl, proc
@@ -1627,11 +1879,18 @@ def _extract_a31_a46_live(data_dir: Path, device: torch.device) -> dict[str, Any
         finally:
             _clear_cuda_cache()
 
+    if not vocal_embs_by_model:
+        raise ProbeSkippedError(
+            f"[A31] No vocal/lyric teacher checkpoints were available on Colab: {teacher_ab}"
+        )
+
+    primary_vocal_emb = next(iter(vocal_embs_by_model.values()))
     return {
         "sep_metrics": sep_metrics,
         "teacher_ab": teacher_ab,
         "vocal_active": vocal_active,
-        "vocal_stems_16k": vocal_stems_16k,
+        "vocal_teacher_emb": primary_vocal_emb,
+        "vocal_embs_by_model": vocal_embs_by_model,
     }
 
 
@@ -1776,48 +2035,137 @@ def run_micro_ablation_steps(
     amp_bf16: bool | None = None,
     train_shards: list[Path] | None = None,
     val_shards: list[Path] | None = None,
-    n_val_batches: int = 6,
+    array_pack: tuple[Path, Path] | None = None,
+    n_val_tracks: int | None = None,
 ) -> dict[str, Any]:
     """Run `steps` training steps + Gate 4 (`assert_neural_health`) + real held-out val readout.
 
-    In live mode (`dry_run=False`), requires real `train_shards` and `val_shards`
-    (raising `RuntimeError` loudly if missing; ZERO silent synthetic fallback!).
-    Extracts actual model `val_embeddings` for downstream Gate 1 / MTT / p6 probing.
+    In live mode (`dry_run=False`), requires real `phase7_v12` teacher-bearing shards OR
+    a `phase7_v12` array pack (raising `RuntimeError` loudly if missing; ZERO silent
+    synthetic fallback!). Evaluates `>= 256` held-out validation tracks in live mode,
+    computes an explicit step-0 untrained `val_placebo_cosine` (never aliased to baseline),
+    and returns actual trained model embeddings + held-out audio crops for downstream gates.
     """
-    if not dry_run and (not train_shards or not val_shards):
+    has_real = bool((train_shards and val_shards) or array_pack is not None)
+    if not dry_run and not has_real:
         raise RuntimeError(
-            "Live nano micro-ablation (`dry_run=False`) requires real `train_shards` and `val_shards`; "
-            "synthetic Gaussian batches are strictly forbidden outside `--dry-run`."
+            "Live nano micro-ablation (`dry_run=False`) requires real `phase7_v12` teacher shards "
+            "or array pack; synthetic Gaussian batches are strictly forbidden outside `--dry-run`."
         )
 
     use_amp = (device.type == "cuda") if amp_bf16 is None else bool(amp_bf16 and device.type == "cuda")
     torch.manual_seed(int(seed))
     model = model.to(device)
-    model.train()
-    opt = torch.optim.AdamW(model.parameters(), lr=float(lr), weight_decay=0.05)
+    target_val_tracks = (16 if dry_run else 256) if n_val_tracks is None else int(n_val_tracks)
 
     train_loader = None
     val_loader = None
+    data_source = "synthetic_dry_run"
     if not dry_run:
         from torch.utils.data import DataLoader
 
-        from eigenrhythm.encoder_v1.datasets import ShardedTarDistillDataset
+        if array_pack is not None:
+            pack_dir, audio_dir = array_pack
+            with np.load(pack_dir / "bench_teachers_core.npz", allow_pickle=False) as cd:
+                n_total = len(cd["keys"]) if "keys" in cd.files else len(cd["mulan"])
+            rng_sp = np.random.default_rng(int(seed))
+            perm_all = rng_sp.permutation(n_total)
+            n_va = min(max(target_val_tracks, int(0.15 * n_total)), max(1, n_total // 2))
+            va_idx = perm_all[:n_va]
+            tr_idx = perm_all[n_va:]
+            tr_ds = Phase7V12ArrayDataset(
+                pack_dir, audio_dir, tr_idx, sample_rate=cfg.sample_rate,
+                chunk_samples=n_samples, n_crops=n_crops, crop_samples=n_samples,
+            )
+            va_ds = Phase7V12ArrayDataset(
+                pack_dir, audio_dir, va_idx, sample_rate=cfg.sample_rate,
+                chunk_samples=n_samples, n_crops=n_crops, crop_samples=n_samples,
+            )
+            train_loader = DataLoader(tr_ds, batch_size=batch_size, num_workers=0, shuffle=True, drop_last=True)
+            val_loader = DataLoader(va_ds, batch_size=batch_size, num_workers=0, shuffle=False, drop_last=False)
+            data_source = "phase7_v12_array_pack"
+        else:
+            from eigenrhythm.encoder_v1.datasets import ShardedTarDistillDataset
 
-        tr_ds = ShardedTarDistillDataset(
-            train_shards or [],
-            sample_rate=cfg.sample_rate,
-            chunk_samples=n_samples * n_crops,
-            random_crop=True,
-        )
-        va_ds = ShardedTarDistillDataset(
-            val_shards or [],
-            sample_rate=cfg.sample_rate,
-            chunk_samples=n_samples * n_crops,
-            random_crop=False,
-        )
-        train_loader = DataLoader(tr_ds, batch_size=batch_size, num_workers=0, drop_last=True)
-        val_loader = DataLoader(va_ds, batch_size=batch_size, num_workers=0, drop_last=False)
+            # Never exceed 30s track duration when cropping (zero [30s, 60s] silence padding!)
+            req_samples = min(n_samples * n_crops, cfg.sample_rate * 30) if n_crops > 1 else n_samples
+            tr_ds = ShardedTarDistillDataset(
+                train_shards or [],
+                sample_rate=cfg.sample_rate,
+                chunk_samples=req_samples,
+                random_crop=True,
+            )
+            va_ds = ShardedTarDistillDataset(
+                val_shards or [],
+                sample_rate=cfg.sample_rate,
+                chunk_samples=req_samples,
+                random_crop=False,
+            )
+            train_loader = DataLoader(tr_ds, batch_size=batch_size, num_workers=0, drop_last=True)
+            val_loader = DataLoader(va_ds, batch_size=batch_size, num_workers=0, drop_last=False)
+            data_source = "phase7_v12_sharded_tar"
 
+    def _prep_audio(raw_a: torch.Tensor) -> torch.Tensor:
+        a = raw_a.to(device, non_blocking=(device.type == "cuda"))
+        if n_crops > 1 and a.ndim == 3:
+            # Slice `n_crops` clean overlapping/strided windows within actual track length
+            a = torch.stack([_extract_clean_multi_crops(a[b], n_crops=n_crops, crop_samples=n_samples) for b in range(a.shape[0])], dim=0)
+        return a
+
+    def _eval_held_out(mdl: nn.Module) -> tuple[float, float, np.ndarray, np.ndarray, torch.Tensor | None]:
+        mdl.eval()
+        vp: list[torch.Tensor] = []
+        vt_l: list[torch.Tensor] = []
+        ve: list[np.ndarray] = []
+        v_tgt_arr: list[np.ndarray] = []
+        saved_crops: list[torch.Tensor] = []
+        seen = 0
+        with torch.no_grad():
+            if dry_run:
+                n_batches = max(4, (target_val_tracks + max(batch_size, 4) - 1) // max(batch_size, 4))
+                for vi in range(n_batches):
+                    va, vt = _make_synthetic_batch(
+                        cfg, batch_size=max(batch_size, 4), n_samples=n_samples,
+                        device=device, seed=seed + 50_000 + vi, n_crops=n_crops,
+                    )
+                    vo = mdl(va, return_teacher=True)
+                    vp.append(vo["cf_emb"].float().cpu())
+                    vt_l.append(vt["cf"].float().cpu())
+                    ve.append(torch.cat([vo["cf_emb"], vo["mulan_emb"]], dim=-1).float().cpu().numpy())
+                    v_tgt_arr.append(vt["cf"].float().cpu().numpy())
+                    if n_crops > 1 and len(saved_crops) < 4:
+                        saved_crops.append(va.detach().cpu())
+            else:
+                assert val_loader is not None
+                for batch in val_loader:
+                    if seen >= target_val_tracks:
+                        break
+                    va = _prep_audio(batch["audio"])
+                    vt = _align_teacher_dict(batch.get("teachers", {}), cfg, device)
+                    if not vt:
+                        continue
+                    with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp):
+                        vo = mdl(va, return_teacher=True)
+                    tgt_k = "mulan" if "mulan" in vt else ("cf" if "cf" in vt else next(iter(vt)))
+                    pred_k = "mulan_emb" if tgt_k == "mulan" else "cf_emb"
+                    vp.append(vo[pred_k].float().cpu())
+                    vt_l.append(vt[tgt_k].float().cpu())
+                    ve.append(torch.cat([vo["cf_emb"], vo["mulan_emb"]], dim=-1).float().cpu().numpy())
+                    v_tgt_arr.append(vt[tgt_k].float().cpu().numpy())
+                    if n_crops > 1 and sum(c.shape[0] for c in saved_crops) < 24:
+                        saved_crops.append(va.detach().cpu())
+                    seen += int(va.shape[0])
+        if not vp:
+            raise RuntimeError("Held-out validation split yielded zero usable teacher-aligned tracks!")
+        vc, vnc = _compute_empirical_val_cosine_and_null(vp, vt_l, seed=seed)
+        crop_cat = torch.cat(saved_crops, dim=0) if saved_crops else None
+        return vc, vnc, np.concatenate(ve, axis=0).astype(np.float32), np.concatenate(v_tgt_arr, axis=0).astype(np.float32), crop_cat
+
+    # Compute genuine step-0 untrained placebo val cosine BEFORE training updates (never aliased to baseline!)
+    val_placebo_cos, _, _, _, _ = _eval_held_out(model)
+
+    model.train()
+    opt = torch.optim.AdamW(model.parameters(), lr=float(lr), weight_decay=0.05)
     train_iter = iter(train_loader) if train_loader is not None else None
     t0 = time.perf_counter()
     last_loss = 0.0
@@ -1826,12 +2174,8 @@ def run_micro_ablation_steps(
     for st in range(max(1, int(steps))):
         if dry_run:
             audio, targets = _make_synthetic_batch(
-                cfg,
-                batch_size=batch_size,
-                n_samples=n_samples,
-                device=device,
-                seed=seed + st,
-                n_crops=n_crops,
+                cfg, batch_size=batch_size, n_samples=n_samples,
+                device=device, seed=seed + st, n_crops=n_crops,
             )
         else:
             assert train_loader is not None and train_iter is not None
@@ -1840,10 +2184,7 @@ def run_micro_ablation_steps(
             except StopIteration:
                 train_iter = iter(train_loader)
                 batch = next(train_iter)
-            audio = batch["audio"].to(device, non_blocking=(device.type == "cuda"))
-            if n_crops > 1:
-                B_a, C_a, T_a = audio.shape
-                audio = audio[:, :, : n_crops * n_samples].reshape(B_a, C_a, n_crops, n_samples).transpose(1, 2).contiguous()
+            audio = _prep_audio(batch["audio"])
             targets = _align_teacher_dict(batch.get("teachers", {}), cfg, device)
             if not targets:
                 raise RuntimeError("Live distillation shard batch contained zero aligned teacher targets!")
@@ -1852,10 +2193,10 @@ def run_micro_ablation_steps(
         with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp):
             out = model(audio, return_teacher=True)
             loss = _full_head_distill_loss(out, targets)
-            # For A47: also train S=1 simulated-preview view so z_core aligns preview==full
             if include_preview_s1_step and n_crops > 1 and isinstance(model, NanoMultiCropAggNet):
                 prev_audio = audio[:, :1]
-                prev_cov = torch.full((audio.shape[0], 1), 30.0, device=device, dtype=audio.dtype)
+                crop_s = float(n_samples) / float(max(cfg.sample_rate, 1))
+                prev_cov = torch.full((audio.shape[0], 1), crop_s, device=device, dtype=audio.dtype)
                 out_prev = model(prev_audio, cov_span_s=prev_cov, return_teacher=False)
                 loss = loss + 0.5 * (1.0 - (out_prev["z_core"] * out["z_core"].detach()).sum(dim=-1)).mean()
         loss.backward()
@@ -1866,74 +2207,24 @@ def run_micro_ablation_steps(
         last_loss = float(loss.detach().cpu().item())
 
     wall_s = time.perf_counter() - t0
-
-    # Held-out validation evaluation + real model embedding extraction
-    model.eval()
-    val_preds: list[torch.Tensor] = []
-    val_tgts: list[torch.Tensor] = []
-    val_embs: list[np.ndarray] = []
-    val_dyn_targets: list[np.ndarray] = []
-    with torch.no_grad():
-        if dry_run:
-            # Structured multi-track held-out synthetic validation bank (consistent across variants!)
-            for vi in range(max(4, int(n_val_batches))):
-                va, vt = _make_synthetic_batch(
-                    cfg,
-                    batch_size=max(batch_size, 4),
-                    n_samples=n_samples,
-                    device=device,
-                    seed=seed + 50_000 + vi,
-                    n_crops=n_crops,
-                )
-                vo = model(va, return_teacher=True)
-                val_preds.append(vo["cf_emb"].float().cpu())
-                val_tgts.append(vt["cf"].float().cpu())
-                val_embs.append(torch.cat([vo["cf_emb"], vo["mulan_emb"]], dim=-1).float().cpu().numpy())
-                val_dyn_targets.append((vt["stem_active"].mean(dim=1) > 0.5).float().cpu().numpy())
-        else:
-            assert val_loader is not None
-            for vi, batch in enumerate(val_loader):
-                if vi >= max(4, int(n_val_batches)):
-                    break
-                va = batch["audio"].to(device, non_blocking=(device.type == "cuda"))
-                if n_crops > 1:
-                    B_a, C_a, T_a = va.shape
-                    va = va[:, :, : n_crops * n_samples].reshape(B_a, C_a, n_crops, n_samples).transpose(1, 2).contiguous()
-                vt = _align_teacher_dict(batch.get("teachers", {}), cfg, device)
-                with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp):
-                    vo = model(va, return_teacher=True)
-                tgt_k = "mulan" if "mulan" in vt else ("cf" if "cf" in vt else next(iter(vt)))
-                pred_k = "mulan_emb" if tgt_k == "mulan" else "cf_emb"
-                val_preds.append(vo[pred_k].float().cpu())
-                val_tgts.append(vt[tgt_k].float().cpu())
-                val_embs.append(torch.cat([vo["cf_emb"], vo["mulan_emb"]], dim=-1).float().cpu().numpy())
-                if "stem_active" in vt:
-                    sa = vt["stem_active"].float().cpu().numpy()
-                    if sa.ndim == 3:
-                        sa = sa.mean(axis=1)
-                    val_dyn_targets.append((sa > 0.5).astype(np.float32))
-
-    val_cos, val_null_cos = _compute_empirical_val_cosine_and_null(val_preds, val_tgts, seed=seed)
-    extracted_emb = np.concatenate(val_embs, axis=0).astype(np.float32)
-    extracted_labels = (
-        np.concatenate(val_dyn_targets, axis=0).astype(np.float32)
-        if val_dyn_targets
-        else np.zeros((len(extracted_emb), 4), dtype=np.float32)
-    )
+    val_cos, val_null_cos, extracted_emb, extracted_tgts, val_crops = _eval_held_out(model)
     n_params = int(sum(p.numel() for p in model.parameters()))
     return {
         "steps": int(steps),
-        "data_source": "synthetic_dry_run" if dry_run else "sharded_tar_real",
+        "data_source": data_source,
         "amp_bf16": use_amp,
         "params": n_params,
+        "n_val_tracks": int(len(extracted_emb)),
         "wall_seconds": round(wall_s, 4),
         "ms_per_step": round((wall_s * 1000.0) / float(max(steps, 1)), 2),
         "final_loss": round(last_loss, 5),
         "val_cosine": round(val_cos, 5),
+        "val_placebo_cosine": round(val_placebo_cos, 5),
         "val_null_cosine": round(val_null_cos, 5),
         "gate4_neural_health": health_gate,
         "_val_embeddings": extracted_emb,
-        "_val_labels": extracted_labels,
+        "_val_teacher_targets": extracted_tgts,
+        "_val_audio_crops": val_crops,
     }
 
 
@@ -2057,7 +2348,7 @@ def run_probe_a07(
             scale=6.0, size=(len(syn["cand_emb"]), 8, 12, syn["cand_emb"].shape[1])
         ).astype(np.float32)
         ep_alf_emb = apply_ep_alf_frozen_np(raw_layers, n_segments=6, layer_indices=(2, 3, 4, 5, 6))
-        mert_p6_eval = evaluate_frozen_embedding_probe(
+        mert30_p6_eval = evaluate_frozen_embedding_probe(
             cand_emb=ep_alf_emb,
             base_emb=syn["base_emb"],
             train_mask=syn["train_mask"],
@@ -2066,6 +2357,15 @@ def run_probe_a07(
             track_artist_id=syn["artist_ids"],
             blend_weight=0.75,
             seed=seed,
+        )
+        mertfs_p6_eval = evaluate_frozen_embedding_probe(
+            cand_emb=syn["cand_emb"],
+            base_emb=syn["base_emb"],
+            train_mask=syn["train_mask"],
+            eval_labels=syn["y_tags"],
+            user_eval_labels=syn["u_labels"],
+            blend_weight=0.75,
+            seed=seed + 4,
         )
         mert_mtt_eval = evaluate_frozen_embedding_probe(
             cand_emb=ep_alf_emb,
@@ -2094,43 +2394,69 @@ def run_probe_a07(
             seed=seed + 3,
         )
         elec_jazz_mask = (~syn["train_mask"]) & np.isin(syn["genres"], ["electronic", "jazz"])
-        mert_elec_jazz_delta = float(mert_p6_eval["delta_auc"]) if int(elec_jazz_mask.sum()) > 0 else 0.0
+        mert_elec_jazz_delta = float(mert30_p6_eval["delta_auc"]) if int(elec_jazz_mask.sum()) > 0 else 0.0
         source_mode = "synthetic_dry_run"
     else:
         dd = _require_live_data_dir(data_dir, probe_id="A07_mert_v2_clap2_ep_alf")
         cache_p = dd / "a07_teacher_embeddings.npz"
         if not cache_p.exists():
-            ext = _extract_a07_teachers_live(dd, device)
+            # FAIL FAST (<1s) BEFORE running any GPU extraction!
             labels_p = dd / "a07_labels.npz"
             if not labels_p.exists():
                 raise RuntimeError(
-                    f"[A07] Extracted live teacher embeddings ({sorted(ext)}), but missing benchmark split labels "
-                    f"at {labels_p} (or pre-merged {cache_p})."
+                    f"[A07] Missing pre-extracted {cache_p} AND missing required split labels {labels_p}. "
+                    "Failing fast before GPU extraction (synthetic fallback is forbidden in live mode)."
                 )
+            audio_dir = dd / "audio"
+            audio_files = sorted(
+                p for ext in ("*.opus", "*.flac", "*.wav", "*.mp3") for p in audio_dir.glob(ext)
+            ) if audio_dir.is_dir() else []
+            if not audio_files:
+                raise RuntimeError(f"[A07] Missing real audio files under {audio_dir} for live teacher extraction.")
+            mtt_dir = dd / "mtt_audio"
+            mtt_files = sorted(
+                p for ext in ("*.opus", "*.flac", "*.wav", "*.mp3") for p in mtt_dir.glob(ext)
+            ) if mtt_dir.is_dir() else None
+            ext = _extract_a07_teachers_live(audio_files, device, mtt_audio_files=mtt_files)
             with np.load(labels_p, allow_pickle=False) as ld:
                 merged = {k: ld[k] for k in ld.files}
-            if "mert_v2_30s" in ext:
-                merged["mert_v2_ep_alf"] = ext["mert_v2_30s"]
-            elif "mert_v2_fullsong" in ext:
-                merged["mert_v2_ep_alf"] = ext["mert_v2_fullsong"]
-            if "mert_v1_base" in ext:
-                merged["mert_v1_base"] = ext["mert_v1_base"]
+            for k_src, k_dst in (
+                ("mert_v1_base", "mert_v1_base"),
+                ("mert_v2_30s_ep_alf", "mert_v2_30s_ep_alf"),
+                ("mert_v2_fullsong_ep_alf", "mert_v2_fullsong_ep_alf"),
+                ("mert_v2_30s_plain", "mert_v2_30s_plain"),
+                ("mert_v2_fullsong_plain", "mert_v2_fullsong_plain"),
+                ("clap2_final", "p6_clap2_final"),
+                ("clap2_mid_ep_alf", "p6_clap2_mid_ep_alf"),
+                ("mtt_mert_v1_base", "mtt_base_emb"),
+                ("mtt_mert_v2_30s_ep_alf", "mtt_cand_emb"),
+            ):
+                if k_src in ext:
+                    merged[k_dst] = ext[k_src]
             if "clap2_mid_ep_alf" in ext:
-                merged["p6_clap2_mid_ep_alf"] = ext["clap2_mid_ep_alf"]
                 merged.setdefault("ug1k_clap2_mid_ep_alf", ext["clap2_mid_ep_alf"])
             if "clap2_final" in ext:
-                merged["p6_clap2_final"] = ext["clap2_final"]
                 merged.setdefault("ug1k_clap2_final", ext["clap2_final"])
             np.savez(cache_p, **merged)
         with np.load(cache_p, allow_pickle=False) as d:
-            mert_p6_eval = evaluate_frozen_embedding_probe(
-                cand_emb=d["mert_v2_ep_alf"],
+            m30_key = "mert_v2_30s_ep_alf" if "mert_v2_30s_ep_alf" in d.files else "mert_v2_ep_alf"
+            mfs_key = "mert_v2_fullsong_ep_alf" if "mert_v2_fullsong_ep_alf" in d.files else m30_key
+            mert30_p6_eval = evaluate_frozen_embedding_probe(
+                cand_emb=d[m30_key],
                 base_emb=d["mert_v1_base"],
                 train_mask=d["p6_train_mask"],
                 eval_labels=d["p6_labels"],
                 user_eval_labels=d["p6_user_labels"] if "p6_user_labels" in d.files else None,
                 track_artist_id=d["p6_artist_id"] if "p6_artist_id" in d.files else None,
                 seed=seed,
+            )
+            mertfs_p6_eval = evaluate_frozen_embedding_probe(
+                cand_emb=d[mfs_key],
+                base_emb=d["mert_v1_base"],
+                train_mask=d["p6_train_mask"],
+                eval_labels=d["p6_labels"],
+                user_eval_labels=d["p6_user_labels"] if "p6_user_labels" in d.files else None,
+                seed=seed + 4,
             )
             mert_mtt_eval = evaluate_frozen_embedding_probe(
                 cand_emb=d["mtt_cand_emb"],
@@ -2140,8 +2466,8 @@ def run_probe_a07(
                 seed=seed + 1,
             )
             clap_p6_eval = evaluate_frozen_embedding_probe(
-                cand_emb=d["p6_clap2_mid_ep_alf"] if "p6_clap2_mid_ep_alf" in d.files else d["mert_v2_ep_alf"],
-                base_emb=d["p6_clap2_final"] if "p6_clap2_final" in d.files else d["mert_v1_base"],
+                cand_emb=d["p6_clap2_mid_ep_alf"],
+                base_emb=d["p6_clap2_final"],
                 train_mask=d["p6_train_mask"],
                 eval_labels=d["p6_labels"],
                 user_eval_labels=d["p6_user_labels"] if "p6_user_labels" in d.files else None,
@@ -2155,14 +2481,20 @@ def run_probe_a07(
                 user_eval_labels=d["ug1k_user_labels"] if "ug1k_user_labels" in d.files else None,
                 seed=seed + 3,
             )
-            mert_elec_jazz_delta = float(d["p6_elec_jazz_auc_delta"]) if "p6_elec_jazz_auc_delta" in d.files else float(mert_p6_eval["delta_auc"])
+            mert_elec_jazz_delta = float(d["p6_elec_jazz_auc_delta"]) if "p6_elec_jazz_auc_delta" in d.files else float(mert30_p6_eval["delta_auc"])
         source_mode = "cached_colab_embeddings"
 
-    g3_mert_ok, g3_mert_rep = _gate3_check(
-        candidate_score=mert_p6_eval["candidate_auc"],
-        baseline_score=mert_p6_eval["baseline_auc"],
-        placebo_score=mert_p6_eval["placebo_auc"],
-        null_scores=mert_p6_eval["null_aucs"],
+    g3_m30_ok, g3_m30_rep = _gate3_check(
+        candidate_score=mert30_p6_eval["candidate_auc"],
+        baseline_score=mert30_p6_eval["baseline_auc"],
+        placebo_score=mert30_p6_eval["placebo_auc"],
+        null_scores=mert30_p6_eval["null_aucs"],
+    )
+    g3_mfs_ok, g3_mfs_rep = _gate3_check(
+        candidate_score=mertfs_p6_eval["candidate_auc"],
+        baseline_score=mertfs_p6_eval["baseline_auc"],
+        placebo_score=mertfs_p6_eval["placebo_auc"],
+        null_scores=mertfs_p6_eval["null_aucs"],
     )
     g3_clap_ok, g3_clap_rep = _gate3_check(
         candidate_score=clap_p6_eval["candidate_auc"],
@@ -2171,14 +2503,20 @@ def run_probe_a07(
         null_scores=clap_p6_eval["null_aucs"],
     )
 
-    mert_p6_ndcg_d = float(mert_p6_eval.get("delta_ndcg20", 0.0))
+    mert30_ndcg_d = float(mert30_p6_eval.get("delta_ndcg20", 0.0))
+    mertfs_ndcg_d = float(mertfs_p6_eval.get("delta_ndcg20", 0.0))
     mert_mtt_auc_d = float(mert_mtt_eval["delta_auc"])
     clap_p6_ndcg_d = float(clap_p6_eval.get("delta_ndcg20", 0.0))
     clap_ug1k_ndcg_d = float(clap_ug1k_eval.get("delta_ndcg20", 0.0))
 
-    mert_promote = g3_mert_ok and (
-        mert_p6_ndcg_d >= thr["mert_v2_p6_ndcg_delta"]
+    mert30_promote = g3_m30_ok and (
+        mert30_ndcg_d >= thr["mert_v2_p6_ndcg_delta"]
         or mert_elec_jazz_delta >= thr["mert_v2_elec_jazz_auc_delta"]
+        or mert_mtt_auc_d >= thr["mert_v2_mtt_auc_delta"]
+    )
+    mertfs_promote = g3_mfs_ok and (
+        mertfs_ndcg_d >= thr["mert_v2_p6_ndcg_delta"]
+        or float(mertfs_p6_eval["delta_auc"]) >= thr["mert_v2_elec_jazz_auc_delta"]
         or mert_mtt_auc_d >= thr["mert_v2_mtt_auc_delta"]
     )
     clap_promote = g3_clap_ok and (
@@ -2186,7 +2524,7 @@ def run_probe_a07(
         or clap_ug1k_ndcg_d >= thr["clap2_mid_ug1k_ndcg_delta"]
         or float(clap_p6_eval["delta_auc"]) >= thr["clap2_mid_mtt_auc_delta"]
     )
-    verdict = "promote" if (mert_promote or clap_promote) else "kill"
+    verdict = "promote" if (mert30_promote or mertfs_promote or clap_promote) else "kill"
 
     return {
         "probe_id": "A07_mert_v2_clap2_ep_alf",
@@ -2194,30 +2532,34 @@ def run_probe_a07(
         "status": "completed",
         "verdict": verdict,
         "sub_verdicts": {
-            "MERT_v2_EP_ALF": "promote" if mert_promote else "kill",
+            "MERT_v2_30s_EP_ALF": "promote" if mert30_promote else "kill",
+            "MERT_v2_FullSong_EP_ALF": "promote" if mertfs_promote else "kill",
             "CLAP2_mid_NaFlex_EP_ALF": "promote" if clap_promote else "kill",
         },
         "reason": (
-            f"source={source_mode}; mert(p6_ndcg={mert_p6_ndcg_d:+.5f}, elec_jazz_auc={mert_elec_jazz_delta:+.5f}, "
-            f"mtt_auc={mert_mtt_auc_d:+.5f}, g3={g3_mert_ok}); "
+            f"source={source_mode}; mert30(p6_ndcg={mert30_ndcg_d:+.5f}, mtt_auc={mert_mtt_auc_d:+.5f}, g3={g3_m30_ok}); "
+            f"mertfs(p6_ndcg={mertfs_ndcg_d:+.5f}, g3={g3_mfs_ok}); "
             f"clap2(p6_ndcg={clap_p6_ndcg_d:+.5f}, ug1k_ndcg={clap_ug1k_ndcg_d:+.5f}, g3={g3_clap_ok})"
         ),
         "gates": {
-            "zero_leakage": mert_p6_eval["gate1_zero_leakage"],
-            "depth_variance": mert_p6_eval.get("gate2_depth_variance"),
-            "placebo_and_null_mert": g3_mert_rep,
+            "zero_leakage": mert30_p6_eval["gate1_zero_leakage"],
+            "depth_variance": mert30_p6_eval.get("gate2_depth_variance"),
+            "placebo_and_null_mert_30s": g3_m30_rep,
+            "placebo_and_null_mert_fullsong": g3_mfs_rep,
             "placebo_and_null_clap2": g3_clap_rep,
             "neural_health_ep": gate4_ep,
             "neural_health_alf": gate4_alf,
         },
         "metrics": {
-            "mert_p6": mert_p6_eval,
+            "mert_v2_30s_p6": mert30_p6_eval,
+            "mert_v2_fullsong_p6": mertfs_p6_eval,
             "mert_mtt": mert_mtt_eval,
             "clap2_p6": clap_p6_eval,
             "clap2_ug1k": clap_ug1k_eval,
         },
         "deltas": {
-            "mert_p6_ndcg20": round(mert_p6_ndcg_d, 5),
+            "mert_v2_30s_p6_ndcg20": round(mert30_ndcg_d, 5),
+            "mert_v2_fullsong_p6_ndcg20": round(mertfs_ndcg_d, 5),
             "mert_elec_jazz_auc": round(mert_elec_jazz_delta, 5),
             "mert_mtt_auc": round(mert_mtt_auc_d, 5),
             "clap2_p6_ndcg20": round(clap_p6_ndcg_d, 5),
@@ -2275,10 +2617,28 @@ def run_probe_a31_a46(
         dd = _require_live_data_dir(data_dir, probe_id="A31_A46_sep_vocal_teachers")
         cache_p = dd / "a31_a46_vocal_embeddings.npz"
         if not cache_p.exists():
-            _ = _extract_a31_a46_live(dd, device)
-            raise RuntimeError(
-                f"[A31_A46] Provide aligned benchmark labels in {cache_p} for zero-leakage evaluation."
-            )
+            # FAIL FAST (<1s) before GPU separation/ASR extraction!
+            labels_p = dd / "a31_a46_labels.npz"
+            if not labels_p.exists():
+                raise RuntimeError(
+                    f"[A31_A46] Missing pre-extracted {cache_p} AND missing required labels {labels_p}. "
+                    "Failing fast before GPU extraction (synthetic fallback is forbidden in live mode)."
+                )
+            audio_dir = dd / "audio"
+            audio_files = sorted(
+                p for ext in ("*.opus", "*.flac", "*.wav", "*.mp3") for p in audio_dir.glob(ext)
+            ) if audio_dir.is_dir() else []
+            if not audio_files:
+                raise RuntimeError(f"[A31_A46] Missing real audio files under {audio_dir} for live extraction.")
+            with np.load(labels_p, allow_pickle=False) as ld:
+                merged: dict[str, Any] = {k: ld[k] for k in ld.files}
+            prior_voc = merged.get("vocal_activity")
+            ext = _extract_a31_a46_live(audio_files, device, vocal_activity_prior=prior_voc)
+            merged["vocal_teacher_emb"] = ext["vocal_teacher_emb"]
+            merged["vocal_activity"] = ext["vocal_active"]
+            merged["sep_metrics_json"] = np.array(json.dumps(ext["sep_metrics"]))
+            merged["teacher_ab_json"] = np.array(json.dumps(ext["teacher_ab"]))
+            np.savez(cache_p, **merged)
         with np.load(cache_p, allow_pickle=False) as d:
             base_emb = d["base_emb"]
             sep_emb = d["sep_emb"] if "sep_emb" in d.files else d["vocal_teacher_emb"]
@@ -2434,15 +2794,19 @@ def _evaluate_nano_variant_vs_baseline(
     variant_metrics: dict[str, Any],
     base_metrics: dict[str, Any],
     thresholds: dict[str, float],
+    mtt_eval: dict[str, Any] | None = None,
+    p6_eval: dict[str, Any] | None = None,
     extra_gates: dict[str, Any] | None = None,
     extra_checks: dict[str, bool] | None = None,
     seed: int = 7,
 ) -> dict[str, Any]:
     """Compare a trained nano variant against baseline nano using ACTUAL extracted embeddings.
 
-    Wires Gate 1 (`assert_zero_leakage`) and downstream MTT/p6 probe deltas directly
-    to `variant_metrics["_val_embeddings"]` and `base_metrics["_val_embeddings"]`,
-    and computes real empirical permutation null & `param=0` placebo in Gate 3.
+    Wires Gate 1 (`assert_zero_leakage`) directly to `variant_metrics["_val_embeddings"]`
+    and continuous `_val_teacher_targets` (never fabricating MTT/p6 deltas from 4 `stem_active`
+    bits!). Reports `mtt_probe_auc_delta` / `p6_probe_ndcg20_delta` as `None` unless real
+    MTT/p6 evaluation dicts are provided, and uses genuine step-0 `val_placebo_cosine` +
+    empirical track-permutation `val_null_cosine` in Gate 3.
     """
     val_cos_delta = round(float(variant_metrics["val_cosine"]) - float(base_metrics["val_cosine"]), 5)
     wall_ratio = round(
@@ -2452,52 +2816,39 @@ def _evaluate_nano_variant_vs_baseline(
         float(variant_metrics["params"]) / max(float(base_metrics["params"]), 1.0), 4
     )
 
-    # Gate 1 + downstream probe evaluation strictly on ACTUAL trained model embeddings!
+    # Gate 1 zero-leakage check directly on ACTUAL trained model validation embeddings + continuous targets
     cand_emb = np.asarray(variant_metrics["_val_embeddings"], dtype=np.float32)
-    base_emb = np.asarray(base_metrics["_val_embeddings"], dtype=np.float32)
-    n_val = min(len(cand_emb), len(base_emb))
-    cand_emb, base_emb = cand_emb[:n_val], base_emb[:n_val]
-    y_val = np.asarray(variant_metrics["_val_labels"], dtype=np.float32)[:n_val]
-    if y_val.ndim == 1:
-        y_val = y_val[:, None]
-    # Ensure train/held split has non-empty partitions for Gate 1
+    y_tgt = np.asarray(variant_metrics["_val_teacher_targets"], dtype=np.float32)
+    n_val = min(len(cand_emb), len(y_tgt))
+    cand_emb, y_tgt = cand_emb[:n_val], y_tgt[:n_val]
     tr_mask = np.zeros(n_val, dtype=bool)
     tr_mask[: max(2, int(0.65 * n_val))] = True
+    held_mask = ~tr_mask
 
-    # Build deterministic pseudo-user relevance from held-out multi-tag targets for p6-style NDCG probe
-    u_labels = (y_val.T > 0.5) if y_val.shape[1] >= 2 else None
-    probe_eval = evaluate_frozen_embedding_probe(
-        cand_emb=cand_emb,
-        base_emb=base_emb,
-        train_mask=tr_mask,
-        eval_labels=y_val,
-        user_eval_labels=u_labels,
-        blend_weight=1.0,
-        seed=seed,
-    )
+    def _fit_val_probe(data: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
+        ws = fit_train_only_whitener(data["X"][tr_mask], drop_pc1=True, power=0.50)
+        z_tr = apply_whitener(data["X"][tr_mask], ws)
+        W = fit_train_only_ridge_probe(z_tr, data["Y"][tr_mask], alpha=10.0)
+        return {"mean": ws["mean"], "W_white": ws["W"], "W_probe": W}
 
-    # Gate 3 on val_cosine using empirical track-permutation null (never hardcoded 0.0!)
-    # and on downstream probe using real param=0 placebo + label-shuffle null!
+    gate1 = assert_zero_leakage(_fit_val_probe, {"X": cand_emb, "Y": y_tgt}, held_mask, atol=1e-5, seed=seed)
+
+    # Gate 3 on val_cosine using genuine step-0 untrained placebo + empirical permutation null
     g3_cos_ok, g3_cos_rep = _gate3_check(
         candidate_score=float(variant_metrics["val_cosine"]),
         baseline_score=float(base_metrics["val_cosine"]),
-        placebo_score=float(base_metrics["val_cosine"]),
+        placebo_score=float(variant_metrics["val_placebo_cosine"]),
         null_scores=float(variant_metrics["val_null_cosine"]),
         min_delta=float(thresholds.get("val_cos_delta", 0.004)),
     )
-    g3_probe_ok, g3_probe_rep = _gate3_check(
-        candidate_score=float(probe_eval["candidate_auc"]),
-        baseline_score=float(probe_eval["baseline_auc"]),
-        placebo_score=float(probe_eval["placebo_auc"]),
-        null_scores=probe_eval["null_aucs"],
-        min_delta=float(thresholds.get("mtt_auc_delta", 0.004)),
-    )
 
-    mtt_d = float(probe_eval["delta_auc"])
-    p6_d = float(probe_eval.get("delta_ndcg20", 0.0))
-    lift_ok = (
+    mtt_d: float | None = round(float(mtt_eval["delta_auc"]), 5) if mtt_eval is not None else None
+    p6_d: float | None = round(float(p6_eval["delta_ndcg20"]), 5) if p6_eval is not None else None
+
+    lift_ok = bool(
         g3_cos_ok
-        or (g3_probe_ok and (mtt_d >= float(thresholds.get("mtt_auc_delta", 0.004)) or p6_d >= float(thresholds.get("p6_ndcg_delta", 0.004))))
+        or (mtt_d is not None and mtt_d >= float(thresholds.get("mtt_auc_delta", 0.004)))
+        or (p6_d is not None and p6_d >= float(thresholds.get("p6_ndcg_delta", 0.004)))
     )
     wall_ok = wall_ratio <= float(thresholds.get("max_wall_ratio", 1.25))
     all_extra_ok = all(bool(v) for v in (extra_checks or {}).values())
@@ -2507,16 +2858,15 @@ def _evaluate_nano_variant_vs_baseline(
         "variant": variant_name,
         "verdict": verdict,
         "val_cos_delta": val_cos_delta,
-        "mtt_probe_auc_delta": round(mtt_d, 5),
-        "p6_probe_ndcg20_delta": round(p6_d, 5),
+        "mtt_probe_auc_delta": mtt_d,
+        "p6_probe_ndcg20_delta": p6_d,
         "wall_ratio": wall_ratio,
         "param_ratio": param_ratio,
         "metrics": _strip_private_arrays(variant_metrics),
         "baseline_metrics": _strip_private_arrays(base_metrics),
         "gates": {
-            "zero_leakage": probe_eval["gate1_zero_leakage"],
+            "zero_leakage": gate1,
             "placebo_and_null": g3_cos_rep,
-            "placebo_and_null_probe": g3_probe_rep,
             "neural_health": variant_metrics["gate4_neural_health"],
             **(extra_gates or {}),
         },
@@ -2533,6 +2883,7 @@ def run_probe_a12(
     base_metrics: dict[str, Any] | None = None,
     train_shards: list[Path] | None = None,
     val_shards: list[Path] | None = None,
+    array_pack: tuple[Path, Path] | None = None,
 ) -> dict[str, Any]:
     """A12: Middle-Block Looped Conformer (T=2) + LoopCD looped inductive projector."""
     t0 = time.perf_counter()
@@ -2544,7 +2895,7 @@ def run_probe_a12(
         base_model = EigenRhythmEncoderV1(cfg)
         base_metrics = run_micro_ablation_steps(
             base_model, cfg, steps=steps, device=device, dry_run=dry_run, seed=seed, n_samples=n_samples,
-            train_shards=train_shards, val_shards=val_shards,
+            train_shards=train_shards, val_shards=val_shards, array_pack=array_pack,
         )
 
     n_entry, n_core, n_exit = (1, 2, 1) if dry_run else (2, 3, 2)
@@ -2553,7 +2904,7 @@ def run_probe_a12(
     )
     loop_metrics = run_micro_ablation_steps(
         loop_model, cfg, steps=steps, device=device, dry_run=dry_run, seed=seed, n_samples=n_samples,
-        train_shards=train_shards, val_shards=val_shards,
+        train_shards=train_shards, val_shards=val_shards, array_pack=array_pack,
     )
 
     comp = _evaluate_nano_variant_vs_baseline(
@@ -2570,7 +2921,7 @@ def run_probe_a12(
         "status": "completed",
         "verdict": comp["verdict"],
         "reason": (
-            f"val_cos_delta={comp['val_cos_delta']:+.5f}, mtt_delta={comp['mtt_probe_auc_delta']:+.5f}, "
+            f"val_cos_delta={comp['val_cos_delta']:+.5f}, mtt_delta={comp['mtt_probe_auc_delta']}, "
             f"wall_ratio={comp['wall_ratio']:.3f}x, param_ratio={comp['param_ratio']:.3f}x"
         ),
         "gates": comp["gates"],
@@ -2599,6 +2950,7 @@ def run_probe_a15(
     strict_mamba_kernel: bool = False,
     train_shards: list[Path] | None = None,
     val_shards: list[Path] | None = None,
+    array_pack: tuple[Path, Path] | None = None,
 ) -> dict[str, Any]:
     """A15: Block AttnRes / DIFF V2 attention / Mamba-3 (honest backend reporting + graceful skip)."""
     t0 = time.perf_counter()
@@ -2610,7 +2962,7 @@ def run_probe_a15(
         base_model = EigenRhythmEncoderV1(cfg)
         base_metrics = run_micro_ablation_steps(
             base_model, cfg, steps=steps, device=device, dry_run=dry_run, seed=seed, n_samples=n_samples,
-            train_shards=train_shards, val_shards=val_shards,
+            train_shards=train_shards, val_shards=val_shards, array_pack=array_pack,
         )
 
     sub_results: dict[str, Any] = {}
@@ -2618,7 +2970,7 @@ def run_probe_a15(
     m_attnres = BlockAttnResNanoEncoder(cfg, block_size=2)
     r_attnres = run_micro_ablation_steps(
         m_attnres, cfg, steps=steps, device=device, dry_run=dry_run, seed=seed, n_samples=n_samples,
-        train_shards=train_shards, val_shards=val_shards,
+        train_shards=train_shards, val_shards=val_shards, array_pack=array_pack,
     )
     sub_results["block_attnres"] = _evaluate_nano_variant_vs_baseline(
         probe_id="A15_attnres_diffv2_mamba3",
@@ -2632,7 +2984,7 @@ def run_probe_a15(
     m_diffv2 = DiffV2NanoEncoder(cfg)
     r_diffv2 = run_micro_ablation_steps(
         m_diffv2, cfg, steps=steps, device=device, dry_run=dry_run, seed=seed, n_samples=n_samples,
-        train_shards=train_shards, val_shards=val_shards,
+        train_shards=train_shards, val_shards=val_shards, array_pack=array_pack,
     )
     sub_results["diff_v2"] = _evaluate_nano_variant_vs_baseline(
         probe_id="A15_attnres_diffv2_mamba3",
@@ -2657,7 +3009,7 @@ def run_probe_a15(
         m_mamba3 = Mamba3NanoEncoder(cfg, chunk_size=8 if dry_run else 16, use_cuda_kernel=mamba_cuda_ok)
         r_mamba3 = run_micro_ablation_steps(
             m_mamba3, cfg, steps=steps, device=device, dry_run=dry_run, seed=seed, n_samples=n_samples,
-            train_shards=train_shards, val_shards=val_shards,
+            train_shards=train_shards, val_shards=val_shards, array_pack=array_pack,
         )
         m3_eval = _evaluate_nano_variant_vs_baseline(
             probe_id="A15_attnres_diffv2_mamba3",
@@ -2705,18 +3057,18 @@ def run_probe_a43(
     base_metrics: dict[str, Any] | None = None,
     train_shards: list[Path] | None = None,
     val_shards: list[Path] | None = None,
+    array_pack: tuple[Path, Path] | None = None,
     source_sample_rate: int = 32_000,
 ) -> dict[str, Any]:
     """A43: 32 kHz stereo dual-res STFT vs 24 kHz baseline nano (+ full mid+energy mono-safety).
 
-    In live mode (`dry_run=False`), explicitly skips if source audio is `<= 24 kHz`
-    (e.g. `wave3_pack` 24 kHz Opus shards contain zero 12-16 kHz signal).
+    In live mode (`dry_run=False`), explicitly skips if source audio is `<= 24 kHz`.
     """
     t0 = time.perf_counter()
     if not dry_run and int(source_sample_rate) < 32_000:
         raise ProbeSkippedError(
             f"A43 requires >=32 kHz stereo source audio; detected {source_sample_rate} Hz pack "
-            "(wave3_pack/phase7_v12 24 kHz shards have zero 12-16 kHz content). Provide >=32 kHz raw audio."
+            "(24 kHz shards have zero 12-16 kHz content). Provide >=32 kHz raw audio."
         )
 
     thr = PROMOTE_THRESHOLDS["A43_32khz_dualres_stft"]
@@ -2728,17 +3080,15 @@ def run_probe_a43(
         base_model = EigenRhythmEncoderV1(cfg)
         base_metrics = run_micro_ablation_steps(
             base_model, cfg, steps=steps, device=device, dry_run=dry_run, seed=seed, n_samples=n_samples_24k,
-            train_shards=train_shards, val_shards=val_shards,
+            train_shards=train_shards, val_shards=val_shards, array_pack=array_pack,
         )
 
     m32 = Nano32kDualResEncoder(cfg)
-    # Pass `m32.cfg` (32_000 Hz!) so ShardedTarDistillDataset decodes at native 32 kHz!
     r32 = run_micro_ablation_steps(
         m32, m32.cfg, steps=steps, device=device, dry_run=dry_run, seed=seed, n_samples=n_samples_32k,
-        train_shards=train_shards, val_shards=val_shards,
+        train_shards=train_shards, val_shards=val_shards, array_pack=array_pack,
     )
 
-    # Verify strict P7-03/V12-02 mono-safety across ALL pure-mid branches (mid+short+cqt+hpss+energy)!
     m32.eval()
     with torch.no_grad():
         g = torch.Generator(device="cpu").manual_seed(seed + 43)
@@ -2799,41 +3149,56 @@ def run_probe_a47(
     seed: int = 7,
     train_shards: list[Path] | None = None,
     val_shards: list[Path] | None = None,
+    array_pack: tuple[Path, Path] | None = None,
 ) -> dict[str, Any]:
-    """A47: 5x12s multi-crop + factorized AggNet vs dedicated `1x30s` single-crop baseline nano."""
+    """A47: 5x12s multi-crop + factorized AggNet vs dedicated `1x30s` single-crop baseline nano.
+
+    Crops cleanly within actual track duration (`<= 30s`, zero silence padding) and runs
+    the `z_core` preview-vs-full leakage gate on real held-out validation crops in live mode.
+    """
     t0 = time.perf_counter()
     thr = PROMOTE_THRESHOLDS["A47_5x12s_aggnet"]
     cfg = make_nano_config(dry_run=dry_run, with_teacher_heads=True)
-    # Dedicated 1x30s baseline (NEVER overwrites or reuses 1x15s baseline!)
     n_samples_1x30 = 18_000 if dry_run else 24_000 * 30
     n_samples_5x12 = 6_000 if dry_run else 24_000 * 12
 
     base_1x30_model = EigenRhythmEncoderV1(cfg)
     base_1x30_metrics = run_micro_ablation_steps(
         base_1x30_model, cfg, steps=steps, device=device, dry_run=dry_run, seed=seed, n_samples=n_samples_1x30,
-        n_crops=1, train_shards=train_shards, val_shards=val_shards,
+        n_crops=1, train_shards=train_shards, val_shards=val_shards, array_pack=array_pack,
     )
 
     m_agg = NanoMultiCropAggNet(cfg, arc_dim=32)
     r_agg = run_micro_ablation_steps(
         m_agg, cfg, steps=steps, device=device, dry_run=dry_run, seed=seed, n_samples=n_samples_5x12,
-        n_crops=5, include_preview_s1_step=True, train_shards=train_shards, val_shards=val_shards,
+        n_crops=5, include_preview_s1_step=True, train_shards=train_shards, val_shards=val_shards, array_pack=array_pack,
     )
 
-    # Realistic preview-vs-full domain-leakage test on `z_core` (with Gate 1 zero-leakage probe):
-    # Full tracks: S=5 x 12s (cov=60s) vs Previews: S=1 x 30s (cov=30s)
+    # Preview-vs-full domain-leakage test on `z_core` using REAL held-out crops in live mode!
     m_agg.eval()
     with torch.no_grad():
-        g = torch.Generator(device="cpu").manual_seed(seed + 47)
-        x_full = torch.randn((12, 5, 2, n_samples_5x12), generator=g).to(device) * 0.2
+        val_crops = r_agg.get("_val_audio_crops")
+        if val_crops is not None and int(val_crops.shape[0]) >= 8:
+            x_full = val_crops[:16].to(device)
+        elif dry_run:
+            g = torch.Generator(device="cpu").manual_seed(seed + 47)
+            x_full = torch.randn((12, 5, 2, n_samples_5x12), generator=g).to(device) * 0.2
+        else:
+            raise RuntimeError("[A47] Missing real held-out validation crops for live `z_core` domain-leakage check.")
+
+        n_dom = int(x_full.shape[0])
         x_prev = x_full[:, :1, :, :]
-        z_full = m_agg(x_full, cov_span_s=torch.full((12, 1), 60.0, device=device))["z_core"].cpu().numpy()
-        z_prev = m_agg(x_prev, cov_span_s=torch.full((12, 1), 30.0, device=device))["z_core"].cpu().numpy()
+        # Honest actual crop spans: 30.0s across 5x12s within 30s track vs 12.0s for single 12s crop
+        full_span_s = 30.0
+        prev_span_s = float(n_samples_5x12) / float(max(cfg.sample_rate, 1)) if not dry_run else 12.0
+        z_full = m_agg(x_full, cov_span_s=torch.full((n_dom, 1), full_span_s, device=device))["z_core"].cpu().numpy()
+        z_prev = m_agg(x_prev, cov_span_s=torch.full((n_dom, 1), prev_span_s, device=device))["z_core"].cpu().numpy()
         X_dom = np.vstack([z_full, z_prev])
-        y_dom = np.array([1.0] * 12 + [0.0] * 12, dtype=np.float32)[:, None]
-        dom_tr = np.zeros(24, dtype=bool)
-        dom_tr[:8] = True
-        dom_tr[12:20] = True
+        y_dom = np.array([1.0] * n_dom + [0.0] * n_dom, dtype=np.float32)[:, None]
+        n_tr_each = max(2, int(0.65 * n_dom))
+        dom_tr = np.zeros(2 * n_dom, dtype=bool)
+        dom_tr[:n_tr_each] = True
+        dom_tr[n_dom : n_dom + n_tr_each] = True
         W_dom = fit_train_only_ridge_probe(X_dom[dom_tr], y_dom[dom_tr], alpha=10.0)
         domain_leak_auc = fast_macro_roc_auc(X_dom[~dom_tr] @ W_dom, y_dom[~dom_tr])
 
@@ -2853,7 +3218,7 @@ def run_probe_a47(
         "verdict": comp["verdict"],
         "reason": (
             f"val_cos_delta={comp['val_cos_delta']:+.5f}, wall_ratio={comp['wall_ratio']:.3f}x, "
-            f"z_core_domain_leak_auc={domain_leak_auc:.4f} (vs dedicated 1x30s baseline)"
+            f"z_core_domain_leak_auc={domain_leak_auc:.4f} (span {prev_span_s:.1f}s vs {full_span_s:.1f}s)"
         ),
         "gates": comp["gates"],
         "metrics": {**comp["metrics"], "z_core_domain_leak_auc": round(domain_leak_auc, 5)},
@@ -2906,27 +3271,33 @@ def run_wave2b_suite(
     t_suite = time.perf_counter()
     results: dict[str, Any] = {}
     base_15s_cache: dict[str, Any] | None = None
-    shards_cache: tuple[list[Path], list[Path], int] | None = None
+    live_data_cache: tuple[list[Path] | None, list[Path] | None, tuple[Path, Path] | None, int] | None = None
 
-    def _get_live_shards() -> tuple[list[Path] | None, list[Path] | None, int]:
-        nonlocal shards_cache
+    def _get_live_distill_data() -> tuple[list[Path] | None, list[Path] | None, tuple[Path, Path] | None, int]:
+        nonlocal live_data_cache
         if wcfg.dry_run:
-            return None, None, 32_000
-        if shards_cache is None:
+            return None, None, None, 32_000
+        if live_data_cache is None:
             dd = _require_live_data_dir(wcfg.data_dir, probe_id="nano_ablation")
-            shards_cache = discover_real_distill_shards(dd)
-        return shards_cache
+            arr_pack = discover_phase7_v12_array_pack(dd)
+            if arr_pack is not None:
+                pdir, adir, sr = arr_pack
+                live_data_cache = (None, None, (pdir, adir), sr)
+            else:
+                tr_sh, va_sh, sr = discover_real_distill_shards(dd)
+                live_data_cache = (tr_sh, va_sh, None, sr)
+        return live_data_cache
 
     def _get_base_15s_metrics() -> dict[str, Any]:
         nonlocal base_15s_cache
         if base_15s_cache is None:
             cfg = make_nano_config(dry_run=wcfg.dry_run, with_teacher_heads=True)
             n_samp = 12_000 if wcfg.dry_run else cfg.chunk_samples
-            tr_sh, va_sh, _ = _get_live_shards()
+            tr_sh, va_sh, arr_pk, _ = _get_live_distill_data()
             base_model = EigenRhythmEncoderV1(cfg)
             base_15s_cache = run_micro_ablation_steps(
                 base_model, cfg, steps=eff_steps, device=device, dry_run=wcfg.dry_run,
-                seed=wcfg.seed, n_samples=n_samp, train_shards=tr_sh, val_shards=va_sh,
+                seed=wcfg.seed, n_samples=n_samp, train_shards=tr_sh, val_shards=va_sh, array_pack=arr_pk,
             )
         return base_15s_cache
 
@@ -2949,30 +3320,30 @@ def run_wave2b_suite(
             elif pid == "A31_A46_sep_vocal_teachers":
                 res = run_probe_a31_a46(device=device, data_dir=wcfg.data_dir, dry_run=wcfg.dry_run, seed=wcfg.seed)
             elif pid == "A12_looped_conformer_loopcd":
-                tr_sh, va_sh, _ = _get_live_shards()
+                tr_sh, va_sh, arr_pk, _ = _get_live_distill_data()
                 res = run_probe_a12(
                     device=device, steps=eff_steps, dry_run=wcfg.dry_run, seed=wcfg.seed,
-                    base_metrics=_get_base_15s_metrics(), train_shards=tr_sh, val_shards=va_sh,
+                    base_metrics=_get_base_15s_metrics(), train_shards=tr_sh, val_shards=va_sh, array_pack=arr_pk,
                 )
             elif pid == "A15_attnres_diffv2_mamba3":
-                tr_sh, va_sh, _ = _get_live_shards()
+                tr_sh, va_sh, arr_pk, _ = _get_live_distill_data()
                 res = run_probe_a15(
                     device=device, steps=eff_steps, dry_run=wcfg.dry_run, seed=wcfg.seed,
                     base_metrics=_get_base_15s_metrics(), strict_mamba_kernel=wcfg.strict_mamba_kernel,
-                    train_shards=tr_sh, val_shards=va_sh,
+                    train_shards=tr_sh, val_shards=va_sh, array_pack=arr_pk,
                 )
             elif pid == "A43_32khz_dualres_stft":
-                tr_sh, va_sh, src_sr = _get_live_shards()
+                tr_sh, va_sh, arr_pk, src_sr = _get_live_distill_data()
                 res = run_probe_a43(
                     device=device, steps=eff_steps, dry_run=wcfg.dry_run, seed=wcfg.seed,
                     base_metrics=_get_base_15s_metrics(), train_shards=tr_sh, val_shards=va_sh,
-                    source_sample_rate=src_sr,
+                    array_pack=arr_pk, source_sample_rate=src_sr,
                 )
             elif pid == "A47_5x12s_aggnet":
-                tr_sh, va_sh, _ = _get_live_shards()
+                tr_sh, va_sh, arr_pk, _ = _get_live_distill_data()
                 res = run_probe_a47(
                     device=device, steps=eff_steps, dry_run=wcfg.dry_run, seed=wcfg.seed,
-                    train_shards=tr_sh, val_shards=va_sh,
+                    train_shards=tr_sh, val_shards=va_sh, array_pack=arr_pk,
                 )
             else:
                 raise ValueError(f"Unhandled probe {pid!r}")

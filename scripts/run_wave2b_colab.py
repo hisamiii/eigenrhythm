@@ -8,8 +8,8 @@ anti-waste discipline learned from `#530`:
      back to `L4` in round 1 (default `--allow-l4-after-rounds 0` = refuse `L4`
      entirely unless explicitly enabled; `T4` is permanently forbidden).
   2. Full `src/eigenrhythm` + `scripts/wave2b_remote_worker.py` tarball upload with
-     immediate remote import check, pip dependency bootstrap, and HF cache pull from
-     `hisamiii/eigenrhythm-cache` (`phase7_v12/` + `wave3_pack/`).
+     immediate remote import check, pip dependency bootstrap, secure HF token sync,
+     and HF cache pull from `hisamiii/eigenrhythm-cache` (`phase7_v12/*`).
   3. PID-monitored shell launcher writing `/content/worker.pid` and guaranteed
      `/content/status` (`OK` or `FAILED: ...`) via shell trap + Python top-level
      handler; polling checks `os.path.exists('/content/status')` and `kill -0 pid`
@@ -132,7 +132,7 @@ class Wave2BDriverConfig:
     hf_repo: str = HF_CACHE_REPO
     hf_prefix: str = HF_WAVE2B_PREFIX
     hf_phase7_prefix: str = "phase7_v12"
-    hf_wave3_prefix: str = "wave3_pack"
+    hf_token_file: Path | None = None
     push_hf: bool = True
     stop_on_done: bool = False  # NEVER stop warm VM unless explicitly requested AND clean!
     reuse_session: bool = False
@@ -342,7 +342,16 @@ for mod, pkg in optional:
         print(f"[wave2b-boot] optional {{pkg}} rc={{r.returncode}}", flush=True)
 PY
 
-echo "[wave2b-boot] syncing HF cache ({dcfg.hf_repo}: {dcfg.hf_phase7_prefix}/ + {dcfg.hf_wave3_prefix}/)..."
+echo "[wave2b-boot] configuring HF auth (no token printed)..."
+if [ -f {REMOTE}/.hf_token ]; then
+  chmod 600 {REMOTE}/.hf_token
+  mkdir -p "$HOME/.cache/huggingface"
+  cp {REMOTE}/.hf_token "$HOME/.cache/huggingface/token"
+  chmod 600 "$HOME/.cache/huggingface/token"
+  export HF_TOKEN="$(cat {REMOTE}/.hf_token)"
+fi
+
+echo "[wave2b-boot] syncing HF cache ({dcfg.hf_repo}: {dcfg.hf_phase7_prefix}/* ONLY; skipping 32.5 GB audio-only wave3_pack)..."
 python3 - <<'PY'
 import os
 from pathlib import Path
@@ -351,17 +360,19 @@ from huggingface_hub import snapshot_download
 data_root = Path({dcfg.remote_data_dir!r})
 data_root.mkdir(parents=True, exist_ok=True)
 repo_id = {dcfg.hf_repo!r}
-for pref in ({dcfg.hf_phase7_prefix!r}, {dcfg.hf_wave3_prefix!r}):
-    try:
-        snapshot_download(
-            repo_id=repo_id,
-            repo_type="dataset",
-            local_dir=str(data_root),
-            allow_patterns=[f"{{pref}}/*"],
-        )
-        print(f"[wave2b-boot] synced {{repo_id}}/{{pref}}", flush=True)
-    except Exception as exc:
-        print(f"[wave2b-boot] WARN snapshot_download {{pref}} failed: {{exc}}", flush=True)
+token = os.environ.get("HF_TOKEN") or None
+pref = {dcfg.hf_phase7_prefix!r}
+try:
+    snapshot_download(
+        repo_id=repo_id,
+        repo_type="dataset",
+        local_dir=str(data_root),
+        allow_patterns=[f"{{pref}}/*"],
+        token=token,
+    )
+    print(f"[wave2b-boot] synced {{repo_id}}/{{pref}}/*", flush=True)
+except Exception as exc:
+    print(f"[wave2b-boot] WARN snapshot_download {{pref}} failed: {{exc}}", flush=True)
 PY
 """
 
@@ -452,6 +463,24 @@ def _upload_wave2b_payload(
     )
     colab_fn(cfg, "upload", "-s", sess, str(tar_local), f"{REMOTE}/wave2b_payload.tar.gz", timeout=300)
     colab_fn(cfg, "upload", "-s", sess, str(launcher_local), f"{REMOTE}/launch_wave2b.sh", timeout=120)
+
+    # Securely sync HF token file if available locally (never printed or logged!)
+    tok_src: Path | None = None
+    if dcfg.hf_token_file is not None and Path(dcfg.hf_token_file).is_file():
+        tok_src = Path(dcfg.hf_token_file)
+    elif os.environ.get("HF_TOKEN"):
+        tmp_tok = stage_dir / ".hf_token"
+        tmp_tok.write_text(os.environ["HF_TOKEN"].strip(), encoding="utf-8")
+        os.chmod(tmp_tok, 0o600)
+        tok_src = tmp_tok
+    else:
+        default_tok = Path.home() / ".cache" / "huggingface" / "token"
+        if default_tok.is_file():
+            tok_src = default_tok
+    if tok_src is not None:
+        colab_fn(cfg, "upload", "-s", sess, str(tok_src), f"{REMOTE}/.hf_token", timeout=120)
+        if tok_src.parent == stage_dir:
+            tok_src.unlink(missing_ok=True)
 
     unpack_and_verify = (
         "import os, subprocess, sys, tarfile\n"
