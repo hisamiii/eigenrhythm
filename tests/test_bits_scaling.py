@@ -523,7 +523,10 @@ def test_chinchilla_minimum_4_points_bounds_and_validation() -> None:
     assert fit4["A"] >= 0.0 and fit4["B"] >= 0.0
     assert fit4["alpha"] > 0.0 and fit4["beta"] > 0.0
     assert fit4["L_inf"] < 8.65
-    assert fit4["data_vs_param_bottleneck"]["dominant"] == "data_limited"
+    assert fit4["identifiable"] is False
+    assert fit4["underdetermined"] is True
+    assert fit4["data_vs_param_bottleneck"]["dominant"] == "unidentifiable"
+    assert len(fit4["warnings"]) >= 1
 
     # Mutant resistance: even on adversarial upward-sloping loss, bounds hold strictly
     adv_pts = [(1e4, 1e3, 8.0), (1e5, 1e4, 8.5), (1e6, 1e5, 9.0), (1e7, 1e6, 9.5)]
@@ -654,3 +657,327 @@ def test_eval_harness_optional_bits_metrics_wiring_is_backward_compatible() -> N
     )
     assert res_ug["bits_metrics"]["tau"] == pytest.approx(1.0)
     assert res_ug["bits_metrics"]["tau_source"] == "fixed_default_1.0"
+
+
+# ---------------------------------------------------------------------------
+# 6. Adversarial Gate Regressions (Blockers 1-5 & Minor Notes)
+# ---------------------------------------------------------------------------
+
+
+def test_calibrate_above_262k_normal_10x_sharp_tau_and_shifts() -> None:
+    """Blocker 1: calibrate_softmax_temperature never crashes or drifts above 262,144 elements."""
+    rng = np.random.default_rng(1001)
+    n_u, n_i = 100, 3000  # 300,000 > 262,144
+    scores_f32 = rng.standard_normal((n_u, n_i)).astype(np.float32)
+    cand = rng.random((n_u, n_i)) > 0.05
+    pos = np.zeros((n_u, n_i), dtype=bool)
+    # Plant realistic sharp but non-degenerate positives (sampled from softmax(scores / 0.15))
+    # so the true optimal tau is strictly interior (~0.15) and scales cleanly by 10x.
+    for u in range(n_u):
+        c_idx = np.flatnonzero(cand[u])
+        logits = scores_f32[u, c_idx].astype(np.float64) / 0.15
+        logits -= logits.max()
+        p = np.exp(logits)
+        p /= p.sum()
+        pos[u, rng.choice(c_idx, p=p)] = True
+
+    # Normal float32 with sharp interior optimal tau (~0.15)
+    cal0 = calibrate_softmax_temperature(scores_f32, pos, cand)
+    assert 0.05 < cal0["tau"] < 0.5
+    assert cal0["prob_sum_max_err"] < 1e-6
+
+    # 10x scaled float32 scores
+    cal_10x = calibrate_softmax_temperature(scores_f32 * np.float32(10.0), pos, cand)
+    assert cal_10x["tau"] == pytest.approx(cal0["tau"] * 10.0, rel=1e-3)
+    assert cal_10x["val_bits_per_play"] == pytest.approx(cal0["val_bits_per_play"], abs=1e-5)
+    assert cal_10x["prob_sum_max_err"] < 1e-6
+
+    # Perfectly separable sharp-tau boundary case (tau -> tau_lo)
+    scores_sep = scores_f32.copy()
+    pos_sep = np.zeros_like(pos)
+    for u in range(n_u):
+        c_idx = np.flatnonzero(cand[u])
+        best_pos = c_idx[np.argmax(scores_sep[u, c_idx])]
+        pos_sep[u, best_pos] = True
+        scores_sep[u, best_pos] += np.float32(3.5)
+    cal_sharp = calibrate_softmax_temperature(scores_sep, pos_sep, cand, tau_bounds=(1e-3, 10.0))
+    assert cal_sharp["tau"] > 0.0
+    assert cal_sharp["prob_sum_max_err"] < 1e-6
+
+    # +1e5 shift on float32 (preserve float32 representation) and +1e7 shift on float64
+    cal_shift_f32 = calibrate_softmax_temperature(scores_f32 + np.float32(1e5), pos, cand)
+    assert cal_shift_f32["prob_sum_max_err"] < 1e-6
+
+    scores_f64 = scores_f32.astype(np.float64)
+    cal_f64 = calibrate_softmax_temperature(scores_f64, pos, cand)
+    cal_shift_f64 = calibrate_softmax_temperature(scores_f64 + 1e7, pos, cand)
+    assert cal_shift_f64["tau"] == pytest.approx(cal_f64["tau"], rel=1e-5)
+    assert cal_shift_f64["val_bits_per_play"] == pytest.approx(cal_f64["val_bits_per_play"], abs=1e-6)
+    assert cal_shift_f64["prob_sum_max_err"] < 1e-6
+
+
+def test_large_matrix_shift_invariance_1e7_and_pop_floor_1e45() -> None:
+    """Blocker 2: exact +1e7 shift invariance and float64 pop_floor=1e-45 above 262,144 elements."""
+    rng = np.random.default_rng(1002)
+    n_u, n_i = 100, 3000  # 300,000 > 262,144
+    scores_f64 = rng.standard_normal((n_u, n_i))
+    cand = rng.random((n_u, n_i)) > 0.05
+    pos = np.zeros((n_u, n_i), dtype=bool)
+    for u in range(n_u):
+        c_idx = np.flatnonzero(cand[u])
+        pos[u, c_idx[0]] = True
+        pos[u, c_idx[1]] = True
+
+    # +1e7 shift invariance in float64 must hold to machine precision (~1e-9, not 4.15e-2!)
+    m_base = compute_bits_per_play_metrics(scores_f64, pos, cand, tau=0.7)
+    m_shift = compute_bits_per_play_metrics(scores_f64 + 1e7, pos, cand, tau=0.7)
+    assert m_shift["bits_per_play"] == pytest.approx(m_base["bits_per_play"], abs=1e-8)
+    assert m_shift["bits_per_play_micro"] == pytest.approx(m_base["bits_per_play_micro"], abs=1e-8)
+
+    # pop_floor = 1e-45 (below float32 min normal 1.17e-38) with zero-count positive cold items
+    pop = rng.random(n_i) + 0.01
+    pop[:20] = 0.0  # ensure pos at c_idx[0]/c_idx[1] frequently hits zero-count cold items
+    pop /= pop.sum()
+    m_pop = compute_bits_per_play_metrics(scores_f64, pos, cand, tau=0.7, pop_prior=pop, pop_floor=1e-45)
+    ref_pop = _reference_bits_per_play_f64(scores_f64, pos, cand, tau=0.7, pop_prior=pop, pop_floor=1e-45)
+    assert math.isfinite(m_pop["pop_bits"])
+    assert m_pop["pop_bits"] == pytest.approx(ref_pop["pop_bits"], abs=1e-9)
+    assert m_pop["pop_bits_micro"] == pytest.approx(ref_pop["pop_bits_micro"], abs=1e-9)
+    assert m_pop["bits_per_play"] == pytest.approx(ref_pop["bits_per_play"], abs=1e-9)
+
+
+def test_chinchilla_identifiability_collinear_1d_and_underdetermined() -> None:
+    """Blocker 3: expose identifiability diagnostics and never fabricate bottleneck on unidentifiable designs."""
+    # 1. Well-posed 4x4 grid -> identifiable=True, no warnings
+    ns = np.array([1e4, 1e5, 1e6, 1e7])
+    ds = np.array([1e3, 1e4, 1e5, 1e6])
+    nn, dd = np.meshgrid(ns, ds)
+    n_f, d_f = nn.ravel(), dd.ravel()
+    l_grid = 8.0 + 100.0 / (n_f ** 0.40) + 50.0 / (d_f ** 0.35)
+    fit_ok = fit_chinchilla_bayes_floor(np.column_stack([n_f, d_f, l_grid]), n_boot=0)
+    assert fit_ok["identifiable"] is True
+    assert fit_ok["underdetermined"] is False
+    assert fit_ok["warnings"] == []
+    assert fit_ok["dof"] == 11
+    assert fit_ok["n_unique_N"] == 4 and fit_ok["n_unique_D"] == 4
+    assert abs(fit_ok["log_nd_corr"]) < 1e-6
+    assert fit_ok["data_vs_param_bottleneck"]["dominant"] in ("data_limited", "param_limited", "balanced")
+
+    # 2. Collinear D = 20 * N (compute-optimal ray) -> unidentifiable with collinearity warning
+    n_col = np.geomspace(1e4, 1e7, 8)
+    d_col = 20.0 * n_col
+    l_col = 8.0 + 100.0 / (n_col ** 0.40) + 50.0 / (d_col ** 0.35)
+    fit_col = fit_chinchilla_bayes_floor(np.column_stack([n_col, d_col, l_col]), n_boot=0)
+    assert fit_col["identifiable"] is False
+    assert abs(fit_col["log_nd_corr"]) >= 0.999
+    assert any("collinear_log_ND" in w for w in fit_col["warnings"])
+    assert fit_col["data_vs_param_bottleneck"]["dominant"] == "unidentifiable"
+    assert fit_col["data_vs_param_bottleneck"]["identifiable"] is False
+
+    # 3. Fixed-N 1D sweep (8 points) -> unidentifiable with constant_N warning
+    d_1d = np.geomspace(1e3, 1e6, 8)
+    n_1d = np.full_like(d_1d, 1e6)
+    l_1d = 8.2 + 50.0 / (d_1d ** 0.35)
+    fit_1dn = fit_chinchilla_bayes_floor(np.column_stack([n_1d, d_1d, l_1d]), n_boot=0)
+    assert fit_1dn["identifiable"] is False
+    assert fit_1dn["n_unique_N"] == 1 and fit_1dn["n_unique_D"] == 8
+    assert fit_1dn["log_nd_corr"] is None
+    assert any("constant_N" in w for w in fit_1dn["warnings"])
+    assert fit_1dn["data_vs_param_bottleneck"]["dominant"] == "unidentifiable"
+
+    # 4. Fixed-D 1D sweep (8 points) -> unidentifiable with constant_D warning
+    fit_1dd = fit_chinchilla_bayes_floor(np.column_stack([d_1d, n_1d, l_1d]), n_boot=0)
+    assert fit_1dd["identifiable"] is False
+    assert fit_1dd["n_unique_D"] == 1 and fit_1dd["n_unique_N"] == 8
+    assert any("constant_D" in w for w in fit_1dd["warnings"])
+    assert fit_1dd["data_vs_param_bottleneck"]["dominant"] == "unidentifiable"
+
+    # 5. 4-point non-collinear 2D sweep -> underdetermined (dof = -1), unidentifiable
+    pts_under = [
+        (1e4, 1e3, 8.0 + 100.0 / (1e4 ** 0.4) + 50.0 / (1e3 ** 0.35)),
+        (1e6, 1e3, 8.0 + 100.0 / (1e6 ** 0.4) + 50.0 / (1e3 ** 0.35)),
+        (1e4, 1e6, 8.0 + 100.0 / (1e4 ** 0.4) + 50.0 / (1e6 ** 0.35)),
+        (1e6, 1e6, 8.0 + 100.0 / (1e6 ** 0.4) + 50.0 / (1e6 ** 0.35)),
+    ]
+    fit_u4 = fit_chinchilla_bayes_floor(pts_under, n_boot=0)
+    assert fit_u4["underdetermined"] is True
+    assert fit_u4["dof"] == -1
+    assert fit_u4["identifiable"] is False
+    assert any("underdetermined" in w for w in fit_u4["warnings"])
+    assert fit_u4["data_vs_param_bottleneck"]["dominant"] == "unidentifiable"
+
+
+def test_chinchilla_narrow_alpha_beta_bounds_no_crash() -> None:
+    """Blocker 4: valid narrow alpha_bounds=(0.001, 0.02) and beta_bounds=(3.0, 5.0) never crash restarts."""
+    ns = np.array([1e4, 1e5, 1e6, 1e7])
+    ds = np.array([1e3, 1e4, 1e5, 1e6])
+    nn, dd = np.meshgrid(ns, ds)
+    n_f, d_f = nn.ravel(), dd.ravel()
+    l_vals = 8.0 + 2.0 / (n_f ** 0.01) + 1e10 / (d_f ** 3.5)
+
+    fit_narrow = fit_chinchilla_bayes_floor(
+        np.column_stack([n_f, d_f, l_vals]),
+        alpha_bounds=(0.001, 0.02),
+        beta_bounds=(3.0, 5.0),
+        n_restarts=16,
+        n_boot=10,
+        seed=1004,
+    )
+    assert 0.001 <= fit_narrow["alpha"] <= 0.02
+    assert 3.0 <= fit_narrow["beta"] <= 5.0
+    assert fit_narrow["L_inf"] >= 0.0
+    assert math.isfinite(fit_narrow["huber_loss"])
+
+
+def test_ug1k_val_ctx_with_cold_ctx_structure() -> None:
+    """Blocker 5: load_ug1k_context-shaped val_ctx scores val_ctx['cold_ctx'] cleanly without KeyError."""
+    rng = np.random.default_rng(1005)
+    arts = np.concatenate([
+        np.arange(120),
+        np.repeat(np.arange(120, 180), 2),
+        np.repeat(np.arange(180, 190), 20),
+    ]).astype(np.int64)
+    n_i = len(arts)
+    neutral = rng.standard_normal((n_i, 8)).astype(np.float32)
+    neutral /= np.linalg.norm(neutral, axis=1, keepdims=True) + 1e-8
+
+    def _make_ug_scores(seed_offset: int) -> np.ndarray:
+        r = np.random.default_rng(1005 + seed_offset)
+        s = r.standard_normal((4, n_i)).astype(np.float32)
+        s -= s.mean(axis=0, keepdims=True)
+        s[:, :120] /= float(s[:, :120].std())
+        s[:, 240:] /= float(s[:, 240:].std())
+        return s
+
+    def _make_ug_ctx(scores: np.ndarray, track_offset: int) -> dict:
+        users_ug = [SimpleNamespace(user_id=f"u{ui}", genre_bucket="metal_punk_hardcore") for ui in range(4)]
+        t_splits = [SimpleNamespace(train_tracks={0, 1}, new_test_tracks={10 + ui}) for ui in range(4)]
+        c_splits = [
+            SimpleNamespace(
+                seen_artists={int(arts[0]), int(arts[1])},
+                test_tracks={track_offset + ui, track_offset + 10 + ui},
+                sticky_test_tracks={track_offset + ui},
+            )
+            for ui in range(4)
+        ]
+        corpus_ug = {
+            "N": n_i, "A": int(arts.max()) + 1, "U": 4, "users": users_ug,
+            "track_artist_id": arts, "track_genre_id": np.arange(n_i, dtype=np.int64) % 6,
+            "is_ultra_ug": (np.arange(n_i) % 2) == 0, "long_tail_mask": np.arange(n_i) >= 50,
+            "train_user_pop": np.ones(n_i, dtype=np.float64) * 2.0,
+            "user_genre_dists": np.full((4, 6), 1.0 / 6.0, dtype=np.float64),
+            "t_splits": t_splits, "c_splits": c_splits,
+            "c_sticky_test_tracks": [{track_offset + ui} for ui in range(4)],
+            "ext_track_plays": np.ones(n_i, dtype=np.float64) * 3.0,
+            "global_train_plays": np.ones(n_i, dtype=np.float64) * 3.0,
+            "held_r6_arr": np.arange(20, 60, dtype=np.int64),
+            "r6_test_tracks": [{20 + ui} for ui in range(4)],
+            "r6_seen_artists": [{int(arts[0])} for ui in range(4)],
+        }
+        # Exactly mirrors load_ug1k_context: NO top-level base_scores/X!
+        sub = {"base_scores": scores}
+        return {
+            "corpus": corpus_ug, "arts": arts, "neutral_emb": neutral,
+            "temporal_ctx": sub, "cold_ctx": sub, "r6_ctx": sub,
+        }
+
+    # Strict plugin that raises KeyError if called with top-level ug1k dict instead of cold_ctx
+    plugin = CallableRankerPlugin("strict_ug1k", lambda c: c["base_scores"])
+    ug_te = _make_ug_ctx(_make_ug_scores(1), track_offset=15)
+    ug_val = _make_ug_ctx(_make_ug_scores(2), track_offset=30)
+
+    res = evaluate_plugin(
+        plugin, benchmark="bench_underground_1k", ctx=ug_te, run_fit=False, n_boot=10,
+        val_ctx=ug_val,
+    )
+    bm = res["bits_metrics"]
+    assert bm["tau_source"] == "disjoint_val"
+    assert bm["tau"] > 0.0
+    assert math.isfinite(bm["bits_per_play"])
+
+    # Perturbing test cold_ctx scores must NOT change val-calibrated tau
+    ug_te_pert = _make_ug_ctx(_make_ug_scores(1) * 4.0 + 2.0, track_offset=15)
+    res_pert = evaluate_plugin(
+        plugin, benchmark="bench_underground_1k", ctx=ug_te_pert, run_fit=False, n_boot=10,
+        val_ctx=ug_val,
+    )
+    assert res_pert["bits_metrics"]["tau"] == bm["tau"]
+
+
+def test_extreme_finite_scores_1e306_and_zero_positive_row_nan_alignment() -> None:
+    """Minor notes: no float64 overflow on 1e306 with tau=1e-3, and aligned zero-positive row NaN handling."""
+    rng = np.random.default_rng(1006)
+    offsets = rng.normal(0.0, 0.5, size=(10, 16))
+    pos = np.zeros((10, 16), dtype=bool)
+    pos[:, 0] = True
+    cand = np.ones((10, 16), dtype=bool)
+
+    # Extreme finite 1e306 scores with tau=1e-3 (beta=1e3) would overflow sc64 * beta (>1.8e308)
+    # unless row max is subtracted before scaling by beta!
+    sc_const_huge = np.full((10, 16), 1e306, dtype=np.float64)
+    m_const_huge = compute_bits_per_play_metrics(sc_const_huge, pos, cand, tau=1e-3)
+    assert math.isfinite(m_const_huge["bits_per_play"])
+    assert m_const_huge["bits_per_play"] == pytest.approx(math.log2(16), abs=1e-12)
+
+    sc_sep_huge = np.full((10, 16), 1e306 - 1e295, dtype=np.float64)
+    sc_sep_huge[:, 0] = 1e306
+    m_sep_huge = compute_bits_per_play_metrics(sc_sep_huge, pos, cand, tau=1e-3)
+    assert math.isfinite(m_sep_huge["bits_per_play"])
+    assert m_sep_huge["bits_per_play"] == pytest.approx(0.0, abs=1e-12)
+
+    cal_huge = calibrate_softmax_temperature(sc_const_huge, pos, cand, tau_bounds=(1e-3, 1e3))
+    assert cal_huge["tau"] == pytest.approx(1.0)
+    assert cal_huge["prob_sum_max_err"] < 1e-6
+
+    # Aligned zero-positive row NaN handling: row 0 has 0 positives and NaN scores -> ignored in BOTH
+    sc_zero_nan = offsets.copy()
+    pos_zero = pos.copy()
+    pos_zero[0, :] = False
+    sc_zero_nan[0, 3] = np.nan
+
+    cal_z = calibrate_softmax_temperature(sc_zero_nan, pos_zero, cand)
+    m_z = compute_bits_per_play_metrics(sc_zero_nan, pos_zero, cand, tau=cal_z["tau"])
+    assert cal_z["n_val_users"] == 9
+    assert m_z["n_users"] == 9
+    assert math.isfinite(m_z["bits_per_play"])
+
+    # Active row with NaN on valid candidate still fails loudly in BOTH
+    sc_active_nan = offsets.copy()
+    sc_active_nan[1, 3] = np.nan
+    with pytest.raises(ValueError, match="non-finite"):
+        calibrate_softmax_temperature(sc_active_nan, pos_zero, cand)
+    with pytest.raises(ValueError, match="non-finite"):
+        compute_bits_per_play_metrics(sc_active_nan, pos_zero, cand, tau=1.0)
+
+
+def test_chinchilla_steep_downward_extrapolation_kills_drop_L_inf_nonneg_mutant() -> None:
+    """Minor note: steep downward curve would drive unconstrained L_inf < 0 (kills M4b_drop_L_inf_nonneg_bound)."""
+    from scipy.optimize import minimize
+
+    ns = np.array([1e2, 1e3, 1e4, 1e5])
+    ds = np.array([1e2, 1e3, 1e4, 1e5])
+    nn, dd = np.meshgrid(ns, ds)
+    n_f, d_f = nn.ravel(), dd.ravel()
+    # Synthetic curve whose true unconstrained asymptote is negative (-2.5), clipped to >= 0 observed losses
+    l_steep = -2.5 + 15.0 / (n_f ** 0.12) + 12.0 / (d_f ** 0.12)
+    assert np.all(l_steep > 0.0)
+
+    # Confirm an unconstrained mutant (dropping L_inf >= 0) recovers L_inf < -1.0 on this exact dataset
+    def _unconstrained_loss(p: np.ndarray) -> float:
+        pred = p[0] + p[1] / (n_f ** p[2]) + p[3] / (d_f ** p[4])
+        return float(np.mean((pred - l_steep) ** 2))
+
+    uncon = minimize(
+        _unconstrained_loss,
+        x0=np.array([-2.0, 14.0, 0.12, 11.0, 0.12]),
+        method="L-BFGS-B",
+        bounds=[(None, None), (0.0, None), (1e-3, 5.0), (0.0, None), (1e-3, 5.0)],
+    )
+    assert uncon.x[0] < -1.0  # proves M4b_drop_L_inf_nonneg_bound mutant would go strongly negative!
+
+    # Bounded fitter MUST enforce L_inf >= 0.0 and bootstrap CI lower bound >= 0.0
+    fit = fit_chinchilla_bayes_floor(np.column_stack([n_f, d_f, l_steep]), n_boot=30, seed=1007)
+    assert fit["L_inf"] >= 0.0
+    assert fit["L_inf_ci"]["ci_lo"] >= 0.0
+    assert fit["A"] >= 0.0 and fit["B"] >= 0.0
+    assert fit["alpha"] > 0.0 and fit["beta"] > 0.0

@@ -590,7 +590,6 @@ def evaluate_plugin(
 # --- 4. Information-Theoretic Bits-Per-Play & Chinchilla Bayes-Ceiling Scaling ---
 
 _INV_LN2 = 1.0 / math.log(2.0)
-_FAST_F32_ELEM_THRESHOLD = 262_144
 
 
 def _as_binary_mask(
@@ -663,28 +662,35 @@ def _prepare_pop_prior(
     return q, np.log2(q)
 
 
-def _exact_row_lse_and_pos_sum(
+def _exact_row_shifted_lse_and_pos_sum(
     s_row: np.ndarray, p_row: np.ndarray, c_row: np.ndarray | None, beta: float,
-) -> tuple[float, float]:
+) -> tuple[float, float, float]:
+    """Return `(lse_shifted, pos_sum_shifted, row_shift)` in float64, subtracting max before `* beta`."""
     s64 = np.asarray(s_row, dtype=np.float64)
     if c_row is None:
         if not np.all(np.isfinite(s64)):
             raise ValueError("scores contain non-finite values on valid candidates")
-        scaled = s64 * beta
-        m = float(np.max(scaled))
-        lse = m + math.log(float(np.sum(np.exp(scaled - m))))
-        pos_sum = float(np.sum(scaled[p_row])) if np.any(p_row) else 0.0
-        return lse, pos_sum
+        m_raw = float(np.max(s64))
+        with np.errstate(over="ignore"):
+            scaled = (s64 - m_raw) * beta
+        lse_s = math.log(float(np.sum(np.exp(scaled))))
+        pos_sum_s = float(np.sum(scaled[p_row])) if np.any(p_row) else 0.0
+        return lse_s, pos_sum_s, m_raw
     if not np.any(c_row):
-        return 0.0, 0.0
+        return 0.0, 0.0, 0.0
     valid_s = s64[c_row]
     if not np.all(np.isfinite(valid_s)):
         raise ValueError("scores contain non-finite values on valid candidates")
-    scaled_valid = valid_s * beta
-    m = float(np.max(scaled_valid))
-    lse = m + math.log(float(np.sum(np.exp(scaled_valid - m))))
-    pos_sum = float(np.sum(s64[p_row] * beta)) if np.any(p_row) else 0.0
-    return lse, pos_sum
+    m_raw = float(np.max(valid_s))
+    with np.errstate(over="ignore"):
+        scaled_valid = (valid_s - m_raw) * beta
+    lse_s = math.log(float(np.sum(np.exp(scaled_valid))))
+    if np.any(p_row):
+        with np.errstate(over="ignore"):
+            pos_sum_s = float(np.sum((s64[p_row] - m_raw) * beta))
+    else:
+        pos_sum_s = 0.0
+    return lse_s, pos_sum_s, m_raw
 
 
 def _compute_lse_and_stats(
@@ -695,84 +701,37 @@ def _compute_lse_and_stats(
     *,
     pop_q: np.ndarray | None = None,
     pop_log2_q: np.ndarray | None = None,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray | None, np.ndarray | None]:
-    """Compute per-user `(lse, pos_sum, pos_cnt, n_cand, pop_z, pop_pos_log2)` cleanly and fast."""
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray | None, np.ndarray | None]:
+    """Compute per-user `(lse_shifted, pos_sum_shifted, row_shift, pos_cnt, n_cand, pop_z, pop_pos_log2)` in float64."""
     n_u, n_i = sc.shape
-    lse = np.empty(n_u, dtype=np.float64)
-    pos_sum = np.empty(n_u, dtype=np.float64)
+    lse_shifted = np.zeros(n_u, dtype=np.float64)
+    pos_sum_shifted = np.zeros(n_u, dtype=np.float64)
+    row_shift = np.zeros(n_u, dtype=np.float64)
     pos_cnt = np.empty(n_u, dtype=np.int64)
     n_cand = np.empty(n_u, dtype=np.int64)
     pop_z = np.empty(n_u, dtype=np.float64) if pop_q is not None else None
     pop_pos_log2 = np.empty(n_u, dtype=np.float64) if pop_q is not None else None
 
-    if n_u * n_i <= _FAST_F32_ELEM_THRESHOLD:
-        sc64 = np.asarray(sc, dtype=np.float64)
-        if cm is not None:
-            cm2 = np.broadcast_to(cm, (n_u, n_i))
-            if np.any(pm & ~cm2):
-                raise ValueError("Positive targets must be a subset of candidate_mask")
-            n_cand[:] = cm2.sum(axis=1, dtype=np.int64)
-            pos_cnt[:] = pm.sum(axis=1, dtype=np.int64)
-            valid_c_vals = sc64[cm2]
-            if valid_c_vals.size > 0 and not np.all(np.isfinite(valid_c_vals)):
-                raise ValueError("scores contain non-finite values on valid candidates")
-            b = np.where(cm2, sc64 * beta, -np.inf)
-            has_c = n_cand > 0
-            m = np.zeros((n_u, 1), dtype=np.float64)
-            if np.any(has_c):
-                m[has_c] = b[has_c].max(axis=1, keepdims=True)
-            exp_b = np.zeros_like(b)
-            if np.any(has_c):
-                exp_b[has_c] = np.exp(b[has_c] - m[has_c])
-            lse[:] = 0.0
-            if np.any(has_c):
-                lse[has_c] = m[has_c, 0] + np.log(exp_b[has_c].sum(axis=1))
-            pos_sum[:] = np.where(pm, sc64 * beta, 0.0).sum(axis=1, dtype=np.float64)
-            if pop_q is not None and pop_log2_q is not None and pop_z is not None and pop_pos_log2 is not None:
-                pq2 = np.broadcast_to(pop_q, (n_u, n_i))
-                pl2 = np.broadcast_to(pop_log2_q, (n_u, n_i))
-                pop_z[:] = np.where(cm2, pq2, 0.0).sum(axis=1, dtype=np.float64)
-                pop_pos_log2[:] = np.where(pm, pl2, 0.0).sum(axis=1, dtype=np.float64)
-        else:
-            if not np.all(np.isfinite(sc64)):
-                raise ValueError("scores contain non-finite values on valid candidates")
-            n_cand[:] = n_i
-            pos_cnt[:] = pm.sum(axis=1, dtype=np.int64)
-            b = sc64 * beta
-            m = b.max(axis=1, keepdims=True)
-            lse[:] = m[:, 0] + np.log(np.exp(b - m).sum(axis=1))
-            pos_sum[:] = np.where(pm, b, 0.0).sum(axis=1, dtype=np.float64)
-            if pop_q is not None and pop_log2_q is not None and pop_z is not None and pop_pos_log2 is not None:
-                pq2 = np.broadcast_to(pop_q, (n_u, n_i))
-                pl2 = np.broadcast_to(pop_log2_q, (n_u, n_i))
-                pop_z[:] = pq2.sum(axis=1, dtype=np.float64)
-                pop_pos_log2[:] = np.where(pm, pl2, 0.0).sum(axis=1, dtype=np.float64)
-        return lse, pos_sum, pos_cnt, n_cand, pop_z, pop_pos_log2
-
-    # Fast cache-blocked vectorized float32 + BLAS path (<50 ms on 1,000 x 17,303) with exact float64 fallback.
-    chunk = 64
-    beta32 = np.float32(beta)
-    buf = np.empty((chunk, n_i), dtype=np.float32)
-    buf2 = np.empty((chunk, n_i), dtype=np.float32)
+    # Unified cache-blocked float64 + BLAS path (<50 ms on 1,000 x 17,303) with exact per-row fallback.
+    chunk = min(32, n_u)
+    buf = np.empty((chunk, n_i), dtype=np.float64)
+    buf2 = np.empty((chunk, n_i), dtype=np.float64)
     bbuf = np.empty((chunk, n_i), dtype=bool)
-    ones = np.ones(n_i, dtype=np.float32)
+    ones = np.ones(n_i, dtype=np.float64)
     c_is_1d = cm is not None and cm.ndim == 1
-    c_1d_f32 = cm.astype(np.float32) if c_is_1d and cm is not None else None
+    c_1d_f64 = cm.astype(np.float64) if c_is_1d and cm is not None else None
     c_1d_count = int(cm.sum()) if c_is_1d and cm is not None else 0
-    pop_q32 = pop_q.astype(np.float32, copy=False) if pop_q is not None else None
-    pop_log2_q32 = pop_log2_q.astype(np.float32, copy=False) if pop_log2_q is not None else None
     w_c: np.ndarray | None = None
     w_p: np.ndarray | None = None
     pop_const_z: float | None = None
-    if pop_q is not None and pop_q32 is not None and pop_log2_q32 is not None:
-        if pop_q.ndim == 1:
-            w_p = np.column_stack([ones, pop_log2_q32])
-            if cm is None:
-                pop_const_z = float(pop_q.sum())
-            elif c_is_1d and cm is not None:
-                pop_const_z = float(pop_q[cm].sum())
-            else:
-                w_c = np.column_stack([ones, pop_q32])
+    if pop_q is not None and pop_log2_q is not None and pop_q.ndim == 1:
+        w_p = np.column_stack([ones, pop_log2_q])
+        if cm is None:
+            pop_const_z = float(pop_q.sum())
+        elif c_is_1d and cm is not None:
+            pop_const_z = float(pop_q[cm].sum())
+        else:
+            w_c = np.column_stack([ones, pop_q])
 
     for start in range(0, n_u, chunk):
         end = min(start + chunk, n_u)
@@ -786,7 +745,7 @@ def _compute_lse_and_stats(
             if bbuf[:k].any():
                 raise ValueError("Positive targets must be a subset of candidate_mask")
 
-        # 1. Load positives into b2 (float32) and compute pos_cnt (+ pop_pos_log2 via BLAS if 1D pop_prior).
+        # 1. Load positives into b2 (float64) and compute pos_cnt (+ pop_pos_log2 via BLAS if 1D pop_prior).
         np.copyto(b2, p)
         if w_p is not None and pop_pos_log2 is not None:
             pr = b2 @ w_p
@@ -794,39 +753,40 @@ def _compute_lse_and_stats(
             pop_pos_log2[start:end] = pr[:, 1]
         else:
             pos_cnt[start:end] = np.rint(b2 @ ones).astype(np.int64)
-            if pop_log2_q32 is not None and pop_pos_log2 is not None:
-                pl_c = pop_log2_q32 if pop_log2_q32.ndim == 1 else pop_log2_q32[start:end]
+            if pop_log2_q is not None and pop_pos_log2 is not None:
+                pl_c = pop_log2_q if pop_log2_q.ndim == 1 else pop_log2_q[start:end]
                 pop_pos_log2[start:end] = (b2 * pl_c) @ ones
 
-        # 2. Scale scores into b and accumulate pos_sum via b2 *= b.
-        np.multiply(sc[start:end], beta32, out=b, casting="unsafe")
-        with np.errstate(invalid="ignore", over="ignore"):
-            b2 *= b
-        pos_sum[start:end] = b2 @ ones
+        # 2. Promote scores to float64, subtract row_max BEFORE scaling by beta (exact shift invariance & overflow guard).
+        np.copyto(b, sc[start:end])
         row_max = b.max(axis=1, keepdims=True)
         row_min = b.min(axis=1)
+        row_shift[start:end] = row_max[:, 0]
+        with np.errstate(invalid="ignore", over="ignore"):
+            b -= row_max
+            b *= beta
+            b2 *= b
+        pos_sum_shifted[start:end] = b2 @ ones
 
-        # 3. Compute n_cand, pop_z, and masked exp sum using BLAS reductions.
+        # 3. Compute n_cand, float64 pop_z, and masked exp sum via BLAS reductions.
         if c is None:
             n_cand[start:end] = n_i
             if pop_const_z is not None and pop_z is not None:
                 pop_z[start:end] = pop_const_z
-            elif pop_q32 is not None and pop_z is not None:
-                pop_z[start:end] = (pop_q32 if pop_q32.ndim == 1 else pop_q32[start:end]) @ ones
+            elif pop_q is not None and pop_z is not None:
+                pop_z[start:end] = (pop_q if pop_q.ndim == 1 else pop_q[start:end]) @ ones
             with np.errstate(invalid="ignore", over="ignore"):
-                b -= row_max
                 np.exp(b, out=b)
-        elif c_is_1d and c_1d_f32 is not None:
+        elif c_is_1d and c_1d_f64 is not None:
             n_cand[start:end] = c_1d_count
             if pop_const_z is not None and pop_z is not None:
                 pop_z[start:end] = pop_const_z
-            elif pop_q32 is not None and pop_z is not None:
-                pq_c = pop_q32 if pop_q32.ndim == 1 else pop_q32[start:end]
-                pop_z[start:end] = pq_c @ c_1d_f32
+            elif pop_q is not None and pop_z is not None:
+                pq_c = pop_q if pop_q.ndim == 1 else pop_q[start:end]
+                pop_z[start:end] = pq_c @ c_1d_f64
             with np.errstate(invalid="ignore", over="ignore"):
-                b -= row_max
                 np.exp(b, out=b)
-                b *= c_1d_f32
+                b *= c_1d_f64
         else:
             np.copyto(b2, c)
             if w_c is not None and pop_z is not None:
@@ -835,30 +795,44 @@ def _compute_lse_and_stats(
                 pop_z[start:end] = cr[:, 1]
             else:
                 n_cand[start:end] = np.rint(b2 @ ones).astype(np.int64)
-                if pop_q32 is not None and pop_z is not None:
-                    pq_c = pop_q32 if pop_q32.ndim == 1 else pop_q32[start:end]
+                if pop_q is not None and pop_z is not None:
+                    pq_c = pop_q if pop_q.ndim == 1 else pop_q[start:end]
                     pop_z[start:end] = (b2 * pq_c) @ ones
             with np.errstate(invalid="ignore", over="ignore"):
-                b -= row_max
                 np.exp(b, out=b)
                 b *= b2
 
-        s_exp = (b @ ones).astype(np.float64)
-        lse[start:end] = row_max[:, 0].astype(np.float64) + np.log(np.maximum(s_exp, 1e-300))
+        s_exp = b @ ones
+        lse_shifted[start:end] = np.log(np.maximum(s_exp, 1e-300))
 
-        # Trigger exact float64 fallback on any row with non-finite values or potential underflow.
-        bad = (~np.isfinite(row_max[:, 0])) | (~np.isfinite(row_min)) | (~np.isfinite(s_exp)) | (s_exp < 1e-10)
+        # Trigger exact per-row fallback only for active rows (pos_cnt > 0) with non-finite values or underflow.
+        bad = (pos_cnt[start:end] > 0) & (
+            (~np.isfinite(row_max[:, 0]))
+            | (~np.isfinite(row_min))
+            | (~np.isfinite(s_exp))
+            | (~np.isfinite(pos_sum_shifted[start:end]))
+            | (s_exp < 1e-100)
+        )
         if np.any(bad):
             for r_i in np.flatnonzero(bad):
                 u_i = start + int(r_i)
                 c_row = None if cm is None else (cm if c_is_1d else cm[u_i])
-                lse[u_i], pos_sum[u_i] = _exact_row_lse_and_pos_sum(sc[u_i], pm[u_i], c_row, beta)
+                lse_shifted[u_i], pos_sum_shifted[u_i], row_shift[u_i] = _exact_row_shifted_lse_and_pos_sum(
+                    sc[u_i], pm[u_i], c_row, beta,
+                )
 
-    return lse, pos_sum, pos_cnt, n_cand, pop_z, pop_pos_log2
+    return lse_shifted, pos_sum_shifted, row_shift, pos_cnt, n_cand, pop_z, pop_pos_log2
 
 
 def _verify_softmax_normalization(
-    sc: np.ndarray, cm: np.ndarray | None, lse: np.ndarray, valid_idx: np.ndarray, beta: float, *, atol: float = 1e-4,
+    sc: np.ndarray,
+    cm: np.ndarray | None,
+    lse_shifted: np.ndarray,
+    row_shift: np.ndarray,
+    valid_idx: np.ndarray,
+    beta: float,
+    *,
+    atol: float = 1e-6,
 ) -> float:
     """Verify finite probabilities in [0, 1] summing to 1.0 over valid candidates."""
     max_err = 0.0
@@ -867,16 +841,20 @@ def _verify_softmax_normalization(
     chunk = 32
     for start in range(0, len(valid_idx), chunk):
         rows = valid_idx[start : start + chunk]
-        s_sub = np.asarray(sc[rows], dtype=np.float64) * beta
-        l_sub = lse[rows, None]
+        s_sub = np.asarray(sc[rows], dtype=np.float64)
+        shift_sub = row_shift[rows, None]
+        l_sub = lse_shifted[rows, None]
         if cm is None:
-            probs = np.exp(s_sub - l_sub)
+            with np.errstate(over="ignore"):
+                probs = np.exp((s_sub - shift_sub) * beta - l_sub)
             if not np.all(np.isfinite(probs)) or np.any(probs < 0.0):
                 raise ValueError("Calibrated softmax produced non-finite or negative probabilities")
             err = float(np.max(np.abs(probs.sum(axis=1) - 1.0)))
         else:
             c_sub = np.broadcast_to(cm, (len(rows), n_i)) if c_is_1d else cm[rows]
-            probs = np.where(c_sub, np.exp(np.where(c_sub, s_sub - l_sub, -np.inf)), 0.0)
+            with np.errstate(invalid="ignore", over="ignore"):
+                logits = np.where(c_sub, (s_sub - shift_sub) * beta - l_sub, -np.inf)
+                probs = np.where(c_sub, np.exp(logits), 0.0)
             if not np.all(np.isfinite(probs)) or np.any(probs < 0.0):
                 raise ValueError("Calibrated softmax produced non-finite or negative probabilities")
             err = float(np.max(np.abs(probs.sum(axis=1) - 1.0)))
@@ -918,13 +896,13 @@ def calibrate_softmax_temperature(
     cm_v = None if cm is None else (cm if cm.ndim == 1 else cm[valid_idx])
 
     # Validate inputs & compute uncalibrated tau=1.0 baseline once.
-    lse_1, psum_1, pcnt_v, _, _, _ = _compute_lse_and_stats(sc_v, pm_v, cm_v, 1.0)
+    lse_1, psum_1, _, pcnt_v, _, _, _ = _compute_lse_and_stats(sc_v, pm_v, cm_v, 1.0)
     total_pos = int(pcnt_v.sum())
     uncal_user = float(np.mean((lse_1 - psum_1 / pcnt_v) * _INV_LN2))
     uncal_micro = float(((np.sum(lse_1 * pcnt_v) - np.sum(psum_1)) / float(total_pos)) * _INV_LN2)
 
     def _loss_at_tau(tau_val: float) -> float:
-        lse_t, psum_t, _, _, _, _ = _compute_lse_and_stats(sc_v, pm_v, cm_v, 1.0 / float(tau_val))
+        lse_t, psum_t, _, _, _, _, _ = _compute_lse_and_stats(sc_v, pm_v, cm_v, 1.0 / float(tau_val))
         if objective == "user_mean":
             return float(np.mean((lse_t - psum_t / pcnt_v) * _INV_LN2))
         return float(((np.sum(lse_t * pcnt_v) - np.sum(psum_t)) / float(total_pos)) * _INV_LN2)
@@ -956,8 +934,8 @@ def calibrate_softmax_temperature(
         raise ValueError(f"Calibrated temperature must be finite and > 0, got {best_tau}")
 
     beta_opt = 1.0 / best_tau
-    lse_opt, psum_opt, _, _, _, _ = _compute_lse_and_stats(sc_v, pm_v, cm_v, beta_opt)
-    prob_err = _verify_softmax_normalization(sc_v, cm_v, lse_opt, np.arange(len(valid_idx)), beta_opt)
+    lse_opt, psum_opt, shift_opt, _, _, _, _ = _compute_lse_and_stats(sc_v, pm_v, cm_v, beta_opt)
+    prob_err = _verify_softmax_normalization(sc_v, cm_v, lse_opt, shift_opt, np.arange(len(valid_idx)), beta_opt)
     val_bpp_user = max(0.0, float(np.mean((lse_opt - psum_opt / pcnt_v) * _INV_LN2)))
     val_bpp_micro = max(0.0, float(((np.sum(lse_opt * pcnt_v) - np.sum(psum_opt)) / float(total_pos)) * _INV_LN2))
 
@@ -1000,7 +978,7 @@ def compute_bits_per_play_metrics(
         if pop_prior is not None
         else (None, None)
     )
-    lse, pos_sum, pos_cnt, n_cand, pop_z, pop_pos_log2 = _compute_lse_and_stats(
+    lse, pos_sum, _, pos_cnt, n_cand, pop_z, pop_pos_log2 = _compute_lse_and_stats(
         sc, pm, cm, 1.0 / tau_f, pop_q=pop_q, pop_log2_q=pop_log2_q,
     )
     valid = pos_cnt > 0
@@ -1097,7 +1075,8 @@ def _eval_optional_bits_metrics(
                 val_ctx["val_scores"], val_ctx["val_pos_mask"], val_ctx.get("candidate_mask"),
             )
         else:
-            val_sc = _resolve_full_scores(plugin.score(val_ctx), val_ctx, alpha=alpha)
+            score_ctx = val_ctx["cold_ctx"] if ("corpus" in val_ctx and "cold_ctx" in val_ctx) else val_ctx
+            val_sc = _resolve_full_scores(plugin.score(score_ctx), score_ctx, alpha=alpha)
             if "pools" in val_ctx and "tgts" in val_ctx:
                 val_pools, val_tgts = val_ctx["pools"], val_ctx["tgts"]
             elif "eval_users" in val_ctx and "arts" in val_ctx:
@@ -1163,6 +1142,14 @@ def _parse_chinchilla_measurements(
     return n_arr, d_arr, l_arr
 
 
+def _restart_log_range(bounds: tuple[float, float], pref_lo: float = 0.03, pref_hi: float = 2.5) -> tuple[float, float]:
+    lo, hi = float(bounds[0]), float(bounds[1])
+    r_lo, r_hi = max(lo, pref_lo), min(hi, pref_hi)
+    if r_lo >= r_hi:
+        r_lo, r_hi = lo, hi
+    return math.log(r_lo), math.log(r_hi)
+
+
 def _fit_chinchilla_single(
     n_arr: np.ndarray,
     d_arr: np.ndarray,
@@ -1218,9 +1205,23 @@ def _fit_chinchilla_single(
         t_a0 = w_a * math.exp(-w_al * log_n0) if has_n else 0.0
         t_b0 = w_b * math.exp(-w_be * log_d0) if has_d else 0.0
         inits.append(np.array([w_li, t_a0, w_al, t_b0, w_be], dtype=np.float64))
+    log_a_lo, log_a_hi = _restart_log_range(alpha_bounds)
+    log_b_lo, log_b_hi = _restart_log_range(beta_bounds)
     if use_grid:
-        grid_a = (0.15, 0.35, 0.65, 1.1) if has_n else (0.5,)
-        grid_b = (0.15, 0.35, 0.65, 1.1) if has_d else (0.5,)
+        a_lo_g, a_hi_g = max(alpha_bounds[0], 0.15), min(alpha_bounds[1], 1.1)
+        b_lo_g, b_hi_g = max(beta_bounds[0], 0.15), min(beta_bounds[1], 1.1)
+        if has_n:
+            grid_a = tuple(float(v) for v in np.geomspace(a_lo_g, a_hi_g, 4)) if a_lo_g < a_hi_g else tuple(
+                float(v) for v in np.geomspace(alpha_bounds[0], alpha_bounds[1], 4)
+            )
+        else:
+            grid_a = (0.5 * (alpha_bounds[0] + alpha_bounds[1]),)
+        if has_d:
+            grid_b = tuple(float(v) for v in np.geomspace(b_lo_g, b_hi_g, 4)) if b_lo_g < b_hi_g else tuple(
+                float(v) for v in np.geomspace(beta_bounds[0], beta_bounds[1], 4)
+            )
+        else:
+            grid_b = (0.5 * (beta_bounds[0] + beta_bounds[1]),)
         scored_starts: list[tuple[float, np.ndarray]] = []
         for a0 in grid_a:
             u = np.exp(-a0 * ln_n) if has_n else np.zeros_like(ln_n)
@@ -1233,8 +1234,8 @@ def _fit_chinchilla_single(
         inits.extend(s[1] for s in scored_starts[:n_grid_keep])
 
     while len(inits) < max(int(n_restarts), 1):
-        a0 = float(np.exp(rng.uniform(math.log(max(alpha_bounds[0], 0.03)), math.log(min(alpha_bounds[1], 2.5)))))
-        b0 = float(np.exp(rng.uniform(math.log(max(beta_bounds[0], 0.03)), math.log(min(beta_bounds[1], 2.5)))))
+        a0 = float(math.exp(rng.uniform(log_a_lo, log_a_hi)))
+        b0 = float(math.exp(rng.uniform(log_b_lo, log_b_hi)))
         u = np.exp(-a0 * ln_n) if has_n else np.zeros_like(ln_n)
         v = np.exp(-b0 * ln_d) if has_d else np.zeros_like(ln_d)
         coef, _ = nnls(np.column_stack([np.ones_like(l_arr), u, v]), l_arr)
@@ -1387,6 +1388,39 @@ def fit_chinchilla_bayes_floor(
                 "std": 0.0, "ci_level": float(ci_level), "n_boot": 0,
             }
 
+    # Design and identifiability diagnostics (prevent silent claims on collinear, 1D, or underdetermined fits).
+    log_n_all = np.log(n_arr)
+    log_d_all = np.log(d_arr)
+    n_unique_n = int(len(np.unique(np.round(log_n_all, 12))))
+    n_unique_d = int(len(np.unique(np.round(log_d_all, 12))))
+    n_unique_pts = int(len({(round(float(a), 12), round(float(b), 12)) for a, b in zip(log_n_all, log_d_all)}))
+    has_n_var = float(np.ptp(log_n_all)) > 1e-12
+    has_d_var = float(np.ptp(log_d_all)) > 1e-12
+    n_free_params = 5
+    dof = int(n_unique_pts - n_free_params)
+    underdetermined = bool(n_unique_pts <= n_free_params)
+    log_nd_corr: float | None = None
+    if has_n_var and has_d_var:
+        corr_v = float(np.corrcoef(log_n_all, log_d_all)[0, 1])
+        if math.isfinite(corr_v):
+            log_nd_corr = corr_v
+    fit_warnings: list[str] = []
+    if not has_n_var:
+        fit_warnings.append("constant_N: N_params has only 1 unique value; A/N^alpha is confounded with L_inf")
+    if not has_d_var:
+        fit_warnings.append("constant_D: D_samples has only 1 unique value; B/D^beta is confounded with L_inf")
+    if log_nd_corr is not None and abs(log_nd_corr) >= 0.99:
+        fit_warnings.append(
+            f"collinear_log_ND: |corr(log N, log D)|={abs(log_nd_corr):.4f} >= 0.99; N and D scaling terms cannot be separated"
+        )
+    if underdetermined:
+        fit_warnings.append(
+            f"underdetermined: {n_unique_pts} unique (N, D) points <= {n_free_params} free parameters (dof={dof})"
+        )
+    identifiable = bool(
+        has_n_var and has_d_var and (log_nd_corr is not None and abs(log_nd_corr) < 0.99) and (not underdetermined)
+    )
+
     # Data vs parameter bottleneck diagnostic at eval_point (or best observed frontier point).
     if eval_point is not None:
         ref_n, ref_d = float(eval_point[0]), float(eval_point[1])
@@ -1404,7 +1438,9 @@ def fit_chinchilla_bayes_floor(
     else:
         param_frac = 0.5
         data_frac = 0.5
-    if data_frac > 0.60:
+    if not identifiable:
+        dominant = "unidentifiable"
+    elif data_frac > 0.60:
         dominant = "data_limited"
     elif param_frac > 0.60:
         dominant = "param_limited"
@@ -1413,6 +1449,8 @@ def fit_chinchilla_bayes_floor(
 
     bottleneck = {
         "dominant": dominant,
+        "identifiable": identifiable,
+        "warnings": list(fit_warnings),
         "ref_N_params": ref_n,
         "ref_D_samples": ref_d,
         "predicted_bits_per_play": float(l_inf + param_excess + data_excess),
@@ -1435,6 +1473,15 @@ def fit_chinchilla_bayes_floor(
         "max_abs_err_bits": max_abs_err,
         "r2": r2,
         "n_measurements": m_len,
+        "n_unique_points": n_unique_pts,
+        "n_unique_N": n_unique_n,
+        "n_unique_D": n_unique_d,
+        "n_free_params": n_free_params,
+        "dof": dof,
+        "log_nd_corr": log_nd_corr,
+        "identifiable": identifiable,
+        "underdetermined": underdetermined,
+        "warnings": fit_warnings,
         "best_bits_per_play": best_l,
         "uniform_bits": u_bits,
         "pct_of_bayes_optimal": pct_opt,
