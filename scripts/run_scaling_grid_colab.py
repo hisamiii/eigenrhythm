@@ -9,9 +9,12 @@ HARD SAFETY INVARIANTS:
   1. `--dry-run` makes ZERO Colab calls (0 CU) and validates both snipe schedule & `(N, D)`
      identifiability (`|corr(log N, log D)| < 0.70`, `dof >= 1`).
   2. Multi-round snipe priority strictly matches `train_encoder_v2_colab.py`:
-     `("G4", "A100:HM", "A100", "H100")` in round 1+, `L4` forbidden in round 1, `T4` always forbidden.
-  3. NEVER calls `colab stop --all`, NEVER touches `[?]` sessions, NEVER kills warm VMs on exception.
-  4. Passes `HF_TOKEN` strictly via `0600` file, never printed or placed in CLI arguments.
+     `("G4", "A100:HM", "A100", "H100", "H100:HM")` in round 1+, `L4` forbidden in round 1, `T4` always forbidden.
+  3. Foreground BUSY-kernel keepalive: runs each worker directly in the foreground of
+     `colab exec -s <session> --timeout 0` (NEVER detached `start_new_session=True` / `nohup`),
+     streaming logs and `<=60s` flushed heartbeats live.
+  4. NEVER calls `colab stop --all`, NEVER touches `[?]` sessions, NEVER kills warm VMs on exception.
+  5. Passes `HF_TOKEN` strictly via `0600` file, never printed or placed in CLI arguments.
 """
 
 from __future__ import annotations
@@ -47,7 +50,11 @@ from eigenrhythm.encoder_v2.model import (
 from scripts.extract_w3_teachers_colab import (
     DEFAULT_SNIPE_GPUS,
     DEFAULT_SNIPE_ROUNDS,
+    HEARTBEAT_INTERVAL_S,
+    MAX_HEARTBEAT_INTERVAL_S,
     _REPO_ROOT,
+    _build_foreground_exec_code as _build_generic_foreground_exec_code,
+    _colab_exec_foreground_stream,
     build_w3_payload_tarball,
     resolve_hf_token_file,
     snipe_colab_gpu,
@@ -204,6 +211,7 @@ class ScalingGridConfig:
     drop_ratio: float = 0.60
     use_qk_norm: bool = True
     seed: int = 7
+    heartbeat_interval_s: float = HEARTBEAT_INTERVAL_S
 
 
 def count_preset_parameters(tier: str, *, use_qk_norm: bool = True, drop_ratio: float = 0.60) -> dict[str, int]:
@@ -277,6 +285,10 @@ def validate_scaling_grid_identifiability(
 
 def build_scaling_grid_plan(gcfg: ScalingGridConfig) -> dict[str, Any]:
     """Construct, validate, and load-balance the full `(N, D)` scaling grid across parallel GPUs."""
+    if not (0.0 < float(gcfg.heartbeat_interval_s) <= float(MAX_HEARTBEAT_INTERVAL_S)):
+        raise ValueError(
+            f"heartbeat_interval_s must be in (0, {MAX_HEARTBEAT_INTERVAL_S}], got {gcfg.heartbeat_interval_s}"
+        )
     schedule = validate_snipe_plan(
         gcfg.snipe_gpus,
         snipe_rounds=gcfg.snipe_rounds,
@@ -354,6 +366,8 @@ def build_scaling_grid_plan(gcfg: ScalingGridConfig) -> dict[str, Any]:
         "identifiability": ident,
         "snipe_schedule": [[s.raw for s in rnd] for rnd in schedule],
         "round1_has_l4": any(s.gpu == "L4" for s in schedule[0]),
+        "execution_mode": "foreground_timeout_0",
+        "heartbeat_interval_s": float(gcfg.heartbeat_interval_s),
         "stop_on_done": bool(gcfg.stop_on_done),
         "stop_on_exception": False,  # HARD INVARIANT: never kill warm VM on Python exception
         "n_parallel_gpus": n_workers,
@@ -422,6 +436,8 @@ def _build_worker_batch_script(worker_name: str, cells: Sequence[dict[str, Any]]
         "fi",
         f'export PYTHONPATH="{REMOTE}/src:{REMOTE}:${{PYTHONPATH:-}}"',
         f'cd "{REMOTE}"',
+        f'echo "=== Free disk check ({REMOTE}) before scaling cells ==="',
+        f'df -h "{REMOTE}"',
         "pip install -q --no-input soundfile soxr huggingface_hub onnx onnxscript onnxruntime",
     ]
     for cell in cells:
@@ -451,6 +467,17 @@ def _build_worker_batch_script(worker_name: str, cells: Sequence[dict[str, Any]]
     return "\n".join(lines) + "\n"
 
 
+def _build_foreground_exec_code(worker_name: str, heartbeat_s: float = HEARTBEAT_INTERVAL_S) -> str:
+    """Build foreground Jupyter-kernel runner code for a scaling worker (NEVER detached; <=60s heartbeats)."""
+    return _build_generic_foreground_exec_code(
+        heartbeat_s=heartbeat_s,
+        launcher_script=f"{REMOTE}/launch_{worker_name}.sh",
+        status_file=f"{REMOTE}/scaling_{worker_name}_status",
+        pid_file=f"{REMOTE}/scaling_{worker_name}.pid",
+        log_file=f"{REMOTE}/scaling_{worker_name}.log",
+    )
+
+
 def run_scaling_grid_colab(
     gcfg: ScalingGridConfig,
     *,
@@ -459,6 +486,7 @@ def run_scaling_grid_colab(
     verify_chinchilla_smoke: bool = False,
     colab_fn: Callable[..., str] = _colab,
     exec_fn: Callable[..., str] = _exec_retry,
+    foreground_exec_fn: Callable[..., str] | None = None,
     balance_fn: Callable[[Config], tuple[float | None, int | None]] = colab_balance,
     stop_fn: Callable[[Config, str], tuple[str, float | None, int | None]] = stop_named_colab_session,
     sleep_fn: Callable[[float], None] = time.sleep,
@@ -519,19 +547,57 @@ def run_scaling_grid_colab(
                 if tok_src is not None:
                     colab_fn(resolved_cfg, "upload", "-s", worker_name, str(tok_src), f"{REMOTE}/.hf_token", timeout=120)
 
-            launch_code = (
-                "import os, pathlib, subprocess, tarfile\n"
+            unpack_code = (
+                "import os, pathlib, sys, tarfile\n"
                 f"pathlib.Path('{REMOTE}/scripts').mkdir(parents=True, exist_ok=True)\n"
-                f"with tarfile.open('{REMOTE}/w3_scale_payload.tar.gz', 'r:gz') as tf: tf.extractall('{REMOTE}')\n"
-                f"if os.path.isfile('{REMOTE}/.hf_token'): os.chmod('{REMOTE}/.hf_token', 0o600)\n"
-                f"p = subprocess.Popen(['bash', '{REMOTE}/launch_{worker_name}.sh'], "
-                f"stdout=open('{REMOTE}/scaling_{worker_name}.log', 'w'), stderr=subprocess.STDOUT, start_new_session=True)\n"
-                "print('LAUNCHED_PID', p.pid)\n"
+                f"with tarfile.open('{REMOTE}/w3_scale_payload.tar.gz', 'r:gz') as tf:\n"
+                f"    tf.extractall('{REMOTE}')\n"
+                f"if os.path.isfile('{REMOTE}/.hf_token'):\n"
+                f"    os.chmod('{REMOTE}/.hf_token', 0o600)\n"
+                f"sys.path.insert(0, '{REMOTE}/src')\n"
+                f"sys.path.insert(0, '{REMOTE}')\n"
+                "import eigenrhythm.encoder_v2.model as _m\n"
+                "import scripts.w3_train_worker as _w\n"
+                "print('PAYLOAD_OK', bool(_m), bool(_w))\n"
             )
-            exec_fn(resolved_cfg, worker_name, launch_code, timeout=180)
-            completed_cleanly = True
-            return {"worker": worker_name, "gpu": spec.raw, "n_cells": len(w_cells), "dispatched": True}
+            exec_fn(resolved_cfg, worker_name, unpack_code, timeout=180)
+
+            fg_code = _build_foreground_exec_code(worker_name, heartbeat_s=gcfg.heartbeat_interval_s)
+            while True:
+                if foreground_exec_fn is not None:
+                    out = foreground_exec_fn(resolved_cfg, worker_name, fg_code)
+                elif exec_fn is not _exec_retry:
+                    out = exec_fn(resolved_cfg, worker_name, fg_code, timeout=0)
+                else:
+                    out = _colab_exec_foreground_stream(
+                        resolved_cfg,
+                        worker_name,
+                        fg_code,
+                        log_prefix=worker_name,
+                    )
+                if "STATUS::OK" in out:
+                    completed_cleanly = True
+                    break
+                if "STATUS::FAILED" in out or "DEAD_NO_STATUS::" in out:
+                    raise RuntimeError(
+                        f"Remote scaling worker {worker_name} failed (VM kept warm for inspection): {out.strip()[-800:]}"
+                    )
+                if "ALIVE::" in out:
+                    sleep_fn(1.0)
+                    continue
+                raise RuntimeError(
+                    f"Foreground colab exec for {worker_name} ended without STATUS::OK (VM kept warm for inspection): {out.strip()[-800:]}"
+                )
+
+            return {
+                "worker": worker_name,
+                "gpu": spec.raw,
+                "n_cells": len(w_cells),
+                "completed_cleanly": True,
+                "dispatched": True,
+            }
         finally:
+            # HARD INVARIANT: NEVER kill a warm VM on Python/worker exception; NEVER call `colab stop --all`
             if completed_cleanly and gcfg.stop_on_done:
                 stop_fn(resolved_cfg, worker_name)
 
@@ -560,6 +626,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--hf-teachers-prefix", default="wave3_v2_teachers")
     p.add_argument("--hf-ckpt-prefix", default="wave3_v2_scaling_grid")
     p.add_argument("--out-json", default=None, help="Optional path to save plan or fit JSON")
+    p.add_argument("--heartbeat-s", type=float, default=HEARTBEAT_INTERVAL_S)
     p.add_argument("--seed", type=int, default=7)
     return p.parse_args(argv)
 
@@ -585,6 +652,7 @@ def main(argv: list[str] | None = None) -> int:
             hf_teachers_prefix=args.hf_teachers_prefix,
             hf_ckpt_prefix=args.hf_ckpt_prefix,
             seed=args.seed,
+            heartbeat_interval_s=args.heartbeat_s,
         )
         out = run_scaling_grid_colab(
             gcfg,

@@ -2,20 +2,26 @@
 """Colab GPU Orchestrator for Wave 3 High-MFU `encoder_v2_base` Training (`#550`).
 
 HARD SAFETY INVARIANTS (aligned with `scripts/run_wave2b_colab.py` & `AGENTS.md`):
-  1. **Multi-round snipe priority**: `("G4", "A100:HM", "A100", "H100")` ONLY in round 1+.
+  1. **Multi-round snipe priority**: `("G4", "A100:HM", "A100", "H100", "H100:HM")` ONLY in round 1+.
      - `L4` is STRICTLY FORBIDDEN in round 1 (and disabled in all rounds by default unless
        explicitly opted in via `--allow-l4-after-rounds >= 2`).
      - `T4` is ALWAYS FORBIDDEN.
   2. **Shared Colab hygiene**: NEVER calls `colab stop --all`, NEVER touches `[?]` sessions.
-  3. **Warm-VM preservation on exception**: `finally:` NEVER kills a warm VM on a Python,
+  3. **Foreground BUSY-kernel keepalive**: runs the worker directly in the foreground of
+     `colab exec -s <session> --timeout 0` (NEVER detached `nohup` / `start_new_session=True` on
+     an IDLE Jupyter kernel that Colab reaps after ~25-30m), streaming progress and <=60s
+     flushed heartbeats live.
+  4. **Warm-VM preservation on exception**: `finally:` NEVER kills a warm VM on a Python,
      pre-flight gate, or network exception (`stop_on_done=False` default; only stops named
      `-s <session>` if `completed_cleanly and stop_on_done`).
-  4. **Payload & secret hygiene**: uploads full `src/eigenrhythm` + `scripts/` tarball, creates
-     `{REMOTE}/scripts`, bootstraps pip deps, passes `HF_TOKEN` via `0600` file (never printed),
-     and wires Stage-2 aligned pack + `--surgical-npz` args cleanly for `--stage stage2|both`.
-  5. **Modular `#580` config hooks**: passes `--use-qk-norm` / `--no-qk-norm`, `--drop-ratio`,
+  5. **Payload, reuse-session & secret hygiene**: uploads full `src/eigenrhythm` + `scripts/`
+     tarball, creates `{REMOTE}/scripts`, bootstraps pip deps, passes `HF_TOKEN` via `0600` file
+     (never printed), clears stale tar/temp files only inside `{REMOTE}/w3_train_work`, checks
+     free disk (`df -h /content`) before building `DiskFrontendMmapCache`, and wires Stage-2
+     aligned pack + `--surgical-npz` args cleanly for `--stage stage2|both`.
+  6. **Modular `#580` config hooks**: passes `--use-qk-norm` / `--no-qk-norm`, `--drop-ratio`,
      `--use-block-attnres`, `--loop-upper-repeats` cleanly into `w3_train_worker.py`.
-  6. **0-CU pre-flight mode (`--dry-run`)**: prints full validated snipe + model + MFU plan with
+  7. **0-CU pre-flight mode (`--dry-run`)**: prints full validated snipe + model + MFU plan with
      ZERO Colab CLI calls.
 """
 
@@ -24,6 +30,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import shlex
 import tempfile
 import time
 from collections.abc import Callable
@@ -42,7 +49,10 @@ from scripts.extract_w3_teachers_colab import (
     DEFAULT_SNIPE_GPUS,
     DEFAULT_SNIPE_ROUNDS,
     HEARTBEAT_INTERVAL_S,
+    MAX_HEARTBEAT_INTERVAL_S,
     _REPO_ROOT,
+    _build_foreground_exec_code as _build_generic_foreground_exec_code,
+    _colab_exec_foreground_stream,
     build_w3_payload_tarball,
     resolve_hf_token_file,
     snipe_colab_gpu,
@@ -91,15 +101,12 @@ class TrainColabConfig:
     min_mfu_pct: float = 40.0
     resume_from: str | None = None
     skip_bootstrap: bool = False
-    poll_interval_s: float = 30.0
+    heartbeat_interval_s: float = HEARTBEAT_INTERVAL_S
 
 
 def _build_remote_train_script(dcfg: TrainColabConfig) -> str:
     qk_flag = "--use-qk-norm" if dcfg.use_qk_norm else "--no-qk-norm"
-    attnres_flag = "--use-block-attnres" if dcfg.use_block_attnres else ""
-    fp8_flag = "--use-fp8" if dcfg.use_fp8 else ""
-    resume_flag = f'  --resume-from "{dcfg.resume_from}" \\\n' if dcfg.resume_from else ""
-    deps = " ".join(TRAIN_PIP_DEPS)
+    deps = " ".join(shlex.quote(p) for p in TRAIN_PIP_DEPS)
     boot_block = (
         ""
         if dcfg.skip_bootstrap
@@ -109,10 +116,36 @@ def _build_remote_train_script(dcfg: TrainColabConfig) -> str:
             "|| (command -v apt-get >/dev/null 2>&1 && apt-get update -qq && apt-get install -y -qq libopus0 || true)\n"
         )
     )
-    stage2_args = (
-        f'  --stage2-pack-prefix "{dcfg.hf_stage2_pack_prefix}" \\\n'
-        f'  --surgical-npz-hf-path "{dcfg.surgical_npz_hf_path}" \\\n'
-    )
+    worker_args: list[str] = [
+        f'  --stage "{dcfg.stage}"',
+        f'  --hf-repo "{dcfg.hf_repo}"',
+        f'  --hf-teachers-prefix "{dcfg.hf_teachers_prefix}"',
+        f'  --hf-ckpt-prefix "{dcfg.hf_ckpt_prefix}"',
+        f'  --stage2-pack-prefix "{dcfg.hf_stage2_pack_prefix}"',
+        f'  --surgical-npz-hf-path "{dcfg.surgical_npz_hf_path}"',
+        f'  --work-dir "{REMOTE}/w3_train_work"',
+        '  --shm-opus-dir "/dev/shm/eigenrhythm_w3_opus"',
+        f"  {qk_flag}",
+        f"  --drop-ratio {float(dcfg.drop_ratio)}",
+    ]
+    if dcfg.use_block_attnres:
+        worker_args.append("  --use-block-attnres")
+    worker_args.extend([
+        f"  --loop-upper-repeats {int(dcfg.loop_upper_repeats)}",
+        f"  --batch-size {int(dcfg.batch_size)}",
+        f"  --steps-stage1 {int(dcfg.steps_stage1)}",
+        f"  --steps-stage2 {int(dcfg.steps_stage2)}",
+        f"  --warmup-steps {int(dcfg.warmup_steps)}",
+        f"  --unmasked-tail-frac {float(dcfg.unmasked_tail_frac)}",
+        f"  --preflight-seconds {float(dcfg.preflight_seconds)}",
+        f"  --min-mfu-pct {float(dcfg.min_mfu_pct)}",
+    ])
+    if dcfg.resume_from:
+        worker_args.append(f'  --resume-from "{dcfg.resume_from}"')
+    if dcfg.use_fp8:
+        worker_args.append("  --use-fp8")
+    worker_cmd = f'python3 "{REMOTE}/scripts/w3_train_worker.py" \\\n' + " \\\n".join(worker_args)
+
     return f"""#!/usr/bin/env bash
 set -euo pipefail
 STATUS_FILE="{REMOTE}/w3_train_status"
@@ -131,27 +164,29 @@ if [[ -f "{REMOTE}/.hf_token" ]]; then
 fi
 export PYTHONPATH="{REMOTE}/src:{REMOTE}:${{PYTHONPATH:-}}"
 cd "{REMOTE}"
-{boot_block}python3 "{REMOTE}/scripts/w3_train_worker.py" \\
-  --stage "{dcfg.stage}" \\
-  --hf-repo "{dcfg.hf_repo}" \\
-  --hf-teachers-prefix "{dcfg.hf_teachers_prefix}" \\
-  --hf-ckpt-prefix "{dcfg.hf_ckpt_prefix}" \\
-{stage2_args}  --work-dir "{REMOTE}/w3_train_work" \\
-  --shm-opus-dir "/dev/shm/eigenrhythm_w3_opus" \\
-  {qk_flag} \\
-  --drop-ratio {float(dcfg.drop_ratio)} \\
-  {attnres_flag} \\
-  --loop-upper-repeats {int(dcfg.loop_upper_repeats)} \\
-  --batch-size {int(dcfg.batch_size)} \\
-  --steps-stage1 {int(dcfg.steps_stage1)} \\
-  --steps-stage2 {int(dcfg.steps_stage2)} \\
-  --warmup-steps {int(dcfg.warmup_steps)} \\
-  --unmasked-tail-frac {float(dcfg.unmasked_tail_frac)} \\
-  --preflight-seconds {float(dcfg.preflight_seconds)} \\
-  --min-mfu-pct {float(dcfg.min_mfu_pct)} \\
-{resume_flag}  {fp8_flag}
+TRAIN_WORK_DIR="{REMOTE}/w3_train_work"
+if [[ -d "$TRAIN_WORK_DIR" ]]; then
+  rm -rf "$TRAIN_WORK_DIR/s1_frontend_mmap/_tar_stream_tmp" "$TRAIN_WORK_DIR/s2_frontend_mmap/_tar_stream_tmp" "$TRAIN_WORK_DIR/s1_audio_tars"
+  find "$TRAIN_WORK_DIR" -maxdepth 3 \\( -name "*.tar" -o -name "*.tar.gz" -o -name ".tmp_*" -o -name "*.tmp" \\) -type f -delete
+fi
+echo "=== Free disk check ({REMOTE}) before DiskFrontendMmapCache ==="
+df -h "{REMOTE}"
+AVAIL_GB=$(df -Pk "{REMOTE}" | awk 'NR==2 {{printf "%.1f", $4/1048576}}')
+echo "PREFLIGHT_DISK::free_gb=${{AVAIL_GB}} path={REMOTE}"
+{boot_block}{worker_cmd}
 echo "OK" > "$STATUS_FILE"
 """
+
+
+def _build_foreground_exec_code(heartbeat_s: float = HEARTBEAT_INTERVAL_S) -> str:
+    """Build foreground Jupyter-kernel runner code for training (NEVER detached; <=60s heartbeats)."""
+    return _build_generic_foreground_exec_code(
+        heartbeat_s=heartbeat_s,
+        launcher_script=f"{REMOTE}/launch_w3_train.sh",
+        status_file=f"{REMOTE}/w3_train_status",
+        pid_file=f"{REMOTE}/w3_train.pid",
+        log_file=f"{REMOTE}/w3_train.log",
+    )
 
 
 def upload_train_payload(
@@ -204,12 +239,17 @@ def run_train_colab(
     dry_run: bool = False,
     colab_fn: Callable[..., str] = _colab,
     exec_fn: Callable[..., str] = _exec_retry,
+    foreground_exec_fn: Callable[..., str] | None = None,
     balance_fn: Callable[[Config], tuple[float | None, int | None]] = colab_balance,
     stop_fn: Callable[[Config, str], tuple[str, float | None, int | None]] = stop_named_colab_session,
     sleep_fn: Callable[[float], None] = time.sleep,
     repo_root: Path = _REPO_ROOT,
 ) -> dict:
-    """Validate plan (0 CU in dry_run) or dispatch detached high-MFU training to Colab."""
+    """Validate plan (0 CU in dry_run) or run foreground `--timeout 0` high-MFU training on Colab."""
+    if not (0.0 < float(dcfg.heartbeat_interval_s) <= float(MAX_HEARTBEAT_INTERVAL_S)):
+        raise ValueError(
+            f"heartbeat_interval_s must be in (0, {MAX_HEARTBEAT_INTERVAL_S}], got {dcfg.heartbeat_interval_s}"
+        )
     schedule = validate_snipe_plan(
         dcfg.snipe_gpus,
         snipe_rounds=dcfg.snipe_rounds,
@@ -221,6 +261,8 @@ def run_train_colab(
         "reuse_session": bool(dcfg.reuse_session),
         "snipe_schedule": [[s.raw for s in rnd] for rnd in schedule],
         "round1_has_l4": any(s.gpu == "L4" for s in schedule[0]),
+        "execution_mode": "foreground_timeout_0",
+        "heartbeat_interval_s": float(dcfg.heartbeat_interval_s),
         "stop_on_done": bool(dcfg.stop_on_done),
         "stop_on_exception": False,  # HARD INVARIANT: never kill warm VM on Python exception
         "hooks_580": {
@@ -266,43 +308,30 @@ def run_train_colab(
                 repo_root=repo_root,
             )
 
-        launch_code = (
-            "from pathlib import Path; import subprocess\n"
-            f"p = subprocess.Popen(['bash', '{REMOTE}/launch_w3_train.sh'], "
-            f"stdout=open('{REMOTE}/w3_train.log', 'w'), stderr=subprocess.STDOUT, start_new_session=True)\n"
-            f"Path('{REMOTE}/w3_train.pid').write_text(str(p.pid))\n"
-            "print('LAUNCHED_PID', p.pid)\n"
-        )
-        exec_fn(resolved_cfg, dcfg.session, launch_code, timeout=120)
-
-        last_hb = time.monotonic()
+        fg_code = _build_foreground_exec_code(heartbeat_s=dcfg.heartbeat_interval_s)
         while True:
-            sleep_fn(float(dcfg.poll_interval_s))
-            now = time.monotonic()
-            hb_stmt = "print('w3-train-heartbeat')" if (now - last_hb) >= HEARTBEAT_INTERVAL_S else ""
-            if hb_stmt:
-                last_hb = now
-            poll_code = (
-                "import os, pathlib\n"
-                f"{hb_stmt}\n"
-                f"sf = pathlib.Path('{REMOTE}/w3_train_status')\n"
-                f"pf = pathlib.Path('{REMOTE}/w3_train.pid')\n"
-                "if sf.exists():\n"
-                "    print('STATUS::' + sf.read_text().strip())\n"
-                "else:\n"
-                "    pid = int(pf.read_text().strip()) if pf.exists() else -1\n"
-                "    try:\n"
-                "        os.kill(pid, 0)\n"
-                "        print('ALIVE::' + str(pid))\n"
-                "    except OSError:\n"
-                "        print('DEAD_NO_STATUS::' + str(pid))\n"
-            )
-            out = exec_fn(resolved_cfg, dcfg.session, poll_code, timeout=120)
+            if foreground_exec_fn is not None:
+                out = foreground_exec_fn(resolved_cfg, dcfg.session, fg_code)
+            elif exec_fn is not _exec_retry:
+                out = exec_fn(resolved_cfg, dcfg.session, fg_code, timeout=0)
+            else:
+                out = _colab_exec_foreground_stream(
+                    resolved_cfg,
+                    dcfg.session,
+                    fg_code,
+                    log_prefix=dcfg.session,
+                )
             if "STATUS::OK" in out:
                 completed_cleanly = True
                 break
             if "STATUS::FAILED" in out or "DEAD_NO_STATUS::" in out:
-                raise RuntimeError(f"Remote training worker failed (VM kept warm for inspection): {out.strip()}")
+                raise RuntimeError(f"Remote training worker failed (VM kept warm for inspection): {out.strip()[-800:]}")
+            if "ALIVE::" in out:
+                sleep_fn(1.0)
+                continue
+            raise RuntimeError(
+                f"Foreground colab exec ended without STATUS::OK (VM kept warm for inspection): {out.strip()[-800:]}"
+            )
 
         plan["completed_cleanly"] = True
         return plan
@@ -343,6 +372,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--min-mfu-pct", type=float, default=40.0)
     p.add_argument("--resume-from", default=None)
     p.add_argument("--skip-bootstrap", action="store_true")
+    p.add_argument("--heartbeat-s", type=float, default=HEARTBEAT_INTERVAL_S)
     p.add_argument("--dry-run", action="store_true")
     return p.parse_args(argv)
 
@@ -378,6 +408,7 @@ def main(argv: list[str] | None = None) -> int:
         min_mfu_pct=args.min_mfu_pct,
         resume_from=args.resume_from,
         skip_bootstrap=args.skip_bootstrap,
+        heartbeat_interval_s=args.heartbeat_s,
     )
     res = run_train_colab(dcfg, dry_run=args.dry_run)
     print(json.dumps(res, indent=2))

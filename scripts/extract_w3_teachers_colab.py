@@ -326,16 +326,23 @@ def upload_teacher_payload(
     return tar_local
 
 
-def _build_foreground_exec_code(heartbeat_s: float = HEARTBEAT_INTERVAL_S) -> str:
+def _build_foreground_exec_code(
+    heartbeat_s: float = HEARTBEAT_INTERVAL_S,
+    *,
+    launcher_script: str = f"{REMOTE}/launch_w3_teachers.sh",
+    status_file: str = f"{REMOTE}/w3_teachers_status",
+    pid_file: str = f"{REMOTE}/w3_teachers.pid",
+    log_file: str = f"{REMOTE}/w3_teachers.log",
+) -> str:
     """Build foreground Jupyter-kernel runner code (NEVER detached nohup; streams logs + <=60s heartbeats)."""
     hb = max(5.0, min(float(heartbeat_s), float(MAX_HEARTBEAT_INTERVAL_S)))
     return (
         "import os, pathlib, queue, subprocess, threading, time\n"
-        f"sf = pathlib.Path('{REMOTE}/w3_teachers_status')\n"
-        f"pf = pathlib.Path('{REMOTE}/w3_teachers.pid')\n"
-        f"lf = pathlib.Path('{REMOTE}/w3_teachers.log')\n"
+        f"sf = pathlib.Path({status_file!r})\n"
+        f"pf = pathlib.Path({pid_file!r})\n"
+        f"lf = pathlib.Path({log_file!r})\n"
         "sf.unlink(missing_ok=True)\n"
-        f"proc = subprocess.Popen(['bash', '{REMOTE}/launch_w3_teachers.sh'], "
+        f"proc = subprocess.Popen(['bash', {launcher_script!r}], "
         "stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)\n"
         "pf.write_text(str(proc.pid))\n"
         "print(f'FG_STARTED pid={proc.pid}', flush=True)\n"

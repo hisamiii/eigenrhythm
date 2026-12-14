@@ -2217,3 +2217,188 @@ def test_w3_teacher_mfu_gpu_helpers_and_busy_keepalive(monkeypatch: pytest.Monke
     monkeypatch.setattr(huggingface_hub, "HfApi", lambda: fake_api)
     assert _list_remote_completed_shards("hisamiii/eigenrhythm-cache", "wave3_v2_teachers") == {0, 28, 29}
 
+
+def test_w3_train_colab_foreground_keepalive_and_reuse_session(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    """Verify train_encoder_v2_colab foreground --timeout 0 keepalive, <=60s heartbeat, --reuse-session, & warm VM."""
+    import io
+    import subprocess
+
+    import scripts.train_encoder_v2_colab as train_colab
+
+    # 1. Snipe GPU priority includes H100:HM and forbids L4/T4 in round-1
+    assert train_colab.DEFAULT_SNIPE_GPUS == ("G4", "A100:HM", "A100", "H100", "H100:HM")
+    assert all(not g.startswith("L4") and not g.startswith("T4") for g in train_colab.DEFAULT_SNIPE_GPUS)
+
+    # 2. Foreground exec code: NO nohup, NO start_new_session, <=60s flushed heartbeats + live LOG::/STATUS::
+    fg_code = train_colab._build_foreground_exec_code(heartbeat_s=30.0)
+    assert "nohup" not in fg_code
+    assert "start_new_session" not in fg_code
+    assert "launch_w3_train.sh" in fg_code
+    assert "w3_train_status" in fg_code
+    assert "HEARTBEAT::" in fg_code and "LOG::" in fg_code and "STATUS::" in fg_code and "flush=True" in fg_code
+
+    # 3. Heartbeat validation (must be in (0, 60]) & 0-CU dry-run plan fields
+    for bad_hb in (0.0, -5.0, 61.0, 90.0):
+        with pytest.raises(ValueError, match="heartbeat_interval_s"):
+            run_train_colab(TrainColabConfig(heartbeat_interval_s=bad_hb), dry_run=True)
+
+    dry = run_train_colab(
+        TrainColabConfig(session="eigenrhythm-t1", reuse_session=True, heartbeat_interval_s=30.0),
+        dry_run=True,
+    )
+    assert dry["execution_mode"] == "foreground_timeout_0"
+    assert dry["heartbeat_interval_s"] == 30.0
+    assert dry["reuse_session"] is True
+    assert dry["stop_on_exception"] is False
+    assert dry["round1_has_l4"] is False
+    assert "H100:HM" in dry["snipe_schedule"][0]
+
+    parsed = train_colab.parse_args(
+        ["--session", "eigenrhythm-t1", "--reuse-session", "--heartbeat-s", "45", "--dry-run"]
+    )
+    assert parsed.session == "eigenrhythm-t1"
+    assert parsed.reuse_session is True
+    assert parsed.heartbeat_s == 45.0
+
+    # 4. Remote launch script: valid bash, cleans stale tars/temps ONLY inside /content/w3_train_work,
+    #    and runs `df -h "/content"` BEFORE launching w3_train_worker.py (DiskFrontendMmapCache)
+    remote_sh = train_colab._build_remote_train_script(
+        TrainColabConfig(session="eigenrhythm-t1", reuse_session=True, skip_bootstrap=True)
+    )
+    sh_path = tmp_path / "launch_w3_train.sh"
+    sh_path.write_text(remote_sh, encoding="utf-8")
+    syntax = subprocess.run(["bash", "-n", str(sh_path)], capture_output=True, text=True)
+    assert syntax.returncode == 0, syntax.stderr
+    assert 'TRAIN_WORK_DIR="/content/w3_train_work"' in remote_sh
+    assert "w3_teachers_work" not in remote_sh
+    assert 'df -h "/content"' in remote_sh
+    assert remote_sh.index('df -h "/content"') < remote_sh.index("w3_train_worker.py")
+
+    # Exercise the exact cleanup logic against a simulated /content tree with sibling teacher work dir
+    fake_remote = tmp_path / "fake_content"
+    train_work = fake_remote / "w3_train_work"
+    teacher_work = fake_remote / "w3_teachers_work"
+    (train_work / "s1_frontend_mmap" / "_tar_stream_tmp").mkdir(parents=True)
+    (train_work / "s1_frontend_mmap" / "_tar_stream_tmp" / "stale.tar").write_bytes(b"tar")
+    (train_work / "s1_frontend_mmap" / "feats.bin").write_bytes(b"keep-mmap")
+    (train_work / "s1_audio_tars").mkdir(parents=True)
+    (train_work / "s1_audio_tars" / "shard0.tar").write_bytes(b"tar")
+    (train_work / "teachers_hf").mkdir(parents=True)
+    (train_work / "teachers_hf" / ".tmp_partial").write_bytes(b"tmp")
+    (train_work / "teachers_hf" / "teacher_shard_0000.npz").write_bytes(b"keep-npz")
+    (train_work / "stage1_final.pt").write_bytes(b"keep-ckpt")
+    teacher_work.mkdir(parents=True)
+    (teacher_work / "keep_teacher.tar").write_bytes(b"never-touch-outside-train-work")
+
+    cleanup_snippet = (
+        f'TRAIN_WORK_DIR="{train_work}"\n'
+        'if [[ -d "$TRAIN_WORK_DIR" ]]; then\n'
+        '  rm -rf "$TRAIN_WORK_DIR/s1_frontend_mmap/_tar_stream_tmp" '
+        '"$TRAIN_WORK_DIR/s2_frontend_mmap/_tar_stream_tmp" "$TRAIN_WORK_DIR/s1_audio_tars"\n'
+        '  find "$TRAIN_WORK_DIR" -maxdepth 3 '
+        '\\( -name "*.tar" -o -name "*.tar.gz" -o -name ".tmp_*" -o -name "*.tmp" \\) -type f -delete\n'
+        "fi\n"
+    )
+    res_clean = subprocess.run(["bash", "-euo", "pipefail", "-c", cleanup_snippet], capture_output=True, text=True)
+    assert res_clean.returncode == 0, res_clean.stderr
+    assert not (train_work / "s1_frontend_mmap" / "_tar_stream_tmp").exists()
+    assert not (train_work / "s1_audio_tars").exists()
+    assert not (train_work / "teachers_hf" / ".tmp_partial").exists()
+    assert (train_work / "s1_frontend_mmap" / "feats.bin").is_file()
+    assert (train_work / "teachers_hf" / "teacher_shard_0000.npz").is_file()
+    assert (train_work / "stage1_final.pt").is_file()
+    assert (teacher_work / "keep_teacher.tar").is_file()
+
+    # 5. --reuse-session on warm teacher VM (eigenrhythm-t1): zero `colab new` calls, exact foreground
+    #    `colab exec -s eigenrhythm-t1 --timeout 0` streaming via subprocess.Popen
+    tok_file = tmp_path / "hf_tok"
+    tok_file.write_text("hf_secret_train_token", encoding="utf-8")
+    cfg = Config(raw={"hf": {"token_file": str(tok_file)}}, root=tmp_path)
+
+    colab_calls: list[tuple[str, ...]] = []
+    captured_popen_cmd: list[str] = []
+    captured_popen_stdin: list[str] = []
+    stop_calls: list[str] = []
+
+    def _fake_colab(_cfg, *args, **_kw):
+        colab_calls.append(tuple(str(a) for a in args))
+        return "ok"
+
+    class _FakeFgPopen:
+        def __init__(self, cmd, **_kw):
+            captured_popen_cmd.extend(cmd)
+            self.stdin = io.StringIO()
+            self._orig_close = self.stdin.close
+
+            def _capture_close():
+                captured_popen_stdin.append(self.stdin.getvalue())
+                self._orig_close()
+
+            self.stdin.close = _capture_close  # type: ignore[method-assign]
+            self.stdout = io.StringIO(
+                "FG_STARTED pid=777\nLOG::PREFLIGHT_DISK::free_gb=145.0 path=/content\n"
+                "HEARTBEAT::alive pid=777 elapsed=30s\nSTATUS::OK\n"
+            )
+
+        def wait(self) -> int:
+            return 0
+
+    monkeypatch.setattr(subprocess, "Popen", _FakeFgPopen)
+
+    res = run_train_colab(
+        TrainColabConfig(session="eigenrhythm-t1", reuse_session=True, stop_on_done=False, heartbeat_interval_s=30.0),
+        cfg=cfg,
+        dry_run=False,
+        colab_fn=_fake_colab,
+        exec_fn=lambda _c, _s, _code, timeout=180: "PAYLOAD_OK True True",
+        foreground_exec_fn=lambda c, s, code: train_colab._colab_exec_foreground_stream(c, s, code, log_prefix=s),
+        balance_fn=lambda _c: (1000.0, 1),
+        stop_fn=lambda _c, s: (stop_calls.append(s) or ("stopped", 0.0, 0)),
+        sleep_fn=lambda _s: None,
+    )
+    assert res["completed_cleanly"] is True
+    assert res["reuse_session"] is True
+    assert "sniped_gpu" not in res
+    assert all(c[0] != "new" for c in colab_calls)
+    assert all(c[0] == "upload" and c[2] == "eigenrhythm-t1" for c in colab_calls)
+    assert captured_popen_cmd == ["colab", "exec", "-s", "eigenrhythm-t1", "--timeout", "0"]
+    assert captured_popen_stdin and "start_new_session" not in captured_popen_stdin[0]
+    assert "launch_w3_train.sh" in captured_popen_stdin[0]
+    assert stop_calls == []
+
+    # Verify default `exec_fn` path routes straight to `_colab_exec_foreground_stream` (no custom foreground_exec_fn)
+    captured_popen_cmd.clear()
+    captured_popen_stdin.clear()
+    monkeypatch.setattr(train_colab, "upload_train_payload", lambda *_a, **_kw: tmp_path / "noop.tar.gz")
+    res_default_fg = run_train_colab(
+        TrainColabConfig(session="eigenrhythm-t1", reuse_session=True, stop_on_done=False, heartbeat_interval_s=30.0),
+        cfg=cfg,
+        dry_run=False,
+        colab_fn=_fake_colab,
+        balance_fn=lambda _c: (1000.0, 1),
+        stop_fn=lambda _c, s: (stop_calls.append(s) or ("stopped", 0.0, 0)),
+        sleep_fn=lambda _s: None,
+    )
+    assert res_default_fg["completed_cleanly"] is True
+    assert captured_popen_cmd == ["colab", "exec", "-s", "eigenrhythm-t1", "--timeout", "0"]
+    assert stop_calls == []
+
+    # 6. Warm-VM retention on foreground exception (even when stop_on_done=True)
+    stop_on_exc: list[str] = []
+    with pytest.raises(RuntimeError, match="transient stream drop"):
+        run_train_colab(
+            TrainColabConfig(session="eigenrhythm-t1", reuse_session=True, stop_on_done=True),
+            cfg=cfg,
+            dry_run=False,
+            colab_fn=_fake_colab,
+            exec_fn=lambda _c, _s, _code, timeout=180: "PAYLOAD_OK True True",
+            foreground_exec_fn=lambda _c, _s, _code: (_ for _ in ()).throw(RuntimeError("transient stream drop")),
+            balance_fn=lambda _c: (1000.0, 1),
+            stop_fn=lambda _c, s: (stop_on_exc.append(s) or ("stopped", 0.0, 0)),
+            sleep_fn=lambda _s: None,
+        )
+    assert stop_on_exc == []
+
+

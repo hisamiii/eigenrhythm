@@ -588,3 +588,95 @@ def test_disjoint_bits_per_play_and_mpd_cf_regime_labeling() -> None:
     assert MPD_REGIME_LB_CF_TRANSFER in md
     assert MPD_REGIME_LB_CF_TRANSFER_EXT_POP in md
     assert "exact_zero=True" in md
+
+
+def test_scaling_grid_colab_foreground_keepalive_and_warm_vm_on_error(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Verify run_scaling_grid_colab foreground --timeout 0 keepalive, <=60s heartbeat, & warm-VM retention."""
+    import io
+    import subprocess
+
+    from eigenrhythm.config import Config
+    import scripts.run_scaling_grid_colab as scaling_colab
+
+    assert scaling_colab.DEFAULT_SNIPE_GPUS == ("G4", "A100:HM", "A100", "H100", "H100:HM")
+    assert all(not g.startswith("L4") and not g.startswith("T4") for g in scaling_colab.DEFAULT_SNIPE_GPUS)
+
+    # Dry-run exposes foreground_timeout_0 execution mode & rejects >60s heartbeat
+    gcfg = ScalingGridConfig(n_parallel_gpus=1, total_teacher_samples=100_000, seed=7, heartbeat_interval_s=30.0)
+    plan = run_scaling_grid_colab(gcfg, dry_run=True)
+    assert plan["execution_mode"] == "foreground_timeout_0"
+    assert plan["heartbeat_interval_s"] == 30.0
+    assert plan["stop_on_exception"] is False
+    assert "H100:HM" in plan["snipe_schedule"][0]
+
+    for bad_hb in (0.0, -1.0, 61.0, 120.0):
+        with pytest.raises(ValueError, match="heartbeat_interval_s"):
+            run_scaling_grid_colab(ScalingGridConfig(heartbeat_interval_s=bad_hb), dry_run=True)
+
+    # Foreground code: NO nohup, NO start_new_session, <=60s flushed heartbeats
+    fg_code = scaling_colab._build_foreground_exec_code("eigenrhythm-w3-scale-w0", heartbeat_s=30.0)
+    assert "nohup" not in fg_code
+    assert "start_new_session" not in fg_code
+    assert "launch_eigenrhythm-w3-scale-w0.sh" in fg_code
+    assert "scaling_eigenrhythm-w3-scale-w0_status" in fg_code
+    assert "HEARTBEAT::" in fg_code and "LOG::" in fg_code and "STATUS::" in fg_code and "flush=True" in fg_code
+
+    # Worker batch script passes bash -n and checks free disk before running cells
+    batch_sh = _build_worker_batch_script("eigenrhythm-w3-scale-w0", plan["cells"][:1], gcfg)
+    sh_p = tmp_path / "launch_scale.sh"
+    sh_p.write_text(batch_sh, encoding="utf-8")
+    syntax = subprocess.run(["bash", "-n", str(sh_p)], capture_output=True, text=True)
+    assert syntax.returncode == 0, syntax.stderr
+    assert 'df -h "/content"' in batch_sh
+
+    parsed = scaling_colab.parse_args(["--dry-run", "--heartbeat-s", "45"])
+    assert parsed.dry_run is True and parsed.heartbeat_s == 45.0
+
+    # Mocked non-dry-run: exact foreground `colab exec -s <worker> --timeout 0`
+    cfg = Config(raw={}, root=tmp_path)
+    captured_cmds: list[list[str]] = []
+    stop_calls: list[str] = []
+
+    class _FakeScalePopen:
+        def __init__(self, cmd, **_kw):
+            captured_cmds.append(list(cmd))
+            self.stdin = io.StringIO()
+            self.stdout = io.StringIO("FG_STARTED pid=55\nHEARTBEAT::alive pid=55 elapsed=30s\nSTATUS::OK\n")
+
+        def wait(self) -> int:
+            return 0
+
+    monkeypatch.setattr(subprocess, "Popen", _FakeScalePopen)
+    res = run_scaling_grid_colab(
+        gcfg,
+        cfg=cfg,
+        dry_run=False,
+        colab_fn=lambda *_a, **_kw: "ok",
+        exec_fn=lambda _c, _s, _code, timeout=180: "PAYLOAD_OK True True",
+        foreground_exec_fn=lambda c, s, code: scaling_colab._colab_exec_foreground_stream(c, s, code, log_prefix=s),
+        balance_fn=lambda _c: (1000.0, 1),
+        stop_fn=lambda _c, s: (stop_calls.append(s) or ("stopped", 0.0, 0)),
+        sleep_fn=lambda _s: None,
+    )
+    assert captured_cmds == [["colab", "exec", "-s", "eigenrhythm-w3-scale-w0", "--timeout", "0"]]
+    assert res["dispatched_workers"]["eigenrhythm-w3-scale-w0"]["completed_cleanly"] is True
+    assert stop_calls == []
+
+    # Warm-VM retention on failure even when stop_on_done=True
+    stop_on_err: list[str] = []
+    gcfg_stop = ScalingGridConfig(n_parallel_gpus=1, stop_on_done=True, total_teacher_samples=100_000, seed=7)
+    with pytest.raises(RuntimeError, match="VM kept warm"):
+        run_scaling_grid_colab(
+            gcfg_stop,
+            cfg=cfg,
+            dry_run=False,
+            colab_fn=lambda *_a, **_kw: "ok",
+            exec_fn=lambda _c, _s, code, timeout=180: "STATUS::FAILED: rc=2" if "STATUS::" in code else "PAYLOAD_OK",
+            balance_fn=lambda _c: (1000.0, 1),
+            stop_fn=lambda _c, s: (stop_on_err.append(s) or ("stopped", 0.0, 0)),
+            sleep_fn=lambda _s: None,
+        )
+    assert stop_on_err == []
+
