@@ -2082,3 +2082,138 @@ def test_parallel_teacher_shard_splitting_and_colab_pip_bootstrap(tmp_path: Path
             TeacherColabConfig(session="eigenrhythm-t0", shard_start=0, shard_end=5, worker_idx=0, num_workers=2),
             dry_run=True,
         )
+
+
+def test_w3_teacher_mfu_gpu_helpers_and_busy_keepalive(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    """Verify GPU EP/ALF + softclip + dynamics + batched OMAR + fast Demucs + foreground --timeout 0 keepalive."""
+    import io
+    import subprocess
+    from unittest.mock import MagicMock
+
+    from scripts.extract_w3_teachers_colab import (
+        DEFAULT_SNIPE_GPUS,
+        _build_foreground_exec_code,
+        _colab_exec_foreground_stream,
+    )
+    from scripts.w3_teacher_worker import (
+        _list_remote_completed_shards,
+        _rms_norm_c1_softclip,
+        _rms_norm_c1_softclip_torch,
+        apply_demucs_fast_batched,
+        apply_ep_alf_frozen_torch,
+        select_teacher_batch_size,
+    )
+
+    assert set(DEFAULT_SNIPE_GPUS) == {"G4", "A100", "A100:HM", "H100", "H100:HM"}
+    assert all(not g.startswith("L4") and not g.startswith("T4") for g in DEFAULT_SNIPE_GPUS)
+
+    rng = np.random.default_rng(123)
+    hs = rng.normal(0.0, 1.0, size=(3, 24, 60, 64)).astype(np.float32)
+    ref_ep = apply_ep_alf_frozen_np(hs, n_segments=6)
+    pt_ep_4d = apply_ep_alf_frozen_torch(torch.from_numpy(hs), n_segments=6).numpy()
+    pt_ep_list = apply_ep_alf_frozen_torch([torch.from_numpy(hs[:, i]) for i in range(24)], n_segments=6).numpy()
+    np.testing.assert_allclose(pt_ep_4d, ref_ep, atol=1e-5)
+    np.testing.assert_allclose(pt_ep_list, ref_ep, atol=1e-5)
+
+    wav = rng.normal(0.0, 0.4, size=(4, 12_000)).astype(np.float32)
+    wav[2] = 0.0
+    ref_w = np.stack([_rms_norm_c1_softclip(wav[i]) for i in range(4)], axis=0)
+    pt_w = _rms_norm_c1_softclip_torch(torch.from_numpy(wav)).numpy()
+    np.testing.assert_allclose(pt_w, ref_w, atol=1e-5)
+
+    stems = rng.normal(0.0, 0.08, size=(3, 4, 48_000)).astype(np.float32)
+    stems[0, 3] = 0.0
+    mono = stems.sum(axis=1)
+    d_np, sa_np, sk_np = extract_dynamics_and_gates(mono, stems)
+    d_pt, sa_pt, sk_pt = extract_dynamics_and_gates(torch.from_numpy(mono), torch.from_numpy(stems))
+    np.testing.assert_allclose(d_pt, d_np, atol=1e-5)
+    assert np.array_equal(sa_pt, sa_np)
+    np.testing.assert_allclose(sk_pt, sk_np, atol=1e-5)
+
+    bsz_cpu, chunk_cpu = select_teacher_batch_size("cpu", requested=0)
+    assert bsz_cpu >= 1 and chunk_cpu >= bsz_cpu
+    bsz_req, _ = select_teacher_batch_size("cpu", requested=24)
+    assert bsz_req == 24
+
+    # Verify apply_demucs_fast_batched exact linear reconstruction on 2-chunk unpadded overlap-add
+    class _LinearDemucsSub(torch.nn.Module):
+        def __init__(self, gain: float):
+            super().__init__()
+            self.samplerate = 100
+            self.segment = 10  # seg_len = 1000
+            self.sources = ["drums", "bass", "other", "vocals"]
+            self.gain = gain
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            # Returns (B, 4, 2, T) where stem k scales x by (k+1)*gain
+            return torch.stack([x * ((k + 1) * self.gain) for k in range(4)], dim=1)
+
+    sub = _LinearDemucsSub(0.25)
+    x_long = torch.randn(2, 2, 1800)  # 1800 > seg_len=1000 -> 2 chunks [0:1000] & [800:1800]
+    y_mono = apply_demucs_fast_batched(sub, x_long, device="cpu", use_bf16=False, min_overlap=0.05, max_chunk=3)
+    assert y_mono.shape == (2, 4, 1800)
+    for k in range(4):
+        expected = x_long.mean(dim=1) * ((k + 1) * 0.25)
+        np.testing.assert_allclose(y_mono[:, k].numpy(), expected.numpy(), atol=1e-5)
+
+    # Verify foreground --timeout 0 code: NO nohup, NO start_new_session, <=60s heartbeat, live LOG::/STATUS::
+    fg_code = _build_foreground_exec_code(heartbeat_s=30.0)
+    assert "nohup" not in fg_code
+    assert "start_new_session" not in fg_code
+    assert "HEARTBEAT::" in fg_code and "LOG::" in fg_code and "STATUS::" in fg_code and "flush=True" in fg_code
+
+    with pytest.raises(ValueError, match="heartbeat_interval_s"):
+        run_extract_colab(TeacherColabConfig(heartbeat_interval_s=90.0), dry_run=True)
+
+    dry = run_extract_colab(TeacherColabConfig(heartbeat_interval_s=30.0), dry_run=True)
+    assert dry["execution_mode"] == "foreground_timeout_0"
+    assert dry["heartbeat_interval_s"] == 30.0
+
+    # Verify _colab_exec_foreground_stream passes exact `colab exec -s <session> --timeout 0`
+    captured_cmd: list[str] = []
+
+    class _FakePopen:
+        def __init__(self, cmd, **_kw):
+            captured_cmd.extend(cmd)
+            self.stdin = io.StringIO()
+            self.stdout = io.StringIO("LOG::Shard 0001 ready\nHEARTBEAT::alive pid=42 elapsed=30s\nSTATUS::OK\n")
+
+        def wait(self) -> int:
+            return 0
+
+    monkeypatch.setattr(subprocess, "Popen", _FakePopen)
+    out = _colab_exec_foreground_stream(Config(raw={}, root=tmp_path), "eigenrhythm-t0", "print('hi')\n")
+    assert captured_cmd == ["colab", "exec", "-s", "eigenrhythm-t0", "--timeout", "0"]
+    assert "STATUS::OK" in out
+
+    # Verify teacher worker failure NEVER stops warm VM even when stop_on_done=True
+    stop_called: list[str] = []
+    with pytest.raises(RuntimeError, match="VM kept warm"):
+        run_extract_colab(
+            TeacherColabConfig(session="s-teach-warm", reuse_session=True, stop_on_done=True),
+            cfg=Config(raw={}, root=tmp_path),
+            dry_run=False,
+            colab_fn=lambda *_a, **_kw: "ok",
+            exec_fn=lambda _c, _s, code, timeout=120: "STATUS::FAILED: rc=1" if "STATUS::" in code else "PAYLOAD_OK",
+            balance_fn=lambda _c: (1000.0, 1),
+            stop_fn=lambda _c, s: (stop_called.append(s) or ("stopped", 0.0, 0)),
+            sleep_fn=lambda _s: None,
+        )
+    assert stop_called == []
+
+    # Verify HF remote shard resume requires BOTH .json and .npz (e.g. 0000, 0028, 0029 complete; 0005 partial ignored)
+    fake_api = MagicMock()
+    fake_api.list_repo_files.return_value = [
+        "wave3_v2_teachers/teacher_shard_0000.json",
+        "wave3_v2_teachers/teacher_shard_0000.npz",
+        "wave3_v2_teachers/teacher_shard_0005.json",  # missing .npz -> must NOT skip!
+        "wave3_v2_teachers/teacher_shard_0028.json",
+        "wave3_v2_teachers/teacher_shard_0028.npz",
+        "wave3_v2_teachers/teacher_shard_0029.json",
+        "wave3_v2_teachers/teacher_shard_0029.npz",
+    ]
+    import huggingface_hub
+
+    monkeypatch.setattr(huggingface_hub, "HfApi", lambda: fake_api)
+    assert _list_remote_completed_shards("hisamiii/eigenrhythm-cache", "wave3_v2_teachers") == {0, 28, 29}
+
