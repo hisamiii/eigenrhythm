@@ -68,11 +68,13 @@ def _extract_catalog_from_sqlite_chunks(
 ) -> Path:
     con = sqlite3.connect(f"file:{sqlite_path}?mode=ro", uri=True)
     try:
-        rows = con.execute("SELECT track_id FROM catalog_tracks ORDER BY track_id").fetchall()
+        rows = con.execute(
+            "SELECT track_id FROM catalog_tracks WHERE chunk_status = 'ok' ORDER BY track_id"
+        ).fetchall()
     finally:
         con.close()
-    keys = [f"{prefix}{int(r[0]):06d}" for r in rows]
-    chunk_paths = [[chunks_dir / f"{k}_{c}.opus" for c in range(3)] for k in keys]
+    keys = [f"track:{int(r[0])}" for r in rows]
+    chunk_paths = [[chunks_dir / f"{prefix}{int(r[0]):06d}_{c}.opus" for c in range(3)] for r in rows]
     extract_catalog_embeddings_torch(model, keys, chunk_paths, out_npz=out_npz, device=device, batch_size=batch_size)
     return out_npz
 
@@ -107,11 +109,21 @@ def _extract_mtt_cache(model, data_root: Path, out_npz: Path, *, device: str, ba
     return out_npz
 
 
+def _personal_chunk_stem(key: str) -> str:
+    if ":" in key:
+        kind, tail = key.split(":", 1)
+        if tail.isdigit():
+            prefix = {"candidate": "c", "track": "t"}.get(kind)
+            if prefix is not None:
+                return f"{prefix}{int(tail):06d}"
+    return key
+
+
 def _extract_personal_cache(model, data_root: Path, out_npz: Path, *, device: str, batch_size: int) -> Path:
     store = load_store(data_root / "embeddings")
     chunks_dir = data_root / "chunks"
     keys = [str(k) for k in store.keys]
-    chunk_paths = [[chunks_dir / f"{k}_{c}.opus" for c in range(3)] for k in keys]
+    chunk_paths = [[chunks_dir / f"{_personal_chunk_stem(k)}_{c}.opus" for c in range(3)] for k in keys]
     extract_catalog_embeddings_torch(model, keys, chunk_paths, out_npz=out_npz, device=device, batch_size=batch_size)
     return out_npz
 
@@ -165,30 +177,56 @@ def main(argv: list[str] | None = None) -> int:
         cache_dir = out_dir / "emb_cache"
         cache_dir.mkdir(parents=True, exist_ok=True)
         if p6_s1 is None and s1_ckpt is not None and ("bench_p6" in suites or "spotify_mpd" in suites):
-            m1, _ = load_encoder_checkpoint(s1_ckpt, device=device, with_teacher_heads=False)
-            p6_s1 = _extract_catalog_from_sqlite_chunks(
-                m1, data_root / "bench_p6/corpus.sqlite", data_root / "bench_p6/chunks",
-                cache_dir / f"{args.model_name}_p6_s1.npz", prefix="b", device=device, batch_size=args.batch_size,
-            )
-            del m1
+            cand_p6_s1 = cache_dir / f"{args.model_name}_p6_s1.npz"
+            if cand_p6_s1.exists():
+                log.info("Reusing existing cache %s", cand_p6_s1)
+                p6_s1 = cand_p6_s1
+            else:
+                m1, _ = load_encoder_checkpoint(s1_ckpt, device=device, with_teacher_heads=False)
+                p6_s1 = _extract_catalog_from_sqlite_chunks(
+                    m1, data_root / "bench_p6/corpus.sqlite", data_root / "bench_p6/chunks",
+                    cand_p6_s1, prefix="b", device=device, batch_size=args.batch_size,
+                )
+                del m1
         primary_ckpt = s2_ckpt or s1_ckpt
         if primary_ckpt is not None:
-            mp, _ = load_encoder_checkpoint(primary_ckpt, device=device, with_teacher_heads=False)
-            if p6_s2 is None and ("bench_p6" in suites or "spotify_mpd" in suites):
-                p6_s2 = _extract_catalog_from_sqlite_chunks(
-                    mp, data_root / "bench_p6/corpus.sqlite", data_root / "bench_p6/chunks",
-                    cache_dir / f"{args.model_name}_p6_s2.npz", prefix="b", device=device, batch_size=args.batch_size,
-                )
-            if ug_npz is None and "ug1k" in suites:
-                ug_npz = _extract_catalog_from_sqlite_chunks(
-                    mp, data_root / "bench_underground_1k/corpus.sqlite", data_root / "bench_underground_1k/chunks",
-                    cache_dir / f"{args.model_name}_ug1k.npz", prefix="u", device=device, batch_size=args.batch_size,
-                )
-            if mtt_npz is None and "mtt" in suites:
-                mtt_npz = _extract_mtt_cache(mp, data_root, cache_dir / f"{args.model_name}_mtt.npz", device=device, batch_size=args.batch_size)
-            if pers_npz is None and "personal" in suites:
-                pers_npz = _extract_personal_cache(mp, data_root, cache_dir / f"{args.model_name}_personal.npz", device=device, batch_size=args.batch_size)
-            del mp
+            cand_p6_s2 = cache_dir / f"{args.model_name}_p6_s2.npz"
+            cand_ug = cache_dir / f"{args.model_name}_ug1k.npz"
+            cand_mtt = cache_dir / f"{args.model_name}_mtt.npz"
+            cand_pers = cache_dir / f"{args.model_name}_personal.npz"
+            need_p6_s2 = p6_s2 is None and ("bench_p6" in suites or "spotify_mpd" in suites) and not cand_p6_s2.exists()
+            need_ug = ug_npz is None and "ug1k" in suites and not cand_ug.exists()
+            need_mtt = mtt_npz is None and "mtt" in suites and not cand_mtt.exists()
+            need_pers = pers_npz is None and "personal" in suites and not cand_pers.exists()
+            if p6_s2 is None and ("bench_p6" in suites or "spotify_mpd" in suites) and cand_p6_s2.exists():
+                log.info("Reusing existing cache %s", cand_p6_s2)
+                p6_s2 = cand_p6_s2
+            if ug_npz is None and "ug1k" in suites and cand_ug.exists():
+                log.info("Reusing existing cache %s", cand_ug)
+                ug_npz = cand_ug
+            if mtt_npz is None and "mtt" in suites and cand_mtt.exists():
+                log.info("Reusing existing cache %s", cand_mtt)
+                mtt_npz = cand_mtt
+            if pers_npz is None and "personal" in suites and cand_pers.exists():
+                log.info("Reusing existing cache %s", cand_pers)
+                pers_npz = cand_pers
+            if need_p6_s2 or need_ug or need_mtt or need_pers:
+                mp, _ = load_encoder_checkpoint(primary_ckpt, device=device, with_teacher_heads=False)
+                if need_p6_s2:
+                    p6_s2 = _extract_catalog_from_sqlite_chunks(
+                        mp, data_root / "bench_p6/corpus.sqlite", data_root / "bench_p6/chunks",
+                        cand_p6_s2, prefix="b", device=device, batch_size=args.batch_size,
+                    )
+                if need_ug:
+                    ug_npz = _extract_catalog_from_sqlite_chunks(
+                        mp, data_root / "bench_underground_1k/corpus.sqlite", data_root / "bench_underground_1k/chunks",
+                        cand_ug, prefix="u", device=device, batch_size=args.batch_size,
+                    )
+                if need_mtt:
+                    mtt_npz = _extract_mtt_cache(mp, data_root, cand_mtt, device=device, batch_size=args.batch_size)
+                if need_pers:
+                    pers_npz = _extract_personal_cache(mp, data_root, cand_pers, device=device, batch_size=args.batch_size)
+                del mp
 
     report = run_encoder_v2_eval_suite(
         data_root,
