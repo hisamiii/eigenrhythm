@@ -87,6 +87,7 @@ ONNX_V2_OUTPUT_NAMES: tuple[str, ...] = (
     "dynamics_16",
     "trajectory",
 )
+ONNX_V22_OUTPUT_NAMES: tuple[str, ...] = ONNX_V2_OUTPUT_NAMES + ("acoustic_mrl_emb",)
 
 
 class MultiQueryStemCrossAttention(nn.Module):
@@ -254,6 +255,224 @@ class Stage2NonForgettingCFBranch(nn.Module):
         )
         return cf_emb, cf_svd
 
+    def forward_from_frozen(
+        self,
+        *,
+        stacked_layers: torch.Tensor,
+        last_hidden: torch.Tensor,
+        stream_summary: torch.Tensor,
+        stem_active_chunk: torch.Tensor,
+        mulan_emb: torch.Tensor,
+        clap2_emb: torch.Tensor,
+        mert_emb: torch.Tensor,
+        return_svd: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        h = self.layer_w_cf(stacked_layers) if self.layer_w_cf is not None else last_hidden
+        h = self.in_norm(h)
+        for blk in self.adapters:
+            h = blk(h)
+        h = self.out_norm(h)
+        g_cf = self.pool_cf(h)
+        cf_in = torch.cat(
+            [g_cf, stream_summary, mulan_emb, clap2_emb, mert_emb, stem_active_chunk],
+            dim=-1,
+        )
+        cf_emb = F.normalize(self.cf_head(cf_in), dim=-1)
+        cf_svd = (
+            F.normalize(self.svd_head(cf_emb), dim=-1)
+            if (return_svd and self.svd_head is not None)
+            else None
+        )
+        return cf_emb, cf_svd
+
+
+class _SwiGLUFFN(nn.Module):
+    """Compact SwiGLU feed-forward block (ONNX- and torch.compile-safe)."""
+
+    def __init__(self, d_in: int, d_hidden: int, dropout: float = 0.1):
+        super().__init__()
+        self.w_gate = nn.Linear(d_in, d_hidden, bias=False)
+        self.w_up = nn.Linear(d_in, d_hidden, bias=False)
+        self.w_down = nn.Linear(d_hidden, d_in, bias=False)
+        self.drop = nn.Dropout(float(dropout))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.w_down(self.drop(F.silu(self.w_gate(x)) * self.w_up(x)))
+
+
+class CFSideAdapterBlock(nn.Module):
+    """Residual depthwise-Conv1d + SwiGLU block inside `Stage2GatedCFSideAdapter` (`v2.2`)."""
+
+    def __init__(self, d_side: int, ffn_dim: int, dropout: float = 0.1):
+        super().__init__()
+        self.norm_conv = RMSNorm(d_side)
+        self.dw_conv = nn.Conv1d(d_side, d_side, kernel_size=7, padding=3, groups=d_side)
+        self.pw_conv = nn.Linear(d_side, d_side, bias=False)
+        self.drop_conv = nn.Dropout(float(dropout))
+        self.gamma_conv = nn.Parameter(torch.full((1, 1, d_side), 0.2, dtype=torch.float32))
+
+        self.norm_ffn = RMSNorm(d_side)
+        self.ffn = _SwiGLUFFN(d_side, ffn_dim, dropout=dropout)
+        self.gamma_ffn = nn.Parameter(torch.full((1, 1, d_side), 0.2, dtype=torch.float32))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        hc = self.norm_conv(x)
+        hc = self.dw_conv(hc.transpose(1, 2)).transpose(1, 2)
+        hc = self.pw_conv(self.drop_conv(F.silu(hc)))
+        x = x + self.gamma_conv.to(x.dtype) * hc
+        x = x + self.gamma_ffn.to(x.dtype) * self.ffn(self.norm_ffn(x))
+        return x
+
+
+class Stage2GatedCFSideAdapter(nn.Module):
+    """Higher-capacity (`v2.2`, ~4M-8M params) multi-layer gated CF side-adapter.
+
+    Taps the last `n_tap` (default 4: `upper_8..upper_11`) frozen trunk states strictly via
+    `.detach()` when `detach_trunk=True`, progressively fuses them through gated SwiGLU +
+    depthwise-conv side blocks, pools temporally via `AttentiveStatsPool`, and performs
+    residual gated fusion with detached semantic/stream summaries (`mulan_emb`, `clap2_emb`,
+    `mert_emb`, `stream_compact`, `stem_active_chunk`) before producing MRL `[64, 128, 256]`
+    unit-norm `cf_emb`.
+    """
+
+    def __init__(
+        self,
+        *,
+        d_model: int,
+        n_total_layers: int,
+        n_streams: int,
+        compact_dim: int,
+        mulan_dim: int,
+        clap2_dim: int,
+        mert_dim: int,
+        cf_dim: int = 256,
+        tap_layers: int = 4,
+        side_dim: int = 320,
+        side_ffn_dim: int = 640,
+        fusion_dim: int = 512,
+        temporal_stride: int = 4,
+        dropout: float = 0.1,
+        with_svd_head: bool = True,
+        svd_dim: int = 64,
+    ):
+        super().__init__()
+        self.n_tap = max(1, min(int(tap_layers), int(n_total_layers)))
+        self.temporal_stride = max(1, int(temporal_stride))
+        d_side = min(int(side_dim), max(32, int(d_model)))
+        f_side = min(int(side_ffn_dim), max(64, 2 * d_side))
+        f_dim = min(int(fusion_dim), max(64, int(d_model)))
+        self.d_side = d_side
+        self.fusion_dim = f_dim
+        self.layer_w_cf: PerHeadLayerWeighting | None = None
+
+        self.tap_projs = nn.ModuleList([
+            nn.Sequential(RMSNorm(d_model), nn.Linear(d_model, d_side, bias=False))
+            for _ in range(self.n_tap)
+        ])
+        self.tap_gates = nn.ParameterList([
+            nn.Parameter(torch.full((1, 1, d_side), 0.25, dtype=torch.float32))
+            for _ in range(max(0, self.n_tap - 1))
+        ])
+        self.side_blocks = nn.ModuleList([
+            CFSideAdapterBlock(d_side, f_side, dropout=dropout)
+            for _ in range(self.n_tap)
+        ])
+        self.out_norm = RMSNorm(d_side)
+        self.pool_cf = AttentiveStatsPool(d_side)
+
+        sem_in = n_streams * compact_dim + mulan_dim + clap2_dim + mert_dim + 4
+        self.seq_proj = nn.Sequential(RMSNorm(2 * d_side), nn.Linear(2 * d_side, f_dim))
+        self.sem_proj = nn.Sequential(RMSNorm(sem_in), nn.Linear(sem_in, f_dim))
+        self.fusion_gate = nn.Linear(2 * f_dim, f_dim)
+        self.fusion_norm = RMSNorm(f_dim)
+        self.fusion_ffn = _SwiGLUFFN(f_dim, f_dim, dropout=dropout)
+        self.fusion_gamma = nn.Parameter(torch.full((1, f_dim), 0.25, dtype=torch.float32))
+        self.cf_out_norm = RMSNorm(f_dim)
+        self.cf_out_proj = nn.Linear(f_dim, cf_dim)
+        self.svd_head: nn.Linear | None = nn.Linear(cf_dim, svd_dim, bias=False) if with_svd_head else None
+
+    def pool_tapped_states(self, stacked_layers: torch.Tensor) -> torch.Tensor:
+        """Select last `n_tap` layers and apply deterministic temporal stride pooling."""
+        tapped = stacked_layers[:, -self.n_tap :, :, :]  # (B, n_tap, T, d_model)
+        if self.temporal_stride > 1 and tapped.shape[2] >= self.temporal_stride:
+            B, N, T, D = tapped.shape
+            x = tapped.reshape(B * N, T, D).transpose(1, 2)
+            x = F.avg_pool1d(x, kernel_size=self.temporal_stride, stride=self.temporal_stride)
+            tapped = x.transpose(1, 2).reshape(B, N, x.shape[2], D)
+        return tapped
+
+    def forward_from_frozen(
+        self,
+        *,
+        cf_tapped: torch.Tensor,
+        stream_summary: torch.Tensor,
+        stem_active_chunk: torch.Tensor,
+        mulan_emb: torch.Tensor,
+        clap2_emb: torch.Tensor,
+        mert_emb: torch.Tensor,
+        return_svd: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """Run strictly the CF side-adapter from pre-extracted frozen trunk/acoustic tensors."""
+        s = self.tap_projs[0](cf_tapped[:, 0])
+        s = self.side_blocks[0](s)
+        for idx in range(1, self.n_tap):
+            inj = self.tap_projs[idx](cf_tapped[:, idx])
+            s = s + torch.tanh(self.tap_gates[idx - 1].to(s.dtype)) * inj
+            s = self.side_blocks[idx](s)
+
+        g_cf = self.pool_cf(self.out_norm(s))  # (B, 2 * d_side)
+        sem_in = torch.cat(
+            [stream_summary, mulan_emb, clap2_emb, mert_emb, stem_active_chunk],
+            dim=-1,
+        )
+        h_seq = self.seq_proj(g_cf)
+        h_sem = self.sem_proj(sem_in)
+        gate = torch.sigmoid(self.fusion_gate(torch.cat([h_seq, h_sem], dim=-1)))
+        h = gate * h_seq + (1.0 - gate) * h_sem
+        h = h + self.fusion_gamma.to(h.dtype) * self.fusion_ffn(self.fusion_norm(h))
+        cf_emb = F.normalize(self.cf_out_proj(self.cf_out_norm(h)), dim=-1)
+        cf_svd = (
+            F.normalize(self.svd_head(cf_emb), dim=-1)
+            if (return_svd and self.svd_head is not None)
+            else None
+        )
+        return cf_emb, cf_svd
+
+    def forward(
+        self,
+        stacked_layers: torch.Tensor,
+        last_hidden: torch.Tensor,
+        *,
+        stream_compact: torch.Tensor,
+        stem_active_chunk: torch.Tensor,
+        mulan_emb: torch.Tensor,
+        clap2_emb: torch.Tensor,
+        mert_emb: torch.Tensor,
+        detach_trunk: bool = False,
+        return_svd: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        del last_hidden
+        if detach_trunk:
+            stacked_layers = stacked_layers.detach()
+            stream_compact = stream_compact.detach()
+            stem_active_chunk = stem_active_chunk.detach()
+            mulan_emb = mulan_emb.detach()
+            clap2_emb = clap2_emb.detach()
+            mert_emb = mert_emb.detach()
+
+        cf_tapped = self.pool_tapped_states(stacked_layers)
+        B = cf_tapped.shape[0]
+        stream_summary = stream_compact.mean(dim=2).reshape(B, -1)
+        return self.forward_from_frozen(
+            cf_tapped=cf_tapped,
+            stream_summary=stream_summary,
+            stem_active_chunk=stem_active_chunk,
+            mulan_emb=mulan_emb,
+            clap2_emb=clap2_emb,
+            mert_emb=mert_emb,
+            return_svd=return_svd,
+        )
+
 
 @dataclass
 class EncoderV2BaseConfig:
@@ -319,6 +538,18 @@ class EncoderV2BaseConfig:
     # Non-forgetting Stage-2 CF adapter branch
     cf_adapter_layers: int = 2
     cf_adapter_rank: int = 64
+
+    # ---- `encoder_v2.2` (`#596`) Upgrades (all default False for 100% v2.1 checkpoint parity) ----
+    with_acoustic_mrl_head: bool = False
+    acoustic_mrl_dim: int = 256
+    acoustic_mrl_dims: tuple[int, ...] = MRL_CF_DIMS
+    cf_side_adapter: bool = False
+    cf_side_adapter_layers: int = 4
+    cf_side_adapter_dim: int = 320
+    cf_side_adapter_ffn_dim: int = 640
+    cf_side_adapter_fusion_dim: int = 512
+    cf_side_temporal_stride: int = 4
+    isolate_dynamics_trunk: bool = False
 
     # Stage-1 promoted `#573` teacher projection dims (training-only, excluded from ONNX)
     teacher_omar_dim: int = 1024
@@ -410,9 +641,59 @@ class EncoderV2BaseConfig:
             with_teacher_heads=bool(with_teacher_heads),
         )
 
+    @classmethod
+    def v22_base(
+        cls,
+        *,
+        use_qk_norm: bool = True,
+        drop_ratio: float = 0.60,
+        use_block_attnres: bool = False,
+        loop_upper_repeats: int = 1,
+        with_teacher_heads: bool = True,
+    ) -> EncoderV2BaseConfig:
+        """Canonical `encoder_v2.2` (`#596`) `base` preset (~130M serving params).
+
+        Enables:
+          - Compact `acoustic_mrl_emb` (`256-d` unit-norm, MRL `[64, 128, 256]`) coarse head
+          - Higher-capacity frozen-trunk multi-layer gated CF side-adapter (~7.2M trainable params)
+          - Trunk-isolated `dynamics_16` gradient flow (`isolate_dynamics_trunk=True`) so `mix_db`
+            never leaks mastering loudness into `upper_0..upper_11`
+        """
+        return cls(
+            tier="base",
+            backbone_type="hybrid_diffv2_drop60_qknorm",
+            arch_version="v2.2-w3-base",
+            d_model=768,
+            n_early_layers=2,
+            n_layers=12,
+            n_heads=12,
+            n_kv_heads=12,
+            ffn_dim=2048,
+            early_ffn_dim=2048,
+            stem_c2d=32,
+            stem_c_aux=96,
+            readout_heads=6,
+            use_qk_norm=bool(use_qk_norm),
+            drop_ratio=float(drop_ratio),
+            use_block_attnres=bool(use_block_attnres),
+            loop_upper_repeats=int(loop_upper_repeats),
+            with_teacher_heads=bool(with_teacher_heads),
+            with_acoustic_mrl_head=True,
+            acoustic_mrl_dim=256,
+            acoustic_mrl_dims=MRL_CF_DIMS,
+            cf_side_adapter=True,
+            cf_side_adapter_layers=4,
+            cf_side_adapter_dim=320,
+            cf_side_adapter_ffn_dim=640,
+            cf_side_adapter_fusion_dim=512,
+            cf_side_temporal_stride=4,
+            isolate_dynamics_trunk=True,
+        )
+
     def to_dict(self) -> dict:
         d = asdict(self)
         d["mrl_dims"] = list(self.mrl_dims)
+        d["acoustic_mrl_dims"] = list(self.acoustic_mrl_dims)
         return d
 
     @classmethod
@@ -420,6 +701,8 @@ class EncoderV2BaseConfig:
         d = dict(data)
         if "mrl_dims" in d:
             d["mrl_dims"] = tuple(int(x) for x in d["mrl_dims"])
+        if "acoustic_mrl_dims" in d:
+            d["acoustic_mrl_dims"] = tuple(int(x) for x in d["acoustic_mrl_dims"])
         return cls(**d)
 
 
@@ -568,23 +851,56 @@ class EncoderV2Base(nn.Module):
             nn.Linear(c.d_model // 4, c.trajectory_dim),
         )
 
-        # 7. Dedicated Non-Forgetting Stage-2 CF Branch (MRL d64/128/256)
-        self.cf_branch = Stage2NonForgettingCFBranch(
-            d_model=c.d_model,
-            n_total_layers=n_tot,
-            n_streams=c.n_streams,
-            compact_dim=c.compact_dim,
-            mulan_dim=c.mulan_dim,
-            clap2_dim=c.clap2_dim,
-            mert_dim=c.mert_dim,
-            cf_dim=c.cf_dim,
-            adapter_layers=c.cf_adapter_layers,
-            adapter_rank=c.cf_adapter_rank,
-            dropout=c.dropout,
-            use_layer_weighting=c.use_layer_weighting,
-            with_svd_head=c.with_teacher_heads,
-            svd_dim=c.svd_dim,
-        )
+        # 6b. Optional `v2.2` compact Acoustic MRL-64/128/256 coarse retrieval head (frozen in Stage-2)
+        if c.with_acoustic_mrl_head:
+            ac_in = c.mulan_dim + c.clap2_dim + c.mert_dim + c.n_streams * c.compact_dim
+            ac_hid = min(512, max(128, c.d_model))
+            self.acoustic_mrl_head: nn.Module | None = nn.Sequential(
+                RMSNorm(ac_in),
+                nn.Linear(ac_in, ac_hid),
+                nn.SiLU(),
+                nn.Linear(ac_hid, c.acoustic_mrl_dim),
+            )
+        else:
+            self.acoustic_mrl_head = None
+
+        # 7. Dedicated Non-Forgetting Stage-2 CF Branch (legacy v2.1 or v2.2 gated multi-layer side-adapter)
+        if c.cf_side_adapter:
+            self.cf_branch: Stage2NonForgettingCFBranch | Stage2GatedCFSideAdapter = Stage2GatedCFSideAdapter(
+                d_model=c.d_model,
+                n_total_layers=n_tot,
+                n_streams=c.n_streams,
+                compact_dim=c.compact_dim,
+                mulan_dim=c.mulan_dim,
+                clap2_dim=c.clap2_dim,
+                mert_dim=c.mert_dim,
+                cf_dim=c.cf_dim,
+                tap_layers=c.cf_side_adapter_layers,
+                side_dim=c.cf_side_adapter_dim,
+                side_ffn_dim=c.cf_side_adapter_ffn_dim,
+                fusion_dim=c.cf_side_adapter_fusion_dim,
+                temporal_stride=c.cf_side_temporal_stride,
+                dropout=c.dropout,
+                with_svd_head=c.with_teacher_heads,
+                svd_dim=c.svd_dim,
+            )
+        else:
+            self.cf_branch = Stage2NonForgettingCFBranch(
+                d_model=c.d_model,
+                n_total_layers=n_tot,
+                n_streams=c.n_streams,
+                compact_dim=c.compact_dim,
+                mulan_dim=c.mulan_dim,
+                clap2_dim=c.clap2_dim,
+                mert_dim=c.mert_dim,
+                cf_dim=c.cf_dim,
+                adapter_layers=c.cf_adapter_layers,
+                adapter_rank=c.cf_adapter_rank,
+                dropout=c.dropout,
+                use_layer_weighting=c.use_layer_weighting,
+                with_svd_head=c.with_teacher_heads,
+                svd_dim=c.svd_dim,
+            )
 
         # 8. Stage-1 training-only teacher adaptor heads (NEVER in ONNX serving graph!)
         if c.with_teacher_heads:
@@ -649,7 +965,13 @@ class EncoderV2Base(nn.Module):
             self.dynamics_head,
             self.trajectory_delta,
         ]
-        for opt in (self.teacher_proj, self.mert_ep_alf_proj, self.mert_teacher_groups_proj, self.clap2_mid_proj):
+        for opt in (
+            self.acoustic_mrl_head,
+            self.teacher_proj,
+            self.mert_ep_alf_proj,
+            self.mert_teacher_groups_proj,
+            self.clap2_mid_proj,
+        ):
             if opt is not None:
                 mods.append(opt)
         return mods
@@ -804,17 +1126,21 @@ class EncoderV2Base(nn.Module):
         stacked = torch.stack(layer_outs, dim=1)  # (B, L_tot, T_cur, D)
 
         # 4. Per-head learned layer weighting + dedicated head norms
-        def _select_head(name: str) -> torch.Tensor:
+        def _select_head(name: str, *, detach_trunk: bool = False) -> torch.Tensor:
+            st = stacked.detach() if detach_trunk else stacked
+            lh = last_hidden.detach() if detach_trunk else last_hidden
             if self.use_layer_weighting:
-                return self.head_norms[name](self.layer_weights[name](stacked))
-            return self.head_norms[name](last_hidden)
+                return self.head_norms[name](self.layer_weights[name](st))
+            return self.head_norms[name](lh)
 
         h_stream = _select_head("stream")
         h_gate = _select_head("gate")
         h_mulan = _select_head("mulan")
         h_clap2 = _select_head("clap2")
         h_mert = _select_head("mert")
-        h_dyn = _select_head("dynamics")
+        # In v2.2 (`isolate_dynamics_trunk=True`), dynamics_16 reads detached trunk states + aux_stats
+        # so mix_db supervision stays honest without pushing loudness gradients into upper_0..upper_11.
+        h_dyn = _select_head("dynamics", detach_trunk=bool(c.isolate_dynamics_trunk))
 
         # 5. Multi-query / per-stem cross-attention readout
         stream_h = self.stream_cross_attn(self._segment_reshape(h_stream, K))  # (B, 5, K, D)
@@ -875,6 +1201,10 @@ class EncoderV2Base(nn.Module):
             "dynamics_16": dynamics_16,
             "trajectory": trajectory,
         }
+        if self.acoustic_mrl_head is not None:
+            stream_summary = stream_compact.mean(dim=2).reshape(B, -1)
+            ac_in = torch.cat([mulan_emb, clap2_emb, mert_emb, stream_summary], dim=-1)
+            out["acoustic_mrl_emb"] = F.normalize(self.acoustic_mrl_head(ac_in), dim=-1)
 
         if return_teacher:
             if self.teacher_proj is not None:
@@ -927,22 +1257,99 @@ class EncoderV2Base(nn.Module):
                 out["cf_svd"] = cf_svd
         return out
 
+    @torch.no_grad()
+    def extract_frozen_cf_inputs(
+        self,
+        feats: torch.Tensor,
+        aux_stats: torch.Tensor,
+    ) -> dict[str, torch.Tensor]:
+        """Run the frozen acoustic trunk ONCE in eval mode and return compact inputs for `cf_branch`.
+
+        Guarantees exact mathematical parity with live `forward_features(..., include_cf=True)`
+        when passed to `forward_cf_from_frozen_features(...)` while eliminating 100% of trunk
+        compute during Stage-2 optimization.
+        """
+        was_train = self.training
+        prev_drop = self.drop_ratio
+        self.eval()
+        self.set_drop_ratio(0.0)
+        try:
+            out, stacked, last_hidden = self._forward_acoustic_trunk(
+                feats, aux_stats, return_teacher=False, pos_ids=None
+            )
+        finally:
+            self.set_drop_ratio(prev_drop)
+            if was_train:
+                self.train()
+
+        B = int(out["mulan_emb"].shape[0])
+        stream_summary = out["stream_compact"].mean(dim=2).reshape(B, -1).detach()
+        frozen: dict[str, torch.Tensor] = {
+            "stream_summary": stream_summary,
+            "stem_active_chunk": out["stem_active_chunk"].detach(),
+            "mulan_emb": out["mulan_emb"].detach(),
+            "clap2_emb": out["clap2_emb"].detach(),
+            "mert_emb": out["mert_emb"].detach(),
+        }
+        if isinstance(self.cf_branch, Stage2GatedCFSideAdapter):
+            frozen["cf_tapped"] = self.cf_branch.pool_tapped_states(stacked).detach()
+        else:
+            frozen["stacked_layers"] = stacked.detach()
+            frozen["last_hidden"] = last_hidden.detach()
+        return frozen
+
+    def forward_cf_from_frozen_features(
+        self,
+        frozen_feats: dict[str, torch.Tensor],
+        *,
+        return_svd: bool = False,
+    ) -> dict[str, torch.Tensor]:
+        """Run ONLY `self.cf_branch` from cached frozen trunk features (ZERO trunk forward overhead)."""
+        stream_summary = frozen_feats["stream_summary"].detach()
+        stem_active_chunk = frozen_feats["stem_active_chunk"].detach()
+        mulan_emb = frozen_feats["mulan_emb"].detach()
+        clap2_emb = frozen_feats["clap2_emb"].detach()
+        mert_emb = frozen_feats["mert_emb"].detach()
+
+        if isinstance(self.cf_branch, Stage2GatedCFSideAdapter):
+            cf_emb, cf_svd = self.cf_branch.forward_from_frozen(
+                cf_tapped=frozen_feats["cf_tapped"].detach(),
+                stream_summary=stream_summary,
+                stem_active_chunk=stem_active_chunk,
+                mulan_emb=mulan_emb,
+                clap2_emb=clap2_emb,
+                mert_emb=mert_emb,
+                return_svd=return_svd,
+            )
+        else:
+            cf_emb, cf_svd = self.cf_branch.forward_from_frozen(
+                stacked_layers=frozen_feats["stacked_layers"].detach(),
+                last_hidden=frozen_feats["last_hidden"].detach(),
+                stream_summary=stream_summary,
+                stem_active_chunk=stem_active_chunk,
+                mulan_emb=mulan_emb,
+                clap2_emb=clap2_emb,
+                mert_emb=mert_emb,
+                return_svd=return_svd,
+            )
+
+        out: dict[str, torch.Tensor] = {
+            "cf_emb": cf_emb,
+            "mulan_emb": mulan_emb,
+            "clap2_emb": clap2_emb,
+            "mert_emb": mert_emb,
+        }
+        if cf_svd is not None:
+            out["cf_svd"] = cf_svd
+        return out
+
     def forward_serving_features(
         self,
         feats: torch.Tensor,
         aux_stats: torch.Tensor,
-    ) -> tuple[
-        torch.Tensor,
-        torch.Tensor,
-        torch.Tensor,
-        torch.Tensor,
-        torch.Tensor,
-        torch.Tensor,
-        torch.Tensor,
-        torch.Tensor,
-    ]:
+    ) -> tuple[torch.Tensor, ...]:
         out = self.forward_features(feats, aux_stats, return_teacher=False)
-        return (
+        base_outs = (
             out["stream_compact"],
             out["stem_active"],
             out["mulan_emb"],
@@ -952,19 +1359,13 @@ class EncoderV2Base(nn.Module):
             out["dynamics_16"],
             out["trajectory"],
         )
+        if "acoustic_mrl_emb" in out:
+            return base_outs + (out["acoustic_mrl_emb"],)
+        return base_outs
 
     def forward_serving(
         self, audio: torch.Tensor
-    ) -> tuple[
-        torch.Tensor,
-        torch.Tensor,
-        torch.Tensor,
-        torch.Tensor,
-        torch.Tensor,
-        torch.Tensor,
-        torch.Tensor,
-        torch.Tensor,
-    ]:
+    ) -> tuple[torch.Tensor, ...]:
         feats, aux_stats = self.frontend(audio)
         return self.forward_serving_features(feats, aux_stats)
 
@@ -1051,16 +1452,7 @@ class EncoderV2BaseServingWrapper(nn.Module):
         self,
         x: torch.Tensor,
         aux_stats: torch.Tensor | None = None,
-    ) -> tuple[
-        torch.Tensor,
-        torch.Tensor,
-        torch.Tensor,
-        torch.Tensor,
-        torch.Tensor,
-        torch.Tensor,
-        torch.Tensor,
-        torch.Tensor,
-    ]:
+    ) -> tuple[torch.Tensor, ...]:
         if self.external_stft:
             assert aux_stats is not None, "aux_stats required when external_stft=True"
             return self.encoder.forward_serving_features(x, aux_stats)
@@ -1077,6 +1469,25 @@ def build_encoder_v2_base(
 ) -> EncoderV2Base:
     """Factory helper for the canonical Wave 3 `encoder_v2_base` (~124M serving params)."""
     cfg = EncoderV2BaseConfig.base(
+        use_qk_norm=use_qk_norm,
+        drop_ratio=drop_ratio,
+        use_block_attnres=use_block_attnres,
+        loop_upper_repeats=loop_upper_repeats,
+        with_teacher_heads=with_teacher_heads,
+    )
+    return EncoderV2Base(cfg)
+
+
+def build_encoder_v22_base(
+    *,
+    use_qk_norm: bool = True,
+    drop_ratio: float = 0.60,
+    use_block_attnres: bool = False,
+    loop_upper_repeats: int = 1,
+    with_teacher_heads: bool = True,
+) -> EncoderV2Base:
+    """Factory helper for `encoder_v2.2` (`#596`) `base` (~130M serving params)."""
+    cfg = EncoderV2BaseConfig.v22_base(
         use_qk_norm=use_qk_norm,
         drop_ratio=drop_ratio,
         use_block_attnres=use_block_attnres,
@@ -1160,6 +1571,11 @@ def estimate_encoder_v2_base_step_flops(
         + 2 * D * (D // 2) + (D // 2) * cfg.mert_dim
         + (2 * D + 8) * (D // 2) + (D // 2) * cfg.dynamics_dim
     )
+    if cfg.with_acoustic_mrl_head:
+        ac_in = cfg.mulan_dim + cfg.clap2_dim + cfg.mert_dim + cfg.n_streams * cfg.compact_dim
+        ac_hid = min(512, max(128, D))
+        fwd_trunk += 2.0 * B * (ac_in * ac_hid + ac_hid * cfg.acoustic_mrl_dim)
+
     if cfg.with_teacher_heads and stage == "stage1":
         fwd_trunk += 2.0 * B * (
             cfg.n_streams * cfg.temporal_k * cfg.compact_dim * cfg.teacher_omar_dim * (1 + cfg.teacher_n_groups)
@@ -1169,30 +1585,51 @@ def estimate_encoder_v2_base_step_flops(
         )
 
     # 5. Stage-2 CF branch
-    cf_in = 2 * D + cfg.n_streams * cfg.compact_dim + cfg.mulan_dim + cfg.clap2_dim + cfg.mert_dim + 4
-    cf_hidden = max(512, D)
-    fwd_cf = 2.0 * B * (
-        int(cfg.cf_adapter_layers) * T_upper * (2 * D * cfg.cf_adapter_rank + cfg.cf_adapter_rank * 7)
-        + T_upper * (D * (D // 2))
-        + cf_in * cf_hidden + cf_hidden * cfg.cf_dim
-    )
+    if cfg.cf_side_adapter:
+        n_tap = max(1, min(int(cfg.cf_side_adapter_layers), cfg.total_backbone_layers))
+        d_side = min(int(cfg.cf_side_adapter_dim), max(32, D))
+        f_side = min(int(cfg.cf_side_adapter_ffn_dim), max(64, 2 * d_side))
+        f_dim = min(int(cfg.cf_side_adapter_fusion_dim), max(64, D))
+        t_side = max(1, T_upper // max(1, int(cfg.cf_side_temporal_stride)))
+        sem_in = cfg.n_streams * cfg.compact_dim + cfg.mulan_dim + cfg.clap2_dim + cfg.mert_dim + 4
+        fwd_cf = 2.0 * B * (
+            n_tap * t_side * (D * d_side + d_side * 7 + d_side * d_side + 3 * d_side * f_side)
+            + t_side * (d_side * (d_side // 2))
+            + (2 * d_side) * f_dim
+            + sem_in * f_dim
+            + (2 * f_dim) * f_dim
+            + 3 * f_dim * f_dim
+            + f_dim * cfg.cf_dim
+        )
+    else:
+        cf_in = 2 * D + cfg.n_streams * cfg.compact_dim + cfg.mulan_dim + cfg.clap2_dim + cfg.mert_dim + 4
+        cf_hidden = max(512, D)
+        fwd_cf = 2.0 * B * (
+            int(cfg.cf_adapter_layers) * T_upper * (2 * D * cfg.cf_adapter_rank + cfg.cf_adapter_rank * 7)
+            + T_upper * (D * (D // 2))
+            + cf_in * cf_hidden + cf_hidden * cfg.cf_dim
+        )
     if stage == "stage2":
         # Trunk runs under torch.no_grad() (1x fwd only); CF branch runs fwd + bwd (3x)
         return float(fwd_trunk + 3.0 * fwd_cf)
-    # Stage-1 trains acoustic trunk (3x fwd)
-    return float(3.0 * (fwd_trunk + fwd_cf))
+    # Stage-1 skips CF branch (`include_cf=False`) when using v2.2 side-adapter
+    return float(3.0 * (fwd_trunk if cfg.cf_side_adapter else (fwd_trunk + fwd_cf)))
 
 
 __all__ = [
     "MRL_CF_DIMS",
+    "ONNX_V22_OUTPUT_NAMES",
     "ONNX_V2_INPUT_NAMES",
     "ONNX_V2_OUTPUT_NAMES",
     "CFResidualLoRAAdapterBlock",
+    "CFSideAdapterBlock",
     "EncoderV2Base",
     "EncoderV2BaseConfig",
     "EncoderV2BaseServingWrapper",
     "MultiQueryStemCrossAttention",
+    "Stage2GatedCFSideAdapter",
     "Stage2NonForgettingCFBranch",
+    "build_encoder_v22_base",
     "build_encoder_v2_base",
     "estimate_encoder_v2_base_step_flops",
     "extract_mrl_prefixes",

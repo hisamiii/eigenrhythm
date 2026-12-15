@@ -26,6 +26,7 @@ from eigenrhythm.encoder_v1.export_onnx import (
 from eigenrhythm.encoder_v1.frontend import CHUNK_SAMPLES, HOP_LENGTH, extract_stft_features_numpy
 from eigenrhythm.encoder_v2.model import (
     MRL_CF_DIMS,
+    ONNX_V22_OUTPUT_NAMES,
     ONNX_V2_INPUT_NAMES,
     ONNX_V2_OUTPUT_NAMES,
     EncoderV2Base,
@@ -66,6 +67,7 @@ def export_v2_fp32_onnx(
     dummy_feats = torch.randn(1, n_channels, n_frames, dtype=torch.float32)
     dummy_aux = torch.randn(1, n_frames, 4, dtype=torch.float32)
 
+    out_names = list(ONNX_V22_OUTPUT_NAMES if getattr(raw_model.cfg, "with_acoustic_mrl_head", False) else ONNX_V2_OUTPUT_NAMES)
     batch_dim = torch.export.Dim("batch", min=1, max=max(2, int(max_batch)))
     try:
         torch.onnx.export(
@@ -74,7 +76,7 @@ def export_v2_fp32_onnx(
             str(p),
             opset_version=opset,
             input_names=list(ONNX_V2_INPUT_NAMES),
-            output_names=list(ONNX_V2_OUTPUT_NAMES),
+            output_names=out_names,
             dynamic_shapes={"x": {0: batch_dim}, "aux_stats": {0: batch_dim}},
             dynamo=True,
             external_data=False,
@@ -126,10 +128,11 @@ def run_v2_external_stft_onnx(
     *,
     fft_workers: int = 1,
 ) -> dict[str, np.ndarray]:
-    """Run PocketFFT external-STFT feature extraction + ONNX Runtime inference for all 8 heads."""
+    """Run PocketFFT external-STFT feature extraction + ONNX Runtime inference for all serving heads."""
     feats, aux = extract_stft_features_numpy(audio, fft_workers=fft_workers)
-    outs = sess.run(list(ONNX_V2_OUTPUT_NAMES), {"feats": feats, "aux_stats": aux})
-    return dict(zip(ONNX_V2_OUTPUT_NAMES, outs))
+    out_names = [o.name for o in sess.get_outputs()] or list(ONNX_V2_OUTPUT_NAMES)
+    outs = sess.run(out_names, {"feats": feats, "aux_stats": aux})
+    return dict(zip(out_names, outs))
 
 
 def verify_v2_onnx_parity(
@@ -148,14 +151,15 @@ def verify_v2_onnx_parity(
         gen = torch.Generator().manual_seed(42)
         test_audio = torch.randn(1, 2, chunk_samples, generator=gen, dtype=torch.float32)
 
+    out_names = list(ONNX_V22_OUTPUT_NAMES if getattr(raw_model.cfg, "with_acoustic_mrl_head", False) else ONNX_V2_OUTPUT_NAMES)
     with torch.no_grad():
         pt_outs = raw_model.forward_serving(test_audio)
     feats_np, aux_np = extract_stft_features_numpy(test_audio.numpy())
     sess = _make_ort_session(onnx_path, intra_threads=intra_threads)
-    ort_outs = sess.run(list(ONNX_V2_OUTPUT_NAMES), {"feats": feats_np, "aux_stats": aux_np})
+    ort_outs = sess.run(out_names, {"feats": feats_np, "aux_stats": aux_np})
 
     report: dict[str, dict] = {}
-    for name, pt_t, ort_a in zip(ONNX_V2_OUTPUT_NAMES, pt_outs, ort_outs):
+    for name, pt_t, ort_a in zip(out_names, pt_outs, ort_outs):
         pt_a = pt_t.numpy()
         cos = _cosine_similarity_np(pt_a, ort_a)
         max_abs = float(np.max(np.abs(pt_a - ort_a)))
@@ -165,7 +169,7 @@ def verify_v2_onnx_parity(
             "max_abs_diff": round(max_abs, 6),
             "mean_abs_diff": round(mean_abs, 6),
         }
-        if name == "cf_emb":
+        if name in ("cf_emb", "acoustic_mrl_emb"):
             mrl_cos: dict[str, float] = {}
             for d in mrl_dims:
                 di = int(d)

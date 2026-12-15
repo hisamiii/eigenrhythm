@@ -73,6 +73,7 @@ TRAIN_PIP_DEPS: tuple[str, ...] = (
 
 @dataclass
 class TrainColabConfig:
+    version: str = "v2.1"  # "v2.1" | "v2.2"
     session: str = "eigenrhythm-w3-train"
     reuse_session: bool = False
     snipe_gpus: tuple[str, ...] = DEFAULT_SNIPE_GPUS
@@ -97,14 +98,44 @@ class TrainColabConfig:
     warmup_steps: int = 500
     unmasked_tail_frac: float = 0.15
     use_fp8: bool = False
+    stage2_frozen_cache: bool | None = None
+    stage2_val_frac: float | None = None
+    stage2_lr_schedule: str | None = None
+    stage2_ema_init: bool = True
     preflight_seconds: float = 30.0
     min_mfu_pct: float = 40.0
     resume_from: str | None = None
     skip_bootstrap: bool = False
     heartbeat_interval_s: float = HEARTBEAT_INTERVAL_S
 
+    @classmethod
+    def v22_defaults(cls, **overrides) -> TrainColabConfig:
+        """Isolated `encoder_v2.2` (`#596`) Colab preset writing strictly to `wave3_v22_checkpoints/`."""
+        kw = {
+            "version": "v2.2",
+            "session": "eigenrhythm-w3-v22-train",
+            "hf_ckpt_prefix": "wave3_v22_checkpoints",
+            "steps_stage2": 16_000,
+            "stage2_frozen_cache": True,
+            "stage2_val_frac": 0.08,
+            "stage2_lr_schedule": "cosine",
+            "stage2_ema_init": True,
+        }
+        kw.update(overrides)
+        return cls(**kw)
+
+
+def _normalize_version(version: str | None) -> str:
+    raw = (version or "v2.1").strip().lower()
+    if raw in ("v2.1", "v21", "2.1", "21"):
+        return "v2.1"
+    if raw in ("v2.2", "v22", "2.2", "22"):
+        return "v2.2"
+    raise ValueError(f"Unsupported encoder version {version!r}; expected 'v2.1' or 'v2.2'")
+
 
 def _build_remote_train_script(dcfg: TrainColabConfig) -> str:
+    ver = _normalize_version(dcfg.version)
     qk_flag = "--use-qk-norm" if dcfg.use_qk_norm else "--no-qk-norm"
     deps = " ".join(shlex.quote(p) for p in TRAIN_PIP_DEPS)
     boot_block = (
@@ -117,6 +148,7 @@ def _build_remote_train_script(dcfg: TrainColabConfig) -> str:
         )
     )
     worker_args: list[str] = [
+        f'  --version "{ver}"',
         f'  --stage "{dcfg.stage}"',
         f'  --hf-repo "{dcfg.hf_repo}"',
         f'  --hf-teachers-prefix "{dcfg.hf_teachers_prefix}"',
@@ -140,6 +172,16 @@ def _build_remote_train_script(dcfg: TrainColabConfig) -> str:
         f"  --preflight-seconds {float(dcfg.preflight_seconds)}",
         f"  --min-mfu-pct {float(dcfg.min_mfu_pct)}",
     ])
+    if dcfg.stage2_frozen_cache is True:
+        worker_args.append("  --stage2-frozen-cache")
+    elif dcfg.stage2_frozen_cache is False:
+        worker_args.append("  --no-stage2-frozen-cache")
+    if dcfg.stage2_val_frac is not None:
+        worker_args.append(f"  --stage2-val-frac {float(dcfg.stage2_val_frac)}")
+    if dcfg.stage2_lr_schedule is not None:
+        worker_args.append(f'  --stage2-lr-schedule "{dcfg.stage2_lr_schedule}"')
+    if not dcfg.stage2_ema_init:
+        worker_args.append("  --no-stage2-ema-init")
     if dcfg.resume_from:
         worker_args.append(f'  --resume-from "{dcfg.resume_from}"')
     if dcfg.use_fp8:
@@ -250,6 +292,12 @@ def run_train_colab(
         raise ValueError(
             f"heartbeat_interval_s must be in (0, {MAX_HEARTBEAT_INTERVAL_S}], got {dcfg.heartbeat_interval_s}"
         )
+    ver = _normalize_version(dcfg.version)
+    if ver == "v2.2" and dcfg.hf_ckpt_prefix == "wave3_v2_checkpoints":
+        raise ValueError(
+            "Namespace isolation violation: encoder v2.2 MUST NOT write to legacy 'wave3_v2_checkpoints'; "
+            "use 'wave3_v22_checkpoints' (or TrainColabConfig.v22_defaults())."
+        )
     schedule = validate_snipe_plan(
         dcfg.snipe_gpus,
         snipe_rounds=dcfg.snipe_rounds,
@@ -257,6 +305,7 @@ def run_train_colab(
     )
     plan = {
         "dry_run": bool(dry_run),
+        "version": ver,
         "session": dcfg.session,
         "reuse_session": bool(dcfg.reuse_session),
         "snipe_schedule": [[s.raw for s in rnd] for rnd in schedule],
@@ -342,8 +391,9 @@ def run_train_colab(
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    p = argparse.ArgumentParser(description="Wave 3 Colab high-MFU encoder_v2_base training launcher (#550)")
-    p.add_argument("--session", default="eigenrhythm-w3-train")
+    p = argparse.ArgumentParser(description="Wave 3 Colab high-MFU encoder_v2_base training launcher (#550 / #596)")
+    p.add_argument("--version", choices=("v2.1", "v2.2", "v21", "v22"), default="v2.1")
+    p.add_argument("--session", default=None)
     p.add_argument("--reuse-session", action="store_true")
     p.add_argument("--gpus", default=",".join(DEFAULT_SNIPE_GPUS))
     p.add_argument("--snipe-rounds", type=int, default=DEFAULT_SNIPE_ROUNDS)
@@ -352,7 +402,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--stage", choices=("stage1", "stage2", "both"), default="both")
     p.add_argument("--hf-repo", default="hisamiii/eigenrhythm-cache")
     p.add_argument("--hf-teachers-prefix", default="wave3_v2_teachers")
-    p.add_argument("--hf-ckpt-prefix", default="wave3_v2_checkpoints")
+    p.add_argument("--hf-ckpt-prefix", default=None)
     p.add_argument("--stage2-pack-prefix", default="phase7_v12/local_pack")
     p.add_argument("--surgical-npz-hf-path", default="wave3_hygiene/external_lb_wave3_p6_clean_surgical.npz")
     # Modular `#580` config hooks
@@ -364,10 +414,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     # High-MFU training knobs
     p.add_argument("--batch-size", type=int, default=256)
     p.add_argument("--steps-stage1", type=int, default=20_000)
-    p.add_argument("--steps-stage2", type=int, default=6_000)
+    p.add_argument("--steps-stage2", type=int, default=None)
     p.add_argument("--warmup-steps", type=int, default=500)
     p.add_argument("--unmasked-tail-frac", type=float, default=0.15)
     p.add_argument("--use-fp8", action="store_true", default=False)
+    p.add_argument("--stage2-frozen-cache", dest="stage2_frozen_cache", action="store_true", default=None)
+    p.add_argument("--no-stage2-frozen-cache", dest="stage2_frozen_cache", action="store_false")
+    p.add_argument("--stage2-val-frac", type=float, default=None)
+    p.add_argument("--stage2-lr-schedule", choices=("wsd", "cosine"), default=None)
+    p.add_argument("--no-stage2-ema-init", dest="stage2_ema_init", action="store_false", default=True)
     p.add_argument("--preflight-seconds", type=float, default=30.0)
     p.add_argument("--min-mfu-pct", type=float, default=40.0)
     p.add_argument("--resume-from", default=None)
@@ -380,9 +435,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 def main(argv: list[str] | None = None) -> int:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     args = parse_args(argv)
+    ver = _normalize_version(args.version)
+    base = TrainColabConfig.v22_defaults() if ver == "v2.2" else TrainColabConfig()
     gpus = tuple(g.strip() for g in args.gpus.split(",") if g.strip())
     dcfg = TrainColabConfig(
-        session=args.session,
+        version=ver,
+        session=args.session if args.session is not None else base.session,
         reuse_session=args.reuse_session,
         snipe_gpus=gpus,
         snipe_rounds=args.snipe_rounds,
@@ -391,7 +449,7 @@ def main(argv: list[str] | None = None) -> int:
         stage=args.stage,
         hf_repo=args.hf_repo,
         hf_teachers_prefix=args.hf_teachers_prefix,
-        hf_ckpt_prefix=args.hf_ckpt_prefix,
+        hf_ckpt_prefix=args.hf_ckpt_prefix if args.hf_ckpt_prefix is not None else base.hf_ckpt_prefix,
         hf_stage2_pack_prefix=args.stage2_pack_prefix,
         surgical_npz_hf_path=args.surgical_npz_hf_path,
         use_qk_norm=args.use_qk_norm,
@@ -400,10 +458,14 @@ def main(argv: list[str] | None = None) -> int:
         loop_upper_repeats=args.loop_upper_repeats,
         batch_size=args.batch_size,
         steps_stage1=args.steps_stage1,
-        steps_stage2=args.steps_stage2,
+        steps_stage2=args.steps_stage2 if args.steps_stage2 is not None else base.steps_stage2,
         warmup_steps=args.warmup_steps,
         unmasked_tail_frac=args.unmasked_tail_frac,
         use_fp8=args.use_fp8,
+        stage2_frozen_cache=args.stage2_frozen_cache if args.stage2_frozen_cache is not None else base.stage2_frozen_cache,
+        stage2_val_frac=args.stage2_val_frac if args.stage2_val_frac is not None else base.stage2_val_frac,
+        stage2_lr_schedule=args.stage2_lr_schedule if args.stage2_lr_schedule is not None else base.stage2_lr_schedule,
+        stage2_ema_init=bool(args.stage2_ema_init),
         preflight_seconds=args.preflight_seconds,
         min_mfu_pct=args.min_mfu_pct,
         resume_from=args.resume_from,

@@ -48,7 +48,18 @@ from eigenrhythm.encoder_v1.distill import (
     relational_affinity_loss,
 )
 from eigenrhythm.encoder_v1.frontend import SAMPLE_RATE
-from eigenrhythm.encoder_v2.model import EncoderV2Base
+from eigenrhythm.encoder_v2.model import MRL_CF_DIMS, EncoderV2Base
+
+ALL4_WHITENED_TEACHER_KEYS: tuple[str, ...] = (
+    "mulan",
+    "clap2_mid",
+    "clap2",
+    "mert_ep_alf",
+    "mert_groups",
+    "omar_mix_k",
+    "omar_mix_g",
+    "omar_stems",
+)
 
 # ---------------------------------------------------------------------------
 # 1. Per-Head Target Sanitization & Masking (Zero-NaN Guarantee)
@@ -108,6 +119,320 @@ def _amp_dev_type(t: torch.Tensor) -> str:
 
 
 # ---------------------------------------------------------------------------
+# 1b. Train-Split All-4 Teacher ZCA Whitener + Oblique Loudness-PC Removal (`v2.2`)
+# ---------------------------------------------------------------------------
+
+
+class TeacherZCAWhitener:
+    """Zero-leakage train-split-only teacher whitener with ZCA + oblique loudness-PC removal (`v2.2`).
+
+    Fits strictly on Stage-1 train-split embeddings (and optional train `mix_db` loudness scalar
+    from `dynamics[:, 8]`):
+      1. Centers valid finite non-zero train vectors (`x_c = x - mu`).
+      2. **Oblique loudness-PC removal** (when `remove_loudness_pc=True` and non-constant finite
+         train `loudness` is supplied): fits the OLS loudness direction `b = Cov(x_c, l) / Var(l)`
+         and regularized minimum-distortion oblique dual `w ~ (Sigma + lam * I)^-1 b` normalized
+         so `w^T b = 1`, then projects `x_p = x_c - (x_c @ w) * b^T`. This guarantees
+         `Cov(x_p, l) == 0` identically (and preserved under any subsequent linear ZCA map!) while
+         preserving non-loudness vocal/melodic content in anisotropic teacher cones.
+      3. **Regularized ZCA whitening** (`mode="zca"`): `W_zca = V diag((Lambda + eps)^-p) V^T`,
+         safely handling rank-deficient covariances, small sample counts, constant `mix_db`, and
+         `NaN`/`Inf` rows. Legacy `mode="pc1"` reproduces `v2.1` center + PC1-drop behavior.
+      4. L2-renormalizes valid rows (zeroing out invalid/zero-norm inputs).
+    """
+
+    def __init__(
+        self,
+        *,
+        mode: str = "zca",
+        remove_loudness_pc: bool = True,
+        drop_pc1: bool = False,
+        zca_eps_ratio: float = 0.05,
+        zca_power: float = 0.5,
+        loudness_ridge_ratio: float = 0.05,
+        max_fit_samples: int = 32_768,
+    ):
+        if mode not in ("zca", "pc1"):
+            raise ValueError(f"Unsupported TeacherZCAWhitener mode={mode!r}; expected 'zca' or 'pc1'")
+        self.mode = str(mode)
+        self.remove_loudness_pc = bool(remove_loudness_pc)
+        self.drop_pc1 = bool(drop_pc1)
+        self.zca_eps_ratio = float(zca_eps_ratio)
+        self.zca_power = float(zca_power)
+        self.loudness_ridge_ratio = float(loudness_ridge_ratio)
+        self.max_fit_samples = int(max_fit_samples)
+        self.stats: dict[str, dict[str, np.ndarray]] = {}
+
+    def fit_key(
+        self,
+        key: str,
+        train_vecs: np.ndarray,
+        *,
+        valid_mask: np.ndarray | None = None,
+        loudness: np.ndarray | None = None,
+    ) -> dict[str, float]:
+        """Fit whitening + optional oblique loudness projection for `key` strictly on train rows."""
+        x = np.asarray(train_vecs, dtype=np.float64)
+        D = int(x.shape[-1])
+        prefix_shape = x.shape[:-1]
+        flat = x.reshape(-1, D)
+        fin_elem = np.isfinite(flat)
+        safe = np.where(fin_elem, flat, 0.0)
+        fin = np.all(fin_elem, axis=1) & (np.linalg.norm(safe, axis=1) > 1e-6)
+        if valid_mask is not None:
+            vm = np.broadcast_to(np.asarray(valid_mask, dtype=bool), prefix_shape).reshape(-1)
+            fin = fin & vm
+
+        loud_flat: np.ndarray | None = None
+        if loudness is not None:
+            l_arr = np.asarray(loudness, dtype=np.float64)
+            if l_arr.ndim == 1 and len(prefix_shape) > 1 and l_arr.shape[0] == prefix_shape[0]:
+                l_arr = l_arr.reshape((prefix_shape[0],) + (1,) * (len(prefix_shape) - 1))
+            loud_flat = np.broadcast_to(l_arr, prefix_shape).reshape(-1)
+
+        valid_idx = np.nonzero(fin)[0]
+        if valid_idx.size < 4:
+            self.stats[key] = {
+                "mean": np.zeros((D,), dtype=np.float32),
+                "pc1": np.zeros((D,), dtype=np.float32),
+                "loud_w": np.zeros((D,), dtype=np.float32),
+                "loud_b": np.zeros((D,), dtype=np.float32),
+                "zca_mat": np.eye(D, dtype=np.float32) if self.mode == "zca" else np.zeros((0, 0), dtype=np.float32),
+            }
+            return {"n_valid": float(valid_idx.size), "loudness_removed": 0.0}
+
+        if valid_idx.size > self.max_fit_samples:
+            stride = max(1, int(valid_idx.size // self.max_fit_samples))
+            valid_idx = valid_idx[::stride][: self.max_fit_samples]
+
+        valid_x = safe[valid_idx]  # (N_v, D) float64
+        mu = valid_x.mean(axis=0)
+        xc = valid_x - mu
+
+        loud_w = np.zeros((D,), dtype=np.float64)
+        loud_b = np.zeros((D,), dtype=np.float64)
+        loud_removed = 0.0
+        if self.remove_loudness_pc and loud_flat is not None:
+            l_sub = loud_flat[valid_idx]
+            l_fin = np.isfinite(l_sub)
+            if int(l_fin.sum()) >= 4:
+                l_ok = l_sub[l_fin]
+                l_c = l_ok - l_ok.mean()
+                l_ss = float(np.dot(l_c, l_c))
+                if l_ss > 1e-10 * float(l_c.size):
+                    xc_l = xc[l_fin]
+                    xc_l_c = xc_l - xc_l.mean(axis=0)
+                    b = (xc_l_c.T @ l_c) / l_ss  # exact OLS loudness slope (D,)
+                    b_norm = float(np.linalg.norm(b))
+                    if b_norm > 1e-8:
+                        cov_l = (xc_l_c.T @ xc_l_c) / float(max(1, l_c.size - 1))
+                        cov_l = 0.5 * (cov_l + cov_l.T)
+                        tr_l = float(np.mean(np.diag(cov_l)))
+                        lam = max(self.loudness_ridge_ratio * max(tr_l, 0.0), 1e-6)
+                        try:
+                            w_raw = np.linalg.solve(cov_l + lam * np.eye(D, dtype=np.float64), b)
+                            denom = float(np.dot(w_raw, b))
+                            wn = float(np.linalg.norm(w_raw))
+                            if np.isfinite(denom) and denom > 1e-8 * max(wn * b_norm, 1e-12):
+                                loud_w = w_raw / denom
+                            else:
+                                loud_w = b / (b_norm * b_norm)
+                        except np.linalg.LinAlgError:
+                            loud_w = b / (b_norm * b_norm)
+                        loud_b = b
+                        # Apply oblique projection on train embeddings before ZCA fit
+                        xc = xc - np.outer(xc @ loud_w, loud_b)
+                        loud_removed = 1.0
+
+        pc1 = np.zeros((D,), dtype=np.float64)
+        if self.mode == "zca":
+            cov_y = (xc.T @ xc) / float(max(1, xc.shape[0] - 1))
+            cov_y = 0.5 * (cov_y + cov_y.T)
+            evals, evecs = np.linalg.eigh(cov_y)
+            evals = np.maximum(evals, 0.0)
+            tr_mean = float(np.mean(evals))
+            if self.drop_pc1 and evals[-1] > 1e-12:
+                pc1 = evecs[:, -1]
+                pc1_n = float(np.linalg.norm(pc1))
+                if pc1_n > 1e-8:
+                    pc1 = pc1 / pc1_n
+                    xc = xc - np.outer(xc @ pc1, pc1)
+                    cov_y = (xc.T @ xc) / float(max(1, xc.shape[0] - 1))
+                    cov_y = 0.5 * (cov_y + cov_y.T)
+                    evals, evecs = np.linalg.eigh(cov_y)
+                    evals = np.maximum(evals, 0.0)
+                    tr_mean = float(np.mean(evals))
+            if tr_mean > 1e-10:
+                eps = max(self.zca_eps_ratio * tr_mean, 1e-6)
+                scale = (tr_mean + eps) ** self.zca_power
+                inv_pow = np.power(evals + eps, -self.zca_power) * scale
+                zca_mat = (evecs * inv_pow[None, :]) @ evecs.T
+                zca_mat = 0.5 * (zca_mat + zca_mat.T)
+            else:
+                zca_mat = np.eye(D, dtype=np.float64)
+            zca_out = zca_mat.astype(np.float32)
+        else:
+            if self.drop_pc1:
+                sub = xc if xc.shape[0] <= 16_384 else xc[:: max(1, xc.shape[0] // 16_384)]
+                _u, _s, vt = np.linalg.svd(sub, full_matrices=False)
+                pc1 = vt[0]
+                pc1_n = float(np.linalg.norm(pc1))
+                if pc1_n > 1e-8:
+                    pc1 = pc1 / pc1_n
+            zca_out = np.zeros((0, 0), dtype=np.float32)
+
+        self.stats[key] = {
+            "mean": mu.astype(np.float32),
+            "pc1": pc1.astype(np.float32),
+            "loud_w": loud_w.astype(np.float32),
+            "loud_b": loud_b.astype(np.float32),
+            "zca_mat": zca_out,
+        }
+        return {"n_valid": float(valid_idx.size), "loudness_removed": loud_removed}
+
+    def transform_key(self, key: str, vecs: np.ndarray, *, normalize: bool = True) -> np.ndarray:
+        """Transform `(..., D)` numpy embeddings using train-fitted stats for `key`."""
+        if key not in self.stats:
+            raise KeyError(f"TeacherZCAWhitener has not been fit on key {key!r}")
+        st = self.stats[key]
+        x = np.asarray(vecs, dtype=np.float32)
+        fin = np.all(np.isfinite(x), axis=-1, keepdims=True)
+        safe = np.where(np.isfinite(x), x, 0.0)
+        orig_nz = np.linalg.norm(safe, axis=-1, keepdims=True) > 1e-6
+        y = safe - st["mean"]
+        loud_w = st["loud_w"]
+        loud_b = st["loud_b"]
+        if float(np.linalg.norm(loud_w)) > 1e-8 and float(np.linalg.norm(loud_b)) > 1e-8:
+            proj = np.sum(y * loud_w, axis=-1, keepdims=True)
+            y = y - proj * loud_b
+        pc1 = st["pc1"]
+        if self.drop_pc1 and float(np.linalg.norm(pc1)) > 1e-6:
+            y = y - np.sum(y * pc1, axis=-1, keepdims=True) * pc1
+        zca_mat = st["zca_mat"]
+        if self.mode == "zca" and zca_mat.ndim == 2 and zca_mat.shape[0] == y.shape[-1]:
+            y = y @ zca_mat
+        if normalize:
+            norms = np.linalg.norm(y, axis=-1, keepdims=True)
+            y = y / np.maximum(norms, 1e-6)
+        return np.where(fin & orig_nz, y, 0.0).astype(np.float32)
+
+    def transform_tensor(
+        self,
+        key: str,
+        tensor: torch.Tensor,
+        *,
+        normalize: bool = True,
+        device_cache: dict[tuple[str, str], dict[str, Any]] | None = None,
+    ) -> torch.Tensor:
+        """Transform `(..., D)` PyTorch tensor on CPU/GPU matching `transform_key` (compile-safe, zero `.item()`)."""
+        if key not in self.stats:
+            raise KeyError(f"TeacherZCAWhitener has not been fit on key {key!r}")
+        x = tensor.float()
+        dev = x.device
+        ck = (key, str(dev))
+        if device_cache is not None and ck in device_cache:
+            ct = device_cache[ck]
+        else:
+            st = self.stats[key]
+            has_loud = bool(float(np.linalg.norm(st["loud_w"])) > 1e-8 and float(np.linalg.norm(st["loud_b"])) > 1e-8)
+            has_pc1 = bool(self.drop_pc1 and float(np.linalg.norm(st["pc1"])) > 1e-6)
+            zca_np = st["zca_mat"].astype(np.float32)
+            has_zca = bool(self.mode == "zca" and zca_np.ndim == 2 and zca_np.shape[0] == int(st["mean"].shape[0]))
+            ct = {
+                "mean": torch.from_numpy(st["mean"].astype(np.float32)).to(device=dev),
+                "pc1": torch.from_numpy(st["pc1"].astype(np.float32)).to(device=dev),
+                "loud_w": torch.from_numpy(st["loud_w"].astype(np.float32)).to(device=dev),
+                "loud_b": torch.from_numpy(st["loud_b"].astype(np.float32)).to(device=dev),
+                "zca_mat": torch.from_numpy(zca_np).to(device=dev),
+                "has_loud": has_loud,
+                "has_pc1": has_pc1,
+                "has_zca": has_zca,
+            }
+            if device_cache is not None:
+                device_cache[ck] = ct
+
+        fin = torch.isfinite(x).all(dim=-1, keepdim=True)
+        safe = torch.where(torch.isfinite(x), x, torch.zeros_like(x))
+        orig_nz = torch.linalg.vector_norm(safe, dim=-1, keepdim=True) > 1e-6
+        y = safe - ct["mean"]
+        if ct["has_loud"]:
+            y = y - torch.sum(y * ct["loud_w"], dim=-1, keepdim=True) * ct["loud_b"]
+        if ct["has_pc1"]:
+            y = y - torch.sum(y * ct["pc1"], dim=-1, keepdim=True) * ct["pc1"]
+        if ct["has_zca"]:
+            y = y @ ct["zca_mat"]
+        if normalize:
+            norms = torch.linalg.vector_norm(y, dim=-1, keepdim=True).clamp(min=1e-6)
+            y = y / norms
+        return torch.where(fin & orig_nz, y, torch.zeros_like(y)).to(dtype=tensor.dtype)
+
+    def apply_to_targets_torch(
+        self,
+        targets: dict[str, torch.Tensor],
+        *,
+        device_cache: dict[tuple[str, str], dict[str, torch.Tensor]] | None = None,
+    ) -> dict[str, torch.Tensor]:
+        """Apply train-fitted whitening to all matching keys in a Stage-1 target dict."""
+        if not self.stats:
+            return targets
+        out = dict(targets)
+        for k in self.stats:
+            if k in out and out[k] is not None:
+                out[k] = self.transform_tensor(k, out[k], normalize=True, device_cache=device_cache)
+        return out
+
+    def save(self, path: str | Path) -> Path:
+        p = Path(path)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        payload: dict[str, np.ndarray] = {
+            "__meta_mode": np.asarray(self.mode),
+            "__meta_remove_loudness_pc": np.asarray(int(self.remove_loudness_pc), dtype=np.int64),
+            "__meta_drop_pc1": np.asarray(int(self.drop_pc1), dtype=np.int64),
+            "__meta_zca_eps_ratio": np.asarray(self.zca_eps_ratio, dtype=np.float64),
+            "__meta_zca_power": np.asarray(self.zca_power, dtype=np.float64),
+            "__meta_loudness_ridge_ratio": np.asarray(self.loudness_ridge_ratio, dtype=np.float64),
+        }
+        for k, d in self.stats.items():
+            payload[f"{k}__mean"] = d["mean"]
+            payload[f"{k}__pc1"] = d["pc1"]
+            payload[f"{k}__loud_w"] = d["loud_w"]
+            payload[f"{k}__loud_b"] = d["loud_b"]
+            payload[f"{k}__zca_mat"] = d["zca_mat"]
+        np.savez(p, **payload)
+        return p
+
+    @classmethod
+    def load(cls, path: str | Path) -> TeacherZCAWhitener:
+        with np.load(Path(path), allow_pickle=False) as z:
+            mode = str(z["__meta_mode"].item()) if "__meta_mode" in z.files else "pc1"
+            remove_loud = bool(int(z["__meta_remove_loudness_pc"].item())) if "__meta_remove_loudness_pc" in z.files else False
+            drop_pc1 = bool(int(z["__meta_drop_pc1"].item())) if "__meta_drop_pc1" in z.files else True
+            eps_ratio = float(z["__meta_zca_eps_ratio"].item()) if "__meta_zca_eps_ratio" in z.files else 0.05
+            zca_power = float(z["__meta_zca_power"].item()) if "__meta_zca_power" in z.files else 0.5
+            loud_ridge = float(z["__meta_loudness_ridge_ratio"].item()) if "__meta_loudness_ridge_ratio" in z.files else 0.05
+            w = cls(
+                mode=mode,
+                remove_loudness_pc=remove_loud,
+                drop_pc1=drop_pc1,
+                zca_eps_ratio=eps_ratio,
+                zca_power=zca_power,
+                loudness_ridge_ratio=loud_ridge,
+            )
+            keys = sorted({f.rsplit("__", 1)[0] for f in z.files if "__" in f and not f.startswith("__meta_")})
+            for k in keys:
+                mu = z[f"{k}__mean"].astype(np.float32)
+                D = int(mu.shape[0])
+                w.stats[k] = {
+                    "mean": mu,
+                    "pc1": z[f"{k}__pc1"].astype(np.float32) if f"{k}__pc1" in z.files else np.zeros((D,), dtype=np.float32),
+                    "loud_w": z[f"{k}__loud_w"].astype(np.float32) if f"{k}__loud_w" in z.files else np.zeros((D,), dtype=np.float32),
+                    "loud_b": z[f"{k}__loud_b"].astype(np.float32) if f"{k}__loud_b" in z.files else np.zeros((D,), dtype=np.float32),
+                    "zca_mat": z[f"{k}__zca_mat"].astype(np.float32) if f"{k}__zca_mat" in z.files else np.zeros((0, 0), dtype=np.float32),
+                }
+        return w
+
+
+# ---------------------------------------------------------------------------
 # 2. Stage-1 Multi-Teacher Loss with Non-Starvation Floors & Failure Masking
 # ---------------------------------------------------------------------------
 
@@ -164,6 +489,13 @@ class EncoderV2Stage1Loss(nn.Module):
         use_angular_dispersion_norm: bool = True,
         disp_momentum: float = 0.05,
         dispersive_weight: float = 0.03,
+        mulan_dispersive_weight: float = 0.0,
+        clap2_dispersive_weight: float = 0.0,
+        dispersive_temperature: float = 0.5,
+        acoustic_mrl_weight: float = 1.5,
+        acoustic_mrl_dims: tuple[int, ...] = MRL_CF_DIMS,
+        acoustic_mrl_weights: tuple[float, ...] = (0.45, 0.30, 0.25),
+        acoustic_mrl_dispersive_weight: float = 0.05,
         center_relational_teachers: bool = True,
     ):
         super().__init__()
@@ -172,6 +504,15 @@ class EncoderV2Stage1Loss(nn.Module):
         self.use_angular_dispersion_norm = bool(use_angular_dispersion_norm)
         self.disp_momentum = float(disp_momentum)
         self.dispersive_weight = float(dispersive_weight)
+        self.mulan_dispersive_weight = float(mulan_dispersive_weight)
+        self.clap2_dispersive_weight = float(clap2_dispersive_weight)
+        self.dispersive_temperature = float(dispersive_temperature)
+        self.acoustic_mrl_weight = float(acoustic_mrl_weight)
+        self.acoustic_mrl_dims = tuple(int(d) for d in acoustic_mrl_dims)
+        w_mrl = [float(w) for w in acoustic_mrl_weights]
+        w_mrl_sum = sum(w_mrl) or 1.0
+        self.acoustic_mrl_weights = tuple(w / w_mrl_sum for w in w_mrl)
+        self.acoustic_mrl_dispersive_weight = float(acoustic_mrl_dispersive_weight)
         self.center_relational_teachers = bool(center_relational_teachers)
 
         self.teacher_weights = {
@@ -337,20 +678,26 @@ class EncoderV2Stage1Loss(nn.Module):
         mert_vm = targets.get("valid_mert")
         mert_terms: list[torch.Tensor] = []
         mert_ok_any = torch.zeros(B, dtype=torch.bool, device=device)
+        mert_rel_vec: torch.Tensor | None = None
         if tgt_mert_ep is not None and "mert_teacher_ep_alf" in out:
             me_clean, me_ok = sanitize_teacher_target(tgt_mert_ep, mert_vm)
             mert_ok_any = mert_ok_any | me_ok
+            mert_rel_vec = me_clean
             l_me = cosine_smooth_l1_loss(out["mert_teacher_ep_alf"], me_clean, mask=me_ok)
             mert_terms.append(l_me / self._angular_disp_scale("mert", me_clean, me_ok))
         if tgt_mert_grp is not None and "mert_teacher_groups" in out:
             mg_clean, mg_ok = sanitize_teacher_target(tgt_mert_grp, mert_vm)
             mert_ok_any = mert_ok_any | (mg_ok.any(dim=-1) if mg_ok.ndim > 1 else mg_ok)
+            if mert_rel_vec is None:
+                mert_rel_vec = mg_clean.mean(dim=1) if mg_clean.ndim == 3 else mg_clean
             pred_mg = out["mert_teacher_groups"] if mg_clean.ndim == 3 else out["mert_teacher_groups"].mean(dim=1)
             l_mg = cosine_smooth_l1_loss(pred_mg, mg_clean, mask=mg_ok)
             mert_terms.append(l_mg / self._angular_disp_scale("mert", mg_clean, mg_ok))
         if tgt_mert_512 is not None and "mert_emb" in out:
             ms_clean, ms_ok = sanitize_teacher_target(tgt_mert_512, mert_vm)
             mert_ok_any = mert_ok_any | ms_ok
+            if mert_rel_vec is None:
+                mert_rel_vec = ms_clean
             l_ms = cosine_smooth_l1_loss(out["mert_emb"], ms_clean, mask=ms_ok)
             mert_terms.append(l_ms / self._angular_disp_scale("mert", ms_clean, ms_ok))
         if mert_terms:
@@ -531,20 +878,132 @@ class EncoderV2Stage1Loss(nn.Module):
 
         # Dispersive repulsion on active serving heads (prevents anisotropic cone collapse)
         l_disp = zero
+        l_disp_mulan = zero
+        l_disp_clap2 = zero
+        temp = self.dispersive_temperature
         if self.dispersive_weight > 0.0 and B >= 4:
-            disp_parts = [
-                dispersive_loss(compact_mix_pool),
-                dispersive_loss(out["mulan_emb"]),
-                dispersive_loss(out["clap2_emb"]),
-                dispersive_loss(out["mert_emb"]),
-            ]
-            l_disp = sum(disp_parts) / float(len(disp_parts))
+            d_compact = dispersive_loss(compact_mix_pool, temperature=temp)
+            d_mulan = dispersive_loss(out["mulan_emb"], temperature=temp)
+            d_clap2 = dispersive_loss(out["clap2_emb"], temperature=temp)
+            d_mert = dispersive_loss(out["mert_emb"], temperature=temp)
+            l_disp_mulan = d_mulan
+            l_disp_clap2 = d_clap2
+            l_disp = (d_compact + d_mulan + d_clap2 + d_mert) / 4.0
             total = total + self.dispersive_weight * l_disp
+        elif B >= 4 and (self.mulan_dispersive_weight > 0.0 or self.clap2_dispersive_weight > 0.0):
+            if self.mulan_dispersive_weight > 0.0:
+                l_disp_mulan = dispersive_loss(out["mulan_emb"], temperature=temp)
+            if self.clap2_dispersive_weight > 0.0:
+                l_disp_clap2 = dispersive_loss(out["clap2_emb"], temperature=temp)
+
+        if self.mulan_dispersive_weight > 0.0 and B >= 4:
+            total = total + self.mulan_dispersive_weight * l_disp_mulan
+        if self.clap2_dispersive_weight > 0.0 and B >= 4:
+            total = total + self.clap2_dispersive_weight * l_disp_clap2
+
+        # 8. Optional `v2.2` Acoustic MRL-64/128/256 coarse retrieval head supervision (zero leakage,
+        # strictly branchless static-shape tensor ops for torch.compile / zero graph breaks!)
+        l_ac_mrl = zero
+        l_ac_mrl_disp = zero
+        ac_mrl_per_dim: dict[int, torch.Tensor] = {}
+        if "acoustic_mrl_emb" in out and self.acoustic_mrl_weight > 0.0 and B >= 4:
+            ac_emb = out["acoustic_mrl_emb"].float()
+            ac_mask = torch.ones(B, dtype=torch.bool, device=device)
+            ac_parts: list[tuple[float, torch.Tensor, torch.Tensor]] = []
+            if mu_clean is not None:
+                ac_parts.append((0.75, mu_clean, mu_ok))
+                ac_mask = ac_mask & mu_ok
+            if c2_rel_vec is not None:
+                ac_parts.append((0.70, c2_rel_vec, c2_ok_any))
+                ac_mask = ac_mask & c2_ok_any
+            if mert_rel_vec is not None:
+                ac_parts.append((0.60, mert_rel_vec, mert_ok_any))
+                ac_mask = ac_mask & mert_ok_any
+            if mix_pool_rel is not None:
+                ac_parts.append((0.55, mix_pool_rel, mix_ok_item))
+                ac_mask = ac_mask & mix_ok_item
+
+            has_teacher_enough = (ac_mask.float().sum() >= 4.0)
+            if ac_parts:
+                ac_w = ac_mask.float().unsqueeze(-1)  # (B, 1)
+                ac_cnt = ac_w.sum(dim=0, keepdim=True).clamp(min=1.0)
+                ac_fused_list: list[torch.Tensor] = []
+                for w_ac, vec, _ok_v in ac_parts:
+                    v = vec.float()
+                    if self.center_relational_teachers:
+                        v_mu = (v * ac_w).sum(dim=0, keepdim=True) / ac_cnt
+                        v = (v - v_mu) * ac_w
+                    else:
+                        v = v * ac_w
+                    ac_fused_list.append(w_ac * F.normalize(v, dim=-1) * ac_w)
+                teacher_fused = F.normalize(torch.cat(ac_fused_list, dim=-1), dim=-1)
+                teacher_sim = teacher_fused @ teacher_fused.T
+                teacher_pair_mask = (ac_mask.unsqueeze(1) & ac_mask.unsqueeze(0)).float()
+            else:
+                teacher_sim = ac_emb.new_zeros((B, B))
+                teacher_pair_mask = ac_emb.new_zeros((B, B))
+                has_teacher_enough = torch.zeros((), dtype=torch.bool, device=device)
+
+            # Static fallback Gram matrix from detached student acoustic embeddings (used only if <4 valid teachers)
+            fallback_fused = F.normalize(
+                torch.cat(
+                    [
+                        0.75 * F.normalize(out["mulan_emb"].detach().float(), dim=-1),
+                        0.70 * F.normalize(out["clap2_emb"].detach().float(), dim=-1),
+                        0.60 * F.normalize(out["mert_emb"].detach().float(), dim=-1),
+                        0.55 * F.normalize(compact_mix_pool.detach().float(), dim=-1),
+                    ],
+                    dim=-1,
+                ),
+                dim=-1,
+            )
+            fallback_sim = fallback_fused @ fallback_fused.T
+            ones_pair = torch.ones((B, B), dtype=torch.float32, device=device)
+
+            target_sim = torch.where(has_teacher_enough, teacher_sim, fallback_sim)
+            pair_mask = torch.where(has_teacher_enough, teacher_pair_mask, ones_pair)
+            pair_denom = pair_mask.sum().clamp(min=1.0)
+
+            ac_dim_full = int(ac_emb.shape[-1])
+            mrl_rel_terms: list[torch.Tensor] = []
+            mrl_disp_terms: list[torch.Tensor] = []
+            mrl_w_used: list[float] = []
+            for d_idx, d in enumerate(self.acoustic_mrl_dims):
+                di = min(int(d), ac_dim_full)
+                if di <= 0:
+                    continue
+                z_d = F.normalize(ac_emb[:, :di], dim=-1)
+                s_sim = z_d @ z_d.T
+                l_d = ((s_sim - target_sim).pow(2) * pair_mask).sum() / pair_denom
+                w_d = (
+                    self.acoustic_mrl_weights[d_idx]
+                    if d_idx < len(self.acoustic_mrl_weights)
+                    else (1.0 / len(self.acoustic_mrl_dims))
+                )
+                mrl_rel_terms.append(w_d * l_d)
+                mrl_w_used.append(w_d)
+                ac_mrl_per_dim[int(d)] = l_d
+                if self.acoustic_mrl_dispersive_weight > 0.0:
+                    mrl_disp_terms.append(w_d * dispersive_loss(z_d, temperature=temp))
+            if mrl_rel_terms:
+                w_norm = sum(mrl_w_used) or 1.0
+                l_ac_mrl = sum(mrl_rel_terms) / w_norm
+                total = total + self.acoustic_mrl_weight * l_ac_mrl
+                if mrl_disp_terms:
+                    l_ac_mrl_disp = sum(mrl_disp_terms) / w_norm
+                    total = total + self.acoustic_mrl_dispersive_weight * l_ac_mrl_disp
 
         if not return_metrics:
             return total, {}
         metrics: dict[str, float] = {f"loss_{k}": float(v.detach().item()) for k, v in losses.items()}
         metrics["loss_dispersive"] = float(l_disp.detach().item())
+        metrics["loss_dispersive_mulan"] = float(l_disp_mulan.detach().item())
+        metrics["loss_dispersive_clap2"] = float(l_disp_clap2.detach().item())
+        if "acoustic_mrl_emb" in out:
+            metrics["loss_acoustic_mrl"] = float(l_ac_mrl.detach().item())
+            metrics["loss_dispersive_acoustic_mrl"] = float(l_ac_mrl_disp.detach().item())
+            for d_k, d_v in ac_mrl_per_dim.items():
+                metrics[f"loss_acoustic_mrl_d{d_k}"] = float(d_v.detach().item())
         w_sum = sum(weights.values()) or 1.0
         for k in self.TEACHER_KEYS:
             wk = weights.get(k, 0.0)
@@ -704,6 +1163,149 @@ class FeatureSpecAugment(nn.Module):
 
         out[:, :spec_c, :] = torch.where(keep, out[:, :spec_c, :], torch.zeros_like(out[:, :spec_c, :]))
         return out
+
+
+@dataclass
+class Stage1LoudnessEQAugConfig:
+    """On-device Stage-1 loudness + mild spectral-tilt EQ jitter config (`v2.2`).
+
+    Signal flow in `StereoMultiResFrontend` -> `EncoderV2Base`:
+      - `feats[:, 0:96]`: mid log-Mel (per-frame normalized) -> feeds `stem` -> shared trunk
+      - `feats[:, 96:144]`: side log-Mel (zero-gated on mono) -> feeds `stem` -> shared trunk
+      - `feats[:, 144:228]`: CQT log-freq (84 semitones) -> feeds `stem` -> shared trunk
+      - `feats[:, 228:240]`: 12 energy/crest/band/stereo channels (`228:231` log_rms, `231` crest,
+        `232` rms_jump, `233:237` 4-band log energies, `237` flux, `238` stereo_width, `239` lr_bal)
+      - `aux_stats[..., 0..3]`: `[raw_log_rms, crest_norm, flux, stereo_width]` (NEVER enters trunk;
+        only enters `stem_gate_head` mean-centered, `trajectory` via diffs, and `dynamics_head`).
+
+    To force mastering invariance in `upper_0..upper_11` without leaking unjittered loudness:
+      1. Loudness gain jitter (`loudness_jitter_db`, default `[-6, +6] dB`) perturbs spectral
+         channels (`0:96`, active `96:144`, `144:228`) AND loudness/crest/band energy channels
+         (`228:231`, `231`, `233:237`) while applying the EXACT matching physical shift to
+         `aux_stats[..., 0]` (`+ gain_db * ln(10) / 200`) and `aux_stats[..., 1]` (`crest_norm`)
+         and masking `valid_dynamics = False` on loudness-jittered rows.
+      2. Mild linear spectral-tilt EQ jitter (`eq_tilt_db`, default `[-2.5, +2.5] dB`) tilts
+         spectral bins across frequency + matching 4-band slope on `feats[:, 233:237]`.
+    """
+
+    p_loudness: float = 0.80
+    loudness_jitter_db: tuple[float, float] = (-6.0, 6.0)
+    p_eq_tilt: float = 0.75
+    eq_tilt_db: tuple[float, float] = (-2.5, 2.5)
+    p_stereo_jitter: float = 0.40
+    p_mono_fold: float = 0.20
+    p_noise: float = 0.35
+    noise_std: float = 0.025
+
+
+class Stage1LoudnessEQAugment(nn.Module):
+    """On-device Stage-1 loudness + mild spectral-tilt EQ augmentor (`v2.2`)."""
+
+    def __init__(self, cfg: Stage1LoudnessEQAugConfig | None = None):
+        super().__init__()
+        self.cfg = cfg or Stage1LoudnessEQAugConfig()
+
+    def forward(
+        self,
+        feats: torch.Tensor,
+        aux_stats: torch.Tensor,
+        targets: dict[str, torch.Tensor] | None = None,
+        *,
+        generator: torch.Generator | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, dict[str, torch.Tensor] | None, torch.Tensor]:
+        """Pure branchless tensor-op Stage-1 loudness + EQ jitter (zero `.item()` / zero graph breaks)."""
+        B, C, T_len = feats.shape
+        device = feats.device
+        if not self.training:
+            return feats, aux_stats, targets, torch.zeros((B,), dtype=torch.bool, device=device)
+
+        c = self.cfg
+        f_out = feats.float().clone()
+        a_out = aux_stats.float().clone()
+        gen_dev = generator.device if generator is not None else device
+
+        def _rand_b() -> torch.Tensor:
+            r = torch.rand((B,), generator=generator, device=gen_dev, dtype=torch.float32)
+            return r.to(device=device) if r.device != device else r
+
+        # Preserve exact mono zero-gate on side_mel (96:144)
+        side_active = (f_out[:, 96:144, :].abs().amax(dim=(1, 2)) > 1e-6).float().view(B, 1, 1) if C >= 144 else None
+
+        # 1. Mild linear spectral-tilt EQ jitter across mel/CQT + 4-band energies (branchless)
+        if float(c.p_eq_tilt) > 0.0:
+            eq_mask = (_rand_b() < float(c.p_eq_tilt)).float()
+            lo_eq, hi_eq = c.eq_tilt_db
+            tilt_db = (float(lo_eq) + (float(hi_eq) - float(lo_eq)) * _rand_b()) * eq_mask
+            tilt_scale = (tilt_db * 0.06).view(B, 1, 1)
+            if C >= 96:
+                ramp_mid = torch.linspace(-1.0, 1.0, 96, device=device, dtype=torch.float32).view(1, 96, 1)
+                f_out[:, 0:96, :] = f_out[:, 0:96, :] + tilt_scale * ramp_mid
+            if C >= 144 and side_active is not None:
+                ramp_side = torch.linspace(-1.0, 1.0, 48, device=device, dtype=torch.float32).view(1, 48, 1)
+                f_out[:, 96:144, :] = f_out[:, 96:144, :] + (tilt_scale * side_active) * ramp_side
+            if C >= 228:
+                ramp_cqt = torch.linspace(-1.0, 1.0, 84, device=device, dtype=torch.float32).view(1, 84, 1)
+                f_out[:, 144:228, :] = f_out[:, 144:228, :] + tilt_scale * ramp_cqt
+            if C >= 237:
+                ramp_band = torch.tensor([-1.0, -0.33, 0.33, 1.0], device=device, dtype=torch.float32).view(1, 4, 1)
+                f_out[:, 233:237, :] = f_out[:, 233:237, :] + tilt_scale * ramp_band
+
+        # 2. Stereo width jitter / mono fold-down (branchless)
+        if float(c.p_mono_fold) > 0.0 or float(c.p_stereo_jitter) > 0.0:
+            mono_mask = _rand_b() < float(c.p_mono_fold)
+            jit_mask = (~mono_mask) & (_rand_b() < float(c.p_stereo_jitter))
+            w_jit = 0.45 + 0.90 * _rand_b()
+            ones_b = torch.ones((B,), device=device, dtype=torch.float32)
+            zeros_b = torch.zeros((B,), device=device, dtype=torch.float32)
+            w = torch.where(mono_mask, zeros_b, torch.where(jit_mask, w_jit, ones_b))
+            if C >= 144:
+                f_out[:, 96:144, :] = f_out[:, 96:144, :] * w.view(B, 1, 1)
+            if C >= 239:
+                f_out[:, 238, :] = f_out[:, 238, :] * w.view(B, 1)
+            a_out[:, :, 3] = torch.clamp(a_out[:, :, 3] * w.view(B, 1), 0.0, 1.0)
+
+        # 3. Loudness gain jitter on feats (spectral + energy/crest channels) + EXACT matching aux_stats shift
+        if float(c.p_loudness) > 0.0:
+            loud_mask = _rand_b() < float(c.p_loudness)
+            lo_g, hi_g = c.loudness_jitter_db
+            gain_db = (float(lo_g) + (float(hi_g) - float(lo_g)) * _rand_b()) * loud_mask.float()
+            spec_shift = (gain_db * 0.04).view(B, 1, 1)
+            if C >= 96:
+                f_out[:, 0:96, :] = f_out[:, 0:96, :] + spec_shift
+            if C >= 144 and side_active is not None:
+                f_out[:, 96:144, :] = f_out[:, 96:144, :] + spec_shift * side_active
+            if C >= 228:
+                f_out[:, 144:228, :] = f_out[:, 144:228, :] + spec_shift
+            if C >= 237:
+                f_out[:, 228:231, :] = f_out[:, 228:231, :] + spec_shift
+                f_out[:, 233:237, :] = f_out[:, 233:237, :] + spec_shift
+                f_out[:, 231, :] = f_out[:, 231, :] + (-0.03 * gain_db).view(B, 1)
+            a_out[:, :, 0] = a_out[:, :, 0] + (gain_db * (2.302585093 / 200.0)).view(B, 1)
+            crest_scale = torch.where(
+                loud_mask & (gain_db > 0.0),
+                torch.clamp(1.0 - 0.03 * gain_db, 0.70, 1.0),
+                torch.ones_like(gain_db),
+            )
+            a_out[:, :, 1] = a_out[:, :, 1] * crest_scale.view(B, 1)
+        else:
+            loud_mask = torch.zeros((B,), dtype=torch.bool, device=device)
+
+        # 4. Mild spectral noise on spectral channels (0:228) (branchless)
+        if float(c.p_noise) > 0.0 and float(c.noise_std) > 0.0:
+            noise_mask = _rand_b() < float(c.p_noise)
+            spec_c = min(C, 228)
+            n_scale = (noise_mask.float() * float(c.noise_std)).view(B, 1, 1)
+            noise = torch.randn((B, spec_c, T_len), generator=generator, device=gen_dev, dtype=torch.float32).to(device=device)
+            f_out[:, :spec_c, :] = f_out[:, :spec_c, :] + noise * n_scale
+
+        tgt_out: dict[str, torch.Tensor] | None = None
+        if targets is not None:
+            tgt_out = dict(targets)
+            if "valid_dynamics" in tgt_out:
+                vd = tgt_out["valid_dynamics"]
+                tgt_out["valid_dynamics"] = vd & (~loud_mask.to(device=vd.device, dtype=torch.bool))
+
+        return f_out.to(dtype=feats.dtype), a_out.to(dtype=aux_stats.dtype), tgt_out, loud_mask
 
 
 @dataclass
@@ -928,6 +1530,130 @@ class UnwrappedModelEMA(ModelEMA):
         super().copy_to(getattr(model, "_orig_mod", model))
 
 
+class CFOnlyModelEMA:
+    """EMA shadow strictly over trainable (`requires_grad=True` / `cf_branch`) parameters.
+
+    Prevents floating-point 1-ULP rounding drift (`d * x + (1 - d) * x != x`) on frozen Stage-1
+    acoustic weights during Stage-2 CF training, preserving exact `0.0` acoustic non-forgetting.
+    """
+
+    def __init__(self, model: nn.Module, *, decay: float = 0.999):
+        raw = getattr(model, "_orig_mod", model)
+        self.decay = float(decay)
+        self.num_updates = 0
+        self.shadow: dict[str, torch.Tensor] = {
+            k: v.detach().clone()
+            for k, v in raw.named_parameters()
+            if v.requires_grad
+        }
+
+    @torch.no_grad()
+    def update(self, model: nn.Module) -> float:
+        raw = getattr(model, "_orig_mod", model)
+        self.num_updates += 1
+        d = min(self.decay, (1.0 + self.num_updates) / (10.0 + self.num_updates))
+        params = dict(raw.named_parameters())
+        for k, sh in self.shadow.items():
+            p = params.get(k)
+            if p is None or not p.requires_grad:
+                continue
+            sh.mul_(d).add_(p.detach().to(device=sh.device, dtype=sh.dtype), alpha=1.0 - d)
+        return float(d)
+
+    @torch.no_grad()
+    def copy_to(self, model: nn.Module) -> int:
+        raw = getattr(model, "_orig_mod", model)
+        params = dict(raw.named_parameters())
+        copied = 0
+        for k, sh in self.shadow.items():
+            p = params.get(k)
+            if p is not None:
+                p.copy_(sh.to(device=p.device, dtype=p.dtype))
+                copied += 1
+        return copied
+
+    def state_dict(self) -> dict[str, Any]:
+        return {
+            "decay": self.decay,
+            "num_updates": self.num_updates,
+            "trainable_only": True,
+            "shadow": {k: v.detach().cpu() for k, v in self.shadow.items()},
+        }
+
+    def load_state_dict(self, state: dict[str, Any]) -> None:
+        self.decay = float(state.get("decay", self.decay))
+        self.num_updates = int(state.get("num_updates", 0))
+        loaded_sh = state.get("shadow", {})
+        for k in list(self.shadow.keys()):
+            if k in loaded_sh:
+                self.shadow[k].copy_(loaded_sh[k].to(device=self.shadow[k].device, dtype=self.shadow[k].dtype))
+
+
+def build_cosine_scheduler(
+    optimizer: torch.optim.Optimizer,
+    *,
+    warmup_steps: int,
+    total_steps: int,
+    min_lr_ratio: float = 0.05,
+) -> torch.optim.lr_scheduler.LambdaLR:
+    """Linear warmup + cosine LR decay schedule (used by `v2.2` Stage-2 15k-20k CF training)."""
+    w = max(0, int(warmup_steps))
+    tot = max(1, int(total_steps))
+    min_r = min(1.0, max(0.0, float(min_lr_ratio)))
+
+    def _lr_lambda(step: int) -> float:
+        s = int(step)
+        if w > 0 and s < w:
+            return float(s + 1) / float(w)
+        if tot <= w:
+            return min_r
+        prog = min(1.0, max(0.0, float(s - w) / float(max(1, tot - w))))
+        cos_val = 0.5 * (1.0 + math.cos(math.pi * prog))
+        return min_r + (1.0 - min_r) * cos_val
+
+    return torch.optim.lr_scheduler.LambdaLR(optimizer, _lr_lambda)
+
+
+def apply_ema_state_to_model(
+    model: nn.Module,
+    ema_state: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """Overlay `ema_state` shadow weights onto `model`, returning load stats and max diff vs prior."""
+    if not ema_state or not isinstance(ema_state, dict):
+        return {"loaded": False, "n_params_loaded": 0, "max_diff_vs_model_state": 0.0}
+    raw_shadow = ema_state.get("shadow", ema_state)
+    if not isinstance(raw_shadow, dict) or not raw_shadow:
+        return {"loaded": False, "n_params_loaded": 0, "max_diff_vs_model_state": 0.0}
+
+    raw_model = getattr(model, "_orig_mod", model)
+    shadow = {
+        (k.removeprefix("_orig_mod.") if k.startswith("_orig_mod.") else k): v
+        for k, v in raw_shadow.items()
+        if isinstance(v, torch.Tensor)
+    }
+    if not shadow:
+        return {"loaded": False, "n_params_loaded": 0, "max_diff_vs_model_state": 0.0}
+
+    n_loaded = 0
+    max_diff = 0.0
+    with torch.no_grad():
+        for name, param in raw_model.named_parameters():
+            if name in shadow:
+                src = shadow[name].to(device=param.device, dtype=param.dtype)
+                diff = float((param.detach().float() - src.float()).abs().max().item())
+                if diff > max_diff:
+                    max_diff = diff
+                param.copy_(src)
+                n_loaded += 1
+    return {
+        "loaded": n_loaded > 0,
+        "n_params_loaded": n_loaded,
+        "max_diff_vs_model_state": max_diff,
+        "ema_decay": float(ema_state.get("decay", 0.0)) if "decay" in ema_state else None,
+        "ema_num_updates": int(ema_state.get("num_updates", 0)) if "num_updates" in ema_state else None,
+    }
+
+
 def build_v2_adamw(
     model: EncoderV2Base,
     criterion: nn.Module | None,
@@ -1018,6 +1744,7 @@ def stage2_v2_train_step(
     svd_target_a: torch.Tensor | None = None,
     svd_target_b: torch.Tensor | None = None,
     scheduler: torch.optim.lr_scheduler.LRScheduler | None = None,
+    ema: ModelEMA | CFOnlyModelEMA | None = None,
     grad_clip: float = 1.0,
     amp_dtype: torch.dtype | None = None,
 ) -> dict[str, float]:
@@ -1067,6 +1794,72 @@ def stage2_v2_train_step(
     optimizer.step()
     if scheduler is not None:
         scheduler.step()
+    if ema is not None:
+        metrics["ema_decay"] = float(ema.update(raw_model))
+    return metrics
+
+
+def stage2_v2_cached_train_step(
+    model: EncoderV2Base,
+    criterion: EncoderV2Stage2Loss,
+    optimizer: torch.optim.Optimizer,
+    *,
+    frozen_a: dict[str, torch.Tensor],
+    frozen_b: dict[str, torch.Tensor],
+    pair_weights: torch.Tensor | None = None,
+    artist_a: torch.Tensor | None = None,
+    artist_b: torch.Tensor | None = None,
+    idx_a: torch.Tensor | None = None,
+    idx_b: torch.Tensor | None = None,
+    y_matrix: torch.Tensor | None = None,
+    neg_weight_matrix: torch.Tensor | None = None,
+    svd_target_a: torch.Tensor | None = None,
+    svd_target_b: torch.Tensor | None = None,
+    scheduler: torch.optim.lr_scheduler.LRScheduler | None = None,
+    ema: ModelEMA | CFOnlyModelEMA | None = None,
+    grad_clip: float = 1.0,
+    amp_dtype: torch.dtype | None = None,
+) -> dict[str, float]:
+    """Run one frozen-trunk Stage-2 CF step strictly through `cf_branch` (ZERO trunk forward!)."""
+    raw_model = getattr(model, "_orig_mod", model)
+    if not raw_model.stage2_frozen_trunk:
+        raw_model.enter_stage2_frozen_trunk()
+    raw_model.train()  # keeps Stage-1 modules in .eval() and trains ONLY cf_branch
+    optimizer.zero_grad(set_to_none=True)
+    need_svd = svd_target_a is not None and svd_target_b is not None
+
+    dev_t = frozen_a["mulan_emb"]
+    dev_type = _amp_dev_type(dev_t)
+    use_amp = amp_dtype is not None and dev_type == "cuda"
+
+    with torch.amp.autocast(device_type=dev_type, dtype=amp_dtype or torch.bfloat16, enabled=use_amp):
+        out_a = raw_model.forward_cf_from_frozen_features(frozen_a, return_svd=need_svd)
+        out_b = raw_model.forward_cf_from_frozen_features(frozen_b, return_svd=need_svd)
+        loss, metrics = criterion(
+            out_a,
+            out_b,
+            pair_weights=pair_weights,
+            artist_a=artist_a,
+            artist_b=artist_b,
+            idx_a=idx_a,
+            idx_b=idx_b,
+            y_matrix=y_matrix,
+            neg_weight_matrix=neg_weight_matrix,
+            svd_target_a=svd_target_a,
+            svd_target_b=svd_target_b,
+        )
+
+    loss.backward()
+    if grad_clip > 0.0:
+        params = raw_model.stage2_trainable_parameters() + [
+            p for p in criterion.parameters() if p.requires_grad
+        ]
+        metrics["grad_norm"] = float(torch.nn.utils.clip_grad_norm_(params, grad_clip).item())
+    optimizer.step()
+    if scheduler is not None:
+        scheduler.step()
+    if ema is not None:
+        metrics["ema_decay"] = float(ema.update(raw_model))
     return metrics
 
 
@@ -1141,14 +1934,22 @@ def load_v2_checkpoint(
     optimizer: torch.optim.Optimizer | None = None,
     scheduler: torch.optim.lr_scheduler.LRScheduler | None = None,
     criterion: nn.Module | None = None,
-    ema: ModelEMA | None = None,
+    ema: ModelEMA | CFOnlyModelEMA | None = None,
+    use_ema: bool = False,
     restore_rng: bool = True,
     map_location: str | torch.device = "cpu",
 ) -> dict[str, Any]:
-    """Load an `encoder_v2` checkpoint and restore exact model/opt/sched/EMA/RNG states."""
+    """Load an `encoder_v2` checkpoint and restore exact model/opt/sched/EMA/RNG states.
+
+    When `use_ema=True` and `ema_state` is present in the checkpoint, overlays the EMA shadow
+    weights onto `model` after loading `model_state` (preserving all non-parameter buffers).
+    """
     ckpt = torch.load(Path(path), map_location=map_location, weights_only=False)
     raw_model = getattr(model, "_orig_mod", model)
     raw_model.load_state_dict(ckpt["model_state"], strict=True)
+    ema_load_info = {"loaded": False, "n_params_loaded": 0, "max_diff_vs_model_state": 0.0}
+    if use_ema:
+        ema_load_info = apply_ema_state_to_model(raw_model, ckpt.get("ema_state"))
     if ckpt.get("stage2_frozen_trunk", False):
         raw_model.enter_stage2_frozen_trunk()
     else:
@@ -1170,10 +1971,14 @@ def load_v2_checkpoint(
         "stage": str(ckpt.get("stage", "stage1")),
         "cfg": ckpt.get("cfg", {}),
         "extra": ckpt.get("extra", {}),
+        "loaded_from_ema": bool(ema_load_info["loaded"]),
+        "ema_load_info": ema_load_info,
     }
 
 
 __all__ = [
+    "ALL4_WHITENED_TEACHER_KEYS",
+    "CFOnlyModelEMA",
     "CommercialMasteringAugConfig",
     "CommercialMasteringAugmentor",
     "EncoderV2Stage1Loss",
@@ -1181,7 +1986,12 @@ __all__ = [
     "FeatureSpecAugment",
     "ModelEMA",
     "SpecAugmentConfig",
+    "Stage1LoudnessEQAugConfig",
+    "Stage1LoudnessEQAugment",
+    "TeacherZCAWhitener",
     "UnwrappedModelEMA",
+    "apply_ema_state_to_model",
+    "build_cosine_scheduler",
     "build_v2_adamw",
     "build_wsd_lr_lambda",
     "build_wsd_scheduler",
@@ -1192,5 +2002,6 @@ __all__ = [
     "sanitize_teacher_target",
     "save_v2_checkpoint",
     "stage1_v2_train_step",
+    "stage2_v2_cached_train_step",
     "stage2_v2_train_step",
 ]

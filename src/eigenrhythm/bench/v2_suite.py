@@ -90,6 +90,7 @@ from eigenrhythm.bench.phase7_eval import (
 from eigenrhythm.bench.underground_1k.evaluate import extended_rank_metrics, load_ug1k_corpus
 from eigenrhythm.encoder_v1.frontend import CHUNK_SAMPLES, SAMPLE_RATE, extract_stft_features_numpy
 from eigenrhythm.encoder_v1.model import EigenRhythmEncoderV1, EncoderV1Config
+from eigenrhythm.encoder_v2.distill import apply_ema_state_to_model
 from eigenrhythm.encoder_v2.model import EncoderV2Base, EncoderV2BaseConfig
 from eigenrhythm.model.data import load_store
 from eigenrhythm.model.diagnostics import check_embedding_health
@@ -122,6 +123,7 @@ ACOUSTIC_NON_FORGETTING_HEADS_V2: tuple[str, ...] = (
     "mulan_emb",
     "clap2_emb",
     "mert_emb",
+    "acoustic_mrl_emb",
     "dynamics_16",
     "trajectory",
 )
@@ -157,6 +159,7 @@ def load_encoder_checkpoint(
     *,
     device: str | torch.device = "cpu",
     with_teacher_heads: bool = False,
+    use_ema: bool = False,
 ) -> tuple[EigenRhythmEncoderV1 | EncoderV2Base, dict[str, Any]]:
     """Auto-detect and load an `encoder_v2` or `encoder_v1` checkpoint into eval mode."""
     p = Path(ckpt_path)
@@ -183,10 +186,15 @@ def load_encoder_checkpoint(
             )
             state = {k: v for k, v in state.items() if not k.startswith(drop_prefixes)}
         model.load_state_dict(state, strict=True)
+        ema_loaded = False
+        if use_ema:
+            ema_info = apply_ema_state_to_model(model, ckpt.get("ema_state"))
+            ema_loaded = bool(ema_info.get("loaded", False))
         if ckpt.get("stage2_frozen_trunk", False):
             model.enter_stage2_frozen_trunk()
         family = "encoder_v2"
     else:
+        ema_loaded = False
         raw_cfg = dict(ckpt.get("cfg") or {})
         tier = str(ckpt.get("tier") or raw_cfg.get("tier") or "base")
         if raw_cfg:
@@ -213,6 +221,7 @@ def load_encoder_checkpoint(
         "step": int(ckpt.get("step", 0)),
         "arch_version": str(ckpt.get("arch_version") or getattr(model.cfg, "arch_version", "unknown")),
         "stage2_frozen_trunk": bool(ckpt.get("stage2_frozen_trunk", False)),
+        "loaded_from_ema": bool(ema_loaded),
         "param_counts": model.count_parameters(),
     }
     return model, meta
@@ -356,6 +365,12 @@ def extract_catalog_embeddings_torch(
     c2_arr = np.zeros((n_tracks, n_chunks, int(model.cfg.clap2_dim)), dtype=np.float16)
     mu_arr = np.zeros((n_tracks, n_chunks, int(model.cfg.mulan_dim)), dtype=np.float16)
     mert_arr = np.zeros((n_tracks, n_chunks, int(getattr(model.cfg, "mert_dim", 512))), dtype=np.float16) if is_v2 else None
+    has_acoustic_mrl = is_v2 and bool(getattr(model.cfg, "with_acoustic_mrl_head", False))
+    ac_mrl_arr = (
+        np.zeros((n_tracks, n_chunks, int(getattr(model.cfg, "acoustic_mrl_dim", 256))), dtype=np.float16)
+        if has_acoustic_mrl
+        else None
+    )
     mx_arr = np.zeros((n_tracks, n_chunks, int(model.cfg.compact_dim)), dtype=np.float16)
     st_arr = np.zeros((n_tracks, n_chunks, 4, int(model.cfg.compact_dim)), dtype=np.float16)
     sa_arr = np.zeros((n_tracks, n_chunks, 4), dtype=np.float16)
@@ -451,12 +466,14 @@ def extract_catalog_embeddings_torch(
             dy_np = out["dynamics_16"].detach().cpu().float().numpy()
             tj_np = out["trajectory"].detach().cpu().float().numpy()
             me_np = out["mert_emb"].detach().cpu().float().numpy() if (is_v2 and "mert_emb" in out) else None
+            ac_mrl_np = out["acoustic_mrl_emb"].detach().cpu().float().numpy() if (has_acoustic_mrl and "acoustic_mrl_emb" in out) else None
 
             with np.errstate(over="ignore"):
                 cf_f16 = cf_np.astype(np.float16)
                 c2_f16 = c2_np.astype(np.float16)
                 mu_f16 = mu_np.astype(np.float16)
                 me_f16 = me_np.astype(np.float16) if (mert_arr is not None and me_np is not None) else None
+                ac_mrl_f16 = ac_mrl_np.astype(np.float16) if (ac_mrl_arr is not None and ac_mrl_np is not None) else None
                 mx_f16 = sc_mean[:, 0].astype(np.float16)
                 st_f16 = sc_mean[:, 1:].astype(np.float16)
                 sa_f16 = sa_mean.astype(np.float16)
@@ -475,6 +492,8 @@ def extract_catalog_embeddings_torch(
             ]
             if me_f16 is not None:
                 batch_f16_heads.append(("mert_emb", me_f16))
+            if ac_mrl_f16 is not None:
+                batch_f16_heads.append(("acoustic_mrl_emb", ac_mrl_f16))
             for head_name, arr_f16 in batch_f16_heads:
                 if not np.isfinite(arr_f16).all():
                     bad_bi = np.where(~np.isfinite(arr_f16.reshape(len(batch), -1)).all(axis=1))[0]
@@ -492,6 +511,8 @@ def extract_catalog_embeddings_torch(
                 mu_arr[ti, ci] = mu_f16[bi]
                 if mert_arr is not None and me_f16 is not None:
                     mert_arr[ti, ci] = me_f16[bi]
+                if ac_mrl_arr is not None and ac_mrl_f16 is not None:
+                    ac_mrl_arr[ti, ci] = ac_mrl_f16[bi]
                 mx_arr[ti, ci] = mx_f16[bi]
                 st_arr[ti, ci] = st_f16[bi]
                 sa_arr[ti, ci] = sa_f16[bi]
@@ -524,6 +545,8 @@ def extract_catalog_embeddings_torch(
     }
     if mert_arr is not None:
         payload["mert_emb"] = mert_arr
+    if ac_mrl_arr is not None:
+        payload["acoustic_mrl_emb"] = ac_mrl_arr
     for head_name, arr in payload.items():
         if np.issubdtype(arr.dtype, np.floating) and not np.isfinite(arr).all():
             bad_ti = np.where(~np.isfinite(arr.reshape(n_tracks, -1)).all(axis=1))[0]
@@ -556,6 +579,7 @@ def build_encoder_views(
         dyn3 = np.asarray(d["dynamics"], dtype=np.float32)
         has_mert = "mert_emb" in d.files
         me3 = np.asarray(d["mert_emb"], dtype=np.float32) if has_mert else None
+        ac_mrl3 = np.asarray(d["acoustic_mrl_emb"], dtype=np.float32) if "acoustic_mrl_emb" in d.files else None
         cf3 = (
             np.asarray(d["cf_emb"], dtype=np.float32)[:, :, : int(mrl_dim)]
             if (include_cf and "cf_emb" in d.files)
@@ -606,6 +630,14 @@ def build_encoder_views(
         "stems_w": stems_w,
         "r_stems_w": compute_csls_hubness(stems_w, 20),
     }
+
+    if ac_mrl3 is not None:
+        ac_mrl_full = _l2_norm(ac_mrl3.mean(axis=1), axis=-1)
+        ac_d64 = _l2_norm(_l2_norm(ac_mrl3[:, :, : min(64, ac_mrl3.shape[-1])], axis=-1).mean(axis=1), axis=-1)
+        views["acoustic_mrl_d64"] = ac_d64
+        views["acoustic_mrl_d256"] = ac_mrl_full
+        health["acoustic_mrl_d64"] = check_embedding_health(ac_d64, raw_loudness=loud, seed=seed)
+        health["acoustic_mrl_d256"] = check_embedding_health(ac_mrl_full, raw_loudness=loud, seed=seed)
 
     if cf3 is not None:
         cf3_n = _l2_norm(cf3, axis=-1)

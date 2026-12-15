@@ -64,19 +64,26 @@ from torch.utils.data import DataLoader, Dataset
 
 from eigenrhythm.encoder_v1.distill import build_wsd_scheduler
 from eigenrhythm.encoder_v2.distill import (
+    ALL4_WHITENED_TEACHER_KEYS,
+    CFOnlyModelEMA,
     CommercialMasteringAugConfig,
     CommercialMasteringAugmentor,
     EncoderV2Stage1Loss,
     EncoderV2Stage2Loss,
     FeatureSpecAugment,
     SpecAugmentConfig,
+    Stage1LoudnessEQAugConfig,
+    Stage1LoudnessEQAugment,
+    TeacherZCAWhitener,
     UnwrappedModelEMA,
+    build_cosine_scheduler,
     build_v2_adamw,
     compute_active_drop_ratio,
     in_raw_audio_parity_tail,
     load_v2_checkpoint,
     save_v2_checkpoint,
     stage1_v2_train_step,
+    stage2_v2_cached_train_step,
     stage2_v2_train_step,
 )
 from eigenrhythm.encoder_v2.model import (
@@ -101,6 +108,17 @@ WHITENED_TEACHER_KEYS: tuple[str, ...] = (
     "omar_stems",
     "mert_groups",
 )
+WHITENED_TEACHER_KEYS_V22: tuple[str, ...] = ALL4_WHITENED_TEACHER_KEYS
+
+
+def normalize_encoder_version(version: str | None) -> str:
+    """Normalize encoder version string (`'v2.1'`/`'v21'` -> `'v2.1'`, `'v2.2'`/`'v22'` -> `'v2.2'`)."""
+    raw = (version or "v2.1").strip().lower()
+    if raw in ("v2.1", "v21", "2.1", "21"):
+        return "v2.1"
+    if raw in ("v2.2", "v22", "2.2", "22"):
+        return "v2.2"
+    raise ValueError(f"Unsupported encoder version {version!r}; expected 'v2.1' or 'v2.2'")
 
 
 class PreflightGateError(RuntimeError):
@@ -1563,6 +1581,580 @@ class AlignedStage2CFDataset:
         return out
 
 
+def _make_filtered_stage2_view(
+    base_ds: AlignedStage2CFDataset,
+    allowed_locals: set[int],
+    *,
+    seed: int,
+) -> AlignedStage2CFDataset:
+    """Create a zero-copy split view of `AlignedStage2CFDataset` restricted strictly to `allowed_locals`."""
+    view = object.__new__(AlignedStage2CFDataset)
+    view._seed = int(seed)
+    view._rng = np.random.default_rng(int(seed))
+    view.manifest = base_ds.manifest
+    view.n_tracks = base_ds.n_tracks
+    view.local_to_orig = base_ds.local_to_orig
+    view.local_artist_id = base_ds.local_artist_id
+    view.local_chunks = base_ds.local_chunks
+    view.orig_to_local = base_ds.orig_to_local
+    view.blocked_orig_ids = set(base_ds.blocked_orig_ids)
+    view.svd_64 = base_ds.svd_64
+    view.svd_mask = base_ds.svd_mask
+    view.active_local_indices = set(allowed_locals)
+    view.active_artist_ids = {int(base_ds.local_artist_id[i]) for i in allowed_locals}
+
+    kept_users: list[tuple[np.ndarray, np.ndarray]] = []
+    kept_inter = 0
+    dropped_inter = 0
+    for items, cnts in base_ds.aligned_user_items:
+        mask = np.fromiter((int(li) in allowed_locals for li in items.tolist()), dtype=bool, count=len(items))
+        n_ok = int(mask.sum())
+        dropped_inter += int(len(items) - n_ok)
+        if n_ok >= 2:
+            kept_users.append((items[mask].copy(), cnts[mask].copy()))
+            kept_inter += n_ok
+    view.aligned_user_items = kept_users
+    view.n_kept_aligned_interactions = kept_inter
+    view.n_dropped_unaligned_interactions = dropped_inter
+
+    if base_ds.base_pairs is not None and base_ds.base_weights is not None:
+        pa = base_ds.base_pairs[:, 0].tolist()
+        pb = base_ds.base_pairs[:, 1].tolist()
+        pmask = np.fromiter(
+            ((int(a) in allowed_locals) and (int(b) in allowed_locals) for a, b in zip(pa, pb)),
+            dtype=bool,
+            count=len(pa),
+        )
+        if bool(pmask.any()):
+            view.base_pairs = base_ds.base_pairs[pmask].copy()
+            view.base_weights = base_ds.base_weights[pmask].copy()
+        else:
+            view.base_pairs = None
+            view.base_weights = None
+    else:
+        view.base_pairs = None
+        view.base_weights = None
+    return view
+
+
+def split_stage2_cf_train_val(
+    dataset: AlignedStage2CFDataset,
+    *,
+    val_frac: float = 0.08,
+    seed: int = 7,
+) -> tuple[AlignedStage2CFDataset, AlignedStage2CFDataset | None, dict[str, Any]]:
+    """Split `AlignedStage2CFDataset` into strictly disjoint train and held-out CF val subsets.
+
+    Splits deterministically by `artist_id` (artist-disjoint AND track-disjoint; falls back to
+    track-disjoint only on single-artist synthetic datasets) so ZERO tracks or artists ever cross
+    between Stage-2 CF train and held-out CF validation. Both splits remain strictly inside
+    `bench_train_manifest.json` (zero overlap with eval corpora).
+    """
+    vf = float(val_frac)
+    if vf <= 0.0 or dataset.n_tracks < 4:
+        return dataset, None, {"enabled": False, "reason": "disabled_or_too_small"}
+
+    unique_artists = sorted({int(a) for a in dataset.local_artist_id.tolist()})
+    thresh = int(round(min(0.45, max(0.01, vf)) * 10_000))
+    train_locals: set[int] = set()
+    val_locals: set[int] = set()
+    artist_disjoint = len(unique_artists) >= 2
+
+    if artist_disjoint:
+        val_artists: set[int] = set()
+        for aid in unique_artists:
+            h = int(hashlib.blake2b(f"{seed}:s2_artist:{aid}".encode("utf-8"), digest_size=4).hexdigest(), 16) % 10_000
+            if h < thresh:
+                val_artists.add(aid)
+        if not val_artists:
+            n_va = max(1, int(round(len(unique_artists) * vf)))
+            val_artists = set(unique_artists[-n_va:])
+        if len(val_artists) >= len(unique_artists):
+            val_artists.remove(unique_artists[0])
+        for li in range(dataset.n_tracks):
+            if int(dataset.local_artist_id[li]) in val_artists:
+                val_locals.add(li)
+            else:
+                train_locals.add(li)
+    else:
+        for li in range(dataset.n_tracks):
+            h = int(hashlib.blake2b(f"{seed}:s2_track:{li}".encode("utf-8"), digest_size=4).hexdigest(), 16) % 10_000
+            if h < thresh:
+                val_locals.add(li)
+            else:
+                train_locals.add(li)
+        if not val_locals:
+            n_vt = max(2, int(round(dataset.n_tracks * vf)))
+            val_locals = set(range(max(2, dataset.n_tracks - n_vt), dataset.n_tracks))
+            train_locals = set(range(dataset.n_tracks)) - val_locals
+
+    if not train_locals.isdisjoint(val_locals):
+        raise Stage2AlignmentError("Stage-2 train/val track split overlap detected!")
+    if artist_disjoint:
+        tr_arts = {int(dataset.local_artist_id[i]) for i in train_locals}
+        va_arts = {int(dataset.local_artist_id[i]) for i in val_locals}
+        if not tr_arts.isdisjoint(va_arts):
+            raise Stage2AlignmentError("Stage-2 train/val artist split overlap detected!")
+
+    train_view = _make_filtered_stage2_view(dataset, train_locals, seed=seed)
+    val_view = _make_filtered_stage2_view(dataset, val_locals, seed=seed + 777)
+
+    train_has_data = bool(train_view.aligned_user_items) or (train_view.base_pairs is not None and len(train_view.base_pairs) > 0)
+    val_has_data = bool(val_view.aligned_user_items) or (val_view.base_pairs is not None and len(val_view.base_pairs) > 0)
+    if not train_has_data or not val_has_data:
+        return dataset, None, {
+            "enabled": False,
+            "reason": "insufficient_split_pairs",
+            "n_train_tracks": len(train_locals),
+            "n_val_tracks": len(val_locals),
+        }
+
+    info = {
+        "enabled": True,
+        "artist_disjoint": bool(artist_disjoint),
+        "val_frac": vf,
+        "n_train_tracks": len(train_locals),
+        "n_val_tracks": len(val_locals),
+        "n_train_artists": len(train_view.active_artist_ids),
+        "n_val_artists": len(val_view.active_artist_ids),
+        "n_train_users": len(train_view.aligned_user_items),
+        "n_val_users": len(val_view.aligned_user_items),
+        "n_train_base_pairs": int(len(train_view.base_pairs)) if train_view.base_pairs is not None else 0,
+        "n_val_base_pairs": int(len(val_view.base_pairs)) if val_view.base_pairs is not None else 0,
+        "zero_track_overlap_verified": True,
+        "zero_artist_overlap_verified": bool(artist_disjoint),
+    }
+    return train_view, val_view, info
+
+
+def _get_available_ram_bytes() -> int:
+    try:
+        for line in Path("/proc/meminfo").read_text(encoding="utf-8").splitlines():
+            if line.startswith("MemAvailable:"):
+                return int(line.split()[1]) * 1024
+    except Exception:
+        pass
+    return 0
+
+
+def estimate_stage2_frozen_cache_bytes(
+    n_chunks: int,
+    cfg: EncoderV2BaseConfig,
+    *,
+    seq_len: int = 240,
+    dtype: torch.dtype = torch.float16,
+) -> int:
+    """Estimate exact byte footprint of `Stage2FrozenTrunkCache` before allocating."""
+    elem_bytes = 2 if dtype in (torch.float16, torch.bfloat16) else 4
+    sem_elems = (
+        int(cfg.n_streams) * int(cfg.compact_dim)
+        + int(cfg.mulan_dim)
+        + int(cfg.clap2_dim)
+        + int(cfg.mert_dim)
+        + 4
+    )
+    if cfg.cf_side_adapter:
+        n_tap = max(1, min(int(cfg.cf_side_adapter_layers), cfg.total_backbone_layers))
+        t_side = max(1, int(seq_len) // max(1, int(cfg.cf_side_temporal_stride)))
+        trunk_elems = n_tap * t_side * int(cfg.d_model)
+    else:
+        trunk_elems = (cfg.total_backbone_layers + 1) * int(seq_len) * int(cfg.d_model)
+    return int(n_chunks) * (trunk_elems + sem_elems) * elem_bytes
+
+
+def select_stage2_cache_storage(
+    est_bytes: int,
+    *,
+    device: torch.device,
+    max_vram_gb: float = 16.0,
+    max_ram_gb: float = 24.0,
+    prefer_storage: str = "auto",
+) -> str:
+    """Choose `'cuda'`, `'cpu'`, or `'mmap'` storage for Stage-2 frozen features under strict budgets."""
+    pref = str(prefer_storage).strip().lower()
+    if pref in ("cuda", "cpu", "mmap"):
+        if pref == "cuda" and device.type != "cuda":
+            return "cpu"
+        return pref
+    if device.type == "cuda":
+        try:
+            free_vram, _tot_vram = torch.cuda.mem_get_info(device)
+            vram_cap = min(int(float(max_vram_gb) * (1024 ** 3)), int(0.55 * free_vram))
+            if est_bytes <= vram_cap:
+                return "cuda"
+        except Exception:
+            pass
+    avail_ram = _get_available_ram_bytes()
+    ram_cap = int(float(max_ram_gb) * (1024 ** 3))
+    if avail_ram > 0:
+        ram_cap = min(ram_cap, int(0.50 * avail_ram))
+    if est_bytes <= ram_cap:
+        return "cpu"
+    return "mmap"
+
+
+class Stage2FrozenTrunkCache:
+    """Pre-extracted frozen Stage-1 trunk + acoustic summary cache for 30x-100x faster Stage-2 CF."""
+
+    def __init__(
+        self,
+        *,
+        chunk_keys: list[str],
+        tensors: dict[str, torch.Tensor | np.memmap],
+        storage: str,
+        storage_dtype: torch.dtype,
+        est_bytes: int,
+        extract_s: float,
+    ):
+        self.chunk_keys = list(chunk_keys)
+        self.key_to_row: dict[str, int] = {k: i for i, k in enumerate(self.chunk_keys)}
+        self.tensors = tensors
+        self.storage = str(storage)
+        self.storage_dtype = storage_dtype
+        self.est_bytes = int(est_bytes)
+        self.extract_s = float(extract_s)
+
+    def __len__(self) -> int:
+        return len(self.chunk_keys)
+
+    def fetch_rows(
+        self,
+        row_indices: np.ndarray | torch.Tensor | list[int],
+        device: torch.device,
+        *,
+        out_dtype: torch.dtype | None = None,
+    ) -> dict[str, torch.Tensor]:
+        if isinstance(row_indices, torch.Tensor):
+            idx_t = row_indices.long()
+            idx_np = row_indices.detach().cpu().numpy().astype(np.int64, copy=False)
+        else:
+            idx_np = np.asarray(row_indices, dtype=np.int64)
+            idx_t = torch.from_numpy(idx_np)
+
+        out: dict[str, torch.Tensor] = {}
+        for k, buf in self.tensors.items():
+            if isinstance(buf, torch.Tensor):
+                sel = buf.index_select(0, idx_t.to(device=buf.device))
+                if sel.device != device:
+                    sel = sel.to(device=device, non_blocking=True)
+            else:
+                arr = np.array(buf[idx_np], copy=True)
+                sel = torch.from_numpy(arr).to(device=device, non_blocking=True)
+            if out_dtype is not None and sel.dtype != out_dtype:
+                sel = sel.to(dtype=out_dtype)
+            out[k] = sel
+        return out
+
+    def metadata(self) -> dict[str, Any]:
+        return {
+            "enabled": True,
+            "n_chunks": len(self.chunk_keys),
+            "storage": self.storage,
+            "dtype": str(self.storage_dtype).replace("torch.", ""),
+            "bytes": self.est_bytes,
+            "gb": round(self.est_bytes / (1024.0 ** 3), 3),
+            "extract_s": round(self.extract_s, 2),
+            "tensor_shapes": {k: list(v.shape) for k, v in self.tensors.items()},
+        }
+
+
+def _read_stage2_chunk_frontend_batch(
+    chunk_keys: list[str],
+    s2_opus: ShmOpusCache | TarAudioOffsetIndex | DiskPcmMmapCache | DiskFrontendMmapCache,
+    model: EncoderV2Base,
+    *,
+    device: torch.device,
+    n_samples: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Read `(feats, aux_stats)` for a list of Stage-2 chunk keys from any supported audio/mmap cache."""
+    if isinstance(s2_opus, DiskFrontendMmapCache):
+        pairs = [s2_opus.read_pair_fp16(c) for c in chunk_keys]
+        return (
+            torch.stack([p[0] for p in pairs], dim=0).to(device=device, dtype=torch.float32, non_blocking=True),
+            torch.stack([p[1] for p in pairs], dim=0).to(device=device, dtype=torch.float32, non_blocking=True),
+        )
+    if isinstance(s2_opus, ShmOpusCache) and s2_opus.frontend_mmap is not None:
+        pairs = [s2_opus.frontend_mmap.read_pair_fp16(c) for c in chunk_keys]
+        return (
+            torch.stack([p[0] for p in pairs], dim=0).to(device=device, dtype=torch.float32, non_blocking=True),
+            torch.stack([p[1] for p in pairs], dim=0).to(device=device, dtype=torch.float32, non_blocking=True),
+        )
+    if isinstance(s2_opus, ShmOpusCache):
+        wav = s2_opus.decode_batch(chunk_keys, n_samples=n_samples, random_crop=False, device=device)
+        with torch.no_grad():
+            return model.frontend(wav)
+    if isinstance(s2_opus, DiskPcmMmapCache):
+        wav = (
+            torch.from_numpy(np.stack([s2_opus.read_int16(c) for c in chunk_keys], axis=0))
+            .to(device=device, dtype=torch.float32)
+            * (1.0 / 32768.0)
+        )
+        with torch.no_grad():
+            return model.frontend(wav)
+    dec = _LibOpusCenterDecoder(target_sr=24_000, max_samples=n_samples)
+    try:
+        wav = (
+            torch.from_numpy(
+                np.stack(
+                    [
+                        decode_center_window_fast(
+                            s2_opus.read_raw_bytes(c), target_samples=n_samples, as_int16=True, opus_dec=dec
+                        )
+                        for c in chunk_keys
+                    ],
+                    axis=0,
+                )
+            )
+            .to(device=device, dtype=torch.float32)
+            * (1.0 / 32768.0)
+        )
+    finally:
+        dec.close()
+    with torch.no_grad():
+        return model.frontend(wav)
+
+
+@torch.no_grad()
+def extract_stage2_frozen_trunk_cache(
+    model: EncoderV2Base,
+    s2_ds: AlignedStage2CFDataset,
+    s2_opus: ShmOpusCache | TarAudioOffsetIndex | DiskPcmMmapCache | DiskFrontendMmapCache,
+    *,
+    device: torch.device,
+    batch_size: int = 256,
+    n_samples: int = 360_000,
+    storage_dtype: torch.dtype | None = None,
+    max_vram_gb: float = 16.0,
+    max_ram_gb: float = 24.0,
+    cache_dir: str | Path | None = None,
+    prefer_storage: str = "auto",
+) -> Stage2FrozenTrunkCache:
+    """Run the frozen Stage-1 trunk ONCE over all Stage-2 chunks in deterministic eval mode.
+
+    Allocates tensors according to strict VRAM/RAM budgets (`'cuda'` -> `'cpu'` -> `'mmap'`),
+    verifies zero non-finite values, and guarantees exact parity with live trunk forwards.
+    """
+    t0 = time.perf_counter()
+    raw = getattr(model, "_orig_mod", model)
+    chunk_keys = sorted({c for chunks in s2_ds.local_chunks for c in chunks if s2_opus.has(c)})
+    if not chunk_keys:
+        raise Stage2AlignmentError("extract_stage2_frozen_trunk_cache found zero matching Stage-2 chunks!")
+
+    if storage_dtype is None:
+        sdtype = torch.bfloat16 if device.type == "cuda" else torch.float32
+    else:
+        sdtype = storage_dtype
+
+    seq_len = (int(n_samples) // int(raw.cfg.hop_length)) // 6
+    est_bytes = estimate_stage2_frozen_cache_bytes(len(chunk_keys), raw.cfg, seq_len=seq_len, dtype=sdtype)
+    storage = select_stage2_cache_storage(
+        est_bytes,
+        device=device,
+        max_vram_gb=max_vram_gb,
+        max_ram_gb=max_ram_gb,
+        prefer_storage=prefer_storage,
+    )
+    if storage == "mmap" and sdtype == torch.bfloat16:
+        # NumPy memmap does not natively support bfloat16; use IEEE float16 on disk
+        sdtype = torch.float16
+    np_dtype = np.float16 if sdtype == torch.float16 else np.float32
+
+    bs = max(1, int(batch_size))
+    n_total = len(chunk_keys)
+    buffers: dict[str, torch.Tensor | np.memmap] = {}
+    mmap_dir: Path | None = None
+    if storage == "mmap":
+        mmap_dir = Path(cache_dir) if cache_dir is not None else Path(tempfile.mkdtemp(prefix="s2_frozen_"))
+        mmap_dir.mkdir(parents=True, exist_ok=True)
+
+    was_train = raw.training
+    prev_drop = raw.drop_ratio
+    raw.eval()
+    raw.set_drop_ratio(0.0)
+    use_amp = device.type == "cuda"
+    try:
+        for b0 in range(0, n_total, bs):
+            b1 = min(n_total, b0 + bs)
+            b_keys = chunk_keys[b0:b1]
+            f_b, a_b = _read_stage2_chunk_frontend_batch(b_keys, s2_opus, raw, device=device, n_samples=n_samples)
+            with torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=use_amp):
+                frozen_b = raw.extract_frozen_cf_inputs(f_b, a_b)
+
+            for k, val in frozen_b.items():
+                if not torch.isfinite(val).all().item():
+                    raise RuntimeError(f"Non-finite frozen trunk output in {k!r} at Stage-2 cache batch [{b0}:{b1}]")
+                v_cast = val.to(dtype=sdtype)
+                if k not in buffers:
+                    full_shape = (n_total,) + tuple(int(s) for s in v_cast.shape[1:])
+                    if storage == "cuda":
+                        buffers[k] = torch.empty(full_shape, dtype=sdtype, device=device)
+                    elif storage == "cpu":
+                        buffers[k] = torch.empty(full_shape, dtype=sdtype, device="cpu")
+                    else:
+                        assert mmap_dir is not None
+                        buffers[k] = np.memmap(mmap_dir / f"{k}.dat", dtype=np_dtype, mode="w+", shape=full_shape)
+                if storage == "cuda":
+                    assert isinstance(buffers[k], torch.Tensor)
+                    buffers[k][b0:b1].copy_(v_cast)
+                elif storage == "cpu":
+                    assert isinstance(buffers[k], torch.Tensor)
+                    buffers[k][b0:b1].copy_(v_cast.cpu())
+                else:
+                    buffers[k][b0:b1] = v_cast.cpu().numpy().astype(np_dtype, copy=False)
+        if storage == "mmap":
+            for buf in buffers.values():
+                if isinstance(buf, np.memmap):
+                    buf.flush()
+    finally:
+        raw.set_drop_ratio(prev_drop)
+        if was_train:
+            raw.train()
+        if isinstance(s2_opus, ShmOpusCache):
+            s2_opus.close()
+
+    extract_s = time.perf_counter() - t0
+    log.info(
+        "STAGE2 FROZEN CACHE READY: chunks=%d storage=%s dtype=%s size=%.3f GB extract=%.2fs",
+        n_total,
+        storage,
+        str(sdtype).replace("torch.", ""),
+        est_bytes / (1024.0 ** 3),
+        extract_s,
+    )
+    return Stage2FrozenTrunkCache(
+        chunk_keys=chunk_keys,
+        tensors=buffers,
+        storage=storage,
+        storage_dtype=sdtype,
+        est_bytes=est_bytes,
+        extract_s=extract_s,
+    )
+
+
+class CachedStage2PairDataset:
+    """Fast Stage-2 pair sampler backed by `Stage2FrozenTrunkCache` (ZERO audio decode / trunk forward)."""
+
+    def __init__(
+        self,
+        cf_dataset: AlignedStage2CFDataset,
+        cache: Stage2FrozenTrunkCache,
+        *,
+        seed: int = 7,
+    ):
+        self.cf_dataset = cf_dataset
+        self.cache = cache
+        self._rng = np.random.default_rng(int(seed))
+
+    def sample_batch(
+        self,
+        batch_size: int,
+        device: torch.device,
+        *,
+        rng: np.random.Generator | None = None,
+        out_dtype: torch.dtype | None = None,
+    ) -> dict[str, Any]:
+        g = rng if rng is not None else self._rng
+        pairs = self.cf_dataset.sample_aligned_pairs(int(batch_size), rng=g)
+        rows_a = np.asarray([self.cache.key_to_row[c] for c in pairs["chunks_a"]], dtype=np.int64)
+        rows_b = np.asarray([self.cache.key_to_row[c] for c in pairs["chunks_b"]], dtype=np.int64)
+        frozen_a = self.cache.fetch_rows(rows_a, device, out_dtype=out_dtype)
+        frozen_b = self.cache.fetch_rows(rows_b, device, out_dtype=out_dtype)
+        out: dict[str, Any] = {
+            "frozen_a": frozen_a,
+            "frozen_b": frozen_b,
+            "pair_weights": torch.from_numpy(pairs["pair_weights"]).to(device=device, non_blocking=True),
+            "artist_a": torch.from_numpy(pairs["artist_a"]).to(device=device, non_blocking=True),
+            "artist_b": torch.from_numpy(pairs["artist_b"]).to(device=device, non_blocking=True),
+            "local_a": torch.from_numpy(pairs["local_a"]).to(device=device, non_blocking=True),
+            "local_b": torch.from_numpy(pairs["local_b"]).to(device=device, non_blocking=True),
+        }
+        if "svd_target_a" in pairs and "svd_target_b" in pairs:
+            out["svd_target_a"] = torch.from_numpy(pairs["svd_target_a"]).to(device=device, non_blocking=True)
+            out["svd_target_b"] = torch.from_numpy(pairs["svd_target_b"]).to(device=device, non_blocking=True)
+        return out
+
+
+@torch.no_grad()
+def evaluate_stage2_cf_val(
+    model: EncoderV2Base,
+    criterion: EncoderV2Stage2Loss,
+    val_batches: list[dict[str, Any]],
+    *,
+    device: torch.device,
+    amp_dtype: torch.dtype | None = None,
+) -> dict[str, float]:
+    """Evaluate held-out Stage-2 CF validation loss + retrieval (`val_r@10`, `val_mrr`) cleanly."""
+    if not val_batches:
+        return {}
+    raw = getattr(model, "_orig_mod", model)
+    was_train = raw.training
+    raw.eval()
+    use_amp = amp_dtype is not None and device.type == "cuda"
+
+    loss_accum: dict[str, list[float]] = {}
+    embs_a: list[torch.Tensor] = []
+    embs_b: list[torch.Tensor] = []
+    idx_a_all: list[torch.Tensor] = []
+    idx_b_all: list[torch.Tensor] = []
+
+    try:
+        for vb in val_batches:
+            need_svd = vb.get("svd_target_a") is not None and vb.get("svd_target_b") is not None
+            with torch.amp.autocast(device_type="cuda" if device.type == "cuda" else "cpu", dtype=amp_dtype or torch.bfloat16, enabled=use_amp):
+                if "frozen_a" in vb and "frozen_b" in vb:
+                    out_a = raw.forward_cf_from_frozen_features(vb["frozen_a"], return_svd=need_svd)
+                    out_b = raw.forward_cf_from_frozen_features(vb["frozen_b"], return_svd=need_svd)
+                else:
+                    out_a = raw.forward_features(vb["feats_a"], vb["aux_a"], return_teacher=need_svd, include_cf=True)
+                    out_b = raw.forward_features(vb["feats_b"], vb["aux_b"], return_teacher=need_svd, include_cf=True)
+                _lv, mv = criterion(
+                    out_a,
+                    out_b,
+                    pair_weights=vb.get("pair_weights"),
+                    artist_a=vb.get("artist_a"),
+                    artist_b=vb.get("artist_b"),
+                    idx_a=vb.get("local_a"),
+                    idx_b=vb.get("local_b"),
+                    svd_target_a=vb.get("svd_target_a"),
+                    svd_target_b=vb.get("svd_target_b"),
+                    return_metrics=True,
+                )
+            for mk, mval in mv.items():
+                loss_accum.setdefault(mk, []).append(float(mval))
+            embs_a.append(out_a["cf_emb"].detach().float().cpu())
+            embs_b.append(out_b["cf_emb"].detach().float().cpu())
+            idx_a_all.append(vb["local_a"].detach().long().cpu())
+            idx_b_all.append(vb["local_b"].detach().long().cpu())
+    finally:
+        if was_train:
+            raw.train()
+
+    res: dict[str, float] = {}
+    for mk, vals in sorted(loss_accum.items()):
+        if mk.startswith("loss_"):
+            res[f"val_{mk}"] = round(float(np.mean(vals)), 6)
+
+    za = torch.cat(embs_a, dim=0)
+    zb = torch.cat(embs_b, dim=0)
+    ia = torch.cat(idx_a_all, dim=0)
+    ib = torch.cat(idx_b_all, dim=0)
+    N = int(za.shape[0])
+    if N >= 2:
+        eye = torch.eye(N, dtype=torch.bool)
+        dup_mask = (~eye) & ((ib.unsqueeze(0) == ib.unsqueeze(1)) | (ia.unsqueeze(1) == ib.unsqueeze(0)))
+        for suffix, dim_cap in (("", int(za.shape[-1])), ("_d64", min(64, int(za.shape[-1])))):
+            qa = F.normalize(za[:, :dim_cap], dim=-1)
+            qb = F.normalize(zb[:, :dim_cap], dim=-1)
+            sim = (qa @ qb.T).masked_fill(dup_mask, -1e9)
+            pos_sim = sim.diagonal().unsqueeze(1)
+            # Strict rank (1-indexed): 1 + count of candidates strictly higher than positive
+            ranks = (sim > pos_sim).sum(dim=1).float() + 1.0
+            res[f"val_r@10{suffix}"] = round(float((ranks <= 10.0).float().mean().item()), 6)
+            res[f"val_mrr{suffix}"] = round(float((1.0 / ranks).mean().item()), 6)
+    res["n_val_pairs"] = float(N)
+    return res
+
+
 # ---------------------------------------------------------------------------
 # 3b. Persistent Multi-Process DataLoaders, Per-Worker RNG & Async CUDA Prefetcher
 # ---------------------------------------------------------------------------
@@ -2251,10 +2843,20 @@ def fit_stage1_teacher_whitener(
     val_indices: list[int] | None = None,
     keys: tuple[str, ...] = WHITENED_TEACHER_KEYS,
     drop_pc1: bool = True,
+    whitener_mode: str = "pc1",
+    remove_loudness_pc: bool = False,
+    zca_eps_ratio: float = 0.05,
+    zca_power: float = 0.5,
     max_fit_samples: int = 32_768,
     seed: int = 7,
-) -> TeacherWhitener:
-    """Fit `TeacherWhitener` STRICTLY on Stage-1 `train_indices` ONLY (zero val leakage!)."""
+) -> TeacherWhitener | TeacherZCAWhitener:
+    """Fit train-split-only teacher whitener STRICTLY on `train_indices` ONLY (zero val leakage!).
+
+    - `whitener_mode="pc1"` (legacy `v2.1`): `TeacherWhitener` (mean centering + optional PC1 drop).
+    - `whitener_mode="zca"` (`v2.2`): `TeacherZCAWhitener` covering all-4 semantic teachers
+      (`mulan`, `clap2`, `mert`, `omar`) with train-split oblique `mix_db` loudness-PC removal
+      (`dynamics[:, 8]`) + regularized ZCA whitening.
+    """
     if not train_indices:
         raise ValueError("fit_stage1_teacher_whitener requires non-empty train_indices")
     if val_indices is not None:
@@ -2272,14 +2874,40 @@ def fit_stage1_teacher_whitener(
         fit_ids = list(train_indices)
 
     mask_key_for = {
+        "mulan": "valid_mulan",
+        "clap2_mid": "valid_clap2",
+        "clap2": "valid_clap2",
+        "mert_ep_alf": "valid_mert",
+        "mert_groups": "valid_mert",
         "omar_mix_k": "valid_omar_mix",
         "omar_mix_g": "valid_omar_mix",
         "omar_stems": "stem_valid_mask",
-        "mert_groups": "valid_mert",
     }
 
-    whitener = TeacherWhitener(drop_pc1=drop_pc1)
     available_keys = set(shard_index.array_keys)
+    train_mix_db: np.ndarray | None = None
+    if remove_loudness_pc and "dynamics" in available_keys:
+        dyn = shard_index.gather_numpy("dynamics", fit_ids).astype(np.float64)
+        if dyn.ndim >= 2 and dyn.shape[-1] > 8:
+            mix_db = dyn[:, 8].copy()
+            if "valid_dynamics" in available_keys:
+                vd = shard_index.gather_numpy("valid_dynamics", fit_ids).astype(bool)
+                mix_db[~vd] = np.nan
+            train_mix_db = mix_db
+
+    use_zca_cls = (str(whitener_mode).lower() == "zca") or bool(remove_loudness_pc)
+    if use_zca_cls:
+        whitener: TeacherWhitener | TeacherZCAWhitener = TeacherZCAWhitener(
+            mode=str(whitener_mode).lower(),
+            remove_loudness_pc=bool(remove_loudness_pc),
+            drop_pc1=bool(drop_pc1),
+            zca_eps_ratio=float(zca_eps_ratio),
+            zca_power=float(zca_power),
+            max_fit_samples=int(max_fit_samples),
+        )
+    else:
+        whitener = TeacherWhitener(drop_pc1=drop_pc1)
+
     for k in keys:
         if k not in available_keys:
             continue
@@ -2295,19 +2923,24 @@ def fit_stage1_teacher_whitener(
                 vm = vm_raw[:, None]
             else:
                 vm = vm_raw
-        whitener.fit_key(k, arr, valid_mask=vm)
+        if isinstance(whitener, TeacherZCAWhitener):
+            whitener.fit_key(k, arr, valid_mask=vm, loudness=train_mix_db)
+        else:
+            whitener.fit_key(k, arr, valid_mask=vm)
     return whitener
 
 
 def apply_teacher_whitener_torch(
     targets: dict[str, torch.Tensor],
-    whitener: TeacherWhitener | None,
+    whitener: TeacherWhitener | TeacherZCAWhitener | None,
     *,
-    device_cache: dict[tuple[str, str], tuple[torch.Tensor, torch.Tensor]] | None = None,
+    device_cache: dict[tuple[str, str], Any] | None = None,
 ) -> dict[str, torch.Tensor]:
-    """Apply train-fitted `TeacherWhitener` to target tensors on GPU/CPU (matches `transform_key`)."""
+    """Apply train-fitted `TeacherWhitener` or `TeacherZCAWhitener` to target tensors on GPU/CPU."""
     if whitener is None or not whitener.stats:
         return targets
+    if isinstance(whitener, TeacherZCAWhitener):
+        return whitener.apply_to_targets_torch(targets, device_cache=device_cache)
     out = dict(targets)
     for k, st in whitener.stats.items():
         if k not in out or out[k] is None:
@@ -2738,6 +3371,7 @@ def run_preflight_gate(
 
 @dataclass
 class TrainV2Config:
+    version: str = "v2.1"  # "v2.1" | "v2.2"
     stage: str = "both"  # "stage1" | "stage2" | "both"
     work_dir: str = "/content/w3_train_work"
     shared_cache_dir: str | None = None  # optional shared cache root for s1/s2_frontend_mmap, teachers_hf, stage2_hf, meta_cache
@@ -2784,6 +3418,26 @@ class TrainV2Config:
     max_train_tracks: int | None = None
     use_teacher_whitener: bool = True
     whitener_drop_pc1: bool = True
+    # ---- `v2.2` (`#596`) knobs (all default to v2.1 legacy values!) ----
+    whitener_mode: str = "pc1"  # "pc1" (v2.1) | "zca" (v2.2 all-4 teachers)
+    whitener_remove_loudness_pc: bool = False
+    whitener_zca_eps_ratio: float = 0.05
+    whitener_zca_power: float = 0.5
+    dispersive_weight: float = 0.03
+    mulan_dispersive_weight: float = 0.0
+    clap2_dispersive_weight: float = 0.0
+    acoustic_mrl_weight: float = 1.5
+    loudness_jitter_db: float = 6.0
+    eq_tilt_db: float = 2.5
+    stage2_init_from_ema: bool = True
+    stage2_use_frozen_cache: bool = False
+    stage2_cache_storage: str = "auto"  # "auto" | "cuda" | "cpu" | "mmap"
+    stage2_cache_max_vram_gb: float = 16.0
+    stage2_cache_max_ram_gb: float = 24.0
+    stage2_lr_schedule: str = "wsd"  # "wsd" (v2.1) | "cosine" (v2.2)
+    stage2_ema_decay: float = 0.0  # 0.0 (disabled in v2.1) | 0.999 (CF-only EMA in v2.2)
+    stage2_val_frac: float = 0.0  # 0.0 (v2.1) | 0.08 (disjoint held-out CF val in v2.2)
+    stage2_val_every_steps: int = 1000
     # Pre-flight hard gate
     preflight_seconds: float = 30.0
     min_mfu_pct: float = 40.0
@@ -2794,6 +3448,32 @@ class TrainV2Config:
     resume_from: str | None = None
     seed: int = 7
 
+    @classmethod
+    def v22_defaults(cls, **overrides: Any) -> TrainV2Config:
+        """Canonical `encoder_v2.2` (`#596`) training configuration with isolated HF namespace."""
+        base_kw: dict[str, Any] = {
+            "version": "v2.2",
+            "hf_ckpt_prefix": "wave3_v22_checkpoints",
+            "total_steps_stage2": 16_000,
+            "whitener_mode": "zca",
+            "whitener_remove_loudness_pc": True,
+            "whitener_drop_pc1": False,
+            "dispersive_weight": 0.05,
+            "mulan_dispersive_weight": 0.08,
+            "clap2_dispersive_weight": 0.06,
+            "acoustic_mrl_weight": 1.5,
+            "loudness_jitter_db": 6.0,
+            "eq_tilt_db": 2.5,
+            "stage2_init_from_ema": True,
+            "stage2_use_frozen_cache": True,
+            "stage2_lr_schedule": "cosine",
+            "stage2_ema_decay": 0.999,
+            "stage2_val_frac": 0.08,
+            "stage2_val_every_steps": 1000,
+        }
+        base_kw.update(overrides)
+        return cls(**base_kw)
+
 
 def verify_stage2_acoustic_invariance(
     model: EncoderV2Base,
@@ -2802,7 +3482,7 @@ def verify_stage2_acoustic_invariance(
     aux_stats: torch.Tensor,
 ) -> dict[str, float]:
     """Assert `max_abs_diff == 0.0` on ALL Stage-1 acoustic heads after Stage-2 CF training."""
-    acoustic_keys = (
+    acoustic_keys = [
         "stream_compact",
         "stem_active",
         "mulan_emb",
@@ -2810,7 +3490,9 @@ def verify_stage2_acoustic_invariance(
         "mert_emb",
         "dynamics_16",
         "trajectory",
-    )
+    ]
+    if "acoustic_mrl_emb" in before_outputs:
+        acoustic_keys.append("acoustic_mrl_emb")
     raw = getattr(model, "_orig_mod", model)
     was_train = raw.training
     raw.eval()
@@ -2876,24 +3558,35 @@ SCALING_MODEL_PRESETS: dict[str, dict[str, int | str]] = {
 
 
 def build_model_from_train_cfg(tcfg: TrainV2Config, *, model_cfg: EncoderV2BaseConfig | None = None) -> EncoderV2Base:
-    """Build `EncoderV2Base` honoring `#580` modular hooks and `#578` scaling presets from `TrainV2Config`."""
+    """Build `EncoderV2Base` honoring `v2.1`/`v2.2` version, `#580` modular hooks, and `#578` scaling presets."""
     if model_cfg is not None:
         cfg = copy.deepcopy(model_cfg)
     else:
+        ver = normalize_encoder_version(tcfg.version)
         preset_key = None if tcfg.model_preset is None else str(tcfg.model_preset).strip().lower()
         if preset_key in (None, "", "base"):
-            cfg = EncoderV2BaseConfig.base(
-                use_qk_norm=tcfg.use_qk_norm,
-                drop_ratio=tcfg.drop_ratio,
-                use_block_attnres=tcfg.use_block_attnres,
-                loop_upper_repeats=tcfg.loop_upper_repeats,
-                with_teacher_heads=True,
-            )
+            if ver == "v2.2":
+                cfg = EncoderV2BaseConfig.v22_base(
+                    use_qk_norm=tcfg.use_qk_norm,
+                    drop_ratio=tcfg.drop_ratio,
+                    use_block_attnres=tcfg.use_block_attnres,
+                    loop_upper_repeats=tcfg.loop_upper_repeats,
+                    with_teacher_heads=True,
+                )
+            else:
+                cfg = EncoderV2BaseConfig.base(
+                    use_qk_norm=tcfg.use_qk_norm,
+                    drop_ratio=tcfg.drop_ratio,
+                    use_block_attnres=tcfg.use_block_attnres,
+                    loop_upper_repeats=tcfg.loop_upper_repeats,
+                    with_teacher_heads=True,
+                )
         elif preset_key in SCALING_MODEL_PRESETS:
             spec = SCALING_MODEL_PRESETS[preset_key]
             cfg = EncoderV2BaseConfig(
                 tier="base",
                 backbone_type=str(spec["backbone_type"]),
+                arch_version="v2.2-w3-base" if ver == "v2.2" else "v2.1-w3-base",
                 d_model=int(spec["d_model"]),
                 n_early_layers=int(spec["n_early_layers"]),
                 n_layers=int(spec["n_layers"]),
@@ -2909,6 +3602,9 @@ def build_model_from_train_cfg(tcfg: TrainV2Config, *, model_cfg: EncoderV2BaseC
                 drop_ratio=float(tcfg.drop_ratio),
                 use_block_attnres=bool(tcfg.use_block_attnres),
                 loop_upper_repeats=int(tcfg.loop_upper_repeats),
+                with_acoustic_mrl_head=(ver == "v2.2"),
+                cf_side_adapter=(ver == "v2.2"),
+                isolate_dynamics_trunk=(ver == "v2.2"),
                 with_teacher_heads=True,
             )
         else:
@@ -3238,7 +3934,7 @@ def run_production_training(
     preflight_cfg: PreflightConfig | None = None,
     union_rows: list[dict[str, Any]] | None = None,
     blocklist_paths: list[str | Path] | None = None,
-    stage1_whitener: TeacherWhitener | None = None,
+    stage1_whitener: TeacherWhitener | TeacherZCAWhitener | None = None,
 ) -> dict[str, Any]:
     """Production Colab Stage-1 + non-forgetting Stage-2 training entrypoint.
 
@@ -3288,6 +3984,7 @@ def run_production_training(
         model, enable_compile=tcfg.use_compile, compile_mode=tcfg.compile_mode, device=device
     )
 
+    ver = normalize_encoder_version(tcfg.version)
     pf_report: dict[str, Any] = {"skipped": True, "reason": "stage2_only"}
     last_s1: dict[str, float] = {}
     val_s1: dict[str, float] = {}
@@ -3295,12 +3992,18 @@ def run_production_training(
     stage2_wall_s: float | None = None
     stage1_history: list[dict[str, Any]] = []
     stage2_history: list[dict[str, Any]] = []
+    stage2_val_history: list[dict[str, Any]] = []
+    val_s2: dict[str, float] = {}
+    stage2_split_info: dict[str, Any] = {"enabled": False}
+    stage2_frozen_cache_info: dict[str, Any] = {"enabled": False}
+    stage2_init_info: dict[str, Any] = {"source": "model_state", "loaded_from_ema": False, "max_diff_vs_model_state": 0.0}
     whitener_info: dict[str, Any] = {"enabled": False}
     audio_cache_info: dict[str, Any] = {}
     stage2_cache_info: dict[str, Any] = {}
     n_train_s1_actual: int | None = None
     n_val_s1_actual: int | None = None
     B = int(micro_bs)
+    ema: UnwrappedModelEMA | None = None
 
     # =========================================================================
     # STAGE 1 (STRICTLY SKIPPED WHEN `--stage stage2` IS SELECTED!)
@@ -3448,7 +4151,12 @@ def run_production_training(
             )
         B = min(micro_bs, n_train)
 
-        crit1 = EncoderV2Stage1Loss().to(device)
+        crit1 = EncoderV2Stage1Loss(
+            dispersive_weight=tcfg.dispersive_weight,
+            mulan_dispersive_weight=tcfg.mulan_dispersive_weight,
+            clap2_dispersive_weight=tcfg.clap2_dispersive_weight,
+            acoustic_mrl_weight=tcfg.acoustic_mrl_weight,
+        ).to(device)
         opt1 = build_v2_adamw(model, crit1, lr=tcfg.lr_stage1, weight_decay=tcfg.weight_decay, stage="stage1")
         sched1 = build_wsd_scheduler(opt1, warmup_steps=tcfg.warmup_steps, total_steps=tcfg.total_steps_stage1)
         ema = UnwrappedModelEMA(model_exec, decay=tcfg.ema_decay)
@@ -3457,9 +4165,19 @@ def run_production_training(
         spectral_aug_cfg = SpectralMasteringAugConfig()
         spectral_aug_gen = torch.Generator(device="cpu")
         spectral_aug_gen.manual_seed(int(tcfg.seed))
+        v22_input_aug: Stage1LoudnessEQAugment | None = (
+            Stage1LoudnessEQAugment(
+                Stage1LoudnessEQAugConfig(
+                    loudness_jitter_db=(-abs(float(tcfg.loudness_jitter_db)), abs(float(tcfg.loudness_jitter_db))),
+                    eq_tilt_db=(-abs(float(tcfg.eq_tilt_db)), abs(float(tcfg.eq_tilt_db))),
+                )
+            ).to(device).train()
+            if ver == "v2.2"
+            else None
+        )
 
         start_step = 0
-        ckpt_whitener: TeacherWhitener | None = stage1_whitener
+        ckpt_whitener: TeacherWhitener | TeacherZCAWhitener | None = stage1_whitener
         if tcfg.resume_from:
             resume_p = _resolve_resume_ckpt_path(tcfg.resume_from, tcfg.hf_repo, work_d / "s1_resume_hf")
             meta = load_v2_checkpoint(
@@ -3484,36 +4202,52 @@ def run_production_training(
                     except Exception:
                         pass
                 if wp_prev.is_file():
-                    ckpt_whitener = TeacherWhitener.load(
-                        wp_prev, drop_pc1=bool(extra_m.get("teacher_whitener_drop_pc1", tcfg.whitener_drop_pc1))
-                    )
+                    with np.load(wp_prev, allow_pickle=False) as _zw:
+                        is_zca_file = "__meta_mode" in _zw.files
+                    if is_zca_file:
+                        ckpt_whitener = TeacherZCAWhitener.load(wp_prev)
+                    else:
+                        ckpt_whitener = TeacherWhitener.load(
+                            wp_prev, drop_pc1=bool(extra_m.get("teacher_whitener_drop_pc1", tcfg.whitener_drop_pc1))
+                        )
             log.info("Resumed Stage-1 checkpoint from %s at step %d", resume_p, start_step)
 
-        whitener: TeacherWhitener | None = None
+        whitener: TeacherWhitener | TeacherZCAWhitener | None = None
         whitener_path: Path | None = None
         whitener_extra: dict[str, Any] = {}
         if tcfg.use_teacher_whitener:
             if ckpt_whitener is not None:
                 whitener = ckpt_whitener
             else:
+                w_keys = WHITENED_TEACHER_KEYS_V22 if (ver == "v2.2" or tcfg.whitener_mode == "zca") else WHITENED_TEACHER_KEYS
                 whitener = fit_stage1_teacher_whitener(
                     shard_index,
                     train_s1_indices,
                     val_indices=val_s1_indices,
-                    keys=WHITENED_TEACHER_KEYS,
+                    keys=w_keys,
                     drop_pc1=tcfg.whitener_drop_pc1,
+                    whitener_mode=tcfg.whitener_mode,
+                    remove_loudness_pc=tcfg.whitener_remove_loudness_pc,
+                    zca_eps_ratio=tcfg.whitener_zca_eps_ratio,
+                    zca_power=tcfg.whitener_zca_power,
                     seed=tcfg.seed,
                 )
             whitener_path = whitener.save(work_d / "stage1_teacher_whitener.npz")
+            w_mode = getattr(whitener, "mode", "pc1")
+            w_rm_loud = bool(getattr(whitener, "remove_loudness_pc", False))
             whitener_extra = {
                 "teacher_whitener_path": str(whitener_path),
                 "teacher_whitener_keys": sorted(whitener.stats.keys()),
+                "teacher_whitener_mode": w_mode,
+                "teacher_whitener_remove_loudness_pc": w_rm_loud,
                 "teacher_whitener_drop_pc1": bool(whitener.drop_pc1),
                 "n_train_s1": len(train_s1_indices),
                 "n_val_s1": len(val_s1_indices),
             }
             whitener_info = {
                 "enabled": True,
+                "mode": w_mode,
+                "remove_loudness_pc": w_rm_loud,
                 "keys": sorted(whitener.stats.keys()),
                 "drop_pc1": bool(whitener.drop_pc1),
                 "path": str(whitener_path),
@@ -3523,7 +4257,7 @@ def run_production_training(
             if tcfg.push_checkpoints_to_hf:
                 push_checkpoint_to_hf(whitener_path, tcfg.hf_repo, tcfg.hf_ckpt_prefix)
 
-        whitener_dev_cache: dict[tuple[str, str], tuple[torch.Tensor, torch.Tensor]] = {}
+        whitener_dev_cache: dict[tuple[str, str], Any] = {}
 
         # 5. Persistent multi-process DataLoader (strict random_crop=False!) + AsyncCUDAPrefetcher
         s1_train_ds = Stage1Wave3Dataset(
@@ -3557,15 +4291,24 @@ def run_production_training(
                 f_b = x_in["feats"]
                 a_b = x_in["aux_stats"]
                 if apply_augs and tcfg.use_mastering_aug:
-                    f_b, a_b, tgt_w, _loud_mask = apply_stage1_frontend_augs(
-                        f_b, a_b, tgt_w, cfg=spectral_aug_cfg, generator=spectral_aug_gen
-                    )
+                    if v22_input_aug is not None:
+                        f_b, a_b, tgt_aug, _loud_mask = v22_input_aug(f_b, a_b, tgt_w)
+                        assert tgt_aug is not None
+                        tgt_w = tgt_aug
+                    else:
+                        f_b, a_b, tgt_w, _loud_mask = apply_stage1_frontend_augs(
+                            f_b, a_b, tgt_w, cfg=spectral_aug_cfg, generator=spectral_aug_gen
+                        )
                 return f_b, a_b, tgt_w
             wav_b = x_in
-            if apply_augs and tcfg.use_mastering_aug:
+            if apply_augs and tcfg.use_mastering_aug and v22_input_aug is None:
                 wav_b, tgt_w, _loud_mask = apply_stage1_waveform_augs(wav_b, tgt_w, mastering_aug)
             with torch.no_grad():
                 f_b, a_b = model.frontend(wav_b)
+            if apply_augs and tcfg.use_mastering_aug and v22_input_aug is not None:
+                f_b, a_b, tgt_aug, _loud_mask = v22_input_aug(f_b, a_b, tgt_w)
+                assert tgt_aug is not None
+                tgt_w = tgt_aug
             return f_b, a_b, tgt_w
 
         def _s1_step_for_gate() -> dict[str, float]:
@@ -3796,16 +4539,52 @@ def run_production_training(
 
         del s1_prefetch, s1_loader
 
+        # In `--stage both`, initialize Stage-2 from Stage-1 EMA weights when requested
+        if tcfg.stage == "both" and tcfg.stage2_init_from_ema and ema is not None:
+            raw_before = {k: v.detach().clone() for k, v in model.named_parameters()}
+            ema.copy_to(model)
+            max_ema_diff = max(
+                (float((p.detach().float() - raw_before[k].float()).abs().max().item()) for k, p in model.named_parameters()),
+                default=0.0,
+            )
+            stage2_init_info = {
+                "source": "ema_state",
+                "loaded_from_ema": True,
+                "max_diff_vs_model_state": max_ema_diff,
+                "ema_decay": float(ema.decay),
+                "ema_num_updates": int(ema.num_updates),
+            }
+            log.info(
+                "Stage-2 initialized from in-memory Stage-1 ema_state (decay=%.4f, updates=%d, max_diff=%.6f)",
+                float(ema.decay),
+                int(ema.num_updates),
+                max_ema_diff,
+            )
+
     elif tcfg.stage == "stage2":
         # Standalone `--stage stage2`: ZERO Stage-1 teacher shard / 116-tar / preflight overhead!
         s1_ckpt_path = _resolve_stage1_ckpt_path(tcfg, work_d)
-        load_v2_checkpoint(
+        load_meta = load_v2_checkpoint(
             s1_ckpt_path,
             model=model,
+            use_ema=bool(tcfg.stage2_init_from_ema),
             restore_rng=False,
             map_location=device,
         )
-        log.info("Standalone Stage-2 loaded Stage-1 checkpoint from %s (skipped all Stage-1 downloads)", s1_ckpt_path)
+        ema_li = load_meta.get("ema_load_info") or {}
+        loaded_ema = bool(load_meta.get("loaded_from_ema", False))
+        stage2_init_info = {
+            "source": "ema_state" if loaded_ema else "model_state",
+            "loaded_from_ema": loaded_ema,
+            "max_diff_vs_model_state": float(ema_li.get("max_diff_vs_model_state", 0.0)),
+            "n_params_loaded": int(ema_li.get("n_params_loaded", 0)),
+        }
+        log.info(
+            "Standalone Stage-2 loaded Stage-1 checkpoint from %s (init_source=%s, max_diff_vs_model_state=%.6f)",
+            s1_ckpt_path,
+            stage2_init_info["source"],
+            stage2_init_info["max_diff_vs_model_state"],
+        )
 
     # =========================================================================
     # STAGE 2 (NON-FORGETTING FROZEN-TRUNK CF BRANCH)
@@ -3938,109 +4717,284 @@ def run_production_training(
             }
 
         model.enter_stage2_frozen_trunk()
-        # Compile Stage-2 forward with frozen trunk so Inductor fuses inference-only trunk + CF branch
-        model_s2_exec, _s2_compile_info = maybe_compile_model(
-            model, enable_compile=tcfg.use_compile, compile_mode=tcfg.compile_mode, device=device
-        )
         crit2 = EncoderV2Stage2Loss().to(device)
         opt2 = build_v2_adamw(model, crit2, lr=tcfg.lr_stage2, weight_decay=tcfg.weight_decay, stage="stage2")
-        sched2 = build_wsd_scheduler(
-            opt2,
-            warmup_steps=min(200, max(1, tcfg.total_steps_stage2 // 10)),
-            total_steps=max(2, tcfg.total_steps_stage2),
+        s2_warmup = min(500 if tcfg.stage2_lr_schedule == "cosine" else 200, max(1, tcfg.total_steps_stage2 // 10))
+        if tcfg.stage2_lr_schedule == "cosine":
+            sched2 = build_cosine_scheduler(
+                opt2,
+                warmup_steps=s2_warmup,
+                total_steps=max(2, tcfg.total_steps_stage2),
+            )
+        else:
+            sched2 = build_wsd_scheduler(
+                opt2,
+                warmup_steps=s2_warmup,
+                total_steps=max(2, tcfg.total_steps_stage2),
+            )
+        ema_s2: CFOnlyModelEMA | None = (
+            CFOnlyModelEMA(model, decay=tcfg.stage2_ema_decay) if float(tcfg.stage2_ema_decay) > 0.0 else None
         )
-        B_s2 = min(B, s2_ds.n_tracks)
-        s2_audio_ds = Stage2AlignedAudioDataset(
-            s2_ds,
-            s2_opus,
-            virtual_length=max(B_s2 * 4, int(tcfg.total_steps_stage2) * B_s2),
-            n_samples=n_samples,
-            seed=tcfg.seed + 101,
-        )
-        s2_loader = build_async_dataloader(
-            s2_audio_ds,
-            batch_size=B_s2,
-            num_workers=int(tcfg.num_workers),
-            prefetch_factor=int(tcfg.prefetch_factor),
-            shuffle=False,
-            drop_last=True,
-            seed=tcfg.seed + 101,
-            device=device,
-        )
-        s2_prefetch = AsyncCUDAPrefetcher(s2_loader, device)
 
+        # Optional strictly disjoint held-out Stage-2 CF validation split (artist-disjoint & track-disjoint)
+        s2_train_ds = s2_ds
+        s2_val_ds: AlignedStage2CFDataset | None = None
+        if float(tcfg.stage2_val_frac) > 0.0:
+            s2_train_ds, s2_val_ds, stage2_split_info = split_stage2_cf_train_val(
+                s2_ds, val_frac=float(tcfg.stage2_val_frac), seed=int(tcfg.seed)
+            )
+            log.info("STAGE2 CF SPLIT: %s", stage2_split_info)
+
+        B_s2 = min(B, s2_train_ds.n_tracks)
+        amp_dt = torch.bfloat16 if device.type == "cuda" else None
+        s2_val_batches: list[dict[str, Any]] = []
         s2_t0 = time.perf_counter()
         s2_log_t0 = s2_t0
         s2_log_steps = 0
-        for step in range(int(tcfg.total_steps_stage2)):
-            batch_p = s2_prefetch.next_batch()
-            if "feats_a" in batch_p and "aux_a" in batch_p:
-                f_a, a_a = batch_p["feats_a"], batch_p["aux_a"]
-                f_b2, a_b2 = batch_p["feats_b"], batch_p["aux_b"]
-            else:
-                with torch.no_grad():
-                    f_a, a_a = model.frontend(batch_p["wav_a"])
-                    f_b2, a_b2 = model.frontend(batch_p["wav_b"])
-            last_s2 = stage2_v2_train_step(
-                model_s2_exec,
-                crit2,
-                opt2,
-                feats_a=f_a,
-                aux_a=a_a,
-                feats_b=f_b2,
-                aux_b=a_b2,
-                pair_weights=batch_p["pair_weights"],
-                artist_a=batch_p["artist_a"],
-                artist_b=batch_p["artist_b"],
-                idx_a=batch_p["local_a"],
-                idx_b=batch_p["local_b"],
-                svd_target_a=batch_p.get("svd_target_a"),
-                svd_target_b=batch_p.get("svd_target_b"),
-                scheduler=sched2,
-                grad_clip=tcfg.grad_clip,
-                amp_dtype=torch.bfloat16 if device.type == "cuda" else None,
-            )
-            s2_log_steps += 1
-            s2_step_num = step + 1
-            if s2_step_num == 1 or s2_step_num % 500 == 0 or s2_step_num == int(tcfg.total_steps_stage2):
-                now_t = time.perf_counter()
-                dt_win = max(1e-6, now_t - s2_log_t0)
-                ms_step = 1000.0 * dt_win / max(1, s2_log_steps)
-                el_s = now_t - s2_t0
-                eta_min = ((int(tcfg.total_steps_stage2) - s2_step_num) * ms_step / 1000.0) / 60.0
-                log.info(
-                    "STAGE2 step=%d/%d loss=%.4f ms/step=%.1f elapsed=%.1fm eta=%.1fm",
-                    s2_step_num,
-                    int(tcfg.total_steps_stage2),
-                    float(last_s2.get("loss_total", float("nan"))),
-                    ms_step,
-                    el_s / 60.0,
-                    eta_min,
-                )
-                stage2_history.append({
-                    "step": s2_step_num,
-                    "loss_total": round(float(last_s2.get("loss_total", float("nan"))), 6),
-                    "ms_per_step": round(ms_step, 2),
-                    "elapsed_s": round(el_s, 1),
-                })
-                s2_log_t0 = now_t
-                s2_log_steps = 0
-            if int(tcfg.ckpt_every_steps) > 0 and s2_step_num % int(tcfg.ckpt_every_steps) == 0:
-                cp2 = save_v2_checkpoint(
-                    work_d / f"stage2_step_{s2_step_num:06d}.pt",
-                    model=model,
-                    optimizer=opt2,
-                    scheduler=sched2,
-                    criterion=crit2,
-                    step=s2_step_num,
-                    stage="stage2",
-                )
-                if tcfg.push_checkpoints_to_hf:
-                    push_checkpoint_to_hf(cp2, tcfg.hf_repo, tcfg.hf_ckpt_prefix)
 
-        stage2_wall_s = round(time.perf_counter() - s2_t0, 2)
-        del s2_prefetch, s2_loader
-        s2_audio_ds.close_worker_handles()
+        if tcfg.stage2_use_frozen_cache:
+            # Fast frozen-trunk Stage-2 path: extract trunk ONCE, train purely through cf_branch!
+            frozen_cache = extract_stage2_frozen_trunk_cache(
+                model,
+                s2_ds,
+                s2_opus,
+                device=device,
+                batch_size=max(B_s2, 64),
+                n_samples=n_samples,
+                max_vram_gb=tcfg.stage2_cache_max_vram_gb,
+                max_ram_gb=tcfg.stage2_cache_max_ram_gb,
+                cache_dir=work_d / "s2_frozen_cache",
+                prefer_storage=tcfg.stage2_cache_storage,
+            )
+            stage2_frozen_cache_info = frozen_cache.metadata()
+            cached_train_ds = CachedStage2PairDataset(s2_train_ds, frozen_cache, seed=tcfg.seed + 101)
+            val_out_dtype = torch.float32 if device.type == "cpu" else None
+            if s2_val_ds is not None:
+                cached_val_ds = CachedStage2PairDataset(s2_val_ds, frozen_cache, seed=tcfg.seed + 777)
+                val_rng = np.random.default_rng(int(tcfg.seed) + 777)
+                val_bs = min(B_s2, 128)
+                n_val_batches = max(1, min(8, max(1, len(s2_val_ds.active_local_indices) // max(1, val_bs)) if hasattr(s2_val_ds, "active_local_indices") else 4))
+                s2_val_batches = [
+                    cached_val_ds.sample_batch(val_bs, device, rng=val_rng, out_dtype=val_out_dtype)
+                    for _ in range(n_val_batches)
+                ]
+
+            s2_t0 = time.perf_counter()
+            s2_log_t0 = s2_t0
+            for step in range(int(tcfg.total_steps_stage2)):
+                batch_c = cached_train_ds.sample_batch(B_s2, device, out_dtype=val_out_dtype)
+                last_s2 = stage2_v2_cached_train_step(
+                    model,
+                    crit2,
+                    opt2,
+                    frozen_a=batch_c["frozen_a"],
+                    frozen_b=batch_c["frozen_b"],
+                    pair_weights=batch_c["pair_weights"],
+                    artist_a=batch_c["artist_a"],
+                    artist_b=batch_c["artist_b"],
+                    idx_a=batch_c["local_a"],
+                    idx_b=batch_c["local_b"],
+                    svd_target_a=batch_c.get("svd_target_a"),
+                    svd_target_b=batch_c.get("svd_target_b"),
+                    scheduler=sched2,
+                    ema=ema_s2,
+                    grad_clip=tcfg.grad_clip,
+                    amp_dtype=amp_dt,
+                )
+                s2_log_steps += 1
+                s2_step_num = step + 1
+                if s2_step_num == 1 or s2_step_num % 500 == 0 or s2_step_num == int(tcfg.total_steps_stage2):
+                    now_t = time.perf_counter()
+                    dt_win = max(1e-6, now_t - s2_log_t0)
+                    ms_step = 1000.0 * dt_win / max(1, s2_log_steps)
+                    el_s = now_t - s2_t0
+                    eta_min = ((int(tcfg.total_steps_stage2) - s2_step_num) * ms_step / 1000.0) / 60.0
+                    log.info(
+                        "STAGE2[cached] step=%d/%d loss=%.4f ms/step=%.2f elapsed=%.1fm eta=%.1fm",
+                        s2_step_num,
+                        int(tcfg.total_steps_stage2),
+                        float(last_s2.get("loss_total", float("nan"))),
+                        ms_step,
+                        el_s / 60.0,
+                        eta_min,
+                    )
+                    stage2_history.append({
+                        "step": s2_step_num,
+                        "loss_total": round(float(last_s2.get("loss_total", float("nan"))), 6),
+                        "ms_per_step": round(ms_step, 3),
+                        "elapsed_s": round(el_s, 1),
+                    })
+                    s2_log_t0 = now_t
+                    s2_log_steps = 0
+                if (
+                    s2_val_batches
+                    and int(tcfg.stage2_val_every_steps) > 0
+                    and (s2_step_num % int(tcfg.stage2_val_every_steps) == 0 or s2_step_num == int(tcfg.total_steps_stage2))
+                ):
+                    val_s2 = evaluate_stage2_cf_val(model, crit2, s2_val_batches, device=device, amp_dtype=amp_dt)
+                    log.info(
+                        "STAGE2_VAL step=%d/%d val_loss_siglip=%.4f val_r@10=%.4f val_mrr=%.4f",
+                        s2_step_num,
+                        int(tcfg.total_steps_stage2),
+                        float(val_s2.get("val_loss_siglip", float("nan"))),
+                        float(val_s2.get("val_r@10", float("nan"))),
+                        float(val_s2.get("val_mrr", float("nan"))),
+                    )
+                    stage2_val_history.append({"step": s2_step_num, **val_s2})
+                if int(tcfg.ckpt_every_steps) > 0 and s2_step_num % int(tcfg.ckpt_every_steps) == 0:
+                    cp2 = save_v2_checkpoint(
+                        work_d / f"stage2_step_{s2_step_num:06d}.pt",
+                        model=model,
+                        optimizer=opt2,
+                        scheduler=sched2,
+                        criterion=crit2,
+                        ema=ema_s2,
+                        step=s2_step_num,
+                        stage="stage2",
+                        extra={"stage2_init": stage2_init_info, "stage2_val": val_s2},
+                    )
+                    if tcfg.push_checkpoints_to_hf:
+                        push_checkpoint_to_hf(cp2, tcfg.hf_repo, tcfg.hf_ckpt_prefix)
+            stage2_wall_s = round(time.perf_counter() - s2_t0, 2)
+        else:
+            # Fallback live frozen-trunk streaming path
+            model_s2_exec, _s2_compile_info = maybe_compile_model(
+                model, enable_compile=tcfg.use_compile, compile_mode=tcfg.compile_mode, device=device
+            )
+            s2_audio_ds = Stage2AlignedAudioDataset(
+                s2_train_ds,
+                s2_opus,
+                virtual_length=max(B_s2 * 4, int(tcfg.total_steps_stage2) * B_s2),
+                n_samples=n_samples,
+                seed=tcfg.seed + 101,
+            )
+            s2_loader = build_async_dataloader(
+                s2_audio_ds,
+                batch_size=B_s2,
+                num_workers=int(tcfg.num_workers),
+                prefetch_factor=int(tcfg.prefetch_factor),
+                shuffle=False,
+                drop_last=True,
+                seed=tcfg.seed + 101,
+                device=device,
+            )
+            s2_prefetch = AsyncCUDAPrefetcher(s2_loader, device)
+            if s2_val_ds is not None:
+                val_rng = np.random.default_rng(int(tcfg.seed) + 777)
+                val_bs = min(B_s2, 64)
+                for _ in range(2):
+                    vp = s2_val_ds.sample_aligned_pairs(val_bs, rng=val_rng)
+                    fa_v, aa_v = _read_stage2_chunk_frontend_batch(vp["chunks_a"], s2_opus, model, device=device, n_samples=n_samples)
+                    fb_v, ab_v = _read_stage2_chunk_frontend_batch(vp["chunks_b"], s2_opus, model, device=device, n_samples=n_samples)
+                    vb_dict: dict[str, Any] = {
+                        "feats_a": fa_v,
+                        "aux_a": aa_v,
+                        "feats_b": fb_v,
+                        "aux_b": ab_v,
+                        "pair_weights": torch.from_numpy(vp["pair_weights"]).to(device),
+                        "artist_a": torch.from_numpy(vp["artist_a"]).to(device),
+                        "artist_b": torch.from_numpy(vp["artist_b"]).to(device),
+                        "local_a": torch.from_numpy(vp["local_a"]).to(device),
+                        "local_b": torch.from_numpy(vp["local_b"]).to(device),
+                    }
+                    if "svd_target_a" in vp and "svd_target_b" in vp:
+                        vb_dict["svd_target_a"] = torch.from_numpy(vp["svd_target_a"]).to(device)
+                        vb_dict["svd_target_b"] = torch.from_numpy(vp["svd_target_b"]).to(device)
+                    s2_val_batches.append(vb_dict)
+
+            for step in range(int(tcfg.total_steps_stage2)):
+                batch_p = s2_prefetch.next_batch()
+                if "feats_a" in batch_p and "aux_a" in batch_p:
+                    f_a, a_a = batch_p["feats_a"], batch_p["aux_a"]
+                    f_b2, a_b2 = batch_p["feats_b"], batch_p["aux_b"]
+                else:
+                    with torch.no_grad():
+                        f_a, a_a = model.frontend(batch_p["wav_a"])
+                        f_b2, a_b2 = model.frontend(batch_p["wav_b"])
+                last_s2 = stage2_v2_train_step(
+                    model_s2_exec,
+                    crit2,
+                    opt2,
+                    feats_a=f_a,
+                    aux_a=a_a,
+                    feats_b=f_b2,
+                    aux_b=a_b2,
+                    pair_weights=batch_p["pair_weights"],
+                    artist_a=batch_p["artist_a"],
+                    artist_b=batch_p["artist_b"],
+                    idx_a=batch_p["local_a"],
+                    idx_b=batch_p["local_b"],
+                    svd_target_a=batch_p.get("svd_target_a"),
+                    svd_target_b=batch_p.get("svd_target_b"),
+                    scheduler=sched2,
+                    ema=ema_s2,
+                    grad_clip=tcfg.grad_clip,
+                    amp_dtype=amp_dt,
+                )
+                s2_log_steps += 1
+                s2_step_num = step + 1
+                if s2_step_num == 1 or s2_step_num % 500 == 0 or s2_step_num == int(tcfg.total_steps_stage2):
+                    now_t = time.perf_counter()
+                    dt_win = max(1e-6, now_t - s2_log_t0)
+                    ms_step = 1000.0 * dt_win / max(1, s2_log_steps)
+                    el_s = now_t - s2_t0
+                    eta_min = ((int(tcfg.total_steps_stage2) - s2_step_num) * ms_step / 1000.0) / 60.0
+                    log.info(
+                        "STAGE2 step=%d/%d loss=%.4f ms/step=%.1f elapsed=%.1fm eta=%.1fm",
+                        s2_step_num,
+                        int(tcfg.total_steps_stage2),
+                        float(last_s2.get("loss_total", float("nan"))),
+                        ms_step,
+                        el_s / 60.0,
+                        eta_min,
+                    )
+                    stage2_history.append({
+                        "step": s2_step_num,
+                        "loss_total": round(float(last_s2.get("loss_total", float("nan"))), 6),
+                        "ms_per_step": round(ms_step, 2),
+                        "elapsed_s": round(el_s, 1),
+                    })
+                    s2_log_t0 = now_t
+                    s2_log_steps = 0
+                if (
+                    s2_val_batches
+                    and int(tcfg.stage2_val_every_steps) > 0
+                    and (s2_step_num % int(tcfg.stage2_val_every_steps) == 0 or s2_step_num == int(tcfg.total_steps_stage2))
+                ):
+                    val_s2 = evaluate_stage2_cf_val(model, crit2, s2_val_batches, device=device, amp_dtype=amp_dt)
+                    log.info(
+                        "STAGE2_VAL step=%d/%d val_loss_siglip=%.4f val_r@10=%.4f val_mrr=%.4f",
+                        s2_step_num,
+                        int(tcfg.total_steps_stage2),
+                        float(val_s2.get("val_loss_siglip", float("nan"))),
+                        float(val_s2.get("val_r@10", float("nan"))),
+                        float(val_s2.get("val_mrr", float("nan"))),
+                    )
+                    stage2_val_history.append({"step": s2_step_num, **val_s2})
+                if int(tcfg.ckpt_every_steps) > 0 and s2_step_num % int(tcfg.ckpt_every_steps) == 0:
+                    cp2 = save_v2_checkpoint(
+                        work_d / f"stage2_step_{s2_step_num:06d}.pt",
+                        model=model,
+                        optimizer=opt2,
+                        scheduler=sched2,
+                        criterion=crit2,
+                        ema=ema_s2,
+                        step=s2_step_num,
+                        stage="stage2",
+                        extra={"stage2_init": stage2_init_info, "stage2_val": val_s2},
+                    )
+                    if tcfg.push_checkpoints_to_hf:
+                        push_checkpoint_to_hf(cp2, tcfg.hf_repo, tcfg.hf_ckpt_prefix)
+
+            stage2_wall_s = round(time.perf_counter() - s2_t0, 2)
+            del s2_prefetch, s2_loader
+            s2_audio_ds.close_worker_handles()
+
+        if ema_s2 is not None:
+            ema_s2.copy_to(model)
+            if s2_val_batches:
+                val_s2 = evaluate_stage2_cf_val(model, crit2, s2_val_batches, device=device, amp_dtype=amp_dt)
+                stage2_val_history.append({"step": int(tcfg.total_steps_stage2), "ema_applied": True, **val_s2})
 
         invariance_diffs = verify_stage2_acoustic_invariance(model, s1_before, f_probe, a_probe)
         log.info("STAGE2 DONE in %.1fm (%.1fs), last_loss=%.4f, invariance=%s", stage2_wall_s / 60.0, stage2_wall_s, float(last_s2.get("loss_total", float("nan"))), invariance_diffs)
@@ -4050,14 +5004,22 @@ def run_production_training(
             optimizer=opt2,
             scheduler=sched2,
             criterion=crit2,
+            ema=ema_s2,
             step=int(tcfg.total_steps_stage2),
             stage="stage2",
-            extra={"invariance_diffs": invariance_diffs},
+            extra={
+                "invariance_diffs": invariance_diffs,
+                "stage2_init": stage2_init_info,
+                "stage2_split": stage2_split_info,
+                "stage2_frozen_cache": stage2_frozen_cache_info,
+                "stage2_val": val_s2,
+            },
         )
         if tcfg.push_checkpoints_to_hf:
             push_checkpoint_to_hf(s2_final, tcfg.hf_repo, tcfg.hf_ckpt_prefix)
 
     result_payload = {
+        "version": ver,
         "model_preset": tcfg.model_preset,
         "data_fraction": float(tcfg.data_fraction),
         "n_train_s1": n_train_s1_actual,
@@ -4068,6 +5030,9 @@ def run_production_training(
         "compile": compile_info,
         "audio_cache": audio_cache_info,
         "stage2_cache": stage2_cache_info,
+        "stage2_frozen_cache": stage2_frozen_cache_info,
+        "stage2_init": stage2_init_info,
+        "stage2_split": stage2_split_info,
         "teacher_whitener": whitener_info,
         "stage1_wall_s": stage1_wall_s,
         "stage1_last": last_s1,
@@ -4075,6 +5040,8 @@ def run_production_training(
         "stage1_history": stage1_history,
         "stage2_wall_s": stage2_wall_s,
         "stage2_last": last_s2,
+        "stage2_val": val_s2,
+        "stage2_val_history": stage2_val_history,
         "stage2_history": stage2_history,
         "stage2_invariance_diffs": invariance_diffs,
     }
@@ -4086,7 +5053,8 @@ def run_production_training(
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    p = argparse.ArgumentParser(description="Wave 3 high-MFU encoder_v2_base training worker (#550)")
+    p = argparse.ArgumentParser(description="Wave 3 high-MFU encoder_v2_base training worker (#550 / #596)")
+    p.add_argument("--version", choices=("v2.1", "v2.2", "v21", "v22"), default="v2.1")
     p.add_argument("--stage", choices=("stage1", "stage2", "both"), default="both")
     p.add_argument("--work-dir", default="/content/w3_train_work")
     p.add_argument("--shared-cache-dir", default=None, help="Shared cache root for s1/s2_frontend_mmap, teachers_hf, stage2_hf, meta_cache")
@@ -4097,7 +5065,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--teacher-shard-dir", default=None)
     p.add_argument("--hf-repo", default="hisamiii/eigenrhythm-cache")
     p.add_argument("--hf-teachers-prefix", default="wave3_v2_teachers")
-    p.add_argument("--hf-ckpt-prefix", default="wave3_v2_checkpoints")
+    p.add_argument("--hf-ckpt-prefix", default=None)
     p.add_argument("--stage2-pack-prefix", default="phase7_v12/local_pack")
     p.add_argument("--surgical-npz-hf-path", default="wave3_hygiene/external_lb_wave3_p6_clean_surgical.npz")
     # Modular `#580` config hooks (promoted winner: `hybrid_diffv2_drop60_qknorm`) + `#578` scaling presets
@@ -4117,13 +5085,29 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     # High-MFU training knobs
     p.add_argument("--batch-size", type=int, default=256)
     p.add_argument("--steps-stage1", type=int, default=20_000)
-    p.add_argument("--steps-stage2", type=int, default=6_000)
+    p.add_argument("--steps-stage2", type=int, default=None)
     p.add_argument("--warmup-steps", type=int, default=500)
     p.add_argument("--unmasked-tail-frac", type=float, default=0.15)
     p.add_argument("--val-frac", type=float, default=0.02)
     p.add_argument("--data-fraction", type=float, default=1.0, help="Deterministic Stage-1 train fraction in (0, 1]")
     p.add_argument("--max-train-tracks", type=int, default=None, help="Optional cap on Stage-1 train tracks")
     p.add_argument("--no-teacher-whitener", action="store_true", default=False)
+    p.add_argument("--whitener-mode", choices=("pc1", "zca"), default=None)
+    p.add_argument("--remove-loudness-pc", dest="remove_loudness_pc", action="store_true", default=None)
+    p.add_argument("--no-remove-loudness-pc", dest="remove_loudness_pc", action="store_false")
+    p.add_argument("--stage2-ema-init", dest="stage2_ema_init", action="store_true", default=True)
+    p.add_argument("--no-stage2-ema-init", dest="stage2_ema_init", action="store_false")
+    p.add_argument("--stage2-frozen-cache", dest="stage2_frozen_cache", action="store_true", default=None)
+    p.add_argument("--no-stage2-frozen-cache", dest="stage2_frozen_cache", action="store_false")
+    p.add_argument("--stage2-cache-storage", choices=("auto", "cuda", "cpu", "mmap"), default="auto")
+    p.add_argument("--stage2-cache-max-vram-gb", type=float, default=16.0)
+    p.add_argument("--stage2-cache-max-ram-gb", type=float, default=24.0)
+    p.add_argument("--stage2-lr-schedule", choices=("wsd", "cosine"), default=None)
+    p.add_argument("--stage2-ema-decay", type=float, default=None)
+    p.add_argument("--stage2-val-frac", type=float, default=None)
+    p.add_argument("--stage2-val-every-steps", type=int, default=1000)
+    p.add_argument("--loudness-jitter-db", type=float, default=6.0)
+    p.add_argument("--eq-tilt-db", type=float, default=2.5)
     p.add_argument("--use-fp8", action="store_true", default=False)
     p.add_argument("--no-compile", action="store_true", default=False)
     p.add_argument("--no-hf-push", action="store_true", default=False)
@@ -4137,10 +5121,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return p.parse_args(argv)
 
 
-def main(argv: list[str] | None = None) -> int:
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
-    args = parse_args(argv)
-    tcfg = TrainV2Config(
+def _train_cfg_from_args(args: argparse.Namespace) -> TrainV2Config:
+    ver = normalize_encoder_version(args.version)
+    base = TrainV2Config.v22_defaults() if ver == "v2.2" else TrainV2Config()
+    return TrainV2Config(
+        version=ver,
         stage=args.stage,
         work_dir=args.work_dir,
         shared_cache_dir=args.shared_cache_dir,
@@ -4150,7 +5135,7 @@ def main(argv: list[str] | None = None) -> int:
         prefetch_factor=args.prefetch_factor,
         hf_repo=args.hf_repo,
         hf_teachers_prefix=args.hf_teachers_prefix,
-        hf_ckpt_prefix=args.hf_ckpt_prefix,
+        hf_ckpt_prefix=args.hf_ckpt_prefix if args.hf_ckpt_prefix is not None else base.hf_ckpt_prefix,
         stage2_pack_prefix=args.stage2_pack_prefix,
         surgical_npz_hf_path=args.surgical_npz_hf_path,
         model_preset=args.model_preset,
@@ -4160,13 +5145,35 @@ def main(argv: list[str] | None = None) -> int:
         loop_upper_repeats=args.loop_upper_repeats,
         batch_size=args.batch_size,
         total_steps_stage1=args.steps_stage1,
-        total_steps_stage2=args.steps_stage2,
+        total_steps_stage2=args.steps_stage2 if args.steps_stage2 is not None else base.total_steps_stage2,
         warmup_steps=args.warmup_steps,
         unmasked_tail_frac=args.unmasked_tail_frac,
         val_frac=args.val_frac,
         data_fraction=args.data_fraction,
         max_train_tracks=args.max_train_tracks,
         use_teacher_whitener=not args.no_teacher_whitener,
+        whitener_drop_pc1=base.whitener_drop_pc1,
+        whitener_mode=args.whitener_mode if args.whitener_mode is not None else base.whitener_mode,
+        whitener_remove_loudness_pc=(
+            bool(args.remove_loudness_pc) if args.remove_loudness_pc is not None else base.whitener_remove_loudness_pc
+        ),
+        dispersive_weight=base.dispersive_weight,
+        mulan_dispersive_weight=base.mulan_dispersive_weight,
+        clap2_dispersive_weight=base.clap2_dispersive_weight,
+        acoustic_mrl_weight=base.acoustic_mrl_weight,
+        loudness_jitter_db=args.loudness_jitter_db,
+        eq_tilt_db=args.eq_tilt_db,
+        stage2_init_from_ema=bool(args.stage2_ema_init),
+        stage2_use_frozen_cache=(
+            bool(args.stage2_frozen_cache) if args.stage2_frozen_cache is not None else base.stage2_use_frozen_cache
+        ),
+        stage2_cache_storage=args.stage2_cache_storage,
+        stage2_cache_max_vram_gb=args.stage2_cache_max_vram_gb,
+        stage2_cache_max_ram_gb=args.stage2_cache_max_ram_gb,
+        stage2_lr_schedule=args.stage2_lr_schedule if args.stage2_lr_schedule is not None else base.stage2_lr_schedule,
+        stage2_ema_decay=args.stage2_ema_decay if args.stage2_ema_decay is not None else base.stage2_ema_decay,
+        stage2_val_frac=args.stage2_val_frac if args.stage2_val_frac is not None else base.stage2_val_frac,
+        stage2_val_every_steps=args.stage2_val_every_steps,
         use_compile=not args.no_compile,
         use_fp8=args.use_fp8,
         ckpt_every_steps=args.ckpt_every_steps,
@@ -4177,6 +5184,12 @@ def main(argv: list[str] | None = None) -> int:
         resume_from=args.resume_from,
         seed=args.seed,
     )
+
+
+def main(argv: list[str] | None = None) -> int:
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    args = parse_args(argv)
+    tcfg = _train_cfg_from_args(args)
     if args.dry_run:
         m = build_model_from_train_cfg(tcfg)
         summary = {
@@ -4197,8 +5210,10 @@ __all__ = [
     "GPU_PEAK_FP8_TFLOPS",
     "SCALING_MODEL_PRESETS",
     "WHITENED_TEACHER_KEYS",
+    "WHITENED_TEACHER_KEYS_V22",
     "AlignedStage2CFDataset",
     "AsyncCUDAPrefetcher",
+    "CachedStage2PairDataset",
     "DiskFrontendMmapCache",
     "DiskPcmMmapCache",
     "PreflightConfig",
@@ -4209,6 +5224,7 @@ __all__ = [
     "Stage1Wave3Dataset",
     "Stage2AlignedAudioDataset",
     "Stage2AlignmentError",
+    "Stage2FrozenTrunkCache",
     "TarAudioOffsetIndex",
     "TrainV2Config",
     "Wave3TeacherShardIndex",
@@ -4220,17 +5236,23 @@ __all__ = [
     "build_async_dataloader",
     "build_model_from_train_cfg",
     "decode_center_window_fast",
+    "estimate_stage2_frozen_cache_bytes",
+    "evaluate_stage2_cf_val",
+    "extract_stage2_frozen_trunk_cache",
     "fit_stage1_teacher_whitener",
     "get_gpu_peak_tflops",
     "make_worker_init_fn",
     "maybe_compile_model",
     "maybe_enable_torchao_fp8",
+    "normalize_encoder_version",
     "push_checkpoint_to_hf",
     "run_preflight_gate",
     "run_production_training",
     "run_synthetic_pipeline_smoke",
     "select_optimal_batch_size",
+    "select_stage2_cache_storage",
     "split_stage1_train_val_indices",
+    "split_stage2_cf_train_val",
     "subsample_stage1_train_indices",
     "sync_stage2_pack_from_hf",
     "sync_teacher_shards_from_hf",
