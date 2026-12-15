@@ -42,6 +42,7 @@ import hashlib
 import io
 import json
 import logging
+import math
 import os
 import random
 import re
@@ -209,7 +210,20 @@ def select_optimal_batch_size(
     `48GB` G4/L40S -> `256`, `40GB` A100 -> `192`).
     """
     if requested_batch_size is not None and requested_batch_size > 0:
-        return int(requested_batch_size), 1
+        req = int(requested_batch_size)
+        if unmasked_safe and float(vram_gb) > 0.0:
+            est_unmasked = estimate_stage1_peak_vram_gb(req, drop_ratio=0.0)
+            if est_unmasked > 0.90 * float(vram_gb):
+                log.warning(
+                    "Requested batch_size=%d on %s (%.1f GB VRAM) projects %.1f GB peak VRAM during the "
+                    "unmasked Stage-1 tail (dr=0.00), exceeding 90%% VRAM budget; pass --batch-size 0 / None "
+                    "for automatic unmasked-safe sizing.",
+                    req,
+                    gpu_name,
+                    float(vram_gb),
+                    est_unmasked,
+                )
+        return req, 1
     upper = (gpu_name or "").upper()
     if unmasked_safe:
         if vram_gb >= 92.0 or "PRO 6000" in upper or "H200" in upper:
@@ -2024,6 +2038,10 @@ def extract_stage2_frozen_trunk_cache(
                 if not torch.isfinite(val).all().item():
                     raise RuntimeError(f"Non-finite frozen trunk output in {k!r} at Stage-2 cache batch [{b0}:{b1}]")
                 v_cast = val.to(dtype=sdtype)
+                if not torch.isfinite(v_cast).all().item():
+                    raise RuntimeError(
+                        f"Non-finite overflow after casting {k!r} to {sdtype} at Stage-2 cache batch [{b0}:{b1}]"
+                    )
                 if k not in buffers:
                     full_shape = (n_total,) + tuple(int(s) for s in v_cast.shape[1:])
                     if storage == "cuda":
@@ -2178,17 +2196,25 @@ def evaluate_stage2_cf_val(
     zb = torch.cat(embs_b, dim=0)
     ia = torch.cat(idx_a_all, dim=0)
     ib = torch.cat(idx_b_all, dim=0)
+    if not (bool(torch.isfinite(za).all().item()) and bool(torch.isfinite(zb).all().item())):
+        raise RuntimeError("Non-finite embeddings detected in evaluate_stage2_cf_val")
     N = int(za.shape[0])
     if N >= 2:
         eye = torch.eye(N, dtype=torch.bool)
         dup_mask = (~eye) & ((ib.unsqueeze(0) == ib.unsqueeze(1)) | (ia.unsqueeze(1) == ib.unsqueeze(0)))
+        valid_cand = (~dup_mask) & (~eye)
         for suffix, dim_cap in (("", int(za.shape[-1])), ("_d64", min(64, int(za.shape[-1])))):
             qa = F.normalize(za[:, :dim_cap], dim=-1)
             qb = F.normalize(zb[:, :dim_cap], dim=-1)
-            sim = (qa @ qb.T).masked_fill(dup_mask, -1e9)
+            sim = qa @ qb.T
+            if not bool(torch.isfinite(sim).all().item()):
+                raise RuntimeError(f"Non-finite similarity matrix in evaluate_stage2_cf_val{suffix}")
             pos_sim = sim.diagonal().unsqueeze(1)
-            # Strict rank (1-indexed): 1 + count of candidates strictly higher than positive
-            ranks = (sim > pos_sim).sum(dim=1).float() + 1.0
+            # Midpoint tie-breaking (1-indexed): 1 + strictly higher + 0.5 * non-self ties.
+            # Collapsed constant embeddings get expected random-chance rank (N+1)/2 (NOT 1.0!).
+            greater = ((sim > pos_sim) & valid_cand).sum(dim=1).float()
+            equal_other = ((sim == pos_sim) & valid_cand).sum(dim=1).float()
+            ranks = 1.0 + greater + 0.5 * equal_other
             res[f"val_r@10{suffix}"] = round(float((ranks <= 10.0).float().mean().item()), 6)
             res[f"val_mrr{suffix}"] = round(float((1.0 / ranks).mean().item()), 6)
     res["n_val_pairs"] = float(N)
@@ -3124,12 +3150,39 @@ def sync_stage2_pack_from_hf(
     }
 
 
-def push_checkpoint_to_hf(ckpt_path: str | Path, hf_repo: str, hf_ckpt_prefix: str) -> str:
-    """Incrementally push a saved checkpoint to `hisamiii/eigenrhythm-cache/wave3_v2_checkpoints/`."""
+def validate_hf_ckpt_prefix(version: str | None, hf_ckpt_prefix: str | None) -> str:
+    """Normalize and enforce strict HF checkpoint namespace isolation between `v2.1` and `v2.2`."""
+    ver = normalize_encoder_version(version)
+    raw = str(hf_ckpt_prefix or "").strip().strip("/")
+    if not raw:
+        raise ValueError("hf_ckpt_prefix must be a non-empty path prefix")
+    if ver == "v2.2" and (raw == "wave3_v2_checkpoints" or raw.startswith("wave3_v2_checkpoints/")):
+        raise ValueError(
+            "Namespace isolation violation: encoder v2.2 MUST NOT write to legacy 'wave3_v2_checkpoints' "
+            f"(or subpath {raw!r}); use 'wave3_v22_checkpoints'."
+        )
+    return raw
+
+
+def push_checkpoint_to_hf(
+    ckpt_path: str | Path,
+    hf_repo: str,
+    hf_ckpt_prefix: str,
+    *,
+    version: str | None = None,
+) -> str:
+    """Incrementally push a saved checkpoint to `<hf_repo>/<hf_ckpt_prefix>/<name>` with namespace guard."""
     from huggingface_hub import HfApi
 
+    norm_prefix = (
+        validate_hf_ckpt_prefix(version, hf_ckpt_prefix)
+        if version is not None
+        else str(hf_ckpt_prefix or "").strip().strip("/")
+    )
+    if not norm_prefix:
+        raise ValueError("hf_ckpt_prefix must be non-empty")
     p = Path(ckpt_path)
-    remote = f"{hf_ckpt_prefix}/{p.name}"
+    remote = f"{norm_prefix}/{p.name}"
     api = HfApi()
     api.upload_file(path_or_fileobj=str(p), path_in_repo=remote, repo_id=hf_repo, repo_type="dataset")
     return remote
@@ -3436,7 +3489,7 @@ class TrainV2Config:
     prefetch_factor: int = 4
     hf_repo: str = "hisamiii/eigenrhythm-cache"
     hf_teachers_prefix: str = "wave3_v2_teachers"
-    hf_ckpt_prefix: str = "wave3_v2_checkpoints"
+    hf_ckpt_prefix: str | None = None
     stage2_pack_prefix: str = "phase7_v12/local_pack"
     surgical_npz_hf_path: str = "wave3_hygiene/external_lb_wave3_p6_clean_surgical.npz"
     wave3_pack_manifest: str = "wave3_pack/wave3_audio_manifest.jsonl"
@@ -3453,7 +3506,7 @@ class TrainV2Config:
     use_block_attnres: bool = False
     loop_upper_repeats: int = 1
     # High-MFU training knobs
-    batch_size: int = 256
+    batch_size: int | None = 256
     total_steps_stage1: int = 20_000
     total_steps_stage2: int = 6_000
     warmup_steps: int = 500
@@ -3503,12 +3556,23 @@ class TrainV2Config:
     resume_from: str | None = None
     seed: int = 7
 
+    def __post_init__(self) -> None:
+        self.version = normalize_encoder_version(self.version)
+        if self.hf_ckpt_prefix is None:
+            self.hf_ckpt_prefix = (
+                "wave3_v22_checkpoints" if self.version == "v2.2" else "wave3_v2_checkpoints"
+            )
+        self.hf_ckpt_prefix = validate_hf_ckpt_prefix(self.version, self.hf_ckpt_prefix)
+        if self.batch_size is not None and int(self.batch_size) <= 0:
+            self.batch_size = None
+
     @classmethod
     def v22_defaults(cls, **overrides: Any) -> TrainV2Config:
         """Canonical `encoder_v2.2` (`#596`) training configuration with isolated HF namespace."""
         base_kw: dict[str, Any] = {
             "version": "v2.2",
             "hf_ckpt_prefix": "wave3_v22_checkpoints",
+            "batch_size": None,
             "total_steps_stage2": 16_000,
             "whitener_mode": "zca",
             "whitener_remove_loudness_pc": True,
@@ -4022,6 +4086,8 @@ def run_production_training(
         else 0.0
     )
     ver = normalize_encoder_version(tcfg.version)
+    ckpt_prefix = validate_hf_ckpt_prefix(ver, tcfg.hf_ckpt_prefix)
+    tcfg.hf_ckpt_prefix = ckpt_prefix
     micro_bs, _accum = select_optimal_batch_size(
         gpu_name,
         vram_gb,
@@ -4315,7 +4381,7 @@ def run_production_training(
                 "n_val_held_out": len(val_s1_indices),
             }
             if tcfg.push_checkpoints_to_hf:
-                push_checkpoint_to_hf(whitener_path, tcfg.hf_repo, tcfg.hf_ckpt_prefix)
+                push_checkpoint_to_hf(whitener_path, tcfg.hf_repo, ckpt_prefix, version=ver)
 
         whitener_dev_cache: dict[tuple[str, str], Any] = {}
 
@@ -4487,7 +4553,7 @@ def run_production_training(
             compile_info.get("mode") if compile_info.get("enabled") else "eager",
         )
         if tcfg.push_checkpoints_to_hf and (work_d / "preflight_report.json").is_file():
-            push_checkpoint_to_hf(work_d / "preflight_report.json", tcfg.hf_repo, tcfg.hf_ckpt_prefix)
+            push_checkpoint_to_hf(work_d / "preflight_report.json", tcfg.hf_repo, ckpt_prefix, version=ver)
 
         # Stage-1 training loop (zero-sync on non-log steps + fused compiled aug+model+loss!)
         s1_t0 = time.perf_counter()
@@ -4524,9 +4590,18 @@ def run_production_training(
                 grad_clip=tcfg.grad_clip,
                 amp_dtype=torch.bfloat16 if device.type == "cuda" else None,
                 return_metrics=is_log_step,
+                error_if_nonfinite=is_log_step,
             )
             if is_log_step:
+                # Check prior accumulated window BEFORE resetting, plus current step loss & grad_norm!
+                if s1_loss_accum is not None and not bool(torch.isfinite(s1_loss_accum).item()):
+                    raise RuntimeError(f"Non-finite Stage-1 accumulated loss detected before log step {step_num}")
+                s1_loss_accum = None
                 last_s1 = step_res
+                lt_now = float(last_s1.get("loss_total", float("nan")))
+                gn_now = float(last_s1.get("grad_norm", 0.0))
+                if not (math.isfinite(lt_now) and math.isfinite(gn_now)) or last_s1.get("skipped_nonfinite_step"):
+                    raise RuntimeError(f"Non-finite Stage-1 step at step {step_num}: loss={lt_now}, grad_norm={gn_now}")
             elif "_loss_tensor" in step_res:
                 lt_t = step_res["_loss_tensor"]
                 s1_loss_accum = lt_t if s1_loss_accum is None else (s1_loss_accum + lt_t)
@@ -4536,7 +4611,6 @@ def run_production_training(
                     s1_loss_accum = None
             s1_log_steps += 1
             if is_log_step:
-                s1_loss_accum = None
                 now_t = time.perf_counter()
                 dt_win = max(1e-6, now_t - s1_log_t0)
                 ms_step = 1000.0 * dt_win / max(1, s1_log_steps)
@@ -4565,6 +4639,10 @@ def run_production_training(
                 s1_log_t0 = now_t
                 s1_log_steps = 0
             if int(tcfg.ckpt_every_steps) > 0 and step_num % int(tcfg.ckpt_every_steps) == 0:
+                if s1_loss_accum is not None:
+                    if not bool(torch.isfinite(s1_loss_accum).item()):
+                        raise RuntimeError(f"Non-finite Stage-1 loss detected before checkpoint at step {step_num}")
+                    s1_loss_accum = None
                 cp = save_v2_checkpoint(
                     work_d / f"stage1_step_{step_num:06d}.pt",
                     model=model,
@@ -4577,7 +4655,9 @@ def run_production_training(
                     extra=whitener_extra,
                 )
                 if tcfg.push_checkpoints_to_hf and tcfg.push_stage1_ckpt_to_hf:
-                    push_checkpoint_to_hf(cp, tcfg.hf_repo, tcfg.hf_ckpt_prefix)
+                    push_checkpoint_to_hf(cp, tcfg.hf_repo, ckpt_prefix, version=ver)
+        if s1_loss_accum is not None and not bool(torch.isfinite(s1_loss_accum).item()):
+            raise RuntimeError("Non-finite Stage-1 loss detected at end of Stage-1 loop")
 
         stage1_wall_s = round(time.perf_counter() - s1_t0, 2)
         log.info("STAGE1 DONE in %.1fm (%.1fs), last_loss=%.4f", stage1_wall_s / 60.0, stage1_wall_s, float(last_s1.get("loss_total", float("nan"))))
@@ -4645,7 +4725,7 @@ def run_production_training(
             extra={**whitener_extra, "val_s1": val_s1},
         )
         if tcfg.push_checkpoints_to_hf and tcfg.push_stage1_ckpt_to_hf:
-            push_checkpoint_to_hf(s1_final, tcfg.hf_repo, tcfg.hf_ckpt_prefix)
+            push_checkpoint_to_hf(s1_final, tcfg.hf_repo, ckpt_prefix, version=ver)
 
         del s1_prefetch, s1_loader
 
@@ -4932,10 +5012,19 @@ def run_production_training(
                     grad_clip=tcfg.grad_clip,
                     amp_dtype=amp_dt,
                     return_metrics=is_s2_log,
+                    error_if_nonfinite=is_s2_log,
                 )
                 if is_s2_log:
-                    last_s2 = step_s2
+                    if s2_loss_accum is not None and not bool(torch.isfinite(s2_loss_accum).item()):
+                        raise RuntimeError(f"Non-finite Stage-2 accumulated loss detected before log step {s2_step_num}")
                     s2_loss_accum = None
+                    last_s2 = step_s2
+                    lt2_now = float(last_s2.get("loss_total", float("nan")))
+                    gn2_now = float(last_s2.get("grad_norm", 0.0))
+                    if not (math.isfinite(lt2_now) and math.isfinite(gn2_now)) or last_s2.get("skipped_nonfinite_step"):
+                        raise RuntimeError(
+                            f"Non-finite Stage-2 step at step {s2_step_num}: loss={lt2_now}, grad_norm={gn2_now}"
+                        )
                 elif "_loss_tensor" in step_s2:
                     lt2 = step_s2["_loss_tensor"]
                     s2_loss_accum = lt2 if s2_loss_accum is None else (s2_loss_accum + lt2)
@@ -4983,6 +5072,10 @@ def run_production_training(
                     )
                     stage2_val_history.append({"step": s2_step_num, **val_s2})
                 if int(tcfg.ckpt_every_steps) > 0 and s2_step_num % int(tcfg.ckpt_every_steps) == 0:
+                    if s2_loss_accum is not None:
+                        if not bool(torch.isfinite(s2_loss_accum).item()):
+                            raise RuntimeError(f"Non-finite Stage-2 loss detected before checkpoint at step {s2_step_num}")
+                        s2_loss_accum = None
                     cp2 = save_v2_checkpoint(
                         work_d / f"stage2_step_{s2_step_num:06d}.pt",
                         model=model,
@@ -4995,7 +5088,9 @@ def run_production_training(
                         extra={"stage2_init": stage2_init_info, "stage2_val": val_s2},
                     )
                     if tcfg.push_checkpoints_to_hf:
-                        push_checkpoint_to_hf(cp2, tcfg.hf_repo, tcfg.hf_ckpt_prefix)
+                        push_checkpoint_to_hf(cp2, tcfg.hf_repo, ckpt_prefix, version=ver)
+            if s2_loss_accum is not None and not bool(torch.isfinite(s2_loss_accum).item()):
+                raise RuntimeError("Non-finite Stage-2 loss detected at end of Stage-2 cached loop")
             stage2_wall_s = round(time.perf_counter() - s2_t0, 2)
         else:
             # Fallback live frozen-trunk streaming path
@@ -5125,7 +5220,7 @@ def run_production_training(
                         extra={"stage2_init": stage2_init_info, "stage2_val": val_s2},
                     )
                     if tcfg.push_checkpoints_to_hf:
-                        push_checkpoint_to_hf(cp2, tcfg.hf_repo, tcfg.hf_ckpt_prefix)
+                        push_checkpoint_to_hf(cp2, tcfg.hf_repo, ckpt_prefix, version=ver)
 
             stage2_wall_s = round(time.perf_counter() - s2_t0, 2)
             del s2_prefetch, s2_loader
@@ -5157,7 +5252,7 @@ def run_production_training(
             },
         )
         if tcfg.push_checkpoints_to_hf:
-            push_checkpoint_to_hf(s2_final, tcfg.hf_repo, tcfg.hf_ckpt_prefix)
+            push_checkpoint_to_hf(s2_final, tcfg.hf_repo, ckpt_prefix, version=ver)
 
     result_payload = {
         "version": ver,
@@ -5189,7 +5284,7 @@ def run_production_training(
     metrics_path = work_d / "training_metrics.json"
     metrics_path.write_text(json.dumps(result_payload, indent=2), encoding="utf-8")
     if tcfg.push_checkpoints_to_hf:
-        push_checkpoint_to_hf(metrics_path, tcfg.hf_repo, tcfg.hf_ckpt_prefix)
+        push_checkpoint_to_hf(metrics_path, tcfg.hf_repo, ckpt_prefix, version=ver)
     return result_payload
 
 
@@ -5224,7 +5319,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--use-block-attnres", action="store_true", default=False)
     p.add_argument("--loop-upper-repeats", type=int, default=1)
     # High-MFU training knobs
-    p.add_argument("--batch-size", type=int, default=256)
+    p.add_argument("--batch-size", type=int, default=None)
     p.add_argument("--steps-stage1", type=int, default=20_000)
     p.add_argument("--steps-stage2", type=int, default=None)
     p.add_argument("--warmup-steps", type=int, default=500)
@@ -5284,7 +5379,7 @@ def _train_cfg_from_args(args: argparse.Namespace) -> TrainV2Config:
         drop_ratio=args.drop_ratio,
         use_block_attnres=args.use_block_attnres,
         loop_upper_repeats=args.loop_upper_repeats,
-        batch_size=args.batch_size,
+        batch_size=args.batch_size if args.batch_size is not None else base.batch_size,
         total_steps_stage1=args.steps_stage1,
         total_steps_stage2=args.steps_stage2 if args.steps_stage2 is not None else base.total_steps_stage2,
         warmup_steps=args.warmup_steps,
@@ -5377,6 +5472,7 @@ __all__ = [
     "build_async_dataloader",
     "build_model_from_train_cfg",
     "decode_center_window_fast",
+    "estimate_stage1_peak_vram_gb",
     "estimate_stage2_frozen_cache_bytes",
     "evaluate_stage2_cf_val",
     "extract_stage2_frozen_trunk_cache",
@@ -5391,6 +5487,7 @@ __all__ = [
     "run_production_training",
     "run_synthetic_pipeline_smoke",
     "select_optimal_batch_size",
+    "validate_hf_ckpt_prefix",
     "select_stage2_cache_storage",
     "split_stage1_train_val_indices",
     "split_stage2_cf_train_val",

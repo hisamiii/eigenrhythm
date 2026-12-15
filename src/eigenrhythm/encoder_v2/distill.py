@@ -1352,6 +1352,8 @@ class Stage1LoudnessEQAugment(nn.Module):
             if stereo_w is not None:
                 f_side = f_side * stereo_w.view(B, 1, 1)
                 f_e8 = f_e8 * stereo_w.view(B, 1, 1)
+                # Re-gate side_active AFTER mono fold-down so mono-folded tracks stay strictly zero on side_mel
+                side_active = side_active * (stereo_w > 0.0).float().view(B, 1, 1)
 
             if spec_shift is not None and gain_db is not None:
                 f_mid = f_mid + spec_shift
@@ -1361,12 +1363,14 @@ class Stage1LoudnessEQAugment(nn.Module):
                 f_band = f_band + spec_shift
                 f_e1 = f_e1 + (-0.03 * gain_db).view(B, 1, 1)
 
-            f_spec = torch.cat([f_mid, f_side, f_cqt], dim=1)
             if n_scale is not None:
                 noise = torch.randn((B, 228, T_len), generator=generator, device=gen_dev, dtype=torch.float32)
                 if noise.device != device:
                     noise = noise.to(device=device)
-                f_spec = f_spec + noise * n_scale
+                f_mid = f_mid + noise[:, 0:96, :] * n_scale
+                f_side = f_side + noise[:, 96:144, :] * (n_scale * side_active)
+                f_cqt = f_cqt + noise[:, 144:228, :] * n_scale
+            f_spec = torch.cat([f_mid, f_side, f_cqt], dim=1)
 
             f_out = torch.cat([f_spec, f_e0, f_e1, f_e2, f_band, f_e7, f_e8, f_e9], dim=1).to(dtype=feats.dtype)
         else:
@@ -1384,6 +1388,8 @@ class Stage1LoudnessEQAugment(nn.Module):
             if stereo_w is not None:
                 if C >= 144:
                     f_out_f[:, 96:144, :] = f_out_f[:, 96:144, :] * stereo_w.view(B, 1, 1)
+                    if side_active is not None:
+                        side_active = side_active * (stereo_w > 0.0).float().view(B, 1, 1)
                 if C >= 239:
                     f_out_f[:, 238, :] = f_out_f[:, 238, :] * stereo_w.view(B, 1)
             if spec_shift is not None and gain_db is not None:
@@ -1402,6 +1408,8 @@ class Stage1LoudnessEQAugment(nn.Module):
                 noise = torch.randn((B, spec_c, T_len), generator=generator, device=gen_dev, dtype=torch.float32)
                 if noise.device != device:
                     noise = noise.to(device=device)
+                if C >= 144 and side_active is not None:
+                    noise[:, 96:144, :] = noise[:, 96:144, :] * side_active
                 f_out_f[:, :spec_c, :] = f_out_f[:, :spec_c, :] + noise * n_scale
             f_out = f_out_f.to(dtype=feats.dtype)
 
@@ -1623,21 +1631,21 @@ def in_raw_audio_parity_tail(
 
 
 class UnwrappedModelEMA(ModelEMA):
-    """`ModelEMA` unwrapping `_orig_mod` + vectorized `torch._foreach_lerp_` (1 kernel vs 800+)."""
+    """`ModelEMA` unwrapping `_orig_mod` + live vectorized `torch._foreach_lerp_` (1 kernel vs 800+).
+
+    Reads live parameter/buffer tensors on every update so `model.to(device)` / `model.to(dtype)`
+    or parameter replacement can never read stale detached tensor references.
+    """
 
     def __init__(self, model: nn.Module, *, decay: float = 0.999):
         raw = getattr(model, "_orig_mod", model)
         super().__init__(raw, decay=decay)
-        self._cache_model_id: int | None = None
-        self._float_groups: list[tuple[list[torch.Tensor], list[torch.Tensor]]] = []
-        self._nonfloat_pairs: list[tuple[torch.Tensor, torch.Tensor]] = []
 
-    def _invalidate_cache(self) -> None:
-        self._cache_model_id = None
-        self._float_groups = []
-        self._nonfloat_pairs = []
-
-    def _rebuild_cache(self, raw: nn.Module) -> None:
+    @torch.no_grad()
+    def update(self, model: nn.Module) -> float:
+        raw = getattr(model, "_orig_mod", model)
+        self.num_updates += 1
+        d = self.current_decay()
         groups: dict[tuple[torch.device, torch.dtype], tuple[list[torch.Tensor], list[torch.Tensor]]] = {}
         nonfloat: list[tuple[torch.Tensor, torch.Tensor]] = []
         for k, v in (*raw.named_parameters(), *raw.named_buffers()):
@@ -1650,31 +1658,19 @@ class UnwrappedModelEMA(ModelEMA):
                 dst = dst.to(device=src.device, dtype=src.dtype)
                 self.shadow[k] = dst
             if src.is_floating_point():
-                key = (dst.device, dst.dtype)
-                if key not in groups:
-                    groups[key] = ([], [])
-                groups[key][0].append(dst)
-                groups[key][1].append(src)
+                gkey = (dst.device, dst.dtype)
+                pair = groups.get(gkey)
+                if pair is None:
+                    groups[gkey] = ([dst], [src])
+                else:
+                    pair[0].append(dst)
+                    pair[1].append(src)
             else:
                 nonfloat.append((dst, src))
-        self._float_groups = list(groups.values())
-        self._nonfloat_pairs = nonfloat
-        self._cache_model_id = id(raw)
-
-    @torch.no_grad()
-    def update(self, model: nn.Module) -> float:
-        raw = getattr(model, "_orig_mod", model)
-        self.num_updates += 1
-        d = self.current_decay()
-        if (
-            self._cache_model_id != id(raw)
-            or (self._float_groups and self._float_groups[0][0][0].device != self._float_groups[0][1][0].device)
-        ):
-            self._rebuild_cache(raw)
         w = 1.0 - float(d)
-        for dsts, srcs in self._float_groups:
+        for dsts, srcs in groups.values():
             torch._foreach_lerp_(dsts, srcs, w)
-        for dst, src in self._nonfloat_pairs:
+        for dst, src in nonfloat:
             dst.copy_(src)
         return float(d)
 
@@ -1682,17 +1678,13 @@ class UnwrappedModelEMA(ModelEMA):
     def copy_to(self, model: nn.Module) -> None:
         super().copy_to(getattr(model, "_orig_mod", model))
 
-    def load_state_dict(self, state: dict) -> None:
-        super().load_state_dict(state)
-        self._invalidate_cache()
-
 
 class CFOnlyModelEMA:
     """EMA shadow strictly over trainable (`requires_grad=True` / `cf_branch`) parameters.
 
     Prevents floating-point 1-ULP rounding drift (`d * x + (1 - d) * x != x`) on frozen Stage-1
     acoustic weights during Stage-2 CF training, preserving exact `0.0` acoustic non-forgetting.
-    Uses vectorized `torch._foreach_lerp_` for single-kernel updates.
+    Reads live parameters on every update and uses vectorized `torch._foreach_lerp_`.
     """
 
     def __init__(self, model: nn.Module, *, decay: float = 0.999):
@@ -1704,44 +1696,30 @@ class CFOnlyModelEMA:
             for k, v in raw.named_parameters()
             if v.requires_grad
         }
-        self._cache_model_id: int | None = None
-        self._float_groups: list[tuple[list[torch.Tensor], list[torch.Tensor]]] = []
-
-    def _invalidate_cache(self) -> None:
-        self._cache_model_id = None
-        self._float_groups = []
-
-    def _rebuild_cache(self, raw: nn.Module) -> None:
-        params = dict(raw.named_parameters())
-        groups: dict[tuple[torch.device, torch.dtype], tuple[list[torch.Tensor], list[torch.Tensor]]] = {}
-        for k, sh in self.shadow.items():
-            p = params.get(k)
-            if p is None or not p.requires_grad:
-                continue
-            src = p.detach()
-            if sh.device != src.device or sh.dtype != src.dtype:
-                sh = sh.to(device=src.device, dtype=src.dtype)
-                self.shadow[k] = sh
-            key = (sh.device, sh.dtype)
-            if key not in groups:
-                groups[key] = ([], [])
-            groups[key][0].append(sh)
-            groups[key][1].append(src)
-        self._float_groups = list(groups.values())
-        self._cache_model_id = id(raw)
 
     @torch.no_grad()
     def update(self, model: nn.Module) -> float:
         raw = getattr(model, "_orig_mod", model)
         self.num_updates += 1
         d = min(self.decay, (1.0 + self.num_updates) / (10.0 + self.num_updates))
-        if (
-            self._cache_model_id != id(raw)
-            or (self._float_groups and self._float_groups[0][0][0].device != self._float_groups[0][1][0].device)
-        ):
-            self._rebuild_cache(raw)
+        groups: dict[tuple[torch.device, torch.dtype], tuple[list[torch.Tensor], list[torch.Tensor]]] = {}
+        for k, p in raw.named_parameters():
+            sh = self.shadow.get(k)
+            if sh is None or not p.requires_grad:
+                continue
+            src = p.detach()
+            if sh.device != src.device or sh.dtype != src.dtype:
+                sh = sh.to(device=src.device, dtype=src.dtype)
+                self.shadow[k] = sh
+            gkey = (sh.device, sh.dtype)
+            pair = groups.get(gkey)
+            if pair is None:
+                groups[gkey] = ([sh], [src])
+            else:
+                pair[0].append(sh)
+                pair[1].append(src)
         w = 1.0 - float(d)
-        for dsts, srcs in self._float_groups:
+        for dsts, srcs in groups.values():
             torch._foreach_lerp_(dsts, srcs, w)
         return float(d)
 
@@ -1772,7 +1750,6 @@ class CFOnlyModelEMA:
         for k in list(self.shadow.keys()):
             if k in loaded_sh:
                 self.shadow[k].copy_(loaded_sh[k].to(device=self.shadow[k].device, dtype=self.shadow[k].dtype))
-        self._invalidate_cache()
 
 
 def build_cosine_scheduler(
@@ -1975,6 +1952,7 @@ def stage1_v2_train_step(
     grad_clip: float = 1.0,
     amp_dtype: torch.dtype | None = None,
     return_metrics: bool = True,
+    error_if_nonfinite: bool = False,
 ) -> dict[str, Any]:
     """Run one Stage-1 distillation step from either raw audio OR precomputed `(feats, aux_stats)`.
 
@@ -2025,14 +2003,31 @@ def stage1_v2_train_step(
             loss, metrics = criterion(out, targets, return_metrics=return_metrics)
 
     loss.backward()
+    gn_t: torch.Tensor | None = None
     if grad_clip > 0.0:
         params = trainable_params if trainable_params is not None else (
             [p for p in model.parameters() if p.requires_grad]
             + [p for p in criterion.parameters() if p.requires_grad]
         )
         gn_t = torch.nn.utils.clip_grad_norm_(params, grad_clip, foreach=True)
-        if return_metrics:
-            metrics["grad_norm"] = float(gn_t.item())
+
+    # Guard against weight/EMA poisoning whenever syncing metrics or explicitly requested
+    if return_metrics or error_if_nonfinite:
+        loss_val = float(metrics["loss_total"]) if "loss_total" in metrics else float(loss.detach().item())
+        gn_val = float(gn_t.item()) if gn_t is not None else 0.0
+        if return_metrics and gn_t is not None:
+            metrics["grad_norm"] = gn_val
+        if not (math.isfinite(loss_val) and math.isfinite(gn_val)):
+            optimizer.zero_grad(set_to_none=True)
+            metrics["skipped_nonfinite_step"] = True
+            if error_if_nonfinite:
+                raise RuntimeError(
+                    f"Non-finite Stage-1 step aborted before optimizer.step(): loss={loss_val}, grad_norm={gn_val}"
+                )
+            if not return_metrics:
+                metrics["_loss_tensor"] = loss.detach()
+            return metrics
+
     optimizer.step()
     if scheduler is not None:
         scheduler.step()
@@ -2144,6 +2139,7 @@ def stage2_v2_cached_train_step(
     grad_clip: float = 1.0,
     amp_dtype: torch.dtype | None = None,
     return_metrics: bool = True,
+    error_if_nonfinite: bool = False,
 ) -> dict[str, Any]:
     """Run one frozen-trunk Stage-2 CF step strictly through `cf_branch` (ZERO trunk forward!).
 
@@ -2204,14 +2200,31 @@ def stage2_v2_cached_train_step(
             )
 
     loss.backward()
+    gn_t: torch.Tensor | None = None
     if grad_clip > 0.0:
         params = trainable_params if trainable_params is not None else (
             raw_model.stage2_trainable_parameters()
             + [p for p in criterion.parameters() if p.requires_grad]
         )
         gn_t = torch.nn.utils.clip_grad_norm_(params, grad_clip, foreach=True)
-        if return_metrics:
-            metrics["grad_norm"] = float(gn_t.item())
+
+    # Guard against CF weight/EMA poisoning whenever syncing metrics or explicitly requested
+    if return_metrics or error_if_nonfinite:
+        loss_val = float(metrics["loss_total"]) if "loss_total" in metrics else float(loss.detach().item())
+        gn_val = float(gn_t.item()) if gn_t is not None else 0.0
+        if return_metrics and gn_t is not None:
+            metrics["grad_norm"] = gn_val
+        if not (math.isfinite(loss_val) and math.isfinite(gn_val)):
+            optimizer.zero_grad(set_to_none=True)
+            metrics["skipped_nonfinite_step"] = True
+            if error_if_nonfinite:
+                raise RuntimeError(
+                    f"Non-finite Stage-2 step aborted before optimizer.step(): loss={loss_val}, grad_norm={gn_val}"
+                )
+            if not return_metrics:
+                metrics["_loss_tensor"] = loss.detach()
+            return metrics
+
     optimizer.step()
     if scheduler is not None:
         scheduler.step()
@@ -2257,16 +2270,30 @@ def save_v2_checkpoint(
     optimizer: torch.optim.Optimizer | None = None,
     scheduler: torch.optim.lr_scheduler.LRScheduler | None = None,
     criterion: nn.Module | None = None,
-    ema: ModelEMA | None = None,
+    ema: ModelEMA | CFOnlyModelEMA | None = None,
     step: int = 0,
     stage: str = "stage1",
     extra: dict[str, Any] | None = None,
 ) -> Path:
-    """Atomically save a full resumable `encoder_v2` checkpoint (weights, opt, sched, EMA, RNG)."""
+    """Atomically save a full resumable `encoder_v2` checkpoint (weights, opt, sched, EMA, RNG).
+
+    Fail-closed: verifies all floating-point model and EMA tensors are finite before writing.
+    """
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
     # Unwrap torch.compile `_orig_mod` transparently if compiled
     raw_model = getattr(model, "_orig_mod", model)
+    model_state = {k: v.detach().cpu() for k, v in raw_model.state_dict().items()}
+    for k, v in model_state.items():
+        if v.is_floating_point() and not bool(torch.isfinite(v).all().item()):
+            raise RuntimeError(f"Refusing to save checkpoint {p.name}: non-finite values in model_state[{k!r}]")
+    ema_state = ema.state_dict() if ema is not None else None
+    if isinstance(ema_state, dict):
+        ema_sh = ema_state.get("shadow", {})
+        if isinstance(ema_sh, dict):
+            for k, v in ema_sh.items():
+                if isinstance(v, torch.Tensor) and v.is_floating_point() and not bool(torch.isfinite(v).all().item()):
+                    raise RuntimeError(f"Refusing to save checkpoint {p.name}: non-finite values in ema_state[{k!r}]")
     payload: dict[str, Any] = {
         "schema_version": "encoder_v2_ckpt_v1",
         "step": int(step),
@@ -2274,11 +2301,11 @@ def save_v2_checkpoint(
         "stage2_frozen_trunk": bool(raw_model.stage2_frozen_trunk),
         "drop_ratio": float(raw_model.drop_ratio),
         "cfg": raw_model.cfg.to_dict(),
-        "model_state": {k: v.detach().cpu() for k, v in raw_model.state_dict().items()},
+        "model_state": model_state,
         "optimizer_state": optimizer.state_dict() if optimizer is not None else None,
         "scheduler_state": scheduler.state_dict() if scheduler is not None else None,
         "criterion_state": criterion.state_dict() if criterion is not None else None,
-        "ema_state": ema.state_dict() if ema is not None else None,
+        "ema_state": ema_state,
         "rng_state": _capture_rng_state(),
         "extra": dict(extra or {}),
     }

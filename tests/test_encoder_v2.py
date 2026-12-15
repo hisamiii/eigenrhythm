@@ -77,7 +77,9 @@ from scripts.w3_train_worker import (
     CachedStage2PairDataset,
     PreflightConfig,
     estimate_stage1_peak_vram_gb,
+    push_checkpoint_to_hf,
     select_optimal_batch_size,
+    validate_hf_ckpt_prefix,
     ShmOpusCache,
     TrainV2Config,
     Wave3TeacherShardIndex,
@@ -1091,5 +1093,280 @@ def test_v22_zero_sync_steps_foreach_ema_and_h100_vram_selection():
     assert select_optimal_batch_size("NVIDIA RTX PRO 6000 Blackwell", 96.0, unmasked_safe=True) == (512, 1)
     assert select_optimal_batch_size("NVIDIA A100-SXM4-40GB", 40.0, unmasked_safe=True) == (192, 1)
     assert select_optimal_batch_size("NVIDIA L40S", 48.0, unmasked_safe=True) == (256, 1)
+
+
+def test_adversarial_gate_nan_checkpoint_and_weight_poisoning_blocked(tmp_path: Path):
+    """Blocker #1: non-finite steps abort BEFORE optimizer/EMA update and save_v2_checkpoint refuses NaN."""
+    torch.manual_seed(31)
+    cfg = _tiny_v22_cfg()
+    model = EncoderV2Base(cfg).train()
+    crit1 = EncoderV2Stage1Loss(acoustic_mrl_weight=0.35).train()
+    opt1 = build_v2_adamw(model, crit1, lr=1e-3, stage="stage1")
+    ema1 = UnwrappedModelEMA(model, decay=0.9)
+
+    w_before = {k: v.detach().clone() for k, v in model.named_parameters()}
+    ema_before = {k: v.detach().clone() for k, v in ema1.shadow.items()}
+
+    feats = torch.randn(4, 240, 144)
+    feats[0, 0, 0] = float("nan")  # poison forward/loss -> NaN loss & grads
+    aux = torch.randn(4, 144, 4)
+    tgts = _make_targets(cfg, 4, seed=31)
+
+    with pytest.raises(RuntimeError, match="Non-finite Stage-1"):
+        stage1_v2_train_step(
+            model,
+            crit1,
+            opt1,
+            targets=tgts,
+            feats=feats,
+            aux_stats=aux,
+            ema=ema1,
+            return_metrics=True,
+            error_if_nonfinite=True,
+        )
+    # Weights AND EMA shadow must be strictly unpoisoned (bit-for-bit identical)
+    for k, v in model.named_parameters():
+        assert torch.equal(v.detach(), w_before[k]), f"Stage-1 weight {k} poisoned after NaN step"
+    for k, v in ema1.shadow.items():
+        assert torch.equal(v.detach(), ema_before[k]), f"Stage-1 EMA {k} poisoned after NaN step"
+
+    # Stage-2 cached step: non-finite frozen input aborts BEFORE optimizer/EMA update
+    model.enter_stage2_frozen_trunk()
+    crit2 = EncoderV2Stage2Loss().train()
+    opt2 = build_v2_adamw(model, crit2, lr=1e-3, stage="stage2")
+    ema2 = CFOnlyModelEMA(model, decay=0.9)
+    fa = model.extract_frozen_cf_inputs(torch.randn(4, 240, 144), aux)
+    fb = model.extract_frozen_cf_inputs(torch.randn(4, 240, 144), aux)
+    fa["cf_tapped"][0, 0, 0, 0] = float("nan")
+    cf_before = {k: v.detach().clone() for k, v in model.cf_branch.named_parameters()}
+    ema2_before = {k: v.detach().clone() for k, v in ema2.shadow.items()}
+    with pytest.raises(RuntimeError, match="Non-finite Stage-2"):
+        stage2_v2_cached_train_step(
+            model,
+            crit2,
+            opt2,
+            frozen_a=fa,
+            frozen_b=fb,
+            ema=ema2,
+            return_metrics=True,
+            error_if_nonfinite=True,
+        )
+    for k, v in model.cf_branch.named_parameters():
+        assert torch.equal(v.detach(), cf_before[k])
+    for k, v in ema2.shadow.items():
+        assert torch.equal(v.detach(), ema2_before[k])
+
+    # save_v2_checkpoint MUST refuse to write when either model_state or ema_state contains NaN/Inf
+    ckpt_nan_ema = tmp_path / "nan_ema.pt"
+    first_ema_k = next(iter(ema2.shadow.keys()))
+    ema2.shadow[first_ema_k].fill_(float("nan"))
+    with pytest.raises(RuntimeError, match="Refusing to save checkpoint"):
+        save_v2_checkpoint(ckpt_nan_ema, model=model, ema=ema2, step=1, stage="stage2")
+    assert not ckpt_nan_ema.exists()
+
+    ckpt_nan_model = tmp_path / "nan_model.pt"
+    with torch.no_grad():
+        next(model.parameters()).fill_(float("inf"))
+    with pytest.raises(RuntimeError, match="Refusing to save checkpoint"):
+        save_v2_checkpoint(ckpt_nan_model, model=model, step=1, stage="stage2")
+    assert not ckpt_nan_model.exists()
+
+
+def test_adversarial_gate_stage2_cf_val_null_sanity():
+    """Blocker #2: evaluate_stage2_cf_val rejects NaN embeddings and scores collapsed constants near chance."""
+    N = 32
+    D = 256
+    crit2 = EncoderV2Stage2Loss().eval()
+
+    class _ConstantCFModel(torch.nn.Module):
+        def __init__(self, fill_val: float):
+            super().__init__()
+            self.fill_val = fill_val
+
+        def forward_cf_from_frozen_features(self, frozen: dict[str, torch.Tensor], return_svd: bool = False):
+            B = frozen["mulan_emb"].shape[0]
+            emb = torch.zeros((B, D), dtype=torch.float32)
+            emb[:, 0] = self.fill_val
+            return {
+                "cf_emb": emb,
+                "mulan_emb": frozen["mulan_emb"],
+                "clap2_emb": frozen["clap2_emb"],
+                "mert_emb": frozen["mert_emb"],
+            }
+
+    def _make_val_batch():
+        zeros = torch.zeros((N, 512), dtype=torch.float32)
+        f = {"mulan_emb": zeros, "clap2_emb": zeros, "mert_emb": zeros}
+        return [
+            {
+                "frozen_a": f,
+                "frozen_b": f,
+                "pair_weights": torch.ones(N, dtype=torch.float32),
+                "artist_a": torch.arange(N, dtype=torch.long),
+                "artist_b": torch.arange(N, 2 * N, dtype=torch.long),
+                "local_a": torch.arange(N, dtype=torch.long),
+                "local_b": torch.arange(N, 2 * N, dtype=torch.long),
+            }
+        ]
+
+    # 1. Collapsed constant embeddings must score near random chance (midpoint rank = (32+1)/2 = 16.5 -> R@10 == 0!)
+    m_const = _ConstantCFModel(1.0)
+    res_const = evaluate_stage2_cf_val(m_const, crit2, _make_val_batch(), device=torch.device("cpu"))
+    assert res_const["val_r@10"] == 0.0, f"Collapsed constant embeddings scored {res_const['val_r@10']}"
+    assert res_const["val_r@10_d64"] == 0.0
+    assert abs(res_const["val_mrr"] - (1.0 / 16.5)) < 1e-4
+
+    # 2. All-NaN embeddings must fail closed (never score 1.0!)
+    m_nan = _ConstantCFModel(float("nan"))
+    with pytest.raises(RuntimeError, match="Non-finite"):
+        evaluate_stage2_cf_val(m_nan, crit2, _make_val_batch(), device=torch.device("cpu"))
+
+
+def test_adversarial_gate_hf_namespace_isolation_worker_and_launcher(tmp_path: Path):
+    """Blocker #3: v2.2 auto-defaults to wave3_v22_checkpoints and blocks legacy prefix/trailing slash/subpaths."""
+    # Auto-default for v2.2 without explicit hf_ckpt_prefix
+    assert TrainV2Config(version="v2.2").hf_ckpt_prefix == "wave3_v22_checkpoints"
+    assert TrainColabConfig(version="v2.2").hf_ckpt_prefix == "wave3_v22_checkpoints"
+    # Legacy v2.1 keeps wave3_v2_checkpoints default
+    assert TrainV2Config(version="v2.1").hf_ckpt_prefix == "wave3_v2_checkpoints"
+    assert TrainColabConfig(version="v2.1").hf_ckpt_prefix == "wave3_v2_checkpoints"
+
+    bad_prefixes = [
+        "wave3_v2_checkpoints",
+        "wave3_v2_checkpoints/",
+        "/wave3_v2_checkpoints/",
+        "wave3_v2_checkpoints/sub",
+        "  wave3_v2_checkpoints/nested/run1/ ",
+    ]
+    dummy_file = tmp_path / "dummy.pt"
+    dummy_file.write_bytes(b"x")
+    for bad in bad_prefixes:
+        with pytest.raises(ValueError, match="Namespace isolation"):
+            validate_hf_ckpt_prefix("v2.2", bad)
+        with pytest.raises(ValueError, match="Namespace isolation"):
+            TrainV2Config(version="v2.2", hf_ckpt_prefix=bad)
+        with pytest.raises(ValueError, match="Namespace isolation"):
+            TrainColabConfig(version="v2.2", hf_ckpt_prefix=bad)
+        with pytest.raises(ValueError, match="Namespace isolation"):
+            push_checkpoint_to_hf(dummy_file, "hisamiii/eigenrhythm-cache", bad, version="v2.2")
+        # Also verify post-init mutation cannot sneak past run_train_colab or _build_remote_train_script
+        dcfg = TrainColabConfig.v22_defaults()
+        dcfg.hf_ckpt_prefix = bad
+        with pytest.raises(ValueError, match="Namespace isolation"):
+            run_train_colab(dcfg, dry_run=True)
+        with pytest.raises(ValueError, match="Namespace isolation"):
+            _build_remote_train_script(dcfg)
+
+
+def test_adversarial_gate_foreach_ema_tracks_dtype_move():
+    """Blocker #4: UnwrappedModelEMA & CFOnlyModelEMA must track live params after model.to(dtype)."""
+
+    class _Toy(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.lin = torch.nn.Linear(8, 4, bias=False)
+            with torch.no_grad():
+                self.lin.weight.fill_(1.0)
+
+    toy = _Toy()
+    ema = UnwrappedModelEMA(toy, decay=0.5)
+    ema.update(toy)
+    toy.to(torch.bfloat16)
+    with torch.no_grad():
+        toy.lin.weight.fill_(5.0)
+    ema.update(toy)
+    assert ema.shadow["lin.weight"].dtype == torch.bfloat16
+    # After 2nd update (d = min(0.5, 3/12) = 0.25), shadow = 0.25*1.0 + 0.75*5.0 = 4.0
+    assert torch.allclose(ema.shadow["lin.weight"].float(), torch.full_like(ema.shadow["lin.weight"].float(), 4.0), atol=0.1)
+
+    toy2 = _Toy()
+    ema_cf = CFOnlyModelEMA(toy2, decay=0.5)
+    ema_cf.update(toy2)
+    toy2.to(torch.bfloat16)
+    with torch.no_grad():
+        toy2.lin.weight.fill_(5.0)
+    ema_cf.update(toy2)
+    assert ema_cf.shadow["lin.weight"].dtype == torch.bfloat16
+    assert torch.allclose(ema_cf.shadow["lin.weight"].float(), torch.full_like(ema_cf.shadow["lin.weight"].float(), 4.0), atol=0.1)
+
+
+def test_adversarial_gate_monofold_side_zero_and_v22_batch_and_fp16_overflow(tmp_path: Path, caplog):
+    """Non-blocking #5, #6, #7: mono-fold zero side_mel, v2.2 auto batch=None + warn, and fp16 cast overflow."""
+    # #5: Mono-fold + loudness jitter + EQ + noise must keep side_mel (96:144) strictly 0.0
+    aug = Stage1LoudnessEQAugment(
+        Stage1LoudnessEQAugConfig(
+            p_loudness=1.0,
+            loudness_jitter_db=(4.0, 6.0),
+            p_eq_tilt=1.0,
+            eq_tilt_db=(1.5, 2.5),
+            p_mono_fold=1.0,
+            p_stereo_jitter=0.0,
+            p_noise=1.0,
+            noise_std=0.05,
+        )
+    ).train()
+    feats = torch.randn(4, 240, 144)
+    aux = torch.rand(4, 144, 4)
+    f_out, a_out, _t, _m = aug(feats, aux, None)
+    assert f_out[:, 96:144, :].abs().max().item() == 0.0
+    assert a_out[:, :, 3].abs().max().item() == 0.0
+
+    # #6: v2.2 defaults leave batch_size=None for auto unmasked-safe selection (384 on H100 80GB)
+    assert TrainV2Config.v22_defaults().batch_size is None
+    assert TrainColabConfig.v22_defaults().batch_size is None
+    remote_sh = _build_remote_train_script(TrainColabConfig.v22_defaults())
+    assert "--batch-size" not in remote_sh
+    assert select_optimal_batch_size("NVIDIA H100 80GB HBM3", 80.0, requested_batch_size=None, unmasked_safe=True) == (384, 1)
+    with caplog.at_level("WARNING"):
+        bs_explicit, _acc = select_optimal_batch_size(
+            "NVIDIA H100 80GB HBM3", 80.0, requested_batch_size=512, unmasked_safe=True
+        )
+    assert bs_explicit == 512
+    assert any("unmasked Stage-1 tail" in rec.message for rec in caplog.records)
+
+    # #7: Post-cast fp16 overflow in extract_stage2_frozen_trunk_cache must fail closed
+    cfg = _tiny_v22_cfg()
+    model = EncoderV2Base(cfg).eval()
+    stems = ["ov0", "ov1"]
+    tar_p = _make_synthetic_audio_tar(tmp_path, stems, seconds=1.0)
+    opus = ShmOpusCache(tmp_path / "ov_opus", n_samples=24_000)
+    opus.load_from_tars([tar_p])
+    man_p = tmp_path / "ov_manifest.json"
+    man_p.write_text(
+        json.dumps([{"local_idx": i, "orig_idx": 200 + i, "artist_id": i, "chunks": [stems[i]]} for i in range(2)]),
+        encoding="utf-8",
+    )
+    cf_npz = tmp_path / "ov_targets.npz"
+    np.savez(
+        cf_npz,
+        orig_train_indices=np.arange(200, 202, dtype=np.int32),
+        pairs=np.array([[0, 1], [1, 0]], dtype=np.int32),
+        weights=np.ones(2, dtype=np.float32),
+        svd_64=np.zeros((2, cfg.svd_dim), dtype=np.float32),
+        svd_mask=np.zeros(2, dtype=bool),
+    )
+    s2_ds = AlignedStage2CFDataset(man_p, stage2_cf_targets_path=cf_npz, seed=7)
+
+    orig_extract = model.extract_frozen_cf_inputs
+
+    def _overflow_extract(f, a):
+        out = orig_extract(f, a)
+        out["cf_tapped"] = torch.full_like(out["cf_tapped"], 1.0e5)  # finite fp32 -> inf in fp16!
+        return out
+
+    model.extract_frozen_cf_inputs = _overflow_extract  # type: ignore[method-assign]
+    with pytest.raises(RuntimeError, match="Non-finite overflow after casting"):
+        extract_stage2_frozen_trunk_cache(
+            model,
+            s2_ds,
+            opus,
+            device=torch.device("cpu"),
+            batch_size=2,
+            n_samples=24_000,
+            storage_dtype=torch.float16,
+            prefer_storage="mmap",
+            cache_dir=tmp_path / "ov_mmap",
+        )
+
 
 

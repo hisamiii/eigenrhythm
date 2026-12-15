@@ -83,7 +83,7 @@ class TrainColabConfig:
     stage: str = "both"
     hf_repo: str = "hisamiii/eigenrhythm-cache"
     hf_teachers_prefix: str = "wave3_v2_teachers"
-    hf_ckpt_prefix: str = "wave3_v2_checkpoints"
+    hf_ckpt_prefix: str | None = None
     hf_stage2_pack_prefix: str = "phase7_v12/local_pack"
     surgical_npz_hf_path: str = "wave3_hygiene/external_lb_wave3_p6_clean_surgical.npz"
     # Modular `#580` architecture hooks (promoted winner: `hybrid_diffv2_drop60_qknorm`)
@@ -91,8 +91,8 @@ class TrainColabConfig:
     drop_ratio: float = 0.60
     use_block_attnres: bool = False
     loop_upper_repeats: int = 1
-    # High-MFU training knobs
-    batch_size: int = 256
+    # High-MFU training knobs (`None` -> auto-select unmasked-safe batch size for detected GPU)
+    batch_size: int | None = 256
     steps_stage1: int = 20_000
     steps_stage2: int = 6_000
     warmup_steps: int = 500
@@ -108,6 +108,16 @@ class TrainColabConfig:
     skip_bootstrap: bool = False
     heartbeat_interval_s: float = HEARTBEAT_INTERVAL_S
 
+    def __post_init__(self) -> None:
+        self.version = _normalize_version(self.version)
+        if self.hf_ckpt_prefix is None:
+            self.hf_ckpt_prefix = (
+                "wave3_v22_checkpoints" if self.version == "v2.2" else "wave3_v2_checkpoints"
+            )
+        self.hf_ckpt_prefix = _validate_hf_ckpt_prefix(self.version, self.hf_ckpt_prefix)
+        if self.batch_size is not None and int(self.batch_size) <= 0:
+            self.batch_size = None
+
     @classmethod
     def v22_defaults(cls, **overrides) -> TrainColabConfig:
         """Isolated `encoder_v2.2` (`#596`) Colab preset writing strictly to `wave3_v22_checkpoints/`."""
@@ -115,6 +125,7 @@ class TrainColabConfig:
             "version": "v2.2",
             "session": "eigenrhythm-w3-v22-train",
             "hf_ckpt_prefix": "wave3_v22_checkpoints",
+            "batch_size": None,
             "steps_stage2": 16_000,
             "stage2_frozen_cache": True,
             "stage2_val_frac": 0.08,
@@ -134,8 +145,22 @@ def _normalize_version(version: str | None) -> str:
     raise ValueError(f"Unsupported encoder version {version!r}; expected 'v2.1' or 'v2.2'")
 
 
+def _validate_hf_ckpt_prefix(version: str | None, hf_ckpt_prefix: str | None) -> str:
+    ver = _normalize_version(version)
+    norm = str(hf_ckpt_prefix or "").strip().strip("/")
+    if not norm:
+        raise ValueError("hf_ckpt_prefix must be non-empty")
+    if ver == "v2.2" and (norm == "wave3_v2_checkpoints" or norm.startswith("wave3_v2_checkpoints/")):
+        raise ValueError(
+            "Namespace isolation violation: encoder v2.2 MUST NOT write to legacy 'wave3_v2_checkpoints' "
+            f"(or subpath {norm!r}); use 'wave3_v22_checkpoints' (or TrainColabConfig.v22_defaults())."
+        )
+    return norm
+
+
 def _build_remote_train_script(dcfg: TrainColabConfig) -> str:
     ver = _normalize_version(dcfg.version)
+    ckpt_prefix = _validate_hf_ckpt_prefix(ver, dcfg.hf_ckpt_prefix)
     qk_flag = "--use-qk-norm" if dcfg.use_qk_norm else "--no-qk-norm"
     deps = " ".join(shlex.quote(p) for p in TRAIN_PIP_DEPS)
     boot_block = (
@@ -152,7 +177,7 @@ def _build_remote_train_script(dcfg: TrainColabConfig) -> str:
         f'  --stage "{dcfg.stage}"',
         f'  --hf-repo "{dcfg.hf_repo}"',
         f'  --hf-teachers-prefix "{dcfg.hf_teachers_prefix}"',
-        f'  --hf-ckpt-prefix "{dcfg.hf_ckpt_prefix}"',
+        f'  --hf-ckpt-prefix "{ckpt_prefix}"',
         f'  --stage2-pack-prefix "{dcfg.hf_stage2_pack_prefix}"',
         f'  --surgical-npz-hf-path "{dcfg.surgical_npz_hf_path}"',
         f'  --work-dir "{REMOTE}/w3_train_work"',
@@ -162,9 +187,10 @@ def _build_remote_train_script(dcfg: TrainColabConfig) -> str:
     ]
     if dcfg.use_block_attnres:
         worker_args.append("  --use-block-attnres")
+    worker_args.append(f"  --loop-upper-repeats {int(dcfg.loop_upper_repeats)}")
+    if dcfg.batch_size is not None:
+        worker_args.append(f"  --batch-size {int(dcfg.batch_size)}")
     worker_args.extend([
-        f"  --loop-upper-repeats {int(dcfg.loop_upper_repeats)}",
-        f"  --batch-size {int(dcfg.batch_size)}",
         f"  --steps-stage1 {int(dcfg.steps_stage1)}",
         f"  --steps-stage2 {int(dcfg.steps_stage2)}",
         f"  --warmup-steps {int(dcfg.warmup_steps)}",
@@ -293,11 +319,7 @@ def run_train_colab(
             f"heartbeat_interval_s must be in (0, {MAX_HEARTBEAT_INTERVAL_S}], got {dcfg.heartbeat_interval_s}"
         )
     ver = _normalize_version(dcfg.version)
-    if ver == "v2.2" and dcfg.hf_ckpt_prefix == "wave3_v2_checkpoints":
-        raise ValueError(
-            "Namespace isolation violation: encoder v2.2 MUST NOT write to legacy 'wave3_v2_checkpoints'; "
-            "use 'wave3_v22_checkpoints' (or TrainColabConfig.v22_defaults())."
-        )
+    dcfg.hf_ckpt_prefix = _validate_hf_ckpt_prefix(ver, dcfg.hf_ckpt_prefix)
     schedule = validate_snipe_plan(
         dcfg.snipe_gpus,
         snipe_rounds=dcfg.snipe_rounds,
@@ -412,7 +434,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--use-block-attnres", action="store_true", default=False)
     p.add_argument("--loop-upper-repeats", type=int, default=1)
     # High-MFU training knobs
-    p.add_argument("--batch-size", type=int, default=256)
+    p.add_argument("--batch-size", type=int, default=None)
     p.add_argument("--steps-stage1", type=int, default=20_000)
     p.add_argument("--steps-stage2", type=int, default=None)
     p.add_argument("--warmup-steps", type=int, default=500)
@@ -456,7 +478,7 @@ def main(argv: list[str] | None = None) -> int:
         drop_ratio=args.drop_ratio,
         use_block_attnres=args.use_block_attnres,
         loop_upper_repeats=args.loop_upper_repeats,
-        batch_size=args.batch_size,
+        batch_size=args.batch_size if args.batch_size is not None else base.batch_size,
         steps_stage1=args.steps_stage1,
         steps_stage2=args.steps_stage2 if args.steps_stage2 is not None else base.steps_stage2,
         warmup_steps=args.warmup_steps,
