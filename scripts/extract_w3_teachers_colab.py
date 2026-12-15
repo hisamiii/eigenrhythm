@@ -49,6 +49,7 @@ from scripts.w3_teacher_worker import resolve_assigned_shards, resolve_manifest_
 log = logging.getLogger("extract_w3_teachers_colab")
 
 DEFAULT_SNIPE_GPUS: tuple[str, ...] = ("G4", "A100:HM", "A100", "H100", "H100:HM")
+SUPPORTED_TPUS: tuple[str, ...] = ("V6E1", "V5E1")
 FORBIDDEN_ALWAYS_GPUS: tuple[str, ...] = ("T4",)
 DEFAULT_SNIPE_ROUNDS = 6
 DEFAULT_BACKOFF_SCHEDULE_S: tuple[float, ...] = (15.0, 30.0, 45.0, 60.0, 90.0, 120.0)
@@ -77,18 +78,32 @@ class AcceleratorSpec:
     raw: str
     gpu: str
     high_mem: bool = False
+    accelerator_type: str = "gpu"  # "gpu" | "tpu"
+
+    @property
+    def is_tpu(self) -> bool:
+        return self.accelerator_type == "tpu"
 
     @classmethod
     def parse(cls, token: str) -> AcceleratorSpec:
         s = token.strip().upper()
         if not s:
             raise ValueError("Empty GPU token")
+        if s.startswith("TPU:"):
+            tpu = s.split(":", 1)[1].strip()
+            if tpu not in SUPPORTED_TPUS:
+                raise ValueError(f"Unsupported TPU {tpu!r}; expected one of {SUPPORTED_TPUS}")
+            return cls(raw=tpu, gpu=tpu, high_mem=False, accelerator_type="tpu")
+        if s in SUPPORTED_TPUS:
+            return cls(raw=s, gpu=s, high_mem=False, accelerator_type="tpu")
         if ":" in s:
             gpu, flag = s.split(":", 1)
-            return cls(raw=s, gpu=gpu, high_mem=(flag == "HM"))
-        return cls(raw=s, gpu=s, high_mem=False)
+            return cls(raw=s, gpu=gpu, high_mem=(flag == "HM"), accelerator_type="gpu")
+        return cls(raw=s, gpu=s, high_mem=False, accelerator_type="gpu")
 
     def colab_new_args(self, session: str) -> list[str]:
+        if self.is_tpu:
+            return ["new", "-s", session, "--tpu", self.gpu]
         args = ["new", "-s", session, "--gpu", self.gpu]
         if self.high_mem:
             args.append("--high-mem")
@@ -221,7 +236,7 @@ def snipe_colab_gpu(
                 colab_fn(cfg, *spec.colab_new_args(session), check=True, timeout=300)
                 log.info("Sniped %s cleanly on session %s!", spec.raw, session)
                 return spec
-            except RuntimeError as exc:
+            except (RuntimeError, subprocess.TimeoutExpired) as exc:
                 log.warning("Snipe miss %s: %s", spec.raw, str(exc)[-240:])
         if r_idx < len(schedule):
             delay = DEFAULT_BACKOFF_SCHEDULE_S[min(r_idx - 1, len(DEFAULT_BACKOFF_SCHEDULE_S) - 1)]

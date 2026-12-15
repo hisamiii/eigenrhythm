@@ -36,13 +36,14 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from eigenrhythm.device import _import_torch_xla, xla_sync
 from eigenrhythm.encoder_v1.augs import CODEC_PROFILES
 from eigenrhythm.encoder_v1.distill import (
     ModelEMA,
     Stage2SigLIPTasteLoss,
     build_adamw_param_groups,
     build_wsd_lr_lambda,
-    build_wsd_scheduler,
+    build_wsd_scheduler as _build_v1_wsd_scheduler,
     cosine_smooth_l1_loss,
     dispersive_loss,
 )
@@ -114,7 +115,83 @@ def sanitize_scalar_target(
 
 
 def _amp_dev_type(t: torch.Tensor) -> str:
-    return "cuda" if t.device.type == "cuda" else "cpu"
+    dt = t.device.type
+    if dt in ("cuda", "xla"):
+        return dt
+    return "cpu"
+
+
+def _to_cpu_recursive(obj: Any) -> Any:
+    """Recursively detach and move tensors to CPU for device-agnostic checkpoint serialization."""
+    if isinstance(obj, torch.Tensor):
+        return obj.detach().cpu()
+    if isinstance(obj, dict):
+        return {k: _to_cpu_recursive(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_to_cpu_recursive(v) for v in obj]
+    if isinstance(obj, tuple):
+        return tuple(_to_cpu_recursive(v) for v in obj)
+    return obj
+
+
+def _ema_lerp_update(
+    dsts: list[torch.Tensor],
+    srcs: list[torch.Tensor],
+    weight: float,
+    *,
+    use_foreach: bool | None = None,
+) -> None:
+    """Apply `dst.lerp_(src, weight)` using `_foreach_lerp_` on CUDA/CPU and XLA-safe tensor `lerp_` on XLA."""
+    if not dsts:
+        return
+    dev = dsts[0].device
+    allow_foreach = (dev.type != "xla") if use_foreach is None else bool(use_foreach)
+    if allow_foreach:
+        torch._foreach_lerp_(dsts, srcs, float(weight))
+        return
+    # CPU->device 0-d tensor creates a parameterized DeviceData HLO input on XLA (0 graph recompiles
+    # as EMA decay ramps across steps) and avoids `_foreach_lerp_` CPU fallbacks.
+    w_t = torch.tensor(float(weight), dtype=dsts[0].dtype).to(device=dev)
+    for dst, src in zip(dsts, srcs, strict=True):
+        dst.lerp_(src, w_t)
+
+
+def _extract_xla_lr_groups(
+    optimizer: torch.optim.Optimizer,
+) -> list[tuple[dict[str, Any], torch.device, torch.dtype]]:
+    """Temporarily replace XLA tensor `group['lr']` with Python float so `LambdaLR` stays pure-Python."""
+    meta: list[tuple[dict[str, Any], torch.device, torch.dtype]] = []
+    for g in optimizer.param_groups:
+        lr_obj = g.get("lr")
+        if isinstance(lr_obj, torch.Tensor) and lr_obj.device.type == "xla":
+            meta.append((g, lr_obj.device, lr_obj.dtype))
+            g["lr"] = float(g.get("_xla_lr_float", float(lr_obj.detach().cpu().item())))
+    return meta
+
+
+def _rebind_xla_lr_groups(meta: list[tuple[dict[str, Any], torch.device, torch.dtype]]) -> None:
+    """Rebind Python float `group['lr']` as CPU->XLA `DeviceData` 0-d tensor (zero HLO constant baking)."""
+    for g, dev, dt in meta:
+        lr_val = float(g["lr"])
+        g["_xla_lr_float"] = lr_val
+        g["lr"] = torch.tensor(lr_val, dtype=dt).to(device=dev)
+
+
+def _step_scheduler_device_safe(
+    scheduler: torch.optim.lr_scheduler.LRScheduler,
+    optimizer: torch.optim.Optimizer,
+    *,
+    is_xla: bool,
+) -> None:
+    """Step LR scheduler without calling `xla_tensor.fill_(python_float)` (prevents per-step HLO recompiles)."""
+    if not is_xla:
+        scheduler.step()
+        return
+    meta = _extract_xla_lr_groups(optimizer)
+    try:
+        scheduler.step()
+    finally:
+        _rebind_xla_lr_groups(meta)
 
 
 # ---------------------------------------------------------------------------
@@ -1634,12 +1711,14 @@ class UnwrappedModelEMA(ModelEMA):
     """`ModelEMA` unwrapping `_orig_mod` + live vectorized `torch._foreach_lerp_` (1 kernel vs 800+).
 
     Reads live parameter/buffer tensors on every update so `model.to(device)` / `model.to(dtype)`
-    or parameter replacement can never read stale detached tensor references.
+    or parameter replacement can never read stale detached tensor references. On PyTorch/XLA,
+    uses a parameterized 0-d device tensor `lerp_` loop (zero `_foreach` fallback, zero HLO recompiles).
     """
 
-    def __init__(self, model: nn.Module, *, decay: float = 0.999):
+    def __init__(self, model: nn.Module, *, decay: float = 0.999, use_foreach: bool | None = None):
         raw = getattr(model, "_orig_mod", model)
         super().__init__(raw, decay=decay)
+        self.use_foreach = use_foreach
 
     @torch.no_grad()
     def update(self, model: nn.Module) -> float:
@@ -1669,7 +1748,7 @@ class UnwrappedModelEMA(ModelEMA):
                 nonfloat.append((dst, src))
         w = 1.0 - float(d)
         for dsts, srcs in groups.values():
-            torch._foreach_lerp_(dsts, srcs, w)
+            _ema_lerp_update(dsts, srcs, w, use_foreach=self.use_foreach)
         for dst, src in nonfloat:
             dst.copy_(src)
         return float(d)
@@ -1684,12 +1763,14 @@ class CFOnlyModelEMA:
 
     Prevents floating-point 1-ULP rounding drift (`d * x + (1 - d) * x != x`) on frozen Stage-1
     acoustic weights during Stage-2 CF training, preserving exact `0.0` acoustic non-forgetting.
-    Reads live parameters on every update and uses vectorized `torch._foreach_lerp_`.
+    Reads live parameters on every update and uses vectorized `torch._foreach_lerp_` on CUDA/CPU
+    (or XLA-safe parameterized tensor `lerp_` on XLA).
     """
 
-    def __init__(self, model: nn.Module, *, decay: float = 0.999):
+    def __init__(self, model: nn.Module, *, decay: float = 0.999, use_foreach: bool | None = None):
         raw = getattr(model, "_orig_mod", model)
         self.decay = float(decay)
+        self.use_foreach = use_foreach
         self.num_updates = 0
         self.shadow: dict[str, torch.Tensor] = {
             k: v.detach().clone()
@@ -1720,7 +1801,7 @@ class CFOnlyModelEMA:
                 pair[1].append(src)
         w = 1.0 - float(d)
         for dsts, srcs in groups.values():
-            torch._foreach_lerp_(dsts, srcs, w)
+            _ema_lerp_update(dsts, srcs, w, use_foreach=self.use_foreach)
         return float(d)
 
     @torch.no_grad()
@@ -1752,6 +1833,29 @@ class CFOnlyModelEMA:
                 self.shadow[k].copy_(loaded_sh[k].to(device=self.shadow[k].device, dtype=self.shadow[k].dtype))
 
 
+def build_wsd_scheduler(
+    optimizer: torch.optim.Optimizer,
+    *,
+    warmup_steps: int,
+    total_steps: int,
+    decay_frac: float = 0.20,
+    min_lr_ratio: float = 0.05,
+) -> torch.optim.lr_scheduler.LambdaLR:
+    """XLA-safe WSD scheduler wrapper keeping `base_lrs` pure Python floats and XLA `lr` as `DeviceData`."""
+    meta = _extract_xla_lr_groups(optimizer)
+    try:
+        sched = _build_v1_wsd_scheduler(
+            optimizer,
+            warmup_steps=warmup_steps,
+            total_steps=total_steps,
+            decay_frac=decay_frac,
+            min_lr_ratio=min_lr_ratio,
+        )
+    finally:
+        _rebind_xla_lr_groups(meta)
+    return sched
+
+
 def build_cosine_scheduler(
     optimizer: torch.optim.Optimizer,
     *,
@@ -1774,7 +1878,12 @@ def build_cosine_scheduler(
         cos_val = 0.5 * (1.0 + math.cos(math.pi * prog))
         return min_r + (1.0 - min_r) * cos_val
 
-    return torch.optim.lr_scheduler.LambdaLR(optimizer, _lr_lambda)
+    meta = _extract_xla_lr_groups(optimizer)
+    try:
+        sched = torch.optim.lr_scheduler.LambdaLR(optimizer, _lr_lambda)
+    finally:
+        _rebind_xla_lr_groups(meta)
+    return sched
 
 
 def apply_ema_state_to_model(
@@ -1828,11 +1937,28 @@ def build_v2_adamw(
     fused: bool | None = None,
     stage: str = "stage1",
 ) -> torch.optim.AdamW:
-    """Construct `AdamW(fused=True)` on CUDA (CPU-safe fallback) with exact Stage-1/2 param groups."""
+    """Construct `AdamW(fused=True)` on CUDA, `capturable=True, foreach=False` on XLA, or CPU fallback."""
     if stage == "stage2" and not model.stage2_frozen_trunk:
         model.enter_stage2_frozen_trunk()
     groups = build_adamw_param_groups(model, criterion, lr=lr, weight_decay=weight_decay, cautious=False)
     any_cuda = any(p.is_cuda for g in groups for p in g["params"])
+    any_xla = any(p.device.type == "xla" for g in groups for p in g["params"])
+    if any_xla:
+        xla_dev = next(p.device for g in groups for p in g["params"] if p.device.type == "xla")
+        for g in groups:
+            g_lr = float(g.get("lr", lr))
+            g["_xla_lr_float"] = g_lr
+            g["lr"] = torch.tensor(g_lr, dtype=torch.float32).to(device=xla_dev)
+        lr_arg = torch.tensor(float(lr), dtype=torch.float32).to(device=xla_dev)
+        return torch.optim.AdamW(
+            groups,
+            lr=lr_arg,
+            betas=betas,
+            eps=eps,
+            fused=False,
+            foreach=False,
+            capturable=True,
+        )
     use_fused = any_cuda if fused is None else (bool(fused) and any_cuda)
     return torch.optim.AdamW(groups, lr=lr, betas=betas, eps=eps, fused=use_fused)
 
@@ -1953,20 +2079,26 @@ def stage1_v2_train_step(
     amp_dtype: torch.dtype | None = None,
     return_metrics: bool = True,
     error_if_nonfinite: bool = False,
+    zero_grad: bool = True,
+    step_optimizer: bool = True,
+    loss_scale: float = 1.0,
 ) -> dict[str, Any]:
     """Run one Stage-1 distillation step from either raw audio OR precomputed `(feats, aux_stats)`.
 
-    When `return_metrics=False`, eliminates every per-step GPU->CPU `.item()` sync (returning
-    `{"_loss_tensor": loss.detach()}` so training loops can accumulate on-GPU and sync only on
+    When `return_metrics=False`, eliminates every per-step GPU/TPU->CPU `.item()` sync (returning
+    `{"_loss_tensor": loss.detach()}` so training loops can accumulate on-device and sync only on
     logging / periodic finiteness checks). When `compiled_step_module` (`Stage1ForwardLossModule`)
     is provided and `return_metrics=False`, runs aug + SpecAugment + model + loss in one fused graph.
+    Supports micro-batch gradient accumulation via `zero_grad`, `step_optimizer`, and `loss_scale`.
     """
     model.train()
-    optimizer.zero_grad(set_to_none=True)
+    if zero_grad:
+        optimizer.zero_grad(set_to_none=True)
     dev_t = audio if audio is not None else feats
     assert dev_t is not None, "Either audio or (feats, aux_stats) must be supplied"
     dev_type = _amp_dev_type(dev_t)
-    use_amp = amp_dtype is not None and dev_type == "cuda"
+    is_xla = dev_type == "xla"
+    use_amp = amp_dtype is not None and dev_type in ("cuda", "xla")
 
     metrics: dict[str, Any] = {}
     with torch.amp.autocast(device_type=dev_type, dtype=amp_dtype or torch.bfloat16, enabled=use_amp):
@@ -2002,14 +2134,23 @@ def stage1_v2_train_step(
             out = model(audio, return_teacher=True, include_cf=False)
             loss, metrics = criterion(out, targets, return_metrics=return_metrics)
 
-    loss.backward()
+    bwd_loss = loss * float(loss_scale) if float(loss_scale) != 1.0 else loss
+    bwd_loss.backward()
+
+    if not step_optimizer:
+        if is_xla:
+            xla_sync()
+        if not return_metrics:
+            metrics["_loss_tensor"] = loss.detach()
+        return metrics
+
     gn_t: torch.Tensor | None = None
     if grad_clip > 0.0:
         params = trainable_params if trainable_params is not None else (
             [p for p in model.parameters() if p.requires_grad]
             + [p for p in criterion.parameters() if p.requires_grad]
         )
-        gn_t = torch.nn.utils.clip_grad_norm_(params, grad_clip, foreach=True)
+        gn_t = torch.nn.utils.clip_grad_norm_(params, grad_clip, foreach=(not is_xla))
 
     # Guard against weight/EMA poisoning whenever syncing metrics or explicitly requested
     if return_metrics or error_if_nonfinite:
@@ -2030,11 +2171,13 @@ def stage1_v2_train_step(
 
     optimizer.step()
     if scheduler is not None:
-        scheduler.step()
+        _step_scheduler_device_safe(scheduler, optimizer, is_xla=is_xla)
     if ema is not None:
         ema_d = float(ema.update(getattr(model, "_orig_mod", model)))
         if return_metrics:
             metrics["ema_decay"] = ema_d
+    if is_xla:
+        xla_sync()
     if not return_metrics:
         metrics["_loss_tensor"] = loss.detach()
     return metrics
@@ -2076,7 +2219,8 @@ def stage2_v2_train_step(
     dev_t = audio_a if audio_a is not None else feats_a
     assert dev_t is not None, "Either (audio_a, audio_b) or (feats_a, aux_a, feats_b, aux_b) required"
     dev_type = _amp_dev_type(dev_t)
-    use_amp = amp_dtype is not None and dev_type == "cuda"
+    is_xla = dev_type == "xla"
+    use_amp = amp_dtype is not None and dev_type in ("cuda", "xla")
 
     with torch.amp.autocast(device_type=dev_type, dtype=amp_dtype or torch.bfloat16, enabled=use_amp):
         if feats_a is not None and aux_a is not None and feats_b is not None and aux_b is not None:
@@ -2107,12 +2251,16 @@ def stage2_v2_train_step(
         params = raw_model.stage2_trainable_parameters() + [
             p for p in criterion.parameters() if p.requires_grad
         ]
-        metrics["grad_norm"] = float(torch.nn.utils.clip_grad_norm_(params, grad_clip).item())
+        metrics["grad_norm"] = float(
+            torch.nn.utils.clip_grad_norm_(params, grad_clip, foreach=(not is_xla)).item()
+        )
     optimizer.step()
     if scheduler is not None:
-        scheduler.step()
+        _step_scheduler_device_safe(scheduler, optimizer, is_xla=is_xla)
     if ema is not None:
         metrics["ema_decay"] = float(ema.update(raw_model))
+    if is_xla:
+        xla_sync()
     return metrics
 
 
@@ -2140,10 +2288,13 @@ def stage2_v2_cached_train_step(
     amp_dtype: torch.dtype | None = None,
     return_metrics: bool = True,
     error_if_nonfinite: bool = False,
+    zero_grad: bool = True,
+    step_optimizer: bool = True,
+    loss_scale: float = 1.0,
 ) -> dict[str, Any]:
     """Run one frozen-trunk Stage-2 CF step strictly through `cf_branch` (ZERO trunk forward!).
 
-    When `return_metrics=False`, eliminates all per-step GPU->CPU `.item()` syncs and (when
+    When `return_metrics=False`, eliminates all per-step GPU/TPU->CPU `.item()` syncs and (when
     `compiled_step_module` is provided) executes batched `[frozen_a, frozen_b]` CF side-adapter
     + SigLIP2 MRL loss in one compiled graph.
     """
@@ -2151,12 +2302,14 @@ def stage2_v2_cached_train_step(
     if not raw_model.stage2_frozen_trunk:
         raw_model.enter_stage2_frozen_trunk()
     raw_model.train()  # keeps Stage-1 modules in .eval() and trains ONLY cf_branch
-    optimizer.zero_grad(set_to_none=True)
+    if zero_grad:
+        optimizer.zero_grad(set_to_none=True)
     need_svd = svd_target_a is not None and svd_target_b is not None
 
     dev_t = frozen_a["mulan_emb"]
     dev_type = _amp_dev_type(dev_t)
-    use_amp = amp_dtype is not None and dev_type == "cuda"
+    is_xla = dev_type == "xla"
+    use_amp = amp_dtype is not None and dev_type in ("cuda", "xla")
 
     metrics: dict[str, Any] = {}
     with torch.amp.autocast(device_type=dev_type, dtype=amp_dtype or torch.bfloat16, enabled=use_amp):
@@ -2199,14 +2352,23 @@ def stage2_v2_cached_train_step(
                 return_metrics=return_metrics,
             )
 
-    loss.backward()
+    bwd_loss = loss * float(loss_scale) if float(loss_scale) != 1.0 else loss
+    bwd_loss.backward()
+
+    if not step_optimizer:
+        if is_xla:
+            xla_sync()
+        if not return_metrics:
+            metrics["_loss_tensor"] = loss.detach()
+        return metrics
+
     gn_t: torch.Tensor | None = None
     if grad_clip > 0.0:
         params = trainable_params if trainable_params is not None else (
             raw_model.stage2_trainable_parameters()
             + [p for p in criterion.parameters() if p.requires_grad]
         )
-        gn_t = torch.nn.utils.clip_grad_norm_(params, grad_clip, foreach=True)
+        gn_t = torch.nn.utils.clip_grad_norm_(params, grad_clip, foreach=(not is_xla))
 
     # Guard against CF weight/EMA poisoning whenever syncing metrics or explicitly requested
     if return_metrics or error_if_nonfinite:
@@ -2227,17 +2389,19 @@ def stage2_v2_cached_train_step(
 
     optimizer.step()
     if scheduler is not None:
-        scheduler.step()
+        _step_scheduler_device_safe(scheduler, optimizer, is_xla=is_xla)
     if ema is not None:
         ema_d = float(ema.update(raw_model))
         if return_metrics:
             metrics["ema_decay"] = ema_d
+    if is_xla:
+        xla_sync()
     if not return_metrics:
         metrics["_loss_tensor"] = loss.detach()
     return metrics
 
 
-def _capture_rng_state() -> dict[str, Any]:
+def _capture_rng_state(*, include_xla: bool = False) -> dict[str, Any]:
     state: dict[str, Any] = {
         "python": random.getstate(),
         "numpy": np.random.get_state(),
@@ -2245,6 +2409,13 @@ def _capture_rng_state() -> dict[str, Any]:
     }
     if torch.cuda.is_available():
         state["torch_cuda"] = torch.cuda.get_rng_state_all()
+    if include_xla:
+        _tx, xm = _import_torch_xla()
+        if xm is not None and hasattr(xm, "get_rng_state"):
+            try:
+                state["torch_xla"] = int(xm.get_rng_state())
+            except Exception:  # noqa: BLE001
+                pass
     return state
 
 
@@ -2261,6 +2432,13 @@ def _restore_rng_state(state: dict[str, Any] | None) -> None:
             torch.set_rng_state(t.cpu().to(torch.uint8))
     if "torch_cuda" in state and torch.cuda.is_available():
         torch.cuda.set_rng_state_all([s.cpu().to(torch.uint8) for s in state["torch_cuda"]])
+    if "torch_xla" in state:
+        _tx, xm = _import_torch_xla()
+        if xm is not None and hasattr(xm, "set_rng_state"):
+            try:
+                xm.set_rng_state(int(state["torch_xla"]))
+            except Exception:  # noqa: BLE001
+                pass
 
 
 def save_v2_checkpoint(
@@ -2278,11 +2456,15 @@ def save_v2_checkpoint(
     """Atomically save a full resumable `encoder_v2` checkpoint (weights, opt, sched, EMA, RNG).
 
     Fail-closed: verifies all floating-point model and EMA tensors are finite before writing.
+    Moves XLA optimizer/criterion tensors cleanly to CPU so checkpoints are device-agnostic.
     """
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
     # Unwrap torch.compile `_orig_mod` transparently if compiled
     raw_model = getattr(model, "_orig_mod", model)
+    is_xla_model = any(param.device.type == "xla" for param in raw_model.parameters())
+    if is_xla_model:
+        xla_sync(wait=True)
     model_state = {k: v.detach().cpu() for k, v in raw_model.state_dict().items()}
     for k, v in model_state.items():
         if v.is_floating_point() and not bool(torch.isfinite(v).all().item()):
@@ -2294,6 +2476,9 @@ def save_v2_checkpoint(
             for k, v in ema_sh.items():
                 if isinstance(v, torch.Tensor) and v.is_floating_point() and not bool(torch.isfinite(v).all().item()):
                     raise RuntimeError(f"Refusing to save checkpoint {p.name}: non-finite values in ema_state[{k!r}]")
+    opt_state = _to_cpu_recursive(optimizer.state_dict()) if optimizer is not None else None
+    sched_state = _to_cpu_recursive(scheduler.state_dict()) if scheduler is not None else None
+    crit_state = _to_cpu_recursive(criterion.state_dict()) if criterion is not None else None
     payload: dict[str, Any] = {
         "schema_version": "encoder_v2_ckpt_v1",
         "step": int(step),
@@ -2302,11 +2487,11 @@ def save_v2_checkpoint(
         "drop_ratio": float(raw_model.drop_ratio),
         "cfg": raw_model.cfg.to_dict(),
         "model_state": model_state,
-        "optimizer_state": optimizer.state_dict() if optimizer is not None else None,
-        "scheduler_state": scheduler.state_dict() if scheduler is not None else None,
-        "criterion_state": criterion.state_dict() if criterion is not None else None,
+        "optimizer_state": opt_state,
+        "scheduler_state": sched_state,
+        "criterion_state": crit_state,
         "ema_state": ema_state,
-        "rng_state": _capture_rng_state(),
+        "rng_state": _capture_rng_state(include_xla=is_xla_model),
         "extra": dict(extra or {}),
     }
     tmp = p.with_name(f".tmp_{os.getpid()}_{p.name}")
@@ -2332,7 +2517,13 @@ def load_v2_checkpoint(
     When `use_ema=True` and `ema_state` is present in the checkpoint, overlays the EMA shadow
     weights onto `model` after loading `model_state` (preserving all non-parameter buffers).
     """
-    ckpt = torch.load(Path(path), map_location=map_location, weights_only=False)
+    load_loc: str | torch.device = (
+        "cpu"
+        if (isinstance(map_location, torch.device) and map_location.type == "xla")
+        or (isinstance(map_location, str) and map_location.strip().lower().startswith("xla"))
+        else map_location
+    )
+    ckpt = torch.load(Path(path), map_location=load_loc, weights_only=False)
     raw_model = getattr(model, "_orig_mod", model)
     raw_model.load_state_dict(ckpt["model_state"], strict=True)
     ema_load_info = {"loaded": False, "n_params_loaded": 0, "max_diff_vs_model_state": 0.0}
@@ -2346,6 +2537,17 @@ def load_v2_checkpoint(
             raw_model.set_drop_ratio(float(ckpt["drop_ratio"]))
     if optimizer is not None and ckpt.get("optimizer_state") is not None:
         optimizer.load_state_dict(ckpt["optimizer_state"])
+        model_dev = next((p.device for p in raw_model.parameters()), torch.device("cpu"))
+        if model_dev.type == "xla":
+            for g in optimizer.param_groups:
+                lr_val = float(g["lr"].detach().cpu().item()) if isinstance(g.get("lr"), torch.Tensor) else float(g["lr"])
+                g["_xla_lr_float"] = lr_val
+                g["lr"] = torch.tensor(lr_val, dtype=torch.float32).to(device=model_dev)
+            for st in optimizer.state.values():
+                if isinstance(st, dict):
+                    for sk, sv in list(st.items()):
+                        if isinstance(sv, torch.Tensor) and sv.device != model_dev:
+                            st[sk] = sv.to(device=model_dev)
     if scheduler is not None and ckpt.get("scheduler_state") is not None:
         scheduler.load_state_dict(ckpt["scheduler_state"])
     if criterion is not None and ckpt.get("criterion_state") is not None:
@@ -2354,6 +2556,8 @@ def load_v2_checkpoint(
         ema.load_state_dict(ckpt["ema_state"])
     if restore_rng:
         _restore_rng_state(ckpt.get("rng_state"))
+    if any(p.device.type == "xla" for p in raw_model.parameters()):
+        xla_sync(wait=True)
     return {
         "step": int(ckpt.get("step", 0)),
         "stage": str(ckpt.get("stage", "stage1")),

@@ -63,7 +63,12 @@ import torch
 import torch.nn.functional as F
 from torch.utils.data import DataLoader, Dataset
 
-from eigenrhythm.encoder_v1.distill import build_wsd_scheduler
+from eigenrhythm.device import (
+    amp_device_type,
+    resolve_torch_device,
+    xla_hardware_info,
+    xla_sync,
+)
 from eigenrhythm.encoder_v2.distill import (
     ALL4_WHITENED_TEACHER_KEYS,
     CFOnlyModelEMA,
@@ -81,6 +86,7 @@ from eigenrhythm.encoder_v2.distill import (
     UnwrappedModelEMA,
     build_cosine_scheduler,
     build_v2_adamw,
+    build_wsd_scheduler,
     compute_active_drop_ratio,
     in_raw_audio_parity_tail,
     load_v2_checkpoint,
@@ -147,6 +153,13 @@ GPU_PEAK_BF16_TFLOPS: dict[str, float] = {
     "L40S": 362.0,
     "A100": 312.0,
     "L4": 121.0,
+    "TPU V6E": 918.0,
+    "V6E1": 918.0,
+    "TRILLIUM": 918.0,
+    "TPU V5P": 459.0,
+    "TPU V5E": 197.0,
+    "V5E1": 197.0,
+    "TPU": 197.0,
     "CPU": 0.5,
 }
 
@@ -234,6 +247,10 @@ def select_optimal_batch_size(
             return max(min_batch, min(max_batch, 256)), 1
         if vram_gb >= 38.0 or "A100" in upper:
             return min(max_batch, 192), 1
+        if vram_gb >= 28.0 or "V6E" in upper or "TRILLIUM" in upper:
+            micro = min(max_batch, 128)
+            accum = max(1, (min_batch + micro - 1) // micro)
+            return micro, accum
         micro = 64 if vram_gb >= 14.0 else 32
         accum = max(1, (min_batch + micro - 1) // micro)
         return micro, accum
@@ -241,6 +258,10 @@ def select_optimal_batch_size(
         return min(max_batch, 512), 1
     if vram_gb >= 40.0 or "A100" in upper or "G4" in upper or "L40" in upper:
         return max(min_batch, min(max_batch, 256)), 1
+    if vram_gb >= 28.0 or "V6E" in upper or "TRILLIUM" in upper:
+        micro = min(max_batch, 192)
+        accum = max(1, (min_batch + micro - 1) // micro)
+        return micro, accum
     micro = 64 if vram_gb >= 16.0 else 32
     accum = max(1, (min_batch + micro - 1) // micro)
     return micro, accum
@@ -295,7 +316,7 @@ def maybe_compile_model(
         info["reason"] = "disabled"
         return model, info
     if device.type != "cuda":
-        info["reason"] = "skipped_on_cpu"
+        info["reason"] = "skipped_on_xla" if device.type == "xla" else "skipped_on_cpu"
         return model, info
     try:
         compiled = torch.compile(model, mode=compile_mode, dynamic=False)
@@ -1995,7 +2016,7 @@ def extract_stage2_frozen_trunk_cache(
         raise Stage2AlignmentError("extract_stage2_frozen_trunk_cache found zero matching Stage-2 chunks!")
 
     if storage_dtype is None:
-        sdtype = torch.bfloat16 if device.type == "cuda" else torch.float32
+        sdtype = torch.bfloat16 if device.type in ("cuda", "xla") else torch.float32
     else:
         sdtype = storage_dtype
 
@@ -2025,13 +2046,14 @@ def extract_stage2_frozen_trunk_cache(
     prev_drop = raw.drop_ratio
     raw.eval()
     raw.set_drop_ratio(0.0)
-    use_amp = device.type == "cuda"
+    use_amp = device.type in ("cuda", "xla")
+    amp_dev = amp_device_type(device)
     try:
         for b0 in range(0, n_total, bs):
             b1 = min(n_total, b0 + bs)
             b_keys = chunk_keys[b0:b1]
             f_b, a_b = _read_stage2_chunk_frontend_batch(b_keys, s2_opus, raw, device=device, n_samples=n_samples)
-            with torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=use_amp):
+            with torch.amp.autocast(device_type=amp_dev, dtype=torch.bfloat16, enabled=use_amp):
                 frozen_b = raw.extract_frozen_cf_inputs(f_b, a_b)
 
             for k, val in frozen_b.items():
@@ -2147,7 +2169,8 @@ def evaluate_stage2_cf_val(
     raw = getattr(model, "_orig_mod", model)
     was_train = raw.training
     raw.eval()
-    use_amp = amp_dtype is not None and device.type == "cuda"
+    use_amp = amp_dtype is not None and device.type in ("cuda", "xla")
+    amp_dev = amp_device_type(device)
 
     loss_accum: dict[str, list[float]] = {}
     embs_a: list[torch.Tensor] = []
@@ -2158,7 +2181,7 @@ def evaluate_stage2_cf_val(
     try:
         for vb in val_batches:
             need_svd = vb.get("svd_target_a") is not None and vb.get("svd_target_b") is not None
-            with torch.amp.autocast(device_type="cuda" if device.type == "cuda" else "cpu", dtype=amp_dtype or torch.bfloat16, enabled=use_amp):
+            with torch.amp.autocast(device_type=amp_dev, dtype=amp_dtype or torch.bfloat16, enabled=use_amp):
                 if "frozen_a" in vb and "frozen_b" in vb:
                     out_a = raw.forward_cf_from_frozen_features(vb["frozen_a"], return_svd=need_svd)
                     out_b = raw.forward_cf_from_frozen_features(vb["frozen_b"], return_svd=need_svd)
@@ -3383,10 +3406,14 @@ def run_preflight_gate(
                     f"checkpoint_resume_failed: max_param_diff={max_param_diff}, loss_diff={loss_diff}"
                 )
 
-        # ---- Check 4: Sustained MFU % Gate (supports zero-sync `_loss_tensor` steps!) ----
-        is_cuda_model = torch.cuda.is_available() and next(raw_model.parameters()).is_cuda
+        # ---- Check 4: Sustained MFU % Gate (supports zero-sync `_loss_tensor` steps on CUDA & XLA!) ----
+        param_dev = next(raw_model.parameters()).device
+        is_cuda_model = torch.cuda.is_available() and param_dev.type == "cuda"
+        is_xla_model = param_dev.type == "xla"
         if is_cuda_model:
             torch.cuda.synchronize()
+        elif is_xla_model:
+            xla_sync(wait=True)
         t0 = time.perf_counter()
         n_steps = 0
         loss_accum_t: torch.Tensor | None = None
@@ -3407,11 +3434,15 @@ def run_preflight_gate(
             if n_steps >= int(pfc.min_measured_steps):
                 if is_cuda_model:
                     torch.cuda.synchronize()
+                elif is_xla_model:
+                    xla_sync(wait=True)
                 if (time.perf_counter() - t0) >= float(pfc.preflight_seconds):
                     break
 
         if is_cuda_model:
             torch.cuda.synchronize()
+        elif is_xla_model:
+            xla_sync(wait=True)
         if loss_accum_t is not None and not bool(torch.isfinite(loss_accum_t).item()):
             failures.append("nan_during_mfu_benchmark")
 
@@ -3506,7 +3537,10 @@ class TrainV2Config:
     use_block_attnres: bool = False
     loop_upper_repeats: int = 1
     # High-MFU training knobs
+    device: str = "auto"  # "auto" | "cuda" | "xla" | "cpu"
+    tpu: str | None = None  # optional accelerator hint (e.g. "V6E1" | "V5E1")
     batch_size: int | None = 256
+    grad_accum: int | None = None
     total_steps_stage1: int = 20_000
     total_steps_stage2: int = 6_000
     warmup_steps: int = 500
@@ -3565,6 +3599,17 @@ class TrainV2Config:
         self.hf_ckpt_prefix = validate_hf_ckpt_prefix(self.version, self.hf_ckpt_prefix)
         if self.batch_size is not None and int(self.batch_size) <= 0:
             self.batch_size = None
+        if self.grad_accum is not None and int(self.grad_accum) <= 0:
+            self.grad_accum = None
+        self.device = (self.device or "auto").strip().lower()
+        if self.device not in ("auto", "cuda", "xla", "tpu", "cpu"):
+            raise ValueError(f"Unsupported device {self.device!r}; expected 'auto', 'cuda', 'xla', or 'cpu'")
+        if self.device == "tpu":
+            self.device = "xla"
+        if self.tpu is not None:
+            self.tpu = str(self.tpu).strip().upper() or None
+            if self.tpu is not None and self.device == "auto":
+                self.device = "xla"
 
     @classmethod
     def v22_defaults(cls, **overrides: Any) -> TrainV2Config:
@@ -3746,8 +3791,17 @@ def run_synthetic_pipeline_smoke(
     """Deterministic CPU/GPU end-to-end synthetic smoke exercising Stage 1 + Stage 2 + Pre-Flight."""
     torch.manual_seed(int(tcfg.seed))
     np.random.seed(int(tcfg.seed))
-    device = torch.device("cuda" if torch.cuda.is_available() and tcfg.use_compile else "cpu")
-    gpu_name = torch.cuda.get_device_name(0) if device.type == "cuda" else "CPU"
+    if tcfg.device != "auto":
+        device = resolve_torch_device(tcfg.device)
+    else:
+        device = torch.device("cuda" if torch.cuda.is_available() and tcfg.use_compile else "cpu")
+    if device.type == "cuda":
+        gpu_name = torch.cuda.get_device_name(0)
+    elif device.type == "xla":
+        gpu_name, _ = xla_hardware_info(device)
+    else:
+        gpu_name = "CPU"
+    smoke_amp_dtype = torch.bfloat16 if device.type in ("cuda", "xla") else None
 
     work_d = Path(tcfg.work_dir)
     work_d.mkdir(parents=True, exist_ok=True)
@@ -3812,7 +3866,7 @@ def run_synthetic_pipeline_smoke(
             spec_aug=spec_aug,
             scheduler=sched1,
             grad_clip=tcfg.grad_clip,
-            amp_dtype=torch.bfloat16 if device.type == "cuda" else None,
+            amp_dtype=smoke_amp_dtype,
         )
 
     pfc = preflight_cfg or PreflightConfig(
@@ -3856,7 +3910,7 @@ def run_synthetic_pipeline_smoke(
             scheduler=sched1,
             ema=ema,
             grad_clip=tcfg.grad_clip,
-            amp_dtype=torch.bfloat16 if device.type == "cuda" else None,
+            amp_dtype=smoke_amp_dtype,
         )
         m["active_drop_ratio"] = dr
         m["in_parity_tail"] = float(in_tail)
@@ -3915,7 +3969,7 @@ def run_synthetic_pipeline_smoke(
                 svd_target_b=svd_b,
                 scheduler=sched2,
                 grad_clip=tcfg.grad_clip,
-                amp_dtype=torch.bfloat16 if device.type == "cuda" else None,
+                amp_dtype=smoke_amp_dtype,
             )
             s2_history.append(m2)
 
@@ -4070,7 +4124,7 @@ def run_production_training(
     """
     torch.manual_seed(int(tcfg.seed))
     np.random.seed(int(tcfg.seed))
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    device = resolve_torch_device(tcfg.device)
     if device.type == "cuda":
         if getattr(torch.version, "hip", None) is not None:
             torch.backends.cudnn.enabled = False
@@ -4079,20 +4133,36 @@ def run_production_training(
             torch.backends.cuda.matmul.allow_tf32 = True
             torch.backends.cudnn.allow_tf32 = True
             torch.backends.cudnn.benchmark = True
-    gpu_name = torch.cuda.get_device_name(0) if device.type == "cuda" else "CPU"
-    vram_gb = (
-        torch.cuda.get_device_properties(0).total_memory / (1024.0 ** 3)
-        if device.type == "cuda"
-        else 0.0
-    )
+        gpu_name = torch.cuda.get_device_name(0)
+        vram_gb = torch.cuda.get_device_properties(0).total_memory / (1024.0 ** 3)
+    elif device.type == "xla":
+        gpu_name, vram_gb = xla_hardware_info(device)
+        if tcfg.tpu and "V6E" in tcfg.tpu.upper() and "V6E" not in gpu_name.upper():
+            gpu_name = "TPU v6e-1"
+            if vram_gb <= 0.0:
+                vram_gb = 32.0
+        elif tcfg.tpu and "V5E" in tcfg.tpu.upper() and "V5E" not in gpu_name.upper():
+            gpu_name = "TPU v5e-1"
+            if vram_gb <= 0.0:
+                vram_gb = 16.0
+    else:
+        gpu_name = "CPU"
+        vram_gb = 0.0
+    stage_amp_dtype = torch.bfloat16 if device.type in ("cuda", "xla") else None
+    frontend_build_device = torch.device("cpu") if device.type == "xla" else device
     ver = normalize_encoder_version(tcfg.version)
     ckpt_prefix = validate_hf_ckpt_prefix(ver, tcfg.hf_ckpt_prefix)
     tcfg.hf_ckpt_prefix = ckpt_prefix
-    micro_bs, _accum = select_optimal_batch_size(
+    micro_bs, auto_accum = select_optimal_batch_size(
         gpu_name,
         vram_gb,
         requested_batch_size=tcfg.batch_size,
         unmasked_safe=(ver == "v2.2"),
+    )
+    grad_accum = (
+        int(tcfg.grad_accum)
+        if (tcfg.grad_accum is not None and int(tcfg.grad_accum) > 0)
+        else (int(auto_accum) if device.type == "xla" else 1)
     )
     work_d = Path(tcfg.work_dir)
     cache_root = Path(tcfg.shared_cache_dir) if tcfg.shared_cache_dir else work_d
@@ -4199,10 +4269,12 @@ def run_production_training(
                     keys=wanted_stems,
                     tar_sources=tar_refs,
                     tar_fetcher=_hf_tar_fetch,
-                    device=device,
+                    device=frontend_build_device,
                     num_workers=max(1, int(tcfg.num_workers)),
                     unlink_after_tar=True,
                 )
+                if frontend_build_device != device:
+                    model.frontend.to(device)
                 audio_cache_info = {"mode": "frontend_mmap", **fe_meta}
             else:
                 tar_disk_dir = cache_root / "s1_audio_tars"
@@ -4227,10 +4299,12 @@ def run_production_training(
                     model.frontend,
                     s1_mmap_dir,
                     keys=[shard_index.stems[i] for i in valid_s1_indices],
-                    device=device,
+                    device=frontend_build_device,
                     num_workers=max(1, int(tcfg.num_workers)),
                     unlink_after_tar=False,
                 )
+                if frontend_build_device != device:
+                    model.frontend.to(device)
                 audio_cache_info = {"mode": "frontend_mmap", **fe_meta}
             elif opus_s1.frontend_mmap is None and s1_cache_mode == "pcm_mmap":
                 audio_cache_info = _maybe_build_pcm_mmap(
@@ -4418,7 +4492,7 @@ def run_production_training(
             compile_mode=tcfg.compile_mode,
             device=device,
         )
-        use_fused_s1_step = bool(s1_step_compile_info.get("enabled")) and (
+        use_fused_s1_step = (bool(s1_step_compile_info.get("enabled")) or device.type == "xla") and (
             v22_input_aug is not None or not tcfg.use_mastering_aug
         )
 
@@ -4455,33 +4529,92 @@ def run_production_training(
                 tgt_w = tgt_aug
             return f_b, a_b, tgt_w
 
+        def _run_s1_accum_step(
+            *,
+            apply_augs: bool,
+            use_fused_now: bool,
+            in_tail: bool,
+            want_metrics: bool,
+            error_if_nonfinite: bool,
+            step_ema: UnwrappedModelEMA | None,
+        ) -> dict[str, Any]:
+            if grad_accum <= 1:
+                x_b, tgt_b = s1_prefetch.next_batch()
+                f_b, a_b, tgt_w = _s1_prepare_batch(
+                    x_b, tgt_b, apply_augs=apply_augs, defer_v22_input_aug=use_fused_now
+                )
+                return stage1_v2_train_step(
+                    model_exec,
+                    crit1,
+                    opt1,
+                    targets=tgt_w,
+                    feats=f_b,
+                    aux_stats=a_b,
+                    spec_aug=None if (in_tail or use_fused_now) else spec_aug,
+                    compiled_step_module=s1_step_exec if use_fused_now else None,
+                    apply_input_aug=bool(
+                        use_fused_now and apply_augs and tcfg.use_mastering_aug and v22_input_aug is not None
+                    ),
+                    apply_spec_aug=bool(use_fused_now and (not in_tail)),
+                    trainable_params=s1_trainable_params,
+                    scheduler=sched1,
+                    ema=step_ema,
+                    grad_clip=tcfg.grad_clip,
+                    amp_dtype=stage_amp_dtype,
+                    return_metrics=want_metrics,
+                    error_if_nonfinite=error_if_nonfinite,
+                )
+            loss_scale = 1.0 / float(grad_accum)
+            last_res: dict[str, Any] = {}
+            for mb in range(grad_accum):
+                is_first = mb == 0
+                is_last = mb == (grad_accum - 1)
+                mb_metrics = want_metrics and is_last
+                mb_fused = use_fused_now and (not mb_metrics)
+                x_b, tgt_b = s1_prefetch.next_batch()
+                f_b, a_b, tgt_w = _s1_prepare_batch(
+                    x_b, tgt_b, apply_augs=apply_augs, defer_v22_input_aug=mb_fused
+                )
+                last_res = stage1_v2_train_step(
+                    model_exec,
+                    crit1,
+                    opt1,
+                    targets=tgt_w,
+                    feats=f_b,
+                    aux_stats=a_b,
+                    spec_aug=None if (in_tail or mb_fused) else spec_aug,
+                    compiled_step_module=s1_step_exec if mb_fused else None,
+                    apply_input_aug=bool(
+                        mb_fused and apply_augs and tcfg.use_mastering_aug and v22_input_aug is not None
+                    ),
+                    apply_spec_aug=bool(mb_fused and (not in_tail)),
+                    trainable_params=s1_trainable_params,
+                    scheduler=sched1 if is_last else None,
+                    ema=step_ema if is_last else None,
+                    grad_clip=tcfg.grad_clip,
+                    amp_dtype=stage_amp_dtype,
+                    return_metrics=mb_metrics,
+                    error_if_nonfinite=error_if_nonfinite and is_last,
+                    zero_grad=is_first,
+                    step_optimizer=is_last,
+                    loss_scale=loss_scale,
+                )
+            return last_res
+
         s1_gate_calls = [0]
 
         def _s1_step_for_gate() -> dict[str, Any]:
             # Preflight MFU runs with `apply_augs=True` and production zero-sync fused compiled path!
             s1_gate_calls[0] += 1
             want_metrics = s1_gate_calls[0] <= max(1, int((preflight_cfg.warmup_steps if preflight_cfg else 3)))
-            x_b, tgt_b = s1_prefetch.next_batch()
             use_fused_now = use_fused_s1_step and (not want_metrics)
-            f_b, a_b, tgt_w = _s1_prepare_batch(
-                x_b, tgt_b, apply_augs=True, defer_v22_input_aug=use_fused_now
-            )
-            return stage1_v2_train_step(
-                model_exec,
-                crit1,
-                opt1,
-                targets=tgt_w,
-                feats=f_b,
-                aux_stats=a_b,
-                spec_aug=None if use_fused_now else spec_aug,
-                compiled_step_module=s1_step_exec if use_fused_now else None,
-                apply_input_aug=bool(use_fused_now and tcfg.use_mastering_aug and v22_input_aug is not None),
-                apply_spec_aug=use_fused_now,
-                trainable_params=s1_trainable_params,
-                scheduler=sched1,
-                grad_clip=tcfg.grad_clip,
-                amp_dtype=torch.bfloat16 if device.type == "cuda" else None,
-                return_metrics=want_metrics,
+            return _run_s1_accum_step(
+                apply_augs=True,
+                use_fused_now=use_fused_now,
+                in_tail=False,
+                want_metrics=want_metrics,
+                error_if_nonfinite=False,
+                step_ema=None,
             )
 
         def _s1_deterministic_resume_step() -> dict[str, float]:
@@ -4514,7 +4647,7 @@ def run_production_training(
                 spec_aug=spec_aug,
                 scheduler=sched1,
                 grad_clip=tcfg.grad_clip,
-                amp_dtype=torch.bfloat16 if device.type == "cuda" else None,
+                amp_dtype=stage_amp_dtype,
             )
 
         # Mandatory fail-closed pre-flight gate on REAL union_rows & blocklists!
@@ -4525,7 +4658,7 @@ def run_production_training(
             scheduler=sched1,
             step_fn=_s1_step_for_gate,
             resume_step_fn=_s1_deterministic_resume_step,
-            batch_size=B,
+            batch_size=B * grad_accum,
             seq_len=seq_len,
             stage="stage1",
             gpu_name=gpu_name,
@@ -4543,14 +4676,16 @@ def run_production_training(
         )
         mfu_chk = pf_report.get("checks", {}).get("mfu_gate", {})
         log.info(
-            "PREFLIGHT PASSED: gpu=%s B=%d mfu=%.2f%% (%.2f/%.2f TFLOPS, %.2f ms/step, compile=%s)",
+            "PREFLIGHT PASSED: dev=%s B=%d (accum=%d eff=%d) mfu=%.2f%% (%.2f/%.2f TFLOPS, %.2f ms/step, compile=%s)",
             gpu_name,
             B,
+            grad_accum,
+            B * grad_accum,
             float(mfu_chk.get("measured_mfu_pct", 0.0)),
             float(mfu_chk.get("achieved_tflops", 0.0)),
             float(mfu_chk.get("peak_tflops", 0.0)),
             float(mfu_chk.get("ms_per_step", 0.0)),
-            compile_info.get("mode") if compile_info.get("enabled") else "eager",
+            "xla" if device.type == "xla" else (compile_info.get("mode") if compile_info.get("enabled") else "eager"),
         )
         if tcfg.push_checkpoints_to_hf and (work_d / "preflight_report.json").is_file():
             push_checkpoint_to_hf(work_d / "preflight_report.json", tcfg.hf_repo, ckpt_prefix, version=ver)
@@ -4568,29 +4703,14 @@ def run_production_training(
             )
             model.set_drop_ratio(dr)
             in_tail = in_raw_audio_parity_tail(step, tcfg.total_steps_stage1, tail_frac=tcfg.unmasked_tail_frac)
-            x_b, tgt_b = s1_prefetch.next_batch()
             use_fused_now = use_fused_s1_step and (not is_log_step)
-            f_b, a_b, tgt_w = _s1_prepare_batch(
-                x_b, tgt_b, apply_augs=not in_tail, defer_v22_input_aug=use_fused_now
-            )
-            step_res = stage1_v2_train_step(
-                model_exec,
-                crit1,
-                opt1,
-                targets=tgt_w,
-                feats=f_b,
-                aux_stats=a_b,
-                spec_aug=None if (in_tail or use_fused_now) else spec_aug,
-                compiled_step_module=s1_step_exec if use_fused_now else None,
-                apply_input_aug=bool(use_fused_now and (not in_tail) and tcfg.use_mastering_aug and v22_input_aug is not None),
-                apply_spec_aug=bool(use_fused_now and (not in_tail)),
-                trainable_params=s1_trainable_params,
-                scheduler=sched1,
-                ema=ema,
-                grad_clip=tcfg.grad_clip,
-                amp_dtype=torch.bfloat16 if device.type == "cuda" else None,
-                return_metrics=is_log_step,
+            step_res = _run_s1_accum_step(
+                apply_augs=not in_tail,
+                use_fused_now=use_fused_now,
+                in_tail=in_tail,
+                want_metrics=is_log_step,
                 error_if_nonfinite=is_log_step,
+                step_ema=ema,
             )
             if is_log_step:
                 # Check prior accumulated window BEFORE resetting, plus current step loss & grad_norm!
@@ -4695,7 +4815,9 @@ def run_production_training(
                         tgt_v = {k: v.to(device) for k, v in vb_tgt.items()}
                         f_v, a_v, tgt_vw = _s1_prepare_batch(x_v, tgt_v, apply_augs=False)
                         with torch.amp.autocast(
-                            "cuda", dtype=torch.bfloat16, enabled=(device.type == "cuda")
+                            amp_device_type(device),
+                            dtype=torch.bfloat16,
+                            enabled=(device.type in ("cuda", "xla")),
                         ):
                             out_v = model.forward_features(f_v, a_v, return_teacher=True)
                             lv, mv = crit1(out_v, tgt_vw, return_metrics=True)
@@ -4813,10 +4935,12 @@ def run_production_training(
                     s2_mmap_dir,
                     keys=wanted_chunks,
                     tar_sources=s2_files["audio_tars"],
-                    device=device,
+                    device=frontend_build_device,
                     num_workers=max(1, int(tcfg.num_workers)),
                     unlink_after_tar=False,
                 )
+                if frontend_build_device != device:
+                    model.frontend.to(device)
                 stage2_cache_info = {"mode": "frontend_mmap", **fe2_meta}
             else:
                 s2_opus.load_from_tars(s2_files["audio_tars"], allowed_keys=set(wanted_chunks))
@@ -4839,10 +4963,12 @@ def run_production_training(
                         model.frontend,
                         s2_mmap_dir,
                         keys=wanted_chunks,
-                        device=device,
+                        device=frontend_build_device,
                         num_workers=max(1, int(tcfg.num_workers)),
                         unlink_after_tar=False,
                     )
+                    if frontend_build_device != device:
+                        model.frontend.to(device)
                     stage2_cache_info = {"mode": "frontend_mmap", **fe2_meta}
 
         if isinstance(s2_opus, ShmOpusCache):
@@ -4936,7 +5062,7 @@ def run_production_training(
             log.info("STAGE2 CF SPLIT: %s", stage2_split_info)
 
         B_s2 = min(B, s2_train_ds.n_tracks)
-        amp_dt = torch.bfloat16 if device.type == "cuda" else None
+        amp_dt = torch.bfloat16 if device.type in ("cuda", "xla") else None
         s2_val_batches: list[dict[str, Any]] = []
         s2_t0 = time.perf_counter()
         s2_log_t0 = s2_t0
@@ -4979,7 +5105,7 @@ def run_production_training(
                 compile_mode=tcfg.compile_mode,
                 device=device,
             )
-            use_compiled_s2 = bool(s2_compile_info.get("enabled"))
+            use_compiled_s2 = bool(s2_compile_info.get("enabled")) or (device.type == "xla")
             s2_loss_accum: torch.Tensor | None = None
 
             s2_t0 = time.perf_counter()
@@ -5256,6 +5382,12 @@ def run_production_training(
 
     result_payload = {
         "version": ver,
+        "device": device.type,
+        "accelerator": gpu_name,
+        "vram_gb": round(float(vram_gb), 2),
+        "micro_batch_size": int(B),
+        "grad_accum": int(grad_accum),
+        "effective_batch_size": int(B * grad_accum),
         "model_preset": tcfg.model_preset,
         "data_fraction": float(tcfg.data_fraction),
         "n_train_s1": n_train_s1_actual,
@@ -5319,7 +5451,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--use-block-attnres", action="store_true", default=False)
     p.add_argument("--loop-upper-repeats", type=int, default=1)
     # High-MFU training knobs
+    p.add_argument("--device", choices=("auto", "cuda", "xla", "tpu", "cpu"), default="auto")
+    p.add_argument("--tpu", "--accelerator", dest="tpu", default=None)
     p.add_argument("--batch-size", type=int, default=None)
+    p.add_argument("--grad-accum", type=int, default=None)
     p.add_argument("--steps-stage1", type=int, default=20_000)
     p.add_argument("--steps-stage2", type=int, default=None)
     p.add_argument("--warmup-steps", type=int, default=500)
@@ -5379,7 +5514,10 @@ def _train_cfg_from_args(args: argparse.Namespace) -> TrainV2Config:
         drop_ratio=args.drop_ratio,
         use_block_attnres=args.use_block_attnres,
         loop_upper_repeats=args.loop_upper_repeats,
+        device=args.device,
+        tpu=args.tpu,
         batch_size=args.batch_size if args.batch_size is not None else base.batch_size,
+        grad_accum=args.grad_accum if args.grad_accum is not None else base.grad_accum,
         total_steps_stage1=args.steps_stage1,
         total_steps_stage2=args.steps_stage2 if args.steps_stage2 is not None else base.total_steps_stage2,
         warmup_steps=args.warmup_steps,

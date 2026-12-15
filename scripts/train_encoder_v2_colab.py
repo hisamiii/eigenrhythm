@@ -50,6 +50,8 @@ from scripts.extract_w3_teachers_colab import (
     DEFAULT_SNIPE_ROUNDS,
     HEARTBEAT_INTERVAL_S,
     MAX_HEARTBEAT_INTERVAL_S,
+    SUPPORTED_TPUS,
+    AcceleratorSpec,
     _REPO_ROOT,
     _build_foreground_exec_code as _build_generic_foreground_exec_code,
     _colab_exec_foreground_stream,
@@ -77,6 +79,9 @@ class TrainColabConfig:
     session: str = "eigenrhythm-w3-train"
     reuse_session: bool = False
     snipe_gpus: tuple[str, ...] = DEFAULT_SNIPE_GPUS
+    tpu: str | None = None  # e.g. "V6E1" | "V5E1" (routes `colab new --tpu <tpu>`)
+    device: str = "auto"  # "auto" | "cuda" | "xla" | "cpu"
+    grad_accum: int | None = None
     snipe_rounds: int = DEFAULT_SNIPE_ROUNDS
     allow_l4_after_rounds: int = 0
     stop_on_done: bool = False  # NEVER kill warm VM unless completed cleanly & requested
@@ -117,6 +122,24 @@ class TrainColabConfig:
         self.hf_ckpt_prefix = _validate_hf_ckpt_prefix(self.version, self.hf_ckpt_prefix)
         if self.batch_size is not None and int(self.batch_size) <= 0:
             self.batch_size = None
+        if self.grad_accum is not None and int(self.grad_accum) <= 0:
+            self.grad_accum = None
+        self.device = (self.device or "auto").strip().lower()
+        if self.device not in ("auto", "cuda", "xla", "cpu"):
+            raise ValueError(f"Unsupported device {self.device!r}; expected 'auto', 'cuda', 'xla', or 'cpu'")
+        if self.tpu is not None:
+            tpu_norm = str(self.tpu).strip().upper()
+            if tpu_norm.startswith("TPU:"):
+                tpu_norm = tpu_norm.split(":", 1)[1].strip()
+            if tpu_norm not in SUPPORTED_TPUS:
+                raise ValueError(f"Unsupported TPU {self.tpu!r}; expected one of {SUPPORTED_TPUS}")
+            self.tpu = tpu_norm
+            self.snipe_gpus = (tpu_norm,)
+            if self.device == "auto":
+                self.device = "xla"
+            if self.use_fp8:
+                log.warning("Disabling --use-fp8 on TPU %s (native BF16 MXUs)", tpu_norm)
+                self.use_fp8 = False
 
     @classmethod
     def v22_defaults(cls, **overrides) -> TrainColabConfig:
@@ -190,6 +213,12 @@ def _build_remote_train_script(dcfg: TrainColabConfig) -> str:
     worker_args.append(f"  --loop-upper-repeats {int(dcfg.loop_upper_repeats)}")
     if dcfg.batch_size is not None:
         worker_args.append(f"  --batch-size {int(dcfg.batch_size)}")
+    if dcfg.grad_accum is not None:
+        worker_args.append(f"  --grad-accum {int(dcfg.grad_accum)}")
+    if dcfg.device and dcfg.device != "auto":
+        worker_args.append(f'  --device "{dcfg.device}"')
+    if dcfg.tpu:
+        worker_args.append(f'  --tpu "{dcfg.tpu}"')
     worker_args.extend([
         f"  --steps-stage1 {int(dcfg.steps_stage1)}",
         f"  --steps-stage2 {int(dcfg.steps_stage2)}",
@@ -330,6 +359,10 @@ def run_train_colab(
         "version": ver,
         "session": dcfg.session,
         "reuse_session": bool(dcfg.reuse_session),
+        "tpu": dcfg.tpu,
+        "device": dcfg.device,
+        "accelerator_kind": "tpu" if all(s.is_tpu for s in schedule[0]) else "gpu",
+        "colab_new_preview": [s.colab_new_args(dcfg.session) for s in schedule[0]],
         "snipe_schedule": [[s.raw for s in rnd] for rnd in schedule],
         "round1_has_l4": any(s.gpu == "L4" for s in schedule[0]),
         "execution_mode": "foreground_timeout_0",
@@ -418,6 +451,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--session", default=None)
     p.add_argument("--reuse-session", action="store_true")
     p.add_argument("--gpus", default=",".join(DEFAULT_SNIPE_GPUS))
+    p.add_argument("--tpu", choices=("V6E1", "V5E1", "v6e1", "v5e1"), default=None)
+    p.add_argument(
+        "--accelerator",
+        default=None,
+        help="Shorthand accelerator override (e.g. V6E1, V5E1, G4, A100:HM, H100); TPU tokens set --tpu",
+    )
+    p.add_argument("--device", choices=("auto", "cuda", "xla", "cpu"), default="auto")
+    p.add_argument("--grad-accum", type=int, default=None)
     p.add_argument("--snipe-rounds", type=int, default=DEFAULT_SNIPE_ROUNDS)
     p.add_argument("--allow-l4-after-rounds", type=int, default=0)
     p.add_argument("--stop-on-done", action="store_true")
@@ -460,11 +501,21 @@ def main(argv: list[str] | None = None) -> int:
     ver = _normalize_version(args.version)
     base = TrainColabConfig.v22_defaults() if ver == "v2.2" else TrainColabConfig()
     gpus = tuple(g.strip() for g in args.gpus.split(",") if g.strip())
+    tpu_val = args.tpu.upper() if args.tpu else None
+    if args.accelerator:
+        acc_spec = AcceleratorSpec.parse(args.accelerator)
+        if acc_spec.is_tpu:
+            tpu_val = acc_spec.gpu
+        else:
+            gpus = (acc_spec.raw,)
     dcfg = TrainColabConfig(
         version=ver,
         session=args.session if args.session is not None else base.session,
         reuse_session=args.reuse_session,
         snipe_gpus=gpus,
+        tpu=tpu_val,
+        device=args.device,
+        grad_accum=args.grad_accum,
         snipe_rounds=args.snipe_rounds,
         allow_l4_after_rounds=args.allow_l4_after_rounds,
         stop_on_done=args.stop_on_done,

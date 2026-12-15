@@ -237,7 +237,10 @@ def cosine_smooth_l1_loss(
 
 
 def _amp_dev_type(t: torch.Tensor) -> str:
-    return "cuda" if t.device.type == "cuda" else "cpu"
+    dt = t.device.type
+    if dt in ("cuda", "xla"):
+        return dt
+    return "cpu"
 
 
 def dispersive_loss(emb: torch.Tensor, *, temperature: float = 0.5) -> torch.Tensor:
@@ -731,7 +734,7 @@ class Stage2SigLIPTasteLoss(nn.Module):
                     # without down-weighting all positives vs 1.0 negatives (preventing -0.887 bias shift!).
                     pw = pair_weights.to(device=device, dtype=torch.float32).clamp(0.15, 1.0)
                     pw = pw / pw.mean().clamp(min=1e-4)
-                    weight_mat = torch.diagonal_scatter(weight_mat, pw)
+                    weight_mat = torch.where(eye, pw.unsqueeze(1), weight_mat)
 
             # FM-1: Upweight explicit negative RDLAE conditional-precision edges (B_ij < 0) as hard negatives
             is_explicit_hard_neg = torch.zeros((B, B), dtype=torch.bool, device=device)
