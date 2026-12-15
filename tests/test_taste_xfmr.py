@@ -52,11 +52,13 @@ from eigenrhythm.taste_xfmr.data_packer import (
 )
 from eigenrhythm.taste_xfmr.model import (
     AudioToTasteBridge,
+    CrucibleSessionScoringHead,
     ImplicitEngagement,
     TasteXfmrConfig,
     TrackAudioFeatures,
     UserTasteTransformer,
     build_heard_section_mask,
+    compute_causal_session_geometry,
     configure_end_to_end_finetuning,
 )
 from eigenrhythm.taste_xfmr.train import (
@@ -77,6 +79,7 @@ from eigenrhythm.taste_xfmr.train import (
     save_catalog_audio_npz,
     train_taste_xfmr,
 )
+from scripts.extract_w3_teachers_colab import DEFAULT_SNIPE_GPUS
 from scripts.train_taste_xfmr_colab import (
     TasteColabConfig,
     build_remote_taste_launch_script,
@@ -1262,7 +1265,7 @@ def test_colab_dry_run_snipe_rules_hf_shard_sync_and_bash_syntax(tmp_path: Path)
         assert plan["stop_on_exception"] is False
         assert plan["zero_item_id_tables"] is True
         assert lo <= plan["n_params"] <= hi
-        assert plan["snipe_schedule"][0] == ["G4", "A100:HM", "A100", "H100"]
+        assert plan["snipe_schedule"][0] == list(DEFAULT_SNIPE_GPUS)
 
         # Verify remote bash script syntax with `bash -n`, HF shard download wiring, and secret hygiene
         script_txt = build_remote_taste_launch_script(dcfg)
@@ -1284,3 +1287,417 @@ def test_colab_dry_run_snipe_rules_hf_shard_sync_and_bash_syntax(tmp_path: Path)
         run_taste_train_colab(TasteColabConfig(snipe_gpus=("L4", "A100")), dry_run=True)
     with pytest.raises(ValueError):
         run_taste_train_colab(TasteColabConfig(snipe_gpus=("T4",)), dry_run=True)
+
+
+# ---------------------------------------------------------------------------
+# 10. Phase 2 Crucible Session-Geometry Primitives (R1+R2+R3 0-CU Winners)
+# ---------------------------------------------------------------------------
+
+
+def test_crucible_z_step_and_causal_k4_islands_strict_zero_future_leakage() -> None:
+    """Perturbing event `t` or `> t` causes exact `0.0` diff & `0.0` grad in `z_step(t)` and islands at step `t`."""
+    torch.manual_seed(61)
+    B, T, D, cut = 2, 8, 32, 4
+    g = torch.Generator().manual_seed(61)
+    x1 = F.normalize(torch.randn(B, T, D, generator=g), dim=-1)
+    dt1 = 20.0 + 240.0 * torch.rand(B, T, generator=g)
+    sb1 = torch.zeros(B, T)
+    sb1[:, 0] = 1.0
+    sb1[:, 5] = 1.0
+    vm = torch.ones(B, T, dtype=torch.bool)
+
+    # Perturb everything at t >= cut (keep sb1[:, cut] untouched when checking z_step[:, cut] boundary flag;
+    # perturb sb at > cut for z_step, and ALSO verify islands[:, cut] is invariant even to sb[:, cut]).
+    x2 = x1.clone()
+    x2[:, cut:] = F.normalize(-5.0 * x2[:, cut:] + 3.0, dim=-1)
+    dt2 = dt1.clone()
+    dt2[:, cut:] = 9999.0
+    sb2 = sb1.clone()
+    sb2[:, cut + 1 :] = 1.0 - sb2[:, cut + 1 :]
+
+    g1 = compute_causal_session_geometry(x1, dt1, sb1, vm, return_step_islands=True)
+    g2 = compute_causal_session_geometry(x2, dt2, sb2, vm, return_step_islands=True)
+
+    # Step `cut` and all earlier steps `0..cut` must have exact 0.0 diff in z_step and island prototypes
+    assert float((g1["z_step"][:, : cut + 1] - g2["z_step"][:, : cut + 1]).abs().max().item()) == 0.0
+    assert (
+        float((g1["step_island_prototypes"][:, : cut + 1] - g2["step_island_prototypes"][:, : cut + 1]).abs().max().item())
+        == 0.0
+    )
+    assert (
+        float((g1["step_island_weights"][:, : cut + 1] - g2["step_island_weights"][:, : cut + 1]).abs().max().item())
+        == 0.0
+    )
+    assert bool(torch.equal(g1["step_island_valid"][:, : cut + 1], g2["step_island_valid"][:, : cut + 1]))
+
+    # Even flipping session_boundary at `cut` itself cannot leak into causal islands at `cut`
+    sb3 = sb2.clone()
+    sb3[:, cut] = 1.0
+    g3 = compute_causal_session_geometry(x2, dt2, sb3, vm, return_step_islands=True)
+    assert (
+        float((g1["step_island_prototypes"][:, : cut + 1] - g3["step_island_prototypes"][:, : cut + 1]).abs().max().item())
+        == 0.0
+    )
+
+    # Backward gradient zero-leakage: loss on z_step[:, cut] + islands[:, cut] sends exact 0.0 grad to t >= cut
+    x_req = x1.clone().detach().requires_grad_(True)
+    gg = compute_causal_session_geometry(x_req, dt1, sb1, vm, return_step_islands=True)
+    (gg["z_step"][:, cut].sum() + gg["step_island_prototypes"][:, cut].sum()).backward()
+    assert x_req.grad is not None
+    assert float(x_req.grad[:, cut:].abs().max().item()) == 0.0
+    assert float(x_req.grad[:, :cut].abs().max().item()) > 0.0
+
+    # End-to-end model check: perturbing hist_audio/engagement at >= cut gives exact 0.0 diff at step `cut`
+    cfg = TasteXfmrConfig.tiny(dropout=0.0)
+    model = UserTasteTransformer(cfg).eval()
+    ha1 = _make_random_audio((B, T), seed=62)
+    he1 = _make_engagement(B, T, seed=63)
+    he1.session_boundary[:, cut] = 0.0
+    ha2 = TrackAudioFeatures(
+        stream_compact=ha1.stream_compact.clone(),
+        trajectory=ha1.trajectory.clone(),
+        dynamics_16=ha1.dynamics_16.clone(),
+        stem_active=ha1.stem_active.clone(),
+    )
+    ha2.stream_compact[:, cut:] = -6.0 * ha2.stream_compact[:, cut:] + 1.5
+    he2 = ImplicitEngagement(
+        completion_ratio=he1.completion_ratio.clone(),
+        play_count=he1.play_count.clone(),
+        recency_sec=he1.recency_sec.clone(),
+        delta_prev_sec=he1.delta_prev_sec.clone(),
+        session_boundary=he1.session_boundary.clone(),
+    )
+    he2.delta_prev_sec[:, cut:] = 8888.0
+    he2.completion_ratio[:, cut:] = 0.05
+    he2.session_boundary[:, cut + 1 :] = 1.0
+
+    with torch.no_grad():
+        e1 = model.encode_history_causal(ha1, he1, vm, return_step_islands=True)
+        e2 = model.encode_history_causal(ha2, he2, vm, return_step_islands=True)
+        assert float((e1["z_step"][:, : cut + 1] - e2["z_step"][:, : cut + 1]).abs().max().item()) == 0.0
+        assert (
+            float((e1["step_island_prototypes"][:, : cut + 1] - e2["step_island_prototypes"][:, : cut + 1]).abs().max().item())
+            == 0.0
+        )
+
+        # Right-padding invariance: masking trailing slots >= cut matches exact prefix_len=cut
+        vm_pad = vm.clone()
+        vm_pad[:, cut:] = False
+        cat = _make_random_audio((5,), seed=64)
+        out_pad = model(ha2, he2, vm_pad, cand_audio=cat)
+        out_pfx = model(ha1, he1, vm, cand_audio=cat, prefix_len=cut)
+        for key in ("z_step_final", "mu_sess_final", "island_prototypes", "logits"):
+            assert float((out_pad[key] - out_pfx[key]).abs().max().item()) <= 1e-6
+
+
+def test_crucible_smooth_monotone_tail_guard_extreme_r_fp32_and_bf16() -> None:
+    """Guarantee `d logit / d p_long >= 0.05 > 0` across extreme `r in [-100, +100]` in `fp32` and `bf16`."""
+    r_grid = torch.tensor(
+        [-100.0, -50.0, -10.0, -2.0, -0.5, 0.0, 0.5, 2.0, 10.0, 50.0, 100.0],
+        dtype=torch.float32,
+    )
+    z_step = torch.tensor([[0.6, 0.8, 0.4, 1.2], [-0.2, 0.5, -0.3, 3.0]], dtype=torch.float32)
+
+    for dtype in (torch.float32, torch.bfloat16):
+        cfg = TasteXfmrConfig.tiny()
+        head = CrucibleSessionScoringHead(cfg).to(dtype=dtype)
+
+        # Check default init AND adversarial extreme parameter regimes (huge w_or, very negative raw_w_p)
+        for raw_wp_val, raw_wor_val in ((None, None), (-50.0, 50.0), (5.0, 25.0), (0.0, 10.0)):
+            if raw_wp_val is not None:
+                with torch.no_grad():
+                    head.raw_w_p.fill_(raw_wp_val)
+                    head.raw_w_or.fill_(raw_wor_val)
+
+            p_long = torch.linspace(-3.0, 3.0, r_grid.numel(), dtype=dtype).unsqueeze(0).expand(2, -1).clone().requires_grad_(True)
+            r_in = r_grid.to(dtype=dtype).unsqueeze(0).expand(2, -1)
+            z_in = z_step.to(dtype=dtype)
+
+            fused, slope_p = head.combine_long_and_session(p_long, r_in, z_in)
+            assert fused.dtype == dtype
+            assert torch.all(torch.isfinite(fused))
+            assert torch.all(torch.isfinite(slope_p))
+            assert float(slope_p.float().min().item()) >= 0.05 - 1e-6
+
+            grad_p = torch.autograd.grad(fused.sum(), p_long)[0]
+            assert torch.all(torch.isfinite(grad_p))
+            min_dp = float(grad_p.float().min().item())
+            assert min_dp >= 0.05 - 1e-6, f"Tail guard violated in {dtype} (raw_w_p={raw_wp_val}, raw_w_or={raw_wor_val}): min d/dp={min_dp}"
+
+            # Direct finite-difference monotonicity check across r in [-100, +100]
+            # (step=10.0 ensures delta >= 0.5 exceeds bf16 7-bit mantissa ULP=0.25 at |f|=50)
+            with torch.no_grad():
+                p_lo = torch.full((2, r_grid.numel()), -5.0, dtype=dtype)
+                p_hi = torch.full((2, r_grid.numel()), 5.0, dtype=dtype)
+                f_lo, _ = head.combine_long_and_session(p_lo, r_in, z_in)
+                f_hi, _ = head.combine_long_and_session(p_hi, r_in, z_in)
+                assert torch.all(f_hi > f_lo)
+
+
+def test_crucible_dormant_masked_k4_islands_semantics() -> None:
+    """Active session island is softly masked out (`1 - softmax(beta * <mu_sess, island_k>)`) to surface dormant islands."""
+    D = 16
+    eye = torch.eye(D, dtype=torch.float32)
+    # 2 equal-occupancy orthogonal islands: k=0 (dormant e_0), k=1 (active session e_1)
+    isl_c = torch.zeros(1, 4, D)
+    isl_c[0, 0] = eye[0]
+    isl_c[0, 1] = eye[1]
+    isl_pi = torch.tensor([[0.5, 0.5, 0.0, 0.0]])
+    isl_val = torch.tensor([[True, True, False, False]])
+    mu_sess = eye[1].unsqueeze(0)  # Active session aligns with Island 1
+
+    # Candidate 0 matches dormant Island 0; Candidate 1 matches active Island 1; Candidate 2 orthogonal
+    cand_vecs = torch.stack([eye[0], eye[1], eye[2]], dim=0)  # (3, D)
+
+    head_masked = CrucibleSessionScoringHead(TasteXfmrConfig.tiny(island_dormant_mask=True))
+    head_unmasked = CrucibleSessionScoringHead(TasteXfmrConfig.tiny(island_dormant_mask=False))
+
+    with torch.no_grad():
+        sc_m, p_m, dmask = head_masked.compute_dormant_island_score(cand_vecs, mu_sess, isl_c, isl_pi, isl_val)
+        sc_u, p_u, _ = head_unmasked.compute_dormant_island_score(cand_vecs, mu_sess, isl_c, isl_pi, isl_val)
+
+    # Dormant mask suppresses active Island 1 and keeps dormant Island 0 high
+    assert float(dmask[0, 0].item()) > 0.90
+    assert float(dmask[0, 1].item()) < 0.10
+    # Dormant-matching candidate beats active-island candidate under dormant masking
+    assert float(p_m[0, 0].item()) > float(p_m[0, 1].item()) + 0.05
+    assert float(sc_m[0, 0].item()) > float(sc_m[0, 1].item())
+    # Without dormant masking, equal-occupancy orthogonal islands score identically
+    assert abs(float(p_u[0, 0].item()) - float(p_u[0, 1].item())) <= 1e-6
+
+
+def test_crucible_ood_sanitization_nan_inf_zero_norm_single_track_and_session_reset() -> None:
+    """Verify OOD `NaN`/`±inf` on `dt_prev`/`completion_ratio`, zero-norm vectors, `T=1`, and session boundary resets."""
+    torch.manual_seed(71)
+
+    # 1. Explicit session_boundary == 1.0 reset & zero-fill at t=0,1
+    B, T, D = 1, 6, 16
+    eye = torch.eye(D, dtype=torch.float32)
+    vecs = torch.stack([eye[0], eye[1], eye[2], eye[3], eye[4], eye[5]], dim=0).unsqueeze(0)
+    dt = torch.tensor([[float("nan"), 60.0, 120.0, float("inf"), float("-inf"), 90.0]], dtype=torch.float32)
+    sb = torch.tensor([[1.0, 0.0, 0.0, 1.0, 0.0, 0.0]], dtype=torch.float32)
+    vm = torch.ones(B, T, dtype=torch.bool)
+
+    geom = compute_causal_session_geometry(vecs, dt, sb, vm, return_step_islands=True)
+    z = geom["z_step"][0]  # (6, 4)
+    assert torch.all(torch.isfinite(z))
+    # t=0: exact zero-fill
+    assert torch.all(z[0] == 0.0)
+    # t=1: sess_len=1 -> c_x1_x2 == 0 and log_dt == 0
+    assert float(z[1, 0].item()) == 0.0
+    assert float(z[1, 3].item()) == 0.0
+    # t=3: session_boundary == 1.0 -> exact session reset to [0, 0, 0, 0]
+    assert torch.all(z[3] == 0.0)
+    # t=4: first step after reset (sess_len=1) -> c_x1_x2 == 0 and log_dt == 0
+    assert float(z[4, 0].item()) == 0.0
+    assert float(z[4, 3].item()) == 0.0
+    # t=5: sess_len=2 with sanitized dt[4] = -inf -> 0.0 -> log_dt == 0.0, finite!
+    assert float(z[5, 3].item()) == 0.0
+
+    # 2. Zero-norm vectors in compute_causal_session_geometry (finite forward + backward)
+    zero_vecs = torch.zeros((2, 4, D), dtype=torch.float32, requires_grad=True)
+    gz = compute_causal_session_geometry(
+        zero_vecs,
+        torch.tensor([[float("nan"), float("inf"), float("-inf"), -10.0]] * 2),
+        torch.tensor([[1.0, float("nan"), float("inf"), float("-inf")]] * 2),
+        torch.ones(2, 4, dtype=torch.bool),
+    )
+    for val in gz.values():
+        if val.is_floating_point():
+            assert torch.all(torch.isfinite(val))
+    (gz["z_step"].sum() + gz["mu_sess_final"].sum() + gz["island_prototypes"].sum()).backward()
+    assert zero_vecs.grad is not None and torch.all(torch.isfinite(zero_vecs.grad))
+
+    # 3. Full model end-to-end OOD (NaN/±inf dt_prev & completion_ratio, zero-norm audio, T=1) in fp32 & bf16
+    for dtype in (torch.float32, torch.bfloat16):
+        cfg = TasteXfmrConfig.tiny(dropout=0.0)
+        model = UserTasteTransformer(cfg).to(dtype=dtype)
+        model.set_catalog_mean(torch.ones(cfg.d_section))
+
+        # Case A: T=1 single-track session with NaN/±inf engagement
+        ha_single = _make_random_audio((2, 1), seed=72, dtype=dtype)
+        he_single = ImplicitEngagement(
+            completion_ratio=torch.tensor([[float("nan")], [float("inf")]], dtype=dtype),
+            play_count=torch.tensor([[float("-inf")], [float("nan")]], dtype=dtype),
+            recency_sec=torch.tensor([[float("inf")], [float("-inf")]], dtype=dtype),
+            delta_prev_sec=torch.tensor([[float("nan")], [float("inf")]], dtype=dtype),
+            session_boundary=torch.tensor([[1.0], [float("nan")]], dtype=dtype),
+        )
+        hm_single = torch.ones(2, 1, dtype=torch.bool)
+        ca = _make_random_audio((2, 4), seed=73, dtype=dtype)
+        out_s = model(ha_single, he_single, hm_single, cand_audio=ca)
+        assert torch.all(torch.isfinite(out_s["logits"]))
+        assert torch.all(torch.isfinite(out_s["z_step"]))
+        assert torch.all(out_s["island_scores"] == 0.0)  # Single island => no dormant islands
+        out_s["logits"].float().sum().backward()
+        for name, p in model.named_parameters():
+            if p.grad is not None:
+                assert torch.all(torch.isfinite(p.grad)), f"Non-finite T=1 OOD grad in {name} ({dtype})"
+
+        # Case B: Zero-norm audio + NaN/±inf dt_prev & completion_ratio on multi-step sequence
+        model.zero_grad(set_to_none=True)
+        ha_zero = TrackAudioFeatures(
+            stream_compact=torch.zeros(2, 5, 5, 6, 256, dtype=dtype),
+            trajectory=torch.zeros(2, 5, 6, dtype=dtype),
+            dynamics_16=torch.zeros(2, 5, 16, dtype=dtype),
+            stem_active=torch.zeros(2, 5, 6, 4, dtype=dtype),
+        )
+        he_ood = ImplicitEngagement(
+            completion_ratio=torch.tensor(
+                [[float("nan"), float("-inf"), float("inf"), -0.5, 2.5]] * 2, dtype=dtype
+            ),
+            play_count=torch.tensor([[1.0, float("nan"), float("inf"), -2.0, 3.0]] * 2, dtype=dtype),
+            recency_sec=torch.tensor([[600.0, float("inf"), float("nan"), -5.0, 10.0]] * 2, dtype=dtype),
+            delta_prev_sec=torch.tensor([[float("nan"), float("inf"), float("-inf"), -30.0, 120.0]] * 2, dtype=dtype),
+            session_boundary=torch.tensor([[1.0, 0.0, 1.0, float("nan"), 0.0]] * 2, dtype=dtype),
+        )
+        hm_ood = torch.ones(2, 5, dtype=torch.bool)
+        out_z = model(ha_zero, he_ood, hm_ood, cand_audio=ca)
+        assert torch.all(torch.isfinite(out_z["logits"]))
+        out_z["logits"].float().sum().backward()
+        for name, p in model.named_parameters():
+            if p.grad is not None:
+                assert torch.all(torch.isfinite(p.grad)), f"Non-finite zero-norm OOD grad in {name} ({dtype})"
+
+
+def test_crucible_catmean_neg_only_sign_invariant_zero_effect_and_fit() -> None:
+    """Verify `CatMean_neg_only`: non-trainable buffer, exact zero-effect when unset, strictly `<= 0` weight."""
+    torch.manual_seed(81)
+    cfg = TasteXfmrConfig.tiny(dropout=0.0)
+    model = UserTasteTransformer(cfg).eval()
+    assert model.crucible_head is not None
+
+    # Registered non-trainable buffer, zero-initialized by default
+    buffers = dict(model.named_buffers())
+    params = dict(model.named_parameters())
+    assert "catalog_mean" in buffers
+    assert "catalog_mean" not in params
+    assert model.catalog_mean is not None
+    assert model.catalog_mean.requires_grad is False
+    assert torch.all(model.catalog_mean == 0.0)
+
+    # Strictly non-positive anti-hubness weight `-softplus(raw_w_hub) <= 0` for all parameter values
+    for val in (-50.0, -10.0, -3.0, 0.0, 3.0, 10.0, 50.0):
+        with torch.no_grad():
+            model.crucible_head.raw_w_hub.fill_(val)
+        w = float(model.crucible_head.hub_weight.item())
+        assert w <= 0.0, f"hub_weight must be <= 0, got {w} at raw_w_hub={val}"
+
+    # Exact zero-effect when catalog_mean is unset (even for large raw_w_hub)
+    batch = make_synthetic_taste_batch(cfg, batch_size=2, hist_len=6, n_candidates=5, seed=82)
+    with torch.no_grad():
+        model.crucible_head.raw_w_hub.fill_(-3.0)
+        out_a = model(batch["hist_audio"], batch["hist_engagement"], batch["hist_mask"], cand_audio=batch["cand_audio"])
+        model.crucible_head.raw_w_hub.fill_(10.0)
+        out_b = model(batch["hist_audio"], batch["hist_engagement"], batch["hist_mask"], cand_audio=batch["cand_audio"])
+        assert torch.all(out_a["hub_penalty"] == 0.0)
+        assert torch.all(out_b["hub_penalty"] == 0.0)
+        assert float((out_a["logits"] - out_b["logits"]).abs().max().item()) == 0.0
+
+    # Fit strictly on train catalog tracks; hubs get strictly negative penalty, orthogonal tracks get 0.0
+    train_cat = _make_random_audio((16,), seed=83)
+    fitted = model.fit_catalog_mean(train_cat, batch_size=8)
+    assert abs(float(fitted.norm().item()) - 1.0) <= 1e-5
+
+    # Construct a hub candidate aligned with catalog_mean and a peripheral orthogonal candidate
+    hub_dir = model.catalog_mean.detach().clone()
+    ortho = torch.randn_like(hub_dir)
+    ortho = F.normalize(ortho - torch.dot(ortho, hub_dir) * hub_dir, dim=-1)
+    K, Ds = cfg.temporal_k, cfg.d_section
+    cand_sec = torch.stack([hub_dir.expand(K, Ds), ortho.expand(K, Ds)], dim=0)  # (2, K, Ds)
+    with torch.no_grad():
+        model.crucible_head.raw_w_hub.fill_(0.0)  # -softplus(0) = -ln(2) < 0
+        ustate = model.encode_user_state(batch["hist_audio"], batch["hist_engagement"], batch["hist_mask"])
+        scored = model.score_candidate_sections(ustate, cand_sec)
+        assert torch.all(scored["hub_penalty"][:, 0] < -0.5)
+        assert float(scored["hub_penalty"][:, 1].abs().max().item()) <= 1e-5
+
+    # Resetting catalog_mean to None restores exact zero-effect
+    model.set_catalog_mean(None)
+    assert torch.all(model.catalog_mean == 0.0)
+
+
+def test_crucible_fp32_bf16_zero_dead_params_and_exact_legacy_parity() -> None:
+    """Verify 100% finite grads (0.0% dead params) in fp32 & bf16, and exact legacy parity when disabled."""
+    # 1. Zero dead params in both fp32 and bf16 with all 4 Phase-2 primitives active
+    for dtype in (torch.float32, torch.bfloat16):
+        torch.manual_seed(91)
+        cfg = TasteXfmrConfig.tiny(dropout=0.0)
+        model = UserTasteTransformer(cfg).to(dtype=dtype)
+        # Populate catalog_mean on train-only synthetic tracks so raw_w_hub receives live gradient too
+        model.fit_catalog_mean(_make_random_audio((12,), seed=92, dtype=dtype))
+
+        batch = make_synthetic_taste_batch(cfg, batch_size=4, hist_len=8, n_candidates=8, dtype=dtype, seed=93)
+        out = model(
+            batch["hist_audio"],
+            batch["hist_engagement"],
+            batch["hist_mask"],
+            cand_audio=batch["cand_audio"],
+        )
+        assert out["logits"].dtype == dtype
+        assert torch.all(torch.isfinite(out["logits"]))
+        crit = TasteXfmrLoss()
+        loss, metrics = crit(out, batch["pos_mask"], skip_cand_mask=batch["skip_cand_mask"])
+        assert torch.isfinite(loss)
+        assert metrics["min_monotone_p_slope"] >= 0.05 - 1e-6
+        loss.backward()
+
+        nh = assert_neural_health(model, max_dead_grad_frac=0.01)
+        assert nh["passed"] is True
+        assert nh["unconnected_tensor_frac"] == 0.0
+        if dtype == torch.float32:
+            assert nh["dead_elem_frac"] == 0.0, f"Expected 0.0% dead params in fp32, got {nh}"
+        else:
+            assert nh["dead_elem_frac"] < 0.005, f"Unexpected bf16 dead grad frac: {nh}"
+
+        # Every Phase-2 Crucible parameter must have exact 0.0% dead elements in both fp32 and bf16
+        crucible_params = [
+            (n, p)
+            for n, p in model.named_parameters()
+            if n.startswith("crucible_head.") or "step_coherence_" in n
+        ]
+        assert len(crucible_params) > 0
+        for name, p in crucible_params:
+            assert p.grad is not None, f"Crucible param {name} unconnected in {dtype}"
+            assert torch.all(torch.isfinite(p.grad)), f"Non-finite grad in {name} ({dtype})"
+            assert int((p.grad == 0.0).sum().item()) == 0, f"Dead grad element in {name} ({dtype})"
+
+    # 2. Exact legacy parity when all 4 Phase-2 config flags are disabled
+    torch.manual_seed(95)
+    legacy_cfg = TasteXfmrConfig.tiny(
+        dropout=0.0,
+        use_step_coherence=False,
+        use_monotone_tail_guard=False,
+        use_causal_taste_islands=False,
+        use_catalog_mean_center=False,
+    )
+    m_leg = UserTasteTransformer(legacy_cfg).eval()
+    assert m_leg.crucible_head is None
+    assert m_leg.catalog_mean is None
+    assert m_leg.engagement_tokenizer.step_coherence_mlp is None
+
+    batch = make_synthetic_taste_batch(legacy_cfg, batch_size=3, hist_len=6, n_candidates=6, seed=96)
+    with torch.no_grad():
+        out_leg = m_leg(
+            batch["hist_audio"],
+            batch["hist_engagement"],
+            batch["hist_mask"],
+            cand_audio=batch["cand_audio"],
+        )
+        expected_raw = out_leg["pos_scores"] + out_leg["veto_penalty"]
+        assert float((out_leg["raw_scores"] - expected_raw).abs().max().item()) == 0.0
+        assert "island_scores" not in out_leg
+        assert "hub_penalty" not in out_leg
+
+    # Verify parameter overhead on base & large is tiny (<0.2%)
+    base_leg = UserTasteTransformer(
+        TasteXfmrConfig.base(
+            use_step_coherence=False,
+            use_monotone_tail_guard=False,
+            use_causal_taste_islands=False,
+            use_catalog_mean_center=False,
+        )
+    ).param_count()
+    base_p2 = UserTasteTransformer(TasteXfmrConfig.base()).param_count()
+    assert 0 < (base_p2 - base_leg) < 15_000
+

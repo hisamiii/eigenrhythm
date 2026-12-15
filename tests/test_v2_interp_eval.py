@@ -27,6 +27,7 @@ from eigenrhythm.bench.v2_suite import (
     MPD_REGIME_LB_CF_TRANSFER_EXT_POP,
     MPD_REGIME_PURE_AUDIO_0PCT_CF,
     compute_disjoint_bits_per_play,
+    extract_catalog_embeddings_torch,
     render_v2_suite_markdown,
     verify_stage1_vs_stage2_non_forgetting,
 )
@@ -713,4 +714,202 @@ def test_scaling_grid_reuse_session_and_shared_cache_dir(tmp_path: Path) -> None
     (fe_dir / "frontend_aux_fp16.bin").write_bytes(b"\x00")
     assert _select_audio_cache_mode("auto", n_tracks=108_088, n_samples=360_000, cache_dir=fe_dir, min_auto_frontend_gb=999999.0) == "frontend_mmap"
 
+
+def test_extract_catalog_embeddings_torch_rejects_non_finite(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Verify extract_catalog_embeddings_torch never writes NaN/Inf to .npz on any path."""
+    import contextlib
+    import soundfile as sf
+
+    # Create 2 tiny valid stereo 24 kHz WAV chunks on disk (CPU-only, 0 GPU usage)
+    wav_paths: list[list[Path]] = []
+    sr = 24000
+    sig = np.zeros((sr // 10, 2), dtype=np.float32)
+    for i in range(2):
+        p = tmp_path / f"chunk_{i}.wav"
+        sf.write(str(p), sig, sr)
+        wav_paths.append([p])
+
+    class _MockExtractModel(EncoderV2Base):
+        def __init__(
+            self,
+            *,
+            inject_plan: list[tuple[str, int, float] | None],
+            noop_to: bool = False,
+        ) -> None:
+            super().__init__(_tiny_v2_cfg())
+            self._inject_plan = list(inject_plan)
+            self._noop_to = noop_to
+            self.forward_calls = 0
+
+        def to(self, *args, **kwargs):
+            if self._noop_to:
+                return self
+            return super().to(*args, **kwargs)
+
+        def frontend(self, wav: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+            b = int(wav.shape[0])
+            return (
+                torch.zeros((b, 240, 8), dtype=torch.float32),
+                torch.zeros((b, 8, 4), dtype=torch.float32),
+            )
+
+        def forward_features(
+            self, feats: torch.Tensor, aux: torch.Tensor, return_teacher: bool = False
+        ) -> dict[str, torch.Tensor]:
+            call_idx = self.forward_calls
+            self.forward_calls += 1
+            b = int(feats.shape[0])
+            out: dict[str, torch.Tensor] = {
+                "cf_emb": torch.full((b, int(self.cfg.cf_dim)), 0.25, dtype=torch.float32),
+                "clap2_emb": torch.full((b, int(self.cfg.clap2_dim)), 0.25, dtype=torch.float32),
+                "mulan_emb": torch.full((b, int(self.cfg.mulan_dim)), 0.25, dtype=torch.float32),
+                "mert_emb": torch.full((b, int(self.cfg.mert_dim)), 0.25, dtype=torch.float32),
+                "stream_compact": torch.full((b, 5, 4, int(self.cfg.compact_dim)), 0.25, dtype=torch.float32),
+                "stem_active": torch.full((b, 4, 4), 0.5, dtype=torch.float32),
+                "dynamics_16": torch.full((b, int(self.cfg.dynamics_dim)), 0.1, dtype=torch.float32),
+                "trajectory": torch.full((b, int(self.cfg.trajectory_dim)), 0.1, dtype=torch.float32),
+            }
+            spec = self._inject_plan[min(call_idx, len(self._inject_plan) - 1)]
+            if spec is not None:
+                head_key, row_idx, val = spec
+                out[head_key][row_idx] = val
+            return out
+
+    # 1. Clean finite CPU extraction writes a valid finite .npz
+    ok_npz = tmp_path / "ok_cpu.npz"
+    payload = extract_catalog_embeddings_torch(
+        _MockExtractModel(inject_plan=[None]),
+        ["trk_ok_0", "trk_ok_1"],
+        wav_paths,
+        out_npz=ok_npz,
+        device="cpu",
+        batch_size=2,
+        num_workers=1,
+        use_amp=False,
+    )
+    assert ok_npz.exists()
+    with np.load(ok_npz, allow_pickle=False) as d:
+        for k in ("cf_emb", "clap2_emb", "mulan_emb", "mert_emb", "stream_mix", "stream_stems", "stem_active", "dynamics", "trajectory"):
+            assert np.isfinite(d[k]).all()
+            assert np.isfinite(payload[k]).all()
+
+    # 2. CPU path (use_amp=False): NaN in cf_emb raises RuntimeError with head + track ID and skips .npz write
+    nan_npz = tmp_path / "bad_nan.npz"
+    with pytest.raises(RuntimeError, match=r"cf_emb.*trk_bad_nan"):
+        extract_catalog_embeddings_torch(
+            _MockExtractModel(inject_plan=[("cf_emb", 1, float("nan"))]),
+            ["trk_good", "trk_bad_nan"],
+            wav_paths,
+            out_npz=nan_npz,
+            device="cpu",
+            batch_size=2,
+            num_workers=1,
+            use_amp=False,
+        )
+    assert not nan_npz.exists()
+
+    # 3. CPU path (use_amp=True): Inf in mulan_emb raises RuntimeError with head + track ID and skips .npz write
+    inf_npz = tmp_path / "bad_inf.npz"
+    with pytest.raises(RuntimeError, match=r"mulan_emb.*trk_bad_inf"):
+        extract_catalog_embeddings_torch(
+            _MockExtractModel(inject_plan=[("mulan_emb", 0, float("inf"))]),
+            ["trk_bad_inf", "trk_good"],
+            wav_paths,
+            out_npz=inf_npz,
+            device="cpu",
+            batch_size=2,
+            num_workers=1,
+            use_amp=True,
+        )
+    assert not inf_npz.exists()
+
+    # 4. Float16 cast overflow (finite fp32 value 1e5 > 65504 -> inf in float16) raises RuntimeError before .npz write
+    ovf_npz = tmp_path / "bad_f16_ovf.npz"
+    with pytest.raises(RuntimeError, match=r"dynamics.*trk_bad_f16"):
+        extract_catalog_embeddings_torch(
+            _MockExtractModel(inject_plan=[("dynamics_16", 1, 1e5)]),
+            ["trk_good", "trk_bad_f16"],
+            wav_paths,
+            out_npz=ovf_npz,
+            device="cpu",
+            batch_size=2,
+            num_workers=1,
+            use_amp=False,
+        )
+    assert not ovf_npz.exists()
+
+    # 5. Simulated CUDA AMP fp16 -> fp32 fallback paths (CPU-only, zero GPU usage)
+    orig_from_numpy = torch.from_numpy
+
+    class _CpuToProxy:
+        def __init__(self, arr: np.ndarray) -> None:
+            self._t = orig_from_numpy(arr)
+
+        def to(self, *_args, dtype: torch.dtype | None = None, **_kwargs) -> torch.Tensor:
+            return self._t.to(dtype=dtype) if dtype is not None else self._t
+
+    with monkeypatch.context() as mp:
+        mp.setattr(torch, "from_numpy", lambda arr: _CpuToProxy(arr))
+        mp.setattr(torch.amp, "autocast", lambda **_kw: contextlib.nullcontext())
+
+        # 5a. fp16 autocast produces NaN, fp32 retry recovers -> succeeds cleanly
+        retry_ok_npz = tmp_path / "cuda_retry_ok.npz"
+        m_recover = _MockExtractModel(
+            inject_plan=[("cf_emb", 0, float("nan")), None],
+            noop_to=True,
+        )
+        extract_catalog_embeddings_torch(
+            m_recover,
+            ["trk_rec_0", "trk_rec_1"],
+            wav_paths,
+            out_npz=retry_ok_npz,
+            device="cuda",
+            batch_size=2,
+            num_workers=1,
+            use_amp=True,
+        )
+        assert m_recover.forward_calls == 2
+        assert retry_ok_npz.exists()
+
+        # 5b. fp16 autocast produces NaN AND fp32 retry STILL returns NaN -> RuntimeError, no .npz written
+        retry_fail_npz = tmp_path / "cuda_retry_fail.npz"
+        m_still_nan = _MockExtractModel(
+            inject_plan=[("mert_emb", 1, float("nan")), ("mert_emb", 1, float("nan"))],
+            noop_to=True,
+        )
+        with pytest.raises(RuntimeError, match=r"mert_emb.*trk_retry_nan"):
+            extract_catalog_embeddings_torch(
+                m_still_nan,
+                ["trk_ok", "trk_retry_nan"],
+                wav_paths,
+                out_npz=retry_fail_npz,
+                device="cuda",
+                batch_size=2,
+                num_workers=1,
+                use_amp=True,
+            )
+        assert m_still_nan.forward_calls == 2
+        assert not retry_fail_npz.exists()
+
+        # 5c. CUDA use_amp=False returns -Inf -> RuntimeError without retry, no .npz written
+        noamp_fail_npz = tmp_path / "cuda_noamp_fail.npz"
+        m_noamp_inf = _MockExtractModel(
+            inject_plan=[("clap2_emb", 0, float("-inf"))],
+            noop_to=True,
+        )
+        with pytest.raises(RuntimeError, match=r"clap2_emb.*trk_noamp_inf"):
+            extract_catalog_embeddings_torch(
+                m_noamp_inf,
+                ["trk_noamp_inf", "trk_ok"],
+                wav_paths,
+                out_npz=noamp_fail_npz,
+                device="cuda",
+                batch_size=2,
+                num_workers=1,
+                use_amp=False,
+            )
+        assert m_noamp_inf.forward_calls == 1
+        assert not noamp_fail_npz.exists()
 

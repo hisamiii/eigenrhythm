@@ -236,6 +236,12 @@ class TasteXfmrLoss(nn.Module):
             "temperature": float(outputs["temperature"].detach().item()),
             "mean_veto_penalty": float(veto_penalty.detach().mean().item()),
         }
+        if "monotone_p_slope" in outputs:
+            metrics["min_monotone_p_slope"] = float(outputs["monotone_p_slope"].detach().float().min().item())
+        if "island_scores" in outputs:
+            metrics["mean_island_score"] = float(outputs["island_scores"].detach().float().mean().item())
+        if "hub_penalty" in outputs:
+            metrics["mean_hub_penalty"] = float(outputs["hub_penalty"].detach().float().mean().item())
         return total, metrics
 
 

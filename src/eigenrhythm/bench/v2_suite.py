@@ -23,6 +23,7 @@ import os
 import sqlite3
 import time
 from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -300,27 +301,32 @@ def verify_stage1_vs_stage2_non_forgetting(
     return report
 
 
+def _decode_chunk_to_wav(audio_path: Path) -> np.ndarray:
+    """Decode an audio file to stereo 24 kHz `(2, CHUNK_SAMPLES)` float32 waveform."""
+    if not audio_path.exists():
+        return np.zeros((2, CHUNK_SAMPLES), dtype=np.float32)
+    data, sr = sf.read(str(audio_path), dtype="float32", always_2d=True)
+    if data.shape[1] == 1:
+        data = np.repeat(data, 2, axis=1)
+    elif data.shape[1] > 2:
+        data = data[:, :2]
+    if sr != SAMPLE_RATE and data.shape[0] > 0:
+        g = math.gcd(int(sr), int(SAMPLE_RATE))
+        data = sp_signal.resample_poly(data, SAMPLE_RATE // g, sr // g, axis=0).astype(np.float32)
+    wav = data.T.astype(np.float32, copy=False)  # (2, T)
+    if wav.shape[1] >= CHUNK_SAMPLES:
+        s0 = (wav.shape[1] - CHUNK_SAMPLES) // 2
+        wav = wav[:, s0 : s0 + CHUNK_SAMPLES]
+    else:
+        pad = np.zeros((2, CHUNK_SAMPLES), dtype=np.float32)
+        pad[:, : wav.shape[1]] = wav
+        wav = pad
+    return wav
+
+
 def _decode_chunk_to_stft(audio_path: Path) -> tuple[np.ndarray, np.ndarray]:
     """Decode an audio file to stereo 24 kHz `CHUNK_SAMPLES` and extract `(feats (240, T), aux_stats (T, 4))`."""
-    if not audio_path.exists():
-        wav = np.zeros((2, CHUNK_SAMPLES), dtype=np.float32)
-    else:
-        data, sr = sf.read(str(audio_path), dtype="float32", always_2d=True)
-        if data.shape[1] == 1:
-            data = np.repeat(data, 2, axis=1)
-        elif data.shape[1] > 2:
-            data = data[:, :2]
-        if sr != SAMPLE_RATE and data.shape[0] > 0:
-            g = math.gcd(int(sr), int(SAMPLE_RATE))
-            data = sp_signal.resample_poly(data, SAMPLE_RATE // g, sr // g, axis=0).astype(np.float32)
-        wav = data.T.astype(np.float32, copy=False)  # (2, T)
-        if wav.shape[1] >= CHUNK_SAMPLES:
-            s0 = (wav.shape[1] - CHUNK_SAMPLES) // 2
-            wav = wav[:, s0 : s0 + CHUNK_SAMPLES]
-        else:
-            pad = np.zeros((2, CHUNK_SAMPLES), dtype=np.float32)
-            pad[:, : wav.shape[1]] = wav
-            wav = pad
+    wav = _decode_chunk_to_wav(audio_path)
     fe, au = extract_stft_features_numpy(wav[None, :, :])
     return np.asarray(fe[0], dtype=np.float32), np.asarray(au[0], dtype=np.float32)
 
@@ -333,9 +339,12 @@ def extract_catalog_embeddings_torch(
     out_npz: Path | None = None,
     device: str | torch.device = "cpu",
     batch_size: int = 32,
+    num_workers: int = 8,
+    use_amp: bool = True,
 ) -> dict[str, np.ndarray]:
     """Extract multi-head embeddings for a catalog directly using PyTorch on GPU/CPU."""
-    if str(device).startswith("cuda") and getattr(torch.version, "hip", None):
+    is_cuda = str(device).startswith("cuda")
+    if is_cuda and getattr(torch.version, "hip", None):
         torch.backends.cudnn.enabled = False
     n_tracks = len(keys)
     n_chunks = len(chunk_paths[0]) if n_tracks > 0 else 1
@@ -354,37 +363,149 @@ def extract_catalog_embeddings_torch(
     trj_arr = np.zeros((n_tracks, n_chunks, int(model.cfg.trajectory_dim)), dtype=np.float16)
 
     flat_items = [(ti, ci, chunk_paths[ti][ci]) for ti in range(n_tracks) for ci in range(n_chunks)]
-    with torch.no_grad():
-        for b0 in range(0, len(flat_items), int(batch_size)):
-            batch = flat_items[b0 : b0 + int(batch_size)]
-            f_list, a_list = [], []
-            for _, _, p in batch:
-                fe, au = _decode_chunk_to_stft(p)
-                f_list.append(fe)
-                a_list.append(au)
-            feats_t = torch.from_numpy(np.stack(f_list, axis=0)).to(device=device, dtype=torch.float32)
-            aux_t = torch.from_numpy(np.stack(a_list, axis=0)).to(device=device, dtype=torch.float32)
-            out = model.forward_features(feats_t, aux_t, return_teacher=False)
-            sc = out["stream_compact"].detach().cpu().numpy()  # (B, 5, K, 256)
+    if flat_items:
+        n_exist = sum(1 for _, _, p in flat_items if p.exists())
+        if n_exist < int(0.95 * len(flat_items)):
+            raise FileNotFoundError(
+                f"Resolved only {n_exist}/{len(flat_items)} audio chunks (sample={flat_items[0][2]}); "
+                "refusing silent zero-audio fallback."
+            )
+    bs = max(1, int(batch_size))
+    batches = [flat_items[b0 : b0 + bs] for b0 in range(0, len(flat_items), bs)]
+    n_batches = len(batches)
+    log_every = max(1, n_batches // 10)
+    t_start = time.perf_counter()
+    label = out_npz.name if out_npz is not None else f"{n_tracks}x{n_chunks}"
+
+    def _prep_batch_threaded(ex: ThreadPoolExecutor, batch_items: list[tuple[int, int, Path]]) -> tuple[np.ndarray, np.ndarray | None]:
+        paths = [p for _, _, p in batch_items]
+        if is_cuda:
+            wavs = list(ex.map(_decode_chunk_to_wav, paths))
+            return np.stack(wavs, axis=0), None
+        res = list(ex.map(_decode_chunk_to_stft, paths))
+        return np.stack([r[0] for r in res], axis=0), np.stack([r[1] for r in res], axis=0)
+
+    workers = max(1, int(num_workers)) if n_batches > 1 else 1
+    with torch.no_grad(), ThreadPoolExecutor(max_workers=workers) as decode_ex, ThreadPoolExecutor(max_workers=1) as prefetch_ex:
+        next_fut = (
+            prefetch_ex.submit(_prep_batch_threaded, decode_ex, batches[0])
+            if n_batches > 0
+            else None
+        )
+        done_chunks = 0
+        for bi_idx, batch in enumerate(batches):
+            assert next_fut is not None
+            arr0, arr1 = next_fut.result()
+            if bi_idx + 1 < n_batches:
+                next_fut = prefetch_ex.submit(_prep_batch_threaded, decode_ex, batches[bi_idx + 1])
+            else:
+                next_fut = None
+
+            if is_cuda:
+                wav_t = torch.from_numpy(arr0).to(device=device, dtype=torch.float32, non_blocking=True)
+                feats_t, aux_t = model.frontend(wav_t)
+                if use_amp:
+                    with torch.amp.autocast(device_type="cuda", dtype=torch.float16):
+                        out = model.forward_features(feats_t, aux_t, return_teacher=False)
+                    if any(
+                        isinstance(v, torch.Tensor) and not torch.isfinite(v).all().item()
+                        for v in out.values()
+                    ):
+                        log.warning("Non-finite fp16 output in batch %d/%d (%s); retrying in fp32", bi_idx + 1, n_batches, label)
+                        out = model.forward_features(feats_t, aux_t, return_teacher=False)
+                else:
+                    out = model.forward_features(feats_t, aux_t, return_teacher=False)
+            else:
+                assert arr1 is not None
+                feats_t = torch.from_numpy(arr0).to(device=device, dtype=torch.float32)
+                aux_t = torch.from_numpy(arr1).to(device=device, dtype=torch.float32)
+                out = model.forward_features(feats_t, aux_t, return_teacher=False)
+
+            for head_name, v in out.items():
+                if not isinstance(v, torch.Tensor):
+                    continue
+                if not torch.isfinite(v).all().item():
+                    if v.ndim >= 1 and int(v.shape[0]) == len(batch):
+                        bad_bi = (
+                            (~torch.isfinite(v.reshape(len(batch), -1)).all(dim=1))
+                            .nonzero(as_tuple=False)
+                            .flatten()
+                            .tolist()
+                        )
+                        bad_tracks = list(dict.fromkeys(str(keys[batch[int(bi)][0]]) for bi in bad_bi))
+                    else:
+                        bad_tracks = list(dict.fromkeys(str(keys[ti]) for ti, _, _ in batch))
+                    shown = bad_tracks[:10]
+                    suffix = f" (+{len(bad_tracks) - 10} more)" if len(bad_tracks) > 10 else ""
+                    raise RuntimeError(
+                        f"Non-finite output tensor in head '{head_name}' after forward pass "
+                        f"({label}, batch {bi_idx + 1}/{n_batches}); offending track IDs: {shown}{suffix}"
+                    )
+
+            sc = out["stream_compact"].detach().cpu().float().numpy()  # (B, 5, K, 256)
             sc_mean = sc.mean(axis=2)  # (B, 5, 256)
-            sa_mean = out["stem_active"].detach().cpu().numpy().mean(axis=1)  # (B, 4)
-            cf_np = out["cf_emb"].detach().cpu().numpy()
-            c2_np = out["clap2_emb"].detach().cpu().numpy()
-            mu_np = out["mulan_emb"].detach().cpu().numpy()
-            dy_np = out["dynamics_16"].detach().cpu().numpy()
-            tj_np = out["trajectory"].detach().cpu().numpy()
-            me_np = out["mert_emb"].detach().cpu().numpy() if (is_v2 and "mert_emb" in out) else None
+            sa_mean = out["stem_active"].detach().cpu().float().numpy().mean(axis=1)  # (B, 4)
+            cf_np = out["cf_emb"].detach().cpu().float().numpy()
+            c2_np = out["clap2_emb"].detach().cpu().float().numpy()
+            mu_np = out["mulan_emb"].detach().cpu().float().numpy()
+            dy_np = out["dynamics_16"].detach().cpu().float().numpy()
+            tj_np = out["trajectory"].detach().cpu().float().numpy()
+            me_np = out["mert_emb"].detach().cpu().float().numpy() if (is_v2 and "mert_emb" in out) else None
+
+            with np.errstate(over="ignore"):
+                cf_f16 = cf_np.astype(np.float16)
+                c2_f16 = c2_np.astype(np.float16)
+                mu_f16 = mu_np.astype(np.float16)
+                me_f16 = me_np.astype(np.float16) if (mert_arr is not None and me_np is not None) else None
+                mx_f16 = sc_mean[:, 0].astype(np.float16)
+                st_f16 = sc_mean[:, 1:].astype(np.float16)
+                sa_f16 = sa_mean.astype(np.float16)
+                dy_f16 = dy_np.astype(np.float16)
+                tj_f16 = tj_np.astype(np.float16)
+
+            batch_f16_heads: list[tuple[str, np.ndarray]] = [
+                ("cf_emb", cf_f16),
+                ("clap2_emb", c2_f16),
+                ("mulan_emb", mu_f16),
+                ("stream_mix", mx_f16),
+                ("stream_stems", st_f16),
+                ("stem_active", sa_f16),
+                ("dynamics", dy_f16),
+                ("trajectory", tj_f16),
+            ]
+            if me_f16 is not None:
+                batch_f16_heads.append(("mert_emb", me_f16))
+            for head_name, arr_f16 in batch_f16_heads:
+                if not np.isfinite(arr_f16).all():
+                    bad_bi = np.where(~np.isfinite(arr_f16.reshape(len(batch), -1)).all(axis=1))[0]
+                    bad_tracks = list(dict.fromkeys(str(keys[batch[int(bi)][0]]) for bi in bad_bi))
+                    shown = bad_tracks[:10]
+                    suffix = f" (+{len(bad_tracks) - 10} more)" if len(bad_tracks) > 10 else ""
+                    raise RuntimeError(
+                        f"Non-finite float16 embedding in head '{head_name}' after float16 cast "
+                        f"({label}, batch {bi_idx + 1}/{n_batches}); offending track IDs: {shown}{suffix}"
+                    )
+
             for bi, (ti, ci, _) in enumerate(batch):
-                cf_arr[ti, ci] = cf_np[bi].astype(np.float16)
-                c2_arr[ti, ci] = c2_np[bi].astype(np.float16)
-                mu_arr[ti, ci] = mu_np[bi].astype(np.float16)
-                if mert_arr is not None and me_np is not None:
-                    mert_arr[ti, ci] = me_np[bi].astype(np.float16)
-                mx_arr[ti, ci] = sc_mean[bi, 0].astype(np.float16)
-                st_arr[ti, ci] = sc_mean[bi, 1:].astype(np.float16)
-                sa_arr[ti, ci] = sa_mean[bi].astype(np.float16)
-                dyn_arr[ti, ci] = dy_np[bi].astype(np.float16)
-                trj_arr[ti, ci] = tj_np[bi].astype(np.float16)
+                cf_arr[ti, ci] = cf_f16[bi]
+                c2_arr[ti, ci] = c2_f16[bi]
+                mu_arr[ti, ci] = mu_f16[bi]
+                if mert_arr is not None and me_f16 is not None:
+                    mert_arr[ti, ci] = me_f16[bi]
+                mx_arr[ti, ci] = mx_f16[bi]
+                st_arr[ti, ci] = st_f16[bi]
+                sa_arr[ti, ci] = sa_f16[bi]
+                dyn_arr[ti, ci] = dy_f16[bi]
+                trj_arr[ti, ci] = tj_f16[bi]
+            done_chunks += len(batch)
+            if (bi_idx + 1) % log_every == 0 or (bi_idx + 1) == n_batches:
+                el = max(time.perf_counter() - t_start, 1e-6)
+                rate = done_chunks / el
+                eta = (len(flat_items) - done_chunks) / max(rate, 1e-6)
+                log.info(
+                    "extract[%s]: %d/%d chunks (%.1f%%) | %.1f chunks/s | elapsed %.0fs | eta %.0fs",
+                    label, done_chunks, len(flat_items), 100.0 * done_chunks / max(len(flat_items), 1), rate, el, eta,
+                )
 
     payload: dict[str, np.ndarray] = {
         "keys": np.asarray(list(keys)),
@@ -403,6 +524,15 @@ def extract_catalog_embeddings_torch(
     }
     if mert_arr is not None:
         payload["mert_emb"] = mert_arr
+    for head_name, arr in payload.items():
+        if np.issubdtype(arr.dtype, np.floating) and not np.isfinite(arr).all():
+            bad_ti = np.where(~np.isfinite(arr.reshape(n_tracks, -1)).all(axis=1))[0]
+            bad_tracks = [str(keys[int(ti)]) for ti in bad_ti[:10]]
+            suffix = f" (+{len(bad_ti) - 10} more)" if len(bad_ti) > 10 else ""
+            raise RuntimeError(
+                f"Non-finite embedding in head '{head_name}' before writing output ({label}); "
+                f"offending track IDs: {bad_tracks}{suffix}"
+            )
     if out_npz is not None:
         out_npz.parent.mkdir(parents=True, exist_ok=True)
         np.savez(out_npz, **payload)
