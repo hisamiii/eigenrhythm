@@ -680,3 +680,37 @@ def test_scaling_grid_colab_foreground_keepalive_and_warm_vm_on_error(
         )
     assert stop_on_err == []
 
+
+def test_scaling_grid_reuse_session_and_shared_cache_dir(tmp_path: Path) -> None:
+    """Verify warm session reuse, shared frontend_mmap cache flags, and auto cache reuse."""
+    from scripts.w3_train_worker import _select_audio_cache_mode
+
+    gcfg = ScalingGridConfig(
+        reuse_sessions=("eigenrhythm-t1",),
+        shared_cache_dir="/content/w3_train_work",
+        ckpt_every_steps=0,
+        min_mfu_pct=5.0,
+        cell_filter=("scale_25m_d0125",),
+        total_teacher_samples=108_088,
+        seed=7,
+    )
+    plan = run_scaling_grid_colab(gcfg, dry_run=True)
+    assert list(plan["worker_assignments"].keys()) == ["eigenrhythm-t1"]
+    assert plan["worker_assignments"]["eigenrhythm-t1"]["cells"] == ["scale_25m_d0125"]
+
+    batch_sh = _build_worker_batch_script("eigenrhythm-t1", [c for c in plan["cells"] if c["cell_id"] == "scale_25m_d0125"], gcfg)
+    assert '--shared-cache-dir "/content/w3_train_work"' in batch_sh
+    assert "--audio-cache-mode frontend_mmap" in batch_sh
+    assert "--ckpt-every-steps 0" in batch_sh
+    assert "--skip-push-stage1-ckpt" in batch_sh
+    assert "python3 -u " in batch_sh
+
+    # Existing complete frontend_mmap dir is selected even when requested_mode="auto"
+    fe_dir = tmp_path / "s1_frontend_mmap"
+    fe_dir.mkdir()
+    (fe_dir / "frontend_meta.json").write_text("{}", encoding="utf-8")
+    (fe_dir / "frontend_feats_fp16.bin").write_bytes(b"\x00")
+    (fe_dir / "frontend_aux_fp16.bin").write_bytes(b"\x00")
+    assert _select_audio_cache_mode("auto", n_tracks=108_088, n_samples=360_000, cache_dir=fe_dir, min_auto_frontend_gb=999999.0) == "frontend_mmap"
+
+

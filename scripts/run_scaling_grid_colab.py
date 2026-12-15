@@ -194,6 +194,8 @@ class ScalingGridCell:
 @dataclass
 class ScalingGridConfig:
     session_prefix: str = "eigenrhythm-w3-scale"
+    reuse_sessions: tuple[str, ...] = ()
+    shared_cache_dir: str | None = None
     n_parallel_gpus: int = 3
     snipe_gpus: tuple[str, ...] = DEFAULT_SNIPE_GPUS
     snipe_rounds: int = DEFAULT_SNIPE_ROUNDS
@@ -207,7 +209,15 @@ class ScalingGridConfig:
     hf_ckpt_prefix: str = "wave3_v2_scaling_grid"
     hf_stage2_pack_prefix: str = "phase7_v12/local_pack"
     surgical_npz_hf_path: str = "wave3_hygiene/external_lb_wave3_p6_clean_surgical.npz"
+    stage: str = "both"
+    steps_scale: float = 1.0
     steps_stage2: int = 2_000
+    ckpt_every_steps: int = 0
+    preflight_seconds: float = 20.0
+    min_mfu_pct: float = 5.0
+    skip_push_stage1_ckpt: bool = True
+    cleanup_local_ckpts: bool = True
+    cell_filter: tuple[str, ...] = ()
     drop_ratio: float = 0.60
     use_qk_norm: bool = True
     seed: int = 7
@@ -323,7 +333,7 @@ def build_scaling_grid_plan(gcfg: ScalingGridConfig) -> dict[str, Any]:
                 raise ValueError(f"data_fraction must be in (0, 1], got {frac}")
             d_samples = max(1, int(round(f_val * int(gcfg.total_teacher_samples))))
             # Scale training steps proportionally to sqrt/linear data fraction (bounded cleanly)
-            steps_s1 = max(1_000, int(round(preset.default_steps_full * math.sqrt(f_val))))
+            steps_s1 = max(200, int(round(preset.default_steps_full * math.sqrt(f_val) * float(gcfg.steps_scale))))
             pflops = float(step_flops * steps_s1 / 1e15)
             frac_tag = f"d{int(round(f_val * 1000)):04d}"
             cell_id = f"scale_{tk}_{frac_tag}"
@@ -350,13 +360,24 @@ def build_scaling_grid_plan(gcfg: ScalingGridConfig) -> dict[str, Any]:
         max_abs_log_nd_corr=MAX_ABS_LOG_ND_CORR,
     )
 
-    # Greedy LPT load-balancing across `n_parallel_gpus` named Colab sessions
-    n_workers = min(int(gcfg.n_parallel_gpus), len(cells))
-    worker_names = [f"{gcfg.session_prefix}-w{i}" for i in range(n_workers)]
+    # Greedy LPT load-balancing across `reuse_sessions` or `n_parallel_gpus` named Colab sessions
+    if gcfg.reuse_sessions:
+        worker_names = list(gcfg.reuse_sessions)
+        n_workers = len(worker_names)
+    else:
+        n_workers = min(int(gcfg.n_parallel_gpus), len(cells))
+        worker_names = [f"{gcfg.session_prefix}-w{i}" for i in range(n_workers)]
     worker_load: dict[str, float] = {w: 0.0 for w in worker_names}
     worker_cells: dict[str, list[str]] = {w: [] for w in worker_names}
 
-    for cell in sorted(cells, key=lambda c: -c.est_stage1_pflops):
+    active_cells = cells
+    if gcfg.cell_filter:
+        allowed_cids = set(gcfg.cell_filter)
+        active_cells = [c for c in cells if c.cell_id in allowed_cids]
+        if not active_cells:
+            raise ValueError(f"cell_filter {gcfg.cell_filter!r} matched 0 cells")
+
+    for cell in sorted(active_cells, key=lambda c: -c.est_stage1_pflops):
         w_best = min(worker_names, key=lambda w: worker_load[w])
         cell.assigned_worker = w_best
         worker_load[w_best] += cell.est_stage1_pflops
@@ -442,10 +463,11 @@ def _build_worker_batch_script(worker_name: str, cells: Sequence[dict[str, Any]]
     ]
     for cell in cells:
         cid = cell["cell_id"]
-        lines.extend([
-            f'echo "=== SCALING CELL {cid} (tier={cell["model_tier"]}, frac={cell["data_fraction"]}, N={cell["n_params_serving"]}, D={cell["d_samples"]}) ==="',
-            f'python3 "{REMOTE}/scripts/w3_train_worker.py" \\',
-            '  --stage both \\',
+        cell_work_dir = f"{REMOTE}/scaling_work/{cid}"
+        cmd_lines = [
+            f'echo "=== SCALING CELL {cid} (tier={cell["model_tier"]}, frac={cell["data_fraction"]}, N={cell["n_params_serving"]}, D={cell["d_samples"]}, steps_s1={cell["steps_stage1"]}, steps_s2={cell["steps_stage2"]}) ==="',
+            f'python3 -u "{REMOTE}/scripts/w3_train_worker.py" \\',
+            f'  --stage "{gcfg.stage}" \\',
             f'  --model-preset "{cell["model_tier"]}" \\',
             f'  --data-fraction {float(cell["data_fraction"])} \\',
             f'  --max-train-tracks {int(cell["d_samples"])} \\',
@@ -454,8 +476,18 @@ def _build_worker_batch_script(worker_name: str, cells: Sequence[dict[str, Any]]
             f'  --hf-ckpt-prefix "{cell["hf_ckpt_subdir"]}" \\',
             f'  --stage2-pack-prefix "{gcfg.hf_stage2_pack_prefix}" \\',
             f'  --surgical-npz-hf-path "{gcfg.surgical_npz_hf_path}" \\',
-            f'  --work-dir "{REMOTE}/scaling_work/{cid}" \\',
+            f'  --work-dir "{cell_work_dir}" \\',
             '  --shm-opus-dir "/dev/shm/eigenrhythm_w3_opus" \\',
+        ]
+        if gcfg.shared_cache_dir:
+            cmd_lines.append(f'  --shared-cache-dir "{gcfg.shared_cache_dir}" \\')
+            cmd_lines.append('  --audio-cache-mode frontend_mmap \\')
+        if gcfg.skip_push_stage1_ckpt and gcfg.stage == "both":
+            cmd_lines.append("  --skip-push-stage1-ckpt \\")
+        cmd_lines.extend([
+            f'  --ckpt-every-steps {int(gcfg.ckpt_every_steps)} \\',
+            f'  --preflight-seconds {float(gcfg.preflight_seconds)} \\',
+            f'  --min-mfu-pct {float(gcfg.min_mfu_pct)} \\',
             f'  {"--use-qk-norm" if gcfg.use_qk_norm else "--no-qk-norm"} \\',
             f'  --drop-ratio {float(gcfg.drop_ratio)} \\',
             f'  --batch-size {int(cell["batch_size"])} \\',
@@ -463,6 +495,9 @@ def _build_worker_batch_script(worker_name: str, cells: Sequence[dict[str, Any]]
             f'  --steps-stage2 {int(cell["steps_stage2"])} \\',
             f'  --seed {int(gcfg.seed)}',
         ])
+        if gcfg.cleanup_local_ckpts:
+            cmd_lines.append(f'rm -f "{cell_work_dir}"/*.pt')
+        lines.extend(cmd_lines)
     lines.append('echo "OK" > "$STATUS_FILE"')
     return "\n".join(lines) + "\n"
 
@@ -518,18 +553,25 @@ def run_scaling_grid_colab(
 
     cells_by_worker: dict[str, list[dict[str, Any]]] = {}
     for c in plan["cells"]:
-        cells_by_worker.setdefault(c["assigned_worker"], []).append(c)
+        if c.get("assigned_worker"):
+            cells_by_worker.setdefault(c["assigned_worker"], []).append(c)
+
+    reuse_set = set(gcfg.reuse_sessions)
 
     def _dispatch_worker(worker_name: str, w_cells: list[dict[str, Any]]) -> dict[str, Any]:
-        spec = snipe_colab_gpu(
-            resolved_cfg,
-            session=worker_name,
-            snipe_gpus=gcfg.snipe_gpus,
-            snipe_rounds=gcfg.snipe_rounds,
-            allow_l4_after_rounds=gcfg.allow_l4_after_rounds,
-            colab_fn=colab_fn,
-            sleep_fn=sleep_fn,
-        )
+        if worker_name in reuse_set:
+            gpu_label = "REUSED"
+        else:
+            spec = snipe_colab_gpu(
+                resolved_cfg,
+                session=worker_name,
+                snipe_gpus=gcfg.snipe_gpus,
+                snipe_rounds=gcfg.snipe_rounds,
+                allow_l4_after_rounds=gcfg.allow_l4_after_rounds,
+                colab_fn=colab_fn,
+                sleep_fn=sleep_fn,
+            )
+            gpu_label = spec.raw
         completed_cleanly = False
         try:
             with tempfile.TemporaryDirectory(prefix=f"w3_scale_{worker_name}_") as td:
@@ -591,7 +633,7 @@ def run_scaling_grid_colab(
 
             return {
                 "worker": worker_name,
-                "gpu": spec.raw,
+                "gpu": gpu_label,
                 "n_cells": len(w_cells),
                 "completed_cleanly": True,
                 "dispatched": True,
@@ -618,6 +660,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--fit-results-json", default=None, help="Fit completed JSON measurements directly via fit_chinchilla_bayes_floor")
     p.add_argument("--uniform-bits", type=float, default=math.log2(10_247.0))
     p.add_argument("--session-prefix", default="eigenrhythm-w3-scale")
+    p.add_argument("--reuse-session", default=None, help="Comma-separated warm Colab session name(s) to reuse directly (skips snipe)")
+    p.add_argument("--shared-cache-dir", default=None, help="Shared remote cache dir on Colab (e.g. /content/w3_train_work)")
     p.add_argument("--n-parallel-gpus", type=int, default=3)
     p.add_argument("--model-tiers", default="25m,125m,250m")
     p.add_argument("--data-fractions", default="0.125,0.25,0.50,1.00")
@@ -625,6 +669,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--hf-repo", default="hisamiii/eigenrhythm-cache")
     p.add_argument("--hf-teachers-prefix", default="wave3_v2_teachers")
     p.add_argument("--hf-ckpt-prefix", default="wave3_v2_scaling_grid")
+    p.add_argument("--stage", choices=("stage1", "stage2", "both"), default="both")
+    p.add_argument("--steps-scale", type=float, default=1.0)
+    p.add_argument("--steps-stage2", type=int, default=2_000)
+    p.add_argument("--ckpt-every-steps", type=int, default=0)
+    p.add_argument("--preflight-seconds", type=float, default=20.0)
+    p.add_argument("--min-mfu-pct", type=float, default=5.0)
+    p.add_argument("--push-stage1-ckpt", action="store_true", default=False)
+    p.add_argument("--no-cleanup-local-ckpts", action="store_true", default=False)
+    p.add_argument("--cell-ids", default=None, help="Optional comma-separated subset of cell_ids to dispatch")
+    p.add_argument("--stop-on-done", action="store_true", default=False)
     p.add_argument("--out-json", default=None, help="Optional path to save plan or fit JSON")
     p.add_argument("--heartbeat-s", type=float, default=HEARTBEAT_INTERVAL_S)
     p.add_argument("--seed", type=int, default=7)
@@ -642,15 +696,29 @@ def main(argv: list[str] | None = None) -> int:
     else:
         tiers = tuple(t.strip().lower() for t in args.model_tiers.split(",") if t.strip())
         fracs = tuple(float(x.strip()) for x in args.data_fractions.split(",") if x.strip())
+        reuse = tuple(s.strip() for s in args.reuse_session.split(",") if s.strip()) if args.reuse_session else ()
+        cfilter = tuple(s.strip() for s in args.cell_ids.split(",") if s.strip()) if args.cell_ids else ()
         gcfg = ScalingGridConfig(
             session_prefix=args.session_prefix,
+            reuse_sessions=reuse,
+            shared_cache_dir=args.shared_cache_dir,
             n_parallel_gpus=args.n_parallel_gpus,
+            stop_on_done=bool(args.stop_on_done),
             model_tiers=tiers,
             data_fractions=fracs,
             total_teacher_samples=args.total_teacher_samples,
             hf_repo=args.hf_repo,
             hf_teachers_prefix=args.hf_teachers_prefix,
             hf_ckpt_prefix=args.hf_ckpt_prefix,
+            stage=args.stage,
+            steps_scale=args.steps_scale,
+            steps_stage2=args.steps_stage2,
+            ckpt_every_steps=args.ckpt_every_steps,
+            preflight_seconds=args.preflight_seconds,
+            min_mfu_pct=args.min_mfu_pct,
+            skip_push_stage1_ckpt=not bool(args.push_stage1_ckpt),
+            cleanup_local_ckpts=not bool(args.no_cleanup_local_ckpts),
+            cell_filter=cfilter,
             seed=args.seed,
             heartbeat_interval_s=args.heartbeat_s,
         )

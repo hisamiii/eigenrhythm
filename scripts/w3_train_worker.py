@@ -2740,6 +2740,7 @@ def run_preflight_gate(
 class TrainV2Config:
     stage: str = "both"  # "stage1" | "stage2" | "both"
     work_dir: str = "/content/w3_train_work"
+    shared_cache_dir: str | None = None  # optional shared cache root for s1/s2_frontend_mmap, teachers_hf, stage2_hf, meta_cache
     shm_opus_dir: str = "/dev/shm/eigenrhythm_w3_opus"
     audio_cache_mode: str = "auto"  # "auto" | "tar_index" | "pcm_mmap"
     num_workers: int = 8
@@ -2789,6 +2790,7 @@ class TrainV2Config:
     # Checkpointing & HF sync
     ckpt_every_steps: int = 1000
     push_checkpoints_to_hf: bool = True
+    push_stage1_ckpt_to_hf: bool = True
     resume_from: str | None = None
     seed: int = 7
 
@@ -3068,6 +3070,10 @@ def run_synthetic_pipeline_smoke(
     invariance_diffs: dict[str, float] = {}
     if tcfg.stage in ("stage2", "both"):
         model.enter_stage2_frozen_trunk()
+        # Compile Stage-2 forward with frozen trunk so Inductor fuses inference-only trunk + CF branch
+        model_s2_exec, _s2_compile_info = maybe_compile_model(
+            model, enable_compile=tcfg.use_compile, compile_mode=tcfg.compile_mode, device=device
+        )
         crit2 = EncoderV2Stage2Loss().to(device)
         opt2 = build_v2_adamw(model, crit2, lr=tcfg.lr_stage2, weight_decay=tcfg.weight_decay, stage="stage2")
         sched2 = build_wsd_scheduler(opt2, warmup_steps=1, total_steps=max(2, tcfg.total_steps_stage2))
@@ -3164,6 +3170,13 @@ def _select_audio_cache_mode(
     mode = str(requested_mode).lower().strip()
     if mode in ("frontend_mmap", "pcm_mmap", "tar_index"):
         return mode
+    # If a complete frontend_mmap already exists on disk, reuse it immediately (0 new disk bytes!).
+    if (
+        (cache_dir / "frontend_meta.json").is_file()
+        and (cache_dir / "frontend_feats_fp16.bin").is_file()
+        and (cache_dir / "frontend_aux_fp16.bin").is_file()
+    ):
+        return "frontend_mmap"
     cache_dir.mkdir(parents=True, exist_ok=True)
     free_bytes = shutil.disk_usage(cache_dir).free
     est_fe = DiskFrontendMmapCache.estimate_disk_bytes(n_tracks, n_samples)
@@ -3259,7 +3272,8 @@ def run_production_training(
     )
     micro_bs, _accum = select_optimal_batch_size(gpu_name, vram_gb, requested_batch_size=tcfg.batch_size)
     work_d = Path(tcfg.work_dir)
-    meta_d = work_d / "meta_cache"
+    cache_root = Path(tcfg.shared_cache_dir) if tcfg.shared_cache_dir else work_d
+    meta_d = cache_root / "meta_cache"
     work_d.mkdir(parents=True, exist_ok=True)
     n_samples = int(model_cfg.chunk_samples if model_cfg is not None else 360_000)
     seq_len = (n_samples // 250) // 6
@@ -3284,6 +3298,8 @@ def run_production_training(
     whitener_info: dict[str, Any] = {"enabled": False}
     audio_cache_info: dict[str, Any] = {}
     stage2_cache_info: dict[str, Any] = {}
+    n_train_s1_actual: int | None = None
+    n_val_s1_actual: int | None = None
     B = int(micro_bs)
 
     # =========================================================================
@@ -3309,7 +3325,7 @@ def run_production_training(
         # 2. Sync teacher shards from HF when not already present locally
         if teacher_shard_dir is None or not Path(teacher_shard_dir).exists():
             resolved_shard_dir = sync_teacher_shards_from_hf(
-                tcfg.hf_repo, tcfg.hf_teachers_prefix, work_d / "teachers_hf"
+                tcfg.hf_repo, tcfg.hf_teachers_prefix, cache_root / "teachers_hf"
             )
         else:
             resolved_shard_dir = Path(teacher_shard_dir)
@@ -3323,11 +3339,12 @@ def run_production_training(
         else:
             opus_s1 = stage1_opus_cache
 
+        s1_mmap_dir = cache_root / "s1_frontend_mmap"
         s1_cache_mode = _select_audio_cache_mode(
             tcfg.audio_cache_mode,
             n_tracks=len(shard_index),
             n_samples=n_samples,
-            cache_dir=work_d / "s1_frontend_mmap",
+            cache_dir=s1_mmap_dir,
             min_auto_frontend_gb=90.0,
         )
 
@@ -3349,7 +3366,7 @@ def run_production_training(
 
                 fe_meta = opus_s1.enable_frontend_mmap(
                     model.frontend,
-                    work_d / "s1_frontend_mmap",
+                    s1_mmap_dir,
                     keys=wanted_stems,
                     tar_sources=tar_refs,
                     tar_fetcher=_hf_tar_fetch,
@@ -3359,7 +3376,7 @@ def run_production_training(
                 )
                 audio_cache_info = {"mode": "frontend_mmap", **fe_meta}
             else:
-                tar_disk_dir = work_d / "s1_audio_tars"
+                tar_disk_dir = cache_root / "s1_audio_tars"
                 tar_disk_dir.mkdir(parents=True, exist_ok=True)
                 local_tars: list[Path] = []
                 for hf_tar in tar_refs:
@@ -3379,7 +3396,7 @@ def run_production_training(
             if opus_s1.frontend_mmap is None and s1_cache_mode == "frontend_mmap" and len(opus_s1.tar_index) > 0:
                 fe_meta = opus_s1.enable_frontend_mmap(
                     model.frontend,
-                    work_d / "s1_frontend_mmap",
+                    s1_mmap_dir,
                     keys=[shard_index.stems[i] for i in valid_s1_indices],
                     device=device,
                     num_workers=max(1, int(tcfg.num_workers)),
@@ -3390,7 +3407,7 @@ def run_production_training(
                 audio_cache_info = _maybe_build_pcm_mmap(
                     opus_s1,
                     cache_mode="pcm_mmap",
-                    mmap_dir=work_d / "s1_pcm_mmap",
+                    mmap_dir=cache_root / "s1_pcm_mmap",
                     keys=[shard_index.stems[i] for i in valid_s1_indices],
                     num_workers=max(1, int(tcfg.num_workers)),
                     evict_source_tars=False,
@@ -3418,6 +3435,8 @@ def run_production_training(
             seed=tcfg.seed,
         )
         n_train = len(train_s1_indices)
+        n_train_s1_actual = n_train
+        n_val_s1_actual = len(val_s1_indices)
         if n_train < n_train_full:
             log.info(
                 "Stage-1 scaling subsample: %d / %d train tracks (data_fraction=%.4f, max_train_tracks=%s, val=%d untouched)",
@@ -3692,7 +3711,7 @@ def run_production_training(
                 })
                 s1_log_t0 = now_t
                 s1_log_steps = 0
-            if step_num % int(tcfg.ckpt_every_steps) == 0:
+            if int(tcfg.ckpt_every_steps) > 0 and step_num % int(tcfg.ckpt_every_steps) == 0:
                 cp = save_v2_checkpoint(
                     work_d / f"stage1_step_{step_num:06d}.pt",
                     model=model,
@@ -3704,7 +3723,7 @@ def run_production_training(
                     stage="stage1",
                     extra=whitener_extra,
                 )
-                if tcfg.push_checkpoints_to_hf:
+                if tcfg.push_checkpoints_to_hf and tcfg.push_stage1_ckpt_to_hf:
                     push_checkpoint_to_hf(cp, tcfg.hf_repo, tcfg.hf_ckpt_prefix)
 
         stage1_wall_s = round(time.perf_counter() - s1_t0, 2)
@@ -3735,6 +3754,7 @@ def run_production_training(
             model.eval()
             model.set_drop_ratio(0.0)
             val_losses: list[float] = []
+            val_head_accum: dict[str, list[float]] = {}
             try:
                 with torch.no_grad():
                     for vb_x, vb_tgt in s1_val_loader:
@@ -3745,8 +3765,11 @@ def run_production_training(
                             "cuda", dtype=torch.bfloat16, enabled=(device.type == "cuda")
                         ):
                             out_v = model.forward_features(f_v, a_v, return_teacher=True)
-                            lv, _mv = crit1(out_v, tgt_vw, return_metrics=False)
+                            lv, mv = crit1(out_v, tgt_vw, return_metrics=True)
                         val_losses.append(float(lv.item()))
+                        for mk, mval in mv.items():
+                            if mk.startswith("loss_") and mk != "loss_total":
+                                val_head_accum.setdefault(mk, []).append(float(mval))
             finally:
                 s1_val_ds.close_worker_handles()
             model.set_drop_ratio(prev_dr)
@@ -3754,6 +3777,8 @@ def run_production_training(
                 model.train()
             if val_losses:
                 val_s1 = {"val_loss_total": round(float(np.mean(val_losses)), 6), "n_val_batches": len(val_losses)}
+                for mk, vals in sorted(val_head_accum.items()):
+                    val_s1[f"val_{mk}"] = round(float(np.mean(vals)), 6)
 
         s1_final = save_v2_checkpoint(
             work_d / "stage1_final.pt",
@@ -3766,7 +3791,7 @@ def run_production_training(
             stage="stage1",
             extra={**whitener_extra, "val_s1": val_s1},
         )
-        if tcfg.push_checkpoints_to_hf:
+        if tcfg.push_checkpoints_to_hf and tcfg.push_stage1_ckpt_to_hf:
             push_checkpoint_to_hf(s1_final, tcfg.hf_repo, tcfg.hf_ckpt_prefix)
 
         del s1_prefetch, s1_loader
@@ -3791,7 +3816,7 @@ def run_production_training(
         # Sync ONLY aligned Stage-2 local_pack + surgical NPZ when not supplied directly
         if stage2_dataset is None or stage2_opus_cache is None:
             s2_files = sync_stage2_pack_from_hf(
-                tcfg.hf_repo, tcfg.stage2_pack_prefix, tcfg.surgical_npz_hf_path, work_d / "stage2_hf"
+                tcfg.hf_repo, tcfg.stage2_pack_prefix, tcfg.surgical_npz_hf_path, cache_root / "stage2_hf"
             )
             s2_ds = AlignedStage2CFDataset(
                 s2_files["bench_manifest"],
@@ -3805,17 +3830,18 @@ def run_production_training(
                 n_samples=n_samples,
             )
             wanted_chunks = sorted({c for chunks in s2_ds.local_chunks for c in chunks})
+            s2_mmap_dir = cache_root / "s2_frontend_mmap"
             s2_mode = _select_audio_cache_mode(
                 tcfg.audio_cache_mode,
                 n_tracks=len(wanted_chunks),
                 n_samples=n_samples,
-                cache_dir=work_d / "s2_frontend_mmap",
+                cache_dir=s2_mmap_dir,
                 min_auto_frontend_gb=10.0,
             )
             if s2_mode == "frontend_mmap":
                 fe2_meta = s2_opus.enable_frontend_mmap(
                     model.frontend,
-                    work_d / "s2_frontend_mmap",
+                    s2_mmap_dir,
                     keys=wanted_chunks,
                     tar_sources=s2_files["audio_tars"],
                     device=device,
@@ -3831,17 +3857,18 @@ def run_production_training(
             s2_opus = stage2_opus_cache
             if isinstance(s2_opus, ShmOpusCache) and s2_opus.frontend_mmap is None:
                 wanted_chunks = sorted({c for chunks in s2_ds.local_chunks for c in chunks if s2_opus.has(c)})
+                s2_mmap_dir = cache_root / "s2_frontend_mmap"
                 s2_mode = _select_audio_cache_mode(
                     tcfg.audio_cache_mode,
                     n_tracks=len(wanted_chunks),
                     n_samples=n_samples,
-                    cache_dir=work_d / "s2_frontend_mmap",
+                    cache_dir=s2_mmap_dir,
                     min_auto_frontend_gb=10.0,
                 )
                 if s2_mode == "frontend_mmap" and wanted_chunks and len(s2_opus.tar_index) > 0:
                     fe2_meta = s2_opus.enable_frontend_mmap(
                         model.frontend,
-                        work_d / "s2_frontend_mmap",
+                        s2_mmap_dir,
                         keys=wanted_chunks,
                         device=device,
                         num_workers=max(1, int(tcfg.num_workers)),
@@ -3911,6 +3938,10 @@ def run_production_training(
             }
 
         model.enter_stage2_frozen_trunk()
+        # Compile Stage-2 forward with frozen trunk so Inductor fuses inference-only trunk + CF branch
+        model_s2_exec, _s2_compile_info = maybe_compile_model(
+            model, enable_compile=tcfg.use_compile, compile_mode=tcfg.compile_mode, device=device
+        )
         crit2 = EncoderV2Stage2Loss().to(device)
         opt2 = build_v2_adamw(model, crit2, lr=tcfg.lr_stage2, weight_decay=tcfg.weight_decay, stage="stage2")
         sched2 = build_wsd_scheduler(
@@ -3951,7 +3982,7 @@ def run_production_training(
                     f_a, a_a = model.frontend(batch_p["wav_a"])
                     f_b2, a_b2 = model.frontend(batch_p["wav_b"])
             last_s2 = stage2_v2_train_step(
-                model,
+                model_s2_exec,
                 crit2,
                 opt2,
                 feats_a=f_a,
@@ -3994,7 +4025,7 @@ def run_production_training(
                 })
                 s2_log_t0 = now_t
                 s2_log_steps = 0
-            if s2_step_num % int(tcfg.ckpt_every_steps) == 0:
+            if int(tcfg.ckpt_every_steps) > 0 and s2_step_num % int(tcfg.ckpt_every_steps) == 0:
                 cp2 = save_v2_checkpoint(
                     work_d / f"stage2_step_{s2_step_num:06d}.pt",
                     model=model,
@@ -4027,6 +4058,11 @@ def run_production_training(
             push_checkpoint_to_hf(s2_final, tcfg.hf_repo, tcfg.hf_ckpt_prefix)
 
     result_payload = {
+        "model_preset": tcfg.model_preset,
+        "data_fraction": float(tcfg.data_fraction),
+        "n_train_s1": n_train_s1_actual,
+        "n_val_s1": n_val_s1_actual,
+        "n_params": model.count_parameters(),
         "preflight": pf_report,
         "fp8": fp8_info,
         "compile": compile_info,
@@ -4053,6 +4089,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Wave 3 high-MFU encoder_v2_base training worker (#550)")
     p.add_argument("--stage", choices=("stage1", "stage2", "both"), default="both")
     p.add_argument("--work-dir", default="/content/w3_train_work")
+    p.add_argument("--shared-cache-dir", default=None, help="Shared cache root for s1/s2_frontend_mmap, teachers_hf, stage2_hf, meta_cache")
     p.add_argument("--shm-opus-dir", default="/dev/shm/eigenrhythm_w3_opus")
     p.add_argument("--audio-cache-mode", choices=("auto", "frontend_mmap", "pcm_mmap", "tar_index"), default="auto")
     p.add_argument("--num-workers", type=int, default=8)
@@ -4090,6 +4127,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--use-fp8", action="store_true", default=False)
     p.add_argument("--no-compile", action="store_true", default=False)
     p.add_argument("--no-hf-push", action="store_true", default=False)
+    p.add_argument("--skip-push-stage1-ckpt", action="store_true", default=False, help="Skip uploading bulky Stage-1 optimizer checkpoint to HF (still pushes stage2_final.pt & JSONs)")
+    p.add_argument("--ckpt-every-steps", type=int, default=1000, help="Intermediate checkpoint cadence (0 disables intermediate checkpoints)")
     p.add_argument("--preflight-seconds", type=float, default=30.0)
     p.add_argument("--min-mfu-pct", type=float, default=40.0)
     p.add_argument("--resume-from", default=None)
@@ -4104,6 +4143,7 @@ def main(argv: list[str] | None = None) -> int:
     tcfg = TrainV2Config(
         stage=args.stage,
         work_dir=args.work_dir,
+        shared_cache_dir=args.shared_cache_dir,
         shm_opus_dir=args.shm_opus_dir,
         audio_cache_mode=args.audio_cache_mode,
         num_workers=args.num_workers,
@@ -4129,7 +4169,9 @@ def main(argv: list[str] | None = None) -> int:
         use_teacher_whitener=not args.no_teacher_whitener,
         use_compile=not args.no_compile,
         use_fp8=args.use_fp8,
+        ckpt_every_steps=args.ckpt_every_steps,
         push_checkpoints_to_hf=not args.no_hf_push,
+        push_stage1_ckpt_to_hf=not args.skip_push_stage1_ckpt,
         preflight_seconds=args.preflight_seconds,
         min_mfu_pct=args.min_mfu_pct,
         resume_from=args.resume_from,

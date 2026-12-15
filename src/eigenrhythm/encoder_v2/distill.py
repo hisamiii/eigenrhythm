@@ -1022,9 +1022,10 @@ def stage2_v2_train_step(
     amp_dtype: torch.dtype | None = None,
 ) -> dict[str, float]:
     """Run one non-forgetting Stage-2 CF step (strictly frozen Stage-1 trunk)."""
-    if not model.stage2_frozen_trunk:
-        model.enter_stage2_frozen_trunk()
-    model.train()  # keeps Stage-1 modules in .eval() and trains ONLY cf_branch
+    raw_model = getattr(model, "_orig_mod", model)
+    if not raw_model.stage2_frozen_trunk:
+        raw_model.enter_stage2_frozen_trunk()
+    raw_model.train()  # keeps Stage-1 modules in .eval() and trains ONLY cf_branch
     optimizer.zero_grad(set_to_none=True)
     need_svd = svd_target_a is not None and svd_target_b is not None
 
@@ -1035,12 +1036,13 @@ def stage2_v2_train_step(
 
     with torch.amp.autocast(device_type=dev_type, dtype=amp_dtype or torch.bfloat16, enabled=use_amp):
         if feats_a is not None and aux_a is not None and feats_b is not None and aux_b is not None:
-            out_a = model.forward_features(feats_a, aux_a, return_teacher=need_svd)
-            out_b = model.forward_features(feats_b, aux_b, return_teacher=need_svd)
+            # Call through `model(...)` so `torch.compile` `OptimizedModule.__call__` executes compiled graphs.
+            out_a = model(feats=feats_a, aux_stats=aux_a, return_teacher=need_svd, include_cf=True)
+            out_b = model(feats=feats_b, aux_stats=aux_b, return_teacher=need_svd, include_cf=True)
         else:
             assert audio_a is not None and audio_b is not None
-            out_a = model(audio_a, return_teacher=need_svd)
-            out_b = model(audio_b, return_teacher=need_svd)
+            out_a = model(audio_a, return_teacher=need_svd, include_cf=True)
+            out_b = model(audio_b, return_teacher=need_svd, include_cf=True)
 
         loss, metrics = criterion(
             out_a,
@@ -1058,7 +1060,7 @@ def stage2_v2_train_step(
 
     loss.backward()
     if grad_clip > 0.0:
-        params = model.stage2_trainable_parameters() + [
+        params = raw_model.stage2_trainable_parameters() + [
             p for p in criterion.parameters() if p.requires_grad
         ]
         metrics["grad_norm"] = float(torch.nn.utils.clip_grad_norm_(params, grad_clip).item())
