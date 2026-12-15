@@ -22,7 +22,7 @@ Every single row and column across all 12 cells is **strictly monotonic** in all
 
 2. **Multi-Head Cold (`S1+CF`) scaling (`R^2 = 0.9972`, `RMSE = 0.00460` bpp):**
    - Unconstrained fit hits the lower entropy boundary: `L_inf = 0.0000` bpp (`95% CI [0.0000, 11.6329]`), `alpha = 0.203 [0.044, 0.484]`, `beta = 0.005 [0.005, 0.273]`.
-   - **Why `L_inf` is not yet bounded away from zero on `S1+CF`:** while parameter scaling exhibits clean diminishing returns (`alpha = 0.203`; `25M -> 125M` saves `0.128` bpp vs `125M -> 284M` saving `0.048` bpp), Stage-1 data scaling in `S1+CF` is **still log-linear with zero concavity up to `106,266` tracks** (`-0.042` to `-0.055` bpp per doubling of `D` across all three model tiers).
+   - **Why `L_inf` is not yet bounded away from zero on `S1+CF`:** while parameter scaling exhibits clean diminishing returns (`alpha = 0.203`; across the four `D` slices `25M -> 125M` saves `0.118-0.132` bpp, mean `0.124`, vs `125M -> 284M` saving `0.038-0.060` bpp, mean `0.049`), Stage-1 data scaling in `S1+CF` is **still log-linear with zero concavity up to `106,266` tracks** (`-0.030` to `-0.055` bpp per doubling of `D` across all three model tiers).
    - At the 95% CI upper bound (`L_inf <= 11.6329` bpp at the 1,000-step Stage-2 schedule), grid `125m_d1000` (`12.2389` bpp) is at **`<= 61.9%`** of Bayes optimal (unconstrained point `7.46%`) and production `encoder_v2_base` S1+CF (`11.9832` bpp, `6,000` Stage-2 steps) is at **`<= 78.0%`** vs the grid upper bound (`<= 67.2%` after subtracting the measured `0.2557` bpp 1k->6k Stage-2 step-convergence delta).
    - Under a physical Chinchilla curvature prior (`beta >= 0.15`, `R^2 = 0.9959`, `RMSE = 0.00558`), `S1+CF` gives `L_inf = 11.5849 [9.4504, 11.8049]` at `1,000` Stage-2 steps (`~11.33` bpp step-calibrated to `6,000` Stage-2 steps).
 
@@ -77,12 +77,12 @@ Fitted via `eval_harness.fit_chinchilla_bayes_floor` (`huber_delta = 0.05`, `n_r
 | target metric | L_inf [95% CI] | alpha [95% CI] | beta [95% CI] | R^2 | RMSE | bottleneck @ (125M, 106k) | gain 2xN | gain 2xD |
 |---|---|---|---|---:|---:|---|---:|---:|
 | Stage-1 `val_loss_total` | `2.8651 [0.0000, 5.1923]` | `0.253 [0.070, 5.000]` | `0.418 [0.138, 1.114]` | 0.9785 | 0.11249 | balanced (54.7% N / 45.3% D) | 0.2359 | 0.3061 |
-| Stage-1 `val_loss_mulan` | `0.0122 [0.0000, 0.1008]` | `0.730` | `0.296` | 0.9919 | 0.00469 | **data_limited** (85.2% D) | 0.0095 | 0.0254 |
-| Stage-1 `val_loss_clap2` | `0.0885 [0.0000, 0.1398]` | `0.809` | `0.356` | 0.9937 | 0.00353 | **data_limited** (80.4% D) | 0.0087 | 0.0182 |
-| Stage-1 `val_loss_mert` | `0.0788 [0.0000, 0.1406]` | `1.626` | `0.371` | 0.9816 | 0.00621 | **data_limited** (93.7% D) | 0.0034 | 0.0170 |
+| Stage-1 `val_loss_mulan` | `0.0122 [0.0000, 0.1112]` | `0.730` | `0.296` | 0.9919 | 0.00469 | **data_limited** (85.2% D) | 0.0095 | 0.0254 |
+| Stage-1 `val_loss_clap2` | `0.0885 [0.0000, 0.1414]` | `0.809` | `0.356` | 0.9937 | 0.00353 | **data_limited** (80.4% D) | 0.0087 | 0.0182 |
+| Stage-1 `val_loss_mert` | `0.0788 [0.0000, 0.1416]` | `1.626` | `0.371` | 0.9816 | 0.00621 | **data_limited** (93.7% D) | 0.0034 | 0.0170 |
 | **`bench_p6` Pure Audio (0%-CF)** | **`11.8128 [0.0000, 12.1863]`** | **`0.248 [0.003, 1.013]`** | **`0.167 [0.006, 0.566]`** | **0.9856** | **0.00933** | **`data_limited` (74.5% D)** | **0.0228** | **0.0461** |
 | **`bench_p6` S1+CF (unconstrained)** | **`0.0000 [0.0000, 11.6329]`** | **`0.203 [0.044, 0.484]`** | **`0.005 [0.005, 0.273]`** | **0.9972** | **0.00460** | **`data_limited` (97.4% D)** | **0.0419** | **0.0420** |
-| *diag* `bench_p6` S1+CF (`beta >= 0.15`) | `11.5849 [9.4504, 11.8049]` | `0.203` | `0.150` | 0.9959 | 0.00558 | data_limited | - | - |
+| *diag* `bench_p6` S1+CF (`beta >= 0.15`) | `11.5849 [9.4504, 11.8049]` | `0.203` | `0.150` | 0.9959 | 0.00558 | balanced (47.97% N / 52.03% D) | 0.0419 | 0.0342 |
 
 ### Sensitivity to `N_total` vs `N_serving`
 Replacing `N_serving` with `N_total` (including teacher-only Stage-1 projection heads) changes the fitted floor negligibly:
@@ -104,7 +104,7 @@ Using `pct_of_bayes_optimal = (uniform_bits - L) / (uniform_bits - L_inf)` with 
 | **`S1+CF`**: `scale_125m_d1000` (1k S2) | 12.23893 | 0.98655 | 0.00000 (grid) | 12.23893 | 7.46% *(<= 61.9%)* | [7.5%, 61.9%] |
 | **`S1+CF`**: `scale_250m_d1000` (1k S2) | 12.20052 | 1.02496 | 0.00000 (grid) | 12.20052 | 7.75% *(<= 64.4%)* | [7.7%, 64.4%] |
 | **`S1+CF`**: `prod encoder_v2_base` (6k S2) | **11.98320** | **1.24229** | 0.00000 (grid) | 11.98320 | **9.39%** *(<= 78.0% grid / <= 67.2% cal)* | **[9.4%, 67.2%]** |
-| **`STRM S2`**: `prod encoder_v2_base` (6k S2) | **11.58139** | **1.64410** | 0.00000 (cal) | 11.58139 | **12.43%** *(<= 89.0% cal)* | **[12.4%, 89.0%]** |
+| **`STRM S2`** *(cross-head ref vs S1+CF `L_inf`)*: `prod encoder_v2_base` (6k S2) | **11.58139** | **1.64410** | 0.00000 (S1+CF cal) | 11.58139 | **12.43%** *(<= 89.0% vs S1+CF step-cal bound)* | **[12.4%, 89.0%]** |
 
 ---
 

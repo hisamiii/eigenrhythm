@@ -54,10 +54,12 @@ def _pct_of_bayes_from_ci(
     if l_inf_ci is not None:
         lo_li = float(l_inf_ci["ci_lo"])
         hi_li = float(l_inf_ci["ci_hi"])
-        if float(uniform_bits) > lo_li:
-            ci_lo = float((float(uniform_bits) - float(loss_val)) / (float(uniform_bits) - lo_li))
-        if float(uniform_bits) > hi_li:
-            ci_hi = float((float(uniform_bits) - float(loss_val)) / (float(uniform_bits) - hi_li))
+        bound_a = float((float(uniform_bits) - float(loss_val)) / (float(uniform_bits) - lo_li)) if float(uniform_bits) - lo_li > 1e-12 else None
+        bound_b = float((float(uniform_bits) - float(loss_val)) / (float(uniform_bits) - hi_li)) if float(uniform_bits) - hi_li > 1e-12 else None
+        if bound_a is not None and bound_b is not None:
+            ci_lo, ci_hi = min(bound_a, bound_b), max(bound_a, bound_b)
+        else:
+            ci_lo, ci_hi = bound_a, bound_b
     return {
         "loss": float(loss_val),
         "uniform_bits": float(uniform_bits),
@@ -74,10 +76,10 @@ def _pct_of_bayes_from_ci(
 def _bootstrap_param_cis(
     measurements: list[tuple[float, float, float]],
     *,
-    uniform_bits: float | None = None,
+    n_restarts: int = 32,
     n_boot: int = 500,
     seed: int = 7,
-) -> dict[str, dict[str, float]]:
+) -> dict[str, dict[str, float | None]]:
     """Bootstrap 95% percentile CIs for `(L_inf, alpha, beta)` using `fit_chinchilla_bayes_floor`."""
     # `fit_chinchilla_bayes_floor` already returns exact bootstrap CI for `L_inf` and `pct_of_bayes_optimal`;
     # run paired resamples on the exact same solver to also report `(alpha, beta)` CIs cleanly.
@@ -88,7 +90,14 @@ def _bootstrap_param_cis(
     l_arr = np.asarray([m[2] for m in measurements], dtype=np.float64)
     rng = np.random.default_rng(int(seed))
     base = _fit_chinchilla_single(
-        n_arr, d_arr, l_arr, huber_delta=0.05, rng=rng, n_restarts=32, alpha_bounds=(1e-3, 5.0), beta_bounds=(1e-3, 5.0)
+        n_arr,
+        d_arr,
+        l_arr,
+        huber_delta=0.05,
+        rng=rng,
+        n_restarts=int(n_restarts),
+        alpha_bounds=(1e-3, 5.0),
+        beta_bounds=(1e-3, 5.0),
     )
     warm = (base["L_inf"], base["A"], base["alpha"], base["B"], base["beta"])
     m_len = len(l_arr)
@@ -117,8 +126,19 @@ def _bootstrap_param_cis(
         draws["alpha"].append(float(bf["alpha"]))
         draws["beta"].append(float(bf["beta"]))
 
-    out: dict[str, dict[str, float]] = {}
+    out: dict[str, dict[str, float | None]] = {}
     for k, vals in draws.items():
+        if not vals:
+            out[k] = {
+                "point": float(base[k]),
+                "boot_mean": None,
+                "boot_median": None,
+                "ci_lo": None,
+                "ci_hi": None,
+                "std": None,
+                "n_boot": 0,
+            }
+            continue
         arr = np.asarray(vals, dtype=np.float64)
         out[k] = {
             "point": float(base[k]),
@@ -388,7 +408,12 @@ def main() -> int:
             ci_level=0.95,
             seed=int(args.seed),
         )
-        fit["param_bootstrap_ci"] = _bootstrap_param_cis(meas, uniform_bits=u_bits, n_boot=int(args.n_boot), seed=int(args.seed))
+        fit["param_bootstrap_ci"] = _bootstrap_param_cis(
+            meas,
+            n_restarts=int(args.n_restarts),
+            n_boot=int(args.n_boot),
+            seed=int(args.seed),
+        )
         return fit
 
     meas_s1_total = [(float(c["n_params_serving"]), float(c["n_train_s1"]), float(c["stage1_val"]["val_loss_total"])) for c in cells]
