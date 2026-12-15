@@ -36,6 +36,7 @@ from eigenrhythm.taste_xfmr.model import (
     AudioToTasteBridge,
     CausalDiffV2Attention,
     CrossDiffV2Attention,
+    CrucibleSessionScoringHead,
     ImplicitEngagement,
     ImplicitEngagementTokenizer,
     MaxSimScoringHead,
@@ -46,7 +47,9 @@ from eigenrhythm.taste_xfmr.model import (
     TrackAudioFeatures,
     UserTasteTransformer,
     build_heard_section_mask,
+    compute_causal_session_geometry,
     configure_end_to_end_finetuning,
+    pool_track_section_vectors,
 )
 
 _LAZY_TRAIN_EXPORTS = frozenset({
@@ -84,6 +87,7 @@ __all__ = [
     "CatalogAudioStore",
     "CausalDiffV2Attention",
     "CrossDiffV2Attention",
+    "CrucibleSessionScoringHead",
     "ImplicitEngagement",
     "ImplicitEngagementTokenizer",
     "InteractionEvent",
@@ -112,6 +116,7 @@ __all__ = [
     "build_taste_dataloaders",
     "collapse_artist_text",
     "collate_taste_batch",
+    "compute_causal_session_geometry",
     "configure_end_to_end_finetuning",
     "estimate_taste_xfmr_step_flops",
     "evaluate_taste_xfmr_bits",
@@ -125,6 +130,7 @@ __all__ = [
     "normalize_artist",
     "normalize_title",
     "pack_user_sequences",
+    "pool_track_section_vectors",
     "push_checkpoint_to_hf",
     "run_taste_preflight_gate",
     "save_catalog_audio_npz",

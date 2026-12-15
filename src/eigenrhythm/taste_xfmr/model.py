@@ -187,6 +187,16 @@ class TasteXfmrConfig:
     min_temperature: float = 0.02
     max_temperature: float = 10.0
 
+    # Phase 2 Crucible (R1+R2+R3) session-geometry primitives (default-enabled; disable for exact legacy parity)
+    use_step_coherence: bool = True
+    use_monotone_tail_guard: bool = True
+    use_causal_taste_islands: bool = True
+    n_taste_islands: int = 4
+    session_ema_decay: float = 0.75
+    island_ema_decay: float = 0.25
+    island_dormant_mask: bool = True
+    use_catalog_mean_center: bool = True
+
     def __post_init__(self) -> None:
         if self.d_model % self.n_heads != 0:
             raise ValueError(f"d_model={self.d_model} must be divisible by n_heads={self.n_heads}")
@@ -202,6 +212,12 @@ class TasteXfmrConfig:
             raise ValueError(f"max_veto_penalty must be > 0, got {self.max_veto_penalty}")
         if not (0.0 < float(self.min_temperature) < float(self.max_temperature)):
             raise ValueError("temperature bounds must satisfy 0 < min_temperature < max_temperature")
+        if int(self.n_taste_islands) < 1:
+            raise ValueError(f"n_taste_islands must be >= 1, got {self.n_taste_islands}")
+        if not (0.0 < float(self.session_ema_decay) <= 1.0):
+            raise ValueError(f"session_ema_decay must be in (0, 1], got {self.session_ema_decay}")
+        if not (0.0 < float(self.island_ema_decay) <= 1.0):
+            raise ValueError(f"island_ema_decay must be in (0, 1], got {self.island_ema_decay}")
 
     @classmethod
     def base(cls, **overrides: Any) -> TasteXfmrConfig:
@@ -617,6 +633,10 @@ class CrossTasteBlock(nn.Module):
 # ---------------------------------------------------------------------------
 
 
+def _inv_softplus(y: float) -> float:
+    return math.log(math.expm1(max(float(y), 1e-6)))
+
+
 def _sanitize_completion_ratio(
     completion_ratio: torch.Tensor,
     *,
@@ -625,6 +645,250 @@ def _sanitize_completion_ratio(
     """Sanitize `completion_ratio` to finite fp32 values in `[0.0, 1.0]` (`NaN`/`-inf` -> `0.0`, `+inf` -> `1.0`)."""
     t = completion_ratio.to(device=device, dtype=torch.float32) if device is not None else completion_ratio.float()
     return torch.nan_to_num(t, nan=0.0, posinf=1.0, neginf=0.0).clamp(0.0, 1.0)
+
+
+def _sanitize_nonneg_scalar(
+    x: torch.Tensor,
+    *,
+    max_val: float = 1e7,
+    device: torch.device | None = None,
+) -> torch.Tensor:
+    """Sanitize non-negative scalar signals (`delta_prev_sec`, `recency_sec`, `play_count`) to finite fp32 `[0, max_val]`."""
+    t = x.to(device=device, dtype=torch.float32) if device is not None else x.float()
+    return torch.nan_to_num(t, nan=0.0, posinf=float(max_val), neginf=0.0).clamp(0.0, float(max_val))
+
+
+def _sanitize_unit_flag(
+    x: torch.Tensor,
+    *,
+    device: torch.device | None = None,
+) -> torch.Tensor:
+    """Sanitize `[0, 1]` indicator signals (`session_boundary`) to finite fp32 `[0.0, 1.0]`."""
+    t = x.to(device=device, dtype=torch.float32) if device is not None else x.float()
+    return torch.nan_to_num(t, nan=0.0, posinf=1.0, neginf=0.0).clamp(0.0, 1.0)
+
+
+def _safe_l2_normalize(x: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
+    """L2-normalize along last dim in fp32 with exact 0.0 output and finite 0.0 grad on zero/NaN vectors."""
+    x32 = torch.nan_to_num(x.float(), nan=0.0, posinf=0.0, neginf=0.0)
+    sq_norm = (x32 * x32).sum(dim=-1, keepdim=True)
+    has_norm = sq_norm > (eps * eps)
+    safe_sq = torch.where(has_norm, sq_norm, torch.ones_like(sq_norm))
+    inv_norm = torch.rsqrt(safe_sq)
+    return torch.where(has_norm, x32 * inv_norm, torch.zeros_like(x32))
+
+
+def pool_track_section_vectors(
+    section_tokens: torch.Tensor,
+    section_valid_mask: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Pool `(*lead, K, D)` section tokens into L2-normalized track vectors `(*lead, D)` in fp32.
+
+    When `section_valid_mask` (`(*lead, K)` bool) is provided, strictly excludes masked (unheard)
+    sections from both forward pooling and backward gradients (`0.0` leakage).
+    """
+    sec = section_tokens.float()
+    if section_valid_mask is not None:
+        vm = section_valid_mask.to(device=sec.device, dtype=torch.bool)
+        if tuple(vm.shape) != tuple(sec.shape[:-1]):
+            raise ValueError(
+                f"section_valid_mask shape must be {tuple(sec.shape[:-1])}, got {tuple(vm.shape)}"
+            )
+        has_any = vm.any(dim=-1)
+        if (~has_any).any():
+            vm = vm.clone()
+            vm[..., 0] = vm[..., 0] | (~has_any)
+        sec_masked = sec.masked_fill(~vm.unsqueeze(-1), 0.0)
+        denom = vm.float().sum(dim=-1, keepdim=True).clamp(min=1.0)
+        pooled = sec_masked.sum(dim=-2) / denom
+    else:
+        pooled = sec.mean(dim=-2)
+    return _safe_l2_normalize(pooled)
+
+
+def compute_causal_session_geometry(
+    track_vecs: torch.Tensor,
+    delta_prev_sec: torch.Tensor,
+    session_boundary: torch.Tensor,
+    valid_mask: torch.Tensor,
+    *,
+    session_ema_decay: float = 0.75,
+    n_islands: int = 4,
+    island_ema_decay: float = 0.25,
+    compute_islands: bool = True,
+    return_step_islands: bool = False,
+) -> dict[str, torch.Tensor]:
+    """Compute strictly causal 4-dim step-coherence telemetry `z_step(t)` and `K` spherical taste islands.
+
+    Causality contract:
+      - At every step `t`, `z_step[:, t]` = `[<x_{t-1}, x_{t-2}>, <x_{t-1}, mu_sess>, <mu_long, mu_sess>,
+        log1p(dt_prev / 60)]` uses strictly past events `< t` (with `session_boundary[:, t] >= 0.5`
+        resetting the current session state `mu_sess`, `x_{t-1}`, `x_{t-2}`, `dt_prev` before reading
+        `z_step[:, t]`, and safe zero-fill at `t=0, 1` / single-track sessions).
+      - Causal spherical taste islands at step `t` (`step_island_prototypes[:, t]`) depend strictly on
+        past valid non-zero plays `< t`, never touching event `t`, `> t`, or candidates.
+      - Final prediction-time states (`z_step_final`, `mu_sess_final`, `mu_long_final`,
+        `island_prototypes`, `island_weights`, `island_valid`) reflect all valid history events `0..T-1`
+        and ignore padded positions (`~valid_mask`).
+    """
+    if track_vecs.ndim != 3:
+        raise ValueError(f"track_vecs must have shape (B, T, D), got {tuple(track_vecs.shape)}")
+    B, T, D = track_vecs.shape
+    device = track_vecs.device
+    K = int(n_islands) if compute_islands else 0
+    decay = float(session_ema_decay)
+    isl_alpha = float(island_ema_decay)
+
+    x_norm = _safe_l2_normalize(track_vecs)  # (B, T, D) fp32
+    x_has_norm = (x_norm * x_norm).sum(dim=-1) > 1e-10  # (B, T) bool
+    dt_safe = _sanitize_nonneg_scalar(delta_prev_sec, device=device)  # (B, T) fp32
+    sess_b = _sanitize_unit_flag(session_boundary, device=device) >= 0.5  # (B, T) bool
+    valid = valid_mask.to(device=device, dtype=torch.bool)  # (B, T) bool
+
+    zeros_bd = torch.zeros((B, D), device=device, dtype=torch.float32)
+    zeros_b = torch.zeros((B,), device=device, dtype=torch.float32)
+
+    prev1 = zeros_bd
+    prev2 = zeros_bd
+    sess_ema = zeros_bd
+    long_sum = zeros_bd
+    sess_len = torch.zeros((B,), device=device, dtype=torch.long)
+    prev_dt = zeros_b
+
+    if K > 0:
+        isl_c = torch.zeros((B, K, D), device=device, dtype=torch.float32)
+        isl_cnt = torch.zeros((B, K), device=device, dtype=torch.float32)
+        isl_val = torch.zeros((B, K), device=device, dtype=torch.bool)
+        k_arange = torch.arange(K, device=device)
+    else:
+        isl_c = torch.zeros((B, 0, D), device=device, dtype=torch.float32)
+        isl_cnt = torch.zeros((B, 0), device=device, dtype=torch.float32)
+        isl_val = torch.zeros((B, 0), device=device, dtype=torch.bool)
+        k_arange = torch.empty((0,), device=device, dtype=torch.long)
+
+    def _compute_z_vec(
+        p1: torch.Tensor,
+        p2: torch.Tensor,
+        s_ema: torch.Tensor,
+        l_sum: torch.Tensor,
+        s_len: torch.Tensor,
+        p_dt: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        mu_s = _safe_l2_normalize(s_ema)
+        mu_l = _safe_l2_normalize(l_sum)
+        has_1 = (s_len >= 1).float()
+        has_2 = (s_len >= 2).float()
+        c_x1_x2 = (p1 * p2).sum(dim=-1) * has_2
+        c_x1_sess = (p1 * mu_s).sum(dim=-1) * has_1
+        rho = (mu_l * mu_s).sum(dim=-1) * has_1
+        log_dt = torch.log1p(p_dt / 60.0) * has_2
+        return torch.stack([c_x1_x2, c_x1_sess, rho, log_dt], dim=-1), mu_s, mu_l
+
+    z_steps: list[torch.Tensor] = []
+    step_isl_c: list[torch.Tensor] = []
+    step_isl_pi: list[torch.Tensor] = []
+    step_isl_val: list[torch.Tensor] = []
+
+    for t in range(T):
+        v_t = valid[:, t]
+        is_bound = v_t & sess_b[:, t]
+        r_mask_d = is_bound.unsqueeze(-1)
+
+        # Reset session-local state on session_boundary == 1.0 before reading z_step(t)
+        prev1 = torch.where(r_mask_d, zeros_bd, prev1)
+        prev2 = torch.where(r_mask_d, zeros_bd, prev2)
+        sess_ema = torch.where(r_mask_d, zeros_bd, sess_ema)
+        sess_len = torch.where(is_bound, torch.zeros_like(sess_len), sess_len)
+        prev_dt = torch.where(is_bound, zeros_b, prev_dt)
+
+        # Strictly causal telemetry & islands BEFORE observing track t
+        z_t, _, _ = _compute_z_vec(prev1, prev2, sess_ema, long_sum, sess_len, prev_dt)
+        z_t = torch.where(v_t.unsqueeze(-1), z_t, torch.zeros_like(z_t))
+        z_steps.append(z_t)
+
+        if return_step_islands and K > 0:
+            pi_t = isl_cnt / isl_cnt.sum(dim=-1, keepdim=True).clamp(min=1.0)
+            step_isl_c.append(isl_c)
+            step_isl_pi.append(pi_t)
+            step_isl_val.append(isl_val)
+
+        # Fold valid track t into causal state for subsequent steps (> t) and prediction time (t = T)
+        x_t = x_norm[:, t, :]
+        active_x = v_t & x_has_norm[:, t]
+        v_d = v_t.unsqueeze(-1)
+        ax_d = active_x.unsqueeze(-1)
+
+        new_prev_dt = torch.where(sess_len >= 1, dt_safe[:, t], zeros_b)
+        prev_dt = torch.where(v_t, new_prev_dt, prev_dt)
+
+        new_prev2 = prev1
+        new_prev1 = x_t
+        new_sess_ema = torch.where((sess_len == 0).unsqueeze(-1), x_t, decay * sess_ema + x_t)
+
+        prev2 = torch.where(v_d, new_prev2, prev2)
+        prev1 = torch.where(v_d, new_prev1, prev1)
+        sess_ema = torch.where(v_d, new_sess_ema, sess_ema)
+        sess_len = torch.where(v_t, sess_len + 1, sess_len)
+        long_sum = torch.where(ax_d, long_sum + x_t, long_sum)
+
+        if K > 0:
+            n_filled = isl_val.sum(dim=-1)
+            sims = (isl_c * x_t.unsqueeze(1)).sum(dim=-1)
+            sims_masked = sims.masked_fill(~isl_val, -2.0)
+            max_sim, best_k = sims_masked.max(dim=-1)
+
+            should_seed = active_x & ((n_filled == 0) | ((n_filled < K) & (max_sim < 0.95)))
+            should_ema = active_x & (~should_seed)
+
+            seed_slot = n_filled.clamp(max=K - 1)
+            seed_mask = should_seed.unsqueeze(-1) & (k_arange.unsqueeze(0) == seed_slot.unsqueeze(-1))
+            ema_mask = should_ema.unsqueeze(-1) & (k_arange.unsqueeze(0) == best_k.unsqueeze(-1))
+
+            ema_updated = _safe_l2_normalize((1.0 - isl_alpha) * isl_c + isl_alpha * x_t.unsqueeze(1))
+            x_exp = x_t.unsqueeze(1).expand(B, K, D)
+
+            isl_c = torch.where(seed_mask.unsqueeze(-1), x_exp, isl_c)
+            isl_c = torch.where(ema_mask.unsqueeze(-1), ema_updated, isl_c)
+            isl_cnt = torch.where(seed_mask, torch.ones_like(isl_cnt), isl_cnt)
+            isl_cnt = torch.where(ema_mask, isl_cnt + 1.0, isl_cnt)
+            isl_val = isl_val | seed_mask
+
+    z_step = torch.stack(z_steps, dim=1) if T > 0 else torch.zeros((B, 0, 4), device=device, dtype=torch.float32)
+    z_step_final, mu_sess_final, mu_long_final = _compute_z_vec(
+        prev1, prev2, sess_ema, long_sum, sess_len, prev_dt
+    )
+    isl_pi = (
+        isl_cnt / isl_cnt.sum(dim=-1, keepdim=True).clamp(min=1.0)
+        if K > 0
+        else torch.zeros((B, 0), device=device, dtype=torch.float32)
+    )
+
+    out: dict[str, torch.Tensor] = {
+        "z_step": z_step,
+        "z_step_final": z_step_final,
+        "mu_sess_final": mu_sess_final,
+        "mu_long_final": mu_long_final,
+        "island_prototypes": isl_c,
+        "island_weights": isl_pi,
+        "island_valid": isl_val,
+    }
+    if return_step_islands and K > 0:
+        out["step_island_prototypes"] = (
+            torch.stack(step_isl_c, dim=1)
+            if T > 0
+            else torch.zeros((B, 0, K, D), device=device, dtype=torch.float32)
+        )
+        out["step_island_weights"] = (
+            torch.stack(step_isl_pi, dim=1)
+            if T > 0
+            else torch.zeros((B, 0, K), device=device, dtype=torch.float32)
+        )
+        out["step_island_valid"] = (
+            torch.stack(step_isl_val, dim=1)
+            if T > 0
+            else torch.zeros((B, 0, K), device=device, dtype=torch.bool)
+        )
+    return out
 
 
 def build_heard_section_mask(
@@ -834,6 +1098,7 @@ class ImplicitEngagementTokenizer(nn.Module):
         super().__init__()
         self.skip_threshold = float(cfg.skip_threshold)
         self.d_model = int(cfg.d_model)
+        self.use_step_coherence = bool(cfg.use_step_coherence)
 
         self.in_norm = RMSNorm(self.ENGAGEMENT_FEAT_DIM)
         self.mlp = nn.Sequential(
@@ -850,6 +1115,20 @@ class ImplicitEngagementTokenizer(nn.Module):
             torch.randn(cfg.d_model) * (0.5 / math.sqrt(float(cfg.d_model)))
         )
 
+        # Optional Phase 2 causal 4-dim step-coherence conditioning path (omitted when disabled for exact legacy parity)
+        if self.use_step_coherence:
+            self.step_coherence_norm = RMSNorm(4)
+            self.step_coherence_mlp = nn.Sequential(
+                nn.Linear(4, 32),
+                nn.SiLU(),
+                nn.Linear(32, cfg.d_model),
+            )
+            nn.init.zeros_(self.step_coherence_mlp[-1].bias)
+            nn.init.normal_(self.step_coherence_mlp[-1].weight, mean=0.0, std=0.02)
+        else:
+            self.step_coherence_norm = None
+            self.step_coherence_mlp = None
+
     def build_features(self, eng: ImplicitEngagement) -> torch.Tensor:
         """Transform raw continuous behavioral signals into normalized 18-D feature tensor `(B, T, 18)`."""
         comp = _sanitize_completion_ratio(eng.completion_ratio)
@@ -858,18 +1137,18 @@ class ImplicitEngagementTokenizer(nn.Module):
         is_skip = (comp < self.skip_threshold).float()
         is_full = (comp >= 0.80).float()
 
-        plays = eng.play_count.float().clamp(min=0.0)
+        plays = _sanitize_nonneg_scalar(eng.play_count)
         log_plays = torch.log1p(plays)
         play_norm = log_plays / 4.0
         play_sat = log_plays / (1.0 + log_plays)
 
-        rec = eng.recency_sec.float().clamp(min=0.0)
+        rec = _sanitize_nonneg_scalar(eng.recency_sec)
         rec_feats = [torch.log1p(rec / s) / 10.0 for s in self._RECENCY_SCALES]
 
-        dt = eng.delta_prev_sec.float().clamp(min=0.0)
+        dt = _sanitize_nonneg_scalar(eng.delta_prev_sec)
         dt_feats = [torch.log1p(dt / s) / 10.0 for s in self._DELTA_SCALES]
 
-        sess = eng.session_boundary.float().clamp(0.0, 1.0)
+        sess = _sanitize_unit_flag(eng.session_boundary)
 
         return torch.stack(
             [
@@ -891,14 +1170,22 @@ class ImplicitEngagementTokenizer(nn.Module):
         self,
         track_tokens: torch.Tensor,
         eng: ImplicitEngagement,
+        *,
+        z_step: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """Fuse implicit engagement into history track tokens `(B, T, D)`."""
+        """Fuse implicit engagement (and optional causal 4-dim `z_step(t)`) into history track tokens `(B, T, D)`."""
         feats = self.build_features(eng).to(dtype=track_tokens.dtype)
         shift, scale_raw = self.mlp(self.in_norm(feats)).chunk(2, dim=-1)
         scale = 1.0 + 0.5 * torch.tanh(scale_raw)
-        sess_gate = eng.session_boundary.to(dtype=track_tokens.dtype).clamp(0.0, 1.0).unsqueeze(-1)
+        sess_gate = _sanitize_unit_flag(eng.session_boundary, device=track_tokens.device).to(
+            dtype=track_tokens.dtype
+        ).unsqueeze(-1)
         sess_add = sess_gate * self.session_boundary_emb.to(dtype=track_tokens.dtype).view(1, 1, -1)
-        return track_tokens * scale + shift + sess_add
+        out = track_tokens * scale + shift + sess_add
+        if self.step_coherence_mlp is not None and self.step_coherence_norm is not None and z_step is not None:
+            z_in = torch.nan_to_num(z_step.float(), nan=0.0, posinf=0.0, neginf=0.0).to(dtype=track_tokens.dtype)
+            out = out + self.step_coherence_mlp(self.step_coherence_norm(z_in))
+        return out
 
 
 # ---------------------------------------------------------------------------
@@ -1117,6 +1404,227 @@ class SkipVetoHead(nn.Module):
         return veto_penalty, neg_match.to(dtype=neg_queries.dtype)
 
 
+class CrucibleSessionScoringHead(nn.Module):
+    """Phase 2 Crucible (R1+R2+R3) single-softmax session-geometry scoring head.
+
+    Integrates verified 0-CU crucible winners cleanly on top of `MaxSimScoringHead`:
+      1. Auxiliary residual session-gating head (`w_r(z_step) * r - w_q(z_step) * r^2`) using
+         4-dim causal step-coherence telemetry `z_step`.
+      2. Smooth Monotone Soft-OR Tail Guard (`0.95 * tanh(softplus(raw_w_or) * r / 0.95)` scaled
+         against positive `softplus(raw_w_p)`), guaranteeing `d logit / d p_long >= 0.05` across
+         `r in [-100, +100]` in both `fp32` and `bf16`.
+      3. Additive single-softmax causal `K=4` dormant-masked taste islands (`AddK4_masked`, ZERO
+         2-component mixture, ZERO MVT patch clock).
+      4. Optional `O(D)` negative-only train-catalog mean centering (`-softplus(raw_w_hub) <= 0`,
+         exact `0.0` when `catalog_mean` buffer is zero-initialized / unset).
+    """
+
+    def __init__(self, cfg: TasteXfmrConfig):
+        super().__init__()
+        self.use_step_coherence = bool(cfg.use_step_coherence)
+        self.use_monotone_tail_guard = bool(cfg.use_monotone_tail_guard)
+        self.use_causal_taste_islands = bool(cfg.use_causal_taste_islands)
+        self.island_dormant_mask = bool(cfg.island_dormant_mask)
+        self.use_catalog_mean_center = bool(cfg.use_catalog_mean_center)
+
+        if self.use_monotone_tail_guard:
+            # Init softplus(raw_w_p) = 0.95 so 0.05 + w_p = 1.0 (exact identity scale at r=0)
+            self.raw_w_p = nn.Parameter(torch.tensor(_inv_softplus(0.95), dtype=torch.float32))
+            self.raw_w_or = nn.Parameter(torch.tensor(_inv_softplus(0.05), dtype=torch.float32))
+
+        if self.use_step_coherence:
+            self.b_r = nn.Parameter(torch.tensor(0.5, dtype=torch.float32))
+            self.v_r = nn.Parameter(torch.zeros(4, dtype=torch.float32))
+            self.b_q = nn.Parameter(torch.tensor(0.0, dtype=torch.float32))
+            self.v_q = nn.Parameter(torch.zeros(4, dtype=torch.float32))
+
+        if self.use_causal_taste_islands:
+            self.w_isl = nn.Parameter(torch.tensor(0.5, dtype=torch.float32))
+            self.raw_beta_m = nn.Parameter(torch.tensor(_inv_softplus(4.9), dtype=torch.float32))
+            if self.island_dormant_mask:
+                self.raw_beta_mask = nn.Parameter(torch.tensor(_inv_softplus(4.9), dtype=torch.float32))
+
+        if self.use_catalog_mean_center:
+            self.raw_w_hub = nn.Parameter(torch.tensor(-3.0, dtype=torch.float32))
+
+    @property
+    def hub_weight(self) -> torch.Tensor:
+        """Strictly non-positive anti-hubness weight `-softplus(raw_w_hub) <= 0.0`."""
+        if not self.use_catalog_mean_center:
+            return torch.tensor(0.0, dtype=torch.float32)
+        return -F.softplus(self.raw_w_hub.float())
+
+    def combine_long_and_session(
+        self,
+        p_long: torch.Tensor,
+        r_sess: torch.Tensor,
+        z_step: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Combine long-term taste `p_long (B, C)` with session similarity `r_sess (B, C)`.
+
+        Returns `(fused_scores, monotone_p_slope)` in `p_long.dtype`.
+        When `use_monotone_tail_guard=True`, `monotone_p_slope >= 0.05 > 0` everywhere for all
+        `r_sess in [-100, +100]` in both `fp32` and `bf16`.
+        """
+        out_dtype = p_long.dtype
+        p = p_long.float()
+        r = torch.nan_to_num(r_sess.float(), nan=0.0, posinf=100.0, neginf=-100.0)
+
+        if self.use_monotone_tail_guard:
+            w_p = F.softplus(self.raw_w_p.float())
+            w_or = F.softplus(self.raw_w_or.float())
+            alpha_or = 0.95 * torch.tanh(w_or * r / 0.95)
+            slope_p = 0.05 + w_p * (1.0 - alpha_or)
+            fused = p * slope_p
+        else:
+            slope_p = torch.ones_like(p)
+            fused = p
+
+        if self.use_step_coherence:
+            if z_step is not None:
+                z = torch.nan_to_num(z_step.float(), nan=0.0, posinf=0.0, neginf=0.0)
+                g_r = self.b_r.float() + (z @ self.v_r.float()).unsqueeze(-1)
+                g_q = self.b_q.float() + (z @ self.v_q.float()).unsqueeze(-1)
+            else:
+                g_r = self.b_r.float()
+                g_q = self.b_q.float()
+            fused = fused + g_r * r - g_q * (r * r)
+
+        return fused.to(dtype=out_dtype), slope_p.to(dtype=out_dtype)
+
+    def compute_dormant_island_score(
+        self,
+        cand_vecs: torch.Tensor,
+        mu_sess: torch.Tensor,
+        island_prototypes: torch.Tensor,
+        island_weights: torch.Tensor,
+        island_valid: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Compute additive single-softmax dormant-masked `K=4` taste-island score `(B, C)`."""
+        c32 = cand_vecs.float()
+        isl_c = island_prototypes.float()
+        if c32.ndim == 2:
+            isl_sim = torch.einsum("cd,bkd->bck", c32, isl_c)
+        elif c32.ndim == 3:
+            isl_sim = torch.einsum("bcd,bkd->bck", c32, isl_c)
+        else:
+            raise ValueError(f"cand_vecs must be 2D or 3D, got shape {tuple(cand_vecs.shape)}")
+
+        valid = island_valid.to(device=isl_sim.device, dtype=torch.bool)
+        has_islands = valid.any(dim=-1)  # (B,)
+
+        if self.island_dormant_mask:
+            sess_isl_sim = (mu_sess.float().unsqueeze(1) * isl_c).sum(dim=-1)  # (B, K)
+            beta_mask = F.softplus(self.raw_beta_mask.float()) + 0.1
+            sess_logits = (beta_mask * sess_isl_sim).masked_fill(~valid, -1e9)
+            safe_sess_logits = torch.where(has_islands.unsqueeze(-1), sess_logits, torch.zeros_like(sess_logits))
+            active_prob = (
+                torch.where(
+                    has_islands.unsqueeze(-1),
+                    torch.softmax(safe_sess_logits, dim=-1),
+                    torch.zeros_like(sess_logits),
+                )
+                * valid.float()
+            )
+            dormant_mask = (1.0 - active_prob).clamp(min=0.0)
+        else:
+            dormant_mask = valid.float()
+
+        w_k = island_weights.float().clamp(min=0.0) * dormant_mask * valid.float()
+        w_sum = w_k.sum(dim=-1, keepdim=True)
+        has_dormant = (w_sum.squeeze(-1) > 1e-6) & has_islands
+        w_norm = w_k / w_sum.clamp(min=1e-6)
+
+        beta_m = F.softplus(self.raw_beta_m.float()) + 0.1
+        log_w = torch.log(w_norm.clamp(min=0.0) + 1e-4)
+        term = (log_w.unsqueeze(1) + beta_m * isl_sim).masked_fill(~valid.unsqueeze(1), -1e9)
+        safe_term = torch.where(has_dormant[:, None, None], term, torch.zeros_like(term))
+        p_isl = torch.where(
+            has_dormant.unsqueeze(-1),
+            torch.logsumexp(safe_term, dim=-1) / beta_m,
+            torch.zeros_like(isl_sim[:, :, 0]),
+        )
+        island_score = self.w_isl.float() * p_isl
+        return island_score, p_isl, dormant_mask
+
+    def compute_catalog_mean_penalty(
+        self,
+        cand_vecs: torch.Tensor,
+        catalog_mean: torch.Tensor,
+        batch_size: int,
+    ) -> torch.Tensor:
+        """Compute `O(D)` negative-only train-catalog mean anti-hubness penalty `(B, C)` (`<= 0` for hubs)."""
+        c32 = cand_vecs.float()
+        cat_m = torch.nan_to_num(catalog_mean.float(), nan=0.0, posinf=0.0, neginf=0.0)
+        hub_sim = torch.matmul(c32, cat_m)  # (C,) or (B, C)
+        if hub_sim.ndim == 1:
+            hub_sim = hub_sim.unsqueeze(0).expand(batch_size, -1)
+        return self.hub_weight * hub_sim
+
+    def forward(
+        self,
+        pos_scores: torch.Tensor,
+        cand_sections: torch.Tensor,
+        *,
+        mu_sess: torch.Tensor,
+        z_step_final: torch.Tensor | None = None,
+        island_prototypes: torch.Tensor | None = None,
+        island_weights: torch.Tensor | None = None,
+        island_valid: torch.Tensor | None = None,
+        catalog_mean: torch.Tensor | None = None,
+    ) -> dict[str, torch.Tensor]:
+        """Compute single-softmax fused positive + session + dormant-island + anti-hubness score."""
+        out_dtype = pos_scores.dtype
+        B, C = pos_scores.shape
+        cand_vecs = pool_track_section_vectors(cand_sections, section_valid_mask=None)  # (C, D) or (B, C, D) fp32
+
+        if cand_vecs.ndim == 2:
+            r_sess = torch.matmul(mu_sess.float(), cand_vecs.t())  # (B, C)
+        elif cand_vecs.ndim == 3:
+            r_sess = (cand_vecs * mu_sess.float().unsqueeze(1)).sum(dim=-1)  # (B, C)
+        else:
+            raise ValueError(f"cand_sections must be 3D or 4D, got shape {tuple(cand_sections.shape)}")
+
+        fused_scores, slope_p = self.combine_long_and_session(pos_scores, r_sess, z_step_final)
+        total_f32 = fused_scores.float()
+
+        if (
+            self.use_causal_taste_islands
+            and island_prototypes is not None
+            and island_weights is not None
+            and island_valid is not None
+        ):
+            island_score, p_isl, dormant_mask = self.compute_dormant_island_score(
+                cand_vecs,
+                mu_sess,
+                island_prototypes,
+                island_weights,
+                island_valid,
+            )
+            total_f32 = total_f32 + island_score
+        else:
+            island_score = torch.zeros((B, C), device=pos_scores.device, dtype=torch.float32)
+            p_isl = island_score
+            dormant_mask = torch.zeros((B, 0), device=pos_scores.device, dtype=torch.float32)
+
+        if self.use_catalog_mean_center and catalog_mean is not None:
+            hub_penalty = self.compute_catalog_mean_penalty(cand_vecs, catalog_mean, B)
+            total_f32 = total_f32 + hub_penalty
+        else:
+            hub_penalty = torch.zeros((B, C), device=pos_scores.device, dtype=torch.float32)
+
+        return {
+            "fused_scores": total_f32.to(dtype=out_dtype),
+            "session_fused_scores": fused_scores,
+            "session_sim": r_sess.to(dtype=out_dtype),
+            "monotone_p_slope": slope_p,
+            "island_scores": island_score.to(dtype=out_dtype),
+            "island_affinity": p_isl.to(dtype=out_dtype),
+            "island_dormant_mask": dormant_mask.to(dtype=out_dtype),
+            "hub_penalty": hub_penalty.to(dtype=out_dtype),
+        }
+
+
 # ---------------------------------------------------------------------------
 # Main User-Taste Transformer Model
 # ---------------------------------------------------------------------------
@@ -1173,6 +1681,23 @@ class UserTasteTransformer(nn.Module):
         self.maxsim_head = MaxSimScoringHead(c)
         self.skip_veto_head = SkipVetoHead(c)
 
+        # Phase 2 Crucible session-geometry scoring head + optional non-trainable catalog_mean buffer
+        self._has_crucible_primitives = bool(
+            c.use_step_coherence
+            or c.use_monotone_tail_guard
+            or c.use_causal_taste_islands
+            or c.use_catalog_mean_center
+        )
+        if self._has_crucible_primitives:
+            self.crucible_head: CrucibleSessionScoringHead | None = CrucibleSessionScoringHead(c)
+        else:
+            self.crucible_head = None
+
+        if c.use_catalog_mean_center:
+            self.register_buffer("catalog_mean", torch.zeros(c.d_section, dtype=torch.float32))
+        else:
+            self.register_buffer("catalog_mean", None, persistent=False)
+
         # Calibrated softmax temperature parameter (clamped to [min_temperature, max_temperature])
         self.log_temperature = nn.Parameter(
             torch.tensor(math.log(float(c.init_temperature)), dtype=torch.float32)
@@ -1213,6 +1738,78 @@ class UserTasteTransformer(nn.Module):
         sec_tokens, _, _ = self.audio_tokenizer(cand_audio)
         return sec_tokens
 
+    @torch.no_grad()
+    def set_catalog_mean(
+        self,
+        mean_vec: torch.Tensor | None,
+        *,
+        normalize: bool = True,
+    ) -> torch.Tensor | None:
+        """Set (or zero-reset if `None`) the non-trainable `catalog_mean` buffer for `CatMean_neg_only`."""
+        if not self.cfg.use_catalog_mean_center or self.catalog_mean is None:
+            raise RuntimeError("catalog_mean buffer is disabled (set use_catalog_mean_center=True)")
+        if mean_vec is None:
+            self.catalog_mean.zero_()
+            return self.catalog_mean
+        if mean_vec.ndim != 1 or int(mean_vec.shape[0]) != int(self.cfg.d_section):
+            raise ValueError(
+                f"catalog_mean must have shape ({self.cfg.d_section},), got {tuple(mean_vec.shape)}"
+            )
+        vec = torch.nan_to_num(
+            mean_vec.detach().to(device=self.catalog_mean.device, dtype=torch.float32),
+            nan=0.0,
+            posinf=0.0,
+            neginf=0.0,
+        )
+        if normalize:
+            vec = _safe_l2_normalize(vec.unsqueeze(0)).squeeze(0)
+        self.catalog_mean.copy_(vec)
+        return self.catalog_mean
+
+    @torch.no_grad()
+    def fit_catalog_mean(
+        self,
+        train_catalog_audio: TrackAudioFeatures,
+        *,
+        batch_size: int = 512,
+    ) -> torch.Tensor:
+        """Fit `catalog_mean` strictly from train-split catalog tracks (zero val/test leakage)."""
+        if not self.cfg.use_catalog_mean_center or self.catalog_mean is None:
+            raise RuntimeError("catalog_mean buffer is disabled (set use_catalog_mean_center=True)")
+        n_cat = int(train_catalog_audio.stream_compact.shape[0])
+        if n_cat <= 0:
+            self.catalog_mean.zero_()
+            return self.catalog_mean
+        dev = self.catalog_mean.device
+        param_dtype = next(self.parameters()).dtype
+        was_training = self.training
+        self.eval()
+        try:
+            acc = torch.zeros(self.cfg.d_section, device=dev, dtype=torch.float64)
+            step = max(1, int(batch_size))
+            for start in range(0, n_cat, step):
+                end = min(start + step, n_cat)
+                sub = TrackAudioFeatures(
+                    stream_compact=train_catalog_audio.stream_compact[start:end],
+                    trajectory=train_catalog_audio.trajectory[start:end],
+                    dynamics_16=train_catalog_audio.dynamics_16[start:end],
+                    stem_active=train_catalog_audio.stem_active[start:end],
+                    global_acoustic=(
+                        train_catalog_audio.global_acoustic[start:end]
+                        if train_catalog_audio.global_acoustic is not None
+                        else None
+                    ),
+                ).to(device=dev, dtype=param_dtype)
+                sec_tok = self.encode_candidates(sub)
+                track_vecs = pool_track_section_vectors(sec_tok, section_valid_mask=None)
+                acc = acc + track_vecs.double().sum(dim=0)
+            mean_vec = (acc / float(n_cat)).float()
+            out = self.set_catalog_mean(mean_vec, normalize=True)
+            assert out is not None
+            return out
+        finally:
+            self.train(was_training)
+
     def encode_history_causal(
         self,
         hist_audio: TrackAudioFeatures,
@@ -1220,6 +1817,7 @@ class UserTasteTransformer(nn.Module):
         hist_mask: torch.Tensor,
         *,
         pos_ids: torch.Tensor | None = None,
+        return_step_islands: bool = False,
     ) -> dict[str, torch.Tensor]:
         """Run the causal RoPE + `DIFF V2` history encoder over `(B, T)` user interactions.
 
@@ -1238,8 +1836,28 @@ class UserTasteTransformer(nn.Module):
             hist_audio,
             section_valid_mask=heard_mask,
         )
-        x = self.engagement_tokenizer(track_tokens, hist_engagement)
-        mask_b = hist_mask.to(device=x.device, dtype=torch.bool)
+        mask_b = hist_mask.to(device=track_tokens.device, dtype=torch.bool)
+
+        geom: dict[str, torch.Tensor] | None = None
+        if self._has_crucible_primitives:
+            hist_track_vecs = pool_track_section_vectors(sec_tokens, section_valid_mask=heard_mask)
+            geom = compute_causal_session_geometry(
+                hist_track_vecs,
+                hist_engagement.delta_prev_sec,
+                hist_engagement.session_boundary,
+                mask_b,
+                session_ema_decay=float(self.cfg.session_ema_decay),
+                n_islands=int(self.cfg.n_taste_islands),
+                island_ema_decay=float(self.cfg.island_ema_decay),
+                compute_islands=bool(self.cfg.use_causal_taste_islands),
+                return_step_islands=bool(return_step_islands),
+            )
+
+        x = self.engagement_tokenizer(
+            track_tokens,
+            hist_engagement,
+            z_step=geom["z_step"] if (geom is not None and self.cfg.use_step_coherence) else None,
+        )
         x = x * mask_b.unsqueeze(-1).to(dtype=x.dtype)
 
         T = x.shape[1]
@@ -1250,12 +1868,15 @@ class UserTasteTransformer(nn.Module):
             x = blk(x, cos, sin, valid_mask=mask_b, pos_ids=pos_ids)
 
         hist_ctx = self.history_norm(x) * mask_b.unsqueeze(-1).to(dtype=x.dtype)
-        return {
+        out: dict[str, torch.Tensor] = {
             "hist_ctx": hist_ctx,
             "hist_sec_tokens": sec_tokens,
             "hist_sec_hidden": sec_hidden,
             "hist_mask": mask_b,
         }
+        if geom is not None:
+            out.update(geom)
+        return out
 
     def encode_user_state(
         self,
@@ -1297,7 +1918,7 @@ class UserTasteTransformer(nn.Module):
         # Positive taste queries cross-attend over history with engagement-weighted attention bias
         # (completed & replayed tracks get positive attention prior; skipped tracks get negative prior).
         comp = _sanitize_completion_ratio(hist_engagement.completion_ratio, device=hist_ctx.device)
-        plays = torch.log1p(hist_engagement.play_count.to(device=hist_ctx.device, dtype=torch.float32).clamp(min=0.0))
+        plays = torch.log1p(_sanitize_nonneg_scalar(hist_engagement.play_count, device=hist_ctx.device))
         eng_signal = (comp - float(self.cfg.skip_threshold)) + 0.15 * plays
         pos_bias = (self.pos_eng_bias_scale * eng_signal)[:, None, None, :]  # (B, 1, 1, T)
 
@@ -1315,7 +1936,7 @@ class UserTasteTransformer(nn.Module):
             hist_mask=mask_b,
         )
 
-        return {
+        state: dict[str, torch.Tensor] = {
             "hist_ctx": hist_ctx,
             "user_pos_queries": pos_sec_q,
             "user_pos_weights": pos_w,
@@ -1323,6 +1944,19 @@ class UserTasteTransformer(nn.Module):
             "user_neg_weights": neg_w,
             "has_skips": has_skips,
         }
+        if self._has_crucible_primitives:
+            for k in (
+                "z_step",
+                "z_step_final",
+                "mu_sess_final",
+                "mu_long_final",
+                "island_prototypes",
+                "island_weights",
+                "island_valid",
+            ):
+                if k in enc:
+                    state[k] = enc[k]
+        return state
 
     def score_candidate_sections(
         self,
@@ -1343,10 +1977,26 @@ class UserTasteTransformer(nn.Module):
             user_state["has_skips"],
             cand_sections,
         )
-        raw_scores = pos_scores + veto_penalty
+
+        crucible_out: dict[str, torch.Tensor] | None = None
+        if self.crucible_head is not None and "mu_sess_final" in user_state:
+            crucible_out = self.crucible_head(
+                pos_scores,
+                cand_sections,
+                mu_sess=user_state["mu_sess_final"],
+                z_step_final=user_state.get("z_step_final"),
+                island_prototypes=user_state.get("island_prototypes"),
+                island_weights=user_state.get("island_weights"),
+                island_valid=user_state.get("island_valid"),
+                catalog_mean=self.catalog_mean,
+            )
+            raw_scores = crucible_out["fused_scores"] + veto_penalty
+        else:
+            raw_scores = pos_scores + veto_penalty
+
         tau = self.temperature.to(dtype=raw_scores.dtype)
         logits = raw_scores / tau if apply_temperature else raw_scores
-        return {
+        result: dict[str, torch.Tensor] = {
             "logits": logits,
             "raw_scores": raw_scores,
             "pos_scores": pos_scores,
@@ -1356,6 +2006,9 @@ class UserTasteTransformer(nn.Module):
             "best_section_idx": best_sec,
             "temperature": tau,
         }
+        if crucible_out is not None:
+            result.update(crucible_out)
+        return result
 
     def forward(
         self,
