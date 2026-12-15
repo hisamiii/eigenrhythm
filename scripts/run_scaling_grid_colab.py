@@ -215,8 +215,10 @@ class ScalingGridConfig:
     ckpt_every_steps: int = 0
     preflight_seconds: float = 20.0
     min_mfu_pct: float = 5.0
+    push_to_hf: bool = True
     skip_push_stage1_ckpt: bool = True
     cleanup_local_ckpts: bool = True
+    keep_stage2_local_ckpt: bool = False
     cell_filter: tuple[str, ...] = ()
     drop_ratio: float = 0.60
     use_qk_norm: bool = True
@@ -482,7 +484,9 @@ def _build_worker_batch_script(worker_name: str, cells: Sequence[dict[str, Any]]
         if gcfg.shared_cache_dir:
             cmd_lines.append(f'  --shared-cache-dir "{gcfg.shared_cache_dir}" \\')
             cmd_lines.append('  --audio-cache-mode frontend_mmap \\')
-        if gcfg.skip_push_stage1_ckpt and gcfg.stage == "both":
+        if not gcfg.push_to_hf:
+            cmd_lines.append("  --no-hf-push \\")
+        elif gcfg.skip_push_stage1_ckpt and gcfg.stage == "both":
             cmd_lines.append("  --skip-push-stage1-ckpt \\")
         cmd_lines.extend([
             f'  --ckpt-every-steps {int(gcfg.ckpt_every_steps)} \\',
@@ -496,7 +500,10 @@ def _build_worker_batch_script(worker_name: str, cells: Sequence[dict[str, Any]]
             f'  --seed {int(gcfg.seed)}',
         ])
         if gcfg.cleanup_local_ckpts:
-            cmd_lines.append(f'rm -f "{cell_work_dir}"/*.pt')
+            if gcfg.keep_stage2_local_ckpt:
+                cmd_lines.append(f'rm -f "{cell_work_dir}"/stage1_*.pt')
+            else:
+                cmd_lines.append(f'rm -f "{cell_work_dir}"/*.pt')
         lines.extend(cmd_lines)
     lines.append('echo "OK" > "$STATUS_FILE"')
     return "\n".join(lines) + "\n"
@@ -675,8 +682,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--ckpt-every-steps", type=int, default=0)
     p.add_argument("--preflight-seconds", type=float, default=20.0)
     p.add_argument("--min-mfu-pct", type=float, default=5.0)
+    p.add_argument("--no-hf-push", action="store_true", default=False)
     p.add_argument("--push-stage1-ckpt", action="store_true", default=False)
     p.add_argument("--no-cleanup-local-ckpts", action="store_true", default=False)
+    p.add_argument("--keep-stage2-local-ckpt", action="store_true", default=False)
     p.add_argument("--cell-ids", default=None, help="Optional comma-separated subset of cell_ids to dispatch")
     p.add_argument("--stop-on-done", action="store_true", default=False)
     p.add_argument("--out-json", default=None, help="Optional path to save plan or fit JSON")
@@ -716,8 +725,10 @@ def main(argv: list[str] | None = None) -> int:
             ckpt_every_steps=args.ckpt_every_steps,
             preflight_seconds=args.preflight_seconds,
             min_mfu_pct=args.min_mfu_pct,
+            push_to_hf=not bool(args.no_hf_push),
             skip_push_stage1_ckpt=not bool(args.push_stage1_ckpt),
             cleanup_local_ckpts=not bool(args.no_cleanup_local_ckpts),
+            keep_stage2_local_ckpt=bool(args.keep_stage2_local_ckpt),
             cell_filter=cfilter,
             seed=args.seed,
             heartbeat_interval_s=args.heartbeat_s,
