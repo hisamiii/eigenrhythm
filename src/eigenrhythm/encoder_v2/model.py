@@ -134,9 +134,17 @@ class MultiQueryStemCrossAttention(nn.Module):
         k = self.k_proj(kv).reshape(B, K, W, H, Dh).permute(0, 1, 3, 2, 4)
         v = self.v_proj(kv).reshape(B, K, W, H, Dh).permute(0, 1, 3, 2, 4)
 
-        logits = torch.matmul(q, k.transpose(-2, -1)) * self.scale  # (B, K, H, Q, W)
-        w = self.attn_drop(torch.softmax(logits, dim=-1))
-        out = torch.matmul(w, v)  # (B, K, H, Q, Dh)
+        if torch.onnx.is_in_onnx_export():
+            logits = torch.matmul(q, k.transpose(-2, -1)) * self.scale  # (B, K, H, Q, W)
+            w = self.attn_drop(torch.softmax(logits, dim=-1))
+            out = torch.matmul(w, v)  # (B, K, H, Q, Dh)
+        else:
+            q_exp = q.expand(B, K, H, Q, Dh).reshape(B * K, H, Q, Dh)
+            k_flat = k.reshape(B * K, H, W, Dh)
+            v_flat = v.reshape(B * K, H, W, Dh)
+            drop_p = float(self.attn_drop.p) if self.training else 0.0
+            out = F.scaled_dot_product_attention(q_exp, k_flat, v_flat, dropout_p=drop_p, is_causal=False)
+            out = out.reshape(B, K, H, Q, Dh)
         out = out.permute(0, 3, 1, 2, 4).reshape(B, Q, K, D)
         return self.out_proj(out)
 
@@ -1116,11 +1124,18 @@ class EncoderV2Base(nn.Module):
         if active_pos_ids is not None:
             h = gather_sequence_tokens(h, active_pos_ids)
             layer_outs: list[torch.Tensor] = [gather_sequence_tokens(eo, active_pos_ids) for eo in early_outs]
+            # Pre-gather RoPE cos/sin ONCE for all upper layers (eliminates 48 redundant gathers/step)
+            cos_upper = cos[0, 0][active_pos_ids].unsqueeze(1).to(dtype=h.dtype)
+            sin_upper = sin[0, 0][active_pos_ids].unsqueeze(1).to(dtype=h.dtype)
+            upper_pos_ids: torch.Tensor | None = None
         else:
             layer_outs = list(early_outs)
+            cos_upper = cos[:, :, :T_seq, :].to(dtype=h.dtype)
+            sin_upper = sin[:, :, :T_seq, :].to(dtype=h.dtype)
+            upper_pos_ids = None
 
         # 3. Upper DIFF V2 stack (with optional Block AttnRes & looped core)
-        upper_outs = self._run_upper_stack(h, cos, sin, active_pos_ids)
+        upper_outs = self._run_upper_stack(h, cos_upper, sin_upper, upper_pos_ids)
         layer_outs.extend(upper_outs)
         last_hidden = layer_outs[-1]
         stacked = torch.stack(layer_outs, dim=1)  # (B, L_tot, T_cur, D)

@@ -41,8 +41,11 @@ from eigenrhythm.encoder_v2.distill import (
     CFOnlyModelEMA,
     EncoderV2Stage1Loss,
     EncoderV2Stage2Loss,
+    FeatureSpecAugment,
+    Stage1ForwardLossModule,
     Stage1LoudnessEQAugConfig,
     Stage1LoudnessEQAugment,
+    Stage2CachedForwardLossModule,
     TeacherZCAWhitener,
     UnwrappedModelEMA,
     build_cosine_scheduler,
@@ -73,6 +76,8 @@ from scripts.w3_train_worker import (
     AlignedStage2CFDataset,
     CachedStage2PairDataset,
     PreflightConfig,
+    estimate_stage1_peak_vram_gb,
+    select_optimal_batch_size,
     ShmOpusCache,
     TrainV2Config,
     Wave3TeacherShardIndex,
@@ -971,4 +976,120 @@ def test_v22_stage1_compile_friendly_zero_graph_breaks():
 
     exp_fwd = torch._dynamo.explain(_fwd_s1)(feats, aux)
     assert exp_fwd.graph_break_count == 0, f"EncoderV2Base v2.2 Stage-1 forward graph breaks: {exp_fwd.break_reasons}"
+
+    # Full fused Stage-1 (aug + SpecAugment + model + loss) must have 0 graph breaks
+    crit1 = EncoderV2Stage1Loss(
+        mulan_dispersive_weight=0.06,
+        clap2_dispersive_weight=0.04,
+        acoustic_mrl_weight=0.35,
+    ).train()
+    spec_aug = FeatureSpecAugment().train()
+    s1_mod = Stage1ForwardLossModule(model, crit1, input_aug=aug, spec_aug=spec_aug)
+    tgts = _make_targets(cfg, 4, seed=19)
+    torch._dynamo.reset()
+
+    def _s1_fused(f: torch.Tensor, a: torch.Tensor, t: dict[str, torch.Tensor]):
+        return s1_mod(f, a, t, apply_input_aug=True, apply_spec_aug=True)
+
+    exp_s1_full = torch._dynamo.explain(_s1_fused)(feats, aux, tgts)
+    assert exp_s1_full.graph_break_count == 0, (
+        f"Stage1ForwardLossModule graph breaks: {exp_s1_full.break_reasons}"
+    )
+
+    # Full fused Stage-2 cached (batched [frozen_a, frozen_b] cf_branch + crit2) must have 0 graph breaks
+    model.enter_stage2_frozen_trunk()
+    crit2 = EncoderV2Stage2Loss().train()
+    s2_mod = Stage2CachedForwardLossModule(model, crit2)
+    frozen_a = model.extract_frozen_cf_inputs(feats, aux)
+    frozen_b = model.extract_frozen_cf_inputs(torch.randn(4, 240, 144), torch.randn(4, 144, 4))
+    pw = torch.ones(4)
+    art_a = torch.arange(4)
+    art_b = torch.arange(4, 8)
+    torch._dynamo.reset()
+
+    def _s2_fused(fa, fb, w, aa, ab):
+        return s2_mod(fa, fb, pair_weights=w, artist_a=aa, artist_b=ab, idx_a=aa, idx_b=ab, need_svd=False)
+
+    exp_s2_full = torch._dynamo.explain(_s2_fused)(frozen_a, frozen_b, pw, art_a, art_b)
+    assert exp_s2_full.graph_break_count == 0, (
+        f"Stage2CachedForwardLossModule graph breaks: {exp_s2_full.break_reasons}"
+    )
+
+
+def test_v22_zero_sync_steps_foreach_ema_and_h100_vram_selection():
+    """Verify zero-sync train steps, vectorized _foreach_lerp_ EMA parity, and H100 unmasked VRAM safety."""
+    torch.manual_seed(11)
+    cfg = _tiny_v22_cfg()
+    model = EncoderV2Base(cfg).train()
+    crit1 = EncoderV2Stage1Loss(acoustic_mrl_weight=0.35).train()
+    opt1 = build_v2_adamw(model, crit1, lr=1e-3, stage="stage1")
+    ema = UnwrappedModelEMA(model, decay=0.9)
+    ref_shadow = {k: v.detach().clone() for k, v in ema.shadow.items()}
+    assert set(ema.shadow.keys()) == set(model.state_dict().keys())
+
+    s1_mod = Stage1ForwardLossModule(model, crit1)
+    feats = torch.randn(4, 240, 144)
+    aux = torch.randn(4, 144, 4)
+    tgts = _make_targets(cfg, 4, seed=23)
+
+    # Zero-sync Stage-1 step (`return_metrics=False`) returns `_loss_tensor` and updates EMA accurately
+    res1 = stage1_v2_train_step(
+        model,
+        crit1,
+        opt1,
+        targets=tgts,
+        feats=feats,
+        aux_stats=aux,
+        compiled_step_module=s1_mod,
+        apply_input_aug=False,
+        apply_spec_aug=False,
+        ema=ema,
+        return_metrics=False,
+    )
+    assert "_loss_tensor" in res1 and torch.isfinite(res1["_loss_tensor"]).item()
+    assert set(ema.shadow.keys()) == set(model.state_dict().keys())
+    d = ema.current_decay()
+    for k, v in model.state_dict().items():
+        if v.is_floating_point():
+            ref = ref_shadow[k] * d + v.detach() * (1.0 - d)
+            assert (ema.shadow[k] - ref).abs().max().item() < 1e-5
+
+    # Zero-sync Stage-2 cached step (`return_metrics=False`) + CFOnlyModelEMA exact 0.0 trunk drift
+    model.enter_stage2_frozen_trunk()
+    crit2 = EncoderV2Stage2Loss().train()
+    opt2 = build_v2_adamw(model, crit2, lr=1e-3, stage="stage2")
+    ema2 = CFOnlyModelEMA(model, decay=0.9)
+    s2_mod = Stage2CachedForwardLossModule(model, crit2)
+
+    fa = model.extract_frozen_cf_inputs(feats, aux)
+    fb = model.extract_frozen_cf_inputs(torch.randn(4, 240, 144), torch.randn(4, 144, 4))
+    model.eval()
+    with torch.no_grad():
+        oa_sep = model.forward_cf_from_frozen_features(fa, return_svd=False)["cf_emb"]
+        fab = {k: torch.cat([fa[k], fb[k]], dim=0) for k in fa}
+        oa_bat = model.forward_cf_from_frozen_features(fab, return_svd=False)["cf_emb"].chunk(2, dim=0)[0]
+    assert (oa_sep - oa_bat).abs().max().item() <= 1e-5
+
+    res2 = stage2_v2_cached_train_step(
+        model,
+        crit2,
+        opt2,
+        frozen_a=fa,
+        frozen_b=fb,
+        compiled_step_module=s2_mod,
+        ema=ema2,
+        return_metrics=False,
+    )
+    assert "_loss_tensor" in res2 and torch.isfinite(res2["_loss_tensor"]).item()
+    assert all(k.startswith("cf_branch.") for k in ema2.shadow.keys())
+
+    # H100 unmasked VRAM safety (`B=512` unmasked exceeds 80GB; `unmasked_safe=True` picks 384 -> ~61GB)
+    assert estimate_stage1_peak_vram_gb(384, drop_ratio=0.0) < 65.0
+    assert estimate_stage1_peak_vram_gb(512, drop_ratio=0.0) > 78.0
+    assert select_optimal_batch_size("NVIDIA H100 80GB HBM3", 80.0, unmasked_safe=False) == (512, 1)
+    assert select_optimal_batch_size("NVIDIA H100 80GB HBM3", 80.0, unmasked_safe=True) == (384, 1)
+    assert select_optimal_batch_size("NVIDIA RTX PRO 6000 Blackwell", 96.0, unmasked_safe=True) == (512, 1)
+    assert select_optimal_batch_size("NVIDIA A100-SXM4-40GB", 40.0, unmasked_safe=True) == (192, 1)
+    assert select_optimal_batch_size("NVIDIA L40S", 48.0, unmasked_safe=True) == (256, 1)
+
 

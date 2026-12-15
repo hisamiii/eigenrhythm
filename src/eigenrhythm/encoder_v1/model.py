@@ -186,7 +186,7 @@ def _apply_rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.
 
 
 class RMSNorm(nn.Module):
-    """Pure-PyTorch RMSNorm with fp32 variance upcast (prevents fp16 x^2->inf silent zero-collapse, V12-01)."""
+    """RMSNorm using fused `F.rms_norm` at runtime and pure-PyTorch fp32 path during ONNX export (V12-01 safe)."""
 
     def __init__(self, dim: int, eps: float = 1e-6):
         super().__init__()
@@ -195,6 +195,9 @@ class RMSNorm(nn.Module):
         self.weight = nn.Parameter(torch.ones(self.dim))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if not torch.onnx.is_in_onnx_export():
+            w = self.weight if self.weight.dtype == x.dtype else self.weight.to(x.dtype)
+            return F.rms_norm(x, (self.dim,), w, self.eps)
         xf = x.float()
         rms_inv = torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + self.eps)
         return ((xf * rms_inv) * self.weight.float()).to(x.dtype)

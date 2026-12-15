@@ -72,8 +72,10 @@ from eigenrhythm.encoder_v2.distill import (
     EncoderV2Stage2Loss,
     FeatureSpecAugment,
     SpecAugmentConfig,
+    Stage1ForwardLossModule,
     Stage1LoudnessEQAugConfig,
     Stage1LoudnessEQAugment,
+    Stage2CachedForwardLossModule,
     TeacherZCAWhitener,
     UnwrappedModelEMA,
     build_cosine_scheduler,
@@ -171,6 +173,25 @@ def get_gpu_peak_tflops(gpu_name: str, *, use_fp8: bool = False) -> float:
     return 312.0 if ("CUDA" in upper or "NVIDIA" in upper) else 0.5
 
 
+def estimate_stage1_peak_vram_gb(
+    batch_size: int,
+    *,
+    drop_ratio: float = 0.0,
+) -> float:
+    """Empirical peak VRAM estimate (GB) for compiled `encoder_v2.2 base` (`bf16`, `mode='default'`).
+
+    Calibrated directly on Radeon 8060S (`B=32/64/128` masked `dr=0.60` -> `2.38 + 0.0724*B GB`;
+    `B=32/64` unmasked `dr=0.00` -> `2.33 + 0.1529*B GB`). Used to prevent step-17k unmasked-tail
+    OOM on 80GB H100 (`B=512` unmasked -> `~80.6 GB` OOM vs `B=384` -> `~61.0 GB` safe).
+    """
+    b = max(1, int(batch_size))
+    dr = min(0.9, max(0.0, float(drop_ratio)))
+    # Interpolate linearly in kept-token fraction (1 - dr) between dr=0.60 (0.40 kept) and dr=0.00 (1.00 kept)
+    t_frac = max(0.0, min(1.0, ((1.0 - dr) - 0.40) / 0.60))
+    gb_per_sample = 0.0724 + t_frac * (0.1529 - 0.0724)
+    return 2.36 + gb_per_sample * float(b)
+
+
 def select_optimal_batch_size(
     gpu_name: str,
     vram_gb: float,
@@ -178,11 +199,30 @@ def select_optimal_batch_size(
     requested_batch_size: int | None = None,
     min_batch: int = 256,
     max_batch: int = 512,
+    unmasked_safe: bool = False,
 ) -> tuple[int, int]:
-    """Select `(micro_batch_size, grad_accum_steps)` saturating `B=256-512` on A100/H100/G4."""
+    """Select `(micro_batch_size, grad_accum_steps)` saturating `B=256-512` on A100/H100/G4.
+
+    When `unmasked_safe=True` (`v2.2` default), ensures the chosen micro-batch fits BOTH masked
+    (`drop_ratio=0.60`) AND the final 15% unmasked tail (`drop_ratio=0.00`, `~153 MB/sample`)
+    without OOMing at step 17k (`80GB` H100 -> `384`, `>=92GB` PRO 6000/H200 -> `512`,
+    `48GB` G4/L40S -> `256`, `40GB` A100 -> `192`).
+    """
     if requested_batch_size is not None and requested_batch_size > 0:
         return int(requested_batch_size), 1
     upper = (gpu_name or "").upper()
+    if unmasked_safe:
+        if vram_gb >= 92.0 or "PRO 6000" in upper or "H200" in upper:
+            return min(max_batch, 512), 1
+        if vram_gb >= 75.0 or "H100" in upper or "80GB" in upper:
+            return min(max_batch, 384), 1
+        if vram_gb >= 45.0 or "G4" in upper or "L40" in upper:
+            return max(min_batch, min(max_batch, 256)), 1
+        if vram_gb >= 38.0 or "A100" in upper:
+            return min(max_batch, 192), 1
+        micro = 64 if vram_gb >= 14.0 else 32
+        accum = max(1, (min_batch + micro - 1) // micro)
+        return micro, accum
     if vram_gb >= 75.0 or "H100" in upper or "80GB" in upper or "PRO 6000" in upper:
         return min(max_batch, 512), 1
     if vram_gb >= 40.0 or "A100" in upper or "G4" in upper or "L40" in upper:
@@ -3290,22 +3330,37 @@ def run_preflight_gate(
                     f"checkpoint_resume_failed: max_param_diff={max_param_diff}, loss_diff={loss_diff}"
                 )
 
-        # ---- Check 4: Sustained MFU % Gate ----
-        if torch.cuda.is_available() and next(raw_model.parameters()).is_cuda:
+        # ---- Check 4: Sustained MFU % Gate (supports zero-sync `_loss_tensor` steps!) ----
+        is_cuda_model = torch.cuda.is_available() and next(raw_model.parameters()).is_cuda
+        if is_cuda_model:
             torch.cuda.synchronize()
         t0 = time.perf_counter()
         n_steps = 0
+        loss_accum_t: torch.Tensor | None = None
         while True:
             m = step_fn()
-            if not np.isfinite(float(m.get("loss_total", float("nan")))):
+            if "loss_total" in m:
+                if not np.isfinite(float(m["loss_total"])):
+                    failures.append("nan_during_mfu_benchmark")
+                    break
+            elif "_loss_tensor" in m and isinstance(m["_loss_tensor"], torch.Tensor):
+                lt_t = m["_loss_tensor"]
+                loss_accum_t = lt_t if loss_accum_t is None else (loss_accum_t + lt_t)
+            else:
                 failures.append("nan_during_mfu_benchmark")
                 break
             n_steps += 1
-            if torch.cuda.is_available() and next(raw_model.parameters()).is_cuda:
-                torch.cuda.synchronize()
-            elapsed = time.perf_counter() - t0
-            if n_steps >= int(pfc.min_measured_steps) and elapsed >= float(pfc.preflight_seconds):
-                break
+            # Only synchronize once we have hit min_measured_steps (or periodically every 4 steps)
+            if n_steps >= int(pfc.min_measured_steps):
+                if is_cuda_model:
+                    torch.cuda.synchronize()
+                if (time.perf_counter() - t0) >= float(pfc.preflight_seconds):
+                    break
+
+        if is_cuda_model:
+            torch.cuda.synchronize()
+        if loss_accum_t is not None and not bool(torch.isfinite(loss_accum_t).item()):
+            failures.append("nan_during_mfu_benchmark")
 
         elapsed_s = max(1e-6, time.perf_counter() - t0)
         step_flops = estimate_encoder_v2_base_step_flops(
@@ -3966,7 +4021,13 @@ def run_production_training(
         if device.type == "cuda"
         else 0.0
     )
-    micro_bs, _accum = select_optimal_batch_size(gpu_name, vram_gb, requested_batch_size=tcfg.batch_size)
+    ver = normalize_encoder_version(tcfg.version)
+    micro_bs, _accum = select_optimal_batch_size(
+        gpu_name,
+        vram_gb,
+        requested_batch_size=tcfg.batch_size,
+        unmasked_safe=(ver == "v2.2"),
+    )
     work_d = Path(tcfg.work_dir)
     cache_root = Path(tcfg.shared_cache_dir) if tcfg.shared_cache_dir else work_d
     meta_d = cache_root / "meta_cache"
@@ -3984,7 +4045,6 @@ def run_production_training(
         model, enable_compile=tcfg.use_compile, compile_mode=tcfg.compile_mode, device=device
     )
 
-    ver = normalize_encoder_version(tcfg.version)
     pf_report: dict[str, Any] = {"skipped": True, "reason": "stage2_only"}
     last_s1: dict[str, float] = {}
     val_s1: dict[str, float] = {}
@@ -4280,11 +4340,28 @@ def run_production_training(
         )
         s1_prefetch = AsyncCUDAPrefetcher(s1_loader, device)
 
+        s1_trainable_params = [p for p in model.parameters() if p.requires_grad] + [
+            p for p in crit1.parameters() if p.requires_grad
+        ]
+        s1_fwd_loss_mod = Stage1ForwardLossModule(
+            model, crit1, input_aug=v22_input_aug, spec_aug=spec_aug
+        )
+        s1_step_exec, s1_step_compile_info = maybe_compile_model(
+            s1_fwd_loss_mod,
+            enable_compile=tcfg.use_compile,
+            compile_mode=tcfg.compile_mode,
+            device=device,
+        )
+        use_fused_s1_step = bool(s1_step_compile_info.get("enabled")) and (
+            v22_input_aug is not None or not tcfg.use_mastering_aug
+        )
+
         def _s1_prepare_batch(
             x_in: Any,
             tgt_b: dict[str, torch.Tensor],
             *,
             apply_augs: bool,
+            defer_v22_input_aug: bool = False,
         ) -> tuple[torch.Tensor, torch.Tensor, dict[str, torch.Tensor]]:
             tgt_w = apply_teacher_whitener_torch(tgt_b, whitener, device_cache=whitener_dev_cache)
             if isinstance(x_in, dict) and "feats" in x_in and "aux_stats" in x_in:
@@ -4292,9 +4369,10 @@ def run_production_training(
                 a_b = x_in["aux_stats"]
                 if apply_augs and tcfg.use_mastering_aug:
                     if v22_input_aug is not None:
-                        f_b, a_b, tgt_aug, _loud_mask = v22_input_aug(f_b, a_b, tgt_w)
-                        assert tgt_aug is not None
-                        tgt_w = tgt_aug
+                        if not defer_v22_input_aug:
+                            f_b, a_b, tgt_aug, _loud_mask = v22_input_aug(f_b, a_b, tgt_w)
+                            assert tgt_aug is not None
+                            tgt_w = tgt_aug
                     else:
                         f_b, a_b, tgt_w, _loud_mask = apply_stage1_frontend_augs(
                             f_b, a_b, tgt_w, cfg=spectral_aug_cfg, generator=spectral_aug_gen
@@ -4305,16 +4383,23 @@ def run_production_training(
                 wav_b, tgt_w, _loud_mask = apply_stage1_waveform_augs(wav_b, tgt_w, mastering_aug)
             with torch.no_grad():
                 f_b, a_b = model.frontend(wav_b)
-            if apply_augs and tcfg.use_mastering_aug and v22_input_aug is not None:
+            if apply_augs and tcfg.use_mastering_aug and v22_input_aug is not None and not defer_v22_input_aug:
                 f_b, a_b, tgt_aug, _loud_mask = v22_input_aug(f_b, a_b, tgt_w)
                 assert tgt_aug is not None
                 tgt_w = tgt_aug
             return f_b, a_b, tgt_w
 
-        def _s1_step_for_gate() -> dict[str, float]:
-            # Preflight MFU runs with `apply_augs=True` to match real Stage-1 training!
+        s1_gate_calls = [0]
+
+        def _s1_step_for_gate() -> dict[str, Any]:
+            # Preflight MFU runs with `apply_augs=True` and production zero-sync fused compiled path!
+            s1_gate_calls[0] += 1
+            want_metrics = s1_gate_calls[0] <= max(1, int((preflight_cfg.warmup_steps if preflight_cfg else 3)))
             x_b, tgt_b = s1_prefetch.next_batch()
-            f_b, a_b, tgt_w = _s1_prepare_batch(x_b, tgt_b, apply_augs=True)
+            use_fused_now = use_fused_s1_step and (not want_metrics)
+            f_b, a_b, tgt_w = _s1_prepare_batch(
+                x_b, tgt_b, apply_augs=True, defer_v22_input_aug=use_fused_now
+            )
             return stage1_v2_train_step(
                 model_exec,
                 crit1,
@@ -4322,10 +4407,15 @@ def run_production_training(
                 targets=tgt_w,
                 feats=f_b,
                 aux_stats=a_b,
-                spec_aug=spec_aug,
+                spec_aug=None if use_fused_now else spec_aug,
+                compiled_step_module=s1_step_exec if use_fused_now else None,
+                apply_input_aug=bool(use_fused_now and tcfg.use_mastering_aug and v22_input_aug is not None),
+                apply_spec_aug=use_fused_now,
+                trainable_params=s1_trainable_params,
                 scheduler=sched1,
                 grad_clip=tcfg.grad_clip,
                 amp_dtype=torch.bfloat16 if device.type == "cuda" else None,
+                return_metrics=want_metrics,
             )
 
         def _s1_deterministic_resume_step() -> dict[str, float]:
@@ -4399,34 +4489,54 @@ def run_production_training(
         if tcfg.push_checkpoints_to_hf and (work_d / "preflight_report.json").is_file():
             push_checkpoint_to_hf(work_d / "preflight_report.json", tcfg.hf_repo, tcfg.hf_ckpt_prefix)
 
-        # Stage-1 training loop
+        # Stage-1 training loop (zero-sync on non-log steps + fused compiled aug+model+loss!)
         s1_t0 = time.perf_counter()
         s1_log_t0 = s1_t0
         s1_log_steps = 0
+        s1_loss_accum: torch.Tensor | None = None
         for step in range(start_step, int(tcfg.total_steps_stage1)):
+            step_num = step + 1
+            is_log_step = (step_num == 1) or (step_num % 500 == 0) or (step_num == int(tcfg.total_steps_stage1))
             dr = compute_active_drop_ratio(
                 step, tcfg.total_steps_stage1, tcfg.drop_ratio, unmasked_tail_frac=tcfg.unmasked_tail_frac
             )
             model.set_drop_ratio(dr)
             in_tail = in_raw_audio_parity_tail(step, tcfg.total_steps_stage1, tail_frac=tcfg.unmasked_tail_frac)
             x_b, tgt_b = s1_prefetch.next_batch()
-            f_b, a_b, tgt_w = _s1_prepare_batch(x_b, tgt_b, apply_augs=not in_tail)
-            last_s1 = stage1_v2_train_step(
+            use_fused_now = use_fused_s1_step and (not is_log_step)
+            f_b, a_b, tgt_w = _s1_prepare_batch(
+                x_b, tgt_b, apply_augs=not in_tail, defer_v22_input_aug=use_fused_now
+            )
+            step_res = stage1_v2_train_step(
                 model_exec,
                 crit1,
                 opt1,
                 targets=tgt_w,
                 feats=f_b,
                 aux_stats=a_b,
-                spec_aug=None if in_tail else spec_aug,
+                spec_aug=None if (in_tail or use_fused_now) else spec_aug,
+                compiled_step_module=s1_step_exec if use_fused_now else None,
+                apply_input_aug=bool(use_fused_now and (not in_tail) and tcfg.use_mastering_aug and v22_input_aug is not None),
+                apply_spec_aug=bool(use_fused_now and (not in_tail)),
+                trainable_params=s1_trainable_params,
                 scheduler=sched1,
                 ema=ema,
                 grad_clip=tcfg.grad_clip,
                 amp_dtype=torch.bfloat16 if device.type == "cuda" else None,
+                return_metrics=is_log_step,
             )
+            if is_log_step:
+                last_s1 = step_res
+            elif "_loss_tensor" in step_res:
+                lt_t = step_res["_loss_tensor"]
+                s1_loss_accum = lt_t if s1_loss_accum is None else (s1_loss_accum + lt_t)
+                if step_num % 50 == 0:
+                    if not bool(torch.isfinite(s1_loss_accum).item()):
+                        raise RuntimeError(f"Non-finite Stage-1 loss detected near step {step_num}")
+                    s1_loss_accum = None
             s1_log_steps += 1
-            step_num = step + 1
-            if step_num == 1 or step_num % 500 == 0 or step_num == int(tcfg.total_steps_stage1):
+            if is_log_step:
+                s1_loss_accum = None
                 now_t = time.perf_counter()
                 dt_win = max(1e-6, now_t - s1_log_t0)
                 ms_step = 1000.0 * dt_win / max(1, s1_log_steps)
@@ -4779,11 +4889,30 @@ def run_production_training(
                     for _ in range(n_val_batches)
                 ]
 
+            s2_trainable_params = model.stage2_trainable_parameters() + [
+                p for p in crit2.parameters() if p.requires_grad
+            ]
+            s2_fwd_loss_mod = Stage2CachedForwardLossModule(model, crit2)
+            s2_step_exec, s2_compile_info = maybe_compile_model(
+                s2_fwd_loss_mod,
+                enable_compile=tcfg.use_compile,
+                compile_mode=tcfg.compile_mode,
+                device=device,
+            )
+            use_compiled_s2 = bool(s2_compile_info.get("enabled"))
+            s2_loss_accum: torch.Tensor | None = None
+
             s2_t0 = time.perf_counter()
             s2_log_t0 = s2_t0
             for step in range(int(tcfg.total_steps_stage2)):
+                s2_step_num = step + 1
+                is_s2_log = (
+                    s2_step_num == 1
+                    or s2_step_num % 500 == 0
+                    or s2_step_num == int(tcfg.total_steps_stage2)
+                )
                 batch_c = cached_train_ds.sample_batch(B_s2, device, out_dtype=val_out_dtype)
-                last_s2 = stage2_v2_cached_train_step(
+                step_s2 = stage2_v2_cached_train_step(
                     model,
                     crit2,
                     opt2,
@@ -4796,14 +4925,26 @@ def run_production_training(
                     idx_b=batch_c["local_b"],
                     svd_target_a=batch_c.get("svd_target_a"),
                     svd_target_b=batch_c.get("svd_target_b"),
+                    compiled_step_module=s2_step_exec if (use_compiled_s2 and not is_s2_log) else None,
+                    trainable_params=s2_trainable_params,
                     scheduler=sched2,
                     ema=ema_s2,
                     grad_clip=tcfg.grad_clip,
                     amp_dtype=amp_dt,
+                    return_metrics=is_s2_log,
                 )
+                if is_s2_log:
+                    last_s2 = step_s2
+                    s2_loss_accum = None
+                elif "_loss_tensor" in step_s2:
+                    lt2 = step_s2["_loss_tensor"]
+                    s2_loss_accum = lt2 if s2_loss_accum is None else (s2_loss_accum + lt2)
+                    if s2_step_num % 100 == 0:
+                        if not bool(torch.isfinite(s2_loss_accum).item()):
+                            raise RuntimeError(f"Non-finite Stage-2 loss detected near step {s2_step_num}")
+                        s2_loss_accum = None
                 s2_log_steps += 1
-                s2_step_num = step + 1
-                if s2_step_num == 1 or s2_step_num % 500 == 0 or s2_step_num == int(tcfg.total_steps_stage2):
+                if is_s2_log:
                     now_t = time.perf_counter()
                     dt_win = max(1e-6, now_t - s2_log_t0)
                     ms_step = 1000.0 * dt_win / max(1, s2_log_steps)
