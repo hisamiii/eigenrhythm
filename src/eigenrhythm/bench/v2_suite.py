@@ -421,6 +421,27 @@ def extract_catalog_embeddings_torch(
                 aux_t = torch.from_numpy(arr1).to(device=device, dtype=torch.float32)
                 out = model.forward_features(feats_t, aux_t, return_teacher=False)
 
+            for head_name, v in out.items():
+                if not isinstance(v, torch.Tensor):
+                    continue
+                if not torch.isfinite(v).all().item():
+                    if v.ndim >= 1 and int(v.shape[0]) == len(batch):
+                        bad_bi = (
+                            (~torch.isfinite(v.reshape(len(batch), -1)).all(dim=1))
+                            .nonzero(as_tuple=False)
+                            .flatten()
+                            .tolist()
+                        )
+                        bad_tracks = list(dict.fromkeys(str(keys[batch[int(bi)][0]]) for bi in bad_bi))
+                    else:
+                        bad_tracks = list(dict.fromkeys(str(keys[ti]) for ti, _, _ in batch))
+                    shown = bad_tracks[:10]
+                    suffix = f" (+{len(bad_tracks) - 10} more)" if len(bad_tracks) > 10 else ""
+                    raise RuntimeError(
+                        f"Non-finite output tensor in head '{head_name}' after forward pass "
+                        f"({label}, batch {bi_idx + 1}/{n_batches}); offending track IDs: {shown}{suffix}"
+                    )
+
             sc = out["stream_compact"].detach().cpu().float().numpy()  # (B, 5, K, 256)
             sc_mean = sc.mean(axis=2)  # (B, 5, 256)
             sa_mean = out["stem_active"].detach().cpu().float().numpy().mean(axis=1)  # (B, 4)
@@ -430,17 +451,52 @@ def extract_catalog_embeddings_torch(
             dy_np = out["dynamics_16"].detach().cpu().float().numpy()
             tj_np = out["trajectory"].detach().cpu().float().numpy()
             me_np = out["mert_emb"].detach().cpu().float().numpy() if (is_v2 and "mert_emb" in out) else None
+
+            with np.errstate(over="ignore"):
+                cf_f16 = cf_np.astype(np.float16)
+                c2_f16 = c2_np.astype(np.float16)
+                mu_f16 = mu_np.astype(np.float16)
+                me_f16 = me_np.astype(np.float16) if (mert_arr is not None and me_np is not None) else None
+                mx_f16 = sc_mean[:, 0].astype(np.float16)
+                st_f16 = sc_mean[:, 1:].astype(np.float16)
+                sa_f16 = sa_mean.astype(np.float16)
+                dy_f16 = dy_np.astype(np.float16)
+                tj_f16 = tj_np.astype(np.float16)
+
+            batch_f16_heads: list[tuple[str, np.ndarray]] = [
+                ("cf_emb", cf_f16),
+                ("clap2_emb", c2_f16),
+                ("mulan_emb", mu_f16),
+                ("stream_mix", mx_f16),
+                ("stream_stems", st_f16),
+                ("stem_active", sa_f16),
+                ("dynamics", dy_f16),
+                ("trajectory", tj_f16),
+            ]
+            if me_f16 is not None:
+                batch_f16_heads.append(("mert_emb", me_f16))
+            for head_name, arr_f16 in batch_f16_heads:
+                if not np.isfinite(arr_f16).all():
+                    bad_bi = np.where(~np.isfinite(arr_f16.reshape(len(batch), -1)).all(axis=1))[0]
+                    bad_tracks = list(dict.fromkeys(str(keys[batch[int(bi)][0]]) for bi in bad_bi))
+                    shown = bad_tracks[:10]
+                    suffix = f" (+{len(bad_tracks) - 10} more)" if len(bad_tracks) > 10 else ""
+                    raise RuntimeError(
+                        f"Non-finite float16 embedding in head '{head_name}' after float16 cast "
+                        f"({label}, batch {bi_idx + 1}/{n_batches}); offending track IDs: {shown}{suffix}"
+                    )
+
             for bi, (ti, ci, _) in enumerate(batch):
-                cf_arr[ti, ci] = cf_np[bi].astype(np.float16)
-                c2_arr[ti, ci] = c2_np[bi].astype(np.float16)
-                mu_arr[ti, ci] = mu_np[bi].astype(np.float16)
-                if mert_arr is not None and me_np is not None:
-                    mert_arr[ti, ci] = me_np[bi].astype(np.float16)
-                mx_arr[ti, ci] = sc_mean[bi, 0].astype(np.float16)
-                st_arr[ti, ci] = sc_mean[bi, 1:].astype(np.float16)
-                sa_arr[ti, ci] = sa_mean[bi].astype(np.float16)
-                dyn_arr[ti, ci] = dy_np[bi].astype(np.float16)
-                trj_arr[ti, ci] = tj_np[bi].astype(np.float16)
+                cf_arr[ti, ci] = cf_f16[bi]
+                c2_arr[ti, ci] = c2_f16[bi]
+                mu_arr[ti, ci] = mu_f16[bi]
+                if mert_arr is not None and me_f16 is not None:
+                    mert_arr[ti, ci] = me_f16[bi]
+                mx_arr[ti, ci] = mx_f16[bi]
+                st_arr[ti, ci] = st_f16[bi]
+                sa_arr[ti, ci] = sa_f16[bi]
+                dyn_arr[ti, ci] = dy_f16[bi]
+                trj_arr[ti, ci] = tj_f16[bi]
             done_chunks += len(batch)
             if (bi_idx + 1) % log_every == 0 or (bi_idx + 1) == n_batches:
                 el = max(time.perf_counter() - t_start, 1e-6)
@@ -468,6 +524,15 @@ def extract_catalog_embeddings_torch(
     }
     if mert_arr is not None:
         payload["mert_emb"] = mert_arr
+    for head_name, arr in payload.items():
+        if np.issubdtype(arr.dtype, np.floating) and not np.isfinite(arr).all():
+            bad_ti = np.where(~np.isfinite(arr.reshape(n_tracks, -1)).all(axis=1))[0]
+            bad_tracks = [str(keys[int(ti)]) for ti in bad_ti[:10]]
+            suffix = f" (+{len(bad_ti) - 10} more)" if len(bad_ti) > 10 else ""
+            raise RuntimeError(
+                f"Non-finite embedding in head '{head_name}' before writing output ({label}); "
+                f"offending track IDs: {bad_tracks}{suffix}"
+            )
     if out_npz is not None:
         out_npz.parent.mkdir(parents=True, exist_ok=True)
         np.savez(out_npz, **payload)
