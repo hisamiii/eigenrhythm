@@ -229,12 +229,30 @@ def run_dpo_post_training(
 
     log_every = max(1, int(wcfg.log_every))
     eval_every = max(1, int(wcfg.dpo_eval_every))
+    nan_check_every = max(1, int(wcfg.nan_check_every))
+
+    loss_accum_tensor: torch.Tensor | None = None
+    loss_accum_count = 0
+
+    def _flush_finite_check(cur_step: int) -> None:
+        nonlocal loss_accum_tensor, loss_accum_count
+        if loss_accum_tensor is not None:
+            ok = bool(torch.isfinite(loss_accum_tensor).item())
+            if not ok:
+                opt.zero_grad(set_to_none=True)
+                raise RuntimeError(
+                    f"Fail-closed NaN/Inf guard triggered in Phase 3b DPO at step {cur_step}: "
+                    "accumulated loss is non-finite"
+                )
+            loss_accum_tensor = None
+            loss_accum_count = 0
 
     for step in range(1, int(wcfg.dpo_steps) + 1):
-        raw_policy.train()
+        dpo_step_mod.train()
         opt.zero_grad(set_to_none=True)
         batch = _move_batch_to_device(_next_batch(), device)
         is_log = (step == 1) or (step % log_every == 0) or (step == int(wcfg.dpo_steps))
+        is_eval = (val_loader is not None) and (step % eval_every == 0 or step == int(wcfg.dpo_steps))
 
         # Mine preference pairs using frozen SFT reference logits + train-only pop_prior
         with torch.no_grad(), amp_ctx_factory():
@@ -249,11 +267,21 @@ def run_dpo_post_training(
             c_idx = batch["cand_item_idx"].clamp(0, pop_t.shape[0] - 1)
             cand_pop = pop_t[c_idx]
 
+        seen_cand_mask = batch.get("seen_cand_mask")
+        if seen_cand_mask is None and "hist_item_idx" in batch and "cand_item_idx" in batch:
+            eq_seen = batch["cand_item_idx"].long().unsqueeze(-1) == batch["hist_item_idx"].long().unsqueeze(1)
+            if "hist_mask" in batch:
+                eq_seen = eq_seen & batch["hist_mask"].bool().unsqueeze(1)
+            seen_cand_mask = eq_seen.any(dim=-1)
         mined = mine_dpo_preference_indices(
             ref_probe["logits"],
             batch["pos_mask"],
             cand_valid_mask=batch.get("cand_valid_mask"),
             skip_cand_mask=batch.get("skip_cand_mask"),
+            seen_cand_mask=seen_cand_mask,
+            hist_item_idx=batch.get("hist_item_idx"),
+            hist_mask=batch.get("hist_mask"),
+            cand_item_idx=batch.get("cand_item_idx"),
             cand_pop=cand_pop,
             pop_trap_quantile=float(dpo_cfg.pop_trap_quantile),
         )
@@ -269,6 +297,7 @@ def run_dpo_post_training(
                 chosen_pop=mined.get("chosen_pop"),
                 pair_valid_mask=mined["pair_valid_mask"],
                 cand_valid_mask=batch.get("cand_valid_mask"),
+                seen_cand_mask=seen_cand_mask,
                 return_metrics=is_log,
             )
 
@@ -279,7 +308,10 @@ def run_dpo_post_training(
                 raw_policy.parameters(), float(wcfg.grad_clip), foreach=True
             )
 
-        # Fail-closed NaN/Inf guard
+        # Fail-closed NaN/Inf guard (log steps + periodic non-log accumulated finite check)
+        loss_detached = loss.detach()
+        loss_accum_tensor = loss_detached if loss_accum_tensor is None else (loss_accum_tensor + loss_detached)
+        loss_accum_count += 1
         if is_log:
             lv = float(metrics.get("loss_total", float("nan")))
             gn = float(grad_norm_t.detach().item()) if grad_norm_t is not None else 0.0
@@ -292,12 +324,14 @@ def run_dpo_post_training(
             metrics["step"] = float(step)
             metrics["lr"] = float(opt.param_groups[0]["lr"])
             loss_history.append(metrics)
+        if (loss_accum_count >= nan_check_every) or is_log or is_eval or (step == int(wcfg.dpo_steps)):
+            _flush_finite_check(step)
 
         opt.step()
         sched.step()
         ema.update(raw_policy)
 
-        if val_loader is not None and (step % eval_every == 0 or step == int(wcfg.dpo_steps)):
+        if is_eval and val_loader is not None:
             with ema.apply_to(raw_policy):
                 val_m = evaluate_val_loader_bits(
                     raw_policy,
@@ -333,6 +367,7 @@ def run_dpo_post_training(
                     if pushed:
                         pushed_hf_paths.append(pushed)
 
+    _flush_finite_check(int(wcfg.dpo_steps))
     ckpt_dpo_latest = save_taste_checkpoint(
         out_dir / "ckpt_dpo_latest.pt",
         model=raw_policy,

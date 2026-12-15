@@ -33,6 +33,7 @@ from eigenrhythm.taste_xfmr import (
     CatalogAudioStore,
     InteractionEvent,
     PackerConfig,
+    TasteDPOForwardLossModule,
     TasteForwardLossModule,
     TasteLossConfig,
     TasteModelEMA,
@@ -40,6 +41,7 @@ from eigenrhythm.taste_xfmr import (
     TasteXfmrDPOConfig,
     TasteXfmrDPOLoss,
     TasteXfmrLoss,
+    TasteXfmrRankerPlugin,
     TrackAudioFeatures,
     UserSequenceRecord,
     UserTasteTransformer,
@@ -59,10 +61,15 @@ from eigenrhythm.taste_xfmr import (
     score_user_histories_with_tastexfmr,
     validate_p9_hf_ckpt_prefix,
 )
-from eigenrhythm.taste_xfmr.train import make_synthetic_taste_batch
+from eigenrhythm.taste_xfmr.train import (
+    PackedTasteSequenceDataset,
+    collate_taste_batch,
+    make_synthetic_taste_batch,
+)
 from scripts.p9_tastexfmr_worker import (
     P9WorkerConfig,
     main as worker_main,
+    run_dpo_post_training,
     run_p9_worker,
 )
 from scripts.train_taste_xfmr_colab import (
@@ -672,3 +679,388 @@ def test_worker_and_colab_launcher_dry_run_invariants(tmp_path: Path, capsys: py
             stop_fn=_fake_stop,
         )
     assert len(stop_calls) == 0
+
+
+# ---------------------------------------------------------------------------
+# 10. Adversarial Gate (`4ef6f871`) Regression Suite (3 Blocking + 3 Hardening)
+# ---------------------------------------------------------------------------
+
+
+def test_dpo_seen_track_exclusion_and_cand_pop_sanitization(tmp_path: Path) -> None:
+    # A. PackedTasteSequenceDataset emits seen_cand_mask & hist_item_idx accurately
+    n_items = 32
+    records = []
+    for u in range(12):
+        # History uses tracks 0..5; target track 2 is SEEN, target track 20 is UNSEEN
+        evs = [
+            InteractionEvent(item_idx=i, play_count=2.0, timestamp=float(1_700_000_000 + i * 300), completion_ratio=0.95)
+            for i in range(6)
+        ] + [
+            InteractionEvent(item_idx=2, play_count=1.0, timestamp=float(1_700_000_000 + 6 * 300), completion_ratio=0.95),
+            InteractionEvent(item_idx=20, play_count=1.0, timestamp=float(1_700_000_000 + 7 * 300), completion_ratio=0.95),
+        ]
+        records.append(
+            UserSequenceRecord(
+                user_key=f"seen_u_{u}",
+                source_name="listenbrainz_2026_clean",
+                catalog="p6",
+                events=evs,
+                has_real_timestamps=True,
+            )
+        )
+
+    shard_dir = tmp_path / "seen_shards"
+    pack_user_sequences(
+        records,
+        shard_dir,
+        blocklist=ZeroLeakageBlocklist(),
+        cfg=PackerConfig(
+            seed=11,
+            min_history_len=3,
+            max_history_len=8,
+            n_targets=2,
+            val_user_frac=0.0,
+            test_user_frac=0.0,
+            n_catalog_items=n_items,
+        ),
+    )
+    store = CatalogAudioStore.from_track_audio_features(_make_synthetic_v22_catalog(n_items=n_items, seed=3))
+    ds = PackedTasteSequenceDataset(shard_dir, store, hist_len=8, n_candidates=12, seed=5)
+    sample = ds[0]
+    assert "hist_item_idx" in sample and "seen_cand_mask" in sample
+    c_items = sample["cand_item_idx"].tolist()
+    seen_mask = sample["seen_cand_mask"].tolist()
+    assert 2 in c_items and 20 in c_items
+    assert seen_mask[c_items.index(2)] is True
+    assert seen_mask[c_items.index(20)] is False
+    batched = collate_taste_batch([ds[0], ds[1]])
+    assert tuple(batched["seen_cand_mask"].shape) == (2, 12)
+    assert tuple(batched["hist_item_idx"].shape) == (2, 8)
+
+    # B. mine_dpo_preference_indices strictly excludes seen tracks from chosen_idx
+    ref_logits = torch.zeros(2, 5)
+    pos_mask = torch.tensor(
+        [
+            [True, True, False, False, False],  # row 0: slot 0 seen & ultra-rare, slot 1 unseen & common
+            [True, False, False, False, False],  # row 1: only positive is seen -> pair_valid MUST be False
+        ],
+        dtype=torch.bool,
+    )
+    seen_cand_mask = torch.tensor(
+        [
+            [True, False, False, False, False],
+            [True, False, False, False, False],
+        ],
+        dtype=torch.bool,
+    )
+    cand_pop = torch.tensor(
+        [
+            [1e-6, 0.25, 0.05, 0.90, 0.02],
+            [1e-6, 0.10, 0.05, 0.90, 0.02],
+        ],
+        dtype=torch.float32,
+    )
+    mined = mine_dpo_preference_indices(
+        ref_logits,
+        pos_mask,
+        seen_cand_mask=seen_cand_mask,
+        cand_pop=cand_pop,
+    )
+    assert int(mined["chosen_idx"][0].item()) == 1  # unseen slot 1 chosen instead of seen ultra-rare slot 0
+    assert bool(mined["pair_valid_mask"][0].item()) is True
+    assert bool(mined["pair_valid_mask"][1].item()) is False
+
+    # Also works via hist_item_idx + cand_item_idx + hist_mask fallback
+    mined_fb = mine_dpo_preference_indices(
+        ref_logits,
+        pos_mask,
+        hist_item_idx=torch.tensor([[10, 11, 0], [10, 11, 0]]),
+        hist_mask=torch.tensor([[True, True, False], [True, True, False]]),
+        cand_item_idx=torch.tensor([[10, 20, 30, 40, 50], [10, 20, 30, 40, 50]]),
+        cand_pop=cand_pop,
+    )
+    assert int(mined_fb["chosen_idx"][0].item()) == 1
+    assert bool(mined_fb["pair_valid_mask"][1].item()) is False
+
+    # C. TasteDPOForwardLossModule defense-in-depth masks out any row whose chosen_idx is seen
+    cfg = TasteXfmrConfig.with_v22_heads("tiny", include_cf=True, cf_dropout_prob=0.0)
+    pol = UserTasteTransformer(cfg)
+    ref = UserTasteTransformer(cfg)
+    ref.load_state_dict(pol.state_dict())
+    dpo_mod = TasteDPOForwardLossModule(pol, ref, TasteXfmrDPOLoss(TasteXfmrDPOConfig(kl_anchor_weight=0.0)))
+    sb = make_synthetic_taste_batch(cfg, batch_size=2, hist_len=4, n_candidates=6, seed=9)
+    all_seen = torch.ones((2, 6), dtype=torch.bool)
+    loss_seen, m_seen = dpo_mod(
+        sb["hist_audio"],
+        sb["hist_engagement"],
+        sb["hist_mask"],
+        sb["cand_audio"],
+        chosen_idx=torch.zeros(2, dtype=torch.long),
+        rejected_idx=torch.ones(2, dtype=torch.long),
+        seen_cand_mask=all_seen,
+        return_metrics=True,
+    )
+    assert float(loss_seen.item()) == 0.0 and m_seen["loss_dpo"] == 0.0
+
+    # D. cand_pop sanitization & valid-only quantile (padding / NaN / Inf never corrupt quantile or argmax)
+    # Row 0: 4 valid slots [0.01 (pos), 0.02, 0.03, 0.90 (true pop trap)] + 6 padded slots (NaN, Inf, 0.0s)
+    # Row 1: 2 unseen positives: slot 0 has NaN pop, slot 1 has finite 0.05 -> must choose finite slot 1
+    # Row 2: all cand_pop NaN -> chosen_pop strictly finite, rejected falls back to highest ref logit negative
+    ref_l = torch.tensor(
+        [
+            [0.0, 0.1, 0.5, 0.2, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0],
+            [0.0, 0.0, 0.4, 0.1, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            [0.0, 0.2, 0.9, 0.1, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        ],
+        dtype=torch.float32,
+    )
+    pm_q = torch.zeros((3, 10), dtype=torch.bool)
+    pm_q[0, 0] = True
+    pm_q[1, 0] = True
+    pm_q[1, 1] = True
+    pm_q[2, 0] = True
+    vm_q = torch.zeros((3, 10), dtype=torch.bool)
+    vm_q[:, :4] = True
+    cp_q = torch.tensor(
+        [
+            [0.01, 0.02, 0.03, 0.90, float("nan"), float("inf"), 0.0, 0.0, 0.0, 0.0],
+            [float("nan"), 0.05, 0.10, 0.80, float("nan"), -5.0, 0.0, 0.0, 0.0, 0.0],
+            [float("nan")] * 10,
+        ],
+        dtype=torch.float32,
+    )
+    mined_q = mine_dpo_preference_indices(ref_l, pm_q, cand_valid_mask=vm_q, cand_pop=cp_q, pop_trap_quantile=0.85)
+    assert int(mined_q["rejected_idx"][0].item()) == 3  # 0.90 pop trap beats logit-0.5 slot 2; padding/NaN ignored
+    assert int(mined_q["chosen_idx"][1].item()) == 1  # finite 0.05 beats NaN slot 0
+    assert int(mined_q["rejected_idx"][2].item()) == 2  # all-NaN pop falls back cleanly to hardest negative (logit 0.9)
+    assert torch.isfinite(mined_q["chosen_pop"]).all()
+    assert (mined_q["chosen_pop"] >= 0.0).all()
+    assert float(mined_q["chosen_pop"][1].item()) == pytest.approx(0.05)
+
+
+def test_ranker_plugin_v22_exact_parity_with_direct_model() -> None:
+    torch.manual_seed(31)
+    cfg = TasteXfmrConfig.with_v22_heads("tiny", include_cf=True, cf_dropout_prob=0.0)
+    model = UserTasteTransformer(cfg).eval()
+    batch = make_synthetic_taste_batch(cfg, batch_size=4, hist_len=6, n_candidates=10, seed=31)
+    assert batch["hist_audio"].acoustic_mrl_emb is not None and batch["hist_audio"].cf_emb is not None
+    assert batch["cand_audio"].acoustic_mrl_emb is not None and batch["cand_audio"].cf_emb is not None
+
+    plugin = TasteXfmrRankerPlugin("tastexfmr_v22", model, device="cpu", batch_size=2)
+
+    # 1. Per-user cand_audio mode must match direct model(...) bit-for-bit
+    with torch.no_grad():
+        direct_per_user = model(
+            batch["hist_audio"], batch["hist_engagement"], batch["hist_mask"], cand_audio=batch["cand_audio"]
+        )["logits"].numpy()
+    plug_per_user = plugin.score(
+        {
+            "hist_audio": batch["hist_audio"],
+            "hist_engagement": batch["hist_engagement"],
+            "hist_mask": batch["hist_mask"],
+            "cand_audio": batch["cand_audio"],
+        }
+    )
+    assert np.allclose(plug_per_user, direct_per_user, atol=1e-6)
+
+    # 2. Shared catalog_audio mode must match direct encode_candidates + forward bit-for-bit
+    cat_audio = _make_synthetic_v22_catalog(n_items=12, seed=41)
+    with torch.no_grad():
+        direct_cat_sec = model.encode_candidates(cat_audio)
+        direct_shared = model(
+            batch["hist_audio"], batch["hist_engagement"], batch["hist_mask"], cand_sections=direct_cat_sec
+        )["logits"].numpy()
+    shared_ctx = {
+        "hist_audio": batch["hist_audio"],
+        "hist_engagement": batch["hist_engagement"],
+        "hist_mask": batch["hist_mask"],
+        "catalog_audio": cat_audio,
+    }
+    plug_shared = plugin.score(shared_ctx)
+    assert np.allclose(plug_shared, direct_shared, atol=1e-6)
+
+    # Confirm neither acoustic_mrl_emb nor cf_emb is silently zeroed by plugin
+    ha_no_mrl = TrackAudioFeatures(
+        stream_compact=batch["hist_audio"].stream_compact,
+        trajectory=batch["hist_audio"].trajectory,
+        dynamics_16=batch["hist_audio"].dynamics_16,
+        stem_active=batch["hist_audio"].stem_active,
+        global_acoustic=batch["hist_audio"].global_acoustic,
+        acoustic_mrl_emb=None,
+        cf_emb=batch["hist_audio"].cf_emb,
+    )
+    plug_no_mrl = plugin.score({**shared_ctx, "hist_audio": ha_no_mrl})
+    plug_no_cf = plugin.score({**shared_ctx, "hist_audio": batch["hist_audio"].with_cf_zeroed()})
+    assert float(np.max(np.abs(plug_shared - plug_no_mrl))) > 1e-4
+    assert float(np.max(np.abs(plug_shared - plug_no_cf))) > 1e-4
+
+    # 3. latency_ms runs cleanly with v2.2 heads in both modes
+    assert plugin.latency_ms(shared_ctx) >= 0.0
+    assert (
+        plugin.latency_ms(
+            {
+                "hist_audio": batch["hist_audio"],
+                "hist_engagement": batch["hist_engagement"],
+                "hist_mask": batch["hist_mask"],
+                "cand_audio": batch["cand_audio"],
+            }
+        )
+        >= 0.0
+    )
+
+
+def test_dpo_module_train_keeps_ref_model_permanently_in_eval() -> None:
+    torch.manual_seed(77)
+    cfg = TasteXfmrConfig.with_v22_heads("tiny", include_cf=True, cf_dropout_prob=0.5)
+    cfg.dropout = 0.5
+    pol = UserTasteTransformer(cfg)
+    ref = UserTasteTransformer(cfg)
+    ref.load_state_dict(pol.state_dict())
+    dpo_mod = TasteDPOForwardLossModule(pol, ref, TasteXfmrDPOLoss(TasteXfmrDPOConfig()))
+
+    dpo_mod.train()
+    assert dpo_mod.policy_model.training is True
+    assert dpo_mod.ref_model.training is False
+    assert all(not m.training for m in dpo_mod.ref_model.modules())
+
+    dpo_mod.train(True)
+    assert dpo_mod.ref_model.training is False
+
+    # Verify ref_model produces bit-for-bit identical logits across calls even while dpo_mod is in train mode
+    batch = make_synthetic_taste_batch(cfg, batch_size=3, hist_len=6, n_candidates=8, seed=77)
+    with torch.no_grad():
+        r1 = dpo_mod.ref_model(
+            batch["hist_audio"], batch["hist_engagement"], batch["hist_mask"], cand_audio=batch["cand_audio"]
+        )["logits"]
+        r2 = dpo_mod.ref_model(
+            batch["hist_audio"], batch["hist_engagement"], batch["hist_mask"], cand_audio=batch["cand_audio"]
+        )["logits"]
+    assert torch.equal(r1, r2)
+
+
+def test_validate_p9_hf_ckpt_prefix_rejects_path_traversal() -> None:
+    assert validate_p9_hf_ckpt_prefix("p9_tastexfmr_checkpoints/run_01") == "p9_tastexfmr_checkpoints/run_01"
+    for bad in (
+        "p9_tastexfmr_checkpoints/../wave3_v2_checkpoints",
+        "../wave3_v2_checkpoints",
+        "..",
+        ".",
+        "p9_tastexfmr_checkpoints/./sub",
+        "p9_tastexfmr_checkpoints//sub",
+        r"p9_tastexfmr_checkpoints\..\wave3_v2_checkpoints",
+    ):
+        with pytest.raises(ValueError):
+            validate_p9_hf_ckpt_prefix(bad)
+
+
+def test_eval_bridge_r6_nonfinite_scores_fail_closed() -> None:
+    n_u, n_cat = 6, 20
+    rng = np.random.default_rng(19)
+    val_sc = rng.standard_normal((n_u, n_cat))
+    test_sc = rng.standard_normal((n_u, n_cat))
+    pm = np.zeros((n_u, n_cat), dtype=bool)
+    pm[:, 0] = True
+    cm = np.ones((n_u, n_cat), dtype=bool)
+    arts = np.arange(n_cat, dtype=np.int64) // 2
+
+    # 1. NaN in r6_scores MUST fail closed -> 0.0 and nonfinite_r6_logits=True
+    r6_nan = rng.standard_normal((n_u, n_cat))
+    r6_nan[0, 3] = np.nan
+    out_nan = evaluate_scores_apples_to_apples(
+        val_scores=val_sc,
+        val_pos_mask=pm,
+        val_cand_mask=cm,
+        test_scores=test_sc,
+        test_pos_mask=pm,
+        test_cand_mask=cm,
+        track_artist_id=arts,
+        r6_scores=r6_nan,
+        r6_pos_mask=pm,
+        r6_cand_mask=cm,
+    )
+    assert out_nan["nonfinite_r6_logits"] is True
+    assert out_nan["r6_ndcg@20_cap2"] == 0.0
+    assert out_nan["r6_ndcg@20_peak"] == 0.0
+
+    # 2. Inf in r6_scores MUST also fail closed
+    r6_inf = rng.standard_normal((n_u, n_cat))
+    r6_inf[2, 1] = np.inf
+    out_inf = evaluate_scores_apples_to_apples(
+        val_scores=val_sc,
+        val_pos_mask=pm,
+        val_cand_mask=cm,
+        test_scores=test_sc,
+        test_pos_mask=pm,
+        test_cand_mask=cm,
+        track_artist_id=arts,
+        r6_scores=r6_inf,
+        r6_pos_mask=pm,
+        r6_cand_mask=cm,
+    )
+    assert out_inf["nonfinite_r6_logits"] is True
+    assert out_inf["r6_ndcg@20_cap2"] == 0.0
+    assert out_inf["r6_ndcg@20_peak"] == 0.0
+
+    # 3. Finite r6_scores passes with nonfinite_r6_logits=False
+    r6_ok = np.linspace(0.0, -5.0, n_cat)[None, :].repeat(n_u, axis=0)
+    out_ok = evaluate_scores_apples_to_apples(
+        val_scores=val_sc,
+        val_pos_mask=pm,
+        val_cand_mask=cm,
+        test_scores=test_sc,
+        test_pos_mask=pm,
+        test_cand_mask=cm,
+        track_artist_id=arts,
+        r6_scores=r6_ok,
+        r6_pos_mask=pm,
+        r6_cand_mask=cm,
+    )
+    assert out_ok["nonfinite_r6_logits"] is False
+    assert out_ok["r6_ndcg@20_peak"] == pytest.approx(1.0)
+
+
+def test_dpo_worker_periodic_finite_check_fails_fast_on_non_log_step(tmp_path: Path) -> None:
+    cfg = TasteXfmrConfig.with_v22_heads("tiny", include_cf=True, cf_dropout_prob=0.0)
+    model = UserTasteTransformer(cfg)
+
+    class _PoisonedStep2Loader:
+        dataset = object()
+
+        def __iter__(self):
+            for step_i in range(1, 7):
+                b = make_synthetic_taste_batch(cfg, batch_size=2, hist_len=4, n_candidates=6, seed=step_i)
+                b["cand_valid_mask"] = torch.ones_like(b["pos_mask"], dtype=torch.bool)
+                b["seen_cand_mask"] = torch.zeros_like(b["pos_mask"], dtype=torch.bool)
+                if step_i == 2:
+                    # Inject NaN on a NON-log step (log_every=50, nan_check_every=2)
+                    b["hist_audio"].stream_compact = b["hist_audio"].stream_compact.clone()
+                    b["hist_audio"].stream_compact[0, 0, 0, 0, 0] = float("nan")
+                yield b
+
+    wcfg = P9WorkerConfig(
+        preset="tiny",
+        v22_all_heads=True,
+        cf_mode="s1_cf",
+        work_dir=str(tmp_path / "dpo_nan_work"),
+        use_bf16=False,
+        use_compile=False,
+        log_every=50,
+        nan_check_every=2,
+        dpo_steps=6,
+        dpo_warmup_steps=1,
+        dpo_eval_every=50,
+        push_hf=False,
+        device="cpu",
+        enable_dpo=True,
+    )
+    with pytest.raises(RuntimeError, match=r"Fail-closed NaN/Inf guard triggered in Phase 3b DPO at step 3"):
+        run_dpo_post_training(
+            model,
+            _PoisonedStep2Loader(),  # type: ignore[arg-type]
+            val_loader=None,
+            pop_prior=None,
+            wcfg=wcfg,
+            work_dir=tmp_path / "dpo_nan_work",
+            device=torch.device("cpu"),
+        )
+    assert not (tmp_path / "dpo_nan_work/ckpt_dpo_latest.pt").exists()

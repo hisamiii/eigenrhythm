@@ -257,17 +257,24 @@ def mine_dpo_preference_indices(
     *,
     cand_valid_mask: torch.Tensor | None = None,
     skip_cand_mask: torch.Tensor | None = None,
+    seen_cand_mask: torch.Tensor | None = None,
+    hist_item_idx: torch.Tensor | None = None,
+    hist_mask: torch.Tensor | None = None,
+    cand_item_idx: torch.Tensor | None = None,
     cand_pop: torch.Tensor | None = None,
     pop_trap_quantile: float = 0.85,
 ) -> dict[str, torch.Tensor]:
     """Mine `(chosen_idx, rejected_idx)` per row from a candidate pool using the frozen SFT reference.
 
+    `chosen` strictly selects from unseen valid positives (`pos_mask & cand_valid_mask & ~seen_cand_mask`).
+    If all positives for a row were already seen in history, `pair_valid_mask[row]` is `False`.
+
     Preference selection priority for `rejected` (`~pos_mask & cand_valid_mask`):
       1. Implicit skips (`skip_cand_mask`, including `dt < 0.4 * dur_prev`) with highest reference logit.
-      2. High-logit popularity traps (`cand_pop >= quantile(pop_trap_quantile)` and not positive).
+      2. High-logit popularity traps (`cand_pop >= quantile(pop_trap_quantile)` over valid finite slots only).
       3. Hardest non-positive negative (highest `ref_logits` among remaining valid negatives).
     """
-    logits = ref_logits.detach().float()
+    logits = torch.nan_to_num(ref_logits.detach().float(), nan=-1e4, posinf=1e4, neginf=-1e4)
     B, C = logits.shape
     pm = pos_mask.to(device=logits.device, dtype=torch.bool)
     vm = (
@@ -278,30 +285,60 @@ def mine_dpo_preference_indices(
     pm = pm & vm
     neg_mask = vm & (~pm)
 
-    # Chosen: valid positive with lowest popularity (encouraging unseen discovery) or first valid positive
-    if cand_pop is not None:
-        cp = cand_pop.to(device=logits.device, dtype=torch.float32)
-        chosen_score = (-cp).masked_fill(~pm, -1e9)
+    if seen_cand_mask is not None:
+        seen_m = seen_cand_mask.to(device=logits.device, dtype=torch.bool)
+    elif hist_item_idx is not None and cand_item_idx is not None:
+        h_idx = hist_item_idx.to(device=logits.device, dtype=torch.long)
+        c_idx = cand_item_idx.to(device=logits.device, dtype=torch.long)
+        eq = c_idx.unsqueeze(-1) == h_idx.unsqueeze(1)
+        if hist_mask is not None:
+            eq = eq & hist_mask.to(device=logits.device, dtype=torch.bool).unsqueeze(1)
+        seen_m = eq.any(dim=-1)
     else:
-        chosen_score = logits.masked_fill(~pm, -1e9)
+        seen_m = None
+
+    unseen_pm = (pm & (~seen_m)) if seen_m is not None else pm
+
+    cp_clean: torch.Tensor | None = None
+    cp_finite: torch.Tensor | None = None
+    q_safe: torch.Tensor | None = None
+    if cand_pop is not None:
+        cp_raw = cand_pop.to(device=logits.device, dtype=torch.float32)
+        cp_finite = torch.isfinite(cp_raw) & (cp_raw >= 0.0)
+        cp_valid_for_q = vm & cp_finite
+        # Compute quantile strictly over valid, finite, non-negative slots (never padding/NaN/Inf)
+        cp_for_q = torch.where(cp_valid_for_q, cp_raw, torch.full_like(cp_raw, float("nan")))
+        q_raw = torch.nanquantile(cp_for_q, float(pop_trap_quantile), dim=-1, keepdim=True)
+        has_valid_q = cp_valid_for_q.any(dim=-1, keepdim=True) & torch.isfinite(q_raw)
+        q_safe = torch.where(has_valid_q, q_raw, torch.full_like(q_raw, float("inf")))
+
+        # Sanitize non-finite/negative cand_pop to a safe per-row upper fallback so corrupted values
+        # never win argmax as pseudo-rare tracks and chosen_pop is always strictly finite.
+        cp_zeroed = torch.where(cp_valid_for_q, torch.nan_to_num(cp_raw, nan=0.0, posinf=0.0, neginf=0.0), torch.zeros_like(cp_raw))
+        row_fallback = cp_zeroed.max(dim=-1, keepdim=True).values.clamp(min=1e-3)
+        cp_clean = torch.where(cp_finite, torch.nan_to_num(cp_raw, nan=0.0, posinf=0.0, neginf=0.0), row_fallback)
+
+    # Chosen: valid UNSEEN positive with lowest sanitized popularity (or highest ref logit if no cand_pop)
+    if cp_clean is not None:
+        chosen_score = (-cp_clean).masked_fill(~unseen_pm, -1e9)
+    else:
+        chosen_score = logits.masked_fill(~unseen_pm, -1e9)
     chosen_idx = chosen_score.argmax(dim=-1)  # (B,)
 
     # Rejected: prioritize implicit skip (+2000 boost), then high-pop trap (+1000 boost), then hardest neg
     rej_score = logits.masked_fill(~neg_mask, -1e9)
-    if cand_pop is not None:
-        cp = cand_pop.to(device=logits.device, dtype=torch.float32)
-        q_val = torch.quantile(cp, float(pop_trap_quantile), dim=-1, keepdim=True)
-        pop_trap = neg_mask & (cp >= q_val)
+    if cp_clean is not None and cp_finite is not None and q_safe is not None:
+        pop_trap = neg_mask & cp_finite & (cp_clean >= q_safe)
         rej_score = torch.where(pop_trap, logits + 1000.0, rej_score)
     if skip_cand_mask is not None:
         sm = skip_cand_mask.to(device=logits.device, dtype=torch.bool) & neg_mask
         rej_score = torch.where(sm, logits + 2000.0, rej_score)
 
     rejected_idx = rej_score.argmax(dim=-1)  # (B,)
-    pair_valid = pm.any(dim=-1) & neg_mask.any(dim=-1)
+    pair_valid = unseen_pm.any(dim=-1) & neg_mask.any(dim=-1)
     chosen_pop_out = (
-        torch.gather(cand_pop.to(device=logits.device, dtype=torch.float32), 1, chosen_idx.unsqueeze(1)).squeeze(1)
-        if cand_pop is not None
+        torch.gather(cp_clean, 1, chosen_idx.unsqueeze(1)).squeeze(1)
+        if cp_clean is not None
         else None
     )
     out: dict[str, torch.Tensor] = {
@@ -331,6 +368,12 @@ class TasteDPOForwardLossModule(nn.Module):
             p.requires_grad = False
         self.ref_model.eval()
 
+    def train(self, mode: bool = True) -> TasteDPOForwardLossModule:
+        """Keep `ref_model` permanently in `.eval()` even when `dpo_mod.train()` is called."""
+        super().train(mode)
+        self.ref_model.eval()
+        return self
+
     def forward(
         self,
         hist_audio: TrackAudioFeatures,
@@ -343,6 +386,7 @@ class TasteDPOForwardLossModule(nn.Module):
         chosen_pop: torch.Tensor | None = None,
         pair_valid_mask: torch.Tensor | None = None,
         cand_valid_mask: torch.Tensor | None = None,
+        seen_cand_mask: torch.Tensor | None = None,
         return_metrics: bool = False,
     ) -> tuple[torch.Tensor, dict[str, float]]:
         pol_out = self.policy_model(hist_audio, hist_engagement, hist_mask, cand_audio=cand_audio)
@@ -358,13 +402,23 @@ class TasteDPOForwardLossModule(nn.Module):
         ref_w = torch.gather(ref_logits, 1, c_idx).squeeze(1)
         ref_l = torch.gather(ref_logits, 1, r_idx).squeeze(1)
 
+        eff_pair_valid = pair_valid_mask
+        if seen_cand_mask is not None:
+            chosen_seen = torch.gather(
+                seen_cand_mask.to(device=pol_logits.device, dtype=torch.bool), 1, c_idx
+            ).squeeze(1)
+            if eff_pair_valid is None:
+                eff_pair_valid = ~chosen_seen
+            else:
+                eff_pair_valid = eff_pair_valid.to(device=pol_logits.device, dtype=torch.bool) & (~chosen_seen)
+
         return self.dpo_criterion(
             pol_w,
             pol_l,
             ref_w,
             ref_l,
             chosen_pop=chosen_pop,
-            pair_valid_mask=pair_valid_mask,
+            pair_valid_mask=eff_pair_valid,
             policy_logits_full=pol_logits,
             ref_logits_full=ref_logits,
             cand_valid_mask=cand_valid_mask,

@@ -421,10 +421,16 @@ def evaluate_scores_apples_to_apples(
         r6_sc = np.asarray(r6_scores, dtype=np.float64)
         r6_pm = np.asarray(r6_pos_mask, dtype=bool)
         r6_cm = np.asarray(r6_cand_mask, dtype=bool)
-        r6_m = _compute_capped_ranking_metrics(r6_sc, r6_cm, r6_pm, arts, cap=2, seed=seed + 17)
-        r6_peak = compute_null_safe_ranking_metrics(r6_sc, r6_pm, r6_cm)
-        out["r6_ndcg@20_cap2"] = float(r6_m["ndcg@20"])
-        out["r6_ndcg@20_peak"] = float(r6_peak["ndcg@20"])
+        if not bool(np.isfinite(r6_sc).all()):
+            out["nonfinite_r6_logits"] = True
+            out["r6_ndcg@20_cap2"] = 0.0
+            out["r6_ndcg@20_peak"] = 0.0
+        else:
+            r6_m = _compute_capped_ranking_metrics(r6_sc, r6_cm, r6_pm, arts, cap=2, seed=seed + 17)
+            r6_peak = compute_null_safe_ranking_metrics(r6_sc, r6_pm, r6_cm)
+            out["nonfinite_r6_logits"] = False
+            out["r6_ndcg@20_cap2"] = float(r6_m["ndcg@20"])
+            out["r6_ndcg@20_peak"] = float(r6_peak["ndcg@20"])
 
     if ultra_user_mask is not None:
         um = np.asarray(ultra_user_mask, dtype=bool)

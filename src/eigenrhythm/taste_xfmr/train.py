@@ -17,13 +17,14 @@ import copy
 import json
 import math
 import os
+import posixpath
 import random
 import tempfile
 import time
 from collections.abc import Callable
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 import numpy as np
@@ -387,6 +388,23 @@ def maybe_compile_taste_module(
 # ---------------------------------------------------------------------------
 
 
+def _slice_track_audio_leading(audio: TrackAudioFeatures, start: int, end: int) -> TrackAudioFeatures:
+    """Slice leading batch/catalog dimension `[start:end]` preserving all `encoder_v2.2` heads + `cf_emb`."""
+    return TrackAudioFeatures(
+        stream_compact=audio.stream_compact[start:end],
+        trajectory=audio.trajectory[start:end],
+        dynamics_16=audio.dynamics_16[start:end],
+        stem_active=audio.stem_active[start:end],
+        global_acoustic=(
+            audio.global_acoustic[start:end] if audio.global_acoustic is not None else None
+        ),
+        acoustic_mrl_emb=(
+            audio.acoustic_mrl_emb[start:end] if audio.acoustic_mrl_emb is not None else None
+        ),
+        cf_emb=(audio.cf_emb[start:end] if audio.cf_emb is not None else None),
+    )
+
+
 class TasteXfmrRankerPlugin:
     """`eval_harness.RankerPlugin` adapter for `UserTasteTransformer` (`fit` / `score` / `latency_ms`)."""
 
@@ -433,17 +451,7 @@ class TasteXfmrRankerPlugin:
             chunks: list[torch.Tensor] = []
             for start in range(0, n_cat, 512):
                 end = min(start + 512, n_cat)
-                sub = TrackAudioFeatures(
-                    stream_compact=cat_audio.stream_compact[start:end],
-                    trajectory=cat_audio.trajectory[start:end],
-                    dynamics_16=cat_audio.dynamics_16[start:end],
-                    stem_active=cat_audio.stem_active[start:end],
-                    global_acoustic=(
-                        cat_audio.global_acoustic[start:end]
-                        if cat_audio.global_acoustic is not None
-                        else None
-                    ),
-                ).to(device=dev, dtype=param_dtype)
+                sub = _slice_track_audio_leading(cat_audio, start, end).to(device=dev, dtype=param_dtype)
                 chunks.append(self.model.encode_candidates(sub))
             shared_cand_sec = torch.cat(chunks, dim=0)
 
@@ -454,17 +462,7 @@ class TasteXfmrRankerPlugin:
         out_rows: list[np.ndarray] = []
         for start in range(0, n_users, self.batch_size):
             end = min(start + self.batch_size, n_users)
-            ha = TrackAudioFeatures(
-                stream_compact=hist_audio.stream_compact[start:end],
-                trajectory=hist_audio.trajectory[start:end],
-                dynamics_16=hist_audio.dynamics_16[start:end],
-                stem_active=hist_audio.stem_active[start:end],
-                global_acoustic=(
-                    hist_audio.global_acoustic[start:end]
-                    if hist_audio.global_acoustic is not None
-                    else None
-                ),
-            ).to(device=dev, dtype=param_dtype)
+            ha = _slice_track_audio_leading(hist_audio, start, end).to(device=dev, dtype=param_dtype)
             he = ImplicitEngagement(
                 completion_ratio=hist_eng.completion_ratio[start:end],
                 play_count=hist_eng.play_count[start:end],
@@ -478,17 +476,7 @@ class TasteXfmrRankerPlugin:
                 res = self.model(ha, he, hm, cand_sections=shared_cand_sec)
             else:
                 assert per_user_cand is not None
-                ca = TrackAudioFeatures(
-                    stream_compact=per_user_cand.stream_compact[start:end],
-                    trajectory=per_user_cand.trajectory[start:end],
-                    dynamics_16=per_user_cand.dynamics_16[start:end],
-                    stem_active=per_user_cand.stem_active[start:end],
-                    global_acoustic=(
-                        per_user_cand.global_acoustic[start:end]
-                        if per_user_cand.global_acoustic is not None
-                        else None
-                    ),
-                ).to(device=dev, dtype=param_dtype)
+                ca = _slice_track_audio_leading(per_user_cand, start, end).to(device=dev, dtype=param_dtype)
                 res = self.model(ha, he, hm, cand_audio=ca)
             out_rows.append(res["logits"].float().cpu().numpy())
 
@@ -500,13 +488,7 @@ class TasteXfmrRankerPlugin:
         sub_ctx = dict(eval_ctx)
         ha: TrackAudioFeatures = eval_ctx["hist_audio"]
         he: ImplicitEngagement = eval_ctx["hist_engagement"]
-        sub_ctx["hist_audio"] = TrackAudioFeatures(
-            stream_compact=ha.stream_compact[:n_sub],
-            trajectory=ha.trajectory[:n_sub],
-            dynamics_16=ha.dynamics_16[:n_sub],
-            stem_active=ha.stem_active[:n_sub],
-            global_acoustic=ha.global_acoustic[:n_sub] if ha.global_acoustic is not None else None,
-        )
+        sub_ctx["hist_audio"] = _slice_track_audio_leading(ha, 0, n_sub)
         sub_ctx["hist_engagement"] = ImplicitEngagement(
             completion_ratio=he.completion_ratio[:n_sub],
             play_count=he.play_count[:n_sub],
@@ -517,13 +499,7 @@ class TasteXfmrRankerPlugin:
         sub_ctx["hist_mask"] = eval_ctx["hist_mask"][:n_sub]
         if eval_ctx.get("cand_audio") is not None:
             ca: TrackAudioFeatures = eval_ctx["cand_audio"]
-            sub_ctx["cand_audio"] = TrackAudioFeatures(
-                stream_compact=ca.stream_compact[:n_sub],
-                trajectory=ca.trajectory[:n_sub],
-                dynamics_16=ca.dynamics_16[:n_sub],
-                stem_active=ca.stem_active[:n_sub],
-                global_acoustic=ca.global_acoustic[:n_sub] if ca.global_acoustic is not None else None,
-            )
+            sub_ctx["cand_audio"] = _slice_track_audio_leading(ca, 0, n_sub)
         return measure_latency_ms(self.score, sub_ctx, n_users=n_sub, n_repeats=3)
 
 
@@ -586,18 +562,31 @@ _FORBIDDEN_P9_HF_PREFIXES: tuple[str, ...] = (
 
 
 def validate_p9_hf_ckpt_prefix(hf_ckpt_prefix: str | None) -> str:
-    """Enforce Phase 9 HF namespace isolation (never overwrite encoder_v2/wave3 prefixes)."""
-    norm = str(hf_ckpt_prefix or "").strip().strip("/")
+    """Enforce Phase 9 HF namespace isolation (rejects path traversal and reserved wave3 prefixes)."""
+    raw = str(hf_ckpt_prefix or "").strip()
+    if not raw or "\\" in raw:
+        raise ValueError(f"hf_ckpt_prefix must be a clean non-empty POSIX path prefix, got {hf_ckpt_prefix!r}")
+    norm = raw.strip("/")
     if not norm:
         raise ValueError("hf_ckpt_prefix must be a non-empty path prefix")
-    low = norm.lower()
+    raw_segments = norm.split("/")
+    if any(seg in ("", ".", "..") for seg in raw_segments) or ".." in PurePosixPath(norm).parts:
+        raise ValueError(
+            f"Refusing path traversal or non-canonical segment in hf_ckpt_prefix={hf_ckpt_prefix!r}"
+        )
+    canonical = posixpath.normpath(norm)
+    if canonical in (".", "..") or canonical.startswith("../") or canonical != norm:
+        raise ValueError(
+            f"Refusing non-canonical hf_ckpt_prefix={hf_ckpt_prefix!r} (normalized={canonical!r})"
+        )
+    low = canonical.lower()
     for bad in _FORBIDDEN_P9_HF_PREFIXES:
         if low == bad or low.startswith(f"{bad}/"):
             raise ValueError(
-                f"Refusing to write Phase 9 TasteXfmr checkpoints to reserved prefix {norm!r} "
+                f"Refusing to write Phase 9 TasteXfmr checkpoints to reserved prefix {canonical!r} "
                 f"(collides with {bad!r}); use {DEFAULT_P9_HF_CKPT_PREFIX!r}."
             )
-    return norm
+    return canonical
 
 
 def assert_state_dict_finite(
@@ -1062,8 +1051,18 @@ class PackedTasteSequenceDataset(Dataset):
             cand_valid_mask[cur] = True
             cur += 1
 
+        # Mark any candidate track already seen in the user's full or truncated causal history
+        seen_hist_set = {
+            int(it) for it in u["hist_item_idx"] if 0 <= int(it) < self.catalog.n_items
+        } | {int(it) for it in h_items[:n_h]}
+        seen_cand_mask = np.asarray(
+            [bool(cand_valid_mask[j] and int(cand_items[j]) in seen_hist_set) for j in range(C)],
+            dtype=np.bool_,
+        )
+
         return {
             "hist_audio": self.catalog.gather(h_items),
+            "hist_item_idx": torch.from_numpy(h_items),
             "hist_engagement": ImplicitEngagement(
                 completion_ratio=torch.from_numpy(h_comp),
                 play_count=torch.from_numpy(h_plays),
@@ -1077,6 +1076,7 @@ class PackedTasteSequenceDataset(Dataset):
             "pos_mask": torch.from_numpy(pos_mask),
             "cand_valid_mask": torch.from_numpy(cand_valid_mask),
             "skip_cand_mask": torch.from_numpy(skip_cand_mask),
+            "seen_cand_mask": torch.from_numpy(seen_cand_mask),
         }
 
 
@@ -1098,7 +1098,7 @@ def collate_taste_batch(samples: list[dict[str, Any]]) -> dict[str, Any]:
         )
 
     engs = [s["hist_engagement"] for s in samples]
-    return {
+    out: dict[str, Any] = {
         "hist_audio": _stack_audio("hist_audio"),
         "hist_engagement": ImplicitEngagement(
             completion_ratio=torch.stack([e.completion_ratio for e in engs], dim=0),
@@ -1114,6 +1114,11 @@ def collate_taste_batch(samples: list[dict[str, Any]]) -> dict[str, Any]:
         "cand_valid_mask": torch.stack([s["cand_valid_mask"] for s in samples], dim=0),
         "skip_cand_mask": torch.stack([s["skip_cand_mask"] for s in samples], dim=0),
     }
+    if "hist_item_idx" in samples[0]:
+        out["hist_item_idx"] = torch.stack([s["hist_item_idx"] for s in samples], dim=0)
+    if "seen_cand_mask" in samples[0]:
+        out["seen_cand_mask"] = torch.stack([s["seen_cand_mask"] for s in samples], dim=0)
+    return out
 
 
 def _move_batch_to_device(batch: dict[str, Any], device: torch.device) -> dict[str, Any]:
