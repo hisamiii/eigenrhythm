@@ -214,10 +214,10 @@ def maybe_compile_model(
     model: EncoderV2Base,
     *,
     enable_compile: bool = True,
-    compile_mode: str = "max-autotune",
+    compile_mode: str = "default",
     device: torch.device,
 ) -> tuple[Any, dict[str, Any]]:
-    """Compile model with `torch.compile(mode="max-autotune")` on CUDA (safe fallback on CPU)."""
+    """Compile model with `torch.compile(mode=compile_mode, dynamic=False)` on CUDA (safe fallback on CPU)."""
     info: dict[str, Any] = {"requested": bool(enable_compile), "enabled": False, "mode": compile_mode}
     if not enable_compile:
         info["reason"] = "disabled"
@@ -226,7 +226,7 @@ def maybe_compile_model(
         info["reason"] = "skipped_on_cpu"
         return model, info
     try:
-        compiled = torch.compile(model, mode=compile_mode)
+        compiled = torch.compile(model, mode=compile_mode, dynamic=False)
         info["enabled"] = True
         info["reason"] = "compiled"
         return compiled, info
@@ -2774,7 +2774,7 @@ class TrainV2Config:
     grad_clip: float = 1.0
     ema_decay: float = 0.999
     use_compile: bool = True
-    compile_mode: str = "max-autotune"
+    compile_mode: str = "default"
     use_fp8: bool = False
     use_mastering_aug: bool = True
     # Zero-leakage Stage-1 train/val split, scaling subsampling & TeacherWhitener
@@ -3243,8 +3243,14 @@ def run_production_training(
     torch.manual_seed(int(tcfg.seed))
     np.random.seed(int(tcfg.seed))
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    if device.type == "cuda" and getattr(torch.version, "hip", None) is not None:
-        torch.backends.cudnn.enabled = False
+    if device.type == "cuda":
+        if getattr(torch.version, "hip", None) is not None:
+            torch.backends.cudnn.enabled = False
+        else:
+            torch.set_float32_matmul_precision("high")
+            torch.backends.cuda.matmul.allow_tf32 = True
+            torch.backends.cudnn.allow_tf32 = True
+            torch.backends.cudnn.benchmark = True
     gpu_name = torch.cuda.get_device_name(0) if device.type == "cuda" else "CPU"
     vram_gb = (
         torch.cuda.get_device_properties(0).total_memory / (1024.0 ** 3)
@@ -3259,6 +3265,10 @@ def run_production_training(
     seq_len = (n_samples // 250) // 6
 
     model = build_model_from_train_cfg(tcfg, model_cfg=model_cfg).to(device)
+    if device.type == "cuda" and getattr(torch.version, "hip", None) is None:
+        for _m in model.stem.modules():
+            if isinstance(_m, torch.nn.Conv2d):
+                _m.to(memory_format=torch.channels_last)
     fp8_info = maybe_enable_torchao_fp8(model, use_fp8=tcfg.use_fp8, device=device)
     model_exec, compile_info = maybe_compile_model(
         model, enable_compile=tcfg.use_compile, compile_mode=tcfg.compile_mode, device=device
@@ -3267,6 +3277,10 @@ def run_production_training(
     pf_report: dict[str, Any] = {"skipped": True, "reason": "stage2_only"}
     last_s1: dict[str, float] = {}
     val_s1: dict[str, float] = {}
+    stage1_wall_s: float | None = None
+    stage2_wall_s: float | None = None
+    stage1_history: list[dict[str, Any]] = []
+    stage2_history: list[dict[str, Any]] = []
     whitener_info: dict[str, Any] = {"enabled": False}
     audio_cache_info: dict[str, Any] = {}
     stage2_cache_info: dict[str, Any] = {}
@@ -3609,8 +3623,24 @@ def run_production_training(
             blocklist_paths=resolved_bls,
             report_path=work_d / "preflight_report.json",
         )
+        mfu_chk = pf_report.get("checks", {}).get("mfu_gate", {})
+        log.info(
+            "PREFLIGHT PASSED: gpu=%s B=%d mfu=%.2f%% (%.2f/%.2f TFLOPS, %.2f ms/step, compile=%s)",
+            gpu_name,
+            B,
+            float(mfu_chk.get("measured_mfu_pct", 0.0)),
+            float(mfu_chk.get("achieved_tflops", 0.0)),
+            float(mfu_chk.get("peak_tflops", 0.0)),
+            float(mfu_chk.get("ms_per_step", 0.0)),
+            compile_info.get("mode") if compile_info.get("enabled") else "eager",
+        )
+        if tcfg.push_checkpoints_to_hf and (work_d / "preflight_report.json").is_file():
+            push_checkpoint_to_hf(work_d / "preflight_report.json", tcfg.hf_repo, tcfg.hf_ckpt_prefix)
 
         # Stage-1 training loop
+        s1_t0 = time.perf_counter()
+        s1_log_t0 = s1_t0
+        s1_log_steps = 0
         for step in range(start_step, int(tcfg.total_steps_stage1)):
             dr = compute_active_drop_ratio(
                 step, tcfg.total_steps_stage1, tcfg.drop_ratio, unmasked_tail_frac=tcfg.unmasked_tail_frac
@@ -3632,20 +3662,53 @@ def run_production_training(
                 grad_clip=tcfg.grad_clip,
                 amp_dtype=torch.bfloat16 if device.type == "cuda" else None,
             )
-            if (step + 1) % int(tcfg.ckpt_every_steps) == 0:
+            s1_log_steps += 1
+            step_num = step + 1
+            if step_num == 1 or step_num % 500 == 0 or step_num == int(tcfg.total_steps_stage1):
+                now_t = time.perf_counter()
+                dt_win = max(1e-6, now_t - s1_log_t0)
+                ms_step = 1000.0 * dt_win / max(1, s1_log_steps)
+                el_s = now_t - s1_t0
+                rem_steps = int(tcfg.total_steps_stage1) - step_num
+                eta_min = (rem_steps * ms_step / 1000.0) / 60.0
+                log.info(
+                    "STAGE1 step=%d/%d loss=%.4f dr=%.2f tail=%s ms/step=%.1f elapsed=%.1fm eta=%.1fm",
+                    step_num,
+                    int(tcfg.total_steps_stage1),
+                    float(last_s1.get("loss_total", float("nan"))),
+                    float(dr),
+                    bool(in_tail),
+                    ms_step,
+                    el_s / 60.0,
+                    eta_min,
+                )
+                stage1_history.append({
+                    "step": step_num,
+                    "loss_total": round(float(last_s1.get("loss_total", float("nan"))), 6),
+                    "drop_ratio": float(dr),
+                    "in_tail": bool(in_tail),
+                    "ms_per_step": round(ms_step, 2),
+                    "elapsed_s": round(el_s, 1),
+                })
+                s1_log_t0 = now_t
+                s1_log_steps = 0
+            if step_num % int(tcfg.ckpt_every_steps) == 0:
                 cp = save_v2_checkpoint(
-                    work_d / f"stage1_step_{step + 1:06d}.pt",
+                    work_d / f"stage1_step_{step_num:06d}.pt",
                     model=model,
                     optimizer=opt1,
                     scheduler=sched1,
                     criterion=crit1,
                     ema=ema,
-                    step=step + 1,
+                    step=step_num,
                     stage="stage1",
                     extra=whitener_extra,
                 )
                 if tcfg.push_checkpoints_to_hf:
                     push_checkpoint_to_hf(cp, tcfg.hf_repo, tcfg.hf_ckpt_prefix)
+
+        stage1_wall_s = round(time.perf_counter() - s1_t0, 2)
+        log.info("STAGE1 DONE in %.1fm (%.1fs), last_loss=%.4f", stage1_wall_s / 60.0, stage1_wall_s, float(last_s1.get("loss_total", float("nan"))))
 
         # Stage-1 validation evaluation using the SAME train-fitted TeacherWhitener (zero val refit!)
         if val_s1_indices:
@@ -3875,6 +3938,9 @@ def run_production_training(
         )
         s2_prefetch = AsyncCUDAPrefetcher(s2_loader, device)
 
+        s2_t0 = time.perf_counter()
+        s2_log_t0 = s2_t0
+        s2_log_steps = 0
         for step in range(int(tcfg.total_steps_stage2)):
             batch_p = s2_prefetch.next_batch()
             if "feats_a" in batch_p and "aux_a" in batch_p:
@@ -3903,23 +3969,50 @@ def run_production_training(
                 grad_clip=tcfg.grad_clip,
                 amp_dtype=torch.bfloat16 if device.type == "cuda" else None,
             )
-            if (step + 1) % int(tcfg.ckpt_every_steps) == 0:
+            s2_log_steps += 1
+            s2_step_num = step + 1
+            if s2_step_num == 1 or s2_step_num % 500 == 0 or s2_step_num == int(tcfg.total_steps_stage2):
+                now_t = time.perf_counter()
+                dt_win = max(1e-6, now_t - s2_log_t0)
+                ms_step = 1000.0 * dt_win / max(1, s2_log_steps)
+                el_s = now_t - s2_t0
+                eta_min = ((int(tcfg.total_steps_stage2) - s2_step_num) * ms_step / 1000.0) / 60.0
+                log.info(
+                    "STAGE2 step=%d/%d loss=%.4f ms/step=%.1f elapsed=%.1fm eta=%.1fm",
+                    s2_step_num,
+                    int(tcfg.total_steps_stage2),
+                    float(last_s2.get("loss_total", float("nan"))),
+                    ms_step,
+                    el_s / 60.0,
+                    eta_min,
+                )
+                stage2_history.append({
+                    "step": s2_step_num,
+                    "loss_total": round(float(last_s2.get("loss_total", float("nan"))), 6),
+                    "ms_per_step": round(ms_step, 2),
+                    "elapsed_s": round(el_s, 1),
+                })
+                s2_log_t0 = now_t
+                s2_log_steps = 0
+            if s2_step_num % int(tcfg.ckpt_every_steps) == 0:
                 cp2 = save_v2_checkpoint(
-                    work_d / f"stage2_step_{step + 1:06d}.pt",
+                    work_d / f"stage2_step_{s2_step_num:06d}.pt",
                     model=model,
                     optimizer=opt2,
                     scheduler=sched2,
                     criterion=crit2,
-                    step=step + 1,
+                    step=s2_step_num,
                     stage="stage2",
                 )
                 if tcfg.push_checkpoints_to_hf:
                     push_checkpoint_to_hf(cp2, tcfg.hf_repo, tcfg.hf_ckpt_prefix)
 
+        stage2_wall_s = round(time.perf_counter() - s2_t0, 2)
         del s2_prefetch, s2_loader
         s2_audio_ds.close_worker_handles()
 
         invariance_diffs = verify_stage2_acoustic_invariance(model, s1_before, f_probe, a_probe)
+        log.info("STAGE2 DONE in %.1fm (%.1fs), last_loss=%.4f, invariance=%s", stage2_wall_s / 60.0, stage2_wall_s, float(last_s2.get("loss_total", float("nan"))), invariance_diffs)
         s2_final = save_v2_checkpoint(
             work_d / "stage2_final.pt",
             model=model,
@@ -3933,18 +4026,27 @@ def run_production_training(
         if tcfg.push_checkpoints_to_hf:
             push_checkpoint_to_hf(s2_final, tcfg.hf_repo, tcfg.hf_ckpt_prefix)
 
-    return {
+    result_payload = {
         "preflight": pf_report,
         "fp8": fp8_info,
         "compile": compile_info,
         "audio_cache": audio_cache_info,
         "stage2_cache": stage2_cache_info,
         "teacher_whitener": whitener_info,
+        "stage1_wall_s": stage1_wall_s,
         "stage1_last": last_s1,
         "stage1_val": val_s1,
+        "stage1_history": stage1_history,
+        "stage2_wall_s": stage2_wall_s,
         "stage2_last": last_s2,
+        "stage2_history": stage2_history,
         "stage2_invariance_diffs": invariance_diffs,
     }
+    metrics_path = work_d / "training_metrics.json"
+    metrics_path.write_text(json.dumps(result_payload, indent=2), encoding="utf-8")
+    if tcfg.push_checkpoints_to_hf:
+        push_checkpoint_to_hf(metrics_path, tcfg.hf_repo, tcfg.hf_ckpt_prefix)
+    return result_payload
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:

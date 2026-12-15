@@ -222,8 +222,12 @@ class DiffV2Attention(nn.Module):
             out = torch.matmul(attn, v)
         else:
             drop_p = self.dropout if self.training else 0.0
-            o1 = F.scaled_dot_product_attention(q1, k1, v, dropout_p=drop_p, is_causal=False)
-            o2 = F.scaled_dot_product_attention(q2, k2, v, dropout_p=drop_p, is_causal=False)
+            # Batch (q1, q2) into a single fused SDPA call (12 vs 24 kernel launches/step; identical math)
+            q12 = torch.cat([q1, q2], dim=1)
+            k12 = torch.cat([k1, k2], dim=1)
+            v12 = torch.cat([v, v], dim=1)
+            o12 = F.scaled_dot_product_attention(q12, k12, v12, dropout_p=drop_p, is_causal=False)
+            o1, o2 = o12.chunk(2, dim=1)
             out = o1 - lam * o2
 
         out = out.transpose(1, 2).reshape(B, T, D)

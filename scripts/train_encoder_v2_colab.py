@@ -144,7 +144,7 @@ def _build_remote_train_script(dcfg: TrainColabConfig) -> str:
         worker_args.append(f'  --resume-from "{dcfg.resume_from}"')
     if dcfg.use_fp8:
         worker_args.append("  --use-fp8")
-    worker_cmd = f'python3 "{REMOTE}/scripts/w3_train_worker.py" \\\n' + " \\\n".join(worker_args)
+    worker_cmd = f'python3 -u "{REMOTE}/scripts/w3_train_worker.py" \\\n' + " \\\n".join(worker_args)
 
     return f"""#!/usr/bin/env bash
 set -euo pipefail

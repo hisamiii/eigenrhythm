@@ -974,10 +974,12 @@ def stage1_v2_train_step(
     with torch.amp.autocast(device_type=dev_type, dtype=amp_dtype or torch.bfloat16, enabled=use_amp):
         if feats is not None and aux_stats is not None:
             f_in = spec_aug(feats) if spec_aug is not None else feats
-            out = model.forward_features(f_in, aux_stats, return_teacher=True)
+            # Call through `model(...)` (NOT `model.forward_features(...)`) so `torch.compile`
+            # `OptimizedModule.__call__` actually executes compiled graphs; skip unused CF branch in Stage-1.
+            out = model(feats=f_in, aux_stats=aux_stats, return_teacher=True, include_cf=False)
         else:
             assert audio is not None
-            out = model(audio, return_teacher=True)
+            out = model(audio, return_teacher=True, include_cf=False)
         loss, metrics = criterion(out, targets)
 
     loss.backward()
