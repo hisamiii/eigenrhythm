@@ -43,10 +43,13 @@ from eigenrhythm.encoder_v2.backbone import apply_rope_indexed
 
 @dataclass
 class TrackAudioFeatures:
-    """Raw `encoder_v2_base` audio representation for history tracks or candidate tracks.
+    """Raw `encoder_v2` / `encoder_v2.2` audio representation for history or candidate tracks.
 
     Leading batch/sequence dimensions `(*lead)` can be `(B, T)` for user histories,
     `(B, C)` for per-user candidate pools, `(C,)` for a shared catalog, or `(N,)` for tracks.
+    Supports all 8 `encoder_v2.2` acoustic heads (`stream_compact`, `stem_active`, `dynamics_16`,
+    `trajectory`, `mulan_emb`+`clap2_emb`+`mert_emb` in `global_acoustic`, and `acoustic_mrl_emb`)
+    plus optional Stage-2 `cf_emb` (omitted / zeroed in `0%-CF` mode).
     Contract: `dynamics_16[..., 8]` is strictly `mix_db`.
     """
 
@@ -54,7 +57,9 @@ class TrackAudioFeatures:
     trajectory: torch.Tensor  # (*lead, K)
     dynamics_16: torch.Tensor  # (*lead, 16) with [..., 8] == mix_db
     stem_active: torch.Tensor  # (*lead, K, 4)
-    global_acoustic: torch.Tensor | None = None  # optional (*lead, D_glob)
+    global_acoustic: torch.Tensor | None = None  # optional (*lead, D_glob) e.g. mulan+clap2+mert (1536)
+    acoustic_mrl_emb: torch.Tensor | None = None  # optional (*lead, 256) encoder_v2.2 MRL acoustic head
+    cf_emb: torch.Tensor | None = None  # optional (*lead, 256) Stage-2 CF head (None in 0%-CF mode)
 
     @property
     def lead_shape(self) -> tuple[int, ...]:
@@ -75,6 +80,28 @@ class TrackAudioFeatures:
                 if self.global_acoustic is not None
                 else None
             ),
+            acoustic_mrl_emb=(
+                self.acoustic_mrl_emb.to(device=device, dtype=dtype)
+                if self.acoustic_mrl_emb is not None
+                else None
+            ),
+            cf_emb=(
+                self.cf_emb.to(device=device, dtype=dtype)
+                if self.cf_emb is not None
+                else None
+            ),
+        )
+
+    def with_cf_zeroed(self) -> TrackAudioFeatures:
+        """Return a shallow view with `cf_emb=None` for strict `0%-CF` pure-audio scoring."""
+        return TrackAudioFeatures(
+            stream_compact=self.stream_compact,
+            trajectory=self.trajectory,
+            dynamics_16=self.dynamics_16,
+            stem_active=self.stem_active,
+            global_acoustic=self.global_acoustic,
+            acoustic_mrl_emb=self.acoustic_mrl_emb,
+            cf_emb=None,
         )
 
     def gather_leading(self, indices: torch.Tensor) -> TrackAudioFeatures:
@@ -88,6 +115,12 @@ class TrackAudioFeatures:
             global_acoustic=(
                 self.global_acoustic[idx] if self.global_acoustic is not None else None
             ),
+            acoustic_mrl_emb=(
+                self.acoustic_mrl_emb[idx] if self.acoustic_mrl_emb is not None else None
+            ),
+            cf_emb=(
+                self.cf_emb[idx] if self.cf_emb is not None else None
+            ),
         )
 
     @classmethod
@@ -96,6 +129,8 @@ class TrackAudioFeatures:
         outputs: dict[str, torch.Tensor],
         *,
         include_global_heads: bool = False,
+        include_acoustic_mrl: bool = False,
+        include_cf: bool = False,
     ) -> TrackAudioFeatures:
         """Build directly from `EncoderV2Base.forward_features(...)` output dictionary."""
         glob: torch.Tensor | None = None
@@ -107,12 +142,16 @@ class TrackAudioFeatures:
             ]
             if parts:
                 glob = torch.cat(parts, dim=-1)
+        mrl = outputs.get("acoustic_mrl_emb") if include_acoustic_mrl else None
+        cf = outputs.get("cf_emb") if include_cf else None
         return cls(
             stream_compact=outputs["stream_compact"],
             trajectory=outputs["trajectory"],
             dynamics_16=outputs["dynamics_16"],
             stem_active=outputs["stem_active"],
             global_acoustic=glob,
+            acoustic_mrl_emb=mrl,
+            cf_emb=cf,
         )
 
 
@@ -145,7 +184,7 @@ class TasteXfmrConfig:
     """Configuration for the 10M (`base`) and ~40-50M (`large`) User-Taste Transformer."""
 
     preset: str = "base"
-    # Raw encoder_v2_base feature contract
+    # Raw encoder_v2 / encoder_v2.2 feature contract
     n_streams: int = 5
     temporal_k: int = 6
     compact_dim: int = 256
@@ -153,6 +192,9 @@ class TasteXfmrConfig:
     dynamics_dim: int = 16
     n_stems_gate: int = 4
     global_acoustic_dim: int = 0
+    acoustic_mrl_dim: int = 0
+    cf_dim: int = 0
+    cf_dropout_prob: float = 0.0
 
     # Backbone dimensions (defaults aligned 1:1 with `TasteXfmrConfig.base()`, 10.27M params)
     d_model: int = 320
@@ -218,6 +260,30 @@ class TasteXfmrConfig:
             raise ValueError(f"session_ema_decay must be in (0, 1], got {self.session_ema_decay}")
         if not (0.0 < float(self.island_ema_decay) <= 1.0):
             raise ValueError(f"island_ema_decay must be in (0, 1], got {self.island_ema_decay}")
+        if int(self.acoustic_mrl_dim) < 0 or int(self.cf_dim) < 0:
+            raise ValueError("acoustic_mrl_dim and cf_dim must be >= 0")
+        if not (0.0 <= float(self.cf_dropout_prob) <= 1.0):
+            raise ValueError(f"cf_dropout_prob must be in [0, 1], got {self.cf_dropout_prob}")
+
+    @classmethod
+    def small(cls, **overrides: Any) -> TasteXfmrConfig:
+        """~10-17M-parameter preset (64-aligned Tensor Core dims, Phase 3 small tier)."""
+        params: dict[str, Any] = dict(
+            preset="small",
+            d_model=320,
+            d_section=256,
+            n_heads=5,
+            n_kv_heads=5,
+            ffn_dim=896,
+            n_layers=3,
+            n_pos_cross_layers=2,
+            n_neg_cross_layers=1,
+            n_pos_queries=8,
+            n_neg_queries=4,
+            dropout=0.1,
+        )
+        params.update(overrides)
+        return cls(**params)
 
     @classmethod
     def base(cls, **overrides: Any) -> TasteXfmrConfig:
@@ -230,6 +296,26 @@ class TasteXfmrConfig:
             n_kv_heads=5,
             ffn_dim=896,
             n_layers=3,
+            n_pos_cross_layers=2,
+            n_neg_cross_layers=1,
+            n_pos_queries=8,
+            n_neg_queries=4,
+            dropout=0.1,
+        )
+        params.update(overrides)
+        return cls(**params)
+
+    @classmethod
+    def medium(cls, **overrides: Any) -> TasteXfmrConfig:
+        """~24-26M-parameter preset (64-aligned Tensor Core dims, upper 10M-30M tier)."""
+        params: dict[str, Any] = dict(
+            preset="medium",
+            d_model=448,
+            d_section=256,
+            n_heads=7,
+            n_kv_heads=7,
+            ffn_dim=1152,
+            n_layers=5,
             n_pos_cross_layers=2,
             n_neg_cross_layers=1,
             n_pos_queries=8,
@@ -280,15 +366,40 @@ class TasteXfmrConfig:
         return cls(**params)
 
     @classmethod
+    def with_v22_heads(
+        cls,
+        preset: str = "base",
+        *,
+        include_cf: bool = True,
+        cf_dropout_prob: float = 0.25,
+        **overrides: Any,
+    ) -> TasteXfmrConfig:
+        """Build a preset wired for all 8 `encoder_v2.2` acoustic heads + optional Stage-2 `cf_emb`."""
+        v22_defaults: dict[str, Any] = dict(
+            global_acoustic_dim=1536,  # mulan_emb (512) + clap2_emb (512) + mert_emb (512)
+            acoustic_mrl_dim=256,  # acoustic_mrl_emb (256)
+            cf_dim=256 if include_cf else 0,
+            cf_dropout_prob=float(cf_dropout_prob) if include_cf else 0.0,
+        )
+        v22_defaults.update(overrides)
+        return cls.from_preset(preset, **v22_defaults)
+
+    @classmethod
     def from_preset(cls, name: str, **overrides: Any) -> TasteXfmrConfig:
         key = str(name).strip().lower()
+        if key == "small":
+            return cls.small(**overrides)
         if key == "base":
             return cls.base(**overrides)
+        if key == "medium":
+            return cls.medium(**overrides)
         if key == "large":
             return cls.large(**overrides)
         if key == "tiny":
             return cls.tiny(**overrides)
-        raise ValueError(f"Unknown TasteXfmrConfig preset {name!r}; expected 'base', 'large', or 'tiny'")
+        raise ValueError(
+            f"Unknown TasteXfmrConfig preset {name!r}; expected 'tiny', 'small', 'base', 'medium', or 'large'"
+        )
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -373,11 +484,10 @@ class CausalDiffV2Attention(nn.Module):
         # Allow attending to key j iff j <= i and key j is valid.
         key_ok = valid_mask.to(device=device, dtype=torch.bool)  # (B, T)
         allowed = tril.unsqueeze(0) & key_ok.unsqueeze(1)  # (B, T, T)
-        # Prevent all-False rows (which yield NaN in softmax) by allowing self-diagonal when empty.
+        # Prevent all-False rows (which yield NaN in softmax) by allowing self-diagonal when empty (branchless).
         empty_row = ~allowed.any(dim=-1)  # (B, T)
-        if empty_row.any():
-            eye = torch.eye(T, device=device, dtype=torch.bool).unsqueeze(0)
-            allowed = allowed | (empty_row.unsqueeze(-1) & eye)
+        eye = torch.eye(T, device=device, dtype=torch.bool).unsqueeze(0)
+        allowed = allowed | (empty_row.unsqueeze(-1) & eye)
         return allowed.unsqueeze(1)  # (B, 1, T, T)
 
     def forward(
@@ -519,9 +629,10 @@ class CrossDiffV2Attention(nn.Module):
         if kv_valid_mask is not None:
             kv_ok = kv_valid_mask.to(device=q_in.device, dtype=torch.bool)
             has_any = kv_ok.any(dim=-1)  # (B,)
-            safe_ok = kv_ok.clone()
-            if (~has_any).any():
-                safe_ok[~has_any, 0] = True
+            # Branchless fallback: unmask index 0 on empty rows to keep SDPA finite (output is zeroed below).
+            s0_force = torch.zeros_like(kv_ok)
+            s0_force[:, 0] = ~has_any
+            safe_ok = kv_ok | s0_force
             if kv_bias is not None:
                 # Float additive mask: 0 where allowed, large negative where masked.
                 neg_inf = torch.finfo(q1.dtype).min / 4.0
@@ -695,9 +806,9 @@ def pool_track_section_vectors(
                 f"section_valid_mask shape must be {tuple(sec.shape[:-1])}, got {tuple(vm.shape)}"
             )
         has_any = vm.any(dim=-1)
-        if (~has_any).any():
-            vm = vm.clone()
-            vm[..., 0] = vm[..., 0] | (~has_any)
+        k0_force = torch.zeros_like(vm)
+        k0_force[..., 0] = ~has_any
+        vm = vm | k0_force
         sec_masked = sec.masked_fill(~vm.unsqueeze(-1), 0.0)
         denom = vm.float().sum(dim=-1, keepdim=True).clamp(min=1.0)
         pooled = sec_masked.sum(dim=-2) / denom
@@ -932,6 +1043,9 @@ class RawAudioSectionTokenizer(nn.Module):
         self.trajectory_dim = int(cfg.trajectory_dim)
         self.n_stems_gate = int(cfg.n_stems_gate)
         self.global_acoustic_dim = int(cfg.global_acoustic_dim)
+        self.acoustic_mrl_dim = int(cfg.acoustic_mrl_dim)
+        self.cf_dim = int(cfg.cf_dim)
+        self.cf_dropout_prob = float(cfg.cf_dropout_prob)
 
         raw_sec_dim = (
             self.n_streams * self.compact_dim
@@ -940,6 +1054,8 @@ class RawAudioSectionTokenizer(nn.Module):
             + 1  # section-indexed trajectory scalar (or 0 when k >= trajectory_dim)
             + self.dynamics_dim
             + self.global_acoustic_dim
+            + self.acoustic_mrl_dim
+            + self.cf_dim
         )
         self.sec_in_norm = RMSNorm(raw_sec_dim)
         self.sec_proj = nn.Sequential(
@@ -1022,9 +1138,9 @@ class RawAudioSectionTokenizer(nn.Module):
                 )
             valid_f = section_valid_mask.to(device=sc.device, dtype=torch.bool).reshape(flat_n, K)
             has_any = valid_f.any(dim=-1)
-            if (~has_any).any():
-                valid_f = valid_f.clone()
-                valid_f[~has_any, 0] = True
+            k0_force = torch.zeros_like(valid_f)
+            k0_force[:, 0] = ~has_any
+            valid_f = valid_f | k0_force
 
         sc_f = sc.reshape(flat_n, self.n_streams, K, self.compact_dim)
         sa_f = sa.reshape(flat_n, K, self.n_stems_gate).clamp(0.0, 1.0)
@@ -1057,6 +1173,32 @@ class RawAudioSectionTokenizer(nn.Module):
             else:
                 g_f = audio.global_acoustic.reshape(flat_n, self.global_acoustic_dim)
             parts.append(g_f.unsqueeze(1).expand(flat_n, K, self.global_acoustic_dim))
+        if self.acoustic_mrl_dim > 0:
+            if audio.acoustic_mrl_emb is None:
+                m_f = torch.zeros(
+                    (flat_n, self.acoustic_mrl_dim),
+                    device=sc.device,
+                    dtype=sc.dtype,
+                )
+            else:
+                m_f = audio.acoustic_mrl_emb.reshape(flat_n, self.acoustic_mrl_dim)
+            parts.append(m_f.unsqueeze(1).expand(flat_n, K, self.acoustic_mrl_dim))
+        if self.cf_dim > 0:
+            if audio.cf_emb is None:
+                cf_f = torch.zeros(
+                    (flat_n, self.cf_dim),
+                    device=sc.device,
+                    dtype=sc.dtype,
+                )
+            else:
+                cf_f = audio.cf_emb.reshape(flat_n, self.cf_dim)
+                if self.training and self.cf_dropout_prob > 0.0:
+                    keep = (
+                        torch.rand((flat_n, 1), device=sc.device, dtype=torch.float32)
+                        >= self.cf_dropout_prob
+                    ).to(dtype=cf_f.dtype)
+                    cf_f = cf_f * keep
+            parts.append(cf_f.unsqueeze(1).expand(flat_n, K, self.cf_dim))
 
         raw_sec = torch.cat(parts, dim=-1)
         sec_h = self.sec_proj(self.sec_in_norm(raw_sec))
@@ -1799,6 +1941,16 @@ class UserTasteTransformer(nn.Module):
                         if train_catalog_audio.global_acoustic is not None
                         else None
                     ),
+                    acoustic_mrl_emb=(
+                        train_catalog_audio.acoustic_mrl_emb[start:end]
+                        if train_catalog_audio.acoustic_mrl_emb is not None
+                        else None
+                    ),
+                    cf_emb=(
+                        train_catalog_audio.cf_emb[start:end]
+                        if train_catalog_audio.cf_emb is not None
+                        else None
+                    ),
                 ).to(device=dev, dtype=param_dtype)
                 sec_tok = self.encode_candidates(sub)
                 track_vecs = pool_track_section_vectors(sec_tok, section_valid_mask=None)
@@ -1897,6 +2049,16 @@ class UserTasteTransformer(nn.Module):
                 global_acoustic=(
                     hist_audio.global_acoustic[:, :p]
                     if hist_audio.global_acoustic is not None
+                    else None
+                ),
+                acoustic_mrl_emb=(
+                    hist_audio.acoustic_mrl_emb[:, :p]
+                    if hist_audio.acoustic_mrl_emb is not None
+                    else None
+                ),
+                cf_emb=(
+                    hist_audio.cf_emb[:, :p]
+                    if hist_audio.cf_emb is not None
                     else None
                 ),
             )
@@ -2183,11 +2345,15 @@ class AudioToTasteBridge(nn.Module):
         unfreeze_top_n: int = 0,
         unfreeze_readout_heads: bool = True,
         include_global_heads: bool = False,
+        include_acoustic_mrl: bool = False,
+        include_cf: bool = False,
     ):
         super().__init__()
         self.audio_encoder = audio_encoder
         self.taste_model = taste_model
         self.include_global_heads = bool(include_global_heads)
+        self.include_acoustic_mrl = bool(include_acoustic_mrl)
+        self.include_cf = bool(include_cf)
         self.finetune_report = configure_end_to_end_finetuning(
             self.audio_encoder,
             unfreeze_top_n=unfreeze_top_n,
@@ -2220,7 +2386,10 @@ class AudioToTasteBridge(nn.Module):
             out = _call()
 
         taf = TrackAudioFeatures.from_encoder_v2_outputs(
-            out, include_global_heads=self.include_global_heads
+            out,
+            include_global_heads=self.include_global_heads,
+            include_acoustic_mrl=self.include_acoustic_mrl,
+            include_cf=self.include_cf,
         )
         return TrackAudioFeatures(
             stream_compact=taf.stream_compact.reshape(*lead, *taf.stream_compact.shape[1:]),
@@ -2230,6 +2399,16 @@ class AudioToTasteBridge(nn.Module):
             global_acoustic=(
                 taf.global_acoustic.reshape(*lead, *taf.global_acoustic.shape[1:])
                 if taf.global_acoustic is not None
+                else None
+            ),
+            acoustic_mrl_emb=(
+                taf.acoustic_mrl_emb.reshape(*lead, *taf.acoustic_mrl_emb.shape[1:])
+                if taf.acoustic_mrl_emb is not None
+                else None
+            ),
+            cf_emb=(
+                taf.cf_emb.reshape(*lead, *taf.cf_emb.shape[1:])
+                if taf.cf_emb is not None
                 else None
             ),
         )

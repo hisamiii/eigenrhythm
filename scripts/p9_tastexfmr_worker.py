@@ -1,0 +1,627 @@
+#!/usr/bin/env python3
+"""Production Phase 3 Training Worker for `#581` `UserTasteTransformer` (SFT + Flag-Gated Phase 3b DPO).
+
+Designed to run immediately once `encoder_v2.2` finishes & passes eval, training `UserTasteTransformer`
+(`small` / `base` / `medium` `10M-30M` params) on frozen `encoder_v2.2` track embeddings (all 8 acoustic
+heads including `acoustic_mrl_emb` + `cf_emb` + `CrucibleSessionScoringHead` + `SkipVetoHead`) across
+`290k+` clean zero-leakage users.
+
+Production invariants (aligned with `scripts/w3_train_worker.py` & `AGENTS.md`):
+  1. **Zero-sync `torch.compile(mode="default")`**: fused single-graph `TasteForwardLossModule`
+     with `0` Dynamo graph breaks, `0` per-step `.item()` GPU->CPU syncs on non-log steps,
+     `AdamW(fused=True)` on CUDA, and vectorized `_foreach_lerp_` EMA (`TasteModelEMA`).
+  2. **Fail-closed NaN/Inf guards**: checks accumulated loss finiteness periodically, checks
+     loss & grad-norm finiteness on log steps before `opt.step()`, and verifies every tensor in
+     `model_state` + `ema_state` is strictly finite BEFORE atomic checkpoint write or HF upload.
+  3. **Fail-closed preflight MFU / neural health / resume / zero-leakage gate** before training.
+  4. **Disjoint held-out user validation**: reports `bits_per_play`, `bits_saved_vs_uniform`,
+     `bits_saved_vs_pop`, `NDCG@20`, `Hit@20`, `Recall@100`, `MRR`, and `ROC-AUC` with exact
+     null-sanity midpoint / tie-group expectation so collapsed or NaN models can NEVER score `1.0`.
+  5. **Flag-gated Phase 3b offline discovery-RL / DPO stage (`--enable-dpo`, OFF by default)**:
+     refines converged SFT `TasteXfmr` on `(chosen = unseen completed tracks, rejected = implicit
+     skips dt < 0.4 * dur_prev / high-logit popularity traps / hard negatives)` with KL anchoring
+     to the frozen SFT model and inverse-popularity novelty weighting.
+  6. **Isolated HF namespace**: defaults to `hisamiii/eigenrhythm-cache/p9_tastexfmr_checkpoints/`
+     and rejects reserved `wave3_v2*` prefixes.
+  7. **0-CU / 0-GPU / 0-HF `--dry-run`**: validates preset, param count, zero item-ID tables,
+     HF prefix isolation, compile/DPO plans, and prints JSON summary without touching GPU or HF.
+"""
+
+from __future__ import annotations
+
+import argparse
+import copy
+import json
+import logging
+import math
+import random
+from contextlib import nullcontext
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import torch
+from torch.utils.data import DataLoader
+
+from eigenrhythm.taste_xfmr.dpo import (
+    TasteDPOForwardLossModule,
+    TasteXfmrDPOConfig,
+    TasteXfmrDPOLoss,
+    mine_dpo_preference_indices,
+)
+from eigenrhythm.taste_xfmr.model import TasteXfmrConfig, UserTasteTransformer
+from eigenrhythm.taste_xfmr.train import (
+    DEFAULT_P9_HF_CKPT_PREFIX,
+    CatalogAudioStore,
+    TasteLossConfig,
+    TasteModelEMA,
+    TastePreflightConfig,
+    TasteTrainConfig,
+    _move_batch_to_device,
+    build_cosine_warmup_scheduler,
+    build_taste_dataloaders,
+    evaluate_val_loader_bits,
+    load_taste_checkpoint,
+    push_checkpoint_to_hf,
+    save_taste_checkpoint,
+    train_taste_xfmr,
+    validate_p9_hf_ckpt_prefix,
+)
+
+log = logging.getLogger("p9_tastexfmr_worker")
+
+
+@dataclass
+class P9WorkerConfig:
+    """Configuration for Phase 3 SFT (+ optional flag-gated Phase 3b DPO) worker."""
+
+    preset: str = "base"  # tiny (~1M), small (~10.9M), base (~10.9M), medium (~25.4M), large (~47M)
+    v22_all_heads: bool = True  # all 8 encoder_v2.2 acoustic heads including acoustic_mrl_emb
+    cf_mode: str = "s1_cf"  # "s1_cf" (includes cf_emb) or "0pct_cf" (pure audio, cf_dim=0)
+    cf_dropout_prob: float = 0.25
+    shard_dir: str | None = None
+    catalog_audio_path: str | None = None
+    work_dir: str = "data/p9_tastexfmr_work"
+    # SFT training hyperparameters
+    batch_size: int = 256
+    hist_len: int = 64
+    n_candidates: int = 128
+    steps: int = 20_000
+    warmup_steps: int = 500
+    lr: float = 6e-4
+    min_lr_ratio: float = 0.05
+    weight_decay: float = 0.05
+    grad_clip: float = 1.0
+    grad_accum_steps: int = 1
+    use_bf16: bool = True
+    use_compile: bool = True
+    compile_mode: str = "default"
+    nan_check_every: int = 50
+    ema_decay: float = 0.999
+    eval_every: int = 500
+    eval_max_batches: int = 32
+    ckpt_every: int = 1_000
+    log_every: int = 50
+    num_workers: int = 0
+    seed: int = 42
+    # Preflight gate
+    run_preflight: bool = True
+    preflight_seconds: float = 30.0
+    min_mfu_pct: float = 35.0
+    # HF checkpoint persistence (strictly isolated from wave3_v2*)
+    push_hf: bool = False
+    hf_repo: str = "hisamiii/eigenrhythm-cache"
+    hf_ckpt_prefix: str = DEFAULT_P9_HF_CKPT_PREFIX
+    resume_from: str | None = None
+    device: str = "auto"
+    # Phase 3b offline discovery-RL / DPO (FLAG-GATED, OFF by default in SFT)
+    enable_dpo: bool = False
+    dpo_steps: int = 2_000
+    dpo_warmup_steps: int = 100
+    dpo_lr: float = 1e-4
+    dpo_beta: float = 0.10
+    dpo_kl_weight: float = 0.10
+    dpo_novelty_alpha: float = 0.50
+    dpo_skip_dt_ratio: float = 0.40
+    dpo_eval_every: int = 250
+    dpo_ref_ckpt: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.cf_mode not in ("s1_cf", "0pct_cf"):
+            raise ValueError(f"cf_mode must be 's1_cf' or '0pct_cf', got {self.cf_mode!r}")
+        self.hf_ckpt_prefix = validate_p9_hf_ckpt_prefix(self.hf_ckpt_prefix)
+
+
+def build_p9_model_config(wcfg: P9WorkerConfig) -> TasteXfmrConfig:
+    """Build `TasteXfmrConfig` wired for frozen `encoder_v2.2` embeddings (all 8 acoustic heads + optional `cf_emb`)."""
+    include_cf = wcfg.cf_mode == "s1_cf"
+    if wcfg.v22_all_heads:
+        return TasteXfmrConfig.with_v22_heads(
+            wcfg.preset,
+            include_cf=include_cf,
+            cf_dropout_prob=float(wcfg.cf_dropout_prob) if include_cf else 0.0,
+        )
+    return TasteXfmrConfig.from_preset(
+        wcfg.preset,
+        cf_dim=256 if include_cf else 0,
+        cf_dropout_prob=float(wcfg.cf_dropout_prob) if include_cf else 0.0,
+    )
+
+
+def run_dpo_post_training(
+    policy_model: UserTasteTransformer,
+    train_loader: DataLoader,
+    *,
+    val_loader: DataLoader | None = None,
+    pop_prior: np.ndarray | None = None,
+    wcfg: P9WorkerConfig,
+    ref_ckpt_path: str | Path | None = None,
+    work_dir: str | Path,
+    device: torch.device,
+) -> dict[str, Any]:
+    """Flag-gated Phase 3b offline discovery-RL / DPO refinement anchored to frozen SFT `TasteXfmr`."""
+    raw_policy = getattr(policy_model, "_orig_mod", policy_model)
+    raw_policy = raw_policy.to(device)
+
+    # Build frozen SFT reference model (either from explicit SFT ckpt or deep copy of starting SFT policy)
+    ref_model = copy.deepcopy(raw_policy).to(device)
+    if ref_ckpt_path is not None:
+        load_taste_checkpoint(ref_ckpt_path, model=ref_model, restore_rng=False, map_location=device)
+        load_taste_checkpoint(ref_ckpt_path, model=raw_policy, restore_rng=False, map_location=device)
+    for p in ref_model.parameters():
+        p.requires_grad = False
+    ref_model.eval()
+
+    dpo_cfg = TasteXfmrDPOConfig(
+        beta=float(wcfg.dpo_beta),
+        kl_anchor_weight=float(wcfg.dpo_kl_weight),
+        novelty_alpha=float(wcfg.dpo_novelty_alpha),
+        skip_dt_ratio=float(wcfg.dpo_skip_dt_ratio),
+    )
+    dpo_crit = TasteXfmrDPOLoss(dpo_cfg)
+    dpo_step_mod = TasteDPOForwardLossModule(raw_policy, ref_model, dpo_crit)
+
+    opt = torch.optim.AdamW(
+        raw_policy.parameters(),
+        lr=float(wcfg.dpo_lr),
+        weight_decay=float(wcfg.weight_decay),
+        fused=(device.type == "cuda"),
+    )
+    sched = build_cosine_warmup_scheduler(
+        opt,
+        warmup_steps=int(wcfg.dpo_warmup_steps),
+        total_steps=int(wcfg.dpo_steps),
+        min_lr_ratio=float(wcfg.min_lr_ratio),
+    )
+    ema = TasteModelEMA(raw_policy, decay=float(wcfg.ema_decay))
+    use_bf16 = bool(wcfg.use_bf16) and device.type in ("cuda", "cpu")
+    amp_ctx_factory = (
+        (lambda: torch.autocast(device_type=device.type, dtype=torch.bfloat16))
+        if use_bf16
+        else (lambda: nullcontext())
+    )
+
+    out_dir = Path(work_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    pop_t = torch.from_numpy(np.asarray(pop_prior, dtype=np.float32)).to(device) if pop_prior is not None else None
+
+    epoch = 0
+    data_iter = iter(train_loader)
+
+    def _next_batch() -> dict[str, Any]:
+        nonlocal epoch, data_iter
+        try:
+            return next(data_iter)
+        except StopIteration:
+            epoch += 1
+            if hasattr(train_loader.dataset, "set_epoch"):
+                train_loader.dataset.set_epoch(epoch)
+            data_iter = iter(train_loader)
+            return next(data_iter)
+
+    loss_history: list[dict[str, float]] = []
+    eval_history: list[dict[str, Any]] = []
+    best_val_ndcg = -1.0
+    ckpt_dpo_best: Path | None = None
+    ckpt_dpo_latest: Path | None = None
+    pushed_hf_paths: list[str] = []
+
+    log_every = max(1, int(wcfg.log_every))
+    eval_every = max(1, int(wcfg.dpo_eval_every))
+
+    for step in range(1, int(wcfg.dpo_steps) + 1):
+        raw_policy.train()
+        opt.zero_grad(set_to_none=True)
+        batch = _move_batch_to_device(_next_batch(), device)
+        is_log = (step == 1) or (step % log_every == 0) or (step == int(wcfg.dpo_steps))
+
+        # Mine preference pairs using frozen SFT reference logits + train-only pop_prior
+        with torch.no_grad(), amp_ctx_factory():
+            ref_probe = ref_model(
+                batch["hist_audio"],
+                batch["hist_engagement"],
+                batch["hist_mask"],
+                cand_audio=batch["cand_audio"],
+            )
+        cand_pop = None
+        if pop_t is not None and "cand_item_idx" in batch:
+            c_idx = batch["cand_item_idx"].clamp(0, pop_t.shape[0] - 1)
+            cand_pop = pop_t[c_idx]
+
+        mined = mine_dpo_preference_indices(
+            ref_probe["logits"],
+            batch["pos_mask"],
+            cand_valid_mask=batch.get("cand_valid_mask"),
+            skip_cand_mask=batch.get("skip_cand_mask"),
+            cand_pop=cand_pop,
+            pop_trap_quantile=float(dpo_cfg.pop_trap_quantile),
+        )
+
+        with amp_ctx_factory():
+            loss, metrics = dpo_step_mod(
+                batch["hist_audio"],
+                batch["hist_engagement"],
+                batch["hist_mask"],
+                batch["cand_audio"],
+                mined["chosen_idx"],
+                mined["rejected_idx"],
+                chosen_pop=mined.get("chosen_pop"),
+                pair_valid_mask=mined["pair_valid_mask"],
+                cand_valid_mask=batch.get("cand_valid_mask"),
+                return_metrics=is_log,
+            )
+
+        loss.backward()
+        grad_norm_t: torch.Tensor | None = None
+        if float(wcfg.grad_clip) > 0.0:
+            grad_norm_t = torch.nn.utils.clip_grad_norm_(
+                raw_policy.parameters(), float(wcfg.grad_clip), foreach=True
+            )
+
+        # Fail-closed NaN/Inf guard
+        if is_log:
+            lv = float(metrics.get("loss_total", float("nan")))
+            gn = float(grad_norm_t.detach().item()) if grad_norm_t is not None else 0.0
+            if not (math.isfinite(lv) and math.isfinite(gn)):
+                opt.zero_grad(set_to_none=True)
+                raise RuntimeError(
+                    f"Fail-closed NaN/Inf guard triggered in Phase 3b DPO at step {step}: loss={lv}, grad_norm={gn}"
+                )
+            metrics["grad_norm"] = gn
+            metrics["step"] = float(step)
+            metrics["lr"] = float(opt.param_groups[0]["lr"])
+            loss_history.append(metrics)
+
+        opt.step()
+        sched.step()
+        ema.update(raw_policy)
+
+        if val_loader is not None and (step % eval_every == 0 or step == int(wcfg.dpo_steps)):
+            with ema.apply_to(raw_policy):
+                val_m = evaluate_val_loader_bits(
+                    raw_policy,
+                    val_loader,
+                    pop_prior=pop_prior,
+                    device=device,
+                    use_bf16=use_bf16,
+                    max_batches=int(wcfg.eval_max_batches),
+                )
+            if bool(val_m.get("nonfinite_logits", False)):
+                raise RuntimeError(f"Fail-closed NaN/Inf guard triggered during DPO val eval at step {step}")
+            val_m["step"] = step
+            eval_history.append(val_m)
+            val_ndcg = float(val_m.get("ndcg@20", 0.0))
+            if math.isfinite(val_ndcg) and val_ndcg > best_val_ndcg:
+                best_val_ndcg = val_ndcg
+                ckpt_dpo_best = save_taste_checkpoint(
+                    out_dir / "ckpt_dpo_best.pt",
+                    model=raw_policy,
+                    optimizer=opt,
+                    scheduler=sched,
+                    ema=ema,
+                    step=step,
+                    extra={"stage": "phase3b_dpo", "best_val_ndcg@20": best_val_ndcg, "val_metrics": val_m},
+                )
+                if wcfg.push_hf:
+                    pushed = push_checkpoint_to_hf(
+                        ckpt_dpo_best,
+                        hf_repo=wcfg.hf_repo,
+                        hf_ckpt_prefix=wcfg.hf_ckpt_prefix,
+                        filename="ckpt_dpo_best.pt",
+                    )
+                    if pushed:
+                        pushed_hf_paths.append(pushed)
+
+    ckpt_dpo_latest = save_taste_checkpoint(
+        out_dir / "ckpt_dpo_latest.pt",
+        model=raw_policy,
+        optimizer=opt,
+        scheduler=sched,
+        ema=ema,
+        step=int(wcfg.dpo_steps),
+        extra={"stage": "phase3b_dpo", "dpo_cfg": asdict(dpo_cfg)},
+    )
+    if wcfg.push_hf:
+        pushed = push_checkpoint_to_hf(
+            ckpt_dpo_latest,
+            hf_repo=wcfg.hf_repo,
+            hf_ckpt_prefix=wcfg.hf_ckpt_prefix,
+            filename="ckpt_dpo_latest.pt",
+        )
+        if pushed:
+            pushed_hf_paths.append(pushed)
+
+    return {
+        "schema_version": "taste_xfmr_dpo_summary_v1",
+        "dpo_cfg": asdict(dpo_cfg),
+        "steps_completed": int(wcfg.dpo_steps),
+        "final_loss": loss_history[-1]["loss_total"] if loss_history else None,
+        "best_val_ndcg@20": best_val_ndcg if best_val_ndcg >= 0.0 else None,
+        "ckpt_dpo_best": str(ckpt_dpo_best) if ckpt_dpo_best else None,
+        "ckpt_dpo_latest": str(ckpt_dpo_latest),
+        "pushed_hf_paths": pushed_hf_paths,
+        "eval_history": eval_history,
+    }
+
+
+def run_p9_worker(
+    wcfg: P9WorkerConfig,
+    *,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Validate plan (0 GPU / 0 HF in `dry_run`) or run full Phase 3 SFT (+ optional Phase 3b DPO)."""
+    torch.manual_seed(int(wcfg.seed))
+    np.random.seed(int(wcfg.seed))
+    random.seed(int(wcfg.seed))
+
+    mcfg = build_p9_model_config(wcfg)
+    model = UserTasteTransformer(mcfg)
+    model.assert_no_item_id_tables()
+    n_params = model.param_count()
+
+    dpo_cfg_preview = asdict(
+        TasteXfmrDPOConfig(
+            beta=float(wcfg.dpo_beta),
+            kl_anchor_weight=float(wcfg.dpo_kl_weight),
+            novelty_alpha=float(wcfg.dpo_novelty_alpha),
+            skip_dt_ratio=float(wcfg.dpo_skip_dt_ratio),
+        )
+    )
+
+    plan = {
+        "schema_version": "p9_tastexfmr_worker_plan_v1",
+        "dry_run": bool(dry_run),
+        "preset": mcfg.preset,
+        "n_params": int(n_params),
+        "zero_item_id_tables": True,
+        "v22_all_heads": bool(wcfg.v22_all_heads),
+        "cf_mode": wcfg.cf_mode,
+        "model_cfg": mcfg.to_dict(),
+        "use_compile": bool(wcfg.use_compile),
+        "compile_mode": str(wcfg.compile_mode),
+        "hf_repo": wcfg.hf_repo,
+        "hf_ckpt_prefix": validate_p9_hf_ckpt_prefix(wcfg.hf_ckpt_prefix),
+        "push_hf": bool(wcfg.push_hf),
+        "enable_dpo": bool(wcfg.enable_dpo),
+        "dpo_cfg": dpo_cfg_preview if wcfg.enable_dpo else None,
+        "worker_cfg": asdict(wcfg),
+    }
+    if dry_run:
+        return plan
+
+    if not wcfg.shard_dir or not wcfg.catalog_audio_path:
+        raise ValueError("Must provide both --shard-dir and --catalog-audio-path when not using --dry-run")
+
+    dev_str = wcfg.device
+    if dev_str == "auto":
+        dev_str = "cuda" if torch.cuda.is_available() else "cpu"
+    dev = torch.device(dev_str)
+
+    include_cf = wcfg.cf_mode == "s1_cf"
+    store = CatalogAudioStore.from_path(
+        wcfg.catalog_audio_path,
+        temporal_k=int(mcfg.temporal_k),
+        include_global_heads=bool(wcfg.v22_all_heads),
+        include_acoustic_mrl=bool(wcfg.v22_all_heads),
+        include_cf=include_cf,
+    )
+    train_loader, val_loader, pop_prior, manifest = build_taste_dataloaders(
+        wcfg.shard_dir,
+        store,
+        batch_size=int(wcfg.batch_size),
+        hist_len=int(wcfg.hist_len),
+        n_candidates=int(wcfg.n_candidates),
+        skip_threshold=float(mcfg.skip_threshold),
+        num_workers=int(wcfg.num_workers),
+        seed=int(wcfg.seed),
+    )
+
+    tcfg = TasteTrainConfig(
+        preset=mcfg.preset,
+        batch_size=int(wcfg.batch_size),
+        hist_len=int(wcfg.hist_len),
+        n_candidates=int(wcfg.n_candidates),
+        steps=int(wcfg.steps),
+        warmup_steps=int(wcfg.warmup_steps),
+        lr=float(wcfg.lr),
+        min_lr_ratio=float(wcfg.min_lr_ratio),
+        weight_decay=float(wcfg.weight_decay),
+        grad_clip=float(wcfg.grad_clip),
+        grad_accum_steps=int(wcfg.grad_accum_steps),
+        use_bf16=bool(wcfg.use_bf16),
+        use_compile=bool(wcfg.use_compile),
+        compile_mode=str(wcfg.compile_mode),
+        nan_check_every=int(wcfg.nan_check_every),
+        seed=int(wcfg.seed),
+        ema_decay=float(wcfg.ema_decay),
+        eval_every=int(wcfg.eval_every),
+        eval_max_batches=int(wcfg.eval_max_batches),
+        ckpt_every=int(wcfg.ckpt_every),
+        log_every=int(wcfg.log_every),
+        push_hf=bool(wcfg.push_hf),
+        hf_repo=wcfg.hf_repo,
+        hf_ckpt_prefix=wcfg.hf_ckpt_prefix,
+        num_workers=int(wcfg.num_workers),
+    )
+    pf_cfg = TastePreflightConfig(
+        preflight_seconds=float(wcfg.preflight_seconds),
+        min_mfu_pct=float(wcfg.min_mfu_pct),
+    )
+
+    sft_summary = train_taste_xfmr(
+        model,
+        train_loader,
+        val_loader=val_loader,
+        pop_prior=pop_prior,
+        tcfg=tcfg,
+        loss_cfg=TasteLossConfig(),
+        preflight_cfg=pf_cfg,
+        work_dir=wcfg.work_dir,
+        manifest_path=Path(wcfg.shard_dir) / "manifest.json",
+        resume_from=wcfg.resume_from,
+        device=dev,
+        run_preflight=bool(wcfg.run_preflight),
+    )
+
+    out: dict[str, Any] = {
+        "schema_version": "p9_tastexfmr_worker_summary_v1",
+        "plan": plan,
+        "manifest_counts": manifest.get("counts", {}),
+        "sft": sft_summary,
+        "dpo": None,
+    }
+
+    if wcfg.enable_dpo:
+        ref_ckpt = wcfg.dpo_ref_ckpt or sft_summary.get("ckpt_best") or sft_summary.get("ckpt_latest")
+        dpo_summary = run_dpo_post_training(
+            model,
+            train_loader,
+            val_loader=val_loader,
+            pop_prior=pop_prior,
+            wcfg=wcfg,
+            ref_ckpt_path=ref_ckpt,
+            work_dir=wcfg.work_dir,
+            device=dev,
+        )
+        out["dpo"] = dpo_summary
+
+    summary_path = Path(wcfg.work_dir) / "p9_worker_summary.json"
+    summary_path.parent.mkdir(parents=True, exist_ok=True)
+    summary_path.write_text(json.dumps(out, indent=2), encoding="utf-8")
+    return out
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    p = argparse.ArgumentParser(
+        description="Phase 3 Production Worker for #581 UserTasteTransformer (SFT + Flag-Gated Phase 3b DPO)"
+    )
+    p.add_argument("--preset", choices=("tiny", "small", "base", "medium", "large"), default="base")
+    p.add_argument("--v22-all-heads", dest="v22_all_heads", action="store_true", default=True)
+    p.add_argument("--no-v22-all-heads", dest="v22_all_heads", action="store_false")
+    p.add_argument("--cf-mode", choices=("s1_cf", "0pct_cf"), default="s1_cf")
+    p.add_argument("--cf-dropout-prob", type=float, default=0.25)
+    p.add_argument("--shard-dir", type=str, default=None)
+    p.add_argument("--catalog-audio-path", type=str, default=None)
+    p.add_argument("--work-dir", type=str, default="data/p9_tastexfmr_work")
+    p.add_argument("--batch-size", type=int, default=256)
+    p.add_argument("--hist-len", type=int, default=64)
+    p.add_argument("--n-candidates", type=int, default=128)
+    p.add_argument("--steps", type=int, default=20_000)
+    p.add_argument("--warmup-steps", type=int, default=500)
+    p.add_argument("--lr", type=float, default=6e-4)
+    p.add_argument("--weight-decay", type=float, default=0.05)
+    p.add_argument("--grad-clip", type=float, default=1.0)
+    p.add_argument("--grad-accum-steps", type=int, default=1)
+    p.add_argument("--no-bf16", dest="use_bf16", action="store_false", default=True)
+    p.add_argument("--use-compile", dest="use_compile", action="store_true", default=True)
+    p.add_argument("--no-compile", dest="use_compile", action="store_false")
+    p.add_argument("--compile-mode", type=str, default="default")
+    p.add_argument("--nan-check-every", type=int, default=50)
+    p.add_argument("--ema-decay", type=float, default=0.999)
+    p.add_argument("--eval-every", type=int, default=500)
+    p.add_argument("--eval-max-batches", type=int, default=32)
+    p.add_argument("--ckpt-every", type=int, default=1_000)
+    p.add_argument("--log-every", type=int, default=50)
+    p.add_argument("--num-workers", type=int, default=0)
+    p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--no-preflight", dest="run_preflight", action="store_false", default=True)
+    p.add_argument("--preflight-seconds", type=float, default=30.0)
+    p.add_argument("--min-mfu-pct", type=float, default=35.0)
+    p.add_argument("--hf-repo", type=str, default="hisamiii/eigenrhythm-cache")
+    p.add_argument("--hf-ckpt-prefix", type=str, default=DEFAULT_P9_HF_CKPT_PREFIX)
+    p.add_argument("--push-hf", action="store_true", default=False)
+    p.add_argument("--resume-from", type=str, default=None)
+    p.add_argument("--device", type=str, default="auto")
+    # Flag-gated Phase 3b offline discovery-RL / DPO
+    p.add_argument("--enable-dpo", action="store_true", default=False)
+    p.add_argument("--dpo-steps", type=int, default=2_000)
+    p.add_argument("--dpo-warmup-steps", type=int, default=100)
+    p.add_argument("--dpo-lr", type=float, default=1e-4)
+    p.add_argument("--dpo-beta", type=float, default=0.10)
+    p.add_argument("--dpo-kl-weight", type=float, default=0.10)
+    p.add_argument("--dpo-novelty-alpha", type=float, default=0.50)
+    p.add_argument("--dpo-skip-dt-ratio", type=float, default=0.40)
+    p.add_argument("--dpo-eval-every", type=int, default=250)
+    p.add_argument("--dpo-ref-ckpt", type=str, default=None)
+    p.add_argument("--dry-run", action="store_true", help="CPU-only plan & schema validation (0 GPU, 0 HF).")
+    return p.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    args = parse_args(argv)
+    wcfg = P9WorkerConfig(
+        preset=args.preset,
+        v22_all_heads=bool(args.v22_all_heads),
+        cf_mode=args.cf_mode,
+        cf_dropout_prob=float(args.cf_dropout_prob),
+        shard_dir=args.shard_dir,
+        catalog_audio_path=args.catalog_audio_path,
+        work_dir=args.work_dir,
+        batch_size=int(args.batch_size),
+        hist_len=int(args.hist_len),
+        n_candidates=int(args.n_candidates),
+        steps=int(args.steps),
+        warmup_steps=int(args.warmup_steps),
+        lr=float(args.lr),
+        weight_decay=float(args.weight_decay),
+        grad_clip=float(args.grad_clip),
+        grad_accum_steps=int(args.grad_accum_steps),
+        use_bf16=bool(args.use_bf16),
+        use_compile=bool(args.use_compile),
+        compile_mode=args.compile_mode,
+        nan_check_every=int(args.nan_check_every),
+        ema_decay=float(args.ema_decay),
+        eval_every=int(args.eval_every),
+        eval_max_batches=int(args.eval_max_batches),
+        ckpt_every=int(args.ckpt_every),
+        log_every=int(args.log_every),
+        num_workers=int(args.num_workers),
+        seed=int(args.seed),
+        run_preflight=bool(args.run_preflight),
+        preflight_seconds=float(args.preflight_seconds),
+        min_mfu_pct=float(args.min_mfu_pct),
+        hf_repo=args.hf_repo,
+        hf_ckpt_prefix=args.hf_ckpt_prefix,
+        push_hf=bool(args.push_hf),
+        resume_from=args.resume_from,
+        device=args.device,
+        enable_dpo=bool(args.enable_dpo),
+        dpo_steps=int(args.dpo_steps),
+        dpo_warmup_steps=int(args.dpo_warmup_steps),
+        dpo_lr=float(args.dpo_lr),
+        dpo_beta=float(args.dpo_beta),
+        dpo_kl_weight=float(args.dpo_kl_weight),
+        dpo_novelty_alpha=float(args.dpo_novelty_alpha),
+        dpo_skip_dt_ratio=float(args.dpo_skip_dt_ratio),
+        dpo_eval_every=int(args.dpo_eval_every),
+        dpo_ref_ckpt=args.dpo_ref_ckpt,
+    )
+    out = run_p9_worker(wcfg, dry_run=bool(args.dry_run))
+    print(json.dumps(out, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

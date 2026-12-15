@@ -39,11 +39,18 @@ from eigenrhythm.audio.colab_bulk import (
 )
 from eigenrhythm.config import Config, load_config
 from eigenrhythm.taste_xfmr.model import TasteXfmrConfig, UserTasteTransformer
+from eigenrhythm.taste_xfmr.train import (
+    DEFAULT_P9_HF_CKPT_PREFIX,
+    validate_p9_hf_ckpt_prefix,
+)
 from scripts.extract_w3_teachers_colab import (
     DEFAULT_SNIPE_GPUS,
     DEFAULT_SNIPE_ROUNDS,
     HEARTBEAT_INTERVAL_S,
+    MAX_HEARTBEAT_INTERVAL_S,
     _REPO_ROOT,
+    _build_foreground_exec_code,
+    _colab_exec_foreground_stream,
     build_w3_payload_tarball,
     resolve_hf_token_file,
     snipe_colab_gpu,
@@ -66,14 +73,17 @@ class TasteColabConfig:
     snipe_rounds: int = DEFAULT_SNIPE_ROUNDS
     allow_l4_after_rounds: int = 0
     stop_on_done: bool = False  # HARD INVARIANT: never kill warm VM on error
-    preset: str = "base"  # "base" (~10.27M) or "large" (~46.4M)
+    preset: str = "base"  # "tiny", "small" (~10.9M), "base" (~10.9M), "medium" (~25.4M), "large" (~47.5M)
+    v22_all_heads: bool = True
+    cf_mode: str = "s1_cf"  # "s1_cf" or "0pct_cf"
+    cf_dropout_prob: float = 0.25
     hf_repo: str = "hisamiii/eigenrhythm-cache"
     hf_shards_prefix: str = "phase9_taste_shards"
-    hf_ckpt_prefix: str = "phase9_taste_xfmr_checkpoints"
+    hf_ckpt_prefix: str = DEFAULT_P9_HF_CKPT_PREFIX
     shard_dir: str = f"{REMOTE}/p9_taste_shards"
     catalog_audio_path: str = f"{REMOTE}/p9_taste_shards/catalog_audio.npz"
     work_dir: str = f"{REMOTE}/p9_taste_work"
-    # High-MFU training knobs
+    # High-MFU zero-sync compiled training knobs
     batch_size: int = 256
     hist_len: int = 64
     n_candidates: int = 128
@@ -81,6 +91,8 @@ class TasteColabConfig:
     warmup_steps: int = 500
     lr: float = 6e-4
     ema_decay: float = 0.999
+    use_compile: bool = True
+    compile_mode: str = "default"
     eval_every: int = 500
     ckpt_every: int = 1_000
     push_hf: bool = True
@@ -88,17 +100,46 @@ class TasteColabConfig:
     min_mfu_pct: float = 35.0
     resume_from: str | None = None
     skip_bootstrap: bool = False
-    poll_interval_s: float = 30.0
+    heartbeat_interval_s: float = HEARTBEAT_INTERVAL_S
+    # Flag-gated Phase 3b offline discovery-RL / DPO (OFF by default in SFT)
+    enable_dpo: bool = False
+    dpo_steps: int = 2_000
+    dpo_lr: float = 1e-4
+    dpo_beta: float = 0.10
+    dpo_kl_weight: float = 0.10
+    dpo_novelty_alpha: float = 0.50
+
+    def __post_init__(self) -> None:
+        self.hf_ckpt_prefix = validate_p9_hf_ckpt_prefix(self.hf_ckpt_prefix)
+        if self.cf_mode not in ("s1_cf", "0pct_cf"):
+            raise ValueError(f"cf_mode must be 's1_cf' or '0pct_cf', got {self.cf_mode!r}")
 
 
 def build_remote_taste_launch_script(dcfg: TasteColabConfig) -> str:
-    """Build POSIX/bash remote launch script with HF shard sync, trap fail-status, and 0600 HF_TOKEN hygiene."""
+    """Build POSIX/bash remote launch script targeting `scripts/p9_tastexfmr_worker.py` with HF sync & 0600 token."""
+    clean_prefix = validate_p9_hf_ckpt_prefix(dcfg.hf_ckpt_prefix)
     deps = " ".join(TASTE_PIP_DEPS)
     boot_block = "" if dcfg.skip_bootstrap else f"pip install -q --no-input {deps}\n"
     resume_arg = f"  --resume-from {shlex.quote(dcfg.resume_from)} \\\n" if dcfg.resume_from else ""
     shard_arg = f"  --shard-dir {shlex.quote(dcfg.shard_dir)} \\\n" if dcfg.shard_dir else ""
     cat_arg = f"  --catalog-audio-path {shlex.quote(dcfg.catalog_audio_path)} \\\n" if dcfg.catalog_audio_path else ""
     push_flag = "  --push-hf \\\n" if dcfg.push_hf else ""
+    heads_flag = "  --v22-all-heads \\\n" if dcfg.v22_all_heads else "  --no-v22-all-heads \\\n"
+    compile_flag = (
+        f"  --use-compile \\\n  --compile-mode {shlex.quote(dcfg.compile_mode)} \\\n"
+        if dcfg.use_compile
+        else "  --no-compile \\\n"
+    )
+    dpo_block = ""
+    if dcfg.enable_dpo:
+        dpo_block = (
+            "  --enable-dpo \\\n"
+            f"  --dpo-steps {int(dcfg.dpo_steps)} \\\n"
+            f"  --dpo-lr {float(dcfg.dpo_lr)} \\\n"
+            f"  --dpo-beta {float(dcfg.dpo_beta)} \\\n"
+            f"  --dpo-kl-weight {float(dcfg.dpo_kl_weight)} \\\n"
+            f"  --dpo-novelty-alpha {float(dcfg.dpo_novelty_alpha)} \\\n"
+        )
     shard_sync_block = ""
     if dcfg.hf_shards_prefix and dcfg.shard_dir:
         prefix_clean = dcfg.hf_shards_prefix.strip("/")
@@ -157,8 +198,10 @@ if [[ -f "{REMOTE}/.hf_token" ]]; then
 fi
 export PYTHONPATH="{REMOTE}/src:{REMOTE}:${{PYTHONPATH:-}}"
 cd "{REMOTE}"
-{boot_block}{shard_sync_block}python3 -m eigenrhythm.taste_xfmr.train \\
+{boot_block}{shard_sync_block}python3 -u "{REMOTE}/scripts/p9_tastexfmr_worker.py" \\
   --preset {shlex.quote(dcfg.preset)} \\
+{heads_flag}  --cf-mode {shlex.quote(dcfg.cf_mode)} \\
+  --cf-dropout-prob {float(dcfg.cf_dropout_prob)} \\
 {shard_arg}{cat_arg}  --work-dir {shlex.quote(dcfg.work_dir)} \\
   --batch-size {int(dcfg.batch_size)} \\
   --hist-len {int(dcfg.hist_len)} \\
@@ -167,13 +210,13 @@ cd "{REMOTE}"
   --warmup-steps {int(dcfg.warmup_steps)} \\
   --lr {float(dcfg.lr)} \\
   --ema-decay {float(dcfg.ema_decay)} \\
-  --eval-every {int(dcfg.eval_every)} \\
+{compile_flag}  --eval-every {int(dcfg.eval_every)} \\
   --ckpt-every {int(dcfg.ckpt_every)} \\
   --preflight-seconds {float(dcfg.preflight_seconds)} \\
   --min-mfu-pct {float(dcfg.min_mfu_pct)} \\
   --hf-repo {shlex.quote(dcfg.hf_repo)} \\
-  --hf-ckpt-prefix {shlex.quote(dcfg.hf_ckpt_prefix)} \\
-{push_flag}{resume_arg}  --device cuda
+  --hf-ckpt-prefix {shlex.quote(clean_prefix)} \\
+{push_flag}{dpo_block}{resume_arg}  --device cuda
 echo "OK" > "$STATUS_FILE"
 """
 
@@ -187,11 +230,11 @@ def upload_taste_payload(
     exec_fn: Callable[..., str] = _exec_retry,
     repo_root: Path = _REPO_ROOT,
 ) -> Path:
-    """Pack and upload `src/eigenrhythm`, launch script, and `0600` `.hf_token` cleanly."""
+    """Pack and upload `src/eigenrhythm`, `scripts/p9_tastexfmr_worker.py`, launch script, and `0600` `.hf_token`."""
     stage_dir.mkdir(parents=True, exist_ok=True)
     tar_local = build_w3_payload_tarball(
         stage_dir / "p9_taste_payload.tar.gz",
-        script_names=("pack_taste_sequences.py",),
+        script_names=("p9_tastexfmr_worker.py", "pack_taste_sequences.py"),
         repo_root=repo_root,
     )
     launcher_local = stage_dir / "launch_p9_taste.sh"
@@ -215,7 +258,9 @@ def upload_taste_payload(
         f"sys.path.insert(0, '{REMOTE}')\n"
         "import eigenrhythm.taste_xfmr.model as _m\n"
         "import eigenrhythm.taste_xfmr.train as _t\n"
-        "print('TASTE_PAYLOAD_OK', bool(_m), bool(_t))\n"
+        "import eigenrhythm.taste_xfmr.dpo as _d\n"
+        "import scripts.p9_tastexfmr_worker as _w\n"
+        "print('TASTE_PAYLOAD_OK', bool(_m), bool(_t), bool(_d), bool(_w))\n"
     )
     exec_fn(cfg, dcfg.session, unpack_code, timeout=180)
     return tar_local
@@ -228,18 +273,36 @@ def run_taste_train_colab(
     dry_run: bool = False,
     colab_fn: Callable[..., str] = _colab,
     exec_fn: Callable[..., str] = _exec_retry,
+    foreground_exec_fn: Callable[[Config, str, str], str] | None = None,
     balance_fn: Callable[[Config], tuple[float | None, int | None]] = colab_balance,
     stop_fn: Callable[[Config, str], tuple[str, float | None, int | None]] = stop_named_colab_session,
     sleep_fn: Callable[[float], None] = time.sleep,
     repo_root: Path = _REPO_ROOT,
 ) -> dict:
-    """Validate plan (0 CU in dry_run) or dispatch detached high-MFU training to Colab."""
+    """Validate plan (0 CU in dry_run) or run foreground `--timeout 0` high-MFU training on Colab."""
+    if not (0.0 < float(dcfg.heartbeat_interval_s) <= float(MAX_HEARTBEAT_INTERVAL_S)):
+        raise ValueError(
+            f"heartbeat_interval_s must be in (0, {MAX_HEARTBEAT_INTERVAL_S}], got {dcfg.heartbeat_interval_s}"
+        )
+    dcfg.hf_ckpt_prefix = validate_p9_hf_ckpt_prefix(dcfg.hf_ckpt_prefix)
     schedule = validate_snipe_plan(
         dcfg.snipe_gpus,
         snipe_rounds=dcfg.snipe_rounds,
         allow_l4_after_rounds=dcfg.allow_l4_after_rounds,
     )
-    mcfg = TasteXfmrConfig.from_preset(dcfg.preset)
+    include_cf = dcfg.cf_mode == "s1_cf"
+    if dcfg.v22_all_heads:
+        mcfg = TasteXfmrConfig.with_v22_heads(
+            dcfg.preset,
+            include_cf=include_cf,
+            cf_dropout_prob=float(dcfg.cf_dropout_prob) if include_cf else 0.0,
+        )
+    else:
+        mcfg = TasteXfmrConfig.from_preset(
+            dcfg.preset,
+            cf_dim=256 if include_cf else 0,
+            cf_dropout_prob=float(dcfg.cf_dropout_prob) if include_cf else 0.0,
+        )
     model_probe = UserTasteTransformer(mcfg)
     model_probe.assert_no_item_id_tables()
     n_params = model_probe.param_count()
@@ -250,12 +313,18 @@ def run_taste_train_colab(
         "session": dcfg.session,
         "reuse_session": bool(dcfg.reuse_session),
         "preset": dcfg.preset,
+        "v22_all_heads": bool(dcfg.v22_all_heads),
+        "cf_mode": dcfg.cf_mode,
         "n_params": int(n_params),
         "zero_item_id_tables": True,
         "snipe_schedule": [[s.raw for s in rnd] for rnd in schedule],
         "round1_has_l4": any(s.gpu == "L4" for s in schedule[0]),
+        "execution_mode": "foreground_timeout_0",
+        "heartbeat_interval_s": float(dcfg.heartbeat_interval_s),
         "stop_on_done": bool(dcfg.stop_on_done),
         "stop_on_exception": False,  # HARD INVARIANT: never kill warm VM on error
+        "hf_ckpt_prefix": dcfg.hf_ckpt_prefix,
+        "enable_dpo": bool(dcfg.enable_dpo),
         "preflight": {
             "preflight_seconds": float(dcfg.preflight_seconds),
             "min_mfu_pct": float(dcfg.min_mfu_pct),
@@ -296,45 +365,39 @@ def run_taste_train_colab(
                 repo_root=repo_root,
             )
 
-        launch_code = (
-            "from pathlib import Path; import subprocess\n"
-            f"p = subprocess.Popen(['bash', '{REMOTE}/launch_p9_taste.sh'], "
-            f"stdout=open('{REMOTE}/p9_taste.log', 'w'), stderr=subprocess.STDOUT, start_new_session=True)\n"
-            f"Path('{REMOTE}/p9_taste.pid').write_text(str(p.pid))\n"
-            "print('LAUNCHED_PID', p.pid)\n"
+        # HARD INVARIANT: foreground `colab exec -s <session> --timeout 0` with <=60s heartbeats
+        fg_code = _build_foreground_exec_code(
+            heartbeat_s=float(dcfg.heartbeat_interval_s),
+            launcher_script=f"{REMOTE}/launch_p9_taste.sh",
+            status_file=f"{REMOTE}/p9_taste_status",
+            pid_file=f"{REMOTE}/p9_taste.pid",
+            log_file=f"{REMOTE}/p9_taste.log",
         )
-        exec_fn(resolved_cfg, dcfg.session, launch_code, timeout=120)
-
-        last_hb = time.monotonic()
         while True:
-            sleep_fn(float(dcfg.poll_interval_s))
-            now = time.monotonic()
-            hb_stmt = "print('p9-taste-heartbeat')" if (now - last_hb) >= HEARTBEAT_INTERVAL_S else ""
-            if hb_stmt:
-                last_hb = now
-            poll_code = (
-                "import os, pathlib\n"
-                f"{hb_stmt}\n"
-                f"sf = pathlib.Path('{REMOTE}/p9_taste_status')\n"
-                f"pf = pathlib.Path('{REMOTE}/p9_taste.pid')\n"
-                "if sf.exists():\n"
-                "    print('STATUS::' + sf.read_text().strip())\n"
-                "else:\n"
-                "    pid = int(pf.read_text().strip()) if pf.exists() else -1\n"
-                "    try:\n"
-                "        os.kill(pid, 0)\n"
-                "        print('ALIVE::' + str(pid))\n"
-                "    except OSError:\n"
-                "        print('DEAD_NO_STATUS::' + str(pid))\n"
-            )
-            out = exec_fn(resolved_cfg, dcfg.session, poll_code, timeout=120)
+            if foreground_exec_fn is not None:
+                out = foreground_exec_fn(resolved_cfg, dcfg.session, fg_code)
+            elif exec_fn is not _exec_retry:
+                out = exec_fn(resolved_cfg, dcfg.session, fg_code, timeout=0)
+            else:
+                out = _colab_exec_foreground_stream(
+                    resolved_cfg,
+                    dcfg.session,
+                    fg_code,
+                    log_prefix=dcfg.session,
+                )
             if "STATUS::OK" in out:
                 completed_cleanly = True
                 break
             if "STATUS::FAILED" in out or "DEAD_NO_STATUS::" in out:
                 raise RuntimeError(
-                    f"Remote TasteXfmr worker failed (VM kept warm for inspection): {out.strip()}"
+                    f"Remote TasteXfmr worker failed (VM kept warm for inspection): {out.strip()[-800:]}"
                 )
+            if "ALIVE::" in out:
+                sleep_fn(1.0)
+                continue
+            raise RuntimeError(
+                f"Foreground colab exec ended without STATUS::OK (VM kept warm for inspection): {out.strip()[-800:]}"
+            )
 
         plan["completed_cleanly"] = True
         return plan
@@ -352,10 +415,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--snipe-rounds", type=int, default=DEFAULT_SNIPE_ROUNDS)
     p.add_argument("--allow-l4-after-rounds", type=int, default=0)
     p.add_argument("--stop-on-done", action="store_true")
-    p.add_argument("--preset", choices=("tiny", "base", "large"), default="base")
+    p.add_argument("--preset", choices=("tiny", "small", "base", "medium", "large"), default="base")
+    p.add_argument("--v22-all-heads", dest="v22_all_heads", action="store_true", default=True)
+    p.add_argument("--no-v22-all-heads", dest="v22_all_heads", action="store_false")
+    p.add_argument("--cf-mode", choices=("s1_cf", "0pct_cf"), default="s1_cf")
+    p.add_argument("--cf-dropout-prob", type=float, default=0.25)
     p.add_argument("--hf-repo", default="hisamiii/eigenrhythm-cache")
     p.add_argument("--hf-shards-prefix", default="phase9_taste_shards")
-    p.add_argument("--hf-ckpt-prefix", default="phase9_taste_xfmr_checkpoints")
+    p.add_argument("--hf-ckpt-prefix", default=DEFAULT_P9_HF_CKPT_PREFIX)
     p.add_argument("--shard-dir", default=f"{REMOTE}/p9_taste_shards")
     p.add_argument("--catalog-audio-path", default=f"{REMOTE}/p9_taste_shards/catalog_audio.npz")
     p.add_argument("--work-dir", default=f"{REMOTE}/p9_taste_work")
@@ -366,6 +433,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--warmup-steps", type=int, default=500)
     p.add_argument("--lr", type=float, default=6e-4)
     p.add_argument("--ema-decay", type=float, default=0.999)
+    p.add_argument("--use-compile", dest="use_compile", action="store_true", default=True)
+    p.add_argument("--no-compile", dest="use_compile", action="store_false")
+    p.add_argument("--compile-mode", default="default")
     p.add_argument("--eval-every", type=int, default=500)
     p.add_argument("--ckpt-every", type=int, default=1_000)
     p.add_argument("--no-push-hf", dest="push_hf", action="store_false", default=True)
@@ -373,6 +443,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--min-mfu-pct", type=float, default=35.0)
     p.add_argument("--resume-from", default=None)
     p.add_argument("--skip-bootstrap", action="store_true")
+    p.add_argument("--heartbeat-interval-s", type=float, default=HEARTBEAT_INTERVAL_S)
+    # Flag-gated Phase 3b offline discovery-RL / DPO
+    p.add_argument("--enable-dpo", action="store_true", default=False)
+    p.add_argument("--dpo-steps", type=int, default=2_000)
+    p.add_argument("--dpo-lr", type=float, default=1e-4)
+    p.add_argument("--dpo-beta", type=float, default=0.10)
+    p.add_argument("--dpo-kl-weight", type=float, default=0.10)
+    p.add_argument("--dpo-novelty-alpha", type=float, default=0.50)
     p.add_argument("--dry-run", action="store_true", help="Print validated plan (0 CU, 0 Colab CLI calls).")
     p.add_argument("--dump-launch-script", type=str, default=None, help="Optionally write remote bash script to path.")
     return p.parse_args(argv)
@@ -389,6 +467,9 @@ def main(argv: list[str] | None = None) -> int:
         allow_l4_after_rounds=int(args.allow_l4_after_rounds),
         stop_on_done=bool(args.stop_on_done),
         preset=args.preset,
+        v22_all_heads=bool(args.v22_all_heads),
+        cf_mode=args.cf_mode,
+        cf_dropout_prob=float(args.cf_dropout_prob),
         hf_repo=args.hf_repo,
         hf_shards_prefix=args.hf_shards_prefix,
         hf_ckpt_prefix=args.hf_ckpt_prefix,
@@ -402,6 +483,8 @@ def main(argv: list[str] | None = None) -> int:
         warmup_steps=int(args.warmup_steps),
         lr=float(args.lr),
         ema_decay=float(args.ema_decay),
+        use_compile=bool(args.use_compile),
+        compile_mode=args.compile_mode,
         eval_every=int(args.eval_every),
         ckpt_every=int(args.ckpt_every),
         push_hf=bool(args.push_hf),
@@ -409,6 +492,13 @@ def main(argv: list[str] | None = None) -> int:
         min_mfu_pct=float(args.min_mfu_pct),
         resume_from=args.resume_from,
         skip_bootstrap=bool(args.skip_bootstrap),
+        heartbeat_interval_s=float(args.heartbeat_interval_s),
+        enable_dpo=bool(args.enable_dpo),
+        dpo_steps=int(args.dpo_steps),
+        dpo_lr=float(args.dpo_lr),
+        dpo_beta=float(args.dpo_beta),
+        dpo_kl_weight=float(args.dpo_kl_weight),
+        dpo_novelty_alpha=float(args.dpo_novelty_alpha),
     )
     if args.dump_launch_script:
         Path(args.dump_launch_script).write_text(build_remote_taste_launch_script(dcfg), encoding="utf-8")

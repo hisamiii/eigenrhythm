@@ -32,6 +32,14 @@ from eigenrhythm.taste_xfmr.data_packer import (
     normalize_title,
     pack_user_sequences,
 )
+from eigenrhythm.taste_xfmr.dpo import (
+    TasteDPOForwardLossModule,
+    TasteXfmrDPOConfig,
+    TasteXfmrDPOLoss,
+    compute_inverse_pop_novelty_weights,
+    is_implicit_skip,
+    mine_dpo_preference_indices,
+)
 from eigenrhythm.taste_xfmr.model import (
     AudioToTasteBridge,
     CausalDiffV2Attention,
@@ -53,8 +61,10 @@ from eigenrhythm.taste_xfmr.model import (
 )
 
 _LAZY_TRAIN_EXPORTS = frozenset({
+    "DEFAULT_P9_HF_CKPT_PREFIX",
     "CatalogAudioStore",
     "PackedTasteSequenceDataset",
+    "TasteForwardLossModule",
     "TasteLossConfig",
     "TasteModelEMA",
     "TastePreflightConfig",
@@ -62,15 +72,33 @@ _LAZY_TRAIN_EXPORTS = frozenset({
     "TasteTrainConfig",
     "TasteXfmrLoss",
     "TasteXfmrRankerPlugin",
+    "assert_state_dict_finite",
     "build_taste_dataloaders",
+    "call_taste_forward_loss_module",
     "collate_taste_batch",
+    "compute_null_safe_ranking_metrics",
     "estimate_taste_xfmr_step_flops",
     "evaluate_taste_xfmr_bits",
     "evaluate_val_loader_bits",
+    "load_taste_checkpoint",
+    "maybe_compile_taste_module",
     "push_checkpoint_to_hf",
     "run_taste_preflight_gate",
     "save_catalog_audio_npz",
+    "save_taste_checkpoint",
     "train_taste_xfmr",
+    "validate_p9_hf_ckpt_prefix",
+})
+
+_LAZY_EVAL_BRIDGE_EXPORTS = frozenset({
+    "encode_catalog_sections",
+    "evaluate_scores_apples_to_apples",
+    "evaluate_tastexfmr_on_bench_p6",
+    "evaluate_tastexfmr_on_ug1k",
+    "format_comparison_markdown",
+    "load_reference_baselines",
+    "load_tastexfmr_from_checkpoint",
+    "score_user_histories_with_tastexfmr",
 })
 
 
@@ -79,9 +107,14 @@ def __getattr__(name: str):
         from eigenrhythm.taste_xfmr import train as _train
 
         return getattr(_train, name)
+    if name in _LAZY_EVAL_BRIDGE_EXPORTS:
+        from eigenrhythm.taste_xfmr import eval_bridge as _eval_bridge
+
+        return getattr(_eval_bridge, name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 __all__ = [
+    "DEFAULT_P9_HF_CKPT_PREFIX",
     "SECTION_SPAN_MODES",
     "AudioToTasteBridge",
     "CatalogAudioStore",
@@ -97,6 +130,8 @@ __all__ = [
     "PackerConfig",
     "RawAudioSectionTokenizer",
     "SkipVetoHead",
+    "TasteDPOForwardLossModule",
+    "TasteForwardLossModule",
     "TasteLossConfig",
     "TasteModelEMA",
     "TastePreflightConfig",
@@ -104,6 +139,8 @@ __all__ = [
     "TasteTrainConfig",
     "TasteTransformerBlock",
     "TasteXfmrConfig",
+    "TasteXfmrDPOConfig",
+    "TasteXfmrDPOLoss",
     "TasteXfmrLoss",
     "TasteXfmrRankerPlugin",
     "TrackAudioFeatures",
@@ -112,21 +149,36 @@ __all__ = [
     "ZeroLeakageBlocklist",
     "ZeroLeakagePackError",
     "assert_chronological_section_contract",
+    "assert_state_dict_finite",
     "build_heard_section_mask",
     "build_taste_dataloaders",
+    "call_taste_forward_loss_module",
     "collapse_artist_text",
     "collate_taste_batch",
     "compute_causal_session_geometry",
+    "compute_inverse_pop_novelty_weights",
+    "compute_null_safe_ranking_metrics",
     "configure_end_to_end_finetuning",
+    "encode_catalog_sections",
     "estimate_taste_xfmr_step_flops",
+    "evaluate_scores_apples_to_apples",
     "evaluate_taste_xfmr_bits",
+    "evaluate_tastexfmr_on_bench_p6",
+    "evaluate_tastexfmr_on_ug1k",
     "evaluate_val_loader_bits",
     "extract_artist_keys",
+    "format_comparison_markdown",
     "inventory_local_user_datasets",
+    "is_implicit_skip",
     "iter_lfm2b_tsv",
     "iter_listenbrainz_jsonl",
     "iter_spotify_mpd_slices",
     "iter_wave3_surgical_csr",
+    "load_reference_baselines",
+    "load_taste_checkpoint",
+    "load_tastexfmr_from_checkpoint",
+    "maybe_compile_taste_module",
+    "mine_dpo_preference_indices",
     "normalize_artist",
     "normalize_title",
     "pack_user_sequences",
@@ -134,5 +186,8 @@ __all__ = [
     "push_checkpoint_to_hf",
     "run_taste_preflight_gate",
     "save_catalog_audio_npz",
+    "save_taste_checkpoint",
+    "score_user_histories_with_tastexfmr",
     "train_taste_xfmr",
+    "validate_p9_hf_ckpt_prefix",
 ]

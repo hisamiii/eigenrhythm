@@ -1,0 +1,372 @@
+"""Phase 3b Offline Discovery-RL / Direct Preference Optimization (`#581`).
+
+Flag-gated preference post-training stage (OFF by default in SFT) that refines a converged
+SFT `UserTasteTransformer` on offline discovery preferences:
+  - `chosen`: unseen completed tracks that drive long-session return.
+  - `rejected`: hard negatives, implicit skips (`dt < 0.4 * dur_prev` or `completion_ratio < skip_threshold`),
+    and high-logit popularity traps.
+  - KL-anchored to the frozen SFT `UserTasteTransformer` reference model.
+  - Inverse-popularity novelty weighting so unseen long-tail discoveries receive higher weight
+    than mainstream popularity traps.
+
+All forward paths are strictly fp32 in the loss kernel, branchless (0 `torch._dynamo` graph breaks
+when `return_metrics=False`), and fail-closed on non-finite inputs.
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from eigenrhythm.taste_xfmr.model import (
+    ImplicitEngagement,
+    TrackAudioFeatures,
+    UserTasteTransformer,
+)
+
+
+@dataclass
+class TasteXfmrDPOConfig:
+    """Hyperparameters for Phase 3b KL-anchored inverse-popularity DPO post-training."""
+
+    beta: float = 0.10
+    kl_anchor_weight: float = 0.10
+    label_smoothing: float = 0.0
+    novelty_alpha: float = 0.50
+    novelty_pop_ref: float = 1e-3
+    novelty_min_weight: float = 0.25
+    novelty_max_weight: float = 4.0
+    novelty_eps: float = 1e-8
+    normalize_novelty_weights: bool = True
+    skip_dt_ratio: float = 0.40  # dt < 0.4 * dur_prev => implicit skip
+    chosen_min_completion: float = 0.80
+    pop_trap_quantile: float = 0.85
+
+    def __post_init__(self) -> None:
+        if float(self.beta) <= 0.0:
+            raise ValueError(f"beta must be > 0, got {self.beta}")
+        if float(self.kl_anchor_weight) < 0.0:
+            raise ValueError(f"kl_anchor_weight must be >= 0, got {self.kl_anchor_weight}")
+        if not (0.0 <= float(self.label_smoothing) < 0.5):
+            raise ValueError(f"label_smoothing must be in [0, 0.5), got {self.label_smoothing}")
+        if float(self.novelty_alpha) < 0.0:
+            raise ValueError(f"novelty_alpha must be >= 0, got {self.novelty_alpha}")
+        if not (0.0 < float(self.novelty_min_weight) <= float(self.novelty_max_weight)):
+            raise ValueError("novelty weight bounds must satisfy 0 < min_weight <= max_weight")
+        if float(self.novelty_pop_ref) <= 0.0 or float(self.novelty_eps) <= 0.0:
+            raise ValueError("novelty_pop_ref and novelty_eps must be > 0")
+        if not (0.0 < float(self.skip_dt_ratio) < 1.0):
+            raise ValueError(f"skip_dt_ratio must be in (0, 1), got {self.skip_dt_ratio}")
+
+
+def is_implicit_skip(
+    dt_sec: torch.Tensor | np.ndarray,
+    dur_prev_sec: torch.Tensor | np.ndarray,
+    *,
+    skip_dt_ratio: float = 0.40,
+) -> torch.Tensor | np.ndarray:
+    """Detect implicit skips where inter-play gap satisfies `0 <= dt < skip_dt_ratio * dur_prev`.
+
+    Safely returns `False` when `dur_prev <= 0` or either value is non-finite.
+    """
+    ratio = float(skip_dt_ratio)
+    if isinstance(dt_sec, torch.Tensor) or isinstance(dur_prev_sec, torch.Tensor):
+        dt = torch.as_tensor(dt_sec, dtype=torch.float32)
+        dur = torch.as_tensor(dur_prev_sec, dtype=torch.float32, device=dt.device)
+        finite = torch.isfinite(dt) & torch.isfinite(dur)
+        return finite & (dur > 0.0) & (dt >= 0.0) & (dt < ratio * dur)
+    dt_np = np.asarray(dt_sec, dtype=np.float64)
+    dur_np = np.asarray(dur_prev_sec, dtype=np.float64)
+    finite = np.isfinite(dt_np) & np.isfinite(dur_np)
+    return finite & (dur_np > 0.0) & (dt_np >= 0.0) & (dt_np < ratio * dur_np)
+
+
+def compute_inverse_pop_novelty_weights(
+    chosen_pop: torch.Tensor,
+    *,
+    alpha: float = 0.50,
+    pop_ref: float = 1e-3,
+    min_weight: float = 0.25,
+    max_weight: float = 4.0,
+    eps: float = 1e-8,
+    valid_mask: torch.Tensor | None = None,
+    normalize: bool = False,
+) -> torch.Tensor:
+    """Compute inverse-popularity novelty weights `clamp((pop_ref / (p + eps)) ** alpha, min, max)`.
+
+    Strictly monotone decreasing in `chosen_pop` whenever `alpha > 0` and unclamped:
+    unseen niche tracks (`p1 < p2`) receive strictly higher weight (`w(p1) > w(p2)`).
+    Non-finite or negative popularity values are safely sanitized to `pop_ref` (neutral weight `1.0`).
+    """
+    p = chosen_pop.float()
+    finite = torch.isfinite(p) & (p >= 0.0)
+    p_safe = torch.where(finite, p, torch.full_like(p, float(pop_ref)))
+    ratio = float(pop_ref) / (p_safe + float(eps))
+    w = ratio.clamp(min=1e-12).pow(float(alpha))
+    w = w.clamp(min=float(min_weight), max=float(max_weight))
+    if valid_mask is not None:
+        vm = valid_mask.to(device=w.device, dtype=torch.bool)
+        w = torch.where(vm, w, torch.zeros_like(w))
+        if normalize:
+            denom = w.sum() / vm.float().sum().clamp(min=1.0)
+            w = w / denom.clamp(min=1e-6)
+    elif normalize:
+        w = w / w.mean().clamp(min=1e-6)
+    return w
+
+
+class TasteXfmrDPOLoss(nn.Module):
+    """KL-anchored inverse-popularity DPO loss for Phase 3b offline discovery-RL.
+
+    Optimizes preference pairs `(y_w, y_l)` where:
+      - `y_w` (`chosen`): unseen completed long-session-return tracks.
+      - `y_l` (`rejected`): hard negatives / implicit skips (`dt < 0.4 * dur_prev`) /
+        high-logit popularity traps.
+
+    Anchored to the frozen SFT reference `UserTasteTransformer` via both the DPO implicit
+    reward margin `h = beta * ((s_pi(y_w) - s_pi(y_l)) - (s_ref(y_w) - s_ref(y_l)))` AND an
+    explicit KL regularization term (full-candidate KL when full candidate logits are given,
+    else pairwise score-drift penalty). When `policy == ref`, `h == 0`, `kl == 0`, and the
+    unweighted DPO objective equals exact `ln(2)`.
+    """
+
+    def __init__(self, cfg: TasteXfmrDPOConfig | None = None):
+        super().__init__()
+        self.cfg = cfg if cfg is not None else TasteXfmrDPOConfig()
+
+    def forward(
+        self,
+        policy_chosen_scores: torch.Tensor,
+        policy_rejected_scores: torch.Tensor,
+        ref_chosen_scores: torch.Tensor,
+        ref_rejected_scores: torch.Tensor,
+        *,
+        chosen_pop: torch.Tensor | None = None,
+        pair_valid_mask: torch.Tensor | None = None,
+        policy_logits_full: torch.Tensor | None = None,
+        ref_logits_full: torch.Tensor | None = None,
+        cand_valid_mask: torch.Tensor | None = None,
+        return_metrics: bool = True,
+    ) -> tuple[torch.Tensor, dict[str, float]]:
+        c = self.cfg
+        s_pi_w = policy_chosen_scores.float()
+        s_pi_l = policy_rejected_scores.float()
+        s_ref_w = ref_chosen_scores.detach().float()
+        s_ref_l = ref_rejected_scores.detach().float()
+
+        if s_pi_w.shape != s_pi_l.shape or s_pi_w.shape != s_ref_w.shape or s_pi_w.shape != s_ref_l.shape:
+            raise ValueError(
+                "All four score tensors must share the same shape, got "
+                f"{tuple(s_pi_w.shape)}, {tuple(s_pi_l.shape)}, {tuple(s_ref_w.shape)}, {tuple(s_ref_l.shape)}"
+            )
+
+        if pair_valid_mask is not None:
+            vm = pair_valid_mask.to(device=s_pi_w.device, dtype=torch.bool)
+        else:
+            vm = torch.ones_like(s_pi_w, dtype=torch.bool)
+
+        policy_margin = s_pi_w - s_pi_l
+        ref_margin = s_ref_w - s_ref_l
+        reward_margin = float(c.beta) * (policy_margin - ref_margin)
+
+        eps = float(c.label_smoothing)
+        if eps > 0.0:
+            per_pair_dpo = -(1.0 - eps) * F.logsigmoid(reward_margin) - eps * F.logsigmoid(-reward_margin)
+        else:
+            per_pair_dpo = -F.logsigmoid(reward_margin)
+
+        if chosen_pop is not None:
+            w_nov = compute_inverse_pop_novelty_weights(
+                chosen_pop.to(device=s_pi_w.device),
+                alpha=float(c.novelty_alpha),
+                pop_ref=float(c.novelty_pop_ref),
+                min_weight=float(c.novelty_min_weight),
+                max_weight=float(c.novelty_max_weight),
+                eps=float(c.novelty_eps),
+                valid_mask=vm,
+                normalize=bool(c.normalize_novelty_weights),
+            )
+        else:
+            w_nov = vm.float()
+
+        valid_weight_sum = w_nov.sum().clamp(min=1e-6)
+        has_valid = vm.any().float()
+        loss_dpo = ((per_pair_dpo * w_nov).sum() / valid_weight_sum) * has_valid
+
+        # Explicit KL anchor to frozen SFT reference (exact 0.0 when policy == ref)
+        if policy_logits_full is not None and ref_logits_full is not None:
+            p_full = policy_logits_full.float()
+            r_full = ref_logits_full.detach().float()
+            if cand_valid_mask is not None:
+                cvm = cand_valid_mask.to(device=p_full.device, dtype=torch.bool)
+                # Ensure at least slot 0 is valid per row (branchless)
+                row_any = cvm.any(dim=-1)
+                c0 = torch.zeros_like(cvm)
+                c0[:, 0] = ~row_any
+                cvm_safe = cvm | c0
+                p_masked = p_full.masked_fill(~cvm_safe, -1e9)
+                r_masked = r_full.masked_fill(~cvm_safe, -1e9)
+                log_p = F.log_softmax(p_masked, dim=-1)
+                log_r = F.log_softmax(r_masked, dim=-1)
+                prob_r = torch.softmax(r_masked, dim=-1).masked_fill(~cvm_safe, 0.0)
+                row_kl = (prob_r * (log_r - log_p).masked_fill(~cvm_safe, 0.0)).sum(dim=-1)
+                loss_kl = (row_kl * row_any.float()).sum() / row_any.float().sum().clamp(min=1.0)
+            else:
+                log_p = F.log_softmax(p_full, dim=-1)
+                log_r = F.log_softmax(r_full, dim=-1)
+                prob_r = torch.softmax(r_full, dim=-1)
+                loss_kl = (prob_r * (log_r - log_p)).sum(dim=-1).mean()
+            loss_kl = loss_kl.clamp(min=0.0)
+        else:
+            drift_sq = 0.5 * ((s_pi_w - s_ref_w).pow(2) + (s_pi_l - s_ref_l).pow(2))
+            loss_kl = ((drift_sq * vm.float()).sum() / vm.float().sum().clamp(min=1.0)) * has_valid
+
+        total = loss_dpo + float(c.kl_anchor_weight) * loss_kl
+
+        if not return_metrics:
+            return total, {}
+
+        vm_f = vm.float()
+        vm_denom = vm_f.sum().clamp(min=1.0)
+        win_acc = (((policy_margin > 0.0).float() * vm_f).sum() / vm_denom).detach().item()
+        mean_margin = ((policy_margin * vm_f).sum() / vm_denom).detach().item()
+        mean_ref_margin = ((ref_margin * vm_f).sum() / vm_denom).detach().item()
+        mean_nov_w = (w_nov.sum() / vm_denom).detach().item()
+        metrics = {
+            "loss_total": float(total.detach().item()),
+            "loss_dpo": float(loss_dpo.detach().item()),
+            "loss_kl": float(loss_kl.detach().item()),
+            "dpo_win_acc": float(win_acc),
+            "dpo_policy_margin": float(mean_margin),
+            "dpo_ref_margin": float(mean_ref_margin),
+            "dpo_mean_novelty_weight": float(mean_nov_w),
+            "dpo_ln2_baseline": float(math.log(2.0)),
+        }
+        return total, metrics
+
+
+@torch.no_grad()
+def mine_dpo_preference_indices(
+    ref_logits: torch.Tensor,
+    pos_mask: torch.Tensor,
+    *,
+    cand_valid_mask: torch.Tensor | None = None,
+    skip_cand_mask: torch.Tensor | None = None,
+    cand_pop: torch.Tensor | None = None,
+    pop_trap_quantile: float = 0.85,
+) -> dict[str, torch.Tensor]:
+    """Mine `(chosen_idx, rejected_idx)` per row from a candidate pool using the frozen SFT reference.
+
+    Preference selection priority for `rejected` (`~pos_mask & cand_valid_mask`):
+      1. Implicit skips (`skip_cand_mask`, including `dt < 0.4 * dur_prev`) with highest reference logit.
+      2. High-logit popularity traps (`cand_pop >= quantile(pop_trap_quantile)` and not positive).
+      3. Hardest non-positive negative (highest `ref_logits` among remaining valid negatives).
+    """
+    logits = ref_logits.detach().float()
+    B, C = logits.shape
+    pm = pos_mask.to(device=logits.device, dtype=torch.bool)
+    vm = (
+        cand_valid_mask.to(device=logits.device, dtype=torch.bool)
+        if cand_valid_mask is not None
+        else torch.ones((B, C), device=logits.device, dtype=torch.bool)
+    )
+    pm = pm & vm
+    neg_mask = vm & (~pm)
+
+    # Chosen: valid positive with lowest popularity (encouraging unseen discovery) or first valid positive
+    if cand_pop is not None:
+        cp = cand_pop.to(device=logits.device, dtype=torch.float32)
+        chosen_score = (-cp).masked_fill(~pm, -1e9)
+    else:
+        chosen_score = logits.masked_fill(~pm, -1e9)
+    chosen_idx = chosen_score.argmax(dim=-1)  # (B,)
+
+    # Rejected: prioritize implicit skip (+2000 boost), then high-pop trap (+1000 boost), then hardest neg
+    rej_score = logits.masked_fill(~neg_mask, -1e9)
+    if cand_pop is not None:
+        cp = cand_pop.to(device=logits.device, dtype=torch.float32)
+        q_val = torch.quantile(cp, float(pop_trap_quantile), dim=-1, keepdim=True)
+        pop_trap = neg_mask & (cp >= q_val)
+        rej_score = torch.where(pop_trap, logits + 1000.0, rej_score)
+    if skip_cand_mask is not None:
+        sm = skip_cand_mask.to(device=logits.device, dtype=torch.bool) & neg_mask
+        rej_score = torch.where(sm, logits + 2000.0, rej_score)
+
+    rejected_idx = rej_score.argmax(dim=-1)  # (B,)
+    pair_valid = pm.any(dim=-1) & neg_mask.any(dim=-1)
+    chosen_pop_out = (
+        torch.gather(cand_pop.to(device=logits.device, dtype=torch.float32), 1, chosen_idx.unsqueeze(1)).squeeze(1)
+        if cand_pop is not None
+        else None
+    )
+    out: dict[str, torch.Tensor] = {
+        "chosen_idx": chosen_idx,
+        "rejected_idx": rejected_idx,
+        "pair_valid_mask": pair_valid,
+    }
+    if chosen_pop_out is not None:
+        out["chosen_pop"] = chosen_pop_out
+    return out
+
+
+class TasteDPOForwardLossModule(nn.Module):
+    """Single-graph compile-clean DPO step wrapper (frozen SFT ref vs trainable policy)."""
+
+    def __init__(
+        self,
+        policy_model: UserTasteTransformer,
+        ref_model: UserTasteTransformer,
+        dpo_criterion: TasteXfmrDPOLoss,
+    ):
+        super().__init__()
+        self.policy_model = policy_model
+        self.ref_model = ref_model
+        self.dpo_criterion = dpo_criterion
+        for p in self.ref_model.parameters():
+            p.requires_grad = False
+        self.ref_model.eval()
+
+    def forward(
+        self,
+        hist_audio: TrackAudioFeatures,
+        hist_engagement: ImplicitEngagement,
+        hist_mask: torch.Tensor,
+        cand_audio: TrackAudioFeatures,
+        chosen_idx: torch.Tensor,
+        rejected_idx: torch.Tensor,
+        *,
+        chosen_pop: torch.Tensor | None = None,
+        pair_valid_mask: torch.Tensor | None = None,
+        cand_valid_mask: torch.Tensor | None = None,
+        return_metrics: bool = False,
+    ) -> tuple[torch.Tensor, dict[str, float]]:
+        pol_out = self.policy_model(hist_audio, hist_engagement, hist_mask, cand_audio=cand_audio)
+        with torch.no_grad():
+            ref_out = self.ref_model(hist_audio, hist_engagement, hist_mask, cand_audio=cand_audio)
+
+        pol_logits = pol_out["logits"]
+        ref_logits = ref_out["logits"]
+        c_idx = chosen_idx.unsqueeze(1)
+        r_idx = rejected_idx.unsqueeze(1)
+        pol_w = torch.gather(pol_logits, 1, c_idx).squeeze(1)
+        pol_l = torch.gather(pol_logits, 1, r_idx).squeeze(1)
+        ref_w = torch.gather(ref_logits, 1, c_idx).squeeze(1)
+        ref_l = torch.gather(ref_logits, 1, r_idx).squeeze(1)
+
+        return self.dpo_criterion(
+            pol_w,
+            pol_l,
+            ref_w,
+            ref_l,
+            chosen_pop=chosen_pop,
+            pair_valid_mask=pair_valid_mask,
+            policy_logits_full=pol_logits,
+            ref_logits_full=ref_logits,
+            cand_valid_mask=cand_valid_mask,
+            return_metrics=return_metrics,
+        )

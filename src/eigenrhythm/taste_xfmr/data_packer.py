@@ -26,6 +26,7 @@ Builds deterministic, memory-mapped (`.npy` CSR) user-sequence shards with:
 from __future__ import annotations
 
 import bz2
+import csv
 import gzip
 import hashlib
 import json
@@ -518,6 +519,7 @@ class ZeroLeakageBlocklist:
         block_p6_held_r6_tracks: bool = True,
         block_ug1k_eval_tracks: bool = False,
         block_personal_library_tracks: bool = False,
+        block_mtt_eval_tracks: bool = True,
     ) -> ZeroLeakageBlocklist:
         """Assemble full zero-leakage blocklist strictly read-only from local data directory."""
         root = Path(data_dir)
@@ -624,6 +626,18 @@ class ZeroLeakageBlocklist:
             for sl in mm.get("slices_used", []) + mm.get("disjoint_slices", []):
                 bl.blocked_mpd_slices.add(str(sl))
             bl.loaded_sources.append(str(mpd_man))
+
+        # 6. MagnaTagATune (MTT) academic benchmark clips (read-only)
+        mtt_csv = root / "academic_suite/mtt/clip_info_final.csv"
+        if block_mtt_eval_tracks and mtt_csv.is_file():
+            with mtt_csv.open("r", encoding="utf-8", errors="ignore") as fh:
+                reader = csv.DictReader(fh, delimiter="\t")
+                for row in reader:
+                    art = row.get("artist") or ""
+                    tit = row.get("title") or ""
+                    if art or tit:
+                        bl.add_blocked_track(artist=art or None, title=tit or None)
+            bl.loaded_sources.append(str(mtt_csv))
 
         return bl
 
