@@ -61,13 +61,21 @@ TEXT_BANK = [
 ]
 
 
-def _colab(cfg: Config, *args: str, input: str | None = None, check: bool = True, timeout: int = 1800) -> str:
+def _colab(
+    cfg: Config,
+    *args: str,
+    input: str | None = None,
+    check: bool = True,
+    timeout: int = 1800,
+    extra_env: dict[str, str] | None = None,
+) -> str:
     cmd = [cfg.get("colab.bin", "colab"), *args]
     if args and args[0] == "exec":
         # `colab exec` fails after 30 s without kernel output by default (model downloads are silent)
         cmd += ["--timeout", str(timeout)]
     log.info("$ %s", " ".join(shlex.quote(a) for a in cmd))
-    r = subprocess.run(cmd, input=input, capture_output=True, text=True, env=ENV, timeout=timeout)
+    run_env = {**ENV, **extra_env} if extra_env else ENV
+    r = subprocess.run(cmd, input=input, capture_output=True, text=True, env=run_env, timeout=timeout)
     out = (r.stdout or "") + (r.stderr or "")
     if check and r.returncode != 0:
         raise RuntimeError(f"colab {' '.join(args[:2])} failed ({r.returncode}): {out[-2000:]}")

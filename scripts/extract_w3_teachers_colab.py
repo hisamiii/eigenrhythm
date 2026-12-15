@@ -23,6 +23,7 @@ HARD SAFETY INVARIANTS (aligned with `scripts/run_wave2b_colab.py` & `AGENTS.md`
 from __future__ import annotations
 
 import argparse
+import inspect
 import json
 import logging
 import os
@@ -34,6 +35,7 @@ import time
 from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from pathlib import Path
+from typing import Any
 
 from eigenrhythm.audio.colab_bulk import (
     ENV,
@@ -51,6 +53,8 @@ log = logging.getLogger("extract_w3_teachers_colab")
 DEFAULT_SNIPE_GPUS: tuple[str, ...] = ("G4", "A100:HM", "A100", "H100", "H100:HM")
 SUPPORTED_TPUS: tuple[str, ...] = ("V6E1", "V5E1")
 FORBIDDEN_ALWAYS_GPUS: tuple[str, ...] = ("T4",)
+TPU_ASSIGN_REQUEST_TIMEOUT_S = 300
+TPU_ASSIGN_SUBPROCESS_TIMEOUT_S = 360
 DEFAULT_SNIPE_ROUNDS = 6
 DEFAULT_BACKOFF_SCHEDULE_S: tuple[float, ...] = (15.0, 30.0, 45.0, 60.0, 90.0, 120.0)
 HEARTBEAT_INTERVAL_S = 30.0
@@ -213,6 +217,20 @@ def resolve_hf_token_file(cfg: Config, stage_dir: Path) -> Path | None:
     return None
 
 
+def _colab_fn_accepts_kwarg(fn: Callable[..., Any], kwarg: str) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    p = sig.parameters.get(kwarg)
+    if p is not None and p.kind in (
+        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        inspect.Parameter.KEYWORD_ONLY,
+    ):
+        return True
+    return any(param.kind == inspect.Parameter.VAR_KEYWORD for param in sig.parameters.values())
+
+
 def snipe_colab_gpu(
     cfg: Config,
     *,
@@ -223,17 +241,29 @@ def snipe_colab_gpu(
     colab_fn: Callable[..., str] = _colab,
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> AcceleratorSpec:
-    """Multi-round GPU snipe using real variadic `_colab(cfg, *args, check=True, timeout=300)`."""
+    """Multi-round GPU/TPU snipe using variadic `_colab(cfg, *args, check=True, timeout=...)`.
+
+    For TPU specs (`V6E1`/`V5E1`), passes `COLAB_CLI_REQUEST_TIMEOUT=300` via `extra_env` and a
+    `>=360s` subprocess timeout because `colab_cli`'s default `AuthorizedSession` read timeout (120s)
+    is shorter than normal Cloud TPU VM cold provisioning.
+    """
     schedule = validate_snipe_plan(
         snipe_gpus,
         snipe_rounds=snipe_rounds,
         allow_l4_after_rounds=allow_l4_after_rounds,
     )
+    accepts_extra_env = _colab_fn_accepts_kwarg(colab_fn, "extra_env")
     for r_idx, round_specs in enumerate(schedule, start=1):
         for spec in round_specs:
             log.info("[snipe round %d/%d] trying %s on session %s ...", r_idx, len(schedule), spec.raw, session)
+            call_kw: dict[str, Any] = {
+                "check": True,
+                "timeout": TPU_ASSIGN_SUBPROCESS_TIMEOUT_S if spec.is_tpu else 300,
+            }
+            if spec.is_tpu and accepts_extra_env:
+                call_kw["extra_env"] = {"COLAB_CLI_REQUEST_TIMEOUT": str(TPU_ASSIGN_REQUEST_TIMEOUT_S)}
             try:
-                colab_fn(cfg, *spec.colab_new_args(session), check=True, timeout=300)
+                colab_fn(cfg, *spec.colab_new_args(session), **call_kw)
                 log.info("Sniped %s cleanly on session %s!", spec.raw, session)
                 return spec
             except (RuntimeError, subprocess.TimeoutExpired) as exc:

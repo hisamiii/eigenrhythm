@@ -134,6 +134,14 @@ def _to_cpu_recursive(obj: Any) -> Any:
     return obj
 
 
+def _all_grads_finite(params: list[nn.Parameter]) -> bool:
+    """Return True iff every non-None `.grad` tensor across `params` is completely finite."""
+    for p in params:
+        if p.grad is not None and not bool(torch.isfinite(p.grad).all().item()):
+            return False
+    return True
+
+
 def _ema_lerp_update(
     dsts: list[torch.Tensor],
     srcs: list[torch.Tensor],
@@ -2082,6 +2090,7 @@ def stage1_v2_train_step(
     zero_grad: bool = True,
     step_optimizer: bool = True,
     loss_scale: float = 1.0,
+    prior_loss_tensor: torch.Tensor | None = None,
 ) -> dict[str, Any]:
     """Run one Stage-1 distillation step from either raw audio OR precomputed `(feats, aux_stats)`.
 
@@ -2137,28 +2146,51 @@ def stage1_v2_train_step(
     bwd_loss = loss * float(loss_scale) if float(loss_scale) != 1.0 else loss
     bwd_loss.backward()
 
+    step_loss_t = loss.detach()
+    eff_loss_t = (
+        (prior_loss_tensor + step_loss_t) * float(loss_scale)
+        if prior_loss_tensor is not None
+        else step_loss_t
+    )
+
     if not step_optimizer:
         if is_xla:
             xla_sync()
         if not return_metrics:
-            metrics["_loss_tensor"] = loss.detach()
+            metrics["_loss_tensor"] = step_loss_t
         return metrics
 
-    gn_t: torch.Tensor | None = None
-    if grad_clip > 0.0:
-        params = trainable_params if trainable_params is not None else (
+    need_params = grad_clip > 0.0 or return_metrics or error_if_nonfinite
+    params: list[nn.Parameter] = (
+        trainable_params
+        if trainable_params is not None
+        else (
             [p for p in model.parameters() if p.requires_grad]
             + [p for p in criterion.parameters() if p.requires_grad]
         )
+    ) if need_params else []
+
+    gn_t: torch.Tensor | None = None
+    if grad_clip > 0.0:
         gn_t = torch.nn.utils.clip_grad_norm_(params, grad_clip, foreach=(not is_xla))
 
     # Guard against weight/EMA poisoning whenever syncing metrics or explicitly requested
     if return_metrics or error_if_nonfinite:
-        loss_val = float(metrics["loss_total"]) if "loss_total" in metrics else float(loss.detach().item())
-        gn_val = float(gn_t.item()) if gn_t is not None else 0.0
-        if return_metrics and gn_t is not None:
-            metrics["grad_norm"] = gn_val
-        if not (math.isfinite(loss_val) and math.isfinite(gn_val)):
+        if prior_loss_tensor is not None:
+            loss_val = float(eff_loss_t.item())
+            if return_metrics:
+                metrics["loss_total"] = loss_val
+        else:
+            loss_val = float(metrics["loss_total"]) if "loss_total" in metrics else float(step_loss_t.item())
+        if gn_t is not None:
+            gn_val = float(gn_t.item())
+            grads_ok = math.isfinite(gn_val)
+            if return_metrics:
+                metrics["grad_norm"] = gn_val
+        else:
+            grads_ok = _all_grads_finite(params)
+            gn_val = 0.0 if grads_ok else float("nan")
+        if not (math.isfinite(loss_val) and grads_ok):
             optimizer.zero_grad(set_to_none=True)
             metrics["skipped_nonfinite_step"] = True
             if error_if_nonfinite:
@@ -2166,7 +2198,7 @@ def stage1_v2_train_step(
                     f"Non-finite Stage-1 step aborted before optimizer.step(): loss={loss_val}, grad_norm={gn_val}"
                 )
             if not return_metrics:
-                metrics["_loss_tensor"] = loss.detach()
+                metrics["_loss_tensor"] = eff_loss_t
             return metrics
 
     optimizer.step()
@@ -2179,7 +2211,7 @@ def stage1_v2_train_step(
     if is_xla:
         xla_sync()
     if not return_metrics:
-        metrics["_loss_tensor"] = loss.detach()
+        metrics["_loss_tensor"] = eff_loss_t
     return metrics
 
 
@@ -2291,6 +2323,7 @@ def stage2_v2_cached_train_step(
     zero_grad: bool = True,
     step_optimizer: bool = True,
     loss_scale: float = 1.0,
+    prior_loss_tensor: torch.Tensor | None = None,
 ) -> dict[str, Any]:
     """Run one frozen-trunk Stage-2 CF step strictly through `cf_branch` (ZERO trunk forward!).
 
@@ -2355,28 +2388,51 @@ def stage2_v2_cached_train_step(
     bwd_loss = loss * float(loss_scale) if float(loss_scale) != 1.0 else loss
     bwd_loss.backward()
 
+    step_loss_t = loss.detach()
+    eff_loss_t = (
+        (prior_loss_tensor + step_loss_t) * float(loss_scale)
+        if prior_loss_tensor is not None
+        else step_loss_t
+    )
+
     if not step_optimizer:
         if is_xla:
             xla_sync()
         if not return_metrics:
-            metrics["_loss_tensor"] = loss.detach()
+            metrics["_loss_tensor"] = step_loss_t
         return metrics
 
-    gn_t: torch.Tensor | None = None
-    if grad_clip > 0.0:
-        params = trainable_params if trainable_params is not None else (
+    need_params = grad_clip > 0.0 or return_metrics or error_if_nonfinite
+    params: list[nn.Parameter] = (
+        trainable_params
+        if trainable_params is not None
+        else (
             raw_model.stage2_trainable_parameters()
             + [p for p in criterion.parameters() if p.requires_grad]
         )
+    ) if need_params else []
+
+    gn_t: torch.Tensor | None = None
+    if grad_clip > 0.0:
         gn_t = torch.nn.utils.clip_grad_norm_(params, grad_clip, foreach=(not is_xla))
 
     # Guard against CF weight/EMA poisoning whenever syncing metrics or explicitly requested
     if return_metrics or error_if_nonfinite:
-        loss_val = float(metrics["loss_total"]) if "loss_total" in metrics else float(loss.detach().item())
-        gn_val = float(gn_t.item()) if gn_t is not None else 0.0
-        if return_metrics and gn_t is not None:
-            metrics["grad_norm"] = gn_val
-        if not (math.isfinite(loss_val) and math.isfinite(gn_val)):
+        if prior_loss_tensor is not None:
+            loss_val = float(eff_loss_t.item())
+            if return_metrics:
+                metrics["loss_total"] = loss_val
+        else:
+            loss_val = float(metrics["loss_total"]) if "loss_total" in metrics else float(step_loss_t.item())
+        if gn_t is not None:
+            gn_val = float(gn_t.item())
+            grads_ok = math.isfinite(gn_val)
+            if return_metrics:
+                metrics["grad_norm"] = gn_val
+        else:
+            grads_ok = _all_grads_finite(params)
+            gn_val = 0.0 if grads_ok else float("nan")
+        if not (math.isfinite(loss_val) and grads_ok):
             optimizer.zero_grad(set_to_none=True)
             metrics["skipped_nonfinite_step"] = True
             if error_if_nonfinite:
@@ -2384,7 +2440,7 @@ def stage2_v2_cached_train_step(
                     f"Non-finite Stage-2 step aborted before optimizer.step(): loss={loss_val}, grad_norm={gn_val}"
                 )
             if not return_metrics:
-                metrics["_loss_tensor"] = loss.detach()
+                metrics["_loss_tensor"] = eff_loss_t
             return metrics
 
     optimizer.step()
@@ -2397,7 +2453,7 @@ def stage2_v2_cached_train_step(
     if is_xla:
         xla_sync()
     if not return_metrics:
-        metrics["_loss_tensor"] = loss.detach()
+        metrics["_loss_tensor"] = eff_loss_t
     return metrics
 
 
@@ -2477,6 +2533,15 @@ def save_v2_checkpoint(
                 if isinstance(v, torch.Tensor) and v.is_floating_point() and not bool(torch.isfinite(v).all().item()):
                     raise RuntimeError(f"Refusing to save checkpoint {p.name}: non-finite values in ema_state[{k!r}]")
     opt_state = _to_cpu_recursive(optimizer.state_dict()) if optimizer is not None else None
+    if isinstance(opt_state, dict):
+        for g in opt_state.get("param_groups", []):
+            if isinstance(g, dict):
+                lr_obj = g.get("lr")
+                if isinstance(lr_obj, torch.Tensor):
+                    g["lr"] = float(lr_obj.detach().cpu().item())
+                elif lr_obj is not None:
+                    g["lr"] = float(lr_obj)
+                g.pop("_xla_lr_float", None)
     sched_state = _to_cpu_recursive(scheduler.state_dict()) if scheduler is not None else None
     crit_state = _to_cpu_recursive(criterion.state_dict()) if criterion is not None else None
     payload: dict[str, Any] = {
@@ -2536,18 +2601,44 @@ def load_v2_checkpoint(
         if "drop_ratio" in ckpt:
             raw_model.set_drop_ratio(float(ckpt["drop_ratio"]))
     if optimizer is not None and ckpt.get("optimizer_state") is not None:
+        backend_flag_keys = ("fused", "foreach", "capturable")
+        saved_backend_flags = [
+            {k: g[k] for k in backend_flag_keys if k in g}
+            for g in optimizer.param_groups
+        ]
         optimizer.load_state_dict(ckpt["optimizer_state"])
         model_dev = next((p.device for p in raw_model.parameters()), torch.device("cpu"))
-        if model_dev.type == "xla":
-            for g in optimizer.param_groups:
-                lr_val = float(g["lr"].detach().cpu().item()) if isinstance(g.get("lr"), torch.Tensor) else float(g["lr"])
+        param_to_flags: dict[torch.Tensor, tuple[bool, bool]] = {}
+        for g, flags in zip(optimizer.param_groups, saved_backend_flags, strict=False):
+            for fk, fv in flags.items():
+                g[fk] = fv
+            lr_obj = g.get("lr")
+            lr_val = (
+                float(lr_obj.detach().cpu().item())
+                if isinstance(lr_obj, torch.Tensor)
+                else float(lr_obj)
+            )
+            if model_dev.type == "xla":
                 g["_xla_lr_float"] = lr_val
                 g["lr"] = torch.tensor(lr_val, dtype=torch.float32).to(device=model_dev)
-            for st in optimizer.state.values():
-                if isinstance(st, dict):
-                    for sk, sv in list(st.items()):
-                        if isinstance(sv, torch.Tensor) and sv.device != model_dev:
-                            st[sk] = sv.to(device=model_dev)
+            else:
+                g["lr"] = lr_val
+                g.pop("_xla_lr_float", None)
+            p_flags = (bool(g.get("fused", False)), bool(g.get("capturable", False)))
+            for p in g.get("params", ()):
+                if isinstance(p, torch.Tensor):
+                    param_to_flags[p] = p_flags
+        for p, st in optimizer.state.items():
+            if isinstance(st, dict):
+                p_dev = p.device if isinstance(p, torch.Tensor) else model_dev
+                is_fused, is_capturable = param_to_flags.get(p, (False, False))
+                step_dev = p_dev if (is_fused or is_capturable) else torch.device("cpu")
+                for sk, sv in list(st.items()):
+                    if not isinstance(sv, torch.Tensor):
+                        continue
+                    target_dev = step_dev if sk == "step" else p_dev
+                    if sv.device != target_dev:
+                        st[sk] = sv.to(device=target_dev)
     if scheduler is not None and ckpt.get("scheduler_state") is not None:
         scheduler.load_state_dict(ckpt["scheduler_state"])
     if criterion is not None and ckpt.get("criterion_state") is not None:

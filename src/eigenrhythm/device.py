@@ -11,6 +11,7 @@ Supports:
 from __future__ import annotations
 
 import contextlib
+import inspect
 import logging
 import os
 from typing import Any
@@ -122,6 +123,21 @@ def get_xla_device() -> torch.device:
     return xm.xla_device()
 
 
+def _accepts_wait_kwarg(fn: Any) -> bool:
+    """Return True iff `fn` accepts a `wait` keyword argument (ignoring local variables)."""
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    p = sig.parameters.get("wait")
+    if p is not None and p.kind in (
+        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        inspect.Parameter.KEYWORD_ONLY,
+    ):
+        return True
+    return any(param.kind == inspect.Parameter.VAR_KEYWORD for param in sig.parameters.values())
+
+
 def xla_sync(*, wait: bool = False) -> None:
     """Trigger one XLA step barrier (`torch_xla.sync()` / `xm.mark_step()`), optionally waiting for device ops."""
     torch_xla, xm = _import_torch_xla()
@@ -129,7 +145,10 @@ def xla_sync(*, wait: bool = False) -> None:
         return
     sync_fn = getattr(torch_xla, "sync", None)
     if callable(sync_fn):
-        sync_fn(wait=wait) if "wait" in getattr(getattr(sync_fn, "__code__", None), "co_varnames", ()) else sync_fn()
+        if _accepts_wait_kwarg(sync_fn):
+            sync_fn(wait=wait)
+        else:
+            sync_fn()
         if wait and hasattr(xm, "wait_device_ops"):
             xm.wait_device_ops()
         return

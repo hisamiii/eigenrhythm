@@ -4565,6 +4565,7 @@ def run_production_training(
                     error_if_nonfinite=error_if_nonfinite,
                 )
             loss_scale = 1.0 / float(grad_accum)
+            mb_loss_sum: torch.Tensor | None = None
             last_res: dict[str, Any] = {}
             for mb in range(grad_accum):
                 is_first = mb == 0
@@ -4598,7 +4599,12 @@ def run_production_training(
                     zero_grad=is_first,
                     step_optimizer=is_last,
                     loss_scale=loss_scale,
+                    prior_loss_tensor=mb_loss_sum if is_last else None,
                 )
+                if not is_last:
+                    lt_mb = last_res.get("_loss_tensor")
+                    if isinstance(lt_mb, torch.Tensor):
+                        mb_loss_sum = lt_mb if mb_loss_sum is None else (mb_loss_sum + lt_mb)
             return last_res
 
         s1_gate_calls = [0]

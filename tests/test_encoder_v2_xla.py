@@ -467,12 +467,12 @@ def test_amp_dev_type_and_xla_lerp_helper() -> None:
 
 
 def test_snipe_colab_gpu_recovers_from_stalled_tpu_timeout() -> None:
-    tried: list[list[str]] = []
+    tried: list[tuple[list[str], int, dict[str, str] | None]] = []
 
-    def _fake_colab(_cfg, *args, **_kw):
-        tried.append(list(args))
+    def _fake_colab(_cfg, *args, **kw):
+        tried.append((list(args), int(kw.get("timeout", 0)), kw.get("extra_env")))
         if "--tpu" in args:
-            raise subprocess.TimeoutExpired(cmd=["colab", *args], timeout=300)
+            raise subprocess.TimeoutExpired(cmd=["colab", *args], timeout=int(kw.get("timeout", 360)))
         return "ok"
 
     spec = snipe_colab_gpu(
@@ -484,7 +484,293 @@ def test_snipe_colab_gpu_recovers_from_stalled_tpu_timeout() -> None:
         sleep_fn=lambda _s: None,
     )
     assert spec.raw == "G4"
-    assert tried == [
+    assert tried[0] == (
         ["new", "-s", "eigenrhythm-v22-tpu-smoke", "--tpu", "V6E1"],
+        360,
+        {"COLAB_CLI_REQUEST_TIMEOUT": "300"},
+    )
+    assert tried[1] == (
         ["new", "-s", "eigenrhythm-v22-tpu-smoke", "--gpu", "G4"],
-    ]
+        300,
+        None,
+    )
+
+
+def test_xla_sync_ignores_local_wait_variable(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[str] = []
+
+    def _sync_local_wait_var() -> None:
+        wait = True  # local var named `wait` must NOT be mistaken for a parameter!
+        if wait:
+            calls.append("sync_no_arg")
+
+    fake_xm = types.SimpleNamespace(
+        mark_step=lambda: calls.append("mark_step"),
+        wait_device_ops=lambda: calls.append("wait_device_ops"),
+    )
+    monkeypatch.setattr(
+        dev_mod,
+        "_import_torch_xla",
+        lambda: (types.SimpleNamespace(sync=_sync_local_wait_var), fake_xm),
+    )
+    dev_mod.xla_sync(wait=True)
+    assert calls == ["sync_no_arg", "wait_device_ops"]
+
+    calls.clear()
+
+    def _sync_accepts_wait(*, wait: bool = False) -> None:
+        calls.append(f"sync_wait={wait}")
+
+    monkeypatch.setattr(
+        dev_mod,
+        "_import_torch_xla",
+        lambda: (types.SimpleNamespace(sync=_sync_accepts_wait), fake_xm),
+    )
+    dev_mod.xla_sync(wait=True)
+    assert calls == ["sync_wait=True", "wait_device_ops"]
+
+
+def test_cross_device_adamw_checkpoint_resume(tmp_path: Path) -> None:
+    torch.manual_seed(123)
+    cfg = _tiny_v2_cfg(drop_ratio=0.0)
+    m_src = EncoderV2Base(cfg)
+    c_src = EncoderV2Stage1Loss()
+    opt_src = build_v2_adamw(m_src, c_src, lr=3e-4, stage="stage1")
+    f = torch.randn(2, 240, 144)
+    a = torch.randn(2, 144, 4)
+    t = _synthetic_s1_targets(2, cfg)
+
+    # Run 1 step so AdamW state (`exp_avg`, `exp_avg_sq`, `step`) is populated
+    stage1_v2_train_step(m_src, c_src, opt_src, targets=t, feats=f, aux_stats=a)
+
+    # 1) XLA -> CPU: simulate XLA checkpoint (capturable=True, foreach=False, fused=False, 0-d tensor lr)
+    for g in opt_src.param_groups:
+        g["capturable"] = True
+        g["foreach"] = False
+        g["fused"] = False
+        g["_xla_lr_float"] = 2.5e-4
+        g["lr"] = torch.tensor(2.5e-4, dtype=torch.float32)
+
+    ckpt_xla = save_v2_checkpoint(
+        tmp_path / "from_xla.pt",
+        model=m_src,
+        optimizer=opt_src,
+        criterion=c_src,
+        step=5,
+        stage="stage1",
+    )
+    raw = torch.load(ckpt_xla, map_location="cpu", weights_only=False)
+    for g in raw["optimizer_state"]["param_groups"]:
+        assert isinstance(g["lr"], float) and g["lr"] == pytest.approx(2.5e-4)
+        assert "_xla_lr_float" not in g
+
+    m_cpu = EncoderV2Base(cfg)
+    c_cpu = EncoderV2Stage1Loss()
+    opt_cpu = build_v2_adamw(m_cpu, c_cpu, lr=3e-4, stage="stage1")
+    load_v2_checkpoint(ckpt_xla, model=m_cpu, optimizer=opt_cpu, criterion=c_cpu, map_location="cpu")
+    for g in opt_cpu.param_groups:
+        assert g["capturable"] is False
+        assert g["fused"] is False
+        assert isinstance(g["lr"], float) and g["lr"] == pytest.approx(2.5e-4)
+    for st in opt_cpu.state.values():
+        if "step" in st:
+            assert st["step"].device.type == "cpu"
+    # Must step cleanly on CPU with NO `AssertionError` about capturable devices
+    res_cpu = stage1_v2_train_step(m_cpu, c_cpu, opt_cpu, targets=t, feats=f, aux_stats=a)
+    assert res_cpu["loss_total"] > 0.0
+
+    # 2) CUDA -> XLA: saved ckpt has fused=True, capturable=False; target XLA optimizer keeps XLA flags
+    ckpt_cuda = tmp_path / "from_cuda.pt"
+    raw_cuda = copy.deepcopy(raw)
+    for g in raw_cuda["optimizer_state"]["param_groups"]:
+        g["fused"] = True
+        g["capturable"] = False
+        g["foreach"] = None
+        g["lr"] = 1.5e-4
+    torch.save(raw_cuda, ckpt_cuda)
+
+    m_xla_sim = EncoderV2Base(cfg)
+    c_xla_sim = EncoderV2Stage1Loss()
+    opt_xla_sim = build_v2_adamw(m_xla_sim, c_xla_sim, lr=3e-4, stage="stage1")
+    for g in opt_xla_sim.param_groups:
+        g["fused"] = False
+        g["foreach"] = False
+        g["capturable"] = True
+    load_v2_checkpoint(ckpt_cuda, model=m_xla_sim, optimizer=opt_xla_sim, criterion=c_xla_sim, map_location="cpu")
+    for g in opt_xla_sim.param_groups:
+        assert g["fused"] is False
+        assert g["foreach"] is False
+        assert g["capturable"] is True
+        assert g["lr"] == pytest.approx(1.5e-4)
+
+    # 3) XLA -> CUDA: legacy 0-d Tensor lr + capturable=True loaded into fused=True target keeps fused=True & float lr
+    ckpt_xla_legacy = tmp_path / "from_xla_legacy_tensor_lr.pt"
+    raw_legacy = copy.deepcopy(raw)
+    for g in raw_legacy["optimizer_state"]["param_groups"]:
+        g["fused"] = False
+        g["foreach"] = False
+        g["capturable"] = True
+        g["lr"] = torch.tensor(1.25e-4, dtype=torch.float32)
+    torch.save(raw_legacy, ckpt_xla_legacy)
+
+    m_cuda_sim = EncoderV2Base(cfg)
+    c_cuda_sim = EncoderV2Stage1Loss()
+    opt_cuda_sim = build_v2_adamw(m_cuda_sim, c_cuda_sim, lr=3e-4, stage="stage1")
+    for g in opt_cuda_sim.param_groups:
+        g["fused"] = True
+        g["capturable"] = False
+    load_v2_checkpoint(ckpt_xla_legacy, model=m_cuda_sim, optimizer=opt_cuda_sim, criterion=c_cuda_sim, map_location="cpu")
+    for g in opt_cuda_sim.param_groups:
+        assert g["fused"] is True
+        assert g["capturable"] is False
+        assert isinstance(g["lr"], float) and g["lr"] == pytest.approx(1.25e-4)
+
+
+@pytest.mark.parametrize("grad_clip", [1.0, 0.0])
+def test_grad_accum_mb0_nan_caught_without_poisoning(grad_clip: float) -> None:
+    torch.manual_seed(77)
+    cfg = _tiny_v2_cfg(drop_ratio=0.0)
+    model = EncoderV2Base(cfg)
+    crit = EncoderV2Stage1Loss()
+    opt = build_v2_adamw(model, crit, lr=1e-3, stage="stage1")
+    sched = build_wsd_scheduler(opt, warmup_steps=2, total_steps=10)
+    ema = UnwrappedModelEMA(model, decay=0.99, use_foreach=False)
+
+    weights_before = {k: v.detach().clone() for k, v in model.state_dict().items()}
+    f_nan = torch.full((2, 240, 144), float("nan"))
+    f_ok = torch.randn(2, 240, 144)
+    a_ok = torch.randn(2, 144, 4)
+    t_ok = _synthetic_s1_targets(2, cfg)
+
+    # Microbatch 0 produces NaN loss/grads; microbatch 1 is completely finite
+    r0 = stage1_v2_train_step(
+        model,
+        crit,
+        opt,
+        targets=t_ok,
+        feats=f_nan,
+        aux_stats=a_ok,
+        grad_clip=grad_clip,
+        return_metrics=False,
+        zero_grad=True,
+        step_optimizer=False,
+        loss_scale=0.5,
+    )
+    assert "_loss_tensor" in r0 and not bool(torch.isfinite(r0["_loss_tensor"]).item())
+
+    with pytest.raises(RuntimeError, match="Non-finite Stage-1 step aborted"):
+        stage1_v2_train_step(
+            model,
+            crit,
+            opt,
+            targets=t_ok,
+            feats=f_ok,
+            aux_stats=a_ok,
+            scheduler=sched,
+            ema=ema,
+            grad_clip=grad_clip,
+            return_metrics=True,
+            error_if_nonfinite=True,
+            zero_grad=False,
+            step_optimizer=True,
+            loss_scale=0.5,
+            prior_loss_tensor=r0["_loss_tensor"],
+        )
+
+    any_nan_w = any(
+        v.is_floating_point() and not bool(torch.isfinite(v).all().item())
+        for v in model.state_dict().values()
+    )
+    assert any_nan_w is False
+    for k, orig in weights_before.items():
+        assert torch.equal(orig, model.state_dict()[k]), f"Weight {k} mutated after aborted NaN step"
+    assert sched.last_epoch == 0
+    assert ema.num_updates == 0
+    assert all(p.grad is None for p in model.parameters())
+
+    # Non-log step (`return_metrics=False, error_if_nonfinite=False`) still propagates mb=0 NaN in `_loss_tensor`
+    r0_quiet = stage1_v2_train_step(
+        model,
+        crit,
+        opt,
+        targets=t_ok,
+        feats=f_nan,
+        aux_stats=a_ok,
+        grad_clip=grad_clip,
+        return_metrics=False,
+        zero_grad=True,
+        step_optimizer=False,
+        loss_scale=0.5,
+    )
+    r1_quiet = stage1_v2_train_step(
+        model,
+        crit,
+        opt,
+        targets=t_ok,
+        feats=f_ok,
+        aux_stats=a_ok,
+        grad_clip=grad_clip,
+        return_metrics=False,
+        error_if_nonfinite=False,
+        zero_grad=False,
+        step_optimizer=True,
+        loss_scale=0.5,
+        prior_loss_tensor=r0_quiet["_loss_tensor"],
+    )
+    assert "_loss_tensor" in r1_quiet
+    assert not bool(torch.isfinite(r1_quiet["_loss_tensor"]).item())
+
+
+def test_stage2_cached_grad_clip_zero_catches_nan_grad() -> None:
+    torch.manual_seed(31)
+    cfg = _tiny_v2_cfg(drop_ratio=0.0)
+    model = EncoderV2Base(cfg).eval()
+    f = torch.randn(4, 240, 144)
+    a = torch.randn(4, 144, 4)
+    with torch.no_grad():
+        frozen = model.extract_frozen_cf_inputs(f, a)
+
+    model.enter_stage2_frozen_trunk()
+    crit2 = EncoderV2Stage2Loss()
+    opt2 = build_v2_adamw(model, crit2, lr=2e-4, stage="stage2")
+    sched2 = build_cosine_scheduler(opt2, warmup_steps=2, total_steps=10)
+    ema2 = CFOnlyModelEMA(model, decay=0.99, use_foreach=False)
+    w_before = {k: v.detach().clone() for k, v in model.state_dict().items()}
+
+    frozen_a = {k: v[:2].clone() for k, v in frozen.items()}
+    frozen_b = {k: v[2:].clone() for k, v in frozen.items()}
+    # Inject NaN into frozen input on mb=0, finite on mb=1, with grad_clip=0.0
+    frozen_a_nan = {k: (torch.full_like(v, float("nan")) if k == "mulan_emb" else v) for k, v in frozen_a.items()}
+    r0 = stage2_v2_cached_train_step(
+        model,
+        crit2,
+        opt2,
+        frozen_a=frozen_a_nan,
+        frozen_b=frozen_b,
+        grad_clip=0.0,
+        return_metrics=False,
+        zero_grad=True,
+        step_optimizer=False,
+        loss_scale=0.5,
+    )
+    with pytest.raises(RuntimeError, match="Non-finite Stage-2 step aborted"):
+        stage2_v2_cached_train_step(
+            model,
+            crit2,
+            opt2,
+            frozen_a=frozen_a,
+            frozen_b=frozen_b,
+            scheduler=sched2,
+            ema=ema2,
+            grad_clip=0.0,
+            return_metrics=True,
+            error_if_nonfinite=True,
+            zero_grad=False,
+            step_optimizer=True,
+            loss_scale=0.5,
+            prior_loss_tensor=r0["_loss_tensor"],
+        )
+    for k, orig in w_before.items():
+        assert torch.equal(orig, model.state_dict()[k])
+    assert sched2.last_epoch == 0
+    assert ema2.num_updates == 0
