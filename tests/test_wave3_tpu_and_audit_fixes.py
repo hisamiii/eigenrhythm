@@ -963,7 +963,8 @@ def test_blocker3_and_4_double_resume_preflight_concurrency_and_fused_log(tmp_pa
         assert p2.rotations_completed == 1
         assert p2._active_version == 2
         # Simulate preflight gate draining 5 batches then restoring exact pre-preflight sampler state
-        pre_pf_st = s2.state_dict()
+        pre_pf_st = pf2.last_yielded_sampler_state_dict()
+        assert pre_pf_st is not None
         for _ in range(5):
             _ = pf2.next_batch()
         pf2.close()
@@ -1166,3 +1167,97 @@ def test_blocker5_colab_run_id_atomic_drain_launch_guard_and_bench_r6_wiring(
     src_b1k = Path("src/eigenrhythm/bench/bench_1k_p6.py").read_text(encoding="utf-8")
     assert "pop_r6[sorted(r6_exclude_all)] = 0.0" in src_b1k
     assert "exclude_track_ids=r6_exclude_all, n_users=3000" in src_b1k
+
+
+def test_blocker3_compile_gap_before_preflight_preserves_exact_cursor(tmp_path: Path) -> None:
+    """Reproduce 50ms compile gap after `AsyncCUDAPrefetcher(force_bg_thread=True)` start before preflight."""
+    import time
+    import soundfile as sf
+
+    import scripts.w3_train_worker as w
+    from eigenrhythm.encoder_v1.frontend import StereoMultiResFrontend
+
+    n_samples = 1000
+    sr = 24_000
+    n_tracks = 48
+    keys = [f"cg_{i:02d}" for i in range(n_tracks)]
+    tar_p = tmp_path / "cg.tar"
+    t = np.linspace(0.0, n_samples / sr, n_samples, dtype=np.float32)
+    with tarfile.open(tar_p, "w") as tf:
+        for i, k in enumerate(keys):
+            buf = io.BytesIO()
+            wav = np.stack([
+                0.3 * np.sin(2.0 * np.pi * (150.0 + 4.0 * i) * t),
+                0.3 * np.cos(2.0 * np.pi * (170.0 + 3.0 * i) * t),
+            ], axis=-1)
+            sf.write(buf, wav, sr, format="WAV", subtype="PCM_16")
+            raw = buf.getvalue()
+            ti = tarfile.TarInfo(name=f"{k}.wav")
+            ti.size = len(raw)
+            tf.addfile(ti, io.BytesIO(raw))
+
+    fe = StereoMultiResFrontend().eval()
+    cache = w.DiskFrontendMmapCache(tmp_path / "fe_cg", n_samples=n_samples, target_sr=sr)
+    cache.build_streaming(
+        tar_sources=[tar_p], keys=keys, frontend=fe, device=torch.device("cpu"),
+        batch_size=8, num_workers=1, quantize_u8=True,
+    )
+
+    class _StubIdx:
+        def __init__(self, stems_l: list[str]):
+            self.stems = stems_l
+
+        def fetch_item_tensors(self, idx: int) -> dict[str, torch.Tensor]:
+            return {"track_idx": torch.tensor(idx, dtype=torch.int64)}
+
+    stub_idx = _StubIdx(keys)
+    train_indices = list(range(n_tracks))
+
+    # Build pool with 48 active tracks (4/4 slabs) and advance sampler cleanly to cursor=16 (4 batches of B=4)
+    pool = w.RollingRamSlabPool(cache, keys, n_slabs=4, active_slabs=4, swap_every_steps=100, block_size=2, seed=5)
+    ds = w.Stage1Wave3Dataset(cache, stub_idx, train_indices, n_samples=n_samples, ram_slab_pool=pool)
+    try:
+        samp_setup = w.RollingSlabBatchSampler(pool, batch_size=4, batches_per_epoch=64, seed=19)
+        for _ in range(4):
+            _ = samp_setup._next_batch()
+        ckpt_state = samp_setup.state_dict()
+        assert ckpt_state["cursor"] == 16
+        expected_first_batch = samp_setup._next_batch()
+        expected_second_batch = samp_setup._next_batch()
+
+        # Resume: load_state_dict -> AsyncCUDAPrefetcher(force_bg_thread=True) -> 50ms compile gap!
+        samp_res = w.RollingSlabBatchSampler(pool, batch_size=4, batches_per_epoch=64, seed=999)
+        samp_res.load_state_dict(ckpt_state)
+        loader = w.build_async_dataloader(ds, batch_size=4, num_workers=0, batch_sampler=samp_res, device=torch.device("cpu"))
+        pref = w.AsyncCUDAPrefetcher(loader, torch.device("cpu"), sampler=samp_res, slab_pool=pool, force_bg_thread=True)
+        try:
+            # 50ms compile gap: bg thread eagerly fills queue (maxsize=2 + 1 in-flight -> cursor shifts > 16!)
+            time.sleep(0.05)
+            assert samp_res.state_dict()["cursor"] > 16, (
+                f"Expected bg thread to shift live sampler cursor past 16 during 50ms gap, got {samp_res.state_dict()['cursor']}"
+            )
+            # `last_yielded_sampler_state_dict()` MUST still preserve exact unshifted cursor=16!
+            pre_pf_state = pref.last_yielded_sampler_state_dict()
+            assert pre_pf_state is not None and pre_pf_state["cursor"] == 16
+
+            # Simulate preflight draining 5 batches, then close -> restore -> rebuild prefetcher
+            for _ in range(5):
+                _ = pref.next_batch()
+            pref.close()
+            samp_res.load_state_dict(pre_pf_state)
+            pref = w.AsyncCUDAPrefetcher(loader, torch.device("cpu"), sampler=samp_res, slab_pool=pool, force_bg_thread=True)
+
+            _xb0, tb0 = pref.next_batch()
+            _xb1, tb1 = pref.next_batch()
+            assert tb0["track_idx"].tolist() == expected_first_batch
+            assert tb1["track_idx"].tolist() == expected_second_batch
+        finally:
+            pref.close()
+    finally:
+        pool.close()
+        ds.close_worker_handles()
+
+    # Verify production worker uses `s1_prefetch.last_yielded_sampler_state_dict()` (not raw `s1_batch_sampler.state_dict()`)
+    src_w = Path("scripts/w3_train_worker.py").read_text(encoding="utf-8")
+    assert "init_s1_sampler_state = s1_batch_sampler.state_dict()" in src_w
+    assert "pre_pf_sampler_state = (\n                s1_prefetch.last_yielded_sampler_state_dict()" in src_w

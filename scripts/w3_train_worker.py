@@ -6340,6 +6340,9 @@ def run_production_training(
         )
         if s1_batch_sampler is not None and resume_extra_s1.get("s1_batch_sampler_state"):
             s1_batch_sampler.load_state_dict(resume_extra_s1["s1_batch_sampler_state"])
+        # Capture pristine pre-prefetcher sampler state BEFORE `AsyncCUDAPrefetcher` starts
+        # preloading (CUDA `_preload`) or spawning `_bg_thread` (TPU) during `maybe_compile_model`!
+        init_s1_sampler_state = s1_batch_sampler.state_dict() if s1_batch_sampler is not None else None
         s1_loader = build_async_dataloader(
             s1_train_ds,
             batch_size=B,
@@ -6589,9 +6592,15 @@ def run_production_training(
             )
 
         try:
-            # Snapshot sampler & host RNG state BEFORE preflight so preflight NEVER drains or shifts
-            # the resumed `RollingSlabBatchSampler`!
-            pre_pf_sampler_state = s1_batch_sampler.state_dict() if s1_batch_sampler is not None else None
+            # Snapshot exact unshifted sampler & host RNG state BEFORE preflight (never read
+            # `s1_batch_sampler.state_dict()` directly while `s1_prefetch` has already preloaded 1-3 batches!).
+            pre_pf_sampler_state = (
+                s1_prefetch.last_yielded_sampler_state_dict()
+                if s1_batch_sampler is not None
+                else None
+            )
+            if pre_pf_sampler_state is None:
+                pre_pf_sampler_state = init_s1_sampler_state
             pre_pf_py_rng = random.getstate()
             pre_pf_np_rng = np.random.get_state()
 
