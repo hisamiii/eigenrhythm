@@ -13,6 +13,8 @@ embeddings (`stream_compact`, `trajectory`, `dynamics_16`, `stem_active`) with:
 """
 
 from eigenrhythm.taste_xfmr.data_packer import (
+    CATALOG_NAME_TO_ID,
+    ID_TO_CATALOG_NAME,
     SECTION_SPAN_MODES,
     InteractionEvent,
     MemmapSequenceShardReader,
@@ -73,7 +75,9 @@ _LAZY_TRAIN_EXPORTS = frozenset({
     "TasteXfmrLoss",
     "TasteXfmrRankerPlugin",
     "assert_state_dict_finite",
+    "batch_has_skip_supervision",
     "build_taste_dataloaders",
+    "build_taste_optimizer_param_groups",
     "call_taste_forward_loss_module",
     "collate_taste_batch",
     "compute_null_safe_ranking_metrics",
@@ -114,7 +118,9 @@ def __getattr__(name: str):
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 __all__ = [
+    "CATALOG_NAME_TO_ID",
     "DEFAULT_P9_HF_CKPT_PREFIX",
+    "ID_TO_CATALOG_NAME",
     "SECTION_SPAN_MODES",
     "AudioToTasteBridge",
     "CatalogAudioStore",
@@ -150,8 +156,10 @@ __all__ = [
     "ZeroLeakagePackError",
     "assert_chronological_section_contract",
     "assert_state_dict_finite",
+    "batch_has_skip_supervision",
     "build_heard_section_mask",
     "build_taste_dataloaders",
+    "build_taste_optimizer_param_groups",
     "call_taste_forward_loss_module",
     "collapse_artist_text",
     "collate_taste_batch",

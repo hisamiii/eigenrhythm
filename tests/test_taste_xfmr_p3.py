@@ -919,13 +919,18 @@ def test_dpo_module_train_keeps_ref_model_permanently_in_eval() -> None:
     ref.load_state_dict(pol.state_dict())
     dpo_mod = TasteDPOForwardLossModule(pol, ref, TasteXfmrDPOLoss(TasteXfmrDPOConfig()))
 
+    # Matched eval-mode stochasticity: both ref and policy stay in eval mode under dpo_mod.train(),
+    # while policy parameters keep requires_grad=True and ref parameters stay frozen.
     dpo_mod.train()
-    assert dpo_mod.policy_model.training is True
+    assert dpo_mod.policy_model.training is False
     assert dpo_mod.ref_model.training is False
     assert all(not m.training for m in dpo_mod.ref_model.modules())
+    assert all(p.requires_grad for p in dpo_mod.policy_model.parameters())
+    assert all(not p.requires_grad for p in dpo_mod.ref_model.parameters())
 
     dpo_mod.train(True)
     assert dpo_mod.ref_model.training is False
+    assert dpo_mod.policy_model.training is False
 
     # Verify ref_model produces bit-for-bit identical logits across calls even while dpo_mod is in train mode
     batch = make_synthetic_taste_batch(cfg, batch_size=3, hist_len=6, n_candidates=8, seed=77)
@@ -937,6 +942,38 @@ def test_dpo_module_train_keeps_ref_model_permanently_in_eval() -> None:
             batch["hist_audio"], batch["hist_engagement"], batch["hist_mask"], cand_audio=batch["cand_audio"]
         )["logits"]
     assert torch.equal(r1, r2)
+
+    # Audit #10: when policy == ref under train() mode (and even if policy_model.train() is called directly),
+    # loss_kl == 0.0, dpo_policy_margin == dpo_ref_margin, and loss_dpo == ln(2) identically!
+    chosen_idx = torch.zeros(3, dtype=torch.long)
+    rejected_idx = torch.ones(3, dtype=torch.long)
+    for force_pol_train in (False, True):
+        if force_pol_train:
+            pol.train()
+        else:
+            dpo_mod.train()
+        loss_eq, m_eq = dpo_mod(
+            batch["hist_audio"],
+            batch["hist_engagement"],
+            batch["hist_mask"],
+            batch["cand_audio"],
+            chosen_idx,
+            rejected_idx,
+            return_metrics=True,
+        )
+        assert abs(m_eq["loss_kl"]) < 1e-7, f"Expected loss_kl==0, got {m_eq['loss_kl']}"
+        assert abs(m_eq["dpo_policy_margin"] - m_eq["dpo_ref_margin"]) < 1e-6
+        assert abs(m_eq["loss_dpo"] - math.log(2.0)) < 1e-6
+        assert abs(m_eq.get("loss_logit_scale_anchor", 0.0)) < 1e-7
+        assert abs(float(loss_eq.item()) - math.log(2.0)) < 1e-6
+    # Verify live gradients still flow into policy_model parameters
+    pol.zero_grad(set_to_none=True)
+    loss_eq.backward()
+    pol_grad_norm = sum(
+        float(p.grad.abs().sum().item()) for p in pol.parameters() if p.grad is not None
+    )
+    assert math.isfinite(pol_grad_norm) and pol_grad_norm > 0.0
+    assert all(p.grad is None for p in ref.parameters())
 
 
 def test_validate_p9_hf_ckpt_prefix_rejects_path_traversal() -> None:
@@ -1296,4 +1333,724 @@ def test_eval_bridge_novelty_diversity_diagnostics_and_top_play_truncation() -> 
         device="cpu",
     )
     assert np.allclose(sc_full, sc_top4, atol=1e-5)
+
+
+# ---------------------------------------------------------------------------
+# 10. Wave-4 Audit Regression Suite (#3, #10, #11)
+# ---------------------------------------------------------------------------
+
+
+def test_audit4_no_decay_param_groups_and_single_ref_forward_and_dpo_grad_accum(tmp_path: Path) -> None:
+    from eigenrhythm.taste_xfmr.train import build_taste_dataloaders, build_taste_optimizer_param_groups
+
+    torch.manual_seed(101)
+    cfg = TasteXfmrConfig.with_v22_heads("tiny", include_cf=True, cf_dropout_prob=0.25)
+    model = UserTasteTransformer(cfg)
+    groups = build_taste_optimizer_param_groups(model, weight_decay=0.05)
+    assert len(groups) == 2
+    decay_grp = next(g for g in groups if g["weight_decay"] > 0.0)
+    nodecay_grp = next(g for g in groups if g["weight_decay"] == 0.0)
+    assert decay_grp["weight_decay"] == pytest.approx(0.05)
+    assert all(p.ndim >= 2 for p in decay_grp["params"])
+    assert all(p.ndim < 2 for p in nodecay_grp["params"])
+    # Key 0D/1D scalars & norms must be in no_decay
+    nodecay_ids = {id(p) for p in nodecay_grp["params"]}
+    for p_check in (
+        model.maxsim_head.log_logit_scale,
+        model.log_temperature,
+        model.pos_eng_bias_scale,
+        model.skip_veto_head.raw_beta,
+        model.skip_veto_head.margin,
+        model.history_norm.weight,
+    ):
+        assert id(p_check) in nodecay_ids
+    # Every trainable param accounted for exactly once
+    all_grouped_ids = [id(p) for g in groups for p in g["params"]]
+    all_trainable_ids = [id(p) for p in model.parameters() if p.requires_grad]
+    assert len(all_grouped_ids) == len(set(all_grouped_ids)) == len(all_trainable_ids)
+
+    # Single ref_model forward when precomputed ref_logits are passed to TasteDPOForwardLossModule
+    ref = UserTasteTransformer(cfg)
+    ref.load_state_dict(model.state_dict())
+    ref_calls = [0]
+
+    def _count_ref_forward(_mod, _inp, _out):
+        ref_calls[0] += 1
+
+    handle = ref.register_forward_hook(_count_ref_forward)
+    try:
+        dpo_mod = TasteDPOForwardLossModule(model, ref, TasteXfmrDPOLoss(TasteXfmrDPOConfig()))
+        dpo_mod.train()
+        sb = make_synthetic_taste_batch(cfg, batch_size=3, hist_len=6, n_candidates=8, seed=101)
+        with torch.no_grad():
+            pre_ref = ref(sb["hist_audio"], sb["hist_engagement"], sb["hist_mask"], cand_audio=sb["cand_audio"])[
+                "logits"
+            ]
+        assert ref_calls[0] == 1
+        loss_reused, m_reused = dpo_mod(
+            sb["hist_audio"],
+            sb["hist_engagement"],
+            sb["hist_mask"],
+            sb["cand_audio"],
+            torch.zeros(3, dtype=torch.long),
+            torch.ones(3, dtype=torch.long),
+            ref_logits=pre_ref,
+            return_metrics=True,
+        )
+        assert ref_calls[0] == 1, f"Expected 0 extra ref_model forwards when ref_logits provided, got {ref_calls[0]}"
+        assert abs(m_reused["loss_kl"]) < 1e-7
+        assert abs(float(loss_reused.item()) - math.log(2.0)) < 1e-6
+    finally:
+        handle.remove()
+
+    # End-to-end run_dpo_post_training: grad_accum_steps=2, fresh catalog_mean, logit-scale drift clamp
+    shard_dir, cat_path = _pack_tiny_shards(tmp_path, n_users=24, n_items=40)
+    store = CatalogAudioStore.from_path(
+        cat_path,
+        temporal_k=6,
+        include_global_heads=True,
+        include_acoustic_mrl=True,
+        include_cf=True,
+    )
+    train_loader, val_loader, pop_prior, _ = build_taste_dataloaders(
+        shard_dir, store, batch_size=4, hist_len=8, n_candidates=10, seed=5
+    )
+
+    class _CountingLoader:
+        def __init__(self, inner):
+            self._inner = inner
+            self.dataset = inner.dataset
+            self.batches_fetched = 0
+
+        def __iter__(self):
+            for b in self._inner:
+                self.batches_fetched += 1
+                yield b
+
+        def __len__(self):
+            return len(self._inner)
+
+    counting_loader = _CountingLoader(train_loader)
+    pol = UserTasteTransformer(cfg)
+    # Plant a deliberately stale sentinel catalog_mean that MUST be refreshed before DPO
+    stale_mean = torch.full((cfg.d_section,), 9.0, dtype=torch.float32)
+    pol.catalog_mean.copy_(stale_mean)
+    ref_init_scale = float(pol.maxsim_head.log_logit_scale.detach().item())
+    ref_init_temp = float(pol.log_temperature.detach().item())
+
+    wcfg = P9WorkerConfig(
+        preset="tiny",
+        v22_all_heads=True,
+        cf_mode="s1_cf",
+        work_dir=str(tmp_path / "dpo_work"),
+        batch_size=4,
+        hist_len=8,
+        n_candidates=10,
+        grad_accum_steps=2,
+        use_bf16=False,
+        use_compile=False,
+        log_every=1,
+        dpo_steps=3,
+        dpo_warmup_steps=1,
+        dpo_lr=5e-2,  # aggressive lr to stress logit-scale clamp guard
+        dpo_max_logit_scale_drift=0.15,
+        dpo_eval_every=3,
+        seed=5,
+    )
+    summary = run_dpo_post_training(
+        pol,
+        counting_loader,  # type: ignore[arg-type]
+        val_loader=val_loader,
+        pop_prior=pop_prior,
+        wcfg=wcfg,
+        work_dir=tmp_path / "dpo_work",
+        device=torch.device("cpu"),
+    )
+    assert summary["steps_completed"] == 3
+    # grad_accum_steps=2 * dpo_steps=3 => exactly 6 micro-batches consumed
+    assert counting_loader.batches_fetched == 6
+    # catalog_mean was refreshed away from stale sentinel (unit-normalized catalog mean)
+    assert float((pol.catalog_mean - stale_mean).abs().max().item()) > 1.0
+    assert abs(float(pol.catalog_mean.norm().item()) - 1.0) < 1e-4
+    # Logit scale & temperature drift strictly bounded by dpo_max_logit_scale_drift
+    assert abs(float(pol.maxsim_head.log_logit_scale.detach().item()) - ref_init_scale) <= 0.15 + 1e-5
+    assert abs(float(pol.log_temperature.detach().item()) - ref_init_temp) <= 0.15 + 1e-5
+
+
+def test_audit4_skip_veto_dead_grad_gate_on_count_only_vs_skip_batches(tmp_path: Path) -> None:
+    from eigenrhythm.taste_xfmr.train import (
+        TastePreflightConfig,
+        TasteTrainConfig,
+        batch_has_skip_supervision,
+        build_taste_dataloaders,
+        train_taste_xfmr,
+    )
+
+    # 1. Count-only shards (synthetic_skip_rate=0.0, completion_ratio=None => all comp >= 0.70, 0 skips)
+    rng = np.random.default_rng(77)
+    n_items = 32
+    records = [
+        UserSequenceRecord(
+            user_key=f"count_only_u_{u}",
+            source_name="listenbrainz_2026_clean",
+            catalog="p6",
+            events=[
+                InteractionEvent(item_idx=int(it), play_count=float(1 + (i % 5)), completion_ratio=None)
+                for i, it in enumerate(rng.choice(n_items, size=8, replace=False).tolist())
+            ],
+            has_real_timestamps=False,
+        )
+        for u in range(20)
+    ]
+    shard_dir = tmp_path / "count_only_shards"
+    man = pack_user_sequences(
+        records,
+        shard_dir,
+        blocklist=ZeroLeakageBlocklist(),
+        cfg=PackerConfig(
+            seed=7,
+            min_history_len=3,
+            max_history_len=16,
+            n_targets=1,
+            synthetic_skip_rate=0.0,
+            val_user_frac=0.2,
+            test_user_frac=0.0,
+            n_catalog_items=n_items,
+        ),
+    )
+    assert man["counts"]["total_real_skips"] == 0 and man["counts"]["total_synthetic_skips"] == 0
+    cat_path = tmp_path / "cat.npz"
+    save_catalog_audio_npz(cat_path, _make_synthetic_v22_catalog(n_items=n_items, seed=11))
+    store = CatalogAudioStore.from_path(cat_path, temporal_k=6)
+    train_loader, val_loader, pop_prior, _ = build_taste_dataloaders(
+        shard_dir, store, batch_size=6, hist_len=8, n_candidates=10, seed=11
+    )
+    first_batch = next(iter(train_loader))
+    assert batch_has_skip_supervision(first_batch, skip_threshold=0.30) is False
+
+    cfg = TasteXfmrConfig.with_v22_heads("tiny", include_cf=True, cf_dropout_prob=0.25)
+    model = UserTasteTransformer(cfg)
+    sft_res = train_taste_xfmr(
+        model,
+        train_loader,
+        val_loader=val_loader,
+        pop_prior=pop_prior,
+        tcfg=TasteTrainConfig(
+            preset="tiny",
+            batch_size=6,
+            hist_len=8,
+            n_candidates=10,
+            steps=1,
+            warmup_steps=1,
+            use_bf16=False,
+            use_compile=False,
+            eval_every=1,
+            ckpt_every=1,
+            log_every=1,
+        ),
+        preflight_cfg=TastePreflightConfig(preflight_seconds=0.01, min_mfu_pct=0.0, min_measured_steps=1),
+        work_dir=tmp_path / "sft_count_only",
+        manifest_path=shard_dir / "manifest.json",
+        device="cpu",
+        run_preflight=True,
+    )
+    nh = sft_res["preflight"]["neural_health"]
+    assert nh["passed"] is True
+    assert nh["has_skip_supervision"] is False
+    assert nh["ignored_skip_veto_param_count"] > 0
+
+    # 2. When skips DO exist, SkipVetoHead stays 100% active with negative veto & live grads
+    skip_batch = make_synthetic_taste_batch(cfg, batch_size=4, hist_len=8, n_candidates=10, seed=13)
+    assert batch_has_skip_supervision(skip_batch, skip_threshold=0.30) is True
+    model.zero_grad(set_to_none=True)
+    out = model(
+        skip_batch["hist_audio"],
+        skip_batch["hist_engagement"],
+        skip_batch["hist_mask"],
+        cand_audio=skip_batch["cand_audio"],
+    )
+    assert bool(out["has_skips"].all().item()) is True
+    assert float(out["veto_penalty"].min().item()) < 0.0
+    loss_s, _ = TasteXfmrLoss(TasteLossConfig())(
+        out, skip_batch["pos_mask"], skip_cand_mask=skip_batch["skip_cand_mask"]
+    )
+    loss_s.backward()
+    skip_grads = [
+        float(p.grad.abs().sum().item())
+        for n, p in model.named_parameters()
+        if n.startswith("skip_veto_head.") and p.grad is not None
+    ]
+    assert len(skip_grads) > 0 and sum(skip_grads) > 0.0
+
+
+def test_audit4_eval_bridge_length64_consistency_and_canonical_artist_override(tmp_path: Path) -> None:
+    import sqlite3
+
+    from scipy.sparse import csr_matrix
+
+    from eigenrhythm.taste_xfmr.eval_bridge import evaluate_tastexfmr_on_bench_p6
+
+    rng = np.random.default_rng(2026)
+    cfg = TasteXfmrConfig.from_preset("tiny")
+    model = UserTasteTransformer(cfg).eval()
+    n_cat = 80
+    store = CatalogAudioStore(
+        stream_compact=rng.standard_normal((n_cat, 5, 6, 256)).astype(np.float16),
+        trajectory=np.zeros((n_cat, 6), dtype=np.float16),
+        dynamics_16=np.zeros((n_cat, 16), dtype=np.float16),
+        stem_active=np.ones((n_cat, 6, 4), dtype=np.float16),
+    )
+
+    # A. Length-64 ordering cliff fix: len <= 64 and len > 64 use identical playcount ordering,
+    #    completely invariant to raw track_id permutation (including tied playcounts).
+    items_64 = np.arange(64, dtype=np.int64)
+    plays_64 = np.linspace(64.0, 1.0, 64, dtype=np.float32)  # descending in track_id order
+    perm = rng.permutation(64)
+    items_64_perm = items_64[perm]
+    plays_64_perm = plays_64[perm]
+    # Add a 65th low-play track (play=0.5 < min(plays_64)=1.0) so len=65 > hist_len=64
+    items_65 = np.concatenate([items_64, np.array([70], dtype=np.int64)])
+    plays_65 = np.concatenate([plays_64, np.array([0.5], dtype=np.float32)])
+
+    sc_64, _ = score_user_histories_with_tastexfmr(
+        model, store, [(items_64, plays_64)], include_cf=False, hist_len=64, batch_size=1, device="cpu"
+    )
+    sc_64_perm, _ = score_user_histories_with_tastexfmr(
+        model, store, [(items_64_perm, plays_64_perm)], include_cf=False, hist_len=64, batch_size=1, device="cpu"
+    )
+    sc_65, _ = score_user_histories_with_tastexfmr(
+        model, store, [(items_65, plays_65)], include_cf=False, hist_len=64, batch_size=1, device="cpu"
+    )
+    assert np.allclose(sc_64, sc_64_perm, atol=1e-5)
+    assert np.allclose(sc_64, sc_65, atol=1e-5)
+
+    # Tied playcounts are also invariant to raw track_id input order
+    tied_items = np.array([5, 12, 23, 34, 45, 56], dtype=np.int64)
+    tied_plays = np.ones(6, dtype=np.float32)
+    sc_t1, _ = score_user_histories_with_tastexfmr(
+        model, store, [(tied_items, tied_plays)], include_cf=False, hist_len=64, batch_size=1, device="cpu"
+    )
+    sc_t2, _ = score_user_histories_with_tastexfmr(
+        model, store, [(tied_items[::-1], tied_plays)], include_cf=False, hist_len=64, batch_size=1, device="cpu"
+    )
+    assert np.allclose(sc_t1, sc_t2, atol=1e-5)
+
+    # B. Audit #3: evaluate_tastexfmr_on_bench_p6 canonicalizes artist IDs and passes track_artist_id_override
+    bench_dir = tmp_path / "bench_p6"
+    (bench_dir / "embeddings_v2").mkdir(parents=True)
+    (bench_dir / "bench_1k_cache").mkdir(parents=True)
+    n_syn = 24
+    # Raw artist IDs 0 and 1 are distinct, but share artist_mbid='mbid-merged' in corpus.sqlite
+    raw_arts = np.arange(n_syn, dtype=np.int64)
+    held_r6 = np.array([20, 21, 22, 23], dtype=np.int64)
+    np.savez(bench_dir / "fast_pack_p6f.npz", track_artist_id=raw_arts, held_r6_indices=held_r6)
+    (bench_dir / "embeddings_v2/keys.json").write_text(
+        json.dumps([f"track:{i}" for i in range(n_syn)]), encoding="utf-8"
+    )
+    con = sqlite3.connect(bench_dir / "corpus.sqlite")
+    con.execute(
+        "CREATE TABLE catalog_tracks (track_id INTEGER, artist TEXT, title TEXT, artist_mbid TEXT, "
+        "deezer_track_id INTEGER, chunk_status TEXT)"
+    )
+    con.execute("CREATE TABLE users (user_name TEXT, genre_bucket TEXT)")
+    con.execute("CREATE TABLE user_listens (user_name TEXT, track_id INTEGER, play_count INTEGER)")
+    for i in range(n_syn):
+        ambid = "mbid-merged" if i in (0, 1) else f"mbid-{i}"
+        con.execute(
+            "INSERT INTO catalog_tracks VALUES (?, ?, ?, ?, ?, 'ok')",
+            (i, f"Artist {i}", f"Title {i}", ambid, 1000 + i),
+        )
+    con.commit()
+    con.close()
+
+    # Minimal external CSRs (test & val) + synthetic catalog audio npz
+    mat = csr_matrix(np.ones((6, n_syn), dtype=np.float32))
+    for p_npz in (bench_dir / "external_lb_100k.npz", bench_dir / "bench_1k_cache/ext_lb_train_40k.npz"):
+        np.savez(
+            p_npz,
+            data=mat.data,
+            indices=mat.indices,
+            indptr=mat.indptr,
+            shape=np.array(mat.shape, dtype=np.int64),
+            track_artist_id=raw_arts,
+            train_user_pop=np.ones(n_syn, dtype=np.float64),
+        )
+    cat_npz = tmp_path / "cat_syn.npz"
+    save_catalog_audio_npz(cat_npz, _make_synthetic_v22_catalog(n_items=n_syn, seed=3))
+
+    captured_overrides: list[np.ndarray | None] = []
+    from eigenrhythm.bench import bench_1k_p6 as _b1k
+
+    orig_sample = _b1k.sample_stratified_1k_users
+
+    def _spy_sample(npz_path, held, **kwargs):
+        override = kwargs.get("track_artist_id_override")
+        captured_overrides.append(None if override is None else np.asarray(override, dtype=np.int64))
+        fake_users = [
+            {
+                "c_train_items": (np.array([0, 2, 3], dtype=np.int64), np.log1p(np.array([5.0, 2.0, 1.0]))),
+                "c_test_tracks": [4, 5],
+                "r6_train_items": (np.array([0, 2, 3], dtype=np.int64), np.log1p(np.array([5.0, 2.0, 1.0]))),
+                "r6_test_tracks": [20],
+            }
+            for _ in range(4)
+        ]
+        return fake_users, [0, 1, 2, 3], {}
+
+    _b1k.sample_stratified_1k_users = _spy_sample
+    try:
+        m_v22 = UserTasteTransformer(TasteXfmrConfig.with_v22_heads("tiny", include_cf=True, cf_dropout_prob=0.0))
+        res_p6 = evaluate_tastexfmr_on_bench_p6(
+            m_v22, cat_npz, tmp_path, modes=("0pct_cf",), hist_len=6, batch_size=2, device="cpu", max_test_users=4, max_val_users=4
+        )
+        assert res_p6["benchmark"] == "bench_p6"
+    finally:
+        _b1k.sample_stratified_1k_users = orig_sample
+
+    assert len(captured_overrides) == 2  # test_users and val_users
+    for ov in captured_overrides:
+        assert ov is not None
+        # Tracks 0 and 1 shared artist_mbid='mbid-merged' -> MUST have identical canonical artist ID
+        assert int(ov[0]) == int(ov[1])
+        assert int(ov[0]) != int(ov[2])
+
+
+def test_audit4_dual_catalog_disjoint_ids_and_ug1k_metadata_blocking(tmp_path: Path) -> None:
+    import sqlite3
+
+    from scipy.sparse import csr_matrix
+
+    from eigenrhythm.taste_xfmr.data_packer import CATALOG_NAME_TO_ID, MemmapSequenceShardReader
+    from scripts.pack_taste_sequences import main as pack_cli_main
+
+    # A. Dual-catalog pack persists explicit user_catalog.npy & fails closed when catalog_name is omitted
+    bl = ZeroLeakageBlocklist(blocked_track_indices={"p6": {0}, "ug1k": {1}})
+    recs = [
+        UserSequenceRecord(
+            user_key=f"p6_u_{u}",
+            source_name="listenbrainz_2026_clean",
+            catalog="p6",
+            events=[InteractionEvent(item_idx=1 + ((u + j) % 7), play_count=2.0) for j in range(5)],
+        )
+        for u in range(6)
+    ] + [
+        UserSequenceRecord(
+            user_key=f"ug_u_{u}",
+            source_name="listenbrainz_2026_clean",
+            catalog="ug1k",
+            events=[InteractionEvent(item_idx=2 + ((u + j) % 7), play_count=2.0) for j in range(5)],
+        )
+        for u in range(6)
+    ]
+    both_dir = tmp_path / "both_shards"
+    man = pack_user_sequences(
+        recs,
+        both_dir,
+        blocklist=bl,
+        cfg=PackerConfig(
+            seed=19,
+            min_history_len=3,
+            n_targets=1,
+            val_user_frac=0.0,
+            test_user_frac=0.0,
+            n_catalog_items=10,
+        ),
+        catalog_track_artist_ids={
+            "p6": np.arange(10, dtype=np.int64),
+            "ug1k": np.arange(12, dtype=np.int64),
+        },
+    )
+    assert man["multi_catalog"] is True
+    assert man["active_catalogs"] == ["p6", "ug1k"]
+    assert man["catalog_name_to_id"] == {"p6": CATALOG_NAME_TO_ID["p6"], "ug1k": CATALOG_NAME_TO_ID["ug1k"]}
+    assert man["blocked_catalog_track_indices"] == []  # never flattened across colliding namespaces
+    assert man["blocked_catalog_track_indices_by_catalog"] == {"p6": [0], "ug1k": [1]}
+    assert man["counts"]["per_catalog_users"] == {"p6": 6, "ug1k": 6}
+
+    rd = MemmapSequenceShardReader(both_dir / "shards" / man["shards"][0]["shard_name"])
+    assert rd.user_catalog is not None
+    cat_ids = [rd.get_user(i)["catalog_id"] for i in range(len(rd))]
+    assert cat_ids.count(CATALOG_NAME_TO_ID["p6"]) == 6
+    assert cat_ids.count(CATALOG_NAME_TO_ID["ug1k"]) == 6
+
+    store_p6 = CatalogAudioStore(
+        stream_compact=np.zeros((10, 5, 6, 256), dtype=np.float16),
+        trajectory=np.zeros((10, 6), dtype=np.float16),
+        dynamics_16=np.zeros((10, 16), dtype=np.float16),
+        stem_active=np.ones((10, 6, 4), dtype=np.float16),
+    )
+    # Fail-closed when catalog_name is omitted on a multi-catalog manifest
+    with pytest.raises(ValueError, match="Multi-catalog shard manifest"):
+        PackedTasteSequenceDataset(both_dir, store_p6, hist_len=6, n_candidates=5)
+
+    # Explicit catalog_name cleanly isolates users & per-catalog blocked track indices
+    ds_p6 = PackedTasteSequenceDataset(both_dir, store_p6, hist_len=6, n_candidates=5, catalog_name="p6")
+    ds_ug = PackedTasteSequenceDataset(both_dir, store_p6, hist_len=6, n_candidates=5, catalog_name="ug1k")
+    assert len(ds_p6) == 6 and len(ds_ug) == 6
+    assert 0 not in set(ds_p6.valid_neg_pool.tolist()) and 1 in set(ds_p6.valid_neg_pool.tolist())
+    assert 1 not in set(ds_ug.valid_neg_pool.tolist()) and 0 in set(ds_ug.valid_neg_pool.tolist())
+
+    # B. CLI `--catalog ug1k --catalog-emb-npz` enforces metadata blocking on ug1k tracks
+    #    even when a realistic wave3_blocklist.json contains union audio_blocked_* (with ug1k's own metadata)
+    syn_data = tmp_path / "syn_data"
+    (syn_data / "wave3_hygiene").mkdir(parents=True)
+    (syn_data / "wave3_dataprep").mkdir(parents=True)
+    (syn_data / "bench_underground_1k").mkdir(parents=True)
+    (syn_data / "bench_p6/embeddings_v2").mkdir(parents=True)
+    (syn_data / "academic_suite/mtt").mkdir(parents=True)
+    (syn_data / "academic_suite/mtt/clip_info_final.csv").write_text(
+        "clip_id\ttrack_number\ttitle\tartist\talbum\n"
+        "1\t1\tForbidden Track\tMTT Leaked Artist\tAlbum\n",
+        encoding="utf-8",
+    )
+    # Foreign p6 held_r6 track at tid=3 (matched via p6 held_r6 MBID & artist)
+    np.savez(
+        syn_data / "bench_p6/fast_pack_p6f.npz",
+        track_artist_id=np.array([10, 11], dtype=np.int64),
+        held_r6_indices=np.array([0], dtype=np.int64),
+    )
+    (syn_data / "bench_p6/embeddings_v2/keys.json").write_text(
+        json.dumps(["track:100", "track:101"]), encoding="utf-8"
+    )
+    p6_con = sqlite3.connect(syn_data / "bench_p6/corpus.sqlite")
+    p6_con.execute("CREATE TABLE users (username TEXT)")
+    p6_con.execute("INSERT INTO users VALUES ('p6_eval_user')")
+    p6_con.execute(
+        "CREATE TABLE catalog_tracks (track_id INTEGER, artist TEXT, title TEXT, recording_mbid TEXT, artist_mbid TEXT)"
+    )
+    p6_con.execute(
+        "INSERT INTO catalog_tracks VALUES (100, 'P6 Heldout Artist', 'P6 Heldout Song', 'p6-r6-rec-mbid', 'p6-r6-art-mbid')"
+    )
+    p6_con.execute(
+        "INSERT INTO catalog_tracks VALUES (101, 'P6 Clean Artist', 'P6 Clean Song', 'p6-clean-rec', 'p6-clean-art')"
+    )
+    p6_con.commit()
+    p6_con.close()
+
+    # Realistic wave3_blocklist.json where union audio_blocked_* includes ALL ug1k tracks' metadata
+    (syn_data / "wave3_dataprep/wave3_blocklist.json").write_text(
+        json.dumps(
+            {
+                "p6_corpus_usernames": ["p6_eval_user"],
+                "ug1k_eval_1k_usernames": ["ug1k_eval_user"],
+                "lb_blocked_usernames": [],
+                "p6_eval_1k_orig_ids": [999],
+                "p6_held_r6_artists": ["p6 heldout artist"],
+                "p6_held_r6_artist_titles": ["p6 heldout artist|||p6 heldout song"],
+                "ug1k_catalog_artists": [f"clean ug artist {i}" for i in range(8)],
+                "ug1k_catalog_artist_titles": [f"clean ug artist {i}|||clean song {i}" for i in range(8)],
+                "audio_blocked_artists": ["p6 heldout artist"] + [f"clean ug artist {i}" for i in range(8)],
+                "audio_blocked_artist_titles": ["p6 heldout artist|||p6 heldout song"]
+                + [f"clean ug artist {i}|||clean song {i}" for i in range(8)],
+                "audio_blocked_rec_mbids": ["p6-r6-rec-mbid"] + [f"rec-{i}" for i in range(8)],
+                "audio_blocked_art_mbids": ["p6-r6-art-mbid"] + [f"art-{i}" for i in range(8)],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    ug_con = sqlite3.connect(syn_data / "bench_underground_1k/corpus.sqlite")
+    ug_con.execute("CREATE TABLE users (username TEXT)")
+    ug_con.execute("INSERT INTO users VALUES ('ug1k_eval_user')")
+    ug_con.execute(
+        "CREATE TABLE catalog_tracks (track_id INTEGER, artist TEXT, title TEXT, recording_mbid TEXT, "
+        "artist_mbid TEXT, chunk_status TEXT)"
+    )
+    for tid in range(8):
+        if tid == 2:
+            art_name, tit_name, rmb, amb = "MTT Leaked Artist", "Forbidden Track", f"rec-{tid}", f"art-{tid}"
+        elif tid == 3:
+            art_name, tit_name, rmb, amb = "Different Name", "Different Song", "p6-r6-rec-mbid", f"art-{tid}"
+        else:
+            art_name, tit_name, rmb, amb = f"Clean UG Artist {tid}", f"Clean Song {tid}", f"rec-{tid}", f"art-{tid}"
+        ug_con.execute(
+            "INSERT INTO catalog_tracks VALUES (?, ?, ?, ?, ?, 'ok')",
+            (tid, art_name, tit_name, rmb, amb),
+        )
+    ug_con.commit()
+    ug_con.close()
+
+    ug_emb_npz = tmp_path / "ug1k_emb.npz"
+    np.savez(ug_emb_npz, keys=np.array([f"track:{i}" for i in range(8)]))
+    ug_mat = csr_matrix(np.ones((6, 8), dtype=np.float32))
+    np.savez(
+        syn_data / "wave3_hygiene/external_lb_wave3_ug1k_clean_surgical.npz",
+        t_ptr=ug_mat.indptr.astype(np.int64),
+        t_idx=ug_mat.indices.astype(np.int32),
+        t_cnt=ug_mat.data.astype(np.float32),
+        track_artist_id=np.arange(8, dtype=np.int64),
+    )
+
+    ug_out = tmp_path / "ug1k_packed"
+    rc = pack_cli_main(
+        [
+            "--data-dir",
+            str(syn_data),
+            "--output-dir",
+            str(ug_out),
+            "--catalog",
+            "ug1k",
+            "--catalog-emb-npz",
+            str(ug_emb_npz),
+            "--block-p6-held-r6",
+            "--block-mtt-eval-tracks",
+            "--min-history-len",
+            "3",
+            "--n-targets",
+            "1",
+        ]
+    )
+    assert rc == 0
+    ug_man = json.loads((ug_out / "manifest.json").read_text(encoding="utf-8"))
+    assert ug_man["leakage_audit"]["zero_overlap_verified"] is True
+    # Must NOT wipe clean ug1k tracks (6/6 users packed, ONLY MTT idx 2 + foreign p6 held_r6 MBID idx 3 blocked)
+    assert ug_man["counts"]["total_users"] == 6
+    assert ug_man["blocked_catalog_track_indices_by_catalog"]["ug1k"] == [2, 3]
+    # Track indices 2 and 3 must NOT appear in any packed history or target array
+    rd_ug = MemmapSequenceShardReader(ug_out / "shards" / ug_man["shards"][0]["shard_name"])
+    assert not ({2, 3} & set(np.asarray(rd_ug.hist_item_idx).tolist()))
+    assert not ({2, 3} & set(np.asarray(rd_ug.target_item_idx).tolist()))
+
+
+def test_audit4_cli_catalog_name_and_nan_skip_supervision_and_dry_run_no_decay(tmp_path: Path) -> None:
+    from eigenrhythm.taste_xfmr.model import ImplicitEngagement
+    from eigenrhythm.taste_xfmr.train import (
+        batch_has_skip_supervision,
+        main as train_cli_main,
+        parse_args as train_parse_args,
+    )
+    from scripts.p9_tastexfmr_worker import parse_args as worker_parse_args
+
+    # 1. Both CLIs expose --catalog-name (default None)
+    assert worker_parse_args(["--dry-run"]).catalog_name is None
+    assert worker_parse_args(["--catalog-name", "ug1k", "--dry-run"]).catalog_name == "ug1k"
+    assert train_parse_args(["--dry-run"]).catalog_name is None
+    assert train_parse_args(["--catalog-name", "p6", "--dry-run"]).catalog_name == "p6"
+
+    # 2. NaN completion alignment: matches _sanitize_completion_ratio (NaN -> 0.0 < skip_threshold => True)
+    nan_comp = torch.tensor([[0.90, float("nan"), 0.95]], dtype=torch.float32)
+    eng = ImplicitEngagement(
+        completion_ratio=nan_comp,
+        play_count=torch.ones((1, 3)),
+        recency_sec=torch.ones((1, 3)) * 100.0,
+        delta_prev_sec=torch.ones((1, 3)) * 60.0,
+        session_boundary=torch.zeros((1, 3)),
+    )
+    assert batch_has_skip_supervision({"hist_engagement": eng, "hist_mask": torch.ones((1, 3), dtype=torch.bool)}, 0.30) is True
+    # Masked-out NaN slot does NOT trigger skip supervision
+    assert (
+        batch_has_skip_supervision(
+            {"hist_engagement": eng, "hist_mask": torch.tensor([[True, False, True]], dtype=torch.bool)},
+            0.30,
+        )
+        is False
+    )
+
+    # 3. train.py --dry-run uses no_decay param groups cleanly
+    assert train_cli_main(["--preset", "tiny", "--dry-run"]) == 0
+
+    # 4. End-to-end multi-catalog (`--catalog both`) training smoke via BOTH p9_tastexfmr_worker & train.py with --catalog-name
+    n_items = 20
+    recs = [
+        UserSequenceRecord(
+            user_key=f"both_p6_{u}",
+            source_name="listenbrainz_2026_clean",
+            catalog="p6",
+            events=[InteractionEvent(item_idx=(u + j) % n_items, play_count=2.0) for j in range(6)],
+        )
+        for u in range(12)
+    ] + [
+        UserSequenceRecord(
+            user_key=f"both_ug_{u}",
+            source_name="listenbrainz_2026_clean",
+            catalog="ug1k",
+            events=[InteractionEvent(item_idx=(u + j) % n_items, play_count=3.0) for j in range(6)],
+        )
+        for u in range(12)
+    ]
+    both_dir = tmp_path / "dual_shards"
+    pack_user_sequences(
+        recs,
+        both_dir,
+        blocklist=ZeroLeakageBlocklist(),
+        cfg=PackerConfig(
+            seed=23,
+            min_history_len=3,
+            n_targets=1,
+            val_user_frac=0.25,
+            test_user_frac=0.0,
+            n_catalog_items=n_items,
+        ),
+    )
+    cat_path = tmp_path / "cat_dual.npz"
+    save_catalog_audio_npz(cat_path, _make_synthetic_v22_catalog(n_items=n_items, seed=23))
+
+    # p9_tastexfmr_worker with catalog_name="ug1k" succeeds cleanly
+    w_res = run_p9_worker(
+        P9WorkerConfig(
+            preset="tiny",
+            v22_all_heads=True,
+            cf_mode="s1_cf",
+            shard_dir=str(both_dir),
+            catalog_audio_path=str(cat_path),
+            catalog_name="ug1k",
+            work_dir=str(tmp_path / "w_ug1k"),
+            batch_size=4,
+            hist_len=6,
+            n_candidates=8,
+            steps=1,
+            warmup_steps=1,
+            use_bf16=False,
+            use_compile=False,
+            eval_every=1,
+            ckpt_every=1,
+            log_every=1,
+            run_preflight=True,
+            preflight_seconds=0.01,
+            min_mfu_pct=0.0,
+            device="cpu",
+        ),
+        dry_run=False,
+    )
+    assert w_res["sft"]["steps_completed"] == 1
+    assert w_res["plan"]["catalog_name"] == "ug1k"
+
+    # train.py CLI with --catalog-name p6 succeeds cleanly
+    rc_tr = train_cli_main(
+        [
+            "--preset",
+            "tiny",
+            "--shard-dir",
+            str(both_dir),
+            "--catalog-audio-path",
+            str(cat_path),
+            "--catalog-name",
+            "p6",
+            "--work-dir",
+            str(tmp_path / "tr_p6"),
+            "--batch-size",
+            "4",
+            "--hist-len",
+            "6",
+            "--n-candidates",
+            "8",
+            "--steps",
+            "1",
+            "--warmup-steps",
+            "1",
+            "--eval-every",
+            "1",
+            "--ckpt-every",
+            "1",
+            "--preflight-seconds",
+            "0.01",
+            "--min-mfu-pct",
+            "0.0",
+            "--device",
+            "cpu",
+        ]
+    )
+    assert rc_tr == 0
+
+
 

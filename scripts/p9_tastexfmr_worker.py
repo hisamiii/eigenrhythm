@@ -61,6 +61,7 @@ from eigenrhythm.taste_xfmr.train import (
     _move_batch_to_device,
     build_cosine_warmup_scheduler,
     build_taste_dataloaders,
+    build_taste_optimizer_param_groups,
     evaluate_val_loader_bits,
     load_taste_checkpoint,
     maybe_fit_catalog_mean_from_loader,
@@ -84,6 +85,7 @@ class P9WorkerConfig:
     cf_dropout_prob: float = 0.25
     shard_dir: str | None = None
     catalog_audio_path: str | None = None
+    catalog_name: str | None = None
     work_dir: str = "data/p9_tastexfmr_work"
     # SFT training hyperparameters
     batch_size: int = 256
@@ -128,6 +130,8 @@ class P9WorkerConfig:
     dpo_kl_weight: float = 0.10
     dpo_novelty_alpha: float = 0.50
     dpo_skip_dt_ratio: float = 0.40
+    dpo_logit_scale_anchor_weight: float = 0.10
+    dpo_max_logit_scale_drift: float = 0.25
     dpo_eval_every: int = 250
     dpo_ref_ckpt: str | None = None
 
@@ -189,28 +193,29 @@ def run_dpo_post_training(
     for p in ref_model.parameters():
         p.requires_grad = False
     ref_model.eval()
-    if (
-        raw_policy.cfg.use_catalog_mean_center
-        and raw_policy.catalog_mean is not None
-        and float(raw_policy.catalog_mean.abs().max().item()) == 0.0
-    ):
+    # Refresh catalog_mean cleanly against the active starting SFT/EMA weights before DPO
+    # so neither policy nor frozen ref inherits a stale or zero-initialized catalog_mean buffer.
+    if raw_policy.cfg.use_catalog_mean_center and raw_policy.catalog_mean is not None:
         if maybe_fit_catalog_mean_from_loader(raw_policy, train_loader, seed=int(wcfg.seed)):
-            if ref_model.catalog_mean is not None and float(ref_model.catalog_mean.abs().max().item()) == 0.0:
+            if ref_model.catalog_mean is not None:
                 ref_model.catalog_mean.copy_(raw_policy.catalog_mean)
+        elif ref_model.catalog_mean is not None:
+            ref_model.catalog_mean.copy_(raw_policy.catalog_mean)
 
     dpo_cfg = TasteXfmrDPOConfig(
         beta=float(wcfg.dpo_beta),
         kl_anchor_weight=float(wcfg.dpo_kl_weight),
         novelty_alpha=float(wcfg.dpo_novelty_alpha),
         skip_dt_ratio=float(wcfg.dpo_skip_dt_ratio),
+        logit_scale_anchor_weight=float(wcfg.dpo_logit_scale_anchor_weight),
+        max_logit_scale_drift=float(wcfg.dpo_max_logit_scale_drift),
     )
     dpo_crit = TasteXfmrDPOLoss(dpo_cfg)
-    dpo_step_mod = TasteDPOForwardLossModule(raw_policy, ref_model, dpo_crit)
+    dpo_step_mod = TasteDPOForwardLossModule(raw_policy, ref_model, dpo_crit, match_eval_stochasticity=True)
 
     opt = torch.optim.AdamW(
-        raw_policy.parameters(),
+        build_taste_optimizer_param_groups(raw_policy, weight_decay=float(wcfg.weight_decay)),
         lr=float(wcfg.dpo_lr),
-        weight_decay=float(wcfg.weight_decay),
         fused=(device.type == "cuda"),
     )
     sched = build_cosine_warmup_scheduler(
@@ -220,6 +225,11 @@ def run_dpo_post_training(
         min_lr_ratio=float(wcfg.min_lr_ratio),
     )
     ema = TasteModelEMA(raw_policy, decay=float(wcfg.ema_decay))
+    ref_log_scale_val = float(ref_model.maxsim_head.log_logit_scale.detach().item())
+    ref_log_temp_val = float(ref_model.log_temperature.detach().item())
+    max_scale_drift = float(dpo_cfg.max_logit_scale_drift)
+    min_log_temp = math.log(float(raw_policy.cfg.min_temperature))
+    max_log_temp = math.log(float(raw_policy.cfg.max_temperature))
     use_bf16 = bool(wcfg.use_bf16) and device.type in ("cuda", "cpu")
     amp_ctx_factory = (
         (lambda: torch.autocast(device_type=device.type, dtype=torch.bfloat16))
@@ -252,6 +262,7 @@ def run_dpo_post_training(
     ckpt_dpo_latest: Path | None = None
     pushed_hf_paths: list[str] = []
 
+    grad_accum = max(1, int(wcfg.grad_accum_steps))
     log_every = max(1, int(wcfg.log_every))
     eval_every = max(1, int(wcfg.dpo_eval_every))
     nan_check_every = max(1, int(wcfg.nan_check_every))
@@ -275,64 +286,76 @@ def run_dpo_post_training(
     for step in range(1, int(wcfg.dpo_steps) + 1):
         dpo_step_mod.train()
         opt.zero_grad(set_to_none=True)
-        batch = _move_batch_to_device(_next_batch(), device)
         is_log = (step == 1) or (step % log_every == 0) or (step == int(wcfg.dpo_steps))
         is_eval = (val_loader is not None) and (step % eval_every == 0 or step == int(wcfg.dpo_steps))
 
-        # Mine preference pairs using frozen SFT reference logits + train-only pop_prior
-        with torch.no_grad(), amp_ctx_factory():
-            ref_probe = ref_model(
-                batch["hist_audio"],
-                batch["hist_engagement"],
-                batch["hist_mask"],
-                cand_audio=batch["cand_audio"],
-            )
-        cand_pop = None
-        if pop_t is not None and "cand_item_idx" in batch:
-            c_idx = batch["cand_item_idx"].clamp(0, pop_t.shape[0] - 1)
-            cand_pop = pop_t[c_idx]
+        step_loss_tensor: torch.Tensor | None = None
+        metrics_accum: dict[str, float] = {}
+        for _acc in range(grad_accum):
+            batch = _move_batch_to_device(_next_batch(), device)
 
-        seen_cand_mask = batch.get("seen_cand_mask")
-        if seen_cand_mask is None and "hist_item_idx" in batch and "cand_item_idx" in batch:
-            eq_seen = batch["cand_item_idx"].long().unsqueeze(-1) == batch["hist_item_idx"].long().unsqueeze(1)
-            if "hist_mask" in batch:
-                eq_seen = eq_seen & batch["hist_mask"].bool().unsqueeze(1)
-            seen_cand_mask = eq_seen.any(dim=-1)
-        mined = mine_dpo_preference_indices(
-            ref_probe["logits"],
-            batch["pos_mask"],
-            cand_valid_mask=batch.get("cand_valid_mask"),
-            skip_cand_mask=batch.get("skip_cand_mask"),
-            cand_dt_sec=batch.get("cand_dt_sec"),
-            cand_dur_prev_sec=batch.get("cand_dur_prev_sec"),
-            hist_dt_sec=batch.get("hist_dt_sec", batch["hist_engagement"].delta_prev_sec),
-            hist_dur_prev_sec=batch.get("hist_dur_prev_sec"),
-            hist_session_boundary=batch["hist_engagement"].session_boundary,
-            skip_dt_ratio=float(dpo_cfg.skip_dt_ratio),
-            seen_cand_mask=seen_cand_mask,
-            hist_item_idx=batch.get("hist_item_idx"),
-            hist_mask=batch.get("hist_mask"),
-            cand_item_idx=batch.get("cand_item_idx"),
-            cand_pop=cand_pop,
-            pop_trap_quantile=float(dpo_cfg.pop_trap_quantile),
-        )
+            # Single frozen SFT reference forward reused for both preference mining and DPO loss/KL
+            with torch.no_grad(), amp_ctx_factory():
+                ref_probe = ref_model(
+                    batch["hist_audio"],
+                    batch["hist_engagement"],
+                    batch["hist_mask"],
+                    cand_audio=batch["cand_audio"],
+                )
+            cand_pop = None
+            if pop_t is not None and "cand_item_idx" in batch:
+                c_idx = batch["cand_item_idx"].clamp(0, pop_t.shape[0] - 1)
+                cand_pop = pop_t[c_idx]
 
-        with amp_ctx_factory():
-            loss, metrics = dpo_step_mod(
-                batch["hist_audio"],
-                batch["hist_engagement"],
-                batch["hist_mask"],
-                batch["cand_audio"],
-                mined["chosen_idx"],
-                mined["rejected_idx"],
-                chosen_pop=mined.get("chosen_pop"),
-                pair_valid_mask=mined["pair_valid_mask"],
+            seen_cand_mask = batch.get("seen_cand_mask")
+            if seen_cand_mask is None and "hist_item_idx" in batch and "cand_item_idx" in batch:
+                eq_seen = batch["cand_item_idx"].long().unsqueeze(-1) == batch["hist_item_idx"].long().unsqueeze(1)
+                if "hist_mask" in batch:
+                    eq_seen = eq_seen & batch["hist_mask"].bool().unsqueeze(1)
+                seen_cand_mask = eq_seen.any(dim=-1)
+            mined = mine_dpo_preference_indices(
+                ref_probe["logits"],
+                batch["pos_mask"],
                 cand_valid_mask=batch.get("cand_valid_mask"),
+                skip_cand_mask=batch.get("skip_cand_mask"),
+                cand_dt_sec=batch.get("cand_dt_sec"),
+                cand_dur_prev_sec=batch.get("cand_dur_prev_sec"),
+                hist_dt_sec=batch.get("hist_dt_sec", batch["hist_engagement"].delta_prev_sec),
+                hist_dur_prev_sec=batch.get("hist_dur_prev_sec"),
+                hist_session_boundary=batch["hist_engagement"].session_boundary,
+                skip_dt_ratio=float(dpo_cfg.skip_dt_ratio),
                 seen_cand_mask=seen_cand_mask,
-                return_metrics=is_log,
+                hist_item_idx=batch.get("hist_item_idx"),
+                hist_mask=batch.get("hist_mask"),
+                cand_item_idx=batch.get("cand_item_idx"),
+                cand_pop=cand_pop,
+                pop_trap_quantile=float(dpo_cfg.pop_trap_quantile),
             )
 
-        loss.backward()
+            with amp_ctx_factory():
+                loss, m_acc = dpo_step_mod(
+                    batch["hist_audio"],
+                    batch["hist_engagement"],
+                    batch["hist_mask"],
+                    batch["cand_audio"],
+                    mined["chosen_idx"],
+                    mined["rejected_idx"],
+                    chosen_pop=mined.get("chosen_pop"),
+                    pair_valid_mask=mined["pair_valid_mask"],
+                    cand_valid_mask=batch.get("cand_valid_mask"),
+                    seen_cand_mask=seen_cand_mask,
+                    ref_logits=ref_probe["logits"],
+                    return_metrics=is_log,
+                )
+
+            (loss / float(grad_accum)).backward()
+            loss_detached = loss.detach() / float(grad_accum)
+            step_loss_tensor = loss_detached if step_loss_tensor is None else (step_loss_tensor + loss_detached)
+            if is_log:
+                for mk, mv in m_acc.items():
+                    metrics_accum[mk] = metrics_accum.get(mk, 0.0) + float(mv) / float(grad_accum)
+
+        metrics = metrics_accum
         grad_norm_t: torch.Tensor | None = None
         if float(wcfg.grad_clip) > 0.0:
             grad_norm_t = torch.nn.utils.clip_grad_norm_(
@@ -340,9 +363,11 @@ def run_dpo_post_training(
             )
 
         # Fail-closed NaN/Inf guard (log steps + periodic non-log accumulated finite check)
-        loss_detached = loss.detach()
-        loss_accum_tensor = loss_detached if loss_accum_tensor is None else (loss_accum_tensor + loss_detached)
-        loss_accum_count += 1
+        if step_loss_tensor is not None:
+            loss_accum_tensor = (
+                step_loss_tensor if loss_accum_tensor is None else (loss_accum_tensor + step_loss_tensor)
+            )
+            loss_accum_count += 1
         if is_log:
             lv = float(metrics.get("loss_total", float("nan")))
             gn = float(grad_norm_t.detach().item()) if grad_norm_t is not None else 0.0
@@ -359,11 +384,30 @@ def run_dpo_post_training(
             _flush_finite_check(step)
 
         opt.step()
+        # Clamp logit-scale and temperature drift around frozen SFT reference so val_tau cannot blow up
+        if max_scale_drift >= 0.0:
+            with torch.no_grad():
+                raw_policy.maxsim_head.log_logit_scale.clamp_(
+                    max(0.0, ref_log_scale_val - max_scale_drift),
+                    min(math.log(50.0), ref_log_scale_val + max_scale_drift),
+                )
+                raw_policy.log_temperature.clamp_(
+                    max(min_log_temp, ref_log_temp_val - max_scale_drift),
+                    min(max_log_temp, ref_log_temp_val + max_scale_drift),
+                )
         sched.step()
         ema.update(raw_policy)
 
         if is_eval and val_loader is not None:
             with ema.apply_to(raw_policy):
+                if maybe_fit_catalog_mean_from_loader(raw_policy, train_loader, seed=int(wcfg.seed) + step):
+                    if "catalog_mean" in ema.shadow and raw_policy.catalog_mean is not None:
+                        ema.shadow["catalog_mean"].copy_(
+                            raw_policy.catalog_mean.detach().to(
+                                device=ema.shadow["catalog_mean"].device,
+                                dtype=ema.shadow["catalog_mean"].dtype,
+                            )
+                        )
                 val_m = evaluate_val_loader_bits(
                     raw_policy,
                     val_loader,
@@ -399,6 +443,7 @@ def run_dpo_post_training(
                         pushed_hf_paths.append(pushed)
 
     _flush_finite_check(int(wcfg.dpo_steps))
+    maybe_fit_catalog_mean_from_loader(raw_policy, train_loader, seed=int(wcfg.seed) + int(wcfg.dpo_steps))
     ckpt_dpo_latest = save_taste_checkpoint(
         out_dir / "ckpt_dpo_latest.pt",
         model=raw_policy,
@@ -452,6 +497,8 @@ def run_p9_worker(
             kl_anchor_weight=float(wcfg.dpo_kl_weight),
             novelty_alpha=float(wcfg.dpo_novelty_alpha),
             skip_dt_ratio=float(wcfg.dpo_skip_dt_ratio),
+            logit_scale_anchor_weight=float(wcfg.dpo_logit_scale_anchor_weight),
+            max_logit_scale_drift=float(wcfg.dpo_max_logit_scale_drift),
         )
     )
 
@@ -463,6 +510,7 @@ def run_p9_worker(
         "zero_item_id_tables": True,
         "v22_all_heads": bool(wcfg.v22_all_heads),
         "cf_mode": wcfg.cf_mode,
+        "catalog_name": wcfg.catalog_name,
         "model_cfg": mcfg.to_dict(),
         "use_compile": bool(wcfg.use_compile),
         "compile_mode": str(wcfg.compile_mode),
@@ -501,6 +549,7 @@ def run_p9_worker(
         hist_len=int(wcfg.hist_len),
         n_candidates=int(wcfg.n_candidates),
         skip_threshold=float(mcfg.skip_threshold),
+        catalog_name=wcfg.catalog_name,
         num_workers=int(wcfg.num_workers),
         seed=int(wcfg.seed),
     )
@@ -600,6 +649,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--cf-dropout-prob", type=float, default=0.25)
     p.add_argument("--shard-dir", type=str, default=None)
     p.add_argument("--catalog-audio-path", type=str, default=None)
+    p.add_argument("--catalog-name", type=str, default=None, help="Optional catalog selector (e.g. 'p6' or 'ug1k') required for multi-catalog shards.")
     p.add_argument("--work-dir", type=str, default="data/p9_tastexfmr_work")
     p.add_argument("--batch-size", type=int, default=256)
     p.add_argument("--hist-len", type=int, default=64)
@@ -641,6 +691,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--dpo-kl-weight", type=float, default=0.10)
     p.add_argument("--dpo-novelty-alpha", type=float, default=0.50)
     p.add_argument("--dpo-skip-dt-ratio", type=float, default=0.40)
+    p.add_argument("--dpo-logit-scale-anchor-weight", type=float, default=0.10)
+    p.add_argument("--dpo-max-logit-scale-drift", type=float, default=0.25)
     p.add_argument("--dpo-eval-every", type=int, default=250)
     p.add_argument("--dpo-ref-ckpt", type=str, default=None)
     p.add_argument("--dry-run", action="store_true", help="CPU-only plan & schema validation (0 GPU, 0 HF).")
@@ -658,6 +710,7 @@ def main(argv: list[str] | None = None) -> int:
         cf_dropout_prob=float(args.cf_dropout_prob),
         shard_dir=args.shard_dir,
         catalog_audio_path=args.catalog_audio_path,
+        catalog_name=args.catalog_name,
         work_dir=args.work_dir,
         batch_size=int(args.batch_size),
         hist_len=int(args.hist_len),
@@ -697,6 +750,8 @@ def main(argv: list[str] | None = None) -> int:
         dpo_kl_weight=float(args.dpo_kl_weight),
         dpo_novelty_alpha=float(args.dpo_novelty_alpha),
         dpo_skip_dt_ratio=float(args.dpo_skip_dt_ratio),
+        dpo_logit_scale_anchor_weight=float(args.dpo_logit_scale_anchor_weight),
+        dpo_max_logit_scale_drift=float(args.dpo_max_logit_scale_drift),
         dpo_eval_every=int(args.dpo_eval_every),
         dpo_ref_ckpt=args.dpo_ref_ckpt,
     )

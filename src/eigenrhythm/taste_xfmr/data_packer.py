@@ -90,6 +90,12 @@ SOURCE_NAME_TO_ID: dict[str, int] = {
 }
 ID_TO_SOURCE_NAME: dict[int, str] = {v: k for k, v in SOURCE_NAME_TO_ID.items()}
 
+CATALOG_NAME_TO_ID: dict[str, int] = {
+    "p6": 0,
+    "ug1k": 1,
+}
+ID_TO_CATALOG_NAME: dict[int, str] = {v: k for k, v in CATALOG_NAME_TO_ID.items()}
+
 SPLIT_TRAIN = 0
 SPLIT_VAL = 1
 SPLIT_TEST = 2
@@ -518,12 +524,15 @@ class ZeroLeakageBlocklist:
         *,
         block_p6_held_r6_tracks: bool = True,
         block_ug1k_eval_tracks: bool = False,
+        block_ug1k_metadata: bool = True,
         block_personal_library_tracks: bool = False,
         block_mtt_eval_tracks: bool = True,
     ) -> ZeroLeakageBlocklist:
         """Assemble full zero-leakage blocklist strictly read-only from local data directory."""
         root = Path(data_dir)
         bl = cls()
+
+        include_ug1k_meta = bool(block_ug1k_metadata or block_ug1k_eval_tracks)
 
         # 1. Canonical Wave 3 blocklist JSON (hardened normalization + collapsed keys)
         w3_bl = root / "wave3_dataprep/wave3_blocklist.json"
@@ -534,24 +543,34 @@ class ZeroLeakageBlocklist:
                     bl.add_blocked_user(username=str(u))
             for uid in d.get("p6_eval_1k_orig_ids", []):
                 bl.add_blocked_user(orig_user_id=int(uid))
-            for key in ("p6_held_r6_artists", "ug1k_catalog_artists", "audio_blocked_artists"):
-                for a in d.get(key, []):
+            if include_ug1k_meta:
+                for key in ("p6_held_r6_artists", "ug1k_catalog_artists", "audio_blocked_artists"):
+                    for a in d.get(key, []):
+                        bl.add_blocked_track(artist=str(a))
+                for key in ("p6_held_r6_artist_titles", "ug1k_catalog_artist_titles", "audio_blocked_artist_titles"):
+                    for at in d.get(key, []):
+                        bl.add_blocked_artist_title_key(str(at))
+                for m in d.get("audio_blocked_rec_mbids", []):
+                    bl.blocked_rec_mbids.add(str(m).strip().lower())
+                for m in d.get("audio_blocked_art_mbids", []):
+                    bl.blocked_art_mbids.add(str(m).strip().lower())
+            elif block_p6_held_r6_tracks:
+                # Strictly foreign (non-ug1k) metadata only: skip union `audio_blocked_*` and `ug1k_catalog_*`
+                # so packing `ug1k` never wipes `ug1k`'s own training catalog.
+                for a in d.get("p6_held_r6_artists", []):
                     bl.add_blocked_track(artist=str(a))
-            for key in ("p6_held_r6_artist_titles", "ug1k_catalog_artist_titles", "audio_blocked_artist_titles"):
-                for at in d.get(key, []):
+                for at in d.get("p6_held_r6_artist_titles", []):
                     bl.add_blocked_artist_title_key(str(at))
-            for m in d.get("audio_blocked_rec_mbids", []):
-                bl.blocked_rec_mbids.add(str(m).strip().lower())
-            for m in d.get("audio_blocked_art_mbids", []):
-                bl.blocked_art_mbids.add(str(m).strip().lower())
             bl.loaded_sources.append(str(w3_bl))
 
         # 2. Bench P6 held_r6 unseen-artist track/artist indices (critical for 0%-CF pure-audio eval)
         fp6 = root / "bench_p6/fast_pack_p6f.npz"
+        p6_held_r6_arr: np.ndarray | None = None
         if block_p6_held_r6_tracks and fp6.is_file():
             with np.load(fp6, allow_pickle=False) as z:
                 if "held_r6_indices" in z:
                     r6 = z["held_r6_indices"].astype(np.int64)
+                    p6_held_r6_arr = r6
                     bl.blocked_track_indices["p6"].update(int(i) for i in r6)
                     if "track_artist_id" in z:
                         arts = z["track_artist_id"].astype(np.int64)
@@ -574,13 +593,46 @@ class ZeroLeakageBlocklist:
                     for (uname,) in conn.execute(f"SELECT [{uname_col}] FROM users").fetchall():
                         if uname:
                             bl.add_blocked_user(username=str(uname))
+                if cat == "p6" and block_p6_held_r6_tracks and p6_held_r6_arr is not None:
+                    # Also populate p6 held_r6 artist/title/MBID metadata directly from bench_p6/corpus.sqlite
+                    # so foreign p6 held_r6 tracks remain blocked even when union audio_blocked_* is skipped.
+                    p6_keys_path = root / "bench_p6/embeddings_v2/keys.json"
+                    if p6_keys_path.is_file():
+                        p6_keys = json.loads(p6_keys_path.read_text(encoding="utf-8"))
+                        r6_tids: set[int] = set()
+                        for idx in p6_held_r6_arr.tolist():
+                            if 0 <= int(idx) < len(p6_keys):
+                                k = str(p6_keys[int(idx)])
+                                if k.startswith("track:"):
+                                    try:
+                                        r6_tids.add(int(k.split(":", 1)[1]))
+                                    except ValueError:
+                                        pass
+                        if r6_tids:
+                            p6_ct_cols = {
+                                r[1] for r in conn.execute("PRAGMA table_info(catalog_tracks)").fetchall()
+                            }
+                            if {"track_id", "artist", "title"}.issubset(p6_ct_cols):
+                                has_rmb = "recording_mbid" in p6_ct_cols
+                                has_amb = "artist_mbid" in p6_ct_cols
+                                sel = (
+                                    "SELECT track_id, artist, title, "
+                                    + ("recording_mbid" if has_rmb else "NULL")
+                                    + ", "
+                                    + ("artist_mbid" if has_amb else "NULL")
+                                    + " FROM catalog_tracks"
+                                )
+                                for tid, art, tit, rmb, amb in conn.execute(sel).fetchall():
+                                    if int(tid) in r6_tids:
+                                        bl.add_blocked_track(artist=art, title=tit, rec_mbid=rmb, art_mbid=amb)
                 if cat == "ug1k":
-                    # Block text/MBID metadata across ALL ug1k catalog_tracks rows (zero metadata bypass).
-                    all_rows = conn.execute(
-                        "SELECT artist, title, recording_mbid, artist_mbid FROM catalog_tracks"
-                    ).fetchall()
-                    for art, tit, rmb, amb in all_rows:
-                        bl.add_blocked_track(artist=art, title=tit, rec_mbid=rmb, art_mbid=amb)
+                    if include_ug1k_meta:
+                        # Block text/MBID metadata across ALL ug1k catalog_tracks rows (zero metadata bypass).
+                        all_rows = conn.execute(
+                            "SELECT artist, title, recording_mbid, artist_mbid FROM catalog_tracks"
+                        ).fetchall()
+                        for art, tit, rmb, amb in all_rows:
+                            bl.add_blocked_track(artist=art, title=tit, rec_mbid=rmb, art_mbid=amb)
                     if block_ug1k_eval_tracks:
                         # Scope positional ug1k catalog indices strictly to chunk_status='ok' rows
                         # (matching the 17,303 embedded ug1k catalog order).
@@ -977,6 +1029,7 @@ def _flush_shard(shard_dir: Path, buf: dict[str, list[Any]]) -> dict[str, Any]:
     np.save(shard_dir / "target_ptr.npy", np.asarray(buf["target_ptr"], dtype=np.int64))
     np.save(shard_dir / "user_split.npy", np.asarray(buf["user_split"], dtype=np.uint8))
     np.save(shard_dir / "user_source.npy", np.asarray(buf["user_source"], dtype=np.uint8))
+    np.save(shard_dir / "user_catalog.npy", np.asarray(buf["user_catalog"], dtype=np.uint16))
     np.save(shard_dir / "user_has_real_ts.npy", np.asarray(buf["user_has_real_ts"], dtype=np.uint8))
     np.save(shard_dir / "hist_item_idx.npy", np.asarray(buf["hist_item_idx"], dtype=np.int32))
     np.save(shard_dir / "hist_completion.npy", np.asarray(buf["hist_completion"], dtype=np.float16))
@@ -1002,6 +1055,7 @@ def _new_shard_buffer() -> dict[str, list[Any]]:
         "target_ptr": [0],
         "user_split": [],
         "user_source": [],
+        "user_catalog": [],
         "user_has_real_ts": [],
         "hist_item_idx": [],
         "hist_completion": [],
@@ -1032,7 +1086,16 @@ def pack_user_sequences(
     rejected_users: Counter[str] = Counter()
     rejected_events: Counter[str] = Counter()
     per_source_users: Counter[str] = Counter()
+    per_catalog_users: Counter[str] = Counter()
     split_counts: Counter[int] = Counter()
+
+    catalog_name_to_id: dict[str, int] = dict(CATALOG_NAME_TO_ID)
+
+    def _get_catalog_id(cat_name: str) -> int:
+        c_key = str(cat_name)
+        if c_key not in catalog_name_to_id:
+            catalog_name_to_id[c_key] = max(catalog_name_to_id.values(), default=-1) + 1
+        return int(catalog_name_to_id[c_key])
 
     seen_users_packed: set[str] = set()
     seen_orig_ids_packed: set[int] = set()
@@ -1203,7 +1266,12 @@ def pack_user_sequences(
         # Optional explicitly-tagged synthetic skip injection (strictly avoiding blocked tracks & artists).
         # Interleave synthetic skips strictly BEFORE the tail real history event (never appended to the
         # session tail) with chronologically consistent timestamps so session recency/boundaries stay coherent.
-        if pc.synthetic_skip_rate > 0.0 and pc.n_catalog_items > 0 and len(hist_items) > 0:
+        if pc.synthetic_skip_rate > 0.0 and len(hist_items) > 0:
+            cat_art_arr = cat_art_arrays.get(rec.catalog)
+            cat_n_items = int(len(cat_art_arr)) if cat_art_arr is not None else int(pc.n_catalog_items)
+        else:
+            cat_n_items = 0
+        if pc.synthetic_skip_rate > 0.0 and cat_n_items > 0 and len(hist_items) > 0:
             n_synth = max(1, int(round(len(hist_items) * pc.synthetic_skip_rate)))
             n_synth = min(n_synth, max(0, pc.max_history_len - len(hist_items)))
             user_pos_set = set(hist_items) | {int(e.item_idx) for e in tgt_evs}
@@ -1216,7 +1284,7 @@ def pack_user_sequences(
             injected_any = False
             for _ in range(n_synth):
                 for _attempt in range(32):
-                    cand = int(rng.integers(0, pc.n_catalog_items))
+                    cand = int(rng.integers(0, cat_n_items))
                     if cand in user_pos_set or cand in cat_blocked_tracks:
                         continue
                     cand_art_id = _lookup_artist_id(rec.catalog, cand)
@@ -1291,6 +1359,7 @@ def pack_user_sequences(
 
         split_id = _assign_user_split(pc.seed, rec.source_name, rec.user_key, pc.val_user_frac, pc.test_user_frac)
         src_id = SOURCE_NAME_TO_ID.get(rec.source_name, 0)
+        cat_id = _get_catalog_id(rec.catalog)
 
         buf["hist_item_idx"].extend(hist_items)
         buf["hist_completion"].extend(hist_comp)
@@ -1305,6 +1374,7 @@ def pack_user_sequences(
         buf["target_ptr"].append(len(buf["target_item_idx"]))
         buf["user_split"].append(split_id)
         buf["user_source"].append(src_id)
+        buf["user_catalog"].append(cat_id)
         buf["user_has_real_ts"].append(1 if rec.has_real_timestamps else 0)
 
         seen_users_packed.add(normalize_text(rec.user_key))
@@ -1315,6 +1385,7 @@ def pack_user_sequences(
         if rec.mpd_slice is not None:
             seen_mpd_slices_packed.add(str(rec.mpd_slice))
         per_source_users[rec.source_name] += 1
+        per_catalog_users[rec.catalog] += 1
         split_counts[split_id] += 1
         total_users += 1
         total_hist_events += len(hist_items)
@@ -1374,16 +1445,19 @@ def pack_user_sequences(
 
     # Persist exact blocked catalog track indices strictly scoped to active packed catalog(s)
     # so downstream negative sampling never touches eval tracks or leaks across catalog namespaces.
-    active_cats = set(seen_items_by_catalog) | set(cat_art_arrays)
-    n_cat_limit = int(pc.n_catalog_items)
+    active_cats = set(seen_items_by_catalog) | set(cat_art_arrays) | set(per_catalog_users)
+    active_cats_sorted = sorted(active_cats)
+    active_cat_map = {c: _get_catalog_id(c) for c in active_cats_sorted}
+    n_cat_limit_default = int(pc.n_catalog_items)
     blocked_by_catalog: dict[str, list[int]] = {}
-    for cat_name in sorted(active_cats):
+    for cat_name in active_cats_sorted:
+        art_arr = cat_art_arrays.get(cat_name)
+        n_cat_limit = int(len(art_arr)) if art_arr is not None else n_cat_limit_default
         cat_blocked: set[int] = set()
         for raw_idx in blocklist.blocked_track_indices.get(cat_name, set()):
             ii = int(raw_idx)
             if n_cat_limit <= 0 or 0 <= ii < n_cat_limit:
                 cat_blocked.add(ii)
-        art_arr = cat_art_arrays.get(cat_name)
         cat_ba = blocklist.blocked_artist_ids.get(cat_name, set())
         if art_arr is not None and cat_ba:
             for ti, aid in enumerate(art_arr.tolist()):
@@ -1391,12 +1465,19 @@ def pack_user_sequences(
                     cat_blocked.add(int(ti))
         blocked_by_catalog[cat_name] = sorted(cat_blocked)
 
-    flat_blocked_indices: list[int] = sorted({i for idxs in blocked_by_catalog.values() for i in idxs})
+    is_multi_catalog = len(active_cats_sorted) > 1
+    # Never flatten colliding per-catalog indices into one un-namespaced list when multiple catalogs are packed
+    flat_blocked_indices: list[int] = (
+        sorted({i for idxs in blocked_by_catalog.values() for i in idxs}) if not is_multi_catalog else []
+    )
 
     manifest = {
         "schema_version": "taste_xfmr_shards_v1",
         "config": asdict(pc),
-        "active_catalogs": sorted(active_cats),
+        "active_catalogs": active_cats_sorted,
+        "multi_catalog": is_multi_catalog,
+        "catalog_name_to_id": active_cat_map,
+        "catalog_id_to_name": {str(v): k for k, v in active_cat_map.items()},
         "blocked_catalog_track_indices": flat_blocked_indices,
         "blocked_catalog_track_indices_by_catalog": blocked_by_catalog,
         "section_contract": {
@@ -1418,6 +1499,7 @@ def pack_user_sequences(
             "total_real_skips": total_real_skips,
             "total_synthetic_skips": total_synth_skips,
             "per_source_users": dict(per_source_users),
+            "per_catalog_users": dict(per_catalog_users),
         },
         "leakage_audit": {
             "zero_overlap_verified": (overlap_users == 0 and overlap_tracks == 0),
@@ -1451,6 +1533,8 @@ class MemmapSequenceShardReader:
         self.target_ptr = np.load(self.shard_dir / "target_ptr.npy", mmap_mode="r")
         self.user_split = np.load(self.shard_dir / "user_split.npy", mmap_mode="r")
         self.user_source = np.load(self.shard_dir / "user_source.npy", mmap_mode="r")
+        cat_path = self.shard_dir / "user_catalog.npy"
+        self.user_catalog = np.load(cat_path, mmap_mode="r") if cat_path.is_file() else None
         self.user_has_real_ts = np.load(self.shard_dir / "user_has_real_ts.npy", mmap_mode="r")
         self.hist_item_idx = np.load(self.shard_dir / "hist_item_idx.npy", mmap_mode="r")
         self.hist_completion = np.load(self.shard_dir / "hist_completion.npy", mmap_mode="r")
@@ -1471,6 +1555,7 @@ class MemmapSequenceShardReader:
         return {
             "split": int(self.user_split[idx]),
             "source_id": int(self.user_source[idx]),
+            "catalog_id": int(self.user_catalog[idx]) if self.user_catalog is not None else 0,
             "has_real_ts": bool(self.user_has_real_ts[idx]),
             "hist_item_idx": np.asarray(self.hist_item_idx[hs:he], dtype=np.int32),
             "hist_completion": np.asarray(self.hist_completion[hs:he], dtype=np.float32),

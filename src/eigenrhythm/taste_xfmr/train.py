@@ -21,7 +21,7 @@ import posixpath
 import random
 import tempfile
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
@@ -41,6 +41,7 @@ from eigenrhythm.bench.eval_harness import (
     run_hard_gates,
 )
 from eigenrhythm.taste_xfmr.data_packer import (
+    CATALOG_NAME_TO_ID,
     SPLIT_TRAIN,
     SPLIT_VAL,
     MemmapSequenceShardReader,
@@ -50,6 +51,7 @@ from eigenrhythm.taste_xfmr.model import (
     TasteXfmrConfig,
     TrackAudioFeatures,
     UserTasteTransformer,
+    _sanitize_completion_ratio,
 )
 
 _INV_LN2: float = 1.0 / math.log(2.0)
@@ -910,6 +912,7 @@ class PackedTasteSequenceDataset(Dataset):
         default_track_dur_sec: float = 210.0,
         track_durations_sec: np.ndarray | None = None,
         blocked_track_indices: set[int] | None = None,
+        catalog_name: str | None = None,
         seed: int = 42,
     ):
         self.shard_root = Path(shard_dir)
@@ -920,6 +923,31 @@ class PackedTasteSequenceDataset(Dataset):
         audit = self.manifest.get("leakage_audit", {})
         if not bool(audit.get("zero_overlap_verified", False)):
             raise TastePreflightError(f"Refusing to load unverified/leaked shard manifest: {audit}")
+
+        active_catalogs = [str(c) for c in (self.manifest.get("active_catalogs") or [])]
+        cat_name_to_id = {
+            str(k): int(v)
+            for k, v in (self.manifest.get("catalog_name_to_id") or CATALOG_NAME_TO_ID).items()
+        }
+        if len(active_catalogs) > 1 and catalog_name is None:
+            raise ValueError(
+                f"Multi-catalog shard manifest (active_catalogs={active_catalogs}) requires explicit "
+                "catalog_name=... so track indices from distinct catalogs never collide against one CatalogAudioStore."
+            )
+        self.catalog_name: str | None = str(catalog_name) if catalog_name is not None else (
+            active_catalogs[0] if len(active_catalogs) == 1 else None
+        )
+        self._target_catalog_id: int | None = None
+        if catalog_name is not None:
+            if active_catalogs and str(catalog_name) not in active_catalogs:
+                raise ValueError(
+                    f"Requested catalog_name={catalog_name!r} is not in manifest active_catalogs={active_catalogs}"
+                )
+            if str(catalog_name) not in cat_name_to_id:
+                raise ValueError(
+                    f"Requested catalog_name={catalog_name!r} missing from catalog_name_to_id={cat_name_to_id}"
+                )
+            self._target_catalog_id = int(cat_name_to_id[str(catalog_name)])
 
         self.catalog = catalog_store
         self.split_id = int(split_id)
@@ -942,9 +970,21 @@ class PackedTasteSequenceDataset(Dataset):
             rd = MemmapSequenceShardReader(self.shard_root / "shards" / sm["shard_name"])
             self.readers.append(rd)
             splits = np.asarray(rd.user_split)
+            if self._target_catalog_id is not None:
+                if rd.user_catalog is None:
+                    if len(active_catalogs) > 1:
+                        raise ValueError(
+                            f"Shard {sm['shard_name']} is missing user_catalog.npy required for multi-catalog filtering"
+                        )
+                    cat_ok = np.ones_like(splits, dtype=bool)
+                else:
+                    cat_ok = np.asarray(rd.user_catalog) == int(self._target_catalog_id)
+                eligible_users = np.flatnonzero((splits == self.split_id) & cat_ok)
+            else:
+                eligible_users = np.flatnonzero(splits == self.split_id)
             t_ptr = rd.target_ptr
             t_idx_arr = rd.target_item_idx
-            for u_idx in np.flatnonzero(splits == self.split_id):
+            for u_idx in eligible_users:
                 ui = int(u_idx)
                 ts, te = int(t_ptr[ui]), int(t_ptr[ui + 1])
                 if te <= ts:
@@ -956,9 +996,13 @@ class PackedTasteSequenceDataset(Dataset):
 
         # Build pool of valid non-blocked candidate track indices for negative sampling
         blocked = set(int(i) for i in (blocked_track_indices or set()))
-        manifest_blocked = self.manifest.get("blocked_catalog_track_indices")
-        if manifest_blocked:
-            blocked.update(int(i) for i in manifest_blocked)
+        blocked_by_cat = self.manifest.get("blocked_catalog_track_indices_by_catalog")
+        if self.catalog_name is not None and isinstance(blocked_by_cat, dict) and self.catalog_name in blocked_by_cat:
+            blocked.update(int(i) for i in blocked_by_cat[self.catalog_name])
+        else:
+            manifest_blocked = self.manifest.get("blocked_catalog_track_indices")
+            if manifest_blocked:
+                blocked.update(int(i) for i in manifest_blocked)
         self.valid_neg_pool = np.asarray(
             [i for i in range(self.catalog.n_items) if i not in blocked],
             dtype=np.int64,
@@ -975,7 +1019,13 @@ class PackedTasteSequenceDataset(Dataset):
         counts = np.ones(self.catalog.n_items, dtype=np.float64)  # Laplace smoothing >= 1
         for rd in self.readers:
             splits = np.asarray(rd.user_split)
-            for u_idx in np.flatnonzero(splits == SPLIT_TRAIN):
+            if self._target_catalog_id is not None and rd.user_catalog is not None:
+                user_rows = np.flatnonzero(
+                    (splits == SPLIT_TRAIN) & (np.asarray(rd.user_catalog) == int(self._target_catalog_id))
+                )
+            else:
+                user_rows = np.flatnonzero(splits == SPLIT_TRAIN)
+            for u_idx in user_rows:
                 hs, he = int(rd.user_ptr[u_idx]), int(rd.user_ptr[u_idx + 1])
                 ts, te = int(rd.target_ptr[u_idx]), int(rd.target_ptr[u_idx + 1])
                 h_it = np.asarray(rd.hist_item_idx[hs:he], dtype=np.int64)
@@ -1243,6 +1293,7 @@ def build_taste_dataloaders(
     n_candidates: int = 128,
     skip_threshold: float = 0.30,
     blocked_track_indices: set[int] | None = None,
+    catalog_name: str | None = None,
     num_workers: int = 0,
     seed: int = 42,
 ) -> tuple[DataLoader, DataLoader | None, np.ndarray, dict[str, Any]]:
@@ -1255,6 +1306,7 @@ def build_taste_dataloaders(
         n_candidates=n_candidates,
         skip_threshold=skip_threshold,
         blocked_track_indices=blocked_track_indices,
+        catalog_name=catalog_name,
         seed=seed,
     )
     if len(train_ds) == 0:
@@ -1267,6 +1319,7 @@ def build_taste_dataloaders(
         n_candidates=n_candidates,
         skip_threshold=skip_threshold,
         blocked_track_indices=blocked_track_indices,
+        catalog_name=catalog_name,
         seed=seed + 10_000,
     )
     pop_prior = train_ds.compute_train_pop_prior()
@@ -1541,6 +1594,30 @@ def load_taste_checkpoint(
     return ckpt
 
 
+def build_taste_optimizer_param_groups(
+    model: nn.Module,
+    *,
+    weight_decay: float,
+) -> list[dict[str, Any]]:
+    """Partition trainable parameters into standard AdamW decay (>=2D weights) vs no_decay (1D/0D norms, biases, scalars)."""
+    raw = getattr(model, "_orig_mod", model)
+    decay_params: list[torch.nn.Parameter] = []
+    no_decay_params: list[torch.nn.Parameter] = []
+    for name, param in raw.named_parameters():
+        if not param.requires_grad:
+            continue
+        if param.ndim < 2 or name.endswith(".bias") or name == "bias":
+            no_decay_params.append(param)
+        else:
+            decay_params.append(param)
+    groups: list[dict[str, Any]] = []
+    if decay_params:
+        groups.append({"params": decay_params, "weight_decay": float(weight_decay)})
+    if no_decay_params:
+        groups.append({"params": no_decay_params, "weight_decay": 0.0})
+    return groups
+
+
 def build_cosine_warmup_scheduler(
     optimizer: torch.optim.Optimizer,
     *,
@@ -1662,6 +1739,17 @@ def make_synthetic_taste_batch(
     }
 
 
+def batch_has_skip_supervision(batch: Mapping[str, Any], skip_threshold: float) -> bool:
+    """Return True iff at least one valid history event in `batch` triggers `SkipVetoHead` (`comp < skip_threshold`)."""
+    eng = batch.get("hist_engagement")
+    hm = batch.get("hist_mask")
+    if eng is None or hm is None:
+        return True
+    comp_clean = _sanitize_completion_ratio(eng.completion_ratio)
+    skip_mask = hm.to(device=comp_clean.device, dtype=torch.bool) & (comp_clean < float(skip_threshold))
+    return bool(skip_mask.any().item())
+
+
 def run_taste_preflight_gate(
     *,
     model: UserTasteTransformer,
@@ -1676,6 +1764,7 @@ def run_taste_preflight_gate(
     preflight_cfg: TastePreflightConfig | None = None,
     manifest_path: str | Path | None = None,
     report_path: str | Path | None = None,
+    has_skip_supervision: bool | None = None,
 ) -> dict[str, Any]:
     """Fail-closed `#550`-style 30s preflight gate: zero-leakage, NaN/dead-grad, resume parity & MFU."""
     pfc = preflight_cfg or TastePreflightConfig()
@@ -1707,13 +1796,15 @@ def run_taste_preflight_gate(
 
         try:
             # 1. Zero-leakage manifest audit (fail-closed when manifest provided)
+            manifest_data: dict[str, Any] | None = None
+            if manifest_path is not None and Path(manifest_path).is_file():
+                manifest_data = json.loads(Path(manifest_path).read_text(encoding="utf-8"))
             if pfc.verify_zero_leakage and manifest_path is not None:
                 mp = Path(manifest_path)
-                if not mp.is_file():
+                if manifest_data is None:
                     failures.append(f"zero_leakage: missing packer manifest {mp}")
                 else:
-                    man = json.loads(mp.read_text(encoding="utf-8"))
-                    audit = man.get("leakage_audit", {})
+                    audit = manifest_data.get("leakage_audit", {})
                     ok = (
                         bool(audit.get("zero_overlap_verified", False))
                         and int(audit.get("overlap_eval_users", -1)) == 0
@@ -1733,14 +1824,41 @@ def run_taste_preflight_gate(
                     break
                 warm_losses.append(lv)
 
+            eff_has_skip_sup = has_skip_supervision
+            if eff_has_skip_sup is None and manifest_data is not None:
+                counts = manifest_data.get("counts", {})
+                if "total_real_skips" in counts or "total_synthetic_skips" in counts:
+                    eff_has_skip_sup = (
+                        int(counts.get("total_real_skips", 0)) + int(counts.get("total_synthetic_skips", 0))
+                    ) > 0
+            if eff_has_skip_sup is None:
+                eff_has_skip_sup = True
+
+            ignore_param_names: list[str] = []
+            if not eff_has_skip_sup:
+                ignore_param_names = [
+                    name
+                    for name, p in raw_model.named_parameters()
+                    if p.requires_grad and name.startswith("skip_veto_head.")
+                ]
+
             try:
                 nh = assert_neural_health(
                     raw_model,
                     max_dead_grad_frac=float(pfc.max_dead_grad_frac),
+                    ignore_param_names=ignore_param_names,
                 )
+                nh = dict(nh)
+                nh["has_skip_supervision"] = bool(eff_has_skip_sup)
+                nh["ignored_skip_veto_param_count"] = len(ignore_param_names)
                 report["neural_health"] = nh
             except Exception as exc:
-                report["neural_health"] = {"passed": False, "error": str(exc)}
+                report["neural_health"] = {
+                    "passed": False,
+                    "has_skip_supervision": bool(eff_has_skip_sup),
+                    "ignored_skip_veto_param_count": len(ignore_param_names),
+                    "error": str(exc),
+                }
                 failures.append(f"neural_health: {exc}")
 
             # 3. Deterministic checkpoint save + reload parity check
@@ -2223,9 +2341,8 @@ def train_taste_xfmr(
         maybe_fit_catalog_mean_from_loader(model, train_loader, seed=int(cfg.seed))
     crit = TasteXfmrLoss(loss_cfg)
     opt = torch.optim.AdamW(
-        model.parameters(),
+        build_taste_optimizer_param_groups(model, weight_decay=float(cfg.weight_decay)),
         lr=float(cfg.lr),
-        weight_decay=float(cfg.weight_decay),
         fused=(dev.type == "cuda"),
     )
     sched = build_cosine_warmup_scheduler(
@@ -2285,6 +2402,7 @@ def train_taste_xfmr(
         p_b = int(probe_batch["hist_mask"].shape[0])
         p_t = int(probe_batch["hist_mask"].shape[1])
         p_c = int(probe_batch["pos_mask"].shape[1])
+        probe_has_skips = batch_has_skip_supervision(probe_batch, float(model.cfg.skip_threshold))
         preflight_report = run_taste_preflight_gate(
             model=model,
             criterion=crit,
@@ -2300,6 +2418,7 @@ def train_taste_xfmr(
             preflight_cfg=preflight_cfg or TastePreflightConfig(),
             manifest_path=manifest_path,
             report_path=out_dir / "preflight_report.json",
+            has_skip_supervision=probe_has_skips,
         )
 
     epoch = 0
@@ -2529,6 +2648,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--preset", choices=("tiny", "small", "base", "medium", "large"), default="base")
     p.add_argument("--shard-dir", type=str, default=None, help="Packed zero-leakage sequence shard directory.")
     p.add_argument("--catalog-audio-path", type=str, default=None, help="Path to raw encoder_v2_base catalog embeddings (.npz or .npy dir).")
+    p.add_argument("--catalog-name", type=str, default=None, help="Optional catalog selector (e.g. 'p6' or 'ug1k') required for multi-catalog shards.")
     p.add_argument("--work-dir", type=str, default="data/phase9_taste_xfmr")
     p.add_argument("--batch-size", type=int, default=256)
     p.add_argument("--hist-len", type=int, default=64)
@@ -2564,7 +2684,10 @@ def main(argv: list[str] | None = None) -> int:
         b_sz = min(int(args.batch_size), 4)
         h_len = min(int(args.hist_len), 8)
         n_c = min(int(args.n_candidates), 8)
-        opt = torch.optim.AdamW(model.parameters(), lr=float(args.lr), weight_decay=0.05)
+        opt = torch.optim.AdamW(
+            build_taste_optimizer_param_groups(model, weight_decay=0.05),
+            lr=float(args.lr),
+        )
         crit = TasteXfmrLoss()
         sched = build_cosine_warmup_scheduler(opt, warmup_steps=2, total_steps=10)
         batch = make_synthetic_taste_batch(
@@ -2617,6 +2740,7 @@ def main(argv: list[str] | None = None) -> int:
         hist_len=int(args.hist_len),
         n_candidates=int(args.n_candidates),
         skip_threshold=float(mcfg.skip_threshold),
+        catalog_name=args.catalog_name,
         num_workers=int(args.num_workers),
     )
 

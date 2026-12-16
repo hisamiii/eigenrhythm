@@ -60,7 +60,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--catalog-emb-npz",
         type=str,
         default=None,
-        help="Optional v2/v2.2 catalog embeddings npz (`keys` like 'track:<id>') to enforce metadata blocklist across bench_p6/ug1k/personal/mtt.",
+        help="Optional v2/v2.2 catalog embeddings npz (`keys` like 'track:<id>') to enforce metadata blocklist for p6 (or ug1k when --catalog ug1k).",
+    )
+    p.add_argument(
+        "--ug1k-catalog-emb-npz",
+        type=str,
+        default=None,
+        help="Optional v2/v2.2 ug1k catalog embeddings npz (`keys` like 'track:<id>') to enforce metadata blocklist on ug1k (used with --catalog ug1k or --catalog both).",
     )
     p.add_argument("--seed", type=int, default=2026)
     # Optional 1M+ external streaming hooks
@@ -69,6 +75,56 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--lb-jsonl", type=str, default=None, help="Optional path to ListenBrainz listens .jsonl(.gz).")
     p.add_argument("--track-lookup-json", type=str, default=None, help="Optional JSON mapping external track IDs/URIs/MBIDs -> int idx.")
     return p.parse_args(argv)
+
+
+def _apply_catalog_emb_metadata_blocklist(
+    *,
+    catalog_name: str,
+    emb_npz_path: str | Path,
+    corpus_sqlite: Path,
+    blocklist: ZeroLeakageBlocklist,
+    track_artist_ids: object | None,
+    meta_blocklist: ZeroLeakageBlocklist | None = None,
+) -> int:
+    """Enforce full metadata zero-leakage blocklist on `catalog_name` track indices via read-only `corpus.sqlite`."""
+    import sqlite3 as _sqlite3
+
+    import numpy as _np
+
+    with _np.load(emb_npz_path, allow_pickle=False) as _ez:
+        emb_keys = [str(k) for k in _ez["keys"].tolist()]
+    con = _sqlite3.connect(f"file:{corpus_sqlite}?mode=ro", uri=True)
+    try:
+        meta_map: dict[str, tuple[str, str, str, str]] = {}
+        for tid, art, title, rmbid, ambid in con.execute(
+            "SELECT track_id, artist, title, recording_mbid, artist_mbid FROM catalog_tracks"
+        ):
+            rec = (art or "", title or "", rmbid or "", ambid or "")
+            meta_map[f"track:{tid}"] = rec
+            meta_map[str(tid)] = rec
+    finally:
+        con.close()
+
+    check_bl = meta_blocklist if meta_blocklist is not None else blocklist
+    aid_arr = _np.asarray(track_artist_ids, dtype=_np.int64) if track_artist_ids is not None else None
+    cat_blocked = blocklist.blocked_track_indices.setdefault(catalog_name, set())
+    n_added = 0
+    for idx, key in enumerate(emb_keys):
+        art, title, rmbid, ambid = meta_map.get(key, ("", "", "", ""))
+        aid = int(aid_arr[idx]) if aid_arr is not None and idx < len(aid_arr) else None
+        is_blk, _ = check_bl.is_track_blocked(
+            catalog=catalog_name,
+            track_idx=idx,
+            artist_id=aid,
+            artist=art,
+            title=title,
+            rec_mbid=rmbid,
+            art_mbid=ambid,
+        )
+        if is_blk and int(idx) not in cat_blocked:
+            cat_blocked.add(int(idx))
+            n_added += 1
+    return n_added
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -85,10 +141,12 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps({"inventory": inv, "blocklist_fingerprint": bl.audit_fingerprint()}, indent=2))
         return 0
 
+    block_ug1k_meta_global = bool(args.block_ug1k_eval_tracks) or (args.catalog != "ug1k")
     blocklist = ZeroLeakageBlocklist.from_data_dir(
         data_dir,
         block_p6_held_r6_tracks=bool(args.block_p6_held_r6),
         block_ug1k_eval_tracks=bool(args.block_ug1k_eval_tracks),
+        block_ug1k_metadata=block_ug1k_meta_global,
         block_personal_library_tracks=bool(args.block_personal_library_tracks),
         block_mtt_eval_tracks=bool(args.block_mtt_eval_tracks),
     )
@@ -111,36 +169,13 @@ def main(argv: list[str] | None = None) -> int:
             # zero-leakage blocklist (ug1k + personal + mtt + p6 held_r6) on p6 track indices.
             p6_corpus = data_dir / "bench_p6/corpus.sqlite"
             if args.catalog_emb_npz and p6_corpus.is_file():
-                import sqlite3 as _sqlite3
-
-                with _np.load(args.catalog_emb_npz, allow_pickle=False) as _ez:
-                    emb_keys = [str(k) for k in _ez["keys"].tolist()]
-                con = _sqlite3.connect(f"file:{p6_corpus}?mode=ro", uri=True)
-                try:
-                    meta_map = {
-                        f"track:{tid}": (art or "", title or "", rmbid or "", ambid or "")
-                        for tid, art, title, rmbid, ambid in con.execute(
-                            "SELECT track_id, artist, title, recording_mbid, artist_mbid FROM catalog_tracks"
-                        )
-                    }
-                finally:
-                    con.close()
-                p6_aid_arr = catalog_track_artist_ids.get("p6")
-                p6_blocked = blocklist.blocked_track_indices.setdefault("p6", set())
-                for idx, key in enumerate(emb_keys):
-                    art, title, rmbid, ambid = meta_map.get(key, ("", "", "", ""))
-                    aid = int(p6_aid_arr[idx]) if p6_aid_arr is not None and idx < len(p6_aid_arr) else None
-                    is_blk, _ = blocklist.is_track_blocked(
-                        catalog="p6",
-                        track_idx=idx,
-                        artist_id=aid,
-                        artist=art,
-                        title=title,
-                        rec_mbid=rmbid,
-                        art_mbid=ambid,
-                    )
-                    if is_blk:
-                        p6_blocked.add(int(idx))
+                _apply_catalog_emb_metadata_blocklist(
+                    catalog_name="p6",
+                    emb_npz_path=args.catalog_emb_npz,
+                    corpus_sqlite=p6_corpus,
+                    blocklist=blocklist,
+                    track_artist_ids=catalog_track_artist_ids.get("p6"),
+                )
 
             streams.append(
                 iter_wave3_surgical_csr(
@@ -160,6 +195,34 @@ def main(argv: list[str] | None = None) -> int:
                     ug_aids = _z["track_artist_id"].copy()
                     catalog_track_artist_ids["ug1k"] = ug_aids
                     n_catalog_items = max(n_catalog_items, int(len(ug_aids)))
+
+            # Apply metadata zero-leakage blocklist on ug1k track indices too (when emb npz + corpus.sqlite exist).
+            # When packing ug1k with block_ug1k_eval_tracks=False, check against all OTHER eval blocklists
+            # (p6 held_r6, mtt, personal_library) without self-blocking ug1k's own catalog metadata.
+            ug_corpus = data_dir / "bench_underground_1k/corpus.sqlite"
+            ug_emb_npz = args.ug1k_catalog_emb_npz or (args.catalog_emb_npz if args.catalog == "ug1k" else None)
+            if ug_emb_npz and ug_corpus.is_file():
+                ug_meta_bl = (
+                    blocklist
+                    if (bool(args.block_ug1k_eval_tracks) or not block_ug1k_meta_global)
+                    else ZeroLeakageBlocklist.from_data_dir(
+                        data_dir,
+                        block_p6_held_r6_tracks=bool(args.block_p6_held_r6),
+                        block_ug1k_eval_tracks=False,
+                        block_ug1k_metadata=False,
+                        block_personal_library_tracks=bool(args.block_personal_library_tracks),
+                        block_mtt_eval_tracks=bool(args.block_mtt_eval_tracks),
+                    )
+                )
+                _apply_catalog_emb_metadata_blocklist(
+                    catalog_name="ug1k",
+                    emb_npz_path=ug_emb_npz,
+                    corpus_sqlite=ug_corpus,
+                    blocklist=blocklist,
+                    track_artist_ids=catalog_track_artist_ids.get("ug1k"),
+                    meta_blocklist=ug_meta_bl,
+                )
+
             streams.append(
                 iter_wave3_surgical_csr(
                     ug_npz,
