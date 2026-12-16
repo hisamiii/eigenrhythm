@@ -310,8 +310,14 @@ def train_attentive_stats_cf_projector(
     model.train()
     for _ in range(steps):
         sel = rng.choice(len(pairs), size=B, p=p_prob, replace=len(pairs) < B)
-        ia = torch.from_numpy(pairs[sel, 0]).to(device)
-        ib = torch.from_numpy(pairs[sel, 1]).to(device)
+        # Randomly orient each undirected pair so `a < b` canonicalization cannot bias rows vs cols
+        swap = rng.random(B) < 0.5
+        p0 = pairs[sel, 0]
+        p1 = pairs[sel, 1]
+        ia_np = np.where(swap, p1, p0)
+        ib_np = np.where(swap, p0, p1)
+        ia = torch.from_numpy(ia_np).to(device)
+        ib = torch.from_numpy(ib_np).to(device)
 
         za = model([v[ia] for v in vt], noise_std=noise_std)
         zb = model([v[ib] for v in vt], noise_std=noise_std)

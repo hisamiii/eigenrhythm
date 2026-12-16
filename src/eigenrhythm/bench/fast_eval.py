@@ -852,7 +852,10 @@ def build_fast_pack(
     # 2. Exact splits: temporal, cold_unseen_artist (with exact test play counts!), and zero_play_cold_start
     t_splits = [make_temporal_split(u.listens, train_frac=0.80) for u in users]
     c_splits = [make_cold_artist_split(u.listens, track_artist_id, holdout_frac=0.20, seed=42 + i) for i, u in enumerate(users)]
-    held_r6_set = make_zero_play_holdout(N, holdout_frac=0.20, seed=seed)
+    held_r6_set = make_zero_play_holdout(
+        N, holdout_frac=0.20, seed=seed, track_artist_id=track_artist_id
+    )
+    held_r6_artists = {int(track_artist_id[i]) for i in held_r6_set if 0 <= i < N}
     held_r6_arr = np.array(sorted(held_r6_set), dtype=np.int32)
 
     folds = make_stratified_user_folds(users, n_folds=5, seed=seed)
@@ -896,8 +899,14 @@ def build_fast_pack(
         c_te_idxs.append(np.array(te_sorted, dtype=np.int32))
         c_te_plays_list.append(np.array([te_cnt[i] for i in te_sorted], dtype=np.int32))
 
-        r6_tr_ev = [(ts, idx) for ts, idx in u.listens if idx not in held_r6_set]
         r6_te_set = sorted({idx for _, idx in u.listens if idx in held_r6_set})
+        r6_te_arts = {int(track_artist_id[idx]) for idx in r6_te_set} | held_r6_artists
+        # Strip both held R6 tracks AND any same-artist siblings so zero seen-artist CF/LOO leaks occur
+        r6_tr_ev = [
+            (ts, idx)
+            for ts, idx in u.listens
+            if idx not in held_r6_set and int(track_artist_id[idx]) not in r6_te_arts
+        ]
         ri, rw, _ = _pack_events(r6_tr_ev)
         r6_tr_idxs.append(ri)
         r6_tr_ws.append(rw)

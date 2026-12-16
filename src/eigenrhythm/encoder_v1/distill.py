@@ -226,6 +226,46 @@ class ModelEMA:
 # ---------------------------------------------------------------------------
 
 
+def _smooth_l1_elementary(
+    pred: torch.Tensor,
+    target: torch.Tensor,
+    *,
+    beta: float = 1.0,
+    reduction: str = "mean",
+) -> torch.Tensor:
+    """Elementary-op Smooth-L1 implementation (safe on `torch_tpu` and finite-grad on `+-inf`)."""
+    diff = (pred - target).abs()
+    if beta == 0.0:
+        out = diff
+    else:
+        # Clamp quadratic arg to `beta` so `diff == +inf` yields finite unused-branch grad (`0.0 * finite`)
+        # rather than `0.0 * inf = NaN` in backward.
+        q = diff.clamp(max=beta)
+        out = torch.where(diff < beta, 0.5 * q * q / beta, diff - 0.5 * beta)
+    if reduction == "none":
+        return out
+    if reduction == "sum":
+        return out.sum()
+    return out.mean()
+
+
+def safe_smooth_l1_loss(
+    pred: torch.Tensor,
+    target: torch.Tensor,
+    *,
+    beta: float = 1.0,
+    reduction: str = "mean",
+) -> torch.Tensor:
+    """Backend-portable Smooth-L1 loss (uses elementary ops on `torch_tpu` where `aten::smooth_l1_loss.out` is missing)."""
+    if beta < 0.0:
+        raise ValueError(f"smooth_l1_loss beta must be >= 0.0, got {beta}")
+    if reduction not in ("none", "mean", "sum"):
+        raise ValueError(f"Invalid reduction {reduction!r}; expected 'none', 'mean', or 'sum'")
+    if pred.device.type == "tpu":
+        return _smooth_l1_elementary(pred, target, beta=beta, reduction=reduction)
+    return F.smooth_l1_loss(pred, target, reduction=reduction, beta=beta)
+
+
 def cosine_smooth_l1_loss(
     pred: torch.Tensor,
     target: torch.Tensor,
@@ -240,7 +280,7 @@ def cosine_smooth_l1_loss(
     cos_l = 1.0 - (p_n * t_n).sum(dim=-1)
     # Scale unit-norm coordinates by sqrt(D) so Smooth-L1 stays O(1) across D=256/512/1024
     scale_d = math.sqrt(float(p_n.shape[-1]))
-    l1_l = F.smooth_l1_loss(p_n * scale_d, t_n * scale_d, reduction="none", beta=0.5).mean(dim=-1)
+    l1_l = safe_smooth_l1_loss(p_n * scale_d, t_n * scale_d, reduction="none", beta=0.5).mean(dim=-1)
     per_elem = cosine_weight * cos_l + l1_weight * l1_l
 
     if mask is not None:
@@ -251,7 +291,7 @@ def cosine_smooth_l1_loss(
 
 def _amp_dev_type(t: torch.Tensor) -> str:
     dt = t.device.type
-    if dt in ("cuda", "xla"):
+    if dt in ("cuda", "tpu", "xla"):
         return dt
     return "cpu"
 
@@ -538,7 +578,7 @@ class AMRadioMultiTeacherLoss(nn.Module):
         # 5. Dynamics (16-d) + optional trajectory (6-d) distillation (supports optional `dynamics_mask`!)
         if "dynamics" in targets and targets["dynamics"] is not None:
             dyn_mask = targets.get("dynamics_mask")
-            raw_dyn_l = F.smooth_l1_loss(out["dynamics_16"], targets["dynamics"].float(), beta=0.1, reduction="none")
+            raw_dyn_l = safe_smooth_l1_loss(out["dynamics_16"], targets["dynamics"].float(), beta=0.1, reduction="none")
             if dyn_mask is not None:
                 dm = dyn_mask.to(device=raw_dyn_l.device, dtype=torch.float32)
                 if dm.ndim == 1:
@@ -551,7 +591,7 @@ class AMRadioMultiTeacherLoss(nn.Module):
             l_dyn = out["dynamics_16"].sum() * 0.0
             active_flags["dynamics"] = out["dynamics_16"].new_zeros(())
         if "trajectory" in targets and targets["trajectory"] is not None:
-            l_dyn = l_dyn + 0.5 * F.smooth_l1_loss(out["trajectory"], targets["trajectory"].float(), beta=0.1)
+            l_dyn = l_dyn + 0.5 * safe_smooth_l1_loss(out["trajectory"], targets["trajectory"].float(), beta=0.1)
 
         # 6. Verified teachers: CLAP2-L (512-d whitened serving head `clap2_emb`) & MERT-v1-330M (3 x 1024-d)
         tgt_clap2 = targets.get("clap2_whitened", targets.get("clap2"))
@@ -901,7 +941,7 @@ class Stage2SigLIPTasteLoss(nn.Module):
         l_stream = cosine_smooth_l1_loss(out["stream_compact"], anchor["stream_compact"].detach())
         l_mulan = cosine_smooth_l1_loss(out["mulan_emb"], anchor["mulan_emb"].detach())
         l_gate = F.mse_loss(out["stem_active"].float(), anchor["stem_active"].detach().float().clamp(0.0, 1.0))
-        l_dyn = F.smooth_l1_loss(out["dynamics_16"].float(), anchor["dynamics_16"].detach().float(), beta=0.1)
+        l_dyn = safe_smooth_l1_loss(out["dynamics_16"].float(), anchor["dynamics_16"].detach().float(), beta=0.1)
         total = l_stream + l_mulan + 0.5 * l_gate + 0.25 * l_dyn
         if self.gram_anchor_weight > 0.0:
             # DINOv3 (2508.10104): preserve intra-track (30x30) stream/time cosine Gram matrix during Stage-2 CF alignment!

@@ -48,6 +48,7 @@ from dataclasses import asdict, dataclass
 import torch
 import torch.nn.functional as F
 from torch import nn
+from torch.utils.checkpoint import checkpoint as _grad_checkpoint
 
 from eigenrhythm.encoder_v1.frontend import (
     CHUNK_SAMPLES,
@@ -656,6 +657,7 @@ class EncoderV2BaseConfig:
     contiguous_energy_bands: bool = False
     use_trajectory_delta: bool = True
     cf_per_group_norm: bool | None = None
+    grad_checkpoint: bool = False
 
     # Stage-1 promoted `#573` teacher projection dims (training-only, excluded from ONNX)
     teacher_omar_dim: int = 1024
@@ -826,6 +828,7 @@ class EncoderV2Base(nn.Module):
         self.cfg = cfg or EncoderV2BaseConfig.base()
         c = self.cfg
         self.drop_ratio = float(c.drop_ratio)
+        self.grad_checkpoint: bool = bool(c.grad_checkpoint)
         self._stage2_frozen_trunk: bool = False
 
         # 1. Zero-parameter stateless external-STFT frontend
@@ -1063,6 +1066,10 @@ class EncoderV2Base(nn.Module):
 
     set_token_drop_ratio = set_drop_ratio
 
+    def set_grad_checkpoint(self, enabled: bool) -> None:
+        """Enable or disable activation checkpointing on early + upper trunk blocks."""
+        self.grad_checkpoint = bool(enabled)
+
     def disable_trajectory_delta(self) -> None:
         """Disable `trajectory_delta` residual noise injection and zero its output projection."""
         self.cfg.use_trajectory_delta = False
@@ -1160,13 +1167,26 @@ class EncoderV2Base(nn.Module):
         upper_outs: list[torch.Tensor] = []
         block_states: list[torch.Tensor] = [h]
         step_idx = 0
+        use_ckpt = (
+            self.grad_checkpoint
+            and self.training
+            and torch.is_grad_enabled()
+            and not self._stage2_frozen_trunk
+            and not torch.onnx.is_in_onnx_export()
+        )
 
         def _apply_step(blk: nn.Module, cur: torch.Tensor) -> torch.Tensor:
             nonlocal step_idx
             if self.use_block_attnres and step_idx > 0 and (step_idx % self.attnres_block_size == 0):
                 gate_idx = min(len(self.attnres_gates) - 1, (step_idx // self.attnres_block_size) - 1)
                 cur = self.attnres_gates[gate_idx](cur, block_states)
-            cur = blk(cur, cos, sin, pos_ids=pos_ids)
+            if use_ckpt:
+                if pos_ids is None:
+                    cur = _grad_checkpoint(blk, cur, cos, sin, use_reentrant=False)
+                else:
+                    cur = _grad_checkpoint(blk, cur, cos, sin, pos_ids, use_reentrant=False)
+            else:
+                cur = blk(cur, cos, sin, pos_ids=pos_ids)
             if self.use_block_attnres and ((step_idx + 1) % self.attnres_block_size == 0):
                 block_states.append(cur)
             step_idx += 1
@@ -1222,9 +1242,19 @@ class EncoderV2Base(nn.Module):
             cos, sin = cos.to(h.device, h.dtype), sin.to(h.device, h.dtype)
 
         # 1. Early local ConvNeXt1D blocks on full unmasked sequence
+        use_early_ckpt = (
+            self.grad_checkpoint
+            and self.training
+            and torch.is_grad_enabled()
+            and not self._stage2_frozen_trunk
+            and not torch.onnx.is_in_onnx_export()
+        )
         early_outs: list[torch.Tensor] = []
         for eblk in self.early_layers:
-            h = eblk(h)
+            if use_early_ckpt:
+                h = _grad_checkpoint(eblk, h, use_reentrant=False)
+            else:
+                h = eblk(h)
             early_outs.append(h)
 
         # 2. Optional AudioMAE stratified token dropping before upper Pure RoPE DIFF V2 stack

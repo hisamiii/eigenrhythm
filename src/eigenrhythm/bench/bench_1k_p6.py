@@ -182,6 +182,7 @@ def sample_stratified_1k_users(
         meta = json.loads(bytes(d["meta_json"]).decode("utf-8"))
 
     held_r6_set = {int(x) for x in held_r6_indices}
+    held_r6_artists = {int(arts[x]) for x in held_r6_set if 0 <= x < len(arts)}
     U_ext = len(t_ptr) - 1
     rng = np.random.default_rng(seed)
 
@@ -250,11 +251,13 @@ def sample_stratified_1k_users(
             seen_a = {int(a) for a in arts[c_tr_idx]}
             assert seen_a.isdisjoint(hold_a), "cold unseen-artist leakage detected!"
 
-            # Strict Regime 6 0-play track holdout split
+            # Strict Regime 6 0-play holdout split: strip held R6 tracks AND all seen-artist siblings!
             in_r6 = np.array([int(t) in held_r6_set for t in idxs], dtype=bool)
-            r6_tr_idx = idxs[~in_r6]
-            r6_tr_w = np.log1p(cnts[~in_r6]).astype(np.float32)
             r6_te_set = {int(t) for t in idxs[in_r6]}
+            r6_te_arts = {int(arts[t]) for t in r6_te_set} | held_r6_artists
+            in_r6_or_sibling = in_r6 | np.array([int(arts[t]) in r6_te_arts for t in idxs], dtype=bool)
+            r6_tr_idx = idxs[~in_r6_or_sibling]
+            r6_tr_w = np.log1p(cnts[~in_r6_or_sibling]).astype(np.float32)
 
             eval_users.append({
                 "eval_uid": len(eval_users),
@@ -294,12 +297,88 @@ def sample_stratified_1k_users(
     return eval_users, eval_ids_arr, summary
 
 
+def canonicalize_entity_artist_ids(
+    arts: np.ndarray,
+    *,
+    artist_mbids: list[str | None] | None = None,
+    deezer_track_ids: list[int | None] | None = None,
+) -> np.ndarray:
+    """Merge fragmented artist IDs that share an `artist_mbid` or bit-identical `deezer_track_id` (union-find)."""
+    base = np.asarray(arts, dtype=np.int64)
+    n = len(base)
+    if n == 0 or (artist_mbids is None and deezer_track_ids is None):
+        return base.copy()
+
+    parent = list(range(n))
+
+    def _find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def _union(a: int, b: int) -> None:
+        ra, rb = _find(a), _find(b)
+        if ra != rb:
+            if ra < rb:
+                parent[rb] = ra
+            else:
+                parent[ra] = rb
+
+    first_by_art: dict[int, int] = {}
+    for i, a in enumerate(base.tolist()):
+        prev = first_by_art.get(a)
+        if prev is None:
+            first_by_art[a] = i
+        else:
+            _union(prev, i)
+
+    if artist_mbids is not None:
+        first_by_mbid: dict[str, int] = {}
+        for i, mb in enumerate(artist_mbids):
+            if not mb:
+                continue
+            key = str(mb).strip().lower()
+            if not key:
+                continue
+            prev = first_by_mbid.get(key)
+            if prev is None:
+                first_by_mbid[key] = i
+            else:
+                _union(prev, i)
+
+    if deezer_track_ids is not None:
+        first_by_dtid: dict[int, int] = {}
+        for i, dt in enumerate(deezer_track_ids):
+            if dt is None or int(dt) <= 0:
+                continue
+            key_i = int(dt)
+            prev = first_by_dtid.get(key_i)
+            if prev is None:
+                first_by_dtid[key_i] = i
+            else:
+                _union(prev, i)
+
+    root_to_id: dict[int, int] = {}
+    out = np.empty(n, dtype=np.int64)
+    for i in range(n):
+        r = _find(i)
+        cid = root_to_id.get(r)
+        if cid is None:
+            cid = len(root_to_id)
+            root_to_id[r] = cid
+        out[i] = cid
+    return out
+
+
 def write_filtered_external_train_npz(
     ext_npz_path: str | Path,
     eval_orig_ids: np.ndarray,
     out_npz_path: str | Path,
 ) -> dict:
-    """Strip ALL `eval_orig_ids` rows from `external_lb_100k.npz` and write a leak-free training npz."""
+    """Strip ALL `eval_orig_ids` rows AND bit-identical mirror accounts from `external_lb_100k.npz`."""
+    import hashlib
+
     with np.load(ext_npz_path, allow_pickle=False) as d:
         t_ptr = np.asarray(d["t_ptr"], dtype=np.int64)
         t_idx = np.asarray(d["t_idx"], dtype=np.int32)
@@ -309,13 +388,36 @@ def write_filtered_external_train_npz(
 
     U_ext = len(t_ptr) - 1
     eval_set = {int(x) for x in eval_orig_ids}
+
+    def _user_fingerprint(u: int) -> bytes:
+        p0, p1 = int(t_ptr[u]), int(t_ptr[u + 1])
+        if p1 <= p0:
+            return b""
+        idx_u = t_idx[p0:p1]
+        cnt_u = t_cnt[p0:p1]
+        order = np.argsort(idx_u, kind="mergesort")
+        h = hashlib.blake2b(digest_size=16)
+        h.update(np.ascontiguousarray(idx_u[order], dtype=np.int32).tobytes())
+        h.update(np.ascontiguousarray(cnt_u[order], dtype=np.int32).tobytes())
+        return h.digest()
+
+    eval_fps = {fp for u in eval_set if (fp := _user_fingerprint(u))}
+
     keep_mask = np.ones(U_ext, dtype=bool)
     keep_mask[list(eval_set)] = False
+    mirror_ids: list[int] = []
+    for u in range(U_ext):
+        if not keep_mask[u]:
+            continue
+        fp = _user_fingerprint(u)
+        if fp and fp in eval_fps:
+            keep_mask[u] = False
+            mirror_ids.append(u)
     train_orig_ids = np.where(keep_mask)[0].astype(np.int64)
 
     # Hard zero-leakage assertion
     assert set(train_orig_ids.tolist()).isdisjoint(eval_set), "LEAKAGE: eval user present in train_orig_ids!"
-    assert len(train_orig_ids) + len(eval_set) == U_ext, "User partition mismatch!"
+    assert len(train_orig_ids) + len(eval_set) + len(mirror_ids) == U_ext, "User partition mismatch!"
 
     # Build filtered CSR arrays cleanly
     new_ptrs = np.zeros(len(train_orig_ids) + 1, dtype=np.int64)
@@ -340,6 +442,7 @@ def write_filtered_external_train_npz(
         "source_ext_npz": str(Path(ext_npz_path).name),
         "excluded_corpus_users": int(orig_meta.get("excluded_corpus_users", 0)),
         "excluded_eval_1k_users": len(eval_set),
+        "excluded_mirror_accounts": len(mirror_ids),
         "n_train_track_users": len(train_orig_ids),
         "n_train_interactions": len(new_idx),
         "zero_overlap_verified": True,
@@ -2138,8 +2241,8 @@ def run_bench_1k_p6(
 
     pack_ref = load_fast_pack(bench_dir / "fast_pack_p6f.npz")
     held_r6_indices = np.asarray(pack_ref.held_r6_indices, dtype=np.int64)
-    held_r6_set = {int(x) for x in held_r6_indices}
     arts = np.asarray(pack_ref.track_artist_id, dtype=np.int64)
+    held_r6_set = {int(x) for x in held_r6_indices}
     N = pack_ref.N
     mix_db = pack_ref.dynamics[:, 8]
 
@@ -2223,8 +2326,12 @@ def run_bench_1k_p6(
         cf_c2_main_m = pca_whiten_embeddings(raw, eps_ratio=0.04, power=0.5)
         assert check_embedding_health(cf_c2_main_s, raw_loudness=mix_db, seed=seed)["ok"]
 
+        r6_held_artists = {int(arts[t]) for t in held_r6_set if 0 <= t < N}
+        r6_cf_exclude_tracks = {i for i in range(N) if int(arts[i]) in r6_held_artists} | held_r6_set
+
         ext_rdlae_r6 = build_external_rdlae_fease_cf_pairs_and_svd(
-            train_npz, exclude_track_ids=held_r6_set, ease_l2=25.0, prop_alpha=0.65, rdlae_xi=0.45,
+            train_npz, exclude_track_ids=r6_cf_exclude_tracks, exclude_artist_ids=r6_held_artists,
+            ease_l2=25.0, prop_alpha=0.65, rdlae_xi=0.45,
             top_k_per_track=35, svd_dim=384, seed=seed + 10,
         )
         _, raw_r6 = train_attentive_stats_cf_projector(
@@ -2254,7 +2361,7 @@ def run_bench_1k_p6(
         cf_p6e_main_m = pca_whiten_embeddings(raw_e, eps_ratio=0.04, power=0.5)
 
         ext_ease_r6 = build_external_ease_cf_pairs_and_svd(
-            train_npz, exclude_track_ids=held_r6_set, ease_l2=25.0, top_k_per_track=35, svd_dim=384, seed=seed + 10
+            train_npz, exclude_track_ids=r6_cf_exclude_tracks, ease_l2=25.0, top_k_per_track=35, svd_dim=384, seed=seed + 10
         )
         _, raw_e_r6 = train_attentive_stats_cf_projector(
             cf_inputs_p6e, ext_ease_r6["pairs"], ext_ease_r6["weights"], arts,
@@ -2292,7 +2399,15 @@ def run_bench_1k_p6(
     val_users_int = sample_external_unseen_artist_users(train_npz, arts, n_users=300, seed=seed + 777)
     val_items = [u["train_items"] for u in val_users_int]
     val_tgts = [u["test_tracks"] for u in val_users_int]
-    val_seen = [u["seen_artists"] for u in val_users_int]
+    val_seen_arts = [u["seen_artists"] for u in val_users_int]
+    # Expand seen artist IDs -> seen TRACK indices (never pass artist IDs into a length-N track mask!)
+    val_seen_tracks = [
+        set(np.where(np.isin(arts, list(sa)))[0].tolist()) | {int(x) for x in items[0]}
+        for items, sa in zip(val_items, val_seen_arts)
+    ]
+
+    r6_held_artists_all = {int(arts[t]) for t in held_r6_set if 0 <= t < N}
+    r6_exclude_all = {i for i in range(N) if int(arts[i]) in r6_held_artists_all} | held_r6_set
 
     precs_main = {
         "cf_s": fit_external_taste_precision(cf_c2_main_s, train_npz, max_users=25000, seed=seed),
@@ -2303,12 +2418,12 @@ def run_bench_1k_p6(
         "clap2_s": fit_external_taste_precision(views["clap2_s"], train_npz, max_users=25000, seed=seed),
     }
     precs_r6 = {
-        "cf_s": fit_external_taste_precision(cf_c2_r6_s, train_npz, exclude_track_ids=held_r6_set, max_users=25000, seed=seed + 10),
-        "cf_m": fit_external_taste_precision(cf_c2_r6_m, train_npz, exclude_track_ids=held_r6_set, max_users=25000, seed=seed + 10),
-        "mu_s": fit_external_taste_precision(views["mu_s"], train_npz, exclude_track_ids=held_r6_set, max_users=25000, seed=seed + 10),
-        "mu_m": fit_external_taste_precision(views["mu_m"], train_npz, exclude_track_ids=held_r6_set, max_users=25000, seed=seed + 10),
-        "mert_s": fit_external_taste_precision(views["mert_s"], train_npz, exclude_track_ids=held_r6_set, max_users=25000, seed=seed + 10),
-        "clap2_s": fit_external_taste_precision(views["clap2_s"], train_npz, exclude_track_ids=held_r6_set, max_users=25000, seed=seed + 10),
+        "cf_s": fit_external_taste_precision(cf_c2_r6_s, train_npz, exclude_track_ids=r6_exclude_all, max_users=25000, seed=seed + 10),
+        "cf_m": fit_external_taste_precision(cf_c2_r6_m, train_npz, exclude_track_ids=r6_exclude_all, max_users=25000, seed=seed + 10),
+        "mu_s": fit_external_taste_precision(views["mu_s"], train_npz, exclude_track_ids=r6_exclude_all, max_users=25000, seed=seed + 10),
+        "mu_m": fit_external_taste_precision(views["mu_m"], train_npz, exclude_track_ids=r6_exclude_all, max_users=25000, seed=seed + 10),
+        "mert_s": fit_external_taste_precision(views["mert_s"], train_npz, exclude_track_ids=r6_exclude_all, max_users=25000, seed=seed + 10),
+        "clap2_s": fit_external_taste_precision(views["clap2_s"], train_npz, exclude_track_ids=r6_exclude_all, max_users=25000, seed=seed + 10),
     }
 
     EB_MIX = 0.50
@@ -2333,7 +2448,7 @@ def run_bench_1k_p6(
     best_easer_l2, easer_l2_grid = tune_external_easer_l2(train_npz, val_users_int, arts)
     log.info("Tuned EASE^R L2 on 40k train users: %.1f (%s)", best_easer_l2, easer_l2_grid)
     B_main, _ = fit_external_easer_B(train_npz, l2_reg=best_easer_l2)
-    B_r6, _ = fit_external_easer_B(train_npz, exclude_track_ids=held_r6_set, l2_reg=best_easer_l2)
+    B_r6, _ = fit_external_easer_B(train_npz, exclude_track_ids=r6_exclude_all, l2_reg=best_easer_l2)
 
     X_eval_c = np.zeros((U_eval, N), dtype=np.float32)
     X_eval_r6 = np.zeros((U_eval, N), dtype=np.float32)
@@ -2350,9 +2465,17 @@ def run_bench_1k_p6(
     scores_r6["ease_r"] = easer_r6
     del B_main, B_r6
 
+    train_warm_main = pop_score_tr > 0
+    train_warm_r6 = train_warm_main.copy()
+    if r6_exclude_all:
+        train_warm_r6[list(r6_exclude_all)] = False
     hyb_cfg = HybridAudioEASERConfig(easer_l2=best_easer_l2)
-    scores_cold["hybrid_audio_easer"] = HybridAudioEASER(hyb_cfg).fit_predict(X_eval_c, views["mu_s"], precomputed_cf_scores=easer_c)
-    scores_r6["hybrid_audio_easer"] = HybridAudioEASER(hyb_cfg).fit_predict(X_eval_r6, views["mu_s"], precomputed_cf_scores=easer_r6)
+    scores_cold["hybrid_audio_easer"] = HybridAudioEASER(hyb_cfg).fit_predict(
+        X_eval_c, views["mu_s"], precomputed_cf_scores=easer_c, train_warm_mask=train_warm_main
+    )
+    scores_r6["hybrid_audio_easer"] = HybridAudioEASER(hyb_cfg).fit_predict(
+        X_eval_r6, views["mu_s"], precomputed_cf_scores=easer_r6, train_warm_mask=train_warm_r6
+    )
 
     # 5c. Pure Audio (MuLan+MERT+CLAP2-L+OMAR+stems, ZERO CF anywhere!)
     def _pure_audio_specs():
@@ -2386,7 +2509,7 @@ def run_bench_1k_p6(
     p6e_1t_c, p6e_art_c = u_p6e_m.score_components(c_train_items, arts, compute_artist_coherence=True)
     p6e_1t_r, p6e_art_r = u_p6e_r.score_components(r6_train_items, arts, compute_artist_coherence=True)
     vt_e, va_e = u_p6e_m.score_components(val_items, arts, compute_artist_coherence=True)
-    beta_p6e, _ = tune_artist_coherence_beta_internal(vt_e, va_e, val_tgts, val_seen, beta_grid=(0.0, 0.15, 0.25, 0.35, 0.45, 0.55))
+    beta_p6e, _ = tune_artist_coherence_beta_internal(vt_e, va_e, val_tgts, val_seen_tracks, beta_grid=(0.0, 0.15, 0.25, 0.35, 0.45, 0.55))
     scores_cold["p6e_1track"] = p6e_1t_c
     scores_r6["p6e_1track"] = p6e_1t_r
     scores_cold["p6e_art_coh"] = zscore_rows(p6e_1t_c) + beta_p6e * zscore_rows(p6e_art_c)
@@ -2410,7 +2533,7 @@ def run_bench_1k_p6(
     c2_s1_1t_c, c2_art_c = u_c2_m.score_components(c_train_items, arts, compute_artist_coherence=True)
     c2_s1_1t_r, c2_art_r = u_c2_r.score_components(r6_train_items, arts, compute_artist_coherence=True)
     vt_c2, va_c2 = u_c2_m.score_components(val_items, arts, compute_artist_coherence=True)
-    beta_c2, _ = tune_artist_coherence_beta_internal(vt_c2, va_c2, val_tgts, val_seen, beta_grid=(0.0, 0.15, 0.25, 0.35, 0.45, 0.55))
+    beta_c2, _ = tune_artist_coherence_beta_internal(vt_c2, va_c2, val_tgts, val_seen_tracks, beta_grid=(0.0, 0.15, 0.25, 0.35, 0.45, 0.55))
     c2_s1_coh_c = zscore_rows(c2_s1_1t_c) + beta_c2 * zscore_rows(c2_art_c)
     c2_s1_coh_r = zscore_rows(c2_s1_1t_r) + beta_c2 * zscore_rows(c2_art_r)
     log.info("Internal val tuned artist-coherence betas: p6e=%.2f, p6f+CLAP2=%.2f", beta_p6e, beta_c2)

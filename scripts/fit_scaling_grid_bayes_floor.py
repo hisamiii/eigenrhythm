@@ -473,16 +473,65 @@ def main() -> int:
     delta_step_pa_125m = pa_125_d1000 - pa_prod_bpp
     delta_step_s1cf_125m = s1cf_125_d1000 - s1cf_prod_bpp
 
-    # Step-convergence-shifted Bayes floor (clamped >= 0.0 since cross-entropy bits_per_play >= 0)
-    l_inf_pa_conv = max(0.0, float(fit_pa["L_inf"]) - delta_step_pa_125m)
-    l_inf_s1cf_conv = max(0.0, float(fit_s1cf["L_inf"]) - delta_step_s1cf_125m)
+    # Step-convergence-shifted Bayes floor: clamp downward shift at >= 0.0 (negative delta means
+    # prod overfit/degraded vs grid, which must NEVER artificially raise the lower bound L_inf!)
+    delta_step_pa_adj = max(0.0, float(delta_step_pa_125m))
+    delta_step_s1cf_adj = max(0.0, float(delta_step_s1cf_125m))
+    l_inf_pa_conv = max(0.0, float(fit_pa["L_inf"]) - delta_step_pa_adj)
+    l_inf_s1cf_conv = max(0.0, float(fit_s1cf["L_inf"]) - delta_step_s1cf_adj)
     l_inf_pa_conv_ci = {
-        "ci_lo": max(0.0, float(fit_pa["L_inf_ci"]["ci_lo"]) - delta_step_pa_125m),
-        "ci_hi": max(0.0, float(fit_pa["L_inf_ci"]["ci_hi"]) - delta_step_pa_125m),
+        "ci_lo": max(0.0, float(fit_pa["L_inf_ci"]["ci_lo"]) - delta_step_pa_adj),
+        "ci_hi": max(0.0, float(fit_pa["L_inf_ci"]["ci_hi"]) - delta_step_pa_adj),
     }
     l_inf_s1cf_conv_ci = {
-        "ci_lo": max(0.0, float(fit_s1cf["L_inf_ci"]["ci_lo"]) - delta_step_s1cf_125m),
-        "ci_hi": max(0.0, float(fit_s1cf["L_inf_ci"]["ci_hi"]) - delta_step_s1cf_125m),
+        "ci_lo": max(0.0, float(fit_s1cf["L_inf_ci"]["ci_lo"]) - delta_step_s1cf_adj),
+        "ci_hi": max(0.0, float(fit_s1cf["L_inf_ci"]["ci_hi"]) - delta_step_s1cf_adj),
+    }
+
+    # Explicit step/batch-size confound & L_inf identifiability diagnostics
+    log_n_v = np.log(np.array([float(c["n_params_serving"]) for c in cells], dtype=np.float64))
+    log_d_v = np.log(np.array([float(c["n_train_s1"]) for c in cells], dtype=np.float64))
+    steps_v = np.array([float(c.get("steps_stage1", 0.0)) for c in cells], dtype=np.float64)
+    bs_v = np.array([float(c.get("batch_size_eff", c.get("batch_size", 1.0))) for c in cells], dtype=np.float64)
+    samples_seen_v = np.maximum(steps_v * bs_v, 1.0)
+    corr_d_samples = (
+        float(np.corrcoef(log_d_v, np.log(samples_seen_v))[0, 1])
+        if np.std(log_d_v) > 0 and np.std(np.log(samples_seen_v)) > 0
+        else 0.0
+    )
+    corr_n_steps = (
+        float(np.corrcoef(log_n_v, np.log(np.maximum(steps_v, 1.0)))[0, 1])
+        if np.std(log_n_v) > 0 and np.std(np.log(np.maximum(steps_v, 1.0))) > 0
+        else 0.0
+    )
+    samples_by_d: dict[int, list[float]] = {}
+    for c_item, s_seen in zip(cells, samples_seen_v):
+        samples_by_d.setdefault(int(c_item["n_train_s1"]), []).append(float(s_seen))
+    max_samples_ratio_at_fixed_d = max(
+        (max(vs) / max(min(vs), 1.0) for vs in samples_by_d.values() if len(vs) >= 2),
+        default=1.0,
+    )
+    pa_ci_width = float(fit_pa["L_inf_ci"]["ci_hi"]) - float(fit_pa["L_inf_ci"]["ci_lo"])
+    identifiability_warnings: list[str] = []
+    if abs(corr_d_samples) > 0.5:
+        identifiability_warnings.append(f"confounded_D_vs_samples_seen (r={corr_d_samples:.3f})")
+    if abs(corr_n_steps) > 0.5:
+        identifiability_warnings.append(f"confounded_N_vs_steps (r={corr_n_steps:.3f})")
+    if max_samples_ratio_at_fixed_d > 1.15:
+        identifiability_warnings.append(
+            f"unmatched_samples_seen_at_fixed_D (max_ratio={max_samples_ratio_at_fixed_d:.2f}x)"
+        )
+    if pa_ci_width > 2.0:
+        identifiability_warnings.append(f"unidentifiable_L_inf_wide_ci (width={pa_ci_width:.2f} bits)")
+    if delta_step_pa_125m < 0.0:
+        identifiability_warnings.append(f"negative_delta_step_pa_125m ({delta_step_pa_125m:.5f} bits; clamped to 0)")
+    confound_diagnostics = {
+        "corr_log_d_log_samples_seen": round(corr_d_samples, 4),
+        "corr_log_n_log_steps": round(corr_n_steps, 4),
+        "max_samples_ratio_at_fixed_d": round(float(max_samples_ratio_at_fixed_d), 4),
+        "pa_L_inf_ci_width_bits": round(pa_ci_width, 4),
+        "linf_identifiable": len(identifiability_warnings) == 0,
+        "warnings": identifiability_warnings,
     }
 
     bayes_efficiency = {
@@ -581,6 +630,7 @@ def main() -> int:
             },
         },
         "step_convergence_reference": step_ref_comparison,
+        "confound_diagnostics": confound_diagnostics,
         "cells": cells,
         "fits": {
             "stage1_val_loss_total": fit_s1_total,

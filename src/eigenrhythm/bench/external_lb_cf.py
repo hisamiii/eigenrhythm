@@ -750,6 +750,10 @@ def build_external_ease_cf_pairs_and_svd(
         sorted_edges = sorted(edge_w.items())
         pairs = np.array([e[0] for e in sorted_edges], dtype=np.int64)
         weights = np.array([e[1] for e in sorted_edges], dtype=np.float32)
+        # Symmetrize pair orientation deterministically to eliminate `a < b` popularity skew
+        orient_rng = np.random.default_rng(int(seed) + 1729)
+        flip = orient_rng.random(len(pairs)) < 0.5
+        pairs[flip] = pairs[flip, ::-1]
     else:
         pairs = np.zeros((0, 2), dtype=np.int64)
         weights = np.zeros(0, dtype=np.float32)
@@ -969,8 +973,10 @@ def compute_external_rdlae_fease_matrix(
             G_t = G_t + float(fease_gamma) * (aud_t @ aud_t.T)
         if deql_b > 0.0:
             g_diag = G_t.diagonal().clone()
-            G_t[diag_idx, diag_idx] += lam + float(deql_b) * g_diag
+            d_vec = (lam + float(deql_b) * g_diag).clamp(min=1e-4)
+            G_t[diag_idx, diag_idx] += d_vec
         else:
+            d_vec = torch.full((N,), lam, dtype=torch.float32)
             G_t[diag_idx, diag_idx] += lam
         L_chol = torch.linalg.cholesky(G_t)
         P_t = torch.cholesky_inverse(L_chol)
@@ -978,7 +984,9 @@ def compute_external_rdlae_fease_matrix(
 
     p_diag = P_t.diagonal().clamp(min=1e-6)
     if rdlae_xi > 0.0:
-        s_diag = torch.maximum(torch.full_like(p_diag, lam), (1.0 - float(rdlae_xi)) / p_diag)
+        # Dual-feasible RDLAE+DEQL relaxation: clamp at per-item `d_vec = lam + deql_b * g_diag`
+        # (scalar `lam` produces negative Lagrange multipliers whenever `(1 - xi) / P_jj < d_j`).
+        s_diag = torch.maximum(d_vec, (1.0 - float(rdlae_xi)) / p_diag)
         B_t = -P_t * s_diag.unsqueeze(0)
     else:
         B_t = -P_t / p_diag.unsqueeze(0)
@@ -1045,7 +1053,7 @@ def compute_external_rdlae_fease_matrix(
         Pa_t[torch.arange(A_n), torch.arange(A_n)] += inv_da
         pa_diag = Pa_t.diagonal().clamp(min=1e-6)
         if rdlae_xi > 0.0:
-            sa_diag = torch.maximum(torch.full_like(pa_diag, lam_a), (1.0 - float(rdlae_xi)) / pa_diag)
+            sa_diag = torch.maximum(da_vec, (1.0 - float(rdlae_xi)) / pa_diag)
             Ba_t = -Pa_t * sa_diag.unsqueeze(0)
         else:
             Ba_t = -Pa_t / pa_diag.unsqueeze(0)
@@ -1147,6 +1155,10 @@ def build_external_rdlae_fease_cf_pairs_and_svd(
         sorted_edges = sorted(edge_w.items())
         pairs = np.array([e[0] for e in sorted_edges], dtype=np.int64)
         weights = np.array([e[1] for e in sorted_edges], dtype=np.float32)
+        # Symmetrize pair orientation deterministically to eliminate `a < b` popularity skew
+        orient_rng = np.random.default_rng(int(seed) + 1729)
+        flip = orient_rng.random(len(pairs)) < 0.5
+        pairs[flip] = pairs[flip, ::-1]
     else:
         pairs = np.zeros((0, 2), dtype=np.int64)
         weights = np.zeros(0, dtype=np.float32)
