@@ -36,7 +36,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from eigenrhythm.device import _import_torch_xla, xla_sync
+from eigenrhythm.device import _import_torch_xla, tpu_available, tpu_sync, xla_sync
 from eigenrhythm.encoder_v1.augs import CODEC_PROFILES
 from eigenrhythm.encoder_v1.distill import (
     ModelEMA,
@@ -46,6 +46,7 @@ from eigenrhythm.encoder_v1.distill import (
     build_wsd_scheduler as _build_v1_wsd_scheduler,
     cosine_smooth_l1_loss,
     dispersive_loss,
+    safe_smooth_l1_loss,
 )
 from eigenrhythm.encoder_v1.frontend import SAMPLE_RATE
 from eigenrhythm.encoder_v2.model import MRL_CF_DIMS, EncoderV2Base
@@ -116,7 +117,7 @@ def sanitize_scalar_target(
 
 def _amp_dev_type(t: torch.Tensor) -> str:
     dt = t.device.type
-    if dt in ("cuda", "xla"):
+    if dt in ("cuda", "tpu", "xla"):
         return dt
     return "cpu"
 
@@ -1047,7 +1048,7 @@ class EncoderV2Stage1Loss(nn.Module):
         tgt_dyn_raw = targets.get("dynamics")
         if tgt_dyn_raw is not None:
             dyn_clean, dyn_ok = sanitize_scalar_target(tgt_dyn_raw, targets.get("valid_dynamics", targets.get("dynamics_mask")))
-            raw_dyn_elem = F.smooth_l1_loss(out["dynamics_16"].float(), dyn_clean, beta=0.1, reduction="none")
+            raw_dyn_elem = safe_smooth_l1_loss(out["dynamics_16"].float(), dyn_clean, beta=0.1, reduction="none")
             dyn_dim_mask = dyn_ok.float().unsqueeze(-1).expand_as(raw_dyn_elem)
             spec_ok = targets.get("valid_dynamics_spectral")
             if spec_ok is not None and raw_dyn_elem.shape[-1] >= 16:
@@ -1074,7 +1075,7 @@ class EncoderV2Stage1Loss(nn.Module):
             tr_clean, tr_ok = sanitize_scalar_target(targets["trajectory"])
             tr_w = tr_ok.float()
             tr_has = (tr_w.sum() > 0.0).float()
-            raw_tr = F.smooth_l1_loss(out["trajectory"].float(), tr_clean, beta=0.1, reduction="none").mean(dim=-1)
+            raw_tr = safe_smooth_l1_loss(out["trajectory"].float(), tr_clean, beta=0.1, reduction="none").mean(dim=-1)
             l_dyn = l_dyn + 0.5 * tr_has * ((raw_tr * tr_w).sum() / tr_w.sum().clamp(min=1.0))
 
         # 7. Compact 256-d relational geometry preservation across valid teachers (branchless static-shape!)
@@ -2120,6 +2121,7 @@ def build_v2_adamw(
         model.enter_stage2_frozen_trunk()
     groups = build_adamw_param_groups(model, criterion, lr=lr, weight_decay=weight_decay, cautious=False)
     any_cuda = any(p.is_cuda for g in groups for p in g["params"])
+    any_tpu = any(p.device.type == "tpu" for g in groups for p in g["params"])
     any_xla = any(p.device.type == "xla" for g in groups for p in g["params"])
     if any_xla:
         xla_dev = next(p.device for g in groups for p in g["params"] if p.device.type == "xla")
@@ -2137,7 +2139,8 @@ def build_v2_adamw(
             foreach=False,
             capturable=True,
         )
-    use_fused = any_cuda if fused is None else (bool(fused) and any_cuda)
+    can_fuse = any_cuda or any_tpu
+    use_fused = can_fuse if fused is None else (bool(fused) and can_fuse)
     return torch.optim.AdamW(groups, lr=lr, betas=betas, eps=eps, fused=use_fused)
 
 
@@ -2287,13 +2290,12 @@ def stage1_v2_train_step(
     assert dev_t is not None, "Either audio or (feats, aux_stats) must be supplied"
     dev_type = _amp_dev_type(dev_t)
     is_xla = dev_type == "xla"
-    use_amp = amp_dtype is not None and dev_type in ("cuda", "xla")
+    use_amp = amp_dtype is not None and dev_type in ("cuda", "tpu", "xla")
 
     metrics: dict[str, Any] = {}
     with torch.amp.autocast(device_type=dev_type, dtype=amp_dtype or torch.bfloat16, enabled=use_amp):
         if (
             compiled_step_module is not None
-            and not return_metrics
             and feats is not None
             and aux_stats is not None
         ):
@@ -2359,10 +2361,10 @@ def stage1_v2_train_step(
     if return_metrics or error_if_nonfinite:
         if prior_loss_tensor is not None:
             loss_val = float(eff_loss_t.item())
-            if return_metrics:
-                metrics["loss_total"] = loss_val
         else:
             loss_val = float(metrics["loss_total"]) if "loss_total" in metrics else float(step_loss_t.item())
+        if return_metrics:
+            metrics["loss_total"] = loss_val
         if gn_t is not None:
             gn_val = float(gn_t.item())
             grads_ok = math.isfinite(gn_val)
@@ -2434,7 +2436,7 @@ def stage2_v2_train_step(
     assert dev_t is not None, "Either (audio_a, audio_b) or (feats_a, aux_a, feats_b, aux_b) required"
     dev_type = _amp_dev_type(dev_t)
     is_xla = dev_type == "xla"
-    use_amp = amp_dtype is not None and dev_type in ("cuda", "xla")
+    use_amp = amp_dtype is not None and dev_type in ("cuda", "tpu", "xla")
 
     with torch.amp.autocast(device_type=dev_type, dtype=amp_dtype or torch.bfloat16, enabled=use_amp):
         if feats_a is not None and aux_a is not None and feats_b is not None and aux_b is not None:
@@ -2526,7 +2528,7 @@ def stage2_v2_cached_train_step(
     dev_t = frozen_a["mulan_emb"]
     dev_type = _amp_dev_type(dev_t)
     is_xla = dev_type == "xla"
-    use_amp = amp_dtype is not None and dev_type in ("cuda", "xla")
+    use_amp = amp_dtype is not None and dev_type in ("cuda", "tpu", "xla")
 
     metrics: dict[str, Any] = {}
     with torch.amp.autocast(device_type=dev_type, dtype=amp_dtype or torch.bfloat16, enabled=use_amp):
@@ -2651,6 +2653,22 @@ def _capture_rng_state(*, include_xla: bool = False) -> dict[str, Any]:
     }
     if torch.cuda.is_available():
         state["torch_cuda"] = torch.cuda.get_rng_state_all()
+    if tpu_available():
+        # `torch_tpu` marks `torch.tpu.get_rng_state()` as framework-internal and directs callers
+        # to `torch.accelerator.random.get_rng_state()` (while `torch.tpu.set_rng_state()` is public).
+        accel_rand = getattr(getattr(torch, "accelerator", None), "random", None)
+        if accel_rand is not None and hasattr(accel_rand, "get_rng_state"):
+            try:
+                state["torch_tpu"] = accel_rand.get_rng_state().detach().cpu()
+            except Exception:  # noqa: BLE001
+                pass
+        if "torch_tpu" not in state:
+            tpu_mod = getattr(torch, "tpu", None)
+            if tpu_mod is not None and hasattr(tpu_mod, "get_rng_state"):
+                try:
+                    state["torch_tpu"] = tpu_mod.get_rng_state().detach().cpu()
+                except Exception:  # noqa: BLE001
+                    pass
     if include_xla:
         _tx, xm = _import_torch_xla()
         if xm is not None and hasattr(xm, "get_rng_state"):
@@ -2674,6 +2692,15 @@ def _restore_rng_state(state: dict[str, Any] | None) -> None:
             torch.set_rng_state(t.cpu().to(torch.uint8))
     if "torch_cuda" in state and torch.cuda.is_available():
         torch.cuda.set_rng_state_all([s.cpu().to(torch.uint8) for s in state["torch_cuda"]])
+    if "torch_tpu" in state and tpu_available():
+        tpu_mod = getattr(torch, "tpu", None)
+        if tpu_mod is not None and hasattr(tpu_mod, "set_rng_state"):
+            try:
+                t_s = state["torch_tpu"]
+                if isinstance(t_s, torch.Tensor):
+                    tpu_mod.set_rng_state(t_s.cpu().to(torch.uint8))
+            except Exception:  # noqa: BLE001
+                pass
     if "torch_xla" in state:
         _tx, xm = _import_torch_xla()
         if xm is not None and hasattr(xm, "set_rng_state"):
@@ -2705,8 +2732,11 @@ def save_v2_checkpoint(
     # Unwrap torch.compile `_orig_mod` transparently if compiled
     raw_model = getattr(model, "_orig_mod", model)
     is_xla_model = any(param.device.type == "xla" for param in raw_model.parameters())
+    is_tpu_model = any(param.device.type == "tpu" for param in raw_model.parameters())
     if is_xla_model:
         xla_sync(wait=True)
+    elif is_tpu_model:
+        tpu_sync(wait=True)
     model_state = {k: v.detach().cpu() for k, v in raw_model.state_dict().items()}
     for k, v in model_state.items():
         if v.is_floating_point() and not bool(torch.isfinite(v).all().item()):
@@ -2770,8 +2800,8 @@ def load_v2_checkpoint(
     """
     load_loc: str | torch.device = (
         "cpu"
-        if (isinstance(map_location, torch.device) and map_location.type == "xla")
-        or (isinstance(map_location, str) and map_location.strip().lower().startswith("xla"))
+        if (getattr(map_location, "type", None) in ("xla", "tpu"))
+        or (isinstance(map_location, str) and map_location.strip().lower().startswith(("xla", "tpu")))
         else map_location
     )
     ckpt = torch.load(Path(path), map_location=load_loc, weights_only=False)
@@ -2835,6 +2865,8 @@ def load_v2_checkpoint(
         _restore_rng_state(ckpt.get("rng_state"))
     if any(p.device.type == "xla" for p in raw_model.parameters()):
         xla_sync(wait=True)
+    elif any(p.device.type == "tpu" for p in raw_model.parameters()):
+        tpu_sync(wait=True)
     return {
         "step": int(ckpt.get("step", 0)),
         "stage": str(ckpt.get("stage", "stage1")),

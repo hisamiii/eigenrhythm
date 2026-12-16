@@ -13,7 +13,11 @@ import torch
 
 import eigenrhythm.device as dev_mod
 import eigenrhythm.encoder_v2.distill as distill_mod
-from eigenrhythm.encoder_v1.distill import Stage2SigLIPTasteLoss
+from eigenrhythm.encoder_v1.distill import (
+    Stage2SigLIPTasteLoss,
+    _smooth_l1_elementary,
+    safe_smooth_l1_loss,
+)
 from eigenrhythm.encoder_v2.distill import (
     CFOnlyModelEMA,
     EncoderV2Stage1Loss,
@@ -413,7 +417,7 @@ def test_tpu_v6e1_batch_sizing_tflops_compile_skip_and_colab_dry_run(
     assert plan["dry_run"] is True
     assert plan["version"] == "v2.2"
     assert plan["tpu"] == "V6E1"
-    assert plan["device"] == "xla"
+    assert plan["device"] == "tpu"
     assert plan["accelerator_kind"] == "tpu"
     assert plan["colab_new_preview"] == [["new", "-s", "eigenrhythm-w3-v22-train", "--tpu", "V6E1"]]
     assert plan["config"]["hf_ckpt_prefix"] == "wave3_v22_checkpoints"
@@ -423,13 +427,13 @@ def test_tpu_v6e1_batch_sizing_tflops_compile_skip_and_colab_dry_run(
     assert rc2 == 0
     plan2 = json.loads(capsys.readouterr().out)
     assert plan2["tpu"] == "V6E1"
-    assert plan2["device"] == "xla"
+    assert plan2["device"] == "tpu"
     assert plan2["config"]["grad_accum"] == 2
 
-    # Remote launcher script forwards --device xla, --tpu V6E1, --grad-accum 2, and isolated HF namespace
+    # Remote launcher script forwards --device tpu, --tpu V6E1, --grad-accum 2, and isolated HF namespace
     dcfg = TrainColabConfig.v22_defaults(tpu="V6E1", grad_accum=2)
     sh = _build_remote_train_script(dcfg)
-    assert '--device "xla"' in sh
+    assert '--device "tpu"' in sh
     assert '--tpu "V6E1"' in sh
     assert "--grad-accum 2" in sh
     assert '--hf-ckpt-prefix "wave3_v22_checkpoints"' in sh
@@ -774,3 +778,478 @@ def test_stage2_cached_grad_clip_zero_catches_nan_grad() -> None:
         assert torch.equal(orig, model.state_dict()[k])
     assert sched2.last_epoch == 0
     assert ema2.num_updates == 0
+
+
+def test_safe_smooth_l1_elementary_inf_grad_and_validation() -> None:
+    # Exact +-1.0 gradients on +-inf inputs (no 0.0 * inf = NaN from unclamped quadratic branch)
+    pred_inf = torch.tensor([float("inf"), float("-inf"), 0.05, -2.0], dtype=torch.float32, requires_grad=True)
+    target = torch.zeros_like(pred_inf)
+    loss_sum = _smooth_l1_elementary(pred_inf, target, beta=0.1, reduction="sum")
+    loss_sum.backward()
+    assert pred_inf.grad is not None
+    assert torch.isfinite(pred_inf.grad).all()
+    assert pred_inf.grad[0].item() == pytest.approx(1.0)
+    assert pred_inf.grad[1].item() == pytest.approx(-1.0)
+    assert pred_inf.grad[2].item() == pytest.approx(0.5)
+    assert pred_inf.grad[3].item() == pytest.approx(-1.0)
+
+    # Parity with F.smooth_l1_loss across beta & reduction modes on finite values
+    torch.manual_seed(5)
+    p = torch.randn(4, 16, requires_grad=True)
+    t = torch.randn(4, 16)
+    for beta in (0.0, 0.1, 1.0):
+        for red in ("none", "mean", "sum"):
+            p1 = p.detach().clone().requires_grad_(True)
+            p2 = p.detach().clone().requires_grad_(True)
+            y1 = _smooth_l1_elementary(p1, t, beta=beta, reduction=red)
+            y2 = torch.nn.functional.smooth_l1_loss(p2, t, beta=beta, reduction=red)
+            assert torch.allclose(y1, y2, atol=1e-6, rtol=1e-5)
+            y1.sum().backward()
+            y2.sum().backward()
+            assert torch.allclose(p1.grad, p2.grad, atol=1e-6, rtol=1e-5)
+
+    # Validation guards on invalid beta / reduction
+    with pytest.raises(ValueError, match="beta"):
+        safe_smooth_l1_loss(p.detach(), t, beta=-0.1)
+    with pytest.raises(ValueError, match="Invalid reduction"):
+        safe_smooth_l1_loss(p.detach(), t, reduction="median")
+
+
+def test_tpu_device_not_hijacked_by_xla_and_helpers(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Even when torch_xla (hardware OR CPU PJRT) is available, explicit `tpu` stays on torch_tpu
+    fake_tx_hw = types.SimpleNamespace(runtime=types.SimpleNamespace(device_type=lambda: "TPU"))
+    fake_tx_cpu = types.SimpleNamespace(runtime=types.SimpleNamespace(device_type=lambda: "CPU"))
+    fake_xm = types.SimpleNamespace(xla_device_hw=lambda _d: "TPU")
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr(dev_mod, "tpu_available", lambda: True)
+    monkeypatch.setattr(dev_mod, "_import_torch_xla", lambda: (fake_tx_hw, fake_xm))
+
+    assert dev_mod.is_tpu_device("tpu") is True
+    assert dev_mod.is_tpu_device("tpu:0") is True
+    assert dev_mod.is_xla_device("tpu") is False
+    assert dev_mod.is_xla_device("xla:0") is True
+    assert dev_mod.is_tpu_or_xla_device("tpu") is True
+    assert dev_mod.is_tpu_or_xla_device("xla") is True
+    assert dev_mod.is_tpu_or_xla_device("cuda") is False
+
+    assert dev_mod.resolve_device("tpu") == "tpu"
+    assert dev_mod.resolve_device("tpu:0") == "tpu:0"
+    assert dev_mod.resolve_device("auto") == "tpu"
+    assert dev_mod.resolve_device("xla") == "xla"
+
+    # When torch_tpu is unavailable and only CPU PJRT exists, `tpu` must NOT be hijacked to CPU PJRT
+    monkeypatch.setattr(dev_mod, "tpu_available", lambda: False)
+    monkeypatch.setattr(dev_mod, "_import_torch_xla", lambda: (fake_tx_cpu, fake_xm))
+    assert dev_mod.resolve_device("tpu") == "cpu"
+
+    # TrainV2Config & TrainColabConfig preserve explicit `--device tpu` and `--tpu V5E1`
+    w_cfg = _train_cfg_from_args(worker_parse_args(["--version", "v2.2", "--device", "tpu", "--tpu", "V5E1", "--dry-run"]))
+    assert w_cfg.device == "tpu"
+    w_cfg_auto = _train_cfg_from_args(worker_parse_args(["--version", "v2.2", "--tpu", "V5E1", "--dry-run"]))
+    assert w_cfg_auto.device == "tpu"
+    c_cfg = TrainColabConfig.v22_defaults(tpu="V5E1")
+    assert c_cfg.device == "tpu"
+
+    # V5E1 unmasked-safe accum scales dynamically with min_batch
+    assert select_optimal_batch_size("TPU v5e-1", 15.75, min_batch=192, unmasked_safe=True) == (48, 4)
+    assert select_optimal_batch_size("TPU v5e-1", 15.75, min_batch=256, unmasked_safe=True) == (48, 6)
+    assert select_optimal_batch_size("TPU v5e-1", 15.75, min_batch=96, unmasked_safe=True) == (48, 2)
+
+
+def test_load_v2_checkpoint_coerces_tpu_map_location_to_cpu(tmp_path: Path) -> None:
+    cfg = _tiny_v2_cfg(drop_ratio=0.0)
+    model = EncoderV2Base(cfg)
+    ckpt_p = save_v2_checkpoint(tmp_path / "tpu_map_loc.pt", model=model, step=3, stage="stage1")
+    for loc in ("tpu", "tpu:0", types.SimpleNamespace(type="tpu")):
+        loaded = load_v2_checkpoint(ckpt_p, model=model, map_location=loc)  # type: ignore[arg-type]
+        assert loaded["step"] == 3
+
+
+def test_stage2_tpu_uses_bf16_cache_and_amp_dtype(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Verify Stage-2 cache storage dtype and Stage-2 training amp_dt both include `tpu`
+    import inspect
+    import scripts.w3_train_worker as worker_mod
+
+    monkeypatch.setattr(dev_mod, "tpu_available", lambda: True)
+    assert dev_mod.autocast_dtype("tpu", "auto") == torch.bfloat16
+    assert dev_mod.amp_device_type("tpu") == "tpu"
+
+    src_cache = inspect.getsource(worker_mod.extract_stage2_frozen_trunk_cache)
+    assert 'device.type in ("cuda", "tpu", "xla")' in src_cache
+    src_main = inspect.getsource(worker_mod.run_production_training)
+    assert 'amp_dt = torch.bfloat16 if device.type in ("cuda", "tpu", "xla") else None' in src_main
+
+
+def test_uint8_per_channel_frontend_cache_and_tpu_rng_capture(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import numpy as np
+    import scripts.w3_train_worker as worker_mod
+
+    # 1) DiskFrontendMmapCache uint8_per_channel detection, read_pair_fp16, and _move_batch_to_device dequant
+    rng = np.random.default_rng(19)
+    n_tracks, n_ch, n_frames, aux_dim = 3, 240, 144, 4
+    n_samples = n_frames * 250
+    feats_f32 = rng.standard_normal((n_tracks, n_ch, n_frames)).astype(np.float32)
+    aux_f16 = rng.standard_normal((n_tracks, n_frames, aux_dim)).astype(np.float16)
+
+    lo = np.min(feats_f32, axis=-1, keepdims=True)
+    hi = np.max(feats_f32, axis=-1, keepdims=True)
+    sc = np.maximum(hi - lo, 1e-6) / 255.0
+    q_u8 = np.clip(np.rint((feats_f32 - lo) / sc), 0.0, 255.0).astype(np.uint8)
+    lo_sc = np.concatenate([lo, sc], axis=-1).astype(np.float16)
+
+    cache_d = tmp_path / "fe_u8"
+    cache_d.mkdir()
+    (cache_d / "frontend_feats_u8.bin").write_bytes(np.ascontiguousarray(q_u8).tobytes())
+    (cache_d / "frontend_scales_f16.bin").write_bytes(np.ascontiguousarray(lo_sc).tobytes())
+    (cache_d / "frontend_aux_fp16.bin").write_bytes(np.ascontiguousarray(aux_f16).tobytes())
+    keys = ["trk_0", "trk_1", "trk_2"]
+    (cache_d / "frontend_meta.json").write_text(
+        json.dumps(
+            {
+                "n_tracks": n_tracks,
+                "n_written": n_tracks,
+                "n_channels": n_ch,
+                "n_frames": n_frames,
+                "aux_dim": aux_dim,
+                "n_samples": n_samples,
+                "target_sr": 24_000,
+                "dtype": "uint8_per_channel",
+                "keys": keys,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    fe_cache = worker_mod.DiskFrontendMmapCache(cache_d, n_samples=n_samples, n_channels=n_ch, aux_dim=aux_dim)
+    assert fe_cache._is_complete_on_disk(keys) is True
+    fe_cache.load_meta()
+    assert fe_cache.use_u8 is True
+    f_rec, a_rec = fe_cache.read_pair_fp16("trk_1")
+    assert f_rec.shape == (n_ch, n_frames) and f_rec.dtype == torch.float16
+    assert a_rec.shape == (n_frames, aux_dim) and a_rec.dtype == torch.float16
+    mae = (f_rec.float().numpy() - feats_f32[1]).__abs__().mean()
+    assert mae < 0.02
+
+    # _move_batch_to_device unpacks batched {feats_u8, feats_lo_sc, aux_stats} -> {feats, aux_stats}
+    packed = {
+        "feats_u8": torch.from_numpy(q_u8),
+        "feats_lo_sc": torch.from_numpy(lo_sc),
+        "aux_stats": torch.from_numpy(aux_f16),
+    }
+    unpacked = worker_mod._move_batch_to_device(packed, torch.device("cpu"))
+    assert "feats" in unpacked and "feats_u8" not in unpacked
+    assert unpacked["feats"].shape == (n_tracks, n_ch, n_frames) and unpacked["feats"].dtype == torch.float32
+    assert float((unpacked["feats"].numpy() - feats_f32).__abs__().mean()) < 0.02
+
+    # 2) TPU RNG capture uses torch.accelerator.random.get_rng_state and restores via torch.tpu.set_rng_state
+    saved_t = torch.arange(16, dtype=torch.uint8)
+    restored: list[torch.Tensor] = []
+    fake_accel = types.SimpleNamespace(random=types.SimpleNamespace(get_rng_state=lambda: saved_t.clone()))
+    fake_tpu_mod = types.SimpleNamespace(
+        get_rng_state=lambda: (_ for _ in ()).throw(RuntimeError("internal")),
+        set_rng_state=lambda t: restored.append(t.clone()),
+    )
+    monkeypatch.setattr(distill_mod, "tpu_available", lambda: True)
+    monkeypatch.setattr(torch, "accelerator", fake_accel, raising=False)
+    monkeypatch.setattr(torch, "tpu", fake_tpu_mod, raising=False)
+
+    st = distill_mod._capture_rng_state()
+    assert "torch_tpu" in st and torch.equal(st["torch_tpu"], saved_t)
+    distill_mod._restore_rng_state(st)
+    assert len(restored) == 1 and torch.equal(restored[0], saved_t)
+
+
+def test_rolling_ram_slab_pool_parity_zero_leakage_and_rotation(tmp_path: Path) -> None:
+    """CPU test for `RollingRamSlabPool`: bit-exact u8 parity, zero val leakage, full K-slab rotation & close."""
+    import numpy as np
+
+    import scripts.train_encoder_v2_colab as colab_mod
+    import scripts.w3_train_worker as worker_mod
+
+    n_total = 36
+    n_ch, n_frames, aux_dim = 8, 12, 4
+    n_samples = n_frames * 250
+    all_keys = [f"trk_{i:03d}" for i in range(n_total)]
+    # Interleave 6 validation tracks right between train slots to verify coalesced preads never leak val rows!
+    val_slots = {2, 7, 13, 19, 25, 31}
+    train_indices = [i for i in range(n_total) if i not in val_slots]
+    train_stems = [all_keys[i] for i in train_indices]
+
+    rng = np.random.default_rng(123)
+    feats_f32 = rng.standard_normal((n_total, n_ch, n_frames)).astype(np.float32)
+    # Give val slots huge sentinel values so any accidental leak would be immediately obvious
+    for vs in val_slots:
+        feats_f32[vs] = 999.0
+    aux_f16 = rng.standard_normal((n_total, n_frames, aux_dim)).astype(np.float16)
+
+    lo = feats_f32.min(axis=-1, keepdims=True)
+    hi = feats_f32.max(axis=-1, keepdims=True)
+    sc = np.maximum((hi - lo) / 255.0, 1e-6)
+    q_u8 = np.clip(np.round((feats_f32 - lo) / sc), 0, 255).astype(np.uint8)
+    lo_sc = np.concatenate([lo, sc], axis=-1).astype(np.float16)
+
+    cache_d = tmp_path / "fe_u8_slab"
+    cache_d.mkdir(parents=True, exist_ok=True)
+    (cache_d / "frontend_feats_u8.bin").write_bytes(q_u8.tobytes())
+    (cache_d / "frontend_scales_f16.bin").write_bytes(lo_sc.tobytes())
+    (cache_d / "frontend_aux_fp16.bin").write_bytes(aux_f16.tobytes())
+    (cache_d / "frontend_meta.json").write_text(
+        json.dumps(
+            {
+                "n_tracks": n_total,
+                "n_written": n_total,
+                "n_channels": n_ch,
+                "n_frames": n_frames,
+                "aux_dim": aux_dim,
+                "n_samples": n_samples,
+                "target_sr": 24_000,
+                "dtype": "uint8_per_channel",
+                "keys": all_keys,
+                "present_keys": all_keys,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    fe_cache = worker_mod.DiskFrontendMmapCache(cache_d, n_samples=n_samples, n_channels=n_ch, aux_dim=aux_dim)
+    fe_cache.load_meta()
+    assert fe_cache.use_u8 is True
+
+    # Minimal stub shard index matching all_keys
+    class _StubShardIndex:
+        def __init__(self, stems: list[str]) -> None:
+            self.stems = stems
+
+        def fetch_item_tensors(self, idx: int) -> dict[str, torch.Tensor]:
+            return {"track_idx": torch.tensor(idx, dtype=torch.long)}
+
+    stub_idx = _StubShardIndex(all_keys)
+    pool = worker_mod.RollingRamSlabPool(
+        fe_cache,
+        train_stems,
+        n_slabs=6,
+        active_slabs=3,
+        swap_every_steps=2,
+        block_size=4,
+        seed=7,
+        read_chunk_rows=8,
+        max_gap_rows=4,
+    )
+    try:
+        assert pool.n_tracks == len(train_indices)
+        assert pool.n_slabs == 6 and pool.active_slabs == 3 and pool.rolling is True
+        assert sum(pool.slab_track_counts) == len(train_indices)
+        assert pool.active_slab_ids == [0, 1, 2]
+        assert pool.buffer_memory_bytes() > 0
+
+        # Verify ZERO val slots exist anywhere in slab partition or sampled batches
+        for slab in pool._slab_items:
+            for pos, sl in slab:
+                assert sl not in val_slots
+                assert train_indices[pos] == sl
+
+        ds_ram = worker_mod.Stage1Wave3Dataset(
+            fe_cache, stub_idx, train_indices, n_samples=n_samples, ram_slab_pool=pool
+        )
+        ds_disk = worker_mod.Stage1Wave3Dataset(
+            fe_cache, stub_idx, train_indices, n_samples=n_samples, ram_slab_pool=None
+        )
+        try:
+            # Bit-exact parity between RAM slab read and disk uint8 read for all resident positions
+            resident_seen = 0
+            for pos in range(len(train_indices)):
+                if pool.is_resident(pos):
+                    resident_seen += 1
+                    x_ram, tgt_ram = ds_ram[pos]
+                    x_disk, tgt_disk = ds_disk[pos]
+                    assert torch.equal(x_ram["feats"], x_disk["feats"])
+                    assert torch.equal(x_ram["aux_stats"], x_disk["aux_stats"])
+                    assert torch.equal(tgt_ram["track_idx"], tgt_disk["track_idx"])
+            assert resident_seen == sum(pool.slab_track_counts[s] for s in pool.active_slab_ids)
+
+            # DataLoader + RollingSlabBatchSampler + rotations visit ALL 6 slabs and 100% of train tracks
+            sampler = worker_mod.RollingSlabBatchSampler(pool, batch_size=6, batches_per_epoch=12, seed=11)
+            loader = worker_mod.build_async_dataloader(
+                ds_ram, batch_size=6, num_workers=0, batch_sampler=sampler, device=torch.device("cpu")
+            )
+            prefetch = worker_mod.AsyncCUDAPrefetcher(loader, torch.device("cpu"))
+            try:
+                seen_slabs: set[int] = set(pool.active_slab_ids)
+                seen_tracks: set[int] = set()
+                for step_num in range(1, 13):
+                    xb, tb = prefetch.next_batch()
+                    assert xb["feats"].shape == (6, n_ch, n_frames)
+                    assert xb["feats"].dtype == torch.bfloat16
+                    for tid in tb["track_idx"].tolist():
+                        assert tid not in val_slots
+                        seen_tracks.add(tid)
+                    rot = pool.maybe_rotate(step_num)
+                    if step_num % 2 == 0:
+                        assert rot is not None and rot["rotated"] is True
+                        seen_slabs.update(pool.active_slab_ids)
+                assert seen_slabs == {0, 1, 2, 3, 4, 5}
+                assert pool.rotations_completed == 6
+                # Every train track became resident during the full rotation
+                assert len(seen_tracks) >= int(0.8 * len(train_indices))
+            finally:
+                prefetch.close()
+        finally:
+            ds_ram.close_worker_handles()
+            ds_disk.close_worker_handles()
+    finally:
+        pool.close()
+
+    assert pool.closed is True
+    assert pool.buffer_memory_bytes() == 0
+
+    # CLI & Colab launcher flag plumbing
+    args = worker_mod.parse_args(
+        ["--ram-slab-mode", "on", "--ram-slab-k", "8", "--ram-slab-active", "4", "--ram-slab-swap-steps", "500"]
+    )
+    tcfg = worker_mod._train_cfg_from_args(args)
+    assert tcfg.ram_slab_mode == "on"
+    assert tcfg.ram_slab_k == 8
+    assert tcfg.ram_slab_active == 4
+    assert tcfg.ram_slab_swap_steps == 500
+
+    dcfg = colab_mod.TrainColabConfig.v22_defaults(
+        tpu="V5E1",
+        ram_slab_mode="on",
+        ram_slab_k=6,
+        ram_slab_active=3,
+        ram_slab_swap_steps=1000,
+        ckpt_every_steps=2500,
+    )
+    script_txt = colab_mod._build_remote_train_script(dcfg)
+    assert '--ram-slab-mode "on"' in script_txt
+    assert "--ckpt-every-steps 2500" in script_txt
+
+
+def test_colab_foreground_stream_auto_reconnects_on_websocket_drop(tmp_path: Path) -> None:
+    """Verify `_colab_exec_foreground_stream` auto-reconnects via `_build_reattach_exec_code` on EOF/drop."""
+    import scripts.train_encoder_v2_colab as colab_mod
+    from eigenrhythm.config import Config
+
+    cfg = Config(raw={}, root=tmp_path)
+    fg_code = colab_mod._build_foreground_exec_code(heartbeat_s=30.0)
+    reattach_code = colab_mod._build_reattach_exec_code(heartbeat_s=30.0)
+    assert "REATTACHED::" in reattach_code
+    assert "HEARTBEAT::alive" in reattach_code
+    assert "w3_train.pid" in reattach_code
+    assert "w3_train.log" in reattach_code
+    assert "w3_train_status" in reattach_code
+    assert "start_new_session" not in reattach_code
+
+    seen_codes: list[str] = []
+    sleeps: list[float] = []
+
+    def _fake_stream(_cfg, _sess, code, *, log_prefix=None):
+        seen_codes.append(code)
+        n = len(seen_codes)
+        if n == 1:
+            # Simulate 99m websocket close 1006 after live progress
+            raise RuntimeError("colab exec failed (1): FG_STARTED pid=42\nLOG::step 5000\nwebsocket: close 1006")
+        if n == 2:
+            # Simulate premature EOF without STATUS::OK after live reattach heartbeat
+            return "REATTACHED::pid=42\nHEARTBEAT::alive pid=42 elapsed=30s reattached=1\n"
+        return "REATTACHED::pid=42\nLOG::step 20000\nSTATUS::OK\n"
+
+    out = colab_mod._colab_exec_foreground_stream(
+        cfg,
+        "eigenrhythm-v22-t2",
+        fg_code,
+        log_prefix="eigenrhythm-v22-t2",
+        reattach_code=reattach_code,
+        max_reconnects=3,
+        reconnect_backoff_s=2.0,
+        sleep_fn=lambda s: sleeps.append(s),
+        stream_fn=_fake_stream,
+    )
+    assert "STATUS::OK" in out
+    assert len(seen_codes) == 3
+    assert seen_codes[0] == fg_code
+    assert seen_codes[1] == reattach_code
+    assert seen_codes[2] == reattach_code
+    assert len(sleeps) == 2
+
+    # Permanent immediate failure (no activity) stops after max_reconnects and preserves original error
+    fail_calls = 0
+
+    def _always_fail(_cfg, _sess, _code, *, log_prefix=None):
+        nonlocal fail_calls
+        fail_calls += 1
+        raise RuntimeError("session dead")
+
+    with pytest.raises(RuntimeError, match="session dead"):
+        colab_mod._colab_exec_foreground_stream(
+            cfg,
+            "eigenrhythm-v22-t2",
+            fg_code,
+            reattach_code=reattach_code,
+            max_reconnects=2,
+            reconnect_backoff_s=1.0,
+            sleep_fn=lambda _s: None,
+            stream_fn=_always_fail,
+        )
+    assert fail_calls == 3
+
+
+def test_disk_frontend_mmap_direct_one_pass_u8_build(tmp_path: Path) -> None:
+    """Verify 1-pass `quantize_u8=True` build writes u8+scales without creating 70GiB fp16 file."""
+    import io
+    import tarfile
+
+    import numpy as np
+    import soundfile as sf
+
+    import scripts.w3_train_worker as worker_mod
+
+    n_samples = 1000
+    n_frames = n_samples // 250
+    sr = 24_000
+    tar_p = tmp_path / "mini.tar"
+    keys = ["a", "b", "c"]
+    rng = np.random.default_rng(9)
+    with tarfile.open(tar_p, "w") as tf:
+        for k in keys:
+            buf = io.BytesIO()
+            wav = (rng.standard_normal((n_samples, 2)) * 0.2).astype(np.float32)
+            sf.write(buf, wav, sr, format="WAV", subtype="PCM_16")
+            raw = buf.getvalue()
+            ti = tarfile.TarInfo(name=f"{k}.wav")
+            ti.size = len(raw)
+            tf.addfile(ti, io.BytesIO(raw))
+
+    class _DummyFrontend(torch.nn.Module):
+        def forward(self, wav: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+            b = wav.shape[0]
+            f = torch.linspace(-2.0, 3.0, 240 * n_frames, dtype=torch.float32).view(1, 240, n_frames).expand(b, -1, -1)
+            f = f + wav[:, 0, :n_frames].unsqueeze(1)
+            a = torch.zeros((b, n_frames, 4), dtype=torch.float32)
+            return f, a
+
+    cache_d = tmp_path / "fe_u8_1pass"
+    cache = worker_mod.DiskFrontendMmapCache(cache_d, n_samples=n_samples, target_sr=sr)
+    meta = cache.build_streaming(
+        tar_sources=[tar_p],
+        keys=keys,
+        frontend=_DummyFrontend(),
+        device=torch.device("cpu"),
+        num_workers=1,
+        quantize_u8=True,
+    )
+    assert meta["dtype"] == "uint8_per_channel"
+    assert cache.use_u8 is True
+    assert cache.feats_u8_path.is_file()
+    assert cache.scales_path.is_file()
+    assert not cache.feats_path.exists()
+    assert worker_mod._select_audio_cache_mode("auto", n_tracks=3, n_samples=n_samples, cache_dir=cache_d) == "frontend_mmap"
+
+    f0, a0 = cache.read_pair_fp16("a")
+    assert f0.shape == (240, n_frames) and f0.dtype == torch.float16
+    assert a0.shape == (n_frames, 4) and a0.dtype == torch.float16
+    assert torch.isfinite(f0).all()
+

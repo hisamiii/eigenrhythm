@@ -152,8 +152,14 @@ class HybridAudioEASER:
         audio_whitened: np.ndarray,
         *,
         precomputed_cf_scores: np.ndarray | None = None,
+        train_warm_mask: np.ndarray | None = None,
     ) -> np.ndarray:
-        """Fit on `(U, N)` training matrix `X_train` and `(N, D)` whitened audio -> `(U, N)` scores."""
+        """Fit on `(U, N)` interaction matrix `X_train` and `(N, D)` whitened audio -> `(U, N)` scores.
+
+        When `train_warm_mask` is supplied (strictly from training interactions), never recomputes
+        `warm_mask` from eval users `X_train` and normalizes `S_cf` per user row so eval users have
+        zero transductive coupling and train-warm items are never wiped to `0.0`.
+        """
         Xf = np.asarray(X_train, dtype=np.float32)
         E = np.asarray(audio_whitened, dtype=np.float32)
         U, N = Xf.shape
@@ -166,16 +172,31 @@ class HybridAudioEASER:
             self.easer = EASERModel(l2_reg=self.cfg.easer_l2).fit(Xf)
             S_cf = self.easer.predict_all(Xf)
 
-        warm_mask = (Xf > 0).sum(axis=0) > 0
+        if train_warm_mask is not None:
+            warm_mask = np.asarray(train_warm_mask, dtype=bool)
+            if warm_mask.shape != (N,):
+                raise ValueError(f"train_warm_mask shape {warm_mask.shape} != ({N},)")
+        else:
+            warm_mask = (Xf > 0).sum(axis=0) > 0
         self.warm_mask = warm_mask
         # Guarantee strictly 0 CF contribution on 0-play cold items
         S_cf[:, ~warm_mask] = 0.0
 
-        # Scale S_cf globally without shifting zero so 0-play items stay strictly neutral
+        # Scale S_cf without shifting zero so 0-play items stay strictly neutral.
+        # Use per-user std when `train_warm_mask` is given to guarantee 0 transductive eval-user coupling.
         warm_vals = S_cf[:, warm_mask]
-        cf_std = float(np.std(warm_vals)) if warm_vals.size > 0 else 1.0
-        self.cf_scale = max(cf_std, 1e-6)
-        S_cf_norm = S_cf / self.cf_scale
+        if train_warm_mask is not None:
+            if warm_vals.shape[1] > 0:
+                cf_row_sd = np.maximum(np.std(warm_vals, axis=1, keepdims=True), 1e-6).astype(np.float32)
+                self.cf_scale = float(np.mean(cf_row_sd))
+                S_cf_norm = S_cf / cf_row_sd
+            else:
+                self.cf_scale = 1.0
+                S_cf_norm = S_cf
+        else:
+            cf_std = float(np.std(warm_vals)) if warm_vals.size > 0 else 1.0
+            self.cf_scale = max(cf_std, 1e-6)
+            S_cf_norm = S_cf / self.cf_scale
 
         # 2. Closed-form Audio-to-CF Ridge Bridge strictly over warm items
         warm_idx = np.where(warm_mask)[0]

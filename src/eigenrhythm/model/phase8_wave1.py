@@ -219,17 +219,22 @@ class AnchorBankDBSN:
             m_c = np.max(S_ca, axis=1, keepdims=True)
             log_u[i0:i1] = -(m_c[:, 0] + np.log(np.sum(np.exp(S_ca - m_c), axis=1) + 1e-12))
 
-        # Center potentials for numerical stability (additive constant is rank-invariant)
+        # Center potentials for numerical stability (additive constant is rank-invariant).
+        # Because `log_u = -logsumexp(cos/tau + log_v)`, subtracting `shift` from `log_u`
+        # corresponds to ADDING `+shift` to `log_v` so `query_log_potentials` matches `log_u_cat`!
         shift = float(log_u.mean())
         log_u = log_u - shift
-        log_v = log_v - shift
+        log_v = log_v + shift
         return cls(anchors=A, log_u_cat=log_u.astype(np.float32), log_v_anc=log_v.astype(np.float32), tau=tau)
 
     def query_log_potentials(self, Q: np.ndarray) -> np.ndarray:
         """Compute O(Q * M) Sinkhorn log-potential for arbitrary query vectors `Q: (Q_n, D)`."""
-        Qm = np.asarray(Q, dtype=np.float32)
+        Qm = np.asarray(Q, dtype=np.float64)
         Qm = Qm / np.maximum(np.linalg.norm(Qm, axis=1, keepdims=True), 1e-8)
-        S = (Qm @ self.anchors.T) / max(self.tau, 1e-3) + self.log_v_anc[None, :]
+        cos_qa = Qm @ self.anchors.astype(np.float64).T
+        S = cos_qa / max(float(self.tau), 1e-3) + self.log_v_anc.astype(np.float64)[None, :]
+        # Mask exact self-matches (cos > 0.9995) matching `fit()` so anchor queries stay unbiased
+        S = np.where(cos_qa > 0.9995, -1e9, S)
         m = np.max(S, axis=1, keepdims=True)
         return -(m[:, 0] + np.log(np.sum(np.exp(S - m), axis=1) + 1e-12)).astype(np.float32)
 
@@ -431,34 +436,44 @@ def _eval_inductive_artist_val_auc(
     val_neg_candidates: np.ndarray,
     track_artist_id: np.ndarray,
     *,
-    rng: np.random.Generator,
+    rng: np.random.Generator | None = None,
+    eval_seed: int = 99991,
+    n_neg_per_pos: int = 16,
 ) -> float:
-    """Evaluate strictly artist-held-out cross-artist positive vs random-negative ROC-AUC."""
+    """Evaluate strictly artist-held-out cross-artist positive vs multi-negative ROC-AUC (fixed-seed)."""
     if len(val_pairs) < 10 or len(val_neg_candidates) < 20:
         return 0.5
+    # Always use a fresh deterministic RNG (never mutate training RNG) for zero-noise early stopping
+    ev_rng = np.random.default_rng(int(eval_seed))
     model.eval()
     uniq_idx = np.unique(np.concatenate([val_pairs.ravel(), val_neg_candidates]))
     idx_map = {int(t): i for i, t in enumerate(uniq_idx)}
     u_t = torch.from_numpy(uniq_idx)
-    Z = model([v[u_t] for v in vt]).cpu().numpy()
+    with torch.no_grad():
+        Z = model([v[u_t] for v in vt]).cpu().numpy()
 
-    pos_sims = np.empty(len(val_pairs), dtype=np.float32)
-    neg_sims = np.empty(len(val_pairs), dtype=np.float32)
-    for k, (a, b) in enumerate(val_pairs):
+    n_neg = max(1, int(n_neg_per_pos))
+    n_cand = len(val_neg_candidates)
+    wins = 0.0
+    total = 0
+    for a, b in val_pairs:
         za = Z[idx_map[int(a)]]
         zb = Z[idx_map[int(b)]]
-        pos_sims[k] = float(za @ zb)
+        pos_s = float(za @ zb)
         art_a = int(track_artist_id[a])
-        # Sample a cross-artist negative from val pool
-        for _ in range(8):
-            nb = int(val_neg_candidates[rng.integers(0, len(val_neg_candidates))])
+        draws = ev_rng.integers(0, n_cand, size=n_neg * 2)
+        neg_idxs: list[int] = []
+        for di in draws:
+            nb = int(val_neg_candidates[int(di)])
             if int(track_artist_id[nb]) != art_a and nb != int(b):
-                neg_sims[k] = float(za @ Z[idx_map[nb]])
-                break
-        else:
-            neg_sims[k] = 0.0
-    # Fast Mann-Whitney U / ROC-AUC via pairwise comparison on subsampled pairs
-    return float(np.mean(pos_sims > neg_sims) + 0.5 * np.mean(pos_sims == neg_sims))
+                neg_idxs.append(idx_map[nb])
+                if len(neg_idxs) >= n_neg:
+                    break
+        if neg_idxs:
+            ns = Z[neg_idxs] @ za
+            wins += float(np.sum(pos_s > ns) + 0.5 * np.sum(pos_s == ns))
+            total += len(neg_idxs)
+    return float(wins / total) if total > 0 else 0.5
 
 
 def train_inductive_cf_projector(
@@ -693,7 +708,9 @@ def train_inductive_cf_projector(
         sched.step()
 
         if step % int(eval_every) == 0 or step == max_steps:
-            val_auc = _eval_inductive_artist_val_auc(model, vt, va_pairs, va_neg_cands, track_artist_id, rng=rng)
+            val_auc = _eval_inductive_artist_val_auc(
+                model, vt, va_pairs, va_neg_cands, track_artist_id, eval_seed=int(seed) + 99991, n_neg_per_pos=16
+            )
             if val_auc > best_auc + 5e-4:
                 best_auc = val_auc
                 best_step = step
@@ -749,36 +766,33 @@ class RidgeRankFuser:
         l2_reg: float = 50.0,
         nonneg_weights: bool = True,
     ) -> "RidgeRankFuser":
-        """Fit closed-form `RidgeRank` linear weights over `V` Stage-1 views."""
+        """Fit closed-form `RidgeRank` linear weights over `V` Stage-1 views without top-k selection bias."""
         V = len(val_view_scores)
         z_views = [zscore_rows(v) for v in val_view_scores]
-        avg_sc = sum(z_views) / float(V)
 
-        X_rows: list[np.ndarray] = []
-        y_rows: list[np.ndarray] = []
+        # Accumulate exact unbiased full-pool normal equations (never condition negatives on top-k
+        # of `avg_sc` while forcing missed positives into `sel`, which inverts `E[z_v|y=1] < E[z_v|y=0]`!).
+        G = float(l2_reg) * np.eye(V, dtype=np.float64)
+        rhs = np.zeros(V, dtype=np.float64)
+        n_valid_users = 0
         for ui, (tgts, pool) in enumerate(zip(val_targets, val_candidate_pools)):
             if not tgts or len(pool) == 0:
                 continue
             tg_arr = np.fromiter(tgts, dtype=np.int64, count=len(tgts))
-            k_eff = min(int(k_sample), len(pool))
-            top_p = pool[np.argpartition(-avg_sc[ui, pool], k_eff - 1)[:k_eff]] if len(pool) > k_eff else pool
-            sel = np.unique(np.concatenate([top_p, tg_arr]))
-            sel = sel[np.isin(sel, pool)]
-            if len(sel) == 0:
-                continue
-            yv = np.isin(sel, tg_arr).astype(np.float32)
+            sel = np.asarray(pool, dtype=np.int64)
+            yv = np.isin(sel, tg_arr).astype(np.float64)
             if yv.sum() <= 0:
                 continue
-            X_rows.append(np.stack([z_views[vi][ui, sel] for vi in range(V)], axis=1))
-            y_rows.append(yv - yv.mean())
+            yv_c = yv - yv.mean()
+            X_u = np.stack([z_views[vi][ui, sel] for vi in range(V)], axis=1).astype(np.float64)
+            G += X_u.T @ X_u
+            rhs += X_u.T @ yv_c
+            n_valid_users += 1
 
-        if not X_rows:
+        if n_valid_users == 0:
             return cls(V, np.ones(V, dtype=np.float32) / float(V))
 
-        X_mat = np.concatenate(X_rows, axis=0).astype(np.float64)
-        y_vec = np.concatenate(y_rows, axis=0).astype(np.float64)
-        G = X_mat.T @ X_mat + float(l2_reg) * np.eye(V, dtype=np.float64)
-        w = np.linalg.solve(G, X_mat.T @ y_vec)
+        w = np.linalg.solve(G, rhs)
         if nonneg_weights:
             w = np.maximum(w, 0.0)
         w_sum = float(w.sum())
@@ -1715,12 +1729,13 @@ def train_glop_mlp500(
                 logits, yb, ab, valid_mask=vm, ips_weights=ips_b, cap=cap,
             )
             if audio_corr_penalty > 0.0 and PA_t is not None:
+                # Correlate reranker `logits` directly with pure-audio `pab` (using `l_z - xb[:, :, 0]`
+                # is algebraically `<= 0` whenever `xb[:, :, 0] == pab` with singular gradient as rho->1).
                 pab = PA_t[idx]
-                l_z = (logits - logits.mean(dim=1, keepdim=True)) / (logits.std(dim=1, keepdim=True) + 1e-5)
-                delta = l_z - xb[:, :, 0]
-                d_c = delta - delta.mean(dim=1, keepdim=True)
+                l_c = logits - logits.mean(dim=1, keepdim=True)
                 a_c = pab - pab.mean(dim=1, keepdim=True)
-                corr_b = (d_c * a_c).sum(dim=1) / (torch.sqrt((d_c * d_c).sum(dim=1) * (a_c * a_c).sum(dim=1)) + 1e-5)
+                denom = torch.sqrt((l_c * l_c).sum(dim=1) * (a_c * a_c).sum(dim=1) + 1e-8)
+                corr_b = (l_c * a_c).sum(dim=1) / denom
                 loss = loss + float(audio_corr_penalty) * F.relu(0.05 - corr_b).mean()
             if TL_t is not None and distill_weight > 0.0:
                 tl_b = TL_t[idx]

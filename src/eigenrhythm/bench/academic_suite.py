@@ -1169,11 +1169,13 @@ def _fit_logistic_probe_train_only(
         line_search_fn="strong_wolfe",
     )
     lam = float(reg)
+    # BCEWithLogitsLoss averages over N*C; divide L2 by C so each class gets exact per-class L2 `lam`
+    lam_eff = lam / float(max(1, W.shape[1]))
 
     def _closure() -> torch.Tensor:
         opt.zero_grad()
         logits = xt @ W + b
-        loss = loss_fn(logits, yt) + 0.5 * lam * (W * W).sum()
+        loss = loss_fn(logits, yt) + 0.5 * lam_eff * (W * W).sum()
         loss.backward()
         return loss
 
@@ -1842,6 +1844,8 @@ def _build_stage2_candidates_and_features(
     *,
     top_k: int = 256,
     include_train_pop: bool = True,
+    loo_user_counts: np.ndarray | None = None,
+    loo_total_pop: np.ndarray | None = None,
 ) -> dict[str, np.ndarray]:
     """Build Stage-2 top-K candidate features strictly free of ListenBrainz CF & `art_log_depth`."""
     U = len(users)
@@ -1912,7 +1916,13 @@ def _build_stage2_candidates_and_features(
             ]
         )
         if include_train_pop:
-            tp = train_track_pop_log[top_c].astype(np.float32)
+            if loo_user_counts is not None and loo_total_pop is not None:
+                # Strict LOO popularity for training users: subtract user's own seed+target counts
+                # so `pop==0` positives are never leaked via within-train target inclusion!
+                loo_pop = np.maximum(loo_total_pop[top_c] - loo_user_counts[ui, top_c], 0.0)
+                tp = np.log1p(loo_pop).astype(np.float32)
+            else:
+                tp = train_track_pop_log[top_c].astype(np.float32)
             feats.append((tp - tp.mean()) / max(float(tp.std()), 1e-6))
 
         X[ui] = np.stack(feats, axis=1)
@@ -2150,8 +2160,11 @@ def load_sealed_spotify_mpd_context(
     vt_va, va_va = _compute_split_views(va_users, pools_va)
     vt_te, va_te = _compute_split_views(te_users, pools_te)
 
-    # Tune multi-audio Stage-1 weights strictly on val_users (coarse simplex search)
-    base_views = [k for k in ("clap2", "mulan", "mert") if k in va_va]
+    # Tune multi-audio Stage-1 weights strictly on val_users (fair comparison: include ALL views,
+    # including any `--embeddings-npz` `extra_name`, so Stage-1 and Stage-2 see the exact same views!)
+    core_views = [k for k in ("clap2", "mulan", "mert") if k in va_va]
+    extra_views = [k for k in sorted(va_va.keys()) if k not in core_views]
+    base_views = core_views + extra_views
     if not base_views:
         base_views = list(va_va.keys())
     best_w = {v: 1.0 / len(base_views) for v in base_views}
@@ -2171,6 +2184,16 @@ def load_sealed_spotify_mpd_context(
                     {"clap2": 0.60, "mulan": 0.25, "mert": 0.15},
                 ]
             )
+        elif extra_views and core_views:
+            # Include convex combinations blending extra plugin view(s) with core audio views
+            n_ex = len(extra_views)
+            n_co = len(core_views)
+            for w_ex_tot in (0.25, 0.40, 0.55, 0.70, 0.85):
+                w_co_tot = 1.0 - w_ex_tot
+                cand = {v: w_co_tot / float(n_co) for v in core_views}
+                for ev in extra_views:
+                    cand[ev] = w_ex_tot / float(n_ex)
+                grid.append(cand)
         best_val_nd = -1.0
         for cand_w in grid:
             s_va = sum(float(cand_w[v]) * va_va[v] for v in base_views)
@@ -2190,9 +2213,22 @@ def load_sealed_spotify_mpd_context(
     base_s1_va = _zscore_rows_on_unseen(sum(float(best_w[v]) * va_va[v] for v in base_views), pools_va)
     base_s1_te = _zscore_rows_on_unseen(sum(float(best_w[v]) * va_te[v] for v in base_views), pools_te)
 
-    # Build Stage-2 candidate packs (zero ListenBrainz CF, zero art_log_depth)
+    # Build Stage-2 candidate packs (zero ListenBrainz CF, zero art_log_depth, strict LOO train pop!)
+    tr_counts_only = user_track_counts[: len(tr_users)]
+    tr_total_pop = tr_counts_only.astype(np.float64).sum(axis=0)
     s2_tr = _build_stage2_candidates_and_features(
-        tr_users, pools_tr, base_s1_tr, vt_tr, va_tr, view_embs, arts, train_track_pop_log, top_k=top_k, include_train_pop=include_train_pop
+        tr_users,
+        pools_tr,
+        base_s1_tr,
+        vt_tr,
+        va_tr,
+        view_embs,
+        arts,
+        train_track_pop_log,
+        top_k=top_k,
+        include_train_pop=include_train_pop,
+        loo_user_counts=tr_counts_only,
+        loo_total_pop=tr_total_pop,
     )
     s2_va = _build_stage2_candidates_and_features(
         va_users, pools_va, base_s1_va, vt_va, va_va, view_embs, arts, train_track_pop_log, top_k=top_k, include_train_pop=include_train_pop

@@ -318,15 +318,34 @@ def build_wave3_blocklist(data_dir: Path, out_path: Path) -> dict[str, Any]:
 
 
 def load_blocklist_sets(blocklist_path: Path) -> dict[str, set]:
+    from eigenrhythm.textnorm import extract_all_artist_tokens
+
     bl = json.loads(blocklist_path.read_text(encoding="utf-8"))
+    raw_blocked_a = list(bl["audio_blocked_artists"])
+    norm_blocked_a: set[str] = set()
+    for a in raw_blocked_a:
+        if a:
+            norm_blocked_a.add(a)
+            norm_blocked_a.update(extract_all_artist_tokens(a))
+    norm_blocked_at: set[str] = set()
+    for at in bl["audio_blocked_artist_titles"]:
+        if not at:
+            continue
+        norm_blocked_at.add(at)
+        if "|||" in at:
+            a_part, t_part = at.split("|||", 1)
+            nt_p = norm_title(t_part)
+            for tok in extract_all_artist_tokens(a_part, t_part):
+                if tok and nt_p:
+                    norm_blocked_at.add(f"{tok}|||{nt_p}")
     return {
         "raw": bl,
         "p6_corpus_usernames": set(bl["p6_corpus_usernames"]),
         "p6_eval_1k_orig_ids": set(int(x) for x in bl["p6_eval_1k_orig_ids"]),
         "ug1k_eval_1k_usernames": set(bl["ug1k_eval_1k_usernames"]),
         "lb_blocked_usernames": set(bl["lb_blocked_usernames"]),
-        "audio_blocked_artists": set(bl["audio_blocked_artists"]),
-        "audio_blocked_artist_titles": set(bl["audio_blocked_artist_titles"]),
+        "audio_blocked_artists": norm_blocked_a,
+        "audio_blocked_artist_titles": norm_blocked_at,
         "p6_held_r6_artists": set(bl["p6_held_r6_artists"]),
         "p6_held_r6_artist_titles": set(bl["p6_held_r6_artist_titles"]),
         "ug1k_catalog_artists": set(bl["ug1k_catalog_artists"]),
@@ -339,13 +358,17 @@ def is_audio_blocked(
     blocked_artists: set[str],
     blocked_artist_titles: set[str],
 ) -> bool:
-    """Return True if an audio track matches any blocked artist or (artist, title)."""
-    na = norm_artist(artist_raw or "")
+    """Return True if an audio track matches any blocked artist or (artist, title), across diacritics/collabs/feat/remixes."""
+    from eigenrhythm.textnorm import extract_all_artist_tokens
+
+    tokens = extract_all_artist_tokens(artist_raw or "", title_raw or "")
     nt = norm_title(title_raw or "")
-    if na and na in blocked_artists:
-        return True
-    if na and nt and f"{na}|||{nt}" in blocked_artist_titles:
-        return True
+    # Normalize blocked lookup defensively even when caller passes an un-expanded raw set
+    for tok in tokens:
+        if tok in blocked_artists:
+            return True
+        if nt and f"{tok}|||{nt}" in blocked_artist_titles:
+            return True
     return False
 
 
@@ -570,9 +593,12 @@ def _extract_clean_p6_artist_csr_from_external_lb(
         lo = max(0, est - search_win)
         hi = min(U_a, est + search_win)
         hits: list[int] = []
+        # Reject mega-user supersets during anchor discovery so a giant artist row never falsely
+        # matches a smaller track-user and pushes `a_lo` past a held-out eval user's true row!
+        max_anchor_arts = max(len(tm) * 3, len(tm) + 40)
         for au in range(lo, hi):
             am = a_maps[au]
-            if len(am) < len(tm):
+            if len(am) < len(tm) or len(am) > max_anchor_arts:
                 continue
             if all(am.get(a, 0) >= tc for a, tc in tm.items()):
                 hits.append(au)
@@ -617,10 +643,14 @@ def _extract_clean_p6_artist_csr_from_external_lb(
                 frac = ok / float(len(tm))
                 if frac >= 0.70:
                     scored.append((frac, ok, -len(am), au))
-            if not scored:
-                # Widen once around proportional estimate before failing closed
+            # Always also check widened proportional window whenever no exact 100% match was found
+            # inside `(a_lo, a_hi)` (guards against any noisy anchor hiding the true row below `a_lo`).
+            if not scored or max(s[0] for s in scored) < 1.0:
                 est = int(round(u * ratio))
+                seen_au = {s[3] for s in scored}
                 for au in range(max(0, est - 600), min(U_a, est + 600)):
+                    if au in seen_au:
+                        continue
                     am = a_maps[au]
                     ok = sum(1 for a, tc in tm.items() if am.get(a, 0) >= tc)
                     frac = ok / float(len(tm))
@@ -1757,19 +1787,25 @@ def eval_wave3_inductive_cf_lift(
             corpus["c_train_items"], ug_arts, user_recs=corpus["c_train_rec"]
         )
 
-        # Strict R6 scoring
+        # Strict R6 scoring: fit ALL precisions and background Grams strictly excluding held R6 tracks!
         allow_r6 = np.ones(N_ug, dtype=bool)
         allow_r6[held_r6_ug_arr] = False
         p_r6_cf = fit_debiased_taste_precision(z_r6_warm, peb_npz, exclude_track_ids=held_r6_ug, ips_gamma=0.45, cond_max=10.0, seed=seed + 10)
         p_r6_ind = fit_debiased_taste_precision(z_r6_ind, peb_npz, exclude_track_ids=held_r6_ug, ips_gamma=0.45, cond_max=10.0, seed=seed + 10)
+        p_r6_mu = fit_debiased_taste_precision(vug["mu_s"], peb_npz, exclude_track_ids=held_r6_ug, ips_gamma=0.45, cond_max=10.0, seed=seed + 10)
+        p_r6_mert = fit_debiased_taste_precision(vug["mert_s"], peb_npz, exclude_track_ids=held_r6_ug, ips_gamma=0.45, cond_max=10.0, seed=seed + 10)
+        p_r6_c2 = fit_debiased_taste_precision(vug["clap2_s"], peb_npz, exclude_track_ids=held_r6_ug, ips_gamma=0.45, cond_max=10.0, seed=seed + 10)
         g_r6_cf = compute_exposure_background_gram(z_r6_warm, pop_ug, eta=0.45, allow_mask=allow_r6)
         g_r6_ind = compute_exposure_background_gram(z_r6_ind, pop_ug, eta=0.45, allow_mask=allow_r6)
+        g_r6_mu = compute_exposure_background_gram(vug["mu_s"], pop_ug, eta=0.45, allow_mask=allow_r6)
+        g_r6_mert = compute_exposure_background_gram(vug["mert_s"], pop_ug, eta=0.45, allow_mask=allow_r6)
+        g_r6_c2 = compute_exposure_background_gram(vug["clap2_s"], pop_ug, eta=0.45, allow_mask=allow_r6)
         specs_r6 = [
             UnifiedViewSpec("cf_s", z_r6_warm, compute_csls_hubness(z_r6_warm, 20), w_ridge=0.48 * 0.88, w_csls=0.45 * 0.12, ridge_lam=10.0, ridge_bg=3.0, eb_prec=p_r6_cf, bg_gram=g_r6_cf),
             UnifiedViewSpec("cf_ind", z_r6_ind, compute_csls_hubness(z_r6_ind, 20), w_ridge=0.22 * 0.88, w_csls=0.25 * 0.12, ridge_lam=10.0, ridge_bg=3.0, eb_prec=p_r6_ind, bg_gram=g_r6_ind),
-            UnifiedViewSpec("mu_s", vug["mu_s"], vug["r_mu_s"], w_ridge=0.14 * 0.88, w_csls=0.12 * 0.12, ridge_lam=10.0, ridge_bg=3.0, eb_prec=p_mu, bg_gram=g_mu),
-            UnifiedViewSpec("mert_s", vug["mert_s"], vug["r_mert_s"], w_ridge=0.08 * 0.88, w_csls=0.08 * 0.12, ridge_lam=10.0, ridge_bg=3.0, eb_prec=p_mert, bg_gram=g_mert),
-            UnifiedViewSpec("clap2_s", vug["clap2_s"], vug["r_clap2_s"], w_ridge=0.08 * 0.88, w_csls=0.08 * 0.12, ridge_lam=10.0, ridge_bg=3.0, eb_prec=p_c2, bg_gram=g_c2),
+            UnifiedViewSpec("mu_s", vug["mu_s"], vug["r_mu_s"], w_ridge=0.14 * 0.88, w_csls=0.12 * 0.12, ridge_lam=10.0, ridge_bg=3.0, eb_prec=p_r6_mu, bg_gram=g_r6_mu),
+            UnifiedViewSpec("mert_s", vug["mert_s"], vug["r_mert_s"], w_ridge=0.08 * 0.88, w_csls=0.08 * 0.12, ridge_lam=10.0, ridge_bg=3.0, eb_prec=p_r6_mert, bg_gram=g_r6_mert),
+            UnifiedViewSpec("clap2_s", vug["clap2_s"], vug["r_clap2_s"], w_ridge=0.08 * 0.88, w_csls=0.08 * 0.12, ridge_lam=10.0, ridge_bg=3.0, eb_prec=p_r6_c2, bg_gram=g_r6_c2),
         ]
         sc_ug_r6, _ = EigenRhythmUnifiedV3(specs_r6, cfg_ug_r6).score_components(corpus["r6_train_items"], ug_arts)
 

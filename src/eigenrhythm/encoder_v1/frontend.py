@@ -568,9 +568,14 @@ def extract_stft_features_numpy(
     aux_stats = np.stack([aux_log_rms, crest_norm, flux, stereo_width], axis=-1).astype(np.float32)
 
     def _ln_last(arr: np.ndarray) -> np.ndarray:
-        m = arr.mean(axis=-1, keepdims=True)
-        v = np.mean((arr - m) ** 2, axis=-1, keepdims=True)
-        return ((arr - m) / np.sqrt(v + 1e-5)).astype(np.float32)
+        arr64 = np.asarray(arr, dtype=np.float64)
+        m = arr64.mean(axis=-1, keepdims=True)
+        diff = arr64 - m
+        v = np.mean(diff * diff, axis=-1, keepdims=True)
+        # Zero-variance guard prevents FP32/FP64 mean dust on silent/zero-padded frames from being
+        # amplified by downstream RMSNorm layers in ONNX serving graphs.
+        out = np.where(v > 1e-12, diff / np.sqrt(v + 1e-5), 0.0)
+        return out.astype(np.float32)
 
     # Independent per-block standardization + smooth mono zero-gating of side_mel (exact PyTorch match)
     mid_mel_n = _ln_last(mid_mel)

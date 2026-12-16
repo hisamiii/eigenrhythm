@@ -690,6 +690,8 @@ def build_audio_clean_mask(
                     reasons.append("fma_non_music_field_collage_sfx")
                 if cfg.drop_fma_pure_noise and ("Noise" in gset):
                     reasons.append("fma_pure_noise_only")
+                if "Unclassifiable" in gset and not (gset - {"Unclassifiable"}):
+                    reasons.append("fma_unclassifiable_only")
         elif src == "mtg_jamendo_raw30s" and jam_tags:
             tset = jam_tags.get(tid, set())
             if cfg.drop_jamendo_pure_noise and tset:

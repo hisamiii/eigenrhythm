@@ -126,10 +126,17 @@ _SPAM_OR_DIGEST_RE = re.compile(
 )
 
 
+def _strip_diacritics(s: str) -> str:
+    """Fold diacritics via NFKD decomposition so accented variants match ASCII equivalents."""
+    decomp = unicodedata.normalize("NFKD", s)
+    stripped = "".join(ch for ch in decomp if unicodedata.category(ch) != "Mn")
+    return unicodedata.normalize("NFKC", stripped)
+
+
 def fold(s: str | None) -> str:
     if not s:
         return ""
-    s = unicodedata.normalize("NFKC", s)
+    s = _strip_diacritics(s)
     return s.casefold().strip()
 
 
@@ -140,6 +147,7 @@ def norm_artist(s: str | None) -> str:
     s = _PAREN_WITH.sub("", s)
     s = _FEAT.sub("", s)
     s = re.sub(r"^the\s+", "", s)
+    s = s.replace("_", " ")
     s = _NON_WORD.sub(" ", s)
     return " ".join(s.split())
 
@@ -151,6 +159,7 @@ def norm_title(s: str | None) -> str:
     s = _BRACKETS.sub(" ", s)
     s = _FEAT.sub("", s)
     s = _NOISE.sub(" ", s)
+    s = s.replace("_", " ")
     s = _NON_WORD.sub(" ", s)
     return " ".join(s.split())
 
@@ -212,6 +221,39 @@ def primary_artist_key(s: str | None) -> str:
     """Canonical primary artist key for caps, grouping, and entity dedup."""
     parts = split_artists(s)
     return parts[0] if parts else norm_artist(s)
+
+
+_TITLE_FEAT_RE = re.compile(r"[\(\[]?\s*(?:feat\.?|ft\.?|featuring|with)\s+([^\)\]]+)", re.I)
+_TITLE_REMIXER_RE = re.compile(r"[\(\[]\s*([^\)\]]+?)\s+(?:remix|rmx|bootleg|flip|edit|rework)\s*[\)\]]", re.I)
+
+
+def extract_all_artist_tokens(artist_raw: str | None, title_raw: str | None = None) -> set[str]:
+    """Extract every normalized artist token across primary, collab, `feat.`/`(with ...)`, and remix credits."""
+    tokens: set[str] = set()
+    if artist_raw:
+        na = norm_artist(artist_raw)
+        if na:
+            tokens.add(na)
+        # Preserve `feat.` / `ft.` / `featuring` guests before `norm_artist` strips them
+        folded_a = fold(artist_raw)
+        for m in _TITLE_FEAT_RE.finditer(folded_a):
+            for tok in split_artists(m.group(1)):
+                if tok:
+                    tokens.add(tok)
+        for tok in split_artists(artist_raw):
+            if tok:
+                tokens.add(tok)
+    if title_raw:
+        folded_t = fold(title_raw)
+        for m in _TITLE_FEAT_RE.finditer(folded_t):
+            for tok in split_artists(m.group(1)):
+                if tok:
+                    tokens.add(tok)
+        for m in _TITLE_REMIXER_RE.finditer(folded_t):
+            for tok in split_artists(m.group(1)):
+                if tok:
+                    tokens.add(tok)
+    return tokens
 
 
 def is_spam_or_digest_title(title: str | None) -> bool:

@@ -76,11 +76,42 @@ def load_tidal_credentials(env_path: Path = DEFAULT_TIDAL_ENV) -> tuple[str, str
     return cid, csec
 
 
-def make_zero_play_holdout(n_tracks: int, *, holdout_frac: float = 0.20, seed: int = 7) -> set[int]:
-    """Deterministic global catalog track holdout for Regime 6 (zero-play track cold-start)."""
+def make_zero_play_holdout(
+    n_tracks: int,
+    *,
+    holdout_frac: float = 0.20,
+    seed: int = 7,
+    track_artist_id: np.ndarray | list[int] | None = None,
+) -> set[int]:
+    """Deterministic global catalog holdout for Regime 6 (zero-play cold-start).
+
+    When `track_artist_id` is supplied, holds out ENTIRE artists (matching `ug1k` strict zero-play
+    cold-start) so zero seen-artist siblings remain in training or LOO artist embeddings.
+    """
     rng = np.random.default_rng(seed)
     n_hold = max(1, int(round(n_tracks * holdout_frac)))
     n_hold = min(n_hold, max(1, n_tracks - 1))
+    if track_artist_id is not None:
+        arts = np.asarray(track_artist_id, dtype=np.int64)
+        if len(arts) != int(n_tracks):
+            raise ValueError(f"track_artist_id length {len(arts)} != n_tracks {n_tracks}")
+        by_art: dict[int, list[int]] = {}
+        for ti, a in enumerate(arts.tolist()):
+            by_art.setdefault(int(a), []).append(ti)
+        uniq_arts = np.asarray(sorted(by_art.keys()), dtype=np.int64)
+        if len(uniq_arts) >= 2:
+            perm = rng.permutation(uniq_arts)
+            held: set[int] = set()
+            for a_id in perm:
+                t_list = by_art[int(a_id)]
+                # Leave at least 1 unheld artist in catalog
+                if len(held) + len(t_list) >= int(n_tracks) and held:
+                    break
+                held.update(t_list)
+                if len(held) >= n_hold:
+                    break
+            if held:
+                return held
     return {int(x) for x in rng.choice(n_tracks, size=n_hold, replace=False)}
 
 
