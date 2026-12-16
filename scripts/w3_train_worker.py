@@ -1019,7 +1019,9 @@ class DiskFrontendMmapCache:
         n_frames = int(n_samples) // int(hop_length)
         return int(n_tracks) * (240 * n_frames * 2 + n_frames * 4 * 2)
 
-    def _is_complete_on_disk(self, expected_keys: list[str]) -> bool:
+    def _is_complete_on_disk(
+        self, expected_keys: list[str], *, expected_contiguous_bands: bool = False
+    ) -> bool:
         if not (self.meta_path.is_file() and self.feats_path.is_file() and self.aux_path.is_file()):
             return False
         try:
@@ -1029,6 +1031,8 @@ class DiskFrontendMmapCache:
         if meta.get("keys") != expected_keys:
             return False
         if int(meta.get("n_frames", -1)) != self.n_frames:
+            return False
+        if bool(meta.get("contiguous_energy_bands", False)) != bool(expected_contiguous_bands):
             return False
         exp_f = len(expected_keys) * self.feats_row_bytes
         exp_a = len(expected_keys) * self.aux_row_bytes
@@ -1051,7 +1055,8 @@ class DiskFrontendMmapCache:
         if not dedup_keys:
             raise ValueError("DiskFrontendMmapCache.build_streaming received 0 keys")
 
-        if self._is_complete_on_disk(dedup_keys):
+        fe_contiguous = bool(getattr(frontend, "contiguous_energy_bands", False))
+        if self._is_complete_on_disk(dedup_keys, expected_contiguous_bands=fe_contiguous):
             self.load_meta()
             return {
                 "reused_existing": True,
@@ -1157,6 +1162,7 @@ class DiskFrontendMmapCache:
             "aux_dim": self.aux_dim,
             "n_samples": self.n_samples,
             "target_sr": self.target_sr,
+            "contiguous_energy_bands": fe_contiguous,
             "dtype": "float16",
             "keys": self.keys,
             "present_keys": present_keys,
@@ -2722,18 +2728,18 @@ class SpectralMasteringAugConfig:
     p_eq_tilt: float = 0.55
     eq_tilt_db_range: tuple[float, float] = (-4.5, 4.5)
     p_stereo_jitter: float = 0.45
-    p_mono_fold: float = 0.25
+    p_mono_fold: float = 0.50
     p_noise: float = 0.40
     noise_std: float = 0.03
 
 
-def apply_spectral_mastering_aug_with_mask(
+def _apply_spectral_mastering_aug_with_masks(
     feats: torch.Tensor,
     aux_stats: torch.Tensor,
     *,
     cfg: SpectralMasteringAugConfig | None = None,
     generator: torch.Generator | None = None,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Apply fast GPU-vectorized spectral mastering augs to `(B, 240, T)` + `(B, T, 4)`.
 
     Channel contract from `StereoMultiResFrontend`:
@@ -2743,10 +2749,10 @@ def apply_spectral_mastering_aug_with_mask(
       - `feats[:, 228:240]`: multi-scale energy/crest/stereo descriptors (12 ch)
       - `aux_stats[..., 0..3]`: `[raw_log_rms, crest_norm, flux, stereo_width]`
 
-    Returns `(feats_aug, aux_aug, loudness_modified_mask)` where `loudness_modified_mask` is `(B,) bool`.
+    Returns `(feats_aug, aux_aug, loudness_modified_mask, spectral_modified_mask)`.
     """
     c = cfg or SpectralMasteringAugConfig()
-    B, _C, _T = feats.shape
+    B, C_ch, _T = feats.shape
     device = feats.device
     dtype = feats.dtype
     f_out = feats.float().clone()
@@ -2769,7 +2775,7 @@ def apply_spectral_mastering_aug_with_mask(
         f_out[:, 96:144, :] = f_out[:, 96:144, :] + tilt_dev * ramp_side
         f_out[:, 144:228, :] = f_out[:, 144:228, :] + tilt_dev * ramp_cqt
 
-    # 2. Stereo width jitter / mono fold-down on side_mel (96:144) & aux_stats[..., 3]
+    # 2. Stereo width jitter / mono fold-down on side_mel (96:144), stereo_width (238), lr_balance (239) & aux_stats[..., 3]
     mono_mask = _rand_b() < float(c.p_mono_fold)
     jit_mask = (~mono_mask) & (_rand_b() < float(c.p_stereo_jitter))
     if bool((mono_mask | jit_mask).any().item()):
@@ -2779,19 +2785,20 @@ def apply_spectral_mastering_aug_with_mask(
             w = torch.where(jit_mask, w_jit, w)
         w = torch.where(mono_mask, torch.zeros_like(w), w).to(device=device)
         f_out[:, 96:144, :] = f_out[:, 96:144, :] * w.view(B, 1, 1)
+        if C_ch >= 239:
+            f_out[:, 238, :] = f_out[:, 238, :] * w.view(B, 1)
+        if C_ch >= 240:
+            f_out[:, 239, :] = f_out[:, 239, :] * w.view(B, 1)
         a_out[:, :, 3] = torch.clamp(a_out[:, :, 3] * w.view(B, 1), 0.0, 1.0)
 
-    # 3. Global loudness log-gain shift + mild limiter crest compression (sets exact loud_mod_mask!)
+    # 3. Global loudness log-gain shift + mild limiter crest compression (exact physical shift on aux_stats only;
+    #    post-LayerNorm mid_mel/CQT are gain-invariant so no artificial DC shift is added!)
     loud_mask_cpu = _rand_b() < float(c.p_loudness_limiter)
     loud_mask_dev = loud_mask_cpu.to(device=device)
     if bool(loud_mask_cpu.any().item()):
         lo_g, hi_g = c.loudness_db_range
         gain_db = (float(lo_g) + (float(hi_g) - float(lo_g)) * _rand_b()) * loud_mask_cpu.float()
         gain_dev = gain_db.to(device=device)
-        # Mild spectral gain offset on mel/CQT (0.04/dB) + exact physical shift on raw_log_rms = log(rms)/10
-        spec_shift = (gain_dev * 0.04).view(B, 1, 1)
-        f_out[:, 0:96, :] = f_out[:, 0:96, :] + spec_shift
-        f_out[:, 144:228, :] = f_out[:, 144:228, :] + spec_shift
         # log(10^(gain_db/20)) / 10 = gain_db * ln(10) / 200
         a_out[:, :, 0] = a_out[:, :, 0] + (gain_dev * (2.302585093 / 200.0)).view(B, 1)
         # Positive drive mildly compresses crest_norm (aux_stats[..., 1])
@@ -2809,7 +2816,22 @@ def apply_spectral_mastering_aug_with_mask(
         noise = torch.randn(f_out[:, 0:228, :].shape, device=device, dtype=torch.float32) * n_scale
         f_out[:, 0:228, :] = f_out[:, 0:228, :] + noise
 
-    return f_out.to(dtype=dtype), a_out.to(dtype=aux_stats.dtype), loud_mask_dev
+    spec_mask_dev = (eq_mask | (noise_mask & (float(c.noise_std) > 0.0))).to(device=device)
+    return f_out.to(dtype=dtype), a_out.to(dtype=aux_stats.dtype), loud_mask_dev, spec_mask_dev
+
+
+def apply_spectral_mastering_aug_with_mask(
+    feats: torch.Tensor,
+    aux_stats: torch.Tensor,
+    *,
+    cfg: SpectralMasteringAugConfig | None = None,
+    generator: torch.Generator | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Apply fast GPU-vectorized spectral mastering augs and return `(feats_aug, aux_aug, loud_mod_mask)`."""
+    f_out, a_out, loud_mask_dev, _spec_mask_dev = _apply_spectral_mastering_aug_with_masks(
+        feats, aux_stats, cfg=cfg, generator=generator
+    )
+    return f_out, a_out, loud_mask_dev
 
 
 def apply_stage1_frontend_augs(
@@ -2820,14 +2842,20 @@ def apply_stage1_frontend_augs(
     cfg: SpectralMasteringAugConfig | None = None,
     generator: torch.Generator | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, dict[str, torch.Tensor], torch.Tensor]:
-    """Apply spectral mastering augs and mask `valid_dynamics=False` on loudness-augmented rows."""
-    f_aug, a_aug, loud_mod_mask = apply_spectral_mastering_aug_with_mask(
+    """Apply spectral mastering augs, masking `valid_dynamics` on loudness and `valid_dynamics_spectral` on EQ/noise."""
+    f_aug, a_aug, loud_mod_mask, spec_mod_mask = _apply_spectral_mastering_aug_with_masks(
         feats_b, aux_b, cfg=cfg, generator=generator
     )
     tgt_out = dict(tgt_b)
     if "valid_dynamics" in tgt_out and bool(loud_mod_mask.any().item()):
         vd = tgt_out["valid_dynamics"].clone()
         tgt_out["valid_dynamics"] = vd & (~loud_mod_mask.to(device=vd.device, dtype=torch.bool))
+    spec_ok_new = ~spec_mod_mask
+    if "valid_dynamics_spectral" in tgt_out:
+        prev_sp = tgt_out["valid_dynamics_spectral"].clone()
+        tgt_out["valid_dynamics_spectral"] = prev_sp & spec_ok_new.to(device=prev_sp.device, dtype=torch.bool)
+    else:
+        tgt_out["valid_dynamics_spectral"] = spec_ok_new
     return f_aug, a_aug, tgt_out, loud_mod_mask
 
 
@@ -2836,16 +2864,22 @@ def apply_stage1_waveform_augs(
     tgt_b: dict[str, torch.Tensor],
     mastering_aug: CommercialMasteringAugmentor | None,
 ) -> tuple[torch.Tensor, dict[str, torch.Tensor], torch.Tensor]:
-    """Apply `CommercialMasteringAugmentor` and mask `valid_dynamics=False` when loudness/limiter fires."""
+    """Apply `CommercialMasteringAugmentor`, masking `valid_dynamics` on loudness and `valid_dynamics_spectral` on EQ/codec."""
     B = int(wav_b.shape[0])
     if mastering_aug is None:
         return wav_b, tgt_b, torch.zeros((B,), dtype=torch.bool, device=wav_b.device)
 
-    wav_aug, loud_mod_mask = mastering_aug.apply_with_mask(wav_b)
+    wav_aug, loud_mod_mask, spec_mod_mask = mastering_aug.apply_with_masks(wav_b)
     tgt_out = dict(tgt_b)
     if "valid_dynamics" in tgt_out and bool(loud_mod_mask.any().item()):
         vd = tgt_out["valid_dynamics"].clone()
         tgt_out["valid_dynamics"] = vd & (~loud_mod_mask.to(device=vd.device, dtype=torch.bool))
+    spec_ok_new = ~spec_mod_mask
+    if "valid_dynamics_spectral" in tgt_out:
+        prev_sp = tgt_out["valid_dynamics_spectral"].clone()
+        tgt_out["valid_dynamics_spectral"] = prev_sp & spec_ok_new.to(device=prev_sp.device, dtype=torch.bool)
+    else:
+        tgt_out["valid_dynamics_spectral"] = spec_ok_new
     return wav_aug, tgt_out, loud_mod_mask
 
 
@@ -3569,8 +3603,12 @@ class TrainV2Config:
     mulan_dispersive_weight: float = 0.0
     clap2_dispersive_weight: float = 0.0
     acoustic_mrl_weight: float = 1.5
+    acoustic_mrl_dispersive_weight: float = 0.0
     loudness_jitter_db: float = 6.0
     eq_tilt_db: float = 2.5
+    tail_mono_fold_prob: float = 0.0
+    tail_spec_aug: bool = False
+    tail_drop_ratio: float = 0.0
     stage2_init_from_ema: bool = True
     stage2_use_frozen_cache: bool = False
     stage2_cache_storage: str = "auto"  # "auto" | "cuda" | "cpu" | "mmap"
@@ -3619,15 +3657,20 @@ class TrainV2Config:
             "hf_ckpt_prefix": "wave3_v22_checkpoints",
             "batch_size": None,
             "total_steps_stage2": 16_000,
+            "unmasked_tail_frac": 0.08,
             "whitener_mode": "zca",
             "whitener_remove_loudness_pc": True,
             "whitener_drop_pc1": False,
-            "dispersive_weight": 0.05,
-            "mulan_dispersive_weight": 0.08,
-            "clap2_dispersive_weight": 0.06,
+            "dispersive_weight": 0.005,
+            "mulan_dispersive_weight": 0.0,
+            "clap2_dispersive_weight": 0.0,
             "acoustic_mrl_weight": 1.5,
+            "acoustic_mrl_dispersive_weight": 0.0,
             "loudness_jitter_db": 6.0,
             "eq_tilt_db": 2.5,
+            "tail_mono_fold_prob": 0.50,
+            "tail_spec_aug": True,
+            "tail_drop_ratio": 0.0,
             "stage2_init_from_ema": True,
             "stage2_use_frozen_cache": True,
             "stage2_lr_schedule": "cosine",
@@ -3769,6 +3812,8 @@ def build_model_from_train_cfg(tcfg: TrainV2Config, *, model_cfg: EncoderV2BaseC
                 with_acoustic_mrl_head=(ver == "v2.2"),
                 cf_side_adapter=(ver == "v2.2"),
                 isolate_dynamics_trunk=(ver == "v2.2"),
+                use_subln=(ver == "v2.2"),
+                contiguous_energy_bands=(ver == "v2.2"),
                 with_teacher_heads=True,
             )
         else:
@@ -4356,11 +4401,25 @@ def run_production_training(
             mulan_dispersive_weight=tcfg.mulan_dispersive_weight,
             clap2_dispersive_weight=tcfg.clap2_dispersive_weight,
             acoustic_mrl_weight=tcfg.acoustic_mrl_weight,
+            acoustic_mrl_dispersive_weight=tcfg.acoustic_mrl_dispersive_weight,
         ).to(device)
         opt1 = build_v2_adamw(model, crit1, lr=tcfg.lr_stage1, weight_decay=tcfg.weight_decay, stage="stage1")
         sched1 = build_wsd_scheduler(opt1, warmup_steps=tcfg.warmup_steps, total_steps=tcfg.total_steps_stage1)
         ema = UnwrappedModelEMA(model_exec, decay=tcfg.ema_decay)
         spec_aug = FeatureSpecAugment(SpecAugmentConfig()).to(device)
+        tail_spec_aug_mod: FeatureSpecAugment | None = (
+            FeatureSpecAugment(
+                SpecAugmentConfig(
+                    p_apply=0.50,
+                    n_freq_masks=1,
+                    max_freq_width=8,
+                    n_time_masks=1,
+                    max_time_width=48,
+                )
+            ).to(device)
+            if tcfg.tail_spec_aug
+            else None
+        )
         mastering_aug = CommercialMasteringAugmentor(CommercialMasteringAugConfig(), seed=tcfg.seed)
         spectral_aug_cfg = SpectralMasteringAugConfig()
         spectral_aug_gen = torch.Generator(device="cpu")
@@ -4373,6 +4432,13 @@ def run_production_training(
                 )
             ).to(device).train()
             if ver == "v2.2"
+            else None
+        )
+        v22_tail_input_aug: Stage1LoudnessEQAugment | None = (
+            Stage1LoudnessEQAugment(
+                Stage1LoudnessEQAugConfig.mono_only(p_mono_fold=float(tcfg.tail_mono_fold_prob))
+            ).to(device).train()
+            if float(tcfg.tail_mono_fold_prob) > 0.0
             else None
         )
 
@@ -4484,7 +4550,12 @@ def run_production_training(
             p for p in crit1.parameters() if p.requires_grad
         ]
         s1_fwd_loss_mod = Stage1ForwardLossModule(
-            model, crit1, input_aug=v22_input_aug, spec_aug=spec_aug
+            model,
+            crit1,
+            input_aug=v22_input_aug,
+            spec_aug=spec_aug,
+            tail_input_aug=v22_tail_input_aug,
+            tail_spec_aug=tail_spec_aug_mod,
         )
         s1_step_exec, s1_step_compile_info = maybe_compile_model(
             s1_fwd_loss_mod,
@@ -4501,13 +4572,19 @@ def run_production_training(
             tgt_b: dict[str, torch.Tensor],
             *,
             apply_augs: bool,
+            in_tail: bool = False,
             defer_v22_input_aug: bool = False,
         ) -> tuple[torch.Tensor, torch.Tensor, dict[str, torch.Tensor]]:
             tgt_w = apply_teacher_whitener_torch(tgt_b, whitener, device_cache=whitener_dev_cache)
             if isinstance(x_in, dict) and "feats" in x_in and "aux_stats" in x_in:
                 f_b = x_in["feats"]
                 a_b = x_in["aux_stats"]
-                if apply_augs and tcfg.use_mastering_aug:
+                if in_tail:
+                    if tcfg.use_mastering_aug and v22_tail_input_aug is not None and not defer_v22_input_aug:
+                        f_b, a_b, tgt_aug, _loud_mask = v22_tail_input_aug(f_b, a_b, tgt_w)
+                        assert tgt_aug is not None
+                        tgt_w = tgt_aug
+                elif apply_augs and tcfg.use_mastering_aug:
                     if v22_input_aug is not None:
                         if not defer_v22_input_aug:
                             f_b, a_b, tgt_aug, _loud_mask = v22_input_aug(f_b, a_b, tgt_w)
@@ -4519,11 +4596,16 @@ def run_production_training(
                         )
                 return f_b, a_b, tgt_w
             wav_b = x_in
-            if apply_augs and tcfg.use_mastering_aug and v22_input_aug is None:
+            if (not in_tail) and apply_augs and tcfg.use_mastering_aug and v22_input_aug is None:
                 wav_b, tgt_w, _loud_mask = apply_stage1_waveform_augs(wav_b, tgt_w, mastering_aug)
             with torch.no_grad():
                 f_b, a_b = model.frontend(wav_b)
-            if apply_augs and tcfg.use_mastering_aug and v22_input_aug is not None and not defer_v22_input_aug:
+            if in_tail:
+                if tcfg.use_mastering_aug and v22_tail_input_aug is not None and not defer_v22_input_aug:
+                    f_b, a_b, tgt_aug, _loud_mask = v22_tail_input_aug(f_b, a_b, tgt_w)
+                    assert tgt_aug is not None
+                    tgt_w = tgt_aug
+            elif apply_augs and tcfg.use_mastering_aug and v22_input_aug is not None and not defer_v22_input_aug:
                 f_b, a_b, tgt_aug, _loud_mask = v22_input_aug(f_b, a_b, tgt_w)
                 assert tgt_aug is not None
                 tgt_w = tgt_aug
@@ -4538,10 +4620,20 @@ def run_production_training(
             error_if_nonfinite: bool,
             step_ema: UnwrappedModelEMA | None,
         ) -> dict[str, Any]:
+            active_eager_spec_aug = tail_spec_aug_mod if in_tail else spec_aug
+            fused_input_aug = bool(
+                tcfg.use_mastering_aug
+                and (
+                    (v22_tail_input_aug is not None)
+                    if in_tail
+                    else (apply_augs and v22_input_aug is not None)
+                )
+            )
+            fused_spec_aug = bool((tail_spec_aug_mod is not None) if in_tail else True)
             if grad_accum <= 1:
                 x_b, tgt_b = s1_prefetch.next_batch()
                 f_b, a_b, tgt_w = _s1_prepare_batch(
-                    x_b, tgt_b, apply_augs=apply_augs, defer_v22_input_aug=use_fused_now
+                    x_b, tgt_b, apply_augs=apply_augs, in_tail=in_tail, defer_v22_input_aug=use_fused_now
                 )
                 return stage1_v2_train_step(
                     model_exec,
@@ -4550,12 +4642,11 @@ def run_production_training(
                     targets=tgt_w,
                     feats=f_b,
                     aux_stats=a_b,
-                    spec_aug=None if (in_tail or use_fused_now) else spec_aug,
+                    spec_aug=None if use_fused_now else active_eager_spec_aug,
                     compiled_step_module=s1_step_exec if use_fused_now else None,
-                    apply_input_aug=bool(
-                        use_fused_now and apply_augs and tcfg.use_mastering_aug and v22_input_aug is not None
-                    ),
-                    apply_spec_aug=bool(use_fused_now and (not in_tail)),
+                    apply_input_aug=bool(use_fused_now and fused_input_aug),
+                    apply_spec_aug=bool(use_fused_now and fused_spec_aug),
+                    in_tail=in_tail,
                     trainable_params=s1_trainable_params,
                     scheduler=sched1,
                     ema=step_ema,
@@ -4574,7 +4665,7 @@ def run_production_training(
                 mb_fused = use_fused_now and (not mb_metrics)
                 x_b, tgt_b = s1_prefetch.next_batch()
                 f_b, a_b, tgt_w = _s1_prepare_batch(
-                    x_b, tgt_b, apply_augs=apply_augs, defer_v22_input_aug=mb_fused
+                    x_b, tgt_b, apply_augs=apply_augs, in_tail=in_tail, defer_v22_input_aug=mb_fused
                 )
                 last_res = stage1_v2_train_step(
                     model_exec,
@@ -4583,12 +4674,11 @@ def run_production_training(
                     targets=tgt_w,
                     feats=f_b,
                     aux_stats=a_b,
-                    spec_aug=None if (in_tail or mb_fused) else spec_aug,
+                    spec_aug=None if mb_fused else active_eager_spec_aug,
                     compiled_step_module=s1_step_exec if mb_fused else None,
-                    apply_input_aug=bool(
-                        mb_fused and apply_augs and tcfg.use_mastering_aug and v22_input_aug is not None
-                    ),
-                    apply_spec_aug=bool(mb_fused and (not in_tail)),
+                    apply_input_aug=bool(mb_fused and fused_input_aug),
+                    apply_spec_aug=bool(mb_fused and fused_spec_aug),
+                    in_tail=in_tail,
                     trainable_params=s1_trainable_params,
                     scheduler=sched1 if is_last else None,
                     ema=step_ema if is_last else None,
@@ -4705,7 +4795,11 @@ def run_production_training(
             step_num = step + 1
             is_log_step = (step_num == 1) or (step_num % 500 == 0) or (step_num == int(tcfg.total_steps_stage1))
             dr = compute_active_drop_ratio(
-                step, tcfg.total_steps_stage1, tcfg.drop_ratio, unmasked_tail_frac=tcfg.unmasked_tail_frac
+                step,
+                tcfg.total_steps_stage1,
+                tcfg.drop_ratio,
+                unmasked_tail_frac=tcfg.unmasked_tail_frac,
+                tail_drop_ratio=tcfg.tail_drop_ratio,
             )
             model.set_drop_ratio(dr)
             in_tail = in_raw_audio_parity_tail(step, tcfg.total_steps_stage1, tail_frac=tcfg.unmasked_tail_frac)
@@ -5464,7 +5558,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--steps-stage1", type=int, default=20_000)
     p.add_argument("--steps-stage2", type=int, default=None)
     p.add_argument("--warmup-steps", type=int, default=500)
-    p.add_argument("--unmasked-tail-frac", type=float, default=0.15)
+    p.add_argument("--unmasked-tail-frac", type=float, default=None)
     p.add_argument("--val-frac", type=float, default=0.02)
     p.add_argument("--data-fraction", type=float, default=1.0, help="Deterministic Stage-1 train fraction in (0, 1]")
     p.add_argument("--max-train-tracks", type=int, default=None, help="Optional cap on Stage-1 train tracks")
@@ -5527,7 +5621,9 @@ def _train_cfg_from_args(args: argparse.Namespace) -> TrainV2Config:
         total_steps_stage1=args.steps_stage1,
         total_steps_stage2=args.steps_stage2 if args.steps_stage2 is not None else base.total_steps_stage2,
         warmup_steps=args.warmup_steps,
-        unmasked_tail_frac=args.unmasked_tail_frac,
+        unmasked_tail_frac=(
+            args.unmasked_tail_frac if args.unmasked_tail_frac is not None else base.unmasked_tail_frac
+        ),
         val_frac=args.val_frac,
         data_fraction=args.data_fraction,
         max_train_tracks=args.max_train_tracks,
@@ -5541,8 +5637,12 @@ def _train_cfg_from_args(args: argparse.Namespace) -> TrainV2Config:
         mulan_dispersive_weight=base.mulan_dispersive_weight,
         clap2_dispersive_weight=base.clap2_dispersive_weight,
         acoustic_mrl_weight=base.acoustic_mrl_weight,
+        acoustic_mrl_dispersive_weight=base.acoustic_mrl_dispersive_weight,
         loudness_jitter_db=args.loudness_jitter_db,
         eq_tilt_db=args.eq_tilt_db,
+        tail_mono_fold_prob=base.tail_mono_fold_prob,
+        tail_spec_aug=base.tail_spec_aug,
+        tail_drop_ratio=base.tail_drop_ratio,
         stage2_init_from_ema=bool(args.stage2_ema_init),
         stage2_use_frozen_cache=(
             bool(args.stage2_frozen_cache) if args.stage2_frozen_cache is not None else base.stage2_use_frozen_cache

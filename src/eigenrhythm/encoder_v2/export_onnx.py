@@ -126,10 +126,13 @@ def run_v2_external_stft_onnx(
     sess,
     audio: np.ndarray | torch.Tensor,
     *,
+    contiguous_energy_bands: bool = False,
     fft_workers: int = 1,
 ) -> dict[str, np.ndarray]:
     """Run PocketFFT external-STFT feature extraction + ONNX Runtime inference for all serving heads."""
-    feats, aux = extract_stft_features_numpy(audio, fft_workers=fft_workers)
+    feats, aux = extract_stft_features_numpy(
+        audio, contiguous_energy_bands=contiguous_energy_bands, fft_workers=fft_workers
+    )
     out_names = [o.name for o in sess.get_outputs()] or list(ONNX_V2_OUTPUT_NAMES)
     outs = sess.run(out_names, {"feats": feats, "aux_stats": aux})
     return dict(zip(out_names, outs))
@@ -154,7 +157,10 @@ def verify_v2_onnx_parity(
     out_names = list(ONNX_V22_OUTPUT_NAMES if getattr(raw_model.cfg, "with_acoustic_mrl_head", False) else ONNX_V2_OUTPUT_NAMES)
     with torch.no_grad():
         pt_outs = raw_model.forward_serving(test_audio)
-    feats_np, aux_np = extract_stft_features_numpy(test_audio.numpy())
+    feats_np, aux_np = extract_stft_features_numpy(
+        test_audio.numpy(),
+        contiguous_energy_bands=bool(getattr(raw_model.cfg, "contiguous_energy_bands", False)),
+    )
     sess = _make_ort_session(onnx_path, intra_threads=intra_threads)
     ort_outs = sess.run(out_names, {"feats": feats_np, "aux_stats": aux_np})
 

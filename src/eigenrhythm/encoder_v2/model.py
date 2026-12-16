@@ -90,6 +90,17 @@ ONNX_V2_OUTPUT_NAMES: tuple[str, ...] = (
 ONNX_V22_OUTPUT_NAMES: tuple[str, ...] = ONNX_V2_OUTPUT_NAMES + ("acoustic_mrl_emb",)
 
 
+def _gated_stream_summary(stream_compact: torch.Tensor, stem_active: torch.Tensor) -> torch.Tensor:
+    """Compute `(B, n_streams * compact_dim)` summary with silent stems gated out by `stem_active`."""
+    B, n_streams, _K, D = stream_compact.shape
+    if n_streams <= 1:
+        return stream_compact.mean(dim=2).reshape(B, -1)
+    mix_mean = stream_compact[:, :1].mean(dim=2)  # (B, 1, D)
+    gate = stem_active.transpose(1, 2).unsqueeze(-1).to(dtype=stream_compact.dtype)  # (B, 4, K, 1)
+    stems_gated = (stream_compact[:, 1:] * gate).mean(dim=2)  # (B, 4, D)
+    return torch.cat([mix_mean, stems_gated], dim=1).reshape(B, n_streams * D)
+
+
 class MultiQueryStemCrossAttention(nn.Module):
     """Multi-head per-stem cross-attention readout over `K` temporal segments (ONNX-safe).
 
@@ -230,9 +241,11 @@ class Stage2NonForgettingCFBranch(nn.Module):
         mulan_emb: torch.Tensor,
         clap2_emb: torch.Tensor,
         mert_emb: torch.Tensor,
+        stem_active: torch.Tensor | None = None,
         detach_trunk: bool = False,
         return_svd: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        del stem_active
         if detach_trunk:
             stacked_layers = stacked_layers.detach()
             last_hidden = last_hidden.detach()
@@ -456,6 +469,7 @@ class Stage2GatedCFSideAdapter(nn.Module):
         mulan_emb: torch.Tensor,
         clap2_emb: torch.Tensor,
         mert_emb: torch.Tensor,
+        stem_active: torch.Tensor | None = None,
         detach_trunk: bool = False,
         return_svd: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
@@ -464,13 +478,18 @@ class Stage2GatedCFSideAdapter(nn.Module):
             stacked_layers = stacked_layers.detach()
             stream_compact = stream_compact.detach()
             stem_active_chunk = stem_active_chunk.detach()
+            if stem_active is not None:
+                stem_active = stem_active.detach()
             mulan_emb = mulan_emb.detach()
             clap2_emb = clap2_emb.detach()
             mert_emb = mert_emb.detach()
 
         cf_tapped = self.pool_tapped_states(stacked_layers)
-        B = cf_tapped.shape[0]
-        stream_summary = stream_compact.mean(dim=2).reshape(B, -1)
+        if stem_active is not None:
+            stream_summary = _gated_stream_summary(stream_compact, stem_active)
+        else:
+            gate_k = stem_active_chunk.unsqueeze(1).expand(-1, stream_compact.shape[2], -1)
+            stream_summary = _gated_stream_summary(stream_compact, gate_k)
         return self.forward_from_frozen(
             cf_tapped=cf_tapped,
             stream_summary=stream_summary,
@@ -558,6 +577,8 @@ class EncoderV2BaseConfig:
     cf_side_adapter_fusion_dim: int = 512
     cf_side_temporal_stride: int = 4
     isolate_dynamics_trunk: bool = False
+    use_subln: bool = False
+    contiguous_energy_bands: bool = False
 
     # Stage-1 promoted `#573` teacher projection dims (training-only, excluded from ONNX)
     teacher_omar_dim: int = 1024
@@ -696,6 +717,8 @@ class EncoderV2BaseConfig:
             cf_side_adapter_fusion_dim=512,
             cf_side_temporal_stride=4,
             isolate_dynamics_trunk=True,
+            use_subln=True,
+            contiguous_energy_bands=True,
         )
 
     def to_dict(self) -> dict:
@@ -735,6 +758,7 @@ class EncoderV2Base(nn.Module):
             n_mels_side=c.n_mels_side,
             n_cqt_bins=c.n_cqt_bins,
             n_energy_feats=c.n_energy_feats,
+            contiguous_energy_bands=c.contiguous_energy_bands,
         )
         self.stem = FreqTimeConv2dStem(
             n_mels_mid=c.n_mels_mid,
@@ -765,6 +789,7 @@ class EncoderV2Base(nn.Module):
                 c.dropout,
                 n_kv_heads=c.n_kv_heads,
                 use_qk_norm=c.use_qk_norm,
+                use_subln=c.use_subln,
             )
             for _ in range(int(c.n_layers))
         ])
@@ -1217,8 +1242,13 @@ class EncoderV2Base(nn.Module):
             "trajectory": trajectory,
         }
         if self.acoustic_mrl_head is not None:
-            stream_summary = stream_compact.mean(dim=2).reshape(B, -1)
-            ac_in = torch.cat([mulan_emb, clap2_emb, mert_emb, stream_summary], dim=-1)
+            # Detach all serving head inputs so MRL Gram loss never contaminates dedicated serving heads,
+            # and gate silent stems out of stream_summary via stem_active before averaging.
+            stream_summary = _gated_stream_summary(stream_compact.detach(), stem_active.detach())
+            ac_in = torch.cat(
+                [mulan_emb.detach(), clap2_emb.detach(), mert_emb.detach(), stream_summary],
+                dim=-1,
+            )
             out["acoustic_mrl_emb"] = F.normalize(self.acoustic_mrl_head(ac_in), dim=-1)
 
         if return_teacher:
@@ -1261,6 +1291,7 @@ class EncoderV2Base(nn.Module):
                 last_hidden,
                 stream_compact=out["stream_compact"],
                 stem_active_chunk=out["stem_active_chunk"],
+                stem_active=out["stem_active"],
                 mulan_emb=out["mulan_emb"],
                 clap2_emb=out["clap2_emb"],
                 mert_emb=out["mert_emb"],
@@ -1298,7 +1329,10 @@ class EncoderV2Base(nn.Module):
                 self.train()
 
         B = int(out["mulan_emb"].shape[0])
-        stream_summary = out["stream_compact"].mean(dim=2).reshape(B, -1).detach()
+        if isinstance(self.cf_branch, Stage2GatedCFSideAdapter):
+            stream_summary = _gated_stream_summary(out["stream_compact"], out["stem_active"]).detach()
+        else:
+            stream_summary = out["stream_compact"].mean(dim=2).reshape(B, -1).detach()
         frozen: dict[str, torch.Tensor] = {
             "stream_summary": stream_summary,
             "stem_active_chunk": out["stem_active_chunk"].detach(),

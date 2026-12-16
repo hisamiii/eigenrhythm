@@ -544,24 +544,60 @@ class TeacherWhitener:
     def fit_key(self, key: str, train_vecs: np.ndarray, valid_mask: np.ndarray | None = None) -> None:
         x = np.asarray(train_vecs, dtype=np.float32)
         D = x.shape[-1]
+        prefix_shape = x.shape[:-1]
         flat = x.reshape(-1, D)
         fin = np.all(np.isfinite(flat), axis=1) & (np.linalg.norm(np.where(np.isfinite(flat), flat, 0.0), axis=1) > 1e-6)
         if valid_mask is not None:
-            vm = np.broadcast_to(np.asarray(valid_mask, dtype=bool), x.shape[:-1]).reshape(-1)
+            vm = np.broadcast_to(np.asarray(valid_mask, dtype=bool), prefix_shape).reshape(-1)
             fin = fin & vm
-        valid_x = flat[fin]
-        if valid_x.shape[0] < 4:
+        valid_idx = np.nonzero(fin)[0]
+        if valid_idx.size < 4:
             self.stats[key] = {
                 "mean": np.zeros((D,), dtype=np.float32),
                 "pc1": np.zeros((D,), dtype=np.float32),
             }
             return
+        valid_x = flat[valid_idx]
         mu = valid_x.mean(axis=0, dtype=np.float64).astype(np.float32)
         xc = (valid_x - mu).astype(np.float32)
         pc1 = np.zeros((D,), dtype=np.float32)
         if self.drop_pc1:
-            # Top right singular vector via fast randomized / thin SVD on <= 16k subsample
-            sub = xc if xc.shape[0] <= 16_384 else xc[:: max(1, xc.shape[0] // 16_384)]
+            # Top right singular vector via thin SVD on deterministic stratified <= 16k subsample (zero stride aliasing)
+            max_sub = 16_384
+            if xc.shape[0] <= max_sub:
+                sub = xc
+            else:
+                rng = np.random.default_rng(0)
+                n_slots = int(np.prod(prefix_shape[1:])) if len(prefix_shape) > 1 else 1
+                if n_slots <= 1 or n_slots > max_sub:
+                    pos = rng.choice(xc.shape[0], size=max_sub, replace=False)
+                else:
+                    slots = valid_idx % n_slots
+                    buckets = [np.nonzero(slots == s)[0] for s in range(n_slots)]
+                    non_empty = [b for b in buckets if b.size > 0]
+                    if len(non_empty) <= 1:
+                        pos = rng.choice(xc.shape[0], size=max_sub, replace=False)
+                    else:
+                        sizes = np.array([b.size for b in non_empty], dtype=np.int64)
+                        raw_q = sizes * (float(max_sub) / float(xc.shape[0]))
+                        quotas = np.minimum(np.floor(raw_q).astype(np.int64), sizes)
+                        rem = int(max_sub - int(quotas.sum()))
+                        if rem > 0:
+                            order = np.argsort(-(raw_q - quotas), kind="mergesort")
+                            for bi in order:
+                                if rem <= 0:
+                                    break
+                                if quotas[bi] < sizes[bi]:
+                                    quotas[bi] += 1
+                                    rem -= 1
+                        parts = [
+                            b if int(q) >= b.size else rng.choice(b, size=int(q), replace=False)
+                            for b, q in zip(non_empty, quotas)
+                            if int(q) > 0
+                        ]
+                        pos = np.concatenate(parts, axis=0)
+                pos.sort()
+                sub = xc[pos]
             _u, _s, vt = np.linalg.svd(sub, full_matrices=False)
             pc1 = vt[0].astype(np.float32)
             pc1_n = float(np.linalg.norm(pc1))

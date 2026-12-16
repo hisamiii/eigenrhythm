@@ -150,6 +150,7 @@ class TrainColabConfig:
             "hf_ckpt_prefix": "wave3_v22_checkpoints",
             "batch_size": None,
             "steps_stage2": 16_000,
+            "unmasked_tail_frac": 0.08,
             "stage2_frozen_cache": True,
             "stage2_val_frac": 0.08,
             "stage2_lr_schedule": "cosine",

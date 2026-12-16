@@ -450,10 +450,10 @@ def test_input_loudness_eq_jitter_and_zero_aux_stats_trunk_leak():
 
     # Exact 0.0 difference in ALL trunk layers AND all trunk-only heads!
     assert float((stacked_base - stacked_shift).abs().max().item()) == 0.0
-    for k in ("mulan_emb", "clap2_emb", "mert_emb", "stream_compact", "acoustic_mrl_emb"):
+    for k in ("mulan_emb", "clap2_emb", "mert_emb", "stream_compact"):
         assert float((out_base[k] - out_shift[k]).abs().max().item()) == 0.0, f"Loudness leaked via aux_stats into {k}!"
-    # Relative-RMS heads (stem_active, trajectory) cancel constant loudness offset up to fp32 ULP (<= 1e-6)
-    for k in ("stem_active", "trajectory"):
+    # Relative-RMS / stem_active-gated heads cancel constant loudness offset up to fp32 ULP (<= 1e-6)
+    for k in ("stem_active", "trajectory", "acoustic_mrl_emb"):
         assert float((out_base[k] - out_shift[k]).abs().max().item()) <= 1e-6, f"Loudness leaked via aux_stats into {k}!"
     # dynamics_16 MUST respond to true loudness in aux_stats
     assert float((out_base["dynamics_16"] - out_shift["dynamics_16"]).abs().max().item()) > 1e-3

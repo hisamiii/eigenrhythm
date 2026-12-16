@@ -333,10 +333,14 @@ def _decode_chunk_to_wav(audio_path: Path) -> np.ndarray:
     return wav
 
 
-def _decode_chunk_to_stft(audio_path: Path) -> tuple[np.ndarray, np.ndarray]:
+def _decode_chunk_to_stft(
+    audio_path: Path,
+    *,
+    contiguous_energy_bands: bool = False,
+) -> tuple[np.ndarray, np.ndarray]:
     """Decode an audio file to stereo 24 kHz `CHUNK_SAMPLES` and extract `(feats (240, T), aux_stats (T, 4))`."""
     wav = _decode_chunk_to_wav(audio_path)
-    fe, au = extract_stft_features_numpy(wav[None, :, :])
+    fe, au = extract_stft_features_numpy(wav[None, :, :], contiguous_energy_bands=contiguous_energy_bands)
     return np.asarray(fe[0], dtype=np.float32), np.asarray(au[0], dtype=np.float32)
 
 
@@ -392,12 +396,14 @@ def extract_catalog_embeddings_torch(
     t_start = time.perf_counter()
     label = out_npz.name if out_npz is not None else f"{n_tracks}x{n_chunks}"
 
+    use_contiguous_bands = bool(getattr(model.cfg, "contiguous_energy_bands", False))
+
     def _prep_batch_threaded(ex: ThreadPoolExecutor, batch_items: list[tuple[int, int, Path]]) -> tuple[np.ndarray, np.ndarray | None]:
         paths = [p for _, _, p in batch_items]
         if is_cuda:
             wavs = list(ex.map(_decode_chunk_to_wav, paths))
             return np.stack(wavs, axis=0), None
-        res = list(ex.map(_decode_chunk_to_stft, paths))
+        res = list(ex.map(lambda p: _decode_chunk_to_stft(p, contiguous_energy_bands=use_contiguous_bands), paths))
         return np.stack([r[0] for r in res], axis=0), np.stack([r[1] for r in res], axis=0)
 
     workers = max(1, int(num_workers)) if n_batches > 1 else 1
