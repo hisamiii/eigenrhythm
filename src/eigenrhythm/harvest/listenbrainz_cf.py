@@ -28,7 +28,7 @@ from eigenrhythm.config import Config
 from eigenrhythm.db import connect
 from eigenrhythm.harvest.graph import save_graph_edges
 from eigenrhythm.harvest.previews import HeardIndex
-from eigenrhythm.textnorm import norm_artist, norm_title
+from eigenrhythm.textnorm import norm_artist, norm_title, split_artists
 
 log = logging.getLogger(__name__)
 
@@ -139,10 +139,20 @@ def _collect_catalog_mbids(con) -> tuple[dict[str, str], dict[str, tuple[str, st
         na = norm_artist(r["artist"])
         nt = norm_title(r["title"])
         if r["mb_artist_id"]:
-            for line in str(r["mb_artist_id"]).splitlines():
-                mb = _valid_mbid(line)
-                if mb and na:
-                    art_map.setdefault(mb, na)
+            mbids = [mb for line in str(r["mb_artist_id"]).splitlines() if (mb := _valid_mbid(line))]
+            arts_split = split_artists(r["artist"])
+            if len(mbids) == 1:
+                primary_a = arts_split[0] if arts_split else na
+                if primary_a:
+                    art_map.setdefault(mbids[0], primary_a)
+            elif len(mbids) > 1 and len(arts_split) == len(mbids):
+                for mb, sa in zip(mbids, arts_split):
+                    if sa:
+                        art_map.setdefault(mb, sa)
+            elif mbids:
+                primary_a = arts_split[0] if arts_split else na
+                if primary_a:
+                    art_map.setdefault(mbids[0], primary_a)
         if r["mb_track_id"]:
             mb = _valid_mbid(r["mb_track_id"])
             if mb and na and nt:

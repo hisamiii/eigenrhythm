@@ -32,7 +32,6 @@ from eigenrhythm.bench.frontier_apis import (
     TidalV2Client,
     _atomic_write_json,
     _extract_ytm_radio_entry,
-    _score_ytm_candidate,
     load_tidal_credentials,
     make_zero_play_holdout,
     map_tidal_scores,
@@ -113,6 +112,33 @@ def collect_seeds_from_train_items(
     return sorted(seed_indices), dz_aids
 
 
+def _score_ug1k_ytm_candidate(
+    cand: dict,
+    want_artist: str,
+    want_title: str,
+    want_vtoks: frozenset[str],
+) -> float:
+    """Score a `ytmusicapi` song search result with hard artist & title similarity floors."""
+    c_title_raw = cand.get("title") or ""
+    c_title = norm_title(c_title_raw)
+    c_artists_raw = [a.get("name") or "" for a in (cand.get("artists") or []) if isinstance(a, dict)]
+    c_artists = [norm_artist(a) for a in c_artists_raw if norm_artist(a)]
+    if not want_artist or not want_title or not c_title or not c_artists:
+        return 0.0
+    if want_vtoks != version_tokens(c_title_raw):
+        return 0.0
+
+    art_scores = [float(fuzz.token_sort_ratio(want_artist, a)) for a in c_artists]
+    joined = norm_artist(" ".join(c_artists_raw))
+    if joined:
+        art_scores.append(float(fuzz.token_sort_ratio(want_artist, joined)))
+    a_sim = max(art_scores) if art_scores else 0.0
+    t_sim = float(fuzz.token_sort_ratio(want_title, c_title))
+    if a_sim < 65.0 or t_sim < 65.0:
+        return 0.0
+    return float(0.45 * a_sim + 0.55 * t_sim)
+
+
 def cache_ug1k_deezer(
     bench_dir: Path,
     dz_aids: list[int],
@@ -130,9 +156,12 @@ def cache_ug1k_deezer(
 
     dz = PoliteClient(min_interval=min_interval, timeout=18.0)
     try:
-        def _one(aid: int) -> tuple[str, dict]:
+        def _one(aid: int) -> tuple[str, dict | None]:
             rel_d = dz.get_json(f"{DZ_BASE}/artist/{aid}/related", params={"limit": 30})
             rad_d = dz.get_json(f"{DZ_BASE}/artist/{aid}/radio", params={"limit": 40})
+            if rel_d is None and rad_d is None:
+                # Transient network failure: do NOT permanently cache empty recs
+                return str(aid), None
             related = [
                 {
                     "dz_artist_id": int(a.get("id") or 0),
@@ -161,7 +190,8 @@ def cache_ug1k_deezer(
             for i, fut in enumerate(as_completed(futs), 1):
                 try:
                     k, val = fut.result()
-                    cache[k] = val
+                    if val is not None:
+                        cache[k] = val
                 except Exception as e:  # noqa: BLE001
                     log.debug("deezer rec err: %s", e)
                 if i % 150 == 0 or i == len(todo):
@@ -223,7 +253,7 @@ def cache_ug1k_ytm(
             tls.ytm = ytm
         return ytm
 
-    def _fetch_track(meta: dict) -> tuple[str, dict]:
+    def _fetch_track(meta: dict) -> tuple[str, dict | None]:
         tid_s = str(meta["track_id"])
         want_a = meta["norm_artist"]
         want_t = meta["norm_title"]
@@ -232,14 +262,16 @@ def cache_ug1k_ytm(
         query = f"{meta['artist']} {meta['title']}"
         best_cand = None
         best_sc = -1.0
+        search_ok = False
         for attempt in range(3):
             try:
                 _pace()
                 results = ytm.search(query, filter="songs", limit=6) or []
+                search_ok = True
                 for c in results:
                     if not c.get("videoId"):
                         continue
-                    sc = _score_ytm_candidate(c, want_a, want_t, want_vt)
+                    sc = _score_ug1k_ytm_candidate(c, want_a, want_t, want_vt)
                     if sc > best_sc:
                         best_sc = sc
                         best_cand = c
@@ -247,15 +279,19 @@ def cache_ug1k_ytm(
             except Exception:  # noqa: BLE001
                 time.sleep(0.8 * (attempt + 1))
 
-        if best_cand is None or best_sc < 62.0:
+        if not search_ok:
+            return tid_s, None
+        if best_cand is None or best_sc < 68.0:
             return tid_s, {"seed_video_id": None, "match_score": round(max(best_sc, 0.0), 2), "status": "not_found", "radio": []}
 
         vid = best_cand["videoId"]
         radio_out: list[dict] = []
+        radio_ok = False
         for attempt in range(3):
             try:
                 _pace()
                 wp = ytm.get_watch_playlist(videoId=vid, radio=True, limit=radio_limit) or {}
+                radio_ok = True
                 rank = 0
                 for tr in wp.get("tracks") or []:
                     if (tr.get("videoId") or "") == vid:
@@ -268,6 +304,8 @@ def cache_ug1k_ytm(
             except Exception:  # noqa: BLE001
                 time.sleep(1.0 * (attempt + 1))
 
+        if not radio_ok:
+            return tid_s, None
         return tid_s, {
             "seed_video_id": vid,
             "match_score": round(best_sc, 2),
@@ -281,7 +319,8 @@ def cache_ug1k_ytm(
             for i, fut in enumerate(as_completed(futs), 1):
                 try:
                     k, val = fut.result()
-                    cache[k] = val
+                    if val is not None:
+                        cache[k] = val
                 except Exception as e:  # noqa: BLE001
                     log.debug("ytm track err: %s", e)
                 if i % checkpoint_every == 0 or i == len(todo_tr):
@@ -296,14 +335,16 @@ def cache_ug1k_ytm(
     todo_art = [(na, raw) for na, raw in sorted(uniq_art.items()) if na not in rel_map]
     log.info("YTM related artists (250-user subset): %d todo / %d unique seed artists", len(todo_art), len(uniq_art))
 
-    def _fetch_artist(want_na: str, raw_name: str) -> tuple[str, dict]:
+    def _fetch_artist(want_na: str, raw_name: str) -> tuple[str, dict | None]:
         ytm = _get_ytm()
         best_c = None
         best_sc = -1.0
+        search_ok = False
         for attempt in range(3):
             try:
                 _pace()
                 res = ytm.search(raw_name, filter="artists", limit=5) or []
+                search_ok = True
                 for c in res:
                     bid = c.get("browseId") or ""
                     aname = c.get("artist") or ""
@@ -317,15 +358,19 @@ def cache_ug1k_ytm(
             except Exception:  # noqa: BLE001
                 time.sleep(0.8 * (attempt + 1))
 
+        if not search_ok:
+            return want_na, None
         if best_c is None or best_sc < 75.0:
             return want_na, {"browse_id": None, "status": "not_found", "related": []}
 
         bid = best_c["browseId"]
         rel_out: list[dict] = []
+        rel_ok = False
         for attempt in range(3):
             try:
                 _pace()
                 info = ytm.get_artist(bid) or {}
+                rel_ok = True
                 r_sec = info.get("related") or {}
                 r_items = r_sec.get("results") if isinstance(r_sec, dict) else []
                 for rank_idx, item in enumerate(r_items or []):
@@ -337,6 +382,8 @@ def cache_ug1k_ytm(
             except Exception:  # noqa: BLE001
                 time.sleep(1.0 * (attempt + 1))
 
+        if not rel_ok:
+            return want_na, None
         return want_na, {"browse_id": bid, "status": "ok" if rel_out else "empty_related", "related": rel_out}
 
     if todo_art:
@@ -345,7 +392,8 @@ def cache_ug1k_ytm(
             for i, fut in enumerate(as_completed(futs), 1):
                 try:
                     k, val = fut.result()
-                    rel_map[k] = val
+                    if val is not None:
+                        rel_map[k] = val
                 except Exception as e:  # noqa: BLE001
                     log.debug("ytm artist err: %s", e)
                 if i % checkpoint_every == 0 or i == len(todo_art):
@@ -361,13 +409,14 @@ def cache_ug1k_tidal(
     catalog_meta: list[dict],
     seed_indices: list[int],
     *,
+    extra_isrc_indices: list[int] | None = None,
     env_path: Path = DEFAULT_TIDAL_ENV,
     dz_workers: int = 6,
     tidal_workers: int = 4,
     tidal_min_interval: float = 0.16,
     checkpoint_every: int = 80,
 ) -> dict[str, dict]:
-    """Cache Tidal OpenAPI v2 (`similarTracks` + `similarArtists`) for 250-user seeds via ISRC lookup."""
+    """Cache Tidal OpenAPI v2 (`similarTracks` + `similarArtists`) for seed tracks + catalog/test ISRCs."""
     cache_p = bench_dir / "api_cache" / "tidal_v2_cache.json"
     cache: dict[str, dict] = json.loads(cache_p.read_text()) if cache_p.exists() else {}
     cache.setdefault("isrc_by_track_id", {})
@@ -376,30 +425,54 @@ def cache_ug1k_tidal(
     cache.setdefault("similar_artists", {})
 
     seed_metas = [catalog_meta[i] for i in seed_indices]
-    todo_isrc = [m for m in seed_metas if str(m["track_id"]) not in cache["isrc_by_track_id"]]
-    log.info("Tidal v2 Step 1 (Deezer ISRC): %d todo / %d seed tracks", len(todo_isrc), len(seed_metas))
+    isrc_idx_all = sorted(set(seed_indices) | set(extra_isrc_indices or []))
+    isrc_metas = [catalog_meta[i] for i in isrc_idx_all if 0 <= i < len(catalog_meta)]
+    todo_isrc = [m for m in isrc_metas if str(m["track_id"]) not in cache["isrc_by_track_id"]]
+    log.info("Tidal v2 Step 1 (ISRC lookup): %d todo / %d seed+target tracks", len(todo_isrc), len(isrc_metas))
     if todo_isrc:
         dz = PoliteClient(min_interval=0.115, timeout=18.0)
         try:
-            def _isrc(m: dict) -> tuple[str, str]:
+            def _isrc(m: dict) -> tuple[str, str | None]:
                 tid = str(m["track_id"])
+                direct_isrc = str(m.get("isrc") or "").strip().upper()
+                if direct_isrc:
+                    return tid, direct_isrc
                 dz_tid = int(m.get("deezer_track_id") or 0)
-                if dz_tid <= 0:
-                    return tid, ""
-                d = dz.get_json(f"{DZ_BASE}/track/{dz_tid}")
-                return tid, ((d or {}).get("isrc") or "").strip().upper()
+                if dz_tid > 0:
+                    d = dz.get_json(f"{DZ_BASE}/track/{dz_tid}")
+                    if d is None:
+                        return tid, None
+                    return tid, ((d or {}).get("isrc") or "").strip().upper()
+                # Non-Deezer track fallback: search Deezer by artist + title to recover ISRC if available
+                want_a, want_t = m.get("norm_artist") or "", m.get("norm_title") or ""
+                if want_a and want_t:
+                    q = f"{m.get('artist', '')} {m.get('title', '')}".strip()
+                    sr = dz.get_json(f"{DZ_BASE}/search/track", params={"q": q, "limit": 3})
+                    if sr is None:
+                        return tid, None
+                    for cand in sr.get("data") or []:
+                        ca = norm_artist((cand.get("artist") or {}).get("name") or "")
+                        ct = norm_title(cand.get("title") or "")
+                        if fuzz.ratio(want_a, ca) >= 85 and fuzz.ratio(want_t, ct) >= 85:
+                            cid_hit = int(cand.get("id") or 0)
+                            if cid_hit > 0:
+                                d2 = dz.get_json(f"{DZ_BASE}/track/{cid_hit}")
+                                if d2 is not None and d2.get("isrc"):
+                                    return tid, str(d2["isrc"]).strip().upper()
+                return tid, ""
 
             with ThreadPoolExecutor(max_workers=dz_workers) as ex:
                 futs = [ex.submit(_isrc, m) for m in todo_isrc]
                 for i, fut in enumerate(as_completed(futs), 1):
                     try:
                         k, v = fut.result()
-                        cache["isrc_by_track_id"][k] = v
+                        if v is not None:
+                            cache["isrc_by_track_id"][k] = v
                     except Exception as e:  # noqa: BLE001
                         log.debug("deezer isrc fetch err: %s", e)
                     if i % 200 == 0 or i == len(todo_isrc):
                         _atomic_write_json(cache_p, cache)
-                        log.info("  Deezer ISRCs cached: %d/%d", i, len(todo_isrc))
+                        log.info("  ISRCs cached: %d/%d", i, len(todo_isrc))
         finally:
             dz.close()
 
@@ -444,8 +517,8 @@ def cache_ug1k_tidal(
                     t = futs[fut]
                     try:
                         cache["similar_tracks"][t] = fut.result()
-                    except Exception:  # noqa: BLE001
-                        cache["similar_tracks"][t] = []
+                    except Exception as e:  # noqa: BLE001
+                        log.debug("tidal similar_tracks transient err for %s: %s", t, e)
                     if i % checkpoint_every == 0 or i == len(todo_st):
                         _atomic_write_json(cache_p, cache)
                         log.info("  Tidal similarTracks cached: %d/%d", i, len(todo_st))
@@ -460,8 +533,8 @@ def cache_ug1k_tidal(
                     a = futs[fut]
                     try:
                         cache["similar_artists"][a] = fut.result()
-                    except Exception:  # noqa: BLE001
-                        cache["similar_artists"][a] = []
+                    except Exception as e:  # noqa: BLE001
+                        log.debug("tidal similar_artists transient err for %s: %s", a, e)
                     if i % checkpoint_every == 0 or i == len(todo_sa):
                         _atomic_write_json(cache_p, cache)
                         log.info("  Tidal similarArtists cached: %d/%d", i, len(todo_sa))
@@ -493,16 +566,21 @@ def score_and_audit_commercial_apis(
     seed_indices, dz_aids = collect_seeds_from_train_items(
         catalog_meta, api_t_items, api_c_items, api_r6_items, top_k_per_user=top_k_per_user
     )
+    test_isrc_indices = sorted({int(i) for s in api_c_test_tracks for i in s if 0 <= int(i) < N})
 
     dz_cache = cache_ug1k_deezer(bench_dir, dz_aids)
     ytm_cache = cache_ug1k_ytm(bench_dir, catalog_meta, seed_indices)
-    tidal_cache = cache_ug1k_tidal(bench_dir, catalog_meta, seed_indices)
+    tidal_cache = cache_ug1k_tidal(
+        bench_dir, catalog_meta, seed_indices, extra_isrc_indices=test_isrc_indices
+    )
 
     matcher_ytm = CatalogMatcher(catalog_meta)
     matcher_tidal = CatalogMatcher(catalog_meta, isrc_by_track_id=tidal_cache.get("isrc_by_track_id"))
 
-    def _items_to_dict(idxs: np.ndarray, w: np.ndarray) -> dict[int, float]:
-        return {int(i): float(wt) for i, wt in zip(idxs.tolist(), w.tolist())}
+    def _top_k_items_to_dict(idxs: np.ndarray, w: np.ndarray) -> dict[int, float]:
+        # Restrict each user strictly to their OWN top-K seeds (eliminates cross-user cache coupling!)
+        pairs = sorted(zip(idxs.tolist(), w.tolist()), key=lambda kv: (-kv[1], kv[0]))[:top_k_per_user]
+        return {int(i): float(wt) for i, wt in pairs}
 
     def _build_scores(api_name: str) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         st = np.zeros((U_api, N), dtype=np.float32)
@@ -510,7 +588,7 @@ def score_and_audit_commercial_apis(
         sr = np.zeros((U_api, N), dtype=np.float32)
         for ui in range(U_api):
             for mat, (idxs, w) in ((st, api_t_items[ui]), (sc, api_c_items[ui]), (sr, api_r6_items[ui])):
-                tw = _items_to_dict(idxs, w)
+                tw = _top_k_items_to_dict(idxs, w)
                 if api_name == "deezer_radio_api":
                     d = map_deezer_scores(tw, catalog_meta, dz_cache)
                 elif api_name == "ytm_radio_api":

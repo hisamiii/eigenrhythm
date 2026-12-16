@@ -467,11 +467,13 @@ def load_catalog_meta_and_genres(bench_dir: Path) -> tuple[list[dict], np.ndarra
 
 def average_precision_exact(scores: np.ndarray, pos_mask: np.ndarray) -> float:
     """Exact PR-AUC (Average Precision) handling ties analytically (matches sklearn to <=1e-12)."""
+    sc = np.asarray(scores, dtype=np.float64)
+    if sc.size > 0 and not np.all(np.isfinite(sc)):
+        raise ValueError("average_precision_exact received non-finite scores (NaN/Inf)")
     pm = np.asarray(pos_mask, dtype=bool)
     n_pos = int(pm.sum())
     if n_pos == 0 or n_pos == len(pm):
         return 0.0
-    sc = np.asarray(scores, dtype=np.float64)
     order = np.argsort(-sc, kind="quicksort")
     return average_precision_from_sorted_desc(sc[order], pm[order])
 
@@ -609,6 +611,8 @@ def evaluate_model_1k(
 
         # Single descending sort of `cand_sc` shared across cold ROC/PR-AUC & sticky ROC/PR-AUC!
         cand_sc = np.asarray(sc[cand], dtype=np.float64)
+        if cand_sc.size > 0 and not np.all(np.isfinite(cand_sc)):
+            raise ValueError(f"evaluate_model_1k received non-finite cold_scores for user {ui_int}")
         ord_c = np.argsort(-cand_sc, kind="quicksort")
         s_desc = cand_sc[ord_c]
         dist_c = np.flatnonzero(s_desc[1:] != s_desc[:-1])
@@ -696,6 +700,8 @@ def evaluate_model_1k(
             r6_pos = r6_full[held_r6_indices]
             r6_full[r6_arr] = False
             r6_sc = np.asarray(sc_r[held_r6_indices], dtype=np.float64)
+            if r6_sc.size > 0 and not np.all(np.isfinite(r6_sc)):
+                raise ValueError(f"evaluate_model_1k received non-finite r6_scores for user {ui_int}")
             ord_r = np.argsort(-r6_sc, kind="quicksort")
             sr_desc = r6_sc[ord_r]
             dist_r = np.flatnonzero(sr_desc[1:] != sr_desc[:-1])
@@ -1526,6 +1532,7 @@ def compute_stage1_stage2_headroom(
         hit_k = {k: np.zeros(U, dtype=np.float64) for k in ks}
         or_unc = {k: np.zeros(U, dtype=np.float64) for k in oracle_ks}
         or_cap2 = {k: np.zeros(U, dtype=np.float64) for k in oracle_ks}
+        or_full_cap2 = np.zeros(U, dtype=np.float64)
         s1_nd_unc = np.zeros(U, dtype=np.float64)
         s1_nd_cap2 = np.zeros(U, dtype=np.float64)
         s2_nd_unc = np.zeros(U, dtype=np.float64)
@@ -1554,6 +1561,9 @@ def compute_stage1_stage2_headroom(
             for k in oracle_ks:
                 or_unc[k][ui] = _oracle_ndcg_at_20(top_s1[:k], tgts, max_per_artist=None)
                 or_cap2[k][ui] = _oracle_ndcg_at_20(top_s1[:k], tgts, max_per_artist=2)
+            or_full_cap2[ui] = _oracle_ndcg_at_20(
+                np.fromiter(tgts, dtype=np.int64, count=len(tgts)), tgts, max_per_artist=2
+            )
 
         if label == "flagship_art_coh":
             pu_stage1_coh_r200 = rec_k[200].copy()
@@ -1565,6 +1575,7 @@ def compute_stage1_stage2_headroom(
         m_s2_cap2 = float(s2_nd_cap2.mean())
         m_or200_unc = float(or_unc[200].mean())
         m_or200_cap2 = float(or_cap2[200].mean())
+        m_full_cap2 = float(or_full_cap2.mean())
 
         out_modes[label] = {
             "stage1_recall_at_k": {f"recall@{k}": bootstrap_ci(rec_k[k], n_boot=n_boot, seed=seed) for k in ks},
@@ -1584,9 +1595,11 @@ def compute_stage1_stage2_headroom(
                 "stage1_cap2_ndcg@20": round(float(s1_nd_cap2.mean()), 5),
                 "stage2_cap2_ndcg@20": round(m_s2_cap2, 5),
                 "artist_cap2_cost_vs_peak": round(m_s2_unc - m_s2_cap2, 5),
+                "oracle_full_cap2_ndcg@20": round(m_full_cap2, 5),
+                "artist_cap2_ceiling_cost": round(1.0 - m_full_cap2, 5),
                 "oracle_top200_cap2_ndcg@20": round(m_or200_cap2, 5),
                 "stage2_cap2_reranking_gap_top200": round(m_or200_cap2 - m_s2_cap2, 5),
-                "stage1_cap2_retrieval_miss_top200": round(1.0 - m_or200_cap2, 5),
+                "stage1_cap2_retrieval_miss_top200": round(max(0.0, m_full_cap2 - m_or200_cap2), 5),
                 "stage2_cap2_capture_of_top200_oracle_pct": round(100.0 * m_s2_cap2 / max(m_or200_cap2, 1e-8), 2),
             },
         }
@@ -2235,9 +2248,25 @@ def run_bench_1k_p6(
     clap2_views, clap2_health = whiten_clap2_views(clap2_3, mix_db, seed=seed)
     views.update(clap2_views)
 
-    # 3. Refit ALL CF Projectors strictly on `ext_lb_train_40k.npz` (cached in `bench_1k_cache/projectors_1k.npz`)
-    log.info("=== STEP 3: Refitting Zero-Leakage CF Projectors (p6f+CLAP2-L & p6e) on 40,956 Train Users ===")
-    proj_cache_p = cache_dir / "projectors_1k.npz"
+    # Carve out 300 internal validation users BEFORE fitting CF projectors / EB precisions so `beta` tuning is strictly out-of-sample!
+    val_users_int = sample_external_unseen_artist_users(train_npz, arts, n_users=300, seed=seed + 777)
+    val_user_ids = np.array(sorted({int(u["user_idx"]) for u in val_users_int}), dtype=np.int64)
+    train_fit_npz = cache_dir / "ext_lb_train_fit_no_val.npz"
+    write_filtered_external_train_npz(
+        train_npz, val_user_ids, train_fit_npz, track_artist_id_override=arts
+    )
+    val_items = [u["train_items"] for u in val_users_int]
+    val_tgts = [u["test_tracks"] for u in val_users_int]
+    val_seen_arts = [u["seen_artists"] for u in val_users_int]
+    # Expand seen artist IDs -> seen TRACK indices (never pass artist IDs into a length-N track mask!)
+    val_seen_tracks = [
+        set(np.where(np.isin(arts, list(sa)))[0].tolist()) | {int(x) for x in items[0]}
+        for items, sa in zip(val_items, val_seen_arts)
+    ]
+
+    # 3. Refit ALL CF Projectors strictly on `ext_lb_train_fit_no_val.npz` (disjoint from BOTH 1k eval AND 300 internal val users!)
+    log.info("=== STEP 3: Refitting Zero-Leakage CF Projectors (p6f+CLAP2-L & p6e) on Train-Fit Users (Val Excluded) ===")
+    proj_cache_p = cache_dir / "projectors_1k_val_disjoint.npz"
     if proj_cache_p.exists():
         log.info("Loading cached zero-leakage projectors from %s", proj_cache_p.name)
         with np.load(proj_cache_p, allow_pickle=False) as d:
@@ -2259,7 +2288,7 @@ def run_bench_1k_p6(
         anchor_c2 = (0, 1, 3, 6)
 
         ext_rdlae_m = build_external_rdlae_fease_cf_pairs_and_svd(
-            train_npz, ease_l2=25.0, prop_alpha=0.65, rdlae_xi=0.45, top_k_per_track=35, svd_dim=384, seed=seed
+            train_fit_npz, ease_l2=25.0, prop_alpha=0.65, rdlae_xi=0.45, top_k_per_track=35, svd_dim=384, seed=seed
         )
         _, raw = train_attentive_stats_cf_projector(
             cf_inputs_c2, ext_rdlae_m["pairs"], ext_rdlae_m["weights"], arts,
@@ -2274,7 +2303,7 @@ def run_bench_1k_p6(
         r6_cf_exclude_tracks = {i for i in range(N) if int(arts[i]) in r6_held_artists} | held_r6_set
 
         ext_rdlae_r6 = build_external_rdlae_fease_cf_pairs_and_svd(
-            train_npz, exclude_track_ids=r6_cf_exclude_tracks, exclude_artist_ids=r6_held_artists,
+            train_fit_npz, exclude_track_ids=r6_cf_exclude_tracks, exclude_artist_ids=r6_held_artists,
             ease_l2=25.0, prop_alpha=0.65, rdlae_xi=0.45,
             top_k_per_track=35, svd_dim=384, seed=seed + 10,
         )
@@ -2295,7 +2324,7 @@ def run_bench_1k_p6(
         ]
         anchor_p6e = (0, 1, 3)
 
-        ext_ease_m = build_external_ease_cf_pairs_and_svd(train_npz, ease_l2=25.0, top_k_per_track=35, svd_dim=384, seed=seed)
+        ext_ease_m = build_external_ease_cf_pairs_and_svd(train_fit_npz, ease_l2=25.0, top_k_per_track=35, svd_dim=384, seed=seed)
         _, raw_e = train_attentive_stats_cf_projector(
             cf_inputs_p6e, ext_ease_m["pairs"], ext_ease_m["weights"], arts,
             anchor_indices=anchor_p6e, svd_target=ext_ease_m["svd_target"], svd_mask=ext_ease_m["svd_mask"],
@@ -2305,7 +2334,7 @@ def run_bench_1k_p6(
         cf_p6e_main_m = pca_whiten_embeddings(raw_e, eps_ratio=0.04, power=0.5)
 
         ext_ease_r6 = build_external_ease_cf_pairs_and_svd(
-            train_npz, exclude_track_ids=r6_cf_exclude_tracks, ease_l2=25.0, top_k_per_track=35, svd_dim=384, seed=seed + 10
+            train_fit_npz, exclude_track_ids=r6_cf_exclude_tracks, ease_l2=25.0, top_k_per_track=35, svd_dim=384, seed=seed + 10
         )
         _, raw_e_r6 = train_attentive_stats_cf_projector(
             cf_inputs_p6e, ext_ease_r6["pairs"], ext_ease_r6["weights"], arts,
@@ -2338,36 +2367,27 @@ def run_bench_1k_p6(
     r_cf_p6e_r_s = compute_csls_hubness(cf_p6e_r6_s, 20)
     r_cf_p6e_r_m = compute_csls_hubness(cf_p6e_r6_m, 20)
 
-    # 4. Internal validation users strictly from `ext_lb_train_40k.npz` (0/1,000 eval users!)
-    log.info("=== STEP 4: Refitting EB-Ridge Precisions, Internal Validation Tuning & ListNetRerankerMLP ===")
-    val_users_int = sample_external_unseen_artist_users(train_npz, arts, n_users=300, seed=seed + 777)
-    val_items = [u["train_items"] for u in val_users_int]
-    val_tgts = [u["test_tracks"] for u in val_users_int]
-    val_seen_arts = [u["seen_artists"] for u in val_users_int]
-    # Expand seen artist IDs -> seen TRACK indices (never pass artist IDs into a length-N track mask!)
-    val_seen_tracks = [
-        set(np.where(np.isin(arts, list(sa)))[0].tolist()) | {int(x) for x in items[0]}
-        for items, sa in zip(val_items, val_seen_arts)
-    ]
+    # 4. Fit EB-Ridge precisions strictly on `train_fit_npz` (val users excluded!)
+    log.info("=== STEP 4: Refitting EB-Ridge Precisions, Out-of-Sample Val Tuning & ListNetRerankerMLP ===")
 
     r6_held_artists_all = {int(arts[t]) for t in held_r6_set if 0 <= t < N}
     r6_exclude_all = {i for i in range(N) if int(arts[i]) in r6_held_artists_all} | held_r6_set
 
     precs_main = {
-        "cf_s": fit_external_taste_precision(cf_c2_main_s, train_npz, max_users=25000, seed=seed),
-        "cf_m": fit_external_taste_precision(cf_c2_main_m, train_npz, max_users=25000, seed=seed),
-        "mu_s": fit_external_taste_precision(views["mu_s"], train_npz, max_users=25000, seed=seed),
-        "mu_m": fit_external_taste_precision(views["mu_m"], train_npz, max_users=25000, seed=seed),
-        "mert_s": fit_external_taste_precision(views["mert_s"], train_npz, max_users=25000, seed=seed),
-        "clap2_s": fit_external_taste_precision(views["clap2_s"], train_npz, max_users=25000, seed=seed),
+        "cf_s": fit_external_taste_precision(cf_c2_main_s, train_fit_npz, max_users=25000, seed=seed),
+        "cf_m": fit_external_taste_precision(cf_c2_main_m, train_fit_npz, max_users=25000, seed=seed),
+        "mu_s": fit_external_taste_precision(views["mu_s"], train_fit_npz, max_users=25000, seed=seed),
+        "mu_m": fit_external_taste_precision(views["mu_m"], train_fit_npz, max_users=25000, seed=seed),
+        "mert_s": fit_external_taste_precision(views["mert_s"], train_fit_npz, max_users=25000, seed=seed),
+        "clap2_s": fit_external_taste_precision(views["clap2_s"], train_fit_npz, max_users=25000, seed=seed),
     }
     precs_r6 = {
-        "cf_s": fit_external_taste_precision(cf_c2_r6_s, train_npz, exclude_track_ids=r6_exclude_all, max_users=25000, seed=seed + 10),
-        "cf_m": fit_external_taste_precision(cf_c2_r6_m, train_npz, exclude_track_ids=r6_exclude_all, max_users=25000, seed=seed + 10),
-        "mu_s": fit_external_taste_precision(views["mu_s"], train_npz, exclude_track_ids=r6_exclude_all, max_users=25000, seed=seed + 10),
-        "mu_m": fit_external_taste_precision(views["mu_m"], train_npz, exclude_track_ids=r6_exclude_all, max_users=25000, seed=seed + 10),
-        "mert_s": fit_external_taste_precision(views["mert_s"], train_npz, exclude_track_ids=r6_exclude_all, max_users=25000, seed=seed + 10),
-        "clap2_s": fit_external_taste_precision(views["clap2_s"], train_npz, exclude_track_ids=r6_exclude_all, max_users=25000, seed=seed + 10),
+        "cf_s": fit_external_taste_precision(cf_c2_r6_s, train_fit_npz, exclude_track_ids=r6_exclude_all, max_users=25000, seed=seed + 10),
+        "cf_m": fit_external_taste_precision(cf_c2_r6_m, train_fit_npz, exclude_track_ids=r6_exclude_all, max_users=25000, seed=seed + 10),
+        "mu_s": fit_external_taste_precision(views["mu_s"], train_fit_npz, exclude_track_ids=r6_exclude_all, max_users=25000, seed=seed + 10),
+        "mu_m": fit_external_taste_precision(views["mu_m"], train_fit_npz, exclude_track_ids=r6_exclude_all, max_users=25000, seed=seed + 10),
+        "mert_s": fit_external_taste_precision(views["mert_s"], train_fit_npz, exclude_track_ids=r6_exclude_all, max_users=25000, seed=seed + 10),
+        "clap2_s": fit_external_taste_precision(views["clap2_s"], train_fit_npz, exclude_track_ids=r6_exclude_all, max_users=25000, seed=seed + 10),
     }
 
     EB_MIX = 0.50

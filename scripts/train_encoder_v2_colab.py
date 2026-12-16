@@ -30,6 +30,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import posixpath
 import shlex
 import tempfile
 import time
@@ -107,6 +108,7 @@ class TrainColabConfig:
     stage2_val_frac: float | None = None
     stage2_lr_schedule: str | None = None
     stage2_ema_init: bool = True
+    stage2_artist_pair_prob: float | None = None
     preflight_seconds: float = 30.0
     min_mfu_pct: float = 40.0
     ckpt_every_steps: int = 1000
@@ -178,13 +180,24 @@ def _normalize_version(version: str | None) -> str:
 
 def _validate_hf_ckpt_prefix(version: str | None, hf_ckpt_prefix: str | None) -> str:
     ver = _normalize_version(version)
-    norm = str(hf_ckpt_prefix or "").strip().strip("/")
-    if not norm:
-        raise ValueError("hf_ckpt_prefix must be non-empty")
+    raw = str(hf_ckpt_prefix or "").strip()
+    if not raw or "\\" in raw or any(ord(ch) < 32 for ch in raw):
+        raise ValueError(f"Invalid hf_ckpt_prefix {hf_ckpt_prefix!r}: must be a clean POSIX path prefix")
+    parts = [p for p in raw.strip("/").split("/") if p]
+    if not parts or any(p in (".", "..") for p in parts):
+        raise ValueError(f"Invalid hf_ckpt_prefix {hf_ckpt_prefix!r}: path traversal segments are forbidden")
+    norm = posixpath.normpath("/".join(parts)).strip("/")
+    if not norm or norm.startswith(".."):
+        raise ValueError(f"Invalid hf_ckpt_prefix {hf_ckpt_prefix!r}")
     if ver == "v2.2" and (norm == "wave3_v2_checkpoints" or norm.startswith("wave3_v2_checkpoints/")):
         raise ValueError(
             "Namespace isolation violation: encoder v2.2 MUST NOT write to legacy 'wave3_v2_checkpoints' "
             f"(or subpath {norm!r}); use 'wave3_v22_checkpoints' (or TrainColabConfig.v22_defaults())."
+        )
+    if ver == "v2.1" and (norm == "wave3_v22_checkpoints" or norm.startswith("wave3_v22_checkpoints/")):
+        raise ValueError(
+            "Namespace isolation violation: encoder v2.1 MUST NOT write to v2.2 'wave3_v22_checkpoints' "
+            f"(or subpath {norm!r}); use 'wave3_v2_checkpoints'."
         )
     return norm
 
@@ -199,7 +212,7 @@ def _build_remote_train_script(dcfg: TrainColabConfig, *, run_id: str | None = N
         if dcfg.skip_bootstrap
         else (
             f"pip install -q --no-input {deps}\n"
-            'python3 -c "import ctypes.util, soxr; assert ctypes.util.find_library(\'opus\') is not None or soxr is not None" '
+            'python3 -c "import ctypes.util; assert ctypes.util.find_library(\'opus\') is not None" '
             "|| (command -v apt-get >/dev/null 2>&1 && apt-get update -qq && apt-get install -y -qq libopus0 || true)\n"
         )
     )
@@ -245,6 +258,8 @@ def _build_remote_train_script(dcfg: TrainColabConfig, *, run_id: str | None = N
         worker_args.append(f'  --stage2-lr-schedule "{dcfg.stage2_lr_schedule}"')
     if not dcfg.stage2_ema_init:
         worker_args.append("  --no-stage2-ema-init")
+    if dcfg.stage2_artist_pair_prob is not None:
+        worker_args.append(f"  --stage2-artist-pair-prob {float(dcfg.stage2_artist_pair_prob)}")
     if dcfg.resume_from:
         worker_args.append(f'  --resume-from "{dcfg.resume_from}"')
     if int(dcfg.ckpt_every_steps) != 1000:
@@ -861,13 +876,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--steps-stage1", type=int, default=20_000)
     p.add_argument("--steps-stage2", type=int, default=None)
     p.add_argument("--warmup-steps", type=int, default=500)
-    p.add_argument("--unmasked-tail-frac", type=float, default=0.15)
+    p.add_argument("--unmasked-tail-frac", type=float, default=None)
     p.add_argument("--use-fp8", action="store_true", default=False)
     p.add_argument("--stage2-frozen-cache", dest="stage2_frozen_cache", action="store_true", default=None)
     p.add_argument("--no-stage2-frozen-cache", dest="stage2_frozen_cache", action="store_false")
     p.add_argument("--stage2-val-frac", type=float, default=None)
     p.add_argument("--stage2-lr-schedule", choices=("wsd", "cosine"), default=None)
     p.add_argument("--no-stage2-ema-init", dest="stage2_ema_init", action="store_false", default=True)
+    p.add_argument("--stage2-artist-pair-prob", type=float, default=None)
     p.add_argument("--preflight-seconds", type=float, default=30.0)
     p.add_argument("--min-mfu-pct", type=float, default=40.0)
     p.add_argument("--ckpt-every-steps", type=int, default=1000)
@@ -922,12 +938,17 @@ def main(argv: list[str] | None = None) -> int:
         steps_stage1=args.steps_stage1,
         steps_stage2=args.steps_stage2 if args.steps_stage2 is not None else base.steps_stage2,
         warmup_steps=args.warmup_steps,
-        unmasked_tail_frac=args.unmasked_tail_frac,
+        unmasked_tail_frac=(
+            args.unmasked_tail_frac if args.unmasked_tail_frac is not None else base.unmasked_tail_frac
+        ),
         use_fp8=args.use_fp8,
         stage2_frozen_cache=args.stage2_frozen_cache if args.stage2_frozen_cache is not None else base.stage2_frozen_cache,
         stage2_val_frac=args.stage2_val_frac if args.stage2_val_frac is not None else base.stage2_val_frac,
         stage2_lr_schedule=args.stage2_lr_schedule if args.stage2_lr_schedule is not None else base.stage2_lr_schedule,
         stage2_ema_init=bool(args.stage2_ema_init),
+        stage2_artist_pair_prob=(
+            args.stage2_artist_pair_prob if args.stage2_artist_pair_prob is not None else base.stage2_artist_pair_prob
+        ),
         preflight_seconds=args.preflight_seconds,
         min_mfu_pct=args.min_mfu_pct,
         ckpt_every_steps=args.ckpt_every_steps,

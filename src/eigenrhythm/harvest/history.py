@@ -45,12 +45,18 @@ def _search(http: Http, base: str, artist: str, title: str) -> dict | None:
     arts = split_artists(artist) or [na]
     for q in qs:
         for t in http.json(f"{base}/search", q=q, limit=10).get("data", []):
+            if not t.get("preview") or not t.get("readable", True):
+                continue
             if version_tokens(t.get("title")) != vt:
                 continue
             ta = norm_artist(t["artist"]["name"])
-            a_ok = max(fuzz.ratio(a, ta) for a in arts) >= 85 or fuzz.token_set_ratio(na, ta) >= 90
+            if not ta:
+                continue
+            a_ok = max(fuzz.ratio(a, ta) for a in arts) >= 85 or (
+                len(na) >= 4 and len(ta) >= 4 and fuzz.token_sort_ratio(na, ta) >= 90
+            )
             t_ok = fuzz.ratio(nt, norm_title(t.get("title"))) >= 85 or fuzz.ratio(nt, norm_title(t.get("title_short"))) >= 85
-            if a_ok and t_ok and t.get("preview"):
+            if a_ok and t_ok:
                 return t
     return None
 
@@ -83,10 +89,13 @@ def harvest_history(cfg: Config, max_singles: int | None = None, download: bool 
             if not t:
                 continue
             c = _deezer_track(t, "history", f"{g['artist']} - {g['title']}")
+            if not c:
+                continue
             con.execute(
                 "INSERT INTO candidates (source, source_id, bucket, query, artist, title, album, duration, link, "
                 "preview_url, norm_artist, norm_title, harvested_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?) "
-                "ON CONFLICT(source, source_id) DO UPDATE SET bucket='history', preview_url=excluded.preview_url",
+                "ON CONFLICT(source, source_id) DO UPDATE SET bucket='history', preview_url=excluded.preview_url, "
+                "norm_artist=excluded.norm_artist, norm_title=excluded.norm_title",
                 (c["source"], c["source_id"], "history", c["query"], c["artist"], c["title"], c["album"],
                  c["duration"], c["link"], c["preview_url"], key[0], key[1], now))
             found += 1

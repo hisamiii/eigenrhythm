@@ -36,7 +36,7 @@ from eigenrhythm.harvest.graph import (
 )
 from eigenrhythm.harvest.previews import HeardIndex
 from eigenrhythm.harvest.resolvers import resolve_ytdlp
-from eigenrhythm.textnorm import norm_artist, norm_title
+from eigenrhythm.textnorm import norm_artist, norm_title, split_artists
 
 log = logging.getLogger(__name__)
 
@@ -360,11 +360,20 @@ def enumerate_ytdlp_page(
         if not artist and "bandcamp.com/" in t_url_s.casefold():
             host = t_url_s.split("://", 1)[-1].split("/", 1)[0]
             artist = host.split(".")[0]
-        # Bandcamp/SoundCloud titles often look like "Artist - Track Title"
+        # Bandcamp/SoundCloud titles often look like "Artist - Track Title",
+        # but guard against structural prefixes like "Part 1 - Dawn", "Act II - Finale", "01 - Intro".
         if " - " in title and (not artist or norm_artist(artist) == norm_artist(page_artist)):
             a_part, t_part = title.split(" - ", 1)
-            if len(a_part.strip()) >= 2 and len(t_part.strip()) >= 2:
-                artist, title = a_part.strip(), t_part.strip()
+            a_s, t_s = a_part.strip(), t_part.strip()
+            is_section_prefix = bool(
+                re.match(
+                    r"^(?:(?:part|pt\.?|act|movement|mov\.?|chapter|ch\.?|vol\.?|volume|side|disc|disk|cd|track|no\.?|#)\s*[\w.-]*|\d+|[ivxlcdm]+)$",
+                    a_s,
+                    re.IGNORECASE,
+                )
+            )
+            if len(a_s) >= 2 and len(t_s) >= 2 and not is_section_prefix:
+                artist, title = a_s, t_s
         if not artist or not title:
             continue
         out.append({
@@ -435,6 +444,10 @@ def harvest_ytdlp_underground(
                 na, nt = norm_artist(e["artist"]), norm_title(e["title"])
                 if not na or not nt or heard.heard(e["artist"], e["title"]) or (na, nt) in existing_pairs:
                     continue
+                if p["bucket"] == "outside":
+                    cand_arts = split_artists(e["artist"]) or [na]
+                    if any(a in heard.heard_artists for a in cand_arts):
+                        continue
                 if art_cnt[na] >= per_artist:
                     continue
                 seen_urls.add(e["url"])
@@ -619,10 +632,11 @@ def resolve_unresolved_ytdlp(
                     "INSERT OR REPLACE INTO chunks VALUES (?,?,?,?,?,?,?)",
                     ("candidate", cid, ch["k"], ch["start"], ch["kind"], ch["path"], ch["energy"]),
                 )
+            # Preserve canonical (source, source_id) UNIQUE identity; do NOT mutate `source` in place.
             con.execute(
-                "UPDATE candidates SET source=?, audio_kind='full_3x15s', "
+                "UPDATE candidates SET audio_kind='full_3x15s', "
                 "duration=COALESCE(?, duration), preview_path=?, link=COALESCE(?, link) WHERE id=?",
-                (res.source, res.duration, res.preview_path, res.link, cid),
+                (res.duration, res.preview_path, res.link, cid),
             )
             ok += 1
             by_source[res.source] += 1

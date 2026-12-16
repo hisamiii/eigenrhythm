@@ -214,13 +214,16 @@ def roc_auc_from_sorted_desc(
     distinct_desc: np.ndarray | None = None,
 ) -> float:
     """Exact rank-based ROC-AUC (Mann-Whitney U) from pre-sorted descending scores, handling ties cleanly."""
-    n = len(sorted_desc)
+    s_arr = np.asarray(sorted_desc, dtype=np.float64)
+    if s_arr.size > 0 and not np.all(np.isfinite(s_arr)):
+        raise ValueError("roc_auc_from_sorted_desc received non-finite scores (NaN/Inf)")
+    n = len(s_arr)
     n_pos = int(pos_sorted_desc.sum())
     n_neg = n - n_pos
     if n_pos == 0 or n_neg == 0:
         return 0.5
     if distinct_desc is None:
-        distinct_desc = np.flatnonzero(sorted_desc[1:] != sorted_desc[:-1])
+        distinct_desc = np.flatnonzero(s_arr[1:] != s_arr[:-1])
     # Fast path when all scores are distinct (common for continuous model scores):
     # descending index i corresponds to ascending 1-based rank (n - i).
     if len(distinct_desc) == n - 1:
@@ -253,12 +256,15 @@ def average_precision_from_sorted_desc(
     distinct_desc: np.ndarray | None = None,
 ) -> float:
     """Exact tie-aware PR-AUC (Average Precision) matching `sklearn.metrics.average_precision_score`."""
-    n = len(sorted_desc)
+    s_arr = np.asarray(sorted_desc, dtype=np.float64)
+    if s_arr.size > 0 and not np.all(np.isfinite(s_arr)):
+        raise ValueError("average_precision_from_sorted_desc received non-finite scores (NaN/Inf)")
+    n = len(s_arr)
     n_pos = int(pos_sorted_desc.sum())
     if n_pos == 0 or n_pos == n:
         return 0.0
     if distinct_desc is None:
-        distinct_desc = np.flatnonzero(sorted_desc[1:] != sorted_desc[:-1])
+        distinct_desc = np.flatnonzero(s_arr[1:] != s_arr[:-1])
     tps = np.cumsum(pos_sorted_desc, dtype=np.int64)
     if len(distinct_desc) == n - 1:
         pos_idx = np.flatnonzero(pos_sorted_desc)
@@ -277,12 +283,14 @@ def average_precision_from_sorted_desc(
 
 def fast_roc_auc(scores: np.ndarray, pos_mask: np.ndarray) -> float:
     """Exact rank-based ROC-AUC (Mann-Whitney U) handling ties cleanly (vectorized NumPy)."""
+    sc = np.asarray(scores, dtype=np.float64)
+    if sc.size > 0 and not np.all(np.isfinite(sc)):
+        raise ValueError("fast_roc_auc received non-finite scores (NaN/Inf)")
     pm = np.asarray(pos_mask, dtype=bool)
     n_pos = int(pm.sum())
     n_neg = len(pm) - n_pos
     if n_pos == 0 or n_neg == 0:
         return 0.5
-    sc = np.asarray(scores)
     order = np.argsort(-sc, kind="quicksort")
     return roc_auc_from_sorted_desc(sc[order], pm[order])
 

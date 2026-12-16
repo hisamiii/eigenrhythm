@@ -18,6 +18,7 @@ from pathlib import PurePath
 import httpx
 
 from eigenrhythm.config import Config
+from eigenrhythm.textnorm import norm_artist, norm_title
 
 log = logging.getLogger(__name__)
 
@@ -122,14 +123,21 @@ def parse_responses(responses: list[dict]) -> list[Candidate]:
 
 
 def rank_candidates(cands: list[Candidate], artist: str, title: str) -> list[Candidate]:
-    """lossless first, then name relevance, free slot, short queue, speed."""
+    """relevance first, then lossless, free slot, short queue, speed."""
     from rapidfuzz import fuzz
 
-    want = f"{artist} {title}".casefold()
+    want_a = norm_artist(artist)
+    want_t = norm_title(title)
+    want = f"{want_a} {want_t}".strip() or f"{artist} {title}".casefold()
 
     def key(c: Candidate):
-        name = PurePath(c.filename.replace("\\", "/")).stem.casefold()
-        rel = fuzz.token_set_ratio(want, name)
-        return (c.lossless, rel >= 70, c.free_slot, -c.queue, c.speed, c.size)
+        p = PurePath(c.filename.replace("\\", "/"))
+        stem = p.stem
+        ctx = f"{p.parent.name} {stem}"
+        t_rel = fuzz.token_set_ratio(want_t, norm_title(stem)) if want_t else fuzz.token_set_ratio(want, stem.casefold())
+        a_rel = fuzz.token_set_ratio(want_a, norm_artist(ctx)) if want_a else 100.0
+        rel = 0.5 * t_rel + 0.5 * a_rel
+        good_match = (t_rel >= 70 and a_rel >= 65) if (want_a and want_t) else (rel >= 70)
+        return (good_match, c.lossless, round(rel, 1), c.free_slot, -c.queue, c.speed, c.size)
 
     return sorted(cands, key=key, reverse=True)

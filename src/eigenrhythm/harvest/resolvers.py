@@ -17,6 +17,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import re
 import shutil
 import subprocess
 import tempfile
@@ -77,16 +78,42 @@ def configured_resolvers(cfg: Config) -> list[str]:
     return [str(r).strip().lower() for r in raw if str(r).strip()]
 
 
+_UNWANTED_VARIANT_RE = re.compile(
+    r"\b(?:karaoke|instrumental|backing\s+track|tribute|in\s+the\s+style\s+of|made\s+famous\s+by|"
+    r"8[\s-]?bit|ringtone|lullaby|music\s+box|cover\s+version|piano\s+cover|guitar\s+cover|"
+    r"vocals?\s+only|acapella|a\s+cappella|sped\s+up|slowed(?:\s+and\s+reverb)?|nightcore)\b",
+    re.IGNORECASE,
+)
+
+
+def _is_unwanted_variant(want_artist: str, want_title: str, cand_artist: str, cand_title: str) -> bool:
+    """Reject karaoke/instrumental/tribute/cover/sped-up variants unless explicitly requested."""
+    want_blob = f"{want_artist or ''} {want_title or ''}"
+    cand_blob = f"{cand_artist or ''} {cand_title or ''}"
+    cand_hits = {m.group(0).lower() for m in _UNWANTED_VARIANT_RE.finditer(cand_blob)}
+    if not cand_hits:
+        return False
+    want_hits = {m.group(0).lower() for m in _UNWANTED_VARIANT_RE.finditer(want_blob)}
+    return bool(cand_hits - want_hits)
+
+
 def resolve_deezer(artist: str, title: str, http: Http, cfg: Config) -> ResolvedAudio | None:
     base = cfg.get("harvest.deezer_base", "https://api.deezer.com")
     na, nt = norm_artist(artist), norm_title(title)
+    if not na or not nt:
+        return None
     res = http.json(f"{base}/search/track", q=f'artist:"{artist}" track:"{title}"', limit=5).get("data", [])
     if not res:
         res = http.json(f"{base}/search/track", q=f"{artist} {title}", limit=5).get("data", [])
     for t in res:
         t_art = (t.get("artist") or {}).get("name", "")
         t_tit = t.get("title", "")
-        if fuzz.ratio(norm_artist(t_art), na) >= 80 and fuzz.ratio(norm_title(t_tit), nt) >= 78:
+        ca, ct = norm_artist(t_art), norm_title(t_tit)
+        if not ca or not ct:
+            continue
+        if _is_unwanted_variant(artist, title, t_art, t_tit):
+            continue
+        if fuzz.ratio(ca, na) >= 80 and fuzz.ratio(ct, nt) >= 78:
             c = _deezer_track(t, "resolved", f"{artist} - {title}")
             if c:
                 return ResolvedAudio(
@@ -100,9 +127,18 @@ def resolve_deezer(artist: str, title: str, http: Http, cfg: Config) -> Resolved
 def resolve_itunes(artist: str, title: str, http: Http, cfg: Config) -> ResolvedAudio | None:
     base = cfg.get("harvest.itunes_base", "https://itunes.apple.com")
     na, nt = norm_artist(artist), norm_title(title)
+    if not na or not nt:
+        return None
     res = http.json(f"{base}/search", term=f"{artist} {title}", entity="song", limit=8)
     for t in res.get("results", []):
-        if fuzz.ratio(norm_artist(t.get("artistName")), na) >= 80 and fuzz.ratio(norm_title(t.get("trackName")), nt) >= 78:
+        t_art = t.get("artistName") or ""
+        t_tit = t.get("trackName") or ""
+        ca, ct = norm_artist(t_art), norm_title(t_tit)
+        if not ca or not ct:
+            continue
+        if _is_unwanted_variant(artist, title, t_art, t_tit):
+            continue
+        if fuzz.ratio(ca, na) >= 80 and fuzz.ratio(ct, nt) >= 78:
             c = _itunes_track(t, "resolved", f"{artist} - {title}")
             if c:
                 return ResolvedAudio(
@@ -126,13 +162,17 @@ def _ytdlp_queries(artist: str, title: str, url: str | None = None) -> list[str]
 
 
 def _ytdlp_metadata_matches(artist: str, title: str, info: dict) -> bool:
-    """Verify yt-dlp search result actually matches requested artist + title (prevents random YouTube hits)."""
+    """Verify yt-dlp search result actually matches requested artist + title (fail-closed on empty/karaoke/wrong artist)."""
     if not info:
-        return True
+        return False
     nt = norm_title(title)
     na = norm_artist(artist)
     if not nt:
-        return True
+        return False
+    raw_title = " ".join(str(info.get(k) or "") for k in ("title", "track") if info.get(k))
+    raw_artist = " ".join(str(info.get(k) or "") for k in ("artist", "uploader", "channel", "creator") if info.get(k))
+    if _is_unwanted_variant(artist, title, raw_artist, raw_title):
+        return False
     parts = [
         str(info.get("title") or ""),
         str(info.get("track") or ""),
@@ -143,21 +183,26 @@ def _ytdlp_metadata_matches(artist: str, title: str, info: dict) -> bool:
     ]
     blob = norm_title(" ".join(p for p in parts if p))
     if not blob:
-        return True
+        return False
     t_sim = max(
         fuzz.partial_ratio(nt, blob),
         fuzz.token_set_ratio(nt, blob),
     )
     if t_sim < 72:
         return False
-    if na and len(na) >= 3:
+    if na:
         a_blob = norm_artist(" ".join(p for p in parts if p))
-        a_sim = max(
-            fuzz.partial_ratio(na, a_blob),
-            fuzz.token_set_ratio(na, a_blob),
-        )
-        if a_sim < 62 and t_sim < 90:
+        if not a_blob:
             return False
+        if len(na) >= 3:
+            a_partial = fuzz.partial_ratio(na, a_blob)
+            a_tset = fuzz.token_set_ratio(na, a_blob)
+            if a_partial < 72 and a_tset < 82:
+                return False
+        else:
+            tokens = set(a_blob.split())
+            if na not in tokens and fuzz.ratio(na, a_blob) < 80:
+                return False
     return True
 
 
@@ -365,6 +410,37 @@ def resolve_slskd_audition(
 def _wait_for_slskd_file(slskd, cand, dl_root: Path, timeout_s: float = 60.0, poll_s: float = 1.0) -> Path | None:
     """Poll slskd downloads until `cand.filename` finishes and locate it under `dl_root`."""
     basename = Path(cand.filename.replace("\\", "/")).name
+    cand_parts = [p for p in cand.filename.replace("\\", "/").split("/") if p]
+    parent_want = cand_parts[-2].casefold() if len(cand_parts) >= 2 else ""
+    size_want = int(getattr(cand, "size", 0) or 0)
+
+    def _pick_matching_hit(hits: list[Path], *, require_size: bool = False) -> Path | None:
+        if not hits:
+            return None
+        scored: list[tuple[int, int, int, Path]] = []
+        for h in hits:
+            try:
+                st = h.stat()
+            except OSError:
+                continue
+            if require_size and st.st_size < max(1024, int(size_want * 0.9)):
+                continue
+            parent_match = 1 if (parent_want and h.parent.name.casefold() == parent_want) else 0
+            if size_want > 0:
+                size_diff = abs(st.st_size - size_want)
+                size_ok = 1 if size_diff <= max(4096, int(size_want * 0.05)) else 0
+            else:
+                size_diff = 0
+                size_ok = 1
+            scored.append((parent_match, size_ok, -size_diff, h))
+        if not scored:
+            return None
+        scored.sort(key=lambda x: (x[0], x[1], x[2]), reverse=True)
+        best_pm, best_sok, _, best_h = scored[0]
+        if len(scored) > 1 and best_pm == 0 and best_sok == 0:
+            return None
+        return best_h
+
     t0 = time.monotonic()
     while time.monotonic() - t0 <= timeout_s:
         dls = slskd.downloads()
@@ -379,15 +455,15 @@ def _wait_for_slskd_file(slskd, cand, dl_root: Path, timeout_s: float = 60.0, po
                     if "Completed" in state and "Succeeded" in state:
                         if f.get("localPath") and Path(f["localPath"]).exists():
                             return Path(f["localPath"])
-                        hits = list(dl_root.rglob(basename))
-                        if hits:
-                            return hits[0]
+                        hit = _pick_matching_hit(list(dl_root.rglob(basename)), require_size=False)
+                        if hit is not None:
+                            return hit
                     elif any(bad in state for bad in ("Errored", "Rejected", "Cancelled", "TimedOut")):
                         return None
         # also check direct file presence (useful when slskd writes directly into dl_root)
-        hits = list(dl_root.rglob(basename))
-        if hits and hits[0].stat().st_size >= max(1024, int(cand.size * 0.9)):
-            return hits[0]
+        hit = _pick_matching_hit(list(dl_root.rglob(basename)), require_size=True)
+        if hit is not None:
+            return hit
         if poll_s > 0:
             time.sleep(poll_s)
         else:

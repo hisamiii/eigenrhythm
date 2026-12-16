@@ -3602,13 +3602,24 @@ def evaluate_stage2_cf_val(
     *,
     device: torch.device,
     amp_dtype: torch.dtype | None = None,
+    ema: CFOnlyModelEMA | None = None,
+    use_ema: bool = False,
 ) -> dict[str, float]:
-    """Evaluate held-out Stage-2 CF validation loss + retrieval (`val_r@10`, `val_mrr`) cleanly."""
+    """Evaluate held-out Stage-2 CF validation loss + retrieval (`val_r@10`, `val_mrr`) cleanly.
+
+    When `ema` is provided and `use_ema=True`, temporarily swaps EMA shadow weights onto the
+    model during evaluation and restores live training weights in `finally`.
+    """
     if not val_batches:
         return {}
     raw = getattr(model, "_orig_mod", model)
     was_train = raw.training
     raw.eval()
+    saved_live: dict[str, torch.Tensor] | None = None
+    if use_ema and ema is not None and getattr(ema, "shadow", None):
+        params = dict(raw.named_parameters())
+        saved_live = {k: params[k].detach().clone() for k in ema.shadow if k in params}
+        ema.copy_to(raw)
     use_amp = amp_dtype is not None and device.type in ("cuda", "tpu", "xla")
     amp_dev = amp_device_type(device)
 
@@ -3649,6 +3660,11 @@ def evaluate_stage2_cf_val(
             idx_a_all.append(vb["local_a"].detach().long().cpu())
             idx_b_all.append(vb["local_b"].detach().long().cpu())
     finally:
+        if saved_live is not None:
+            params = dict(raw.named_parameters())
+            for k, orig in saved_live.items():
+                if k in params:
+                    params[k].copy_(orig)
         if was_train:
             raw.train()
 
@@ -4872,17 +4888,30 @@ def sync_stage2_pack_from_hf(
 
 
 def validate_hf_ckpt_prefix(version: str | None, hf_ckpt_prefix: str | None) -> str:
-    """Normalize and enforce strict HF checkpoint namespace isolation between `v2.1` and `v2.2`."""
+    """Normalize and enforce symmetric HF checkpoint namespace isolation between `v2.1` and `v2.2`."""
+    import posixpath
+
     ver = normalize_encoder_version(version)
-    raw = str(hf_ckpt_prefix or "").strip().strip("/")
-    if not raw:
+    raw = str(hf_ckpt_prefix or "").strip()
+    if not raw or "\\" in raw or any(ord(ch) < 32 for ch in raw):
+        raise ValueError(f"Invalid hf_ckpt_prefix {hf_ckpt_prefix!r}: must be a clean POSIX path prefix")
+    parts = [p for p in raw.strip("/").split("/") if p]
+    if not parts or any(p in (".", "..") for p in parts):
+        raise ValueError(f"Invalid hf_ckpt_prefix {hf_ckpt_prefix!r}: path traversal segments are forbidden")
+    norm = posixpath.normpath("/".join(parts)).strip("/")
+    if not norm or norm.startswith(".."):
         raise ValueError("hf_ckpt_prefix must be a non-empty path prefix")
-    if ver == "v2.2" and (raw == "wave3_v2_checkpoints" or raw.startswith("wave3_v2_checkpoints/")):
+    if ver == "v2.2" and (norm == "wave3_v2_checkpoints" or norm.startswith("wave3_v2_checkpoints/")):
         raise ValueError(
             "Namespace isolation violation: encoder v2.2 MUST NOT write to legacy 'wave3_v2_checkpoints' "
-            f"(or subpath {raw!r}); use 'wave3_v22_checkpoints'."
+            f"(or subpath {norm!r}); use 'wave3_v22_checkpoints'."
         )
-    return raw
+    if ver == "v2.1" and (norm == "wave3_v22_checkpoints" or norm.startswith("wave3_v22_checkpoints/")):
+        raise ValueError(
+            "Namespace isolation violation: encoder v2.1 MUST NOT write to v2.2 'wave3_v22_checkpoints' "
+            f"(or subpath {norm!r}); use 'wave3_v2_checkpoints'."
+        )
+    return norm
 
 
 def push_checkpoint_to_hf(
@@ -5297,6 +5326,7 @@ class TrainV2Config:
     stage2_cache_max_ram_gb: float = 24.0
     stage2_lr_schedule: str = "wsd"  # "wsd" (v2.1) | "cosine" (v2.2)
     stage2_ema_decay: float = 0.0  # 0.0 (disabled in v2.1) | 0.999 (CF-only EMA in v2.2)
+    stage2_val_use_ema: bool = True
     stage2_val_frac: float = 0.0  # 0.0 (v2.1) | 0.08 (disjoint held-out CF val in v2.2)
     stage2_val_every_steps: int = 1000
     stage2_source_weights: dict[int, float] | None = None
@@ -5960,6 +5990,8 @@ def run_production_training(
     stage1_history: list[dict[str, Any]] = []
     stage2_history: list[dict[str, Any]] = []
     stage2_val_history: list[dict[str, Any]] = []
+    stage2_best_step: int | None = None
+    stage2_best_val: dict[str, Any] = {}
     val_s2: dict[str, float] = {}
     stage2_split_info: dict[str, Any] = {"enabled": False}
     stage2_frozen_cache_info: dict[str, Any] = {"enabled": False}
@@ -7090,6 +7122,72 @@ def run_production_training(
         B_s2 = min(B, s2_train_ds.n_tracks)
         amp_dt = torch.bfloat16 if device.type in ("cuda", "tpu", "xla") else None
         s2_val_batches: list[dict[str, Any]] = []
+        best_val_s2_key: tuple[float, float] | None = None
+        stage2_best_step: int | None = None
+        stage2_best_val: dict[str, Any] = {}
+
+        def _val_s2_selection_key(vm: dict[str, Any]) -> tuple[float, float] | None:
+            if not vm:
+                return None
+            mrr = float(vm.get("val_mrr", float("nan")))
+            r10 = float(vm.get("val_r@10", float("nan")))
+            loss_s = float(vm.get("val_loss_siglip", float("nan")))
+            if math.isfinite(mrr):
+                return (mrr, -loss_s if math.isfinite(loss_s) else 0.0)
+            if math.isfinite(r10):
+                return (r10, -loss_s if math.isfinite(loss_s) else 0.0)
+            if math.isfinite(loss_s):
+                return (-loss_s, 0.0)
+            return None
+
+        def _maybe_save_stage2_best(vm: dict[str, Any], step_n: int, *, use_ema_weights: bool) -> None:
+            nonlocal best_val_s2_key, stage2_best_step, stage2_best_val
+            sel = _val_s2_selection_key(vm)
+            if sel is None or (best_val_s2_key is not None and sel <= best_val_s2_key):
+                return
+            best_val_s2_key = sel
+            stage2_best_step = int(step_n)
+            stage2_best_val = dict(vm)
+            raw_m = getattr(model, "_orig_mod", model)
+            saved_live: dict[str, torch.Tensor] | None = None
+            if use_ema_weights and ema_s2 is not None and getattr(ema_s2, "shadow", None):
+                p_map = dict(raw_m.named_parameters())
+                saved_live = {k: p_map[k].detach().clone() for k in ema_s2.shadow if k in p_map}
+                ema_s2.copy_to(raw_m)
+            try:
+                cp_best = save_v2_checkpoint(
+                    work_d / "stage2_best.pt",
+                    model=model,
+                    optimizer=opt2,
+                    scheduler=sched2,
+                    criterion=crit2,
+                    ema=ema_s2,
+                    step=int(step_n),
+                    stage="stage2",
+                    extra={
+                        "stage2_init": stage2_init_info,
+                        "stage2_val": vm,
+                        "stage2_best_step": int(step_n),
+                        "ema_applied": bool(use_ema_weights and ema_s2 is not None),
+                    },
+                )
+            finally:
+                if saved_live is not None:
+                    with torch.no_grad():
+                        p_map = dict(raw_m.named_parameters())
+                        for k, orig in saved_live.items():
+                            p_map[k].copy_(orig)
+            log.info(
+                "STAGE2_BEST saved at step=%d (val_mrr=%.4f val_r@10=%.4f val_loss_siglip=%.4f ema=%s)",
+                int(step_n),
+                float(vm.get("val_mrr", float("nan"))),
+                float(vm.get("val_r@10", float("nan"))),
+                float(vm.get("val_loss_siglip", float("nan"))),
+                bool(use_ema_weights and ema_s2 is not None),
+            )
+            if tcfg.push_checkpoints_to_hf:
+                push_checkpoint_to_hf(cp_best, tcfg.hf_repo, ckpt_prefix, version=ver)
+
         s2_t0 = time.perf_counter()
         s2_log_t0 = s2_t0
         s2_log_steps = 0
@@ -7215,16 +7313,22 @@ def run_production_training(
                     and int(tcfg.stage2_val_every_steps) > 0
                     and (s2_step_num % int(tcfg.stage2_val_every_steps) == 0 or s2_step_num == int(tcfg.total_steps_stage2))
                 ):
-                    val_s2 = evaluate_stage2_cf_val(model, crit2, s2_val_batches, device=device, amp_dtype=amp_dt)
+                    use_ema_val = bool(tcfg.stage2_val_use_ema and ema_s2 is not None)
+                    val_s2 = evaluate_stage2_cf_val(
+                        model, crit2, s2_val_batches, device=device, amp_dtype=amp_dt,
+                        ema=ema_s2, use_ema=use_ema_val,
+                    )
                     log.info(
-                        "STAGE2_VAL step=%d/%d val_loss_siglip=%.4f val_r@10=%.4f val_mrr=%.4f",
+                        "STAGE2_VAL step=%d/%d val_loss_siglip=%.4f val_r@10=%.4f val_mrr=%.4f ema=%s",
                         s2_step_num,
                         int(tcfg.total_steps_stage2),
                         float(val_s2.get("val_loss_siglip", float("nan"))),
                         float(val_s2.get("val_r@10", float("nan"))),
                         float(val_s2.get("val_mrr", float("nan"))),
+                        use_ema_val,
                     )
-                    stage2_val_history.append({"step": s2_step_num, **val_s2})
+                    stage2_val_history.append({"step": s2_step_num, "ema_eval": use_ema_val, **val_s2})
+                    _maybe_save_stage2_best(val_s2, s2_step_num, use_ema_weights=use_ema_val)
                 if int(tcfg.ckpt_every_steps) > 0 and s2_step_num % int(tcfg.ckpt_every_steps) == 0:
                     if s2_loss_accum is not None:
                         if not bool(torch.isfinite(s2_loss_accum).item()):
@@ -7364,16 +7468,22 @@ def run_production_training(
                         and int(tcfg.stage2_val_every_steps) > 0
                         and (s2_step_num % int(tcfg.stage2_val_every_steps) == 0 or s2_step_num == int(tcfg.total_steps_stage2))
                     ):
-                        val_s2 = evaluate_stage2_cf_val(model, crit2, s2_val_batches, device=device, amp_dtype=amp_dt)
+                        use_ema_val = bool(tcfg.stage2_val_use_ema and ema_s2 is not None)
+                        val_s2 = evaluate_stage2_cf_val(
+                            model, crit2, s2_val_batches, device=device, amp_dtype=amp_dt,
+                            ema=ema_s2, use_ema=use_ema_val,
+                        )
                         log.info(
-                            "STAGE2_VAL step=%d/%d val_loss_siglip=%.4f val_r@10=%.4f val_mrr=%.4f",
+                            "STAGE2_VAL step=%d/%d val_loss_siglip=%.4f val_r@10=%.4f val_mrr=%.4f ema=%s",
                             s2_step_num,
                             int(tcfg.total_steps_stage2),
                             float(val_s2.get("val_loss_siglip", float("nan"))),
                             float(val_s2.get("val_r@10", float("nan"))),
                             float(val_s2.get("val_mrr", float("nan"))),
+                            use_ema_val,
                         )
-                        stage2_val_history.append({"step": s2_step_num, **val_s2})
+                        stage2_val_history.append({"step": s2_step_num, "ema_eval": use_ema_val, **val_s2})
+                        _maybe_save_stage2_best(val_s2, s2_step_num, use_ema_weights=use_ema_val)
                     if int(tcfg.ckpt_every_steps) > 0 and s2_step_num % int(tcfg.ckpt_every_steps) == 0:
                         cp2 = save_v2_checkpoint(
                             work_d / f"stage2_step_{s2_step_num:06d}.pt",
@@ -7400,6 +7510,7 @@ def run_production_training(
             if s2_val_batches:
                 val_s2 = evaluate_stage2_cf_val(model, crit2, s2_val_batches, device=device, amp_dtype=amp_dt)
                 stage2_val_history.append({"step": int(tcfg.total_steps_stage2), "ema_applied": True, **val_s2})
+                _maybe_save_stage2_best(val_s2, int(tcfg.total_steps_stage2), use_ema_weights=False)
 
         invariance_diffs = verify_stage2_acoustic_invariance(model, s1_before, f_probe, a_probe)
         log.info("STAGE2 DONE in %.1fm (%.1fs), last_loss=%.4f, invariance=%s", stage2_wall_s / 60.0, stage2_wall_s, float(last_s2.get("loss_total", float("nan"))), invariance_diffs)
@@ -7453,6 +7564,8 @@ def run_production_training(
         "stage2_wall_s": stage2_wall_s,
         "stage2_last": last_s2,
         "stage2_val": val_s2,
+        "stage2_best_step": stage2_best_step if tcfg.stage in ("stage2", "both") else None,
+        "stage2_best_val": stage2_best_val if tcfg.stage in ("stage2", "both") else {},
         "stage2_val_history": stage2_val_history,
         "stage2_history": stage2_history,
         "stage2_invariance_diffs": invariance_diffs,
@@ -7525,6 +7638,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--stage2-cache-max-ram-gb", type=float, default=24.0)
     p.add_argument("--stage2-lr-schedule", choices=("wsd", "cosine"), default=None)
     p.add_argument("--stage2-ema-decay", type=float, default=None)
+    p.add_argument("--stage2-val-use-ema", dest="stage2_val_use_ema", action="store_true", default=True)
+    p.add_argument("--no-stage2-val-use-ema", dest="stage2_val_use_ema", action="store_false")
     p.add_argument("--stage2-val-frac", type=float, default=None)
     p.add_argument("--stage2-val-every-steps", type=int, default=1000)
     p.add_argument("--stage2-source-weights", default=None, help="Comma-separated source_id:weight pairs, e.g. '0:0.6,1:0.25,2:0.15'")
@@ -7617,6 +7732,7 @@ def _train_cfg_from_args(args: argparse.Namespace) -> TrainV2Config:
         stage2_cache_max_ram_gb=args.stage2_cache_max_ram_gb,
         stage2_lr_schedule=args.stage2_lr_schedule if args.stage2_lr_schedule is not None else base.stage2_lr_schedule,
         stage2_ema_decay=args.stage2_ema_decay if args.stage2_ema_decay is not None else base.stage2_ema_decay,
+        stage2_val_use_ema=bool(args.stage2_val_use_ema),
         stage2_val_frac=args.stage2_val_frac if args.stage2_val_frac is not None else base.stage2_val_frac,
         stage2_val_every_steps=args.stage2_val_every_steps,
         stage2_source_weights=_parse_source_weights_spec(args.stage2_source_weights),
