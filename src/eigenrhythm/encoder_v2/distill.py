@@ -1668,9 +1668,10 @@ class Stage1LoudnessEQAugment(nn.Module):
         a3 = torch.clamp(af[:, :, 3] * stereo_w.view(B, 1), 0.0, 1.0) if stereo_w is not None else af[:, :, 3]
         a_out = torch.stack([a0, a1, a2, a3], dim=-1).to(dtype=aux_stats.dtype)
 
-        # Standard 240-channel fast functional path (single Inductor fused graph, zero full-tensor clone!)
+        # Standard 240-channel fast functional path (single cat, zero fp32 bloat when feats is bf16/fp16)
         if C == 240:
-            ff = feats.float()
+            f_dt = feats.dtype
+            ff = feats
             f_mid = ff[:, 0:96, :]
             f_side = ff[:, 96:144, :]
             f_cqt = ff[:, 144:228, :]
@@ -1679,39 +1680,38 @@ class Stage1LoudnessEQAugment(nn.Module):
             f_e2 = ff[:, 232:233, :]
             f_band = ff[:, 233:237, :]
             f_e7 = ff[:, 237:238, :]
-            f_e8 = ff[:, 238:239, :]
-            f_e9 = ff[:, 239:240, :]
+            f_e89 = ff[:, 238:240, :]
 
             # Preserve exact mono zero-gate on side_mel (96:144)
-            side_active = (f_side.abs().amax(dim=(1, 2)) > 1e-6).float().view(B, 1, 1)
+            side_active = (f_side.abs().amax(dim=(1, 2)) > 1e-6).to(dtype=f_dt).view(B, 1, 1)
 
             if tilt_scale is not None:
-                f_mid = f_mid + tilt_scale * self._ramp_mid.to(device=device)
-                f_side = f_side + (tilt_scale * side_active) * self._ramp_side.to(device=device)
-                f_cqt = f_cqt + tilt_scale * self._ramp_cqt.to(device=device)
-                f_band = f_band + tilt_scale * self._ramp_band.to(device=device)
+                ts = tilt_scale.to(dtype=f_dt)
+                f_mid = f_mid + ts * self._ramp_mid.to(device=device, dtype=f_dt)
+                f_side = f_side + (ts * side_active) * self._ramp_side.to(device=device, dtype=f_dt)
+                f_cqt = f_cqt + ts * self._ramp_cqt.to(device=device, dtype=f_dt)
+                f_band = f_band + ts * self._ramp_band.to(device=device, dtype=f_dt)
 
             if stereo_w is not None:
-                sw_v = stereo_w.view(B, 1, 1)
+                sw_v = stereo_w.to(dtype=f_dt).view(B, 1, 1)
                 f_side = f_side * sw_v
-                f_e8 = f_e8 * sw_v
-                f_e9 = f_e9 * sw_v
+                f_e89 = f_e89 * sw_v
                 # Re-gate side_active AFTER mono fold-down so mono-folded tracks stay strictly zero on side_mel
-                side_active = side_active * (stereo_w > 0.0).float().view(B, 1, 1)
+                side_active = side_active * (stereo_w > 0.0).to(dtype=f_dt).view(B, 1, 1)
 
             if crest_delta is not None:
-                f_e1 = f_e1 + crest_delta.view(B, 1, 1)
+                f_e1 = f_e1 + crest_delta.to(dtype=f_dt).view(B, 1, 1)
 
             if n_scale is not None:
-                noise = torch.randn((B, 228, T_len), generator=generator, device=gen_dev, dtype=torch.float32)
+                ns = n_scale.to(dtype=f_dt)
+                noise = torch.randn((B, 228, T_len), generator=generator, device=gen_dev, dtype=f_dt)
                 if noise.device != device:
                     noise = noise.to(device=device)
-                f_mid = f_mid + noise[:, 0:96, :] * n_scale
-                f_side = f_side + noise[:, 96:144, :] * (n_scale * side_active)
-                f_cqt = f_cqt + noise[:, 144:228, :] * n_scale
-            f_spec = torch.cat([f_mid, f_side, f_cqt], dim=1)
+                f_mid = f_mid + noise[:, 0:96, :] * ns
+                f_side = f_side + noise[:, 96:144, :] * (ns * side_active)
+                f_cqt = f_cqt + noise[:, 144:228, :] * ns
 
-            f_out = torch.cat([f_spec, f_e0, f_e1, f_e2, f_band, f_e7, f_e8, f_e9], dim=1).to(dtype=feats.dtype)
+            f_out = torch.cat([f_mid, f_side, f_cqt, f_e0, f_e1, f_e2, f_band, f_e7, f_e89], dim=1)
         else:
             f_out_f = feats.float().clone()
             side_active = (f_out_f[:, 96:144, :].abs().amax(dim=(1, 2)) > 1e-6).float().view(B, 1, 1) if C >= 144 else None

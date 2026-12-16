@@ -158,6 +158,8 @@ GPU_PEAK_BF16_TFLOPS: dict[str, float] = {
     "L40S": 362.0,
     "A100": 312.0,
     "L4": 121.0,
+    "RADEON 8060S": 59.392,
+    "8060S": 59.392,
     "TPU V6E": 918.0,
     "V6E1": 918.0,
     "TRILLIUM": 918.0,
@@ -4922,6 +4924,7 @@ def push_checkpoint_to_hf(
     hf_ckpt_prefix: str,
     *,
     version: str | None = None,
+    remote_name: str | None = None,
 ) -> str:
     """Incrementally push a saved checkpoint to `<hf_repo>/<hf_ckpt_prefix>/<name>` with namespace guard."""
     from huggingface_hub import HfApi
@@ -4934,10 +4937,216 @@ def push_checkpoint_to_hf(
     if not norm_prefix:
         raise ValueError("hf_ckpt_prefix must be non-empty")
     p = Path(ckpt_path)
-    remote = f"{norm_prefix}/{p.name}"
+    target_name = str(remote_name).strip() if remote_name else p.name
+    remote = f"{norm_prefix}/{target_name}"
     api = HfApi()
     api.upload_file(path_or_fileobj=str(p), path_in_repo=remote, repo_id=hf_repo, repo_type="dataset")
     return remote
+
+
+class AsyncHFCheckpointUploader:
+    """Bounded background HF checkpoint uploader with atomic local staging & explicit error surfacing.
+
+    Eliminates 10-12 min blocking HF upload stalls every `ckpt_every_steps` during TPU/GPU training:
+    - Enforces `validate_hf_ckpt_prefix` synchronously on init & submit (fail-closed namespace guard).
+    - Bounded backpressure (`max_in_flight=1` by default): at most `max_in_flight` uploads run
+      concurrently; if a prior upload is still running when the next checkpoint arrives, `submit()`
+      waits cleanly rather than piling up unbounded uploads or disk usage.
+    - Atomic local staging snapshot (zero-copy `os.link` with `shutil.copy2` fallback) into a private
+      staging directory so mutable targets (`stage2_best.pt`, `training_metrics.json`) can be safely
+      overwritten by training while an older snapshot is uploading.
+    - Explicit error surfacing: any background upload failure is captured and re-raised on the next
+      `submit()`, `check_error()`, `wait()`, or `close(raise_on_error=True)`.
+    - Bounded local disk cleanup: keeps at most `keep_local_step_ckpts` most recent local intermediate
+      step checkpoints (`is_step_ckpt=True`) per stage prefix after upload completes.
+    """
+
+    def __init__(
+        self,
+        *,
+        hf_repo: str,
+        hf_ckpt_prefix: str,
+        version: str | None = None,
+        staging_dir: str | Path | None = None,
+        max_in_flight: int = 1,
+        keep_local_step_ckpts: int = 2,
+        upload_fn: Callable[..., str] | None = None,
+    ):
+        self.hf_repo = str(hf_repo)
+        self.version = version
+        self.hf_ckpt_prefix = (
+            validate_hf_ckpt_prefix(version, hf_ckpt_prefix)
+            if version is not None
+            else str(hf_ckpt_prefix or "").strip().strip("/")
+        )
+        if not self.hf_ckpt_prefix:
+            raise ValueError("hf_ckpt_prefix must be non-empty")
+        self.max_in_flight = max(1, int(max_in_flight))
+        self.keep_local_step_ckpts = max(0, int(keep_local_step_ckpts))
+        self._staging_dir = Path(staging_dir) if staging_dir is not None else None
+        self._upload_fn = upload_fn or push_checkpoint_to_hf
+
+        self._sem = threading.Semaphore(self.max_in_flight)
+        self._queue: queue.Queue[dict[str, Any] | None] = queue.Queue()
+        self._lock = threading.Lock()
+        self._error: BaseException | None = None
+        self._error_remote: str | None = None
+        self._closed = False
+        self._seq = 0
+        self._completed: list[str] = []
+        self._step_ckpts_by_prefix: dict[str, list[Path]] = {}
+        self._worker = threading.Thread(
+            target=self._run_loop,
+            name="async-hf-ckpt-uploader",
+            daemon=True,
+        )
+        self._worker.start()
+
+    def _stage_file(self, src: Path, seq: int) -> Path:
+        st_dir = self._staging_dir if self._staging_dir is not None else (src.parent / ".hf_upload_staging")
+        st_dir.mkdir(parents=True, exist_ok=True)
+        staged = st_dir / f"{seq:06d}_{os.getpid()}_{src.name}"
+        try:
+            os.link(src, staged)
+        except OSError:
+            shutil.copy2(src, staged)
+        return staged
+
+    def _prune_local_step_ckpts(self, src: Path) -> None:
+        if self.keep_local_step_ckpts <= 0:
+            return
+        name = src.name
+        m = re.match(r"^(stage\d+_step_)\d+\.pt$", name)
+        if not m:
+            return
+        group_key = f"{src.parent}::{m.group(1)}"
+        with self._lock:
+            hist = self._step_ckpts_by_prefix.setdefault(group_key, [])
+            if src not in hist:
+                hist.append(src)
+            while len(hist) > self.keep_local_step_ckpts:
+                old = hist.pop(0)
+                try:
+                    if old.exists():
+                        old.unlink()
+                except OSError as exc:
+                    log.warning("AsyncHFCheckpointUploader: failed to prune old local ckpt %s: %s", old, exc)
+
+    def _run_loop(self) -> None:
+        while True:
+            item = self._queue.get()
+            if item is None:
+                self._queue.task_done()
+                return
+            staged_path: Path = item["staged_path"]
+            src_path: Path = item["src_path"]
+            remote_name: str = item["remote_name"]
+            is_step_ckpt: bool = bool(item["is_step_ckpt"])
+            try:
+                t0 = time.perf_counter()
+                remote = self._upload_fn(
+                    staged_path,
+                    self.hf_repo,
+                    self.hf_ckpt_prefix,
+                    version=self.version,
+                    remote_name=remote_name,
+                )
+                dt = time.perf_counter() - t0
+                with self._lock:
+                    self._completed.append(str(remote))
+                log.info("HF_ASYNC_PUSH done: %s (%.1fs)", remote, dt)
+                if is_step_ckpt:
+                    self._prune_local_step_ckpts(src_path)
+            except BaseException as exc:  # noqa: BLE001
+                log.error("HF_ASYNC_PUSH FAILED for %s: %s", remote_name, exc)
+                with self._lock:
+                    if self._error is None:
+                        self._error = exc
+                        self._error_remote = remote_name
+            finally:
+                try:
+                    if staged_path.exists():
+                        staged_path.unlink()
+                except OSError:
+                    pass
+                self._sem.release()
+                self._queue.task_done()
+
+    def check_error(self) -> None:
+        """Raise immediately if any prior background upload failed."""
+        with self._lock:
+            err = self._error
+            rem = self._error_remote
+        if err is not None:
+            raise RuntimeError(f"Async HF checkpoint upload failed for {rem!r}: {err}") from err
+
+    def submit(
+        self,
+        ckpt_path: str | Path,
+        *,
+        remote_name: str | None = None,
+        is_step_ckpt: bool = False,
+    ) -> str:
+        """Stage `ckpt_path` atomically and enqueue for background upload (with bounded backpressure)."""
+        if self._closed:
+            raise RuntimeError("Cannot submit to a closed AsyncHFCheckpointUploader")
+        self.check_error()
+        src = Path(ckpt_path)
+        if not src.is_file():
+            raise FileNotFoundError(f"Checkpoint file does not exist for async HF push: {src}")
+        target_name = str(remote_name).strip() if remote_name else src.name
+        # Acquire backpressure slot BEFORE staging so disk staging stays bounded to max_in_flight
+        self._sem.acquire()
+        try:
+            self.check_error()
+            with self._lock:
+                self._seq += 1
+                seq = self._seq
+            staged = self._stage_file(src, seq)
+        except BaseException:
+            self._sem.release()
+            raise
+        self._queue.put(
+            {
+                "src_path": src,
+                "staged_path": staged,
+                "remote_name": target_name,
+                "is_step_ckpt": bool(is_step_ckpt),
+            }
+        )
+        return f"{self.hf_ckpt_prefix}/{target_name}"
+
+    def wait(self, *, raise_on_error: bool = True) -> list[str]:
+        """Block until all currently queued uploads finish, optionally surfacing any error."""
+        self._queue.join()
+        if raise_on_error:
+            self.check_error()
+        with self._lock:
+            return list(self._completed)
+
+    def close(self, *, raise_on_error: bool = True) -> list[str]:
+        """Drain all queued uploads, join the worker thread, clean up staging dir, and check errors."""
+        if not self._closed:
+            self._closed = True
+            self._queue.put(None)
+            self._queue.join()
+            self._worker.join(timeout=30.0)
+            if self._staging_dir is not None and self._staging_dir.is_dir():
+                try:
+                    self._staging_dir.rmdir()
+                except OSError:
+                    pass
+        if raise_on_error:
+            self.check_error()
+        with self._lock:
+            return list(self._completed)
+
+    def __enter__(self) -> AsyncHFCheckpointUploader:
+        return self
+
+    def __exit__(self, exc_type: Any, _exc_val: Any, _exc_tb: Any) -> None:
+        # Don't mask an active training exception, but always drain cleanly
+        self.close(raise_on_error=(exc_type is None))
 
 
 # ---------------------------------------------------------------------------
@@ -5193,14 +5402,26 @@ def run_preflight_gate(
             seq_len=seq_len,
             active_drop_ratio=raw_model.drop_ratio,
             stage=stage,
+            include_grad_checkpoint_recompute=False,
         )
+        step_hw_flops = estimate_encoder_v2_base_step_flops(
+            raw_model.cfg,
+            batch_size=batch_size,
+            seq_len=seq_len,
+            active_drop_ratio=raw_model.drop_ratio,
+            stage=stage,
+            include_grad_checkpoint_recompute=True,
+        )
+        step_recompute_flops = max(0.0, step_hw_flops - step_flops)
         achieved_tflops = (float(n_steps) * step_flops) / (elapsed_s * 1e12)
+        achieved_hw_tflops = (float(n_steps) * step_hw_flops) / (elapsed_s * 1e12)
         peak_tflops = (
             float(pfc.peak_tflops_override)
             if pfc.peak_tflops_override is not None
             else get_gpu_peak_tflops(gpu_name, use_fp8=use_fp8)
         )
         measured_mfu_pct = 100.0 * achieved_tflops / max(peak_tflops, 1e-9)
+        measured_hw_mfu_pct = 100.0 * achieved_hw_tflops / max(peak_tflops, 1e-9)
         mfu_ok = measured_mfu_pct >= float(pfc.min_mfu_pct)
         report["checks"]["mfu_gate"] = {
             "passed": mfu_ok,
@@ -5208,9 +5429,13 @@ def run_preflight_gate(
             "elapsed_s": round(elapsed_s, 4),
             "ms_per_step": round(1000.0 * elapsed_s / max(1, n_steps), 2),
             "step_tflops_est": round(step_flops / 1e12, 6),
+            "step_recompute_tflops_est": round(step_recompute_flops / 1e12, 6),
+            "step_hw_tflops_est": round(step_hw_flops / 1e12, 6),
             "achieved_tflops": round(achieved_tflops, 4),
+            "achieved_hw_tflops": round(achieved_hw_tflops, 4),
             "peak_tflops": round(peak_tflops, 4),
             "measured_mfu_pct": round(measured_mfu_pct, 3),
+            "measured_hw_mfu_pct": round(measured_hw_mfu_pct, 3),
             "min_mfu_pct": float(pfc.min_mfu_pct),
         }
         if not mfu_ok:
@@ -5262,6 +5487,8 @@ class TrainV2Config:
     ram_slab_swap_steps: int = 1000
     ram_slab_block_size: int = 256
     grad_checkpoint: bool = False
+    grad_checkpoint_every: int = 1
+    mxu_align_tokens: int = 0
     num_workers: int = 8
     prefetch_factor: int = 4
     hf_repo: str = "hisamiii/eigenrhythm-cache"
@@ -5347,6 +5574,8 @@ class TrainV2Config:
     ckpt_every_steps: int = 1000
     push_checkpoints_to_hf: bool = True
     push_stage1_ckpt_to_hf: bool = True
+    async_hf_push: bool = True
+    keep_local_step_ckpts: int = 2
     resume_from: str | None = None
     seed: int = 7
 
@@ -5543,6 +5772,8 @@ def build_model_from_train_cfg(tcfg: TrainV2Config, *, model_cfg: EncoderV2BaseC
                 f"Unknown model_preset {tcfg.model_preset!r}; expected one of ('base', '25m', '125m', '250m')"
             )
     cfg.grad_checkpoint = bool(tcfg.grad_checkpoint)
+    cfg.grad_checkpoint_every = max(1, int(tcfg.grad_checkpoint_every))
+    cfg.mxu_align_tokens = max(0, int(tcfg.mxu_align_tokens))
     return EncoderV2Base(cfg)
 
 
@@ -6007,6 +6238,26 @@ def run_production_training(
     n_val_s1_actual: int | None = None
     B = int(micro_bs)
     ema: UnwrappedModelEMA | None = None
+    hf_uploader: AsyncHFCheckpointUploader | None = (
+        AsyncHFCheckpointUploader(
+            hf_repo=tcfg.hf_repo,
+            hf_ckpt_prefix=ckpt_prefix,
+            version=ver,
+            staging_dir=work_d / ".hf_upload_staging",
+            max_in_flight=1,
+            keep_local_step_ckpts=int(tcfg.keep_local_step_ckpts),
+        )
+        if (tcfg.push_checkpoints_to_hf and tcfg.async_hf_push)
+        else None
+    )
+
+    def _enqueue_hf_push(path: str | Path, *, is_step_ckpt: bool = False) -> None:
+        if not tcfg.push_checkpoints_to_hf:
+            return
+        if hf_uploader is not None:
+            hf_uploader.submit(path, is_step_ckpt=is_step_ckpt)
+        else:
+            push_checkpoint_to_hf(path, tcfg.hf_repo, ckpt_prefix, version=ver)
 
     # =========================================================================
     # STAGE 1 (STRICTLY SKIPPED WHEN `--stage stage2` IS SELECTED!)
@@ -6298,7 +6549,7 @@ def run_production_training(
                 "n_val_held_out": len(val_s1_indices),
             }
             if tcfg.push_checkpoints_to_hf:
-                push_checkpoint_to_hf(whitener_path, tcfg.hf_repo, ckpt_prefix, version=ver)
+                _enqueue_hf_push(whitener_path)
 
         whitener_dev_cache: dict[tuple[str, str], Any] = {}
 
@@ -6688,7 +6939,7 @@ def run_production_training(
                 "xla" if device.type == "xla" else (compile_info.get("mode") if compile_info.get("enabled") else "eager"),
             )
             if tcfg.push_checkpoints_to_hf and (work_d / "preflight_report.json").is_file():
-                push_checkpoint_to_hf(work_d / "preflight_report.json", tcfg.hf_repo, ckpt_prefix, version=ver)
+                _enqueue_hf_push(work_d / "preflight_report.json")
 
             # Stage-1 training loop (zero-sync on non-log steps + fused compiled aug+model+loss!)
             s1_t0 = time.perf_counter()
@@ -6787,7 +7038,7 @@ def run_production_training(
                         extra=ckpt_extra,
                     )
                     if tcfg.push_checkpoints_to_hf and tcfg.push_stage1_ckpt_to_hf:
-                        push_checkpoint_to_hf(cp, tcfg.hf_repo, ckpt_prefix, version=ver)
+                        _enqueue_hf_push(cp, is_step_ckpt=True)
             if s1_loss_accum is not None and not bool(torch.isfinite(s1_loss_accum).item()):
                 raise RuntimeError("Non-finite Stage-1 loss detected at end of Stage-1 loop")
         finally:
@@ -6867,7 +7118,9 @@ def run_production_training(
             extra={**whitener_extra, "val_s1": val_s1},
         )
         if tcfg.push_checkpoints_to_hf and tcfg.push_stage1_ckpt_to_hf:
-            push_checkpoint_to_hf(s1_final, tcfg.hf_repo, ckpt_prefix, version=ver)
+            _enqueue_hf_push(s1_final)
+            if hf_uploader is not None:
+                hf_uploader.wait(raise_on_error=True)
 
         # Free Stage-1 teacher shards (~3.9 GiB) before Stage-2 starts so low-RAM TPU VMs have max headroom
         del shard_index
@@ -7204,7 +7457,7 @@ def run_production_training(
                 ema_flag,
             )
             if tcfg.push_checkpoints_to_hf:
-                push_checkpoint_to_hf(cp_best, tcfg.hf_repo, ckpt_prefix, version=ver)
+                _enqueue_hf_push(cp_best)
 
         s2_t0 = time.perf_counter()
         s2_log_t0 = s2_t0
@@ -7364,7 +7617,7 @@ def run_production_training(
                         extra={"stage2_init": stage2_init_info, "stage2_val": val_s2},
                     )
                     if tcfg.push_checkpoints_to_hf:
-                        push_checkpoint_to_hf(cp2, tcfg.hf_repo, ckpt_prefix, version=ver)
+                        _enqueue_hf_push(cp2, is_step_ckpt=True)
             if s2_loss_accum is not None and not bool(torch.isfinite(s2_loss_accum).item()):
                 raise RuntimeError("Non-finite Stage-2 loss detected at end of Stage-2 cached loop")
             stage2_wall_s = round(time.perf_counter() - s2_t0, 2)
@@ -7515,7 +7768,7 @@ def run_production_training(
                             extra={"stage2_init": stage2_init_info, "stage2_val": val_s2},
                         )
                         if tcfg.push_checkpoints_to_hf:
-                            push_checkpoint_to_hf(cp2, tcfg.hf_repo, ckpt_prefix, version=ver)
+                            _enqueue_hf_push(cp2, is_step_ckpt=True)
 
                 stage2_wall_s = round(time.perf_counter() - s2_t0, 2)
             finally:
@@ -7555,7 +7808,7 @@ def run_production_training(
             },
         )
         if tcfg.push_checkpoints_to_hf:
-            push_checkpoint_to_hf(s2_final, tcfg.hf_repo, ckpt_prefix, version=ver)
+            _enqueue_hf_push(s2_final)
 
     result_payload = {
         "version": ver,
@@ -7596,7 +7849,9 @@ def run_production_training(
     metrics_path = work_d / "training_metrics.json"
     metrics_path.write_text(json.dumps(result_payload, indent=2), encoding="utf-8")
     if tcfg.push_checkpoints_to_hf:
-        push_checkpoint_to_hf(metrics_path, tcfg.hf_repo, ckpt_prefix, version=ver)
+        _enqueue_hf_push(metrics_path)
+    if hf_uploader is not None:
+        hf_uploader.close(raise_on_error=True)
     return result_payload
 
 
@@ -7614,6 +7869,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--ram-slab-swap-steps", type=int, default=1000)
     p.add_argument("--ram-slab-block-size", type=int, default=256)
     p.add_argument("--grad-checkpoint", action="store_true", default=False)
+    p.add_argument(
+        "--grad-checkpoint-every",
+        type=int,
+        default=1,
+        help="Selective layer-wise grad-checkpoint stride on upper blocks (1=all, 2=every 2nd block)",
+    )
+    p.add_argument(
+        "--mxu-align-tokens",
+        type=int,
+        default=0,
+        help="Optional token-drop alignment multiple (e.g. 128 for TPU v5e/v6e MXU-128; 0 disables)",
+    )
     p.add_argument("--num-workers", type=int, default=8)
     p.add_argument("--prefetch-factor", type=int, default=4)
     p.add_argument("--teacher-shard-dir", default=None)
@@ -7681,6 +7948,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--use-fp8", action="store_true", default=False)
     p.add_argument("--no-compile", action="store_true", default=False)
     p.add_argument("--no-hf-push", action="store_true", default=False)
+    p.add_argument("--async-hf-push", dest="async_hf_push", action="store_true", default=True)
+    p.add_argument("--no-async-hf-push", dest="async_hf_push", action="store_false")
+    p.add_argument("--keep-local-step-ckpts", type=int, default=2, help="Local intermediate step ckpts to retain after async HF push (0=keep all)")
     p.add_argument("--skip-push-stage1-ckpt", action="store_true", default=False, help="Skip uploading bulky Stage-1 optimizer checkpoint to HF (still pushes stage2_final.pt & JSONs)")
     p.add_argument("--ckpt-every-steps", type=int, default=1000, help="Intermediate checkpoint cadence (0 disables intermediate checkpoints)")
     p.add_argument("--preflight-seconds", type=float, default=30.0)
@@ -7707,6 +7977,8 @@ def _train_cfg_from_args(args: argparse.Namespace) -> TrainV2Config:
         ram_slab_swap_steps=args.ram_slab_swap_steps,
         ram_slab_block_size=args.ram_slab_block_size,
         grad_checkpoint=bool(args.grad_checkpoint),
+        grad_checkpoint_every=max(1, int(args.grad_checkpoint_every)),
+        mxu_align_tokens=max(0, int(args.mxu_align_tokens)),
         num_workers=args.num_workers,
         prefetch_factor=args.prefetch_factor,
         hf_repo=args.hf_repo,
@@ -7780,6 +8052,8 @@ def _train_cfg_from_args(args: argparse.Namespace) -> TrainV2Config:
         ckpt_every_steps=args.ckpt_every_steps,
         push_checkpoints_to_hf=not args.no_hf_push,
         push_stage1_ckpt_to_hf=not args.skip_push_stage1_ckpt,
+        async_hf_push=bool(args.async_hf_push),
+        keep_local_step_ckpts=max(0, int(args.keep_local_step_ckpts)),
         preflight_seconds=args.preflight_seconds,
         min_mfu_pct=args.min_mfu_pct,
         resume_from=args.resume_from,
@@ -7818,6 +8092,7 @@ __all__ = [
     "WHITENED_TEACHER_KEYS_V22",
     "AlignedStage2CFDataset",
     "AsyncCUDAPrefetcher",
+    "AsyncHFCheckpointUploader",
     "CachedStage2PairDataset",
     "DiskFrontendMmapCache",
     "DiskPcmMmapCache",

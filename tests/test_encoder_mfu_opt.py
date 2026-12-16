@@ -1,0 +1,467 @@
+"""Unit, numerical parity, backward-compat, and adversarial mutant tests for encoder_v2 MFU optimizations."""
+
+from __future__ import annotations
+
+import math
+import sys
+import threading
+import time
+from pathlib import Path
+
+import pytest
+import torch
+import torch.nn.functional as F
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+SCRIPTS_DIR = REPO_ROOT / "scripts"
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+from eigenrhythm.encoder_v1.model import AttentiveStatsPool, PerHeadLayerWeighting, _build_rope_cache
+from eigenrhythm.encoder_v2 import (
+    EncoderV2Base,
+    EncoderV2BaseConfig,
+    EncoderV2Stage1Loss,
+    Stage1LoudnessEQAugment,
+    compute_upper_seq_len,
+    estimate_encoder_v2_base_step_flops,
+    load_v2_checkpoint,
+    sample_token_drop_indices,
+    save_v2_checkpoint,
+)
+from eigenrhythm.encoder_v2.backbone import DiffV2Attention, apply_rope_indexed
+from w3_train_worker import (
+    AsyncHFCheckpointUploader,
+    TrainV2Config,
+    get_gpu_peak_tflops,
+)
+
+
+def _tiny_v2_cfg(*, v22: bool = True, dropout: float = 0.0, **overrides) -> EncoderV2BaseConfig:
+    base = dict(
+        d_model=64,
+        n_early_layers=1,
+        n_layers=4,
+        n_heads=4,
+        n_kv_heads=4,
+        ffn_dim=128,
+        early_ffn_dim=128,
+        readout_heads=4,
+        stem_c2d=8,
+        stem_c_aux=16,
+        dropout=dropout,
+        drop_ratio=0.60,
+        with_teacher_heads=True,
+        with_acoustic_mrl_head=v22,
+        cf_side_adapter=v22,
+        cf_side_adapter_layers=2,
+        cf_side_adapter_dim=32,
+        cf_side_adapter_ffn_dim=64,
+        cf_side_adapter_fusion_dim=64,
+        isolate_dynamics_trunk=v22,
+        use_subln=v22,
+        contiguous_energy_bands=v22,
+        use_trajectory_delta=not v22,
+        cf_per_group_norm=True if v22 else None,
+    )
+    base.update(overrides)
+    return EncoderV2BaseConfig(**base)
+
+
+# ---------------------------------------------------------------------------
+# 1. Async HF Checkpoint Uploader Tests
+# ---------------------------------------------------------------------------
+
+
+def test_async_hf_uploader_atomic_staging_and_clean_drain(tmp_path: Path):
+    """Mutating source file right after submit() must NOT corrupt the staged snapshot uploaded in background."""
+    uploaded_payloads: dict[str, bytes] = {}
+    gate = threading.Event()
+    started = threading.Event()
+
+    def _fake_upload(path, hf_repo, hf_ckpt_prefix, *, version=None, remote_name=None):
+        started.set()
+        gate.wait(timeout=5.0)
+        name = remote_name or Path(path).name
+        uploaded_payloads[name] = Path(path).read_bytes()
+        return f"{hf_ckpt_prefix}/{name}"
+
+    src = tmp_path / "stage2_best.pt"
+    src.write_bytes(b"snapshot-v1-bytes")
+
+    staging_dir = tmp_path / ".staging"
+    with AsyncHFCheckpointUploader(
+        hf_repo="hisamiii/eigenrhythm-cache",
+        hf_ckpt_prefix="wave3_v22_checkpoints",
+        version="v2.2",
+        staging_dir=staging_dir,
+        max_in_flight=1,
+        upload_fn=_fake_upload,
+    ) as up:
+        remote = up.submit(src)
+        assert remote == "wave3_v22_checkpoints/stage2_best.pt"
+        assert started.wait(timeout=3.0)
+        # Atomically replace source file while upload is still in flight (mimics save_v2_checkpoint)
+        tmp_rep = tmp_path / "stage2_best.pt.tmp"
+        tmp_rep.write_bytes(b"snapshot-v2-OVERWRITTEN")
+        tmp_rep.replace(src)
+        gate.set()
+
+    assert uploaded_payloads == {"stage2_best.pt": b"snapshot-v1-bytes"}
+    # Staging directory must have zero leftover staging files
+    assert not list(staging_dir.glob("*")) if staging_dir.exists() else True
+
+
+def test_async_hf_uploader_backpressure_max_one_in_flight(tmp_path: Path):
+    """Verify bounded backpressure: max_in_flight=1 never allows 2 concurrent uploads."""
+    active = 0
+    max_active = 0
+    lock = threading.Lock()
+    first_started = threading.Event()
+    release_first = threading.Event()
+
+    def _slow_upload(path, hf_repo, hf_ckpt_prefix, *, version=None, remote_name=None):
+        nonlocal active, max_active
+        with lock:
+            active += 1
+            max_active = max(max_active, active)
+        name = remote_name or Path(path).name
+        if name == "stage1_step_001000.pt":
+            first_started.set()
+            release_first.wait(timeout=5.0)
+        time.sleep(0.02)
+        with lock:
+            active -= 1
+        return f"{hf_ckpt_prefix}/{name}"
+
+    f1 = tmp_path / "stage1_step_001000.pt"
+    f2 = tmp_path / "stage1_step_002000.pt"
+    f1.write_bytes(b"ckpt1")
+    f2.write_bytes(b"ckpt2")
+
+    up = AsyncHFCheckpointUploader(
+        hf_repo="hisamiii/eigenrhythm-cache",
+        hf_ckpt_prefix="wave3_v22_checkpoints",
+        version="v2.2",
+        max_in_flight=1,
+        upload_fn=_slow_upload,
+    )
+    t0 = time.perf_counter()
+    up.submit(f1, is_step_ckpt=True)
+    # First submit returns immediately (non-blocking)
+    assert (time.perf_counter() - t0) < 0.5
+    assert first_started.wait(timeout=3.0)
+
+    # Release first upload after 0.15s from another thread; second submit must block until slot frees
+    def _delayed_release():
+        time.sleep(0.15)
+        release_first.set()
+
+    rel_t = threading.Thread(target=_delayed_release, daemon=True)
+    rel_t.start()
+    t1 = time.perf_counter()
+    up.submit(f2, is_step_ckpt=True)
+    blocked_s = time.perf_counter() - t1
+    completed = up.close(raise_on_error=True)
+    rel_t.join(timeout=2.0)
+
+    assert max_active == 1, f"Backpressure violated: max_active={max_active}"
+    assert blocked_s >= 0.10, f"Second submit should have waited for in-flight upload, took {blocked_s:.3f}s"
+    assert len(completed) == 2
+
+
+def test_async_hf_uploader_error_propagation_fail_closed(tmp_path: Path):
+    """Background upload failure MUST propagate explicitly on wait()/close()/next submit()."""
+
+    def _failing_upload(path, hf_repo, hf_ckpt_prefix, *, version=None, remote_name=None):
+        raise ConnectionError("simulated HF 503")
+
+    f1 = tmp_path / "stage1_step_001000.pt"
+    f2 = tmp_path / "stage1_step_002000.pt"
+    f1.write_bytes(b"a")
+    f2.write_bytes(b"b")
+
+    up = AsyncHFCheckpointUploader(
+        hf_repo="hisamiii/eigenrhythm-cache",
+        hf_ckpt_prefix="wave3_v22_checkpoints",
+        version="v2.2",
+        upload_fn=_failing_upload,
+    )
+    up.submit(f1, is_step_ckpt=True)
+    with pytest.raises(RuntimeError, match="Async HF checkpoint upload failed"):
+        up.wait(raise_on_error=True)
+    with pytest.raises(RuntimeError, match="Async HF checkpoint upload failed"):
+        up.submit(f2, is_step_ckpt=True)
+    with pytest.raises(RuntimeError, match="Async HF checkpoint upload failed"):
+        up.close(raise_on_error=True)
+
+
+def test_async_hf_uploader_namespace_guard_and_step_ckpt_pruning(tmp_path: Path):
+    """Fail-closed namespace isolation on init + bounded local step checkpoint disk cleanup."""
+    with pytest.raises(ValueError, match="Namespace isolation violation"):
+        AsyncHFCheckpointUploader(
+            hf_repo="hisamiii/eigenrhythm-cache",
+            hf_ckpt_prefix="wave3_v2_checkpoints",
+            version="v2.2",
+        )
+
+    def _ok_upload(path, hf_repo, hf_ckpt_prefix, *, version=None, remote_name=None):
+        return f"{hf_ckpt_prefix}/{remote_name or Path(path).name}"
+
+    files = [tmp_path / f"stage1_step_{s:06d}.pt" for s in (1000, 2000, 3000)]
+    for f in files:
+        f.write_bytes(b"step-ckpt")
+    final_f = tmp_path / "stage1_final.pt"
+    final_f.write_bytes(b"final-ckpt")
+
+    with AsyncHFCheckpointUploader(
+        hf_repo="hisamiii/eigenrhythm-cache",
+        hf_ckpt_prefix="wave3_v22_checkpoints",
+        version="v2.2",
+        keep_local_step_ckpts=2,
+        upload_fn=_ok_upload,
+    ) as up:
+        for f in files:
+            up.submit(f, is_step_ckpt=True)
+        up.submit(final_f, is_step_ckpt=False)
+
+    # Oldest step ckpt pruned; 2 newest step ckpts + final ckpt preserved
+    assert not files[0].exists()
+    assert files[1].exists()
+    assert files[2].exists()
+    assert final_f.exists()
+
+
+# ---------------------------------------------------------------------------
+# 2. Numerical Parity & Adversarial Mutant Tests
+# ---------------------------------------------------------------------------
+
+
+def test_diffv2_attention_and_layer_weighting_exact_parity():
+    """Verify optimized DiffV2Attention, PerHeadLayerWeighting, and AttentiveStatsPool parity."""
+    torch.manual_seed(11)
+    B, T, D, H = 3, 24, 64, 4
+    attn = DiffV2Attention(D, H, dropout=0.0, use_qk_norm=True, use_subln=True).eval()
+    x = torch.randn(B, T, D)
+    cos, sin = _build_rope_cache(64, D // H)
+
+    # Reference explicit math (separate Q1/Q2/K1/K2 RoPE + explicit attention weights)
+    with torch.no_grad():
+        q1, q2 = attn.q_proj(x).chunk(2, dim=-1)
+        k1, k2 = attn.k_proj(x).chunk(2, dim=-1)
+        v = attn.v_proj(x).reshape(B, T, H, D // H).transpose(1, 2)
+        q1 = apply_rope_indexed(attn.q1_norm(q1.reshape(B, T, H, D // H).transpose(1, 2)), cos, sin, None)
+        q2 = apply_rope_indexed(attn.q2_norm(q2.reshape(B, T, H, D // H).transpose(1, 2)), cos, sin, None)
+        k1 = apply_rope_indexed(attn.k1_norm(k1.reshape(B, T, H, D // H).transpose(1, 2)), cos, sin, None)
+        k2 = apply_rope_indexed(attn.k2_norm(k2.reshape(B, T, H, D // H).transpose(1, 2)), cos, sin, None)
+        lam = torch.sigmoid(attn.lambda_proj(x)).transpose(1, 2).unsqueeze(-1)
+        a1 = torch.softmax(torch.matmul(q1, k1.transpose(-2, -1)) * attn.scale, dim=-1)
+        a2 = torch.softmax(torch.matmul(q2, k2.transpose(-2, -1)) * attn.scale, dim=-1)
+        ref = attn.out_proj(attn.subln(torch.matmul(a1 - lam * a2, v)).transpose(1, 2).reshape(B, T, D))
+
+        got = attn(x, cos[:, :, :T, :], sin[:, :, :T, :], None)
+        assert torch.allclose(got, ref, atol=1e-5, rtol=1e-5)
+
+    # PerHeadLayerWeighting: fp32 exact + bf16 stays in bf16 (zero silent fp32 upcast!)
+    lw = PerHeadLayerWeighting(6)
+    with torch.no_grad():
+        lw.logits.copy_(torch.linspace(-1.0, 1.0, 6))
+    stacked_fp32 = torch.randn(B, 6, T, D, dtype=torch.float32)
+    ref_lw = (stacked_fp32 * torch.softmax(lw.logits, dim=0).view(1, 6, 1, 1)).sum(dim=1)
+    assert torch.allclose(lw(stacked_fp32), ref_lw, atol=1e-6)
+
+    stacked_bf16 = stacked_fp32.bfloat16()
+    got_bf16 = lw(stacked_bf16)
+    assert got_bf16.dtype == torch.bfloat16, f"Expected bf16 output, got {got_bf16.dtype}"
+    cos_lw = F.cosine_similarity(got_bf16.float().reshape(-1), ref_lw.reshape(-1), dim=0).item()
+    assert cos_lw >= 0.9999
+
+    # AttentiveStatsPool: fp32 exact, bf16 tight parity, fp16 extreme outlier (V12-01) finite!
+    pool = AttentiveStatsPool(D).eval()
+    with torch.no_grad():
+        p_fp32 = pool(x)
+        pool_bf16 = AttentiveStatsPool(D).eval().bfloat16()
+        pool_bf16.load_state_dict({k: v.bfloat16() for k, v in pool.state_dict().items()})
+        p_bf16 = pool_bf16(x.bfloat16())
+        assert p_bf16.dtype == torch.bfloat16 and torch.isfinite(p_bf16).all()
+        cos_pool = F.cosine_similarity(p_bf16.float().reshape(-1), p_fp32.reshape(-1), dim=0).item()
+        assert cos_pool >= 0.9999
+
+        pool_fp16 = AttentiveStatsPool(D).eval().half()
+        x16 = torch.randn(2, 16, D, dtype=torch.float16) * 0.5
+        x16[0, 3, 5] = torch.tensor(300.0, dtype=torch.float16)
+        p16 = pool_fp16(x16)
+        assert p16.dtype == torch.float16 and torch.isfinite(p16).all()
+
+
+def test_selective_grad_checkpoint_exact_parity_and_finite_grads():
+    """Selective layer-wise grad checkpointing (`every=2`) must match `gc=0` outputs & gradients."""
+    torch.manual_seed(21)
+    cfg0 = _tiny_v2_cfg(v22=True, dropout=0.0, drop_ratio=0.0, grad_checkpoint=False)
+    m0 = EncoderV2Base(cfg0).train()
+    m2 = EncoderV2Base(_tiny_v2_cfg(v22=True, dropout=0.0, drop_ratio=0.0, grad_checkpoint=True, grad_checkpoint_every=2)).train()
+    m2.load_state_dict(m0.state_dict(), strict=True)
+
+    feats = torch.randn(2, 240, 144)
+    aux = torch.randn(2, 144, 4)
+
+    o0 = m0.forward_features(feats, aux, return_teacher=True, include_cf=False)
+    o2 = m2.forward_features(feats, aux, return_teacher=True, include_cf=False)
+    for k in ("mulan_emb", "clap2_emb", "mert_emb", "stream_compact", "dynamics_16", "acoustic_mrl_emb"):
+        assert torch.allclose(o0[k], o2[k], atol=1e-5, rtol=1e-5), f"Mismatch in {k}"
+
+    l0 = o0["mulan_emb"].pow(2).mean() + o0["stream_compact"].pow(2).mean() + o0["dynamics_16"].pow(2).mean()
+    l2 = o2["mulan_emb"].pow(2).mean() + o2["stream_compact"].pow(2).mean() + o2["dynamics_16"].pow(2).mean()
+    l0.backward()
+    l2.backward()
+
+    checked = 0
+    for (n0, p0), (n2, p2) in zip(m0.named_parameters(), m2.named_parameters()):
+        assert n0 == n2
+        if p0.grad is not None:
+            assert p2.grad is not None and torch.isfinite(p2.grad).all(), f"Bad grad on {n0}"
+            assert torch.allclose(p0.grad, p2.grad, atol=1e-5, rtol=1e-5), f"Grad mismatch on {n0}"
+            checked += 1
+    assert checked > 20
+
+
+def test_adversarial_nan_inf_and_noise_mutants():
+    """Adversarial mutant check: NaN/Inf inputs MUST propagate non-finite (never silently mask to 0/PASS)."""
+    torch.manual_seed(33)
+    m = EncoderV2Base(_tiny_v2_cfg(v22=True, dropout=0.0, drop_ratio=0.0)).train()
+    feats = torch.randn(2, 240, 144)
+    aux = torch.randn(2, 144, 4)
+
+    feats_nan = feats.clone()
+    feats_nan[0, 5, 10] = float("nan")
+    out_nan = m.forward_features(feats_nan, aux, return_teacher=True, include_cf=False)
+    assert not torch.isfinite(out_nan["mulan_emb"]).all(), "NaN input must not silently collapse to finite output"
+
+    feats_inf = feats.clone()
+    feats_inf[1, 2, 3] = float("inf")
+    out_inf = m.forward_features(feats_inf, aux, return_teacher=True, include_cf=False)
+    assert not torch.isfinite(out_inf["mulan_emb"]).all(), "Inf input must not silently collapse to finite output"
+
+    # Stage1LoudnessEQAugment preserves bf16 dtype and mono zero-gate
+    aug = Stage1LoudnessEQAugment()
+    f_bf16 = torch.randn(4, 240, 144, dtype=torch.bfloat16)
+    f_bf16[:, 96:144, :] = 0.0  # strict mono
+    a_bf16 = torch.randn(4, 144, 4, dtype=torch.bfloat16)
+    f_out, a_out, _, _ = aug(f_bf16, a_bf16, None)
+    assert f_out.dtype == torch.bfloat16 and a_out.dtype == torch.bfloat16
+    assert torch.isfinite(f_out).all()
+    assert float(f_out[:, 96:144, :].abs().max()) == 0.0, "Mono side_mel zero-gate broken under bf16 aug!"
+
+
+# ---------------------------------------------------------------------------
+# 3. Checkpoint & Architecture Backward Compatibility (v2.1 & v2.2)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("v22", [False, True])
+def test_v21_and_v22_checkpoint_backward_compat_and_strict_load(tmp_path: Path, v22: bool):
+    """Legacy v2.1/v2.2 config dicts & state_dicts must load strictly with zero unexpected/missing keys."""
+    cfg = _tiny_v2_cfg(v22=v22, dropout=0.0)
+    # Simulate legacy checkpoint config dict missing new optimization fields
+    legacy_dict = cfg.to_dict()
+    for new_key in ("grad_checkpoint_every", "grad_checkpoint_early", "mxu_align_tokens"):
+        legacy_dict.pop(new_key, None)
+    restored_cfg = EncoderV2BaseConfig.from_dict(legacy_dict)
+    assert restored_cfg.grad_checkpoint_every == 1
+    assert restored_cfg.grad_checkpoint_early is True
+    assert restored_cfg.mxu_align_tokens == 0
+
+    m1 = EncoderV2Base(restored_cfg)
+    # Non-persistent bf16 RoPE caches MUST NOT pollute state_dict
+    sd = m1.state_dict()
+    assert "rope_cos_bf16" not in sd and "rope_sin_bf16" not in sd
+    assert "rope_cos" not in sd and "rope_sin" not in sd
+
+    opt = torch.optim.AdamW(m1.parameters(), lr=1e-4)
+    crit = EncoderV2Stage1Loss(acoustic_mrl_weight=1.5 if v22 else 0.0)
+    ckpt_p = tmp_path / f"compat_{'v22' if v22 else 'v21'}.pt"
+    save_v2_checkpoint(ckpt_p, model=m1, optimizer=opt, criterion=crit, step=10, stage="stage1")
+
+    m2 = EncoderV2Base(restored_cfg)
+    opt2 = torch.optim.AdamW(m2.parameters(), lr=1e-4)
+    crit2 = EncoderV2Stage1Loss(acoustic_mrl_weight=1.5 if v22 else 0.0)
+    meta = load_v2_checkpoint(ckpt_p, model=m2, optimizer=opt2, criterion=crit2, restore_rng=False)
+    assert meta["step"] == 10
+    for k, v in m1.state_dict().items():
+        assert torch.equal(v, m2.state_dict()[k]), f"Weight mismatch after round-trip on {k}"
+
+
+# ---------------------------------------------------------------------------
+# 4. MXU-128 Token Alignment & Honest FLOPs / Peak TFLOPS Accounting
+# ---------------------------------------------------------------------------
+
+
+def test_mxu_128_token_alignment_and_unmasked_tail():
+    """Verify exact 128-token alignment when mxu_align_tokens=128 and 240 tokens when dr=0.00."""
+    # Without alignment: dr=0.60 -> 96, dr=0.4667 -> 126 (stratified K=6), dr=0.00 -> 240
+    assert compute_upper_seq_len(240, 0.60, stratified_segment_drop=True, temporal_k=6, mxu_align_tokens=0) == 96
+    assert compute_upper_seq_len(240, 0.4667, stratified_segment_drop=True, temporal_k=6, mxu_align_tokens=0) == 126
+    assert compute_upper_seq_len(240, 0.00, stratified_segment_drop=True, temporal_k=6, mxu_align_tokens=0) == 240
+
+    # With MXU-128 alignment: dr=0.4667 & dr=0.60 -> exact 128; dr=0.00 -> exact 240
+    assert compute_upper_seq_len(240, 0.4667, stratified_segment_drop=True, temporal_k=6, mxu_align_tokens=128) == 128
+    assert compute_upper_seq_len(240, 0.60, stratified_segment_drop=True, temporal_k=6, mxu_align_tokens=128) == 128
+    assert compute_upper_seq_len(240, 0.00, stratified_segment_drop=True, temporal_k=6, mxu_align_tokens=128) == 240
+
+    g = torch.Generator().manual_seed(5)
+    pos = sample_token_drop_indices(4, 240, 0.4667, n_segments=6, align_to=128, generator=g)
+    assert pos.shape == (4, 128)
+    assert int(pos.min()) >= 0 and int(pos.max()) < 240
+    # Strictly ascending unique indices per batch element
+    assert bool((pos[:, 1:] > pos[:, :-1]).all())
+
+    # End-to-end forward pass on EncoderV2Base with mxu_align_tokens=128
+    m = EncoderV2Base(_tiny_v2_cfg(v22=True, drop_ratio=0.4667, mxu_align_tokens=128)).train()
+    feats = torch.randn(2, 240, 1440)
+    aux = torch.randn(2, 1440, 4)
+    out = m.forward_features(feats, aux, return_teacher=True, include_cf=False)
+    assert out["stream_compact"].shape == (2, 5, 6, 256)
+    assert out["mulan_emb"].shape == (2, 512)
+    assert torch.isfinite(out["mulan_emb"]).all()
+
+
+def test_flops_estimator_separates_model_vs_recompute_and_radeon_peak():
+    """Honest FLOPs accounting: model FLOPs invariant to gc; hardware FLOPs add exact recompute."""
+    cfg_gc0 = EncoderV2BaseConfig.v22_base(drop_ratio=0.0)
+    cfg_gc2 = EncoderV2BaseConfig.v22_base(drop_ratio=0.0)
+    cfg_gc2.grad_checkpoint = True
+    cfg_gc2.grad_checkpoint_every = 2
+    cfg_gc1 = EncoderV2BaseConfig.v22_base(drop_ratio=0.0)
+    cfg_gc1.grad_checkpoint = True
+    cfg_gc1.grad_checkpoint_every = 1
+
+    m0 = estimate_encoder_v2_base_step_flops(cfg_gc0, 48, active_drop_ratio=0.0, include_grad_checkpoint_recompute=False)
+    m2 = estimate_encoder_v2_base_step_flops(cfg_gc2, 48, active_drop_ratio=0.0, include_grad_checkpoint_recompute=False)
+    m1 = estimate_encoder_v2_base_step_flops(cfg_gc1, 48, active_drop_ratio=0.0, include_grad_checkpoint_recompute=False)
+    assert math.isclose(m0, m2, rel_tol=1e-9) and math.isclose(m0, m1, rel_tol=1e-9)
+
+    hw0 = estimate_encoder_v2_base_step_flops(cfg_gc0, 48, active_drop_ratio=0.0, include_grad_checkpoint_recompute=True)
+    hw2 = estimate_encoder_v2_base_step_flops(cfg_gc2, 48, active_drop_ratio=0.0, include_grad_checkpoint_recompute=True)
+    hw1 = estimate_encoder_v2_base_step_flops(cfg_gc1, 48, active_drop_ratio=0.0, include_grad_checkpoint_recompute=True)
+    assert math.isclose(hw0, m0, rel_tol=1e-9)
+    assert m0 < hw2 < hw1
+
+    # MXU-128 aligned FLOPs > unaligned dr=0.4667 (128 vs 126 tokens)
+    cfg_unaligned = EncoderV2BaseConfig.v22_base(drop_ratio=0.4667)
+    cfg_mxu128 = EncoderV2BaseConfig.v22_base(drop_ratio=0.4667)
+    cfg_mxu128.mxu_align_tokens = 128
+    f_126 = estimate_encoder_v2_base_step_flops(cfg_unaligned, 48, active_drop_ratio=0.4667)
+    f_128 = estimate_encoder_v2_base_step_flops(cfg_mxu128, 48, active_drop_ratio=0.4667)
+    assert f_128 > f_126
+
+    # Radeon 8060S peak TFLOPS no longer falls back to 0.5 CPU
+    assert math.isclose(get_gpu_peak_tflops("Radeon 8060S Graphics"), 59.392, rel_tol=1e-6)
+    assert math.isclose(get_gpu_peak_tflops("TPU v5e-1"), 197.0, rel_tol=1e-6)
+    assert math.isclose(get_gpu_peak_tflops("TPU v6e-1"), 918.0, rel_tol=1e-6)
+
+    # TrainV2Config defaults include async HF push & selective gc/mxu fields
+    tcfg = TrainV2Config.v22_defaults()
+    assert tcfg.async_hf_push is True
+    assert tcfg.keep_local_step_ckpts == 2
+    assert tcfg.grad_checkpoint_every == 1
+    assert tcfg.mxu_align_tokens == 0

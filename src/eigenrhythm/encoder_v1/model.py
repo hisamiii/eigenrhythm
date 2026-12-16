@@ -216,7 +216,7 @@ class PerHeadLayerWeighting(nn.Module):
 
     def forward(self, stacked_layers: torch.Tensor) -> torch.Tensor:
         """Aggregate `stacked_layers: (B, L, T, D)` -> `(B, T, D)` via learned softmax weights."""
-        w = torch.softmax(self.logits, dim=0)  # (L,)
+        w = torch.softmax(self.logits.float(), dim=0).to(dtype=stacked_layers.dtype)  # (L,)
         return (stacked_layers * w.view(1, self.num_layers, 1, 1)).sum(dim=1)
 
 
@@ -311,9 +311,10 @@ class FreqTimeConv2dStem(nn.Module):
         # (rms ~ 1) stays unit-calibrated while gated near-mono codec noise (rms << 1) is never
         # amplified back up by scale-invariant RMSNorm(eps=1e-6).
         side_in = x[:, i0:i1, :].transpose(1, 2)
-        side_rms = torch.sqrt(side_in.float().pow(2).mean(dim=-1, keepdim=True) + self.side_feat_norm.eps)
+        side_f = side_in.float()
+        side_rms = torch.sqrt(side_f.pow(2).mean(dim=-1, keepdim=True) + self.side_feat_norm.eps)
         side_mel = (
-            (side_in.float() / torch.clamp(side_rms, min=1.0)) * self.side_feat_norm.weight.float()
+            (side_f / torch.clamp(side_rms, min=1.0)) * self.side_feat_norm.weight.float()
         ).to(side_in.dtype).transpose(1, 2)                                                        # (B, 48, T)
         cqt_log = self.cqt_feat_norm(x[:, i1:i2, :].transpose(1, 2)).transpose(1, 2).unsqueeze(1)  # (B, 1, 84, T)
         energy = self.energy_feat_norm(x[:, i2:, :].transpose(1, 2)).transpose(1, 2)               # (B, 12, T)
@@ -499,12 +500,21 @@ class AttentiveStatsPool(nn.Module):
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        xf = x.float()
         w = torch.softmax(self.score(x).float(), dim=1)  # (B, T, 1)
-        mean = (xf * w).sum(dim=1)
-        var = ((xf - mean.unsqueeze(1)).pow(2) * w).sum(dim=1)
-        std = torch.sqrt(var.clamp(min=0.0) + 1e-6)
-        return torch.cat([mean, std], dim=-1).to(x.dtype)
+        if x.dtype == torch.float16:
+            # fp16 max=65504 overflows x^2 on |x|>=256 (V12-01); keep fp32 path strictly for fp16
+            xf = x.float()
+            mean = (xf * w).sum(dim=1)
+            var = ((xf - mean.unsqueeze(1)).pow(2) * w).sum(dim=1)
+            std = torch.sqrt(var.clamp(min=0.0) + 1e-6)
+            return torch.cat([mean, std], dim=-1).to(x.dtype)
+        # bf16 (max=3.4e38) & fp32: avoid allocating two extra (B, T, D) fp32 activation tensors
+        w_t = w.to(dtype=x.dtype).transpose(1, 2)  # (B, 1, T)
+        mean = torch.bmm(w_t, x).squeeze(1)  # (B, D)
+        diff = x - mean.unsqueeze(1)
+        var = torch.bmm(w_t, diff * diff).squeeze(1).float()
+        std = torch.sqrt(var.clamp(min=0.0) + 1e-6).to(dtype=x.dtype)
+        return torch.cat([mean, std], dim=-1)
 
 
 class TeacherDistillProjector(nn.Module):
@@ -551,7 +561,16 @@ class MERTTeacherProjector(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """`(B, in_dim)` -> `(B, G=3, 1024)` L2-normalized per depth group."""
         h = self.norm(x)
-        outs = torch.stack([head(h) for head in self.group_heads], dim=1)
+        if torch.onnx.is_in_onnx_export():
+            outs = torch.stack([head(h) for head in self.group_heads], dim=1)
+        else:
+            w_all = torch.cat([head.weight for head in self.group_heads], dim=0)
+            b_all = (
+                torch.cat([head.bias for head in self.group_heads], dim=0)
+                if all(head.bias is not None for head in self.group_heads)
+                else None
+            )
+            outs = F.linear(h, w_all, b_all).reshape(h.shape[0], self.n_groups, self.teacher_dim)
         return F.normalize(outs, dim=-1)
 
 

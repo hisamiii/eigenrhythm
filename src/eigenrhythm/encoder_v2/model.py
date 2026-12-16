@@ -73,6 +73,7 @@ from eigenrhythm.encoder_v2.backbone import (
     ConvNeXt1DBlock,
     LoopStepLoRAAdapter,
     PureRoPEDiffV2Block,
+    compute_upper_seq_len,
     gather_sequence_tokens,
     sample_token_drop_indices,
 )
@@ -658,6 +659,9 @@ class EncoderV2BaseConfig:
     use_trajectory_delta: bool = True
     cf_per_group_norm: bool | None = None
     grad_checkpoint: bool = False
+    grad_checkpoint_every: int = 1
+    grad_checkpoint_early: bool = True
+    mxu_align_tokens: int = 0
 
     # Stage-1 promoted `#573` teacher projection dims (training-only, excluded from ONNX)
     teacher_omar_dim: int = 1024
@@ -829,6 +833,9 @@ class EncoderV2Base(nn.Module):
         c = self.cfg
         self.drop_ratio = float(c.drop_ratio)
         self.grad_checkpoint: bool = bool(c.grad_checkpoint)
+        self.grad_checkpoint_every: int = max(1, int(c.grad_checkpoint_every))
+        self.grad_checkpoint_early: bool = bool(c.grad_checkpoint_early)
+        self.mxu_align_tokens: int = max(0, int(c.mxu_align_tokens))
         self._stage2_frozen_trunk: bool = False
 
         # 1. Zero-parameter stateless external-STFT frontend
@@ -855,6 +862,8 @@ class EncoderV2Base(nn.Module):
         cos, sin = _build_rope_cache(c.max_seq_len, c.d_model // c.n_heads)
         self.register_buffer("rope_cos", cos, persistent=False)
         self.register_buffer("rope_sin", sin, persistent=False)
+        self.register_buffer("rope_cos_bf16", cos.to(torch.bfloat16), persistent=False)
+        self.register_buffer("rope_sin_bf16", sin.to(torch.bfloat16), persistent=False)
 
         # 2. Early local ConvNeXt1D blocks (full unmasked sequence prior to AudioMAE drop)
         self.early_layers = nn.ModuleList([
@@ -1066,9 +1075,33 @@ class EncoderV2Base(nn.Module):
 
     set_token_drop_ratio = set_drop_ratio
 
-    def set_grad_checkpoint(self, enabled: bool) -> None:
-        """Enable or disable activation checkpointing on early + upper trunk blocks."""
+    def set_grad_checkpoint(
+        self,
+        enabled: bool,
+        *,
+        every: int | None = None,
+        checkpoint_early: bool | None = None,
+    ) -> None:
+        """Enable or disable activation checkpointing (optionally selective every `k`-th upper block)."""
         self.grad_checkpoint = bool(enabled)
+        self.cfg.grad_checkpoint = bool(enabled)
+        if every is not None:
+            ev = int(every)
+            if ev < 1:
+                raise ValueError(f"grad_checkpoint_every must be >= 1, got {every}")
+            self.grad_checkpoint_every = ev
+            self.cfg.grad_checkpoint_every = ev
+        if checkpoint_early is not None:
+            self.grad_checkpoint_early = bool(checkpoint_early)
+            self.cfg.grad_checkpoint_early = bool(checkpoint_early)
+
+    def set_mxu_align_tokens(self, align_to: int) -> None:
+        """Set optional token-drop alignment multiple (e.g. `128` for TPU MXU-128; `0` disables)."""
+        val = int(align_to)
+        if val < 0:
+            raise ValueError(f"mxu_align_tokens must be >= 0, got {align_to}")
+        self.mxu_align_tokens = val
+        self.cfg.mxu_align_tokens = val
 
     @property
     def trajectory_delta_enabled(self) -> bool:
@@ -1201,13 +1234,14 @@ class EncoderV2Base(nn.Module):
             and not self._stage2_frozen_trunk
             and not torch.onnx.is_in_onnx_export()
         )
+        ckpt_every = max(1, int(self.grad_checkpoint_every))
 
         def _apply_step(blk: nn.Module, cur: torch.Tensor) -> torch.Tensor:
             nonlocal step_idx
             if self.use_block_attnres and step_idx > 0 and (step_idx % self.attnres_block_size == 0):
                 gate_idx = min(len(self.attnres_gates) - 1, (step_idx // self.attnres_block_size) - 1)
                 cur = self.attnres_gates[gate_idx](cur, block_states)
-            if use_ckpt:
+            if use_ckpt and (step_idx % ckpt_every == 0):
                 if pos_ids is None:
                     cur = _grad_checkpoint(blk, cur, cos, sin, use_reentrant=False)
                 else:
@@ -1263,7 +1297,10 @@ class EncoderV2Base(nn.Module):
         B, T_seq, _ = h.shape
 
         if T_seq <= self.rope_cos.shape[2]:
-            cos, sin = self.rope_cos, self.rope_sin
+            if h.dtype == torch.bfloat16 and not torch.onnx.is_in_onnx_export():
+                cos, sin = self.rope_cos_bf16, self.rope_sin_bf16
+            else:
+                cos, sin = self.rope_cos, self.rope_sin
         else:
             cos, sin = _build_rope_cache(T_seq, c.d_model // c.n_heads)
             cos, sin = cos.to(h.device, h.dtype), sin.to(h.device, h.dtype)
@@ -1271,6 +1308,7 @@ class EncoderV2Base(nn.Module):
         # 1. Early local ConvNeXt1D blocks on full unmasked sequence
         use_early_ckpt = (
             self.grad_checkpoint
+            and self.grad_checkpoint_early
             and self.training
             and torch.is_grad_enabled()
             and not self._stage2_frozen_trunk
@@ -1284,7 +1322,7 @@ class EncoderV2Base(nn.Module):
                 h = eblk(h)
             early_outs.append(h)
 
-        # 2. Optional AudioMAE stratified token dropping before upper Pure RoPE DIFF V2 stack
+        # 2. Optional AudioMAE stratified (or MXU-128 aligned) token dropping before upper DIFF V2 stack
         active_pos_ids: torch.Tensor | None = None
         if not torch.onnx.is_in_onnx_export():
             if pos_ids is not None:
@@ -1299,6 +1337,7 @@ class EncoderV2Base(nn.Module):
                     T_seq,
                     self.drop_ratio,
                     n_segments=K if c.stratified_segment_drop else None,
+                    align_to=self.mxu_align_tokens if self.mxu_align_tokens > 0 else None,
                     device=h.device,
                 )
 
@@ -1306,13 +1345,19 @@ class EncoderV2Base(nn.Module):
             h = gather_sequence_tokens(h, active_pos_ids)
             layer_outs: list[torch.Tensor] = [gather_sequence_tokens(eo, active_pos_ids) for eo in early_outs]
             # Pre-gather RoPE cos/sin ONCE for all upper layers (eliminates 48 redundant gathers/step)
-            cos_upper = cos[0, 0][active_pos_ids].unsqueeze(1).to(dtype=h.dtype)
-            sin_upper = sin[0, 0][active_pos_ids].unsqueeze(1).to(dtype=h.dtype)
+            cos_upper = cos[0, 0][active_pos_ids].unsqueeze(1)
+            sin_upper = sin[0, 0][active_pos_ids].unsqueeze(1)
+            if cos_upper.dtype != h.dtype:
+                cos_upper = cos_upper.to(dtype=h.dtype)
+                sin_upper = sin_upper.to(dtype=h.dtype)
             upper_pos_ids: torch.Tensor | None = None
         else:
             layer_outs = list(early_outs)
-            cos_upper = cos[:, :, :T_seq, :].to(dtype=h.dtype)
-            sin_upper = sin[:, :, :T_seq, :].to(dtype=h.dtype)
+            cos_upper = cos[:, :, :T_seq, :]
+            sin_upper = sin[:, :, :T_seq, :]
+            if cos_upper.dtype != h.dtype:
+                cos_upper = cos_upper.to(dtype=h.dtype)
+                sin_upper = sin_upper.to(dtype=h.dtype)
             upper_pos_ids = None
 
         # 3. Upper DIFF V2 stack (with optional Block AttnRes & looped core)
@@ -1322,6 +1367,8 @@ class EncoderV2Base(nn.Module):
         stacked = torch.stack(layer_outs, dim=1)  # (B, L_tot, T_cur, D)
 
         # 4. Per-head learned layer weighting + dedicated head norms
+        # PerHeadLayerWeighting keeps reductions in `stacked.dtype` (eliminating 6x fp32 HBM bloat
+        # while avoiding pathological skinny-K batched GEMM backward on ROCm/CUDA).
         def _select_head(name: str, *, detach_trunk: bool = False) -> torch.Tensor:
             st = stacked.detach() if detach_trunk else stacked
             lh = last_hidden.detach() if detach_trunk else last_hidden
@@ -1346,7 +1393,8 @@ class EncoderV2Base(nn.Module):
         aux_seg = self._segment_reshape(aux_stats, K).mean(dim=2)
         aux_global = torch.cat([aux_stats.mean(dim=1), aux_stats.amax(dim=1)], dim=-1)
 
-        stems_gate_h = self.gate_cross_attn(self._segment_reshape(h_gate, K)) + self.stem_id_emb.view(1, 4, 1, -1)
+        gate_base = self.gate_cross_attn(self._segment_reshape(h_gate, K))
+        stems_gate_h = gate_base + self.stem_id_emb.to(dtype=gate_base.dtype).view(1, 4, 1, -1)
         aux_seg_rel = torch.cat(
             [aux_seg[:, :, 0:1] - aux_seg[:, :, 0:1].mean(dim=1, keepdim=True), aux_seg[:, :, 1:]],
             dim=-1,
@@ -1712,23 +1760,32 @@ def estimate_encoder_v2_base_step_flops(
     seq_len: int = 240,
     active_drop_ratio: float | None = None,
     stage: str = "stage1",
+    include_grad_checkpoint_recompute: bool = False,
 ) -> float:
     """Estimate forward + backward FLOPs per training step for MFU calculation.
 
     Counts exact dense GEMMs, Conv2d stem, ConvNeXt1D early blocks, DIFF V2 QK^T/AV attention
-    (accounting for `loop_upper_repeats`, `use_block_attnres`, and `active_drop_ratio`),
-    multi-query cross-attention readout, serving/teacher heads, and CF branch.
+    (accounting for `loop_upper_repeats`, `use_block_attnres`, `active_drop_ratio`, and
+    `mxu_align_tokens`), multi-query cross-attention readout, serving/teacher heads, and CF branch.
+
+    When `include_grad_checkpoint_recompute=False` (default), returns standard Model FLOPs (`3x`
+    forward for Stage-1, `1x` trunk + `3x` CF for Stage-2). When `True`, adds the extra `1x`
+    forward recomputation FLOPs for checkpointed early/upper blocks so Hardware MFU is reported
+    separately and honestly from Model MFU.
     """
     B = int(batch_size)
     T_full = int(seq_len)
     dr = float(cfg.drop_ratio if active_drop_ratio is None else active_drop_ratio)
-    if dr <= 0.0 or stage == "stage2":
+    if stage == "stage2":
         T_upper = T_full
-    elif cfg.stratified_segment_drop and (T_full % cfg.temporal_k == 0):
-        w = T_full // cfg.temporal_k
-        T_upper = cfg.temporal_k * max(1, min(w, int(round(w * (1.0 - dr)))))
     else:
-        T_upper = max(1, min(T_full, int(round(T_full * (1.0 - dr)))))
+        T_upper = compute_upper_seq_len(
+            T_full,
+            dr,
+            stratified_segment_drop=bool(cfg.stratified_segment_drop),
+            temporal_k=int(cfg.temporal_k),
+            mxu_align_tokens=int(cfg.mxu_align_tokens),
+        )
 
     D = int(cfg.d_model)
     H = int(cfg.n_heads)
@@ -1751,18 +1808,18 @@ def estimate_encoder_v2_base_step_flops(
     fwd_trunk += 2.0 * B * T_full * fuse_in * D
 
     # 2. Early ConvNeXt1D blocks (full sequence)
-    for _ in range(int(cfg.n_early_layers)):
-        fwd_trunk += 2.0 * B * T_full * (D * k_conv + 3 * D * int(cfg.early_ffn_dim))
+    early_block_fwd = 2.0 * B * T_full * (D * k_conv + 3 * D * int(cfg.early_ffn_dim))
+    n_early = int(cfg.n_early_layers)
+    fwd_trunk += float(n_early) * early_block_fwd
 
     # 3. Upper DIFF V2 blocks (at T_upper, respecting effective looped depth)
     q_dim = H * Dh
     kv_dim = Hkv * Dh
     eff_u = cfg.effective_upper_layers
-    for _ in range(eff_u):
-        attn_proj = D * (2 * q_dim + 2 * kv_dim + kv_dim + H + D)
-        attn_qk_av = 4.0 * H * T_upper * T_upper * Dh
-        fwd_trunk += 2.0 * B * (T_upper * attn_proj + attn_qk_av)
-        fwd_trunk += 2.0 * B * T_upper * (3 * D * ffn)
+    attn_proj = D * (2 * q_dim + 2 * kv_dim + kv_dim + H + D)
+    attn_qk_av = 4.0 * H * T_upper * T_upper * Dh
+    upper_block_fwd = 2.0 * B * (T_upper * attn_proj + attn_qk_av + T_upper * (3 * D * ffn))
+    fwd_trunk += float(eff_u) * upper_block_fwd
     if cfg.use_block_attnres:
         n_gates = max(1, (eff_u - 1) // int(cfg.attnres_block_size))
         fwd_trunk += 2.0 * B * T_upper * n_gates * (D * D)
@@ -1820,8 +1877,15 @@ def estimate_encoder_v2_base_step_flops(
     if stage == "stage2":
         # Trunk runs under torch.no_grad() (1x fwd only); CF branch runs fwd + bwd (3x)
         return float(fwd_trunk + 3.0 * fwd_cf)
-    # Stage-1 skips CF branch (`include_cf=False`) when using v2.2 side-adapter
-    return float(3.0 * (fwd_trunk if cfg.cf_side_adapter else (fwd_trunk + fwd_cf)))
+    # Stage-1 always skips CF branch (`include_cf=False`)
+    recompute_fwd = 0.0
+    if include_grad_checkpoint_recompute and bool(cfg.grad_checkpoint):
+        if bool(cfg.grad_checkpoint_early):
+            recompute_fwd += float(n_early) * early_block_fwd
+        ckpt_every = max(1, int(cfg.grad_checkpoint_every))
+        n_ckpt_upper = sum(1 for idx in range(eff_u) if (idx % ckpt_every == 0))
+        recompute_fwd += float(n_ckpt_upper) * upper_block_fwd
+    return float(3.0 * fwd_trunk + recompute_fwd)
 
 
 __all__ = [

@@ -69,8 +69,11 @@ def apply_rope_indexed(
     """
     if pos_ids is None:
         t = x.shape[2]
-        c = cos[:, :, :t, :].to(dtype=x.dtype)
-        s = sin[:, :, :t, :].to(dtype=x.dtype)
+        if cos.shape[2] == t and cos.dtype == x.dtype:
+            c, s = cos, sin
+        else:
+            c = cos[:, :, :t, :].to(dtype=x.dtype)
+            s = sin[:, :, :t, :].to(dtype=x.dtype)
     else:
         # cos/sin: (1, 1, max_len, D/2) -> base: (max_len, D/2)
         base_c = cos[0, 0]
@@ -82,21 +85,54 @@ def apply_rope_indexed(
     return torch.cat([x1 * c - x2 * s, x1 * s + x2 * c], dim=-1)
 
 
+def compute_upper_seq_len(
+    seq_len: int,
+    drop_ratio: float,
+    *,
+    stratified_segment_drop: bool = True,
+    temporal_k: int = 6,
+    mxu_align_tokens: int = 0,
+) -> int:
+    """Single source of truth for upper-stack kept token count `T_upper`.
+
+    When `mxu_align_tokens > 0` (e.g. `128` for TPU v5e/v6e MXU-128 systolic arrays) and
+    `drop_ratio > 0.0`, snaps `T_upper` to the nearest positive multiple of `mxu_align_tokens`
+    not exceeding `seq_len`. When `drop_ratio <= 0.0`, always returns exact `seq_len`.
+    """
+    t = int(seq_len)
+    dr = float(drop_ratio)
+    if dr <= 0.0:
+        return t
+    align = int(mxu_align_tokens or 0)
+    if align > 0 and t >= align:
+        raw_keep = max(1, min(t, int(round(t * (1.0 - dr)))))
+        snapped = int(round(raw_keep / float(align))) * align
+        max_aligned = (t // align) * align
+        return max(align, min(max_aligned, snapped))
+    k = int(temporal_k)
+    if stratified_segment_drop and k > 1 and (t % k == 0):
+        w = t // k
+        w_keep = max(1, min(w, int(round(w * (1.0 - dr)))))
+        return k * w_keep
+    return max(1, min(t, int(round(t * (1.0 - dr)))))
+
+
 def sample_token_drop_indices(
     batch_size: int,
     seq_len: int,
     drop_ratio: float,
     *,
     n_segments: int | None = None,
+    align_to: int | None = None,
     device: torch.device | None = None,
     generator: torch.Generator | None = None,
 ) -> torch.Tensor:
     """Sample AudioMAE-style random kept token indices `(B, T_keep)` in ascending time order.
 
-    If `n_segments` is provided and evenly divides `seq_len`, applies stratified random dropping
-    within each temporal window so downstream `K`-segment heads (`stream_compact`, `stem_active`)
-    stay strictly aligned to their true temporal windows while preserving exact random RoPE time
-    positions `pos_ids` across `[0, seq_len - 1]`.
+    If `n_segments` is provided and evenly divides both `seq_len` and `T_keep`, applies stratified
+    random dropping within each temporal window so downstream `K`-segment heads stay strictly
+    aligned to their temporal windows while preserving exact RoPE `pos_ids` across `[0, seq_len - 1]`.
+    If `align_to` (e.g. `128` for TPU MXU-128) is set, `T_keep` is snapped via `compute_upper_seq_len`.
     """
     b = int(batch_size)
     t = int(seq_len)
@@ -106,10 +142,18 @@ def sample_token_drop_indices(
     if dr == 0.0:
         return torch.arange(t, device=device, dtype=torch.long).unsqueeze(0).expand(b, t).contiguous()
 
-    if n_segments is not None and int(n_segments) > 1 and (t % int(n_segments) == 0):
-        k = int(n_segments)
+    k = int(n_segments) if (n_segments is not None and int(n_segments) > 1) else 1
+    t_keep = compute_upper_seq_len(
+        t,
+        dr,
+        stratified_segment_drop=(k > 1),
+        temporal_k=k,
+        mxu_align_tokens=int(align_to or 0),
+    )
+
+    if k > 1 and (t % k == 0) and (t_keep % k == 0):
         w = t // k
-        w_keep = max(1, min(w, int(round(w * (1.0 - dr)))))
+        w_keep = t_keep // k
         noise = torch.rand(b, k, w, device=device, generator=generator)
         local_idx = torch.topk(noise, k=w_keep, dim=-1, largest=False).indices
         local_idx = torch.sort(local_idx, dim=-1).values  # (B, K, w_keep)
@@ -117,7 +161,6 @@ def sample_token_drop_indices(
         pos_ids = (local_idx + offsets).reshape(b, k * w_keep)
         return pos_ids
 
-    t_keep = max(1, min(t, int(round(t * (1.0 - dr)))))
     noise = torch.rand(b, t, device=device, generator=generator)
     pos_ids = torch.topk(noise, k=t_keep, dim=-1, largest=False).indices
     return torch.sort(pos_ids, dim=-1).values
@@ -195,30 +238,30 @@ class DiffV2Attention(nn.Module):
         pos_ids: torch.Tensor | None = None,
     ) -> torch.Tensor:
         B, T, D = x.shape
-        q1, q2 = self.q_proj(x).chunk(2, dim=-1)
-        k1, k2 = self.k_proj(x).chunk(2, dim=-1)
-        v = self.v_proj(x).reshape(B, T, self.n_kv_heads, self.head_dim).transpose(1, 2)
-
-        q1 = apply_rope_indexed(
-            self.q1_norm(q1.reshape(B, T, self.n_heads, self.head_dim).transpose(1, 2)), cos, sin, pos_ids
-        )
-        q2 = apply_rope_indexed(
-            self.q2_norm(q2.reshape(B, T, self.n_heads, self.head_dim).transpose(1, 2)), cos, sin, pos_ids
-        )
-        k1 = apply_rope_indexed(
-            self.k1_norm(k1.reshape(B, T, self.n_kv_heads, self.head_dim).transpose(1, 2)), cos, sin, pos_ids
-        )
-        k2 = apply_rope_indexed(
-            self.k2_norm(k2.reshape(B, T, self.n_kv_heads, self.head_dim).transpose(1, 2)), cos, sin, pos_ids
-        )
-
-        k1 = self._expand_kv(k1)
-        k2 = self._expand_kv(k2)
-        v = self._expand_kv(v)
-
-        lam = torch.sigmoid(self.lambda_proj(x)).transpose(1, 2).unsqueeze(-1)  # (B, H, T, 1)
 
         if torch.onnx.is_in_onnx_export():
+            q1, q2 = self.q_proj(x).chunk(2, dim=-1)
+            k1, k2 = self.k_proj(x).chunk(2, dim=-1)
+            v = self.v_proj(x).reshape(B, T, self.n_kv_heads, self.head_dim).transpose(1, 2)
+
+            q1 = apply_rope_indexed(
+                self.q1_norm(q1.reshape(B, T, self.n_heads, self.head_dim).transpose(1, 2)), cos, sin, pos_ids
+            )
+            q2 = apply_rope_indexed(
+                self.q2_norm(q2.reshape(B, T, self.n_heads, self.head_dim).transpose(1, 2)), cos, sin, pos_ids
+            )
+            k1 = apply_rope_indexed(
+                self.k1_norm(k1.reshape(B, T, self.n_kv_heads, self.head_dim).transpose(1, 2)), cos, sin, pos_ids
+            )
+            k2 = apply_rope_indexed(
+                self.k2_norm(k2.reshape(B, T, self.n_kv_heads, self.head_dim).transpose(1, 2)), cos, sin, pos_ids
+            )
+
+            k1 = self._expand_kv(k1)
+            k2 = self._expand_kv(k2)
+            v = self._expand_kv(v)
+
+            lam = torch.sigmoid(self.lambda_proj(x)).transpose(1, 2).unsqueeze(-1)  # (B, H, T, 1)
             a1 = torch.softmax(torch.matmul(q1, k1.transpose(-2, -1)) * self.scale, dim=-1)
             a2 = torch.softmax(torch.matmul(q2, k2.transpose(-2, -1)) * self.scale, dim=-1)
             out = torch.matmul(a1 - lam * a2, v)
@@ -226,12 +269,37 @@ class DiffV2Attention(nn.Module):
                 out = self.subln(out)
             out = self.attn_drop(out)
         else:
+            # Keep fused F.rms_norm(..., weight) inside q1_norm/q2_norm/k1_norm/k2_norm so autograd
+            # does not save extra (B, T, 2H, Dh) tensors, while running RMSNorm on contiguous
+            # (B, T, H, Dh) and halving RoPE calls (2 instead of 4 per layer).
+            q1, q2 = self.q_proj(x).chunk(2, dim=-1)
+            k1, k2 = self.k_proj(x).chunk(2, dim=-1)
+            v = self.v_proj(x).reshape(B, T, self.n_kv_heads, self.head_dim).transpose(1, 2)
+
+            q1 = self.q1_norm(q1.reshape(B, T, self.n_heads, self.head_dim))
+            q2 = self.q2_norm(q2.reshape(B, T, self.n_heads, self.head_dim))
+            q12 = torch.cat([q1.transpose(1, 2), q2.transpose(1, 2)], dim=1)  # contiguous (B, 2H, T, Dh)
+
+            k1 = self.k1_norm(k1.reshape(B, T, self.n_kv_heads, self.head_dim))
+            k2 = self.k2_norm(k2.reshape(B, T, self.n_kv_heads, self.head_dim))
+            if self.n_rep == 1:
+                k12 = torch.cat([k1.transpose(1, 2), k2.transpose(1, 2)], dim=1)
+            else:
+                k12 = torch.cat(
+                    [self._expand_kv(k1.transpose(1, 2)), self._expand_kv(k2.transpose(1, 2))],
+                    dim=1,
+                )
+                v = self._expand_kv(v)
+
+            q12 = apply_rope_indexed(q12, cos, sin, pos_ids)
+            k12 = apply_rope_indexed(k12, cos, sin, pos_ids)
+            v12 = torch.cat([v, v], dim=1)
+
+            lam = torch.sigmoid(self.lambda_proj(x)).transpose(1, 2).unsqueeze(-1)  # (B, H, T, 1)
+
             # Batch (q1, q2) into a single fused SDPA call with dropout_p=0.0 so q1 & q2 never draw
             # independent dropout masks (which destroys differential common-mode cancellation!).
             # Apply optional per-head SubLN and shared post-diff dropout after (o1 - lam * o2).
-            q12 = torch.cat([q1, q2], dim=1)
-            k12 = torch.cat([k1, k2], dim=1)
-            v12 = torch.cat([v, v], dim=1)
             o12 = F.scaled_dot_product_attention(q12, k12, v12, dropout_p=0.0, is_causal=False)
             o1, o2 = o12.chunk(2, dim=1)
             out = o1 - lam * o2
@@ -377,13 +445,13 @@ class BlockAttnResGate(nn.Module):
         self.alpha = nn.Parameter(torch.full((1,), 0.2))
 
     def forward(self, cur_h: torch.Tensor, prev_blocks: list[torch.Tensor]) -> torch.Tensor:
-        q = self.q_proj(self.q_norm(cur_h)) + self.pseudo_query  # (B, T, D)
+        q = self.q_proj(self.q_norm(cur_h)) + self.pseudo_query.to(dtype=cur_h.dtype)  # (B, T, D)
         stack_v = torch.stack(prev_blocks, dim=2)  # (B, T, P, D)
         stack_k = self.k_norm(stack_v)  # (B, T, P, D)
         logits = torch.matmul(stack_k, q.unsqueeze(-1)).squeeze(-1) * self.scale  # (B, T, P)
         weights = torch.softmax(logits, dim=-1)  # (B, T, P)
         attended = torch.matmul(weights.unsqueeze(-2), stack_v).squeeze(-2)  # (B, T, D)
-        return cur_h + self.alpha * attended
+        return cur_h + self.alpha.to(dtype=attended.dtype) * attended
 
 
 class LoopStepLoRAAdapter(nn.Module):
@@ -400,7 +468,7 @@ class LoopStepLoRAAdapter(nn.Module):
         self.scale = nn.Parameter(torch.full((1,), 0.1))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return x + self.scale * self.up(F.silu(self.down(self.norm(x))))
+        return x + self.scale.to(dtype=x.dtype) * self.up(F.silu(self.down(self.norm(x))))
 
 
 @dataclass
