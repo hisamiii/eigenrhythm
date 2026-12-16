@@ -2296,7 +2296,6 @@ def stage1_v2_train_step(
     with torch.amp.autocast(device_type=dev_type, dtype=amp_dtype or torch.bfloat16, enabled=use_amp):
         if (
             compiled_step_module is not None
-            and not return_metrics
             and feats is not None
             and aux_stats is not None
         ):
@@ -2362,10 +2361,10 @@ def stage1_v2_train_step(
     if return_metrics or error_if_nonfinite:
         if prior_loss_tensor is not None:
             loss_val = float(eff_loss_t.item())
-            if return_metrics:
-                metrics["loss_total"] = loss_val
         else:
             loss_val = float(metrics["loss_total"]) if "loss_total" in metrics else float(step_loss_t.item())
+        if return_metrics:
+            metrics["loss_total"] = loss_val
         if gn_t is not None:
             gn_val = float(gn_t.item())
             grads_ok = math.isfinite(gn_val)

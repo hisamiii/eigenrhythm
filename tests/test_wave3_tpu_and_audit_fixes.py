@@ -497,14 +497,36 @@ def test_finding13_and_16_rdlae_deql_dual_feasible_and_symmetric_pairs(tmp_path:
     )
     assert np.isfinite(B_wood).all()
 
-    # Finding #16: pair orientation must be randomized (~50/50 a < b vs a > b), never 100% a < b
-    res = build_external_rdlae_fease_cf_pairs_and_svd(
+    # Finding #16 + Blocker #1: default keeps canonical undirected a < b contract;
+    # `randomize_order=True` yields ~50/50 symmetry, and Stage-2 base_pairs sampler randomizes orientation!
+    res_canon = build_external_rdlae_fease_cf_pairs_and_svd(
         npz_p, ease_l2=10.0, deql_b=0.25, rdlae_xi=0.45, woodbury_rank=0, top_k_per_track=10, svd_dim=8, seed=7
     )
-    pairs = res["pairs"]
-    assert len(pairs) > 20
-    frac_lt = float(np.mean(pairs[:, 0] < pairs[:, 1]))
-    assert 0.25 < frac_lt < 0.75, f"a < b asymmetry detected: frac(a < b)={frac_lt:.3f}"
+    pairs_canon = res_canon["pairs"]
+    assert len(pairs_canon) > 20
+    assert bool(np.all(pairs_canon[:, 0] < pairs_canon[:, 1])), "Default RDLAE pairs must keep canonical a < b!"
+
+    res_sym = build_external_rdlae_fease_cf_pairs_and_svd(
+        npz_p, ease_l2=10.0, deql_b=0.25, rdlae_xi=0.45, woodbury_rank=0, top_k_per_track=10, svd_dim=8,
+        randomize_order=True, seed=7,
+    )
+    pairs_sym = res_sym["pairs"]
+    assert len(pairs_sym) == len(pairs_canon)
+    frac_lt = float(np.mean(pairs_sym[:, 0] < pairs_sym[:, 1]))
+    assert 0.25 < frac_lt < 0.75, f"a < b asymmetry detected with randomize_order=True: frac(a < b)={frac_lt:.3f}"
+
+    import scripts.w3_train_worker as w_mod
+
+    ds_stub = object.__new__(w_mod.AlignedStage2CFDataset)
+    ds_stub.artist_pair_prob = 0.0
+    ds_stub._art_source_ids = []
+    ds_stub.aligned_user_items = []
+    ds_stub.base_pairs = pairs_canon
+    ds_stub.base_weights = res_canon["weights"]
+    g_sym = np.random.default_rng(123)
+    draws = [ds_stub._draw_one_pair_core(g_sym)[:2] for _ in range(400)]
+    s2_frac_lt = float(np.mean([a < b for a, b in draws]))
+    assert 0.30 < s2_frac_lt < 0.70, f"Stage-2 base_pairs orientation not symmetrized: {s2_frac_lt:.3f}"
 
 
 # ---------------------------------------------------------------------------
@@ -758,3 +780,389 @@ def test_task4_grad_checkpoint_parity_zero_dynamo_breaks_and_cli() -> None:
     assert c_on.grad_checkpoint is True
     script = colab_mod._build_remote_train_script(colab_mod.TrainColabConfig(grad_checkpoint=True))
     assert "--grad-checkpoint" in script
+
+
+# ---------------------------------------------------------------------------
+# Adversarial Gate Blockers #2, #3, #4, #5 CPU Regression Tests
+# ---------------------------------------------------------------------------
+
+
+def test_blocker2_incomplete_tar_compacts_and_excludes_missing_keys(tmp_path: Path) -> None:
+    import pytest
+    import soundfile as sf
+
+    import scripts.w3_train_worker as w
+    from eigenrhythm.encoder_v1.frontend import StereoMultiResFrontend
+
+    n_samples = 1000
+    sr = 24_000
+    all_keys = ["present_0", "missing_a", "present_2", "missing_b", "present_4"]
+    present_only = ["present_0", "present_2", "present_4"]
+    tar_p = tmp_path / "partial.tar"
+    t = np.linspace(0.0, n_samples / sr, n_samples, dtype=np.float32)
+    with tarfile.open(tar_p, "w") as tf:
+        for idx, k in enumerate(present_only):
+            buf = io.BytesIO()
+            freq = 220.0 * (idx + 1)
+            wav = np.stack([0.4 * np.sin(2.0 * np.pi * freq * t), 0.3 * np.cos(2.0 * np.pi * freq * t)], axis=-1)
+            sf.write(buf, wav, sr, format="WAV", subtype="PCM_16")
+            raw = buf.getvalue()
+            ti = tarfile.TarInfo(name=f"{k}.wav")
+            ti.size = len(raw)
+            tf.addfile(ti, io.BytesIO(raw))
+
+    fe = StereoMultiResFrontend().eval()
+    for use_u8 in (True, False):
+        cdir = tmp_path / f"cache_u8_{int(use_u8)}"
+        cache = w.DiskFrontendMmapCache(cdir, n_samples=n_samples, target_sr=sr)
+        meta = cache.build_streaming(
+            tar_sources=[tar_p],
+            keys=all_keys,
+            frontend=fe,
+            device=torch.device("cpu"),
+            batch_size=2,
+            num_workers=1,
+            quantize_u8=use_u8,
+        )
+        assert meta["n_tracks"] == 3
+        assert meta["n_written"] == 3
+        assert meta["n_missing"] == 2
+        assert len(cache) == 3
+        assert cache.has("missing_a") is False
+        assert cache.has("missing_b") is False
+        for k in present_only:
+            assert cache.has(k) is True
+        assert cache._is_complete_on_disk(all_keys, expected_contiguous_bands=False) is False
+
+        # Reload fresh cache from disk and verify missing keys stay excluded & present keys are non-zero finite
+        reloaded = w.DiskFrontendMmapCache(cdir, n_samples=n_samples, target_sr=sr)
+        reloaded.load_meta()
+        assert len(reloaded) == 3
+        assert reloaded.has("missing_a") is False
+        assert reloaded.has("missing_b") is False
+        with pytest.raises(KeyError):
+            reloaded.read_pair_fp16("missing_a")
+        for k in present_only:
+            f16, a16 = reloaded.read_pair_fp16(k)
+            assert torch.isfinite(f16).all() and torch.isfinite(a16).all()
+            assert float(f16.abs().max().item()) > 0.1, f"Zero-filled spectrogram for written key {k}"
+
+    # Legacy uncompacted meta with `present_keys` subset must also exclude missing keys on `load_meta()`
+    leg_dir = tmp_path / "legacy_partial"
+    leg_dir.mkdir(parents=True, exist_ok=True)
+    cache_ok = w.DiskFrontendMmapCache(tmp_path / "cache_u8_1", n_samples=n_samples, target_sr=sr)
+    cache_ok.load_meta()
+    (leg_dir / "frontend_feats_u8.bin").write_bytes(cache_ok.feats_u8_path.read_bytes())
+    (leg_dir / "frontend_scales_f32.bin").write_bytes(cache_ok.scales_path.read_bytes())
+    (leg_dir / "frontend_aux_fp16.bin").write_bytes(cache_ok.aux_path.read_bytes())
+    leg_meta = json.loads(cache_ok.meta_path.read_text(encoding="utf-8"))
+    leg_meta["keys"] = ["present_0", "missing_x", "present_2"]
+    leg_meta["present_keys"] = ["present_0", "present_2"]
+    (leg_dir / "frontend_meta.json").write_text(json.dumps(leg_meta), encoding="utf-8")
+    leg = w.DiskFrontendMmapCache(leg_dir, n_samples=n_samples, target_sr=sr)
+    leg.load_meta()
+    assert len(leg) == 2
+    assert leg.has("missing_x") is False
+    assert leg.has("present_0") is True and leg.has("present_2") is True
+
+
+def test_blocker3_and_4_double_resume_preflight_concurrency_and_fused_log(tmp_path: Path) -> None:
+    import soundfile as sf
+
+    import scripts.w3_train_worker as w
+    from eigenrhythm.encoder_v1.frontend import StereoMultiResFrontend
+    from eigenrhythm.encoder_v2.distill import (
+        EncoderV2Stage1Loss,
+        Stage1ForwardLossModule,
+        build_v2_adamw,
+        stage1_v2_train_step,
+    )
+    from eigenrhythm.encoder_v2.model import EncoderV2Base, EncoderV2BaseConfig
+
+    n_samples = 1000
+    sr = 24_000
+    n_tracks = 36
+    keys = [f"trk_{i:02d}" for i in range(n_tracks)]
+    tar_p = tmp_path / "slab_tracks.tar"
+    t = np.linspace(0.0, n_samples / sr, n_samples, dtype=np.float32)
+    with tarfile.open(tar_p, "w") as tf:
+        for i, k in enumerate(keys):
+            buf = io.BytesIO()
+            wav = np.stack([
+                0.35 * np.sin(2.0 * np.pi * (180.0 + 7.0 * i) * t),
+                0.25 * np.cos(2.0 * np.pi * (210.0 + 5.0 * i) * t),
+            ], axis=-1)
+            sf.write(buf, wav, sr, format="WAV", subtype="PCM_16")
+            raw = buf.getvalue()
+            ti = tarfile.TarInfo(name=f"{k}.wav")
+            ti.size = len(raw)
+            tf.addfile(ti, io.BytesIO(raw))
+
+    fe = StereoMultiResFrontend().eval()
+    cache = w.DiskFrontendMmapCache(tmp_path / "fe_slab", n_samples=n_samples, target_sr=sr)
+    cache.build_streaming(tar_sources=[tar_p], keys=keys, frontend=fe, device=torch.device("cpu"), batch_size=8, num_workers=1, quantize_u8=True)
+
+    class _StubIdx:
+        def __init__(self, stems_l: list[str]):
+            self.stems = stems_l
+
+        def fetch_item_tensors(self, idx: int) -> dict[str, torch.Tensor]:
+            return {"track_idx": torch.tensor(idx, dtype=torch.int64)}
+
+    stub_idx = _StubIdx(keys)
+    train_indices = list(range(n_tracks))
+
+    # 1. Blocker #3: bit-exact multi-rotation double-resume with TPU bg-thread prefetcher + preflight snapshot/restore
+    def _make_pipeline(start_rot: int, sampler_state: dict | None = None):
+        pool = w.RollingRamSlabPool(
+            cache, keys, n_slabs=6, active_slabs=2, swap_every_steps=3, block_size=2, seed=13, start_rotation=start_rot
+        )
+        ds = w.Stage1Wave3Dataset(cache, stub_idx, train_indices, n_samples=n_samples, ram_slab_pool=pool)
+        samp = w.RollingSlabBatchSampler(pool, batch_size=4, batches_per_epoch=64, seed=17)
+        if sampler_state is not None:
+            samp.load_state_dict(sampler_state)
+        loader = w.build_async_dataloader(ds, batch_size=4, num_workers=0, batch_sampler=samp, device=torch.device("cpu"))
+        pref = w.AsyncCUDAPrefetcher(loader, torch.device("cpu"), sampler=samp, slab_pool=pool, force_bg_thread=True)
+        return pool, ds, samp, loader, pref
+
+    # Continuous 12-step reference (rotates at steps 3, 6, 9)
+    p_ref, ds_ref, _s_ref, _l_ref, pf_ref = _make_pipeline(0)
+    ref_batches: list[list[int]] = []
+    try:
+        for step_num in range(1, 13):
+            _xb, tb = pf_ref.next_batch()
+            ref_batches.append(tb["track_idx"].tolist())
+            pf_ref.rotate_slab_synced(p_ref, step_num)
+        assert ds_ref._ram_slab_fallback_reads == 0
+    finally:
+        pf_ref.close()
+        p_ref.close()
+        ds_ref.close_worker_handles()
+
+    # Segmented double-resume: [1..4] -> save -> [5..8] (with preflight drain+restore!) -> save -> [9..12]
+    resumed_batches: list[list[int]] = []
+
+    # Segment 1: steps 1..4 (includes rotation #1 at step 3)
+    p1, ds1, _s1, _l1, pf1 = _make_pipeline(0)
+    try:
+        for step_num in range(1, 5):
+            _xb, tb = pf1.next_batch()
+            resumed_batches.append(tb["track_idx"].tolist())
+            pf1.rotate_slab_synced(p1, step_num)
+        rot1 = int(p1.rotations_completed)
+        st1 = pf1.last_yielded_sampler_state_dict()
+        assert rot1 == 1 and st1 is not None
+    finally:
+        pf1.close()
+        p1.close()
+        ds1.close_worker_handles()
+
+    # Segment 2: resume #1 at step 5..8 (includes preflight drain+restore + rotation #2 at step 6)
+    p2, ds2, s2, l2, pf2 = _make_pipeline(rot1, sampler_state=st1)
+    try:
+        assert p2.rotations_completed == 1
+        assert p2._active_version == 2
+        # Simulate preflight gate draining 5 batches then restoring exact pre-preflight sampler state
+        pre_pf_st = s2.state_dict()
+        for _ in range(5):
+            _ = pf2.next_batch()
+        pf2.close()
+        s2.load_state_dict(pre_pf_st)
+        pf2 = w.AsyncCUDAPrefetcher(l2, torch.device("cpu"), sampler=s2, slab_pool=p2, force_bg_thread=True)
+
+        for step_num in range(5, 9):
+            _xb, tb = pf2.next_batch()
+            resumed_batches.append(tb["track_idx"].tolist())
+            pf2.rotate_slab_synced(p2, step_num)
+        rot2 = int(p2.rotations_completed)
+        st2 = pf2.last_yielded_sampler_state_dict()
+        assert rot2 == 2 and st2 is not None
+    finally:
+        pf2.close()
+        p2.close()
+        ds2.close_worker_handles()
+
+    # Segment 3: resume #2 at step 9..12 (includes rotation #3 at step 9)
+    p3, ds3, _s3, _l3, pf3 = _make_pipeline(rot2, sampler_state=st2)
+    try:
+        assert p3.rotations_completed == 2
+        assert p3._active_version == 3
+        for step_num in range(9, 13):
+            _xb, tb = pf3.next_batch()
+            resumed_batches.append(tb["track_idx"].tolist())
+            pf3.rotate_slab_synced(p3, step_num)
+    finally:
+        pf3.close()
+        p3.close()
+        ds3.close_worker_handles()
+
+    assert resumed_batches == ref_batches, (
+        f"Double-resume batches diverged from continuous run!\nref={ref_batches}\nres={resumed_batches}"
+    )
+
+    # 2. Blocker #4a: Rapid concurrent prefetch + direct `pool.rotate_slab()` stress -> 0 fallback reads & clean thread exit
+    p_c, ds_c, _s_c, _l_c, pf_c = _make_pipeline(0)
+    try:
+        for i in range(30):
+            _xb, _tb = pf_c.next_batch()
+            if i % 3 == 0:
+                p_c.rotate_slab()
+        assert ds_c._ram_slab_fallback_reads == 0, f"Mid-batch slab eviction race! fallbacks={ds_c._ram_slab_fallback_reads}"
+    finally:
+        thr = pf_c._bg_thread
+        pf_c.close()
+        assert thr is None or not thr.is_alive(), "AsyncCUDAPrefetcher background thread leaked after close()"
+        p_c.close()
+        ds_c.close_worker_handles()
+
+    # 3. Blocker #4b: Fused compiled step stays active on log steps (`return_metrics=True`) with grad_accum > 1
+    cfg = EncoderV2BaseConfig(
+        d_model=64, n_early_layers=1, n_layers=1, n_heads=4, n_kv_heads=4,
+        ffn_dim=128, early_ffn_dim=128, stem_c2d=8, stem_c_aux=16, readout_heads=2,
+        dropout=0.0, drop_ratio=0.0, with_teacher_heads=True,
+    )
+    torch.manual_seed(0)
+    m = EncoderV2Base(cfg).train()
+    crit = EncoderV2Stage1Loss().train()
+    opt = build_v2_adamw(m, crit, lr=1e-3, stage="stage1")
+    fused_calls = [0]
+    inner_mod = Stage1ForwardLossModule(m, crit)
+
+    class _CountingFused(torch.nn.Module):
+        def forward(self, *args, **kwargs):
+            fused_calls[0] += 1
+            return inner_mod(*args, **kwargs)
+
+    c_mod = _CountingFused()
+    f1 = torch.randn(2, 240, 72)
+    a1 = torch.randn(2, 72, 4)
+    f2 = torch.randn(2, 240, 72)
+    a2 = torch.randn(2, 72, 4)
+    tgt = {"mulan": torch.randn(2, cfg.mulan_dim)}
+
+    r_mb0 = stage1_v2_train_step(
+        m, crit, opt, targets=tgt, feats=f1, aux_stats=a1,
+        compiled_step_module=c_mod, return_metrics=False, zero_grad=True, step_optimizer=False, loss_scale=0.5,
+    )
+    r_mb1 = stage1_v2_train_step(
+        m, crit, opt, targets=tgt, feats=f2, aux_stats=a2,
+        compiled_step_module=c_mod, return_metrics=True, zero_grad=False, step_optimizer=True, loss_scale=0.5,
+        prior_loss_tensor=r_mb0["_loss_tensor"],
+    )
+    assert fused_calls[0] == 2, f"Expected compiled_step_module on BOTH microbatches (incl. log step), got {fused_calls[0]}"
+    assert np.isfinite(r_mb1["loss_total"]) and np.isfinite(r_mb1["grad_norm"])
+
+
+def test_blocker5_colab_run_id_atomic_drain_launch_guard_and_bench_r6_wiring(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import subprocess
+    import sys
+
+    import scripts.train_encoder_v2_colab as colab_mod
+    from eigenrhythm.bench import bench_1k_p6, fast_eval
+    from eigenrhythm.config import Config
+
+    # 1. Atomic status write + per-run run_id nonce in remote bash script
+    dcfg = colab_mod.TrainColabConfig.v22_defaults(tpu="V5E1")
+    sh = colab_mod._build_remote_train_script(dcfg, run_id="nonce_xyz99")
+    assert 'RUN_ID=nonce_xyz99' in sh
+    assert 'mv -f "$STATUS_FILE.tmp" "$STATUS_FILE"' in sh
+    assert 'write_status_atomic "OK"' in sh
+
+    # 2. Execute generated `reattach_code` against temp files:
+    #    (a) stale status from old run_id is IGNORED
+    #    (b) matching run_id DRAINS trailing log lines BEFORE printing STATUS::OK
+    sf = tmp_path / "w3_train_status"
+    pf = tmp_path / "w3_train.pid"
+    lf = tmp_path / "w3_train.log"
+    lf.write_text("line_alpha\nline_final_summary loss=0.1234\n", encoding="utf-8")
+    sf.write_text("old_run_000:OK\n", encoding="utf-8")
+    pf.write_text("old_run_000:999999\n", encoding="utf-8")
+
+    re_code = colab_mod._build_reattach_exec_code(
+        heartbeat_s=10.0,
+        status_file=str(sf),
+        pid_file=str(pf),
+        log_file=str(lf),
+        run_id="new_run_111",
+    )
+    proc_stale = subprocess.run([sys.executable, "-c", re_code], capture_output=True, text=True, check=True)
+    assert "STATUS::OK" not in proc_stale.stdout, f"Stale run_id status was accepted! out={proc_stale.stdout!r}"
+    assert "DEAD_NO_STATUS::pid=None" in proc_stale.stdout
+
+    sf.write_text("new_run_111:OK\n", encoding="utf-8")
+    proc_match = subprocess.run([sys.executable, "-c", re_code], capture_output=True, text=True, check=True)
+    out_lines = [ln.strip() for ln in proc_match.stdout.splitlines() if ln.strip()]
+    assert any("line_final_summary loss=0.1234" in ln for ln in out_lines), f"Final log lines not drained! {out_lines}"
+    log_idx = next(i for i, ln in enumerate(out_lines) if "line_final_summary" in ln)
+    st_idx = next(i for i, ln in enumerate(out_lines) if ln == "STATUS::OK")
+    assert log_idx < st_idx, f"Log must drain BEFORE STATUS::OK: {out_lines}"
+
+    # 3. `elapsed >= 30.0` with ZERO kernel output must NOT set `launched = True` or switch to `reattach_code`
+    cfg = Config(raw={}, root=tmp_path)
+    fg_code = colab_mod._build_foreground_exec_code(heartbeat_s=30.0, run_id="r1")
+    reattach_code = colab_mod._build_reattach_exec_code(heartbeat_s=30.0, run_id="r1")
+    fake_clock = [0.0]
+
+    def _fake_mono() -> float:
+        fake_clock[0] += 45.0
+        return fake_clock[0]
+
+    monkeypatch.setattr(colab_mod.time, "monotonic", _fake_mono)
+    seen: list[str] = []
+
+    def _hang_then_ok(_cfg, _sess, code, *, log_prefix=None):
+        seen.append(code)
+        if len(seen) == 1:
+            raise RuntimeError("websocket handshake timed out with zero output")
+        return "FG_STARTED pid=123 run_id=r1\nSTATUS::OK\n"
+
+    out = colab_mod._colab_exec_foreground_stream(
+        cfg, "s1", fg_code, reattach_code=reattach_code, max_reconnects=2,
+        reconnect_backoff_s=0.1, sleep_fn=lambda _s: None, stream_fn=_hang_then_ok,
+    )
+    assert "STATUS::OK" in out
+    assert seen == [fg_code, fg_code], "Zero-output timeout >30s must NOT flip launched=True / switch to reattach_code!"
+
+    # 4. `bench_1k_p6` & `fast_eval` wire `canonicalize_entity_artist_ids` and R6 excludes `r6_exclude_all`
+    assert bench_1k_p6.canonicalize_entity_artist_ids is fast_eval.canonicalize_entity_artist_ids
+    # Verify `sample_stratified_1k_users` + `write_filtered_external_train_npz` honor canonicalized artist IDs
+    n_tr = 32
+    raw_arts = np.arange(n_tr, dtype=np.int64)
+    # Tracks 0 and 1 share artist_mbid -> canonicalize collapses them into one artist entity
+    canon_arts = fast_eval.canonicalize_entity_artist_ids(
+        raw_arts, artist_mbids=["mbid-dup", "mbid-dup"] + [None] * (n_tr - 2)
+    )
+    assert canon_arts[0] == canon_arts[1]
+    t_ptr = np.array([0, 26, 52], dtype=np.int64)
+    t_idx = np.concatenate([np.arange(26, dtype=np.int32), np.arange(26, dtype=np.int32)])
+    t_cnt = np.ones(52, dtype=np.int32)
+    ext_p = tmp_path / "ext_canon.npz"
+    np.savez_compressed(
+        ext_p,
+        t_ptr=t_ptr,
+        t_idx=t_idx,
+        t_cnt=t_cnt,
+        track_artist_id=raw_arts.astype(np.int32),
+        meta_json=np.frombuffer(json.dumps({"excluded_corpus_users": 0}).encode("utf-8"), dtype=np.uint8),
+    )
+    # Hold out track 0 in R6 -> canonicalized sibling track 1 MUST ALSO be stripped from r6_train_items!
+    ev_users, ev_ids, _ = bench_1k_p6.sample_stratified_1k_users(
+        ext_p,
+        np.array([0], dtype=np.int64),
+        n_light=1, n_medium=0, n_heavy_mid=0, n_heavy_super=0,
+        min_tracks=25, min_artists=12, seed=7,
+        track_artist_id_override=canon_arts,
+    )
+    r6_tr_set = set(ev_users[0]["r6_train_items"][0].tolist())
+    assert 0 not in r6_tr_set and 1 not in r6_tr_set, f"Canonicalized R6 sibling track 1 leaked into r6_train_items: {r6_tr_set}"
+    out_tr_p = tmp_path / "tr_canon.npz"
+    bench_1k_p6.write_filtered_external_train_npz(ext_p, ev_ids, out_tr_p, track_artist_id_override=canon_arts)
+    with np.load(out_tr_p, allow_pickle=False) as d_tr:
+        assert int(d_tr["track_artist_id"][0]) == int(d_tr["track_artist_id"][1])
+
+    # Verify `pop_r6` and `_train_reranker_pair_ext` in `bench_1k_p6.py` both mask `r6_exclude_all`
+    src_b1k = Path("src/eigenrhythm/bench/bench_1k_p6.py").read_text(encoding="utf-8")
+    assert "pop_r6[sorted(r6_exclude_all)] = 0.0" in src_b1k
+    assert "exclude_track_ids=r6_exclude_all, n_users=3000" in src_b1k

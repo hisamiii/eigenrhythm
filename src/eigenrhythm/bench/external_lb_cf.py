@@ -663,6 +663,7 @@ def build_external_ease_cf_pairs_and_svd(
     preserve_negative_edges: bool = False,
     neg_top_k_per_track: int = 10,
     neg_threshold: float = 1e-4,
+    randomize_order: bool = False,
     seed: int = 7,
 ) -> dict:
     """Build de-confounded cross-artist `EASE^R`-precision pairs + spectral SVD targets from external LB users.
@@ -750,10 +751,11 @@ def build_external_ease_cf_pairs_and_svd(
         sorted_edges = sorted(edge_w.items())
         pairs = np.array([e[0] for e in sorted_edges], dtype=np.int64)
         weights = np.array([e[1] for e in sorted_edges], dtype=np.float32)
-        # Symmetrize pair orientation deterministically to eliminate `a < b` popularity skew
-        orient_rng = np.random.default_rng(int(seed) + 1729)
-        flip = orient_rng.random(len(pairs)) < 0.5
-        pairs[flip] = pairs[flip, ::-1]
+        if randomize_order:
+            # Optional deterministic pair-orientation symmetrization when caller wants unordered pairs
+            orient_rng = np.random.default_rng(int(seed) + 1729)
+            flip = orient_rng.random(len(pairs)) < 0.5
+            pairs[flip] = pairs[flip, ::-1]
     else:
         pairs = np.zeros((0, 2), dtype=np.int64)
         weights = np.zeros(0, dtype=np.float32)
@@ -1098,6 +1100,7 @@ def build_external_rdlae_fease_cf_pairs_and_svd(
     neg_top_k_per_track: int = 10,
     neg_threshold: float = 1e-4,
     neg_audio_priority_emb: np.ndarray | None = None,
+    randomize_order: bool = False,
     seed: int = 7,
 ) -> dict:
     """Build strictly leak-free cross-artist pairs + spectral SVD targets via Propensity-RDLAE / DEQL / L^3AE."""
@@ -1155,10 +1158,11 @@ def build_external_rdlae_fease_cf_pairs_and_svd(
         sorted_edges = sorted(edge_w.items())
         pairs = np.array([e[0] for e in sorted_edges], dtype=np.int64)
         weights = np.array([e[1] for e in sorted_edges], dtype=np.float32)
-        # Symmetrize pair orientation deterministically to eliminate `a < b` popularity skew
-        orient_rng = np.random.default_rng(int(seed) + 1729)
-        flip = orient_rng.random(len(pairs)) < 0.5
-        pairs[flip] = pairs[flip, ::-1]
+        if randomize_order:
+            # Optional deterministic pair-orientation symmetrization when caller wants unordered pairs
+            orient_rng = np.random.default_rng(int(seed) + 1729)
+            flip = orient_rng.random(len(pairs)) < 0.5
+            pairs[flip] = pairs[flip, ::-1]
     else:
         pairs = np.zeros((0, 2), dtype=np.int64)
         weights = np.zeros(0, dtype=np.float32)

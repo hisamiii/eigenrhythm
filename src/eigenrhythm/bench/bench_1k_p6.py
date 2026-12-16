@@ -57,6 +57,7 @@ from eigenrhythm.bench.external_lb_cf import (
     sample_external_unseen_artist_users,
 )
 from eigenrhythm.bench.fast_eval import (
+    canonicalize_entity_artist_ids,
     compute_top_k_diversity,
     fast_rank_subset,
     fast_rank_subset_artist_capped,
@@ -164,6 +165,7 @@ def sample_stratified_1k_users(
     min_tracks: int = 25,
     min_artists: int = 12,
     seed: int = 2026,
+    track_artist_id_override: np.ndarray | None = None,
 ) -> tuple[list[dict], np.ndarray, dict]:
     """Sample 1,000 stratified held-out users from `external_lb_100k.npz` with 80/20 unseen-artist & R6 splits.
 
@@ -178,7 +180,11 @@ def sample_stratified_1k_users(
         t_ptr = np.asarray(d["t_ptr"], dtype=np.int64)
         t_idx = np.asarray(d["t_idx"], dtype=np.int32)
         t_cnt = np.asarray(d["t_cnt"], dtype=np.int32)
-        arts = np.asarray(d["track_artist_id"], dtype=np.int64)
+        arts = (
+            np.asarray(track_artist_id_override, dtype=np.int64)
+            if track_artist_id_override is not None
+            else np.asarray(d["track_artist_id"], dtype=np.int64)
+        )
         meta = json.loads(bytes(d["meta_json"]).decode("utf-8"))
 
     held_r6_set = {int(x) for x in held_r6_indices}
@@ -297,84 +303,12 @@ def sample_stratified_1k_users(
     return eval_users, eval_ids_arr, summary
 
 
-def canonicalize_entity_artist_ids(
-    arts: np.ndarray,
-    *,
-    artist_mbids: list[str | None] | None = None,
-    deezer_track_ids: list[int | None] | None = None,
-) -> np.ndarray:
-    """Merge fragmented artist IDs that share an `artist_mbid` or bit-identical `deezer_track_id` (union-find)."""
-    base = np.asarray(arts, dtype=np.int64)
-    n = len(base)
-    if n == 0 or (artist_mbids is None and deezer_track_ids is None):
-        return base.copy()
-
-    parent = list(range(n))
-
-    def _find(x: int) -> int:
-        while parent[x] != x:
-            parent[x] = parent[parent[x]]
-            x = parent[x]
-        return x
-
-    def _union(a: int, b: int) -> None:
-        ra, rb = _find(a), _find(b)
-        if ra != rb:
-            if ra < rb:
-                parent[rb] = ra
-            else:
-                parent[ra] = rb
-
-    first_by_art: dict[int, int] = {}
-    for i, a in enumerate(base.tolist()):
-        prev = first_by_art.get(a)
-        if prev is None:
-            first_by_art[a] = i
-        else:
-            _union(prev, i)
-
-    if artist_mbids is not None:
-        first_by_mbid: dict[str, int] = {}
-        for i, mb in enumerate(artist_mbids):
-            if not mb:
-                continue
-            key = str(mb).strip().lower()
-            if not key:
-                continue
-            prev = first_by_mbid.get(key)
-            if prev is None:
-                first_by_mbid[key] = i
-            else:
-                _union(prev, i)
-
-    if deezer_track_ids is not None:
-        first_by_dtid: dict[int, int] = {}
-        for i, dt in enumerate(deezer_track_ids):
-            if dt is None or int(dt) <= 0:
-                continue
-            key_i = int(dt)
-            prev = first_by_dtid.get(key_i)
-            if prev is None:
-                first_by_dtid[key_i] = i
-            else:
-                _union(prev, i)
-
-    root_to_id: dict[int, int] = {}
-    out = np.empty(n, dtype=np.int64)
-    for i in range(n):
-        r = _find(i)
-        cid = root_to_id.get(r)
-        if cid is None:
-            cid = len(root_to_id)
-            root_to_id[r] = cid
-        out[i] = cid
-    return out
-
-
 def write_filtered_external_train_npz(
     ext_npz_path: str | Path,
     eval_orig_ids: np.ndarray,
     out_npz_path: str | Path,
+    *,
+    track_artist_id_override: np.ndarray | None = None,
 ) -> dict:
     """Strip ALL `eval_orig_ids` rows AND bit-identical mirror accounts from `external_lb_100k.npz`."""
     import hashlib
@@ -383,7 +317,11 @@ def write_filtered_external_train_npz(
         t_ptr = np.asarray(d["t_ptr"], dtype=np.int64)
         t_idx = np.asarray(d["t_idx"], dtype=np.int32)
         t_cnt = np.asarray(d["t_cnt"], dtype=np.int32)
-        arts = np.asarray(d["track_artist_id"], dtype=np.int64)
+        arts = (
+            np.asarray(track_artist_id_override, dtype=np.int64)
+            if track_artist_id_override is not None
+            else np.asarray(d["track_artist_id"], dtype=np.int64)
+        )
         orig_meta = json.loads(bytes(d["meta_json"]).decode("utf-8"))
 
     U_ext = len(t_ptr) - 1
@@ -2241,17 +2179,24 @@ def run_bench_1k_p6(
 
     pack_ref = load_fast_pack(bench_dir / "fast_pack_p6f.npz")
     held_r6_indices = np.asarray(pack_ref.held_r6_indices, dtype=np.int64)
-    arts = np.asarray(pack_ref.track_artist_id, dtype=np.int64)
+    cat_meta, track_genre_probs, _track_dom_genre = load_catalog_meta_and_genres(bench_dir)
+    arts = canonicalize_entity_artist_ids(
+        np.asarray(pack_ref.track_artist_id, dtype=np.int64),
+        artist_mbids=[m.get("artist_mbid") for m in cat_meta],
+        deezer_track_ids=[m.get("deezer_track_id") for m in cat_meta],
+    )
     held_r6_set = {int(x) for x in held_r6_indices}
     N = pack_ref.N
     mix_db = pack_ref.dynamics[:, 8]
 
     log.info("=== STEP 1: Strict Zero-Leakage 1,000-User Split & Filtered 40,956-User Train Set ===")
     eval_users, eval_orig_ids, split_summary = sample_stratified_1k_users(
-        ext_npz, held_r6_indices, seed=2026
+        ext_npz, held_r6_indices, seed=2026, track_artist_id_override=arts
     )
     train_npz = cache_dir / "ext_lb_train_40k.npz"
-    train_meta = write_filtered_external_train_npz(ext_npz, eval_orig_ids, train_npz)
+    train_meta = write_filtered_external_train_npz(
+        ext_npz, eval_orig_ids, train_npz, track_artist_id_override=arts
+    )
     train_user_pop = train_meta["train_user_pop"]
     train_play_sum = train_meta["train_play_sum"]
     n_train_users = int(train_meta["n_train_track_users"])
@@ -2262,8 +2207,7 @@ def run_bench_1k_p6(
     pop_score_tr = train_user_pop.astype(np.float64) + 0.01 * np.log1p(train_play_sum)
     long_tail_mask = pop_score_tr <= float(np.median(pop_score_tr))
 
-    # Catalog metadata, genre profiles, neutral diversity embeddings, and 16 taste clusters
-    cat_meta, track_genre_probs, _track_dom_genre = load_catalog_meta_and_genres(bench_dir)
+    # Neutral diversity embeddings and 16 taste clusters
     neutral_emb = np.asarray(pack_ref.mu_mid, dtype=np.float32)
     neutral_emb = neutral_emb / (np.linalg.norm(neutral_emb, axis=1, keepdims=True) + 1e-8)
     K_CLUSTERS = 16
@@ -2441,7 +2385,8 @@ def run_bench_1k_p6(
     pop_vec = pop_score_tr.astype(np.float32)
     scores_cold["popularity"] = np.broadcast_to(pop_vec[None, :], (U_eval, N)).copy()
     pop_r6 = pop_vec.copy()
-    pop_r6[held_r6_indices] = 0.0
+    if r6_exclude_all:
+        pop_r6[sorted(r6_exclude_all)] = 0.0
     scores_r6["popularity"] = np.broadcast_to(pop_r6[None, :], (U_eval, N)).copy()
 
     # 5b. EASE^R & Hybrid Audio-EASE^R (fit strictly on 40,956 train users!)
@@ -2555,7 +2500,7 @@ def run_bench_1k_p6(
     mlp_1r, mlp_ar, n_rr_r = _train_reranker_pair_ext(
         train_npz, v_dict_r, arts, precs=precs_r6, eb_mix=EB_MIX,
         clap2_views=(views["clap2_s"], views["r_clap2_s"], precs_r6["clap2_s"]),
-        exclude_track_ids=held_r6_set, n_users=3000, top_k=K_TOP, seed=seed + 10,
+        exclude_track_ids=r6_exclude_all, n_users=3000, top_k=K_TOP, seed=seed + 10,
     )
     log.info("Trained zero-leakage ListNetRerankerMLP on %d main / %d R6 train users", n_rr_m, n_rr_r)
 

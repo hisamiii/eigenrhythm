@@ -188,6 +188,80 @@ def compute_top_k_diversity(
     return uniq_art, ild
 
 
+def canonicalize_entity_artist_ids(
+    arts: np.ndarray,
+    *,
+    artist_mbids: list[str | None] | None = None,
+    deezer_track_ids: list[int | None] | None = None,
+) -> np.ndarray:
+    """Merge fragmented artist IDs that share an `artist_mbid` or bit-identical `deezer_track_id` (union-find)."""
+    base = np.asarray(arts, dtype=np.int64)
+    n = len(base)
+    if n == 0 or (artist_mbids is None and deezer_track_ids is None):
+        return base.copy()
+
+    parent = list(range(n))
+
+    def _find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def _union(a: int, b: int) -> None:
+        ra, rb = _find(a), _find(b)
+        if ra != rb:
+            if ra < rb:
+                parent[rb] = ra
+            else:
+                parent[ra] = rb
+
+    first_by_art: dict[int, int] = {}
+    for i, a in enumerate(base.tolist()):
+        prev = first_by_art.get(a)
+        if prev is None:
+            first_by_art[a] = i
+        else:
+            _union(prev, i)
+
+    if artist_mbids is not None:
+        first_by_mbid: dict[str, int] = {}
+        for i, mb in enumerate(artist_mbids):
+            if not mb:
+                continue
+            key = str(mb).strip().lower()
+            if not key:
+                continue
+            prev = first_by_mbid.get(key)
+            if prev is None:
+                first_by_mbid[key] = i
+            else:
+                _union(prev, i)
+
+    if deezer_track_ids is not None:
+        first_by_dtid: dict[int, int] = {}
+        for i, dt in enumerate(deezer_track_ids):
+            if dt is None or int(dt) <= 0:
+                continue
+            key_i = int(dt)
+            prev = first_by_dtid.get(key_i)
+            if prev is None:
+                first_by_dtid[key_i] = i
+            else:
+                _union(prev, i)
+
+    root_to_id: dict[int, int] = {}
+    out = np.empty(n, dtype=np.int64)
+    for i in range(n):
+        r = _find(i)
+        cid = root_to_id.get(r)
+        if cid is None:
+            cid = len(root_to_id)
+            root_to_id[r] = cid
+        out[i] = cid
+    return out
+
+
 def _pack_csr(lists: list[np.ndarray], dtype) -> tuple[np.ndarray, np.ndarray]:
     ptrs = np.zeros(len(lists) + 1, dtype=np.int64)
     for i, arr in enumerate(lists):
@@ -782,7 +856,16 @@ def build_fast_pack(
     N: int = data["N"]
     users = data["users"]
     U = len(users)
-    track_artist_id: np.ndarray = data["track_artist_id"]
+    cat_meta = data.get("catalog") or []
+    track_artist_id: np.ndarray = (
+        canonicalize_entity_artist_ids(
+            data["track_artist_id"],
+            artist_mbids=[m.get("artist_mbid") for m in cat_meta],
+            deezer_track_ids=[m.get("deezer_track_id") for m in cat_meta],
+        )
+        if len(cat_meta) == N
+        else np.asarray(data["track_artist_id"], dtype=np.int64)
+    )
     v2_dir = bdir / "embeddings_v2"
 
     # 1. Load or compute whitened MuQ-MuLan views (384-d) & loudness-clean drop_pc1=True OMAR/stems (256-d)

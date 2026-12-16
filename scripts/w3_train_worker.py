@@ -1085,28 +1085,35 @@ class DiskFrontendMmapCache:
             meta = json.loads(self.meta_path.read_text(encoding="utf-8"))
         except Exception:
             return False
-        if meta.get("keys") != expected_keys:
+        meta_keys = meta.get("keys")
+        if meta_keys != expected_keys:
+            return False
+        n_exp = len(expected_keys)
+        if int(meta.get("n_written", n_exp)) != n_exp:
+            return False
+        present_keys = meta.get("present_keys")
+        if present_keys is not None and list(present_keys) != expected_keys:
             return False
         if int(meta.get("n_frames", -1)) != self.n_frames:
             return False
         if bool(meta.get("contiguous_energy_bands", False)) != bool(expected_contiguous_bands):
             return False
-        exp_a = len(expected_keys) * self.aux_row_bytes
+        exp_a = n_exp * self.aux_row_bytes
         if self.aux_path.stat().st_size != exp_a:
             return False
         if meta.get("dtype") == "uint8_per_channel":
             sc_path, _sc_dtype, sc_row_b = self._resolve_u8_scales_meta(meta)
             if not (self.feats_u8_path.is_file() and sc_path.is_file()):
                 return False
-            exp_u8 = len(expected_keys) * self.feats_u8_row_bytes
-            exp_sc = len(expected_keys) * sc_row_b
+            exp_u8 = n_exp * self.feats_u8_row_bytes
+            exp_sc = n_exp * sc_row_b
             return (
                 self.feats_u8_path.stat().st_size == exp_u8
                 and sc_path.stat().st_size == exp_sc
             )
         if not self.feats_path.is_file():
             return False
-        exp_f = len(expected_keys) * self.feats_row_bytes
+        exp_f = n_exp * self.feats_row_bytes
         return self.feats_path.stat().st_size == exp_f
 
     def build_streaming(
@@ -1270,6 +1277,54 @@ class DiskFrontendMmapCache:
                 if unlink_after_tar:
                     local_tar.unlink(missing_ok=True)
                     tars_unlinked += 1
+
+            # Compact in-place so unwritten slots are NEVER indexed or left zero-filled on disk.
+            # Swap-compaction copies only tail written rows into leading holes (O(missing) I/O!).
+            n_written = len(written_slots)
+            if n_written == 0:
+                raise RuntimeError(
+                    f"DiskFrontendMmapCache.build_streaming decoded 0/{total_n} requested keys from {len(tar_sources)} tar(s)"
+                )
+            if n_written < total_n:
+                compact_keys = list(self.keys)
+                holes = [i for i in range(n_written) if i not in written_slots]
+                tail_written = [i for i in range(n_written, total_n) if i in written_slots]
+                assert len(holes) == len(tail_written)
+                f_row_b = self.feats_u8_row_bytes if self.use_u8 else self.feats_row_bytes
+                for dst, src in zip(holes, tail_written):
+                    os.pwrite(feats_fd, os.pread(feats_fd, f_row_b, src * f_row_b), dst * f_row_b)
+                    if self.use_u8:
+                        assert scales_fd is not None
+                        os.pwrite(
+                            scales_fd,
+                            os.pread(scales_fd, self.scales_row_bytes, src * self.scales_row_bytes),
+                            dst * self.scales_row_bytes,
+                        )
+                    os.pwrite(
+                        aux_fd,
+                        os.pread(aux_fd, self.aux_row_bytes, src * self.aux_row_bytes),
+                        dst * self.aux_row_bytes,
+                    )
+                    compact_keys[dst] = self.keys[src]
+                self.keys = compact_keys[:n_written]
+                self.key_to_slot = {k: i for i, k in enumerate(self.keys)}
+                total_f_bytes = n_written * f_row_b
+                total_sc_bytes = (n_written * self.scales_row_bytes) if self.use_u8 else 0
+                total_a_bytes = n_written * self.aux_row_bytes
+                os.ftruncate(feats_fd, total_f_bytes)
+                if self.use_u8 and scales_fd is not None:
+                    os.ftruncate(scales_fd, total_sc_bytes)
+                os.ftruncate(aux_fd, total_a_bytes)
+                log.warning(
+                    "DiskFrontendMmapCache compacted incomplete tar build: kept %d/%d written tracks (%d missing excluded)",
+                    n_written,
+                    total_n,
+                    total_n - n_written,
+                )
+        except Exception:
+            for p_bad in (self.feats_u8_path, self.feats_path, self.scales_path, self.aux_path, self.meta_path):
+                p_bad.unlink(missing_ok=True)
+            raise
         finally:
             os.close(feats_fd)
             if scales_fd is not None:
@@ -1278,11 +1333,11 @@ class DiskFrontendMmapCache:
             if tar_fetcher is not None and tmp_dl_dir.exists():
                 shutil.rmtree(tmp_dl_dir, ignore_errors=True)
 
-        # Compact key list if only a subset of requested keys was found in tar_sources
-        present_keys = [k for i, k in enumerate(self.keys) if i in written_slots]
         meta = {
-            "n_tracks": total_n,
-            "n_written": len(written_slots),
+            "n_tracks": len(self.keys),
+            "n_requested": total_n,
+            "n_written": len(self.keys),
+            "n_missing": total_n - len(self.keys),
             "n_channels": self.n_channels,
             "n_frames": self.n_frames,
             "aux_dim": self.aux_dim,
@@ -1292,7 +1347,7 @@ class DiskFrontendMmapCache:
             "dtype": "uint8_per_channel" if self.use_u8 else "float16",
             "scales_dtype": self.scales_dtype if self.use_u8 else None,
             "keys": self.keys,
-            "present_keys": present_keys,
+            "present_keys": self.keys,
             "disk_bytes": total_f_bytes + total_sc_bytes + total_a_bytes,
             "tars_unlinked": tars_unlinked,
             "build_s": round(time.perf_counter() - t0, 3),
@@ -1315,8 +1370,16 @@ class DiskFrontendMmapCache:
             and self.feats_u8_path.is_file()
             and self.scales_path.is_file()
         )
-        self.keys = [str(k) for k in meta["keys"]]
-        self.key_to_slot = {k: i for i, k in enumerate(self.keys)}
+        raw_keys = [str(k) for k in meta["keys"]]
+        present_raw = meta.get("present_keys")
+        if present_raw is not None and len(present_raw) < len(raw_keys):
+            # Legacy uncompacted cache on disk: strictly exclude unwritten slots from `keys` & `key_to_slot`
+            present_set = {str(k) for k in present_raw}
+            self.keys = [k for k in raw_keys if k in present_set]
+            self.key_to_slot = {k: i for i, k in enumerate(raw_keys) if k in present_set}
+        else:
+            self.keys = raw_keys
+            self.key_to_slot = {k: i for i, k in enumerate(self.keys)}
 
     def has(self, key: str) -> bool:
         return str(key) in self.key_to_slot
@@ -1525,23 +1588,27 @@ class RollingRamSlabPool:
             a_16 = torch.empty((self._max_slab_n, self.n_frames, self.aux_dim), dtype=torch.float16)
             self._buffers.append(_RamSlabBuffer(feats_u8=f_u8, feats_fp16=f_16, scales_f16=sc_buf, aux_fp16=a_16))
 
+        start_rot = max(0, int(start_rotation))
         self._lock = threading.RLock()
         self._stop_event = threading.Event()
         self._active_buf_indices: list[int] = list(range(self.active_slabs))
         self._staging_buf_idx: int | None = self.active_slabs if self.rolling else None
         self._pos_to_loc: dict[int, tuple[int, int]] = {}
         self._active_positions: np.ndarray = np.empty(0, dtype=np.int64)
-        self._active_version: int = 0
+        # `_rebuild_index_locked()` increments `_active_version` by +1 during init -> `start_rot + 1`,
+        # matching the post-`start_rot` active version so resumed sampler decks stay valid across
+        # single AND double resumes!
+        self._active_version: int = start_rot
         self._preload_thread: threading.Thread | None = None
         self._preload_done = threading.Event()
         self._preload_done.set()
         self._preload_error: BaseException | None = None
         self._last_preload_s: float = 0.0
-        self.rotations_completed: int = 0
+        self.rotations_completed: int = start_rot
         self.total_wait_s: float = 0.0
         self.closed: bool = False
 
-        rot0 = int(start_rotation) % self.n_slabs
+        rot0 = start_rot % self.n_slabs
         init_slabs = [(rot0 + i) % self.n_slabs for i in range(self.active_slabs)]
         self._next_slab_cursor: int = (rot0 + self.active_slabs) % self.n_slabs
 
@@ -1972,10 +2039,23 @@ class RollingSlabBatchSampler:
         self.pool = pool
         self.batch_size = max(1, int(batch_size))
         self.batches_per_epoch = max(1, int(batches_per_epoch))
+        self._state_lock = threading.RLock()
         self._rng = np.random.default_rng(int(seed))
         self._deck_version: int = -1
         self._deck: np.ndarray = np.empty(0, dtype=np.int64)
         self._cursor: int = 0
+
+    @staticmethod
+    def _clone_rng_state(st: dict[str, Any]) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        for k, v in st.items():
+            if isinstance(v, dict):
+                out[k] = RollingSlabBatchSampler._clone_rng_state(v)
+            elif isinstance(v, np.ndarray):
+                out[k] = v.copy()
+            else:
+                out[k] = v
+        return out
 
     def _refill_deck(self, active_ver: int, active_pos: np.ndarray) -> None:
         if len(active_pos) <= 0:
@@ -1986,59 +2066,94 @@ class RollingSlabBatchSampler:
         self._deck_version = int(active_ver)
 
     def _next_batch(self) -> list[int]:
-        active_ver, active_pos = self.pool.active_positions_snapshot()
-        n_act = len(active_pos)
-        if n_act <= 0:
-            raise RuntimeError("RollingRamSlabPool has 0 active tracks (closed or uninitialized)")
-        if self._deck_version != active_ver or len(self._deck) == 0:
+        with self._state_lock:
+            active_ver, active_pos = self.pool.active_positions_snapshot()
+            n_act = len(active_pos)
+            if n_act <= 0:
+                raise RuntimeError("RollingRamSlabPool has 0 active tracks (closed or uninitialized)")
+            if self._deck_version != active_ver or len(self._deck) == 0:
+                self._refill_deck(active_ver, active_pos)
+            bs = self.batch_size
+            if bs > n_act:
+                out: list[int] = []
+                while len(out) < bs:
+                    if self._cursor >= len(self._deck):
+                        self._refill_deck(active_ver, active_pos)
+                    take = min(bs - len(out), len(self._deck) - self._cursor)
+                    out.extend(self._deck[self._cursor : self._cursor + take].tolist())
+                    self._cursor += take
+                return out
+            if self._cursor + bs <= len(self._deck):
+                batch = self._deck[self._cursor : self._cursor + bs].tolist()
+                self._cursor += bs
+                return batch
+            # Remainder + non-overlapping prefix from freshly shuffled deck -> 0 intra-batch duplicates!
+            rem = self._deck[self._cursor :]
+            rem_set = set(rem.tolist())
             self._refill_deck(active_ver, active_pos)
-        bs = self.batch_size
-        if bs > n_act:
-            out: list[int] = []
-            while len(out) < bs:
-                if self._cursor >= len(self._deck):
-                    self._refill_deck(active_ver, active_pos)
-                take = min(bs - len(out), len(self._deck) - self._cursor)
-                out.extend(self._deck[self._cursor : self._cursor + take].tolist())
-                self._cursor += take
-            return out
-        if self._cursor + bs <= len(self._deck):
-            batch = self._deck[self._cursor : self._cursor + bs].tolist()
-            self._cursor += bs
-            return batch
-        # Remainder + non-overlapping prefix from freshly shuffled deck -> 0 intra-batch duplicates!
-        rem = self._deck[self._cursor :]
-        rem_set = set(rem.tolist())
-        self._refill_deck(active_ver, active_pos)
-        need = bs - len(rem)
-        if need <= 0:
-            return rem[:bs].tolist()
-        # Move any elements overlapping `rem` behind the first `need` slots while preserving shuffle order
-        if rem_set:
-            keep_mask = np.fromiter((int(x) not in rem_set for x in self._deck), dtype=bool, count=len(self._deck))
-            self._deck = np.concatenate([self._deck[keep_mask], self._deck[~keep_mask]])
-        head = self._deck[:need]
-        self._cursor = need
-        return np.concatenate([rem, head]).tolist()
+            need = bs - len(rem)
+            if need <= 0:
+                return rem[:bs].tolist()
+            # Move any elements overlapping `rem` behind the first `need` slots while preserving shuffle order
+            if rem_set:
+                keep_mask = np.fromiter((int(x) not in rem_set for x in self._deck), dtype=bool, count=len(self._deck))
+                self._deck = np.concatenate([self._deck[keep_mask], self._deck[~keep_mask]])
+            head = self._deck[:need]
+            self._cursor = need
+            return np.concatenate([rem, head]).tolist()
+
+    def snapshot_lightweight(self) -> dict[str, Any]:
+        """O(1) zero-copy per-batch snapshot (shares immutable `_deck` ndarray reference)."""
+        with self._state_lock:
+            return {
+                "rng_state": self._clone_rng_state(self._rng.bit_generator.state),
+                "deck_version": int(self._deck_version),
+                "deck_ref": self._deck,
+                "cursor": int(self._cursor),
+            }
+
+    def restore_lightweight(self, snap: dict[str, Any] | None) -> None:
+        if not snap:
+            return
+        with self._state_lock:
+            if "rng_state" in snap:
+                self._rng.bit_generator.state = self._clone_rng_state(snap["rng_state"])
+            self._deck_version = int(snap.get("deck_version", -1))
+            deck_ref = snap.get("deck_ref")
+            if deck_ref is not None:
+                self._deck = np.asarray(deck_ref, dtype=np.int64)
+            self._cursor = int(snap.get("cursor", 0))
+
+    @classmethod
+    def materialize_state_dict(cls, snap: dict[str, Any]) -> dict[str, Any]:
+        deck_ref = snap.get("deck_ref")
+        return {
+            "rng_state": cls._clone_rng_state(snap["rng_state"]),
+            "deck_version": int(snap["deck_version"]),
+            "deck": deck_ref.tolist() if isinstance(deck_ref, np.ndarray) else list(snap.get("deck", [])),
+            "cursor": int(snap["cursor"]),
+        }
 
     def state_dict(self) -> dict[str, Any]:
-        return {
-            "rng_state": self._rng.bit_generator.state,
-            "deck_version": int(self._deck_version),
-            "deck": self._deck.tolist(),
-            "cursor": int(self._cursor),
-        }
+        with self._state_lock:
+            return {
+                "rng_state": self._clone_rng_state(self._rng.bit_generator.state),
+                "deck_version": int(self._deck_version),
+                "deck": self._deck.tolist(),
+                "cursor": int(self._cursor),
+            }
 
     def load_state_dict(self, state: dict[str, Any] | None) -> None:
         if not state:
             return
-        if "rng_state" in state:
-            self._rng.bit_generator.state = state["rng_state"]
-        self._deck_version = int(state.get("deck_version", -1))
-        deck_l = state.get("deck")
-        if deck_l is not None:
-            self._deck = np.asarray(deck_l, dtype=np.int64)
-        self._cursor = int(state.get("cursor", 0))
+        with self._state_lock:
+            if "rng_state" in state:
+                self._rng.bit_generator.state = self._clone_rng_state(state["rng_state"])
+            self._deck_version = int(state.get("deck_version", -1))
+            deck_l = state.get("deck")
+            if deck_l is not None:
+                self._deck = np.asarray(deck_l, dtype=np.int64)
+            self._cursor = int(state.get("cursor", 0))
 
     def __len__(self) -> int:
         return self.batches_per_epoch
@@ -2821,7 +2936,11 @@ class AlignedStage2CFDataset:
             return la, lb, w, sid, False
         assert self.base_pairs is not None and self.base_weights is not None
         sel = int(g.integers(0, len(self.base_pairs)))
-        return int(self.base_pairs[sel, 0]), int(self.base_pairs[sel, 1]), float(self.base_weights[sel]), 0, False
+        pa = int(self.base_pairs[sel, 0])
+        pb = int(self.base_pairs[sel, 1])
+        if float(g.random()) < 0.5:
+            pa, pb = pb, pa
+        return pa, pb, float(self.base_weights[sel]), 0, False
 
     def sample_one_aligned_pair(self, rng: np.random.Generator | None = None) -> dict[str, Any]:
         """Sample ONE verified aligned `(local_a, local_b)` pair using an explicit per-worker `Generator`."""
@@ -3626,6 +3745,7 @@ class Stage1Wave3Dataset(Dataset):
         self.indices = [int(i) for i in indices]
         self.stems = [shard_index.stems[i] for i in self.indices]
         self._ram_slab_pool: RollingRamSlabPool | None = ram_slab_pool
+        self._ram_slab_fallback_reads: int = 0
 
         # Extract lightweight picklable references (NEVER hold open fds or decoders in parent!)
         self._fe_feats_path: str | None = None
@@ -3789,6 +3909,7 @@ class Stage1Wave3Dataset(Dataset):
             res = self._ram_slab_pool.read_resident(pos_i)
             if res is not None:
                 return {"feats": res[0], "aux_stats": res[1]}, targets
+            self._ram_slab_fallback_reads += 1
         if self.is_frontend_cached and self._fe_slot_map is not None and stem in self._fe_slot_map:
             if self._fe_use_u8:
                 q_t, ls_t, a_t = self._read_frontend_u8(stem)
@@ -4095,59 +4216,101 @@ class AsyncCUDAPrefetcher:
       to overlap `uint8`/`fp16` H2D transfer and dequantization with TPU compute.
     """
 
-    def __init__(self, loader: DataLoader, device: torch.device):
+    def __init__(
+        self,
+        loader: DataLoader,
+        device: torch.device,
+        *,
+        sampler: Any | None = None,
+        slab_pool: RollingRamSlabPool | None = None,
+        force_bg_thread: bool = False,
+    ):
         self.loader = loader
         self.device = device
+        self._sampler = sampler
+        self._slab_pool = slab_pool
         self._iter: Iterator[Any] = iter(loader)
         self._use_cuda_stream = device.type == "cuda"
-        self._use_bg_thread = device.type == "tpu"
+        self._use_bg_thread = (device.type == "tpu") or bool(force_bg_thread)
         self._stream = torch.cuda.Stream(device=device) if self._use_cuda_stream else None
-        self._next_batch: Any | None = None
+        self._next_batch: tuple[Any, dict[str, Any] | None] | None = None
         self._bg_q: queue.Queue[tuple[bool, Any]] | None = None
         self._bg_stop: threading.Event | None = None
         self._bg_thread: threading.Thread | None = None
+        self.last_yielded_sampler_snapshot: dict[str, Any] | None = (
+            self._sampler.snapshot_lightweight()
+            if (self._sampler is not None and hasattr(self._sampler, "snapshot_lightweight"))
+            else None
+        )
         if self._use_cuda_stream:
             self._preload()
         elif self._use_bg_thread:
-            self._bg_q = queue.Queue(maxsize=2)
-            self._bg_stop = threading.Event()
-            self._bg_thread = threading.Thread(target=self._bg_loop, daemon=True)
-            self._bg_thread.start()
+            self._start_bg_thread()
 
-    def _next_cpu_batch(self) -> Any:
-        try:
-            return next(self._iter)
-        except StopIteration:
-            self._iter = iter(self.loader)
-            return next(self._iter)
+    def _start_bg_thread(self) -> None:
+        self._bg_q = queue.Queue(maxsize=2)
+        self._bg_stop = threading.Event()
+        self._bg_thread = threading.Thread(target=self._bg_loop, daemon=True)
+        self._bg_thread.start()
+
+    def _next_cpu_batch_with_snap(self) -> tuple[Any, dict[str, Any] | None]:
+        def _fetch() -> tuple[Any, dict[str, Any] | None]:
+            try:
+                raw = next(self._iter)
+            except StopIteration:
+                self._iter = iter(self.loader)
+                raw = next(self._iter)
+            snap = (
+                self._sampler.snapshot_lightweight()
+                if (self._sampler is not None and hasattr(self._sampler, "snapshot_lightweight"))
+                else None
+            )
+            return raw, snap
+
+        if self._slab_pool is not None:
+            # Batch-atomic lock: prevents `RollingRamSlabPool.rotate_slab()` from evicting an active
+            # slab mid-batch between sampler draw and dataset reads (zero silent disk fallback race!).
+            with self._slab_pool._lock:
+                return _fetch()
+        return _fetch()
 
     def _bg_loop(self) -> None:
         assert self._bg_q is not None and self._bg_stop is not None
         while not self._bg_stop.is_set():
             try:
-                raw = self._next_cpu_batch()
+                raw, snap = self._next_cpu_batch_with_snap()
                 moved = _move_batch_to_device(raw, self.device, convert_int16_wav=True)
                 while not self._bg_stop.is_set():
                     try:
-                        self._bg_q.put((True, moved), timeout=0.5)
+                        self._bg_q.put((True, (moved, snap)), timeout=0.1)
                         break
                     except queue.Full:
                         continue
             except Exception as exc:  # noqa: BLE001
-                self._bg_q.put((False, exc))
+                if not self._bg_stop.is_set():
+                    self._bg_q.put((False, exc))
                 return
 
     def close(self) -> None:
         if self._bg_stop is not None:
             self._bg_stop.set()
+        if self._bg_q is not None:
+            while True:
+                try:
+                    self._bg_q.get_nowait()
+                except queue.Empty:
+                    break
         if self._bg_thread is not None and self._bg_thread.is_alive():
-            self._bg_thread.join(timeout=2.0)
+            self._bg_thread.join(timeout=5.0)
+        self._bg_thread = None
+        self._next_batch = None
 
     def _preload(self) -> None:
         assert self._stream is not None
-        raw = self._next_cpu_batch()
+        raw, snap = self._next_cpu_batch_with_snap()
         with torch.cuda.stream(self._stream):
-            self._next_batch = _move_batch_to_device(raw, self.device, convert_int16_wav=True)
+            moved = _move_batch_to_device(raw, self.device, convert_int16_wav=True)
+        self._next_batch = (moved, snap)
 
     def next_batch(self) -> Any:
         if self._use_bg_thread:
@@ -4155,16 +4318,64 @@ class AsyncCUDAPrefetcher:
             ok, payload = self._bg_q.get()
             if not ok:
                 raise payload
-            return payload
+            moved, snap = payload
+            if snap is not None:
+                self.last_yielded_sampler_snapshot = snap
+            return moved
         if not self._use_cuda_stream:
-            return _move_batch_to_device(self._next_cpu_batch(), self.device, convert_int16_wav=True)
+            raw, snap = self._next_cpu_batch_with_snap()
+            if snap is not None:
+                self.last_yielded_sampler_snapshot = snap
+            return _move_batch_to_device(raw, self.device, convert_int16_wav=True)
         assert self._stream is not None
+        assert self._next_batch is not None
         cur_stream = torch.cuda.current_stream(self.device)
         cur_stream.wait_stream(self._stream)
-        batch = self._next_batch
+        batch, snap = self._next_batch
+        if snap is not None:
+            self.last_yielded_sampler_snapshot = snap
         _record_stream_recursive(batch, cur_stream)
         self._preload()
         return batch
+
+    def last_yielded_sampler_state_dict(self) -> dict[str, Any] | None:
+        """Return exact sampler state_dict as of the last yielded batch (never 1-3 batches ahead)."""
+        if self._sampler is None:
+            return None
+        if self.last_yielded_sampler_snapshot is not None and hasattr(self._sampler, "materialize_state_dict"):
+            return self._sampler.materialize_state_dict(self.last_yielded_sampler_snapshot)
+        if hasattr(self._sampler, "state_dict"):
+            return self._sampler.state_dict()
+        return None
+
+    def rotate_slab_synced(
+        self,
+        pool: RollingRamSlabPool,
+        optimizer_step: int,
+    ) -> dict[str, Any] | None:
+        """Rotate `pool` if due at `optimizer_step`, synchronizing with prefetch queues for bit-exact resume."""
+        if not pool.rolling or pool.swap_every_steps <= 0:
+            return None
+        if not pool.should_rotate_at_step(
+            int(optimizer_step),
+            swap_every_steps=pool.swap_every_steps,
+            n_slabs=pool.n_slabs,
+            tail_start_step=pool.tail_start_step,
+            total_steps=pool.total_steps,
+        ):
+            return None
+        need_reset = self._use_bg_thread or self._use_cuda_stream
+        if need_reset:
+            self.close()
+            if self._sampler is not None and self.last_yielded_sampler_snapshot is not None and hasattr(self._sampler, "restore_lightweight"):
+                self._sampler.restore_lightweight(self.last_yielded_sampler_snapshot)
+            self._iter = iter(self.loader)
+        rot = pool.rotate_slab()
+        if self._use_cuda_stream:
+            self._preload()
+        elif self._use_bg_thread:
+            self._start_bg_thread()
+        return rot
 
 
 # ---------------------------------------------------------------------------
@@ -6140,7 +6351,7 @@ def run_production_training(
             device=device,
             batch_sampler=s1_batch_sampler,
         )
-        s1_prefetch = AsyncCUDAPrefetcher(s1_loader, device)
+        s1_prefetch = AsyncCUDAPrefetcher(s1_loader, device, sampler=s1_batch_sampler, slab_pool=ram_slab_pool)
 
         s1_trainable_params = [p for p in model.parameters() if p.requires_grad] + [
             p for p in crit1.parameters() if p.requires_grad
@@ -6253,12 +6464,18 @@ def run_production_training(
                 )
             loss_scale = 1.0 / float(grad_accum)
             mb_loss_sum: torch.Tensor | None = None
+            mb_metric_sums: dict[str, float] = {}
+            mb_metric_counts: dict[str, int] = {}
             last_res: dict[str, Any] = {}
             for mb in range(grad_accum):
                 is_first = mb == 0
                 is_last = mb == (grad_accum - 1)
-                mb_metrics = want_metrics and is_last
-                mb_fused = use_fused_now and (not mb_metrics)
+                # Keep `use_fused_now` active across ALL microbatches (including log steps) so TPU/CUDA
+                # executes a single compiled HLO graph without compiling a duplicate unfused graph;
+                # `eff_loss_t` averages `loss_total` across all microbatches on `is_last`.
+                # On unfused eager steps (`not use_fused_now`), collect & average per-head metrics across all microbatches.
+                mb_fused = use_fused_now
+                mb_metrics = (want_metrics and is_last) if mb_fused else want_metrics
                 x_b, tgt_b = s1_prefetch.next_batch()
                 f_b, a_b, tgt_w = _s1_prepare_batch(
                     x_b, tgt_b, apply_augs=apply_augs, in_tail=in_tail, defer_v22_input_aug=mb_fused
@@ -6291,18 +6508,29 @@ def run_production_training(
                     lt_mb = last_res.get("_loss_tensor")
                     if isinstance(lt_mb, torch.Tensor):
                         mb_loss_sum = lt_mb if mb_loss_sum is None else (mb_loss_sum + lt_mb)
+                if want_metrics and not mb_fused:
+                    for mk, mv in last_res.items():
+                        if mk in ("grad_norm", "ema_decay", "skipped_nonfinite_step") or mk.startswith("_"):
+                            continue
+                        if isinstance(mv, (int, float)) and not isinstance(mv, bool) and math.isfinite(float(mv)):
+                            mb_metric_sums[mk] = mb_metric_sums.get(mk, 0.0) + float(mv)
+                            mb_metric_counts[mk] = mb_metric_counts.get(mk, 0) + 1
+            if want_metrics and not use_fused_now and mb_metric_sums:
+                for mk, s_val in mb_metric_sums.items():
+                    cnt = mb_metric_counts.get(mk, 1)
+                    if mk != "loss_total" or "loss_total" not in last_res:
+                        last_res[mk] = s_val / float(max(1, cnt))
             return last_res
 
         s1_gate_calls = [0]
 
         def _s1_step_for_gate() -> dict[str, Any]:
-            # Preflight MFU runs with `apply_augs=True` and production zero-sync fused compiled path!
+            # Preflight warmup + MFU both execute the EXACT same fused compiled graph (0 duplicate HLO graphs)!
             s1_gate_calls[0] += 1
             want_metrics = s1_gate_calls[0] <= max(1, int((preflight_cfg.warmup_steps if preflight_cfg else 3)))
-            use_fused_now = use_fused_s1_step and (not want_metrics)
             return _run_s1_accum_step(
                 apply_augs=True,
-                use_fused_now=use_fused_now,
+                use_fused_now=use_fused_s1_step,
                 in_tail=False,
                 want_metrics=want_metrics,
                 error_if_nonfinite=False,
@@ -6361,6 +6589,12 @@ def run_production_training(
             )
 
         try:
+            # Snapshot sampler & host RNG state BEFORE preflight so preflight NEVER drains or shifts
+            # the resumed `RollingSlabBatchSampler`!
+            pre_pf_sampler_state = s1_batch_sampler.state_dict() if s1_batch_sampler is not None else None
+            pre_pf_py_rng = random.getstate()
+            pre_pf_np_rng = np.random.get_state()
+
             # Mandatory fail-closed pre-flight gate on REAL union_rows & blocklists!
             pf_report = run_preflight_gate(
                 model=model_exec,
@@ -6385,6 +6619,13 @@ def run_production_training(
                 blocklist_paths=resolved_bls,
                 report_path=work_d / "preflight_report.json",
             )
+            # Restore exact pre-preflight sampler & reset prefetcher so Stage-1 loop starts at exact step cursor
+            s1_prefetch.close()
+            if s1_batch_sampler is not None and pre_pf_sampler_state is not None:
+                s1_batch_sampler.load_state_dict(pre_pf_sampler_state)
+            random.setstate(pre_pf_py_rng)
+            np.random.set_state(pre_pf_np_rng)
+            s1_prefetch = AsyncCUDAPrefetcher(s1_loader, device, sampler=s1_batch_sampler, slab_pool=ram_slab_pool)
             mfu_chk = pf_report.get("checks", {}).get("mfu_gate", {})
             log.info(
                 "PREFLIGHT PASSED: dev=%s B=%d (accum=%d eff=%d) mfu=%.2f%% (%.2f/%.2f TFLOPS, %.2f ms/step, compile=%s)",
@@ -6418,10 +6659,9 @@ def run_production_training(
                 )
                 model.set_drop_ratio(dr)
                 in_tail = in_raw_audio_parity_tail(step, tcfg.total_steps_stage1, tail_frac=tcfg.unmasked_tail_frac)
-                use_fused_now = use_fused_s1_step and (not is_log_step)
                 step_res = _run_s1_accum_step(
                     apply_augs=not in_tail,
-                    use_fused_now=use_fused_now,
+                    use_fused_now=use_fused_s1_step,
                     in_tail=in_tail,
                     want_metrics=is_log_step,
                     error_if_nonfinite=is_log_step,
@@ -6474,7 +6714,7 @@ def run_production_training(
                     s1_log_t0 = now_t
                     s1_log_steps = 0
                 if ram_slab_pool is not None and step_num < int(tcfg.total_steps_stage1):
-                    ram_slab_pool.maybe_rotate(step_num)
+                    s1_prefetch.rotate_slab_synced(ram_slab_pool, step_num)
                 if int(tcfg.ckpt_every_steps) > 0 and step_num % int(tcfg.ckpt_every_steps) == 0:
                     if s1_loss_accum is not None:
                         if not bool(torch.isfinite(s1_loss_accum).item()):
@@ -6482,7 +6722,9 @@ def run_production_training(
                         s1_loss_accum = None
                     ckpt_extra = dict(whitener_extra)
                     if s1_batch_sampler is not None:
-                        ckpt_extra["s1_batch_sampler_state"] = s1_batch_sampler.state_dict()
+                        ckpt_extra["s1_batch_sampler_state"] = (
+                            s1_prefetch.last_yielded_sampler_state_dict() or s1_batch_sampler.state_dict()
+                        )
                     if ram_slab_pool is not None:
                         ckpt_extra["ram_slab_rotations"] = int(ram_slab_pool.rotations_completed)
                     cp = save_v2_checkpoint(
@@ -7018,128 +7260,131 @@ def run_production_training(
                 device=device,
             )
             s2_prefetch = AsyncCUDAPrefetcher(s2_loader, device)
-            if s2_val_ds is not None:
-                val_rng = np.random.default_rng(int(tcfg.seed) + 777)
-                val_bs = min(B_s2, 64)
-                for _ in range(2):
-                    vp = s2_val_ds.sample_aligned_pairs(val_bs, rng=val_rng)
-                    fa_v, aa_v = _read_stage2_chunk_frontend_batch(vp["chunks_a"], s2_opus, model, device=device, n_samples=n_samples)
-                    fb_v, ab_v = _read_stage2_chunk_frontend_batch(vp["chunks_b"], s2_opus, model, device=device, n_samples=n_samples)
-                    vb_dict: dict[str, Any] = {
-                        "feats_a": fa_v,
-                        "aux_a": aa_v,
-                        "feats_b": fb_v,
-                        "aux_b": ab_v,
-                        "pair_weights": torch.from_numpy(vp["pair_weights"]).to(device),
-                        "artist_a": torch.from_numpy(vp["artist_a"]).to(device),
-                        "artist_b": torch.from_numpy(vp["artist_b"]).to(device),
-                        "local_a": torch.from_numpy(vp["local_a"]).to(device),
-                        "local_b": torch.from_numpy(vp["local_b"]).to(device),
-                    }
-                    if "neg_weight_matrix" in vp:
-                        vb_dict["neg_weight_matrix"] = torch.from_numpy(vp["neg_weight_matrix"]).to(device)
-                    if "extra_ignore_mask" in vp:
-                        vb_dict["extra_ignore_mask"] = torch.from_numpy(vp["extra_ignore_mask"]).to(device)
-                    if "svd_target_a" in vp and "svd_target_b" in vp:
-                        vb_dict["svd_target_a"] = torch.from_numpy(vp["svd_target_a"]).to(device)
-                        vb_dict["svd_target_b"] = torch.from_numpy(vp["svd_target_b"]).to(device)
-                    s2_val_batches.append(vb_dict)
+            try:
+                if s2_val_ds is not None:
+                    val_rng = np.random.default_rng(int(tcfg.seed) + 777)
+                    val_bs = min(B_s2, 64)
+                    for _ in range(2):
+                        vp = s2_val_ds.sample_aligned_pairs(val_bs, rng=val_rng)
+                        fa_v, aa_v = _read_stage2_chunk_frontend_batch(vp["chunks_a"], s2_opus, model, device=device, n_samples=n_samples)
+                        fb_v, ab_v = _read_stage2_chunk_frontend_batch(vp["chunks_b"], s2_opus, model, device=device, n_samples=n_samples)
+                        vb_dict: dict[str, Any] = {
+                            "feats_a": fa_v,
+                            "aux_a": aa_v,
+                            "feats_b": fb_v,
+                            "aux_b": ab_v,
+                            "pair_weights": torch.from_numpy(vp["pair_weights"]).to(device),
+                            "artist_a": torch.from_numpy(vp["artist_a"]).to(device),
+                            "artist_b": torch.from_numpy(vp["artist_b"]).to(device),
+                            "local_a": torch.from_numpy(vp["local_a"]).to(device),
+                            "local_b": torch.from_numpy(vp["local_b"]).to(device),
+                        }
+                        if "neg_weight_matrix" in vp:
+                            vb_dict["neg_weight_matrix"] = torch.from_numpy(vp["neg_weight_matrix"]).to(device)
+                        if "extra_ignore_mask" in vp:
+                            vb_dict["extra_ignore_mask"] = torch.from_numpy(vp["extra_ignore_mask"]).to(device)
+                        if "svd_target_a" in vp and "svd_target_b" in vp:
+                            vb_dict["svd_target_a"] = torch.from_numpy(vp["svd_target_a"]).to(device)
+                            vb_dict["svd_target_b"] = torch.from_numpy(vp["svd_target_b"]).to(device)
+                        s2_val_batches.append(vb_dict)
 
-            for step in range(int(tcfg.total_steps_stage2)):
-                batch_p = s2_prefetch.next_batch()
-                if "feats_a" in batch_p and "aux_a" in batch_p:
-                    f_a, a_a = batch_p["feats_a"], batch_p["aux_a"]
-                    f_b2, a_b2 = batch_p["feats_b"], batch_p["aux_b"]
-                else:
-                    with torch.no_grad():
-                        f_a, a_a = model.frontend(batch_p["wav_a"])
-                        f_b2, a_b2 = model.frontend(batch_p["wav_b"])
-                neg_m_np, dup_m_np = s2_train_ds.build_batch_pair_matrices(
-                    batch_p["local_a"].detach().cpu().numpy(),
-                    batch_p["local_b"].detach().cpu().numpy(),
-                )
-                neg_m_t = torch.from_numpy(neg_m_np).to(device=device, non_blocking=True) if neg_m_np is not None else None
-                dup_m_t = torch.from_numpy(dup_m_np).to(device=device, non_blocking=True) if dup_m_np is not None else None
-                last_s2 = stage2_v2_train_step(
-                    model_s2_exec,
-                    crit2,
-                    opt2,
-                    feats_a=f_a,
-                    aux_a=a_a,
-                    feats_b=f_b2,
-                    aux_b=a_b2,
-                    pair_weights=batch_p["pair_weights"],
-                    artist_a=batch_p["artist_a"],
-                    artist_b=batch_p["artist_b"],
-                    idx_a=batch_p["local_a"],
-                    idx_b=batch_p["local_b"],
-                    neg_weight_matrix=neg_m_t,
-                    extra_ignore_mask=dup_m_t,
-                    svd_target_a=batch_p.get("svd_target_a"),
-                    svd_target_b=batch_p.get("svd_target_b"),
-                    scheduler=sched2,
-                    ema=ema_s2,
-                    grad_clip=tcfg.grad_clip,
-                    amp_dtype=amp_dt,
-                )
-                s2_log_steps += 1
-                s2_step_num = step + 1
-                if s2_step_num == 1 or s2_step_num % 500 == 0 or s2_step_num == int(tcfg.total_steps_stage2):
-                    now_t = time.perf_counter()
-                    dt_win = max(1e-6, now_t - s2_log_t0)
-                    ms_step = 1000.0 * dt_win / max(1, s2_log_steps)
-                    el_s = now_t - s2_t0
-                    eta_min = ((int(tcfg.total_steps_stage2) - s2_step_num) * ms_step / 1000.0) / 60.0
-                    log.info(
-                        "STAGE2 step=%d/%d loss=%.4f ms/step=%.1f elapsed=%.1fm eta=%.1fm",
-                        s2_step_num,
-                        int(tcfg.total_steps_stage2),
-                        float(last_s2.get("loss_total", float("nan"))),
-                        ms_step,
-                        el_s / 60.0,
-                        eta_min,
+                for step in range(int(tcfg.total_steps_stage2)):
+                    batch_p = s2_prefetch.next_batch()
+                    if "feats_a" in batch_p and "aux_a" in batch_p:
+                        f_a, a_a = batch_p["feats_a"], batch_p["aux_a"]
+                        f_b2, a_b2 = batch_p["feats_b"], batch_p["aux_b"]
+                    else:
+                        with torch.no_grad():
+                            f_a, a_a = model.frontend(batch_p["wav_a"])
+                            f_b2, a_b2 = model.frontend(batch_p["wav_b"])
+                    neg_m_np, dup_m_np = s2_train_ds.build_batch_pair_matrices(
+                        batch_p["local_a"].detach().cpu().numpy(),
+                        batch_p["local_b"].detach().cpu().numpy(),
                     )
-                    stage2_history.append({
-                        "step": s2_step_num,
-                        "loss_total": round(float(last_s2.get("loss_total", float("nan"))), 6),
-                        "ms_per_step": round(ms_step, 2),
-                        "elapsed_s": round(el_s, 1),
-                    })
-                    s2_log_t0 = now_t
-                    s2_log_steps = 0
-                if (
-                    s2_val_batches
-                    and int(tcfg.stage2_val_every_steps) > 0
-                    and (s2_step_num % int(tcfg.stage2_val_every_steps) == 0 or s2_step_num == int(tcfg.total_steps_stage2))
-                ):
-                    val_s2 = evaluate_stage2_cf_val(model, crit2, s2_val_batches, device=device, amp_dtype=amp_dt)
-                    log.info(
-                        "STAGE2_VAL step=%d/%d val_loss_siglip=%.4f val_r@10=%.4f val_mrr=%.4f",
-                        s2_step_num,
-                        int(tcfg.total_steps_stage2),
-                        float(val_s2.get("val_loss_siglip", float("nan"))),
-                        float(val_s2.get("val_r@10", float("nan"))),
-                        float(val_s2.get("val_mrr", float("nan"))),
-                    )
-                    stage2_val_history.append({"step": s2_step_num, **val_s2})
-                if int(tcfg.ckpt_every_steps) > 0 and s2_step_num % int(tcfg.ckpt_every_steps) == 0:
-                    cp2 = save_v2_checkpoint(
-                        work_d / f"stage2_step_{s2_step_num:06d}.pt",
-                        model=model,
-                        optimizer=opt2,
+                    neg_m_t = torch.from_numpy(neg_m_np).to(device=device, non_blocking=True) if neg_m_np is not None else None
+                    dup_m_t = torch.from_numpy(dup_m_np).to(device=device, non_blocking=True) if dup_m_np is not None else None
+                    last_s2 = stage2_v2_train_step(
+                        model_s2_exec,
+                        crit2,
+                        opt2,
+                        feats_a=f_a,
+                        aux_a=a_a,
+                        feats_b=f_b2,
+                        aux_b=a_b2,
+                        pair_weights=batch_p["pair_weights"],
+                        artist_a=batch_p["artist_a"],
+                        artist_b=batch_p["artist_b"],
+                        idx_a=batch_p["local_a"],
+                        idx_b=batch_p["local_b"],
+                        neg_weight_matrix=neg_m_t,
+                        extra_ignore_mask=dup_m_t,
+                        svd_target_a=batch_p.get("svd_target_a"),
+                        svd_target_b=batch_p.get("svd_target_b"),
                         scheduler=sched2,
-                        criterion=crit2,
                         ema=ema_s2,
-                        step=s2_step_num,
-                        stage="stage2",
-                        extra={"stage2_init": stage2_init_info, "stage2_val": val_s2},
+                        grad_clip=tcfg.grad_clip,
+                        amp_dtype=amp_dt,
                     )
-                    if tcfg.push_checkpoints_to_hf:
-                        push_checkpoint_to_hf(cp2, tcfg.hf_repo, ckpt_prefix, version=ver)
+                    s2_log_steps += 1
+                    s2_step_num = step + 1
+                    if s2_step_num == 1 or s2_step_num % 500 == 0 or s2_step_num == int(tcfg.total_steps_stage2):
+                        now_t = time.perf_counter()
+                        dt_win = max(1e-6, now_t - s2_log_t0)
+                        ms_step = 1000.0 * dt_win / max(1, s2_log_steps)
+                        el_s = now_t - s2_t0
+                        eta_min = ((int(tcfg.total_steps_stage2) - s2_step_num) * ms_step / 1000.0) / 60.0
+                        log.info(
+                            "STAGE2 step=%d/%d loss=%.4f ms/step=%.1f elapsed=%.1fm eta=%.1fm",
+                            s2_step_num,
+                            int(tcfg.total_steps_stage2),
+                            float(last_s2.get("loss_total", float("nan"))),
+                            ms_step,
+                            el_s / 60.0,
+                            eta_min,
+                        )
+                        stage2_history.append({
+                            "step": s2_step_num,
+                            "loss_total": round(float(last_s2.get("loss_total", float("nan"))), 6),
+                            "ms_per_step": round(ms_step, 2),
+                            "elapsed_s": round(el_s, 1),
+                        })
+                        s2_log_t0 = now_t
+                        s2_log_steps = 0
+                    if (
+                        s2_val_batches
+                        and int(tcfg.stage2_val_every_steps) > 0
+                        and (s2_step_num % int(tcfg.stage2_val_every_steps) == 0 or s2_step_num == int(tcfg.total_steps_stage2))
+                    ):
+                        val_s2 = evaluate_stage2_cf_val(model, crit2, s2_val_batches, device=device, amp_dtype=amp_dt)
+                        log.info(
+                            "STAGE2_VAL step=%d/%d val_loss_siglip=%.4f val_r@10=%.4f val_mrr=%.4f",
+                            s2_step_num,
+                            int(tcfg.total_steps_stage2),
+                            float(val_s2.get("val_loss_siglip", float("nan"))),
+                            float(val_s2.get("val_r@10", float("nan"))),
+                            float(val_s2.get("val_mrr", float("nan"))),
+                        )
+                        stage2_val_history.append({"step": s2_step_num, **val_s2})
+                    if int(tcfg.ckpt_every_steps) > 0 and s2_step_num % int(tcfg.ckpt_every_steps) == 0:
+                        cp2 = save_v2_checkpoint(
+                            work_d / f"stage2_step_{s2_step_num:06d}.pt",
+                            model=model,
+                            optimizer=opt2,
+                            scheduler=sched2,
+                            criterion=crit2,
+                            ema=ema_s2,
+                            step=s2_step_num,
+                            stage="stage2",
+                            extra={"stage2_init": stage2_init_info, "stage2_val": val_s2},
+                        )
+                        if tcfg.push_checkpoints_to_hf:
+                            push_checkpoint_to_hf(cp2, tcfg.hf_repo, ckpt_prefix, version=ver)
 
-            stage2_wall_s = round(time.perf_counter() - s2_t0, 2)
-            del s2_prefetch, s2_loader
-            s2_audio_ds.close_worker_handles()
+                stage2_wall_s = round(time.perf_counter() - s2_t0, 2)
+            finally:
+                s2_prefetch.close()
+                del s2_prefetch, s2_loader
+                s2_audio_ds.close_worker_handles()
 
         if ema_s2 is not None:
             ema_s2.copy_to(model)
