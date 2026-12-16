@@ -318,15 +318,21 @@ def build_wave3_blocklist(data_dir: Path, out_path: Path) -> dict[str, Any]:
 
 
 def load_blocklist_sets(blocklist_path: Path) -> dict[str, set]:
-    from eigenrhythm.textnorm import extract_all_artist_tokens
+    from eigenrhythm.textnorm import collapse_artist_key_safe, extract_leakage_artist_tokens
 
     bl = json.loads(blocklist_path.read_text(encoding="utf-8"))
     raw_blocked_a = list(bl["audio_blocked_artists"])
     norm_blocked_a: set[str] = set()
+    collapsed_blocked_a: set[str] = set()
     for a in raw_blocked_a:
         if a:
             norm_blocked_a.add(a)
-            norm_blocked_a.update(extract_all_artist_tokens(a))
+            toks = extract_leakage_artist_tokens(a)
+            norm_blocked_a.update(toks)
+            for tok in toks:
+                ck = collapse_artist_key_safe(tok)
+                if ck:
+                    collapsed_blocked_a.add(ck)
     norm_blocked_at: set[str] = set()
     for at in bl["audio_blocked_artist_titles"]:
         if not at:
@@ -335,7 +341,7 @@ def load_blocklist_sets(blocklist_path: Path) -> dict[str, set]:
         if "|||" in at:
             a_part, t_part = at.split("|||", 1)
             nt_p = norm_title(t_part)
-            for tok in extract_all_artist_tokens(a_part, t_part):
+            for tok in extract_leakage_artist_tokens(a_part, t_part):
                 if tok and nt_p:
                     norm_blocked_at.add(f"{tok}|||{nt_p}")
     return {
@@ -345,6 +351,7 @@ def load_blocklist_sets(blocklist_path: Path) -> dict[str, set]:
         "ug1k_eval_1k_usernames": set(bl["ug1k_eval_1k_usernames"]),
         "lb_blocked_usernames": set(bl["lb_blocked_usernames"]),
         "audio_blocked_artists": norm_blocked_a,
+        "audio_blocked_artists_collapsed": collapsed_blocked_a,
         "audio_blocked_artist_titles": norm_blocked_at,
         "p6_held_r6_artists": set(bl["p6_held_r6_artists"]),
         "p6_held_r6_artist_titles": set(bl["p6_held_r6_artist_titles"]),
@@ -357,16 +364,21 @@ def is_audio_blocked(
     title_raw: str,
     blocked_artists: set[str],
     blocked_artist_titles: set[str],
+    *,
+    blocked_artists_collapsed: set[str] | None = None,
 ) -> bool:
-    """Return True if an audio track matches any blocked artist or (artist, title), across diacritics/collabs/feat/remixes."""
-    from eigenrhythm.textnorm import extract_all_artist_tokens
+    """Return True if an audio track matches any blocked artist or (artist, title), across diacritics/collabs/feat/remixes/CJK."""
+    from eigenrhythm.textnorm import collapse_artist_key_safe, extract_leakage_artist_tokens
 
-    tokens = extract_all_artist_tokens(artist_raw or "", title_raw or "")
+    tokens = extract_leakage_artist_tokens(artist_raw or "", title_raw or "")
     nt = norm_title(title_raw or "")
-    # Normalize blocked lookup defensively even when caller passes an un-expanded raw set
     for tok in tokens:
         if tok in blocked_artists:
             return True
+        if blocked_artists_collapsed is not None:
+            ck = collapse_artist_key_safe(tok)
+            if ck and ck in blocked_artists_collapsed:
+                return True
         if nt and f"{tok}|||{nt}" in blocked_artist_titles:
             return True
     return False
@@ -2012,22 +2024,76 @@ def _parse_fma_tracks_csv(tracks_csv: Path) -> dict[str, dict[str, Any]]:
     return meta
 
 
+def _probe_audio_duration_s(src_path: str | Path) -> float:
+    """Fast duration probe via libsndfile (fallback ffprobe) to enable centered seeking on full-length tracks."""
+    p = Path(src_path)
+    try:
+        info = sf.info(str(p))
+        if info.duration > 0:
+            return float(info.duration)
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        r = subprocess.run(
+            [
+                "ffprobe", "-v", "quiet",
+                "-show_entries", "format=duration",
+                "-of", "default=noprint_wrappers=1:nokey=1",
+                str(p),
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=10,
+            check=False,
+        )
+        if r.returncode == 0 and r.stdout:
+            val = float(r.stdout.decode("utf-8", errors="replace").strip())
+            if np.isfinite(val) and val > 0.0:
+                return val
+    except Exception:  # noqa: BLE001
+        pass
+    return 0.0
+
+
+def _resolve_ffmpeg_seek_s(src_path: str | Path, rec_meta: dict[str, Any], clip_seconds: float = 30.0) -> float:
+    """Resolve `-ss` seek offset (explicit `seek_seconds` or auto-centered seek on full-length tracks >45s)."""
+    from scripts.clean_wave3_data import compute_clip_seek_offsets
+
+    if rec_meta.get("seek_seconds") is not None:
+        return max(0.0, float(rec_meta["seek_seconds"]))
+    if not rec_meta.get("auto_seek_long_tracks", True):
+        return 0.0
+    total_dur = float(rec_meta.get("source_duration_s") or rec_meta.get("duration_s") or 0.0)
+    if total_dur <= 0.0:
+        total_dur = _probe_audio_duration_s(src_path)
+    seek_mode = str(rec_meta.get("seek_mode", "center"))
+    n_win = int(rec_meta.get("seek_n_windows", 1))
+    win_idx = int(rec_meta.get("seek_window_idx", 0))
+    offsets = compute_clip_seek_offsets(total_dur, clip_duration_s=clip_seconds, mode=seek_mode, n_windows=n_win)
+    return float(offsets[min(max(0, win_idx), len(offsets) - 1)])
+
+
 def _transcode_and_validate_opus(args: tuple) -> dict[str, Any] | None:
-    """Decode raw audio to 24kHz stereo PCM via ffmpeg, encode Ogg/Opus via libsndfile, and validate."""
+    """Decode raw audio to 24kHz stereo PCM via ffmpeg (centered seek on >45s tracks), encode Ogg/Opus, validate."""
     src_path, dst_path, rec_meta = args
     sr = 24000
+    clip_s = float(rec_meta.get("clip_seconds", 30.0))
     try:
-        cmd = [
-            "nice", "-n", "19",
-            "ffmpeg", "-nostdin", "-v", "error",
-            "-i", str(src_path),
-            "-t", "30.0",
-            "-vn",
-            "-ac", "2",
-            "-ar", str(sr),
-            "-f", "f32le",
-            "-",
-        ]
+        seek_s = _resolve_ffmpeg_seek_s(src_path, rec_meta, clip_seconds=clip_s)
+        cmd = ["nice", "-n", "19", "ffmpeg", "-nostdin", "-v", "error"]
+        if seek_s > 0.0:
+            cmd.extend(["-ss", f"{seek_s:.3f}"])
+        cmd.extend(
+            [
+                "-i", str(src_path),
+                "-t", f"{clip_s:.3f}",
+                "-vn",
+                "-ac", "2",
+                "-ar", str(sr),
+                "-f", "f32le",
+                "-",
+            ]
+        )
         r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=30, check=False)
         if r.returncode != 0 or not r.stdout:
             return None
@@ -2060,6 +2126,7 @@ def _transcode_and_validate_opus(args: tuple) -> dict[str, Any] | None:
         rec["samplerate"] = int(info.samplerate)
         rec["channels"] = int(info.channels)
         rec["duration_s"] = round(float(info.duration), 3)
+        rec["seek_offset_s"] = round(float(seek_s), 3)
         return rec
     except Exception:  # noqa: BLE001
         if os.path.exists(dst_path):
@@ -2136,6 +2203,7 @@ def pack_wave3_audio_shards(
     t0 = time.time()
     bl = load_blocklist_sets(blocklist_path)
     blocked_artists = bl["audio_blocked_artists"]
+    blocked_artists_collapsed = bl["audio_blocked_artists_collapsed"]
     blocked_at = bl["audio_blocked_artist_titles"]
 
     shards_dir = out_dir / "audio_shards"
@@ -2234,7 +2302,13 @@ def pack_wave3_audio_shards(
                     meta_row = fma_meta.get(tid6, {})
                     aname = meta_row.get("artist_name", "")
                     title = meta_row.get("title", "")
-                    if is_audio_blocked(aname, title, blocked_artists, blocked_at):
+                    if is_audio_blocked(
+                        aname,
+                        title,
+                        blocked_artists,
+                        blocked_at,
+                        blocked_artists_collapsed=blocked_artists_collapsed,
+                    ):
                         stats["fma_large"]["blocked"] += 1
                         continue
                     # Extract single mp3 into stage_mp3
@@ -2252,6 +2326,8 @@ def pack_wave3_audio_shards(
                         "source": "fma_large",
                         "fma_subset": meta_row.get("subset", "large"),
                         "artist_id": meta_row.get("artist_id", ""),
+                        "artist_raw": aname,
+                        "title_raw": title,
                         "norm_artist": norm_artist(aname),
                         "norm_title": norm_title(title),
                         "license": meta_row.get("license", "CC"),
@@ -2359,7 +2435,13 @@ def pack_wave3_audio_shards(
                     dst_mp3, rel_key = tag_futs[fut]
                     aname, title = fut.result()
                     stats["mtg_jamendo"]["seen"] += 1
-                    if is_audio_blocked(aname, title, blocked_artists, blocked_at):
+                    if is_audio_blocked(
+                        aname,
+                        title,
+                        blocked_artists,
+                        blocked_at,
+                        blocked_artists_collapsed=blocked_artists_collapsed,
+                    ):
                         stats["mtg_jamendo"]["blocked"] += 1
                         try:
                             dst_mp3.unlink()
@@ -2377,6 +2459,8 @@ def pack_wave3_audio_shards(
                         "source": "mtg_jamendo_raw30s",
                         "jamendo_shard": sh_str,
                         "artist_id": jm.get("artist_id", ""),
+                        "artist_raw": aname,
+                        "title_raw": title,
                         "norm_artist": norm_artist(aname),
                         "norm_title": norm_title(title),
                         "license": "CC",
@@ -2455,6 +2539,7 @@ def verify_wave3_zero_leakage(
     """Deterministically verify 0 blocklist overlap across all Wave 3 taste & audio artifacts."""
     bl = load_blocklist_sets(blocklist_path)
     blocked_artists = bl["audio_blocked_artists"]
+    blocked_artists_collapsed = bl["audio_blocked_artists_collapsed"]
     blocked_at = bl["audio_blocked_artist_titles"]
     report: dict[str, Any] = {"ok": True, "checks": {}}
 
@@ -2510,7 +2595,15 @@ def verify_wave3_zero_leakage(
                 seen_ids.add(tid)
                 na = row.get("norm_artist", "")
                 nt = row.get("norm_title", "")
-                if na in blocked_artists:
+                araw = row.get("artist_raw") or na
+                traw = row.get("title_raw") or nt
+                if na in blocked_artists or is_audio_blocked(
+                    araw,
+                    traw,
+                    blocked_artists,
+                    blocked_at,
+                    blocked_artists_collapsed=blocked_artists_collapsed,
+                ):
                     n_art_hits += 1
                 if na in bl["ug1k_catalog_artists"]:
                     n_ug_hits += 1

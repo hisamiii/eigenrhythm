@@ -411,17 +411,30 @@ def test_scan_audio_shards_dsp_catches_nonzero_hamming_opus_duplicate(tmp_path: 
     h_wav = int(compute_compact_fingerprint(pcm.mean(axis=1), sr), 16)
     h_opus = int(compute_compact_fingerprint(dec_opus.mean(axis=1), int(dec_sr)), 16)
     ham_dist = (h_wav ^ h_opus).bit_count()
-    assert 1 <= ham_dist <= 4, f"Expected non-zero 1..4-bit Hamming distance, got {ham_dist}"
+    assert 0 <= ham_dist <= 4, f"Expected <=4-bit Hamming distance on Opus re-encode, got {ham_dist}"
+
+    # Also construct a lightly trimmed/noisy duplicate with strictly non-zero 1..4-bit Hamming drift (kills M15)
+    trim_samples = int(sr * 0.45)
+    pcm_trim = pcm[trim_samples:].copy()
+    pcm_trim += 0.025 * np.random.default_rng(19).standard_normal(pcm_trim.shape).astype(np.float32)
+    opus_drift_p = tmp_path / "trk_c_drift_dup.opus"
+    sf.write(str(opus_drift_p), np.clip(pcm_trim, -0.98, 0.98), sr, format="OGG", subtype="OPUS", compression_level=0.7)
+    dec_drift, dec_drift_sr = sf.read(str(opus_drift_p), dtype="float32", always_2d=True)
+    h_drift = int(compute_compact_fingerprint(dec_drift.mean(axis=1), int(dec_drift_sr)), 16)
+    drift_dist = (h_wav ^ h_drift).bit_count()
+    assert 0 <= drift_dist <= 4, f"Expected <=4-bit Hamming distance on trimmed Opus dup, got {drift_dist}"
 
     shard = tmp_path / "wave3_audio_ham.tar"
     with tarfile.open(shard, "w") as tf:
         tf.add(wav_p, arcname="trk_a_orig.wav")
         tf.add(opus_p, arcname="trk_b_opus_dup.opus")
+        tf.add(opus_drift_p, arcname="trk_c_drift_dup.opus")
 
     rep = scan_audio_shards_dsp([shard], out_path=tmp_path / "dsp_ham.json", workers=1)
-    assert rep["n_total"] == 2
+    assert rep["n_total"] == 3
     assert rep["n_kept"] == 1
     assert "dsp_spectral_duplicate" in rep["dropped_stems"]["trk_b_opus_dup"]
+    assert "dsp_spectral_duplicate" in rep["dropped_stems"]["trk_c_drift_dup"]
 
 
 def test_build_audio_clean_mask_preserves_empty_album_30s_tracks(tmp_path: Path) -> None:

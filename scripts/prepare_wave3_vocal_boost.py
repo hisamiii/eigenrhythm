@@ -66,6 +66,9 @@ from eigenrhythm.harvest.previews import _kana_romaji  # noqa: E402
 from eigenrhythm.model.phase8_wave2 import resolve_data_dir  # noqa: E402
 from eigenrhythm.textnorm import (  # noqa: E402
     _PROTECTED_BANDS,
+    _TITLE_REMIXER_RE,
+    collapse_artist_key_safe,
+    expand_cjk_romaji_aliases,
     fold as textnorm_fold,
     is_spam_or_digest_title,
     norm_artist,
@@ -80,6 +83,7 @@ from scripts.clean_wave3_data import (  # noqa: E402
     AudioHygieneConfig,
     _fp_pigeonhole_keys,
     analyze_pcm_dsp,
+    compute_clip_seek_offsets,
     scan_audio_shards_dsp,
 )
 
@@ -406,16 +410,21 @@ def strip_diacritics_nfkd(s: str | None) -> str:
     """Fold Latin ligatures/strokes and strip NFKD combining diacritics while preserving Japanese kana."""
     if not s:
         return ""
-    folded = s.translate(_LATIN_FOLD_TABLE)
+    folded = unicodedata.normalize("NFKC", s).translate(_LATIN_FOLD_TABLE)
     out: list[str] = []
     for ch in folded:
         if "\u3040" <= ch <= "\u30ff":
-            # Preserve Japanese dakuten/handakuten (e.g. ダ/ガ) so kana is not corrupted
+            # Preserve Japanese dakuten/handakuten (e.g. ダ/ガ/ブ/ピ) so kana is not corrupted
             out.append(ch)
         else:
             decomposed = unicodedata.normalize("NFKD", ch)
-            out.append("".join(c for c in decomposed if unicodedata.category(c) != "Mn"))
-    return "".join(out)
+            out.append(
+                "".join(
+                    c for c in decomposed
+                    if unicodedata.category(c) != "Mn" or c in ("\u3099", "\u309a")
+                )
+            )
+    return unicodedata.normalize("NFKC", "".join(out))
 
 
 def norm_artist_nfkd(s: str | None) -> str:
@@ -429,16 +438,8 @@ def norm_title_nfkd(s: str | None) -> str:
 
 
 def collapse_artist_key(s: str | None) -> str:
-    """Space/punctuation-collapsed NFKD artist key; guards short `< 4`-char ASCII tokens."""
-    na = norm_artist_nfkd(s)
-    if not na:
-        return ""
-    collapsed = _COLLAPSE_NON_ALNUM_RE.sub("", na)
-    if not collapsed:
-        return ""
-    if collapsed.isascii() and len(collapsed) < 4:
-        return ""
-    return collapsed
+    """Space/punctuation-collapsed NFKD artist key; allows >=3-char ASCII exact matches (e.g. `i am`/`iam`)."""
+    return collapse_artist_key_safe(strip_diacritics_nfkd(s))
 
 
 def _romanize_cjk_variants(raw_token: str) -> set[str]:
@@ -523,7 +524,7 @@ def _split_leakage_credits(raw: str) -> list[str]:
 
 
 def _expand_artist_variants(raw_token: str) -> set[str]:
-    """Expand an artist string into normalized, NFKD-stripped, and CJK-romanized keys."""
+    """Expand an artist string into normalized, NFKD-stripped, and bidirectional CJK/romaji keys."""
     out: set[str] = set()
     if not raw_token:
         return out
@@ -532,19 +533,20 @@ def _expand_artist_variants(raw_token: str) -> set[str]:
         if v:
             out.add(v)
     out.update(_romanize_cjk_variants(raw_token))
+    out.update(expand_cjk_romaji_aliases(raw_token))
     return out
 
 
 def extract_title_featured_artists(title_raw: str | None) -> list[str]:
-    """Extract normalized featured/guest artist tokens embedded inside a track title."""
+    """Extract normalized featured/guest AND `(X Remix)`/`[X Remix]` remixer artist tokens from a track title."""
     if not title_raw:
         return []
     out: list[str] = []
     seen: set[str] = set()
-    for m in _TITLE_FEAT_RE.finditer(title_raw):
-        raw_chunk = (m.group(1) or m.group(2) or "").strip()
+
+    def _emit(raw_chunk: str) -> None:
         if not raw_chunk:
-            continue
+            return
         for tok in _split_leakage_credits(raw_chunk):
             for v in _expand_artist_variants(tok):
                 if v not in seen:
@@ -554,6 +556,11 @@ def extract_title_featured_artists(title_raw: str | None) -> list[str]:
             if v not in seen:
                 seen.add(v)
                 out.append(v)
+
+    for m in _TITLE_FEAT_RE.finditer(title_raw):
+        _emit((m.group(1) or m.group(2) or "").strip())
+    for m in _TITLE_REMIXER_RE.finditer(title_raw):
+        _emit((m.group(1) or "").strip())
     return out
 
 
@@ -1014,14 +1021,28 @@ def build_vocal_boost_blocklist(
     finally:
         con_lib.close()
 
-    # 6. Merge official MusicBrainz CJK aliases + ListenBrainz cross-profile Deezer/iTunes IDs
+    # 6. Merge official MusicBrainz CJK aliases + ListenBrainz cross-profile Deezer/iTunes IDs (bidirectional!)
     cjk_cache_path = out_dir / "mb_cjk_aliases_cache.json"
     cjk_aliases_added = 0
-    if cjk_mbid_sources and (resolve_cjk_aliases or cjk_cache_path.exists()):
+    if (cjk_mbid_sources and resolve_cjk_aliases) or cjk_cache_path.exists():
         mb_cache = resolve_cjk_eval_aliases(cjk_mbid_sources, cjk_cache_path, allow_network=resolve_cjk_aliases)
-        for amb, srcs in cjk_mbid_sources.items():
-            entry = mb_cache.get(amb)
+        for amb, entry in mb_cache.items():
             if not entry:
+                continue
+            srcs = set(cjk_mbid_sources.get(amb, ()))
+            if not srcs and amb in blocked_art_mbids:
+                srcs.add("library_db")
+            if not srcs:
+                # Bidirectional alias intersection: if ANY alias in this MB cache entry matches an eval/library
+                # artist (e.g. Romaji "OFFICIAL HIGE DANDISM" in library.db matching cached CJK "Official髭男dism"),
+                # pull ALL aliases + platform IDs in the cluster into that source's blocklist!
+                entry_aliases = [str(a).strip() for a in entry.get("aliases", ()) if a and str(a).strip()]
+                entry_norms = {norm_artist_nfkd(a) for a in entry_aliases}
+                entry_norms.discard("")
+                for src_k, src_arts in per_source_artists.items():
+                    if entry_norms & src_arts:
+                        srcs.add(src_k)
+            if not srcs:
                 continue
             for dz_i in entry.get("deezer_artist_ids", ()):
                 blocked_deezer_artist_ids.add(int(dz_i))
@@ -1292,26 +1313,78 @@ class SpectralFingerprintIndex:
 # ---------------------------------------------------------------------------
 
 
-def transcode_and_dsp_check_opus(args: tuple[str, str, dict[str, Any], dict[str, Any]]) -> dict[str, Any]:
-    """Decode raw audio -> 24 kHz stereo OGG/OPUS 48k_vbr -> inline `analyze_pcm_dsp`.
+def _probe_audio_duration_s(src_path: str | Path) -> float:
+    """Fast duration probe via libsndfile (fallback ffprobe) to enable centered seeking on >45s tracks."""
+    p = Path(src_path)
+    try:
+        info = sf.info(str(p))
+        if info.duration > 0:
+            return float(info.duration)
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        r = subprocess.run(
+            [
+                "ffprobe", "-v", "quiet",
+                "-show_entries", "format=duration",
+                "-of", "default=noprint_wrappers=1:nokey=1",
+                str(p),
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=10,
+            check=False,
+        )
+        if r.returncode == 0 and r.stdout:
+            val = float(r.stdout.decode("utf-8", errors="replace").strip())
+            if np.isfinite(val) and val > 0.0:
+                return val
+    except Exception:  # noqa: BLE001
+        pass
+    return 0.0
 
+
+def _resolve_seek_offset_s(src_path: str | Path, rec_meta: dict[str, Any], clip_seconds: float = 30.0) -> float:
+    if rec_meta.get("seek_seconds") is not None:
+        return max(0.0, float(rec_meta["seek_seconds"]))
+    if not rec_meta.get("auto_seek_long_tracks", True):
+        return 0.0
+    total_dur = float(rec_meta.get("source_duration_s") or rec_meta.get("duration_s") or 0.0)
+    if total_dur <= 0.0:
+        total_dur = _probe_audio_duration_s(src_path)
+    seek_mode = str(rec_meta.get("seek_mode", "center"))
+    n_win = int(rec_meta.get("seek_n_windows", 1))
+    win_idx = int(rec_meta.get("seek_window_idx", 0))
+    offsets = compute_clip_seek_offsets(total_dur, clip_duration_s=clip_seconds, mode=seek_mode, n_windows=n_win)
+    return float(offsets[min(max(0, win_idx), len(offsets) - 1)])
+
+
+def transcode_and_dsp_check_opus(args: tuple[str, str, dict[str, Any], dict[str, Any]]) -> dict[str, Any]:
+    """Decode raw audio -> 24 kHz stereo OGG/OPUS 48k_vbr -> inline `analyze_pcm_dsp` (pre-Opus clip + post-Opus RT).
+
+    Supports centered/multi-window `-ss` seeking on full-length tracks (`>45s`, e.g. Bandcamp).
     Returns `{"ok": True, "record": ...}` or `{"ok": False, "reasons": [...], "stem": ...}`.
     """
     src_path, dst_path, rec_meta, cfg_dict = args
     cfg = AudioHygieneConfig(**cfg_dict)
     stem = str(rec_meta.get("stem", Path(dst_path).stem))
+    clip_s = float(rec_meta.get("clip_seconds", 30.0))
     try:
-        cmd = [
-            "nice", "-n", "19",
-            "ffmpeg", "-nostdin", "-v", "error",
-            "-i", str(src_path),
-            "-t", "30.0",
-            "-vn",
-            "-ac", str(OPUS_CHANNELS),
-            "-ar", str(OPUS_SAMPLE_RATE),
-            "-f", "f32le",
-            "-",
-        ]
+        seek_s = _resolve_seek_offset_s(src_path, rec_meta, clip_seconds=clip_s)
+        cmd = ["nice", "-n", "19", "ffmpeg", "-nostdin", "-v", "error"]
+        if seek_s > 0.0:
+            cmd.extend(["-ss", f"{seek_s:.3f}"])
+        cmd.extend(
+            [
+                "-i", str(src_path),
+                "-t", f"{clip_s:.3f}",
+                "-vn",
+                "-ac", str(OPUS_CHANNELS),
+                "-ar", str(OPUS_SAMPLE_RATE),
+                "-f", "f32le",
+                "-",
+            ]
+        )
         r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=25, check=False)
         if r.returncode != 0 or not r.stdout:
             return {"ok": False, "reasons": ["ffmpeg_decode_failed"], "stem": stem}
@@ -1324,6 +1397,16 @@ def transcode_and_dsp_check_opus(args: tuple[str, str, dict[str, Any], dict[str,
         pcm_in = np.frombuffer(r.stdout[: n_frames * 8], dtype=np.float32).reshape(n_frames, OPUS_CHANNELS)
         if not np.isfinite(pcm_in).all() or float(np.max(np.abs(pcm_in))) < 1e-5:
             return {"ok": False, "reasons": ["corrupt_or_nonfinite"], "stem": stem}
+
+        # Check pre-Opus PCM clipping before MDCT encoding so true digital clipping is caught accurately
+        pre_dsp = analyze_pcm_dsp(pcm_in, OPUS_SAMPLE_RATE, cfg, post_opus=False)
+        if "severe_clipping" in pre_dsp["reasons"]:
+            return {
+                "ok": False,
+                "reasons": list(pre_dsp["reasons"]),
+                "metrics": pre_dsp.get("metrics", {}),
+                "stem": stem,
+            }
 
         # Encode to 24 kHz stereo OGG/OPUS (~48k_vbr via compression_level=0.93)
         sf.write(
@@ -1342,9 +1425,9 @@ def transcode_and_dsp_check_opus(args: tuple[str, str, dict[str, Any], dict[str,
             os.unlink(dst_path)
             return {"ok": False, "reasons": ["tiny_opus_payload"], "stem": stem}
 
-        # Read back actual Opus payload and run clean_wave3_data.analyze_pcm_dsp on round-trip audio!
+        # Read back actual Opus payload and run post-Opus-aware DSP check (avoids MDCT overshoot false positives!)
         pcm_rt, sr_rt = sf.read(str(dst_path), dtype="float32", always_2d=True)
-        dsp = analyze_pcm_dsp(pcm_rt, int(sr_rt), cfg)
+        dsp = analyze_pcm_dsp(pcm_rt, int(sr_rt), cfg, post_opus=True)
         if not dsp["ok"]:
             os.unlink(dst_path)
             return {
@@ -1361,6 +1444,7 @@ def transcode_and_dsp_check_opus(args: tuple[str, str, dict[str, Any], dict[str,
         rec["samplerate"] = int(info.samplerate)
         rec["channels"] = int(info.channels)
         rec["duration_s"] = round(float(info.duration), 3)
+        rec["seek_offset_s"] = round(float(seek_s), 3)
         rec["fingerprint"] = str(dsp["fingerprint"])
         rec["rms_dbfs"] = float(dsp["metrics"]["rms_dbfs"])
         return {"ok": True, "record": rec}
@@ -1557,6 +1641,20 @@ def _download_file_aria2_or_curl(url: str, dest: Path, *, max_total_s: int = 240
 # ---------------------------------------------------------------------------
 
 
+def _resample_pcm_antialiased(pcm: np.ndarray, orig_sr: int, target_sr: int) -> np.ndarray:
+    """Anti-aliased polyphase resampling for `(T, C)` or `(T,)` float32 PCM (prevents 48->24 kHz aliasing)."""
+    arr = np.asarray(pcm, dtype=np.float32)
+    if int(orig_sr) == int(target_sr) or arr.size == 0:
+        return arr
+    from math import gcd
+    from scipy.signal import resample_poly
+
+    g = gcd(int(orig_sr), int(target_sr))
+    up = int(target_sr) // g
+    down = int(orig_sr) // g
+    return resample_poly(arr, up, down, axis=0).astype(np.float32, copy=False)
+
+
 def harvest_gtsinger_vocal_tracks(
     stage_dir: Path,
     *,
@@ -1684,11 +1782,7 @@ def harvest_gtsinger_vocal_tracks(
                 if pcm.size == 0 or sr <= 0:
                     continue
                 if sr != target_sr:
-                    # Simple deterministic linear resample to 24 kHz for concatenation
-                    n_out = max(1, int(round(pcm.shape[0] * target_sr / sr)))
-                    x_old = np.linspace(0.0, 1.0, pcm.shape[0], dtype=np.float64)
-                    x_new = np.linspace(0.0, 1.0, n_out, dtype=np.float64)
-                    pcm = np.column_stack([np.interp(x_new, x_old, pcm[:, c]) for c in range(pcm.shape[1])]).astype(np.float32)
+                    pcm = _resample_pcm_antialiased(pcm, int(sr), target_sr)
                 if pcm.shape[1] == 1:
                     pcm = np.repeat(pcm, 2, axis=1)
                 elif pcm.shape[1] > 2:
@@ -1729,6 +1823,8 @@ def harvest_gtsinger_vocal_tracks(
             "language": lang.lower(),
             "vocal_technique": f"{technique}/{grp_name}",
             "artist_id": f"gtsinger:{singer}",
+            "artist_raw": f"gtsinger {singer}",
+            "title_raw": f"{song_name} {technique} {grp_name}",
             "norm_artist": norm_artist(f"gtsinger {singer}"),
             "norm_title": norm_title(f"{song_name} {technique} {grp_name}"),
             "norm_album": norm_title(f"gtsinger {lang} {technique}"),
@@ -1882,6 +1978,8 @@ def harvest_jamendo_vocal_shards(
                     "has_voice_tag": jm["has_voice_tag"],
                     "jamendo_shard": sh_str,
                     "artist_id": jm["artist_id"],
+                    "artist_raw": aname,
+                    "title_raw": title,
                     "artist_tokens": sorted(extract_candidate_artists(aname, title)),
                     "norm_artist": na,
                     "norm_title": nt,
@@ -2264,7 +2362,18 @@ def harvest_itunes_preview_candidates(
                 if is_non_vocal_or_spam_title(title_raw, album_raw):
                     stats["non_vocal_or_spam"] += 1
                     continue
-                blocked, reason = blocklist.is_blocked(artist_raw, title_raw)
+                it_aid_raw = item.get("artistId")
+                it_aid_int: int | None = None
+                if it_aid_raw is not None:
+                    try:
+                        it_aid_int = int(it_aid_raw)
+                    except (TypeError, ValueError):
+                        it_aid_int = None
+                blocked, reason = blocklist.is_blocked(
+                    artist_raw,
+                    title_raw,
+                    itunes_artist_id=it_aid_int,
+                )
                 if blocked:
                     stats[f"blocked_{reason}"] += 1
                     continue
@@ -2291,13 +2400,14 @@ def harvest_itunes_preview_candidates(
                         "genre_bucket": gbucket,
                         "itunes_genre": str(item.get("primaryGenreName") or "").strip(),
                         "storefront": country,
-                        "artist_id": f"itunes_artist:{item.get('artistId', '')}",
+                        "artist_id": f"itunes_artist:{it_aid_int}" if it_aid_int is not None else "",
+                        "itunes_artist_id": it_aid_int,
                         "artist_raw": artist_raw,
                         "title_raw": title_raw,
                         "artist_tokens": sorted(extract_candidate_artists(artist_raw, title_raw)),
                         "norm_artist": na,
                         "norm_title": nt,
-                        "norm_album": norm_title(album_raw),
+                        "norm_album": norm_title_nfkd(album_raw),
                         "preview_url": preview_url,
                         "license": "official_30s_preview_itunes",
                     }
@@ -2501,7 +2611,7 @@ def build_vocal_boost_pack(
                 continue
             ext = ".m4a" if c["source"] == "itunes_preview" else ".mp3"
             dst_raw = str(raw_prev_dir / f"{c['stem']}{ext}")
-            meta = {k: v for k, v in c.items() if k not in ("preview_url", "artist_raw", "title_raw")}
+            meta = {k: v for k, v in c.items() if k != "preview_url"}
             dl_jobs.append((c["preview_url"], dst_raw, 15.0, meta))
             seen_cand_at.add(f"{c['norm_artist']}|||{c['norm_title']}")
         downloaded, n_fail = _download_preview_batch(dl_jobs, max_workers=download_workers)
@@ -2710,7 +2820,7 @@ def expand_vocal_boost_via_related_graph(
             if c["track_id"] in seen_track_ids:
                 continue
             dst_raw = str(raw_prev_dir / f"{c['stem']}.mp3")
-            meta = {k: v for k, v in c.items() if k not in ("preview_url", "artist_raw", "title_raw")}
+            meta = {k: v for k, v in c.items() if k != "preview_url"}
             dl_jobs.append((c["preview_url"], dst_raw, 15.0, meta))
         downloaded, n_fail = _download_preview_batch(dl_jobs, max_workers=download_workers)
         if n_fail:

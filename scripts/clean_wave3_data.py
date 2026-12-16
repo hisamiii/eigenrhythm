@@ -154,6 +154,8 @@ class AudioHygieneConfig:
     silent_window_dbfs: float = -50.0
     max_clipped_sample_frac: float = 0.05
     clip_threshold: float = 0.999
+    post_opus_clip_threshold: float = 1.05
+    clip_flat_diff_eps: float = 1e-3
     max_clip_run_ms: float = 5.0
     max_dc_offset: float = 0.05
     broken_ch_dead_rms: float = 1e-4
@@ -190,55 +192,142 @@ def _longest_true_run(mask: np.ndarray) -> int:
     return int(np.max(ends - starts))
 
 
-def compute_compact_fingerprint(mono: np.ndarray, sr: int) -> str:
-    """Compute a fast deterministic 64-bit 2D time-frequency spectral-delta hash.
+def compute_clip_seek_offsets(
+    total_duration_s: float,
+    clip_duration_s: float = 30.0,
+    *,
+    long_track_threshold_s: float = 45.0,
+    mode: str = "center",
+    n_windows: int = 1,
+) -> list[float]:
+    """Compute `-ss` seek offset(s) for audio transcoding.
 
-    Uses Philips-style 2D log-energy differences `(E[t+1, b] - E[t, b]) -
-    (E[t+1, b+1] - E[t, b+1]) > 0` across 9 temporal slices and 9 log-spaced
-    frequency bands (8x8 = 64 bits). Subtracting across both time and frequency
-    eliminates 1/f spectral tilt and overall gain bias so distinct music tracks
-    do not falsely collide while exact/re-encoded duplicates match deterministically.
+    Short previews (`<= long_track_threshold_s`, e.g. 30s Deezer/iTunes/FMA/Jamendo) start at `0.0`.
+    Full-length tracks (`> long_track_threshold_s`, e.g. Bandcamp) seek to the interior center
+    (`mode="center"`) or `n_windows` evenly spaced interior windows (`mode="multi"`) avoiding
+    intro/outro margins instead of slicing `[0, 30s]` intros.
+    """
+    tot = float(total_duration_s)
+    clip = float(clip_duration_s)
+    if not np.isfinite(tot) or tot <= float(long_track_threshold_s) or tot <= clip:
+        return [0.0]
+    max_start = max(0.0, tot - clip)
+    nw = max(1, int(n_windows))
+    if mode == "center" and nw == 1:
+        return [round(0.5 * max_start, 3)]
+    # Multi-window interior sampling avoiding first/last 10% intro/outro margins
+    lo = min(max_start, max(0.0, 0.10 * tot))
+    hi = max(lo, min(max_start, 0.90 * tot - clip))
+    if nw == 1:
+        return [round(0.5 * (lo + hi), 3)]
+    if hi <= lo + 1e-3:
+        lo, hi = 0.0, max_start
+    return [round(float(x), 3) for x in np.linspace(lo, hi, nw)]
+
+
+def compute_compact_fingerprint(mono: np.ndarray, sr: int) -> str:
+    """Compute a fast deterministic 64-bit shift-tolerant spectral-delta + chroma-energy hash.
+
+    Integrates dense overlapping STFT power across smooth Hann-tapered global and broad
+    temporal macro-windows (17 log-spaced spectral bands + 12 pitch-class chroma bins):
+      - 16 bits: global tilt-detrended log-spectral adjacent-band deltas
+      - 24 bits: global 12-bin chroma semitone (+1) & circle-of-fourths (+5) log-energy deltas
+      - 12 bits: broad temporal 6-band spectral evolution across 3 overlapping Hann quarters
+      - 12 bits: broad temporal 12-bin chroma evolution (late vs early half)
+    Gain-invariant, sample-rate-invariant, and tolerant to >=50 ms priming shifts and 0.5 s trims
+    while keeping unrelated tracks well separated (~29-32 bits mean Hamming distance).
     """
     n = mono.size
-    n_fft = 1024
-    if n < n_fft * 9:
+    if sr <= 0:
+        return "0" * 16
+    # Scale n_fft with sr (~85 ms window gives sharp chroma pitch resolution & sr invariance)
+    n_fft = 1 << max(10, int(round(np.log2(max(1024.0, sr * 0.085)))))
+    hop = n_fft // 2
+    if n < n_fft * 5:
         return "0" * 16
     rms = float(np.sqrt(np.mean(mono * mono) + 1e-12))
     if rms < 1e-6:
         return "0" * 16
     mono_n = (mono / rms).astype(np.float32, copy=False)
-    half = n_fft // 2 + 1
+
+    # Dense overlapping STFT frames across the entire clip (capped at 512 frames for fast CPU runtime)
+    n_avail = (n - n_fft) // hop + 1
+    if n_avail <= 512:
+        starts = np.arange(0, n - n_fft + 1, hop, dtype=np.int64)
+    else:
+        starts = np.linspace(0, n - n_fft, 512, dtype=np.int64)
+    idx = starts[:, None] + np.arange(n_fft, dtype=np.int64)[None, :]
     win = np.hanning(n_fft).astype(np.float32)
-    # 9 log-spaced frequency bands between ~80 Hz and ~min(8000 Hz, 0.45*sr)
+    pwr = (np.abs(np.fft.rfft(mono_n[idx] * win[None, :], axis=1)) ** 2).astype(np.float32)
+    n_frames, half = pwr.shape
+    freqs = np.fft.rfftfreq(n_fft, d=1.0 / float(sr)).astype(np.float32)
+
+    # 1. 12-bin chroma energy per frame (65 Hz .. min(4200 Hz, 0.45*sr))
+    c_mask = (freqs >= 65.0) & (freqs <= min(4200.0, 0.45 * sr))
+    c_bins = np.flatnonzero(c_mask)
+    midi = np.round(69.0 + 12.0 * np.log2(np.maximum(freqs[c_bins], 1e-3) / 440.0)).astype(np.int32) % 12
+    chroma_f = np.zeros((n_frames, 12), dtype=np.float32)
+    for pc in range(12):
+        sel = c_bins[midi == pc]
+        if sel.size > 0:
+            chroma_f[:, pc] = pwr[:, sel].mean(axis=1)
+
+    # 2. 17 log-spaced spectral bands (80 Hz .. min(6000 Hz, 0.45*sr))
     f_lo = max(1, int(round(80.0 * n_fft / sr)))
-    f_hi = min(half - 1, int(round(min(8000.0, 0.45 * sr) * n_fft / sr)))
-    edges = np.unique(np.round(np.geomspace(f_lo, max(f_hi, f_lo + 9), 10)).astype(np.int32))
-    while edges.size < 10:
-        edges = np.linspace(f_lo, max(f_hi, f_lo + 9), 10, dtype=np.int32)
+    f_hi = min(half - 1, int(round(min(6000.0, 0.45 * sr) * n_fft / sr)))
+    edges = np.unique(np.round(np.geomspace(f_lo, max(f_hi, f_lo + 17), 18)).astype(np.int32))
+    if edges.size < 18:
+        edges = np.linspace(f_lo, max(f_hi, f_lo + 17), 18, dtype=np.int32)
+    band_f = np.empty((n_frames, 17), dtype=np.float32)
+    for b in range(17):
+        b0, b1 = int(edges[b]), max(int(edges[b + 1]), int(edges[b]) + 1)
+        band_f[:, b] = pwr[:, b0:b1].mean(axis=1)
 
-    # 9 evenly spaced temporal slices, averaging 2 frames per slice
-    n_slices = 9
-    feats = np.zeros((n_slices, 9), dtype=np.float32)
-    slice_len = n // n_slices
-    for t_i in range(n_slices):
-        s0 = t_i * slice_len
-        s1 = min(n, (t_i + 1) * slice_len)
-        if s1 - s0 < n_fft:
-            continue
-        mid_a = s0 + (s1 - s0 - n_fft) // 3
-        mid_b = s0 + (2 * (s1 - s0 - n_fft)) // 3
-        spec_acc = (
-            np.abs(np.fft.rfft(mono_n[mid_a : mid_a + n_fft] * win))
-            + np.abs(np.fft.rfft(mono_n[mid_b : mid_b + n_fft] * win))
-        ).astype(np.float32) * 0.5
-        for b in range(9):
-            b0, b1 = int(edges[b]), max(int(edges[b + 1]), int(edges[b]) + 1)
-            feats[t_i, b] = float(np.log(np.mean(spec_acc[b0:b1]) + 1e-3))
+    # Smooth Hann-tapered temporal weights so head/tail trims & priming shifts barely perturb boundaries
+    t_pos = np.linspace(0.0, 1.0, n_frames, dtype=np.float32)
+    w_glob = (np.sin(np.pi * t_pos) ** 2).astype(np.float32)
+    w_glob /= max(float(w_glob.sum()), 1e-8)
 
-    # 2D time-frequency difference (8x8 = 64 bits; small deadband avoids rounding-noise flips on silent bands)
-    dt = feats[1:, :] - feats[:-1, :]
-    d2 = dt[:, :-1] - dt[:, 1:]
-    bits = (d2.reshape(-1) > 1e-4).astype(np.uint8)
+    def _window_w(center: float, half_w: float) -> np.ndarray:
+        d = np.abs(t_pos - center) / half_w
+        w = np.where(d < 1.0, 0.5 * (1.0 + np.cos(np.pi * d)), 0.0).astype(np.float32)
+        return w / max(float(w.sum()), 1e-8)
+
+    w_q0 = _window_w(0.25, 0.25)
+    w_q1 = _window_w(0.50, 0.25)
+    w_q2 = _window_w(0.75, 0.25)
+
+    # Global tilt-detrended spectral-band deltas (16 bits)
+    e_glob = np.log(w_glob @ band_f + 1e-8)
+    x_idx = np.linspace(-1.0, 1.0, 17, dtype=np.float32)
+    slope = float(np.dot(x_idx, e_glob - e_glob.mean()) / np.dot(x_idx, x_idx))
+    e_glob_dt = e_glob - slope * x_idx
+    b_spec_glob = (e_glob_dt[1:] - e_glob_dt[:-1]) > 0.0
+
+    # Global chroma deltas (12 + 12 = 24 bits)
+    c_glob = np.log(w_glob @ chroma_f + 1e-8)
+    b_ch_adj = (c_glob - np.roll(c_glob, -1)) > 0.0
+    b_ch_5th = (c_glob - np.roll(c_glob, -5)) > 0.0
+
+    # Broad temporal 6-band spectral evolution (6 + 6 = 12 bits)
+    coarse_f = np.stack([band_f[:, i * 2 : (i + 1) * 2 + 1].mean(axis=1) for i in range(6)], axis=1)
+    cq0 = np.log(w_q0 @ coarse_f + 1e-8)
+    cq1 = np.log(w_q1 @ coarse_f + 1e-8)
+    cq2 = np.log(w_q2 @ coarse_f + 1e-8)
+    cq0 -= cq0.mean()
+    cq1 -= cq1.mean()
+    cq2 -= cq2.mean()
+    b_t_spec1 = (cq1 - cq0) > 0.0
+    b_t_spec2 = (cq2 - cq1) > 0.0
+
+    # Broad temporal 12-bin chroma evolution (12 bits)
+    ch0 = np.log(w_q0 @ chroma_f + 1e-8)
+    ch0 -= ch0.mean()
+    ch2 = np.log(w_q2 @ chroma_f + 1e-8)
+    ch2 -= ch2.mean()
+    b_t_ch = (ch2 - ch0) > 0.0
+
+    bits = np.concatenate([b_spec_glob, b_ch_adj, b_ch_5th, b_t_spec1, b_t_spec2, b_t_ch]).astype(np.uint8)
     packed = np.packbits(bits)
     return packed.tobytes().hex()
 
@@ -247,6 +336,8 @@ def analyze_pcm_dsp(
     pcm: np.ndarray,
     sr: int,
     cfg: AudioHygieneConfig = AudioHygieneConfig(),
+    *,
+    post_opus: bool = False,
 ) -> dict[str, Any]:
     """Run fast deterministic CPU DSP quality checks on `(T, C)` float32 PCM.
 
@@ -315,9 +406,24 @@ def analyze_pcm_dsp(
             if ch_corr < cfg.broken_ch_antiphase_corr:
                 reasons.append("broken_channel")
 
-    # Severe digital clipping (>= 5% clipped samples OR >= max_clip_run_ms continuous rail-clipping)
+    # Severe digital clipping (>= 5% clipped samples OR >= max_clip_run_ms continuous rail-clipping).
+    # For post-Opus decoded PCM (`post_opus=True`), MDCT ringing on clean loud commercial masters
+    # legitimately overshoots 1.0 on transient peaks (1.00..1.05) without flat-top rail clipping;
+    # require either a higher overshoot ceiling (`post_opus_clip_threshold`) or flat-rail derivative!
     abs_arr = np.abs(arr)
-    clipped_mask = abs_arr >= cfg.clip_threshold
+    if post_opus:
+        if n_frames >= 2:
+            adiff = np.abs(np.diff(arr, axis=0))
+            flat_adj = np.empty_like(abs_arr, dtype=bool)
+            flat_adj[0] = adiff[0] <= cfg.clip_flat_diff_eps
+            flat_adj[1:] = adiff <= cfg.clip_flat_diff_eps
+        else:
+            flat_adj = np.zeros_like(abs_arr, dtype=bool)
+        clipped_mask = (abs_arr >= cfg.post_opus_clip_threshold) | (
+            (abs_arr >= cfg.clip_threshold) & flat_adj
+        )
+    else:
+        clipped_mask = abs_arr >= cfg.clip_threshold
     clip_frac = float(np.mean(clipped_mask))
     max_clip_run_samples = max(1, int(round(sr * (cfg.max_clip_run_ms / 1000.0))))
     max_run = 0
@@ -330,21 +436,20 @@ def analyze_pcm_dsp(
         reasons.append("severe_clipping")
 
     # Spectral flatness (Wiener entropy) on Welch-averaged PSD strictly inside active audio passband
-    # (100 Hz .. min(12 kHz, 0.45*sr)) so Opus low-pass filtering at 48 kHz does not zero upper bins.
-    n_fft = 1024
+    # (100 Hz .. min(12 kHz, 0.45*sr)) with sr-scaled n_fft (~42.7 ms) and dense vectorized framing.
+    n_fft = 1 << max(9, int(round(np.log2(max(512.0, sr * 0.0427)))))
     flatness = 0.0
     if n_frames >= n_fft and global_rms >= 1e-5:
-        starts = np.linspace(0, n_frames - n_fft, 16, dtype=np.int64)
+        n_win_frames = min(128, max(32, int(n_frames // max(n_fft // 2, 1)) - 1))
+        starts = np.linspace(0, n_frames - n_fft, n_win_frames, dtype=np.int64)
         win_fn = np.hanning(n_fft).astype(np.float32)
         lo_bin = max(1, int(round(cfg.white_noise_passband_lo_hz * n_fft / sr)))
         hi_hz = min(cfg.white_noise_passband_hi_hz, 0.45 * sr)
         hi_bin = min(n_fft // 2, max(lo_bin + 8, int(round(hi_hz * n_fft / sr))))
-        psd_acc = np.zeros(hi_bin - lo_bin, dtype=np.float64)
-        for st in starts:
-            fr = mono[st : st + n_fft] * win_fn
-            pw = (np.abs(np.fft.rfft(fr)) ** 2).astype(np.float64)
-            psd_acc += pw[lo_bin:hi_bin]
-        psd = psd_acc / float(len(starts))
+        f_idx = starts[:, None] + np.arange(n_fft, dtype=np.int64)[None, :]
+        frames = mono[f_idx] * win_fn[None, :]
+        pw = (np.abs(np.fft.rfft(frames, axis=1)) ** 2).astype(np.float64)
+        psd = np.mean(pw[:, lo_bin:hi_bin], axis=0)
         mean_pw = float(np.mean(psd))
         if mean_pw > 1e-10:
             geo = float(np.exp(np.mean(np.log(psd + 1e-12))))
@@ -395,7 +500,12 @@ def _scan_one_shard_worker(args: tuple[str, dict[str, Any]]) -> dict[str, Any]:
             err_msg = ""
             try:
                 pcm, sr = sf.read(io.BytesIO(raw), dtype="float32", always_2d=True)
-                res = analyze_pcm_dsp(pcm, int(sr), cfg)
+                res = analyze_pcm_dsp(
+                    pcm,
+                    int(sr),
+                    cfg,
+                    post_opus=name.suffix.lower() in {".opus", ".ogg"},
+                )
             except Exception as exc:  # noqa: BLE001
                 err_msg = f"{type(exc).__name__}: {exc}"
                 log.warning("DSP decode/audit failed on %s/%s: %s", sp.name, stem, err_msg)
@@ -716,7 +826,7 @@ def build_audio_clean_mask(
         if not reasons and cfg.dedup_metadata_duration and na and nt:
             if len(nt) > 2 and nt not in GENERIC_PLACEHOLDER_TITLES:
                 if dur >= 29.9:
-                    if norm_album:
+                    if norm_album or src.startswith("mtg_jamendo"):
                         mkey = (na, nt, norm_album, int(round(orig_dur)))
                         if mkey in seen_meta_key:
                             reasons.append("near_duplicate_meta_duration")

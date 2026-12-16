@@ -126,11 +126,50 @@ _SPAM_OR_DIGEST_RE = re.compile(
 )
 
 
+_KANA_COMBINING: frozenset[str] = frozenset({"\u3099", "\u309a"})
+
+# Latin extended characters that NFKD does not decompose to base ASCII
+_LATIN_EXTRA_FOLD = str.maketrans(
+    {
+        "ø": "o",
+        "Ø": "O",
+        "ł": "l",
+        "Ł": "L",
+        "đ": "d",
+        "Đ": "D",
+        "ß": "ss",
+        "æ": "ae",
+        "Æ": "AE",
+        "œ": "oe",
+        "Œ": "OE",
+        "ð": "d",
+        "Ð": "D",
+        "þ": "th",
+        "Þ": "TH",
+        "ı": "i",
+    }
+)
+
+
 def _strip_diacritics(s: str) -> str:
-    """Fold diacritics via NFKD decomposition so accented variants match ASCII equivalents."""
-    decomp = unicodedata.normalize("NFKD", s)
-    stripped = "".join(ch for ch in decomp if unicodedata.category(ch) != "Mn")
-    return unicodedata.normalize("NFKC", stripped)
+    """Fold Latin diacritics via NFKD while preserving Japanese kana dakuten/handakuten."""
+    # First normalize halfwidth/decomposed kana (e.g. 'ﾌﾞ' or 'フ\\u3099' -> 'ブ') via NFKC.
+    normed = unicodedata.normalize("NFKC", s)
+    out: list[str] = []
+    for ch in normed:
+        if "\u3040" <= ch <= "\u30ff":
+            # Never strip dakuten/handakuten from Japanese hiragana/katakana.
+            out.append(ch)
+        else:
+            decomp = unicodedata.normalize("NFKD", ch)
+            out.append(
+                "".join(
+                    c
+                    for c in decomp
+                    if unicodedata.category(c) != "Mn" or c in _KANA_COMBINING
+                )
+            )
+    return unicodedata.normalize("NFKC", "".join(out))
 
 
 def fold(s: str | None) -> str:
@@ -223,8 +262,307 @@ def primary_artist_key(s: str | None) -> str:
     return parts[0] if parts else norm_artist(s)
 
 
-_TITLE_FEAT_RE = re.compile(r"[\(\[]?\s*(?:feat\.?|ft\.?|featuring|with)\s+([^\)\]]+)", re.I)
-_TITLE_REMIXER_RE = re.compile(r"[\(\[]\s*([^\)\]]+?)\s+(?:remix|rmx|bootleg|flip|edit|rework)\s*[\)\]]", re.I)
+# TEXT-01: only match `with` inside brackets `(with ...)` / `[with ...]` / `{with ...}`;
+# NEVER match bare `with` in song titles (e.g. "Dance With Me", "With You Friends").
+_TITLE_FEAT_RE = re.compile(
+    r"(?:[\(\[\{]\s*(?:feat\.?|ft\.?|featuring|with)\s+([^\)\]\}]+)[\)\]\}]|"
+    r"\b(?:feat\.?|ft\.?|featuring)\s+([^\(\[\{\)\]\}\-–—]+))",
+    re.I,
+)
+_TITLE_REMIXER_RE = re.compile(
+    r"[\(\[\{]\s*([^\)\]\}]+?)\s+(?:remix|rmx|bootleg|flip|edit|rework)\s*[\)\]\}]",
+    re.I,
+)
+_BACKING_BAND_LEAD_RE = re.compile(r"^(.+?)\s+(?:and|&|\+)\s+the\s+.+$", re.I)
+_LEAKAGE_COLLAB_SPLIT_RE = re.compile(
+    r"\s+(?:x|×|\+|vs\.?|feat\.?|ft\.?|featuring|&|and)\s+|[,;/]",
+    re.I,
+)
+_COLLAPSE_NON_ALNUM_RE = re.compile(r"[\W_]+", re.UNICODE)
+_SHORT_COLLAPSE_STOPWORDS: frozenset[str] = frozenset(
+    {"the", "and", "for", "van", "der", "von", "les", "los", "las", "des", "del"}
+)
+_KANA_PRESENT_RE = re.compile(r"[\u3040-\u30ff]")
+_CJK_PRESENT_RE = re.compile(r"[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]")
+
+# Hiragana -> Hepburn romaji (longest-match digraphs first)
+_HIRA_TO_ROMAJI: dict[str, str] = {
+    "きゃ": "kya", "きゅ": "kyu", "きょ": "kyo",
+    "しゃ": "sha", "しゅ": "shu", "しょ": "sho",
+    "ちゃ": "cha", "ちゅ": "chu", "ちょ": "cho",
+    "にゃ": "nya", "にゅ": "nyu", "にょ": "nyo",
+    "ひゃ": "hya", "ひゅ": "hyu", "ひょ": "hyo",
+    "みゃ": "mya", "みゅ": "myu", "みょ": "myo",
+    "りゃ": "rya", "りゅ": "ryu", "りょ": "ryo",
+    "ぎゃ": "gya", "ぎゅ": "gyu", "ぎょ": "gyo",
+    "じゃ": "ja", "じゅ": "ju", "じょ": "jo",
+    "びゃ": "bya", "びゅ": "byu", "びょ": "byo",
+    "ぴゃ": "pya", "ぴゅ": "pyu", "ぴょ": "pyo",
+    "ふぁ": "fa", "ふぃ": "fi", "ふぇ": "fe", "ふぉ": "fo",
+    "てぃ": "ti", "でぃ": "di", "ゔぁ": "va", "ゔぃ": "vi", "ゔぇ": "ve", "ゔぉ": "vo",
+    "あ": "a", "い": "i", "う": "u", "え": "e", "お": "o",
+    "か": "ka", "き": "ki", "く": "ku", "け": "ke", "こ": "ko",
+    "さ": "sa", "し": "shi", "す": "su", "せ": "se", "そ": "so",
+    "た": "ta", "ち": "chi", "つ": "tsu", "て": "te", "と": "to",
+    "な": "na", "に": "ni", "ぬ": "nu", "ね": "ne", "の": "no",
+    "は": "ha", "ひ": "hi", "ふ": "fu", "へ": "he", "ほ": "ho",
+    "ま": "ma", "み": "mi", "む": "mu", "め": "me", "も": "mo",
+    "や": "ya", "ゆ": "yu", "よ": "yo",
+    "ら": "ra", "り": "ri", "る": "ru", "れ": "re", "ろ": "ro",
+    "わ": "wa", "を": "wo", "ん": "n",
+    "が": "ga", "ぎ": "gi", "ぐ": "gu", "げ": "ge", "ご": "go",
+    "ざ": "za", "じ": "ji", "ず": "zu", "ぜ": "ze", "ぞ": "zo",
+    "だ": "da", "ぢ": "ji", "づ": "zu", "で": "de", "ど": "do",
+    "ば": "ba", "び": "bi", "ぶ": "bu", "べ": "be", "ぼ": "bo",
+    "ぱ": "pa", "ぴ": "pi", "ぷ": "pu", "ぺ": "pe", "ぽ": "po",
+    "ゔ": "vu",
+    "ぁ": "a", "ぃ": "i", "ぅ": "u", "ぇ": "e", "ぉ": "o",
+}
+
+# Reverse Hepburn + Kunrei romaji -> hiragana table for bidirectional matching
+_ROMAJI_TO_HIRA: dict[str, str] = {
+    **{v: k for k, v in _HIRA_TO_ROMAJI.items() if k not in ("ぢ", "づ", "ぁ", "ぃ", "ぅ", "ぇ", "ぉ")},
+    "si": "し", "ti": "ち", "tu": "つ", "hu": "ふ", "zi": "じ",
+    "sya": "しゃ", "syu": "しゅ", "syo": "しょ",
+    "tya": "ちゃ", "tyu": "ちゅ", "tyo": "ちょ",
+    "jya": "じゃ", "jyu": "じゅ", "jyo": "じょ",
+    "zya": "じゃ", "zyu": "じゅ", "zyo": "じょ",
+    "cya": "ちゃ", "cyu": "ちゅ", "cyo": "ちょ",
+    "n'": "ん",
+}
+_ROMAJI_KEYS_BY_LEN: tuple[str, ...] = tuple(sorted(_ROMAJI_TO_HIRA.keys(), key=len, reverse=True))
+
+# Canonical bidirectional CJK/kanji <-> romaji artist equivalence clusters (offline fallback when pykakasi/network absent)
+_CANONICAL_CJK_ROMAJI_CLUSTERS: tuple[tuple[str, ...], ...] = (
+    ("official髭男dism", "official hige dandism", "official higedandism", "higedan", "髭男"),
+    ("米津玄師", "kenshi yonezu", "yonezu kenshi", "ハチ"),
+    ("宇多田ヒカル", "hikaru utada", "utada hikaru"),
+    ("椎名林檎", "sheena ringo", "shiina ringo", "ringo sheena", "ringo shiina"),
+    ("東京事変", "tokyo jihen", "tokyo incidents"),
+    ("坂本龍一", "ryuichi sakamoto", "sakamoto ryuichi"),
+    ("久石譲", "joe hisaishi", "hisaishi joe"),
+    ("山下達郎", "tatsuro yamashita", "yamashita tatsuro"),
+    ("竹内まりや", "mariya takeuchi", "takeuchi mariya"),
+    ("大貫妙子", "taeko ohnuki", "taeko onuki", "ohnuki taeko", "onuki taeko"),
+    ("藤井風", "fujii kaze", "kaze fujii"),
+    ("星野源", "gen hoshino", "hoshino gen"),
+    ("青葉市子", "ichiko aoba", "aoba ichiko"),
+    ("中森明菜", "akina nakamori", "nakamori akina"),
+    ("松原みき", "miki matsubara", "matsubara miki"),
+    ("国分友里恵", "yurie kokubu", "kokubu yurie"),
+    ("角松敏生", "toshiki kadomatsu", "kadomatsu toshiki"),
+    ("杏里", "anri"),
+    ("変態紳士クラブ", "hentai shinshi club"),
+    ("ずっと真夜中でいいのに", "zutomayo", "zutto mayonaka de ii noni"),
+    ("夜遊び", "yoasobi"),
+    ("ヨルシカ", "yorushika"),
+    ("スピッツ", "spitz", "supittsu"),
+    ("ブレッド&バター", "bread and butter", "bread butter"),
+)
+
+
+def _katakana_to_hiragana(s: str) -> str:
+    return "".join(chr(ord(c) - 0x60) if "\u30a1" <= c <= "\u30f6" else c for c in s)
+
+
+def _hiragana_to_katakana(s: str) -> str:
+    return "".join(chr(ord(c) + 0x60) if "\u3041" <= c <= "\u3096" else c for c in s)
+
+
+def kana_to_romaji(text: str) -> str:
+    """Deterministic hiragana/katakana -> Hepburn romaji conversion (preserves dakuten/sokuon/chouon)."""
+    hira = _katakana_to_hiragana(unicodedata.normalize("NFKC", text))
+    out: list[str] = []
+    i = 0
+    n = len(hira)
+    while i < n:
+        ch = hira[i]
+        if ch == "っ":
+            # Sokuon doubles the next consonant
+            nxt = hira[i + 1 : i + 3]
+            rom = _HIRA_TO_ROMAJI.get(nxt) or _HIRA_TO_ROMAJI.get(hira[i + 1 : i + 2], "")
+            if rom and rom[0].isalpha():
+                out.append("t" if rom.startswith("ch") else rom[0])
+            i += 1
+            continue
+        if ch == "ー":
+            if out and out[-1] and out[-1][-1] in "aeiou":
+                out.append(out[-1][-1])
+            i += 1
+            continue
+        dig = hira[i : i + 2]
+        if dig in _HIRA_TO_ROMAJI:
+            out.append(_HIRA_TO_ROMAJI[dig])
+            i += 2
+            continue
+        if ch in _HIRA_TO_ROMAJI:
+            out.append(_HIRA_TO_ROMAJI[ch])
+            i += 1
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def romaji_word_to_hiragana(word: str) -> str | None:
+    """Parse a pure ASCII Japanese romaji word into hiragana iff the entire word is valid morae."""
+    w = word.lower().strip()
+    if not w or not w.isascii() or not w.isalpha() or len(w) < 3:
+        return None
+    out: list[str] = []
+    i = 0
+    n = len(w)
+    vowels = "aeiou"
+    while i < n:
+        # Handle sokuon (doubled consonant like 'tt', 'pp', 'kk', 'ss', 'tch')
+        if i + 2 <= n and w[i] == w[i + 1] and w[i] not in (vowels + "n"):
+            out.append("っ")
+            i += 1
+            continue
+        if i + 3 <= n and w[i : i + 3] == "tch":
+            out.append("っ")
+            i += 1
+            continue
+        matched = False
+        for k in _ROMAJI_KEYS_BY_LEN:
+            if w.startswith(k, i):
+                # Avoid consuming 'n' before a vowel/y (should parse 'na'/'nya' instead)
+                if k == "n" and i + 1 < n and (w[i + 1] in vowels or w[i + 1] == "y"):
+                    continue
+                out.append(_ROMAJI_TO_HIRA[k])
+                i += len(k)
+                matched = True
+                break
+        if not matched:
+            return None
+    # Require >= 3 kana morae to prevent short European names (e.g. 'roshi', 'sira') colliding on 2-char kana
+    if len(out) < 3:
+        return None
+    return "".join(out)
+
+
+def fold_latin_extra(s: str | None) -> str:
+    """Fold Latin strokes/ligatures (`ø`, `ł`, `đ`, `ß`, `æ`, `œ`, etc.) while keeping kana intact."""
+    if not s:
+        return ""
+    return str(s).translate(_LATIN_EXTRA_FOLD)
+
+
+def norm_artist_nfkd(s: str | None) -> str:
+    """Latin-ligature + diacritic folded `norm_artist` preserving Japanese kana dakuten."""
+    return norm_artist(fold_latin_extra(s))
+
+
+def norm_title_nfkd(s: str | None) -> str:
+    """Latin-ligature + diacritic folded `norm_title` preserving Japanese kana dakuten."""
+    return norm_title(fold_latin_extra(s))
+
+
+def collapse_artist_key_safe(s: str | None) -> str:
+    """Space/punctuation-collapsed artist key allowing >=3-char ASCII exact matches (e.g. `i am`/`iam`, `t n t`/`tnt`).
+
+    Guards `<3`-char ASCII initials (`Jo`, `DJ`) and structural 3-char stopwords (`the`, `and`) to avoid false collisions.
+    """
+    na = norm_artist_nfkd(s)
+    if not na:
+        return ""
+    collapsed = _COLLAPSE_NON_ALNUM_RE.sub("", na)
+    if not collapsed:
+        return ""
+    if collapsed.isascii():
+        if len(collapsed) < 3 or collapsed in _SHORT_COLLAPSE_STOPWORDS:
+            return ""
+    return collapsed
+
+
+def _build_canonical_cjk_lookup() -> tuple[dict[str, set[str]], dict[str, set[str]]]:
+    by_norm: dict[str, set[str]] = {}
+    by_col: dict[str, set[str]] = {}
+    for cluster in _CANONICAL_CJK_ROMAJI_CLUSTERS:
+        norms = {norm_artist_nfkd(name) for name in cluster if name}
+        norms.discard("")
+        cols = {ck for nm in norms if (ck := collapse_artist_key_safe(nm))}
+        for nm in norms:
+            by_norm.setdefault(nm, set()).update(norms)
+        for ck in cols:
+            by_col.setdefault(ck, set()).update(norms)
+    return by_norm, by_col
+
+
+_CANONICAL_CJK_BY_NORM, _CANONICAL_CJK_BY_COL = _build_canonical_cjk_lookup()
+
+
+def expand_cjk_romaji_aliases(
+    raw_token: str | None,
+    *,
+    extra_alias_clusters: Sequence[Sequence[str]] | None = None,
+) -> set[str]:
+    """Generate bidirectional CJK/kana <-> romaji artist aliases offline.
+
+    Supports:
+      - Kana -> Hepburn romaji (plus long-vowel collapsed variants).
+      - Pure-mora ASCII romaji -> hiragana & katakana.
+      - Bidirectional lookup across canonical CJK/kanji <-> romaji clusters (e.g.
+        `official髭男dism` <-> `official hige dandism`) and optional caller clusters.
+    """
+    out: set[str] = set()
+    if not raw_token:
+        return out
+    raw_s = str(raw_token).strip()
+    if not raw_s:
+        return out
+    na = norm_artist_nfkd(raw_s)
+    if not na:
+        return out
+    col = collapse_artist_key_safe(na)
+
+    # 1. Canonical bidirectional clusters (exact normalized + space-collapsed)
+    if na in _CANONICAL_CJK_BY_NORM:
+        out.update(_CANONICAL_CJK_BY_NORM[na])
+    if col and col in _CANONICAL_CJK_BY_COL:
+        out.update(_CANONICAL_CJK_BY_COL[col])
+
+    # 2. Optional caller-supplied alias clusters (bidirectional)
+    if extra_alias_clusters:
+        for cluster in extra_alias_clusters:
+            c_norms = {norm_artist_nfkd(x) for x in cluster if x}
+            c_norms.discard("")
+            c_cols = {ck for nm in c_norms if (ck := collapse_artist_key_safe(nm))}
+            if na in c_norms or (col and col in c_cols):
+                out.update(c_norms)
+
+    # 3. Kana -> Romaji
+    if _KANA_PRESENT_RE.search(raw_s):
+        rom = norm_artist_nfkd(kana_to_romaji(raw_s))
+        if rom:
+            out.add(rom)
+            # Long-vowel normalized romaji (e.g. ou->o, oo->o)
+            rom_lv = re.sub(r"ou|oo", "o", rom)
+            if rom_lv and rom_lv != rom:
+                out.add(rom_lv)
+
+    # 4. Romaji -> Hiragana / Katakana (only when every word parses cleanly into Japanese morae)
+    if na.isascii():
+        words = na.split()
+        if 1 <= len(words) <= 4:
+            hira_parts: list[str] = []
+            all_ok = True
+            for w in words:
+                hp = romaji_word_to_hiragana(w)
+                if hp is None:
+                    all_ok = False
+                    break
+                hira_parts.append(hp)
+            if all_ok and hira_parts:
+                h_spaced = " ".join(hira_parts)
+                h_joined = "".join(hira_parts)
+                out.add(h_spaced)
+                out.add(h_joined)
+                out.add(_hiragana_to_katakana(h_spaced))
+                out.add(_hiragana_to_katakana(h_joined))
+
+    out.discard("")
+    return out
 
 
 def extract_all_artist_tokens(artist_raw: str | None, title_raw: str | None = None) -> set[str]:
@@ -234,25 +572,96 @@ def extract_all_artist_tokens(artist_raw: str | None, title_raw: str | None = No
         na = norm_artist(artist_raw)
         if na:
             tokens.add(na)
-        # Preserve `feat.` / `ft.` / `featuring` guests before `norm_artist` strips them
+        # Preserve `feat.` / `ft.` / `featuring` / `(with ...)` guests before `norm_artist` strips them
         folded_a = fold(artist_raw)
         for m in _TITLE_FEAT_RE.finditer(folded_a):
-            for tok in split_artists(m.group(1)):
-                if tok:
-                    tokens.add(tok)
+            chunk = (m.group(1) or m.group(2) or "").strip()
+            if chunk:
+                for tok in split_artists(chunk):
+                    if tok:
+                        tokens.add(tok)
         for tok in split_artists(artist_raw):
             if tok:
                 tokens.add(tok)
     if title_raw:
         folded_t = fold(title_raw)
         for m in _TITLE_FEAT_RE.finditer(folded_t):
-            for tok in split_artists(m.group(1)):
-                if tok:
-                    tokens.add(tok)
+            chunk = (m.group(1) or m.group(2) or "").strip()
+            if chunk:
+                for tok in split_artists(chunk):
+                    if tok:
+                        tokens.add(tok)
         for m in _TITLE_REMIXER_RE.finditer(folded_t):
-            for tok in split_artists(m.group(1)):
-                if tok:
-                    tokens.add(tok)
+            chunk = (m.group(1) or "").strip()
+            if chunk:
+                for tok in split_artists(chunk):
+                    if tok:
+                        tokens.add(tok)
+    return tokens
+
+
+def extract_leakage_artist_tokens(
+    artist_raw: str | None,
+    title_raw: str | None = None,
+    *,
+    include_cjk_aliases: bool = True,
+) -> set[str]:
+    """Strict zero-leakage artist token extractor (collabs, backing-band leads, `feat.`, remixers, CJK/romaji)."""
+    raw_chunks: list[str] = []
+
+    def _collect_credit(text: str | None) -> None:
+        if not text:
+            return
+        s = fold_latin_extra(text)
+        raw_chunks.append(s)
+        for tok in split_artists(s):
+            if tok:
+                raw_chunks.append(tok)
+        folded = fold(s)
+        if folded and folded not in _PROTECTED_BANDS:
+            m_lead = _BACKING_BAND_LEAD_RE.match(folded)
+            if m_lead:
+                lead = m_lead.group(1).strip()
+                if lead:
+                    raw_chunks.append(lead)
+                    for sub in split_artists(lead):
+                        if sub:
+                            raw_chunks.append(sub)
+            for part in _LEAKAGE_COLLAB_SPLIT_RE.split(folded):
+                p = part.strip()
+                if not p or p == folded:
+                    continue
+                if p in _PROTECTED_BANDS or len(p) >= 3 or not p.isascii():
+                    raw_chunks.append(p)
+
+    if artist_raw:
+        _collect_credit(artist_raw)
+        folded_a = fold(fold_latin_extra(artist_raw))
+        for m in _TITLE_FEAT_RE.finditer(folded_a):
+            chunk = (m.group(1) or m.group(2) or "").strip()
+            if chunk:
+                _collect_credit(chunk)
+
+    if title_raw:
+        folded_t = fold(fold_latin_extra(title_raw))
+        for m in _TITLE_FEAT_RE.finditer(folded_t):
+            chunk = (m.group(1) or m.group(2) or "").strip()
+            if chunk:
+                _collect_credit(chunk)
+        for m in _TITLE_REMIXER_RE.finditer(folded_t):
+            chunk = (m.group(1) or "").strip()
+            if chunk:
+                _collect_credit(chunk)
+
+    tokens: set[str] = set()
+    for ch in raw_chunks:
+        for fn in (norm_artist, norm_artist_nfkd):
+            v = fn(ch)
+            if v:
+                tokens.add(v)
+        if include_cjk_aliases:
+            tokens.update(expand_cjk_romaji_aliases(ch))
+    tokens.discard("")
     return tokens
 
 

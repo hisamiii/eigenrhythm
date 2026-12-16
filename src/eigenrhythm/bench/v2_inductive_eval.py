@@ -2647,9 +2647,26 @@ def evaluate_ug1k_padding_fidelity(
     h_mx = check_embedding_health(mx_mean, raw_loudness=loud_track, seed=seed)
     h_me = check_embedding_health(_l2_norm(s_mert.mean(axis=1), axis=-1), raw_loudness=loud_track, seed=seed) if s_mert is not None else None
 
+    # Load optional Stage-1 teacher whitener (`v2.1` PC1, `v2.2` ZCA+oblique loudness, or Wave-4 per-slot)
+    whitener = None
+    if stage1_ckpt is not None:
+        w_path = stage1_ckpt.parent / "stage1_teacher_whitener.npz"
+        if w_path.exists():
+            from eigenrhythm.encoder_v2.distill import TeacherZCAWhitener
+
+            whitener = TeacherZCAWhitener.load(w_path)
+
     # MuLan fidelity: cosine & full-catalog retrieval R@1 / R@5 (17,303-way!)
-    t_mu_mean = _l2_norm(t_mulan.mean(axis=1), axis=-1)
+    # For `v2.2`+ checkpoints whose `mulan` targets were ZCA-whitened, align raw `t_mulan` through
+    # the exact same train-fitted whitener so `mulan_cos` and `mulan_r1` compare aligned spaces!
+    t_mu_raw = _l2_norm(t_mulan.mean(axis=1), axis=-1)
+    mulan_whitener_applied = bool(whitener is not None and "mulan" in whitener.stats)
+    if mulan_whitener_applied and whitener is not None:
+        t_mu_mean = _l2_norm(whitener.transform_key("mulan", t_mu_raw, normalize=True), axis=-1)
+    else:
+        t_mu_mean = t_mu_raw
     mulan_cos = float(np.mean(np.sum(mu_mean * t_mu_mean, axis=-1)))
+    mulan_raw_cos = float(np.mean(np.sum(mu_mean * t_mu_raw, axis=-1)))
     dev = torch.device(device)
     s_t = torch.from_numpy(mu_mean).to(dev)
     t_t = torch.from_numpy(t_mu_mean).to(dev)
@@ -2658,7 +2675,7 @@ def evaluate_ug1k_padding_fidelity(
     for i0 in range(0, n_tot, 1024):
         i1 = min(n_tot, i0 + 1024)
         sim = s_t[i0:i1] @ t_t.T  # (B, N)
-        top5 = torch.topk(sim, k=5, dim=1).indices.cpu().numpy()
+        top5 = torch.topk(sim, k=min(5, n_tot), dim=1).indices.cpu().numpy()
         tgt = np.arange(i0, i1)
         r1_hits += int(np.sum(top5[:, 0] == tgt))
         r5_hits += int(np.sum(np.any(top5 == tgt[:, None], axis=1)))
@@ -2667,7 +2684,9 @@ def evaluate_ug1k_padding_fidelity(
 
     # OMAR stream_mix cos recovery:
     # (a) Linear ridge probe (80/20 held-out tracks) mapping stream_mix (256) -> teacher omar_mean (1024)
-    t_om_mean = _l2_norm(t_omar.mean(axis=(1, 2)), axis=-1)  # (N, 1024)
+    # Unit-normalize each `(chunk, group)` vector before averaging so scale matches teacher extraction.
+    t_omar_unit = _l2_norm(t_omar, axis=-1)  # (N, C, G, 1024)
+    t_om_mean = _l2_norm(t_omar_unit.mean(axis=(1, 2)), axis=-1)  # (N, 1024)
     rng = np.random.default_rng(seed)
     perm = rng.permutation(n_tot)
     n_tr = int(0.80 * n_tot)
@@ -2679,6 +2698,8 @@ def evaluate_ug1k_padding_fidelity(
     omar_probe_cos = float(np.mean(np.sum(pred_om * t_om_mean[te_i], axis=-1)))
 
     # (b) Direct zero-fit teacher_proj cosine (if stage1_ckpt provided)
+    # Includes BOTH `stream_projs[0]` AND `group_projs` (exact `TeacherDistillProjector.forward` parity!),
+    # unit-normalizes raw OMAR before whitening, and applies full `v2.1`/`v2.2`/Wave-4 whitener (`loud_w`+`zca_mat`).
     omar_teacher_proj_cos: float | None = None
     if stage1_ckpt is not None and stage1_ckpt.exists():
         from eigenrhythm.bench.v2_suite import load_encoder_checkpoint
@@ -2686,28 +2707,43 @@ def evaluate_ug1k_padding_fidelity(
         m_t, _ = load_encoder_checkpoint(stage1_ckpt, device=device, with_teacher_heads=True, use_ema=use_ema)
         if getattr(m_t, "teacher_proj", None) is not None:
             with torch.no_grad():
-                # Project stream_mix (N, 256) through teacher_proj stream 0 -> (N, 3, 1024) mean
                 proj0 = m_t.teacher_proj.stream_projs[0]
-                preds_p = []
+                grp_projs = list(getattr(m_t.teacher_proj, "group_projs", ()))
+                preds_g: list[np.ndarray] = []
                 for i0 in range(0, n_tot, 2048):
                     xb = torch.from_numpy(mx_mean[i0 : i0 + 2048]).to(dev)
-                    yb = proj0(xb).reshape(xb.shape[0], -1, 1024).mean(dim=1)
-                    preds_p.append(F.normalize(yb, dim=-1).cpu().numpy())
-                p_all = np.concatenate(preds_p, axis=0)
-                # Compare against whitened teacher omar if whitener exists next to checkpoint
-                w_path = stage1_ckpt.parent / "stage1_teacher_whitener.npz"
-                if w_path.exists():
-                    with np.load(w_path, allow_pickle=False) as wd:
-                        om_raw_g = t_omar.mean(axis=1)  # (N, 3, 1024)
-                        om_mu = np.asarray(wd["omar_mix_g__mean"], dtype=np.float32).reshape(1, 1, -1)
-                        om_pc = np.asarray(wd["omar_mix_g__pc1"], dtype=np.float32).reshape(1, 1, -1)
-                        om_c = om_raw_g - om_mu
-                        proj_pc = np.sum(om_c * om_pc, axis=-1, keepdims=True)
-                        om_w = om_c - proj_pc * om_pc
-                        t_om_w = _l2_norm(om_w.mean(axis=1), axis=-1)
-                        omar_teacher_proj_cos = float(np.mean(np.sum(p_all * t_om_w, axis=-1)))
+                    base_b = proj0(xb)  # (B, D)
+                    if grp_projs:
+                        grp_off = torch.stack([gp(xb) for gp in grp_projs], dim=1)  # (B, G, D)
+                        grouped_b = base_b.unsqueeze(1) + grp_off
+                    else:
+                        grouped_b = base_b.reshape(xb.shape[0], -1, t_omar.shape[-1])
+                    preds_g.append(F.normalize(grouped_b, dim=-1).cpu().numpy())
+                p_all_g = np.concatenate(preds_g, axis=0)  # (N, G, 1024)
+
+                if whitener is not None and "omar_mix_g" in whitener.stats:
+                    om_mu = whitener.stats["omar_mix_g"]["mean"]
+                    mu_norm = float(np.max(np.linalg.norm(om_mu, axis=-1)))
+                    # Unit-norm raw OMAR (norm ~15.77) to match unit-norm teacher shard domain (||mean|| <= 2.0)
+                    om_in_g = (
+                        _l2_norm(t_omar_unit.mean(axis=1), axis=-1)
+                        if mu_norm <= 2.0
+                        else t_omar.mean(axis=1)
+                    )
+                    t_om_g_w = whitener.transform_key("omar_mix_g", om_in_g, normalize=True)  # (N, G, 1024)
+                    if p_all_g.shape[1] == t_om_g_w.shape[1]:
+                        omar_teacher_proj_cos = float(np.mean(np.sum(p_all_g * t_om_g_w, axis=-1)))
+                    else:
+                        p_mean = _l2_norm(p_all_g.mean(axis=1), axis=-1)
+                        t_mean = _l2_norm(t_om_g_w.mean(axis=1), axis=-1)
+                        omar_teacher_proj_cos = float(np.mean(np.sum(p_mean * t_mean, axis=-1)))
                 else:
-                    omar_teacher_proj_cos = float(np.mean(np.sum(p_all * t_om_mean, axis=-1)))
+                    om_in_g = _l2_norm(t_omar_unit.mean(axis=1), axis=-1)
+                    if p_all_g.shape[1] == om_in_g.shape[1]:
+                        omar_teacher_proj_cos = float(np.mean(np.sum(p_all_g * om_in_g, axis=-1)))
+                    else:
+                        p_mean = _l2_norm(p_all_g.mean(axis=1), axis=-1)
+                        omar_teacher_proj_cos = float(np.mean(np.sum(p_mean * t_om_mean, axis=-1)))
         del m_t
         gc.collect()
 
@@ -2734,6 +2770,8 @@ def evaluate_ug1k_padding_fidelity(
         },
         "mulan_fidelity": {
             "mean_cosine": round(mulan_cos, 5),
+            "raw_mean_cosine": round(mulan_raw_cos, 5),
+            "whitener_applied": mulan_whitener_applied,
             "r_at_1_17k": round(mulan_r1, 5),
             "r_at_5_17k": round(mulan_r5, 5),
             "mean_pair_cosine": round(float(h_mu["mean_pair_cosine"]), 5),
