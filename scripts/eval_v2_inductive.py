@@ -1,0 +1,310 @@
+#!/usr/bin/env python3
+"""One-command 100% audio-inductive zero-retraining eval runner for `encoder_v2` (`v2.1` / `v2.2`).
+
+Runs all eval bugfixes end-to-end with strictly ZERO transductive `Z_tgt` lookup:
+  1. Non-zero-pad `10s -> 15s` short-chunk extension (`--short-pad-mode tile|reflect|zero`, default `tile`).
+  2. `--use-ema` checkpoint loading (default `True` when `ema_state` exists).
+  3. Strip untrained `trajectory_delta` noise (default `True` when RMSNorm weights untouched).
+  4. Non-constant random-unit-dot neural health Gate 4 (`check_encoder_neural_health`).
+  5. Full `W2A`-parity 100% audio-inductive `512-d` `AttentiveStatsCFProjector` + multi-chunk /
+     `K=6` / `dynamics` / `stem_active` / 3-chunk MaxSim + clean 5-fold OOF `r6` Stage-2 ensemble
+     (`STRM + MiniWHALE + MiniTastePFN` on `p6`, `STRM + MiniWHALE + DealRank16x32` on `ug1k`).
+  6. Separate Wave-2 LB vs Wave-3 LB evaluation + random-noise-audio mutant verification.
+
+Example 1-command invocation (reusable identically for `v2.1` and `v2.2`):
+  PYTHONPATH=src .venv-rocm/bin/python scripts/eval_v2_inductive.py \\
+    --model-name encoder_v2_2_base \\
+    --stage1-ckpt /path/to/stage1_final.pt \\
+    --stage2-ckpt /path/to/stage2_final.pt \\
+    --out-dir data/eval_v22_inductive \\
+    --lb-regimes wave2,wave3 \\
+    --device cuda
+"""
+
+from __future__ import annotations
+
+import argparse
+import gc
+import json
+import logging
+import os
+import sqlite3
+import time
+from pathlib import Path
+from typing import Any
+
+import torch
+
+from eigenrhythm.bench.v2_inductive_eval import (
+    evaluate_bench_p6_inductive_w2a,
+    evaluate_ug1k_inductive_w2a,
+    evaluate_ug1k_padding_fidelity,
+)
+from eigenrhythm.bench.v2_suite import (
+    check_encoder_neural_health,
+    extract_catalog_embeddings_torch,
+    load_encoder_checkpoint,
+    verify_stage1_vs_stage2_non_forgetting,
+)
+from eigenrhythm.device import configure_cpu_threads
+from eigenrhythm.model.phase8_wave2 import resolve_data_dir
+
+log = logging.getLogger("eval_v2_inductive")
+
+
+def _atomic_write_json(path: Path, obj: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".tmp_{os.getpid()}_{path.name}")
+    tmp.write_text(json.dumps(obj, indent=2, default=str), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def _extract_catalog(
+    model,
+    sqlite_path: Path,
+    chunks_dir: Path,
+    out_npz: Path,
+    *,
+    prefix: str,
+    device: str,
+    batch_size: int,
+    short_pad_mode: str,
+) -> Path:
+    con = sqlite3.connect(f"file:{sqlite_path}?mode=ro", uri=True)
+    try:
+        rows = con.execute(
+            "SELECT track_id FROM catalog_tracks WHERE chunk_status = 'ok' ORDER BY track_id"
+        ).fetchall()
+    finally:
+        con.close()
+    keys = [f"track:{int(r[0])}" for r in rows]
+    chunk_paths = [[chunks_dir / f"{prefix}{int(r[0]):06d}_{c}.opus" for c in range(3)] for r in rows]
+    extract_catalog_embeddings_torch(
+        model,
+        keys,
+        chunk_paths,
+        out_npz=out_npz,
+        device=device,
+        batch_size=batch_size,
+        short_pad_mode=short_pad_mode,
+        save_subtokens=True,
+    )
+    return out_npz
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    p = argparse.ArgumentParser(description="100% Audio-Inductive Zero-Retraining Eval for encoder_v2 (v2.1 / v2.2)")
+    p.add_argument("--model-name", default="encoder_v2_base")
+    p.add_argument("--data-dir", default=None)
+    p.add_argument("--out-dir", required=True)
+    p.add_argument("--stage1-ckpt", default=None, help="Stage-1 checkpoint (.pt); preferred for acoustic EMA heads if stage2 lacks ema_state")
+    p.add_argument("--stage2-ckpt", default=None, help="Optional Stage-2 checkpoint (.pt)")
+    p.add_argument("--p6-emb-npz", default=None, help="Optional pre-extracted bench_p6 embeddings .npz")
+    p.add_argument("--ug1k-emb-npz", default=None, help="Optional pre-extracted ug1k embeddings .npz")
+    p.add_argument("--use-ema", dest="use_ema", action="store_true", default=True)
+    p.add_argument("--no-use-ema", dest="use_ema", action="store_false")
+    p.add_argument("--strip-untrained-trajectory-delta", dest="strip_untrained_trajectory_delta", action="store_true", default=True)
+    p.add_argument("--no-strip-untrained-trajectory-delta", dest="strip_untrained_trajectory_delta", action="store_false")
+    p.add_argument("--short-pad-mode", default="tile", choices=("tile", "reflect", "zero"))
+    p.add_argument("--lb-regimes", default="wave2,wave3", help="Comma-separated LB CF regimes: wave2,wave3")
+    p.add_argument("--suites", default="bench_p6,ug1k", help="Comma-separated suites: bench_p6,ug1k")
+    p.add_argument("--proj-dim", type=int, default=512)
+    p.add_argument("--proj-steps", type=int, default=1400)
+    p.add_argument("--oof-steps", type=int, default=900)
+    p.add_argument("--no-stage2", action="store_true")
+    p.add_argument("--no-noise-mutant", action="store_true")
+    p.add_argument("--n-boot", type=int, default=200)
+    p.add_argument("--batch-size", type=int, default=64)
+    p.add_argument("--device", default="auto", choices=("auto", "cpu", "cuda"))
+    p.add_argument("--seed", type=int, default=7)
+    return p.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    configure_cpu_threads()
+    args = parse_args(argv)
+
+    t0 = time.perf_counter()
+    data_root = Path(args.data_dir) if args.data_dir else resolve_data_dir()
+    out_dir = Path(args.out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    device = ("cuda" if torch.cuda.is_available() else "cpu") if args.device == "auto" else args.device
+    if str(device).startswith("cuda") and getattr(torch.version, "hip", None):
+        torch.backends.cudnn.enabled = False
+
+    s1_ckpt = Path(args.stage1_ckpt) if args.stage1_ckpt else None
+    s2_ckpt = Path(args.stage2_ckpt) if args.stage2_ckpt else None
+    suites = [s.strip().lower() for s in args.suites.split(",") if s.strip()]
+    lb_regimes = [r.strip().lower() for r in args.lb_regimes.split(",") if r.strip()]
+
+    report: dict[str, Any] = {
+        "schema_version": "encoder_v2_inductive_eval_v1",
+        "model_name": args.model_name,
+        "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "transductive_z_tgt_used": False,
+        "flags": {
+            "use_ema": bool(args.use_ema),
+            "strip_untrained_trajectory_delta": bool(args.strip_untrained_trajectory_delta),
+            "short_pad_mode": args.short_pad_mode,
+            "proj_dim": int(args.proj_dim),
+            "proj_steps": int(args.proj_steps),
+            "oof_steps": int(args.oof_steps),
+            "lb_regimes": lb_regimes,
+            "suites": suites,
+            "seed": int(args.seed),
+        },
+        "checkpoints": {
+            "stage1": str(s1_ckpt) if s1_ckpt else None,
+            "stage2": str(s2_ckpt) if s2_ckpt else None,
+        },
+    }
+
+    # Load checkpoints, verify Gate 4 neural health & non-forgetting, and extract missing caches
+    m1 = m2 = None
+    meta1 = meta2 = None
+    if s1_ckpt is not None:
+        m1, meta1 = load_encoder_checkpoint(
+            s1_ckpt,
+            device=device,
+            with_teacher_heads=False,
+            use_ema=args.use_ema,
+            strip_untrained_trajectory_delta=args.strip_untrained_trajectory_delta,
+        )
+        report["stage1_meta"] = meta1
+        report["stage1_neural_health"] = check_encoder_neural_health(m1, device=device, seed=args.seed)
+    if s2_ckpt is not None:
+        m2, meta2 = load_encoder_checkpoint(
+            s2_ckpt,
+            device=device,
+            with_teacher_heads=False,
+            use_ema=args.use_ema,
+            strip_untrained_trajectory_delta=args.strip_untrained_trajectory_delta,
+        )
+        report["stage2_meta"] = meta2
+        report["stage2_neural_health"] = check_encoder_neural_health(m2, device=device, seed=args.seed + 1)
+
+    if s1_ckpt is not None and s2_ckpt is not None:
+        report["non_forgetting"] = verify_stage1_vs_stage2_non_forgetting(
+            s1_ckpt, s2_ckpt, strict=True, device=device, seed=args.seed
+        )
+
+    # Prefer checkpoint with EMA acoustic weights loaded (in v2.1 stage1 has EMA; in v2.2 stage2 may also have EMA)
+    if m2 is not None and meta2 and meta2.get("loaded_from_ema"):
+        acoustic_model = m2
+        acoustic_source = "stage2_ema"
+    elif m1 is not None:
+        acoustic_model = m1
+        acoustic_source = "stage1_ema" if (meta1 and meta1.get("loaded_from_ema")) else "stage1_raw"
+    else:
+        acoustic_model = m2
+        acoustic_source = "stage2_raw"
+    report["acoustic_extraction_source"] = acoustic_source
+
+    cache_dir = out_dir / "emb_cache"
+    tag = f"{args.model_name}_{acoustic_source}_{args.short_pad_mode}_{'notraj' if args.strip_untrained_trajectory_delta else 'rawtraj'}"
+    p6_npz = Path(args.p6_emb_npz) if args.p6_emb_npz else (cache_dir / f"{tag}_p6.npz")
+    ug_npz = Path(args.ug1k_emb_npz) if args.ug1k_emb_npz else (cache_dir / f"{tag}_ug1k.npz")
+
+    if "bench_p6" in suites and not p6_npz.exists():
+        if acoustic_model is None:
+            raise ValueError("Need --stage1-ckpt/--stage2-ckpt or existing --p6-emb-npz for bench_p6")
+        log.info("Extracting bench_p6 embeddings -> %s", p6_npz)
+        _extract_catalog(
+            acoustic_model,
+            data_root / "bench_p6/corpus.sqlite",
+            data_root / "bench_p6/chunks",
+            p6_npz,
+            prefix="b",
+            device=device,
+            batch_size=args.batch_size,
+            short_pad_mode=args.short_pad_mode,
+        )
+
+    if "ug1k" in suites and not ug_npz.exists():
+        if acoustic_model is None:
+            raise ValueError("Need --stage1-ckpt/--stage2-ckpt or existing --ug1k-emb-npz for ug1k")
+        log.info("Extracting ug1k embeddings (short_pad_mode=%s) -> %s", args.short_pad_mode, ug_npz)
+        _extract_catalog(
+            acoustic_model,
+            data_root / "bench_underground_1k/corpus.sqlite",
+            data_root / "bench_underground_1k/chunks",
+            ug_npz,
+            prefix="u",
+            device=device,
+            batch_size=args.batch_size,
+            short_pad_mode=args.short_pad_mode,
+        )
+
+    del m1, m2, acoustic_model
+    gc.collect()
+    if str(device).startswith("cuda") and torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+    if "ug1k" in suites:
+        report["ug1k_fidelity"] = evaluate_ug1k_padding_fidelity(
+            data_root,
+            ug_npz,
+            stage1_ckpt=s1_ckpt,
+            use_ema=args.use_ema,
+            device=device,
+            seed=args.seed,
+        )
+
+    report["bench_p6"] = {}
+    report["ug1k"] = {}
+    json_path = out_dir / f"{args.model_name}_inductive_eval.json"
+
+    for reg in lb_regimes:
+        if "bench_p6" in suites:
+            log.info("=== bench_p6 [%s LB, 100%% audio-inductive] ===", reg)
+            report["bench_p6"][reg] = evaluate_bench_p6_inductive_w2a(
+                data_root,
+                emb_npz=p6_npz,
+                lb_regime=reg,
+                use_trajectory=True,
+                proj_dim=args.proj_dim,
+                proj_steps=args.proj_steps,
+                oof_steps=args.oof_steps,
+                run_stage2=not args.no_stage2,
+                run_noise_mutant=not args.no_noise_mutant,
+                n_boot=args.n_boot,
+                device=device,
+                seed=args.seed,
+                cache_dir=out_dir / "cf_cache",
+            )
+            _atomic_write_json(json_path, report)
+            gc.collect()
+            if str(device).startswith("cuda") and torch.cuda.is_available():
+                torch.cuda.empty_cache()
+
+        if "ug1k" in suites:
+            log.info("=== ug1k [%s LB, 100%% audio-inductive] ===", reg)
+            report["ug1k"][reg] = evaluate_ug1k_inductive_w2a(
+                data_root,
+                emb_npz=ug_npz,
+                lb_regime=reg,
+                use_trajectory=True,
+                proj_dim=args.proj_dim,
+                proj_steps=args.proj_steps,
+                oof_steps=args.oof_steps,
+                run_stage2=not args.no_stage2,
+                run_noise_mutant=not args.no_noise_mutant,
+                n_boot=args.n_boot,
+                device=device,
+                seed=args.seed,
+                cache_dir=out_dir / "cf_cache",
+            )
+            _atomic_write_json(json_path, report)
+            gc.collect()
+            if str(device).startswith("cuda") and torch.cuda.is_available():
+                torch.cuda.empty_cache()
+
+    report["elapsed_s"] = round(time.perf_counter() - t0, 2)
+    _atomic_write_json(json_path, report)
+    print(json.dumps({"json": str(json_path), "elapsed_s": report["elapsed_s"]}, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

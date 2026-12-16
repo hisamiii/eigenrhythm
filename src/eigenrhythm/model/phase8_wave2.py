@@ -29,6 +29,28 @@ from eigenrhythm.model.phase8_wave1 import WAVE1_CF_FEATURE_INDICES
 
 log = logging.getLogger(__name__)
 
+_CF_PROXY_FEATURE_NAMES: frozenset[str] = frozenset({
+    "stage1_rank_pct",
+    "stage1_gap_top1",
+    "ridge_view_std",
+    "post_sigma_z",
+    "post_t_stat_z",
+    "within_art_rank_inv",
+    "art_within_rank",
+    "art_score_vs_best",
+})
+
+
+def infer_cf_feature_indices(feature_names: tuple[str, ...] | list[str]) -> tuple[int, ...]:
+    """Dynamically resolve CF-dependent feature column indices by name (works across Wave-1 & SetRank schemas)."""
+    out: list[int] = []
+    for idx, raw_name in enumerate(feature_names):
+        name = str(raw_name).strip().lower()
+        tokens = name.split("_")
+        if ("cf" in tokens) or (name in _CF_PROXY_FEATURE_NAMES):
+            out.append(idx)
+    return tuple(out)
+
 
 # ---------------------------------------------------------------------------
 # 0. Data Directory Resolution & Device Helpers
@@ -97,20 +119,14 @@ def fast_cap_feasible_lambdarank_loss(
     if not has_pos.any():
         return logits.sum() * 0.0
 
-    y_hp = y_eff[has_pos]
-    l_hp = logits_m[has_pos]
-    p_tgt = y_hp / y_hp.sum(dim=1, keepdim=True).clamp(min=1e-6)
-    loss_listnet = -(p_tgt * F.log_softmax(l_hp / float(temp), dim=-1)).sum(dim=-1).mean()
-
-    if lambdarank_weight <= 0.0:
-        return float(listnet_weight) * loss_listnet
-
     logits_np = logits_m.detach().cpu().numpy()
     y_np = y_eff.detach().cpu().numpy()
     arts_np = cand_arts.detach().cpu().numpy() if cand_arts is not None else None
     vm_np = valid_mask.detach().cpu().numpy() if valid_mask is not None else None
 
     eff_disc_np = np.zeros((B, K), dtype=np.float32)
+    is_capped_np = np.zeros((B, K), dtype=bool)
+    y_listnet_np = y_np.copy()
     idcg_np = np.ones(B, dtype=np.float32)
     valid_b_list: list[int] = []
     inv_log2 = (1.0 / np.log2(np.arange(K, dtype=np.float64) + 2.0)).astype(np.float32)
@@ -133,6 +149,24 @@ def fast_cap_feasible_lambdarank_loss(
                     eff_disc_np[b, p] = inv_log2[slate_pos]
                     cnts[a] = c + 1
                     slate_pos += 1
+                else:
+                    is_capped_np[b, p] = True
+
+            # Cap-feasible ideal target distribution: only top-`cap` positives per artist
+            # (ordered by relevance descending, then current logit descending) earn cap-feasible DCG.
+            pos_idxs = np.flatnonzero(yb_np > 0.0)
+            if len(pos_idxs) > 0:
+                art_pos: dict[int, list[int]] = {}
+                for p in pos_idxs:
+                    if vm_np is not None and not vm_np[b, p]:
+                        continue
+                    art_pos.setdefault(int(arts_np[b, p]), []).append(int(p))
+                for p_list in art_pos.values():
+                    if len(p_list) > cap:
+                        p_list.sort(key=lambda idx: (float(yb_np[idx]), float(logits_np[b, idx])), reverse=True)
+                        for extra_p in p_list[cap:]:
+                            y_listnet_np[b, extra_p] = 0.0
+
             ideal_ord = np.argsort(-yb_np, kind="mergesort")
             idcg_val = 0.0
             i_cnts: dict[int, int] = {}
@@ -154,16 +188,29 @@ def fast_cap_feasible_lambdarank_loss(
             y_s = np.sort(yb_np)[::-1][:20]
             idcg_np[b] = max(float(np.sum(y_s * inv_log2[: len(y_s)])), 1e-6)
 
-    if not valid_b_list:
+    y_ln_t = torch.from_numpy(y_listnet_np).to(device)
+    has_ln = y_ln_t.sum(dim=1) > 0.0
+    if has_ln.any():
+        y_hp = y_ln_t[has_ln]
+        l_hp = logits_m[has_ln]
+        p_tgt = y_hp / y_hp.sum(dim=1, keepdim=True).clamp(min=1e-6)
+        loss_listnet = -(p_tgt * F.log_softmax(l_hp / float(temp), dim=-1)).sum(dim=-1).mean()
+    else:
+        loss_listnet = logits.sum() * 0.0
+
+    if lambdarank_weight <= 0.0 or not valid_b_list:
         return float(listnet_weight) * loss_listnet
 
     disc_t = torch.from_numpy(eff_disc_np).to(device)
+    capped_t = torch.from_numpy(is_capped_np).to(device)
     idcg_t = torch.from_numpy(idcg_np).to(device)
 
     vb = torch.tensor(valid_b_list, dtype=torch.long, device=device)
     y_v = y_eff[vb]
     l_v = logits_m[vb]
     d_v = disc_t[vb]
+    c_v = capped_t[vb]
+    a_v = cand_arts[vb] if cand_arts is not None else None
     idcg_v = idcg_t[vb].unsqueeze(1).unsqueeze(2)
     vm_v = valid_mask[vb] if valid_mask is not None else None
 
@@ -172,6 +219,7 @@ def fast_cap_feasible_lambdarank_loss(
     y_pos, pos_idx = torch.topk(y_v, k=max_p, dim=1, largest=True, sorted=False)
     l_pos = torch.gather(l_v, 1, pos_idx)
     d_pos = torch.gather(d_v, 1, pos_idx)
+    c_pos = torch.gather(c_v, 1, pos_idx)
 
     pair_m = (y_pos.unsqueeze(2) > y_v.unsqueeze(1)) & (y_pos.unsqueeze(2) > 0.0)
     if vm_v is not None:
@@ -180,6 +228,17 @@ def fast_cap_feasible_lambdarank_loss(
     diff = l_pos.unsqueeze(2) - l_v.unsqueeze(1)
     delta_g = (y_pos.unsqueeze(2) - y_v.unsqueeze(1)).abs()
     delta_d = (d_pos.unsqueeze(2) - d_v.unsqueeze(1)).abs()
+    # Prevent gradient inversion on capped-out 3rd+ positives (`d1a72697` Bug 2):
+    # a capped-out positive (`c_pos=True`) has `d_pos=0.0`, which previously inflated
+    # `delta_d = |0 - d_v| = 1.0` against negatives (3.28x stronger upward push fighting `cap=2`).
+    # Keep swaps ONLY against lower-relevance same-artist tracks (where swapping improves the
+    # artist's top-`cap` picks) and zero cross-artist pair weights for capped-out positives.
+    if cap > 0 and a_v is not None:
+        a_pos = torch.gather(a_v, 1, pos_idx)
+        same_art_pair = a_pos.unsqueeze(2) == a_v.unsqueeze(1)
+        cross_art_capped = c_pos.unsqueeze(2) & (~same_art_pair)
+        pair_m = pair_m & (~cross_art_capped)
+
     w_pair = (delta_g * delta_d / idcg_v).clamp(min=1e-5) + 0.02 * (delta_g / idcg_v)
     w_pair = w_pair * pair_m.float()
 
@@ -388,7 +447,8 @@ def train_stage2_ranker(
                 if no_imp >= patience:
                     break
 
-    model.load_state_dict(best_state)
+    if best_ep > 0:
+        model.load_state_dict(best_state)
     model = model.cpu()
     model.eval()
     return model, {
@@ -514,7 +574,13 @@ class STRMStage2Ranker(nn.Module):
             ht = h + self.step_emb[t].view(1, 1, -1)
             if self.use_set_context:
                 cur_sc = self.stage1_skip * x[:, :, self.stage1_col_idx] + 0.5 * self.out_head(ht).squeeze(-1)
-                w_top = F.softmax(cur_sc * 1.5, dim=-1).unsqueeze(-1)
+                if cand_arts is not None:
+                    valid_m = cand_arts >= 0
+                    cur_sc = cur_sc.masked_fill(~valid_m, -1e4)
+                    w_top = F.softmax(cur_sc * 1.5, dim=-1) * valid_m.float()
+                    w_top = (w_top / w_top.sum(dim=-1, keepdim=True).clamp(min=1e-6)).unsqueeze(-1)
+                else:
+                    w_top = F.softmax(cur_sc * 1.5, dim=-1).unsqueeze(-1)
                 g_ctx = (w_top * ht).sum(dim=1, keepdim=True).expand_as(ht)
                 a_ctx = _sparse_artist_group_mean_max(ht, cand_arts)
                 upd = self.cell(torch.cat([ht, g_ctx, a_ctx], dim=-1))

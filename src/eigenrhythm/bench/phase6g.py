@@ -274,8 +274,9 @@ def _build_setrank_dataset_chunked(
     exclude_artist_ids: set[int] | None = None,
     chunk_size: int = 1000,
     stage1_model: EigenRhythmUnifiedV3 | None = None,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Build `(U, top_k, F_all)` float32 features, `(U, top_k)` graded y, and `(U, top_k)` artist IDs in low-RAM chunks."""
+    return_track_indices: bool = False,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray] | tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Build `(U, top_k, F_all)` float32 features, `(U, top_k)` graded y, and `(U, top_k)` artist IDs (plus optional track indices)."""
     U = len(users)
     N = len(track_artist_id)
     allow = np.ones(N, dtype=bool)
@@ -299,6 +300,7 @@ def _build_setrank_dataset_chunked(
     X_all = np.zeros((U, top_k, F_all), dtype=np.float32)
     Y_all = np.zeros((U, top_k), dtype=np.float32)
     A_all = np.full((U, top_k), -1, dtype=np.int64)
+    C_all = np.full((U, top_k), -1, dtype=np.int64) if return_track_indices else None
 
     t0 = time.time()
     for i0 in range(0, U, chunk_size):
@@ -384,9 +386,14 @@ def _build_setrank_dataset_chunked(
         X_all[i0:i1] = X_c
         Y_all[i0:i1] = y_chunk
         A_all[i0:i1] = A_c
+        if C_all is not None:
+            for j_c, tk in enumerate(cands_chunk):
+                C_all[i0 + j_c, : len(tk)] = tk
         if (i1 % 3000 == 0) or (i1 == U):
             log.info("  extracted Top-%d SetRank features: %d/%d users (%.1fs)", top_k, i1, U, time.time() - t0)
 
+    if C_all is not None:
+        return X_all, Y_all, A_all, C_all
     return X_all, Y_all, A_all
 
 
@@ -408,10 +415,12 @@ def _tune_splice_alpha_internal(
     res: dict[str, float] = {}
     n_art_slots = int(arts.max()) + 1 if len(arts) else 1
     precomp_eval: list[tuple[int, set[int], np.ndarray]] = []
+    if is_r6 and held_r6_indices is None:
+        raise ValueError("_tune_splice_alpha_internal(is_r6=True) requires explicit held_r6_indices")
     for ui, u in enumerate(val_users):
         if is_r6:
             tgts = u["r6_test_tracks"]
-            if not tgts or held_r6_indices is None:
+            if not tgts:
                 continue
             cand = held_r6_indices
         else:

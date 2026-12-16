@@ -558,6 +558,7 @@ class EncoderV2BaseConfig:
     cf_side_adapter_fusion_dim: int = 512
     cf_side_temporal_stride: int = 4
     isolate_dynamics_trunk: bool = False
+    use_trajectory_delta: bool = True
 
     # Stage-1 promoted `#573` teacher projection dims (training-only, excluded from ONNX)
     teacher_omar_dim: int = 1024
@@ -725,6 +726,7 @@ class EncoderV2Base(nn.Module):
         c = self.cfg
         self.drop_ratio = float(c.drop_ratio)
         self._stage2_frozen_trunk: bool = False
+        self._use_trajectory_delta: bool = bool(c.use_trajectory_delta)
 
         # 1. Zero-parameter stateless external-STFT frontend
         self.frontend = StereoMultiResFrontend(
@@ -948,6 +950,24 @@ class EncoderV2Base(nn.Module):
         self.drop_ratio = r
 
     set_token_drop_ratio = set_drop_ratio
+
+    @property
+    def trajectory_delta_enabled(self) -> bool:
+        """Whether the residual `trajectory_delta` MLP is active during serving."""
+        return bool(self._use_trajectory_delta)
+
+    def set_trajectory_delta_enabled(self, enabled: bool) -> None:
+        """Enable or disable the residual `trajectory_delta` MLP (zeroing untrained noise when False)."""
+        self._use_trajectory_delta = bool(enabled)
+
+    def is_trajectory_delta_untrained(self, *, atol: float = 1e-6) -> bool:
+        """Detect whether `trajectory_delta` never received gradient updates (RMSNorm weight still 1.0)."""
+        norm_mod = self.trajectory_delta[0]
+        w = getattr(norm_mod, "weight", None)
+        if not isinstance(w, torch.Tensor):
+            return False
+        with torch.no_grad():
+            return bool(float((w.detach().float() - 1.0).abs().max().item()) <= float(atol))
 
     def _stage1_modules(self) -> list[nn.Module]:
         mods: list[nn.Module] = [
@@ -1202,8 +1222,11 @@ class EncoderV2Base(nn.Module):
             [bar_switchup, section_evolution, peak_drop_jump, stem_breathing, crest_punch, stereo_width],
             dim=-1,
         )
-        traj_delta = 0.25 * torch.tanh(self.trajectory_delta(torch.cat([g_dyn, traj_raw], dim=-1)))
-        trajectory = traj_raw + traj_delta
+        if self._use_trajectory_delta:
+            traj_delta = 0.25 * torch.tanh(self.trajectory_delta(torch.cat([g_dyn, traj_raw], dim=-1)))
+            trajectory = traj_raw + traj_delta
+        else:
+            trajectory = traj_raw
 
         out: dict[str, torch.Tensor] = {
             "stream_compact": stream_compact,

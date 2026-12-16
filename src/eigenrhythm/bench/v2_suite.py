@@ -96,9 +96,14 @@ from eigenrhythm.model.data import load_store
 from eigenrhythm.model.diagnostics import check_embedding_health
 from eigenrhythm.model.eval import _hash_holdout
 from eigenrhythm.model.heads_v2 import compute_csls_hubness
-from eigenrhythm.model.phase8_wave2 import STRMStage2Ranker
+from eigenrhythm.model.phase8_wave2 import STRMStage2Ranker, infer_cf_feature_indices
 from eigenrhythm.model.reranker_v1 import splice_top_k_scores
-from eigenrhythm.model.setrank_v2 import build_setrank_features, precompute_catalog_setrank_aux
+from eigenrhythm.model.setrank_v2 import (
+    SETRANK_ARTIST_FEATURES,
+    SETRANK_SINGLE_TRACK_FEATURES,
+    build_setrank_features,
+    precompute_catalog_setrank_aux,
+)
 from eigenrhythm.model.unified_v3 import (
     EigenRhythmUnifiedV3,
     UnifiedViewSpec,
@@ -159,7 +164,8 @@ def load_encoder_checkpoint(
     *,
     device: str | torch.device = "cpu",
     with_teacher_heads: bool = False,
-    use_ema: bool = False,
+    use_ema: bool = True,
+    strip_untrained_trajectory_delta: bool = False,
 ) -> tuple[EigenRhythmEncoderV1 | EncoderV2Base, dict[str, Any]]:
     """Auto-detect and load an `encoder_v2` or `encoder_v1` checkpoint into eval mode."""
     p = Path(ckpt_path)
@@ -169,6 +175,11 @@ def load_encoder_checkpoint(
         or "model_state" in ckpt
         or (isinstance(ckpt.get("cfg"), dict) and "backbone_type" in ckpt["cfg"])
     )
+
+    ema_available = False
+    ema_max_diff = 0.0
+    traj_delta_untrained = False
+    traj_delta_stripped = False
 
     if is_v2:
         raw_cfg = dict(ckpt.get("cfg") or {})
@@ -186,10 +197,17 @@ def load_encoder_checkpoint(
             )
             state = {k: v for k, v in state.items() if not k.startswith(drop_prefixes)}
         model.load_state_dict(state, strict=True)
+        ema_state = ckpt.get("ema_state")
+        ema_available = bool(isinstance(ema_state, dict) and ema_state)
         ema_loaded = False
-        if use_ema:
-            ema_info = apply_ema_state_to_model(model, ckpt.get("ema_state"))
+        if use_ema and ema_available:
+            ema_info = apply_ema_state_to_model(model, ema_state)
             ema_loaded = bool(ema_info.get("loaded", False))
+            ema_max_diff = float(ema_info.get("max_diff_vs_model_state", 0.0))
+        traj_delta_untrained = bool(model.is_trajectory_delta_untrained())
+        if strip_untrained_trajectory_delta and traj_delta_untrained:
+            model.set_trajectory_delta_enabled(False)
+            traj_delta_stripped = True
         if ckpt.get("stage2_frozen_trunk", False):
             model.enter_stage2_frozen_trunk()
         family = "encoder_v2"
@@ -221,7 +239,11 @@ def load_encoder_checkpoint(
         "step": int(ckpt.get("step", 0)),
         "arch_version": str(ckpt.get("arch_version") or getattr(model.cfg, "arch_version", "unknown")),
         "stage2_frozen_trunk": bool(ckpt.get("stage2_frozen_trunk", False)),
+        "ema_available": bool(ema_available),
         "loaded_from_ema": bool(ema_loaded),
+        "ema_max_diff_vs_model_state": round(float(ema_max_diff), 6),
+        "trajectory_delta_untrained": bool(traj_delta_untrained),
+        "trajectory_delta_stripped": bool(traj_delta_stripped),
         "param_counts": model.count_parameters(),
     }
     return model, meta
@@ -241,12 +263,12 @@ def verify_stage1_vs_stage2_non_forgetting(
     if str(device).startswith("cuda") and getattr(torch.version, "hip", None):
         torch.backends.cudnn.enabled = False
     m1 = (
-        load_encoder_checkpoint(stage1_model_or_ckpt, device=device, with_teacher_heads=False)[0]
+        load_encoder_checkpoint(stage1_model_or_ckpt, device=device, with_teacher_heads=False, use_ema=False)[0]
         if isinstance(stage1_model_or_ckpt, (str, Path))
         else stage1_model_or_ckpt
     )
     m2 = (
-        load_encoder_checkpoint(stage2_model_or_ckpt, device=device, with_teacher_heads=False)[0]
+        load_encoder_checkpoint(stage2_model_or_ckpt, device=device, with_teacher_heads=False, use_ema=False)[0]
         if isinstance(stage2_model_or_ckpt, (str, Path))
         else stage2_model_or_ckpt
     )
@@ -310,7 +332,34 @@ def verify_stage1_vs_stage2_non_forgetting(
     return report
 
 
-def _decode_chunk_to_wav(audio_path: Path) -> np.ndarray:
+def _pad_short_waveform(
+    wav: np.ndarray,
+    target_samples: int = CHUNK_SAMPLES,
+    *,
+    short_pad_mode: str = "tile",
+) -> np.ndarray:
+    """Extend a `(C, T)` waveform shorter than `target_samples` without dead-silence zero-padding."""
+    t_len = int(wav.shape[1])
+    if t_len >= target_samples:
+        s0 = (t_len - target_samples) // 2
+        return np.ascontiguousarray(wav[:, s0 : s0 + target_samples], dtype=np.float32)
+    if t_len == 0 or short_pad_mode == "zero":
+        pad = np.zeros((wav.shape[0], target_samples), dtype=np.float32)
+        if t_len > 0:
+            pad[:, :t_len] = wav
+        return pad
+    if short_pad_mode == "tile":
+        reps = (target_samples + t_len - 1) // t_len
+        return np.ascontiguousarray(np.tile(wav, (1, reps))[:, :target_samples], dtype=np.float32)
+    if short_pad_mode == "reflect":
+        if t_len == 1:
+            return np.repeat(wav, target_samples, axis=1).astype(np.float32, copy=False)
+        need = target_samples - t_len
+        return np.ascontiguousarray(np.pad(wav, ((0, 0), (0, need)), mode="reflect"), dtype=np.float32)
+    raise ValueError(f"Unsupported short_pad_mode={short_pad_mode!r}; expected 'reflect', 'tile', or 'zero'")
+
+
+def _decode_chunk_to_wav(audio_path: Path, *, short_pad_mode: str = "tile") -> np.ndarray:
     """Decode an audio file to stereo 24 kHz `(2, CHUNK_SAMPLES)` float32 waveform."""
     if not audio_path.exists():
         return np.zeros((2, CHUNK_SAMPLES), dtype=np.float32)
@@ -323,19 +372,12 @@ def _decode_chunk_to_wav(audio_path: Path) -> np.ndarray:
         g = math.gcd(int(sr), int(SAMPLE_RATE))
         data = sp_signal.resample_poly(data, SAMPLE_RATE // g, sr // g, axis=0).astype(np.float32)
     wav = data.T.astype(np.float32, copy=False)  # (2, T)
-    if wav.shape[1] >= CHUNK_SAMPLES:
-        s0 = (wav.shape[1] - CHUNK_SAMPLES) // 2
-        wav = wav[:, s0 : s0 + CHUNK_SAMPLES]
-    else:
-        pad = np.zeros((2, CHUNK_SAMPLES), dtype=np.float32)
-        pad[:, : wav.shape[1]] = wav
-        wav = pad
-    return wav
+    return _pad_short_waveform(wav, CHUNK_SAMPLES, short_pad_mode=short_pad_mode)
 
 
-def _decode_chunk_to_stft(audio_path: Path) -> tuple[np.ndarray, np.ndarray]:
+def _decode_chunk_to_stft(audio_path: Path, *, short_pad_mode: str = "tile") -> tuple[np.ndarray, np.ndarray]:
     """Decode an audio file to stereo 24 kHz `CHUNK_SAMPLES` and extract `(feats (240, T), aux_stats (T, 4))`."""
-    wav = _decode_chunk_to_wav(audio_path)
+    wav = _decode_chunk_to_wav(audio_path, short_pad_mode=short_pad_mode)
     fe, au = extract_stft_features_numpy(wav[None, :, :])
     return np.asarray(fe[0], dtype=np.float32), np.asarray(au[0], dtype=np.float32)
 
@@ -350,6 +392,8 @@ def extract_catalog_embeddings_torch(
     batch_size: int = 32,
     num_workers: int = 8,
     use_amp: bool = True,
+    short_pad_mode: str = "tile",
+    save_subtokens: bool = True,
 ) -> dict[str, np.ndarray]:
     """Extract multi-head embeddings for a catalog directly using PyTorch on GPU/CPU."""
     is_cuda = str(device).startswith("cuda")
@@ -374,6 +418,13 @@ def extract_catalog_embeddings_torch(
     mx_arr = np.zeros((n_tracks, n_chunks, int(model.cfg.compact_dim)), dtype=np.float16)
     st_arr = np.zeros((n_tracks, n_chunks, 4, int(model.cfg.compact_dim)), dtype=np.float16)
     sa_arr = np.zeros((n_tracks, n_chunks, 4), dtype=np.float16)
+    mx_k_arr: np.ndarray | None = None
+    st_k_std_arr = (
+        np.zeros((n_tracks, n_chunks, 4, int(model.cfg.compact_dim)), dtype=np.float16)
+        if save_subtokens
+        else None
+    )
+    sa_k_arr: np.ndarray | None = None
     dyn_arr = np.zeros((n_tracks, n_chunks, int(model.cfg.dynamics_dim)), dtype=np.float16)
     trj_arr = np.zeros((n_tracks, n_chunks, int(model.cfg.trajectory_dim)), dtype=np.float16)
 
@@ -392,12 +443,18 @@ def extract_catalog_embeddings_torch(
     t_start = time.perf_counter()
     label = out_npz.name if out_npz is not None else f"{n_tracks}x{n_chunks}"
 
+    def _decode_wav_mode(p: Path) -> np.ndarray:
+        return _decode_chunk_to_wav(p, short_pad_mode=short_pad_mode)
+
+    def _decode_stft_mode(p: Path) -> tuple[np.ndarray, np.ndarray]:
+        return _decode_chunk_to_stft(p, short_pad_mode=short_pad_mode)
+
     def _prep_batch_threaded(ex: ThreadPoolExecutor, batch_items: list[tuple[int, int, Path]]) -> tuple[np.ndarray, np.ndarray | None]:
         paths = [p for _, _, p in batch_items]
         if is_cuda:
-            wavs = list(ex.map(_decode_chunk_to_wav, paths))
+            wavs = list(ex.map(_decode_wav_mode, paths))
             return np.stack(wavs, axis=0), None
-        res = list(ex.map(_decode_chunk_to_stft, paths))
+        res = list(ex.map(_decode_stft_mode, paths))
         return np.stack([r[0] for r in res], axis=0), np.stack([r[1] for r in res], axis=0)
 
     workers = max(1, int(num_workers)) if n_batches > 1 else 1
@@ -459,7 +516,12 @@ def extract_catalog_embeddings_torch(
 
             sc = out["stream_compact"].detach().cpu().float().numpy()  # (B, 5, K, 256)
             sc_mean = sc.mean(axis=2)  # (B, 5, 256)
-            sa_mean = out["stem_active"].detach().cpu().float().numpy().mean(axis=1)  # (B, 4)
+            sa_k = out["stem_active"].detach().cpu().float().numpy()  # (B, K, 4)
+            sa_mean = sa_k.mean(axis=1)  # (B, 4)
+            if save_subtokens and mx_k_arr is None:
+                k_actual = int(sc.shape[2])
+                mx_k_arr = np.zeros((n_tracks, n_chunks, k_actual, int(sc.shape[3])), dtype=np.float16)
+                sa_k_arr = np.zeros((n_tracks, n_chunks, int(sa_k.shape[1]), int(sa_k.shape[2])), dtype=np.float16)
             cf_np = out["cf_emb"].detach().cpu().float().numpy()
             c2_np = out["clap2_emb"].detach().cpu().float().numpy()
             mu_np = out["mulan_emb"].detach().cpu().float().numpy()
@@ -477,6 +539,9 @@ def extract_catalog_embeddings_torch(
                 mx_f16 = sc_mean[:, 0].astype(np.float16)
                 st_f16 = sc_mean[:, 1:].astype(np.float16)
                 sa_f16 = sa_mean.astype(np.float16)
+                mx_k_f16 = sc[:, 0].astype(np.float16) if mx_k_arr is not None else None
+                st_k_std_f16 = sc[:, 1:].std(axis=2).astype(np.float16) if st_k_std_arr is not None else None
+                sa_k_f16 = sa_k.astype(np.float16) if sa_k_arr is not None else None
                 dy_f16 = dy_np.astype(np.float16)
                 tj_f16 = tj_np.astype(np.float16)
 
@@ -490,6 +555,12 @@ def extract_catalog_embeddings_torch(
                 ("dynamics", dy_f16),
                 ("trajectory", tj_f16),
             ]
+            if mx_k_f16 is not None:
+                batch_f16_heads.append(("stream_mix_k", mx_k_f16))
+            if st_k_std_f16 is not None:
+                batch_f16_heads.append(("stream_stems_k_std", st_k_std_f16))
+            if sa_k_f16 is not None:
+                batch_f16_heads.append(("stem_active_k", sa_k_f16))
             if me_f16 is not None:
                 batch_f16_heads.append(("mert_emb", me_f16))
             if ac_mrl_f16 is not None:
@@ -516,6 +587,12 @@ def extract_catalog_embeddings_torch(
                 mx_arr[ti, ci] = mx_f16[bi]
                 st_arr[ti, ci] = st_f16[bi]
                 sa_arr[ti, ci] = sa_f16[bi]
+                if mx_k_arr is not None and mx_k_f16 is not None:
+                    mx_k_arr[ti, ci] = mx_k_f16[bi]
+                if st_k_std_arr is not None and st_k_std_f16 is not None:
+                    st_k_std_arr[ti, ci] = st_k_std_f16[bi]
+                if sa_k_arr is not None and sa_k_f16 is not None:
+                    sa_k_arr[ti, ci] = sa_k_f16[bi]
                 dyn_arr[ti, ci] = dy_f16[bi]
                 trj_arr[ti, ci] = tj_f16[bi]
             done_chunks += len(batch)
@@ -539,10 +616,23 @@ def extract_catalog_embeddings_torch(
         "dynamics": dyn_arr,
         "trajectory": trj_arr,
         "meta_json": np.frombuffer(
-            json.dumps({"family": "encoder_v2" if is_v2 else "encoder_v1", "n_tracks": n_tracks, "n_chunks": n_chunks}).encode("utf-8"),
+            json.dumps({
+                "family": "encoder_v2" if is_v2 else "encoder_v1",
+                "n_tracks": n_tracks,
+                "n_chunks": n_chunks,
+                "short_pad_mode": short_pad_mode,
+                "save_subtokens": bool(save_subtokens),
+                "trajectory_delta_enabled": bool(getattr(model, "trajectory_delta_enabled", True)),
+            }).encode("utf-8"),
             dtype=np.uint8,
         ),
     }
+    if mx_k_arr is not None:
+        payload["stream_mix_k"] = mx_k_arr
+    if st_k_std_arr is not None:
+        payload["stream_stems_k_std"] = st_k_std_arr
+    if sa_k_arr is not None:
+        payload["stem_active_k"] = sa_k_arr
     if mert_arr is not None:
         payload["mert_emb"] = mert_arr
     if ac_mrl_arr is not None:
@@ -904,8 +994,12 @@ def evaluate_bench_p6_v2(
         aux_cat = precompute_catalog_setrank_aux(views_rr, arts)
         aux_cat_r = precompute_catalog_setrank_aux(views_rr_r, arts)
 
-        X_tr_m, Y_tr_m, C_tr_m = _build_setrank_dataset_chunked(tr_users_m, views_rr, prec_pm, arts, cfg_v3, top_k=top_k, use_art_coh_base=True, chunk_size=1000)
-        X_tr_r, Y_tr_r, C_tr_r = _build_setrank_dataset_chunked(tr_users_r, views_rr_r, prec_pr, arts, cfg_v3, top_k=top_k, use_art_coh_base=True, exclude_track_ids=held_r6_set, chunk_size=1000)
+        X_tr_m, Y_tr_m, A_tr_m, C_tr_m = _build_setrank_dataset_chunked(
+            tr_users_m, views_rr, prec_pm, arts, cfg_v3, top_k=top_k, use_art_coh_base=True, chunk_size=1000, return_track_indices=True
+        )
+        X_tr_r, Y_tr_r, A_tr_r, C_tr_r = _build_setrank_dataset_chunked(
+            tr_users_r, views_rr_r, prec_pr, arts, cfg_v3, top_k=top_k, use_art_coh_base=True, exclude_track_ids=held_r6_set, chunk_size=1000, return_track_indices=True
+        )
 
         def _cands(u_list: list[dict], sc: np.ndarray, sr: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
             cc, rc = [], []
@@ -917,18 +1011,20 @@ def evaluate_bench_p6_v2(
 
         v_cc, v_rc = _cands(val_users, val_c_proj, val_r_proj)
         e_cc, e_rc = _cands(eval_users, s1_c_proj, s1_r_proj)
-        X_vc, _, _ = build_setrank_features(val_c_train_items, [v_cc[i] for i in range(len(v_cc))], val_c_proj, views_rr, arts, precs=prec_pm, v3_cfg=cfg_v3, include_artist_features=True, catalog_aux=aux_cat)
+        X_vc, _, setrank_feat_names = build_setrank_features(val_c_train_items, [v_cc[i] for i in range(len(v_cc))], val_c_proj, views_rr, arts, precs=prec_pm, v3_cfg=cfg_v3, include_artist_features=True, catalog_aux=aux_cat)
         X_vr, _, _ = build_setrank_features(val_r6_train_items, [v_rc[i] for i in range(len(v_rc))], val_r_proj, views_rr_r, arts, precs=prec_pr, v3_cfg=cfg_v3, include_artist_features=True, catalog_aux=aux_cat_r)
         X_ec, _, _ = build_setrank_features(c_train_items, [e_cc[i] for i in range(len(e_cc))], s1_c_proj, views_rr, arts, precs=prec_pm, v3_cfg=cfg_v3, include_artist_features=True, catalog_aux=aux_cat)
         X_er, _, _ = build_setrank_features(r6_train_items, [e_rc[i] for i in range(len(e_rc))], s1_r_proj, views_rr_r, arts, precs=prec_pr, v3_cfg=cfg_v3, include_artist_features=True, catalog_aux=aux_cat_r)
 
-        # Strip depth-correlated features (prevents W1-BUG-2 depth variance inflation).
+        # Strip depth-correlated features using true track indices C_tr_m (prevents W1-BUG-2 depth variance inflation).
         n_other_all = np.array([int((arts == a).sum()) - 1 for a in arts], dtype=np.float32)
-        tr_depth = np.log1p(n_other_all[np.asarray(C_tr_m, dtype=np.int64)]).ravel()
+        c_tr_flat = np.asarray(C_tr_m, dtype=np.int64).ravel()
+        valid_c = c_tr_flat >= 0
+        tr_depth = np.log1p(n_other_all[c_tr_flat[valid_c]])
         tr_depth_z = (tr_depth - tr_depth.mean()) / (tr_depth.std() + 1e-8)
         drop_cols = [
             fi for fi in range(X_tr_m.shape[-1])
-            if abs(float(np.mean(((X_tr_m[:, :, fi].ravel() - X_tr_m[:, :, fi].mean()) / (X_tr_m[:, :, fi].std() + 1e-8)) * tr_depth_z))) > 0.30
+            if abs(float(np.mean(((X_tr_m[:, :, fi].ravel()[valid_c] - X_tr_m[:, :, fi].ravel()[valid_c].mean()) / (X_tr_m[:, :, fi].ravel()[valid_c].std() + 1e-8)) * tr_depth_z))) > 0.30
         ]
         if drop_cols:
             for arr in (X_tr_m, X_tr_r, X_vc, X_vr, X_ec, X_er):
@@ -940,14 +1036,16 @@ def evaluate_bench_p6_v2(
             y_vc[ui] = np.isin(v_cc[ui], list(u["c_test_tracks"])).astype(np.float32)
             y_vr[ui] = np.isin(v_rc[ui], list(u["r6_test_tracks"])).astype(np.float32)
 
-        A_tr_m, A_tr_r = arts[np.asarray(C_tr_m, dtype=np.int64)], arts[np.asarray(C_tr_r, dtype=np.int64)]
         A_vc, A_vr, A_ec, A_er = arts[v_cc], arts[v_rc], arts[e_cc], arts[e_rc]
         f_dim = int(X_tr_m.shape[-1])
+        setrank_cf_idx = infer_cf_feature_indices(
+            setrank_feat_names if setrank_feat_names else (SETRANK_SINGLE_TRACK_FEATURES + SETRANK_ARTIST_FEATURES)
+        )
 
         strm_m = Stage2RankerPlugin(
             "strm_stage2_cold",
             STRMStage2Ranker(f_dim, d_model=48, n_steps=2, dropout=0.10),
-            train_kwargs={"epochs": 14, "batch_size": 128, "lr": 1.5e-3, "weight_decay": 0.04, "cap": 2, "seed": seed, "cf_dropout_prob": 0.25},
+            train_kwargs={"epochs": 14, "batch_size": 128, "lr": 1.5e-3, "weight_decay": 0.04, "cap": 2, "seed": seed, "cf_dropout_prob": 0.25, "cf_feature_indices": setrank_cf_idx},
             device=device,
         )
         strm_m.fit({"X_tr": X_tr_m, "y_tr": Y_tr_m, "cand_arts_tr": A_tr_m, "X_val": X_vc, "y_val": y_vc, "cand_arts_val": A_vc})
@@ -959,7 +1057,7 @@ def evaluate_bench_p6_v2(
         strm_r = Stage2RankerPlugin(
             "strm_stage2_r6",
             STRMStage2Ranker(f_dim, d_model=48, n_steps=2, dropout=0.10),
-            train_kwargs={"epochs": 14, "batch_size": 128, "lr": 1.5e-3, "weight_decay": 0.04, "cap": 2, "seed": seed + 10, "cf_dropout_prob": 0.25},
+            train_kwargs={"epochs": 14, "batch_size": 128, "lr": 1.5e-3, "weight_decay": 0.04, "cap": 2, "seed": seed + 10, "cf_dropout_prob": 0.25, "cf_feature_indices": setrank_cf_idx},
             device=device,
         )
         strm_r.fit({"X_tr": X_tr_r, "y_tr": Y_tr_r, "cand_arts_tr": A_tr_r, "X_val": X_vr, "y_val": y_vr, "cand_arts_val": A_vr})
@@ -969,7 +1067,7 @@ def evaluate_bench_p6_v2(
         v_pred_c = strm_m.score({"X": X_vc, "cand_arts": A_vc})
         v_pred_r = strm_r.score({"X": X_vr, "cand_arts": A_vr})
         alpha_c, _ = _tune_splice_alpha_internal(val_c_proj, [v_cc[i] for i in range(len(v_cc))], v_pred_c, val_users, arts, is_r6=False)
-        alpha_r, _ = _tune_splice_alpha_internal(val_r_proj, [v_rc[i] for i in range(len(v_rc))], v_pred_r, val_users, arts, is_r6=True)
+        alpha_r, _ = _tune_splice_alpha_internal(val_r_proj, [v_rc[i] for i in range(len(v_rc))], v_pred_r, val_users, arts, is_r6=True, held_r6_indices=held_r6)
 
         val_s2_c = splice_top_k_scores(val_c_proj, [v_cc[i] for i in range(len(v_cc))], v_pred_c, alpha=alpha_c)
         e_pred_c = strm_m.score({"X": X_ec, "cand_arts": A_ec})
@@ -1253,32 +1351,38 @@ def evaluate_ug1k_v2(
             exclude_track_ids=held_r6_ug, max_users=3400, sample_seed=seed + 1700
         )
 
-        X_utr, Y_utr, C_utr = _build_setrank_dataset_chunked(ug_tr_u, views_ug_rr, prec_ug_m, arts, cfg_ug, top_k=top_k, use_art_coh_base=True, chunk_size=700)
-        X_uva, Y_uva, C_uva = _build_setrank_dataset_chunked(ug_val_u, views_ug_rr, prec_ug_m, arts, cfg_ug, top_k=top_k, use_art_coh_base=True, chunk_size=700)
+        setrank_cf_idx_ug = infer_cf_feature_indices(SETRANK_SINGLE_TRACK_FEATURES + SETRANK_ARTIST_FEATURES)
+        X_utr, Y_utr, A_utr, C_utr = _build_setrank_dataset_chunked(
+            ug_tr_u, views_ug_rr, prec_ug_m, arts, cfg_ug, top_k=top_k, use_art_coh_base=True, chunk_size=700, return_track_indices=True
+        )
+        X_uva, Y_uva, A_uva, C_uva = _build_setrank_dataset_chunked(
+            ug_val_u, views_ug_rr, prec_ug_m, arts, cfg_ug, top_k=top_k, use_art_coh_base=True, chunk_size=700, return_track_indices=True
+        )
         c_va = np.asarray(C_uva, dtype=np.int64)
-        A_utr, A_uva = arts[np.asarray(C_utr, dtype=np.int64)], arts[c_va]
         strm_ug = Stage2RankerPlugin(
             "ug1k_strm_s2",
             STRMStage2Ranker(X_utr.shape[-1], d_model=48, n_steps=2, dropout=0.10),
-            train_kwargs={"epochs": 12, "batch_size": 128, "lr": 1.5e-3, "weight_decay": 0.04, "cap": 2, "seed": seed, "cf_dropout_prob": 0.25},
+            train_kwargs={"epochs": 12, "batch_size": 128, "lr": 1.5e-3, "weight_decay": 0.04, "cap": 2, "seed": seed, "cf_dropout_prob": 0.25, "cf_feature_indices": setrank_cf_idx_ug},
             device=device,
         )
         strm_ug.fit({"X_tr": X_utr, "y_tr": Y_utr, "cand_arts_tr": A_utr, "X_val": X_uva, "y_val": Y_uva, "cand_arts_val": A_uva})
         del X_utr, Y_utr, C_utr, A_utr
         gc.collect()
 
-        X_utr_r, Y_utr_r, C_utr_r = _build_setrank_dataset_chunked(ug_tr_u_r, views_ug_rr_r, prec_ug_r, arts, cfg_ug, top_k=top_k, use_art_coh_base=True, exclude_track_ids=held_r6_ug, chunk_size=700)
-        X_uva_r, Y_uva_r, C_uva_r = _build_setrank_dataset_chunked(ug_val_u_r, views_ug_rr_r, prec_ug_r, arts, cfg_ug, top_k=top_k, use_art_coh_base=True, exclude_track_ids=held_r6_ug, chunk_size=700)
-        c_va_r = np.asarray(C_uva_r, dtype=np.int64)
-        A_utr_r, A_uva_r = arts[np.asarray(C_utr_r, dtype=np.int64)], arts[c_va_r]
+        X_utr_r, Y_utr_r, A_utr_r, C_utr_r = _build_setrank_dataset_chunked(
+            ug_tr_u_r, views_ug_rr_r, prec_ug_r, arts, cfg_ug, top_k=top_k, use_art_coh_base=True, exclude_track_ids=held_r6_ug, chunk_size=700, return_track_indices=True
+        )
+        X_uva_r, Y_uva_r, A_uva_r, C_uva_r = _build_setrank_dataset_chunked(
+            ug_val_u_r, views_ug_rr_r, prec_ug_r, arts, cfg_ug, top_k=top_k, use_art_coh_base=True, exclude_track_ids=held_r6_ug, chunk_size=700, return_track_indices=True
+        )
         strm_ug_r = Stage2RankerPlugin(
             "ug1k_strm_s2_r6",
             STRMStage2Ranker(X_utr_r.shape[-1], d_model=48, n_steps=2, dropout=0.10),
-            train_kwargs={"epochs": 12, "batch_size": 128, "lr": 1.5e-3, "weight_decay": 0.04, "cap": 2, "seed": seed + 10, "cf_dropout_prob": 0.25},
+            train_kwargs={"epochs": 12, "batch_size": 128, "lr": 1.5e-3, "weight_decay": 0.04, "cap": 2, "seed": seed + 10, "cf_dropout_prob": 0.25, "cf_feature_indices": setrank_cf_idx_ug},
             device=device,
         )
         strm_ug_r.fit({"X_tr": X_utr_r, "y_tr": Y_utr_r, "cand_arts_tr": A_utr_r, "X_val": X_uva_r, "y_val": Y_uva_r, "cand_arts_val": A_uva_r})
-        del X_utr_r, Y_utr_r, C_utr_r, A_utr_r, X_uva_r, Y_uva_r, C_uva_r, A_uva_r, c_va_r
+        del X_utr_r, Y_utr_r, C_utr_r, A_utr_r, X_uva_r, Y_uva_r, C_uva_r, A_uva_r
         gc.collect()
 
         c_t = np.asarray([fast_rank_subset(s1_t[i], np.arange(n_tracks), top_k=top_k) for i in range(len(t_items))], dtype=np.int64)
@@ -1766,6 +1870,94 @@ def render_v2_suite_markdown(report: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def check_encoder_neural_health(
+    model: EigenRhythmEncoderV1 | EncoderV2Base,
+    *,
+    device: str | torch.device = "cpu",
+    seed: int = 7,
+    max_dead_grad_frac: float = 0.05,
+    ignore_param_names: Sequence[str] = (),
+) -> dict[str, Any]:
+    """Gate 4 neural health check using non-constant random unit-vector dot probes.
+
+    Avoids the analytical zero-gradient bug of `F.normalize(z).pow(2).mean()` (which is
+    identically `1/D` on unit-normed heads) so dead/zeroed heads actually fail Gate 4.
+    """
+    if str(device).startswith("cuda") and getattr(torch.version, "hip", None):
+        torch.backends.cudnn.enabled = False
+    was_train = model.training
+    model.train()
+    model.zero_grad(set_to_none=True)
+    g = torch.Generator(device="cpu").manual_seed(int(seed))
+    x_dbg = (torch.randn((2, 2, CHUNK_SAMPLES), generator=g, dtype=torch.float32) * 0.1).to(device)
+    out_dbg = model(x_dbg, return_teacher=False)
+
+    unit_norm_heads = ("cf_emb", "clap2_emb", "mulan_emb", "mert_emb", "stream_compact", "acoustic_mrl_emb")
+    unnorm_heads = ("stem_active_logits", "dynamics_16", "trajectory")
+    loss: torch.Tensor | None = None
+    probed_heads: list[str] = []
+    for hi, hname in enumerate(unit_norm_heads + unnorm_heads):
+        if hname not in out_dbg:
+            continue
+        t = out_dbg[hname]
+        if not isinstance(t, torch.Tensor) or not t.requires_grad:
+            continue
+        gp = torch.Generator(device="cpu").manual_seed(int(seed) + 101 + hi)
+        probe = torch.randn(t.shape, generator=gp, dtype=torch.float32)
+        if hname in unit_norm_heads:
+            probe = torch.nn.functional.normalize(probe, dim=-1)
+            term = (t.float() * probe.to(device=t.device)).sum(dim=-1).mean()
+        else:
+            term = (t.float() * probe.to(device=t.device)).mean()
+        loss = term if loss is None else (loss + term)
+        probed_heads.append(hname)
+
+    if loss is None:
+        raise RuntimeError("check_encoder_neural_health found zero differentiable serving heads")
+    loss.backward()
+
+    ignore = set(ignore_param_names)
+    if isinstance(model, EncoderV2Base) and not model.trajectory_delta_enabled:
+        ignore.update(n for n, _ in model.named_parameters() if n.startswith("trajectory_delta."))
+
+    res = assert_neural_health(
+        model,
+        max_dead_grad_frac=max_dead_grad_frac,
+        ignore_param_names=sorted(ignore),
+    )
+    res["probed_heads"] = probed_heads
+    res["probe_type"] = "random_unit_dot_nonconstant"
+    res["ignored_param_count"] = len(ignore)
+
+    head_grad_norms: dict[str, float] = {}
+    for prefix in (
+        "cf_branch.",
+        "mulan_head.",
+        "clap2_head.",
+        "mert_head.",
+        "stream_projs.",
+        "stem_gate_head.",
+        "dynamics_head.",
+        "trajectory_delta.",
+        "acoustic_mrl_head.",
+    ):
+        sq = 0.0
+        has_any = False
+        for n, p in model.named_parameters():
+            if n.startswith(prefix) and p.requires_grad and n not in ignore:
+                has_any = True
+                if p.grad is not None:
+                    sq += float(p.grad.detach().float().pow(2).sum().item())
+        if has_any:
+            head_grad_norms[prefix.rstrip(".")] = round(math.sqrt(sq), 6)
+    res["head_grad_norms"] = head_grad_norms
+
+    model.zero_grad(set_to_none=True)
+    if not was_train:
+        model.eval()
+    return res
+
+
 def run_encoder_v2_eval_suite(
     data_root: Path,
     out_dir: Path,
@@ -1774,6 +1966,8 @@ def run_encoder_v2_eval_suite(
     stage1_ckpt: Path | None = None,
     stage2_ckpt: Path | None = None,
     strict_non_forgetting: bool | None = None,
+    use_ema: bool = True,
+    strip_untrained_trajectory_delta: bool = True,
     p6_s2_emb_npz: Path | None = None,
     p6_s1_emb_npz: Path | None = None,
     ug1k_emb_npz: Path | None = None,
@@ -1805,49 +1999,62 @@ def run_encoder_v2_eval_suite(
             "stage1": str(stage1_ckpt) if stage1_ckpt else report.get("checkpoints", {}).get("stage1"),
             "stage2": str(stage2_ckpt) if stage2_ckpt else report.get("checkpoints", {}).get("stage2"),
         },
+        "eval_flags": {
+            "use_ema": bool(use_ema),
+            "strip_untrained_trajectory_delta": bool(strip_untrained_trajectory_delta),
+        },
         "non_forgetting": report.get("non_forgetting"),
         "encoder_neural_health": report.get("encoder_neural_health"),
     })
 
     m1 = m2 = None
+    meta1: dict[str, Any] | None = None
+    meta2: dict[str, Any] | None = None
     if stage1_ckpt is not None:
-        m1, meta1 = load_encoder_checkpoint(stage1_ckpt, device=device, with_teacher_heads=False)
+        m1, meta1 = load_encoder_checkpoint(
+            stage1_ckpt,
+            device=device,
+            with_teacher_heads=False,
+            use_ema=use_ema,
+            strip_untrained_trajectory_delta=strip_untrained_trajectory_delta,
+        )
         report["family"] = meta1["family"]
         report["stage1_meta"] = meta1
     if stage2_ckpt is not None:
-        m2, meta2 = load_encoder_checkpoint(stage2_ckpt, device=device, with_teacher_heads=False)
+        m2, meta2 = load_encoder_checkpoint(
+            stage2_ckpt,
+            device=device,
+            with_teacher_heads=False,
+            use_ema=use_ema,
+            strip_untrained_trajectory_delta=strip_untrained_trajectory_delta,
+        )
         report["family"] = meta2["family"]
         report["stage2_meta"] = meta2
 
     if m1 is not None and m2 is not None:
         enforce = (report["family"] == "encoder_v2") if strict_non_forgetting is None else bool(strict_non_forgetting)
-        report["non_forgetting"] = verify_stage1_vs_stage2_non_forgetting(
-            m1, m2, strict=enforce, device=device, seed=seed
-        )
+        ema_mismatch = bool(meta1 and meta2 and meta1["loaded_from_ema"] != meta2["loaded_from_ema"])
+        if ema_mismatch and stage1_ckpt is not None and stage2_ckpt is not None:
+            nf_rep = verify_stage1_vs_stage2_non_forgetting(
+                stage1_ckpt, stage2_ckpt, strict=enforce, device=device, seed=seed
+            )
+            nf_rep["checked_on"] = "raw_model_state (stage1 has ema_state while stage2 has ema_state=None)"
+            report["non_forgetting"] = nf_rep
+        else:
+            report["non_forgetting"] = verify_stage1_vs_stage2_non_forgetting(
+                m1, m2, strict=enforce, device=device, seed=seed
+            )
 
-    # Neural health Gate 4 on primary checkpoint
+    # Neural health Gate 4 on primary checkpoint (fixed non-constant random unit probe)
     primary_m = m2 or m1
     if primary_m is not None:
-        primary_m.train()
-        primary_m.zero_grad(set_to_none=True)
-        g = torch.Generator(device="cpu").manual_seed(int(seed))
-        x_dbg = (torch.randn((2, 2, CHUNK_SAMPLES), generator=g, dtype=torch.float32) * 0.1).to(device)
-        out_dbg = primary_m(x_dbg, return_teacher=False)
-        loss = (
-            out_dbg["cf_emb"].pow(2).mean()
-            + out_dbg["clap2_emb"].pow(2).mean()
-            + out_dbg["mulan_emb"].pow(2).mean()
-            + out_dbg["stream_compact"].pow(2).mean()
-            + out_dbg["stem_active_logits"].pow(2).mean()
-            + out_dbg["dynamics_16"].pow(2).mean()
-            + out_dbg["trajectory"].pow(2).mean()
-            + (out_dbg["mert_emb"].pow(2).mean() if "mert_emb" in out_dbg else 0.0)
+        report["encoder_neural_health"] = check_encoder_neural_health(
+            primary_m, device=device, seed=seed, max_dead_grad_frac=0.05
         )
-        loss.backward()
-        report["encoder_neural_health"] = assert_neural_health(primary_m, max_dead_grad_frac=0.05)
-        primary_m.eval()
-        primary_m.zero_grad(set_to_none=True)
-        del x_dbg, out_dbg, loss
+    if m1 is not None and m2 is not None:
+        report["stage1_neural_health"] = check_encoder_neural_health(
+            m1, device=device, seed=seed + 1, max_dead_grad_frac=0.05
+        )
 
     del m1, m2, primary_m
     gc.collect()
@@ -1925,6 +2132,7 @@ __all__ = [
     "MPD_REGIME_LB_CF_TRANSFER_EXT_POP",
     "MPD_REGIME_PURE_AUDIO_0PCT_CF",
     "build_encoder_views",
+    "check_encoder_neural_health",
     "compute_disjoint_bits_per_play",
     "evaluate_bench_p6_v2",
     "evaluate_mtt_v2",

@@ -65,6 +65,7 @@ def _extract_catalog_from_sqlite_chunks(
     prefix: str,
     device: str,
     batch_size: int,
+    short_pad_mode: str = "tile",
 ) -> Path:
     con = sqlite3.connect(f"file:{sqlite_path}?mode=ro", uri=True)
     try:
@@ -75,7 +76,15 @@ def _extract_catalog_from_sqlite_chunks(
         con.close()
     keys = [f"track:{int(r[0])}" for r in rows]
     chunk_paths = [[chunks_dir / f"{prefix}{int(r[0]):06d}_{c}.opus" for c in range(3)] for r in rows]
-    extract_catalog_embeddings_torch(model, keys, chunk_paths, out_npz=out_npz, device=device, batch_size=batch_size)
+    extract_catalog_embeddings_torch(
+        model,
+        keys,
+        chunk_paths,
+        out_npz=out_npz,
+        device=device,
+        batch_size=batch_size,
+        short_pad_mode=short_pad_mode,
+    )
     return out_npz
 
 
@@ -137,6 +146,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--stage2-ckpt", default=None, help="Optional Stage-2 checkpoint (.pt)")
     p.add_argument("--strict-non-forgetting", action="store_true", default=None, help="Fail loudly if Stage-1 vs Stage-2 acoustic max_abs_diff != 0.0")
     p.add_argument("--no-strict-non-forgetting", dest="strict_non_forgetting", action="store_false")
+    p.add_argument("--use-ema", dest="use_ema", action="store_true", default=True, help="Load ema_state weights when available (default: True)")
+    p.add_argument("--no-use-ema", dest="use_ema", action="store_false", help="Disable ema_state loading (use raw model_state)")
+    p.add_argument("--strip-untrained-trajectory-delta", dest="strip_untrained_trajectory_delta", action="store_true", default=True, help="Zero untrained trajectory_delta noise at eval (default: True)")
+    p.add_argument("--no-strip-untrained-trajectory-delta", dest="strip_untrained_trajectory_delta", action="store_false")
+    p.add_argument("--short-pad-mode", default="tile", choices=("tile", "reflect", "zero"), help="Short-chunk (<15s) padding mode (default: tile)")
     p.add_argument("--p6-s1-emb-npz", default=None)
     p.add_argument("--p6-s2-emb-npz", default=None)
     p.add_argument("--ug1k-emb-npz", default=None)
@@ -182,10 +196,17 @@ def main(argv: list[str] | None = None) -> int:
                 log.info("Reusing existing cache %s", cand_p6_s1)
                 p6_s1 = cand_p6_s1
             else:
-                m1, _ = load_encoder_checkpoint(s1_ckpt, device=device, with_teacher_heads=False)
+                m1, _ = load_encoder_checkpoint(
+                    s1_ckpt,
+                    device=device,
+                    with_teacher_heads=False,
+                    use_ema=args.use_ema,
+                    strip_untrained_trajectory_delta=args.strip_untrained_trajectory_delta,
+                )
                 p6_s1 = _extract_catalog_from_sqlite_chunks(
                     m1, data_root / "bench_p6/corpus.sqlite", data_root / "bench_p6/chunks",
                     cand_p6_s1, prefix="b", device=device, batch_size=args.batch_size,
+                    short_pad_mode=args.short_pad_mode,
                 )
                 del m1
         primary_ckpt = s2_ckpt or s1_ckpt
@@ -211,16 +232,24 @@ def main(argv: list[str] | None = None) -> int:
                 log.info("Reusing existing cache %s", cand_pers)
                 pers_npz = cand_pers
             if need_p6_s2 or need_ug or need_mtt or need_pers:
-                mp, _ = load_encoder_checkpoint(primary_ckpt, device=device, with_teacher_heads=False)
+                mp, _ = load_encoder_checkpoint(
+                    primary_ckpt,
+                    device=device,
+                    with_teacher_heads=False,
+                    use_ema=args.use_ema,
+                    strip_untrained_trajectory_delta=args.strip_untrained_trajectory_delta,
+                )
                 if need_p6_s2:
                     p6_s2 = _extract_catalog_from_sqlite_chunks(
                         mp, data_root / "bench_p6/corpus.sqlite", data_root / "bench_p6/chunks",
                         cand_p6_s2, prefix="b", device=device, batch_size=args.batch_size,
+                        short_pad_mode=args.short_pad_mode,
                     )
                 if need_ug:
                     ug_npz = _extract_catalog_from_sqlite_chunks(
                         mp, data_root / "bench_underground_1k/corpus.sqlite", data_root / "bench_underground_1k/chunks",
                         cand_ug, prefix="u", device=device, batch_size=args.batch_size,
+                        short_pad_mode=args.short_pad_mode,
                     )
                 if need_mtt:
                     mtt_npz = _extract_mtt_cache(mp, data_root, cand_mtt, device=device, batch_size=args.batch_size)
@@ -235,6 +264,8 @@ def main(argv: list[str] | None = None) -> int:
         stage1_ckpt=s1_ckpt,
         stage2_ckpt=s2_ckpt,
         strict_non_forgetting=args.strict_non_forgetting,
+        use_ema=args.use_ema,
+        strip_untrained_trajectory_delta=args.strip_untrained_trajectory_delta,
         p6_s2_emb_npz=p6_s2,
         p6_s1_emb_npz=p6_s1,
         ug1k_emb_npz=ug_npz,
