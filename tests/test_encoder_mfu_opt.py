@@ -33,7 +33,10 @@ from eigenrhythm.encoder_v2.backbone import DiffV2Attention, apply_rope_indexed
 from w3_train_worker import (
     AsyncHFCheckpointUploader,
     TrainV2Config,
+    _train_cfg_from_args,
     get_gpu_peak_tflops,
+    parse_args,
+    select_prunable_hf_step_ckpts,
 )
 
 
@@ -459,9 +462,273 @@ def test_flops_estimator_separates_model_vs_recompute_and_radeon_peak():
     assert math.isclose(get_gpu_peak_tflops("TPU v5e-1"), 197.0, rel_tol=1e-6)
     assert math.isclose(get_gpu_peak_tflops("TPU v6e-1"), 918.0, rel_tol=1e-6)
 
-    # TrainV2Config defaults include async HF push & selective gc/mxu fields
+    # TrainV2Config defaults include async HF push, remote pruning & selective gc/mxu fields
     tcfg = TrainV2Config.v22_defaults()
     assert tcfg.async_hf_push is True
     assert tcfg.keep_local_step_ckpts == 2
+    assert tcfg.keep_hf_step_ckpts == 2
+    assert tcfg.purge_hf_lfs_history is False
     assert tcfg.grad_checkpoint_every == 1
     assert tcfg.mxu_align_tokens == 0
+
+    cli_cfg = _train_cfg_from_args(parse_args(["--version", "v2.2", "--keep-hf-step-ckpts", "3", "--purge-hf-lfs-history"]))
+    assert cli_cfg.keep_hf_step_ckpts == 3
+    assert cli_cfg.purge_hf_lfs_history is True
+
+
+# ---------------------------------------------------------------------------
+# 5. Bounded Remote HF Step-Checkpoint Pruning Safety Tests (Strictly Mocked)
+# ---------------------------------------------------------------------------
+
+
+def test_select_prunable_hf_step_ckpts_strict_safety_boundaries():
+    """Never touch *_final.pt, *_best.pt, *.npz, *.json, subdirs, other stages, or other prefixes."""
+    mixed_paths = [
+        "wave3_v22_checkpoints/stage1_step_001000.pt",
+        "wave3_v22_checkpoints/stage1_step_002000.pt",
+        "wave3_v22_checkpoints/stage1_step_003000.pt",
+        "wave3_v22_checkpoints/stage1_step_004000.pt",
+        "wave3_v22_checkpoints/stage2_step_001000.pt",
+        "wave3_v22_checkpoints/stage1_final.pt",
+        "wave3_v22_checkpoints/stage2_final.pt",
+        "wave3_v22_checkpoints/stage2_best.pt",
+        "wave3_v22_checkpoints/stage1_teacher_whitener.npz",
+        "wave3_v22_checkpoints/preflight_report.json",
+        "wave3_v22_checkpoints/training_metrics.json",
+        "wave3_v22_checkpoints/stage1_step_000500.pt.bak",
+        "wave3_v22_checkpoints/nested/stage1_step_000500.pt",
+        "wave3_v22_checkpoints_backup/stage1_step_000500.pt",
+        "wave3_v2_checkpoints/stage1_step_000500.pt",
+    ]
+    pruned = select_prunable_hf_step_ckpts(
+        mixed_paths,
+        hf_ckpt_prefix="wave3_v22_checkpoints",
+        version="v2.2",
+        stage_prefix="stage1_step_",
+        keep_count=2,
+        just_uploaded_remote="wave3_v22_checkpoints/stage1_step_004000.pt",
+    )
+    assert pruned == [
+        "wave3_v22_checkpoints/stage1_step_001000.pt",
+        "wave3_v22_checkpoints/stage1_step_002000.pt",
+    ]
+
+    # keep_count=0 disables pruning completely
+    assert (
+        select_prunable_hf_step_ckpts(
+            mixed_paths,
+            hf_ckpt_prefix="wave3_v22_checkpoints",
+            version="v2.2",
+            stage_prefix="stage1_step_",
+            keep_count=0,
+            just_uploaded_remote="wave3_v22_checkpoints/stage1_step_004000.pt",
+        )
+        == []
+    )
+
+    # Defense-in-depth: never prune the just-uploaded checkpoint even if older than existing steps
+    pruned_out_of_order = select_prunable_hf_step_ckpts(
+        mixed_paths,
+        hf_ckpt_prefix="wave3_v22_checkpoints",
+        version="v2.2",
+        stage_prefix="stage1_step_",
+        keep_count=2,
+        just_uploaded_remote="wave3_v22_checkpoints/stage1_step_001000.pt",
+    )
+    assert "wave3_v22_checkpoints/stage1_step_001000.pt" not in pruned_out_of_order
+
+    # Namespace isolation violation still fails closed
+    with pytest.raises(ValueError, match="Namespace isolation violation"):
+        select_prunable_hf_step_ckpts(
+            mixed_paths,
+            hf_ckpt_prefix="wave3_v2_checkpoints",
+            version="v2.2",
+            stage_prefix="stage1_step_",
+            keep_count=2,
+        )
+
+
+def test_async_hf_uploader_remote_prune_after_upload_and_disabled_mode(tmp_path: Path):
+    """Prunes older remote step ckpts ONLY after upload succeeds; respects keep_hf_step_ckpts=0."""
+    from types import SimpleNamespace
+
+    remote_tree: set[str] = {
+        # Pre-existing resumed-session checkpoints + protected artifacts
+        "wave3_v22_checkpoints/stage1_step_001000.pt",
+        "wave3_v22_checkpoints/stage1_step_002000.pt",
+        "wave3_v22_checkpoints/stage1_final.pt",
+        "wave3_v22_checkpoints/stage2_best.pt",
+        "wave3_v22_checkpoints/stage1_teacher_whitener.npz",
+        "wave3_v22_checkpoints/training_metrics.json",
+        "wave3_v2_checkpoints/stage1_step_000500.pt",
+    }
+    events: list[tuple[str, str]] = []
+
+    class _FakeHfApi:
+        def list_repo_tree(self, *, repo_id, path_in_repo, recursive=False, repo_type=None):
+            assert repo_type == "dataset" and recursive is False
+            events.append(("list", path_in_repo))
+            return [SimpleNamespace(path=p) for p in sorted(remote_tree) if p.startswith(f"{path_in_repo}/")]
+
+        def delete_file(self, *, path_in_repo, repo_id, repo_type=None, commit_message=None):
+            assert repo_type == "dataset"
+            events.append(("delete", path_in_repo))
+            remote_tree.discard(path_in_repo)
+
+        def list_lfs_files(self, repo_id, *, repo_type=None):
+            raise AssertionError("list_lfs_files must NOT be called when purge_hf_lfs_history=False")
+
+        def permanently_delete_lfs_files(self, repo_id, lfs_files, *, rewrite_history=True, repo_type=None):
+            raise AssertionError("permanently_delete_lfs_files must NOT be called when purge_hf_lfs_history=False")
+
+    def _upload_ok(path, hf_repo, hf_ckpt_prefix, *, version=None, remote_name=None):
+        remote = f"{hf_ckpt_prefix}/{remote_name or Path(path).name}"
+        events.append(("upload", remote))
+        remote_tree.add(remote)
+        return remote
+
+    f3 = tmp_path / "stage1_step_003000.pt"
+    f4 = tmp_path / "stage1_step_004000.pt"
+    f_final = tmp_path / "stage1_final.pt"
+    for f in (f3, f4, f_final):
+        f.write_bytes(b"ckpt")
+
+    with AsyncHFCheckpointUploader(
+        hf_repo="hisamiii/eigenrhythm-cache",
+        hf_ckpt_prefix="wave3_v22_checkpoints",
+        version="v2.2",
+        keep_local_step_ckpts=0,
+        keep_hf_step_ckpts=2,
+        purge_hf_lfs_history=False,
+        upload_fn=_upload_ok,
+        hf_api=_FakeHfApi(),
+    ) as up:
+        up.submit(f3, is_step_ckpt=True)
+        up.wait(raise_on_error=True)
+        # Upload of 003000 MUST precede delete of 001000
+        assert events.index(("upload", "wave3_v22_checkpoints/stage1_step_003000.pt")) < events.index(
+            ("delete", "wave3_v22_checkpoints/stage1_step_001000.pt")
+        )
+        assert "wave3_v22_checkpoints/stage1_step_001000.pt" not in remote_tree
+        assert "wave3_v22_checkpoints/stage1_step_002000.pt" in remote_tree
+        assert "wave3_v22_checkpoints/stage1_step_003000.pt" in remote_tree
+
+        up.submit(f4, is_step_ckpt=True)
+        up.submit(f_final, is_step_ckpt=False)
+
+    assert "wave3_v22_checkpoints/stage1_step_002000.pt" not in remote_tree
+    assert "wave3_v22_checkpoints/stage1_step_003000.pt" in remote_tree
+    assert "wave3_v22_checkpoints/stage1_step_004000.pt" in remote_tree
+    # Protected files & cross-prefix files MUST remain untouched
+    for protected in (
+        "wave3_v22_checkpoints/stage1_final.pt",
+        "wave3_v22_checkpoints/stage2_best.pt",
+        "wave3_v22_checkpoints/stage1_teacher_whitener.npz",
+        "wave3_v22_checkpoints/training_metrics.json",
+        "wave3_v2_checkpoints/stage1_step_000500.pt",
+    ):
+        assert protected in remote_tree
+
+    # keep_hf_step_ckpts=0 must NEVER list or delete
+    events.clear()
+    f5 = tmp_path / "stage1_step_005000.pt"
+    f5.write_bytes(b"ckpt5")
+    with AsyncHFCheckpointUploader(
+        hf_repo="hisamiii/eigenrhythm-cache",
+        hf_ckpt_prefix="wave3_v22_checkpoints",
+        version="v2.2",
+        keep_hf_step_ckpts=0,
+        upload_fn=_upload_ok,
+        hf_api=_FakeHfApi(),
+    ) as up0:
+        up0.submit(f5, is_step_ckpt=True)
+    assert not any(ev[0] in ("list", "delete") for ev in events)
+
+    # Failed upload must NEVER trigger remote deletes
+    events.clear()
+
+    def _upload_fail(*args, **kwargs):
+        raise ConnectionError("HF timeout")
+
+    f6 = tmp_path / "stage1_step_006000.pt"
+    f6.write_bytes(b"ckpt6")
+    up_fail = AsyncHFCheckpointUploader(
+        hf_repo="hisamiii/eigenrhythm-cache",
+        hf_ckpt_prefix="wave3_v22_checkpoints",
+        version="v2.2",
+        keep_hf_step_ckpts=2,
+        upload_fn=_upload_fail,
+        hf_api=_FakeHfApi(),
+    )
+    up_fail.submit(f6, is_step_ckpt=True)
+    with pytest.raises(RuntimeError, match="Async HF checkpoint upload failed"):
+        up_fail.close(raise_on_error=True)
+    assert not any(ev[0] == "delete" for ev in events)
+
+
+def test_async_hf_uploader_remote_delete_error_graceful_and_optin_lfs_purge(tmp_path: Path):
+    """Remote 404/network delete errors warn without crashing; opt-in LFS purge targets ONLY pruned step ckpts."""
+    from types import SimpleNamespace
+
+    remote_tree = [
+        "wave3_v22_checkpoints/stage1_step_001000.pt",
+        "wave3_v22_checkpoints/stage1_step_002000.pt",
+        "wave3_v22_checkpoints/stage1_step_003000.pt",
+        "wave3_v22_checkpoints/stage1_final.pt",
+        "wave3_pack/shard_00.tar",
+    ]
+    deleted_calls: list[str] = []
+    purged_lfs_names: list[str] = []
+
+    class _FlakyDeleteAndLfsApi:
+        def list_repo_tree(self, *, repo_id, path_in_repo, recursive=False, repo_type=None):
+            return [SimpleNamespace(path=p) for p in remote_tree if p.startswith(f"{path_in_repo}/")]
+
+        def delete_file(self, *, path_in_repo, repo_id, repo_type=None, commit_message=None):
+            deleted_calls.append(path_in_repo)
+            if path_in_repo.endswith("stage1_step_001000.pt"):
+                raise RuntimeError("404 Not Found: already deleted")
+
+        def list_lfs_files(self, repo_id, *, repo_type=None):
+            assert repo_type == "dataset"
+            return [
+                SimpleNamespace(filename=p, size=1_000_000)
+                for p in (
+                    "wave3_v22_checkpoints/stage1_step_001000.pt",
+                    "wave3_v22_checkpoints/stage1_step_002000.pt",
+                    "wave3_v22_checkpoints/stage1_step_003000.pt",
+                    "wave3_v22_checkpoints/stage1_step_004000.pt",
+                    "wave3_v22_checkpoints/stage1_final.pt",
+                    "wave3_pack/shard_00.tar",
+                )
+            ]
+
+        def permanently_delete_lfs_files(self, repo_id, lfs_files, *, rewrite_history=True, repo_type=None):
+            assert rewrite_history is True and repo_type == "dataset"
+            for lf in lfs_files:
+                purged_lfs_names.append(lf.filename)
+
+    def _upload_ok(path, hf_repo, hf_ckpt_prefix, *, version=None, remote_name=None):
+        return f"{hf_ckpt_prefix}/{remote_name or Path(path).name}"
+
+    f4 = tmp_path / "stage1_step_004000.pt"
+    f4.write_bytes(b"ckpt4")
+
+    # Even though 001000 raises 404, 002000 still deletes cleanly and training does NOT crash!
+    with AsyncHFCheckpointUploader(
+        hf_repo="hisamiii/eigenrhythm-cache",
+        hf_ckpt_prefix="wave3_v22_checkpoints",
+        version="v2.2",
+        keep_hf_step_ckpts=2,
+        purge_hf_lfs_history=True,
+        upload_fn=_upload_ok,
+        hf_api=_FlakyDeleteAndLfsApi(),
+    ) as up:
+        up.submit(f4, is_step_ckpt=True)
+
+    assert deleted_calls == [
+        "wave3_v22_checkpoints/stage1_step_001000.pt",
+        "wave3_v22_checkpoints/stage1_step_002000.pt",
+    ]
+    # Only the successfully deleted step ckpt (002000) has its LFS blob purged; never final/pack/kept ckpts!
+    assert purged_lfs_names == ["wave3_v22_checkpoints/stage1_step_002000.pt"]

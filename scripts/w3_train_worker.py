@@ -4944,6 +4944,210 @@ def push_checkpoint_to_hf(
     return remote
 
 
+_STEP_CKPT_RE = re.compile(r"^(stage[12]_step_)(\d+)\.pt$")
+
+
+def select_prunable_hf_step_ckpts(
+    remote_paths: list[str],
+    *,
+    hf_ckpt_prefix: str,
+    version: str | None = None,
+    stage_prefix: str,
+    keep_count: int,
+    just_uploaded_remote: str | None = None,
+) -> list[str]:
+    """Pure fail-closed selector returning strictly older periodic step checkpoints to prune on HF.
+
+    Safety invariants:
+    - Re-validates `hf_ckpt_prefix` via `validate_hf_ckpt_prefix` when `version` is given.
+    - Matches ONLY direct children `<norm_prefix>/<stage_prefix><digits>.pt` where
+      `stage_prefix in ("stage1_step_", "stage2_step_")` (zero subdirectories, zero cross-prefix,
+      zero cross-stage, NEVER `*_final.pt`, `*_best.pt`, `*.npz`, `*.json`).
+    - Sorts strictly by integer step number ascending and keeps the newest `keep_count` checkpoints.
+    - Defense-in-depth: NEVER returns `just_uploaded_remote`.
+    """
+    keep_n = int(keep_count)
+    if keep_n <= 0:
+        return []
+    if stage_prefix not in ("stage1_step_", "stage2_step_"):
+        return []
+    norm_prefix = (
+        validate_hf_ckpt_prefix(version, hf_ckpt_prefix)
+        if version is not None
+        else str(hf_ckpt_prefix or "").strip().strip("/")
+    )
+    if not norm_prefix:
+        raise ValueError("hf_ckpt_prefix must be non-empty")
+
+    prefix_slash = f"{norm_prefix}/"
+    candidates: dict[str, int] = {}
+    all_paths = list(remote_paths)
+    if just_uploaded_remote:
+        all_paths.append(str(just_uploaded_remote).lstrip("/"))
+
+    for raw_p in all_paths:
+        p = str(raw_p).lstrip("/")
+        if not p.startswith(prefix_slash):
+            continue
+        rel = p[len(prefix_slash):]
+        # Must be an immediate child file (never subdirectories)
+        if not rel or "/" in rel:
+            continue
+        m = _STEP_CKPT_RE.match(rel)
+        if not m or m.group(1) != stage_prefix:
+            continue
+        candidates[p] = int(m.group(2))
+
+    if len(candidates) <= keep_n:
+        return []
+    ordered = sorted(candidates.items(), key=lambda kv: (kv[1], kv[0]))
+    to_prune = [path for path, _step in ordered[:-keep_n]]
+    if just_uploaded_remote:
+        norm_just = str(just_uploaded_remote).lstrip("/")
+        to_prune = [p for p in to_prune if p != norm_just]
+    return to_prune
+
+
+def prune_remote_hf_step_ckpts(
+    *,
+    hf_repo: str,
+    hf_ckpt_prefix: str,
+    just_uploaded_remote: str,
+    keep_hf_step_ckpts: int,
+    version: str | None = None,
+    known_remote_paths: list[str] | None = None,
+    purge_hf_lfs_history: bool = False,
+    hf_api: Any | None = None,
+    list_fn: Callable[[str, str], list[str]] | None = None,
+    delete_fn: Callable[[str, str], Any] | None = None,
+    purge_lfs_fn: Callable[[str, list[str]], int] | None = None,
+) -> list[str]:
+    """Prune strictly older periodic step checkpoints on HF after a newer step checkpoint upload succeeds.
+
+    Uses `HfApi.delete_file(...)` by default to keep the active HF repo tree clean without rewriting
+    git history. Because HF dataset repos are git-LFS repos, deleted files remain in git commit
+    history and still count toward the 100 GB dataset quota unless `purge_hf_lfs_history=True` is
+    explicitly enabled (which surgically purges ONLY the pruned step-ckpt LFS blobs via
+    `list_lfs_files` + `permanently_delete_lfs_files(..., rewrite_history=True)`).
+
+    Any remote list/delete/purge error is logged as a warning and never crashes training.
+    """
+    keep_n = int(keep_hf_step_ckpts)
+    if keep_n <= 0:
+        return []
+    norm_prefix = (
+        validate_hf_ckpt_prefix(version, hf_ckpt_prefix)
+        if version is not None
+        else str(hf_ckpt_prefix or "").strip().strip("/")
+    )
+    if not norm_prefix:
+        raise ValueError("hf_ckpt_prefix must be non-empty")
+
+    norm_just = str(just_uploaded_remote).lstrip("/")
+    prefix_slash = f"{norm_prefix}/"
+    if not norm_just.startswith(prefix_slash):
+        return []
+    rel_just = norm_just[len(prefix_slash):]
+    if "/" in rel_just:
+        return []
+    m = _STEP_CKPT_RE.match(rel_just)
+    if not m:
+        return []
+    stage_prefix = m.group(1)
+
+    api = hf_api
+    if api is None and (list_fn is None or delete_fn is None or (purge_hf_lfs_history and purge_lfs_fn is None)):
+        from huggingface_hub import HfApi
+
+        api = HfApi()
+
+    remote_paths: list[str] = list(known_remote_paths or [])
+    try:
+        if list_fn is not None:
+            listed = list_fn(hf_repo, norm_prefix)
+            remote_paths.extend(str(x) for x in listed)
+        elif api is not None:
+            for entry in api.list_repo_tree(
+                repo_id=hf_repo,
+                path_in_repo=norm_prefix,
+                recursive=False,
+                repo_type="dataset",
+            ):
+                ep = getattr(entry, "path", None)
+                if ep:
+                    remote_paths.append(str(ep))
+    except Exception as exc:  # noqa: BLE001
+        log.warning(
+            "HF_REMOTE_PRUNE: failed to list %s/%s (falling back to session history): %s",
+            hf_repo,
+            norm_prefix,
+            exc,
+        )
+
+    to_delete = select_prunable_hf_step_ckpts(
+        remote_paths,
+        hf_ckpt_prefix=norm_prefix,
+        version=version,
+        stage_prefix=stage_prefix,
+        keep_count=keep_n,
+        just_uploaded_remote=norm_just,
+    )
+    if not to_delete:
+        return []
+
+    deleted: list[str] = []
+    for rp in to_delete:
+        try:
+            if delete_fn is not None:
+                delete_fn(hf_repo, rp)
+            else:
+                api.delete_file(
+                    path_in_repo=rp,
+                    repo_id=hf_repo,
+                    repo_type="dataset",
+                    commit_message=f"prune old step ckpt {Path(rp).name} (keep last {keep_n})",
+                )
+            deleted.append(rp)
+            log.info("HF_REMOTE_PRUNE deleted: %s", rp)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("HF_REMOTE_PRUNE: failed to delete %s (continuing): %s", rp, exc)
+
+    if deleted and purge_hf_lfs_history:
+        # Defense-in-depth: re-verify every path passed to permanent LFS purge matches exact prefix + step regex
+        safe_purge_set = {
+            p
+            for p in deleted
+            if p.startswith(prefix_slash)
+            and "/" not in p[len(prefix_slash):]
+            and _STEP_CKPT_RE.match(p[len(prefix_slash):]) is not None
+            and p != norm_just
+        }
+        if safe_purge_set:
+            try:
+                if purge_lfs_fn is not None:
+                    n_purged = int(purge_lfs_fn(hf_repo, sorted(safe_purge_set)))
+                else:
+                    lfs_targets = [
+                        lf
+                        for lf in api.list_lfs_files(hf_repo, repo_type="dataset")
+                        if str(getattr(lf, "filename", "")).lstrip("/") in safe_purge_set
+                    ]
+                    n_purged = len(lfs_targets)
+                    if lfs_targets:
+                        api.permanently_delete_lfs_files(
+                            hf_repo,
+                            lfs_targets,
+                            rewrite_history=True,
+                            repo_type="dataset",
+                        )
+                if n_purged > 0:
+                    log.info("HF_REMOTE_PRUNE permanently purged %d LFS blob(s) to reclaim repo quota", n_purged)
+            except Exception as exc:  # noqa: BLE001
+                log.warning("HF_REMOTE_PRUNE: failed to purge LFS history blobs (continuing): %s", exc)
+
+    return deleted
+
+
 class AsyncHFCheckpointUploader:
     """Bounded background HF checkpoint uploader with atomic local staging & explicit error surfacing.
 
@@ -4957,8 +5161,10 @@ class AsyncHFCheckpointUploader:
       overwritten by training while an older snapshot is uploading.
     - Explicit error surfacing: any background upload failure is captured and re-raised on the next
       `submit()`, `check_error()`, `wait()`, or `close(raise_on_error=True)`.
-    - Bounded local disk cleanup: keeps at most `keep_local_step_ckpts` most recent local intermediate
-      step checkpoints (`is_step_ckpt=True`) per stage prefix after upload completes.
+    - Bounded local & remote step-checkpoint cleanup: keeps at most `keep_local_step_ckpts` local
+      and `keep_hf_step_ckpts` remote periodic step checkpoints (`stage{1|2}_step_*.pt`) per stage
+      after each newer upload succeeds. Optional `purge_hf_lfs_history=True` also reclaims HF's
+      100 GB dataset repo quota by permanently purging ONLY the pruned step-ckpt LFS blobs.
     """
 
     def __init__(
@@ -4970,7 +5176,13 @@ class AsyncHFCheckpointUploader:
         staging_dir: str | Path | None = None,
         max_in_flight: int = 1,
         keep_local_step_ckpts: int = 2,
+        keep_hf_step_ckpts: int = 2,
+        purge_hf_lfs_history: bool = False,
         upload_fn: Callable[..., str] | None = None,
+        hf_api: Any | None = None,
+        list_fn: Callable[[str, str], list[str]] | None = None,
+        delete_fn: Callable[[str, str], Any] | None = None,
+        purge_lfs_fn: Callable[[str, list[str]], int] | None = None,
     ):
         self.hf_repo = str(hf_repo)
         self.version = version
@@ -4983,8 +5195,15 @@ class AsyncHFCheckpointUploader:
             raise ValueError("hf_ckpt_prefix must be non-empty")
         self.max_in_flight = max(1, int(max_in_flight))
         self.keep_local_step_ckpts = max(0, int(keep_local_step_ckpts))
+        self.keep_hf_step_ckpts = max(0, int(keep_hf_step_ckpts))
+        self.purge_hf_lfs_history = bool(purge_hf_lfs_history)
         self._staging_dir = Path(staging_dir) if staging_dir is not None else None
+        self._custom_upload_fn = upload_fn is not None
         self._upload_fn = upload_fn or push_checkpoint_to_hf
+        self._hf_api = hf_api
+        self._list_fn = list_fn
+        self._delete_fn = delete_fn
+        self._purge_lfs_fn = purge_lfs_fn
 
         self._sem = threading.Semaphore(self.max_in_flight)
         self._queue: queue.Queue[dict[str, Any] | None] = queue.Queue()
@@ -4994,7 +5213,10 @@ class AsyncHFCheckpointUploader:
         self._closed = False
         self._seq = 0
         self._completed: list[str] = []
+        self._pruned_remote: list[str] = []
         self._step_ckpts_by_prefix: dict[str, list[Path]] = {}
+        self._remote_step_ckpts_by_stage: dict[str, list[str]] = {}
+        self._logged_lfs_quota_hint = False
         self._worker = threading.Thread(
             target=self._run_loop,
             name="async-hf-ckpt-uploader",
@@ -5016,7 +5238,7 @@ class AsyncHFCheckpointUploader:
         if self.keep_local_step_ckpts <= 0:
             return
         name = src.name
-        m = re.match(r"^(stage\d+_step_)\d+\.pt$", name)
+        m = _STEP_CKPT_RE.match(name)
         if not m:
             return
         group_key = f"{src.parent}::{m.group(1)}"
@@ -5031,6 +5253,63 @@ class AsyncHFCheckpointUploader:
                         old.unlink()
                 except OSError as exc:
                     log.warning("AsyncHFCheckpointUploader: failed to prune old local ckpt %s: %s", old, exc)
+
+    def _prune_remote_step_ckpts(self, uploaded_remote: str) -> None:
+        if self.keep_hf_step_ckpts <= 0:
+            return
+        # Safety: if a test injected a custom upload_fn without remote mocks, never hit real HfApi()
+        if (
+            self._custom_upload_fn
+            and self._hf_api is None
+            and self._delete_fn is None
+            and self._list_fn is None
+        ):
+            return
+        norm_remote = str(uploaded_remote).lstrip("/")
+        prefix_slash = f"{self.hf_ckpt_prefix}/"
+        if not norm_remote.startswith(prefix_slash):
+            return
+        rel = norm_remote[len(prefix_slash):]
+        if "/" in rel:
+            return
+        m = _STEP_CKPT_RE.match(rel)
+        if not m:
+            return
+        stage_prefix = m.group(1)
+        with self._lock:
+            hist = self._remote_step_ckpts_by_stage.setdefault(stage_prefix, [])
+            if norm_remote not in hist:
+                hist.append(norm_remote)
+            known = list(hist)
+
+        deleted = prune_remote_hf_step_ckpts(
+            hf_repo=self.hf_repo,
+            hf_ckpt_prefix=self.hf_ckpt_prefix,
+            just_uploaded_remote=norm_remote,
+            keep_hf_step_ckpts=self.keep_hf_step_ckpts,
+            version=self.version,
+            known_remote_paths=known,
+            purge_hf_lfs_history=self.purge_hf_lfs_history,
+            hf_api=self._hf_api,
+            list_fn=self._list_fn,
+            delete_fn=self._delete_fn,
+            purge_lfs_fn=self._purge_lfs_fn,
+        )
+        if deleted:
+            with self._lock:
+                self._pruned_remote.extend(deleted)
+                del_set = set(deleted)
+                self._remote_step_ckpts_by_stage[stage_prefix] = [
+                    p for p in self._remote_step_ckpts_by_stage.get(stage_prefix, []) if p not in del_set
+                ]
+                should_hint = (not self.purge_hf_lfs_history) and (not self._logged_lfs_quota_hint)
+                if should_hint:
+                    self._logged_lfs_quota_hint = True
+            if should_hint:
+                log.info(
+                    "HF_REMOTE_PRUNE note: deleted old step ckpts from active tree; pass "
+                    "--purge-hf-lfs-history to also purge their LFS history blobs toward HF's 100 GB quota."
+                )
 
     def _run_loop(self) -> None:
         while True:
@@ -5057,6 +5336,7 @@ class AsyncHFCheckpointUploader:
                 log.info("HF_ASYNC_PUSH done: %s (%.1fs)", remote, dt)
                 if is_step_ckpt:
                     self._prune_local_step_ckpts(src_path)
+                    self._prune_remote_step_ckpts(str(remote))
             except BaseException as exc:  # noqa: BLE001
                 log.error("HF_ASYNC_PUSH FAILED for %s: %s", remote_name, exc)
                 with self._lock:
@@ -5576,6 +5856,8 @@ class TrainV2Config:
     push_stage1_ckpt_to_hf: bool = True
     async_hf_push: bool = True
     keep_local_step_ckpts: int = 2
+    keep_hf_step_ckpts: int = 2
+    purge_hf_lfs_history: bool = False
     resume_from: str | None = None
     seed: int = 7
 
@@ -6246,6 +6528,8 @@ def run_production_training(
             staging_dir=work_d / ".hf_upload_staging",
             max_in_flight=1,
             keep_local_step_ckpts=int(tcfg.keep_local_step_ckpts),
+            keep_hf_step_ckpts=int(tcfg.keep_hf_step_ckpts),
+            purge_hf_lfs_history=bool(tcfg.purge_hf_lfs_history),
         )
         if (tcfg.push_checkpoints_to_hf and tcfg.async_hf_push)
         else None
@@ -6257,7 +6541,16 @@ def run_production_training(
         if hf_uploader is not None:
             hf_uploader.submit(path, is_step_ckpt=is_step_ckpt)
         else:
-            push_checkpoint_to_hf(path, tcfg.hf_repo, ckpt_prefix, version=ver)
+            remote = push_checkpoint_to_hf(path, tcfg.hf_repo, ckpt_prefix, version=ver)
+            if is_step_ckpt and int(tcfg.keep_hf_step_ckpts) > 0:
+                prune_remote_hf_step_ckpts(
+                    hf_repo=tcfg.hf_repo,
+                    hf_ckpt_prefix=ckpt_prefix,
+                    just_uploaded_remote=remote,
+                    keep_hf_step_ckpts=int(tcfg.keep_hf_step_ckpts),
+                    version=ver,
+                    purge_hf_lfs_history=bool(tcfg.purge_hf_lfs_history),
+                )
 
     # =========================================================================
     # STAGE 1 (STRICTLY SKIPPED WHEN `--stage stage2` IS SELECTED!)
@@ -7951,6 +8244,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--async-hf-push", dest="async_hf_push", action="store_true", default=True)
     p.add_argument("--no-async-hf-push", dest="async_hf_push", action="store_false")
     p.add_argument("--keep-local-step-ckpts", type=int, default=2, help="Local intermediate step ckpts to retain after async HF push (0=keep all)")
+    p.add_argument("--keep-hf-step-ckpts", type=int, default=2, help="Remote HF periodic step ckpts to retain per stage inside hf_ckpt_prefix (0=keep all / disabled)")
+    p.add_argument("--purge-hf-lfs-history", action="store_true", default=False, help="Opt-in: after deleting old remote step ckpts, permanently purge ONLY those pruned LFS blobs to reclaim HF 100 GB dataset quota")
     p.add_argument("--skip-push-stage1-ckpt", action="store_true", default=False, help="Skip uploading bulky Stage-1 optimizer checkpoint to HF (still pushes stage2_final.pt & JSONs)")
     p.add_argument("--ckpt-every-steps", type=int, default=1000, help="Intermediate checkpoint cadence (0 disables intermediate checkpoints)")
     p.add_argument("--preflight-seconds", type=float, default=30.0)
@@ -8054,6 +8349,8 @@ def _train_cfg_from_args(args: argparse.Namespace) -> TrainV2Config:
         push_stage1_ckpt_to_hf=not args.skip_push_stage1_ckpt,
         async_hf_push=bool(args.async_hf_push),
         keep_local_step_ckpts=max(0, int(args.keep_local_step_ckpts)),
+        keep_hf_step_ckpts=max(0, int(args.keep_hf_step_ckpts)),
+        purge_hf_lfs_history=bool(args.purge_hf_lfs_history),
         preflight_seconds=args.preflight_seconds,
         min_mfu_pct=args.min_mfu_pct,
         resume_from=args.resume_from,
@@ -8127,6 +8424,8 @@ __all__ = [
     "maybe_enable_torchao_fp8",
     "normalize_encoder_version",
     "push_checkpoint_to_hf",
+    "prune_remote_hf_step_ckpts",
+    "select_prunable_hf_step_ckpts",
     "run_preflight_gate",
     "run_production_training",
     "run_synthetic_pipeline_smoke",
