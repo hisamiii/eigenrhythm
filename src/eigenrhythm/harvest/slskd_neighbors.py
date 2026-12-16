@@ -22,7 +22,9 @@ from eigenrhythm.textnorm import norm_artist, norm_title
 log = logging.getLogger(__name__)
 
 AUDIO_EXT = {"flac", "wav", "aiff", "ape", "wv", "alac", "mp3", "opus", "ogg", "m4a"}
-_TRACK_NUM_RE = re.compile(r"^\s*(?:\d{1,3}[\s._-]+)+")
+# Explicit track-number prefixes with delimiter ("01. ", "01_ ", "01 - ") vs bare leading number ("01 Track")
+_TRACK_NUM_DELIM_RE = re.compile(r"^\s*\d{1,3}(?:\s*[._-]\s+|\s*[._]\s*)")
+_TRACK_NUM_BARE_RE = re.compile(r"^\s*\d{1,2}\s+")
 
 
 def parse_shared_path(directory: str, filename: str) -> tuple[str, str, str] | None:
@@ -32,7 +34,21 @@ def parse_shared_path(directory: str, filename: str) -> tuple[str, str, str] | N
     ext = p.suffix.lstrip(".").lower()
     if ext not in AUDIO_EXT:
         return None
-    stem = _TRACK_NUM_RE.sub("", p.stem).strip()
+    raw_stem = p.stem.strip()
+    if not raw_stem:
+        return None
+    # Strip explicit delimited track numbers ("01. Foo", "01 - Artist - Title"),
+    # but NEVER strip leading numeric band names like "100 Gecs - money machine".
+    if " - " in raw_stem:
+        segs = raw_stem.split(" - ")
+        if len(segs) >= 3 and re.fullmatch(r"\d{1,3}", segs[0].strip()):
+            stem = " - ".join(segs[1:]).strip()
+        else:
+            stem = _TRACK_NUM_DELIM_RE.sub("", raw_stem).strip()
+    else:
+        stem = _TRACK_NUM_DELIM_RE.sub("", raw_stem).strip()
+        if stem == raw_stem:
+            stem = _TRACK_NUM_BARE_RE.sub("", raw_stem).strip()
     if not stem:
         return None
     parts = [x.strip() for x in p.parts[:-1] if x.strip() and x not in ("/", "@@", "music", "Music", "Downloads")]

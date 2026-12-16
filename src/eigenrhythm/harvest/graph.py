@@ -675,8 +675,12 @@ def resolve_artist_tracks(http: Http, cfg: Config, heard: HeardIndex, artist_nam
                 if c:
                     pool.append(c)
 
-    # dedup + filter heard
-    ordered = sorted(pool, key=lambda c: c["rank"]) if prefer_deep else pool
+    # dedup + filter heard (rank <= 0 / iTunes unknown rank sorted after known-rank Deezer deep cuts)
+    ordered = (
+        sorted(pool, key=lambda c: (0 if (c.get("rank") or 0) > 0 else 1, c.get("rank") or 0))
+        if prefer_deep
+        else pool
+    )
     picked, seen_t = [], set()
     for c in ordered:
         nt = norm_title(c["title"])
@@ -1023,13 +1027,14 @@ def harvest_label_compilation_graph(
                 if na in heard.heard_artists:
                     continue
                 if na not in peer_artists:
+                    # Note: `rtitle` is a MusicBrainz release/album title, NOT a track title.
                     peer_artists[na] = {"name": aname, "query": f"mb-label:{lname}",
-                                        "titles": [rtitle] if rtitle else [], "label_key": lkey}
+                                        "titles": [], "releases": [rtitle] if rtitle else [], "label_key": lkey}
                     label_peers += 1
                     if label_peers >= max_peers_per_label:
                         break
-                elif rtitle and len(peer_artists[na]["titles"]) < 5:
-                    peer_artists[na]["titles"].append(rtitle)
+                elif rtitle and len(peer_artists[na].get("releases", [])) < 5:
+                    peer_artists[na].setdefault("releases", []).append(rtitle)
             if label_peers >= max_peers_per_label:
                 break
         # optional Discogs supplement for the same indie label

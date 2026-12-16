@@ -578,9 +578,9 @@ def _match_track_from_list(
         nt = norm_title(t_raw)
         if not nt:
             continue
-        sc = float(fuzz.token_sort_ratio(want_title, nt))
         if want_vtoks != version_tokens(t_raw):
-            sc -= 14.0
+            continue
+        sc = float(fuzz.token_sort_ratio(want_title, nt))
         if sc > best_sc:
             best_sc = sc
             best = tr
@@ -809,14 +809,17 @@ def resolve_itunes_fallback(
     )
     rows = con.execute(
         """
-        SELECT track_id, norm_artist, norm_title, artist, title, macro_genre
+        SELECT track_id, norm_artist, norm_title, artist, title, macro_genre, lb_track_listeners
         FROM catalog_tracks
         WHERE resolve_status = 'miss_deezer'
         ORDER BY lb_track_listeners DESC, track_id ASC
         """
     ).fetchall()
-    # Sort so underrepresented genres go first
-    ordered = sorted(rows, key=lambda r: (genre_counts[r["macro_genre"]], -r["track_id"]))[:max_queries]
+    # Sort so underrepresented genres go first, preserving highest listener priority within each genre
+    ordered = sorted(
+        rows,
+        key=lambda r: (genre_counts[r["macro_genre"]], -int(r["lb_track_listeners"] or 0), int(r["track_id"])),
+    )[:max_queries]
     if not ordered:
         con.close()
         return {"resolved_itunes": 0}
@@ -872,16 +875,18 @@ def resolve_itunes_fallback(
                 ct = norm_title(ct_raw)
                 if not ca or not ct:
                     continue
+                if want_vt != version_tokens(ct_raw):
+                    continue
                 a_s = float(fuzz.token_sort_ratio(want_a, ca))
                 t_s = float(fuzz.token_sort_ratio(want_t, ct))
                 if a_s < 80.0 or t_s < 78.0:
                     continue
-                sc = 0.45 * a_s + 0.55 * t_s - (0.0 if want_vt == version_tokens(ct_raw) else 14.0)
+                sc = 0.45 * a_s + 0.55 * t_s
                 if sc > best_sc:
                     best_sc = sc
                     best = cand
 
-            if best is not None:
+            if best is not None and best_sc >= 80.0:
                 batch_upd.append(
                     ("resolved", "itunes", int(best.get("trackId") or 0), str(best["previewUrl"]), r["track_id"])
                 )
@@ -1064,7 +1069,8 @@ def fetch_soundcloud_fallback(
                 files = [Path(td) / f for f in os.listdir(td) if not f.endswith(".part")]
                 if not files:
                     return tid, "miss_sc", ""
-                ok = _pack_audio_file_to_chunks(files[0], chunks_dir, tid, is_preview=False)
+                # Use identical 30s preview chunking protocol as Deezer/iTunes to avoid full-track domain confound
+                ok = _pack_audio_file_to_chunks(files[0], chunks_dir, tid, is_preview=True)
                 if not ok:
                     return tid, "miss_sc", ""
             except Exception:  # noqa: BLE001
@@ -1689,7 +1695,8 @@ def harvest_1000_users_and_external_lb(
     for u, evs in all_user_events.items():
         if u in bench_user_set:
             continue
-        c = Counter(idx for _, idx in evs)
+        # Deduplicate exact (ts, idx) events matching user_listens INSERT OR IGNORE
+        c = Counter(idx for _, idx in set(evs))
         if len(c) >= 2:
             ext_tracks[u] = c
     for u, c in all_user_artists.items():

@@ -94,10 +94,12 @@ log = logging.getLogger(__name__)
 
 def fast_pr_auc(scores: np.ndarray, pos_mask: np.ndarray) -> float:
     """Tie-grouped exact Average Precision (PR-AUC) matching `sklearn.metrics.average_precision_score`."""
-    n_pos = int(pos_mask.sum())
-    if n_pos == 0 or len(scores) == 0:
-        return 0.0
     sc = np.asarray(scores, dtype=np.float64)
+    if sc.size > 0 and not np.all(np.isfinite(sc)):
+        raise ValueError("fast_pr_auc received non-finite scores (NaN/Inf)")
+    n_pos = int(pos_mask.sum())
+    if n_pos == 0 or len(sc) == 0:
+        return 0.0
     pm = np.asarray(pos_mask, dtype=np.int64)
     order = np.argsort(-sc, kind="mergesort")
     sc_s = sc[order]
@@ -111,6 +113,47 @@ def fast_pr_auc(scores: np.ndarray, pos_mask: np.ndarray) -> float:
     prev_tp = np.concatenate(([0.0], tp[:-1]))
     d_tp = tp - prev_tp
     return float(np.sum((d_tp / float(n_pos)) * (tp / cnt)))
+
+
+def _fit_inductive_pca_whiten(
+    X_all: np.ndarray,
+    fit_mask: np.ndarray,
+    *,
+    eps_ratio: float,
+    power: float,
+) -> np.ndarray:
+    """Fit PCA whitening strictly on `fit_mask` tracks and transform all tracks (0 transductive leakage)."""
+    Xf = np.asarray(X_all, dtype=np.float64)
+    X_fit = Xf[fit_mask]
+    mu = X_fit.mean(axis=0, keepdims=True)
+    Xc_fit = X_fit - mu
+    cov = (Xc_fit.T @ Xc_fit) / float(max(len(X_fit) - 1, 1))
+    eigvals, eigvecs = np.linalg.eigh(cov)
+    eigvals = np.maximum(eigvals, 0.0)
+    eps = float(eps_ratio) * float(eigvals.max() + 1e-12)
+    scale = np.power(eigvals + eps, -float(power))
+    W = (eigvecs * scale[None, :]) @ eigvecs.T
+    out = (Xf - mu) @ W
+    out /= np.maximum(np.linalg.norm(out, axis=1, keepdims=True), 1e-8)
+    return out.astype(np.float32)
+
+
+def _compute_inductive_csls(
+    E_all: np.ndarray,
+    fit_mask: np.ndarray,
+    k_nn: int = 20,
+) -> np.ndarray:
+    """Compute CSLS hubness strictly against `fit_mask` reference tracks (0 held-out coupling)."""
+    ref = E_all[fit_mask]
+    k_eff = min(int(k_nn), max(1, len(ref) - 1))
+    r_out = np.zeros(len(E_all), dtype=np.float32)
+    for i0 in range(0, len(E_all), 2048):
+        i1 = min(len(E_all), i0 + 2048)
+        sim = E_all[i0:i1] @ ref.T
+        sim = np.where(sim > 0.9999, -1e9, sim)
+        topk = np.partition(sim, -k_eff, axis=1)[:, -k_eff:]
+        r_out[i0:i1] = topk.mean(axis=1)
+    return r_out
 
 
 def combine_track_and_artist_coherence(
@@ -344,10 +387,11 @@ def load_ug1k_corpus(bench_dir: Path, *, r6_seed: int = 7) -> dict:
     U = len(users)
     api_indices = [i for i, flag in enumerate(api_subset_mask) if flag]
 
-    # Build strict temporal, cold unseen-artist, and Regime 6 (0-play track holdout) splits
+    # Build strict temporal, cold unseen-artist, and Regime 6 (artist-grouped 0-play holdout) splits
     t_splits = [make_temporal_split(u.listens, train_frac=0.80) for u in users]
     c_splits = [make_cold_artist_split(u.listens, track_artist_id, holdout_frac=0.20, seed=42 + ui) for ui, u in enumerate(users)]
-    held_r6_set = make_zero_play_holdout(N, holdout_frac=0.20, seed=r6_seed)
+    held_r6_set = make_zero_play_holdout(N, holdout_frac=0.20, seed=r6_seed, track_artist_id=track_artist_id)
+    held_r6_artists = {int(track_artist_id[i]) for i in held_r6_set if 0 <= i < N}
     held_r6_arr = np.array(sorted(held_r6_set), dtype=np.int64)
 
     t_train_items, t_train_rec = [], []
@@ -360,6 +404,7 @@ def load_ug1k_corpus(bench_dir: Path, *, r6_seed: int = 7) -> dict:
     train_user_pop = np.zeros(N, dtype=np.int64)
     global_train_plays = np.zeros(N, dtype=np.float64)
     user_genre_dists: list[np.ndarray] = []
+    c_user_genre_dists: list[np.ndarray] = []
 
     # Load strictly disjoint external LB track plays for unbiased IPS weights
     ext_track_plays = np.zeros(N, dtype=np.float64)
@@ -389,6 +434,12 @@ def load_ug1k_corpus(bench_dir: Path, *, r6_seed: int = 7) -> dict:
         gd /= max(gd.sum(), 1.0)
         user_genre_dists.append(gd)
 
+        gd_c = np.zeros(len(MACRO_GENRES), dtype=np.float64)
+        for _, idx in csp.train_events:
+            gd_c[int(track_genre_id[idx])] += 1.0
+        gd_c /= max(gd_c.sum(), 1.0)
+        c_user_genre_dists.append(gd_c)
+
         ci, cw, cr = _pack_events(csp.train_events)
         c_train_items.append((ci.astype(np.int64), cw.astype(np.float32)))
         c_train_rec.append(cr.astype(np.float32))
@@ -397,9 +448,9 @@ def load_ug1k_corpus(bench_dir: Path, *, r6_seed: int = 7) -> dict:
         play_cnt = Counter(idx for _, idx in u.listens)
         c_sticky_test_tracks.append({idx for idx in csp.test_tracks if play_cnt[idx] >= 3})
 
-        # Strict Regime 6: exclude BOTH held-out 0-play tracks AND all seen-artist sibling tracks from R6 train!
+        # Strict Regime 6: exclude BOTH held-out 0-play tracks AND all held-R6 / seen-artist sibling tracks!
         r6_te = {idx for _, idx in u.listens if idx in held_r6_set}
-        r6_te_arts = {int(track_artist_id[idx]) for idx in r6_te}
+        r6_te_arts = {int(track_artist_id[idx]) for idx in r6_te} | held_r6_artists
         r6_tr_evs = [
             (ts, idx) for ts, idx in u.listens
             if idx not in held_r6_set and int(track_artist_id[idx]) not in r6_te_arts
@@ -427,6 +478,7 @@ def load_ug1k_corpus(bench_dir: Path, *, r6_seed: int = 7) -> dict:
         "t_splits": t_splits,
         "c_splits": c_splits,
         "held_r6_set": held_r6_set,
+        "held_r6_artists": held_r6_artists,
         "held_r6_arr": held_r6_arr,
         "t_train_items": t_train_items,
         "t_train_rec": t_train_rec,
@@ -441,6 +493,7 @@ def load_ug1k_corpus(bench_dir: Path, *, r6_seed: int = 7) -> dict:
         "ext_track_plays": ext_track_plays,
         "long_tail_mask": long_tail_mask,
         "user_genre_dists": user_genre_dists,
+        "c_user_genre_dists": c_user_genre_dists,
     }
 
 
@@ -668,7 +721,12 @@ def evaluate_ug1k_model(
             m_cold["ild@20"].append(c_ild)
             m_cold["novelty@20"].append(compute_novelty_at_k(top_c[:20], corpus["train_user_pop"], corpus["U"]))
             m_cold["genre_calibration_kl@20"].append(
-                genre_calibration_kl(top_c[:20], track_genre_id, corpus["user_genre_dists"][ui], n_genres)
+                genre_calibration_kl(
+                    top_c[:20],
+                    track_genre_id,
+                    corpus.get("c_user_genre_dists", corpus["user_genre_dists"])[ui],
+                    n_genres,
+                )
             )
 
             # Long-tail cold unseen-artist
@@ -788,6 +846,8 @@ def _train_ug1k_reranker_pair(
     n_users: int = 3000,
     top_k: int = 200,
     seed: int = 7,
+    u_v3: EigenRhythmUnifiedV3 | None = None,
+    beta_art: float = 0.0,
 ):
     """Train 1-track and +artist `ListNetRerankerMLP` strictly on leak-free external LB users."""
     N = len(track_artist_id)
@@ -806,40 +866,77 @@ def _train_ug1k_reranker_pair(
         seed=seed,
     )
     ext_items = [u["train_items"] for u in ext_users]
-    W_cf = fast_ridge_weights_for_view(views_dict["cf_s"], ext_items, track_artist_id, prec_mat=(precs or {}).get("cf_s"), eb_mix=eb_mix)
-    W_mu = fast_ridge_weights_for_view(views_dict["mu_s"], ext_items, track_artist_id, prec_mat=(precs or {}).get("mu_s"), eb_mix=eb_mix)
-    W_me = fast_ridge_weights_for_view(views_dict["mert_s"], ext_items, track_artist_id, prec_mat=(precs or {}).get("mert_s"), eb_mix=eb_mix)
-    ext_base = (
-        0.65 * zscore_rows(W_cf @ views_dict["cf_s"].T)
-        + 0.25 * zscore_rows(W_mu @ views_dict["mu_s"].T)
-        + 0.10 * zscore_rows(W_me @ views_dict["mert_s"].T)
-    ).astype(np.float32)
+    if u_v3 is not None:
+        ext_base_1t, ext_art_raw = u_v3.score_components(
+            ext_items, track_artist_id, compute_artist_coherence=True
+        )
+        ext_base_art = combine_track_and_artist_coherence(
+            ext_base_1t, ext_art_raw, track_artist_id, beta=float(beta_art), tau=2.0
+        )
+    else:
+        W_cf = fast_ridge_weights_for_view(views_dict["cf_s"], ext_items, track_artist_id, prec_mat=(precs or {}).get("cf_s"), eb_mix=eb_mix)
+        W_mu = fast_ridge_weights_for_view(views_dict["mu_s"], ext_items, track_artist_id, prec_mat=(precs or {}).get("mu_s"), eb_mix=eb_mix)
+        W_me = fast_ridge_weights_for_view(views_dict["mert_s"], ext_items, track_artist_id, prec_mat=(precs or {}).get("mert_s"), eb_mix=eb_mix)
+        ext_base_1t = (
+            0.65 * zscore_rows(W_cf @ views_dict["cf_s"].T)
+            + 0.25 * zscore_rows(W_mu @ views_dict["mu_s"].T)
+            + 0.10 * zscore_rows(W_me @ views_dict["mert_s"].T)
+        ).astype(np.float32)
+        ext_base_art = ext_base_1t
 
-    ext_cands: list[np.ndarray] = []
-    ext_y = np.zeros((len(ext_users), top_k), dtype=np.float32)
-    for ui, u in enumerate(ext_users):
-        seen_arr = np.fromiter(u["seen_artists"], dtype=np.int64, count=len(u["seen_artists"]))
-        pool = np.where((~np.isin(track_artist_id, seen_arr)) & allow)[0]
-        tk = fast_rank_subset(ext_base[ui], pool, top_k=top_k)
-        ext_cands.append(tk)
-        for ki, tid in enumerate(tk):
-            pl = u["test_plays"].get(int(tid), 0.0)
-            if pl > 0:
-                ext_y[ui, ki] = 2.5 if pl >= 3.0 else 1.0
+    def _make_cands_and_labels(base_sc: np.ndarray) -> tuple[list[np.ndarray], np.ndarray]:
+        cands: list[np.ndarray] = []
+        y = np.zeros((len(ext_users), top_k), dtype=np.float32)
+        for ui, u in enumerate(ext_users):
+            seen_arr = np.fromiter(u["seen_artists"], dtype=np.int64, count=len(u["seen_artists"]))
+            pool = np.where((~np.isin(track_artist_id, seen_arr)) & allow)[0]
+            tk = fast_rank_subset(base_sc[ui], pool, top_k=top_k)
+            cands.append(tk)
+            for ki, tid in enumerate(tk):
+                pl = u["test_plays"].get(int(tid), 0.0)
+                if pl > 0:
+                    y[ui, ki] = 2.5 if pl >= 3.0 else 1.0
+        return cands, y
 
-    Xb, _ = build_top_k_rerank_features(
-        ext_items, ext_cands, ext_base, views_dict, track_artist_id,
-        precs=precs, eb_mix=eb_mix, include_artist_features=True,
-    )
     c2_s, r_c2_s, c2_prec = clap2_views
-    Xc2, _ = build_clap2_extra_rerank_features(
-        ext_items, ext_cands, c2_s, r_c2_s, views_dict["mu_s"], track_artist_id,
-        clap2_prec=c2_prec, eb_mix=eb_mix, include_artist_features=True,
-    )
-    X_1t = np.concatenate([Xb[:, :, :SINGLE_TRACK_FEATURE_COUNT], Xc2[:, :, :3]], axis=2)
-    X_art = np.concatenate([Xb, Xc2], axis=2)
-    mlp_1t = train_listnet_mlp_reranker(X_1t, ext_y, epochs=18, seed=seed)
-    mlp_art = train_listnet_mlp_reranker(X_art, ext_y, epochs=18, seed=seed + 1)
+    if ext_base_art is ext_base_1t:
+        ext_cands_1t, ext_y_1t = _make_cands_and_labels(ext_base_1t)
+        Xb, _ = build_top_k_rerank_features(
+            ext_items, ext_cands_1t, ext_base_1t, views_dict, track_artist_id,
+            precs=precs, eb_mix=eb_mix, include_artist_features=True,
+        )
+        Xc2, _ = build_clap2_extra_rerank_features(
+            ext_items, ext_cands_1t, c2_s, r_c2_s, views_dict["mu_s"], track_artist_id,
+            clap2_prec=c2_prec, eb_mix=eb_mix, include_artist_features=True,
+        )
+        X_1t = np.concatenate([Xb[:, :, :SINGLE_TRACK_FEATURE_COUNT], Xc2[:, :, :3]], axis=2)
+        X_art = np.concatenate([Xb, Xc2], axis=2)
+        ext_y_art = ext_y_1t
+    else:
+        ext_cands_1t, ext_y_1t = _make_cands_and_labels(ext_base_1t)
+        Xb_1t, _ = build_top_k_rerank_features(
+            ext_items, ext_cands_1t, ext_base_1t, views_dict, track_artist_id,
+            precs=precs, eb_mix=eb_mix, include_artist_features=False,
+        )
+        Xc2_1t, _ = build_clap2_extra_rerank_features(
+            ext_items, ext_cands_1t, c2_s, r_c2_s, views_dict["mu_s"], track_artist_id,
+            clap2_prec=c2_prec, eb_mix=eb_mix, include_artist_features=False,
+        )
+        X_1t = np.concatenate([Xb_1t, Xc2_1t], axis=2)
+
+        ext_cands_art, ext_y_art = _make_cands_and_labels(ext_base_art)
+        Xb_art, _ = build_top_k_rerank_features(
+            ext_items, ext_cands_art, ext_base_art, views_dict, track_artist_id,
+            precs=precs, eb_mix=eb_mix, include_artist_features=True,
+        )
+        Xc2_art, _ = build_clap2_extra_rerank_features(
+            ext_items, ext_cands_art, c2_s, r_c2_s, views_dict["mu_s"], track_artist_id,
+            clap2_prec=c2_prec, eb_mix=eb_mix, include_artist_features=True,
+        )
+        X_art = np.concatenate([Xb_art, Xc2_art], axis=2)
+
+    mlp_1t = train_listnet_mlp_reranker(X_1t, ext_y_1t, epochs=18, seed=seed)
+    mlp_art = train_listnet_mlp_reranker(X_art, ext_y_art, epochs=18, seed=seed + 1)
     return mlp_1t, mlp_art, len(ext_users)
 
 
@@ -992,8 +1089,10 @@ def run_ug1k_benchmark(
     ]
     anchor_idx = (0, 1, 3, 6)
 
+    held_r6_artists = corpus["held_r6_artists"]
+    r6_fit_mask = ~np.isin(arts, list(held_r6_artists))
     cf_cache_p = bench_dir / "ug1k_cf_embeddings.npz"
-    cf_cache_key = f"ret01_sym_union_v2_N{N}_seed{seed}_wr{w_rank}"
+    cf_cache_key = f"ret01_sym_union_v3_r6art_N{N}_seed{seed}_wr{w_rank}"
     cf_cache_ok = False
     if cf_cache_p.exists():
         with np.load(cf_cache_p, allow_pickle=False) as d_cf:
@@ -1028,7 +1127,8 @@ def run_ug1k_benchmark(
         r_cf_main_m = compute_csls_hubness(cf_main_m, 20)
 
         ext_r6 = build_external_rdlae_fease_cf_pairs_and_svd(
-            ext_npz, exclude_track_ids=held_r6_set, ease_l2=25.0, prop_alpha=0.65, rdlae_xi=0.45,
+            ext_npz, exclude_track_ids=held_r6_set, exclude_artist_ids=held_r6_artists,
+            ease_l2=25.0, prop_alpha=0.65, rdlae_xi=0.45,
             woodbury_rank=w_rank, top_k_per_track=35, svd_dim=384, seed=seed + 10,
         )
         _, cf_r6_raw = train_attentive_stats_cf_projector(
@@ -1036,10 +1136,10 @@ def run_ug1k_benchmark(
             anchor_indices=anchor_idx, svd_target=ext_r6["svd_target"], svd_mask=ext_r6["svd_mask"],
             proj_dim=512, steps=1400, batch_size=384, lr=1.5e-3, geo_weight=0.25, svd_weight=0.40, noise_std=0.12, seed=seed + 10,
         )
-        cf_r6_s = pca_whiten_embeddings(cf_r6_raw, eps_ratio=0.005, power=0.5)
-        cf_r6_m = pca_whiten_embeddings(cf_r6_raw, eps_ratio=0.04, power=0.5)
-        r_cf_r6_s = compute_csls_hubness(cf_r6_s, 20)
-        r_cf_r6_m = compute_csls_hubness(cf_r6_m, 20)
+        cf_r6_s = _fit_inductive_pca_whiten(cf_r6_raw, r6_fit_mask, eps_ratio=0.005, power=0.5)
+        cf_r6_m = _fit_inductive_pca_whiten(cf_r6_raw, r6_fit_mask, eps_ratio=0.04, power=0.5)
+        r_cf_r6_s = _compute_inductive_csls(cf_r6_s, r6_fit_mask, 20)
+        r_cf_r6_m = _compute_inductive_csls(cf_r6_m, r6_fit_mask, 20)
 
         np.savez_compressed(
             cf_cache_p,
@@ -1072,12 +1172,12 @@ def run_ug1k_benchmark(
         "clap2_s": fit_external_taste_precision(views["clap2_s"], ext_npz, max_users=25000, seed=seed),
     }
     precs_r6 = {
-        "cf_s": fit_external_taste_precision(cf_r6_s, ext_npz, exclude_track_ids=held_r6_set, max_users=25000, seed=seed + 10),
-        "cf_m": fit_external_taste_precision(cf_r6_m, ext_npz, exclude_track_ids=held_r6_set, max_users=25000, seed=seed + 10),
-        "mu_s": fit_external_taste_precision(views["mu_s"], ext_npz, exclude_track_ids=held_r6_set, max_users=25000, seed=seed + 10),
-        "mu_m": fit_external_taste_precision(views["mu_m"], ext_npz, exclude_track_ids=held_r6_set, max_users=25000, seed=seed + 10),
-        "mert_s": fit_external_taste_precision(views["mert_s"], ext_npz, exclude_track_ids=held_r6_set, max_users=25000, seed=seed + 10),
-        "clap2_s": fit_external_taste_precision(views["clap2_s"], ext_npz, exclude_track_ids=held_r6_set, max_users=25000, seed=seed + 10),
+        "cf_s": fit_external_taste_precision(cf_r6_s, ext_npz, exclude_track_ids=held_r6_set, exclude_artist_ids=held_r6_artists, max_users=25000, seed=seed + 10),
+        "cf_m": fit_external_taste_precision(cf_r6_m, ext_npz, exclude_track_ids=held_r6_set, exclude_artist_ids=held_r6_artists, max_users=25000, seed=seed + 10),
+        "mu_s": fit_external_taste_precision(views["mu_s"], ext_npz, exclude_track_ids=held_r6_set, exclude_artist_ids=held_r6_artists, max_users=25000, seed=seed + 10),
+        "mu_m": fit_external_taste_precision(views["mu_m"], ext_npz, exclude_track_ids=held_r6_set, exclude_artist_ids=held_r6_artists, max_users=25000, seed=seed + 10),
+        "mert_s": fit_external_taste_precision(views["mert_s"], ext_npz, exclude_track_ids=held_r6_set, exclude_artist_ids=held_r6_artists, max_users=25000, seed=seed + 10),
+        "clap2_s": fit_external_taste_precision(views["clap2_s"], ext_npz, exclude_track_ids=held_r6_set, exclude_artist_ids=held_r6_artists, max_users=25000, seed=seed + 10),
     }
 
     def _make_v3_specs(cfs, rcfs, cfm, rcfm, pm):
@@ -1115,10 +1215,13 @@ def run_ug1k_benchmark(
     mlp_1m, mlp_am, n_rr_u = _train_ug1k_reranker_pair(
         ext_npz, v_dict_m, arts, (views["clap2_s"], views["r_clap2_s"], precs_main["clap2_s"]),
         precs=precs_main, eb_mix=EB_MIX, n_users=3000, top_k=K_TOP, seed=seed,
+        u_v3=u_v3_t, beta_art=best_beta,
     )
     mlp_1r, mlp_ar, _ = _train_ug1k_reranker_pair(
         ext_npz, v_dict_r, arts, (views["clap2_s"], views["r_clap2_s"], precs_r6["clap2_s"]),
-        precs=precs_r6, eb_mix=EB_MIX, exclude_track_ids=held_r6_set, n_users=2500, top_k=K_TOP, seed=seed + 10,
+        precs=precs_r6, eb_mix=EB_MIX, exclude_track_ids=held_r6_set, exclude_artist_ids=held_r6_artists,
+        n_users=2500, top_k=K_TOP, seed=seed + 10,
+        u_v3=u_v3_r, beta_art=best_beta,
     )
     log.info("trained ListNetRerankerMLP on %d leak-free external LB users (beta_art=%.2f)", n_rr_u, best_beta)
 
@@ -1181,35 +1284,6 @@ def run_ug1k_benchmark(
         # Aggregate per-user across folds before bootstrapping so CIs reflect `n_users` (not 5x correlated rows)
         per_user_fold_metrics: dict[str, dict[int, list[float]]] = {k: {} for k in metric_keys}
         n_user_fold_evals = 0
-
-        def _fit_inductive_pca_whiten(X_all: np.ndarray, fit_mask: np.ndarray, *, eps_ratio: float, power: float) -> np.ndarray:
-            """Fit PCA whitening strictly on `fit_mask` tracks and transform all tracks (0 transductive leakage)."""
-            Xf = np.asarray(X_all, dtype=np.float64)
-            X_fit = Xf[fit_mask]
-            mu = X_fit.mean(axis=0, keepdims=True)
-            Xc_fit = X_fit - mu
-            cov = (Xc_fit.T @ Xc_fit) / float(max(len(X_fit) - 1, 1))
-            eigvals, eigvecs = np.linalg.eigh(cov)
-            eigvals = np.maximum(eigvals, 0.0)
-            eps = float(eps_ratio) * float(eigvals.max() + 1e-12)
-            scale = np.power(eigvals + eps, -float(power))
-            W = (eigvecs * scale[None, :]) @ eigvecs.T
-            out = (Xf - mu) @ W
-            out /= np.maximum(np.linalg.norm(out, axis=1, keepdims=True), 1e-8)
-            return out.astype(np.float32)
-
-        def _compute_inductive_csls(E_all: np.ndarray, fit_mask: np.ndarray, k_nn: int = 20) -> np.ndarray:
-            """Compute CSLS hubness strictly against `fit_mask` reference tracks (0 held-out coupling)."""
-            ref = E_all[fit_mask]
-            k_eff = min(int(k_nn), max(1, len(ref) - 1))
-            r_out = np.zeros(len(E_all), dtype=np.float32)
-            for i0 in range(0, len(E_all), 2048):
-                i1 = min(len(E_all), i0 + 2048)
-                sim = E_all[i0:i1] @ ref.T
-                sim = np.where(sim > 0.9999, -1e9, sim)
-                topk = np.partition(sim, -k_eff, axis=1)[:, -k_eff:]
-                r_out[i0:i1] = topk.mean(axis=1)
-            return r_out
 
         for fi, f_arts in enumerate(fold_buckets):
             excl_a_set = {int(x) for x in f_arts}
@@ -1431,10 +1505,13 @@ def run_ug1k_stage45_merge(
         anchor_idx = (0, 1, 3, 6)
         rng_f = np.random.default_rng(seed + 99)
         fold_buckets = np.array_split(rng_f.permutation(A), 5)
-        f_metrics: dict[str, list[float]] = {k: [] for k in ("ndcg@20", "roc_auc", "pr_auc", "mrr", "hit@20", "recall@50", "ips_cold_ndcg@20", "sticky_ndcg@20")}
+        metric_keys = ("ndcg@20", "roc_auc", "pr_auc", "mrr", "hit@20", "recall@50", "ips_cold_ndcg@20", "sticky_ndcg@20")
+        per_user_fold_metrics: dict[str, dict[int, list[float]]] = {k: {} for k in metric_keys}
+        n_user_fold_evals = 0
 
         for fi, f_arts in enumerate(fold_buckets):
             excl_a_set = {int(x) for x in f_arts}
+            fold_train_track_mask = ~np.isin(arts, list(excl_a_set))
             ext_f = build_external_rdlae_fease_cf_pairs_and_svd(
                 ext_npz, exclude_artist_ids=excl_a_set, ease_l2=25.0, prop_alpha=0.65, rdlae_xi=0.45,
                 woodbury_rank=max(w_rank, 384), top_k_per_track=30, svd_dim=384, seed=seed + 200 + fi,
@@ -1444,10 +1521,10 @@ def run_ug1k_stage45_merge(
                 anchor_indices=anchor_idx, svd_target=ext_f["svd_target"], svd_mask=ext_f["svd_mask"],
                 proj_dim=512, steps=1100, batch_size=384, lr=1.5e-3, geo_weight=0.25, svd_weight=0.40, noise_std=0.12, seed=seed + 200 + fi,
             )
-            cf_fs = pca_whiten_embeddings(cf_f_raw, eps_ratio=0.005, power=0.5)
-            cf_fm = pca_whiten_embeddings(cf_f_raw, eps_ratio=0.04, power=0.5)
-            r_cf_fs = compute_csls_hubness(cf_fs, 20)
-            r_cf_fm = compute_csls_hubness(cf_fm, 20)
+            cf_fs = _fit_inductive_pca_whiten(cf_f_raw, fold_train_track_mask, eps_ratio=0.005, power=0.5)
+            cf_fm = _fit_inductive_pca_whiten(cf_f_raw, fold_train_track_mask, eps_ratio=0.04, power=0.5)
+            r_cf_fs = _compute_inductive_csls(cf_fs, fold_train_track_mask, 20)
+            r_cf_fm = _compute_inductive_csls(cf_fm, fold_train_track_mask, 20)
             pm_f = {
                 "cf_s": fit_external_taste_precision(cf_fs, ext_npz, exclude_artist_ids=excl_a_set, max_users=20000, seed=seed + 200 + fi),
                 "cf_m": fit_external_taste_precision(cf_fm, ext_npz, exclude_artist_ids=excl_a_set, max_users=20000, seed=seed + 200 + fi),
@@ -1458,13 +1535,15 @@ def run_ug1k_stage45_merge(
             }
             u_f = EigenRhythmUnifiedV3(_make_v3_specs(cf_fs, r_cf_fs, cf_fm, r_cf_fm, pm_f), UnifiedV3Config(ridge_art_alpha=0.25, rec_boost=0.45, eb_mix=EB_MIX))
 
+            fold_uids: list[int] = []
             fold_train_items, fold_train_recs, fold_seen_arts, fold_tgts, fold_sticky = [], [], [], [], []
-            for u in corpus["users"]:
+            for uid, u in enumerate(corpus["users"]):
                 tr_ev = [(ts, idx) for ts, idx in u.listens if int(arts[idx]) not in excl_a_set]
                 te_tr = {idx for _, idx in u.listens if int(arts[idx]) in excl_a_set}
                 if len(tr_ev) < 10 or not te_tr:
                     continue
                 ti, tw, tr = _pack_events(tr_ev)
+                fold_uids.append(uid)
                 fold_train_items.append((ti.astype(np.int64), tw.astype(np.float32)))
                 fold_train_recs.append(tr.astype(np.float32))
                 fold_seen_arts.append({int(arts[idx]) for _, idx in tr_ev})
@@ -1476,29 +1555,37 @@ def run_ug1k_stage45_merge(
             sc_f = combine_track_and_artist_coherence(sc_f_eb, sc_f_art, arts, beta=best_beta, tau=2.0)
             ips_plays = corpus["ext_track_plays"] if float(corpus["ext_track_plays"].sum()) > 0 else corpus["global_train_plays"]
             for j, tgts in enumerate(fold_tgts):
+                uid = fold_uids[j]
                 seen_arr = np.fromiter(fold_seen_arts[j], dtype=np.int64, count=len(fold_seen_arts[j]))
                 cand_pool = np.where(~np.isin(arts, seen_arr))[0]
                 top_f = fast_rank_subset_artist_capped(sc_f[j], cand_pool, arts, top_k=100, max_per_artist=None)
                 rm_f = extended_rank_metrics(top_f, tgts)
                 ta = np.fromiter(tgts, dtype=np.int64, count=len(tgts))
                 pm_f_mask = np.isin(cand_pool, ta)
-                f_metrics["ndcg@20"].append(rm_f["ndcg@20"])
-                f_metrics["roc_auc"].append(fast_roc_auc(sc_f[j, cand_pool], pm_f_mask))
-                f_metrics["pr_auc"].append(fast_pr_auc(sc_f[j, cand_pool], pm_f_mask))
-                f_metrics["mrr"].append(rm_f["mrr"])
-                f_metrics["hit@20"].append(rm_f["hit@20"])
-                f_metrics["recall@50"].append(rm_f["recall@50"])
-                f_metrics["ips_cold_ndcg@20"].append(ips_debiased_ndcg_at_k(top_f, tgts, ips_plays, k=20))
+                per_user_fold_metrics["ndcg@20"].setdefault(uid, []).append(rm_f["ndcg@20"])
+                per_user_fold_metrics["roc_auc"].setdefault(uid, []).append(fast_roc_auc(sc_f[j, cand_pool], pm_f_mask))
+                per_user_fold_metrics["pr_auc"].setdefault(uid, []).append(fast_pr_auc(sc_f[j, cand_pool], pm_f_mask))
+                per_user_fold_metrics["mrr"].setdefault(uid, []).append(rm_f["mrr"])
+                per_user_fold_metrics["hit@20"].setdefault(uid, []).append(rm_f["hit@20"])
+                per_user_fold_metrics["recall@50"].setdefault(uid, []).append(rm_f["recall@50"])
+                per_user_fold_metrics["ips_cold_ndcg@20"].setdefault(uid, []).append(ips_debiased_ndcg_at_k(top_f, tgts, ips_plays, k=20))
                 if fold_sticky[j]:
-                    f_metrics["sticky_ndcg@20"].append(extended_rank_metrics(top_f, fold_sticky[j])["ndcg@20"])
-            log.info("  strict 5-fold [%d/5] done (%.1fm): cum_evals=%d", fi + 1, (time.time() - t0) / 60.0, len(f_metrics["ndcg@20"]))
+                    per_user_fold_metrics["sticky_ndcg@20"].setdefault(uid, []).append(extended_rank_metrics(top_f, fold_sticky[j])["ndcg@20"])
+                n_user_fold_evals += 1
+            log.info("  strict 5-fold [%d/5] done (%.1fm): cum_eval_user_folds=%d", fi + 1, (time.time() - t0) / 60.0, n_user_fold_evals)
 
+        user_clustered_metrics = {
+            k: [float(np.mean(vals)) for _u, vals in sorted(umap.items())]
+            for k, umap in per_user_fold_metrics.items()
+        }
         out = json.loads(res_p.read_text())
         out["strict_5fold_0play_artist_audit"] = {
-            "n_user_fold_evals": len(f_metrics["ndcg@20"]),
+            "n_users": len(user_clustered_metrics["ndcg@20"]),
+            "n_user_fold_evals": n_user_fold_evals,
+            "ci_unit": "user_mean_across_folds",
             "candidate_pool": "full_unseen_artist",
             "max_per_artist": None,
-            **{k: bootstrap_ci(v, n_boot=500, seed=seed) for k, v in f_metrics.items()},
+            **{k: bootstrap_ci(v, n_boot=500, seed=seed) for k, v in user_clustered_metrics.items()},
         }
         tmp_p = res_p.with_suffix(".json.tmp")
         tmp_p.write_text(json.dumps(out, indent=2))

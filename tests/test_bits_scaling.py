@@ -35,12 +35,7 @@ def _reference_bits_per_play_f64(
     user_bpps, play_bpps = [], []
     user_unif, play_unif = [], []
     user_pop, play_pop = [], []
-    q = None
-    if pop_prior is not None:
-        raw = np.asarray(pop_prior, dtype=np.float64)
-        q = raw / raw.sum()
-        q = np.maximum(q, pop_floor)
-        q /= q.sum()
+    raw_pop = np.asarray(pop_prior, dtype=np.float64) if pop_prior is not None else None
 
     for u in range(sc.shape[0]):
         pos_idx = np.flatnonzero(pm[u])
@@ -58,8 +53,12 @@ def _reference_bits_per_play_f64(
         u_bits = math.log2(len(c_idx))
         user_unif.append(u_bits)
         play_unif.extend([u_bits] * len(pos_idx))
-        if q is not None:
-            pq = q[c_idx] / np.sum(q[c_idx])
+        if raw_pop is not None:
+            r_u = raw_pop if raw_pop.ndim == 1 else raw_pop[u]
+            rc = r_u[c_idx]
+            tot = float(np.sum(rc))
+            pq = np.maximum(rc / tot, pop_floor) if tot > 0.0 else np.full(len(c_idx), pop_floor, dtype=np.float64)
+            pq /= np.sum(pq)
             pbits_u = -np.log2(pq[pos_in_c])
             user_pop.append(float(np.mean(pbits_u)))
             play_pop.extend(pbits_u.tolist())
@@ -69,8 +68,8 @@ def _reference_bits_per_play_f64(
         "bits_per_play_micro": float(np.mean(play_bpps)),
         "uniform_bits": float(np.mean(user_unif)),
         "uniform_bits_micro": float(np.mean(play_unif)),
-        "pop_bits": float(np.mean(user_pop)) if q is not None else None,
-        "pop_bits_micro": float(np.mean(play_pop)) if q is not None else None,
+        "pop_bits": float(np.mean(user_pop)) if raw_pop is not None else None,
+        "pop_bits_micro": float(np.mean(play_pop)) if raw_pop is not None else None,
     }
 
 
@@ -303,10 +302,14 @@ def test_pop_prior_cmi_identity_and_zero_count_floor_smoothing() -> None:
         pos[u, c_idx[0]] = True
         pos[u, c_idx[-1]] = True
 
-    # 1. Exact identity: scores = log(smoothed pop_prior) at tau=1.0 -> bits_saved_vs_pop == 0
-    q_smooth = np.maximum(pop_prior, 1e-12)
-    q_smooth /= q_smooth.sum()
-    pop_logits = np.broadcast_to(np.log(q_smooth), (n_u, n_i)).copy()
+    # 1. Exact identity: scores = log(post-mask smoothed pop_prior) at tau=1.0 -> bits_saved_vs_pop == 0
+    pop_logits = np.zeros((n_u, n_i), dtype=np.float64)
+    for u in range(n_u):
+        c_idx = np.flatnonzero(cand[u])
+        rc = pop_prior[c_idx]
+        pq = np.maximum(rc / rc.sum(), 1e-12)
+        pq /= pq.sum()
+        pop_logits[u, c_idx] = np.log(pq)
     m_pop_model = compute_bits_per_play_metrics(pop_logits, pos, cand, tau=1.0, pop_prior=pop_prior, pop_floor=1e-12)
     ref = _reference_bits_per_play_f64(pop_logits, pos, cand, tau=1.0, pop_prior=pop_prior, pop_floor=1e-12)
     assert math.isfinite(m_pop_model["pop_bits"])

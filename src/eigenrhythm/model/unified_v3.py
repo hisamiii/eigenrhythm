@@ -20,6 +20,7 @@ Eliminates the Phase 6c Head A vs Head B split into ONE single unified architect
 
 from __future__ import annotations
 
+import hashlib
 import math
 import os
 from collections import defaultdict
@@ -222,13 +223,17 @@ class AttentiveStatsCFProjector(nn.Module):
 
         proc_views: list[torch.Tensor] = []
         for vi, t in enumerate(views):
+            row_norm = t.detach().norm(dim=-1, keepdim=True)
+            nonzero = row_norm > 1e-6
             if self.training and noise_std > 0.0:
                 # Calibrated relative Gaussian jitter (strictly SNR <= noise_std <= 0.25 for any dim D!)
-                t_sd = t.detach().std().clamp(min=1e-4)
+                # Preserve exact zero rows (e.g. silent stems) instead of projecting noise to random unit vectors.
+                active = t.detach()[nonzero.squeeze(-1)]
+                t_sd = active.std().clamp(min=1e-4) if active.numel() >= 2 else t.detach().std().clamp(min=1e-4)
                 t_j = t + (float(noise_std) * t_sd) * torch.randn_like(t)
-                # Preserve unit norm on embedding views (heuristic: dim >= 32)
                 if t.shape[-1] >= 32:
                     t_j = F.normalize(t_j, dim=-1)
+                t_j = torch.where(nonzero, t_j, torch.zeros_like(t))
                 proc_views.append(t_j)
             else:
                 proc_views.append(t)
@@ -246,7 +251,13 @@ class AttentiveStatsCFProjector(nn.Module):
         toks = toks + self.view_type_emb
         stats = self.att_stats(toks)
 
-        x_all = torch.cat([stats, *proc_views], dim=-1)
+        # Balance block L2 norms (1:1 energy across `stats` and each active direct view, keeping zero rows 0)
+        stats_bal = F.normalize(stats, dim=-1)
+        views_bal = [
+            torch.where(v.detach().norm(dim=-1, keepdim=True) > 1e-6, F.normalize(v, dim=-1), torch.zeros_like(v))
+            for v in proc_views
+        ]
+        x_all = torch.cat([stats_bal, *views_bal], dim=-1)
         delta = self.delta_mlp(self.in_drop(x_all))
         return F.normalize(base + self.delta_scale.clamp(0.0, 2.0) * delta, dim=-1)
 
@@ -304,7 +315,21 @@ def train_attentive_stats_cf_projector(
     p_prob = np.asarray(weights, dtype=np.float64)
     p_prob = p_prob / (p_prob.sum() + 1e-12)
     B = min(int(batch_size), max(32, len(pairs)))
-    opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=0.05)
+    decay_params: list[torch.nn.Parameter] = []
+    no_decay_params: list[torch.nn.Parameter] = []
+    for pname, p in model.named_parameters():
+        if not p.requires_grad:
+            continue
+        pl = pname.lower()
+        if p.ndim < 2 or "bias" in pl or "norm" in pl or "emb" in pl or "queries" in pl:
+            no_decay_params.append(p)
+        else:
+            decay_params.append(p)
+    param_groups = [
+        {"params": decay_params, "weight_decay": 0.05},
+        {"params": no_decay_params, "weight_decay": 0.0},
+    ]
+    opt = torch.optim.AdamW(param_groups, lr=lr)
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=lr, total_steps=steps, pct_start=0.12)
 
     model.train()
@@ -476,25 +501,45 @@ def combine_track_and_artist_coherence(
     tau: float = 0.0,
     scale_preserve: bool = True,
     variance_preserve: bool = False,
+    unseen_mask: np.ndarray | None = None,
 ) -> np.ndarray:
     """Combine track & LOO artist-centroid scores with optional smooth depth backoff `beta_eff(n) = beta*(1-exp(-n/tau))`.
 
     When `variance_preserve=True` (A03 / FM-2 fix), normalizes each track by exact analytical standard
     deviation `sqrt(1 + beta_eff^2 + 2 * beta_eff * rho_ta)` so 1-track underground artists and
     50-track mainstream artists share identical variance (zero popularity variance-inflation leakage).
+    When `unseen_mask` (`(N,)` or `(U, N)` bool) is provided, depth-bin stats and `rho_ta` are fit
+    strictly on unseen tracks.
     """
-    tz = zscore_rows(tr_scores)
+    def _zscore_masked(mat: np.ndarray, um: np.ndarray | None) -> np.ndarray:
+        if um is None:
+            return zscore_rows(mat)
+        arr = np.asarray(mat, dtype=np.float32)
+        um2 = np.broadcast_to(um[None, :] if um.ndim == 1 else um, arr.shape)
+        cnt = um2.sum(axis=1, keepdims=True)
+        out = zscore_rows(arr)
+        valid = cnt[:, 0] >= 2
+        if np.any(valid):
+            mv = um2[valid]
+            av = arr[valid].astype(np.float64)
+            cv = cnt[valid].astype(np.float64)
+            mu = np.where(mv, av, 0.0).sum(axis=1, keepdims=True) / cv
+            var = np.where(mv, (av - mu) ** 2, 0.0).sum(axis=1, keepdims=True) / cv
+            sd = np.sqrt(np.maximum(var, 0.0)) + 1e-6
+            out[valid] = ((av - mu) / sd).astype(np.float32)
+        return out
+
+    um_arr = np.asarray(unseen_mask, dtype=bool) if unseen_mask is not None else None
+    tz = _zscore_masked(tr_scores, um_arr)
     if beta <= 0.0:
         return tz.astype(np.float32)
     n_other = compute_artist_other_counts(track_artist_id)
     has_sib = n_other > 0.0
     if variance_preserve and np.any(has_sib):
         # Depth-conditioned variance normalization (`W1-BUG-2` / `FM-2` fix):
-        # Averaging `n_other` sibling tracks shrinks track noise and inflates `std(ar)` by up to
-        # 2.3x on deep mainstream artists (`16+` tracks). Standardize `ar_scores` per depth bucket
-        # BEFORE combining with `tz` via exact analytical std `sqrt(1 + b^2 + 2*b*rho_ta)` so every
-        # artist-depth bucket shares identical unit variance (zero depth-variance inflation!).
-        az = zscore_rows(ar_scores)
+        # Fit depth-bin stats strictly on unseen tracks (when `unseen_mask` is given) and cover
+        # all depth bins with >= 2 unseen items (never skip sparse bins < 8).
+        az = _zscore_masked(ar_scores, um_arr)
         depth_bins = (
             (n_other == 1.0),
             (n_other == 2.0),
@@ -503,24 +548,63 @@ def combine_track_and_artist_coherence(
             (n_other >= 16.0),
         )
         az_dn = az.copy()
+        U_mat, N_mat = az.shape
+        um2 = (
+            np.broadcast_to(um_arr[None, :] if um_arr.ndim == 1 else um_arr, (U_mat, N_mat))
+            if um_arr is not None
+            else None
+        )
         for bmask in depth_bins:
-            if int(bmask.sum()) >= 8:
-                sub = az[:, bmask]
+            b_idx = np.flatnonzero(bmask)
+            if len(b_idx) < 2:
+                continue
+            if um2 is None:
+                sub = az[:, b_idx]
                 sd_b = sub.std(axis=1, keepdims=True)
                 mu_b = sub.mean(axis=1, keepdims=True)
-                az_dn[:, bmask] = (sub - mu_b) / np.maximum(sd_b, 1e-4) + mu_b
+                az_dn[:, b_idx] = (sub - mu_b) / np.maximum(sd_b, 1e-4) + mu_b
+            else:
+                m_u = um2[:, b_idx]
+                cnt_u = m_u.sum(axis=1, keepdims=True)
+                valid_u = cnt_u[:, 0] >= 2
+                if np.any(valid_u):
+                    rows_v = np.flatnonzero(valid_u)
+                    sub_v = az[rows_v][:, b_idx].astype(np.float64)
+                    mv = m_u[rows_v]
+                    cv = cnt_u[rows_v].astype(np.float64)
+                    mu_v = np.where(mv, sub_v, 0.0).sum(axis=1, keepdims=True) / cv
+                    var_v = np.where(mv, (sub_v - mu_v) ** 2, 0.0).sum(axis=1, keepdims=True) / cv
+                    sd_v = np.sqrt(np.maximum(var_v, 0.0))
+                    az_dn[np.ix_(rows_v, b_idx)] = ((sub_v - mu_v) / np.maximum(sd_v, 1e-4) + mu_v).astype(np.float32)
 
         beta_eff = (
             float(beta) * (1.0 - np.exp(-n_other / float(tau)))
             if tau > 0.0
             else np.where(has_sib, float(beta), 0.0).astype(np.float32)
         )
-        tz_m = tz[:, has_sib]
-        az_m = az_dn[:, has_sib]
-        tz_mc = tz_m - tz_m.mean(axis=1, keepdims=True)
-        az_mc = az_m - az_m.mean(axis=1, keepdims=True)
-        denom = np.sqrt((tz_mc * tz_mc).sum(axis=1) * (az_mc * az_mc).sum(axis=1)) + 1e-6
-        rho_ta = np.clip((tz_mc * az_mc).sum(axis=1) / denom, -0.5, 0.99).astype(np.float32)
+        if um2 is None:
+            tz_m = tz[:, has_sib]
+            az_m = az_dn[:, has_sib]
+            tz_mc = tz_m - tz_m.mean(axis=1, keepdims=True)
+            az_mc = az_m - az_m.mean(axis=1, keepdims=True)
+            denom = np.sqrt((tz_mc * tz_mc).sum(axis=1) * (az_mc * az_mc).sum(axis=1)) + 1e-6
+            rho_ta = np.clip((tz_mc * az_mc).sum(axis=1) / denom, -0.5, 0.99).astype(np.float32)
+        else:
+            sib_m = um2 & has_sib[None, :]
+            cnt_s = sib_m.sum(axis=1, keepdims=True)
+            rho_ta = np.zeros(U_mat, dtype=np.float32)
+            valid_s = cnt_s[:, 0] >= 2
+            if np.any(valid_s):
+                ms = sib_m[valid_s]
+                cs = cnt_s[valid_s].astype(np.float64)
+                tz_v = tz[valid_s].astype(np.float64)
+                az_v = az_dn[valid_s].astype(np.float64)
+                mu_tz = np.where(ms, tz_v, 0.0).sum(axis=1, keepdims=True) / cs
+                mu_az = np.where(ms, az_v, 0.0).sum(axis=1, keepdims=True) / cs
+                dz = np.where(ms, tz_v - mu_tz, 0.0)
+                da = np.where(ms, az_v - mu_az, 0.0)
+                denom = np.sqrt((dz * dz).sum(axis=1) * (da * da).sum(axis=1)) + 1e-6
+                rho_ta[valid_s] = np.clip((dz * da).sum(axis=1) / denom, -0.5, 0.99).astype(np.float32)
         b_row = beta_eff[None, :]
         std_eff = np.sqrt(np.maximum(1.0 + b_row * b_row + 2.0 * b_row * rho_ta[:, None], 1e-6))
         comb = (tz + b_row * az_dn) / std_eff
@@ -664,8 +748,15 @@ def solve_eb_ridge_weights_fast(
 
     arts_all = np.asarray(track_artist_id, dtype=np.int64)
     use_adaptive = v3_cfg is not None and v3_cfg.adaptive_shrinkage
-    neg_alpha = float(v3_cfg.neg_ridge_alpha) if v3_cfg is not None else 0.0
-    neg_target = float(v3_cfg.neg_ridge_target) if v3_cfg is not None else 0.0
+    if v3_cfg is not None:
+        neg_alpha = float(v3_cfg.neg_ridge_alpha)
+        neg_target = float(v3_cfg.neg_ridge_target)
+    elif user_neg_items is not None:
+        neg_alpha = float(UnifiedV3Config.neg_ridge_alpha)
+        neg_target = float(UnifiedV3Config.neg_ridge_target)
+    else:
+        neg_alpha = 0.0
+        neg_target = 0.0
 
     # 1. Precompute normalized positive weights `wr` and effective params per user (vectorized artist dedup!)
     wr_list: list[np.ndarray | None] = [None] * U
@@ -1041,16 +1132,16 @@ def _score_one_view_unified(
                         out_loc[ui] = res_loc
 
                     if out_csls is not None:
-                        # Exact two-sided CSLS (RET-04): 2*sim(i, j) - alpha*r_tr(i) - alpha*r_ev(j).
-                        # r_tr(i) varies across history rows so it directly affects top-k selection;
-                        # r_ev(j) is constant across rows so subtracting after weighted mean is exact.
+                        # Exact two-sided CSLS (RET-04) on 1x cosine scale:
+                        # sim(i, j) - 0.5 * alpha * r_tr(i) - 0.5 * alpha * r_ev(j) - neg_pen
+                        # keeping `sim_t`, `csls_alpha`, and `neg_pen` on consistent 1x scale.
                         if rh_tr_t is not None:
-                            sim_c = 2.0 * sim_t - float(spec.csls_alpha) * rh_tr_t[idxs].unsqueeze(1)
+                            sim_c = sim_t - (0.5 * float(spec.csls_alpha)) * rh_tr_t[idxs].unsqueeze(1)
                             res_csls = _topk_weighted_mean(sim_c, wb_t, L)
                         else:
                             res_csls = _topk_weighted_mean(sim_t, wb_t, L)
                         if csls_shift_np is not None:
-                            res_csls = res_csls - csls_shift_np
+                            res_csls = res_csls - 0.5 * csls_shift_np
                         if neg_pen is not None:
                             res_csls = res_csls - neg_pen
                         out_csls[ui] = res_csls
@@ -1085,36 +1176,70 @@ class EigenRhythmUnifiedV3:
             raise ValueError("EigenRhythmUnifiedV3 requires at least one UnifiedViewSpec")
         self.views = views
         self.cfg = cfg or UnifiedV3Config()
-        self._loo_cache: dict[str, np.ndarray] = {}
-        self._loo_rhub_cache: dict[str, np.ndarray] = {}
+        self._loo_cache: dict[tuple[str, int, bytes], np.ndarray] = {}
+        self._loo_rhub_cache: dict[tuple[str, int, bytes], np.ndarray] = {}
+
+    @staticmethod
+    def _artist_key(spec_name: str, track_artist_id: np.ndarray | None) -> tuple[str, int, bytes]:
+        if track_artist_id is None:
+            return (spec_name, -1, b"")
+        a = np.ascontiguousarray(track_artist_id, dtype=np.int64)
+        return (spec_name, int(a.size), hashlib.blake2b(a.tobytes(), digest_size=8).digest())
 
     def _get_loo_emb(self, spec: UnifiedViewSpec, track_artist_id: np.ndarray) -> np.ndarray:
-        if spec.name not in self._loo_cache:
+        ck = self._artist_key(spec.name, track_artist_id)
+        if ck not in self._loo_cache:
             loo_e, _ = make_loo_artist_embeddings(spec.emb, track_artist_id)
-            self._loo_cache[spec.name] = loo_e
-        return self._loo_cache[spec.name]
+            self._loo_cache[ck] = loo_e
+        return self._loo_cache[ck]
 
     @torch.no_grad()
-    def _get_loo_rhub(self, spec: UnifiedViewSpec, loo_e: np.ndarray, k: int = 20) -> np.ndarray | None:
+    def _get_loo_rhub(
+        self,
+        spec: UnifiedViewSpec,
+        loo_e: np.ndarray,
+        track_artist_id: np.ndarray | None = None,
+        k: int = 20,
+    ) -> np.ndarray | None:
         if spec.r_hub is None:
             return None
-        if spec.name not in self._loo_rhub_cache:
+        ck = self._artist_key(spec.name, track_artist_id)
+        if ck not in self._loo_rhub_cache:
             N = loo_e.shape[0]
             if N <= 1:
-                self._loo_rhub_cache[spec.name] = np.zeros(N, dtype=np.float32)
+                self._loo_rhub_cache[ck] = np.zeros(N, dtype=np.float32)
             else:
                 kk = min(k, N - 1)
                 Q = torch.from_numpy(np.ascontiguousarray(loo_e, dtype=np.float32))
                 K_mat = torch.from_numpy(np.ascontiguousarray(spec.emb, dtype=np.float32))
+                arts_t = (
+                    torch.from_numpy(np.ascontiguousarray(track_artist_id, dtype=np.int64))
+                    if track_artist_id is not None and len(track_artist_id) == N
+                    else None
+                )
                 r = np.zeros(N, dtype=np.float32)
                 for i0 in range(0, N, 1024):
                     i1 = min(N, i0 + 1024)
                     sim = Q[i0:i1] @ K_mat.T
-                    rows = torch.arange(i1 - i0)
-                    sim[rows, rows + i0] = -1e9
-                    r[i0:i1] = torch.topk(sim, kk, dim=1, sorted=False).values.mean(dim=1).numpy()
-                self._loo_rhub_cache[spec.name] = r
-        return self._loo_rhub_cache[spec.name]
+                    if arts_t is not None:
+                        same_art = arts_t[i0:i1, None] == arts_t[None, :]
+                        sim = sim.masked_fill(same_art, -1e9)
+                        valid_cnt = (~same_art).sum(dim=1)
+                        if int(valid_cnt.min().item()) >= kk:
+                            r[i0:i1] = torch.topk(sim, kk, dim=1, sorted=False).values.mean(dim=1).numpy()
+                        else:
+                            for ri in range(i1 - i0):
+                                vc = int(valid_cnt[ri].item())
+                                if vc > 0:
+                                    r[i0 + ri] = float(torch.topk(sim[ri], min(kk, vc), sorted=False).values.mean().item())
+                                else:
+                                    r[i0 + ri] = 0.0
+                    else:
+                        rows = torch.arange(i1 - i0)
+                        sim[rows, rows + i0] = -1e9
+                        r[i0:i1] = torch.topk(sim, kk, dim=1, sorted=False).values.mean(dim=1).numpy()
+                self._loo_rhub_cache[ck] = r
+        return self._loo_rhub_cache[ck]
 
     def score_components(
         self,
@@ -1150,7 +1275,7 @@ class EigenRhythmUnifiedV3:
 
             if compute_artist_coherence and art_tot is not None:
                 loo_e = self._get_loo_emb(spec, track_artist_id)
-                loo_rhub = self._get_loo_rhub(spec, loo_e) if spec.w_csls > 0.0 else None
+                loo_rhub = self._get_loo_rhub(spec, loo_e, track_artist_id) if spec.w_csls > 0.0 else None
                 # Reuse exact solved Ridge weights W_cached when scoring LOO artist audio centroids!
                 asr, asl, asc = _score_one_view_unified(
                     spec, user_items, user_recs, track_artist_id, self.cfg,
@@ -1204,6 +1329,18 @@ class EigenRhythmUnifiedV3:
             user_neg_items=user_neg_items,
         )
         if beta > 0.0 and ar_sc is not None:
+            unseen_mask: np.ndarray | None = None
+            if self.cfg.artist_coherence_variance_preserve and len(user_items) > 0:
+                arts_arr = np.asarray(track_artist_id, dtype=np.int64)
+                N_cat = len(arts_arr)
+                unseen_mask = np.ones((len(user_items), N_cat), dtype=bool)
+                n_art = int(arts_arr.max()) + 1 if N_cat > 0 else 0
+                for ui, (idxs, _w) in enumerate(user_items):
+                    if len(idxs) > 0 and n_art > 0:
+                        seen_a = arts_arr[np.asarray(idxs, dtype=np.int64)]
+                        sm = np.zeros(n_art, dtype=bool)
+                        sm[seen_a[(seen_a >= 0) & (seen_a < n_art)]] = True
+                        unseen_mask[ui] = ~sm[arts_arr]
             out = combine_track_and_artist_coherence(
                 tr_sc,
                 ar_sc,
@@ -1212,6 +1349,7 @@ class EigenRhythmUnifiedV3:
                 tau=tau,
                 scale_preserve=self.cfg.artist_coherence_scale_preserve,
                 variance_preserve=self.cfg.artist_coherence_variance_preserve,
+                unseen_mask=unseen_mask,
             )
         else:
             # Always z-score when beta == 0 so known_artist_boost / known_track_boost share the

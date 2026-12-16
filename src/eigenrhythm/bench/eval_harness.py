@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
 import numpy as np
+import scipy.sparse as sp
 from scipy.optimize import minimize, minimize_scalar, nnls
 import torch
 from torch import nn
@@ -23,8 +24,8 @@ from torch import nn
 from eigenrhythm.bench.bench_1k_p6 import MACRO_GENRES, load_catalog_meta_and_genres, sample_stratified_1k_users
 from eigenrhythm.bench.eval_suite import bootstrap_ci, fast_roc_auc
 from eigenrhythm.bench.fast_eval import (
-    compute_top_k_diversity, fast_rank_subset, fast_rank_subset_artist_capped,
-    ips_debiased_ndcg_at_k, load_fast_pack,
+    canonicalize_entity_artist_ids, compute_top_k_diversity,
+    fast_rank_subset_artist_capped, ips_debiased_ndcg_at_k, load_fast_pack,
 )
 from eigenrhythm.bench.personal_p6f import build_universe_readonly, connect_readonly
 from eigenrhythm.bench.underground_1k.evaluate import (
@@ -113,17 +114,81 @@ class Stage2RankerPlugin:
 
 # --- 2. Four Mandatory Pre-Leaderboard Hard Gates (`run_hard_gates`) ---
 
+def _corrupt_slice(sl: np.ndarray, rng: np.random.Generator) -> np.ndarray:
+    if np.issubdtype(sl.dtype, np.floating):
+        return (-5.0 * sl + 3.0 + rng.normal(scale=2.0, size=sl.shape)).astype(sl.dtype)
+    if np.issubdtype(sl.dtype, np.integer):
+        return (sl + 777).astype(sl.dtype)
+    if sl.dtype == np.bool_:
+        return ~sl
+    return sl
+
+
+def _corrupt_ndarray(arr: np.ndarray, mask: np.ndarray, rng: np.random.Generator) -> np.ndarray:
+    out = arr.copy()
+    m_len = len(mask)
+    if not np.any(mask) or out.ndim == 0:
+        return out
+    match0 = out.shape[0] == m_len
+    match1 = out.ndim >= 2 and out.shape[1] == m_len
+    if match0 and match1:
+        out[mask] = _corrupt_slice(out[mask], rng)
+        sub = out[~mask]
+        sub[:, mask] = _corrupt_slice(sub[:, mask], rng)
+        out[~mask] = sub
+    elif match0:
+        out[mask] = _corrupt_slice(out[mask], rng)
+    elif match1:
+        out[:, mask] = _corrupt_slice(out[:, mask], rng)
+    return out
+
+
 def _corrupt_held(obj: Any, mask: np.ndarray, rng: np.random.Generator) -> Any:
     if isinstance(obj, np.ndarray):
-        arr = obj.copy()
-        if arr.ndim >= 1 and arr.shape[0] == len(mask) and np.any(mask):
-            if np.issubdtype(arr.dtype, np.floating):
-                arr[mask] = (-5.0 * arr[mask] + 3.0 + rng.normal(scale=2.0, size=arr[mask].shape)).astype(arr.dtype)
-            elif np.issubdtype(arr.dtype, np.integer):
-                arr[mask] = arr[mask] + 777
-            elif arr.dtype == np.bool_:
-                arr[mask] = ~arr[mask]
-        return arr
+        return _corrupt_ndarray(obj, mask, rng)
+    if isinstance(obj, torch.Tensor):
+        arr = _corrupt_ndarray(obj.detach().cpu().numpy(), mask, rng)
+        out_t = torch.as_tensor(arr, dtype=obj.dtype, device=obj.device)
+        if obj.requires_grad:
+            out_t = out_t.requires_grad_(True)
+        return out_t
+    if sp.issparse(obj):
+        m_len = len(mask)
+        coo = obj.tocoo(copy=True)
+        match0 = coo.shape[0] == m_len
+        match1 = coo.ndim == 2 and coo.shape[1] == m_len
+        if (match0 or match1) and np.any(mask):
+            hit = np.zeros(coo.nnz, dtype=bool)
+            if match0:
+                hit |= mask[coo.row]
+            if match1:
+                hit |= mask[coo.col]
+            if np.any(hit):
+                coo.data[hit] = _corrupt_slice(coo.data[hit], rng)
+            else:
+                held_idx = np.flatnonzero(mask)
+                n_add = min(len(held_idx), 32)
+                if match0 and coo.shape[1] > 0:
+                    new_r = held_idx[:n_add]
+                    new_c = rng.integers(0, coo.shape[1], size=n_add)
+                elif match1 and coo.shape[0] > 0:
+                    new_c = held_idx[:n_add]
+                    new_r = rng.integers(0, coo.shape[0], size=n_add)
+                else:
+                    new_r = np.zeros(0, dtype=np.int64)
+                    new_c = np.zeros(0, dtype=np.int64)
+                if len(new_r) > 0:
+                    zeros = np.zeros(len(new_r), dtype=coo.dtype)
+                    new_v = _corrupt_slice(zeros, rng)
+                    coo = sp.coo_matrix(
+                        (
+                            np.concatenate([coo.data, new_v]),
+                            (np.concatenate([coo.row, new_r]), np.concatenate([coo.col, new_c])),
+                        ),
+                        shape=coo.shape,
+                        dtype=coo.dtype,
+                    )
+        return coo.asformat(obj.format)
     if isinstance(obj, dict):
         return {k: _corrupt_held(v, mask, rng) for k, v in obj.items()}
     return type(obj)(_corrupt_held(v, mask, rng) for v in obj) if isinstance(obj, (list, tuple)) else copy.deepcopy(obj)
@@ -131,17 +196,37 @@ def _corrupt_held(obj: Any, mask: np.ndarray, rng: np.random.Generator) -> Any:
 
 def _artifact_max_diff(a: Any, b: Any, mask: np.ndarray) -> float:
     if isinstance(a, dict) and isinstance(b, dict):
-        return max((_artifact_max_diff(a[k], b[k], mask) for k in set(a) | set(b)), default=0.0)
+        if set(a) != set(b):
+            raise HardGateViolation(f"Gate 1 (zero_leakage) FAILED: mismatched artifact keys {sorted(a)} vs {sorted(b)}")
+        return max((_artifact_max_diff(a[k], b[k], mask) for k in a), default=0.0)
     if isinstance(a, (list, tuple)) and isinstance(b, (list, tuple)):
+        if len(a) != len(b):
+            raise HardGateViolation(f"Gate 1 (zero_leakage) FAILED: mismatched sequence lengths {len(a)} vs {len(b)}")
         return max((_artifact_max_diff(x, y, mask) for x, y in zip(a, b)), default=0.0)
+    keep = ~mask
+    if sp.issparse(a) or sp.issparse(b):
+        if not (sp.issparse(a) and sp.issparse(b)) or a.shape != b.shape:
+            raise HardGateViolation("Gate 1 (zero_leakage) FAILED: sparse/dense artifact mismatch")
+        sa, sb = a.tocsr(), b.tocsr()
+        if sa.shape[0] == len(mask):
+            sa, sb = sa[keep], sb[keep]
+        if sa.ndim == 2 and sa.shape[1] == len(mask):
+            sa, sb = sa[:, keep], sb[:, keep]
+        if not (np.all(np.isfinite(sa.data)) and np.all(np.isfinite(sb.data))):
+            raise HardGateViolation("Gate 1 (zero_leakage) FAILED: non-finite values in sparse artifact")
+        diff = (sa - sb).tocoo()
+        return float(np.max(np.abs(diff.data))) if diff.nnz > 0 else 0.0
+    if isinstance(a, torch.Tensor):
+        a = a.detach().cpu().numpy()
+    if isinstance(b, torch.Tensor):
+        b = b.detach().cpu().numpy()
     xa, xb = np.asarray(a, dtype=np.float64), np.asarray(b, dtype=np.float64)
     if xa.shape != xb.shape or not (np.all(np.isfinite(xa)) and np.all(np.isfinite(xb))):
         raise HardGateViolation(f"Gate 1 (zero_leakage) FAILED: invalid/mismatched artifacts {xa.shape} vs {xb.shape}")
-    keep = ~mask
     if xa.ndim >= 1 and xa.shape[0] == len(mask):
         xa, xb = xa[keep], xb[keep]
-        if xa.ndim >= 2 and xa.shape[1] == len(mask):
-            xa, xb = xa[:, keep], xb[:, keep]
+    if xa.ndim >= 2 and xa.shape[1] == len(mask):
+        xa, xb = xa[:, keep], xb[:, keep]
     return float(np.max(np.abs(xa - xb))) if xa.size > 0 else 0.0
 
 
@@ -177,19 +262,35 @@ def assert_depth_variance_flat(
         eff_hi = max(1, int(np.quantile(n_other[n_other > 0.0], 0.90)))
     m0, m_hi = (n_other == 0.0), (n_other >= float(eff_hi))
     if unseen_masks is None:
-        v0, v_hi = sc[:, m0].ravel(), sc[:, m_hi].ravel()
+        sc_c = sc - sc.mean(axis=1, keepdims=True)
+        v0, v_hi = sc_c[:, m0].ravel(), sc_c[:, m_hi].ravel()
     elif isinstance(unseen_masks, np.ndarray):
         um = unseen_masks.astype(bool)
-        um2 = um[None, :] if um.ndim == 1 else um
-        v0, v_hi = sc[np.broadcast_to(um2 & m0[None, :], sc.shape)], sc[np.broadcast_to(um2 & m_hi[None, :], sc.shape)]
+        um2 = np.broadcast_to(um[None, :] if um.ndim == 1 else um, sc.shape)
+        cnt = um2.sum(axis=1, keepdims=True)
+        mu = np.where(cnt > 0, np.where(um2, sc, 0.0).sum(axis=1, keepdims=True) / np.maximum(cnt, 1), 0.0)
+        sc_c = sc - mu
+        v0, v_hi = sc_c[um2 & m0[None, :]], sc_c[um2 & m_hi[None, :]]
     else:
         pools = [np.asarray(p, dtype=np.int64) for p in unseen_masks]
-        v0 = np.concatenate([sc[ui, p[m0[p]]] for ui, p in enumerate(pools)]) if pools else np.zeros(0)
-        v_hi = np.concatenate([sc[ui, p[m_hi[p]]] for ui, p in enumerate(pools)]) if pools else np.zeros(0)
+        v0_parts: list[np.ndarray] = []
+        vhi_parts: list[np.ndarray] = []
+        for ui, p in enumerate(pools):
+            if len(p) == 0:
+                continue
+            mu_u = float(sc[ui, p].mean())
+            p0 = p[m0[p]]
+            phi = p[m_hi[p]]
+            if len(p0) > 0:
+                v0_parts.append(sc[ui, p0] - mu_u)
+            if len(phi) > 0:
+                vhi_parts.append(sc[ui, phi] - mu_u)
+        v0 = np.concatenate(v0_parts) if v0_parts else np.zeros(0)
+        v_hi = np.concatenate(vhi_parts) if vhi_parts else np.zeros(0)
     if len(v0) < 2 or len(v_hi) < 2:
         raise HardGateViolation(f"Gate 2 (depth_variance_flat) FAILED: insufficient unseen items (d==0: {len(v0)}, d>={eff_hi}: {len(v_hi)})")
     sd0, sd_hi = float(v0.std()), float(v_hi.std())
-    if sd0 <= 1e-8 or (sd_hi / sd0) > float(max_ratio):
+    if not (math.isfinite(sd0) and math.isfinite(sd_hi)) or sd0 <= 1e-8 or (sd_hi / sd0) > float(max_ratio):
         raise HardGateViolation(f"Gate 2 (depth_variance_flat) FAILED: unseen std(d>={eff_hi})/std(d==0) = {sd_hi / max(sd0, 1e-12):.4f} > {max_ratio:.4f}")
     return {"passed": True, "ratio": round(sd_hi / sd0, 5), "std_d0": round(sd0, 5), "std_d_high": round(sd_hi, 5), "high_depth_min": eff_hi, "max_ratio": float(max_ratio)}
 
@@ -202,22 +303,37 @@ def assert_beats_placebo_and_null(
     min_delta: float = 1e-4, null_chance: float | None = None, null_tol: float = 0.08, allow_tie_baseline: bool = False,
 ) -> dict[str, Any]:
     """Gate 3: Rejects `param=0` placebos, label-shuffle leakage, and confounded steering controls."""
-    cand, base = float(candidate_score), float(baseline_score)
-    if not allow_tie_baseline and (cand - base) <= float(min_delta):
-        raise HardGateViolation(f"Gate 3 (beats_placebo_and_null) FAILED: candidate {cand:.5f} <= baseline {base:.5f} + {min_delta:.5f}")
+    cand, base, md = float(candidate_score), float(baseline_score), float(min_delta)
+    if not (math.isfinite(cand) and math.isfinite(base) and math.isfinite(md)):
+        raise HardGateViolation(f"Gate 3 (beats_placebo_and_null) FAILED: non-finite score(s) candidate={cand}, baseline={base}, min_delta={md}")
+    if not allow_tie_baseline and (cand - base) <= md:
+        raise HardGateViolation(f"Gate 3 (beats_placebo_and_null) FAILED: candidate {cand:.5f} <= baseline {base:.5f} + {md:.5f}")
     p_val = float(placebo_fn()) if placebo_fn is not None else (float(placebo_score) if placebo_score is not None else None)
     r_val = float(random_steer_fn()) if random_steer_fn is not None else (float(random_steer_score) if random_steer_score is not None else None)
     raw_null = null_fn() if null_fn is not None else null_scores
-    n_mean = float(np.mean(np.atleast_1d(np.asarray(raw_null, dtype=np.float64)))) if raw_null is not None else None
+    if p_val is not None and not math.isfinite(p_val):
+        raise HardGateViolation(f"Gate 3 (beats_placebo_and_null) FAILED: non-finite placebo_score={p_val}")
+    if r_val is not None and not math.isfinite(r_val):
+        raise HardGateViolation(f"Gate 3 (beats_placebo_and_null) FAILED: non-finite random_steer_score={r_val}")
+    n_mean: float | None = None
+    if raw_null is not None:
+        null_arr = np.atleast_1d(np.asarray(raw_null, dtype=np.float64))
+        if null_arr.size == 0 or not np.all(np.isfinite(null_arr)):
+            raise HardGateViolation("Gate 3 (beats_placebo_and_null) FAILED: empty or non-finite null_scores")
+        n_mean = float(np.mean(null_arr))
     if p_val is None and n_mean is None and r_val is None:
         raise HardGateViolation("Gate 3 (beats_placebo_and_null) FAILED: at least one control (placebo/null/random_steer) is required")
-    if p_val is not None and p_val >= cand - float(min_delta):
+    if p_val is not None and p_val >= cand - md:
         raise HardGateViolation(f"Gate 3 (beats_placebo_and_null) FAILED: param=0 placebo ({p_val:.5f}) matched/beat candidate ({cand:.5f})")
-    if n_mean is not None and n_mean >= cand - float(min_delta):
+    if n_mean is not None and n_mean >= cand - md:
         raise HardGateViolation(f"Gate 3 (beats_placebo_and_null) FAILED: label-shuffle null ({n_mean:.5f}) matched/beat candidate ({cand:.5f})")
-    if n_mean is not None and null_chance is not None and abs(n_mean - float(null_chance)) > float(null_tol):
-        raise HardGateViolation(f"Gate 3 (beats_placebo_and_null) FAILED: null ({n_mean:.5f}) outside chance {null_chance:.5f} +/- {null_tol:.5f}")
-    if r_val is not None and r_val >= cand - float(min_delta):
+    if n_mean is not None and null_chance is not None:
+        nc, nt = float(null_chance), float(null_tol)
+        if not (math.isfinite(nc) and math.isfinite(nt)):
+            raise HardGateViolation("Gate 3 (beats_placebo_and_null) FAILED: non-finite null_chance or null_tol")
+        if abs(n_mean - nc) > nt:
+            raise HardGateViolation(f"Gate 3 (beats_placebo_and_null) FAILED: null ({n_mean:.5f}) outside chance {nc:.5f} +/- {nt:.5f}")
+    if r_val is not None and r_val >= cand - md:
         raise HardGateViolation(f"Gate 3 (beats_placebo_and_null) FAILED: random-subset steering ({r_val:.5f}) matched/beat candidate ({cand:.5f})")
     return {
         "passed": True, "candidate_delta": round(cand - base, 5),
@@ -257,16 +373,23 @@ def assert_neural_health(
             raise HardGateViolation("Gate 4 (neural_health) FAILED: non-finite value in extra_grads")
         ex_dead_frac = sum(int((g == 0.0).sum().item()) for g in g_list) / float(max(sum(int(g.numel()) for g in g_list), 1))
     worst_dead = max(unconn_frac, dead_e_frac, ex_dead_frac)
-    if worst_dead >= float(max_dead_grad_frac):
-        raise HardGateViolation(f"Gate 4 (neural_health) FAILED: dead_grad_frac={worst_dead:.4f} >= {max_dead_grad_frac:.4f} (unconnected={unconn_names[:5]})")
+    max_dg, min_cu = float(max_dead_grad_frac), float(min_codebook_util)
+    if not (math.isfinite(max_dg) and math.isfinite(min_cu)):
+        raise HardGateViolation("Gate 4 (neural_health) FAILED: non-finite threshold(s)")
+    if not math.isfinite(worst_dead) or worst_dead >= max_dg:
+        raise HardGateViolation(f"Gate 4 (neural_health) FAILED: dead_grad_frac={worst_dead:.4f} >= {max_dg:.4f} (unconnected={unconn_names[:5]})")
     util_val: float | None = float(codebook_util) if codebook_util is not None else None
+    if util_val is not None and not math.isfinite(util_val):
+        raise HardGateViolation(f"Gate 4 (neural_health) FAILED: non-finite codebook_util={util_val}")
     if util_val is None and codebook_indices is not None:
         if codebook_size is None or int(codebook_size) <= 0:
             raise HardGateViolation("Gate 4 (neural_health) FAILED: codebook_size > 0 required with codebook_indices")
         idx_np = codebook_indices.detach().cpu().numpy() if isinstance(codebook_indices, torch.Tensor) else np.asarray(codebook_indices)
+        if idx_np.size == 0 or (np.issubdtype(idx_np.dtype, np.floating) and not np.all(np.isfinite(idx_np))):
+            raise HardGateViolation("Gate 4 (neural_health) FAILED: empty or non-finite codebook_indices")
         util_val = len(np.unique(idx_np)) / float(codebook_size)
-    if util_val is not None and util_val <= float(min_codebook_util):
-        raise HardGateViolation(f"Gate 4 (neural_health) FAILED: codebook util {100.0 * util_val:.2f}% <= {100.0 * min_codebook_util:.1f}%")
+    if util_val is not None and (not math.isfinite(util_val) or util_val <= min_cu):
+        raise HardGateViolation(f"Gate 4 (neural_health) FAILED: codebook util {100.0 * util_val:.2f}% <= {100.0 * min_cu:.1f}%")
     return {"passed": True, "unconnected_tensor_frac": round(unconn_frac, 5), "dead_elem_frac": round(dead_e_frac, 5), "extra_dead_frac": round(ex_dead_frac, 5), "codebook_util": round(util_val, 5) if util_val is not None else None}
 
 
@@ -290,8 +413,25 @@ def run_hard_gates(
 
 # --- 3. Unified Benchmark Loaders & Evaluators (`p6`, `ug1k`, `5-fold`, `library.db` ro) ---
 
-def _rank_top(scores_1d: np.ndarray, pool: np.ndarray, arts: np.ndarray, top_k: int, cap: int | None) -> np.ndarray:
-    return fast_rank_subset_artist_capped(scores_1d, pool, arts, top_k=top_k, max_per_artist=cap) if (cap and cap > 0) else fast_rank_subset(scores_1d, pool, top_k=top_k)
+def _rank_top(
+    scores_1d: np.ndarray,
+    pool: np.ndarray,
+    arts: np.ndarray,
+    top_k: int,
+    cap: int | None,
+    *,
+    tiebreak_zeros: bool = True,
+    seed: int = 0,
+) -> np.ndarray:
+    return fast_rank_subset_artist_capped(
+        scores_1d,
+        pool,
+        arts,
+        top_k=top_k,
+        max_per_artist=cap,
+        tiebreak_zeros=tiebreak_zeros,
+        seed=seed,
+    )
 
 
 def _unseen_pools(seen_per_user: Sequence[Sequence[int]], arts: np.ndarray) -> list[np.ndarray]:
@@ -320,13 +460,32 @@ def _resolve_full_scores(raw: np.ndarray, eval_ctx: dict[str, Any], *, alpha: fl
     return np.asarray(raw, dtype=np.float32)
 
 
-def load_p6_context(data_dir: Path | None = None) -> dict[str, Any]:
+def load_p6_context(
+    data_dir: Path | None = None,
+    *,
+    track_artist_id_override: np.ndarray | None = None,
+) -> dict[str, Any]:
     """Load read-only `bench_p6` context from cached `data/bench_p6` & `data/phase8_wave2`."""
     dd = resolve_data_dir(data_dir)
     bdir, w1, w2 = dd / "bench_p6", dd / "phase8_wave1", dd / "phase8_wave2"
     pack = load_fast_pack(bdir / "fast_pack_p6f.npz")
-    eval_users, _, _ = sample_stratified_1k_users(bdir / "external_lb_100k.npz", pack.held_r6_indices, seed=2026)
-    _, _, track_dom_genre = load_catalog_meta_and_genres(bdir)
+    cat_meta, _, track_dom_genre = load_catalog_meta_and_genres(bdir)
+    if track_artist_id_override is not None:
+        arts = np.asarray(track_artist_id_override, dtype=np.int64)
+    elif len(cat_meta) == len(pack.track_artist_id):
+        arts = canonicalize_entity_artist_ids(
+            np.asarray(pack.track_artist_id, dtype=np.int64),
+            artist_mbids=[m.get("artist_mbid") for m in cat_meta],
+            deezer_track_ids=[m.get("deezer_track_id") for m in cat_meta],
+        )
+    else:
+        arts = np.asarray(pack.track_artist_id, dtype=np.int64)
+    eval_users, _, _ = sample_stratified_1k_users(
+        bdir / "external_lb_100k.npz",
+        pack.held_r6_indices,
+        seed=2026,
+        track_artist_id_override=arts,
+    )
     with np.load(bdir / "bench_1k_cache" / "ext_lb_train_40k.npz", allow_pickle=False) as d:
         pop_p6, plays_p6 = np.asarray(d["train_user_pop"], dtype=np.float64), np.asarray(d["train_play_sum"], dtype=np.float64)
     with np.load(w1 / "cache_p6_views.npz", allow_pickle=False) as vp6:
@@ -334,7 +493,7 @@ def load_p6_context(data_dir: Path | None = None) -> dict[str, Any]:
         neutral /= np.linalg.norm(neutral, axis=1, keepdims=True) + 1e-8
     s1, s2 = dict(np.load(w2 / "p6_s1_cache.npz", allow_pickle=False)), dict(np.load(w2 / "p6_s2_cache.npz", allow_pickle=False))
     return {
-        "arts": pack.track_artist_id, "eval_users": eval_users, "plays_p6": plays_p6,
+        "arts": arts, "eval_users": eval_users, "plays_p6": plays_p6,
         "lt_mask": pop_p6 <= float(np.median(pop_p6[pop_p6 > 0])), "neutral_emb": neutral,
         "track_dom_genre": track_dom_genre, "held_r6": pack.held_r6_indices,
         "base_scores": s1["base_s1_eval"], "cand_indices": s2["C_te"], "X": s2["X_te"], "cand_arts": s2["A_te"],
@@ -361,7 +520,7 @@ def eval_bench_p6(
     exposure, n_genres = np.zeros(sc_cold.shape[1], dtype=np.int64), len(MACRO_GENRES)
     for ui, u in enumerate(eval_users):
         cand, tgts = unseen_pools[ui], u["c_test_tracks"]
-        top20 = _rank_top(sc_cold[ui], cand, arts, 20, cap)
+        top20 = _rank_top(sc_cold[ui], cand, arts, 20, cap, seed=ui)
         np.add.at(exposure, top20[:20], 1)
         rm = extended_rank_metrics(top20, tgts)
         pm = np.isin(cand, np.fromiter(tgts, dtype=np.int64, count=len(tgts)))
@@ -378,11 +537,11 @@ def eval_bench_p6(
         by_bkt.setdefault(u["activity_bucket"], []).append(rm["ndcg@20"])
         lt_t = {t for t in tgts if lt_mask[t]}
         if lt_t:
-            m["lt"].append(extended_rank_metrics(_rank_top(sc_cold[ui], cand[lt_mask[cand]], arts, 20, cap), lt_t)["ndcg@20"])
+            m["lt"].append(extended_rank_metrics(_rank_top(sc_cold[ui], cand[lt_mask[cand]], arts, 20, cap, seed=ui * 37 + 1), lt_t)["ndcg@20"])
         if u.get("c_sticky_test_tracks"):
             sticky_nd.append(extended_rank_metrics(top20, u["c_sticky_test_tracks"])["ndcg@20"])
         if sc_r6 is not None and held_r6 is not None and u.get("r6_test_tracks"):
-            r6_nd.append(extended_rank_metrics(_rank_top(sc_r6[ui], held_r6, arts, 20, cap), u["r6_test_tracks"])["ndcg@20"])
+            r6_nd.append(extended_rank_metrics(_rank_top(sc_r6[ui], held_r6, arts, 20, cap, seed=ui * 43 + 2), u["r6_test_tracks"])["ndcg@20"])
     out = {
         "model": plugin.name, "benchmark": "bench_p6", "cap": cap,
         "cold_ndcg@20": bootstrap_ci(m["ndcg"], n_boot=n_boot),
@@ -392,8 +551,12 @@ def eval_bench_p6(
         "ips_cold_ndcg@20": round(float(np.mean(m["ips"])), 5),
         "long_tail_ndcg@20": round(float(np.mean(m["lt"])), 5) if m["lt"] else None,
         "r6_ndcg@20": round(float(np.mean(r6_nd)), 5) if r6_nd else None,
-        "roc_auc": round(float(np.mean(m["auc"])), 5), "unique_artists@20": round(float(np.mean(m["ua"])), 3),
-        "ild@20": round(float(np.mean(m["ild"])), 5), "coverage@20": round(float(np.mean(exposure > 0)), 5),
+        "roc_auc": round(float(np.mean(m["auc"])), 5),
+        "pr_auc": round(float(np.mean(m["pr"])), 5),
+        "unique_artists@20": round(float(np.mean(m["ua"])), 3),
+        "ild@20": round(float(np.mean(m["ild"])), 5),
+        "genre_kl@20": round(float(np.mean(m["gkl"])), 5),
+        "coverage@20": round(float(np.mean(exposure > 0)), 5),
         "latency_ms": plugin.latency_ms(ctx), "depth_gate": depth_gate,
     }
     if include_bits_metrics or bits_tau is not None or val_ctx is not None:
@@ -475,7 +638,7 @@ def eval_strict_5fold(
             all_pools.extend(fold["pools"])
             all_tgts.extend(fold["tgts"])
         for j, (pool, tg, st_tg) in enumerate(zip(fold["pools"], fold["tgts"], fold["sticky"])):
-            top = _rank_top(sc[j], pool, arts, 20, cap)
+            top = _rank_top(sc[j], pool, arts, 20, cap, seed=fi * 10000 + j)
             rm = extended_rank_metrics(top, tg)
             nd_l.append(rm["ndcg@20"])
             hit_l.append(rm["hit@20"])
@@ -637,9 +800,22 @@ def _prepare_bits_inputs(
 
 
 def _prepare_pop_prior(
-    pop_prior: np.ndarray, *, expected_shape: tuple[int, int], pop_floor: float,
-) -> tuple[np.ndarray, np.ndarray]:
-    if not (math.isfinite(float(pop_floor)) and float(pop_floor) > 0.0):
+    pop_prior: np.ndarray,
+    *,
+    expected_shape: tuple[int, int],
+    pop_floor: float,
+    candidate_mask: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray | None, bool]:
+    """Validate `pop_prior` and apply `pop_floor` strictly AFTER candidate masking.
+
+    Returns `(pop_arr, pop_log2_q, needs_per_row_post_mask_floor)`:
+    - When `needs_per_row_post_mask_floor` is `False`, `pop_arr` is normalized `q` and `pop_log2_q = log2(q)`
+      (either `candidate_mask` is None/1D or `pop_floor` cannot bind on any masked candidate subset).
+    - When `needs_per_row_post_mask_floor` is `True`, `pop_arr` is the validated raw non-negative prior and
+      `_compute_lse_and_stats` applies normalization + `pop_floor` strictly after per-row candidate masking.
+    """
+    pf = float(pop_floor)
+    if not (math.isfinite(pf) and pf > 0.0):
         raise ValueError(f"pop_floor must be finite and > 0, got {pop_floor}")
     n_u, n_i = expected_shape
     raw = np.asarray(pop_prior, dtype=np.float64)
@@ -656,10 +832,38 @@ def _prepare_pop_prior(
     totals = raw.sum(axis=-1, keepdims=True)
     if np.any(totals <= 0.0):
         raise ValueError("pop_prior must have strictly positive total mass")
-    q = raw / totals
-    q = np.maximum(q, float(pop_floor))
-    q /= q.sum(axis=-1, keepdims=True)
-    return q, np.log2(q)
+
+    if candidate_mask is None:
+        q = raw / totals
+        q = np.maximum(q, pf)
+        q /= q.sum(axis=-1, keepdims=True)
+        return q, np.log2(q), False
+
+    if candidate_mask.ndim == 1:
+        cm1 = candidate_mask
+        raw_m = np.where(cm1, raw, 0.0)
+        t_m = raw_m.sum(axis=-1, keepdims=True)
+        if raw.ndim == 1:
+            if float(t_m.item()) > 0.0:
+                q = np.where(cm1, np.maximum(raw_m / t_m, pf), 0.0)
+            else:
+                q = np.where(cm1, pf, 0.0)
+            q_sum = float(q.sum())
+            if q_sum > 0.0:
+                q = q / q_sum
+        else:
+            q = np.where(cm1[None, :], np.where(t_m > 0.0, np.maximum(raw_m / np.maximum(t_m, 1e-300), pf), pf), 0.0)
+            q_sum = q.sum(axis=-1, keepdims=True)
+            q = np.where(q_sum > 0.0, q / np.maximum(q_sum, 1e-300), 0.0)
+        log2_q = np.where(q > 0.0, np.log2(np.maximum(q, 1e-300)), 0.0)
+        return q, log2_q, False
+
+    # 2D candidate_mask: if every entry already satisfies raw_i / total >= pf, post-mask floor never binds
+    # (since masked total <= global total), so the fast BLAS path is exact.
+    if np.all(raw >= pf * totals):
+        q = raw / totals
+        return q, np.log2(q), False
+    return raw, None, True
 
 
 def _exact_row_shifted_lse_and_pos_sum(
@@ -701,6 +905,7 @@ def _compute_lse_and_stats(
     *,
     pop_q: np.ndarray | None = None,
     pop_log2_q: np.ndarray | None = None,
+    pop_post_mask_floor: float | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray | None, np.ndarray | None]:
     """Compute per-user `(lse_shifted, pos_sum_shifted, row_shift, pos_cnt, n_cand, pop_z, pop_pos_log2)` in float64."""
     n_u, n_i = sc.shape
@@ -724,7 +929,7 @@ def _compute_lse_and_stats(
     w_c: np.ndarray | None = None
     w_p: np.ndarray | None = None
     pop_const_z: float | None = None
-    if pop_q is not None and pop_log2_q is not None and pop_q.ndim == 1:
+    if pop_post_mask_floor is None and pop_q is not None and pop_log2_q is not None and pop_q.ndim == 1:
         w_p = np.column_stack([ones, pop_log2_q])
         if cm is None:
             pop_const_z = float(pop_q.sum())
@@ -747,7 +952,19 @@ def _compute_lse_and_stats(
 
         # 1. Load positives into b2 (float64) and compute pos_cnt (+ pop_pos_log2 via BLAS if 1D pop_prior).
         np.copyto(b2, p)
-        if w_p is not None and pop_pos_log2 is not None:
+        if pop_post_mask_floor is not None and pop_q is not None and pop_z is not None and pop_pos_log2 is not None and c is not None:
+            pos_cnt[start:end] = np.rint(b2 @ ones).astype(np.int64)
+            r_src = pop_q[None, :] if pop_q.ndim == 1 else pop_q[start:end]
+            r_valid = np.where(c, r_src, 0.0)
+            tot_r = r_valid.sum(axis=1, keepdims=True)
+            q_chunk = np.where(
+                c,
+                np.where(tot_r > 0.0, np.maximum(r_valid / np.maximum(tot_r, 1e-300), pop_post_mask_floor), pop_post_mask_floor),
+                0.0,
+            )
+            pop_z[start:end] = q_chunk @ ones
+            pop_pos_log2[start:end] = np.where(p, np.log2(np.maximum(q_chunk, 1e-300)), 0.0) @ ones
+        elif w_p is not None and pop_pos_log2 is not None:
             pr = b2 @ w_p
             pos_cnt[start:end] = np.rint(pr[:, 0]).astype(np.int64)
             pop_pos_log2[start:end] = pr[:, 1]
@@ -771,31 +988,33 @@ def _compute_lse_and_stats(
         # 3. Compute n_cand, float64 pop_z, and masked exp sum via BLAS reductions.
         if c is None:
             n_cand[start:end] = n_i
-            if pop_const_z is not None and pop_z is not None:
-                pop_z[start:end] = pop_const_z
-            elif pop_q is not None and pop_z is not None:
-                pop_z[start:end] = (pop_q if pop_q.ndim == 1 else pop_q[start:end]) @ ones
+            if pop_post_mask_floor is None:
+                if pop_const_z is not None and pop_z is not None:
+                    pop_z[start:end] = pop_const_z
+                elif pop_q is not None and pop_z is not None:
+                    pop_z[start:end] = (pop_q if pop_q.ndim == 1 else pop_q[start:end]) @ ones
             with np.errstate(invalid="ignore", over="ignore"):
                 np.exp(b, out=b)
         elif c_is_1d and c_1d_f64 is not None:
             n_cand[start:end] = c_1d_count
-            if pop_const_z is not None and pop_z is not None:
-                pop_z[start:end] = pop_const_z
-            elif pop_q is not None and pop_z is not None:
-                pq_c = pop_q if pop_q.ndim == 1 else pop_q[start:end]
-                pop_z[start:end] = pq_c @ c_1d_f64
+            if pop_post_mask_floor is None:
+                if pop_const_z is not None and pop_z is not None:
+                    pop_z[start:end] = pop_const_z
+                elif pop_q is not None and pop_z is not None:
+                    pq_c = pop_q if pop_q.ndim == 1 else pop_q[start:end]
+                    pop_z[start:end] = pq_c @ c_1d_f64
             with np.errstate(invalid="ignore", over="ignore"):
                 np.exp(b, out=b)
                 b *= c_1d_f64
         else:
             np.copyto(b2, c)
-            if w_c is not None and pop_z is not None:
+            if pop_post_mask_floor is None and w_c is not None and pop_z is not None:
                 cr = b2 @ w_c
                 n_cand[start:end] = np.rint(cr[:, 0]).astype(np.int64)
                 pop_z[start:end] = cr[:, 1]
             else:
                 n_cand[start:end] = np.rint(b2 @ ones).astype(np.int64)
-                if pop_q is not None and pop_z is not None:
+                if pop_post_mask_floor is None and pop_q is not None and pop_z is not None:
                     pq_c = pop_q if pop_q.ndim == 1 else pop_q[start:end]
                     pop_z[start:end] = (b2 * pq_c) @ ones
             with np.errstate(invalid="ignore", over="ignore"):
@@ -973,13 +1192,14 @@ def compute_bits_per_play_metrics(
         raise ValueError(f"tau must be finite and > 0, got {tau}")
 
     sc, pm, cm = _prepare_bits_inputs(scores, pos_mask, candidate_mask)
-    pop_q, pop_log2_q = (
-        _prepare_pop_prior(pop_prior, expected_shape=sc.shape, pop_floor=pop_floor)
+    pop_q, pop_log2_q, needs_post_floor = (
+        _prepare_pop_prior(pop_prior, expected_shape=sc.shape, pop_floor=pop_floor, candidate_mask=cm)
         if pop_prior is not None
-        else (None, None)
+        else (None, None, False)
     )
     lse, pos_sum, _, pos_cnt, n_cand, pop_z, pop_pos_log2 = _compute_lse_and_stats(
         sc, pm, cm, 1.0 / tau_f, pop_q=pop_q, pop_log2_q=pop_log2_q,
+        pop_post_mask_floor=float(pop_floor) if needs_post_floor else None,
     )
     valid = pos_cnt > 0
     if not np.any(valid):

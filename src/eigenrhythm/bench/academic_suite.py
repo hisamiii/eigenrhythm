@@ -1405,7 +1405,11 @@ def evaluate_audio_linear_probe(
 # ---------------------------------------------------------------------------
 
 
-def load_p6_catalog_ro(data_dir: Path | None = None) -> dict[str, Any]:
+def load_p6_catalog_ro(
+    data_dir: Path | None = None,
+    *,
+    track_artist_id_override: np.ndarray | None = None,
+) -> dict[str, Any]:
     """Load `bench_p6` catalog metadata strictly read-only (`sqlite3` URI `mode=ro`)."""
     dd = resolve_data_dir(data_dir)
     bdir = dd / "bench_p6"
@@ -1415,7 +1419,7 @@ def load_p6_catalog_ro(data_dir: Path | None = None) -> dict[str, Any]:
         raise FileNotFoundError(f"Missing bench_p6 corpus.sqlite or fast_pack_p6f.npz under {bdir}")
 
     with np.load(pack_path, allow_pickle=False) as pk:
-        track_artist_id = np.asarray(pk["track_artist_id"], dtype=np.int64)
+        raw_track_artist_id = np.asarray(pk["track_artist_id"], dtype=np.int64)
         held_r6 = np.asarray(pk["held_r6_indices"], dtype=np.int64)
         track_keys = [str(k) for k in pk["keys"].tolist()] if "keys" in pk.files else None
 
@@ -1435,30 +1439,59 @@ def load_p6_catalog_ro(data_dir: Path | None = None) -> dict[str, Any]:
             tid_to_idx[int(parts[-1])] = i
     at_to_idx: dict[tuple[str, str], int] = {}
     art_to_id: dict[str, int] = {}
+    n_tracks = len(ordered_keys)
+    artist_mbids: list[str | None] = [None] * n_tracks
+    deezer_track_ids: list[int | None] = [None] * n_tracks
+    rows_meta: list[tuple[int, str, str]] = []
 
     con = _connect_sqlite_ro(db_path)
     try:
         tables = {r["name"] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         if "catalog_tracks" in tables:
-            q = (
-                "SELECT track_id, norm_artist, norm_title, artist, title "
-                "FROM catalog_tracks WHERE chunk_status='ok'"
-            )
+            cols = {r["name"] for r in con.execute("PRAGMA table_info(catalog_tracks)")}
+            sel_cols = ["track_id", "norm_artist", "norm_title", "artist", "title"]
+            has_mbid = "artist_mbid" in cols
+            has_dtid = "deezer_track_id" in cols
+            if has_mbid:
+                sel_cols.append("artist_mbid")
+            if has_dtid:
+                sel_cols.append("deezer_track_id")
+            q = f"SELECT {', '.join(sel_cols)} FROM catalog_tracks WHERE chunk_status='ok'"
             for row in con.execute(q):
                 idx = tid_to_idx.get(int(row["track_id"]))
                 if idx is None:
                     continue
+                if has_mbid:
+                    artist_mbids[idx] = row["artist_mbid"]
+                if has_dtid:
+                    deezer_track_ids[idx] = row["deezer_track_id"]
                 na = str(row["norm_artist"] or "") or norm_artist(row["artist"] or "")
                 nt = str(row["norm_title"] or "") or norm_title(row["title"] or "")
-                aid = int(track_artist_id[idx])
-                if na:
-                    art_to_id.setdefault(na, aid)
-                    if nt:
-                        at_to_idx.setdefault((na, nt), idx)
+                rows_meta.append((idx, na, nt))
         else:
             raise sqlite3.OperationalError(f"Expected catalog_tracks table in {db_path}; found {sorted(tables)}")
     finally:
         con.close()
+
+    if track_artist_id_override is not None:
+        track_artist_id = np.asarray(track_artist_id_override, dtype=np.int64)
+    elif len(raw_track_artist_id) == n_tracks and (any(artist_mbids) or any(deezer_track_ids)):
+        from eigenrhythm.bench.fast_eval import canonicalize_entity_artist_ids
+
+        track_artist_id = canonicalize_entity_artist_ids(
+            raw_track_artist_id,
+            artist_mbids=artist_mbids,
+            deezer_track_ids=deezer_track_ids,
+        )
+    else:
+        track_artist_id = raw_track_artist_id
+
+    for idx, na, nt in rows_meta:
+        aid = int(track_artist_id[idx])
+        if na:
+            art_to_id.setdefault(na, aid)
+            if nt:
+                at_to_idx.setdefault((na, nt), idx)
 
     return {
         "n_tracks": len(ordered_keys),
@@ -1868,14 +1901,16 @@ def _build_stage2_candidates_and_features(
     for ui, u in enumerate(users):
         pool = unseen_pools[ui]
         top_c = fast_rank_subset(base_scores[ui], pool, top_k=K)
-        if len(top_c) < K:
-            pad = np.repeat(top_c[-1], K - len(top_c))
+        n_real = len(top_c)
+        if n_real < K:
+            pad_val = top_c[-1] if n_real > 0 else 0
+            pad = np.repeat(pad_val, K - n_real)
             top_c = np.concatenate([top_c, pad])
         C[ui] = top_c
         A[ui] = arts[top_c]
         tgts = u["target_tracks"]
-        for k_i, tid in enumerate(top_c):
-            if int(tid) in tgts:
+        for k_i in range(n_real):
+            if int(top_c[k_i]) in tgts:
                 Y[ui, k_i] = 1.0
 
         bs = base_scores[ui, top_c].astype(np.float32)
@@ -2302,10 +2337,25 @@ def _resolve_scores_full(raw: np.ndarray, eval_ctx: dict[str, Any], *, alpha: fl
     return arr
 
 
-def _rank_top(scores_1d: np.ndarray, pool: np.ndarray, arts: np.ndarray, top_k: int, cap: int | None) -> np.ndarray:
-    if cap and cap > 0:
-        return fast_rank_subset_artist_capped(scores_1d, pool, arts, top_k=top_k, max_per_artist=cap)
-    return fast_rank_subset(scores_1d, pool, top_k=top_k)
+def _rank_top(
+    scores_1d: np.ndarray,
+    pool: np.ndarray,
+    arts: np.ndarray,
+    top_k: int,
+    cap: int | None,
+    *,
+    tiebreak_zeros: bool = True,
+    seed: int = 0,
+) -> np.ndarray:
+    return fast_rank_subset_artist_capped(
+        scores_1d,
+        pool,
+        arts,
+        top_k=top_k,
+        max_per_artist=cap,
+        tiebreak_zeros=tiebreak_zeros,
+        seed=seed,
+    )
 
 
 def eval_external_coldstart_plugin(
@@ -2342,7 +2392,7 @@ def eval_external_coldstart_plugin(
     for ui, u in enumerate(users):
         pool = pools[ui]
         tgts = u["target_tracks"]
-        top20 = _rank_top(sc[ui], pool, arts, 20, cap)
+        top20 = _rank_top(sc[ui], pool, arts, 20, cap, seed=ui)
         np.add.at(exposure, top20[:20], 1)
         rm = extended_rank_metrics(top20, tgts)
         pm = np.isin(pool, np.fromiter(tgts, dtype=np.int64, count=len(tgts)))
@@ -2360,7 +2410,7 @@ def eval_external_coldstart_plugin(
         if zt:
             zpool = pool[zero_track_mask[pool]]
             if len(zpool) >= 20:
-                ztop = _rank_top(sc[ui], zpool, arts, 20, cap)
+                ztop = _rank_top(sc[ui], zpool, arts, 20, cap, seed=ui * 37 + 1)
                 zero_nd_l.append(extended_rank_metrics(ztop, zt)["ndcg@20"])
 
     return {

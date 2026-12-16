@@ -416,6 +416,7 @@ def evaluate_scores(
     r6_scores: np.ndarray | None = None,
     diversity_emb: np.ndarray | None = None,
     max_per_artist: int | None = None,
+    tiebreak_zeros: bool = True,
     n_boot: int = 500,
     seed: int = 7,
 ) -> dict:
@@ -435,7 +436,11 @@ def evaluate_scores(
         for ui in range(U):
             sc = temporal_scores[ui]
             if pack.t_overall_test[ui]:
-                top_ov = fast_rank_subset(sc, all_idx, top_k=50)
+                top_ov = (
+                    rank_subset_tiebreak(sc, all_idx, top_k=50, seed=seed + ui * 17)
+                    if tiebreak_zeros
+                    else fast_rank_subset(sc, all_idx, top_k=50)
+                )
                 rm = rank_metrics_from_top(top_ov, pack.t_overall_test[ui], k_ndcg=20, k_rec=50)
                 ov_nd.append(rm["ndcg"])
                 ov_rc.append(rm["recall"])
@@ -444,7 +449,8 @@ def evaluate_scores(
                 unheard[list(pack.t_train_set[ui])] = False
             uh_idx = np.where(unheard)[0]
             top_nw = fast_rank_subset_artist_capped(
-                sc, uh_idx, arts, top_k=50, max_per_artist=max_per_artist
+                sc, uh_idx, arts, top_k=50, max_per_artist=max_per_artist,
+                tiebreak_zeros=tiebreak_zeros, seed=seed + ui * 19,
             )
             ua_v, ild_v = compute_top_k_diversity(top_nw, arts, div_emb, k=20)
             ua_nw.append(ua_v)
@@ -457,7 +463,8 @@ def evaluate_scores(
                 if lt_tgts:
                     lt_uh = uh_idx[pack.long_tail_mask[uh_idx]]
                     top_lt = fast_rank_subset_artist_capped(
-                        sc, lt_uh, arts, top_k=20, max_per_artist=max_per_artist
+                        sc, lt_uh, arts, top_k=20, max_per_artist=max_per_artist,
+                        tiebreak_zeros=tiebreak_zeros, seed=seed + ui * 23,
                     )
                     rm_lt = rank_metrics_from_top(top_lt, lt_tgts, k_ndcg=20, k_rec=20)
                     lt_nd.append(rm_lt["ndcg"])
@@ -509,7 +516,8 @@ def evaluate_scores(
             else:
                 cand_c = all_idx
             top_c = fast_rank_subset_artist_capped(
-                sc, cand_c, arts, top_k=50, max_per_artist=max_per_artist
+                sc, cand_c, arts, top_k=50, max_per_artist=max_per_artist,
+                tiebreak_zeros=tiebreak_zeros, seed=seed + ui * 29,
             )
             rm_c = rank_metrics_from_top(top_c, tgts, k_ndcg=20, k_rec=50)
             tgt_arr = np.fromiter(tgts, dtype=np.int64, count=len(tgts))
@@ -518,6 +526,8 @@ def evaluate_scores(
             pos_full[tgt_arr] = False
 
             cand_sc = np.asarray(sc[cand_c], dtype=np.float64)
+            if cand_sc.size > 0 and not np.all(np.isfinite(cand_sc)):
+                raise ValueError(f"evaluate_scores received non-finite cold_scores for user {ui}")
             ord_c = np.argsort(-cand_sc, kind="quicksort")
             s_desc = cand_sc[ord_c]
             dist_c = np.flatnonzero(s_desc[1:] != s_desc[:-1])
@@ -825,7 +835,7 @@ def _compute_cached_true_discovery_baselines(
 
     summary: dict[str, dict] = {}
     for mname, mat in cold_mats.items():
-        ev = evaluate_scores(pack, cold_scores=mat, n_boot=300, seed=seed)
+        ev = evaluate_scores(pack, cold_scores=mat, tiebreak_zeros=True, n_boot=300, seed=seed)
         summary[mname] = {
             "cold_ndcg@20": ev["cold_unseen_artist"]["ndcg@20"]["mean"],
             "cold_roc_auc": ev["cold_unseen_artist"]["roc_auc"]["mean"],
@@ -959,18 +969,25 @@ def build_fast_pack(
 
     for ui, u in enumerate(users):
         tsp = t_splits[ui]
+        csp = c_splits[ui]
         ti, tw, tr = _pack_events(tsp.train_events)
         t_tr_idxs.append(ti)
         t_tr_ws.append(tw)
         t_tr_recs.append(tr)
-        train_user_pop[ti] += 1
-        train_play_w[ti] += tw
-        for _, idx in tsp.train_events:
+        # Exclude cold-held artists before aggregating global popularity / IPS counts
+        cold_safe_ev = [
+            (ts, idx) for ts, idx in tsp.train_events
+            if int(track_artist_id[int(idx)]) in csp.seen_artists
+        ]
+        cs_i, cs_w, _ = _pack_events(cold_safe_ev)
+        if len(cs_i) > 0:
+            train_user_pop[cs_i] += 1
+            train_play_w[cs_i] += cs_w
+        for _, idx in cold_safe_ev:
             global_train_plays[int(idx)] += 1
         t_ov_lists.append(np.array(sorted(tsp.overall_test_tracks), dtype=np.int32))
         t_nw_lists.append(np.array(sorted(tsp.new_test_tracks), dtype=np.int32))
 
-        csp = c_splits[ui]
         ci, cw, cr = _pack_events(csp.train_events)
         c_tr_idxs.append(ci)
         c_tr_ws.append(cw)
