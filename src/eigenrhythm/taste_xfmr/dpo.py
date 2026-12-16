@@ -198,7 +198,9 @@ class TasteXfmrDPOLoss(nn.Module):
         has_valid = vm.any().float()
         loss_dpo = ((per_pair_dpo * w_nov).sum() / valid_weight_sum) * has_valid
 
-        # Explicit KL anchor to frozen SFT reference (exact 0.0 when policy == ref)
+        # Explicit reverse KL anchor KL(pi_theta || pi_ref) to frozen SFT reference (exact 0.0 when policy == ref).
+        # Reverse (mode-seeking) KL satisfies 0 * log(0) = 0, letting the policy suppress rejected
+        # popularity traps and skipped tracks without incurring linear mode-covering blowup.
         if policy_logits_full is not None and ref_logits_full is not None:
             p_full = policy_logits_full.float()
             r_full = ref_logits_full.detach().float()
@@ -213,14 +215,14 @@ class TasteXfmrDPOLoss(nn.Module):
                 r_masked = r_full.masked_fill(~cvm_safe, -1e9)
                 log_p = F.log_softmax(p_masked, dim=-1)
                 log_r = F.log_softmax(r_masked, dim=-1)
-                prob_r = torch.softmax(r_masked, dim=-1).masked_fill(~cvm_safe, 0.0)
-                row_kl = (prob_r * (log_r - log_p).masked_fill(~cvm_safe, 0.0)).sum(dim=-1)
+                prob_p = torch.softmax(p_masked, dim=-1).masked_fill(~cvm_safe, 0.0)
+                row_kl = (prob_p * (log_p - log_r).masked_fill(~cvm_safe, 0.0)).sum(dim=-1)
                 loss_kl = (row_kl * row_any.float()).sum() / row_any.float().sum().clamp(min=1.0)
             else:
                 log_p = F.log_softmax(p_full, dim=-1)
                 log_r = F.log_softmax(r_full, dim=-1)
-                prob_r = torch.softmax(r_full, dim=-1)
-                loss_kl = (prob_r * (log_r - log_p)).sum(dim=-1).mean()
+                prob_p = torch.softmax(p_full, dim=-1)
+                loss_kl = (prob_p * (log_p - log_r)).sum(dim=-1).mean()
             loss_kl = loss_kl.clamp(min=0.0)
         else:
             drift_sq = 0.5 * ((s_pi_w - s_ref_w).pow(2) + (s_pi_l - s_ref_l).pow(2))
@@ -257,6 +259,11 @@ def mine_dpo_preference_indices(
     *,
     cand_valid_mask: torch.Tensor | None = None,
     skip_cand_mask: torch.Tensor | None = None,
+    cand_dt_sec: torch.Tensor | None = None,
+    cand_dur_prev_sec: torch.Tensor | None = None,
+    hist_dt_sec: torch.Tensor | None = None,
+    hist_dur_prev_sec: torch.Tensor | None = None,
+    skip_dt_ratio: float = 0.40,
     seen_cand_mask: torch.Tensor | None = None,
     hist_item_idx: torch.Tensor | None = None,
     hist_mask: torch.Tensor | None = None,
@@ -269,8 +276,9 @@ def mine_dpo_preference_indices(
     `chosen` strictly selects from unseen valid positives (`pos_mask & cand_valid_mask & ~seen_cand_mask`).
     If all positives for a row were already seen in history, `pair_valid_mask[row]` is `False`.
 
-    Preference selection priority for `rejected` (`~pos_mask & cand_valid_mask`):
-      1. Implicit skips (`skip_cand_mask`, including `dt < 0.4 * dur_prev`) with highest reference logit.
+    Strict scale-invariant lexicographic priority for `rejected` (`~pos_mask & cand_valid_mask`):
+      1. Implicit skips (`skip_cand_mask` OR `is_implicit_skip(dt, dur_prev, skip_dt_ratio)`) with
+         highest reference logit.
       2. High-logit popularity traps (`cand_pop >= quantile(pop_trap_quantile)` over valid finite slots only).
       3. Hardest non-positive negative (highest `ref_logits` among remaining valid negatives).
     """
@@ -285,15 +293,18 @@ def mine_dpo_preference_indices(
     pm = pm & vm
     neg_mask = vm & (~pm)
 
-    if seen_cand_mask is not None:
-        seen_m = seen_cand_mask.to(device=logits.device, dtype=torch.bool)
-    elif hist_item_idx is not None and cand_item_idx is not None:
+    eq_hist_cand: torch.Tensor | None = None
+    if hist_item_idx is not None and cand_item_idx is not None:
         h_idx = hist_item_idx.to(device=logits.device, dtype=torch.long)
         c_idx = cand_item_idx.to(device=logits.device, dtype=torch.long)
-        eq = c_idx.unsqueeze(-1) == h_idx.unsqueeze(1)
+        eq_hist_cand = c_idx.unsqueeze(-1) == h_idx.unsqueeze(1)
         if hist_mask is not None:
-            eq = eq & hist_mask.to(device=logits.device, dtype=torch.bool).unsqueeze(1)
-        seen_m = eq.any(dim=-1)
+            eq_hist_cand = eq_hist_cand & hist_mask.to(device=logits.device, dtype=torch.bool).unsqueeze(1)
+
+    if seen_cand_mask is not None:
+        seen_m = seen_cand_mask.to(device=logits.device, dtype=torch.bool)
+    elif eq_hist_cand is not None:
+        seen_m = eq_hist_cand.any(dim=-1)
     else:
         seen_m = None
 
@@ -320,21 +331,43 @@ def mine_dpo_preference_indices(
 
     # Chosen: valid UNSEEN positive with lowest sanitized popularity (or highest ref logit if no cand_pop)
     if cp_clean is not None:
-        chosen_score = (-cp_clean).masked_fill(~unseen_pm, -1e9)
+        chosen_score = (-cp_clean).masked_fill(~unseen_pm, -float("inf"))
     else:
-        chosen_score = logits.masked_fill(~unseen_pm, -1e9)
+        chosen_score = logits.masked_fill(~unseen_pm, -float("inf"))
     chosen_idx = chosen_score.argmax(dim=-1)  # (B,)
 
-    # Rejected: prioritize implicit skip (+2000 boost), then high-pop trap (+1000 boost), then hardest neg
-    rej_score = logits.masked_fill(~neg_mask, -1e9)
-    if cp_clean is not None and cp_finite is not None and q_safe is not None:
-        pop_trap = neg_mask & cp_finite & (cp_clean >= q_safe)
-        rej_score = torch.where(pop_trap, logits + 1000.0, rej_score)
+    # Combine explicit skip mask with live implicit-skip detection (`dt < skip_dt_ratio * dur_prev`)
+    eff_skip_mask = torch.zeros((B, C), device=logits.device, dtype=torch.bool)
     if skip_cand_mask is not None:
-        sm = skip_cand_mask.to(device=logits.device, dtype=torch.bool) & neg_mask
-        rej_score = torch.where(sm, logits + 2000.0, rej_score)
+        eff_skip_mask = eff_skip_mask | skip_cand_mask.to(device=logits.device, dtype=torch.bool)
+    if cand_dt_sec is not None and cand_dur_prev_sec is not None:
+        imp_cand = is_implicit_skip(
+            cand_dt_sec.to(device=logits.device),
+            cand_dur_prev_sec.to(device=logits.device),
+            skip_dt_ratio=float(skip_dt_ratio),
+        )
+        eff_skip_mask = eff_skip_mask | imp_cand.to(device=logits.device, dtype=torch.bool)
+    if hist_dt_sec is not None and hist_dur_prev_sec is not None and eq_hist_cand is not None:
+        imp_hist = is_implicit_skip(
+            hist_dt_sec.to(device=logits.device),
+            hist_dur_prev_sec.to(device=logits.device),
+            skip_dt_ratio=float(skip_dt_ratio),
+        ).to(device=logits.device, dtype=torch.bool)
+        eff_skip_mask = eff_skip_mask | (eq_hist_cand & imp_hist.unsqueeze(1)).any(dim=-1)
 
+    # Rejected: strict scale-invariant lexicographic tier selection (zero additive offset collisions)
+    skip_tier = eff_skip_mask & neg_mask
+    pop_tier = (
+        (neg_mask & cp_finite & (cp_clean >= q_safe))
+        if (cp_clean is not None and cp_finite is not None and q_safe is not None)
+        else torch.zeros_like(neg_mask)
+    )
+    has_skip = skip_tier.any(dim=-1, keepdim=True)
+    has_pop = (~has_skip) & pop_tier.any(dim=-1, keepdim=True)
+    active_rej_mask = torch.where(has_skip, skip_tier, torch.where(has_pop, pop_tier, neg_mask))
+    rej_score = logits.masked_fill(~active_rej_mask, -float("inf"))
     rejected_idx = rej_score.argmax(dim=-1)  # (B,)
+
     pair_valid = unseen_pm.any(dim=-1) & neg_mask.any(dim=-1)
     chosen_pop_out = (
         torch.gather(cp_clean, 1, chosen_idx.unsqueeze(1)).squeeze(1)

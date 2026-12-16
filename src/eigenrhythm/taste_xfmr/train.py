@@ -932,8 +932,17 @@ class PackedTasteSequenceDataset(Dataset):
             rd = MemmapSequenceShardReader(self.shard_root / "shards" / sm["shard_name"])
             self.readers.append(rd)
             splits = np.asarray(rd.user_split)
+            t_ptr = rd.target_ptr
+            t_idx_arr = rd.target_item_idx
             for u_idx in np.flatnonzero(splits == self.split_id):
-                self.index_map.append((s_idx, int(u_idx)))
+                ui = int(u_idx)
+                ts, te = int(t_ptr[ui]), int(t_ptr[ui + 1])
+                if te <= ts:
+                    continue
+                t_slice = np.asarray(t_idx_arr[ts:te], dtype=np.int64)
+                if not np.any((t_slice >= 0) & (t_slice < self.catalog.n_items)):
+                    continue
+                self.index_map.append((s_idx, ui))
 
         # Build pool of valid non-blocked candidate track indices for negative sampling
         blocked = set(int(i) for i in (blocked_track_indices or set()))
@@ -946,6 +955,7 @@ class PackedTasteSequenceDataset(Dataset):
         )
         if self.valid_neg_pool.size == 0:
             raise ValueError("No valid non-blocked items available for candidate sampling")
+        self._valid_neg_pool_set: set[int] = set(self.valid_neg_pool.tolist())
 
     def set_epoch(self, epoch: int) -> None:
         self.epoch = int(epoch)
@@ -1002,21 +1012,31 @@ class PackedTasteSequenceDataset(Dataset):
         # Assemble candidate pool: positives + explicit skip-veto negatives + sampled negatives
         C = self.n_candidates
         tgt_items = [int(i) for i in u["target_item_idx"] if 0 <= int(i) < self.catalog.n_items]
-        if not tgt_items:
-            tgt_items = [int(self.valid_neg_pool[0])]
-        # Cap positives to leave room for negatives
-        max_pos = max(1, min(len(tgt_items), max(1, C // 4)))
-        pos_list = list(dict.fromkeys(tgt_items[:max_pos]))
-        pos_set = set(pos_list)
+        all_tgt_set = set(tgt_items)
+        # Never fabricate a fake positive when tgt_items is empty; leave pos_list empty so loss masks the row
+        if tgt_items:
+            max_pos = max(1, min(len(tgt_items), max(1, C // 4)))
+            pos_list = list(dict.fromkeys(tgt_items[:max_pos]))
+        else:
+            pos_list = []
+
+        # Full set of items seen in the user's complete or truncated causal history
+        seen_hist_set = {
+            int(it) for it in u["hist_item_idx"] if 0 <= int(it) < self.catalog.n_items
+        } | {int(it) for it in h_items[:n_h]}
 
         # Any skipped track in history provides direct skip-veto candidate supervision
         skipped_hist = [
             int(it)
             for it, comp in zip(h_items[:n_h], h_comp[:n_h])
-            if float(comp) < self.skip_threshold and int(it) not in pos_set
+            if float(comp) < self.skip_threshold and int(it) not in all_tgt_set
         ]
         skip_list = list(dict.fromkeys(skipped_hist))[: max(0, min(2, C - len(pos_list)))]
-        used = pos_set | set(skip_list)
+
+        # Exclude ALL user targets (including overflow beyond max_pos), ALL history items, and skips
+        # so sampled negatives never produce false negatives.
+        base_excluded = all_tgt_set | seen_hist_set | set(skip_list)
+        used = set(base_excluded)
 
         rng = np.random.default_rng(self.seed + self.epoch * 1_000_003 + idx * 97 + self.split_id * 17)
         n_needed = max(0, C - len(pos_list) - len(skip_list))
@@ -1024,42 +1044,62 @@ class PackedTasteSequenceDataset(Dataset):
         if n_needed > 0:
             # Sample quickly without replacement where possible
             pool = self.valid_neg_pool
-            draw = rng.choice(pool, size=min(len(pool), n_needed + len(used) + 8), replace=(len(pool) < n_needed + len(used)))
-            for d in draw:
-                di = int(d)
-                if di not in used:
-                    used.add(di)
-                    neg_list.append(di)
-                    if len(neg_list) >= n_needed:
-                        break
-            while len(neg_list) < n_needed:
-                neg_list.append(int(pool[int(rng.integers(0, len(pool)))]))
+            draw_n = min(len(pool), n_needed + len(used) + 8)
+            if draw_n > 0:
+                draw = rng.choice(pool, size=draw_n, replace=False)
+                for d in draw:
+                    di = int(d)
+                    if di not in used:
+                        used.add(di)
+                        neg_list.append(di)
+                        if len(neg_list) >= n_needed:
+                            break
+            if len(neg_list) < n_needed:
+                # Exact fallback strictly over eligible non-excluded items (never hist/tgt false negatives)
+                excl_arr = np.fromiter(used, dtype=np.int64, count=len(used)) if used else np.empty(0, dtype=np.int64)
+                rem_pool = pool[~np.isin(pool, excl_arr)] if excl_arr.size > 0 else pool
+                if rem_pool.size > 0:
+                    take = min(n_needed - len(neg_list), int(rem_pool.size))
+                    extra = rng.choice(rem_pool, size=take, replace=False)
+                    for d in extra:
+                        di = int(d)
+                        used.add(di)
+                        neg_list.append(di)
 
-        cand_items = np.zeros(C, dtype=np.int64)
+        # Initialize candidate padding slots with a valid non-blocked index (masked out by cand_valid_mask=False)
+        # so blocked catalog track 0 is never referenced or gathered even in padded slots.
+        pad_cand_idx = int(self.valid_neg_pool[0])
+        cand_items = np.full(C, pad_cand_idx, dtype=np.int64)
         pos_mask = np.zeros(C, dtype=np.bool_)
         skip_cand_mask = np.zeros(C, dtype=np.bool_)
         cand_valid_mask = np.zeros(C, dtype=np.bool_)
+        log_q_corr = np.zeros(C, dtype=np.float32)
 
         cur = 0
         for it in pos_list:
             cand_items[cur] = it
             pos_mask[cur] = True
             cand_valid_mask[cur] = True
+            log_q_corr[cur] = 0.0  # deterministic inclusion (q = 1)
             cur += 1
         for it in skip_list:
             cand_items[cur] = it
             skip_cand_mask[cur] = True
             cand_valid_mask[cur] = True
+            log_q_corr[cur] = 0.0  # deterministic inclusion (q = 1)
             cur += 1
-        for it in neg_list[: C - cur]:
-            cand_items[cur] = it
-            cand_valid_mask[cur] = True
-            cur += 1
+        n_neg_actual = min(len(neg_list), C - cur)
+        if n_neg_actual > 0:
+            n_excl_in_pool = sum(1 for it in base_excluded if it in self._valid_neg_pool_set)
+            m_elig = max(n_neg_actual, int(self.valid_neg_pool.size) - n_excl_in_pool)
+            neg_log_q = float(math.log(float(n_neg_actual) / float(m_elig)))
+            for it in neg_list[:n_neg_actual]:
+                cand_items[cur] = it
+                cand_valid_mask[cur] = True
+                log_q_corr[cur] = neg_log_q
+                cur += 1
 
         # Mark any candidate track already seen in the user's full or truncated causal history
-        seen_hist_set = {
-            int(it) for it in u["hist_item_idx"] if 0 <= int(it) < self.catalog.n_items
-        } | {int(it) for it in h_items[:n_h]}
         seen_cand_mask = np.asarray(
             [bool(cand_valid_mask[j] and int(cand_items[j]) in seen_hist_set) for j in range(C)],
             dtype=np.bool_,
@@ -1082,6 +1122,7 @@ class PackedTasteSequenceDataset(Dataset):
             "cand_valid_mask": torch.from_numpy(cand_valid_mask),
             "skip_cand_mask": torch.from_numpy(skip_cand_mask),
             "seen_cand_mask": torch.from_numpy(seen_cand_mask),
+            "log_q_correction": torch.from_numpy(log_q_corr),
         }
 
 
@@ -1123,6 +1164,8 @@ def collate_taste_batch(samples: list[dict[str, Any]]) -> dict[str, Any]:
         out["hist_item_idx"] = torch.stack([s["hist_item_idx"] for s in samples], dim=0)
     if "seen_cand_mask" in samples[0]:
         out["seen_cand_mask"] = torch.stack([s["seen_cand_mask"] for s in samples], dim=0)
+    if "log_q_correction" in samples[0]:
+        out["log_q_correction"] = torch.stack([s["log_q_correction"] for s in samples], dim=0)
     return out
 
 
@@ -2055,6 +2098,40 @@ def evaluate_val_loader_bits(
     return metrics
 
 
+def maybe_fit_catalog_mean_from_loader(
+    model: UserTasteTransformer,
+    train_loader: DataLoader,
+    *,
+    max_tracks: int = 4096,
+    batch_size: int = 512,
+    seed: int = 42,
+) -> bool:
+    """Fit `model.catalog_mean` strictly from non-blocked train-catalog tracks in `train_loader`.
+
+    No-op returning `False` when `use_catalog_mean_center` is disabled or `train_loader.dataset`
+    does not expose `catalog` and `valid_neg_pool` (e.g., synthetic in-memory DataLoaders).
+    Zero leakage: uses exclusively `valid_neg_pool` which excludes all manifest/eval blocked tracks.
+    """
+    raw = getattr(model, "_orig_mod", model)
+    if not bool(raw.cfg.use_catalog_mean_center) or raw.catalog_mean is None:
+        return False
+    ds = getattr(train_loader, "dataset", None)
+    if ds is None or not (hasattr(ds, "catalog") and hasattr(ds, "valid_neg_pool")):
+        return False
+    pool = np.asarray(ds.valid_neg_pool, dtype=np.int64)
+    if pool.size == 0:
+        return False
+    cap = max(1, int(max_tracks))
+    if pool.size > cap:
+        rng = np.random.default_rng(int(seed))
+        idx = np.sort(rng.choice(pool, size=cap, replace=False))
+    else:
+        idx = pool
+    cat_audio = ds.catalog.gather(idx)
+    raw.fit_catalog_mean(cat_audio, batch_size=int(batch_size))
+    return True
+
+
 def train_taste_xfmr(
     model: UserTasteTransformer,
     train_loader: DataLoader,
@@ -2084,6 +2161,13 @@ def train_taste_xfmr(
 
     model = model.to(dev)
     model.assert_no_item_id_tables()
+    if (
+        resume_from is None
+        and model.cfg.use_catalog_mean_center
+        and model.catalog_mean is not None
+        and float(model.catalog_mean.abs().max().item()) == 0.0
+    ):
+        maybe_fit_catalog_mean_from_loader(model, train_loader, seed=int(cfg.seed))
     crit = TasteXfmrLoss(loss_cfg)
     opt = torch.optim.AdamW(
         model.parameters(),
@@ -2116,6 +2200,19 @@ def train_taste_xfmr(
         )
         start_step = int(ck.get("step", 0))
         best_val_bpp = float(ck.get("extra", {}).get("best_val_bits_per_play", float("inf")))
+        if (
+            model.cfg.use_catalog_mean_center
+            and model.catalog_mean is not None
+            and float(model.catalog_mean.abs().max().item()) == 0.0
+        ):
+            if maybe_fit_catalog_mean_from_loader(model, train_loader, seed=int(cfg.seed) + start_step):
+                if "catalog_mean" in ema.shadow:
+                    ema.shadow["catalog_mean"].copy_(
+                        model.catalog_mean.detach().to(
+                            device=ema.shadow["catalog_mean"].device,
+                            dtype=ema.shadow["catalog_mean"].dtype,
+                        )
+                    )
 
     # Optional compiled single-graph fused forward+loss step module (0 graph breaks, 0 per-step .item() syncs)
     step_module: nn.Module = TasteForwardLossModule(model, crit)
@@ -2277,6 +2374,14 @@ def train_taste_xfmr(
         # Periodic disjoint-val evaluation using EMA weights
         if is_eval_step and val_loader is not None:
             with ema.apply_to(model):
+                if maybe_fit_catalog_mean_from_loader(model, train_loader, seed=int(cfg.seed) + step):
+                    if "catalog_mean" in ema.shadow and model.catalog_mean is not None:
+                        ema.shadow["catalog_mean"].copy_(
+                            model.catalog_mean.detach().to(
+                                device=ema.shadow["catalog_mean"].device,
+                                dtype=ema.shadow["catalog_mean"].dtype,
+                            )
+                        )
                 val_bits = evaluate_val_loader_bits(
                     model,
                     val_loader,
@@ -2310,6 +2415,7 @@ def train_taste_xfmr(
 
         # Periodic atomic checkpoint save + optional incremental HF push
         if is_ckpt_step:
+            maybe_fit_catalog_mean_from_loader(model, train_loader, seed=int(cfg.seed) + step)
             ckpt_latest = save_taste_checkpoint(
                 out_dir / "ckpt_latest.pt",
                 model=model,

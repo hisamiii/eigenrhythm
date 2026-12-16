@@ -823,6 +823,7 @@ def compute_causal_session_geometry(
     session_boundary: torch.Tensor,
     valid_mask: torch.Tensor,
     *,
+    positive_mask: torch.Tensor | None = None,
     session_ema_decay: float = 0.75,
     n_islands: int = 4,
     island_ema_decay: float = 0.25,
@@ -833,14 +834,18 @@ def compute_causal_session_geometry(
 
     Causality contract:
       - At every step `t`, `z_step[:, t]` = `[<x_{t-1}, x_{t-2}>, <x_{t-1}, mu_sess>, <mu_long, mu_sess>,
-        log1p(dt_prev / 60)]` uses strictly past events `< t` (with `session_boundary[:, t] >= 0.5`
+        log1p(dt_prev / 60)]` uses strictly past positive events `< t` (with `session_boundary[:, t] >= 0.5`
         resetting the current session state `mu_sess`, `x_{t-1}`, `x_{t-2}`, `dt_prev` before reading
         `z_step[:, t]`, and safe zero-fill at `t=0, 1` / single-track sessions).
+      - When `positive_mask` is provided (e.g. `completion_ratio >= skip_threshold`), skipped tracks
+        (`~positive_mask`) are NOT folded into `prev1`, `prev2`, `sess_ema`, `long_sum`, or positive
+        taste `island_prototypes`, keeping `mu_sess_final` and islands pure positive taste while
+        still allowing `SkipVetoHead` to process skipped tracks separately.
       - Causal spherical taste islands at step `t` (`step_island_prototypes[:, t]`) depend strictly on
-        past valid non-zero plays `< t`, never touching event `t`, `> t`, or candidates.
+        past valid non-zero positive plays `< t`, never touching event `t`, `> t`, or candidates.
       - Final prediction-time states (`z_step_final`, `mu_sess_final`, `mu_long_final`,
-        `island_prototypes`, `island_weights`, `island_valid`) reflect all valid history events `0..T-1`
-        and ignore padded positions (`~valid_mask`).
+        `island_prototypes`, `island_weights`, `island_valid`) reflect all valid positive history events
+        `0..T-1` and ignore padded (`~valid_mask`) and skipped (`~positive_mask`) positions.
     """
     if track_vecs.ndim != 3:
         raise ValueError(f"track_vecs must have shape (B, T, D), got {tuple(track_vecs.shape)}")
@@ -855,6 +860,14 @@ def compute_causal_session_geometry(
     dt_safe = _sanitize_nonneg_scalar(delta_prev_sec, device=device)  # (B, T) fp32
     sess_b = _sanitize_unit_flag(session_boundary, device=device) >= 0.5  # (B, T) bool
     valid = valid_mask.to(device=device, dtype=torch.bool)  # (B, T) bool
+    if positive_mask is not None:
+        if tuple(positive_mask.shape) != (B, T):
+            raise ValueError(
+                f"positive_mask must have shape {(B, T)}, got {tuple(positive_mask.shape)}"
+            )
+        pos_valid = valid & positive_mask.to(device=device, dtype=torch.bool)
+    else:
+        pos_valid = valid
 
     zeros_bd = torch.zeros((B, D), device=device, dtype=torch.float32)
     zeros_b = torch.zeros((B,), device=device, dtype=torch.float32)
@@ -923,23 +936,25 @@ def compute_causal_session_geometry(
             step_isl_pi.append(pi_t)
             step_isl_val.append(isl_val)
 
-        # Fold valid track t into causal state for subsequent steps (> t) and prediction time (t = T)
+        # Fold valid POSITIVE track t into causal positive-taste state for subsequent steps (> t)
+        # and prediction time (t = T); skipped tracks (~pos_valid) never corrupt mu_sess_final or islands.
         x_t = x_norm[:, t, :]
-        active_x = v_t & x_has_norm[:, t]
-        v_d = v_t.unsqueeze(-1)
+        p_t = pos_valid[:, t]
+        active_x = p_t & x_has_norm[:, t]
+        p_d = p_t.unsqueeze(-1)
         ax_d = active_x.unsqueeze(-1)
 
         new_prev_dt = torch.where(sess_len >= 1, dt_safe[:, t], zeros_b)
-        prev_dt = torch.where(v_t, new_prev_dt, prev_dt)
+        prev_dt = torch.where(p_t, new_prev_dt, prev_dt)
 
         new_prev2 = prev1
         new_prev1 = x_t
         new_sess_ema = torch.where((sess_len == 0).unsqueeze(-1), x_t, decay * sess_ema + x_t)
 
-        prev2 = torch.where(v_d, new_prev2, prev2)
-        prev1 = torch.where(v_d, new_prev1, prev1)
-        sess_ema = torch.where(v_d, new_sess_ema, sess_ema)
-        sess_len = torch.where(v_t, sess_len + 1, sess_len)
+        prev2 = torch.where(p_d, new_prev2, prev2)
+        prev1 = torch.where(p_d, new_prev1, prev1)
+        sess_ema = torch.where(p_d, new_sess_ema, sess_ema)
+        sess_len = torch.where(p_t, sess_len + 1, sess_len)
         long_sum = torch.where(ax_d, long_sum + x_t, long_sum)
 
         if K > 0:
@@ -1086,6 +1101,7 @@ class RawAudioSectionTokenizer(nn.Module):
         self,
         audio: TrackAudioFeatures,
         section_valid_mask: torch.Tensor | None = None,
+        cf_keep_mask: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Encode raw `TrackAudioFeatures` with arbitrary leading dims `(*lead)`.
 
@@ -1192,11 +1208,35 @@ class RawAudioSectionTokenizer(nn.Module):
                 )
             else:
                 cf_f = audio.cf_emb.reshape(flat_n, self.cf_dim)
-                if self.training and self.cf_dropout_prob > 0.0:
-                    keep = (
-                        torch.rand((flat_n, 1), device=sc.device, dtype=torch.float32)
-                        >= self.cf_dropout_prob
-                    ).to(dtype=cf_f.dtype)
+                if cf_keep_mask is not None:
+                    km = cf_keep_mask.to(device=sc.device, dtype=cf_f.dtype)
+                    if km.ndim == 1 and len(lead) >= 1 and int(km.shape[0]) == int(lead[0]):
+                        km_exp = km.reshape(lead[0], *([1] * (len(lead) - 1))).expand(*lead)
+                    elif tuple(km.shape) == tuple(lead):
+                        km_exp = km
+                    else:
+                        raise ValueError(
+                            f"cf_keep_mask shape {tuple(km.shape)} incompatible with lead shape {tuple(lead)}"
+                        )
+                    cf_f = cf_f * km_exp.reshape(flat_n, 1)
+                elif self.training and self.cf_dropout_prob > 0.0:
+                    # Per-user / per-sequence CF modality dropout so cf_dropout_prob fraction of
+                    # training sequences genuinely experience the 0%-CF pure-audio regime.
+                    if len(lead) >= 2:
+                        keep_u = (
+                            torch.rand((lead[0],), device=sc.device, dtype=torch.float32)
+                            >= self.cf_dropout_prob
+                        ).to(dtype=cf_f.dtype)
+                        keep = (
+                            keep_u.reshape(lead[0], *([1] * (len(lead) - 1)))
+                            .expand(*lead)
+                            .reshape(flat_n, 1)
+                        )
+                    else:
+                        keep = (
+                            torch.rand((flat_n, 1), device=sc.device, dtype=torch.float32)
+                            >= self.cf_dropout_prob
+                        ).to(dtype=cf_f.dtype)
                     cf_f = cf_f * keep
             parts.append(cf_f.unsqueeze(1).expand(flat_n, K, self.cf_dim))
 
@@ -1875,9 +1915,14 @@ class UserTasteTransformer(nn.Module):
         )
         return cos.to(device=device, dtype=dtype), sin.to(device=device, dtype=dtype)
 
-    def encode_candidates(self, cand_audio: TrackAudioFeatures) -> torch.Tensor:
+    def encode_candidates(
+        self,
+        cand_audio: TrackAudioFeatures,
+        *,
+        cf_keep_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         """Encode candidate tracks `(*lead)` into L2-normalized `(*lead, K, d_section)` section tokens."""
-        sec_tokens, _, _ = self.audio_tokenizer(cand_audio)
+        sec_tokens, _, _ = self.audio_tokenizer(cand_audio, cf_keep_mask=cf_keep_mask)
         return sec_tokens
 
     @torch.no_grad()
@@ -1970,6 +2015,7 @@ class UserTasteTransformer(nn.Module):
         *,
         pos_ids: torch.Tensor | None = None,
         return_step_islands: bool = False,
+        cf_keep_mask: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
         """Run the causal RoPE + `DIFF V2` history encoder over `(B, T)` user interactions.
 
@@ -1987,17 +2033,23 @@ class UserTasteTransformer(nn.Module):
         sec_tokens, sec_hidden, track_tokens = self.audio_tokenizer(
             hist_audio,
             section_valid_mask=heard_mask,
+            cf_keep_mask=cf_keep_mask,
         )
         mask_b = hist_mask.to(device=track_tokens.device, dtype=torch.bool)
 
         geom: dict[str, torch.Tensor] | None = None
         if self._has_crucible_primitives:
             hist_track_vecs = pool_track_section_vectors(sec_tokens, section_valid_mask=heard_mask)
+            comp_clean = _sanitize_completion_ratio(
+                hist_engagement.completion_ratio, device=track_tokens.device
+            )
+            pos_event_mask = mask_b & (comp_clean >= float(self.cfg.skip_threshold))
             geom = compute_causal_session_geometry(
                 hist_track_vecs,
                 hist_engagement.delta_prev_sec,
                 hist_engagement.session_boundary,
                 mask_b,
+                positive_mask=pos_event_mask,
                 session_ema_decay=float(self.cfg.session_ema_decay),
                 n_islands=int(self.cfg.n_taste_islands),
                 island_ema_decay=float(self.cfg.island_ema_decay),
@@ -2037,6 +2089,7 @@ class UserTasteTransformer(nn.Module):
         hist_mask: torch.Tensor,
         *,
         prefix_len: int | None = None,
+        cf_keep_mask: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
         """Encode user history (optionally truncated strictly to `prefix_len`) into taste + skip states."""
         if prefix_len is not None:
@@ -2071,7 +2124,9 @@ class UserTasteTransformer(nn.Module):
             )
             hist_mask = hist_mask[:, :p]
 
-        enc = self.encode_history_causal(hist_audio, hist_engagement, hist_mask)
+        enc = self.encode_history_causal(
+            hist_audio, hist_engagement, hist_mask, cf_keep_mask=cf_keep_mask
+        )
         hist_ctx = enc["hist_ctx"]
         hist_sec_hidden = enc["hist_sec_hidden"]
         mask_b = enc["hist_mask"]
@@ -2184,16 +2239,37 @@ class UserTasteTransformer(nn.Module):
         apply_temperature: bool = True,
     ) -> dict[str, torch.Tensor]:
         """End-to-end forward: encode user taste & skip vetoes, then score candidate songs."""
+        # Draw a single per-user CF modality dropout mask shared across both history and candidates
+        # so cf_dropout_prob fraction of training users genuinely see the 0%-CF pure-audio regime.
+        cf_keep_mask: torch.Tensor | None = None
+        if self.training and self.cfg.cf_dim > 0 and self.cfg.cf_dropout_prob > 0.0:
+            B_u = int(hist_audio.stream_compact.shape[0])
+            cf_keep_mask = (
+                torch.rand((B_u,), device=hist_audio.stream_compact.device, dtype=torch.float32)
+                >= float(self.cfg.cf_dropout_prob)
+            )
+
         if cand_sections is None:
             if cand_audio is None:
                 raise ValueError("Must provide either cand_audio or pre-encoded cand_sections")
-            cand_sections = self.encode_candidates(cand_audio)
+            cand_lead = cand_audio.stream_compact.shape[:-3]
+            cand_cf_keep = (
+                cf_keep_mask
+                if (
+                    cf_keep_mask is not None
+                    and len(cand_lead) >= 2
+                    and int(cand_lead[0]) == int(cf_keep_mask.shape[0])
+                )
+                else None
+            )
+            cand_sections = self.encode_candidates(cand_audio, cf_keep_mask=cand_cf_keep)
 
         user_state = self.encode_user_state(
             hist_audio,
             hist_engagement,
             hist_mask,
             prefix_len=prefix_len,
+            cf_keep_mask=cf_keep_mask,
         )
         scored = self.score_candidate_sections(
             user_state,
