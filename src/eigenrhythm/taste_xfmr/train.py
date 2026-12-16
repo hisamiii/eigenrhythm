@@ -906,6 +906,9 @@ class PackedTasteSequenceDataset(Dataset):
         hist_len: int = 64,
         n_candidates: int = 128,
         skip_threshold: float = 0.30,
+        skip_dt_ratio: float = 0.40,
+        default_track_dur_sec: float = 210.0,
+        track_durations_sec: np.ndarray | None = None,
         blocked_track_indices: set[int] | None = None,
         seed: int = 42,
     ):
@@ -923,6 +926,13 @@ class PackedTasteSequenceDataset(Dataset):
         self.hist_len = int(hist_len)
         self.n_candidates = int(n_candidates)
         self.skip_threshold = float(skip_threshold)
+        self.skip_dt_ratio = float(skip_dt_ratio)
+        self.default_track_dur_sec = float(default_track_dur_sec)
+        self.track_durations_sec = (
+            np.asarray(track_durations_sec, dtype=np.float32)
+            if track_durations_sec is not None
+            else None
+        )
         self.seed = int(seed)
         self.epoch = 0
 
@@ -999,7 +1009,9 @@ class PackedTasteSequenceDataset(Dataset):
         h_rec = np.zeros(T, dtype=np.float32)
         h_dt = np.zeros(T, dtype=np.float32)
         h_sb = np.zeros(T, dtype=np.float32)
+        h_dur_prev = np.zeros(T, dtype=np.float32)
         h_mask = np.zeros(T, dtype=np.bool_)
+        has_real_ts = bool(u.get("has_real_ts", False))
         if n_h > 0:
             h_items[:n_h] = np.clip(h_items_raw, 0, self.catalog.n_items - 1)
             h_comp[:n_h] = h_comp_raw
@@ -1008,6 +1020,19 @@ class PackedTasteSequenceDataset(Dataset):
             h_dt[:n_h] = h_dt_raw
             h_sb[:n_h] = h_sb_raw.astype(np.float32)
             h_mask[:n_h] = True
+            # Populate previous-track duration strictly for real-timestamp intra-session
+            # transitions with dt > 0 (t >= 1); leaves t=0 and timestamp-free sequences at 0.0
+            # so is_implicit_skip never triggers on synthetic/timestamp-free histories.
+            if has_real_ts and n_h >= 2:
+                for t_pos in range(1, n_h):
+                    if float(h_dt[t_pos]) > 0.0 and float(h_sb[t_pos]) < 0.5:
+                        prev_it = int(h_items[t_pos - 1])
+                        if self.track_durations_sec is not None and 0 <= prev_it < len(self.track_durations_sec):
+                            dur_v = float(self.track_durations_sec[prev_it])
+                        else:
+                            dur_v = float(self.default_track_dur_sec)
+                        if math.isfinite(dur_v) and dur_v > 0.0:
+                            h_dur_prev[t_pos] = dur_v
 
         # Assemble candidate pool: positives + explicit skip-veto negatives + sampled negatives
         C = self.n_candidates
@@ -1033,13 +1058,30 @@ class PackedTasteSequenceDataset(Dataset):
         ]
         skip_list = list(dict.fromkeys(skipped_hist))[: max(0, min(2, C - len(pos_list)))]
 
+        # Implicitly skipped history items (real-timestamp transitions 0 < dt[t] < skip_dt_ratio * dur_prev[t],
+        # attributed to t-1) are also surfaced as non-positive candidates so DPO's is_implicit_skip
+        # miner sees them on real batches without polluting SFT skip_cand_mask.
+        imp_skip_hist: list[int] = []
+        if has_real_ts and n_h >= 2:
+            skip_set_cur = set(skip_list)
+            for t_pos in range(1, n_h):
+                dur_v = float(h_dur_prev[t_pos])
+                dt_v = float(h_dt[t_pos])
+                if dur_v > 0.0 and 0.0 < dt_v < self.skip_dt_ratio * dur_v:
+                    prev_it = int(h_items[t_pos - 1])
+                    if prev_it not in all_tgt_set and prev_it not in skip_set_cur:
+                        imp_skip_hist.append(prev_it)
+        imp_skip_list = list(dict.fromkeys(imp_skip_hist))[
+            : max(0, min(2, C - len(pos_list) - len(skip_list)))
+        ]
+
         # Exclude ALL user targets (including overflow beyond max_pos), ALL history items, and skips
         # so sampled negatives never produce false negatives.
-        base_excluded = all_tgt_set | seen_hist_set | set(skip_list)
+        base_excluded = all_tgt_set | seen_hist_set | set(skip_list) | set(imp_skip_list)
         used = set(base_excluded)
 
         rng = np.random.default_rng(self.seed + self.epoch * 1_000_003 + idx * 97 + self.split_id * 17)
-        n_needed = max(0, C - len(pos_list) - len(skip_list))
+        n_needed = max(0, C - len(pos_list) - len(skip_list) - len(imp_skip_list))
         neg_list: list[int] = []
         if n_needed > 0:
             # Sample quickly without replacement where possible
@@ -1088,6 +1130,11 @@ class PackedTasteSequenceDataset(Dataset):
             cand_valid_mask[cur] = True
             log_q_corr[cur] = 0.0  # deterministic inclusion (q = 1)
             cur += 1
+        for it in imp_skip_list:
+            cand_items[cur] = it
+            cand_valid_mask[cur] = True
+            log_q_corr[cur] = 0.0  # deterministic inclusion (q = 1)
+            cur += 1
         n_neg_actual = min(len(neg_list), C - cur)
         if n_neg_actual > 0:
             n_excl_in_pool = sum(1 for it in base_excluded if it in self._valid_neg_pool_set)
@@ -1116,6 +1163,8 @@ class PackedTasteSequenceDataset(Dataset):
                 session_boundary=torch.from_numpy(h_sb),
             ),
             "hist_mask": torch.from_numpy(h_mask),
+            "hist_dt_sec": torch.from_numpy(h_dt),
+            "hist_dur_prev_sec": torch.from_numpy(h_dur_prev),
             "cand_audio": self.catalog.gather(cand_items),
             "cand_item_idx": torch.from_numpy(cand_items),
             "pos_mask": torch.from_numpy(pos_mask),
@@ -1162,6 +1211,10 @@ def collate_taste_batch(samples: list[dict[str, Any]]) -> dict[str, Any]:
     }
     if "hist_item_idx" in samples[0]:
         out["hist_item_idx"] = torch.stack([s["hist_item_idx"] for s in samples], dim=0)
+    if "hist_dt_sec" in samples[0]:
+        out["hist_dt_sec"] = torch.stack([s["hist_dt_sec"] for s in samples], dim=0)
+    if "hist_dur_prev_sec" in samples[0]:
+        out["hist_dur_prev_sec"] = torch.stack([s["hist_dur_prev_sec"] for s in samples], dim=0)
     if "seen_cand_mask" in samples[0]:
         out["seen_cand_mask"] = torch.stack([s["seen_cand_mask"] for s in samples], dim=0)
     if "log_q_correction" in samples[0]:

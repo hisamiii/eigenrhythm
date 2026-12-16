@@ -1225,16 +1225,34 @@ def pack_user_sequences(
                     # Fail-closed when blocked_artist_ids exist for this catalog and artist mapping is unknown
                     if cat_blocked_arts and cand_art_id is None:
                         continue
-                    # Insert strictly before the final real history event (index in [0, len(hist_entries) - 1])
-                    # so synthetic skips never sit at the session tail.
-                    ins_pos = int(rng.integers(0, len(hist_entries)))
-                    if ins_pos == 0:
-                        t_hi = hist_entries[0][0]
-                        synth_ts = max(0.0, t_hi - float(rng.uniform(10.0, 120.0)))
-                    else:
+                    # Insert strictly before the final real history event so synthetic skips never sit
+                    # at the session tail, while preserving 100% of original real session boundaries.
+                    sess_gap = float(pc.session_gap_sec)
+                    if len(hist_entries) >= 2:
+                        ins_pos = int(rng.integers(1, len(hist_entries)))
                         t_lo = hist_entries[ins_pos - 1][0]
                         t_hi = hist_entries[ins_pos][0]
-                        synth_ts = float(rng.uniform(t_lo, t_hi)) if t_hi > t_lo else t_lo
+                        gap = t_hi - t_lo
+                        if gap >= sess_gap:
+                            # Keep t_hi - synth_ts >= sess_gap (preserving the real boundary at t_hi)
+                            # and synth_ts - t_lo < sess_gap (avoiding a spurious extra boundary).
+                            headroom = gap - sess_gap
+                            if headroom > 1.0:
+                                offset = float(rng.uniform(0.0, min(headroom * 0.5, sess_gap * 0.25)))
+                                synth_ts = t_lo + offset
+                            else:
+                                synth_ts = t_lo
+                        elif gap > 0.0:
+                            synth_ts = float(rng.uniform(t_lo, t_hi))
+                        else:
+                            synth_ts = t_lo
+                    else:
+                        ins_pos = 0
+                        t_hi = hist_entries[0][0]
+                        if t_hi >= sess_gap + 10.0:
+                            synth_ts = max(0.0, t_hi - sess_gap - float(rng.uniform(10.0, 120.0)))
+                        else:
+                            synth_ts = max(0.0, t_hi - float(rng.uniform(10.0, 120.0)))
                     synth_comp = float(rng.uniform(0.02, max(0.03, pc.skip_threshold - 0.03)))
                     hist_entries.insert(ins_pos, (synth_ts, cand, synth_comp, 1.0, 1))
                     user_pos_set.add(cand)

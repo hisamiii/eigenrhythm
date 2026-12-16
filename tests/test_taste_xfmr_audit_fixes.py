@@ -511,18 +511,269 @@ def test_dpo_miner_wires_is_implicit_skip_and_eliminates_1000_priority_collision
     # Row 1 MUST choose pop-trap (index 2) despite -9000 vs +9000 logit gap
     assert int(mined["rejected_idx"][1].item()) == 2
 
-    # History-level implicit skip detection propagates to matching candidate via hist_item_idx/cand_item_idx
+    # History-level implicit skip detection: dt[:, t] measures how long track t-1 played,
+    # so dt=[0, 10] with dur_prev=[200, 200] flags hist_item_idx[0]=10 (NOT hist_item_idx[1]=20).
     mined_hist = mine_dpo_preference_indices(
         torch.tensor([[0.0, 9000.0, -9000.0]], dtype=torch.float32),
         torch.tensor([[True, False, False]], dtype=torch.bool),
         hist_item_idx=torch.tensor([[10, 20]], dtype=torch.long),
         hist_mask=torch.tensor([[True, True]], dtype=torch.bool),
-        hist_dt_sec=torch.tensor([[180.0, 10.0]], dtype=torch.float32),
+        hist_dt_sec=torch.tensor([[0.0, 10.0]], dtype=torch.float32),
         hist_dur_prev_sec=torch.tensor([[200.0, 200.0]], dtype=torch.float32),
-        cand_item_idx=torch.tensor([[99, 11, 20]], dtype=torch.long),
+        cand_item_idx=torch.tensor([[99, 20, 10]], dtype=torch.long),
         skip_dt_ratio=0.40,
     )
     assert int(mined_hist["rejected_idx"][0].item()) == 2
+
+
+def test_dpo_implicit_skip_no_t0_false_skip_and_correct_prev_item_attribution() -> None:
+    """Gate blocker #2: t=0 dt=0 never triggers; dt[:, t] attributes skip to hist_item_idx[:, t-1]."""
+    # Candidates: idx 0 is unseen positive (99), idx 1 is hist item t=0 (10),
+    # idx 2 is hist item t=1 (20), idx 3 is hard non-skip negative (50, logit +5000).
+    ref_logits = torch.tensor([[0.0, -100.0, 10.0, 5000.0]], dtype=torch.float32)
+    pos_mask = torch.tensor([[True, False, False, False]], dtype=torch.bool)
+    hist_items = torch.tensor([[10, 20, 30]], dtype=torch.long)
+    hist_mask = torch.tensor([[True, True, True]], dtype=torch.bool)
+    cand_items = torch.tensor([[99, 10, 20, 50]], dtype=torch.long)
+    dur_prev = torch.tensor([[200.0, 200.0, 200.0]], dtype=torch.float32)
+
+    # 1. hist_dt=[0, 250, 250]: 0 implicit skips -> hardest negative (idx 3, logit +5000) wins.
+    m_none = mine_dpo_preference_indices(
+        ref_logits,
+        pos_mask,
+        hist_item_idx=hist_items,
+        hist_mask=hist_mask,
+        hist_dt_sec=torch.tensor([[0.0, 250.0, 250.0]], dtype=torch.float32),
+        hist_dur_prev_sec=dur_prev,
+        cand_item_idx=cand_items,
+        skip_dt_ratio=0.40,
+    )
+    assert int(m_none["rejected_idx"][0].item()) == 3
+
+    # 2. hist_dt=[0, 20, 200]: dt[1]=20 < 80 -> flags item t=0 (item 10 -> cand idx 1), NOT item t=1 (20 -> idx 2).
+    m_prev = mine_dpo_preference_indices(
+        ref_logits,
+        pos_mask,
+        hist_item_idx=hist_items,
+        hist_mask=hist_mask,
+        hist_dt_sec=torch.tensor([[0.0, 20.0, 200.0]], dtype=torch.float32),
+        hist_dur_prev_sec=dur_prev,
+        cand_item_idx=cand_items,
+        skip_dt_ratio=0.40,
+    )
+    assert int(m_prev["rejected_idx"][0].item()) == 1
+
+    # 3. Same dt=[0, 20, 200] across a session boundary at t=1 -> ignored (0 skips -> cand idx 3 wins).
+    m_sb = mine_dpo_preference_indices(
+        ref_logits,
+        pos_mask,
+        hist_item_idx=hist_items,
+        hist_mask=hist_mask,
+        hist_dt_sec=torch.tensor([[0.0, 20.0, 200.0]], dtype=torch.float32),
+        hist_dur_prev_sec=dur_prev,
+        hist_session_boundary=torch.tensor([[1.0, 1.0, 0.0]], dtype=torch.float32),
+        cand_item_idx=cand_items,
+        skip_dt_ratio=0.40,
+    )
+    assert int(m_sb["rejected_idx"][0].item()) == 3
+
+
+def test_dpo_real_packed_batch_end_to_end_implicit_skip_wiring(tmp_path: Path) -> None:
+    """Gate blocker #2: PackedTasteSequenceDataset -> collate -> DPO miner wires real-ts implicit skips only."""
+    from eigenrhythm.taste_xfmr.train import collate_taste_batch
+
+    n_cat = 30
+    # User 0: has_real_ts=True; track 0 played for only 20s before track 1 (implicit skip of track 0!),
+    # all completion_ratio=0.95 so skip_cand_mask is False and ONLY is_implicit_skip can detect it.
+    # User 1: has_real_ts=False (timestamp-free CSR) -> hist_dur_prev_sec MUST stay all zeros (0 false skips).
+    records = [
+        UserSequenceRecord(
+            user_key="u_real_ts",
+            source_name="listenbrainz_2026_clean",
+            catalog="p6",
+            has_real_timestamps=True,
+            events=[
+                InteractionEvent(item_idx=0, timestamp=1_700_000_000.0, play_count=1.0, completion_ratio=0.95),
+                InteractionEvent(item_idx=1, timestamp=1_700_000_020.0, play_count=1.0, completion_ratio=0.95),
+                InteractionEvent(item_idx=2, timestamp=1_700_000_320.0, play_count=1.0, completion_ratio=0.95),
+                InteractionEvent(item_idx=3, timestamp=1_700_000_620.0, play_count=1.0, completion_ratio=0.95),
+                InteractionEvent(item_idx=4, timestamp=1_700_000_920.0, play_count=1.0, completion_ratio=0.95),
+            ],
+        ),
+        UserSequenceRecord(
+            user_key="u_no_ts",
+            source_name="wave3_p6_surgical",
+            catalog="p6",
+            has_real_timestamps=False,
+            events=[
+                InteractionEvent(item_idx=5 + j, play_count=2.0, completion_ratio=0.95)
+                for j in range(5)
+            ],
+        ),
+    ]
+    shard_dir = tmp_path / "shards_dpo_imp"
+    pack_user_sequences(
+        records,
+        shard_dir,
+        blocklist=ZeroLeakageBlocklist(),
+        cfg=PackerConfig(
+            seed=7,
+            min_history_len=3,
+            max_history_len=16,
+            n_targets=1,
+            n_catalog_items=n_cat,
+            val_user_frac=0.0,
+            test_user_frac=0.0,
+        ),
+    )
+    store = CatalogAudioStore(
+        stream_compact=np.zeros((n_cat, 5, 6, 256), dtype=np.float16),
+        trajectory=np.zeros((n_cat, 6), dtype=np.float16),
+        dynamics_16=np.zeros((n_cat, 16), dtype=np.float16),
+        stem_active=np.ones((n_cat, 6, 4), dtype=np.float16),
+    )
+    ds = PackedTasteSequenceDataset(shard_dir, store, hist_len=8, n_candidates=8, seed=7)
+    batch = collate_taste_batch([ds[0], ds[1]])
+
+    # Real-ts user (row 0): t=0 has dur_prev=0.0, t=1..3 have dur_prev=210.0; item 0 appears in candidates
+    assert float(batch["hist_dur_prev_sec"][0, 0].item()) == 0.0
+    assert float(batch["hist_dur_prev_sec"][0, 1].item()) == 210.0
+    assert float(batch["hist_dt_sec"][0, 1].item()) == 20.0
+    assert bool(batch["skip_cand_mask"][0].any().item()) is False  # no explicit comp < skip_threshold
+    c0_list = batch["cand_item_idx"][0].tolist()
+    assert 0 in c0_list
+    slot_imp = c0_list.index(0)
+
+    # Timestamp-free user (row 1): hist_dur_prev_sec is identically 0.0 (never triggers implicit skip)
+    assert float(batch["hist_dur_prev_sec"][1].abs().max().item()) == 0.0
+
+    # Give every non-implicit-skip negative huge +9000 logit and slot_imp -9000 logit:
+    # row 0 MUST still pick slot_imp (track 0) via live is_implicit_skip!
+    fake_ref_logits = torch.full((2, 8), 9000.0, dtype=torch.float32)
+    fake_ref_logits[0, slot_imp] = -9000.0
+    mined = mine_dpo_preference_indices(
+        fake_ref_logits,
+        batch["pos_mask"],
+        cand_valid_mask=batch["cand_valid_mask"],
+        skip_cand_mask=batch["skip_cand_mask"],
+        hist_dt_sec=batch["hist_dt_sec"],
+        hist_dur_prev_sec=batch["hist_dur_prev_sec"],
+        hist_session_boundary=batch["hist_engagement"].session_boundary,
+        seen_cand_mask=batch["seen_cand_mask"],
+        hist_item_idx=batch["hist_item_idx"],
+        hist_mask=batch["hist_mask"],
+        cand_item_idx=batch["cand_item_idx"],
+        skip_dt_ratio=0.40,
+    )
+    assert int(mined["rejected_idx"][0].item()) == slot_imp
+
+
+def test_synthetic_skip_interleaving_preserves_100pct_real_session_boundaries_100_trials(tmp_path: Path) -> None:
+    """Gate blocker #3: 100-trial check proving 0 destroyed boundaries, 0 tail skips, 0 non-monotonic ts."""
+    sess_gap = 1800.0
+    # 3 distinct sessions with mixed gaps: intra-session (180s), exact boundary (1800s), wide boundary (5000s)
+    real_timestamps = [
+        1_700_000_000.0,
+        1_700_000_180.0,  # intra-session (sb=0)
+        1_700_001_980.0,  # exact boundary == 1800s (sb=1)
+        1_700_002_200.0,  # intra-session (sb=0)
+        1_700_007_200.0,  # wide boundary == 5000s (sb=1)
+        1_700_007_500.0,  # intra-session (sb=0)
+        1_700_012_000.0,  # wide boundary == 4500s (sb=1)
+        1_700_012_300.0,  # tail real event (sb=0)
+        1_700_015_000.0,  # target
+    ]
+    expected_real_sb = [1, 0, 1, 0, 1, 0, 1, 0]
+
+    total_injected = 0
+    for trial in range(100):
+        rec = UserSequenceRecord(
+            user_key=f"u_trial_{trial}",
+            source_name="listenbrainz_2026_clean",
+            catalog="p6",
+            has_real_timestamps=True,
+            events=[
+                InteractionEvent(
+                    item_idx=j,
+                    timestamp=ts,
+                    play_count=1.0,
+                    completion_ratio=0.95,
+                )
+                for j, ts in enumerate(real_timestamps)
+            ],
+        )
+        sd = tmp_path / f"trial_{trial}"
+        man = pack_user_sequences(
+            [rec],
+            sd,
+            blocklist=ZeroLeakageBlocklist(),
+            cfg=PackerConfig(
+                seed=trial,
+                min_history_len=3,
+                max_history_len=32,
+                n_targets=1,
+                session_gap_sec=sess_gap,
+                synthetic_skip_rate=0.5,
+                n_catalog_items=100,
+                val_user_frac=0.0,
+                test_user_frac=0.0,
+            ),
+        )
+        rd = MemmapSequenceShardReader(sd / "shards" / man["shards"][0]["shard_name"])
+        u = rd.get_user(0)
+        synth = u["hist_is_synthetic_skip"]
+        sb = u["hist_session_boundary"]
+        recency = u["hist_recency_sec"]
+
+        # 0 tail skips
+        assert int(synth[-1]) == 0
+        # 0 non-monotonic timestamps (recency must be non-increasing)
+        assert np.all(np.diff(recency) <= 1e-4)
+        # 0 destroyed real session boundaries AND 0 spurious boundaries on synthetic skips
+        real_mask = synth == 0
+        assert sb[real_mask].tolist() == expected_real_sb
+        assert np.all(sb[synth == 1] == 0)
+        total_injected += int(np.sum(synth == 1))
+
+    assert total_injected >= 300
+
+
+def test_per_user_cf_dropout_shared_1d_candidates_exact_zero_diff() -> None:
+    """Gate item #4: 1D shared (C,) candidates enforce exact per-user CF dropout (0.0 diff on dropped users)."""
+    cfg = TasteXfmrConfig.with_v22_heads("tiny", include_cf=True, cf_dropout_prob=0.5)
+    model = UserTasteTransformer(cfg).train()
+    B, T, C = 32, 8, 6
+    ha = _make_audio((B, T), seed=31, global_dim=cfg.global_acoustic_dim, mrl_dim=cfg.acoustic_mrl_dim, cf_dim=cfg.cf_dim)
+    ca_1d = _make_audio((C,), seed=32, global_dim=cfg.global_acoustic_dim, mrl_dim=cfg.acoustic_mrl_dim, cf_dim=cfg.cf_dim)
+    ca_1d_alt = TrackAudioFeatures(
+        stream_compact=ca_1d.stream_compact,
+        trajectory=ca_1d.trajectory,
+        dynamics_16=ca_1d.dynamics_16,
+        stem_active=ca_1d.stem_active,
+        global_acoustic=ca_1d.global_acoustic,
+        acoustic_mrl_emb=ca_1d.acoustic_mrl_emb,
+        cf_emb=ca_1d.cf_emb * -5.0 + 3.0,
+    )
+    eng = ImplicitEngagement(
+        completion_ratio=torch.full((B, T), 0.9),
+        play_count=torch.ones((B, T)),
+        recency_sec=torch.linspace(1000.0, 10.0, T).unsqueeze(0).expand(B, T),
+        delta_prev_sec=torch.full((B, T), 60.0),
+        session_boundary=torch.zeros((B, T)),
+    )
+    h_mask = torch.ones((B, T), dtype=torch.bool)
+
+    with torch.no_grad():
+        torch.manual_seed(777)
+        out1 = model(ha, eng, h_mask, cand_audio=ca_1d)
+        torch.manual_seed(777)
+        out2 = model(ha, eng, h_mask, cand_audio=ca_1d_alt)
+
+    per_user_diff = (out1["logits"] - out2["logits"]).abs().max(dim=-1).values
+    n_exact_zero = int((per_user_diff == 0.0).sum().item())
+    n_changed = int((per_user_diff > 1e-4).sum().item())
+    assert 6 <= n_exact_zero <= 26, f"expected ~16 dropped users with exact 0.0 diff, got {n_exact_zero}"
+    assert 6 <= n_changed <= 26, f"expected ~16 kept users with non-zero diff, got {n_changed}"
 
 
 def test_eval_bridge_ultra_indie_tier_masks_candidates_and_targets() -> None:

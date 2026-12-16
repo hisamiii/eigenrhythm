@@ -272,6 +272,71 @@ def calibrate_disjoint_artist_val_tau(
     return cal
 
 
+def score_personal_chrono_zero_leak(
+    mu_raw: np.ndarray,
+    c2_raw: np.ndarray,
+    mx_raw: np.ndarray,
+    cf_raw: np.ndarray | None,
+    *,
+    keys: Sequence[str],
+    plays_by_key: Mapping[str, Sequence[float]],
+    quodlibet_by_key: Mapping[str, Mapping[str, Any]] | None,
+    local_mask: np.ndarray,
+    cutoff: int,
+    lam: float = 8.0,
+    bg_scale: float = 1.0,
+    seed: int = 7,
+) -> np.ndarray:
+    """Score chronological personal split using strictly pre-cutoff (`< cutoff`) information only.
+
+    Never peeks at `t >= cutoff` plays or post-cutoff skips:
+      - Inductive whitener is fit strictly on pre-cutoff active tracks (`< cutoff`).
+      - Contrastive ridge uses `train_pool_mask=local_mask` so post-cutoff test positives and
+        post-cutoff test skips are treated identically as unlabeled background.
+    """
+    n_items = len(keys)
+    local_m = np.asarray(local_mask, dtype=bool)
+    ch_idxs: list[int] = []
+    ch_ts: list[float] = []
+    ch_skip_list: list[int] = []
+    pre_cutoff_mask = np.zeros(n_items, dtype=bool)
+
+    for i, k in enumerate(keys):
+        if not local_m[i]:
+            continue
+        for t in plays_by_key.get(k, ()):
+            if float(t) < float(cutoff):
+                ch_idxs.append(i)
+                ch_ts.append(float(t))
+                pre_cutoff_mask[i] = True
+        if quodlibet_by_key is not None:
+            q = quodlibet_by_key.get(k)
+            if q:
+                last_act = max(int(q.get("last_played", 0)), int(q.get("last_started", 0)))
+                if 0 < last_act < int(cutoff):
+                    pre_cutoff_mask[i] = True
+                    if int(q.get("skip_count", 0)) >= 1 and int(q.get("play_count", 0)) == 0:
+                        ch_skip_list.append(i)
+
+    ch_ev_i = np.asarray(ch_idxs, dtype=np.int64)
+    ch_ev_t = np.asarray(ch_ts, dtype=np.float64)
+    ch_skip_i = np.asarray(ch_skip_list, dtype=np.int64) if ch_skip_list else None
+    chrono_whitener_mask = pre_cutoff_mask if int(pre_cutoff_mask.sum()) >= 3 else local_m
+
+    joint_chrono = build_inductive_personal_joint(
+        mu_raw, c2_raw, mx_raw, cf_raw, chrono_whitener_mask, seed=seed
+    )
+    return solve_contrastive_personal_ridge(
+        joint_chrono,
+        ch_ev_i,
+        ch_ev_t,
+        train_pool_mask=local_m,
+        skip_i=ch_skip_i,
+        lam=lam,
+        bg_scale=bg_scale,
+    )
+
+
 def evaluate_personal_library_v2(
     data_root: Path,
     *,
@@ -319,22 +384,21 @@ def evaluate_personal_library_v2(
                 ts_l.append(float(t))
         return np.asarray(idxs, dtype=np.int64), np.asarray(ts_l, dtype=np.float64)
 
-    ch_ev_i, ch_ev_t = _build_ev(for_artist=False)
     ar_ev_i, ar_ev_t = _build_ev(for_artist=True)
 
-    # Extract explicit pre-cutoff skips if present on universe (strictly < cutoff)
-    ch_skip_list: list[int] = []
+    # Extract explicit non-held-out artist skips from uni.quodlibet for the unseen-artist split.
     ar_skip_list: list[int] = []
-    skips_map = getattr(uni, "skips", None)
-    if isinstance(skips_map, Mapping):
+    ql_map = getattr(uni, "quodlibet", None)
+    if isinstance(ql_map, Mapping):
         for k in local:
             i = p_k2i[k]
-            sk_ts = skips_map.get(k, ())
-            if any(float(t) < float(cutoff) for t in sk_ts):
-                ch_skip_list.append(i)
-            if art_of[k] not in held_arts and len(sk_ts) > 0:
+            q = ql_map.get(k)
+            if not q:
+                continue
+            sk_cnt = int(q.get("skip_count", 0))
+            pl_cnt = int(q.get("play_count", 0))
+            if art_of[k] not in held_arts and sk_cnt >= 1 and pl_cnt == 0:
                 ar_skip_list.append(i)
-    ch_skip_i = np.asarray(ch_skip_list, dtype=np.int64) if ch_skip_list else None
     ar_skip_i = np.asarray(ar_skip_list, dtype=np.int64) if ar_skip_list else None
 
     with np.load(personal_emb_npz, allow_pickle=False) as d:
@@ -352,43 +416,27 @@ def evaluate_personal_library_v2(
     mx_ord = mx_raw_all[order]
     cf_ord = cf_raw_all[order] if cf_raw_all is not None else None
 
-    # Strictly inductive whiteners:
-    # - artist split: fit strictly on ~held_art_mask (never touching held-out artist tracks)
-    # - chrono split: fit strictly on tracks excluding post-cutoff-only test tracks
-    artist_fit_mask = ~held_art_mask
-    post_only_mask = np.array(
-        [
-            (not any(float(t) < float(cutoff) for t in uni.plays.get(k, ())))
-            and (
-                any(float(t) >= float(cutoff) for t in uni.plays.get(k, ()))
-                or (
-                    isinstance(skips_map, Mapping)
-                    and any(float(t) >= float(cutoff) for t in skips_map.get(k, ()))
-                )
-            )
-            for k in store.keys
-        ],
-        dtype=bool,
-    )
-    chrono_fit_mask = ~post_only_mask
-    if int(chrono_fit_mask.sum()) < 3:
-        chrono_fit_mask = artist_fit_mask
-
-    joint_chrono = build_inductive_personal_joint(
-        mu_ord, c2_ord, mx_ord, cf_ord, chrono_fit_mask, seed=seed
-    )
-    joint_artist = build_inductive_personal_joint(
-        mu_ord, c2_ord, mx_ord, cf_ord, artist_fit_mask, seed=seed + 10
-    )
-
-    s_chrono = solve_contrastive_personal_ridge(
-        joint_chrono,
-        ch_ev_i,
-        ch_ev_t,
-        train_pool_mask=local_mask & chrono_fit_mask,
-        skip_i=ch_skip_i,
+    # Strictly inductive, zero-future-leakage scoring:
+    # - chrono split uses strictly pre-cutoff (< cutoff) activity for whitening and treats all
+    #   post-cutoff tracks symmetrically inside train_pool_mask=local_mask.
+    # - artist split fits strictly on ~held_art_mask (never touching held-out artist tracks).
+    s_chrono = score_personal_chrono_zero_leak(
+        mu_ord,
+        c2_ord,
+        mx_ord,
+        cf_ord,
+        keys=store.keys,
+        plays_by_key=uni.plays,
+        quodlibet_by_key=ql_map if isinstance(ql_map, Mapping) else None,
+        local_mask=local_mask,
+        cutoff=cutoff,
         lam=lam,
         bg_scale=bg_scale,
+        seed=seed,
+    )
+    artist_fit_mask = ~held_art_mask
+    joint_artist = build_inductive_personal_joint(
+        mu_ord, c2_ord, mx_ord, cf_ord, artist_fit_mask, seed=seed + 10
     )
     s_artist = solve_contrastive_personal_ridge(
         joint_artist,
@@ -475,5 +523,6 @@ __all__ = [
     "calibrate_unseen_chrono_tau",
     "evaluate_personal_library_v2",
     "fit_transform_inductive_whitener",
+    "score_personal_chrono_zero_leak",
     "solve_contrastive_personal_ridge",
 ]

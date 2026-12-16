@@ -10,6 +10,7 @@ from eigenrhythm.bench.personal_library_v2 import (
     calibrate_disjoint_artist_val_tau,
     calibrate_unseen_chrono_tau,
     fit_transform_inductive_whitener,
+    score_personal_chrono_zero_leak,
     solve_contrastive_personal_ridge,
 )
 
@@ -162,3 +163,68 @@ def test_disjoint_artist_val_tau_never_touches_held_out_artists_and_handles_empt
     assert cal_a is not None and cal_b is not None
     assert np.isfinite(cal_a["tau"]) and cal_a["tau"] > 0.0
     assert abs(cal_a["tau"] - cal_b["tau"]) < 1e-12
+
+
+def test_chrono_zero_future_leakage_20seed_gaussian_noise_null() -> None:
+    """Gate blocker #1: chrono scoring must never leak post-cutoff labels (20-seed Gaussian null ~0.50)."""
+    n_items = 240
+    cutoff = 1_700_000_000
+    keys = [f"k{i}" for i in range(n_items)]
+    local_mask = np.ones(n_items, dtype=bool)
+
+    # Layout:
+    #   [0..79]:   pre-cutoff played tracks (t < cutoff)
+    #   [80..119]: post-cutoff unseen positives (t >= cutoff, chrono_pos=True)
+    #   [120..159]: post-cutoff unseen skips in quodlibet (chrono_pos=False, no pre-cutoff activity)
+    #   [160..239]: unplayed background tracks
+    plays_a: dict[str, list[float]] = {}
+    ql_a: dict[str, dict[str, int]] = {}
+    for i in range(80):
+        plays_a[f"k{i}"] = [float(cutoff - (i + 1) * 3600)]
+    for i in range(80, 120):
+        plays_a[f"k{i}"] = [float(cutoff + (i - 79) * 3600)]
+    for i in range(120, 160):
+        ql_a[f"k{i}"] = {"skip_count": 2, "play_count": 0, "last_played": 0, "last_started": 0}
+
+    # Swapped future labels: swap which post-cutoff tracks are positives vs skips
+    plays_b = {k: list(v) for k, v in plays_a.items() if int(k[1:]) < 80}
+    ql_b: dict[str, dict[str, int]] = {}
+    for i in range(120, 160):
+        plays_b[f"k{i}"] = [float(cutoff + (i - 119) * 3600)]
+    for i in range(80, 120):
+        ql_b[f"k{i}"] = {"skip_count": 2, "play_count": 0, "last_played": 0, "last_started": 0}
+
+    ch_idx = np.arange(80, 160, dtype=np.int64)
+    ch_pos = np.array([i < 120 for i in ch_idx], dtype=bool)
+
+    aucs: list[float] = []
+    for seed in range(20):
+        rng = np.random.default_rng(1000 + seed)
+        mu = rng.standard_normal((n_items, 32)).astype(np.float32)
+        c2 = rng.standard_normal((n_items, 32)).astype(np.float32)
+        mx = rng.standard_normal((n_items, 32)).astype(np.float32)
+        s_a = score_personal_chrono_zero_leak(
+            mu, c2, mx, None,
+            keys=keys,
+            plays_by_key=plays_a,
+            quodlibet_by_key=ql_a,
+            local_mask=local_mask,
+            cutoff=cutoff,
+            seed=seed,
+        )
+        if seed == 0:
+            # Strict mathematical proof: flipping post-cutoff labels cannot alter s_chrono by 1 bit
+            s_b = score_personal_chrono_zero_leak(
+                mu, c2, mx, None,
+                keys=keys,
+                plays_by_key=plays_b,
+                quodlibet_by_key=ql_b,
+                local_mask=local_mask,
+                cutoff=cutoff,
+                seed=seed,
+            )
+            assert np.array_equal(s_a, s_b)
+        aucs.append(_roc_auc(s_a[ch_idx], ch_pos))
+
+    mean_auc = float(np.mean(aucs))
+    assert 0.46 < mean_auc < 0.54, f"20-seed Gaussian noise chrono AUC leaked: mean={mean_auc:.5f}"

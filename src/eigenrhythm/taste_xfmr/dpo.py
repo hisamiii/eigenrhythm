@@ -263,6 +263,7 @@ def mine_dpo_preference_indices(
     cand_dur_prev_sec: torch.Tensor | None = None,
     hist_dt_sec: torch.Tensor | None = None,
     hist_dur_prev_sec: torch.Tensor | None = None,
+    hist_session_boundary: torch.Tensor | None = None,
     skip_dt_ratio: float = 0.40,
     seen_cand_mask: torch.Tensor | None = None,
     hist_item_idx: torch.Tensor | None = None,
@@ -348,12 +349,26 @@ def mine_dpo_preference_indices(
         )
         eff_skip_mask = eff_skip_mask | imp_cand.to(device=logits.device, dtype=torch.bool)
     if hist_dt_sec is not None and hist_dur_prev_sec is not None and eq_hist_cand is not None:
-        imp_hist = is_implicit_skip(
-            hist_dt_sec.to(device=logits.device),
-            hist_dur_prev_sec.to(device=logits.device),
-            skip_dt_ratio=float(skip_dt_ratio),
-        ).to(device=logits.device, dtype=torch.bool)
-        eff_skip_mask = eff_skip_mask | (eq_hist_cand & imp_hist.unsqueeze(1)).any(dim=-1)
+        # hist_dt_sec[:, t] (delta_prev_sec) is the inter-event time between t-1 and t,
+        # measuring how long track t-1 played before moving on to t. Never flag t=0 (dt=0),
+        # require both t-1 and t valid in hist_mask, ignore transitions across session
+        # boundaries, and attribute the implicit skip to hist_item_idx[:, t-1].
+        T_h = int(hist_dt_sec.shape[1])
+        imp_hist_item = torch.zeros((B, T_h), device=logits.device, dtype=torch.bool)
+        if T_h >= 2:
+            trans_skip = is_implicit_skip(
+                hist_dt_sec[:, 1:].to(device=logits.device),
+                hist_dur_prev_sec[:, 1:].to(device=logits.device),
+                skip_dt_ratio=float(skip_dt_ratio),
+            ).to(device=logits.device, dtype=torch.bool)
+            if hist_mask is not None:
+                hm_b = hist_mask.to(device=logits.device, dtype=torch.bool)
+                trans_skip = trans_skip & hm_b[:, :-1] & hm_b[:, 1:]
+            if hist_session_boundary is not None:
+                sb_b = hist_session_boundary.to(device=logits.device).float() >= 0.5
+                trans_skip = trans_skip & (~sb_b[:, 1:])
+            imp_hist_item[:, :-1] = trans_skip
+        eff_skip_mask = eff_skip_mask | (eq_hist_cand & imp_hist_item.unsqueeze(1)).any(dim=-1)
 
     # Rejected: strict scale-invariant lexicographic tier selection (zero additive offset collisions)
     skip_tier = eff_skip_mask & neg_mask

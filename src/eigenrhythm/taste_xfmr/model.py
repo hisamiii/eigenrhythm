@@ -2253,16 +2253,35 @@ class UserTasteTransformer(nn.Module):
             if cand_audio is None:
                 raise ValueError("Must provide either cand_audio or pre-encoded cand_sections")
             cand_lead = cand_audio.stream_compact.shape[:-3]
-            cand_cf_keep = (
-                cf_keep_mask
-                if (
-                    cf_keep_mask is not None
-                    and len(cand_lead) >= 2
-                    and int(cand_lead[0]) == int(cf_keep_mask.shape[0])
+            if cf_keep_mask is not None and len(cand_lead) == 1:
+                # Shared 1D (C,) candidate pool during training with per-user CF dropout:
+                # encode once with CF kept and once with CF zeroed (O(2C)), then select per user
+                # so dropped users receive exact 0%-CF pure-audio candidate tokens.
+                dev_c = cand_audio.stream_compact.device
+                cand_with_cf = self.encode_candidates(
+                    cand_audio,
+                    cf_keep_mask=torch.ones(cand_lead, device=dev_c, dtype=torch.bool),
                 )
-                else None
-            )
-            cand_sections = self.encode_candidates(cand_audio, cf_keep_mask=cand_cf_keep)
+                cand_no_cf = self.encode_candidates(
+                    cand_audio,
+                    cf_keep_mask=torch.zeros(cand_lead, device=dev_c, dtype=torch.bool),
+                )
+                cand_sections = torch.where(
+                    cf_keep_mask[:, None, None, None],
+                    cand_with_cf.unsqueeze(0),
+                    cand_no_cf.unsqueeze(0),
+                )
+            else:
+                cand_cf_keep = (
+                    cf_keep_mask
+                    if (
+                        cf_keep_mask is not None
+                        and len(cand_lead) >= 2
+                        and int(cand_lead[0]) == int(cf_keep_mask.shape[0])
+                    )
+                    else None
+                )
+                cand_sections = self.encode_candidates(cand_audio, cf_keep_mask=cand_cf_keep)
 
         user_state = self.encode_user_state(
             hist_audio,
