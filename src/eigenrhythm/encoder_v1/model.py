@@ -217,7 +217,7 @@ class PerHeadLayerWeighting(nn.Module):
     def forward(self, stacked_layers: torch.Tensor) -> torch.Tensor:
         """Aggregate `stacked_layers: (B, L, T, D)` -> `(B, T, D)` via learned softmax weights."""
         w = torch.softmax(self.logits.float(), dim=0).to(dtype=stacked_layers.dtype)  # (L,)
-        return (stacked_layers * w.view(1, self.num_layers, 1, 1)).sum(dim=1)
+        return (stacked_layers * w.view(1, self.num_layers, 1, 1)).sum(dim=1, dtype=stacked_layers.dtype)
 
 
 def _conv_out_len(length: int, kernel: int, stride: int, padding: int) -> int:
@@ -499,15 +499,29 @@ class AttentiveStatsPool(nn.Module):
             nn.Linear(d_model // 2, 1),
         )
 
+    @staticmethod
+    def _stats_pool_fp32(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+        xf = x.float()
+        mean = (xf * w).sum(dim=1)
+        var = ((xf - mean.unsqueeze(1)).pow(2) * w).sum(dim=1)
+        std = torch.sqrt(var.clamp(min=0.0) + 1e-6)
+        return torch.cat([mean, std], dim=-1).to(x.dtype)
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         w = torch.softmax(self.score(x).float(), dim=1)  # (B, T, 1)
-        if x.dtype == torch.float16:
-            # fp16 max=65504 overflows x^2 on |x|>=256 (V12-01); keep fp32 path strictly for fp16
-            xf = x.float()
-            mean = (xf * w).sum(dim=1)
-            var = ((xf - mean.unsqueeze(1)).pow(2) * w).sum(dim=1)
-            std = torch.sqrt(var.clamp(min=0.0) + 1e-6)
-            return torch.cat([mean, std], dim=-1).to(x.dtype)
+        dev_type = x.device.type
+        ac_avail = dev_type in ("cuda", "cpu", "xla", "mps", "xpu", "hpu", "ipu")
+        ac_fp16 = (
+            ac_avail
+            and torch.is_autocast_enabled(dev_type)
+            and torch.get_autocast_dtype(dev_type) == torch.float16
+        )
+        if x.dtype == torch.float16 or ac_fp16:
+            # fp16 max=65504 overflows x^2 on |x|>=256 (V12-01); disable autocast so variance stays fp32
+            if ac_avail:
+                with torch.amp.autocast(device_type=dev_type, enabled=False):
+                    return self._stats_pool_fp32(x, w)
+            return self._stats_pool_fp32(x, w)
         # bf16 (max=3.4e38) & fp32: avoid allocating two extra (B, T, D) fp32 activation tensors
         w_t = w.to(dtype=x.dtype).transpose(1, 2)  # (B, 1, T)
         mean = torch.bmm(w_t, x).squeeze(1)  # (B, D)

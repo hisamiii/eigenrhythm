@@ -732,3 +732,222 @@ def test_async_hf_uploader_remote_delete_error_graceful_and_optin_lfs_purge(tmp_
     ]
     # Only the successfully deleted step ckpt (002000) has its LFS blob purged; never final/pack/kept ckpts!
     assert purged_lfs_names == ["wave3_v22_checkpoints/stage1_step_002000.pt"]
+
+
+# ---------------------------------------------------------------------------
+# 6. Adversarial Gate Regressions: fp16 Autocast V12-01, bf16 LayerWeighting,
+#    and try/finally Uploader Cleanup on Exception
+# ---------------------------------------------------------------------------
+
+
+def _autocast_test_devices() -> list[str]:
+    devs = ["cpu"]
+    if torch.cuda.is_available():
+        devs.append("cuda")
+    return devs
+
+
+@pytest.mark.parametrize("dev", _autocast_test_devices())
+def test_v12_01_attentive_stats_pool_and_encoder_v2_fp16_autocast_no_overflow(dev: str):
+    """V12-01 regression: fp16 autocast MUST NOT downcast AttentiveStatsPool variance to fp16."""
+    if dev == "cuda" and getattr(torch.version, "hip", None) is not None:
+        torch.backends.cudnn.enabled = False
+    torch.manual_seed(101)
+
+    # (a) Standalone AttentiveStatsPool(64) with x[0, 3, 5] = 400.0 (both fp32 & fp16 inputs!)
+    pool = AttentiveStatsPool(64).to(dev).train()
+    for inp_dtype in (torch.float32, torch.float16):
+        pool.zero_grad(set_to_none=True)
+        x = (torch.randn(2, 16, 64, device=dev, dtype=inp_dtype) * 0.5).detach()
+        x[0, 3, 5] = 400.0
+        x.requires_grad_(True)
+        with torch.amp.autocast(device_type=dev, dtype=torch.float16):
+            out = pool(x)
+            loss = out.float().pow(2).mean()
+        assert torch.isfinite(out).all(), f"{dev}/{inp_dtype}: AttentiveStatsPool overflowed under fp16 autocast"
+        loss.backward()
+        assert x.grad is not None and torch.isfinite(x.grad).all(), f"{dev}/{inp_dtype}: non-finite input grad"
+        for name, p in pool.named_parameters():
+            if p.grad is not None:
+                assert torch.isfinite(p.grad).all(), f"{dev}/{inp_dtype}: non-finite param grad on {name}"
+
+    # (b) Full EncoderV2Base under fp16 autocast with head_norms["mulan"].weight = 300.0
+    m = EncoderV2Base(_tiny_v2_cfg(v22=True, dropout=0.0, drop_ratio=0.0)).to(dev).eval()
+    with torch.no_grad():
+        m.head_norms["mulan"].weight.fill_(300.0)
+    feats = torch.randn(2, 240, 144, device=dev)
+    aux = torch.randn(2, 144, 4, device=dev)
+    with torch.no_grad(), torch.amp.autocast(device_type=dev, dtype=torch.float16):
+        outs = m.forward_features(feats, aux, return_teacher=True, include_cf=False)
+    for k, v in outs.items():
+        if torch.is_tensor(v):
+            assert torch.isfinite(v).all(), f"{dev}: EncoderV2Base fp16 autocast produced NaN/Inf in {k}"
+
+
+@pytest.mark.parametrize("dev", _autocast_test_devices())
+def test_per_head_layer_weighting_stays_bf16_under_bf16_autocast(dev: str):
+    """PerHeadLayerWeighting must NOT silently promote bf16 -> fp32 under torch.amp.autocast(bfloat16)."""
+    if dev == "cuda" and getattr(torch.version, "hip", None) is not None:
+        torch.backends.cudnn.enabled = False
+    torch.manual_seed(102)
+
+    lw = PerHeadLayerWeighting(6).to(dev).eval()
+    with torch.no_grad():
+        lw.logits.copy_(torch.linspace(-1.0, 1.0, 6, device=dev))
+    stacked_fp32 = torch.randn(2, 6, 16, 64, device=dev, dtype=torch.float32)
+    ref = (stacked_fp32 * torch.softmax(lw.logits, dim=0).view(1, 6, 1, 1)).sum(dim=1)
+    stacked_bf16 = stacked_fp32.bfloat16()
+
+    with torch.no_grad(), torch.amp.autocast(device_type=dev, dtype=torch.bfloat16):
+        out = lw(stacked_bf16)
+    assert out.dtype == torch.bfloat16, f"{dev}: expected bfloat16 under bf16 autocast, got {out.dtype}"
+    cos = F.cosine_similarity(out.float().reshape(-1), ref.reshape(-1), dim=0).item()
+    assert cos >= 0.9999, f"{dev}: bf16 autocast parity cos={cos:.6f} < 0.9999"
+
+    # End-to-end check inside EncoderV2Base under real bf16 autocast
+    m = EncoderV2Base(_tiny_v2_cfg(v22=True, dropout=0.0, drop_ratio=0.0)).to(dev).eval()
+    seen: dict[str, tuple[torch.dtype, torch.dtype]] = {}
+
+    def _rec(key: str):
+        def _hook(_mod, inp, out_t):
+            seen[key] = (inp[0].dtype, out_t.dtype)
+
+        return _hook
+
+    hooks = [
+        m.layer_weights["mulan"].register_forward_hook(_rec("lw")),
+        m.head_norms["mulan"].register_forward_hook(_rec("hn")),
+        m.pool_mulan.register_forward_hook(_rec("pool")),
+    ]
+    feats = torch.randn(2, 240, 144, device=dev)
+    aux = torch.randn(2, 144, 4, device=dev)
+    try:
+        with torch.no_grad(), torch.amp.autocast(device_type=dev, dtype=torch.bfloat16):
+            _ = m.forward_features(feats, aux, return_teacher=True, include_cf=False)
+    finally:
+        for h in hooks:
+            h.remove()
+
+    assert seen["lw"] == (torch.bfloat16, torch.bfloat16), f"{dev}: lw promoted: {seen}"
+    assert seen["hn"] == (torch.bfloat16, torch.bfloat16), f"{dev}: hn promoted: {seen}"
+    assert seen["pool"] == (torch.bfloat16, torch.bfloat16), f"{dev}: pool promoted: {seen}"
+
+
+def test_hf_uploader_cleanup_on_exception_and_keyboard_interrupt(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Uploader try/finally MUST clean up staging dir and drain/cancel without masking training exceptions."""
+    import w3_train_worker as w3
+
+    # (a) Context manager with failing upload + training RuntimeError: original RuntimeError MUST NOT be masked
+    staging_a = tmp_path / "staging_a"
+    f1 = tmp_path / "stage1_step_001000.pt"
+    f1.write_bytes(b"ckpt-a")
+
+    def _failing_upload(*args, **kwargs):
+        raise ConnectionError("HF 503 during crash")
+
+    with pytest.raises(RuntimeError, match="simulated OOM"):
+        with AsyncHFCheckpointUploader(
+            hf_repo="hisamiii/eigenrhythm-cache",
+            hf_ckpt_prefix="wave3_v22_checkpoints",
+            version="v2.2",
+            staging_dir=staging_a,
+            upload_fn=_failing_upload,
+        ) as up_a:
+            up_a.submit(f1, is_step_ckpt=True)
+            time.sleep(0.05)
+            raise RuntimeError("simulated OOM")
+
+    assert not up_a._worker.is_alive()
+    assert not staging_a.exists()
+
+    # (b) KeyboardInterrupt triggers drain=False: cancels unstarted queued items & cleans staging files
+    staging_b = tmp_path / "staging_b"
+    f2 = tmp_path / "stage1_step_002000.pt"
+    f2.write_bytes(b"ckpt-b")
+    uploaded_b: list[str] = []
+
+    def _fast_upload(path, hf_repo, hf_ckpt_prefix, *, version=None, remote_name=None):
+        name = remote_name or Path(path).name
+        uploaded_b.append(name)
+        return f"{hf_ckpt_prefix}/{name}"
+
+    with pytest.raises(KeyboardInterrupt):
+        with AsyncHFCheckpointUploader(
+            hf_repo="hisamiii/eigenrhythm-cache",
+            hf_ckpt_prefix="wave3_v22_checkpoints",
+            version="v2.2",
+            staging_dir=staging_b,
+            upload_fn=_fast_upload,
+        ) as up_b:
+            up_b.submit(f2, is_step_ckpt=True)
+            raise KeyboardInterrupt()
+
+    assert not up_b._worker.is_alive()
+    assert not staging_b.exists()
+
+    # (c) End-to-end run_production_training try/finally closes hf_uploader and preserves original exception
+    close_calls: list[dict[str, object]] = []
+    created_uploaders: list[AsyncHFCheckpointUploader] = []
+    orig_cls = w3.AsyncHFCheckpointUploader
+
+    class _SpyUploader(orig_cls):
+        def __init__(self, *args, **kwargs):
+            kwargs.setdefault("upload_fn", _fast_upload)
+            super().__init__(*args, **kwargs)
+            created_uploaders.append(self)
+
+        def close(self, *, raise_on_error: bool = True, drain: bool = True) -> list[str]:
+            close_calls.append({"raise_on_error": raise_on_error, "drain": drain})
+            res = super().close(raise_on_error=raise_on_error, drain=drain)
+            if len(close_calls) == 2:
+                raise OSError("simulated close error that must not mask training exc")
+            return res
+
+    monkeypatch.setattr(w3, "AsyncHFCheckpointUploader", _SpyUploader)
+
+    def _boom_oom(*args, **kwargs):
+        # Create a staging artifact first so cleanup is genuinely exercised
+        st_dir = created_uploaders[-1]._staging_dir
+        assert st_dir is not None
+        st_dir.mkdir(parents=True, exist_ok=True)
+        (st_dir / "orphan_tmp.pt").write_bytes(b"stale")
+        raise RuntimeError("simulated training OOM")
+
+    monkeypatch.setattr(w3, "ensure_local_metadata_file", _boom_oom)
+
+    def _make_tcfg(work_sub: str) -> TrainV2Config:
+        tcfg = TrainV2Config.v22_defaults()
+        tcfg.device = "cpu"
+        tcfg.stage = "stage1"
+        tcfg.work_dir = str(tmp_path / work_sub)
+        tcfg.push_checkpoints_to_hf = True
+        tcfg.async_hf_push = True
+        tcfg.use_compile = False
+        tcfg.use_fp8 = False
+        tcfg.micro_batch_size = 2
+        return tcfg
+
+    with pytest.raises(RuntimeError, match="simulated training OOM"):
+        w3.run_production_training(_make_tcfg("run_oom"), model_cfg=_tiny_v2_cfg(v22=True))
+
+    assert len(close_calls) == 1
+    assert close_calls[0] == {"raise_on_error": False, "drain": True}
+    assert not created_uploaders[0]._worker.is_alive()
+    assert not (tmp_path / "run_oom" / ".hf_upload_staging").exists()
+
+    # Even if close() itself raises during exception cleanup, the original training exception propagates unmasked
+    with pytest.raises(RuntimeError, match="simulated training OOM"):
+        w3.run_production_training(_make_tcfg("run_oom_close_err"), model_cfg=_tiny_v2_cfg(v22=True))
+    assert len(close_calls) == 2
+    assert close_calls[1] == {"raise_on_error": False, "drain": True}
+
+    # KeyboardInterrupt inside run_production_training calls close(raise_on_error=False, drain=False)
+    def _boom_kb(*args, **kwargs):
+        raise KeyboardInterrupt()
+
+    monkeypatch.setattr(w3, "ensure_local_metadata_file", _boom_kb)
+    with pytest.raises(KeyboardInterrupt):
+        w3.run_production_training(_make_tcfg("run_kb"), model_cfg=_tiny_v2_cfg(v22=True))
+    assert len(close_calls) == 3
+    assert close_calls[2] == {"raise_on_error": False, "drain": False}
+    assert not created_uploaders[2]._worker.is_alive()
