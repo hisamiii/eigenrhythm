@@ -532,6 +532,8 @@ class ZeroLeakageBlocklist:
         root = Path(data_dir)
         bl = cls()
 
+        include_ug1k_meta = bool(block_ug1k_metadata or block_ug1k_eval_tracks)
+
         # 1. Canonical Wave 3 blocklist JSON (hardened normalization + collapsed keys)
         w3_bl = root / "wave3_dataprep/wave3_blocklist.json"
         if w3_bl.is_file():
@@ -541,30 +543,34 @@ class ZeroLeakageBlocklist:
                     bl.add_blocked_user(username=str(u))
             for uid in d.get("p6_eval_1k_orig_ids", []):
                 bl.add_blocked_user(orig_user_id=int(uid))
-            art_keys = ("p6_held_r6_artists", "audio_blocked_artists") + (
-                ("ug1k_catalog_artists",) if (block_ug1k_metadata or block_ug1k_eval_tracks) else ()
-            )
-            for key in art_keys:
-                for a in d.get(key, []):
+            if include_ug1k_meta:
+                for key in ("p6_held_r6_artists", "ug1k_catalog_artists", "audio_blocked_artists"):
+                    for a in d.get(key, []):
+                        bl.add_blocked_track(artist=str(a))
+                for key in ("p6_held_r6_artist_titles", "ug1k_catalog_artist_titles", "audio_blocked_artist_titles"):
+                    for at in d.get(key, []):
+                        bl.add_blocked_artist_title_key(str(at))
+                for m in d.get("audio_blocked_rec_mbids", []):
+                    bl.blocked_rec_mbids.add(str(m).strip().lower())
+                for m in d.get("audio_blocked_art_mbids", []):
+                    bl.blocked_art_mbids.add(str(m).strip().lower())
+            elif block_p6_held_r6_tracks:
+                # Strictly foreign (non-ug1k) metadata only: skip union `audio_blocked_*` and `ug1k_catalog_*`
+                # so packing `ug1k` never wipes `ug1k`'s own training catalog.
+                for a in d.get("p6_held_r6_artists", []):
                     bl.add_blocked_track(artist=str(a))
-            at_keys = ("p6_held_r6_artist_titles", "audio_blocked_artist_titles") + (
-                ("ug1k_catalog_artist_titles",) if (block_ug1k_metadata or block_ug1k_eval_tracks) else ()
-            )
-            for key in at_keys:
-                for at in d.get(key, []):
+                for at in d.get("p6_held_r6_artist_titles", []):
                     bl.add_blocked_artist_title_key(str(at))
-            for m in d.get("audio_blocked_rec_mbids", []):
-                bl.blocked_rec_mbids.add(str(m).strip().lower())
-            for m in d.get("audio_blocked_art_mbids", []):
-                bl.blocked_art_mbids.add(str(m).strip().lower())
             bl.loaded_sources.append(str(w3_bl))
 
         # 2. Bench P6 held_r6 unseen-artist track/artist indices (critical for 0%-CF pure-audio eval)
         fp6 = root / "bench_p6/fast_pack_p6f.npz"
+        p6_held_r6_arr: np.ndarray | None = None
         if block_p6_held_r6_tracks and fp6.is_file():
             with np.load(fp6, allow_pickle=False) as z:
                 if "held_r6_indices" in z:
                     r6 = z["held_r6_indices"].astype(np.int64)
+                    p6_held_r6_arr = r6
                     bl.blocked_track_indices["p6"].update(int(i) for i in r6)
                     if "track_artist_id" in z:
                         arts = z["track_artist_id"].astype(np.int64)
@@ -587,8 +593,40 @@ class ZeroLeakageBlocklist:
                     for (uname,) in conn.execute(f"SELECT [{uname_col}] FROM users").fetchall():
                         if uname:
                             bl.add_blocked_user(username=str(uname))
+                if cat == "p6" and block_p6_held_r6_tracks and p6_held_r6_arr is not None:
+                    # Also populate p6 held_r6 artist/title/MBID metadata directly from bench_p6/corpus.sqlite
+                    # so foreign p6 held_r6 tracks remain blocked even when union audio_blocked_* is skipped.
+                    p6_keys_path = root / "bench_p6/embeddings_v2/keys.json"
+                    if p6_keys_path.is_file():
+                        p6_keys = json.loads(p6_keys_path.read_text(encoding="utf-8"))
+                        r6_tids: set[int] = set()
+                        for idx in p6_held_r6_arr.tolist():
+                            if 0 <= int(idx) < len(p6_keys):
+                                k = str(p6_keys[int(idx)])
+                                if k.startswith("track:"):
+                                    try:
+                                        r6_tids.add(int(k.split(":", 1)[1]))
+                                    except ValueError:
+                                        pass
+                        if r6_tids:
+                            p6_ct_cols = {
+                                r[1] for r in conn.execute("PRAGMA table_info(catalog_tracks)").fetchall()
+                            }
+                            if {"track_id", "artist", "title"}.issubset(p6_ct_cols):
+                                has_rmb = "recording_mbid" in p6_ct_cols
+                                has_amb = "artist_mbid" in p6_ct_cols
+                                sel = (
+                                    "SELECT track_id, artist, title, "
+                                    + ("recording_mbid" if has_rmb else "NULL")
+                                    + ", "
+                                    + ("artist_mbid" if has_amb else "NULL")
+                                    + " FROM catalog_tracks"
+                                )
+                                for tid, art, tit, rmb, amb in conn.execute(sel).fetchall():
+                                    if int(tid) in r6_tids:
+                                        bl.add_blocked_track(artist=art, title=tit, rec_mbid=rmb, art_mbid=amb)
                 if cat == "ug1k":
-                    if block_ug1k_metadata or block_ug1k_eval_tracks:
+                    if include_ug1k_meta:
                         # Block text/MBID metadata across ALL ug1k catalog_tracks rows (zero metadata bypass).
                         all_rows = conn.execute(
                             "SELECT artist, title, recording_mbid, artist_mbid FROM catalog_tracks"

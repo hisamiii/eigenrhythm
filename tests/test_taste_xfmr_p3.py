@@ -1791,26 +1791,81 @@ def test_audit4_dual_catalog_disjoint_ids_and_ug1k_metadata_blocking(tmp_path: P
     assert 1 not in set(ds_ug.valid_neg_pool.tolist()) and 0 in set(ds_ug.valid_neg_pool.tolist())
 
     # B. CLI `--catalog ug1k --catalog-emb-npz` enforces metadata blocking on ug1k tracks
+    #    even when a realistic wave3_blocklist.json contains union audio_blocked_* (with ug1k's own metadata)
     syn_data = tmp_path / "syn_data"
     (syn_data / "wave3_hygiene").mkdir(parents=True)
+    (syn_data / "wave3_dataprep").mkdir(parents=True)
     (syn_data / "bench_underground_1k").mkdir(parents=True)
+    (syn_data / "bench_p6/embeddings_v2").mkdir(parents=True)
     (syn_data / "academic_suite/mtt").mkdir(parents=True)
     (syn_data / "academic_suite/mtt/clip_info_final.csv").write_text(
         "clip_id\ttrack_number\ttitle\tartist\talbum\n"
         "1\t1\tForbidden Track\tMTT Leaked Artist\tAlbum\n",
         encoding="utf-8",
     )
+    # Foreign p6 held_r6 track at tid=3 (matched via p6 held_r6 MBID & artist)
+    np.savez(
+        syn_data / "bench_p6/fast_pack_p6f.npz",
+        track_artist_id=np.array([10, 11], dtype=np.int64),
+        held_r6_indices=np.array([0], dtype=np.int64),
+    )
+    (syn_data / "bench_p6/embeddings_v2/keys.json").write_text(
+        json.dumps(["track:100", "track:101"]), encoding="utf-8"
+    )
+    p6_con = sqlite3.connect(syn_data / "bench_p6/corpus.sqlite")
+    p6_con.execute("CREATE TABLE users (username TEXT)")
+    p6_con.execute("INSERT INTO users VALUES ('p6_eval_user')")
+    p6_con.execute(
+        "CREATE TABLE catalog_tracks (track_id INTEGER, artist TEXT, title TEXT, recording_mbid TEXT, artist_mbid TEXT)"
+    )
+    p6_con.execute(
+        "INSERT INTO catalog_tracks VALUES (100, 'P6 Heldout Artist', 'P6 Heldout Song', 'p6-r6-rec-mbid', 'p6-r6-art-mbid')"
+    )
+    p6_con.execute(
+        "INSERT INTO catalog_tracks VALUES (101, 'P6 Clean Artist', 'P6 Clean Song', 'p6-clean-rec', 'p6-clean-art')"
+    )
+    p6_con.commit()
+    p6_con.close()
+
+    # Realistic wave3_blocklist.json where union audio_blocked_* includes ALL ug1k tracks' metadata
+    (syn_data / "wave3_dataprep/wave3_blocklist.json").write_text(
+        json.dumps(
+            {
+                "p6_corpus_usernames": ["p6_eval_user"],
+                "ug1k_eval_1k_usernames": ["ug1k_eval_user"],
+                "lb_blocked_usernames": [],
+                "p6_eval_1k_orig_ids": [999],
+                "p6_held_r6_artists": ["p6 heldout artist"],
+                "p6_held_r6_artist_titles": ["p6 heldout artist|||p6 heldout song"],
+                "ug1k_catalog_artists": [f"clean ug artist {i}" for i in range(8)],
+                "ug1k_catalog_artist_titles": [f"clean ug artist {i}|||clean song {i}" for i in range(8)],
+                "audio_blocked_artists": ["p6 heldout artist"] + [f"clean ug artist {i}" for i in range(8)],
+                "audio_blocked_artist_titles": ["p6 heldout artist|||p6 heldout song"]
+                + [f"clean ug artist {i}|||clean song {i}" for i in range(8)],
+                "audio_blocked_rec_mbids": ["p6-r6-rec-mbid"] + [f"rec-{i}" for i in range(8)],
+                "audio_blocked_art_mbids": ["p6-r6-art-mbid"] + [f"art-{i}" for i in range(8)],
+            }
+        ),
+        encoding="utf-8",
+    )
+
     ug_con = sqlite3.connect(syn_data / "bench_underground_1k/corpus.sqlite")
+    ug_con.execute("CREATE TABLE users (username TEXT)")
+    ug_con.execute("INSERT INTO users VALUES ('ug1k_eval_user')")
     ug_con.execute(
         "CREATE TABLE catalog_tracks (track_id INTEGER, artist TEXT, title TEXT, recording_mbid TEXT, "
         "artist_mbid TEXT, chunk_status TEXT)"
     )
     for tid in range(8):
-        art_name = "MTT Leaked Artist" if tid == 2 else f"Clean UG Artist {tid}"
-        tit_name = "Forbidden Track" if tid == 2 else f"Clean Song {tid}"
+        if tid == 2:
+            art_name, tit_name, rmb, amb = "MTT Leaked Artist", "Forbidden Track", f"rec-{tid}", f"art-{tid}"
+        elif tid == 3:
+            art_name, tit_name, rmb, amb = "Different Name", "Different Song", "p6-r6-rec-mbid", f"art-{tid}"
+        else:
+            art_name, tit_name, rmb, amb = f"Clean UG Artist {tid}", f"Clean Song {tid}", f"rec-{tid}", f"art-{tid}"
         ug_con.execute(
             "INSERT INTO catalog_tracks VALUES (?, ?, ?, ?, ?, 'ok')",
-            (tid, art_name, tit_name, f"rec-{tid}", f"art-{tid}"),
+            (tid, art_name, tit_name, rmb, amb),
         )
     ug_con.commit()
     ug_con.close()
@@ -1837,7 +1892,7 @@ def test_audit4_dual_catalog_disjoint_ids_and_ug1k_metadata_blocking(tmp_path: P
             "ug1k",
             "--catalog-emb-npz",
             str(ug_emb_npz),
-            "--no-block-p6-held-r6",
+            "--block-p6-held-r6",
             "--block-mtt-eval-tracks",
             "--min-history-len",
             "3",
@@ -1848,10 +1903,154 @@ def test_audit4_dual_catalog_disjoint_ids_and_ug1k_metadata_blocking(tmp_path: P
     assert rc == 0
     ug_man = json.loads((ug_out / "manifest.json").read_text(encoding="utf-8"))
     assert ug_man["leakage_audit"]["zero_overlap_verified"] is True
-    assert 2 in ug_man["blocked_catalog_track_indices_by_catalog"]["ug1k"]
-    # Track index 2 must NOT appear in any packed history or target array
+    # Must NOT wipe clean ug1k tracks (6/6 users packed, ONLY MTT idx 2 + foreign p6 held_r6 MBID idx 3 blocked)
+    assert ug_man["counts"]["total_users"] == 6
+    assert ug_man["blocked_catalog_track_indices_by_catalog"]["ug1k"] == [2, 3]
+    # Track indices 2 and 3 must NOT appear in any packed history or target array
     rd_ug = MemmapSequenceShardReader(ug_out / "shards" / ug_man["shards"][0]["shard_name"])
-    assert 2 not in set(np.asarray(rd_ug.hist_item_idx).tolist())
-    assert 2 not in set(np.asarray(rd_ug.target_item_idx).tolist())
+    assert not ({2, 3} & set(np.asarray(rd_ug.hist_item_idx).tolist()))
+    assert not ({2, 3} & set(np.asarray(rd_ug.target_item_idx).tolist()))
+
+
+def test_audit4_cli_catalog_name_and_nan_skip_supervision_and_dry_run_no_decay(tmp_path: Path) -> None:
+    from eigenrhythm.taste_xfmr.model import ImplicitEngagement
+    from eigenrhythm.taste_xfmr.train import (
+        batch_has_skip_supervision,
+        main as train_cli_main,
+        parse_args as train_parse_args,
+    )
+    from scripts.p9_tastexfmr_worker import parse_args as worker_parse_args
+
+    # 1. Both CLIs expose --catalog-name (default None)
+    assert worker_parse_args(["--dry-run"]).catalog_name is None
+    assert worker_parse_args(["--catalog-name", "ug1k", "--dry-run"]).catalog_name == "ug1k"
+    assert train_parse_args(["--dry-run"]).catalog_name is None
+    assert train_parse_args(["--catalog-name", "p6", "--dry-run"]).catalog_name == "p6"
+
+    # 2. NaN completion alignment: matches _sanitize_completion_ratio (NaN -> 0.0 < skip_threshold => True)
+    nan_comp = torch.tensor([[0.90, float("nan"), 0.95]], dtype=torch.float32)
+    eng = ImplicitEngagement(
+        completion_ratio=nan_comp,
+        play_count=torch.ones((1, 3)),
+        recency_sec=torch.ones((1, 3)) * 100.0,
+        delta_prev_sec=torch.ones((1, 3)) * 60.0,
+        session_boundary=torch.zeros((1, 3)),
+    )
+    assert batch_has_skip_supervision({"hist_engagement": eng, "hist_mask": torch.ones((1, 3), dtype=torch.bool)}, 0.30) is True
+    # Masked-out NaN slot does NOT trigger skip supervision
+    assert (
+        batch_has_skip_supervision(
+            {"hist_engagement": eng, "hist_mask": torch.tensor([[True, False, True]], dtype=torch.bool)},
+            0.30,
+        )
+        is False
+    )
+
+    # 3. train.py --dry-run uses no_decay param groups cleanly
+    assert train_cli_main(["--preset", "tiny", "--dry-run"]) == 0
+
+    # 4. End-to-end multi-catalog (`--catalog both`) training smoke via BOTH p9_tastexfmr_worker & train.py with --catalog-name
+    n_items = 20
+    recs = [
+        UserSequenceRecord(
+            user_key=f"both_p6_{u}",
+            source_name="listenbrainz_2026_clean",
+            catalog="p6",
+            events=[InteractionEvent(item_idx=(u + j) % n_items, play_count=2.0) for j in range(6)],
+        )
+        for u in range(12)
+    ] + [
+        UserSequenceRecord(
+            user_key=f"both_ug_{u}",
+            source_name="listenbrainz_2026_clean",
+            catalog="ug1k",
+            events=[InteractionEvent(item_idx=(u + j) % n_items, play_count=3.0) for j in range(6)],
+        )
+        for u in range(12)
+    ]
+    both_dir = tmp_path / "dual_shards"
+    pack_user_sequences(
+        recs,
+        both_dir,
+        blocklist=ZeroLeakageBlocklist(),
+        cfg=PackerConfig(
+            seed=23,
+            min_history_len=3,
+            n_targets=1,
+            val_user_frac=0.25,
+            test_user_frac=0.0,
+            n_catalog_items=n_items,
+        ),
+    )
+    cat_path = tmp_path / "cat_dual.npz"
+    save_catalog_audio_npz(cat_path, _make_synthetic_v22_catalog(n_items=n_items, seed=23))
+
+    # p9_tastexfmr_worker with catalog_name="ug1k" succeeds cleanly
+    w_res = run_p9_worker(
+        P9WorkerConfig(
+            preset="tiny",
+            v22_all_heads=True,
+            cf_mode="s1_cf",
+            shard_dir=str(both_dir),
+            catalog_audio_path=str(cat_path),
+            catalog_name="ug1k",
+            work_dir=str(tmp_path / "w_ug1k"),
+            batch_size=4,
+            hist_len=6,
+            n_candidates=8,
+            steps=1,
+            warmup_steps=1,
+            use_bf16=False,
+            use_compile=False,
+            eval_every=1,
+            ckpt_every=1,
+            log_every=1,
+            run_preflight=True,
+            preflight_seconds=0.01,
+            min_mfu_pct=0.0,
+            device="cpu",
+        ),
+        dry_run=False,
+    )
+    assert w_res["sft"]["steps_completed"] == 1
+    assert w_res["plan"]["catalog_name"] == "ug1k"
+
+    # train.py CLI with --catalog-name p6 succeeds cleanly
+    rc_tr = train_cli_main(
+        [
+            "--preset",
+            "tiny",
+            "--shard-dir",
+            str(both_dir),
+            "--catalog-audio-path",
+            str(cat_path),
+            "--catalog-name",
+            "p6",
+            "--work-dir",
+            str(tmp_path / "tr_p6"),
+            "--batch-size",
+            "4",
+            "--hist-len",
+            "6",
+            "--n-candidates",
+            "8",
+            "--steps",
+            "1",
+            "--warmup-steps",
+            "1",
+            "--eval-every",
+            "1",
+            "--ckpt-every",
+            "1",
+            "--preflight-seconds",
+            "0.01",
+            "--min-mfu-pct",
+            "0.0",
+            "--device",
+            "cpu",
+        ]
+    )
+    assert rc_tr == 0
+
 
 

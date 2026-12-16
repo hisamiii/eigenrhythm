@@ -85,6 +85,7 @@ class P9WorkerConfig:
     cf_dropout_prob: float = 0.25
     shard_dir: str | None = None
     catalog_audio_path: str | None = None
+    catalog_name: str | None = None
     work_dir: str = "data/p9_tastexfmr_work"
     # SFT training hyperparameters
     batch_size: int = 256
@@ -509,6 +510,7 @@ def run_p9_worker(
         "zero_item_id_tables": True,
         "v22_all_heads": bool(wcfg.v22_all_heads),
         "cf_mode": wcfg.cf_mode,
+        "catalog_name": wcfg.catalog_name,
         "model_cfg": mcfg.to_dict(),
         "use_compile": bool(wcfg.use_compile),
         "compile_mode": str(wcfg.compile_mode),
@@ -547,6 +549,7 @@ def run_p9_worker(
         hist_len=int(wcfg.hist_len),
         n_candidates=int(wcfg.n_candidates),
         skip_threshold=float(mcfg.skip_threshold),
+        catalog_name=wcfg.catalog_name,
         num_workers=int(wcfg.num_workers),
         seed=int(wcfg.seed),
     )
@@ -646,6 +649,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--cf-dropout-prob", type=float, default=0.25)
     p.add_argument("--shard-dir", type=str, default=None)
     p.add_argument("--catalog-audio-path", type=str, default=None)
+    p.add_argument("--catalog-name", type=str, default=None, help="Optional catalog selector (e.g. 'p6' or 'ug1k') required for multi-catalog shards.")
     p.add_argument("--work-dir", type=str, default="data/p9_tastexfmr_work")
     p.add_argument("--batch-size", type=int, default=256)
     p.add_argument("--hist-len", type=int, default=64)
@@ -706,6 +710,7 @@ def main(argv: list[str] | None = None) -> int:
         cf_dropout_prob=float(args.cf_dropout_prob),
         shard_dir=args.shard_dir,
         catalog_audio_path=args.catalog_audio_path,
+        catalog_name=args.catalog_name,
         work_dir=args.work_dir,
         batch_size=int(args.batch_size),
         hist_len=int(args.hist_len),

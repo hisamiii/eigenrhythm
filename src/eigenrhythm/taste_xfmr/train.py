@@ -51,6 +51,7 @@ from eigenrhythm.taste_xfmr.model import (
     TasteXfmrConfig,
     TrackAudioFeatures,
     UserTasteTransformer,
+    _sanitize_completion_ratio,
 )
 
 _INV_LN2: float = 1.0 / math.log(2.0)
@@ -1744,8 +1745,7 @@ def batch_has_skip_supervision(batch: Mapping[str, Any], skip_threshold: float) 
     hm = batch.get("hist_mask")
     if eng is None or hm is None:
         return True
-    comp = eng.completion_ratio
-    comp_clean = torch.nan_to_num(comp.float(), nan=1.0, posinf=1.0, neginf=0.0).clamp(0.0, 1.0)
+    comp_clean = _sanitize_completion_ratio(eng.completion_ratio)
     skip_mask = hm.to(device=comp_clean.device, dtype=torch.bool) & (comp_clean < float(skip_threshold))
     return bool(skip_mask.any().item())
 
@@ -2648,6 +2648,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--preset", choices=("tiny", "small", "base", "medium", "large"), default="base")
     p.add_argument("--shard-dir", type=str, default=None, help="Packed zero-leakage sequence shard directory.")
     p.add_argument("--catalog-audio-path", type=str, default=None, help="Path to raw encoder_v2_base catalog embeddings (.npz or .npy dir).")
+    p.add_argument("--catalog-name", type=str, default=None, help="Optional catalog selector (e.g. 'p6' or 'ug1k') required for multi-catalog shards.")
     p.add_argument("--work-dir", type=str, default="data/phase9_taste_xfmr")
     p.add_argument("--batch-size", type=int, default=256)
     p.add_argument("--hist-len", type=int, default=64)
@@ -2683,7 +2684,10 @@ def main(argv: list[str] | None = None) -> int:
         b_sz = min(int(args.batch_size), 4)
         h_len = min(int(args.hist_len), 8)
         n_c = min(int(args.n_candidates), 8)
-        opt = torch.optim.AdamW(model.parameters(), lr=float(args.lr), weight_decay=0.05)
+        opt = torch.optim.AdamW(
+            build_taste_optimizer_param_groups(model, weight_decay=0.05),
+            lr=float(args.lr),
+        )
         crit = TasteXfmrLoss()
         sched = build_cosine_warmup_scheduler(opt, warmup_steps=2, total_steps=10)
         batch = make_synthetic_taste_batch(
@@ -2736,6 +2740,7 @@ def main(argv: list[str] | None = None) -> int:
         hist_len=int(args.hist_len),
         n_candidates=int(args.n_candidates),
         skip_threshold=float(mcfg.skip_threshold),
+        catalog_name=args.catalog_name,
         num_workers=int(args.num_workers),
     )
 

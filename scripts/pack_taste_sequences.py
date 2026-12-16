@@ -141,10 +141,12 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps({"inventory": inv, "blocklist_fingerprint": bl.audit_fingerprint()}, indent=2))
         return 0
 
+    block_ug1k_meta_global = bool(args.block_ug1k_eval_tracks) or (args.catalog != "ug1k")
     blocklist = ZeroLeakageBlocklist.from_data_dir(
         data_dir,
         block_p6_held_r6_tracks=bool(args.block_p6_held_r6),
         block_ug1k_eval_tracks=bool(args.block_ug1k_eval_tracks),
+        block_ug1k_metadata=block_ug1k_meta_global,
         block_personal_library_tracks=bool(args.block_personal_library_tracks),
         block_mtt_eval_tracks=bool(args.block_mtt_eval_tracks),
     )
@@ -202,7 +204,7 @@ def main(argv: list[str] | None = None) -> int:
             if ug_emb_npz and ug_corpus.is_file():
                 ug_meta_bl = (
                     blocklist
-                    if bool(args.block_ug1k_eval_tracks)
+                    if (bool(args.block_ug1k_eval_tracks) or not block_ug1k_meta_global)
                     else ZeroLeakageBlocklist.from_data_dir(
                         data_dir,
                         block_p6_held_r6_tracks=bool(args.block_p6_held_r6),
