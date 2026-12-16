@@ -1433,6 +1433,44 @@ class ShmFrontendCache:
 # ---------------------------------------------------------------------------
 
 
+# Default source-balanced sampling weights for Stage-2 CF training
+# (source 0 = ListenBrainz 2026 clean, 1 = Spotify MPD 100k, 2 = MLHD+ complete,
+#  3 = LastFM-360k Zenodo, 4 = LFM-1b Zenodo)
+DEFAULT_STAGE2_SOURCE_WEIGHTS: dict[int, float] = {
+    0: 0.60,
+    1: 0.25,
+    2: 0.15,
+}
+DEFAULT_STAGE2_ARTIST_SOURCE_WEIGHTS: dict[int, float] = {
+    0: 0.45,
+    1: 0.20,
+    2: 0.15,
+    3: 0.10,
+    4: 0.10,
+}
+
+
+def _parse_source_weights_spec(spec: str | dict[int, float] | None) -> dict[int, float] | None:
+    """Parse `'0:0.6,1:0.25,2:0.15'` or dict into `{int: float}` source weights."""
+    if spec is None:
+        return None
+    if isinstance(spec, dict):
+        return {int(k): float(v) for k, v in spec.items() if float(v) > 0.0}
+    raw = str(spec).strip()
+    if not raw:
+        return None
+    out: dict[int, float] = {}
+    for tok in raw.split(","):
+        tok = tok.strip()
+        if not tok:
+            continue
+        k_s, v_s = tok.split(":", 1)
+        val = float(v_s.strip())
+        if val > 0.0:
+            out[int(k_s.strip())] = val
+    return out or None
+
+
 class AlignedStage2CFDataset:
     """Strictly aligned Stage-2 CF pair sampler over `bench_train_manifest.json` + `#576` surgical NPZ.
 
@@ -1442,6 +1480,10 @@ class AlignedStage2CFDataset:
       2. Zero held-out R6 / `p6_holdout` / `eval_orig_ids` overlap (`Stage2AlignmentError` if violated).
       3. Drops any surgical CSR interaction referencing an unaligned or held-out `orig_idx`
          (NEVER wraps via `% n_tracks`!).
+      4. Multi-source balancing via `t_source_id` / `a_source_id` (preventing 2005-2017 MPD/MLHD
+         from drowning modern LB 2026), inverse-frequency power-law track debiasing, 0.0%
+         same-artist positive pairs, hard-negative (`neg_pairs`) + `dup_or_collab_pairs` wiring,
+         and optional strictly zero-leakage surgical artist-user positive pairs.
     """
 
     def __init__(
@@ -1451,6 +1493,12 @@ class AlignedStage2CFDataset:
         surgical_npz_path: str | Path | None = None,
         stage2_cf_targets_path: str | Path | None = None,
         blocked_orig_ids: set[int] | None = None,
+        source_weights: dict[int, float] | None = None,
+        track_debias_alpha: float = 0.5,
+        exclude_same_artist_pos: bool = True,
+        artist_pair_prob: float = 0.0,
+        artist_source_weights: dict[int, float] | None = None,
+        artist_pair_weight_scale: float = 0.65,
         seed: int = 7,
     ):
         self._seed = int(seed)
@@ -1474,11 +1522,27 @@ class AlignedStage2CFDataset:
             self.orig_to_local[oi] = local_i
 
         self.blocked_orig_ids: set[int] = set(int(x) for x in (blocked_orig_ids or ()))
-        # Load optional eval_orig_ids from surgical NPZ as additional hard zero-leakage check
+        n_unique_artists = len(set(self.local_artist_id.tolist()))
+        self.exclude_same_artist_pos: bool = bool(exclude_same_artist_pos) and (n_unique_artists >= 2)
+        self.track_debias_alpha: float = max(0.0, float(track_debias_alpha))
+        self.source_weights: dict[int, float] = dict(
+            DEFAULT_STAGE2_SOURCE_WEIGHTS if source_weights is None else source_weights
+        )
+        self.artist_pair_prob: float = min(1.0, max(0.0, float(artist_pair_prob)))
+        self.artist_source_weights: dict[int, float] = dict(
+            DEFAULT_STAGE2_ARTIST_SOURCE_WEIGHTS if artist_source_weights is None else artist_source_weights
+        )
+        self.artist_pair_weight_scale: float = float(artist_pair_weight_scale)
+
+        # Load optional targets (SVD, base pairs, FM-1 hard neg_pairs, dup_or_collab_pairs)
         self.svd_64: np.ndarray | None = None
         self.svd_mask: np.ndarray | None = None
         self.base_pairs: np.ndarray | None = None
         self.base_weights: np.ndarray | None = None
+        self.neg_adj: dict[int, dict[int, float]] = {}
+        self.dup_adj: dict[int, set[int]] = {}
+        self.n_neg_pairs: int = 0
+        self.n_dup_or_collab_pairs: int = 0
 
         if stage2_cf_targets_path is not None:
             with np.load(Path(stage2_cf_targets_path), allow_pickle=False) as s2:
@@ -1492,31 +1556,86 @@ class AlignedStage2CFDataset:
                 if "svd_mask" in s2.files:
                     self.svd_mask = s2["svd_mask"].astype(bool)
                 if "pairs" in s2.files and "weights" in s2.files:
-                    self.base_pairs = s2["pairs"].astype(np.int64)
-                    self.base_weights = s2["weights"].astype(np.float32)
+                    bp = s2["pairs"].astype(np.int64)
+                    bw = s2["weights"].astype(np.float32)
+                    if self.exclude_same_artist_pos and len(bp) > 0:
+                        diff_art = self.local_artist_id[bp[:, 0]] != self.local_artist_id[bp[:, 1]]
+                        if bool(diff_art.any()):
+                            bp = bp[diff_art]
+                            bw = bw[diff_art]
+                    self.base_pairs = bp
+                    self.base_weights = bw
+                if "neg_pairs" in s2.files:
+                    np_arr = s2["neg_pairs"].astype(np.int64)
+                    nw_arr = (
+                        s2["neg_weights"].astype(np.float32)
+                        if "neg_weights" in s2.files
+                        else np.ones(len(np_arr), dtype=np.float32)
+                    )
+                    n_tr = self.n_tracks
+                    neg_adj: dict[int, dict[int, float]] = {}
+                    n_added = 0
+                    for (u_i, v_j), w_v in zip(np_arr.tolist(), nw_arr.tolist()):
+                        if u_i == v_j or not (0 <= u_i < n_tr and 0 <= v_j < n_tr):
+                            continue
+                        wf = float(w_v)
+                        if wf <= 0.0:
+                            continue
+                        du = neg_adj.setdefault(u_i, {})
+                        if wf > du.get(v_j, 0.0):
+                            du[v_j] = wf
+                        dv = neg_adj.setdefault(v_j, {})
+                        if wf > dv.get(u_i, 0.0):
+                            dv[u_i] = wf
+                        n_added += 1
+                    self.neg_adj = neg_adj
+                    self.n_neg_pairs = n_added
+                if "dup_or_collab_pairs" in s2.files:
+                    dp_arr = s2["dup_or_collab_pairs"].astype(np.int64)
+                    n_tr = self.n_tracks
+                    dup_adj: dict[int, set[int]] = {}
+                    n_dup = 0
+                    for u_i, v_j in dp_arr.tolist():
+                        if u_i == v_j or not (0 <= u_i < n_tr and 0 <= v_j < n_tr):
+                            continue
+                        dup_adj.setdefault(u_i, set()).add(v_j)
+                        dup_adj.setdefault(v_j, set()).add(u_i)
+                        n_dup += 1
+                    self.dup_adj = dup_adj
+                    self.n_dup_or_collab_pairs = n_dup
+
+        # Hard zero-leakage check against explicitly blocked held-out track orig_ids
+        overlap = set(self.orig_to_local.keys()) & self.blocked_orig_ids
+        if overlap:
+            raise Stage2AlignmentError(
+                f"ZERO-LEAKAGE ABORT: {len(overlap)} blocked held-out orig_ids found in Stage-2 manifest!"
+            )
 
         # Build aligned user-item lists strictly from surgical NPZ rows that map to train-only orig_idx!
         self.aligned_user_items: list[tuple[np.ndarray, np.ndarray]] = []
+        self.aligned_user_sources: list[int] = []
         self.n_dropped_unaligned_interactions = 0
         self.n_kept_aligned_interactions = 0
+        self.n_dropped_same_artist_only_users = 0
+
+        # Optional strictly zero-leakage artist-user CSR (only parsed when artist_pair_prob > 0)
+        self._artist_csr: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None = None
+        self.n_aligned_artist_users: int = 0
+        self.n_kept_artist_interactions: int = 0
 
         if surgical_npz_path is not None:
             with np.load(Path(surgical_npz_path), allow_pickle=False) as z:
-                if "eval_orig_ids" in z.files:
-                    # eval_orig_ids are user IDs in p6; track holdout is already excluded by orig_to_local
-                    pass
                 t_ptr = z["t_ptr"].astype(np.int64)
                 t_idx = z["t_idx"].astype(np.int64)
                 t_cnt = z["t_cnt"].astype(np.float32)
+                n_t_users = max(0, len(t_ptr) - 1)
+                t_src = (
+                    z["t_source_id"].astype(np.int64)
+                    if "t_source_id" in z.files and len(z["t_source_id"]) == n_t_users
+                    else np.zeros(n_t_users, dtype=np.int64)
+                )
 
-                # Verify zero overlap with explicitly blocked held-out track orig_ids
-                overlap = set(self.orig_to_local.keys()) & self.blocked_orig_ids
-                if overlap:
-                    raise Stage2AlignmentError(
-                        f"ZERO-LEAKAGE ABORT: {len(overlap)} blocked held-out orig_ids found in Stage-2 manifest!"
-                    )
-
-                for u in range(len(t_ptr) - 1):
+                for u in range(n_t_users):
                     s0, s1 = int(t_ptr[u]), int(t_ptr[u + 1])
                     if s1 - s0 < 2:
                         continue
@@ -1535,38 +1654,348 @@ class AlignedStage2CFDataset:
                         loc_list.append(li)
                         cnt_list.append(float(c))
                     if len(loc_list) >= 2:
-                        self.aligned_user_items.append(
-                            (np.asarray(loc_list, dtype=np.int64), np.asarray(cnt_list, dtype=np.float32))
-                        )
+                        loc_arr = np.asarray(loc_list, dtype=np.int64)
+                        if self.exclude_same_artist_pos:
+                            arts_u = self.local_artist_id[loc_arr]
+                            if int(np.unique(arts_u).size) < 2:
+                                self.n_dropped_same_artist_only_users += 1
+                                continue
+                        self.aligned_user_items.append((loc_arr, np.asarray(cnt_list, dtype=np.float32)))
+                        self.aligned_user_sources.append(int(t_src[u]))
                         self.n_kept_aligned_interactions += len(loc_list)
-        else:
-            overlap = set(self.orig_to_local.keys()) & self.blocked_orig_ids
-            if overlap:
-                raise Stage2AlignmentError(
-                    f"ZERO-LEAKAGE ABORT: {len(overlap)} blocked held-out orig_ids found in Stage-2 manifest!"
-                )
+
+                if self.artist_pair_prob > 0.0 and {"a_ptr", "a_idx", "a_cnt"}.issubset(set(z.files)):
+                    a_ptr = z["a_ptr"].astype(np.int64)
+                    a_idx = z["a_idx"].astype(np.int32)
+                    a_cnt = z["a_cnt"].astype(np.float32)
+                    n_a_users = max(0, len(a_ptr) - 1)
+                    a_src = (
+                        z["a_source_id"].astype(np.int64)
+                        if "a_source_id" in z.files and len(z["a_source_id"]) == n_a_users
+                        else np.zeros(n_a_users, dtype=np.int64)
+                    )
+                    allowed_arts = {int(a) for a in self.local_artist_id.tolist()}
+                    self._artist_csr = self._filter_artist_csr_to_allowed_artists(
+                        a_ptr, a_idx, a_cnt, a_src, allowed_arts
+                    )
 
         if not self.aligned_user_items and self.base_pairs is None:
             raise Stage2AlignmentError("AlignedStage2CFDataset has neither aligned surgical users nor base_pairs")
 
+        self.active_local_indices: set[int] = set(range(self.n_tracks))
+        self.active_artist_ids: set[int] = {int(a) for a in self.local_artist_id.tolist()}
+        self._rebuild_sampling_tables()
+
+    @staticmethod
+    def _filter_artist_csr_to_allowed_artists(
+        a_ptr: np.ndarray,
+        a_idx: np.ndarray,
+        a_cnt: np.ndarray,
+        a_src: np.ndarray,
+        allowed_artists: set[int],
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None:
+        """Vectorized zero-leakage filtering of surgical artist CSR to strictly allowed train artists."""
+        n_u = max(0, len(a_ptr) - 1)
+        if n_u == 0 or len(a_idx) == 0 or len(allowed_artists) < 2:
+            return None
+        max_aid = max(int(a_idx.max()), max(allowed_artists))
+        mask_lut = np.zeros(max_aid + 1, dtype=bool)
+        for aid in allowed_artists:
+            if 0 <= aid <= max_aid:
+                mask_lut[aid] = True
+        in_range = (a_idx >= 0) & (a_idx <= max_aid)
+        keep_e = in_range & mask_lut[np.where(in_range, a_idx, 0)]
+        if not bool(keep_e.any()):
+            return None
+        row_lens = np.diff(a_ptr)
+        # Per-row kept counts using prefix sum of keep_e
+        csum = np.empty(len(keep_e) + 1, dtype=np.int64)
+        csum[0] = 0
+        np.cumsum(keep_e, out=csum[1:])
+        kept_per_row = csum[a_ptr[1:]] - csum[a_ptr[:-1]]
+        keep_u = kept_per_row >= 2
+        if not bool(keep_u.any()):
+            return None
+        row_ids = np.repeat(np.arange(n_u, dtype=np.int64), row_lens)
+        edge_keep = keep_e & keep_u[row_ids]
+        f_idx = a_idx[edge_keep].astype(np.int32, copy=False)
+        f_cnt = a_cnt[edge_keep].astype(np.float32, copy=False)
+        f_lens = kept_per_row[keep_u]
+        f_ptr = np.empty(len(f_lens) + 1, dtype=np.int64)
+        f_ptr[0] = 0
+        np.cumsum(f_lens, out=f_ptr[1:])
+        f_src = a_src[keep_u].astype(np.int64, copy=False)
+        return f_ptr, f_idx, f_cnt, f_src
+
+    def _rebuild_sampling_tables(self) -> None:
+        """Precompute source-balanced CDFs, inverse-frequency track/artist debiasing tables, and artist maps."""
+        alpha = float(self.track_debias_alpha)
+
+        # 1. Track frequency & inverse-frequency weights across kept aligned interactions
+        track_freq = np.zeros(self.n_tracks, dtype=np.int64)
+        for items, _cnts in self.aligned_user_items:
+            np.add.at(track_freq, items, 1)
+        self.track_freq = track_freq
+        if alpha > 0.0:
+            inv_track_w = np.power(np.maximum(track_freq.astype(np.float64), 1.0), -alpha)
+        else:
+            inv_track_w = np.ones(self.n_tracks, dtype=np.float64)
+        self._inv_track_w = inv_track_w
+
+        # 2. Per-user normalized item sampling probabilities & cross-artist vectors
+        user_item_probs: list[np.ndarray] = []
+        user_item_artists: list[np.ndarray] = []
+        user_rarity = np.ones(len(self.aligned_user_items), dtype=np.float64)
+        for u_i, (items, cnts) in enumerate(self.aligned_user_items):
+            p = (np.log1p(np.maximum(cnts.astype(np.float64), 0.0)) + 1e-3) * inv_track_w[items]
+            p_sum = float(p.sum())
+            if p_sum <= 0.0 or not np.isfinite(p_sum):
+                p = np.full(len(items), 1.0 / max(1, len(items)), dtype=np.float64)
+            else:
+                p = p / p_sum
+            user_item_probs.append(p)
+            user_item_artists.append(self.local_artist_id[items])
+            if alpha > 0.0:
+                user_rarity[u_i] = float(np.mean(inv_track_w[items]))
+        self._user_item_probs = user_item_probs
+        self._user_item_artists = user_item_artists
+
+        # 3. Hierarchical source-balanced track-user sampling tables
+        src_to_rows: dict[int, list[int]] = {}
+        for u_i, sid in enumerate(self.aligned_user_sources):
+            src_to_rows.setdefault(int(sid), []).append(u_i)
+        self._source_ids = sorted(src_to_rows.keys())
+        self._source_user_indices: list[np.ndarray] = []
+        self._source_user_cdf: list[np.ndarray] = []
+        src_w_list: list[float] = []
+        for sid in self._source_ids:
+            u_arr = np.asarray(src_to_rows[sid], dtype=np.int64)
+            self._source_user_indices.append(u_arr)
+            rw = user_rarity[u_arr]
+            if alpha > 0.0 and len(rw) > 1:
+                med = max(float(np.median(rw)), 1e-9)
+                rw = np.clip(rw, 0.1 * med, 10.0 * med)
+            else:
+                rw = np.ones(len(u_arr), dtype=np.float64)
+            cdf = np.cumsum(rw)
+            cdf /= max(float(cdf[-1]), 1e-12)
+            cdf[-1] = 1.0
+            self._source_user_cdf.append(cdf)
+            src_w_list.append(float(self.source_weights.get(sid, 0.10)))
+        if src_w_list:
+            sw = np.asarray(src_w_list, dtype=np.float64)
+            sw_sum = float(sw.sum())
+            self._source_probs = (sw / sw_sum) if sw_sum > 0.0 else np.full(len(sw), 1.0 / len(sw))
+        else:
+            self._source_probs = np.zeros(0, dtype=np.float64)
+        self.source_user_counts: dict[int, int] = {sid: len(src_to_rows[sid]) for sid in self._source_ids}
+
+        # 4. Artist -> allowed local train tracks map + artist-user sampling tables (strictly zero-leakage)
+        art_to_loc: dict[int, list[int]] = {}
+        for li in sorted(self.active_local_indices):
+            art_to_loc.setdefault(int(self.local_artist_id[li]), []).append(li)
+        self._artist_to_locals: dict[int, np.ndarray] = {
+            aid: np.asarray(locs, dtype=np.int64) for aid, locs in art_to_loc.items()
+        }
+        self._artist_local_probs: dict[int, np.ndarray] = {}
+        for aid, locs in self._artist_to_locals.items():
+            lw = inv_track_w[locs]
+            s = float(lw.sum())
+            self._artist_local_probs[aid] = (lw / s) if s > 0.0 else np.full(len(locs), 1.0 / len(locs))
+
+        self._art_source_ids: list[int] = []
+        self._art_source_probs = np.zeros(0, dtype=np.float64)
+        self._art_source_rows: list[np.ndarray] = []
+        self._art_inv_freq = np.zeros(0, dtype=np.float64)
+        self.n_aligned_artist_users = 0
+        self.n_kept_artist_interactions = 0
+        if self._artist_csr is not None:
+            a_ptr, a_idx, _a_cnt, a_src = self._artist_csr
+            n_au = max(0, len(a_ptr) - 1)
+            self.n_aligned_artist_users = n_au
+            self.n_kept_artist_interactions = int(len(a_idx))
+            if n_au > 0 and len(a_idx) > 0:
+                max_a = int(a_idx.max())
+                afreq = np.bincount(a_idx, minlength=max_a + 1).astype(np.float64)
+                if alpha > 0.0:
+                    self._art_inv_freq = np.power(np.maximum(afreq, 1.0), -alpha)
+                else:
+                    self._art_inv_freq = np.ones(max_a + 1, dtype=np.float64)
+                asrc_ids = sorted(set(a_src.tolist()))
+                aw_list: list[float] = []
+                for sid in asrc_ids:
+                    rows = np.flatnonzero(a_src == sid).astype(np.int64)
+                    if len(rows) > 0:
+                        self._art_source_ids.append(int(sid))
+                        self._art_source_rows.append(rows)
+                        aw_list.append(float(self.artist_source_weights.get(int(sid), 0.05)))
+                if aw_list:
+                    aw = np.asarray(aw_list, dtype=np.float64)
+                    self._art_source_probs = aw / float(aw.sum())
+
+    def build_batch_pair_matrices(
+        self,
+        local_a: np.ndarray,
+        local_b: np.ndarray,
+    ) -> tuple[np.ndarray | None, np.ndarray | None]:
+        """Build `(B, B)` hard-negative `neg_weight_matrix` and `dup_or_collab` `extra_ignore_mask`."""
+        ia_l = np.asarray(local_a, dtype=np.int64).tolist()
+        ib_l = np.asarray(local_b, dtype=np.int64).tolist()
+        B = len(ia_l)
+        if B == 0 or (not self.neg_adj and not self.dup_adj):
+            return None, None
+        b_pos: dict[int, list[int]] = {}
+        for ci, v in enumerate(ib_l):
+            b_pos.setdefault(v, []).append(ci)
+
+        neg_mat: np.ndarray | None = None
+        if self.neg_adj:
+            neg_mat = np.zeros((B, B), dtype=np.float32)
+            for ri, u in enumerate(ia_l):
+                adj = self.neg_adj.get(u)
+                if not adj:
+                    continue
+                if len(adj) <= len(b_pos):
+                    for v, w in adj.items():
+                        cols = b_pos.get(v)
+                        if cols is not None:
+                            for ci in cols:
+                                if ci != ri:
+                                    neg_mat[ri, ci] = w
+                else:
+                    for v, cols in b_pos.items():
+                        w = adj.get(v)
+                        if w is not None:
+                            for ci in cols:
+                                if ci != ri:
+                                    neg_mat[ri, ci] = w
+
+        dup_mat: np.ndarray | None = None
+        if self.dup_adj:
+            dup_mat = np.zeros((B, B), dtype=bool)
+            for ri, u in enumerate(ia_l):
+                dadj = self.dup_adj.get(u)
+                if not dadj:
+                    continue
+                for v in dadj:
+                    cols = b_pos.get(v)
+                    if cols is not None:
+                        for ci in cols:
+                            if ci != ri:
+                                dup_mat[ri, ci] = True
+        return neg_mat, dup_mat
+
+    def _draw_track_user_pair(self, g: np.random.Generator) -> tuple[int, int, float, int]:
+        """Sample one source-balanced, inverse-frequency debiased cross-artist track pair."""
+        s_idx = int(g.choice(len(self._source_ids), p=self._source_probs))
+        cdf = self._source_user_cdf[s_idx]
+        u_pos = int(np.searchsorted(cdf, float(g.random()), side="right"))
+        if u_pos >= len(cdf):
+            u_pos = len(cdf) - 1
+        u = int(self._source_user_indices[s_idx][u_pos])
+        items, cnts = self.aligned_user_items[u]
+        p = self._user_item_probs[u]
+
+        # Draw first item
+        c1 = np.cumsum(p)
+        c1[-1] = 1.0
+        i1 = int(np.searchsorted(c1, float(g.random()), side="right"))
+        if i1 >= len(items):
+            i1 = len(items) - 1
+
+        if self.exclude_same_artist_pos:
+            arts = self._user_item_artists[u]
+            mask2 = arts != arts[i1]
+            p2 = np.where(mask2, p, 0.0)
+            s2 = float(p2.sum())
+            if s2 > 0.0:
+                c2 = np.cumsum(p2 / s2)
+                c2[-1] = 1.0
+                i2 = int(np.searchsorted(c2, float(g.random()), side="right"))
+                if i2 >= len(items):
+                    i2 = len(items) - 1
+            else:
+                # Defensive fallback if user only had 1 artist
+                other = np.flatnonzero(np.arange(len(items)) != i1)
+                i2 = int(other[int(g.integers(0, len(other)))])
+        else:
+            p2 = p.copy()
+            p2[i1] = 0.0
+            s2 = float(p2.sum())
+            if s2 > 0.0:
+                c2 = np.cumsum(p2 / s2)
+                c2[-1] = 1.0
+                i2 = int(np.searchsorted(c2, float(g.random()), side="right"))
+                if i2 >= len(items):
+                    i2 = len(items) - 1
+            else:
+                other = np.flatnonzero(np.arange(len(items)) != i1)
+                i2 = int(other[int(g.integers(0, len(other)))])
+
+        la = int(items[i1])
+        lb = int(items[i2])
+        w = float(min(1.0, np.sqrt(float(cnts[i1]) * float(cnts[i2])) / 5.0 + 0.25))
+        return la, lb, w, int(self._source_ids[s_idx])
+
+    def _draw_artist_user_pair(self, g: np.random.Generator) -> tuple[int, int, float, int]:
+        """Sample one zero-leakage cross-artist pair from surgical artist-user CSR."""
+        assert self._artist_csr is not None
+        a_ptr, a_idx, a_cnt, _a_src = self._artist_csr
+        s_idx = int(g.choice(len(self._art_source_ids), p=self._art_source_probs))
+        rows = self._art_source_rows[s_idx]
+        u = int(rows[int(g.integers(0, len(rows)))])
+        p0, p1 = int(a_ptr[u]), int(a_ptr[u + 1])
+        arts = a_idx[p0:p1]
+        cnts = a_cnt[p0:p1]
+        pa = (np.log1p(np.maximum(cnts.astype(np.float64), 0.0)) + 1e-3) * self._art_inv_freq[arts]
+        pa /= max(float(pa.sum()), 1e-12)
+        c1 = np.cumsum(pa)
+        c1[-1] = 1.0
+        i1 = int(np.searchsorted(c1, float(g.random()), side="right"))
+        if i1 >= len(arts):
+            i1 = len(arts) - 1
+        a1 = int(arts[i1])
+        pa2 = np.where(arts != a1, pa, 0.0)
+        s2 = float(pa2.sum())
+        if s2 > 0.0:
+            c2 = np.cumsum(pa2 / s2)
+            c2[-1] = 1.0
+            i2 = int(np.searchsorted(c2, float(g.random()), side="right"))
+            if i2 >= len(arts):
+                i2 = len(arts) - 1
+        else:
+            other = np.flatnonzero(arts != a1)
+            i2 = int(other[int(g.integers(0, len(other)))])
+        a2 = int(arts[i2])
+
+        locs1 = self._artist_to_locals[a1]
+        locs2 = self._artist_to_locals[a2]
+        la = int(locs1[int(g.choice(len(locs1), p=self._artist_local_probs[a1]))]) if len(locs1) > 1 else int(locs1[0])
+        lb = int(locs2[int(g.choice(len(locs2), p=self._artist_local_probs[a2]))]) if len(locs2) > 1 else int(locs2[0])
+        base_w = float(min(1.0, np.sqrt(float(cnts[i1]) * float(cnts[i2])) / 5.0 + 0.25))
+        w = max(0.15, min(1.0, base_w * self.artist_pair_weight_scale))
+        return la, lb, w, int(self._art_source_ids[s_idx])
+
+    def _draw_one_pair_core(self, g: np.random.Generator) -> tuple[int, int, float, int, bool]:
+        use_artist = (
+            self.artist_pair_prob > 0.0
+            and len(self._art_source_ids) > 0
+            and (not self.aligned_user_items or float(g.random()) < self.artist_pair_prob)
+        )
+        if use_artist:
+            la, lb, w, sid = self._draw_artist_user_pair(g)
+            return la, lb, w, sid, True
+        if self.aligned_user_items:
+            la, lb, w, sid = self._draw_track_user_pair(g)
+            return la, lb, w, sid, False
+        assert self.base_pairs is not None and self.base_weights is not None
+        sel = int(g.integers(0, len(self.base_pairs)))
+        return int(self.base_pairs[sel, 0]), int(self.base_pairs[sel, 1]), float(self.base_weights[sel]), 0, False
+
     def sample_one_aligned_pair(self, rng: np.random.Generator | None = None) -> dict[str, Any]:
         """Sample ONE verified aligned `(local_a, local_b)` pair using an explicit per-worker `Generator`."""
         g = rng if rng is not None else self._rng
-        if self.aligned_user_items:
-            u = int(g.integers(0, len(self.aligned_user_items)))
-            items, cnts = self.aligned_user_items[u]
-            p = np.log1p(np.maximum(cnts, 0.0)) + 1e-3
-            p = p / p.sum()
-            pair = g.choice(len(items), size=2, replace=False, p=p)
-            la = int(items[int(pair[0])])
-            lb = int(items[int(pair[1])])
-            w = float(min(1.0, np.sqrt(cnts[int(pair[0])] * cnts[int(pair[1])]) / 5.0 + 0.25))
-        else:
-            assert self.base_pairs is not None and self.base_weights is not None
-            sel = int(g.integers(0, len(self.base_pairs)))
-            la = int(self.base_pairs[sel, 0])
-            lb = int(self.base_pairs[sel, 1])
-            w = float(self.base_weights[sel])
+        la, lb, w, sid, is_artist_pair = self._draw_one_pair_core(g)
 
         oa = int(self.local_to_orig[la])
         ob = int(self.local_to_orig[lb])
@@ -1589,6 +2018,8 @@ class AlignedStage2CFDataset:
             "artist_a": int(self.local_artist_id[la]),
             "artist_b": int(self.local_artist_id[lb]),
             "pair_weight": w,
+            "source_id": sid,
+            "is_artist_pair": is_artist_pair,
         }
         if self.svd_64 is not None and self.svd_mask is not None:
             sa = self.svd_64[la].copy() if bool(self.svd_mask[la]) else np.zeros_like(self.svd_64[la])
@@ -1600,30 +2031,22 @@ class AlignedStage2CFDataset:
     def sample_aligned_pairs(
         self, batch_size: int, *, rng: np.random.Generator | None = None
     ) -> dict[str, Any]:
-        """Sample aligned `(local_a, local_b)` pairs with verified `orig_idx` & exact audio chunk keys."""
+        """Sample aligned `(local_a, local_b)` pairs with verified `orig_idx`, source balancing & pair masks."""
         g = rng if rng is not None else self._rng
         B = int(batch_size)
         local_a = np.empty(B, dtype=np.int64)
         local_b = np.empty(B, dtype=np.int64)
         weights = np.empty(B, dtype=np.float32)
+        source_ids = np.empty(B, dtype=np.int64)
+        is_artist_pair = np.empty(B, dtype=bool)
 
-        if self.aligned_user_items:
-            n_u = len(self.aligned_user_items)
-            u_sel = g.integers(0, n_u, size=B)
-            for i, u in enumerate(u_sel.tolist()):
-                items, cnts = self.aligned_user_items[u]
-                p = np.log1p(np.maximum(cnts, 0.0)) + 1e-3
-                p = p / p.sum()
-                pair = g.choice(len(items), size=2, replace=False, p=p)
-                local_a[i] = int(items[int(pair[0])])
-                local_b[i] = int(items[int(pair[1])])
-                weights[i] = float(min(1.0, np.sqrt(cnts[int(pair[0])] * cnts[int(pair[1])]) / 5.0 + 0.25))
-        else:
-            assert self.base_pairs is not None and self.base_weights is not None
-            sel = g.integers(0, len(self.base_pairs), size=B)
-            local_a = self.base_pairs[sel, 0].copy()
-            local_b = self.base_pairs[sel, 1].copy()
-            weights = self.base_weights[sel].copy()
+        for i in range(B):
+            la, lb, w, sid, is_ap = self._draw_one_pair_core(g)
+            local_a[i] = la
+            local_b[i] = lb
+            weights[i] = w
+            source_ids[i] = sid
+            is_artist_pair[i] = is_ap
 
         orig_a = self.local_to_orig[local_a]
         orig_b = self.local_to_orig[local_b]
@@ -1651,7 +2074,14 @@ class AlignedStage2CFDataset:
             "artist_a": self.local_artist_id[local_a],
             "artist_b": self.local_artist_id[local_b],
             "pair_weights": weights,
+            "source_ids": source_ids,
+            "is_artist_pair": is_artist_pair,
         }
+        neg_mat, dup_mat = self.build_batch_pair_matrices(local_a, local_b)
+        if neg_mat is not None:
+            out["neg_weight_matrix"] = neg_mat
+        if dup_mat is not None:
+            out["extra_ignore_mask"] = dup_mat
         if self.svd_64 is not None and self.svd_mask is not None:
             sa = self.svd_64[local_a].copy()
             sb = self.svd_64[local_b].copy()
@@ -1683,20 +2113,68 @@ def _make_filtered_stage2_view(
     view.svd_mask = base_ds.svd_mask
     view.active_local_indices = set(allowed_locals)
     view.active_artist_ids = {int(base_ds.local_artist_id[i]) for i in allowed_locals}
+    view.exclude_same_artist_pos = bool(base_ds.exclude_same_artist_pos) and (len(view.active_artist_ids) >= 2)
+    view.track_debias_alpha = float(base_ds.track_debias_alpha)
+    view.source_weights = dict(base_ds.source_weights)
+    view.artist_pair_prob = float(base_ds.artist_pair_prob)
+    view.artist_source_weights = dict(base_ds.artist_source_weights)
+    view.artist_pair_weight_scale = float(base_ds.artist_pair_weight_scale)
 
     kept_users: list[tuple[np.ndarray, np.ndarray]] = []
+    kept_sources: list[int] = []
     kept_inter = 0
     dropped_inter = 0
-    for items, cnts in base_ds.aligned_user_items:
+    dropped_same_art = 0
+    for (items, cnts), sid in zip(base_ds.aligned_user_items, base_ds.aligned_user_sources):
         mask = np.fromiter((int(li) in allowed_locals for li in items.tolist()), dtype=bool, count=len(items))
         n_ok = int(mask.sum())
         dropped_inter += int(len(items) - n_ok)
         if n_ok >= 2:
-            kept_users.append((items[mask].copy(), cnts[mask].copy()))
+            sub_items = items[mask].copy()
+            if view.exclude_same_artist_pos and int(np.unique(view.local_artist_id[sub_items]).size) < 2:
+                dropped_same_art += 1
+                continue
+            kept_users.append((sub_items, cnts[mask].copy()))
+            kept_sources.append(int(sid))
             kept_inter += n_ok
     view.aligned_user_items = kept_users
+    view.aligned_user_sources = kept_sources
     view.n_kept_aligned_interactions = kept_inter
     view.n_dropped_unaligned_interactions = dropped_inter
+    view.n_dropped_same_artist_only_users = dropped_same_art
+
+    # Restrict hard-negative and dup/collab edges strictly to `allowed_locals` (zero train/val leak!)
+    filt_neg: dict[int, dict[int, float]] = {}
+    n_neg = 0
+    for u, adj in base_ds.neg_adj.items():
+        if u not in allowed_locals:
+            continue
+        sub = {v: w for v, w in adj.items() if v in allowed_locals}
+        if sub:
+            filt_neg[u] = sub
+            n_neg += len(sub)
+    view.neg_adj = filt_neg
+    view.n_neg_pairs = n_neg // 2
+
+    filt_dup: dict[int, set[int]] = {}
+    n_dup = 0
+    for u, dadj in base_ds.dup_adj.items():
+        if u not in allowed_locals:
+            continue
+        sub_d = {v for v in dadj if v in allowed_locals}
+        if sub_d:
+            filt_dup[u] = sub_d
+            n_dup += len(sub_d)
+    view.dup_adj = filt_dup
+    view.n_dup_or_collab_pairs = n_dup // 2
+
+    if base_ds._artist_csr is not None:
+        a_ptr, a_idx, a_cnt, a_src = base_ds._artist_csr
+        view._artist_csr = AlignedStage2CFDataset._filter_artist_csr_to_allowed_artists(
+            a_ptr, a_idx, a_cnt, a_src, view.active_artist_ids
+        )
+    else:
+        view._artist_csr = None
 
     if base_ds.base_pairs is not None and base_ds.base_weights is not None:
         pa = base_ds.base_pairs[:, 0].tolist()
@@ -1715,6 +2193,8 @@ def _make_filtered_stage2_view(
     else:
         view.base_pairs = None
         view.base_weights = None
+
+    view._rebuild_sampling_tables()
     return view
 
 
@@ -2154,6 +2634,10 @@ class CachedStage2PairDataset:
             "local_a": torch.from_numpy(pairs["local_a"]).to(device=device, non_blocking=True),
             "local_b": torch.from_numpy(pairs["local_b"]).to(device=device, non_blocking=True),
         }
+        if "neg_weight_matrix" in pairs:
+            out["neg_weight_matrix"] = torch.from_numpy(pairs["neg_weight_matrix"]).to(device=device, non_blocking=True)
+        if "extra_ignore_mask" in pairs:
+            out["extra_ignore_mask"] = torch.from_numpy(pairs["extra_ignore_mask"]).to(device=device, non_blocking=True)
         if "svd_target_a" in pairs and "svd_target_b" in pairs:
             out["svd_target_a"] = torch.from_numpy(pairs["svd_target_a"]).to(device=device, non_blocking=True)
             out["svd_target_b"] = torch.from_numpy(pairs["svd_target_b"]).to(device=device, non_blocking=True)
@@ -2202,6 +2686,8 @@ def evaluate_stage2_cf_val(
                     artist_b=vb.get("artist_b"),
                     idx_a=vb.get("local_a"),
                     idx_b=vb.get("local_b"),
+                    neg_weight_matrix=vb.get("neg_weight_matrix"),
+                    extra_ignore_mask=vb.get("extra_ignore_mask"),
                     svd_target_a=vb.get("svd_target_a"),
                     svd_target_b=vb.get("svd_target_b"),
                     return_metrics=True,
@@ -3618,6 +4104,14 @@ class TrainV2Config:
     stage2_ema_decay: float = 0.0  # 0.0 (disabled in v2.1) | 0.999 (CF-only EMA in v2.2)
     stage2_val_frac: float = 0.0  # 0.0 (v2.1) | 0.08 (disjoint held-out CF val in v2.2)
     stage2_val_every_steps: int = 1000
+    stage2_source_weights: dict[int, float] | None = None
+    stage2_track_debias_alpha: float = 0.5
+    stage2_exclude_same_artist_pos: bool = True
+    stage2_artist_pair_prob: float = 0.0
+    stage2_artist_source_weights: dict[int, float] | None = None
+    stage2_hard_neg_weight: float = 2.5
+    stage2_falcon_thresh: float = 0.55
+    stage2_falcon_z_thresh: float | None = 2.5
     # Pre-flight hard gate
     preflight_seconds: float = 30.0
     min_mfu_pct: float = 40.0
@@ -3814,6 +4308,8 @@ def build_model_from_train_cfg(tcfg: TrainV2Config, *, model_cfg: EncoderV2BaseC
                 isolate_dynamics_trunk=(ver == "v2.2"),
                 use_subln=(ver == "v2.2"),
                 contiguous_energy_bands=(ver == "v2.2"),
+                use_trajectory_delta=(ver != "v2.2"),
+                cf_per_group_norm=(ver == "v2.2"),
                 with_teacher_heads=True,
             )
         else:
@@ -3972,6 +4468,28 @@ def run_synthetic_pipeline_smoke(
         stage="stage1",
     )
 
+    stage2_init_info: dict[str, Any] = {"source": "model_state", "loaded_from_ema": False, "max_diff_vs_model_state": 0.0}
+    if tcfg.stage in ("stage2", "both") and tcfg.stage2_init_from_ema and ema is not None:
+        raw_before = {k: v.detach().clone() for k, v in model.named_parameters()}
+        ema.copy_to(model)
+        max_ema_diff = max(
+            (float((p.detach().float() - raw_before[k].float()).abs().max().item()) for k, p in model.named_parameters()),
+            default=0.0,
+        )
+        stage2_init_info = {
+            "source": "ema_state",
+            "loaded_from_ema": True,
+            "max_diff_vs_model_state": max_ema_diff,
+            "ema_decay": float(ema.decay),
+            "ema_num_updates": int(ema.num_updates),
+        }
+        log.info(
+            "Smoke Stage-2 freezing Stage-1 weights from in-memory ema_state (decay=%.4f, updates=%d, max_diff=%.6f)",
+            float(ema.decay),
+            int(ema.num_updates),
+            max_ema_diff,
+        )
+
     f_eval, a_eval = shm_cache.fetch_batch(batch_idx, device)
     model.eval()
     with torch.no_grad():
@@ -4039,6 +4557,7 @@ def run_synthetic_pipeline_smoke(
         "stage1_last": s1_history[-1] if s1_history else {},
         "stage2_steps": len(s2_history),
         "stage2_last": s2_history[-1] if s2_history else {},
+        "stage2_init": stage2_init_info,
         "stage2_invariance_diffs": invariance_diffs,
     }
 
@@ -4274,6 +4793,11 @@ def run_production_training(
         else:
             resolved_shard_dir = Path(teacher_shard_dir)
         shard_index = Wave3TeacherShardIndex(resolved_shard_dir)
+        if "trajectory" not in shard_index.array_keys and model.cfg.use_trajectory_delta:
+            model.disable_trajectory_delta()
+            log.info(
+                "Stage-1 teacher shards have no 'trajectory' target; disabled trajectory_delta and zeroed output projection"
+            )
 
         # 3. Resolve Stage-1 audio store: streaming `frontend_mmap` (`~76 GB` peak) > `pcm_mmap` > `tar_index`
         if stage1_opus_cache is None:
@@ -4952,26 +5476,38 @@ def run_production_training(
         del s1_prefetch, s1_loader
 
         # In `--stage both`, initialize Stage-2 from Stage-1 EMA weights when requested
-        if tcfg.stage == "both" and tcfg.stage2_init_from_ema and ema is not None:
-            raw_before = {k: v.detach().clone() for k, v in model.named_parameters()}
-            ema.copy_to(model)
-            max_ema_diff = max(
-                (float((p.detach().float() - raw_before[k].float()).abs().max().item()) for k, p in model.named_parameters()),
-                default=0.0,
-            )
-            stage2_init_info = {
-                "source": "ema_state",
-                "loaded_from_ema": True,
-                "max_diff_vs_model_state": max_ema_diff,
-                "ema_decay": float(ema.decay),
-                "ema_num_updates": int(ema.num_updates),
-            }
-            log.info(
-                "Stage-2 initialized from in-memory Stage-1 ema_state (decay=%.4f, updates=%d, max_diff=%.6f)",
-                float(ema.decay),
-                int(ema.num_updates),
-                max_ema_diff,
-            )
+        if tcfg.stage == "both":
+            if tcfg.stage2_init_from_ema and ema is not None:
+                raw_before = {k: v.detach().clone() for k, v in model.named_parameters()}
+                ema.copy_to(model)
+                max_ema_diff = max(
+                    (
+                        float((p.detach().float() - raw_before[k].float()).abs().max().item())
+                        for k, p in model.named_parameters()
+                    ),
+                    default=0.0,
+                )
+                stage2_init_info = {
+                    "source": "ema_state",
+                    "loaded_from_ema": True,
+                    "max_diff_vs_model_state": max_ema_diff,
+                    "ema_decay": float(ema.decay),
+                    "ema_num_updates": int(ema.num_updates),
+                }
+                log.info(
+                    "Stage-2 freezing Stage-1 trunk weights from in-memory ema_state "
+                    "(decay=%.4f, updates=%d, max_diff_vs_model_state=%.6f)",
+                    float(ema.decay),
+                    int(ema.num_updates),
+                    max_ema_diff,
+                )
+            else:
+                log.info(
+                    "Stage-2 freezing Stage-1 trunk weights from raw model_state "
+                    "(stage2_init_from_ema=%s, ema_present=%s)",
+                    bool(tcfg.stage2_init_from_ema),
+                    ema is not None,
+                )
 
     elif tcfg.stage == "stage2":
         # Standalone `--stage stage2`: ZERO Stage-1 teacher shard / 116-tar / preflight overhead!
@@ -4983,6 +5519,8 @@ def run_production_training(
             restore_rng=False,
             map_location=device,
         )
+        if not model.cfg.use_trajectory_delta:
+            model.disable_trajectory_delta()
         ema_li = load_meta.get("ema_load_info") or {}
         loaded_ema = bool(load_meta.get("loaded_from_ema", False))
         stage2_init_info = {
@@ -4991,10 +5529,19 @@ def run_production_training(
             "max_diff_vs_model_state": float(ema_li.get("max_diff_vs_model_state", 0.0)),
             "n_params_loaded": int(ema_li.get("n_params_loaded", 0)),
         }
+        if tcfg.stage2_init_from_ema and not loaded_ema:
+            log.warning(
+                "Standalone Stage-2 requested ema_state init from %s, but ema_state was absent; "
+                "falling back to freezing raw model_state",
+                s1_ckpt_path,
+            )
         log.info(
-            "Standalone Stage-2 loaded Stage-1 checkpoint from %s (init_source=%s, max_diff_vs_model_state=%.6f)",
+            "Standalone Stage-2 loaded & freezing Stage-1 trunk weights from %s "
+            "(source=%s, loaded_from_ema=%s, n_params_loaded=%d, max_diff_vs_model_state=%.6f)",
             s1_ckpt_path,
             stage2_init_info["source"],
+            loaded_ema,
+            stage2_init_info["n_params_loaded"],
             stage2_init_info["max_diff_vs_model_state"],
         )
 
@@ -5013,7 +5560,23 @@ def run_production_training(
                 s2_files["bench_manifest"],
                 surgical_npz_path=s2_files["surgical_npz"],
                 stage2_cf_targets_path=s2_files["stage2_cf_targets"],
+                source_weights=tcfg.stage2_source_weights,
+                track_debias_alpha=tcfg.stage2_track_debias_alpha,
+                exclude_same_artist_pos=tcfg.stage2_exclude_same_artist_pos,
+                artist_pair_prob=tcfg.stage2_artist_pair_prob,
+                artist_source_weights=tcfg.stage2_artist_source_weights,
                 seed=tcfg.seed,
+            )
+            log.info(
+                "STAGE2 CF DATASET: track_users_by_source=%s, debias_alpha=%.2f, exclude_same_artist=%s, "
+                "hard_neg_pairs=%d, dup_or_collab_pairs=%d, artist_users=%d (artist_pair_prob=%.2f)",
+                s2_ds.source_user_counts,
+                s2_ds.track_debias_alpha,
+                s2_ds.exclude_same_artist_pos,
+                s2_ds.n_neg_pairs,
+                s2_ds.n_dup_or_collab_pairs,
+                s2_ds.n_aligned_artist_users,
+                s2_ds.artist_pair_prob,
             )
             s2_opus: ShmOpusCache | TarAudioOffsetIndex | DiskPcmMmapCache | DiskFrontendMmapCache = ShmOpusCache(
                 Path(tcfg.shm_opus_dir) / "stage2_bench",
@@ -5133,7 +5696,11 @@ def run_production_training(
             }
 
         model.enter_stage2_frozen_trunk()
-        crit2 = EncoderV2Stage2Loss().to(device)
+        crit2 = EncoderV2Stage2Loss(
+            hard_neg_weight=float(tcfg.stage2_hard_neg_weight),
+            falcon_thresh=float(tcfg.stage2_falcon_thresh),
+            falcon_z_thresh=tcfg.stage2_falcon_z_thresh,
+        ).to(device)
         opt2 = build_v2_adamw(model, crit2, lr=tcfg.lr_stage2, weight_decay=tcfg.weight_decay, stage="stage2")
         s2_warmup = min(500 if tcfg.stage2_lr_schedule == "cosine" else 200, max(1, tcfg.total_steps_stage2 // 10))
         if tcfg.stage2_lr_schedule == "cosine":
@@ -5229,6 +5796,8 @@ def run_production_training(
                     artist_b=batch_c["artist_b"],
                     idx_a=batch_c["local_a"],
                     idx_b=batch_c["local_b"],
+                    neg_weight_matrix=batch_c.get("neg_weight_matrix"),
+                    extra_ignore_mask=batch_c.get("extra_ignore_mask"),
                     svd_target_a=batch_c.get("svd_target_a"),
                     svd_target_b=batch_c.get("svd_target_b"),
                     compiled_step_module=s2_step_exec if (use_compiled_s2 and not is_s2_log) else None,
@@ -5359,6 +5928,10 @@ def run_production_training(
                         "local_a": torch.from_numpy(vp["local_a"]).to(device),
                         "local_b": torch.from_numpy(vp["local_b"]).to(device),
                     }
+                    if "neg_weight_matrix" in vp:
+                        vb_dict["neg_weight_matrix"] = torch.from_numpy(vp["neg_weight_matrix"]).to(device)
+                    if "extra_ignore_mask" in vp:
+                        vb_dict["extra_ignore_mask"] = torch.from_numpy(vp["extra_ignore_mask"]).to(device)
                     if "svd_target_a" in vp and "svd_target_b" in vp:
                         vb_dict["svd_target_a"] = torch.from_numpy(vp["svd_target_a"]).to(device)
                         vb_dict["svd_target_b"] = torch.from_numpy(vp["svd_target_b"]).to(device)
@@ -5373,6 +5946,12 @@ def run_production_training(
                     with torch.no_grad():
                         f_a, a_a = model.frontend(batch_p["wav_a"])
                         f_b2, a_b2 = model.frontend(batch_p["wav_b"])
+                neg_m_np, dup_m_np = s2_train_ds.build_batch_pair_matrices(
+                    batch_p["local_a"].detach().cpu().numpy(),
+                    batch_p["local_b"].detach().cpu().numpy(),
+                )
+                neg_m_t = torch.from_numpy(neg_m_np).to(device=device, non_blocking=True) if neg_m_np is not None else None
+                dup_m_t = torch.from_numpy(dup_m_np).to(device=device, non_blocking=True) if dup_m_np is not None else None
                 last_s2 = stage2_v2_train_step(
                     model_s2_exec,
                     crit2,
@@ -5386,6 +5965,8 @@ def run_production_training(
                     artist_b=batch_p["artist_b"],
                     idx_a=batch_p["local_a"],
                     idx_b=batch_p["local_b"],
+                    neg_weight_matrix=neg_m_t,
+                    extra_ignore_mask=dup_m_t,
                     svd_target_a=batch_p.get("svd_target_a"),
                     svd_target_b=batch_p.get("svd_target_b"),
                     scheduler=sched2,
@@ -5577,6 +6158,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--stage2-ema-decay", type=float, default=None)
     p.add_argument("--stage2-val-frac", type=float, default=None)
     p.add_argument("--stage2-val-every-steps", type=int, default=1000)
+    p.add_argument("--stage2-source-weights", default=None, help="Comma-separated source_id:weight pairs, e.g. '0:0.6,1:0.25,2:0.15'")
+    p.add_argument("--stage2-track-debias-alpha", type=float, default=0.5)
+    p.add_argument("--stage2-exclude-same-artist-pos", dest="stage2_exclude_same_artist_pos", action="store_true", default=True)
+    p.add_argument("--no-stage2-exclude-same-artist-pos", dest="stage2_exclude_same_artist_pos", action="store_false")
+    p.add_argument("--stage2-artist-pair-prob", type=float, default=0.0)
+    p.add_argument("--stage2-artist-source-weights", default=None, help="Comma-separated artist source_id:weight pairs")
+    p.add_argument("--stage2-hard-neg-weight", type=float, default=2.5)
+    p.add_argument("--stage2-falcon-thresh", type=float, default=0.55)
+    p.add_argument("--stage2-falcon-z-thresh", type=float, default=2.5, help="Adaptive z-score FALCON threshold for ZCA-whitened embeddings (<=0 disables adaptive z-score)")
     p.add_argument("--loudness-jitter-db", type=float, default=6.0)
     p.add_argument("--eq-tilt-db", type=float, default=2.5)
     p.add_argument("--use-fp8", action="store_true", default=False)
@@ -5654,6 +6244,18 @@ def _train_cfg_from_args(args: argparse.Namespace) -> TrainV2Config:
         stage2_ema_decay=args.stage2_ema_decay if args.stage2_ema_decay is not None else base.stage2_ema_decay,
         stage2_val_frac=args.stage2_val_frac if args.stage2_val_frac is not None else base.stage2_val_frac,
         stage2_val_every_steps=args.stage2_val_every_steps,
+        stage2_source_weights=_parse_source_weights_spec(args.stage2_source_weights),
+        stage2_track_debias_alpha=float(args.stage2_track_debias_alpha),
+        stage2_exclude_same_artist_pos=bool(args.stage2_exclude_same_artist_pos),
+        stage2_artist_pair_prob=float(args.stage2_artist_pair_prob),
+        stage2_artist_source_weights=_parse_source_weights_spec(args.stage2_artist_source_weights),
+        stage2_hard_neg_weight=float(args.stage2_hard_neg_weight),
+        stage2_falcon_thresh=float(args.stage2_falcon_thresh),
+        stage2_falcon_z_thresh=(
+            float(args.stage2_falcon_z_thresh)
+            if args.stage2_falcon_z_thresh is not None and float(args.stage2_falcon_z_thresh) > 0.0
+            else None
+        ),
         use_compile=not args.no_compile,
         use_fp8=args.use_fp8,
         ckpt_every_steps=args.ckpt_every_steps,

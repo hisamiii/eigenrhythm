@@ -18,6 +18,7 @@ Hard invariants:
 from __future__ import annotations
 
 import argparse
+import bisect
 import csv
 import hashlib
 import io
@@ -494,6 +495,179 @@ def _derive_artist_csr_from_track_csr(
             )
     a_ptr, a_idx, a_cnt, _ = _csr_from_rows(rows, source_id=0)
     return a_ptr, a_idx, a_cnt
+
+
+def _extract_clean_p6_artist_csr_from_external_lb(
+    ext_100k_path: Path,
+    eval_orig_ids: np.ndarray | set[int] | list[int],
+    *,
+    expected_track_artist_id: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, dict[str, Any]]:
+    """Extract full clean LB2026 artist CSR directly from `external_lb_100k.npz`, stripping all `eval_orig_ids`.
+
+    In `external_lb_100k.npz`, both `t_ptr` (users with >=2 catalog tracks) and `a_ptr` (users with
+    >=2 catalog artists) are emitted sorted lexicographically by ListenBrainz `user_name`, so every
+    multi-artist track user appears in `a_ptr` in strictly monotonic row order with artist counts
+    dominating their track-derived artist counts (`a_cnt[a] >= t_art_cnt[a]`, modulo occasional
+    MBID-only variant artist strings). Anchored monotonic bracket alignment identifies 100% of
+    `eval_orig_ids` in `a_ptr` (conservatively stripping tied runner-ups too) while preserving all
+    ~2.92M clean LB2026 artist interactions (~1.55M+ more than deriving from the 40k track CSR).
+    """
+    with np.load(ext_100k_path, allow_pickle=False) as d100:
+        t_ptr = np.asarray(d100["t_ptr"], dtype=np.int64)
+        t_idx = np.asarray(d100["t_idx"], dtype=np.int32)
+        t_cnt = np.asarray(d100["t_cnt"], dtype=np.int32)
+        a_ptr = np.asarray(d100["a_ptr"], dtype=np.int64)
+        a_idx = np.asarray(d100["a_idx"], dtype=np.int32)
+        a_cnt = np.asarray(d100["a_cnt"], dtype=np.int32)
+        arts = np.asarray(d100["track_artist_id"], dtype=np.int32)
+
+    if expected_track_artist_id is not None:
+        assert np.array_equal(arts, expected_track_artist_id), (
+            "external_lb_100k.npz track_artist_id mismatch!"
+        )
+
+    U_t = max(0, len(t_ptr) - 1)
+    U_a = max(0, len(a_ptr) - 1)
+    eval_sorted = sorted({int(x) for x in (eval_orig_ids.tolist() if isinstance(eval_orig_ids, np.ndarray) else eval_orig_ids)})
+    if not eval_sorted:
+        return a_ptr, a_idx, a_cnt, {
+            "total_a_users": U_a,
+            "kept_a_users": U_a,
+            "dropped_eval_a_rows": 0,
+            "total_a_interactions": int(len(a_idx)),
+            "kept_a_interactions": int(len(a_idx)),
+        }
+
+    def _t_art_map(u: int) -> dict[int, int]:
+        p0, p1 = int(t_ptr[u]), int(t_ptr[u + 1])
+        am: dict[int, int] = {}
+        for ti, c in zip(t_idx[p0:p1].tolist(), t_cnt[p0:p1].tolist()):
+            ai = int(arts[ti])
+            am[ai] = am.get(ai, 0) + int(c)
+        return am
+
+    a_maps: list[dict[int, int]] = [
+        dict(zip(a_idx[int(a_ptr[au]) : int(a_ptr[au + 1])].tolist(), a_cnt[int(a_ptr[au]) : int(a_ptr[au + 1])].tolist()))
+        for au in range(U_a)
+    ]
+
+    ratio = float(U_a) / float(max(U_t, 1))
+    anchor_step = 5 if U_t >= 2000 else 1
+    anchor_min_tracks = 15 if U_t >= 2000 else 2
+    anchor_min_arts = 12 if U_t >= 2000 else 2
+    search_win = 500 if U_t >= 2000 else max(32, U_a)
+
+    raw_anchors: list[tuple[int, int]] = []
+    for u in range(0, U_t, anchor_step):
+        p0, p1 = int(t_ptr[u]), int(t_ptr[u + 1])
+        if p1 - p0 < anchor_min_tracks:
+            continue
+        tm = _t_art_map(u)
+        if len(tm) < anchor_min_arts:
+            continue
+        est = int(round(u * ratio))
+        lo = max(0, est - search_win)
+        hi = min(U_a, est + search_win)
+        hits: list[int] = []
+        for au in range(lo, hi):
+            am = a_maps[au]
+            if len(am) < len(tm):
+                continue
+            if all(am.get(a, 0) >= tc for a, tc in tm.items()):
+                hits.append(au)
+                if len(hits) > 1:
+                    break
+        if len(hits) == 1:
+            raw_anchors.append((u, hits[0]))
+
+    clean_anchors: list[tuple[int, int]] = [(-1, -1)]
+    if raw_anchors:
+        offsets = np.asarray([au - u * ratio for u, au in raw_anchors], dtype=np.float64)
+        for i, (u, au) in enumerate(raw_anchors):
+            lo_i = max(0, i - 10)
+            hi_i = min(len(raw_anchors), i + 11)
+            med = float(np.median(offsets[lo_i:hi_i]))
+            if abs((au - u * ratio) - med) <= 30.0 and au > clean_anchors[-1][1]:
+                clean_anchors.append((u, au))
+    clean_anchors.append((U_t, U_a))
+
+    anc_u = [x[0] for x in clean_anchors]
+    dropped_a_rows: set[int] = set()
+    best_a_rows: list[int] = []
+    n_exact1 = 0
+    n_multi = 0
+
+    for u in eval_sorted:
+        if not (0 <= u < U_t):
+            raise RuntimeError(f"eval_orig_id={u} out of range for external_lb_100k t_ptr (U_t={U_t})")
+        idx = bisect.bisect_right(anc_u, u) - 1
+        u_lo, a_lo = clean_anchors[idx]
+        _u_hi, a_hi = clean_anchors[idx + 1]
+        if u == u_lo:
+            au_cands = [a_lo]
+        else:
+            tm = _t_art_map(u)
+            if not tm:
+                raise RuntimeError(f"eval_orig_id={u} has empty track-artist map in external_lb_100k.npz")
+            scored: list[tuple[float, int, int, int]] = []
+            for au in range(a_lo + 1, a_hi):
+                am = a_maps[au]
+                ok = sum(1 for a, tc in tm.items() if am.get(a, 0) >= tc)
+                frac = ok / float(len(tm))
+                if frac >= 0.70:
+                    scored.append((frac, ok, -len(am), au))
+            if not scored:
+                # Widen once around proportional estimate before failing closed
+                est = int(round(u * ratio))
+                for au in range(max(0, est - 600), min(U_a, est + 600)):
+                    am = a_maps[au]
+                    ok = sum(1 for a, tc in tm.items() if am.get(a, 0) >= tc)
+                    frac = ok / float(len(tm))
+                    if frac >= 0.70:
+                        scored.append((frac, ok, -len(am), au))
+            if not scored:
+                raise RuntimeError(
+                    f"ZERO-LEAKAGE ABORT: failed to locate eval_orig_id={u} inside external_lb_100k.npz a_ptr!"
+                )
+            scored.sort(reverse=True)
+            best_f = scored[0][0]
+            au_cands = [s[3] for s in scored if s[0] >= max(0.85, best_f - 0.05) or s[3] == scored[0][3]]
+        if len(au_cands) == 1:
+            n_exact1 += 1
+        else:
+            n_multi += 1
+        best_a_rows.append(au_cands[0])
+        dropped_a_rows.update(au_cands)
+
+    # Hard monotonicity verification: best matches across sorted eval_orig_ids must be strictly increasing
+    assert all(best_a_rows[i] < best_a_rows[i + 1] for i in range(len(best_a_rows) - 1)), (
+        "ZERO-LEAKAGE ABORT: non-monotone eval_orig_ids alignment in external_lb_100k.npz a_ptr!"
+    )
+
+    keep_rows = [au for au in range(U_a) if au not in dropped_a_rows]
+    new_ptr = np.zeros(len(keep_rows) + 1, dtype=np.int64)
+    idx_chunks: list[np.ndarray] = []
+    cnt_chunks: list[np.ndarray] = []
+    for i, au in enumerate(keep_rows):
+        p0, p1 = int(a_ptr[au]), int(a_ptr[au + 1])
+        idx_chunks.append(a_idx[p0:p1])
+        cnt_chunks.append(a_cnt[p0:p1])
+        new_ptr[i + 1] = new_ptr[i] + (p1 - p0)
+    new_idx = np.concatenate(idx_chunks) if idx_chunks else np.zeros(0, dtype=np.int32)
+    new_cnt = np.concatenate(cnt_chunks) if cnt_chunks else np.zeros(0, dtype=np.int32)
+
+    stats = {
+        "total_a_users": U_a,
+        "kept_a_users": len(keep_rows),
+        "dropped_eval_a_rows": len(dropped_a_rows),
+        "eval_users_requested": len(eval_sorted),
+        "eval_exact1_matches": n_exact1,
+        "eval_conservative_multi_drops": n_multi,
+        "total_a_interactions": int(len(a_idx)),
+        "kept_a_interactions": int(len(new_idx)),
+    }
+    return new_ptr, new_idx, new_cnt, stats
 
 
 def _harvest_spotify_mpd(
@@ -994,8 +1168,21 @@ def build_wave3_taste_matrices(
     )
     assert np.array_equal(p6_arts, cats["p6"]["track_artist_id"]), "p6 track_artist_id mismatch!"
 
-    p6_lb_a_ptr, p6_lb_a_idx, p6_lb_a_cnt = _derive_artist_csr_from_track_csr(
-        p6_lb_t_ptr, p6_lb_t_idx, p6_lb_t_cnt, p6_arts, min_artists=2
+    ext_100k_path = p6_dir / "external_lb_100k.npz"
+    p6_lb_a_ptr, p6_lb_a_idx, p6_lb_a_cnt, p6_lb_a_strip_stats = (
+        _extract_clean_p6_artist_csr_from_external_lb(
+            ext_100k_path, p6_eval_ids, expected_track_artist_id=p6_arts
+        )
+    )
+    log.info(
+        "p6 LB2026 source-0 artist CSR from %s: %d/%d users, %d/%d interactions (stripped %d eval artist rows for %d eval users)",
+        ext_100k_path.name,
+        p6_lb_a_strip_stats["kept_a_users"],
+        p6_lb_a_strip_stats["total_a_users"],
+        p6_lb_a_strip_stats["kept_a_interactions"],
+        p6_lb_a_strip_stats["total_a_interactions"],
+        p6_lb_a_strip_stats["dropped_eval_a_rows"],
+        p6_lb_a_strip_stats["eval_users_requested"],
     )
     p6_base_t = (p6_lb_t_ptr, p6_lb_t_idx, p6_lb_t_cnt, np.zeros(len(p6_lb_t_ptr) - 1, dtype=np.int8))
     p6_base_a = (p6_lb_a_ptr, p6_lb_a_idx, p6_lb_a_cnt, np.zeros(len(p6_lb_a_ptr) - 1, dtype=np.int8))

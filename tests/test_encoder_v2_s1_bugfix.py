@@ -484,6 +484,15 @@ def test_bug5_diffv2_attention_shared_dropout_subln_v21_compat_and_dynamo():
 
     m22 = EncoderV2Base(_tiny_v22_cfg(use_subln=True, contiguous_energy_bands=True)).train()
     assert isinstance(m22.layers[0].attn.subln, RMSNorm)
+    # Verify every DiffV2Attention.subln parameter is placed strictly in no_decay (wd=0.0)
+    from eigenrhythm.encoder_v2.distill import build_v2_adamw
+
+    opt_s1 = build_v2_adamw(m22, EncoderV2Stage1Loss(), lr=3e-4, weight_decay=0.05, stage="stage1")
+    no_decay_ids = {id(p) for g in opt_s1.param_groups if float(g["weight_decay"]) == 0.0 for p in g["params"]}
+    subln_params = [(n, p) for n, p in m22.named_parameters() if "subln" in n]
+    assert len(subln_params) == int(m22.cfg.n_layers)
+    for n, p in subln_params:
+        assert id(p) in no_decay_ids, f"SubLN parameter {n} was not placed in no_decay!"
     torch._dynamo.reset()
     exp_m22 = torch._dynamo.explain(lambda f, a: m22(feats=f, aux_stats=a, return_teacher=True, include_cf=False)["mulan_emb"])(
         torch.randn(2, 240, 96), torch.rand(2, 96, 4)

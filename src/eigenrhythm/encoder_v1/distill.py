@@ -60,7 +60,20 @@ def build_adamw_param_groups(
     """
     decay: list[nn.Parameter] = []
     no_decay: list[nn.Parameter] = []
-    no_decay_tokens = ("bias", "norm", "ln_", "logits", "log_vars", "logit_scale", "logit_bias")
+    no_decay_tokens = (
+        "bias",
+        "norm",
+        "ln_",
+        "subln",
+        "logits",
+        "log_vars",
+        "logit_scale",
+        "logit_bias",
+        "gamma_conv",
+        "gamma_ffn",
+        "tap_gates",
+        "fusion_gamma",
+    )
 
     for name, p in model.named_parameters():
         if not p.requires_grad:
@@ -645,6 +658,8 @@ class Stage2SigLIPTasteLoss(nn.Module):
         dispersive_weight: float = 0.03,
         falcon_thresh: float = 0.55,
         falcon_alpha: float = 0.80,
+        falcon_z_thresh: float | None = None,
+        falcon_z_max: float = 6.0,
         svd_weight: float = 0.25,
         mrl_dims: tuple[int, ...] = MRL_CF_DIMS,
         mrl_weights: tuple[float, ...] | None = None,
@@ -669,6 +684,8 @@ class Stage2SigLIPTasteLoss(nn.Module):
         self.dispersive_weight = float(dispersive_weight)
         self.falcon_thresh = float(falcon_thresh)
         self.falcon_alpha = float(falcon_alpha)
+        self.falcon_z_thresh: float | None = None if falcon_z_thresh is None else float(falcon_z_thresh)
+        self.falcon_z_max = float(falcon_z_max)
         self.svd_weight = float(svd_weight)
         if mrl_weights is None:
             raw_w = [1.0 for _ in self.mrl_dims]
@@ -684,6 +701,42 @@ class Stage2SigLIPTasteLoss(nn.Module):
         if key in self.logit_scale_by_dim:
             return self.logit_scale_by_dim[key], self.logit_bias_by_dim[key]
         return self.logit_scale, self.logit_bias
+
+    def compute_falcon_keep_weights(
+        self,
+        asim: torch.Tensor,
+        off_mask: torch.Tensor,
+    ) -> torch.Tensor:
+        """Compute FALCON false-negative retention weights (`fn_keep in [0.15, 1.0]`).
+
+        When `self.falcon_z_thresh is not None`, uses whitened-scale-aware batch off-diagonal
+        statistics `(mu, sigma)` so ZCA-whitened / dispersive embeddings (`cos ~ 0.00 +/- 0.044`,
+        acoustic twins `~0.20-0.45`) activate FALCON cleanly while capping thresholds at
+        `self.falcon_thresh` / `1.0` for unwhitened embeddings (pure reductions: 0 Dynamo breaks).
+        """
+        asim_f = asim.detach().float()
+        if self.falcon_z_thresh is not None:
+            m_f = off_mask.to(device=asim_f.device, dtype=torch.float32)
+            denom = m_f.sum().clamp(min=1.0)
+            mu = (asim_f * m_f).sum() / denom
+            var = (((asim_f - mu).pow(2)) * m_f).sum() / denom
+            sigma = var.clamp(min=0.0).sqrt()
+            has_spread = sigma > 1e-4
+            fixed_lo = asim_f.new_tensor(self.falcon_thresh)
+            one_t = asim_f.new_tensor(1.0)
+            z_lo = mu + float(self.falcon_z_thresh) * sigma
+            z_hi = mu + float(max(self.falcon_z_max, self.falcon_z_thresh + 0.5)) * sigma
+            eff_lo = torch.where(has_spread, torch.minimum(fixed_lo, z_lo), fixed_lo)
+            eff_hi = torch.where(
+                has_spread,
+                torch.minimum(one_t, torch.maximum(z_hi, eff_lo + 0.05)),
+                one_t,
+            )
+            span = (eff_hi - eff_lo).clamp(min=1e-4)
+            excess = ((asim_f - eff_lo) / span).clamp(0.0, 1.0)
+        else:
+            excess = ((asim_f - self.falcon_thresh) / max(1.0 - self.falcon_thresh, 1e-4)).clamp(0.0, 1.0)
+        return (1.0 - self.falcon_alpha * excess).clamp(min=0.15)
 
     def siglip_loss(
         self,
@@ -748,9 +801,9 @@ class Stage2SigLIPTasteLoss(nn.Module):
             # STRICTLY excluding explicit B_ij < 0 hard negatives (so listener-separated acoustic twins keep full weight!).
             if audio_sim_matrix is not None and self.falcon_alpha > 0.0:
                 asim = audio_sim_matrix.to(device=device, dtype=torch.float32)
-                excess = ((asim - self.falcon_thresh) / max(1.0 - self.falcon_thresh, 1e-4)).clamp(0.0, 1.0)
-                fn_keep = (1.0 - self.falcon_alpha * excess).clamp(min=0.15)
-                apply_fn = (y <= 0.0) & (~eye) & (~is_explicit_hard_neg)
+                off_neg_mask = (y <= 0.0) & (~eye)
+                fn_keep = self.compute_falcon_keep_weights(asim, off_neg_mask)
+                apply_fn = off_neg_mask & (~is_explicit_hard_neg)
                 weight_mat = torch.where(apply_fn, weight_mat * fn_keep, weight_mat)
 
             ignore = torch.zeros((B, B), dtype=torch.bool, device=device)
