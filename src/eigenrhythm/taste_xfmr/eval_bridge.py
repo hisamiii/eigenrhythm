@@ -390,6 +390,7 @@ def evaluate_scores_apples_to_apples(
     r6_cand_mask: np.ndarray | None = None,
     ultra_user_mask: np.ndarray | None = None,
     indie_user_mask: np.ndarray | None = None,
+    ultra_item_mask: np.ndarray | None = None,
     test_hist_items: Sequence[np.ndarray] | None = None,
     latency_ms: float | None = None,
     seed: int = 2026,
@@ -512,18 +513,46 @@ def evaluate_scores_apples_to_apples(
             out["r6_ndcg@20_cap2"] = float(r6_m["ndcg@20"])
             out["r6_ndcg@20_peak"] = float(r6_peak["ndcg@20"])
 
-    if ultra_user_mask is not None:
-        um = np.asarray(ultra_user_mask, dtype=bool)
-        if np.any(um):
-            out["ultra_underground_ndcg@20_peak"] = float(
-                compute_null_safe_ranking_metrics(test_sc[um], test_pm[um], test_cm[um])["ndcg@20"]
-            )
-    if indie_user_mask is not None:
-        im = np.asarray(indie_user_mask, dtype=bool)
-        if np.any(im):
-            out["indie_underground_ndcg@20_peak"] = float(
-                compute_null_safe_ranking_metrics(test_sc[im], test_pm[im], test_cm[im])["ndcg@20"]
-            )
+    if ultra_item_mask is not None:
+        # Parity with underground_1k/evaluate.py: restrict BOTH candidates AND targets to the tier.
+        u_items = np.asarray(ultra_item_mask, dtype=bool)
+        if u_items.shape[0] == test_cm.shape[1]:
+            u_cm = test_cm & u_items[None, :]
+            u_pm = test_pm & u_items[None, :]
+            u_rows = u_pm.any(axis=1) & u_cm.any(axis=1)
+            if ultra_user_mask is not None:
+                u_rows = u_rows & np.asarray(ultra_user_mask, dtype=bool)
+            if np.any(u_rows):
+                out["ultra_underground_ndcg@20_peak"] = float(
+                    compute_null_safe_ranking_metrics(
+                        test_sc[u_rows], u_pm[u_rows], u_cm[u_rows]
+                    )["ndcg@20"]
+                )
+            i_items = ~u_items
+            i_cm = test_cm & i_items[None, :]
+            i_pm = test_pm & i_items[None, :]
+            i_rows = i_pm.any(axis=1) & i_cm.any(axis=1)
+            if indie_user_mask is not None:
+                i_rows = i_rows & np.asarray(indie_user_mask, dtype=bool)
+            if np.any(i_rows):
+                out["indie_underground_ndcg@20_peak"] = float(
+                    compute_null_safe_ranking_metrics(
+                        test_sc[i_rows], i_pm[i_rows], i_cm[i_rows]
+                    )["ndcg@20"]
+                )
+    else:
+        if ultra_user_mask is not None:
+            um = np.asarray(ultra_user_mask, dtype=bool)
+            if np.any(um):
+                out["ultra_underground_ndcg@20_peak"] = float(
+                    compute_null_safe_ranking_metrics(test_sc[um], test_pm[um], test_cm[um])["ndcg@20"]
+                )
+        if indie_user_mask is not None:
+            im = np.asarray(indie_user_mask, dtype=bool)
+            if np.any(im):
+                out["indie_underground_ndcg@20_peak"] = float(
+                    compute_null_safe_ranking_metrics(test_sc[im], test_pm[im], test_cm[im])["ndcg@20"]
+                )
     return out
 
 
@@ -598,7 +627,6 @@ def evaluate_tastexfmr_on_bench_p6(
         arts = z["track_artist_id"].astype(np.int64)
         held_r6 = z["held_r6_indices"].astype(np.int64)
     n_cat = int(len(arts))
-    held_r6_set = set(int(i) for i in held_r6.tolist())
 
     # Exact same stratified 1,000 test users (seed=2026) and 600 disjoint val users (seed=9001) as v2_suite.py
     test_users, _, _ = sample_stratified_1k_users(ext_test_npz, held_r6, seed=int(seed))
@@ -647,9 +675,12 @@ def evaluate_tastexfmr_on_bench_p6(
             c_tgts.append(list(u["c_test_tracks"]))
 
             r6_tr, r6_pl = _unpack_items_plays(u["r6_train_items"], u.get("r6_train_counts"))
+            r6_seen_arts = {int(arts[int(i)]) for i in r6_tr if 0 <= int(i) < n_cat}
+            r6_pool = held_r6[~np.isin(arts[held_r6], list(r6_seen_arts))] if r6_seen_arts else held_r6
+            r6_pool_set = set(int(i) for i in r6_pool.tolist())
             r6_hist.append((r6_tr, r6_pl))
-            r6_pools.append(held_r6)
-            r6_tgts.append([int(i) for i in u.get("r6_test_tracks", []) if int(i) in held_r6_set])
+            r6_pools.append(r6_pool)
+            r6_tgts.append([int(i) for i in u.get("r6_test_tracks", []) if int(i) in r6_pool_set])
         return c_hist, c_pools, c_tgts, r6_hist, r6_pools, r6_tgts
 
     val_c_hist, val_c_pools, val_c_tgts, _, _, _ = _extract_splits(val_users)
@@ -819,8 +850,11 @@ def evaluate_tastexfmr_on_ug1k(
             r6_tr = np.asarray(r6_entry, dtype=np.int64)
             r6_pl = None
         test_r6_hist.append((r6_tr, r6_pl))
-        test_r6_pools.append(held_r6)
-        test_r6_tgts.append([int(t) for t in r6_test_all[u_i]])
+        r6_seen_arts = {int(arts[int(it)]) for it in r6_tr if 0 <= int(it) < n_cat}
+        r6_pool = held_r6[~np.isin(arts[held_r6], list(r6_seen_arts))] if r6_seen_arts else held_r6
+        r6_pool_set = set(int(it) for it in r6_pool.tolist())
+        test_r6_pools.append(r6_pool)
+        test_r6_tgts.append([int(t) for t in r6_test_all[u_i] if int(t) in r6_pool_set])
 
     val_pm, val_cm = _build_bool_masks_from_pools(val_pools, val_tgts, n_cat)
     test_pm, test_cm = _build_bool_masks_from_pools(test_c_pools, test_c_tgts, n_cat)
@@ -861,6 +895,7 @@ def evaluate_tastexfmr_on_ug1k(
             r6_cand_mask=r6_cm,
             ultra_user_mask=ultra_mask if np.any(ultra_mask) else None,
             indie_user_mask=indie_mask if np.any(indie_mask) else None,
+            ultra_item_mask=is_ultra_ug if is_ultra_ug.shape[0] == n_cat else None,
             test_hist_items=[h[0] for h in test_c_hist],
             latency_ms=lat_ms,
             seed=seed,

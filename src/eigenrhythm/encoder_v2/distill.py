@@ -36,7 +36,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from eigenrhythm.device import _import_torch_xla, xla_sync
+from eigenrhythm.device import _import_torch_xla, tpu_available, tpu_sync, xla_sync
 from eigenrhythm.encoder_v1.augs import CODEC_PROFILES
 from eigenrhythm.encoder_v1.distill import (
     ModelEMA,
@@ -46,6 +46,7 @@ from eigenrhythm.encoder_v1.distill import (
     build_wsd_scheduler as _build_v1_wsd_scheduler,
     cosine_smooth_l1_loss,
     dispersive_loss,
+    safe_smooth_l1_loss,
 )
 from eigenrhythm.encoder_v1.frontend import SAMPLE_RATE
 from eigenrhythm.encoder_v2.model import MRL_CF_DIMS, EncoderV2Base
@@ -116,7 +117,7 @@ def sanitize_scalar_target(
 
 def _amp_dev_type(t: torch.Tensor) -> str:
     dt = t.device.type
-    if dt in ("cuda", "xla"):
+    if dt in ("cuda", "tpu", "xla"):
         return dt
     return "cpu"
 
@@ -207,6 +208,72 @@ def _step_scheduler_device_safe(
 # ---------------------------------------------------------------------------
 
 
+def _deterministic_stratified_subsample_positions(
+    valid_idx: np.ndarray,
+    prefix_shape: tuple[int, ...],
+    max_samples: int,
+    *,
+    seed: int = 0,
+) -> np.ndarray:
+    """Select up to `max_samples` positions in `[0, len(valid_idx))` without stride aliasing.
+
+    When `prefix_shape` has trailing group/segment axes `(N, G)` or `(N, K, G)`, stratifies
+    proportionally across every trailing slot `valid_idx % prod(prefix_shape[1:])` and samples
+    uniformly without replacement across tracks using a deterministic RNG.
+    """
+    n_valid = int(valid_idx.size)
+    if n_valid <= max_samples:
+        return np.arange(n_valid, dtype=np.int64)
+    rng = np.random.default_rng(int(seed))
+    n_slots = int(np.prod(prefix_shape[1:])) if len(prefix_shape) > 1 else 1
+    if n_slots <= 1 or n_slots > max_samples:
+        pos = rng.choice(n_valid, size=int(max_samples), replace=False)
+        pos.sort()
+        return pos.astype(np.int64, copy=False)
+
+    slots = valid_idx % n_slots
+    buckets = [np.nonzero(slots == s)[0] for s in range(n_slots)]
+    non_empty = [b for b in buckets if b.size > 0]
+    if len(non_empty) <= 1:
+        pos = rng.choice(n_valid, size=int(max_samples), replace=False)
+        pos.sort()
+        return pos.astype(np.int64, copy=False)
+
+    sizes = np.array([b.size for b in non_empty], dtype=np.int64)
+    raw_quotas = sizes * (float(max_samples) / float(n_valid))
+    quotas = np.minimum(np.floor(raw_quotas).astype(np.int64), sizes)
+    rem = int(max_samples - int(quotas.sum()))
+    if rem > 0:
+        fracs = raw_quotas - quotas
+        order = np.argsort(-fracs, kind="mergesort")
+        for idx_b in order:
+            if rem <= 0:
+                break
+            if quotas[idx_b] < sizes[idx_b]:
+                quotas[idx_b] += 1
+                rem -= 1
+        while rem > 0:
+            progressed = False
+            for idx_b in range(len(non_empty)):
+                if rem <= 0:
+                    break
+                if quotas[idx_b] < sizes[idx_b]:
+                    quotas[idx_b] += 1
+                    rem -= 1
+                    progressed = True
+            if not progressed:
+                break
+
+    parts = [
+        b if int(q) >= b.size else rng.choice(b, size=int(q), replace=False)
+        for b, q in zip(non_empty, quotas)
+        if int(q) > 0
+    ]
+    pos = np.concatenate(parts, axis=0)
+    pos.sort()
+    return pos.astype(np.int64, copy=False)
+
+
 class TeacherZCAWhitener:
     """Zero-leakage train-split-only teacher whitener with ZCA + oblique loudness-PC removal (`v2.2`).
 
@@ -286,8 +353,10 @@ class TeacherZCAWhitener:
             return {"n_valid": float(valid_idx.size), "loudness_removed": 0.0}
 
         if valid_idx.size > self.max_fit_samples:
-            stride = max(1, int(valid_idx.size // self.max_fit_samples))
-            valid_idx = valid_idx[::stride][: self.max_fit_samples]
+            pos = _deterministic_stratified_subsample_positions(
+                valid_idx, prefix_shape, int(self.max_fit_samples), seed=0
+            )
+            valid_idx = valid_idx[pos]
 
         valid_x = safe[valid_idx]  # (N_v, D) float64
         mu = valid_x.mean(axis=0)
@@ -561,7 +630,16 @@ class EncoderV2Stage1Loss(nn.Module):
         "compact_rel": 0.6,
         "dynamics": 0.4,
     }
-    DISPERSION_KEYS: tuple[str, ...] = ("mulan", "clap2", "mert", "mix_omar", "stem_omar")
+    DISPERSION_KEYS: tuple[str, ...] = (
+        "mulan",
+        "clap2",
+        "clap2_mid",
+        "mert",
+        "mert_ep",
+        "mert_groups",
+        "mix_omar",
+        "stem_omar",
+    )
 
     def __init__(
         self,
@@ -579,7 +657,7 @@ class EncoderV2Stage1Loss(nn.Module):
         acoustic_mrl_weight: float = 1.5,
         acoustic_mrl_dims: tuple[int, ...] = MRL_CF_DIMS,
         acoustic_mrl_weights: tuple[float, ...] = (0.45, 0.30, 0.25),
-        acoustic_mrl_dispersive_weight: float = 0.05,
+        acoustic_mrl_dispersive_weight: float = 0.0,
         center_relational_teachers: bool = True,
     ):
         super().__init__()
@@ -614,13 +692,50 @@ class EncoderV2Stage1Loss(nn.Module):
         for k in self.DISPERSION_KEYS:
             self.register_buffer(f"disp_ema_{k}", torch.tensor(1.0, dtype=torch.float32))
 
+    def _load_from_state_dict(
+        self,
+        state_dict: dict[str, Any],
+        prefix: str,
+        local_metadata: dict[str, Any],
+        strict: bool,
+        missing_keys: list[str],
+        unexpected_keys: list[str],
+        error_msgs: list[str],
+    ) -> None:
+        # Backwards-compatible v2.1 state-dict loading: seed split disp_ema buffers from parent when absent
+        fallback_map = {
+            "disp_ema_clap2_mid": "disp_ema_clap2",
+            "disp_ema_mert_ep": "disp_ema_mert",
+            "disp_ema_mert_groups": "disp_ema_mert",
+        }
+        for child, parent in fallback_map.items():
+            ck = prefix + child
+            if ck not in state_dict:
+                pk = prefix + parent
+                if pk in state_dict:
+                    state_dict[ck] = state_dict[pk].clone()
+                else:
+                    state_dict[ck] = getattr(self, child).detach().clone()
+        super()._load_from_state_dict(
+            state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
+        )
+
+    def bounded_log_var(self, key: str) -> torch.Tensor:
+        """Smoothly bounded log-variance in `(lo, hi)` avoiding hard-clamp zero-gradient deadlock."""
+        raw = self.log_vars[key]
+        mid = 0.5 * (self.lo + self.hi)
+        half = 0.5 * (self.hi - self.lo)
+        if half <= 1e-6:
+            return raw.new_full((), mid)
+        return mid + half * torch.tanh(raw / half)
+
     def effective_weight_tensor(self, key: str) -> torch.Tensor:
         """Compute floor-protected effective weight for head `key`."""
         prior_w = self.teacher_weights.get(key, 1.0)
         floor_w = self.weight_floors.get(key, 0.0)
         if not self.use_uncertainty_weighting:
             return torch.tensor(max(prior_w, floor_w), dtype=torch.float32, device=self.log_vars[key].device)
-        lv = self.log_vars[key].clamp(self.lo, self.hi)
+        lv = self.bounded_log_var(key)
         raw_eff = prior_w * torch.exp(-lv)
         return torch.clamp(raw_eff, min=floor_w)
 
@@ -672,7 +787,7 @@ class EncoderV2Stage1Loss(nn.Module):
             act = active_flags.get(k)
             eff_w = self.effective_weight_tensor(k)
             if self.use_uncertainty_weighting:
-                lv = self.log_vars[k].clamp(self.lo, self.hi)
+                lv = self.bounded_log_var(k)
                 term = eff_w * raw_l + 0.5 * prior_w * (lv - self.lo)
             else:
                 term = eff_w * raw_l
@@ -739,17 +854,20 @@ class EncoderV2Stage1Loss(nn.Module):
         clap2_terms: list[torch.Tensor] = []
         c2_ok_any = torch.zeros(B, dtype=torch.bool, device=device)
         c2_rel_vec: torch.Tensor | None = None
+        c2_rel_ok: torch.Tensor | None = None
         if tgt_clap2_mid is not None and "clap2_mid_teacher" in out:
             c2m_clean, c2m_ok = sanitize_teacher_target(tgt_clap2_mid, c2_vm)
             c2_ok_any = c2_ok_any | c2m_ok
             c2_rel_vec = c2m_clean
+            c2_rel_ok = c2m_ok
             lm = cosine_smooth_l1_loss(out["clap2_mid_teacher"], c2m_clean, mask=c2m_ok)
-            clap2_terms.append(lm / self._angular_disp_scale("clap2", c2m_clean, c2m_ok))
+            clap2_terms.append(lm / self._angular_disp_scale("clap2_mid", c2m_clean, c2m_ok))
         if tgt_clap2_512 is not None and "clap2_emb" in out:
             c2s_clean, c2s_ok = sanitize_teacher_target(tgt_clap2_512, c2_vm)
             c2_ok_any = c2_ok_any | c2s_ok
             if c2_rel_vec is None:
                 c2_rel_vec = c2s_clean
+                c2_rel_ok = c2s_ok
             ls = cosine_smooth_l1_loss(out["clap2_emb"], c2s_clean, mask=c2s_ok)
             clap2_terms.append(ls / self._angular_disp_scale("clap2", c2s_clean, c2s_ok))
         if clap2_terms:
@@ -771,25 +889,34 @@ class EncoderV2Stage1Loss(nn.Module):
         mert_terms: list[torch.Tensor] = []
         mert_ok_any = torch.zeros(B, dtype=torch.bool, device=device)
         mert_rel_vec: torch.Tensor | None = None
+        mert_rel_ok: torch.Tensor | None = None
         if tgt_mert_ep is not None and "mert_teacher_ep_alf" in out:
             me_clean, me_ok = sanitize_teacher_target(tgt_mert_ep, mert_vm)
             mert_ok_any = mert_ok_any | me_ok
             mert_rel_vec = me_clean
+            mert_rel_ok = me_ok
             l_me = cosine_smooth_l1_loss(out["mert_teacher_ep_alf"], me_clean, mask=me_ok)
-            mert_terms.append(l_me / self._angular_disp_scale("mert", me_clean, me_ok))
+            mert_terms.append(l_me / self._angular_disp_scale("mert_ep", me_clean, me_ok))
         if tgt_mert_grp is not None and "mert_teacher_groups" in out:
             mg_clean, mg_ok = sanitize_teacher_target(tgt_mert_grp, mert_vm)
-            mert_ok_any = mert_ok_any | (mg_ok.any(dim=-1) if mg_ok.ndim > 1 else mg_ok)
+            mg_ok_item = mg_ok.any(dim=-1) if mg_ok.ndim > 1 else mg_ok
+            mert_ok_any = mert_ok_any | mg_ok_item
             if mert_rel_vec is None:
-                mert_rel_vec = mg_clean.mean(dim=1) if mg_clean.ndim == 3 else mg_clean
+                if mg_clean.ndim == 3:
+                    mg_w = mg_ok.float().unsqueeze(-1)
+                    mert_rel_vec = (mg_clean * mg_w).sum(dim=1) / mg_w.sum(dim=1).clamp(min=1.0)
+                else:
+                    mert_rel_vec = mg_clean
+                mert_rel_ok = mg_ok_item
             pred_mg = out["mert_teacher_groups"] if mg_clean.ndim == 3 else out["mert_teacher_groups"].mean(dim=1)
             l_mg = cosine_smooth_l1_loss(pred_mg, mg_clean, mask=mg_ok)
-            mert_terms.append(l_mg / self._angular_disp_scale("mert", mg_clean, mg_ok))
+            mert_terms.append(l_mg / self._angular_disp_scale("mert_groups", mg_clean, mg_ok))
         if tgt_mert_512 is not None and "mert_emb" in out:
             ms_clean, ms_ok = sanitize_teacher_target(tgt_mert_512, mert_vm)
             mert_ok_any = mert_ok_any | ms_ok
             if mert_rel_vec is None:
                 mert_rel_vec = ms_clean
+                mert_rel_ok = ms_ok
             l_ms = cosine_smooth_l1_loss(out["mert_emb"], ms_clean, mask=ms_ok)
             mert_terms.append(l_ms / self._angular_disp_scale("mert", ms_clean, ms_ok))
         if mert_terms:
@@ -814,11 +941,13 @@ class EncoderV2Stage1Loss(nn.Module):
             mx_clean, mx_ok = sanitize_teacher_target(tgt_mix_raw, om_vm)
             if mx_clean.ndim == 4:
                 l_mix_raw = cosine_smooth_l1_loss(t_grp[:, 0], mx_clean, mask=mx_ok)
-                mix_pool_rel = mx_clean.mean(dim=(1, 2))
+                mx_w = mx_ok.float().unsqueeze(-1)
+                mix_pool_rel = (mx_clean * mx_w).sum(dim=(1, 2)) / mx_w.sum(dim=(1, 2)).clamp(min=1.0)
                 mix_ok_item = mx_ok.any(dim=(1, 2))
             else:
                 l_mix_raw = cosine_smooth_l1_loss(t_mean[:, 0], mx_clean, mask=mx_ok)
-                mix_pool_rel = mx_clean.mean(dim=1)
+                mx_w = mx_ok.float().unsqueeze(-1)
+                mix_pool_rel = (mx_clean * mx_w).sum(dim=1) / mx_w.sum(dim=1).clamp(min=1.0)
                 mix_ok_item = mx_ok.any(dim=1)
             l_mix = l_mix_raw / self._angular_disp_scale("mix_omar", mx_clean, mx_ok)
             active_flags["mix_omar"] = (mx_ok.float().sum() > 0.0).float()
@@ -833,7 +962,8 @@ class EncoderV2Stage1Loss(nn.Module):
                 pred_mix_g = t_grp[:, 0].mean(dim=1)  # (B, G, 1024)
                 l_mg = cosine_smooth_l1_loss(pred_mix_g, mg_clean, mask=mg_ok)
                 l_mix_raw = 0.65 * l_mk + 0.35 * l_mg
-            mix_pool_rel = mk_clean.mean(dim=1)
+            mk_w = mk_ok.float().unsqueeze(-1)
+            mix_pool_rel = (mk_clean * mk_w).sum(dim=1) / mk_w.sum(dim=1).clamp(min=1.0)
             mix_ok_item = mk_ok.any(dim=1)
             l_mix = l_mix_raw / self._angular_disp_scale("mix_omar", mk_clean, mk_ok)
             active_flags["mix_omar"] = (mk_ok.float().sum() > 0.0).float()
@@ -918,12 +1048,23 @@ class EncoderV2Stage1Loss(nn.Module):
         tgt_dyn_raw = targets.get("dynamics")
         if tgt_dyn_raw is not None:
             dyn_clean, dyn_ok = sanitize_scalar_target(tgt_dyn_raw, targets.get("valid_dynamics", targets.get("dynamics_mask")))
-            raw_dyn = F.smooth_l1_loss(out["dynamics_16"].float(), dyn_clean, beta=0.1, reduction="none").mean(dim=-1)
-            dm = dyn_ok.float()
-            l_dyn = (raw_dyn * dm).sum() / dm.sum().clamp(min=1.0)
-            active_flags["dynamics"] = (dm.sum() > 0.0).float()
+            raw_dyn_elem = safe_smooth_l1_loss(out["dynamics_16"].float(), dyn_clean, beta=0.1, reduction="none")
+            dyn_dim_mask = dyn_ok.float().unsqueeze(-1).expand_as(raw_dyn_elem)
+            spec_ok = targets.get("valid_dynamics_spectral")
+            if spec_ok is not None and raw_dyn_elem.shape[-1] >= 16:
+                sp_f = spec_ok.to(device=device, dtype=torch.bool).float().unsqueeze(-1)
+                tail_d = int(raw_dyn_elem.shape[-1]) - 16
+                parts_d = [
+                    torch.ones((B, 12), dtype=torch.float32, device=device),
+                    sp_f.expand(B, 4),
+                ]
+                if tail_d > 0:
+                    parts_d.append(torch.ones((B, tail_d), dtype=torch.float32, device=device))
+                dyn_dim_mask = dyn_dim_mask * torch.cat(parts_d, dim=-1)
+            l_dyn = (raw_dyn_elem * dyn_dim_mask).sum() / dyn_dim_mask.sum().clamp(min=1.0)
+            active_flags["dynamics"] = (dyn_dim_mask.sum() > 0.0).float()
             if return_metrics:
-                valid_frac_tensors["dynamics"] = dm.mean()
+                valid_frac_tensors["dynamics"] = dyn_dim_mask.mean()
         else:
             l_dyn = zero
             active_flags["dynamics"] = zero
@@ -934,7 +1075,7 @@ class EncoderV2Stage1Loss(nn.Module):
             tr_clean, tr_ok = sanitize_scalar_target(targets["trajectory"])
             tr_w = tr_ok.float()
             tr_has = (tr_w.sum() > 0.0).float()
-            raw_tr = F.smooth_l1_loss(out["trajectory"].float(), tr_clean, beta=0.1, reduction="none").mean(dim=-1)
+            raw_tr = safe_smooth_l1_loss(out["trajectory"].float(), tr_clean, beta=0.1, reduction="none").mean(dim=-1)
             l_dyn = l_dyn + 0.5 * tr_has * ((raw_tr * tr_w).sum() / tr_w.sum().clamp(min=1.0))
 
         # 7. Compact 256-d relational geometry preservation across valid teachers (branchless static-shape!)
@@ -944,8 +1085,8 @@ class EncoderV2Stage1Loss(nn.Module):
         rel_candidates: list[tuple[float, torch.Tensor, torch.Tensor]] = []
         if mu_clean is not None:
             rel_candidates.append((0.70, mu_clean, mu_ok))
-        if c2_rel_vec is not None:
-            rel_candidates.append((0.65, c2_rel_vec, c2_ok_any))
+        if c2_rel_vec is not None and c2_rel_ok is not None:
+            rel_candidates.append((0.65, c2_rel_vec, c2_rel_ok))
         if mix_pool_rel is not None:
             rel_candidates.append((0.50, mix_pool_rel, mix_ok_item))
 
@@ -1040,12 +1181,12 @@ class EncoderV2Stage1Loss(nn.Module):
             if mu_clean is not None:
                 ac_parts.append((0.75, mu_clean, mu_ok))
                 ac_mask = ac_mask & mu_ok
-            if c2_rel_vec is not None:
-                ac_parts.append((0.70, c2_rel_vec, c2_ok_any))
-                ac_mask = ac_mask & c2_ok_any
-            if mert_rel_vec is not None:
-                ac_parts.append((0.60, mert_rel_vec, mert_ok_any))
-                ac_mask = ac_mask & mert_ok_any
+            if c2_rel_vec is not None and c2_rel_ok is not None:
+                ac_parts.append((0.70, c2_rel_vec, c2_rel_ok))
+                ac_mask = ac_mask & c2_rel_ok
+            if mert_rel_vec is not None and mert_rel_ok is not None:
+                ac_parts.append((0.60, mert_rel_vec, mert_rel_ok))
+                ac_mask = ac_mask & mert_rel_ok
             if mix_pool_rel is not None:
                 ac_parts.append((0.55, mix_pool_rel, mix_ok_item))
                 ac_mask = ac_mask & mix_ok_item
@@ -1165,6 +1306,8 @@ class EncoderV2Stage2Loss(nn.Module):
         dispersive_weight: float = 0.03,
         falcon_thresh: float = 0.55,
         falcon_alpha: float = 0.80,
+        falcon_z_thresh: float | None = 2.5,
+        falcon_z_max: float = 6.0,
         svd_weight: float = 0.25,
         mrl_dims: tuple[int, ...] = (64, 128, 256),
         mrl_weights: tuple[float, ...] | None = None,
@@ -1179,6 +1322,8 @@ class EncoderV2Stage2Loss(nn.Module):
             dispersive_weight=dispersive_weight,
             falcon_thresh=falcon_thresh,
             falcon_alpha=falcon_alpha,
+            falcon_z_thresh=falcon_z_thresh,
+            falcon_z_max=falcon_z_max,
             svd_weight=svd_weight,
             mrl_dims=mrl_dims,
             mrl_weights=mrl_weights,
@@ -1321,9 +1466,20 @@ class Stage1LoudnessEQAugConfig:
     p_eq_tilt: float = 0.75
     eq_tilt_db: tuple[float, float] = (-2.5, 2.5)
     p_stereo_jitter: float = 0.40
-    p_mono_fold: float = 0.20
+    p_mono_fold: float = 0.50
     p_noise: float = 0.35
     noise_std: float = 0.025
+
+    @classmethod
+    def mono_only(cls, p_mono_fold: float = 0.50) -> Stage1LoudnessEQAugConfig:
+        """Parity-safe mono downmix aug only (active in Stage-1 tail without loudness/EQ distortion)."""
+        return cls(
+            p_loudness=0.0,
+            p_eq_tilt=0.0,
+            p_stereo_jitter=0.0,
+            p_mono_fold=float(p_mono_fold),
+            p_noise=0.0,
+        )
 
 
 class Stage1LoudnessEQAugment(nn.Module):
@@ -1362,10 +1518,12 @@ class Stage1LoudnessEQAugment(nn.Module):
         # Compute scalar per-sample perturbation parameters first (all O(B) tiny tensors)
         eq_active = float(c.p_eq_tilt) > 0.0
         if eq_active:
-            eq_mask = (_rand_b() < float(c.p_eq_tilt)).float()
+            eq_mask_b = _rand_b() < float(c.p_eq_tilt)
+            eq_mask = eq_mask_b.float()
             lo_eq, hi_eq = c.eq_tilt_db
             tilt_scale = (((float(lo_eq) + (float(hi_eq) - float(lo_eq)) * _rand_b()) * eq_mask) * 0.06).view(B, 1, 1)
         else:
+            eq_mask_b = torch.zeros((B,), dtype=torch.bool, device=device)
             tilt_scale = None
 
         stereo_active = float(c.p_mono_fold) > 0.0 or float(c.p_stereo_jitter) > 0.0
@@ -1377,6 +1535,7 @@ class Stage1LoudnessEQAugment(nn.Module):
             zeros_b = torch.zeros((B,), device=device, dtype=torch.float32)
             stereo_w = torch.where(mono_mask, zeros_b, torch.where(jit_mask, w_jit, ones_b))
         else:
+            mono_mask = torch.zeros((B,), dtype=torch.bool, device=device)
             stereo_w = None
 
         loud_active = float(c.p_loudness) > 0.0
@@ -1384,24 +1543,33 @@ class Stage1LoudnessEQAugment(nn.Module):
             loud_mask = _rand_b() < float(c.p_loudness)
             lo_g, hi_g = c.loudness_jitter_db
             gain_db = (float(lo_g) + (float(hi_g) - float(lo_g)) * _rand_b()) * loud_mask.float()
-            spec_shift = (gain_db * 0.04).view(B, 1, 1)
+            # Real waveform gain leaves post-LayerNorm mid_mel/cqt invariant (~2.86e-6 at +6 dB);
+            # apply exact physical gain shift ONLY to un-normalized aux_stats[..., 0] + limiter crest compression.
             crest_scale = torch.where(
                 loud_mask & (gain_db > 0.0),
                 torch.clamp(1.0 - 0.03 * gain_db, 0.70, 1.0),
                 torch.ones_like(gain_db),
             )
+            crest_delta = torch.where(
+                loud_mask & (gain_db > 0.0),
+                -0.03 * gain_db,
+                torch.zeros_like(gain_db),
+            )
         else:
             loud_mask = torch.zeros((B,), dtype=torch.bool, device=device)
             gain_db = None
-            spec_shift = None
             crest_scale = None
+            crest_delta = None
 
         noise_active = float(c.p_noise) > 0.0 and float(c.noise_std) > 0.0
         if noise_active:
             noise_mask = _rand_b() < float(c.p_noise)
             n_scale = (noise_mask.float() * float(c.noise_std)).view(B, 1, 1)
         else:
+            noise_mask = torch.zeros((B,), dtype=torch.bool, device=device)
             n_scale = None
+
+        spec_corrupt_mask = eq_mask_b | noise_mask
 
         # Functional aux_stats update (zero full clone / scatter writes)
         af = aux_stats.float()
@@ -1435,18 +1603,15 @@ class Stage1LoudnessEQAugment(nn.Module):
                 f_band = f_band + tilt_scale * self._ramp_band.to(device=device)
 
             if stereo_w is not None:
-                f_side = f_side * stereo_w.view(B, 1, 1)
-                f_e8 = f_e8 * stereo_w.view(B, 1, 1)
+                sw_v = stereo_w.view(B, 1, 1)
+                f_side = f_side * sw_v
+                f_e8 = f_e8 * sw_v
+                f_e9 = f_e9 * sw_v
                 # Re-gate side_active AFTER mono fold-down so mono-folded tracks stay strictly zero on side_mel
                 side_active = side_active * (stereo_w > 0.0).float().view(B, 1, 1)
 
-            if spec_shift is not None and gain_db is not None:
-                f_mid = f_mid + spec_shift
-                f_side = f_side + spec_shift * side_active
-                f_cqt = f_cqt + spec_shift
-                f_e0 = f_e0 + spec_shift
-                f_band = f_band + spec_shift
-                f_e1 = f_e1 + (-0.03 * gain_db).view(B, 1, 1)
+            if crest_delta is not None:
+                f_e1 = f_e1 + crest_delta.view(B, 1, 1)
 
             if n_scale is not None:
                 noise = torch.randn((B, 228, T_len), generator=generator, device=gen_dev, dtype=torch.float32)
@@ -1477,17 +1642,10 @@ class Stage1LoudnessEQAugment(nn.Module):
                         side_active = side_active * (stereo_w > 0.0).float().view(B, 1, 1)
                 if C >= 239:
                     f_out_f[:, 238, :] = f_out_f[:, 238, :] * stereo_w.view(B, 1)
-            if spec_shift is not None and gain_db is not None:
-                if C >= 96:
-                    f_out_f[:, 0:96, :] = f_out_f[:, 0:96, :] + spec_shift
-                if C >= 144 and side_active is not None:
-                    f_out_f[:, 96:144, :] = f_out_f[:, 96:144, :] + spec_shift * side_active
-                if C >= 228:
-                    f_out_f[:, 144:228, :] = f_out_f[:, 144:228, :] + spec_shift
-                if C >= 237:
-                    f_out_f[:, 228:231, :] = f_out_f[:, 228:231, :] + spec_shift
-                    f_out_f[:, 233:237, :] = f_out_f[:, 233:237, :] + spec_shift
-                    f_out_f[:, 231, :] = f_out_f[:, 231, :] + (-0.03 * gain_db).view(B, 1)
+                if C >= 240:
+                    f_out_f[:, 239, :] = f_out_f[:, 239, :] * stereo_w.view(B, 1)
+            if crest_delta is not None and C >= 232:
+                f_out_f[:, 231, :] = f_out_f[:, 231, :] + crest_delta.view(B, 1)
             if n_scale is not None:
                 spec_c = min(C, 228)
                 noise = torch.randn((B, spec_c, T_len), generator=generator, device=gen_dev, dtype=torch.float32)
@@ -1504,6 +1662,12 @@ class Stage1LoudnessEQAugment(nn.Module):
             if "valid_dynamics" in tgt_out:
                 vd = tgt_out["valid_dynamics"]
                 tgt_out["valid_dynamics"] = vd & (~loud_mask.to(device=vd.device, dtype=torch.bool))
+            spec_ok_new = ~spec_corrupt_mask
+            if "valid_dynamics_spectral" in tgt_out:
+                prev_sp = tgt_out["valid_dynamics_spectral"]
+                tgt_out["valid_dynamics_spectral"] = prev_sp & spec_ok_new.to(device=prev_sp.device, dtype=torch.bool)
+            else:
+                tgt_out["valid_dynamics_spectral"] = spec_ok_new
 
         return f_out, a_out, tgt_out, loud_mask
 
@@ -1521,7 +1685,7 @@ class CommercialMasteringAugConfig:
     p_codec: float = 0.55
     bitrates_kbps: tuple[int, ...] = tuple(sorted(CODEC_PROFILES.keys()))
     p_stereo_jitter: float = 0.45
-    p_mono_fold: float = 0.25
+    p_mono_fold: float = 0.50
 
 
 class CommercialMasteringAugmentor:
@@ -1617,8 +1781,8 @@ class CommercialMasteringAugmentor:
         gain_lin = torch.pow(10.0, gain_db / 20.0)
         return torch.fft.irfft(spec * gain_lin, n=T, dim=-1)
 
-    def apply_with_mask(self, audio: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """Apply batch-vectorized mastering augs and return `(augmented_audio, loudness_modified_mask)`."""
+    def apply_with_masks(self, audio: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Apply batch-vectorized mastering augs and return `(augmented_audio, loudness_mask, spectral_mask)`."""
         c = self.cfg
         x = audio.float()
         if x.ndim == 2:
@@ -1671,9 +1835,15 @@ class CommercialMasteringAugmentor:
             y_loud = (torch.tanh((y * drive_scale) * 0.98) / 0.98) * trim_scale
             y = torch.where(loud_mask_dev.view(B, 1, 1), y_loud, y)
 
+        spec_mask_dev = (codec_mask | eq_mask).to(device=device)
         y = y.to(dtype=audio.dtype)
         if unbatched:
-            return y.squeeze(0), loud_mask_dev.squeeze(0)
+            return y.squeeze(0), loud_mask_dev.squeeze(0), spec_mask_dev.squeeze(0)
+        return y, loud_mask_dev, spec_mask_dev
+
+    def apply_with_mask(self, audio: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Apply batch-vectorized mastering augs and return `(augmented_audio, loudness_modified_mask)`."""
+        y, loud_mask_dev, _spec_mask_dev = self.apply_with_masks(audio)
         return y, loud_mask_dev
 
     def __call__(self, audio: torch.Tensor) -> torch.Tensor:
@@ -1688,13 +1858,14 @@ def compute_active_drop_ratio(
     base_drop_ratio: float,
     *,
     unmasked_tail_frac: float = 0.15,
+    tail_drop_ratio: float = 0.0,
 ) -> float:
-    """Return `base_drop_ratio` for `[0, 1 - tail_frac)` and `0.0` during the final unmasked tail."""
+    """Return `base_drop_ratio` for `[0, 1 - tail_frac)` and `tail_drop_ratio` during the final tail."""
     tot = max(1, int(total_steps))
     tail_frac = min(0.5, max(0.0, float(unmasked_tail_frac)))
     tail_start = int(math.floor(tot * (1.0 - tail_frac)))
     if int(step) >= tail_start:
-        return 0.0
+        return float(tail_drop_ratio)
     return float(base_drop_ratio)
 
 
@@ -1950,6 +2121,7 @@ def build_v2_adamw(
         model.enter_stage2_frozen_trunk()
     groups = build_adamw_param_groups(model, criterion, lr=lr, weight_decay=weight_decay, cautious=False)
     any_cuda = any(p.is_cuda for g in groups for p in g["params"])
+    any_tpu = any(p.device.type == "tpu" for g in groups for p in g["params"])
     any_xla = any(p.device.type == "xla" for g in groups for p in g["params"])
     if any_xla:
         xla_dev = next(p.device for g in groups for p in g["params"] if p.device.type == "xla")
@@ -1967,7 +2139,8 @@ def build_v2_adamw(
             foreach=False,
             capturable=True,
         )
-    use_fused = any_cuda if fused is None else (bool(fused) and any_cuda)
+    can_fuse = any_cuda or any_tpu
+    use_fused = can_fuse if fused is None else (bool(fused) and can_fuse)
     return torch.optim.AdamW(groups, lr=lr, betas=betas, eps=eps, fused=use_fused)
 
 
@@ -1981,12 +2154,16 @@ class Stage1ForwardLossModule(nn.Module):
         *,
         input_aug: Stage1LoudnessEQAugment | None = None,
         spec_aug: FeatureSpecAugment | None = None,
+        tail_input_aug: Stage1LoudnessEQAugment | None = None,
+        tail_spec_aug: FeatureSpecAugment | None = None,
     ):
         super().__init__()
         self.model = model
         self.criterion = criterion
         self.input_aug = input_aug
         self.spec_aug = spec_aug
+        self.tail_input_aug = tail_input_aug
+        self.tail_spec_aug = tail_spec_aug
 
     def forward(
         self,
@@ -1996,16 +2173,19 @@ class Stage1ForwardLossModule(nn.Module):
         *,
         apply_input_aug: bool = False,
         apply_spec_aug: bool = False,
+        in_tail: bool = False,
     ) -> torch.Tensor:
         f_in = feats
         a_in = aux_stats
         tgt_in = targets
-        if apply_input_aug and self.input_aug is not None:
-            f_in, a_in, tgt_aug, _loud = self.input_aug(f_in, a_in, tgt_in)
+        active_input_aug = self.tail_input_aug if in_tail else self.input_aug
+        active_spec_aug = self.tail_spec_aug if in_tail else self.spec_aug
+        if apply_input_aug and active_input_aug is not None:
+            f_in, a_in, tgt_aug, _loud = active_input_aug(f_in, a_in, tgt_in)
             if tgt_aug is not None:
                 tgt_in = tgt_aug
-        if apply_spec_aug and self.spec_aug is not None:
-            f_in = self.spec_aug(f_in)
+        if apply_spec_aug and active_spec_aug is not None:
+            f_in = active_spec_aug(f_in)
         out = self.model(feats=f_in, aux_stats=a_in, return_teacher=True, include_cf=False)
         loss, _ = self.criterion(out, tgt_in, return_metrics=False)
         return loss
@@ -2036,6 +2216,7 @@ class Stage2CachedForwardLossModule(nn.Module):
         idx_b: torch.Tensor | None = None,
         y_matrix: torch.Tensor | None = None,
         neg_weight_matrix: torch.Tensor | None = None,
+        extra_ignore_mask: torch.Tensor | None = None,
         svd_target_a: torch.Tensor | None = None,
         svd_target_b: torch.Tensor | None = None,
         need_svd: bool = False,
@@ -2059,6 +2240,7 @@ class Stage2CachedForwardLossModule(nn.Module):
             idx_b=idx_b,
             y_matrix=y_matrix,
             neg_weight_matrix=neg_weight_matrix,
+            extra_ignore_mask=extra_ignore_mask,
             svd_target_a=svd_target_a,
             svd_target_b=svd_target_b,
             return_metrics=False,
@@ -2080,6 +2262,7 @@ def stage1_v2_train_step(
     compiled_step_module: nn.Module | None = None,
     apply_input_aug: bool = False,
     apply_spec_aug: bool = False,
+    in_tail: bool = False,
     trainable_params: list[nn.Parameter] | None = None,
     scheduler: torch.optim.lr_scheduler.LRScheduler | None = None,
     ema: ModelEMA | None = None,
@@ -2107,13 +2290,12 @@ def stage1_v2_train_step(
     assert dev_t is not None, "Either audio or (feats, aux_stats) must be supplied"
     dev_type = _amp_dev_type(dev_t)
     is_xla = dev_type == "xla"
-    use_amp = amp_dtype is not None and dev_type in ("cuda", "xla")
+    use_amp = amp_dtype is not None and dev_type in ("cuda", "tpu", "xla")
 
     metrics: dict[str, Any] = {}
     with torch.amp.autocast(device_type=dev_type, dtype=amp_dtype or torch.bfloat16, enabled=use_amp):
         if (
             compiled_step_module is not None
-            and not return_metrics
             and feats is not None
             and aux_stats is not None
         ):
@@ -2123,6 +2305,7 @@ def stage1_v2_train_step(
                 targets,
                 apply_input_aug=apply_input_aug,
                 apply_spec_aug=apply_spec_aug,
+                in_tail=in_tail,
             )
         elif feats is not None and aux_stats is not None:
             f_in = feats
@@ -2178,10 +2361,10 @@ def stage1_v2_train_step(
     if return_metrics or error_if_nonfinite:
         if prior_loss_tensor is not None:
             loss_val = float(eff_loss_t.item())
-            if return_metrics:
-                metrics["loss_total"] = loss_val
         else:
             loss_val = float(metrics["loss_total"]) if "loss_total" in metrics else float(step_loss_t.item())
+        if return_metrics:
+            metrics["loss_total"] = loss_val
         if gn_t is not None:
             gn_val = float(gn_t.item())
             grads_ok = math.isfinite(gn_val)
@@ -2233,6 +2416,7 @@ def stage2_v2_train_step(
     idx_b: torch.Tensor | None = None,
     y_matrix: torch.Tensor | None = None,
     neg_weight_matrix: torch.Tensor | None = None,
+    extra_ignore_mask: torch.Tensor | None = None,
     svd_target_a: torch.Tensor | None = None,
     svd_target_b: torch.Tensor | None = None,
     scheduler: torch.optim.lr_scheduler.LRScheduler | None = None,
@@ -2252,7 +2436,7 @@ def stage2_v2_train_step(
     assert dev_t is not None, "Either (audio_a, audio_b) or (feats_a, aux_a, feats_b, aux_b) required"
     dev_type = _amp_dev_type(dev_t)
     is_xla = dev_type == "xla"
-    use_amp = amp_dtype is not None and dev_type in ("cuda", "xla")
+    use_amp = amp_dtype is not None and dev_type in ("cuda", "tpu", "xla")
 
     with torch.amp.autocast(device_type=dev_type, dtype=amp_dtype or torch.bfloat16, enabled=use_amp):
         if feats_a is not None and aux_a is not None and feats_b is not None and aux_b is not None:
@@ -2274,6 +2458,7 @@ def stage2_v2_train_step(
             idx_b=idx_b,
             y_matrix=y_matrix,
             neg_weight_matrix=neg_weight_matrix,
+            extra_ignore_mask=extra_ignore_mask,
             svd_target_a=svd_target_a,
             svd_target_b=svd_target_b,
         )
@@ -2310,6 +2495,7 @@ def stage2_v2_cached_train_step(
     idx_b: torch.Tensor | None = None,
     y_matrix: torch.Tensor | None = None,
     neg_weight_matrix: torch.Tensor | None = None,
+    extra_ignore_mask: torch.Tensor | None = None,
     svd_target_a: torch.Tensor | None = None,
     svd_target_b: torch.Tensor | None = None,
     compiled_step_module: nn.Module | None = None,
@@ -2342,7 +2528,7 @@ def stage2_v2_cached_train_step(
     dev_t = frozen_a["mulan_emb"]
     dev_type = _amp_dev_type(dev_t)
     is_xla = dev_type == "xla"
-    use_amp = amp_dtype is not None and dev_type in ("cuda", "xla")
+    use_amp = amp_dtype is not None and dev_type in ("cuda", "tpu", "xla")
 
     metrics: dict[str, Any] = {}
     with torch.amp.autocast(device_type=dev_type, dtype=amp_dtype or torch.bfloat16, enabled=use_amp):
@@ -2357,6 +2543,7 @@ def stage2_v2_cached_train_step(
                 idx_b=idx_b,
                 y_matrix=y_matrix,
                 neg_weight_matrix=neg_weight_matrix,
+                extra_ignore_mask=extra_ignore_mask,
                 svd_target_a=svd_target_a,
                 svd_target_b=svd_target_b,
                 need_svd=need_svd,
@@ -2380,6 +2567,7 @@ def stage2_v2_cached_train_step(
                 idx_b=idx_b,
                 y_matrix=y_matrix,
                 neg_weight_matrix=neg_weight_matrix,
+                extra_ignore_mask=extra_ignore_mask,
                 svd_target_a=svd_target_a,
                 svd_target_b=svd_target_b,
                 return_metrics=return_metrics,
@@ -2465,6 +2653,22 @@ def _capture_rng_state(*, include_xla: bool = False) -> dict[str, Any]:
     }
     if torch.cuda.is_available():
         state["torch_cuda"] = torch.cuda.get_rng_state_all()
+    if tpu_available():
+        # `torch_tpu` marks `torch.tpu.get_rng_state()` as framework-internal and directs callers
+        # to `torch.accelerator.random.get_rng_state()` (while `torch.tpu.set_rng_state()` is public).
+        accel_rand = getattr(getattr(torch, "accelerator", None), "random", None)
+        if accel_rand is not None and hasattr(accel_rand, "get_rng_state"):
+            try:
+                state["torch_tpu"] = accel_rand.get_rng_state().detach().cpu()
+            except Exception:  # noqa: BLE001
+                pass
+        if "torch_tpu" not in state:
+            tpu_mod = getattr(torch, "tpu", None)
+            if tpu_mod is not None and hasattr(tpu_mod, "get_rng_state"):
+                try:
+                    state["torch_tpu"] = tpu_mod.get_rng_state().detach().cpu()
+                except Exception:  # noqa: BLE001
+                    pass
     if include_xla:
         _tx, xm = _import_torch_xla()
         if xm is not None and hasattr(xm, "get_rng_state"):
@@ -2488,6 +2692,15 @@ def _restore_rng_state(state: dict[str, Any] | None) -> None:
             torch.set_rng_state(t.cpu().to(torch.uint8))
     if "torch_cuda" in state and torch.cuda.is_available():
         torch.cuda.set_rng_state_all([s.cpu().to(torch.uint8) for s in state["torch_cuda"]])
+    if "torch_tpu" in state and tpu_available():
+        tpu_mod = getattr(torch, "tpu", None)
+        if tpu_mod is not None and hasattr(tpu_mod, "set_rng_state"):
+            try:
+                t_s = state["torch_tpu"]
+                if isinstance(t_s, torch.Tensor):
+                    tpu_mod.set_rng_state(t_s.cpu().to(torch.uint8))
+            except Exception:  # noqa: BLE001
+                pass
     if "torch_xla" in state:
         _tx, xm = _import_torch_xla()
         if xm is not None and hasattr(xm, "set_rng_state"):
@@ -2519,8 +2732,11 @@ def save_v2_checkpoint(
     # Unwrap torch.compile `_orig_mod` transparently if compiled
     raw_model = getattr(model, "_orig_mod", model)
     is_xla_model = any(param.device.type == "xla" for param in raw_model.parameters())
+    is_tpu_model = any(param.device.type == "tpu" for param in raw_model.parameters())
     if is_xla_model:
         xla_sync(wait=True)
+    elif is_tpu_model:
+        tpu_sync(wait=True)
     model_state = {k: v.detach().cpu() for k, v in raw_model.state_dict().items()}
     for k, v in model_state.items():
         if v.is_floating_point() and not bool(torch.isfinite(v).all().item()):
@@ -2584,8 +2800,8 @@ def load_v2_checkpoint(
     """
     load_loc: str | torch.device = (
         "cpu"
-        if (isinstance(map_location, torch.device) and map_location.type == "xla")
-        or (isinstance(map_location, str) and map_location.strip().lower().startswith("xla"))
+        if (getattr(map_location, "type", None) in ("xla", "tpu"))
+        or (isinstance(map_location, str) and map_location.strip().lower().startswith(("xla", "tpu")))
         else map_location
     )
     ckpt = torch.load(Path(path), map_location=load_loc, weights_only=False)
@@ -2649,6 +2865,8 @@ def load_v2_checkpoint(
         _restore_rng_state(ckpt.get("rng_state"))
     if any(p.device.type == "xla" for p in raw_model.parameters()):
         xla_sync(wait=True)
+    elif any(p.device.type == "tpu" for p in raw_model.parameters()):
+        tpu_sync(wait=True)
     return {
         "step": int(ckpt.get("step", 0)),
         "stage": str(ckpt.get("stage", "stage1")),

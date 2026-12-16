@@ -124,10 +124,11 @@ class TopKSparseAutoencoder(nn.Module):
         w.div_(norms)
 
     def encode(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """Return sparse Top-k `latents (B, M)` and dense ReLU `pre_acts (B, M)`."""
-        pre_acts = F.relu(self.encoder(x - self.b_pre))
-        top_vals, top_idx = torch.topk(pre_acts, k=self.k, dim=-1, sorted=False)
-        latents = torch.zeros_like(pre_acts)
+        """Return sparse Top-k `latents (B, M)` and raw pre-ReLU `pre_acts (B, M)`."""
+        pre_acts = self.encoder(x - self.b_pre)
+        relu_acts = F.relu(pre_acts)
+        top_vals, top_idx = torch.topk(relu_acts, k=self.k, dim=-1, sorted=False)
+        latents = torch.zeros_like(relu_acts)
         latents.scatter_(-1, top_idx, top_vals)
         return latents, pre_acts
 
@@ -250,7 +251,9 @@ def train_topk_sae_and_audit_shortcuts(
                     k_eff = min(k_aux, n_dead_cur)
                     dead_pre = torch.where(dead_mask.unsqueeze(0), pre_acts, torch.full_like(pre_acts, -1e9))
                     av, ai = torch.topk(dead_pre, k=k_eff, dim=-1, sorted=False)
-                    av = F.relu(av)
+                    # Use smooth positive softplus on raw pre-ReLU dead activations so even strictly
+                    # negative dead latents receive non-zero revival gradients (`sigmoid(av) > 0`).
+                    av = F.softplus(av)
                     aux_lat = torch.zeros_like(pre_acts)
                     aux_lat.scatter_(-1, ai, av)
                     aux_recon = sae.decoder(aux_lat)
@@ -295,7 +298,9 @@ def train_topk_sae_and_audit_shortcuts(
     l0_per_sample = (Z_ev > 0.0).sum(axis=1).astype(np.float64)
     fire_rate = (Z_ev > 0.0).mean(axis=0)
     dead_mask_ev = fire_rate == 0.0
-    ultra_rare_mask_ev = fire_rate < 1e-4
+    # Strictly non-dead ultra-rare threshold (scales cleanly when N_ev < 10_000 so ultra_rare != dead)
+    ultra_rare_thresh = max(1e-4, 2.0 / float(max(len(Z_ev), 1)))
+    ultra_rare_mask_ev = (fire_rate > 0.0) & (fire_rate < ultra_rare_thresh)
 
     # Latent-to-target linear correlation audit on held-out eval_mask
     z_std = Z_ev.std(axis=0)
@@ -762,6 +767,7 @@ def run_causal_head_and_segment_ablation(
 
     # 1. Head ablations
     head_results: dict[str, dict[str, Any]] = {}
+    perm_rng = np.random.default_rng(int(seed) + 4049)
     for mode in modes:
         head_results[mode] = {}
         for hk in sorted(head_arrays.keys()):
@@ -769,11 +775,15 @@ def run_causal_head_and_segment_ablation(
             arr = np.asarray(head_arrays[hk], dtype=np.float32)
             if mode == "zero":
                 abl[hk] = np.zeros_like(arr)
-            elif mode == "mean":
-                mean_vec = arr.mean(axis=0, keepdims=True)
-                abl[hk] = np.broadcast_to(mean_vec, arr.shape).copy()
+            elif mode in ("mean", "permute"):
+                # Replacing an entire retrieval head with a constant mean vector collapses to a constant
+                # unit vector under L2 normalization (rank-invariant no-op bit-identical to `zero`).
+                # Permuting track rows preserves the exact marginal mean/norm/covariance while breaking
+                # the causal track-to-head link!
+                perm_idx = perm_rng.permutation(arr.shape[0])
+                abl[hk] = arr[perm_idx].copy()
             else:
-                raise ValueError(f"Unknown ablation mode {mode!r}; expected 'zero' or 'mean'")
+                raise ValueError(f"Unknown ablation mode {mode!r}; expected 'zero', 'mean', or 'permute'")
             s_te, s_va = _score_multihead_views_for_ablation(
                 abl, arts, test_train_items, val_train_items, head_weights=head_weights, seed=seed
             )
@@ -958,23 +968,20 @@ def run_mech_interp_suite(
         }
         if "mert_emb" in d.files:
             raw_heads["mert_emb"] = np.asarray(d["mert_emb"], dtype=np.float32)
-        stem_active = np.asarray(d["stem_active"], dtype=np.float32).mean(axis=1)  # (N, 4): drums,bass,other,vocals
-        trajectory = np.asarray(d["trajectory"], dtype=np.float32).mean(axis=1)    # (N, 6)
 
     # Disjoint artist train/eval split (zero artist leakage!)
     tr_mask, ev_mask = make_disjoint_artist_split(arts, eval_frac=0.20, seed=seed)
 
-    # Targets for SAE shortcut auditing (5 required families)
+    # Targets for SAE shortcut auditing (strictly external ground-truth targets; NEVER circularly
+    # probe the evaluated model's own `emb_npz` `stem_active` / `trajectory` predictions as ground truth!)
     pop_targets = np.column_stack([
         np.log1p(np.maximum(train_pop, 0.0)),
         np.log1p(np.maximum(train_plays, 0.0)),
         np.log1p(np.maximum(deezer_rank, 0.0)),
     ])
-    tempo_energy_targets = np.column_stack([
-        trajectory,  # bar_switchup, section_evolution, peak_drop_jump, stem_breathing, crest_punch, stereo_width
-        dynamics_16[:, :4],  # energy/rms/flux dynamics
-    ])
-    vocal_activity = stem_active[:, 3]  # vocals stem activity gate
+    # Independent DSP dynamics targets from `pack.dynamics` (excluding mix_db col 8, audited separately)
+    dyn_non_loud_cols = [i for i in range(dynamics_16.shape[1]) if i != 8]
+    tempo_energy_targets = dynamics_16[:, dyn_non_loud_cols]
 
     sae_targets = {
         "popularity": pop_targets,
@@ -982,19 +989,13 @@ def run_mech_interp_suite(
         "loudness_mastering_dyn16": dynamics_16,
         "tempo_energy": tempo_energy_targets,
         "genre_tag": track_genre_probs,
-        "vocal_presence": vocal_activity,
     }
     sae_col_names = {
         "popularity": ["log1p_train_user_pop", "log1p_train_plays", "log1p_deezer_rank"],
         "loudness_mix_db": ["mix_db"],
         "loudness_mastering_dyn16": [f"dyn16_{i}" + ("_mix_db" if i == 8 else "") for i in range(16)],
-        "tempo_energy": [
-            "bar_switchup", "section_evolution", "peak_drop_jump",
-            "stem_breathing", "crest_punch", "stereo_width",
-            "dyn_0", "dyn_1", "dyn_2", "dyn_3",
-        ],
+        "tempo_energy": [f"dsp_dyn16_{i}" for i in dyn_non_loud_cols],
         "genre_tag": list(MACRO_GENRES),
-        "vocal_presence": ["vocal_stem_activity"],
     }
 
     # --- Pillar 1: Top-k SAE Shortcut Auditor ---
@@ -1075,15 +1076,14 @@ def run_mech_interp_suite(
         regression_targets={
             "loudness_mix_db": mix_db[sub_idx],
             "popularity_log": np.log1p(np.maximum(train_pop[sub_idx], 0.0)),
-            "vocal_activity": vocal_activity[sub_idx],
-            "crest_punch": trajectory[sub_idx, 4],
+            "dsp_crest_punch": dynamics_16[sub_idx, 3],
         },
         classification_targets={
             "macro_genre_tags": (track_genre_probs[sub_idx] >= 0.20).astype(np.float32),
-            "vocal_presence_binary": (vocal_activity[sub_idx] >= float(np.median(vocal_activity[sub_idx]))).astype(np.float32),
         },
         lam=50.0,
     )
+    probe_report["self_probe_excluded"] = ["stem_active", "trajectory"]
 
     # Live K=6 internal temporal segment drift on a 64-track deterministic slice
     live_seg_drift = ablate_trunk_segments_live(

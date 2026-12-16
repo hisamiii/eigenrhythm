@@ -63,6 +63,7 @@ from eigenrhythm.taste_xfmr.train import (
     build_taste_dataloaders,
     evaluate_val_loader_bits,
     load_taste_checkpoint,
+    maybe_fit_catalog_mean_from_loader,
     push_checkpoint_to_hf,
     save_taste_checkpoint,
     train_taste_xfmr,
@@ -188,6 +189,14 @@ def run_dpo_post_training(
     for p in ref_model.parameters():
         p.requires_grad = False
     ref_model.eval()
+    if (
+        raw_policy.cfg.use_catalog_mean_center
+        and raw_policy.catalog_mean is not None
+        and float(raw_policy.catalog_mean.abs().max().item()) == 0.0
+    ):
+        if maybe_fit_catalog_mean_from_loader(raw_policy, train_loader, seed=int(wcfg.seed)):
+            if ref_model.catalog_mean is not None and float(ref_model.catalog_mean.abs().max().item()) == 0.0:
+                ref_model.catalog_mean.copy_(raw_policy.catalog_mean)
 
     dpo_cfg = TasteXfmrDPOConfig(
         beta=float(wcfg.dpo_beta),
@@ -294,6 +303,12 @@ def run_dpo_post_training(
             batch["pos_mask"],
             cand_valid_mask=batch.get("cand_valid_mask"),
             skip_cand_mask=batch.get("skip_cand_mask"),
+            cand_dt_sec=batch.get("cand_dt_sec"),
+            cand_dur_prev_sec=batch.get("cand_dur_prev_sec"),
+            hist_dt_sec=batch.get("hist_dt_sec", batch["hist_engagement"].delta_prev_sec),
+            hist_dur_prev_sec=batch.get("hist_dur_prev_sec"),
+            hist_session_boundary=batch["hist_engagement"].session_boundary,
+            skip_dt_ratio=float(dpo_cfg.skip_dt_ratio),
             seen_cand_mask=seen_cand_mask,
             hist_item_idx=batch.get("hist_item_idx"),
             hist_mask=batch.get("hist_mask"),

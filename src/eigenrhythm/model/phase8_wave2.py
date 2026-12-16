@@ -419,11 +419,12 @@ def train_stage2_ranker(
                 loss = loss + aux_loss_fn(model, xb, yb, logits, vm)
 
             if audio_corr_penalty > 0.0 and pab is not None:
-                l_z = (logits - logits.mean(dim=1, keepdim=True)) / (logits.std(dim=1, keepdim=True) + 1e-5)
-                delta = l_z - xb[:, :, 0]
-                d_c = delta - delta.mean(dim=1, keepdim=True)
+                # Correlate reranker `logits` directly with pure-audio `pab` (using `l_z - xb[:, :, 0]`
+                # is algebraically `<= 0` whenever `xb[:, :, 0] == pab` with singular gradient as rho->1).
+                l_c = logits - logits.mean(dim=1, keepdim=True)
                 a_c = pab - pab.mean(dim=1, keepdim=True)
-                corr_b = (d_c * a_c).sum(dim=1) / (torch.sqrt((d_c * d_c).sum(dim=1) * (a_c * a_c).sum(dim=1)) + 1e-5)
+                denom = torch.sqrt((l_c * l_c).sum(dim=1) * (a_c * a_c).sum(dim=1) + 1e-5)
+                corr_b = (l_c * a_c).sum(dim=1) / denom
                 loss = loss + float(audio_corr_penalty) * F.relu(float(audio_corr_floor) - corr_b).mean()
 
             opt.zero_grad(set_to_none=True)

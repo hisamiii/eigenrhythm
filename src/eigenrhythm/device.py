@@ -67,12 +67,82 @@ def _import_torch_xla() -> tuple[Any | None, Any | None]:
 
 
 def is_xla_device(device: str | torch.device | None) -> bool:
-    """True when `device` refers to a PyTorch/XLA device."""
+    """True when `device` refers to a PyTorch/XLA (`xla`) device."""
     if device is None:
         return False
     if isinstance(device, torch.device):
         return device.type == "xla"
-    return str(device).strip().lower().startswith(("xla", "tpu"))
+    return str(device).strip().lower().startswith("xla")
+
+
+def is_tpu_device(device: str | torch.device | None) -> bool:
+    """True when `device` refers to a native `torch_tpu` PrivateUse1 (`tpu`) device."""
+    if device is None:
+        return False
+    if isinstance(device, torch.device):
+        return device.type == "tpu"
+    return str(device).strip().lower().startswith("tpu")
+
+
+def is_tpu_or_xla_device(device: str | torch.device | None) -> bool:
+    """True when `device` refers to either a native `torch_tpu` (`tpu`) or PyTorch/XLA (`xla`) device."""
+    return is_tpu_device(device) or is_xla_device(device)
+
+
+def tpu_available() -> bool:
+    """True when native `torch_tpu` PrivateUse1 (`device('tpu')`) is available via `torch.accelerator`."""
+    acc = getattr(torch, "accelerator", None)
+    if acc is None:
+        return False
+    try:
+        if not bool(acc.is_available()):
+            return False
+        cur = acc.current_accelerator()
+        return getattr(cur, "type", "") == "tpu"
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def tpu_sync(*, wait: bool = True) -> None:
+    """Synchronize pending `torch_tpu` device ops via public `torch.accelerator.synchronize()`."""
+    if not wait or not tpu_available():
+        return
+    acc = getattr(torch, "accelerator", None)
+    if acc is not None and hasattr(acc, "synchronize"):
+        acc.synchronize()
+
+
+def tpu_hardware_info(device: torch.device | None = None) -> tuple[str, float]:
+    """Return `(accelerator_name, hbm_gb)` for the active native `torch_tpu` device."""
+    name = ""
+    hbm_gb = 0.0
+    tpu_mod = getattr(torch, "tpu", None)
+    dev_idx = 0 if (device is None or device.index is None) else int(device.index)
+    if tpu_mod is not None:
+        try:
+            name = str(tpu_mod.get_device_name(dev_idx) or "").strip()
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            props = tpu_mod.get_device_properties(dev_idx)
+            tot = float(getattr(props, "total_memory", 0.0) or 0.0)
+            if tot > 0.0:
+                hbm_gb = tot / (1024.0 ** 3)
+        except Exception:  # noqa: BLE001
+            pass
+    if not name:
+        name = (
+            os.environ.get("TPU_ACCELERATOR_TYPE")
+            or os.environ.get("COLAB_TPU_TYPE")
+            or ("TPU v6e-1" if hbm_gb >= 28.0 else ("TPU v5e-1" if hbm_gb >= 14.0 else "TPU"))
+        ).strip()
+    if hbm_gb <= 0.0:
+        upper = name.upper()
+        if "V6E" in upper:
+            hbm_gb = 32.0
+        elif "V5E" in upper:
+            hbm_gb = 16.0
+    return name, float(hbm_gb)
 
 
 def xla_available(*, allow_cpu_pjrt: bool = False) -> bool:
@@ -206,7 +276,7 @@ def xla_hardware_info(device: torch.device | None = None) -> tuple[str, float]:
 
 
 def amp_device_type(device_or_tensor: torch.Tensor | torch.device | str) -> str:
-    """Return the canonical `torch.amp.autocast(device_type=...)` string (`cuda`, `xla`, `mps`, or `cpu`)."""
+    """Return the canonical `torch.amp.autocast(device_type=...)` string (`cuda`, `tpu`, `xla`, `mps`, or `cpu`)."""
     if isinstance(device_or_tensor, torch.Tensor):
         dt = device_or_tensor.device.type
     elif isinstance(device_or_tensor, torch.device):
@@ -214,21 +284,23 @@ def amp_device_type(device_or_tensor: torch.Tensor | torch.device | str) -> str:
     else:
         dt = str(device_or_tensor).strip().lower().split(":", 1)[0]
     if dt == "tpu":
-        return "xla"
+        return "tpu" if tpu_available() else "xla"
     if dt in ("cuda", "xla", "mps"):
         return dt
     return "cpu"
 
 
 def resolve_device(requested: str | None = "auto") -> str:
-    """Resolve a configured device string (`auto`, `cuda`, `cuda:0`, `xla`, `tpu`, `mps`, `cpu`) to an available device.
+    """Resolve a configured device string (`auto`, `cuda`, `cuda:0`, `tpu`, `xla`, `mps`, `cpu`) to an available device.
 
-    Priority for `auto`: `cuda` (NVIDIA CUDA or AMD ROCm HIP) -> `xla` (TPU) -> `mps` -> `cpu`.
+    Priority for `auto`: `cuda` (NVIDIA CUDA or AMD ROCm HIP) -> `tpu` (`torch_tpu`) -> `xla` (`torch_xla`) -> `mps` -> `cpu`.
     """
     req = (requested or "auto").strip().lower()
     if req in ("", "auto"):
         if torch.cuda.is_available():
             return "cuda"
+        if tpu_available():
+            return "tpu"
         if xla_available():
             return "xla"
         if mps_available():
@@ -239,10 +311,19 @@ def resolve_device(requested: str | None = "auto") -> str:
             return req
         log.warning("requested device %r but CUDA/ROCm is not available; falling back to cpu", requested)
         return "cpu"
-    if req in ("xla", "tpu") or req.startswith("xla:"):
+    if req == "tpu" or req.startswith("tpu:"):
+        if tpu_available():
+            return req
+        if xla_available():
+            return "xla"
+        log.warning("requested device %r but neither torch_tpu nor hardware torch_xla is available; falling back to cpu", requested)
+        return "cpu"
+    if req == "xla" or req.startswith("xla:"):
         if xla_available(allow_cpu_pjrt=True):
-            return "xla" if req == "tpu" else req
-        log.warning("requested device %r but torch_xla is not available; falling back to cpu", requested)
+            return req
+        if tpu_available():
+            return "tpu"
+        log.warning("requested device %r but neither torch_xla nor torch_tpu is available; falling back to cpu", requested)
         return "cpu"
     if req == "mps":
         if mps_available():
@@ -274,7 +355,7 @@ def autocast_dtype(device: str | torch.device, amp: str = "auto") -> torch.dtype
     mode = (amp or "auto").strip().lower()
     if dev == "cpu" or mode == "fp32":
         return None
-    if dev.startswith("xla"):
+    if dev.startswith(("xla", "tpu")):
         return torch.bfloat16 if mode in ("auto", "bf16") else None
     if dev.startswith("cuda"):
         if is_rocm():
@@ -333,6 +414,9 @@ def device_info(requested: str | None = "auto") -> dict[str, Any]:
             name = torch.cuda.get_device_name(0)
         except Exception:  # noqa: BLE001
             name = backend
+    elif dev.startswith("tpu"):
+        backend = "tpu"
+        name, _ = tpu_hardware_info()
     elif dev.startswith("xla"):
         backend = "xla"
         name, _ = xla_hardware_info()

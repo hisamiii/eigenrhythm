@@ -61,12 +61,14 @@ Periodic `tile` wins decisively over `reflect` (`+8.15 pp` `mulan` 17k R@1, `-28
 
 | Head | Old `.pow(2).mean()` Grad Norm (Stage-1) | Fixed Unit-Dot Probe Grad Norm (Stage-1) | Fixed Unit-Dot Probe Grad Norm (Stage-2) |
 |---|---:|---:|---:|
-| `cf_branch` | `6.43e-09` (fp32 noise) | **`5.192389`** | **`1.981417`** |
-| `mulan_head` | `1.10e-10` (fp32 noise) | **`0.440575`** | frozen trunk |
-| `clap2_head` | `7.83e-10` (fp32 noise) | **`1.257103`** | frozen trunk |
-| `mert_head` | `7.75e-10` (fp32 noise) | **`1.297029`** | frozen trunk |
-| `stream_projs` | `5.26e-11` (fp32 noise) | **`0.074568`** | frozen trunk |
-| Gate 4 `dead_elem_frac` | spurious `0.01211` (S2) | **`0.00030`** (`PASS`) | **`0.00342`** (`PASS`) |
+| `cf_branch` | `3.16e-09` (fp32 noise) | **`5.392253`** | **`2.086865`** |
+| `mulan_head` | `7.26e-10` (fp32 noise) | **`0.438804`** | frozen trunk |
+| `clap2_head` | `5.95e-10` (fp32 noise) | **`1.259735`** | frozen trunk |
+| `mert_head` | `1.10e-09` (fp32 noise) | **`1.310671`** | frozen trunk |
+| `stream_projs` | `4.45e-11` (fp32 noise) | **`0.076531`** | frozen trunk |
+| `stem_gate_head` | - | **`7.830432`** | frozen trunk |
+| `dynamics_head` | - | **`3.193841`** | frozen trunk |
+| Gate 4 `dead_elem_frac` | spurious `0.01211` (legacy S2) | **`0.00019`** (`PASS`) | **`0.00456`** (`PASS`) |
 
 ---
 

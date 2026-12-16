@@ -45,11 +45,11 @@ from eigenrhythm.bench.eval_harness import (
 from eigenrhythm.bench.fast_eval import load_fast_pack
 from eigenrhythm.bench.phase7_eval import (
     _l2_norm,
-    _pca_whiten_safe,
     normalize_artist_nfkd,
 )
 from eigenrhythm.bench.underground_1k.evaluate import load_ug1k_corpus
 from eigenrhythm.encoder_v1.frontend import CHUNK_SAMPLES, SAMPLE_RATE, extract_stft_features_numpy
+from eigenrhythm.model.whitening import PCAWhitener
 from eigenrhythm.textnorm import norm_artist, norm_title, primary_artist_key
 
 
@@ -228,6 +228,7 @@ def filter_clean_distractors(
 
     kept: list[int] = []
     dropped_artist = 0
+    dropped_empty_artist = 0
     dropped_mbid = 0
     dropped_dup_track = 0
     dropped_dup_key = 0
@@ -242,6 +243,11 @@ def filter_clean_distractors(
             continue
 
         ak = canonical_artist_keys(rec.artist, rec.norm_artist_hint)
+        if not ak:
+            # Fail closed: unverified/empty artist metadata cannot be proved disjoint from base/eval artists
+            dropped_empty_artist += 1
+            per_source_dropped[rec.source] = per_source_dropped.get(rec.source, 0) + 1
+            continue
         if ak & blocked_artists:
             dropped_artist += 1
             per_source_dropped[rec.source] = per_source_dropped.get(rec.source, 0) + 1
@@ -271,6 +277,7 @@ def filter_clean_distractors(
         "n_candidate_distractors": len(distractor_records),
         "n_kept_distractors": len(kept),
         "dropped_artist_leak": dropped_artist,
+        "dropped_empty_artist": dropped_empty_artist,
         "dropped_mbid_leak": dropped_mbid,
         "dropped_duplicate_track": dropped_dup_track,
         "dropped_duplicate_key": dropped_dup_key,
@@ -313,6 +320,7 @@ def assert_needle_zero_leakage(
 
     artist_leaks = 0
     blocklist_artist_leaks = 0
+    empty_artist_distractors = 0
     track_leaks = 0
     mbid_leaks = 0
     dup_distractor_tracks = 0
@@ -321,6 +329,10 @@ def assert_needle_zero_leakage(
 
     for rec in accepted_distractors:
         ak = canonical_artist_keys(rec.artist, rec.norm_artist_hint)
+        if not ak:
+            empty_artist_distractors += 1
+            if len(sample_leaks) < 5:
+                sample_leaks.append(f"empty_artist:{rec.source}:{rec.key}")
         if ak & base_artists:
             artist_leaks += 1
             if len(sample_leaks) < 5:
@@ -343,7 +355,13 @@ def assert_needle_zero_leakage(
         if (am and (am in base_ambids or am in bl_ambids)) or (rm and (rm in base_rmbids or rm in bl_rmbids)):
             mbid_leaks += 1
 
-    total_leaks = artist_leaks + blocklist_artist_leaks + track_leaks + mbid_leaks
+    total_leaks = (
+        artist_leaks
+        + blocklist_artist_leaks
+        + empty_artist_distractors
+        + track_leaks
+        + mbid_leaks
+    )
     report = {
         "gate": "needle_zero_leakage",
         "passed": total_leaks == 0 and dup_distractor_tracks == 0,
@@ -351,6 +369,7 @@ def assert_needle_zero_leakage(
         "n_distractors": len(accepted_distractors),
         "base_artist_leaks": artist_leaks,
         "blocklist_artist_leaks": blocklist_artist_leaks,
+        "empty_artist_distractors": empty_artist_distractors,
         "base_track_leaks": track_leaks,
         "mbid_leaks": mbid_leaks,
         "duplicate_distractor_tracks": dup_distractor_tracks,
@@ -851,6 +870,32 @@ def extract_tar_shards_embeddings_torch(
 # ---------------------------------------------------------------------------
 
 
+def _pca_whiten_inductive(
+    x: np.ndarray,
+    *,
+    fit_n: int | None = None,
+    k: int,
+    eps_ratio: float = 0.01,
+    power: float = 0.50,
+    drop_pc1: bool = False,
+    seed: int = 7,
+) -> np.ndarray:
+    """Fit PCA whitener strictly on `x[:fit_n]` and inductively transform all rows of `x`.
+
+    Guarantees base-catalog representations `[:fit_n]` are invariant to appended distractors.
+    """
+    arr = np.asarray(x, dtype=np.float64)
+    arr = arr / np.maximum(np.linalg.norm(arr, axis=1, keepdims=True), 1e-8)
+    n_fit = arr.shape[0] if fit_n is None else max(3, min(int(fit_n), arr.shape[0]))
+    arr_fit = arr[:n_fit]
+    xc = arr_fit - arr_fit.mean(axis=0, keepdims=True)
+    mean_eig = float(np.sum(xc * xc) / max((arr_fit.shape[0] - 1) * arr_fit.shape[1], 1))
+    lam = max(float(eps_ratio) * mean_eig, 1e-6)
+    k_eff = max(1, min(int(k), arr_fit.shape[1] - (1 if drop_pc1 else 0), arr_fit.shape[0] - 2))
+    wh = PCAWhitener.fit(arr_fit, k=k_eff, lam=lam, power=power, drop_pc1=drop_pc1, seed=seed)
+    return wh.transform(arr, l2_norm=True)
+
+
 @torch.no_grad()
 def compute_csls_hubness_fast(
     emb: np.ndarray,
@@ -858,21 +903,34 @@ def compute_csls_hubness_fast(
     *,
     chunk_size: int = 2048,
     device: str | torch.device = "cpu",
+    ref_emb: np.ndarray | None = None,
 ) -> np.ndarray:
-    """Exact catalog CSLS hubness `r_k(i)` = mean cosine to top-k catalog neighbors."""
+    """Exact catalog CSLS hubness `r_k(i)` = mean cosine to top-k reference neighbors.
+
+    When `ref_emb` is provided (e.g. frozen base catalog `emb[:n_base]`), hubness is computed
+    strictly inductively against `ref_emb` (excluding self for `i < len(ref_emb)`), so adding
+    distractors never alters base-item hubness.
+    """
     n = int(emb.shape[0])
     if n <= 1:
         return np.zeros(n, dtype=np.float32)
-    kk = min(int(k), n - 1)
+    ref = emb if ref_emb is None else ref_emb
+    n_ref = int(ref.shape[0])
+    if n_ref <= 1:
+        return np.zeros(n, dtype=np.float32)
+    kk = min(int(k), n_ref - 1)
     dev = torch.device(device)
     e = torch.from_numpy(np.ascontiguousarray(emb, dtype=np.float32)).to(dev)
-    et = e.T
+    r_t = e.T if ref_emb is None else torch.from_numpy(np.ascontiguousarray(ref, dtype=np.float32)).to(dev).T
     r = np.zeros(n, dtype=np.float32)
     for i0 in range(0, n, chunk_size):
         i1 = min(n, i0 + chunk_size)
-        sim = e[i0:i1] @ et
-        rows = torch.arange(i1 - i0, device=dev)
-        sim[rows, rows + i0] = -1e9
+        sim = e[i0:i1] @ r_t
+        # Mask self-similarity for rows belonging to the reference prefix [0, n_ref)
+        if i0 < n_ref:
+            self_end = min(i1, n_ref)
+            rows = torch.arange(self_end - i0, device=dev)
+            sim[rows, rows + i0] = -1e9
         topv = torch.topk(sim, kk, dim=1, sorted=False).values
         r[i0:i1] = topv.mean(dim=1).cpu().numpy()
     return r
@@ -882,14 +940,18 @@ def build_haystack_views(
     raw_pool: Mapping[str, np.ndarray | None],
     *,
     n_items: int,
+    fit_n: int | None = None,
     device: str = "cpu",
     seed: int = 7,
 ) -> dict[str, np.ndarray]:
     """Build whitened multi-view embeddings + CSLS hubness for a haystack prefix `[:n_items]`.
 
-    Unsupervised on catalog audio only (zero user labels).
+    When `fit_n` is specified (e.g. `n_base`), all PCA whiteners and CSLS neighbor reference pools
+    are fit STRICTLY on the prefix `[:fit_n]` and applied inductively to `[:n_items]`, eliminating
+    transductive distractor leakage.
     """
     n = int(n_items)
+    n_fit = n if fit_n is None else max(3, min(int(fit_n), n))
     mu_raw = np.asarray(raw_pool["mulan_emb"][:n], dtype=np.float32)
     c2_raw = np.asarray(raw_pool["clap2_emb"][:n], dtype=np.float32)
     mx_raw = np.asarray(raw_pool["stream_mix"][:n], dtype=np.float32)
@@ -898,32 +960,33 @@ def build_haystack_views(
     cf256 = _l2_norm(np.asarray(raw_pool["cf_d256"][:n], dtype=np.float32), axis=-1).astype(np.float32, copy=False)
     me_raw = np.asarray(raw_pool["mert_emb"][:n], dtype=np.float32) if raw_pool.get("mert_emb") is not None else None
 
-    mu_s = _pca_whiten_safe(mu_raw, k=min(384, mu_raw.shape[1]), eps_ratio=0.005, power=0.50, drop_pc1=False, seed=seed).astype(np.float32)
-    clap2_s = _pca_whiten_safe(c2_raw, k=min(384, c2_raw.shape[1]), eps_ratio=0.005, power=0.50, drop_pc1=False, seed=seed + 2).astype(np.float32)
-    omar_w = _pca_whiten_safe(mx_raw, k=min(256, mx_raw.shape[1]), eps_ratio=0.01, power=0.50, drop_pc1=False, seed=seed + 3).astype(np.float32)
-    stems_w = _pca_whiten_safe(st_raw, k=min(256, st_raw.shape[1]), eps_ratio=0.01, power=0.50, drop_pc1=False, seed=seed + 4).astype(np.float32)
+    mu_s = _pca_whiten_inductive(mu_raw, fit_n=n_fit, k=min(384, mu_raw.shape[1]), eps_ratio=0.005, power=0.50, drop_pc1=False, seed=seed).astype(np.float32)
+    clap2_s = _pca_whiten_inductive(c2_raw, fit_n=n_fit, k=min(384, c2_raw.shape[1]), eps_ratio=0.005, power=0.50, drop_pc1=False, seed=seed + 2).astype(np.float32)
+    omar_w = _pca_whiten_inductive(mx_raw, fit_n=n_fit, k=min(256, mx_raw.shape[1]), eps_ratio=0.01, power=0.50, drop_pc1=False, seed=seed + 3).astype(np.float32)
+    stems_w = _pca_whiten_inductive(st_raw, fit_n=n_fit, k=min(256, st_raw.shape[1]), eps_ratio=0.01, power=0.50, drop_pc1=False, seed=seed + 4).astype(np.float32)
 
     if me_raw is not None:
-        mert_s = _pca_whiten_safe(me_raw, k=min(384, me_raw.shape[1]), eps_ratio=0.01, power=0.50, drop_pc1=False, seed=seed + 5).astype(np.float32)
+        mert_s = _pca_whiten_inductive(me_raw, fit_n=n_fit, k=min(384, me_raw.shape[1]), eps_ratio=0.01, power=0.50, drop_pc1=False, seed=seed + 5).astype(np.float32)
     else:
         mert_cat = _l2_norm(np.concatenate([0.65 * omar_w, 0.55 * stems_w], axis=1), axis=-1)
-        mert_s = _pca_whiten_safe(mert_cat, k=min(256, mert_cat.shape[1]), eps_ratio=0.01, power=0.50, drop_pc1=False, seed=seed + 5).astype(np.float32)
+        mert_s = _pca_whiten_inductive(mert_cat, fit_n=n_fit, k=min(256, mert_cat.shape[1]), eps_ratio=0.01, power=0.50, drop_pc1=False, seed=seed + 5).astype(np.float32)
 
+    use_ref = n_fit < n
     views: dict[str, np.ndarray] = {
         "mu_s": mu_s,
-        "r_mu_s": compute_csls_hubness_fast(mu_s, 20, device=device),
+        "r_mu_s": compute_csls_hubness_fast(mu_s, 20, device=device, ref_emb=mu_s[:n_fit] if use_ref else None),
         "clap2_s": clap2_s,
-        "r_clap2_s": compute_csls_hubness_fast(clap2_s, 20, device=device),
+        "r_clap2_s": compute_csls_hubness_fast(clap2_s, 20, device=device, ref_emb=clap2_s[:n_fit] if use_ref else None),
         "omar_w": omar_w,
-        "r_omar_w": compute_csls_hubness_fast(omar_w, 20, device=device),
+        "r_omar_w": compute_csls_hubness_fast(omar_w, 20, device=device, ref_emb=omar_w[:n_fit] if use_ref else None),
         "stems_w": stems_w,
-        "r_stems_w": compute_csls_hubness_fast(stems_w, 20, device=device),
+        "r_stems_w": compute_csls_hubness_fast(stems_w, 20, device=device, ref_emb=stems_w[:n_fit] if use_ref else None),
         "mert_s": mert_s,
-        "r_mert_s": compute_csls_hubness_fast(mert_s, 20, device=device),
+        "r_mert_s": compute_csls_hubness_fast(mert_s, 20, device=device, ref_emb=mert_s[:n_fit] if use_ref else None),
         "cf_d64": cf64,
-        "r_cf_d64": compute_csls_hubness_fast(cf64, 20, device=device),
+        "r_cf_d64": compute_csls_hubness_fast(cf64, 20, device=device, ref_emb=cf64[:n_fit] if use_ref else None),
         "cf_d256": cf256,
-        "r_cf_d256": compute_csls_hubness_fast(cf256, 20, device=device),
+        "r_cf_d256": compute_csls_hubness_fast(cf256, 20, device=device, ref_emb=cf256[:n_fit] if use_ref else None),
     }
     assert_finite_embeddings(views, label=f"views_n{n}")
     return views
@@ -933,16 +996,23 @@ def solve_user_queries(
     emb: np.ndarray,
     user_items: Sequence[tuple[np.ndarray, np.ndarray]],
     *,
+    bg_n: int | None = None,
     lam_light: float = 18.0,
     lam_heavy: float = 9.0,
     lam_ref_len: float = 60.0,
     bg_scale: float = 3.0,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Solve per-user Ridge (`W_ridge`) and CSLS prototype (`Q_csls`) vectors `(U, D)`."""
+    """Solve per-user Ridge (`W_ridge`) and CSLS prototype (`Q_csls`) vectors `(U, D)`.
+
+    When `bg_n` is set (e.g. `n_base`), computes `c_bg` strictly over `emb[:bg_n]` so adding
+    distractors never alters user query weights.
+    """
     n_items, d = emb.shape
     n_users = len(user_items)
     e64 = np.asarray(emb, dtype=np.float64)
-    c_bg = (e64.T @ e64) / max(n_items, 1)
+    n_bg = n_items if bg_n is None else max(1, min(int(bg_n), n_items))
+    e_bg = e64[:n_bg]
+    c_bg = (e_bg.T @ e_bg) / max(n_bg, 1)
     eye = np.eye(d, dtype=np.float64)
 
     w_ridge = np.zeros((n_users, d), dtype=np.float32)
@@ -1107,12 +1177,14 @@ def compute_needle_metrics(
     targets_list: Sequence[set[int] | Sequence[int]],
     *,
     topk_shortlist: np.ndarray | None = None,
+    seed: int = 7,
 ) -> dict[str, Any]:
     """Compute exact full-catalog retrieval metrics over 1,000 test users.
 
     Metrics: `ndcg_20`, `hit_20`, `recall_20`, `recall_100`, `mrr`,
     `median_best_needle_rank`, `median_all_needle_rank`, `mean_best_needle_rank`,
     and optional `coarse_recall_at_k` when `topk_shortlist` is provided.
+    Ties are broken with deterministic seeded random tie-breaking (zero index-order bias).
     """
     u_cnt, n_items = scores.shape
     ndcg20_list: list[float] = []
@@ -1139,8 +1211,10 @@ def compute_needle_metrics(
         valid_mask = np.isfinite(row)
         pool_sizes.append(int(valid_mask.sum()))
 
-        # Deterministic exact 1-indexed rank matching `argsort(-row, kind='mergesort')`:
-        # rank(t) = 1 + count(j != t: row[j] > row[t] or (row[j] == row[t] and j < t))
+        # Deterministic seeded random tie-breaking so base-catalog indices [0, n_base) never
+        # enjoy index-order rank inflation when scores tie (e.g., constant / quantized scorers).
+        rng_u = np.random.default_rng(int(seed) * 1_000_003 + int(u))
+        tie_key: np.ndarray | None = None
         tgt_arr = np.asarray(tgts, dtype=np.int64)
         tgt_scores = row[tgt_arr]
         ranks = np.empty(tgt_arr.size, dtype=np.int64)
@@ -1148,7 +1222,14 @@ def compute_needle_metrics(
             ts = tgt_scores[ti]
             t_idx = int(tgt_arr[ti])
             greater = int(np.sum(row > ts))
-            eq_before = int(np.sum(row[:t_idx] == ts)) if t_idx > 0 else 0
+            eq_mask = row == ts
+            eq_mask[t_idx] = False
+            if np.any(eq_mask):
+                if tie_key is None:
+                    tie_key = rng_u.random(n_items)
+                eq_before = int(np.sum(tie_key[eq_mask] > tie_key[t_idx]))
+            else:
+                eq_before = 0
             ranks[ti] = 1 + greater + eq_before
 
         min_r = int(ranks.min())
@@ -1407,12 +1488,18 @@ def evaluate_model_needle_scaling(
 
     for n_items in eff_scales:
         t_scale = time.perf_counter()
-        views = build_haystack_views(raw_pool, n_items=n_items, device=device, seed=seed)
+        views = build_haystack_views(
+            raw_pool,
+            n_items=n_items,
+            fit_n=n_base,
+            device=device,
+            seed=seed,
+        )
 
-        # Solve user Ridge & CSLS queries (depends ONLY on user's base train items + unsupervised catalog cov)
+        # Solve user Ridge & CSLS queries strictly on base catalog covariance (bg_n=n_base)
         view_names = ["mu_s", "clap2_s", "omar_w", "stems_w", "mert_s", "cf_d64", "cf_d256"]
-        test_queries = {vn: solve_user_queries(views[vn], test_train_items) for vn in view_names}
-        val_queries = {vn: solve_user_queries(views[vn], val_train_items) for vn in view_names}
+        test_queries = {vn: solve_user_queries(views[vn], test_train_items, bg_n=n_base) for vn in view_names}
+        val_queries = {vn: solve_user_queries(views[vn], val_train_items, bg_n=n_base) for vn in view_names}
 
         regimes_out: dict[str, Any] = {}
 
@@ -1426,7 +1513,9 @@ def evaluate_model_needle_scaling(
             check_depth_gate: bool = False,
         ) -> None:
             assert_finite_embeddings({"test_scores": s_test, "val_scores": s_val}, label=f"{model_label}:{name}:n{n_items}")
-            m = compute_needle_metrics(s_test, test_seen_base, test_targets, topk_shortlist=topk_sl)
+            m = compute_needle_metrics(
+                s_test, test_seen_base, test_targets, topk_shortlist=topk_sl, seed=seed + n_items
+            )
             bpp = compute_haystack_bits_per_play(
                 s_val, val_seen_base, val_targets, s_test, test_seen_base, test_targets
             )
@@ -1501,7 +1590,7 @@ def evaluate_model_needle_scaling(
         # 5. Deterministic random null control (Gate 3 beats-null check)
         rng = np.random.default_rng(seed + n_items)
         st_null = rng.standard_normal((len(test_seen_base), n_items)).astype(np.float32)
-        null_metrics = compute_needle_metrics(st_null, test_seen_base, test_targets)
+        null_metrics = compute_needle_metrics(st_null, test_seen_base, test_targets, seed=seed + n_items + 1)
         regimes_out["random_null"] = {"cf_regime": "Null", **null_metrics}
 
         gate_null = run_hard_gates(

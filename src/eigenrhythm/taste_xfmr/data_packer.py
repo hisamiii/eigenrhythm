@@ -575,13 +575,27 @@ class ZeroLeakageBlocklist:
                         if uname:
                             bl.add_blocked_user(username=str(uname))
                 if cat == "ug1k":
-                    rows = conn.execute(
+                    # Block text/MBID metadata across ALL ug1k catalog_tracks rows (zero metadata bypass).
+                    all_rows = conn.execute(
                         "SELECT artist, title, recording_mbid, artist_mbid FROM catalog_tracks"
                     ).fetchall()
-                    for art, tit, rmb, amb in rows:
+                    for art, tit, rmb, amb in all_rows:
                         bl.add_blocked_track(artist=art, title=tit, rec_mbid=rmb, art_mbid=amb)
                     if block_ug1k_eval_tracks:
-                        bl.blocked_track_indices["ug1k"].update(range(len(rows)))
+                        # Scope positional ug1k catalog indices strictly to chunk_status='ok' rows
+                        # (matching the 17,303 embedded ug1k catalog order).
+                        ct_cols = {
+                            r[1] for r in conn.execute("PRAGMA table_info(catalog_tracks)").fetchall()
+                        }
+                        if "chunk_status" in ct_cols:
+                            order_clause = " ORDER BY track_id" if "track_id" in ct_cols else ""
+                            ok_rows = conn.execute(
+                                f"SELECT 1 FROM catalog_tracks WHERE chunk_status = 'ok'{order_clause}"
+                            ).fetchall()
+                            n_ok = len(ok_rows)
+                        else:
+                            n_ok = len(all_rows)
+                        bl.blocked_track_indices["ug1k"].update(range(n_ok))
             finally:
                 conn.close()
             bl.loaded_sources.append(str(dbp))
@@ -1186,13 +1200,20 @@ def pack_user_sequences(
             hist_synth.append(0)
             _record_packed_event_audit(rec.catalog, ev)
 
-        # Optional explicitly-tagged synthetic skip injection (strictly avoiding blocked tracks & artists)
-        if pc.synthetic_skip_rate > 0.0 and pc.n_catalog_items > 0:
+        # Optional explicitly-tagged synthetic skip injection (strictly avoiding blocked tracks & artists).
+        # Interleave synthetic skips strictly BEFORE the tail real history event (never appended to the
+        # session tail) with chronologically consistent timestamps so session recency/boundaries stay coherent.
+        if pc.synthetic_skip_rate > 0.0 and pc.n_catalog_items > 0 and len(hist_items) > 0:
             n_synth = max(1, int(round(len(hist_items) * pc.synthetic_skip_rate)))
             n_synth = min(n_synth, max(0, pc.max_history_len - len(hist_items)))
             user_pos_set = set(hist_items) | {int(e.item_idx) for e in tgt_evs}
             cat_blocked_tracks = blocklist.blocked_track_indices.get(rec.catalog, set())
             cat_blocked_arts = blocklist.blocked_artist_ids.get(rec.catalog, set())
+            hist_entries: list[tuple[float, int, float, float, int]] = [
+                (float(ts_i), it, comp_i, pl_i, sy_i)
+                for ts_i, it, comp_i, pl_i, sy_i in zip(hist_ts, hist_items, hist_comp, hist_plays, hist_synth)
+            ]
+            injected_any = False
             for _ in range(n_synth):
                 for _attempt in range(32):
                     cand = int(rng.integers(0, pc.n_catalog_items))
@@ -1204,18 +1225,57 @@ def pack_user_sequences(
                     # Fail-closed when blocked_artist_ids exist for this catalog and artist mapping is unknown
                     if cat_blocked_arts and cand_art_id is None:
                         continue
-                    hist_items.append(cand)
-                    hist_comp.append(float(rng.uniform(0.02, max(0.03, pc.skip_threshold - 0.03))))
-                    hist_plays.append(1.0)
-                    hist_rec.append(float(rng.uniform(60.0, 86400.0)))
-                    hist_dprev.append(float(rng.uniform(10.0, 120.0)))
-                    hist_sess.append(0)
-                    hist_synth.append(1)
+                    # Insert strictly before the final real history event so synthetic skips never sit
+                    # at the session tail, while preserving 100% of original real session boundaries.
+                    sess_gap = float(pc.session_gap_sec)
+                    if len(hist_entries) >= 2:
+                        ins_pos = int(rng.integers(1, len(hist_entries)))
+                        t_lo = hist_entries[ins_pos - 1][0]
+                        t_hi = hist_entries[ins_pos][0]
+                        gap = t_hi - t_lo
+                        if gap >= sess_gap:
+                            # Keep t_hi - synth_ts >= sess_gap (preserving the real boundary at t_hi)
+                            # and synth_ts - t_lo < sess_gap (avoiding a spurious extra boundary).
+                            headroom = gap - sess_gap
+                            if headroom > 1.0:
+                                offset = float(rng.uniform(0.0, min(headroom * 0.5, sess_gap * 0.25)))
+                                synth_ts = t_lo + offset
+                            else:
+                                synth_ts = t_lo
+                        elif gap > 0.0:
+                            synth_ts = float(rng.uniform(t_lo, t_hi))
+                        else:
+                            synth_ts = t_lo
+                    else:
+                        ins_pos = 0
+                        t_hi = hist_entries[0][0]
+                        if t_hi >= sess_gap + 10.0:
+                            synth_ts = max(0.0, t_hi - sess_gap - float(rng.uniform(10.0, 120.0)))
+                        else:
+                            synth_ts = max(0.0, t_hi - float(rng.uniform(10.0, 120.0)))
+                    synth_comp = float(rng.uniform(0.02, max(0.03, pc.skip_threshold - 0.03)))
+                    hist_entries.insert(ins_pos, (synth_ts, cand, synth_comp, 1.0, 1))
+                    user_pos_set.add(cand)
                     seen_items_by_catalog[rec.catalog].add(cand)
                     if cand_art_id is not None:
                         seen_artist_ids_by_catalog[rec.catalog].add(cand_art_id)
                     total_synth_skips += 1
+                    injected_any = True
                     break
+            if injected_any:
+                hist_items = [e[1] for e in hist_entries]
+                hist_comp = [e[2] for e in hist_entries]
+                hist_plays = [e[3] for e in hist_entries]
+                hist_synth = [e[4] for e in hist_entries]
+                new_ts = [e[0] for e in hist_entries]
+                hist_rec = [float(max(0.0, pred_ts - ts_i)) for ts_i in new_ts]
+                hist_dprev = [0.0] + [
+                    float(max(0.0, new_ts[i] - new_ts[i - 1])) for i in range(1, len(new_ts))
+                ]
+                hist_sess = [1] + [
+                    1 if hist_dprev[i] >= float(pc.session_gap_sec) else 0
+                    for i in range(1, len(new_ts))
+                ]
 
         tgt_items: list[int] = []
         tgt_comp: list[float] = []

@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 from pathlib import Path
 
 import numpy as np
 import pytest
+import torch
 
 from eigenrhythm.bench.eval_suite import (
     UserData,
@@ -16,7 +18,9 @@ from eigenrhythm.bench.eval_suite import (
 from eigenrhythm.bench.phase6g import make_p6g_v3_config
 from eigenrhythm.bench.underground_1k.evaluate import MACRO_GENRES
 from eigenrhythm.bench.v2_inductive_eval import (
+    _fit_fold_inductive_precisions_and_bg,
     _strip_depth_correlated_cols,
+    build_lb_rdlae_pairs_and_svd,
     build_rich_encoder_views,
     fit_whiten_allow_only,
     get_cf_projector_audio_inputs,
@@ -291,3 +295,168 @@ def test_eval_v2_inductive_cli_defaults() -> None:
     assert args.suites == "bench_p6,ug1k"
     assert args.no_noise_mutant is False
     assert args.no_stage2 is False
+
+
+def test_fit_fold_inductive_precisions_and_bg_excludes_held_artists_and_matches_basis(tmp_path: Path) -> None:
+    """Blocker 3: per-fold precision & bg Gram exclude held artists and match the fold's CF basis."""
+    rng = np.random.default_rng(31)
+    n_arts, n_per_art, d = 15, 4, 12
+    n_tracks = n_arts * n_per_art
+    arts = np.repeat(np.arange(n_arts, dtype=np.int64), n_per_art)
+    held_a = {0, 1, 2}
+    held_mask = np.isin(arts, list(held_a))
+
+    # Build synthetic external user-item CSR npz with 80 users
+    ptr = [0]
+    idxs, cnts = [], []
+    for _ in range(80):
+        k = int(rng.integers(6, 12))
+        chosen = rng.choice(n_tracks, size=k, replace=False)
+        idxs.extend(chosen.tolist())
+        cnts.extend(rng.integers(1, 6, size=k).tolist())
+        ptr.append(len(idxs))
+    ext_npz = tmp_path / "ext_fold_test.npz"
+    np.savez(
+        ext_npz,
+        t_ptr=np.array(ptr, dtype=np.int64),
+        t_idx=np.array(idxs, dtype=np.int32),
+        t_cnt=np.array(cnts, dtype=np.int32),
+        track_artist_id=arts,
+    )
+
+    def _u() -> np.ndarray:
+        a = rng.standard_normal((n_tracks, d)).astype(np.float32)
+        a /= np.linalg.norm(a, axis=1, keepdims=True)
+        return a
+
+    views_clean = {k: _u() for k in ("mu_s", "mu_m", "mert_s", "clap2_s")}
+    fe_clean = {"cf_s": _u(), "cf_m": _u()}
+    pop = np.bincount(np.array(idxs, dtype=np.int64), minlength=n_tracks).astype(np.float64) + 1e-6
+
+    prec_a, bg_a = _fit_fold_inductive_precisions_and_bg(
+        views_clean, fe_clean, arts, ext_npz, pop, held_a=held_a, held_r6_set=set(), seed=7
+    )
+
+    # 1. Corrupt all held-artist embeddings -> prec_f & bg_f must be bit-identical (zero leakage!)
+    views_mut = {k: v.copy() for k, v in views_clean.items()}
+    fe_mut = {k: v.copy() for k, v in fe_clean.items()}
+    for k in views_mut:
+        views_mut[k][held_mask] = 999.0 * rng.standard_normal((int(held_mask.sum()), d)).astype(np.float32)
+    for k in fe_mut:
+        fe_mut[k][held_mask] = 999.0 * rng.standard_normal((int(held_mask.sum()), d)).astype(np.float32)
+    prec_b, bg_b = _fit_fold_inductive_precisions_and_bg(
+        views_mut, fe_mut, arts, ext_npz, pop, held_a=held_a, held_r6_set=set(), seed=7
+    )
+    for k in ("mu_s", "mu_m", "mert_s", "clap2_s", "cf_s", "cf_m"):
+        assert np.allclose(prec_a[k], prec_b[k], atol=1e-6), f"Held artist leaked into prec_f[{k}]"
+        assert np.allclose(bg_a[k], bg_b[k], atol=1e-6), f"Held artist leaked into bg_f[{k}]"
+
+    # 2. Rotate fe['cf_s'] by an orthogonal matrix Q -> prec_f['cf_s'] must rotate covariantly (Q^T P Q)
+    Q, _ = np.linalg.qr(rng.standard_normal((d, d)))
+    Q = Q.astype(np.float32)
+    fe_rot = {"cf_s": (fe_clean["cf_s"] @ Q).astype(np.float32), "cf_m": fe_clean["cf_m"]}
+    prec_rot, _ = _fit_fold_inductive_precisions_and_bg(
+        views_clean, fe_rot, arts, ext_npz, pop, held_a=held_a, held_r6_set=set(), seed=7
+    )
+    # Check covariance-basis match on a fresh held-artist query dot product: (x Q)^T P_rot (y Q) == x^T P y
+    expected_prec_rot = Q.T @ prec_a["cf_s"] @ Q
+    assert np.allclose(prec_rot["cf_s"], expected_prec_rot, atol=1e-3)
+
+
+def test_wave3_rdlae_formula_and_r6_artist_graph_guard(tmp_path: Path) -> None:
+    """Blocker 4: Wave-3 RDLAE uses dual-feasible max(lam, (1-xi)/P_jj) and excludes all excl_t artist owners."""
+    rng = np.random.default_rng(41)
+    n_arts, n_per_art = 10, 2
+    n_tracks = n_arts * n_per_art  # Artist 0 owns tracks 0 and 1
+    arts = np.repeat(np.arange(n_arts, dtype=np.int64), n_per_art)
+
+    # Synthetic Wave-3 multi-source track interactions (2 clusters: artists 0..4 and 5..9)
+    t_ptr = [0]
+    t_idx, t_cnt, t_src = [], [], []
+    for u_i in range(60):
+        c = 0 if u_i < 30 else 1
+        pool = np.arange(c * 10, (c + 1) * 10)
+        k = int(rng.integers(4, 7))
+        chosen = rng.choice(pool, size=k, replace=False)
+        t_idx.extend(chosen.tolist())
+        t_cnt.extend(rng.integers(1, 5, size=k).tolist())
+        t_ptr.append(len(t_idx))
+        t_src.append(0)
+
+    def _write_w3_npz(path: Path, a_rows: list[list[tuple[int, int]]]) -> None:
+        a_ptr = [0]
+        a_idx, a_cnt, a_src = [], [], []
+        for row in a_rows:
+            for aid, cnt in row:
+                a_idx.append(aid)
+                a_cnt.append(cnt)
+            a_ptr.append(len(a_idx))
+            a_src.append(0)
+        np.savez(
+            path,
+            t_ptr=np.array(t_ptr, dtype=np.int64),
+            t_idx=np.array(t_idx, dtype=np.int32),
+            t_cnt=np.array(t_cnt, dtype=np.int32),
+            t_source_id=np.array(t_src, dtype=np.int16),
+            track_artist_id=arts,
+            a_ptr=np.array(a_ptr, dtype=np.int64),
+            a_idx=np.array(a_idx, dtype=np.int32),
+            a_cnt=np.array(a_cnt, dtype=np.int32),
+            a_source_id=np.array(a_src, dtype=np.int16),
+            meta_json=np.frombuffer(json.dumps({"format": "wave3_test"}).encode("utf-8"), dtype=np.uint8),
+        )
+
+    # 1. Verify exact dual-feasible RDLAE formula against analytical torch reference (use_artist_graph=False)
+    base_a_rows = [[(a, 2) for a in (0, 1, 2, 3)] for _ in range(25)] + [[(a, 2) for a in (5, 6, 7, 8)] for _ in range(25)]
+    p_a = tmp_path / "w3_a.npz"
+    _write_w3_npz(p_a, base_a_rows)
+
+    lam, xi = 5.0, 0.45
+    res_rdlae = build_lb_rdlae_pairs_and_svd(
+        p_a, ease_l2=lam, prop_alpha=0.0, rdlae_xi=xi, top_k_per_track=15, svd_dim=8, use_artist_graph=False, seed=7
+    )
+    res_ease = build_lb_rdlae_pairs_and_svd(
+        p_a, ease_l2=lam, prop_alpha=0.0, rdlae_xi=0.0, top_k_per_track=15, svd_dim=8, use_artist_graph=False, seed=7
+    )
+    # Build exact reference Gram from the same CSR
+    from scipy import sparse
+
+    u_tot = len(t_ptr) - 1
+    row = np.repeat(np.arange(u_tot, dtype=np.int32), np.diff(t_ptr))
+    X = sparse.csr_matrix((np.log1p(np.array(t_cnt, dtype=np.float32)), (row, np.array(t_idx, dtype=np.int32))), shape=(u_tot, n_tracks))
+    X_n = sparse.diags(1.0 / np.sqrt(np.maximum(np.diff(X.indptr), 1).astype(np.float32))) @ X
+    G = (X_n.T @ X_n).toarray().astype(np.float32)
+    P = torch.cholesky_inverse(torch.linalg.cholesky(torch.from_numpy(G) + lam * torch.eye(n_tracks)))
+    p_diag = P.diagonal().clamp(min=1e-6)
+    s_diag = torch.clamp((1.0 - xi) / p_diag, min=lam)
+    B_ref = (-P * s_diag.unsqueeze(0)).numpy().astype(np.float32)
+    np.fill_diagonal(B_ref, 0.0)
+    B_sym_ref = np.maximum(0.5 * (B_ref + B_ref.T), 0.0)
+    B_sym_ref[arts[:, None] == arts[None, :]] = 0.0
+
+    # Every returned pair weight must match exact dual-feasible B_sym_ref (and differ from naive (1-xi)*B_ease)
+    w_rdlae = {(int(a), int(b)): float(w) for (a, b), w in zip(res_rdlae["pairs"], res_rdlae["weights"])}
+    w_ease = {(int(a), int(b)): float(w) for (a, b), w in zip(res_ease["pairs"], res_ease["weights"])}
+    assert len(w_rdlae) > 0
+    for (i, j), w in w_rdlae.items():
+        assert abs(w - float(B_sym_ref[i, j])) < 1e-4, f"Mismatch on ({i},{j}): got {w}, ref {B_sym_ref[i, j]}"
+    # On sparse tracks where (1-xi)/P_jj < lam, s_diag clamps at lam, so ratio != (1-xi)
+    ratios = [w_rdlae[k] / w_ease[k] for k in w_rdlae if k in w_ease and w_ease[k] > 1e-4]
+    assert max(abs(r - (1.0 - xi)) for r in ratios) > 0.05, "RDLAE did not apply dual-feasible lam clamp!"
+
+    # 2. Artist-graph R6 guard: excluding track 0 (artist 0) MUST exclude artist 0 from a_allow even though sibling track 1 is allowed!
+    p_g1 = tmp_path / "w3_g1.npz"
+    p_g3 = tmp_path / "w3_g3.npz"
+    rows_g1 = [[(0, 5), (1, 2), (2, 2)] for _ in range(20)] + [[(5, 2), (6, 2), (7, 2)] for _ in range(20)]
+    rows_g3 = [[(0, 50000), (1, 2), (2, 2)] for _ in range(20)] + [[(5, 2), (6, 2), (7, 2)] for _ in range(20)]
+    _write_w3_npz(p_g1, rows_g1)
+    _write_w3_npz(p_g3, rows_g3)
+
+    out_g1 = build_lb_rdlae_pairs_and_svd(
+        p_g1, exclude_track_ids={0}, ease_l2=lam, prop_alpha=0.0, rdlae_xi=xi, top_k_per_track=15, svd_dim=8, use_artist_graph=True, artist_graph_weight=0.5, seed=7
+    )
+    out_g3 = build_lb_rdlae_pairs_and_svd(
+        p_g3, exclude_track_ids={0}, ease_l2=lam, prop_alpha=0.0, rdlae_xi=xi, top_k_per_track=15, svd_dim=8, use_artist_graph=True, artist_graph_weight=0.5, seed=7
+    )
+    assert np.array_equal(out_g1["pairs"], out_g3["pairs"])
+    assert np.allclose(out_g1["weights"], out_g3["weights"], atol=1e-6)

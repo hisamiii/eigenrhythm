@@ -17,6 +17,7 @@ from eigenrhythm.bench.phase6g import (
 )
 from eigenrhythm.bench.v2_inductive_eval import fit_whiten_allow_only
 from eigenrhythm.bench.v2_suite import (
+    _decode_chunk_to_stft,
     _decode_chunk_to_wav,
     _pad_short_waveform,
     check_encoder_neural_health,
@@ -428,3 +429,121 @@ def test_audit_bug4_r6_alpha_guard_xval_none_and_strm_padding_mask() -> None:
         o1 = strm(x1, cand_arts=arts_pad)[:, :7]
         o2 = strm(x2, cand_arts=arts_pad)[:, :7]
     assert float((o1 - o2).abs().max().item()) < 1e-5, "Padded cand_arts < 0 leaked into STRM global context!"
+
+
+# ---------------------------------------------------------------------------
+# Adversarial Gate 3d843e45 Regression Tests (Blockers 1 & 2)
+# ---------------------------------------------------------------------------
+
+
+def test_trajectory_delta_unified_onto_cfg_and_v22_zero_init() -> None:
+    """Blocker 1: trajectory_delta controls unify onto self.cfg.use_trajectory_delta for v2.1 and v2.2."""
+    cfg_v21 = _tiny_v2_cfg(with_teacher_heads=False)
+    m21 = EncoderV2Base(cfg_v21).eval()
+    assert not hasattr(m21, "_use_trajectory_delta"), "Split _use_trajectory_delta flag must be removed"
+    assert m21.cfg.use_trajectory_delta is True
+    assert m21.trajectory_delta_enabled is True
+    assert m21.is_trajectory_delta_untrained() is True
+
+    m21.set_trajectory_delta_enabled(False)
+    assert m21.cfg.use_trajectory_delta is False
+    assert m21.trajectory_delta_enabled is False
+
+    m21.set_trajectory_delta_enabled(True)
+    assert m21.cfg.use_trajectory_delta is True
+    m21.disable_trajectory_delta()
+    assert m21.cfg.use_trajectory_delta is False
+    assert m21.trajectory_delta_enabled is False
+    assert float(m21.trajectory_delta[-1].weight.abs().max().item()) == 0.0
+
+    # v2.2-style config (use_trajectory_delta=False -> zero-init output projection)
+    cfg_v22 = _tiny_v2_cfg(with_teacher_heads=False)
+    cfg_v22.use_trajectory_delta = False
+    m22 = EncoderV2Base(cfg_v22).eval()
+    assert m22.trajectory_delta_enabled is False
+    assert m22.is_trajectory_delta_untrained() is True
+    assert float(m22.trajectory_delta[-1].weight.abs().max().item()) == 0.0
+    # Even if re-enabled with zero-init out_lin, is_trajectory_delta_untrained() still detects untrained head
+    m22.set_trajectory_delta_enabled(True)
+    assert m22.is_trajectory_delta_untrained() is True
+
+
+def test_decode_chunk_to_stft_preserves_short_pad_and_contiguous_bands(tmp_path: Path) -> None:
+    """Blocker 1: _decode_chunk_to_stft preserves both short_pad_mode and contiguous_energy_bands."""
+    t_10s = 10 * SAMPLE_RATE
+    t_grid = np.linspace(0.0, 10.0, t_10s, endpoint=False, dtype=np.float32)
+    wav_10s = np.stack(
+        [0.25 * np.sin(2.0 * np.pi * 220.0 * t_grid), 0.25 * np.cos(2.0 * np.pi * 660.0 * t_grid)],
+        axis=0,
+    )
+    p_wav = tmp_path / "chunk_10s_stft.wav"
+    sf.write(str(p_wav), wav_10s.T, SAMPLE_RATE)
+
+    fe_tile_legacy, au_tile = _decode_chunk_to_stft(p_wav, short_pad_mode="tile", contiguous_energy_bands=False)
+    fe_tile_contig, _ = _decode_chunk_to_stft(p_wav, short_pad_mode="tile", contiguous_energy_bands=True)
+    fe_zero_legacy, au_zero = _decode_chunk_to_stft(p_wav, short_pad_mode="zero", contiguous_energy_bands=False)
+
+    assert fe_tile_legacy.shape == fe_tile_contig.shape == fe_zero_legacy.shape
+    assert fe_tile_legacy.shape[0] == 240 and au_tile.shape[1] == 4
+    assert np.isfinite(fe_tile_legacy).all() and np.isfinite(fe_tile_contig).all()
+    # Both knobs genuinely affect the extracted STFT features
+    assert float(np.abs(fe_tile_legacy - fe_tile_contig).max()) > 1e-3
+    assert float(np.abs(au_tile - au_zero).max()) > 1e-3
+
+
+def test_phase8_wave2_audio_corr_penalty_identity_finite_and_penalizes_neg_corr() -> None:
+    """Blocker 2 (wave-3 #10): audio_corr_penalty has finite grads at exact identity and penalizes negative corr."""
+
+    class _TwoDirRanker(torch.nn.Module):
+        def __init__(self, w0: float, w1: float) -> None:
+            super().__init__()
+            self.w0 = torch.nn.Parameter(torch.tensor(float(w0), dtype=torch.float32))
+            self.w1 = torch.nn.Parameter(torch.tensor(float(w1), dtype=torch.float32))
+
+        def forward(self, x: torch.Tensor, cand_arts: torch.Tensor | None = None, extra=None) -> torch.Tensor:
+            del cand_arts, extra
+            return self.w0 * x[:, :, 0] + self.w1 * x[:, :, 1]
+
+    rng = np.random.default_rng(19)
+    U, K, F_dim = 8, 16, 4
+    X = rng.standard_normal((U, K, F_dim)).astype(np.float32)
+    # Exact identity regime: xb[:, :, 0] == pure_aud_tr (previously caused sqrt(0) NaN gradient!)
+    PA = X[:, :, 0].copy()
+    Y = np.zeros((U, K), dtype=np.float32)
+    Y[:, :2] = 1.0
+    A = np.tile(np.arange(K, dtype=np.int64), (U, 1))
+
+    # 1. Exact identity (w0=1.0, w1=0.0 => logits == xb0 == PA, corr=+1.0 > 0.05): finite grads & zero corr penalty
+    m_id_pen, _ = train_stage2_ranker(
+        _TwoDirRanker(1.0, 0.0), X, Y, A, pure_aud_tr=PA,
+        cf_dropout_prob=0.0, audio_corr_penalty=5.0, audio_corr_floor=0.05,
+        epochs=1, batch_size=U, lr=1e-2, weight_decay=0.0, seed=7, device="cpu",
+    )
+    m_id_no, _ = train_stage2_ranker(
+        _TwoDirRanker(1.0, 0.0), X, Y, A, pure_aud_tr=PA,
+        cf_dropout_prob=0.0, audio_corr_penalty=0.0, audio_corr_floor=0.05,
+        epochs=1, batch_size=U, lr=1e-2, weight_decay=0.0, seed=7, device="cpu",
+    )
+    w0_id_pen, w1_id_pen = float(m_id_pen.w0.item()), float(m_id_pen.w1.item())
+    w0_id_no, w1_id_no = float(m_id_no.w0.item()), float(m_id_no.w1.item())
+    assert np.isfinite(w0_id_pen) and np.isfinite(w1_id_pen)
+    assert abs(w0_id_pen - w0_id_no) < 1e-6 and abs(w1_id_pen - w1_id_no) < 1e-6
+
+    # 2. Anti-audio targets (positives at lowest PA): penalty=0 pushes w0 negative, while audio_corr_penalty=5.0 pushes w0 strictly higher!
+    Y_anti = np.zeros((U, K), dtype=np.float32)
+    for ui in range(U):
+        Y_anti[ui, np.argsort(PA[ui])[:2]] = 1.0
+    m_neg_pen, _ = train_stage2_ranker(
+        _TwoDirRanker(-0.5, 1.0), X, Y_anti, A, pure_aud_tr=PA,
+        cf_dropout_prob=0.0, audio_corr_penalty=5.0, audio_corr_floor=0.05,
+        epochs=3, batch_size=U, lr=5e-2, weight_decay=0.0, seed=7, device="cpu",
+    )
+    m_neg_no, _ = train_stage2_ranker(
+        _TwoDirRanker(-0.5, 1.0), X, Y_anti, A, pure_aud_tr=PA,
+        cf_dropout_prob=0.0, audio_corr_penalty=0.0, audio_corr_floor=0.05,
+        epochs=3, batch_size=U, lr=5e-2, weight_decay=0.0, seed=7, device="cpu",
+    )
+    w0_neg_pen = float(m_neg_pen.w0.item())
+    w0_neg_no = float(m_neg_no.w0.item())
+    assert np.isfinite(w0_neg_pen)
+    assert w0_neg_pen > w0_neg_no + 1e-2, f"Negative audio corr was not penalized upward: pen={w0_neg_pen} vs no={w0_neg_no}"

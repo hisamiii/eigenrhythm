@@ -36,6 +36,19 @@ CHUNK_SAMPLES = SAMPLE_RATE * CHUNK_SECONDS  # 360,000
 HOP_LENGTH = 250  # 10.417 ms -> 96 Hz -> exact 1,440 frames per 15s chunk
 FUSED_N_FFT = 2048
 
+LEGACY_ENERGY_BAND_DEFS: tuple[tuple[float, float | None], ...] = (
+    (20.0, 120.0),
+    (120.0, 350.0),
+    (350.0, 2500.0),
+    (4000.0, None),
+)
+CONTIGUOUS_ENERGY_BAND_DEFS: tuple[tuple[float, float | None], ...] = (
+    (20.0, 120.0),
+    (120.0, 350.0),
+    (350.0, 4000.0),
+    (4000.0, None),
+)
+
 
 def _hz_to_mel(hz: torch.Tensor) -> torch.Tensor:
     return 2595.0 * torch.log10(1.0 + hz / 700.0)
@@ -141,6 +154,7 @@ class StereoMultiResFrontend(nn.Module):
         n_energy_feats: int = 12,
         normalize_loudness: bool = True,
         target_rms: float = 0.1,
+        contiguous_energy_bands: bool = False,
         # Deprecated kwargs accepted gracefully for backward compatibility
         n_fft_short: int | None = None,
         n_fft_long: int | None = None,
@@ -155,6 +169,7 @@ class StereoMultiResFrontend(nn.Module):
         self.n_energy_feats = int(n_energy_feats)
         self.normalize_loudness = bool(normalize_loudness)
         self.target_rms = float(target_rms)
+        self.contiguous_energy_bands = bool(contiguous_energy_bands)
         self.out_channels = self.n_mels_mid + self.n_mels_side + self.n_cqt_bins + self.n_energy_feats
 
         self.register_buffer("window", torch.hann_window(self.n_fft), persistent=False)
@@ -163,13 +178,20 @@ class StereoMultiResFrontend(nn.Module):
         mel_side_fb = build_mel_filterbank(self.sample_rate, self.n_fft, self.n_mels_side, f_min=40.0)
         cqt_fb = build_cqt_logfreq_filterbank(self.sample_rate, self.n_fft, self.n_cqt_bins)
 
-        # 4-band frequency masks at n_fft=2048 (sub <120Hz, bass 120-350Hz, mid 350-2.5k, air >4k)
+        # 4-band frequency masks at n_fft=2048:
+        #   - contiguous (v2.2+): sub 20-120Hz, bass 120-350Hz, mid 350-4000Hz, air 4000Hz-nyq (zero 2.5-4kHz gap!)
+        #   - legacy (v1/v2.1):   sub 20-120Hz, bass 120-350Hz, mid 350-2500Hz, air 4000Hz-nyq (checkpoint compat)
         n_bins = self.n_fft // 2 + 1
-        freqs = torch.linspace(0.0, self.sample_rate / 2.0, n_bins)
-        band_defs = [(20.0, 120.0), (120.0, 350.0), (350.0, 2500.0), (4000.0, self.sample_rate / 2.0)]
+        nyq = self.sample_rate / 2.0
+        freqs = torch.linspace(0.0, nyq, n_bins)
+        raw_defs = CONTIGUOUS_ENERGY_BAND_DEFS if self.contiguous_energy_bands else LEGACY_ENERGY_BAND_DEFS
         band_mat = torch.zeros((n_bins, 4), dtype=torch.float32)
-        for bi, (lo, hi) in enumerate(band_defs):
-            mask = (freqs >= lo) & (freqs <= hi)
+        for bi, (lo, hi_opt) in enumerate(raw_defs):
+            hi = nyq if hi_opt is None else float(hi_opt)
+            if self.contiguous_energy_bands and bi < len(raw_defs) - 1:
+                mask = (freqs >= lo) & (freqs < hi)
+            else:
+                mask = (freqs >= lo) & (freqs <= hi)
             w = mask.float()
             band_mat[:, bi] = w / torch.clamp(w.sum(), min=1.0)
 
@@ -356,6 +378,7 @@ def _cached_numpy_frontend_tables(
     n_mels_mid: int,
     n_mels_side: int,
     n_cqt_bins: int,
+    contiguous_energy_bands: bool = False,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Build and cache float32 Hann window + fused DSP filterbanks identical to `StereoMultiResFrontend`."""
     window = torch.hann_window(n_fft).numpy().astype(np.float32)
@@ -364,11 +387,16 @@ def _cached_numpy_frontend_tables(
     cqt_fb = build_cqt_logfreq_filterbank(sample_rate, n_fft, n_cqt_bins).numpy()
 
     n_bins = n_fft // 2 + 1
-    freqs = np.linspace(0.0, sample_rate / 2.0, n_bins, dtype=np.float32)
-    band_defs = [(20.0, 120.0), (120.0, 350.0), (350.0, 2500.0), (4000.0, sample_rate / 2.0)]
+    nyq = sample_rate / 2.0
+    freqs = np.linspace(0.0, nyq, n_bins, dtype=np.float32)
+    raw_defs = CONTIGUOUS_ENERGY_BAND_DEFS if contiguous_energy_bands else LEGACY_ENERGY_BAND_DEFS
     band_mat = np.zeros((n_bins, 4), dtype=np.float32)
-    for bi, (lo, hi) in enumerate(band_defs):
-        w = ((freqs >= lo) & (freqs <= hi)).astype(np.float32)
+    for bi, (lo, hi_opt) in enumerate(raw_defs):
+        hi = nyq if hi_opt is None else float(hi_opt)
+        if contiguous_energy_bands and bi < len(raw_defs) - 1:
+            w = ((freqs >= lo) & (freqs < hi)).astype(np.float32)
+        else:
+            w = ((freqs >= lo) & (freqs <= hi)).astype(np.float32)
         band_mat[:, bi] = w / max(float(w.sum()), 1.0)
 
     mid_proj_fb = np.ascontiguousarray(np.concatenate([mel_mid_fb, cqt_fb, band_mat], axis=1), dtype=np.float32)
@@ -412,6 +440,7 @@ def extract_stft_features_numpy(
     n_cqt_bins: int = 84,
     normalize_loudness: bool = True,
     target_rms: float = 0.1,
+    contiguous_energy_bands: bool = False,
     fft_workers: int = 1,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Fast PocketFFT (`scipy.fft.rfft`) stereo acoustic front-end matching `StereoMultiResFrontend` (`cos > 0.99999`).
@@ -451,7 +480,12 @@ def extract_stft_features_numpy(
     side = 0.5 * (left - right)
 
     window, mid_proj_fb, mel_side_fb = _cached_numpy_frontend_tables(
-        int(sample_rate), int(n_fft), int(n_mels_mid), int(n_mels_side), int(n_cqt_bins)
+        int(sample_rate),
+        int(n_fft),
+        int(n_mels_mid),
+        int(n_mels_side),
+        int(n_cqt_bins),
+        bool(contiguous_energy_bands),
     )
 
     pad_total = n_fft - hop_length
@@ -534,9 +568,14 @@ def extract_stft_features_numpy(
     aux_stats = np.stack([aux_log_rms, crest_norm, flux, stereo_width], axis=-1).astype(np.float32)
 
     def _ln_last(arr: np.ndarray) -> np.ndarray:
-        m = arr.mean(axis=-1, keepdims=True)
-        v = np.mean((arr - m) ** 2, axis=-1, keepdims=True)
-        return ((arr - m) / np.sqrt(v + 1e-5)).astype(np.float32)
+        arr64 = np.asarray(arr, dtype=np.float64)
+        m = arr64.mean(axis=-1, keepdims=True)
+        diff = arr64 - m
+        v = np.mean(diff * diff, axis=-1, keepdims=True)
+        # Zero-variance guard prevents FP32/FP64 mean dust on silent/zero-padded frames from being
+        # amplified by downstream RMSNorm layers in ONNX serving graphs.
+        out = np.where(v > 1e-12, diff / np.sqrt(v + 1e-5), 0.0)
+        return out.astype(np.float32)
 
     # Independent per-block standardization + smooth mono zero-gating of side_mel (exact PyTorch match)
     mid_mel_n = _ln_last(mid_mel)

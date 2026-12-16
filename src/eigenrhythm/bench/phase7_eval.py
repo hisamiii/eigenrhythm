@@ -753,8 +753,12 @@ def run_bench_p6_suite(data_root: Path, *, seed: int = 7) -> dict[str, Any]:
     aux_cat = precompute_catalog_setrank_aux(views_rr, arts)
     aux_cat_r = precompute_catalog_setrank_aux(views_rr_r, arts)
 
-    X_tr_m, Y_tr_m, C_tr_m = _build_setrank_dataset_chunked(tr_users_m, views_rr, prec_m_256, arts, cfg_v3, top_k=top_k, use_art_coh_base=True, chunk_size=1000)
-    X_tr_r, Y_tr_r, C_tr_r = _build_setrank_dataset_chunked(tr_users_r, views_rr_r, prec_r_256, arts, cfg_v3, top_k=top_k, use_art_coh_base=True, exclude_track_ids=held_r6_set, chunk_size=1000)
+    X_tr_m, Y_tr_m, A_tr_m, C_tr_m = _build_setrank_dataset_chunked(
+        tr_users_m, views_rr, prec_m_256, arts, cfg_v3, top_k=top_k, use_art_coh_base=True, chunk_size=1000, return_track_indices=True
+    )
+    X_tr_r, Y_tr_r, A_tr_r, C_tr_r = _build_setrank_dataset_chunked(
+        tr_users_r, views_rr_r, prec_r_256, arts, cfg_v3, top_k=top_k, use_art_coh_base=True, exclude_track_ids=held_r6_set, chunk_size=1000, return_track_indices=True
+    )
 
     def _cands_for(u_list: list[dict], sc: np.ndarray, sr: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         cc, rc = [], []
@@ -772,7 +776,7 @@ def run_bench_p6_suite(data_root: Path, *, seed: int = 7) -> dict[str, Any]:
     X_er, _, _ = build_setrank_features(r6_train_items, [e_rc[i] for i in range(len(e_rc))], s1_r_256, views_rr_r, arts, precs=prec_r_256, v3_cfg=cfg_v3, include_artist_features=True, catalog_aux=aux_cat_r)
 
     n_other_all = np.array([int((arts == a).sum()) - 1 for a in arts], dtype=np.float32)
-    tr_depth = np.log1p(n_other_all[np.asarray(C_tr_m, dtype=np.int64)]).ravel()
+    tr_depth = np.log1p(n_other_all[np.maximum(np.asarray(C_tr_m, dtype=np.int64), 0)]).ravel()
     tr_depth_z = (tr_depth - tr_depth.mean()) / (tr_depth.std() + 1e-8)
     drop_depth_cols = [
         fi for fi in range(X_tr_m.shape[-1])
@@ -788,7 +792,6 @@ def run_bench_p6_suite(data_root: Path, *, seed: int = 7) -> dict[str, Any]:
         y_vc[ui] = np.isin(v_cc[ui], list(u["c_test_tracks"])).astype(np.float32)
         y_vr[ui] = np.isin(v_rc[ui], list(u["r6_test_tracks"])).astype(np.float32)
 
-    A_tr_m, A_tr_r = arts[np.asarray(C_tr_m, dtype=np.int64)], arts[np.asarray(C_tr_r, dtype=np.int64)]
     A_vc, A_vr, A_ec, A_er = arts[v_cc], arts[v_rc], arts[e_cc], arts[e_rc]
     F_dim = int(X_tr_m.shape[-1])
 
@@ -811,7 +814,7 @@ def run_bench_p6_suite(data_root: Path, *, seed: int = 7) -> dict[str, Any]:
     v_pred_c = strm_m.score({"X": X_vc, "cand_arts": A_vc})
     v_pred_r = strm_r.score({"X": X_vr, "cand_arts": A_vr})
     alpha_c, _ = _tune_splice_alpha_internal(val_c_256, [v_cc[i] for i in range(len(v_cc))], v_pred_c, val_users, arts, is_r6=False)
-    alpha_r, _ = _tune_splice_alpha_internal(val_r_256, [v_rc[i] for i in range(len(v_rc))], v_pred_r, val_users, arts, is_r6=True)
+    alpha_r, _ = _tune_splice_alpha_internal(val_r_256, [v_rc[i] for i in range(len(v_rc))], v_pred_r, val_users, arts, is_r6=True, held_r6_indices=held_r6)
 
     e_pred_c = strm_m.score({"X": X_ec, "cand_arts": A_ec})
     e_pred_r = strm_r.score({"X": X_er, "cand_arts": A_er})

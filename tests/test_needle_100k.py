@@ -394,3 +394,87 @@ def test_csls_and_bits_per_play_sanity() -> None:
         },
         n_items=40,
     )["mert_s"].shape[0] == 40
+
+
+def test_needle_metrics_seeded_random_tie_breaking_eliminates_index_bias() -> None:
+    """Audit #11 (Wave-2 probe 3D): constant scorer must not get index-order rank inflation for [0, n_base)."""
+    n_base = 500
+    n_total = 5000
+    n_users = 200
+    rng = np.random.default_rng(77)
+    seen = [np.empty(0, dtype=np.int64) for _ in range(n_users)]
+    # All needles sit strictly in base catalog prefix [0, n_base) ahead of distractors [n_base, n_total)
+    targets = [set(rng.choice(n_base, size=5, replace=False).tolist()) for _ in range(n_users)]
+
+    zero_scores = np.zeros((n_users, n_total), dtype=np.float32)
+    rand_scores = rng.standard_normal((n_users, n_total)).astype(np.float32)
+
+    m_zero_a = compute_needle_metrics(zero_scores, seen, targets, seed=42)
+    m_zero_b = compute_needle_metrics(zero_scores, seen, targets, seed=42)
+    m_zero_c = compute_needle_metrics(zero_scores, seen, targets, seed=99)
+    m_rand = compute_needle_metrics(rand_scores, seen, targets, seed=42)
+
+    # Deterministic for identical seed, distinct for different seed
+    assert m_zero_a["median_best_needle_rank"] == m_zero_b["median_best_needle_rank"]
+    assert m_zero_a["mean_best_needle_rank"] != m_zero_c["mean_best_needle_rank"]
+
+    # Expected median best rank of 5 uniform draws from 5000 is ~645 (old index-order bug gave ~65!).
+    assert m_zero_a["median_best_needle_rank"] > 350.0
+    assert abs(m_zero_a["median_best_needle_rank"] - m_rand["median_best_needle_rank"]) < 300.0
+    # Expected median all-needle rank is ~2500 (old bug gave ~250!)
+    assert 2000.0 < m_zero_a["median_all_needle_rank"] < 3000.0
+
+
+def test_empty_artist_distractors_fail_closed_in_filter_and_gate1() -> None:
+    """Audit #11: empty/whitespace artist distractors must be dropped and rejected by Gate 1."""
+    base = [TrackRecord("bench_p6", "track:1", "Radiohead", "Creep")]
+    candidates = [
+        TrackRecord("mtt", "clip:1", "", "Unknown Track"),
+        TrackRecord("mtt", "clip:2", "   ", "Blank Artist"),
+        TrackRecord("mtt", "clip:3", "Boards of Canada", "Roygbiv"),
+    ]
+    kept, audit = filter_clean_distractors(base, candidates)
+    assert kept == [2]
+    assert audit["dropped_empty_artist"] == 2
+
+    # Direct Gate 1 check must fail closed on empty-artist distractor
+    with pytest.raises(HardGateViolation):
+        assert_needle_zero_leakage(base, [candidates[0]])
+    with pytest.raises(HardGateViolation):
+        assert_needle_zero_leakage(base, [candidates[1]])
+
+
+def test_inductive_haystack_views_and_queries_invariant_to_distractors() -> None:
+    """Audit #11: fitting PCA, CSLS, and c_bg strictly on fit_n/bg_n eliminates transductive distractor leakage."""
+    from eigenrhythm.bench.needle_100k import solve_user_queries
+
+    rng = np.random.default_rng(101)
+    n_base = 50
+    n_total = 120
+    pool = {
+        "mulan_emb": rng.standard_normal((n_total, 64)).astype(np.float32),
+        "clap2_emb": rng.standard_normal((n_total, 64)).astype(np.float32),
+        "stream_mix": rng.standard_normal((n_total, 32)).astype(np.float32),
+        "stream_stems": rng.standard_normal((n_total, 64)).astype(np.float32),
+        "mert_emb": rng.standard_normal((n_total, 64)).astype(np.float32),
+        "cf_d64": rng.standard_normal((n_total, 64)).astype(np.float32),
+        "cf_d256": rng.standard_normal((n_total, 64)).astype(np.float32),
+    }
+    # Inject a strongly skewed distractor distribution in [n_base:n_total)
+    for k in pool:
+        pool[k][n_base:] = pool[k][n_base:] * 0.1 + 10.0
+
+    v_base = build_haystack_views(pool, n_items=n_base, fit_n=n_base, seed=7)
+    v_full = build_haystack_views(pool, n_items=n_total, fit_n=n_base, seed=7)
+
+    for key in ("mu_s", "r_mu_s", "clap2_s", "r_clap2_s", "omar_w", "r_omar_w", "stems_w", "r_stems_w", "mert_s", "r_mert_s", "cf_d64", "r_cf_d64", "cf_d256", "r_cf_d256"):
+        assert np.allclose(v_full[key][:n_base], v_base[key], atol=1e-5), f"transductive leak in {key}"
+
+    users = [
+        (np.array([0, 5, 10, 15], dtype=np.int64), np.ones(4, dtype=np.float32)),
+        (np.array([2, 8, 20, 35], dtype=np.int64), np.array([1.0, 2.0, 1.5, 0.5], dtype=np.float32)),
+    ]
+    wr_b, qc_b = solve_user_queries(v_base["mu_s"], users, bg_n=n_base)
+    wr_f, qc_f = solve_user_queries(v_full["mu_s"], users, bg_n=n_base)
+    assert np.allclose(wr_f, wr_b, atol=1e-5)
+    assert np.allclose(qc_f, qc_b, atol=1e-5)

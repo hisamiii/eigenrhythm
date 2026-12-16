@@ -33,6 +33,7 @@ import logging
 import shlex
 import tempfile
 import time
+import uuid
 from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -53,8 +54,7 @@ from scripts.extract_w3_teachers_colab import (
     SUPPORTED_TPUS,
     AcceleratorSpec,
     _REPO_ROOT,
-    _build_foreground_exec_code as _build_generic_foreground_exec_code,
-    _colab_exec_foreground_stream,
+    _colab_exec_foreground_stream as _base_colab_exec_foreground_stream,
     build_w3_payload_tarball,
     resolve_hf_token_file,
     snipe_colab_gpu,
@@ -109,9 +109,16 @@ class TrainColabConfig:
     stage2_ema_init: bool = True
     preflight_seconds: float = 30.0
     min_mfu_pct: float = 40.0
+    ckpt_every_steps: int = 1000
     resume_from: str | None = None
+    ram_slab_mode: str = "auto"
+    ram_slab_k: int = 6
+    ram_slab_active: int = 3
+    ram_slab_swap_steps: int = 1000
+    grad_checkpoint: bool = False
     skip_bootstrap: bool = False
     heartbeat_interval_s: float = HEARTBEAT_INTERVAL_S
+    max_stream_reconnects: int = 8
 
     def __post_init__(self) -> None:
         self.version = _normalize_version(self.version)
@@ -125,8 +132,8 @@ class TrainColabConfig:
         if self.grad_accum is not None and int(self.grad_accum) <= 0:
             self.grad_accum = None
         self.device = (self.device or "auto").strip().lower()
-        if self.device not in ("auto", "cuda", "xla", "cpu"):
-            raise ValueError(f"Unsupported device {self.device!r}; expected 'auto', 'cuda', 'xla', or 'cpu'")
+        if self.device not in ("auto", "cuda", "tpu", "xla", "cpu"):
+            raise ValueError(f"Unsupported device {self.device!r}; expected 'auto', 'cuda', 'tpu', 'xla', or 'cpu'")
         if self.tpu is not None:
             tpu_norm = str(self.tpu).strip().upper()
             if tpu_norm.startswith("TPU:"):
@@ -136,7 +143,7 @@ class TrainColabConfig:
             self.tpu = tpu_norm
             self.snipe_gpus = (tpu_norm,)
             if self.device == "auto":
-                self.device = "xla"
+                self.device = "tpu"
             if self.use_fp8:
                 log.warning("Disabling --use-fp8 on TPU %s (native BF16 MXUs)", tpu_norm)
                 self.use_fp8 = False
@@ -150,6 +157,7 @@ class TrainColabConfig:
             "hf_ckpt_prefix": "wave3_v22_checkpoints",
             "batch_size": None,
             "steps_stage2": 16_000,
+            "unmasked_tail_frac": 0.08,
             "stage2_frozen_cache": True,
             "stage2_val_frac": 0.08,
             "stage2_lr_schedule": "cosine",
@@ -181,7 +189,7 @@ def _validate_hf_ckpt_prefix(version: str | None, hf_ckpt_prefix: str | None) ->
     return norm
 
 
-def _build_remote_train_script(dcfg: TrainColabConfig) -> str:
+def _build_remote_train_script(dcfg: TrainColabConfig, *, run_id: str | None = None) -> str:
     ver = _normalize_version(dcfg.version)
     ckpt_prefix = _validate_hf_ckpt_prefix(ver, dcfg.hf_ckpt_prefix)
     qk_flag = "--use-qk-norm" if dcfg.use_qk_norm else "--no-qk-norm"
@@ -239,18 +247,41 @@ def _build_remote_train_script(dcfg: TrainColabConfig) -> str:
         worker_args.append("  --no-stage2-ema-init")
     if dcfg.resume_from:
         worker_args.append(f'  --resume-from "{dcfg.resume_from}"')
+    if int(dcfg.ckpt_every_steps) != 1000:
+        worker_args.append(f"  --ckpt-every-steps {int(dcfg.ckpt_every_steps)}")
+    if dcfg.ram_slab_mode and dcfg.ram_slab_mode != "auto":
+        worker_args.append(f'  --ram-slab-mode "{dcfg.ram_slab_mode}"')
+    if int(dcfg.ram_slab_k) != 6:
+        worker_args.append(f"  --ram-slab-k {int(dcfg.ram_slab_k)}")
+    if int(dcfg.ram_slab_active) != 3:
+        worker_args.append(f"  --ram-slab-active {int(dcfg.ram_slab_active)}")
+    if int(dcfg.ram_slab_swap_steps) != 1000:
+        worker_args.append(f"  --ram-slab-swap-steps {int(dcfg.ram_slab_swap_steps)}")
     if dcfg.use_fp8:
         worker_args.append("  --use-fp8")
+    if dcfg.grad_checkpoint:
+        worker_args.append("  --grad-checkpoint")
     worker_cmd = f'python3 -u "{REMOTE}/scripts/w3_train_worker.py" \\\n' + " \\\n".join(worker_args)
 
+    rid = str(run_id or "").strip()
+    status_prefix = f"{rid}:" if rid else ""
     return f"""#!/usr/bin/env bash
 set -euo pipefail
 STATUS_FILE="{REMOTE}/w3_train_status"
-rm -f "$STATUS_FILE"
+RUN_ID={shlex.quote(rid)}
+write_status_atomic() {{
+  local msg="$1"
+  if [[ -n "$RUN_ID" ]]; then
+    printf '%s:%s\\n' "$RUN_ID" "$msg" > "$STATUS_FILE.tmp" && mv -f "$STATUS_FILE.tmp" "$STATUS_FILE"
+  else
+    printf '%s\\n' "$msg" > "$STATUS_FILE.tmp" && mv -f "$STATUS_FILE.tmp" "$STATUS_FILE"
+  fi
+}}
+rm -f "$STATUS_FILE" "$STATUS_FILE.tmp"
 write_fail_status() {{
   local rc=$?
-  if [[ ! -f "$STATUS_FILE" ]]; then
-    echo "FAILED: rc=$rc" > "$STATUS_FILE"
+  if [[ ! -f "$STATUS_FILE" ]] || {{ [[ -n "$RUN_ID" ]] && ! grep -q "^${{RUN_ID}}:" "$STATUS_FILE" 2>/dev/null; }}; then
+    write_status_atomic "FAILED: rc=$rc"
   fi
 }}
 trap write_fail_status EXIT
@@ -269,21 +300,360 @@ fi
 echo "=== Free disk check ({REMOTE}) before DiskFrontendMmapCache ==="
 df -h "{REMOTE}"
 AVAIL_GB=$(df -Pk "{REMOTE}" | awk 'NR==2 {{printf "%.1f", $4/1048576}}')
-echo "PREFLIGHT_DISK::free_gb=${{AVAIL_GB}} path={REMOTE}"
+echo "PREFLIGHT_DISK::free_gb=${{AVAIL_GB}} path={REMOTE} run_id={status_prefix or 'none'}"
 {boot_block}{worker_cmd}
-echo "OK" > "$STATUS_FILE"
+write_status_atomic "OK"
 """
 
 
-def _build_foreground_exec_code(heartbeat_s: float = HEARTBEAT_INTERVAL_S) -> str:
-    """Build foreground Jupyter-kernel runner code for training (NEVER detached; <=60s heartbeats)."""
-    return _build_generic_foreground_exec_code(
-        heartbeat_s=heartbeat_s,
-        launcher_script=f"{REMOTE}/launch_w3_train.sh",
-        status_file=f"{REMOTE}/w3_train_status",
-        pid_file=f"{REMOTE}/w3_train.pid",
-        log_file=f"{REMOTE}/w3_train.log",
+def _build_foreground_exec_code(
+    heartbeat_s: float = HEARTBEAT_INTERVAL_S,
+    *,
+    max_cell_s: float = 1800.0,
+    run_id: str | None = None,
+) -> str:
+    """Build foreground Jupyter-kernel runner code for training (NEVER detached; <=60s heartbeats).
+
+    Bounds each Jupyter cell slice to `max_cell_s` (default 30m, well under Colab's ~99m websocket
+    drop) so the kernel emits `ALIVE::pid=...` and hands off cleanly to `_build_reattach_exec_code`
+    without queueing a reattach cell behind a permanently blocked `while not eof:` loop.
+    """
+    hb = max(5.0, min(float(heartbeat_s), float(MAX_HEARTBEAT_INTERVAL_S)))
+    mc = max(60.0, float(max_cell_s))
+    rid = str(run_id or "").strip()
+    launcher_script = f"{REMOTE}/launch_w3_train.sh"
+    status_file = f"{REMOTE}/w3_train_status"
+    pid_file = f"{REMOTE}/w3_train.pid"
+    log_file = f"{REMOTE}/w3_train.log"
+    return (
+        "import os, pathlib, subprocess, time\n"
+        f"sf = pathlib.Path({status_file!r})\n"
+        f"pf = pathlib.Path({pid_file!r})\n"
+        f"lf = pathlib.Path({log_file!r})\n"
+        f"run_id = {rid!r}\n"
+        "def _read_status():\n"
+        "    if not sf.exists():\n"
+        "        return None\n"
+        "    try:\n"
+        "        raw = sf.read_text(encoding='utf-8').strip()\n"
+        "    except OSError:\n"
+        "        return None\n"
+        "    if not raw:\n"
+        "        return None\n"
+        "    if run_id:\n"
+        "        pref = run_id + ':'\n"
+        "        if not raw.startswith(pref):\n"
+        "            return None\n"
+        "        return raw[len(pref):].strip()\n"
+        "    return raw\n"
+        "sf.unlink(missing_ok=True)\n"
+        "pf.unlink(missing_ok=True)\n"
+        "log_fh = lf.open('w', encoding='utf-8', buffering=1)\n"
+        f"proc = subprocess.Popen(['bash', {launcher_script!r}], "
+        "stdout=log_fh, stderr=subprocess.STDOUT)\n"
+        "log_fh.close()\n"
+        "pf_tmp = pf.with_name(pf.name + '.tmp')\n"
+        "pf_tmp.write_text((f'{run_id}:{proc.pid}' if run_id else str(proc.pid)), encoding='utf-8')\n"
+        "os.replace(pf_tmp, pf)\n"
+        "print(f'FG_STARTED pid={proc.pid}' + (f' run_id={run_id}' if run_id else ''), flush=True)\n"
+        "t0 = time.monotonic()\n"
+        "last_emit = t0\n"
+        "pos = 0\n"
+        "def _drain(cur_pos):\n"
+        "    if not lf.exists():\n"
+        "        return cur_pos, False\n"
+        "    emitted = False\n"
+        "    try:\n"
+        "        with lf.open('r', encoding='utf-8', errors='replace') as fh:\n"
+        "            fh.seek(cur_pos)\n"
+        "            for ln in fh:\n"
+        "                s = ln.rstrip('\\r\\n')\n"
+        "                if s.strip():\n"
+        "                    print('LOG::' + s[:400], flush=True)\n"
+        "                    emitted = True\n"
+        "            cur_pos = fh.tell()\n"
+        "    except OSError:\n"
+        "        pass\n"
+        "    return cur_pos, emitted\n"
+        "handed_off = False\n"
+        "while True:\n"
+        "    pos, emitted = _drain(pos)\n"
+        "    now = time.monotonic()\n"
+        "    if emitted:\n"
+        "        last_emit = now\n"
+        "    rc = proc.poll()\n"
+        "    st = _read_status()\n"
+        "    if rc is not None or st is not None:\n"
+        "        pos, _ = _drain(pos)\n"
+        "        break\n"
+        f"    if now - t0 >= {mc:.1f}:\n"
+        "        el = int(now - t0)\n"
+        "        print(f'ALIVE::pid={proc.pid} elapsed={el}s', flush=True)\n"
+        "        handed_off = True\n"
+        "        break\n"
+        f"    if now - last_emit >= {hb:.1f}:\n"
+        "        el = int(now - t0)\n"
+        "        print(f'HEARTBEAT::alive pid={proc.pid} elapsed={el}s', flush=True)\n"
+        "        last_emit = now\n"
+        "    time.sleep(1.0)\n"
+        "if not handed_off:\n"
+        "    rc = proc.wait()\n"
+        "    pos, _ = _drain(pos)\n"
+        "    st = _read_status()\n"
+        "    if st is not None:\n"
+        "        print('STATUS::' + st, flush=True)\n"
+        "    elif rc == 0:\n"
+        "        print('STATUS::OK', flush=True)\n"
+        "    else:\n"
+        "        print(f'STATUS::FAILED rc={rc}', flush=True)\n"
     )
+
+
+def _build_reattach_exec_code(
+    heartbeat_s: float = HEARTBEAT_INTERVAL_S,
+    *,
+    status_file: str = f"{REMOTE}/w3_train_status",
+    pid_file: str = f"{REMOTE}/w3_train.pid",
+    log_file: str = f"{REMOTE}/w3_train.log",
+    tail_bytes: int = 4096,
+    max_cell_s: float = 1800.0,
+    run_id: str | None = None,
+) -> str:
+    """Build foreground BUSY-kernel reattach code after a websocket drop/EOF or cell-slice handoff.
+
+    Keeps the Jupyter kernel continuously BUSY while tailing `w3_train.log` and emitting <=60s
+    flushed `HEARTBEAT::alive` markers for the live remote training PID so Colab never reaps the VM.
+    Always drains remaining `w3_train.log` lines BEFORE checking status and returning.
+    """
+    hb = max(5.0, min(float(heartbeat_s), float(MAX_HEARTBEAT_INTERVAL_S)))
+    tb = max(0, int(tail_bytes))
+    mc = max(60.0, float(max_cell_s))
+    rid = str(run_id or "").strip()
+    return (
+        "import os, pathlib, time\n"
+        f"sf = pathlib.Path({status_file!r})\n"
+        f"pf = pathlib.Path({pid_file!r})\n"
+        f"lf = pathlib.Path({log_file!r})\n"
+        f"run_id = {rid!r}\n"
+        "def _read_status():\n"
+        "    if not sf.exists():\n"
+        "        return None\n"
+        "    try:\n"
+        "        raw = sf.read_text(encoding='utf-8').strip()\n"
+        "    except OSError:\n"
+        "        return None\n"
+        "    if not raw:\n"
+        "        return None\n"
+        "    if run_id:\n"
+        "        pref = run_id + ':'\n"
+        "        if not raw.startswith(pref):\n"
+        "            return None\n"
+        "        return raw[len(pref):].strip()\n"
+        "    return raw\n"
+        "def _read_pid():\n"
+        "    if not pf.exists():\n"
+        "        return None\n"
+        "    try:\n"
+        "        raw = pf.read_text(encoding='utf-8').strip()\n"
+        "        if run_id:\n"
+        "            pref = run_id + ':'\n"
+        "            if not raw.startswith(pref):\n"
+        "                return None\n"
+        "            raw = raw[len(pref):].strip()\n"
+        "        elif ':' in raw:\n"
+        "            raw = raw.rsplit(':', 1)[-1].strip()\n"
+        "        return int(raw)\n"
+        "    except Exception:\n"
+        "        return None\n"
+        "def _pid_alive(p):\n"
+        "    if p is None or p <= 0:\n"
+        "        return False\n"
+        "    try:\n"
+        "        os.kill(p, 0)\n"
+        "    except OSError:\n"
+        "        return False\n"
+        "    try:\n"
+        "        st = pathlib.Path(f'/proc/{p}/stat').read_text(encoding='utf-8')\n"
+        "        rp = st.rfind(')')\n"
+        "        if rp >= 0 and st[rp + 2 : rp + 3] == 'Z':\n"
+        "            return False\n"
+        "    except OSError:\n"
+        "        pass\n"
+        "    return True\n"
+        "def _init_log_pos():\n"
+        "    if not lf.exists():\n"
+        "        return 0\n"
+        "    try:\n"
+        "        sz = lf.stat().st_size\n"
+        f"        return max(0, sz - {tb})\n"
+        "    except OSError:\n"
+        "        return 0\n"
+        "def _drain(cur_pos):\n"
+        "    if not lf.exists():\n"
+        "        return cur_pos, False\n"
+        "    emitted = False\n"
+        "    try:\n"
+        "        with lf.open('r', encoding='utf-8', errors='replace') as fh:\n"
+        "            fh.seek(cur_pos)\n"
+        "            for ln in fh:\n"
+        "                s = ln.rstrip('\\r\\n')\n"
+        "                if s.strip():\n"
+        "                    print('LOG::' + s[:400], flush=True)\n"
+        "                    emitted = True\n"
+        "            cur_pos = fh.tell()\n"
+        "    except OSError:\n"
+        "        pass\n"
+        "    return cur_pos, emitted\n"
+        "pos = _init_log_pos()\n"
+        "st0 = _read_status()\n"
+        "if st0 is not None:\n"
+        "    pos, _ = _drain(pos)\n"
+        "    print('STATUS::' + st0, flush=True)\n"
+        "else:\n"
+        "    pid = _read_pid()\n"
+        "    if not _pid_alive(pid):\n"
+        "        pos, _ = _drain(pos)\n"
+        "        st1 = _read_status()\n"
+        "        if st1 is not None:\n"
+        "            print('STATUS::' + st1, flush=True)\n"
+        "        else:\n"
+        "            print(f'DEAD_NO_STATUS::pid={pid}', flush=True)\n"
+        "    else:\n"
+        "        print(f'REATTACHED::pid={pid}', flush=True)\n"
+        "        t0 = time.monotonic()\n"
+        "        last_emit = t0\n"
+        "        handed_off = False\n"
+        "        while True:\n"
+        "            pos, emitted = _drain(pos)\n"
+        "            now = time.monotonic()\n"
+        "            if emitted:\n"
+        "                last_emit = now\n"
+        "            st_now = _read_status()\n"
+        "            if st_now is not None or not _pid_alive(pid):\n"
+        "                pos, _ = _drain(pos)\n"
+        "                break\n"
+        f"            if now - t0 >= {mc:.1f}:\n"
+        "                el = int(now - t0)\n"
+        "                print(f'ALIVE::pid={pid} elapsed={el}s reattached=1', flush=True)\n"
+        "                handed_off = True\n"
+        "                break\n"
+        f"            if now - last_emit >= {hb:.1f}:\n"
+        "                el = int(now - t0)\n"
+        "                print(f'HEARTBEAT::alive pid={pid} elapsed={el}s reattached=1', flush=True)\n"
+        "                last_emit = now\n"
+        "            time.sleep(1.0)\n"
+        "        if not handed_off:\n"
+        "            pos, _ = _drain(pos)\n"
+        "            st_end = _read_status()\n"
+        "            if st_end is not None:\n"
+        "                print('STATUS::' + st_end, flush=True)\n"
+        "            else:\n"
+        "                print(f'DEAD_NO_STATUS::pid={pid}', flush=True)\n"
+    )
+
+
+_STREAM_TERMINAL_MARKERS: tuple[str, ...] = ("STATUS::OK", "STATUS::FAILED", "DEAD_NO_STATUS::")
+_STREAM_ACTIVITY_MARKERS: tuple[str, ...] = ("FG_STARTED", "REATTACHED::", "HEARTBEAT::", "LOG::", "ALIVE::")
+
+
+def _stream_has_terminal(text: str) -> bool:
+    return any(m in text for m in _STREAM_TERMINAL_MARKERS)
+
+
+def _stream_has_activity(text: str) -> bool:
+    return any(m in text for m in _STREAM_ACTIVITY_MARKERS)
+
+
+def _colab_exec_foreground_stream(
+    cfg: Config,
+    session: str,
+    code: str,
+    *,
+    log_prefix: str | None = None,
+    reattach_code: str | None = None,
+    max_reconnects: int = 0,
+    reconnect_backoff_s: float = 5.0,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    stream_fn: Callable[..., str] | None = None,
+) -> str:
+    """Run foreground `colab exec -s <session> --timeout 0`, auto-reconnecting on websocket EOF/drop.
+
+    When `max_reconnects > 0` and the websocket drops (nonzero `colab exec` exit or premature EOF
+    without `STATUS::OK`/`STATUS::FAILED`/`DEAD_NO_STATUS::`), automatically reconnects using
+    `reattach_code` (defaulting to `_build_reattach_exec_code()`) so the remote Jupyter kernel
+    stays continuously BUSY and never hits Colab's idle reaper after ~99m websocket drops.
+    Consecutive zero-progress failures are capped at `max_reconnects`; any drop after live
+    activity (`FG_STARTED`/`REATTACHED::`/`HEARTBEAT::`/`LOG::` or >=30s connected) resets the
+    consecutive failure counter so long multi-hour runs survive unlimited websocket refreshes.
+    """
+    runner = stream_fn if stream_fn is not None else _base_colab_exec_foreground_stream
+    cur_code = code
+    fallback_reattach = reattach_code if reattach_code is not None else _build_reattach_exec_code()
+    consecutive_failures = 0
+    reconnect_count = 0
+    launched = False
+    collected: list[str] = []
+
+    while True:
+        try:
+            out = runner(cfg, session, cur_code, log_prefix=log_prefix)
+        except RuntimeError as exc:
+            if max_reconnects <= 0:
+                raise
+            # Require explicit kernel launch/activity markers (NEVER `elapsed >= 30.0` with zero
+            # kernel output, which can happen on a stuck handshake before launch_w3_train.sh ran!).
+            had_activity = _stream_has_activity(str(exc))
+            if had_activity:
+                launched = True
+                consecutive_failures = 0
+            else:
+                consecutive_failures += 1
+            if consecutive_failures > int(max_reconnects):
+                raise
+            reconnect_count += 1
+            delay = min(30.0, float(reconnect_backoff_s) * max(1, consecutive_failures))
+            log.warning(
+                "[%s] foreground stream dropped (%s); reconnecting #%d (had_activity=%s, launched=%s, consecutive_err=%d/%d) in %.1fs",
+                log_prefix or session,
+                str(exc)[:240],
+                reconnect_count,
+                had_activity,
+                launched,
+                consecutive_failures,
+                int(max_reconnects),
+                delay,
+            )
+            sleep_fn(delay)
+            # Only switch to `fallback_reattach` once the remote worker was explicitly confirmed launched;
+            # prevents reading stale state on `--reuse-session` if attempt 1 hung or failed pre-launch.
+            if launched:
+                cur_code = fallback_reattach
+            continue
+
+        if out:
+            collected.append(out)
+        if _stream_has_terminal(out) or "ALIVE::" in out or max_reconnects <= 0:
+            return "\n".join(collected)
+
+        had_activity = _stream_has_activity(out)
+        if had_activity:
+            launched = True
+            consecutive_failures = 0
+        else:
+            consecutive_failures += 1
+        if consecutive_failures > int(max_reconnects):
+            return "\n".join(collected)
+        reconnect_count += 1
+        delay = min(30.0, float(reconnect_backoff_s) * max(1, consecutive_failures))
+        log.warning(
+            "[%s] foreground stream hit EOF without terminal STATUS; reattaching #%d in %.1fs",
+            log_prefix or session,
+            reconnect_count,
+            delay,
+        )
+        sleep_fn(delay)
+        if launched:
+            cur_code = fallback_reattach
 
 
 def upload_train_payload(
@@ -291,6 +661,7 @@ def upload_train_payload(
     dcfg: TrainColabConfig,
     stage_dir: Path,
     *,
+    run_id: str | None = None,
     colab_fn: Callable[..., str] = _colab,
     exec_fn: Callable[..., str] = _exec_retry,
     repo_root: Path = _REPO_ROOT,
@@ -303,7 +674,7 @@ def upload_train_payload(
         repo_root=repo_root,
     )
     launcher_local = stage_dir / "launch_w3_train.sh"
-    launcher_local.write_text(_build_remote_train_script(dcfg), encoding="utf-8")
+    launcher_local.write_text(_build_remote_train_script(dcfg, run_id=run_id), encoding="utf-8")
 
     colab_fn(cfg, "upload", "-s", dcfg.session, str(tar_local), f"{REMOTE}/w3_train_payload.tar.gz", timeout=300)
     colab_fn(cfg, "upload", "-s", dcfg.session, str(launcher_local), f"{REMOTE}/launch_w3_train.sh", timeout=120)
@@ -315,6 +686,8 @@ def upload_train_payload(
     unpack_code = (
         "import os, pathlib, sys, tarfile\n"
         f"pathlib.Path('{REMOTE}/scripts').mkdir(parents=True, exist_ok=True)\n"
+        f"pathlib.Path('{REMOTE}/w3_train_status').unlink(missing_ok=True)\n"
+        f"pathlib.Path('{REMOTE}/w3_train.pid').unlink(missing_ok=True)\n"
         f"with tarfile.open('{REMOTE}/w3_train_payload.tar.gz', 'r:gz') as tf:\n"
         f"    tf.extractall('{REMOTE}')\n"
         f"if os.path.isfile('{REMOTE}/.hf_token'):\n"
@@ -400,6 +773,8 @@ def run_train_colab(
         )
         plan["sniped_gpu"] = spec.raw
 
+    run_id = uuid.uuid4().hex[:12]
+    plan["run_id"] = run_id
     completed_cleanly = False
     try:
         with tempfile.TemporaryDirectory(prefix="w3_train_stage_") as td:
@@ -407,23 +782,29 @@ def run_train_colab(
                 resolved_cfg,
                 dcfg,
                 Path(td),
+                run_id=run_id,
                 colab_fn=colab_fn,
                 exec_fn=exec_fn,
                 repo_root=repo_root,
             )
 
-        fg_code = _build_foreground_exec_code(heartbeat_s=dcfg.heartbeat_interval_s)
+        fg_code = _build_foreground_exec_code(heartbeat_s=dcfg.heartbeat_interval_s, run_id=run_id)
+        reattach_code = _build_reattach_exec_code(heartbeat_s=dcfg.heartbeat_interval_s, run_id=run_id)
+        cur_exec_code = fg_code
         while True:
             if foreground_exec_fn is not None:
-                out = foreground_exec_fn(resolved_cfg, dcfg.session, fg_code)
+                out = foreground_exec_fn(resolved_cfg, dcfg.session, cur_exec_code)
             elif exec_fn is not _exec_retry:
-                out = exec_fn(resolved_cfg, dcfg.session, fg_code, timeout=0)
+                out = exec_fn(resolved_cfg, dcfg.session, cur_exec_code, timeout=0)
             else:
                 out = _colab_exec_foreground_stream(
                     resolved_cfg,
                     dcfg.session,
-                    fg_code,
+                    cur_exec_code,
                     log_prefix=dcfg.session,
+                    reattach_code=reattach_code,
+                    max_reconnects=max(0, int(dcfg.max_stream_reconnects)),
+                    sleep_fn=sleep_fn,
                 )
             if "STATUS::OK" in out:
                 completed_cleanly = True
@@ -431,6 +812,7 @@ def run_train_colab(
             if "STATUS::FAILED" in out or "DEAD_NO_STATUS::" in out:
                 raise RuntimeError(f"Remote training worker failed (VM kept warm for inspection): {out.strip()[-800:]}")
             if "ALIVE::" in out:
+                cur_exec_code = reattach_code
                 sleep_fn(1.0)
                 continue
             raise RuntimeError(
@@ -457,7 +839,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=None,
         help="Shorthand accelerator override (e.g. V6E1, V5E1, G4, A100:HM, H100); TPU tokens set --tpu",
     )
-    p.add_argument("--device", choices=("auto", "cuda", "xla", "cpu"), default="auto")
+    p.add_argument("--device", choices=("auto", "cuda", "tpu", "xla", "cpu"), default="auto")
     p.add_argument("--grad-accum", type=int, default=None)
     p.add_argument("--snipe-rounds", type=int, default=DEFAULT_SNIPE_ROUNDS)
     p.add_argument("--allow-l4-after-rounds", type=int, default=0)
@@ -488,9 +870,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--no-stage2-ema-init", dest="stage2_ema_init", action="store_false", default=True)
     p.add_argument("--preflight-seconds", type=float, default=30.0)
     p.add_argument("--min-mfu-pct", type=float, default=40.0)
+    p.add_argument("--ckpt-every-steps", type=int, default=1000)
     p.add_argument("--resume-from", default=None)
+    p.add_argument("--ram-slab-mode", choices=("auto", "on", "off"), default="auto")
+    p.add_argument("--ram-slab-k", type=int, default=6)
+    p.add_argument("--ram-slab-active", type=int, default=3)
+    p.add_argument("--ram-slab-swap-steps", type=int, default=1000)
+    p.add_argument("--grad-checkpoint", action="store_true", default=False)
     p.add_argument("--skip-bootstrap", action="store_true")
     p.add_argument("--heartbeat-s", type=float, default=HEARTBEAT_INTERVAL_S)
+    p.add_argument("--max-stream-reconnects", type=int, default=8)
     p.add_argument("--dry-run", action="store_true")
     return p.parse_args(argv)
 
@@ -541,9 +930,16 @@ def main(argv: list[str] | None = None) -> int:
         stage2_ema_init=bool(args.stage2_ema_init),
         preflight_seconds=args.preflight_seconds,
         min_mfu_pct=args.min_mfu_pct,
+        ckpt_every_steps=args.ckpt_every_steps,
         resume_from=args.resume_from,
+        ram_slab_mode=args.ram_slab_mode,
+        ram_slab_k=args.ram_slab_k,
+        ram_slab_active=args.ram_slab_active,
+        ram_slab_swap_steps=args.ram_slab_swap_steps,
+        grad_checkpoint=bool(args.grad_checkpoint),
         skip_bootstrap=args.skip_bootstrap,
         heartbeat_interval_s=args.heartbeat_s,
+        max_stream_reconnects=args.max_stream_reconnects,
     )
     res = run_train_colab(dcfg, dry_run=args.dry_run)
     print(json.dumps(res, indent=2))

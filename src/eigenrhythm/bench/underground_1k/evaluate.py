@@ -1177,10 +1177,43 @@ def run_ug1k_benchmark(
         rng_f = np.random.default_rng(seed + 99)
         perm_a = rng_f.permutation(A)
         fold_buckets = np.array_split(perm_a, 5)
-        f_metrics: dict[str, list[float]] = {k: [] for k in ("ndcg@20", "roc_auc", "pr_auc", "mrr", "hit@20", "recall@50", "ips_cold_ndcg@20", "sticky_ndcg@20")}
+        metric_keys = ("ndcg@20", "roc_auc", "pr_auc", "mrr", "hit@20", "recall@50", "ips_cold_ndcg@20", "sticky_ndcg@20")
+        # Aggregate per-user across folds before bootstrapping so CIs reflect `n_users` (not 5x correlated rows)
+        per_user_fold_metrics: dict[str, dict[int, list[float]]] = {k: {} for k in metric_keys}
+        n_user_fold_evals = 0
+
+        def _fit_inductive_pca_whiten(X_all: np.ndarray, fit_mask: np.ndarray, *, eps_ratio: float, power: float) -> np.ndarray:
+            """Fit PCA whitening strictly on `fit_mask` tracks and transform all tracks (0 transductive leakage)."""
+            Xf = np.asarray(X_all, dtype=np.float64)
+            X_fit = Xf[fit_mask]
+            mu = X_fit.mean(axis=0, keepdims=True)
+            Xc_fit = X_fit - mu
+            cov = (Xc_fit.T @ Xc_fit) / float(max(len(X_fit) - 1, 1))
+            eigvals, eigvecs = np.linalg.eigh(cov)
+            eigvals = np.maximum(eigvals, 0.0)
+            eps = float(eps_ratio) * float(eigvals.max() + 1e-12)
+            scale = np.power(eigvals + eps, -float(power))
+            W = (eigvecs * scale[None, :]) @ eigvecs.T
+            out = (Xf - mu) @ W
+            out /= np.maximum(np.linalg.norm(out, axis=1, keepdims=True), 1e-8)
+            return out.astype(np.float32)
+
+        def _compute_inductive_csls(E_all: np.ndarray, fit_mask: np.ndarray, k_nn: int = 20) -> np.ndarray:
+            """Compute CSLS hubness strictly against `fit_mask` reference tracks (0 held-out coupling)."""
+            ref = E_all[fit_mask]
+            k_eff = min(int(k_nn), max(1, len(ref) - 1))
+            r_out = np.zeros(len(E_all), dtype=np.float32)
+            for i0 in range(0, len(E_all), 2048):
+                i1 = min(len(E_all), i0 + 2048)
+                sim = E_all[i0:i1] @ ref.T
+                sim = np.where(sim > 0.9999, -1e9, sim)
+                topk = np.partition(sim, -k_eff, axis=1)[:, -k_eff:]
+                r_out[i0:i1] = topk.mean(axis=1)
+            return r_out
 
         for fi, f_arts in enumerate(fold_buckets):
             excl_a_set = {int(x) for x in f_arts}
+            fold_train_track_mask = ~np.isin(arts, list(excl_a_set))
             ext_f = build_external_rdlae_fease_cf_pairs_and_svd(
                 ext_npz, exclude_artist_ids=excl_a_set, ease_l2=25.0, prop_alpha=0.65, rdlae_xi=0.45,
                 woodbury_rank=max(w_rank, 384), top_k_per_track=30, svd_dim=384, seed=seed + 200 + fi,
@@ -1190,10 +1223,10 @@ def run_ug1k_benchmark(
                 anchor_indices=anchor_idx, svd_target=ext_f["svd_target"], svd_mask=ext_f["svd_mask"],
                 proj_dim=512, steps=1100, batch_size=384, lr=1.5e-3, geo_weight=0.25, svd_weight=0.40, noise_std=0.12, seed=seed + 200 + fi,
             )
-            cf_fs = pca_whiten_embeddings(cf_f_raw, eps_ratio=0.005, power=0.5)
-            cf_fm = pca_whiten_embeddings(cf_f_raw, eps_ratio=0.04, power=0.5)
-            r_cf_fs = compute_csls_hubness(cf_fs, 20)
-            r_cf_fm = compute_csls_hubness(cf_fm, 20)
+            cf_fs = _fit_inductive_pca_whiten(cf_f_raw, fold_train_track_mask, eps_ratio=0.005, power=0.5)
+            cf_fm = _fit_inductive_pca_whiten(cf_f_raw, fold_train_track_mask, eps_ratio=0.04, power=0.5)
+            r_cf_fs = _compute_inductive_csls(cf_fs, fold_train_track_mask, 20)
+            r_cf_fm = _compute_inductive_csls(cf_fm, fold_train_track_mask, 20)
             pm_f = {
                 "cf_s": fit_external_taste_precision(cf_fs, ext_npz, exclude_artist_ids=excl_a_set, max_users=20000, seed=seed + 200 + fi),
                 "cf_m": fit_external_taste_precision(cf_fm, ext_npz, exclude_artist_ids=excl_a_set, max_users=20000, seed=seed + 200 + fi),
@@ -1205,14 +1238,16 @@ def run_ug1k_benchmark(
             u_f = EigenRhythmUnifiedV3(_make_v3_specs(cf_fs, r_cf_fs, cf_fm, r_cf_fm, pm_f), UnifiedV3Config(ridge_art_alpha=0.25, rec_boost=0.45, eb_mix=EB_MIX))
 
             # Build per-user fold train (strictly excluding `excl_a_set`) and evaluate over FULL unseen-artist pool (~16.9k tracks)!
+            fold_uids: list[int] = []
             fold_train_items, fold_train_recs, fold_seen_arts = [], [], []
             fold_tgts, fold_sticky = [], []
-            for u in corpus["users"]:
+            for uid, u in enumerate(corpus["users"]):
                 tr_ev = [(ts, idx) for ts, idx in u.listens if int(arts[idx]) not in excl_a_set]
                 te_tr = {idx for _, idx in u.listens if int(arts[idx]) in excl_a_set}
                 if len(tr_ev) < 10 or not te_tr:
                     continue
                 ti, tw, tr = _pack_events(tr_ev)
+                fold_uids.append(uid)
                 fold_train_items.append((ti.astype(np.int64), tw.astype(np.float32)))
                 fold_train_recs.append(tr.astype(np.float32))
                 fold_seen_arts.append({int(arts[idx]) for _, idx in tr_ev})
@@ -1224,28 +1259,36 @@ def run_ug1k_benchmark(
             sc_f = combine_track_and_artist_coherence(sc_f_eb, sc_f_art, arts, beta=best_beta, tau=2.0)
             ips_plays = corpus["ext_track_plays"] if float(corpus["ext_track_plays"].sum()) > 0 else corpus["global_train_plays"]
             for j, tgts in enumerate(fold_tgts):
+                uid = fold_uids[j]
                 seen_arr = np.fromiter(fold_seen_arts[j], dtype=np.int64, count=len(fold_seen_arts[j]))
                 cand_pool = np.where(~np.isin(arts, seen_arr))[0]
                 top_f = fast_rank_subset_artist_capped(sc_f[j], cand_pool, arts, top_k=100, max_per_artist=None)
                 rm_f = extended_rank_metrics(top_f, tgts)
                 ta = np.fromiter(tgts, dtype=np.int64, count=len(tgts))
                 pm_f_mask = np.isin(cand_pool, ta)
-                f_metrics["ndcg@20"].append(rm_f["ndcg@20"])
-                f_metrics["roc_auc"].append(fast_roc_auc(sc_f[j, cand_pool], pm_f_mask))
-                f_metrics["pr_auc"].append(fast_pr_auc(sc_f[j, cand_pool], pm_f_mask))
-                f_metrics["mrr"].append(rm_f["mrr"])
-                f_metrics["hit@20"].append(rm_f["hit@20"])
-                f_metrics["recall@50"].append(rm_f["recall@50"])
-                f_metrics["ips_cold_ndcg@20"].append(ips_debiased_ndcg_at_k(top_f, tgts, ips_plays, k=20))
+                per_user_fold_metrics["ndcg@20"].setdefault(uid, []).append(rm_f["ndcg@20"])
+                per_user_fold_metrics["roc_auc"].setdefault(uid, []).append(fast_roc_auc(sc_f[j, cand_pool], pm_f_mask))
+                per_user_fold_metrics["pr_auc"].setdefault(uid, []).append(fast_pr_auc(sc_f[j, cand_pool], pm_f_mask))
+                per_user_fold_metrics["mrr"].setdefault(uid, []).append(rm_f["mrr"])
+                per_user_fold_metrics["hit@20"].setdefault(uid, []).append(rm_f["hit@20"])
+                per_user_fold_metrics["recall@50"].setdefault(uid, []).append(rm_f["recall@50"])
+                per_user_fold_metrics["ips_cold_ndcg@20"].setdefault(uid, []).append(ips_debiased_ndcg_at_k(top_f, tgts, ips_plays, k=20))
                 if fold_sticky[j]:
-                    f_metrics["sticky_ndcg@20"].append(extended_rank_metrics(top_f, fold_sticky[j])["ndcg@20"])
-            log.info("  strict 5-fold [%d/5] done: cum_eval_user_folds=%d", fi + 1, len(f_metrics["ndcg@20"]))
+                    per_user_fold_metrics["sticky_ndcg@20"].setdefault(uid, []).append(extended_rank_metrics(top_f, fold_sticky[j])["ndcg@20"])
+                n_user_fold_evals += 1
+            log.info("  strict 5-fold [%d/5] done: cum_eval_user_folds=%d", fi + 1, n_user_fold_evals)
 
+        user_clustered_metrics = {
+            k: [float(np.mean(vals)) for _u, vals in sorted(umap.items())]
+            for k, umap in per_user_fold_metrics.items()
+        }
         strict_5fold_audit = {
-            "n_user_fold_evals": len(f_metrics["ndcg@20"]),
+            "n_users": len(user_clustered_metrics["ndcg@20"]),
+            "n_user_fold_evals": n_user_fold_evals,
+            "ci_unit": "user_mean_across_folds",
             "candidate_pool": "full_unseen_artist",
             "max_per_artist": None,
-            **{k: bootstrap_ci(v, n_boot=500, seed=seed) for k, v in f_metrics.items()},
+            **{k: bootstrap_ci(v, n_boot=500, seed=seed) for k, v in user_clustered_metrics.items()},
         }
         log.info("strict 5-fold 0-play-artist audit: NDCG@20=%.4f ROC-AUC=%.4f PR-AUC=%.4f",
                  strict_5fold_audit["ndcg@20"]["mean"], strict_5fold_audit["roc_auc"]["mean"], strict_5fold_audit["pr_auc"]["mean"])

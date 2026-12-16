@@ -146,6 +146,7 @@ class DiffV2Attention(nn.Module):
         *,
         n_kv_heads: int | None = None,
         use_qk_norm: bool = True,
+        use_subln: bool = False,
     ):
         super().__init__()
         if d_model % n_heads != 0:
@@ -162,6 +163,7 @@ class DiffV2Attention(nn.Module):
         self.scale = 1.0 / math.sqrt(float(self.head_dim))
         self.dropout = float(dropout)
         self.use_qk_norm = bool(use_qk_norm)
+        self.use_subln = bool(use_subln)
 
         self.q_dim = self.n_heads * self.head_dim
         self.kv_dim = self.n_kv_heads * self.head_dim
@@ -174,6 +176,7 @@ class DiffV2Attention(nn.Module):
         self.k1_norm = RMSNorm(self.head_dim) if self.use_qk_norm else nn.Identity()
         self.k2_norm = RMSNorm(self.head_dim) if self.use_qk_norm else nn.Identity()
         self.lambda_proj = nn.Linear(self.d_model, self.n_heads)
+        self.subln: nn.Module | None = RMSNorm(self.head_dim) if self.use_subln else None
         self.out_proj = nn.Linear(self.d_model, self.d_model)
         self.attn_drop = nn.Dropout(self.dropout)
         self.out_drop = nn.Dropout(self.dropout)
@@ -218,17 +221,23 @@ class DiffV2Attention(nn.Module):
         if torch.onnx.is_in_onnx_export():
             a1 = torch.softmax(torch.matmul(q1, k1.transpose(-2, -1)) * self.scale, dim=-1)
             a2 = torch.softmax(torch.matmul(q2, k2.transpose(-2, -1)) * self.scale, dim=-1)
-            attn = self.attn_drop(a1 - lam * a2)
-            out = torch.matmul(attn, v)
+            out = torch.matmul(a1 - lam * a2, v)
+            if self.subln is not None:
+                out = self.subln(out)
+            out = self.attn_drop(out)
         else:
-            drop_p = self.dropout if self.training else 0.0
-            # Batch (q1, q2) into a single fused SDPA call (12 vs 24 kernel launches/step; identical math)
+            # Batch (q1, q2) into a single fused SDPA call with dropout_p=0.0 so q1 & q2 never draw
+            # independent dropout masks (which destroys differential common-mode cancellation!).
+            # Apply optional per-head SubLN and shared post-diff dropout after (o1 - lam * o2).
             q12 = torch.cat([q1, q2], dim=1)
             k12 = torch.cat([k1, k2], dim=1)
             v12 = torch.cat([v, v], dim=1)
-            o12 = F.scaled_dot_product_attention(q12, k12, v12, dropout_p=drop_p, is_causal=False)
+            o12 = F.scaled_dot_product_attention(q12, k12, v12, dropout_p=0.0, is_causal=False)
             o1, o2 = o12.chunk(2, dim=1)
             out = o1 - lam * o2
+            if self.subln is not None:
+                out = self.subln(out)
+            out = self.attn_drop(out)
 
         out = out.transpose(1, 2).reshape(B, T, D)
         return self.out_drop(self.out_proj(out))
@@ -247,6 +256,7 @@ class RoPEConformerDiffV2Block(nn.Module):
         *,
         n_kv_heads: int | None = None,
         use_qk_norm: bool = True,
+        use_subln: bool = False,
     ):
         super().__init__()
         self.ln_ff1 = RMSNorm(d_model)
@@ -254,7 +264,12 @@ class RoPEConformerDiffV2Block(nn.Module):
 
         self.ln_attn = RMSNorm(d_model)
         self.attn = DiffV2Attention(
-            d_model, n_heads, dropout=dropout, n_kv_heads=n_kv_heads, use_qk_norm=use_qk_norm
+            d_model,
+            n_heads,
+            dropout=dropout,
+            n_kv_heads=n_kv_heads,
+            use_qk_norm=use_qk_norm,
+            use_subln=use_subln,
         )
 
         self.ln_conv = RMSNorm(d_model)
@@ -291,11 +306,17 @@ class PureRoPEDiffV2Block(nn.Module):
         *,
         n_kv_heads: int | None = None,
         use_qk_norm: bool = True,
+        use_subln: bool = False,
     ):
         super().__init__()
         self.ln_attn = RMSNorm(d_model)
         self.attn = DiffV2Attention(
-            d_model, n_heads, dropout=dropout, n_kv_heads=n_kv_heads, use_qk_norm=use_qk_norm
+            d_model,
+            n_heads,
+            dropout=dropout,
+            n_kv_heads=n_kv_heads,
+            use_qk_norm=use_qk_norm,
+            use_subln=use_subln,
         )
         self.ln_ff = RMSNorm(d_model)
         self.ff = SwiGLUConformerFFN(d_model, ffn_dim, dropout)

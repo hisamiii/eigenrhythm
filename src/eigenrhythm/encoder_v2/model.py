@@ -48,6 +48,7 @@ from dataclasses import asdict, dataclass
 import torch
 import torch.nn.functional as F
 from torch import nn
+from torch.utils.checkpoint import checkpoint as _grad_checkpoint
 
 from eigenrhythm.encoder_v1.frontend import (
     CHUNK_SAMPLES,
@@ -88,6 +89,17 @@ ONNX_V2_OUTPUT_NAMES: tuple[str, ...] = (
     "trajectory",
 )
 ONNX_V22_OUTPUT_NAMES: tuple[str, ...] = ONNX_V2_OUTPUT_NAMES + ("acoustic_mrl_emb",)
+
+
+def _gated_stream_summary(stream_compact: torch.Tensor, stem_active: torch.Tensor) -> torch.Tensor:
+    """Compute `(B, n_streams * compact_dim)` summary with silent stems gated out by `stem_active`."""
+    B, n_streams, _K, D = stream_compact.shape
+    if n_streams <= 1:
+        return stream_compact.mean(dim=2).reshape(B, -1)
+    mix_mean = stream_compact[:, :1].mean(dim=2)  # (B, 1, D)
+    gate = stem_active.transpose(1, 2).unsqueeze(-1).to(dtype=stream_compact.dtype)  # (B, 4, K, 1)
+    stems_gated = (stream_compact[:, 1:] * gate).mean(dim=2)  # (B, 4, D)
+    return torch.cat([mix_mean, stems_gated], dim=1).reshape(B, n_streams * D)
 
 
 class MultiQueryStemCrossAttention(nn.Module):
@@ -171,6 +183,13 @@ class CFResidualLoRAAdapterBlock(nn.Module):
         return x + self.alpha.to(x.dtype) * h
 
 
+def _rms_equalize(x: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
+    """Parameter-free per-block RMS equalization to unit element-RMS (`elem_rms == 1.0`, ONNX/Dynamo-safe)."""
+    xf = x.float()
+    inv_rms = torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + float(eps))
+    return (xf * inv_rms).to(dtype=x.dtype)
+
+
 class Stage2NonForgettingCFBranch(nn.Module):
     """Isolated Stage-2 CF branch: reads frozen multi-layer trunk + acoustic heads without mutating them.
 
@@ -196,9 +215,11 @@ class Stage2NonForgettingCFBranch(nn.Module):
         use_layer_weighting: bool = True,
         with_svd_head: bool = True,
         svd_dim: int = 64,
+        per_group_norm: bool = False,
     ):
         super().__init__()
         self.use_layer_weighting = bool(use_layer_weighting)
+        self.per_group_norm = bool(per_group_norm)
         self.layer_w_cf = PerHeadLayerWeighting(n_total_layers) if self.use_layer_weighting else None
         self.in_norm = RMSNorm(d_model)
         self.adapters = nn.ModuleList([
@@ -220,6 +241,33 @@ class Stage2NonForgettingCFBranch(nn.Module):
         )
         self.svd_head: nn.Linear | None = nn.Linear(cf_dim, svd_dim, bias=False) if with_svd_head else None
 
+    def _concat_cf_inputs(
+        self,
+        *,
+        g_cf: torch.Tensor,
+        stream_summary: torch.Tensor,
+        mulan_emb: torch.Tensor,
+        clap2_emb: torch.Tensor,
+        mert_emb: torch.Tensor,
+        stem_active_chunk: torch.Tensor,
+    ) -> torch.Tensor:
+        if self.per_group_norm:
+            return torch.cat(
+                [
+                    _rms_equalize(g_cf),
+                    _rms_equalize(stream_summary),
+                    _rms_equalize(mulan_emb),
+                    _rms_equalize(clap2_emb),
+                    _rms_equalize(mert_emb),
+                    _rms_equalize(stem_active_chunk),
+                ],
+                dim=-1,
+            )
+        return torch.cat(
+            [g_cf, stream_summary, mulan_emb, clap2_emb, mert_emb, stem_active_chunk],
+            dim=-1,
+        )
+
     def forward(
         self,
         stacked_layers: torch.Tensor,
@@ -230,9 +278,11 @@ class Stage2NonForgettingCFBranch(nn.Module):
         mulan_emb: torch.Tensor,
         clap2_emb: torch.Tensor,
         mert_emb: torch.Tensor,
+        stem_active: torch.Tensor | None = None,
         detach_trunk: bool = False,
         return_svd: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        del stem_active
         if detach_trunk:
             stacked_layers = stacked_layers.detach()
             last_hidden = last_hidden.detach()
@@ -251,9 +301,13 @@ class Stage2NonForgettingCFBranch(nn.Module):
 
         B = g_cf.shape[0]
         stream_summary = stream_compact.mean(dim=2).reshape(B, -1)
-        cf_in = torch.cat(
-            [g_cf, stream_summary, mulan_emb, clap2_emb, mert_emb, stem_active_chunk],
-            dim=-1,
+        cf_in = self._concat_cf_inputs(
+            g_cf=g_cf,
+            stream_summary=stream_summary,
+            mulan_emb=mulan_emb,
+            clap2_emb=clap2_emb,
+            mert_emb=mert_emb,
+            stem_active_chunk=stem_active_chunk,
         )
         cf_emb = F.normalize(self.cf_head(cf_in), dim=-1)
         cf_svd = (
@@ -281,9 +335,13 @@ class Stage2NonForgettingCFBranch(nn.Module):
             h = blk(h)
         h = self.out_norm(h)
         g_cf = self.pool_cf(h)
-        cf_in = torch.cat(
-            [g_cf, stream_summary, mulan_emb, clap2_emb, mert_emb, stem_active_chunk],
-            dim=-1,
+        cf_in = self._concat_cf_inputs(
+            g_cf=g_cf,
+            stream_summary=stream_summary,
+            mulan_emb=mulan_emb,
+            clap2_emb=clap2_emb,
+            mert_emb=mert_emb,
+            stem_active_chunk=stem_active_chunk,
         )
         cf_emb = F.normalize(self.cf_head(cf_in), dim=-1)
         cf_svd = (
@@ -362,8 +420,10 @@ class Stage2GatedCFSideAdapter(nn.Module):
         dropout: float = 0.1,
         with_svd_head: bool = True,
         svd_dim: int = 64,
+        per_group_norm: bool = True,
     ):
         super().__init__()
+        self.per_group_norm = bool(per_group_norm)
         self.n_tap = max(1, min(int(tap_layers), int(n_total_layers)))
         self.temporal_stride = max(1, int(temporal_stride))
         d_side = min(int(side_dim), max(32, int(d_model)))
@@ -399,6 +459,32 @@ class Stage2GatedCFSideAdapter(nn.Module):
         self.cf_out_proj = nn.Linear(f_dim, cf_dim)
         self.svd_head: nn.Linear | None = nn.Linear(cf_dim, svd_dim, bias=False) if with_svd_head else None
 
+    def _concat_sem_inputs(
+        self,
+        *,
+        stream_summary: torch.Tensor,
+        mulan_emb: torch.Tensor,
+        clap2_emb: torch.Tensor,
+        mert_emb: torch.Tensor,
+        stem_active_chunk: torch.Tensor,
+    ) -> torch.Tensor:
+        """Equalize each semantic/acoustic/stem block independently before concatenation (fixes 15.8x RMS crush)."""
+        if self.per_group_norm:
+            return torch.cat(
+                [
+                    _rms_equalize(stream_summary),
+                    _rms_equalize(mulan_emb),
+                    _rms_equalize(clap2_emb),
+                    _rms_equalize(mert_emb),
+                    _rms_equalize(stem_active_chunk),
+                ],
+                dim=-1,
+            )
+        return torch.cat(
+            [stream_summary, mulan_emb, clap2_emb, mert_emb, stem_active_chunk],
+            dim=-1,
+        )
+
     def pool_tapped_states(self, stacked_layers: torch.Tensor) -> torch.Tensor:
         """Select last `n_tap` layers and apply deterministic temporal stride pooling."""
         tapped = stacked_layers[:, -self.n_tap :, :, :]  # (B, n_tap, T, d_model)
@@ -429,9 +515,12 @@ class Stage2GatedCFSideAdapter(nn.Module):
             s = self.side_blocks[idx](s)
 
         g_cf = self.pool_cf(self.out_norm(s))  # (B, 2 * d_side)
-        sem_in = torch.cat(
-            [stream_summary, mulan_emb, clap2_emb, mert_emb, stem_active_chunk],
-            dim=-1,
+        sem_in = self._concat_sem_inputs(
+            stream_summary=stream_summary,
+            mulan_emb=mulan_emb,
+            clap2_emb=clap2_emb,
+            mert_emb=mert_emb,
+            stem_active_chunk=stem_active_chunk,
         )
         h_seq = self.seq_proj(g_cf)
         h_sem = self.sem_proj(sem_in)
@@ -456,6 +545,7 @@ class Stage2GatedCFSideAdapter(nn.Module):
         mulan_emb: torch.Tensor,
         clap2_emb: torch.Tensor,
         mert_emb: torch.Tensor,
+        stem_active: torch.Tensor | None = None,
         detach_trunk: bool = False,
         return_svd: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
@@ -464,13 +554,18 @@ class Stage2GatedCFSideAdapter(nn.Module):
             stacked_layers = stacked_layers.detach()
             stream_compact = stream_compact.detach()
             stem_active_chunk = stem_active_chunk.detach()
+            if stem_active is not None:
+                stem_active = stem_active.detach()
             mulan_emb = mulan_emb.detach()
             clap2_emb = clap2_emb.detach()
             mert_emb = mert_emb.detach()
 
         cf_tapped = self.pool_tapped_states(stacked_layers)
-        B = cf_tapped.shape[0]
-        stream_summary = stream_compact.mean(dim=2).reshape(B, -1)
+        if stem_active is not None:
+            stream_summary = _gated_stream_summary(stream_compact, stem_active)
+        else:
+            gate_k = stem_active_chunk.unsqueeze(1).expand(-1, stream_compact.shape[2], -1)
+            stream_summary = _gated_stream_summary(stream_compact, gate_k)
         return self.forward_from_frozen(
             cf_tapped=cf_tapped,
             stream_summary=stream_summary,
@@ -558,7 +653,11 @@ class EncoderV2BaseConfig:
     cf_side_adapter_fusion_dim: int = 512
     cf_side_temporal_stride: int = 4
     isolate_dynamics_trunk: bool = False
+    use_subln: bool = False
+    contiguous_energy_bands: bool = False
     use_trajectory_delta: bool = True
+    cf_per_group_norm: bool | None = None
+    grad_checkpoint: bool = False
 
     # Stage-1 promoted `#573` teacher projection dims (training-only, excluded from ONNX)
     teacher_omar_dim: int = 1024
@@ -697,6 +796,10 @@ class EncoderV2BaseConfig:
             cf_side_adapter_fusion_dim=512,
             cf_side_temporal_stride=4,
             isolate_dynamics_trunk=True,
+            use_subln=True,
+            contiguous_energy_bands=True,
+            use_trajectory_delta=False,
+            cf_per_group_norm=True,
         )
 
     def to_dict(self) -> dict:
@@ -725,8 +828,8 @@ class EncoderV2Base(nn.Module):
         self.cfg = cfg or EncoderV2BaseConfig.base()
         c = self.cfg
         self.drop_ratio = float(c.drop_ratio)
+        self.grad_checkpoint: bool = bool(c.grad_checkpoint)
         self._stage2_frozen_trunk: bool = False
-        self._use_trajectory_delta: bool = bool(c.use_trajectory_delta)
 
         # 1. Zero-parameter stateless external-STFT frontend
         self.frontend = StereoMultiResFrontend(
@@ -737,6 +840,7 @@ class EncoderV2Base(nn.Module):
             n_mels_side=c.n_mels_side,
             n_cqt_bins=c.n_cqt_bins,
             n_energy_feats=c.n_energy_feats,
+            contiguous_energy_bands=c.contiguous_energy_bands,
         )
         self.stem = FreqTimeConv2dStem(
             n_mels_mid=c.n_mels_mid,
@@ -767,6 +871,7 @@ class EncoderV2Base(nn.Module):
                 c.dropout,
                 n_kv_heads=c.n_kv_heads,
                 use_qk_norm=c.use_qk_norm,
+                use_subln=c.use_subln,
             )
             for _ in range(int(c.n_layers))
         ])
@@ -860,6 +965,13 @@ class EncoderV2Base(nn.Module):
             nn.SiLU(),
             nn.Linear(c.d_model // 4, c.trajectory_dim),
         )
+        if not c.use_trajectory_delta:
+            # Zero-init output projection when unsupervised while keeping exact state_dict keys for v2.1/v2.2 compat
+            out_lin = self.trajectory_delta[-1]
+            if isinstance(out_lin, nn.Linear):
+                nn.init.zeros_(out_lin.weight)
+                if out_lin.bias is not None:
+                    nn.init.zeros_(out_lin.bias)
 
         # 6b. Optional `v2.2` compact Acoustic MRL-64/128/256 coarse retrieval head (frozen in Stage-2)
         if c.with_acoustic_mrl_head:
@@ -875,6 +987,7 @@ class EncoderV2Base(nn.Module):
             self.acoustic_mrl_head = None
 
         # 7. Dedicated Non-Forgetting Stage-2 CF Branch (legacy v2.1 or v2.2 gated multi-layer side-adapter)
+        use_cf_group_norm = bool(c.cf_side_adapter if c.cf_per_group_norm is None else c.cf_per_group_norm)
         if c.cf_side_adapter:
             self.cf_branch: Stage2NonForgettingCFBranch | Stage2GatedCFSideAdapter = Stage2GatedCFSideAdapter(
                 d_model=c.d_model,
@@ -893,6 +1006,7 @@ class EncoderV2Base(nn.Module):
                 dropout=c.dropout,
                 with_svd_head=c.with_teacher_heads,
                 svd_dim=c.svd_dim,
+                per_group_norm=use_cf_group_norm,
             )
         else:
             self.cf_branch = Stage2NonForgettingCFBranch(
@@ -910,6 +1024,7 @@ class EncoderV2Base(nn.Module):
                 use_layer_weighting=c.use_layer_weighting,
                 with_svd_head=c.with_teacher_heads,
                 svd_dim=c.svd_dim,
+                per_group_norm=use_cf_group_norm,
             )
 
         # 8. Stage-1 training-only teacher adaptor heads (NEVER in ONNX serving graph!)
@@ -951,23 +1066,46 @@ class EncoderV2Base(nn.Module):
 
     set_token_drop_ratio = set_drop_ratio
 
+    def set_grad_checkpoint(self, enabled: bool) -> None:
+        """Enable or disable activation checkpointing on early + upper trunk blocks."""
+        self.grad_checkpoint = bool(enabled)
+
     @property
     def trajectory_delta_enabled(self) -> bool:
         """Whether the residual `trajectory_delta` MLP is active during serving."""
-        return bool(self._use_trajectory_delta)
+        return bool(self.cfg.use_trajectory_delta)
 
     def set_trajectory_delta_enabled(self, enabled: bool) -> None:
-        """Enable or disable the residual `trajectory_delta` MLP (zeroing untrained noise when False)."""
-        self._use_trajectory_delta = bool(enabled)
+        """Enable or disable the residual `trajectory_delta` MLP (unified onto `self.cfg.use_trajectory_delta`)."""
+        self.cfg.use_trajectory_delta = bool(enabled)
 
     def is_trajectory_delta_untrained(self, *, atol: float = 1e-6) -> bool:
-        """Detect whether `trajectory_delta` never received gradient updates (RMSNorm weight still 1.0)."""
+        """Detect whether `trajectory_delta` is disabled/untrained (disabled cfg, zeroed out_lin, or RMSNorm == 1.0)."""
+        if not self.cfg.use_trajectory_delta:
+            return True
+        out_lin = self.trajectory_delta[-1]
+        if isinstance(out_lin, nn.Linear):
+            with torch.no_grad():
+                w_max = float(out_lin.weight.detach().float().abs().max().item())
+                b_max = float(out_lin.bias.detach().float().abs().max().item()) if out_lin.bias is not None else 0.0
+                if max(w_max, b_max) <= float(atol):
+                    return True
         norm_mod = self.trajectory_delta[0]
         w = getattr(norm_mod, "weight", None)
         if not isinstance(w, torch.Tensor):
             return False
         with torch.no_grad():
             return bool(float((w.detach().float() - 1.0).abs().max().item()) <= float(atol))
+
+    def disable_trajectory_delta(self) -> None:
+        """Disable `trajectory_delta` residual noise injection and zero its output projection."""
+        self.cfg.use_trajectory_delta = False
+        out_lin = self.trajectory_delta[-1]
+        if isinstance(out_lin, nn.Linear):
+            with torch.no_grad():
+                out_lin.weight.zero_()
+                if out_lin.bias is not None:
+                    out_lin.bias.zero_()
 
     def _stage1_modules(self) -> list[nn.Module]:
         mods: list[nn.Module] = [
@@ -1056,13 +1194,26 @@ class EncoderV2Base(nn.Module):
         upper_outs: list[torch.Tensor] = []
         block_states: list[torch.Tensor] = [h]
         step_idx = 0
+        use_ckpt = (
+            self.grad_checkpoint
+            and self.training
+            and torch.is_grad_enabled()
+            and not self._stage2_frozen_trunk
+            and not torch.onnx.is_in_onnx_export()
+        )
 
         def _apply_step(blk: nn.Module, cur: torch.Tensor) -> torch.Tensor:
             nonlocal step_idx
             if self.use_block_attnres and step_idx > 0 and (step_idx % self.attnres_block_size == 0):
                 gate_idx = min(len(self.attnres_gates) - 1, (step_idx // self.attnres_block_size) - 1)
                 cur = self.attnres_gates[gate_idx](cur, block_states)
-            cur = blk(cur, cos, sin, pos_ids=pos_ids)
+            if use_ckpt:
+                if pos_ids is None:
+                    cur = _grad_checkpoint(blk, cur, cos, sin, use_reentrant=False)
+                else:
+                    cur = _grad_checkpoint(blk, cur, cos, sin, pos_ids, use_reentrant=False)
+            else:
+                cur = blk(cur, cos, sin, pos_ids=pos_ids)
             if self.use_block_attnres and ((step_idx + 1) % self.attnres_block_size == 0):
                 block_states.append(cur)
             step_idx += 1
@@ -1118,9 +1269,19 @@ class EncoderV2Base(nn.Module):
             cos, sin = cos.to(h.device, h.dtype), sin.to(h.device, h.dtype)
 
         # 1. Early local ConvNeXt1D blocks on full unmasked sequence
+        use_early_ckpt = (
+            self.grad_checkpoint
+            and self.training
+            and torch.is_grad_enabled()
+            and not self._stage2_frozen_trunk
+            and not torch.onnx.is_in_onnx_export()
+        )
         early_outs: list[torch.Tensor] = []
         for eblk in self.early_layers:
-            h = eblk(h)
+            if use_early_ckpt:
+                h = _grad_checkpoint(eblk, h, use_reentrant=False)
+            else:
+                h = eblk(h)
             early_outs.append(h)
 
         # 2. Optional AudioMAE stratified token dropping before upper Pure RoPE DIFF V2 stack
@@ -1222,7 +1383,7 @@ class EncoderV2Base(nn.Module):
             [bar_switchup, section_evolution, peak_drop_jump, stem_breathing, crest_punch, stereo_width],
             dim=-1,
         )
-        if self._use_trajectory_delta:
+        if c.use_trajectory_delta:
             traj_delta = 0.25 * torch.tanh(self.trajectory_delta(torch.cat([g_dyn, traj_raw], dim=-1)))
             trajectory = traj_raw + traj_delta
         else:
@@ -1240,8 +1401,13 @@ class EncoderV2Base(nn.Module):
             "trajectory": trajectory,
         }
         if self.acoustic_mrl_head is not None:
-            stream_summary = stream_compact.mean(dim=2).reshape(B, -1)
-            ac_in = torch.cat([mulan_emb, clap2_emb, mert_emb, stream_summary], dim=-1)
+            # Detach all serving head inputs so MRL Gram loss never contaminates dedicated serving heads,
+            # and gate silent stems out of stream_summary via stem_active before averaging.
+            stream_summary = _gated_stream_summary(stream_compact.detach(), stem_active.detach())
+            ac_in = torch.cat(
+                [mulan_emb.detach(), clap2_emb.detach(), mert_emb.detach(), stream_summary],
+                dim=-1,
+            )
             out["acoustic_mrl_emb"] = F.normalize(self.acoustic_mrl_head(ac_in), dim=-1)
 
         if return_teacher:
@@ -1284,6 +1450,7 @@ class EncoderV2Base(nn.Module):
                 last_hidden,
                 stream_compact=out["stream_compact"],
                 stem_active_chunk=out["stem_active_chunk"],
+                stem_active=out["stem_active"],
                 mulan_emb=out["mulan_emb"],
                 clap2_emb=out["clap2_emb"],
                 mert_emb=out["mert_emb"],
@@ -1321,7 +1488,10 @@ class EncoderV2Base(nn.Module):
                 self.train()
 
         B = int(out["mulan_emb"].shape[0])
-        stream_summary = out["stream_compact"].mean(dim=2).reshape(B, -1).detach()
+        if isinstance(self.cf_branch, Stage2GatedCFSideAdapter):
+            stream_summary = _gated_stream_summary(out["stream_compact"], out["stem_active"]).detach()
+        else:
+            stream_summary = out["stream_compact"].mean(dim=2).reshape(B, -1).detach()
         frozen: dict[str, torch.Tensor] = {
             "stream_summary": stream_summary,
             "stem_active_chunk": out["stem_active_chunk"].detach(),

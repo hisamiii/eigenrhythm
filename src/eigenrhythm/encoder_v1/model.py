@@ -307,7 +307,14 @@ class FreqTimeConv2dStem(nn.Module):
         i2 = i1 + self.n_cqt_bins
 
         mid_mel = self.mid_feat_norm(x[:, :i0, :].transpose(1, 2)).transpose(1, 2).unsqueeze(1)    # (B, 1, 96, T)
-        side_mel = self.side_feat_norm(x[:, i0:i1, :].transpose(1, 2)).transpose(1, 2)             # (B, 48, T)
+        # Preserve frontend `side_gate` attenuation: floor RMS denominator at 1.0 so true stereo
+        # (rms ~ 1) stays unit-calibrated while gated near-mono codec noise (rms << 1) is never
+        # amplified back up by scale-invariant RMSNorm(eps=1e-6).
+        side_in = x[:, i0:i1, :].transpose(1, 2)
+        side_rms = torch.sqrt(side_in.float().pow(2).mean(dim=-1, keepdim=True) + self.side_feat_norm.eps)
+        side_mel = (
+            (side_in.float() / torch.clamp(side_rms, min=1.0)) * self.side_feat_norm.weight.float()
+        ).to(side_in.dtype).transpose(1, 2)                                                        # (B, 48, T)
         cqt_log = self.cqt_feat_norm(x[:, i1:i2, :].transpose(1, 2)).transpose(1, 2).unsqueeze(1)  # (B, 1, 84, T)
         energy = self.energy_feat_norm(x[:, i2:, :].transpose(1, 2)).transpose(1, 2)               # (B, 12, T)
 

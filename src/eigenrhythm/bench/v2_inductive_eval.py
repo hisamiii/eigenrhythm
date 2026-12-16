@@ -579,7 +579,7 @@ def build_lb_rdlae_pairs_and_svd(
         col_allow: np.ndarray,
     ) -> tuple[sparse.csr_matrix, np.ndarray, dict[int, float]]:
         u_tot = len(ptr) - 1
-        keep = col_allow[idx]
+        keep = (idx >= 0) & (idx < n_cols) & col_allow[np.clip(idx, 0, max(n_cols - 1, 0))]
         row = np.repeat(np.arange(u_tot, dtype=np.int32), np.diff(ptr))[keep]
         col = idx[keep]
         val = np.log1p(cnt[keep].astype(np.float32))
@@ -626,8 +626,17 @@ def build_lb_rdlae_pairs_and_svd(
     del X_t, X_use
     if a_ptr is not None and a_idx is not None and a_cnt is not None and a_src is not None and artist_graph_weight > 0.0:
         n_arts = int(arts.max()) + 1
-        a_allow = np.zeros(n_arts, dtype=bool)
-        a_allow[arts[allow]] = True
+        a_allow = np.ones(n_arts, dtype=bool)
+        if excl_a:
+            for ea in excl_a:
+                if 0 <= ea < n_arts:
+                    a_allow[ea] = False
+        if excl_t:
+            # Strict zero-leakage (matching external_lb_cf.py): exclude every artist owning an excluded track.
+            for et in excl_t:
+                a_et = int(arts[et])
+                if 0 <= a_et < n_arts:
+                    a_allow[a_et] = False
         X_a, _, a_src_w = _build_balanced_csr(a_ptr, a_idx, a_cnt, a_src, n_arts, a_allow)
         G_a = (X_a.T @ X_a).toarray().astype(np.float32)
         del X_a
@@ -647,19 +656,21 @@ def build_lb_rdlae_pairs_and_svd(
     G_dense[~allow, :] = 0.0
     G_dense[:, ~allow] = 0.0
 
-    # Solve RDLAE precision matrix P = (G + lam I)^(-1), B = I - P * diag(1 / (diag(P) * (1 - xi) + xi))
+    # Solve dual-feasible RDLAE: P = (G + lam I)^(-1), s_j = max(lam, (1 - xi) / P_jj), B = -P * diag(s), diag(B) = 0
+    lam = float(ease_l2)
     G_t = torch.from_numpy(G_dense)
     del G_dense
-    G_t.diagonal().add_(float(ease_l2))
+    G_t.diagonal().add_(lam)
     L_chol = torch.linalg.cholesky(G_t)
     P_t = torch.cholesky_inverse(L_chol)
     del G_t, L_chol
-    dP = P_t.diagonal().clamp(min=1e-8)
-    B_t = -(P_t / dP.unsqueeze(0))
-    B_t.diagonal().zero_()
-    # RDLAE relaxed diagonal shrinkage
+    p_diag = P_t.diagonal().clamp(min=1e-6)
     if rdlae_xi > 0.0:
-        B_t = B_t * (1.0 - float(rdlae_xi))
+        s_diag = torch.clamp((1.0 - float(rdlae_xi)) / p_diag, min=lam)
+        B_t = -P_t * s_diag.unsqueeze(0)
+    else:
+        B_t = -P_t / p_diag.unsqueeze(0)
+    B_t.diagonal().zero_()
     B_mat = B_t.numpy().astype(np.float32)
     del P_t, B_t
 
@@ -1495,6 +1506,65 @@ def _build_eval_stage2_feats(
 # ---------------------------------------------------------------------------
 
 
+def _fit_fold_inductive_precisions_and_bg(
+    views: dict[str, np.ndarray],
+    fe: dict[str, np.ndarray],
+    arts: np.ndarray,
+    train_npz: Path,
+    pop_counts: np.ndarray,
+    *,
+    held_a: set[int],
+    held_r6_set: set[int],
+    base_audio_keys: tuple[str, ...] = ("mu_s", "mu_m", "mert_s", "clap2_s"),
+    max_users: int = 25000,
+    eta: float = 0.45,
+    seed: int = 7,
+) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray]]:
+    """Fit per-fold debiased taste precisions and exposure background Grams strictly on non-held artists in `fe`'s basis."""
+    n_tracks = len(arts)
+    f_allow = np.ones(n_tracks, dtype=bool)
+    if held_r6_set:
+        f_allow[list(held_r6_set)] = False
+    if held_a:
+        f_allow &= ~np.isin(arts, list(held_a))
+
+    prec_f: dict[str, np.ndarray] = {
+        k: fit_debiased_taste_precision(
+            views[k],
+            train_npz,
+            exclude_track_ids=held_r6_set,
+            exclude_artist_ids=held_a,
+            max_users=max_users,
+            seed=seed,
+        )
+        for k in base_audio_keys
+    }
+    prec_f["cf_s"] = fit_debiased_taste_precision(
+        fe["cf_s"],
+        train_npz,
+        exclude_track_ids=held_r6_set,
+        exclude_artist_ids=held_a,
+        max_users=max_users,
+        seed=seed,
+    )
+    prec_f["cf_m"] = fit_debiased_taste_precision(
+        fe["cf_m"],
+        train_npz,
+        exclude_track_ids=held_r6_set,
+        exclude_artist_ids=held_a,
+        max_users=max_users,
+        seed=seed,
+    )
+
+    bg_f: dict[str, np.ndarray] = {
+        k: compute_exposure_background_gram(views[k], pop_counts, eta=eta, allow_mask=f_allow)
+        for k in base_audio_keys
+    }
+    bg_f["cf_s"] = compute_exposure_background_gram(fe["cf_s"], pop_counts, eta=eta, allow_mask=f_allow)
+    bg_f["cf_m"] = compute_exposure_background_gram(fe["cf_m"], pop_counts, eta=eta, allow_mask=f_allow)
+    return prec_f, bg_f
+
+
 def evaluate_bench_p6_inductive_w2a(
     data_root: Path,
     *,
@@ -1769,7 +1839,23 @@ def evaluate_bench_p6_inductive_w2a(
                 f_pools.append(pool_full)
                 f_tgts.append(tg_f)
                 f_sticky.append({t for t in u.get("c_sticky_test_tracks", set()) if t in tg_f})
-            f_specs = make_p6g_stage1_specs(fe["cf_s"], fe["r_cf_s"], fe["cf_m"], fe["r_cf_m"], views, prec_m)
+            prec_f, bg_f = _fit_fold_inductive_precisions_and_bg(
+                views,
+                fe,
+                arts,
+                train_w2_npz,
+                pop_p6,
+                held_a=held_a,
+                held_r6_set=held_r6_set,
+                base_audio_keys=base_audio_keys,
+                max_users=25000,
+                eta=0.45,
+                seed=seed + 300 + fi,
+            )
+            f_specs = make_p6g_stage1_specs(fe["cf_s"], fe["r_cf_s"], fe["cf_m"], fe["r_cf_m"], views, prec_f)
+            for sp in f_specs:
+                if sp.name in bg_f:
+                    sp.bg_gram = bg_f[sp.name]
             u_f = EigenRhythmUnifiedV3(f_specs, cfg_v3)
             sc_f = combine_track_and_artist_coherence(
                 *u_f.score_components(f_items, arts, compute_artist_coherence=True),

@@ -1281,6 +1281,8 @@ def fit_chinchilla_bayes_floor(
     ci_level: float = 0.95,
     alpha_bounds: tuple[float, float] = (1e-3, 5.0),
     beta_bounds: tuple[float, float] = (1e-3, 5.0),
+    boot_use_grid: bool = True,
+    boot_restarts: int = 4,
     seed: int = 7,
 ) -> dict[str, Any]:
     """Fit empirical Chinchilla scaling law `L(N, D) = L_inf + A / N^alpha + B / D^beta`.
@@ -1351,8 +1353,8 @@ def fit_chinchilla_bayes_floor(
                 continue
             b_fit = _fit_chinchilla_single(
                 n_arr[idx], d_arr[idx], l_arr[idx],
-                huber_delta=float(huber_delta), rng=rng, n_restarts=2,
-                alpha_bounds=a_b, beta_bounds=b_b, warm_params=(warm_p,), use_grid=False,
+                huber_delta=float(huber_delta), rng=rng, n_restarts=max(2, int(boot_restarts)),
+                alpha_bounds=a_b, beta_bounds=b_b, warm_params=(warm_p,), use_grid=bool(boot_use_grid),
             )
             b_li = float(b_fit["L_inf"])
             boot_linf.append(b_li)

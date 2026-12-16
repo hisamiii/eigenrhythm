@@ -127,8 +127,13 @@ def convert_fp32_to_fp16_weights_onnx(
     converted: dict[str, str] = {}
     new_inits = []
 
+    _ROPE_FP32_TOKENS = ("rope", "rotary", "cos_cached", "sin_cached", "inv_freq", "cos_buf", "sin_buf")
     for init in graph.initializer:
         if init.data_type == TensorProto.FLOAT:
+            name_l = init.name.lower()
+            if any(tok in name_l for tok in _ROPE_FP32_TOKENS):
+                new_inits.append(init)
+                continue
             arr = numpy_helper.to_array(init)
             if arr.size >= min_elements:
                 fp16_name = f"{init.name}__fp16"
@@ -193,6 +198,34 @@ def _make_ort_session(onnx_path: str | Path, intra_threads: int | None = None):
     return ort.InferenceSession(str(onnx_path), sess_options=so, providers=["CPUExecutionProvider"])
 
 
+def _align_audio_to_static_onnx_frames(
+    sess,
+    audio: np.ndarray | torch.Tensor,
+    *,
+    hop_length: int = HOP_LENGTH,
+) -> np.ndarray:
+    """Center-crop or right-zero-pad `audio` when the ONNX session expects a fixed `n_frames`."""
+    arr = audio.detach().cpu().numpy() if isinstance(audio, torch.Tensor) else np.asarray(audio)
+    arr = np.asarray(arr, dtype=np.float32)
+    try:
+        in_shape = sess.get_inputs()[0].shape
+        expected_frames = in_shape[2] if len(in_shape) >= 3 else None
+    except Exception:  # noqa: BLE001
+        expected_frames = None
+    if not isinstance(expected_frames, int) or expected_frames <= 0:
+        return arr
+    expected_samples = int(expected_frames) * int(hop_length)
+    cur_samples = int(arr.shape[-1])
+    if cur_samples == expected_samples:
+        return arr
+    if cur_samples > expected_samples:
+        start = (cur_samples - expected_samples) // 2
+        return np.ascontiguousarray(arr[..., start : start + expected_samples])
+    pad_w = [(0, 0)] * arr.ndim
+    pad_w[-1] = (0, expected_samples - cur_samples)
+    return np.ascontiguousarray(np.pad(arr, pad_w, mode="constant", constant_values=0.0))
+
+
 def run_external_stft_onnx(
     sess,
     audio: np.ndarray | torch.Tensor,
@@ -200,9 +233,26 @@ def run_external_stft_onnx(
     fft_workers: int = 1,
 ) -> dict[str, np.ndarray]:
     """Run full external-STFT inference: PocketFFT `extract_stft_features_numpy` -> ONNX Runtime."""
-    feats, aux = extract_stft_features_numpy(audio, fft_workers=fft_workers)
+    aligned = _align_audio_to_static_onnx_frames(sess, audio)
+    feats, aux = extract_stft_features_numpy(aligned, fft_workers=fft_workers)
     outs = sess.run(ONNX_OUTPUT_NAMES, {"feats": feats, "aux_stats": aux})
     return dict(zip(ONNX_OUTPUT_NAMES, outs))
+
+
+def _build_default_parity_audio_cases(chunk_samples: int) -> dict[str, torch.Tensor]:
+    """Build canonical parity test cases: Gaussian noise, pure silence, and 10s-audio + 5s-zero-pad."""
+    gen = torch.Generator().manual_seed(42)
+    noise = torch.randn(1, 2, chunk_samples, generator=gen, dtype=torch.float32)
+    silence = torch.zeros(1, 2, chunk_samples, dtype=torch.float32)
+    active_samples = max(1, (int(chunk_samples) * 2) // 3)
+    gen_pad = torch.Generator().manual_seed(43)
+    padded = torch.zeros(1, 2, chunk_samples, dtype=torch.float32)
+    padded[:, :, :active_samples] = torch.randn(1, 2, active_samples, generator=gen_pad, dtype=torch.float32)
+    return {
+        "noise": noise,
+        "silence": silence,
+        "padded_10s_5s": padded,
+    }
 
 
 def verify_onnx_parity(
@@ -215,50 +265,71 @@ def verify_onnx_parity(
     mrl_dims: tuple[int, ...] = MRL_CF_DIMS,
     intra_threads: int | None = None,
 ) -> dict[str, dict]:
-    """Compare end-to-end PyTorch vs PocketFFT External-STFT ONNX across all 7 serving tensors + MRL prefixes."""
+    """Compare end-to-end PyTorch vs PocketFFT External-STFT ONNX across noise, silence, and zero-padded audio."""
     model = model.eval().cpu()
-    if test_audio is None:
-        gen = torch.Generator().manual_seed(42)
-        test_audio = torch.randn(1, 2, chunk_samples, generator=gen, dtype=torch.float32)
-
-    with torch.no_grad():
-        pt_outs = model.forward_serving(test_audio)
-    feats_np, aux_np = extract_stft_features_numpy(test_audio.numpy())
+    cases = {"custom": test_audio} if test_audio is not None else _build_default_parity_audio_cases(chunk_samples)
     sess = _make_ort_session(onnx_path, intra_threads=intra_threads)
-    ort_outs = sess.run(ONNX_OUTPUT_NAMES, {"feats": feats_np, "aux_stats": aux_np})
 
+    scenario_reports: dict[str, dict[str, dict]] = {}
+    for case_name, audio_t in cases.items():
+        with torch.no_grad():
+            pt_outs = model.forward_serving(audio_t)
+        feats_np, aux_np = extract_stft_features_numpy(audio_t.numpy())
+        ort_outs = sess.run(ONNX_OUTPUT_NAMES, {"feats": feats_np, "aux_stats": aux_np})
+
+        case_rep: dict[str, dict] = {}
+        for name, pt_t, ort_a in zip(ONNX_OUTPUT_NAMES, pt_outs, ort_outs):
+            pt_a = pt_t.numpy()
+            cos = _cosine_similarity_np(pt_a, ort_a)
+            max_abs = float(np.max(np.abs(pt_a - ort_a)))
+            mean_abs = float(np.mean(np.abs(pt_a - ort_a)))
+            entry: dict = {
+                "cosine": round(cos, 6),
+                "max_abs_diff": round(max_abs, 6),
+                "mean_abs_diff": round(mean_abs, 6),
+            }
+            if name == "cf_emb":
+                mrl_cos: dict[str, float] = {}
+                for d in mrl_dims:
+                    di = int(d)
+                    if 0 < di <= pt_a.shape[-1]:
+                        p_pre = pt_a[..., :di]
+                        o_pre = ort_a[..., :di]
+                        p_pre = p_pre / np.maximum(np.linalg.norm(p_pre, axis=-1, keepdims=True), 1e-8)
+                        o_pre = o_pre / np.maximum(np.linalg.norm(o_pre, axis=-1, keepdims=True), 1e-8)
+                        c_pre = _cosine_similarity_np(p_pre, o_pre)
+                        mrl_cos[f"d{di}"] = round(c_pre, 6)
+                        if c_pre < min_cosine:
+                            raise AssertionError(
+                                f"ONNX MRL parity failed for cf_emb[:{di}] [{case_name}] ({onnx_path}): "
+                                f"cosine={c_pre:.6f} < {min_cosine}"
+                            )
+                entry["mrl_cosines"] = mrl_cos
+            case_rep[name] = entry
+            if cos < min_cosine:
+                raise AssertionError(
+                    f"ONNX parity failed for {name!r} [{case_name}] ({onnx_path}): cosine={cos:.6f} < {min_cosine}"
+                )
+        scenario_reports[case_name] = case_rep
+
+    # Aggregate worst-case metrics across all tested scenarios while preserving flat head-name schema
     report: dict[str, dict] = {}
-    for name, pt_t, ort_a in zip(ONNX_OUTPUT_NAMES, pt_outs, ort_outs):
-        pt_a = pt_t.numpy()
-        cos = _cosine_similarity_np(pt_a, ort_a)
-        max_abs = float(np.max(np.abs(pt_a - ort_a)))
-        mean_abs = float(np.mean(np.abs(pt_a - ort_a)))
-        entry: dict = {
-            "cosine": round(cos, 6),
-            "max_abs_diff": round(max_abs, 6),
-            "mean_abs_diff": round(mean_abs, 6),
+    for name in ONNX_OUTPUT_NAMES:
+        worst_cos = min(sr[name]["cosine"] for sr in scenario_reports.values())
+        worst_max = max(sr[name]["max_abs_diff"] for sr in scenario_reports.values())
+        worst_mean = max(sr[name]["mean_abs_diff"] for sr in scenario_reports.values())
+        agg: dict = {
+            "cosine": worst_cos,
+            "max_abs_diff": worst_max,
+            "mean_abs_diff": worst_mean,
+            "by_case": {cn: sr[name]["cosine"] for cn, sr in scenario_reports.items()},
         }
         if name == "cf_emb":
-            mrl_cos: dict[str, float] = {}
-            for d in mrl_dims:
-                di = int(d)
-                if 0 < di <= pt_a.shape[-1]:
-                    p_pre = pt_a[..., :di]
-                    o_pre = ort_a[..., :di]
-                    p_pre = p_pre / np.maximum(np.linalg.norm(p_pre, axis=-1, keepdims=True), 1e-8)
-                    o_pre = o_pre / np.maximum(np.linalg.norm(o_pre, axis=-1, keepdims=True), 1e-8)
-                    c_pre = _cosine_similarity_np(p_pre, o_pre)
-                    mrl_cos[f"d{di}"] = round(c_pre, 6)
-                    if c_pre < min_cosine:
-                        raise AssertionError(
-                            f"ONNX MRL parity failed for cf_emb[:{di}] ({onnx_path}): cosine={c_pre:.6f} < {min_cosine}"
-                        )
-            entry["mrl_cosines"] = mrl_cos
-        report[name] = entry
-        if cos < min_cosine:
-            raise AssertionError(
-                f"ONNX parity failed for {name!r} ({onnx_path}): cosine={cos:.6f} < {min_cosine}"
-            )
+            agg["mrl_cosines"] = {
+                dk: min(sr[name]["mrl_cosines"][dk] for sr in scenario_reports.values())
+                for dk in next(iter(scenario_reports.values()))[name].get("mrl_cosines", {})
+            }
+        report[name] = agg
     return report
 
 

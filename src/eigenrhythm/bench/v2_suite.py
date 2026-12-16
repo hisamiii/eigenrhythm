@@ -375,10 +375,15 @@ def _decode_chunk_to_wav(audio_path: Path, *, short_pad_mode: str = "tile") -> n
     return _pad_short_waveform(wav, CHUNK_SAMPLES, short_pad_mode=short_pad_mode)
 
 
-def _decode_chunk_to_stft(audio_path: Path, *, short_pad_mode: str = "tile") -> tuple[np.ndarray, np.ndarray]:
+def _decode_chunk_to_stft(
+    audio_path: Path,
+    *,
+    short_pad_mode: str = "tile",
+    contiguous_energy_bands: bool = False,
+) -> tuple[np.ndarray, np.ndarray]:
     """Decode an audio file to stereo 24 kHz `CHUNK_SAMPLES` and extract `(feats (240, T), aux_stats (T, 4))`."""
     wav = _decode_chunk_to_wav(audio_path, short_pad_mode=short_pad_mode)
-    fe, au = extract_stft_features_numpy(wav[None, :, :])
+    fe, au = extract_stft_features_numpy(wav[None, :, :], contiguous_energy_bands=contiguous_energy_bands)
     return np.asarray(fe[0], dtype=np.float32), np.asarray(au[0], dtype=np.float32)
 
 
@@ -443,11 +448,17 @@ def extract_catalog_embeddings_torch(
     t_start = time.perf_counter()
     label = out_npz.name if out_npz is not None else f"{n_tracks}x{n_chunks}"
 
+    use_contiguous_bands = bool(getattr(model.cfg, "contiguous_energy_bands", False))
+
     def _decode_wav_mode(p: Path) -> np.ndarray:
         return _decode_chunk_to_wav(p, short_pad_mode=short_pad_mode)
 
     def _decode_stft_mode(p: Path) -> tuple[np.ndarray, np.ndarray]:
-        return _decode_chunk_to_stft(p, short_pad_mode=short_pad_mode)
+        return _decode_chunk_to_stft(
+            p,
+            short_pad_mode=short_pad_mode,
+            contiguous_energy_bands=use_contiguous_bands,
+        )
 
     def _prep_batch_threaded(ex: ThreadPoolExecutor, batch_items: list[tuple[int, int, Path]]) -> tuple[np.ndarray, np.ndarray | None]:
         paths = [p for _, _, p in batch_items]

@@ -798,3 +798,70 @@ def test_local_pack_zero_leakage_and_whitened_stems():
         vals = np.asarray(st_flat[sact[:, si], si, 1, :], dtype=np.float32)
         rep = check_embedding_health(vals[:2048], max_anisotropy=0.15, seed=7)
         assert abs(rep["mean_pair_cosine"]) < 0.15, f"Stem {si} failed isotropy: {rep}"
+
+
+def test_phase7_eval_setrank_r6_caller_uses_track_indices_and_held_r6() -> None:
+    """Blocker 5: phase7_eval passes return_track_indices=True and held_r6_indices to R6 SetRank/alpha tuning."""
+    import inspect
+
+    from eigenrhythm.bench import phase7_eval
+    from eigenrhythm.bench.phase6g import (
+        _build_setrank_dataset_chunked,
+        _tune_splice_alpha_internal,
+        make_p6g_v3_config,
+    )
+    from eigenrhythm.model.heads_v2 import compute_csls_hubness
+
+    src = inspect.getsource(phase7_eval.run_bench_p6_suite)
+    assert "return_track_indices=True" in src
+    assert "is_r6=True, held_r6_indices=held_r6" in src
+
+    # Exercise the exact SetRank R6 dataset + alpha-tuning path end-to-end on synthetic CPU data
+    rng = np.random.default_rng(53)
+    n_tracks, n_arts, d = 60, 12, 16
+    arts = np.arange(n_tracks, dtype=np.int64) % n_arts
+    held_r6 = np.arange(0, 15, dtype=np.int64)
+    held_r6_set = set(held_r6.tolist())
+    views_rr: dict[str, np.ndarray] = {}
+    for vn in ("cf_s", "cf_m", "mu_s", "mert_s", "clap2_s", "omar_w", "stems_w"):
+        e = rng.standard_normal((n_tracks, d)).astype(np.float32)
+        e /= np.linalg.norm(e, axis=1, keepdims=True)
+        views_rr[vn] = e
+    for vn, rk in (
+        ("cf_s", "r_cf_s"),
+        ("mu_s", "r_mu_s"),
+        ("mert_s", "r_mert_s"),
+        ("clap2_s", "r_clap2_s"),
+        ("omar_w", "r_omar"),
+        ("stems_w", "r_stems"),
+    ):
+        views_rr[rk] = compute_csls_hubness(views_rr[vn], 10)
+
+    tr_users = [
+        {
+            "train_items": (np.array([15, 16, 17], dtype=np.int64), np.array([1.5, 1.0, 2.0], dtype=np.float32)),
+            "seen_artists": {int(arts[15]), int(arts[16]), int(arts[17])},
+            "test_plays": {30: 2.0, 45: 1.0},
+        }
+        for _ in range(4)
+    ]
+    X_tr, Y_tr, A_tr, C_tr = _build_setrank_dataset_chunked(
+        tr_users, views_rr, {}, arts, make_p6g_v3_config(), top_k=15, exclude_track_ids=held_r6_set, chunk_size=4, return_track_indices=True
+    )
+    assert X_tr.shape == (4, 15, 47) and Y_tr.shape == (4, 15)
+    assert np.array_equal(A_tr, arts[C_tr])
+    assert int(C_tr.max()) >= n_arts
+
+    val_users = [
+        {"r6_test_tracks": {int(held_r6[ui % len(held_r6)])}, "c_seen_artists": {0, 1}}
+        for ui in range(4)
+    ]
+    base_r = rng.standard_normal((4, n_tracks)).astype(np.float32)
+    cands_r = [held_r6.copy() for _ in range(4)]
+    preds_r = rng.standard_normal((4, len(held_r6))).astype(np.float32)
+    alpha_r, grid_r = _tune_splice_alpha_internal(
+        base_r, cands_r, preds_r, val_users, arts, is_r6=True, held_r6_indices=held_r6
+    )
+    assert 0.0 <= alpha_r <= 1.0
+    assert isinstance(grid_r, dict) and len(grid_r) > 0
+    assert all(np.isfinite(v) for v in grid_r.values())
