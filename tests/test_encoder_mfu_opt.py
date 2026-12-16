@@ -1323,8 +1323,10 @@ def test_compiled_post_backward_step_parity_cf_exclusion_and_zero_graph_breaks()
     grads_per_group = [[torch.randn_like(p) for p in sp["params"]] for sp in post_bwd._group_specs]
     lr_ts = [sp["lr_t"] for sp in post_bwd._group_specs]
     step_ts = [sp["step_t"] for sp in post_bwd._group_specs]
-    exp = torch._dynamo.explain(post_bwd._raw_step_fn)(grads_per_group, lr_ts, step_ts, post_bwd._ema_w_t)
-    assert int(exp.graph_break_count) == 0, f"CompiledPostBackwardStep graph breaks: {exp.break_reasons}"
+    exp = torch._dynamo.explain(post_bwd._raw_step_fn)(grads_per_group, lr_ts, step_ts, post_bwd._ema_step_t)
+    assert int(exp.graph_count) == 1 and int(exp.graph_break_count) == 0, (
+        f"CompiledPostBackwardStep graph breaks: {exp.break_reasons}"
+    )
 
     # Adversarial mutant: NaN input with error_if_nonfinite=True MUST abort before mutating weights/EMA
     snap_w = {n: p.detach().clone() for n, p in m_opt.named_parameters()}
@@ -1338,6 +1340,331 @@ def test_compiled_post_backward_step_parity_cf_exclusion_and_zero_graph_breaks()
         )
     for n, p in m_opt.named_parameters():
         assert torch.equal(p, snap_w[n]), f"Weight {n} mutated despite NaN fail-closed!"
+
+
+def test_compiled_post_backward_step_nan_inf_fail_closed_direct():
+    """Blocker 1 regression: CompiledPostBackwardStep.step() directly on NaN/+Inf/-Inf grads (error_if_nonfinite=False) must be a bit-exact no-op with 0 Dynamo breaks."""
+    from bench_encoder_mfu import build_synthetic_stage1_batch
+    from eigenrhythm.encoder_v2 import CompiledPostBackwardStep, build_v2_adamw, stage1_v2_train_step
+    from eigenrhythm.encoder_v2.distill import UnwrappedModelEMA, build_wsd_scheduler
+
+    torch.manual_seed(123)
+    cfg = _tiny_v2_cfg(v22=True)
+    cfg.dropout = 0.0
+    cfg.drop_ratio = 0.0
+    model = EncoderV2Base(cfg).train()
+    crit = EncoderV2Stage1Loss().train()
+    opt = build_v2_adamw(model, crit, lr=3e-4, weight_decay=0.05, stage="stage1", exclude_cf_in_stage1=True)
+    sched = build_wsd_scheduler(opt, warmup_steps=5, total_steps=20)
+    ema = UnwrappedModelEMA(model, decay=0.99, skip_prefixes=("cf_branch.",))
+    post_bwd = CompiledPostBackwardStep(
+        opt, model, ema=ema, grad_clip=1.0, skip_ema_prefixes=("cf_branch.",), compile_backend=None
+    )
+
+    feats, aux, targets = build_synthetic_stage1_batch(2, torch.device("cpu"), seed=123)
+    # Step 1: valid finite step so params, exp_avg, exp_avg_sq, step_t, ema_step_t are non-zero
+    stage1_v2_train_step(
+        model, crit, opt, targets=targets, feats=feats, aux_stats=aux,
+        scheduler=sched, ema=ema, grad_clip=1.0, return_metrics=False, error_if_nonfinite=False,
+        post_bwd_step=post_bwd,
+    )
+    post_bwd.sync_optimizer_state_steps()
+    assert ema.num_updates == 1
+
+    # Snapshot EVERY param, EMA shadow, exp_avg, exp_avg_sq, step_t, ema_step_t
+    snap_params = {n: p.detach().clone() for n, p in model.named_parameters()}
+    snap_crit = {n: p.detach().clone() for n, p in crit.named_parameters()}
+    snap_ema = {k: v.detach().clone() for k, v in ema.shadow.items()}
+    snap_m = {id(p): opt.state[p]["exp_avg"].detach().clone() for sp in post_bwd._group_specs for p in sp["params"]}
+    snap_v = {id(p): opt.state[p]["exp_avg_sq"].detach().clone() for sp in post_bwd._group_specs for p in sp["params"]}
+    snap_steps = [sp["step_t"].detach().clone() for sp in post_bwd._group_specs]
+    snap_ema_step = post_bwd._ema_step_t.detach().clone()
+
+    for bad_val in (float("nan"), float("inf"), float("-inf")):
+        # Populate finite grads on all active params, then poison a single grad element
+        for sp in post_bwd._group_specs:
+            for p in sp["params"]:
+                p.grad = torch.randn_like(p) * 0.01
+        first_p = post_bwd._group_specs[0]["params"][0]
+        first_p.grad.view(-1)[0] = bad_val
+
+        res = post_bwd.step()
+        assert res is not None
+        tot_norm, _ = res
+        assert not bool(torch.isfinite(tot_norm).item()), f"Expected non-finite total_norm for {bad_val}"
+
+        for n, p in model.named_parameters():
+            assert torch.equal(p, snap_params[n]), f"Model param {n} mutated on bad_val={bad_val}!"
+        for n, p in crit.named_parameters():
+            assert torch.equal(p, snap_crit[n]), f"Crit param {n} mutated on bad_val={bad_val}!"
+        for k, v in ema.shadow.items():
+            assert torch.equal(v, snap_ema[k]), f"EMA shadow {k} mutated on bad_val={bad_val}!"
+        for sp, st0 in zip(post_bwd._group_specs, snap_steps, strict=True):
+            assert torch.equal(sp["step_t"], st0), f"step_t incremented on bad_val={bad_val}!"
+            for p in sp["params"]:
+                assert torch.equal(opt.state[p]["exp_avg"], snap_m[id(p)]), f"exp_avg mutated on bad_val={bad_val}!"
+                assert torch.equal(opt.state[p]["exp_avg_sq"], snap_v[id(p)]), f"exp_avg_sq mutated on bad_val={bad_val}!"
+        assert torch.equal(post_bwd._ema_step_t, snap_ema_step), f"ema_step_t incremented on bad_val={bad_val}!"
+        post_bwd.sync_optimizer_state_steps()
+        assert ema.num_updates == 1
+
+    # Also verify step-1 NaN (before any finite step: step_t == 0 -> safe_st prevents 0-div!)
+    m0 = EncoderV2Base(cfg).train()
+    c0 = EncoderV2Stage1Loss().train()
+    o0 = build_v2_adamw(m0, c0, lr=3e-4, weight_decay=0.05, stage="stage1", exclude_cf_in_stage1=True)
+    e0 = UnwrappedModelEMA(m0, decay=0.99, skip_prefixes=("cf_branch.",))
+    pb0 = CompiledPostBackwardStep(o0, m0, ema=e0, grad_clip=1.0, compile_backend=None)
+    s0_p = {n: p.detach().clone() for n, p in m0.named_parameters()}
+    for g in o0.param_groups:
+        for p in g["params"]:
+            p.grad = torch.full_like(p, float("inf"))
+    pb0.step()
+    pb0.sync_optimizer_state_steps()
+    for n, p in m0.named_parameters():
+        assert torch.equal(p, s0_p[n])
+    assert e0.num_updates == 0
+
+    # Confirm recovery on next valid finite step (step_t & ema.num_updates advance to 2)
+    stage1_v2_train_step(
+        model, crit, opt, targets=targets, feats=feats, aux_stats=aux,
+        scheduler=sched, ema=ema, grad_clip=1.0, return_metrics=False, error_if_nonfinite=False,
+        post_bwd_step=post_bwd,
+    )
+    post_bwd.sync_optimizer_state_steps()
+    assert ema.num_updates == 2
+    assert all(float(sp["step_t"].item()) == 2.0 for sp in post_bwd._group_specs)
+
+    # Zero Dynamo graph breaks on the NaN/Inf-gated step function
+    torch._dynamo.reset()
+    gs = [[torch.randn_like(p) for p in sp["params"]] for sp in post_bwd._group_specs]
+    exp = torch._dynamo.explain(post_bwd._raw_step_fn)(
+        gs, [sp["lr_t"] for sp in post_bwd._group_specs], [sp["step_t"] for sp in post_bwd._group_specs], post_bwd._ema_step_t
+    )
+    assert int(exp.graph_count) == 1 and int(exp.graph_break_count) == 0, f"Graph breaks: {exp.break_reasons}"
+
+
+def test_resume_legacy_cba81ea_stage1_checkpoint_under_default_exclude_cf(tmp_path):
+    """Blocker 2 regression: resuming a cba81ea-style Stage-1 ckpt (with cf_branch in opt1) under default exclude_cf_in_stage1=True must succeed and preserve active AdamW moments."""
+    from bench_encoder_mfu import build_synthetic_stage1_batch
+    from eigenrhythm.encoder_v2 import build_v2_adamw, load_v2_checkpoint, save_v2_checkpoint, stage1_v2_train_step
+    from eigenrhythm.encoder_v2.distill import UnwrappedModelEMA, build_wsd_scheduler
+    import w3_train_worker as w3
+
+    torch.manual_seed(77)
+    cfg = _tiny_v2_cfg(v22=True)
+    cfg.dropout = 0.0
+    cfg.drop_ratio = 0.0
+
+    # 1. Simulate legacy cba81ea Stage-1 training (exclude_cf_in_stage1=False)
+    m_leg = EncoderV2Base(cfg).train()
+    c_leg = EncoderV2Stage1Loss().train()
+    opt_leg = build_v2_adamw(m_leg, c_leg, lr=3e-4, weight_decay=0.05, stage="stage1", exclude_cf_in_stage1=False)
+    sched_leg = build_wsd_scheduler(opt_leg, warmup_steps=5, total_steps=20)
+    ema_leg = UnwrappedModelEMA(m_leg, decay=0.99)
+    feats, aux, targets = build_synthetic_stage1_batch(2, torch.device("cpu"), seed=77)
+    for _ in range(2):
+        stage1_v2_train_step(
+            m_leg, c_leg, opt_leg, targets=targets, feats=feats, aux_stats=aux,
+            scheduler=sched_leg, ema=ema_leg, grad_clip=1.0, return_metrics=False, error_if_nonfinite=False,
+        )
+    ckpt_p = save_v2_checkpoint(
+        tmp_path / "cba81ea_stage1.pt",
+        model=m_leg, optimizer=opt_leg, scheduler=sched_leg, criterion=c_leg, ema=ema_leg, step=2, stage="stage1",
+    )
+
+    # 2. Resume under default TrainV2Config (exclude_cf_in_stage1=True)
+    default_tcfg = w3.TrainV2Config.v22_defaults()
+    assert default_tcfg.exclude_cf_in_stage1 is True
+    args_no_excl = w3.parse_args(["--no-exclude-cf-in-stage1"])
+    tcfg_no_excl = w3._train_cfg_from_args(args_no_excl)
+    assert tcfg_no_excl.exclude_cf_in_stage1 is False
+
+    m_new = EncoderV2Base(cfg).train()
+    c_new = EncoderV2Stage1Loss().train()
+    opt_new = build_v2_adamw(m_new, c_new, lr=3e-4, weight_decay=0.05, stage="stage1", exclude_cf_in_stage1=True)
+    sched_new = build_wsd_scheduler(opt_new, warmup_steps=5, total_steps=20)
+    ema_new = UnwrappedModelEMA(m_new, decay=0.99, skip_prefixes=("cf_branch.",))
+    meta = load_v2_checkpoint(
+        ckpt_p, model=m_new, optimizer=opt_new, scheduler=sched_new, criterion=c_new, ema=ema_new, restore_rng=False
+    )
+    assert meta["step"] == 2
+
+    # Every active Stage-1 param's AdamW state (step, exp_avg, exp_avg_sq) must match legacy bit-for-bit!
+    leg_by_name = {n: p for n, p in m_leg.named_parameters()}
+    new_by_name = {n: p for n, p in m_new.named_parameters()}
+    checked = 0
+    for name, p_new in new_by_name.items():
+        if name.startswith("cf_branch."):
+            assert p_new not in opt_new.state
+            continue
+        p_leg = leg_by_name[name]
+        if p_leg in opt_leg.state and "exp_avg" in opt_leg.state[p_leg]:
+            assert p_new in opt_new.state
+            assert torch.equal(opt_new.state[p_new]["exp_avg"], opt_leg.state[p_leg]["exp_avg"])
+            assert torch.equal(opt_new.state[p_new]["exp_avg_sq"], opt_leg.state[p_leg]["exp_avg_sq"])
+            assert float(opt_new.state[p_new]["step"].item()) == 2.0
+            checked += 1
+    assert checked > 20
+
+    # 3. Reverse direction: save exclude_cf=True ckpt and load with --no-exclude-cf-in-stage1
+    ckpt_excl = save_v2_checkpoint(
+        tmp_path / "new_excl_stage1.pt",
+        model=m_new, optimizer=opt_new, scheduler=sched_new, criterion=c_new, ema=ema_new, step=2, stage="stage1",
+    )
+    m_rev = EncoderV2Base(cfg).train()
+    c_rev = EncoderV2Stage1Loss().train()
+    opt_rev = build_v2_adamw(m_rev, c_rev, lr=3e-4, weight_decay=0.05, stage="stage1", exclude_cf_in_stage1=False)
+    load_v2_checkpoint(ckpt_excl, model=m_rev, optimizer=opt_rev, criterion=c_rev, restore_rng=False)
+    rev_by_name = {n: p for n, p in m_rev.named_parameters()}
+    for name, p_rev in rev_by_name.items():
+        if not name.startswith("cf_branch.") and new_by_name[name] in opt_new.state:
+            assert torch.equal(opt_rev.state[p_rev]["exp_avg"], opt_new.state[new_by_name[name]]["exp_avg"])
+
+    # 4. Adversarial mutant: corrupted optimizer param_group length must still fail closed with ValueError
+    raw_bad = torch.load(ckpt_p, map_location="cpu", weights_only=False)
+    raw_bad["optimizer_state"]["param_groups"][0]["params"] = raw_bad["optimizer_state"]["param_groups"][0]["params"][:-3]
+    bad_p = tmp_path / "corrupt_stage1.pt"
+    torch.save(raw_bad, bad_p)
+    with pytest.raises(ValueError):
+        load_v2_checkpoint(bad_p, model=m_new, optimizer=opt_new, criterion=c_new, restore_rng=False)
+
+
+def test_stage1_final_ckpt_syncs_compiled_post_bwd_step_and_ema_updates(tmp_path):
+    """Blocker 3 regression: stage1_final.pt saved after CompiledPostBackwardStep steps must have synced opt step & ema.num_updates."""
+    from bench_encoder_mfu import build_synthetic_stage1_batch
+    from eigenrhythm.encoder_v2 import CompiledPostBackwardStep, build_v2_adamw, save_v2_checkpoint, stage1_v2_train_step
+    from eigenrhythm.encoder_v2.distill import UnwrappedModelEMA, build_wsd_scheduler
+
+    torch.manual_seed(55)
+    cfg = _tiny_v2_cfg(v22=True)
+    cfg.dropout = 0.0
+    cfg.drop_ratio = 0.0
+    model = EncoderV2Base(cfg).train()
+    crit = EncoderV2Stage1Loss().train()
+    opt = build_v2_adamw(model, crit, lr=3e-4, weight_decay=0.05, stage="stage1", exclude_cf_in_stage1=True)
+    sched = build_wsd_scheduler(opt, warmup_steps=5, total_steps=20)
+    ema = UnwrappedModelEMA(model, decay=0.99, skip_prefixes=("cf_branch.",))
+    post_bwd = CompiledPostBackwardStep(opt, model, ema=ema, grad_clip=1.0, compile_backend=None)
+
+    feats, aux, targets = build_synthetic_stage1_batch(2, torch.device("cpu"), seed=55)
+    for _ in range(4):
+        stage1_v2_train_step(
+            model, crit, opt, targets=targets, feats=feats, aux_stats=aux,
+            scheduler=sched, ema=ema, grad_clip=1.0, return_metrics=False, error_if_nonfinite=False,
+            post_bwd_step=post_bwd,
+        )
+
+    # Sync right before final checkpoint save (matching w3_train_worker.py before stage1_final.pt)
+    post_bwd.sync_optimizer_state_steps()
+    final_p = save_v2_checkpoint(
+        tmp_path / "stage1_final.pt",
+        model=model, optimizer=opt, scheduler=sched, criterion=crit, ema=ema, step=4, stage="stage1",
+    )
+    loaded = torch.load(final_p, map_location="cpu", weights_only=False)
+    assert loaded["ema_state"]["num_updates"] == 4
+    st_dict = loaded["optimizer_state"]["state"]
+    assert len(st_dict) > 0
+    for pid, st_entry in st_dict.items():
+        sv = st_entry["step"]
+        step_val = float(sv.item() if isinstance(sv, torch.Tensor) else sv)
+        assert step_val == 4.0, f"Stale optimizer step {step_val} != 4.0 for param id {pid}"
+
+
+def test_fused_layer_weighting_backward_hooks_and_fp16_autocast_dtype():
+    """Blocker 4 regression: backward hooks on layer_weights fire cleanly, fp32 inputs under fp16 autocast never downcast, and 0 Dynamo breaks."""
+    torch.manual_seed(31)
+    cfg = _tiny_v2_cfg(v22=True)
+    cfg.dropout = 0.0
+    cfg.drop_ratio = 0.0
+    cfg.fused_layer_weighting = True
+
+    # 1. register_full_backward_hook on layer_weights['mulan'] MUST fire
+    m_hook = EncoderV2Base(cfg).train()
+    bwd_fired = {"count": 0}
+
+    def _bwd_hook(_mod, _gin, _gout):
+        bwd_fired["count"] += 1
+
+    h = m_hook.layer_weights["mulan"].register_full_backward_hook(_bwd_hook)
+    try:
+        out = m_hook(feats=torch.randn(2, 240, 144), aux_stats=torch.randn(2, 144, 4), include_cf=False)
+        out["mulan_emb"].sum().backward()
+    finally:
+        h.remove()
+    assert bwd_fired["count"] == 1, f"Expected full backward hook to fire once, got {bwd_fired['count']}"
+
+    # 2. fp32 stacked_2d under fp16 autocast must NOT be silently downcast to fp16 by fused torch.mm
+    m_fp = EncoderV2Base(cfg).eval()
+    seen_hn_dtype: list[torch.dtype] = []
+    # Force layer_outs to fp32 by wrapping stem/early/upper in fp32 while entering fp16 autocast around head_norms
+    # Verify via direct hook on head_norms['mulan'] when layer_outs remain fp32 under CPU fp16 autocast
+    h_hn = m_fp.head_norms["mulan"].register_forward_pre_hook(lambda _m, inp: seen_hn_dtype.append(inp[0].dtype))
+    # Patch trunk to output fp32 layer_outs inside fp16 autocast so stacked_2d is genuinely fp32!
+    orig_upper = m_fp._run_upper_stack
+
+    def _fp32_upper(cur, cos, sin, pids):
+        with torch.amp.autocast(device_type="cpu", enabled=False):
+            outs = orig_upper(cur.float(), cos.float(), sin.float(), pids)
+        return [o.float() for o in outs]
+
+    m_fp._run_upper_stack = _fp32_upper  # type: ignore[method-assign]
+    orig_early = m_fp.early_layers[0].forward
+
+    def _fp32_early(x):
+        with torch.amp.autocast(device_type="cpu", enabled=False):
+            return orig_early(x.float()).float()
+
+    m_fp.early_layers[0].forward = _fp32_early  # type: ignore[method-assign]
+    try:
+        with torch.no_grad(), torch.amp.autocast(device_type="cpu", dtype=torch.float16):
+            _ = m_fp.forward_features(torch.randn(2, 240, 144), torch.randn(2, 144, 4), include_cf=False)
+    finally:
+        h_hn.remove()
+    assert seen_hn_dtype == [torch.float32], f"fp32 stacked_2d was downcast under fp16 autocast: {seen_hn_dtype}"
+
+    # 3. 0 Dynamo graph breaks with fused_layer_weighting=True (no hooks attached)
+    m_dyn = EncoderV2Base(cfg).eval()
+    torch._dynamo.reset()
+    exp = torch._dynamo.explain(m_dyn)(feats=torch.randn(2, 240, 144), aux_stats=torch.randn(2, 144, 4), include_cf=False)
+    assert int(exp.graph_break_count) == 0, f"Fused layer weighting Dynamo graph breaks: {exp.break_reasons}"
+
+
+def test_multi_query_cross_attn_fp16_prescale_no_overflow():
+    """Secondary 1 regression: MultiQueryStemCrossAttention Q<=16 pre-scales q before matmul so large fp16 inputs never overflow to Inf/NaN."""
+    from eigenrhythm.encoder_v2 import MultiQueryStemCrossAttention
+
+    torch.manual_seed(88)
+    mca_fp32 = MultiQueryStemCrossAttention(192, n_queries=5, n_heads=6, dropout=0.0).eval()
+    # Set q_proj/k_proj/v_proj weights so unscaled dot product across Dh=32 exceeds fp16 max (65504)
+    # while pre-scaled (q / sqrt(32)) @ k^T stays finite (~16000 < 65504)!
+    with torch.no_grad():
+        mca_fp32.queries.fill_(1.0)
+        mca_fp32.q_proj.weight.fill_(0.35)
+        mca_fp32.q_proj.bias.zero_()
+        mca_fp32.k_proj.weight.fill_(0.35)
+        mca_fp32.k_proj.bias.zero_()
+        mca_fp32.v_proj.weight.copy_(torch.eye(192) * 0.1)
+        mca_fp32.v_proj.bias.zero_()
+        mca_fp32.out_proj.weight.copy_(torch.eye(192))
+        mca_fp32.out_proj.bias.zero_()
+
+    mca_fp16 = MultiQueryStemCrossAttention(192, n_queries=5, n_heads=6, dropout=0.0).eval()
+    mca_fp16.load_state_dict(mca_fp32.state_dict())
+    mca_fp16 = mca_fp16.half()
+
+    x = torch.ones(2, 6, 8, 192)
+    # Confirm unscaled matmul WOULD overflow fp16 (sanity check that test actually exercises the bug!)
+    with torch.no_grad():
+        kv16 = mca_fp16.norm_kv(x.half())
+        q16 = mca_fp16.q_proj(mca_fp16.queries).reshape(1, 1, 5, 6, 32).permute(0, 1, 3, 2, 4)
+        k16 = mca_fp16.k_proj(kv16).reshape(2, 6, 8, 6, 32).permute(0, 1, 3, 2, 4)
+        unscaled_logits = torch.matmul(q16, k16.transpose(-2, -1))
+        assert bool(torch.isinf(unscaled_logits).any().item()), "Test setup must trigger fp16 overflow without pre-scaling"
+
+        out16 = mca_fp16(x.half())
+        out32 = mca_fp32(x)
+    assert bool(torch.isfinite(out16).all().item()), "MultiQueryStemCrossAttention overflowed fp16 despite pre-scaling!"
+    assert torch.allclose(out16.float(), out32, atol=1e-2, rtol=1e-2)
 
 
 def test_fx_roofline_simulator_invariants_and_monotonicity():

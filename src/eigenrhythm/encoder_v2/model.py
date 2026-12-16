@@ -50,6 +50,7 @@ import torch.nn.functional as F
 from torch import nn
 from torch.utils.checkpoint import checkpoint as _grad_checkpoint
 
+from eigenrhythm.device import amp_device_type
 from eigenrhythm.encoder_v1.frontend import (
     CHUNK_SAMPLES,
     FUSED_N_FFT,
@@ -148,7 +149,7 @@ class MultiQueryStemCrossAttention(nn.Module):
         if torch.onnx.is_in_onnx_export():
             k = self.k_proj(kv).reshape(B, K, W, H, Dh).permute(0, 1, 3, 2, 4)
             v = self.v_proj(kv).reshape(B, K, W, H, Dh).permute(0, 1, 3, 2, 4)
-            logits = torch.matmul(q, k.transpose(-2, -1)) * self.scale  # (B, K, H, Q, W)
+            logits = torch.matmul(q * self.scale, k.transpose(-2, -1))  # (B, K, H, Q, W)
             w = self.attn_drop(torch.softmax(logits, dim=-1))
             out = torch.matmul(w, v)  # (B, K, H, Q, Dh)
         else:
@@ -166,7 +167,8 @@ class MultiQueryStemCrossAttention(nn.Module):
             if Q <= 16:
                 # For tiny Q (Q=4,5 stems), explicit matmul+fp32-softmax avoids TPU FlashAttention/SDPA
                 # 128-row padding waste (32x MXU waste on Q=4) and fuses cleanly in XLA/Inductor.
-                logits = torch.matmul(q, k.transpose(-2, -1)) * self.scale  # (B, K, H, Q, W)
+                # Pre-scale q BEFORE matmul to prevent fp16 dot-product overflow.
+                logits = torch.matmul(q * self.scale, k.transpose(-2, -1))  # (B, K, H, Q, W)
                 w = self.attn_drop(torch.softmax(logits, dim=-1, dtype=torch.float32).to(dtype=v.dtype))
                 out = torch.matmul(w, v)  # (B, K, H, Q, Dh)
             else:
@@ -1392,7 +1394,12 @@ class EncoderV2Base(nn.Module):
         # backward `aten.add.Tensor` gradient accumulations (~6.5 GB HBM saved/step at B=128) with
         # zero checkpoint/state_dict changes and exact numerical parity.
         has_lw_hooks = any(
-            bool(getattr(m, "_forward_hooks", None) or getattr(m, "_forward_pre_hooks", None))
+            bool(
+                getattr(m, "_forward_hooks", None)
+                or getattr(m, "_forward_pre_hooks", None)
+                or getattr(m, "_backward_hooks", None)
+                or getattr(m, "_backward_pre_hooks", None)
+            )
             for m in self.layer_weights.values()
         )
         if self.use_layer_weighting and bool(c.fused_layer_weighting) and not has_lw_hooks:
@@ -1400,29 +1407,34 @@ class EncoderV2Base(nn.Module):
             L_tot = stacked_l.shape[0]
             B_s, T_s, D_s = stacked_l.shape[1], stacked_l.shape[2], stacked_l.shape[3]
             stacked_2d = stacked_l.reshape(L_tot, B_s * T_s * D_s)
+            # Run `torch.mm` with autocast disabled so exact `stacked_2d.dtype` is always preserved
+            # (prevents silent fp32 -> fp16 downcast under fp16 autocast while keeping bf16 in bf16).
+            mm_dev = amp_device_type(stacked_2d)
             if bool(c.isolate_dynamics_trunk):
                 main_names = ("stream", "gate", "mulan", "clap2", "mert")
                 w_main = torch.stack(
                     [F.softmax(self.layer_weights[k].logits.float(), dim=0) for k in main_names],
                     dim=0,
                 ).to(dtype=stacked_2d.dtype)
-                h_main = torch.mm(w_main, stacked_2d).view(5, B_s, T_s, D_s)
+                with torch.amp.autocast(device_type=mm_dev, enabled=False):
+                    h_main = torch.mm(w_main, stacked_2d).view(5, B_s, T_s, D_s)
                 h_stream = self.head_norms["stream"](h_main[0])
                 h_gate = self.head_norms["gate"](h_main[1])
                 h_mulan = self.head_norms["mulan"](h_main[2])
                 h_clap2 = self.head_norms["clap2"](h_main[3])
                 h_mert = self.head_norms["mert"](h_main[4])
                 w_dyn = F.softmax(self.layer_weights["dynamics"].logits.float(), dim=0).to(dtype=stacked_2d.dtype)
-                h_dyn = self.head_norms["dynamics"](
-                    torch.mm(w_dyn.unsqueeze(0), stacked_2d.detach()).view(B_s, T_s, D_s)
-                )
+                with torch.amp.autocast(device_type=mm_dev, enabled=False):
+                    h_dyn_in = torch.mm(w_dyn.unsqueeze(0), stacked_2d.detach()).view(B_s, T_s, D_s)
+                h_dyn = self.head_norms["dynamics"](h_dyn_in)
             else:
                 all_names = ("stream", "gate", "mulan", "clap2", "mert", "dynamics")
                 w_all = torch.stack(
                     [F.softmax(self.layer_weights[k].logits.float(), dim=0) for k in all_names],
                     dim=0,
                 ).to(dtype=stacked_2d.dtype)
-                h_all = torch.mm(w_all, stacked_2d).view(6, B_s, T_s, D_s)
+                with torch.amp.autocast(device_type=mm_dev, enabled=False):
+                    h_all = torch.mm(w_all, stacked_2d).view(6, B_s, T_s, D_s)
                 h_stream = self.head_norms["stream"](h_all[0])
                 h_gate = self.head_norms["gate"](h_all[1])
                 h_mulan = self.head_norms["mulan"](h_all[2])

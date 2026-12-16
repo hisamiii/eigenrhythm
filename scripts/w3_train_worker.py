@@ -7504,6 +7504,8 @@ def run_production_training(
                 if s1_loss_accum is not None and not bool(torch.isfinite(s1_loss_accum).item()):
                     raise RuntimeError("Non-finite Stage-1 loss detected at end of Stage-1 loop")
             finally:
+                if s1_post_bwd_step is not None:
+                    s1_post_bwd_step.sync_optimizer_state_steps()
                 if ram_slab_pool is not None:
                     ram_slab_info = ram_slab_pool.summary()
                 s1_prefetch.close()
@@ -7568,6 +7570,8 @@ def run_production_training(
                     for mk, vals in sorted(val_head_accum.items()):
                         val_s1[f"val_{mk}"] = round(float(np.mean(vals)), 6)
 
+            if s1_post_bwd_step is not None:
+                s1_post_bwd_step.sync_optimizer_state_steps()
             s1_final = save_v2_checkpoint(
                 work_d / "stage1_final.pt",
                 model=model,
@@ -8430,6 +8434,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--no-fused-layer-weighting", dest="fused_layer_weighting", action="store_false")
     p.add_argument("--compiled-post-bwd", dest="compiled_post_bwd", action="store_true", default=True)
     p.add_argument("--no-compiled-post-bwd", dest="compiled_post_bwd", action="store_false")
+    p.add_argument("--exclude-cf-in-stage1", dest="exclude_cf_in_stage1", action="store_true", default=True)
+    p.add_argument("--no-exclude-cf-in-stage1", dest="exclude_cf_in_stage1", action="store_false")
     p.add_argument("--no-hf-push", action="store_true", default=False)
     p.add_argument("--async-hf-push", dest="async_hf_push", action="store_true", default=True)
     p.add_argument("--no-async-hf-push", dest="async_hf_push", action="store_false")
@@ -8467,6 +8473,7 @@ def _train_cfg_from_args(args: argparse.Namespace) -> TrainV2Config:
         attn_impl=str(args.attn_impl),
         fused_layer_weighting=bool(args.fused_layer_weighting),
         compiled_post_bwd=bool(args.compiled_post_bwd),
+        exclude_cf_in_stage1=bool(args.exclude_cf_in_stage1),
         num_workers=args.num_workers,
         prefetch_factor=args.prefetch_factor,
         hf_repo=args.hf_repo,

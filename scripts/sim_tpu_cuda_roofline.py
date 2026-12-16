@@ -1006,7 +1006,7 @@ def trace_stage1_step(
     for o in out_args[1:]:
         if isinstance(o, torch.fx.Node) and o not in fw_placeholders and id(o) not in seen_saved:
             # Skip redundant fp32 copy saved purely for CPU-decomposed RMSNorm backward when bf16 input is also saved
-            if "aten._to_copy." in str(o.target) and o.all_input_nodes and o.all_input_nodes[0] in seen_saved:
+            if "aten._to_copy." in str(o.target) and o.all_input_nodes and id(o.all_input_nodes[0]) in seen_saved:
                 continue
             seen_saved.add(id(o))
             saved_act_bytes += _effective_bf16_nbytes(_node_val(o))

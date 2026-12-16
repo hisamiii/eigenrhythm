@@ -2295,7 +2295,8 @@ class CompiledPostBackwardStep:
         self._group_specs: list[dict[str, Any]] = []
         self._ema_dsts: list[torch.Tensor] = []
         self._ema_srcs: list[torch.Tensor] = []
-        self._ema_w_t: torch.Tensor | None = None
+        self._ema_step_t: torch.Tensor | None = None
+        self._ema_decay: float = float(ema.decay) if ema is not None else 0.0
         self._step_fn: Any = None
         self._compiled_enabled: bool = False
         self._compile_reason: str = "uninitialized"
@@ -2372,11 +2373,13 @@ class CompiledPostBackwardStep:
                     self.ema.shadow[name] = dst
                 self._ema_dsts.append(dst)
                 self._ema_srcs.append(p.detach())
-            self._ema_w_t = torch.tensor(0.0, dtype=torch.float32, device=dev)
+            self._ema_step_t = torch.tensor(float(self.ema.num_updates), dtype=torch.float32, device=dev)
+            self._ema_decay = float(self.ema.decay)
 
         group_specs = self._group_specs
         ema_dsts = self._ema_dsts
         ema_srcs = self._ema_srcs
+        ema_decay_val = self._ema_decay
         grad_clip_val = self.grad_clip
 
         @torch.no_grad()
@@ -2384,20 +2387,24 @@ class CompiledPostBackwardStep:
             grads_per_group: list[list[torch.Tensor]],
             lr_tensors: list[torch.Tensor],
             step_tensors: list[torch.Tensor],
-            ema_w_t: torch.Tensor | None,
+            ema_step_t: torch.Tensor | None,
         ) -> torch.Tensor:
             all_grads: list[torch.Tensor] = []
             for gl in grads_per_group:
                 all_grads.extend(gl)
             norms = torch._foreach_norm(all_grads, 2.0)
             total_norm = torch.linalg.vector_norm(torch.stack(norms), 2.0)
-            if grad_clip_val > 0.0:
-                clip_coef = (grad_clip_val / (total_norm + 1e-6)).clamp(max=1.0)
-                torch._foreach_mul_(all_grads, clip_coef)
+            # On-device fail-closed NaN/Inf gate (0 host syncs, 0 Dynamo graph breaks):
+            # When total_norm is NaN or Inf, sanitize grads to 0 before clip scaling (never Inf * 0.0)
+            # and gate every param, exp_avg, exp_avg_sq, step_t, and EMA update to a bit-exact no-op.
+            is_finite = torch.isfinite(total_norm)
+            fin_f = is_finite.to(dtype=step_tensors[0].dtype)
+            safe_norm = torch.where(is_finite, total_norm, torch.ones_like(total_norm))
+            clip_coef = (grad_clip_val / (safe_norm + 1e-6)).clamp(max=1.0) if grad_clip_val > 0.0 else None
 
             for idx, sp in enumerate(group_specs):
                 params = sp["params"]
-                grads = grads_per_group[idx]
+                raw_grads = grads_per_group[idx]
                 exp_avgs = sp["exp_avgs"]
                 exp_avg_sqs = sp["exp_avg_sqs"]
                 b1 = sp["beta1"]
@@ -2406,18 +2413,34 @@ class CompiledPostBackwardStep:
                 wd = sp["weight_decay"]
                 lr_t = lr_tensors[idx]
                 st_t = step_tensors[idx]
+                n_p = len(params)
 
-                st_t.add_(1.0)
-                bc1 = 1.0 - (b1 ** st_t)
-                bc2 = 1.0 - (b2 ** st_t)
-                neg_step_size = -(lr_t / bc1)
+                safe_grads = [torch.where(is_finite, g, torch.zeros_like(g)) for g in raw_grads]
+                if clip_coef is not None:
+                    torch._foreach_mul_(safe_grads, clip_coef)
+
+                st_t.add_(fin_f)
+                safe_st = st_t.clamp(min=1.0)
+                bc1 = 1.0 - (b1 ** safe_st)
+                bc2 = 1.0 - (b2 ** safe_st)
+                neg_step_size = torch.where(is_finite, -(lr_t / bc1), torch.zeros_like(lr_t))
                 inv_bc2_sqrt = bc2.sqrt().reciprocal()
 
                 if wd != 0.0:
-                    torch._foreach_mul_(params, 1.0 - lr_t * wd)
-                torch._foreach_lerp_(exp_avgs, grads, 1.0 - b1)
-                torch._foreach_mul_(exp_avg_sqs, b2)
-                torch._foreach_addcmul_(exp_avg_sqs, grads, grads, 1.0 - b2)
+                    wd_scale = torch.where(is_finite, 1.0 - lr_t * wd, torch.ones_like(lr_t))
+                    torch._foreach_mul_(params, wd_scale)
+                one_minus_b1 = torch.where(is_finite, torch.full_like(lr_t, 1.0 - b1), torch.zeros_like(lr_t))
+                b2_eff = torch.where(is_finite, torch.full_like(lr_t, b2), torch.ones_like(lr_t))
+                one_minus_b2 = torch.where(is_finite, torch.full_like(lr_t, 1.0 - b2), torch.zeros_like(lr_t))
+
+                torch._foreach_lerp_(exp_avgs, safe_grads, one_minus_b1)
+                torch._foreach_mul_(exp_avg_sqs, b2_eff)
+                torch._foreach_addcmul_(
+                    exp_avg_sqs,
+                    safe_grads,
+                    safe_grads,
+                    one_minus_b2.reshape(1).repeat(n_p),
+                )
                 denom = torch._foreach_sqrt(exp_avg_sqs)
                 torch._foreach_mul_(denom, inv_bc2_sqrt)
                 torch._foreach_add_(denom, eps)
@@ -2425,11 +2448,15 @@ class CompiledPostBackwardStep:
                     params,
                     exp_avgs,
                     denom,
-                    neg_step_size.reshape(1).repeat(len(params)),
+                    neg_step_size.reshape(1).repeat(n_p),
                 )
 
-            if ema_dsts and ema_w_t is not None:
-                torch._foreach_lerp_(ema_dsts, ema_srcs, ema_w_t)
+            if ema_dsts and ema_step_t is not None:
+                ema_step_t.add_(fin_f)
+                # Matches ModelEMA.current_decay(): min(decay, (1 + num_updates) / (10 + num_updates))
+                d_t = ((1.0 + ema_step_t) / (10.0 + ema_step_t)).clamp(max=ema_decay_val)
+                ema_w_eff = torch.where(is_finite, 1.0 - d_t, torch.zeros_like(d_t))
+                torch._foreach_lerp_(ema_dsts, ema_srcs, ema_w_eff)
             return total_norm
 
         self._raw_step_fn = _fused_step
@@ -2461,7 +2488,7 @@ class CompiledPostBackwardStep:
 
     @torch.no_grad()
     def sync_optimizer_state_steps(self) -> None:
-        """Copy shared per-group `step_t` back into every `optimizer.state[p]['step']` for ckpt/eager parity."""
+        """Copy shared per-group `step_t` and `ema_step_t` back into `optimizer.state` & `ema.num_updates`."""
         if not self._initialized:
             return
         for sp in self._group_specs:
@@ -2474,10 +2501,12 @@ class CompiledPostBackwardStep:
                         cur.copy_(st_t.to(device=cur.device, dtype=cur.dtype))
                     else:
                         st["step"] = float(st_t.item())
+        if self.ema is not None and self._ema_step_t is not None:
+            self.ema.num_updates = int(round(float(self._ema_step_t.item())))
 
     @torch.no_grad()
     def pull_steps_from_optimizer_state(self) -> None:
-        """Refresh `step_t` from `optimizer.state[p]['step']` after an eager fallback `optimizer.step()`."""
+        """Refresh `step_t` and `ema_step_t` from `optimizer.state` & `ema.num_updates` after eager fallback."""
         if not self._initialized:
             return
         for sp in self._group_specs:
@@ -2490,10 +2519,12 @@ class CompiledPostBackwardStep:
                     if v > max_s:
                         max_s = v
             sp["step_t"].fill_(max_s)
+        if self.ema is not None and self._ema_step_t is not None:
+            self._ema_step_t.fill_(float(self.ema.num_updates))
 
     @torch.no_grad()
     def step(self) -> tuple[torch.Tensor, float | None] | None:
-        """Execute fused `clip + AdamW + EMA`. Returns `(total_norm_tensor, ema_decay)` or `None` if fallback needed."""
+        """Execute fused `clip + AdamW + EMA` (on-device NaN/Inf fail-closed, 0 host syncs)."""
         if not self._initialized:
             if not self._init_from_active_grads():
                 return None
@@ -2515,16 +2546,10 @@ class CompiledPostBackwardStep:
             lr_tensors.append(sp["lr_t"])
             step_tensors.append(sp["step_t"])
 
-        ema_d: float | None = None
-        if self.ema is not None and self._ema_w_t is not None:
-            self.ema.num_updates += 1
-            ema_d = float(self.ema.current_decay())
-            self._ema_w_t.fill_(1.0 - ema_d)
-
-        total_norm = self._step_fn(grads_per_group, lr_tensors, step_tensors, self._ema_w_t)
+        total_norm = self._step_fn(grads_per_group, lr_tensors, step_tensors, self._ema_step_t)
         # Keep PyTorch LRScheduler step-order check happy (no spurious lr_scheduler-before-optimizer warning)
         self.optimizer._opt_called = True  # type: ignore[attr-defined]
-        return total_norm, ema_d
+        return total_norm, None
 
 
 class CompiledTeacherWhitener(nn.Module):
@@ -2915,14 +2940,14 @@ def stage1_v2_train_step(
             return metrics
 
     optimizer.step()
-    if post_bwd_step is not None:
-        post_bwd_step.pull_steps_from_optimizer_state()
     if scheduler is not None:
         _step_scheduler_device_safe(scheduler, optimizer, is_xla=is_xla)
     if ema is not None:
         ema_d = float(ema.update(getattr(model, "_orig_mod", model)))
         if return_metrics:
             metrics["ema_decay"] = ema_d
+    if post_bwd_step is not None:
+        post_bwd_step.pull_steps_from_optimizer_state()
     if is_xla:
         xla_sync()
     if not return_metrics:
@@ -3331,6 +3356,110 @@ def save_v2_checkpoint(
     return p
 
 
+def _try_remap_stage1_cf_opt_state(
+    opt_state: dict[str, Any],
+    *,
+    optimizer: torch.optim.Optimizer,
+    model: nn.Module,
+    criterion: nn.Module | None,
+    ckpt_stage: str,
+) -> dict[str, Any] | None:
+    """Remap a Stage-1 optimizer state_dict across `exclude_cf_in_stage1=False <-> True` cleanly.
+
+    Allows resuming legacy `cba81ea`-style Stage-1 checkpoints (whose AdamW param groups included
+    unused `cf_branch.*` parameters) under default `exclude_cf_in_stage1=True` without crashing
+    and while preserving 100% of active Stage-1 `exp_avg`/`exp_avg_sq`/`step` tensors. Also supports
+    the reverse (`exclude_cf_in_stage1=True` ckpt -> `--no-exclude-cf-in-stage1`). Fails closed
+    (returns `None`) on any group-count, param-count, or tensor-shape mismatch.
+    """
+    if ckpt_stage != "stage1" or not isinstance(opt_state, dict):
+        return None
+    saved_groups = opt_state.get("param_groups")
+    saved_state = opt_state.get("state")
+    if not isinstance(saved_groups, list) or not isinstance(saved_state, dict):
+        return None
+
+    full_groups = build_adamw_param_groups(model, criterion, lr=1.0, weight_decay=0.05, cautious=False)
+    cur_groups = optimizer.param_groups
+    if len(saved_groups) != len(full_groups) or len(cur_groups) != len(full_groups):
+        return None
+
+    cf_ids = {id(p) for n, p in model.named_parameters() if n.startswith("cf_branch.")}
+    if not cf_ids:
+        return None
+
+    non_cf_pos_per_group: list[list[int]] = [
+        [j for j, p in enumerate(fg["params"]) if id(p) not in cf_ids]
+        for fg in full_groups
+    ]
+
+    # Case A: legacy full ckpt (with cf_branch) -> active-only optimizer (exclude_cf_in_stage1=True)
+    is_legacy_to_excl = all(
+        len(sg.get("params", ())) == len(fg["params"])
+        and len(cg["params"]) == len(ncf_pos)
+        for sg, fg, cg, ncf_pos in zip(saved_groups, full_groups, cur_groups, non_cf_pos_per_group, strict=True)
+    )
+    # Case B: active-only ckpt -> full optimizer (--no-exclude-cf-in-stage1)
+    is_excl_to_legacy = all(
+        len(sg.get("params", ())) == len(ncf_pos)
+        and len(cg["params"]) == len(fg["params"])
+        for sg, fg, cg, ncf_pos in zip(saved_groups, full_groups, cur_groups, non_cf_pos_per_group, strict=True)
+    )
+    if not (is_legacy_to_excl or is_excl_to_legacy):
+        return None
+
+    def _state_entry_shape_ok(st_entry: Any, target_p: torch.Tensor) -> bool:
+        if not isinstance(st_entry, dict):
+            return True
+        for k in ("exp_avg", "exp_avg_sq"):
+            v = st_entry.get(k)
+            if isinstance(v, torch.Tensor) and tuple(v.shape) != tuple(target_p.shape):
+                return False
+        return True
+
+    new_groups: list[dict[str, Any]] = []
+    new_state: dict[int, Any] = {}
+    next_id = 0
+
+    if is_legacy_to_excl:
+        for sg, cg, ncf_pos in zip(saved_groups, cur_groups, non_cf_pos_per_group, strict=True):
+            old_pids = list(sg["params"])
+            new_pids: list[int] = []
+            for local_new_idx, old_pos in enumerate(ncf_pos):
+                old_pid = old_pids[old_pos]
+                target_p = cg["params"][local_new_idx]
+                st_entry = saved_state.get(old_pid)
+                if not _state_entry_shape_ok(st_entry, target_p):
+                    return None
+                if st_entry is not None:
+                    new_state[next_id] = st_entry
+                new_pids.append(next_id)
+                next_id += 1
+            new_g = {k: v for k, v in sg.items() if k != "params"}
+            new_g["params"] = new_pids
+            new_groups.append(new_g)
+    else:
+        for sg, cg, ncf_pos in zip(saved_groups, cur_groups, non_cf_pos_per_group, strict=True):
+            old_pids = list(sg["params"])
+            pos_to_old_pid = {full_pos: old_pids[i] for i, full_pos in enumerate(ncf_pos)}
+            new_pids = []
+            for full_pos, target_p in enumerate(cg["params"]):
+                old_pid = pos_to_old_pid.get(full_pos)
+                if old_pid is not None:
+                    st_entry = saved_state.get(old_pid)
+                    if not _state_entry_shape_ok(st_entry, target_p):
+                        return None
+                    if st_entry is not None:
+                        new_state[next_id] = st_entry
+                new_pids.append(next_id)
+                next_id += 1
+            new_g = {k: v for k, v in sg.items() if k != "params"}
+            new_g["params"] = new_pids
+            new_groups.append(new_g)
+
+    return {"state": new_state, "param_groups": new_groups}
+
+
 def load_v2_checkpoint(
     path: str | Path,
     *,
@@ -3372,7 +3501,19 @@ def load_v2_checkpoint(
             {k: g[k] for k in backend_flag_keys if k in g}
             for g in optimizer.param_groups
         ]
-        optimizer.load_state_dict(ckpt["optimizer_state"])
+        try:
+            optimizer.load_state_dict(ckpt["optimizer_state"])
+        except ValueError as opt_exc:
+            remapped = _try_remap_stage1_cf_opt_state(
+                ckpt["optimizer_state"],
+                optimizer=optimizer,
+                model=raw_model,
+                criterion=criterion,
+                ckpt_stage=str(ckpt.get("stage", "")),
+            )
+            if remapped is None:
+                raise opt_exc
+            optimizer.load_state_dict(remapped)
         model_dev = next((p.device for p in raw_model.parameters()), torch.device("cpu"))
         param_to_flags: dict[torch.Tensor, tuple[bool, bool]] = {}
         for g, flags in zip(optimizer.param_groups, saved_backend_flags, strict=False):
