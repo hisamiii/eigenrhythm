@@ -1133,6 +1133,92 @@ def test_manifest_persists_blocked_tracks_and_dataset_excludes_them_from_neg_poo
         assert val_loader.num_workers == 0
 
 
+def test_manifest_blocked_tracks_scoped_strictly_to_active_catalog(tmp_path: Path) -> None:
+    from eigenrhythm.taste_xfmr.data_packer import (
+        InteractionEvent,
+        PackerConfig,
+        UserSequenceRecord,
+        ZeroLeakageBlocklist,
+        pack_user_sequences,
+    )
+    from eigenrhythm.taste_xfmr.train import CatalogAudioStore, PackedTasteSequenceDataset
+
+    # Reproduces `--catalog p6 --block-ug1k-eval-tracks` where ug1k blocks all indices 0..11
+    # while p6 only blocks {0, 1} (plus out-of-range index 99 which must be guarded).
+    bl = ZeroLeakageBlocklist(
+        blocked_track_indices={"p6": {0, 1, 99}, "ug1k": set(range(12))},
+    )
+    records_p6 = [
+        UserSequenceRecord(
+            user_key=f"p6_u_{u}",
+            source_name="listenbrainz_2026_clean",
+            catalog="p6",
+            events=[InteractionEvent(item_idx=2 + ((u + j) % 8), play_count=2.0) for j in range(5)],
+        )
+        for u in range(16)
+    ]
+    shard_dir_p6 = tmp_path / "shards_p6"
+    man_p6 = pack_user_sequences(
+        records_p6,
+        shard_dir_p6,
+        blocklist=bl,
+        cfg=PackerConfig(
+            seed=11,
+            min_history_len=3,
+            n_targets=1,
+            n_catalog_items=10,
+            val_user_frac=0.0,
+            test_user_frac=0.0,
+        ),
+    )
+    assert man_p6["active_catalogs"] == ["p6"]
+    assert man_p6["blocked_catalog_track_indices"] == [0, 1]
+    assert man_p6["blocked_catalog_track_indices_by_catalog"] == {"p6": [0, 1]}
+
+    store_p6 = CatalogAudioStore(
+        stream_compact=np.zeros((10, 5, 6, 256), dtype=np.float16),
+        trajectory=np.zeros((10, 6), dtype=np.float16),
+        dynamics_16=np.zeros((10, 16), dtype=np.float16),
+        stem_active=np.ones((10, 6, 4), dtype=np.float16),
+    )
+    ds_p6 = PackedTasteSequenceDataset(shard_dir_p6, store_p6, hist_len=6, n_candidates=5)
+    assert set(ds_p6.valid_neg_pool.tolist()) == set(range(2, 10))
+    for i in range(len(ds_p6)):
+        assert not (set(ds_p6[i]["cand_item_idx"].tolist()) & {0, 1})
+
+    # Reproduces `--catalog ug1k` with default `--block-p6-held-r6=True`: p6 blocked indices must not leak into ug1k.
+    bl_ug = ZeroLeakageBlocklist(
+        blocked_track_indices={"p6": set(range(10)), "ug1k": {0}},
+    )
+    records_ug = [
+        UserSequenceRecord(
+            user_key=f"ug_u_{u}",
+            source_name="listenbrainz_2026_clean",
+            catalog="ug1k",
+            events=[InteractionEvent(item_idx=1 + ((u + j) % 9), play_count=2.0) for j in range(5)],
+        )
+        for u in range(12)
+    ]
+    shard_dir_ug = tmp_path / "shards_ug"
+    man_ug = pack_user_sequences(
+        records_ug,
+        shard_dir_ug,
+        blocklist=bl_ug,
+        cfg=PackerConfig(
+            seed=13,
+            min_history_len=3,
+            n_targets=1,
+            n_catalog_items=10,
+            val_user_frac=0.0,
+            test_user_frac=0.0,
+        ),
+    )
+    assert man_ug["active_catalogs"] == ["ug1k"]
+    assert man_ug["blocked_catalog_track_indices"] == [0]
+    ds_ug = PackedTasteSequenceDataset(shard_dir_ug, store_p6, hist_len=6, n_candidates=5)
+    assert set(ds_ug.valid_neg_pool.tolist()) == set(range(1, 10))
+
+
 def test_rocm_8060s_peak_tflops_and_v21_no_mrl_worker_config() -> None:
     from eigenrhythm.taste_xfmr.train import get_gpu_peak_bf16_tflops
 

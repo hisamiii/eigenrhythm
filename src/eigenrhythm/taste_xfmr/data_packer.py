@@ -1312,21 +1312,33 @@ def pack_user_sequences(
             f"artist_titles={overlap_artist_titles}, mbids={overlap_mbids}, mpd_slices={overlap_mpd_slices})"
         )
 
-    # Persist exact blocked catalog track indices so downstream negative sampling never touches eval tracks
-    blocked_catalog_indices: set[int] = set()
-    for cat_name, idxs in blocklist.blocked_track_indices.items():
-        blocked_catalog_indices.update(int(i) for i in idxs)
-    for cat_name, art_arr in cat_art_arrays.items():
+    # Persist exact blocked catalog track indices strictly scoped to active packed catalog(s)
+    # so downstream negative sampling never touches eval tracks or leaks across catalog namespaces.
+    active_cats = set(seen_items_by_catalog) | set(cat_art_arrays)
+    n_cat_limit = int(pc.n_catalog_items)
+    blocked_by_catalog: dict[str, list[int]] = {}
+    for cat_name in sorted(active_cats):
+        cat_blocked: set[int] = set()
+        for raw_idx in blocklist.blocked_track_indices.get(cat_name, set()):
+            ii = int(raw_idx)
+            if n_cat_limit <= 0 or 0 <= ii < n_cat_limit:
+                cat_blocked.add(ii)
+        art_arr = cat_art_arrays.get(cat_name)
         cat_ba = blocklist.blocked_artist_ids.get(cat_name, set())
-        if cat_ba:
+        if art_arr is not None and cat_ba:
             for ti, aid in enumerate(art_arr.tolist()):
-                if int(aid) in cat_ba:
-                    blocked_catalog_indices.add(int(ti))
+                if int(aid) in cat_ba and (n_cat_limit <= 0 or 0 <= int(ti) < n_cat_limit):
+                    cat_blocked.add(int(ti))
+        blocked_by_catalog[cat_name] = sorted(cat_blocked)
+
+    flat_blocked_indices: list[int] = sorted({i for idxs in blocked_by_catalog.values() for i in idxs})
 
     manifest = {
         "schema_version": "taste_xfmr_shards_v1",
         "config": asdict(pc),
-        "blocked_catalog_track_indices": sorted(blocked_catalog_indices),
+        "active_catalogs": sorted(active_cats),
+        "blocked_catalog_track_indices": flat_blocked_indices,
+        "blocked_catalog_track_indices_by_catalog": blocked_by_catalog,
         "section_contract": {
             "temporal_k": int(pc.temporal_k),
             "section_span_mode": str(pc.section_span_mode),
