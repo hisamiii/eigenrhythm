@@ -53,6 +53,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--block-p6-held-r6", dest="block_p6_held_r6", action="store_true", default=True)
     p.add_argument("--no-block-p6-held-r6", dest="block_p6_held_r6", action="store_false")
     p.add_argument("--block-ug1k-eval-tracks", action="store_true", default=False)
+    p.add_argument("--block-personal-library-tracks", action="store_true", default=False)
+    p.add_argument("--block-mtt-eval-tracks", dest="block_mtt_eval_tracks", action="store_true", default=True)
+    p.add_argument("--no-block-mtt-eval-tracks", dest="block_mtt_eval_tracks", action="store_false")
+    p.add_argument(
+        "--catalog-emb-npz",
+        type=str,
+        default=None,
+        help="Optional v2/v2.2 catalog embeddings npz (`keys` like 'track:<id>') to enforce metadata blocklist across bench_p6/ug1k/personal/mtt.",
+    )
     p.add_argument("--seed", type=int, default=2026)
     # Optional 1M+ external streaming hooks
     p.add_argument("--lfm2b-tsv", type=str, default=None, help="Optional path to LFM-2b listening events TSV(.gz/.bz2).")
@@ -80,10 +89,13 @@ def main(argv: list[str] | None = None) -> int:
         data_dir,
         block_p6_held_r6_tracks=bool(args.block_p6_held_r6),
         block_ug1k_eval_tracks=bool(args.block_ug1k_eval_tracks),
+        block_personal_library_tracks=bool(args.block_personal_library_tracks),
+        block_mtt_eval_tracks=bool(args.block_mtt_eval_tracks),
     )
 
     streams: list[Iterator[UserSequenceRecord]] = []
     catalog_track_artist_ids: dict[str, object] = {}
+    n_catalog_items = 0
     if args.catalog in ("p6", "both"):
         p6_npz = data_dir / "wave3_hygiene/external_lb_wave3_p6_clean_surgical.npz"
         if p6_npz.is_file():
@@ -91,7 +103,45 @@ def main(argv: list[str] | None = None) -> int:
 
             with _np.load(p6_npz, allow_pickle=False) as _z:
                 if "track_artist_id" in _z:
-                    catalog_track_artist_ids["p6"] = _z["track_artist_id"].copy()
+                    p6_aids = _z["track_artist_id"].copy()
+                    catalog_track_artist_ids["p6"] = p6_aids
+                    n_catalog_items = max(n_catalog_items, int(len(p6_aids)))
+
+            # If catalog embedding npz + bench_p6/corpus.sqlite are present, enforce full metadata
+            # zero-leakage blocklist (ug1k + personal + mtt + p6 held_r6) on p6 track indices.
+            p6_corpus = data_dir / "bench_p6/corpus.sqlite"
+            if args.catalog_emb_npz and p6_corpus.is_file():
+                import sqlite3 as _sqlite3
+
+                with _np.load(args.catalog_emb_npz, allow_pickle=False) as _ez:
+                    emb_keys = [str(k) for k in _ez["keys"].tolist()]
+                con = _sqlite3.connect(f"file:{p6_corpus}?mode=ro", uri=True)
+                try:
+                    meta_map = {
+                        f"track:{tid}": (art or "", title or "", rmbid or "", ambid or "")
+                        for tid, art, title, rmbid, ambid in con.execute(
+                            "SELECT track_id, artist, title, recording_mbid, artist_mbid FROM catalog_tracks"
+                        )
+                    }
+                finally:
+                    con.close()
+                p6_aid_arr = catalog_track_artist_ids.get("p6")
+                p6_blocked = blocklist.blocked_track_indices.setdefault("p6", set())
+                for idx, key in enumerate(emb_keys):
+                    art, title, rmbid, ambid = meta_map.get(key, ("", "", "", ""))
+                    aid = int(p6_aid_arr[idx]) if p6_aid_arr is not None and idx < len(p6_aid_arr) else None
+                    is_blk, _ = blocklist.is_track_blocked(
+                        catalog="p6",
+                        track_idx=idx,
+                        artist_id=aid,
+                        artist=art,
+                        title=title,
+                        rec_mbid=rmbid,
+                        art_mbid=ambid,
+                    )
+                    if is_blk:
+                        p6_blocked.add(int(idx))
+
             streams.append(
                 iter_wave3_surgical_csr(
                     p6_npz,
@@ -107,7 +157,9 @@ def main(argv: list[str] | None = None) -> int:
 
             with _np.load(ug_npz, allow_pickle=False) as _z:
                 if "track_artist_id" in _z:
-                    catalog_track_artist_ids["ug1k"] = _z["track_artist_id"].copy()
+                    ug_aids = _z["track_artist_id"].copy()
+                    catalog_track_artist_ids["ug1k"] = ug_aids
+                    n_catalog_items = max(n_catalog_items, int(len(ug_aids)))
             streams.append(
                 iter_wave3_surgical_csr(
                     ug_npz,
@@ -136,6 +188,7 @@ def main(argv: list[str] | None = None) -> int:
         n_targets=int(args.n_targets),
         split_mode=args.split_mode,
         synthetic_skip_rate=float(args.synthetic_skip_rate),
+        n_catalog_items=int(n_catalog_items),
     )
     manifest = pack_user_sequences(
         itertools.chain.from_iterable(streams),

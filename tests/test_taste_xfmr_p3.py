@@ -68,6 +68,7 @@ from eigenrhythm.taste_xfmr.train import (
 )
 from scripts.p9_tastexfmr_worker import (
     P9WorkerConfig,
+    build_p9_model_config,
     main as worker_main,
     run_dpo_post_training,
     run_p9_worker,
@@ -1064,3 +1065,149 @@ def test_dpo_worker_periodic_finite_check_fails_fast_on_non_log_step(tmp_path: P
             device=torch.device("cpu"),
         )
     assert not (tmp_path / "dpo_nan_work/ckpt_dpo_latest.pt").exists()
+
+
+def test_manifest_persists_blocked_tracks_and_dataset_excludes_them_from_neg_pool(tmp_path: Path) -> None:
+    from eigenrhythm.taste_xfmr.data_packer import (
+        InteractionEvent,
+        PackerConfig,
+        UserSequenceRecord,
+        ZeroLeakageBlocklist,
+        pack_user_sequences,
+    )
+    from eigenrhythm.taste_xfmr.train import CatalogAudioStore, PackedTasteSequenceDataset, build_taste_dataloaders
+
+    bl = ZeroLeakageBlocklist(
+        blocked_track_indices={"p6": {0, 1}},
+        blocked_artist_ids={"p6": {99}},
+    )
+    # Track 2 belongs to blocked artist 99, tracks 3..11 are clean
+    track_artist_id = np.asarray([10, 11, 99, 1, 2, 3, 4, 5, 6, 7, 8, 9], dtype=np.int32)
+    records = [
+        UserSequenceRecord(
+            user_key=f"clean_u_{u}",
+            source_name="listenbrainz_2026_clean",
+            catalog="p6",
+            events=[InteractionEvent(item_idx=3 + ((u + j) % 9), play_count=2.0) for j in range(6)],
+        )
+        for u in range(24)
+    ]
+    shard_dir = tmp_path / "shards"
+    man = pack_user_sequences(
+        records,
+        shard_dir,
+        blocklist=bl,
+        cfg=PackerConfig(
+            seed=7,
+            min_history_len=3,
+            n_targets=1,
+            n_catalog_items=12,
+            synthetic_skip_rate=0.1,
+            val_user_frac=0.2,
+            test_user_frac=0.0,
+        ),
+        catalog_track_artist_ids={"p6": track_artist_id},
+    )
+    assert man["leakage_audit"]["zero_overlap_verified"] is True
+    assert set(man["blocked_catalog_track_indices"]) == {0, 1, 2}
+
+    n_cat = 12
+    store = CatalogAudioStore(
+        stream_compact=np.zeros((n_cat, 5, 6, 256), dtype=np.float16),
+        trajectory=np.zeros((n_cat, 6), dtype=np.float16),
+        dynamics_16=np.zeros((n_cat, 16), dtype=np.float16),
+        stem_active=np.ones((n_cat, 6, 4), dtype=np.float16),
+    )
+    ds = PackedTasteSequenceDataset(shard_dir, store, hist_len=8, n_candidates=6)
+    assert set(ds.valid_neg_pool.tolist()) == set(range(3, 12))
+    for i in range(len(ds)):
+        item = ds[i]
+        assert not (set(item["cand_item_idx"].tolist()) & {0, 1, 2})
+
+    # Verify val_loader always pins num_workers=0 even when num_workers > 0
+    tr_loader, val_loader, _, _ = build_taste_dataloaders(
+        shard_dir, store, batch_size=4, hist_len=8, n_candidates=6, num_workers=2
+    )
+    assert tr_loader.num_workers == 2
+    if val_loader is not None:
+        assert val_loader.num_workers == 0
+
+
+def test_rocm_8060s_peak_tflops_and_v21_no_mrl_worker_config() -> None:
+    from eigenrhythm.taste_xfmr.train import get_gpu_peak_bf16_tflops
+
+    assert get_gpu_peak_bf16_tflops("Radeon 8060S Graphics") == pytest.approx(59.4)
+    wcfg = P9WorkerConfig(preset="small", v22_all_heads=True, acoustic_mrl_dim=0, cf_mode="s1_cf")
+    mcfg = build_p9_model_config(wcfg)
+    assert mcfg.global_acoustic_dim == 1536
+    assert mcfg.acoustic_mrl_dim == 0
+    assert mcfg.cf_dim == 256
+
+
+def test_eval_bridge_novelty_diversity_diagnostics_and_top_play_truncation() -> None:
+    from eigenrhythm.taste_xfmr.eval_bridge import score_user_histories_with_tastexfmr
+    from eigenrhythm.taste_xfmr.train import CatalogAudioStore
+
+    n_u, n_cat = 8, 30
+    rng = np.random.default_rng(123)
+    val_sc = rng.standard_normal((n_u, n_cat))
+    test_sc = rng.standard_normal((n_u, n_cat))
+    pm = np.zeros((n_u, n_cat), dtype=bool)
+    pm[:, 0] = True
+    cm = np.ones((n_u, n_cat), dtype=bool)
+    arts = np.arange(n_cat, dtype=np.int64) // 2
+    pop_prior = np.linspace(1.0, 100.0, n_cat)
+    hist_items = [np.asarray([n_cat - 1], dtype=np.int64) for _ in range(n_u)]
+    cm[:, n_cat - 1] = False
+
+    out = evaluate_scores_apples_to_apples(
+        val_scores=val_sc,
+        val_pos_mask=pm,
+        val_cand_mask=cm,
+        test_scores=test_sc,
+        test_pos_mask=pm,
+        test_cand_mask=cm,
+        track_artist_id=arts,
+        pop_prior=pop_prior,
+        test_hist_items=hist_items,
+    )
+    for key in (
+        "unique_artists@20_cap2",
+        "artist_entropy@20_cap2",
+        "coverage@20_cap2",
+        "novelty_self_info@20_cap2",
+        "long_tail_frac@20_cap2",
+        "repeat_rate@20_cap2",
+        "unique_artists@20_peak",
+        "coverage@20_peak",
+    ):
+        assert key in out and out[key] is not None
+    assert out["repeat_rate@20_cap2"] == 0.0
+    assert 0.0 < out["unique_artists@20_cap2"] <= 20.0
+    assert 0.0 < out["coverage@20_cap2"] <= 1.0
+
+    # Verify top-play truncation keeps high-play anchors even when sorted at low track indices
+    cfg = TasteXfmrConfig.from_preset("tiny")
+    model = UserTasteTransformer(cfg)
+    store = CatalogAudioStore(
+        stream_compact=rng.standard_normal((16, 5, 6, 256)).astype(np.float16),
+        trajectory=np.zeros((16, 6), dtype=np.float16),
+        dynamics_16=np.zeros((16, 16), dtype=np.float16),
+        stem_active=np.ones((16, 6, 4), dtype=np.float16),
+    )
+    items_full = np.arange(12, dtype=np.int64)
+    plays_full = np.array([100, 90, 80, 70, 1, 1, 1, 1, 1, 1, 1, 1], dtype=np.float32)
+    sc_full, _ = score_user_histories_with_tastexfmr(
+        model, store, [(items_full, plays_full)], include_cf=False, hist_len=4, batch_size=1, device="cpu"
+    )
+    sc_top4, _ = score_user_histories_with_tastexfmr(
+        model,
+        store,
+        [(np.array([3, 2, 1, 0], dtype=np.int64), np.array([70, 80, 90, 100], dtype=np.float32))],
+        include_cf=False,
+        hist_len=4,
+        batch_size=1,
+        device="cpu",
+    )
+    assert np.allclose(sc_full, sc_top4, atol=1e-5)
+

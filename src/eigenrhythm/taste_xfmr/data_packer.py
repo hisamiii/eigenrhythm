@@ -1312,9 +1312,21 @@ def pack_user_sequences(
             f"artist_titles={overlap_artist_titles}, mbids={overlap_mbids}, mpd_slices={overlap_mpd_slices})"
         )
 
+    # Persist exact blocked catalog track indices so downstream negative sampling never touches eval tracks
+    blocked_catalog_indices: set[int] = set()
+    for cat_name, idxs in blocklist.blocked_track_indices.items():
+        blocked_catalog_indices.update(int(i) for i in idxs)
+    for cat_name, art_arr in cat_art_arrays.items():
+        cat_ba = blocklist.blocked_artist_ids.get(cat_name, set())
+        if cat_ba:
+            for ti, aid in enumerate(art_arr.tolist()):
+                if int(aid) in cat_ba:
+                    blocked_catalog_indices.add(int(ti))
+
     manifest = {
         "schema_version": "taste_xfmr_shards_v1",
         "config": asdict(pc),
+        "blocked_catalog_track_indices": sorted(blocked_catalog_indices),
         "section_contract": {
             "temporal_k": int(pc.temporal_k),
             "section_span_mode": str(pc.section_span_mode),

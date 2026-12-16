@@ -78,6 +78,7 @@ class P9WorkerConfig:
 
     preset: str = "base"  # tiny (~1M), small (~10.9M), base (~10.9M), medium (~25.4M), large (~47M)
     v22_all_heads: bool = True  # all 8 encoder_v2.2 acoustic heads including acoustic_mrl_emb
+    acoustic_mrl_dim: int | None = None  # None -> auto (256 if v22_all_heads else 0); set 0 for v2.1 embeddings
     cf_mode: str = "s1_cf"  # "s1_cf" (includes cf_emb) or "0pct_cf" (pure audio, cf_dim=0)
     cf_dropout_prob: float = 0.25
     shard_dir: str | None = None
@@ -117,6 +118,8 @@ class P9WorkerConfig:
     device: str = "auto"
     # Phase 3b offline discovery-RL / DPO (FLAG-GATED, OFF by default in SFT)
     enable_dpo: bool = False
+    dpo_only: bool = False
+    dpo_use_ema_init: bool = True
     dpo_steps: int = 2_000
     dpo_warmup_steps: int = 100
     dpo_lr: float = 1e-4
@@ -134,11 +137,13 @@ class P9WorkerConfig:
 
 
 def build_p9_model_config(wcfg: P9WorkerConfig) -> TasteXfmrConfig:
-    """Build `TasteXfmrConfig` wired for frozen `encoder_v2.2` embeddings (all 8 acoustic heads + optional `cf_emb`)."""
+    """Build `TasteXfmrConfig` wired for frozen `encoder_v2.1`/`v2.2` embeddings (global heads + optional `acoustic_mrl_emb` & `cf_emb`)."""
     include_cf = wcfg.cf_mode == "s1_cf"
     if wcfg.v22_all_heads:
+        mrl_dim = 256 if wcfg.acoustic_mrl_dim is None else int(wcfg.acoustic_mrl_dim)
         return TasteXfmrConfig.with_v22_heads(
             wcfg.preset,
+            acoustic_mrl_dim=mrl_dim,
             include_cf=include_cf,
             cf_dropout_prob=float(wcfg.cf_dropout_prob) if include_cf else 0.0,
         )
@@ -167,8 +172,19 @@ def run_dpo_post_training(
     # Build frozen SFT reference model (either from explicit SFT ckpt or deep copy of starting SFT policy)
     ref_model = copy.deepcopy(raw_policy).to(device)
     if ref_ckpt_path is not None:
-        load_taste_checkpoint(ref_ckpt_path, model=ref_model, restore_rng=False, map_location=device)
+        ckpt = load_taste_checkpoint(ref_ckpt_path, model=ref_model, restore_rng=False, map_location=device)
         load_taste_checkpoint(ref_ckpt_path, model=raw_policy, restore_rng=False, map_location=device)
+        if bool(wcfg.dpo_use_ema_init) and isinstance(ckpt.get("ema_state"), dict):
+            shadow = ckpt["ema_state"].get("shadow")
+            if isinstance(shadow, dict) and shadow:
+                ref_sd = ref_model.state_dict()
+                pol_sd = raw_policy.state_dict()
+                for name, val in shadow.items():
+                    if name in ref_sd:
+                        ref_sd[name] = val.to(device=ref_sd[name].device, dtype=ref_sd[name].dtype)
+                        pol_sd[name] = val.to(device=pol_sd[name].device, dtype=pol_sd[name].dtype)
+                ref_model.load_state_dict(ref_sd, strict=True)
+                raw_policy.load_state_dict(pol_sd, strict=True)
     for p in ref_model.parameters():
         p.requires_grad = False
     ref_model.eval()
@@ -452,13 +468,15 @@ def run_p9_worker(
     if dev_str == "auto":
         dev_str = "cuda" if torch.cuda.is_available() else "cpu"
     dev = torch.device(dev_str)
+    if dev.type == "cuda":
+        torch.set_float32_matmul_precision("high")
 
     include_cf = wcfg.cf_mode == "s1_cf"
     store = CatalogAudioStore.from_path(
         wcfg.catalog_audio_path,
         temporal_k=int(mcfg.temporal_k),
-        include_global_heads=bool(wcfg.v22_all_heads),
-        include_acoustic_mrl=bool(wcfg.v22_all_heads),
+        include_global_heads=(int(mcfg.global_acoustic_dim) > 0),
+        include_acoustic_mrl=(int(mcfg.acoustic_mrl_dim) > 0),
         include_cf=include_cf,
     )
     train_loader, val_loader, pop_prior, manifest = build_taste_dataloaders(
@@ -504,20 +522,24 @@ def run_p9_worker(
         min_mfu_pct=float(wcfg.min_mfu_pct),
     )
 
-    sft_summary = train_taste_xfmr(
-        model,
-        train_loader,
-        val_loader=val_loader,
-        pop_prior=pop_prior,
-        tcfg=tcfg,
-        loss_cfg=TasteLossConfig(),
-        preflight_cfg=pf_cfg,
-        work_dir=wcfg.work_dir,
-        manifest_path=Path(wcfg.shard_dir) / "manifest.json",
-        resume_from=wcfg.resume_from,
-        device=dev,
-        run_preflight=bool(wcfg.run_preflight),
-    )
+    sft_summary: dict[str, Any] | None = None
+    if not bool(wcfg.dpo_only):
+        sft_summary = train_taste_xfmr(
+            model,
+            train_loader,
+            val_loader=val_loader,
+            pop_prior=pop_prior,
+            tcfg=tcfg,
+            loss_cfg=TasteLossConfig(),
+            preflight_cfg=pf_cfg,
+            work_dir=wcfg.work_dir,
+            manifest_path=Path(wcfg.shard_dir) / "manifest.json",
+            resume_from=wcfg.resume_from,
+            device=dev,
+            run_preflight=bool(wcfg.run_preflight),
+        )
+    elif not (wcfg.enable_dpo and wcfg.dpo_ref_ckpt):
+        raise ValueError("--dpo-only requires both --enable-dpo and --dpo-ref-ckpt")
 
     out: dict[str, Any] = {
         "schema_version": "p9_tastexfmr_worker_summary_v1",
@@ -528,7 +550,11 @@ def run_p9_worker(
     }
 
     if wcfg.enable_dpo:
-        ref_ckpt = wcfg.dpo_ref_ckpt or sft_summary.get("ckpt_best") or sft_summary.get("ckpt_latest")
+        ref_ckpt = (
+            wcfg.dpo_ref_ckpt
+            or (sft_summary.get("ckpt_best") if sft_summary else None)
+            or (sft_summary.get("ckpt_latest") if sft_summary else None)
+        )
         dpo_summary = run_dpo_post_training(
             model,
             train_loader,
@@ -554,6 +580,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--preset", choices=("tiny", "small", "base", "medium", "large"), default="base")
     p.add_argument("--v22-all-heads", dest="v22_all_heads", action="store_true", default=True)
     p.add_argument("--no-v22-all-heads", dest="v22_all_heads", action="store_false")
+    p.add_argument("--acoustic-mrl-dim", type=int, default=None, help="Override acoustic_mrl_dim (set 0 for v2.1).")
     p.add_argument("--cf-mode", choices=("s1_cf", "0pct_cf"), default="s1_cf")
     p.add_argument("--cf-dropout-prob", type=float, default=0.25)
     p.add_argument("--shard-dir", type=str, default=None)
@@ -590,6 +617,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--device", type=str, default="auto")
     # Flag-gated Phase 3b offline discovery-RL / DPO
     p.add_argument("--enable-dpo", action="store_true", default=False)
+    p.add_argument("--dpo-only", action="store_true", default=False, help="Skip SFT and run Phase 3b DPO from --dpo-ref-ckpt.")
+    p.add_argument("--no-dpo-ema-init", dest="dpo_use_ema_init", action="store_false", default=True)
     p.add_argument("--dpo-steps", type=int, default=2_000)
     p.add_argument("--dpo-warmup-steps", type=int, default=100)
     p.add_argument("--dpo-lr", type=float, default=1e-4)
@@ -609,6 +638,7 @@ def main(argv: list[str] | None = None) -> int:
     wcfg = P9WorkerConfig(
         preset=args.preset,
         v22_all_heads=bool(args.v22_all_heads),
+        acoustic_mrl_dim=args.acoustic_mrl_dim,
         cf_mode=args.cf_mode,
         cf_dropout_prob=float(args.cf_dropout_prob),
         shard_dir=args.shard_dir,
@@ -643,6 +673,8 @@ def main(argv: list[str] | None = None) -> int:
         resume_from=args.resume_from,
         device=args.device,
         enable_dpo=bool(args.enable_dpo),
+        dpo_only=bool(args.dpo_only),
+        dpo_use_ema_init=bool(args.dpo_use_ema_init),
         dpo_steps=int(args.dpo_steps),
         dpo_warmup_steps=int(args.dpo_warmup_steps),
         dpo_lr=float(args.dpo_lr),

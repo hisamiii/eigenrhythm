@@ -63,6 +63,8 @@ GPU_PEAK_BF16_TFLOPS: dict[str, float] = {
     "L40S": 362.0,
     "A100": 312.0,
     "L4": 121.0,
+    "RADEON 8060S": 59.4,
+    "8060S": 59.4,
 }
 
 
@@ -935,6 +937,9 @@ class PackedTasteSequenceDataset(Dataset):
 
         # Build pool of valid non-blocked candidate track indices for negative sampling
         blocked = set(int(i) for i in (blocked_track_indices or set()))
+        manifest_blocked = self.manifest.get("blocked_catalog_track_indices")
+        if manifest_blocked:
+            blocked.update(int(i) for i in manifest_blocked)
         self.valid_neg_pool = np.asarray(
             [i for i in range(self.catalog.n_items) if i not in blocked],
             dtype=np.int64,
@@ -1184,7 +1189,7 @@ def build_taste_dataloaders(
             batch_size=min(int(batch_size), len(val_ds)),
             shuffle=False,
             drop_last=False,
-            num_workers=int(num_workers),
+            num_workers=0,  # Never fork extra workers mid-training after CUDA/ROCm context init
             collate_fn=collate_taste_batch,
         )
         if len(val_ds) > 0
@@ -1432,7 +1437,11 @@ def load_taste_checkpoint(
         if ckpt.get("rng_torch") is not None:
             torch.set_rng_state(ckpt["rng_torch"].cpu())
         if torch.cuda.is_available() and ckpt.get("rng_cuda") is not None:
-            torch.cuda.set_rng_state_all(ckpt["rng_cuda"])
+            cuda_states = [s.detach().cpu().to(dtype=torch.uint8) for s in ckpt["rng_cuda"]]
+            if len(cuda_states) == torch.cuda.device_count():
+                torch.cuda.set_rng_state_all(cuda_states)
+            elif cuda_states:
+                torch.cuda.set_rng_state(cuda_states[0])
     return ckpt
 
 

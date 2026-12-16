@@ -192,8 +192,15 @@ def score_user_histories_with_tastexfmr(
             it_arr = it_arr[valid]
             pl_arr = pl_arr[valid]
             if len(it_arr) > T:
-                it_arr = it_arr[-T:]
-                pl_arr = pl_arr[-T:]
+                if raw_pl is not None:
+                    # Count-only CSR histories are often sorted by track_id rather than time;
+                    # retain top-T tracks by play count (ascending so highest-play anchors sit most-recent).
+                    keep_idx = np.argsort(pl_arr, kind="mergesort")[-T:]
+                    it_arr = it_arr[keep_idx]
+                    pl_arr = pl_arr[keep_idx]
+                else:
+                    it_arr = it_arr[-T:]
+                    pl_arr = pl_arr[-T:]
             n_h = len(it_arr)
             if n_h > 0:
                 h_items[row_i, :n_h] = it_arr
@@ -272,12 +279,33 @@ def _compute_capped_ranking_metrics(
     artist_ids: np.ndarray,
     *,
     cap: int | None = 2,
+    pop_prior: np.ndarray | None = None,
+    hist_items_list: Sequence[np.ndarray] | None = None,
     seed: int = 2026,
 ) -> dict[str, float]:
-    """Compute artist-capped (or peak `cap=None`) `NDCG@20`, `Hit@20`, `Recall@100`, `MRR` with tie-break."""
+    """Compute artist-capped (or peak `cap=None`) ranking, novelty, artist-diversity, and repeat diagnostics."""
     rng = np.random.default_rng(int(seed))
     ndcg20, hit20, rec100, mrr = [], [], [], []
-    n_u = scores.shape[0]
+    uniq_arts20: list[float] = []
+    art_ent20: list[float] = []
+    inv_pop_nov20: list[float] = []
+    long_tail20: list[float] = []
+    repeat20: list[float] = []
+    seen_top20_items: set[int] = set()
+
+    n_u, n_cat = scores.shape
+    pop_vec: np.ndarray | None = None
+    lt_mask: np.ndarray | None = None
+    if pop_prior is not None and len(pop_prior) == n_cat:
+        pp = np.asarray(pop_prior, dtype=np.float64)
+        pp = np.where(np.isfinite(pp) & (pp >= 0.0), pp, 0.0)
+        tot = float(pp.sum())
+        if tot > 0.0:
+            pop_vec = (pp + 1e-6) / (tot + 1e-6 * n_cat)
+            # Bottom 50% of positive-count items (or median pop) defines long-tail novelty slice
+            med = float(np.median(pop_vec))
+            lt_mask = pop_vec <= med
+
     for u in range(n_u):
         cm = cand_masks[u]
         pm = pos_masks[u] & cm
@@ -305,12 +333,46 @@ def _compute_capped_ranking_metrics(
                 rr = 1.0 / float(rank_i + 1)
                 break
         mrr.append(rr)
-    return {
+
+        if len(top20) > 0:
+            for it in top20:
+                seen_top20_items.add(int(it))
+            a_top = [int(artist_ids[int(it)]) for it in top20]
+            a_counts: dict[int, int] = {}
+            for a in a_top:
+                a_counts[a] = a_counts.get(a, 0) + 1
+            uniq_arts20.append(float(len(a_counts)))
+            ent = 0.0
+            denom = float(len(a_top))
+            for c in a_counts.values():
+                p_a = c / denom
+                ent -= p_a * math.log2(p_a)
+            art_ent20.append(ent)
+            if pop_vec is not None:
+                # Self-information novelty: -log2(p(item)), higher = rarer / more novel
+                inv_pop_nov20.append(float(np.mean(-np.log2(np.clip(pop_vec[top20], 1e-12, 1.0)))))
+                if lt_mask is not None:
+                    long_tail20.append(float(np.mean(lt_mask[top20])))
+            if hist_items_list is not None and u < len(hist_items_list):
+                h_set = set(int(x) for x in np.asarray(hist_items_list[u]).tolist())
+                repeat20.append(sum(1 for it in top20 if int(it) in h_set) / float(len(top20)))
+
+    out = {
         "ndcg@20": float(np.mean(ndcg20)) if ndcg20 else 0.0,
         "hit@20": float(np.mean(hit20)) if hit20 else 0.0,
         "recall@100": float(np.mean(rec100)) if rec100 else 0.0,
         "mrr": float(np.mean(mrr)) if mrr else 0.0,
+        "unique_artists@20": float(np.mean(uniq_arts20)) if uniq_arts20 else 0.0,
+        "artist_entropy@20": float(np.mean(art_ent20)) if art_ent20 else 0.0,
+        "coverage@20": float(len(seen_top20_items) / max(n_cat, 1)),
     }
+    if inv_pop_nov20:
+        out["novelty_self_info@20"] = float(np.mean(inv_pop_nov20))
+    if long_tail20:
+        out["long_tail_frac@20"] = float(np.mean(long_tail20))
+    if repeat20:
+        out["repeat_rate@20"] = float(np.mean(repeat20))
+    return out
 
 
 def evaluate_scores_apples_to_apples(
@@ -328,6 +390,7 @@ def evaluate_scores_apples_to_apples(
     r6_cand_mask: np.ndarray | None = None,
     ultra_user_mask: np.ndarray | None = None,
     indie_user_mask: np.ndarray | None = None,
+    test_hist_items: Sequence[np.ndarray] | None = None,
     latency_ms: float | None = None,
     seed: int = 2026,
 ) -> dict[str, Any]:
@@ -375,8 +438,13 @@ def evaluate_scores_apples_to_apples(
     # 2. Exact null-safe peak ranking metrics (exact midpoint ROC-AUC + exact tie-group expectation)
     peak_exact = compute_null_safe_ranking_metrics(test_sc, test_pm, test_cm)
 
-    # 3. Artist-capped (cap=2) ranking metrics with random tie-break (matches bench_p6 / v2_suite cap=2)
-    cap2_m = _compute_capped_ranking_metrics(test_sc, test_cm, test_pm, arts, cap=2, seed=seed)
+    # 3. Artist-capped (cap=2) & peak (cap=None) ranking + novelty/diversity diagnostics
+    cap2_m = _compute_capped_ranking_metrics(
+        test_sc, test_cm, test_pm, arts, cap=2, pop_prior=pop_prior, hist_items_list=test_hist_items, seed=seed
+    )
+    peak_diag = _compute_capped_ranking_metrics(
+        test_sc, test_cm, test_pm, arts, cap=None, pop_prior=pop_prior, hist_items_list=test_hist_items, seed=seed
+    )
 
     # 4. 3-permutation null sanity check
     rng_null = np.random.default_rng(int(seed) + 777)
@@ -412,6 +480,18 @@ def evaluate_scores_apples_to_apples(
         "recall@100_peak": float(peak_exact["recall@100"]),
         "mrr_peak": float(peak_exact["mrr"]),
         "roc_auc": float(peak_exact["roc_auc"]),
+        "unique_artists@20_cap2": float(cap2_m["unique_artists@20"]),
+        "artist_entropy@20_cap2": float(cap2_m["artist_entropy@20"]),
+        "coverage@20_cap2": float(cap2_m["coverage@20"]),
+        "novelty_self_info@20_cap2": cap2_m.get("novelty_self_info@20"),
+        "long_tail_frac@20_cap2": cap2_m.get("long_tail_frac@20"),
+        "repeat_rate@20_cap2": cap2_m.get("repeat_rate@20"),
+        "unique_artists@20_peak": float(peak_diag["unique_artists@20"]),
+        "artist_entropy@20_peak": float(peak_diag["artist_entropy@20"]),
+        "coverage@20_peak": float(peak_diag["coverage@20"]),
+        "novelty_self_info@20_peak": peak_diag.get("novelty_self_info@20"),
+        "long_tail_frac@20_peak": peak_diag.get("long_tail_frac@20"),
+        "repeat_rate@20_peak": peak_diag.get("repeat_rate@20"),
         "null_ndcg@20_cap2_mean": null_mean,
         "beats_null": bool(cap2_m["ndcg@20"] > null_mean + 1e-4),
         "latency_ms": float(latency_ms) if latency_ms is not None else None,
@@ -466,8 +546,8 @@ def load_reference_baselines(data_dir: str | Path) -> dict[str, Any]:
         d = json.loads(w2a_json.read_text(encoding="utf-8"))
         refs["w2a_4teacher_ensemble"] = {
             "source": str(w2a_json),
-            "p6": d.get("p6", d.get("bench_p6", {})),
-            "ug1k": d.get("ug1k", {}),
+            "p6": d.get("p6_unified", d.get("p6", d.get("bench_p6", {}))),
+            "ug1k": d.get("ug1k_unified", d.get("ug1k", {})),
         }
     return refs
 
@@ -612,6 +692,7 @@ def evaluate_tastexfmr_on_bench_p6(
             r6_scores=r6_sc,
             r6_pos_mask=r6_pm,
             r6_cand_mask=r6_cm,
+            test_hist_items=[h[0] for h in test_c_hist],
             latency_ms=lat_ms,
             seed=seed,
         )
@@ -780,6 +861,7 @@ def evaluate_tastexfmr_on_ug1k(
             r6_cand_mask=r6_cm,
             ultra_user_mask=ultra_mask if np.any(ultra_mask) else None,
             indie_user_mask=indie_mask if np.any(indie_mask) else None,
+            test_hist_items=[h[0] for h in test_c_hist],
             latency_ms=lat_ms,
             seed=seed,
         )
@@ -831,6 +913,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--batch-size", type=int, default=64)
     p.add_argument("--no-ema", dest="use_ema", action="store_false", default=True)
     p.add_argument("--device", type=str, default="cpu")
+    p.add_argument("--use-bf16", action="store_true", default=False)
     p.add_argument("--max-test-users", type=int, default=None)
     p.add_argument("--max-val-users", type=int, default=None)
     p.add_argument("--output-json", type=str, default=None)
@@ -851,6 +934,7 @@ def main(argv: list[str] | None = None) -> int:
             hist_len=int(args.hist_len),
             batch_size=int(args.batch_size),
             device=args.device,
+            use_bf16=bool(args.use_bf16),
             max_test_users=args.max_test_users,
             max_val_users=args.max_val_users,
         )
@@ -863,6 +947,7 @@ def main(argv: list[str] | None = None) -> int:
             hist_len=int(args.hist_len),
             batch_size=int(args.batch_size),
             device=args.device,
+            use_bf16=bool(args.use_bf16),
             max_test_users=args.max_test_users,
             max_val_users=args.max_val_users,
         )
