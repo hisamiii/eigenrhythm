@@ -31,8 +31,18 @@ SRC_DIR = REPO_ROOT / "src"
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
-from eigenrhythm.device import amp_device_type, tpu_sync, xla_sync
+from eigenrhythm.device import (
+    amp_device_type,
+    get_xla_device,
+    tpu_available,
+    tpu_hardware_info,
+    tpu_sync,
+    xla_available,
+    xla_hardware_info,
+    xla_sync,
+)
 from eigenrhythm.encoder_v2 import (
+    CompiledPostBackwardStep,
     EncoderV2Stage1Loss,
     FeatureSpecAugment,
     Stage1ForwardLossModule,
@@ -76,15 +86,15 @@ def resolve_device(device_arg: str) -> tuple[torch.device, str]:
         name = torch.cuda.get_device_name(0)
         return dev, name
     if d == "tpu":
-        try:
-            import torch_xla.core.xla_model as xm  # type: ignore
-
-            dev = xm.xla_device()
-            return dev, f"TPU ({dev})"
-        except Exception:
-            if hasattr(torch, "tpu") and torch.tpu.is_available():
-                return torch.device("tpu:0"), "TPU"
-            raise RuntimeError("--device tpu requested but neither torch_xla nor torch.tpu is available")
+        if tpu_available():
+            dev = torch.device("tpu:0")
+            name, _hbm = tpu_hardware_info(dev)
+            return dev, name or "TPU"
+        if xla_available():
+            dev = get_xla_device()
+            name, _hbm = xla_hardware_info(dev)
+            return dev, name or f"TPU ({dev})"
+        raise RuntimeError("--device tpu requested but neither torch_tpu (torch.accelerator) nor torch_xla is available")
     if d == "cpu":
         return torch.device("cpu"), "CPU"
     raise ValueError(f"Unsupported --device {device_arg!r}; expected cuda|tpu|cpu")
@@ -114,6 +124,16 @@ def reset_peak_memory(device: torch.device) -> None:
     if device.type == "cuda":
         torch.cuda.empty_cache()
         torch.cuda.reset_peak_memory_stats(device)
+    elif device.type == "tpu":
+        acc = getattr(torch, "accelerator", None)
+        if acc is not None:
+            for fn_name in ("empty_cache", "reset_peak_memory_stats"):
+                fn = getattr(acc, fn_name, None)
+                if callable(fn):
+                    try:
+                        fn()
+                    except Exception:
+                        pass
 
 
 def read_peak_memory_gib(device: torch.device) -> tuple[float, float]:
@@ -121,7 +141,80 @@ def read_peak_memory_gib(device: torch.device) -> tuple[float, float]:
         alloc = torch.cuda.max_memory_allocated(device) / float(1024**3)
         resv = torch.cuda.max_memory_reserved(device) / float(1024**3)
         return alloc, resv
+    if device.type == "tpu":
+        acc = getattr(torch, "accelerator", None)
+        if acc is not None:
+            alloc, resv = 0.0, 0.0
+            for attr, is_resv in (("max_memory_allocated", False), ("max_memory_reserved", True)):
+                fn = getattr(acc, attr, None)
+                if callable(fn):
+                    try:
+                        val = float(fn()) / float(1024**3)
+                        if is_resv:
+                            resv = val
+                        else:
+                            alloc = val
+                    except Exception:
+                        pass
+            return alloc, resv
     return 0.0, 0.0
+
+
+def measure_empirical_gemm_peak_tflops(
+    device: torch.device,
+    *,
+    use_bf16: bool = True,
+    use_compile: bool = True,
+    dim: int | None = None,
+    reps: int = 8,
+) -> dict[str, Any]:
+    """Measure empirical dense square GEMM TFLOPS ceiling on the active device."""
+    n = int(dim) if dim is not None else (512 if device.type == "cpu" else 4096)
+    dt = torch.bfloat16 if (use_bf16 and device.type in ("cuda", "tpu", "xla")) else torch.float32
+    a = torch.randn((n, n), device=device, dtype=dt)
+    b = torch.randn((n, n), device=device, dtype=dt)
+
+    def _gemm_block(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+        out = x @ y
+        for _ in range(max(0, int(reps) - 1)):
+            out = out + (x @ y)
+        return out
+
+    fn: Any = _gemm_block
+    compiled = False
+    if use_compile and device.type in ("cuda", "tpu"):
+        try:
+            torch._dynamo.reset()
+            fn = (
+                torch.compile(_gemm_block, backend="tpu", dynamic=False)
+                if device.type == "tpu"
+                else torch.compile(_gemm_block, mode="default", dynamic=False)
+            )
+            compiled = True
+        except Exception:
+            fn = _gemm_block
+
+    for _ in range(3):
+        _ = fn(a, b)
+    device_sync(device)
+
+    iters = 10 if device.type != "cpu" else 3
+    t0 = time.perf_counter()
+    for _ in range(iters):
+        _ = fn(a, b)
+    device_sync(device)
+    elapsed_s = max(1e-9, time.perf_counter() - t0)
+    total_flops = float(iters) * float(reps) * 2.0 * float(n) * float(n) * float(n)
+    tf = (total_flops / elapsed_s) / 1e12
+    del a, b, fn
+    reset_peak_memory(device)
+    return {
+        "dim": n,
+        "reps": int(reps),
+        "dtype": str(dt).replace("torch.", ""),
+        "compiled": compiled,
+        "tflops": round(tf, 3),
+    }
 
 
 def build_synthetic_stage1_batch(
@@ -516,6 +609,9 @@ def run_single_config(
     target_seconds: float,
     profile_modules: bool,
     peak_tflops_override: float | None,
+    attn_impl: str = "sdpa",
+    compiled_post_bwd: bool = False,
+    exclude_cf: bool = False,
 ) -> dict[str, Any]:
     reset_peak_memory(device)
     torch._dynamo.reset()
@@ -529,6 +625,10 @@ def run_single_config(
 
     builder = build_encoder_v22_base if version == "v2.2" else build_encoder_v2_base
     model = builder(drop_ratio=float(drop_ratio), with_teacher_heads=True).to(device)
+    model.cfg.attn_impl = str(attn_impl)
+    for blk in model.layers:
+        if hasattr(blk, "attn") and hasattr(blk.attn, "attn_impl"):
+            blk.attn.attn_impl = str(attn_impl)
     if grad_checkpoint_every > 1:
         try:
             model.set_grad_checkpoint(bool(grad_checkpoint), every=int(grad_checkpoint_every))
@@ -543,7 +643,14 @@ def run_single_config(
     crit = EncoderV2Stage1Loss(acoustic_mrl_weight=1.5 if version == "v2.2" else 0.0).to(device)
     aug_mod = Stage1LoudnessEQAugment().to(device)
     spec_aug_mod = FeatureSpecAugment().to(device)
-    opt = build_v2_adamw(model, crit, lr=3e-4, weight_decay=0.05)
+    opt = build_v2_adamw(
+        model,
+        crit,
+        lr=3e-4,
+        weight_decay=0.05,
+        stage="stage1",
+        exclude_cf_in_stage1=bool(exclude_cf),
+    )
 
     feats, aux_stats, targets = build_synthetic_stage1_batch(batch_size, device, seed=1234)
     amp_dt = torch.bfloat16 if (use_bf16 and device.type in ("cuda", "tpu", "xla")) else None
@@ -590,7 +697,13 @@ def run_single_config(
             n_iters=4,
         )
 
-    fused_mod = Stage1ForwardLossModule(model, crit, input_aug=aug_mod, spec_aug=spec_aug_mod)
+    fused_mod = Stage1ForwardLossModule(
+        model,
+        crit,
+        input_aug=aug_mod,
+        spec_aug=spec_aug_mod,
+        input_dtype=amp_dt,
+    )
     compiled_mod: nn.Module | None = fused_mod
     if use_compile and device.type in ("cuda", "tpu"):
         if device.type == "tpu":
@@ -598,9 +711,28 @@ def run_single_config(
         else:
             compiled_mod = torch.compile(fused_mod, mode=compile_mode, dynamic=False)
 
-    trainable_params = [p for p in model.parameters() if p.requires_grad] + [
+    trainable_params = [
+        p
+        for n, p in model.named_parameters()
+        if p.requires_grad and not (exclude_cf and n.startswith("cf_branch."))
+    ] + [
         p for p in crit.parameters() if p.requires_grad
     ]
+    post_bwd_step: CompiledPostBackwardStep | None = (
+        CompiledPostBackwardStep(
+            opt,
+            model,
+            ema=None,
+            grad_clip=1.0,
+            skip_ema_prefixes=("cf_branch.",) if exclude_cf else (),
+            compile_backend=("tpu" if device.type == "tpu" else ("inductor" if device.type == "cuda" else None))
+            if use_compile
+            else None,
+            compile_mode=compile_mode,
+        )
+        if compiled_post_bwd
+        else None
+    )
 
     # Warmup (includes compile time if --compile)
     t_warm0 = time.perf_counter()
@@ -620,6 +752,7 @@ def run_single_config(
             amp_dtype=amp_dt,
             return_metrics=False,
             error_if_nonfinite=False,
+            post_bwd_step=post_bwd_step,
         )
     device_sync(device)
     warmup_s = time.perf_counter() - t_warm0
@@ -648,6 +781,7 @@ def run_single_config(
             amp_dtype=amp_dt,
             return_metrics=False,
             error_if_nonfinite=False,
+            post_bwd_step=post_bwd_step,
         )
         lt = res.get("_loss_tensor")
         if isinstance(lt, torch.Tensor):
@@ -730,12 +864,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--grad-checkpoint-every", type=int, default=1, help="Selective grad-ckpt stride (1=all, 2=every 2nd)")
     p.add_argument("--compile", action="store_true", default=False)
     p.add_argument("--compile-mode", type=str, default="default")
+    p.add_argument("--attn-impl", choices=("auto", "sdpa", "diff_fused_math"), default="sdpa")
+    p.add_argument("--compiled-post-bwd", action="store_true", default=False)
+    p.add_argument("--exclude-cf", action="store_true", default=False)
     p.add_argument("--bf16", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--warmup-steps", type=int, default=3)
     p.add_argument("--bench-steps", type=int, default=15)
     p.add_argument("--seconds", type=float, default=0.0, help="Minimum timed seconds per config (0 = fixed bench-steps)")
     p.add_argument("--profile-modules", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--peak-tflops", type=float, default=None)
+    p.add_argument("--measure-gemm-peak", action="store_true", default=False, help="Measure empirical 4096x4096 BF16 GEMM peak TFLOPS")
     p.add_argument("--save-ref", type=str, default=None, help="Save deterministic parity snapshot (.pt)")
     p.add_argument("--compare-ref", type=str, default=None, help="Compare parity snapshot against saved .pt")
     p.add_argument("--check-dynamo", action="store_true", default=False)
@@ -760,6 +898,17 @@ def main(argv: list[str] | None = None) -> int:
         "version": args.version,
         "runs": [],
     }
+    emp_gemm_tf: float | None = None
+    if args.measure_gemm_peak:
+        gemm_info = measure_empirical_gemm_peak_tflops(device, use_bf16=args.bf16, use_compile=True)
+        emp_gemm_tf = float(gemm_info["tflops"])
+        all_results["empirical_gemm_peak"] = gemm_info
+        ds_peak = get_peak_tflops(gpu_name, override=args.peak_tflops)
+        print(
+            f"  empirical GEMM peak ({gemm_info['dim']}x{gemm_info['dim']} {gemm_info['dtype']} "
+            f"compiled={gemm_info['compiled']}): {emp_gemm_tf:.2f} TF "
+            f"({100.0 * emp_gemm_tf / max(ds_peak, 1e-9):.1f}% of datasheet {ds_peak:.1f} TF)"
+        )
 
     for dr in drop_ratios:
         res = run_single_config(
@@ -779,12 +928,23 @@ def main(argv: list[str] | None = None) -> int:
             target_seconds=args.seconds,
             profile_modules=args.profile_modules,
             peak_tflops_override=args.peak_tflops,
+            attn_impl=args.attn_impl,
+            compiled_post_bwd=args.compiled_post_bwd,
+            exclude_cf=args.exclude_cf,
         )
+        if emp_gemm_tf is not None and emp_gemm_tf > 0.0:
+            res["empirical_gemm_tflops"] = round(emp_gemm_tf, 3)
+            res["pct_empirical_gemm_peak"] = round(100.0 * float(res["achieved_model_tflops"]) / emp_gemm_tf, 2)
         all_results["runs"].append(res)
+        emp_suffix = (
+            f" | {res['pct_empirical_gemm_peak']:5.2f}% empGEMM"
+            if "pct_empirical_gemm_peak" in res
+            else ""
+        )
         print(
             f"  dr={dr:.4f} T={res['t_upper']:3d} | {res['ms_per_step']:6.2f} ms/step | "
             f"{res['samples_per_s']:6.1f} samp/s | "
-            f"model={res['achieved_model_tflops']:5.2f} TF ({res['model_mfu_pct']:5.2f}% MFU) | "
+            f"model={res['achieved_model_tflops']:5.2f} TF ({res['model_mfu_pct']:5.2f}% MFU{emp_suffix}) | "
             f"hw={res['achieved_hw_tflops']:5.2f} TF ({res['hw_mfu_pct']:5.2f}% MFU) | "
             f"VRAM={res['peak_vram_alloc_gib']:.2f} GiB (resv {res['peak_vram_reserved_gib']:.2f}) | "
             f"finite={res['finite_ok']}"

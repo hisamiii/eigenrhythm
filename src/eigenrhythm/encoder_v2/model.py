@@ -142,22 +142,40 @@ class MultiQueryStemCrossAttention(nn.Module):
         Q = self.n_queries
 
         kv = self.norm_kv(h_seg)
-        # Queries: (Q, D) -> (1, 1, H, Q, Dh) -> (B, K, H, Q, Dh)
+        # Queries: (Q, D) -> (1, 1, H, Q, Dh)
         q = self.q_proj(self.queries).reshape(1, 1, Q, H, Dh).permute(0, 1, 3, 2, 4)
-        k = self.k_proj(kv).reshape(B, K, W, H, Dh).permute(0, 1, 3, 2, 4)
-        v = self.v_proj(kv).reshape(B, K, W, H, Dh).permute(0, 1, 3, 2, 4)
 
         if torch.onnx.is_in_onnx_export():
+            k = self.k_proj(kv).reshape(B, K, W, H, Dh).permute(0, 1, 3, 2, 4)
+            v = self.v_proj(kv).reshape(B, K, W, H, Dh).permute(0, 1, 3, 2, 4)
             logits = torch.matmul(q, k.transpose(-2, -1)) * self.scale  # (B, K, H, Q, W)
             w = self.attn_drop(torch.softmax(logits, dim=-1))
             out = torch.matmul(w, v)  # (B, K, H, Q, Dh)
         else:
-            q_exp = q.expand(B, K, H, Q, Dh).reshape(B * K, H, Q, Dh)
-            k_flat = k.reshape(B * K, H, W, Dh)
-            v_flat = v.reshape(B * K, H, W, Dh)
-            drop_p = float(self.attn_drop.p) if self.training else 0.0
-            out = F.scaled_dot_product_attention(q_exp, k_flat, v_flat, dropout_p=drop_p, is_causal=False)
-            out = out.reshape(B, K, H, Q, Dh)
+            # Fuse k_proj + v_proj into 1 GEMM (halves kv HBM reads & eliminates backward d_kv add)
+            w_kv = torch.cat((self.k_proj.weight, self.v_proj.weight), dim=0)
+            b_kv = (
+                torch.cat((self.k_proj.bias, self.v_proj.bias), dim=0)
+                if self.k_proj.bias is not None
+                else None
+            )
+            k_raw, v_raw = F.linear(kv, w_kv, b_kv).chunk(2, dim=-1)
+            k = k_raw.reshape(B, K, W, H, Dh).permute(0, 1, 3, 2, 4)
+            v = v_raw.reshape(B, K, W, H, Dh).permute(0, 1, 3, 2, 4)
+
+            if Q <= 16:
+                # For tiny Q (Q=4,5 stems), explicit matmul+fp32-softmax avoids TPU FlashAttention/SDPA
+                # 128-row padding waste (32x MXU waste on Q=4) and fuses cleanly in XLA/Inductor.
+                logits = torch.matmul(q, k.transpose(-2, -1)) * self.scale  # (B, K, H, Q, W)
+                w = self.attn_drop(torch.softmax(logits, dim=-1, dtype=torch.float32).to(dtype=v.dtype))
+                out = torch.matmul(w, v)  # (B, K, H, Q, Dh)
+            else:
+                q_exp = q.expand(B, K, H, Q, Dh).reshape(B * K, H, Q, Dh)
+                k_flat = k.reshape(B * K, H, W, Dh)
+                v_flat = v.reshape(B * K, H, W, Dh)
+                drop_p = float(self.attn_drop.p) if self.training else 0.0
+                out = F.scaled_dot_product_attention(q_exp, k_flat, v_flat, dropout_p=drop_p, is_causal=False)
+                out = out.reshape(B, K, H, Q, Dh)
         out = out.permute(0, 3, 1, 2, 4).reshape(B, Q, K, D)
         return self.out_proj(out)
 
@@ -662,6 +680,8 @@ class EncoderV2BaseConfig:
     grad_checkpoint_every: int = 1
     grad_checkpoint_early: bool = True
     mxu_align_tokens: int = 0
+    attn_impl: str = "sdpa"
+    fused_layer_weighting: bool = True
 
     # Stage-1 promoted `#573` teacher projection dims (training-only, excluded from ONNX)
     teacher_omar_dim: int = 1024
@@ -881,6 +901,7 @@ class EncoderV2Base(nn.Module):
                 n_kv_heads=c.n_kv_heads,
                 use_qk_norm=c.use_qk_norm,
                 use_subln=c.use_subln,
+                attn_impl=c.attn_impl,
             )
             for _ in range(int(c.n_layers))
         ])
@@ -1364,26 +1385,70 @@ class EncoderV2Base(nn.Module):
         upper_outs = self._run_upper_stack(h, cos_upper, sin_upper, upper_pos_ids)
         layer_outs.extend(upper_outs)
         last_hidden = layer_outs[-1]
-        stacked = torch.stack(layer_outs, dim=1)  # (B, L_tot, T_cur, D)
 
         # 4. Per-head learned layer weighting + dedicated head norms
-        # PerHeadLayerWeighting keeps reductions in `stacked.dtype` (eliminating 6x fp32 HBM bloat
-        # while avoiding pathological skinny-K batched GEMM backward on ROCm/CUDA).
-        def _select_head(name: str, *, detach_trunk: bool = False) -> torch.Tensor:
-            st = stacked.detach() if detach_trunk else stacked
-            lh = last_hidden.detach() if detach_trunk else last_hidden
-            if self.use_layer_weighting:
-                return self.head_norms[name](self.layer_weights[name](st))
-            return self.head_norms[name](lh)
+        # Fused 2D `mm` over contiguous `(L_tot, B*T*D)` computes all active head combinations in ONE
+        # pass (1x read of `stacked` forward + 1x write backward), eliminating 4x giant `(B, 14, T, D)`
+        # backward `aten.add.Tensor` gradient accumulations (~6.5 GB HBM saved/step at B=128) with
+        # zero checkpoint/state_dict changes and exact numerical parity.
+        has_lw_hooks = any(
+            bool(getattr(m, "_forward_hooks", None) or getattr(m, "_forward_pre_hooks", None))
+            for m in self.layer_weights.values()
+        )
+        if self.use_layer_weighting and bool(c.fused_layer_weighting) and not has_lw_hooks:
+            stacked_l = torch.stack(layer_outs, dim=0)  # contiguous (L_tot, B, T_cur, D)
+            L_tot = stacked_l.shape[0]
+            B_s, T_s, D_s = stacked_l.shape[1], stacked_l.shape[2], stacked_l.shape[3]
+            stacked_2d = stacked_l.reshape(L_tot, B_s * T_s * D_s)
+            if bool(c.isolate_dynamics_trunk):
+                main_names = ("stream", "gate", "mulan", "clap2", "mert")
+                w_main = torch.stack(
+                    [F.softmax(self.layer_weights[k].logits.float(), dim=0) for k in main_names],
+                    dim=0,
+                ).to(dtype=stacked_2d.dtype)
+                h_main = torch.mm(w_main, stacked_2d).view(5, B_s, T_s, D_s)
+                h_stream = self.head_norms["stream"](h_main[0])
+                h_gate = self.head_norms["gate"](h_main[1])
+                h_mulan = self.head_norms["mulan"](h_main[2])
+                h_clap2 = self.head_norms["clap2"](h_main[3])
+                h_mert = self.head_norms["mert"](h_main[4])
+                w_dyn = F.softmax(self.layer_weights["dynamics"].logits.float(), dim=0).to(dtype=stacked_2d.dtype)
+                h_dyn = self.head_norms["dynamics"](
+                    torch.mm(w_dyn.unsqueeze(0), stacked_2d.detach()).view(B_s, T_s, D_s)
+                )
+            else:
+                all_names = ("stream", "gate", "mulan", "clap2", "mert", "dynamics")
+                w_all = torch.stack(
+                    [F.softmax(self.layer_weights[k].logits.float(), dim=0) for k in all_names],
+                    dim=0,
+                ).to(dtype=stacked_2d.dtype)
+                h_all = torch.mm(w_all, stacked_2d).view(6, B_s, T_s, D_s)
+                h_stream = self.head_norms["stream"](h_all[0])
+                h_gate = self.head_norms["gate"](h_all[1])
+                h_mulan = self.head_norms["mulan"](h_all[2])
+                h_clap2 = self.head_norms["clap2"](h_all[3])
+                h_mert = self.head_norms["mert"](h_all[4])
+                h_dyn = self.head_norms["dynamics"](h_all[5])
+            # Zero-copy view for optional downstream CF branch (unused when include_cf=False)
+            stacked = stacked_l.transpose(0, 1)
+        else:
+            stacked = torch.stack(layer_outs, dim=1)  # (B, L_tot, T_cur, D)
 
-        h_stream = _select_head("stream")
-        h_gate = _select_head("gate")
-        h_mulan = _select_head("mulan")
-        h_clap2 = _select_head("clap2")
-        h_mert = _select_head("mert")
-        # In v2.2 (`isolate_dynamics_trunk=True`), dynamics_16 reads detached trunk states + aux_stats
-        # so mix_db supervision stays honest without pushing loudness gradients into upper_0..upper_11.
-        h_dyn = _select_head("dynamics", detach_trunk=bool(c.isolate_dynamics_trunk))
+            def _select_head(name: str, *, detach_trunk: bool = False) -> torch.Tensor:
+                st = stacked.detach() if detach_trunk else stacked
+                lh = last_hidden.detach() if detach_trunk else last_hidden
+                if self.use_layer_weighting:
+                    return self.head_norms[name](self.layer_weights[name](st))
+                return self.head_norms[name](lh)
+
+            h_stream = _select_head("stream")
+            h_gate = _select_head("gate")
+            h_mulan = _select_head("mulan")
+            h_clap2 = _select_head("clap2")
+            h_mert = _select_head("mert")
+            # In v2.2 (`isolate_dynamics_trunk=True`), dynamics_16 reads detached trunk states + aux_stats
+            # so mix_db supervision stays honest without pushing loudness gradients into upper_0..upper_11.
+            h_dyn = _select_head("dynamics", detach_trunk=bool(c.isolate_dynamics_trunk))
 
         # 5. Multi-query / per-stem cross-attention readout
         stream_h = self.stream_cross_attn(self._segment_reshape(h_stream, K))  # (B, 5, K, D)

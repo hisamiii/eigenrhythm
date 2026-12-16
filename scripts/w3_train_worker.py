@@ -79,6 +79,8 @@ from eigenrhythm.encoder_v2.distill import (
     CFOnlyModelEMA,
     CommercialMasteringAugConfig,
     CommercialMasteringAugmentor,
+    CompiledPostBackwardStep,
+    CompiledTeacherWhitener,
     EncoderV2Stage1Loss,
     EncoderV2Stage2Loss,
     FeatureSpecAugment,
@@ -4173,7 +4175,13 @@ def build_async_dataloader(
     return DataLoader(dataset, **kwargs)
 
 
-def _move_batch_to_device(batch: Any, device: torch.device, *, convert_int16_wav: bool = True) -> Any:
+def _move_batch_to_device(
+    batch: Any,
+    device: torch.device,
+    *,
+    convert_int16_wav: bool = True,
+    defer_u8_dequant: bool = False,
+) -> Any:
     """Recursively move tensors to `device` (`non_blocking=True`) and scale `int16`/`fp16`/`uint8_per_channel` inputs."""
     if isinstance(batch, torch.Tensor):
         if device.type == "tpu":
@@ -4191,20 +4199,48 @@ def _move_batch_to_device(batch: Any, device: torch.device, *, convert_int16_wav
             return t.float()
         return t
     if isinstance(batch, tuple):
-        return tuple(_move_batch_to_device(x, device, convert_int16_wav=convert_int16_wav) for x in batch)
+        return tuple(
+            _move_batch_to_device(
+                x, device, convert_int16_wav=convert_int16_wav, defer_u8_dequant=defer_u8_dequant
+            )
+            for x in batch
+        )
     if isinstance(batch, list):
-        return [_move_batch_to_device(x, device, convert_int16_wav=convert_int16_wav) for x in batch]
+        return [
+            _move_batch_to_device(
+                x, device, convert_int16_wav=convert_int16_wav, defer_u8_dequant=defer_u8_dequant
+            )
+            for x in batch
+        ]
     if isinstance(batch, dict):
         if "feats_u8" in batch and "feats_lo_sc" in batch:
-            f_u8 = batch["feats_u8"].to(device, non_blocking=True)
-            lo_sc = batch["feats_lo_sc"].to(device, non_blocking=True).float()
-            feats = f_u8.float() * lo_sc[..., 1:2] + lo_sc[..., 0:1]
-            out_d: dict[str, Any] = {"feats": feats}
+            if defer_u8_dequant:
+                # Pure H2D DMA (zero eager TPU compute in background prefetch thread; dequant runs in compiled graph)
+                out_d: dict[str, Any] = {
+                    "feats_u8": _move_batch_to_device(
+                        batch["feats_u8"], device, convert_int16_wav=convert_int16_wav, defer_u8_dequant=False
+                    ),
+                    "feats_lo_sc": _move_batch_to_device(
+                        batch["feats_lo_sc"], device, convert_int16_wav=convert_int16_wav, defer_u8_dequant=False
+                    ),
+                }
+            else:
+                f_u8 = batch["feats_u8"].to(device, non_blocking=True)
+                lo_sc = batch["feats_lo_sc"].to(device, non_blocking=True).float()
+                feats = f_u8.float() * lo_sc[..., 1:2] + lo_sc[..., 0:1]
+                out_d = {"feats": feats}
             for k, v in batch.items():
                 if k not in ("feats_u8", "feats_lo_sc"):
-                    out_d[k] = _move_batch_to_device(v, device, convert_int16_wav=convert_int16_wav)
+                    out_d[k] = _move_batch_to_device(
+                        v, device, convert_int16_wav=convert_int16_wav, defer_u8_dequant=defer_u8_dequant
+                    )
             return out_d
-        return {k: _move_batch_to_device(v, device, convert_int16_wav=convert_int16_wav) for k, v in batch.items()}
+        return {
+            k: _move_batch_to_device(
+                v, device, convert_int16_wav=convert_int16_wav, defer_u8_dequant=defer_u8_dequant
+            )
+            for k, v in batch.items()
+        }
     return batch
 
 
@@ -4242,11 +4278,13 @@ class AsyncCUDAPrefetcher:
         sampler: Any | None = None,
         slab_pool: RollingRamSlabPool | None = None,
         force_bg_thread: bool = False,
+        defer_u8_dequant: bool = False,
     ):
         self.loader = loader
         self.device = device
         self._sampler = sampler
         self._slab_pool = slab_pool
+        self._defer_u8_dequant = bool(defer_u8_dequant)
         self._iter: Iterator[Any] = iter(loader)
         self._use_cuda_stream = device.type == "cuda"
         self._use_bg_thread = (device.type == "tpu") or bool(force_bg_thread)
@@ -4292,12 +4330,17 @@ class AsyncCUDAPrefetcher:
                 return _fetch()
         return _fetch()
 
+    def _move_batch(self, raw: Any) -> Any:
+        if self._defer_u8_dequant:
+            return _move_batch_to_device(raw, self.device, convert_int16_wav=True, defer_u8_dequant=True)
+        return _move_batch_to_device(raw, self.device, convert_int16_wav=True)
+
     def _bg_loop(self) -> None:
         assert self._bg_q is not None and self._bg_stop is not None
         while not self._bg_stop.is_set():
             try:
                 raw, snap = self._next_cpu_batch_with_snap()
-                moved = _move_batch_to_device(raw, self.device, convert_int16_wav=True)
+                moved = self._move_batch(raw)
                 while not self._bg_stop.is_set():
                     try:
                         self._bg_q.put((True, (moved, snap)), timeout=0.1)
@@ -4327,7 +4370,7 @@ class AsyncCUDAPrefetcher:
         assert self._stream is not None
         raw, snap = self._next_cpu_batch_with_snap()
         with torch.cuda.stream(self._stream):
-            moved = _move_batch_to_device(raw, self.device, convert_int16_wav=True)
+            moved = self._move_batch(raw)
         self._next_batch = (moved, snap)
 
     def next_batch(self) -> Any:
@@ -4344,7 +4387,7 @@ class AsyncCUDAPrefetcher:
             raw, snap = self._next_cpu_batch_with_snap()
             if snap is not None:
                 self.last_yielded_sampler_snapshot = snap
-            return _move_batch_to_device(raw, self.device, convert_int16_wav=True)
+            return self._move_batch(raw)
         assert self._stream is not None
         assert self._next_batch is not None
         cur_stream = torch.cuda.current_stream(self.device)
@@ -5842,6 +5885,10 @@ class TrainV2Config:
     ema_decay: float = 0.999
     use_compile: bool = True
     compile_mode: str = "default"
+    attn_impl: str = "auto"  # "auto" (TPU diff_fused_math when T<=192, SDPA elsewhere) | "sdpa" | "diff_fused_math"
+    fused_layer_weighting: bool = True
+    compiled_post_bwd: bool = True
+    exclude_cf_in_stage1: bool = True
     use_fp8: bool = False
     use_mastering_aug: bool = True
     # Zero-leakage Stage-1 train/val split, scaling subsampling & TeacherWhitener
@@ -6093,6 +6140,8 @@ def build_model_from_train_cfg(tcfg: TrainV2Config, *, model_cfg: EncoderV2BaseC
     cfg.grad_checkpoint = bool(tcfg.grad_checkpoint)
     cfg.grad_checkpoint_every = max(1, int(tcfg.grad_checkpoint_every))
     cfg.mxu_align_tokens = max(0, int(tcfg.mxu_align_tokens))
+    cfg.attn_impl = str(tcfg.attn_impl)
+    cfg.fused_layer_weighting = bool(tcfg.fused_layer_weighting)
     return EncoderV2Base(cfg)
 
 
@@ -6526,6 +6575,11 @@ def run_production_training(
     seq_len = (n_samples // 250) // 6
 
     model = build_model_from_train_cfg(tcfg, model_cfg=model_cfg).to(device)
+    if device.type == "tpu" and int(model.mxu_align_tokens) == 0:
+        # Avoid unaligned T=96 Pallas/SDPA cliff on TPU systolic arrays unless explicitly overridden
+        model.mxu_align_tokens = 128
+        model.cfg.mxu_align_tokens = 128
+        log.info("TPU detected with mxu_align_tokens=0 -> auto-enabling mxu_align_tokens=128")
     if device.type == "cuda" and getattr(torch.version, "hip", None) is None:
         for _m in model.stem.modules():
             if isinstance(_m, torch.nn.Conv2d):
@@ -6757,9 +6811,20 @@ def run_production_training(
                 acoustic_mrl_weight=tcfg.acoustic_mrl_weight,
                 acoustic_mrl_dispersive_weight=tcfg.acoustic_mrl_dispersive_weight,
             ).to(device)
-            opt1 = build_v2_adamw(model, crit1, lr=tcfg.lr_stage1, weight_decay=tcfg.weight_decay, stage="stage1")
+            opt1 = build_v2_adamw(
+                model,
+                crit1,
+                lr=tcfg.lr_stage1,
+                weight_decay=tcfg.weight_decay,
+                stage="stage1",
+                exclude_cf_in_stage1=bool(tcfg.exclude_cf_in_stage1),
+            )
             sched1 = build_wsd_scheduler(opt1, warmup_steps=tcfg.warmup_steps, total_steps=tcfg.total_steps_stage1)
-            ema = UnwrappedModelEMA(model_exec, decay=tcfg.ema_decay)
+            ema = UnwrappedModelEMA(
+                model_exec,
+                decay=tcfg.ema_decay,
+                skip_prefixes=("cf_branch.",) if bool(tcfg.exclude_cf_in_stage1) else (),
+            )
             spec_aug = FeatureSpecAugment(SpecAugmentConfig()).to(device)
             tail_spec_aug_mod: FeatureSpecAugment | None = (
                 FeatureSpecAugment(
@@ -6976,11 +7041,31 @@ def run_production_training(
                 device=device,
                 batch_sampler=s1_batch_sampler,
             )
-            s1_prefetch = AsyncCUDAPrefetcher(s1_loader, device, sampler=s1_batch_sampler, slab_pool=ram_slab_pool)
-
-            s1_trainable_params = [p for p in model.parameters() if p.requires_grad] + [
+            s1_trainable_params = [
+                p
+                for n, p in model.named_parameters()
+                if p.requires_grad and not (bool(tcfg.exclude_cf_in_stage1) and n.startswith("cf_branch."))
+            ] + [
                 p for p in crit1.parameters() if p.requires_grad
             ]
+            s1_post_bwd_step: CompiledPostBackwardStep | None = (
+                CompiledPostBackwardStep(
+                    opt1,
+                    model,
+                    ema=ema,
+                    grad_clip=tcfg.grad_clip,
+                    skip_ema_prefixes=("cf_branch.",) if bool(tcfg.exclude_cf_in_stage1) else (),
+                    compile_backend=("tpu" if device.type == "tpu" else ("inductor" if device.type == "cuda" else None)),
+                    compile_mode=tcfg.compile_mode,
+                )
+                if (bool(tcfg.compiled_post_bwd) and bool(tcfg.use_compile) and device.type in ("tpu", "cuda"))
+                else None
+            )
+            s1_compiled_whitener = (
+                CompiledTeacherWhitener(whitener).to(device)
+                if (whitener is not None and getattr(whitener, "stats", None))
+                else None
+            )
             s1_fwd_loss_mod = Stage1ForwardLossModule(
                 model,
                 crit1,
@@ -6988,6 +7073,8 @@ def run_production_training(
                 spec_aug=spec_aug,
                 tail_input_aug=v22_tail_input_aug,
                 tail_spec_aug=tail_spec_aug_mod,
+                teacher_whitener=s1_compiled_whitener,
+                input_dtype=stage_amp_dtype,
             )
             s1_step_exec, s1_step_compile_info = maybe_compile_model(
                 s1_fwd_loss_mod,
@@ -6998,6 +7085,14 @@ def run_production_training(
             use_fused_s1_step = (bool(s1_step_compile_info.get("enabled")) or device.type == "xla") and (
                 v22_input_aug is not None or not tcfg.use_mastering_aug
             )
+            s1_defer_u8 = bool(device.type == "tpu" and use_fused_s1_step)
+            s1_prefetch = AsyncCUDAPrefetcher(
+                s1_loader,
+                device,
+                sampler=s1_batch_sampler,
+                slab_pool=ram_slab_pool,
+                defer_u8_dequant=s1_defer_u8,
+            )
 
             def _s1_prepare_batch(
                 x_in: Any,
@@ -7006,8 +7101,19 @@ def run_production_training(
                 apply_augs: bool,
                 in_tail: bool = False,
                 defer_v22_input_aug: bool = False,
-            ) -> tuple[torch.Tensor, torch.Tensor, dict[str, torch.Tensor]]:
-                tgt_w = apply_teacher_whitener_torch(tgt_b, whitener, device_cache=whitener_dev_cache)
+                defer_whitener: bool = False,
+            ) -> tuple[torch.Tensor | None, torch.Tensor, dict[str, torch.Tensor], torch.Tensor | None, torch.Tensor | None]:
+                tgt_w = (
+                    tgt_b
+                    if (defer_whitener and s1_compiled_whitener is not None)
+                    else apply_teacher_whitener_torch(tgt_b, whitener, device_cache=whitener_dev_cache)
+                )
+                if isinstance(x_in, dict) and "feats_u8" in x_in and "feats_lo_sc" in x_in and "aux_stats" in x_in:
+                    if defer_v22_input_aug:
+                        return None, x_in["aux_stats"], tgt_w, x_in["feats_u8"], x_in["feats_lo_sc"]
+                    lo_sc = x_in["feats_lo_sc"].float()
+                    f_deq = x_in["feats_u8"].float() * lo_sc[..., 1:2] + lo_sc[..., 0:1]
+                    x_in = {"feats": f_deq, "aux_stats": x_in["aux_stats"]}
                 if isinstance(x_in, dict) and "feats" in x_in and "aux_stats" in x_in:
                     f_b = x_in["feats"]
                     a_b = x_in["aux_stats"]
@@ -7026,7 +7132,7 @@ def run_production_training(
                             f_b, a_b, tgt_w, _loud_mask = apply_stage1_frontend_augs(
                                 f_b, a_b, tgt_w, cfg=spectral_aug_cfg, generator=spectral_aug_gen
                             )
-                    return f_b, a_b, tgt_w
+                    return f_b, a_b, tgt_w, None, None
                 wav_b = x_in
                 if (not in_tail) and apply_augs and tcfg.use_mastering_aug and v22_input_aug is None:
                     wav_b, tgt_w, _loud_mask = apply_stage1_waveform_augs(wav_b, tgt_w, mastering_aug)
@@ -7041,7 +7147,7 @@ def run_production_training(
                     f_b, a_b, tgt_aug, _loud_mask = v22_input_aug(f_b, a_b, tgt_w)
                     assert tgt_aug is not None
                     tgt_w = tgt_aug
-                return f_b, a_b, tgt_w
+                return f_b, a_b, tgt_w, None, None
 
             def _run_s1_accum_step(
                 *,
@@ -7064,8 +7170,13 @@ def run_production_training(
                 fused_spec_aug = bool((tail_spec_aug_mod is not None) if in_tail else True)
                 if grad_accum <= 1:
                     x_b, tgt_b = s1_prefetch.next_batch()
-                    f_b, a_b, tgt_w = _s1_prepare_batch(
-                        x_b, tgt_b, apply_augs=apply_augs, in_tail=in_tail, defer_v22_input_aug=use_fused_now
+                    f_b, a_b, tgt_w, f_u8, f_sc = _s1_prepare_batch(
+                        x_b,
+                        tgt_b,
+                        apply_augs=apply_augs,
+                        in_tail=in_tail,
+                        defer_v22_input_aug=use_fused_now,
+                        defer_whitener=use_fused_now,
                     )
                     return stage1_v2_train_step(
                         model_exec,
@@ -7073,6 +7184,8 @@ def run_production_training(
                         opt1,
                         targets=tgt_w,
                         feats=f_b,
+                        feats_u8=f_u8,
+                        feats_lo_sc=f_sc,
                         aux_stats=a_b,
                         spec_aug=None if use_fused_now else active_eager_spec_aug,
                         compiled_step_module=s1_step_exec if use_fused_now else None,
@@ -7086,6 +7199,7 @@ def run_production_training(
                         amp_dtype=stage_amp_dtype,
                         return_metrics=want_metrics,
                         error_if_nonfinite=error_if_nonfinite,
+                        post_bwd_step=s1_post_bwd_step if (step_ema is ema) else None,
                     )
                 loss_scale = 1.0 / float(grad_accum)
                 mb_loss_sum: torch.Tensor | None = None
@@ -7102,8 +7216,13 @@ def run_production_training(
                     mb_fused = use_fused_now
                     mb_metrics = (want_metrics and is_last) if mb_fused else want_metrics
                     x_b, tgt_b = s1_prefetch.next_batch()
-                    f_b, a_b, tgt_w = _s1_prepare_batch(
-                        x_b, tgt_b, apply_augs=apply_augs, in_tail=in_tail, defer_v22_input_aug=mb_fused
+                    f_b, a_b, tgt_w, f_u8, f_sc = _s1_prepare_batch(
+                        x_b,
+                        tgt_b,
+                        apply_augs=apply_augs,
+                        in_tail=in_tail,
+                        defer_v22_input_aug=mb_fused,
+                        defer_whitener=mb_fused,
                     )
                     last_res = stage1_v2_train_step(
                         model_exec,
@@ -7111,6 +7230,8 @@ def run_production_training(
                         opt1,
                         targets=tgt_w,
                         feats=f_b,
+                        feats_u8=f_u8,
+                        feats_lo_sc=f_sc,
                         aux_stats=a_b,
                         spec_aug=None if mb_fused else active_eager_spec_aug,
                         compiled_step_module=s1_step_exec if mb_fused else None,
@@ -7128,6 +7249,7 @@ def run_production_training(
                         step_optimizer=is_last,
                         loss_scale=loss_scale,
                         prior_loss_tensor=mb_loss_sum if is_last else None,
+                        post_bwd_step=s1_post_bwd_step if (is_last and step_ema is ema) else None,
                     )
                     if not is_last:
                         lt_mb = last_res.get("_loss_tensor")
@@ -7199,7 +7321,7 @@ def run_production_training(
                     k: torch.stack([it[1][k] for it in items], dim=0).to(device)
                     for k in items[0][1].keys()
                 }
-                f_b, a_b, tgt_w = _s1_prepare_batch(x_b, tgt_b, apply_augs=False)
+                f_b, a_b, tgt_w, _f_u8, _f_sc = _s1_prepare_batch(x_b, tgt_b, apply_augs=False)
                 return stage1_v2_train_step(
                     model_exec,
                     crit1,
@@ -7256,7 +7378,13 @@ def run_production_training(
                     s1_batch_sampler.load_state_dict(pre_pf_sampler_state)
                 random.setstate(pre_pf_py_rng)
                 np.random.set_state(pre_pf_np_rng)
-                s1_prefetch = AsyncCUDAPrefetcher(s1_loader, device, sampler=s1_batch_sampler, slab_pool=ram_slab_pool)
+                s1_prefetch = AsyncCUDAPrefetcher(
+                    s1_loader,
+                    device,
+                    sampler=s1_batch_sampler,
+                    slab_pool=ram_slab_pool,
+                    defer_u8_dequant=s1_defer_u8,
+                )
                 mfu_chk = pf_report.get("checks", {}).get("mfu_gate", {})
                 log.info(
                     "PREFLIGHT PASSED: dev=%s B=%d (accum=%d eff=%d) mfu=%.2f%% (%.2f/%.2f TFLOPS, %.2f ms/step, compile=%s)",
@@ -7358,6 +7486,8 @@ def run_production_training(
                             )
                         if ram_slab_pool is not None:
                             ckpt_extra["ram_slab_rotations"] = int(ram_slab_pool.rotations_completed)
+                        if s1_post_bwd_step is not None:
+                            s1_post_bwd_step.sync_optimizer_state_steps()
                         cp = save_v2_checkpoint(
                             work_d / f"stage1_step_{step_num:06d}.pt",
                             model=model,
@@ -7416,7 +7546,7 @@ def run_production_training(
                         for vb_x, vb_tgt in s1_val_loader:
                             x_v = _move_batch_to_device(vb_x, device, convert_int16_wav=True)
                             tgt_v = {k: v.to(device) for k, v in vb_tgt.items()}
-                            f_v, a_v, tgt_vw = _s1_prepare_batch(x_v, tgt_v, apply_augs=False)
+                            f_v, a_v, tgt_vw, _f_u8_v, _f_sc_v = _s1_prepare_batch(x_v, tgt_v, apply_augs=False)
                             with torch.amp.autocast(
                                 amp_device_type(device),
                                 dtype=torch.bfloat16,
@@ -8295,6 +8425,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--eq-tilt-db", type=float, default=2.5)
     p.add_argument("--use-fp8", action="store_true", default=False)
     p.add_argument("--no-compile", action="store_true", default=False)
+    p.add_argument("--attn-impl", choices=("auto", "sdpa", "diff_fused_math"), default="auto")
+    p.add_argument("--fused-layer-weighting", dest="fused_layer_weighting", action="store_true", default=True)
+    p.add_argument("--no-fused-layer-weighting", dest="fused_layer_weighting", action="store_false")
+    p.add_argument("--compiled-post-bwd", dest="compiled_post_bwd", action="store_true", default=True)
+    p.add_argument("--no-compiled-post-bwd", dest="compiled_post_bwd", action="store_false")
     p.add_argument("--no-hf-push", action="store_true", default=False)
     p.add_argument("--async-hf-push", dest="async_hf_push", action="store_true", default=True)
     p.add_argument("--no-async-hf-push", dest="async_hf_push", action="store_false")
@@ -8329,6 +8464,9 @@ def _train_cfg_from_args(args: argparse.Namespace) -> TrainV2Config:
         grad_checkpoint=bool(args.grad_checkpoint),
         grad_checkpoint_every=max(1, int(args.grad_checkpoint_every)),
         mxu_align_tokens=max(0, int(args.mxu_align_tokens)),
+        attn_impl=str(args.attn_impl),
+        fused_layer_weighting=bool(args.fused_layer_weighting),
+        compiled_post_bwd=bool(args.compiled_post_bwd),
         num_workers=args.num_workers,
         prefetch_factor=args.prefetch_factor,
         hf_repo=args.hf_repo,

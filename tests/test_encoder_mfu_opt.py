@@ -951,3 +951,449 @@ def test_hf_uploader_cleanup_on_exception_and_keyboard_interrupt(tmp_path: Path,
     assert len(close_calls) == 3
     assert close_calls[2] == {"raise_on_error": False, "drain": False}
     assert not created_uploaders[2]._worker.is_alive()
+
+
+def test_bench_resolve_device_tpu_never_calls_internal_torch_tpu_is_available(monkeypatch):
+    """Adversarial mutant test: bench_encoder_mfu.resolve_device('tpu') must use torch.accelerator, never torch.tpu.is_available()."""
+    import types
+
+    import bench_encoder_mfu as bem
+
+    class _FakeTorchTpu:
+        @staticmethod
+        def is_available():
+            raise RuntimeError(
+                "is_available is internal to TorchTPU and can only be called by the PyTorch framework"
+            )
+
+    monkeypatch.setattr(torch, "tpu", _FakeTorchTpu, raising=False)
+    monkeypatch.setattr(bem, "tpu_available", lambda: True)
+    monkeypatch.setattr(bem, "tpu_hardware_info", lambda _dev=None: ("TPU v6e-1", 32.0))
+    monkeypatch.setattr(bem, "xla_available", lambda: False)
+
+    fake_dev = types.SimpleNamespace(type="tpu", index=0)
+    orig_device = torch.device
+
+    def _safe_device(arg):
+        if isinstance(arg, str) and arg.startswith("tpu"):
+            return fake_dev
+        return orig_device(arg)
+
+    monkeypatch.setattr(bem.torch, "device", _safe_device)
+    dev, name = bem.resolve_device("tpu")
+    assert dev is fake_dev
+    assert name == "TPU v6e-1"
+    assert bem.get_peak_tflops(name) == 918.0
+
+    # Fail-closed when neither torch_tpu nor torch_xla is available (still never calls torch.tpu.is_available)
+    monkeypatch.setattr(bem, "tpu_available", lambda: False)
+    with pytest.raises(RuntimeError, match="neither torch_tpu"):
+        bem.resolve_device("tpu")
+
+
+def test_compiled_teacher_whitener_and_u8_dequant_parity_mutants_and_zero_graph_breaks():
+    """Verify CompiledTeacherWhitener + Stage1ForwardLossModule u8 dequant: exact parity, NaN/Inf fail-safe, 0 state_dict keys, 0 Dynamo graph breaks."""
+    import numpy as np
+
+    from eigenrhythm.encoder_v2 import (
+        CompiledTeacherWhitener,
+        FeatureSpecAugment,
+        Stage1ForwardLossModule,
+        Stage1LoudnessEQAugment,
+        TeacherZCAWhitener,
+    )
+    from w3_train_worker import _move_batch_to_device
+
+    rng = np.random.default_rng(77)
+    n_fit = 64
+    mulan_np = rng.standard_normal((n_fit, 512)).astype(np.float32)
+    mert_g_np = rng.standard_normal((n_fit, 3, 1024)).astype(np.float32)
+    loud_np = rng.standard_normal((n_fit,)).astype(np.float32)
+
+    zca = TeacherZCAWhitener(mode="zca", remove_loudness_pc=True, drop_pc1=False)
+    zca.fit_key("mulan", mulan_np, loudness=loud_np)
+    zca.fit_key("mert_groups", mert_g_np, loudness=loud_np)
+
+    cw = CompiledTeacherWhitener(zca)
+    # Zero checkpoint state_dict keys (all buffers persistent=False)
+    assert dict(cw.state_dict()) == {}
+
+    # Parity check including adversarial NaN, Inf, and zero-norm rows
+    batch_mulan = torch.from_numpy(rng.standard_normal((6, 512)).astype(np.float32))
+    batch_mulan[1, 10] = float("nan")
+    batch_mulan[2, 5] = float("inf")
+    batch_mulan[3].zero_()
+    batch_mert_g = torch.from_numpy(rng.standard_normal((6, 3, 1024)).astype(np.float32))
+    batch_mert_g[4, 1, 7] = float("-inf")
+
+    tgt = {"mulan": batch_mulan.clone(), "mert_groups": batch_mert_g.clone(), "valid_mulan": torch.ones(6, dtype=torch.bool)}
+    ref = zca.apply_to_targets_torch(tgt)
+    got = cw(tgt)
+
+    for k in ("mulan", "mert_groups"):
+        assert torch.isfinite(got[k]).all(), f"Non-finite output for {k}"
+        assert torch.allclose(got[k], ref[k], atol=1e-6, rtol=1e-5), f"Parity mismatch on {k}"
+    # Mutant rows must stay strictly zero (never NaN/Inf)
+    assert float(got["mulan"][1].abs().max().item()) == 0.0
+    assert float(got["mulan"][2].abs().max().item()) == 0.0
+    assert float(got["mulan"][3].abs().max().item()) == 0.0
+    assert float(got["mert_groups"][4, 1].abs().max().item()) == 0.0
+
+    # Deferred u8 dequant parity in _move_batch_to_device + Stage1ForwardLossModule (0 graph breaks!)
+    torch.manual_seed(3)
+    B, C, Tf = 4, 240, 144
+    f_u8 = torch.randint(0, 256, (B, C, Tf), dtype=torch.uint8)
+    f_sc = torch.stack([torch.randn(B, C) * 0.5, torch.rand(B, C) * 0.05 + 0.01], dim=-1).half()
+    aux = torch.randn(B, Tf, 4)
+    aux[:, :, 3] = torch.sigmoid(aux[:, :, 3])
+
+    deferred = _move_batch_to_device(
+        {"feats_u8": f_u8, "feats_lo_sc": f_sc, "aux_stats": aux},
+        torch.device("cpu"),
+        defer_u8_dequant=True,
+    )
+    assert "feats_u8" in deferred and "feats_lo_sc" in deferred and "feats" not in deferred
+    eager_unpacked = _move_batch_to_device(
+        {"feats_u8": f_u8, "feats_lo_sc": f_sc, "aux_stats": aux},
+        torch.device("cpu"),
+        defer_u8_dequant=False,
+    )
+    assert "feats" in eager_unpacked
+
+    cfg = _tiny_v2_cfg(v22=True, dropout=0.0)
+    model = EncoderV2Base(cfg).eval()
+    crit = EncoderV2Stage1Loss(acoustic_mrl_weight=1.5).eval()
+    aug = Stage1LoudnessEQAugment().eval()
+    spec = FeatureSpecAugment().eval()
+    fused_u8 = Stage1ForwardLossModule(
+        model, crit, input_aug=aug, spec_aug=spec, teacher_whitener=cw, input_dtype=torch.float32
+    )
+
+    tgt_full = {
+        "mulan": batch_mulan[:B].clone(),
+        "valid_mulan": torch.ones(B, dtype=torch.bool),
+        "mert_groups": batch_mert_g[:B].clone(),
+        "valid_mert": torch.ones(B, dtype=torch.bool),
+    }
+    loss_u8 = fused_u8(
+        None,
+        deferred["aux_stats"],
+        tgt_full,
+        feats_u8=deferred["feats_u8"],
+        feats_lo_sc=deferred["feats_lo_sc"],
+        apply_input_aug=False,
+        apply_spec_aug=False,
+    )
+    # Compare against eager dequant + eager whitener
+    tgt_ref = zca.apply_to_targets_torch(tgt_full)
+    out_ref = model(feats=eager_unpacked["feats"], aux_stats=eager_unpacked["aux_stats"], return_teacher=True, include_cf=False)
+    loss_ref, _ = crit(out_ref, tgt_ref, return_metrics=False)
+    assert torch.isfinite(loss_u8) and torch.allclose(loss_u8, loss_ref, atol=1e-5, rtol=1e-5)
+
+    # Dynamo explain: 0 graph breaks with whitener + u8 dequant + aug + spec_aug!
+    torch._dynamo.reset()
+    model.train()
+    aug.train()
+    spec.train()
+    exp = torch._dynamo.explain(fused_u8)(
+        None,
+        deferred["aux_stats"],
+        tgt_full,
+        feats_u8=deferred["feats_u8"],
+        feats_lo_sc=deferred["feats_lo_sc"],
+        apply_input_aug=True,
+        apply_spec_aug=True,
+    )
+    assert int(exp.graph_break_count) == 0, f"Unexpected Dynamo graph breaks: {exp.break_reasons}"
+
+
+def test_diffv2_fused_qkv_and_diff_fused_math_parity_mutants_and_zero_graph_breaks():
+    """Verify DiffV2Attention fused QKV+lambda and diff_fused_math parity, GQA, mutants, and 0 graph breaks."""
+    torch.manual_seed(42)
+    B, T, D, H = 2, 16, 128, 4
+    cos, sin = _build_rope_cache(64, D // H)
+
+    for n_kv_heads in (H, 2):
+        ref = DiffV2Attention(
+            D, H, dropout=0.0, n_kv_heads=n_kv_heads, use_qk_norm=True, use_subln=True, attn_impl="sdpa", fused_qkv=False
+        ).eval()
+        sdpa_fused = DiffV2Attention(
+            D, H, dropout=0.0, n_kv_heads=n_kv_heads, use_qk_norm=True, use_subln=True, attn_impl="sdpa", fused_qkv=True
+        ).eval()
+        math_fused = DiffV2Attention(
+            D,
+            H,
+            dropout=0.0,
+            n_kv_heads=n_kv_heads,
+            use_qk_norm=True,
+            use_subln=True,
+            attn_impl="diff_fused_math",
+            fused_qkv=True,
+        ).eval()
+
+        # 0 state_dict key differences across all 3 variants
+        assert set(ref.state_dict().keys()) == set(sdpa_fused.state_dict().keys())
+        assert set(ref.state_dict().keys()) == set(math_fused.state_dict().keys())
+        sdpa_fused.load_state_dict(ref.state_dict())
+        math_fused.load_state_dict(ref.state_dict())
+
+        x = torch.randn(B, T, D, requires_grad=True)
+        x_s = x.detach().clone().requires_grad_(True)
+        x_m = x.detach().clone().requires_grad_(True)
+
+        y_ref = ref(x, cos[:, :, :T, :], sin[:, :, :T, :])
+        y_sdpa = sdpa_fused(x_s, cos[:, :, :T, :], sin[:, :, :T, :])
+        y_math = math_fused(x_m, cos[:, :, :T, :], sin[:, :, :T, :])
+
+        assert torch.allclose(y_ref, y_sdpa, atol=1e-5, rtol=1e-5)
+        assert torch.allclose(y_ref, y_math, atol=1e-5, rtol=1e-5)
+
+        # Backward gradient parity on input and all parameters
+        grad_out = torch.randn_like(y_ref)
+        (y_ref * grad_out).sum().backward()
+        (y_sdpa * grad_out).sum().backward()
+        (y_math * grad_out).sum().backward()
+
+        assert torch.allclose(x.grad, x_s.grad, atol=1e-4, rtol=1e-4)
+        assert torch.allclose(x.grad, x_m.grad, atol=1e-4, rtol=1e-4)
+        for (k, p_r), (_, p_s), (_, p_m) in zip(
+            ref.named_parameters(), sdpa_fused.named_parameters(), math_fused.named_parameters(), strict=True
+        ):
+            assert p_r.grad is not None and p_s.grad is not None and p_m.grad is not None
+            assert torch.allclose(p_r.grad, p_s.grad, atol=1e-4, rtol=1e-4), f"sdpa grad mismatch on {k}"
+            assert torch.allclose(p_r.grad, p_m.grad, atol=1e-4, rtol=1e-4), f"diff_fused_math grad mismatch on {k}"
+
+    # Adversarial mutant 1: common-mode noise cancellation under train() + dropout=0.25 must be exact 0.0
+    for impl in ("sdpa", "diff_fused_math"):
+        attn = DiffV2Attention(64, 4, dropout=0.25, use_qk_norm=True, use_subln=True, attn_impl=impl).train()
+        with torch.no_grad():
+            wq1 = attn.q_proj.weight[:64].clone()
+            attn.q_proj.weight[64:].copy_(wq1)
+            attn.q_proj.bias[64:].copy_(attn.q_proj.bias[:64])
+            wk1 = attn.k_proj.weight[:64].clone()
+            attn.k_proj.weight[64:].copy_(wk1)
+            attn.k_proj.bias[64:].copy_(attn.k_proj.bias[:64])
+            attn.q2_norm.weight.copy_(attn.q1_norm.weight)
+            attn.k2_norm.weight.copy_(attn.k1_norm.weight)
+            attn.lambda_proj.weight.zero_()
+            attn.lambda_proj.bias.fill_(100.0)  # sigmoid(100) == 1.0
+            attn.out_proj.bias.zero_()
+        c64, s64 = _build_rope_cache(32, 16)
+        out_cm = attn(torch.randn(2, 8, 64), c64[:, :, :8, :], s64[:, :, :8, :])
+        assert float(out_cm.abs().max().item()) < 1e-6, f"Common-mode leakage in {impl}: {out_cm.abs().max().item()}"
+
+        # Adversarial mutant 2: NaN input propagates non-finite (never masked to 0)
+        x_nan = torch.randn(2, 8, 64)
+        x_nan[0, 0, 0] = float("nan")
+        out_nan = attn(x_nan, c64[:, :, :8, :], s64[:, :, :8, :])
+        assert not bool(torch.isfinite(out_nan).all().item())
+
+        # Zero Dynamo graph breaks
+        torch._dynamo.reset()
+        exp = torch._dynamo.explain(attn)(torch.randn(2, 8, 64), c64[:, :, :8, :], s64[:, :, :8, :])
+        assert int(exp.graph_break_count) == 0, f"{impl} graph breaks: {exp.break_reasons}"
+
+
+def test_fused_layer_weighting_and_small_q_cross_attn_parity_and_isolation():
+    """Verify fused multi-head layer weighting + fused KV small-Q cross-attn match unfused reference & preserve trunk isolation."""
+    import copy
+    from eigenrhythm.encoder_v2 import MultiQueryStemCrossAttention
+
+    torch.manual_seed(17)
+    # 1. MultiQueryStemCrossAttention eval parity vs unfused SDPA reference
+    x_seg = torch.randn(2, 6, 16, 192)
+    mca = MultiQueryStemCrossAttention(192, n_queries=5, n_heads=6, dropout=0.0).eval()
+    y_opt = mca(x_seg)
+    with torch.no_grad():
+        kv = mca.norm_kv(x_seg)
+        q = mca.q_proj(mca.queries).reshape(1, 1, 5, 6, 32).permute(0, 1, 3, 2, 4).expand(2, 6, 6, 5, 32).reshape(12, 6, 5, 32)
+        k = mca.k_proj(kv).reshape(2, 6, 16, 6, 32).permute(0, 1, 3, 2, 4).reshape(12, 6, 16, 32)
+        v = mca.v_proj(kv).reshape(2, 6, 16, 6, 32).permute(0, 1, 3, 2, 4).reshape(12, 6, 16, 32)
+        y_ref = torch.nn.functional.scaled_dot_product_attention(q, k, v, dropout_p=0.0, is_causal=False)
+        y_ref = mca.out_proj(y_ref.reshape(2, 6, 6, 5, 32).permute(0, 3, 1, 2, 4).reshape(2, 5, 6, 192))
+    assert torch.allclose(y_opt, y_ref, atol=1e-5, rtol=1e-5)
+
+    # 2. EncoderV2Base fused_layer_weighting=True vs False (both isolate_dynamics_trunk=True and False, include_cf=True/False)
+    for iso in (True, False):
+        cfg_ref = _tiny_v2_cfg(v22=True)
+        cfg_ref.dropout = 0.0
+        cfg_ref.drop_ratio = 0.0
+        cfg_ref.isolate_dynamics_trunk = iso
+        cfg_ref.fused_layer_weighting = False
+        cfg_opt = copy.deepcopy(cfg_ref)
+        cfg_opt.fused_layer_weighting = True
+
+        m_ref = EncoderV2Base(cfg_ref).eval()
+        m_opt = EncoderV2Base(cfg_opt).eval()
+        m_opt.load_state_dict(m_ref.state_dict())
+
+        feats = torch.randn(2, 240, 1440)
+        aux = torch.randn(2, 1440, 4)
+        for inc_cf in (False, True):
+            o_ref = m_ref(feats=feats, aux_stats=aux, return_teacher=True, include_cf=inc_cf)
+            o_opt = m_opt(feats=feats, aux_stats=aux, return_teacher=True, include_cf=inc_cf)
+            assert set(o_ref.keys()) == set(o_opt.keys())
+            for k in o_ref:
+                assert torch.allclose(o_ref[k], o_opt[k], atol=1e-5, rtol=1e-5), (
+                    f"Mismatch on {k} (iso={iso}, cf={inc_cf}): max={(o_ref[k] - o_opt[k]).abs().max().item()}"
+                )
+
+    # Adversarial mutant: dynamics trunk isolation must remain exact (0 grad on layers.0 from dynamics_16!)
+    cfg_iso = _tiny_v2_cfg(v22=True)
+    cfg_iso.dropout = 0.0
+    cfg_iso.drop_ratio = 0.0
+    cfg_iso.isolate_dynamics_trunk = True
+    cfg_iso.fused_layer_weighting = True
+    m_iso = EncoderV2Base(cfg_iso).train()
+    o_iso = m_iso(feats=torch.randn(2, 240, 1440), aux_stats=torch.randn(2, 1440, 4), include_cf=False)
+    o_iso["dynamics_16"].sum().backward()
+    assert m_iso.layers[0].attn.q_proj.weight.grad is None or float(m_iso.layers[0].attn.q_proj.weight.grad.abs().max().item()) == 0.0
+    assert m_iso.dynamics_head[0].weight.grad is not None and float(m_iso.dynamics_head[0].weight.grad.abs().max().item()) > 0.0
+
+
+def test_compiled_post_backward_step_parity_cf_exclusion_and_zero_graph_breaks():
+    """Verify CompiledPostBackwardStep matches eager clip+AdamW+EMA to <1e-6, excludes cf_branch, fails closed on NaN, and has 0 graph breaks."""
+    import copy
+    from bench_encoder_mfu import build_synthetic_stage1_batch
+    from eigenrhythm.encoder_v2 import CompiledPostBackwardStep, build_v2_adamw, stage1_v2_train_step
+    from eigenrhythm.encoder_v2.distill import UnwrappedModelEMA, build_wsd_scheduler
+
+    torch.manual_seed(99)
+    cfg = _tiny_v2_cfg(v22=True)
+    cfg.dropout = 0.0
+    cfg.drop_ratio = 0.0
+
+    m_ref = EncoderV2Base(cfg).train()
+    c_ref = EncoderV2Stage1Loss().train()
+    m_opt = copy.deepcopy(m_ref).train()
+    c_opt = copy.deepcopy(c_ref).train()
+
+    # Check Stage-1 cf_branch exclusion
+    opt_full = build_v2_adamw(m_ref, c_ref, lr=3e-4, weight_decay=0.05, stage="stage1", exclude_cf_in_stage1=False)
+    opt_excl = build_v2_adamw(m_opt, c_opt, lr=3e-4, weight_decay=0.05, stage="stage1", exclude_cf_in_stage1=True)
+    n_full = sum(len(g["params"]) for g in opt_full.param_groups)
+    n_excl = sum(len(g["params"]) for g in opt_excl.param_groups)
+    cf_count = sum(1 for n, p in m_opt.named_parameters() if p.requires_grad and n.startswith("cf_branch."))
+    assert cf_count > 0 and (n_full - n_excl) == cf_count
+
+    # Run 3 consecutive steps with varying WSD LR comparing eager vs CompiledPostBackwardStep
+    opt_ref = build_v2_adamw(m_ref, c_ref, lr=3e-4, weight_decay=0.05, stage="stage1", exclude_cf_in_stage1=True)
+    sched_ref = build_wsd_scheduler(opt_ref, warmup_steps=5, total_steps=20)
+    ema_ref = UnwrappedModelEMA(m_ref, decay=0.99, skip_prefixes=("cf_branch.",))
+
+    sched_opt = build_wsd_scheduler(opt_excl, warmup_steps=5, total_steps=20)
+    ema_opt = UnwrappedModelEMA(m_opt, decay=0.99, skip_prefixes=("cf_branch.",))
+    post_bwd = CompiledPostBackwardStep(
+        opt_excl, m_opt, ema=ema_opt, grad_clip=1.0, skip_ema_prefixes=("cf_branch.",), compile_backend=None
+    )
+
+    cf_init = {n: p.detach().clone() for n, p in m_opt.named_parameters() if n.startswith("cf_branch.")}
+    feats, aux, targets = build_synthetic_stage1_batch(2, torch.device("cpu"), seed=99)
+
+    for _step in range(3):
+        stage1_v2_train_step(
+            m_ref, c_ref, opt_ref, targets=targets, feats=feats, aux_stats=aux,
+            scheduler=sched_ref, ema=ema_ref, grad_clip=1.0, return_metrics=False, error_if_nonfinite=False,
+        )
+        stage1_v2_train_step(
+            m_opt, c_opt, opt_excl, targets=targets, feats=feats, aux_stats=aux,
+            scheduler=sched_opt, ema=ema_opt, grad_clip=1.0, return_metrics=False, error_if_nonfinite=False,
+            post_bwd_step=post_bwd,
+        )
+
+    post_bwd.sync_optimizer_state_steps()
+    for (n, pr), (_, po) in zip(m_ref.named_parameters(), m_opt.named_parameters(), strict=True):
+        tol = 2e-5 if n.endswith(".score.3.bias") else 1e-6  # score.3.bias is shift-invariant before softmax (grad ~1e-10)
+        assert torch.allclose(pr, po, atol=tol, rtol=1e-5), f"Param drift on {n}: {(pr - po).abs().max().item()}"
+    for k in ema_ref.shadow:
+        tol = 2e-5 if k.endswith(".score.3.bias") else 1e-6
+        assert torch.allclose(ema_ref.shadow[k], ema_opt.shadow[k], atol=tol, rtol=1e-5), f"EMA drift on {k}"
+    # Untouched cf_branch must have exact 0.0 drift in both model and EMA shadow
+    for n, init_t in cf_init.items():
+        assert float((ema_opt.shadow[n] - init_t).abs().max().item()) == 0.0
+    # Synced optimizer state step == 3.0
+    for g in opt_excl.param_groups:
+        for p in g["params"]:
+            if p in opt_excl.state and "step" in opt_excl.state[p]:
+                st_v = opt_excl.state[p]["step"]
+                assert float(st_v.item() if isinstance(st_v, torch.Tensor) else st_v) == 3.0
+
+    # Zero Dynamo graph breaks on the fused post-backward step function
+    torch._dynamo.reset()
+    grads_per_group = [[torch.randn_like(p) for p in sp["params"]] for sp in post_bwd._group_specs]
+    lr_ts = [sp["lr_t"] for sp in post_bwd._group_specs]
+    step_ts = [sp["step_t"] for sp in post_bwd._group_specs]
+    exp = torch._dynamo.explain(post_bwd._raw_step_fn)(grads_per_group, lr_ts, step_ts, post_bwd._ema_w_t)
+    assert int(exp.graph_break_count) == 0, f"CompiledPostBackwardStep graph breaks: {exp.break_reasons}"
+
+    # Adversarial mutant: NaN input with error_if_nonfinite=True MUST abort before mutating weights/EMA
+    snap_w = {n: p.detach().clone() for n, p in m_opt.named_parameters()}
+    feats_nan = feats.clone()
+    feats_nan[0, 0, 0] = float("nan")
+    with pytest.raises(RuntimeError, match="Non-finite Stage-1 step"):
+        stage1_v2_train_step(
+            m_opt, c_opt, opt_excl, targets=targets, feats=feats_nan, aux_stats=aux,
+            scheduler=sched_opt, ema=ema_opt, grad_clip=1.0, return_metrics=False, error_if_nonfinite=True,
+            post_bwd_step=post_bwd,
+        )
+    for n, p in m_opt.named_parameters():
+        assert torch.equal(p, snap_w[n]), f"Weight {n} mutated despite NaN fail-closed!"
+
+
+def test_fx_roofline_simulator_invariants_and_monotonicity():
+    """Verify calibrated FX roofline simulator FLOPs exactness, MXU-128 monotonicity, HBM fusion, and post_bwd savings."""
+    import sim_tpu_cuda_roofline as sim
+
+    st_base = sim.trace_stage1_step(
+        config_label="sim_test_base",
+        batch_size=8,
+        grad_accum=1,
+        drop_ratio=0.4667,
+        mxu_align_tokens=128,
+        grad_checkpoint=False,
+        include_whitener=True,
+        use_u8_dequant=True,
+        exclude_cf_from_opt_ema=False,
+        compiled_post_bwd=False,
+        fused_layer_weighting=False,
+    )
+    st_opt = sim.trace_stage1_step(
+        config_label="sim_test_opt",
+        batch_size=8,
+        grad_accum=2,
+        drop_ratio=0.4667,
+        mxu_align_tokens=128,
+        grad_checkpoint=False,
+        include_whitener=True,
+        use_u8_dequant=True,
+        exclude_cf_from_opt_ema=True,
+        compiled_post_bwd=True,
+        fused_layer_weighting=True,
+    )
+
+    # FX-traced honest FLOPs must match canonical estimate_encoder_v2_base_step_flops closely (<2%)
+    traced_tot = st_base.traced_honest_flops_fw + st_base.traced_honest_flops_bw
+    rel_flops_err = abs(traced_tot - st_base.canonical_model_flops) / max(1.0, st_base.canonical_model_flops)
+    assert rel_flops_err < 0.02, f"FX FLOPs vs canonical mismatch: {rel_flops_err:.4f}"
+
+    # Monotonicity invariants: MXU-128 padded >= honest, fused HBM < unfused HBM
+    assert (st_base.traced_mxu128_flops_fw + st_base.traced_mxu128_flops_bw) >= traced_tot
+    assert (st_base.fused_hbm_bytes_fw + st_base.fused_hbm_bytes_bw) < (
+        st_base.unfused_hbm_bytes_fw + st_base.unfused_hbm_bytes_bw
+    )
+    assert (st_opt.fused_hbm_bytes_fw + st_opt.fused_hbm_bytes_bw) < (
+        st_base.fused_hbm_bytes_fw + st_base.fused_hbm_bytes_bw
+    )
+
+    # Every hardware spec yields finite positive MFU, and compiled_post_bwd strictly cuts post_bwd_ms
+    for hw_name, hw in sim.HARDWARE_SPECS.items():
+        p_base = sim.predict_roofline(st_base, hw, compiled=True, include_ema=True)
+        p_opt = sim.predict_roofline(st_opt, hw, compiled=True, include_ema=True)
+        assert math.isfinite(p_base.model_mfu_pct) and p_base.model_mfu_pct > 0.0
+        assert math.isfinite(p_opt.model_mfu_pct) and p_opt.model_mfu_pct > p_base.model_mfu_pct, (
+            f"Expected optimized Stage-1 loop to beat baseline MFU on {hw_name}: {p_opt.model_mfu_pct} <= {p_base.model_mfu_pct}"
+        )
+        assert p_opt.post_bwd_ms < p_base.post_bwd_ms
+
+
+

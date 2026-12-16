@@ -190,10 +190,14 @@ class DiffV2Attention(nn.Module):
         n_kv_heads: int | None = None,
         use_qk_norm: bool = True,
         use_subln: bool = False,
+        attn_impl: str = "sdpa",
+        fused_qkv: bool = True,
     ):
         super().__init__()
         if d_model % n_heads != 0:
             raise ValueError(f"d_model={d_model} not divisible by n_heads={n_heads}")
+        if attn_impl not in ("sdpa", "diff_fused_math", "auto"):
+            raise ValueError(f"Unsupported attn_impl={attn_impl!r}; expected 'sdpa', 'diff_fused_math', or 'auto'")
         self.d_model = int(d_model)
         self.n_heads = int(n_heads)
         self.n_kv_heads = int(n_kv_heads if n_kv_heads is not None else n_heads)
@@ -207,6 +211,8 @@ class DiffV2Attention(nn.Module):
         self.dropout = float(dropout)
         self.use_qk_norm = bool(use_qk_norm)
         self.use_subln = bool(use_subln)
+        self.attn_impl = str(attn_impl)
+        self.fused_qkv = bool(fused_qkv)
 
         self.q_dim = self.n_heads * self.head_dim
         self.kv_dim = self.n_kv_heads * self.head_dim
@@ -269,40 +275,78 @@ class DiffV2Attention(nn.Module):
                 out = self.subln(out)
             out = self.attn_drop(out)
         else:
-            # Keep fused F.rms_norm(..., weight) inside q1_norm/q2_norm/k1_norm/k2_norm so autograd
-            # does not save extra (B, T, 2H, Dh) tensors, while running RMSNorm on contiguous
-            # (B, T, H, Dh) and halving RoPE calls (2 instead of 4 per layer).
-            q1, q2 = self.q_proj(x).chunk(2, dim=-1)
-            k1, k2 = self.k_proj(x).chunk(2, dim=-1)
-            v = self.v_proj(x).reshape(B, T, self.n_kv_heads, self.head_dim).transpose(1, 2)
+            # Fused QKV+lambda projection reads `x` from HBM once instead of 4x, merges 48 small
+            # projection GEMMs (including N=12 lambda_proj with 10.7x MXU-128 waste) into 12 large
+            # MXU-aligned GEMMs, and eliminates 3x backward d_x gradient-add passes per layer.
+            if self.fused_qkv:
+                w_qkvl = torch.cat(
+                    (self.q_proj.weight, self.k_proj.weight, self.v_proj.weight, self.lambda_proj.weight),
+                    dim=0,
+                )
+                b_qkvl = (
+                    torch.cat(
+                        (self.q_proj.bias, self.k_proj.bias, self.v_proj.bias, self.lambda_proj.bias),
+                        dim=0,
+                    )
+                    if self.q_proj.bias is not None
+                    else None
+                )
+                qkvl = F.linear(x, w_qkvl, b_qkvl)
+                q_all, k_all, v_raw, lam_raw = qkvl.split(
+                    (2 * self.q_dim, 2 * self.kv_dim, self.kv_dim, self.n_heads),
+                    dim=-1,
+                )
+            else:
+                q_all = self.q_proj(x)
+                k_all = self.k_proj(x)
+                v_raw = self.v_proj(x)
+                lam_raw = self.lambda_proj(x)
 
+            v = v_raw.reshape(B, T, self.n_kv_heads, self.head_dim).transpose(1, 2)
+            lam = torch.sigmoid(lam_raw).transpose(1, 2).unsqueeze(-1)  # (B, H, T, 1)
+
+            # Keep fused F.rms_norm(..., weight) inside q1_norm/q2_norm/k1_norm/k2_norm so autograd
+            # never saves both pre-norm and post-norm tensors (saving ~2.4 GB HBM traffic across 12
+            # layers at B=128) while keeping 2 RoPE calls instead of 4.
+            q1, q2 = q_all.chunk(2, dim=-1)
+            k1, k2 = k_all.chunk(2, dim=-1)
             q1 = self.q1_norm(q1.reshape(B, T, self.n_heads, self.head_dim))
             q2 = self.q2_norm(q2.reshape(B, T, self.n_heads, self.head_dim))
-            q12 = torch.cat([q1.transpose(1, 2), q2.transpose(1, 2)], dim=1)  # contiguous (B, 2H, T, Dh)
+            q12 = torch.cat((q1.transpose(1, 2), q2.transpose(1, 2)), dim=1)  # (B, 2H, T, Dh)
 
             k1 = self.k1_norm(k1.reshape(B, T, self.n_kv_heads, self.head_dim))
             k2 = self.k2_norm(k2.reshape(B, T, self.n_kv_heads, self.head_dim))
             if self.n_rep == 1:
-                k12 = torch.cat([k1.transpose(1, 2), k2.transpose(1, 2)], dim=1)
+                k12 = torch.cat((k1.transpose(1, 2), k2.transpose(1, 2)), dim=1)
             else:
                 k12 = torch.cat(
-                    [self._expand_kv(k1.transpose(1, 2)), self._expand_kv(k2.transpose(1, 2))],
+                    (self._expand_kv(k1.transpose(1, 2)), self._expand_kv(k2.transpose(1, 2))),
                     dim=1,
                 )
                 v = self._expand_kv(v)
 
             q12 = apply_rope_indexed(q12, cos, sin, pos_ids)
             k12 = apply_rope_indexed(k12, cos, sin, pos_ids)
-            v12 = torch.cat([v, v], dim=1)
 
-            lam = torch.sigmoid(self.lambda_proj(x)).transpose(1, 2).unsqueeze(-1)  # (B, H, T, 1)
+            use_diff_math = self.attn_impl == "diff_fused_math" or (
+                self.attn_impl == "auto" and x.device.type == "tpu" and T <= 192
+            )
+            if use_diff_math:
+                # Algebraic DiffV2 factorization: (A1 - lam * A2) @ V == A1 @ V - lam * (A2 @ V).
+                # Eliminates `v12 = cat([v, v])`, halves P@V FLOPs & output HBM, and lowers to pure
+                # MXU bmm + VMEM-fused fp32 softmax on TPU (bypassing Pallas SDPA head_dim=64 overhead).
+                scores = torch.matmul(q12, k12.transpose(-2, -1)) * self.scale  # (B, 2H, T, T)
+                attn_w = torch.softmax(scores, dim=-1, dtype=torch.float32).to(dtype=v.dtype)
+                a1, a2 = attn_w.chunk(2, dim=1)
+                out = torch.matmul(a1 - lam * a2, v)
+            else:
+                # Batch (q1, q2) into a single fused SDPA call with dropout_p=0.0 so q1 & q2 never draw
+                # independent dropout masks (which destroys differential common-mode cancellation!).
+                v12 = torch.cat([v, v], dim=1)
+                o12 = F.scaled_dot_product_attention(q12, k12, v12, dropout_p=0.0, is_causal=False)
+                o1, o2 = o12.chunk(2, dim=1)
+                out = o1 - lam * o2
 
-            # Batch (q1, q2) into a single fused SDPA call with dropout_p=0.0 so q1 & q2 never draw
-            # independent dropout masks (which destroys differential common-mode cancellation!).
-            # Apply optional per-head SubLN and shared post-diff dropout after (o1 - lam * o2).
-            o12 = F.scaled_dot_product_attention(q12, k12, v12, dropout_p=0.0, is_causal=False)
-            o1, o2 = o12.chunk(2, dim=1)
-            out = o1 - lam * o2
             if self.subln is not None:
                 out = self.subln(out)
             out = self.attn_drop(out)
@@ -325,6 +369,7 @@ class RoPEConformerDiffV2Block(nn.Module):
         n_kv_heads: int | None = None,
         use_qk_norm: bool = True,
         use_subln: bool = False,
+        attn_impl: str = "sdpa",
     ):
         super().__init__()
         self.ln_ff1 = RMSNorm(d_model)
@@ -338,6 +383,7 @@ class RoPEConformerDiffV2Block(nn.Module):
             n_kv_heads=n_kv_heads,
             use_qk_norm=use_qk_norm,
             use_subln=use_subln,
+            attn_impl=attn_impl,
         )
 
         self.ln_conv = RMSNorm(d_model)
@@ -375,6 +421,7 @@ class PureRoPEDiffV2Block(nn.Module):
         n_kv_heads: int | None = None,
         use_qk_norm: bool = True,
         use_subln: bool = False,
+        attn_impl: str = "sdpa",
     ):
         super().__init__()
         self.ln_attn = RMSNorm(d_model)
@@ -385,6 +432,7 @@ class PureRoPEDiffV2Block(nn.Module):
             n_kv_heads=n_kv_heads,
             use_qk_norm=use_qk_norm,
             use_subln=use_subln,
+            attn_impl=attn_impl,
         )
         self.ln_ff = RMSNorm(d_model)
         self.ff = SwiGLUConformerFFN(d_model, ffn_dim, dropout)
