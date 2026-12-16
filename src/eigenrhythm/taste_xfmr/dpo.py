@@ -46,6 +46,8 @@ class TasteXfmrDPOConfig:
     skip_dt_ratio: float = 0.40  # dt < 0.4 * dur_prev => implicit skip
     chosen_min_completion: float = 0.80
     pop_trap_quantile: float = 0.85
+    logit_scale_anchor_weight: float = 0.10
+    max_logit_scale_drift: float = 0.25
 
     def __post_init__(self) -> None:
         if float(self.beta) <= 0.0:
@@ -62,6 +64,14 @@ class TasteXfmrDPOConfig:
             raise ValueError("novelty_pop_ref and novelty_eps must be > 0")
         if not (0.0 < float(self.skip_dt_ratio) < 1.0):
             raise ValueError(f"skip_dt_ratio must be in (0, 1), got {self.skip_dt_ratio}")
+        if float(self.logit_scale_anchor_weight) < 0.0:
+            raise ValueError(
+                f"logit_scale_anchor_weight must be >= 0, got {self.logit_scale_anchor_weight}"
+            )
+        if float(self.max_logit_scale_drift) < 0.0:
+            raise ValueError(
+                f"max_logit_scale_drift must be >= 0, got {self.max_logit_scale_drift}"
+            )
 
 
 def is_implicit_skip(
@@ -400,26 +410,40 @@ def mine_dpo_preference_indices(
 
 
 class TasteDPOForwardLossModule(nn.Module):
-    """Single-graph compile-clean DPO step wrapper (frozen SFT ref vs trainable policy)."""
+    """Single-graph compile-clean DPO step wrapper (frozen SFT ref vs trainable policy).
+
+    Keeps both `policy_model` and `ref_model` under matched zero-dropout / zero-CF-dropout
+    stochasticity (`match_eval_stochasticity=True`, default) so when `policy == ref`:
+    `loss_kl == 0.0`, `dpo_policy_margin == dpo_ref_margin`, and `loss_dpo == ln(2)` identically,
+    even when `dpo_mod.train()` is called. Gradients still flow through all trainable `policy_model`
+    parameters. Accepts optional precomputed `ref_logits` to avoid redundant double `ref_model` forwards.
+    """
 
     def __init__(
         self,
         policy_model: UserTasteTransformer,
         ref_model: UserTasteTransformer,
         dpo_criterion: TasteXfmrDPOLoss,
+        *,
+        match_eval_stochasticity: bool = True,
     ):
         super().__init__()
         self.policy_model = policy_model
         self.ref_model = ref_model
         self.dpo_criterion = dpo_criterion
+        self.match_eval_stochasticity = bool(match_eval_stochasticity)
         for p in self.ref_model.parameters():
             p.requires_grad = False
         self.ref_model.eval()
+        if self.match_eval_stochasticity:
+            self.policy_model.eval()
 
     def train(self, mode: bool = True) -> TasteDPOForwardLossModule:
-        """Keep `ref_model` permanently in `.eval()` even when `dpo_mod.train()` is called."""
+        """Keep `ref_model` permanently in `.eval()` and match `policy_model` eval stochasticity."""
         super().train(mode)
         self.ref_model.eval()
+        if self.match_eval_stochasticity:
+            self.policy_model.eval()
         return self
 
     def forward(
@@ -435,20 +459,32 @@ class TasteDPOForwardLossModule(nn.Module):
         pair_valid_mask: torch.Tensor | None = None,
         cand_valid_mask: torch.Tensor | None = None,
         seen_cand_mask: torch.Tensor | None = None,
+        ref_logits: torch.Tensor | None = None,
         return_metrics: bool = False,
     ) -> tuple[torch.Tensor, dict[str, float]]:
-        pol_out = self.policy_model(hist_audio, hist_engagement, hist_mask, cand_audio=cand_audio)
-        with torch.no_grad():
-            ref_out = self.ref_model(hist_audio, hist_engagement, hist_mask, cand_audio=cand_audio)
+        if self.match_eval_stochasticity and self.policy_model.training:
+            self.policy_model.eval()
+            try:
+                pol_out = self.policy_model(hist_audio, hist_engagement, hist_mask, cand_audio=cand_audio)
+            finally:
+                self.policy_model.train(True)
+        else:
+            pol_out = self.policy_model(hist_audio, hist_engagement, hist_mask, cand_audio=cand_audio)
 
         pol_logits = pol_out["logits"]
-        ref_logits = ref_out["logits"]
+        if ref_logits is None:
+            with torch.no_grad():
+                ref_out = self.ref_model(hist_audio, hist_engagement, hist_mask, cand_audio=cand_audio)
+            ref_logits_t = ref_out["logits"]
+        else:
+            ref_logits_t = ref_logits.detach()
+
         c_idx = chosen_idx.unsqueeze(1)
         r_idx = rejected_idx.unsqueeze(1)
         pol_w = torch.gather(pol_logits, 1, c_idx).squeeze(1)
         pol_l = torch.gather(pol_logits, 1, r_idx).squeeze(1)
-        ref_w = torch.gather(ref_logits, 1, c_idx).squeeze(1)
-        ref_l = torch.gather(ref_logits, 1, r_idx).squeeze(1)
+        ref_w = torch.gather(ref_logits_t, 1, c_idx).squeeze(1)
+        ref_l = torch.gather(ref_logits_t, 1, r_idx).squeeze(1)
 
         eff_pair_valid = pair_valid_mask
         if seen_cand_mask is not None:
@@ -460,7 +496,7 @@ class TasteDPOForwardLossModule(nn.Module):
             else:
                 eff_pair_valid = eff_pair_valid.to(device=pol_logits.device, dtype=torch.bool) & (~chosen_seen)
 
-        return self.dpo_criterion(
+        total, metrics = self.dpo_criterion(
             pol_w,
             pol_l,
             ref_w,
@@ -468,7 +504,28 @@ class TasteDPOForwardLossModule(nn.Module):
             chosen_pop=chosen_pop,
             pair_valid_mask=eff_pair_valid,
             policy_logits_full=pol_logits,
-            ref_logits_full=ref_logits,
+            ref_logits_full=ref_logits_t,
             cand_valid_mask=cand_valid_mask,
             return_metrics=return_metrics,
         )
+
+        scale_w = float(self.dpo_criterion.cfg.logit_scale_anchor_weight)
+        if scale_w > 0.0:
+            pol_raw = getattr(self.policy_model, "_orig_mod", self.policy_model)
+            ref_raw = getattr(self.ref_model, "_orig_mod", self.ref_model)
+            scale_pen = torch.zeros((), device=total.device, dtype=torch.float32)
+            if hasattr(pol_raw, "maxsim_head") and hasattr(ref_raw, "maxsim_head"):
+                scale_pen = scale_pen + (
+                    pol_raw.maxsim_head.log_logit_scale.float()
+                    - ref_raw.maxsim_head.log_logit_scale.detach().float()
+                ).pow(2)
+            if hasattr(pol_raw, "log_temperature") and hasattr(ref_raw, "log_temperature"):
+                scale_pen = scale_pen + (
+                    pol_raw.log_temperature.float() - ref_raw.log_temperature.detach().float()
+                ).pow(2)
+            total = total + scale_w * scale_pen
+            if return_metrics:
+                metrics["loss_logit_scale_anchor"] = float(scale_pen.detach().item())
+                metrics["loss_total"] = float(total.detach().item())
+
+        return total, metrics

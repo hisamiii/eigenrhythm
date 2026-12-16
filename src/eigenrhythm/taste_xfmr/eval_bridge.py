@@ -191,16 +191,24 @@ def score_user_histories_with_tastexfmr(
             valid = (it_arr >= 0) & (it_arr < n_items)
             it_arr = it_arr[valid]
             pl_arr = pl_arr[valid]
-            if len(it_arr) > T:
-                if raw_pl is not None:
-                    # Count-only CSR histories are often sorted by track_id rather than time;
-                    # retain top-T tracks by play count (ascending so highest-play anchors sit most-recent).
-                    keep_idx = np.argsort(pl_arr, kind="mergesort")[-T:]
-                    it_arr = it_arr[keep_idx]
-                    pl_arr = pl_arr[keep_idx]
-                else:
-                    it_arr = it_arr[-T:]
-                    pl_arr = pl_arr[-T:]
+            if raw_pl is not None and len(it_arr) > 0:
+                # Count-only CSR histories are often sorted by track_id rather than time;
+                # apply consistent ordering across ALL lengths (<= T and > T): ascending play count
+                # (highest-play anchors most-recent) with deterministic item-hash tie-breaking so
+                # there is neither a length-T ordering cliff nor raw track_id order bias.
+                u_it = it_arr.astype(np.uint64)
+                tie_key = (
+                    (u_it * np.uint64(6364136223846793005) + np.uint64(1442695040888963407))
+                    ^ (u_it >> np.uint64(17))
+                )
+                order = np.lexsort((tie_key, pl_arr))
+                if len(order) > T:
+                    order = order[-T:]
+                it_arr = it_arr[order]
+                pl_arr = pl_arr[order]
+            elif len(it_arr) > T:
+                it_arr = it_arr[-T:]
+                pl_arr = pl_arr[-T:]
             n_h = len(it_arr)
             if n_h > 0:
                 h_items[row_i, :n_h] = it_arr
@@ -616,20 +624,39 @@ def evaluate_tastexfmr_on_bench_p6(
     seed: int = 2026,
 ) -> dict[str, Any]:
     """Evaluate a `TasteXfmr` model apples-to-apples on `bench_p6` (`1,000` test + `600` disjoint val users)."""
-    from eigenrhythm.bench.bench_1k_p6 import sample_stratified_1k_users
+    from eigenrhythm.bench.bench_1k_p6 import (
+        canonicalize_entity_artist_ids,
+        load_catalog_meta_and_genres,
+        sample_stratified_1k_users,
+    )
 
     root = Path(data_dir)
-    fp6 = root / "bench_p6/fast_pack_p6f.npz"
-    ext_test_npz = root / "bench_p6/external_lb_100k.npz"
-    ext_val_npz = root / "bench_p6/bench_1k_cache/ext_lb_train_40k.npz"
+    bench_dir = root / "bench_p6"
+    fp6 = bench_dir / "fast_pack_p6f.npz"
+    ext_test_npz = bench_dir / "external_lb_100k.npz"
+    ext_val_npz = bench_dir / "bench_1k_cache/ext_lb_train_40k.npz"
 
     with np.load(fp6, allow_pickle=False) as z:
-        arts = z["track_artist_id"].astype(np.int64)
+        raw_arts = z["track_artist_id"].astype(np.int64)
         held_r6 = z["held_r6_indices"].astype(np.int64)
+    if (bench_dir / "corpus.sqlite").is_file() and (bench_dir / "embeddings_v2/keys.json").is_file():
+        cat_meta, _, _ = load_catalog_meta_and_genres(bench_dir)
+        arts = canonicalize_entity_artist_ids(
+            raw_arts,
+            artist_mbids=[m.get("artist_mbid") for m in cat_meta],
+            deezer_track_ids=[m.get("deezer_track_id") for m in cat_meta],
+        )
+    else:
+        arts = raw_arts
     n_cat = int(len(arts))
 
-    # Exact same stratified 1,000 test users (seed=2026) and 600 disjoint val users (seed=9001) as v2_suite.py
-    test_users, _, _ = sample_stratified_1k_users(ext_test_npz, held_r6, seed=int(seed))
+    # Exact same stratified 1,000 test users (seed=2026) and 600 disjoint val users (seed=9001) as bench_1k_p6.py
+    test_users, _, _ = sample_stratified_1k_users(
+        ext_test_npz,
+        held_r6,
+        seed=int(seed),
+        track_artist_id_override=arts,
+    )
     val_users, _, _ = sample_stratified_1k_users(
         ext_val_npz,
         held_r6,
@@ -638,6 +665,7 @@ def evaluate_tastexfmr_on_bench_p6(
         n_heavy_mid=100,
         n_heavy_super=100,
         seed=9001,
+        track_artist_id_override=arts,
     )
     if max_test_users is not None:
         test_users = test_users[: int(max_test_users)]
