@@ -4650,6 +4650,7 @@ def fit_stage1_teacher_whitener(
     remove_loudness_pc: bool = False,
     zca_eps_ratio: float = 0.05,
     zca_power: float = 0.5,
+    per_slot: bool = False,
     max_fit_samples: int = 32_768,
     seed: int = 7,
 ) -> TeacherWhitener | TeacherZCAWhitener:
@@ -4698,7 +4699,7 @@ def fit_stage1_teacher_whitener(
                 mix_db[~vd] = np.nan
             train_mix_db = mix_db
 
-    use_zca_cls = (str(whitener_mode).lower() == "zca") or bool(remove_loudness_pc)
+    use_zca_cls = (str(whitener_mode).lower() == "zca") or bool(remove_loudness_pc) or bool(per_slot)
     if use_zca_cls:
         whitener: TeacherWhitener | TeacherZCAWhitener = TeacherZCAWhitener(
             mode=str(whitener_mode).lower(),
@@ -4706,6 +4707,7 @@ def fit_stage1_teacher_whitener(
             drop_pc1=bool(drop_pc1),
             zca_eps_ratio=float(zca_eps_ratio),
             zca_power=float(zca_power),
+            per_slot=bool(per_slot),
             max_fit_samples=int(max_fit_samples),
         )
     else:
@@ -5309,6 +5311,7 @@ class TrainV2Config:
     whitener_remove_loudness_pc: bool = False
     whitener_zca_eps_ratio: float = 0.05
     whitener_zca_power: float = 0.5
+    whitener_per_slot: bool = False  # False for v2.1/v2.2 compat; True fits per-slot stats for Wave 4
     dispersive_weight: float = 0.03
     mulan_dispersive_weight: float = 0.0
     clap2_dispersive_weight: float = 0.0
@@ -6266,16 +6269,19 @@ def run_production_training(
                     remove_loudness_pc=tcfg.whitener_remove_loudness_pc,
                     zca_eps_ratio=tcfg.whitener_zca_eps_ratio,
                     zca_power=tcfg.whitener_zca_power,
+                    per_slot=tcfg.whitener_per_slot,
                     seed=tcfg.seed,
                 )
             whitener_path = whitener.save(work_d / "stage1_teacher_whitener.npz")
             w_mode = getattr(whitener, "mode", "pc1")
             w_rm_loud = bool(getattr(whitener, "remove_loudness_pc", False))
+            w_per_slot = bool(getattr(whitener, "per_slot", False))
             whitener_extra = {
                 "teacher_whitener_path": str(whitener_path),
                 "teacher_whitener_keys": sorted(whitener.stats.keys()),
                 "teacher_whitener_mode": w_mode,
                 "teacher_whitener_remove_loudness_pc": w_rm_loud,
+                "teacher_whitener_per_slot": w_per_slot,
                 "teacher_whitener_drop_pc1": bool(whitener.drop_pc1),
                 "n_train_s1": len(train_s1_indices),
                 "n_val_s1": len(val_s1_indices),
@@ -6284,6 +6290,7 @@ def run_production_training(
                 "enabled": True,
                 "mode": w_mode,
                 "remove_loudness_pc": w_rm_loud,
+                "per_slot": w_per_slot,
                 "keys": sorted(whitener.stats.keys()),
                 "drop_pc1": bool(whitener.drop_pc1),
                 "path": str(whitener_path),
@@ -7140,7 +7147,13 @@ def run_production_training(
                 return (-loss_s, 0.0)
             return None
 
-        def _maybe_save_stage2_best(vm: dict[str, Any], step_n: int, *, use_ema_weights: bool) -> None:
+        def _maybe_save_stage2_best(
+            vm: dict[str, Any],
+            step_n: int,
+            *,
+            use_ema_weights: bool,
+            ema_applied_override: bool | None = None,
+        ) -> None:
             nonlocal best_val_s2_key, stage2_best_step, stage2_best_val
             sel = _val_s2_selection_key(vm)
             if sel is None or (best_val_s2_key is not None and sel <= best_val_s2_key):
@@ -7154,6 +7167,11 @@ def run_production_training(
                 p_map = dict(raw_m.named_parameters())
                 saved_live = {k: p_map[k].detach().clone() for k in ema_s2.shadow if k in p_map}
                 ema_s2.copy_to(raw_m)
+            ema_flag = (
+                bool(ema_applied_override)
+                if ema_applied_override is not None
+                else bool(use_ema_weights and ema_s2 is not None)
+            )
             try:
                 cp_best = save_v2_checkpoint(
                     work_d / "stage2_best.pt",
@@ -7168,7 +7186,7 @@ def run_production_training(
                         "stage2_init": stage2_init_info,
                         "stage2_val": vm,
                         "stage2_best_step": int(step_n),
-                        "ema_applied": bool(use_ema_weights and ema_s2 is not None),
+                        "ema_applied": ema_flag,
                     },
                 )
             finally:
@@ -7183,7 +7201,7 @@ def run_production_training(
                 float(vm.get("val_mrr", float("nan"))),
                 float(vm.get("val_r@10", float("nan"))),
                 float(vm.get("val_loss_siglip", float("nan"))),
-                bool(use_ema_weights and ema_s2 is not None),
+                ema_flag,
             )
             if tcfg.push_checkpoints_to_hf:
                 push_checkpoint_to_hf(cp_best, tcfg.hf_repo, ckpt_prefix, version=ver)
@@ -7510,7 +7528,12 @@ def run_production_training(
             if s2_val_batches:
                 val_s2 = evaluate_stage2_cf_val(model, crit2, s2_val_batches, device=device, amp_dtype=amp_dt)
                 stage2_val_history.append({"step": int(tcfg.total_steps_stage2), "ema_applied": True, **val_s2})
-                _maybe_save_stage2_best(val_s2, int(tcfg.total_steps_stage2), use_ema_weights=False)
+                _maybe_save_stage2_best(
+                    val_s2,
+                    int(tcfg.total_steps_stage2),
+                    use_ema_weights=False,
+                    ema_applied_override=True,
+                )
 
         invariance_diffs = verify_stage2_acoustic_invariance(model, s1_before, f_probe, a_probe)
         log.info("STAGE2 DONE in %.1fm (%.1fs), last_loss=%.4f, invariance=%s", stage2_wall_s / 60.0, stage2_wall_s, float(last_s2.get("loss_total", float("nan"))), invariance_diffs)
@@ -7629,6 +7652,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--whitener-mode", choices=("pc1", "zca"), default=None)
     p.add_argument("--remove-loudness-pc", dest="remove_loudness_pc", action="store_true", default=None)
     p.add_argument("--no-remove-loudness-pc", dest="remove_loudness_pc", action="store_false")
+    p.add_argument("--whitener-per-slot", dest="whitener_per_slot", action="store_true", default=None)
+    p.add_argument("--no-whitener-per-slot", dest="whitener_per_slot", action="store_false")
     p.add_argument("--stage2-ema-init", dest="stage2_ema_init", action="store_true", default=True)
     p.add_argument("--no-stage2-ema-init", dest="stage2_ema_init", action="store_false")
     p.add_argument("--stage2-frozen-cache", dest="stage2_frozen_cache", action="store_true", default=None)
@@ -7712,6 +7737,9 @@ def _train_cfg_from_args(args: argparse.Namespace) -> TrainV2Config:
         whitener_mode=args.whitener_mode if args.whitener_mode is not None else base.whitener_mode,
         whitener_remove_loudness_pc=(
             bool(args.remove_loudness_pc) if args.remove_loudness_pc is not None else base.whitener_remove_loudness_pc
+        ),
+        whitener_per_slot=(
+            bool(args.whitener_per_slot) if args.whitener_per_slot is not None else base.whitener_per_slot
         ),
         dispersive_weight=base.dispersive_weight,
         mulan_dispersive_weight=base.mulan_dispersive_weight,

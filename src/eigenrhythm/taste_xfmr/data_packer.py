@@ -30,9 +30,7 @@ import csv
 import gzip
 import hashlib
 import json
-import re
 import sqlite3
-import unicodedata
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
@@ -43,38 +41,12 @@ import numpy as np
 
 from eigenrhythm.bench.academic_suite import DISJOINT_MPD_SLICES_100
 from eigenrhythm.textnorm import (
-    norm_artist as _textnorm_artist,
-    norm_title as _textnorm_title,
-    split_artists as _textnorm_split_artists,
-)
-
-
-_LIGATURE_TABLE = str.maketrans(
-    {
-        "œ": "oe",
-        "Œ": "oe",
-        "æ": "ae",
-        "Æ": "ae",
-        "ß": "ss",
-        "ẞ": "ss",
-        "ø": "o",
-        "Ø": "o",
-        "đ": "d",
-        "Đ": "d",
-        "ł": "l",
-        "Ł": "l",
-        "þ": "th",
-        "Þ": "th",
-    }
-)
-_EXTRA_ARTIST_SPLIT_RE = re.compile(
-    r"\s*(?:\band\s+the\b|&\s*the\b|\bx\b(?=\s)|×|\bfeat\.?\b|\bft\.?\b|\bfeaturing\b|&|,)\s*",
-    re.I,
-)
-_TITLE_FEAT_RE = re.compile(
-    r"(?:[\(\[\{]\s*(?:feat\.?|ft\.?|featuring|with)\s+([^\)\]\}]+)[\)\]\}]|"
-    r"\b(?:feat\.?|ft\.?|featuring)\s+([^\(\[\{\-–—]+))",
-    re.I,
+    collapse_artist_key_safe as _textnorm_collapse_artist_key_safe,
+    extract_leakage_artist_tokens as _textnorm_extract_leakage_artist_tokens,
+    fold as _textnorm_fold,
+    fold_latin_extra as _textnorm_fold_latin_extra,
+    norm_artist_nfkd as _textnorm_artist_nfkd,
+    norm_title_nfkd as _textnorm_title_nfkd,
 )
 
 
@@ -136,52 +108,31 @@ class ZeroLeakagePackError(RuntimeError):
     """Raised fail-closed whenever an eval user or eval track leaks into packed shards."""
 
 
-def _fold_diacritics_and_ligatures(text: str | None) -> str:
-    """Fold European ligatures and strip NFKD combining diacritics (`Mn`), preserving kana dakuten."""
-    if not text:
-        return ""
-    s = str(text).strip().translate(_LIGATURE_TABLE)
-    out_chars: list[str] = []
-    for ch in s:
-        cp = ord(ch)
-        if 0x3040 <= cp <= 0x30FF:
-            out_chars.append(ch)
-            continue
-        decomp = unicodedata.normalize("NFKD", ch)
-        out_chars.append("".join(c for c in decomp if unicodedata.category(c) != "Mn"))
-    return "".join(out_chars)
-
-
 def normalize_text(text: str | None) -> str:
-    """Hardened NFKD + ligature-folded + casefolded whitespace-normalized text (usernames/general)."""
+    """Hardened NFKC/NFKD + Latin-extra folded + casefolded whitespace-normalized text (delegates to `textnorm`)."""
     if not text:
         return ""
-    s = _fold_diacritics_and_ligatures(text).casefold().strip()
+    s = _textnorm_fold(_textnorm_fold_latin_extra(text))
     return " ".join(s.split())
 
 
 def normalize_artist(text: str | None) -> str:
-    """Canonical Wave-3 hardened artist normalization (diacritics, ligatures, punctuation, leading 'the ')."""
+    """Canonical hardened artist normalization (single source of truth via `textnorm.norm_artist_nfkd`)."""
     if not text:
         return ""
-    return _textnorm_artist(_fold_diacritics_and_ligatures(text))
+    return _textnorm_artist_nfkd(text)
 
 
 def normalize_title(text: str | None) -> str:
-    """Canonical Wave-3 hardened title normalization (diacritics, ligatures, brackets, noise, punctuation)."""
+    """Canonical hardened title normalization (single source of truth via `textnorm.norm_title_nfkd`)."""
     if not text:
         return ""
-    return _textnorm_title(_fold_diacritics_and_ligatures(text))
+    return _textnorm_title_nfkd(text)
 
 
 def collapse_artist_text(norm_artist_str: str) -> str:
-    """Space/punctuation-collapsed artist key matching `#577` (`>= 4` ASCII chars or non-ASCII)."""
-    c = norm_artist_str.replace(" ", "").replace("_", "")
-    if not c:
-        return ""
-    if c.isascii() and len(c) < 4:
-        return ""
-    return c
+    """Space/punctuation-collapsed artist key (single source of truth via `textnorm.collapse_artist_key_safe`)."""
+    return _textnorm_collapse_artist_key_safe(norm_artist_str)
 
 
 def extract_artist_keys(
@@ -190,41 +141,14 @@ def extract_artist_keys(
     *,
     include_extra_splits: bool = True,
 ) -> tuple[set[str], set[str]]:
-    """Extract `(norm_keys, collapsed_keys)` covering full name, atomic splits, `& the`/`and the`/`x`/`feat.`, and title feats."""
-    norm_keys: set[str] = set()
-    collapsed_keys: set[str] = set()
-
-    def _add_norm(val: str) -> None:
-        if not val:
-            return
-        norm_keys.add(val)
-        col = collapse_artist_text(val)
-        if col:
-            collapsed_keys.add(col)
-
-    if artist:
-        folded = _fold_diacritics_and_ligatures(artist)
-        _add_norm(_textnorm_artist(folded))
-        for tok in _textnorm_split_artists(folded):
-            _add_norm(tok)
-        if include_extra_splits:
-            for part in _EXTRA_ARTIST_SPLIT_RE.split(folded):
-                p_norm = _textnorm_artist(part)
-                if p_norm and (not p_norm.isascii() or len(p_norm) >= 2):
-                    _add_norm(p_norm)
-
-    if title:
-        folded_t = _fold_diacritics_and_ligatures(title)
-        for m in _TITLE_FEAT_RE.finditer(folded_t):
-            feat_raw = m.group(1) or m.group(2) or ""
-            for tok in _textnorm_split_artists(feat_raw):
-                _add_norm(tok)
-            if include_extra_splits:
-                for part in _EXTRA_ARTIST_SPLIT_RE.split(feat_raw):
-                    p_norm = _textnorm_artist(part)
-                    if p_norm and (not p_norm.isascii() or len(p_norm) >= 2):
-                        _add_norm(p_norm)
-
+    """Extract `(norm_keys, collapsed_keys)` via `textnorm.extract_leakage_artist_tokens` + `collapse_artist_key_safe`."""
+    del include_extra_splits  # single source of truth: always use full leakage extractor from textnorm
+    norm_keys = _textnorm_extract_leakage_artist_tokens(artist, title, include_cjk_aliases=True)
+    collapsed_keys = {
+        col
+        for tok in norm_keys
+        if (col := _textnorm_collapse_artist_key_safe(tok))
+    }
     return norm_keys, collapsed_keys
 
 

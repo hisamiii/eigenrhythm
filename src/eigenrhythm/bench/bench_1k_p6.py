@@ -180,6 +180,14 @@ def sample_stratified_1k_users(
         t_ptr = np.asarray(d["t_ptr"], dtype=np.int64)
         t_idx = np.asarray(d["t_idx"], dtype=np.int32)
         t_cnt = np.asarray(d["t_cnt"], dtype=np.int32)
+        # Keep user eligibility & rng.permutation strictly keyed on raw track_artist_id so the
+        # 1,000 eval_orig_ids stay 100% aligned with frozen p6 caches & Wave-3 blocklists even
+        # when canonical entity artist IDs are supplied post-sampling.
+        raw_arts = (
+            np.asarray(d["raw_track_artist_id"], dtype=np.int64)
+            if "raw_track_artist_id" in d.files
+            else np.asarray(d["track_artist_id"], dtype=np.int64)
+        )
         arts = (
             np.asarray(track_artist_id_override, dtype=np.int64)
             if track_artist_id_override is not None
@@ -204,8 +212,8 @@ def sample_stratified_1k_users(
         if L < min_tracks:
             continue
         idxs = t_idx[p0:p1]
-        uniq_a = np.unique(arts[idxs])
-        if len(uniq_a) < min_artists:
+        uniq_a_raw = np.unique(raw_arts[idxs])
+        if len(uniq_a_raw) < min_artists:
             continue
         if L <= 40:
             buckets["light_25_40"].append(u)
@@ -237,24 +245,31 @@ def sample_stratified_1k_users(
             p0, p1 = int(t_ptr[u_int]), int(t_ptr[u_int + 1])
             idxs = t_idx[p0:p1].astype(np.int64)
             cnts = t_cnt[p0:p1].astype(np.float32)
-            u_arts = arts[idxs]
-            uniq_a = np.unique(u_arts)
+            u_raw_arts = raw_arts[idxs]
+            uniq_raw_a = np.unique(u_raw_arts)
 
-            # Deterministic 80/20 unseen-artist split per user
+            # Deterministic 80/20 unseen-artist split keyed on raw artist IDs so user selection
+            # and c_train_items stay 100% invariant to post-sampling artist canonicalization.
             u_rng = np.random.default_rng(42 + len(eval_users))
-            n_hold = max(2, round(0.20 * len(uniq_a)))
-            n_hold = min(n_hold, len(uniq_a) - 3)
-            hold_a = {int(a) for a in u_rng.choice(uniq_a, size=n_hold, replace=False)}
-            is_hold = np.array([int(a) in hold_a for a in u_arts], dtype=bool)
-            if int(is_hold.sum()) < 2 or int((~is_hold).sum()) < 10:
+            n_hold = max(2, round(0.20 * len(uniq_raw_a)))
+            n_hold = min(n_hold, len(uniq_raw_a) - 3)
+            hold_raw_a = {int(a) for a in u_rng.choice(uniq_raw_a, size=n_hold, replace=False)}
+            is_hold_raw = np.array([int(a) in hold_raw_a for a in u_raw_arts], dtype=bool)
+            if int(is_hold_raw.sum()) < 2 or int((~is_hold_raw).sum()) < 10:
                 continue
 
-            c_tr_idx = idxs[~is_hold]
-            c_tr_cnt = cnts[~is_hold]
+            c_tr_idx = idxs[~is_hold_raw]
+            c_tr_cnt = cnts[~is_hold_raw]
             c_tr_w = np.log1p(c_tr_cnt).astype(np.float32)
+
+            # Apply canonicalized artist IDs strictly POST-SAMPLING for unseen-artist disjointness
+            # (drop any held track whose canonical artist also appears in c_train_items).
+            seen_a = {int(a) for a in arts[c_tr_idx]}
+            is_hold = is_hold_raw & np.array([int(arts[t]) not in seen_a for t in idxs], dtype=bool)
             c_te_idx = idxs[is_hold]
             c_te_cnt = cnts[is_hold]
-            seen_a = {int(a) for a in arts[c_tr_idx]}
+            hold_a = {int(a) for a in arts[c_te_idx]}
+            uniq_a = np.unique(arts[idxs])
             assert seen_a.isdisjoint(hold_a), "cold unseen-artist leakage detected!"
 
             # Strict Regime 6 0-play holdout split: strip held R6 tracks AND all seen-artist siblings!
@@ -317,6 +332,11 @@ def write_filtered_external_train_npz(
         t_ptr = np.asarray(d["t_ptr"], dtype=np.int64)
         t_idx = np.asarray(d["t_idx"], dtype=np.int32)
         t_cnt = np.asarray(d["t_cnt"], dtype=np.int32)
+        raw_arts = (
+            np.asarray(d["raw_track_artist_id"], dtype=np.int64)
+            if "raw_track_artist_id" in d.files
+            else np.asarray(d["track_artist_id"], dtype=np.int64)
+        )
         arts = (
             np.asarray(track_artist_id_override, dtype=np.int64)
             if track_artist_id_override is not None
@@ -395,6 +415,7 @@ def write_filtered_external_train_npz(
         t_idx=new_idx,
         t_cnt=new_cnt,
         track_artist_id=arts.astype(np.int32),
+        raw_track_artist_id=raw_arts.astype(np.int32),
         train_orig_ids=train_orig_ids,
         eval_orig_ids=np.asarray(sorted(eval_set), dtype=np.int64),
         train_user_pop=train_user_pop,
@@ -407,6 +428,81 @@ def write_filtered_external_train_npz(
         "train_user_pop": train_user_pop,
         "train_play_sum": train_play_sum,
     }
+
+
+_PROJECTOR_CACHE_KEYS: tuple[str, ...] = (
+    "cf_c2_main_s",
+    "cf_c2_main_m",
+    "cf_c2_r6_s",
+    "cf_c2_r6_m",
+    "cf_p6e_main_s",
+    "cf_p6e_main_m",
+    "cf_p6e_r6_s",
+    "cf_p6e_r6_m",
+)
+
+
+def compute_projector_cache_fingerprint(
+    eval_orig_ids: np.ndarray,
+    val_user_ids: np.ndarray,
+    arts: np.ndarray,
+    held_r6_indices: np.ndarray,
+) -> str:
+    """Deterministic SHA-256 fingerprint binding cached CF projectors to split IDs & canonical artist IDs."""
+    import hashlib
+
+    h = hashlib.sha256()
+    for name, arr in (
+        ("eval_orig_ids", np.sort(np.asarray(eval_orig_ids, dtype=np.int64))),
+        ("val_user_ids", np.sort(np.asarray(val_user_ids, dtype=np.int64))),
+        ("arts", np.asarray(arts, dtype=np.int64)),
+        ("held_r6", np.sort(np.asarray(held_r6_indices, dtype=np.int64))),
+    ):
+        h.update(name.encode("utf-8"))
+        h.update(np.ascontiguousarray(arr, dtype=np.int64).tobytes())
+    return h.hexdigest()
+
+
+def load_validated_projector_cache(
+    proj_cache_p: str | Path,
+    *,
+    expected_fp: str,
+    expected_eval_orig_ids: np.ndarray,
+    expected_val_user_ids: np.ndarray,
+) -> dict[str, np.ndarray] | None:
+    """Load `projectors_1k_val_disjoint.npz` ONLY if its split/artist fingerprint & orig IDs match exactly."""
+    p = Path(proj_cache_p)
+    if not p.exists():
+        return None
+    with np.load(p, allow_pickle=False) as d:
+        if any(k not in d.files for k in _PROJECTOR_CACHE_KEYS):
+            log.warning("Projector cache %s missing required arrays; refitting", p.name)
+            return None
+        if "split_artist_fp" not in d.files or "eval_orig_ids" not in d.files or "val_user_ids" not in d.files:
+            log.warning("Projector cache %s lacks split_artist_fp/orig_ids provenance; refitting", p.name)
+            return None
+        got_fp = bytes(np.asarray(d["split_artist_fp"], dtype=np.uint8).tobytes()).decode("utf-8", errors="ignore")
+        if got_fp != expected_fp:
+            log.warning(
+                "Projector cache %s fingerprint mismatch (cached=%s != expected=%s); refitting",
+                p.name,
+                got_fp[:12],
+                expected_fp[:12],
+            )
+            return None
+        if not np.array_equal(
+            np.sort(np.asarray(d["eval_orig_ids"], dtype=np.int64)),
+            np.sort(np.asarray(expected_eval_orig_ids, dtype=np.int64)),
+        ):
+            log.warning("Projector cache %s eval_orig_ids mismatch; refitting", p.name)
+            return None
+        if not np.array_equal(
+            np.sort(np.asarray(d["val_user_ids"], dtype=np.int64)),
+            np.sort(np.asarray(expected_val_user_ids, dtype=np.int64)),
+        ):
+            log.warning("Projector cache %s val_user_ids mismatch; refitting", p.name)
+            return None
+        return {k: np.asarray(d[k], dtype=np.float32) for k in _PROJECTOR_CACHE_KEYS}
 
 
 def load_catalog_meta_and_genres(bench_dir: Path) -> tuple[list[dict], np.ndarray, np.ndarray]:
@@ -2267,17 +2363,23 @@ def run_bench_1k_p6(
     # 3. Refit ALL CF Projectors strictly on `ext_lb_train_fit_no_val.npz` (disjoint from BOTH 1k eval AND 300 internal val users!)
     log.info("=== STEP 3: Refitting Zero-Leakage CF Projectors (p6f+CLAP2-L & p6e) on Train-Fit Users (Val Excluded) ===")
     proj_cache_p = cache_dir / "projectors_1k_val_disjoint.npz"
-    if proj_cache_p.exists():
-        log.info("Loading cached zero-leakage projectors from %s", proj_cache_p.name)
-        with np.load(proj_cache_p, allow_pickle=False) as d:
-            cf_c2_main_s = np.asarray(d["cf_c2_main_s"], dtype=np.float32)
-            cf_c2_main_m = np.asarray(d["cf_c2_main_m"], dtype=np.float32)
-            cf_c2_r6_s = np.asarray(d["cf_c2_r6_s"], dtype=np.float32)
-            cf_c2_r6_m = np.asarray(d["cf_c2_r6_m"], dtype=np.float32)
-            cf_p6e_main_s = np.asarray(d["cf_p6e_main_s"], dtype=np.float32)
-            cf_p6e_main_m = np.asarray(d["cf_p6e_main_m"], dtype=np.float32)
-            cf_p6e_r6_s = np.asarray(d["cf_p6e_r6_s"], dtype=np.float32)
-            cf_p6e_r6_m = np.asarray(d["cf_p6e_r6_m"], dtype=np.float32)
+    expected_proj_fp = compute_projector_cache_fingerprint(eval_orig_ids, val_user_ids, arts, held_r6_indices)
+    cached_proj = load_validated_projector_cache(
+        proj_cache_p,
+        expected_fp=expected_proj_fp,
+        expected_eval_orig_ids=eval_orig_ids,
+        expected_val_user_ids=val_user_ids,
+    )
+    if cached_proj is not None:
+        log.info("Loading verified zero-leakage projectors from %s (fp=%s)", proj_cache_p.name, expected_proj_fp[:12])
+        cf_c2_main_s = cached_proj["cf_c2_main_s"]
+        cf_c2_main_m = cached_proj["cf_c2_main_m"]
+        cf_c2_r6_s = cached_proj["cf_c2_r6_s"]
+        cf_c2_r6_m = cached_proj["cf_c2_r6_m"]
+        cf_p6e_main_s = cached_proj["cf_p6e_main_s"]
+        cf_p6e_main_m = cached_proj["cf_p6e_main_m"]
+        cf_p6e_r6_s = cached_proj["cf_p6e_r6_s"]
+        cf_p6e_r6_m = cached_proj["cf_p6e_r6_m"]
     else:
         cf_inputs_c2 = [
             views["mu_s"], views["mu_m"], views["mu_st"],
@@ -2355,6 +2457,9 @@ def run_bench_1k_p6(
             cf_p6e_main_m=cf_p6e_main_m.astype(np.float16),
             cf_p6e_r6_s=cf_p6e_r6_s.astype(np.float16),
             cf_p6e_r6_m=cf_p6e_r6_m.astype(np.float16),
+            eval_orig_ids=np.asarray(eval_orig_ids, dtype=np.int64),
+            val_user_ids=np.asarray(val_user_ids, dtype=np.int64),
+            split_artist_fp=np.frombuffer(expected_proj_fp.encode("utf-8"), dtype=np.uint8),
         )
         os.replace(tmp_p, proj_cache_p)
 

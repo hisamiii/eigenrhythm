@@ -460,6 +460,80 @@ def _resolve_full_scores(raw: np.ndarray, eval_ctx: dict[str, Any], *, alpha: fl
     return np.asarray(raw, dtype=np.float32)
 
 
+def _remap_cand_arts(cand_idx: np.ndarray, orig_arts: np.ndarray, arts: np.ndarray) -> np.ndarray:
+    c = np.asarray(cand_idx, dtype=np.int64)
+    out = np.asarray(orig_arts, dtype=np.int32).copy()
+    valid = (c >= 0) & (c < len(arts)) & (out >= 0)
+    out[valid] = arts[c[valid]].astype(np.int32)
+    return out
+
+
+def verify_p6_cache_alignment(
+    eval_users: Sequence[dict[str, Any]],
+    eval_orig_ids: np.ndarray,
+    s1: dict[str, np.ndarray],
+    s2: dict[str, np.ndarray],
+    *,
+    ext_40k_eval_orig_ids: np.ndarray | None = None,
+    ext_40k_train_orig_ids: np.ndarray | None = None,
+) -> None:
+    """Fail closed if cached `p6_s1_cache.npz` / `p6_s2_cache.npz` rows are misaligned with `eval_users`."""
+    n_u = len(eval_users)
+    ev_ids = np.asarray(eval_orig_ids, dtype=np.int64)
+    if len(ev_ids) != n_u:
+        raise ValueError(f"eval_orig_ids length ({len(ev_ids)}) != eval_users ({n_u})")
+    if ext_40k_eval_orig_ids is not None:
+        cached_ev = np.sort(np.asarray(ext_40k_eval_orig_ids, dtype=np.int64))
+        if not np.array_equal(cached_ev, np.sort(ev_ids)):
+            overlap = len(set(cached_ev.tolist()) & set(ev_ids.tolist()))
+            raise ValueError(
+                f"p6 cache misalignment: ext_lb_train_40k eval_orig_ids only matches {overlap}/{n_u} sampled eval users"
+            )
+    if ext_40k_train_orig_ids is not None:
+        tr_set = set(int(x) for x in np.asarray(ext_40k_train_orig_ids, dtype=np.int64).tolist())
+        leaked = tr_set & set(int(x) for x in ev_ids.tolist())
+        if leaked:
+            raise ValueError(f"p6 zero-leakage violation: {len(leaked)} eval_orig_ids found in train_orig_ids")
+
+    for label, cache in (("p6_s1_cache", s1), ("p6_s2_cache", s2)):
+        if "eval_orig_ids" in cache:
+            c_ids = np.asarray(cache["eval_orig_ids"], dtype=np.int64)
+            if not np.array_equal(c_ids, ev_ids):
+                raise ValueError(f"{label} eval_orig_ids does not match sampled eval_users order/IDs")
+
+    base_s1 = np.asarray(s1["base_s1_eval"])
+    c_te = np.asarray(s2["C_te"])
+    if base_s1.shape[0] != n_u or c_te.shape[0] != n_u:
+        raise ValueError(
+            f"p6 cache row count mismatch: eval_users={n_u}, base_s1_eval={base_s1.shape}, C_te={c_te.shape}"
+        )
+
+    n_train_in_cte = 0
+    for ui, u in enumerate(eval_users):
+        tr_items = set(int(x) for x in np.asarray(u["c_train_items"][0], dtype=np.int64).tolist())
+        cand_row = set(int(x) for x in c_te[ui].tolist() if int(x) >= 0)
+        if tr_items & cand_row:
+            n_train_in_cte += 1
+    if n_train_in_cte > 0:
+        raise ValueError(
+            f"p6_s2_cache row misalignment: {n_train_in_cte}/{n_u} users have c_train_items inside C_te!"
+        )
+
+    if "h_te_idx" in s2 and "h_te_mask" in s2:
+        h_idx = np.asarray(s2["h_te_idx"])
+        h_mask = np.asarray(s2["h_te_mask"], dtype=bool)
+        n_hist_mismatch = 0
+        for ui, u in enumerate(eval_users):
+            tr_items = set(int(x) for x in np.asarray(u["c_train_items"][0], dtype=np.int64).tolist())
+            cached_h = set(int(x) for x in h_idx[ui][h_mask[ui]].tolist())
+            if not cached_h.issubset(tr_items):
+                n_hist_mismatch += 1
+        if n_hist_mismatch > 0:
+            raise ValueError(
+                f"p6_s2_cache history misalignment: {n_hist_mismatch}/{n_u} users have h_te_idx outside c_train_items!"
+            )
+
+
 def load_p6_context(
     data_dir: Path | None = None,
     *,
@@ -480,7 +554,7 @@ def load_p6_context(
         )
     else:
         arts = np.asarray(pack.track_artist_id, dtype=np.int64)
-    eval_users, _, _ = sample_stratified_1k_users(
+    eval_users, eval_orig_ids, _ = sample_stratified_1k_users(
         bdir / "external_lb_100k.npz",
         pack.held_r6_indices,
         seed=2026,
@@ -488,16 +562,28 @@ def load_p6_context(
     )
     with np.load(bdir / "bench_1k_cache" / "ext_lb_train_40k.npz", allow_pickle=False) as d:
         pop_p6, plays_p6 = np.asarray(d["train_user_pop"], dtype=np.float64), np.asarray(d["train_play_sum"], dtype=np.float64)
+        ext_40k_eval_ids = np.asarray(d["eval_orig_ids"], dtype=np.int64) if "eval_orig_ids" in d.files else None
+        ext_40k_train_ids = np.asarray(d["train_orig_ids"], dtype=np.int64) if "train_orig_ids" in d.files else None
     with np.load(w1 / "cache_p6_views.npz", allow_pickle=False) as vp6:
         neutral = np.concatenate([vp6["mu_s"][:, :256], vp6["clap2_s"][:, :256], vp6["mert_s"][:, :256]], axis=1).astype(np.float32)
         neutral /= np.linalg.norm(neutral, axis=1, keepdims=True) + 1e-8
     s1, s2 = dict(np.load(w2 / "p6_s1_cache.npz", allow_pickle=False)), dict(np.load(w2 / "p6_s2_cache.npz", allow_pickle=False))
+    verify_p6_cache_alignment(
+        eval_users,
+        eval_orig_ids,
+        s1,
+        s2,
+        ext_40k_eval_orig_ids=ext_40k_eval_ids,
+        ext_40k_train_orig_ids=ext_40k_train_ids,
+    )
+    cand_arts_te = _remap_cand_arts(s2["C_te"], s2["A_te"], arts)
+    cand_arts_r6 = _remap_cand_arts(s2["C_r6"], s2["A_r6"], arts)
     return {
-        "arts": arts, "eval_users": eval_users, "plays_p6": plays_p6,
+        "arts": arts, "eval_users": eval_users, "eval_orig_ids": eval_orig_ids, "plays_p6": plays_p6,
         "lt_mask": pop_p6 <= float(np.median(pop_p6[pop_p6 > 0])), "neutral_emb": neutral,
         "track_dom_genre": track_dom_genre, "held_r6": pack.held_r6_indices,
-        "base_scores": s1["base_s1_eval"], "cand_indices": s2["C_te"], "X": s2["X_te"], "cand_arts": s2["A_te"],
-        "r6_eval_ctx": {"base_scores": s1["base_s1_r6"], "cand_indices": s2["C_r6"], "X": s2["X_r6"], "cand_arts": s2["A_r6"]},
+        "base_scores": s1["base_s1_eval"], "cand_indices": s2["C_te"], "X": s2["X_te"], "cand_arts": cand_arts_te,
+        "r6_eval_ctx": {"base_scores": s1["base_s1_r6"], "cand_indices": s2["C_r6"], "X": s2["X_r6"], "cand_arts": cand_arts_r6},
     }
 
 

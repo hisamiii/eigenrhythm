@@ -2784,10 +2784,12 @@ def eval_wave3_inductive_cf_lift(
     # =========================================================================
     log.info("[eval-cf] Evaluating bench_p6 clean strict 5-fold 0-play-artist...")
     pack = load_fast_pack(p6_dir / "fast_pack_p6f.npz")
-    p6_arts = pack.track_artist_id
+    p6_arts = _canonicalize_p6_track_artist_ids(p6_dir, pack.track_artist_id)
     N_p6 = len(p6_arts)
     held_r6_p6 = np.asarray(pack.held_r6_indices, dtype=np.int64)
-    eval_users, _, _ = sample_stratified_1k_users(p6_dir / "external_lb_100k.npz", held_r6_p6, seed=2026)
+    eval_users, _, _ = sample_stratified_1k_users(
+        p6_dir / "external_lb_100k.npz", held_r6_p6, seed=2026, track_artist_id_override=p6_arts
+    )
     vp6 = dict(np.load(w1_dir / "cache_p6_views.npz", allow_pickle=False))
     p6_audio_views = [vp6["mu_s"], vp6["mu_m"], vp6["mert_s"], vp6["clap2_s"], vp6["omar_w"]]
     p6_aud_side = np.concatenate([vp6["mu_s"][:, :128], vp6["clap2_s"][:, :128]], axis=1).astype(np.float32)

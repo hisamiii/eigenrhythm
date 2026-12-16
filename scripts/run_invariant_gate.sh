@@ -64,7 +64,8 @@ PYTHONPATH="$REPO_ROOT/src${PYTHONPATH:+:$PYTHONPATH}" "$PYTHON" -m pytest -q \
     tests/test_w4_teacher_prep_fixes.py::test_b610_finding3_canonical_artist_id_override_parity \
     tests/test_phase6e_unified.py::test_external_lb_cf_strict_zero_leakage_exclusions \
     tests/test_phase6g.py::test_adaptive_eb_shrinkage_monotone_and_backward_compat \
-    tests/test_wave3_data_hygiene.py::test_dsp_clean_music_passes_and_fingerprint_is_gain_invariant
+    tests/test_wave3_data_hygiene.py::test_dsp_clean_music_passes_and_fingerprint_is_gain_invariant \
+    tests/test_audit5_fixes.py
 
 END_NS="$(date +%s%N)"
 ELAPSED_MS=$(( (END_NS - START_NS) / 1000000 ))

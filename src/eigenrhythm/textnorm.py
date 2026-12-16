@@ -618,7 +618,7 @@ def extract_leakage_artist_tokens(
             if tok:
                 raw_chunks.append(tok)
         folded = fold(s)
-        if folded and folded not in _PROTECTED_BANDS:
+        if folded:
             m_lead = _BACKING_BAND_LEAD_RE.match(folded)
             if m_lead:
                 lead = m_lead.group(1).strip()
@@ -627,6 +627,7 @@ def extract_leakage_artist_tokens(
                     for sub in split_artists(lead):
                         if sub:
                             raw_chunks.append(sub)
+        if folded and folded not in _PROTECTED_BANDS:
             for part in _LEAKAGE_COLLAB_SPLIT_RE.split(folded):
                 p = part.strip()
                 if not p or p == folded:

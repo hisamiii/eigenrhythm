@@ -651,13 +651,13 @@ def evaluate_tastexfmr_on_bench_p6(
     n_cat = int(len(arts))
 
     # Exact same stratified 1,000 test users (seed=2026) and 600 disjoint val users (seed=9001) as bench_1k_p6.py
-    test_users, _, _ = sample_stratified_1k_users(
+    test_users, test_orig_ids, _ = sample_stratified_1k_users(
         ext_test_npz,
         held_r6,
         seed=int(seed),
         track_artist_id_override=arts,
     )
-    val_users, _, _ = sample_stratified_1k_users(
+    val_users, val_local_ids, _ = sample_stratified_1k_users(
         ext_val_npz,
         held_r6,
         n_light=200,
@@ -674,6 +674,23 @@ def evaluate_tastexfmr_on_bench_p6(
 
     with np.load(ext_val_npz, allow_pickle=False) as zv:
         pop_prior = zv["train_user_pop"].astype(np.float64) if "train_user_pop" in zv else None
+        if "eval_orig_ids" in zv:
+            cached_eval = set(int(x) for x in np.asarray(zv["eval_orig_ids"], dtype=np.int64).tolist())
+            got_eval = set(int(x) for x in np.asarray(test_orig_ids, dtype=np.int64).tolist())
+            if cached_eval != got_eval:
+                raise RuntimeError(
+                    f"ZERO-LEAKAGE ABORT: ext_val_npz eval_orig_ids mismatch ({len(cached_eval & got_eval)}/{len(got_eval)} match)!"
+                )
+        if "train_orig_ids" in zv:
+            train_orig_ids = np.asarray(zv["train_orig_ids"], dtype=np.int64)
+            val_orig_ids = train_orig_ids[np.asarray(val_local_ids, dtype=np.int64)]
+            overlap = set(int(x) for x in val_orig_ids.tolist()) & set(
+                int(x) for x in np.asarray(test_orig_ids, dtype=np.int64).tolist()
+            )
+            if overlap:
+                raise RuntimeError(
+                    f"ZERO-LEAKAGE ABORT: {len(overlap)}/{len(val_orig_ids)} val_users overlap test_users orig_ext_uid!"
+                )
 
     def _unpack_items_plays(entry: Any, raw_counts: Any = None) -> tuple[np.ndarray, np.ndarray | None]:
         if isinstance(entry, tuple) and len(entry) == 2:

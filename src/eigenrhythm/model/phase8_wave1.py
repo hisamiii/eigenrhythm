@@ -77,7 +77,20 @@ def compute_whitened_atypicality(
     log_norm = np.log(np.maximum(norms, 1e-6))
 
     if mix_db is not None and len(mix_db) == N:
-        valid = np.asarray(mix_db, dtype=np.float64) > float(silence_db)
+        mix_arr = np.asarray(mix_db, dtype=np.float64)
+        finite_mix = np.isfinite(mix_arr)
+        # Contract: `dynamics[:, 8]` (`mix_db`) is normalized `dB / 60.0` in `[-1.0, 0.0]`.
+        # When `silence_db <= -1.0` (raw dB, e.g. `-50.0`) and `mix_db` is normalized in
+        # `[-1.0, 0.0]`, convert `silence_db` to `/ 60.0` so silent tracks (`-1.0` = `-60 dB`) are gated.
+        thresh = float(silence_db)
+        if (
+            thresh <= -1.0
+            and np.any(finite_mix)
+            and float(np.min(mix_arr[finite_mix])) >= -1.05
+            and float(np.max(mix_arr[finite_mix])) <= 0.05
+        ):
+            thresh = thresh / 60.0
+        valid = finite_mix & (mix_arr > thresh)
         if np.any(valid):
             med = float(np.median(log_norm[valid]))
             log_norm = np.where(valid, log_norm, med)

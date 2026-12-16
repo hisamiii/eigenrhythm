@@ -166,27 +166,37 @@ class HeardIndex:
         for r in rows:
             for a in {norm_artist(r["artist"]), norm_artist(r["album_artist"]), *split_artists(r["artist"])}:
                 self._add(a, norm_title(r["title"]))
+        def _recompute_norm(r) -> tuple[str, str, str]:
+            raw_a = str(r["artist"] or "")
+            raw_t = str(r["title"] or "")
+            na = norm_artist(raw_a) if raw_a.strip() else norm_artist(r["norm_artist"] or "")
+            nt = norm_title(raw_t) if raw_t.strip() else norm_title(r["norm_title"] or "")
+            return raw_a, na, nt
+
         ytm_artists: set[str] = set()
         for r in con.execute("SELECT artist, norm_artist, norm_title, title FROM ytm_plays WHERE is_music > 0"):
-            for a in {r["norm_artist"], *split_artists(r["artist"])}:
+            raw_a, na, nt = _recompute_norm(r)
+            for a in {na, *split_artists(raw_a or na)}:
                 if a:
-                    self._add(a, r["norm_title"])
+                    self._add(a, nt)
                     ytm_artists.add(a)
-            self._add("", r["norm_title"])
+            self._add("", nt)
         lfm_artists: set[str] = set()
         for r in con.execute("SELECT artist, norm_artist, norm_title, title FROM lastfm_scrobbles"):
-            for a in {r["norm_artist"], *split_artists(r["artist"])}:
+            raw_a, na, nt = _recompute_norm(r)
+            for a in {na, *split_artists(raw_a or na)}:
                 if a:
-                    self._add(a, r["norm_title"])
+                    self._add(a, nt)
                     lfm_artists.add(a)
-            self._add("", r["norm_title"])
+            self._add("", nt)
         for tbl in ("spotify_plays", "listenbrainz_listens"):
             for r in con.execute(f"SELECT artist, norm_artist, norm_title, title FROM {tbl}"):
-                for a in {r["norm_artist"], *split_artists(r["artist"])}:
+                raw_a, na, nt = _recompute_norm(r)
+                for a in {na, *split_artists(raw_a or na)}:
                     if a:
-                        self._add(a, r["norm_title"])
+                        self._add(a, nt)
                         lfm_artists.add(a)
-                self._add("", r["norm_title"])
+                self._add("", nt)
         self.library_artists = {norm_artist(r["artist"]) for r in rows} | {
             a for r in rows for a in split_artists(r["artist"])}
         self.library_artists.discard("")

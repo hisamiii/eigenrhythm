@@ -732,14 +732,22 @@ def extract_tar_shards_embeddings_torch(
             else:
                 out = model.forward_features(feats_t, aux_t, return_teacher=False)
         else:
-            feats_list = []
-            aux_list = []
-            for bi in range(batch_wavs.shape[0]):
-                f_np, a_np = extract_stft_features_numpy(batch_wavs[bi])
-                feats_list.append(f_np)
-                aux_list.append(a_np)
-            feats_t = torch.from_numpy(np.stack(feats_list, axis=0)).to(dev)
-            aux_t = torch.from_numpy(np.stack(aux_list, axis=0)).to(dev)
+            use_contig = bool(
+                getattr(
+                    getattr(model, "cfg", None),
+                    "contiguous_energy_bands",
+                    getattr(getattr(model, "frontend", None), "contiguous_energy_bands", False),
+                )
+            )
+            wav_3d = np.asarray(batch_wavs, dtype=np.float32)
+            if wav_3d.ndim == 2:
+                wav_3d = wav_3d[None, :, :]
+            f_np, a_np = extract_stft_features_numpy(
+                wav_3d,
+                contiguous_energy_bands=use_contig,
+            )
+            feats_t = torch.from_numpy(f_np).to(dev)
+            aux_t = torch.from_numpy(a_np).to(dev)
             out = model.forward_features(feats_t, aux_t, return_teacher=False)
 
         for k_name, tensor in out.items():

@@ -50,6 +50,7 @@ from eigenrhythm.bench.external_lb_cf import (
     fit_external_taste_precision,
 )
 from eigenrhythm.bench.fast_eval import (
+    canonicalize_entity_artist_ids,
     fast_rank_subset,
     fast_rank_subset_artist_capped,
     load_fast_pack,
@@ -1588,15 +1589,24 @@ def evaluate_bench_p6_inductive_w2a(
     t0 = time.perf_counter()
     bdir = data_root / "bench_p6"
     pack = load_fast_pack(bdir / "fast_pack_p6f.npz")
-    arts = np.asarray(pack.track_artist_id, dtype=np.int64)
+    cat_meta, _, track_dom_genre = load_catalog_meta_and_genres(bdir)
+    if len(cat_meta) == len(pack.track_artist_id):
+        arts = canonicalize_entity_artist_ids(
+            np.asarray(pack.track_artist_id, dtype=np.int64),
+            artist_mbids=[m.get("artist_mbid") for m in cat_meta],
+            deezer_track_ids=[m.get("deezer_track_id") for m in cat_meta],
+        )
+    else:
+        arts = np.asarray(pack.track_artist_id, dtype=np.int64)
     held_r6 = np.asarray(pack.held_r6_indices, dtype=np.int64)
     held_r6_set = {int(x) for x in held_r6}
     allow_r6 = np.ones(len(arts), dtype=bool)
     allow_r6[held_r6] = False
     mix_db = pack.dynamics[:, 8]
 
-    eval_users, eval_orig_ids, _ = sample_stratified_1k_users(bdir / "external_lb_100k.npz", held_r6, seed=2026)
-    _, _, track_dom_genre = load_catalog_meta_and_genres(bdir)
+    eval_users, eval_orig_ids, _ = sample_stratified_1k_users(
+        bdir / "external_lb_100k.npz", held_r6, seed=2026, track_artist_id_override=arts
+    )
 
     train_w2_npz = bdir / "bench_1k_cache" / "ext_lb_train_40k.npz"
     if lb_regime == "wave3":
@@ -1616,7 +1626,14 @@ def evaluate_bench_p6_inductive_w2a(
 
     # Disjoint validation users strictly from in-domain LB 2026 (train_w2_npz)
     val_users, val_local_ids, _ = sample_stratified_1k_users(
-        train_w2_npz, held_r6, n_light=200, n_medium=200, n_heavy_mid=100, n_heavy_super=100, seed=9001
+        train_w2_npz,
+        held_r6,
+        n_light=200,
+        n_medium=200,
+        n_heavy_mid=100,
+        n_heavy_super=100,
+        seed=9001,
+        track_artist_id_override=arts,
     )
     val_local_set = {int(x) for x in val_local_ids}
     val_orig_ids = train_orig_ids[val_local_ids]

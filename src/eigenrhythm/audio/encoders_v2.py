@@ -145,24 +145,37 @@ def compute_chunk_dynamics(
     flux_peak = (flux_p90 / (diff.mean(dim=-1) + 1e-5)).clamp(0.0, 10.0) / 10.0
 
     # Spectral centroid, rolloff 85%, flatness, HF (>4kHz) ratio
+    # Exclude silent / zero-padded frames from spectral means so padding or pure silence
+    # cannot inject uniform-noise eps artifacts ([0.0, 0.85, 0.5, 0.67]).
+    frame_pwr_raw = mag.pow(2).sum(dim=1)                          # (B, Frames)
+    frame_max_pwr = frame_pwr_raw.amax(dim=-1, keepdim=True)
+    active_frames = (frame_pwr_raw > 1e-8) & (frame_pwr_raw > 1e-6 * frame_max_pwr)
+    active_f = active_frames.to(mix.dtype)
+    active_cnt = active_f.sum(dim=-1)
+    has_active = active_cnt > 0.0
+    denom_f = active_cnt.clamp(min=1.0)
+    zeros_b = torch.zeros_like(mix_rms)
+
     n_bins = mag.shape[1]
     freqs = torch.linspace(0.0, 1.0, n_bins, device=mix.device, dtype=mix.dtype).view(1, n_bins, 1)
     mag_sum = mag.sum(dim=1, keepdim=True) + eps
     centroid = (mag * freqs).sum(dim=1) / mag_sum.squeeze(1)       # (B, Frames)
-    centroid_mean = centroid.mean(dim=-1)
+    centroid_mean = torch.where(has_active, (centroid * active_f).sum(dim=-1) / denom_f, zeros_b)
 
     cum_p = torch.cumsum(pwr, dim=1)
     tot_p = cum_p[:, -1:, :] + eps
     roll_mask = (cum_p >= 0.85 * tot_p).float()
     roll_idx = roll_mask.argmax(dim=1).float() / max(n_bins - 1, 1)
-    rolloff_mean = roll_idx.mean(dim=-1)
+    rolloff_mean = torch.where(has_active, (roll_idx * active_f).sum(dim=-1) / denom_f, zeros_b)
 
     geo = torch.exp(torch.log(pwr).mean(dim=1))
     arith = pwr.mean(dim=1)
-    flatness_mean = (geo / (arith + eps)).clamp(0.0, 1.0).mean(dim=-1)
+    flatness_frame = (geo / (arith + eps)).clamp(0.0, 1.0)
+    flatness_mean = torch.where(has_active, (flatness_frame * active_f).sum(dim=-1) / denom_f, zeros_b)
 
     hf_bin = int(round(4000.0 / (sr / 2.0) * (n_bins - 1)))
-    hf_share = (pwr[:, hf_bin:, :].sum(dim=1) / pwr.sum(dim=1)).mean(dim=-1).clamp(0.0, 1.0)
+    hf_frame = (pwr[:, hf_bin:, :].sum(dim=1) / pwr.sum(dim=1)).clamp(0.0, 1.0)
+    hf_share = torch.where(has_active, (hf_frame * active_f).sum(dim=-1) / denom_f, zeros_b)
 
     dynamics = torch.cat(
         [
@@ -180,8 +193,10 @@ def compute_chunk_dynamics(
         dim=-1,
     )
     stem_active = (stem_rms >= abs_rms_thresh) & (stem_rms >= rel_rms_thresh * (mix_rms.unsqueeze(-1) + eps))
-    # Safety: if a non-silent chunk somehow had all stems masked, keep the loudest stem active
-    none_active = ~stem_active.any(dim=-1)
+    # Safety: if a NON-SILENT chunk somehow had all stems masked, keep the loudest stem active;
+    # pure silence must stay all-False so silence never marks drums=True.
+    is_non_silent = (mix_rms >= abs_rms_thresh) | (stem_rms.amax(dim=-1) >= abs_rms_thresh)
+    none_active = (~stem_active.any(dim=-1)) & is_non_silent
     if none_active.any():
         loudest = stem_rms.argmax(dim=-1)
         stem_active[none_active, loudest[none_active]] = True
