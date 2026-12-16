@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+import pytest
 import soundfile as sf
 import torch
 
@@ -837,3 +838,528 @@ def test_finding12_stem_active_k_clean_gate_and_dynamics_spectral_batch_fraction
     assert tgts is not None
     frac_spec = float((tgts["valid_dynamics"] & tgts["valid_dynamics_spectral"]).float().mean().item())
     assert 0.15 <= frac_spec <= 0.25, f"Expected dynamics[12:16] batch fraction in [0.15, 0.25], got {frac_spec:.4f}"
+
+
+# ---------------------------------------------------------------------------
+# 11. Wave-4 Audit b610af09 Fixes in `scripts/prepare_wave3_pack.py` (#1, #2, #3, #12)
+# ---------------------------------------------------------------------------
+
+
+def _make_mini_corpus_sqlite(
+    db_path: Path,
+    *,
+    tracks: list[dict],
+    users: list[str],
+    listens: list[tuple[str, int, int]] | None = None,
+) -> None:
+    import sqlite3
+
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    con = sqlite3.connect(db_path)
+    try:
+        con.execute(
+            "CREATE TABLE catalog_tracks ("
+            "track_id INTEGER PRIMARY KEY, artist TEXT, title TEXT, "
+            "norm_artist TEXT, norm_title TEXT, recording_mbid TEXT, artist_mbid TEXT, "
+            "deezer_track_id TEXT, chunk_status TEXT)"
+        )
+        for tr in tracks:
+            con.execute(
+                "INSERT INTO catalog_tracks VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    tr["track_id"],
+                    tr["artist"],
+                    tr["title"],
+                    tr["norm_artist"],
+                    tr["norm_title"],
+                    tr.get("recording_mbid", ""),
+                    tr.get("artist_mbid", ""),
+                    tr.get("deezer_track_id", ""),
+                    tr.get("chunk_status", "ok"),
+                ),
+            )
+        con.execute("CREATE TABLE users (user_name TEXT PRIMARY KEY)")
+        for u in users:
+            con.execute("INSERT INTO users VALUES (?)", (u,))
+        con.execute("CREATE TABLE user_listens (user_name TEXT, ts INTEGER, track_id INTEGER)")
+        for un, tid, cnt in (listens or []):
+            for k in range(cnt):
+                con.execute("INSERT INTO user_listens VALUES (?, ?, ?)", (un, 1700000000 + k, tid))
+        con.commit()
+    finally:
+        con.close()
+
+
+def test_b610_finding1_cross_benchmark_eval_user_stripping_and_verify(tmp_path: Path) -> None:
+    """Behavioral + username cross-benchmark stripping & real `verify_wave3_zero_leakage` assertions."""
+    from scripts import prepare_wave3_pack as pw3
+
+    data_dir = tmp_path / "data"
+    p6_dir = data_dir / "bench_p6"
+    ug_dir = data_dir / "bench_underground_1k"
+    out_dir = tmp_path / "out"
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    # 6 shared tracks between p6 and ug1k (via recording_mbid & norm artist/title)
+    shared_tracks = [
+        {
+            "track_id": 100 + i,
+            "artist": f"Shared Artist {i}",
+            "title": f"Shared Song {i}",
+            "norm_artist": f"shared artist {i}",
+            "norm_title": f"shared song {i}",
+            "recording_mbid": f"rec-mbid-{i}",
+            "artist_mbid": f"art-mbid-{i}",
+        }
+        for i in range(6)
+    ]
+    _make_mini_corpus_sqlite(
+        p6_dir / "corpus.sqlite",
+        tracks=shared_tracks,
+        users=["p6_corp_u0"],
+        listens=[("p6_corp_u0", 100, 5), ("p6_corp_u0", 101, 4), ("p6_corp_u0", 102, 7)],
+    )
+    (p6_dir / "embeddings_v2").mkdir(parents=True, exist_ok=True)
+    (p6_dir / "embeddings_v2" / "keys.json").write_text(
+        json.dumps([f"track:{tr['track_id']}" for tr in shared_tracks]), encoding="utf-8"
+    )
+
+    # ug1k eval user `ug_leak_user` listens to tracks 0..3 with distinct playcounts (6, 9, 4, 11)
+    _make_mini_corpus_sqlite(
+        ug_dir / "corpus.sqlite",
+        tracks=shared_tracks,
+        users=["ug_leak_user", "ug_other_user"],
+        listens=[
+            ("ug_leak_user", 100, 6),
+            ("ug_leak_user", 101, 9),
+            ("ug_leak_user", 102, 4),
+            ("ug_leak_user", 103, 11),
+            ("ug_other_user", 104, 2),
+        ],
+    )
+    (ug_dir / "embeddings_v2").mkdir(parents=True, exist_ok=True)
+    (ug_dir / "embeddings_v2" / "keys.json").write_text(
+        json.dumps([f"track:{tr['track_id']}" for tr in shared_tracks]), encoding="utf-8"
+    )
+
+    # external_lb_100k.npz: user 0 is p6 eval user (plays tracks 2,3,4,5 with counts 8,5,3,12),
+    # user 1 is clean, user 2 is anonymized `ug_leak_user`!
+    t_ptr_100 = np.array([0, 4, 7, 11], dtype=np.int64)
+    t_idx_100 = np.array([2, 3, 4, 5, 0, 1, 5, 0, 1, 2, 3], dtype=np.int32)
+    t_cnt_100 = np.array([8, 5, 3, 12, 1, 1, 2, 6, 9, 4, 11], dtype=np.int32)
+    arts = np.arange(6, dtype=np.int32)
+    np.savez_compressed(
+        p6_dir / "external_lb_100k.npz",
+        t_ptr=t_ptr_100,
+        t_idx=t_idx_100,
+        t_cnt=t_cnt_100,
+        a_ptr=t_ptr_100,
+        a_idx=t_idx_100,
+        a_cnt=t_cnt_100,
+        track_artist_id=arts,
+        meta_json=np.frombuffer(json.dumps({"excluded_corpus_users": 1}).encode("utf-8"), dtype=np.uint8),
+    )
+
+    bl = {
+        "schema_version": "wave3_blocklist_v2",
+        "counts": {},
+        "checksums_sha256": {},
+        "p6_corpus_usernames": ["p6_corp_u0"],
+        "p6_eval_1k_orig_ids": [0],
+        "ug1k_eval_1k_usernames": ["ug_leak_user", "ug_other_user"],
+        "lb_blocked_usernames": ["p6_corp_u0", "ug_leak_user", "ug_other_user"],
+        "p6_held_r6_artists": ["held artist"],
+        "p6_held_r6_artist_titles": [],
+        "ug1k_catalog_artists": ["mary halvorson"],
+        "ug1k_catalog_artist_titles": [],
+        "library_db_artists": ["personal fav artist"],
+        "audio_blocked_artists": ["held artist", "mary halvorson", "personal fav artist"],
+        "audio_blocked_artist_titles": [],
+        "audio_blocked_art_mbids": ["blocked-art-mbid-1"],
+        "audio_blocked_rec_mbids": [],
+    }
+    bl_path = out_dir / "wave3_blocklist.json"
+    bl_path.write_text(json.dumps(bl), encoding="utf-8")
+
+    # 1) Write a leaky p6 matrix containing anonymized ug1k eval user (row 1, orig_id=2) -> verifier MUST fail!
+    p6_cat = pw3._load_catalog_index(p6_dir)
+    ug_t_profs, shared_p6_t, _, _ = pw3._load_ug1k_eval_profiles_in_p6_space(ug_dir, p6_cat)
+    leaky_ptr = np.array([0, 3, 7], dtype=np.int64)
+    leaky_idx = np.array([0, 1, 5, 0, 1, 2, 3], dtype=np.int32)
+    leaky_cnt = np.array([1, 1, 2, 6, 9, 4, 11], dtype=np.int32)
+    np.savez_compressed(
+        out_dir / "external_lb_wave3_p6.npz",
+        t_ptr=leaky_ptr,
+        t_idx=leaky_idx,
+        t_cnt=leaky_cnt,
+        t_source_id=np.zeros(2, dtype=np.int8),
+        a_ptr=leaky_ptr,
+        a_idx=leaky_idx,
+        a_cnt=leaky_cnt,
+        a_source_id=np.zeros(2, dtype=np.int8),
+        track_artist_id=arts,
+        train_orig_ids=np.array([1, 2], dtype=np.int64),
+        eval_orig_ids=np.array([0], dtype=np.int64),
+        meta_json=np.frombuffer(
+            json.dumps({"zero_overlap_verified": True, "overlap_with_bench_users": 0}).encode("utf-8"),
+            dtype=np.uint8,
+        ),
+    )
+    with pytest.raises(AssertionError, match="LEAKAGE: .* ug1k eval users"):
+        pw3.verify_wave3_zero_leakage(out_dir, bl_path, data_dir=data_dir)
+
+    # Strip matched behavioral row and re-verify -> MUST pass with 0 hits
+    hits, stats = pw3._find_behavioral_eval_matches_in_csr(
+        leaky_ptr, leaky_idx, leaky_cnt, ug_t_profs, shared_p6_t
+    )
+    assert hits == {1} and stats["matched_by_behavior"] == 1
+    c_ptr, c_idx, c_cnt, c_src = pw3._filter_csr_rows(
+        leaky_ptr, leaky_idx, leaky_cnt, np.zeros(2, dtype=np.int8), hits
+    )
+    np.savez_compressed(
+        out_dir / "external_lb_wave3_p6.npz",
+        t_ptr=c_ptr,
+        t_idx=c_idx,
+        t_cnt=c_cnt,
+        t_source_id=c_src,
+        a_ptr=c_ptr,
+        a_idx=c_idx,
+        a_cnt=c_cnt,
+        a_source_id=c_src,
+        track_artist_id=arts,
+        train_orig_ids=np.array([1], dtype=np.int64),
+        eval_orig_ids=np.array([0], dtype=np.int64),
+        meta_json=np.frombuffer(
+            json.dumps({"zero_overlap_verified": True, "overlap_with_bench_users": 0}).encode("utf-8"),
+            dtype=np.uint8,
+        ),
+    )
+
+    # 2) Reverse check: ug1k matrix containing anonymized p6 eval user (orig_id=0) -> MUST fail, then pass after strip!
+    ug_cat = pw3._load_catalog_index(ug_dir)
+    p6_t_profs, shared_ug_t, _, _ = pw3._load_p6_eval_profiles_in_ug1k_space(p6_dir, {0}, ug_cat)
+    ug_leaky_ptr = np.array([0, 4, 7], dtype=np.int64)
+    ug_leaky_idx = np.array([2, 3, 4, 5, 0, 1, 5], dtype=np.int32)
+    ug_leaky_cnt = np.array([8, 5, 3, 12, 2, 2, 1], dtype=np.int32)
+    np.savez_compressed(
+        out_dir / "external_lb_wave3_ug1k.npz",
+        t_ptr=ug_leaky_ptr,
+        t_idx=ug_leaky_idx,
+        t_cnt=ug_leaky_cnt,
+        t_source_id=np.zeros(2, dtype=np.int8),
+        a_ptr=ug_leaky_ptr,
+        a_idx=ug_leaky_idx,
+        a_cnt=ug_leaky_cnt,
+        a_source_id=np.zeros(2, dtype=np.int8),
+        track_artist_id=arts,
+        meta_json=np.frombuffer(
+            json.dumps(
+                {
+                    "zero_overlap_verified": True,
+                    "overlap_with_bench_users": 0,
+                    "excluded_ug1k_eval_1k_users": 2,
+                }
+            ).encode("utf-8"),
+            dtype=np.uint8,
+        ),
+    )
+    with pytest.raises(AssertionError, match="LEAKAGE: .* p6 eval users"):
+        pw3.verify_wave3_zero_leakage(out_dir, bl_path, data_dir=data_dir)
+
+    ug_hits, _ = pw3._find_behavioral_eval_matches_in_csr(
+        ug_leaky_ptr, ug_leaky_idx, ug_leaky_cnt, p6_t_profs, shared_ug_t
+    )
+    assert ug_hits == {0}
+    uc_ptr, uc_idx, uc_cnt, uc_src = pw3._filter_csr_rows(
+        ug_leaky_ptr, ug_leaky_idx, ug_leaky_cnt, np.zeros(2, dtype=np.int8), ug_hits
+    )
+    np.savez_compressed(
+        out_dir / "external_lb_wave3_ug1k.npz",
+        t_ptr=uc_ptr,
+        t_idx=uc_idx,
+        t_cnt=uc_cnt,
+        t_source_id=uc_src,
+        a_ptr=uc_ptr,
+        a_idx=uc_idx,
+        a_cnt=uc_cnt,
+        a_source_id=uc_src,
+        track_artist_id=arts,
+        meta_json=np.frombuffer(
+            json.dumps(
+                {
+                    "zero_overlap_verified": True,
+                    "overlap_with_bench_users": 0,
+                    "excluded_ug1k_eval_1k_users": 2,
+                }
+            ).encode("utf-8"),
+            dtype=np.uint8,
+        ),
+    )
+    rep = pw3.verify_wave3_zero_leakage(out_dir, bl_path, data_dir=data_dir)
+    assert rep["ok"] is True
+    assert rep["checks"]["taste_p6"]["cross_benchmark_ug1k_behavioral_hits"] == 0
+    assert rep["checks"]["taste_ug1k"]["cross_benchmark_p6_behavioral_hits"] == 0
+
+    # 3) Audio manifest collab token leak (`mary halvorson and weasel walter`) + library.db artist leak MUST fail!
+    man_p = out_dir / "wave3_audio_manifest.jsonl"
+    man_p.write_text(
+        json.dumps(
+            {
+                "track_id": "fma:999",
+                "norm_artist": "mary halvorson and weasel walter",
+                "artist_raw": "Mary Halvorson and Weasel Walter",
+                "norm_title": "improv one",
+                "title_raw": "Improv One",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(AssertionError, match="LEAKAGE"):
+        pw3.verify_wave3_zero_leakage(out_dir, bl_path, data_dir=data_dir)
+
+    man_p.write_text(
+        json.dumps(
+            {
+                "track_id": "fma:1000",
+                "norm_artist": "guest feat personal fav artist",
+                "artist_raw": "Guest feat. Personal Fav Artist",
+                "norm_title": "clean song",
+                "title_raw": "Clean Song",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(AssertionError, match="LEAKAGE"):
+        pw3.verify_wave3_zero_leakage(out_dir, bl_path, data_dir=data_dir)
+
+
+def test_b610_finding2_extract_clean_p6_artist_csr_mega_user_and_live_probe(tmp_path: Path) -> None:
+    """In-bracket symmetric-Jaccard matching beats mega-user supersets AND succeeds live on `external_lb_100k.npz`."""
+    from eigenrhythm.bench.bench_1k_p6 import sample_stratified_1k_users
+    from eigenrhythm.bench.fast_eval import load_fast_pack
+    from eigenrhythm.model.phase8_wave2 import resolve_data_dir
+    from scripts import prepare_wave3_pack as pw3
+
+    # 1) Synthetic adversarial test: MBID-variant eval user (9/10 artists in-bracket) + earlier mega-user (10/10, 60 arts)
+    N_art = 80
+    arts = np.arange(N_art, dtype=np.int32)
+    t_rows = []
+    a_rows = []
+    # Build 40 monotonic users; user 15 is eval with MBID-variant missing 1 artist; user 5 is a mega-user!
+    for u in range(40):
+        base = (u * 2) % 60
+        if u == 5:
+            # Mega-user covering artists 0..69 (superset of user 15!)
+            t_ix = np.array([base, base + 1], dtype=np.int32)
+            t_ct = np.array([1, 1], dtype=np.int32)
+            a_ix = np.arange(70, dtype=np.int32)
+            a_ct = np.full(70, 50, dtype=np.int32)
+        elif u == 15:
+            # Eval user with 10 track artists, where artist 39 has an MBID-variant string in a_ptr (only 9/10 present)
+            t_ix = np.arange(30, 40, dtype=np.int32)
+            t_ct = np.array([2, 3, 4, 2, 5, 3, 2, 4, 6, 3], dtype=np.int32)
+            a_ix = np.array([30, 31, 32, 33, 34, 35, 36, 37, 38, 75], dtype=np.int32)
+            a_ct = np.array([2, 3, 4, 2, 5, 3, 2, 4, 6, 3], dtype=np.int32)
+        else:
+            t_ix = np.array([base, base + 1, base + 2], dtype=np.int32)
+            t_ct = np.array([2, 3, 4], dtype=np.int32)
+            a_ix = np.array([base, base + 1, base + 2, 70 + (u % 9)], dtype=np.int32)
+            a_ct = np.array([2, 3, 4, 1], dtype=np.int32)
+        t_rows.append((t_ix, t_ct))
+        a_rows.append((a_ix, a_ct))
+
+    t_ptr, t_idx, t_cnt, _ = pw3._csr_from_rows(t_rows, source_id=0)
+    a_ptr, a_idx, a_cnt, _ = pw3._csr_from_rows(a_rows, source_id=0)
+    syn_npz = tmp_path / "syn_ext_100k.npz"
+    np.savez_compressed(
+        syn_npz,
+        t_ptr=t_ptr,
+        t_idx=t_idx,
+        t_cnt=t_cnt,
+        a_ptr=a_ptr,
+        a_idx=a_idx,
+        a_cnt=a_cnt,
+        track_artist_id=arts,
+        meta_json=np.frombuffer(b"{}", dtype=np.uint8),
+    )
+    new_a_ptr, _, _, stats = pw3._extract_clean_p6_artist_csr_from_external_lb(
+        syn_npz, np.array([10, 15, 25], dtype=np.int64), expected_track_artist_id=arts
+    )
+    assert stats["dropped_eval_a_rows"] >= 3
+    assert 15 in stats["dropped_eval_a_row_ids"]
+    assert 5 not in stats["dropped_eval_a_row_ids"]  # mega-user MUST NOT hijack user 15!
+    assert len(new_a_ptr) - 1 == 40 - stats["dropped_eval_a_rows"]
+
+    # 2) Real read-only probe on `data/bench_p6/external_lb_100k.npz` (zero assertion crashes!)
+    data_dir = resolve_data_dir(None)
+    p6_dir = data_dir / "bench_p6"
+    ext_100k = p6_dir / "external_lb_100k.npz"
+    if ext_100k.exists() and (p6_dir / "fast_pack_p6f.npz").exists():
+        pack = load_fast_pack(p6_dir / "fast_pack_p6f.npz")
+        can_arts = pw3._canonicalize_p6_track_artist_ids(p6_dir, pack.track_artist_id)
+        held_r6 = np.asarray(pack.held_r6_indices, dtype=np.int64)
+        _, ev_can, _ = sample_stratified_1k_users(
+            ext_100k, held_r6, seed=2026, track_artist_id_override=can_arts
+        )
+        _, ev_raw, _ = sample_stratified_1k_users(ext_100k, held_r6, seed=2026)
+
+        for label, ev_ids in (("canonical", ev_can), ("raw", ev_raw)):
+            out_a_ptr, out_a_idx, out_a_cnt, st = pw3._extract_clean_p6_artist_csr_from_external_lb(
+                ext_100k, ev_ids, expected_track_artist_id=np.asarray(pack.track_artist_id, dtype=np.int32)
+            )
+            assert st["eval_users_requested"] == 1000, label
+            assert st["dropped_eval_a_rows"] >= 1000, label
+            assert st["kept_a_users"] == st["total_a_users"] - st["dropped_eval_a_rows"], label
+            assert len(out_a_ptr) - 1 == st["kept_a_users"]
+            assert len(out_a_idx) == len(out_a_cnt) == st["kept_a_interactions"]
+
+
+def test_b610_finding3_canonical_artist_id_override_parity(tmp_path: Path) -> None:
+    """`build_wave3_blocklist` uses `canonicalize_entity_artist_ids` matching `bench_1k_p6.py` + loads `library.db`."""
+    from eigenrhythm.bench.bench_1k_p6 import load_catalog_meta_and_genres, sample_stratified_1k_users
+    from eigenrhythm.bench.fast_eval import canonicalize_entity_artist_ids, load_fast_pack
+    from eigenrhythm.model.phase8_wave2 import resolve_data_dir
+    from scripts import prepare_wave3_pack as pw3
+
+    data_dir = resolve_data_dir(None)
+    p6_dir = data_dir / "bench_p6"
+    ug_dir = data_dir / "bench_underground_1k"
+    if not ((p6_dir / "external_lb_100k.npz").exists() and (ug_dir / "corpus.sqlite").exists()):
+        pytest.skip("local read-only benchmark corpora unavailable")
+
+    pack = load_fast_pack(p6_dir / "fast_pack_p6f.npz")
+    cat_meta, _, _ = load_catalog_meta_and_genres(p6_dir)
+    expected_arts = canonicalize_entity_artist_ids(
+        np.asarray(pack.track_artist_id, dtype=np.int64),
+        artist_mbids=[m.get("artist_mbid") for m in cat_meta],
+        deezer_track_ids=[m.get("deezer_track_id") for m in cat_meta],
+    )
+    got_arts = pw3._canonicalize_p6_track_artist_ids(p6_dir, pack.track_artist_id)
+    assert np.array_equal(got_arts, expected_arts)
+
+    _, expected_eval_ids, _ = sample_stratified_1k_users(
+        p6_dir / "external_lb_100k.npz",
+        np.asarray(pack.held_r6_indices, dtype=np.int64),
+        seed=2026,
+        track_artist_id_override=expected_arts,
+    )
+    out_bl = tmp_path / "wave3_blocklist.json"
+    payload = pw3.build_wave3_blocklist(data_dir, out_bl)
+    assert payload["p6_eval_1k_orig_ids"] == sorted(int(x) for x in expected_eval_ids.tolist())
+    if (data_dir / "library.db").exists():
+        assert payload["library_db_included"] is True
+        assert payload["counts"]["library_db_artists"] > 500
+        assert set(payload["library_db_artists"]).issubset(set(payload["audio_blocked_artists"]))
+
+
+def test_b610_finding12_cross_source_lastfm_dedup_library_blocklist_and_catalog_renorm(tmp_path: Path) -> None:
+    """Cross-source Last.fm dedup (username + MinHash/Jaccard), `library.db` RO loader, and catalog re-norm."""
+    import sqlite3
+    from scripts import prepare_wave3_pack as pw3
+
+    # 1) Cross-source Last.fm user deduplication across MLHD+ > LFM-1b > LastFM-360k
+    # User A (20 artists 0..19) appears in MLHD+ and re-appears in LFM-1b with 17/20 overlap (J=17/22=0.77)
+    # User B appears in MLHD+ as username "alice" and in LastFM-360k as "ALICE" (only 4 artists, caught by username!)
+    # User C is genuinely distinct across all sources (artists 100..119)
+    mlhd_a = pw3._csr_from_rows(
+        [
+            (np.arange(0, 20, dtype=np.int32), np.ones(20, dtype=np.int32)),
+            (np.arange(50, 54, dtype=np.int32), np.ones(4, dtype=np.int32)),
+        ],
+        source_id=2,
+    )
+    lfm1b_a = pw3._csr_from_rows(
+        [
+            # Duplicate of MLHD+ row 0: artists 0..16 + 20,21 (inter=17, union=22, J=0.773 >= 0.65)
+            (np.array(list(range(0, 17)) + [20, 21], dtype=np.int32), np.ones(19, dtype=np.int32)),
+            # Unique LFM-1b user: artists 100..119
+            (np.arange(100, 120, dtype=np.int32), np.ones(20, dtype=np.int32)),
+        ],
+        source_id=4,
+    )
+    lfm360_a = pw3._csr_from_rows(
+        [
+            # Username duplicate of MLHD+ row 1 ("ALICE")
+            (np.arange(50, 54, dtype=np.int32), np.ones(4, dtype=np.int32)),
+            # Profile duplicate of LFM-1b unique user (artists 100..117 -> inter=18, union=20, J=0.90)
+            (np.arange(100, 118, dtype=np.int32), np.ones(18, dtype=np.int32)),
+            # Truly unique LastFM-360k user (artists 200..219)
+            (np.arange(200, 220, dtype=np.int32), np.ones(20, dtype=np.int32)),
+        ],
+        source_id=3,
+    )
+
+    deduped, dstats = pw3._dedup_cross_source_lastfm_users(
+        [
+            ("mlhd_plus_complete", mlhd_a, ["u_mlhd_0", "alice"]),
+            ("lfm_1b_zenodo", lfm1b_a, None),
+            ("lastfm_360k_zenodo", lfm360_a, ["ALICE", "", "u_360_unique"]),
+        ],
+        min_artists=10,
+        min_jaccard=0.65,
+    )
+    assert len(deduped["mlhd_plus_complete"][0]) - 1 == 2  # highest priority kept intact
+    assert len(deduped["lfm_1b_zenodo"][0]) - 1 == 1       # dup of MLHD+ dropped; unique kept
+    assert len(deduped["lastfm_360k_zenodo"][0]) - 1 == 1  # username dup + LFM-1b dup dropped; unique kept
+    assert dstats["dropped_by_username"] == 1
+    assert dstats["dropped_by_profile_jaccard"] == 2
+
+    # 2) `_load_library_db_blocklist` strictly read-only on synthetic library.db
+    lib_db = tmp_path / "library.db"
+    con = sqlite3.connect(lib_db)
+    try:
+        con.execute("CREATE TABLE tracks (artist TEXT, album_artist TEXT, norm_artist TEXT, title TEXT, norm_title TEXT)")
+        con.execute("INSERT INTO tracks VALUES ('ガレージ Band', 'Album Art', 'stale', 'Dance With Me', 'dance')")
+        con.execute("CREATE TABLE candidates (artist TEXT, norm_artist TEXT, title TEXT, norm_title TEXT)")
+        con.execute("INSERT INTO candidates VALUES ('Cand Artist', 'cand artist', 'Cand Song', 'cand song')")
+        con.execute("CREATE TABLE quodlibet_tracks (mb_artist_id TEXT, mb_track_id TEXT)")
+        con.execute("INSERT INTO quodlibet_tracks VALUES ('AMB-123', 'RMB-456')")
+        con.commit()
+    finally:
+        con.close()
+    la, lat, lamb, lrmb = pw3._load_library_db_blocklist(lib_db)
+    assert "ガレージ band" in la  # dakuten preserved from raw, NOT stale DB norm!
+    assert "album art" in la
+    assert "cand artist" in la
+    assert "ガレージ band|||dance with me" in lat  # bare `with` preserved!
+    assert "amb-123" in lamb and "rmb-456" in lrmb
+
+    # 3) `_load_catalog_index` re-normalizes stale DB norm_artist / norm_title using current `textnorm`
+    bench_dir = tmp_path / "mini_bench"
+    tracks = [
+        {
+            "track_id": 1,
+            "artist": "スピッツ",
+            "title": "Dance With Me",
+            "norm_artist": "スヒッツ",   # stale dakuten-stripped DB norm!
+            "norm_title": "dance",       # stale bare-with-stripped DB norm!
+            "recording_mbid": "rmb-1",
+            "artist_mbid": "amb-1",
+        },
+        {
+            "track_id": 2,
+            "artist": "Clean Act",
+            "title": "Normal Song",
+            "norm_artist": "clean act",
+            "norm_title": "normal song",
+            "recording_mbid": "rmb-2",
+            "artist_mbid": "amb-2",
+        },
+    ]
+    _make_mini_corpus_sqlite(bench_dir / "corpus.sqlite", tracks=tracks, users=["u1"])
+    (bench_dir / "embeddings_v2").mkdir(parents=True, exist_ok=True)
+    (bench_dir / "embeddings_v2" / "keys.json").write_text(
+        json.dumps(["track:1", "track:2"]), encoding="utf-8"
+    )
+    cat = pw3._load_catalog_index(bench_dir)
+    assert cat["n_renormalized_artists"] == 1
+    assert cat["n_renormalized_titles"] == 1
+    # Lookup succeeds with CURRENT `textnorm` strings (preserving dakuten & bare `with`)!
+    assert "スピッツ" in cat["art_to_id"]
+    assert ("スピッツ", "dance with me") in cat["at_to_idx"]
+    assert cat["at_to_idx"][("スピッツ", "dance with me")] == 0
+    # Artist integer ID ordering still aligns with `sorted({db_norm_artist})` for `external_lb_*.npz` compatibility!
+    assert cat["A"] == 2
+    assert cat["art_to_id"]["スピッツ"] == int(cat["track_artist_id"][0])

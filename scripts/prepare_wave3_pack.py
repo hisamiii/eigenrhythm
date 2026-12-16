@@ -46,7 +46,7 @@ if str(_REPO_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT / "src"))
 
 from eigenrhythm.bench.bench_1k_p6 import sample_stratified_1k_users  # noqa: E402
-from eigenrhythm.bench.fast_eval import load_fast_pack  # noqa: E402
+from eigenrhythm.bench.fast_eval import canonicalize_entity_artist_ids, load_fast_pack  # noqa: E402
 from eigenrhythm.model.phase8_wave2 import resolve_data_dir  # noqa: E402
 from eigenrhythm.textnorm import norm_artist, norm_title  # noqa: E402
 
@@ -166,6 +166,117 @@ def _download_with_fallback(
 # ---------------------------------------------------------------------------
 
 
+def _canonicalize_p6_track_artist_ids(
+    p6_dir: Path,
+    pack_track_artist_id: np.ndarray,
+) -> np.ndarray:
+    """Compute canonical entity artist IDs matching `bench_1k_p6.py` (`canonicalize_entity_artist_ids`)."""
+    keys = json.loads((p6_dir / "embeddings_v2" / "keys.json").read_text(encoding="utf-8"))
+    tid_to_idx = {int(k.split(":")[1]): i for i, k in enumerate(keys)}
+    N = len(keys)
+
+    con = _connect_ro(p6_dir / "corpus.sqlite")
+    try:
+        cols = {str(r[1]) for r in con.execute("PRAGMA table_info(catalog_tracks)")}
+        sel_cols = ["track_id", "artist_mbid"]
+        if "deezer_track_id" in cols:
+            sel_cols.append("deezer_track_id")
+        art_mbids: list[Any] = [None] * N
+        dz_tids: list[Any] = [None] * N
+        for r in con.execute(
+            f"SELECT {', '.join(sel_cols)} FROM catalog_tracks WHERE chunk_status='ok'"
+        ):
+            idx = tid_to_idx.get(int(r["track_id"]))
+            if idx is not None:
+                art_mbids[idx] = r["artist_mbid"]
+                if "deezer_track_id" in cols:
+                    dz_tids[idx] = r["deezer_track_id"]
+    finally:
+        con.close()
+
+    return canonicalize_entity_artist_ids(
+        np.asarray(pack_track_artist_id, dtype=np.int64),
+        artist_mbids=art_mbids,
+        deezer_track_ids=dz_tids,
+    )
+
+
+def _table_exists(con: sqlite3.Connection, name: str) -> bool:
+    row = con.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)
+    ).fetchone()
+    return row is not None
+
+
+def _load_library_db_blocklist(
+    lib_db: Path,
+) -> tuple[set[str], set[str], set[str], set[str]]:
+    """Read personal library/play/candidate artists & MBIDs strictly read-only from `library.db`."""
+    lib_artists: set[str] = set()
+    lib_artist_titles: set[str] = set()
+    lib_art_mbids: set[str] = set()
+    lib_rec_mbids: set[str] = set()
+
+    def _add(a_raw: Any, t_raw: Any, a_db: Any = None, t_db: Any = None) -> None:
+        na = norm_artist(str(a_raw or a_db or ""))
+        nt = norm_title(str(t_raw or t_db or ""))
+        if na:
+            lib_artists.add(na)
+        if na and nt:
+            lib_artist_titles.add(f"{na}|||{nt}")
+
+    con_lib = _connect_ro(lib_db)
+    try:
+        if _table_exists(con_lib, "tracks"):
+            cols = {str(r[1]) for r in con_lib.execute("PRAGMA table_info(tracks)")}
+            sel = ["artist", "norm_artist", "title", "norm_title"]
+            has_aa = "album_artist" in cols
+            if has_aa:
+                sel.append("album_artist")
+            for r in con_lib.execute(f"SELECT {', '.join(sel)} FROM tracks"):
+                _add(r["artist"], r["title"], r["norm_artist"], r["norm_title"])
+                if has_aa and r["album_artist"]:
+                    _add(r["album_artist"], r["title"], None, r["norm_title"])
+        if _table_exists(con_lib, "quodlibet_tracks"):
+            for r in con_lib.execute("SELECT mb_artist_id, mb_track_id FROM quodlibet_tracks"):
+                amb = (r["mb_artist_id"] or "").strip().lower()
+                rmb = (r["mb_track_id"] or "").strip().lower()
+                if amb:
+                    lib_art_mbids.add(amb)
+                if rmb:
+                    lib_rec_mbids.add(rmb)
+        for tbl in ("ytm_plays", "spotify_plays", "listenbrainz_listens", "candidates"):
+            if _table_exists(con_lib, tbl):
+                for r in con_lib.execute(f"SELECT artist, norm_artist, title, norm_title FROM {tbl}"):
+                    _add(r["artist"], r["title"], r["norm_artist"], r["norm_title"])
+        if _table_exists(con_lib, "lastfm_scrobbles"):
+            for r in con_lib.execute("SELECT artist, norm_artist, title, norm_title, mbid FROM lastfm_scrobbles"):
+                _add(r["artist"], r["title"], r["norm_artist"], r["norm_title"])
+                rmb = (r["mbid"] or "").strip().lower()
+                if rmb:
+                    lib_rec_mbids.add(rmb)
+        if _table_exists(con_lib, "lb_similar_artists"):
+            for r in con_lib.execute("SELECT ref_artist, sim_artist, ref_mbid, sim_mbid FROM lb_similar_artists"):
+                _add(r["ref_artist"], None)
+                _add(r["sim_artist"], None)
+                for m in (r["ref_mbid"], r["sim_mbid"]):
+                    if m and str(m).strip():
+                        lib_art_mbids.add(str(m).strip().lower())
+        if _table_exists(con_lib, "lb_similar_recordings"):
+            for r in con_lib.execute(
+                "SELECT ref_artist, ref_title, sim_artist, sim_title, ref_mbid, sim_mbid FROM lb_similar_recordings"
+            ):
+                _add(r["ref_artist"], r["ref_title"])
+                _add(r["sim_artist"], r["sim_title"])
+                for m in (r["ref_mbid"], r["sim_mbid"]):
+                    if m and str(m).strip():
+                        lib_rec_mbids.add(str(m).strip().lower())
+    finally:
+        con_lib.close()
+
+    return lib_artists, lib_artist_titles, lib_art_mbids, lib_rec_mbids
+
+
 def build_wave3_blocklist(data_dir: Path, out_path: Path) -> dict[str, Any]:
     """Build explicit zero-leakage blocklist strictly read-only from benchmark corpora.
 
@@ -197,21 +308,39 @@ def build_wave3_blocklist(data_dir: Path, out_path: Path) -> dict[str, Any]:
     finally:
         con_p6.close()
 
-    # (a2) bench_p6 1,000 held-out test user IDs (eval_orig_ids) + cross-check with ext_lb_train_40k.npz
+    # (a2) bench_p6 1,000 held-out test user IDs (eval_orig_ids) using canonical entity artist IDs
+    # matching `bench_1k_p6.py` (`canonicalize_entity_artist_ids` + `track_artist_id_override=arts`).
     pack = load_fast_pack(p6_dir / "fast_pack_p6f.npz")
     held_r6_indices = np.asarray(pack.held_r6_indices, dtype=np.int64)
+    canonical_p6_arts = _canonicalize_p6_track_artist_ids(p6_dir, pack.track_artist_id)
     _, eval_orig_ids, _ = sample_stratified_1k_users(
-        p6_dir / "external_lb_100k.npz", held_r6_indices, seed=2026
+        p6_dir / "external_lb_100k.npz",
+        held_r6_indices,
+        seed=2026,
+        track_artist_id_override=canonical_p6_arts,
     )
     eval_ids_sorted = sorted(int(x) for x in eval_orig_ids.tolist())
     assert len(eval_ids_sorted) == 1000, f"expected 1000 p6 eval users, got {len(eval_ids_sorted)}"
 
     ext_40k_path = p6_dir / "bench_1k_cache" / "ext_lb_train_40k.npz"
-    with np.load(ext_40k_path, allow_pickle=False) as d40:
-        cached_eval_ids = sorted(int(x) for x in np.asarray(d40["eval_orig_ids"]).tolist())
-        cached_train_ids = set(int(x) for x in np.asarray(d40["train_orig_ids"]).tolist())
-    assert cached_eval_ids == eval_ids_sorted, "eval_orig_ids mismatch with ext_lb_train_40k.npz"
-    assert cached_train_ids.isdisjoint(eval_ids_sorted), "eval_orig_ids leaked into train_orig_ids"
+    ext_40k_matches_canonical = False
+    if ext_40k_path.exists():
+        with np.load(ext_40k_path, allow_pickle=False) as d40:
+            cached_eval_ids = sorted(int(x) for x in np.asarray(d40["eval_orig_ids"]).tolist())
+            cached_train_ids = set(int(x) for x in np.asarray(d40["train_orig_ids"]).tolist())
+        if cached_eval_ids == eval_ids_sorted:
+            assert cached_train_ids.isdisjoint(eval_ids_sorted), (
+                "eval_orig_ids leaked into train_orig_ids"
+            )
+            ext_40k_matches_canonical = True
+        else:
+            overlap_cnt = len(set(cached_eval_ids) & set(eval_ids_sorted))
+            log.warning(
+                "ext_lb_train_40k.npz eval_orig_ids (%d overlap with canonical 1k) is stale "
+                "relative to canonical entity artist IDs; using canonical eval_orig_ids as "
+                "authoritative blocklist",
+                overlap_cnt,
+            )
 
     # (c) bench_p6 held_r6 tracks AND artists (strictly via keys.json index mapping)
     p6_keys = json.loads((p6_dir / "embeddings_v2" / "keys.json").read_text(encoding="utf-8"))
@@ -222,8 +351,8 @@ def build_wave3_blocklist(data_dir: Path, out_path: Path) -> dict[str, Any]:
     for idx in held_r6_indices.tolist():
         tid = int(p6_keys[int(idx)].split(":")[1])
         m = p6_tracks_by_tid[tid]
-        na = norm_artist(str(m["norm_artist"] or m["artist"] or ""))
-        nt = norm_title(str(m["norm_title"] or m["title"] or ""))
+        na = norm_artist(str(m["artist"] or m["norm_artist"] or ""))
+        nt = norm_title(str(m["title"] or m["norm_title"] or ""))
         if na:
             r6_artists.add(na)
         if na and nt:
@@ -252,8 +381,8 @@ def build_wave3_blocklist(data_dir: Path, out_path: Path) -> dict[str, Any]:
         for r in con_ug.execute(
             "SELECT norm_artist, norm_title, artist, title, recording_mbid, artist_mbid FROM catalog_tracks"
         ):
-            na = norm_artist(str(r["norm_artist"] or r["artist"] or ""))
-            nt = norm_title(str(r["norm_title"] or r["title"] or ""))
+            na = norm_artist(str(r["artist"] or r["norm_artist"] or ""))
+            nt = norm_title(str(r["title"] or r["norm_title"] or ""))
             if na:
                 ug1k_artists.add(na)
             if na and nt:
@@ -269,16 +398,31 @@ def build_wave3_blocklist(data_dir: Path, out_path: Path) -> dict[str, Any]:
 
     assert len(ug1k_eval_users) == 1000, f"expected 1000 ug1k eval users, got {len(ug1k_eval_users)}"
 
-    # Combined audio-distillation blocklist (strict union of ug1k catalog artists + p6 held_r6 artists/tracks)
-    audio_blocked_artists = sorted(ug1k_artists | r6_artists)
-    audio_blocked_artist_titles = sorted(ug1k_artist_titles | r6_artist_titles)
-    audio_blocked_art_mbids = sorted(ug1k_art_mbids | r6_art_mbids)
-    audio_blocked_rec_mbids = sorted(ug1k_rec_mbids | r6_rec_mbids)
+    # (e) Personal library.db (strictly read-only, if present) matching prepare_wave3_vocal_boost.py
+    lib_db_path = data_dir / "library.db"
+    lib_artists: set[str] = set()
+    lib_artist_titles: set[str] = set()
+    lib_art_mbids: set[str] = set()
+    lib_rec_mbids: set[str] = set()
+    library_db_included = False
+    if lib_db_path.exists():
+        lib_artists, lib_artist_titles, lib_art_mbids, lib_rec_mbids = _load_library_db_blocklist(
+            lib_db_path
+        )
+        library_db_included = True
+
+    # Combined audio-distillation blocklist (strict union of ug1k catalog + p6 held_r6 + personal library.db)
+    audio_blocked_artists = sorted(ug1k_artists | r6_artists | lib_artists)
+    audio_blocked_artist_titles = sorted(ug1k_artist_titles | r6_artist_titles | lib_artist_titles)
+    audio_blocked_art_mbids = sorted(ug1k_art_mbids | r6_art_mbids | lib_art_mbids)
+    audio_blocked_rec_mbids = sorted(ug1k_rec_mbids | r6_rec_mbids | lib_rec_mbids)
     lb_blocked_usernames = sorted(set(p6_corpus_users) | set(ug1k_eval_users))
 
     payload: dict[str, Any] = {
-        "schema_version": "wave3_blocklist_v1",
+        "schema_version": "wave3_blocklist_v2",
         "built_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "ext_40k_cache_matches_canonical": ext_40k_matches_canonical,
+        "library_db_included": library_db_included,
         "counts": {
             "p6_corpus_usernames": len(p6_corpus_users),
             "p6_eval_1k_orig_ids": len(eval_ids_sorted),
@@ -289,6 +433,8 @@ def build_wave3_blocklist(data_dir: Path, out_path: Path) -> dict[str, Any]:
             "p6_held_r6_artists": len(r6_artists),
             "ug1k_catalog_artists": len(ug1k_artists),
             "ug1k_catalog_artist_titles": len(ug1k_artist_titles),
+            "library_db_artists": len(lib_artists),
+            "library_db_artist_titles": len(lib_artist_titles),
             "audio_blocked_artists_union": len(audio_blocked_artists),
             "audio_blocked_artist_titles_union": len(audio_blocked_artist_titles),
         },
@@ -296,6 +442,7 @@ def build_wave3_blocklist(data_dir: Path, out_path: Path) -> dict[str, Any]:
             "p6_corpus_usernames": _sha256_sorted_strings(p6_corpus_users),
             "p6_eval_1k_orig_ids": _sha256_sorted_strings([str(x) for x in eval_ids_sorted]),
             "ug1k_eval_1k_usernames": _sha256_sorted_strings(ug1k_eval_users),
+            "library_db_artists": _sha256_sorted_strings(sorted(lib_artists)),
             "audio_blocked_artists": _sha256_sorted_strings(audio_blocked_artists),
             "audio_blocked_artist_titles": _sha256_sorted_strings(audio_blocked_artist_titles),
         },
@@ -307,6 +454,8 @@ def build_wave3_blocklist(data_dir: Path, out_path: Path) -> dict[str, Any]:
         "p6_held_r6_artist_titles": sorted(r6_artist_titles),
         "ug1k_catalog_artists": sorted(ug1k_artists),
         "ug1k_catalog_artist_titles": sorted(ug1k_artist_titles),
+        "library_db_artists": sorted(lib_artists),
+        "library_db_artist_titles": sorted(lib_artist_titles),
         "audio_blocked_artists": audio_blocked_artists,
         "audio_blocked_artist_titles": audio_blocked_artist_titles,
         "audio_blocked_art_mbids": audio_blocked_art_mbids,
@@ -356,6 +505,10 @@ def load_blocklist_sets(blocklist_path: Path) -> dict[str, set]:
         "p6_held_r6_artists": set(bl["p6_held_r6_artists"]),
         "p6_held_r6_artist_titles": set(bl["p6_held_r6_artist_titles"]),
         "ug1k_catalog_artists": set(bl["ug1k_catalog_artists"]),
+        "library_db_artists": set(bl.get("library_db_artists", [])),
+        "audio_blocked_art_mbids": {str(x).strip().lower() for x in bl.get("audio_blocked_art_mbids", []) if x},
+        "audio_blocked_rec_mbids": {str(x).strip().lower() for x in bl.get("audio_blocked_rec_mbids", []) if x},
+        "audio_blocked_itunes_artist_ids": {int(x) for x in bl.get("audio_blocked_itunes_artist_ids", [])},
     }
 
 
@@ -411,34 +564,58 @@ def _load_catalog_index(bench_dir: Path) -> dict[str, Any]:
     assert all(m is not None for m in cat_meta), f"catalog metadata mismatch in {bench_dir}"
     meta_list: list[dict[str, Any]] = [m for m in cat_meta if m is not None]
 
-    # Exact artist ID ordering matching existing external_lb_*.npz (`sorted({norm_artist})`)
-    uniq_artists = sorted({str(m["norm_artist"]) for m in meta_list})
-    art_to_id = {a: i for i, a in enumerate(uniq_artists)}
-    track_artist_id = np.array([art_to_id[str(m["norm_artist"])] for m in meta_list], dtype=np.int32)
+    # Preserve exact artist ID integer ordering matching existing external_lb_*.npz (`sorted({db_norm_artist})`)
+    # while indexing string lookup tables (`art_to_id`, `at_to_idx`) using CURRENT `textnorm` on raw columns!
+    uniq_db_artists = sorted({str(m["norm_artist"]) for m in meta_list})
+    db_art_to_id = {a: i for i, a in enumerate(uniq_db_artists)}
+    track_artist_id = np.array([db_art_to_id[str(m["norm_artist"])] for m in meta_list], dtype=np.int32)
 
+    art_to_id: dict[str, int] = {}
     rec_mbid_to_idx: dict[str, int] = {}
     art_mbid_to_aid: dict[str, int] = {}
     at_to_idx: dict[tuple[str, str], int] = {}
+    n_renorm_artists = 0
+    n_renorm_titles = 0
     for idx, m in enumerate(meta_list):
-        na = str(m["norm_artist"])
-        nt = str(m["norm_title"])
-        aid = art_to_id[na]
-        at_to_idx.setdefault((na, nt), idx)
+        db_na = str(m["norm_artist"])
+        db_nt = str(m["norm_title"])
+        cur_na = norm_artist(str(m.get("artist") or db_na or ""))
+        cur_nt = norm_title(str(m.get("title") or db_nt or ""))
+        if cur_na and cur_na != db_na:
+            n_renorm_artists += 1
+        if cur_nt and cur_nt != db_nt:
+            n_renorm_titles += 1
+        aid = db_art_to_id[db_na]
+        if cur_na:
+            art_to_id.setdefault(cur_na, aid)
+        if cur_na and cur_nt:
+            at_to_idx.setdefault((cur_na, cur_nt), idx)
         rmb = (m.get("recording_mbid") or "").strip().lower()
         if rmb:
             rec_mbid_to_idx.setdefault(rmb, idx)
         amb = (m.get("artist_mbid") or "").strip().lower()
         if amb:
             art_mbid_to_aid.setdefault(amb, aid)
+    # Secondary fallback for legacy DB strings that did not collide with a freshly normalized key
+    for idx, m in enumerate(meta_list):
+        db_na = str(m["norm_artist"])
+        db_nt = str(m["norm_title"])
+        aid = db_art_to_id[db_na]
+        if db_na:
+            art_to_id.setdefault(db_na, aid)
+        if db_na and db_nt:
+            at_to_idx.setdefault((db_na, db_nt), idx)
 
     return {
         "N": N,
-        "A": len(uniq_artists),
+        "A": len(uniq_db_artists),
         "art_to_id": art_to_id,
         "art_mbid_to_aid": art_mbid_to_aid,
         "rec_mbid_to_idx": rec_mbid_to_idx,
         "at_to_idx": at_to_idx,
         "track_artist_id": track_artist_id,
+        "n_renormalized_artists": n_renorm_artists,
+        "n_renormalized_titles": n_renorm_titles,
     }
 
 
@@ -468,6 +645,403 @@ def _csr_from_rows(
     flat_cnt = np.concatenate(cnts_list).astype(np.int32, copy=False)
     src = np.full(U, int(source_id), dtype=np.int8)
     return ptrs, flat_idx, flat_cnt, src
+
+
+def _filter_csr_rows(
+    ptr: np.ndarray,
+    idx: np.ndarray,
+    cnt: np.ndarray,
+    src: np.ndarray,
+    drop_rows: set[int],
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Return a CSR block with every row index in `drop_rows` removed."""
+    U = max(0, len(ptr) - 1)
+    if not drop_rows or U == 0:
+        return ptr, idx, cnt, src
+    keep_rows = [u for u in range(U) if u not in drop_rows]
+    if len(keep_rows) == U:
+        return ptr, idx, cnt, src
+    new_ptr = np.zeros(len(keep_rows) + 1, dtype=np.int64)
+    idx_chunks: list[np.ndarray] = []
+    cnt_chunks: list[np.ndarray] = []
+    for i, u in enumerate(keep_rows):
+        p0, p1 = int(ptr[u]), int(ptr[u + 1])
+        idx_chunks.append(idx[p0:p1])
+        cnt_chunks.append(cnt[p0:p1])
+        new_ptr[i + 1] = new_ptr[i] + (p1 - p0)
+    new_idx = np.concatenate(idx_chunks).astype(np.int32, copy=False) if idx_chunks else np.zeros(0, dtype=np.int32)
+    new_cnt = np.concatenate(cnt_chunks).astype(np.int32, copy=False) if cnt_chunks else np.zeros(0, dtype=np.int32)
+    new_src = src[np.asarray(keep_rows, dtype=np.int64)] if len(keep_rows) > 0 else np.zeros(0, dtype=np.int8)
+    return new_ptr, new_idx, new_cnt, new_src
+
+
+def _build_clean_p6_track_csr_from_external_lb(
+    ext_100k_path: Path,
+    eval_orig_ids: set[int] | np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, dict[str, Any]]:
+    """Derive clean p6 source-0 track CSR strictly in memory from `external_lb_100k.npz`.
+
+    Strips all `eval_orig_ids` AND bit-identical mirror accounts without mutating `data/bench_p6/`.
+    """
+    with np.load(ext_100k_path, allow_pickle=False) as d:
+        t_ptr = np.asarray(d["t_ptr"], dtype=np.int64)
+        t_idx = np.asarray(d["t_idx"], dtype=np.int32)
+        t_cnt = np.asarray(d["t_cnt"], dtype=np.int32)
+        arts = np.asarray(d["track_artist_id"], dtype=np.int32)
+        orig_meta = json.loads(bytes(d["meta_json"]).decode("utf-8"))
+
+    U_ext = max(0, len(t_ptr) - 1)
+    eval_set = {int(x) for x in (eval_orig_ids.tolist() if isinstance(eval_orig_ids, np.ndarray) else eval_orig_ids)}
+
+    def _user_fp(u: int) -> bytes:
+        p0, p1 = int(t_ptr[u]), int(t_ptr[u + 1])
+        if p1 <= p0:
+            return b""
+        ix = t_idx[p0:p1]
+        ct = t_cnt[p0:p1]
+        order = np.argsort(ix, kind="mergesort")
+        h = hashlib.blake2b(digest_size=16)
+        h.update(np.ascontiguousarray(ix[order], dtype=np.int32).tobytes())
+        h.update(np.ascontiguousarray(ct[order], dtype=np.int32).tobytes())
+        return h.digest()
+
+    eval_fps = {fp for u in eval_set if 0 <= u < U_ext and (fp := _user_fp(u))}
+    drop_rows = set(eval_set)
+    n_mirrors = 0
+    for u in range(U_ext):
+        if u in drop_rows:
+            continue
+        fp = _user_fp(u)
+        if fp and fp in eval_fps:
+            drop_rows.add(u)
+            n_mirrors += 1
+
+    train_orig_ids = np.asarray([u for u in range(U_ext) if u not in drop_rows], dtype=np.int64)
+    eval_sorted = np.asarray(sorted(eval_set), dtype=np.int64)
+    src_all = np.zeros(U_ext, dtype=np.int8)
+    new_ptr, new_idx, new_cnt, _ = _filter_csr_rows(t_ptr, t_idx, t_cnt, src_all, drop_rows)
+    meta = {
+        "source_ext_npz": ext_100k_path.name,
+        "derived_in_memory_canonical": True,
+        "excluded_corpus_users": int(orig_meta.get("excluded_corpus_users", 0)),
+        "excluded_eval_1k_users": len(eval_set),
+        "excluded_mirror_accounts": n_mirrors,
+        "n_train_track_users": int(len(train_orig_ids)),
+        "n_train_interactions": int(len(new_idx)),
+        "zero_overlap_verified": True,
+    }
+    return new_ptr, new_idx, new_cnt, arts, train_orig_ids, eval_sorted, meta
+
+
+def _find_behavioral_eval_matches_in_csr(
+    ptr: np.ndarray,
+    idx: np.ndarray,
+    cnt: np.ndarray,
+    eval_profiles: dict[str, dict[int, int]],
+    shared_items: set[int],
+    *,
+    usernames: list[str] | np.ndarray | None = None,
+    blocked_usernames: set[str] | None = None,
+    min_shared_items: int = 3,
+    min_jaccard: float = 0.75,
+    min_exact_counts: int = 3,
+) -> tuple[set[int], dict[str, Any]]:
+    """Detect held-out eval users inside an anonymized or named CSR matrix.
+
+    Matches via:
+      1) normalized username overlap when `usernames` and `blocked_usernames` are available;
+      2) behavioral playcount signature matching restricted to `shared_items`:
+         `overlap >= min_shared_items`, `jaccard >= min_jaccard`, and
+         `exact_playcount_matches >= min_exact_counts`.
+    """
+    U = max(0, len(ptr) - 1)
+    matched_rows: set[int] = set()
+    matched_by_username = 0
+    matched_by_behavior = 0
+    matched_eval_keys: set[str] = set()
+
+    if usernames is not None and blocked_usernames:
+        for r in range(min(U, len(usernames))):
+            un = str(usernames[r]).strip().lower()
+            if un and un in blocked_usernames:
+                matched_rows.add(r)
+                matched_by_username += 1
+                matched_eval_keys.add(un)
+
+    if eval_profiles and shared_items and U > 0:
+        inv: dict[int, list[int]] = defaultdict(list)
+        plist: list[tuple[str, dict[int, int]]] = []
+        for ek, prof in eval_profiles.items():
+            sh_prof = {int(it): int(vc) for it, vc in prof.items() if int(it) in shared_items}
+            if len(sh_prof) >= min_shared_items:
+                pi = len(plist)
+                plist.append((str(ek), sh_prof))
+                for it in sh_prof:
+                    inv[it].append(pi)
+
+        if plist:
+            for r in range(U):
+                if r in matched_rows:
+                    continue
+                p0, p1 = int(ptr[r]), int(ptr[r + 1])
+                r_sh: dict[int, int] = {}
+                ov: dict[int, int] = defaultdict(int)
+                for j in range(p0, p1):
+                    it = int(idx[j])
+                    if it in shared_items:
+                        r_sh[it] = int(cnt[j])
+                        for pi in inv.get(it, ()):
+                            ov[pi] += 1
+                if len(r_sh) < min_shared_items:
+                    continue
+                for pi, c_ov in ov.items():
+                    if c_ov < min_shared_items:
+                        continue
+                    ek, ed = plist[pi]
+                    union = len(ed) + len(r_sh) - c_ov
+                    jac = c_ov / float(max(union, 1))
+                    if jac < min_jaccard:
+                        continue
+                    exact = sum(1 for it, vc in r_sh.items() if ed.get(it, -1) == vc)
+                    if exact >= min_exact_counts:
+                        matched_rows.add(r)
+                        matched_by_behavior += 1
+                        matched_eval_keys.add(ek)
+                        break
+
+    return matched_rows, {
+        "rows_scanned": U,
+        "matched_rows": len(matched_rows),
+        "matched_by_username": matched_by_username,
+        "matched_by_behavior": matched_by_behavior,
+        "unique_eval_users_matched": len(matched_eval_keys),
+    }
+
+
+def _load_ug1k_eval_profiles_in_p6_space(
+    ug_dir: Path,
+    p6_cat: dict[str, Any],
+) -> tuple[dict[str, dict[int, int]], set[int], dict[str, dict[int, int]], set[int]]:
+    """Project `ug1k` eval users' `user_listens` into `p6` track and artist index spaces (read-only)."""
+    ug_db = ug_dir / "corpus.sqlite"
+    if not ug_db.exists():
+        return {}, set(), {}, set()
+
+    con = _connect_ro(ug_db)
+    try:
+        tables = {str(r[0]) for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if "catalog_tracks" not in tables or "user_listens" not in tables:
+            return {}, set(), {}, set()
+
+        ug_tid_to_p6_t: dict[int, int] = {}
+        ug_tid_to_p6_a: dict[int, int] = {}
+        for r in con.execute(
+            "SELECT track_id, artist, title, norm_artist, norm_title, recording_mbid, artist_mbid "
+            "FROM catalog_tracks"
+        ):
+            tid = int(r["track_id"])
+            rmb = (r["recording_mbid"] or "").strip().lower()
+            na = norm_artist(str(r["artist"] or r["norm_artist"] or ""))
+            nt = norm_title(str(r["title"] or r["norm_title"] or ""))
+            p6_i = p6_cat["rec_mbid_to_idx"].get(rmb) if rmb else None
+            if p6_i is None and na and nt:
+                p6_i = p6_cat["at_to_idx"].get((na, nt))
+            if p6_i is not None:
+                ug_tid_to_p6_t[tid] = p6_i
+            amb = (r["artist_mbid"] or "").strip().lower()
+            p6_a = p6_cat["art_mbid_to_aid"].get(amb) if amb else None
+            if p6_a is None and na:
+                p6_a = p6_cat["art_to_id"].get(na)
+            if p6_a is not None:
+                ug_tid_to_p6_a[tid] = p6_a
+
+        ug_t_profs: dict[str, dict[int, int]] = defaultdict(lambda: defaultdict(int))
+        ug_a_profs: dict[str, dict[int, int]] = defaultdict(lambda: defaultdict(int))
+        for r in con.execute("SELECT user_name, track_id, COUNT(*) AS c FROM user_listens GROUP BY user_name, track_id"):
+            un = str(r["user_name"]).strip().lower()
+            tid = int(r["track_id"])
+            c = int(r["c"])
+            if tid in ug_tid_to_p6_t:
+                ug_t_profs[un][ug_tid_to_p6_t[tid]] += c
+            if tid in ug_tid_to_p6_a:
+                ug_a_profs[un][ug_tid_to_p6_a[tid]] += c
+    finally:
+        con.close()
+
+    return (
+        {k: dict(v) for k, v in ug_t_profs.items()},
+        set(ug_tid_to_p6_t.values()),
+        {k: dict(v) for k, v in ug_a_profs.items()},
+        set(ug_tid_to_p6_a.values()),
+    )
+
+
+def _load_p6_eval_profiles_in_ug1k_space(
+    p6_dir: Path,
+    p6_eval_ids: set[int] | np.ndarray,
+    ug_cat: dict[str, Any],
+    *,
+    p6_eval_a_rows: set[int] | None = None,
+) -> tuple[dict[str, dict[int, int]], set[int], dict[str, dict[int, int]], set[int]]:
+    """Project `p6` eval 1k + corpus users into `ug1k` track and artist index spaces (read-only)."""
+    p6_db = p6_dir / "corpus.sqlite"
+    keys_p = p6_dir / "embeddings_v2" / "keys.json"
+    ext_100k_p = p6_dir / "external_lb_100k.npz"
+    if not p6_db.exists() or not keys_p.exists():
+        return {}, set(), {}, set()
+
+    keys = json.loads(keys_p.read_text(encoding="utf-8"))
+    tid_to_p6_idx = {int(k.split(":")[1]): i for i, k in enumerate(keys)}
+
+    p6_idx_to_ug_t: dict[int, int] = {}
+    p6_aid_to_ug_a: dict[int, int] = {}
+    p6_tid_to_ug_t: dict[int, int] = {}
+    p6_t_profs: dict[str, dict[int, int]] = defaultdict(lambda: defaultdict(int))
+    p6_a_profs: dict[str, dict[int, int]] = defaultdict(lambda: defaultdict(int))
+
+    con = _connect_ro(p6_db)
+    try:
+        rows = list(
+            con.execute(
+                "SELECT track_id, artist, title, norm_artist, norm_title, recording_mbid, artist_mbid "
+                "FROM catalog_tracks WHERE chunk_status='ok'"
+            )
+        )
+        uniq_db_a = sorted({str(r["norm_artist"]) for r in rows if int(r["track_id"]) in tid_to_p6_idx})
+        db_a2id = {a: i for i, a in enumerate(uniq_db_a)}
+        for r in rows:
+            tid = int(r["track_id"])
+            p6_i = tid_to_p6_idx.get(tid)
+            if p6_i is None:
+                continue
+            rmb = (r["recording_mbid"] or "").strip().lower()
+            na = norm_artist(str(r["artist"] or r["norm_artist"] or ""))
+            nt = norm_title(str(r["title"] or r["norm_title"] or ""))
+            ug_i = ug_cat["rec_mbid_to_idx"].get(rmb) if rmb else None
+            if ug_i is None and na and nt:
+                ug_i = ug_cat["at_to_idx"].get((na, nt))
+            if ug_i is not None:
+                p6_idx_to_ug_t[p6_i] = ug_i
+                p6_tid_to_ug_t[tid] = ug_i
+            p6_aid = db_a2id[str(r["norm_artist"])]
+            amb = (r["artist_mbid"] or "").strip().lower()
+            ug_a = ug_cat["art_mbid_to_aid"].get(amb) if amb else None
+            if ug_a is None and na:
+                ug_a = ug_cat["art_to_id"].get(na)
+            if ug_a is not None:
+                p6_aid_to_ug_a.setdefault(p6_aid, ug_a)
+
+        tables = {str(r[0]) for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if "user_listens" in tables and p6_tid_to_ug_t:
+            for r in con.execute(
+                "SELECT user_name, track_id, COUNT(*) AS c FROM user_listens GROUP BY user_name, track_id"
+            ):
+                tid = int(r["track_id"])
+                if tid in p6_tid_to_ug_t:
+                    un = f"p6_corpus:{str(r['user_name']).strip().lower()}"
+                    p6_t_profs[un][p6_tid_to_ug_t[tid]] += int(r["c"])
+    finally:
+        con.close()
+
+    eval_set = sorted(
+        {int(x) for x in (p6_eval_ids.tolist() if isinstance(p6_eval_ids, np.ndarray) else p6_eval_ids)}
+    )
+    if ext_100k_p.exists() and eval_set:
+        with np.load(ext_100k_p, allow_pickle=False) as d100:
+            t_ptr = np.asarray(d100["t_ptr"], dtype=np.int64)
+            t_idx = np.asarray(d100["t_idx"], dtype=np.int32)
+            t_cnt = np.asarray(d100["t_cnt"], dtype=np.int32)
+            U_t = max(0, len(t_ptr) - 1)
+            for u in eval_set:
+                if not (0 <= u < U_t):
+                    continue
+                p0, p1 = int(t_ptr[u]), int(t_ptr[u + 1])
+                ek = f"p6_eval:{u}"
+                for ti, vc in zip(t_idx[p0:p1].tolist(), t_cnt[p0:p1].tolist()):
+                    ug_i = p6_idx_to_ug_t.get(int(ti))
+                    if ug_i is not None:
+                        p6_t_profs[ek][ug_i] += int(vc)
+            if p6_eval_a_rows and "a_ptr" in d100:
+                a_ptr = np.asarray(d100["a_ptr"], dtype=np.int64)
+                a_idx = np.asarray(d100["a_idx"], dtype=np.int32)
+                a_cnt = np.asarray(d100["a_cnt"], dtype=np.int32)
+                U_a = max(0, len(a_ptr) - 1)
+                for au in sorted(p6_eval_a_rows):
+                    if not (0 <= au < U_a):
+                        continue
+                    p0, p1 = int(a_ptr[au]), int(a_ptr[au + 1])
+                    ek = f"p6_eval_a:{au}"
+                    for ai, vc in zip(a_idx[p0:p1].tolist(), a_cnt[p0:p1].tolist()):
+                        ug_a = p6_aid_to_ug_a.get(int(ai))
+                        if ug_a is not None:
+                            p6_a_profs[ek][ug_a] += int(vc)
+
+    return (
+        {k: dict(v) for k, v in p6_t_profs.items()},
+        set(p6_idx_to_ug_t.values()),
+        {k: dict(v) for k, v in p6_a_profs.items()},
+        set(p6_aid_to_ug_a.values()),
+    )
+
+
+def _strip_matching_artist_rows_for_dropped_track_rows(
+    t_ptr: np.ndarray,
+    t_idx: np.ndarray,
+    t_cnt: np.ndarray,
+    track_artist_id: np.ndarray,
+    dropped_t_rows: set[int],
+    a_ptr: np.ndarray,
+    a_idx: np.ndarray,
+    a_cnt: np.ndarray,
+) -> set[int]:
+    """Identify `a_ptr` artist rows corresponding to `dropped_t_rows` via dominance + Jaccard."""
+    if not dropped_t_rows:
+        return set()
+    U_a = max(0, len(a_ptr) - 1)
+    if U_a == 0:
+        return set()
+
+    inv_a: dict[int, list[int]] = defaultdict(list)
+    tm_list: list[dict[int, int]] = []
+    for u in sorted(dropped_t_rows):
+        p0, p1 = int(t_ptr[u]), int(t_ptr[u + 1])
+        am: dict[int, int] = {}
+        for ti, vc in zip(t_idx[p0:p1].tolist(), t_cnt[p0:p1].tolist()):
+            ai = int(track_artist_id[int(ti)])
+            am[ai] = am.get(ai, 0) + int(vc)
+        if len(am) >= 2:
+            qi = len(tm_list)
+            tm_list.append(am)
+            for ai in am:
+                inv_a[ai].append(qi)
+
+    if not tm_list:
+        return set()
+
+    best_for_q: dict[int, tuple[float, int]] = {}
+    for au in range(U_a):
+        p0, p1 = int(a_ptr[au]), int(a_ptr[au + 1])
+        row_a = dict(zip(a_idx[p0:p1].tolist(), a_cnt[p0:p1].tolist()))
+        ov: dict[int, int] = defaultdict(int)
+        for ai in row_a:
+            for qi in inv_a.get(ai, ()):
+                ov[qi] += 1
+        for qi, c_ov in ov.items():
+            tm = tm_list[qi]
+            if c_ov < len(tm):
+                continue
+            if not all(row_a.get(ai, 0) >= vc for ai, vc in tm.items()):
+                continue
+            union = len(row_a)
+            jac = len(tm) / float(max(union, 1))
+            exact = sum(1 for ai, vc in tm.items() if row_a.get(ai, 0) == vc)
+            score = jac + 0.5 * (exact / float(len(tm)))
+            if jac >= 0.40 or (len(tm) >= 4 and exact >= 3):
+                prev = best_for_q.get(qi)
+                if prev is None or score > prev[0]:
+                    best_for_q[qi] = (score, au)
+
+    return {au for _, au in best_for_q.values()}
 
 
 def _concat_csr_blocks(
@@ -648,33 +1222,52 @@ def _extract_clean_p6_artist_csr_from_external_lb(
             tm = _t_art_map(u)
             if not tm:
                 raise RuntimeError(f"eval_orig_id={u} has empty track-artist map in external_lb_100k.npz")
-            scored: list[tuple[float, int, int, int]] = []
-            for au in range(a_lo + 1, a_hi):
-                am = a_maps[au]
-                ok = sum(1 for a, tc in tm.items() if am.get(a, 0) >= tc)
-                frac = ok / float(len(tm))
-                if frac >= 0.70:
-                    scored.append((frac, ok, -len(am), au))
-            # Always also check widened proportional window whenever no exact 100% match was found
-            # inside `(a_lo, a_hi)` (guards against any noisy anchor hiding the true row below `a_lo`).
-            if not scored or max(s[0] for s in scored) < 1.0:
-                est = int(round(u * ratio))
-                seen_au = {s[3] for s in scored}
-                for au in range(max(0, est - 600), min(U_a, est + 600)):
-                    if au in seen_au:
-                        continue
+            tm_keys = set(tm.keys())
+            min_ok = 2 if len(tm) >= 2 else 1
+
+            def _score_bracket(lo_au: int, hi_au: int) -> list[tuple[float, float, float, int, int, int]]:
+                cands: list[tuple[float, float, float, int, int, int]] = []
+                for au in range(max(0, lo_au), min(U_a, hi_au)):
                     am = a_maps[au]
+                    if not am:
+                        continue
                     ok = sum(1 for a, tc in tm.items() if am.get(a, 0) >= tc)
+                    if ok < min_ok:
+                        continue
                     frac = ok / float(len(tm))
-                    if frac >= 0.70:
-                        scored.append((frac, ok, -len(am), au))
+                    if frac < 0.50:
+                        continue
+                    exact = sum(1 for a, tc in tm.items() if am.get(a, 0) == tc)
+                    union = len(tm_keys | am.keys())
+                    jac = ok / float(max(union, 1))
+                    excess = max(0, len(am) - len(tm))
+                    # Symmetric Jaccard + exact-count bonus prevents unrelated mega-users from
+                    # outranking true in-bracket MBID-variant users whose recall is < 1.0.
+                    combined = frac + 0.60 * jac + 0.25 * (exact / float(len(tm)))
+                    cands.append((combined, frac, jac, exact, -excess, au))
+                return cands
+
+            # Strictly search inside the monotonic anchor bracket `(a_lo, a_hi)` first.
+            # Never blindly widen to `[est-600, est+600]` when an in-bracket match exists!
+            scored = _score_bracket(a_lo + 1, a_hi)
+            # Only if the strict bracket has zero valid candidates (e.g. a noisy adjacent anchor),
+            # widen strictly to the neighboring anchor bracket `(prev_a_lo, next_a_hi)`.
+            if not scored:
+                prev_a_lo = clean_anchors[max(0, idx - 1)][1]
+                next_a_hi = clean_anchors[min(len(clean_anchors) - 1, idx + 2)][1]
+                scored = _score_bracket(prev_a_lo + 1, next_a_hi)
             if not scored:
                 raise RuntimeError(
                     f"ZERO-LEAKAGE ABORT: failed to locate eval_orig_id={u} inside external_lb_100k.npz a_ptr!"
                 )
             scored.sort(reverse=True)
-            best_f = scored[0][0]
-            au_cands = [s[3] for s in scored if s[0] >= max(0.85, best_f - 0.05) or s[3] == scored[0][3]]
+            best_score, best_f = scored[0][0], scored[0][1]
+            au_cands = [
+                s[5]
+                for s in scored
+                if s[5] == scored[0][5]
+                or (s[0] >= best_score - 0.05 and s[1] >= max(0.70, best_f - 0.05))
+            ]
         if len(au_cands) == 1:
             n_exact1 += 1
         else:
@@ -703,6 +1296,7 @@ def _extract_clean_p6_artist_csr_from_external_lb(
         "total_a_users": U_a,
         "kept_a_users": len(keep_rows),
         "dropped_eval_a_rows": len(dropped_a_rows),
+        "dropped_eval_a_row_ids": sorted(dropped_a_rows),
         "eval_users_requested": len(eval_sorted),
         "eval_exact1_matches": n_exact1,
         "eval_conservative_multi_drops": n_multi,
@@ -1154,6 +1748,131 @@ def _harvest_mlhd_plus(
     }
 
 
+def _dedup_cross_source_lastfm_users(
+    source_blocks: list[
+        tuple[str, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray], list[str] | None]
+    ],
+    *,
+    min_artists: int = 10,
+    min_jaccard: float = 0.65,
+    n_hashes: int = 80,
+    n_bands: int = 20,
+    seed: int = 20260417,
+) -> tuple[dict[str, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]], dict[str, Any]]:
+    """Deduplicate overlapping Last.fm users across `MLHD+` / `LFM-1b` / `LastFM-360k`.
+
+    Processes `source_blocks` in retention priority order:
+      1) Exact normalized username dedup when usernames are supplied.
+      2) MinHash LSH (`n_bands x rows_per_band`) candidate retrieval + exact artist-set Jaccard
+         verification (`|A ∩ B| >= min_artists` and `|A ∩ B| / |A ∪ B| >= min_jaccard`) across
+         distinct sources so duplicate humans are never double-counted across Last.fm eras.
+    """
+    assert n_hashes > 0 and n_bands > 0 and n_hashes % n_bands == 0
+    rows_per_band = n_hashes // n_bands
+    prime = np.int64((1 << 31) - 1)
+    rng = np.random.default_rng(seed)
+    coef_a = rng.integers(1, int(prime), size=n_hashes, dtype=np.int64)
+    coef_b = rng.integers(0, int(prime), size=n_hashes, dtype=np.int64)
+
+    def _minhash_sig(art_ids: np.ndarray) -> np.ndarray:
+        x = np.asarray(art_ids, dtype=np.int64)
+        vals = (coef_a[:, None] * x[None, :] + coef_b[:, None]) % prime
+        return vals.min(axis=1)
+
+    seen_usernames: set[str] = set()
+    kept_sets: list[frozenset[int]] = []
+    buckets: dict[tuple[int, ...], list[int]] = defaultdict(list)
+
+    out_blocks: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = {}
+    per_source_dropped: dict[str, dict[str, int]] = {}
+    total_dropped_username = 0
+    total_dropped_jaccard = 0
+
+    for sname, block, usernames in source_blocks:
+        ptr, idx, cnt, src = block
+        U = max(0, len(ptr) - 1)
+        drop_rows: set[int] = set()
+        drop_un = 0
+        drop_jac = 0
+        kept_entries_this_src: list[tuple[frozenset[int], np.ndarray]] = []
+        kept_usernames_this_src: list[str] = []
+
+        for r in range(U):
+            un_norm = ""
+            if usernames is not None and r < len(usernames) and usernames[r]:
+                un_norm = str(usernames[r]).strip().lower()
+                if un_norm and un_norm in seen_usernames:
+                    drop_rows.add(r)
+                    drop_un += 1
+                    continue
+
+            p0, p1 = int(ptr[r]), int(ptr[r + 1])
+            row_arr = idx[p0:p1]
+            if len(row_arr) >= min_artists:
+                sig = _minhash_sig(row_arr)
+                cands: set[int] = set()
+                if buckets:
+                    for b in range(n_bands):
+                        b0 = b * rows_per_band
+                        key = (b, *sig[b0 : b0 + rows_per_band].tolist())
+                        hit_list = buckets.get(key)
+                        if hit_list:
+                            cands.update(hit_list)
+                cand_set = frozenset(int(a) for a in row_arr.tolist())
+                n_cand = len(cand_set)
+                is_dup = False
+                for k_idx in cands:
+                    k_set = kept_sets[k_idx]
+                    n_kept = len(k_set)
+                    hi_n = n_cand if n_cand >= n_kept else n_kept
+                    lo_n = n_kept if n_cand >= n_kept else n_cand
+                    if lo_n < min_artists or (lo_n / float(hi_n)) < min_jaccard:
+                        continue
+                    inter = len(cand_set & k_set)
+                    if inter < min_artists:
+                        continue
+                    union = n_cand + n_kept - inter
+                    if (inter / float(union)) >= min_jaccard:
+                        is_dup = True
+                        break
+                if is_dup:
+                    drop_rows.add(r)
+                    drop_jac += 1
+                    continue
+                kept_entries_this_src.append((cand_set, sig))
+
+            if un_norm:
+                kept_usernames_this_src.append(un_norm)
+
+        # Register kept rows from this source ONLY AFTER checking against earlier sources
+        seen_usernames.update(kept_usernames_this_src)
+        for cand_set, sig in kept_entries_this_src:
+            k_idx = len(kept_sets)
+            kept_sets.append(cand_set)
+            for b in range(n_bands):
+                b0 = b * rows_per_band
+                key = (b, *sig[b0 : b0 + rows_per_band].tolist())
+                buckets[key].append(k_idx)
+
+        out_blocks[sname] = _filter_csr_rows(ptr, idx, cnt, src, drop_rows)
+        per_source_dropped[sname] = {
+            "input_users": U,
+            "kept_users": U - len(drop_rows),
+            "dropped_by_username": drop_un,
+            "dropped_by_profile_jaccard": drop_jac,
+        }
+        total_dropped_username += drop_un
+        total_dropped_jaccard += drop_jac
+
+    return out_blocks, {
+        "min_artists": min_artists,
+        "min_jaccard": min_jaccard,
+        "dropped_by_username": total_dropped_username,
+        "dropped_by_profile_jaccard": total_dropped_jaccard,
+        "per_source": per_source_dropped,
+    }
+
+
 def _csr_stats(ptr: np.ndarray, idx: np.ndarray, n_items: int) -> dict[str, Any]:
     n_u = int(max(len(ptr) - 1, 0))
     n_nnz = int(len(idx))
@@ -1190,41 +1909,125 @@ def build_wave3_taste_matrices(
         "ug1k": _load_catalog_index(ug_dir),
     }
 
-    # --- Source 0: Clean ListenBrainz 2026 bases (already 100% stripped of held-out test users!) ---
+    # --- Source 0: Clean ListenBrainz 2026 bases (stripped of own AND cross-benchmark eval users!) ---
     ext_40k_path = p6_dir / "bench_1k_cache" / "ext_lb_train_40k.npz"
-    with np.load(ext_40k_path, allow_pickle=False) as d40:
-        p6_lb_t_ptr = np.asarray(d40["t_ptr"], dtype=np.int64)
-        p6_lb_t_idx = np.asarray(d40["t_idx"], dtype=np.int32)
-        p6_lb_t_cnt = np.asarray(d40["t_cnt"], dtype=np.int32)
-        p6_arts = np.asarray(d40["track_artist_id"], dtype=np.int32)
-        p6_train_ids = np.asarray(d40["train_orig_ids"], dtype=np.int64)
-        p6_eval_ids = np.asarray(d40["eval_orig_ids"], dtype=np.int64)
-        p6_meta_base = json.loads(bytes(d40["meta_json"]).decode("utf-8"))
+    ext_100k_path = p6_dir / "external_lb_100k.npz"
+    use_cached_40k = False
+    if ext_40k_path.exists():
+        with np.load(ext_40k_path, allow_pickle=False) as d40:
+            c_eval = set(int(x) for x in np.asarray(d40["eval_orig_ids"]).tolist())
+            c_train = set(int(x) for x in np.asarray(d40["train_orig_ids"]).tolist())
+            if c_eval == bl["p6_eval_1k_orig_ids"] and c_train.isdisjoint(bl["p6_eval_1k_orig_ids"]):
+                p6_lb_t_ptr = np.asarray(d40["t_ptr"], dtype=np.int64)
+                p6_lb_t_idx = np.asarray(d40["t_idx"], dtype=np.int32)
+                p6_lb_t_cnt = np.asarray(d40["t_cnt"], dtype=np.int32)
+                p6_arts = np.asarray(d40["track_artist_id"], dtype=np.int32)
+                p6_train_ids = np.asarray(d40["train_orig_ids"], dtype=np.int64)
+                p6_eval_ids = np.asarray(d40["eval_orig_ids"], dtype=np.int64)
+                p6_meta_base = json.loads(bytes(d40["meta_json"]).decode("utf-8"))
+                use_cached_40k = True
+
+    if not use_cached_40k:
+        log.info(
+            "deriving clean canonical p6 source-0 track CSR directly from %s (stripping %d eval users)",
+            ext_100k_path.name,
+            len(bl["p6_eval_1k_orig_ids"]),
+        )
+        (
+            p6_lb_t_ptr,
+            p6_lb_t_idx,
+            p6_lb_t_cnt,
+            p6_arts,
+            p6_train_ids,
+            p6_eval_ids,
+            p6_meta_base,
+        ) = _build_clean_p6_track_csr_from_external_lb(ext_100k_path, bl["p6_eval_1k_orig_ids"])
 
     # Hard assertion: 0 overlap between p6 train_orig_ids and blocklist p6_eval_1k_orig_ids
     assert set(int(x) for x in p6_train_ids.tolist()).isdisjoint(bl["p6_eval_1k_orig_ids"]), (
-        "LEAKAGE: p6 eval_orig_ids found in ext_lb_train_40k train_orig_ids!"
+        "LEAKAGE: p6 eval_orig_ids found in p6 source-0 train_orig_ids!"
     )
     assert set(int(x) for x in p6_eval_ids.tolist()) == bl["p6_eval_1k_orig_ids"], (
         "p6 eval_orig_ids mismatch with blocklist!"
     )
     assert np.array_equal(p6_arts, cats["p6"]["track_artist_id"]), "p6 track_artist_id mismatch!"
 
-    ext_100k_path = p6_dir / "external_lb_100k.npz"
+    # Cross-benchmark stripping: remove ug1k held-out eval users from p6 source-0 track & artist CSRs
+    ug_t_profs_in_p6, shared_p6_t, ug_a_profs_in_p6, shared_p6_a = (
+        _load_ug1k_eval_profiles_in_p6_space(ug_dir, cats["p6"])
+    )
+    p6_ug_t_matches, p6_ug_t_match_stats = _find_behavioral_eval_matches_in_csr(
+        p6_lb_t_ptr,
+        p6_lb_t_idx,
+        p6_lb_t_cnt,
+        ug_t_profs_in_p6,
+        shared_p6_t,
+        min_shared_items=3,
+        min_jaccard=0.75,
+        min_exact_counts=3,
+    )
+    dropped_ug1k_p6_orig_ids: set[int] = set()
+    if p6_ug_t_matches:
+        dropped_ug1k_p6_orig_ids = {int(p6_train_ids[r]) for r in p6_ug_t_matches}
+        keep_mask_p6 = np.ones(len(p6_train_ids), dtype=bool)
+        keep_mask_p6[sorted(p6_ug_t_matches)] = False
+        p6_train_ids = p6_train_ids[keep_mask_p6]
+        p6_lb_t_ptr, p6_lb_t_idx, p6_lb_t_cnt, _ = _filter_csr_rows(
+            p6_lb_t_ptr,
+            p6_lb_t_idx,
+            p6_lb_t_cnt,
+            np.zeros(len(p6_lb_t_ptr) - 1, dtype=np.int8),
+            p6_ug_t_matches,
+        )
+        log.info(
+            "cross-benchmark strip (ug1k -> p6 track CSR): removed %d LB2026 rows matching %d ug1k eval users",
+            len(p6_ug_t_matches),
+            p6_ug_t_match_stats["unique_eval_users_matched"],
+        )
+
+    # First locate p6 eval artist rows (needed for reverse p6 -> ug1k artist profile stripping too)
+    _, _, _, p6_eval_only_a_stats = _extract_clean_p6_artist_csr_from_external_lb(
+        ext_100k_path, p6_eval_ids, expected_track_artist_id=p6_arts
+    )
+    p6_eval_a_row_ids = set(int(x) for x in p6_eval_only_a_stats.get("dropped_eval_a_row_ids", []))
+
+    # Strip BOTH p6 eval users AND behaviorally matched ug1k eval users from p6 artist CSR
+    p6_all_strip_orig_ids = np.asarray(
+        sorted(set(int(x) for x in p6_eval_ids.tolist()) | dropped_ug1k_p6_orig_ids),
+        dtype=np.int64,
+    )
     p6_lb_a_ptr, p6_lb_a_idx, p6_lb_a_cnt, p6_lb_a_strip_stats = (
         _extract_clean_p6_artist_csr_from_external_lb(
-            ext_100k_path, p6_eval_ids, expected_track_artist_id=p6_arts
+            ext_100k_path, p6_all_strip_orig_ids, expected_track_artist_id=p6_arts
         )
     )
+    p6_ug_a_extra_matches, p6_ug_a_match_stats = _find_behavioral_eval_matches_in_csr(
+        p6_lb_a_ptr,
+        p6_lb_a_idx,
+        p6_lb_a_cnt,
+        ug_a_profs_in_p6,
+        shared_p6_a,
+        min_shared_items=5,
+        min_jaccard=0.80,
+        min_exact_counts=3,
+    )
+    if p6_ug_a_extra_matches:
+        p6_lb_a_ptr, p6_lb_a_idx, p6_lb_a_cnt, _ = _filter_csr_rows(
+            p6_lb_a_ptr,
+            p6_lb_a_idx,
+            p6_lb_a_cnt,
+            np.zeros(len(p6_lb_a_ptr) - 1, dtype=np.int8),
+            p6_ug_a_extra_matches,
+        )
     log.info(
-        "p6 LB2026 source-0 artist CSR from %s: %d/%d users, %d/%d interactions (stripped %d eval artist rows for %d eval users)",
+        "p6 LB2026 source-0 artist CSR from %s: %d/%d users, %d/%d interactions (stripped %d eval+ug1k artist rows + %d direct artist matches)",
         ext_100k_path.name,
-        p6_lb_a_strip_stats["kept_a_users"],
+        len(p6_lb_a_ptr) - 1,
         p6_lb_a_strip_stats["total_a_users"],
-        p6_lb_a_strip_stats["kept_a_interactions"],
+        len(p6_lb_a_idx),
         p6_lb_a_strip_stats["total_a_interactions"],
         p6_lb_a_strip_stats["dropped_eval_a_rows"],
-        p6_lb_a_strip_stats["eval_users_requested"],
+        len(p6_ug_a_extra_matches),
     )
     p6_base_t = (p6_lb_t_ptr, p6_lb_t_idx, p6_lb_t_cnt, np.zeros(len(p6_lb_t_ptr) - 1, dtype=np.int8))
     p6_base_a = (p6_lb_a_ptr, p6_lb_a_idx, p6_lb_a_cnt, np.zeros(len(p6_lb_a_ptr) - 1, dtype=np.int8))
@@ -1239,6 +2042,8 @@ def build_wave3_taste_matrices(
         ug_lb_a_cnt = np.asarray(dug["a_cnt"], dtype=np.int32)
         ug_arts = np.asarray(dug["track_artist_id"], dtype=np.int32)
         ug_meta_base = json.loads(bytes(dug["meta_json"]).decode("utf-8"))
+        ug_t_usernames = dug["t_usernames"].tolist() if "t_usernames" in dug else None
+        ug_a_usernames = dug["a_usernames"].tolist() if "a_usernames" in dug else None
 
     assert int(ug_meta_base.get("overlap_with_bench_users", -1)) == 0, (
         "external_lb_underground.npz overlap_with_bench_users != 0!"
@@ -1247,6 +2052,89 @@ def build_wave3_taste_matrices(
         "external_lb_underground.npz did not exclude 1000 ug1k bench users!"
     )
     assert np.array_equal(ug_arts, cats["ug1k"]["track_artist_id"]), "ug1k track_artist_id mismatch!"
+
+    # Reverse cross-benchmark stripping: remove p6 eval 1k + p6 corpus users from ug1k source-0 CSRs
+    p6_t_profs_in_ug, shared_ug_t, p6_a_profs_in_ug, shared_ug_a = (
+        _load_p6_eval_profiles_in_ug1k_space(
+            p6_dir, p6_eval_ids, cats["ug1k"], p6_eval_a_rows=p6_eval_a_row_ids
+        )
+    )
+    ug_p6_t_matches, ug_p6_t_match_stats = _find_behavioral_eval_matches_in_csr(
+        ug_lb_t_ptr,
+        ug_lb_t_idx,
+        ug_lb_t_cnt,
+        p6_t_profs_in_ug,
+        shared_ug_t,
+        usernames=ug_t_usernames,
+        blocked_usernames=bl["lb_blocked_usernames"],
+        min_shared_items=3,
+        min_jaccard=0.75,
+        min_exact_counts=3,
+    )
+    ug_p6_a_from_t = _strip_matching_artist_rows_for_dropped_track_rows(
+        ug_lb_t_ptr,
+        ug_lb_t_idx,
+        ug_lb_t_cnt,
+        ug_arts,
+        ug_p6_t_matches,
+        ug_lb_a_ptr,
+        ug_lb_a_idx,
+        ug_lb_a_cnt,
+    )
+    ug_p6_a_direct, ug_p6_a_match_stats = _find_behavioral_eval_matches_in_csr(
+        ug_lb_a_ptr,
+        ug_lb_a_idx,
+        ug_lb_a_cnt,
+        p6_a_profs_in_ug,
+        shared_ug_a,
+        usernames=ug_a_usernames,
+        blocked_usernames=bl["lb_blocked_usernames"],
+        min_shared_items=4,
+        min_jaccard=0.80,
+        min_exact_counts=3,
+    )
+    ug_p6_a_matches = ug_p6_a_from_t | ug_p6_a_direct
+    if ug_p6_t_matches:
+        ug_lb_t_ptr, ug_lb_t_idx, ug_lb_t_cnt, _ = _filter_csr_rows(
+            ug_lb_t_ptr,
+            ug_lb_t_idx,
+            ug_lb_t_cnt,
+            np.zeros(len(ug_lb_t_ptr) - 1, dtype=np.int8),
+            ug_p6_t_matches,
+        )
+    if ug_p6_a_matches:
+        ug_lb_a_ptr, ug_lb_a_idx, ug_lb_a_cnt, _ = _filter_csr_rows(
+            ug_lb_a_ptr,
+            ug_lb_a_idx,
+            ug_lb_a_cnt,
+            np.zeros(len(ug_lb_a_ptr) - 1, dtype=np.int8),
+            ug_p6_a_matches,
+        )
+    if ug_p6_t_matches or ug_p6_a_matches:
+        log.info(
+            "cross-benchmark strip (p6 -> ug1k CSR): removed %d track rows and %d artist rows",
+            len(ug_p6_t_matches),
+            len(ug_p6_a_matches),
+        )
+
+    cross_bench_stats = {
+        "p6": {
+            "stripped_ug1k_track_rows": len(p6_ug_t_matches),
+            "stripped_ug1k_artist_rows_via_orig_id": max(
+                0,
+                int(p6_lb_a_strip_stats["dropped_eval_a_rows"]) - len(p6_eval_a_row_ids),
+            ),
+            "stripped_ug1k_artist_rows_direct": len(p6_ug_a_extra_matches),
+            "track_match_stats": p6_ug_t_match_stats,
+            "artist_match_stats": p6_ug_a_match_stats,
+        },
+        "ug1k": {
+            "stripped_p6_track_rows": len(ug_p6_t_matches),
+            "stripped_p6_artist_rows": len(ug_p6_a_matches),
+            "track_match_stats": ug_p6_t_match_stats,
+            "artist_match_stats": ug_p6_a_match_stats,
+        },
+    }
 
     ug_base_t = (ug_lb_t_ptr, ug_lb_t_idx, ug_lb_t_cnt, np.zeros(len(ug_lb_t_ptr) - 1, dtype=np.int8))
     ug_base_a = (ug_lb_a_ptr, ug_lb_a_idx, ug_lb_a_cnt, np.zeros(len(ug_lb_a_ptr) - 1, dtype=np.int8))
@@ -1299,6 +2187,17 @@ def build_wave3_taste_matrices(
                 "artist": _csr_stats(base_a[0], base_a[1], A),
             }
         }
+        # Cross-source Last.fm user deduplication across MLHD+ (priority 1) > LFM-1b (priority 2) > LastFM-360k (priority 3)
+        lfm_priority: list[tuple[str, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray], list[str] | None]] = []
+        for sname, sres in (
+            ("mlhd_plus_complete", mlhd_res),
+            ("lfm_1b_zenodo", lfm1b_res),
+            ("lastfm_360k_zenodo", lfm360_res),
+        ):
+            if cname in sres:
+                lfm_priority.append((sname, sres[cname]["a_block"], sres[cname].get("usernames")))
+        deduped_lfm_a, lfm_dedup_stats = _dedup_cross_source_lastfm_users(lfm_priority)
+
         for sname, sres in (
             ("spotify_mpd_100k", mpd_res),
             ("mlhd_plus_complete", mlhd_res),
@@ -1308,7 +2207,7 @@ def build_wave3_taste_matrices(
             if cname not in sres:
                 continue
             tb = sres[cname]["t_block"]
-            ab = sres[cname]["a_block"]
+            ab = deduped_lfm_a.get(sname, sres[cname]["a_block"])
             t_blocks.append(tb)
             a_blocks.append(ab)
             per_source_stats[sname] = {
@@ -1318,6 +2217,18 @@ def build_wave3_taste_matrices(
 
         t_ptr, t_idx, t_cnt, t_src = _concat_csr_blocks(t_blocks)
         a_ptr, a_idx, a_cnt, a_src = _concat_csr_blocks(a_blocks)
+
+        # Post-strip self-verification: assert 0 cross-benchmark behavioral matches remain in source 0
+        if cname == "p6":
+            rem_t, _ = _find_behavioral_eval_matches_in_csr(
+                base_t[0], base_t[1], base_t[2], ug_t_profs_in_p6, shared_p6_t
+            )
+            assert not rem_t, f"LEAKAGE: {len(rem_t)} ug1k eval users remain in p6 source-0 track CSR!"
+        else:
+            rem_t, _ = _find_behavioral_eval_matches_in_csr(
+                base_t[0], base_t[1], base_t[2], p6_t_profs_in_ug, shared_ug_t
+            )
+            assert not rem_t, f"LEAKAGE: {len(rem_t)} p6 eval users remain in ug1k source-0 track CSR!"
 
         # Compute train_user_pop & train_play_sum over clean track rows (for p6 compatibility)
         train_user_pop = np.zeros(N, dtype=np.int64)
@@ -1332,7 +2243,7 @@ def build_wave3_taste_matrices(
         base_a_stats = per_source_stats["listenbrainz_2026_clean"]["artist"]
 
         meta = {
-            "schema_version": "wave3_taste_v1",
+            "schema_version": "wave3_taste_v2",
             "catalog": cname,
             "built_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "wall_seconds": round(time.time() - t0, 1),
@@ -1340,10 +2251,13 @@ def build_wave3_taste_matrices(
             "n_tracks": int(N),
             "n_artists": int(A),
             "zero_overlap_verified": True,
+            "cross_benchmark_behavioral_verified": True,
             "overlap_with_bench_users": 0,
             "excluded_p6_corpus_users": len(bl["p6_corpus_usernames"]),
             "excluded_p6_eval_1k_users": len(bl["p6_eval_1k_orig_ids"]),
             "excluded_ug1k_eval_1k_users": len(bl["ug1k_eval_1k_usernames"]),
+            "cross_benchmark_strip_stats": cross_bench_stats[cname],
+            "cross_source_lastfm_dedup": lfm_dedup_stats,
             "blocklist_sha256_p6_eval": bl["raw"]["checksums_sha256"]["p6_eval_1k_orig_ids"],
             "blocklist_sha256_ug1k_eval": bl["raw"]["checksums_sha256"]["ug1k_eval_1k_usernames"],
             "baseline_stats": {"track": base_t_stats, "artist": base_a_stats, "base_meta": base_meta},
@@ -2533,6 +3447,7 @@ def verify_wave3_zero_leakage(
     out_dir: Path,
     blocklist_path: Path,
     *,
+    data_dir: Path | None = None,
     spot_check_shards: int = 5,
     spot_check_tracks_per_shard: int = 10,
 ) -> dict[str, Any]:
@@ -2541,41 +3456,112 @@ def verify_wave3_zero_leakage(
     blocked_artists = bl["audio_blocked_artists"]
     blocked_artists_collapsed = bl["audio_blocked_artists_collapsed"]
     blocked_at = bl["audio_blocked_artist_titles"]
+    blocked_art_mbids = bl["audio_blocked_art_mbids"]
+    blocked_rec_mbids = bl["audio_blocked_rec_mbids"]
+    blocked_itunes_ids = bl["audio_blocked_itunes_artist_ids"]
+    ug1k_artists = bl["ug1k_catalog_artists"]
+    p6_r6_artists = bl["p6_held_r6_artists"]
+    lib_artists = bl["library_db_artists"]
     report: dict[str, Any] = {"ok": True, "checks": {}}
 
-    # 1. Verify taste matrices
+    # 1. Verify taste matrices (real user/behavioral/username disjointness, not just JSON flags!)
     p6_npz = out_dir / "external_lb_wave3_p6.npz"
     if p6_npz.exists():
         with np.load(p6_npz, allow_pickle=False) as d:
             meta = json.loads(bytes(d["meta_json"]).decode("utf-8"))
+            t_ptr = np.asarray(d["t_ptr"], dtype=np.int64)
+            t_idx = np.asarray(d["t_idx"], dtype=np.int32)
+            t_cnt = np.asarray(d["t_cnt"], dtype=np.int32)
+            a_ptr = np.asarray(d["a_ptr"], dtype=np.int64)
+            t_src = np.asarray(d["t_source_id"], dtype=np.int8) if "t_source_id" in d else np.zeros(len(t_ptr) - 1, dtype=np.int8)
             tr_ids = set(int(x) for x in np.asarray(d["train_orig_ids"]).tolist())
             ev_ids = set(int(x) for x in np.asarray(d["eval_orig_ids"]).tolist())
             assert ev_ids == bl["p6_eval_1k_orig_ids"], "p6 eval_orig_ids != blocklist!"
             assert tr_ids.isdisjoint(bl["p6_eval_1k_orig_ids"]), "LEAKAGE: p6 eval user in train_orig_ids!"
+            src0_count = int(np.sum(t_src == 0))
+            assert len(tr_ids) == src0_count, (
+                f"p6 train_orig_ids length ({len(tr_ids)}) != source-0 row count ({src0_count})!"
+            )
+            if "t_usernames" in d:
+                leaked_un = [
+                    str(u).strip().lower()
+                    for u in d["t_usernames"].tolist()
+                    if str(u).strip().lower() in bl["lb_blocked_usernames"]
+                ]
+                assert not leaked_un, f"LEAKAGE: {len(leaked_un)} blocked usernames in taste_p6!"
             assert meta.get("zero_overlap_verified") is True
             assert int(meta.get("overlap_with_bench_users", -1)) == 0
+
+            ug1k_behavioral_hits = 0
+            if data_dir is not None:
+                p6_dir = data_dir / "bench_p6"
+                ug_dir = data_dir / "bench_underground_1k"
+                if (p6_dir / "corpus.sqlite").exists() and (ug_dir / "corpus.sqlite").exists():
+                    p6_cat = _load_catalog_index(p6_dir)
+                    ug_t_profs, shared_p6_t, _, _ = _load_ug1k_eval_profiles_in_p6_space(ug_dir, p6_cat)
+                    hits_t, _ = _find_behavioral_eval_matches_in_csr(
+                        t_ptr, t_idx, t_cnt, ug_t_profs, shared_p6_t
+                    )
+                    ug1k_behavioral_hits = len(hits_t)
+                    assert ug1k_behavioral_hits == 0, (
+                        f"LEAKAGE: {ug1k_behavioral_hits} ug1k eval users behaviorally matched in external_lb_wave3_p6.npz!"
+                    )
+
             report["checks"]["taste_p6"] = {
                 "ok": True,
                 "overlap_eval_1k": 0,
-                "track_users": int(len(d["t_ptr"]) - 1),
-                "artist_users": int(len(d["a_ptr"]) - 1),
+                "cross_benchmark_ug1k_behavioral_hits": ug1k_behavioral_hits,
+                "behavioral_verified": data_dir is not None,
+                "track_users": int(len(t_ptr) - 1),
+                "artist_users": int(len(a_ptr) - 1),
             }
 
     ug_npz = out_dir / "external_lb_wave3_ug1k.npz"
     if ug_npz.exists():
         with np.load(ug_npz, allow_pickle=False) as d:
             meta = json.loads(bytes(d["meta_json"]).decode("utf-8"))
+            t_ptr = np.asarray(d["t_ptr"], dtype=np.int64)
+            t_idx = np.asarray(d["t_idx"], dtype=np.int32)
+            t_cnt = np.asarray(d["t_cnt"], dtype=np.int32)
+            a_ptr = np.asarray(d["a_ptr"], dtype=np.int64)
+            if "t_usernames" in d:
+                leaked_un = [
+                    str(u).strip().lower()
+                    for u in d["t_usernames"].tolist()
+                    if str(u).strip().lower() in bl["lb_blocked_usernames"]
+                ]
+                assert not leaked_un, f"LEAKAGE: {len(leaked_un)} blocked usernames in taste_ug1k!"
             assert meta.get("zero_overlap_verified") is True
             assert int(meta.get("overlap_with_bench_users", -1)) == 0
-            assert int(meta.get("excluded_ug1k_eval_1k_users", 0)) == 1000
+            assert int(meta.get("excluded_ug1k_eval_1k_users", 0)) == len(bl["ug1k_eval_1k_usernames"])
+
+            p6_behavioral_hits = 0
+            if data_dir is not None:
+                p6_dir = data_dir / "bench_p6"
+                ug_dir = data_dir / "bench_underground_1k"
+                if (p6_dir / "corpus.sqlite").exists() and (ug_dir / "corpus.sqlite").exists():
+                    ug_cat = _load_catalog_index(ug_dir)
+                    p6_t_profs, shared_ug_t, _, _ = _load_p6_eval_profiles_in_ug1k_space(
+                        p6_dir, bl["p6_eval_1k_orig_ids"], ug_cat
+                    )
+                    hits_t, _ = _find_behavioral_eval_matches_in_csr(
+                        t_ptr, t_idx, t_cnt, p6_t_profs, shared_ug_t
+                    )
+                    p6_behavioral_hits = len(hits_t)
+                    assert p6_behavioral_hits == 0, (
+                        f"LEAKAGE: {p6_behavioral_hits} p6 eval users behaviorally matched in external_lb_wave3_ug1k.npz!"
+                    )
+
             report["checks"]["taste_ug1k"] = {
                 "ok": True,
                 "overlap_eval_1k": 0,
-                "track_users": int(len(d["t_ptr"]) - 1),
-                "artist_users": int(len(d["a_ptr"]) - 1),
+                "cross_benchmark_p6_behavioral_hits": p6_behavioral_hits,
+                "behavioral_verified": data_dir is not None,
+                "track_users": int(len(t_ptr) - 1),
+                "artist_users": int(len(a_ptr) - 1),
             }
 
-    # 2. Verify audio manifest (100% deterministic scan of every track!)
+    # 2. Verify audio manifest (100% deterministic token/collab/remixer/CJK/MBID scan of every track!)
     manifest_p = out_dir / "wave3_audio_manifest.jsonl"
     if manifest_p.exists():
         n_rows = 0
@@ -2584,6 +3570,8 @@ def verify_wave3_zero_leakage(
         n_at_hits = 0
         n_r6_hits = 0
         n_ug_hits = 0
+        n_lib_hits = 0
+        n_id_hits = 0
         with manifest_p.open("r", encoding="utf-8") as fh:
             for line in fh:
                 if not line.strip():
@@ -2605,17 +3593,36 @@ def verify_wave3_zero_leakage(
                     blocked_artists_collapsed=blocked_artists_collapsed,
                 ):
                     n_art_hits += 1
-                if na in bl["ug1k_catalog_artists"]:
+                if ug1k_artists and (
+                    na in ug1k_artists or is_audio_blocked(araw, traw, ug1k_artists, set())
+                ):
                     n_ug_hits += 1
-                if na in bl["p6_held_r6_artists"]:
+                if p6_r6_artists and (
+                    na in p6_r6_artists or is_audio_blocked(araw, traw, p6_r6_artists, set())
+                ):
                     n_r6_hits += 1
+                if lib_artists and (
+                    na in lib_artists or is_audio_blocked(araw, traw, lib_artists, set())
+                ):
+                    n_lib_hits += 1
                 if na and nt and f"{na}|||{nt}" in blocked_at:
                     n_at_hits += 1
+                amb = str(row.get("artist_mbid") or "").strip().lower()
+                rmb = str(row.get("recording_mbid") or "").strip().lower()
+                it_aid = row.get("itunes_artist_id")
+                if (
+                    (amb and amb in blocked_art_mbids)
+                    or (rmb and rmb in blocked_rec_mbids)
+                    or (it_aid is not None and int(it_aid) in blocked_itunes_ids)
+                ):
+                    n_id_hits += 1
 
         assert n_art_hits == 0, f"LEAKAGE: {n_art_hits} blocked artists found in audio manifest!"
         assert n_at_hits == 0, f"LEAKAGE: {n_at_hits} blocked (artist,title) pairs in audio manifest!"
         assert n_r6_hits == 0, f"LEAKAGE: {n_r6_hits} p6 held_r6 artists in audio manifest!"
         assert n_ug_hits == 0, f"LEAKAGE: {n_ug_hits} ug1k catalog artists in audio manifest!"
+        assert n_lib_hits == 0, f"LEAKAGE: {n_lib_hits} library.db artists in audio manifest!"
+        assert n_id_hits == 0, f"LEAKAGE: {n_id_hits} blocked MBID/iTunes IDs in audio manifest!"
 
         # Spot-check tar shards with soundfile.info
         shards = sorted((out_dir / "audio_shards").glob("wave3_audio_*.tar"))
@@ -2640,6 +3647,8 @@ def verify_wave3_zero_leakage(
             "blocked_artist_title_overlap": 0,
             "p6_held_r6_overlap": 0,
             "ug1k_artist_overlap": 0,
+            "library_db_artist_overlap": 0,
+            "blocked_id_overlap": 0,
             "shards_count": len(shards),
             "sf_info_spot_checked": n_sf_checked,
         }
@@ -2834,10 +3843,10 @@ def main() -> None:
         )
         print(json.dumps(res, indent=2))
     elif args.cmd == "verify":
-        res = verify_wave3_zero_leakage(out_dir, bl_path)
+        res = verify_wave3_zero_leakage(out_dir, bl_path, data_dir=data_dir)
         print(json.dumps(res, indent=2))
     elif args.cmd == "upload":
-        verify_wave3_zero_leakage(out_dir, bl_path)
+        verify_wave3_zero_leakage(out_dir, bl_path, data_dir=data_dir)
         res = upload_wave3_pack_to_hf(
             out_dir,
             delete_local_shards_after_upload=args.delete_local_shards,
