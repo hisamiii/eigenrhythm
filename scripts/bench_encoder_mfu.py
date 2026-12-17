@@ -582,19 +582,29 @@ def check_dynamo_graph_breaks(
     device: torch.device,
     *,
     drop_ratio: float,
-    mxu_align_tokens: int,
-    grad_checkpoint: int,
-    use_bf16: bool,
+    mxu_align_tokens: int | None = None,
+    grad_checkpoint: int = 0,
+    use_bf16: bool = False,
     arch_preset: str | None = None,
+    attn_impl: str | None = None,
 ) -> dict[str, Any]:
     """Run `torch._dynamo.explain` on `Stage1ForwardLossModule` to verify 0 graph breaks."""
     torch._dynamo.reset()
     model = _build_bench_model(
         version, arch_preset=arch_preset, drop_ratio=drop_ratio, with_teacher_heads=True
     ).to(device)
+    eff_attn_impl = str(attn_impl) if attn_impl is not None else str(model.cfg.attn_impl)
+    model.cfg.attn_impl = eff_attn_impl
+    for blk in model.layers:
+        if hasattr(blk, "attn") and hasattr(blk.attn, "attn_impl"):
+            blk.attn.attn_impl = eff_attn_impl
     model.set_grad_checkpoint(bool(grad_checkpoint))
-    if mxu_align_tokens > 0 and hasattr(model, "set_mxu_align_tokens"):
-        model.set_mxu_align_tokens(int(mxu_align_tokens))
+    if mxu_align_tokens is not None:
+        eff_mxu = max(0, int(mxu_align_tokens))
+        if hasattr(model, "set_mxu_align_tokens"):
+            model.set_mxu_align_tokens(eff_mxu)
+        else:
+            model.cfg.mxu_align_tokens = eff_mxu
     model.train()
     crit = EncoderV2Stage1Loss(acoustic_mrl_weight=1.5 if model.cfg.with_acoustic_mrl_head else 0.0).to(device)
     aug = Stage1LoudnessEQAugment().to(device)
@@ -621,7 +631,7 @@ def run_single_config(
     gpu_name: str,
     batch_size: int,
     drop_ratio: float,
-    mxu_align_tokens: int,
+    mxu_align_tokens: int | None,
     grad_checkpoint: int,
     grad_checkpoint_every: int,
     use_compile: bool,
@@ -632,7 +642,7 @@ def run_single_config(
     target_seconds: float,
     profile_modules: bool,
     peak_tflops_override: float | None,
-    attn_impl: str = "sdpa",
+    attn_impl: str | None = None,
     compiled_post_bwd: bool = False,
     exclude_cf: bool = False,
     arch_preset: str | None = None,
@@ -650,11 +660,7 @@ def run_single_config(
     model = _build_bench_model(
         version, arch_preset=arch_preset, drop_ratio=float(drop_ratio), with_teacher_heads=True
     ).to(device)
-    eff_attn_impl = (
-        str(model.cfg.attn_impl)
-        if (arch_preset == "v2.3-w4-wide" and attn_impl == "sdpa")
-        else str(attn_impl)
-    )
+    eff_attn_impl = str(attn_impl) if attn_impl is not None else str(model.cfg.attn_impl)
     model.cfg.attn_impl = eff_attn_impl
     for blk in model.layers:
         if hasattr(blk, "attn") and hasattr(blk.attn, "attn_impl"):
@@ -666,8 +672,13 @@ def run_single_config(
             model.set_grad_checkpoint(bool(grad_checkpoint))
     else:
         model.set_grad_checkpoint(bool(grad_checkpoint))
-    if mxu_align_tokens > 0 and hasattr(model, "set_mxu_align_tokens"):
-        model.set_mxu_align_tokens(int(mxu_align_tokens))
+    if mxu_align_tokens is not None:
+        eff_mxu = max(0, int(mxu_align_tokens))
+        if hasattr(model, "set_mxu_align_tokens"):
+            model.set_mxu_align_tokens(eff_mxu)
+        else:
+            model.cfg.mxu_align_tokens = eff_mxu
+    resolved_mxu_align = int(getattr(model.cfg, "mxu_align_tokens", 0))
 
     model.train()
     crit = EncoderV2Stage1Loss(acoustic_mrl_weight=1.5 if model.cfg.with_acoustic_mrl_head else 0.0).to(device)
@@ -697,7 +708,7 @@ def run_single_config(
                 240,
                 drop_ratio,
                 n_segments=model.cfg.temporal_k if model.cfg.stratified_segment_drop else None,
-                align_to=mxu_align_tokens if mxu_align_tokens > 0 else None,
+                align_to=resolved_mxu_align if resolved_mxu_align > 0 else None,
                 device=torch.device("cpu"),
             )
         except TypeError:
@@ -848,7 +859,9 @@ def run_single_config(
         "batch_size": int(batch_size),
         "drop_ratio": float(drop_ratio),
         "t_upper": int(t_upper_actual),
-        "mxu_align_tokens": int(mxu_align_tokens),
+        "mxu_align_tokens": int(resolved_mxu_align),
+        "attn_impl": str(eff_attn_impl),
+        "arch_preset": arch_preset,
         "grad_checkpoint": int(grad_checkpoint),
         "grad_checkpoint_every": int(grad_checkpoint_every),
         "compile": bool(use_compile),
@@ -895,12 +908,22 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default="0.60,0.4667,0.00",
         help="Single float or comma-separated sweep (e.g. 0.60,0.4667,0.00)",
     )
-    p.add_argument("--mxu-align-tokens", type=int, default=0, help="Optional token alignment multiple (e.g. 128)")
+    p.add_argument(
+        "--mxu-align-tokens",
+        type=int,
+        default=None,
+        help="Optional token alignment multiple (e.g. 128; 0 disables; omitted uses preset default)",
+    )
     p.add_argument("--grad-checkpoint", type=int, choices=(0, 1), default=0)
     p.add_argument("--grad-checkpoint-every", type=int, default=1, help="Selective grad-ckpt stride (1=all, 2=every 2nd)")
     p.add_argument("--compile", action="store_true", default=False)
     p.add_argument("--compile-mode", type=str, default="default")
-    p.add_argument("--attn-impl", choices=("auto", "sdpa", "diff_fused_math"), default="sdpa")
+    p.add_argument(
+        "--attn-impl",
+        choices=("auto", "sdpa", "diff_fused_math"),
+        default=None,
+        help="Attention kernel implementation (omitted uses preset default)",
+    )
     p.add_argument("--compiled-post-bwd", action="store_true", default=False)
     p.add_argument("--exclude-cf", action="store_true", default=False)
     p.add_argument("--bf16", action=argparse.BooleanOptionalAction, default=True)
@@ -1024,6 +1047,7 @@ def main(argv: list[str] | None = None) -> int:
             grad_checkpoint=args.grad_checkpoint,
             use_bf16=args.bf16,
             arch_preset=args.arch_preset,
+            attn_impl=args.attn_impl,
         )
         all_results["dynamo"] = dyn
         print(

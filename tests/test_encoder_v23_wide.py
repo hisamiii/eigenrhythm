@@ -536,3 +536,254 @@ def test_v23_wiring_across_worker_bench_and_roofline_sim():
     assert p23.model_mfu_pct > p22.model_mfu_pct
     assert p23.oracle_xla_mfu_pct > 45.0
     assert p23.oracle_xla_mfu_pct > p22.oracle_xla_mfu_pct
+
+
+def test_v23_cli_version_recipe_and_hf_namespace_isolation():
+    """CLI1: --arch-preset v2.3-w4-wide / v2.2-base without --version must never fall back to v2.1 recipe or collide on HF prefix."""
+    import w3_train_worker as w3
+
+    # Existing CLI defaults without --arch-preset remain 100% preserved
+    t_default = w3._train_cfg_from_args(w3.parse_args([]))
+    assert t_default.version == "v2.1"
+    assert t_default.hf_ckpt_prefix == "wave3_v2_checkpoints"
+    assert t_default.whitener_mode == "pc1"
+    assert t_default.whitener_remove_loudness_pc is False
+
+    t_v21 = w3._train_cfg_from_args(w3.parse_args(["--version", "v2.1"]))
+    assert t_v21.version == "v2.1"
+    assert t_v21.hf_ckpt_prefix == "wave3_v2_checkpoints"
+    assert t_v21.whitener_mode == "pc1"
+
+    t_v22 = w3._train_cfg_from_args(w3.parse_args(["--version", "v2.2"]))
+    assert t_v22.version == "v2.2"
+    assert t_v22.hf_ckpt_prefix == "wave3_v22_checkpoints"
+    assert t_v22.whitener_mode == "zca"
+    assert t_v22.whitener_remove_loudness_pc is True
+
+    # Omitted --version with --arch-preset v2.2-base selects v2.2 recipe & namespace
+    t_ap22 = w3._train_cfg_from_args(w3.parse_args(["--arch-preset", "v2.2-base"]))
+    assert t_ap22.version == "v2.2"
+    assert t_ap22.hf_ckpt_prefix == "wave3_v22_checkpoints"
+    assert t_ap22.whitener_mode == "zca"
+    assert t_ap22.whitener_remove_loudness_pc is True
+
+    # Omitted --version with --arch-preset v2.3-w4-wide selects v2.3 (v2.2+ ZCA recipe) & isolated wave4_v23_checkpoints
+    t_ap23 = w3._train_cfg_from_args(w3.parse_args(["--arch-preset", "v2.3-w4-wide"]))
+    assert t_ap23.version == "v2.3"
+    assert t_ap23.arch_preset == "v2.3-w4-wide"
+    assert t_ap23.hf_ckpt_prefix == "wave4_v23_checkpoints"
+    assert t_ap23.whitener_mode == "zca"
+    assert t_ap23.whitener_remove_loudness_pc is True
+    assert t_ap23.whitener_drop_pc1 is False
+    assert t_ap23.acoustic_mrl_weight == pytest.approx(1.5)
+    assert t_ap23.drop_ratio == pytest.approx(0.4667)
+    assert t_ap23.mxu_align_tokens == 128
+    assert t_ap23.attn_impl == "diff_fused_math"
+
+    # Explicit --version v2.3 alone also selects v2.3-w4-wide & wave4_v23_checkpoints
+    t_v23 = w3._train_cfg_from_args(w3.parse_args(["--version", "v2.3"]))
+    assert t_v23.version == "v2.3"
+    assert t_v23.arch_preset == "v2.3-w4-wide"
+    assert t_v23.hf_ckpt_prefix == "wave4_v23_checkpoints"
+    assert t_v23.whitener_mode == "zca"
+
+    # Explicit --version v2.2 + --arch-preset v2.3-w4-wide uses ZCA recipe & isolated wave4_v23_checkpoints
+    t_v22_ap23 = w3._train_cfg_from_args(w3.parse_args(["--version", "v2.2", "--arch-preset", "v2.3-w4-wide"]))
+    assert t_v22_ap23.version == "v2.2"
+    assert t_v22_ap23.hf_ckpt_prefix == "wave4_v23_checkpoints"
+    assert t_v22_ap23.whitener_mode == "zca"
+
+    # Fail-closed on incompatible --version / --arch-preset combinations
+    for bad_argv in (
+        ["--version", "v2.1", "--arch-preset", "v2.3-w4-wide"],
+        ["--version", "v2.1", "--arch-preset", "v2.2-base"],
+        ["--version", "v2.2", "--arch-preset", "v2.1-base"],
+        ["--version", "v2.3", "--arch-preset", "v2.2-base"],
+    ):
+        with pytest.raises(ValueError, match="Incompatible"):
+            w3._train_cfg_from_args(w3.parse_args(bad_argv))
+
+    # Symmetric HF namespace isolation for v2.3
+    for bad_prefix in ("wave3_v2_checkpoints", "wave3_v2_checkpoints/sub", "wave3_v22_checkpoints", "wave3_v22_checkpoints/sub"):
+        with pytest.raises(ValueError, match="Namespace isolation violation"):
+            w3.validate_hf_ckpt_prefix("v2.3", bad_prefix)
+    with pytest.raises(ValueError, match="Namespace isolation violation"):
+        w3.validate_hf_ckpt_prefix("v2.1", "wave4_v23_checkpoints")
+    assert w3.validate_hf_ckpt_prefix("v2.3", "wave4_v23_checkpoints") == "wave4_v23_checkpoints"
+
+
+def test_v23_stage1_resume_auto_reconstruct_and_conflict_guard(tmp_path: Path):
+    """CLI3: --resume-from without repeating --arch-preset auto-reconstructs across stage1/stage2/both and rejects conflicting --arch-preset."""
+    import w3_train_worker as w3
+
+    torch.manual_seed(77)
+    cfg = _compact_v23_cfg(mxu_align_tokens=128)
+    m_orig = EncoderV2Base(cfg).eval()
+    ckpt_p = save_v2_checkpoint(tmp_path / "v23_s1.pt", model=m_orig, step=42, stage="stage1")
+
+    feats = torch.randn(2, 240, 144)
+    aux = torch.randn(2, 144, 4)
+    with torch.no_grad():
+        out_orig = m_orig.forward_features(feats, aux)
+
+    # Resuming across stage1, stage2, and both WITHOUT repeating --arch-preset must succeed with 0.0 diff
+    for stage in ("stage1", "stage2", "both"):
+        tcfg = w3._train_cfg_from_args(
+            w3.parse_args(["--version", "v2.2", "--stage", stage, "--resume-from", str(ckpt_p), "--work-dir", str(tmp_path)])
+        )
+        eff_cfg, resolved_s2 = w3._resolve_model_cfg_from_resume_or_stage2(tcfg, tmp_path, model_cfg=None)
+        assert eff_cfg is not None
+        assert eff_cfg.arch_version == "v2.3-w4-wide"
+        assert eff_cfg.stem_type == "mxu_patch"
+        assert (resolved_s2 is not None) == (stage == "stage2")
+
+        rebuilt = w3.build_model_from_train_cfg(tcfg, model_cfg=eff_cfg)
+        assert isinstance(rebuilt.stem, MXUPatchAudioStem)
+        assert rebuilt.cfg.mxu_align_tokens == 128
+        assert rebuilt.cfg.attn_impl == "diff_fused_math"
+
+        meta = load_v2_checkpoint(ckpt_p, model=rebuilt, restore_rng=False)
+        assert meta["step"] == 42
+        rebuilt.eval()
+        with torch.no_grad():
+            out_res = rebuilt.forward_features(feats, aux)
+        for k in out_orig:
+            assert float((out_orig[k] - out_res[k]).abs().max().item()) == 0.0
+
+    # Explicit conflicting --arch-preset on resume must fail closed with a clear ValueError
+    tcfg_bad = w3._train_cfg_from_args(
+        w3.parse_args(
+            [
+                "--version",
+                "v2.2",
+                "--stage",
+                "stage1",
+                "--arch-preset",
+                "v2.2-base",
+                "--resume-from",
+                str(ckpt_p),
+                "--work-dir",
+                str(tmp_path),
+            ]
+        )
+    )
+    with pytest.raises(ValueError, match="Conflicting --arch-preset"):
+        w3._resolve_model_cfg_from_resume_or_stage2(tcfg_bad, tmp_path, model_cfg=None)
+
+
+def test_v23_cli_override_flags_and_bench_telemetry(monkeypatch: pytest.MonkeyPatch):
+    """CLI6 & bench_encoder_mfu: explicit --mxu-align-tokens 0 and --attn-impl sdpa override v2.3 preset defaults and match t_upper telemetry."""
+    import bench_encoder_mfu as bench
+    import w3_train_worker as w3
+
+    # 1) w3_train_worker: omitted preserves preset defaults; explicit 0 / sdpa / auto overrides preset
+    t_omitted = w3._train_cfg_from_args(w3.parse_args(["--arch-preset", "v2.3-w4-wide"]))
+    m_omitted = w3.build_model_from_train_cfg(t_omitted)
+    assert t_omitted.mxu_align_tokens_explicit is False
+    assert m_omitted.cfg.mxu_align_tokens == 128
+    assert m_omitted.mxu_align_tokens == 128
+    assert m_omitted.cfg.attn_impl == "diff_fused_math"
+
+    t_override = w3._train_cfg_from_args(
+        w3.parse_args(["--arch-preset", "v2.3-w4-wide", "--mxu-align-tokens", "0", "--attn-impl", "sdpa"])
+    )
+    m_override = w3.build_model_from_train_cfg(t_override)
+    assert t_override.mxu_align_tokens == 0
+    assert t_override.mxu_align_tokens_explicit is True
+    assert m_override.cfg.mxu_align_tokens == 0
+    assert m_override.mxu_align_tokens == 0
+    assert m_override.cfg.attn_impl == "sdpa"
+    assert all(blk.attn.attn_impl == "sdpa" for blk in m_override.layers)
+
+    t_auto = w3._train_cfg_from_args(w3.parse_args(["--arch-preset", "v2.3-w4-wide", "--attn-impl", "auto"]))
+    m_auto = w3.build_model_from_train_cfg(t_auto)
+    assert t_auto.attn_impl_explicit is True
+    assert m_auto.cfg.attn_impl == "auto"
+
+    # 2) bench_encoder_mfu: parse_args uses None defaults; run_single_config honors overrides & reports resolved t_upper/mxu_align_tokens
+    b_omitted = bench.parse_args(["--arch-preset", "v2.3-w4-wide", "--device", "cpu"])
+    assert b_omitted.mxu_align_tokens is None
+    assert b_omitted.attn_impl is None
+
+    b_override = bench.parse_args(
+        ["--arch-preset", "v2.3-w4-wide", "--device", "cpu", "--mxu-align-tokens", "0", "--attn-impl", "sdpa"]
+    )
+    assert b_override.mxu_align_tokens == 0
+    assert b_override.attn_impl == "sdpa"
+
+    # Fast CPU run_single_config using compact v2.3 model (mxu_align_tokens=128, attn_impl="diff_fused_math")
+    seen_models: list[EncoderV2Base] = []
+
+    def _compact_builder(version: str, *, arch_preset: str | None = None, drop_ratio: float = 0.0, with_teacher_heads: bool = True):
+        cfg_c = _compact_v23_cfg(
+            drop_ratio=float(drop_ratio),
+            mxu_align_tokens=128 if arch_preset == "v2.3-w4-wide" else 0,
+            attn_impl="diff_fused_math" if arch_preset == "v2.3-w4-wide" else "sdpa",
+            with_teacher_heads=with_teacher_heads,
+        )
+        mod = EncoderV2Base(cfg_c)
+        seen_models.append(mod)
+        return mod
+
+    monkeypatch.setattr(bench, "_build_bench_model", _compact_builder)
+    monkeypatch.setattr(
+        bench,
+        "build_synthetic_stage1_batch",
+        lambda batch_size, device, seed=1234: (
+            torch.randn((batch_size, 240, 144), device=device),
+            torch.randn((batch_size, 144, 4), device=device),
+            {k: v.to(device) for k, v in _make_stage1_targets(_compact_v23_cfg(), batch_size, seed=seed).items()},
+        ),
+    )
+
+    # Case A: omitted CLI flags -> keeps preset mxu_align_tokens=128 (so drop_ratio=0.60 aligns T=96 -> T=128) & diff_fused_math
+    res_def = bench.run_single_config(
+        version="v2.2",
+        device=torch.device("cpu"),
+        gpu_name="CPU",
+        batch_size=2,
+        drop_ratio=0.60,
+        mxu_align_tokens=None,
+        grad_checkpoint=0,
+        grad_checkpoint_every=1,
+        use_compile=False,
+        compile_mode="default",
+        use_bf16=False,
+        warmup_steps=1,
+        bench_steps=1,
+        target_seconds=0.0,
+        profile_modules=False,
+        peak_tflops_override=None,
+        attn_impl=None,
+        arch_preset="v2.3-w4-wide",
+    )
+    assert res_def["mxu_align_tokens"] == 128
+    assert res_def["t_upper"] == 128
+    assert res_def["attn_impl"] == "diff_fused_math"
+    assert all(blk.attn.attn_impl == "diff_fused_math" for blk in seen_models[-1].layers)
+
+    # Case B: explicit --mxu-align-tokens 0 --attn-impl sdpa -> overrides preset (T=96, mxu=0, sdpa)
+    res_ov = bench.run_single_config(
+        version="v2.2",
+        device=torch.device("cpu"),
+        gpu_name="CPU",
+        batch_size=2,
+        drop_ratio=0.60,
+        mxu_align_tokens=0,
+        grad_checkpoint=0,
+        grad_checkpoint_every=1,
+        use_compile=False,
+        compile_mode="default",
+        use_bf16=False,
+        warmup_steps=1,
+        bench_steps=1,
+        target_seconds=0.0,
+        profile_modules=False,
+        peak_tflops_override=None,
+        attn_impl="sdpa",
+        arch_preset="v2.3-w4-wide",
+    )
+    assert res_ov["mxu_align_tokens"] == 0
+    assert res_ov["t_upper"] == 96
+    assert res_ov["attn_impl"] == "sdpa"
+    assert all(blk.attn.attn_impl == "sdpa" for blk in seen_models[-1].layers)

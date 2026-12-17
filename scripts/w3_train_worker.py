@@ -128,13 +128,15 @@ WHITENED_TEACHER_KEYS_V22: tuple[str, ...] = ALL4_WHITENED_TEACHER_KEYS
 
 
 def normalize_encoder_version(version: str | None) -> str:
-    """Normalize encoder version string (`'v2.1'`/`'v21'` -> `'v2.1'`, `'v2.2'`/`'v22'` -> `'v2.2'`)."""
+    """Normalize encoder version string (`'v2.1'` -> `'v2.1'`, `'v2.2'` -> `'v2.2'`, `'v2.3'` -> `'v2.3'`)."""
     raw = (version or "v2.1").strip().lower()
     if raw in ("v2.1", "v21", "2.1", "21"):
         return "v2.1"
     if raw in ("v2.2", "v22", "2.2", "22"):
         return "v2.2"
-    raise ValueError(f"Unsupported encoder version {version!r}; expected 'v2.1' or 'v2.2'")
+    if raw in ("v2.3", "v23", "2.3", "23"):
+        return "v2.3"
+    raise ValueError(f"Unsupported encoder version {version!r}; expected 'v2.1', 'v2.2', or 'v2.3'")
 
 
 class PreflightGateError(RuntimeError):
@@ -4935,7 +4937,7 @@ def sync_stage2_pack_from_hf(
 
 
 def validate_hf_ckpt_prefix(version: str | None, hf_ckpt_prefix: str | None) -> str:
-    """Normalize and enforce symmetric HF checkpoint namespace isolation between `v2.1` and `v2.2`."""
+    """Normalize and enforce symmetric HF checkpoint namespace isolation across `v2.1`, `v2.2`, and `v2.3`."""
     import posixpath
 
     ver = normalize_encoder_version(version)
@@ -4953,10 +4955,25 @@ def validate_hf_ckpt_prefix(version: str | None, hf_ckpt_prefix: str | None) -> 
             "Namespace isolation violation: encoder v2.2 MUST NOT write to legacy 'wave3_v2_checkpoints' "
             f"(or subpath {norm!r}); use 'wave3_v22_checkpoints'."
         )
-    if ver == "v2.1" and (norm == "wave3_v22_checkpoints" or norm.startswith("wave3_v22_checkpoints/")):
+    if ver == "v2.3" and (
+        norm == "wave3_v2_checkpoints"
+        or norm.startswith("wave3_v2_checkpoints/")
+        or norm == "wave3_v22_checkpoints"
+        or norm.startswith("wave3_v22_checkpoints/")
+    ):
         raise ValueError(
-            "Namespace isolation violation: encoder v2.1 MUST NOT write to v2.2 'wave3_v22_checkpoints' "
-            f"(or subpath {norm!r}); use 'wave3_v2_checkpoints'."
+            "Namespace isolation violation: encoder v2.3 MUST NOT write to legacy 'wave3_v2_checkpoints' or "
+            f"'wave3_v22_checkpoints' (got {norm!r}); use 'wave4_v23_checkpoints'."
+        )
+    if ver == "v2.1" and (
+        norm == "wave3_v22_checkpoints"
+        or norm.startswith("wave3_v22_checkpoints/")
+        or norm == "wave4_v23_checkpoints"
+        or norm.startswith("wave4_v23_checkpoints/")
+    ):
+        raise ValueError(
+            "Namespace isolation violation: encoder v2.1 MUST NOT write to v2.2/v2.3 checkpoint namespaces "
+            f"(got {norm!r}); use 'wave3_v2_checkpoints'."
         )
     return norm
 
@@ -5835,7 +5852,7 @@ def run_preflight_gate(
 
 @dataclass
 class TrainV2Config:
-    version: str = "v2.1"  # "v2.1" | "v2.2"
+    version: str = "v2.1"  # "v2.1" | "v2.2" | "v2.3"
     stage: str = "both"  # "stage1" | "stage2" | "both"
     work_dir: str = "/content/w3_train_work"
     shared_cache_dir: str | None = None  # optional shared cache root for s1/s2_frontend_mmap, teachers_hf, stage2_hf, meta_cache
@@ -5849,6 +5866,7 @@ class TrainV2Config:
     grad_checkpoint: bool = False
     grad_checkpoint_every: int = 1
     mxu_align_tokens: int = 0
+    mxu_align_tokens_explicit: bool = False
     num_workers: int = 8
     prefetch_factor: int = 4
     hf_repo: str = "hisamiii/eigenrhythm-cache"
@@ -5887,6 +5905,7 @@ class TrainV2Config:
     use_compile: bool = True
     compile_mode: str = "default"
     attn_impl: str = "auto"  # "auto" (TPU diff_fused_math when T<=192, SDPA elsewhere) | "sdpa" | "diff_fused_math"
+    attn_impl_explicit: bool = False
     fused_layer_weighting: bool = True
     compiled_post_bwd: bool = True
     exclude_cf_in_stage1: bool = True
@@ -5948,10 +5967,32 @@ class TrainV2Config:
 
     def __post_init__(self) -> None:
         self.version = normalize_encoder_version(self.version)
+        if self.arch_preset is not None:
+            ap = str(self.arch_preset).strip().lower() or None
+            self.arch_preset = ap
+            if ap == "v2.3-w4-wide" and self.version == "v2.1":
+                raise ValueError(
+                    "Incompatible config: --version v2.1 cannot be combined with --arch-preset v2.3-w4-wide "
+                    "(v2.1 disables ZCA whitening, loudness PC removal, and v2.2+ input aug). "
+                    "Omit --version or pass --version v2.3 (or v2.2)."
+                )
+            if ap == "v2.2-base" and self.version != "v2.2":
+                raise ValueError(
+                    f"Incompatible config: --version {self.version} cannot be combined with --arch-preset v2.2-base. "
+                    "Omit --version or pass --version v2.2."
+                )
+            if ap == "v2.1-base" and self.version != "v2.1":
+                raise ValueError(
+                    f"Incompatible config: --version {self.version} cannot be combined with --arch-preset v2.1-base. "
+                    "Omit --version or pass --version v2.1."
+                )
         if self.hf_ckpt_prefix is None:
-            self.hf_ckpt_prefix = (
-                "wave3_v22_checkpoints" if self.version == "v2.2" else "wave3_v2_checkpoints"
-            )
+            if self.version == "v2.3" or self.arch_preset == "v2.3-w4-wide":
+                self.hf_ckpt_prefix = "wave4_v23_checkpoints"
+            elif self.version == "v2.2":
+                self.hf_ckpt_prefix = "wave3_v22_checkpoints"
+            else:
+                self.hf_ckpt_prefix = "wave3_v2_checkpoints"
         self.hf_ckpt_prefix = validate_hf_ckpt_prefix(self.version, self.hf_ckpt_prefix)
         if self.batch_size is not None and int(self.batch_size) <= 0:
             self.batch_size = None
@@ -5996,6 +6037,24 @@ class TrainV2Config:
         }
         base_kw.update(overrides)
         return cls(**base_kw)
+
+    @classmethod
+    def v23_defaults(cls, **overrides: Any) -> TrainV2Config:
+        """Canonical `encoder_v2.3-w4-wide` (`#605`) training configuration with isolated Wave-4 HF namespace."""
+        kw: dict[str, Any] = {
+            "version": "v2.3",
+            "arch_preset": "v2.3-w4-wide",
+            "hf_ckpt_prefix": "wave4_v23_checkpoints",
+            "drop_ratio": 0.4667,
+            "mxu_align_tokens": 128,
+            "attn_impl": "diff_fused_math",
+        }
+        if "mxu_align_tokens" in overrides and "mxu_align_tokens_explicit" not in overrides:
+            kw["mxu_align_tokens_explicit"] = True
+        if "attn_impl" in overrides and "attn_impl_explicit" not in overrides:
+            kw["attn_impl_explicit"] = True
+        kw.update(overrides)
+        return cls.v22_defaults(**kw)
 
 
 def verify_stage2_acoustic_invariance(
@@ -6081,11 +6140,12 @@ SCALING_MODEL_PRESETS: dict[str, dict[str, int | str]] = {
 
 
 def build_model_from_train_cfg(tcfg: TrainV2Config, *, model_cfg: EncoderV2BaseConfig | None = None) -> EncoderV2Base:
-    """Build `EncoderV2Base` honoring `v2.1`/`v2.2` version, `--arch-preset`, `#580` hooks, and `#578` scaling presets."""
+    """Build `EncoderV2Base` honoring `v2.1`/`v2.2`/`v2.3` version, `--arch-preset`, `#580` hooks, and `#578` scaling presets."""
     if model_cfg is not None:
         cfg = copy.deepcopy(model_cfg)
     else:
         ver = normalize_encoder_version(tcfg.version)
+        is_v22_plus = ver in ("v2.2", "v2.3")
         arch_key = None if tcfg.arch_preset is None else str(tcfg.arch_preset).strip().lower()
         preset_key = None if tcfg.model_preset is None else str(tcfg.model_preset).strip().lower()
         if arch_key:
@@ -6098,7 +6158,15 @@ def build_model_from_train_cfg(tcfg: TrainV2Config, *, model_cfg: EncoderV2BaseC
                 with_teacher_heads=True,
             )
         elif preset_key in (None, "", "base"):
-            if ver == "v2.2":
+            if ver == "v2.3":
+                cfg = EncoderV2BaseConfig.v23_w4_wide(
+                    use_qk_norm=tcfg.use_qk_norm,
+                    drop_ratio=tcfg.drop_ratio,
+                    use_block_attnres=tcfg.use_block_attnres,
+                    loop_upper_repeats=tcfg.loop_upper_repeats,
+                    with_teacher_heads=True,
+                )
+            elif ver == "v2.2":
                 cfg = EncoderV2BaseConfig.v22_base(
                     use_qk_norm=tcfg.use_qk_norm,
                     drop_ratio=tcfg.drop_ratio,
@@ -6119,7 +6187,7 @@ def build_model_from_train_cfg(tcfg: TrainV2Config, *, model_cfg: EncoderV2BaseC
             cfg = EncoderV2BaseConfig(
                 tier="base",
                 backbone_type=str(spec["backbone_type"]),
-                arch_version="v2.2-w3-base" if ver == "v2.2" else "v2.1-w3-base",
+                arch_version="v2.2-w3-base" if is_v22_plus else "v2.1-w3-base",
                 d_model=int(spec["d_model"]),
                 n_early_layers=int(spec["n_early_layers"]),
                 n_layers=int(spec["n_layers"]),
@@ -6135,13 +6203,13 @@ def build_model_from_train_cfg(tcfg: TrainV2Config, *, model_cfg: EncoderV2BaseC
                 drop_ratio=float(tcfg.drop_ratio),
                 use_block_attnres=bool(tcfg.use_block_attnres),
                 loop_upper_repeats=int(tcfg.loop_upper_repeats),
-                with_acoustic_mrl_head=(ver == "v2.2"),
-                cf_side_adapter=(ver == "v2.2"),
-                isolate_dynamics_trunk=(ver == "v2.2"),
-                use_subln=(ver == "v2.2"),
-                contiguous_energy_bands=(ver == "v2.2"),
-                use_trajectory_delta=(ver != "v2.2"),
-                cf_per_group_norm=True if ver == "v2.2" else None,
+                with_acoustic_mrl_head=is_v22_plus,
+                cf_side_adapter=is_v22_plus,
+                isolate_dynamics_trunk=is_v22_plus,
+                use_subln=is_v22_plus,
+                contiguous_energy_bands=is_v22_plus,
+                use_trajectory_delta=(not is_v22_plus),
+                cf_per_group_norm=True if is_v22_plus else None,
                 with_teacher_heads=True,
             )
         else:
@@ -6150,12 +6218,68 @@ def build_model_from_train_cfg(tcfg: TrainV2Config, *, model_cfg: EncoderV2BaseC
             )
     cfg.grad_checkpoint = bool(tcfg.grad_checkpoint)
     cfg.grad_checkpoint_every = max(1, int(tcfg.grad_checkpoint_every))
-    if int(tcfg.mxu_align_tokens) > 0:
-        cfg.mxu_align_tokens = int(tcfg.mxu_align_tokens)
-    if not (cfg.arch_version == "v2.3-w4-wide" and str(tcfg.attn_impl) == "auto"):
+    if bool(getattr(tcfg, "mxu_align_tokens_explicit", False)) or int(tcfg.mxu_align_tokens) > 0:
+        cfg.mxu_align_tokens = max(0, int(tcfg.mxu_align_tokens))
+    if bool(getattr(tcfg, "attn_impl_explicit", False)) or not (
+        cfg.arch_version == "v2.3-w4-wide" and str(tcfg.attn_impl) == "auto"
+    ):
         cfg.attn_impl = str(tcfg.attn_impl)
     cfg.fused_layer_weighting = bool(tcfg.fused_layer_weighting)
     return EncoderV2Base(cfg)
+
+
+def _resolve_model_cfg_from_resume_or_stage2(
+    tcfg: TrainV2Config,
+    work_d: Path,
+    *,
+    model_cfg: EncoderV2BaseConfig | None = None,
+) -> tuple[EncoderV2BaseConfig | None, Path | None]:
+    """Auto-reconstruct `EncoderV2BaseConfig` from checkpoint `cfg` on resume (all stages) or standalone Stage-2.
+
+    Fails closed with `ValueError` if the user explicitly supplied a conflicting `--arch-preset`.
+    Returns `(effective_model_cfg, resolved_s1_ckpt_for_s2)`.
+    """
+    if model_cfg is not None:
+        return model_cfg, None
+    ckpt_path: Path | None = None
+    resolved_s1_ckpt_for_s2: Path | None = None
+    if tcfg.stage == "stage2":
+        resolved_s1_ckpt_for_s2 = _resolve_stage1_ckpt_path(tcfg, work_d)
+        ckpt_path = resolved_s1_ckpt_for_s2
+    elif tcfg.resume_from:
+        ckpt_path = _resolve_resume_ckpt_path(tcfg.resume_from, tcfg.hf_repo, work_d / "s1_resume_hf")
+    if ckpt_path is None:
+        return None, None
+
+    _peek_ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+    try:
+        saved_cfg = _peek_ckpt.get("cfg")
+        if not (isinstance(saved_cfg, dict) and saved_cfg):
+            return None, resolved_s1_ckpt_for_s2
+        ckpt_cfg = EncoderV2BaseConfig.from_dict(saved_cfg)
+    finally:
+        del _peek_ckpt
+
+    arch_key = None if tcfg.arch_preset is None else str(tcfg.arch_preset).strip().lower()
+    if arch_key:
+        expected_cfg = EncoderV2BaseConfig.from_preset(arch_key)
+        if ckpt_cfg.arch_version != expected_cfg.arch_version or ckpt_cfg.stem_type != expected_cfg.stem_type:
+            raise ValueError(
+                f"Conflicting --arch-preset {tcfg.arch_preset!r} "
+                f"(expects arch_version={expected_cfg.arch_version!r}, stem_type={expected_cfg.stem_type!r}) "
+                f"for checkpoint {ckpt_path} "
+                f"(saved arch_version={ckpt_cfg.arch_version!r}, stem_type={ckpt_cfg.stem_type!r}). "
+                "Omit --arch-preset to auto-reconstruct from the checkpoint, or pass the matching preset."
+            )
+    log.info(
+        "Auto-reconstructed model config from %s for stage=%s (arch_version=%s, stem_type=%s, d_model=%d)",
+        ckpt_path,
+        tcfg.stage,
+        ckpt_cfg.arch_version,
+        ckpt_cfg.stem_type,
+        ckpt_cfg.d_model,
+    )
+    return ckpt_cfg, resolved_s1_ckpt_for_s2
 
 
 def run_synthetic_pipeline_smoke(
@@ -6218,23 +6342,11 @@ def run_synthetic_pipeline_smoke(
     targets_all["valid_mert"][0] = False
     targets_all["stem_valid_mask"][1, 3] = False
 
-    # For standalone Stage-2 (or Stage-1 resume without explicit model_cfg), auto-reconstruct architecture
-    # from the checkpoint's saved `cfg` so `v2.3-w4-wide` checkpoints load without requiring CLI flags.
-    resolved_s1_ckpt_for_s2: Path | None = None
-    effective_model_cfg = model_cfg
-    if effective_model_cfg is None and tcfg.stage == "stage2":
-        resolved_s1_ckpt_for_s2 = _resolve_stage1_ckpt_path(tcfg, work_d)
-        _peek_ckpt = torch.load(resolved_s1_ckpt_for_s2, map_location="cpu", weights_only=False)
-        if isinstance(_peek_ckpt.get("cfg"), dict) and _peek_ckpt["cfg"]:
-            effective_model_cfg = EncoderV2BaseConfig.from_dict(_peek_ckpt["cfg"])
-            log.info(
-                "Standalone Stage-2 auto-reconstructed model config from %s (arch_version=%s, stem_type=%s, d_model=%d)",
-                resolved_s1_ckpt_for_s2,
-                effective_model_cfg.arch_version,
-                effective_model_cfg.stem_type,
-                effective_model_cfg.d_model,
-            )
-        del _peek_ckpt
+    # For standalone Stage-2 or resume on any stage without explicit model_cfg, auto-reconstruct
+    # architecture from checkpoint `cfg` so `v2.3-w4-wide` checkpoints load without repeating CLI flags.
+    effective_model_cfg, resolved_s1_ckpt_for_s2 = _resolve_model_cfg_from_resume_or_stage2(
+        tcfg, work_d, model_cfg=model_cfg
+    )
 
     model = build_model_from_train_cfg(tcfg, model_cfg=effective_model_cfg).to(device)
     fp8_info = maybe_enable_torchao_fp8(model, use_fp8=tcfg.use_fp8, device=device)
@@ -6591,7 +6703,7 @@ def run_production_training(
         gpu_name,
         vram_gb,
         requested_batch_size=tcfg.batch_size,
-        unmasked_safe=(ver == "v2.2"),
+        unmasked_safe=(ver in ("v2.2", "v2.3")),
     )
     grad_accum = (
         int(tcfg.grad_accum)
@@ -6602,29 +6714,17 @@ def run_production_training(
     cache_root = Path(tcfg.shared_cache_dir) if tcfg.shared_cache_dir else work_d
     meta_d = cache_root / "meta_cache"
     work_d.mkdir(parents=True, exist_ok=True)
-    n_samples = int(model_cfg.chunk_samples if model_cfg is not None else 360_000)
+
+    # For standalone Stage-2 or resume on any stage without explicit model_cfg, auto-reconstruct
+    # architecture from checkpoint `cfg` so `v2.3-w4-wide` checkpoints load without repeating CLI flags.
+    effective_model_cfg, resolved_s1_ckpt_for_s2 = _resolve_model_cfg_from_resume_or_stage2(
+        tcfg, work_d, model_cfg=model_cfg
+    )
+    n_samples = int(effective_model_cfg.chunk_samples if effective_model_cfg is not None else 360_000)
     seq_len = (n_samples // 250) // 6
 
-    # For standalone Stage-2 (or Stage-1 resume without explicit model_cfg), auto-reconstruct architecture
-    # from the checkpoint's saved `cfg` so `v2.3-w4-wide` checkpoints load without requiring CLI flags.
-    resolved_s1_ckpt_for_s2: Path | None = None
-    effective_model_cfg = model_cfg
-    if effective_model_cfg is None and tcfg.stage == "stage2":
-        resolved_s1_ckpt_for_s2 = _resolve_stage1_ckpt_path(tcfg, work_d)
-        _peek_ckpt = torch.load(resolved_s1_ckpt_for_s2, map_location="cpu", weights_only=False)
-        if isinstance(_peek_ckpt.get("cfg"), dict) and _peek_ckpt["cfg"]:
-            effective_model_cfg = EncoderV2BaseConfig.from_dict(_peek_ckpt["cfg"])
-            log.info(
-                "Standalone Stage-2 auto-reconstructed model config from %s (arch_version=%s, stem_type=%s, d_model=%d)",
-                resolved_s1_ckpt_for_s2,
-                effective_model_cfg.arch_version,
-                effective_model_cfg.stem_type,
-                effective_model_cfg.d_model,
-            )
-        del _peek_ckpt
-
     model = build_model_from_train_cfg(tcfg, model_cfg=effective_model_cfg).to(device)
-    if device.type == "tpu" and int(model.mxu_align_tokens) == 0:
+    if device.type == "tpu" and int(model.mxu_align_tokens) == 0 and not bool(tcfg.mxu_align_tokens_explicit):
         # Avoid unaligned T=96 Pallas/SDPA cliff on TPU systolic arrays unless explicitly overridden
         model.mxu_align_tokens = 128
         model.cfg.mxu_align_tokens = 128
@@ -6899,7 +6999,7 @@ def run_production_training(
                         eq_tilt_db=(-abs(float(tcfg.eq_tilt_db)), abs(float(tcfg.eq_tilt_db))),
                     )
                 ).to(device).train()
-                if ver == "v2.2"
+                if ver in ("v2.2", "v2.3")
                 else None
             )
             v22_tail_input_aug: Stage1LoudnessEQAugment | None = (
@@ -6955,7 +7055,11 @@ def run_production_training(
                 if ckpt_whitener is not None:
                     whitener = ckpt_whitener
                 else:
-                    w_keys = WHITENED_TEACHER_KEYS_V22 if (ver == "v2.2" or tcfg.whitener_mode == "zca") else WHITENED_TEACHER_KEYS
+                    w_keys = (
+                        WHITENED_TEACHER_KEYS_V22
+                        if (ver in ("v2.2", "v2.3") or tcfg.whitener_mode == "zca")
+                        else WHITENED_TEACHER_KEYS
+                    )
                     whitener = fit_stage1_teacher_whitener(
                         shard_index,
                         train_s1_indices,
@@ -8400,7 +8504,7 @@ def run_production_training(
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Wave 3 high-MFU encoder_v2_base training worker (#550 / #596)")
-    p.add_argument("--version", choices=("v2.1", "v2.2", "v21", "v22"), default="v2.1")
+    p.add_argument("--version", choices=("v2.1", "v2.2", "v2.3", "v21", "v22", "v23"), default=None)
     p.add_argument("--stage", choices=("stage1", "stage2", "both"), default="both")
     p.add_argument("--work-dir", default="/content/w3_train_work")
     p.add_argument("--shared-cache-dir", default=None, help="Shared cache root for s1/s2_frontend_mmap, teachers_hf, stage2_hf, meta_cache")
@@ -8521,10 +8625,44 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 
 def _train_cfg_from_args(args: argparse.Namespace) -> TrainV2Config:
-    ver = normalize_encoder_version(args.version)
-    base = TrainV2Config.v22_defaults() if ver == "v2.2" else TrainV2Config()
-    arch_preset = getattr(args, "arch_preset", None)
-    is_v23_wide = arch_preset == "v2.3-w4-wide"
+    arch_preset_raw = getattr(args, "arch_preset", None)
+    arch_preset = None if arch_preset_raw is None else (str(arch_preset_raw).strip().lower() or None)
+    if args.version is None:
+        if arch_preset == "v2.3-w4-wide":
+            ver = "v2.3"
+        elif arch_preset == "v2.2-base":
+            ver = "v2.2"
+        else:
+            ver = "v2.1"
+    else:
+        ver = normalize_encoder_version(args.version)
+        if arch_preset == "v2.3-w4-wide" and ver == "v2.1":
+            raise ValueError(
+                "Incompatible CLI flags: --version v2.1 cannot be combined with --arch-preset v2.3-w4-wide "
+                "(v2.1 disables ZCA whitening, loudness PC removal, and v2.2+ input aug). "
+                "Omit --version or pass --version v2.3 (or v2.2)."
+            )
+        if arch_preset == "v2.2-base" and ver != "v2.2":
+            raise ValueError(
+                f"Incompatible CLI flags: --version {ver} cannot be combined with --arch-preset v2.2-base. "
+                "Omit --version or pass --version v2.2."
+            )
+        if arch_preset == "v2.1-base" and ver != "v2.1":
+            raise ValueError(
+                f"Incompatible CLI flags: --version {ver} cannot be combined with --arch-preset v2.1-base. "
+                "Omit --version or pass --version v2.1."
+            )
+
+    if ver == "v2.3" and arch_preset is None and not getattr(args, "resume_from", None):
+        arch_preset = "v2.3-w4-wide"
+    is_v23_wide = (ver == "v2.3") or (arch_preset == "v2.3-w4-wide")
+    if is_v23_wide:
+        base = TrainV2Config.v23_defaults(version=ver, arch_preset=arch_preset)
+    elif ver == "v2.2":
+        base = TrainV2Config.v22_defaults()
+    else:
+        base = TrainV2Config()
+
     eff_drop_ratio = (
         float(args.drop_ratio)
         if args.drop_ratio is not None
@@ -8555,7 +8693,9 @@ def _train_cfg_from_args(args: argparse.Namespace) -> TrainV2Config:
         grad_checkpoint=bool(args.grad_checkpoint),
         grad_checkpoint_every=max(1, int(args.grad_checkpoint_every)),
         mxu_align_tokens=eff_mxu_align,
+        mxu_align_tokens_explicit=(args.mxu_align_tokens is not None),
         attn_impl=eff_attn_impl,
+        attn_impl_explicit=(args.attn_impl is not None),
         fused_layer_weighting=bool(args.fused_layer_weighting),
         compiled_post_bwd=bool(args.compiled_post_bwd),
         exclude_cf_in_stage1=bool(args.exclude_cf_in_stage1),
