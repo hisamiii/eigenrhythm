@@ -239,6 +239,7 @@ def load_encoder_checkpoint(
         "stage": str(ckpt.get("stage", "unknown")),
         "step": int(ckpt.get("step", 0)),
         "arch_version": str(ckpt.get("arch_version") or getattr(model.cfg, "arch_version", "unknown")),
+        "stem_type": str(getattr(model.cfg, "stem_type", "legacy")),
         "stage2_frozen_trunk": bool(ckpt.get("stage2_frozen_trunk", False)),
         "ema_available": bool(ema_available),
         "loaded_from_ema": bool(ema_loaded),

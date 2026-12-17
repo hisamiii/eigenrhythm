@@ -65,6 +65,7 @@ from eigenrhythm.encoder_v1.model import (
     MERTTeacherProjector,
     PerHeadLayerWeighting,
     RMSNorm,
+    SwiGLUConformerFFN,
     TeacherDistillProjector,
     _build_rope_cache,
     extract_mrl_prefixes,
@@ -91,6 +92,120 @@ ONNX_V2_OUTPUT_NAMES: tuple[str, ...] = (
     "trajectory",
 )
 ONNX_V22_OUTPUT_NAMES: tuple[str, ...] = ONNX_V2_OUTPUT_NAMES + ("acoustic_mrl_emb",)
+ARCH_PRESET_NAMES: tuple[str, ...] = ("v2.1-base", "v2.2-base", "v2.3-w4-wide")
+STEM_TYPES: tuple[str, ...] = ("legacy", "mxu_patch")
+
+
+class MXUPatchAudioStem(nn.Module):
+    """MXU-128 friendly spectro-temporal audio patch stem (`stem_type="mxu_patch"`).
+
+    Replaces narrow `Conv2d(1->16->32)` + depthwise `ConvNeXt1D` layers with pure MXU-128 aligned
+    dense projections (`K=1920=15*128`, `3*d_model`, `SwiGLU`) while preserving:
+      1. Exact 6x temporal subsampling (`T_frames=1440 -> T_out=240`, matching `FreqTimeConv2dStem`).
+      2. Exact per-stream channel calibration (`mid`, floored-RMS `side`, `cqt`, `energy`) for
+         mono/stereo invariance (`V12-02`) and `-6/+6 dB` loudness invariance.
+      3. Zero `Conv2d` / depthwise `Conv1d` ops, zero Dynamo graph breaks, and pure ONNX-safe ops.
+    """
+
+    def __init__(
+        self,
+        n_mels_mid: int,
+        n_mels_side: int,
+        n_cqt_bins: int,
+        n_energy_feats: int,
+        d_model: int,
+        *,
+        stem_ffn_dim: int = 2048,
+        dropout: float = 0.0,
+    ):
+        super().__init__()
+        self.n_mels_mid = int(n_mels_mid)
+        self.n_mels_side = int(n_mels_side)
+        self.n_cqt_bins = int(n_cqt_bins)
+        self.n_energy_feats = int(n_energy_feats)
+        self.in_channels = self.n_mels_mid + self.n_mels_side + self.n_cqt_bins + self.n_energy_feats
+        self.d_model = int(d_model)
+        self.stem_ffn_dim = int(stem_ffn_dim)
+        self.patch_frames = 8
+        self.temporal_stride = 6
+
+        # Identical per-stream channel calibration to FreqTimeConv2dStem (preserves mono/stereo & loudness invariance)
+        self.mid_feat_norm = RMSNorm(self.n_mels_mid)
+        self.side_feat_norm = RMSNorm(self.n_mels_side)
+        self.cqt_feat_norm = RMSNorm(self.n_cqt_bins)
+        self.energy_feat_norm = RMSNorm(self.n_energy_feats)
+
+        # Overlapping 8-frame stride-6 patch projection (240 * 8 = 1920 = 15 * 128 exact MXU-128 alignment!)
+        patch_dim = self.in_channels * self.patch_frames
+        self.patch_norm = RMSNorm(patch_dim)
+        self.patch_proj = nn.Linear(patch_dim, self.d_model)
+
+        # Local 3-token (~208 ms) context mixing via dense MXU-128 GEMM (replaces EarlyConvNeXt depthwise Conv1d)
+        self.ctx_norm = RMSNorm(self.d_model)
+        self.ctx_proj = nn.Linear(3 * self.d_model, self.d_model)
+        self.ctx_drop = nn.Dropout(float(dropout))
+
+        # Residual SwiGLU spectro-temporal refinement block
+        self.ff_norm = RMSNorm(self.d_model)
+        self.ff = SwiGLUConformerFFN(self.d_model, self.stem_ffn_dim, dropout=float(dropout))
+        self.out_norm = RMSNorm(self.d_model)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Transform `(B, 240, T_frames)` or `(B, 1, 240, T_frames)` -> `(B, T_out, d_model)`."""
+        if x.ndim == 4 and x.shape[1] == 1:
+            x = x.squeeze(1)
+        if x.ndim != 3:
+            raise ValueError(f"MXUPatchAudioStem expected 3D (B, F, T) or 4D (B, 1, F, T), got shape {tuple(x.shape)}")
+        B, C, T = x.shape
+        if C != self.in_channels:
+            raise ValueError(f"MXUPatchAudioStem expected C={self.in_channels}, got C={C}")
+
+        i0 = self.n_mels_mid
+        i1 = i0 + self.n_mels_side
+        i2 = i1 + self.n_cqt_bins
+
+        x_t = x.transpose(1, 2)  # (B, T, 240)
+        mid = self.mid_feat_norm(x_t[:, :, :i0])
+        # Preserve frontend `side_gate` attenuation with floored RMS denominator >= 1.0 (V12-02)
+        side_in = x_t[:, :, i0:i1]
+        side_f = side_in.float()
+        side_rms = torch.sqrt(side_f.pow(2).mean(dim=-1, keepdim=True) + self.side_feat_norm.eps)
+        side = ((side_f / torch.clamp(side_rms, min=1.0)) * self.side_feat_norm.weight.float()).to(side_in.dtype)
+        cqt = self.cqt_feat_norm(x_t[:, :, i1:i2])
+        eng = self.energy_feat_norm(x_t[:, :, i2:])
+        cal = torch.cat([mid, side, cqt, eng], dim=-1)  # (B, T, C)
+
+        stride = self.temporal_stride
+        rem = T % stride
+        if rem != 0:
+            pad_n = stride - rem
+            cal = torch.cat([cal, cal[:, -1:, :].expand(B, pad_n, C)], dim=1)
+            T = T + pad_n
+        T_out = T // stride
+
+        # Pure reshape + boundary slice + concat -> overlapping 8-frame patches (100% ONNX & Dynamo safe)
+        core = cal.reshape(B, T_out, stride, C)  # (B, T_out, 6, C)
+        z_frame = torch.zeros((B, 1, 1, C), device=cal.device, dtype=cal.dtype)
+        left = torch.cat([z_frame, core[:, :-1, stride - 1 : stride, :]], dim=1)
+        right = torch.cat([core[:, 1:, 0:1, :], z_frame], dim=1)
+        patches = torch.cat([left, core, right], dim=2).reshape(B, T_out, self.patch_frames * C)
+
+        h = F.silu(self.patch_proj(self.patch_norm(patches)))  # (B, T_out, D)
+
+        # 3-token local temporal context fusion (pure 3*D -> D MXU GEMM)
+        hn = self.ctx_norm(h)
+        z_tok = torch.zeros((B, 1, self.d_model), device=h.device, dtype=h.dtype)
+        h_ctx = torch.cat(
+            [
+                torch.cat([z_tok, hn[:, :-1, :]], dim=1),
+                hn,
+                torch.cat([hn[:, 1:, :], z_tok], dim=1),
+            ],
+            dim=-1,
+        )
+        h = h + self.ctx_drop(self.ctx_proj(h_ctx))
+        h = h + self.ff(self.ff_norm(h))
+        return self.out_norm(h)
 
 
 def _gated_stream_summary(stream_compact: torch.Tensor, stem_active: torch.Tensor) -> torch.Tensor:
@@ -621,6 +736,8 @@ class EncoderV2BaseConfig:
     n_energy_feats: int = 12
     stem_c2d: int = 32
     stem_c_aux: int = 96
+    stem_type: str = "legacy"  # "legacy" (FreqTimeConv2dStem) | "mxu_patch" (MXUPatchAudioStem)
+    stem_ffn_dim: int = 2048
 
     # Promoted hybrid_diffv2_drop45 base trunk (~124M serving params)
     d_model: int = 768
@@ -697,6 +814,10 @@ class EncoderV2BaseConfig:
     def __post_init__(self) -> None:
         if self.tier != "base":
             raise ValueError(f"encoder_v2 production pipeline is base-only (got tier={self.tier!r})")
+        if self.stem_type not in STEM_TYPES:
+            raise ValueError(f"Unsupported stem_type={self.stem_type!r}; expected one of {STEM_TYPES}")
+        if int(self.stem_ffn_dim) < 1:
+            raise ValueError(f"stem_ffn_dim must be >= 1, got {self.stem_ffn_dim}")
         if self.n_kv_heads is None:
             self.n_kv_heads = self.n_heads
         if self.n_heads % self.n_kv_heads != 0:
@@ -828,6 +949,109 @@ class EncoderV2BaseConfig:
             cf_per_group_norm=True,
         )
 
+    @classmethod
+    def v23_w4_wide(
+        cls,
+        *,
+        use_qk_norm: bool = True,
+        drop_ratio: float = 0.4667,
+        mxu_align_tokens: int = 128,
+        attn_impl: str = "diff_fused_math",
+        use_block_attnres: bool = False,
+        loop_upper_repeats: int = 1,
+        with_teacher_heads: bool = True,
+    ) -> EncoderV2BaseConfig:
+        """Wave-4 MXU-128 aligned wide `V6E1` 40%+ MFU preset (`v2.3-w4-wide`, ~230M serving params).
+
+        Pareto-optimal V6E1 roofline design (benchmarked vs `d=1024`/`1280` & `L=12`/`14`):
+          - `d_model=1024`, `n_layers=12`, `n_early_layers=0`, `head_dim=128`, `n_heads=8`,
+            GQA `n_kv_heads=4` (2:1 paired-Q/K DiffV2), `ffn_dim=3584` (`28*128`), `dropout=0.0`
+          - `stem_type="mxu_patch"` (`MXUPatchAudioStem`, `stem_ffn_dim=2560`, zero narrow `Conv2d`
+            and zero depthwise `Conv1d`, 97.4% MXU-128 packing efficiency)
+          - Preserves all `v2.2` heads (`mulan`, `clap2`, `mert`, `omar`/5-stream, `dynamics_16`,
+            `stem_active`, `acoustic_mrl_emb`, `cf_branch` gated side-adapter), `PerHeadLayerWeighting`
+            fused path, and exact `-6/+6 dB` loudness invariance.
+        """
+        return cls(
+            tier="base",
+            backbone_type="wide_mxu_diffv2_drop47_qknorm",
+            arch_version="v2.3-w4-wide",
+            stem_type="mxu_patch",
+            stem_ffn_dim=2560,
+            d_model=1024,
+            n_early_layers=0,
+            n_layers=12,
+            n_heads=8,
+            n_kv_heads=4,
+            ffn_dim=3584,
+            early_ffn_dim=3584,
+            dropout=0.0,
+            readout_heads=8,
+            use_qk_norm=bool(use_qk_norm),
+            drop_ratio=float(drop_ratio),
+            mxu_align_tokens=int(mxu_align_tokens),
+            attn_impl=str(attn_impl),
+            fused_layer_weighting=True,
+            use_block_attnres=bool(use_block_attnres),
+            loop_upper_repeats=int(loop_upper_repeats),
+            with_teacher_heads=bool(with_teacher_heads),
+            with_acoustic_mrl_head=True,
+            acoustic_mrl_dim=256,
+            acoustic_mrl_dims=MRL_CF_DIMS,
+            cf_side_adapter=True,
+            cf_side_adapter_layers=4,
+            cf_side_adapter_dim=320,
+            cf_side_adapter_ffn_dim=640,
+            cf_side_adapter_fusion_dim=512,
+            cf_side_temporal_stride=4,
+            isolate_dynamics_trunk=True,
+            use_subln=True,
+            contiguous_energy_bands=True,
+            use_trajectory_delta=False,
+            cf_per_group_norm=True,
+        )
+
+    @classmethod
+    def from_preset(
+        cls,
+        preset: str,
+        *,
+        use_qk_norm: bool = True,
+        drop_ratio: float | None = None,
+        use_block_attnres: bool = False,
+        loop_upper_repeats: int = 1,
+        with_teacher_heads: bool = True,
+    ) -> EncoderV2BaseConfig:
+        """Single source of truth for constructing an `EncoderV2BaseConfig` from a named arch preset."""
+        p = str(preset).strip().lower().replace("_", "-")
+        if p in ("v2.1", "v2.1-base", "v21", "v21-base", "base"):
+            return cls.base(
+                use_qk_norm=use_qk_norm,
+                drop_ratio=0.60 if drop_ratio is None else float(drop_ratio),
+                use_block_attnres=use_block_attnres,
+                loop_upper_repeats=loop_upper_repeats,
+                with_teacher_heads=with_teacher_heads,
+            )
+        if p in ("v2.2", "v2.2-base", "v22", "v22-base"):
+            return cls.v22_base(
+                use_qk_norm=use_qk_norm,
+                drop_ratio=0.60 if drop_ratio is None else float(drop_ratio),
+                use_block_attnres=use_block_attnres,
+                loop_upper_repeats=loop_upper_repeats,
+                with_teacher_heads=with_teacher_heads,
+            )
+        if p in ("v2.3-w4-wide", "v23-w4-wide", "v2.3", "w4-wide"):
+            return cls.v23_w4_wide(
+                use_qk_norm=use_qk_norm,
+                drop_ratio=0.4667 if drop_ratio is None else float(drop_ratio),
+                use_block_attnres=use_block_attnres,
+                loop_upper_repeats=loop_upper_repeats,
+                with_teacher_heads=with_teacher_heads,
+            )
+        raise ValueError(
+            f"Unknown encoder_v2 arch preset {preset!r}; expected one of {ARCH_PRESET_NAMES}"
+        )
+
     def to_dict(self) -> dict:
         d = asdict(self)
         d["mrl_dims"] = list(self.mrl_dims)
@@ -871,15 +1095,26 @@ class EncoderV2Base(nn.Module):
             n_energy_feats=c.n_energy_feats,
             contiguous_energy_bands=c.contiguous_energy_bands,
         )
-        self.stem = FreqTimeConv2dStem(
-            n_mels_mid=c.n_mels_mid,
-            n_mels_side=c.n_mels_side,
-            n_cqt_bins=c.n_cqt_bins,
-            n_energy_feats=c.n_energy_feats,
-            c2d=c.stem_c2d,
-            c_aux=c.stem_c_aux,
-            d_model=c.d_model,
-        )
+        if c.stem_type == "mxu_patch":
+            self.stem: nn.Module = MXUPatchAudioStem(
+                n_mels_mid=c.n_mels_mid,
+                n_mels_side=c.n_mels_side,
+                n_cqt_bins=c.n_cqt_bins,
+                n_energy_feats=c.n_energy_feats,
+                d_model=c.d_model,
+                stem_ffn_dim=c.stem_ffn_dim,
+                dropout=c.dropout,
+            )
+        else:
+            self.stem = FreqTimeConv2dStem(
+                n_mels_mid=c.n_mels_mid,
+                n_mels_side=c.n_mels_side,
+                n_cqt_bins=c.n_cqt_bins,
+                n_energy_feats=c.n_energy_feats,
+                c2d=c.stem_c2d,
+                c_aux=c.stem_c_aux,
+                d_model=c.d_model,
+            )
 
         cos, sin = _build_rope_cache(c.max_seq_len, c.d_model // c.n_heads)
         self.register_buffer("rope_cos", cos, persistent=False)
@@ -1830,6 +2065,50 @@ def build_encoder_v22_base(
     return EncoderV2Base(cfg)
 
 
+def build_encoder_v23_w4_wide(
+    *,
+    use_qk_norm: bool = True,
+    drop_ratio: float = 0.4667,
+    mxu_align_tokens: int = 128,
+    attn_impl: str = "diff_fused_math",
+    use_block_attnres: bool = False,
+    loop_upper_repeats: int = 1,
+    with_teacher_heads: bool = True,
+) -> EncoderV2Base:
+    """Factory helper for the Wave-4 wide `V6E1` preset (`v2.3-w4-wide`, ~230M serving params)."""
+    cfg = EncoderV2BaseConfig.v23_w4_wide(
+        use_qk_norm=use_qk_norm,
+        drop_ratio=drop_ratio,
+        mxu_align_tokens=mxu_align_tokens,
+        attn_impl=attn_impl,
+        use_block_attnres=use_block_attnres,
+        loop_upper_repeats=loop_upper_repeats,
+        with_teacher_heads=with_teacher_heads,
+    )
+    return EncoderV2Base(cfg)
+
+
+def build_encoder_v2_preset(
+    preset: str,
+    *,
+    use_qk_norm: bool = True,
+    drop_ratio: float | None = None,
+    use_block_attnres: bool = False,
+    loop_upper_repeats: int = 1,
+    with_teacher_heads: bool = True,
+) -> EncoderV2Base:
+    """Factory helper building an `EncoderV2Base` from any named preset (`v2.1-base`, `v2.2-base`, `v2.3-w4-wide`)."""
+    cfg = EncoderV2BaseConfig.from_preset(
+        preset,
+        use_qk_norm=use_qk_norm,
+        drop_ratio=drop_ratio,
+        use_block_attnres=use_block_attnres,
+        loop_upper_repeats=loop_upper_repeats,
+        with_teacher_heads=with_teacher_heads,
+    )
+    return EncoderV2Base(cfg)
+
+
 def estimate_encoder_v2_base_step_flops(
     cfg: EncoderV2BaseConfig,
     batch_size: int,
@@ -1874,15 +2153,21 @@ def estimate_encoder_v2_base_step_flops(
 
     fwd_trunk = 0.0
     # 1. Stem
-    c1 = max(8, cfg.stem_c2d // 2)
-    c2 = cfg.stem_c2d
-    ca = cfg.stem_c_aux
-    fwd_trunk += 2.0 * B * (1 * c1 * 3 * 5 * 48 * (T_frames // 2) + c1 * c2 * 3 * 5 * 16 * T_full)
-    fwd_trunk += 2.0 * B * (1 * c1 * 3 * 5 * 42 * (T_frames // 2) + c1 * c2 * 3 * 5 * 14 * T_full)
-    aux_in = cfg.n_mels_side + cfg.n_energy_feats
-    fwd_trunk += 2.0 * B * (aux_in * ca * 5 * (T_frames // 2) + ca * ca * 5 * T_full)
-    fuse_in = (16 + 14) * c2 + ca
-    fwd_trunk += 2.0 * B * T_full * fuse_in * D
+    if getattr(cfg, "stem_type", "legacy") == "mxu_patch":
+        in_c = cfg.n_mels_mid + cfg.n_mels_side + cfg.n_cqt_bins + cfg.n_energy_feats
+        patch_dim = 8 * in_c
+        stem_ffn = int(getattr(cfg, "stem_ffn_dim", 2048))
+        fwd_trunk += 2.0 * B * T_full * (patch_dim * D + 3 * D * D + 3 * D * stem_ffn)
+    else:
+        c1 = max(8, cfg.stem_c2d // 2)
+        c2 = cfg.stem_c2d
+        ca = cfg.stem_c_aux
+        fwd_trunk += 2.0 * B * (1 * c1 * 3 * 5 * 48 * (T_frames // 2) + c1 * c2 * 3 * 5 * 16 * T_full)
+        fwd_trunk += 2.0 * B * (1 * c1 * 3 * 5 * 42 * (T_frames // 2) + c1 * c2 * 3 * 5 * 14 * T_full)
+        aux_in = cfg.n_mels_side + cfg.n_energy_feats
+        fwd_trunk += 2.0 * B * (aux_in * ca * 5 * (T_frames // 2) + ca * ca * 5 * T_full)
+        fuse_in = (16 + 14) * c2 + ca
+        fwd_trunk += 2.0 * B * T_full * fuse_in * D
 
     # 2. Early ConvNeXt1D blocks (full sequence)
     early_block_fwd = 2.0 * B * T_full * (D * k_conv + 3 * D * int(cfg.early_ffn_dim))
@@ -1966,20 +2251,25 @@ def estimate_encoder_v2_base_step_flops(
 
 
 __all__ = [
+    "ARCH_PRESET_NAMES",
     "MRL_CF_DIMS",
     "ONNX_V22_OUTPUT_NAMES",
     "ONNX_V2_INPUT_NAMES",
     "ONNX_V2_OUTPUT_NAMES",
+    "STEM_TYPES",
     "CFResidualLoRAAdapterBlock",
     "CFSideAdapterBlock",
     "EncoderV2Base",
     "EncoderV2BaseConfig",
     "EncoderV2BaseServingWrapper",
+    "MXUPatchAudioStem",
     "MultiQueryStemCrossAttention",
     "Stage2GatedCFSideAdapter",
     "Stage2NonForgettingCFBranch",
     "build_encoder_v22_base",
+    "build_encoder_v23_w4_wide",
     "build_encoder_v2_base",
+    "build_encoder_v2_preset",
     "estimate_encoder_v2_base_step_flops",
     "extract_mrl_prefixes",
 ]

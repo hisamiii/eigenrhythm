@@ -49,6 +49,7 @@ from eigenrhythm.encoder_v2 import (
     Stage1LoudnessEQAugment,
     build_encoder_v22_base,
     build_encoder_v2_base,
+    build_encoder_v2_preset,
     build_v2_adamw,
     estimate_encoder_v2_base_step_flops,
     stage1_v2_train_step,
@@ -474,6 +475,23 @@ def profile_per_module_ms(
     return {k: round(sum(v) / max(1, len(v)), 3) for k, v in buckets.items()}
 
 
+def _build_bench_model(
+    version: str,
+    *,
+    arch_preset: str | None = None,
+    drop_ratio: float = 0.0,
+    with_teacher_heads: bool = True,
+):
+    if arch_preset:
+        return build_encoder_v2_preset(
+            arch_preset,
+            drop_ratio=float(drop_ratio),
+            with_teacher_heads=with_teacher_heads,
+        )
+    builder = build_encoder_v22_base if version == "v2.2" else build_encoder_v2_base
+    return builder(drop_ratio=float(drop_ratio), with_teacher_heads=with_teacher_heads)
+
+
 def capture_parity_snapshot(
     version: str,
     device: torch.device,
@@ -482,16 +500,18 @@ def capture_parity_snapshot(
     drop_ratio: float = 0.0,
     batch_size: int = 4,
     seed: int = 42,
+    arch_preset: str | None = None,
 ) -> dict[str, torch.Tensor]:
     """Run deterministic forward+backward on small batch and return outputs, loss, and sample grads."""
     torch.manual_seed(seed)
     if device.type == "cuda":
         torch.cuda.manual_seed_all(seed)
-    builder = build_encoder_v22_base if version == "v2.2" else build_encoder_v2_base
-    model = builder(drop_ratio=drop_ratio, with_teacher_heads=True).to(device)
+    model = _build_bench_model(
+        version, arch_preset=arch_preset, drop_ratio=drop_ratio, with_teacher_heads=True
+    ).to(device)
     model.eval()  # Disable dropout randomness for deterministic numerical parity
     # Keep training grads enabled
-    crit = EncoderV2Stage1Loss(acoustic_mrl_weight=1.5 if version == "v2.2" else 0.0).to(device)
+    crit = EncoderV2Stage1Loss(acoustic_mrl_weight=1.5 if model.cfg.with_acoustic_mrl_head else 0.0).to(device)
     crit.eval()
     feats, aux_stats, targets = build_synthetic_stage1_batch(batch_size, device, seed=seed + 7)
 
@@ -513,6 +533,7 @@ def capture_parity_snapshot(
         snap["out_acoustic_mrl_emb"] = out["acoustic_mrl_emb"].detach().float().cpu()
     for name in (
         "stem.fuse_proj.weight",
+        "stem.patch_proj.weight",
         "layers.0.attn.q_proj.weight",
         "layers.0.attn.out_proj.weight",
         "layers.0.ff.w12.weight",
@@ -564,16 +585,18 @@ def check_dynamo_graph_breaks(
     mxu_align_tokens: int,
     grad_checkpoint: int,
     use_bf16: bool,
+    arch_preset: str | None = None,
 ) -> dict[str, Any]:
     """Run `torch._dynamo.explain` on `Stage1ForwardLossModule` to verify 0 graph breaks."""
     torch._dynamo.reset()
-    builder = build_encoder_v22_base if version == "v2.2" else build_encoder_v2_base
-    model = builder(drop_ratio=drop_ratio, with_teacher_heads=True).to(device)
+    model = _build_bench_model(
+        version, arch_preset=arch_preset, drop_ratio=drop_ratio, with_teacher_heads=True
+    ).to(device)
     model.set_grad_checkpoint(bool(grad_checkpoint))
     if mxu_align_tokens > 0 and hasattr(model, "set_mxu_align_tokens"):
         model.set_mxu_align_tokens(int(mxu_align_tokens))
     model.train()
-    crit = EncoderV2Stage1Loss(acoustic_mrl_weight=1.5 if version == "v2.2" else 0.0).to(device)
+    crit = EncoderV2Stage1Loss(acoustic_mrl_weight=1.5 if model.cfg.with_acoustic_mrl_head else 0.0).to(device)
     aug = Stage1LoudnessEQAugment().to(device)
     spec = FeatureSpecAugment().to(device)
     fused = Stage1ForwardLossModule(model, crit, input_aug=aug, spec_aug=spec)
@@ -612,6 +635,7 @@ def run_single_config(
     attn_impl: str = "sdpa",
     compiled_post_bwd: bool = False,
     exclude_cf: bool = False,
+    arch_preset: str | None = None,
 ) -> dict[str, Any]:
     reset_peak_memory(device)
     torch._dynamo.reset()
@@ -623,12 +647,18 @@ def run_single_config(
         torch.backends.cudnn.allow_tf32 = True
         torch.backends.cudnn.benchmark = True
 
-    builder = build_encoder_v22_base if version == "v2.2" else build_encoder_v2_base
-    model = builder(drop_ratio=float(drop_ratio), with_teacher_heads=True).to(device)
-    model.cfg.attn_impl = str(attn_impl)
+    model = _build_bench_model(
+        version, arch_preset=arch_preset, drop_ratio=float(drop_ratio), with_teacher_heads=True
+    ).to(device)
+    eff_attn_impl = (
+        str(model.cfg.attn_impl)
+        if (arch_preset == "v2.3-w4-wide" and attn_impl == "sdpa")
+        else str(attn_impl)
+    )
+    model.cfg.attn_impl = eff_attn_impl
     for blk in model.layers:
         if hasattr(blk, "attn") and hasattr(blk.attn, "attn_impl"):
-            blk.attn.attn_impl = str(attn_impl)
+            blk.attn.attn_impl = eff_attn_impl
     if grad_checkpoint_every > 1:
         try:
             model.set_grad_checkpoint(bool(grad_checkpoint), every=int(grad_checkpoint_every))
@@ -640,7 +670,7 @@ def run_single_config(
         model.set_mxu_align_tokens(int(mxu_align_tokens))
 
     model.train()
-    crit = EncoderV2Stage1Loss(acoustic_mrl_weight=1.5 if version == "v2.2" else 0.0).to(device)
+    crit = EncoderV2Stage1Loss(acoustic_mrl_weight=1.5 if model.cfg.with_acoustic_mrl_head else 0.0).to(device)
     aug_mod = Stage1LoudnessEQAugment().to(device)
     spec_aug_mod = FeatureSpecAugment().to(device)
     opt = build_v2_adamw(
@@ -852,6 +882,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Standalone synthetic MFU/HBM microbenchmark for encoder_v2")
     p.add_argument("--device", choices=("cuda", "tpu", "cpu"), default="cuda")
     p.add_argument("--version", choices=("v2.1", "v2.2"), default="v2.2")
+    p.add_argument(
+        "--arch-preset",
+        choices=("v2.1-base", "v2.2-base", "v2.3-w4-wide"),
+        default=None,
+        help="Optional opt-in architecture preset (e.g. 'v2.3-w4-wide')",
+    )
     p.add_argument("--batch-size", type=int, default=32)
     p.add_argument(
         "--drop-ratio",
@@ -887,7 +923,7 @@ def main(argv: list[str] | None = None) -> int:
     drop_ratios = [float(x.strip()) for x in str(args.drop_ratio).split(",") if x.strip()]
 
     print(
-        f"[bench_encoder_mfu] version={args.version} device={device} ({gpu_name}) "
+        f"[bench_encoder_mfu] version={args.version} arch_preset={args.arch_preset} device={device} ({gpu_name}) "
         f"B={args.batch_size} bf16={args.bf16} compile={args.compile} gc={args.grad_checkpoint} "
         f"gc_every={args.grad_checkpoint_every} mxu_align={args.mxu_align_tokens}"
     )
@@ -896,6 +932,7 @@ def main(argv: list[str] | None = None) -> int:
         "device": device.type,
         "accelerator": gpu_name,
         "version": args.version,
+        "arch_preset": args.arch_preset,
         "runs": [],
     }
     emp_gemm_tf: float | None = None
@@ -931,6 +968,7 @@ def main(argv: list[str] | None = None) -> int:
             attn_impl=args.attn_impl,
             compiled_post_bwd=args.compiled_post_bwd,
             exclude_cf=args.exclude_cf,
+            arch_preset=args.arch_preset,
         )
         if emp_gemm_tf is not None and emp_gemm_tf > 0.0:
             res["empirical_gemm_tflops"] = round(emp_gemm_tf, 3)
@@ -955,8 +993,8 @@ def main(argv: list[str] | None = None) -> int:
             print(f"    breakdown: {parts}")
 
     if args.save_ref:
-        snap_fp32 = capture_parity_snapshot(args.version, device, use_bf16=False, drop_ratio=0.0)
-        snap_bf16 = capture_parity_snapshot(args.version, device, use_bf16=True, drop_ratio=0.0)
+        snap_fp32 = capture_parity_snapshot(args.version, device, use_bf16=False, drop_ratio=0.0, arch_preset=args.arch_preset)
+        snap_bf16 = capture_parity_snapshot(args.version, device, use_bf16=True, drop_ratio=0.0, arch_preset=args.arch_preset)
         ref_p = Path(args.save_ref)
         ref_p.parent.mkdir(parents=True, exist_ok=True)
         torch.save({"fp32": snap_fp32, "bf16": snap_bf16}, ref_p)
@@ -964,8 +1002,8 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.compare_ref:
         ref_bundle = torch.load(args.compare_ref, map_location="cpu", weights_only=True)
-        cur_fp32 = capture_parity_snapshot(args.version, device, use_bf16=False, drop_ratio=0.0)
-        cur_bf16 = capture_parity_snapshot(args.version, device, use_bf16=True, drop_ratio=0.0)
+        cur_fp32 = capture_parity_snapshot(args.version, device, use_bf16=False, drop_ratio=0.0, arch_preset=args.arch_preset)
+        cur_bf16 = capture_parity_snapshot(args.version, device, use_bf16=True, drop_ratio=0.0, arch_preset=args.arch_preset)
         p32 = compare_parity_snapshots(ref_bundle["fp32"], cur_fp32)
         p16 = compare_parity_snapshots(ref_bundle["bf16"], cur_bf16)
         all_results["parity_fp32"] = p32
@@ -985,6 +1023,7 @@ def main(argv: list[str] | None = None) -> int:
             mxu_align_tokens=args.mxu_align_tokens,
             grad_checkpoint=args.grad_checkpoint,
             use_bf16=args.bf16,
+            arch_preset=args.arch_preset,
         )
         all_results["dynamo"] = dyn
         print(

@@ -5865,6 +5865,7 @@ class TrainV2Config:
     )
     # Modular `#580` architecture hooks (promoted winner: `hybrid_diffv2_drop60_qknorm`)
     model_preset: str | None = None  # None/"base" | "25m" | "125m" | "250m"
+    arch_preset: str | None = None  # None | "v2.1-base" | "v2.2-base" | "v2.3-w4-wide"
     use_qk_norm: bool = True
     drop_ratio: float = 0.60
     use_block_attnres: bool = False
@@ -6080,13 +6081,23 @@ SCALING_MODEL_PRESETS: dict[str, dict[str, int | str]] = {
 
 
 def build_model_from_train_cfg(tcfg: TrainV2Config, *, model_cfg: EncoderV2BaseConfig | None = None) -> EncoderV2Base:
-    """Build `EncoderV2Base` honoring `v2.1`/`v2.2` version, `#580` modular hooks, and `#578` scaling presets."""
+    """Build `EncoderV2Base` honoring `v2.1`/`v2.2` version, `--arch-preset`, `#580` hooks, and `#578` scaling presets."""
     if model_cfg is not None:
         cfg = copy.deepcopy(model_cfg)
     else:
         ver = normalize_encoder_version(tcfg.version)
+        arch_key = None if tcfg.arch_preset is None else str(tcfg.arch_preset).strip().lower()
         preset_key = None if tcfg.model_preset is None else str(tcfg.model_preset).strip().lower()
-        if preset_key in (None, "", "base"):
+        if arch_key:
+            cfg = EncoderV2BaseConfig.from_preset(
+                arch_key,
+                use_qk_norm=tcfg.use_qk_norm,
+                drop_ratio=tcfg.drop_ratio,
+                use_block_attnres=tcfg.use_block_attnres,
+                loop_upper_repeats=tcfg.loop_upper_repeats,
+                with_teacher_heads=True,
+            )
+        elif preset_key in (None, "", "base"):
             if ver == "v2.2":
                 cfg = EncoderV2BaseConfig.v22_base(
                     use_qk_norm=tcfg.use_qk_norm,
@@ -6139,8 +6150,10 @@ def build_model_from_train_cfg(tcfg: TrainV2Config, *, model_cfg: EncoderV2BaseC
             )
     cfg.grad_checkpoint = bool(tcfg.grad_checkpoint)
     cfg.grad_checkpoint_every = max(1, int(tcfg.grad_checkpoint_every))
-    cfg.mxu_align_tokens = max(0, int(tcfg.mxu_align_tokens))
-    cfg.attn_impl = str(tcfg.attn_impl)
+    if int(tcfg.mxu_align_tokens) > 0:
+        cfg.mxu_align_tokens = int(tcfg.mxu_align_tokens)
+    if not (cfg.arch_version == "v2.3-w4-wide" and str(tcfg.attn_impl) == "auto"):
+        cfg.attn_impl = str(tcfg.attn_impl)
     cfg.fused_layer_weighting = bool(tcfg.fused_layer_weighting)
     return EncoderV2Base(cfg)
 
@@ -6205,7 +6218,25 @@ def run_synthetic_pipeline_smoke(
     targets_all["valid_mert"][0] = False
     targets_all["stem_valid_mask"][1, 3] = False
 
-    model = build_model_from_train_cfg(tcfg, model_cfg=model_cfg).to(device)
+    # For standalone Stage-2 (or Stage-1 resume without explicit model_cfg), auto-reconstruct architecture
+    # from the checkpoint's saved `cfg` so `v2.3-w4-wide` checkpoints load without requiring CLI flags.
+    resolved_s1_ckpt_for_s2: Path | None = None
+    effective_model_cfg = model_cfg
+    if effective_model_cfg is None and tcfg.stage == "stage2":
+        resolved_s1_ckpt_for_s2 = _resolve_stage1_ckpt_path(tcfg, work_d)
+        _peek_ckpt = torch.load(resolved_s1_ckpt_for_s2, map_location="cpu", weights_only=False)
+        if isinstance(_peek_ckpt.get("cfg"), dict) and _peek_ckpt["cfg"]:
+            effective_model_cfg = EncoderV2BaseConfig.from_dict(_peek_ckpt["cfg"])
+            log.info(
+                "Standalone Stage-2 auto-reconstructed model config from %s (arch_version=%s, stem_type=%s, d_model=%d)",
+                resolved_s1_ckpt_for_s2,
+                effective_model_cfg.arch_version,
+                effective_model_cfg.stem_type,
+                effective_model_cfg.d_model,
+            )
+        del _peek_ckpt
+
+    model = build_model_from_train_cfg(tcfg, model_cfg=effective_model_cfg).to(device)
     fp8_info = maybe_enable_torchao_fp8(model, use_fp8=tcfg.use_fp8, device=device)
     model_exec, compile_info = maybe_compile_model(
         model, enable_compile=tcfg.use_compile, compile_mode=tcfg.compile_mode, device=device
@@ -6574,7 +6605,25 @@ def run_production_training(
     n_samples = int(model_cfg.chunk_samples if model_cfg is not None else 360_000)
     seq_len = (n_samples // 250) // 6
 
-    model = build_model_from_train_cfg(tcfg, model_cfg=model_cfg).to(device)
+    # For standalone Stage-2 (or Stage-1 resume without explicit model_cfg), auto-reconstruct architecture
+    # from the checkpoint's saved `cfg` so `v2.3-w4-wide` checkpoints load without requiring CLI flags.
+    resolved_s1_ckpt_for_s2: Path | None = None
+    effective_model_cfg = model_cfg
+    if effective_model_cfg is None and tcfg.stage == "stage2":
+        resolved_s1_ckpt_for_s2 = _resolve_stage1_ckpt_path(tcfg, work_d)
+        _peek_ckpt = torch.load(resolved_s1_ckpt_for_s2, map_location="cpu", weights_only=False)
+        if isinstance(_peek_ckpt.get("cfg"), dict) and _peek_ckpt["cfg"]:
+            effective_model_cfg = EncoderV2BaseConfig.from_dict(_peek_ckpt["cfg"])
+            log.info(
+                "Standalone Stage-2 auto-reconstructed model config from %s (arch_version=%s, stem_type=%s, d_model=%d)",
+                resolved_s1_ckpt_for_s2,
+                effective_model_cfg.arch_version,
+                effective_model_cfg.stem_type,
+                effective_model_cfg.d_model,
+            )
+        del _peek_ckpt
+
+    model = build_model_from_train_cfg(tcfg, model_cfg=effective_model_cfg).to(device)
     if device.type == "tpu" and int(model.mxu_align_tokens) == 0:
         # Avoid unaligned T=96 Pallas/SDPA cliff on TPU systolic arrays unless explicitly overridden
         model.mxu_align_tokens = 128
@@ -7581,7 +7630,13 @@ def run_production_training(
                 ema=ema,
                 step=int(tcfg.total_steps_stage1),
                 stage="stage1",
-                extra={**whitener_extra, "val_s1": val_s1},
+                extra={
+                    **whitener_extra,
+                    "val_s1": val_s1,
+                    "arch_preset": tcfg.arch_preset,
+                    "arch_version": str(model.cfg.arch_version),
+                    "stem_type": str(model.cfg.stem_type),
+                },
             )
             if tcfg.push_checkpoints_to_hf and tcfg.push_stage1_ckpt_to_hf:
                 _enqueue_hf_push(s1_final)
@@ -7628,7 +7683,7 @@ def run_production_training(
 
         elif tcfg.stage == "stage2":
             # Standalone `--stage stage2`: ZERO Stage-1 teacher shard / 116-tar / preflight overhead!
-            s1_ckpt_path = _resolve_stage1_ckpt_path(tcfg, work_d)
+            s1_ckpt_path = resolved_s1_ckpt_for_s2 or _resolve_stage1_ckpt_path(tcfg, work_d)
             load_meta = load_v2_checkpoint(
                 s1_ckpt_path,
                 model=model,
@@ -8271,6 +8326,9 @@ def run_production_training(
                     "stage2_split": stage2_split_info,
                     "stage2_frozen_cache": stage2_frozen_cache_info,
                     "stage2_val": val_s2,
+                    "arch_preset": tcfg.arch_preset,
+                    "arch_version": str(model.cfg.arch_version),
+                    "stem_type": str(model.cfg.stem_type),
                 },
             )
             if tcfg.push_checkpoints_to_hf:
@@ -8278,6 +8336,9 @@ def run_production_training(
 
         result_payload = {
             "version": ver,
+            "arch_preset": tcfg.arch_preset,
+            "arch_version": str(model.cfg.arch_version),
+            "stem_type": str(model.cfg.stem_type),
             "device": device.type,
             "accelerator": gpu_name,
             "vram_gb": round(float(vram_gb), 2),
@@ -8360,7 +8421,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument(
         "--mxu-align-tokens",
         type=int,
-        default=0,
+        default=None,
         help="Optional token-drop alignment multiple (e.g. 128 for TPU v5e/v6e MXU-128; 0 disables)",
     )
     p.add_argument("--num-workers", type=int, default=8)
@@ -8380,9 +8441,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=None,
         help="Architecture size preset ('base', '25m', '125m', '250m' for Chinchilla scaling sweeps)",
     )
+    p.add_argument(
+        "--arch-preset",
+        dest="arch_preset",
+        choices=("v2.1-base", "v2.2-base", "v2.3-w4-wide"),
+        default=None,
+        help="Opt-in architecture preset ('v2.1-base', 'v2.2-base', 'v2.3-w4-wide')",
+    )
     p.add_argument("--use-qk-norm", dest="use_qk_norm", action="store_true", default=True)
     p.add_argument("--no-qk-norm", dest="use_qk_norm", action="store_false")
-    p.add_argument("--drop-ratio", type=float, default=0.60)
+    p.add_argument("--drop-ratio", type=float, default=None)
     p.add_argument("--use-block-attnres", action="store_true", default=False)
     p.add_argument("--loop-upper-repeats", type=int, default=1)
     # High-MFU training knobs
@@ -8429,7 +8497,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--eq-tilt-db", type=float, default=2.5)
     p.add_argument("--use-fp8", action="store_true", default=False)
     p.add_argument("--no-compile", action="store_true", default=False)
-    p.add_argument("--attn-impl", choices=("auto", "sdpa", "diff_fused_math"), default="auto")
+    p.add_argument("--attn-impl", choices=("auto", "sdpa", "diff_fused_math"), default=None)
     p.add_argument("--fused-layer-weighting", dest="fused_layer_weighting", action="store_true", default=True)
     p.add_argument("--no-fused-layer-weighting", dest="fused_layer_weighting", action="store_false")
     p.add_argument("--compiled-post-bwd", dest="compiled_post_bwd", action="store_true", default=True)
@@ -8455,6 +8523,23 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 def _train_cfg_from_args(args: argparse.Namespace) -> TrainV2Config:
     ver = normalize_encoder_version(args.version)
     base = TrainV2Config.v22_defaults() if ver == "v2.2" else TrainV2Config()
+    arch_preset = getattr(args, "arch_preset", None)
+    is_v23_wide = arch_preset == "v2.3-w4-wide"
+    eff_drop_ratio = (
+        float(args.drop_ratio)
+        if args.drop_ratio is not None
+        else (0.4667 if is_v23_wide else 0.60)
+    )
+    eff_mxu_align = (
+        max(0, int(args.mxu_align_tokens))
+        if args.mxu_align_tokens is not None
+        else (128 if is_v23_wide else 0)
+    )
+    eff_attn_impl = (
+        str(args.attn_impl)
+        if args.attn_impl is not None
+        else ("diff_fused_math" if is_v23_wide else "auto")
+    )
     return TrainV2Config(
         version=ver,
         stage=args.stage,
@@ -8469,8 +8554,8 @@ def _train_cfg_from_args(args: argparse.Namespace) -> TrainV2Config:
         ram_slab_block_size=args.ram_slab_block_size,
         grad_checkpoint=bool(args.grad_checkpoint),
         grad_checkpoint_every=max(1, int(args.grad_checkpoint_every)),
-        mxu_align_tokens=max(0, int(args.mxu_align_tokens)),
-        attn_impl=str(args.attn_impl),
+        mxu_align_tokens=eff_mxu_align,
+        attn_impl=eff_attn_impl,
         fused_layer_weighting=bool(args.fused_layer_weighting),
         compiled_post_bwd=bool(args.compiled_post_bwd),
         exclude_cf_in_stage1=bool(args.exclude_cf_in_stage1),
@@ -8482,8 +8567,9 @@ def _train_cfg_from_args(args: argparse.Namespace) -> TrainV2Config:
         stage2_pack_prefix=args.stage2_pack_prefix,
         surgical_npz_hf_path=args.surgical_npz_hf_path,
         model_preset=args.model_preset,
+        arch_preset=arch_preset,
         use_qk_norm=args.use_qk_norm,
-        drop_ratio=args.drop_ratio,
+        drop_ratio=eff_drop_ratio,
         use_block_attnres=args.use_block_attnres,
         loop_upper_repeats=args.loop_upper_repeats,
         device=args.device,

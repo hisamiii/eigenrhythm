@@ -778,6 +778,11 @@ class TracedStepStats:
     compiled_post_bwd: bool
     attn_impl: str
     fused_layer_weighting: bool
+    arch_version: str = "v2.2-w3-base"
+    stem_type: str = "legacy"
+    fw_graph_count: int = 1
+    dynamo_graph_breaks: int = 0
+    serving_params: int = 0
 
 
 def _build_synthetic_whitener() -> CompiledTeacherWhitener:
@@ -811,17 +816,25 @@ def trace_stage1_step(
     compiled_post_bwd: bool = False,
     attn_impl: str = "sdpa",
     fused_layer_weighting: bool = False,
+    arch_preset: str | None = None,
     d_model_override: int | None = None,
     head_dim_override: int | None = None,
     n_kv_heads_override: int | None = None,
+    ffn_dim_override: int | None = None,
+    n_layers_override: int | None = None,
     dropout_override: float | None = None,
     stem_c2d_override: int | None = None,
+    stem_type_override: str | None = None,
+    stem_ffn_dim_override: int | None = None,
     n_early_layers_override: int | None = None,
 ) -> TracedStepStats:
     """Trace one exact real Stage-1 microbatch (`fw` + `bw`) via `FakeTensorMode` + `aot_autograd`."""
     torch._dynamo.reset()
 
-    cfg = EncoderV2BaseConfig.v22_base()
+    if arch_preset:
+        cfg = EncoderV2BaseConfig.from_preset(arch_preset)
+    else:
+        cfg = EncoderV2BaseConfig.v22_base()
     cfg.drop_ratio = float(drop_ratio)
     cfg.mxu_align_tokens = int(mxu_align_tokens)
     cfg.grad_checkpoint = bool(grad_checkpoint)
@@ -833,7 +846,7 @@ def trace_stage1_step(
         cfg.fused_layer_weighting = bool(fused_layer_weighting)
     if d_model_override is not None:
         cfg.d_model = int(d_model_override)
-        cfg.ffn_dim = int(round(cfg.d_model * 8 / 3 / 128) * 128)
+        cfg.ffn_dim = int(ffn_dim_override) if ffn_dim_override is not None else int(round(cfg.d_model * 8 / 3 / 128) * 128)
         cfg.early_ffn_dim = cfg.ffn_dim
         hd = int(head_dim_override) if head_dim_override is not None else 64
         cfg.n_heads = cfg.d_model // hd
@@ -843,15 +856,25 @@ def trace_stage1_step(
             if cfg.d_model % rh == 0:
                 cfg.readout_heads = rh
                 break
-    elif head_dim_override is not None:
-        cfg.n_heads = cfg.d_model // int(head_dim_override)
-        cfg.n_kv_heads = int(n_kv_heads_override) if n_kv_heads_override is not None else cfg.n_heads
-    elif n_kv_heads_override is not None:
-        cfg.n_kv_heads = int(n_kv_heads_override)
+    else:
+        if ffn_dim_override is not None:
+            cfg.ffn_dim = int(ffn_dim_override)
+            cfg.early_ffn_dim = int(ffn_dim_override)
+        if head_dim_override is not None:
+            cfg.n_heads = cfg.d_model // int(head_dim_override)
+            cfg.n_kv_heads = int(n_kv_heads_override) if n_kv_heads_override is not None else cfg.n_heads
+        elif n_kv_heads_override is not None:
+            cfg.n_kv_heads = int(n_kv_heads_override)
+    if n_layers_override is not None:
+        cfg.n_layers = int(n_layers_override)
     if dropout_override is not None:
         cfg.dropout = float(dropout_override)
     if stem_c2d_override is not None:
         cfg.stem_c2d = int(stem_c2d_override)
+    if stem_type_override is not None:
+        cfg.stem_type = str(stem_type_override)
+    if stem_ffn_dim_override is not None:
+        cfg.stem_ffn_dim = int(stem_ffn_dim_override)
     if n_early_layers_override is not None:
         cfg.n_early_layers = int(n_early_layers_override)
 
@@ -912,8 +935,11 @@ def trace_stage1_step(
     active_s1_params = sum(int(p.numel()) for p in s1_model_params) + sum(int(p.numel()) for p in crit_params)
 
     captured: dict[str, torch.fx.GraphModule] = {}
+    fw_graph_count = 0
 
     def _fw_compiler(gm: torch.fx.GraphModule, _inputs: Any) -> torch.fx.GraphModule:
+        nonlocal fw_graph_count
+        fw_graph_count += 1
         captured["fw"] = gm
         return gm
 
@@ -1142,6 +1168,11 @@ def trace_stage1_step(
         compiled_post_bwd=compiled_post_bwd,
         attn_impl=attn_impl,
         fused_layer_weighting=fused_layer_weighting,
+        arch_version=str(cfg.arch_version),
+        stem_type=str(cfg.stem_type),
+        fw_graph_count=int(fw_graph_count),
+        dynamo_graph_breaks=max(0, int(fw_graph_count) - 1),
+        serving_params=int(model.count_parameters()["serving"]),
     )
 
 
@@ -1194,6 +1225,10 @@ class RooflinePrediction:
     fits_hbm: bool
     mxu_packing_eff_pct: float
     bucket_ms: dict[str, float]
+    oracle_fx_mfu_pct: float = 0.0
+    oracle_xla_mfu_pct: float = 0.0
+    arithmetic_intensity: float = 0.0
+    dynamo_graph_breaks: int = 0
 
 
 def predict_roofline(
@@ -1355,6 +1390,19 @@ def predict_roofline(
     tot_mxu = max(1.0, stats.traced_mxu128_flops_fw + stats.traced_mxu128_flops_bw)
     mxu_packing_eff_pct = 100.0 * tot_honest / tot_mxu
 
+    # Physical roofline oracle MFU bounds (comparing conservative CPU-FX HBM vs ideal XLA VMEM fusion):
+    # - `oracle_fx_mfu_pct`: zero overlap/dispatch penalty on traced FX fused-region HBM + post_bwd
+    # - `oracle_xla_mfu_pct`: ideal XLA cross-layer VMEM fusion (0.5x CPU-FX HBM, matching V6E1 574 FLOPs/byte wall)
+    tot_fused_hbm = float(stats.fused_hbm_bytes_fw + stats.fused_hbm_bytes_bw)
+    arithmetic_intensity = stats.canonical_model_flops / max(1.0, tot_fused_hbm)
+    comp_flops_denom = tot_mxu if hw.is_tpu else max(1.0, tot_honest)
+    t_comp_oracle_ms = (comp_flops_denom / max(1.0, peak_flops * hw.gemm_eff_compiled)) * 1e3
+    t_hbm_fx_oracle_ms = (tot_fused_hbm / max(1.0, hbm_bw * hw.hbm_eff_compiled)) * 1e3
+    t_oracle_fx_step_ms = ga * max(t_comp_oracle_ms, t_hbm_fx_oracle_ms) + post_bwd_ms
+    t_oracle_xla_step_ms = ga * max(t_comp_oracle_ms, 0.5 * t_hbm_fx_oracle_ms) + post_bwd_ms
+    oracle_fx_mfu_pct = 100.0 * ((step_model_flops / max(1e-9, t_oracle_fx_step_ms / 1e3)) / 1e12) / hw.peak_bf16_tflops
+    oracle_xla_mfu_pct = 100.0 * ((step_model_flops / max(1e-9, t_oracle_xla_step_ms / 1e3)) / 1e12) / hw.peak_bf16_tflops
+
     return RooflinePrediction(
         hw_name=hw.name,
         mode="compiled" if compiled else "eager",
@@ -1377,6 +1425,10 @@ def predict_roofline(
         fits_hbm=fits_hbm,
         mxu_packing_eff_pct=round(mxu_packing_eff_pct, 1),
         bucket_ms=bucket_ms,
+        oracle_fx_mfu_pct=round(oracle_fx_mfu_pct, 2),
+        oracle_xla_mfu_pct=round(oracle_xla_mfu_pct, 2),
+        arithmetic_intensity=round(arithmetic_intensity, 1),
+        dynamo_graph_breaks=int(stats.dynamo_graph_breaks),
     )
 
 
@@ -1459,18 +1511,26 @@ def main() -> None:
     ap = argparse.ArgumentParser(description="Calibrated FX-graph TPU/CUDA Roofline Simulator for encoder_v2 Stage-1")
     ap.add_argument("--calibrate", action="store_true", help="Run live V5E1 calibration validation table")
     ap.add_argument("--sweep", action="store_true", help="Run full hardware sweep across V6E1, V5E1, H100, A100")
+    ap.add_argument(
+        "--arch-preset",
+        choices=("v2.1-base", "v2.2-base", "v2.3-w4-wide"),
+        default=None,
+        help="Optional architecture preset (e.g. 'v2.3-w4-wide')",
+    )
     ap.add_argument("--batch-size", type=int, default=128)
     ap.add_argument("--grad-accum", type=int, default=1)
     ap.add_argument("--drop-ratio", type=float, default=0.4667)
     ap.add_argument("--mxu-align-tokens", type=int, default=128)
     ap.add_argument("--grad-checkpoint", action="store_true")
     ap.add_argument("--grad-checkpoint-every", type=int, default=2)
-    ap.add_argument("--attn-impl", type=str, default="sdpa")
+    ap.add_argument("--attn-impl", type=str, default=None)
     ap.add_argument("--fused-layer-weighting", action="store_true")
     ap.add_argument("--exclude-cf", action="store_true")
     ap.add_argument("--compiled-post-bwd", action="store_true")
     ap.add_argument("--json-out", type=str, default="")
     args = ap.parse_args()
+    eff_attn_impl = args.attn_impl if args.attn_impl is not None else ("diff_fused_math" if args.arch_preset == "v2.3-w4-wide" else "sdpa")
+    eff_fused_lw = bool(args.fused_layer_weighting or args.arch_preset == "v2.3-w4-wide")
 
     t0 = time.perf_counter()
     report: dict[str, Any] = {}
@@ -1524,8 +1584,9 @@ def main() -> None:
                 use_u8_dequant=True,
                 exclude_cf_from_opt_ema=args.exclude_cf,
                 compiled_post_bwd=args.compiled_post_bwd,
-                attn_impl=args.attn_impl,
-                fused_layer_weighting=args.fused_layer_weighting,
+                attn_impl=eff_attn_impl,
+                fused_layer_weighting=eff_fused_lw,
+                arch_preset=args.arch_preset,
             )
             pred = predict_roofline(st, HARDWARE_SPECS[hw_name], compiled=True, include_ema=True)
             row = asdict(pred)
@@ -1536,7 +1597,7 @@ def main() -> None:
             sweep_rows.append(row)
         report["hardware_sweep"] = sweep_rows
         _print_table(
-            "Real Stage-1 Compiled Roofline Sweep (with Whitener + u8 Dequant + EMA)",
+            f"Real Stage-1 Compiled Roofline Sweep (preset={args.arch_preset or 'v2.2-base'}, Whitener + u8 Dequant + EMA)",
             sweep_rows,
             [
                 ("Config", "config_label"),
@@ -1545,13 +1606,14 @@ def main() -> None:
                 ("T", "t_upper"),
                 ("Step ms", "step_ms"),
                 ("Post ms", "post_bwd_ms"),
-                ("Model MFU%", "model_mfu_pct"),
+                ("FX MFU%", "model_mfu_pct"),
+                ("OrXLA%", "oracle_xla_mfu_pct"),
                 ("HW MFU%", "hw_mfu_pct"),
-                ("%EmpGEMM", "pct_empirical_gemm_peak"),
                 ("Samp/s", "samples_per_s"),
                 ("HBM GiB", "est_peak_hbm_gib"),
                 ("Fits", "fits_hbm"),
                 ("MXU%", "mxu_packing_eff_pct"),
+                ("Brks", "dynamo_graph_breaks"),
             ],
         )
         print("\nTop 4 time buckets per config:")
@@ -1559,7 +1621,7 @@ def main() -> None:
             print(f"  {r['config_label']:22s} ({r['hw_name']}): {r['top_bkt']}")
     else:
         st = trace_stage1_step(
-            config_label="custom",
+            config_label=args.arch_preset or "custom",
             batch_size=args.batch_size,
             grad_accum=args.grad_accum,
             drop_ratio=args.drop_ratio,
@@ -1570,29 +1632,44 @@ def main() -> None:
             use_u8_dequant=True,
             exclude_cf_from_opt_ema=args.exclude_cf,
             compiled_post_bwd=args.compiled_post_bwd,
-            attn_impl=args.attn_impl,
-            fused_layer_weighting=args.fused_layer_weighting,
+            attn_impl=eff_attn_impl,
+            fused_layer_weighting=eff_fused_lw,
+            arch_preset=args.arch_preset,
         )
         rows = []
         for hw_name in ("V6E1", "V5E1", "H100", "A100"):
             pred = predict_roofline(st, HARDWARE_SPECS[hw_name], compiled=True, include_ema=True)
             rows.append(asdict(pred))
-        report["custom"] = {"stats_summary": {"t_upper": st.t_upper, "canonical_model_tf": st.canonical_model_flops / 1e12, "traced_honest_tf": (st.traced_honest_flops_fw + st.traced_honest_flops_bw) / 1e12, "traced_mxu128_tf": (st.traced_mxu128_flops_fw + st.traced_mxu128_flops_bw) / 1e12}, "predictions": rows}
+        report["custom"] = {
+            "stats_summary": {
+                "arch_version": st.arch_version,
+                "stem_type": st.stem_type,
+                "serving_params": st.serving_params,
+                "total_model_params": st.total_model_params,
+                "dynamo_graph_breaks": st.dynamo_graph_breaks,
+                "t_upper": st.t_upper,
+                "canonical_model_tf": st.canonical_model_flops / 1e12,
+                "traced_honest_tf": (st.traced_honest_flops_fw + st.traced_honest_flops_bw) / 1e12,
+                "traced_mxu128_tf": (st.traced_mxu128_flops_fw + st.traced_mxu128_flops_bw) / 1e12,
+            },
+            "predictions": rows,
+        }
         _print_table(
-            f"Real Stage-1 Compiled Projection (B={args.batch_size}x{args.grad_accum}, T={st.t_upper}, gc={args.grad_checkpoint})",
+            f"Real Stage-1 Compiled Projection (preset={args.arch_preset or 'v2.2-base'}, B={args.batch_size}x{args.grad_accum}, T={st.t_upper}, gc={args.grad_checkpoint})",
             rows,
             [
                 ("HW", "hw_name"),
                 ("Step ms", "step_ms"),
                 ("Micro ms", "microbatch_ms"),
                 ("Post ms", "post_bwd_ms"),
-                ("Model MFU%", "model_mfu_pct"),
+                ("FX MFU%", "model_mfu_pct"),
+                ("OrXLA%", "oracle_xla_mfu_pct"),
                 ("HW MFU%", "hw_mfu_pct"),
-                ("%EmpGEMM", "pct_empirical_gemm_peak"),
                 ("Samp/s", "samples_per_s"),
                 ("HBM GiB", "est_peak_hbm_gib"),
                 ("Fits", "fits_hbm"),
                 ("MXU%", "mxu_packing_eff_pct"),
+                ("Brks", "dynamo_graph_breaks"),
             ],
         )
         print(

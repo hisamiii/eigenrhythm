@@ -3337,6 +3337,7 @@ def save_v2_checkpoint(
     crit_state = _to_cpu_recursive(criterion.state_dict()) if criterion is not None else None
     payload: dict[str, Any] = {
         "schema_version": "encoder_v2_ckpt_v1",
+        "arch_version": str(getattr(raw_model.cfg, "arch_version", "unknown")),
         "step": int(step),
         "stage": str(stage),
         "stage2_frozen_trunk": bool(raw_model.stage2_frozen_trunk),
@@ -3463,7 +3464,7 @@ def _try_remap_stage1_cf_opt_state(
 def load_v2_checkpoint(
     path: str | Path,
     *,
-    model: EncoderV2Base,
+    model: EncoderV2Base | None = None,
     optimizer: torch.optim.Optimizer | None = None,
     scheduler: torch.optim.lr_scheduler.LRScheduler | None = None,
     criterion: nn.Module | None = None,
@@ -3471,8 +3472,13 @@ def load_v2_checkpoint(
     use_ema: bool = False,
     restore_rng: bool = True,
     map_location: str | torch.device = "cpu",
+    with_teacher_heads: bool | None = None,
 ) -> dict[str, Any]:
     """Load an `encoder_v2` checkpoint and restore exact model/opt/sched/EMA/RNG states.
+
+    When `model is None`, auto-reconstructs `EncoderV2Base` from `ckpt["cfg"]` (including
+    `v2.1`, `v2.2`, and `v2.3-w4-wide` presets with `stem_type="mxu_patch"`) and returns it
+    under `"model"` in the returned metadata dictionary.
 
     When `use_ema=True` and `ema_state` is present in the checkpoint, overlays the EMA shadow
     weights onto `model` after loading `model_state` (preserving all non-parameter buffers).
@@ -3484,8 +3490,39 @@ def load_v2_checkpoint(
         else map_location
     )
     ckpt = torch.load(Path(path), map_location=load_loc, weights_only=False)
-    raw_model = getattr(model, "_orig_mod", model)
-    raw_model.load_state_dict(ckpt["model_state"], strict=True)
+    state = ckpt["model_state"]
+    if any(k.startswith("_orig_mod.") for k in state):
+        state = {k.removeprefix("_orig_mod."): v for k, v in state.items()}
+    if model is None:
+        raw_cfg = ckpt.get("cfg")
+        if not isinstance(raw_cfg, dict) or not raw_cfg:
+            raise ValueError(
+                f"Cannot auto-reconstruct EncoderV2Base from {path}: checkpoint is missing a valid 'cfg' dict"
+            )
+        cfg_dict = dict(raw_cfg)
+        if with_teacher_heads is not None:
+            cfg_dict["with_teacher_heads"] = bool(with_teacher_heads)
+        from eigenrhythm.encoder_v2.model import EncoderV2BaseConfig
+
+        reconstructed_cfg = EncoderV2BaseConfig.from_dict(cfg_dict)
+        raw_model = EncoderV2Base(reconstructed_cfg)
+        if not reconstructed_cfg.with_teacher_heads:
+            drop_prefixes = (
+                "teacher_proj.",
+                "mert_ep_alf_proj.",
+                "mert_teacher_groups_proj.",
+                "clap2_mid_proj.",
+                "cf_branch.svd_head.",
+            )
+            state = {k: v for k, v in state.items() if not k.startswith(drop_prefixes)}
+        raw_model.load_state_dict(state, strict=True)
+        if isinstance(map_location, torch.device) or (
+            isinstance(map_location, str) and map_location.strip().lower() != "cpu"
+        ):
+            raw_model = raw_model.to(map_location)
+    else:
+        raw_model = getattr(model, "_orig_mod", model)
+        raw_model.load_state_dict(state, strict=True)
     ema_load_info = {"loaded": False, "n_params_loaded": 0, "max_diff_vs_model_state": 0.0}
     if use_ema:
         ema_load_info = apply_ema_state_to_model(raw_model, ckpt.get("ema_state"))
@@ -3559,6 +3596,8 @@ def load_v2_checkpoint(
     elif any(p.device.type == "tpu" for p in raw_model.parameters()):
         tpu_sync(wait=True)
     return {
+        "model": raw_model,
+        "arch_version": str(ckpt.get("arch_version") or getattr(raw_model.cfg, "arch_version", "unknown")),
         "step": int(ckpt.get("step", 0)),
         "stage": str(ckpt.get("stage", "stage1")),
         "cfg": ckpt.get("cfg", {}),
