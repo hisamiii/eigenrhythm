@@ -803,9 +803,11 @@ class ZeroLeakageBlocklist:
                         bl.add_blocked_track(artist=art or None, title=tit or None)
             bl.loaded_sources.append(str(mtt_csv))
 
-        # 7. Wave-4 external track-ID blocklist (namespaced deezer/itunes IDs, strictly read-only)
+        # 7. Wave-4 external track-ID blocklist (namespaced deezer/itunes IDs + union recording MBIDs).
+        # Gate strictly on `include_ug1k_meta` because wave4_blocklist.json is a p6 + ug1k union:
+        # foreign-only ug1k checks (`include_ug1k_meta=False`) must never self-wipe ug1k's own catalog.
         w4_bl = root / "wave4_expansion/wave4_blocklist.json"
-        if (block_p6_held_r6_tracks or include_ug1k_meta) and w4_bl.is_file():
+        if include_ug1k_meta and w4_bl.is_file():
             w4_d = json.loads(w4_bl.read_text(encoding="utf-8"))
             for dz_id in w4_d.get("blocked_deezer_track_ids", []):
                 bl.add_blocked_track(deezer_track_id=dz_id)

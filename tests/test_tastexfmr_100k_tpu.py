@@ -1112,3 +1112,93 @@ def test_minor_gather_bf16_without_bf16_fails_closed():
     assert ok_plan["use_bf16"] is False
     assert ok_plan["gather_bf16"] is False
 
+
+def test_wave4_blocklist_gated_on_include_ug1k_meta(tmp_path: Path):
+    """Round-2 gate regression: wave4_blocklist.json (p6+ug1k union) must NOT load when include_ug1k_meta=False."""
+    fake_data = tmp_path / "fake_data"
+    (fake_data / "wave4_expansion").mkdir(parents=True)
+    w4_path = fake_data / "wave4_expansion/wave4_blocklist.json"
+    ug_mbid = "11111111-2222-3333-4444-555555555555"
+    w4_path.write_text(
+        json.dumps(
+            {
+                "blocked_deezer_track_ids": [555],
+                "blocked_itunes_track_ids": [777],
+                "blocked_recording_mbids": [ug_mbid],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # Foreign-only mode (include_ug1k_meta=False): must NOT load union wave4_blocklist.json
+    bl_foreign = ZeroLeakageBlocklist.from_data_dir(
+        fake_data,
+        block_p6_held_r6_tracks=True,
+        block_ug1k_eval_tracks=False,
+        block_ug1k_metadata=False,
+    )
+    assert str(w4_path) not in bl_foreign.loaded_sources
+    assert bl_foreign.is_track_blocked(track_id="dz_555") == (False, "")
+    assert bl_foreign.is_track_blocked(track_id="it_777") == (False, "")
+    assert bl_foreign.is_track_blocked(rec_mbid=ug_mbid) == (False, "")
+
+    # Full zero-leakage mode (include_ug1k_meta=True): MUST load wave4_blocklist.json
+    bl_full = ZeroLeakageBlocklist.from_data_dir(
+        fake_data,
+        block_p6_held_r6_tracks=True,
+        block_ug1k_eval_tracks=False,
+        block_ug1k_metadata=True,
+    )
+    assert str(w4_path) in bl_full.loaded_sources
+    assert bl_full.is_track_blocked(track_id="dz_555") == (True, "blocked_track_id")
+    assert bl_full.is_track_blocked(track_id="it_777") == (True, "blocked_track_id")
+    assert bl_full.is_track_blocked(rec_mbid=ug_mbid) == (True, "blocked_rec_mbid")
+
+    # Read-only real-data smoke probe (if local data/ exists): foreign-only mode must not self-wipe ug1k
+    real_data = Path("/home/q/Development/Projects/music-discovery/data")
+    real_w4 = real_data / "wave4_expansion/wave4_blocklist.json"
+    real_ug_db = real_data / "bench_underground_1k/corpus.sqlite"
+    if real_w4.is_file() and real_ug_db.is_file():
+        import sqlite3
+
+        bl_real_foreign = ZeroLeakageBlocklist.from_data_dir(
+            real_data,
+            block_p6_held_r6_tracks=True,
+            block_ug1k_eval_tracks=False,
+            block_ug1k_metadata=False,
+        )
+        assert str(real_w4) not in bl_real_foreign.loaded_sources
+
+        conn = sqlite3.connect(f"file:{real_ug_db}?mode=ro", uri=True)
+        try:
+            cols = {r[1] for r in conn.execute("PRAGMA table_info(catalog_tracks)").fetchall()}
+            has_rmb = "recording_mbid" in cols
+            has_amb = "artist_mbid" in cols
+            sel = (
+                "SELECT artist, title, "
+                + ("recording_mbid" if has_rmb else "NULL")
+                + ", "
+                + ("artist_mbid" if has_amb else "NULL")
+                + " FROM catalog_tracks WHERE chunk_status = 'ok' LIMIT 200"
+            )
+            rows = conn.execute(sel).fetchall()
+        finally:
+            conn.close()
+        assert len(rows) > 0
+        n_blocked = sum(
+            1
+            for art, tit, rmb, amb in rows
+            if bl_real_foreign.is_track_blocked(artist=art, title=tit, rec_mbid=rmb, art_mbid=amb)[0]
+        )
+        # Foreign-only check must NOT self-wipe ug1k (prior bug blocked ~97% via union MBIDs)
+        assert n_blocked / len(rows) < 0.25, f"Foreign-only blocklist unexpectedly blocked {n_blocked}/{len(rows)} ug1k rows"
+
+        bl_real_full = ZeroLeakageBlocklist.from_data_dir(
+            real_data,
+            block_p6_held_r6_tracks=True,
+            block_ug1k_eval_tracks=False,
+            block_ug1k_metadata=True,
+        )
+        assert str(real_w4) in bl_real_full.loaded_sources
+
+
