@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import subprocess
 import tempfile
 from datetime import datetime, timezone
@@ -45,6 +46,7 @@ from eigenrhythm.bench.eval_harness import (
 from eigenrhythm.bench.underground_1k.evaluate import load_ug1k_corpus
 from eigenrhythm.taste_xfmr.eval_bridge import (
     _build_bool_masks_from_pools,
+    _compute_capped_ranking_metrics,
     evaluate_scores_apples_to_apples,
     evaluate_tastexfmr_on_bench_p6,
     evaluate_tastexfmr_on_ug1k,
@@ -56,6 +58,7 @@ from eigenrhythm.taste_xfmr.train import (
     CatalogAudioStore,
     TasteLossConfig,
     TasteXfmrLoss,
+    compute_null_safe_ranking_metrics,
     make_synthetic_taste_batch,
 )
 
@@ -123,13 +126,21 @@ def _load_bench_p6_splits(data_dir: Path, *, seed: int = 2026) -> dict[str, Any]
     )
     with np.load(ext_val_npz, allow_pickle=False) as zv:
         pop_prior = zv["train_user_pop"].astype(np.float64) if "train_user_pop" in zv else None
-        train_orig_ids = np.asarray(zv["train_orig_ids"], dtype=np.int64)
-        val_orig_ids = train_orig_ids[np.asarray(val_local_ids, dtype=np.int64)]
-        overlap = set(int(x) for x in val_orig_ids.tolist()) & set(
-            int(x) for x in np.asarray(test_orig_ids, dtype=np.int64).tolist()
-        )
-        if overlap:
-            raise RuntimeError(f"ZERO-LEAKAGE ABORT: {len(overlap)} val/test user overlap in bench_p6")
+        if "eval_orig_ids" in zv:
+            cached_eval = set(int(x) for x in np.asarray(zv["eval_orig_ids"], dtype=np.int64).tolist())
+            got_eval = set(int(x) for x in np.asarray(test_orig_ids, dtype=np.int64).tolist())
+            if cached_eval != got_eval:
+                raise RuntimeError(
+                    f"ZERO-LEAKAGE ABORT: ext_val_npz eval_orig_ids mismatch ({len(cached_eval & got_eval)}/{len(got_eval)} match)!"
+                )
+        if "train_orig_ids" in zv:
+            train_orig_ids = np.asarray(zv["train_orig_ids"], dtype=np.int64)
+            val_orig_ids = train_orig_ids[np.asarray(val_local_ids, dtype=np.int64)]
+            overlap = set(int(x) for x in val_orig_ids.tolist()) & set(
+                int(x) for x in np.asarray(test_orig_ids, dtype=np.int64).tolist()
+            )
+            if overlap:
+                raise RuntimeError(f"ZERO-LEAKAGE ABORT: {len(overlap)} val/test user overlap in bench_p6")
 
     def _unpack(users: list[dict[str, Any]]) -> tuple[list, list, list]:
         hist, pools, tgts = [], [], []
@@ -300,18 +311,30 @@ def run_gaussian_noise_mutant(
         latency_ms=lat_ms,
         seed=seed,
     )
+    nonfinite = bool(m.get("nonfinite_logits", False))
+    bpp = float(m["bits_per_play"])
     ndcg_cap2 = float(m["ndcg@20_cap2"])
     ndcg_peak = float(m["ndcg@20_peak"])
     auc = float(m["roc_auc"])
-    passed = (ndcg_cap2 < 0.015) and (ndcg_peak < 0.015) and (0.45 <= auc <= 0.55)
+    passed = (
+        (not nonfinite)
+        and math.isfinite(bpp)
+        and math.isfinite(ndcg_cap2)
+        and math.isfinite(ndcg_peak)
+        and math.isfinite(auc)
+        and (ndcg_cap2 < 0.015)
+        and (ndcg_peak < 0.015)
+        and (0.45 <= auc <= 0.55)
+    )
     return {
         "passed": bool(passed),
+        "nonfinite_logits": nonfinite,
         "threshold_max_ndcg20": 0.015,
         "threshold_auc_band": [0.45, 0.55],
         "ndcg@20_cap2": ndcg_cap2,
         "ndcg@20_peak": ndcg_peak,
         "roc_auc": auc,
-        "bits_per_play": float(m["bits_per_play"]),
+        "bits_per_play": bpp,
         "beats_null": bool(m["beats_null"]),
     }
 
@@ -435,7 +458,24 @@ def run_benchmark_hard_gates(
 
     cand_val = float(mode_metrics[metric_key])
     noise_val = float(noise_mutant[metric_key])
-    null_val = float(mode_metrics["null_ndcg@20_cap2_mean"])
+
+    # Compute 3-permutation null using the exact same metric definition as `metric_key` (cap=2 vs peak).
+    rng_null = np.random.default_rng(2026 + 777)
+    null_scores: list[float] = []
+    if np.all(np.isfinite(test_sc[splits["test_cm"]])) and n_test > 0:
+        for p_i in range(3):
+            perm = rng_null.permutation(n_test) if n_test > 1 else np.arange(n_test)
+            if metric_key == "ndcg@20_peak":
+                nm = compute_null_safe_ranking_metrics(test_sc[perm], splits["test_pm"], splits["test_cm"])
+            elif metric_key == "ndcg@20_cap2":
+                nm = _compute_capped_ranking_metrics(
+                    test_sc[perm], splits["test_cm"], splits["test_pm"], splits["arts"], cap=2, seed=2026 + 100 + p_i
+                )
+            else:
+                raise ValueError(f"Unsupported metric_key for Gate 3 null computation: {metric_key!r}")
+            null_scores.append(float(nm["ndcg@20"]))
+    else:
+        null_scores = [float("nan")]
 
     gate_cfgs = {
         "zero_leakage": {
@@ -456,7 +496,7 @@ def run_benchmark_hard_gates(
             "candidate_score": cand_val,
             "baseline_score": noise_val,
             "placebo_score": noise_val,
-            "null_scores": [null_val],
+            "null_scores": null_scores,
             "min_delta": 1e-4,
             "null_chance": 0.005,
             "null_tol": 0.02,
@@ -791,6 +831,18 @@ def main(argv: list[str] | None = None) -> int:
         "ug1k_gaussian_noise_0pct_cf": run_gaussian_noise_mutant(
             sft_model, ug1k_npz, ug_splits, include_cf=False, hist_len=int(args.hist_len), batch_size=int(args.batch_size), device=dev, use_bf16=use_bf16, seed=1340
         ),
+        "dpo_bench_p6_gaussian_noise_s1_cf": run_gaussian_noise_mutant(
+            dpo_model, p6_npz, p6_splits, include_cf=True, hist_len=int(args.hist_len), batch_size=int(args.batch_size), device=dev, use_bf16=use_bf16, seed=1341
+        ),
+        "dpo_bench_p6_gaussian_noise_0pct_cf": run_gaussian_noise_mutant(
+            dpo_model, p6_npz, p6_splits, include_cf=False, hist_len=int(args.hist_len), batch_size=int(args.batch_size), device=dev, use_bf16=use_bf16, seed=1342
+        ),
+        "dpo_ug1k_gaussian_noise_s1_cf": run_gaussian_noise_mutant(
+            dpo_model, ug1k_npz, ug_splits, include_cf=True, hist_len=int(args.hist_len), batch_size=int(args.batch_size), device=dev, use_bf16=use_bf16, seed=1343
+        ),
+        "dpo_ug1k_gaussian_noise_0pct_cf": run_gaussian_noise_mutant(
+            dpo_model, ug1k_npz, ug_splits, include_cf=False, hist_len=int(args.hist_len), batch_size=int(args.batch_size), device=dev, use_bf16=use_bf16, seed=1344
+        ),
         "nan_fail_closed_bench_p6": run_nan_fail_closed_mutant(p6_splits),
     }
 
@@ -832,7 +884,7 @@ def main(argv: list[str] | None = None) -> int:
             p6_npz,
             p6_splits,
             mode_metrics=model_reports["sft_dpo_best"]["bench_p6"]["modes"]["s1_cf"],
-            noise_mutant=mutants["bench_p6_gaussian_noise_s1_cf"],
+            noise_mutant=mutants["dpo_bench_p6_gaussian_noise_s1_cf"],
             metric_key="ndcg@20_cap2",
             include_cf=True,
             hist_len=int(args.hist_len),
@@ -847,7 +899,7 @@ def main(argv: list[str] | None = None) -> int:
             ug1k_npz,
             ug_splits,
             mode_metrics=model_reports["sft_dpo_best"]["ug1k"]["modes"]["s1_cf"],
-            noise_mutant=mutants["ug1k_gaussian_noise_s1_cf"],
+            noise_mutant=mutants["dpo_ug1k_gaussian_noise_s1_cf"],
             metric_key="ndcg@20_peak",
             include_cf=True,
             hist_len=int(args.hist_len),
@@ -925,6 +977,8 @@ def main(argv: list[str] | None = None) -> int:
     print(f"Wrote eval results: {out_json}")
     print(f"Wrote comparison chart: {out_chart}")
     print(f"all_mutants_passed={results['all_mutants_passed']} all_hard_gates_passed={results['all_hard_gates_passed']}")
+    if not results["all_mutants_passed"] or not results["all_hard_gates_passed"]:
+        raise SystemExit(1)
     return 0
 
 
