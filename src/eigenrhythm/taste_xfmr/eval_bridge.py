@@ -32,6 +32,7 @@ from typing import Any
 import numpy as np
 import torch
 
+from eigenrhythm.device import amp_device_type
 from eigenrhythm.bench.eval_harness import (
     calibrate_softmax_temperature,
     compute_bits_per_play_metrics,
@@ -101,8 +102,8 @@ def encode_catalog_sections(
     n_items = catalog_store.n_items
     step = max(1, int(chunk_size))
     amp_ctx = (
-        torch.autocast(device_type=dev.type, dtype=torch.bfloat16)
-        if use_bf16 and dev.type in ("cuda", "cpu")
+        torch.amp.autocast(device_type=amp_device_type(dev), dtype=torch.bfloat16)
+        if use_bf16 and dev.type in ("cuda", "tpu", "xla", "cpu")
         else nullcontext()
     )
     chunks: list[torch.Tensor] = []
@@ -163,8 +164,8 @@ def score_user_histories_with_tastexfmr(
     scores_out = np.zeros((n_users, n_items), dtype=np.float32)
 
     amp_ctx = (
-        torch.autocast(device_type=dev.type, dtype=torch.bfloat16)
-        if use_bf16 and dev.type in ("cuda", "cpu")
+        torch.amp.autocast(device_type=amp_device_type(dev), dtype=torch.bfloat16)
+        if use_bf16 and dev.type in ("cuda", "tpu", "xla", "cpu")
         else nullcontext()
     )
 

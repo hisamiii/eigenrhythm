@@ -253,6 +253,7 @@ def inventory_local_user_datasets(data_dir: str | Path) -> dict[str, Any]:
     for key, rel in (
         ("wave3_blocklist", "wave3_dataprep/wave3_blocklist.json"),
         ("wave3_vocal_boost_blocklist", "wave3_vocal_boost/wave3_vocal_boost_blocklist.json"),
+        ("wave4_blocklist", "wave4_expansion/wave4_blocklist.json"),
     ):
         p = root / rel
         if p.is_file():
@@ -260,6 +261,64 @@ def inventory_local_user_datasets(data_dir: str | Path) -> dict[str, Any]:
                 "path": str(p),
                 "size_mb": round(p.stat().st_size / (1024 * 1024), 2),
             }
+
+    # Wave-3 + vocal_boost + Wave-4 catalog manifests & precomputed frontend caches (strictly read-only)
+    w34_inv: dict[str, Any] = {}
+    w3_sum_p = root / "wave3_dataprep/wave3_audio_summary.json"
+    w3_man_p = root / "wave3_dataprep/wave3_audio_manifest.jsonl"
+    w3_mask_p = root / "wave3_hygiene/wave3_audio_clean_mask.json"
+    if w3_sum_p.is_file() or w3_man_p.is_file():
+        w3_entry: dict[str, Any] = {
+            "manifest_path": str(w3_man_p) if w3_man_p.is_file() else None,
+        }
+        if w3_sum_p.is_file():
+            s = json.loads(w3_sum_p.read_text(encoding="utf-8"))
+            w3_entry["n_raw_tracks"] = int(s.get("total_clean_tracks", 0))
+        if w3_mask_p.is_file():
+            m = json.loads(w3_mask_p.read_text(encoding="utf-8"))
+            w3_entry["n_clean_tracks"] = int(m.get("n_kept", 0))
+            w3_entry["clean_mask_path"] = str(w3_mask_p)
+        w34_inv["wave3_audio"] = w3_entry
+
+    vb_sum_p = root / "wave3_vocal_boost/wave3_vocal_boost_summary.json"
+    vb_man_p = root / "wave3_vocal_boost/wave3_vocal_boost_manifest.jsonl"
+    if vb_sum_p.is_file() or vb_man_p.is_file():
+        vb_entry: dict[str, Any] = {
+            "manifest_path": str(vb_man_p) if vb_man_p.is_file() else None,
+        }
+        if vb_sum_p.is_file():
+            s = json.loads(vb_sum_p.read_text(encoding="utf-8"))
+            vb_entry["n_clean_tracks"] = int(s.get("total_clean_tracks", 0))
+            vb_entry["unique_norm_artists"] = int(s.get("unique_norm_artists", 0))
+        w34_inv["wave3_vocal_boost"] = vb_entry
+
+    w4_sum_p = root / "wave4_expansion/wave4_summary.json"
+    w4_man_p = root / "wave4_expansion/wave4_manifest.jsonl"
+    w4_fe_p = root / "wave4_expansion/feats_u8/frontend_meta.json"
+    if w4_sum_p.is_file() or w4_man_p.is_file():
+        w4_entry: dict[str, Any] = {
+            "manifest_path": str(w4_man_p) if w4_man_p.is_file() else None,
+        }
+        if w4_sum_p.is_file():
+            s = json.loads(w4_sum_p.read_text(encoding="utf-8"))
+            w4_entry["n_clean_tracks"] = int(s.get("total_clean_tracks", 0))
+            w4_entry["unique_norm_artists"] = int(s.get("unique_norm_artists", 0))
+            w4_entry["counts_by_source"] = s.get("counts_by_source", {})
+            w4_entry["zero_leakage_verified"] = bool(s.get("zero_leakage_verified", False))
+        if w4_fe_p.is_file():
+            fm = json.loads(w4_fe_p.read_text(encoding="utf-8"))
+            w4_entry["frontend_u8_n_tracks"] = int(fm.get("n_written", fm.get("n_tracks", 0)))
+            w4_entry["frontend_u8_dir"] = str(w4_fe_p.parent)
+        w34_inv["wave4_expansion"] = w4_entry
+
+    if w34_inv:
+        total_local_clean = sum(
+            int(v.get("n_clean_tracks", v.get("n_raw_tracks", 0)))
+            for v in w34_inv.values()
+            if isinstance(v, dict)
+        )
+        w34_inv["total_local_manifest_clean_tracks"] = total_local_clean
+        inv["wave3_wave4_catalog_manifests"] = w34_inv
 
     # Check if raw 1M+ dumps exist in data_dir
     for p in root.iterdir() if root.is_dir() else []:
@@ -633,6 +692,326 @@ class ZeroLeakageBlocklist:
 
 
 # ---------------------------------------------------------------------------
+# 100k+ Catalog Manifest Index & Zero-Leakage Canonical Matcher
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class CatalogTrackMeta:
+    """Canonical track metadata bound to an integer catalog row index `0..N-1`."""
+
+    idx: int
+    track_id: str
+    stem: str = ""
+    artist: str = ""
+    title: str = ""
+    rec_mbid: str = ""
+    art_mbid: str = ""
+    artist_id: int = -1
+
+
+def _iter_manifest_rows(path: Path) -> Iterator[dict[str, Any]]:
+    """Read rows from a JSONL or JSON catalog manifest strictly read-only."""
+    suf = path.suffix.lower()
+    if suf == ".jsonl":
+        with path.open("r", encoding="utf-8") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line:
+                    continue
+                obj = json.loads(line)
+                if isinstance(obj, dict):
+                    yield obj
+        return
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    if isinstance(raw, list):
+        for item in raw:
+            if isinstance(item, dict):
+                yield item
+            elif isinstance(item, str):
+                yield {"track_id": item}
+    elif isinstance(raw, dict):
+        if isinstance(raw.get("tracks"), list):
+            for item in raw["tracks"]:
+                if isinstance(item, dict):
+                    yield item
+        elif isinstance(raw.get("track_ids"), list):
+            for tid in raw["track_ids"]:
+                yield {"track_id": str(tid)}
+        elif isinstance(raw.get("keys"), list):
+            for k in raw["keys"]:
+                yield {"track_id": str(k)}
+
+
+def _load_order_keys(order_manifest: str | Path) -> list[str]:
+    """Load exact ordered catalog track IDs from a JSON manifest, JSON list, text file, or `.npz`."""
+    p = Path(order_manifest)
+    if not p.is_file():
+        raise FileNotFoundError(f"Catalog order manifest not found: {p}")
+    suf = p.suffix.lower()
+    if suf == ".npz":
+        with np.load(p, allow_pickle=False) as z:
+            key_name = "track_ids" if "track_ids" in z else ("keys" if "keys" in z else None)
+            if key_name is None:
+                raise ValueError(f"Catalog order npz missing 'track_ids'/'keys': {p}")
+            return [str(k) for k in z[key_name].tolist()]
+    if suf == ".jsonl":
+        keys: list[str] = []
+        for row in _iter_manifest_rows(p):
+            k = str(row.get("track_id") or row.get("stem") or "").strip()
+            if k:
+                keys.append(k)
+        return keys
+    if suf == ".json":
+        raw = json.loads(p.read_text(encoding="utf-8"))
+        if isinstance(raw, list):
+            return [str(x) for x in raw]
+        if isinstance(raw, dict):
+            for field_name in ("track_ids", "keys", "present_keys"):
+                vals = raw.get(field_name)
+                if isinstance(vals, list) and vals:
+                    return [str(x) for x in vals]
+            if isinstance(raw.get("tracks"), list):
+                return [
+                    str(r.get("track_id") or r.get("stem") or "")
+                    for r in raw["tracks"]
+                    if isinstance(r, dict) and (r.get("track_id") or r.get("stem"))
+                ]
+        raise ValueError(f"Could not extract ordered track_ids/keys from JSON manifest: {p}")
+    return [line.strip() for line in p.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+
+class CatalogManifestIndex:
+    """Canonical multi-key lookup (`track_id` / `stem` / `mbid` / `artist+title`) for a `100k+` catalog."""
+
+    def __init__(
+        self,
+        tracks: Sequence[CatalogTrackMeta],
+        *,
+        catalog_name: str = "wave34_100k",
+        source_paths: Sequence[str] = (),
+    ):
+        self.catalog_name = str(catalog_name)
+        self.source_paths = list(source_paths)
+        self.tracks: list[CatalogTrackMeta] = list(tracks)
+        self.n_tracks = len(self.tracks)
+        self.track_ids: list[str] = [t.track_id for t in self.tracks]
+        self.manifest_sha256: str = hashlib.sha256(
+            "\n".join(self.track_ids).encode("utf-8")
+        ).hexdigest()
+
+        self.track_id_to_idx: dict[str, int] = {}
+        self.rec_mbid_to_idx: dict[str, int] = {}
+        self.artist_title_norm_to_idx: dict[str, int] = {}
+        self.artist_title_collapsed_to_idx: dict[str, int] = {}
+
+        artist_key_to_id: dict[str, int] = {}
+        artist_ids = np.full(self.n_tracks, -1, dtype=np.int64)
+        updated_tracks: list[CatalogTrackMeta] = []
+
+        for meta in self.tracks:
+            idx = int(meta.idx)
+            if meta.track_id:
+                self.track_id_to_idx.setdefault(meta.track_id, idx)
+                self.track_id_to_idx.setdefault(f"track:{meta.track_id}", idx)
+            if meta.stem:
+                self.track_id_to_idx.setdefault(meta.stem, idx)
+            rmb = meta.rec_mbid.strip().lower() if meta.rec_mbid else ""
+            if rmb:
+                self.rec_mbid_to_idx.setdefault(rmb, idx)
+
+            na = normalize_artist(meta.artist) if meta.artist else ""
+            nt = normalize_title(meta.title) if meta.title else ""
+            if na and nt:
+                self.artist_title_norm_to_idx.setdefault(f"{na}|||{nt}", idx)
+                ca = collapse_artist_text(na)
+                if ca:
+                    self.artist_title_collapsed_to_idx.setdefault(f"{ca}|||{nt}", idx)
+
+            if meta.artist_id >= 0:
+                aid = int(meta.artist_id)
+            else:
+                akey = na or (meta.art_mbid.strip().lower() if meta.art_mbid else "") or f"__track_{idx}"
+                aid = artist_key_to_id.setdefault(akey, len(artist_key_to_id))
+            artist_ids[idx] = aid
+            updated_tracks.append(
+                CatalogTrackMeta(
+                    idx=idx,
+                    track_id=meta.track_id,
+                    stem=meta.stem,
+                    artist=meta.artist,
+                    title=meta.title,
+                    rec_mbid=rmb,
+                    art_mbid=meta.art_mbid.strip().lower() if meta.art_mbid else "",
+                    artist_id=aid,
+                )
+            )
+
+        self.tracks = updated_tracks
+        self.artist_ids = artist_ids
+
+    @classmethod
+    def from_manifests(
+        cls,
+        manifest_paths: Sequence[str | Path] = (),
+        *,
+        order_manifest: str | Path | None = None,
+        clean_mask_json: str | Path | None = None,
+        catalog_name: str = "wave34_100k",
+    ) -> CatalogManifestIndex:
+        """Build a canonical `CatalogManifestIndex` aligned 1:1 with `order_manifest` (or manifest concatenation)."""
+        keep_stems: set[str] | None = None
+        if clean_mask_json is not None:
+            cm = json.loads(Path(clean_mask_json).read_text(encoding="utf-8"))
+            ks = cm.get("keep_stems")
+            if isinstance(ks, list) and ks:
+                keep_stems = {str(s) for s in ks}
+
+        meta_by_key: dict[str, dict[str, Any]] = {}
+        ordered_rows: list[dict[str, Any]] = []
+        seen_keys: set[str] = set()
+        sources: list[str] = []
+        if order_manifest is not None:
+            sources.append(str(order_manifest))
+
+        for mp in manifest_paths:
+            p = Path(mp)
+            if not p.is_file():
+                raise FileNotFoundError(f"Catalog metadata manifest not found: {p}")
+            sources.append(str(p))
+            for row in _iter_manifest_rows(p):
+                tid = str(row.get("track_id") or row.get("key") or "").strip()
+                stem = str(row.get("stem") or "").strip()
+                if keep_stems is not None and p.name == "wave3_audio_manifest.jsonl":
+                    if stem and stem not in keep_stems:
+                        continue
+                primary_key = tid or stem
+                if not primary_key:
+                    continue
+                if tid:
+                    meta_by_key.setdefault(tid, row)
+                    meta_by_key.setdefault(f"track:{tid}", row)
+                if stem:
+                    meta_by_key.setdefault(stem, row)
+                if primary_key not in seen_keys:
+                    seen_keys.add(primary_key)
+                    ordered_rows.append(row)
+
+        def _row_to_meta(idx: int, key: str, row: dict[str, Any] | None) -> CatalogTrackMeta:
+            r = row or {}
+            tid = str(r.get("track_id") or key).strip()
+            stem = str(r.get("stem") or (key if key != tid else "")).strip()
+            art = str(r.get("artist_raw") or r.get("artist") or r.get("norm_artist") or "").strip()
+            tit = str(r.get("title_raw") or r.get("title") or r.get("norm_title") or "").strip()
+            rmb = str(r.get("recording_mbid") or r.get("rec_mbid") or "").strip().lower()
+            amb = str(r.get("artist_mbid") or r.get("art_mbid") or "").strip().lower()
+            return CatalogTrackMeta(
+                idx=idx,
+                track_id=tid,
+                stem=stem,
+                artist=art,
+                title=tit,
+                rec_mbid=rmb,
+                art_mbid=amb,
+            )
+
+        tracks: list[CatalogTrackMeta] = []
+        if order_manifest is not None:
+            order_keys = _load_order_keys(order_manifest)
+            if not order_keys:
+                raise ValueError(f"Catalog order manifest is empty: {order_manifest}")
+            for idx, key in enumerate(order_keys):
+                row = meta_by_key.get(key)
+                if row is None and key.startswith("track:"):
+                    row = meta_by_key.get(key.split(":", 1)[1])
+                tracks.append(_row_to_meta(idx, key, row))
+        else:
+            if not ordered_rows:
+                raise ValueError("No catalog tracks loaded; supply order_manifest and/or manifest_paths")
+            for idx, row in enumerate(ordered_rows):
+                key = str(row.get("track_id") or row.get("stem") or f"idx:{idx}")
+                tracks.append(_row_to_meta(idx, key, row))
+
+        return cls(tracks, catalog_name=catalog_name, source_paths=sources)
+
+    def resolve(
+        self,
+        *,
+        track_id: str | None = None,
+        rec_mbid: str | None = None,
+        artist: str | None = None,
+        title: str | None = None,
+    ) -> int | None:
+        """Resolve an external track reference to its exact catalog index `0..N-1` (or `None`)."""
+        if track_id:
+            tid = str(track_id).strip()
+            idx = self.track_id_to_idx.get(tid)
+            if idx is not None:
+                return idx
+        if rec_mbid:
+            rmb = str(rec_mbid).strip().lower()
+            idx = self.rec_mbid_to_idx.get(rmb)
+            if idx is not None:
+                return idx
+        if artist and title:
+            na = normalize_artist(artist)
+            nt = normalize_title(title)
+            if na and nt:
+                idx = self.artist_title_norm_to_idx.get(f"{na}|||{nt}")
+                if idx is not None:
+                    return idx
+                ca = collapse_artist_text(na)
+                if ca:
+                    idx = self.artist_title_collapsed_to_idx.get(f"{ca}|||{nt}")
+                    if idx is not None:
+                        return idx
+        return None
+
+    def get_meta(self, idx: int) -> CatalogTrackMeta | None:
+        if 0 <= int(idx) < self.n_tracks:
+            return self.tracks[int(idx)]
+        return None
+
+    def apply_zero_leakage_blocklist(
+        self,
+        blocklist: ZeroLeakageBlocklist,
+        *,
+        catalog_name: str | None = None,
+    ) -> dict[str, Any]:
+        """Enforce full `ZeroLeakageBlocklist` across all `N` catalog items and register blocked indices/artists."""
+        cat = str(catalog_name or self.catalog_name)
+        cat_blocked_tracks = blocklist.blocked_track_indices.setdefault(cat, set())
+        cat_blocked_artists = blocklist.blocked_artist_ids.setdefault(cat, set())
+        reasons: Counter[str] = Counter()
+        n_blocked = 0
+        for meta in self.tracks:
+            is_blk, rsn = blocklist.is_track_blocked(
+                catalog=cat,
+                track_idx=meta.idx,
+                artist_id=meta.artist_id if meta.artist_id >= 0 else None,
+                artist=meta.artist or None,
+                title=meta.title or None,
+                rec_mbid=meta.rec_mbid or None,
+                art_mbid=meta.art_mbid or None,
+            )
+            if is_blk:
+                cat_blocked_tracks.add(int(meta.idx))
+                if meta.artist_id >= 0:
+                    cat_blocked_artists.add(int(meta.artist_id))
+                reasons[rsn] += 1
+                n_blocked += 1
+        return {
+            "catalog_name": cat,
+            "n_catalog_tracks": int(self.n_tracks),
+            "n_blocked_tracks": int(n_blocked),
+            "n_clean_tracks": int(self.n_tracks - n_blocked),
+            "blocked_by_reason": dict(reasons),
+            "manifest_sha256": self.manifest_sha256,
+            "source_paths": list(self.source_paths),
+        }
+
+
+# ---------------------------------------------------------------------------
 # Sequence Event Schema & Multi-Source Streaming Iterators
 # ---------------------------------------------------------------------------
 
@@ -716,6 +1095,98 @@ def iter_wave3_surgical_csr(
             )
 
 
+def iter_remapped_surgical_csr(
+    npz_path: str | Path,
+    corpus_sqlite: str | Path,
+    *,
+    catalog_index: CatalogManifestIndex,
+    source_catalog: str = "p6",
+    emb_keys: Sequence[str] | None = None,
+    max_users: int | None = None,
+    min_interactions: int = 4,
+) -> Iterator[UserSequenceRecord]:
+    """Stream local surgical CSR users remapped onto a `CatalogManifestIndex` via read-only `corpus.sqlite`."""
+    con = _open_sqlite_ro(Path(corpus_sqlite))
+    try:
+        cols = {r[1] for r in con.execute("PRAGMA table_info(catalog_tracks)").fetchall()}
+        has_rmb = "recording_mbid" in cols
+        has_amb = "artist_mbid" in cols
+        has_cs = "chunk_status" in cols
+        sel = (
+            "SELECT track_id, artist, title, "
+            + ("recording_mbid" if has_rmb else "NULL")
+            + ", "
+            + ("artist_mbid" if has_amb else "NULL")
+            + " FROM catalog_tracks"
+            + (" WHERE chunk_status = 'ok'" if has_cs else "")
+            + (" ORDER BY track_id" if "track_id" in cols else "")
+        )
+        rows = con.execute(sel).fetchall()
+    finally:
+        con.close()
+
+    by_tid: dict[str, tuple[str, str, str, str]] = {}
+    ordered_meta: list[tuple[str, str, str, str]] = []
+    for tid, art, tit, rmb, amb in rows:
+        rec = (str(art or ""), str(tit or ""), str(rmb or ""), str(amb or ""))
+        by_tid[str(tid)] = rec
+        by_tid[f"track:{tid}"] = rec
+        ordered_meta.append(rec)
+
+    src_to_dst: dict[int, int] = {}
+    if emb_keys is not None:
+        for src_idx, key in enumerate(emb_keys):
+            art, tit, rmb, _amb = by_tid.get(str(key), ("", "", "", ""))
+            dst_idx = catalog_index.resolve(track_id=str(key), rec_mbid=rmb or None, artist=art or None, title=tit or None)
+            if dst_idx is not None:
+                src_to_dst[int(src_idx)] = int(dst_idx)
+    else:
+        for src_idx, (art, tit, rmb, _amb) in enumerate(ordered_meta):
+            dst_idx = catalog_index.resolve(rec_mbid=rmb or None, artist=art or None, title=tit or None)
+            if dst_idx is not None:
+                src_to_dst[int(src_idx)] = int(dst_idx)
+
+    if not src_to_dst:
+        return
+
+    for rec in iter_wave3_surgical_csr(
+        npz_path,
+        catalog=source_catalog,
+        max_users=max_users,
+        min_interactions=1,
+    ):
+        remapped_evs: list[InteractionEvent] = []
+        for ev in rec.events:
+            dst_idx = src_to_dst.get(int(ev.item_idx))
+            if dst_idx is None:
+                continue
+            meta = catalog_index.get_meta(dst_idx)
+            remapped_evs.append(
+                InteractionEvent(
+                    item_idx=dst_idx,
+                    play_count=ev.play_count,
+                    timestamp=ev.timestamp,
+                    completion_ratio=ev.completion_ratio,
+                    artist_id=meta.artist_id if (meta is not None and meta.artist_id >= 0) else None,
+                    artist=meta.artist if meta is not None else ev.artist,
+                    title=meta.title if meta is not None else ev.title,
+                    rec_mbid=(meta.rec_mbid or None) if meta is not None else ev.rec_mbid,
+                    art_mbid=(meta.art_mbid or None) if meta is not None else ev.art_mbid,
+                )
+            )
+        if len(remapped_evs) >= int(min_interactions):
+            yield UserSequenceRecord(
+                user_key=rec.user_key,
+                source_name=rec.source_name,
+                catalog=catalog_index.catalog_name,
+                events=remapped_evs,
+                orig_user_id=rec.orig_user_id,
+                mpd_pid=rec.mpd_pid,
+                mpd_slice=rec.mpd_slice,
+                has_real_timestamps=rec.has_real_timestamps,
+            )
+
+
 def _open_text_maybe_compressed(path: Path):
     suf = path.suffix.lower()
     if suf == ".gz":
@@ -728,12 +1199,14 @@ def _open_text_maybe_compressed(path: Path):
 def iter_lfm2b_tsv(
     tsv_path: str | Path,
     *,
-    track_lookup: Mapping[str, int],
+    track_lookup: Mapping[str, int] | None = None,
+    catalog_index: CatalogManifestIndex | None = None,
     catalog: str = "lfm2b",
     max_users: int | None = None,
 ) -> Iterator[UserSequenceRecord]:
-    """Streaming ingest hook for `LFM-2b` (`user_id\\ttrack_id\\ttimestamp[\\tcompletion_ratio]`)."""
+    """Streaming ingest hook for `LFM-2b` (`user_id\\ttrack_id\\ttimestamp[\\tcompletion_ratio[\\tartist\\ttitle]]`)."""
     p = Path(tsv_path)
+    eff_catalog = catalog_index.catalog_name if catalog_index is not None else catalog
     by_user: dict[str, list[InteractionEvent]] = defaultdict(list)
     with _open_text_maybe_compressed(p) as fh:
         for line in fh:
@@ -744,7 +1217,11 @@ def iter_lfm2b_tsv(
             if len(parts) < 3:
                 continue
             uid, tid_raw, ts_raw = parts[0], parts[1], parts[2]
-            item_idx = track_lookup.get(tid_raw)
+            art_raw = parts[4].strip() if len(parts) >= 6 and parts[4] else None
+            tit_raw = parts[5].strip() if len(parts) >= 6 and parts[5] else None
+            item_idx = track_lookup.get(tid_raw) if track_lookup is not None else None
+            if item_idx is None and catalog_index is not None:
+                item_idx = catalog_index.resolve(track_id=tid_raw, rec_mbid=tid_raw, artist=art_raw, title=tit_raw)
             if item_idx is None:
                 continue
             try:
@@ -757,12 +1234,18 @@ def iter_lfm2b_tsv(
                     comp = float(np.clip(float(parts[3]), 0.0, 1.0))
                 except ValueError:
                     comp = None
+            meta = catalog_index.get_meta(int(item_idx)) if catalog_index is not None else None
             by_user[uid].append(
                 InteractionEvent(
                     item_idx=int(item_idx),
                     play_count=1.0,
                     timestamp=ts,
                     completion_ratio=comp,
+                    artist_id=meta.artist_id if (meta is not None and meta.artist_id >= 0) else None,
+                    artist=art_raw or (meta.artist if meta is not None and meta.artist else None),
+                    title=tit_raw or (meta.title if meta is not None and meta.title else None),
+                    rec_mbid=(meta.rec_mbid or None) if meta is not None else None,
+                    art_mbid=(meta.art_mbid or None) if meta is not None else None,
                 )
             )
             if max_users is not None and len(by_user) >= int(max_users) * 2:
@@ -773,7 +1256,7 @@ def iter_lfm2b_tsv(
         yield UserSequenceRecord(
             user_key=str(uid),
             source_name="lfm_2b_stream",
-            catalog=catalog,
+            catalog=eff_catalog,
             events=evs,
             has_real_timestamps=True,
         )
@@ -785,12 +1268,14 @@ def iter_lfm2b_tsv(
 def iter_spotify_mpd_slices(
     slice_dir: str | Path,
     *,
-    track_lookup: Mapping[str, int],
+    track_lookup: Mapping[str, int] | None = None,
+    catalog_index: CatalogManifestIndex | None = None,
     catalog: str = "mpd",
     max_playlists: int | None = None,
 ) -> Iterator[UserSequenceRecord]:
     """Streaming ingest hook for Spotify MPD `mpd.slice.*.json` (with slice-level eval isolation)."""
     root = Path(slice_dir)
+    eff_catalog = catalog_index.catalog_name if catalog_index is not None else catalog
     emitted = 0
     for jf in sorted(root.glob("mpd.slice.*.json")):
         slice_rel = f"data/{jf.name}"
@@ -800,24 +1285,32 @@ def iter_spotify_mpd_slices(
             evs: list[InteractionEvent] = []
             for pos, tr in enumerate(pl.get("tracks", [])):
                 uri = str(tr.get("track_uri", ""))
-                item_idx = track_lookup.get(uri)
+                art_name = tr.get("artist_name")
+                trk_name = tr.get("track_name")
+                item_idx = track_lookup.get(uri) if track_lookup is not None else None
+                if item_idx is None and catalog_index is not None:
+                    item_idx = catalog_index.resolve(track_id=uri, artist=art_name, title=trk_name)
                 if item_idx is None:
                     continue
+                meta = catalog_index.get_meta(int(item_idx)) if catalog_index is not None else None
                 evs.append(
                     InteractionEvent(
                         item_idx=int(item_idx),
                         play_count=1.0,
                         timestamp=float(pos * 210.0),
                         completion_ratio=1.0,
-                        artist=tr.get("artist_name"),
-                        title=tr.get("track_name"),
+                        artist_id=meta.artist_id if (meta is not None and meta.artist_id >= 0) else None,
+                        artist=art_name or (meta.artist if meta is not None and meta.artist else None),
+                        title=trk_name or (meta.title if meta is not None and meta.title else None),
+                        rec_mbid=(meta.rec_mbid or None) if meta is not None else None,
+                        art_mbid=(meta.art_mbid or None) if meta is not None else None,
                     )
                 )
             if evs:
                 yield UserSequenceRecord(
                     user_key=f"mpd_pid_{pid}",
                     source_name="spotify_mpd_full_stream",
-                    catalog=catalog,
+                    catalog=eff_catalog,
                     events=evs,
                     mpd_pid=pid,
                     mpd_slice=slice_rel,
@@ -831,12 +1324,14 @@ def iter_spotify_mpd_slices(
 def iter_listenbrainz_jsonl(
     jsonl_path: str | Path,
     *,
-    rec_mbid_lookup: Mapping[str, int],
+    rec_mbid_lookup: Mapping[str, int] | None = None,
+    catalog_index: CatalogManifestIndex | None = None,
     catalog: str = "listenbrainz",
     max_users: int | None = None,
 ) -> Iterator[UserSequenceRecord]:
     """Streaming ingest hook for ListenBrainz `.jsonl`/`.jsonl.gz` listens (preserves real skip ratios)."""
     p = Path(jsonl_path)
+    eff_catalog = catalog_index.catalog_name if catalog_index is not None else catalog
     by_user: dict[str, list[InteractionEvent]] = defaultdict(list)
     with _open_text_maybe_compressed(p) as fh:
         for line in fh:
@@ -850,7 +1345,17 @@ def iter_listenbrainz_jsonl(
             tm = row.get("track_metadata", {}) or {}
             add = tm.get("additional_info", {}) or {}
             mbid = str(add.get("recording_mbid") or row.get("recording_mbid") or "").strip().lower()
-            item_idx = rec_mbid_lookup.get(mbid)
+            art_name = tm.get("artist_name")
+            trk_name = tm.get("track_name")
+            tid_raw = str(row.get("track_id") or add.get("track_id") or "").strip()
+            item_idx = rec_mbid_lookup.get(mbid) if (rec_mbid_lookup is not None and mbid) else None
+            if item_idx is None and catalog_index is not None:
+                item_idx = catalog_index.resolve(
+                    track_id=tid_raw or None,
+                    rec_mbid=mbid or None,
+                    artist=art_name,
+                    title=trk_name,
+                )
             if item_idx is None:
                 continue
             ts = float(row.get("listened_at", 0.0))
@@ -861,16 +1366,20 @@ def iter_listenbrainz_jsonl(
                 comp = float(np.clip(float(listened_ms) / float(dur_ms), 0.0, 1.0))
             elif "completion_ratio" in row and row["completion_ratio"] is not None:
                 comp = float(np.clip(float(row["completion_ratio"]), 0.0, 1.0))
+            meta = catalog_index.get_meta(int(item_idx)) if catalog_index is not None else None
+            art_mbids = add.get("artist_mbids")
+            art_mbid = str(art_mbids[0]).lower() if isinstance(art_mbids, list) and art_mbids else None
             by_user[uname].append(
                 InteractionEvent(
                     item_idx=int(item_idx),
                     play_count=1.0,
                     timestamp=ts,
                     completion_ratio=comp,
-                    artist=tm.get("artist_name"),
-                    title=tm.get("track_name"),
-                    rec_mbid=mbid or None,
-                    art_mbid=str(add.get("artist_mbids", [""])[0]).lower() if add.get("artist_mbids") else None,
+                    artist_id=meta.artist_id if (meta is not None and meta.artist_id >= 0) else None,
+                    artist=art_name or (meta.artist if meta is not None and meta.artist else None),
+                    title=trk_name or (meta.title if meta is not None and meta.title else None),
+                    rec_mbid=mbid or ((meta.rec_mbid or None) if meta is not None else None),
+                    art_mbid=art_mbid or ((meta.art_mbid or None) if meta is not None else None),
                 )
             )
     for idx, (uname, evs) in enumerate(by_user.items()):
@@ -879,7 +1388,7 @@ def iter_listenbrainz_jsonl(
         yield UserSequenceRecord(
             user_key=uname,
             source_name="listenbrainz_full_stream",
-            catalog=catalog,
+            catalog=eff_catalog,
             events=evs,
             has_real_timestamps=True,
         )
@@ -1000,6 +1509,7 @@ def pack_user_sequences(
     blocklist: ZeroLeakageBlocklist,
     cfg: PackerConfig | None = None,
     catalog_track_artist_ids: Mapping[str, Sequence[int] | np.ndarray] | None = None,
+    catalog_manifest_audit: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Pack multi-source user interaction sequences into zero-leakage memmap shards + `manifest.json`."""
     pc = cfg if cfg is not None else PackerConfig()
@@ -1424,7 +1934,9 @@ def pack_user_sequences(
             "total_synthetic_skips": total_synth_skips,
             "per_source_users": dict(per_source_users),
             "per_catalog_users": dict(per_catalog_users),
+            "unique_items_by_catalog": {c: len(items) for c, items in sorted(seen_items_by_catalog.items())},
         },
+        "catalog_manifest_audit": dict(catalog_manifest_audit) if catalog_manifest_audit is not None else None,
         "leakage_audit": {
             "zero_overlap_verified": (overlap_users == 0 and overlap_tracks == 0),
             "overlap_eval_users": overlap_users,

@@ -35,7 +35,6 @@ import json
 import logging
 import math
 import random
-from contextlib import nullcontext
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -44,6 +43,7 @@ import numpy as np
 import torch
 from torch.utils.data import DataLoader
 
+from eigenrhythm.device import is_tpu_device, is_xla_device, resolve_torch_device
 from eigenrhythm.taste_xfmr.dpo import (
     TasteDPOForwardLossModule,
     TasteXfmrDPOConfig,
@@ -58,6 +58,8 @@ from eigenrhythm.taste_xfmr.train import (
     TasteModelEMA,
     TastePreflightConfig,
     TasteTrainConfig,
+    _amp_autocast_ctx,
+    _device_sync,
     _move_batch_to_device,
     build_cosine_warmup_scheduler,
     build_taste_dataloaders,
@@ -101,6 +103,10 @@ class P9WorkerConfig:
     use_bf16: bool = True
     use_compile: bool = True
     compile_mode: str = "default"
+    compile_backend: str | None = None
+    max_catalog_size: int | None = None
+    drop_last: bool | None = None
+    gather_bf16: bool | None = None
     nan_check_every: int = 50
     ema_decay: float = 0.999
     eval_every: int = 500
@@ -139,6 +145,41 @@ class P9WorkerConfig:
         if self.cf_mode not in ("s1_cf", "0pct_cf"):
             raise ValueError(f"cf_mode must be 's1_cf' or '0pct_cf', got {self.cf_mode!r}")
         self.hf_ckpt_prefix = validate_p9_hf_ckpt_prefix(self.hf_ckpt_prefix)
+
+
+def resolve_worker_device_plan(
+    wcfg: P9WorkerConfig,
+    *,
+    device_override: torch.device | str | None = None,
+) -> dict[str, Any]:
+    """Resolve TPU/CUDA/ROCm/CPU runtime knobs cleanly without initializing accelerator memory."""
+    if device_override is not None:
+        dev = torch.device(device_override)
+    else:
+        dev = resolve_torch_device(wcfg.device)
+    is_tpu = is_tpu_device(dev)
+    is_xla = is_xla_device(dev)
+    eff_bf16 = bool(wcfg.use_bf16) and dev.type in ("cuda", "tpu", "xla", "cpu")
+    compile_backend = (
+        wcfg.compile_backend
+        if wcfg.compile_backend is not None
+        else ("tpu" if is_tpu else None)
+    )
+    drop_last_train = (is_tpu or is_xla) if wcfg.drop_last is None else bool(wcfg.drop_last)
+    gather_bf16 = (is_tpu and eff_bf16) if wcfg.gather_bf16 is None else bool(wcfg.gather_bf16)
+    return {
+        "device": str(dev),
+        "device_type": dev.type,
+        "is_tpu": is_tpu,
+        "is_xla": is_xla,
+        "use_bf16": eff_bf16,
+        "adamw_fused": bool(dev.type == "cuda"),
+        "clip_grad_foreach": bool(dev.type == "cuda"),
+        "compile_backend": compile_backend,
+        "drop_last_train": drop_last_train,
+        "gather_bf16": gather_bf16,
+        "max_catalog_size": int(wcfg.max_catalog_size) if wcfg.max_catalog_size is not None else None,
+    }
 
 
 def build_p9_model_config(wcfg: P9WorkerConfig) -> TasteXfmrConfig:
@@ -230,12 +271,8 @@ def run_dpo_post_training(
     max_scale_drift = float(dpo_cfg.max_logit_scale_drift)
     min_log_temp = math.log(float(raw_policy.cfg.min_temperature))
     max_log_temp = math.log(float(raw_policy.cfg.max_temperature))
-    use_bf16 = bool(wcfg.use_bf16) and device.type in ("cuda", "cpu")
-    amp_ctx_factory = (
-        (lambda: torch.autocast(device_type=device.type, dtype=torch.bfloat16))
-        if use_bf16
-        else (lambda: nullcontext())
-    )
+    use_bf16 = bool(wcfg.use_bf16) and device.type in ("cuda", "tpu", "xla", "cpu")
+    amp_ctx_factory = lambda: _amp_autocast_ctx(device, use_bf16)
 
     out_dir = Path(work_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -273,6 +310,7 @@ def run_dpo_post_training(
     def _flush_finite_check(cur_step: int) -> None:
         nonlocal loss_accum_tensor, loss_accum_count
         if loss_accum_tensor is not None:
+            _device_sync(device)
             ok = bool(torch.isfinite(loss_accum_tensor).item())
             if not ok:
                 opt.zero_grad(set_to_none=True)
@@ -359,7 +397,7 @@ def run_dpo_post_training(
         grad_norm_t: torch.Tensor | None = None
         if float(wcfg.grad_clip) > 0.0:
             grad_norm_t = torch.nn.utils.clip_grad_norm_(
-                raw_policy.parameters(), float(wcfg.grad_clip), foreach=True
+                raw_policy.parameters(), float(wcfg.grad_clip), foreach=(device.type == "cuda")
             )
 
         # Fail-closed NaN/Inf guard (log steps + periodic non-log accumulated finite check)
@@ -443,6 +481,7 @@ def run_dpo_post_training(
                         pushed_hf_paths.append(pushed)
 
     _flush_finite_check(int(wcfg.dpo_steps))
+    _device_sync(device)
     maybe_fit_catalog_mean_from_loader(raw_policy, train_loader, seed=int(wcfg.seed) + int(wcfg.dpo_steps))
     ckpt_dpo_latest = save_taste_checkpoint(
         out_dir / "ckpt_dpo_latest.pt",
@@ -502,6 +541,7 @@ def run_p9_worker(
         )
     )
 
+    device_plan = resolve_worker_device_plan(wcfg)
     plan = {
         "schema_version": "p9_tastexfmr_worker_plan_v1",
         "dry_run": bool(dry_run),
@@ -514,6 +554,9 @@ def run_p9_worker(
         "model_cfg": mcfg.to_dict(),
         "use_compile": bool(wcfg.use_compile),
         "compile_mode": str(wcfg.compile_mode),
+        "compile_backend": device_plan["compile_backend"],
+        "device_plan": device_plan,
+        "max_catalog_size": device_plan["max_catalog_size"],
         "hf_repo": wcfg.hf_repo,
         "hf_ckpt_prefix": validate_p9_hf_ckpt_prefix(wcfg.hf_ckpt_prefix),
         "push_hf": bool(wcfg.push_hf),
@@ -527,10 +570,7 @@ def run_p9_worker(
     if not wcfg.shard_dir or not wcfg.catalog_audio_path:
         raise ValueError("Must provide both --shard-dir and --catalog-audio-path when not using --dry-run")
 
-    dev_str = wcfg.device
-    if dev_str == "auto":
-        dev_str = "cuda" if torch.cuda.is_available() else "cpu"
-    dev = torch.device(dev_str)
+    dev = resolve_torch_device(wcfg.device)
     if dev.type == "cuda":
         torch.set_float32_matmul_precision("high")
 
@@ -541,6 +581,8 @@ def run_p9_worker(
         include_global_heads=(int(mcfg.global_acoustic_dim) > 0),
         include_acoustic_mrl=(int(mcfg.acoustic_mrl_dim) > 0),
         include_cf=include_cf,
+        max_catalog_size=wcfg.max_catalog_size,
+        gather_dtype=(torch.bfloat16 if device_plan["gather_bf16"] else torch.float32),
     )
     train_loader, val_loader, pop_prior, manifest = build_taste_dataloaders(
         wcfg.shard_dir,
@@ -552,6 +594,7 @@ def run_p9_worker(
         catalog_name=wcfg.catalog_name,
         num_workers=int(wcfg.num_workers),
         seed=int(wcfg.seed),
+        drop_last_train=bool(device_plan["drop_last_train"]),
     )
 
     tcfg = TasteTrainConfig(
@@ -569,6 +612,7 @@ def run_p9_worker(
         use_bf16=bool(wcfg.use_bf16),
         use_compile=bool(wcfg.use_compile),
         compile_mode=str(wcfg.compile_mode),
+        compile_backend=device_plan["compile_backend"],
         nan_check_every=int(wcfg.nan_check_every),
         seed=int(wcfg.seed),
         ema_decay=float(wcfg.ema_decay),
@@ -664,6 +708,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--use-compile", dest="use_compile", action="store_true", default=True)
     p.add_argument("--no-compile", dest="use_compile", action="store_false")
     p.add_argument("--compile-mode", type=str, default="default")
+    p.add_argument("--compile-backend", type=str, default=None, help="Override torch.compile backend (auto 'tpu' on TorchTPU).")
+    p.add_argument("--max-catalog-size", type=int, default=None, help="Optional cap on loaded catalog rows (keeps 100k+ tables bounded).")
+    p.add_argument("--drop-last", dest="drop_last", action="store_true", default=None, help="Enforce static drop_last=True on train DataLoader (auto True on TPU).")
+    p.add_argument("--no-drop-last", dest="drop_last", action="store_false")
+    p.add_argument("--gather-bf16", dest="gather_bf16", action="store_true", default=None, help="Gather CPU catalog slices in bf16 before H2D (auto True on TPU+bf16).")
+    p.add_argument("--no-gather-bf16", dest="gather_bf16", action="store_false")
     p.add_argument("--nan-check-every", type=int, default=50)
     p.add_argument("--ema-decay", type=float, default=0.999)
     p.add_argument("--eval-every", type=int, default=500)
@@ -724,6 +774,10 @@ def main(argv: list[str] | None = None) -> int:
         use_bf16=bool(args.use_bf16),
         use_compile=bool(args.use_compile),
         compile_mode=args.compile_mode,
+        compile_backend=args.compile_backend,
+        max_catalog_size=args.max_catalog_size,
+        drop_last=args.drop_last,
+        gather_bf16=args.gather_bf16,
         nan_check_every=int(args.nan_check_every),
         ema_decay=float(args.ema_decay),
         eval_every=int(args.eval_every),

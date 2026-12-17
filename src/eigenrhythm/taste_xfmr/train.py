@@ -40,6 +40,16 @@ from eigenrhythm.bench.eval_harness import (
     measure_latency_ms,
     run_hard_gates,
 )
+from eigenrhythm.device import (
+    amp_device_type,
+    is_tpu_device,
+    is_xla_device,
+    resolve_torch_device,
+    tpu_available,
+    tpu_hardware_info,
+    tpu_sync,
+    xla_sync,
+)
 from eigenrhythm.taste_xfmr.data_packer import (
     CATALOG_NAME_TO_ID,
     SPLIT_TRAIN,
@@ -56,18 +66,60 @@ from eigenrhythm.taste_xfmr.model import (
 
 _INV_LN2: float = 1.0 / math.log(2.0)
 
-# Peak BF16 TFLOPS lookup aligned with `scripts/w3_train_worker.py` (`#550`)
+# Peak BF16 TFLOPS lookup aligned with `scripts/w3_train_worker.py` (`#550` / `#606`)
 GPU_PEAK_BF16_TFLOPS: dict[str, float] = {
     "H200": 989.0,
     "H100": 989.0,
+    "V6E-1": 918.0,
+    "V6E1": 918.0,
+    "V6E": 918.0,
+    "TRILLIUM": 918.0,
     "RTX PRO 6000": 500.0,
     "G4": 500.0,
+    "V5P": 459.0,
     "L40S": 362.0,
     "A100": 312.0,
+    "V5E-1": 197.0,
+    "V5E1": 197.0,
+    "V5E": 197.0,
+    "TPU": 197.0,
     "L4": 121.0,
     "RADEON 8060S": 59.4,
     "8060S": 59.4,
 }
+
+
+def _device_sync(device: torch.device | str) -> None:
+    """Synchronize accelerator cleanly across CUDA, TorchTPU (`PrivateUse1`), and XLA."""
+    dev = torch.device(device)
+    if dev.type == "cuda":
+        torch.cuda.synchronize()
+    elif is_tpu_device(dev):
+        tpu_sync(wait=True)
+    elif is_xla_device(dev):
+        xla_sync(wait=True)
+
+
+def _amp_autocast_ctx(device: torch.device | str, use_bf16: bool):
+    """Return BF16 autocast context supporting CUDA, TorchTPU (`tpu`), XLA, and CPU."""
+    dev = torch.device(device)
+    if bool(use_bf16) and dev.type in ("cuda", "tpu", "xla", "cpu"):
+        return torch.amp.autocast(device_type=amp_device_type(dev), dtype=torch.bfloat16)
+    return nullcontext()
+
+
+def _resolve_accelerator_name(device: torch.device | str) -> str:
+    dev = torch.device(device)
+    if dev.type == "cuda":
+        return torch.cuda.get_device_name(0)
+    if is_tpu_device(dev) or is_xla_device(dev):
+        return tpu_hardware_info(dev)[0]
+    return "CPU"
+
+
+def _is_accelerator_device(device: torch.device | str) -> bool:
+    dev = torch.device(device)
+    return dev.type in ("cuda", "tpu", "xla")
 
 
 class TastePreflightError(RuntimeError):
@@ -378,12 +430,19 @@ def maybe_compile_taste_module(
     compile_mode: str = "default",
     fullgraph: bool = False,
     backend: str | None = None,
+    device: torch.device | str | None = None,
 ) -> nn.Module:
-    """Compile a TasteXfmr module with `torch.compile(mode='default', dynamic=False)`."""
+    """Compile a TasteXfmr module with TorchTPU (`backend='tpu'`) or Inductor (`dynamic=False`)."""
     if not enable_compile or not hasattr(torch, "compile"):
         return module
-    if backend is not None:
-        return torch.compile(module, backend=str(backend), dynamic=False, fullgraph=bool(fullgraph))
+    dev = torch.device(device) if device is not None else None
+    if dev is not None and is_xla_device(dev):
+        return module
+    eff_backend = backend
+    if eff_backend is None and dev is not None and is_tpu_device(dev):
+        eff_backend = "tpu"
+    if eff_backend is not None:
+        return torch.compile(module, backend=str(eff_backend), dynamic=False, fullgraph=bool(fullgraph))
     return torch.compile(module, mode=str(compile_mode), dynamic=False, fullgraph=bool(fullgraph))
 
 
@@ -625,6 +684,7 @@ class TasteTrainConfig:
     use_bf16: bool = True
     use_compile: bool = False
     compile_mode: str = "default"
+    compile_backend: str | None = None
     nan_check_every: int = 50
     seed: int = 42
     ema_decay: float = 0.999
@@ -693,6 +753,8 @@ class CatalogAudioStore:
         global_acoustic: np.ndarray | torch.Tensor | None = None,
         acoustic_mrl_emb: np.ndarray | torch.Tensor | None = None,
         cf_emb: np.ndarray | torch.Tensor | None = None,
+        max_catalog_size: int | None = None,
+        gather_dtype: torch.dtype = torch.float32,
     ):
         self.stream_compact = (
             stream_compact.detach().cpu().numpy() if isinstance(stream_compact, torch.Tensor) else stream_compact
@@ -711,13 +773,32 @@ class CatalogAudioStore:
             else acoustic_mrl_emb
         )
         self.cf_emb = cf_emb.detach().cpu().numpy() if isinstance(cf_emb, torch.Tensor) else cf_emb
-        self.n_items = int(self.stream_compact.shape[0])
+        self.gather_dtype = gather_dtype
+
+        raw_n = int(self.stream_compact.shape[0])
         if (
-            int(self.trajectory.shape[0]) != self.n_items
-            or int(self.dynamics_16.shape[0]) != self.n_items
-            or int(self.stem_active.shape[0]) != self.n_items
+            int(self.trajectory.shape[0]) != raw_n
+            or int(self.dynamics_16.shape[0]) != raw_n
+            or int(self.stem_active.shape[0]) != raw_n
         ):
             raise ValueError("CatalogAudioStore arrays must share identical leading item count N")
+
+        if max_catalog_size is not None:
+            cap = int(max_catalog_size)
+            if cap <= 0:
+                raise ValueError(f"max_catalog_size must be positive, got {cap}")
+            if cap < raw_n:
+                self.stream_compact = self.stream_compact[:cap]
+                self.trajectory = self.trajectory[:cap]
+                self.dynamics_16 = self.dynamics_16[:cap]
+                self.stem_active = self.stem_active[:cap]
+                if self.global_acoustic is not None:
+                    self.global_acoustic = self.global_acoustic[:cap]
+                if self.acoustic_mrl_emb is not None:
+                    self.acoustic_mrl_emb = self.acoustic_mrl_emb[:cap]
+                if self.cf_emb is not None:
+                    self.cf_emb = self.cf_emb[:cap]
+        self.n_items = int(self.stream_compact.shape[0])
 
     @classmethod
     def from_v2_npz(
@@ -728,52 +809,59 @@ class CatalogAudioStore:
         include_global_heads: bool = True,
         include_acoustic_mrl: bool = True,
         include_cf: bool = True,
+        max_catalog_size: int | None = None,
+        gather_dtype: torch.dtype = torch.float32,
     ) -> CatalogAudioStore:
-        """Load an `encoder_v2` / `encoder_v2.2` `v2_suite` catalog `.npz` into `CatalogAudioStore`."""
+        """Load an `encoder_v2` / `encoder_v2.2` / `v2.3` catalog `.npz` into `CatalogAudioStore`."""
         p = Path(path)
         if not p.is_file():
             raise FileNotFoundError(f"v2 catalog npz not found: {p}")
+        cap = int(max_catalog_size) if max_catalog_size is not None else None
+        if cap is not None and cap <= 0:
+            raise ValueError(f"max_catalog_size must be positive, got {cap}")
+        sl = slice(0, cap) if cap is not None else slice(None)
         with np.load(p, allow_pickle=False) as z:
             if "stream_compact" in z:
                 return cls(
-                    stream_compact=z["stream_compact"].copy(),
-                    trajectory=z["trajectory"].copy(),
-                    dynamics_16=z["dynamics_16"].copy(),
-                    stem_active=z["stem_active"].copy(),
-                    global_acoustic=z["global_acoustic"].copy() if (include_global_heads and "global_acoustic" in z) else None,
-                    acoustic_mrl_emb=z["acoustic_mrl_emb"].copy() if (include_acoustic_mrl and "acoustic_mrl_emb" in z) else None,
-                    cf_emb=z["cf_emb"].copy() if (include_cf and "cf_emb" in z) else None,
+                    stream_compact=z["stream_compact"][sl].copy(),
+                    trajectory=z["trajectory"][sl].copy(),
+                    dynamics_16=z["dynamics_16"][sl].copy(),
+                    stem_active=z["stem_active"][sl].copy(),
+                    global_acoustic=z["global_acoustic"][sl].copy() if (include_global_heads and "global_acoustic" in z) else None,
+                    acoustic_mrl_emb=z["acoustic_mrl_emb"][sl].copy() if (include_acoustic_mrl and "acoustic_mrl_emb" in z) else None,
+                    cf_emb=z["cf_emb"][sl].copy() if (include_cf and "cf_emb" in z) else None,
+                    gather_dtype=gather_dtype,
                 )
 
-            smix = np.asarray(z["stream_mix"], dtype=np.float32)  # (N, C, 256)
-            sstems = np.asarray(z["stream_stems"], dtype=np.float32)  # (N, C, 4, 256)
+            smix = np.asarray(z["stream_mix"][sl], dtype=np.float32)  # (N, C, 256)
+            sstems = np.asarray(z["stream_stems"][sl], dtype=np.float32)  # (N, C, 4, 256)
             # Combine to (N, C, 5, 256) -> resample C -> K -> transpose to (N, 5, K, 256)
             combined = np.concatenate([smix[:, :, None, :], sstems], axis=2)  # (N, C, 5, 256)
             resampled = _resample_chunks_chronological(combined, temporal_k)  # (N, K, 5, 256)
             stream_compact = np.transpose(resampled, (0, 2, 1, 3)).astype(np.float16)  # (N, 5, K, 256)
 
-            sa_raw = np.asarray(z["stem_active"], dtype=np.float32)  # (N, C, 4)
+            sa_raw = np.asarray(z["stem_active"][sl], dtype=np.float32)  # (N, C, 4)
             stem_active = _resample_chunks_chronological(sa_raw, temporal_k).astype(np.float16)  # (N, K, 4)
 
-            dyn_raw = np.asarray(z["dynamics"], dtype=np.float32)  # (N, C, 16) or (N, 16)
+            dyn_raw = np.asarray(z["dynamics"][sl], dtype=np.float32)  # (N, C, 16) or (N, 16)
             dynamics_16 = (dyn_raw.mean(axis=1) if dyn_raw.ndim == 3 else dyn_raw).astype(np.float16)
 
-            traj_raw = np.asarray(z["trajectory"], dtype=np.float32)  # (N, C, 6) or (N, 6)
+            traj_raw = np.asarray(z["trajectory"][sl], dtype=np.float32)  # (N, C, 6) or (N, 6)
             trajectory = (traj_raw.mean(axis=1) if traj_raw.ndim == 3 else traj_raw).astype(np.float16)
 
             glob: np.ndarray | None = None
             if include_global_heads:
-                parts = [_mean_l2_normalize_chunks(z[k]) for k in ("mulan_emb", "clap2_emb", "mert_emb") if k in z]
+                parts = [_mean_l2_normalize_chunks(z[k][sl]) for k in ("mulan_emb", "clap2_emb", "mert_emb") if k in z]
                 if parts:
                     glob = np.concatenate(parts, axis=-1).astype(np.float16)
 
             mrl: np.ndarray | None = None
             if include_acoustic_mrl and "acoustic_mrl_emb" in z:
-                mrl = _mean_l2_normalize_chunks(z["acoustic_mrl_emb"]).astype(np.float16)
+                mrl = _mean_l2_normalize_chunks(z["acoustic_mrl_emb"][sl]).astype(np.float16)
 
             cf: np.ndarray | None = None
             if include_cf and "cf_emb" in z:
-                cf = _mean_l2_normalize_chunks(z["cf_emb"]).astype(np.float16)
+                cf = _mean_l2_normalize_chunks(z["cf_emb"][sl]).astype(np.float16)
 
             return cls(
                 stream_compact=stream_compact,
@@ -783,6 +871,7 @@ class CatalogAudioStore:
                 global_acoustic=glob,
                 acoustic_mrl_emb=mrl,
                 cf_emb=cf,
+                gather_dtype=gather_dtype,
             )
 
     @classmethod
@@ -794,6 +883,8 @@ class CatalogAudioStore:
         include_global_heads: bool = True,
         include_acoustic_mrl: bool = True,
         include_cf: bool = True,
+        max_catalog_size: int | None = None,
+        gather_dtype: torch.dtype = torch.float32,
     ) -> CatalogAudioStore:
         p = Path(path)
         if p.is_dir():
@@ -808,6 +899,8 @@ class CatalogAudioStore:
                 global_acoustic=np.load(glob_p, mmap_mode="r") if (include_global_heads and glob_p.is_file()) else None,
                 acoustic_mrl_emb=np.load(mrl_p, mmap_mode="r") if (include_acoustic_mrl and mrl_p.is_file()) else None,
                 cf_emb=np.load(cf_p, mmap_mode="r") if (include_cf and cf_p.is_file()) else None,
+                max_catalog_size=max_catalog_size,
+                gather_dtype=gather_dtype,
             )
         if p.is_file():
             with np.load(p, allow_pickle=False) as z:
@@ -818,20 +911,33 @@ class CatalogAudioStore:
                         include_global_heads=include_global_heads,
                         include_acoustic_mrl=include_acoustic_mrl,
                         include_cf=include_cf,
+                        max_catalog_size=max_catalog_size,
+                        gather_dtype=gather_dtype,
                     )
+                cap = int(max_catalog_size) if max_catalog_size is not None else None
+                if cap is not None and cap <= 0:
+                    raise ValueError(f"max_catalog_size must be positive, got {cap}")
+                sl = slice(0, cap) if cap is not None else slice(None)
                 return cls(
-                    stream_compact=z["stream_compact"].copy(),
-                    trajectory=z["trajectory"].copy(),
-                    dynamics_16=z["dynamics_16"].copy(),
-                    stem_active=z["stem_active"].copy(),
-                    global_acoustic=z["global_acoustic"].copy() if (include_global_heads and "global_acoustic" in z) else None,
-                    acoustic_mrl_emb=z["acoustic_mrl_emb"].copy() if (include_acoustic_mrl and "acoustic_mrl_emb" in z) else None,
-                    cf_emb=z["cf_emb"].copy() if (include_cf and "cf_emb" in z) else None,
+                    stream_compact=z["stream_compact"][sl].copy(),
+                    trajectory=z["trajectory"][sl].copy(),
+                    dynamics_16=z["dynamics_16"][sl].copy(),
+                    stem_active=z["stem_active"][sl].copy(),
+                    global_acoustic=z["global_acoustic"][sl].copy() if (include_global_heads and "global_acoustic" in z) else None,
+                    acoustic_mrl_emb=z["acoustic_mrl_emb"][sl].copy() if (include_acoustic_mrl and "acoustic_mrl_emb" in z) else None,
+                    cf_emb=z["cf_emb"][sl].copy() if (include_cf and "cf_emb" in z) else None,
+                    gather_dtype=gather_dtype,
                 )
         raise FileNotFoundError(f"CatalogAudioStore path not found: {p}")
 
     @classmethod
-    def from_track_audio_features(cls, audio: TrackAudioFeatures) -> CatalogAudioStore:
+    def from_track_audio_features(
+        cls,
+        audio: TrackAudioFeatures,
+        *,
+        max_catalog_size: int | None = None,
+        gather_dtype: torch.dtype = torch.float32,
+    ) -> CatalogAudioStore:
         return cls(
             stream_compact=audio.stream_compact,
             trajectory=audio.trajectory,
@@ -840,6 +946,8 @@ class CatalogAudioStore:
             global_acoustic=audio.global_acoustic,
             acoustic_mrl_emb=audio.acoustic_mrl_emb,
             cf_emb=audio.cf_emb,
+            max_catalog_size=max_catalog_size,
+            gather_dtype=gather_dtype,
         )
 
     def gather(
@@ -847,29 +955,24 @@ class CatalogAudioStore:
         indices: np.ndarray | torch.Tensor,
         *,
         include_cf: bool = True,
+        dtype: torch.dtype | None = None,
     ) -> TrackAudioFeatures:
         idx = np.asarray(indices, dtype=np.int64)
         idx_clamped = np.clip(idx, 0, self.n_items - 1)
+        out_dt = self.gather_dtype if dtype is None else dtype
+
+        def _take(arr: np.ndarray) -> torch.Tensor:
+            t = torch.from_numpy(np.asarray(arr[idx_clamped], dtype=np.float32))
+            return t.to(dtype=out_dt) if out_dt != torch.float32 else t
+
         return TrackAudioFeatures(
-            stream_compact=torch.from_numpy(np.asarray(self.stream_compact[idx_clamped], dtype=np.float32)),
-            trajectory=torch.from_numpy(np.asarray(self.trajectory[idx_clamped], dtype=np.float32)),
-            dynamics_16=torch.from_numpy(np.asarray(self.dynamics_16[idx_clamped], dtype=np.float32)),
-            stem_active=torch.from_numpy(np.asarray(self.stem_active[idx_clamped], dtype=np.float32)),
-            global_acoustic=(
-                torch.from_numpy(np.asarray(self.global_acoustic[idx_clamped], dtype=np.float32))
-                if self.global_acoustic is not None
-                else None
-            ),
-            acoustic_mrl_emb=(
-                torch.from_numpy(np.asarray(self.acoustic_mrl_emb[idx_clamped], dtype=np.float32))
-                if self.acoustic_mrl_emb is not None
-                else None
-            ),
-            cf_emb=(
-                torch.from_numpy(np.asarray(self.cf_emb[idx_clamped], dtype=np.float32))
-                if (include_cf and self.cf_emb is not None)
-                else None
-            ),
+            stream_compact=_take(self.stream_compact),
+            trajectory=_take(self.trajectory),
+            dynamics_16=_take(self.dynamics_16),
+            stem_active=_take(self.stem_active),
+            global_acoustic=_take(self.global_acoustic) if self.global_acoustic is not None else None,
+            acoustic_mrl_emb=_take(self.acoustic_mrl_emb) if self.acoustic_mrl_emb is not None else None,
+            cf_emb=_take(self.cf_emb) if (include_cf and self.cf_emb is not None) else None,
         )
 
 
@@ -1296,6 +1399,7 @@ def build_taste_dataloaders(
     catalog_name: str | None = None,
     num_workers: int = 0,
     seed: int = 42,
+    drop_last_train: bool = False,
 ) -> tuple[DataLoader, DataLoader | None, np.ndarray, dict[str, Any]]:
     """Build train & disjoint-val DataLoaders plus train-only item popularity prior."""
     train_ds = PackedTasteSequenceDataset(
@@ -1324,11 +1428,12 @@ def build_taste_dataloaders(
     )
     pop_prior = train_ds.compute_train_pop_prior()
 
+    eff_batch = min(int(batch_size), len(train_ds))
     train_loader = DataLoader(
         train_ds,
-        batch_size=min(int(batch_size), len(train_ds)),
+        batch_size=eff_batch,
         shuffle=True,
-        drop_last=False,
+        drop_last=bool(drop_last_train and len(train_ds) >= eff_batch),
         num_workers=int(num_workers),
         collate_fn=collate_taste_batch,
     )
@@ -1387,8 +1492,13 @@ class TasteModelEMA:
             groups[gk][0].append(dst)
             groups[gk][1].append(src)
 
-        for dsts, srcs in groups.values():
-            if dsts:
+        for (g_dev, _g_dt), (dsts, srcs) in groups.items():
+            if not dsts:
+                continue
+            if g_dev.type in ("tpu", "xla"):
+                for dst_t, src_t in zip(dsts, srcs):
+                    dst_t.lerp_(src_t, weight)
+            else:
                 torch._foreach_lerp_(dsts, srcs, weight)
         for k, src in nonfloat:
             self.shadow[k].copy_(src.to(device=self.shadow[k].device))
@@ -1519,6 +1629,50 @@ def estimate_taste_xfmr_step_flops(
     return float(total)
 
 
+def _state_to_cpu_for_save(obj: Any) -> Any:
+    """Recursively detach and move tensors to CPU so TPU/XLA checkpoints are device-portable."""
+    if isinstance(obj, torch.Tensor):
+        return obj.detach().cpu()
+    if isinstance(obj, dict):
+        return {k: _state_to_cpu_for_save(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_state_to_cpu_for_save(v) for v in obj]
+    if isinstance(obj, tuple):
+        return tuple(_state_to_cpu_for_save(v) for v in obj)
+    return obj
+
+
+def _get_tpu_rng_state() -> torch.Tensor | None:
+    if not tpu_available():
+        return None
+    try:
+        acc_rng = getattr(getattr(torch, "accelerator", None), "random", None)
+        if acc_rng is not None and hasattr(acc_rng, "get_rng_state"):
+            return acc_rng.get_rng_state().detach().cpu()
+        tpu_mod = getattr(torch, "tpu", None)
+        if tpu_mod is not None and hasattr(tpu_mod, "get_rng_state"):
+            return tpu_mod.get_rng_state().detach().cpu()
+    except Exception:
+        return None
+    return None
+
+
+def _set_tpu_rng_state(state: Any) -> None:
+    if state is None or not tpu_available():
+        return
+    try:
+        st = state.detach().cpu() if isinstance(state, torch.Tensor) else state
+        acc_rng = getattr(getattr(torch, "accelerator", None), "random", None)
+        if acc_rng is not None and hasattr(acc_rng, "set_rng_state"):
+            acc_rng.set_rng_state(st)
+            return
+        tpu_mod = getattr(torch, "tpu", None)
+        if tpu_mod is not None and hasattr(tpu_mod, "set_rng_state"):
+            tpu_mod.set_rng_state(st)
+    except Exception:
+        pass
+
+
 def save_taste_checkpoint(
     path: str | Path,
     *,
@@ -1533,23 +1687,27 @@ def save_taste_checkpoint(
     out_p = Path(path)
     out_p.parent.mkdir(parents=True, exist_ok=True)
     raw_model = getattr(model, "_orig_mod", model)
+    dev = next(raw_model.parameters()).device
+    _device_sync(dev)
     model_state = raw_model.state_dict()
     assert_state_dict_finite(model_state, label="model_state")
     ema_state = ema.state_dict() if ema is not None else None
     if ema_state is not None and isinstance(ema_state.get("shadow"), dict):
         assert_state_dict_finite(ema_state["shadow"], label="ema_state.shadow")
+    on_tpu_or_xla = is_tpu_device(dev) or is_xla_device(dev)
     payload: dict[str, Any] = {
         "schema_version": "taste_xfmr_ckpt_v1",
         "step": int(step),
         "model_cfg": raw_model.cfg.to_dict(),
-        "model_state": model_state,
-        "ema_state": ema_state,
-        "optimizer_state": optimizer.state_dict(),
+        "model_state": _state_to_cpu_for_save(model_state) if on_tpu_or_xla else model_state,
+        "ema_state": _state_to_cpu_for_save(ema_state) if (on_tpu_or_xla and ema_state is not None) else ema_state,
+        "optimizer_state": _state_to_cpu_for_save(optimizer.state_dict()) if on_tpu_or_xla else optimizer.state_dict(),
         "scheduler_state": scheduler.state_dict() if scheduler is not None else None,
         "rng_python": random.getstate(),
         "rng_numpy": np.random.get_state(),
         "rng_torch": torch.get_rng_state(),
         "rng_cuda": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None,
+        "rng_tpu": _get_tpu_rng_state(),
         "extra": dict(extra or {}),
     }
     tmp_p = out_p.with_suffix(out_p.suffix + ".tmp")
@@ -1568,16 +1726,28 @@ def load_taste_checkpoint(
     restore_rng: bool = True,
     map_location: str | torch.device = "cpu",
 ) -> dict[str, Any]:
-    """Load deterministic checkpoint and optionally restore EMA and Python/NumPy/Torch/CUDA RNG states."""
-    ckpt = torch.load(Path(path), map_location=map_location, weights_only=False)
+    """Load deterministic checkpoint and optionally restore EMA and Python/NumPy/Torch/CUDA/TPU RNG states."""
+    target_dev = torch.device(map_location) if isinstance(map_location, (str, torch.device)) else torch.device("cpu")
+    load_loc: str | torch.device = "cpu" if target_dev.type in ("tpu", "xla") else map_location
+    ckpt = torch.load(Path(path), map_location=load_loc, weights_only=False)
     raw_model = getattr(model, "_orig_mod", model)
+    model_dev = next(raw_model.parameters()).device
     raw_model.load_state_dict(ckpt["model_state"])
     if ema is not None and ckpt.get("ema_state") is not None:
         ema.load_state_dict(ckpt["ema_state"])
+        if model_dev.type != "cpu":
+            ema.shadow = {k: v.to(device=model_dev) for k, v in ema.shadow.items()}
     if optimizer is not None and ckpt.get("optimizer_state") is not None:
         optimizer.load_state_dict(ckpt["optimizer_state"])
+        if model_dev.type in ("tpu", "xla"):
+            for st in optimizer.state.values():
+                if isinstance(st, dict):
+                    for sk, sv in st.items():
+                        if isinstance(sv, torch.Tensor) and sk != "step":
+                            st[sk] = sv.to(device=model_dev)
     if scheduler is not None and ckpt.get("scheduler_state") is not None:
         scheduler.load_state_dict(ckpt["scheduler_state"])
+    _device_sync(model_dev)
     if restore_rng:
         if ckpt.get("rng_python") is not None:
             random.setstate(ckpt["rng_python"])
@@ -1591,6 +1761,8 @@ def load_taste_checkpoint(
                 torch.cuda.set_rng_state_all(cuda_states)
             elif cuda_states:
                 torch.cuda.set_rng_state(cuda_states[0])
+        if ckpt.get("rng_tpu") is not None:
+            _set_tpu_rng_state(ckpt["rng_tpu"])
     return ckpt
 
 
@@ -1903,7 +2075,8 @@ def run_taste_preflight_gate(
                     )
 
             # 4. Sustained MFU timing window
-            is_cuda = next(raw_model.parameters()).is_cuda
+            dev = next(raw_model.parameters()).device
+            is_accel = _is_accelerator_device(dev)
             flops_per_step = estimate_taste_xfmr_step_flops(
                 raw_model.cfg,
                 batch_size=batch_size,
@@ -1911,26 +2084,26 @@ def run_taste_preflight_gate(
                 n_candidates=n_candidates,
                 n_params=raw_model.param_count(),
             )
-            if is_cuda:
-                torch.cuda.synchronize()
+            if is_accel:
+                _device_sync(dev)
             t0 = time.perf_counter()
             measured = 0
             while measured < max(1, int(pfc.min_measured_steps)) or (
-                is_cuda and (time.perf_counter() - t0) < float(pfc.preflight_seconds)
+                is_accel and (time.perf_counter() - t0) < float(pfc.preflight_seconds)
             ):
                 m_out = step_fn()
                 if not math.isfinite(float(m_out.get("loss_total", float("nan")))):
                     failures.append("mfu_window: non-finite loss during timing window")
                     break
                 measured += 1
-            if is_cuda:
-                torch.cuda.synchronize()
+            if is_accel:
+                _device_sync(dev)
             elapsed = max(time.perf_counter() - t0, 1e-6)
             step_s = elapsed / float(max(measured, 1))
             achieved_tflops = (flops_per_step / step_s) / 1e12
             peak_tflops = get_gpu_peak_bf16_tflops(gpu_name, override=pfc.peak_tflops_override)
             mfu_pct = 100.0 * achieved_tflops / max(peak_tflops, 1e-6)
-            enforce_mfu = is_cuda or bool(pfc.enforce_mfu_on_cpu)
+            enforce_mfu = is_accel or bool(pfc.enforce_mfu_on_cpu)
             mfu_ok = (mfu_pct >= float(pfc.min_mfu_pct)) if enforce_mfu else True
             report["mfu"] = {
                 "passed": mfu_ok,
@@ -1984,11 +2157,7 @@ def run_single_train_step(
     model.train()
     optimizer.zero_grad(set_to_none=True)
     dev = next(model.parameters()).device
-    amp_ctx = (
-        torch.autocast(device_type=dev.type, dtype=torch.bfloat16)
-        if use_bf16 and dev.type in ("cuda", "cpu")
-        else nullcontext()
-    )
+    amp_ctx = _amp_autocast_ctx(dev, use_bf16)
     with amp_ctx:
         out = model(
             batch["hist_audio"],
@@ -2199,11 +2368,7 @@ def evaluate_val_loader_bits(
     cand_valid_list: list[np.ndarray] = []
     pop_list: list[np.ndarray] = []
 
-    amp_ctx = (
-        torch.autocast(device_type=dev.type, dtype=torch.bfloat16)
-        if use_bf16 and dev.type in ("cuda", "cpu")
-        else nullcontext()
-    )
+    amp_ctx = _amp_autocast_ctx(dev, use_bf16)
     for b_idx, batch in enumerate(val_loader):
         if b_idx >= int(max_batches):
             break
@@ -2221,6 +2386,7 @@ def evaluate_val_loader_bits(
         if pop_prior is not None and "cand_item_idx" in batch:
             c_idx = batch["cand_item_idx"].numpy()
             pop_list.append(pop_prior[np.clip(c_idx, 0, len(pop_prior) - 1)])
+    _device_sync(dev)
 
     scores = np.concatenate(scores_list, axis=0)
     pos_mask = np.concatenate(pos_list, axis=0)
@@ -2322,9 +2488,9 @@ def train_taste_xfmr(
     cfg = tcfg or TasteTrainConfig(preset=model.cfg.preset)
     if cfg.push_hf:
         cfg.hf_ckpt_prefix = validate_p9_hf_ckpt_prefix(cfg.hf_ckpt_prefix)
-    dev = torch.device(device)
-    gpu_name = torch.cuda.get_device_name(0) if dev.type == "cuda" else "CPU"
-    use_bf16 = bool(cfg.use_bf16) and dev.type in ("cuda", "cpu")
+    dev = resolve_torch_device(device) if isinstance(device, str) else torch.device(device)
+    gpu_name = _resolve_accelerator_name(dev)
+    use_bf16 = bool(cfg.use_bf16) and dev.type in ("cuda", "tpu", "xla", "cpu")
 
     torch.manual_seed(int(cfg.seed))
     np.random.seed(int(cfg.seed))
@@ -2392,6 +2558,8 @@ def train_taste_xfmr(
             step_module,
             enable_compile=True,
             compile_mode=str(cfg.compile_mode),
+            backend=cfg.compile_backend,
+            device=dev,
             fullgraph=False,
         )
 
@@ -2446,17 +2614,14 @@ def train_taste_xfmr(
     ckpt_best: Path | None = None
     pushed_hf_paths: list[str] = []
 
-    amp_ctx_factory = (
-        (lambda: torch.autocast(device_type=dev.type, dtype=torch.bfloat16))
-        if use_bf16
-        else (lambda: nullcontext())
-    )
+    amp_ctx_factory = lambda: _amp_autocast_ctx(dev, use_bf16)
     loss_accum_tensor: torch.Tensor | None = None
     loss_accum_count = 0
 
     def _flush_finite_check(cur_step: int) -> None:
         nonlocal loss_accum_tensor, loss_accum_count
         if loss_accum_tensor is not None:
+            _device_sync(dev)
             ok = bool(torch.isfinite(loss_accum_tensor).item())
             if not ok:
                 raise RuntimeError(
@@ -2513,7 +2678,7 @@ def train_taste_xfmr(
             grad_norm_t = torch.nn.utils.clip_grad_norm_(
                 model.parameters(),
                 float(cfg.grad_clip),
-                foreach=True,
+                foreach=(dev.type == "cuda"),
             )
 
         if is_log_step:
@@ -2615,6 +2780,7 @@ def train_taste_xfmr(
                         pushed_hf_paths.append(pushed)
 
     _flush_finite_check(int(cfg.steps))
+    _device_sync(dev)
 
     summary = {
         "schema_version": "taste_xfmr_train_summary_v1",
@@ -2744,10 +2910,7 @@ def main(argv: list[str] | None = None) -> int:
         num_workers=int(args.num_workers),
     )
 
-    if args.device == "auto":
-        dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    else:
-        dev = torch.device(args.device)
+    dev = resolve_torch_device(args.device)
 
     tcfg = TasteTrainConfig(
         preset=args.preset,
@@ -2765,7 +2928,7 @@ def main(argv: list[str] | None = None) -> int:
         hf_repo=args.hf_repo,
         hf_ckpt_prefix=args.hf_ckpt_prefix,
         num_workers=int(args.num_workers),
-        use_bf16=(dev.type == "cuda"),
+        use_bf16=(dev.type in ("cuda", "tpu", "xla")),
     )
     pfc = TastePreflightConfig(
         preflight_seconds=float(args.preflight_seconds),

@@ -1972,7 +1972,8 @@ class UserTasteTransformer(nn.Module):
         was_training = self.training
         self.eval()
         try:
-            acc = torch.zeros(self.cfg.d_section, device=dev, dtype=torch.float64)
+            acc_dtype = torch.float32 if dev.type in ("tpu", "xla") else torch.float64
+            acc = torch.zeros(self.cfg.d_section, device=dev, dtype=acc_dtype)
             step = max(1, int(batch_size))
             for start in range(0, n_cat, step):
                 end = min(start + step, n_cat)
@@ -1999,7 +2000,7 @@ class UserTasteTransformer(nn.Module):
                 ).to(device=dev, dtype=param_dtype)
                 sec_tok = self.encode_candidates(sub)
                 track_vecs = pool_track_section_vectors(sec_tok, section_valid_mask=None)
-                acc = acc + track_vecs.double().sum(dim=0)
+                acc = acc + track_vecs.to(dtype=acc_dtype).sum(dim=0)
             mean_vec = (acc / float(n_cat)).float()
             out = self.set_catalog_mean(mean_vec, normalize=True)
             assert out is not None

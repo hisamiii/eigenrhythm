@@ -328,11 +328,20 @@ def mine_dpo_preference_indices(
         cp_raw = cand_pop.to(device=logits.device, dtype=torch.float32)
         cp_finite = torch.isfinite(cp_raw) & (cp_raw >= 0.0)
         cp_valid_for_q = vm & cp_finite
-        # Compute quantile strictly over valid, finite, non-negative slots (never padding/NaN/Inf)
-        cp_for_q = torch.where(cp_valid_for_q, cp_raw, torch.full_like(cp_raw, float("nan")))
-        q_raw = torch.nanquantile(cp_for_q, float(pop_trap_quantile), dim=-1, keepdim=True)
-        has_valid_q = cp_valid_for_q.any(dim=-1, keepdim=True) & torch.isfinite(q_raw)
-        q_safe = torch.where(has_valid_q, q_raw, torch.full_like(q_raw, float("inf")))
+        # Compute linear-interpolated quantile strictly over valid, finite, non-negative slots
+        # using pure sort+gather ops (exact parity with torch.nanquantile, zero CPU fallback on TPU/XLA).
+        cp_safe_sort = torch.where(cp_valid_for_q, cp_raw, torch.full_like(cp_raw, float("inf")))
+        sorted_vals, _ = torch.sort(cp_safe_sort, dim=-1)
+        valid_cnt = cp_valid_for_q.sum(dim=-1, keepdim=True)  # (B, 1)
+        has_valid_q = valid_cnt > 0
+        pos = float(pop_trap_quantile) * (valid_cnt.clamp(min=1).to(dtype=torch.float32) - 1.0)
+        lo_idx = pos.floor().long()
+        hi_idx = pos.ceil().long()
+        frac = pos - lo_idx.to(dtype=torch.float32)
+        v_lo = torch.where(has_valid_q, sorted_vals.gather(-1, lo_idx), torch.zeros_like(pos))
+        v_hi = torch.where(has_valid_q, sorted_vals.gather(-1, hi_idx), torch.zeros_like(pos))
+        q_raw = v_lo + frac * (v_hi - v_lo)
+        q_safe = torch.where(has_valid_q & torch.isfinite(q_raw), q_raw, torch.full_like(q_raw, float("inf")))
 
         # Sanitize non-finite/negative cand_pop to a safe per-row upper fallback so corrupted values
         # never win argmax as pseudo-rare tracks and chosen_pop is always strictly finite.

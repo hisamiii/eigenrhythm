@@ -25,12 +25,14 @@ from pathlib import Path
 
 from eigenrhythm.model.phase8_wave2 import resolve_data_dir
 from eigenrhythm.taste_xfmr.data_packer import (
+    CatalogManifestIndex,
     PackerConfig,
     UserSequenceRecord,
     ZeroLeakageBlocklist,
     inventory_local_user_datasets,
     iter_lfm2b_tsv,
     iter_listenbrainz_jsonl,
+    iter_remapped_surgical_csr,
     iter_spotify_mpd_slices,
     iter_wave3_surgical_csr,
     pack_user_sequences,
@@ -41,7 +43,37 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Zero-leakage 290k-1M+ user sequence packer for Phase 9 Taste Xfmr.")
     p.add_argument("--data-dir", type=str, default=None, help="Root data directory (auto-resolved via git common dir).")
     p.add_argument("--output-dir", type=str, default="data/phase9_taste_shards", help="Output shard directory.")
-    p.add_argument("--catalog", choices=("p6", "ug1k", "both"), default="p6", help="Local surgical CSR source(s) to pack.")
+    p.add_argument(
+        "--catalog",
+        choices=("p6", "ug1k", "both", "custom"),
+        default="p6",
+        help="Catalog source(s) to pack ('custom' matches external streams against --catalog-manifest / --catalog-meta-jsonl).",
+    )
+    p.add_argument("--catalog-name", type=str, default="wave34_100k", help="Catalog namespace when using --catalog custom or --catalog-manifest.")
+    p.add_argument(
+        "--catalog-manifest",
+        type=str,
+        default=None,
+        help="Optional embedding table manifest.json (or keys JSON/NPZ/JSONL) defining exact 0..N-1 row order for 100k+ catalog packing.",
+    )
+    p.add_argument(
+        "--catalog-meta-jsonl",
+        action="append",
+        default=[],
+        help="Repeatable JSONL/JSON metadata manifest(s) (e.g. wave3_audio_manifest.jsonl, wave3_vocal_boost_manifest.jsonl, wave4_manifest.jsonl).",
+    )
+    p.add_argument(
+        "--clean-mask-json",
+        type=str,
+        default=None,
+        help="Optional wave3_audio_clean_mask.json to filter wave3_audio_manifest.jsonl rows when building CatalogManifestIndex.",
+    )
+    p.add_argument(
+        "--include-remapped-p6-csr",
+        action="store_true",
+        default=False,
+        help="When --catalog custom, also attempt read-only metadata remap from local p6 surgical CSR onto the custom catalog.",
+    )
     p.add_argument("--inventory-only", action="store_true", help="Print read-only local dataset inventory and exit.")
     p.add_argument("--split-mode", choices=("next_item", "next_session"), default="next_item")
     p.add_argument("--shard-size-users", type=int, default=50_000)
@@ -141,11 +173,26 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps({"inventory": inv, "blocklist_fingerprint": bl.audit_fingerprint()}, indent=2))
         return 0
 
-    block_ug1k_meta_global = bool(args.block_ug1k_eval_tracks) or (args.catalog != "ug1k")
+    use_custom_catalog = (
+        args.catalog == "custom"
+        or bool(args.catalog_manifest)
+        or bool(args.catalog_meta_jsonl)
+    )
+    if use_custom_catalog:
+        # Fail-closed invariant for 100k+ Wave-3+4 catalog packing: strictly enforce BOTH
+        # bench_p6 held_r6 unseen artists AND ug1k eval tracks/artists zero-leakage blocklists.
+        if not bool(args.block_p6_held_r6):
+            raise ValueError("Refusing 100k+ custom catalog packing with --no-block-p6-held-r6 (zero-leakage invariant)")
+        block_ug1k_eval = True
+        block_ug1k_meta_global = True
+    else:
+        block_ug1k_eval = bool(args.block_ug1k_eval_tracks)
+        block_ug1k_meta_global = bool(args.block_ug1k_eval_tracks) or (args.catalog != "ug1k")
+
     blocklist = ZeroLeakageBlocklist.from_data_dir(
         data_dir,
         block_p6_held_r6_tracks=bool(args.block_p6_held_r6),
-        block_ug1k_eval_tracks=bool(args.block_ug1k_eval_tracks),
+        block_ug1k_eval_tracks=block_ug1k_eval,
         block_ug1k_metadata=block_ug1k_meta_global,
         block_personal_library_tracks=bool(args.block_personal_library_tracks),
         block_mtt_eval_tracks=bool(args.block_mtt_eval_tracks),
@@ -153,7 +200,45 @@ def main(argv: list[str] | None = None) -> int:
 
     streams: list[Iterator[UserSequenceRecord]] = []
     catalog_track_artist_ids: dict[str, object] = {}
+    catalog_manifest_audit: dict[str, object] | None = None
+    catalog_index: CatalogManifestIndex | None = None
     n_catalog_items = 0
+
+    if use_custom_catalog:
+        meta_paths = list(args.catalog_meta_jsonl or [])
+        if not meta_paths and not args.catalog_manifest:
+            raise ValueError("--catalog custom requires --catalog-manifest and/or --catalog-meta-jsonl")
+        catalog_index = CatalogManifestIndex.from_manifests(
+            meta_paths,
+            order_manifest=args.catalog_manifest,
+            clean_mask_json=args.clean_mask_json,
+            catalog_name=str(args.catalog_name),
+        )
+        catalog_manifest_audit = catalog_index.apply_zero_leakage_blocklist(
+            blocklist,
+            catalog_name=str(args.catalog_name),
+        )
+        catalog_track_artist_ids[str(args.catalog_name)] = catalog_index.artist_ids
+        n_catalog_items = max(n_catalog_items, int(catalog_index.n_tracks))
+        if bool(args.include_remapped_p6_csr):
+            p6_npz = data_dir / "wave3_hygiene/external_lb_wave3_p6_clean_surgical.npz"
+            p6_corpus = data_dir / "bench_p6/corpus.sqlite"
+            if p6_npz.is_file() and p6_corpus.is_file():
+                emb_keys: list[str] | None = None
+                p6_keys_json = data_dir / "bench_p6/embeddings_v2/keys.json"
+                if p6_keys_json.is_file():
+                    emb_keys = [str(k) for k in json.loads(p6_keys_json.read_text(encoding="utf-8"))]
+                streams.append(
+                    iter_remapped_surgical_csr(
+                        p6_npz,
+                        p6_corpus,
+                        catalog_index=catalog_index,
+                        source_catalog="p6",
+                        emb_keys=emb_keys,
+                        max_users=args.max_users,
+                        min_interactions=int(args.min_history_len) + int(args.n_targets),
+                    )
+                )
     if args.catalog in ("p6", "both"):
         p6_npz = data_dir / "wave3_hygiene/external_lb_wave3_p6_clean_surgical.npz"
         if p6_npz.is_file():
@@ -232,16 +317,39 @@ def main(argv: list[str] | None = None) -> int:
                 )
             )
 
-    lookup: dict[str, int] = {}
+    lookup: dict[str, int] | None = None
     if args.track_lookup_json:
         lookup = {str(k): int(v) for k, v in json.loads(Path(args.track_lookup_json).read_text(encoding="utf-8")).items()}
+    elif catalog_index is None:
+        lookup = {}
 
     if args.lfm2b_tsv:
-        streams.append(iter_lfm2b_tsv(args.lfm2b_tsv, track_lookup=lookup, max_users=args.max_users))
+        streams.append(
+            iter_lfm2b_tsv(
+                args.lfm2b_tsv,
+                track_lookup=lookup,
+                catalog_index=catalog_index,
+                max_users=args.max_users,
+            )
+        )
     if args.mpd_slice_dir:
-        streams.append(iter_spotify_mpd_slices(args.mpd_slice_dir, track_lookup=lookup, max_playlists=args.max_users))
+        streams.append(
+            iter_spotify_mpd_slices(
+                args.mpd_slice_dir,
+                track_lookup=lookup,
+                catalog_index=catalog_index,
+                max_playlists=args.max_users,
+            )
+        )
     if args.lb_jsonl:
-        streams.append(iter_listenbrainz_jsonl(args.lb_jsonl, rec_mbid_lookup=lookup, max_users=args.max_users))
+        streams.append(
+            iter_listenbrainz_jsonl(
+                args.lb_jsonl,
+                rec_mbid_lookup=lookup,
+                catalog_index=catalog_index,
+                max_users=args.max_users,
+            )
+        )
 
     pc = PackerConfig(
         seed=int(args.seed),
@@ -259,6 +367,7 @@ def main(argv: list[str] | None = None) -> int:
         blocklist=blocklist,
         cfg=pc,
         catalog_track_artist_ids=catalog_track_artist_ids,
+        catalog_manifest_audit=catalog_manifest_audit,
     )
     print(json.dumps(manifest, indent=2))
     return 0
