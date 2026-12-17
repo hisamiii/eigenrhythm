@@ -208,6 +208,11 @@ def main(argv: list[str] | None = None) -> int:
         meta_paths = list(args.catalog_meta_jsonl or [])
         if not meta_paths and not args.catalog_manifest:
             raise ValueError("--catalog custom requires --catalog-manifest and/or --catalog-meta-jsonl")
+        if args.catalog_manifest and not meta_paths:
+            raise ValueError(
+                "Refusing --catalog-manifest without --catalog-meta-jsonl: metadata manifest(s) are "
+                "required for fail-closed zero-leakage blocklist verification"
+            )
         catalog_index = CatalogManifestIndex.from_manifests(
             meta_paths,
             order_manifest=args.catalog_manifest,
@@ -217,6 +222,7 @@ def main(argv: list[str] | None = None) -> int:
         catalog_manifest_audit = catalog_index.apply_zero_leakage_blocklist(
             blocklist,
             catalog_name=str(args.catalog_name),
+            block_unverified_metadata=True,
         )
         catalog_track_artist_ids[str(args.catalog_name)] = catalog_index.artist_ids
         n_catalog_items = max(n_catalog_items, int(catalog_index.n_tracks))

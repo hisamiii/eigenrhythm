@@ -166,6 +166,8 @@ def resolve_worker_device_plan(
         else ("tpu" if is_tpu else None)
     )
     drop_last_train = (is_tpu or is_xla) if wcfg.drop_last is None else bool(wcfg.drop_last)
+    if wcfg.gather_bf16 is True and not eff_bf16:
+        raise ValueError("Cannot enable --gather-bf16 when BF16 autocast is disabled (--no-bf16)")
     gather_bf16 = (is_tpu and eff_bf16) if wcfg.gather_bf16 is None else bool(wcfg.gather_bf16)
     return {
         "device": str(dev),

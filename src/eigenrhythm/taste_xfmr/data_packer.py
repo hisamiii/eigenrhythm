@@ -338,6 +338,61 @@ def inventory_local_user_datasets(data_dir: str | Path) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
+def _expand_canonical_track_id_aliases(
+    track_id: str | None = None,
+    stem: str | None = None,
+    *,
+    deezer_track_id: int | str | None = None,
+    itunes_track_id: int | str | None = None,
+) -> set[str]:
+    """Expand track ID / stem strings into canonical lowercase blocklist lookup aliases."""
+    out: set[str] = set()
+    for raw in (track_id, stem):
+        if raw is None:
+            continue
+        s = str(raw).strip().lower()
+        if not s:
+            continue
+        out.add(s)
+        if s.startswith("deezer:"):
+            num = s.split(":", 1)[1].strip()
+            if num:
+                out.add(f"dz_{num}")
+        elif s.startswith("dz_"):
+            num = s[3:].strip()
+            if num:
+                out.add(f"deezer:{num}")
+        elif s.startswith("itunes:"):
+            num = s.split(":", 1)[1].strip()
+            if num:
+                out.add(f"it_{num}")
+        elif s.startswith("it_"):
+            num = s[3:].strip()
+            if num:
+                out.add(f"itunes:{num}")
+    if deezer_track_id is not None:
+        dz = str(deezer_track_id).strip().lower()
+        if dz and dz != "none":
+            if dz.startswith("deezer:"):
+                dz = dz.split(":", 1)[1].strip()
+            elif dz.startswith("dz_"):
+                dz = dz[3:].strip()
+            if dz:
+                out.add(f"deezer:{dz}")
+                out.add(f"dz_{dz}")
+    if itunes_track_id is not None:
+        it = str(itunes_track_id).strip().lower()
+        if it and it != "none":
+            if it.startswith("itunes:"):
+                it = it.split(":", 1)[1].strip()
+            elif it.startswith("it_"):
+                it = it[3:].strip()
+            if it:
+                out.add(f"itunes:{it}")
+                out.add(f"it_{it}")
+    return out
+
+
 @dataclass
 class ZeroLeakageBlocklist:
     """Strict eval-user and eval-track/artist blocklist for zero-leakage taste packing."""
@@ -347,6 +402,7 @@ class ZeroLeakageBlocklist:
     blocked_mpd_pids: set[int] = field(default_factory=set)
     blocked_mpd_slices: set[str] = field(default_factory=lambda: set(DISJOINT_MPD_SLICES_100))
     blocked_track_indices: dict[str, set[int]] = field(default_factory=lambda: defaultdict(set))
+    blocked_track_ids: set[str] = field(default_factory=set)
     blocked_artist_ids: dict[str, set[int]] = field(default_factory=lambda: defaultdict(set))
     blocked_artists_norm: set[str] = field(default_factory=set)
     blocked_artists_collapsed: set[str] = field(default_factory=set)
@@ -380,11 +436,23 @@ class ZeroLeakageBlocklist:
         title: str | None = None,
         rec_mbid: str | None = None,
         art_mbid: str | None = None,
+        track_id: str | None = None,
+        stem: str | None = None,
+        deezer_track_id: int | str | None = None,
+        itunes_track_id: int | str | None = None,
     ) -> None:
         if catalog is not None and track_idx is not None:
             self.blocked_track_indices[str(catalog)].add(int(track_idx))
         if catalog is not None and artist_id is not None:
             self.blocked_artist_ids[str(catalog)].add(int(artist_id))
+        tid_aliases = _expand_canonical_track_id_aliases(
+            track_id=track_id,
+            stem=stem,
+            deezer_track_id=deezer_track_id,
+            itunes_track_id=itunes_track_id,
+        )
+        if tid_aliases:
+            self.blocked_track_ids.update(tid_aliases)
         if artist:
             # Store canonical full & atomic split artist keys (never shatter protected bands in blocklist)
             norm_keys, col_keys = extract_artist_keys(artist, title=title, include_extra_splits=False)
@@ -446,6 +514,8 @@ class ZeroLeakageBlocklist:
         title: str | None = None,
         rec_mbid: str | None = None,
         art_mbid: str | None = None,
+        track_id: str | None = None,
+        stem: str | None = None,
     ) -> tuple[bool, str]:
         if catalog is not None:
             cat = str(catalog)
@@ -453,6 +523,10 @@ class ZeroLeakageBlocklist:
                 return True, f"blocked_track_idx:{cat}"
             if artist_id is not None and int(artist_id) in self.blocked_artist_ids.get(cat, set()):
                 return True, f"blocked_artist_id:{cat}"
+        if (track_id or stem) and self.blocked_track_ids:
+            aliases = _expand_canonical_track_id_aliases(track_id=track_id, stem=stem)
+            if aliases & self.blocked_track_ids:
+                return True, "blocked_track_id"
         if rec_mbid and str(rec_mbid).strip().lower() in self.blocked_rec_mbids:
             return True, "blocked_rec_mbid"
         if art_mbid and str(art_mbid).strip().lower() in self.blocked_art_mbids:
@@ -482,6 +556,7 @@ class ZeroLeakageBlocklist:
                 "blocked_mpd_pids": len(self.blocked_mpd_pids),
                 "blocked_mpd_slices": len(self.blocked_mpd_slices),
                 "blocked_track_indices": {k: len(v) for k, v in sorted(self.blocked_track_indices.items())},
+                "blocked_track_ids": len(self.blocked_track_ids),
                 "blocked_artist_ids": {k: len(v) for k, v in sorted(self.blocked_artist_ids.items())},
                 "blocked_artists_norm": len(self.blocked_artists_norm),
                 "blocked_artists_collapsed": len(self.blocked_artists_collapsed),
@@ -494,6 +569,7 @@ class ZeroLeakageBlocklist:
                 "blocked_usernames": _sha256_sorted_strings(self.blocked_usernames),
                 "blocked_orig_user_ids": _sha256_sorted_strings(str(i) for i in self.blocked_orig_user_ids),
                 "blocked_mpd_pids": _sha256_sorted_strings(str(i) for i in self.blocked_mpd_pids),
+                "blocked_track_ids": _sha256_sorted_strings(self.blocked_track_ids),
                 "blocked_artists_norm": _sha256_sorted_strings(self.blocked_artists_norm),
                 "blocked_artists_collapsed": _sha256_sorted_strings(self.blocked_artists_collapsed),
             },
@@ -598,30 +674,69 @@ class ZeroLeakageBlocklist:
                             if {"track_id", "artist", "title"}.issubset(p6_ct_cols):
                                 has_rmb = "recording_mbid" in p6_ct_cols
                                 has_amb = "artist_mbid" in p6_ct_cols
+                                has_dz = "deezer_track_id" in p6_ct_cols
+                                has_it = "itunes_track_id" in p6_ct_cols
                                 sel = (
                                     "SELECT track_id, artist, title, "
                                     + ("recording_mbid" if has_rmb else "NULL")
                                     + ", "
                                     + ("artist_mbid" if has_amb else "NULL")
+                                    + ", "
+                                    + ("deezer_track_id" if has_dz else "NULL")
+                                    + ", "
+                                    + ("itunes_track_id" if has_it else "NULL")
                                     + " FROM catalog_tracks"
                                 )
-                                for tid, art, tit, rmb, amb in conn.execute(sel).fetchall():
+                                for tid, art, tit, rmb, amb, dz_id, it_id in conn.execute(sel).fetchall():
                                     if int(tid) in r6_tids:
-                                        bl.add_blocked_track(artist=art, title=tit, rec_mbid=rmb, art_mbid=amb)
+                                        bl.add_blocked_track(
+                                            artist=art,
+                                            title=tit,
+                                            rec_mbid=rmb,
+                                            art_mbid=amb,
+                                            track_id=f"track:{int(tid)}",
+                                            deezer_track_id=dz_id,
+                                            itunes_track_id=it_id,
+                                        )
                 if cat == "ug1k":
+                    ct_cols = {
+                        r[1] for r in conn.execute("PRAGMA table_info(catalog_tracks)").fetchall()
+                    }
+                    all_rows: list[tuple[Any, ...]] = []
                     if include_ug1k_meta:
-                        # Block text/MBID metadata across ALL ug1k catalog_tracks rows (zero metadata bypass).
-                        all_rows = conn.execute(
-                            "SELECT artist, title, recording_mbid, artist_mbid FROM catalog_tracks"
-                        ).fetchall()
-                        for art, tit, rmb, amb in all_rows:
-                            bl.add_blocked_track(artist=art, title=tit, rec_mbid=rmb, art_mbid=amb)
+                        # Block text/MBID/track-ID metadata across ALL ug1k catalog_tracks rows (zero metadata bypass).
+                        has_tid = "track_id" in ct_cols
+                        has_rmb = "recording_mbid" in ct_cols
+                        has_amb = "artist_mbid" in ct_cols
+                        has_dz = "deezer_track_id" in ct_cols
+                        has_it = "itunes_track_id" in ct_cols
+                        sel_ug = (
+                            "SELECT "
+                            + ("track_id" if has_tid else "NULL")
+                            + ", artist, title, "
+                            + ("recording_mbid" if has_rmb else "NULL")
+                            + ", "
+                            + ("artist_mbid" if has_amb else "NULL")
+                            + ", "
+                            + ("deezer_track_id" if has_dz else "NULL")
+                            + ", "
+                            + ("itunes_track_id" if has_it else "NULL")
+                            + " FROM catalog_tracks"
+                        )
+                        all_rows = conn.execute(sel_ug).fetchall()
+                        for tid, art, tit, rmb, amb, dz_id, it_id in all_rows:
+                            bl.add_blocked_track(
+                                artist=art,
+                                title=tit,
+                                rec_mbid=rmb,
+                                art_mbid=amb,
+                                track_id=(f"ug1k:track:{int(tid)}" if tid is not None else None),
+                                deezer_track_id=dz_id,
+                                itunes_track_id=it_id,
+                            )
                     if block_ug1k_eval_tracks:
                         # Scope positional ug1k catalog indices strictly to chunk_status='ok' rows
                         # (matching the 17,303 embedded ug1k catalog order).
-                        ct_cols = {
-                            r[1] for r in conn.execute("PRAGMA table_info(catalog_tracks)").fetchall()
-                        }
                         if "chunk_status" in ct_cols:
                             order_clause = " ORDER BY track_id" if "track_id" in ct_cols else ""
                             ok_rows = conn.execute(
@@ -688,6 +803,19 @@ class ZeroLeakageBlocklist:
                         bl.add_blocked_track(artist=art or None, title=tit or None)
             bl.loaded_sources.append(str(mtt_csv))
 
+        # 7. Wave-4 external track-ID blocklist (namespaced deezer/itunes IDs, strictly read-only)
+        w4_bl = root / "wave4_expansion/wave4_blocklist.json"
+        if (block_p6_held_r6_tracks or include_ug1k_meta) and w4_bl.is_file():
+            w4_d = json.loads(w4_bl.read_text(encoding="utf-8"))
+            for dz_id in w4_d.get("blocked_deezer_track_ids", []):
+                bl.add_blocked_track(deezer_track_id=dz_id)
+            for it_id in w4_d.get("blocked_itunes_track_ids", []):
+                bl.add_blocked_track(itunes_track_id=it_id)
+            for m in w4_d.get("blocked_recording_mbids", []):
+                if m:
+                    bl.blocked_rec_mbids.add(str(m).strip().lower())
+            bl.loaded_sources.append(str(w4_bl))
+
         return bl
 
 
@@ -708,6 +836,8 @@ class CatalogTrackMeta:
     rec_mbid: str = ""
     art_mbid: str = ""
     artist_id: int = -1
+    has_verified_metadata: bool = True
+    rejected_by_clean_mask: bool = False
 
 
 def _iter_manifest_rows(path: Path) -> Iterator[dict[str, Any]]:
@@ -844,11 +974,15 @@ class CatalogManifestIndex:
                     rec_mbid=rmb,
                     art_mbid=meta.art_mbid.strip().lower() if meta.art_mbid else "",
                     artist_id=aid,
+                    has_verified_metadata=bool(meta.has_verified_metadata),
+                    rejected_by_clean_mask=bool(meta.rejected_by_clean_mask),
                 )
             )
 
         self.tracks = updated_tracks
         self.artist_ids = artist_ids
+        self.n_unverified_metadata = sum(1 for t in self.tracks if not t.has_verified_metadata)
+        self.n_clean_mask_rejected = sum(1 for t in self.tracks if t.rejected_by_clean_mask)
 
     @classmethod
     def from_manifests(
@@ -861,13 +995,21 @@ class CatalogManifestIndex:
     ) -> CatalogManifestIndex:
         """Build a canonical `CatalogManifestIndex` aligned 1:1 with `order_manifest` (or manifest concatenation)."""
         keep_stems: set[str] | None = None
+        drop_stems: set[str] = set()
         if clean_mask_json is not None:
             cm = json.loads(Path(clean_mask_json).read_text(encoding="utf-8"))
             ks = cm.get("keep_stems")
             if isinstance(ks, list) and ks:
                 keep_stems = {str(s) for s in ks}
+            dr = cm.get("drop_reasons_by_stem")
+            if isinstance(dr, dict):
+                drop_stems.update(str(s) for s in dr.keys())
+            ds = cm.get("drop_stems")
+            if isinstance(ds, list):
+                drop_stems.update(str(s) for s in ds)
 
         meta_by_key: dict[str, dict[str, Any]] = {}
+        clean_mask_rejected_keys: set[str] = set(drop_stems)
         ordered_rows: list[dict[str, Any]] = []
         seen_keys: set[str] = set()
         sources: list[str] = []
@@ -882,18 +1024,29 @@ class CatalogManifestIndex:
             for row in _iter_manifest_rows(p):
                 tid = str(row.get("track_id") or row.get("key") or "").strip()
                 stem = str(row.get("stem") or "").strip()
-                if keep_stems is not None and p.name == "wave3_audio_manifest.jsonl":
+                is_clean_rejected = False
+                if (stem and stem in drop_stems) or (tid and tid in drop_stems):
+                    is_clean_rejected = True
+                elif keep_stems is not None and p.name == "wave3_audio_manifest.jsonl":
                     if stem and stem not in keep_stems:
-                        continue
+                        is_clean_rejected = True
+                if is_clean_rejected:
+                    if stem:
+                        clean_mask_rejected_keys.add(stem)
+                    if tid:
+                        clean_mask_rejected_keys.add(tid)
+                        clean_mask_rejected_keys.add(f"track:{tid}")
                 primary_key = tid or stem
                 if not primary_key:
                     continue
+                # Always preserve row metadata in meta_by_key (even for clean-mask-rejected stems)
+                # so order_manifest rows are never stripped of metadata and passed through unblocked.
                 if tid:
                     meta_by_key.setdefault(tid, row)
                     meta_by_key.setdefault(f"track:{tid}", row)
                 if stem:
                     meta_by_key.setdefault(stem, row)
-                if primary_key not in seen_keys:
+                if not is_clean_rejected and primary_key not in seen_keys:
                     seen_keys.add(primary_key)
                     ordered_rows.append(row)
 
@@ -905,6 +1058,12 @@ class CatalogManifestIndex:
             tit = str(r.get("title_raw") or r.get("title") or r.get("norm_title") or "").strip()
             rmb = str(r.get("recording_mbid") or r.get("rec_mbid") or "").strip().lower()
             amb = str(r.get("artist_mbid") or r.get("art_mbid") or "").strip().lower()
+            has_meta = (row is not None) and bool(art or tit or rmb or amb)
+            is_cm_rej = bool(
+                (key and key in clean_mask_rejected_keys)
+                or (tid and tid in clean_mask_rejected_keys)
+                or (stem and stem in clean_mask_rejected_keys)
+            )
             return CatalogTrackMeta(
                 idx=idx,
                 track_id=tid,
@@ -913,6 +1072,8 @@ class CatalogManifestIndex:
                 title=tit,
                 rec_mbid=rmb,
                 art_mbid=amb,
+                has_verified_metadata=has_meta,
+                rejected_by_clean_mask=is_cm_rej,
             )
 
         tracks: list[CatalogTrackMeta] = []
@@ -977,13 +1138,16 @@ class CatalogManifestIndex:
         blocklist: ZeroLeakageBlocklist,
         *,
         catalog_name: str | None = None,
+        block_unverified_metadata: bool = True,
     ) -> dict[str, Any]:
-        """Enforce full `ZeroLeakageBlocklist` across all `N` catalog items and register blocked indices/artists."""
+        """Enforce full `ZeroLeakageBlocklist` across all `N` catalog items (fail-closed on missing metadata & clean-mask rejects)."""
         cat = str(catalog_name or self.catalog_name)
         cat_blocked_tracks = blocklist.blocked_track_indices.setdefault(cat, set())
         cat_blocked_artists = blocklist.blocked_artist_ids.setdefault(cat, set())
         reasons: Counter[str] = Counter()
         n_blocked = 0
+        n_unverified_blocked = 0
+        n_clean_mask_blocked = 0
         for meta in self.tracks:
             is_blk, rsn = blocklist.is_track_blocked(
                 catalog=cat,
@@ -993,6 +1157,8 @@ class CatalogManifestIndex:
                 title=meta.title or None,
                 rec_mbid=meta.rec_mbid or None,
                 art_mbid=meta.art_mbid or None,
+                track_id=meta.track_id or None,
+                stem=meta.stem or None,
             )
             if is_blk:
                 cat_blocked_tracks.add(int(meta.idx))
@@ -1000,11 +1166,25 @@ class CatalogManifestIndex:
                     cat_blocked_artists.add(int(meta.artist_id))
                 reasons[rsn] += 1
                 n_blocked += 1
+                continue
+            if meta.rejected_by_clean_mask:
+                cat_blocked_tracks.add(int(meta.idx))
+                reasons["rejected_by_clean_mask"] += 1
+                n_blocked += 1
+                n_clean_mask_blocked += 1
+                continue
+            if block_unverified_metadata and not meta.has_verified_metadata:
+                cat_blocked_tracks.add(int(meta.idx))
+                reasons["unverified_missing_metadata"] += 1
+                n_blocked += 1
+                n_unverified_blocked += 1
         return {
             "catalog_name": cat,
             "n_catalog_tracks": int(self.n_tracks),
             "n_blocked_tracks": int(n_blocked),
             "n_clean_tracks": int(self.n_tracks - n_blocked),
+            "n_unverified_blocked": int(n_unverified_blocked),
+            "n_clean_mask_blocked": int(n_clean_mask_blocked),
             "blocked_by_reason": dict(reasons),
             "manifest_sha256": self.manifest_sha256,
             "source_paths": list(self.source_paths),
@@ -1029,6 +1209,8 @@ class InteractionEvent:
     title: str | None = None
     rec_mbid: str | None = None
     art_mbid: str | None = None
+    track_id: str | None = None
+    stem: str | None = None
 
 
 @dataclass
@@ -1172,6 +1354,8 @@ def iter_remapped_surgical_csr(
                     title=meta.title if meta is not None else ev.title,
                     rec_mbid=(meta.rec_mbid or None) if meta is not None else ev.rec_mbid,
                     art_mbid=(meta.art_mbid or None) if meta is not None else ev.art_mbid,
+                    track_id=(meta.track_id or None) if meta is not None else ev.track_id,
+                    stem=(meta.stem or None) if meta is not None else ev.stem,
                 )
             )
         if len(remapped_evs) >= int(min_interactions):
@@ -1246,6 +1430,8 @@ def iter_lfm2b_tsv(
                     title=tit_raw or (meta.title if meta is not None and meta.title else None),
                     rec_mbid=(meta.rec_mbid or None) if meta is not None else None,
                     art_mbid=(meta.art_mbid or None) if meta is not None else None,
+                    track_id=(meta.track_id or None) if meta is not None else None,
+                    stem=(meta.stem or None) if meta is not None else None,
                 )
             )
             if max_users is not None and len(by_user) >= int(max_users) * 2:
@@ -1380,6 +1566,8 @@ def iter_listenbrainz_jsonl(
                     title=trk_name or (meta.title if meta is not None and meta.title else None),
                     rec_mbid=mbid or ((meta.rec_mbid or None) if meta is not None else None),
                     art_mbid=art_mbid or ((meta.art_mbid or None) if meta is not None else None),
+                    track_id=(tid_raw or None) or ((meta.track_id or None) if meta is not None else None),
+                    stem=(meta.stem or None) if meta is not None else None,
                 )
             )
     for idx, (uname, evs) in enumerate(by_user.items()):
@@ -1543,6 +1731,7 @@ def pack_user_sequences(
     seen_artist_titles_collapsed: set[str] = set()
     seen_rec_mbids: set[str] = set()
     seen_art_mbids: set[str] = set()
+    seen_track_ids: set[str] = set()
 
     # Track -> artist mapping for enforcing blocked_artist_ids during synthetic skip sampling
     cat_art_arrays: dict[str, np.ndarray] = {
@@ -1576,6 +1765,8 @@ def pack_user_sequences(
             seen_rec_mbids.add(str(ev.rec_mbid).strip().lower())
         if ev.art_mbid:
             seen_art_mbids.add(str(ev.art_mbid).strip().lower())
+        if ev.track_id or ev.stem:
+            seen_track_ids.update(_expand_canonical_track_id_aliases(track_id=ev.track_id, stem=ev.stem))
 
     buf = _new_shard_buffer()
     shard_metas: list[dict[str, Any]] = []
@@ -1610,6 +1801,8 @@ def pack_user_sequences(
                 title=ev.title,
                 rec_mbid=ev.rec_mbid,
                 art_mbid=ev.art_mbid,
+                track_id=ev.track_id,
+                stem=ev.stem,
             )
             if t_blocked:
                 rejected_events[t_reason] += 1
@@ -1860,8 +2053,10 @@ def pack_user_sequences(
         len(seen_rec_mbids & blocklist.blocked_rec_mbids)
         + len(seen_art_mbids & blocklist.blocked_art_mbids)
     )
+    overlap_track_ids = len(seen_track_ids & blocklist.blocked_track_ids)
     overlap_tracks = (
         overlap_track_idx
+        + overlap_track_ids
         + overlap_artist_ids
         + overlap_artists_norm
         + overlap_artists_collapsed
@@ -1872,7 +2067,7 @@ def pack_user_sequences(
         raise ZeroLeakagePackError(
             f"Post-pack zero-leakage audit FAILED: overlap_eval_users={overlap_users}, "
             f"overlap_eval_tracks={overlap_tracks} "
-            f"(track_idx={overlap_track_idx}, artist_ids={overlap_artist_ids}, "
+            f"(track_idx={overlap_track_idx}, track_ids={overlap_track_ids}, artist_ids={overlap_artist_ids}, "
             f"artists_norm={overlap_artists_norm}, artists_collapsed={overlap_artists_collapsed}, "
             f"artist_titles={overlap_artist_titles}, mbids={overlap_mbids}, mpd_slices={overlap_mpd_slices})"
         )
@@ -1944,6 +2139,7 @@ def pack_user_sequences(
             "overlap_breakdown": {
                 "mpd_slices": overlap_mpd_slices,
                 "track_indices": overlap_track_idx,
+                "track_ids": overlap_track_ids,
                 "artist_ids": overlap_artist_ids,
                 "artists_norm": overlap_artists_norm,
                 "artists_collapsed": overlap_artists_collapsed,

@@ -7,6 +7,7 @@ import sqlite3
 from pathlib import Path
 
 import numpy as np
+import pytest
 import torch
 import torch.nn.functional as F
 
@@ -242,14 +243,63 @@ def test_packed_dataset_excludes_hist_and_overflow_targets_and_emits_log_q(tmp_p
             expected_lq = math.log(k_neg / max(k_neg, m_elig))
             assert np.allclose(log_q[neg_slots], expected_lq, atol=1e-5)
 
-    # Verify empty/out-of-range target user is filtered out (never fabricates valid_neg_pool[0] as positive)
+    # Verify out-of-range history fails closed (never silently clamps history IDs to n_items - 1)
     small_store = CatalogAudioStore(
         stream_compact=np.zeros((2, 5, 6, 256), dtype=np.float16),
         trajectory=np.zeros((2, 6), dtype=np.float16),
         dynamics_16=np.zeros((2, 16), dtype=np.float16),
         stem_active=np.ones((2, 6, 4), dtype=np.float16),
     )
-    ds_small = PackedTasteSequenceDataset(shard_dir, small_store, hist_len=16, n_candidates=4, seed=42)
+    with pytest.raises(ValueError, match="Fail-closed catalog bounds violation"):
+        PackedTasteSequenceDataset(shard_dir, small_store, hist_len=16, n_candidates=4, seed=42)
+
+    # Verify empty/out-of-range target user (with valid in-range history) is filtered out
+    # (never fabricates valid_neg_pool[0] as positive)
+    oob_tgt_dir = tmp_path / "shards_oob_tgt"
+    oob_records = [
+        UserSequenceRecord(
+            user_key="u_oob_tgt",
+            source_name="listenbrainz_2026_clean",
+            catalog="p6",
+            has_real_timestamps=True,
+            events=[
+                InteractionEvent(item_idx=0, timestamp=100.0, play_count=1.0, completion_ratio=0.9),
+                InteractionEvent(item_idx=1, timestamp=200.0, play_count=1.0, completion_ratio=0.9),
+                InteractionEvent(item_idx=0, timestamp=300.0, play_count=1.0, completion_ratio=0.9),
+                InteractionEvent(item_idx=1, timestamp=400.0, play_count=1.0, completion_ratio=0.9),
+                InteractionEvent(item_idx=99, timestamp=500.0, play_count=1.0, completion_ratio=0.9),
+            ],
+        ),
+        UserSequenceRecord(
+            user_key="u_valid_tgt",
+            source_name="listenbrainz_2026_clean",
+            catalog="p6",
+            has_real_timestamps=True,
+            events=[
+                InteractionEvent(item_idx=0, timestamp=100.0, play_count=1.0, completion_ratio=0.9),
+                InteractionEvent(item_idx=1, timestamp=200.0, play_count=1.0, completion_ratio=0.9),
+                InteractionEvent(item_idx=0, timestamp=300.0, play_count=1.0, completion_ratio=0.9),
+                InteractionEvent(item_idx=0, timestamp=400.0, play_count=1.0, completion_ratio=0.9),
+                InteractionEvent(item_idx=1, timestamp=500.0, play_count=1.0, completion_ratio=0.9),
+            ],
+        ),
+    ]
+    pack_user_sequences(
+        oob_records,
+        oob_tgt_dir,
+        blocklist=ZeroLeakageBlocklist(),
+        cfg=PackerConfig(
+            seed=7,
+            min_history_len=4,
+            max_history_len=16,
+            n_targets=1,
+            n_catalog_items=100,
+            val_user_frac=0.0,
+            test_user_frac=0.0,
+        ),
+    )
+    ds_small = PackedTasteSequenceDataset(oob_tgt_dir, small_store, hist_len=16, n_candidates=4, seed=42)
+    assert len(ds_small) == 1
     for i in range(len(ds_small)):
         s_idx, u_idx = ds_small.index_map[i]
         raw_tgts = [int(t) for t in ds_small.readers[s_idx].get_user(u_idx)["target_item_idx"].tolist() if 0 <= int(t) < 2]

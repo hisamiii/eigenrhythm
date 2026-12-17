@@ -1085,10 +1085,22 @@ class PackedTasteSequenceDataset(Dataset):
                 eligible_users = np.flatnonzero((splits == self.split_id) & cat_ok)
             else:
                 eligible_users = np.flatnonzero(splits == self.split_id)
+            u_ptr = rd.user_ptr
+            h_idx_arr = rd.hist_item_idx
             t_ptr = rd.target_ptr
             t_idx_arr = rd.target_item_idx
             for u_idx in eligible_users:
                 ui = int(u_idx)
+                hs, he = int(u_ptr[ui]), int(u_ptr[ui + 1])
+                if he > hs:
+                    h_slice = np.asarray(h_idx_arr[hs:he], dtype=np.int64)
+                    if np.any((h_slice < 0) | (h_slice >= self.catalog.n_items)):
+                        raise ValueError(
+                            f"Fail-closed catalog bounds violation in shard {sm['shard_name']} user={ui}: "
+                            f"non-padding history item_idx out of range [0, {self.catalog.n_items}) "
+                            f"(min={int(h_slice.min())}, max={int(h_slice.max())}). "
+                            "Increase --max-catalog-size or repack shards for this catalog."
+                        )
                 ts, te = int(t_ptr[ui]), int(t_ptr[ui + 1])
                 if te <= ts:
                     continue
@@ -1166,7 +1178,12 @@ class PackedTasteSequenceDataset(Dataset):
         h_mask = np.zeros(T, dtype=np.bool_)
         has_real_ts = bool(u.get("has_real_ts", False))
         if n_h > 0:
-            h_items[:n_h] = np.clip(h_items_raw, 0, self.catalog.n_items - 1)
+            if np.any((h_items_raw < 0) | (h_items_raw >= self.catalog.n_items)):
+                raise ValueError(
+                    f"Fail-closed catalog bounds violation: history item_idx out of range [0, {self.catalog.n_items}) "
+                    f"(min={int(h_items_raw.min())}, max={int(h_items_raw.max())})"
+                )
+            h_items[:n_h] = h_items_raw
             h_comp[:n_h] = h_comp_raw
             h_plays[:n_h] = h_plays_raw
             h_rec[:n_h] = h_rec_raw
@@ -1937,6 +1954,7 @@ def run_taste_preflight_gate(
     manifest_path: str | Path | None = None,
     report_path: str | Path | None = None,
     has_skip_supervision: bool | None = None,
+    timed_step_fn: Callable[[], Any] | None = None,
 ) -> dict[str, Any]:
     """Fail-closed `#550`-style 30s preflight gate: zero-leakage, NaN/dead-grad, resume parity & MFU."""
     pfc = preflight_cfg or TastePreflightConfig()
@@ -2074,9 +2092,10 @@ def run_taste_preflight_gate(
                         f"checkpoint_resume: max_param_diff={max_p_diff:.3e}, loss_diff={loss_diff:.3e}"
                     )
 
-            # 4. Sustained MFU timing window
+            # 4. Sustained MFU timing window (uses compiled zero-sync timed_step_fn when provided)
             dev = next(raw_model.parameters()).device
             is_accel = _is_accelerator_device(dev)
+            bench_fn = timed_step_fn if timed_step_fn is not None else step_fn
             flops_per_step = estimate_taste_xfmr_step_flops(
                 raw_model.cfg,
                 batch_size=batch_size,
@@ -2084,21 +2103,39 @@ def run_taste_preflight_gate(
                 n_candidates=n_candidates,
                 n_params=raw_model.param_count(),
             )
+            if timed_step_fn is not None:
+                # Warm up once outside the timing window so XLA/Inductor compile is excluded from MFU
+                _warm_out = bench_fn()
+                if isinstance(_warm_out, torch.Tensor) and not bool(torch.isfinite(_warm_out).item()):
+                    failures.append("mfu_window: non-finite loss during compiled warmup")
+                elif isinstance(_warm_out, Mapping) and "loss_tensor" in _warm_out:
+                    if not bool(torch.isfinite(_warm_out["loss_tensor"]).item()):
+                        failures.append("mfu_window: non-finite loss during compiled warmup")
             if is_accel:
                 _device_sync(dev)
             t0 = time.perf_counter()
             measured = 0
+            loss_accum_t: torch.Tensor | None = None
             while measured < max(1, int(pfc.min_measured_steps)) or (
                 is_accel and (time.perf_counter() - t0) < float(pfc.preflight_seconds)
             ):
-                m_out = step_fn()
-                if not math.isfinite(float(m_out.get("loss_total", float("nan")))):
-                    failures.append("mfu_window: non-finite loss during timing window")
-                    break
+                m_out = bench_fn()
+                if isinstance(m_out, torch.Tensor):
+                    lt = m_out.detach()
+                    loss_accum_t = lt if loss_accum_t is None else (loss_accum_t + lt)
+                elif isinstance(m_out, Mapping) and "loss_tensor" in m_out and "loss_total" not in m_out:
+                    lt = m_out["loss_tensor"].detach()
+                    loss_accum_t = lt if loss_accum_t is None else (loss_accum_t + lt)
+                else:
+                    if not math.isfinite(float(m_out.get("loss_total", float("nan")))):
+                        failures.append("mfu_window: non-finite loss during timing window")
+                        break
                 measured += 1
             if is_accel:
                 _device_sync(dev)
             elapsed = max(time.perf_counter() - t0, 1e-6)
+            if loss_accum_t is not None and not bool(torch.isfinite(loss_accum_t).item()):
+                failures.append("mfu_window: non-finite accumulated loss during zero-sync timing window")
             step_s = elapsed / float(max(measured, 1))
             achieved_tflops = (flops_per_step / step_s) / 1e12
             peak_tflops = get_gpu_peak_bf16_tflops(gpu_name, override=pfc.peak_tflops_override)
@@ -2108,6 +2145,7 @@ def run_taste_preflight_gate(
             report["mfu"] = {
                 "passed": mfu_ok,
                 "enforced": enforce_mfu,
+                "used_compiled_zero_sync": bool(timed_step_fn is not None),
                 "measured_steps": measured,
                 "elapsed_s": round(elapsed, 4),
                 "step_ms": round(step_s * 1000.0, 3),
@@ -2152,33 +2190,46 @@ def run_single_train_step(
     use_bf16: bool = True,
     grad_clip: float = 1.0,
     scheduler: torch.optim.lr_scheduler.LRScheduler | None = None,
-) -> dict[str, float]:
-    """Execute one clean forward/backward/step on a TasteXfmr batch."""
+    compiled_step_module: nn.Module | None = None,
+    return_metrics: bool = True,
+) -> dict[str, Any]:
+    """Execute one clean forward/backward/step on a TasteXfmr batch (zero `.item()` syncs when `return_metrics=False`)."""
     model.train()
     optimizer.zero_grad(set_to_none=True)
     dev = next(model.parameters()).device
     amp_ctx = _amp_autocast_ctx(dev, use_bf16)
+    metrics: dict[str, Any] = {}
     with amp_ctx:
-        out = model(
-            batch["hist_audio"],
-            batch["hist_engagement"],
-            batch["hist_mask"],
-            cand_audio=batch.get("cand_audio"),
-            cand_sections=batch.get("cand_sections"),
-        )
-        loss, metrics = criterion(
-            out,
-            batch["pos_mask"],
-            cand_valid_mask=batch.get("cand_valid_mask"),
-            log_q_correction=batch.get("log_q_correction"),
-            skip_cand_mask=batch.get("skip_cand_mask"),
-        )
+        if (not return_metrics) and (compiled_step_module is not None) and (batch.get("cand_audio") is not None):
+            loss = call_taste_forward_loss_module(compiled_step_module, batch)
+        else:
+            out = model(
+                batch["hist_audio"],
+                batch["hist_engagement"],
+                batch["hist_mask"],
+                cand_audio=batch.get("cand_audio"),
+                cand_sections=batch.get("cand_sections"),
+            )
+            loss, metrics = criterion(
+                out,
+                batch["pos_mask"],
+                cand_valid_mask=batch.get("cand_valid_mask"),
+                log_q_correction=batch.get("log_q_correction"),
+                skip_cand_mask=batch.get("skip_cand_mask"),
+                return_metrics=bool(return_metrics),
+            )
     loss.backward()
     if grad_clip > 0.0:
-        torch.nn.utils.clip_grad_norm_(model.parameters(), float(grad_clip))
+        torch.nn.utils.clip_grad_norm_(
+            model.parameters(),
+            float(grad_clip),
+            foreach=(dev.type == "cuda"),
+        )
     optimizer.step()
     if scheduler is not None:
         scheduler.step()
+    if not return_metrics:
+        return {"loss_tensor": loss.detach()}
     return metrics
 
 
@@ -2578,6 +2629,17 @@ def train_taste_xfmr(
             scheduler=sched,
             step_fn=lambda: run_single_train_step(
                 model, crit, opt, probe_batch, use_bf16=use_bf16, grad_clip=float(cfg.grad_clip), scheduler=sched
+            ),
+            timed_step_fn=lambda: run_single_train_step(
+                model,
+                crit,
+                opt,
+                probe_batch,
+                use_bf16=use_bf16,
+                grad_clip=float(cfg.grad_clip),
+                scheduler=sched,
+                compiled_step_module=compiled_step_module,
+                return_metrics=False,
             ),
             batch_size=p_b,
             hist_len=p_t,

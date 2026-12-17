@@ -847,3 +847,268 @@ def test_tastexfmr_gaussian_noise_and_nan_ranking_mutants():
     assert m_nan["nonfinite_logits"] is True
     assert m_nan["roc_auc"] == 0.5
     assert m_nan["ndcg@20"] == 0.0
+
+
+# ---------------------------------------------------------------------------
+# Gate Blocker 1, 2, 3 & Minor Note Regression / Mutant Tests
+# ---------------------------------------------------------------------------
+
+
+def test_blocker1_fail_closed_missing_meta_track_id_blocklist_and_clean_mask(tmp_path: Path):
+    """Blocker 1: fail-closed on metadata-less --catalog-manifest, blocked_track_ids, and --clean-mask-json."""
+    pack_cli = _load_script_module("scripts/pack_taste_sequences.py", "_test_pack_cli_b1")
+
+    # 1a. CLI --catalog custom --catalog-manifest WITHOUT --catalog-meta-jsonl MUST fail closed
+    order_keys = ["dz_100", "dz_555", "fma_000001", "fma_000002", "mystery_no_meta"]
+    order_manifest = tmp_path / "emb_manifest.json"
+    order_manifest.write_text(json.dumps({"track_ids": order_keys}), encoding="utf-8")
+    with pytest.raises(ValueError, match="Refusing --catalog-manifest without --catalog-meta-jsonl"):
+        pack_cli.main([
+            "--catalog", "custom",
+            "--catalog-manifest", str(order_manifest),
+            "--output-dir", str(tmp_path / "out_should_fail"),
+        ])
+
+    # 1b. Metadata manifest + clean_mask_json rejecting fma_000002 + mystery_no_meta missing metadata
+    w3_meta = tmp_path / "wave3_audio_manifest.jsonl"
+    w3_meta.write_text(
+        "\n".join([
+            json.dumps({"track_id": "deezer:100", "stem": "dz_100", "artist_raw": "Clean A", "title_raw": "Song A"}),
+            json.dumps({"track_id": "deezer:555", "stem": "dz_555", "artist_raw": "Other B", "title_raw": "Song B"}),
+            json.dumps({"track_id": "fma:000001", "stem": "fma_000001", "artist_raw": "Clean FMA", "title_raw": "Good"}),
+            json.dumps({"track_id": "fma:000002", "stem": "fma_000002", "artist_raw": "Corrupt FMA", "title_raw": "Bad"}),
+        ]) + "\n",
+        encoding="utf-8",
+    )
+    clean_mask = tmp_path / "wave3_audio_clean_mask.json"
+    clean_mask.write_text(
+        json.dumps({
+            "keep_stems": ["dz_100", "dz_555", "fma_000001"],
+            "drop_reasons_by_stem": {"fma_000002": "corrupt_silent"},
+        }),
+        encoding="utf-8",
+    )
+
+    cidx = CatalogManifestIndex.from_manifests(
+        [w3_meta],
+        order_manifest=order_manifest,
+        clean_mask_json=clean_mask,
+        catalog_name="wave34_100k",
+    )
+    assert cidx.tracks[3].rejected_by_clean_mask is True
+    assert cidx.tracks[3].artist == "Corrupt FMA"  # metadata preserved, not stripped
+    assert cidx.tracks[4].has_verified_metadata is False
+
+    # 1c. blocked_track_ids catches deezer:555 <-> dz_555 directly from wave4_blocklist.json
+    fake_data = tmp_path / "fake_data"
+    (fake_data / "wave4_expansion").mkdir(parents=True)
+    (fake_data / "wave4_expansion/wave4_blocklist.json").write_text(
+        json.dumps({"blocked_deezer_track_ids": [555], "blocked_itunes_track_ids": [777]}),
+        encoding="utf-8",
+    )
+    bl = ZeroLeakageBlocklist.from_data_dir(fake_data, block_p6_held_r6_tracks=True, block_ug1k_eval_tracks=True)
+    assert bl.is_track_blocked(track_id="dz_555") == (True, "blocked_track_id")
+    assert bl.is_track_blocked(stem="deezer:555") == (True, "blocked_track_id")
+    assert bl.is_track_blocked(track_id="it_777") == (True, "blocked_track_id")
+    assert bl.audit_fingerprint()["counts"]["blocked_track_ids"] >= 4
+
+    audit = cidx.apply_zero_leakage_blocklist(bl, catalog_name="wave34_100k", block_unverified_metadata=True)
+    # idx 1 (dz_555 via blocked_track_id), idx 3 (fma_000002 via clean_mask), idx 4 (mystery_no_meta via unverified)
+    assert bl.blocked_track_indices["wave34_100k"] == {1, 3, 4}
+    assert audit["n_blocked_tracks"] == 3
+    assert audit["n_clean_tracks"] == 2
+    assert audit["n_clean_mask_blocked"] == 1
+    assert audit["n_unverified_blocked"] == 1
+    assert audit["blocked_by_reason"]["blocked_track_id"] == 1
+    assert audit["blocked_by_reason"]["rejected_by_clean_mask"] == 1
+    assert audit["blocked_by_reason"]["unverified_missing_metadata"] == 1
+
+
+def test_blocker2_fail_closed_out_of_range_history_on_max_catalog_size(tmp_path: Path):
+    """Blocker 2: out-of-range non-padding history IDs MUST raise ValueError (never silently clamp to n_items-1)."""
+    from eigenrhythm.taste_xfmr.train import PackedTasteSequenceDataset
+
+    rng = np.random.default_rng(99)
+    n_full = 40
+    cat_dir = tmp_path / "cat_40"
+    cat_dir.mkdir()
+    np.save(cat_dir / "stream_compact.npy", rng.normal(0, 0.1, (n_full, 5, 6, 256)).astype(np.float16))
+    np.save(cat_dir / "stem_active.npy", rng.uniform(0, 1, (n_full, 6, 4)).astype(np.float16))
+    np.save(cat_dir / "dynamics_16.npy", rng.normal(-10, 1, (n_full, 16)).astype(np.float16))
+    np.save(cat_dir / "trajectory.npy", rng.normal(0, 0.2, (n_full, 6)).astype(np.float16))
+
+    # User has target in-range (item 1) but history item 38 >= max_catalog_size(32)
+    recs = [
+        UserSequenceRecord(
+            user_key="u_oob_hist",
+            source_name="listenbrainz_full_stream",
+            catalog="wave34_100k",
+            events=[
+                InteractionEvent(item_idx=0, timestamp=100.0),
+                InteractionEvent(item_idx=38, timestamp=200.0),
+                InteractionEvent(item_idx=2, timestamp=300.0),
+                InteractionEvent(item_idx=1, timestamp=400.0),
+            ],
+            has_real_timestamps=True,
+        )
+    ]
+    shard_dir = tmp_path / "shards_oob"
+    pack_user_sequences(
+        recs,
+        shard_dir,
+        blocklist=ZeroLeakageBlocklist(),
+        cfg=PackerConfig(min_history_len=3, n_targets=1, val_user_frac=0.0, test_user_frac=0.0, n_catalog_items=40),
+    )
+
+    store_32 = CatalogAudioStore.from_path(cat_dir, max_catalog_size=32)
+    assert store_32.n_items == 32
+    with pytest.raises(ValueError, match="Fail-closed catalog bounds violation"):
+        PackedTasteSequenceDataset(shard_dir, store_32, hist_len=6, n_candidates=8, catalog_name="wave34_100k")
+
+    # Also verify __getitem__ fails closed if store.n_items is ever violated post-init
+    store_40 = CatalogAudioStore.from_path(cat_dir)
+    ds_40 = PackedTasteSequenceDataset(shard_dir, store_40, hist_len=6, n_candidates=8, catalog_name="wave34_100k")
+    store_40.n_items = 32
+    with pytest.raises(ValueError, match="Fail-closed catalog bounds violation"):
+        _ = ds_40[0]
+
+
+def test_blocker3_preflight_uses_compiled_zero_sync_step_and_tpu_safe_foreach(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Blocker 3: preflight MFU window runs compiled zero-sync step, uses foreach=(dev=='cuda'), and fails closed on NaN."""
+    from eigenrhythm.taste_xfmr.train import (
+        TastePreflightConfig,
+        TastePreflightError,
+        run_single_train_step,
+        run_taste_preflight_gate,
+    )
+
+    torch.manual_seed(5)
+    mcfg = TasteXfmrConfig.with_v22_heads("tiny", include_cf=True)
+    model = UserTasteTransformer(mcfg)
+    crit = TasteXfmrLoss(TasteLossConfig())
+    opt = torch.optim.AdamW(model.parameters(), lr=1e-3, fused=False)
+
+    def _mk_audio(b: int, n: int) -> TrackAudioFeatures:
+        return TrackAudioFeatures(
+            stream_compact=torch.randn(b, n, 5, 6, 256) * 0.1,
+            trajectory=torch.randn(b, n, 6) * 0.1,
+            dynamics_16=torch.randn(b, n, 16) * 0.1,
+            stem_active=torch.rand(b, n, 6, 4),
+            global_acoustic=torch.randn(b, n, 1536) * 0.1,
+            acoustic_mrl_emb=torch.randn(b, n, 256) * 0.1,
+            cf_emb=torch.randn(b, n, 256) * 0.1,
+        )
+
+    batch = {
+        "hist_audio": _mk_audio(2, 4),
+        "cand_audio": _mk_audio(2, 6),
+        "hist_engagement": ImplicitEngagement(
+            completion_ratio=torch.tensor([[0.9, 0.1, 0.9, 0.9], [0.9, 0.9, 0.1, 0.9]]),
+            play_count=torch.ones(2, 4),
+            recency_sec=torch.ones(2, 4) * 100.0,
+            delta_prev_sec=torch.ones(2, 4) * 100.0,
+            session_boundary=torch.zeros(2, 4),
+        ),
+        "hist_mask": torch.ones(2, 4, dtype=torch.bool),
+        "pos_mask": torch.tensor([[1, 0, 0, 0, 0, 0], [0, 1, 0, 0, 0, 0]], dtype=torch.bool),
+        "cand_valid_mask": torch.ones(2, 6, dtype=torch.bool),
+        "skip_cand_mask": torch.tensor([[0, 1, 0, 0, 0, 0], [1, 0, 0, 0, 0, 0]], dtype=torch.bool),
+    }
+
+    # Spy on clip_grad_norm_ foreach argument AND compiled_step_module invocation count
+    foreach_seen: list[object] = []
+    orig_clip = torch.nn.utils.clip_grad_norm_
+
+    def _spy_clip(*args, **kwargs):
+        foreach_seen.append(kwargs.get("foreach", "__MISSING__"))
+        return orig_clip(*args, **kwargs)
+
+    monkeypatch.setattr(torch.nn.utils, "clip_grad_norm_", _spy_clip)
+
+    step_mod = TasteForwardLossModule(model, crit)
+    compiled_calls = {"n": 0}
+
+    class _SpyCompiledMod(torch.nn.Module):
+        def forward(self, *args, **kwargs):
+            compiled_calls["n"] += 1
+            return step_mod(*args, **kwargs)
+
+    spy_compiled = _SpyCompiledMod()
+
+    report = run_taste_preflight_gate(
+        model=model,
+        criterion=crit,
+        optimizer=opt,
+        scheduler=None,
+        step_fn=lambda: run_single_train_step(model, crit, opt, batch, use_bf16=False, grad_clip=1.0),
+        timed_step_fn=lambda: run_single_train_step(
+            model,
+            crit,
+            opt,
+            batch,
+            use_bf16=False,
+            grad_clip=1.0,
+            compiled_step_module=spy_compiled,
+            return_metrics=False,
+        ),
+        batch_size=2,
+        hist_len=4,
+        n_candidates=6,
+        gpu_name="CPU",
+        preflight_cfg=TastePreflightConfig(
+            preflight_seconds=0.01,
+            min_measured_steps=3,
+            min_mfu_pct=0.0,
+            verify_zero_leakage=False,
+        ),
+        report_path=tmp_path / "pf.json",
+        has_skip_supervision=True,
+    )
+    assert report["passed"] is True
+    assert report["mfu"]["used_compiled_zero_sync"] is True
+    # 1 warmup + 3 measured steps through compiled zero-sync path
+    assert compiled_calls["n"] == 4
+    # Every clip_grad_norm_ call explicitly passed foreach=False on non-CUDA
+    assert foreach_seen and all(v is False for v in foreach_seen)
+
+    # Mutant: non-finite tensor returned from zero-sync timed_step_fn must fail closed!
+    with pytest.raises(TastePreflightError, match="non-finite"):
+        run_taste_preflight_gate(
+            model=model,
+            criterion=crit,
+            optimizer=opt,
+            scheduler=None,
+            step_fn=lambda: run_single_train_step(model, crit, opt, batch, use_bf16=False, grad_clip=1.0),
+            timed_step_fn=lambda: {"loss_tensor": torch.tensor(float("nan"))},
+            batch_size=2,
+            hist_len=4,
+            n_candidates=6,
+            gpu_name="CPU",
+            preflight_cfg=TastePreflightConfig(
+                preflight_seconds=0.01,
+                min_measured_steps=2,
+                min_mfu_pct=0.0,
+                verify_zero_leakage=False,
+            ),
+            has_skip_supervision=True,
+        )
+
+
+def test_minor_gather_bf16_without_bf16_fails_closed():
+    """Minor note: combining --no-bf16 and --gather-bf16 fails closed instead of crashing on dtype mismatch."""
+    worker = _load_script_module("scripts/p9_tastexfmr_worker.py", "_test_p9_worker_minor")
+    with pytest.raises(ValueError, match="--gather-bf16"):
+        worker.resolve_worker_device_plan(
+            worker.P9WorkerConfig(preset="tiny", use_bf16=False, gather_bf16=True),
+            device_override="cpu",
+        )
+    ok_plan = worker.resolve_worker_device_plan(
+        worker.P9WorkerConfig(preset="tiny", use_bf16=False, gather_bf16=None),
+        device_override="cpu",
+    )
+    assert ok_plan["use_bf16"] is False
+    assert ok_plan["gather_bf16"] is False
+
