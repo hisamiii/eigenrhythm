@@ -5622,6 +5622,7 @@ def run_preflight_gate(
     union_rows: list[dict[str, Any]] | None = None,
     blocklist_paths: list[str | Path] | None = None,
     report_path: str | Path | None = None,
+    post_bwd_step: CompiledPostBackwardStep | None = None,
 ) -> dict[str, Any]:
     """Mandatory pre-flight MFU + NaN + checkpoint-resume + zero-leakage gate (fail-closed)."""
     pfc = preflight_cfg or PreflightConfig()
@@ -5719,6 +5720,8 @@ def run_preflight_gate(
         if pfc.verify_checkpoint_resume:
             check3_fn = resume_step_fn if resume_step_fn is not None else step_fn
             mid_ckpt = Path(td) / "mid_resume.pt"
+            if post_bwd_step is not None:
+                post_bwd_step.sync_optimizer_state_steps()
             save_v2_checkpoint(
                 mid_ckpt,
                 model=raw_model,
@@ -5739,6 +5742,8 @@ def run_preflight_gate(
                 restore_rng=True,
                 map_location=next(raw_model.parameters()).device,
             )
+            if post_bwd_step is not None:
+                post_bwd_step.reset()
             max_param_diff = max(
                 float((v.detach().float() - saved_params[k].float()).abs().max().item())
                 for k, v in raw_model.state_dict().items()
@@ -5868,6 +5873,8 @@ def run_preflight_gate(
             restore_rng=True,
             map_location=next(raw_model.parameters()).device,
         )
+        if post_bwd_step is not None:
+            post_bwd_step.reset()
 
     report["passed"] = len(failures) == 0
     report["failures"] = failures
@@ -7578,6 +7585,8 @@ def run_production_training(
                         post_bwd_step=s1_post_bwd_step if (step_ema is ema) else None,
                     )
                 loss_scale = 1.0 / float(grad_accum)
+                active_post_bwd = s1_post_bwd_step if (step_ema is ema) else None
+                compiled_accum_active = bool(use_fused_now and active_post_bwd is not None)
                 mb_loss_sum: torch.Tensor | None = None
                 mb_metric_sums: dict[str, float] = {}
                 mb_metric_counts: dict[str, int] = {}
@@ -7586,7 +7595,7 @@ def run_production_training(
                     is_first = mb == 0
                     is_last = mb == (grad_accum - 1)
                     # Keep `use_fused_now` active across ALL microbatches (including log steps) so TPU/CUDA
-                    # executes a single compiled HLO graph without compiling a duplicate unfused graph;
+                    # executes compiled graphs without compiling a duplicate unfused graph;
                     # `eff_loss_t` averages `loss_total` across all microbatches on `is_last`.
                     # On unfused eager steps (`not use_fused_now`), collect & average per-head metrics across all microbatches.
                     mb_fused = use_fused_now
@@ -7624,10 +7633,10 @@ def run_production_training(
                         zero_grad=is_first,
                         step_optimizer=is_last,
                         loss_scale=loss_scale,
-                        prior_loss_tensor=mb_loss_sum if is_last else None,
-                        post_bwd_step=s1_post_bwd_step if (is_last and step_ema is ema) else None,
+                        prior_loss_tensor=(None if compiled_accum_active else (mb_loss_sum if is_last else None)),
+                        post_bwd_step=active_post_bwd if (compiled_accum_active or is_last) else None,
                     )
-                    if not is_last:
+                    if not is_last and not compiled_accum_active:
                         lt_mb = last_res.get("_loss_tensor")
                         if isinstance(lt_mb, torch.Tensor):
                             mb_loss_sum = lt_mb if mb_loss_sum is None else (mb_loss_sum + lt_mb)
@@ -7757,6 +7766,7 @@ def run_production_training(
                     union_rows=resolved_union,
                     blocklist_paths=resolved_bls,
                     report_path=work_d / "preflight_report.json",
+                    post_bwd_step=s1_post_bwd_step,
                 )
                 ema.load_state_dict(pre_pf_ema_state)
                 ema.to(device)

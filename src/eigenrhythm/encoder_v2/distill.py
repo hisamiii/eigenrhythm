@@ -2269,12 +2269,20 @@ def build_v2_adamw(
 
 
 class CompiledPostBackwardStep:
-    """0-graph-break compiled `clip_grad_norm_ + decoupled AdamW + EMA` post-backward step.
+    """0-graph-break compiled `grad_accum + clip_grad_norm_ + decoupled AdamW + EMA` step.
 
-    Replaces ~1,500 eager TPU/CUDA dispatches (`clip_grad_norm_` + `AdamW.step()` + Python
-    `UnwrappedModelEMA.update()`) with ONE single compiled graph using capturable 0-d device
-    tensors for `lr`, `step`, and `ema_one_minus_decay` (updated in-place via `.fill_()` with
-    zero recompilation across LR/EMA schedules).
+    Replaces ~1,600+ eager TPU/CUDA dispatches (`AccumulateGrad` `aten::add_` across microbatches,
+    `clip_grad_norm_`, `AdamW.step()`, Python `UnwrappedModelEMA.update()`, and per-step `.fill_()`
+    LR constant baking) with:
+      1. One compiled `@torch.no_grad()` microbatch gradient+loss accumulation graph writing into
+         persistent static buffers (`grad_bufs`, `loss_accum`) using branchless `torch.where(is_first, ...)`.
+      2. One compiled `@torch.no_grad()` post-backward graph fusing last-microbatch accumulation +
+         on-device fail-closed `NaN`/`Inf` gating (both `total_norm` and `eff_loss`) + grad clipping +
+         decoupled AdamW + EMA update (zero `p.detach()` aliasing, single packed H2D `lr_vec` copy).
+
+    All mutable state tensors (`params`, `exp_avg`, `exp_avg_sq`, `ema.shadow`, `grad_bufs`) are
+    passed as explicit arguments rather than closed-over globals, so `reset()` after preflight or
+    checkpoint restore rebinds live tensors while reusing cached compiled graphs with 0 recompiles.
 
     Shares the exact `exp_avg` and `exp_avg_sq` tensors stored in `optimizer.state[p]` so
     `optimizer.state_dict()` and checkpoint save/resume remain 100% compatible. Call
@@ -2289,7 +2297,7 @@ class CompiledPostBackwardStep:
         ema: ModelEMA | None = None,
         grad_clip: float = 1.0,
         skip_ema_prefixes: tuple[str, ...] = ("cf_branch.",),
-        compile_backend: str | None = None,
+        compile_backend: Any = None,
         compile_mode: str = "default",
     ):
         self.optimizer = optimizer
@@ -2301,28 +2309,61 @@ class CompiledPostBackwardStep:
         self.compile_mode = compile_mode
 
         self._initialized = False
+        self._accum_active = False
         self._group_specs: list[dict[str, Any]] = []
+        self._active_params: list[nn.Parameter] = []
+        self._grad_bufs: list[torch.Tensor] = []
+        self._loss_accum: torch.Tensor | None = None
+        self._lr_cpu: torch.Tensor | None = None
+        self._lr_dev: torch.Tensor | None = None
+        self._true_t: torch.Tensor | None = None
+        self._false_t: torch.Tensor | None = None
+        self._inv_accum_cache: dict[tuple[float, torch.device, torch.dtype], torch.Tensor] = {}
         self._ema_names: list[str] = []
         self._ema_dsts: list[torch.Tensor] = []
         self._ema_srcs: list[torch.Tensor] = []
+        self._ema_param_locs: tuple[tuple[int, int], ...] = ()
         self._ema_step_t: torch.Tensor | None = None
         self._ema_decay: float = float(ema.decay) if ema is not None else 0.0
         self._step_fn: Any = None
         self._raw_step_fn: Any = None
+        self._step_explicit_fn: Any = None
+        self._raw_step_explicit_fn: Any = None
+        self._accum_fn: Any = None
+        self._raw_accum_fn: Any = None
+        self._step_accum_fn: Any = None
+        self._raw_step_accum_fn: Any = None
+        self._compiled_fn_cache: dict[tuple[Any, ...], dict[str, Any]] = {}
         self._compiled_enabled: bool = False
         self._compile_reason: str = "uninitialized"
 
     def reset(self) -> None:
-        """Clear cached optimizer/EMA bindings and compiled graph so next `.step()` rebinds live state."""
+        """Clear cached optimizer/EMA tensor bindings so next step rebinds live state (reuses compiled graphs)."""
         self._initialized = False
+        self._accum_active = False
         self._group_specs = []
+        self._active_params = []
+        self._grad_bufs = []
+        self._loss_accum = None
+        self._lr_cpu = None
+        self._lr_dev = None
+        self._true_t = None
+        self._false_t = None
+        self._inv_accum_cache = {}
         self._ema_names = []
         self._ema_dsts = []
         self._ema_srcs = []
+        self._ema_param_locs = ()
         self._ema_step_t = None
         self._ema_decay = float(self.ema.decay) if self.ema is not None else 0.0
         self._step_fn = None
         self._raw_step_fn = None
+        self._step_explicit_fn = None
+        self._raw_step_explicit_fn = None
+        self._accum_fn = None
+        self._raw_accum_fn = None
+        self._step_accum_fn = None
+        self._raw_step_accum_fn = None
         self._compiled_enabled = False
         self._compile_reason = "uninitialized"
 
@@ -2352,12 +2393,56 @@ class CompiledPostBackwardStep:
     def compile_reason(self) -> str:
         return str(self._compile_reason)
 
-    def _init_from_active_grads(self) -> bool:
-        """Lazily bind static active parameter lists (only params with non-None grads) on first step."""
+    @property
+    def has_active_params(self) -> bool:
+        return bool(self._initialized and self._active_params)
+
+    @property
+    def accum_active(self) -> bool:
+        return bool(self._initialized and self._accum_active)
+
+    @property
+    def active_params(self) -> list[nn.Parameter]:
+        return list(self._active_params)
+
+    def _compile_callable(self, fn: Any) -> tuple[Any, bool, str]:
+        """Compile a `@torch.no_grad()` kernel using `self.compile_backend` with safe fallback."""
+        be = self.compile_backend
+        if be == "tpu":
+            try:
+                return torch.compile(fn, backend="tpu", dynamic=False), True, "compiled_tpu"
+            except Exception as exc:
+                return fn, False, f"compile_failed:{type(exc).__name__}"
+        if be == "inductor":
+            try:
+                return torch.compile(fn, mode=self.compile_mode, dynamic=False), True, f"compiled_{self.compile_mode}"
+            except Exception as exc:
+                return fn, False, f"compile_failed:{type(exc).__name__}"
+        if be == "aot_eager" or callable(be):
+            try:
+                return torch.compile(fn, backend=be, dynamic=False), True, (
+                    "compiled_aot_eager" if be == "aot_eager" else "compiled_custom"
+                )
+            except Exception as exc:
+                return fn, False, f"compile_failed:{type(exc).__name__}"
+        return fn, False, "eager"
+
+    def _init_from_param_list(self, active_param_ids: set[int] | None) -> bool:
+        """Bind static active parameter lists (preserving optimizer group order) and compiled kernels.
+
+        When `active_param_ids` is None, binds all parameters with non-None `p.grad`.
+        """
         specs: list[dict[str, Any]] = []
+        active_params: list[nn.Parameter] = []
+        grad_bufs: list[torch.Tensor] = []
         dev: torch.device | None = None
+        param_loc_by_id: dict[int, tuple[int, int]] = {}
+
         for g_idx, g in enumerate(self.optimizer.param_groups):
-            active_ps = [p for p in g["params"] if p.grad is not None]
+            if active_param_ids is None:
+                active_ps = [p for p in g["params"] if p.grad is not None]
+            else:
+                active_ps = [p for p in g["params"] if id(p) in active_param_ids]
             if not active_ps:
                 continue
             if dev is None:
@@ -2365,7 +2450,9 @@ class CompiledPostBackwardStep:
             exp_avgs: list[torch.Tensor] = []
             exp_avg_sqs: list[torch.Tensor] = []
             init_step = 0.0
-            for p in active_ps:
+            sp_idx = len(specs)
+            for p_idx, p in enumerate(active_ps):
+                param_loc_by_id[id(p)] = (sp_idx, p_idx)
                 st = self.optimizer.state[p]
                 if "step" not in st:
                     st["step"] = torch.zeros((), dtype=torch.float32, device=p.device)
@@ -2377,9 +2464,9 @@ class CompiledPostBackwardStep:
                 init_step = max(init_step, float(st_step.item() if isinstance(st_step, torch.Tensor) else st_step))
                 exp_avgs.append(st["exp_avg"])
                 exp_avg_sqs.append(st["exp_avg_sq"])
+                grad_bufs.append(torch.zeros_like(p))
+            active_params.extend(active_ps)
             b1, b2 = g.get("betas", (0.9, 0.95))
-            lr_val = g["lr"]
-            lr_float = float(lr_val.item() if isinstance(lr_val, torch.Tensor) else lr_val)
             specs.append(
                 {
                     "group_idx": g_idx,
@@ -2390,24 +2477,41 @@ class CompiledPostBackwardStep:
                     "beta2": float(b2),
                     "eps": float(g.get("eps", 1e-8)),
                     "weight_decay": float(g.get("weight_decay", 0.0)),
-                    "lr_t": torch.tensor(lr_float, dtype=torch.float32, device=dev),
                     "step_t": torch.tensor(init_step, dtype=torch.float32, device=dev),
                 }
             )
         if not specs or dev is None:
             return False
 
+        # Single packed H2D LR vector (eliminates per-step `.fill_(python_float)` XLA HLO constant baking)
+        self._lr_cpu = torch.zeros((len(specs),), dtype=torch.float32)
+        for idx, sp in enumerate(specs):
+            lr_val = self.optimizer.param_groups[sp["group_idx"]]["lr"]
+            self._lr_cpu[idx] = float(lr_val.item() if isinstance(lr_val, torch.Tensor) else lr_val)
+        self._lr_dev = self._lr_cpu.to(device=dev)
+        for idx, sp in enumerate(specs):
+            # 0-d view into packed `_lr_dev` keeps legacy `_group_specs[i]["lr_t"]` consumers working
+            sp["lr_t"] = self._lr_dev[idx]
+
         self._group_specs = specs
-        # Bind EMA shadow/source pairs for active floating-point parameters (skipping cf_branch, etc.)
+        self._active_params = active_params
+        self._grad_bufs = grad_bufs
+        self._loss_accum = torch.zeros((), dtype=torch.float32, device=dev)
+        self._true_t = torch.tensor(True, dtype=torch.bool, device=dev)
+        self._false_t = torch.tensor(False, dtype=torch.bool, device=dev)
+        self._inv_accum_cache = {}
+
+        # Bind EMA shadow/source pairs via static `(group_idx, param_idx)` indices (NO `p.detach()` aliasing!)
         self._ema_names = []
         self._ema_dsts = []
         self._ema_srcs = []
+        ema_locs: list[tuple[int, int]] = []
         if self.ema is not None:
-            active_id_set = {id(p) for sp in specs for p in sp["params"]}
             for name, p in self.model.named_parameters():
                 if self.skip_ema_prefixes and any(name.startswith(pref) for pref in self.skip_ema_prefixes):
                     continue
-                if id(p) not in active_id_set:
+                loc = param_loc_by_id.get(id(p))
+                if loc is None:
                     continue
                 dst = self.ema.shadow.get(name)
                 if dst is None or not p.is_floating_point():
@@ -2417,112 +2521,393 @@ class CompiledPostBackwardStep:
                     self.ema.shadow[name] = dst
                 self._ema_names.append(name)
                 self._ema_dsts.append(dst)
-                self._ema_srcs.append(p.detach())
+                self._ema_srcs.append(p)
+                ema_locs.append(loc)
             self._ema_step_t = torch.tensor(float(self.ema.num_updates), dtype=torch.float32, device=dev)
             self._ema_decay = float(self.ema.decay)
+        self._ema_param_locs = tuple(ema_locs)
 
-        group_specs = self._group_specs
-        ema_dsts = self._ema_dsts
-        ema_srcs = self._ema_srcs
-        ema_decay_val = self._ema_decay
-        grad_clip_val = self.grad_clip
+        # Static structural signature for zero-recompile graph reuse across `reset()` / preflight restore
+        group_hparams = tuple(
+            (
+                len(sp["params"]),
+                tuple((tuple(p.shape), str(p.dtype), str(p.device)) for p in sp["params"]),
+                float(sp["beta1"]),
+                float(sp["beta2"]),
+                float(sp["eps"]),
+                float(sp["weight_decay"]),
+            )
+            for sp in specs
+        )
+        be_key = (
+            self.compile_backend
+            if isinstance(self.compile_backend, (str, type(None)))
+            else id(self.compile_backend)
+        )
+        sig = (
+            group_hparams,
+            self._ema_param_locs,
+            float(self.grad_clip),
+            float(self._ema_decay),
+            bool(self.ema is not None and len(self._ema_dsts) > 0),
+            be_key,
+            str(self.compile_mode),
+        )
+
+        cached = self._compiled_fn_cache.get(sig)
+        if cached is not None:
+            self._raw_step_explicit_fn = cached["raw_step_explicit_fn"]
+            self._step_explicit_fn = cached["step_explicit_fn"]
+            self._raw_accum_fn = cached["raw_accum_fn"]
+            self._accum_fn = cached["accum_fn"]
+            self._raw_step_accum_fn = cached["raw_step_accum_fn"]
+            self._step_accum_fn = cached["step_accum_fn"]
+            self._compiled_enabled = bool(cached["compiled_enabled"])
+            self._compile_reason = str(cached["compile_reason"])
+        else:
+            group_meta = tuple(
+                (
+                    len(sp["params"]),
+                    float(sp["beta1"]),
+                    float(sp["beta2"]),
+                    float(sp["eps"]),
+                    float(sp["weight_decay"]),
+                )
+                for sp in specs
+            )
+            ema_locs_static = self._ema_param_locs
+            ema_decay_val = float(self._ema_decay)
+            grad_clip_val = float(self.grad_clip)
+
+            def _apply_adamw_ema_core(
+                grads_per_group: list[list[torch.Tensor]],
+                params_per_group: list[list[torch.Tensor]],
+                exp_avgs_per_group: list[list[torch.Tensor]],
+                exp_avg_sqs_per_group: list[list[torch.Tensor]],
+                ema_dsts_in: list[torch.Tensor],
+                lr_vec: torch.Tensor,
+                step_tensors: list[torch.Tensor],
+                ema_step_t_in: torch.Tensor | None,
+                loss_check_t: torch.Tensor | None,
+            ) -> torch.Tensor:
+                all_grads: list[torch.Tensor] = []
+                for gl in grads_per_group:
+                    all_grads.extend(gl)
+                norms = torch._foreach_norm(all_grads, 2.0)
+                total_norm = torch.linalg.vector_norm(torch.stack(norms), 2.0)
+                # On-device fail-closed NaN/Inf gate (0 host syncs, 0 Dynamo graph breaks):
+                # Gates every param, exp_avg, exp_avg_sq, step_t, and EMA update to a bit-exact no-op
+                # whenever total_norm OR loss_check_t is NaN/Inf (even when grad_clip == 0.0).
+                is_finite = torch.isfinite(total_norm)
+                if loss_check_t is not None:
+                    is_finite = is_finite & torch.isfinite(loss_check_t)
+                fin_f = is_finite.to(dtype=step_tensors[0].dtype)
+                safe_norm = torch.where(is_finite, total_norm, torch.ones_like(total_norm))
+                clip_coef = (grad_clip_val / (safe_norm + 1e-6)).clamp(max=1.0) if grad_clip_val > 0.0 else None
+
+                for idx, (_n_p, b1, b2, eps, wd) in enumerate(group_meta):
+                    params = params_per_group[idx]
+                    raw_grads = grads_per_group[idx]
+                    exp_avgs = exp_avgs_per_group[idx]
+                    exp_avg_sqs = exp_avg_sqs_per_group[idx]
+                    lr_t = lr_vec[idx]
+                    st_t = step_tensors[idx]
+
+                    safe_grads = [torch.where(is_finite, g, torch.zeros_like(g)) for g in raw_grads]
+                    if clip_coef is not None:
+                        torch._foreach_mul_(safe_grads, clip_coef)
+
+                    st_t.add_(fin_f)
+                    safe_st = st_t.clamp(min=1.0)
+                    bc1 = 1.0 - (b1 ** safe_st)
+                    bc2 = 1.0 - (b2 ** safe_st)
+                    neg_step_size = torch.where(is_finite, -(lr_t / bc1), torch.zeros_like(lr_t))
+                    inv_bc2_sqrt = bc2.sqrt().reciprocal()
+
+                    if wd != 0.0:
+                        wd_scale = torch.where(is_finite, 1.0 - lr_t * wd, torch.ones_like(lr_t))
+                        torch._foreach_mul_(params, wd_scale)
+                    one_minus_b1 = torch.where(is_finite, torch.full_like(lr_t, 1.0 - b1), torch.zeros_like(lr_t))
+                    b2_eff = torch.where(is_finite, torch.full_like(lr_t, b2), torch.ones_like(lr_t))
+                    one_minus_b2 = torch.where(is_finite, torch.full_like(lr_t, 1.0 - b2), torch.zeros_like(lr_t))
+
+                    # TorchTPU 2.14 compatible ops (no device-scalar `_foreach_addcmul_`/`_foreach_addcdiv_`)
+                    torch._foreach_lerp_(exp_avgs, safe_grads, one_minus_b1)
+                    torch._foreach_mul_(exp_avg_sqs, b2_eff)
+                    g_sq = torch._foreach_mul(safe_grads, safe_grads)
+                    torch._foreach_mul_(g_sq, one_minus_b2)
+                    torch._foreach_add_(exp_avg_sqs, g_sq)
+                    denom = torch._foreach_sqrt(exp_avg_sqs)
+                    torch._foreach_mul_(denom, inv_bc2_sqrt)
+                    torch._foreach_add_(denom, eps)
+                    step_upd = torch._foreach_div(exp_avgs, denom)
+                    torch._foreach_mul_(step_upd, neg_step_size)
+                    torch._foreach_add_(params, step_upd)
+
+                if ema_locs_static and ema_step_t_in is not None:
+                    ema_step_t_in.add_(fin_f)
+                    # Matches ModelEMA.current_decay(): min(decay, (1 + num_updates) / (10 + num_updates))
+                    d_t = ((1.0 + ema_step_t_in) / (10.0 + ema_step_t_in)).clamp(max=ema_decay_val)
+                    ema_w_eff = torch.where(is_finite, 1.0 - d_t, torch.zeros_like(d_t))
+                    # Read directly from `params_per_group` (exact same objects -> ZERO AOTAutograd aliasing!)
+                    ema_srcs_live = [params_per_group[gi][pi] for gi, pi in ema_locs_static]
+                    torch._foreach_lerp_(ema_dsts_in, ema_srcs_live, ema_w_eff)
+                return total_norm
+
+            @torch.no_grad()
+            def _fused_step_explicit(
+                grads_per_group: list[list[torch.Tensor]],
+                params_per_group: list[list[torch.Tensor]],
+                exp_avgs_per_group: list[list[torch.Tensor]],
+                exp_avg_sqs_per_group: list[list[torch.Tensor]],
+                ema_dsts_in: list[torch.Tensor],
+                lr_vec: torch.Tensor,
+                step_tensors: list[torch.Tensor],
+                ema_step_t_in: torch.Tensor | None,
+            ) -> torch.Tensor:
+                return _apply_adamw_ema_core(
+                    grads_per_group,
+                    params_per_group,
+                    exp_avgs_per_group,
+                    exp_avg_sqs_per_group,
+                    ema_dsts_in,
+                    lr_vec,
+                    step_tensors,
+                    ema_step_t_in,
+                    None,
+                )
+
+            @torch.no_grad()
+            def _accum_microbatch_explicit(
+                grads: tuple[torch.Tensor, ...] | list[torch.Tensor],
+                grad_bufs_in: list[torch.Tensor],
+                loss_accum_in: torch.Tensor,
+                raw_loss: torch.Tensor,
+                is_first_t: torch.Tensor,
+            ) -> None:
+                # Single HLO graph for both mb==0 (overwrites stale NaN/Inf safely) and mb>0 (accumulates).
+                for buf, g in zip(grad_bufs_in, grads, strict=True):
+                    buf.copy_(torch.where(is_first_t, g, buf + g))
+                raw_loss_f = raw_loss.to(dtype=loss_accum_in.dtype)
+                loss_accum_in.copy_(torch.where(is_first_t, raw_loss_f, loss_accum_in + raw_loss_f))
+
+            @torch.no_grad()
+            def _fused_step_with_accum_explicit(
+                last_grads: tuple[torch.Tensor, ...] | list[torch.Tensor],
+                grad_bufs_in: list[torch.Tensor],
+                loss_accum_in: torch.Tensor,
+                raw_loss: torch.Tensor,
+                is_first_t: torch.Tensor,
+                inv_accum_t: torch.Tensor,
+                params_per_group: list[list[torch.Tensor]],
+                exp_avgs_per_group: list[list[torch.Tensor]],
+                exp_avg_sqs_per_group: list[list[torch.Tensor]],
+                ema_dsts_in: list[torch.Tensor],
+                lr_vec: torch.Tensor,
+                step_tensors: list[torch.Tensor],
+                ema_step_t_in: torch.Tensor | None,
+            ) -> tuple[torch.Tensor, torch.Tensor]:
+                raw_loss_f = raw_loss.to(dtype=loss_accum_in.dtype)
+                inv_f = inv_accum_t.to(dtype=loss_accum_in.dtype)
+                eff_loss = torch.where(is_first_t, raw_loss_f, loss_accum_in + raw_loss_f) * inv_f
+                eff_grads: list[torch.Tensor] = []
+                for buf, g in zip(grad_bufs_in, last_grads, strict=True):
+                    eg = torch.where(is_first_t, g, buf + g)
+                    buf.copy_(eg)
+                    eff_grads.append(eg)
+                grads_per_group: list[list[torch.Tensor]] = []
+                offset = 0
+                for n_p, _b1, _b2, _eps, _wd in group_meta:
+                    grads_per_group.append(eff_grads[offset : offset + n_p])
+                    offset += n_p
+                total_norm = _apply_adamw_ema_core(
+                    grads_per_group,
+                    params_per_group,
+                    exp_avgs_per_group,
+                    exp_avg_sqs_per_group,
+                    ema_dsts_in,
+                    lr_vec,
+                    step_tensors,
+                    ema_step_t_in,
+                    eff_loss,
+                )
+                return total_norm, eff_loss
+
+            self._raw_step_explicit_fn = _fused_step_explicit
+            self._raw_accum_fn = _accum_microbatch_explicit
+            self._raw_step_accum_fn = _fused_step_with_accum_explicit
+
+            step_exp_c, en1, rsn1 = self._compile_callable(_fused_step_explicit)
+            accum_c, en2, rsn2 = self._compile_callable(_accum_microbatch_explicit)
+            step_acc_c, en3, rsn3 = self._compile_callable(_fused_step_with_accum_explicit)
+
+            self._step_explicit_fn = step_exp_c
+            self._accum_fn = accum_c
+            self._step_accum_fn = step_acc_c
+            self._compiled_enabled = bool(en1 and en2 and en3)
+            self._compile_reason = rsn1 if en1 else (rsn2 if not en2 else rsn3)
+            self._compiled_fn_cache[sig] = {
+                "raw_step_explicit_fn": self._raw_step_explicit_fn,
+                "step_explicit_fn": self._step_explicit_fn,
+                "raw_accum_fn": self._raw_accum_fn,
+                "accum_fn": self._accum_fn,
+                "raw_step_accum_fn": self._raw_step_accum_fn,
+                "step_accum_fn": self._step_accum_fn,
+                "compiled_enabled": self._compiled_enabled,
+                "compile_reason": self._compile_reason,
+            }
+
+        # Backward-compatible 4-arg `_raw_step_fn` wrapper for direct Dynamo explain tests
+        raw_explicit = self._raw_step_explicit_fn
+        params_pg_ref = [sp["params"] for sp in specs]
+        exp_avgs_pg_ref = [sp["exp_avgs"] for sp in specs]
+        exp_avg_sqs_pg_ref = [sp["exp_avg_sqs"] for sp in specs]
+        ema_dsts_ref = self._ema_dsts
 
         @torch.no_grad()
-        def _fused_step(
+        def _legacy_raw_step_fn(
             grads_per_group: list[list[torch.Tensor]],
             lr_tensors: list[torch.Tensor],
             step_tensors: list[torch.Tensor],
             ema_step_t: torch.Tensor | None,
         ) -> torch.Tensor:
-            all_grads: list[torch.Tensor] = []
-            for gl in grads_per_group:
-                all_grads.extend(gl)
-            norms = torch._foreach_norm(all_grads, 2.0)
-            total_norm = torch.linalg.vector_norm(torch.stack(norms), 2.0)
-            # On-device fail-closed NaN/Inf gate (0 host syncs, 0 Dynamo graph breaks):
-            # When total_norm is NaN or Inf, sanitize grads to 0 before clip scaling (never Inf * 0.0)
-            # and gate every param, exp_avg, exp_avg_sq, step_t, and EMA update to a bit-exact no-op.
-            is_finite = torch.isfinite(total_norm)
-            fin_f = is_finite.to(dtype=step_tensors[0].dtype)
-            safe_norm = torch.where(is_finite, total_norm, torch.ones_like(total_norm))
-            clip_coef = (grad_clip_val / (safe_norm + 1e-6)).clamp(max=1.0) if grad_clip_val > 0.0 else None
+            lr_vec_stacked = torch.stack(lr_tensors)
+            return raw_explicit(
+                grads_per_group,
+                params_pg_ref,
+                exp_avgs_pg_ref,
+                exp_avg_sqs_pg_ref,
+                ema_dsts_ref,
+                lr_vec_stacked,
+                step_tensors,
+                ema_step_t,
+            )
 
-            for idx, sp in enumerate(group_specs):
-                params = sp["params"]
-                raw_grads = grads_per_group[idx]
-                exp_avgs = sp["exp_avgs"]
-                exp_avg_sqs = sp["exp_avg_sqs"]
-                b1 = sp["beta1"]
-                b2 = sp["beta2"]
-                eps = sp["eps"]
-                wd = sp["weight_decay"]
-                lr_t = lr_tensors[idx]
-                st_t = step_tensors[idx]
-
-                safe_grads = [torch.where(is_finite, g, torch.zeros_like(g)) for g in raw_grads]
-                if clip_coef is not None:
-                    torch._foreach_mul_(safe_grads, clip_coef)
-
-                st_t.add_(fin_f)
-                safe_st = st_t.clamp(min=1.0)
-                bc1 = 1.0 - (b1 ** safe_st)
-                bc2 = 1.0 - (b2 ** safe_st)
-                neg_step_size = torch.where(is_finite, -(lr_t / bc1), torch.zeros_like(lr_t))
-                inv_bc2_sqrt = bc2.sqrt().reciprocal()
-
-                if wd != 0.0:
-                    wd_scale = torch.where(is_finite, 1.0 - lr_t * wd, torch.ones_like(lr_t))
-                    torch._foreach_mul_(params, wd_scale)
-                one_minus_b1 = torch.where(is_finite, torch.full_like(lr_t, 1.0 - b1), torch.zeros_like(lr_t))
-                b2_eff = torch.where(is_finite, torch.full_like(lr_t, b2), torch.ones_like(lr_t))
-                one_minus_b2 = torch.where(is_finite, torch.full_like(lr_t, 1.0 - b2), torch.zeros_like(lr_t))
-
-                torch._foreach_lerp_(exp_avgs, safe_grads, one_minus_b1)
-                torch._foreach_mul_(exp_avg_sqs, b2_eff)
-                g_sq = torch._foreach_mul(safe_grads, safe_grads)
-                torch._foreach_mul_(g_sq, one_minus_b2)
-                torch._foreach_add_(exp_avg_sqs, g_sq)
-                denom = torch._foreach_sqrt(exp_avg_sqs)
-                torch._foreach_mul_(denom, inv_bc2_sqrt)
-                torch._foreach_add_(denom, eps)
-                step_upd = torch._foreach_div(exp_avgs, denom)
-                torch._foreach_mul_(step_upd, neg_step_size)
-                torch._foreach_add_(params, step_upd)
-
-            if ema_dsts and ema_step_t is not None:
-                ema_step_t.add_(fin_f)
-                # Matches ModelEMA.current_decay(): min(decay, (1 + num_updates) / (10 + num_updates))
-                d_t = ((1.0 + ema_step_t) / (10.0 + ema_step_t)).clamp(max=ema_decay_val)
-                ema_w_eff = torch.where(is_finite, 1.0 - d_t, torch.zeros_like(d_t))
-                torch._foreach_lerp_(ema_dsts, ema_srcs, ema_w_eff)
-            return total_norm
-
-        self._raw_step_fn = _fused_step
-        if self.compile_backend == "tpu":
-            try:
-                self._step_fn = torch.compile(_fused_step, backend="tpu", dynamic=False)
-                self._compiled_enabled = True
-                self._compile_reason = "compiled_tpu"
-            except Exception as exc:
-                self._step_fn = _fused_step
-                self._compiled_enabled = False
-                self._compile_reason = f"compile_failed:{type(exc).__name__}"
-        elif self.compile_backend == "inductor":
-            try:
-                self._step_fn = torch.compile(_fused_step, mode=self.compile_mode, dynamic=False)
-                self._compiled_enabled = True
-                self._compile_reason = f"compiled_{self.compile_mode}"
-            except Exception as exc:
-                self._step_fn = _fused_step
-                self._compiled_enabled = False
-                self._compile_reason = f"compile_failed:{type(exc).__name__}"
-        else:
-            self._step_fn = _fused_step
-            self._compiled_enabled = False
-            self._compile_reason = "eager"
-
+        self._raw_step_fn = _legacy_raw_step_fn
+        self._step_fn = self._step_explicit_fn
         self._initialized = True
         return True
+
+    def _init_from_active_grads(self) -> bool:
+        """Lazily bind static active parameter lists (only params with non-None grads) on first step."""
+        return self._init_from_param_list(None)
+
+    def init_from_active_params(self, active_params: list[nn.Parameter]) -> bool:
+        """Bind static active parameter lists explicitly (used by compiled `autograd.grad` microbatch path)."""
+        if self._initialized:
+            self._assert_live_bindings()
+            return True
+        return self._init_from_param_list({id(p) for p in active_params})
+
+    def inv_accum_tensor(
+        self,
+        loss_scale: float,
+        *,
+        device: torch.device,
+        dtype: torch.dtype,
+    ) -> torch.Tensor:
+        """Return a cached static 0-d device tensor for `loss_scale` (zero per-step allocations)."""
+        key = (float(loss_scale), device, dtype)
+        t = self._inv_accum_cache.get(key)
+        if t is None:
+            t = torch.tensor(float(loss_scale), dtype=dtype, device=device)
+            self._inv_accum_cache[key] = t
+        return t
+
+    @torch.no_grad()
+    def _refresh_lr_device(self) -> torch.Tensor:
+        """Copy all param-group LRs to device via one packed H2D DMA (zero `.fill_(float)` recompiles)."""
+        assert self._lr_cpu is not None and self._lr_dev is not None
+        for idx, sp in enumerate(self._group_specs):
+            lr_val = self.optimizer.param_groups[sp["group_idx"]]["lr"]
+            self._lr_cpu[idx] = float(lr_val.item() if isinstance(lr_val, torch.Tensor) else lr_val)
+        self._lr_dev.copy_(self._lr_cpu, non_blocking=True)
+        return self._lr_dev
+
+    @torch.no_grad()
+    def current_ema_decay(self) -> float:
+        """Return current EMA decay matching `ModelEMA.current_decay()`."""
+        if self.ema is None or self._ema_step_t is None:
+            return 0.0
+        n = float(self._ema_step_t.item())
+        return float(min(self._ema_decay, (1.0 + n) / (10.0 + n)))
+
+    @torch.no_grad()
+    def sync_grads_to_params(self) -> None:
+        """Bind accumulated grad buffers to `p.grad` (zero-copy pointer assignment for health checks)."""
+        if not self._initialized:
+            return
+        for p, buf in zip(self._active_params, self._grad_bufs, strict=True):
+            p.grad = buf
+
+    @torch.no_grad()
+    def clear_param_grads(self) -> None:
+        """Clear `p.grad` references on bound active params without mutating persistent `grad_bufs`."""
+        for p in self._active_params:
+            p.grad = None
+
+    @torch.no_grad()
+    def accumulate_microbatch(
+        self,
+        grads: tuple[torch.Tensor, ...] | list[torch.Tensor],
+        raw_loss: torch.Tensor,
+        *,
+        is_first: bool,
+    ) -> None:
+        """Accumulate one non-final microbatch into persistent static `grad_bufs` & `loss_accum` (1 compiled graph)."""
+        if not self._initialized:
+            raise RuntimeError("CompiledPostBackwardStep.accumulate_microbatch called before initialization")
+        self._assert_live_bindings()
+        assert self._loss_accum is not None and self._true_t is not None and self._false_t is not None
+        is_first_t = self._true_t if is_first else self._false_t
+        self._accum_fn(grads, self._grad_bufs, self._loss_accum, raw_loss, is_first_t)
+        self._accum_active = True
+
+    @torch.no_grad()
+    def step_from_grads(
+        self,
+        last_grads: tuple[torch.Tensor, ...] | list[torch.Tensor],
+        raw_loss: torch.Tensor,
+        *,
+        is_first: bool,
+        loss_scale: float = 1.0,
+        sync_grads_to_params: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Fuse last-microbatch accumulation + clip + decoupled AdamW + EMA in 1 compiled graph (0 eager ops)."""
+        if not self._initialized:
+            raise RuntimeError("CompiledPostBackwardStep.step_from_grads called before initialization")
+        self._assert_live_bindings()
+        assert self._loss_accum is not None and self._true_t is not None and self._false_t is not None
+        is_first_t = self._true_t if is_first else self._false_t
+        inv_accum_t = self.inv_accum_tensor(
+            float(loss_scale), device=self._loss_accum.device, dtype=self._loss_accum.dtype
+        )
+        lr_vec = self._refresh_lr_device()
+        params_pg = [sp["params"] for sp in self._group_specs]
+        exp_avgs_pg = [sp["exp_avgs"] for sp in self._group_specs]
+        exp_avg_sqs_pg = [sp["exp_avg_sqs"] for sp in self._group_specs]
+        step_ts = [sp["step_t"] for sp in self._group_specs]
+        total_norm, eff_loss = self._step_accum_fn(
+            last_grads,
+            self._grad_bufs,
+            self._loss_accum,
+            raw_loss,
+            is_first_t,
+            inv_accum_t,
+            params_pg,
+            exp_avgs_pg,
+            exp_avg_sqs_pg,
+            self._ema_dsts,
+            lr_vec,
+            step_ts,
+            self._ema_step_t,
+        )
+        if sync_grads_to_params:
+            self.sync_grads_to_params()
+        self._accum_active = False
+        # Keep PyTorch LRScheduler step-order check happy (no spurious lr_scheduler-before-optimizer warning)
+        self.optimizer._opt_called = True  # type: ignore[attr-defined]
+        return total_norm, eff_loss
 
     @torch.no_grad()
     def sync_optimizer_state_steps(self) -> None:
@@ -2557,13 +2942,16 @@ class CompiledPostBackwardStep:
                     v = float(cur.item() if isinstance(cur, torch.Tensor) else cur)
                     if v > max_s:
                         max_s = v
-            sp["step_t"].fill_(max_s)
+            sp["step_t"].copy_(torch.tensor(max_s, dtype=sp["step_t"].dtype), non_blocking=True)
         if self.ema is not None and self._ema_step_t is not None:
-            self._ema_step_t.fill_(float(self.ema.num_updates))
+            self._ema_step_t.copy_(
+                torch.tensor(float(self.ema.num_updates), dtype=self._ema_step_t.dtype),
+                non_blocking=True,
+            )
 
     @torch.no_grad()
     def step(self) -> tuple[torch.Tensor, float | None] | None:
-        """Execute fused `clip + AdamW + EMA` (on-device NaN/Inf fail-closed, 0 host syncs)."""
+        """Execute fused `clip + AdamW + EMA` reading `p.grad` (on-device NaN/Inf fail-closed, 0 host syncs)."""
         if not self._initialized:
             if not self._init_from_active_grads():
                 return None
@@ -2571,7 +2959,9 @@ class CompiledPostBackwardStep:
             self._assert_live_bindings()
 
         grads_per_group: list[list[torch.Tensor]] = []
-        lr_tensors: list[torch.Tensor] = []
+        params_pg: list[list[torch.Tensor]] = []
+        exp_avgs_pg: list[list[torch.Tensor]] = []
+        exp_avg_sqs_pg: list[list[torch.Tensor]] = []
         step_tensors: list[torch.Tensor] = []
         for sp in self._group_specs:
             g_list: list[torch.Tensor] = []
@@ -2581,13 +2971,22 @@ class CompiledPostBackwardStep:
                     return None
                 g_list.append(p.grad)
             grads_per_group.append(g_list)
-            lr_val = self.optimizer.param_groups[sp["group_idx"]]["lr"]
-            lr_float = float(lr_val.item() if isinstance(lr_val, torch.Tensor) else lr_val)
-            sp["lr_t"].fill_(lr_float)
-            lr_tensors.append(sp["lr_t"])
+            params_pg.append(sp["params"])
+            exp_avgs_pg.append(sp["exp_avgs"])
+            exp_avg_sqs_pg.append(sp["exp_avg_sqs"])
             step_tensors.append(sp["step_t"])
 
-        total_norm = self._step_fn(grads_per_group, lr_tensors, step_tensors, self._ema_step_t)
+        lr_vec = self._refresh_lr_device()
+        total_norm = self._step_explicit_fn(
+            grads_per_group,
+            params_pg,
+            exp_avgs_pg,
+            exp_avg_sqs_pg,
+            self._ema_dsts,
+            lr_vec,
+            step_tensors,
+            self._ema_step_t,
+        )
         # Keep PyTorch LRScheduler step-order check happy (no spurious lr_scheduler-before-optimizer warning)
         self.optimizer._opt_called = True  # type: ignore[attr-defined]
         return total_norm, None
@@ -2848,21 +3247,29 @@ def stage1_v2_train_step(
     Supports micro-batch gradient accumulation via `zero_grad`, `step_optimizer`, and `loss_scale`.
     """
     model.train()
-    if zero_grad:
-        optimizer.zero_grad(set_to_none=True)
     dev_t = audio if audio is not None else (feats if feats is not None else feats_u8)
     assert dev_t is not None, "Either audio or (feats/feats_u8, aux_stats) must be supplied"
     dev_type = _amp_dev_type(dev_t)
     is_xla = dev_type == "xla"
     use_amp = amp_dtype is not None and dev_type in ("cuda", "tpu", "xla")
 
+    has_compiled_fwd = (
+        compiled_step_module is not None
+        and aux_stats is not None
+        and (feats is not None or (feats_u8 is not None and feats_lo_sc is not None))
+    )
+    use_compiled_accum = (
+        post_bwd_step is not None
+        and has_compiled_fwd
+        and (zero_grad or post_bwd_step.accum_active)
+    )
+    if zero_grad and not use_compiled_accum:
+        optimizer.zero_grad(set_to_none=True)
+
     metrics: dict[str, Any] = {}
     with torch.amp.autocast(device_type=dev_type, dtype=amp_dtype or torch.bfloat16, enabled=use_amp):
-        if (
-            compiled_step_module is not None
-            and aux_stats is not None
-            and (feats is not None or (feats_u8 is not None and feats_lo_sc is not None))
-        ):
+        if has_compiled_fwd:
+            assert compiled_step_module is not None and aux_stats is not None
             if feats is not None:
                 loss = compiled_step_module(
                     feats,
@@ -2906,6 +3313,92 @@ def stage1_v2_train_step(
             assert audio is not None
             out = model(audio, return_teacher=True, include_cf=False)
             loss, metrics = criterion(out, targets, return_metrics=return_metrics)
+
+    # Compiled full-step / microbatch-accumulation fast path:
+    # Replaces eager `zero_grad` + `loss * scale` + `AccumulateGrad` (`aten::add_` x N_params x ga)
+    # + eager warmup/log fallback with compiled `autograd.grad` + compiled `grad_accum` + compiled `post_bwd`.
+    if use_compiled_accum and post_bwd_step is not None and loss.requires_grad:
+        inv_accum_t = post_bwd_step.inv_accum_tensor(
+            float(loss_scale), device=loss.device, dtype=loss.dtype
+        )
+        if not post_bwd_step.has_active_params:
+            all_opt_params = [p for g in optimizer.param_groups for p in g["params"]]
+            raw_grads = torch.autograd.grad(
+                loss, all_opt_params, grad_outputs=inv_accum_t, allow_unused=True
+            )
+            active_ps: list[nn.Parameter] = []
+            active_gs: list[torch.Tensor] = []
+            for p, g in zip(all_opt_params, raw_grads, strict=True):
+                if g is not None:
+                    active_ps.append(p)
+                    active_gs.append(g)
+            if active_ps and post_bwd_step.init_from_active_params(active_ps):
+                # Always pass a `tuple` (matching `torch.autograd.grad` return type) so Dynamo never recompiles
+                # between `mb=0` (probe) and `mb=1` (steady-state)!
+                grads_tuple: tuple[torch.Tensor, ...] = tuple(active_gs)
+            else:
+                grads_tuple = ()
+        else:
+            grads_tuple = torch.autograd.grad(
+                loss,
+                post_bwd_step.active_params,
+                grad_outputs=inv_accum_t,
+                allow_unused=False,
+            )
+
+        if post_bwd_step.has_active_params and grads_tuple:
+            step_loss_t = loss.detach()
+            if not step_optimizer:
+                post_bwd_step.accumulate_microbatch(grads_tuple, step_loss_t, is_first=zero_grad)
+                if is_xla:
+                    xla_sync()
+                if not return_metrics:
+                    metrics["_loss_tensor"] = step_loss_t
+                return metrics
+
+            need_host_check = bool(return_metrics or error_if_nonfinite)
+            total_norm, eff_loss_t = post_bwd_step.step_from_grads(
+                grads_tuple,
+                step_loss_t,
+                is_first=zero_grad,
+                loss_scale=float(loss_scale),
+                sync_grads_to_params=need_host_check,
+            )
+            if need_host_check:
+                loss_val = float(eff_loss_t.item())
+                gn_val = float(total_norm.item())
+                if return_metrics:
+                    metrics["loss_total"] = loss_val
+                    metrics["grad_norm"] = gn_val
+                if not (math.isfinite(loss_val) and math.isfinite(gn_val)):
+                    # Compiled graph already gated all params, moments, step_t, and EMA to a bit-exact no-op!
+                    metrics["skipped_nonfinite_step"] = True
+                    if error_if_nonfinite:
+                        raise RuntimeError(
+                            f"Non-finite Stage-1 step aborted before optimizer.step(): loss={loss_val}, grad_norm={gn_val}"
+                        )
+                    if not return_metrics:
+                        metrics["_loss_tensor"] = eff_loss_t
+                    return metrics
+                if scheduler is not None:
+                    _step_scheduler_device_safe(scheduler, optimizer, is_xla=is_xla)
+                if return_metrics and ema is not None:
+                    metrics["ema_decay"] = float(post_bwd_step.current_ema_decay())
+                if is_xla:
+                    xla_sync()
+                if not return_metrics:
+                    metrics["_loss_tensor"] = eff_loss_t
+                return metrics
+
+            if scheduler is not None:
+                _step_scheduler_device_safe(scheduler, optimizer, is_xla=is_xla)
+            if is_xla:
+                xla_sync()
+            metrics["_loss_tensor"] = eff_loss_t
+            return metrics
+
+    if zero_grad and use_compiled_accum:
+        optimizer.zero_grad(set_to_none=True)
 
     bwd_loss = loss * float(loss_scale) if float(loss_scale) != 1.0 else loss
     bwd_loss.backward()
