@@ -4825,6 +4825,7 @@ def fit_stage1_teacher_whitener(
     per_slot: bool = False,
     max_fit_samples: int = 32_768,
     loudness_norm_mask: np.ndarray | None = None,
+    loudness_subtract_non_norm_only: bool | None = None,
     seed: int = 7,
 ) -> TeacherWhitener | TeacherZCAWhitener:
     """Fit train-split-only teacher whitener STRICTLY on `train_indices` ONLY (zero val leakage!).
@@ -4886,6 +4887,11 @@ def fit_stage1_teacher_whitener(
     else:
         whitener = TeacherWhitener(drop_pc1=drop_pc1)
 
+    if loudness_norm_mask is None and hasattr(shard_index, "get_loudness_norm_mask"):
+        auto_nm = np.asarray(shard_index.get_loudness_norm_mask(train_indices), dtype=bool)
+        if auto_nm.ndim == 1 and auto_nm.shape[0] == len(train_indices) and bool(np.any(auto_nm)):
+            loudness_norm_mask = auto_nm
+
     for k in keys:
         if k not in available_keys:
             continue
@@ -4915,7 +4921,14 @@ def fit_stage1_teacher_whitener(
                         f"loudness_norm_mask length {nm.shape} must match train_indices ({len(train_indices)}) "
                         f"or fit_ids ({len(fit_ids)})"
                     )
-            whitener.fit_key(k, arr, valid_mask=vm, loudness=train_mix_db, loudness_norm_mask=fit_norm_mask)
+            whitener.fit_key(
+                k,
+                arr,
+                valid_mask=vm,
+                loudness=train_mix_db,
+                loudness_norm_mask=fit_norm_mask,
+                loudness_subtract_non_norm_only=loudness_subtract_non_norm_only,
+            )
         else:
             whitener.fit_key(k, arr, valid_mask=vm)
     return whitener
@@ -4926,12 +4939,15 @@ def apply_teacher_whitener_torch(
     whitener: TeacherWhitener | TeacherZCAWhitener | None,
     *,
     device_cache: dict[tuple[str, str], Any] | None = None,
+    loudness_norm_mask: torch.Tensor | None = None,
 ) -> dict[str, torch.Tensor]:
     """Apply train-fitted `TeacherWhitener` or `TeacherZCAWhitener` to target tensors on GPU/CPU."""
     if whitener is None or not whitener.stats:
         return targets
     if isinstance(whitener, TeacherZCAWhitener):
-        return whitener.apply_to_targets_torch(targets, device_cache=device_cache)
+        return whitener.apply_to_targets_torch(
+            targets, device_cache=device_cache, loudness_norm_mask=loudness_norm_mask
+        )
     out = dict(targets)
     for k, st in whitener.stats.items():
         if k not in out or out[k] is None:
@@ -4965,6 +4981,25 @@ def apply_teacher_whitener_torch(
 # ---------------------------------------------------------------------------
 
 
+def _is_loudness_normalized_pack(
+    pack: str,
+    *,
+    shard_meta: dict[str, Any] | None = None,
+    shard_path: Path | None = None,
+) -> bool:
+    """Identify loudness-normalized teacher rows (e.g. Wave-4 `normalize_teacher_loudness=True`)."""
+    if isinstance(shard_meta, dict) and "normalize_teacher_loudness" in shard_meta:
+        return bool(shard_meta["normalize_teacher_loudness"])
+    p_low = str(pack or "").strip().lower()
+    if p_low.startswith(("wave4", "w4_", "w4-")) or "wave4" in p_low:
+        return True
+    if p_low.startswith(("wave3", "w3_", "w3-")):
+        return False
+    if shard_path is not None and "wave4" in str(shard_path.parent).lower():
+        return True
+    return False
+
+
 class Wave3TeacherShardIndex:
     """Memory-efficient loader over compact `fp16` `teacher_shard_*.npz` files (single or multi-pack dirs)."""
 
@@ -4982,16 +5017,34 @@ class Wave3TeacherShardIndex:
                 raise FileNotFoundError(f"No teacher_shard_*.npz files found in {d}")
             self.shard_paths.extend(found)
         self._shards = [load_teacher_shard(p) for p in self.shard_paths]
+        self._shard_metas: list[dict[str, Any] | None] = []
+        for p in self.shard_paths:
+            mp = p.with_suffix(".json")
+            meta_obj: dict[str, Any] | None = None
+            if mp.is_file():
+                try:
+                    loaded_m = json.loads(mp.read_text(encoding="utf-8"))
+                    if isinstance(loaded_m, dict):
+                        meta_obj = loaded_m
+                except Exception:
+                    meta_obj = None
+            self._shard_metas.append(meta_obj)
         self.array_keys: list[str] = [
-            k for k in self._shards[0].keys() if k not in ("track_ids", "stems", "packs")
+            k for k in self._shards[0].keys() if k not in ("track_ids", "stems", "packs", "loudness_norm_mask")
         ]
         self.stems: list[str] = []
         self.track_ids: list[str] = []
+        self.packs: list[str] = []
+        norm_flags: list[bool] = []
         self._offsets: list[tuple[int, int]] = []
         seen_stems: set[str] = set()
         self.n_duplicate_stems_skipped = 0
         for s_idx, sd in enumerate(self._shards):
             n = len(sd["stems"])
+            s_packs = sd.get("packs")
+            s_norm = sd.get("loudness_norm_mask")
+            s_meta = self._shard_metas[s_idx]
+            s_path = self.shard_paths[s_idx]
             for local_i in range(n):
                 st = str(sd["stems"][local_i])
                 if st in seen_stems:
@@ -5001,18 +5054,38 @@ class Wave3TeacherShardIndex:
                 self._offsets.append((s_idx, local_i))
                 self.stems.append(st)
                 self.track_ids.append(str(sd["track_ids"][local_i]))
+                pack_str = str(s_packs[local_i]) if s_packs is not None else ""
+                self.packs.append(pack_str)
+                if s_norm is not None:
+                    is_norm = bool(s_norm[local_i])
+                else:
+                    is_norm = _is_loudness_normalized_pack(pack_str, shard_meta=s_meta, shard_path=s_path)
+                norm_flags.append(is_norm)
+        self.loudness_norm_mask: np.ndarray = np.asarray(norm_flags, dtype=np.bool_)
 
     def __len__(self) -> int:
         return len(self._offsets)
 
+    def get_loudness_norm_mask(self, indices: Sequence[int] | np.ndarray | None = None) -> np.ndarray:
+        """Return boolean mask (`True` = loudness-normalized e.g. Wave-4; `False` = raw Wave-3)."""
+        if indices is None:
+            return self.loudness_norm_mask.copy()
+        idx_arr = np.asarray(indices, dtype=np.int64)
+        return self.loudness_norm_mask[idx_arr].copy()
+
     def gather_numpy(self, key: str, indices: np.ndarray | list[int]) -> np.ndarray:
         """Gather a single teacher array across shards as a contiguous numpy array."""
+        if key == "loudness_norm_mask":
+            return self.get_loudness_norm_mask(indices)
+        if key == "packs":
+            return np.asarray([self.packs[int(i)] for i in indices], dtype="U32")
         arrs = [self._shards[self._offsets[int(i)][0]][key][self._offsets[int(i)][1]] for i in indices]
         return np.stack(arrs, axis=0)
 
     def fetch_item_tensors(self, index: int) -> dict[str, torch.Tensor]:
         """Fetch one track's teacher targets as CPU tensors for multi-process `DataLoader`."""
-        s_idx, local_i = self._offsets[int(index)]
+        idx_i = int(index)
+        s_idx, local_i = self._offsets[idx_i]
         sd = self._shards[s_idx]
         out: dict[str, torch.Tensor] = {}
         for k in self.array_keys:
@@ -5021,6 +5094,7 @@ class Wave3TeacherShardIndex:
                 out[k] = torch.from_numpy(np.array(v, dtype=np.bool_, copy=True))
             else:
                 out[k] = torch.from_numpy(np.array(v, dtype=np.float32, copy=True))
+        out["loudness_norm_mask"] = torch.tensor(bool(self.loudness_norm_mask[idx_i]), dtype=torch.bool)
         return out
 
     def fetch_targets(self, indices: np.ndarray | list[int], device: torch.device) -> dict[str, torch.Tensor]:
@@ -5033,6 +5107,9 @@ class Wave3TeacherShardIndex:
                 out[k] = torch.from_numpy(stacked).to(device=device, dtype=torch.bool, non_blocking=True)
             else:
                 out[k] = torch.from_numpy(stacked.astype(np.float32)).to(device=device, non_blocking=True)
+        out["loudness_norm_mask"] = torch.from_numpy(self.loudness_norm_mask[idx_list].copy()).to(
+            device=device, dtype=torch.bool, non_blocking=True
+        )
         return out
 
 
@@ -7635,6 +7712,12 @@ def run_production_training(
             whitener_path: Path | None = None
             whitener_extra: dict[str, Any] = {}
             if tcfg.use_teacher_whitener:
+                s1_train_loud_norm_mask = (
+                    shard_index.get_loudness_norm_mask(train_s1_indices)
+                    if hasattr(shard_index, "get_loudness_norm_mask")
+                    else None
+                )
+                n_train_loud_norm = int(np.sum(s1_train_loud_norm_mask)) if s1_train_loud_norm_mask is not None else 0
                 if ckpt_whitener is not None:
                     whitener = ckpt_whitener
                 else:
@@ -7654,6 +7737,7 @@ def run_production_training(
                         zca_eps_ratio=tcfg.whitener_zca_eps_ratio,
                         zca_power=tcfg.whitener_zca_power,
                         per_slot=tcfg.whitener_per_slot,
+                        loudness_norm_mask=(s1_train_loud_norm_mask if n_train_loud_norm > 0 else None),
                         seed=tcfg.seed,
                     )
                 whitener_path = whitener.save(work_d / "stage1_teacher_whitener.npz")
@@ -7669,6 +7753,7 @@ def run_production_training(
                     "teacher_whitener_drop_pc1": bool(whitener.drop_pc1),
                     "n_train_s1": len(train_s1_indices),
                     "n_val_s1": len(val_s1_indices),
+                    "n_train_loudness_normalized": n_train_loud_norm,
                 }
                 whitener_info = {
                     "enabled": True,
@@ -7680,6 +7765,7 @@ def run_production_training(
                     "path": str(whitener_path),
                     "n_train_fit": len(train_s1_indices),
                     "n_val_held_out": len(val_s1_indices),
+                    "n_train_loudness_normalized": n_train_loud_norm,
                 }
                 if tcfg.push_checkpoints_to_hf:
                     _enqueue_hf_push(whitener_path)

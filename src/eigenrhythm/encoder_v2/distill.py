@@ -325,7 +325,7 @@ class TeacherZCAWhitener:
         loud_flat: np.ndarray | None,
         *,
         norm_flat: np.ndarray | None = None,
-        subtract_non_norm_only: bool = False,
+        subtract_non_norm_only: bool | None = None,
     ) -> tuple[dict[str, np.ndarray], dict[str, float]]:
         D = int(safe.shape[-1])
         valid_idx = np.nonzero(fin)[0]
@@ -388,8 +388,15 @@ class TeacherZCAWhitener:
                         except np.linalg.LinAlgError:
                             loud_w = b / (b_norm * b_norm)
                         loud_b = b
-                        # Apply oblique projection on train embeddings before ZCA fit
-                        if subtract_non_norm_only and non_norm_sub is not None:
+                        # Apply oblique projection on train embeddings before ZCA fit.
+                        # Default to subtracting ONLY on non-normalized rows when `norm_flat` is supplied so
+                        # already-normalized tracks (e.g. Wave-4) never contaminate ZCA covariance.
+                        sub_non_norm = (
+                            (norm_flat is not None)
+                            if subtract_non_norm_only is None
+                            else bool(subtract_non_norm_only)
+                        )
+                        if sub_non_norm and non_norm_sub is not None:
                             xc_nn = xc[non_norm_sub]
                             xc[non_norm_sub] = xc_nn - np.outer(xc_nn @ loud_w, loud_b)
                         else:
@@ -461,15 +468,16 @@ class TeacherZCAWhitener:
         valid_mask: np.ndarray | None = None,
         loudness: np.ndarray | None = None,
         loudness_norm_mask: np.ndarray | None = None,
-        loudness_subtract_non_norm_only: bool = False,
+        loudness_subtract_non_norm_only: bool | None = None,
     ) -> dict[str, float]:
         """Fit whitening + optional oblique loudness projection for `key` strictly on train rows.
 
         When `loudness_norm_mask` is supplied (boolean array where `True` marks loudness-normalized
         tracks such as Wave-4 and `False` marks raw-loudness tracks such as Wave-3), the loudness PC
-        is estimated strictly on non-normalized (`~loudness_norm_mask`) rows so normalized subsets
-        never dilute or domain-shift the loudness direction. Exact backward compatibility is preserved
-        when `loudness_norm_mask is None`.
+        is estimated strictly on non-normalized (`~loudness_norm_mask`) rows and by default
+        (`loudness_subtract_non_norm_only=None -> True`) subtracted ONLY on non-normalized rows
+        before ZCA covariance estimation so normalized subsets never dilute the loudness slope or
+        contaminate ZCA covariance. Exact backward compatibility is preserved when `loudness_norm_mask is None`.
         """
         x = np.asarray(train_vecs, dtype=np.float64)
         D = int(x.shape[-1])
@@ -521,7 +529,7 @@ class TeacherZCAWhitener:
                     (N,),
                     l_col,
                     norm_flat=nm_col,
-                    subtract_non_norm_only=bool(loudness_subtract_non_norm_only),
+                    subtract_non_norm_only=loudness_subtract_non_norm_only,
                 )
                 mus[s_i] = st_s["mean"]
                 pc1s[s_i] = st_s["pc1"]
@@ -570,7 +578,7 @@ class TeacherZCAWhitener:
             prefix_shape,
             loud_flat,
             norm_flat=norm_flat,
-            subtract_non_norm_only=bool(loudness_subtract_non_norm_only),
+            subtract_non_norm_only=loudness_subtract_non_norm_only,
         )
         self.stats[key] = st
         return rep
@@ -667,11 +675,10 @@ class TeacherZCAWhitener:
         if ct["has_loud"]:
             loud_sub = torch.sum(y * ct["loud_w"], dim=-1, keepdim=True) * ct["loud_b"]
             if loudness_norm_mask is not None:
-                nm_t = loudness_norm_mask.to(device=dev, dtype=torch.bool)
-                prefix_shape = x.shape[:-1]
-                if nm_t.ndim == 1 and len(prefix_shape) > 1 and nm_t.shape[0] == prefix_shape[0]:
-                    nm_t = nm_t.reshape((prefix_shape[0],) + (1,) * (len(prefix_shape) - 1))
-                apply_loud = (~nm_t.expand(prefix_shape)).unsqueeze(-1)
+                nm_t = loudness_norm_mask.to(device=dev) != 0
+                if nm_t.ndim == 1 and x.ndim > 2:
+                    nm_t = nm_t.reshape((x.shape[0],) + (1,) * (x.ndim - 2))
+                apply_loud = (~nm_t).unsqueeze(-1)
                 y = torch.where(apply_loud, y - loud_sub, y)
             else:
                 y = y - loud_sub
@@ -692,14 +699,18 @@ class TeacherZCAWhitener:
         targets: dict[str, torch.Tensor],
         *,
         device_cache: dict[tuple[str, str], dict[str, torch.Tensor]] | None = None,
+        loudness_norm_mask: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
         """Apply train-fitted whitening to all matching keys in a Stage-1 target dict."""
         if not self.stats:
             return targets
         out = dict(targets)
+        nm = loudness_norm_mask if loudness_norm_mask is not None else out.get("loudness_norm_mask")
         for k in self.stats:
             if k in out and out[k] is not None:
-                out[k] = self.transform_tensor(k, out[k], normalize=True, device_cache=device_cache)
+                out[k] = self.transform_tensor(
+                    k, out[k], normalize=True, device_cache=device_cache, loudness_norm_mask=nm
+                )
         return out
 
     def save(self, path: str | Path) -> Path:
@@ -3228,10 +3239,15 @@ class CompiledTeacherWhitener(nn.Module):
                 }
             )
 
-    def forward(self, targets: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+    def forward(
+        self,
+        targets: dict[str, torch.Tensor],
+        loudness_norm_mask: torch.Tensor | None = None,
+    ) -> dict[str, torch.Tensor]:
         if not self._specs:
             return targets
         out = dict(targets)
+        nm = loudness_norm_mask if loudness_norm_mask is not None else out.get("loudness_norm_mask")
         for sp in self._specs:
             k = sp["key"]
             t_in = out.get(k)
@@ -3247,7 +3263,15 @@ class CompiledTeacherWhitener(nn.Module):
             if sp["has_loud"]:
                 lw = getattr(self, f"_lw_{idx}")
                 lb = getattr(self, f"_lb_{idx}")
-                y = y - torch.sum(y * lw, dim=-1, keepdim=True) * lb
+                loud_sub = torch.sum(y * lw, dim=-1, keepdim=True) * lb
+                if nm is not None:
+                    nm_b = nm.to(device=y.device) != 0
+                    if nm_b.ndim == 1 and y.ndim > 2:
+                        nm_b = nm_b.reshape((y.shape[0],) + (1,) * (y.ndim - 2))
+                    apply_loud = (~nm_b).unsqueeze(-1)
+                    y = torch.where(apply_loud, y - loud_sub, y)
+                else:
+                    y = y - loud_sub
             if sp["has_pc1"]:
                 pc1 = getattr(self, f"_pc1_{idx}")
                 y = y - torch.sum(y * pc1, dim=-1, keepdim=True) * pc1

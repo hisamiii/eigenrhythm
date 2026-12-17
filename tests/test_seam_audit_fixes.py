@@ -620,6 +620,178 @@ def test_high9_loudness_norm_mask_prevents_dilution_and_domain_shift():
     assert float(np.max(np.abs(out_np_none - out_pt_none))) < 1e-5
 
 
+def test_high9_end_to_end_shard_fit_batch_whitening_and_compiled_zero_breaks(tmp_path: Path):
+    """End-to-end H9 test: Wave-3 raw + Wave-4 normalized shards -> fit -> CompiledTeacherWhitener (0 Dynamo breaks)."""
+    from eigenrhythm.encoder_v2.distill import CompiledTeacherWhitener
+    from scripts.w3_teacher_worker import save_teacher_shard
+    from scripts.w3_train_worker import (
+        Wave3TeacherShardIndex,
+        apply_teacher_whitener_torch,
+        fit_stage1_teacher_whitener,
+    )
+
+    rng = np.random.default_rng(2026)
+    n_raw, n_norm, D, K = 320, 320, 24, 4
+
+    v_loud = np.zeros(D, dtype=np.float64)
+    v_loud[0] = 1.0
+    v_genre = np.zeros(D, dtype=np.float64)
+    v_genre[1] = 1.0
+
+    # Wave-3 raw tracks: variable mix_db coupled with genre (realistic mastering-loudness correlation!)
+    g_raw = rng.normal(0.0, 1.0, size=n_raw)
+    l_raw = -14.0 + 3.0 * g_raw + rng.normal(0.0, 2.5, size=n_raw)
+    x_raw = (
+        rng.normal(0.0, 0.35, size=(n_raw, D))
+        + np.outer(l_raw + 14.0, 0.40 * v_loud)
+        + np.outer(g_raw, 1.20 * v_genre)
+    )
+    omar_raw = np.repeat(x_raw[:, None, :], K, axis=1) + rng.normal(0.0, 0.1, size=(n_raw, K, D))
+    dyn_raw = np.zeros((n_raw, 16), dtype=np.float32)
+    dyn_raw[:, 8] = l_raw.astype(np.float32)
+
+    # Wave-4 normalized tracks: loudness-normalized audio (no loudness component in teacher embedding),
+    # shifted mean along v_genre and constant mix_db=-16 dB (or independent mix_db in dynamics)
+    g_norm = rng.normal(2.5, 1.0, size=n_norm)
+    l_norm = np.full(n_norm, -16.0, dtype=np.float64)
+    x_norm = rng.normal(0.0, 0.35, size=(n_norm, D)) + np.outer(g_norm, 1.20 * v_genre)
+    omar_norm = np.repeat(x_norm[:, None, :], K, axis=1) + rng.normal(0.0, 0.1, size=(n_norm, K, D))
+    dyn_norm = np.zeros((n_norm, 16), dtype=np.float32)
+    dyn_norm[:, 8] = l_norm.astype(np.float32)
+
+    w3_dir = tmp_path / "wave3_v2_teachers"
+    w4_dir = tmp_path / "wave4_v2_teachers"
+    save_teacher_shard(
+        w3_dir,
+        0,
+        track_ids=[f"w3_{i:04d}" for i in range(n_raw)],
+        stems=[f"w3_s_{i:04d}" for i in range(n_raw)],
+        packs=["wave3_pack"] * n_raw,
+        embeddings={"mulan": x_raw.astype(np.float32), "omar_mix_k": omar_raw.astype(np.float32), "dynamics": dyn_raw},
+        masks={
+            "valid_mulan": np.ones(n_raw, dtype=bool),
+            "valid_omar_mix": np.ones(n_raw, dtype=bool),
+            "valid_dynamics": np.ones(n_raw, dtype=bool),
+        },
+        compress=False,
+    )
+    save_teacher_shard(
+        w4_dir,
+        0,
+        track_ids=[f"w4_{i:04d}" for i in range(n_norm)],
+        stems=[f"w4_s_{i:04d}" for i in range(n_norm)],
+        packs=["wave4_expansion"] * n_norm,
+        embeddings={"mulan": x_norm.astype(np.float32), "omar_mix_k": omar_norm.astype(np.float32), "dynamics": dyn_norm},
+        masks={
+            "valid_mulan": np.ones(n_norm, dtype=bool),
+            "valid_omar_mix": np.ones(n_norm, dtype=bool),
+            "valid_dynamics": np.ones(n_norm, dtype=bool),
+        },
+        compress=False,
+    )
+
+    idx = Wave3TeacherShardIndex([w3_dir, w4_dir])
+    assert len(idx) == n_raw + n_norm
+    assert idx.packs[:n_raw] == ["wave3_pack"] * n_raw
+    assert idx.packs[n_raw:] == ["wave4_expansion"] * n_norm
+    assert np.all(~idx.loudness_norm_mask[:n_raw])
+    assert np.all(idx.loudness_norm_mask[n_raw:])
+
+    # Dataloader item + batch fetch both expose per-sample bool `loudness_norm_mask`
+    item_raw = idx.fetch_item_tensors(0)
+    item_norm = idx.fetch_item_tensors(n_raw)
+    assert item_raw["loudness_norm_mask"].dtype == torch.bool and bool(item_raw["loudness_norm_mask"].item()) is False
+    assert item_norm["loudness_norm_mask"].dtype == torch.bool and bool(item_norm["loudness_norm_mask"].item()) is True
+
+    train_ids = list(range(len(idx)))
+    # 1. Fit via production `fit_stage1_teacher_whitener` (auto-derives `loudness_norm_mask` + defaults `subtract_non_norm_only=True`)
+    w_default = fit_stage1_teacher_whitener(
+        idx,
+        train_ids,
+        keys=("mulan", "omar_mix_k"),
+        drop_pc1=False,
+        whitener_mode="zca",
+        remove_loudness_pc=True,
+        seed=7,
+    )
+    assert isinstance(w_default, TeacherZCAWhitener)
+
+    # Compare against mutant `loudness_subtract_non_norm_only=False` (contaminates ZCA covariance on normalized tracks!)
+    w_mutant_sub_all = fit_stage1_teacher_whitener(
+        idx,
+        train_ids,
+        keys=("mulan", "omar_mix_k"),
+        drop_pc1=False,
+        whitener_mode="zca",
+        remove_loudness_pc=True,
+        loudness_subtract_non_norm_only=False,
+        seed=7,
+    )
+    assert isinstance(w_mutant_sub_all, TeacherZCAWhitener)
+
+    # Verify loudness-PC is recovered cleanly on raw Wave-3 tracks (not corrupted by Wave-4 mean shift)
+    b_fit = w_default.stats["mulan"]["loud_b"]
+    # Compare raw-only loudness projection vs Wave-4 normalized preservation:
+    # Wave-4 tracks have NO loudness signal along dim 0, only genre along dim 1; subtracting oblique loudness
+    # from Wave-4 during fit (`w_mutant_sub_all`) contaminates ZCA covariance between dim 0 and dim 1!
+    zca_def = w_default.stats["mulan"]["zca_mat"]
+    zca_mut = w_mutant_sub_all.stats["mulan"]["zca_mat"]
+    assert abs(float(zca_def[0, 1])) < abs(float(zca_mut[0, 1])), (
+        f"Expected subtract_non_norm_only=True to reduce dim0-dim1 ZCA covariance contamination "
+        f"(got default={zca_def[0, 1]:.4f}, mutant={zca_mut[0, 1]:.4f})"
+    )
+
+    # Check Wave-4 normalized tracks skip oblique loudness subtraction during batch whitening
+    batch_all = idx.fetch_targets(train_ids, torch.device("cpu"))
+    cw = CompiledTeacherWhitener(w_default)
+    out_eager = apply_teacher_whitener_torch(batch_all, w_default)
+    out_comp = cw(batch_all)
+    out_comp_explicit_float = cw(
+        {k: v for k, v in batch_all.items() if k != "loudness_norm_mask"},
+        loudness_norm_mask=batch_all["loudness_norm_mask"].float(),
+    )
+
+    for k in ("mulan", "omar_mix_k"):
+        # Exact parity across numpy, eager torch, CompiledTeacherWhitener (dict bool & explicit float mask)
+        out_np = w_default.transform_key(
+            k,
+            batch_all[k].numpy(),
+            normalize=True,
+            loudness_norm_mask=idx.loudness_norm_mask,
+        )
+        assert float(np.max(np.abs(out_eager[k].numpy() - out_np))) < 1e-5
+        assert float(torch.max(torch.abs(out_comp[k] - out_eager[k])).item()) < 1e-5
+        assert float(torch.max(torch.abs(out_comp_explicit_float[k] - out_eager[k])).item()) < 1e-5
+
+    # On Wave-4 normalized rows, output MUST differ from erroneously subtracting loudness (proving skip is active)
+    out_no_mask_mutant = cw({k: v for k, v in batch_all.items() if k != "loudness_norm_mask"})
+    w4_diff = float(torch.max(torch.abs(out_comp["mulan"][n_raw:] - out_no_mask_mutant["mulan"][n_raw:])).item())
+    w3_diff = float(torch.max(torch.abs(out_comp["mulan"][:n_raw] - out_no_mask_mutant["mulan"][:n_raw])).item())
+    assert w3_diff < 1e-6, "Raw Wave-3 rows must still apply oblique loudness removal"
+    assert w4_diff > 1e-2, f"Normalized Wave-4 rows must skip oblique loudness removal (diff={w4_diff})"
+
+    # On Wave-4 normalized rows, genre signal along dim 1 remains strongly correlated and NOT leaked into dim 0
+    w4_out = out_comp["mulan"][n_raw:].numpy()
+    corr_w4_genre_dim1 = abs(float(np.corrcoef(w4_out[:, 1], g_norm)[0, 1]))
+    corr_w4_genre_dim0 = abs(float(np.corrcoef(w4_out[:, 0], g_norm)[0, 1]))
+    assert corr_w4_genre_dim1 > 0.70, f"Wave-4 genre signal degraded: {corr_w4_genre_dim1:.4f}"
+    assert corr_w4_genre_dim0 < 0.20, f"Wave-4 genre leaked into loudness dim0: {corr_w4_genre_dim0:.4f}"
+    assert abs(float(b_fit[0])) > 0.25
+
+    # 2. Verify ZERO Dynamo graph breaks on CompiledTeacherWhitener (both with mask and without mask!)
+    torch._dynamo.reset()
+    sample_b = idx.fetch_targets([0, 1, n_raw, n_raw + 1], torch.device("cpu"))
+    exp_with_mask = torch._dynamo.explain(cw)(sample_b)
+    assert exp_with_mask.graph_break_count == 0, f"Dynamo breaks with mask: {exp_with_mask.break_reasons}"
+    assert exp_with_mask.graph_count == 1
+
+    sample_no_mask = {k: v for k, v in sample_b.items() if k != "loudness_norm_mask"}
+    torch._dynamo.reset()
+    exp_no_mask = torch._dynamo.explain(cw)(sample_no_mask)
+    assert exp_no_mask.graph_break_count == 0, f"Dynamo breaks without mask: {exp_no_mask.break_reasons}"
+    assert exp_no_mask.graph_count == 1
+
+
 # ---------------------------------------------------------------------------
 # M1: _val_s2_selection_key NaN tiebreaker & fail-closed val_mrr
 # ---------------------------------------------------------------------------
