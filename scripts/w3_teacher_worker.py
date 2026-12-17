@@ -39,7 +39,6 @@ import re
 import sys
 import tarfile
 import time
-import unicodedata
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
@@ -52,11 +51,16 @@ _REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(_REPO_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT / "src"))
 
-from eigenrhythm.textnorm import (  # noqa: E402
-    collapse_artist_key_safe,
-    expand_cjk_romaji_aliases,
-    extract_leakage_artist_tokens,
-    norm_title_nfkd,
+from eigenrhythm.harvest.leakage_gate import (  # noqa: E402
+    ZeroLeakageViolationError as ZeroLeakageViolationError,
+    _extract_platform_artist_id as _extract_platform_artist_id,
+    _extract_platform_track_id as _extract_platform_track_id,
+    _extract_row_artist_candidates as _extract_row_artist_candidates,
+    _row_blocklist_reason as _row_blocklist_reason,
+    assert_zero_eval_overlap as assert_zero_eval_overlap,
+    collapse_artist_text as collapse_artist_text,
+    load_blocklist_sets as load_blocklist_sets,
+    normalize_text_nfkd as normalize_text_nfkd,
 )
 
 log = logging.getLogger("w3_teacher_worker")
@@ -77,94 +81,6 @@ OMAR_GROUPS: tuple[tuple[int, int], ...] = ((0, 7), (8, 15), (16, 23))
 MERT_GROUPS: tuple[tuple[int, int], ...] = ((0, 7), (8, 15), (16, 23))
 
 
-class ZeroLeakageViolationError(RuntimeError):
-    """Raised on startup if ANY union track overlaps held-out eval blocklists."""
-
-
-# ---------------------------------------------------------------------------
-# 1. Text Normalization, Fail-Closed Blocklists & Zero-Leakage Union Loader
-# ---------------------------------------------------------------------------
-
-_LIGATURE_TABLE = str.maketrans({
-    "œ": "oe",
-    "Œ": "oe",
-    "æ": "ae",
-    "Æ": "ae",
-    "ß": "ss",
-    "ø": "o",
-    "Ø": "o",
-    "ł": "l",
-    "Ł": "l",
-    "đ": "d",
-    "Đ": "d",
-})
-_NON_WORD_RE = re.compile(r"[^\w]+", re.UNICODE)
-_SPACE_RE = re.compile(r"\s+")
-
-
-def normalize_text_nfkd(text: str | None) -> str:
-    """NFKD + ligature folding consistent with `#577` blocklist hygiene (preserving kana dakuten)."""
-    if not text:
-        return ""
-    s = unicodedata.normalize("NFKC", str(text).strip()).translate(_LIGATURE_TABLE)
-    out_chars: list[str] = []
-    for ch in s:
-        cp = ord(ch)
-        if 0x3040 <= cp <= 0x30FF:
-            out_chars.append(ch)
-            continue
-        decomp = unicodedata.normalize("NFKD", ch)
-        out_chars.append(
-            "".join(
-                c for c in decomp
-                if unicodedata.category(c) != "Mn" or c in ("\u3099", "\u309a")
-            )
-        )
-    s = unicodedata.normalize("NFKC", "".join(out_chars)).lower()
-    s = _NON_WORD_RE.sub(" ", s)
-    return _SPACE_RE.sub(" ", s).strip()
-
-
-def collapse_artist_text(norm_artist: str) -> str:
-    """Space/punctuation-collapsed artist key allowing >=3-char ASCII exact matches (e.g. `i am`/`iam`, `t n t`/`tnt`)."""
-    return collapse_artist_key_safe(norm_artist)
-
-
-def _extract_row_artist_candidates(row: dict[str, Any]) -> set[str]:
-    """Extract all zero-leakage artist tokens from raw/norm artist, raw/norm title, and `artist_tokens`."""
-    candidates: set[str] = set()
-    araw = row.get("artist_raw")
-    anorm = row.get("norm_artist")
-    traw = row.get("title_raw")
-    tnorm = row.get("norm_title")
-
-    for a_src in (araw, anorm):
-        if a_src:
-            na = normalize_text_nfkd(str(a_src))
-            if na:
-                candidates.add(na)
-            for tok in extract_leakage_artist_tokens(str(a_src), str(traw or tnorm or "")):
-                ntok = normalize_text_nfkd(tok)
-                if ntok:
-                    candidates.add(ntok)
-    if traw or tnorm:
-        for tok in extract_leakage_artist_tokens(None, str(traw or tnorm)):
-            ntok = normalize_text_nfkd(tok)
-            if ntok:
-                candidates.add(ntok)
-    for tok in row.get("artist_tokens") or ():
-        if tok:
-            ntok = normalize_text_nfkd(str(tok))
-            if ntok:
-                candidates.add(ntok)
-            for al in expand_cjk_romaji_aliases(str(tok)):
-                nal = normalize_text_nfkd(al)
-                if nal:
-                    candidates.add(nal)
-    candidates.discard("")
-    return candidates
-
-
 def _iter_jsonl(path: Path) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     with open(path, encoding="utf-8") as f:
@@ -173,156 +89,6 @@ def _iter_jsonl(path: Path) -> list[dict[str, Any]]:
             if line:
                 rows.append(json.loads(line))
     return rows
-
-
-def load_blocklist_sets(
-    blocklist_paths: list[str | Path],
-) -> dict[str, set[str]]:
-    """Fail-closed loader for eval exclusion sets (`wave3_blocklist.json` & `wave3_vocal_boost_blocklist.json`).
-
-    Raises `FileNotFoundError` immediately if ANY requested blocklist file is missing.
-    """
-    if not blocklist_paths:
-        raise FileNotFoundError("Zero-leakage blocklist_paths cannot be empty")
-    resolved: list[Path] = []
-    missing: list[str] = []
-    for bp in blocklist_paths:
-        p = Path(bp)
-        if not p.is_file():
-            missing.append(str(p))
-        else:
-            resolved.append(p)
-    if missing:
-        raise FileNotFoundError(
-            f"FAIL-CLOSED: required eval blocklist file(s) missing: {missing}"
-        )
-
-    artists: set[str] = set()
-    artists_collapsed: set[str] = set()
-    artist_titles: set[str] = set()
-    art_mbids: set[str] = set()
-    rec_mbids: set[str] = set()
-    deezer_ids: set[str] = set()
-    itunes_ids: set[str] = set()
-
-    for p in resolved:
-        doc = json.loads(p.read_text(encoding="utf-8"))
-        for key in (
-            "audio_blocked_artists",
-            "blocked_artists",
-            "p6_held_r6_artists",
-            "ug1k_catalog_artists",
-        ):
-            for a in doc.get(key, []):
-                if not a:
-                    continue
-                raw_a = str(a)
-                na = normalize_text_nfkd(raw_a)
-                toks = {na} if na else set()
-                for t in extract_leakage_artist_tokens(raw_a):
-                    nt = normalize_text_nfkd(t)
-                    if nt:
-                        toks.add(nt)
-                for t in toks:
-                    artists.add(t)
-                    ca = collapse_artist_text(t)
-                    if ca:
-                        artists_collapsed.add(ca)
-        for ca in doc.get("blocked_artists_collapsed", []):
-            if ca:
-                cs = collapse_artist_text(normalize_text_nfkd(str(ca)))
-                if cs:
-                    artists_collapsed.add(cs)
-                artists_collapsed.add(str(ca).strip().lower())
-        for key in (
-            "audio_blocked_artist_titles",
-            "blocked_artist_titles",
-            "p6_held_r6_artist_titles",
-            "ug1k_catalog_artist_titles",
-        ):
-            for at in doc.get(key, []):
-                s = str(at)
-                if "|||" in s:
-                    a, t = s.split("|||", 1)
-                    artist_titles.add(f"{normalize_text_nfkd(a)}|||{normalize_text_nfkd(t)}")
-                else:
-                    artist_titles.add(normalize_text_nfkd(s))
-        for key in ("audio_blocked_art_mbids", "blocked_artist_mbids"):
-            for m in doc.get(key, []):
-                if m:
-                    art_mbids.add(str(m).strip().lower())
-        for key in ("audio_blocked_rec_mbids", "blocked_recording_mbids"):
-            for m in doc.get(key, []):
-                if m:
-                    rec_mbids.add(str(m).strip().lower())
-        for did in doc.get("blocked_deezer_artist_ids", []):
-            if did is not None:
-                deezer_ids.add(str(did).strip())
-        for iid in doc.get("blocked_itunes_artist_ids", []):
-            if iid is not None:
-                itunes_ids.add(str(iid).strip())
-
-    return {
-        "artists": artists,
-        "artists_collapsed": artists_collapsed,
-        "artist_titles": artist_titles,
-        "art_mbids": art_mbids,
-        "rec_mbids": rec_mbids,
-        "deezer_ids": deezer_ids,
-        "itunes_ids": itunes_ids,
-    }
-
-
-def _extract_platform_artist_id(row: dict[str, Any], field: str, prefix: str) -> str | None:
-    val = row.get(field)
-    if val is not None and str(val).strip():
-        return str(val).strip()
-    aid = str(row.get("artist_id") or "").strip()
-    if aid.startswith(prefix):
-        rest = aid[len(prefix) :].strip()
-        if rest:
-            return rest
-    return None
-
-
-def _row_blocklist_reason(
-    row: dict[str, Any],
-    bl: dict[str, set[str]],
-    *,
-    strict_collapsed: bool = True,
-) -> str | None:
-    cand_artists = _extract_row_artist_candidates(row)
-    cand_titles = {
-        t
-        for t in (
-            normalize_text_nfkd(row.get("norm_title", "")),
-            normalize_text_nfkd(norm_title_nfkd(row.get("title_raw", ""))),
-        )
-        if t
-    }
-    for ca_tok in cand_artists:
-        if ca_tok in bl["artists"]:
-            return f"blocked_artist:{ca_tok}"
-        if strict_collapsed:
-            ca = collapse_artist_text(ca_tok)
-            if ca and ca in bl["artists_collapsed"]:
-                return f"blocked_artist_collapsed:{ca}"
-        for nt in cand_titles:
-            if f"{ca_tok}|||{nt}" in bl["artist_titles"]:
-                return f"blocked_artist_title:{ca_tok}|||{nt}"
-    for amb in [row.get("artist_mbid")] + list(row.get("artist_mbids") or []):
-        if amb and str(amb).strip().lower() in bl["art_mbids"]:
-            return f"blocked_artist_mbid:{amb}"
-    rmb = row.get("recording_mbid")
-    if rmb and str(rmb).strip().lower() in bl["rec_mbids"]:
-        return f"blocked_recording_mbid:{rmb}"
-    did = _extract_platform_artist_id(row, "deezer_artist_id", "deezer_artist:")
-    if did is not None and did in bl["deezer_ids"]:
-        return f"blocked_deezer_artist_id:{did}"
-    iid = _extract_platform_artist_id(row, "itunes_artist_id", "itunes_artist:")
-    if iid is not None and iid in bl["itunes_ids"]:
-        return f"blocked_itunes_artist_id:{iid}"
-    return None
 
 
 def build_wave3_union_manifest(
@@ -415,50 +181,6 @@ def build_wave3_union_manifest(
         "n_union_total": len(union),
     }
     return union, summary
-
-
-def assert_zero_eval_overlap(
-    union_rows: list[dict[str, Any]],
-    blocklist_paths: list[str | Path],
-    *,
-    strict_collapsed: bool = True,
-) -> dict[str, Any]:
-    """Startup fail-closed gate: assert 0 overlap across exact, NFKD, collapsed, MBID, & artist IDs.
-
-    Raises `FileNotFoundError` if ANY requested blocklist is missing, and
-    `ZeroLeakageViolationError` immediately if ANY overlap is detected.
-    """
-    bl = load_blocklist_sets(list(blocklist_paths))
-    hits: list[dict[str, str]] = []
-
-    for row in union_rows:
-        reason = _row_blocklist_reason(row, bl, strict_collapsed=strict_collapsed)
-        if reason is not None:
-            hits.append({
-                "stem": str(row.get("stem", "")),
-                "track_id": str(row.get("track_id", "")),
-                "pack": str(row.get("pack", "")),
-                "reason": reason,
-            })
-            if len(hits) >= 20:
-                break
-
-    if hits:
-        sample = "; ".join(f"{h['stem']}({h['reason']})" for h in hits[:5])
-        raise ZeroLeakageViolationError(
-            f"ZERO-LEAKAGE ABORT: detected >= {len(hits)} eval-blocklist overlaps in Wave 3 union! Examples: {sample}"
-        )
-
-    return {
-        "passed": True,
-        "n_checked": len(union_rows),
-        "n_overlaps": 0,
-        "strict_collapsed": bool(strict_collapsed),
-        "blocklist_files": [str(Path(p)) for p in blocklist_paths],
-        "n_blocked_artists": len(bl["artists"]),
-        "n_blocked_artists_collapsed": len(bl["artists_collapsed"]),
-        "n_blocked_artist_titles": len(bl["artist_titles"]),
-    }
 
 
 def ensure_local_metadata_file(

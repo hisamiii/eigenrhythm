@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
 import sys
 from pathlib import Path
@@ -30,7 +31,7 @@ from eigenrhythm.harvest.wave4 import (
     verify_and_export_wave4_pack,
     verify_manifest_zero_overlap,
 )
-from scripts.w3_teacher_worker import ZeroLeakageViolationError
+from eigenrhythm.harvest.leakage_gate import ZeroLeakageViolationError, strip_ensemble_suffixes
 from scripts.w3_train_worker import DiskFrontendMmapCache
 
 
@@ -62,34 +63,40 @@ def _synth_music_stereo(
 
 
 def _make_synthetic_eval_data_dir(tmp_path: Path) -> Path:
-    """Create tiny synthetic bench_p6, ug1k, and personal library.db SQLite fixtures."""
+    """Create tiny synthetic bench_p6, ug1k, personal library.db, and MTT fixtures."""
     (tmp_path / "bench_p6").mkdir(parents=True)
     (tmp_path / "bench_underground_1k").mkdir(parents=True)
+    (tmp_path / "academic_suite" / "mtt").mkdir(parents=True)
 
     with sqlite3.connect(tmp_path / "bench_p6/corpus.sqlite") as con:
         con.execute(
             "CREATE TABLE catalog_tracks (artist TEXT, norm_artist TEXT, title TEXT, norm_title TEXT, "
-            "artist_mbid TEXT, recording_mbid TEXT, deezer_artist_id INTEGER)"
+            "artist_mbid TEXT, recording_mbid TEXT, deezer_artist_id INTEGER, deezer_track_id INTEGER)"
         )
         con.executemany(
-            "INSERT INTO catalog_tracks VALUES (?,?,?,?,?,?,?)",
+            "INSERT INTO catalog_tracks VALUES (?,?,?,?,?,?,?,?)",
             [
-                ("Beck", "beck", "Loser", "loser", "11111111-1111-1111-1111-111111111111", "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", 777001),
-                ("OFFICIAL HIGE DANDISM", "official hige dandism", "Pretender", "pretender", "", "", 777002),
-                ("I Am", "i am", "Shadow", "shadow", "", "", None),
+                ("Beck", "beck", "Loser", "loser", "11111111-1111-1111-1111-111111111111", "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", 777001, 5550001),
+                ("OFFICIAL HIGE DANDISM", "official hige dandism", "Pretender", "pretender", "", "", 777002, 5550002),
+                ("I Am", "i am", "Shadow", "shadow", "", "", None, None),
+                ("Penguin Cafe Orchestra", "penguin cafe orchestra", "Telephone and Rubber Band", "telephone and rubber band", "", "", None, None),
+                ("The Band", "the band", "The Weight", "the weight", "", "", None, None),
             ],
         )
 
     with sqlite3.connect(tmp_path / "bench_underground_1k/corpus.sqlite") as con:
         con.execute(
             "CREATE TABLE catalog_tracks (artist TEXT, norm_artist TEXT, title TEXT, norm_title TEXT, "
-            "artist_mbid TEXT, recording_mbid TEXT, deezer_artist_id INTEGER)"
+            "artist_mbid TEXT, recording_mbid TEXT, deezer_artist_id INTEGER, deezer_track_id INTEGER, itunes_track_id INTEGER)"
         )
         con.executemany(
-            "INSERT INTO catalog_tracks VALUES (?,?,?,?,?,?,?)",
+            "INSERT INTO catalog_tracks VALUES (?,?,?,?,?,?,?,?,?)",
             [
-                ("Aphex Twin", "aphex twin", "Xtal", "xtal", "22222222-2222-2222-2222-222222222222", "", 580),
-                ("スピッツ", "スピッツ", "チェリー", "チェリー", "", "", None),
+                ("Aphex Twin", "aphex twin", "Xtal", "xtal", "22222222-2222-2222-2222-222222222222", "", 580, 6660001, 99887766),
+                ("スピッツ", "スピッツ", "チェリー", "チェリー", "", "", None, None, None),
+                ("Bill Laurance", "bill laurance", "The Good Things", "the good things", "", "", 5832768, 822134512, None),
+                ("Yaron Herman Trio", "yaron herman trio", "No Surprises", "no surprises", "", "", 162182, 42386841, None),
+                ("Mame Khan", "mame khan", "Chaudhary", "chaudhary", "", "", 3575621, 3156725211, None),
             ],
         )
 
@@ -98,6 +105,15 @@ def _make_synthetic_eval_data_dir(tmp_path: Path) -> Path:
         con.execute("INSERT INTO tracks VALUES ('t+pazolite', 't+pazolite', 'Oshama Scramble')")
         con.execute("CREATE TABLE candidates (artist TEXT, title TEXT, link TEXT, query TEXT)")
         con.execute("INSERT INTO candidates VALUES ('Camellia', 'Ghost', 'https://cametek.bandcamp.com/track/ghost', '')")
+        con.execute("CREATE TABLE listenbrainz_listens (artist TEXT, title TEXT, recording_mbid TEXT)")
+        con.execute(
+            "INSERT INTO listenbrainz_listens VALUES ('LB Eval Artist', 'LB Song', 'bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb')"
+        )
+
+    (tmp_path / "academic_suite/mtt/clip_info_final.csv").write_text(
+        "clip_id\tartist\ttitle\n1\tMTT Eval Artist\tMTT Piece\n",
+        encoding="utf-8",
+    )
 
     return tmp_path
 
@@ -127,6 +143,18 @@ def test_zero_leakage_blocklist_mutants_and_fail_closed(tmp_path: Path) -> None:
     assert bl.block_reason("Clean Name", "Clean Title", itunes_artist_id=999888) is not None
     assert bl.block_reason("Clean Name", "Clean Title", artist_mbid="11111111-1111-1111-1111-111111111111") is not None
     assert bl.block_reason("Clean Name", "Clean Title", recording_mbid="aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa") is not None
+    # listenbrainz_listens.recording_mbid from library.db MUST be blocked
+    assert bl.block_reason("Clean Name", "Clean Title", recording_mbid="bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb") is not None
+    # Exact deezer_track_id & itunes_track_id from ug1k/p6 MUST be blocked
+    assert bl.block_reason("Jubin Nautiyal", "Chaudhary", track_id="deezer:3156725211") is not None
+    assert bl.block_reason("Unrelated Name", "Unrelated Title", track_id="itunes:99887766") is not None
+    assert bl.block_reason("Unrelated Name", "Unrelated Title", track_id="deezer:5550001") is not None
+    # Bidirectional ensemble-suffix matching MUST block both directions without over-blocking stopwords
+    assert bl.block_reason("Bill Laurance Trio", "Madeleine") is not None
+    assert bl.block_reason("Yaron Herman", "Different Song") is not None
+    assert bl.block_reason("Penguin Cafe", "Another Piece") is not None
+    assert strip_ensemble_suffixes("the band") == ""
+    assert bl.block_reason("The Midnight", "Sunset") is None
 
     # 2-hop CJK romaji & normalized-separator mutants MUST be caught identically at harvest time
     bl.blocked_artists.update({"chocho", "coast"})
@@ -146,12 +174,79 @@ def test_zero_leakage_blocklist_mutants_and_fail_closed(tmp_path: Path) -> None:
     assert rep["zero_artist_overlap"] == 0
     assert rep["zero_track_overlap"] == 0
 
+    # Canonical artist cluster propagation: sibling track of an artist whose other track collides
+    # on ug1k deezer_track_id=3156725211 MUST ALSO be flagged via canonicalize_entity_artist_ids!
+    cluster_rows = [
+        {"track_id": "deezer:3156725211", "artist_raw": "Jubin Nautiyal", "primary_artist": "jubin nautiyal", "deezer_artist_id": 8419888, "title_raw": "Chaudhary"},
+        {"track_id": "deezer:3180008251", "artist_raw": "Jubin Nautiyal", "primary_artist": "jubin nautiyal", "deezer_artist_id": 8419888, "title_raw": "Humnava Mere"},
+    ]
+    cluster_rep = verify_manifest_zero_overlap(cluster_rows, blocklist=bl, fail_closed=False)
+    assert cluster_rep["ok"] is False
+    assert cluster_rep["zero_track_overlap"] == 1
+    assert cluster_rep["zero_artist_overlap"] == 1
+    assert "blocked_canonical_artist_cluster:" in cluster_rep["sample_artist_overlaps"][0]["reason"]
+
     # Injecting a single leaked row MUST raise ZeroLeakageViolationError (fail closed!)
     leaked_rows = clean_rows + [
         {"track_id": "deezer:999", "artist_raw": "Other Artist", "title_raw": "Song (t+pazolite Remix)"},
     ]
     with pytest.raises(ZeroLeakageViolationError):
         verify_manifest_zero_overlap(leaked_rows, blocklist=bl, fail_closed=True)
+
+
+def test_fail_closed_missing_dbs_wave3_keys_and_no_script_inversion(tmp_path: Path) -> None:
+    """Empty data_dir, missing/malformed Wave-3 blocklists, and missing wave4_blocklist.json MUST fail closed."""
+    empty_dir = tmp_path / "empty_data"
+    empty_dir.mkdir()
+    with pytest.raises(FileNotFoundError):
+        Wave4Blocklist.build_from_data_dir(empty_dir, include_wave3_blocklist_json=False)
+    with pytest.raises(FileNotFoundError):
+        verify_manifest_zero_overlap([], data_dir=empty_dir, fail_closed=True)
+
+    # Missing Wave-3 blocklist JSON when include_wave3_blocklist_json=True MUST fail closed
+    ddir = _make_synthetic_eval_data_dir(tmp_path / "partial_data")
+    with pytest.raises(FileNotFoundError):
+        Wave4Blocklist.build_from_data_dir(ddir, include_wave3_blocklist_json=True)
+
+    # Valid Wave-3 JSON with audio_blocked_art_mbids, audio_blocked_rec_mbids, ug1k_catalog_artist_titles
+    (ddir / "wave3_vocal_boost").mkdir(parents=True)
+    (ddir / "wave3_dataprep").mkdir(parents=True)
+    (ddir / "wave3_vocal_boost/mb_cjk_aliases_cache.json").write_text("{}", encoding="utf-8")
+    (ddir / "wave3_vocal_boost/wave3_vocal_boost_blocklist.json").write_text("{}", encoding="utf-8")
+    (ddir / "wave3_dataprep/wave3_blocklist.json").write_text(
+        json.dumps(
+            {
+                "audio_blocked_art_mbids": ["cccccccc-cccc-cccc-cccc-cccccccccccc"],
+                "audio_blocked_rec_mbids": ["dddddddd-dddd-dddd-dddd-dddddddddddd"],
+                "ug1k_catalog_artist_titles": ["ug1k pair artist|||secret song"],
+            }
+        ),
+        encoding="utf-8",
+    )
+    bl_w3 = Wave4Blocklist.build_from_data_dir(ddir, include_wave3_blocklist_json=True)
+    assert bl_w3.block_reason("Clean", "Title", artist_mbid="cccccccc-cccc-cccc-cccc-cccccccccccc") is not None
+    assert bl_w3.block_reason("Clean", "Title", recording_mbid="dddddddd-dddd-dddd-dddd-dddddddddddd") is not None
+    assert bl_w3.block_reason("UG1K Pair Artist", "Secret Song") is not None
+
+    # Malformed Wave-3 JSON MUST fail closed
+    (ddir / "wave3_dataprep/wave3_blocklist.json").write_text("{not-valid-json", encoding="utf-8")
+    with pytest.raises(RuntimeError):
+        Wave4Blocklist.build_from_data_dir(ddir, include_wave3_blocklist_json=True)
+
+    # verify_and_export_wave4_pack MUST fail closed if wave4_blocklist.json is missing
+    out_missing_bl = tmp_path / "out_missing_bl"
+    db_empty = HarvestStateDB(out_missing_bl / "harvest_state.sqlite")
+    try:
+        with pytest.raises(FileNotFoundError):
+            verify_and_export_wave4_pack(out_missing_bl, db_empty, blocklist=bl_w3)
+    finally:
+        db_empty.close()
+
+    # Verify src/eigenrhythm/harvest/wave4.py has ZERO `scripts.` imports or `sys.path` mutations
+    wave4_src = (_REPO_ROOT / "src/eigenrhythm/harvest/wave4.py").read_text(encoding="utf-8")
+    assert "from scripts." not in wave4_src
+    assert "import scripts." not in wave4_src
+    assert "sys.path" not in wave4_src
 
 
 # ---------------------------------------------------------------------------
@@ -349,34 +444,70 @@ def test_pack_writer_resume_and_disk_frontend_cache_compat(tmp_path: Path) -> No
     assert ver["leakage_check"]["zero_artist_overlap"] == 0
     assert ver["leakage_check"]["zero_track_overlap"] == 0
     assert ver["feats_u8_min_cosine"] > 0.9995
-    # Inject a blocked track into the pack and verify prune_blocked_tracks removes it atomically
-    # from .tar shards, feats_u8 bins, and SQLite while preserving feats_u8 cosine parity.
-    writer3 = Wave4PackWriter(out_dir, db, tracks_per_shard=2, contiguous_energy_bands=True, min_free_disk_bytes=1024)
-    pcm_leak = _synth_music_stereo(16.0, rms_dbfs=-13.0, seed=77)
-    clip_leak, err_leak = process_and_verify_pcm(pcm_leak, contiguous_energy_bands=True)
-    assert err_leak is None and clip_leak is not None
-    writer3.add_verified(
+    # Duplicate track_id/stem guard: re-adding an existing track_id MUST NOT desync slot_idx or binary sizes
+    writer_dup = Wave4PackWriter(out_dir, db, tracks_per_shard=2, contiguous_energy_bands=True, min_free_disk_bytes=1024)
+    writer_dup.add_verified(
         {
-            "track_id": "deezer:9999",
-            "stem": "dz_9999",
+            "track_id": "deezer:100",
+            "stem": "dz_100",
             "source": "deezer_preview",
             "source_tier": "deezer_taste_graph_direct",
             "genre_bucket": "electronic",
-            "artist_raw": "Beck",
-            "title_raw": "Leaked Track",
-            "album": "Leak",
+            "artist_raw": "Clean Artist 0",
+            "title_raw": "Track 0",
+            "album": "Album",
         },
-        clip_leak,
+        clip4,
     )
+    writer_dup.close()
+    assert db.packed_count() == 4
+    assert db.next_slot_idx() == 4
+    assert cache._is_complete_on_disk(expected_keys, expected_contiguous_bands=True) is True
+
+    # Inject blocked tracks (direct + canonical-cluster sibling) and verify prune_blocked_tracks
+    # atomically removes ALL of them from .tar, feats_u8, SQLite, frontend_meta.json, AND wave4_manifest.jsonl!
+    writer3 = Wave4PackWriter(out_dir, db, tracks_per_shard=4, contiguous_energy_bands=True, min_free_disk_bytes=1024)
+    for tid, stem, art, tit, seed in (
+        ("deezer:3156725211", "dz_3156725211", "Jubin Nautiyal", "Chaudhary", 77),
+        ("deezer:3180008251", "dz_3180008251", "Jubin Nautiyal", "Humnava Mere", 78),
+        ("deezer:822134542", "dz_822134542", "Bill Laurance Trio", "Madeleine", 79),
+    ):
+        pcm_leak = _synth_music_stereo(16.0, rms_dbfs=-13.0, seed=seed)
+        clip_leak, err_leak = process_and_verify_pcm(pcm_leak, contiguous_energy_bands=True)
+        assert err_leak is None and clip_leak is not None
+        writer3.add_verified(
+            {
+                "track_id": tid,
+                "stem": stem,
+                "source": "deezer_preview",
+                "source_tier": "deezer_taste_graph_direct",
+                "genre_bucket": "electronic",
+                "artist_raw": art,
+                "title_raw": tit,
+                "deezer_artist_id": 8419888 if art == "Jubin Nautiyal" else 80095752,
+                "album": "Leak",
+            },
+            clip_leak,
+        )
     writer3.close()
-    assert db.packed_count() == 5
+    assert db.packed_count() == 7
 
     prune_rep = prune_blocked_tracks(out_dir, db, data_dir=ddir, blocklist=bl, contiguous_energy_bands=True)
-    assert prune_rep["n_before"] == 5
-    assert prune_rep["n_pruned"] == 1
+    assert prune_rep["n_before"] == 7
+    assert prune_rep["n_pruned"] == 3
     assert prune_rep["n_after"] == 4
+    assert prune_rep["manifest_refreshed"] is True
     assert db.packed_count() == 4
     assert cache._is_complete_on_disk(expected_keys, expected_contiguous_bands=True) is True
+    # Confirm wave4_manifest.jsonl was refreshed directly by prune_blocked_tracks (before verify!)
+    manifest_lines = [
+        json.loads(line)
+        for line in (out_dir / "wave4_manifest.jsonl").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert len(manifest_lines) == 4
+    assert [m["slot_idx"] for m in manifest_lines] == [0, 1, 2, 3]
+    assert [m["stem"] for m in manifest_lines] == expected_keys
 
     ver_after_prune = verify_and_export_wave4_pack(out_dir, db, data_dir=ddir, blocklist=bl, spot_check_n=4)
     assert ver_after_prune["ok"] is True

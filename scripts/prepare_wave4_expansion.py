@@ -479,6 +479,7 @@ class Wave4Harvester:
         bl_reason = self.blocklist.block_reason(
             artist_raw,
             title_raw,
+            track_id=tid,
             artist_mbid=cand.get("artist_mbid"),
             recording_mbid=cand.get("recording_mbid"),
             deezer_artist_id=cand.get("deezer_artist_id"),

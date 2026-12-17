@@ -5,8 +5,8 @@ Single-source-of-truth invariants:
   - Acoustic frontend imported from `eigenrhythm.encoder_v1.frontend` (`extract_stft_features_numpy`,
     `contiguous_energy_bands=True` matching `EncoderV2BaseConfig.v22_base()`).
   - Entity artist canonicalization imported from `eigenrhythm.bench.fast_eval`.
-  - DSP hygiene & 64-bit shift-invariant audio fingerprinting imported from `scripts.clean_wave3_data`.
-  - Zero-leakage error type & overlap gate aligned with `scripts.w3_teacher_worker`.
+  - DSP hygiene & 64-bit shift-invariant audio fingerprinting imported from `eigenrhythm.audio.hygiene`.
+  - Zero-leakage error type & overlap gate imported from `eigenrhythm.harvest.leakage_gate`.
   - All external SQLite datasets (`bench_p6`, `bench_underground_1k`, `library.db`) opened strictly
     read-only (`?mode=ro`); never mutates existing `data/wave3*`, `library.db`, or `corpus.sqlite`.
   - Raw loudness is preserved inside stored `.opus` shards (`dynamics[:, 8] == mix_db` contract),
@@ -16,6 +16,7 @@ Single-source-of-truth invariants:
 
 from __future__ import annotations
 
+import contextlib
 import csv
 import hashlib
 import io
@@ -27,7 +28,6 @@ import re
 import shutil
 import sqlite3
 import subprocess
-import sys
 import tarfile
 import tempfile
 import threading
@@ -40,12 +40,28 @@ from typing import Any, Iterable, Sequence
 import numpy as np
 import soundfile as sf
 
-from eigenrhythm.bench.fast_eval import canonicalize_entity_artist_ids, load_fast_pack
+from eigenrhythm.audio.hygiene import (
+    GENERIC_PLACEHOLDER_TITLES,
+    AudioHygieneConfig,
+    _fp_pigeonhole_keys,
+    analyze_pcm_dsp,
+    compute_clip_seek_offsets,
+    compute_compact_fingerprint,
+)
+from eigenrhythm.bench.fast_eval import canonicalize_entity_artist_ids
 from eigenrhythm.encoder_v1.frontend import (
     CHUNK_SAMPLES,
     HOP_LENGTH,
     SAMPLE_RATE,
     extract_stft_features_numpy,
+)
+from eigenrhythm.harvest.leakage_gate import (
+    ZeroLeakageViolationError,
+    _extract_platform_track_id,
+    _row_blocklist_reason,
+    assert_zero_eval_overlap,
+    load_blocklist_sets,
+    strip_ensemble_suffixes,
 )
 from eigenrhythm.textnorm import (
     collapse_artist_key_safe,
@@ -60,25 +76,6 @@ from eigenrhythm.textnorm import (
 )
 
 log = logging.getLogger(__name__)
-
-_REPO_ROOT = Path(__file__).resolve().parents[3]
-if str(_REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(_REPO_ROOT))
-
-from scripts.clean_wave3_data import (  # noqa: E402
-    GENERIC_PLACEHOLDER_TITLES,
-    AudioHygieneConfig,
-    _fp_pigeonhole_keys,
-    analyze_pcm_dsp,
-    compute_clip_seek_offsets,
-    compute_compact_fingerprint,
-)
-from scripts.w3_teacher_worker import (  # noqa: E402
-    ZeroLeakageViolationError,
-    _row_blocklist_reason,
-    assert_zero_eval_overlap,
-    load_blocklist_sets,
-)
 
 # ---------------------------------------------------------------------------
 # Constants & Configuration
@@ -318,24 +315,31 @@ class Wave4Blocklist:
 
     blocked_artists: set[str] = field(default_factory=set)
     blocked_artists_collapsed: set[str] = field(default_factory=set)
+    blocked_ensemble_bases: set[str] = field(default_factory=set)
     blocked_artist_titles: set[str] = field(default_factory=set)  # "norm_artist|||norm_title"
     blocked_artist_mbids: set[str] = field(default_factory=set)
     blocked_recording_mbids: set[str] = field(default_factory=set)
     blocked_deezer_artist_ids: set[int] = field(default_factory=set)
     blocked_itunes_artist_ids: set[int] = field(default_factory=set)
+    blocked_deezer_track_ids: set[int] = field(default_factory=set)
+    blocked_itunes_track_ids: set[int] = field(default_factory=set)
 
     # Granular source sets for exact zero-overlap reporting
     p6_artists: set[str] = field(default_factory=set)
     p6_artist_titles: set[str] = field(default_factory=set)
+    p6_deezer_track_ids: set[int] = field(default_factory=set)
     ug1k_artists: set[str] = field(default_factory=set)
     ug1k_artist_titles: set[str] = field(default_factory=set)
+    ug1k_deezer_track_ids: set[int] = field(default_factory=set)
+    ug1k_itunes_track_ids: set[int] = field(default_factory=set)
     personal_artists: set[str] = field(default_factory=set)
     personal_artist_titles: set[str] = field(default_factory=set)
     mtt_artists: set[str] = field(default_factory=set)
     mtt_artist_titles: set[str] = field(default_factory=set)
 
-    # Extra alias clusters loaded from mb_cjk_aliases_cache.json
+    # Extra alias clusters loaded from mb_cjk_aliases_cache.json & canonical entity clusters
     cjk_aliases_loaded: int = 0
+    eval_canonical_clusters: int = 0
     built_utc: str = ""
     _tok_cache: dict[str, frozenset[str]] = field(default_factory=dict, repr=False, compare=False)
 
@@ -363,6 +367,9 @@ class Wave4Blocklist:
                 ck = collapse_artist_key_safe(tok)
                 if ck:
                     self.blocked_artists_collapsed.add(ck)
+                eb = strip_ensemble_suffixes(tok)
+                if eb:
+                    self.blocked_ensemble_bases.add(eb)
             if bucket_artists is not None:
                 bucket_artists.add(tok)
         if title_raw:
@@ -384,15 +391,17 @@ class Wave4Blocklist:
             else:
                 self.blocked_artist_mbids.add(s)
 
-    def _add_int_id(self, val: Any, target: set[int]) -> None:
+    def _add_int_id(self, val: Any, target: set[int]) -> int | None:
         if val is None or val == "":
-            return
+            return None
         try:
             iv = int(val)
             if iv > 0:
                 target.add(iv)
+                return iv
         except (TypeError, ValueError):
             pass
+        return None
 
     @classmethod
     def build_from_data_dir(
@@ -400,250 +409,326 @@ class Wave4Blocklist:
         data_dir: str | Path,
         *,
         include_wave3_blocklist_json: bool = True,
+        require_mtt: bool = True,
     ) -> Wave4Blocklist:
-        """Build strict zero-leakage blocklist directly from read-only primary DBs (+ optional Wave-3 union)."""
+        """Build strict zero-leakage blocklist directly from read-only primary DBs (+ optional Wave-3 union).
+
+        Fails CLOSED (`FileNotFoundError` / `RuntimeError`) if any required eval DB or blocklist file
+        is missing, unreadable, malformed, or yields zero blocked artists.
+        """
         ddir = Path(data_dir)
+        p6_db = ddir / "bench_p6" / "corpus.sqlite"
+        ug1k_db = ddir / "bench_underground_1k" / "corpus.sqlite"
+        lib_db = ddir / "library.db"
+        mtt_csv = ddir / "academic_suite" / "mtt" / "clip_info_final.csv"
+
+        missing_req: list[str] = []
+        for req_p in (p6_db, ug1k_db, lib_db):
+            if not req_p.is_file():
+                missing_req.append(str(req_p))
+        if require_mtt and not mtt_csv.is_file():
+            missing_req.append(str(mtt_csv))
+        if missing_req:
+            raise FileNotFoundError(
+                f"FAIL-CLOSED: required eval leakage DB/file(s) missing: {missing_req}"
+            )
+
         bl = cls(built_utc=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
 
-        # 1. bench_p6/corpus.sqlite (STRICT ?mode=ro)
-        p6_db = ddir / "bench_p6" / "corpus.sqlite"
-        if p6_db.is_file():
-            with connect_sqlite_ro(p6_db) as con:
-                tables = _safe_table_names(con)
-                if "catalog_tracks" in tables:
-                    cols = _safe_table_columns(con, "catalog_tracks")
-                    q_cols = [
-                        c
-                        for c in (
-                            "artist",
-                            "norm_artist",
-                            "title",
-                            "norm_title",
-                            "artist_mbid",
-                            "recording_mbid",
-                            "deezer_artist_id",
-                        )
-                        if c in cols
-                    ]
-                    for r in con.execute(f"SELECT {', '.join(q_cols)} FROM catalog_tracks"):
-                        d = dict(r)
-                        a_raw = d.get("artist") or d.get("norm_artist")
-                        t_raw = d.get("title") or d.get("norm_title")
+        # Track eval entity rows for canonical artist cluster union-find
+        canon_art_keys: list[str] = []
+        canon_mbids: list[str | None] = []
+        canon_dtids: list[int | None] = []
+        canon_rows_meta: list[tuple[str, str | None, int | None, int | None, set[str]]] = []
+
+        # 1. bench_p6/corpus.sqlite (STRICT ?mode=ro, closed via contextlib.closing)
+        with contextlib.closing(connect_sqlite_ro(p6_db)) as con:
+            tables = _safe_table_names(con)
+            if "catalog_tracks" in tables:
+                cols = _safe_table_columns(con, "catalog_tracks")
+                q_cols = [
+                    c
+                    for c in (
+                        "artist",
+                        "norm_artist",
+                        "title",
+                        "norm_title",
+                        "artist_mbid",
+                        "recording_mbid",
+                        "deezer_artist_id",
+                        "deezer_track_id",
+                        "itunes_track_id",
+                    )
+                    if c in cols
+                ]
+                for r in con.execute(f"SELECT {', '.join(q_cols)} FROM catalog_tracks"):
+                    d = dict(r)
+                    a_raw = d.get("artist") or d.get("norm_artist")
+                    t_raw = d.get("title") or d.get("norm_title")
+                    bl._add_artist_raw(
+                        a_raw,
+                        t_raw,
+                        bucket_artists=bl.p6_artists,
+                        bucket_pairs=bl.p6_artist_titles,
+                    )
+                    if d.get("norm_artist") and d.get("norm_artist") != a_raw:
                         bl._add_artist_raw(
-                            a_raw,
-                            t_raw,
+                            d.get("norm_artist"),
+                            d.get("norm_title") or t_raw,
                             bucket_artists=bl.p6_artists,
                             bucket_pairs=bl.p6_artist_titles,
                         )
-                        if d.get("norm_artist") and d.get("norm_artist") != a_raw:
-                            bl._add_artist_raw(
-                                d.get("norm_artist"),
-                                d.get("norm_title") or t_raw,
-                                bucket_artists=bl.p6_artists,
-                                bucket_pairs=bl.p6_artist_titles,
-                            )
+                    bl._add_mbid(d.get("artist_mbid"), is_recording=False)
+                    bl._add_mbid(d.get("recording_mbid"), is_recording=True)
+                    daid = bl._add_int_id(d.get("deezer_artist_id"), bl.blocked_deezer_artist_ids)
+                    dtid = bl._add_int_id(d.get("deezer_track_id"), bl.blocked_deezer_track_ids)
+                    if dtid is not None:
+                        bl.p6_deezer_track_ids.add(dtid)
+                    bl._add_int_id(d.get("itunes_track_id"), bl.blocked_itunes_track_ids)
+                    ak = norm_artist_nfkd(a_raw)
+                    mb = str(d.get("artist_mbid") or "").strip().lower() or None
+                    if ak or mb or dtid is not None:
+                        canon_art_keys.append(ak or f"__p6_row_{len(canon_art_keys)}")
+                        canon_mbids.append(mb)
+                        canon_dtids.append(dtid)
+                        canon_rows_meta.append((str(a_raw or ""), mb, dtid, daid, bl.p6_artists))
+            if "raw_listens" in tables:
+                cols = _safe_table_columns(con, "raw_listens")
+                q_cols = [
+                    c
+                    for c in (
+                        "artist",
+                        "norm_artist",
+                        "title",
+                        "norm_title",
+                        "artist_mbid",
+                        "recording_mbid",
+                    )
+                    if c in cols
+                ]
+                if q_cols:
+                    for r in con.execute(f"SELECT DISTINCT {', '.join(q_cols)} FROM raw_listens"):
+                        d = dict(r)
+                        bl._add_artist_raw(
+                            d.get("artist") or d.get("norm_artist"),
+                            d.get("title") or d.get("norm_title"),
+                            bucket_artists=bl.p6_artists,
+                            bucket_pairs=bl.p6_artist_titles,
+                        )
                         bl._add_mbid(d.get("artist_mbid"), is_recording=False)
                         bl._add_mbid(d.get("recording_mbid"), is_recording=True)
-                        bl._add_int_id(d.get("deezer_artist_id"), bl.blocked_deezer_artist_ids)
-                if "raw_listens" in tables:
-                    cols = _safe_table_columns(con, "raw_listens")
-                    q_cols = [
-                        c
-                        for c in (
-                            "artist",
-                            "norm_artist",
-                            "title",
-                            "norm_title",
-                            "artist_mbid",
-                            "recording_mbid",
-                        )
-                        if c in cols
-                    ]
-                    if q_cols:
-                        for r in con.execute(f"SELECT DISTINCT {', '.join(q_cols)} FROM raw_listens"):
-                            d = dict(r)
-                            bl._add_artist_raw(
-                                d.get("artist") or d.get("norm_artist"),
-                                d.get("title") or d.get("norm_title"),
-                                bucket_artists=bl.p6_artists,
-                                bucket_pairs=bl.p6_artist_titles,
-                            )
-                            bl._add_mbid(d.get("artist_mbid"), is_recording=False)
-                            bl._add_mbid(d.get("recording_mbid"), is_recording=True)
-                if "artist_deezer_cache" in tables:
-                    cols = _safe_table_columns(con, "artist_deezer_cache")
-                    q_cols = [
-                        c for c in ("norm_artist", "deezer_name", "deezer_artist_id") if c in cols
-                    ]
-                    if q_cols:
-                        for r in con.execute(f"SELECT {', '.join(q_cols)} FROM artist_deezer_cache"):
-                            d = dict(r)
-                            bl._add_artist_raw(d.get("norm_artist"), bucket_artists=bl.p6_artists)
-                            bl._add_artist_raw(d.get("deezer_name"), bucket_artists=bl.p6_artists)
-                            bl._add_int_id(d.get("deezer_artist_id"), bl.blocked_deezer_artist_ids)
-
-        # Also validate canonicalize_entity_artist_ids on bench_p6 fast_pack_p6f.npz if present
-        p6_pack_path = ddir / "bench_p6" / "fast_pack_p6f.npz"
-        if p6_pack_path.is_file() and p6_db.is_file():
-            try:
-                pack = load_fast_pack(p6_pack_path)
-                _ = canonicalize_entity_artist_ids(pack.track_artist_id)
-            except Exception as exc:  # noqa: BLE001
-                log.warning("Could not load bench_p6 fast_pack_p6f.npz for canonical check: %s", exc)
-
-        # 2. bench_underground_1k/corpus.sqlite (STRICT ?mode=ro)
-        ug1k_db = ddir / "bench_underground_1k" / "corpus.sqlite"
-        if ug1k_db.is_file():
-            with connect_sqlite_ro(ug1k_db) as con:
-                tables = _safe_table_names(con)
-                if "catalog_tracks" in tables:
-                    cols = _safe_table_columns(con, "catalog_tracks")
-                    q_cols = [
-                        c
-                        for c in (
-                            "artist",
-                            "norm_artist",
-                            "title",
-                            "norm_title",
-                            "artist_mbid",
-                            "recording_mbid",
-                            "deezer_artist_id",
-                        )
-                        if c in cols
-                    ]
-                    for r in con.execute(f"SELECT {', '.join(q_cols)} FROM catalog_tracks"):
+            if "artist_deezer_cache" in tables:
+                cols = _safe_table_columns(con, "artist_deezer_cache")
+                q_cols = [
+                    c for c in ("norm_artist", "deezer_name", "deezer_artist_id") if c in cols
+                ]
+                if q_cols:
+                    for r in con.execute(f"SELECT {', '.join(q_cols)} FROM artist_deezer_cache"):
                         d = dict(r)
-                        a_raw = d.get("artist") or d.get("norm_artist")
-                        t_raw = d.get("title") or d.get("norm_title")
+                        bl._add_artist_raw(d.get("norm_artist"), bucket_artists=bl.p6_artists)
+                        bl._add_artist_raw(d.get("deezer_name"), bucket_artists=bl.p6_artists)
+                        bl._add_int_id(d.get("deezer_artist_id"), bl.blocked_deezer_artist_ids)
+
+        # 2. bench_underground_1k/corpus.sqlite (STRICT ?mode=ro, closed via contextlib.closing)
+        with contextlib.closing(connect_sqlite_ro(ug1k_db)) as con:
+            tables = _safe_table_names(con)
+            if "catalog_tracks" in tables:
+                cols = _safe_table_columns(con, "catalog_tracks")
+                q_cols = [
+                    c
+                    for c in (
+                        "artist",
+                        "norm_artist",
+                        "title",
+                        "norm_title",
+                        "artist_mbid",
+                        "recording_mbid",
+                        "deezer_artist_id",
+                        "deezer_track_id",
+                        "itunes_track_id",
+                    )
+                    if c in cols
+                ]
+                for r in con.execute(f"SELECT {', '.join(q_cols)} FROM catalog_tracks"):
+                    d = dict(r)
+                    a_raw = d.get("artist") or d.get("norm_artist")
+                    t_raw = d.get("title") or d.get("norm_title")
+                    bl._add_artist_raw(
+                        a_raw,
+                        t_raw,
+                        bucket_artists=bl.ug1k_artists,
+                        bucket_pairs=bl.ug1k_artist_titles,
+                    )
+                    if d.get("norm_artist") and d.get("norm_artist") != a_raw:
                         bl._add_artist_raw(
-                            a_raw,
-                            t_raw,
+                            d.get("norm_artist"),
+                            d.get("norm_title") or t_raw,
                             bucket_artists=bl.ug1k_artists,
                             bucket_pairs=bl.ug1k_artist_titles,
                         )
-                        if d.get("norm_artist") and d.get("norm_artist") != a_raw:
-                            bl._add_artist_raw(
-                                d.get("norm_artist"),
-                                d.get("norm_title") or t_raw,
-                                bucket_artists=bl.ug1k_artists,
-                                bucket_pairs=bl.ug1k_artist_titles,
-                            )
-                        bl._add_mbid(d.get("artist_mbid"), is_recording=False)
-                        bl._add_mbid(d.get("recording_mbid"), is_recording=True)
+                    bl._add_mbid(d.get("artist_mbid"), is_recording=False)
+                    bl._add_mbid(d.get("recording_mbid"), is_recording=True)
+                    daid = bl._add_int_id(d.get("deezer_artist_id"), bl.blocked_deezer_artist_ids)
+                    dtid = bl._add_int_id(d.get("deezer_track_id"), bl.blocked_deezer_track_ids)
+                    if dtid is not None:
+                        bl.ug1k_deezer_track_ids.add(dtid)
+                    itid = bl._add_int_id(d.get("itunes_track_id"), bl.blocked_itunes_track_ids)
+                    if itid is not None:
+                        bl.ug1k_itunes_track_ids.add(itid)
+                    ak = norm_artist_nfkd(a_raw)
+                    mb = str(d.get("artist_mbid") or "").strip().lower() or None
+                    if ak or mb or dtid is not None:
+                        canon_art_keys.append(ak or f"__ug1k_row_{len(canon_art_keys)}")
+                        canon_mbids.append(mb)
+                        canon_dtids.append(dtid)
+                        canon_rows_meta.append((str(a_raw or ""), mb, dtid, daid, bl.ug1k_artists))
+            if "artist_deezer_meta" in tables:
+                cols = _safe_table_columns(con, "artist_deezer_meta")
+                q_cols = [
+                    c for c in ("norm_artist", "deezer_name", "deezer_artist_id") if c in cols
+                ]
+                if q_cols:
+                    for r in con.execute(f"SELECT {', '.join(q_cols)} FROM artist_deezer_meta"):
+                        d = dict(r)
+                        bl._add_artist_raw(d.get("norm_artist"), bucket_artists=bl.ug1k_artists)
+                        bl._add_artist_raw(d.get("deezer_name"), bucket_artists=bl.ug1k_artists)
                         bl._add_int_id(d.get("deezer_artist_id"), bl.blocked_deezer_artist_ids)
-                if "artist_deezer_meta" in tables:
-                    cols = _safe_table_columns(con, "artist_deezer_meta")
-                    q_cols = [
-                        c for c in ("norm_artist", "deezer_name", "deezer_artist_id") if c in cols
-                    ]
-                    if q_cols:
-                        for r in con.execute(f"SELECT {', '.join(q_cols)} FROM artist_deezer_meta"):
-                            d = dict(r)
-                            bl._add_artist_raw(d.get("norm_artist"), bucket_artists=bl.ug1k_artists)
-                            bl._add_artist_raw(d.get("deezer_name"), bucket_artists=bl.ug1k_artists)
-                            bl._add_int_id(d.get("deezer_artist_id"), bl.blocked_deezer_artist_ids)
+
+        # Canonicalize eval artist entities sharing `artist_mbid` or `deezer_track_id`
+        if canon_art_keys:
+            key_to_int: dict[str, int] = {}
+            art_arr = np.empty(len(canon_art_keys), dtype=np.int64)
+            for idx, ak in enumerate(canon_art_keys):
+                aid = key_to_int.get(ak)
+                if aid is None:
+                    aid = len(key_to_int)
+                    key_to_int[ak] = aid
+                art_arr[idx] = aid
+            canon_ids = canonicalize_entity_artist_ids(
+                art_arr,
+                artist_mbids=canon_mbids,
+                deezer_track_ids=canon_dtids,
+            )
+            bl.eval_canonical_clusters = int(len(np.unique(canon_ids)))
+            # Propagate suite membership across merged canonical artist clusters
+            cluster_suites: dict[int, list[set[str]]] = {}
+            cluster_names: dict[int, set[str]] = {}
+            for idx, cid_np in enumerate(canon_ids):
+                cid = int(cid_np)
+                a_raw, _mb, _dtid, _daid, suite_set = canon_rows_meta[idx]
+                cluster_suites.setdefault(cid, []).append(suite_set)
+                if a_raw:
+                    cluster_names.setdefault(cid, set()).add(a_raw)
+            for cid, names in cluster_names.items():
+                if len(names) > 1:
+                    uniq_suites: list[set[str]] = []
+                    for ss in cluster_suites[cid]:
+                        if all(ss is not u for u in uniq_suites):
+                            uniq_suites.append(ss)
+                    for nm in names:
+                        for ss in uniq_suites:
+                            bl._add_artist_raw(nm, bucket_artists=ss)
 
         # 3. personal_library_v2 / data/library.db (ALL tables, STRICT ?mode=ro)
-        lib_db = ddir / "library.db"
-        if lib_db.is_file():
-            with connect_sqlite_ro(lib_db) as con:
-                tables = _safe_table_names(con)
-                for tbl in (
-                    "tracks",
-                    "quodlibet_tracks",
-                    "ytm_plays",
-                    "spotify_plays",
-                    "listenbrainz_listens",
-                    "candidates",
-                    "lastfm_scrobbles",
-                ):
-                    if tbl not in tables:
-                        continue
-                    cols = _safe_table_columns(con, tbl)
-                    q_cols = [
-                        c
-                        for c in (
-                            "artist",
-                            "album_artist",
-                            "norm_artist",
-                            "title",
-                            "norm_title",
-                            "mb_artist_id",
-                            "mb_track_id",
-                            "mbid",
-                            "link",
-                            "query",
-                        )
-                        if c in cols
-                    ]
-                    if not q_cols:
-                        continue
-                    for r in con.execute(f"SELECT {', '.join(q_cols)} FROM {tbl}"):
+        with contextlib.closing(connect_sqlite_ro(lib_db)) as con:
+            tables = _safe_table_names(con)
+            for tbl in (
+                "tracks",
+                "quodlibet_tracks",
+                "ytm_plays",
+                "spotify_plays",
+                "listenbrainz_listens",
+                "candidates",
+                "lastfm_scrobbles",
+            ):
+                if tbl not in tables:
+                    continue
+                cols = _safe_table_columns(con, tbl)
+                q_cols = [
+                    c
+                    for c in (
+                        "artist",
+                        "album_artist",
+                        "norm_artist",
+                        "title",
+                        "norm_title",
+                        "mb_artist_id",
+                        "mb_track_id",
+                        "recording_mbid",
+                        "mbid",
+                        "link",
+                        "query",
+                    )
+                    if c in cols
+                ]
+                if not q_cols:
+                    continue
+                for r in con.execute(f"SELECT {', '.join(q_cols)} FROM {tbl}"):
+                    d = dict(r)
+                    t_raw = d.get("title") or d.get("norm_title")
+                    for a_col in ("artist", "album_artist", "norm_artist"):
+                        if d.get(a_col):
+                            bl._add_artist_raw(
+                                d.get(a_col),
+                                t_raw,
+                                bucket_artists=bl.personal_artists,
+                                bucket_pairs=bl.personal_artist_titles,
+                            )
+                    for url_slug in extract_url_artist_slugs(d.get("link"), d.get("query")):
+                        bl._add_artist_raw(url_slug, bucket_artists=bl.personal_artists)
+                    bl._add_mbid(d.get("mb_artist_id"), is_recording=False)
+                    bl._add_mbid(d.get("mb_track_id"), is_recording=True)
+                    bl._add_mbid(d.get("recording_mbid"), is_recording=True)
+                    bl._add_mbid(d.get("mbid"), is_recording=True)
+
+            if "lb_similar_artists" in tables:
+                cols = _safe_table_columns(con, "lb_similar_artists")
+                q_cols = [
+                    c
+                    for c in ("ref_artist", "sim_artist", "ref_mbid", "sim_mbid")
+                    if c in cols
+                ]
+                if q_cols:
+                    for r in con.execute(f"SELECT {', '.join(q_cols)} FROM lb_similar_artists"):
                         d = dict(r)
-                        t_raw = d.get("title") or d.get("norm_title")
-                        for a_col in ("artist", "album_artist", "norm_artist"):
-                            if d.get(a_col):
-                                bl._add_artist_raw(
-                                    d.get(a_col),
-                                    t_raw,
-                                    bucket_artists=bl.personal_artists,
-                                    bucket_pairs=bl.personal_artist_titles,
-                                )
-                        for url_slug in extract_url_artist_slugs(d.get("link"), d.get("query")):
-                            bl._add_artist_raw(url_slug, bucket_artists=bl.personal_artists)
-                        bl._add_mbid(d.get("mb_artist_id"), is_recording=False)
-                        bl._add_mbid(d.get("mb_track_id"), is_recording=True)
-                        bl._add_mbid(d.get("mbid"), is_recording=True)
+                        bl._add_artist_raw(d.get("ref_artist"), bucket_artists=bl.personal_artists)
+                        bl._add_artist_raw(d.get("sim_artist"), bucket_artists=bl.personal_artists)
+                        bl._add_mbid(d.get("ref_mbid"), is_recording=False)
+                        bl._add_mbid(d.get("sim_mbid"), is_recording=False)
 
-                if "lb_similar_artists" in tables:
-                    cols = _safe_table_columns(con, "lb_similar_artists")
-                    q_cols = [
-                        c
-                        for c in ("ref_artist", "sim_artist", "ref_mbid", "sim_mbid")
-                        if c in cols
-                    ]
-                    if q_cols:
-                        for r in con.execute(f"SELECT {', '.join(q_cols)} FROM lb_similar_artists"):
-                            d = dict(r)
-                            bl._add_artist_raw(d.get("ref_artist"), bucket_artists=bl.personal_artists)
-                            bl._add_artist_raw(d.get("sim_artist"), bucket_artists=bl.personal_artists)
-                            bl._add_mbid(d.get("ref_mbid"), is_recording=False)
-                            bl._add_mbid(d.get("sim_mbid"), is_recording=False)
-
-                if "lb_similar_recordings" in tables:
-                    cols = _safe_table_columns(con, "lb_similar_recordings")
-                    q_cols = [
-                        c
-                        for c in (
-                            "ref_artist",
-                            "ref_title",
-                            "sim_artist",
-                            "sim_title",
-                            "ref_mbid",
-                            "sim_mbid",
+            if "lb_similar_recordings" in tables:
+                cols = _safe_table_columns(con, "lb_similar_recordings")
+                q_cols = [
+                    c
+                    for c in (
+                        "ref_artist",
+                        "ref_title",
+                        "sim_artist",
+                        "sim_title",
+                        "ref_mbid",
+                        "sim_mbid",
+                    )
+                    if c in cols
+                ]
+                if q_cols:
+                    for r in con.execute(f"SELECT {', '.join(q_cols)} FROM lb_similar_recordings"):
+                        d = dict(r)
+                        bl._add_artist_raw(
+                            d.get("ref_artist"),
+                            d.get("ref_title"),
+                            bucket_artists=bl.personal_artists,
+                            bucket_pairs=bl.personal_artist_titles,
                         )
-                        if c in cols
-                    ]
-                    if q_cols:
-                        for r in con.execute(f"SELECT {', '.join(q_cols)} FROM lb_similar_recordings"):
-                            d = dict(r)
-                            bl._add_artist_raw(
-                                d.get("ref_artist"),
-                                d.get("ref_title"),
-                                bucket_artists=bl.personal_artists,
-                                bucket_pairs=bl.personal_artist_titles,
-                            )
-                            bl._add_artist_raw(
-                                d.get("sim_artist"),
-                                d.get("sim_title"),
-                                bucket_artists=bl.personal_artists,
-                                bucket_pairs=bl.personal_artist_titles,
-                            )
-                            bl._add_mbid(d.get("ref_mbid"), is_recording=True)
-                            bl._add_mbid(d.get("sim_mbid"), is_recording=True)
+                        bl._add_artist_raw(
+                            d.get("sim_artist"),
+                            d.get("sim_title"),
+                            bucket_artists=bl.personal_artists,
+                            bucket_pairs=bl.personal_artist_titles,
+                        )
+                        bl._add_mbid(d.get("ref_mbid"), is_recording=True)
+                        bl._add_mbid(d.get("sim_mbid"), is_recording=True)
 
         # 4. MagnaTagATune eval split
-        mtt_csv = ddir / "academic_suite" / "mtt" / "clip_info_final.csv"
         if mtt_csv.is_file():
             with mtt_csv.open("r", encoding="utf-8", errors="ignore") as f:
                 reader = csv.DictReader(f, delimiter="\t")
@@ -655,28 +740,32 @@ class Wave4Blocklist:
                         bucket_pairs=bl.mtt_artist_titles,
                     )
 
-        # 5. Union with pre-built Wave-3 blocklists & CJK MBID alias cache (adds MBID/iTunes/CJK aliases)
+        # 5. Union with pre-built Wave-3 blocklists & CJK MBID alias cache (FAIL CLOSED when enabled)
         if include_wave3_blocklist_json:
             cjk_cache = ddir / "wave3_vocal_boost" / "mb_cjk_aliases_cache.json"
-            if cjk_cache.is_file():
-                try:
-                    cjk_doc = json.loads(cjk_cache.read_text(encoding="utf-8"))
-                    if isinstance(cjk_doc, dict):
-                        for mbid, entry in cjk_doc.items():
-                            bl._add_mbid(mbid, is_recording=False)
-                            if isinstance(entry, dict):
-                                for alias in entry.get("aliases") or []:
-                                    bl._add_artist_raw(alias)
-                                    bl.cjk_aliases_loaded += 1
-                                for nm in (entry.get("name"), entry.get("sort_name")):
-                                    if nm:
-                                        bl._add_artist_raw(nm)
-                                for did in entry.get("deezer_artist_ids") or []:
-                                    bl._add_int_id(did, bl.blocked_deezer_artist_ids)
-                                for iid in entry.get("itunes_artist_ids") or []:
-                                    bl._add_int_id(iid, bl.blocked_itunes_artist_ids)
-                except Exception as exc:  # noqa: BLE001
-                    log.warning("Could not load CJK aliases cache %s: %s", cjk_cache, exc)
+            if not cjk_cache.is_file():
+                raise FileNotFoundError(
+                    f"FAIL-CLOSED: required CJK alias cache missing: {cjk_cache}"
+                )
+            try:
+                cjk_doc = json.loads(cjk_cache.read_text(encoding="utf-8"))
+            except Exception as exc:
+                raise RuntimeError(f"FAIL-CLOSED: failed to parse CJK alias cache {cjk_cache}: {exc}") from exc
+            if not isinstance(cjk_doc, dict):
+                raise RuntimeError(f"FAIL-CLOSED: malformed CJK alias cache (expected dict): {cjk_cache}")
+            for mbid, entry in cjk_doc.items():
+                bl._add_mbid(mbid, is_recording=False)
+                if isinstance(entry, dict):
+                    for alias in entry.get("aliases") or []:
+                        bl._add_artist_raw(alias)
+                        bl.cjk_aliases_loaded += 1
+                    for nm in (entry.get("name"), entry.get("sort_name")):
+                        if nm:
+                            bl._add_artist_raw(nm)
+                    for did in entry.get("deezer_artist_ids") or []:
+                        bl._add_int_id(did, bl.blocked_deezer_artist_ids)
+                    for iid in entry.get("itunes_artist_ids") or []:
+                        bl._add_int_id(iid, bl.blocked_itunes_artist_ids)
 
             for bl_rel in (
                 "wave3_vocal_boost/wave3_vocal_boost_blocklist.json",
@@ -684,44 +773,69 @@ class Wave4Blocklist:
             ):
                 bl_path = ddir / bl_rel
                 if not bl_path.is_file():
-                    continue
+                    raise FileNotFoundError(
+                        f"FAIL-CLOSED: required Wave-3 blocklist missing: {bl_path}"
+                    )
                 try:
                     doc = json.loads(bl_path.read_text(encoding="utf-8"))
-                    for k in ("blocked_artists", "audio_blocked_artists", "p6_held_r6_artists", "ug1k_catalog_artists"):
-                        for a in doc.get(k) or []:
-                            na = norm_artist_nfkd(a)
-                            if na:
-                                bl.blocked_artists.add(na)
-                                ck = collapse_artist_key_safe(na)
-                                if ck:
-                                    bl.blocked_artists_collapsed.add(ck)
-                                for cjk_al in expand_cjk_romaji_aliases(na):
-                                    bl.blocked_artists.add(cjk_al)
-                                    ck2 = collapse_artist_key_safe(cjk_al)
-                                    if ck2:
-                                        bl.blocked_artists_collapsed.add(ck2)
-                    for ck in doc.get("blocked_artists_collapsed") or []:
-                        if ck:
-                            bl.blocked_artists_collapsed.add(str(ck))
-                    for k in ("blocked_artist_titles", "audio_blocked_artist_titles", "p6_held_r6_artist_titles"):
-                        for pair in doc.get(k) or []:
-                            if isinstance(pair, str) and "|||" in pair:
-                                bl.blocked_artist_titles.add(pair)
-                    for mb in doc.get("blocked_artist_mbids") or []:
+                except Exception as exc:
+                    raise RuntimeError(f"FAIL-CLOSED: failed to parse Wave-3 blocklist {bl_path}: {exc}") from exc
+                if not isinstance(doc, dict):
+                    raise RuntimeError(f"FAIL-CLOSED: malformed Wave-3 blocklist (expected dict): {bl_path}")
+                for k in ("blocked_artists", "audio_blocked_artists", "p6_held_r6_artists", "ug1k_catalog_artists"):
+                    for a in doc.get(k) or []:
+                        na = norm_artist_nfkd(a)
+                        if na:
+                            bl.blocked_artists.add(na)
+                            ck = collapse_artist_key_safe(na)
+                            if ck:
+                                bl.blocked_artists_collapsed.add(ck)
+                            eb = strip_ensemble_suffixes(na)
+                            if eb:
+                                bl.blocked_ensemble_bases.add(eb)
+                            for cjk_al in expand_cjk_romaji_aliases(na):
+                                bl.blocked_artists.add(cjk_al)
+                                ck2 = collapse_artist_key_safe(cjk_al)
+                                if ck2:
+                                    bl.blocked_artists_collapsed.add(ck2)
+                for ck in doc.get("blocked_artists_collapsed") or []:
+                    if ck:
+                        bl.blocked_artists_collapsed.add(str(ck))
+                for eb in doc.get("blocked_ensemble_bases") or []:
+                    neb = norm_artist_nfkd(eb)
+                    if neb:
+                        bl.blocked_ensemble_bases.add(neb)
+                for k in (
+                    "blocked_artist_titles",
+                    "audio_blocked_artist_titles",
+                    "p6_held_r6_artist_titles",
+                    "ug1k_catalog_artist_titles",
+                ):
+                    for pair in doc.get(k) or []:
+                        if isinstance(pair, str) and "|||" in pair:
+                            bl.blocked_artist_titles.add(pair)
+                for k in ("blocked_artist_mbids", "audio_blocked_art_mbids"):
+                    for mb in doc.get(k) or []:
                         bl._add_mbid(mb, is_recording=False)
-                    for mb in doc.get("blocked_recording_mbids") or []:
+                for k in ("blocked_recording_mbids", "audio_blocked_rec_mbids"):
+                    for mb in doc.get(k) or []:
                         bl._add_mbid(mb, is_recording=True)
-                    for did in doc.get("blocked_deezer_artist_ids") or []:
-                        bl._add_int_id(did, bl.blocked_deezer_artist_ids)
-                    for iid in doc.get("blocked_itunes_artist_ids") or []:
-                        bl._add_int_id(iid, bl.blocked_itunes_artist_ids)
-                except Exception as exc:  # noqa: BLE001
-                    log.warning("Could not union Wave-3 blocklist %s: %s", bl_path, exc)
+                for did in doc.get("blocked_deezer_artist_ids") or []:
+                    bl._add_int_id(did, bl.blocked_deezer_artist_ids)
+                for iid in doc.get("blocked_itunes_artist_ids") or []:
+                    bl._add_int_id(iid, bl.blocked_itunes_artist_ids)
+                for dtid in doc.get("blocked_deezer_track_ids") or []:
+                    bl._add_int_id(dtid, bl.blocked_deezer_track_ids)
+                for itid in doc.get("blocked_itunes_track_ids") or []:
+                    bl._add_int_id(itid, bl.blocked_itunes_track_ids)
 
-        # Close blocked_artists under extract_leakage_artist_tokens (1 extra pass) so
-        # Wave4Blocklist matches `w3_teacher_worker.load_blocklist_sets` exactly.
+        # Close blocked_artists under extract_leakage_artist_tokens (1 extra pass) and ensemble bases
+        # so Wave4Blocklist matches `leakage_gate.load_blocklist_sets` exactly.
         extra_bl_artists: set[str] = set()
         for a in list(bl.blocked_artists):
+            eb = strip_ensemble_suffixes(a)
+            if eb:
+                bl.blocked_ensemble_bases.add(eb)
             for tok in extract_leakage_artist_tokens(a, None, include_cjk_aliases=True):
                 if tok and tok not in bl.blocked_artists:
                     extra_bl_artists.add(tok)
@@ -730,6 +844,14 @@ class Wave4Blocklist:
             ck = collapse_artist_key_safe(tok)
             if ck:
                 bl.blocked_artists_collapsed.add(ck)
+            eb = strip_ensemble_suffixes(tok)
+            if eb:
+                bl.blocked_ensemble_bases.add(eb)
+
+        if not bl.blocked_artists:
+            raise RuntimeError(
+                f"FAIL-CLOSED: Wave4Blocklist built from {ddir} contains 0 blocked artists"
+            )
 
         bl._tok_cache.clear()
         return bl
@@ -739,6 +861,9 @@ class Wave4Blocklist:
         artist: str | None,
         title: str | None = None,
         *,
+        track_id: str | None = None,
+        deezer_track_id: int | str | None = None,
+        itunes_track_id: int | str | None = None,
         artist_mbid: str | None = None,
         recording_mbid: str | None = None,
         deezer_artist_id: int | str | None = None,
@@ -748,6 +873,26 @@ class Wave4Blocklist:
         extra_artists: Sequence[str] | None = None,
     ) -> str | None:
         """Return non-None block reason if candidate overlaps ANY excluded artist/track/ID."""
+        dtid_val = deezer_track_id
+        if dtid_val is None and track_id:
+            dtid_val = _extract_platform_track_id({"track_id": track_id}, "deezer_track_id", "deezer:", "dz_")
+        if dtid_val is not None and dtid_val != "":
+            try:
+                if int(dtid_val) in self.blocked_deezer_track_ids:
+                    return f"blocked_deezer_track_id:{dtid_val}"
+            except (TypeError, ValueError):
+                pass
+
+        itid_val = itunes_track_id
+        if itid_val is None and track_id:
+            itid_val = _extract_platform_track_id({"track_id": track_id}, "itunes_track_id", "itunes:", "it_")
+        if itid_val is not None and itid_val != "":
+            try:
+                if int(itid_val) in self.blocked_itunes_track_ids:
+                    return f"blocked_itunes_track_id:{itid_val}"
+            except (TypeError, ValueError):
+                pass
+
         if deezer_artist_id is not None and deezer_artist_id != "":
             try:
                 if int(deezer_artist_id) in self.blocked_deezer_artist_ids:
@@ -766,9 +911,9 @@ class Wave4Blocklist:
             return f"blocked_recording_mbid:{recording_mbid}"
 
         tokens = extract_leakage_artist_tokens(artist, title, include_cjk_aliases=True)
-        # Match `w3_teacher_worker._extract_row_artist_candidates` & `verify_manifest_zero_overlap`:
-        # also expand normalized artist/title and 2nd-hop CJK romaji aliases so harvest and verify
-        # enforce the exact same fail-closed boundary.
+        # Match `leakage_gate._extract_row_artist_candidates` & `verify_manifest_zero_overlap`:
+        # also expand normalized artist/title, 2nd-hop CJK romaji aliases, and ensemble-stripped stems
+        # so harvest and verify enforce the exact same fail-closed boundary.
         na_src = norm_artist_nfkd(artist)
         nt_src = norm_title_nfkd(title) if title else None
         if na_src:
@@ -792,6 +937,11 @@ class Wave4Blocklist:
         for tok in tokens:
             if tok in self.blocked_artists:
                 return f"blocked_artist:{tok}"
+            if tok in self.blocked_ensemble_bases:
+                return f"blocked_ensemble_artist:{tok}"
+            eb = strip_ensemble_suffixes(tok)
+            if eb and (eb in self.blocked_artists or eb in self.blocked_ensemble_bases):
+                return f"blocked_ensemble_artist:{eb}"
             ck = collapse_artist_key_safe(tok)
             if ck and ck in self.blocked_artists_collapsed:
                 return f"blocked_artist_collapsed:{ck}"
@@ -813,15 +963,22 @@ class Wave4Blocklist:
             "counts": {
                 "union_blocked_artists": len(self.blocked_artists),
                 "union_blocked_artists_collapsed": len(self.blocked_artists_collapsed),
+                "union_blocked_ensemble_bases": len(self.blocked_ensemble_bases),
                 "union_blocked_artist_titles": len(self.blocked_artist_titles),
                 "union_blocked_artist_mbids": len(self.blocked_artist_mbids),
                 "union_blocked_recording_mbids": len(self.blocked_recording_mbids),
                 "union_blocked_deezer_artist_ids": len(self.blocked_deezer_artist_ids),
                 "union_blocked_itunes_artist_ids": len(self.blocked_itunes_artist_ids),
+                "union_blocked_deezer_track_ids": len(self.blocked_deezer_track_ids),
+                "union_blocked_itunes_track_ids": len(self.blocked_itunes_track_ids),
+                "eval_canonical_clusters": self.eval_canonical_clusters,
                 "bench_p6_artists": len(self.p6_artists),
                 "bench_p6_artist_titles": len(self.p6_artist_titles),
+                "bench_p6_deezer_track_ids": len(self.p6_deezer_track_ids),
                 "ug1k_artists": len(self.ug1k_artists),
                 "ug1k_artist_titles": len(self.ug1k_artist_titles),
+                "ug1k_deezer_track_ids": len(self.ug1k_deezer_track_ids),
+                "ug1k_itunes_track_ids": len(self.ug1k_itunes_track_ids),
                 "personal_library_v2_artists": len(self.personal_artists),
                 "personal_library_v2_artist_titles": len(self.personal_artist_titles),
                 "mtt_artists": len(self.mtt_artists),
@@ -835,7 +992,7 @@ class Wave4Blocklist:
         }
 
     def save_json(self, path: str | Path) -> Path:
-        """Persist in `w3_teacher_worker.assert_zero_eval_overlap`-compatible JSON schema."""
+        """Persist in `leakage_gate.assert_zero_eval_overlap`-compatible JSON schema."""
         dst = Path(path)
         dst.parent.mkdir(parents=True, exist_ok=True)
         doc = {
@@ -844,17 +1001,66 @@ class Wave4Blocklist:
             "blocked_artists": sorted(self.blocked_artists),
             "audio_blocked_artists": sorted(self.blocked_artists),
             "blocked_artists_collapsed": sorted(self.blocked_artists_collapsed),
+            "blocked_ensemble_bases": sorted(self.blocked_ensemble_bases),
             "blocked_artist_titles": sorted(self.blocked_artist_titles),
             "audio_blocked_artist_titles": sorted(self.blocked_artist_titles),
             "blocked_artist_mbids": sorted(self.blocked_artist_mbids),
             "blocked_recording_mbids": sorted(self.blocked_recording_mbids),
             "blocked_deezer_artist_ids": sorted(self.blocked_deezer_artist_ids),
             "blocked_itunes_artist_ids": sorted(self.blocked_itunes_artist_ids),
+            "blocked_deezer_track_ids": sorted(self.blocked_deezer_track_ids),
+            "blocked_itunes_track_ids": sorted(self.blocked_itunes_track_ids),
         }
         tmp = dst.with_name(f".tmp_{os.getpid()}_{dst.name}")
         tmp.write_text(json.dumps(doc), encoding="utf-8")
         os.replace(tmp, dst)
         return dst
+
+
+def _canonical_cluster_block_reasons(
+    rows: Sequence[dict[str, Any]],
+    direct_reasons: Sequence[str | None],
+) -> dict[int, str]:
+    """Propagate direct eval hits across canonical artist clusters via `canonicalize_entity_artist_ids`.
+
+    If ANY track of an artist cluster collides with an eval `deezer_track_id`, `artist_mbid`,
+    `deezer_artist_id`, or artist name, every track in the same canonical entity cluster is
+    marked blocked so sibling tracks by the same entity cannot survive pruning.
+    """
+    n = len(rows)
+    if n == 0 or not any(r is not None for r in direct_reasons):
+        return {}
+    key_to_int: dict[str, int] = {}
+    arts = np.empty(n, dtype=np.int64)
+    mbids: list[str | None] = []
+    dtids: list[int | None] = []
+    for i, row in enumerate(rows):
+        daid = row.get("deezer_artist_id")
+        pa = str(row.get("primary_artist") or norm_artist_nfkd(row.get("artist_raw") or row.get("norm_artist")) or "")
+        key = f"dz_a:{daid}" if daid else (f"pa:{pa}" if pa else f"row:{i}")
+        aid = key_to_int.get(key)
+        if aid is None:
+            aid = len(key_to_int)
+            key_to_int[key] = aid
+        arts[i] = aid
+        mb = str(row.get("artist_mbid") or "").strip().lower() or None
+        mbids.append(mb)
+        dt_str = _extract_platform_track_id(row, "deezer_track_id", "deezer:", "dz_")
+        dtids.append(int(dt_str) if dt_str and dt_str.isdigit() else None)
+
+    cids = canonicalize_entity_artist_ids(arts, artist_mbids=mbids, deezer_track_ids=dtids)
+    tainted_clusters: dict[int, str] = {}
+    for i, rsn in enumerate(direct_reasons):
+        if rsn is not None:
+            tainted_clusters.setdefault(int(cids[i]), rsn)
+
+    propagated: dict[int, str] = {}
+    for i, rsn in enumerate(direct_reasons):
+        if rsn is None:
+            tr = tainted_clusters.get(int(cids[i]))
+            if tr is not None:
+                propagated[i] = f"blocked_canonical_artist_cluster:{tr}"
+    return propagated
 
 
 def verify_manifest_zero_overlap(
@@ -867,6 +1073,7 @@ def verify_manifest_zero_overlap(
     """Programmatically verify `zero_track_overlap == 0` AND `zero_artist_overlap == 0`.
 
     Always rebuilds from primary read-only DBs if `blocklist is None` (never trusts cached booleans).
+    Propagates hits across canonical artist clusters via `canonicalize_entity_artist_ids`.
     Raises `ZeroLeakageViolationError` on any overlap when `fail_closed=True`.
     """
     if blocklist is None:
@@ -885,13 +1092,21 @@ def verify_manifest_zero_overlap(
         "personal_library_v2_track_overlap": 0,
     }
 
+    direct_reasons: list[str | None] = []
+    row_toks_list: list[tuple[set[str], str]] = []
+
     for row in rows:
         a_raw = row.get("artist_raw") or row.get("norm_artist") or ""
         t_raw = row.get("title_raw") or row.get("norm_title") or ""
         extra_arts = row.get("artist_tokens") if isinstance(row.get("artist_tokens"), list) else None
+        dt_str = _extract_platform_track_id(row, "deezer_track_id", "deezer:", "dz_")
+        it_str = _extract_platform_track_id(row, "itunes_track_id", "itunes:", "it_")
         reason = blocklist.block_reason(
             a_raw,
             t_raw,
+            track_id=row.get("track_id"),
+            deezer_track_id=dt_str,
+            itunes_track_id=it_str,
             artist_mbid=row.get("artist_mbid"),
             recording_mbid=row.get("recording_mbid"),
             deezer_artist_id=row.get("deezer_artist_id"),
@@ -900,39 +1115,65 @@ def verify_manifest_zero_overlap(
             source_seed=row.get("source_seed"),
             extra_artists=extra_arts,
         )
+        direct_reasons.append(reason)
+
         toks = extract_leakage_artist_tokens(a_raw, t_raw, include_cjk_aliases=True)
         for ea in extra_arts or ():
             toks.update(extract_leakage_artist_tokens(ea, None, include_cjk_aliases=True))
         for slug in extract_url_artist_slugs(row.get("item_url") or row.get("band_url"), row.get("source_seed")):
             toks.update(extract_leakage_artist_tokens(slug, None, include_cjk_aliases=True))
+        for tk in list(toks):
+            eb = strip_ensemble_suffixes(tk)
+            if eb:
+                toks.add(eb)
         nt = norm_title_nfkd(t_raw)
+        row_toks_list.append((toks, nt))
 
         # Granular suite checks
         if toks & blocklist.p6_artists:
             per_suite["bench_p6_artist_overlap"] += 1
-        if nt and any(f"{tk}|||{nt}" in blocklist.p6_artist_titles for tk in toks):
+        if (dt_str and int(dt_str) in blocklist.p6_deezer_track_ids) or (
+            nt and any(f"{tk}|||{nt}" in blocklist.p6_artist_titles for tk in toks)
+        ):
             per_suite["bench_p6_track_overlap"] += 1
         if toks & blocklist.ug1k_artists:
             per_suite["ug1k_artist_overlap"] += 1
-        if nt and any(f"{tk}|||{nt}" in blocklist.ug1k_artist_titles for tk in toks):
+        if (
+            (dt_str and int(dt_str) in blocklist.ug1k_deezer_track_ids)
+            or (it_str and int(it_str) in blocklist.ug1k_itunes_track_ids)
+            or (nt and any(f"{tk}|||{nt}" in blocklist.ug1k_artist_titles for tk in toks))
+        ):
             per_suite["ug1k_track_overlap"] += 1
         if toks & blocklist.personal_artists:
             per_suite["personal_library_v2_artist_overlap"] += 1
         if nt and any(f"{tk}|||{nt}" in blocklist.personal_artist_titles for tk in toks):
             per_suite["personal_library_v2_track_overlap"] += 1
 
+    canon_prop = _canonical_cluster_block_reasons(rows, direct_reasons)
+
+    for idx, row in enumerate(rows):
+        reason = direct_reasons[idx] or canon_prop.get(idx)
         if reason is not None:
+            a_raw = row.get("artist_raw") or row.get("norm_artist") or ""
+            t_raw = row.get("title_raw") or row.get("norm_title") or ""
+            toks, nt = row_toks_list[idx]
             entry = {
                 "track_id": row.get("track_id"),
                 "artist": a_raw,
                 "title": t_raw,
                 "reason": reason,
             }
-            if reason.startswith(("blocked_artist_title:", "blocked_recording_mbid:")):
+            if reason.startswith(
+                (
+                    "blocked_artist_title:",
+                    "blocked_recording_mbid:",
+                    "blocked_deezer_track_id:",
+                    "blocked_itunes_track_id:",
+                )
+            ):
                 track_overlaps.append(entry)
             else:
                 artist_overlaps.append(entry)
-                # If the exact track pair also overlaps, record both
                 if nt and any(f"{tk}|||{nt}" in blocklist.blocked_artist_titles for tk in toks):
                     track_overlaps.append(entry)
 
@@ -1533,30 +1774,62 @@ class HarvestStateDB:
                 max_idx = max(max_idx, int(m.group(1)))
         return max_idx + 1
 
-    def insert_packed_batch(self, rows: Sequence[dict[str, Any]]) -> None:
+    def existing_track_ids_and_stems(
+        self,
+        track_ids: Sequence[str],
+        stems: Sequence[str],
+    ) -> tuple[set[str], set[str]]:
+        """Return subsets of `track_ids` and `stems` already committed in `packed_tracks`."""
+        ex_tids: set[str] = set()
+        ex_stems: set[str] = set()
+        t_list = list(dict.fromkeys(str(t) for t in track_ids if t))
+        s_list = list(dict.fromkeys(str(s) for s in stems if s))
+        for i in range(0, len(t_list), 400):
+            chunk = t_list[i : i + 400]
+            ph = ",".join("?" * len(chunk))
+            for (v,) in self.con.execute(f"SELECT track_id FROM packed_tracks WHERE track_id IN ({ph})", chunk):
+                ex_tids.add(str(v))
+        for i in range(0, len(s_list), 400):
+            chunk = s_list[i : i + 400]
+            ph = ",".join("?" * len(chunk))
+            for (v,) in self.con.execute(f"SELECT stem FROM packed_tracks WHERE stem IN ({ph})", chunk):
+                ex_stems.add(str(v))
+        return ex_tids, ex_stems
+
+    def insert_packed_batch(self, rows: Sequence[dict[str, Any]]) -> int:
         if not rows:
-            return
-        self.con.executemany(
-            """
-            INSERT OR IGNORE INTO packed_tracks (
-                slot_idx, track_id, stem, source, source_tier, genre_bucket,
-                artist_raw, title_raw, norm_artist, primary_artist, norm_title, norm_album,
-                artist_tokens_json, artist_mbid, recording_mbid, deezer_artist_id, itunes_artist_id,
-                item_url, source_seed, shard, arcname, opus_bytes, samplerate, channels,
-                duration_s, seek_offset_s, fingerprint, rms_dbfs, norm_m18_rms_dbfs,
-                norm_m18_gain_db, packed_at
-            ) VALUES (
-                :slot_idx, :track_id, :stem, :source, :source_tier, :genre_bucket,
-                :artist_raw, :title_raw, :norm_artist, :primary_artist, :norm_title, :norm_album,
-                :artist_tokens_json, :artist_mbid, :recording_mbid, :deezer_artist_id, :itunes_artist_id,
-                :item_url, :source_seed, :shard, :arcname, :opus_bytes, :samplerate, :channels,
-                :duration_s, :seek_offset_s, :fingerprint, :rms_dbfs, :norm_m18_rms_dbfs,
-                :norm_m18_gain_db, :packed_at
+            return 0
+        cur = self.con.cursor()
+        cur.execute("BEGIN IMMEDIATE")
+        try:
+            cur.executemany(
+                """
+                INSERT INTO packed_tracks (
+                    slot_idx, track_id, stem, source, source_tier, genre_bucket,
+                    artist_raw, title_raw, norm_artist, primary_artist, norm_title, norm_album,
+                    artist_tokens_json, artist_mbid, recording_mbid, deezer_artist_id, itunes_artist_id,
+                    item_url, source_seed, shard, arcname, opus_bytes, samplerate, channels,
+                    duration_s, seek_offset_s, fingerprint, rms_dbfs, norm_m18_rms_dbfs,
+                    norm_m18_gain_db, packed_at
+                ) VALUES (
+                    :slot_idx, :track_id, :stem, :source, :source_tier, :genre_bucket,
+                    :artist_raw, :title_raw, :norm_artist, :primary_artist, :norm_title, :norm_album,
+                    :artist_tokens_json, :artist_mbid, :recording_mbid, :deezer_artist_id, :itunes_artist_id,
+                    :item_url, :source_seed, :shard, :arcname, :opus_bytes, :samplerate, :channels,
+                    :duration_s, :seek_offset_s, :fingerprint, :rms_dbfs, :norm_m18_rms_dbfs,
+                    :norm_m18_gain_db, :packed_at
+                )
+                """,
+                rows,
             )
-            """,
-            rows,
-        )
-        self.con.commit()
+            inserted = int(cur.rowcount)
+            if inserted != len(rows):
+                raise RuntimeError(f"Expected to insert {len(rows)} packed_tracks rows, inserted {inserted}")
+            self.con.commit()
+            return inserted
+        except Exception:
+            self.con.rollback()
+            raise
 
     def load_all_packed_manifest_rows(self) -> list[dict[str, Any]]:
         out: list[dict[str, Any]] = []
@@ -1638,6 +1911,32 @@ class Wave4PackWriter:
             return None
         self.check_disk_headroom()
 
+        # Pre-deduplicate against both this pending batch and already-committed SQLite rows
+        # BEFORE writing any `.tar` member or `feats_u8` slot so `slot_idx` can never desync.
+        pending_tids = [str(m["track_id"]) for m, _ in self._pending]
+        pending_stems = [str(m["stem"]) for m, _ in self._pending]
+        ex_tids, ex_stems = self.state_db.existing_track_ids_and_stems(pending_tids, pending_stems)
+
+        seen_tids: set[str] = set(ex_tids)
+        seen_stems: set[str] = set(ex_stems)
+        unique_pending: list[tuple[dict[str, Any], VerifiedClip]] = []
+        skipped_dups = 0
+        for meta, clip in self._pending:
+            tid = str(meta["track_id"])
+            stem = str(meta["stem"])
+            if tid in seen_tids or stem in seen_stems:
+                skipped_dups += 1
+                continue
+            seen_tids.add(tid)
+            seen_stems.add(stem)
+            unique_pending.append((meta, clip))
+
+        if skipped_dups:
+            log.warning("Skipped %d duplicate track_id/stem entries before shard flush", skipped_dups)
+        if not unique_pending:
+            self._pending.clear()
+            return None
+
         shard_name = f"wave4_audio_{self._next_shard_idx:04d}.tar"
         shard_path = self.audio_shards_dir / shard_name
         tmp_tar = self.audio_shards_dir / f".tmp_{os.getpid()}_{shard_name}"
@@ -1647,7 +1946,7 @@ class Wave4PackWriter:
         base_slot = self._next_slot
 
         with tarfile.open(tmp_tar, "w") as tf:
-            for offset, (meta, clip) in enumerate(self._pending):
+            for offset, (meta, clip) in enumerate(unique_pending):
                 slot = base_slot + offset
                 stem = str(meta["stem"])
                 arcname = f"{stem}.opus"
@@ -1706,10 +2005,20 @@ class Wave4PackWriter:
         os.fsync(self._feats_fd)
         os.fsync(self._scales_fd)
         os.fsync(self._aux_fd)
-        os.replace(tmp_tar, shard_path)
-        self.state_db.insert_packed_batch(db_rows)
+        try:
+            inserted = self.state_db.insert_packed_batch(db_rows)
+            if inserted != len(db_rows):
+                raise RuntimeError(f"Inserted {inserted} != {len(db_rows)} rows")
+        except Exception:
+            tmp_tar.unlink(missing_ok=True)
+            self._truncate_to_committed_slots()
+            raise
 
-        self._next_slot += len(self._pending)
+        os.replace(tmp_tar, shard_path)
+        self._next_slot += inserted
+        db_next = self.state_db.next_slot_idx()
+        if self._next_slot != db_next:
+            raise RuntimeError(f"slot_idx desync after flush: writer={self._next_slot} db={db_next}")
         self._next_shard_idx += 1
         self._pending.clear()
         self.write_frontend_meta()
@@ -1766,15 +2075,15 @@ class Wave4PackWriter:
 # ---------------------------------------------------------------------------
 
 
-def _compact_binary_file(
+def _stage_compacted_binary_file(
     path: Path,
     *,
     n_total: int,
     bad_slots: set[int],
     row_bytes: int,
     chunk_bytes: int = 16 * 1024 * 1024,
-) -> int:
-    """Stream-copy kept rows `[0..n_total) \\ bad_slots` into a temp file and atomically replace `path`."""
+) -> Path:
+    """Stream-copy kept rows `[0..n_total) \\ bad_slots` into a fsynced temp file (without replacing yet)."""
     expected_in = n_total * row_bytes
     actual_in = path.stat().st_size
     if actual_in != expected_in:
@@ -1794,23 +2103,41 @@ def _compact_binary_file(
 
     tmp_path = path.with_name(f".tmp_{os.getpid()}_{path.name}")
     kept_rows = n_total - len(bad_slots)
-    with path.open("rb") as src, tmp_path.open("wb") as dst:
-        for lo, hi in kept_ranges:
-            src.seek(lo * row_bytes)
-            rem = (hi - lo) * row_bytes
-            while rem > 0:
-                buf = src.read(min(chunk_bytes, rem))
-                if not buf:
-                    raise EOFError(f"Unexpected EOF compacting {path.name}")
-                dst.write(buf)
-                rem -= len(buf)
-        dst.flush()
-        os.fsync(dst.fileno())
-    if tmp_path.stat().st_size != kept_rows * row_bytes:
+    try:
+        with path.open("rb") as src, tmp_path.open("wb") as dst:
+            for lo, hi in kept_ranges:
+                src.seek(lo * row_bytes)
+                rem = (hi - lo) * row_bytes
+                while rem > 0:
+                    buf = src.read(min(chunk_bytes, rem))
+                    if not buf:
+                        raise EOFError(f"Unexpected EOF compacting {path.name}")
+                    dst.write(buf)
+                    rem -= len(buf)
+            dst.flush()
+            os.fsync(dst.fileno())
+        if tmp_path.stat().st_size != kept_rows * row_bytes:
+            raise RuntimeError(f"Compacted {path.name} size mismatch")
+        return tmp_path
+    except Exception:
         tmp_path.unlink(missing_ok=True)
-        raise RuntimeError(f"Compacted {path.name} size mismatch")
-    os.replace(tmp_path, path)
-    return kept_rows
+        raise
+
+
+def _write_manifest_jsonl_atomic(manifest_path: Path, rows: Sequence[dict[str, Any]]) -> Path:
+    """Atomically write `wave4_manifest.jsonl` via fsynced temp file + `os.replace`."""
+    tmp_m = manifest_path.with_name(f".tmp_{os.getpid()}_{manifest_path.name}")
+    try:
+        with tmp_m.open("w", encoding="utf-8") as mf:
+            for row in rows:
+                mf.write(json.dumps(row, ensure_ascii=False) + "\n")
+            mf.flush()
+            os.fsync(mf.fileno())
+        os.replace(tmp_m, manifest_path)
+        return manifest_path
+    except Exception:
+        tmp_m.unlink(missing_ok=True)
+        raise
 
 
 def prune_blocked_tracks(
@@ -1821,7 +2148,10 @@ def prune_blocked_tracks(
     blocklist: Wave4Blocklist | None = None,
     contiguous_energy_bands: bool = True,
 ) -> dict[str, Any]:
-    """Atomically remove any packed rows violating `verify_manifest_zero_overlap` or `w3_teacher_worker` gates."""
+    """Atomically remove any packed rows violating `verify_manifest_zero_overlap`, canonical clusters,
+    or `leakage_gate.assert_zero_eval_overlap`, refreshing `.tar`, `feats_u8`, SQLite, `frontend_meta.json`,
+    and `wave4_manifest.jsonl`.
+    """
     odir = Path(out_dir)
     if blocklist is None:
         if data_dir is None:
@@ -1834,19 +2164,27 @@ def prune_blocked_tracks(
 
     rows = state_db.load_all_packed_manifest_rows()
     n_total = len(rows)
+    manifest_path = odir / "wave4_manifest.jsonl"
     if n_total == 0:
+        if manifest_path.is_file():
+            _write_manifest_jsonl_atomic(manifest_path, [])
         return {"n_before": 0, "n_pruned": 0, "n_after": 0, "pruned_samples": []}
     if [int(r["slot_idx"]) for r in rows] != list(range(n_total)):
         raise ValueError("packed_tracks slot_idx must be contiguous 0..N-1 before pruning")
 
-    bad_rows: list[tuple[dict[str, Any], str]] = []
+    direct_reasons: list[str | None] = []
     for row in rows:
         a_raw = row.get("artist_raw") or row.get("norm_artist") or ""
         t_raw = row.get("title_raw") or row.get("norm_title") or ""
         extra_arts = row.get("artist_tokens") if isinstance(row.get("artist_tokens"), list) else None
+        dt_str = _extract_platform_track_id(row, "deezer_track_id", "deezer:", "dz_")
+        it_str = _extract_platform_track_id(row, "itunes_track_id", "itunes:", "it_")
         reason = blocklist.block_reason(
             a_raw,
             t_raw,
+            track_id=row.get("track_id"),
+            deezer_track_id=dt_str,
+            itunes_track_id=it_str,
             artist_mbid=row.get("artist_mbid"),
             recording_mbid=row.get("recording_mbid"),
             deezer_artist_id=row.get("deezer_artist_id"),
@@ -1857,10 +2195,19 @@ def prune_blocked_tracks(
         )
         if reason is None:
             reason = _row_blocklist_reason(row, tw_bl, strict_collapsed=True)
-        if reason is not None:
-            bad_rows.append((row, reason))
+        direct_reasons.append(reason)
+
+    canon_prop = _canonical_cluster_block_reasons(rows, direct_reasons)
+    bad_rows: list[tuple[dict[str, Any], str]] = []
+    for idx, row in enumerate(rows):
+        rsn = direct_reasons[idx] or canon_prop.get(idx)
+        if rsn is not None:
+            bad_rows.append((row, rsn))
 
     if not bad_rows:
+        # Still keep wave4_manifest.jsonl synchronized if present
+        if manifest_path.is_file():
+            _write_manifest_jsonl_atomic(manifest_path, rows)
         return {"n_before": n_total, "n_pruned": 0, "n_after": n_total, "pruned_samples": []}
 
     bad_slots = {int(r["slot_idx"]) for r, _ in bad_rows}
@@ -1868,75 +2215,128 @@ def prune_blocked_tracks(
     for r, _ in bad_rows:
         bad_by_shard.setdefault(str(r["shard"]), set()).add(str(r["arcname"]))
 
-    # 1. Atomically rewrite affected .tar shards without the blocked .opus members
-    shards_dir = odir / "audio_shards"
-    for shard_name, bad_arcs in sorted(bad_by_shard.items()):
-        shard_path = shards_dir / shard_name
-        tmp_tar = shards_dir / f".tmp_{os.getpid()}_{shard_name}"
-        kept_members = 0
-        with tarfile.open(shard_path, "r") as src_tf, tarfile.open(tmp_tar, "w") as dst_tf:
-            for member in src_tf.getmembers():
-                if member.name in bad_arcs:
-                    continue
-                fobj = src_tf.extractfile(member)
-                if fobj is None:
-                    continue
-                data = fobj.read()
-                ti = tarfile.TarInfo(name=member.name)
-                ti.size = len(data)
-                ti.mtime = member.mtime
-                dst_tf.addfile(ti, io.BytesIO(data))
-                kept_members += 1
-        if kept_members == 0:
-            tmp_tar.unlink(missing_ok=True)
-            shard_path.unlink(missing_ok=True)
-        else:
-            os.replace(tmp_tar, shard_path)
-
-    # 2. Atomically compact `feats_u8` binary arrays
-    feats_dir = odir / "feats_u8"
-    for fname, rbytes in (
-        ("frontend_feats_u8.bin", FEATS_U8_ROW_BYTES),
-        ("frontend_scales_f32.bin", SCALES_F32_ROW_BYTES),
-        ("frontend_aux_fp16.bin", AUX_FP16_ROW_BYTES),
-    ):
-        _compact_binary_file(feats_dir / fname, n_total=n_total, bad_slots=bad_slots, row_bytes=rbytes)
-
-    # 3. Atomically delete bad rows & renumber slot_idx = 0..kept-1 in SQLite
     kept_old_slots = [idx for idx in range(n_total) if idx not in bad_slots]
-    with state_db.lock:
-        cur = state_db.con.cursor()
-        cur.execute("BEGIN IMMEDIATE")
-        cur.executemany("DELETE FROM packed_tracks WHERE slot_idx = ?", [(s,) for s in sorted(bad_slots)])
-        # Shift positive slots to negative temp range to avoid PRIMARY KEY collisions during renumbering
-        cur.execute("UPDATE packed_tracks SET slot_idx = -(slot_idx + 1)")
-        cur.executemany(
-            "UPDATE packed_tracks SET slot_idx = ? WHERE slot_idx = ?",
-            [(new_idx, -(old_idx + 1)) for new_idx, old_idx in enumerate(kept_old_slots)],
-        )
-        state_db.con.commit()
+    kept_rows_reindexed: list[dict[str, Any]] = []
+    for new_idx, old_idx in enumerate(kept_old_slots):
+        r_copy = dict(rows[old_idx])
+        r_copy["slot_idx"] = new_idx
+        kept_rows_reindexed.append(r_copy)
 
-    # 4. Rewrite frontend_meta.json atomically
-    writer = Wave4PackWriter(
-        odir,
-        state_db,
-        contiguous_energy_bands=contiguous_energy_bands,
-        min_free_disk_bytes=1024,
-    )
+    # Phase 1: Stage & fsync ALL temp files BEFORE mutating any committed state (crash-safe)
+    staged_replacements: list[tuple[Path, Path]] = []
+    shards_to_unlink: list[Path] = []
     try:
-        writer.write_frontend_meta()
-    finally:
-        for fd in (writer._feats_fd, writer._scales_fd, writer._aux_fd):
+        # 1a. Stage rewritten .tar shards
+        shards_dir = odir / "audio_shards"
+        for shard_name, bad_arcs in sorted(bad_by_shard.items()):
+            shard_path = shards_dir / shard_name
+            tmp_tar = shards_dir / f".tmp_{os.getpid()}_{shard_name}"
+            kept_members = 0
+            with tarfile.open(shard_path, "r") as src_tf, tarfile.open(tmp_tar, "w") as dst_tf:
+                for member in src_tf.getmembers():
+                    if member.name in bad_arcs:
+                        continue
+                    fobj = src_tf.extractfile(member)
+                    if fobj is None:
+                        continue
+                    data = fobj.read()
+                    ti = tarfile.TarInfo(name=member.name)
+                    ti.size = len(data)
+                    ti.mtime = member.mtime
+                    dst_tf.addfile(ti, io.BytesIO(data))
+                    kept_members += 1
+            if kept_members == 0:
+                tmp_tar.unlink(missing_ok=True)
+                shards_to_unlink.append(shard_path)
+            else:
+                with tmp_tar.open("rb") as f_chk:
+                    os.fsync(f_chk.fileno())
+                staged_replacements.append((tmp_tar, shard_path))
+
+        # 1b. Stage compacted `feats_u8` binary arrays
+        feats_dir = odir / "feats_u8"
+        for fname, rbytes in (
+            ("frontend_feats_u8.bin", FEATS_U8_ROW_BYTES),
+            ("frontend_scales_f32.bin", SCALES_F32_ROW_BYTES),
+            ("frontend_aux_fp16.bin", AUX_FP16_ROW_BYTES),
+        ):
+            target_bin = feats_dir / fname
+            tmp_bin = _stage_compacted_binary_file(
+                target_bin, n_total=n_total, bad_slots=bad_slots, row_bytes=rbytes
+            )
+            staged_replacements.append((tmp_bin, target_bin))
+
+        # 1c. Stage fresh `frontend_meta.json`
+        kept_keys = [str(r["stem"]) for r in kept_rows_reindexed]
+        n_kept = len(kept_keys)
+        meta_path = feats_dir / "frontend_meta.json"
+        tmp_meta = meta_path.with_name(f".tmp_{os.getpid()}_{meta_path.name}")
+        meta_doc = {
+            "n_tracks": n_kept,
+            "n_requested": n_kept,
+            "n_written": n_kept,
+            "n_missing": 0,
+            "n_channels": FEATS_CHANNELS,
+            "n_frames": FEATS_FRAMES,
+            "aux_dim": AUX_DIM,
+            "n_samples": CHUNK_SAMPLES,
+            "target_sr": TARGET_SR,
+            "contiguous_energy_bands": bool(contiguous_energy_bands),
+            "dtype": "uint8_per_channel",
+            "scales_dtype": "float32",
+            "keys": kept_keys,
+            "present_keys": kept_keys,
+            "disk_bytes": n_kept * (FEATS_U8_ROW_BYTES + SCALES_F32_ROW_BYTES + AUX_FP16_ROW_BYTES),
+            "tars_unlinked": False,
+            "build_s": 0.0,
+        }
+        with tmp_meta.open("w", encoding="utf-8") as mf_out:
+            mf_out.write(json.dumps(meta_doc))
+            mf_out.flush()
+            os.fsync(mf_out.fileno())
+        staged_replacements.append((tmp_meta, meta_path))
+
+        # 1d. Stage fresh `wave4_manifest.jsonl`
+        tmp_manifest = manifest_path.with_name(f".tmp_{os.getpid()}_{manifest_path.name}")
+        with tmp_manifest.open("w", encoding="utf-8") as m_out:
+            for row in kept_rows_reindexed:
+                m_out.write(json.dumps(row, ensure_ascii=False) + "\n")
+            m_out.flush()
+            os.fsync(m_out.fileno())
+        staged_replacements.append((tmp_manifest, manifest_path))
+
+        # Phase 2: Commit SQLite delete + renumber in one atomic transaction
+        with state_db.lock:
+            cur = state_db.con.cursor()
+            cur.execute("BEGIN IMMEDIATE")
             try:
-                os.close(fd)
-            except OSError:
-                pass
+                cur.executemany("DELETE FROM packed_tracks WHERE slot_idx = ?", [(s,) for s in sorted(bad_slots)])
+                cur.execute("UPDATE packed_tracks SET slot_idx = -(slot_idx + 1)")
+                cur.executemany(
+                    "UPDATE packed_tracks SET slot_idx = ? WHERE slot_idx = ?",
+                    [(new_idx, -(old_idx + 1)) for new_idx, old_idx in enumerate(kept_old_slots)],
+                )
+                state_db.con.commit()
+            except Exception:
+                state_db.con.rollback()
+                raise
+
+        # Phase 3: Atomically swap all staged temp files into place
+        for tmp_p, dst_p in staged_replacements:
+            os.replace(tmp_p, dst_p)
+        for empty_sh in shards_to_unlink:
+            empty_sh.unlink(missing_ok=True)
+    except Exception:
+        for tmp_p, _dst_p in staged_replacements:
+            tmp_p.unlink(missing_ok=True)
+        raise
 
     return {
         "n_before": n_total,
         "n_pruned": len(bad_rows),
         "n_after": len(kept_old_slots),
         "shards_rewritten": len(bad_by_shard),
+        "manifest_refreshed": True,
         "pruned_samples": [
             {"slot_idx": int(r["slot_idx"]), "track_id": r["track_id"], "artist": r["artist_raw"], "reason": rsn}
             for r, rsn in bad_rows[:25]
@@ -1970,9 +2370,11 @@ def verify_and_export_wave4_pack(
         fail_closed=True,
     )
     bl_json = odir / "wave4_blocklist.json"
-    teacher_gate_report: dict[str, Any] | None = None
-    if bl_json.is_file():
-        teacher_gate_report = assert_zero_eval_overlap(rows, [bl_json], strict_collapsed=True)
+    if not bl_json.is_file():
+        raise FileNotFoundError(
+            f"FAIL-CLOSED: required blocklist JSON missing for teacher overlap gate: {bl_json}"
+        )
+    teacher_gate_report = assert_zero_eval_overlap(rows, [bl_json], strict_collapsed=True)
 
     # 2. Verify binary sizes match exact row count
     n = len(rows)
@@ -2034,12 +2436,7 @@ def verify_and_export_wave4_pack(
             raise AssertionError(f"feats_u8 spot-check cosine too low: {min_cos:.6f}")
 
     # 4. Write final wave4_manifest.jsonl (ONLY after zero-leakage gate passes!)
-    manifest_path = odir / "wave4_manifest.jsonl"
-    tmp_m = manifest_path.with_name(f".tmp_{os.getpid()}_{manifest_path.name}")
-    with tmp_m.open("w", encoding="utf-8") as mf:
-        for row in rows:
-            mf.write(json.dumps(row, ensure_ascii=False) + "\n")
-    os.replace(tmp_m, manifest_path)
+    _write_manifest_jsonl_atomic(odir / "wave4_manifest.jsonl", rows)
 
     # 5. Summary & Verification report
     by_source = Counter(r["source"] for r in rows)
