@@ -275,10 +275,11 @@ class DiffV2Attention(nn.Module):
                 out = self.subln(out)
             out = self.attn_drop(out)
         else:
-            # Fused QKV+lambda projection reads `x` from HBM once instead of 4x, merges 48 small
-            # projection GEMMs (including N=12 lambda_proj with 10.7x MXU-128 waste) into 12 large
-            # MXU-aligned GEMMs, and eliminates 3x backward d_x gradient-add passes per layer.
-            if self.fused_qkv:
+            # Fused QKV+lambda projection reads `x` from HBM once instead of 4x on CUDA/CPU.
+            # On native TorchTPU (`tpu`), concatenating 4 separate fp32 nn.Parameters into an unaligned
+            # (N=3592) tensor breaks XLA weight layout fusion & slows 1L DiffV2Attention by 3.27x
+            # (8.35ms -> 2.55ms on V5E1) and compile time by 4.5x; run the 4 projections directly on TPU.
+            if self.fused_qkv and x.device.type != "tpu":
                 w_qkvl = torch.cat(
                     (self.q_proj.weight, self.k_proj.weight, self.v_proj.weight, self.lambda_proj.weight),
                     dim=0,

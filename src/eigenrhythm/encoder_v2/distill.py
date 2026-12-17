@@ -27,6 +27,7 @@ from __future__ import annotations
 import math
 import os
 import random
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, ClassVar
@@ -2333,6 +2334,8 @@ class CompiledPostBackwardStep:
         self._raw_accum_fn: Any = None
         self._step_accum_fn: Any = None
         self._raw_step_accum_fn: Any = None
+        self._step_from_bufs_fn: Any = None
+        self._raw_step_from_bufs_fn: Any = None
         self._compiled_fn_cache: dict[tuple[Any, ...], dict[str, Any]] = {}
         self._compiled_enabled: bool = False
         self._compile_reason: str = "uninitialized"
@@ -2364,6 +2367,8 @@ class CompiledPostBackwardStep:
         self._raw_accum_fn = None
         self._step_accum_fn = None
         self._raw_step_accum_fn = None
+        self._step_from_bufs_fn = None
+        self._raw_step_from_bufs_fn = None
         self._compiled_enabled = False
         self._compile_reason = "uninitialized"
 
@@ -2562,6 +2567,8 @@ class CompiledPostBackwardStep:
             self._accum_fn = cached["accum_fn"]
             self._raw_step_accum_fn = cached["raw_step_accum_fn"]
             self._step_accum_fn = cached["step_accum_fn"]
+            self._raw_step_from_bufs_fn = cached["raw_step_from_bufs_fn"]
+            self._step_from_bufs_fn = cached["step_from_bufs_fn"]
             self._compiled_enabled = bool(cached["compiled_enabled"])
             self._compile_reason = str(cached["compile_reason"])
         else:
@@ -2733,19 +2740,54 @@ class CompiledPostBackwardStep:
                 )
                 return total_norm, eff_loss
 
+            @torch.no_grad()
+            def _fused_step_from_bufs_explicit(
+                grad_bufs_in: list[torch.Tensor],
+                loss_accum_in: torch.Tensor,
+                inv_accum_t: torch.Tensor,
+                params_per_group: list[list[torch.Tensor]],
+                exp_avgs_per_group: list[list[torch.Tensor]],
+                exp_avg_sqs_per_group: list[list[torch.Tensor]],
+                ema_dsts_in: list[torch.Tensor],
+                lr_vec: torch.Tensor,
+                step_tensors: list[torch.Tensor],
+                ema_step_t_in: torch.Tensor | None,
+            ) -> tuple[torch.Tensor, torch.Tensor]:
+                eff_loss = loss_accum_in * inv_accum_t.to(dtype=loss_accum_in.dtype)
+                grads_per_group: list[list[torch.Tensor]] = []
+                offset = 0
+                for n_p, _b1, _b2, _eps, _wd in group_meta:
+                    grads_per_group.append(grad_bufs_in[offset : offset + n_p])
+                    offset += n_p
+                total_norm = _apply_adamw_ema_core(
+                    grads_per_group,
+                    params_per_group,
+                    exp_avgs_per_group,
+                    exp_avg_sqs_per_group,
+                    ema_dsts_in,
+                    lr_vec,
+                    step_tensors,
+                    ema_step_t_in,
+                    eff_loss,
+                )
+                return total_norm, eff_loss
+
             self._raw_step_explicit_fn = _fused_step_explicit
             self._raw_accum_fn = _accum_microbatch_explicit
             self._raw_step_accum_fn = _fused_step_with_accum_explicit
+            self._raw_step_from_bufs_fn = _fused_step_from_bufs_explicit
 
             step_exp_c, en1, rsn1 = self._compile_callable(_fused_step_explicit)
             accum_c, en2, rsn2 = self._compile_callable(_accum_microbatch_explicit)
             step_acc_c, en3, rsn3 = self._compile_callable(_fused_step_with_accum_explicit)
+            step_bufs_c, en4, rsn4 = self._compile_callable(_fused_step_from_bufs_explicit)
 
             self._step_explicit_fn = step_exp_c
             self._accum_fn = accum_c
             self._step_accum_fn = step_acc_c
-            self._compiled_enabled = bool(en1 and en2 and en3)
-            self._compile_reason = rsn1 if en1 else (rsn2 if not en2 else rsn3)
+            self._step_from_bufs_fn = step_bufs_c
+            self._compiled_enabled = bool(en1 and en2 and en3 and en4)
+            self._compile_reason = rsn1 if en1 else (rsn2 if not en2 else (rsn3 if not en3 else rsn4))
             self._compiled_fn_cache[sig] = {
                 "raw_step_explicit_fn": self._raw_step_explicit_fn,
                 "step_explicit_fn": self._step_explicit_fn,
@@ -2753,6 +2795,8 @@ class CompiledPostBackwardStep:
                 "accum_fn": self._accum_fn,
                 "raw_step_accum_fn": self._raw_step_accum_fn,
                 "step_accum_fn": self._step_accum_fn,
+                "raw_step_from_bufs_fn": self._raw_step_from_bufs_fn,
+                "step_from_bufs_fn": self._step_from_bufs_fn,
                 "compiled_enabled": self._compiled_enabled,
                 "compile_reason": self._compile_reason,
             }
@@ -2906,6 +2950,53 @@ class CompiledPostBackwardStep:
             self.sync_grads_to_params()
         self._accum_active = False
         # Keep PyTorch LRScheduler step-order check happy (no spurious lr_scheduler-before-optimizer warning)
+        self.optimizer._opt_called = True  # type: ignore[attr-defined]
+        return total_norm, eff_loss
+
+    @torch.no_grad()
+    def step_from_bufs(
+        self,
+        *,
+        loss_scale: float = 1.0,
+        sync_grads_to_params: bool = False,
+        pre_step_tpu_sync: bool = True,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Run clip + decoupled AdamW + EMA directly from already-accumulated `grad_bufs` & `loss_accum`.
+
+        On native TorchTPU (`tpu`), an optional single `tpu_sync(wait=True)` immediately before
+        dispatching `_step_from_bufs_fn` avoids the TorchTPU 2.14 async queue aliasing stall between
+        the preceding single-graph microbatch kernel and the in-place parameter update kernel
+        (empirically -168 ms/step on V5E1: 564 ms -> 396 ms).
+        """
+        if not self._initialized:
+            raise RuntimeError("CompiledPostBackwardStep.step_from_bufs called before initialization")
+        self._assert_live_bindings()
+        assert self._loss_accum is not None
+        if pre_step_tpu_sync and self._loss_accum.device.type == "tpu":
+            tpu_sync(wait=True)
+        inv_accum_t = self.inv_accum_tensor(
+            float(loss_scale), device=self._loss_accum.device, dtype=self._loss_accum.dtype
+        )
+        lr_vec = self._refresh_lr_device()
+        params_pg = [sp["params"] for sp in self._group_specs]
+        exp_avgs_pg = [sp["exp_avgs"] for sp in self._group_specs]
+        exp_avg_sqs_pg = [sp["exp_avg_sqs"] for sp in self._group_specs]
+        step_ts = [sp["step_t"] for sp in self._group_specs]
+        total_norm, eff_loss = self._step_from_bufs_fn(
+            self._grad_bufs,
+            self._loss_accum,
+            inv_accum_t,
+            params_pg,
+            exp_avgs_pg,
+            exp_avg_sqs_pg,
+            self._ema_dsts,
+            lr_vec,
+            step_ts,
+            self._ema_step_t,
+        )
+        if sync_grads_to_params:
+            self.sync_grads_to_params()
+        self._accum_active = False
         self.optimizer._opt_called = True  # type: ignore[attr-defined]
         return total_norm, eff_loss
 
@@ -3149,6 +3240,370 @@ class Stage1ForwardLossModule(nn.Module):
         out = self.model(feats=f_in, aux_stats=a_in, return_teacher=True, include_cf=False)
         loss, _ = self.criterion(out, tgt_in, return_metrics=False)
         return loss
+
+
+class CompiledSingleGraphStage1Step:
+    """Single-graph `torch.func.grad_and_value` + `functional_call` + fused `grad_accum` Stage-1 runner.
+
+    Eliminates the AOTAutograd forward/backward split boundary AND the separate microbatch
+    accumulation executable on TorchTPU (`tpu`), lowering `dequant + whitener + aug + SpecAugment +
+    model + loss + backward + grad_accum` into ONE monolithic XLA executable.
+
+    Live V5E1 telemetry (`v2.3-w4-wide`, `B=32x6`, `T=128`, `gc=0`):
+      - Split AOTAutograd (`gc=1`): `947.9 ms/step` (`18.03%` model MFU)
+      - Single-graph (`gc=0` + pre-opt `tpu_sync`): `396.2 ms/step` compute / `420.0 ms/step` w/ overlapped
+        uint8 H2D (`40.7-43.1%` model MFU, `3.61 GiB` scratch HBM -> `~11.0 GiB` free HBM).
+
+    Requires `model.grad_checkpoint == False` (`torch.func.grad_and_value` does not support
+    saved-tensor activation-checkpoint hooks) and reuses `post_bwd_step`'s static `grad_bufs`
+    and `loss_accum` with zero recompilation across `post_bwd_step.reset()` / checkpoint restore.
+    """
+
+    def __init__(
+        self,
+        fwd_loss_mod: Stage1ForwardLossModule,
+        post_bwd_step: CompiledPostBackwardStep,
+        *,
+        amp_dtype: torch.dtype | None = None,
+        compile_backend: str | Callable[..., Any] | None = "tpu",
+        compile_mode: str = "default",
+    ):
+        self.fwd_loss_mod = fwd_loss_mod
+        self.post_bwd_step = post_bwd_step
+        self.amp_dtype = amp_dtype
+        self.compile_backend = compile_backend
+        self.compile_mode = str(compile_mode)
+
+        opt_param_ids = {id(p) for g in post_bwd_step.optimizer.param_groups for p in g["params"]}
+        self._p_train_names: list[str] = []
+        self._p_train_objs: list[nn.Parameter] = []
+        self._p_frozen_names: list[str] = []
+        self._p_frozen_objs: list[nn.Parameter] = []
+        for name, p in fwd_loss_mod.named_parameters():
+            if id(p) in opt_param_ids and p.requires_grad:
+                self._p_train_names.append(name)
+                self._p_train_objs.append(p)
+            else:
+                self._p_frozen_names.append(name)
+                self._p_frozen_objs.append(p)
+        self._buf_names: list[str] = [k for k, _ in fwd_loss_mod.named_buffers()]
+        self._p_train_list: list[torch.Tensor] = []
+        self._p_frozen_dict: dict[str, torch.Tensor] = {}
+        self._bufs_dict: dict[str, torch.Tensor] = {}
+        self._compiled_mb_cache: dict[tuple[Any, ...], Any] = {}
+        self._raw_mb_cache: dict[tuple[Any, ...], Any] = {}
+        self.rebind()
+
+    def rebind(self) -> None:
+        """Refresh detached parameter/buffer views (zero-copy) after checkpoint restore or `.to(device)`."""
+        self._p_train_list = [p.detach() for p in self._p_train_objs]
+        self._p_frozen_dict = {
+            nm: p.detach() for nm, p in zip(self._p_frozen_names, self._p_frozen_objs, strict=True)
+        }
+        named_bufs = dict(self.fwd_loss_mod.named_buffers())
+        self._bufs_dict = {nm: named_bufs[nm].detach() for nm in self._buf_names if nm in named_bufs}
+
+    def _ensure_post_bwd_initialized(self) -> list[torch.Tensor]:
+        pb = self.post_bwd_step
+        if not pb.has_active_params:
+            if not pb.init_from_active_params(self._p_train_objs):
+                raise RuntimeError("CompiledSingleGraphStage1Step failed to initialize CompiledPostBackwardStep")
+        else:
+            pb._assert_live_bindings()
+        id_to_buf = {id(p): buf for p, buf in zip(pb._active_params, pb._grad_bufs, strict=True)}
+        missing = [nm for nm, p in zip(self._p_train_names, self._p_train_objs, strict=True) if id(p) not in id_to_buf]
+        if missing:
+            raise RuntimeError(
+                f"CompiledSingleGraphStage1Step parameter mismatch with CompiledPostBackwardStep: "
+                f"missing {len(missing)} params (e.g. {missing[:3]})"
+            )
+        return [id_to_buf[id(p)] for p in self._p_train_objs]
+
+    def _compile_mb_fn(self, fn: Any) -> Any:
+        be = self.compile_backend
+        if be == "tpu":
+            return torch.compile(fn, backend="tpu", dynamic=False)
+        if be == "inductor":
+            return torch.compile(fn, mode=self.compile_mode, dynamic=False)
+        if be == "aot_eager" or callable(be):
+            return torch.compile(fn, backend=be, dynamic=False)
+        return fn
+
+    def _get_or_build_mb_fn(
+        self,
+        *,
+        use_u8: bool,
+        apply_input_aug: bool,
+        apply_spec_aug: bool,
+        in_tail: bool,
+        drop_ratio: float,
+        micro_batch_size: int,
+        dev_type: str,
+        use_amp: bool,
+    ) -> Any:
+        key = (
+            bool(use_u8),
+            bool(apply_input_aug),
+            bool(apply_spec_aug),
+            bool(in_tail),
+            round(float(drop_ratio), 6),
+            int(micro_batch_size),
+            str(dev_type),
+            bool(use_amp),
+        )
+        cached = self._compiled_mb_cache.get(key)
+        if cached is not None:
+            return cached
+
+        mod = self.fwd_loss_mod
+        p_train_names = tuple(self._p_train_names)
+        amp_dt = self.amp_dtype or torch.bfloat16
+
+        if use_u8:
+            def _loss_fn_u8(
+                p_vals: list[torch.Tensor],
+                p_froz: dict[str, torch.Tensor],
+                bufs: dict[str, torch.Tensor],
+                f_u8: torch.Tensor,
+                f_sc: torch.Tensor,
+                aux_s: torch.Tensor,
+                tgts: dict[str, torch.Tensor],
+            ) -> torch.Tensor:
+                state = dict(bufs)
+                state.update(p_froz)
+                for nm, pv in zip(p_train_names, p_vals, strict=True):
+                    state[nm] = pv
+                with torch.amp.autocast(device_type=dev_type, dtype=amp_dt, enabled=use_amp):
+                    return torch.func.functional_call(
+                        mod,
+                        state,
+                        (None, aux_s, tgts),
+                        kwargs={
+                            "feats_u8": f_u8,
+                            "feats_lo_sc": f_sc,
+                            "apply_input_aug": bool(apply_input_aug),
+                            "apply_spec_aug": bool(apply_spec_aug),
+                            "in_tail": bool(in_tail),
+                        },
+                    )
+
+            gv_u8 = torch.func.grad_and_value(_loss_fn_u8)
+
+            @torch.no_grad()
+            def _mb_step_u8(
+                p_vals: list[torch.Tensor],
+                p_froz: dict[str, torch.Tensor],
+                bufs: dict[str, torch.Tensor],
+                gbufs: list[torch.Tensor],
+                lacc: torch.Tensor,
+                f_u8: torch.Tensor,
+                f_sc: torch.Tensor,
+                aux_s: torch.Tensor,
+                tgts: dict[str, torch.Tensor],
+                is_first_t: torch.Tensor,
+                scale_t: torch.Tensor,
+            ) -> torch.Tensor:
+                with torch.enable_grad():
+                    grads, loss = gv_u8(p_vals, p_froz, bufs, f_u8, f_sc, aux_s, tgts)
+                for buf, g in zip(gbufs, grads, strict=True):
+                    gs = g * scale_t
+                    buf.copy_(torch.where(is_first_t, gs, buf + gs))
+                lf = loss.detach().to(dtype=lacc.dtype)
+                lacc.copy_(torch.where(is_first_t, lf, lacc + lf))
+                return lacc
+
+            raw_fn: Any = _mb_step_u8
+        else:
+            def _loss_fn_dense(
+                p_vals: list[torch.Tensor],
+                p_froz: dict[str, torch.Tensor],
+                bufs: dict[str, torch.Tensor],
+                f_in: torch.Tensor,
+                aux_s: torch.Tensor,
+                tgts: dict[str, torch.Tensor],
+            ) -> torch.Tensor:
+                state = dict(bufs)
+                state.update(p_froz)
+                for nm, pv in zip(p_train_names, p_vals, strict=True):
+                    state[nm] = pv
+                with torch.amp.autocast(device_type=dev_type, dtype=amp_dt, enabled=use_amp):
+                    return torch.func.functional_call(
+                        mod,
+                        state,
+                        (f_in, aux_s, tgts),
+                        kwargs={
+                            "apply_input_aug": bool(apply_input_aug),
+                            "apply_spec_aug": bool(apply_spec_aug),
+                            "in_tail": bool(in_tail),
+                        },
+                    )
+
+            gv_dense = torch.func.grad_and_value(_loss_fn_dense)
+
+            @torch.no_grad()
+            def _mb_step_dense(
+                p_vals: list[torch.Tensor],
+                p_froz: dict[str, torch.Tensor],
+                bufs: dict[str, torch.Tensor],
+                gbufs: list[torch.Tensor],
+                lacc: torch.Tensor,
+                f_in: torch.Tensor,
+                aux_s: torch.Tensor,
+                tgts: dict[str, torch.Tensor],
+                is_first_t: torch.Tensor,
+                scale_t: torch.Tensor,
+            ) -> torch.Tensor:
+                with torch.enable_grad():
+                    grads, loss = gv_dense(p_vals, p_froz, bufs, f_in, aux_s, tgts)
+                for buf, g in zip(gbufs, grads, strict=True):
+                    gs = g * scale_t
+                    buf.copy_(torch.where(is_first_t, gs, buf + gs))
+                lf = loss.detach().to(dtype=lacc.dtype)
+                lacc.copy_(torch.where(is_first_t, lf, lacc + lf))
+                return lacc
+
+            raw_fn = _mb_step_dense
+
+        compiled_fn = self._compile_mb_fn(raw_fn)
+        self._raw_mb_cache[key] = raw_fn
+        self._compiled_mb_cache[key] = compiled_fn
+        return compiled_fn
+
+    def run_microbatch(
+        self,
+        *,
+        feats: torch.Tensor | None = None,
+        feats_u8: torch.Tensor | None = None,
+        feats_lo_sc: torch.Tensor | None = None,
+        aux_stats: torch.Tensor,
+        targets: dict[str, torch.Tensor],
+        is_first: bool,
+        loss_scale: float,
+        apply_input_aug: bool = False,
+        apply_spec_aug: bool = False,
+        in_tail: bool = False,
+    ) -> torch.Tensor:
+        """Run one fused single-graph `fwd + bwd + grad_accum` microbatch (0 host syncs)."""
+        raw_model = getattr(self.fwd_loss_mod.model, "_orig_mod", self.fwd_loss_mod.model)
+        if bool(getattr(raw_model, "grad_checkpoint", False)):
+            raise RuntimeError(
+                "CompiledSingleGraphStage1Step requires model.grad_checkpoint=False "
+                "(torch.func.grad_and_value does not support saved-tensor checkpoint hooks)"
+            )
+        self.fwd_loss_mod.model.train()
+        use_u8 = feats is None
+        if use_u8:
+            assert feats_u8 is not None and feats_lo_sc is not None, (
+                "CompiledSingleGraphStage1Step requires either feats or (feats_u8, feats_lo_sc)"
+            )
+            dev_t = feats_u8
+            micro_b = int(feats_u8.shape[0])
+        else:
+            assert feats is not None
+            dev_t = feats
+            micro_b = int(feats.shape[0])
+
+        gbufs = self._ensure_post_bwd_initialized()
+        pb = self.post_bwd_step
+        assert pb._loss_accum is not None and pb._true_t is not None and pb._false_t is not None
+        is_first_t = pb._true_t if is_first else pb._false_t
+        scale_t = pb.inv_accum_tensor(float(loss_scale), device=pb._loss_accum.device, dtype=torch.float32)
+
+        dev_type = _amp_dev_type(dev_t)
+        use_amp = self.amp_dtype is not None and dev_type in ("cuda", "tpu", "xla")
+        fn = self._get_or_build_mb_fn(
+            use_u8=use_u8,
+            apply_input_aug=apply_input_aug,
+            apply_spec_aug=apply_spec_aug,
+            in_tail=in_tail,
+            drop_ratio=float(getattr(raw_model, "drop_ratio", 0.0)),
+            micro_batch_size=micro_b,
+            dev_type=dev_type,
+            use_amp=use_amp,
+        )
+        if use_u8:
+            assert feats_u8 is not None and feats_lo_sc is not None
+            out_lacc = fn(
+                self._p_train_list,
+                self._p_frozen_dict,
+                self._bufs_dict,
+                gbufs,
+                pb._loss_accum,
+                feats_u8,
+                feats_lo_sc,
+                aux_stats,
+                targets,
+                is_first_t,
+                scale_t,
+            )
+        else:
+            assert feats is not None
+            out_lacc = fn(
+                self._p_train_list,
+                self._p_frozen_dict,
+                self._bufs_dict,
+                gbufs,
+                pb._loss_accum,
+                feats,
+                aux_stats,
+                targets,
+                is_first_t,
+                scale_t,
+            )
+        pb._accum_active = True
+        return out_lacc
+
+    def step_optimizer(
+        self,
+        *,
+        loss_scale: float,
+        scheduler: torch.optim.lr_scheduler.LRScheduler | None = None,
+        ema: ModelEMA | None = None,
+        return_metrics: bool = False,
+        error_if_nonfinite: bool = False,
+        pre_step_tpu_sync: bool = True,
+    ) -> dict[str, Any]:
+        """Finalize accumulated step via `CompiledPostBackwardStep.step_from_bufs` (fail-closed NaN/Inf)."""
+        pb = self.post_bwd_step
+        need_host_check = bool(return_metrics or error_if_nonfinite)
+        total_norm, eff_loss_t = pb.step_from_bufs(
+            loss_scale=float(loss_scale),
+            sync_grads_to_params=need_host_check,
+            pre_step_tpu_sync=pre_step_tpu_sync,
+        )
+        is_xla = eff_loss_t.device.type == "xla"
+        metrics: dict[str, Any] = {}
+        if need_host_check:
+            loss_val = float(eff_loss_t.item())
+            gn_val = float(total_norm.item())
+            if return_metrics:
+                metrics["loss_total"] = loss_val
+                metrics["grad_norm"] = gn_val
+            if not (math.isfinite(loss_val) and math.isfinite(gn_val)):
+                metrics["skipped_nonfinite_step"] = True
+                if error_if_nonfinite:
+                    raise RuntimeError(
+                        f"Non-finite Stage-1 step aborted before optimizer.step(): loss={loss_val}, grad_norm={gn_val}"
+                    )
+                if not return_metrics:
+                    metrics["_loss_tensor"] = eff_loss_t
+                return metrics
+            if scheduler is not None:
+                _step_scheduler_device_safe(scheduler, pb.optimizer, is_xla=is_xla)
+            if return_metrics and ema is not None:
+                metrics["ema_decay"] = float(pb.current_ema_decay())
+            if is_xla:
+                xla_sync()
+            if not return_metrics:
+                metrics["_loss_tensor"] = eff_loss_t
+            return metrics
+
+        if scheduler is not None:
+            _step_scheduler_device_safe(scheduler, pb.optimizer, is_xla=is_xla)
+        if is_xla:
+            xla_sync()
+        metrics["_loss_tensor"] = eff_loss_t
+        return metrics
 
 
 class Stage2CachedForwardLossModule(nn.Module):
@@ -4149,6 +4604,7 @@ __all__ = [
     "CommercialMasteringAugConfig",
     "CommercialMasteringAugmentor",
     "CompiledPostBackwardStep",
+    "CompiledSingleGraphStage1Step",
     "CompiledTeacherWhitener",
     "EncoderV2Stage1Loss",
     "EncoderV2Stage2Loss",

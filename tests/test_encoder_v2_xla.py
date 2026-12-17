@@ -851,10 +851,10 @@ def test_tpu_device_not_hijacked_by_xla_and_helpers(monkeypatch: pytest.MonkeyPa
     c_cfg = TrainColabConfig.v22_defaults(tpu="V5E1")
     assert c_cfg.device == "tpu"
 
-    # V5E1 unmasked-safe accum scales dynamically with min_batch
-    assert select_optimal_batch_size("TPU v5e-1", 15.75, min_batch=192, unmasked_safe=True) == (48, 4)
-    assert select_optimal_batch_size("TPU v5e-1", 15.75, min_batch=256, unmasked_safe=True) == (48, 6)
-    assert select_optimal_batch_size("TPU v5e-1", 15.75, min_batch=96, unmasked_safe=True) == (48, 2)
+    # V5E1 unmasked-safe accum scales dynamically with min_batch (B=32 single-graph gc=0 + B_tail=16)
+    assert select_optimal_batch_size("TPU v5e-1", 15.75, min_batch=192, unmasked_safe=True) == (32, 6)
+    assert select_optimal_batch_size("TPU v5e-1", 15.75, min_batch=256, unmasked_safe=True) == (32, 8)
+    assert select_optimal_batch_size("TPU v5e-1", 15.75, min_batch=96, unmasked_safe=True) == (32, 3)
 
 
 def test_load_v2_checkpoint_coerces_tpu_map_location_to_cpu(tmp_path: Path) -> None:

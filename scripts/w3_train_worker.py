@@ -80,6 +80,7 @@ from eigenrhythm.encoder_v2.distill import (
     CommercialMasteringAugConfig,
     CommercialMasteringAugmentor,
     CompiledPostBackwardStep,
+    CompiledSingleGraphStage1Step,
     CompiledTeacherWhitener,
     EncoderV2Stage1Loss,
     EncoderV2Stage2Loss,
@@ -263,9 +264,10 @@ def select_optimal_batch_size(
             accum = max(1, (min_batch + micro - 1) // micro)
             return micro, accum
         if "V5E" in upper or ("TPU" in upper and vram_gb < 28.0):
-            # Empirically verified on live V5E1 (15.75 GiB HBM): B=64 unmasked hits 16.13 GiB OOM;
-            # B=48 with grad_accum scaled dynamically from `min_batch` fits both dr=0.60 and dr=0.00!
-            micro = min(max_batch, 48)
+            # Empirically verified on live V5E1 (15.75 GiB HBM) with single-graph `gc=0`:
+            # B=32 hits 48.3% compute / 40.7% E2E model MFU at 3.61 GiB scratch HBM (vs 7.23 GiB at B=64),
+            # and adaptive tail subsplit (`B_tail=16`) runs T=240 at 41.4% MFU with 11.2 GiB free HBM.
+            micro = min(max_batch, 32)
             accum = max(1, (min_batch + micro - 1) // micro)
             return micro, accum
         micro = 64 if vram_gb >= 14.0 else 32
@@ -282,6 +284,26 @@ def select_optimal_batch_size(
     micro = 64 if vram_gb >= 16.0 else 32
     accum = max(1, (min_batch + micro - 1) // micro)
     return micro, accum
+
+
+def select_tpu_tail_subsplit(gpu_name: str, vram_gb: float, micro_batch_size: int) -> int:
+    """Return microbatch sub-split factor `k in {1, 2, 4}` for the unmasked `T=240` TPU tail.
+
+    Preserves exact effective batch size (`grad_accum * k` microbatches of `B // k`) and exact
+    sampler/prefetcher cadence while keeping single-graph `gc=0` transient HBM safely inside
+    device HBM (`V5E1` 16 GiB: target `B_tail <= 24`, e.g. `B=32 -> 16x2`; `V6E1` 32 GiB:
+    target `B_tail <= 64`, e.g. `B=128 -> 64x2`).
+    """
+    b = max(1, int(micro_batch_size))
+    upper = (gpu_name or "").upper()
+    is_v6e = float(vram_gb) >= 28.0 or "V6E" in upper or "TRILLIUM" in upper
+    max_tail_b = 64 if is_v6e else 24
+    if b <= max_tail_b:
+        return 1
+    for k in (2, 4):
+        if (b % k == 0) and ((b // k) <= max_tail_b):
+            return k
+    return 2 if (b % 2 == 0) else 1
 
 
 def maybe_enable_torchao_fp8(
@@ -1924,6 +1946,23 @@ class RollingRamSlabPool:
                 return f_bf16, a_bf16
             assert buf.feats_fp16 is not None
             return buf.feats_fp16[row_i].clone(), buf.aux_fp16[row_i].clone()
+
+    def read_resident_u8(self, pos: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
+        """Return raw `(feats_u8, scales, aux_bf16)` without CPU float dequant when `use_u8=True` (2x smaller H2D)."""
+        if not self.use_u8:
+            return None
+        with self._lock:
+            loc = self._pos_to_loc.get(int(pos))
+            if loc is None:
+                return None
+            buf_idx, row_i = loc
+            buf = self._buffers[buf_idx]
+            assert buf.feats_u8 is not None and buf.scales_f16 is not None
+            return (
+                buf.feats_u8[row_i].clone(),
+                buf.scales_f16[row_i].clone(),
+                buf.aux_fp16[row_i].to(torch.bfloat16),
+            )
 
     def sample_active_batch(self, batch_size: int, rng: np.random.Generator) -> list[int]:
         with self._lock:
@@ -3754,6 +3793,7 @@ class Stage1Wave3Dataset(Dataset):
         random_crop: bool = False,
         seed: int = 7,
         ram_slab_pool: RollingRamSlabPool | None = None,
+        defer_u8_dequant: bool = False,
     ):
         if random_crop:
             raise ValueError(
@@ -3767,6 +3807,7 @@ class Stage1Wave3Dataset(Dataset):
         self.indices = [int(i) for i in indices]
         self.stems = [shard_index.stems[i] for i in self.indices]
         self._ram_slab_pool: RollingRamSlabPool | None = ram_slab_pool
+        self._defer_u8_dequant: bool = bool(defer_u8_dequant)
         self._ram_slab_fallback_reads: int = 0
 
         # Extract lightweight picklable references (NEVER hold open fds or decoders in parent!)
@@ -3928,13 +3969,20 @@ class Stage1Wave3Dataset(Dataset):
         stem = self.stems[pos_i]
         targets = self.shard_index.fetch_item_tensors(shard_i)
         if self._ram_slab_pool is not None:
-            res = self._ram_slab_pool.read_resident(pos_i)
-            if res is not None:
-                return {"feats": res[0], "aux_stats": res[1]}, targets
+            if self._defer_u8_dequant and self._ram_slab_pool.use_u8:
+                res_u8 = self._ram_slab_pool.read_resident_u8(pos_i)
+                if res_u8 is not None:
+                    return {"feats_u8": res_u8[0], "feats_lo_sc": res_u8[1], "aux_stats": res_u8[2]}, targets
+            else:
+                res = self._ram_slab_pool.read_resident(pos_i)
+                if res is not None:
+                    return {"feats": res[0], "aux_stats": res[1]}, targets
             self._ram_slab_fallback_reads += 1
         if self.is_frontend_cached and self._fe_slot_map is not None and stem in self._fe_slot_map:
             if self._fe_use_u8:
                 q_t, ls_t, a_t = self._read_frontend_u8(stem)
+                if self._defer_u8_dequant:
+                    return {"feats_u8": q_t, "feats_lo_sc": ls_t, "aux_stats": a_t.to(torch.bfloat16)}, targets
                 f_bf16 = (q_t.float() * ls_t[:, 1:2].float() + ls_t[:, 0:1].float()).to(torch.bfloat16)
                 a_bf16 = a_t.to(torch.bfloat16)
                 return {"feats": f_bf16, "aux_stats": a_bf16}, targets
@@ -5623,6 +5671,7 @@ def run_preflight_gate(
     blocklist_paths: list[str | Path] | None = None,
     report_path: str | Path | None = None,
     post_bwd_step: CompiledPostBackwardStep | None = None,
+    single_graph_step: CompiledSingleGraphStage1Step | None = None,
 ) -> dict[str, Any]:
     """Mandatory pre-flight MFU + NaN + checkpoint-resume + zero-leakage gate (fail-closed)."""
     pfc = preflight_cfg or PreflightConfig()
@@ -5680,6 +5729,8 @@ def run_preflight_gate(
                 break
 
         dead_frac, dead_elems, nonfinite_grads = _measure_dead_grad_frac(raw_model)
+        if post_bwd_step is not None:
+            post_bwd_step.clear_param_grads()
         if stage == "stage1":
             cf_elems = sum(p.numel() for p in raw_model.cf_branch.parameters() if p.requires_grad)
             tot_elems = sum(p.numel() for p in raw_model.parameters() if p.requires_grad)
@@ -5731,7 +5782,8 @@ def run_preflight_gate(
                 step=int(pfc.warmup_steps),
                 stage=stage,
             )
-            saved_params = {k: v.detach().clone() for k, v in raw_model.state_dict().items()}
+            # Clone on CPU to avoid a +0.9 GiB TPU HBM spike during Check 3!
+            saved_params = {k: v.detach().cpu().clone() for k, v in raw_model.state_dict().items()}
             m_direct = check3_fn()
             load_v2_checkpoint(
                 mid_ckpt,
@@ -5742,14 +5794,21 @@ def run_preflight_gate(
                 restore_rng=True,
                 map_location=next(raw_model.parameters()).device,
             )
+            optimizer.zero_grad(set_to_none=True)
             if post_bwd_step is not None:
                 post_bwd_step.reset()
+            if single_graph_step is not None:
+                single_graph_step.rebind()
             max_param_diff = max(
-                float((v.detach().float() - saved_params[k].float()).abs().max().item())
+                float((v.detach().cpu().float() - saved_params[k].float()).abs().max().item())
                 for k, v in raw_model.state_dict().items()
                 if v.is_floating_point()
             )
+            del saved_params
             m_resumed = check3_fn()
+            optimizer.zero_grad(set_to_none=True)
+            if post_bwd_step is not None:
+                post_bwd_step.clear_param_grads()
             loss_diff = abs(float(m_direct["loss_total"]) - float(m_resumed["loss_total"]))
             resume_ok = (max_param_diff == 0.0) and (loss_diff <= 1e-4)
             report["checks"]["checkpoint_resume"] = {
@@ -5873,8 +5932,16 @@ def run_preflight_gate(
             restore_rng=True,
             map_location=next(raw_model.parameters()).device,
         )
+        optimizer.zero_grad(set_to_none=True)
         if post_bwd_step is not None:
             post_bwd_step.reset()
+        if single_graph_step is not None:
+            single_graph_step.rebind()
+        if is_tpu_model:
+            gc.collect()
+            accel_ec = getattr(getattr(torch, "accelerator", None), "empty_cache", None)
+            if callable(accel_ec):
+                accel_ec()
 
     report["passed"] = len(failures) == 0
     report["failures"] = failures
@@ -6403,9 +6470,22 @@ def run_synthetic_pipeline_smoke(
 
     model = build_model_from_train_cfg(tcfg, model_cfg=effective_model_cfg).to(device)
     fp8_info = maybe_enable_torchao_fp8(model, use_fp8=tcfg.use_fp8, device=device)
-    model_exec, compile_info = maybe_compile_model(
-        model, enable_compile=tcfg.use_compile, compile_mode=tcfg.compile_mode, device=device
+    # On native TorchTPU Stage-1, `Stage1ForwardLossModule` / `CompiledSingleGraphStage1Step`
+    # compiles the fused graph directly; skip compiling a redundant standalone `model_exec`
+    # wrapper that wastes XLA HBM cache during Stage-1.
+    skip_standalone_model_compile = (
+        device.type == "tpu"
+        and tcfg.stage == "stage1"
+        and bool(tcfg.use_compile)
+        and bool(tcfg.compiled_post_bwd)
     )
+    if skip_standalone_model_compile:
+        model_exec = model
+        compile_info = {"requested": True, "enabled": True, "mode": "tpu_fused_stage1", "reason": "deferred_to_stage1_graph"}
+    else:
+        model_exec, compile_info = maybe_compile_model(
+            model, enable_compile=tcfg.use_compile, compile_mode=tcfg.compile_mode, device=device
+        )
 
     crit1 = EncoderV2Stage1Loss().to(device)
     opt1 = build_v2_adamw(model, crit1, lr=tcfg.lr_stage1, weight_decay=tcfg.weight_decay, stage="stage1")
@@ -6901,9 +6981,22 @@ def run_production_training(
             if isinstance(_m, torch.nn.Conv2d):
                 _m.to(memory_format=torch.channels_last)
     fp8_info = maybe_enable_torchao_fp8(model, use_fp8=tcfg.use_fp8, device=device)
-    model_exec, compile_info = maybe_compile_model(
-        model, enable_compile=tcfg.use_compile, compile_mode=tcfg.compile_mode, device=device
+    # On native TorchTPU Stage-1, `Stage1ForwardLossModule` / `CompiledSingleGraphStage1Step`
+    # compiles the fused graph directly; skip compiling a redundant standalone `model_exec`
+    # wrapper that wastes XLA HBM cache during Stage-1.
+    skip_standalone_model_compile = (
+        device.type == "tpu"
+        and tcfg.stage == "stage1"
+        and bool(tcfg.use_compile)
+        and bool(tcfg.compiled_post_bwd)
     )
+    if skip_standalone_model_compile:
+        model_exec = model
+        compile_info = {"requested": True, "enabled": True, "mode": "tpu_fused_stage1", "reason": "deferred_to_stage1_graph"}
+    else:
+        model_exec, compile_info = maybe_compile_model(
+            model, enable_compile=tcfg.use_compile, compile_mode=tcfg.compile_mode, device=device
+        )
 
     pf_report: dict[str, Any] = {"skipped": True, "reason": "stage2_only"}
     last_s1: dict[str, float] = {}
@@ -7381,6 +7474,72 @@ def run_production_training(
                 )
                 ram_slab_info = ram_slab_pool.summary()
 
+            s1_post_bwd_step: CompiledPostBackwardStep | None = (
+                CompiledPostBackwardStep(
+                    opt1,
+                    model,
+                    ema=ema,
+                    grad_clip=tcfg.grad_clip,
+                    skip_ema_prefixes=("cf_branch.",) if bool(tcfg.exclude_cf_in_stage1) else (),
+                    compile_backend=("tpu" if device.type == "tpu" else ("inductor" if device.type == "cuda" else None)),
+                    compile_mode=tcfg.compile_mode,
+                )
+                if (bool(tcfg.compiled_post_bwd) and bool(tcfg.use_compile) and device.type in ("tpu", "cuda"))
+                else None
+            )
+            s1_compiled_whitener = (
+                CompiledTeacherWhitener(whitener).to(device)
+                if (whitener is not None and getattr(whitener, "stats", None))
+                else None
+            )
+            s1_fwd_loss_mod = Stage1ForwardLossModule(
+                model,
+                crit1,
+                input_aug=v22_input_aug,
+                spec_aug=spec_aug,
+                tail_input_aug=v22_tail_input_aug,
+                tail_spec_aug=tail_spec_aug_mod,
+                teacher_whitener=s1_compiled_whitener,
+                input_dtype=stage_amp_dtype,
+            )
+            use_single_graph_s1 = (
+                device.type == "tpu"
+                and bool(tcfg.use_compile)
+                and bool(tcfg.compiled_post_bwd)
+                and s1_post_bwd_step is not None
+                and (v22_input_aug is not None or not tcfg.use_mastering_aug)
+                and not bool(model.grad_checkpoint)
+            )
+            s1_single_graph: CompiledSingleGraphStage1Step | None = (
+                CompiledSingleGraphStage1Step(
+                    s1_fwd_loss_mod,
+                    s1_post_bwd_step,
+                    amp_dtype=stage_amp_dtype,
+                    compile_backend="tpu",
+                    compile_mode=tcfg.compile_mode,
+                )
+                if use_single_graph_s1
+                else None
+            )
+            if s1_single_graph is not None:
+                s1_step_exec = s1_fwd_loss_mod
+                s1_step_compile_info = {
+                    "requested": True,
+                    "enabled": True,
+                    "mode": "tpu_single_graph",
+                    "reason": "compiled_tpu_single_graph",
+                }
+            else:
+                s1_step_exec, s1_step_compile_info = maybe_compile_model(
+                    s1_fwd_loss_mod,
+                    enable_compile=tcfg.use_compile,
+                    compile_mode=tcfg.compile_mode,
+                    device=device,
+                )
+            use_fused_s1_step = (bool(s1_step_compile_info.get("enabled")) or device.type == "xla") and (
+                v22_input_aug is not None or not tcfg.use_mastering_aug
+            )
+            s1_defer_u8 = bool(device.type == "tpu" and use_fused_s1_step)
             s1_train_ds = Stage1Wave3Dataset(
                 opus_s1,
                 shard_index,
@@ -7389,10 +7548,11 @@ def run_production_training(
                 random_crop=False,
                 seed=tcfg.seed,
                 ram_slab_pool=ram_slab_pool,
+                defer_u8_dequant=s1_defer_u8,
             )
             # In-process (`num_workers=0`) when backed by `RollingRamSlabPool` or native `torch_tpu` `uint8`
             # cache so forked workers never duplicate host RAM or evict active slabs (`AsyncCUDAPrefetcher`'s
-            # background thread overlaps CPU dequant + H2D with TPU compute in-process!).
+            # background thread overlaps uint8 H2D with TPU compute in-process!).
             s1_dl_workers = (
                 0
                 if (ram_slab_pool is not None or (device.type == "tpu" and getattr(s1_train_ds, "_fe_use_u8", False)))
@@ -7431,44 +7591,6 @@ def run_production_training(
             ] + [
                 p for p in crit1.parameters() if p.requires_grad
             ]
-            s1_post_bwd_step: CompiledPostBackwardStep | None = (
-                CompiledPostBackwardStep(
-                    opt1,
-                    model,
-                    ema=ema,
-                    grad_clip=tcfg.grad_clip,
-                    skip_ema_prefixes=("cf_branch.",) if bool(tcfg.exclude_cf_in_stage1) else (),
-                    compile_backend=("tpu" if device.type == "tpu" else ("inductor" if device.type == "cuda" else None)),
-                    compile_mode=tcfg.compile_mode,
-                )
-                if (bool(tcfg.compiled_post_bwd) and bool(tcfg.use_compile) and device.type in ("tpu", "cuda"))
-                else None
-            )
-            s1_compiled_whitener = (
-                CompiledTeacherWhitener(whitener).to(device)
-                if (whitener is not None and getattr(whitener, "stats", None))
-                else None
-            )
-            s1_fwd_loss_mod = Stage1ForwardLossModule(
-                model,
-                crit1,
-                input_aug=v22_input_aug,
-                spec_aug=spec_aug,
-                tail_input_aug=v22_tail_input_aug,
-                tail_spec_aug=tail_spec_aug_mod,
-                teacher_whitener=s1_compiled_whitener,
-                input_dtype=stage_amp_dtype,
-            )
-            s1_step_exec, s1_step_compile_info = maybe_compile_model(
-                s1_fwd_loss_mod,
-                enable_compile=tcfg.use_compile,
-                compile_mode=tcfg.compile_mode,
-                device=device,
-            )
-            use_fused_s1_step = (bool(s1_step_compile_info.get("enabled")) or device.type == "xla") and (
-                v22_input_aug is not None or not tcfg.use_mastering_aug
-            )
-            s1_defer_u8 = bool(device.type == "tpu" and use_fused_s1_step)
             s1_prefetch = AsyncCUDAPrefetcher(
                 s1_loader,
                 device,
@@ -7551,6 +7673,62 @@ def run_production_training(
                     )
                 )
                 fused_spec_aug = bool((tail_spec_aug_mod is not None) if in_tail else True)
+                if s1_single_graph is not None and use_fused_now and (step_ema is ema):
+                    tail_subsplit = (
+                        select_tpu_tail_subsplit(gpu_name, vram_gb, B)
+                        if (in_tail and device.type == "tpu")
+                        else 1
+                    )
+                    n_sub_total = max(1, grad_accum) * tail_subsplit
+                    loss_scale = 1.0 / float(n_sub_total)
+                    for mb in range(max(1, grad_accum)):
+                        x_b, tgt_b = s1_prefetch.next_batch()
+                        f_b, a_b, tgt_w, f_u8, f_sc = _s1_prepare_batch(
+                            x_b,
+                            tgt_b,
+                            apply_augs=apply_augs,
+                            in_tail=in_tail,
+                            defer_v22_input_aug=True,
+                            defer_whitener=True,
+                        )
+                        if tail_subsplit <= 1:
+                            s1_single_graph.run_microbatch(
+                                feats=f_b,
+                                feats_u8=f_u8,
+                                feats_lo_sc=f_sc,
+                                aux_stats=a_b,
+                                targets=tgt_w,
+                                is_first=(mb == 0),
+                                loss_scale=loss_scale,
+                                apply_input_aug=fused_input_aug,
+                                apply_spec_aug=fused_spec_aug,
+                                in_tail=in_tail,
+                            )
+                        else:
+                            sub_b = B // tail_subsplit
+                            for sub in range(tail_subsplit):
+                                s0 = sub * sub_b
+                                s1 = s0 + sub_b
+                                s1_single_graph.run_microbatch(
+                                    feats=None if f_b is None else f_b[s0:s1].contiguous(),
+                                    feats_u8=None if f_u8 is None else f_u8[s0:s1].contiguous(),
+                                    feats_lo_sc=None if f_sc is None else f_sc[s0:s1].contiguous(),
+                                    aux_stats=a_b[s0:s1].contiguous(),
+                                    targets={k: v[s0:s1].contiguous() for k, v in tgt_w.items()},
+                                    is_first=(mb == 0 and sub == 0),
+                                    loss_scale=loss_scale,
+                                    apply_input_aug=fused_input_aug,
+                                    apply_spec_aug=fused_spec_aug,
+                                    in_tail=in_tail,
+                                )
+                    return s1_single_graph.step_optimizer(
+                        loss_scale=loss_scale,
+                        scheduler=sched1,
+                        ema=step_ema,
+                        return_metrics=want_metrics,
+                        error_if_nonfinite=error_if_nonfinite,
+                        pre_step_tpu_sync=True,
+                    )
                 if grad_accum <= 1:
                     x_b, tgt_b = s1_prefetch.next_batch()
                     f_b, a_b, tgt_w, f_u8, f_sc = _s1_prepare_batch(
@@ -7681,6 +7859,7 @@ def run_production_training(
                     random_crop=False,
                     seed=tcfg.seed,
                     ram_slab_pool=ram_slab_pool,
+                    defer_u8_dequant=bool(s1_single_graph is not None and s1_defer_u8),
                 )
                 try:
                     items = [resume_ds[p] for p in sel_pos]
@@ -7694,6 +7873,7 @@ def run_production_training(
                             "aux_stats": torch.stack([it[0]["aux_stats"] for it in items], dim=0),
                         },
                         device,
+                        defer_u8_dequant=bool(s1_single_graph is not None and s1_defer_u8),
                     )
                 elif isinstance(items[0][0], dict):
                     x_b = {
@@ -7706,6 +7886,36 @@ def run_production_training(
                     k: torch.stack([it[1][k] for it in items], dim=0).to(device)
                     for k in items[0][1].keys()
                 }
+                if s1_single_graph is not None:
+                    f_b, a_b, tgt_w, f_u8, f_sc = _s1_prepare_batch(
+                        x_b,
+                        tgt_b,
+                        apply_augs=True,
+                        in_tail=False,
+                        defer_v22_input_aug=True,
+                        defer_whitener=True,
+                    )
+                    fused_in_aug = bool(tcfg.use_mastering_aug and v22_input_aug is not None)
+                    s1_single_graph.run_microbatch(
+                        feats=f_b,
+                        feats_u8=f_u8,
+                        feats_lo_sc=f_sc,
+                        aux_stats=a_b,
+                        targets=tgt_w,
+                        is_first=True,
+                        loss_scale=1.0,
+                        apply_input_aug=fused_in_aug,
+                        apply_spec_aug=True,
+                        in_tail=False,
+                    )
+                    return s1_single_graph.step_optimizer(
+                        loss_scale=1.0,
+                        scheduler=sched1,
+                        ema=ema,
+                        return_metrics=True,
+                        error_if_nonfinite=False,
+                        pre_step_tpu_sync=True,
+                    )
                 f_b, a_b, tgt_w, _f_u8, _f_sc = _s1_prepare_batch(x_b, tgt_b, apply_augs=False)
                 return stage1_v2_train_step(
                     model_exec,
@@ -7767,12 +7977,15 @@ def run_production_training(
                     blocklist_paths=resolved_bls,
                     report_path=work_d / "preflight_report.json",
                     post_bwd_step=s1_post_bwd_step,
+                    single_graph_step=s1_single_graph,
                 )
                 ema.load_state_dict(pre_pf_ema_state)
                 ema.to(device)
                 del pre_pf_ema_state
                 if s1_post_bwd_step is not None:
                     s1_post_bwd_step.reset()
+                if s1_single_graph is not None:
+                    s1_single_graph.rebind()
                 # Restore exact pre-preflight sampler & reset prefetcher so Stage-1 loop starts at exact step cursor
                 s1_prefetch.close()
                 if s1_batch_sampler is not None and pre_pf_sampler_state is not None:
@@ -7799,7 +8012,13 @@ def run_production_training(
                     float(mfu_chk.get("peak_tflops", 0.0)),
                     float(mfu_chk.get("ms_per_step", 0.0)),
                     float(mfu_chk.get("samples_per_s", 0.0)),
-                    "xla" if device.type == "xla" else (compile_info.get("mode") if compile_info.get("enabled") else "eager"),
+                    "xla"
+                    if device.type == "xla"
+                    else (
+                        s1_step_compile_info.get("mode")
+                        if s1_single_graph is not None
+                        else (compile_info.get("mode") if compile_info.get("enabled") else "eager")
+                    ),
                 )
                 if tcfg.push_checkpoints_to_hf and (work_d / "preflight_report.json").is_file():
                     _enqueue_hf_push(work_d / "preflight_report.json")

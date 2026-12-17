@@ -268,14 +268,19 @@ class MultiQueryStemCrossAttention(nn.Module):
             w = self.attn_drop(torch.softmax(logits, dim=-1))
             out = torch.matmul(w, v)  # (B, K, H, Q, Dh)
         else:
-            # Fuse k_proj + v_proj into 1 GEMM (halves kv HBM reads & eliminates backward d_kv add)
-            w_kv = torch.cat((self.k_proj.weight, self.v_proj.weight), dim=0)
-            b_kv = (
-                torch.cat((self.k_proj.bias, self.v_proj.bias), dim=0)
-                if self.k_proj.bias is not None
-                else None
-            )
-            k_raw, v_raw = F.linear(kv, w_kv, b_kv).chunk(2, dim=-1)
+            if kv.device.type == "tpu":
+                # Avoid fp32 parameter concat inside F.linear on TorchTPU (breaks XLA weight layout fusion)
+                k_raw = self.k_proj(kv)
+                v_raw = self.v_proj(kv)
+            else:
+                # Fuse k_proj + v_proj into 1 GEMM (halves kv HBM reads & eliminates backward d_kv add)
+                w_kv = torch.cat((self.k_proj.weight, self.v_proj.weight), dim=0)
+                b_kv = (
+                    torch.cat((self.k_proj.bias, self.v_proj.bias), dim=0)
+                    if self.k_proj.bias is not None
+                    else None
+                )
+                k_raw, v_raw = F.linear(kv, w_kv, b_kv).chunk(2, dim=-1)
             k = k_raw.reshape(B, K, W, H, Dh).permute(0, 1, 3, 2, 4)
             v = v_raw.reshape(B, K, W, H, Dh).permute(0, 1, 3, 2, 4)
 
