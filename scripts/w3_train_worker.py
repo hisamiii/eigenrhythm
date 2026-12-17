@@ -55,7 +55,7 @@ import tarfile
 import tempfile
 import threading
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -4827,13 +4827,21 @@ def apply_teacher_whitener_torch(
 
 
 class Wave3TeacherShardIndex:
-    """Memory-efficient loader over compact `fp16` `teacher_shard_*.npz` files."""
+    """Memory-efficient loader over compact `fp16` `teacher_shard_*.npz` files (single or multi-pack dirs)."""
 
-    def __init__(self, shard_dir: str | Path):
-        self.shard_dir = Path(shard_dir)
-        self.shard_paths = sorted(self.shard_dir.glob("teacher_shard_*.npz"))
-        if not self.shard_paths:
-            raise FileNotFoundError(f"No teacher_shard_*.npz files found in {self.shard_dir}")
+    def __init__(self, shard_dir: str | Path | Sequence[str | Path]):
+        if isinstance(shard_dir, (str, Path)):
+            dirs = [Path(shard_dir)]
+        else:
+            dirs = [Path(d) for d in shard_dir]
+        self.shard_dir = dirs[0]
+        self.shard_dirs = dirs
+        self.shard_paths: list[Path] = []
+        for d in dirs:
+            found = sorted(d.glob("teacher_shard_*.npz"))
+            if not found:
+                raise FileNotFoundError(f"No teacher_shard_*.npz files found in {d}")
+            self.shard_paths.extend(found)
         self._shards = [load_teacher_shard(p) for p in self.shard_paths]
         self.array_keys: list[str] = [
             k for k in self._shards[0].keys() if k not in ("track_ids", "stems", "packs")
@@ -4841,11 +4849,18 @@ class Wave3TeacherShardIndex:
         self.stems: list[str] = []
         self.track_ids: list[str] = []
         self._offsets: list[tuple[int, int]] = []
+        seen_stems: set[str] = set()
+        self.n_duplicate_stems_skipped = 0
         for s_idx, sd in enumerate(self._shards):
             n = len(sd["stems"])
             for local_i in range(n):
+                st = str(sd["stems"][local_i])
+                if st in seen_stems:
+                    self.n_duplicate_stems_skipped += 1
+                    continue
+                seen_stems.add(st)
                 self._offsets.append((s_idx, local_i))
-                self.stems.append(str(sd["stems"][local_i]))
+                self.stems.append(st)
                 self.track_ids.append(str(sd["track_ids"][local_i]))
 
     def __len__(self) -> int:
@@ -4901,6 +4916,25 @@ def sync_teacher_shards_from_hf(
     for fn in matched:
         hf_hub_download(repo_id=hf_repo, repo_type="dataset", filename=fn, local_dir=str(dst))
     return dst / hf_teachers_prefix
+
+
+def sync_teacher_shards_multi_from_hf(
+    hf_repo: str,
+    hf_teachers_prefixes: Sequence[str],
+    local_dir: str | Path,
+) -> list[Path]:
+    """Download `teacher_shard_*.npz` + `.json` from one or more HF teacher prefixes."""
+    dirs: list[Path] = []
+    seen: set[str] = set()
+    for pref in hf_teachers_prefixes:
+        p_norm = str(pref).strip("/")
+        if not p_norm or p_norm in seen:
+            continue
+        seen.add(p_norm)
+        dirs.append(sync_teacher_shards_from_hf(hf_repo, p_norm, local_dir))
+    if not dirs:
+        raise ValueError("hf_teachers_prefixes must contain at least one non-empty prefix")
+    return dirs
 
 
 def sync_stage2_pack_from_hf(
@@ -4960,10 +4994,12 @@ def validate_hf_ckpt_prefix(version: str | None, hf_ckpt_prefix: str | None) -> 
         or norm.startswith("wave3_v2_checkpoints/")
         or norm == "wave3_v22_checkpoints"
         or norm.startswith("wave3_v22_checkpoints/")
+        or norm == "wave3_v22_clean_checkpoints"
+        or norm.startswith("wave3_v22_clean_checkpoints/")
     ):
         raise ValueError(
-            "Namespace isolation violation: encoder v2.3 MUST NOT write to legacy 'wave3_v2_checkpoints' or "
-            f"'wave3_v22_checkpoints' (got {norm!r}); use 'wave4_v23_checkpoints'."
+            "Namespace isolation violation: encoder v2.3 MUST NOT write to legacy 'wave3_v2_checkpoints', "
+            f"'wave3_v22_checkpoints', or 'wave3_v22_clean_checkpoints' (got {norm!r}); use 'wave4_v23_checkpoints'."
         )
     if ver == "v2.1" and (
         norm == "wave3_v22_checkpoints"
@@ -5805,6 +5841,7 @@ def run_preflight_gate(
             "steps_measured": n_steps,
             "elapsed_s": round(elapsed_s, 4),
             "ms_per_step": round(1000.0 * elapsed_s / max(1, n_steps), 2),
+            "samples_per_s": round(float(batch_size) * float(n_steps) / elapsed_s, 2),
             "step_tflops_est": round(step_flops / 1e12, 6),
             "step_recompute_tflops_est": round(step_recompute_flops / 1e12, 6),
             "step_hw_tflops_est": round(step_hw_flops / 1e12, 6),
@@ -5881,6 +5918,12 @@ class TrainV2Config:
         "wave3_pack/wave3_blocklist.json",
         "wave3_vocal_boost/wave3_vocal_boost_blocklist.json",
     )
+    # Optional Wave-4 / extra pack combination (Stage-1 union + teachers + hardened blocklists)
+    extra_pack_manifests: tuple[str, ...] = ()
+    extra_pack_names: tuple[str, ...] = ()
+    extra_audio_prefixes: tuple[str, ...] = ()
+    extra_teachers_prefixes: tuple[str, ...] = ()
+    extra_blocklist_paths: tuple[str, ...] = ()
     # Modular `#580` architecture hooks (promoted winner: `hybrid_diffv2_drop60_qknorm`)
     model_preset: str | None = None  # None/"base" | "25m" | "125m" | "250m"
     arch_preset: str | None = None  # None | "v2.1-base" | "v2.2-base" | "v2.3-w4-wide"
@@ -5963,6 +6006,9 @@ class TrainV2Config:
     keep_hf_step_ckpts: int = 2
     purge_hf_lfs_history: bool = False
     resume_from: str | None = None
+    warm_start_from: str | None = None
+    warm_start_reset_heads: bool = True
+    preflight_only: bool = False
     seed: int = 7
 
     def __post_init__(self) -> None:
@@ -6803,30 +6849,63 @@ def run_production_training(
                 pack_p = ensure_local_metadata_file(tcfg.wave3_pack_manifest, hf_repo=tcfg.hf_repo, cache_dir=meta_d)
                 mask_p = ensure_local_metadata_file(tcfg.audio_clean_mask_json, hf_repo=tcfg.hf_repo, cache_dir=meta_d)
                 vb_p = ensure_local_metadata_file(tcfg.vocal_boost_manifest, hf_repo=tcfg.hf_repo, cache_dir=meta_d)
+                all_bl_specs = list(dict.fromkeys([*tcfg.blocklist_paths, *tcfg.extra_blocklist_paths]))
                 resolved_bls = [
                     ensure_local_metadata_file(bp, hf_repo=tcfg.hf_repo, cache_dir=meta_d)
-                    for bp in tcfg.blocklist_paths
+                    for bp in all_bl_specs
                 ]
-                resolved_union, _ = build_wave3_union_manifest(
-                    pack_p, mask_p, vb_p, filter_blocklist_paths=resolved_bls, strict_collapsed=True
+                extra_pack_tuples: list[tuple[str, str | Path, str]] = []
+                for idx_ep, ep_man in enumerate(tcfg.extra_pack_manifests):
+                    ep_p = ensure_local_metadata_file(ep_man, hf_repo=tcfg.hf_repo, cache_dir=meta_d)
+                    ep_name = (
+                        tcfg.extra_pack_names[idx_ep]
+                        if idx_ep < len(tcfg.extra_pack_names)
+                        else f"extra_pack_{idx_ep}"
+                    )
+                    ep_audio = (
+                        tcfg.extra_audio_prefixes[idx_ep]
+                        if idx_ep < len(tcfg.extra_audio_prefixes)
+                        else f"{ep_name}/audio_shards"
+                    )
+                    extra_pack_tuples.append((ep_name, ep_p, ep_audio))
+                resolved_union, union_summary = build_wave3_union_manifest(
+                    pack_p,
+                    mask_p,
+                    vb_p,
+                    filter_blocklist_paths=resolved_bls,
+                    strict_collapsed=True,
+                    extra_pack_manifests=extra_pack_tuples or None,
                 )
+                log.info("Stage-1 union built: %s", json.dumps(union_summary))
             else:
                 resolved_union = union_rows
                 resolved_bls = [Path(p) for p in blocklist_paths]
 
             # 2. Sync teacher shards from HF when not already present locally
             if teacher_shard_dir is None or not Path(teacher_shard_dir).exists():
-                resolved_shard_dir = sync_teacher_shards_from_hf(
-                    tcfg.hf_repo, tcfg.hf_teachers_prefix, cache_root / "teachers_hf"
+                all_t_prefixes = [tcfg.hf_teachers_prefix, *tcfg.extra_teachers_prefixes]
+                resolved_shard_dirs = sync_teacher_shards_multi_from_hf(
+                    tcfg.hf_repo, all_t_prefixes, cache_root / "teachers_hf"
                 )
+                shard_index = Wave3TeacherShardIndex(resolved_shard_dirs)
             else:
-                resolved_shard_dir = Path(teacher_shard_dir)
-            shard_index = Wave3TeacherShardIndex(resolved_shard_dir)
+                shard_index = Wave3TeacherShardIndex(Path(teacher_shard_dir))
             if "trajectory" not in shard_index.array_keys and model.cfg.use_trajectory_delta:
                 model.disable_trajectory_delta()
                 log.info(
                     "Stage-1 teacher shards have no 'trajectory' target; disabled trajectory_delta and zeroed output projection"
                 )
+            union_allowed_stems = {str(r["stem"]) for r in resolved_union if r.get("stem")}
+            enforce_union_stem_filter = bool(union_allowed_stems) and any(
+                st in union_allowed_stems for st in shard_index.stems
+            )
+            if enforce_union_stem_filter:
+                n_excluded_by_union = sum(1 for st in shard_index.stems if st not in union_allowed_stems)
+                if n_excluded_by_union > 0:
+                    log.info(
+                        "Stage-1 union filter excluded %d teacher stems (hardened blocklist / cross-pack dedup)",
+                        n_excluded_by_union,
+                    )
 
             # 3. Resolve Stage-1 audio store: streaming `frontend_mmap` (`~76 GB` peak) > `pcm_mmap` > `tar_index`
             if stage1_opus_cache is None:
@@ -6850,7 +6929,11 @@ def run_production_training(
             if isinstance(opus_s1, ShmOpusCache) and len(opus_s1) == 0:
                 from huggingface_hub import hf_hub_download
 
-                wanted_stems = list(dict.fromkeys(shard_index.stems))
+                wanted_stems = list(
+                    dict.fromkeys(
+                        st for st in shard_index.stems if (not enforce_union_stem_filter or st in union_allowed_stems)
+                    )
+                )
                 wanted_set = set(wanted_stems)
                 tar_refs = sorted({str(r["hf_shard_path"]) for r in resolved_union if str(r["stem"]) in wanted_set})
 
@@ -6890,7 +6973,11 @@ def run_production_training(
                         local_tars.append(lp)
                     opus_s1.load_from_tars(local_tars, allowed_keys=wanted_set)
 
-            valid_s1_indices = [i for i, st in enumerate(shard_index.stems) if opus_s1.has(st)]
+            valid_s1_indices = [
+                i
+                for i, st in enumerate(shard_index.stems)
+                if opus_s1.has(st) and (not enforce_union_stem_filter or st in union_allowed_stems)
+            ]
             if not valid_s1_indices:
                 raise RuntimeError("No Stage-1 teacher stems matched indexed audio store!")
 
@@ -7047,6 +7134,45 @@ def run_production_training(
                                 wp_prev, drop_pc1=bool(extra_m.get("teacher_whitener_drop_pc1", tcfg.whitener_drop_pc1))
                             )
                 log.info("Resumed Stage-1 checkpoint from %s at step %d", resume_p, start_step)
+            elif tcfg.warm_start_from:
+                ws_p = _resolve_resume_ckpt_path(tcfg.warm_start_from, tcfg.hf_repo, work_d / "s1_warmstart_hf")
+                ws_blob = torch.load(ws_p, map_location=device, weights_only=False)
+                ws_state = ws_blob.get("ema_state") or ws_blob.get("model_state")
+                if not isinstance(ws_state, dict):
+                    raise RuntimeError(f"Warm-start checkpoint {ws_p} missing model_state/ema_state")
+                incompatible = model.load_state_dict(ws_state, strict=False)
+                if incompatible.unexpected_keys:
+                    log.warning("Warm-start ignored %d unexpected keys: %s", len(incompatible.unexpected_keys), incompatible.unexpected_keys[:5])
+                if tcfg.warm_start_reset_heads:
+                    _teacher_head_names = (
+                        "teacher_proj",
+                        "mert_ep_alf_proj",
+                        "mert_teacher_groups_proj",
+                        "clap2_mid_proj",
+                        "mulan_head",
+                        "clap2_head",
+                        "mert_head",
+                        "dynamics_head",
+                        "trajectory_delta",
+                    )
+                    n_reset_mods = 0
+                    for h_name in _teacher_head_names:
+                        sub = getattr(model, h_name, None)
+                        if sub is None:
+                            continue
+                        for mod in sub.modules():
+                            if hasattr(mod, "reset_parameters"):
+                                mod.reset_parameters()
+                                n_reset_mods += 1
+                    log.info("Warm-start reset %d teacher-head parameter modules for fresh Wave-4 ZCA whitener", n_reset_mods)
+                ema = UnwrappedModelEMA(
+                    model_exec,
+                    decay=tcfg.ema_decay,
+                    skip_prefixes=("cf_branch.",) if bool(tcfg.exclude_cf_in_stage1) else (),
+                )
+                ckpt_whitener = None
+                start_step = 0
+                log.info("Warm-started Stage-1 weights from %s (start_step=0, fresh optimizer/WSD/ZCA whitener)", ws_p)
 
             whitener: TeacherWhitener | TeacherZCAWhitener | None = None
             whitener_path: Path | None = None
@@ -7425,7 +7551,7 @@ def run_production_training(
             s1_gate_calls = [0]
 
             def _s1_step_for_gate() -> dict[str, Any]:
-                # Preflight warmup + MFU both execute the EXACT same fused compiled graph (0 duplicate HLO graphs)!
+                # Preflight warmup + MFU execute the EXACT real Stage-1 compiled graph INCLUDING EMA + post-bwd step!
                 s1_gate_calls[0] += 1
                 want_metrics = s1_gate_calls[0] <= max(1, int((preflight_cfg.warmup_steps if preflight_cfg else 3)))
                 return _run_s1_accum_step(
@@ -7434,7 +7560,7 @@ def run_production_training(
                     in_tail=False,
                     want_metrics=want_metrics,
                     error_if_nonfinite=False,
-                    step_ema=None,
+                    step_ema=ema,
                 )
 
             def _s1_deterministic_resume_step() -> dict[str, float]:
@@ -7500,6 +7626,7 @@ def run_production_training(
                     pre_pf_sampler_state = init_s1_sampler_state
                 pre_pf_py_rng = random.getstate()
                 pre_pf_np_rng = np.random.get_state()
+                pre_pf_ema_state = {k: v.detach().cpu().clone() for k, v in ema.state_dict().items()}
 
                 # Mandatory fail-closed pre-flight gate on REAL union_rows & blocklists!
                 pf_report = run_preflight_gate(
@@ -7525,6 +7652,8 @@ def run_production_training(
                     blocklist_paths=resolved_bls,
                     report_path=work_d / "preflight_report.json",
                 )
+                ema.load_state_dict(pre_pf_ema_state)
+                del pre_pf_ema_state
                 # Restore exact pre-preflight sampler & reset prefetcher so Stage-1 loop starts at exact step cursor
                 s1_prefetch.close()
                 if s1_batch_sampler is not None and pre_pf_sampler_state is not None:
@@ -7540,19 +7669,36 @@ def run_production_training(
                 )
                 mfu_chk = pf_report.get("checks", {}).get("mfu_gate", {})
                 log.info(
-                    "PREFLIGHT PASSED: dev=%s B=%d (accum=%d eff=%d) mfu=%.2f%% (%.2f/%.2f TFLOPS, %.2f ms/step, compile=%s)",
+                    "PREFLIGHT PASSED: dev=%s B=%d (accum=%d eff=%d) model_mfu=%.2f%% hw_mfu=%.2f%% (%.2f/%.2f TFLOPS, %.2f ms/step, %.1f samp/s, compile=%s)",
                     gpu_name,
                     B,
                     grad_accum,
                     B * grad_accum,
                     float(mfu_chk.get("measured_mfu_pct", 0.0)),
+                    float(mfu_chk.get("measured_hw_mfu_pct", 0.0)),
                     float(mfu_chk.get("achieved_tflops", 0.0)),
                     float(mfu_chk.get("peak_tflops", 0.0)),
                     float(mfu_chk.get("ms_per_step", 0.0)),
+                    float(mfu_chk.get("samples_per_s", 0.0)),
                     "xla" if device.type == "xla" else (compile_info.get("mode") if compile_info.get("enabled") else "eager"),
                 )
                 if tcfg.push_checkpoints_to_hf and (work_d / "preflight_report.json").is_file():
                     _enqueue_hf_push(work_d / "preflight_report.json")
+                if tcfg.preflight_only:
+                    return {
+                        "version": ver,
+                        "preflight_only": True,
+                        "device": device.type,
+                        "accelerator": gpu_name,
+                        "micro_batch_size": B,
+                        "grad_accum": grad_accum,
+                        "effective_batch_size": B * grad_accum,
+                        "n_train_s1": n_train_s1_actual,
+                        "n_val_s1": n_val_s1_actual,
+                        "whitener": whitener_info,
+                        "audio_cache": audio_cache_info,
+                        "preflight": pf_report,
+                    }
 
                 # Stage-1 training loop (zero-sync on non-log steps + fused compiled aug+model+loss!)
                 s1_t0 = time.perf_counter()
@@ -8533,6 +8679,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--teacher-shard-dir", default=None)
     p.add_argument("--hf-repo", default="hisamiii/eigenrhythm-cache")
     p.add_argument("--hf-teachers-prefix", default="wave3_v2_teachers")
+    p.add_argument("--include-wave4", action="store_true", default=False, help="Combine clean Wave-3 union with verified Wave-4 expansion (manifest, audio_shards, wave4_v2_teachers, wave4_blocklist)")
+    p.add_argument("--extra-pack-manifest", action="append", default=[])
+    p.add_argument("--extra-pack-name", action="append", default=[])
+    p.add_argument("--extra-audio-prefix", action="append", default=[])
+    p.add_argument("--extra-teachers-prefix", action="append", default=[])
+    p.add_argument("--extra-blocklist", action="append", default=[])
     p.add_argument("--hf-ckpt-prefix", default=None)
     p.add_argument("--stage2-pack-prefix", default="phase7_v12/local_pack")
     p.add_argument("--surgical-npz-hf-path", default="wave3_hygiene/external_lb_wave3_p6_clean_surgical.npz")
@@ -8618,7 +8770,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--ckpt-every-steps", type=int, default=1000, help="Intermediate checkpoint cadence (0 disables intermediate checkpoints)")
     p.add_argument("--preflight-seconds", type=float, default=30.0)
     p.add_argument("--min-mfu-pct", type=float, default=40.0)
+    p.add_argument("--preflight-only", action="store_true", default=False, help="Run real-loop preflight MFU gate and exit without launching full training")
     p.add_argument("--resume-from", default=None)
+    p.add_argument("--warm-start-from", default=None, help="Load Stage-1 weights from checkpoint with start_step=0, fresh optimizer/WSD, and fresh ZCA whitener")
+    p.add_argument("--no-warm-start-reset-heads", dest="warm_start_reset_heads", action="store_false", default=True)
     p.add_argument("--seed", type=int, default=7)
     p.add_argument("--dry-run", action="store_true")
     return p.parse_args(argv)
@@ -8678,6 +8833,20 @@ def _train_cfg_from_args(args: argparse.Namespace) -> TrainV2Config:
         if args.attn_impl is not None
         else ("diff_fused_math" if is_v23_wide else "auto")
     )
+    extra_manifests = list(getattr(args, "extra_pack_manifest", []) or [])
+    extra_names = list(getattr(args, "extra_pack_name", []) or [])
+    extra_audio = list(getattr(args, "extra_audio_prefix", []) or [])
+    extra_teachers = list(getattr(args, "extra_teachers_prefix", []) or [])
+    extra_bls = list(getattr(args, "extra_blocklist", []) or [])
+    if bool(getattr(args, "include_wave4", False)):
+        if "wave4_expansion/wave4_manifest.jsonl" not in extra_manifests:
+            extra_manifests.append("wave4_expansion/wave4_manifest.jsonl")
+            extra_names.append("wave4_expansion")
+            extra_audio.append("wave4_expansion/audio_shards")
+        if "wave4_v2_teachers" not in extra_teachers:
+            extra_teachers.append("wave4_v2_teachers")
+        if "wave4_expansion/wave4_blocklist.json" not in extra_bls:
+            extra_bls.append("wave4_expansion/wave4_blocklist.json")
     return TrainV2Config(
         version=ver,
         stage=args.stage,
@@ -8706,6 +8875,11 @@ def _train_cfg_from_args(args: argparse.Namespace) -> TrainV2Config:
         hf_ckpt_prefix=args.hf_ckpt_prefix if args.hf_ckpt_prefix is not None else base.hf_ckpt_prefix,
         stage2_pack_prefix=args.stage2_pack_prefix,
         surgical_npz_hf_path=args.surgical_npz_hf_path,
+        extra_pack_manifests=tuple(extra_manifests),
+        extra_pack_names=tuple(extra_names),
+        extra_audio_prefixes=tuple(extra_audio),
+        extra_teachers_prefixes=tuple(extra_teachers),
+        extra_blocklist_paths=tuple(extra_bls),
         model_preset=args.model_preset,
         arch_preset=arch_preset,
         use_qk_norm=args.use_qk_norm,
@@ -8779,7 +8953,10 @@ def _train_cfg_from_args(args: argparse.Namespace) -> TrainV2Config:
         purge_hf_lfs_history=bool(args.purge_hf_lfs_history),
         preflight_seconds=args.preflight_seconds,
         min_mfu_pct=args.min_mfu_pct,
+        preflight_only=bool(getattr(args, "preflight_only", False)),
         resume_from=args.resume_from,
+        warm_start_from=getattr(args, "warm_start_from", None),
+        warm_start_reset_heads=bool(getattr(args, "warm_start_reset_heads", True)),
         seed=args.seed,
     )
 

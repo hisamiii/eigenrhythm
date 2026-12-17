@@ -91,6 +91,55 @@ def _iter_jsonl(path: Path) -> list[dict[str, Any]]:
     return rows
 
 
+def build_single_pack_manifest(
+    manifest_jsonl: str | Path,
+    *,
+    pack_name: str = "wave4_expansion",
+    hf_audio_prefix: str = "wave4_expansion/audio_shards",
+    filter_blocklist_paths: list[str | Path] | None = None,
+    strict_collapsed: bool = True,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Build exact deterministic manifest for a standalone audio pack (e.g., Wave-4 expansion)."""
+    man_p = Path(manifest_jsonl)
+    raw_rows = _iter_jsonl(man_p)
+    bl = load_blocklist_sets(list(filter_blocklist_paths)) if filter_blocklist_paths else None
+    audio_pref = str(hf_audio_prefix).strip("/")
+
+    union: list[dict[str, Any]] = []
+    seen_stems: set[str] = set()
+    seen_tids: set[str] = set()
+    n_dup_skipped = 0
+    n_blocklist_filtered = 0
+
+    for row in raw_rows:
+        stem = str(row["stem"])
+        tid = str(row["track_id"])
+        if stem in seen_stems or tid in seen_tids:
+            n_dup_skipped += 1
+            continue
+        if bl is not None and _row_blocklist_reason(row, bl, strict_collapsed=strict_collapsed) is not None:
+            n_blocklist_filtered += 1
+            continue
+        seen_stems.add(stem)
+        seen_tids.add(tid)
+        item = dict(row)
+        item["pack"] = str(pack_name)
+        item["hf_shard_path"] = f"{audio_pref}/{row['shard']}"
+        union.append(item)
+
+    union.sort(key=lambda r: (r["pack"], str(r["shard"]), str(r["stem"])))
+    summary = {
+        "pack_name": str(pack_name),
+        "n_raw": len(raw_rows),
+        "n_kept": len(union),
+        "n_dups_skipped": n_dup_skipped,
+        "n_blocklist_filtered": n_blocklist_filtered,
+        "strict_collapsed": bool(strict_collapsed),
+        "n_union_total": len(union),
+    }
+    return union, summary
+
+
 def build_wave3_union_manifest(
     wave3_pack_manifest: str | Path,
     audio_clean_mask_json: str | Path,
@@ -98,8 +147,10 @@ def build_wave3_union_manifest(
     *,
     filter_blocklist_paths: list[str | Path] | None = None,
     strict_collapsed: bool = True,
+    extra_pack_manifests: list[tuple[str, str | Path, str]] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """Build exact deterministic union of `#576` clean `wave3_pack` + `#577` `wave3_vocal_boost`.
+    """Build exact deterministic union of `#576` clean `wave3_pack` + `#577` `wave3_vocal_boost`
+    (+ optional Wave-4 expansion packs via `extra_pack_manifests`).
 
     Defaults to `strict_collapsed=True` when `filter_blocklist_paths` is supplied so all
     space-collapsed eval artist overlaps (`50footwave`, `terminal 11`, `cromagnon`, `_ghost`, etc.)
@@ -122,11 +173,22 @@ def build_wave3_union_manifest(
     union: list[dict[str, Any]] = []
     seen_stems: set[str] = set()
     seen_tids: set[str] = set()
+    seen_artist_titles: set[tuple[str, str]] = set()
     n_pack_kept = 0
     n_pack_masked = 0
     n_vb_kept = 0
     n_dup_skipped = 0
+    n_artist_title_dup_skipped = 0
     n_blocklist_filtered = 0
+    n_extra_raw = 0
+    n_extra_kept = 0
+
+    def _norm_at_pair(row: dict[str, Any]) -> tuple[str, str] | None:
+        na = str(row.get("norm_artist") or "").strip().lower()
+        nt = str(row.get("norm_title") or "").strip().lower()
+        if na and nt:
+            return (na, nt)
+        return None
 
     for row in raw_pack:
         stem = str(row["stem"])
@@ -143,6 +205,9 @@ def build_wave3_union_manifest(
             continue
         seen_stems.add(stem)
         seen_tids.add(tid)
+        at = _norm_at_pair(row)
+        if at is not None:
+            seen_artist_titles.add(at)
         item = dict(row)
         item["pack"] = "wave3_pack"
         item["hf_shard_path"] = f"wave3_pack/audio_shards/{row['shard']}"
@@ -160,11 +225,41 @@ def build_wave3_union_manifest(
             continue
         seen_stems.add(stem)
         seen_tids.add(tid)
+        at = _norm_at_pair(row)
+        if at is not None:
+            seen_artist_titles.add(at)
         item = dict(row)
         item["pack"] = "wave3_vocal_boost"
         item["hf_shard_path"] = f"wave3_vocal_boost/audio_shards/{row['shard']}"
         union.append(item)
         n_vb_kept += 1
+
+    for extra_pack_name, extra_manifest_p, extra_audio_prefix in (extra_pack_manifests or []):
+        raw_extra = _iter_jsonl(Path(extra_manifest_p))
+        n_extra_raw += len(raw_extra)
+        audio_pref = str(extra_audio_prefix).strip("/")
+        for row in raw_extra:
+            stem = str(row["stem"])
+            tid = str(row["track_id"])
+            if stem in seen_stems or tid in seen_tids:
+                n_dup_skipped += 1
+                continue
+            at = _norm_at_pair(row)
+            if at is not None and at in seen_artist_titles:
+                n_artist_title_dup_skipped += 1
+                continue
+            if bl is not None and _row_blocklist_reason(row, bl, strict_collapsed=strict_collapsed) is not None:
+                n_blocklist_filtered += 1
+                continue
+            seen_stems.add(stem)
+            seen_tids.add(tid)
+            if at is not None:
+                seen_artist_titles.add(at)
+            item = dict(row)
+            item["pack"] = str(extra_pack_name)
+            item["hf_shard_path"] = f"{audio_pref}/{row['shard']}"
+            union.append(item)
+            n_extra_kept += 1
 
     # Deterministic shard-grouped ordering for single-pass sequential tar streaming
     union.sort(key=lambda r: (r["pack"], str(r["shard"]), str(r["stem"])))
@@ -175,7 +270,10 @@ def build_wave3_union_manifest(
         "n_wave3_pack_masked_out": n_pack_masked,
         "n_vocal_boost_raw": len(raw_vb),
         "n_vocal_boost_kept": n_vb_kept,
+        "n_extra_packs_raw": n_extra_raw,
+        "n_extra_packs_kept": n_extra_kept,
         "n_cross_pack_dups_skipped": n_dup_skipped,
+        "n_artist_title_dups_skipped": n_artist_title_dup_skipped,
         "n_blocklist_filtered": n_blocklist_filtered,
         "strict_collapsed": bool(strict_collapsed),
         "n_union_total": len(union),
@@ -1674,6 +1772,12 @@ class ExtractionConfig:
     shard_end: int | None = None
     worker_idx: int = 0
     num_workers: int = 1
+    single_manifest_jsonl: str | None = None
+    pack_name: str = "wave4_expansion"
+    hf_audio_prefix: str = "wave4_expansion/audio_shards"
+    local_audio_shards_dir: str | None = None
+    one_batch_gate: bool = False
+    prefetch_next_shard: bool = True
 
 
 def resolve_assigned_shards(
@@ -1793,6 +1897,7 @@ def _decode_chunk_rows_streaming(
     clip_seconds: float,
     audio_resolver: Any | None = None,
     tar_downloader: Any | None = None,
+    local_audio_shards_dir: str | Path | None = None,
 ) -> tuple[list[np.ndarray], np.ndarray, list[Path]]:
     """Decode all tracks in `chunk_rows`, opening each `.tar` ONCE per tar file and evicting when finished."""
     from scripts.clean_wave3_data import AudioHygieneConfig, analyze_pcm_dsp
@@ -1832,8 +1937,15 @@ def _decode_chunk_rows_streaming(
         by_tar[str(row["hf_shard_path"])].append(i)
 
     tar_dir.mkdir(parents=True, exist_ok=True)
+    local_shards_root = Path(local_audio_shards_dir) if local_audio_shards_dir is not None else None
     for hf_tar_path, row_indices in by_tar.items():
-        if tar_downloader is not None:
+        used_local_source_tar = False
+        if local_shards_root is not None:
+            local_tar = local_shards_root / Path(hf_tar_path).name
+            if not local_tar.is_file():
+                raise FileNotFoundError(f"Local audio tar missing: {local_tar} (from {hf_tar_path})")
+            used_local_source_tar = True
+        elif tar_downloader is not None:
             local_tar = Path(tar_downloader(hf_tar_path, tar_dir))
         else:
             from huggingface_hub import hf_hub_download
@@ -1894,7 +2006,11 @@ def _decode_chunk_rows_streaming(
                 pcms[ri] = fallback_zeros
 
         # Evict temporary downloaded tar once its last referencing output shard has completed
-        if evict_downloaded_tars and cur_shard_idx >= tar_last_shard_idx.get(hf_tar_path, cur_shard_idx):
+        if (
+            not used_local_source_tar
+            and evict_downloaded_tars
+            and cur_shard_idx >= tar_last_shard_idx.get(hf_tar_path, cur_shard_idx)
+        ):
             try:
                 if local_tar.is_file():
                     local_tar.unlink()
@@ -1921,46 +2037,66 @@ def run_teacher_extraction(
     out_d.mkdir(parents=True, exist_ok=True)
 
     # 0. Auto-download missing manifests/clean-mask/blocklists from HF cache when enabled
-    if cfg.auto_download_metadata:
-        pack_p = ensure_local_metadata_file(
-            cfg.wave3_pack_manifest, hf_repo=cfg.hf_repo, cache_dir=meta_d, download_fn=metadata_downloader
-        )
-        mask_p = ensure_local_metadata_file(
-            cfg.audio_clean_mask_json, hf_repo=cfg.hf_repo, cache_dir=meta_d, download_fn=metadata_downloader
-        )
-        vb_p = ensure_local_metadata_file(
-            cfg.vocal_boost_manifest, hf_repo=cfg.hf_repo, cache_dir=meta_d, download_fn=metadata_downloader
-        )
-        bl_paths = [
-            ensure_local_metadata_file(
-                bp, hf_repo=cfg.hf_repo, cache_dir=meta_d, download_fn=metadata_downloader
+    if cfg.single_manifest_jsonl:
+        if cfg.auto_download_metadata:
+            single_p = ensure_local_metadata_file(
+                cfg.single_manifest_jsonl, hf_repo=cfg.hf_repo, cache_dir=meta_d, download_fn=metadata_downloader
             )
-            for bp in cfg.blocklist_paths
-        ]
+            bl_paths = [
+                ensure_local_metadata_file(
+                    bp, hf_repo=cfg.hf_repo, cache_dir=meta_d, download_fn=metadata_downloader
+                )
+                for bp in cfg.blocklist_paths
+            ]
+        else:
+            single_p = Path(cfg.single_manifest_jsonl)
+            bl_paths = [Path(bp) for bp in cfg.blocklist_paths]
+        union_rows, union_summary = build_single_pack_manifest(
+            single_p,
+            pack_name=cfg.pack_name,
+            hf_audio_prefix=cfg.hf_audio_prefix,
+            filter_blocklist_paths=bl_paths,
+            strict_collapsed=cfg.strict_collapsed,
+        )
     else:
-        pack_p = Path(cfg.wave3_pack_manifest)
-        mask_p = Path(cfg.audio_clean_mask_json)
-        vb_p = Path(cfg.vocal_boost_manifest)
-        bl_paths = [Path(bp) for bp in cfg.blocklist_paths]
+        if cfg.auto_download_metadata:
+            pack_p = ensure_local_metadata_file(
+                cfg.wave3_pack_manifest, hf_repo=cfg.hf_repo, cache_dir=meta_d, download_fn=metadata_downloader
+            )
+            mask_p = ensure_local_metadata_file(
+                cfg.audio_clean_mask_json, hf_repo=cfg.hf_repo, cache_dir=meta_d, download_fn=metadata_downloader
+            )
+            vb_p = ensure_local_metadata_file(
+                cfg.vocal_boost_manifest, hf_repo=cfg.hf_repo, cache_dir=meta_d, download_fn=metadata_downloader
+            )
+            bl_paths = [
+                ensure_local_metadata_file(
+                    bp, hf_repo=cfg.hf_repo, cache_dir=meta_d, download_fn=metadata_downloader
+                )
+                for bp in cfg.blocklist_paths
+            ]
+        else:
+            pack_p = Path(cfg.wave3_pack_manifest)
+            mask_p = Path(cfg.audio_clean_mask_json)
+            vb_p = Path(cfg.vocal_boost_manifest)
+            bl_paths = [Path(bp) for bp in cfg.blocklist_paths]
 
-    # 1. Build exact union (#576 + #577) with hardened NFKD + collapsed blocklist scrub
-    union_rows, union_summary = build_wave3_union_manifest(
-        pack_p,
-        mask_p,
-        vb_p,
-        filter_blocklist_paths=bl_paths,
-        strict_collapsed=cfg.strict_collapsed,
-    )
+        # 1. Build exact union (#576 + #577) with hardened NFKD + collapsed blocklist scrub
+        union_rows, union_summary = build_wave3_union_manifest(
+            pack_p,
+            mask_p,
+            vb_p,
+            filter_blocklist_paths=bl_paths,
+            strict_collapsed=cfg.strict_collapsed,
+        )
     # 2. Mandatory fail-closed zero-leakage startup assertion BEFORE any audio decode / GPU compute
     leak_report = assert_zero_eval_overlap(
         union_rows, bl_paths, strict_collapsed=cfg.strict_collapsed
     )
     log.info(
-        "Union verified ZERO-LEAKAGE (strict_collapsed=%s): %d total tracks (wave3_pack=%d, vocal_boost=%d, filtered=%d).",
+        "Manifest verified ZERO-LEAKAGE (strict_collapsed=%s): %d total tracks (filtered=%d).",
         cfg.strict_collapsed,
         union_summary["n_union_total"],
-        union_summary["n_wave3_pack_kept"],
-        union_summary["n_vocal_boost_kept"],
         union_summary["n_blocklist_filtered"],
     )
 
@@ -2059,6 +2195,7 @@ def run_teacher_extraction(
             clip_seconds=cfg.clip_seconds,
             audio_resolver=audio_resolver,
             tar_downloader=tar_downloader,
+            local_audio_shards_dir=cfg.local_audio_shards_dir,
         )
         return rows, pcms_, dsp_ok_, evicted_, time.monotonic() - t0
 
@@ -2084,7 +2221,7 @@ def run_teacher_extraction(
             packs = [str(r["pack"]) for r in chunk_rows]
 
             # Immediately prefetch next shard in background while GPU processes current shard!
-            if pos + 1 < len(todo_shards):
+            if cfg.prefetch_next_shard and pos + 1 < len(todo_shards):
                 prefetch_fut = prefetch_pool.submit(_decode_shard_idx, todo_shards[pos + 1])
             else:
                 prefetch_fut = None
@@ -2107,7 +2244,29 @@ def run_teacher_extraction(
             if n_ok > 0:
                 ok_pcms = [pcms[int(i)] for i in ok_indices]
                 for b_idx, b0 in enumerate(range(0, n_ok, bsz), start=1):
-                    batch_outs.append(ext.extract_batch(ok_pcms[b0 : b0 + bsz]))
+                    t_b0 = time.monotonic()
+                    b_res = ext.extract_batch(ok_pcms[b0 : b0 + bsz])
+                    if pos == 0 and b_idx == 1 and cfg.one_batch_gate:
+                        t_b = max(time.monotonic() - t_b0, 1e-6)
+                        nan_keys = [k for k, v in b_res.items() if not np.isfinite(v).all()]
+                        if nan_keys:
+                            raise RuntimeError(f"ONE_BATCH_GATE FAILED: non-finite teacher outputs in {nan_keys}")
+                        vram_gb = 0.0
+                        try:
+                            import torch
+
+                            if torch.cuda.is_available() and str(cfg.device).startswith("cuda"):
+                                vram_gb = float(torch.cuda.max_memory_allocated()) / (1024.0**3)
+                        except Exception:
+                            pass
+                        log.info(
+                            "ONE_BATCH_GATE PASS: bsz=%d elapsed=%.2fs throughput=%.2f trk/s max_vram=%.2f GiB nan_keys=0",
+                            len(ok_pcms[b0 : b0 + bsz]),
+                            t_b,
+                            len(ok_pcms[b0 : b0 + bsz]) / t_b,
+                            vram_gb,
+                        )
+                    batch_outs.append(b_res)
                     done_n = min(b0 + bsz, n_ok)
                     if b_idx % 10 == 0 or done_n == n_ok:
                         el = max(time.monotonic() - t_gpu0, 1e-6)
@@ -2122,6 +2281,8 @@ def run_teacher_extraction(
                         )
             t_gpu = time.monotonic() - t_gpu0
             del pcms
+            if (not cfg.prefetch_next_shard) and pos + 1 < len(todo_shards):
+                prefetch_fut = prefetch_pool.submit(_decode_shard_idx, todo_shards[pos + 1])
 
             if batch_outs:
                 merged_ok: dict[str, np.ndarray] = {
@@ -2247,6 +2408,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--shard-end", type=int, default=None)
     p.add_argument("--worker-idx", type=int, default=0)
     p.add_argument("--num-workers", type=int, default=1)
+    p.add_argument("--manifest-jsonl", default=None, help="Single-pack JSONL manifest (bypasses Wave-3 3-file union)")
+    p.add_argument("--pack-name", default="wave4_expansion")
+    p.add_argument("--hf-audio-prefix", default="wave4_expansion/audio_shards")
+    p.add_argument("--local-audio-shards-dir", default=None, help="Local directory containing source .tar shards (never evicted)")
+    p.add_argument("--one-batch-gate", action="store_true", help="Log & fail-closed verify 1st batch throughput and 0 NaN/Inf")
+    p.add_argument("--no-prefetch", action="store_true", help="Disable next-shard RAM prefetch (recommended on unified-memory ROCm)")
     p.add_argument("--dry-run", action="store_true")
     return p.parse_args(argv)
 
@@ -2254,10 +2421,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 def main(argv: list[str] | None = None) -> int:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     args = parse_args(argv)
-    blocklists = tuple(args.blocklist) if args.blocklist else (
-        "wave3_pack/wave3_blocklist.json",
-        "wave3_vocal_boost/wave3_vocal_boost_blocklist.json",
-    )
+    if args.blocklist:
+        blocklists = tuple(args.blocklist)
+    elif args.manifest_jsonl:
+        blocklists = ("wave4_expansion/wave4_blocklist.json",)
+    else:
+        blocklists = (
+            "wave3_pack/wave3_blocklist.json",
+            "wave3_vocal_boost/wave3_vocal_boost_blocklist.json",
+        )
     cfg = ExtractionConfig(
         wave3_pack_manifest=args.wave3_pack_manifest,
         audio_clean_mask_json=args.audio_clean_mask,
@@ -2282,6 +2454,12 @@ def main(argv: list[str] | None = None) -> int:
         shard_end=args.shard_end,
         worker_idx=args.worker_idx,
         num_workers=args.num_workers,
+        single_manifest_jsonl=args.manifest_jsonl,
+        pack_name=args.pack_name,
+        hf_audio_prefix=args.hf_audio_prefix,
+        local_audio_shards_dir=args.local_audio_shards_dir,
+        one_batch_gate=bool(args.one_batch_gate),
+        prefetch_next_shard=not bool(args.no_prefetch),
     )
     res = run_teacher_extraction(cfg, dry_run=args.dry_run)
     print(json.dumps(res, indent=2))

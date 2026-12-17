@@ -76,7 +76,8 @@ TRAIN_PIP_DEPS: tuple[str, ...] = (
 
 @dataclass
 class TrainColabConfig:
-    version: str = "v2.1"  # "v2.1" | "v2.2"
+    version: str = "v2.1"  # "v2.1" | "v2.2" | "v2.3"
+    arch_preset: str | None = None
     session: str = "eigenrhythm-w3-train"
     reuse_session: bool = False
     snipe_gpus: tuple[str, ...] = DEFAULT_SNIPE_GPUS
@@ -89,6 +90,7 @@ class TrainColabConfig:
     stage: str = "both"
     hf_repo: str = "hisamiii/eigenrhythm-cache"
     hf_teachers_prefix: str = "wave3_v2_teachers"
+    include_wave4: bool = False
     hf_ckpt_prefix: str | None = None
     hf_stage2_pack_prefix: str = "phase7_v12/local_pack"
     surgical_npz_hf_path: str = "wave3_hygiene/external_lb_wave3_p6_clean_surgical.npz"
@@ -97,6 +99,20 @@ class TrainColabConfig:
     drop_ratio: float = 0.60
     use_block_attnres: bool = False
     loop_upper_repeats: int = 1
+    mxu_align_tokens: int | None = None
+    attn_impl: str | None = None
+    grad_checkpoint_every: int = 1
+    whitener_mode: str | None = None
+    remove_loudness_pc: bool | None = None
+    whitener_per_slot: bool | None = None
+    shared_cache_dir: str | None = None
+    audio_cache_mode: str = "auto"
+    keep_hf_step_ckpts: int = 2
+    keep_local_step_ckpts: int = 2
+    no_hf_push: bool = False
+    preflight_only: bool = False
+    warm_start_from: str | None = None
+    warm_start_reset_heads: bool = True
     # High-MFU training knobs (`None` -> auto-select unmasked-safe batch size for detected GPU)
     batch_size: int | None = 256
     steps_stage1: int = 20_000
@@ -125,9 +141,12 @@ class TrainColabConfig:
     def __post_init__(self) -> None:
         self.version = _normalize_version(self.version)
         if self.hf_ckpt_prefix is None:
-            self.hf_ckpt_prefix = (
-                "wave3_v22_checkpoints" if self.version == "v2.2" else "wave3_v2_checkpoints"
-            )
+            if self.version == "v2.3" or self.arch_preset == "v2.3-w4-wide":
+                self.hf_ckpt_prefix = "wave4_v23_checkpoints"
+            elif self.version == "v2.2":
+                self.hf_ckpt_prefix = "wave3_v22_checkpoints"
+            else:
+                self.hf_ckpt_prefix = "wave3_v2_checkpoints"
         self.hf_ckpt_prefix = _validate_hf_ckpt_prefix(self.version, self.hf_ckpt_prefix)
         if self.batch_size is not None and int(self.batch_size) <= 0:
             self.batch_size = None
@@ -168,6 +187,32 @@ class TrainColabConfig:
         kw.update(overrides)
         return cls(**kw)
 
+    @classmethod
+    def v23_defaults(cls, **overrides) -> TrainColabConfig:
+        """Isolated `encoder_v2.3-w4-wide` (`#598`/`#605`) Colab preset writing to `wave4_v23_checkpoints/`."""
+        kw = {
+            "version": "v2.3",
+            "arch_preset": "v2.3-w4-wide",
+            "session": "eigenrhythm-w4-v23-train",
+            "hf_ckpt_prefix": "wave4_v23_checkpoints",
+            "include_wave4": True,
+            "drop_ratio": 0.4667,
+            "mxu_align_tokens": 128,
+            "attn_impl": "diff_fused_math",
+            "whitener_mode": "zca",
+            "remove_loudness_pc": True,
+            "keep_hf_step_ckpts": 1,
+            "batch_size": None,
+            "steps_stage2": 16_000,
+            "unmasked_tail_frac": 0.08,
+            "stage2_frozen_cache": True,
+            "stage2_val_frac": 0.08,
+            "stage2_lr_schedule": "cosine",
+            "stage2_ema_init": True,
+        }
+        kw.update(overrides)
+        return cls(**kw)
+
 
 def _normalize_version(version: str | None) -> str:
     raw = (version or "v2.1").strip().lower()
@@ -175,7 +220,9 @@ def _normalize_version(version: str | None) -> str:
         return "v2.1"
     if raw in ("v2.2", "v22", "2.2", "22"):
         return "v2.2"
-    raise ValueError(f"Unsupported encoder version {version!r}; expected 'v2.1' or 'v2.2'")
+    if raw in ("v2.3", "v23", "2.3", "23"):
+        return "v2.3"
+    raise ValueError(f"Unsupported encoder version {version!r}; expected 'v2.1', 'v2.2', or 'v2.3'")
 
 
 def _validate_hf_ckpt_prefix(version: str | None, hf_ckpt_prefix: str | None) -> str:
@@ -194,10 +241,27 @@ def _validate_hf_ckpt_prefix(version: str | None, hf_ckpt_prefix: str | None) ->
             "Namespace isolation violation: encoder v2.2 MUST NOT write to legacy 'wave3_v2_checkpoints' "
             f"(or subpath {norm!r}); use 'wave3_v22_checkpoints' (or TrainColabConfig.v22_defaults())."
         )
-    if ver == "v2.1" and (norm == "wave3_v22_checkpoints" or norm.startswith("wave3_v22_checkpoints/")):
+    if ver == "v2.3" and (
+        norm == "wave3_v2_checkpoints"
+        or norm.startswith("wave3_v2_checkpoints/")
+        or norm == "wave3_v22_checkpoints"
+        or norm.startswith("wave3_v22_checkpoints/")
+        or norm == "wave3_v22_clean_checkpoints"
+        or norm.startswith("wave3_v22_clean_checkpoints/")
+    ):
         raise ValueError(
-            "Namespace isolation violation: encoder v2.1 MUST NOT write to v2.2 'wave3_v22_checkpoints' "
-            f"(or subpath {norm!r}); use 'wave3_v2_checkpoints'."
+            "Namespace isolation violation: encoder v2.3 MUST NOT write to legacy 'wave3_v2_checkpoints', "
+            f"'wave3_v22_checkpoints', or 'wave3_v22_clean_checkpoints' (got {norm!r}); use 'wave4_v23_checkpoints'."
+        )
+    if ver == "v2.1" and (
+        norm == "wave3_v22_checkpoints"
+        or norm.startswith("wave3_v22_checkpoints/")
+        or norm == "wave4_v23_checkpoints"
+        or norm.startswith("wave4_v23_checkpoints/")
+    ):
+        raise ValueError(
+            "Namespace isolation violation: encoder v2.1 MUST NOT write to v2.2/v2.3 checkpoint namespaces "
+            f"(got {norm!r}); use 'wave3_v2_checkpoints'."
         )
     return norm
 
@@ -276,6 +340,42 @@ def _build_remote_train_script(dcfg: TrainColabConfig, *, run_id: str | None = N
         worker_args.append("  --use-fp8")
     if dcfg.grad_checkpoint:
         worker_args.append("  --grad-checkpoint")
+    if int(dcfg.grad_checkpoint_every) != 1:
+        worker_args.append(f"  --grad-checkpoint-every {int(dcfg.grad_checkpoint_every)}")
+    if dcfg.arch_preset:
+        worker_args.append(f'  --arch-preset "{dcfg.arch_preset}"')
+    if dcfg.include_wave4:
+        worker_args.append("  --include-wave4")
+    if dcfg.mxu_align_tokens is not None:
+        worker_args.append(f"  --mxu-align-tokens {int(dcfg.mxu_align_tokens)}")
+    if dcfg.attn_impl is not None:
+        worker_args.append(f'  --attn-impl "{dcfg.attn_impl}"')
+    if dcfg.whitener_mode is not None:
+        worker_args.append(f'  --whitener-mode "{dcfg.whitener_mode}"')
+    if dcfg.remove_loudness_pc is True:
+        worker_args.append("  --remove-loudness-pc")
+    elif dcfg.remove_loudness_pc is False:
+        worker_args.append("  --no-remove-loudness-pc")
+    if dcfg.whitener_per_slot is True:
+        worker_args.append("  --whitener-per-slot")
+    elif dcfg.whitener_per_slot is False:
+        worker_args.append("  --no-whitener-per-slot")
+    if dcfg.shared_cache_dir:
+        worker_args.append(f'  --shared-cache-dir "{dcfg.shared_cache_dir}"')
+    if dcfg.audio_cache_mode and dcfg.audio_cache_mode != "auto":
+        worker_args.append(f'  --audio-cache-mode "{dcfg.audio_cache_mode}"')
+    if int(dcfg.keep_hf_step_ckpts) != 2:
+        worker_args.append(f"  --keep-hf-step-ckpts {int(dcfg.keep_hf_step_ckpts)}")
+    if int(dcfg.keep_local_step_ckpts) != 2:
+        worker_args.append(f"  --keep-local-step-ckpts {int(dcfg.keep_local_step_ckpts)}")
+    if dcfg.no_hf_push:
+        worker_args.append("  --no-hf-push")
+    if dcfg.preflight_only:
+        worker_args.append("  --preflight-only")
+    if dcfg.warm_start_from:
+        worker_args.append(f'  --warm-start-from "{dcfg.warm_start_from}"')
+        if not dcfg.warm_start_reset_heads:
+            worker_args.append("  --no-warm-start-reset-heads")
     worker_cmd = f'python3 -u "{REMOTE}/scripts/w3_train_worker.py" \\\n' + " \\\n".join(worker_args)
 
     rid = str(run_id or "").strip()
@@ -844,7 +944,8 @@ def run_train_colab(
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Wave 3 Colab high-MFU encoder_v2_base training launcher (#550 / #596)")
-    p.add_argument("--version", choices=("v2.1", "v2.2", "v21", "v22"), default="v2.1")
+    p.add_argument("--version", choices=("v2.1", "v2.2", "v2.3", "v21", "v22", "v23"), default="v2.1")
+    p.add_argument("--arch-preset", choices=("v2.1-base", "v2.2-base", "v2.3-w4-wide"), default=None)
     p.add_argument("--session", default=None)
     p.add_argument("--reuse-session", action="store_true")
     p.add_argument("--gpus", default=",".join(DEFAULT_SNIPE_GPUS))
@@ -862,15 +963,32 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--stage", choices=("stage1", "stage2", "both"), default="both")
     p.add_argument("--hf-repo", default="hisamiii/eigenrhythm-cache")
     p.add_argument("--hf-teachers-prefix", default="wave3_v2_teachers")
+    p.add_argument("--include-wave4", action="store_true", default=False)
     p.add_argument("--hf-ckpt-prefix", default=None)
     p.add_argument("--stage2-pack-prefix", default="phase7_v12/local_pack")
     p.add_argument("--surgical-npz-hf-path", default="wave3_hygiene/external_lb_wave3_p6_clean_surgical.npz")
     # Modular `#580` config hooks
     p.add_argument("--use-qk-norm", dest="use_qk_norm", action="store_true", default=True)
     p.add_argument("--no-qk-norm", dest="use_qk_norm", action="store_false")
-    p.add_argument("--drop-ratio", type=float, default=0.60)
+    p.add_argument("--drop-ratio", type=float, default=None)
     p.add_argument("--use-block-attnres", action="store_true", default=False)
     p.add_argument("--loop-upper-repeats", type=int, default=1)
+    p.add_argument("--mxu-align-tokens", type=int, default=None)
+    p.add_argument("--attn-impl", choices=("auto", "sdpa", "diff_fused_math"), default=None)
+    p.add_argument("--grad-checkpoint-every", type=int, default=1)
+    p.add_argument("--whitener-mode", choices=("pc1", "zca"), default=None)
+    p.add_argument("--remove-loudness-pc", dest="remove_loudness_pc", action="store_true", default=None)
+    p.add_argument("--no-remove-loudness-pc", dest="remove_loudness_pc", action="store_false")
+    p.add_argument("--whitener-per-slot", dest="whitener_per_slot", action="store_true", default=None)
+    p.add_argument("--no-whitener-per-slot", dest="whitener_per_slot", action="store_false")
+    p.add_argument("--shared-cache-dir", default=None)
+    p.add_argument("--audio-cache-mode", choices=("auto", "frontend_mmap", "pcm_mmap", "tar_index"), default="auto")
+    p.add_argument("--keep-hf-step-ckpts", type=int, default=None)
+    p.add_argument("--keep-local-step-ckpts", type=int, default=2)
+    p.add_argument("--no-hf-push", action="store_true", default=False)
+    p.add_argument("--preflight-only", action="store_true", default=False)
+    p.add_argument("--warm-start-from", default=None)
+    p.add_argument("--no-warm-start-reset-heads", dest="warm_start_reset_heads", action="store_false", default=True)
     # High-MFU training knobs
     p.add_argument("--batch-size", type=int, default=None)
     p.add_argument("--steps-stage1", type=int, default=20_000)
@@ -904,7 +1022,12 @@ def main(argv: list[str] | None = None) -> int:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     args = parse_args(argv)
     ver = _normalize_version(args.version)
-    base = TrainColabConfig.v22_defaults() if ver == "v2.2" else TrainColabConfig()
+    if ver == "v2.3" or args.arch_preset == "v2.3-w4-wide":
+        base = TrainColabConfig.v23_defaults()
+    elif ver == "v2.2":
+        base = TrainColabConfig.v22_defaults()
+    else:
+        base = TrainColabConfig()
     gpus = tuple(g.strip() for g in args.gpus.split(",") if g.strip())
     tpu_val = args.tpu.upper() if args.tpu else None
     if args.accelerator:
@@ -915,6 +1038,7 @@ def main(argv: list[str] | None = None) -> int:
             gpus = (acc_spec.raw,)
     dcfg = TrainColabConfig(
         version=ver,
+        arch_preset=args.arch_preset if args.arch_preset is not None else base.arch_preset,
         session=args.session if args.session is not None else base.session,
         reuse_session=args.reuse_session,
         snipe_gpus=gpus,
@@ -927,13 +1051,28 @@ def main(argv: list[str] | None = None) -> int:
         stage=args.stage,
         hf_repo=args.hf_repo,
         hf_teachers_prefix=args.hf_teachers_prefix,
+        include_wave4=bool(args.include_wave4 or base.include_wave4),
         hf_ckpt_prefix=args.hf_ckpt_prefix if args.hf_ckpt_prefix is not None else base.hf_ckpt_prefix,
         hf_stage2_pack_prefix=args.stage2_pack_prefix,
         surgical_npz_hf_path=args.surgical_npz_hf_path,
         use_qk_norm=args.use_qk_norm,
-        drop_ratio=args.drop_ratio,
+        drop_ratio=args.drop_ratio if args.drop_ratio is not None else base.drop_ratio,
         use_block_attnres=args.use_block_attnres,
         loop_upper_repeats=args.loop_upper_repeats,
+        mxu_align_tokens=args.mxu_align_tokens if args.mxu_align_tokens is not None else base.mxu_align_tokens,
+        attn_impl=args.attn_impl if args.attn_impl is not None else base.attn_impl,
+        grad_checkpoint_every=args.grad_checkpoint_every,
+        whitener_mode=args.whitener_mode if args.whitener_mode is not None else base.whitener_mode,
+        remove_loudness_pc=args.remove_loudness_pc if args.remove_loudness_pc is not None else base.remove_loudness_pc,
+        whitener_per_slot=args.whitener_per_slot if args.whitener_per_slot is not None else base.whitener_per_slot,
+        shared_cache_dir=args.shared_cache_dir,
+        audio_cache_mode=args.audio_cache_mode,
+        keep_hf_step_ckpts=args.keep_hf_step_ckpts if args.keep_hf_step_ckpts is not None else base.keep_hf_step_ckpts,
+        keep_local_step_ckpts=args.keep_local_step_ckpts,
+        no_hf_push=bool(args.no_hf_push),
+        preflight_only=bool(args.preflight_only),
+        warm_start_from=args.warm_start_from,
+        warm_start_reset_heads=bool(args.warm_start_reset_heads),
         batch_size=args.batch_size if args.batch_size is not None else base.batch_size,
         steps_stage1=args.steps_stage1,
         steps_stage2=args.steps_stage2 if args.steps_stage2 is not None else base.steps_stage2,

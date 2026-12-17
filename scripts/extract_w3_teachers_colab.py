@@ -134,6 +134,13 @@ class TeacherColabConfig:
     num_workers: int = 1
     skip_bootstrap: bool = False
     heartbeat_interval_s: float = HEARTBEAT_INTERVAL_S
+    manifest_jsonl: str | None = None
+    pack_name: str = "wave4_expansion"
+    hf_audio_prefix: str = "wave4_expansion/audio_shards"
+    blocklist_paths: tuple[str, ...] = ()
+    mert_target_db: float = -18.0
+    mulan_target_db: float = -16.0
+    one_batch_gate: bool = False
 
 
 def validate_snipe_plan(
@@ -286,6 +293,16 @@ def _build_remote_launch_script(dcfg: TeacherColabConfig) -> str:
     if int(dcfg.num_workers) > 1 or int(dcfg.worker_idx) != 0:
         extra_flags.append(f"--worker-idx {int(dcfg.worker_idx)}")
         extra_flags.append(f"--num-workers {int(dcfg.num_workers)}")
+    if dcfg.manifest_jsonl:
+        extra_flags.append(f"--manifest-jsonl {shlex.quote(str(dcfg.manifest_jsonl))}")
+        extra_flags.append(f"--pack-name {shlex.quote(str(dcfg.pack_name))}")
+        extra_flags.append(f"--hf-audio-prefix {shlex.quote(str(dcfg.hf_audio_prefix))}")
+    for bp in dcfg.blocklist_paths:
+        extra_flags.append(f"--blocklist {shlex.quote(str(bp))}")
+    extra_flags.append(f"--mert-target-db {float(dcfg.mert_target_db)}")
+    extra_flags.append(f"--mulan-target-db {float(dcfg.mulan_target_db)}")
+    if dcfg.one_batch_gate:
+        extra_flags.append("--one-batch-gate")
     extra_block = " ".join(extra_flags)
     deps = " ".join(shlex.quote(p) for p in TEACHER_PIP_DEPS)
     no_deps = " ".join(shlex.quote(p) for p in TEACHER_NO_DEPS_PKGS)
@@ -607,6 +624,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--num-workers", type=int, default=1)
     p.add_argument("--skip-bootstrap", action="store_true")
     p.add_argument("--heartbeat-s", type=float, default=HEARTBEAT_INTERVAL_S)
+    p.add_argument("--manifest-jsonl", default=None)
+    p.add_argument("--pack-name", default="wave4_expansion")
+    p.add_argument("--hf-audio-prefix", default="wave4_expansion/audio_shards")
+    p.add_argument("--blocklist", action="append", default=[])
+    p.add_argument("--mert-target-db", type=float, default=-18.0)
+    p.add_argument("--mulan-target-db", type=float, default=-16.0)
+    p.add_argument("--one-batch-gate", action="store_true")
     p.add_argument("--dry-run", action="store_true")
     return p.parse_args(argv)
 
@@ -634,6 +658,13 @@ def main(argv: list[str] | None = None) -> int:
         num_workers=args.num_workers,
         skip_bootstrap=args.skip_bootstrap,
         heartbeat_interval_s=args.heartbeat_s,
+        manifest_jsonl=args.manifest_jsonl,
+        pack_name=args.pack_name,
+        hf_audio_prefix=args.hf_audio_prefix,
+        blocklist_paths=tuple(args.blocklist),
+        mert_target_db=args.mert_target_db,
+        mulan_target_db=args.mulan_target_db,
+        one_batch_gate=bool(args.one_batch_gate),
     )
     res = run_extract_colab(dcfg, dry_run=args.dry_run)
     print(json.dumps(res, indent=2))
