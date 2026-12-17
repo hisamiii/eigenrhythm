@@ -67,7 +67,30 @@ log = logging.getLogger("w3_teacher_worker")
 
 HF_CACHE_REPO_DEFAULT = "hisamiii/eigenrhythm-cache"
 HF_TEACHER_PREFIX_DEFAULT = "wave3_v2_teachers"
+HF_WAVE4_TEACHER_PREFIX_DEFAULT = "wave4_v2_teachers"
 TEACHER_SCHEMA_VERSION = "w3_v2_teachers_fp16_v1"
+
+
+def resolve_teacher_out_prefix(
+    hf_out_prefix: str | None,
+    *,
+    single_manifest_jsonl: str | None = None,
+) -> str:
+    """Resolve default `hf_out_prefix` and fail closed if single-pack mode targets `wave3_v2_teachers`."""
+    raw = (hf_out_prefix or "").strip().strip("/")
+    if single_manifest_jsonl:
+        if not raw:
+            return HF_WAVE4_TEACHER_PREFIX_DEFAULT
+        norm = raw.lower()
+        w3 = HF_TEACHER_PREFIX_DEFAULT.lower()
+        if norm == w3 or norm.startswith(f"{w3}/"):
+            raise ValueError(
+                f"Namespace isolation violation: single-pack extraction ({single_manifest_jsonl!r}) "
+                f"cannot write to {hf_out_prefix!r} (reserved for Wave-3 multi-pack); "
+                f"use {HF_WAVE4_TEACHER_PREFIX_DEFAULT!r} or another dedicated prefix."
+            )
+        return raw
+    return raw or HF_TEACHER_PREFIX_DEFAULT
 
 MERT_V2_MODEL_ID = "m-a-p/MERT-v2-30s"
 CLAP2_MODEL_ID = "laion/clap2-large-audioxl-s1B"
@@ -1754,7 +1777,7 @@ class ExtractionConfig:
         "wave3_vocal_boost/wave3_vocal_boost_blocklist.json",
     )
     hf_repo: str = HF_CACHE_REPO_DEFAULT
-    hf_out_prefix: str = HF_TEACHER_PREFIX_DEFAULT
+    hf_out_prefix: str | None = None
     work_dir: str = "/content/w3_teachers_work"
     shard_size: int = 2000
     batch_size: int = 0
@@ -1778,6 +1801,12 @@ class ExtractionConfig:
     local_audio_shards_dir: str | None = None
     one_batch_gate: bool = False
     prefetch_next_shard: bool = True
+
+    def __post_init__(self) -> None:
+        self.hf_out_prefix = resolve_teacher_out_prefix(
+            self.hf_out_prefix,
+            single_manifest_jsonl=self.single_manifest_jsonl,
+        )
 
 
 def resolve_assigned_shards(
@@ -2031,6 +2060,10 @@ def run_teacher_extraction(
     dry_run: bool = False,
 ) -> dict[str, Any]:
     """Run resume-safe one-time teacher extraction across the exact Wave 3 zero-leakage union."""
+    cfg.hf_out_prefix = resolve_teacher_out_prefix(
+        cfg.hf_out_prefix,
+        single_manifest_jsonl=cfg.single_manifest_jsonl,
+    )
     work_d = Path(cfg.work_dir)
     out_d = work_d / "shards"
     meta_d = work_d / "meta_cache"
@@ -2387,7 +2420,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--vocal-boost-manifest", default="wave3_vocal_boost/wave3_vocal_boost_manifest.jsonl")
     p.add_argument("--blocklist", action="append", default=[])
     p.add_argument("--hf-repo", default=HF_CACHE_REPO_DEFAULT)
-    p.add_argument("--hf-out-prefix", default=HF_TEACHER_PREFIX_DEFAULT)
+    p.add_argument(
+        "--hf-out-prefix",
+        default=None,
+        help="HF output prefix (defaults to 'wave4_v2_teachers' with --manifest-jsonl, else 'wave3_v2_teachers')",
+    )
     p.add_argument("--work-dir", default="/content/w3_teachers_work")
     p.add_argument("--shard-size", type=int, default=2000)
     p.add_argument("--batch-size", type=int, default=0)
@@ -2415,7 +2452,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--one-batch-gate", action="store_true", help="Log & fail-closed verify 1st batch throughput and 0 NaN/Inf")
     p.add_argument("--no-prefetch", action="store_true", help="Disable next-shard RAM prefetch (recommended on unified-memory ROCm)")
     p.add_argument("--dry-run", action="store_true")
-    return p.parse_args(argv)
+    args = p.parse_args(argv)
+    args.hf_out_prefix = resolve_teacher_out_prefix(
+        args.hf_out_prefix,
+        single_manifest_jsonl=args.manifest_jsonl,
+    )
+    return args
 
 
 def main(argv: list[str] | None = None) -> int:

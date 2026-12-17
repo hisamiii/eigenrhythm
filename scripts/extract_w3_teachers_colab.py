@@ -46,7 +46,11 @@ from eigenrhythm.audio.colab_bulk import (
     stop_named_colab_session,
 )
 from eigenrhythm.config import Config, load_config
-from scripts.w3_teacher_worker import resolve_assigned_shards, resolve_manifest_filename
+from scripts.w3_teacher_worker import (
+    resolve_assigned_shards,
+    resolve_manifest_filename,
+    resolve_teacher_out_prefix,
+)
 
 log = logging.getLogger("extract_w3_teachers_colab")
 
@@ -123,7 +127,7 @@ class TeacherColabConfig:
     allow_l4_after_rounds: int = 0
     stop_on_done: bool = False  # NEVER kill warm VM unless explicitly requested & completed cleanly
     hf_repo: str = "hisamiii/eigenrhythm-cache"
-    hf_out_prefix: str = "wave3_v2_teachers"
+    hf_out_prefix: str | None = None
     shard_size: int = 2000
     batch_size: int = 0  # 0 = auto VRAM-scaled (48 on 80-96GB G4/A100-80/H100, 32 on 40GB A100)
     clip_seconds: float = 15.0
@@ -141,6 +145,12 @@ class TeacherColabConfig:
     mert_target_db: float = -18.0
     mulan_target_db: float = -16.0
     one_batch_gate: bool = False
+
+    def __post_init__(self) -> None:
+        self.hf_out_prefix = resolve_teacher_out_prefix(
+            self.hf_out_prefix,
+            single_manifest_jsonl=self.manifest_jsonl,
+        )
 
 
 def validate_snipe_plan(
@@ -283,6 +293,10 @@ def snipe_colab_gpu(
 
 
 def _build_remote_launch_script(dcfg: TeacherColabConfig) -> str:
+    resolved_out_prefix = resolve_teacher_out_prefix(
+        dcfg.hf_out_prefix,
+        single_manifest_jsonl=dcfg.manifest_jsonl,
+    )
     extra_flags: list[str] = []
     if dcfg.max_shards is not None:
         extra_flags.append(f"--max-shards {int(dcfg.max_shards)}")
@@ -335,7 +349,7 @@ export PYTHONPATH="{REMOTE}/src:{REMOTE}:${{PYTHONPATH:-}}"
 cd "{REMOTE}"
 {boot_block}python3 "{REMOTE}/scripts/w3_teacher_worker.py" \\
   --hf-repo "{dcfg.hf_repo}" \\
-  --hf-out-prefix "{dcfg.hf_out_prefix}" \\
+  --hf-out-prefix "{resolved_out_prefix}" \\
   --shard-size {int(dcfg.shard_size)} \\
   --batch-size {int(dcfg.batch_size)} \\
   --clip-seconds {float(dcfg.clip_seconds)} \\
@@ -498,6 +512,10 @@ def run_extract_colab(
     repo_root: Path = _REPO_ROOT,
 ) -> dict:
     """Validate plan (0 CU in dry_run) or run foreground `--timeout 0` teacher extraction on Colab."""
+    dcfg.hf_out_prefix = resolve_teacher_out_prefix(
+        dcfg.hf_out_prefix,
+        single_manifest_jsonl=dcfg.manifest_jsonl,
+    )
     if not (0.0 < float(dcfg.heartbeat_interval_s) <= float(MAX_HEARTBEAT_INTERVAL_S)):
         raise ValueError(
             f"heartbeat_interval_s must be in (0, {MAX_HEARTBEAT_INTERVAL_S}], got {dcfg.heartbeat_interval_s}"
@@ -613,7 +631,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--allow-l4-after-rounds", type=int, default=0)
     p.add_argument("--stop-on-done", action="store_true")
     p.add_argument("--hf-repo", default="hisamiii/eigenrhythm-cache")
-    p.add_argument("--hf-out-prefix", default="wave3_v2_teachers")
+    p.add_argument(
+        "--hf-out-prefix",
+        default=None,
+        help="HF output prefix (defaults to 'wave4_v2_teachers' with --manifest-jsonl, else 'wave3_v2_teachers')",
+    )
     p.add_argument("--shard-size", type=int, default=2000)
     p.add_argument("--batch-size", type=int, default=0)
     p.add_argument("--clip-seconds", type=float, default=15.0)
@@ -632,7 +654,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--mulan-target-db", type=float, default=-16.0)
     p.add_argument("--one-batch-gate", action="store_true")
     p.add_argument("--dry-run", action="store_true")
-    return p.parse_args(argv)
+    args = p.parse_args(argv)
+    args.hf_out_prefix = resolve_teacher_out_prefix(
+        args.hf_out_prefix,
+        single_manifest_jsonl=args.manifest_jsonl,
+    )
+    return args
 
 
 def main(argv: list[str] | None = None) -> int:

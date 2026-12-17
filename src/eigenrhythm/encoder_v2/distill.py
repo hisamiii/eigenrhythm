@@ -2033,6 +2033,15 @@ class UnwrappedModelEMA(ModelEMA):
         return float(d)
 
     @torch.no_grad()
+    def to(self, device: torch.device | str) -> UnwrappedModelEMA:
+        """Move all EMA shadow tensors onto `device` (preserving dtypes)."""
+        target = torch.device(device)
+        for k, v in list(self.shadow.items()):
+            if isinstance(v, torch.Tensor) and v.device != target:
+                self.shadow[k] = v.to(device=target)
+        return self
+
+    @torch.no_grad()
     def copy_to(self, model: nn.Module) -> None:
         super().copy_to(getattr(model, "_orig_mod", model))
 
@@ -2293,13 +2302,47 @@ class CompiledPostBackwardStep:
 
         self._initialized = False
         self._group_specs: list[dict[str, Any]] = []
+        self._ema_names: list[str] = []
         self._ema_dsts: list[torch.Tensor] = []
         self._ema_srcs: list[torch.Tensor] = []
         self._ema_step_t: torch.Tensor | None = None
         self._ema_decay: float = float(ema.decay) if ema is not None else 0.0
         self._step_fn: Any = None
+        self._raw_step_fn: Any = None
         self._compiled_enabled: bool = False
         self._compile_reason: str = "uninitialized"
+
+    def reset(self) -> None:
+        """Clear cached optimizer/EMA bindings and compiled graph so next `.step()` rebinds live state."""
+        self._initialized = False
+        self._group_specs = []
+        self._ema_names = []
+        self._ema_dsts = []
+        self._ema_srcs = []
+        self._ema_step_t = None
+        self._ema_decay = float(self.ema.decay) if self.ema is not None else 0.0
+        self._step_fn = None
+        self._raw_step_fn = None
+        self._compiled_enabled = False
+        self._compile_reason = "uninitialized"
+
+    def _assert_live_bindings(self) -> None:
+        """Fail closed if `optimizer.state` or `ema.shadow` tensors were replaced without `reset()`."""
+        for sp in self._group_specs:
+            for p, exp_avg, exp_avg_sq in zip(sp["params"], sp["exp_avgs"], sp["exp_avg_sqs"], strict=True):
+                st = self.optimizer.state.get(p)
+                if st is None or st.get("exp_avg") is not exp_avg or st.get("exp_avg_sq") is not exp_avg_sq:
+                    raise RuntimeError(
+                        "CompiledPostBackwardStep holds orphaned optimizer.state tensors "
+                        "(e.g. after checkpoint/preflight restore); call reset() before stepping."
+                    )
+        if self.ema is not None:
+            for name, dst in zip(self._ema_names, self._ema_dsts, strict=True):
+                if self.ema.shadow.get(name) is not dst:
+                    raise RuntimeError(
+                        f"CompiledPostBackwardStep holds orphaned ema.shadow tensor for {name!r} "
+                        "(e.g. after ema.load_state_dict); call reset() before stepping."
+                    )
 
     @property
     def compiled_enabled(self) -> bool:
@@ -2356,6 +2399,7 @@ class CompiledPostBackwardStep:
 
         self._group_specs = specs
         # Bind EMA shadow/source pairs for active floating-point parameters (skipping cf_branch, etc.)
+        self._ema_names = []
         self._ema_dsts = []
         self._ema_srcs = []
         if self.ema is not None:
@@ -2371,6 +2415,7 @@ class CompiledPostBackwardStep:
                 if dst.device != p.device or dst.dtype != p.dtype:
                     dst = dst.to(device=p.device, dtype=p.dtype)
                     self.ema.shadow[name] = dst
+                self._ema_names.append(name)
                 self._ema_dsts.append(dst)
                 self._ema_srcs.append(p.detach())
             self._ema_step_t = torch.tensor(float(self.ema.num_updates), dtype=torch.float32, device=dev)
@@ -2484,6 +2529,7 @@ class CompiledPostBackwardStep:
         """Copy shared per-group `step_t` and `ema_step_t` back into `optimizer.state` & `ema.num_updates`."""
         if not self._initialized:
             return
+        self._assert_live_bindings()
         for sp in self._group_specs:
             st_t = sp["step_t"]
             for p in sp["params"]:
@@ -2521,6 +2567,8 @@ class CompiledPostBackwardStep:
         if not self._initialized:
             if not self._init_from_active_grads():
                 return None
+        else:
+            self._assert_live_bindings()
 
         grads_per_group: list[list[torch.Tensor]] = []
         lr_tensors: list[torch.Tensor] = []
@@ -3582,6 +3630,8 @@ def load_v2_checkpoint(
         criterion.load_state_dict(ckpt["criterion_state"])
     if ema is not None and ckpt.get("ema_state") is not None:
         ema.load_state_dict(ckpt["ema_state"])
+        if hasattr(ema, "to"):
+            ema.to(next((p.device for p in raw_model.parameters()), torch.device("cpu")))
     if restore_rng:
         _restore_rng_state(ckpt.get("rng_state"))
     if any(p.device.type == "xla" for p in raw_model.parameters()):

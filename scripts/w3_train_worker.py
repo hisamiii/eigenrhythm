@@ -6596,6 +6596,120 @@ def _resolve_resume_ckpt_path(resume_from: str, hf_repo: str, cache_dir: Path) -
     return Path(dl)
 
 
+WARM_START_TEACHER_HEAD_NAMES: tuple[str, ...] = (
+    "teacher_proj",
+    "mert_ep_alf_proj",
+    "mert_teacher_groups_proj",
+    "clap2_mid_proj",
+    "mulan_head",
+    "clap2_head",
+    "mert_head",
+    "dynamics_head",
+    "trajectory_delta",
+)
+
+
+def warm_start_stage1_weights(
+    model: EncoderV2Base,
+    ckpt_path: str | Path,
+    *,
+    reset_heads: bool = True,
+) -> dict[str, Any]:
+    """Load Stage-1 warm-start weights via CPU staging, preferring `ema_state['shadow']` over `model_state`.
+
+    - Always loads checkpoint onto CPU (`map_location='cpu'`) so TPU/XLA staging never fails.
+    - Strips `_orig_mod.` prefixes from both `model_state` and `ema_state['shadow']`, overlaying
+      EMA shadow weights on top of `model_state` (preserving non-EMA buffers and `cf_branch` keys).
+    - Fails closed (`RuntimeError`) if zero keys load, if any backbone key is missing, or if any
+      loaded floating-point tensor is non-finite.
+    - Optionally resets teacher-head projections for fresh ZCA whitener refit, and always re-zeros
+      `trajectory_delta` via `disable_trajectory_delta()` when `not model.cfg.use_trajectory_delta`.
+    """
+    raw_model = getattr(model, "_orig_mod", model)
+    ws_blob = torch.load(Path(ckpt_path), map_location="cpu", weights_only=False)
+    if not isinstance(ws_blob, dict):
+        raise RuntimeError(f"Warm-start checkpoint {ckpt_path} is not a dict payload")
+
+    def _clean_tensor_dict(obj: Any) -> dict[str, torch.Tensor]:
+        if not isinstance(obj, dict):
+            return {}
+        return {
+            (k.removeprefix("_orig_mod.") if k.startswith("_orig_mod.") else k): v
+            for k, v in obj.items()
+            if isinstance(v, torch.Tensor)
+        }
+
+    model_state = _clean_tensor_dict(ws_blob.get("model_state"))
+    raw_ema = ws_blob.get("ema_state")
+    ema_shadow: dict[str, torch.Tensor] = {}
+    if isinstance(raw_ema, dict):
+        if "shadow" in raw_ema:
+            ema_shadow = _clean_tensor_dict(raw_ema.get("shadow"))
+        else:
+            ema_shadow = _clean_tensor_dict(raw_ema)
+
+    merged_state: dict[str, torch.Tensor] = {}
+    merged_state.update(model_state)
+    merged_state.update(ema_shadow)
+    if not merged_state:
+        raise RuntimeError(
+            f"Warm-start checkpoint {ckpt_path} missing tensor weights in model_state / ema_state['shadow']"
+        )
+
+    incompatible = raw_model.load_state_dict(merged_state, strict=False)
+    expected_keys = list(raw_model.state_dict().keys())
+    n_loaded = len(expected_keys) - len(incompatible.missing_keys)
+    optional_prefixes = tuple(f"{h}." for h in WARM_START_TEACHER_HEAD_NAMES) + ("cf_branch.",)
+    missing_backbone = [k for k in incompatible.missing_keys if not k.startswith(optional_prefixes)]
+    if n_loaded == 0 or missing_backbone:
+        raise RuntimeError(
+            f"Warm-start from {ckpt_path} failed to load backbone weights "
+            f"(loaded={n_loaded}/{len(expected_keys)}, missing_backbone={len(missing_backbone)}: "
+            f"{missing_backbone[:8]})"
+        )
+
+    for k, v in raw_model.state_dict().items():
+        if isinstance(v, torch.Tensor) and v.is_floating_point() and not bool(torch.isfinite(v).all().item()):
+            raise RuntimeError(f"Warm-start from {ckpt_path} loaded non-finite values into {k!r}")
+
+    if incompatible.unexpected_keys:
+        log.warning(
+            "Warm-start ignored %d unexpected keys: %s",
+            len(incompatible.unexpected_keys),
+            incompatible.unexpected_keys[:5],
+        )
+
+    n_reset_mods = 0
+    if reset_heads:
+        for h_name in WARM_START_TEACHER_HEAD_NAMES:
+            sub = getattr(raw_model, h_name, None)
+            if sub is None:
+                continue
+            for mod in sub.modules():
+                if hasattr(mod, "reset_parameters"):
+                    mod.reset_parameters()
+                    n_reset_mods += 1
+        log.info(
+            "Warm-start reset %d teacher-head parameter modules for fresh Wave-4 ZCA whitener",
+            n_reset_mods,
+        )
+
+    if not raw_model.cfg.use_trajectory_delta:
+        raw_model.disable_trajectory_delta()
+
+    return {
+        "n_loaded": int(n_loaded),
+        "n_expected": int(len(expected_keys)),
+        "n_ema_shadow_keys": int(len(ema_shadow)),
+        "n_model_state_keys": int(len(model_state)),
+        "n_missing": int(len(incompatible.missing_keys)),
+        "n_unexpected": int(len(incompatible.unexpected_keys)),
+        "n_reset_mods": int(n_reset_mods),
+        "used_ema_shadow": bool(ema_shadow),
+        "trajectory_delta_disabled": not bool(raw_model.cfg.use_trajectory_delta),
+    }
+
+
 def _resolve_stage1_ckpt_path(tcfg: TrainV2Config, work_d: Path) -> Path:
     """Resolve Stage-1 checkpoint for standalone `--stage stage2` (local file or HF download)."""
     if tcfg.resume_from:
@@ -7136,35 +7250,11 @@ def run_production_training(
                 log.info("Resumed Stage-1 checkpoint from %s at step %d", resume_p, start_step)
             elif tcfg.warm_start_from:
                 ws_p = _resolve_resume_ckpt_path(tcfg.warm_start_from, tcfg.hf_repo, work_d / "s1_warmstart_hf")
-                ws_blob = torch.load(ws_p, map_location=device, weights_only=False)
-                ws_state = ws_blob.get("ema_state") or ws_blob.get("model_state")
-                if not isinstance(ws_state, dict):
-                    raise RuntimeError(f"Warm-start checkpoint {ws_p} missing model_state/ema_state")
-                incompatible = model.load_state_dict(ws_state, strict=False)
-                if incompatible.unexpected_keys:
-                    log.warning("Warm-start ignored %d unexpected keys: %s", len(incompatible.unexpected_keys), incompatible.unexpected_keys[:5])
-                if tcfg.warm_start_reset_heads:
-                    _teacher_head_names = (
-                        "teacher_proj",
-                        "mert_ep_alf_proj",
-                        "mert_teacher_groups_proj",
-                        "clap2_mid_proj",
-                        "mulan_head",
-                        "clap2_head",
-                        "mert_head",
-                        "dynamics_head",
-                        "trajectory_delta",
-                    )
-                    n_reset_mods = 0
-                    for h_name in _teacher_head_names:
-                        sub = getattr(model, h_name, None)
-                        if sub is None:
-                            continue
-                        for mod in sub.modules():
-                            if hasattr(mod, "reset_parameters"):
-                                mod.reset_parameters()
-                                n_reset_mods += 1
-                    log.info("Warm-start reset %d teacher-head parameter modules for fresh Wave-4 ZCA whitener", n_reset_mods)
+                ws_info = warm_start_stage1_weights(
+                    model,
+                    ws_p,
+                    reset_heads=bool(tcfg.warm_start_reset_heads),
+                )
                 ema = UnwrappedModelEMA(
                     model_exec,
                     decay=tcfg.ema_decay,
@@ -7172,7 +7262,14 @@ def run_production_training(
                 )
                 ckpt_whitener = None
                 start_step = 0
-                log.info("Warm-started Stage-1 weights from %s (start_step=0, fresh optimizer/WSD/ZCA whitener)", ws_p)
+                log.info(
+                    "Warm-started Stage-1 weights from %s (loaded=%d/%d, ema_shadow=%d, reset_mods=%d, start_step=0, fresh optimizer/WSD/ZCA whitener)",
+                    ws_p,
+                    ws_info["n_loaded"],
+                    ws_info["n_expected"],
+                    ws_info["n_ema_shadow_keys"],
+                    ws_info["n_reset_mods"],
+                )
 
             whitener: TeacherWhitener | TeacherZCAWhitener | None = None
             whitener_path: Path | None = None
@@ -7662,7 +7759,10 @@ def run_production_training(
                     report_path=work_d / "preflight_report.json",
                 )
                 ema.load_state_dict(pre_pf_ema_state)
+                ema.to(device)
                 del pre_pf_ema_state
+                if s1_post_bwd_step is not None:
+                    s1_post_bwd_step.reset()
                 # Restore exact pre-preflight sampler & reset prefetcher so Stage-1 loop starts at exact step cursor
                 s1_prefetch.close()
                 if s1_batch_sampler is not None and pre_pf_sampler_state is not None:
