@@ -28,13 +28,13 @@ import gc
 import json
 import logging
 import os
-import sqlite3
 import time
 from pathlib import Path
 from typing import Any
 
 import torch
 
+from eigenrhythm.bench.eval_emb_cache import default_shared_emb_cache_dir, file_sha256
 from eigenrhythm.bench.v2_inductive_eval import (
     evaluate_bench_p6_inductive_w2a,
     evaluate_ug1k_inductive_w2a,
@@ -42,8 +42,9 @@ from eigenrhythm.bench.v2_inductive_eval import (
 )
 from eigenrhythm.bench.v2_suite import (
     check_encoder_neural_health,
-    extract_catalog_embeddings_torch,
+    extract_or_load_catalog_embeddings_torch,
     load_encoder_checkpoint,
+    load_sqlite_catalog_keys_and_chunks,
     verify_stage1_vs_stage2_non_forgetting,
 )
 from eigenrhythm.device import configure_cpu_threads
@@ -63,33 +64,46 @@ def _extract_catalog(
     model,
     sqlite_path: Path,
     chunks_dir: Path,
-    out_npz: Path,
     *,
+    catalog_id: str,
+    ckpt_path: Path,
+    ckpt_sha256: str,
+    model_meta: dict[str, Any] | None,
+    emb_cache_dir: Path,
+    use_emb_cache: bool,
+    fallback_out_npz: Path,
     prefix: str,
     device: str,
     batch_size: int,
     short_pad_mode: str,
-) -> Path:
-    con = sqlite3.connect(f"file:{sqlite_path}?mode=ro", uri=True)
-    try:
-        rows = con.execute(
-            "SELECT track_id FROM catalog_tracks WHERE chunk_status = 'ok' ORDER BY track_id"
-        ).fetchall()
-    finally:
-        con.close()
-    keys = [f"track:{int(r[0])}" for r in rows]
-    chunk_paths = [[chunks_dir / f"{prefix}{int(r[0]):06d}_{c}.opus" for c in range(3)] for r in rows]
-    extract_catalog_embeddings_torch(
+    use_ema: bool,
+    strip_untrained_trajectory_delta: bool,
+    amp_dtype: str = "bf16",
+    storage_dtype: str = "float16",
+) -> tuple[Path, bool]:
+    keys, chunk_paths = load_sqlite_catalog_keys_and_chunks(sqlite_path, chunks_dir, prefix=prefix)
+    _, npz_path, hit = extract_or_load_catalog_embeddings_torch(
         model,
         keys,
         chunk_paths,
-        out_npz=out_npz,
-        device=device,
-        batch_size=batch_size,
+        ckpt_path=ckpt_path,
+        ckpt_sha256_override=ckpt_sha256,
+        catalog_id=catalog_id,
+        emb_cache_dir=emb_cache_dir,
+        model_meta=model_meta,
+        use_ema=use_ema,
+        strip_untrained_trajectory_delta=strip_untrained_trajectory_delta,
         short_pad_mode=short_pad_mode,
         save_subtokens=True,
+        storage_dtype=storage_dtype,
+        device=device,
+        batch_size=batch_size,
+        amp_dtype=amp_dtype,
+        use_emb_cache=use_emb_cache,
+        fallback_out_npz=fallback_out_npz,
     )
-    return out_npz
+    assert npz_path is not None
+    return npz_path, hit
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -101,6 +115,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--stage2-ckpt", default=None, help="Optional Stage-2 checkpoint (.pt)")
     p.add_argument("--p6-emb-npz", default=None, help="Optional pre-extracted bench_p6 embeddings .npz")
     p.add_argument("--ug1k-emb-npz", default=None, help="Optional pre-extracted ug1k embeddings .npz")
+    p.add_argument("--emb-cache-dir", default=None, help="Shared content-addressed embedding cache directory (default: <data-dir>/eval_emb_cache)")
+    p.add_argument("--no-emb-cache", action="store_true", help="Bypass shared content-addressed embedding cache and extract fresh")
+    p.add_argument("--amp-dtype", default="bf16", choices=("bf16", "fp16", "fp32"), help="GPU/TPU autocast precision for encoder extraction (CPU stays fp32)")
+    p.add_argument("--storage-dtype", default="float16", choices=("float16", "float32"), help="Embedding cache storage dtype")
     p.add_argument("--use-ema", dest="use_ema", action="store_true", default=True)
     p.add_argument("--no-use-ema", dest="use_ema", action="store_false")
     p.add_argument("--strip-untrained-trajectory-delta", dest="strip_untrained_trajectory_delta", action="store_true", default=True)
@@ -213,49 +231,83 @@ def main(argv: list[str] | None = None) -> int:
     # Prefer checkpoint with EMA acoustic weights loaded (in v2.1 stage1 has EMA; in v2.2 stage2 may also have EMA)
     if m2 is not None and meta2 and meta2.get("loaded_from_ema"):
         acoustic_model = m2
+        acoustic_meta = meta2
+        acoustic_ckpt = s2_ckpt
         acoustic_source = "stage2_ema"
     elif m1 is not None:
         acoustic_model = m1
+        acoustic_meta = meta1
+        acoustic_ckpt = s1_ckpt
         acoustic_source = "stage1_ema" if (meta1 and meta1.get("loaded_from_ema")) else "stage1_raw"
     else:
         acoustic_model = m2
+        acoustic_meta = meta2
+        acoustic_ckpt = s2_ckpt
         acoustic_source = "stage2_raw"
     report["acoustic_extraction_source"] = acoustic_source
 
-    cache_dir = out_dir / "emb_cache"
-    tag = f"{args.model_name}_{acoustic_source}_{args.short_pad_mode}_{'notraj' if args.strip_untrained_trajectory_delta else 'rawtraj'}"
-    p6_npz = Path(args.p6_emb_npz) if args.p6_emb_npz else (cache_dir / f"{tag}_p6.npz")
-    ug_npz = Path(args.ug1k_emb_npz) if args.ug1k_emb_npz else (cache_dir / f"{tag}_ug1k.npz")
+    emb_cache_dir = Path(args.emb_cache_dir) if args.emb_cache_dir else default_shared_emb_cache_dir(data_root)
+    use_emb_cache = not bool(args.no_emb_cache)
+    report["flags"]["use_emb_cache"] = use_emb_cache
+    report["flags"]["emb_cache_dir"] = str(emb_cache_dir) if use_emb_cache else None
+    report["flags"]["amp_dtype"] = args.amp_dtype
+    report["flags"]["storage_dtype"] = args.storage_dtype
 
-    if "bench_p6" in suites and not p6_npz.exists():
-        if acoustic_model is None:
+    fallback_cache_dir = out_dir / "emb_cache"
+    tag = f"{args.model_name}_{acoustic_source}_{args.short_pad_mode}_{'notraj' if args.strip_untrained_trajectory_delta else 'rawtraj'}"
+    p6_npz = Path(args.p6_emb_npz) if args.p6_emb_npz else None
+    ug_npz = Path(args.ug1k_emb_npz) if args.ug1k_emb_npz else None
+    acoustic_ckpt_sha = file_sha256(acoustic_ckpt) if acoustic_ckpt is not None else None
+    cache_hits: dict[str, bool] = {}
+
+    if "bench_p6" in suites and p6_npz is None:
+        if acoustic_model is None or acoustic_ckpt is None or acoustic_ckpt_sha is None:
             raise ValueError("Need --stage1-ckpt/--stage2-ckpt or existing --p6-emb-npz for bench_p6")
-        log.info("Extracting bench_p6 embeddings -> %s", p6_npz)
-        _extract_catalog(
+        p6_npz, cache_hits["bench_p6"] = _extract_catalog(
             acoustic_model,
             data_root / "bench_p6/corpus.sqlite",
             data_root / "bench_p6/chunks",
-            p6_npz,
+            catalog_id="bench_p6",
+            ckpt_path=acoustic_ckpt,
+            ckpt_sha256=acoustic_ckpt_sha,
+            model_meta=acoustic_meta,
+            emb_cache_dir=emb_cache_dir,
+            use_emb_cache=use_emb_cache,
+            fallback_out_npz=fallback_cache_dir / f"{tag}_p6.npz",
             prefix="b",
             device=device,
             batch_size=args.batch_size,
             short_pad_mode=args.short_pad_mode,
+            use_ema=args.use_ema,
+            strip_untrained_trajectory_delta=args.strip_untrained_trajectory_delta,
+            amp_dtype=args.amp_dtype,
+            storage_dtype=args.storage_dtype,
         )
 
-    if "ug1k" in suites and not ug_npz.exists():
-        if acoustic_model is None:
+    if "ug1k" in suites and ug_npz is None:
+        if acoustic_model is None or acoustic_ckpt is None or acoustic_ckpt_sha is None:
             raise ValueError("Need --stage1-ckpt/--stage2-ckpt or existing --ug1k-emb-npz for ug1k")
-        log.info("Extracting ug1k embeddings (short_pad_mode=%s) -> %s", args.short_pad_mode, ug_npz)
-        _extract_catalog(
+        ug_npz, cache_hits["ug1k"] = _extract_catalog(
             acoustic_model,
             data_root / "bench_underground_1k/corpus.sqlite",
             data_root / "bench_underground_1k/chunks",
-            ug_npz,
+            catalog_id="ug1k",
+            ckpt_path=acoustic_ckpt,
+            ckpt_sha256=acoustic_ckpt_sha,
+            model_meta=acoustic_meta,
+            emb_cache_dir=emb_cache_dir,
+            use_emb_cache=use_emb_cache,
+            fallback_out_npz=fallback_cache_dir / f"{tag}_ug1k.npz",
             prefix="u",
             device=device,
             batch_size=args.batch_size,
             short_pad_mode=args.short_pad_mode,
+            use_ema=args.use_ema,
+            strip_untrained_trajectory_delta=args.strip_untrained_trajectory_delta,
+            amp_dtype=args.amp_dtype,
+            storage_dtype=args.storage_dtype,
         )
+    report["emb_cache_hits"] = cache_hits
 
     del m1, m2, acoustic_model
     gc.collect()

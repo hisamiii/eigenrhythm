@@ -34,6 +34,22 @@ from pathlib import Path
 import numpy as np
 import torch
 
+from eigenrhythm.bench.bench_1k_p6 import (
+    average_precision_from_sorted_desc,
+    roc_auc_from_sorted_desc,
+)
+from eigenrhythm.bench.eval_emb_cache import (
+    BaselineScoreCache,
+    default_shared_baseline_cache_dir,
+    files_manifest_sha256,
+)
+from eigenrhythm.bench.eval_fast_scoring import (
+    assert_scores_finite,
+    batched_ease_score,
+    batched_tune_beta_shrunk,
+    capped_top_k_from_sorted,
+    resolve_scoring_device,
+)
 from eigenrhythm.bench.eval_p6b import rank_subset_tiebreak
 from eigenrhythm.bench.eval_suite import (
     UserData,
@@ -56,7 +72,7 @@ from eigenrhythm.bench.fast_eval import (
     ips_debiased_ndcg_at_k,
 )
 from eigenrhythm.bench.frontier_apis import make_zero_play_holdout
-from eigenrhythm.bench.frontier_models import pca_whiten_embeddings
+from eigenrhythm.bench.frontier_models import pca_whiten_embeddings, pca_whiten_multi_scale
 from eigenrhythm.bench.phase6e import _build_internal_val_split
 from eigenrhythm.bench.phase6f_probes import (
     _pca_whiten_drop_pc1,
@@ -85,6 +101,8 @@ from eigenrhythm.model.unified_v3 import (
 from eigenrhythm.model.whitening import PCAWhitener
 
 log = logging.getLogger(__name__)
+
+UG1K_BASELINE_CODE_SCHEMA_HASH = "ug1k_eval_fast_v1"
 
 
 # ---------------------------------------------------------------------------
@@ -195,30 +213,19 @@ def tune_beta_shrunk_internal(
     *,
     beta_grid: tuple[float, ...] = (0.0, 0.15, 0.25, 0.35, 0.45, 0.55),
     tau: float = 2.0,
+    device: str = "cpu",
 ) -> tuple[float, dict[float, float]]:
     """Tune shrunk LOO artist-coherence `beta` strictly on pre-cutoff internal validation."""
-    U, N = tr_val_scores.shape
-    best_b = 0.0
-    best_ndcg = -1.0
-    scores_by_b: dict[float, float] = {}
-    for b in beta_grid:
-        comb = combine_track_and_artist_coherence(tr_val_scores, ar_val_scores, track_artist_id, beta=b, tau=tau)
-        nds = []
-        for ui in range(U):
-            tgts = val_targets[ui]
-            if not tgts:
-                continue
-            uh = np.ones(N, dtype=bool)
-            if val_seen[ui]:
-                uh[list(val_seen[ui])] = False
-            top = fast_rank_subset(comb[ui], np.where(uh)[0], top_k=20)
-            nds.append(extended_rank_metrics(top, tgts)["ndcg@20"])
-        val_m = float(np.mean(nds)) if nds else 0.0
-        scores_by_b[float(b)] = round(val_m, 5)
-        if val_m > best_ndcg:
-            best_ndcg = val_m
-            best_b = float(b)
-    return best_b, scores_by_b
+    return batched_tune_beta_shrunk(
+        tr_val_scores,
+        ar_val_scores,
+        track_artist_id,
+        val_targets,
+        val_seen,
+        beta_grid=beta_grid,
+        tau=tau,
+        device=device,
+    )
 
 
 def extended_rank_metrics(ranked: np.ndarray, targets: set[int]) -> dict[str, float]:
@@ -497,8 +504,48 @@ def load_ug1k_corpus(bench_dir: Path, *, r6_seed: int = 7) -> dict:
     }
 
 
-def build_ug1k_audio_views(bench_dir: Path, *, seed: int = 7) -> tuple[dict[str, np.ndarray], dict[str, dict], np.ndarray, np.ndarray]:
+def _ug1k_audio_input_digests(bench_dir: Path) -> dict[str, str]:
+    v2_dir = bench_dir / "embeddings_v2"
+    return files_manifest_sha256(
+        [
+            v2_dir / "keys.json",
+            v2_dir / "dynamics.npy",
+            v2_dir / "mulan.npy",
+            v2_dir / "clap2_l.npy",
+            v2_dir / "mert_330m.npy",
+            v2_dir / "mert_330m_std.npy",
+            v2_dir / "omar.npy",
+        ]
+    )
+
+
+def build_ug1k_audio_views(
+    bench_dir: Path,
+    *,
+    seed: int = 7,
+    baseline_cache: BaselineScoreCache | None = None,
+) -> tuple[dict[str, np.ndarray], dict[str, dict], np.ndarray, np.ndarray]:
     """Build strictly unsupervised whitened views for MuLan, CLAP2-L, MERT-v1-330M, OMAR-RQ + health audit."""
+    input_digests: dict[str, str] | None = None
+    if baseline_cache is not None and baseline_cache.enabled:
+        input_digests = _ug1k_audio_input_digests(bench_dir)
+        cached = baseline_cache.load(
+            artifact_name="ug1k_audio_views",
+            input_digests=input_digests,
+            code_schema_hash=UG1K_BASELINE_CODE_SCHEMA_HASH,
+            params={"seed": int(seed)},
+        )
+        if cached is not None:
+            arrays, extra = cached
+            neutral = np.asarray(arrays["neutral_emb"], dtype=np.float32)
+            dyn_w = np.asarray(arrays["dyn_w"], dtype=np.float32)
+            views = {
+                k[len("view__") :]: np.asarray(v, dtype=np.float32)
+                for k, v in arrays.items()
+                if k.startswith("view__")
+            }
+            return views, dict(extra.get("health") or {}), neutral, dyn_w
+
     v2_dir = bench_dir / "embeddings_v2"
     dyn_3 = np.asarray(np.load(v2_dir / "dynamics.npy", mmap_mode="r"), dtype=np.float32)  # (N, 3, 8)
     dyn_mean = dyn_3.mean(axis=1)
@@ -529,11 +576,12 @@ def build_ug1k_audio_views(bench_dir: Path, *, seed: int = 7) -> tuple[dict[str,
             "mean_pair_cosine": round(float(rep["mean_pair_cosine"]), 5),
         }
 
-    # 1. MuQ-MuLan-large
+    # 1. MuQ-MuLan-large (single shared eigendecomposition via `pca_whiten_multi_scale`)
     mulan_3 = np.asarray(np.load(v2_dir / "mulan.npy", mmap_mode="r"), dtype=np.float32)
     mu_mean = mulan_3.mean(axis=1)
-    _register("mu_s", pca_whiten_embeddings(mu_mean, eps_ratio=0.002, power=0.5))
-    _register("mu_m", pca_whiten_embeddings(mu_mean, eps_ratio=0.025, power=0.5))
+    mu_s_w, mu_m_w = pca_whiten_multi_scale(mu_mean, (0.002, 0.025), power=0.5)
+    _register("mu_s", mu_s_w)
+    _register("mu_m", mu_m_w)
     _register("mu_st", build_temporal_stats_embedding(mulan_3, k=512, eps_ratio=0.005, seed=seed))
 
     # 2. CLAP2-L (`PCAWhitener(drop_pc1=True, power=0.50)`)
@@ -542,7 +590,7 @@ def build_ug1k_audio_views(bench_dir: Path, *, seed: int = 7) -> tuple[dict[str,
     views.update(c2_views)
     health.update(c2_health)
 
-    # 3. MERT-v1-330M (3 layer groups + temporal std)
+    # 3. MERT-v1-330M (3 layer groups + temporal std; shared eigendecomposition for mert_s/mert_m)
     mert_raw = np.asarray(np.load(v2_dir / "mert_330m.npy", mmap_mode="r"), dtype=np.float32)
     g_parts = []
     for g in range(mert_raw.shape[2]):
@@ -554,8 +602,9 @@ def build_ug1k_audio_views(bench_dir: Path, *, seed: int = 7) -> tuple[dict[str,
         g_parts.append(wg)
     mert_cat = np.concatenate(g_parts, axis=1)
     mert_cat /= np.linalg.norm(mert_cat, axis=1, keepdims=True) + 1e-8
-    _register("mert_s", pca_whiten_embeddings(mert_cat, eps_ratio=0.005, power=0.5, n_components=512))
-    _register("mert_m", pca_whiten_embeddings(mert_cat, eps_ratio=0.05, power=0.5, n_components=512))
+    mert_s_w, mert_m_w = pca_whiten_multi_scale(mert_cat, (0.005, 0.05), power=0.5, n_components=512)
+    _register("mert_s", mert_s_w)
+    _register("mert_m", mert_m_w)
 
     mstd_3 = np.asarray(np.load(v2_dir / "mert_330m_std.npy", mmap_mode="r"), dtype=np.float32)
     mstd_mean = mstd_3.mean(axis=1)
@@ -579,12 +628,476 @@ def build_ug1k_audio_views(bench_dir: Path, *, seed: int = 7) -> tuple[dict[str,
     neutral = np.concatenate([views["mu_s"][:, :256], views["clap2_s"][:, :256], views["mert_s"][:, :256]], axis=1)
     neutral = (neutral / (np.linalg.norm(neutral, axis=1, keepdims=True) + 1e-8)).astype(np.float32)
 
+    if baseline_cache is not None and baseline_cache.enabled and input_digests is not None:
+        save_arrays = {f"view__{k}": np.asarray(v, dtype=np.float32) for k, v in views.items()}
+        save_arrays["neutral_emb"] = neutral
+        save_arrays["dyn_w"] = dyn_w
+        baseline_cache.save(
+            artifact_name="ug1k_audio_views",
+            input_digests=input_digests,
+            code_schema_hash=UG1K_BASELINE_CODE_SCHEMA_HASH,
+            arrays=save_arrays,
+            params={"seed": int(seed)},
+            extra_meta={"health": health},
+        )
+
     return views, health, neutral, dyn_w
 
 
 # ---------------------------------------------------------------------------
 # Full Evaluation Harness (1,000 Users + Per-Genre + Pop-Tier + 250-User Subset)
 # ---------------------------------------------------------------------------
+
+
+def _get_ug1k_eval_index(corpus: dict) -> dict[str, list[np.ndarray]]:
+    """Precompute per-user unheard, unseen-artist, and R6 candidate index arrays once per corpus."""
+    cached = corpus.get("_eval_index")
+    if isinstance(cached, dict):
+        return cached
+    N = int(corpus["N"])
+    U = int(corpus["U"])
+    arts = np.asarray(corpus["track_artist_id"], dtype=np.int64)
+    held_r6 = np.asarray(corpus["held_r6_arr"], dtype=np.int64)
+    held_r6_arts = arts[held_r6]
+    has_neg_art = bool(len(arts) > 0 and arts.min() < 0)
+    n_art_max = int(arts.max()) + 1 if len(arts) > 0 and not has_neg_art else 1
+    seen_art_mask = np.zeros(n_art_max, dtype=bool)
+    uh_mask = np.ones(N, dtype=bool)
+    all_idx = np.arange(N, dtype=np.int64)
+
+    uh_list: list[np.ndarray] = []
+    cand_c_list: list[np.ndarray] = []
+    r6_pool_list: list[np.ndarray] = []
+
+    for ui in range(U):
+        tsp = corpus["t_splits"][ui]
+        if tsp.train_tracks:
+            tr_idx = np.fromiter(tsp.train_tracks, dtype=np.int64, count=len(tsp.train_tracks))
+            uh_mask[tr_idx] = False
+            uh_list.append(np.flatnonzero(uh_mask))
+            uh_mask[tr_idx] = True
+        else:
+            uh_list.append(all_idx)
+
+        csp = corpus["c_splits"][ui]
+        if csp.seen_artists:
+            seen_arr = np.fromiter(csp.seen_artists, dtype=np.int64, count=len(csp.seen_artists))
+            if has_neg_art:
+                cand_c_list.append(np.flatnonzero(~np.isin(arts, seen_arr)))
+            else:
+                valid = seen_arr[(seen_arr >= 0) & (seen_arr < n_art_max)]
+                if len(valid) > 0:
+                    seen_art_mask[valid] = True
+                    cand_c_list.append(np.flatnonzero(~seen_art_mask[arts]))
+                    seen_art_mask[valid] = False
+                else:
+                    cand_c_list.append(all_idx)
+        else:
+            cand_c_list.append(all_idx)
+
+        r6_seen = corpus["r6_seen_artists"][ui]
+        if r6_seen:
+            sr_arr = np.fromiter(r6_seen, dtype=np.int64, count=len(r6_seen))
+            if has_neg_art:
+                r6_pool_list.append(held_r6[~np.isin(held_r6_arts, sr_arr)])
+            else:
+                valid = sr_arr[(sr_arr >= 0) & (sr_arr < n_art_max)]
+                if len(valid) > 0:
+                    seen_art_mask[valid] = True
+                    r6_pool_list.append(held_r6[~seen_art_mask[held_r6_arts]])
+                    seen_art_mask[valid] = False
+                else:
+                    r6_pool_list.append(held_r6)
+        else:
+            r6_pool_list.append(held_r6)
+
+    idx_obj = {"uh_idx": uh_list, "cand_c": cand_c_list, "r6_pool": r6_pool_list}
+    corpus["_eval_index"] = idx_obj
+    return idx_obj
+
+
+def _make_ug1k_cap_accum(U_eval: int, N: int) -> dict:
+    return {
+        "m_cold": {
+            k: [] for k in (
+                "ndcg@20", "roc_auc", "pr_auc", "mrr",
+                "hit@5", "hit@10", "hit@20", "recall@20", "recall@50", "recall@100",
+                "ips_cold_ndcg@20", "long_tail_ndcg@20",
+                "unique_artists@20", "ild@20", "novelty@20", "genre_calibration_kl@20",
+            )
+        },
+        "m_sticky": {"ndcg@20": [], "roc_auc": []},
+        "m_new": {
+            k: [] for k in (
+                "ndcg@20", "mrr", "hit@20", "recall@50", "long_tail_ndcg@20",
+                "unique_artists@20", "ild@20", "novelty@20", "genre_calibration_kl@20",
+            )
+        },
+        "m_r6": {
+            k: [] for k in ("ndcg@20", "roc_auc", "pr_auc", "mrr", "hit@5", "hit@10", "hit@20", "recall@20", "recall@50", "recall@100")
+        },
+        "per_genre": {
+            g: {k: [] for k in ("cold_ndcg@20", "cold_roc_auc", "cold_pr_auc", "cold_hit@20", "cold_recall@50", "ips_cold_ndcg@20", "r6_ndcg@20")}
+            for g in MACRO_GENRES
+        },
+        "per_tier": {
+            t: {k: [] for k in ("cold_ndcg@20", "cold_roc_auc", "cold_hit@20", "cold_recall@50")}
+            for t in ("ultra_underground", "indie_underground")
+        },
+        "cold_exposure": np.zeros(N, dtype=np.int64),
+        "new_exposure": np.zeros(N, dtype=np.int64),
+        "per_user_cold_ndcg": np.zeros(U_eval, dtype=np.float64),
+    }
+
+
+def _finalize_ug1k_accum(
+    acc: dict,
+    *,
+    U_eval: int,
+    max_per_artist: int | None,
+    has_r6: bool,
+    n_boot: int,
+    seed: int,
+) -> tuple[dict, dict, dict, np.ndarray]:
+    cold_cov = float(np.mean(acc["cold_exposure"] > 0))
+    cold_gini = compute_gini(acc["cold_exposure"])
+    new_cov = float(np.mean(acc["new_exposure"] > 0))
+    new_gini = compute_gini(acc["new_exposure"])
+    res = {
+        "n_users": U_eval,
+        "max_per_artist": max_per_artist,
+        "cold_unseen_artist": {
+            **{k: bootstrap_ci(v, n_boot=n_boot, seed=seed) for k, v in acc["m_cold"].items()},
+            "catalog_coverage@20": round(cold_cov, 5),
+            "gini@20": round(cold_gini, 5),
+        },
+        "cold_sticky_adoption_p3": {
+            "ndcg@20": bootstrap_ci(acc["m_sticky"]["ndcg@20"], n_boot=n_boot, seed=seed),
+            "roc_auc": bootstrap_ci(acc["m_sticky"]["roc_auc"], n_boot=n_boot, seed=seed),
+            "n_users": len(acc["m_sticky"]["ndcg@20"]),
+        },
+        "chrono_new": {
+            **{k: bootstrap_ci(v, n_boot=n_boot, seed=seed) for k, v in acc["m_new"].items()},
+            "catalog_coverage@20": round(new_cov, 5),
+            "gini@20": round(new_gini, 5),
+        },
+    }
+    if has_r6:
+        res["zero_play_cold_start"] = {k: bootstrap_ci(v, n_boot=n_boot, seed=seed) for k, v in acc["m_r6"].items()}
+    per_g_out = {g: {k: bootstrap_ci(v, n_boot=n_boot, seed=seed) for k, v in vals.items() if v} for g, vals in acc["per_genre"].items()}
+    per_t_out = {t: {k: bootstrap_ci(v, n_boot=n_boot, seed=seed) for k, v in vals.items() if v} for t, vals in acc["per_tier"].items()}
+    return res, per_g_out, per_t_out, acc["per_user_cold_ndcg"]
+
+
+def evaluate_ug1k_model_multi_cap(
+    corpus: dict,
+    neutral_emb: np.ndarray,
+    *,
+    temporal_scores: np.ndarray,
+    cold_scores: np.ndarray,
+    r6_scores: np.ndarray | None,
+    max_per_artist_list: list[int | None] | tuple[int | None, ...],
+    user_indices: list[int] | None = None,
+    subset_indices: list[int] | None = None,
+    is_sparse_api: bool = False,
+    n_boot: int = 500,
+    seed: int = 7,
+) -> tuple[dict[int | None, tuple[dict, dict, dict, np.ndarray]], dict[int | None, tuple[dict, dict, dict, np.ndarray]]]:
+    """Single-sort multi-cap evaluator with optional zero-extra-sort subset aggregation."""
+    N = int(corpus["N"])
+    arts = np.asarray(corpus["track_artist_id"], dtype=np.int64)
+    track_genre_id = corpus["track_genre_id"]
+    is_ultra = np.asarray(corpus["is_ultra_ug"], dtype=bool)
+    long_tail_mask = np.asarray(corpus["long_tail_mask"], dtype=bool)
+    users = corpus["users"]
+    u_idxs = list(user_indices) if user_indices is not None else list(range(int(corpus["U"])))
+    U_eval = len(u_idxs)
+    n_genres = len(MACRO_GENRES)
+    ips_plays = corpus["ext_track_plays"] if float(corpus["ext_track_plays"].sum()) > 0 else corpus["global_train_plays"]
+    eval_index = _get_ug1k_eval_index(corpus)
+
+    caps = list(dict.fromkeys(max_per_artist_list))
+    acc_main = {cap: _make_ug1k_cap_accum(U_eval, N) for cap in caps}
+
+    sub_pos_map: dict[int, int] = {}
+    acc_sub: dict[int | None, dict] | None = None
+    if subset_indices is not None:
+        sub_pos_map = {int(ui): pos for pos, ui in enumerate(subset_indices)}
+        acc_sub = {cap: _make_ug1k_cap_accum(len(subset_indices), N) for cap in caps}
+
+    pos_buf = np.zeros(N, dtype=bool)
+    st_buf = np.zeros(N, dtype=bool)
+    r6_buf = np.zeros(N, dtype=bool)
+
+    for loc_i, ui in enumerate(u_idxs):
+        u = users[ui]
+        g = u.genre_bucket
+        sub_loc = sub_pos_map.get(int(ui))
+        sc_t = temporal_scores[loc_i if len(temporal_scores) == U_eval else ui]
+        sc_c = cold_scores[loc_i if len(cold_scores) == U_eval else ui]
+
+        # 1. Chrono New (strictly unheard tracks)
+        tsp = corpus["t_splits"][ui]
+        uh_idx = eval_index["uh_idx"][ui]
+        lt_tgts = {ti for ti in tsp.new_test_tracks if long_tail_mask[ti]} if tsp.new_test_tracks else set()
+        lt_uh = uh_idx[long_tail_mask[uh_idx]] if lt_tgts else None
+
+        if is_sparse_api:
+            top_nw_shared = rank_subset_tiebreak(sc_t, uh_idx, top_k=100, seed=seed + ui * 17)
+            top_lt_shared = (
+                rank_subset_tiebreak(sc_t, lt_uh, top_k=50, seed=seed + ui * 19)
+                if (lt_tgts and lt_uh is not None)
+                else None
+            )
+            nw_pool_sorted = None
+            lt_nw_pool_sorted = None
+        else:
+            top_nw_shared = None
+            top_lt_shared = None
+            need_capped_nw = any(c is not None and c > 0 for c in caps)
+            pool_nw_k = min(len(uh_idx), 800 if need_capped_nw else 100)
+            nw_pool_sorted = fast_rank_subset(sc_t, uh_idx, top_k=pool_nw_k)
+            if lt_tgts and lt_uh is not None:
+                pool_lt_k = min(len(lt_uh), 400 if need_capped_nw else 50)
+                lt_nw_pool_sorted = fast_rank_subset(sc_t, lt_uh, top_k=pool_lt_k)
+            else:
+                lt_nw_pool_sorted = None
+
+        for cap in caps:
+            if is_sparse_api:
+                top_nw = top_nw_shared
+                top_lt = top_lt_shared
+            else:
+                assert nw_pool_sorted is not None
+                top_nw = capped_top_k_from_sorted(nw_pool_sorted, arts, top_k=100, max_per_artist=cap)
+                if cap is not None and cap > 0 and len(top_nw) < min(100, len(uh_idx)) and len(nw_pool_sorted) < len(uh_idx):
+                    top_nw = fast_rank_subset_artist_capped(sc_t, uh_idx, arts, top_k=100, max_per_artist=cap)
+                if lt_tgts and lt_uh is not None:
+                    assert lt_nw_pool_sorted is not None
+                    top_lt = capped_top_k_from_sorted(lt_nw_pool_sorted, arts, top_k=50, max_per_artist=cap)
+                    if cap is not None and cap > 0 and len(top_lt) < min(50, len(lt_uh)) and len(lt_nw_pool_sorted) < len(lt_uh):
+                        top_lt = fast_rank_subset_artist_capped(sc_t, lt_uh, arts, top_k=50, max_per_artist=cap)
+                else:
+                    top_lt = None
+
+            assert top_nw is not None
+            rm_n = extended_rank_metrics(top_nw, tsp.new_test_tracks) if tsp.new_test_tracks else None
+            lt_ndcg = extended_rank_metrics(top_lt, lt_tgts)["ndcg@20"] if (lt_tgts and top_lt is not None) else None
+            nw_ua, nw_ild = compute_top_k_diversity(top_nw, arts, neutral_emb, k=20)
+            nw_nov = compute_novelty_at_k(top_nw[:20], corpus["train_user_pop"], corpus["U"])
+            nw_kl = genre_calibration_kl(top_nw[:20], track_genre_id, corpus["user_genre_dists"][ui], n_genres)
+
+            targets_acc = [acc_main[cap]]
+            if acc_sub is not None and sub_loc is not None:
+                targets_acc.append(acc_sub[cap])
+            for acc in targets_acc:
+                if len(top_nw) > 0:
+                    np.add.at(acc["new_exposure"], top_nw[:20], 1)
+                if rm_n is not None:
+                    acc["m_new"]["ndcg@20"].append(rm_n["ndcg@20"])
+                    acc["m_new"]["mrr"].append(rm_n["mrr"])
+                    acc["m_new"]["hit@20"].append(rm_n["hit@20"])
+                    acc["m_new"]["recall@50"].append(rm_n["recall@50"])
+                    if lt_ndcg is not None:
+                        acc["m_new"]["long_tail_ndcg@20"].append(lt_ndcg)
+                acc["m_new"]["unique_artists@20"].append(nw_ua)
+                acc["m_new"]["ild@20"].append(nw_ild)
+                acc["m_new"]["novelty@20"].append(nw_nov)
+                acc["m_new"]["genre_calibration_kl@20"].append(nw_kl)
+
+        # 2. Cold Unseen-Artist (80/20 artist split) + Sticky + IPS + Long-Tail + Pop-Tier
+        csp = corpus["c_splits"][ui]
+        tgts_c = csp.test_tracks
+        if tgts_c:
+            cand_c = eval_index["cand_c"][ui]
+            cand_sc = np.asarray(sc_c[cand_c], dtype=np.float64)
+            assert_scores_finite(cand_sc, label=f"evaluate_ug1k_model.cold_scores[user={ui}]")
+
+            ord_c = np.argsort(-cand_sc, kind="mergesort")
+            s_desc = cand_sc[ord_c]
+            dist_c = np.flatnonzero(s_desc[1:] != s_desc[:-1])
+            sorted_cand_c = cand_c[ord_c]
+
+            tgt_arr = np.fromiter(tgts_c, dtype=np.int64, count=len(tgts_c))
+            pos_buf[tgt_arr] = True
+            pos_sorted_c = pos_buf[sorted_cand_c]
+            pos_buf[tgt_arr] = False
+
+            auc_c = roc_auc_from_sorted_desc(s_desc, pos_sorted_c, distinct_desc=dist_c)
+            pr_c = average_precision_from_sorted_desc(s_desc, pos_sorted_c, distinct_desc=dist_c)
+
+            st_tgts = corpus["c_sticky_test_tracks"][ui]
+            if st_tgts:
+                st_arr = np.fromiter(st_tgts, dtype=np.int64, count=len(st_tgts))
+                st_buf[st_arr] = True
+                st_sorted = st_buf[sorted_cand_c]
+                st_buf[st_arr] = False
+                auc_st = roc_auc_from_sorted_desc(s_desc, st_sorted, distinct_desc=dist_c)
+            else:
+                auc_st = None
+
+            lt_c = {ti for ti in tgts_c if long_tail_mask[ti]}
+            sorted_cand_lt = sorted_cand_c[long_tail_mask[sorted_cand_c]] if lt_c else None
+
+            ultra_sorted_m = is_ultra[sorted_cand_c]
+            tier_precomp: list[tuple[str, set[int], np.ndarray, float]] = []
+            for tier_name, tier_mask, t_sorted_m in (
+                ("ultra_underground", is_ultra, ultra_sorted_m),
+                ("indie_underground", ~is_ultra, ~ultra_sorted_m),
+            ):
+                t_tgts = {ti for ti in tgts_c if tier_mask[ti]}
+                if t_tgts:
+                    sorted_cand_t = sorted_cand_c[t_sorted_m]
+                    if len(sorted_cand_t) > len(t_tgts):
+                        s_desc_t = s_desc[t_sorted_m]
+                        dist_t = np.flatnonzero(s_desc_t[1:] != s_desc_t[:-1])
+                        ta = np.fromiter(t_tgts, dtype=np.int64, count=len(t_tgts))
+                        pos_buf[ta] = True
+                        pos_sorted_t = pos_buf[sorted_cand_t]
+                        pos_buf[ta] = False
+                        auc_t = roc_auc_from_sorted_desc(s_desc_t, pos_sorted_t, distinct_desc=dist_t)
+                        tier_precomp.append((tier_name, t_tgts, sorted_cand_t, auc_t))
+
+            if is_sparse_api:
+                top_c_sparse = rank_subset_tiebreak(sc_c, cand_c, top_k=100, seed=seed + ui * 23)
+                top_lt_sparse = (
+                    rank_subset_tiebreak(sc_c, cand_c[long_tail_mask[cand_c]], top_k=50, seed=seed + ui * 29)
+                    if lt_c
+                    else None
+                )
+                top_tier_sparse = {
+                    t_name: rank_subset_tiebreak(
+                        sc_c, cand_c[(is_ultra if t_name == "ultra_underground" else ~is_ultra)[cand_c]], top_k=50, seed=seed + ui * 37
+                    )
+                    for t_name, _, _, _ in tier_precomp
+                }
+            else:
+                top_c_sparse = None
+                top_lt_sparse = None
+                top_tier_sparse = {}
+
+            c_gen_dist = corpus.get("c_user_genre_dists", corpus["user_genre_dists"])[ui]
+
+            for cap in caps:
+                if is_sparse_api:
+                    top_c = top_c_sparse
+                    top_lt_c = top_lt_sparse
+                else:
+                    top_c = capped_top_k_from_sorted(sorted_cand_c, arts, top_k=100, max_per_artist=cap)
+                    top_lt_c = (
+                        capped_top_k_from_sorted(sorted_cand_lt, arts, top_k=50, max_per_artist=cap)
+                        if (lt_c and sorted_cand_lt is not None)
+                        else None
+                    )
+
+                assert top_c is not None
+                rm_c = extended_rank_metrics(top_c, tgts_c)
+                ips_c = ips_debiased_ndcg_at_k(top_c, tgts_c, ips_plays, k=20)
+                c_ua, c_ild = compute_top_k_diversity(top_c, arts, neutral_emb, k=20)
+                c_nov = compute_novelty_at_k(top_c[:20], corpus["train_user_pop"], corpus["U"])
+                c_kl = genre_calibration_kl(top_c[:20], track_genre_id, c_gen_dist, n_genres)
+                lt_c_ndcg = extended_rank_metrics(top_lt_c, lt_c)["ndcg@20"] if (lt_c and top_lt_c is not None) else None
+                rm_st_ndcg = extended_rank_metrics(top_c, st_tgts)["ndcg@20"] if st_tgts else None
+
+                tier_metrics_cap: list[tuple[str, dict[str, float], float]] = []
+                for tier_name, t_tgts, sorted_cand_t, auc_t in tier_precomp:
+                    top_tier = (
+                        top_tier_sparse[tier_name]
+                        if is_sparse_api
+                        else capped_top_k_from_sorted(sorted_cand_t, arts, top_k=50, max_per_artist=cap)
+                    )
+                    tier_metrics_cap.append((tier_name, extended_rank_metrics(top_tier, t_tgts), auc_t))
+
+                targets_with_pos: list[tuple[dict, int]] = [(acc_main[cap], loc_i)]
+                if acc_sub is not None and sub_loc is not None:
+                    targets_with_pos.append((acc_sub[cap], sub_loc))
+
+                for acc, pos_slot in targets_with_pos:
+                    if len(top_c) > 0:
+                        np.add.at(acc["cold_exposure"], top_c[:20], 1)
+                    acc["per_user_cold_ndcg"][pos_slot] = rm_c["ndcg@20"]
+                    for k in ("ndcg@20", "mrr", "hit@5", "hit@10", "hit@20", "recall@20", "recall@50", "recall@100"):
+                        acc["m_cold"][k].append(rm_c[k])
+                    acc["m_cold"]["roc_auc"].append(auc_c)
+                    acc["m_cold"]["pr_auc"].append(pr_c)
+                    acc["m_cold"]["ips_cold_ndcg@20"].append(ips_c)
+                    acc["m_cold"]["unique_artists@20"].append(c_ua)
+                    acc["m_cold"]["ild@20"].append(c_ild)
+                    acc["m_cold"]["novelty@20"].append(c_nov)
+                    acc["m_cold"]["genre_calibration_kl@20"].append(c_kl)
+                    if lt_c_ndcg is not None:
+                        acc["m_cold"]["long_tail_ndcg@20"].append(lt_c_ndcg)
+                    if rm_st_ndcg is not None and auc_st is not None:
+                        acc["m_sticky"]["ndcg@20"].append(rm_st_ndcg)
+                        acc["m_sticky"]["roc_auc"].append(auc_st)
+                    acc["per_genre"][g]["cold_ndcg@20"].append(rm_c["ndcg@20"])
+                    acc["per_genre"][g]["cold_roc_auc"].append(auc_c)
+                    acc["per_genre"][g]["cold_pr_auc"].append(pr_c)
+                    acc["per_genre"][g]["cold_hit@20"].append(rm_c["hit@20"])
+                    acc["per_genre"][g]["cold_recall@50"].append(rm_c["recall@50"])
+                    acc["per_genre"][g]["ips_cold_ndcg@20"].append(ips_c)
+                    for tier_name, rm_t, auc_t in tier_metrics_cap:
+                        acc["per_tier"][tier_name]["cold_ndcg@20"].append(rm_t["ndcg@20"])
+                        acc["per_tier"][tier_name]["cold_roc_auc"].append(auc_t)
+                        acc["per_tier"][tier_name]["cold_hit@20"].append(rm_t["hit@20"])
+                        acc["per_tier"][tier_name]["cold_recall@50"].append(rm_t["recall@50"])
+
+        # 3. Regime 6: Strict 0-Play Track Holdout (zero seen-artist sibling leakage!)
+        if r6_scores is not None and corpus["r6_test_tracks"][ui]:
+            sc_r = r6_scores[loc_i if len(r6_scores) == U_eval else ui]
+            r6_pool = eval_index["r6_pool"][ui]
+            r6_sc = np.asarray(sc_r[r6_pool], dtype=np.float64)
+            assert_scores_finite(r6_sc, label=f"evaluate_ug1k_model.r6_scores[user={ui}]")
+
+            ord_r = np.argsort(-r6_sc, kind="mergesort")
+            s_desc_r = r6_sc[ord_r]
+            dist_r = np.flatnonzero(s_desc_r[1:] != s_desc_r[:-1])
+            sorted_r6 = r6_pool[ord_r]
+
+            tr_arr = np.fromiter(corpus["r6_test_tracks"][ui], dtype=np.int64, count=len(corpus["r6_test_tracks"][ui]))
+            r6_buf[tr_arr] = True
+            pm_r_sorted = r6_buf[sorted_r6]
+            r6_buf[tr_arr] = False
+
+            auc_r = roc_auc_from_sorted_desc(s_desc_r, pm_r_sorted, distinct_desc=dist_r)
+            pr_r = average_precision_from_sorted_desc(s_desc_r, pm_r_sorted, distinct_desc=dist_r)
+
+            top_r_tiebreak: np.ndarray | None = None
+            if is_sparse_api or any(c is None for c in caps):
+                top_r_tiebreak = rank_subset_tiebreak(sc_r, r6_pool, top_k=100, seed=seed + ui * 31)
+
+            for cap in caps:
+                if is_sparse_api or cap is None:
+                    assert top_r_tiebreak is not None
+                    top_r = top_r_tiebreak
+                else:
+                    top_r = capped_top_k_from_sorted(sorted_r6, arts, top_k=100, max_per_artist=cap)
+                rm_r = extended_rank_metrics(top_r, corpus["r6_test_tracks"][ui])
+                targets_acc = [acc_main[cap]]
+                if acc_sub is not None and sub_loc is not None:
+                    targets_acc.append(acc_sub[cap])
+                for acc in targets_acc:
+                    for k in ("ndcg@20", "mrr", "hit@5", "hit@10", "hit@20", "recall@20", "recall@50", "recall@100"):
+                        acc["m_r6"][k].append(rm_r[k])
+                    acc["m_r6"]["roc_auc"].append(auc_r)
+                    acc["m_r6"]["pr_auc"].append(pr_r)
+                    acc["per_genre"][g]["r6_ndcg@20"].append(rm_r["ndcg@20"])
+
+    main_out = {
+        cap: _finalize_ug1k_accum(acc_main[cap], U_eval=U_eval, max_per_artist=cap, has_r6=(r6_scores is not None), n_boot=n_boot, seed=seed)
+        for cap in caps
+    }
+    sub_out = (
+        {
+            cap: _finalize_ug1k_accum(
+                acc_sub[cap], U_eval=len(subset_indices), max_per_artist=cap, has_r6=(r6_scores is not None), n_boot=n_boot, seed=seed
+            )
+            for cap in caps
+        }
+        if (acc_sub is not None and subset_indices is not None)
+        else {}
+    )
+    return main_out, sub_out
 
 
 def evaluate_ug1k_model(
@@ -601,231 +1114,20 @@ def evaluate_ug1k_model(
     seed: int = 7,
 ) -> tuple[dict, dict, dict, np.ndarray]:
     """Compute full Phase 7b metric suite with 95% CIs, per-genre, pop-tier, and per-user cold NDCG@20."""
-    N = corpus["N"]
-    arts = corpus["track_artist_id"]
-    track_genre_id = corpus["track_genre_id"]
-    is_ultra = corpus["is_ultra_ug"]
-    users = corpus["users"]
-    u_idxs = user_indices if user_indices is not None else list(range(corpus["U"]))
-    U_eval = len(u_idxs)
-    n_genres = len(MACRO_GENRES)
-    held_r6 = corpus["held_r6_arr"]
-
-    m_cold: dict[str, list[float]] = {
-        k: [] for k in (
-            "ndcg@20", "roc_auc", "pr_auc", "mrr",
-            "hit@5", "hit@10", "hit@20", "recall@20", "recall@50", "recall@100",
-            "ips_cold_ndcg@20", "long_tail_ndcg@20",
-            "unique_artists@20", "ild@20", "novelty@20", "genre_calibration_kl@20",
-        )
-    }
-    m_sticky = {"ndcg@20": [], "roc_auc": []}
-    m_new: dict[str, list[float]] = {
-        k: [] for k in (
-            "ndcg@20", "mrr", "hit@20", "recall@50", "long_tail_ndcg@20",
-            "unique_artists@20", "ild@20", "novelty@20", "genre_calibration_kl@20",
-        )
-    }
-    m_r6: dict[str, list[float]] = {
-        k: [] for k in ("ndcg@20", "roc_auc", "pr_auc", "mrr", "hit@5", "hit@10", "hit@20", "recall@20", "recall@50", "recall@100")
-    }
-
-    per_genre: dict[str, dict[str, list[float]]] = {
-        g: {"cold_ndcg@20": [], "cold_roc_auc": [], "cold_pr_auc": [], "cold_hit@20": [], "cold_recall@50": [], "ips_cold_ndcg@20": [], "r6_ndcg@20": []}
-        for g in MACRO_GENRES
-    }
-    per_tier: dict[str, dict[str, list[float]]] = {
-        "ultra_underground": {"cold_ndcg@20": [], "cold_roc_auc": [], "cold_hit@20": [], "cold_recall@50": []},
-        "indie_underground": {"cold_ndcg@20": [], "cold_roc_auc": [], "cold_hit@20": [], "cold_recall@50": []},
-    }
-
-    cold_exposure = np.zeros(N, dtype=np.int64)
-    new_exposure = np.zeros(N, dtype=np.int64)
-    per_user_cold_ndcg = np.zeros(U_eval, dtype=np.float64)
-
-    for loc_i, ui in enumerate(u_idxs):
-        u = users[ui]
-        g = u.genre_bucket
-        sc_t = temporal_scores[loc_i if len(temporal_scores) == U_eval else ui]
-        sc_c = cold_scores[loc_i if len(cold_scores) == U_eval else ui]
-
-        # 1. Chrono New (strictly unheard tracks)
-        tsp = corpus["t_splits"][ui]
-        uh_mask = np.ones(N, dtype=bool)
-        if tsp.train_tracks:
-            uh_mask[list(tsp.train_tracks)] = False
-        uh_idx = np.where(uh_mask)[0]
-        if is_sparse_api:
-            top_nw = rank_subset_tiebreak(sc_t, uh_idx, top_k=100, seed=seed + ui * 17)
-        else:
-            top_nw = fast_rank_subset_artist_capped(sc_t, uh_idx, arts, top_k=100, max_per_artist=max_per_artist)
-
-        if len(top_nw) > 0:
-            np.add.at(new_exposure, top_nw[:20], 1)
-        if tsp.new_test_tracks:
-            rm_n = extended_rank_metrics(top_nw, tsp.new_test_tracks)
-            m_new["ndcg@20"].append(rm_n["ndcg@20"])
-            m_new["mrr"].append(rm_n["mrr"])
-            m_new["hit@20"].append(rm_n["hit@20"])
-            m_new["recall@50"].append(rm_n["recall@50"])
-
-            lt_tgts = {ti for ti in tsp.new_test_tracks if corpus["long_tail_mask"][ti]}
-            if lt_tgts:
-                lt_uh = uh_idx[corpus["long_tail_mask"][uh_idx]]
-                top_lt = (
-                    rank_subset_tiebreak(sc_t, lt_uh, top_k=50, seed=seed + ui * 19)
-                    if is_sparse_api
-                    else fast_rank_subset_artist_capped(sc_t, lt_uh, arts, top_k=50, max_per_artist=max_per_artist)
-                )
-                m_new["long_tail_ndcg@20"].append(extended_rank_metrics(top_lt, lt_tgts)["ndcg@20"])
-
-        nw_ua, nw_ild = compute_top_k_diversity(top_nw, arts, neutral_emb, k=20)
-        m_new["unique_artists@20"].append(nw_ua)
-        m_new["ild@20"].append(nw_ild)
-        m_new["novelty@20"].append(compute_novelty_at_k(top_nw[:20], corpus["train_user_pop"], corpus["U"]))
-        m_new["genre_calibration_kl@20"].append(
-            genre_calibration_kl(top_nw[:20], track_genre_id, corpus["user_genre_dists"][ui], n_genres)
-        )
-
-        # 2. Cold Unseen-Artist (80/20 artist split) + Sticky + IPS + Long-Tail + Pop-Tier
-        csp = corpus["c_splits"][ui]
-        tgts_c = csp.test_tracks
-        if tgts_c:
-            seen_arr = np.fromiter(csp.seen_artists, dtype=np.int64, count=len(csp.seen_artists))
-            cand_c = np.where(~np.isin(arts, seen_arr))[0]
-            if is_sparse_api:
-                top_c = rank_subset_tiebreak(sc_c, cand_c, top_k=100, seed=seed + ui * 23)
-            else:
-                top_c = fast_rank_subset_artist_capped(sc_c, cand_c, arts, top_k=100, max_per_artist=max_per_artist)
-
-            if len(top_c) > 0:
-                np.add.at(cold_exposure, top_c[:20], 1)
-
-            rm_c = extended_rank_metrics(top_c, tgts_c)
-            tgt_arr = np.fromiter(tgts_c, dtype=np.int64, count=len(tgts_c))
-            pos_mask_c = np.isin(cand_c, tgt_arr)
-            auc_c = fast_roc_auc(sc_c[cand_c], pos_mask_c)
-            pr_c = fast_pr_auc(sc_c[cand_c], pos_mask_c)
-            ips_plays = corpus["ext_track_plays"] if float(corpus["ext_track_plays"].sum()) > 0 else corpus["global_train_plays"]
-            ips_c = ips_debiased_ndcg_at_k(top_c, tgts_c, ips_plays, k=20)
-
-            per_user_cold_ndcg[loc_i] = rm_c["ndcg@20"]
-            for k in ("ndcg@20", "mrr", "hit@5", "hit@10", "hit@20", "recall@20", "recall@50", "recall@100"):
-                m_cold[k].append(rm_c[k])
-            m_cold["roc_auc"].append(auc_c)
-            m_cold["pr_auc"].append(pr_c)
-            m_cold["ips_cold_ndcg@20"].append(ips_c)
-
-            c_ua, c_ild = compute_top_k_diversity(top_c, arts, neutral_emb, k=20)
-            m_cold["unique_artists@20"].append(c_ua)
-            m_cold["ild@20"].append(c_ild)
-            m_cold["novelty@20"].append(compute_novelty_at_k(top_c[:20], corpus["train_user_pop"], corpus["U"]))
-            m_cold["genre_calibration_kl@20"].append(
-                genre_calibration_kl(
-                    top_c[:20],
-                    track_genre_id,
-                    corpus.get("c_user_genre_dists", corpus["user_genre_dists"])[ui],
-                    n_genres,
-                )
-            )
-
-            # Long-tail cold unseen-artist
-            lt_c = {ti for ti in tgts_c if corpus["long_tail_mask"][ti]}
-            if lt_c:
-                cand_lt = cand_c[corpus["long_tail_mask"][cand_c]]
-                top_lt_c = (
-                    rank_subset_tiebreak(sc_c, cand_lt, top_k=50, seed=seed + ui * 29)
-                    if is_sparse_api
-                    else fast_rank_subset_artist_capped(sc_c, cand_lt, arts, top_k=50, max_per_artist=max_per_artist)
-                )
-                m_cold["long_tail_ndcg@20"].append(extended_rank_metrics(top_lt_c, lt_c)["ndcg@20"])
-
-            # Sticky (>=3 plays) cold unseen-artist
-            st_tgts = corpus["c_sticky_test_tracks"][ui]
-            if st_tgts:
-                rm_st = extended_rank_metrics(top_c, st_tgts)
-                st_arr = np.fromiter(st_tgts, dtype=np.int64, count=len(st_tgts))
-                m_sticky["ndcg@20"].append(rm_st["ndcg@20"])
-                m_sticky["roc_auc"].append(fast_roc_auc(sc_c[cand_c], np.isin(cand_c, st_arr)))
-
-            # Per-genre slice
-            per_genre[g]["cold_ndcg@20"].append(rm_c["ndcg@20"])
-            per_genre[g]["cold_roc_auc"].append(auc_c)
-            per_genre[g]["cold_pr_auc"].append(pr_c)
-            per_genre[g]["cold_hit@20"].append(rm_c["hit@20"])
-            per_genre[g]["cold_recall@50"].append(rm_c["recall@50"])
-            per_genre[g]["ips_cold_ndcg@20"].append(ips_c)
-
-            # Popularity-tier slices (`ultra_underground` vs `indie_underground` candidates & targets)
-            for tier_name, tier_mask in (("ultra_underground", is_ultra), ("indie_underground", ~is_ultra)):
-                t_tgts = {ti for ti in tgts_c if tier_mask[ti]}
-                if t_tgts:
-                    cand_t = cand_c[tier_mask[cand_c]]
-                    if len(cand_t) > len(t_tgts):
-                        top_tier = (
-                            rank_subset_tiebreak(sc_c, cand_t, top_k=50, seed=seed + ui * 37)
-                            if is_sparse_api
-                            else fast_rank_subset_artist_capped(sc_c, cand_t, arts, top_k=50, max_per_artist=max_per_artist)
-                        )
-                        rm_t = extended_rank_metrics(top_tier, t_tgts)
-                        ta = np.fromiter(t_tgts, dtype=np.int64, count=len(t_tgts))
-                        per_tier[tier_name]["cold_ndcg@20"].append(rm_t["ndcg@20"])
-                        per_tier[tier_name]["cold_roc_auc"].append(fast_roc_auc(sc_c[cand_t], np.isin(cand_t, ta)))
-                        per_tier[tier_name]["cold_hit@20"].append(rm_t["hit@20"])
-                        per_tier[tier_name]["cold_recall@50"].append(rm_t["recall@50"])
-
-        # 3. Regime 6: Strict 0-Play Track Holdout (zero seen-artist sibling leakage!)
-        if r6_scores is not None and corpus["r6_test_tracks"][ui]:
-            sc_r = r6_scores[loc_i if len(r6_scores) == U_eval else ui]
-            r6_seen = corpus["r6_seen_artists"][ui]
-            if r6_seen:
-                seen_r6_arr = np.fromiter(r6_seen, dtype=np.int64, count=len(r6_seen))
-                r6_pool = held_r6[~np.isin(arts[held_r6], seen_r6_arr)]
-            else:
-                r6_pool = held_r6
-            if is_sparse_api or max_per_artist is None:
-                top_r = rank_subset_tiebreak(sc_r, r6_pool, top_k=100, seed=seed + ui * 31)
-            else:
-                top_r = fast_rank_subset_artist_capped(sc_r, r6_pool, arts, top_k=100, max_per_artist=max_per_artist)
-            rm_r = extended_rank_metrics(top_r, corpus["r6_test_tracks"][ui])
-            tr_arr = np.fromiter(corpus["r6_test_tracks"][ui], dtype=np.int64, count=len(corpus["r6_test_tracks"][ui]))
-            pm_r = np.isin(r6_pool, tr_arr)
-            for k in ("ndcg@20", "mrr", "hit@5", "hit@10", "hit@20", "recall@20", "recall@50", "recall@100"):
-                m_r6[k].append(rm_r[k])
-            m_r6["roc_auc"].append(fast_roc_auc(sc_r[r6_pool], pm_r))
-            m_r6["pr_auc"].append(fast_pr_auc(sc_r[r6_pool], pm_r))
-            per_genre[g]["r6_ndcg@20"].append(rm_r["ndcg@20"])
-
-    cold_cov = float(np.mean(cold_exposure > 0))
-    cold_gini = compute_gini(cold_exposure)
-    new_cov = float(np.mean(new_exposure > 0))
-    new_gini = compute_gini(new_exposure)
-
-    res = {
-        "n_users": U_eval,
-        "max_per_artist": max_per_artist,
-        "cold_unseen_artist": {
-            **{k: bootstrap_ci(v, n_boot=n_boot, seed=seed) for k, v in m_cold.items()},
-            "catalog_coverage@20": round(cold_cov, 5),
-            "gini@20": round(cold_gini, 5),
-        },
-        "cold_sticky_adoption_p3": {
-            "ndcg@20": bootstrap_ci(m_sticky["ndcg@20"], n_boot=n_boot, seed=seed),
-            "roc_auc": bootstrap_ci(m_sticky["roc_auc"], n_boot=n_boot, seed=seed),
-            "n_users": len(m_sticky["ndcg@20"]),
-        },
-        "chrono_new": {
-            **{k: bootstrap_ci(v, n_boot=n_boot, seed=seed) for k, v in m_new.items()},
-            "catalog_coverage@20": round(new_cov, 5),
-            "gini@20": round(new_gini, 5),
-        },
-    }
-    if r6_scores is not None:
-        res["zero_play_cold_start"] = {k: bootstrap_ci(v, n_boot=n_boot, seed=seed) for k, v in m_r6.items()}
-
-    per_g_out = {g: {k: bootstrap_ci(v, n_boot=n_boot, seed=seed) for k, v in vals.items() if v} for g, vals in per_genre.items()}
-    per_t_out = {t: {k: bootstrap_ci(v, n_boot=n_boot, seed=seed) for k, v in vals.items() if v} for t, vals in per_tier.items()}
-    return res, per_g_out, per_t_out, per_user_cold_ndcg
+    main_out, _ = evaluate_ug1k_model_multi_cap(
+        corpus,
+        neutral_emb,
+        temporal_scores=temporal_scores,
+        cold_scores=cold_scores,
+        r6_scores=r6_scores,
+        max_per_artist_list=[max_per_artist],
+        user_indices=user_indices,
+        subset_indices=None,
+        is_sparse_api=is_sparse_api,
+        n_boot=n_boot,
+        seed=seed,
+    )
+    return main_out[max_per_artist]
 
 
 # ---------------------------------------------------------------------------
@@ -951,10 +1253,20 @@ def run_ug1k_benchmark(
     seed: int = 7,
     run_strict_5fold_audit: bool = True,
     run_commercial_apis: bool = True,
+    use_baseline_cache: bool = True,
+    baseline_cache_dir: Path | None = None,
+    scoring_device: str = "cpu",
 ) -> dict:
     """Execute full Phase 7b 1,000-user underground benchmark -> `results_underground_1k.json`."""
     t_start = time.time()
     torch.set_num_threads(16)
+    resolved_scoring_dev = resolve_scoring_device(scoring_device)
+    bcache_dir = (
+        Path(baseline_cache_dir)
+        if baseline_cache_dir is not None
+        else default_shared_baseline_cache_dir(bench_dir.parent)
+    )
+    baseline_cache = BaselineScoreCache(bcache_dir, enabled=bool(use_baseline_cache))
 
     corpus = load_ug1k_corpus(bench_dir, r6_seed=seed)
     N, A, U = corpus["N"], corpus["A"], corpus["U"]
@@ -972,9 +1284,20 @@ def run_ug1k_benchmark(
     log.info("loaded ug1k corpus: N=%d tracks, A=%d artists, U=%d users (%d API subset), ext_users=%d (0 overlap)",
              N, A, U, len(api_indices), ext_meta["n_ext_unique_users"])
 
+    base_input_digests = (
+        {
+            **_ug1k_audio_input_digests(bench_dir),
+            **files_manifest_sha256([bench_dir / "corpus.sqlite", ext_npz]),
+        }
+        if baseline_cache.enabled
+        else {}
+    )
+
     # 1. Audio Views & Strict Health Gate
     log.info("=== STAGE 1: Unsupervised Whitening & Embedding Health Gate ===")
-    views, health, neutral_emb, dyn_w = build_ug1k_audio_views(bench_dir, seed=seed)
+    views, health, neutral_emb, dyn_w = build_ug1k_audio_views(
+        bench_dir, seed=seed, baseline_cache=baseline_cache
+    )
     log.info("all %d audio views passed health gate!", len(health))
 
     val_items, val_recs, val_tgts, val_seen = _build_internal_val_split(corpus["t_splits"])
@@ -984,6 +1307,18 @@ def run_ug1k_benchmark(
     per_user_cold_1k: dict[str, np.ndarray] = {}
     models_250: dict[str, dict] = {}
     per_user_cold_250: dict[str, np.ndarray] = {}
+
+    def _log_model(name: str, res: dict, has_r6: bool) -> None:
+        cd = res["cold_unseen_artist"]
+        stk = res["cold_sticky_adoption_p3"]
+        r6_ndcg = res["zero_play_cold_start"]["ndcg@20"]["mean"] if has_r6 else 0.0
+        log.info(
+            "  %-28s | cold=%.4f auc=%.4f pr=%.4f hit20=%.3f r50=%.4f | stk=%.4f ips=%.4f lt=%.4f | r6=%.4f | ua=%.2f ild=%.4f cov=%.3f",
+            name, cd["ndcg@20"]["mean"], cd["roc_auc"]["mean"], cd["pr_auc"]["mean"],
+            cd["hit@20"]["mean"], cd["recall@50"]["mean"],
+            stk["ndcg@20"]["mean"], cd["ips_cold_ndcg@20"]["mean"], cd["long_tail_ndcg@20"]["mean"],
+            r6_ndcg, cd["unique_artists@20"]["mean"], cd["ild@20"]["mean"], cd["catalog_coverage@20"],
+        )
 
     def _record_1k(
         name: str,
@@ -995,31 +1330,61 @@ def run_ug1k_benchmark(
         record_250: bool = False,
         is_sparse_api: bool = False,
     ):
-        res, pg, pt, pu = evaluate_ug1k_model(
-            corpus, neutral_emb, temporal_scores=st, cold_scores=sc, r6_scores=sr,
-            max_per_artist=max_per_artist, is_sparse_api=is_sparse_api, n_boot=500, seed=seed,
+        main_out, sub_out = evaluate_ug1k_model_multi_cap(
+            corpus,
+            neutral_emb,
+            temporal_scores=st,
+            cold_scores=sc,
+            r6_scores=sr,
+            max_per_artist_list=[max_per_artist],
+            subset_indices=api_indices if record_250 else None,
+            is_sparse_api=is_sparse_api,
+            n_boot=500,
+            seed=seed,
         )
+        res, pg, pt, pu = main_out[max_per_artist]
         models_1k[name] = res
         per_genre_1k[name] = pg
         per_tier_1k[name] = pt
         per_user_cold_1k[name] = pu
-        cd = res["cold_unseen_artist"]
-        stk = res["cold_sticky_adoption_p3"]
-        r6_ndcg = res["zero_play_cold_start"]["ndcg@20"]["mean"] if sr is not None else 0.0
-        log.info(
-            "  %-28s | cold=%.4f auc=%.4f pr=%.4f hit20=%.3f r50=%.4f | stk=%.4f ips=%.4f lt=%.4f | r6=%.4f | ua=%.2f ild=%.4f cov=%.3f",
-            name, cd["ndcg@20"]["mean"], cd["roc_auc"]["mean"], cd["pr_auc"]["mean"],
-            cd["hit@20"]["mean"], cd["recall@50"]["mean"],
-            stk["ndcg@20"]["mean"], cd["ips_cold_ndcg@20"]["mean"], cd["long_tail_ndcg@20"]["mean"],
-            r6_ndcg, cd["unique_artists@20"]["mean"], cd["ild@20"]["mean"], cd["catalog_coverage@20"],
-        )
+        _log_model(name, res, sr is not None)
         if record_250:
-            res250, _, _, pu250 = evaluate_ug1k_model(
-                corpus, neutral_emb, temporal_scores=st, cold_scores=sc, r6_scores=sr,
-                user_indices=api_indices, max_per_artist=max_per_artist, is_sparse_api=is_sparse_api, n_boot=500, seed=seed,
-            )
+            res250, _, _, pu250 = sub_out[max_per_artist]
             models_250[name] = res250
             per_user_cold_250[name] = pu250
+
+    def _record_1k_multi_cap(
+        cap_to_name: list[tuple[int | None, str]],
+        st: np.ndarray,
+        sc: np.ndarray,
+        sr: np.ndarray | None,
+        *,
+        record_250: bool = False,
+        is_sparse_api: bool = False,
+    ) -> None:
+        main_out, sub_out = evaluate_ug1k_model_multi_cap(
+            corpus,
+            neutral_emb,
+            temporal_scores=st,
+            cold_scores=sc,
+            r6_scores=sr,
+            max_per_artist_list=[cap for cap, _ in cap_to_name],
+            subset_indices=api_indices if record_250 else None,
+            is_sparse_api=is_sparse_api,
+            n_boot=500,
+            seed=seed,
+        )
+        for cap, name in cap_to_name:
+            res, pg, pt, pu = main_out[cap]
+            models_1k[name] = res
+            per_genre_1k[name] = pg
+            per_tier_1k[name] = pt
+            per_user_cold_1k[name] = pu
+            _log_model(name, res, sr is not None)
+            if record_250:
+                res250, _, _, pu250 = sub_out[cap]
+                models_250[name] = res250
+                per_user_cold_250[name] = pu250
 
     # 2. Baseline 1: Popularity (external LB playcount, random zero-tie-breaking)
     log.info("=== STAGE 2: Baselines (`Popularity`, `EASE^R`, `Pure Audio`, `Hybrid Audio-EASE^R`) ===")
@@ -1031,47 +1396,87 @@ def run_ug1k_benchmark(
     _record_1k("popularity_ext_lb", pop_mat, pop_mat, pop_r6_mat, is_sparse_api=True)
 
     # 3. Baseline 2: Pure Audio (MuLan + CLAP2-L + MERT-v1-330M + OMAR-RQ, ZERO CF anywhere!)
-    pure_specs = [
-        UnifiedViewSpec("mu_s", views["mu_s"], views["r_mu_s"], w_ridge=0.31, w_local=0.16, w_csls=0.12),
-        UnifiedViewSpec("mu_m", views["mu_m"], views["r_mu_m"], w_ridge=0.07),
-        UnifiedViewSpec("mert_s", views["mert_s"], views["r_mert_s"], w_ridge=0.11, w_local=0.06),
-        UnifiedViewSpec("clap2_s", views["clap2_s"], views["r_clap2_s"], w_ridge=0.10, w_local=0.05),
-        UnifiedViewSpec("omar_w", views["omar_w"], views["r_omar_w"], w_csls=0.02),
-    ]
-    u_pure_t = EigenRhythmUnifiedV3(pure_specs, UnifiedV3Config(ridge_art_alpha=0.25, rec_boost=0.45, eb_mix=0.0))
-    u_pure_r = EigenRhythmUnifiedV3(pure_specs, UnifiedV3Config(ridge_art_alpha=0.25, rec_boost=0.0, eb_mix=0.0))
-    pa_t, pa_art_t = u_pure_t.score_components(corpus["t_train_items"], arts, user_recs=corpus["t_train_rec"], compute_artist_coherence=True)
-    pa_c, pa_art_c = u_pure_t.score_components(corpus["c_train_items"], arts, user_recs=corpus["c_train_rec"], compute_artist_coherence=True)
-    pa_r, pa_art_r = u_pure_r.score_components(corpus["r6_train_items"], arts, compute_artist_coherence=True)
-    _record_1k("pure_audio_1track", pa_t, pa_c, pa_r, record_250=True)
+    pa_cached = baseline_cache.load(
+        artifact_name="ug1k_pure_audio_baselines",
+        input_digests=base_input_digests,
+        code_schema_hash=UG1K_BASELINE_CODE_SCHEMA_HASH,
+        params={"seed": int(seed), "N": int(N), "U": int(U)},
+    )
+    if pa_cached is not None:
+        pa_arrs, pa_meta = pa_cached
+        pa_t = np.asarray(pa_arrs["pa_t"], dtype=np.float32)
+        pa_c = np.asarray(pa_arrs["pa_c"], dtype=np.float32)
+        pa_r = np.asarray(pa_arrs["pa_r"], dtype=np.float32)
+        pa_coh_t = np.asarray(pa_arrs["pa_coh_t"], dtype=np.float32)
+        pa_coh_c = np.asarray(pa_arrs["pa_coh_c"], dtype=np.float32)
+        pa_coh_r = np.asarray(pa_arrs["pa_coh_r"], dtype=np.float32)
+        beta_pa = float(pa_meta["beta_pa"])
+    else:
+        pure_specs = [
+            UnifiedViewSpec("mu_s", views["mu_s"], views["r_mu_s"], w_ridge=0.31, w_local=0.16, w_csls=0.12),
+            UnifiedViewSpec("mu_m", views["mu_m"], views["r_mu_m"], w_ridge=0.07),
+            UnifiedViewSpec("mert_s", views["mert_s"], views["r_mert_s"], w_ridge=0.11, w_local=0.06),
+            UnifiedViewSpec("clap2_s", views["clap2_s"], views["r_clap2_s"], w_ridge=0.10, w_local=0.05),
+            UnifiedViewSpec("omar_w", views["omar_w"], views["r_omar_w"], w_csls=0.02),
+        ]
+        u_pure_t = EigenRhythmUnifiedV3(pure_specs, UnifiedV3Config(ridge_art_alpha=0.25, rec_boost=0.45, eb_mix=0.0))
+        u_pure_r = EigenRhythmUnifiedV3(pure_specs, UnifiedV3Config(ridge_art_alpha=0.25, rec_boost=0.0, eb_mix=0.0))
+        pa_t, pa_art_t = u_pure_t.score_components(corpus["t_train_items"], arts, user_recs=corpus["t_train_rec"], compute_artist_coherence=True)
+        pa_c, pa_art_c = u_pure_t.score_components(corpus["c_train_items"], arts, user_recs=corpus["c_train_rec"], compute_artist_coherence=True)
+        pa_r, pa_art_r = u_pure_r.score_components(corpus["r6_train_items"], arts, compute_artist_coherence=True)
 
-    vt_pa, va_pa = u_pure_t.score_components(val_items, arts, user_recs=val_recs, compute_artist_coherence=True)
-    beta_pa, _ = tune_beta_shrunk_internal(vt_pa, va_pa, arts, val_tgts, val_seen, beta_grid=(0.0, 0.15, 0.25, 0.35, 0.45, 0.55), tau=2.0)
-    pa_coh_t = combine_track_and_artist_coherence(pa_t, pa_art_t, arts, beta=beta_pa, tau=2.0)
-    pa_coh_c = combine_track_and_artist_coherence(pa_c, pa_art_c, arts, beta=beta_pa, tau=2.0)
-    pa_coh_r = combine_track_and_artist_coherence(pa_r, pa_art_r, arts, beta=beta_pa, tau=2.0)
+        vt_pa, va_pa = u_pure_t.score_components(val_items, arts, user_recs=val_recs, compute_artist_coherence=True)
+        beta_pa, _ = tune_beta_shrunk_internal(
+            vt_pa, va_pa, arts, val_tgts, val_seen, beta_grid=(0.0, 0.15, 0.25, 0.35, 0.45, 0.55), tau=2.0, device=resolved_scoring_dev
+        )
+        pa_coh_t = combine_track_and_artist_coherence(pa_t, pa_art_t, arts, beta=beta_pa, tau=2.0)
+        pa_coh_c = combine_track_and_artist_coherence(pa_c, pa_art_c, arts, beta=beta_pa, tau=2.0)
+        pa_coh_r = combine_track_and_artist_coherence(pa_r, pa_art_r, arts, beta=beta_pa, tau=2.0)
+        baseline_cache.save(
+            artifact_name="ug1k_pure_audio_baselines",
+            input_digests=base_input_digests,
+            code_schema_hash=UG1K_BASELINE_CODE_SCHEMA_HASH,
+            arrays={
+                "pa_t": pa_t, "pa_c": pa_c, "pa_r": pa_r,
+                "pa_coh_t": pa_coh_t, "pa_coh_c": pa_coh_c, "pa_coh_r": pa_coh_r,
+            },
+            params={"seed": int(seed), "N": int(N), "U": int(U)},
+            extra_meta={"beta_pa": float(beta_pa)},
+        )
+    _record_1k("pure_audio_1track", pa_t, pa_c, pa_r, record_250=True)
     _record_1k("pure_audio_+art_coh", pa_coh_t, pa_coh_c, pa_coh_r, record_250=False)
 
-    # 4. Baseline 3 & 4: External LB EASE^R & Hybrid Audio-EASE^R
+    # 4. Baseline 3 & 4: External LB EASE^R & Hybrid Audio-EASE^R (batched BLAS + immutable cache)
     w_rank = 512 if N > 14_000 else 0
-    B_ease, _, _, _ = compute_external_rdlae_fease_matrix(
-        ext_npz, ease_l2=25.0, prop_alpha=0.0, rdlae_xi=0.0, woodbury_rank=w_rank, seed=seed,
+    ease_cached = baseline_cache.load(
+        artifact_name="ug1k_ease_r_baselines",
+        input_digests=base_input_digests,
+        code_schema_hash=UG1K_BASELINE_CODE_SCHEMA_HASH,
+        params={"seed": int(seed), "N": int(N), "U": int(U), "w_rank": int(w_rank), "ease_l2": 25.0},
     )
-    B_ease_r6, _, _, _ = compute_external_rdlae_fease_matrix(
-        ext_npz, exclude_track_ids=held_r6_set, ease_l2=25.0, prop_alpha=0.0, rdlae_xi=0.0, woodbury_rank=w_rank, seed=seed + 10,
-    )
-
-    def _score_ease(B_mat: np.ndarray, items_list: list[tuple[np.ndarray, np.ndarray]]) -> np.ndarray:
-        out = np.zeros((U, N), dtype=np.float32)
-        for ui, (idxs, w) in enumerate(items_list):
-            if len(idxs) > 0:
-                out[ui] = (w.astype(np.float32) @ B_mat[idxs]).astype(np.float32)
-        return out
-
-    ease_t = _score_ease(B_ease, corpus["t_train_items"])
-    ease_c = _score_ease(B_ease, corpus["c_train_items"])
-    ease_r = _score_ease(B_ease_r6, corpus["r6_train_items"])
-    del B_ease, B_ease_r6
+    if ease_cached is not None:
+        ease_arrs, _ = ease_cached
+        ease_t = np.asarray(ease_arrs["ease_t"], dtype=np.float32)
+        ease_c = np.asarray(ease_arrs["ease_c"], dtype=np.float32)
+        ease_r = np.asarray(ease_arrs["ease_r"], dtype=np.float32)
+    else:
+        B_ease, _, _, _ = compute_external_rdlae_fease_matrix(
+            ext_npz, ease_l2=25.0, prop_alpha=0.0, rdlae_xi=0.0, woodbury_rank=w_rank, seed=seed,
+        )
+        B_ease_r6, _, _, _ = compute_external_rdlae_fease_matrix(
+            ext_npz, exclude_track_ids=held_r6_set, ease_l2=25.0, prop_alpha=0.0, rdlae_xi=0.0, woodbury_rank=w_rank, seed=seed + 10,
+        )
+        ease_t = batched_ease_score(B_ease, corpus["t_train_items"], n_tracks=N, device=resolved_scoring_dev)
+        ease_c = batched_ease_score(B_ease, corpus["c_train_items"], n_tracks=N, device=resolved_scoring_dev)
+        ease_r = batched_ease_score(B_ease_r6, corpus["r6_train_items"], n_tracks=N, device=resolved_scoring_dev)
+        del B_ease, B_ease_r6
+        baseline_cache.save(
+            artifact_name="ug1k_ease_r_baselines",
+            input_digests=base_input_digests,
+            code_schema_hash=UG1K_BASELINE_CODE_SCHEMA_HASH,
+            arrays={"ease_t": ease_t, "ease_c": ease_c, "ease_r": ease_r},
+            params={"seed": int(seed), "N": int(N), "U": int(U), "w_rank": int(w_rank), "ease_l2": 25.0},
+        )
     _record_1k("ease_r_ext_lb", ease_t, ease_c, ease_r, record_250=True, is_sparse_api=True)
 
     hyb_t = (0.50 * zscore_rows(ease_t) + 0.50 * zscore_rows(pa_t)).astype(np.float32)
@@ -1163,22 +1568,56 @@ def run_ug1k_benchmark(
 
     EB_MIX = 0.50
     K_TOP = 200
-    precs_main = {
-        "cf_s": fit_external_taste_precision(cf_main_s, ext_npz, max_users=25000, seed=seed),
-        "cf_m": fit_external_taste_precision(cf_main_m, ext_npz, max_users=25000, seed=seed),
-        "mu_s": fit_external_taste_precision(views["mu_s"], ext_npz, max_users=25000, seed=seed),
-        "mu_m": fit_external_taste_precision(views["mu_m"], ext_npz, max_users=25000, seed=seed),
-        "mert_s": fit_external_taste_precision(views["mert_s"], ext_npz, max_users=25000, seed=seed),
-        "clap2_s": fit_external_taste_precision(views["clap2_s"], ext_npz, max_users=25000, seed=seed),
-    }
-    precs_r6 = {
-        "cf_s": fit_external_taste_precision(cf_r6_s, ext_npz, exclude_track_ids=held_r6_set, exclude_artist_ids=held_r6_artists, max_users=25000, seed=seed + 10),
-        "cf_m": fit_external_taste_precision(cf_r6_m, ext_npz, exclude_track_ids=held_r6_set, exclude_artist_ids=held_r6_artists, max_users=25000, seed=seed + 10),
-        "mu_s": fit_external_taste_precision(views["mu_s"], ext_npz, exclude_track_ids=held_r6_set, exclude_artist_ids=held_r6_artists, max_users=25000, seed=seed + 10),
-        "mu_m": fit_external_taste_precision(views["mu_m"], ext_npz, exclude_track_ids=held_r6_set, exclude_artist_ids=held_r6_artists, max_users=25000, seed=seed + 10),
-        "mert_s": fit_external_taste_precision(views["mert_s"], ext_npz, exclude_track_ids=held_r6_set, exclude_artist_ids=held_r6_artists, max_users=25000, seed=seed + 10),
-        "clap2_s": fit_external_taste_precision(views["clap2_s"], ext_npz, exclude_track_ids=held_r6_set, exclude_artist_ids=held_r6_artists, max_users=25000, seed=seed + 10),
-    }
+    prec_digests = (
+        {**base_input_digests, "ug1k_cf_embeddings": files_manifest_sha256([cf_cache_p]).get(f"{cf_cache_p.parent.name}/{cf_cache_p.name}", "")}
+        if (baseline_cache.enabled and cf_cache_p.exists())
+        else base_input_digests
+    )
+    prec_cached = baseline_cache.load(
+        artifact_name="ug1k_stage3_precisions",
+        input_digests=prec_digests,
+        code_schema_hash=UG1K_BASELINE_CODE_SCHEMA_HASH,
+        params={"seed": int(seed), "cf_cache_key": cf_cache_key, "max_users": 25000},
+    )
+    if prec_cached is not None:
+        prec_arrs, _ = prec_cached
+        precs_main = {
+            k[len("main__") :]: np.asarray(v, dtype=np.float32)
+            for k, v in prec_arrs.items()
+            if k.startswith("main__")
+        }
+        precs_r6 = {
+            k[len("r6__") :]: np.asarray(v, dtype=np.float32)
+            for k, v in prec_arrs.items()
+            if k.startswith("r6__")
+        }
+    else:
+        precs_main = {
+            "cf_s": fit_external_taste_precision(cf_main_s, ext_npz, max_users=25000, seed=seed),
+            "cf_m": fit_external_taste_precision(cf_main_m, ext_npz, max_users=25000, seed=seed),
+            "mu_s": fit_external_taste_precision(views["mu_s"], ext_npz, max_users=25000, seed=seed),
+            "mu_m": fit_external_taste_precision(views["mu_m"], ext_npz, max_users=25000, seed=seed),
+            "mert_s": fit_external_taste_precision(views["mert_s"], ext_npz, max_users=25000, seed=seed),
+            "clap2_s": fit_external_taste_precision(views["clap2_s"], ext_npz, max_users=25000, seed=seed),
+        }
+        precs_r6 = {
+            "cf_s": fit_external_taste_precision(cf_r6_s, ext_npz, exclude_track_ids=held_r6_set, exclude_artist_ids=held_r6_artists, max_users=25000, seed=seed + 10),
+            "cf_m": fit_external_taste_precision(cf_r6_m, ext_npz, exclude_track_ids=held_r6_set, exclude_artist_ids=held_r6_artists, max_users=25000, seed=seed + 10),
+            "mu_s": fit_external_taste_precision(views["mu_s"], ext_npz, exclude_track_ids=held_r6_set, exclude_artist_ids=held_r6_artists, max_users=25000, seed=seed + 10),
+            "mu_m": fit_external_taste_precision(views["mu_m"], ext_npz, exclude_track_ids=held_r6_set, exclude_artist_ids=held_r6_artists, max_users=25000, seed=seed + 10),
+            "mert_s": fit_external_taste_precision(views["mert_s"], ext_npz, exclude_track_ids=held_r6_set, exclude_artist_ids=held_r6_artists, max_users=25000, seed=seed + 10),
+            "clap2_s": fit_external_taste_precision(views["clap2_s"], ext_npz, exclude_track_ids=held_r6_set, exclude_artist_ids=held_r6_artists, max_users=25000, seed=seed + 10),
+        }
+        baseline_cache.save(
+            artifact_name="ug1k_stage3_precisions",
+            input_digests=prec_digests,
+            code_schema_hash=UG1K_BASELINE_CODE_SCHEMA_HASH,
+            arrays={
+                **{f"main__{k}": np.asarray(v, dtype=np.float32) for k, v in precs_main.items()},
+                **{f"r6__{k}": np.asarray(v, dtype=np.float32) for k, v in precs_r6.items()},
+            },
+            params={"seed": int(seed), "cf_cache_key": cf_cache_key, "max_users": 25000},
+        )
 
     def _make_v3_specs(cfs, rcfs, cfm, rcfm, pm):
         return [
@@ -1226,21 +1665,10 @@ def run_ug1k_benchmark(
     log.info("trained ListNetRerankerMLP on %d leak-free external LB users (beta_art=%.2f)", n_rr_u, best_beta)
 
     def _build_cands(bt, bc, br):
-        tc, cc, rc = [], [], []
-        for ui in range(U):
-            uh = np.ones(N, dtype=bool)
-            if corpus["t_splits"][ui].train_tracks:
-                uh[list(corpus["t_splits"][ui].train_tracks)] = False
-            tc.append(fast_rank_subset(bt[ui], np.where(uh)[0], top_k=K_TOP))
-            seen_arr = np.fromiter(corpus["c_splits"][ui].seen_artists, dtype=np.int64, count=len(corpus["c_splits"][ui].seen_artists))
-            cc.append(fast_rank_subset(bc[ui], np.where(~np.isin(arts, seen_arr))[0], top_k=K_TOP))
-            r6_seen = corpus["r6_seen_artists"][ui]
-            if r6_seen:
-                sr_arr = np.fromiter(r6_seen, dtype=np.int64, count=len(r6_seen))
-                r6_pool = corpus["held_r6_arr"][~np.isin(arts[corpus["held_r6_arr"]], sr_arr)]
-            else:
-                r6_pool = corpus["held_r6_arr"]
-            rc.append(fast_rank_subset(br[ui], r6_pool, top_k=K_TOP))
+        ev_idx = _get_ug1k_eval_index(corpus)
+        tc = [fast_rank_subset(bt[ui], ev_idx["uh_idx"][ui], top_k=K_TOP) for ui in range(U)]
+        cc = [fast_rank_subset(bc[ui], ev_idx["cand_c"][ui], top_k=K_TOP) for ui in range(U)]
+        rc = [fast_rank_subset(br[ui], ev_idx["r6_pool"][ui], top_k=K_TOP) for ui in range(U)]
         return tc, cc, rc
 
     def _apply_rr(mlp, base_t, base_c, base_r, include_art: bool):
@@ -1269,9 +1697,17 @@ def run_ug1k_benchmark(
     _record_1k("eigenrhythm_1track_rr", rr1_t, rr1_c, rr1_r, max_per_artist=None, record_250=True)
 
     rra_t, rra_c, rra_r = _apply_rr((mlp_am, mlp_ar), coh_t, coh_c, coh_r, include_art=True)
-    _record_1k("eigenrhythm_flagship_cap2", rra_t, rra_c, rra_r, max_per_artist=2, record_250=True)
-    _record_1k("eigenrhythm_maxdiv_cap1", rra_t, rra_c, rra_r, max_per_artist=1, record_250=True)
-    _record_1k("eigenrhythm_peak_capNone", rra_t, rra_c, rra_r, max_per_artist=None, record_250=True)
+    _record_1k_multi_cap(
+        [
+            (2, "eigenrhythm_flagship_cap2"),
+            (1, "eigenrhythm_maxdiv_cap1"),
+            (None, "eigenrhythm_peak_capNone"),
+        ],
+        rra_t,
+        rra_c,
+        rra_r,
+        record_250=True,
+    )
 
     # 6. Strict 5-Fold Brand-New 0-Play-Artist Audit!
     strict_5fold_audit: dict = {}
@@ -1463,6 +1899,8 @@ def run_ug1k_stage45_merge(
     seed: int = 7,
     run_stage4: bool = True,
     run_stage5: bool = True,
+    use_baseline_cache: bool = True,
+    baseline_cache_dir: Path | None = None,
 ) -> dict:
     """Fast Stage 4 (strict 5-fold 0-play-artist audit) and/or Stage 5 (full 1,000-user commercial API showdown
     + per-user win rates) merging cleanly into an existing `results_underground_1k.json`.
@@ -1478,7 +1916,15 @@ def run_ug1k_stage45_merge(
     ext_npz = bench_dir / "external_lb_underground.npz"
     best_beta = float((out.get("tuned_betas") or {}).get("eigenrhythm_art_coh", 0.35))
 
-    views, _, neutral_emb, dyn_w = build_ug1k_audio_views(bench_dir, seed=seed)
+    bcache_dir = (
+        Path(baseline_cache_dir)
+        if baseline_cache_dir is not None
+        else default_shared_baseline_cache_dir(bench_dir.parent)
+    )
+    baseline_cache = BaselineScoreCache(bcache_dir, enabled=bool(use_baseline_cache))
+    views, _, neutral_emb, dyn_w = build_ug1k_audio_views(
+        bench_dir, seed=seed, baseline_cache=baseline_cache
+    )
     EB_MIX = 0.50
     w_rank = 512 if N > 14_000 else 0
 
@@ -1684,19 +2130,35 @@ def main() -> None:
     ap.add_argument("--resume-stage45", action="store_true")
     ap.add_argument("--stage4-only", action="store_true")
     ap.add_argument("--stage5-only", action="store_true")
+    ap.add_argument("--baseline-cache-dir", default=None, help="Shared content-addressed baseline cache dir")
+    ap.add_argument("--no-baseline-cache", action="store_true", help="Disable content-addressed baseline score caching")
+    ap.add_argument("--scoring-device", default="cpu", choices=("cpu", "cuda", "auto"), help="Scoring device (default: vectorized BLAS cpu)")
     args = ap.parse_args()
+    bcache_dir = Path(args.baseline_cache_dir) if args.baseline_cache_dir else None
     if args.stage4_only:
-        run_ug1k_stage45_merge(Path(args.dir), seed=args.seed, run_stage4=True, run_stage5=False)
+        run_ug1k_stage45_merge(
+            Path(args.dir), seed=args.seed, run_stage4=True, run_stage5=False,
+            use_baseline_cache=not args.no_baseline_cache, baseline_cache_dir=bcache_dir,
+        )
     elif args.stage5_only:
-        run_ug1k_stage45_merge(Path(args.dir), seed=args.seed, run_stage4=False, run_stage5=True)
+        run_ug1k_stage45_merge(
+            Path(args.dir), seed=args.seed, run_stage4=False, run_stage5=True,
+            use_baseline_cache=not args.no_baseline_cache, baseline_cache_dir=bcache_dir,
+        )
     elif args.resume_stage45:
-        run_ug1k_stage45_merge(Path(args.dir), seed=args.seed, run_stage4=True, run_stage5=True)
+        run_ug1k_stage45_merge(
+            Path(args.dir), seed=args.seed, run_stage4=True, run_stage5=True,
+            use_baseline_cache=not args.no_baseline_cache, baseline_cache_dir=bcache_dir,
+        )
     else:
         run_ug1k_benchmark(
             Path(args.dir),
             seed=args.seed,
             run_strict_5fold_audit=not args.skip_5fold,
             run_commercial_apis=not args.skip_apis,
+            use_baseline_cache=not args.no_baseline_cache,
+            baseline_cache_dir=bcache_dir,
+            scoring_device=args.scoring_device,
         )
 
 

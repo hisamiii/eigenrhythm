@@ -37,16 +37,25 @@ from __future__ import annotations
 import argparse
 import json
 import logging
-import sqlite3
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import torch
 
 from eigenrhythm.bench.academic_suite import load_mtt_official_split
+from eigenrhythm.bench.eval_emb_cache import (
+    SharedEmbeddingStore,
+    default_shared_emb_cache_dir,
+    file_sha256,
+    infer_arch_preset,
+    infer_model_head_set,
+)
 from eigenrhythm.bench.v2_suite import (
     extract_catalog_embeddings_torch,
+    extract_or_load_catalog_embeddings_torch,
     load_encoder_checkpoint,
+    load_sqlite_catalog_keys_and_chunks,
     run_encoder_v2_eval_suite,
 )
 from eigenrhythm.device import configure_cpu_threads
@@ -62,60 +71,123 @@ def _extract_catalog_from_sqlite_chunks(
     chunks_dir: Path,
     out_npz: Path,
     *,
+    catalog_id: str,
+    ckpt_path: Path,
+    ckpt_sha256: str,
+    model_meta: dict[str, Any] | None,
+    emb_cache_dir: Path,
+    use_emb_cache: bool,
     prefix: str,
     device: str,
     batch_size: int,
     short_pad_mode: str = "tile",
+    use_ema: bool = True,
+    strip_untrained_trajectory_delta: bool = True,
+    amp_dtype: str = "bf16",
+    storage_dtype: str = "float16",
 ) -> Path:
-    con = sqlite3.connect(f"file:{sqlite_path}?mode=ro", uri=True)
-    try:
-        rows = con.execute(
-            "SELECT track_id FROM catalog_tracks WHERE chunk_status = 'ok' ORDER BY track_id"
-        ).fetchall()
-    finally:
-        con.close()
-    keys = [f"track:{int(r[0])}" for r in rows]
-    chunk_paths = [[chunks_dir / f"{prefix}{int(r[0]):06d}_{c}.opus" for c in range(3)] for r in rows]
-    extract_catalog_embeddings_torch(
+    keys, chunk_paths = load_sqlite_catalog_keys_and_chunks(sqlite_path, chunks_dir, prefix=prefix)
+    _, npz_path, _ = extract_or_load_catalog_embeddings_torch(
         model,
         keys,
         chunk_paths,
-        out_npz=out_npz,
+        ckpt_path=ckpt_path,
+        ckpt_sha256_override=ckpt_sha256,
+        catalog_id=catalog_id,
+        emb_cache_dir=emb_cache_dir,
+        model_meta=model_meta,
+        use_ema=use_ema,
+        strip_untrained_trajectory_delta=strip_untrained_trajectory_delta,
+        short_pad_mode=short_pad_mode,
+        save_subtokens=True,
+        storage_dtype=storage_dtype,
         device=device,
         batch_size=batch_size,
-        short_pad_mode=short_pad_mode,
+        amp_dtype=amp_dtype,
+        use_emb_cache=use_emb_cache,
+        fallback_out_npz=out_npz,
     )
-    return out_npz
+    assert npz_path is not None
+    return npz_path
 
 
-def _extract_mtt_cache(model, data_root: Path, out_npz: Path, *, device: str, batch_size: int) -> Path:
+def _extract_mtt_cache(
+    model,
+    data_root: Path,
+    out_npz: Path,
+    *,
+    ckpt_sha256: str,
+    model_meta: dict[str, Any] | None,
+    emb_cache_dir: Path,
+    use_emb_cache: bool,
+    device: str,
+    batch_size: int,
+    short_pad_mode: str = "tile",
+    use_ema: bool = True,
+    strip_untrained_trajectory_delta: bool = True,
+    amp_dtype: str = "bf16",
+    storage_dtype: str = "float16",
+) -> Path:
     mtt_dir = data_root / "academic_suite" / "mtt"
     ds = load_mtt_official_split(mtt_dir)
     chunk_paths = [[mtt_dir / "mp3" / rp] for rp in ds.rel_paths]
-    raw = extract_catalog_embeddings_torch(model, ds.clip_ids, chunk_paths, out_npz=None, device=device, batch_size=batch_size)
-    parts = [
-        np.asarray(raw["mulan_emb"], dtype=np.float32)[:, 0],
-        np.asarray(raw["clap2_emb"], dtype=np.float32)[:, 0],
-        np.asarray(raw["cf_emb"], dtype=np.float32)[:, 0],
-        np.asarray(raw["stream_mix"], dtype=np.float32)[:, 0],
-    ]
-    payload = {
-        "clip_ids": np.asarray(ds.clip_ids),
-        "mulan_emb": raw["mulan_emb"][:, 0],
-        "clap2_emb": raw["clap2_emb"][:, 0],
-        "cf_emb": raw["cf_emb"][:, 0],
-        "stream_mix": raw["stream_mix"][:, 0],
-        "stream_stems": raw["stream_stems"][:, 0].reshape(len(ds.clip_ids), -1),
-    }
-    if "mert_emb" in raw:
-        parts.append(np.asarray(raw["mert_emb"], dtype=np.float32)[:, 0])
-        payload["mert_emb"] = raw["mert_emb"][:, 0]
-    cat = np.concatenate(parts, axis=1)
-    cat = cat / np.maximum(np.linalg.norm(cat, axis=1, keepdims=True), 1e-8)
-    payload["embeddings"] = cat.astype(np.float16)
-    out_npz.parent.mkdir(parents=True, exist_ok=True)
-    np.savez(out_npz, **payload)
-    return out_npz
+    store = SharedEmbeddingStore(emb_cache_dir)
+    arch_preset = infer_arch_preset(model, model_meta)
+    head_set = infer_model_head_set(model, save_subtokens=False, extra_heads=("mtt_concat_embeddings",))
+
+    def _run_mtt() -> dict[str, np.ndarray]:
+        raw = extract_catalog_embeddings_torch(
+            model,
+            ds.clip_ids,
+            chunk_paths,
+            out_npz=None,
+            device=device,
+            batch_size=batch_size,
+            short_pad_mode=short_pad_mode,
+            amp_dtype=amp_dtype,
+            storage_dtype=storage_dtype,
+            save_subtokens=False,
+        )
+        parts = [
+            np.asarray(raw["mulan_emb"], dtype=np.float32)[:, 0],
+            np.asarray(raw["clap2_emb"], dtype=np.float32)[:, 0],
+            np.asarray(raw["cf_emb"], dtype=np.float32)[:, 0],
+            np.asarray(raw["stream_mix"], dtype=np.float32)[:, 0],
+        ]
+        payload = {
+            "clip_ids": np.asarray(ds.clip_ids),
+            "mulan_emb": raw["mulan_emb"][:, 0],
+            "clap2_emb": raw["clap2_emb"][:, 0],
+            "cf_emb": raw["cf_emb"][:, 0],
+            "stream_mix": raw["stream_mix"][:, 0],
+            "stream_stems": raw["stream_stems"][:, 0].reshape(len(ds.clip_ids), -1),
+        }
+        if "mert_emb" in raw:
+            parts.append(np.asarray(raw["mert_emb"], dtype=np.float32)[:, 0])
+            payload["mert_emb"] = raw["mert_emb"][:, 0]
+        cat = np.concatenate(parts, axis=1)
+        cat = cat / np.maximum(np.linalg.norm(cat, axis=1, keepdims=True), 1e-8)
+        payload["embeddings"] = cat.astype(np.float16 if storage_dtype == "float16" else np.float32)
+        return payload
+
+    _, npz_path, _ = store.get_or_extract(
+        ckpt_sha256=ckpt_sha256,
+        catalog_id="mtt",
+        keys=[str(cid) for cid in ds.clip_ids],
+        chunk_paths=chunk_paths,
+        arch_preset=arch_preset,
+        head_set=head_set,
+        short_pad_mode=short_pad_mode,
+        use_ema=use_ema,
+        strip_untrained_trajectory=strip_untrained_trajectory_delta,
+        extract_fn=_run_mtt,
+        key_field="clip_ids",
+        storage_dtype=storage_dtype,
+        enabled=use_emb_cache,
+        out_npz_if_disabled=out_npz,
+    )
+    assert npz_path is not None
+    return npz_path
 
 
 def _personal_chunk_stem(key: str) -> str:
@@ -128,13 +200,50 @@ def _personal_chunk_stem(key: str) -> str:
     return key
 
 
-def _extract_personal_cache(model, data_root: Path, out_npz: Path, *, device: str, batch_size: int) -> Path:
+def _extract_personal_cache(
+    model,
+    data_root: Path,
+    out_npz: Path,
+    *,
+    ckpt_path: Path,
+    ckpt_sha256: str,
+    model_meta: dict[str, Any] | None,
+    emb_cache_dir: Path,
+    use_emb_cache: bool,
+    device: str,
+    batch_size: int,
+    short_pad_mode: str = "tile",
+    use_ema: bool = True,
+    strip_untrained_trajectory_delta: bool = True,
+    amp_dtype: str = "bf16",
+    storage_dtype: str = "float16",
+) -> Path:
     store = load_store(data_root / "embeddings")
     chunks_dir = data_root / "chunks"
     keys = [str(k) for k in store.keys]
     chunk_paths = [[chunks_dir / f"{_personal_chunk_stem(k)}_{c}.opus" for c in range(3)] for k in keys]
-    extract_catalog_embeddings_torch(model, keys, chunk_paths, out_npz=out_npz, device=device, batch_size=batch_size)
-    return out_npz
+    _, npz_path, _ = extract_or_load_catalog_embeddings_torch(
+        model,
+        keys,
+        chunk_paths,
+        ckpt_path=ckpt_path,
+        ckpt_sha256_override=ckpt_sha256,
+        catalog_id="personal",
+        emb_cache_dir=emb_cache_dir,
+        model_meta=model_meta,
+        use_ema=use_ema,
+        strip_untrained_trajectory_delta=strip_untrained_trajectory_delta,
+        short_pad_mode=short_pad_mode,
+        save_subtokens=True,
+        storage_dtype=storage_dtype,
+        device=device,
+        batch_size=batch_size,
+        amp_dtype=amp_dtype,
+        use_emb_cache=use_emb_cache,
+        fallback_out_npz=out_npz,
+    )
+    assert npz_path is not None
+    return npz_path
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -156,6 +265,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--ug1k-emb-npz", default=None)
     p.add_argument("--mtt-emb-npz", default=None)
     p.add_argument("--personal-emb-npz", default=None)
+    p.add_argument("--emb-cache-dir", default=None, help="Shared content-addressed embedding cache directory (default: <data-dir>/eval_emb_cache)")
+    p.add_argument("--no-emb-cache", action="store_true", help="Bypass shared content-addressed embedding cache and extract fresh")
+    p.add_argument("--amp-dtype", default="bf16", choices=("bf16", "fp16", "fp32"), help="GPU/TPU autocast precision for encoder extraction (CPU stays fp32)")
+    p.add_argument("--storage-dtype", default="float16", choices=("float16", "float32"), help="Embedding cache storage dtype")
     p.add_argument("--extract-missing", action="store_true", help="Auto-extract missing catalog embedding caches from checkpoint(s)")
     p.add_argument("--suites", default="bench_p6,ug1k,mtt,spotify_mpd,personal", help="Comma-separated subset of suites")
     p.add_argument("--merge-existing", action="store_true", help="Merge updated suites into an existing eval JSON report")
@@ -187,74 +300,141 @@ def main(argv: list[str] | None = None) -> int:
     mtt_npz = Path(args.mtt_emb_npz) if args.mtt_emb_npz else None
     pers_npz = Path(args.personal_emb_npz) if args.personal_emb_npz else None
 
+    emb_cache_dir = Path(args.emb_cache_dir) if args.emb_cache_dir else default_shared_emb_cache_dir(data_root)
+    use_emb_cache = not bool(args.no_emb_cache)
+
     if args.extract_missing:
-        cache_dir = out_dir / "emb_cache"
-        cache_dir.mkdir(parents=True, exist_ok=True)
+        fallback_dir = out_dir / "emb_cache"
+        fallback_dir.mkdir(parents=True, exist_ok=True)
+        ckpt_sha_map: dict[Path, str] = {}
+
+        def _ckpt_sha(p: Path) -> str:
+            rp = p.resolve()
+            if rp not in ckpt_sha_map:
+                ckpt_sha_map[rp] = file_sha256(rp)
+            return ckpt_sha_map[rp]
+
         if p6_s1 is None and s1_ckpt is not None and ("bench_p6" in suites or "spotify_mpd" in suites):
-            cand_p6_s1 = cache_dir / f"{args.model_name}_p6_s1.npz"
-            if cand_p6_s1.exists():
-                log.info("Reusing existing cache %s", cand_p6_s1)
-                p6_s1 = cand_p6_s1
-            else:
-                m1, _ = load_encoder_checkpoint(
-                    s1_ckpt,
-                    device=device,
-                    with_teacher_heads=False,
-                    use_ema=args.use_ema,
-                    strip_untrained_trajectory_delta=args.strip_untrained_trajectory_delta,
-                )
-                p6_s1 = _extract_catalog_from_sqlite_chunks(
-                    m1, data_root / "bench_p6/corpus.sqlite", data_root / "bench_p6/chunks",
-                    cand_p6_s1, prefix="b", device=device, batch_size=args.batch_size,
-                    short_pad_mode=args.short_pad_mode,
-                )
-                del m1
+            m1, meta1 = load_encoder_checkpoint(
+                s1_ckpt,
+                device=device,
+                with_teacher_heads=False,
+                use_ema=args.use_ema,
+                strip_untrained_trajectory_delta=args.strip_untrained_trajectory_delta,
+            )
+            p6_s1 = _extract_catalog_from_sqlite_chunks(
+                m1,
+                data_root / "bench_p6/corpus.sqlite",
+                data_root / "bench_p6/chunks",
+                fallback_dir / f"{args.model_name}_p6_s1.npz",
+                catalog_id="bench_p6",
+                ckpt_path=s1_ckpt,
+                ckpt_sha256=_ckpt_sha(s1_ckpt),
+                model_meta=meta1,
+                emb_cache_dir=emb_cache_dir,
+                use_emb_cache=use_emb_cache,
+                prefix="b",
+                device=device,
+                batch_size=args.batch_size,
+                short_pad_mode=args.short_pad_mode,
+                use_ema=args.use_ema,
+                strip_untrained_trajectory_delta=args.strip_untrained_trajectory_delta,
+                amp_dtype=args.amp_dtype,
+                storage_dtype=args.storage_dtype,
+            )
+            del m1
         primary_ckpt = s2_ckpt or s1_ckpt
         if primary_ckpt is not None:
-            cand_p6_s2 = cache_dir / f"{args.model_name}_p6_s2.npz"
-            cand_ug = cache_dir / f"{args.model_name}_ug1k.npz"
-            cand_mtt = cache_dir / f"{args.model_name}_mtt.npz"
-            cand_pers = cache_dir / f"{args.model_name}_personal.npz"
-            need_p6_s2 = p6_s2 is None and ("bench_p6" in suites or "spotify_mpd" in suites) and not cand_p6_s2.exists()
-            need_ug = ug_npz is None and "ug1k" in suites and not cand_ug.exists()
-            need_mtt = mtt_npz is None and "mtt" in suites and not cand_mtt.exists()
-            need_pers = pers_npz is None and "personal" in suites and not cand_pers.exists()
-            if p6_s2 is None and ("bench_p6" in suites or "spotify_mpd" in suites) and cand_p6_s2.exists():
-                log.info("Reusing existing cache %s", cand_p6_s2)
-                p6_s2 = cand_p6_s2
-            if ug_npz is None and "ug1k" in suites and cand_ug.exists():
-                log.info("Reusing existing cache %s", cand_ug)
-                ug_npz = cand_ug
-            if mtt_npz is None and "mtt" in suites and cand_mtt.exists():
-                log.info("Reusing existing cache %s", cand_mtt)
-                mtt_npz = cand_mtt
-            if pers_npz is None and "personal" in suites and cand_pers.exists():
-                log.info("Reusing existing cache %s", cand_pers)
-                pers_npz = cand_pers
+            need_p6_s2 = p6_s2 is None and ("bench_p6" in suites or "spotify_mpd" in suites)
+            need_ug = ug_npz is None and "ug1k" in suites
+            need_mtt = mtt_npz is None and "mtt" in suites
+            need_pers = pers_npz is None and "personal" in suites
             if need_p6_s2 or need_ug or need_mtt or need_pers:
-                mp, _ = load_encoder_checkpoint(
+                mp, metap = load_encoder_checkpoint(
                     primary_ckpt,
                     device=device,
                     with_teacher_heads=False,
                     use_ema=args.use_ema,
                     strip_untrained_trajectory_delta=args.strip_untrained_trajectory_delta,
                 )
+                primary_sha = _ckpt_sha(primary_ckpt)
                 if need_p6_s2:
                     p6_s2 = _extract_catalog_from_sqlite_chunks(
-                        mp, data_root / "bench_p6/corpus.sqlite", data_root / "bench_p6/chunks",
-                        cand_p6_s2, prefix="b", device=device, batch_size=args.batch_size,
+                        mp,
+                        data_root / "bench_p6/corpus.sqlite",
+                        data_root / "bench_p6/chunks",
+                        fallback_dir / f"{args.model_name}_p6_s2.npz",
+                        catalog_id="bench_p6",
+                        ckpt_path=primary_ckpt,
+                        ckpt_sha256=primary_sha,
+                        model_meta=metap,
+                        emb_cache_dir=emb_cache_dir,
+                        use_emb_cache=use_emb_cache,
+                        prefix="b",
+                        device=device,
+                        batch_size=args.batch_size,
                         short_pad_mode=args.short_pad_mode,
+                        use_ema=args.use_ema,
+                        strip_untrained_trajectory_delta=args.strip_untrained_trajectory_delta,
+                        amp_dtype=args.amp_dtype,
+                        storage_dtype=args.storage_dtype,
                     )
                 if need_ug:
                     ug_npz = _extract_catalog_from_sqlite_chunks(
-                        mp, data_root / "bench_underground_1k/corpus.sqlite", data_root / "bench_underground_1k/chunks",
-                        cand_ug, prefix="u", device=device, batch_size=args.batch_size,
+                        mp,
+                        data_root / "bench_underground_1k/corpus.sqlite",
+                        data_root / "bench_underground_1k/chunks",
+                        fallback_dir / f"{args.model_name}_ug1k.npz",
+                        catalog_id="ug1k",
+                        ckpt_path=primary_ckpt,
+                        ckpt_sha256=primary_sha,
+                        model_meta=metap,
+                        emb_cache_dir=emb_cache_dir,
+                        use_emb_cache=use_emb_cache,
+                        prefix="u",
+                        device=device,
+                        batch_size=args.batch_size,
                         short_pad_mode=args.short_pad_mode,
+                        use_ema=args.use_ema,
+                        strip_untrained_trajectory_delta=args.strip_untrained_trajectory_delta,
+                        amp_dtype=args.amp_dtype,
+                        storage_dtype=args.storage_dtype,
                     )
                 if need_mtt:
-                    mtt_npz = _extract_mtt_cache(mp, data_root, cand_mtt, device=device, batch_size=args.batch_size)
+                    mtt_npz = _extract_mtt_cache(
+                        mp,
+                        data_root,
+                        fallback_dir / f"{args.model_name}_mtt.npz",
+                        ckpt_sha256=primary_sha,
+                        model_meta=metap,
+                        emb_cache_dir=emb_cache_dir,
+                        use_emb_cache=use_emb_cache,
+                        device=device,
+                        batch_size=args.batch_size,
+                        short_pad_mode=args.short_pad_mode,
+                        use_ema=args.use_ema,
+                        strip_untrained_trajectory_delta=args.strip_untrained_trajectory_delta,
+                        amp_dtype=args.amp_dtype,
+                        storage_dtype=args.storage_dtype,
+                    )
                 if need_pers:
-                    pers_npz = _extract_personal_cache(mp, data_root, cand_pers, device=device, batch_size=args.batch_size)
+                    pers_npz = _extract_personal_cache(
+                        mp,
+                        data_root,
+                        fallback_dir / f"{args.model_name}_personal.npz",
+                        ckpt_path=primary_ckpt,
+                        ckpt_sha256=primary_sha,
+                        model_meta=metap,
+                        emb_cache_dir=emb_cache_dir,
+                        use_emb_cache=use_emb_cache,
+                        device=device,
+                        batch_size=args.batch_size,
+                        short_pad_mode=args.short_pad_mode,
+                        use_ema=args.use_ema,
+                        strip_untrained_trajectory_delta=args.strip_untrained_trajectory_delta,
+                        amp_dtype=args.amp_dtype,
+                        storage_dtype=args.storage_dtype,
+                    )
                 del mp
 
     report = run_encoder_v2_eval_suite(
@@ -278,6 +458,8 @@ def main(argv: list[str] | None = None) -> int:
         device=device,
         seed=args.seed,
         merge_existing=args.merge_existing,
+        emb_cache_dir=emb_cache_dir,
+        use_emb_cache=use_emb_cache,
     )
     print(json.dumps({"artifacts": report["artifacts"], "elapsed_s": report["elapsed_s"], "non_forgetting": report["non_forgetting"]}, indent=2))
     return 0

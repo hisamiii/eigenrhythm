@@ -42,17 +42,27 @@ from eigenrhythm.bench.bench_1k_p6 import (
     compute_user_traits,
     compute_win_rates,
     evaluate_model_1k,
+    evaluate_model_1k_multi_cap,
     load_catalog_meta_and_genres,
     sample_stratified_1k_users,
     select_stratified_commercial_subset,
     supplement_commercial_caches_for_subset,
+)
+from eigenrhythm.bench.eval_emb_cache import (
+    BaselineScoreCache,
+    default_shared_baseline_cache_dir,
+    files_manifest_sha256,
+)
+from eigenrhythm.bench.eval_fast_scoring import (
+    batched_full_radio_grid_search,
+    batched_tune_splice_alpha,
+    resolve_scoring_device,
 )
 from eigenrhythm.bench.eval_p6b import load_p6b_corpus_readonly
 from eigenrhythm.bench.eval_suite import (
     fit_catalog_taste_clusters,
     make_session_samples,
     make_temporal_split,
-    rank_metrics_from_top,
 )
 from eigenrhythm.bench.external_lb_cf import (
     build_external_rdlae_fease_cf_pairs_and_svd,
@@ -61,7 +71,6 @@ from eigenrhythm.bench.external_lb_cf import (
 from eigenrhythm.bench.fast_eval import (
     evaluate_scores,
     fast_rank_subset,
-    fast_rank_subset_artist_capped,
     load_fast_pack,
 )
 from eigenrhythm.bench.frontier_apis import (
@@ -410,49 +419,17 @@ def _tune_splice_alpha_internal(
     alpha_grid: tuple[float, ...] = (0.35, 0.50, 0.65, 0.80, 0.90, 1.00),
 ) -> tuple[float, dict[str, float]]:
     """Tune reranker splicing blend `alpha` strictly on internal validation users."""
-    best_a = alpha_grid[0]
-    best_obj = -1.0
-    res: dict[str, float] = {}
-    n_art_slots = int(arts.max()) + 1 if len(arts) else 1
-    precomp_eval: list[tuple[int, set[int], np.ndarray]] = []
-    if is_r6 and held_r6_indices is None:
-        raise ValueError("_tune_splice_alpha_internal(is_r6=True) requires explicit held_r6_indices")
-    for ui, u in enumerate(val_users):
-        if is_r6:
-            tgts = u["r6_test_tracks"]
-            if not tgts:
-                continue
-            cand = held_r6_indices
-        else:
-            tgts = u["c_test_tracks"]
-            seen_a = u["c_seen_artists"]
-            if seen_a:
-                seen_mask = np.zeros(n_art_slots, dtype=bool)
-                for a_id in seen_a:
-                    if 0 <= int(a_id) < n_art_slots:
-                        seen_mask[int(a_id)] = True
-                cand = np.flatnonzero(~seen_mask[arts])
-            else:
-                cand = np.arange(len(arts), dtype=np.int64)
-        precomp_eval.append((ui, tgts, cand))
-
-    for a in alpha_grid:
-        sp = splice_top_k_scores(base_val_scores, val_cands, val_preds, alpha=a)
-        nd_u, nd_c = [], []
-        for ui, tgts, cand in precomp_eval:
-            t_u = fast_rank_subset(sp[ui], cand, top_k=20)
-            nd_u.append(rank_metrics_from_top(t_u, tgts, k_ndcg=20, k_rec=20)["ndcg"])
-            if max_per_artist is not None and max_per_artist > 0:
-                t_c = fast_rank_subset_artist_capped(sp[ui], cand, arts, top_k=20, max_per_artist=max_per_artist)
-                nd_c.append(rank_metrics_from_top(t_c, tgts, k_ndcg=20, k_rec=20)["ndcg"])
-        mu = float(np.mean(nd_u)) if nd_u else 0.0
-        mc = float(np.mean(nd_c)) if nd_c else mu
-        obj = 0.5 * mu + 0.5 * mc
-        res[f"{a:.2f}"] = round(obj, 5)
-        if obj > best_obj:
-            best_obj = obj
-            best_a = float(a)
-    return best_a, res
+    return batched_tune_splice_alpha(
+        base_val_scores,
+        val_cands,
+        val_preds,
+        val_users,
+        arts,
+        is_r6=is_r6,
+        held_r6_indices=held_r6_indices,
+        max_per_artist=max_per_artist,
+        alpha_grid=alpha_grid,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -780,6 +757,9 @@ def make_1k_p6g_leaderboard_chart(
 # ---------------------------------------------------------------------------
 
 
+PHASE6G_BASELINE_CODE_SCHEMA_HASH = "phase6g_eval_fast_v1"
+
+
 def run_phase6g_benchmark(
     bench_dir: Path,
     *,
@@ -790,15 +770,25 @@ def run_phase6g_benchmark(
     top_k: int = 500,
     run_strict_5fold_audit: bool = True,
     seed: int = 7,
+    use_baseline_cache: bool = True,
+    baseline_cache_dir: Path | None = None,
+    scoring_device: str = "cpu",
 ) -> dict:
     """Run full Phase 6g ablation ladder + 1,000-user & 258-user benchmarks -> `results_p6g.json`."""
     t_start = time.time()
     configure_cpu_threads(torch_threads=8, blas_threads=16)
+    resolved_scoring_dev = resolve_scoring_device(scoring_device)
 
     bdir = Path(bench_dir)
     cache_1k = bdir / "bench_1k_cache"
     p6g_cache = bdir / "p6g_cache"
     p6g_cache.mkdir(parents=True, exist_ok=True)
+    bcache_dir = (
+        Path(baseline_cache_dir)
+        if baseline_cache_dir is not None
+        else default_shared_baseline_cache_dir(bdir.parent)
+    )
+    baseline_cache = BaselineScoreCache(bcache_dir, enabled=bool(use_baseline_cache))
 
     ext_npz = bdir / "external_lb_100k.npz"
     train_npz = cache_1k / "ext_lb_train_40k.npz"
@@ -883,50 +873,136 @@ def run_phase6g_benchmark(
     # STEP 2: Load Whitened Multi-Teacher Audio Views + Cached 1k Projectors + Precisions
     # -----------------------------------------------------------------------
     log.info("=== STEP 2: Loading Multi-Teacher Views, Zero-Leakage 1k Projectors & EB Precisions ===")
-    views, _ = build_multiteacher_audio_views(bdir, pack, seed=seed)
-    clap2_3 = np.asarray(np.load(bdir / "embeddings_v2" / "clap2_l.npy", mmap_mode="r"), dtype=np.float32)
-    clap2_views, _ = whiten_clap2_views(clap2_3, mix_db, seed=seed)
-    views.update(clap2_views)
-
-    with np.load(proj_1k_npz, allow_pickle=False) as d:
-        cf_c2_main_s = np.asarray(d["cf_c2_main_s"], dtype=np.float32)
-        cf_c2_main_m = np.asarray(d["cf_c2_main_m"], dtype=np.float32)
-        cf_c2_r6_s = np.asarray(d["cf_c2_r6_s"], dtype=np.float32)
-        cf_c2_r6_m = np.asarray(d["cf_c2_r6_m"], dtype=np.float32)
-    r_cf_m_s = compute_csls_hubness(cf_c2_main_s, 20)
-    r_cf_m_m = compute_csls_hubness(cf_c2_main_m, 20)
-    r_cf_r_s = compute_csls_hubness(cf_c2_r6_s, 20)
-    r_cf_r_m = compute_csls_hubness(cf_c2_r6_m, 20)
-
-    prec_m_p = p6g_cache / "precs_1k_train40k.npz"
-    if prec_m_p.exists():
-        with np.load(prec_m_p, allow_pickle=False) as dp:
-            precs_main = {k: np.asarray(dp[k], dtype=np.float32) for k in dp.files}
-    else:
-        precs_main = {
-            "cf_s": fit_external_taste_precision(cf_c2_main_s, train_npz, max_users=25000, seed=seed),
-            "cf_m": fit_external_taste_precision(cf_c2_main_m, train_npz, max_users=25000, seed=seed),
-            "mu_s": fit_external_taste_precision(views["mu_s"], train_npz, max_users=25000, seed=seed),
-            "mu_m": fit_external_taste_precision(views["mu_m"], train_npz, max_users=25000, seed=seed),
-            "mert_s": fit_external_taste_precision(views["mert_s"], train_npz, max_users=25000, seed=seed),
-            "clap2_s": fit_external_taste_precision(views["clap2_s"], train_npz, max_users=25000, seed=seed),
+    p6g_view_inputs = (
+        files_manifest_sha256(
+            [
+                p
+                for p in (
+                    bdir / "fast_pack_p6f.npz",
+                    bdir / "embeddings_v2" / "mulan.npy",
+                    bdir / "embeddings_v2" / "clap_music.npy",
+                    bdir / "embeddings_v2" / "mert_330m.npy",
+                    bdir / "embeddings_v2" / "mert_330m_std.npy",
+                    bdir / "embeddings_v2" / "clap2_l.npy",
+                    bdir / "embeddings_v2" / "omar_temporal.npy",
+                    proj_1k_npz,
+                )
+                if p.exists()
+            ]
+        )
+        if baseline_cache.enabled
+        else {}
+    )
+    views_cached = baseline_cache.load(
+        artifact_name="p6g_audio_views_and_csls",
+        input_digests=p6g_view_inputs,
+        code_schema_hash=PHASE6G_BASELINE_CODE_SCHEMA_HASH,
+        params={"seed": int(seed), "N": int(N)},
+    )
+    if views_cached is not None:
+        v_arrs, _ = views_cached
+        views = {
+            k[len("view__") :]: np.asarray(v, dtype=np.float32)
+            for k, v in v_arrs.items()
+            if k.startswith("view__")
         }
-        np.savez_compressed(prec_m_p, **precs_main)
-
-    prec_r_p = p6g_cache / "precs_1k_train40k_r6.npz"
-    if prec_r_p.exists():
-        with np.load(prec_r_p, allow_pickle=False) as dp:
-            precs_r6 = {k: np.asarray(dp[k], dtype=np.float32) for k in dp.files}
+        cf_c2_main_s = np.asarray(v_arrs["cf_c2_main_s"], dtype=np.float32)
+        cf_c2_main_m = np.asarray(v_arrs["cf_c2_main_m"], dtype=np.float32)
+        cf_c2_r6_s = np.asarray(v_arrs["cf_c2_r6_s"], dtype=np.float32)
+        cf_c2_r6_m = np.asarray(v_arrs["cf_c2_r6_m"], dtype=np.float32)
+        r_cf_m_s = np.asarray(v_arrs["r_cf_m_s"], dtype=np.float32)
+        r_cf_m_m = np.asarray(v_arrs["r_cf_m_m"], dtype=np.float32)
+        r_cf_r_s = np.asarray(v_arrs["r_cf_r_s"], dtype=np.float32)
+        r_cf_r_m = np.asarray(v_arrs["r_cf_r_m"], dtype=np.float32)
     else:
-        precs_r6 = {
-            "cf_s": fit_external_taste_precision(cf_c2_r6_s, train_npz, exclude_track_ids=held_r6_set, max_users=25000, seed=seed + 10),
-            "cf_m": fit_external_taste_precision(cf_c2_r6_m, train_npz, exclude_track_ids=held_r6_set, max_users=25000, seed=seed + 10),
-            "mu_s": fit_external_taste_precision(views["mu_s"], train_npz, exclude_track_ids=held_r6_set, max_users=25000, seed=seed + 10),
-            "mu_m": fit_external_taste_precision(views["mu_m"], train_npz, exclude_track_ids=held_r6_set, max_users=25000, seed=seed + 10),
-            "mert_s": fit_external_taste_precision(views["mert_s"], train_npz, exclude_track_ids=held_r6_set, max_users=25000, seed=seed + 10),
-            "clap2_s": fit_external_taste_precision(views["clap2_s"], train_npz, exclude_track_ids=held_r6_set, max_users=25000, seed=seed + 10),
-        }
-        np.savez_compressed(prec_r_p, **precs_r6)
+        views, _ = build_multiteacher_audio_views(bdir, pack, seed=seed)
+        clap2_3 = np.asarray(np.load(bdir / "embeddings_v2" / "clap2_l.npy", mmap_mode="r"), dtype=np.float32)
+        clap2_views, _ = whiten_clap2_views(clap2_3, mix_db, seed=seed)
+        views.update(clap2_views)
+
+        with np.load(proj_1k_npz, allow_pickle=False) as d:
+            cf_c2_main_s = np.asarray(d["cf_c2_main_s"], dtype=np.float32)
+            cf_c2_main_m = np.asarray(d["cf_c2_main_m"], dtype=np.float32)
+            cf_c2_r6_s = np.asarray(d["cf_c2_r6_s"], dtype=np.float32)
+            cf_c2_r6_m = np.asarray(d["cf_c2_r6_m"], dtype=np.float32)
+        r_cf_m_s = compute_csls_hubness(cf_c2_main_s, 20)
+        r_cf_m_m = compute_csls_hubness(cf_c2_main_m, 20)
+        r_cf_r_s = compute_csls_hubness(cf_c2_r6_s, 20)
+        r_cf_r_m = compute_csls_hubness(cf_c2_r6_m, 20)
+        baseline_cache.save(
+            artifact_name="p6g_audio_views_and_csls",
+            input_digests=p6g_view_inputs,
+            code_schema_hash=PHASE6G_BASELINE_CODE_SCHEMA_HASH,
+            arrays={
+                **{f"view__{k}": np.asarray(v, dtype=np.float32) for k, v in views.items()},
+                "cf_c2_main_s": cf_c2_main_s,
+                "cf_c2_main_m": cf_c2_main_m,
+                "cf_c2_r6_s": cf_c2_r6_s,
+                "cf_c2_r6_m": cf_c2_r6_m,
+                "r_cf_m_s": r_cf_m_s,
+                "r_cf_m_m": r_cf_m_m,
+                "r_cf_r_s": r_cf_r_s,
+                "r_cf_r_m": r_cf_r_m,
+            },
+            params={"seed": int(seed), "N": int(N)},
+        )
+
+    p6g_prec_inputs = (
+        {**p6g_view_inputs, **files_manifest_sha256([train_npz])}
+        if baseline_cache.enabled
+        else {}
+    )
+    precs_cached = baseline_cache.load(
+        artifact_name="p6g_precs_1k_train40k",
+        input_digests=p6g_prec_inputs,
+        code_schema_hash=PHASE6G_BASELINE_CODE_SCHEMA_HASH,
+        params={"seed": int(seed), "max_users": 25000},
+    )
+    if precs_cached is not None:
+        p_arrs, _ = precs_cached
+        precs_main = {k[len("main__") :]: np.asarray(v, dtype=np.float32) for k, v in p_arrs.items() if k.startswith("main__")}
+        precs_r6 = {k[len("r6__") :]: np.asarray(v, dtype=np.float32) for k, v in p_arrs.items() if k.startswith("r6__")}
+    else:
+        prec_m_p = p6g_cache / "precs_1k_train40k.npz"
+        if baseline_cache.enabled and prec_m_p.exists():
+            with np.load(prec_m_p, allow_pickle=False) as dp:
+                precs_main = {k: np.asarray(dp[k], dtype=np.float32) for k in dp.files}
+        else:
+            precs_main = {
+                "cf_s": fit_external_taste_precision(cf_c2_main_s, train_npz, max_users=25000, seed=seed),
+                "cf_m": fit_external_taste_precision(cf_c2_main_m, train_npz, max_users=25000, seed=seed),
+                "mu_s": fit_external_taste_precision(views["mu_s"], train_npz, max_users=25000, seed=seed),
+                "mu_m": fit_external_taste_precision(views["mu_m"], train_npz, max_users=25000, seed=seed),
+                "mert_s": fit_external_taste_precision(views["mert_s"], train_npz, max_users=25000, seed=seed),
+                "clap2_s": fit_external_taste_precision(views["clap2_s"], train_npz, max_users=25000, seed=seed),
+            }
+            np.savez_compressed(prec_m_p, **precs_main)
+
+        prec_r_p = p6g_cache / "precs_1k_train40k_r6.npz"
+        if baseline_cache.enabled and prec_r_p.exists():
+            with np.load(prec_r_p, allow_pickle=False) as dp:
+                precs_r6 = {k: np.asarray(dp[k], dtype=np.float32) for k in dp.files}
+        else:
+            precs_r6 = {
+                "cf_s": fit_external_taste_precision(cf_c2_r6_s, train_npz, exclude_track_ids=held_r6_set, max_users=25000, seed=seed + 10),
+                "cf_m": fit_external_taste_precision(cf_c2_r6_m, train_npz, exclude_track_ids=held_r6_set, max_users=25000, seed=seed + 10),
+                "mu_s": fit_external_taste_precision(views["mu_s"], train_npz, exclude_track_ids=held_r6_set, max_users=25000, seed=seed + 10),
+                "mu_m": fit_external_taste_precision(views["mu_m"], train_npz, exclude_track_ids=held_r6_set, max_users=25000, seed=seed + 10),
+                "mert_s": fit_external_taste_precision(views["mert_s"], train_npz, exclude_track_ids=held_r6_set, max_users=25000, seed=seed + 10),
+                "clap2_s": fit_external_taste_precision(views["clap2_s"], train_npz, exclude_track_ids=held_r6_set, max_users=25000, seed=seed + 10),
+            }
+            np.savez_compressed(prec_r_p, **precs_r6)
+
+        baseline_cache.save(
+            artifact_name="p6g_precs_1k_train40k",
+            input_digests=p6g_prec_inputs,
+            code_schema_hash=PHASE6G_BASELINE_CODE_SCHEMA_HASH,
+            arrays={
+                **{f"main__{k}": np.asarray(v, dtype=np.float32) for k, v in precs_main.items()},
+                **{f"r6__{k}": np.asarray(v, dtype=np.float32) for k, v in precs_r6.items()},
+            },
+            params={"seed": int(seed), "max_users": 25000},
+        )
 
     # -----------------------------------------------------------------------
     # STEP 3: Score Stage-1 Ablation Ladder on 1,000 Eval Users + 600 Internal Val Users
@@ -939,27 +1015,60 @@ def run_phase6g_benchmark(
 
     specs_m = make_p6g_stage1_specs(cf_c2_main_s, r_cf_m_s, cf_c2_main_m, r_cf_m_m, views, precs_main)
     specs_r = make_p6g_stage1_specs(cf_c2_r6_s, r_cf_r_s, cf_c2_r6_m, r_cf_r_m, views, precs_r6)
-
-    # 3a. Ablation 1: Reweighted Stage-1 ONLY (fixed eb_mix=0.50, lam=10.0)
-    cfg_fixed50 = UnifiedV3Config(ridge_art_alpha=0.25, rec_boost=0.0, eb_mix=0.50)
-    s1_rew_c = EigenRhythmUnifiedV3(specs_m, cfg_fixed50).score(c_train_items, arts)
-    s1_rew_r = EigenRhythmUnifiedV3(specs_r, cfg_fixed50).score(r6_train_items, arts)
-
-    # 3b. Ablation 2 & 3: Reweight + Adaptive EB-Ridge + Depth-Shrunk LOO Artist Coherence
     cfg_p6g = make_p6g_v3_config(rec_boost=0.0, artist_coherence_beta=0.55, artist_coherence_tau=2.0)
     u_p6g_m = EigenRhythmUnifiedV3(specs_m, cfg_p6g)
     u_p6g_r = EigenRhythmUnifiedV3(specs_r, cfg_p6g)
 
-    s1_ad_1t_c, s1_ad_ar_c = u_p6g_m.score_components(c_train_items, arts, compute_artist_coherence=True)
-    s1_ad_1t_r, s1_ad_ar_r = u_p6g_r.score_components(r6_train_items, arts, compute_artist_coherence=True)
-    s1_ad_loo_c = combine_track_and_artist_coherence(s1_ad_1t_c, s1_ad_ar_c, arts, beta=0.55, tau=2.0, scale_preserve=False)
-    s1_ad_loo_r = combine_track_and_artist_coherence(s1_ad_1t_r, s1_ad_ar_r, arts, beta=0.55, tau=2.0, scale_preserve=False)
+    p6g_s1_inputs = (
+        {**p6g_prec_inputs, **files_manifest_sha256([ext_npz])}
+        if baseline_cache.enabled
+        else {}
+    )
+    s1_cached = baseline_cache.load(
+        artifact_name="p6g_stage1_baselines_1k",
+        input_digests=p6g_s1_inputs,
+        code_schema_hash=PHASE6G_BASELINE_CODE_SCHEMA_HASH,
+        params={"seed": int(seed), "n_eval": len(eval_users), "n_val": len(val_users_int)},
+    )
+    if s1_cached is not None:
+        s1_arrs, _ = s1_cached
+        s1_rew_c = np.asarray(s1_arrs["s1_rew_c"], dtype=np.float32)
+        s1_rew_r = np.asarray(s1_arrs["s1_rew_r"], dtype=np.float32)
+        s1_ad_1t_c = np.asarray(s1_arrs["s1_ad_1t_c"], dtype=np.float32)
+        s1_ad_1t_r = np.asarray(s1_arrs["s1_ad_1t_r"], dtype=np.float32)
+        s1_ad_loo_c = np.asarray(s1_arrs["s1_ad_loo_c"], dtype=np.float32)
+        s1_ad_loo_r = np.asarray(s1_arrs["s1_ad_loo_r"], dtype=np.float32)
+        val_1t_c = np.asarray(s1_arrs["val_1t_c"], dtype=np.float32)
+        val_1t_r = np.asarray(s1_arrs["val_1t_r"], dtype=np.float32)
+        val_loo_c = np.asarray(s1_arrs["val_loo_c"], dtype=np.float32)
+        val_loo_r = np.asarray(s1_arrs["val_loo_r"], dtype=np.float32)
+    else:
+        cfg_fixed50 = UnifiedV3Config(ridge_art_alpha=0.25, rec_boost=0.0, eb_mix=0.50)
+        s1_rew_c = EigenRhythmUnifiedV3(specs_m, cfg_fixed50).score(c_train_items, arts)
+        s1_rew_r = EigenRhythmUnifiedV3(specs_r, cfg_fixed50).score(r6_train_items, arts)
 
-    # Internal val Stage-1 scores (for SetRank early stopping + alpha tuning!)
-    val_1t_c, val_ar_c = u_p6g_m.score_components(val_c_items, arts, compute_artist_coherence=True)
-    val_1t_r, val_ar_r = u_p6g_r.score_components(val_r6_items, arts, compute_artist_coherence=True)
-    val_loo_c = combine_track_and_artist_coherence(val_1t_c, val_ar_c, arts, beta=0.55, tau=2.0, scale_preserve=False)
-    val_loo_r = combine_track_and_artist_coherence(val_1t_r, val_ar_r, arts, beta=0.55, tau=2.0, scale_preserve=False)
+        s1_ad_1t_c, s1_ad_ar_c = u_p6g_m.score_components(c_train_items, arts, compute_artist_coherence=True)
+        s1_ad_1t_r, s1_ad_ar_r = u_p6g_r.score_components(r6_train_items, arts, compute_artist_coherence=True)
+        s1_ad_loo_c = combine_track_and_artist_coherence(s1_ad_1t_c, s1_ad_ar_c, arts, beta=0.55, tau=2.0, scale_preserve=False)
+        s1_ad_loo_r = combine_track_and_artist_coherence(s1_ad_1t_r, s1_ad_ar_r, arts, beta=0.55, tau=2.0, scale_preserve=False)
+
+        val_1t_c, val_ar_c = u_p6g_m.score_components(val_c_items, arts, compute_artist_coherence=True)
+        val_1t_r, val_ar_r = u_p6g_r.score_components(val_r6_items, arts, compute_artist_coherence=True)
+        val_loo_c = combine_track_and_artist_coherence(val_1t_c, val_ar_c, arts, beta=0.55, tau=2.0, scale_preserve=False)
+        val_loo_r = combine_track_and_artist_coherence(val_1t_r, val_ar_r, arts, beta=0.55, tau=2.0, scale_preserve=False)
+        baseline_cache.save(
+            artifact_name="p6g_stage1_baselines_1k",
+            input_digests=p6g_s1_inputs,
+            code_schema_hash=PHASE6G_BASELINE_CODE_SCHEMA_HASH,
+            arrays={
+                "s1_rew_c": s1_rew_c, "s1_rew_r": s1_rew_r,
+                "s1_ad_1t_c": s1_ad_1t_c, "s1_ad_1t_r": s1_ad_1t_r,
+                "s1_ad_loo_c": s1_ad_loo_c, "s1_ad_loo_r": s1_ad_loo_r,
+                "val_1t_c": val_1t_c, "val_1t_r": val_1t_r,
+                "val_loo_c": val_loo_c, "val_loo_r": val_loo_r,
+            },
+            params={"seed": int(seed), "n_eval": len(eval_users), "n_val": len(val_users_int)},
+        )
 
     # -----------------------------------------------------------------------
     # STEP 4: Top-500 Cross-Candidate SetRankV2 & Top-500 MLP Training (10,000-12,000 Disjoint Users)
@@ -1209,32 +1318,58 @@ def run_phase6g_benchmark(
         "p6g_setrank_peak": None,
     }
 
+    sub300_idx = select_stratified_commercial_subset(eval_users, n_per_tier=100)
+
+    # Group models sharing identical score matrices so each unique `(cold, r6)` pair is sorted ONCE
+    # across all `max_per_artist` caps AND simultaneously aggregates `sub300_idx` summaries!
     models_1k: dict[str, dict] = {}
     pu_1k: dict[str, dict[str, np.ndarray]] = {}
+    models_300_all: dict[str, dict] = {}
+    grouped_eval: dict[tuple[int, int], list[tuple[str, int | None]]] = {}
     for mname, cap in caps_6g.items():
-        summary, pu = evaluate_model_1k(
-            eval_users, scores_cold_6g[mname], scores_r6_6g[mname],
-            track_artist_id=arts, neutral_emb=neutral_emb,
-            train_user_pop=train_user_pop, train_play_sum=train_play_sum, n_train_users=n_train_users,
-            long_tail_mask=long_tail_mask, held_r6_indices=held_r6_indices,
-            cluster_ids=cluster_ids, user_cluster_dists=user_cluster_dists,
-            track_genre_probs=track_genre_probs, user_genre_dists=user_genre_dists,
-            max_per_artist=cap, tiebreak_zeros=False, n_boot=1000, seed=seed,
+        pair_key = (id(scores_cold_6g[mname]), id(scores_r6_6g[mname]))
+        grouped_eval.setdefault(pair_key, []).append((mname, cap))
+
+    for group_items in grouped_eval.values():
+        first_name = group_items[0][0]
+        main_out, extra_out = evaluate_model_1k_multi_cap(
+            eval_users,
+            scores_cold_6g[first_name],
+            scores_r6_6g[first_name],
+            max_per_artist_list=[cap for _, cap in group_items],
+            track_artist_id=arts,
+            neutral_emb=neutral_emb,
+            train_user_pop=train_user_pop,
+            train_play_sum=train_play_sum,
+            n_train_users=n_train_users,
+            long_tail_mask=long_tail_mask,
+            held_r6_indices=held_r6_indices,
+            cluster_ids=cluster_ids,
+            user_cluster_dists=user_cluster_dists,
+            track_genre_probs=track_genre_probs,
+            user_genre_dists=user_genre_dists,
+            tiebreak_zeros=False,
+            extra_subset_indices=sub300_idx,
+            n_boot=1000,
+            seed=seed,
         )
-        models_1k[mname] = summary
-        pu_1k[mname] = pu
-        cd = summary["cold_unseen_artist"]
-        div = summary["diversity_and_catalog"]
-        r6v = summary["zero_play_r6"]["ndcg@20"]["mean"]
-        log.info(
-            "  1K %-30s | cold=%.4f auc=%.4f ap=%.4f mrr=%.4f | h20=%.3f r50=%.4f | stk=%.4f ips=%.4f lt=%.4f r6=%.4f | ua=%.2f ild=%.4f cov=%.1f%% gini=%.3f",
-            mname, cd["ndcg@20"]["mean"], cd["roc_auc"]["mean"], cd["pr_auc"]["mean"], cd["mrr"]["mean"],
-            cd["hit@20"]["mean"], cd["recall@50"]["mean"],
-            summary["sticky_p3"]["ndcg@20"]["mean"], summary["ips_cold"]["ndcg@20"]["mean"],
-            summary["long_tail"]["ndcg@20"]["mean"], r6v,
-            div["unique_artists@20"]["mean"], div["ild@20"]["mean"],
-            div["catalog_coverage@20_pct"], div["gini@20"],
-        )
+        for mname, cap in group_items:
+            summary, pu = main_out[cap]
+            models_1k[mname] = summary
+            pu_1k[mname] = pu
+            models_300_all[mname] = extra_out[cap][0]
+            cd = summary["cold_unseen_artist"]
+            div = summary["diversity_and_catalog"]
+            r6v = summary["zero_play_r6"]["ndcg@20"]["mean"]
+            log.info(
+                "  1K %-30s | cold=%.4f auc=%.4f ap=%.4f mrr=%.4f | h20=%.3f r50=%.4f | stk=%.4f ips=%.4f lt=%.4f r6=%.4f | ua=%.2f ild=%.4f cov=%.1f%% gini=%.3f",
+                mname, cd["ndcg@20"]["mean"], cd["roc_auc"]["mean"], cd["pr_auc"]["mean"], cd["mrr"]["mean"],
+                cd["hit@20"]["mean"], cd["recall@50"]["mean"],
+                summary["sticky_p3"]["ndcg@20"]["mean"], summary["ips_cold"]["ndcg@20"]["mean"],
+                summary["long_tail"]["ndcg@20"]["mean"], r6v,
+                div["unique_artists@20"]["mean"], div["ild@20"]["mean"],
+                div["catalog_coverage@20_pct"], div["gini@20"],
+            )
 
     # Determine promote/kill for SetRankV2 vs Top-500 MLP (and vs old p6f+CLAP2 Top-200 MLP 0.1440 / 0.1681!)
     def _kmetrics(d: dict) -> dict[str, float]:
@@ -1275,55 +1410,49 @@ def run_phase6g_benchmark(
     promoted_flag_key = "p6g_setrank_flagship_cap2" if promote_setrank else "p6g_a4_s2_mlp500_cap2"
     promoted_peak_key = "p6g_setrank_peak" if promote_setrank else "p6g_a4_s2_mlp500_peak"
 
-    # Commercial APIs (strictly from cached overlays, zero network needed!) for 300-user win rates
-    sub300_idx = select_stratified_commercial_subset(eval_users, n_per_tier=100)
+    # Commercial APIs (strictly from cached overlays, zero network needed!) — score/eval ONLY `sub300_idx`
     dz_cache, ytm_cache, tidal_cache, _ = supplement_commercial_caches_for_subset(
         bdir, cache_1k, eval_users, sub300_idx, cat_meta, top_k_seeds=5, max_wall_seconds=1.0, fetch_missing=False
     )
     ytm_matcher = CatalogMatcher(cat_meta)
     tidal_matcher = CatalogMatcher(cat_meta, isrc_by_track_id=tidal_cache.get("isrc_by_track_id") or {})
     comm_scores: dict[str, np.ndarray] = {k: np.zeros((len(eval_users), N), dtype=np.float32) for k in ("deezer_radio", "ytm_radio", "ytm_radio_plus_related", "tidal_v2")}
-    for ui, u in enumerate(eval_users):
+    for ui in sub300_idx:
+        ui_i = int(ui)
+        u = eval_users[ui_i]
         wt_c = {int(i): float(w) for i, w in zip(*u["c_train_items"])}
         for ti, s in map_deezer_scores(wt_c, cat_meta, dz_cache).items():
-            comm_scores["deezer_radio"][ui, ti] = s
+            comm_scores["deezer_radio"][ui_i, ti] = s
         for ti, s in map_ytm_scores(wt_c, cat_meta, ytm_cache, matcher=ytm_matcher).items():
-            comm_scores["ytm_radio"][ui, ti] = s
+            comm_scores["ytm_radio"][ui_i, ti] = s
         for ti, s in map_ytm_plus_related_scores(wt_c, cat_meta, ytm_cache, matcher=ytm_matcher).items():
-            comm_scores["ytm_radio_plus_related"][ui, ti] = s
+            comm_scores["ytm_radio_plus_related"][ui_i, ti] = s
         for ti, s in map_tidal_scores(wt_c, cat_meta, tidal_cache, matcher=tidal_matcher).items():
-            comm_scores["tidal_v2"][ui, ti] = s
+            comm_scores["tidal_v2"][ui_i, ti] = s
 
     pu_comm: dict[str, dict[str, np.ndarray]] = {}
     for ck, c_mat in comm_scores.items():
-        _, pu_c = evaluate_model_1k(
+        _, pu_c_sub = evaluate_model_1k(
             eval_users, c_mat, None,
             track_artist_id=arts, neutral_emb=neutral_emb,
             train_user_pop=train_user_pop, train_play_sum=train_play_sum, n_train_users=n_train_users,
             long_tail_mask=long_tail_mask, held_r6_indices=held_r6_indices,
             cluster_ids=cluster_ids, user_cluster_dists=user_cluster_dists,
             track_genre_probs=track_genre_probs, user_genre_dists=user_genre_dists,
-            max_per_artist=None, tiebreak_zeros=True, n_boot=200, seed=seed,
+            max_per_artist=None, tiebreak_zeros=True, subset_indices=sub300_idx, n_boot=200, seed=seed,
         )
-        pu_comm[ck] = pu_c
+        # Scatter into full-length arrays aligned to `eval_users` so `compute_win_rates(..., subset_indices=sub300_idx)` is exact
+        pu_full: dict[str, np.ndarray] = {}
+        for k_m, arr_sub in pu_c_sub.items():
+            full_arr = np.full(len(eval_users), np.nan, dtype=np.float64)
+            full_arr[sub300_idx] = arr_sub
+            pu_full[k_m] = full_arr
+        pu_comm[ck] = pu_full
 
-    models_300_comm: dict[str, dict] = {}
-    for mname, cap in (
-        ("p6g_1track_setrank", None),
-        (promoted_flag_key, 2),
-        ("p6g_setrank_maxdiv_cap1", 1),
-        (promoted_peak_key, None),
-    ):
-        s300, _ = evaluate_model_1k(
-            eval_users, scores_cold_6g[mname], scores_r6_6g[mname],
-            track_artist_id=arts, neutral_emb=neutral_emb,
-            train_user_pop=train_user_pop, train_play_sum=train_play_sum, n_train_users=n_train_users,
-            long_tail_mask=long_tail_mask, held_r6_indices=held_r6_indices,
-            cluster_ids=cluster_ids, user_cluster_dists=user_cluster_dists,
-            track_genre_probs=track_genre_probs, user_genre_dists=user_genre_dists,
-            max_per_artist=cap, tiebreak_zeros=False, subset_indices=sub300_idx, n_boot=1000, seed=seed,
-        )
-        models_300_comm[mname] = s300
+    models_300_comm: dict[str, dict] = {
+        mname: models_300_all[mname]
+        for mname in ("p6g_1track_setrank", promoted_flag_key, "p6g_setrank_maxdiv_cap1", promoted_peak_key)
+    }
 
     wr_flag_300 = {
         ck: compute_win_rates(pu_1k[promoted_flag_key], pu_comm[ck], subset_indices=sub300_idx, n_boot=1000, seed=seed)
@@ -1398,16 +1527,35 @@ def run_phase6g_benchmark(
         r_cf258_r_s = np.asarray(d258["r_cf_r6_s"], dtype=np.float32)
         r_cf258_r_m = np.asarray(d258["r_cf_r6_m"], dtype=np.float32)
 
-    precs258_m = {
-        **precs_main,
-        "cf_s": fit_external_taste_precision(cf258_m_s, ext_npz, max_users=25000, seed=seed),
-        "cf_m": fit_external_taste_precision(cf258_m_m, ext_npz, max_users=25000, seed=seed),
-    }
-    precs258_r = {
-        **precs_r6,
-        "cf_s": fit_external_taste_precision(cf258_r_s, ext_npz, exclude_track_ids=held_r6_set, max_users=25000, seed=seed + 10),
-        "cf_m": fit_external_taste_precision(cf258_r_m, ext_npz, exclude_track_ids=held_r6_set, max_users=25000, seed=seed + 10),
-    }
+    p258_inputs = (
+        files_manifest_sha256([ext_npz, bdir / "p6f_probes_clap2_cf.npz"])
+        if (baseline_cache.enabled and (bdir / "p6f_probes_clap2_cf.npz").exists())
+        else {}
+    )
+    p258_cached = baseline_cache.load(
+        artifact_name="p6g_precs_258",
+        input_digests=p258_inputs,
+        code_schema_hash=PHASE6G_BASELINE_CODE_SCHEMA_HASH,
+        params={"seed": int(seed), "max_users": 25000},
+    )
+    if p258_cached is not None:
+        p258_arrs, _ = p258_cached
+        precs258_m = {**precs_main, "cf_s": np.asarray(p258_arrs["m_cf_s"], dtype=np.float32), "cf_m": np.asarray(p258_arrs["m_cf_m"], dtype=np.float32)}
+        precs258_r = {**precs_r6, "cf_s": np.asarray(p258_arrs["r_cf_s"], dtype=np.float32), "cf_m": np.asarray(p258_arrs["r_cf_m"], dtype=np.float32)}
+    else:
+        m_cf_s = fit_external_taste_precision(cf258_m_s, ext_npz, max_users=25000, seed=seed)
+        m_cf_m = fit_external_taste_precision(cf258_m_m, ext_npz, max_users=25000, seed=seed)
+        r_cf_s = fit_external_taste_precision(cf258_r_s, ext_npz, exclude_track_ids=held_r6_set, max_users=25000, seed=seed + 10)
+        r_cf_m = fit_external_taste_precision(cf258_r_m, ext_npz, exclude_track_ids=held_r6_set, max_users=25000, seed=seed + 10)
+        precs258_m = {**precs_main, "cf_s": m_cf_s, "cf_m": m_cf_m}
+        precs258_r = {**precs_r6, "cf_s": r_cf_s, "cf_m": r_cf_m}
+        baseline_cache.save(
+            artifact_name="p6g_precs_258",
+            input_digests=p258_inputs,
+            code_schema_hash=PHASE6G_BASELINE_CODE_SCHEMA_HASH,
+            arrays={"m_cf_s": m_cf_s, "m_cf_m": m_cf_m, "r_cf_s": r_cf_s, "r_cf_m": r_cf_m},
+            params={"seed": int(seed), "max_users": 25000},
+        )
 
     specs258_m = make_p6g_stage1_specs(cf258_m_s, r_cf258_m_s, cf258_m_m, r_cf258_m_m, views, precs258_m)
     specs258_r = make_p6g_stage1_specs(cf258_r_s, r_cf258_r_s, cf258_r_m, r_cf258_r_m, views, precs258_r)
@@ -1434,18 +1582,15 @@ def run_phase6g_benchmark(
     v258_base = combine_track_and_artist_coherence(v258_tr, v258_ar, arts, beta=0.55, tau=2.0, scale_preserve=False)
     v258_ka = compute_known_artist_log_plays(val_it_258, arts)
     v258_kt = compute_known_track_log_plays(val_it_258, N, user_recs=val_rec_258, rec_boost=0.45)
-    all_idx = np.arange(N, dtype=np.int64)
-    best_ka, best_kt, best_ov_val = 0.50, 3.50, -1.0
-    for ka_g in (0.25, 0.50, 0.75):
-        for kt_g in (2.0, 3.0, 3.5, 4.5):
-            sc_v = v258_base + ka_g * v258_ka + kt_g * v258_kt
-            nds = [
-                rank_metrics_from_top(fast_rank_subset(sc_v[ui], all_idx, top_k=20), val_ov_tgts_258[ui], k_ndcg=20, k_rec=20)["ndcg"]
-                for ui in range(U258) if val_ov_tgts_258[ui]
-            ]
-            mv = float(np.mean(nds)) if nds else 0.0
-            if mv > best_ov_val:
-                best_ov_val, best_ka, best_kt = mv, ka_g, kt_g
+    best_ka, best_kt, best_ov_val = batched_full_radio_grid_search(
+        v258_base,
+        v258_ka,
+        v258_kt,
+        val_ov_tgts_258,
+        ka_grid=(0.25, 0.50, 0.75),
+        kt_grid=(2.0, 3.0, 3.5, 4.5),
+        device=resolved_scoring_dev,
+    )
     log.info("Internal pre-cutoff temporal val tuned full-radio affinity: known_artist_boost=%.2f, known_track_boost=%.2f (val_ov=%.4f)",
              best_ka, best_kt, best_ov_val)
 
@@ -1774,6 +1919,9 @@ def main() -> None:
     ap.add_argument("--top-k", type=int, default=500)
     ap.add_argument("--skip-5fold-audit", action="store_true")
     ap.add_argument("--seed", type=int, default=7)
+    ap.add_argument("--baseline-cache-dir", default=None, help="Shared content-addressed baseline cache dir")
+    ap.add_argument("--no-baseline-cache", action="store_true", help="Disable content-addressed baseline score caching")
+    ap.add_argument("--scoring-device", default="cpu", choices=("cpu", "cuda", "auto"), help="Scoring device (default: vectorized BLAS cpu)")
     args = ap.parse_args()
     run_phase6g_benchmark(
         Path(args.bench_dir),
@@ -1784,6 +1932,9 @@ def main() -> None:
         top_k=args.top_k,
         run_strict_5fold_audit=not args.skip_5fold_audit,
         seed=args.seed,
+        use_baseline_cache=not args.no_baseline_cache,
+        baseline_cache_dir=Path(args.baseline_cache_dir) if args.baseline_cache_dir else None,
+        scoring_device=args.scoring_device,
     )
 
 

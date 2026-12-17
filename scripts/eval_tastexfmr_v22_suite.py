@@ -38,12 +38,18 @@ from eigenrhythm.bench.bench_1k_p6 import (
     load_catalog_meta_and_genres,
     sample_stratified_1k_users,
 )
+from eigenrhythm.bench.eval_emb_cache import default_shared_emb_cache_dir, file_sha256
 from eigenrhythm.bench.eval_harness import (
     HardGateViolation,
     calibrate_softmax_temperature,
     run_hard_gates,
 )
 from eigenrhythm.bench.underground_1k.evaluate import load_ug1k_corpus
+from eigenrhythm.bench.v2_suite import (
+    extract_or_load_catalog_embeddings_torch,
+    load_encoder_checkpoint,
+    load_sqlite_catalog_keys_and_chunks,
+)
 from eigenrhythm.taste_xfmr.eval_bridge import (
     _build_bool_masks_from_pools,
     _compute_capped_ranking_metrics,
@@ -271,11 +277,43 @@ def _load_ug1k_splits(data_dir: Path, *, seed: int = 7) -> dict[str, Any]:
     }
 
 
+def _get_or_load_audio_store(
+    npz_path: Path,
+    raw_model: UserTasteTransformer,
+    *,
+    base_store: CatalogAudioStore | None = None,
+    store_cache: dict[tuple[str, int, bool, bool, bool], CatalogAudioStore] | None = None,
+) -> CatalogAudioStore:
+    if base_store is not None:
+        return base_store
+    cache_key = (
+        str(Path(npz_path).resolve()),
+        int(raw_model.cfg.temporal_k),
+        bool(int(raw_model.cfg.global_acoustic_dim) > 0),
+        bool(int(raw_model.cfg.acoustic_mrl_dim) > 0),
+        bool(int(raw_model.cfg.cf_dim) > 0),
+    )
+    if store_cache is not None and cache_key in store_cache:
+        return store_cache[cache_key]
+    loaded = CatalogAudioStore.from_path(
+        npz_path,
+        temporal_k=cache_key[1],
+        include_global_heads=cache_key[2],
+        include_acoustic_mrl=cache_key[3],
+        include_cf=cache_key[4],
+    )
+    if store_cache is not None:
+        store_cache[cache_key] = loaded
+    return loaded
+
+
 def run_gaussian_noise_mutant(
     model: UserTasteTransformer,
     template_npz: Path,
     splits: dict[str, Any],
     *,
+    base_store: CatalogAudioStore | None = None,
+    store_cache: dict[tuple[str, int, bool, bool, bool], CatalogAudioStore] | None = None,
     include_cf: bool = True,
     hist_len: int = 64,
     batch_size: int = 64,
@@ -285,13 +323,7 @@ def run_gaussian_noise_mutant(
 ) -> dict[str, Any]:
     """Replace catalog audio+CF embeddings with i.i.d. Gaussian noise and assert chance-level metrics."""
     raw = getattr(model, "_orig_mod", model)
-    real_store = CatalogAudioStore.from_path(
-        template_npz,
-        temporal_k=int(raw.cfg.temporal_k),
-        include_global_heads=(int(raw.cfg.global_acoustic_dim) > 0),
-        include_acoustic_mrl=(int(raw.cfg.acoustic_mrl_dim) > 0),
-        include_cf=(int(raw.cfg.cf_dim) > 0),
-    )
+    real_store = _get_or_load_audio_store(template_npz, raw, base_store=base_store, store_cache=store_cache)
     noise_store = make_gaussian_noise_store(real_store, seed=seed)
     val_sc, _ = score_user_histories_with_tastexfmr(
         raw, noise_store, splits["val_hist"], include_cf=include_cf, hist_len=hist_len, batch_size=batch_size, device=device, use_bf16=use_bf16
@@ -403,6 +435,8 @@ def run_benchmark_hard_gates(
     mode_metrics: dict[str, Any],
     noise_mutant: dict[str, Any],
     metric_key: str,
+    base_store: CatalogAudioStore | None = None,
+    store_cache: dict[tuple[str, int, bool, bool, bool], CatalogAudioStore] | None = None,
     include_cf: bool = True,
     hist_len: int = 64,
     batch_size: int = 64,
@@ -412,13 +446,7 @@ def run_benchmark_hard_gates(
 ) -> dict[str, Any]:
     """Run all 4 mandatory `run_hard_gates(..., require_all=True)` checks and return structured pass/fail report."""
     raw = getattr(model, "_orig_mod", model)
-    store = CatalogAudioStore.from_path(
-        catalog_npz,
-        temporal_k=int(raw.cfg.temporal_k),
-        include_global_heads=(int(raw.cfg.global_acoustic_dim) > 0),
-        include_acoustic_mrl=(int(raw.cfg.acoustic_mrl_dim) > 0),
-        include_cf=(int(raw.cfg.cf_dim) > 0),
-    )
+    store = _get_or_load_audio_store(catalog_npz, raw, base_store=base_store, store_cache=store_cache)
     val_sc, _ = score_user_histories_with_tastexfmr(
         raw, store, splits["val_hist"], include_cf=include_cf, hist_len=hist_len, batch_size=batch_size, device=device, use_bf16=use_bf16
     )
@@ -736,7 +764,88 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--hist-len", type=int, default=64)
     p.add_argument("--use-bf16", action="store_true", default=True)
     p.add_argument("--no-bf16", dest="use_bf16", action="store_false")
+    p.add_argument("--encoder-ckpt", type=str, default=None, help="Optional audio encoder checkpoint to resolve/extract catalogs via shared embedding cache")
+    p.add_argument("--emb-cache-dir", type=str, default=None, help="Shared content-addressed embedding cache directory (default: <data-dir>/eval_emb_cache)")
+    p.add_argument("--no-emb-cache", action="store_true", help="Bypass shared content-addressed embedding cache when extracting via --encoder-ckpt")
+    p.add_argument("--use-ema", dest="use_ema", action="store_true", default=True)
+    p.add_argument("--no-use-ema", dest="use_ema", action="store_false")
+    p.add_argument("--strip-untrained-trajectory-delta", dest="strip_untrained_trajectory_delta", action="store_true", default=True)
+    p.add_argument("--no-strip-untrained-trajectory-delta", dest="strip_untrained_trajectory_delta", action="store_false")
+    p.add_argument("--short-pad-mode", type=str, default="tile", choices=("tile", "reflect", "zero"))
+    p.add_argument("--amp-dtype", type=str, default="bf16", choices=("bf16", "fp16", "fp32"))
     return p.parse_args(argv)
+
+
+def _resolve_catalog_npz_from_encoder(
+    *,
+    encoder_ckpt: Path,
+    data_dir: Path,
+    emb_cache_dir: Path,
+    use_emb_cache: bool,
+    fallback_p6_npz: Path,
+    fallback_ug1k_npz: Path,
+    device: str,
+    batch_size: int,
+    short_pad_mode: str,
+    use_ema: bool,
+    strip_untrained_trajectory_delta: bool,
+    amp_dtype: str,
+) -> tuple[Path, Path]:
+    enc_model, enc_meta = load_encoder_checkpoint(
+        encoder_ckpt,
+        device=device,
+        with_teacher_heads=False,
+        use_ema=use_ema,
+        strip_untrained_trajectory_delta=strip_untrained_trajectory_delta,
+    )
+    ckpt_sha = file_sha256(encoder_ckpt)
+    p6_keys, p6_chunks = load_sqlite_catalog_keys_and_chunks(
+        data_dir / "bench_p6/corpus.sqlite", data_dir / "bench_p6/chunks", prefix="b"
+    )
+    _, p6_path, _ = extract_or_load_catalog_embeddings_torch(
+        enc_model,
+        p6_keys,
+        p6_chunks,
+        ckpt_path=encoder_ckpt,
+        ckpt_sha256_override=ckpt_sha,
+        catalog_id="bench_p6",
+        emb_cache_dir=emb_cache_dir,
+        model_meta=enc_meta,
+        use_ema=use_ema,
+        strip_untrained_trajectory_delta=strip_untrained_trajectory_delta,
+        short_pad_mode=short_pad_mode,
+        save_subtokens=True,
+        device=device,
+        batch_size=batch_size,
+        amp_dtype=amp_dtype,
+        use_emb_cache=use_emb_cache,
+        fallback_out_npz=fallback_p6_npz,
+    )
+    ug_keys, ug_chunks = load_sqlite_catalog_keys_and_chunks(
+        data_dir / "bench_underground_1k/corpus.sqlite", data_dir / "bench_underground_1k/chunks", prefix="u"
+    )
+    _, ug_path, _ = extract_or_load_catalog_embeddings_torch(
+        enc_model,
+        ug_keys,
+        ug_chunks,
+        ckpt_path=encoder_ckpt,
+        ckpt_sha256_override=ckpt_sha,
+        catalog_id="ug1k",
+        emb_cache_dir=emb_cache_dir,
+        model_meta=enc_meta,
+        use_ema=use_ema,
+        strip_untrained_trajectory_delta=strip_untrained_trajectory_delta,
+        short_pad_mode=short_pad_mode,
+        save_subtokens=True,
+        device=device,
+        batch_size=batch_size,
+        amp_dtype=amp_dtype,
+        use_emb_cache=use_emb_cache,
+        fallback_out_npz=fallback_ug1k_npz,
+    )
+    del enc_model
+    assert p6_path is not None and ug_path is not None
+    return p6_path, ug_path
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -747,6 +856,7 @@ def main(argv: list[str] | None = None) -> int:
     shard_dir = Path(args.shard_dir)
     p6_npz = Path(args.p6_catalog_npz)
     ug1k_npz = Path(args.ug1k_catalog_npz)
+    emb_cache_dir = Path(args.emb_cache_dir) if args.emb_cache_dir else default_shared_emb_cache_dir(data_dir)
 
     sft_best_ckpt = sft_dir / "ckpt_best.pt"
     sft_latest_ckpt = sft_dir / "ckpt_latest.pt"
@@ -760,6 +870,22 @@ def main(argv: list[str] | None = None) -> int:
     if dev == "cuda" and not torch.cuda.is_available():
         dev = "cpu"
     use_bf16 = bool(args.use_bf16) and dev == "cuda"
+
+    if args.encoder_ckpt:
+        p6_npz, ug1k_npz = _resolve_catalog_npz_from_encoder(
+            encoder_ckpt=Path(args.encoder_ckpt),
+            data_dir=data_dir,
+            emb_cache_dir=emb_cache_dir,
+            use_emb_cache=not bool(args.no_emb_cache),
+            fallback_p6_npz=p6_npz,
+            fallback_ug1k_npz=ug1k_npz,
+            device=dev,
+            batch_size=int(args.batch_size),
+            short_pad_mode=args.short_pad_mode,
+            use_ema=bool(args.use_ema),
+            strip_untrained_trajectory_delta=bool(args.strip_untrained_trajectory_delta),
+            amp_dtype=args.amp_dtype,
+        )
 
     # Load training metadata
     sft_summary = json.loads((sft_dir / "train_summary.json").read_text(encoding="utf-8"))
@@ -817,31 +943,32 @@ def main(argv: list[str] | None = None) -> int:
 
     sft_model = loaded_models["sft_best"]
     dpo_model = loaded_models["sft_dpo_best"]
+    store_cache: dict[tuple[str, int, bool, bool, bool], CatalogAudioStore] = {}
 
     mutants = {
         "bench_p6_gaussian_noise_s1_cf": run_gaussian_noise_mutant(
-            sft_model, p6_npz, p6_splits, include_cf=True, hist_len=int(args.hist_len), batch_size=int(args.batch_size), device=dev, use_bf16=use_bf16, seed=1337
+            sft_model, p6_npz, p6_splits, store_cache=store_cache, include_cf=True, hist_len=int(args.hist_len), batch_size=int(args.batch_size), device=dev, use_bf16=use_bf16, seed=1337
         ),
         "bench_p6_gaussian_noise_0pct_cf": run_gaussian_noise_mutant(
-            sft_model, p6_npz, p6_splits, include_cf=False, hist_len=int(args.hist_len), batch_size=int(args.batch_size), device=dev, use_bf16=use_bf16, seed=1338
+            sft_model, p6_npz, p6_splits, store_cache=store_cache, include_cf=False, hist_len=int(args.hist_len), batch_size=int(args.batch_size), device=dev, use_bf16=use_bf16, seed=1338
         ),
         "ug1k_gaussian_noise_s1_cf": run_gaussian_noise_mutant(
-            sft_model, ug1k_npz, ug_splits, include_cf=True, hist_len=int(args.hist_len), batch_size=int(args.batch_size), device=dev, use_bf16=use_bf16, seed=1339
+            sft_model, ug1k_npz, ug_splits, store_cache=store_cache, include_cf=True, hist_len=int(args.hist_len), batch_size=int(args.batch_size), device=dev, use_bf16=use_bf16, seed=1339
         ),
         "ug1k_gaussian_noise_0pct_cf": run_gaussian_noise_mutant(
-            sft_model, ug1k_npz, ug_splits, include_cf=False, hist_len=int(args.hist_len), batch_size=int(args.batch_size), device=dev, use_bf16=use_bf16, seed=1340
+            sft_model, ug1k_npz, ug_splits, store_cache=store_cache, include_cf=False, hist_len=int(args.hist_len), batch_size=int(args.batch_size), device=dev, use_bf16=use_bf16, seed=1340
         ),
         "dpo_bench_p6_gaussian_noise_s1_cf": run_gaussian_noise_mutant(
-            dpo_model, p6_npz, p6_splits, include_cf=True, hist_len=int(args.hist_len), batch_size=int(args.batch_size), device=dev, use_bf16=use_bf16, seed=1341
+            dpo_model, p6_npz, p6_splits, store_cache=store_cache, include_cf=True, hist_len=int(args.hist_len), batch_size=int(args.batch_size), device=dev, use_bf16=use_bf16, seed=1341
         ),
         "dpo_bench_p6_gaussian_noise_0pct_cf": run_gaussian_noise_mutant(
-            dpo_model, p6_npz, p6_splits, include_cf=False, hist_len=int(args.hist_len), batch_size=int(args.batch_size), device=dev, use_bf16=use_bf16, seed=1342
+            dpo_model, p6_npz, p6_splits, store_cache=store_cache, include_cf=False, hist_len=int(args.hist_len), batch_size=int(args.batch_size), device=dev, use_bf16=use_bf16, seed=1342
         ),
         "dpo_ug1k_gaussian_noise_s1_cf": run_gaussian_noise_mutant(
-            dpo_model, ug1k_npz, ug_splits, include_cf=True, hist_len=int(args.hist_len), batch_size=int(args.batch_size), device=dev, use_bf16=use_bf16, seed=1343
+            dpo_model, ug1k_npz, ug_splits, store_cache=store_cache, include_cf=True, hist_len=int(args.hist_len), batch_size=int(args.batch_size), device=dev, use_bf16=use_bf16, seed=1343
         ),
         "dpo_ug1k_gaussian_noise_0pct_cf": run_gaussian_noise_mutant(
-            dpo_model, ug1k_npz, ug_splits, include_cf=False, hist_len=int(args.hist_len), batch_size=int(args.batch_size), device=dev, use_bf16=use_bf16, seed=1344
+            dpo_model, ug1k_npz, ug_splits, store_cache=store_cache, include_cf=False, hist_len=int(args.hist_len), batch_size=int(args.batch_size), device=dev, use_bf16=use_bf16, seed=1344
         ),
         "nan_fail_closed_bench_p6": run_nan_fail_closed_mutant(p6_splits),
     }
@@ -853,6 +980,7 @@ def main(argv: list[str] | None = None) -> int:
             sft_best_ckpt,
             p6_npz,
             p6_splits,
+            store_cache=store_cache,
             mode_metrics=model_reports["sft_best"]["bench_p6"]["modes"]["s1_cf"],
             noise_mutant=mutants["bench_p6_gaussian_noise_s1_cf"],
             metric_key="ndcg@20_cap2",
@@ -868,6 +996,7 @@ def main(argv: list[str] | None = None) -> int:
             sft_best_ckpt,
             ug1k_npz,
             ug_splits,
+            store_cache=store_cache,
             mode_metrics=model_reports["sft_best"]["ug1k"]["modes"]["s1_cf"],
             noise_mutant=mutants["ug1k_gaussian_noise_s1_cf"],
             metric_key="ndcg@20_peak",
@@ -883,6 +1012,7 @@ def main(argv: list[str] | None = None) -> int:
             dpo_best_ckpt,
             p6_npz,
             p6_splits,
+            store_cache=store_cache,
             mode_metrics=model_reports["sft_dpo_best"]["bench_p6"]["modes"]["s1_cf"],
             noise_mutant=mutants["dpo_bench_p6_gaussian_noise_s1_cf"],
             metric_key="ndcg@20_cap2",
@@ -898,6 +1028,7 @@ def main(argv: list[str] | None = None) -> int:
             dpo_best_ckpt,
             ug1k_npz,
             ug_splits,
+            store_cache=store_cache,
             mode_metrics=model_reports["sft_dpo_best"]["ug1k"]["modes"]["s1_cf"],
             noise_mutant=mutants["dpo_ug1k_gaussian_noise_s1_cf"],
             metric_key="ndcg@20_peak",

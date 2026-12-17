@@ -30,6 +30,7 @@ from typing import Any
 import numpy as np
 import soundfile as sf
 import torch
+from torch.utils.data import DataLoader, Dataset
 from scipy import signal as sp_signal
 
 from eigenrhythm.bench.academic_suite import (
@@ -49,6 +50,15 @@ from eigenrhythm.bench.academic_suite import (
 from eigenrhythm.bench.bench_1k_p6 import (
     load_catalog_meta_and_genres,
     sample_stratified_1k_users,
+)
+from eigenrhythm.bench.eval_emb_cache import (
+    CACHE_SCHEMA_VERSION,
+    SharedEmbeddingStore,
+    _atomic_save_npz,
+    default_shared_emb_cache_dir,
+    file_sha256,
+    infer_arch_preset,
+    infer_model_head_set,
 )
 from eigenrhythm.bench.eval_harness import (
     CallableRankerPlugin,
@@ -416,6 +426,92 @@ def _decode_chunk_to_stft(
     return np.asarray(fe[0], dtype=np.float32), np.asarray(au[0], dtype=np.float32)
 
 
+def _resolve_amp_autocast_dtype(device: str | torch.device, amp_dtype: str) -> tuple[str | None, torch.dtype | None]:
+    """Resolve safe autocast `(device_type, dtype)` for CUDA/ROCm/XLA while preserving CPU FP32."""
+    dev_str = str(device).lower()
+    mode = str(amp_dtype or "bf16").lower()
+    if mode in ("none", "fp32", "float32", "off"):
+        return None, None
+    if dev_str.startswith("cuda"):
+        if mode in ("bf16", "bfloat16", "auto"):
+            bf16_ok = False
+            try:
+                bf16_ok = bool(torch.cuda.is_bf16_supported())
+            except Exception:
+                bf16_ok = False
+            if bf16_ok:
+                return "cuda", torch.bfloat16
+            if mode in ("bf16", "bfloat16"):
+                log.warning("bf16 autocast requested on CUDA/ROCm device without bf16 support; falling back to fp16")
+            return "cuda", torch.float16
+        if mode in ("fp16", "float16"):
+            return "cuda", torch.float16
+        raise ValueError(f"Unsupported amp_dtype={amp_dtype!r}")
+    if dev_str.startswith("xla"):
+        if mode in ("bf16", "bfloat16", "auto"):
+            return "xla", torch.bfloat16
+        if mode in ("fp16", "float16"):
+            return "xla", torch.float16
+        raise ValueError(f"Unsupported amp_dtype={amp_dtype!r}")
+    # Strictly keep CPU in FP32 so CPU/FP32 reference accuracy is never altered.
+    return None, None
+
+
+class _ChunkDecodeDataset(Dataset):
+    """Map-style dataset for parallel DataLoader audio decoding + pinned-memory prefetch."""
+
+    def __init__(
+        self,
+        flat_items: Sequence[tuple[int, int, Path]],
+        *,
+        decode_wav_only: bool,
+        short_pad_mode: str,
+        contiguous_energy_bands: bool,
+    ) -> None:
+        self._items = list(flat_items)
+        self._decode_wav_only = bool(decode_wav_only)
+        self._short_pad_mode = str(short_pad_mode)
+        self._contiguous_energy_bands = bool(contiguous_energy_bands)
+
+    def __len__(self) -> int:
+        return len(self._items)
+
+    def __getitem__(self, idx: int) -> tuple[int, int, np.ndarray, np.ndarray]:
+        ti, ci, p = self._items[idx]
+        if self._decode_wav_only:
+            wav = _decode_chunk_to_wav(p, short_pad_mode=self._short_pad_mode)
+            return ti, ci, wav, np.empty((0,), dtype=np.float32)
+        fe, au = _decode_chunk_to_stft(
+            p,
+            short_pad_mode=self._short_pad_mode,
+            contiguous_energy_bands=self._contiguous_energy_bands,
+        )
+        return ti, ci, fe, au
+
+
+def load_sqlite_catalog_keys_and_chunks(
+    sqlite_path: Path,
+    chunks_dir: Path,
+    *,
+    prefix: str,
+    n_chunks: int = 3,
+) -> tuple[list[str], list[list[Path]]]:
+    """Read ordered `ok` catalog track keys and chunk paths strictly read-only (`?mode=ro`)."""
+    con = sqlite3.connect(f"file:{Path(sqlite_path).resolve()}?mode=ro", uri=True)
+    try:
+        rows = con.execute(
+            "SELECT track_id FROM catalog_tracks WHERE chunk_status = 'ok' ORDER BY track_id"
+        ).fetchall()
+    finally:
+        con.close()
+    keys = [f"track:{int(r[0])}" for r in rows]
+    chunk_paths = [
+        [Path(chunks_dir) / f"{prefix}{int(r[0]):06d}_{c}.opus" for c in range(int(n_chunks))]
+        for r in rows
+    ]
+    return keys, chunk_paths
+
+
 def extract_catalog_embeddings_torch(
     model: EigenRhythmEncoderV1 | EncoderV2Base,
     keys: Sequence[str],
@@ -426,41 +522,54 @@ def extract_catalog_embeddings_torch(
     batch_size: int = 32,
     num_workers: int = 8,
     use_amp: bool = True,
+    amp_dtype: str = "bf16",
+    use_dataloader: bool = True,
+    pin_memory: bool | None = None,
     short_pad_mode: str = "tile",
     save_subtokens: bool = True,
+    storage_dtype: str = "float16",
 ) -> dict[str, np.ndarray]:
-    """Extract multi-head embeddings for a catalog directly using PyTorch on GPU/CPU."""
-    is_cuda = str(device).startswith("cuda")
+    """Extract multi-head embeddings for a catalog directly using PyTorch on GPU/TPU/CPU."""
+    if storage_dtype not in ("float16", "float32"):
+        raise ValueError(f"Unsupported storage_dtype={storage_dtype!r}; expected 'float16' or 'float32'")
+    out_np_dtype = np.float16 if storage_dtype == "float16" else np.float32
+    dev_str = str(device).lower()
+    is_cuda = dev_str.startswith("cuda")
+    is_xla = dev_str.startswith("xla")
+    is_accel = is_cuda or is_xla
     if is_cuda and getattr(torch.version, "hip", None):
         torch.backends.cudnn.enabled = False
+    amp_dev_type, amp_torch_dtype = (
+        _resolve_amp_autocast_dtype(device, amp_dtype) if use_amp else (None, None)
+    )
     n_tracks = len(keys)
     n_chunks = len(chunk_paths[0]) if n_tracks > 0 else 1
     is_v2 = isinstance(model, EncoderV2Base)
     model.eval()
     model.to(device)
 
-    cf_arr = np.zeros((n_tracks, n_chunks, int(model.cfg.cf_dim)), dtype=np.float16)
-    c2_arr = np.zeros((n_tracks, n_chunks, int(model.cfg.clap2_dim)), dtype=np.float16)
-    mu_arr = np.zeros((n_tracks, n_chunks, int(model.cfg.mulan_dim)), dtype=np.float16)
-    mert_arr = np.zeros((n_tracks, n_chunks, int(getattr(model.cfg, "mert_dim", 512))), dtype=np.float16) if is_v2 else None
+    cf_arr = np.zeros((n_tracks, n_chunks, int(model.cfg.cf_dim)), dtype=out_np_dtype)
+    c2_arr = np.zeros((n_tracks, n_chunks, int(model.cfg.clap2_dim)), dtype=out_np_dtype)
+    mu_arr = np.zeros((n_tracks, n_chunks, int(model.cfg.mulan_dim)), dtype=out_np_dtype)
+    mert_arr = np.zeros((n_tracks, n_chunks, int(getattr(model.cfg, "mert_dim", 512))), dtype=out_np_dtype) if is_v2 else None
     has_acoustic_mrl = is_v2 and bool(getattr(model.cfg, "with_acoustic_mrl_head", False))
     ac_mrl_arr = (
-        np.zeros((n_tracks, n_chunks, int(getattr(model.cfg, "acoustic_mrl_dim", 256))), dtype=np.float16)
+        np.zeros((n_tracks, n_chunks, int(getattr(model.cfg, "acoustic_mrl_dim", 256))), dtype=out_np_dtype)
         if has_acoustic_mrl
         else None
     )
-    mx_arr = np.zeros((n_tracks, n_chunks, int(model.cfg.compact_dim)), dtype=np.float16)
-    st_arr = np.zeros((n_tracks, n_chunks, 4, int(model.cfg.compact_dim)), dtype=np.float16)
-    sa_arr = np.zeros((n_tracks, n_chunks, 4), dtype=np.float16)
+    mx_arr = np.zeros((n_tracks, n_chunks, int(model.cfg.compact_dim)), dtype=out_np_dtype)
+    st_arr = np.zeros((n_tracks, n_chunks, 4, int(model.cfg.compact_dim)), dtype=out_np_dtype)
+    sa_arr = np.zeros((n_tracks, n_chunks, 4), dtype=out_np_dtype)
     mx_k_arr: np.ndarray | None = None
     st_k_std_arr = (
-        np.zeros((n_tracks, n_chunks, 4, int(model.cfg.compact_dim)), dtype=np.float16)
+        np.zeros((n_tracks, n_chunks, 4, int(model.cfg.compact_dim)), dtype=out_np_dtype)
         if save_subtokens
         else None
     )
     sa_k_arr: np.ndarray | None = None
-    dyn_arr = np.zeros((n_tracks, n_chunks, int(model.cfg.dynamics_dim)), dtype=np.float16)
-    trj_arr = np.zeros((n_tracks, n_chunks, int(model.cfg.trajectory_dim)), dtype=np.float16)
+    dyn_arr = np.zeros((n_tracks, n_chunks, int(model.cfg.dynamics_dim)), dtype=out_np_dtype)
+    trj_arr = np.zeros((n_tracks, n_chunks, int(model.cfg.trajectory_dim)), dtype=out_np_dtype)
 
     flat_items = [(ti, ci, chunk_paths[ti][ci]) for ti in range(n_tracks) for ci in range(n_chunks)]
     if flat_items:
@@ -478,60 +587,101 @@ def extract_catalog_embeddings_torch(
     label = out_npz.name if out_npz is not None else f"{n_tracks}x{n_chunks}"
 
     use_contiguous_bands = bool(getattr(model.cfg, "contiguous_energy_bands", False))
+    cuda_avail = bool(is_cuda and torch.cuda.is_available())
+    pin_mem = cuda_avail if pin_memory is None else bool(pin_memory and cuda_avail)
 
-    def _decode_wav_mode(p: Path) -> np.ndarray:
-        return _decode_chunk_to_wav(p, short_pad_mode=short_pad_mode)
-
-    def _decode_stft_mode(p: Path) -> tuple[np.ndarray, np.ndarray]:
-        return _decode_chunk_to_stft(
-            p,
-            short_pad_mode=short_pad_mode,
-            contiguous_energy_bands=use_contiguous_bands,
-        )
-
-    def _prep_batch_threaded(ex: ThreadPoolExecutor, batch_items: list[tuple[int, int, Path]]) -> tuple[np.ndarray, np.ndarray | None]:
-        paths = [p for _, _, p in batch_items]
-        if is_cuda:
-            wavs = list(ex.map(_decode_wav_mode, paths))
-            return np.stack(wavs, axis=0), None
-        res = list(ex.map(_decode_stft_mode, paths))
-        return np.stack([r[0] for r in res], axis=0), np.stack([r[1] for r in res], axis=0)
-
-    workers = max(1, int(num_workers)) if n_batches > 1 else 1
-    with torch.no_grad(), ThreadPoolExecutor(max_workers=workers) as decode_ex, ThreadPoolExecutor(max_workers=1) as prefetch_ex:
-        next_fut = (
-            prefetch_ex.submit(_prep_batch_threaded, decode_ex, batches[0])
-            if n_batches > 0
-            else None
-        )
-        done_chunks = 0
-        for bi_idx, batch in enumerate(batches):
-            assert next_fut is not None
-            arr0, arr1 = next_fut.result()
-            if bi_idx + 1 < n_batches:
-                next_fut = prefetch_ex.submit(_prep_batch_threaded, decode_ex, batches[bi_idx + 1])
-            else:
-                next_fut = None
-
-            if is_cuda:
-                wav_t = torch.from_numpy(arr0).to(device=device, dtype=torch.float32, non_blocking=True)
-                feats_t, aux_t = model.frontend(wav_t)
-                if use_amp:
-                    with torch.amp.autocast(device_type="cuda", dtype=torch.float16):
-                        out = model.forward_features(feats_t, aux_t, return_teacher=False)
-                    if any(
-                        isinstance(v, torch.Tensor) and not torch.isfinite(v).all().item()
-                        for v in out.values()
-                    ):
-                        log.warning("Non-finite fp16 output in batch %d/%d (%s); retrying in fp32", bi_idx + 1, n_batches, label)
-                        out = model.forward_features(feats_t, aux_t, return_teacher=False)
-                else:
+    def _run_forward(arr0_t: torch.Tensor, arr1_t: torch.Tensor | None, bi_idx: int) -> dict[str, Any]:
+        if is_accel:
+            wav_t = arr0_t.to(device=device, dtype=torch.float32, non_blocking=pin_mem)
+            feats_t, aux_t = model.frontend(wav_t)
+            if amp_dev_type is not None and amp_torch_dtype is not None:
+                with torch.amp.autocast(device_type=amp_dev_type, dtype=amp_torch_dtype):
                     out = model.forward_features(feats_t, aux_t, return_teacher=False)
-            else:
-                assert arr1 is not None
-                feats_t = torch.from_numpy(arr0).to(device=device, dtype=torch.float32)
-                aux_t = torch.from_numpy(arr1).to(device=device, dtype=torch.float32)
-                out = model.forward_features(feats_t, aux_t, return_teacher=False)
+                if any(
+                    isinstance(v, torch.Tensor) and not torch.isfinite(v).all().item()
+                    for v in out.values()
+                ):
+                    log.warning(
+                        "Non-finite %s output in batch %d/%d (%s); retrying in fp32",
+                        amp_torch_dtype, bi_idx + 1, n_batches, label,
+                    )
+                    out = model.forward_features(feats_t, aux_t, return_teacher=False)
+                return out
+            return model.forward_features(feats_t, aux_t, return_teacher=False)
+        assert arr1_t is not None
+        feats_t = arr0_t.to(device=device, dtype=torch.float32)
+        aux_t = arr1_t.to(device=device, dtype=torch.float32)
+        return model.forward_features(feats_t, aux_t, return_teacher=False)
+
+    def _iter_batches():
+        workers = max(1, int(num_workers)) if n_batches > 1 else 0
+        if use_dataloader and is_accel and n_batches > 1:
+            ds = _ChunkDecodeDataset(
+                flat_items,
+                decode_wav_only=True,
+                short_pad_mode=short_pad_mode,
+                contiguous_energy_bands=use_contiguous_bands,
+            )
+            dl_workers = min(workers, n_batches)
+            loader = DataLoader(
+                ds,
+                batch_size=bs,
+                shuffle=False,
+                num_workers=dl_workers,
+                pin_memory=pin_mem,
+                prefetch_factor=2 if dl_workers > 0 else None,
+            )
+            for bi_idx, (ti_t, ci_t, arr0_t, _) in enumerate(loader):
+                batch_meta = [(int(ti_t[i]), int(ci_t[i]), None) for i in range(len(ti_t))]
+                yield bi_idx, batch_meta, arr0_t, None
+            return
+
+        def _decode_wav_mode(p: Path) -> np.ndarray:
+            return _decode_chunk_to_wav(p, short_pad_mode=short_pad_mode)
+
+        def _decode_stft_mode(p: Path) -> tuple[np.ndarray, np.ndarray]:
+            return _decode_chunk_to_stft(
+                p,
+                short_pad_mode=short_pad_mode,
+                contiguous_energy_bands=use_contiguous_bands,
+            )
+
+        def _prep_batch_threaded(
+            ex: ThreadPoolExecutor, batch_items: list[tuple[int, int, Path]]
+        ) -> tuple[torch.Tensor, torch.Tensor | None]:
+            paths = [p for _, _, p in batch_items]
+            if is_accel:
+                wavs = list(ex.map(_decode_wav_mode, paths))
+                t0 = torch.from_numpy(np.stack(wavs, axis=0))
+                if pin_mem and hasattr(t0, "pin_memory"):
+                    t0 = t0.pin_memory()
+                return t0, None
+            res = list(ex.map(_decode_stft_mode, paths))
+            return (
+                torch.from_numpy(np.stack([r[0] for r in res], axis=0)),
+                torch.from_numpy(np.stack([r[1] for r in res], axis=0)),
+            )
+
+        t_workers = max(1, int(num_workers)) if n_batches > 1 else 1
+        with ThreadPoolExecutor(max_workers=t_workers) as decode_ex, ThreadPoolExecutor(max_workers=1) as prefetch_ex:
+            next_fut = (
+                prefetch_ex.submit(_prep_batch_threaded, decode_ex, batches[0])
+                if n_batches > 0
+                else None
+            )
+            for bi_idx, batch in enumerate(batches):
+                assert next_fut is not None
+                arr0_t, arr1_t = next_fut.result()
+                if bi_idx + 1 < n_batches:
+                    next_fut = prefetch_ex.submit(_prep_batch_threaded, decode_ex, batches[bi_idx + 1])
+                else:
+                    next_fut = None
+                yield bi_idx, batch, arr0_t, arr1_t
+
+    with torch.no_grad():
+        done_chunks = 0
+        for bi_idx, batch, arr0_t, arr1_t in _iter_batches():
+            out = _run_forward(arr0_t, arr1_t, bi_idx)
 
             for head_name, v in out.items():
                 if not isinstance(v, torch.Tensor):
@@ -560,8 +710,8 @@ def extract_catalog_embeddings_torch(
             sa_mean = sa_k.mean(axis=1)  # (B, 4)
             if save_subtokens and mx_k_arr is None:
                 k_actual = int(sc.shape[2])
-                mx_k_arr = np.zeros((n_tracks, n_chunks, k_actual, int(sc.shape[3])), dtype=np.float16)
-                sa_k_arr = np.zeros((n_tracks, n_chunks, int(sa_k.shape[1]), int(sa_k.shape[2])), dtype=np.float16)
+                mx_k_arr = np.zeros((n_tracks, n_chunks, k_actual, int(sc.shape[3])), dtype=out_np_dtype)
+                sa_k_arr = np.zeros((n_tracks, n_chunks, int(sa_k.shape[1]), int(sa_k.shape[2])), dtype=out_np_dtype)
             cf_np = out["cf_emb"].detach().cpu().float().numpy()
             c2_np = out["clap2_emb"].detach().cpu().float().numpy()
             mu_np = out["mulan_emb"].detach().cpu().float().numpy()
@@ -571,70 +721,70 @@ def extract_catalog_embeddings_torch(
             ac_mrl_np = out["acoustic_mrl_emb"].detach().cpu().float().numpy() if (has_acoustic_mrl and "acoustic_mrl_emb" in out) else None
 
             with np.errstate(over="ignore"):
-                cf_f16 = cf_np.astype(np.float16)
-                c2_f16 = c2_np.astype(np.float16)
-                mu_f16 = mu_np.astype(np.float16)
-                me_f16 = me_np.astype(np.float16) if (mert_arr is not None and me_np is not None) else None
-                ac_mrl_f16 = ac_mrl_np.astype(np.float16) if (ac_mrl_arr is not None and ac_mrl_np is not None) else None
-                mx_f16 = sc_mean[:, 0].astype(np.float16)
-                st_f16 = sc_mean[:, 1:].astype(np.float16)
-                sa_f16 = sa_mean.astype(np.float16)
-                mx_k_f16 = sc[:, 0].astype(np.float16) if mx_k_arr is not None else None
-                st_k_std_f16 = sc[:, 1:].std(axis=2).astype(np.float16) if st_k_std_arr is not None else None
-                sa_k_f16 = sa_k.astype(np.float16) if sa_k_arr is not None else None
-                dy_f16 = dy_np.astype(np.float16)
-                tj_f16 = tj_np.astype(np.float16)
+                cf_out = cf_np.astype(out_np_dtype)
+                c2_out = c2_np.astype(out_np_dtype)
+                mu_out = mu_np.astype(out_np_dtype)
+                me_out = me_np.astype(out_np_dtype) if (mert_arr is not None and me_np is not None) else None
+                ac_mrl_out = ac_mrl_np.astype(out_np_dtype) if (ac_mrl_arr is not None and ac_mrl_np is not None) else None
+                mx_out = sc_mean[:, 0].astype(out_np_dtype)
+                st_out = sc_mean[:, 1:].astype(out_np_dtype)
+                sa_out = sa_mean.astype(out_np_dtype)
+                mx_k_out = sc[:, 0].astype(out_np_dtype) if mx_k_arr is not None else None
+                st_k_std_out = sc[:, 1:].std(axis=2).astype(out_np_dtype) if st_k_std_arr is not None else None
+                sa_k_out = sa_k.astype(out_np_dtype) if sa_k_arr is not None else None
+                dy_out = dy_np.astype(out_np_dtype)
+                tj_out = tj_np.astype(out_np_dtype)
 
-            batch_f16_heads: list[tuple[str, np.ndarray]] = [
-                ("cf_emb", cf_f16),
-                ("clap2_emb", c2_f16),
-                ("mulan_emb", mu_f16),
-                ("stream_mix", mx_f16),
-                ("stream_stems", st_f16),
-                ("stem_active", sa_f16),
-                ("dynamics", dy_f16),
-                ("trajectory", tj_f16),
+            batch_out_heads: list[tuple[str, np.ndarray]] = [
+                ("cf_emb", cf_out),
+                ("clap2_emb", c2_out),
+                ("mulan_emb", mu_out),
+                ("stream_mix", mx_out),
+                ("stream_stems", st_out),
+                ("stem_active", sa_out),
+                ("dynamics", dy_out),
+                ("trajectory", tj_out),
             ]
-            if mx_k_f16 is not None:
-                batch_f16_heads.append(("stream_mix_k", mx_k_f16))
-            if st_k_std_f16 is not None:
-                batch_f16_heads.append(("stream_stems_k_std", st_k_std_f16))
-            if sa_k_f16 is not None:
-                batch_f16_heads.append(("stem_active_k", sa_k_f16))
-            if me_f16 is not None:
-                batch_f16_heads.append(("mert_emb", me_f16))
-            if ac_mrl_f16 is not None:
-                batch_f16_heads.append(("acoustic_mrl_emb", ac_mrl_f16))
-            for head_name, arr_f16 in batch_f16_heads:
-                if not np.isfinite(arr_f16).all():
-                    bad_bi = np.where(~np.isfinite(arr_f16.reshape(len(batch), -1)).all(axis=1))[0]
+            if mx_k_out is not None:
+                batch_out_heads.append(("stream_mix_k", mx_k_out))
+            if st_k_std_out is not None:
+                batch_out_heads.append(("stream_stems_k_std", st_k_std_out))
+            if sa_k_out is not None:
+                batch_out_heads.append(("stem_active_k", sa_k_out))
+            if me_out is not None:
+                batch_out_heads.append(("mert_emb", me_out))
+            if ac_mrl_out is not None:
+                batch_out_heads.append(("acoustic_mrl_emb", ac_mrl_out))
+            for head_name, arr_out in batch_out_heads:
+                if not np.isfinite(arr_out).all():
+                    bad_bi = np.where(~np.isfinite(arr_out.reshape(len(batch), -1)).all(axis=1))[0]
                     bad_tracks = list(dict.fromkeys(str(keys[batch[int(bi)][0]]) for bi in bad_bi))
                     shown = bad_tracks[:10]
                     suffix = f" (+{len(bad_tracks) - 10} more)" if len(bad_tracks) > 10 else ""
                     raise RuntimeError(
-                        f"Non-finite float16 embedding in head '{head_name}' after float16 cast "
+                        f"Non-finite {storage_dtype} embedding in head '{head_name}' after cast "
                         f"({label}, batch {bi_idx + 1}/{n_batches}); offending track IDs: {shown}{suffix}"
                     )
 
             for bi, (ti, ci, _) in enumerate(batch):
-                cf_arr[ti, ci] = cf_f16[bi]
-                c2_arr[ti, ci] = c2_f16[bi]
-                mu_arr[ti, ci] = mu_f16[bi]
-                if mert_arr is not None and me_f16 is not None:
-                    mert_arr[ti, ci] = me_f16[bi]
-                if ac_mrl_arr is not None and ac_mrl_f16 is not None:
-                    ac_mrl_arr[ti, ci] = ac_mrl_f16[bi]
-                mx_arr[ti, ci] = mx_f16[bi]
-                st_arr[ti, ci] = st_f16[bi]
-                sa_arr[ti, ci] = sa_f16[bi]
-                if mx_k_arr is not None and mx_k_f16 is not None:
-                    mx_k_arr[ti, ci] = mx_k_f16[bi]
-                if st_k_std_arr is not None and st_k_std_f16 is not None:
-                    st_k_std_arr[ti, ci] = st_k_std_f16[bi]
-                if sa_k_arr is not None and sa_k_f16 is not None:
-                    sa_k_arr[ti, ci] = sa_k_f16[bi]
-                dyn_arr[ti, ci] = dy_f16[bi]
-                trj_arr[ti, ci] = tj_f16[bi]
+                cf_arr[ti, ci] = cf_out[bi]
+                c2_arr[ti, ci] = c2_out[bi]
+                mu_arr[ti, ci] = mu_out[bi]
+                if mert_arr is not None and me_out is not None:
+                    mert_arr[ti, ci] = me_out[bi]
+                if ac_mrl_arr is not None and ac_mrl_out is not None:
+                    ac_mrl_arr[ti, ci] = ac_mrl_out[bi]
+                mx_arr[ti, ci] = mx_out[bi]
+                st_arr[ti, ci] = st_out[bi]
+                sa_arr[ti, ci] = sa_out[bi]
+                if mx_k_arr is not None and mx_k_out is not None:
+                    mx_k_arr[ti, ci] = mx_k_out[bi]
+                if st_k_std_arr is not None and st_k_std_out is not None:
+                    st_k_std_arr[ti, ci] = st_k_std_out[bi]
+                if sa_k_arr is not None and sa_k_out is not None:
+                    sa_k_arr[ti, ci] = sa_k_out[bi]
+                dyn_arr[ti, ci] = dy_out[bi]
+                trj_arr[ti, ci] = tj_out[bi]
             done_chunks += len(batch)
             if (bi_idx + 1) % log_every == 0 or (bi_idx + 1) == n_batches:
                 el = max(time.perf_counter() - t_start, 1e-6)
@@ -662,6 +812,8 @@ def extract_catalog_embeddings_torch(
                 "n_chunks": n_chunks,
                 "short_pad_mode": short_pad_mode,
                 "save_subtokens": bool(save_subtokens),
+                "storage_dtype": storage_dtype,
+                "amp_dtype": amp_dtype if amp_dev_type is not None else "fp32",
                 "trajectory_delta_enabled": bool(getattr(model, "trajectory_delta_enabled", True)),
             }).encode("utf-8"),
             dtype=np.uint8,
@@ -687,9 +839,74 @@ def extract_catalog_embeddings_torch(
                 f"offending track IDs: {bad_tracks}{suffix}"
             )
     if out_npz is not None:
-        out_npz.parent.mkdir(parents=True, exist_ok=True)
-        np.savez(out_npz, **payload)
+        _atomic_save_npz(Path(out_npz), payload)
     return payload
+
+
+def extract_or_load_catalog_embeddings_torch(
+    model: EigenRhythmEncoderV1 | EncoderV2Base,
+    keys: Sequence[str],
+    chunk_paths: Sequence[Sequence[Path]],
+    *,
+    ckpt_path: str | Path,
+    catalog_id: str,
+    emb_cache_dir: str | Path,
+    model_meta: dict[str, Any] | None = None,
+    use_ema: bool = True,
+    strip_untrained_trajectory_delta: bool = True,
+    short_pad_mode: str = "tile",
+    save_subtokens: bool = True,
+    storage_dtype: str = "float16",
+    device: str | torch.device = "cpu",
+    batch_size: int = 32,
+    num_workers: int = 8,
+    use_amp: bool = True,
+    amp_dtype: str = "bf16",
+    use_dataloader: bool = True,
+    use_emb_cache: bool = True,
+    fallback_out_npz: Path | None = None,
+    ckpt_sha256_override: str | None = None,
+) -> tuple[dict[str, np.ndarray], Path | None, bool]:
+    """Single canonical entry point for cached catalog embedding extraction across all eval runners."""
+    store = SharedEmbeddingStore(emb_cache_dir)
+    ckpt_digest = ckpt_sha256_override or file_sha256(ckpt_path)
+    arch_preset = infer_arch_preset(model, model_meta)
+    head_set = infer_model_head_set(model, save_subtokens=save_subtokens, with_teacher_heads=False)
+
+    def _run_extract() -> dict[str, np.ndarray]:
+        return extract_catalog_embeddings_torch(
+            model,
+            keys,
+            chunk_paths,
+            out_npz=None,
+            device=device,
+            batch_size=batch_size,
+            num_workers=num_workers,
+            use_amp=use_amp,
+            amp_dtype=amp_dtype,
+            use_dataloader=use_dataloader,
+            short_pad_mode=short_pad_mode,
+            save_subtokens=save_subtokens,
+            storage_dtype=storage_dtype,
+        )
+
+    return store.get_or_extract(
+        ckpt_sha256=ckpt_digest,
+        catalog_id=catalog_id,
+        keys=keys,
+        chunk_paths=chunk_paths,
+        arch_preset=arch_preset,
+        head_set=head_set,
+        short_pad_mode=short_pad_mode,
+        use_ema=use_ema,
+        strip_untrained_trajectory=strip_untrained_trajectory_delta,
+        extract_fn=_run_extract,
+        key_field="keys",
+        storage_dtype=storage_dtype,
+        cache_schema_version=CACHE_SCHEMA_VERSION,
+        enabled=use_emb_cache,
+        out_npz_if_disabled=fallback_out_npz,
+    )
 
 
 def build_encoder_views(
@@ -2036,11 +2253,14 @@ def run_encoder_v2_eval_suite(
     device: str = "cpu",
     seed: int = 7,
     merge_existing: bool = False,
+    emb_cache_dir: Path | None = None,
+    use_emb_cache: bool = True,
 ) -> dict[str, Any]:
     """Run the unified honest evaluation suite and emit JSON + markdown reports."""
     if str(device).startswith("cuda") and getattr(torch.version, "hip", None):
         torch.backends.cudnn.enabled = False
     out_dir.mkdir(parents=True, exist_ok=True)
+    resolved_emb_cache_dir = Path(emb_cache_dir) if emb_cache_dir is not None else default_shared_emb_cache_dir(data_root)
     t0 = time.perf_counter()
     json_path = out_dir / f"{model_name}_eval_suite.json"
     md_path = out_dir / f"{model_name}_eval_suite.md"
@@ -2058,6 +2278,8 @@ def run_encoder_v2_eval_suite(
         "eval_flags": {
             "use_ema": bool(use_ema),
             "strip_untrained_trajectory_delta": bool(strip_untrained_trajectory_delta),
+            "use_emb_cache": bool(use_emb_cache),
+            "emb_cache_dir": str(resolved_emb_cache_dir) if use_emb_cache else None,
         },
         "non_forgetting": report.get("non_forgetting"),
         "encoder_neural_health": report.get("encoder_neural_health"),

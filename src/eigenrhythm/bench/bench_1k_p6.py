@@ -852,6 +852,344 @@ def evaluate_model_1k(
     return summary, pu
 
 
+def _build_1k_summary_from_pu(
+    pu: dict[str, np.ndarray],
+    top20_counts: np.ndarray,
+    *,
+    M_u: int,
+    N: int,
+    max_per_artist: int | None,
+    has_r6: bool,
+    n_boot: int,
+    seed: int,
+) -> dict:
+    covered_tracks = int((top20_counts > 0).sum())
+    summary = {
+        "n_users": int(M_u),
+        "max_per_artist": max_per_artist,
+        "cold_unseen_artist": {
+            k: bootstrap_ci(pu[k], n_boot=n_boot, seed=seed)
+            for k in (
+                "ndcg@20", "roc_auc", "pr_auc", "mrr",
+                "hit@5", "hit@10", "hit@20",
+                "recall@20", "recall@50", "recall@100",
+            )
+        },
+        "sticky_p3": {
+            "ndcg@20": bootstrap_ci(pu["sticky_ndcg@20"], n_boot=n_boot, seed=seed),
+            "roc_auc": bootstrap_ci(pu["sticky_roc_auc"], n_boot=n_boot, seed=seed),
+            "pr_auc": bootstrap_ci(pu["sticky_pr_auc"], n_boot=n_boot, seed=seed),
+        },
+        "ips_cold": {
+            "ndcg@20": bootstrap_ci(pu["ips_cold_ndcg@20"], n_boot=n_boot, seed=seed),
+        },
+        "long_tail": {
+            "ndcg@20": bootstrap_ci(pu["long_tail_ndcg@20"], n_boot=n_boot, seed=seed),
+        },
+        "diversity_and_catalog": {
+            "unique_artists@20": bootstrap_ci(pu["unique_artists@20"], n_boot=n_boot, seed=seed),
+            "ild@20": bootstrap_ci(pu["ild@20"], n_boot=n_boot, seed=seed),
+            "novelty@20": bootstrap_ci(pu["novelty@20"], n_boot=n_boot, seed=seed),
+            "genre_calibration_kl@20": bootstrap_ci(pu["genre_kl@20"], n_boot=n_boot, seed=seed),
+            "cluster_calibration_kl@20": bootstrap_ci(pu["cluster_kl@20"], n_boot=n_boot, seed=seed),
+            "catalog_coverage@20_pct": round(100.0 * covered_tracks / float(N), 3),
+            "catalog_coverage@20_tracks": covered_tracks,
+            "catalog_total_tracks": int(N),
+            "gini@20": round(gini_coefficient(top20_counts), 5),
+        },
+    }
+    if has_r6:
+        summary["zero_play_r6"] = {
+            "ndcg@20": bootstrap_ci(pu["r6_ndcg@20"], n_boot=n_boot, seed=seed),
+            "roc_auc": bootstrap_ci(pu["r6_roc_auc"], n_boot=n_boot, seed=seed),
+            "pr_auc": bootstrap_ci(pu["r6_pr_auc"], n_boot=n_boot, seed=seed),
+            "recall@50": bootstrap_ci(pu["r6_recall@50"], n_boot=n_boot, seed=seed),
+        }
+    return summary
+
+
+def evaluate_model_1k_multi_cap(
+    eval_users: list[dict],
+    cold_scores: np.ndarray,
+    r6_scores: np.ndarray | None,
+    *,
+    max_per_artist_list: list[int | None] | tuple[int | None, ...],
+    track_artist_id: np.ndarray,
+    neutral_emb: np.ndarray,
+    train_user_pop: np.ndarray,
+    train_play_sum: np.ndarray,
+    n_train_users: int,
+    long_tail_mask: np.ndarray,
+    held_r6_indices: np.ndarray,
+    cluster_ids: np.ndarray,
+    user_cluster_dists: list[np.ndarray],
+    track_genre_probs: np.ndarray,
+    user_genre_dists: list[np.ndarray],
+    tiebreak_zeros: bool = False,
+    subset_indices: np.ndarray | None = None,
+    extra_subset_indices: np.ndarray | None = None,
+    n_boot: int = 1000,
+    seed: int = 7,
+) -> tuple[dict[int | None, tuple[dict, dict[str, np.ndarray]]], dict[int | None, tuple[dict, dict[str, np.ndarray]]]]:
+    """Single-sort multi-cap `evaluate_model_1k` with optional zero-extra-sort subset summary.
+
+    Shares ONE descending sort per user across all `max_per_artist` caps (and derives
+    `extra_subset_indices`, e.g., the 300-user commercial subset, in the same pass) with
+    `<= 1e-6` parity against calling `evaluate_model_1k` separately per cap/subset.
+    """
+    from eigenrhythm.bench.eval_fast_scoring import capped_top_k_from_sorted
+
+    N = len(track_artist_id)
+    arts = track_artist_id
+    u_indices = np.arange(len(eval_users), dtype=np.int64) if subset_indices is None else np.asarray(subset_indices, dtype=np.int64)
+    M_u = len(u_indices)
+    caps = list(dict.fromkeys(max_per_artist_list))
+
+    def _new_pu(m_len: int) -> dict[str, np.ndarray]:
+        return {
+            "ndcg@20": np.zeros(m_len, dtype=np.float64),
+            "roc_auc": np.zeros(m_len, dtype=np.float64),
+            "pr_auc": np.zeros(m_len, dtype=np.float64),
+            "mrr": np.zeros(m_len, dtype=np.float64),
+            "hit@5": np.zeros(m_len, dtype=np.float64),
+            "hit@10": np.zeros(m_len, dtype=np.float64),
+            "hit@20": np.zeros(m_len, dtype=np.float64),
+            "recall@20": np.zeros(m_len, dtype=np.float64),
+            "recall@50": np.zeros(m_len, dtype=np.float64),
+            "recall@100": np.zeros(m_len, dtype=np.float64),
+            "ips_cold_ndcg@20": np.zeros(m_len, dtype=np.float64),
+            "unique_artists@20": np.zeros(m_len, dtype=np.float64),
+            "ild@20": np.zeros(m_len, dtype=np.float64),
+            "novelty@20": np.zeros(m_len, dtype=np.float64),
+            "genre_kl@20": np.zeros(m_len, dtype=np.float64),
+            "cluster_kl@20": np.zeros(m_len, dtype=np.float64),
+            "sticky_ndcg@20": np.full(m_len, np.nan, dtype=np.float64),
+            "sticky_roc_auc": np.full(m_len, np.nan, dtype=np.float64),
+            "sticky_pr_auc": np.full(m_len, np.nan, dtype=np.float64),
+            "long_tail_ndcg@20": np.full(m_len, np.nan, dtype=np.float64),
+            "r6_ndcg@20": np.full(m_len, np.nan, dtype=np.float64),
+            "r6_roc_auc": np.full(m_len, np.nan, dtype=np.float64),
+            "r6_pr_auc": np.full(m_len, np.nan, dtype=np.float64),
+            "r6_recall@50": np.full(m_len, np.nan, dtype=np.float64),
+        }
+
+    pu_by_cap = {cap: _new_pu(M_u) for cap in caps}
+    top20_by_cap = {cap: np.zeros(N, dtype=np.int64) for cap in caps}
+
+    extra_pos_map: dict[int, int] = {}
+    pu_extra_by_cap: dict[int | None, dict[str, np.ndarray]] | None = None
+    top20_extra_by_cap: dict[int | None, np.ndarray] | None = None
+    if extra_subset_indices is not None:
+        ext_idx = np.asarray(extra_subset_indices, dtype=np.int64)
+        extra_pos_map = {int(ui): pos for pos, ui in enumerate(ext_idx)}
+        pu_extra_by_cap = {cap: _new_pu(len(ext_idx)) for cap in caps}
+        top20_extra_by_cap = {cap: np.zeros(N, dtype=np.int64) for cap in caps}
+
+    n_clusters = int(cluster_ids.max()) + 1
+    has_neg_art = bool(N > 0 and int(arts.min()) < 0)
+    n_art_max = max(int(arts.max()), 0) + 1 if N > 0 else 0
+    seen_art_mask = np.zeros(n_art_max, dtype=bool)
+    pos_full = np.zeros(N, dtype=bool)
+    st_full = np.zeros(N, dtype=bool)
+    r6_full = np.zeros(N, dtype=bool)
+    neg_log2_pop = -np.log2((train_user_pop.astype(np.float64) + 1.0) / (float(n_train_users) + 1.0))
+
+    for pos_i, ui in enumerate(u_indices):
+        ui_int = int(ui)
+        ext_pos = extra_pos_map.get(ui_int)
+        u = eval_users[ui_int]
+        tgts = u["c_test_tracks"]
+        sc = cold_scores[ui_int]
+        seen_arr = np.fromiter(u["c_seen_artists"], dtype=np.int64, count=len(u["c_seen_artists"]))
+        if len(seen_arr) > 0:
+            if has_neg_art:
+                cand = np.flatnonzero(~np.isin(arts, seen_arr))
+            else:
+                valid_seen = seen_arr[(seen_arr >= 0) & (seen_arr < n_art_max)]
+                if len(valid_seen) > 0:
+                    seen_art_mask[valid_seen] = True
+                    cand = np.flatnonzero(~seen_art_mask[arts])
+                    seen_art_mask[valid_seen] = False
+                else:
+                    cand = np.arange(N, dtype=np.int64)
+        else:
+            cand = np.arange(N, dtype=np.int64)
+
+        tgt_arr = np.fromiter(tgts, dtype=np.int64, count=len(tgts))
+        pos_full[tgt_arr] = True
+        pos_m = pos_full[cand]
+        pos_full[tgt_arr] = False
+
+        cand_sc = np.asarray(sc[cand], dtype=np.float64)
+        if cand_sc.size > 0 and not np.all(np.isfinite(cand_sc)):
+            raise ValueError(f"evaluate_model_1k_multi_cap received non-finite cold_scores for user {ui_int}")
+        ord_c = np.argsort(-cand_sc, kind="mergesort")
+        s_desc = cand_sc[ord_c]
+        dist_c = np.flatnonzero(s_desc[1:] != s_desc[:-1])
+        sorted_cand = cand[ord_c]
+        pos_sorted = pos_m[ord_c]
+
+        auc_c = roc_auc_from_sorted_desc(s_desc, pos_sorted, distinct_desc=dist_c)
+        pr_c = average_precision_from_sorted_desc(s_desc, pos_sorted, distinct_desc=dist_c)
+
+        st_tgts = u["c_sticky_test_tracks"]
+        if st_tgts:
+            st_arr = np.fromiter(st_tgts, dtype=np.int64, count=len(st_tgts))
+            st_full[st_arr] = True
+            st_sorted = st_full[cand][ord_c]
+            st_full[st_arr] = False
+            st_auc = roc_auc_from_sorted_desc(s_desc, st_sorted, distinct_desc=dist_c)
+            st_pr = average_precision_from_sorted_desc(s_desc, st_sorted, distinct_desc=dist_c)
+        else:
+            st_auc = np.nan
+            st_pr = np.nan
+
+        lt_tgts = {t for t in tgts if long_tail_mask[t]}
+        sorted_lt = sorted_cand[long_tail_mask[sorted_cand]] if lt_tgts else None
+        lt_cand = cand[long_tail_mask[cand]] if (lt_tgts and tiebreak_zeros) else None
+
+        # Precompute R6 single sort + tiebreak once per user across all caps
+        has_r6_u = r6_scores is not None and bool(u["r6_test_tracks"])
+        if has_r6_u:
+            r6_tgts = u["r6_test_tracks"]
+            sc_r = r6_scores[ui_int]
+            r6_arr = np.fromiter(r6_tgts, dtype=np.int64, count=len(r6_tgts))
+            r6_full[r6_arr] = True
+            r6_pos = r6_full[held_r6_indices]
+            r6_full[r6_arr] = False
+            r6_sc = np.asarray(sc_r[held_r6_indices], dtype=np.float64)
+            if r6_sc.size > 0 and not np.all(np.isfinite(r6_sc)):
+                raise ValueError(f"evaluate_model_1k_multi_cap received non-finite r6_scores for user {ui_int}")
+            ord_r = np.argsort(-r6_sc, kind="quicksort")
+            sr_desc = r6_sc[ord_r]
+            dist_r = np.flatnonzero(sr_desc[1:] != sr_desc[:-1])
+            r6_sorted = r6_pos[ord_r]
+            r6_auc = roc_auc_from_sorted_desc(sr_desc, r6_sorted, distinct_desc=dist_r)
+            r6_pr = average_precision_from_sorted_desc(sr_desc, r6_sorted, distinct_desc=dist_r)
+            r6_full_tb = rank_subset_tiebreak(sc_r, held_r6_indices, top_k=len(held_r6_indices), seed=seed + ui_int * 43)
+        else:
+            r6_tgts = set()
+            r6_auc = np.nan
+            r6_pr = np.nan
+            r6_full_tb = None
+
+        for cap in caps:
+            if tiebreak_zeros:
+                if cap is not None and cap > 0:
+                    top100 = fast_rank_subset_artist_capped(
+                        sc, cand, arts, top_k=100, max_per_artist=cap, tiebreak_zeros=True, seed=seed + ui_int * 31
+                    )
+                else:
+                    top100 = rank_subset_tiebreak(sc, cand, top_k=100, seed=seed + ui_int * 31)
+            else:
+                top100 = capped_top_k_from_sorted(sorted_cand, arts, top_k=100, max_per_artist=cap)
+
+            top20 = top100[:20]
+            rm = rank_metrics_from_top(top100, tgts, k_ndcg=20, k_rec=50)
+            h5 = 1.0 if any(int(x) in tgts for x in top100[:5]) else 0.0
+            h10 = 1.0 if any(int(x) in tgts for x in top100[:10]) else 0.0
+            h20 = 1.0 if any(int(x) in tgts for x in top20) else 0.0
+            r20 = sum(1 for x in top20 if int(x) in tgts) / len(tgts)
+            r100 = sum(1 for x in top100 if int(x) in tgts) / len(tgts)
+            ips_v = ips_debiased_ndcg_at_k(top100, tgts, train_play_sum, k=20)
+            ua, ild = compute_top_k_diversity(top20, arts, neutral_emb, k=20)
+            nov_v = float(np.mean(neg_log2_pop[top20]))
+            q_gen = track_genre_probs[top20].mean(axis=0).astype(np.float64)
+            q_gen /= max(q_gen.sum(), 1e-12)
+            gkl = _calibration_kl(user_genre_dists[ui_int], q_gen)
+            q_cl = np.bincount(cluster_ids[top20], minlength=n_clusters).astype(np.float64)
+            q_cl /= max(len(top20), 1)
+            ckl = _calibration_kl(user_cluster_dists[ui_int], q_cl)
+
+            st_ndcg = rank_metrics_from_top(top100, st_tgts, k_ndcg=20, k_rec=50)["ndcg"] if st_tgts else np.nan
+            if lt_tgts:
+                if tiebreak_zeros:
+                    assert lt_cand is not None
+                    if cap is not None and cap > 0:
+                        top_lt = fast_rank_subset_artist_capped(
+                            sc, lt_cand, arts, top_k=20, max_per_artist=cap, tiebreak_zeros=True, seed=seed + ui_int * 37
+                        )
+                    else:
+                        top_lt = rank_subset_tiebreak(sc, lt_cand, top_k=20, seed=seed + ui_int * 37)
+                else:
+                    assert sorted_lt is not None
+                    top_lt = capped_top_k_from_sorted(sorted_lt, arts, top_k=20, max_per_artist=cap)
+                lt_ndcg = rank_metrics_from_top(top_lt, lt_tgts, k_ndcg=20, k_rec=20)["ndcg"]
+            else:
+                lt_ndcg = np.nan
+
+            if has_r6_u:
+                assert r6_full_tb is not None
+                top_r = capped_top_k_from_sorted(r6_full_tb, arts, top_k=50, max_per_artist=cap)
+                rm_r = rank_metrics_from_top(top_r, r6_tgts, k_ndcg=20, k_rec=50)
+                r6_ndcg_v = rm_r["ndcg"]
+                r6_rec_v = rm_r["recall"]
+            else:
+                r6_ndcg_v = np.nan
+                r6_rec_v = np.nan
+
+            slots: list[tuple[dict[str, np.ndarray], np.ndarray, int]] = [(pu_by_cap[cap], top20_by_cap[cap], pos_i)]
+            if pu_extra_by_cap is not None and top20_extra_by_cap is not None and ext_pos is not None:
+                slots.append((pu_extra_by_cap[cap], top20_extra_by_cap[cap], ext_pos))
+
+            for pu_t, t20_t, slot_i in slots:
+                np.add.at(t20_t, top20, 1)
+                pu_t["ndcg@20"][slot_i] = rm["ndcg"]
+                pu_t["mrr"][slot_i] = rm["mrr"]
+                pu_t["roc_auc"][slot_i] = auc_c
+                pu_t["pr_auc"][slot_i] = pr_c
+                pu_t["hit@5"][slot_i] = h5
+                pu_t["hit@10"][slot_i] = h10
+                pu_t["hit@20"][slot_i] = h20
+                pu_t["recall@20"][slot_i] = r20
+                pu_t["recall@50"][slot_i] = rm["recall"]
+                pu_t["recall@100"][slot_i] = r100
+                pu_t["ips_cold_ndcg@20"][slot_i] = ips_v
+                pu_t["unique_artists@20"][slot_i] = ua
+                pu_t["ild@20"][slot_i] = ild
+                pu_t["novelty@20"][slot_i] = nov_v
+                pu_t["genre_kl@20"][slot_i] = gkl
+                pu_t["cluster_kl@20"][slot_i] = ckl
+                if st_tgts:
+                    pu_t["sticky_ndcg@20"][slot_i] = st_ndcg
+                    pu_t["sticky_roc_auc"][slot_i] = st_auc
+                    pu_t["sticky_pr_auc"][slot_i] = st_pr
+                if lt_tgts:
+                    pu_t["long_tail_ndcg@20"][slot_i] = lt_ndcg
+                if has_r6_u:
+                    pu_t["r6_ndcg@20"][slot_i] = r6_ndcg_v
+                    pu_t["r6_recall@50"][slot_i] = r6_rec_v
+                    pu_t["r6_roc_auc"][slot_i] = r6_auc
+                    pu_t["r6_pr_auc"][slot_i] = r6_pr
+
+    main_res = {
+        cap: (
+            _build_1k_summary_from_pu(
+                pu_by_cap[cap], top20_by_cap[cap], M_u=M_u, N=N, max_per_artist=cap,
+                has_r6=(r6_scores is not None), n_boot=n_boot, seed=seed,
+            ),
+            pu_by_cap[cap],
+        )
+        for cap in caps
+    }
+    extra_res = (
+        {
+            cap: (
+                _build_1k_summary_from_pu(
+                    pu_extra_by_cap[cap], top20_extra_by_cap[cap],
+                    M_u=len(extra_subset_indices), N=N, max_per_artist=cap,
+                    has_r6=(r6_scores is not None), n_boot=n_boot, seed=seed,
+                ),
+                pu_extra_by_cap[cap],
+            )
+            for cap in caps
+        }
+        if (pu_extra_by_cap is not None and top20_extra_by_cap is not None and extra_subset_indices is not None)
+        else {}
+    )
+    return main_res, extra_res
+
+
 def compute_win_rates(
     pu_a: dict[str, np.ndarray],
     pu_b: dict[str, np.ndarray],
