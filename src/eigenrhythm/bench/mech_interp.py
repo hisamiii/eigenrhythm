@@ -1031,18 +1031,28 @@ def run_mech_interp_suite(
 
     # --- Pillar 2: Layer-wise Linear CKA & Probes across Trunk Depth ---
     log.info("Pillar 2: Extracting trunk layer representations for CKA & depth probes (%d tracks)...", cka_n_tracks)
+    model_main, meta_main = load_encoder_checkpoint(ckpt_path, device=device, with_teacher_heads=False)
+    use_contiguous_bands = bool(
+        getattr(
+            getattr(model_main, "cfg", None),
+            "contiguous_energy_bands",
+            getattr(getattr(model_main, "frontend", None), "contiguous_energy_bands", False),
+        )
+    )
     rng = np.random.default_rng(int(seed) + 101)
     n_sub = min(int(cka_n_tracks), len(keys))
     sub_idx = np.sort(rng.choice(len(keys), size=n_sub, replace=False))
     chunks_dir = bdir / "chunks"
+    chunk_paths: list[Path] = []
     feats_list, aux_list = [], []
     n_found = 0
     for ti in sub_idx:
         # Use middle chunk (chunk 1) for canonical 15s representation
         p = _resolve_chunk_path(chunks_dir, keys[int(ti)], chunk_idx=1, prefix="b")
+        chunk_paths.append(p)
         if p.exists():
             n_found += 1
-        fe, au = _decode_chunk_to_stft(p)
+        fe, au = _decode_chunk_to_stft(p, contiguous_energy_bands=use_contiguous_bands)
         feats_list.append(fe)
         aux_list.append(au)
     if n_found < int(0.95 * n_sub):
@@ -1053,14 +1063,27 @@ def run_mech_interp_suite(
     feats_sub = np.stack(feats_list, axis=0)
     aux_sub = np.stack(aux_list, axis=0)
 
-    model_main, meta_main = load_encoder_checkpoint(ckpt_path, device=device, with_teacher_heads=False)
     layer_names, layer_reps = extract_trunk_layer_representations(model_main, feats_sub, device=device, batch_size=32)
     learned_layer_weights = model_main.get_layer_weights()
 
     other_reps = None
     if stage1_ckpt_path is not None and stage1_ckpt_path.exists():
         m_s1, _ = load_encoder_checkpoint(stage1_ckpt_path, device=device, with_teacher_heads=False)
-        _, other_reps = extract_trunk_layer_representations(m_s1, feats_sub, device=device, batch_size=32)
+        s1_contiguous_bands = bool(
+            getattr(
+                getattr(m_s1, "cfg", None),
+                "contiguous_energy_bands",
+                getattr(getattr(m_s1, "frontend", None), "contiguous_energy_bands", False),
+            )
+        )
+        if s1_contiguous_bands == use_contiguous_bands:
+            feats_s1 = feats_sub
+        else:
+            feats_s1 = np.stack(
+                [_decode_chunk_to_stft(p, contiguous_energy_bands=s1_contiguous_bands)[0] for p in chunk_paths],
+                axis=0,
+            )
+        _, other_reps = extract_trunk_layer_representations(m_s1, feats_s1, device=device, batch_size=32)
         del m_s1
 
     cka_report = compute_layerwise_cka_matrix(layer_reps, other_layer_reps=other_reps)

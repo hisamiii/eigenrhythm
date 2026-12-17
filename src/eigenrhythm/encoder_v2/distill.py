@@ -323,6 +323,9 @@ class TeacherZCAWhitener:
         fin: np.ndarray,
         prefix_shape: tuple[int, ...],
         loud_flat: np.ndarray | None,
+        *,
+        norm_flat: np.ndarray | None = None,
+        subtract_non_norm_only: bool = False,
     ) -> tuple[dict[str, np.ndarray], dict[str, float]]:
         D = int(safe.shape[-1])
         valid_idx = np.nonzero(fin)[0]
@@ -334,7 +337,7 @@ class TeacherZCAWhitener:
                 "loud_b": np.zeros((D,), dtype=np.float32),
                 "zca_mat": np.eye(D, dtype=np.float32) if self.mode == "zca" else np.zeros((0, 0), dtype=np.float32),
             }
-            return st, {"n_valid": float(valid_idx.size), "loudness_removed": 0.0}
+            return st, {"n_valid": float(valid_idx.size), "loudness_removed": 0.0, "loudness_fit_n": 0.0}
 
         if valid_idx.size > self.max_fit_samples:
             pos = _deterministic_stratified_subsample_positions(
@@ -349,15 +352,23 @@ class TeacherZCAWhitener:
         loud_w = np.zeros((D,), dtype=np.float64)
         loud_b = np.zeros((D,), dtype=np.float64)
         loud_removed = 0.0
+        loud_fit_n = 0.0
         if self.remove_loudness_pc and loud_flat is not None:
             l_sub = loud_flat[valid_idx]
             l_fin = np.isfinite(l_sub)
-            if int(l_fin.sum()) >= 4:
-                l_ok = l_sub[l_fin]
+            non_norm_sub: np.ndarray | None = None
+            if norm_flat is not None:
+                non_norm_sub = ~norm_flat[valid_idx]
+                l_fit_mask = l_fin & non_norm_sub
+            else:
+                l_fit_mask = l_fin
+            loud_fit_n = float(int(l_fit_mask.sum()))
+            if int(l_fit_mask.sum()) >= 4:
+                l_ok = l_sub[l_fit_mask]
                 l_c = l_ok - l_ok.mean()
                 l_ss = float(np.dot(l_c, l_c))
                 if l_ss > 1e-10 * float(l_c.size):
-                    xc_l = xc[l_fin]
+                    xc_l = xc[l_fit_mask]
                     xc_l_c = xc_l - xc_l.mean(axis=0)
                     b = (xc_l_c.T @ l_c) / l_ss  # exact OLS loudness slope (D,)
                     b_norm = float(np.linalg.norm(b))
@@ -378,7 +389,11 @@ class TeacherZCAWhitener:
                             loud_w = b / (b_norm * b_norm)
                         loud_b = b
                         # Apply oblique projection on train embeddings before ZCA fit
-                        xc = xc - np.outer(xc @ loud_w, loud_b)
+                        if subtract_non_norm_only and non_norm_sub is not None:
+                            xc_nn = xc[non_norm_sub]
+                            xc[non_norm_sub] = xc_nn - np.outer(xc_nn @ loud_w, loud_b)
+                        else:
+                            xc = xc - np.outer(xc @ loud_w, loud_b)
                         loud_removed = 1.0
 
         pc1 = np.zeros((D,), dtype=np.float64)
@@ -432,7 +447,11 @@ class TeacherZCAWhitener:
             "loud_b": loud_b.astype(np.float32),
             "zca_mat": zca_out,
         }
-        return st, {"n_valid": float(valid_idx.size), "loudness_removed": loud_removed}
+        return st, {
+            "n_valid": float(valid_idx.size),
+            "loudness_removed": loud_removed,
+            "loudness_fit_n": loud_fit_n,
+        }
 
     def fit_key(
         self,
@@ -441,8 +460,17 @@ class TeacherZCAWhitener:
         *,
         valid_mask: np.ndarray | None = None,
         loudness: np.ndarray | None = None,
+        loudness_norm_mask: np.ndarray | None = None,
+        loudness_subtract_non_norm_only: bool = False,
     ) -> dict[str, float]:
-        """Fit whitening + optional oblique loudness projection for `key` strictly on train rows."""
+        """Fit whitening + optional oblique loudness projection for `key` strictly on train rows.
+
+        When `loudness_norm_mask` is supplied (boolean array where `True` marks loudness-normalized
+        tracks such as Wave-4 and `False` marks raw-loudness tracks such as Wave-3), the loudness PC
+        is estimated strictly on non-normalized (`~loudness_norm_mask`) rows so normalized subsets
+        never dilute or domain-shift the loudness direction. Exact backward compatibility is preserved
+        when `loudness_norm_mask is None`.
+        """
         x = np.asarray(train_vecs, dtype=np.float64)
         D = int(x.shape[-1])
         prefix_shape = x.shape[:-1]
@@ -463,6 +491,12 @@ class TeacherZCAWhitener:
                 if l_arr.ndim == 1 and l_arr.shape[0] == N:
                     l_arr = l_arr.reshape((N,) + (1,) * (len(prefix_shape) - 1))
                 loud_s = np.broadcast_to(l_arr, prefix_shape).reshape(N, S)
+            norm_s: np.ndarray | None = None
+            if loudness_norm_mask is not None:
+                nm_arr = np.asarray(loudness_norm_mask, dtype=bool)
+                if nm_arr.ndim == 1 and nm_arr.shape[0] == N:
+                    nm_arr = nm_arr.reshape((N,) + (1,) * (len(prefix_shape) - 1))
+                norm_s = np.broadcast_to(nm_arr, prefix_shape).reshape(N, S)
 
             mus = np.zeros((S, D), dtype=np.float32)
             pc1s = np.zeros((S, D), dtype=np.float32)
@@ -471,6 +505,7 @@ class TeacherZCAWhitener:
             zcas = np.zeros((S, D, D), dtype=np.float32) if self.mode == "zca" else np.zeros((0, 0), dtype=np.float32)
             n_val_tot = 0.0
             loud_rem_any = 0.0
+            loud_fit_tot = 0.0
             for s_i in range(S):
                 flat_s = xs[:, s_i, :]
                 fin_elem = np.isfinite(flat_s)
@@ -479,7 +514,15 @@ class TeacherZCAWhitener:
                 if vm_s is not None:
                     fin_s = fin_s & vm_s[:, s_i]
                 l_col = loud_s[:, s_i] if loud_s is not None else None
-                st_s, rep_s = self._fit_flat_subset(safe_s, fin_s, (N,), l_col)
+                nm_col = norm_s[:, s_i] if norm_s is not None else None
+                st_s, rep_s = self._fit_flat_subset(
+                    safe_s,
+                    fin_s,
+                    (N,),
+                    l_col,
+                    norm_flat=nm_col,
+                    subtract_non_norm_only=bool(loudness_subtract_non_norm_only),
+                )
                 mus[s_i] = st_s["mean"]
                 pc1s[s_i] = st_s["pc1"]
                 lws[s_i] = st_s["loud_w"]
@@ -488,6 +531,7 @@ class TeacherZCAWhitener:
                     zcas[s_i] = st_s["zca_mat"]
                 n_val_tot += rep_s["n_valid"]
                 loud_rem_any = max(loud_rem_any, rep_s["loudness_removed"])
+                loud_fit_tot += rep_s.get("loudness_fit_n", 0.0)
 
             self.stats[key] = {
                 "mean": mus.reshape(*slot_shape, D),
@@ -496,7 +540,7 @@ class TeacherZCAWhitener:
                 "loud_b": lbs.reshape(*slot_shape, D),
                 "zca_mat": zcas.reshape(*slot_shape, D, D) if self.mode == "zca" else zcas,
             }
-            return {"n_valid": n_val_tot, "loudness_removed": loud_rem_any}
+            return {"n_valid": n_val_tot, "loudness_removed": loud_rem_any, "loudness_fit_n": loud_fit_tot}
 
         flat = x.reshape(-1, D)
         fin_elem = np.isfinite(flat)
@@ -513,11 +557,32 @@ class TeacherZCAWhitener:
                 l_arr = l_arr.reshape((prefix_shape[0],) + (1,) * (len(prefix_shape) - 1))
             loud_flat = np.broadcast_to(l_arr, prefix_shape).reshape(-1)
 
-        st, rep = self._fit_flat_subset(safe, fin, prefix_shape, loud_flat)
+        norm_flat: np.ndarray | None = None
+        if loudness_norm_mask is not None:
+            nm_arr = np.asarray(loudness_norm_mask, dtype=bool)
+            if nm_arr.ndim == 1 and len(prefix_shape) > 1 and nm_arr.shape[0] == prefix_shape[0]:
+                nm_arr = nm_arr.reshape((prefix_shape[0],) + (1,) * (len(prefix_shape) - 1))
+            norm_flat = np.broadcast_to(nm_arr, prefix_shape).reshape(-1)
+
+        st, rep = self._fit_flat_subset(
+            safe,
+            fin,
+            prefix_shape,
+            loud_flat,
+            norm_flat=norm_flat,
+            subtract_non_norm_only=bool(loudness_subtract_non_norm_only),
+        )
         self.stats[key] = st
         return rep
 
-    def transform_key(self, key: str, vecs: np.ndarray, *, normalize: bool = True) -> np.ndarray:
+    def transform_key(
+        self,
+        key: str,
+        vecs: np.ndarray,
+        *,
+        normalize: bool = True,
+        loudness_norm_mask: np.ndarray | None = None,
+    ) -> np.ndarray:
         """Transform `(..., D)` numpy embeddings using train-fitted stats for `key` (shared or per-slot)."""
         if key not in self.stats:
             raise KeyError(f"TeacherZCAWhitener has not been fit on key {key!r}")
@@ -531,7 +596,15 @@ class TeacherZCAWhitener:
         loud_b = st["loud_b"]
         if float(np.max(np.linalg.norm(loud_w, axis=-1))) > 1e-8 and float(np.max(np.linalg.norm(loud_b, axis=-1))) > 1e-8:
             proj = np.sum(y * loud_w, axis=-1, keepdims=True)
-            y = y - proj * loud_b
+            if loudness_norm_mask is not None:
+                nm = np.asarray(loudness_norm_mask, dtype=bool)
+                prefix_shape = x.shape[:-1]
+                if nm.ndim == 1 and len(prefix_shape) > 1 and nm.shape[0] == prefix_shape[0]:
+                    nm = nm.reshape((prefix_shape[0],) + (1,) * (len(prefix_shape) - 1))
+                apply_loud = (~np.broadcast_to(nm, prefix_shape))[..., None]
+                y = np.where(apply_loud, y - proj * loud_b, y)
+            else:
+                y = y - proj * loud_b
         pc1 = st["pc1"]
         if self.drop_pc1 and float(np.max(np.linalg.norm(pc1, axis=-1))) > 1e-6:
             y = y - np.sum(y * pc1, axis=-1, keepdims=True) * pc1
@@ -553,6 +626,7 @@ class TeacherZCAWhitener:
         *,
         normalize: bool = True,
         device_cache: dict[tuple[str, str], dict[str, Any]] | None = None,
+        loudness_norm_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Transform `(..., D)` PyTorch tensor on CPU/GPU matching `transform_key` (compile-safe, zero `.item()`)."""
         if key not in self.stats:
@@ -591,7 +665,16 @@ class TeacherZCAWhitener:
         orig_nz = torch.linalg.vector_norm(safe, dim=-1, keepdim=True) > 1e-6
         y = safe - ct["mean"]
         if ct["has_loud"]:
-            y = y - torch.sum(y * ct["loud_w"], dim=-1, keepdim=True) * ct["loud_b"]
+            loud_sub = torch.sum(y * ct["loud_w"], dim=-1, keepdim=True) * ct["loud_b"]
+            if loudness_norm_mask is not None:
+                nm_t = loudness_norm_mask.to(device=dev, dtype=torch.bool)
+                prefix_shape = x.shape[:-1]
+                if nm_t.ndim == 1 and len(prefix_shape) > 1 and nm_t.shape[0] == prefix_shape[0]:
+                    nm_t = nm_t.reshape((prefix_shape[0],) + (1,) * (len(prefix_shape) - 1))
+                apply_loud = (~nm_t.expand(prefix_shape)).unsqueeze(-1)
+                y = torch.where(apply_loud, y - loud_sub, y)
+            else:
+                y = y - loud_sub
         if ct["has_pc1"]:
             y = y - torch.sum(y * ct["pc1"], dim=-1, keepdim=True) * ct["pc1"]
         if ct["has_zca"]:
@@ -4482,6 +4565,13 @@ def load_v2_checkpoint(
     state = ckpt["model_state"]
     if any(k.startswith("_orig_mod.") for k in state):
         state = {k.removeprefix("_orig_mod."): v for k, v in state.items()}
+    drop_prefixes = (
+        "teacher_proj.",
+        "mert_ep_alf_proj.",
+        "mert_teacher_groups_proj.",
+        "clap2_mid_proj.",
+        "cf_branch.svd_head.",
+    )
     if model is None:
         raw_cfg = ckpt.get("cfg")
         if not isinstance(raw_cfg, dict) or not raw_cfg:
@@ -4496,13 +4586,6 @@ def load_v2_checkpoint(
         reconstructed_cfg = EncoderV2BaseConfig.from_dict(cfg_dict)
         raw_model = EncoderV2Base(reconstructed_cfg)
         if not reconstructed_cfg.with_teacher_heads:
-            drop_prefixes = (
-                "teacher_proj.",
-                "mert_ep_alf_proj.",
-                "mert_teacher_groups_proj.",
-                "clap2_mid_proj.",
-                "cf_branch.svd_head.",
-            )
             state = {k: v for k, v in state.items() if not k.startswith(drop_prefixes)}
         raw_model.load_state_dict(state, strict=True)
         if isinstance(map_location, torch.device) or (
@@ -4511,6 +4594,13 @@ def load_v2_checkpoint(
             raw_model = raw_model.to(map_location)
     else:
         raw_model = getattr(model, "_orig_mod", model)
+        model_has_teachers = bool(getattr(getattr(raw_model, "cfg", None), "with_teacher_heads", True))
+        if with_teacher_heads is True and not model_has_teachers:
+            raise ValueError(
+                f"Cannot load teacher heads (with_teacher_heads=True) into serving-only model from {path}"
+            )
+        if (not model_has_teachers) or (with_teacher_heads is False):
+            state = {k: v for k, v in state.items() if not k.startswith(drop_prefixes)}
         raw_model.load_state_dict(state, strict=True)
     ema_load_info = {"loaded": False, "n_params_loaded": 0, "max_diff_vs_model_state": 0.0}
     if use_ema:
@@ -4591,6 +4681,7 @@ def load_v2_checkpoint(
         "arch_version": str(ckpt.get("arch_version") or getattr(raw_model.cfg, "arch_version", "unknown")),
         "step": int(ckpt.get("step", 0)),
         "stage": str(ckpt.get("stage", "stage1")),
+        "drop_ratio": float(getattr(raw_model, "drop_ratio", 0.0)),
         "cfg": ckpt.get("cfg", {}),
         "extra": ckpt.get("extra", {}),
         "loaded_from_ema": bool(ema_load_info["loaded"]),

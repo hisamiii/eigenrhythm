@@ -268,8 +268,8 @@ class DiffV2Attention(nn.Module):
             v = self._expand_kv(v)
 
             lam = torch.sigmoid(self.lambda_proj(x)).transpose(1, 2).unsqueeze(-1)  # (B, H, T, 1)
-            a1 = torch.softmax(torch.matmul(q1, k1.transpose(-2, -1)) * self.scale, dim=-1)
-            a2 = torch.softmax(torch.matmul(q2, k2.transpose(-2, -1)) * self.scale, dim=-1)
+            a1 = torch.softmax(torch.matmul(q1 * self.scale, k1.transpose(-2, -1)), dim=-1)
+            a2 = torch.softmax(torch.matmul(q2 * self.scale, k2.transpose(-2, -1)), dim=-1)
             out = torch.matmul(a1 - lam * a2, v)
             if self.subln is not None:
                 out = self.subln(out)
@@ -336,7 +336,8 @@ class DiffV2Attention(nn.Module):
                 # Algebraic DiffV2 factorization: (A1 - lam * A2) @ V == A1 @ V - lam * (A2 @ V).
                 # Eliminates `v12 = cat([v, v])`, halves P@V FLOPs & output HBM, and lowers to pure
                 # MXU bmm + VMEM-fused fp32 softmax on TPU (bypassing Pallas SDPA head_dim=64 overhead).
-                scores = torch.matmul(q12, k12.transpose(-2, -1)) * self.scale  # (B, 2H, T, T)
+                # Scale q12 BEFORE matmul so head_dim=128 never overflows FP16 on ROCm/CUDA autocast.
+                scores = torch.matmul(q12 * self.scale, k12.transpose(-2, -1))  # (B, 2H, T, T)
                 attn_w = torch.softmax(scores, dim=-1, dtype=torch.float32).to(dtype=v.dtype)
                 a1, a2 = attn_w.chunk(2, dim=1)
                 out = torch.matmul(a1 - lam * a2, v)

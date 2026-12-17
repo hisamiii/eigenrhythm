@@ -507,8 +507,9 @@ def export_and_verify_encoder_v2_onnx(
         n_frames = int(chunk_samples) // int(m_cpu.cfg.hop_length if hasattr(m_cpu, "cfg") else HOP_LENGTH)
         n_channels = int(m_cpu.frontend.out_channels)
         rng = torch.Generator().manual_seed(123)
-        dummy_feats = torch.randn(1, n_channels, n_frames, dtype=torch.float32, generator=rng)
-        dummy_aux = torch.randn(1, n_frames, 4, dtype=torch.float32, generator=rng)
+        # Use B=2 dummy input so Dynamo/torch.export never 0/1-specializes the batch dim to static 1
+        dummy_feats = torch.randn(2, n_channels, n_frames, dtype=torch.float32, generator=rng)
+        dummy_aux = torch.randn(2, n_frames, 4, dtype=torch.float32, generator=rng)
 
         batch_dim = torch.export.Dim("batch", min=1, max=32)
         torch.onnx.export(

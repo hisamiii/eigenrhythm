@@ -882,16 +882,35 @@ def _extract_feat_norm_from_file(path: Path) -> tuple[np.ndarray, np.ndarray] | 
     return None
 
 
+def _extract_contiguous_energy_bands_from_file(path: Path) -> bool | None:
+    if not path.exists():
+        return None
+    if path.suffix == ".npz":
+        with np.load(path, allow_pickle=False) as d:
+            if "contiguous_energy_bands" in d.files:
+                return bool(np.asarray(d["contiguous_energy_bands"]).item())
+        return None
+    if path.suffix in (".pt", ".pth", ".ckpt"):
+        ck = torch.load(path, map_location="cpu", weights_only=False)
+        if isinstance(ck, dict):
+            cfg = ck.get("cfg")
+            if isinstance(cfg, dict) and "contiguous_energy_bands" in cfg:
+                return bool(cfg["contiguous_energy_bands"])
+    return None
+
+
 def _load_frontend_for_onnx(
     onnx_path: Path,
     *,
     frontend_ckpt: str | Path | None = None,
     allow_untrained_frontend: bool = False,
+    contiguous_energy_bands: bool | None = None,
+    onnx_sess: Any | None = None,
 ) -> tuple[Any, dict[str, Any]]:
     """Build `StereoMultiResFrontend` for `(feats, aux_stats)` ONNX graphs with trained `feat_norm`."""
     from eigenrhythm.encoder_v1.frontend import StereoMultiResFrontend
+    from eigenrhythm.encoder_v2.export_onnx import infer_onnx_contiguous_energy_bands
 
-    frontend = StereoMultiResFrontend().eval()
     candidates: list[Path] = []
     if frontend_ckpt is not None:
         cp = Path(frontend_ckpt)
@@ -910,6 +929,21 @@ def _load_frontend_for_onnx(
                 parent / "frontend.pt",
             ]
         )
+
+    resolved_contig: bool | None = (
+        bool(contiguous_energy_bands) if contiguous_energy_bands is not None else None
+    )
+    if resolved_contig is None:
+        for cand in candidates:
+            c_flag = _extract_contiguous_energy_bands_from_file(cand)
+            if c_flag is not None:
+                resolved_contig = bool(c_flag)
+                break
+    if resolved_contig is None and onnx_sess is not None:
+        resolved_contig = infer_onnx_contiguous_energy_bands(onnx_sess)
+    use_contiguous = bool(resolved_contig) if resolved_contig is not None else False
+
+    frontend = StereoMultiResFrontend(contiguous_energy_bands=use_contiguous).eval()
 
     for cand in candidates:
         pair = _extract_feat_norm_from_file(cand)
@@ -950,6 +984,7 @@ def _load_frontend_for_onnx(
                 "frontend_weights_loaded": True,
                 "frontend_source": str(cand),
                 "allow_untrained_frontend": False,
+                "contiguous_energy_bands": use_contiguous,
             }
 
     if allow_untrained_frontend:
@@ -962,6 +997,7 @@ def _load_frontend_for_onnx(
             "frontend_weights_loaded": False,
             "frontend_source": None,
             "allow_untrained_frontend": True,
+            "contiguous_energy_bands": use_contiguous,
         }
 
     raise ValueError(
@@ -987,6 +1023,7 @@ def extract_embeddings_from_onnx(
     max_ort_batch: int = 32,
     frontend_ckpt: str | Path | None = None,
     allow_untrained_frontend: bool = False,
+    contiguous_energy_bands: bool | None = None,
     intra_threads: int | None = None,
 ) -> tuple[np.ndarray, dict[str, Any]]:
     """Extract frozen track embeddings from an `encoder_v1`/`encoder_v2` ONNX model.
@@ -1023,6 +1060,8 @@ def extract_embeddings_from_onnx(
             p,
             frontend_ckpt=frontend_ckpt,
             allow_untrained_frontend=allow_untrained_frontend,
+            contiguous_energy_bands=contiguous_energy_bands,
+            onnx_sess=sess,
         )
         frontend_meta = {"external_frontend": True, **fm}
 

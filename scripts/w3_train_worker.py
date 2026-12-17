@@ -306,6 +306,83 @@ def select_tpu_tail_subsplit(gpu_name: str, vram_gb: float, micro_batch_size: in
     return 2 if (b % 2 == 0) else 1
 
 
+def resolve_stage2_batch_size(
+    micro_bs: int,
+    grad_accum: int,
+    n_tracks: int,
+    *,
+    use_frozen_cache: bool,
+    requested_stage2_batch_size: int | None = None,
+    requested_batch_size: int | None = None,
+    default_cached_batch_size: int = 256,
+) -> int:
+    """Select Stage-2 batch size without capping cached SigLIP2 runs to Stage-1 `micro_bs`.
+
+    In cached Stage-2 (`use_frozen_cache=True`), the trunk is frozen and pre-extracted so only
+    the lightweight `cf_branch` runs; capping to Stage-1 `micro_bs` (e.g. `32` on V5E1 or `128`
+    on V6E1) silently shrinks the SigLIP2 in-batch negative pool. Use `requested_stage2_batch_size`
+    if set, else `max(eff_bs, 256)` on auto-sized cached runs (or `max(requested_batch_size, eff_bs)`
+    when an explicit `--batch-size` was passed), capped to `n_tracks`.
+    """
+    n_t = max(1, int(n_tracks))
+    if requested_stage2_batch_size is not None and int(requested_stage2_batch_size) > 0:
+        return min(int(requested_stage2_batch_size), n_t)
+    if use_frozen_cache:
+        eff_bs = max(1, int(micro_bs)) * max(1, int(grad_accum))
+        if requested_batch_size is not None and int(requested_batch_size) > 0:
+            target = max(int(requested_batch_size), eff_bs)
+        else:
+            target = max(eff_bs, int(default_cached_batch_size))
+        return min(target, n_t)
+    return min(max(1, int(micro_bs)), n_t)
+
+
+def _is_stage1_preflight_in_tail(
+    model: EncoderV2Base,
+    *,
+    start_step: int,
+    total_steps: int,
+    tail_frac: float,
+) -> bool:
+    """Return True when Stage-1 preflight runs unmasked (`drop_ratio <= 0` or resuming in tail)."""
+    raw_m = getattr(model, "_orig_mod", model)
+    if float(getattr(raw_m, "drop_ratio", 0.0)) <= 0.0:
+        return True
+    if int(start_step) > 0 and int(total_steps) > 0:
+        return bool(
+            in_raw_audio_parity_tail(int(start_step) + 1, int(total_steps), tail_frac=float(tail_frac))
+        )
+    return False
+
+
+def _val_s2_selection_key(vm: dict[str, Any]) -> tuple[float, float] | None:
+    """Compute fail-closed Stage-2 validation selection key `(primary, -val_loss_siglip)`.
+
+    - Non-finite `val_mrr` (when present) fails closed (`None`) instead of falling back.
+    - Non-finite `val_loss_siglip` maps to `-inf` (never `0.0`, which would beat positive finite losses).
+    """
+    if not vm:
+        return None
+    has_mrr = "val_mrr" in vm and vm["val_mrr"] is not None
+    has_r10 = "val_r@10" in vm and vm["val_r@10"] is not None
+    mrr = float(vm["val_mrr"]) if has_mrr else float("nan")
+    r10 = float(vm["val_r@10"]) if has_r10 else float("nan")
+    loss_raw = vm.get("val_loss_siglip")
+    loss_s = float(loss_raw) if loss_raw is not None else float("nan")
+    loss_tie = -loss_s if math.isfinite(loss_s) else float("-inf")
+    if has_mrr:
+        if not math.isfinite(mrr):
+            return None
+        return (mrr, loss_tie)
+    if has_r10:
+        if not math.isfinite(r10):
+            return None
+        return (r10, loss_tie)
+    if math.isfinite(loss_s):
+        return (-loss_s, float("-inf"))
+    return None
+
+
 def maybe_enable_torchao_fp8(
     model: EncoderV2Base,
     *,
@@ -4747,6 +4824,7 @@ def fit_stage1_teacher_whitener(
     zca_power: float = 0.5,
     per_slot: bool = False,
     max_fit_samples: int = 32_768,
+    loudness_norm_mask: np.ndarray | None = None,
     seed: int = 7,
 ) -> TeacherWhitener | TeacherZCAWhitener:
     """Fit train-split-only teacher whitener STRICTLY on `train_indices` ONLY (zero val leakage!).
@@ -4824,7 +4902,20 @@ def fit_stage1_teacher_whitener(
             else:
                 vm = vm_raw
         if isinstance(whitener, TeacherZCAWhitener):
-            whitener.fit_key(k, arr, valid_mask=vm, loudness=train_mix_db)
+            fit_norm_mask: np.ndarray | None = None
+            if loudness_norm_mask is not None:
+                nm = np.asarray(loudness_norm_mask, dtype=bool)
+                if nm.ndim == 1 and nm.shape[0] == len(train_indices):
+                    id_to_pos = {tid: idx for idx, tid in enumerate(train_indices)}
+                    fit_norm_mask = np.asarray([nm[id_to_pos[tid]] for tid in fit_ids], dtype=bool)
+                elif nm.ndim == 1 and nm.shape[0] == len(fit_ids):
+                    fit_norm_mask = nm
+                else:
+                    raise ValueError(
+                        f"loudness_norm_mask length {nm.shape} must match train_indices ({len(train_indices)}) "
+                        f"or fit_ids ({len(fit_ids)})"
+                    )
+            whitener.fit_key(k, arr, valid_mask=vm, loudness=train_mix_db, loudness_norm_mask=fit_norm_mask)
         else:
             whitener.fit_key(k, arr, valid_mask=vm)
     return whitener
@@ -5292,6 +5383,170 @@ def prune_remote_hf_step_ckpts(
     return deleted
 
 
+def prune_local_step_ckpts(
+    src: str | Path,
+    *,
+    keep_local_step_ckpts: int,
+    history: dict[str, list[Path]] | None = None,
+) -> list[Path]:
+    """Keep at most the newest `keep_local_step_ckpts` local step checkpoints for `src`'s stage prefix."""
+    keep_n = int(keep_local_step_ckpts)
+    if keep_n <= 0:
+        return []
+    p = Path(src)
+    m = _STEP_CKPT_RE.match(p.name)
+    if not m:
+        return []
+    stage_prefix = m.group(1)
+    group_key = f"{p.parent}::{stage_prefix}"
+    deleted: list[Path] = []
+    if history is not None:
+        hist = history.setdefault(group_key, [])
+        if p not in hist:
+            hist.append(p)
+        while len(hist) > keep_n:
+            old = hist.pop(0)
+            try:
+                if old.exists():
+                    old.unlink()
+                    deleted.append(old)
+            except OSError as exc:
+                log.warning("prune_local_step_ckpts: failed to prune old local ckpt %s: %s", old, exc)
+        return deleted
+
+    matches: list[tuple[int, Path]] = []
+    if p.parent.is_dir():
+        for cand in p.parent.iterdir():
+            cm = _STEP_CKPT_RE.match(cand.name)
+            if cm and cm.group(1) == stage_prefix and cand.is_file():
+                matches.append((int(cm.group(2)), cand))
+    matches.sort(key=lambda t: (t[0], t[1].name))
+    for _step_num, old in matches[:-keep_n]:
+        try:
+            if old.exists():
+                old.unlink()
+                deleted.append(old)
+        except OSError as exc:
+            log.warning("prune_local_step_ckpts: failed to prune old local ckpt %s: %s", old, exc)
+    return deleted
+
+
+def _reload_and_validate_resume_whitener(
+    resume_p: Path,
+    extra_m: dict[str, Any],
+    tcfg: TrainV2Config,
+    work_d: Path,
+    *,
+    resolve_hf_fn: Callable[[str, str, Path], Path] | None = None,
+) -> tuple[TeacherWhitener | TeacherZCAWhitener, Path]:
+    """Fail-closed reload + config parity validation for the Stage-1 teacher whitener on resume.
+
+    Search order:
+      1. `resume_p.parent / wp_name` (resumed checkpoint's own directory first)
+      2. Recorded `extra_m["teacher_whitener_path"]` (if set and distinct)
+      3. `work_d / wp_name` (if distinct)
+      4. Remote HF repo `<hf_ckpt_prefix>/<wp_name>` (never swallows download errors)
+    """
+    wp_raw = extra_m.get("teacher_whitener_path")
+    wp_name = Path(str(wp_raw)).name if wp_raw else "stage1_teacher_whitener.npz"
+    local_candidates: list[Path] = [resume_p.parent / wp_name]
+    if wp_raw:
+        rec_p = Path(str(wp_raw))
+        if rec_p not in local_candidates:
+            local_candidates.append(rec_p)
+    work_p = work_d / wp_name
+    if work_p not in local_candidates:
+        local_candidates.append(work_p)
+
+    resolved_p: Path | None = None
+    for cand in local_candidates:
+        if cand.is_file():
+            resolved_p = cand
+            break
+
+    if resolved_p is None:
+        fetch_fn = resolve_hf_fn or _resolve_resume_ckpt_path
+        remote_spec = f"{tcfg.hf_ckpt_prefix}/{wp_name}"
+        try:
+            fetched = Path(fetch_fn(remote_spec, tcfg.hf_repo, work_d / "s1_resume_hf"))
+        except Exception as exc:
+            raise RuntimeError(
+                f"Fail-closed Stage-1 resume abort: could not locate or download teacher whitener {wp_name!r} "
+                f"(checked local={[str(c) for c in local_candidates]} and HF={remote_spec!r}). "
+                f"Refusing to silently refit a mismatched whitener mid-run: {exc}"
+            ) from exc
+        if not fetched.is_file():
+            raise FileNotFoundError(
+                f"Fail-closed Stage-1 resume abort: resolved whitener path {fetched} does not exist "
+                f"(checked local={[str(c) for c in local_candidates]} and HF={remote_spec!r})."
+            )
+        resolved_p = fetched
+
+    with np.load(resolved_p, allow_pickle=False) as _zw:
+        is_zca_file = "__meta_mode" in _zw.files
+    if is_zca_file:
+        loaded: TeacherWhitener | TeacherZCAWhitener = TeacherZCAWhitener.load(resolved_p)
+    else:
+        loaded = TeacherWhitener.load(
+            resolved_p,
+            drop_pc1=bool(extra_m.get("teacher_whitener_drop_pc1", tcfg.whitener_drop_pc1)),
+        )
+
+    if not loaded.stats:
+        raise ValueError(f"Reloaded teacher whitener at {resolved_p} has empty stats")
+    for k, st in loaded.stats.items():
+        for sk, arr in st.items():
+            if not np.all(np.isfinite(arr)):
+                raise ValueError(f"Reloaded teacher whitener at {resolved_p} has non-finite values in {k}.{sk}")
+
+    cfg_mode = str(tcfg.whitener_mode).lower()
+    if isinstance(loaded, TeacherZCAWhitener):
+        mismatches: list[str] = []
+        if str(loaded.mode).lower() != cfg_mode:
+            mismatches.append(f"mode={loaded.mode!r} != cfg {cfg_mode!r}")
+        if bool(loaded.remove_loudness_pc) != bool(tcfg.whitener_remove_loudness_pc):
+            mismatches.append(
+                f"remove_loudness_pc={loaded.remove_loudness_pc} != cfg {bool(tcfg.whitener_remove_loudness_pc)}"
+            )
+        if bool(loaded.per_slot) != bool(tcfg.whitener_per_slot):
+            mismatches.append(f"per_slot={loaded.per_slot} != cfg {bool(tcfg.whitener_per_slot)}")
+        if bool(loaded.drop_pc1) != bool(tcfg.whitener_drop_pc1):
+            mismatches.append(f"drop_pc1={loaded.drop_pc1} != cfg {bool(tcfg.whitener_drop_pc1)}")
+        if str(loaded.mode).lower() == "zca":
+            if not math.isclose(
+                float(loaded.zca_eps_ratio), float(tcfg.whitener_zca_eps_ratio), rel_tol=1e-4, abs_tol=1e-7
+            ):
+                mismatches.append(
+                    f"zca_eps_ratio={loaded.zca_eps_ratio} != cfg {float(tcfg.whitener_zca_eps_ratio)}"
+                )
+            if not math.isclose(
+                float(loaded.zca_power), float(tcfg.whitener_zca_power), rel_tol=1e-4, abs_tol=1e-7
+            ):
+                mismatches.append(
+                    f"zca_power={loaded.zca_power} != cfg {float(tcfg.whitener_zca_power)}"
+                )
+        if mismatches:
+            raise ValueError(
+                f"Stage-1 resume teacher whitener config mismatch ({resolved_p}): " + "; ".join(mismatches)
+            )
+    else:
+        mismatches = []
+        if cfg_mode != "pc1":
+            mismatches.append(f"legacy TeacherWhitener (mode='pc1') != cfg mode={cfg_mode!r}")
+        if bool(tcfg.whitener_remove_loudness_pc):
+            mismatches.append("legacy TeacherWhitener has remove_loudness_pc=False != cfg True")
+        if bool(tcfg.whitener_per_slot):
+            mismatches.append("legacy TeacherWhitener has per_slot=False != cfg True")
+        if bool(loaded.drop_pc1) != bool(tcfg.whitener_drop_pc1):
+            mismatches.append(f"drop_pc1={loaded.drop_pc1} != cfg {bool(tcfg.whitener_drop_pc1)}")
+        if mismatches:
+            raise ValueError(
+                f"Stage-1 resume teacher whitener config mismatch ({resolved_p}): " + "; ".join(mismatches)
+            )
+
+    return loaded, resolved_p
+
+
 class AsyncHFCheckpointUploader:
     """Bounded background HF checkpoint uploader with atomic local staging & explicit error surfacing.
 
@@ -5381,22 +5636,12 @@ class AsyncHFCheckpointUploader:
     def _prune_local_step_ckpts(self, src: Path) -> None:
         if self.keep_local_step_ckpts <= 0:
             return
-        name = src.name
-        m = _STEP_CKPT_RE.match(name)
-        if not m:
-            return
-        group_key = f"{src.parent}::{m.group(1)}"
         with self._lock:
-            hist = self._step_ckpts_by_prefix.setdefault(group_key, [])
-            if src not in hist:
-                hist.append(src)
-            while len(hist) > self.keep_local_step_ckpts:
-                old = hist.pop(0)
-                try:
-                    if old.exists():
-                        old.unlink()
-                except OSError as exc:
-                    log.warning("AsyncHFCheckpointUploader: failed to prune old local ckpt %s: %s", old, exc)
+            prune_local_step_ckpts(
+                src,
+                keep_local_step_ckpts=self.keep_local_step_ckpts,
+                history=self._step_ckpts_by_prefix,
+            )
 
     def _prune_remote_step_ckpts(self, uploaded_remote: str) -> None:
         if self.keep_hf_step_ckpts <= 0:
@@ -6051,6 +6296,7 @@ class TrainV2Config:
     tail_spec_aug: bool = False
     tail_drop_ratio: float = 0.0
     stage2_init_from_ema: bool = True
+    stage2_batch_size: int | None = None
     stage2_use_frozen_cache: bool = False
     stage2_cache_storage: str = "auto"  # "auto" | "cuda" | "cpu" | "mmap"
     stage2_cache_max_vram_gb: float = 16.0
@@ -6116,6 +6362,8 @@ class TrainV2Config:
         self.hf_ckpt_prefix = validate_hf_ckpt_prefix(self.version, self.hf_ckpt_prefix)
         if self.batch_size is not None and int(self.batch_size) <= 0:
             self.batch_size = None
+        if self.stage2_batch_size is not None and int(self.stage2_batch_size) <= 0:
+            self.stage2_batch_size = None
         if self.grad_accum is not None and int(self.grad_accum) <= 0:
             self.grad_accum = None
         self.device = (self.device or "auto").strip().lower()
@@ -7035,22 +7283,47 @@ def run_production_training(
         else None
     )
 
+    local_step_ckpt_history: dict[str, list[Path]] = {}
+
     def _enqueue_hf_push(path: str | Path, *, is_step_ckpt: bool = False) -> None:
         if not tcfg.push_checkpoints_to_hf:
+            if is_step_ckpt and int(tcfg.keep_local_step_ckpts) > 0:
+                prune_local_step_ckpts(
+                    path,
+                    keep_local_step_ckpts=int(tcfg.keep_local_step_ckpts),
+                    history=local_step_ckpt_history,
+                )
             return
         if hf_uploader is not None:
             hf_uploader.submit(path, is_step_ckpt=is_step_ckpt)
         else:
             remote = push_checkpoint_to_hf(path, tcfg.hf_repo, ckpt_prefix, version=ver)
-            if is_step_ckpt and int(tcfg.keep_hf_step_ckpts) > 0:
-                prune_remote_hf_step_ckpts(
-                    hf_repo=tcfg.hf_repo,
-                    hf_ckpt_prefix=ckpt_prefix,
-                    just_uploaded_remote=remote,
-                    keep_hf_step_ckpts=int(tcfg.keep_hf_step_ckpts),
-                    version=ver,
-                    purge_hf_lfs_history=bool(tcfg.purge_hf_lfs_history),
-                )
+            if is_step_ckpt:
+                if int(tcfg.keep_local_step_ckpts) > 0:
+                    prune_local_step_ckpts(
+                        path,
+                        keep_local_step_ckpts=int(tcfg.keep_local_step_ckpts),
+                        history=local_step_ckpt_history,
+                    )
+                if int(tcfg.keep_hf_step_ckpts) > 0:
+                    prune_remote_hf_step_ckpts(
+                        hf_repo=tcfg.hf_repo,
+                        hf_ckpt_prefix=ckpt_prefix,
+                        just_uploaded_remote=remote,
+                        keep_hf_step_ckpts=int(tcfg.keep_hf_step_ckpts),
+                        version=ver,
+                        purge_hf_lfs_history=bool(tcfg.purge_hf_lfs_history),
+                    )
+
+    def _handle_step_ckpt(path: str | Path, *, push_to_hf: bool) -> None:
+        if push_to_hf and tcfg.push_checkpoints_to_hf:
+            _enqueue_hf_push(path, is_step_ckpt=True)
+        elif int(tcfg.keep_local_step_ckpts) > 0:
+            prune_local_step_ckpts(
+                path,
+                keep_local_step_ckpts=int(tcfg.keep_local_step_ckpts),
+                history=local_step_ckpt_history,
+            )
 
     _run_exc: BaseException | None = None
     try:
@@ -7329,24 +7602,11 @@ def run_production_training(
                 start_step = int(meta["step"])
                 extra_m = meta.get("extra") or {}
                 resume_extra_s1 = dict(extra_m)
-                if ckpt_whitener is None and extra_m.get("teacher_whitener_path"):
-                    wp_prev = Path(str(extra_m["teacher_whitener_path"]))
-                    if not wp_prev.is_file():
-                        try:
-                            wp_prev = _resolve_resume_ckpt_path(
-                                f"{tcfg.hf_ckpt_prefix}/{wp_prev.name}", tcfg.hf_repo, work_d / "s1_resume_hf"
-                            )
-                        except Exception:
-                            pass
-                    if wp_prev.is_file():
-                        with np.load(wp_prev, allow_pickle=False) as _zw:
-                            is_zca_file = "__meta_mode" in _zw.files
-                        if is_zca_file:
-                            ckpt_whitener = TeacherZCAWhitener.load(wp_prev)
-                        else:
-                            ckpt_whitener = TeacherWhitener.load(
-                                wp_prev, drop_pc1=bool(extra_m.get("teacher_whitener_drop_pc1", tcfg.whitener_drop_pc1))
-                            )
+                if tcfg.use_teacher_whitener and ckpt_whitener is None:
+                    ckpt_whitener, wp_loaded = _reload_and_validate_resume_whitener(
+                        resume_p, extra_m, tcfg, work_d
+                    )
+                    log.info("Reloaded & validated Stage-1 resume teacher whitener from %s", wp_loaded)
                 log.info("Resumed Stage-1 checkpoint from %s at step %d", resume_p, start_step)
             elif tcfg.warm_start_from:
                 ws_p = _resolve_resume_ckpt_path(tcfg.warm_start_from, tcfg.hf_repo, work_d / "s1_warmstart_hf")
@@ -7674,9 +7934,11 @@ def run_production_training(
                 )
                 fused_spec_aug = bool((tail_spec_aug_mod is not None) if in_tail else True)
                 if s1_single_graph is not None and use_fused_now and (step_ema is ema):
+                    raw_drop_now = float(getattr(getattr(model, "_orig_mod", model), "drop_ratio", 0.0))
+                    need_tail_subsplit = bool(in_tail or raw_drop_now <= 0.0)
                     tail_subsplit = (
                         select_tpu_tail_subsplit(gpu_name, vram_gb, B)
-                        if (in_tail and device.type == "tpu")
+                        if (need_tail_subsplit and device.type == "tpu")
                         else 1
                     )
                     n_sub_total = max(1, grad_accum) * tail_subsplit
@@ -7838,10 +8100,16 @@ def run_production_training(
                 # Preflight warmup + MFU execute the EXACT real Stage-1 compiled graph INCLUDING EMA + post-bwd step!
                 s1_gate_calls[0] += 1
                 want_metrics = s1_gate_calls[0] <= max(1, int((preflight_cfg.warmup_steps if preflight_cfg else 3)))
+                pf_in_tail = _is_stage1_preflight_in_tail(
+                    model,
+                    start_step=start_step,
+                    total_steps=tcfg.total_steps_stage1,
+                    tail_frac=tcfg.unmasked_tail_frac,
+                )
                 return _run_s1_accum_step(
-                    apply_augs=True,
+                    apply_augs=not pf_in_tail,
                     use_fused_now=use_fused_s1_step,
-                    in_tail=False,
+                    in_tail=pf_in_tail,
                     want_metrics=want_metrics,
                     error_if_nonfinite=False,
                     step_ema=ema,
@@ -7887,29 +8155,62 @@ def run_production_training(
                     for k in items[0][1].keys()
                 }
                 if s1_single_graph is not None:
+                    pf_in_tail = _is_stage1_preflight_in_tail(
+                        model,
+                        start_step=start_step,
+                        total_steps=tcfg.total_steps_stage1,
+                        tail_frac=tcfg.unmasked_tail_frac,
+                    )
                     f_b, a_b, tgt_w, f_u8, f_sc = _s1_prepare_batch(
                         x_b,
                         tgt_b,
-                        apply_augs=True,
-                        in_tail=False,
+                        apply_augs=not pf_in_tail,
+                        in_tail=pf_in_tail,
                         defer_v22_input_aug=True,
                         defer_whitener=True,
                     )
-                    fused_in_aug = bool(tcfg.use_mastering_aug and v22_input_aug is not None)
-                    s1_single_graph.run_microbatch(
-                        feats=f_b,
-                        feats_u8=f_u8,
-                        feats_lo_sc=f_sc,
-                        aux_stats=a_b,
-                        targets=tgt_w,
-                        is_first=True,
-                        loss_scale=1.0,
-                        apply_input_aug=fused_in_aug,
-                        apply_spec_aug=True,
-                        in_tail=False,
+                    fused_in_aug = bool(
+                        tcfg.use_mastering_aug
+                        and ((v22_tail_input_aug is not None) if pf_in_tail else (v22_input_aug is not None))
                     )
+                    fused_sp_aug = bool((tail_spec_aug_mod is not None) if pf_in_tail else True)
+                    det_subsplit = (
+                        select_tpu_tail_subsplit(gpu_name, vram_gb, B)
+                        if (pf_in_tail and device.type == "tpu")
+                        else 1
+                    )
+                    if det_subsplit <= 1:
+                        s1_single_graph.run_microbatch(
+                            feats=f_b,
+                            feats_u8=f_u8,
+                            feats_lo_sc=f_sc,
+                            aux_stats=a_b,
+                            targets=tgt_w,
+                            is_first=True,
+                            loss_scale=1.0,
+                            apply_input_aug=fused_in_aug,
+                            apply_spec_aug=fused_sp_aug,
+                            in_tail=pf_in_tail,
+                        )
+                    else:
+                        sub_b = B // det_subsplit
+                        sub_scale = 1.0 / float(det_subsplit)
+                        for sb_i in range(det_subsplit):
+                            sl = slice(sb_i * sub_b, (sb_i + 1) * sub_b)
+                            s1_single_graph.run_microbatch(
+                                feats=f_b[sl] if f_b is not None else None,
+                                feats_u8=f_u8[sl] if f_u8 is not None else None,
+                                feats_lo_sc=f_sc[sl] if f_sc is not None else None,
+                                aux_stats=a_b[sl],
+                                targets={tk: tv[sl] for tk, tv in tgt_w.items()},
+                                is_first=(sb_i == 0),
+                                loss_scale=sub_scale,
+                                apply_input_aug=fused_in_aug,
+                                apply_spec_aug=fused_sp_aug,
+                                in_tail=pf_in_tail,
+                            )
                     return s1_single_graph.step_optimizer(
-                        loss_scale=1.0,
+                        loss_scale=1.0 / float(max(1, det_subsplit)),
                         scheduler=sched1,
                         ema=ema,
                         return_metrics=True,
@@ -8136,8 +8437,7 @@ def run_production_training(
                             stage="stage1",
                             extra=ckpt_extra,
                         )
-                        if tcfg.push_checkpoints_to_hf and tcfg.push_stage1_ckpt_to_hf:
-                            _enqueue_hf_push(cp, is_step_ckpt=True)
+                        _handle_step_ckpt(cp, push_to_hf=bool(tcfg.push_stage1_ckpt_to_hf))
                 if s1_loss_accum is not None and not bool(torch.isfinite(s1_loss_accum).item()):
                     raise RuntimeError("Non-finite Stage-1 loss detected at end of Stage-1 loop")
             finally:
@@ -8488,26 +8788,27 @@ def run_production_training(
                 )
                 log.info("STAGE2 CF SPLIT: %s", stage2_split_info)
 
-            B_s2 = min(B, s2_train_ds.n_tracks)
+            B_s2 = resolve_stage2_batch_size(
+                B,
+                grad_accum,
+                s2_train_ds.n_tracks,
+                use_frozen_cache=bool(tcfg.stage2_use_frozen_cache),
+                requested_stage2_batch_size=tcfg.stage2_batch_size,
+                requested_batch_size=tcfg.batch_size,
+            )
+            log.info(
+                "Stage-2 batch size resolved: B_s2=%d (stage1_micro_bs=%d, grad_accum=%d, frozen_cache=%s, n_train_tracks=%d)",
+                B_s2,
+                B,
+                grad_accum,
+                bool(tcfg.stage2_use_frozen_cache),
+                s2_train_ds.n_tracks,
+            )
             amp_dt = torch.bfloat16 if device.type in ("cuda", "tpu", "xla") else None
             s2_val_batches: list[dict[str, Any]] = []
             best_val_s2_key: tuple[float, float] | None = None
             stage2_best_step: int | None = None
             stage2_best_val: dict[str, Any] = {}
-
-            def _val_s2_selection_key(vm: dict[str, Any]) -> tuple[float, float] | None:
-                if not vm:
-                    return None
-                mrr = float(vm.get("val_mrr", float("nan")))
-                r10 = float(vm.get("val_r@10", float("nan")))
-                loss_s = float(vm.get("val_loss_siglip", float("nan")))
-                if math.isfinite(mrr):
-                    return (mrr, -loss_s if math.isfinite(loss_s) else 0.0)
-                if math.isfinite(r10):
-                    return (r10, -loss_s if math.isfinite(loss_s) else 0.0)
-                if math.isfinite(loss_s):
-                    return (-loss_s, 0.0)
-                return None
 
             def _maybe_save_stage2_best(
                 vm: dict[str, Any],
@@ -8574,19 +8875,20 @@ def run_production_training(
 
             if tcfg.stage2_use_frozen_cache:
                 # Fast frozen-trunk Stage-2 path: extract trunk ONCE, train purely through cf_branch!
+                # Keep trunk extraction at HBM-safe Stage-1 micro_bs (not B_s2=256) so V5E1/V6E1 never OOM.
                 frozen_cache = extract_stage2_frozen_trunk_cache(
                     model,
                     s2_ds,
                     s2_opus,
                     device=device,
-                    batch_size=max(B_s2, 64),
+                    batch_size=min(max(B, 64), max(1, s2_ds.n_tracks)),
                     n_samples=n_samples,
                     max_vram_gb=tcfg.stage2_cache_max_vram_gb,
                     max_ram_gb=tcfg.stage2_cache_max_ram_gb,
                     cache_dir=work_d / "s2_frozen_cache",
                     prefer_storage=tcfg.stage2_cache_storage,
                 )
-                stage2_frozen_cache_info = frozen_cache.metadata()
+                stage2_frozen_cache_info = {**frozen_cache.metadata(), "stage2_batch_size": int(B_s2)}
                 cached_train_ds = CachedStage2PairDataset(s2_train_ds, frozen_cache, seed=tcfg.seed + 101)
                 val_out_dtype = torch.float32 if device.type == "cpu" else None
                 if s2_val_ds is not None:
@@ -8725,8 +9027,7 @@ def run_production_training(
                             stage="stage2",
                             extra={"stage2_init": stage2_init_info, "stage2_val": val_s2},
                         )
-                        if tcfg.push_checkpoints_to_hf:
-                            _enqueue_hf_push(cp2, is_step_ckpt=True)
+                        _handle_step_ckpt(cp2, push_to_hf=True)
                 if s2_loss_accum is not None and not bool(torch.isfinite(s2_loss_accum).item()):
                     raise RuntimeError("Non-finite Stage-2 loss detected at end of Stage-2 cached loop")
                 stage2_wall_s = round(time.perf_counter() - s2_t0, 2)
@@ -8876,8 +9177,7 @@ def run_production_training(
                                 stage="stage2",
                                 extra={"stage2_init": stage2_init_info, "stage2_val": val_s2},
                             )
-                            if tcfg.push_checkpoints_to_hf:
-                                _enqueue_hf_push(cp2, is_step_ckpt=True)
+                            _handle_step_ckpt(cp2, push_to_hf=True)
 
                     stage2_wall_s = round(time.perf_counter() - s2_t0, 2)
                 finally:
@@ -9051,6 +9351,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--device", choices=("auto", "cuda", "xla", "tpu", "cpu"), default="auto")
     p.add_argument("--tpu", "--accelerator", dest="tpu", default=None)
     p.add_argument("--batch-size", type=int, default=None)
+    p.add_argument("--stage2-batch-size", type=int, default=None)
     p.add_argument("--grad-accum", type=int, default=None)
     p.add_argument("--steps-stage1", type=int, default=20_000)
     p.add_argument("--steps-stage2", type=int, default=None)
@@ -9257,6 +9558,11 @@ def _train_cfg_from_args(args: argparse.Namespace) -> TrainV2Config:
         tail_spec_aug=base.tail_spec_aug,
         tail_drop_ratio=base.tail_drop_ratio,
         stage2_init_from_ema=bool(args.stage2_ema_init),
+        stage2_batch_size=(
+            args.stage2_batch_size
+            if getattr(args, "stage2_batch_size", None) is not None
+            else base.stage2_batch_size
+        ),
         stage2_use_frozen_cache=(
             bool(args.stage2_frozen_cache) if args.stage2_frozen_cache is not None else base.stage2_use_frozen_cache
         ),
@@ -9364,8 +9670,10 @@ __all__ = [
     "maybe_compile_model",
     "maybe_enable_torchao_fp8",
     "normalize_encoder_version",
+    "prune_local_step_ckpts",
     "push_checkpoint_to_hf",
     "prune_remote_hf_step_ckpts",
+    "resolve_stage2_batch_size",
     "select_prunable_hf_step_ckpts",
     "run_preflight_gate",
     "run_production_training",

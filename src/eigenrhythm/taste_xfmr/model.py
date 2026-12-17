@@ -2382,7 +2382,15 @@ def configure_end_to_end_finetuning(
             unfrozen_modules.append(f"layers[{idx}]")
 
         if unfreeze_readout_heads:
-            readout_attrs = list(_ENCODER_V2_CORE_READOUT_ATTRS)
+            if hasattr(audio_encoder, "trajectory_delta_enabled") and callable(audio_encoder.trajectory_delta_enabled):
+                use_traj_delta = bool(audio_encoder.trajectory_delta_enabled())
+            else:
+                use_traj_delta = bool(getattr(getattr(audio_encoder, "cfg", None), "use_trajectory_delta", True))
+            readout_attrs = [
+                attr
+                for attr in _ENCODER_V2_CORE_READOUT_ATTRS
+                if use_traj_delta or attr != "trajectory_delta"
+            ]
             families = list(_ENCODER_V2_CORE_FAMILIES)
             if include_global_heads:
                 readout_attrs.extend(_ENCODER_V2_GLOBAL_READOUT_ATTRS)

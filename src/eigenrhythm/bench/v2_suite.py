@@ -233,6 +233,9 @@ def load_encoder_checkpoint(
 
     model.to(device)
     model.eval()
+    extra_dict = ckpt.get("extra") if isinstance(ckpt.get("extra"), dict) else {}
+    s2_init_dict = extra_dict.get("stage2_init") if isinstance(extra_dict.get("stage2_init"), dict) else {}
+    stage2_init_from_ema = bool(s2_init_dict.get("loaded_from_ema", False))
     meta = {
         "path": str(p),
         "family": family,
@@ -241,6 +244,7 @@ def load_encoder_checkpoint(
         "arch_version": str(ckpt.get("arch_version") or getattr(model.cfg, "arch_version", "unknown")),
         "stem_type": str(getattr(model.cfg, "stem_type", "legacy")),
         "stage2_frozen_trunk": bool(ckpt.get("stage2_frozen_trunk", False)),
+        "stage2_init_from_ema": stage2_init_from_ema,
         "ema_available": bool(ema_available),
         "loaded_from_ema": bool(ema_loaded),
         "ema_max_diff_vs_model_state": round(float(ema_max_diff), 6),
@@ -260,20 +264,40 @@ def verify_stage1_vs_stage2_non_forgetting(
     strict: bool = True,
     device: str | torch.device = "cpu",
     seed: int = 7,
+    use_ema: bool | None = None,
 ) -> dict[str, Any]:
-    """Verify `max_abs_diff == 0.0` on all acoustic serving heads between Stage-1 and Stage-2."""
+    """Verify `max_abs_diff == 0.0` on all acoustic serving heads between Stage-1 and Stage-2.
+
+    When checkpoint paths are passed and `use_ema is None` (auto-match), automatically matches
+    Stage-1 EMA weights whenever Stage-2 records `extra["stage2_init"]["loaded_from_ema"] == True`,
+    and falls back to raw `model_state` otherwise. Passing explicit `use_ema=True/False` forces
+    that EMA loading mode for both checkpoints.
+    """
     if str(device).startswith("cuda") and getattr(torch.version, "hip", None):
         torch.backends.cudnn.enabled = False
-    m1 = (
-        load_encoder_checkpoint(stage1_model_or_ckpt, device=device, with_teacher_heads=False, use_ema=False)[0]
-        if isinstance(stage1_model_or_ckpt, (str, Path))
-        else stage1_model_or_ckpt
-    )
-    m2 = (
-        load_encoder_checkpoint(stage2_model_or_ckpt, device=device, with_teacher_heads=False, use_ema=False)[0]
-        if isinstance(stage2_model_or_ckpt, (str, Path))
-        else stage2_model_or_ckpt
-    )
+
+    meta1: dict[str, Any] | None = None
+    meta2: dict[str, Any] | None = None
+    if isinstance(stage2_model_or_ckpt, (str, Path)):
+        s2_load_ema = True if use_ema is None else bool(use_ema)
+        m2, meta2 = load_encoder_checkpoint(
+            stage2_model_or_ckpt, device=device, with_teacher_heads=False, use_ema=s2_load_ema
+        )
+    else:
+        m2 = stage2_model_or_ckpt
+
+    if isinstance(stage1_model_or_ckpt, (str, Path)):
+        if use_ema is not None:
+            s1_load_ema = bool(use_ema)
+        elif meta2 is not None and meta2.get("stage2_init_from_ema", False):
+            s1_load_ema = True
+        else:
+            s1_load_ema = False
+        m1, meta1 = load_encoder_checkpoint(
+            stage1_model_or_ckpt, device=device, with_teacher_heads=False, use_ema=s1_load_ema
+        )
+    else:
+        m1 = stage1_model_or_ckpt
 
     is_v2 = isinstance(m1, EncoderV2Base) and isinstance(m2, EncoderV2Base)
     heads = ACOUSTIC_NON_FORGETTING_HEADS_V2 if is_v2 else ACOUSTIC_NON_FORGETTING_HEADS_V1
@@ -325,6 +349,9 @@ def verify_stage1_vs_stage2_non_forgetting(
         "exact_zero_non_forgetting": exact_zero,
         "strict_enforced": bool(strict),
         "passed": bool(exact_zero or not strict),
+        "stage1_loaded_from_ema": bool(meta1["loaded_from_ema"]) if meta1 is not None else None,
+        "stage2_loaded_from_ema": bool(meta2["loaded_from_ema"]) if meta2 is not None else None,
+        "stage2_init_from_ema": bool(meta2["stage2_init_from_ema"]) if meta2 is not None else None,
     }
     if strict and not exact_zero:
         raise AssertionError(
@@ -2062,10 +2089,26 @@ def run_encoder_v2_eval_suite(
 
     if m1 is not None and m2 is not None:
         enforce = (report["family"] == "encoder_v2") if strict_non_forgetting is None else bool(strict_non_forgetting)
+        s2_init_ema = bool(meta2 and meta2.get("stage2_init_from_ema", False))
         ema_mismatch = bool(meta1 and meta2 and meta1["loaded_from_ema"] != meta2["loaded_from_ema"])
-        if ema_mismatch and stage1_ckpt is not None and stage2_ckpt is not None:
+        if s2_init_ema:
+            if meta1 and meta1.get("loaded_from_ema", False):
+                nf_rep = verify_stage1_vs_stage2_non_forgetting(
+                    m1, m2, strict=enforce, device=device, seed=seed
+                )
+            elif stage1_ckpt is not None and stage2_ckpt is not None:
+                nf_rep = verify_stage1_vs_stage2_non_forgetting(
+                    stage1_ckpt, stage2_ckpt, strict=enforce, device=device, seed=seed, use_ema=True
+                )
+            else:
+                nf_rep = verify_stage1_vs_stage2_non_forgetting(
+                    m1, m2, strict=enforce, device=device, seed=seed
+                )
+            nf_rep["checked_on"] = "stage1_ema_vs_stage2_ema_init"
+            report["non_forgetting"] = nf_rep
+        elif ema_mismatch and stage1_ckpt is not None and stage2_ckpt is not None:
             nf_rep = verify_stage1_vs_stage2_non_forgetting(
-                stage1_ckpt, stage2_ckpt, strict=enforce, device=device, seed=seed
+                stage1_ckpt, stage2_ckpt, strict=enforce, device=device, seed=seed, use_ema=False
             )
             nf_rep["checked_on"] = "raw_model_state (stage1 has ema_state while stage2 has ema_state=None)"
             report["non_forgetting"] = nf_rep

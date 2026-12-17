@@ -185,9 +185,30 @@ def main(argv: list[str] | None = None) -> int:
         report["stage2_neural_health"] = check_encoder_neural_health(m2, device=device, seed=args.seed + 1)
 
     if s1_ckpt is not None and s2_ckpt is not None:
-        report["non_forgetting"] = verify_stage1_vs_stage2_non_forgetting(
-            s1_ckpt, s2_ckpt, strict=True, device=device, seed=args.seed
-        )
+        s2_init_ema = bool(meta2 and meta2.get("stage2_init_from_ema", False))
+        ema_mismatch = bool(meta1 and meta2 and meta1["loaded_from_ema"] != meta2["loaded_from_ema"])
+        if s2_init_ema and m1 is not None and m2 is not None and meta1 and meta1.get("loaded_from_ema", False):
+            nf_rep = verify_stage1_vs_stage2_non_forgetting(
+                m1, m2, strict=True, device=device, seed=args.seed
+            )
+            nf_rep["checked_on"] = "stage1_ema_vs_stage2_ema_init"
+            report["non_forgetting"] = nf_rep
+        elif s2_init_ema:
+            nf_rep = verify_stage1_vs_stage2_non_forgetting(
+                s1_ckpt, s2_ckpt, strict=True, device=device, seed=args.seed, use_ema=True
+            )
+            nf_rep["checked_on"] = "stage1_ema_vs_stage2_ema_init"
+            report["non_forgetting"] = nf_rep
+        elif ema_mismatch:
+            nf_rep = verify_stage1_vs_stage2_non_forgetting(
+                s1_ckpt, s2_ckpt, strict=True, device=device, seed=args.seed, use_ema=False
+            )
+            nf_rep["checked_on"] = "raw_model_state (stage1 has ema_state while stage2 has ema_state=None)"
+            report["non_forgetting"] = nf_rep
+        else:
+            report["non_forgetting"] = verify_stage1_vs_stage2_non_forgetting(
+                s1_ckpt, s2_ckpt, strict=True, device=device, seed=args.seed, use_ema=bool(args.use_ema)
+            )
 
     # Prefer checkpoint with EMA acoustic weights loaded (in v2.1 stage1 has EMA; in v2.2 stage2 may also have EMA)
     if m2 is not None and meta2 and meta2.get("loaded_from_ema"):

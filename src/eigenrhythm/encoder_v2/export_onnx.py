@@ -66,8 +66,10 @@ def export_v2_fp32_onnx(
         hop = int(raw_model.cfg.hop_length) if hasattr(raw_model, "cfg") else HOP_LENGTH
         n_frames = int(chunk_samples) // hop
     n_channels = int(raw_model.frontend.out_channels)
-    dummy_feats = torch.randn(1, n_channels, n_frames, dtype=torch.float32)
-    dummy_aux = torch.randn(1, n_frames, 4, dtype=torch.float32)
+    # Use B=2 dummy input so Dynamo/torch.export never 0/1-specializes the batch dim to static 1
+    export_batch = 2 if max(2, int(max_batch)) >= 2 else 1
+    dummy_feats = torch.randn(export_batch, n_channels, n_frames, dtype=torch.float32)
+    dummy_aux = torch.randn(export_batch, n_frames, 4, dtype=torch.float32)
 
     out_names = list(ONNX_V22_OUTPUT_NAMES if getattr(raw_model.cfg, "with_acoustic_mrl_head", False) else ONNX_V2_OUTPUT_NAMES)
     batch_dim = torch.export.Dim("batch", min=1, max=max(2, int(max_batch)))
@@ -89,11 +91,25 @@ def export_v2_fp32_onnx(
             raw_model.train()
 
     sidecar = p.with_name(p.name + ".data")
+    proto = onnx.load(str(p), load_external_data=sidecar.exists())
+    meta_entries = {
+        "contiguous_energy_bands": (
+            "true" if bool(getattr(raw_model.cfg, "contiguous_energy_bands", False)) else "false"
+        ),
+        "arch_version": str(getattr(raw_model.cfg, "arch_version", "unknown")),
+    }
+    existing_props = {prop.key: prop for prop in proto.metadata_props}
+    for mk, mv in meta_entries.items():
+        if mk in existing_props:
+            existing_props[mk].value = mv
+        else:
+            prop = proto.metadata_props.add()
+            prop.key = mk
+            prop.value = mv
+    tmp = p.with_name(f".tmp_{p.name}")
+    onnx.save_model(proto, str(tmp), save_as_external_data=False)
+    os.replace(tmp, p)
     if sidecar.exists():
-        proto = onnx.load(str(p), load_external_data=True)
-        tmp = p.with_name(f".tmp_{p.name}")
-        onnx.save_model(proto, str(tmp), save_as_external_data=False)
-        os.replace(tmp, p)
         sidecar.unlink(missing_ok=True)
     return p
 
@@ -124,17 +140,44 @@ def quantize_v2_int8_onnx(
     )
 
 
+def infer_onnx_contiguous_energy_bands(sess) -> bool:
+    """Infer whether an ONNX session expects `contiguous_energy_bands=True` (`v2.2`/`v2.3`) vs legacy bands."""
+    try:
+        meta = sess.get_modelmeta()
+        cmap = getattr(meta, "custom_metadata_map", None) or {}
+        if "contiguous_energy_bands" in cmap:
+            raw = str(cmap["contiguous_energy_bands"]).strip().lower()
+            if raw in ("1", "true", "yes"):
+                return True
+            if raw in ("0", "false", "no"):
+                return False
+    except Exception:
+        pass
+    try:
+        out_names = {o.name for o in sess.get_outputs()}
+        if "acoustic_mrl_emb" in out_names:
+            return True
+    except Exception:
+        pass
+    return False
+
+
 def run_v2_external_stft_onnx(
     sess,
     audio: np.ndarray | torch.Tensor,
     *,
-    contiguous_energy_bands: bool = False,
+    contiguous_energy_bands: bool | None = None,
     fft_workers: int = 1,
 ) -> dict[str, np.ndarray]:
     """Run PocketFFT external-STFT feature extraction + ONNX Runtime inference for all serving heads."""
+    use_contig = (
+        bool(contiguous_energy_bands)
+        if contiguous_energy_bands is not None
+        else infer_onnx_contiguous_energy_bands(sess)
+    )
     aligned = _align_audio_to_static_onnx_frames(sess, audio)
     feats, aux = extract_stft_features_numpy(
-        aligned, contiguous_energy_bands=contiguous_energy_bands, fft_workers=fft_workers
+        aligned, contiguous_energy_bands=use_contig, fft_workers=fft_workers
     )
     out_names = [o.name for o in sess.get_outputs()] or list(ONNX_V2_OUTPUT_NAMES)
     outs = sess.run(out_names, {"feats": feats, "aux_stats": aux})
@@ -276,6 +319,7 @@ __all__ = [
     "convert_v2_fp16_onnx",
     "export_v2_all_variants",
     "export_v2_fp32_onnx",
+    "infer_onnx_contiguous_energy_bands",
     "quantize_v2_int8_onnx",
     "run_v2_external_stft_onnx",
     "verify_v2_onnx_parity",

@@ -115,6 +115,7 @@ class TrainColabConfig:
     warm_start_reset_heads: bool = True
     # High-MFU training knobs (`None` -> auto-select unmasked-safe batch size for detected GPU)
     batch_size: int | None = 256
+    stage2_batch_size: int | None = None
     steps_stage1: int = 20_000
     steps_stage2: int = 6_000
     warmup_steps: int = 500
@@ -140,6 +141,25 @@ class TrainColabConfig:
 
     def __post_init__(self) -> None:
         self.version = _normalize_version(self.version)
+        if self.arch_preset is not None:
+            ap = str(self.arch_preset).strip().lower() or None
+            self.arch_preset = ap
+            if ap == "v2.3-w4-wide" and self.version == "v2.1":
+                raise ValueError(
+                    "Incompatible config: --version v2.1 cannot be combined with --arch-preset v2.3-w4-wide "
+                    "(v2.1 disables ZCA whitening, loudness PC removal, and v2.2+ input aug). "
+                    "Omit --version or pass --version v2.3 (or v2.2)."
+                )
+            if ap == "v2.2-base" and self.version != "v2.2":
+                raise ValueError(
+                    f"Incompatible config: --version {self.version} cannot be combined with --arch-preset v2.2-base. "
+                    "Omit --version or pass --version v2.2."
+                )
+            if ap == "v2.1-base" and self.version != "v2.1":
+                raise ValueError(
+                    f"Incompatible config: --version {self.version} cannot be combined with --arch-preset v2.1-base. "
+                    "Omit --version or pass --version v2.1."
+                )
         if self.hf_ckpt_prefix is None:
             if self.version == "v2.3" or self.arch_preset == "v2.3-w4-wide":
                 self.hf_ckpt_prefix = "wave4_v23_checkpoints"
@@ -150,6 +170,8 @@ class TrainColabConfig:
         self.hf_ckpt_prefix = _validate_hf_ckpt_prefix(self.version, self.hf_ckpt_prefix)
         if self.batch_size is not None and int(self.batch_size) <= 0:
             self.batch_size = None
+        if self.stage2_batch_size is not None and int(self.stage2_batch_size) <= 0:
+            self.stage2_batch_size = None
         if self.grad_accum is not None and int(self.grad_accum) <= 0:
             self.grad_accum = None
         self.device = (self.device or "auto").strip().lower()
@@ -298,6 +320,8 @@ def _build_remote_train_script(dcfg: TrainColabConfig, *, run_id: str | None = N
     worker_args.append(f"  --loop-upper-repeats {int(dcfg.loop_upper_repeats)}")
     if dcfg.batch_size is not None:
         worker_args.append(f"  --batch-size {int(dcfg.batch_size)}")
+    if dcfg.stage2_batch_size is not None:
+        worker_args.append(f"  --stage2-batch-size {int(dcfg.stage2_batch_size)}")
     if dcfg.grad_accum is not None:
         worker_args.append(f"  --grad-accum {int(dcfg.grad_accum)}")
     if dcfg.device and dcfg.device != "auto":
@@ -942,9 +966,47 @@ def run_train_colab(
             stop_fn(resolved_cfg, dcfg.session)
 
 
+def _resolve_colab_version_and_preset(
+    version: str | None,
+    arch_preset: str | None,
+    *,
+    resume_from: str | None = None,
+) -> tuple[str, str | None]:
+    """Mirror `w3_train_worker._train_cfg_from_args` version/preset resolution and fail-closed guards."""
+    ap = None if arch_preset is None else (str(arch_preset).strip().lower() or None)
+    if version is None:
+        if ap == "v2.3-w4-wide":
+            ver = "v2.3"
+        elif ap == "v2.2-base":
+            ver = "v2.2"
+        else:
+            ver = "v2.1"
+    else:
+        ver = _normalize_version(version)
+        if ap == "v2.3-w4-wide" and ver == "v2.1":
+            raise ValueError(
+                "Incompatible CLI flags: --version v2.1 cannot be combined with --arch-preset v2.3-w4-wide "
+                "(v2.1 disables ZCA whitening, loudness PC removal, and v2.2+ input aug). "
+                "Omit --version or pass --version v2.3 (or v2.2)."
+            )
+        if ap == "v2.2-base" and ver != "v2.2":
+            raise ValueError(
+                f"Incompatible CLI flags: --version {ver} cannot be combined with --arch-preset v2.2-base. "
+                "Omit --version or pass --version v2.2."
+            )
+        if ap == "v2.1-base" and ver != "v2.1":
+            raise ValueError(
+                f"Incompatible CLI flags: --version {ver} cannot be combined with --arch-preset v2.1-base. "
+                "Omit --version or pass --version v2.1."
+            )
+    if ver == "v2.3" and ap is None and not resume_from:
+        ap = "v2.3-w4-wide"
+    return ver, ap
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Wave 3 Colab high-MFU encoder_v2_base training launcher (#550 / #596)")
-    p.add_argument("--version", choices=("v2.1", "v2.2", "v2.3", "v21", "v22", "v23"), default="v2.1")
+    p.add_argument("--version", choices=("v2.1", "v2.2", "v2.3", "v21", "v22", "v23"), default=None)
     p.add_argument("--arch-preset", choices=("v2.1-base", "v2.2-base", "v2.3-w4-wide"), default=None)
     p.add_argument("--session", default=None)
     p.add_argument("--reuse-session", action="store_true")
@@ -991,6 +1053,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--no-warm-start-reset-heads", dest="warm_start_reset_heads", action="store_false", default=True)
     # High-MFU training knobs
     p.add_argument("--batch-size", type=int, default=None)
+    p.add_argument("--stage2-batch-size", type=int, default=None)
     p.add_argument("--steps-stage1", type=int, default=20_000)
     p.add_argument("--steps-stage2", type=int, default=None)
     p.add_argument("--warmup-steps", type=int, default=500)
@@ -1018,12 +1081,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return p.parse_args(argv)
 
 
-def main(argv: list[str] | None = None) -> int:
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
-    args = parse_args(argv)
-    ver = _normalize_version(args.version)
-    if ver == "v2.3" or args.arch_preset == "v2.3-w4-wide":
-        base = TrainColabConfig.v23_defaults()
+def _colab_cfg_from_args(args: argparse.Namespace) -> TrainColabConfig:
+    ver, resolved_arch_preset = _resolve_colab_version_and_preset(
+        args.version, args.arch_preset, resume_from=getattr(args, "resume_from", None)
+    )
+    if ver == "v2.3" or resolved_arch_preset == "v2.3-w4-wide":
+        base = TrainColabConfig.v23_defaults(version=ver, arch_preset=resolved_arch_preset)
     elif ver == "v2.2":
         base = TrainColabConfig.v22_defaults()
     else:
@@ -1036,9 +1099,9 @@ def main(argv: list[str] | None = None) -> int:
             tpu_val = acc_spec.gpu
         else:
             gpus = (acc_spec.raw,)
-    dcfg = TrainColabConfig(
+    return TrainColabConfig(
         version=ver,
-        arch_preset=args.arch_preset if args.arch_preset is not None else base.arch_preset,
+        arch_preset=resolved_arch_preset if resolved_arch_preset is not None else base.arch_preset,
         session=args.session if args.session is not None else base.session,
         reuse_session=args.reuse_session,
         snipe_gpus=gpus,
@@ -1074,6 +1137,11 @@ def main(argv: list[str] | None = None) -> int:
         warm_start_from=args.warm_start_from,
         warm_start_reset_heads=bool(args.warm_start_reset_heads),
         batch_size=args.batch_size if args.batch_size is not None else base.batch_size,
+        stage2_batch_size=(
+            args.stage2_batch_size
+            if getattr(args, "stage2_batch_size", None) is not None
+            else base.stage2_batch_size
+        ),
         steps_stage1=args.steps_stage1,
         steps_stage2=args.steps_stage2 if args.steps_stage2 is not None else base.steps_stage2,
         warmup_steps=args.warmup_steps,
@@ -1101,6 +1169,12 @@ def main(argv: list[str] | None = None) -> int:
         heartbeat_interval_s=args.heartbeat_s,
         max_stream_reconnects=args.max_stream_reconnects,
     )
+
+
+def main(argv: list[str] | None = None) -> int:
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    args = parse_args(argv)
+    dcfg = _colab_cfg_from_args(args)
     res = run_train_colab(dcfg, dry_run=args.dry_run)
     print(json.dumps(res, indent=2))
     return 0
