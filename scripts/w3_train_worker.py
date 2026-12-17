@@ -7626,7 +7626,16 @@ def run_production_training(
                     pre_pf_sampler_state = init_s1_sampler_state
                 pre_pf_py_rng = random.getstate()
                 pre_pf_np_rng = np.random.get_state()
-                pre_pf_ema_state = {k: v.detach().cpu().clone() for k, v in ema.state_dict().items()}
+                def _clone_state_obj(obj: Any) -> Any:
+                    if isinstance(obj, torch.Tensor):
+                        return obj.detach().cpu().clone()
+                    if isinstance(obj, dict):
+                        return {k: _clone_state_obj(v) for k, v in obj.items()}
+                    if isinstance(obj, list):
+                        return [_clone_state_obj(v) for v in obj]
+                    return copy.deepcopy(obj)
+
+                pre_pf_ema_state = _clone_state_obj(ema.state_dict())
 
                 # Mandatory fail-closed pre-flight gate on REAL union_rows & blocklists!
                 pf_report = run_preflight_gate(

@@ -2413,7 +2413,6 @@ class CompiledPostBackwardStep:
                 wd = sp["weight_decay"]
                 lr_t = lr_tensors[idx]
                 st_t = step_tensors[idx]
-                n_p = len(params)
 
                 safe_grads = [torch.where(is_finite, g, torch.zeros_like(g)) for g in raw_grads]
                 if clip_coef is not None:
@@ -2435,21 +2434,15 @@ class CompiledPostBackwardStep:
 
                 torch._foreach_lerp_(exp_avgs, safe_grads, one_minus_b1)
                 torch._foreach_mul_(exp_avg_sqs, b2_eff)
-                torch._foreach_addcmul_(
-                    exp_avg_sqs,
-                    safe_grads,
-                    safe_grads,
-                    one_minus_b2.reshape(1).repeat(n_p),
-                )
+                g_sq = torch._foreach_mul(safe_grads, safe_grads)
+                torch._foreach_mul_(g_sq, one_minus_b2)
+                torch._foreach_add_(exp_avg_sqs, g_sq)
                 denom = torch._foreach_sqrt(exp_avg_sqs)
                 torch._foreach_mul_(denom, inv_bc2_sqrt)
                 torch._foreach_add_(denom, eps)
-                torch._foreach_addcdiv_(
-                    params,
-                    exp_avgs,
-                    denom,
-                    neg_step_size.reshape(1).repeat(n_p),
-                )
+                step_upd = torch._foreach_div(exp_avgs, denom)
+                torch._foreach_mul_(step_upd, neg_step_size)
+                torch._foreach_add_(params, step_upd)
 
             if ema_dsts and ema_step_t is not None:
                 ema_step_t.add_(fin_f)
