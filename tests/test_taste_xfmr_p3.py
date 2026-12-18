@@ -961,11 +961,25 @@ def test_dpo_module_train_keeps_ref_model_permanently_in_eval() -> None:
             rejected_idx,
             return_metrics=True,
         )
-        assert abs(m_eq["loss_kl"]) < 1e-7, f"Expected loss_kl==0, got {m_eq['loss_kl']}"
+        # Under CPU autograd vs no_grad, kernel reduction order can differ by ~1-5 fp32 ULPs (~1e-7)
+        # depending on OpenMP thread count (e.g. xdist threads=1 -> 1.056e-7 vs ~0.14 with dropout).
+        assert abs(m_eq["loss_kl"]) < 1e-6, f"Expected loss_kl~0, got {m_eq['loss_kl']}"
         assert abs(m_eq["dpo_policy_margin"] - m_eq["dpo_ref_margin"]) < 1e-6
         assert abs(m_eq["loss_dpo"] - math.log(2.0)) < 1e-6
         assert abs(m_eq.get("loss_logit_scale_anchor", 0.0)) < 1e-7
         assert abs(float(loss_eq.item()) - math.log(2.0)) < 1e-6
+    # Under matched no_grad dispatch, policy == ref yields exact 0.0 KL.
+    with torch.no_grad():
+        _, m_ng = dpo_mod(
+            batch["hist_audio"],
+            batch["hist_engagement"],
+            batch["hist_mask"],
+            batch["cand_audio"],
+            chosen_idx,
+            rejected_idx,
+            return_metrics=True,
+        )
+    assert m_ng["loss_kl"] == 0.0, f"Expected exact 0.0 KL under no_grad, got {m_ng['loss_kl']}"
     # Verify live gradients still flow into policy_model parameters
     pol.zero_grad(set_to_none=True)
     loss_eq.backward()

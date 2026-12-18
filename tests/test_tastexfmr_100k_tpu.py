@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import math
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -2182,6 +2183,368 @@ def test_train_nan_check_every_catches_finite_loss_nan_grad_before_opt_step(tmp_
     # Weights MUST remain 100% finite because _flush_finite_check aborted BEFORE opt.step()!
     for name, p in model.named_parameters():
         assert torch.isfinite(p).all(), f"opt.step() poisoned parameter {name} despite NaN guard"
+
+
+# ---------------------------------------------------------------------------
+# `#620` TorchTPU Eager Indexed DPO Ref Logits Regression & Mutant Tests
+# ---------------------------------------------------------------------------
+
+
+def test_dpo_tpu_compile_keeps_ref_logits_eager_and_compiles_policy_dpo():
+    """`#620`: TPU compile compiles TasteIndexedDPOForwardLossModule while keeping TasteIndexedRefLogitsModule eager."""
+    from eigenrhythm.taste_xfmr.dpo import (
+        TasteIndexedDPOForwardLossModule,
+        TasteIndexedRefLogitsModule,
+        build_indexed_dpo_modules,
+        should_compile_dpo_ref_module,
+    )
+
+    torch.manual_seed(620)
+    store = _make_small_catalog_store(16, seed=620, gather_dtype=torch.float32)
+    dev_cat = store.to_device_table("cpu", dtype=torch.float32)
+    mcfg = TasteXfmrConfig.with_v22_heads("tiny", include_cf=True, dropout=0.5, cf_dropout_prob=0.5)
+    pol = UserTasteTransformer(mcfg)
+    ref = UserTasteTransformer(mcfg)
+    ref.load_state_dict(pol.state_dict(), strict=True)
+    dpo_crit = TasteXfmrDPOLoss(TasteXfmrDPOConfig())
+
+    fake_tpu = SimpleNamespace(type="tpu", __str__=lambda self: "tpu")
+
+    # 1. Decision matrix: TPU defaults to eager ref; CUDA/CPU preserve ref compilation; opt-in override works.
+    assert should_compile_dpo_ref_module(enable_compile=True, backend="tpu", device="cpu") is False
+    assert should_compile_dpo_ref_module(enable_compile=True, backend=None, device=fake_tpu) is False
+    assert should_compile_dpo_ref_module(enable_compile=True, backend=None, device="tpu:0") is False
+    assert should_compile_dpo_ref_module(enable_compile=True, backend="tpu", device=fake_tpu, compile_ref_on_tpu=True) is True
+    assert should_compile_dpo_ref_module(enable_compile=True, backend=None, device=torch.device("cuda")) is True
+    assert should_compile_dpo_ref_module(enable_compile=True, backend=None, device=torch.device("cpu")) is True
+    assert should_compile_dpo_ref_module(enable_compile=True, backend="aot_eager", device=torch.device("cpu")) is True
+    assert should_compile_dpo_ref_module(enable_compile=False, backend=None, device=torch.device("cuda")) is False
+
+    # 2. TPU compile path: ONLY TasteIndexedDPOForwardLossModule is compiled; TasteIndexedRefLogitsModule stays eager.
+    class _MarkedCompiled(torch.nn.Module):
+        def __init__(self, inner: torch.nn.Module):
+            super().__init__()
+            self._orig_mod = inner
+
+        def forward(self, *args, **kwargs):
+            return self._orig_mod(*args, **kwargs)
+
+    tpu_compile_calls: list[tuple[str, dict[str, object]]] = []
+
+    def _spy_compile(mod: torch.nn.Module, **kwargs) -> torch.nn.Module:
+        tpu_compile_calls.append((type(mod).__name__, dict(kwargs)))
+        return _MarkedCompiled(mod)
+
+    ref_tpu, dpo_tpu = build_indexed_dpo_modules(
+        pol,
+        ref,
+        dpo_crit,
+        dev_cat,
+        enable_compile=True,
+        compile_mode="default",
+        backend=None,
+        device=fake_tpu,
+        fullgraph=False,
+        compile_fn=_spy_compile,
+    )
+    assert isinstance(ref_tpu, TasteIndexedRefLogitsModule)
+    assert not hasattr(ref_tpu, "_orig_mod"), "TPU ref module must stay eager (uncompiled)"
+    assert isinstance(dpo_tpu, _MarkedCompiled)
+    assert isinstance(dpo_tpu._orig_mod, TasteIndexedDPOForwardLossModule)
+    assert [c[0] for c in tpu_compile_calls] == ["TasteIndexedDPOForwardLossModule"]
+    assert tpu_compile_calls[0][1]["backend"] == "tpu"
+    assert tpu_compile_calls[0][1]["enable_compile"] is True
+
+    # 3. Exact 0.0 numerical parity vs eager ref_model + permanent eval()/requires_grad=False under .train() tamper.
+    h_idx = torch.tensor([[0, 2, 5, 9], [1, 4, 7, 12], [3, 6, 10, 15]], dtype=torch.int32)
+    c_idx = torch.tensor(
+        [[1, 3, 6, 8, 11, 14], [0, 2, 5, 9, 13, 15], [2, 4, 7, 10, 12, 14]],
+        dtype=torch.int32,
+    )
+    eng = ImplicitEngagement(
+        completion_ratio=torch.full((3, 4), 0.9),
+        play_count=torch.ones(3, 4),
+        recency_sec=torch.tensor([[400.0, 300.0, 200.0, 100.0]] * 3),
+        delta_prev_sec=torch.tensor([[0.0, 100.0, 100.0, 100.0]] * 3),
+        session_boundary=torch.tensor([[1.0, 0.0, 0.0, 0.0]] * 3),
+    )
+    hist_mask = torch.ones(3, 4, dtype=torch.bool)
+    cand_valid = torch.ones(3, 6, dtype=torch.bool)
+    chosen_idx = torch.tensor([0, 1, 2], dtype=torch.long)
+    rejected_idx = torch.tensor([3, 4, 5], dtype=torch.long)
+
+    # Tamper mutant: force .train() on both wrapper and underlying ref_model (with dropout=0.5)
+    ref_tpu.train(True)
+    assert ref.training is False
+    assert all(not m.training for m in ref.modules())
+    assert all(not p.requires_grad for p in ref.parameters())
+
+    ref.train(True)
+    ref_logits_tpu = ref_tpu(
+        h_idx, c_idx, eng.completion_ratio, eng.play_count,
+        eng.recency_sec, eng.delta_prev_sec, eng.session_boundary, hist_mask,
+    )
+    assert ref.training is False, "TasteIndexedRefLogitsModule.forward must enforce ref_model.eval()"
+    assert ref_logits_tpu.requires_grad is False
+    assert torch.isfinite(ref_logits_tpu).all()
+
+    with torch.no_grad():
+        ref_logits_eager = ref(
+            dev_cat.gather_leading(h_idx), eng, hist_mask, cand_audio=dev_cat.gather_leading(c_idx)
+        )["logits"]
+    max_ref_diff = float((ref_logits_tpu - ref_logits_eager).abs().max().item())
+    assert max_ref_diff == 0.0, f"Expected exact 0.0 diff vs eager ref_model, got {max_ref_diff}"
+
+    # Verify compiled (aot_eager) TasteIndexedDPOForwardLossModule + eager TasteIndexedRefLogitsModule parity & grads.
+    ref_aot, dpo_aot = build_indexed_dpo_modules(
+        pol,
+        ref,
+        dpo_crit,
+        dev_cat,
+        enable_compile=True,
+        backend="aot_eager",
+        device=torch.device("cpu"),
+        fullgraph=False,
+    )
+    # On CPU with backend='aot_eager', both modules compile (preserving non-TPU behavior).
+    assert hasattr(ref_aot, "_orig_mod")
+    assert hasattr(dpo_aot, "_orig_mod")
+
+    pol.zero_grad(set_to_none=True)
+    dpo_tpu.train()
+    loss_tpu = dpo_tpu(
+        h_idx, c_idx, eng.completion_ratio, eng.play_count,
+        eng.recency_sec, eng.delta_prev_sec, eng.session_boundary, hist_mask,
+        chosen_idx, rejected_idx, cand_valid_mask=cand_valid, ref_logits=ref_logits_tpu,
+    )
+    loss_eager_direct, m_eager = TasteDPOForwardLossModule(
+        pol, ref, dpo_crit, match_eval_stochasticity=True
+    )(
+        dev_cat.gather_leading(h_idx), eng, hist_mask, dev_cat.gather_leading(c_idx),
+        chosen_idx, rejected_idx, cand_valid_mask=cand_valid, ref_logits=ref_logits_eager,
+        return_metrics=True,
+    )
+    assert float((loss_tpu - loss_eager_direct).abs().item()) == 0.0
+    assert abs(m_eager["loss_kl"]) < 1e-6
+    assert abs(m_eager["loss_dpo"] - math.log(2.0)) < 1e-6
+
+    loss_tpu.backward()
+    pol_grad_norm = sum(float(p.grad.abs().sum().item()) for p in pol.parameters() if p.grad is not None)
+    assert math.isfinite(pol_grad_norm) and pol_grad_norm > 0.0
+    assert all(p.grad is None for p in ref.parameters())
+
+    # 4. Non-TPU (CUDA) compile path MUST still compile BOTH ref and policy modules.
+    cuda_compile_calls: list[tuple[str, dict[str, object]]] = []
+
+    def _spy_cuda_compile(mod: torch.nn.Module, **kwargs) -> torch.nn.Module:
+        cuda_compile_calls.append((type(mod).__name__, dict(kwargs)))
+        return _MarkedCompiled(mod)
+
+    ref_cuda, dpo_cuda = build_indexed_dpo_modules(
+        pol,
+        ref,
+        dpo_crit,
+        dev_cat,
+        enable_compile=True,
+        compile_mode="default",
+        backend=None,
+        device=torch.device("cuda"),
+        fullgraph=False,
+        compile_fn=_spy_cuda_compile,
+    )
+    assert isinstance(ref_cuda, _MarkedCompiled)
+    assert isinstance(dpo_cuda, _MarkedCompiled)
+    assert [c[0] for c in cuda_compile_calls] == [
+        "TasteIndexedRefLogitsModule",
+        "TasteIndexedDPOForwardLossModule",
+    ]
+    assert cuda_compile_calls[0][1]["backend"] is None
+
+    # 5. enable_compile=False keeps both eager without calling compile_fn.
+    no_compile_calls: list[str] = []
+    ref_nc, dpo_nc = build_indexed_dpo_modules(
+        pol,
+        ref,
+        dpo_crit,
+        dev_cat,
+        enable_compile=False,
+        device=torch.device("cuda"),
+        compile_fn=lambda mod, **kw: (no_compile_calls.append(type(mod).__name__) or mod),
+    )
+    assert no_compile_calls == []
+    assert isinstance(ref_nc, TasteIndexedRefLogitsModule)
+    assert isinstance(dpo_nc, TasteIndexedDPOForwardLossModule)
+
+    # 6. Adversarial NaN-ref-logits mutant (simulating live V6E1 trailing-row NaN corruption):
+    #    DPO loss MUST propagate NaN (fail closed), never silently absorb into finite loss.
+    bad_ref_logits = ref_logits_tpu.clone()
+    bad_ref_logits[-2:, :] = float("nan")
+    loss_bad = dpo_tpu(
+        h_idx, c_idx, eng.completion_ratio, eng.play_count,
+        eng.recency_sec, eng.delta_prev_sec, eng.session_boundary, hist_mask,
+        chosen_idx, rejected_idx, cand_valid_mask=cand_valid, ref_logits=bad_ref_logits,
+    )
+    assert not torch.isfinite(loss_bad), f"Expected non-finite loss on NaN ref_logits mutant, got {loss_bad}"
+
+
+def test_p9_worker_dpo_tpu_path_keeps_ref_eager_and_fails_closed_on_nan_ref_mutant(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """`#620`: worker DPO TPU path compiles only TasteIndexedDPOForwardLossModule, keeps ref eager, and fails closed on NaN ref."""
+    from eigenrhythm.taste_xfmr.dpo import TasteIndexedDPOForwardLossModule
+
+    worker = _load_script_module("scripts/p9_tastexfmr_worker.py", "_test_p9_worker_dpo_tpu_620")
+
+    # 1. Device plan exposes dpo_compile_ref=False on TPU, True on CUDA/CPU when use_compile=True.
+    fake_tpu_dev = SimpleNamespace(type="tpu", __str__=lambda self: "tpu")
+    monkeypatch.setattr(worker, "resolve_torch_device", lambda _req: fake_tpu_dev)
+    monkeypatch.setattr(worker, "is_tpu_device", lambda d: getattr(d, "type", "") == "tpu")
+    monkeypatch.setattr(worker, "is_xla_device", lambda d: getattr(d, "type", "") == "xla")
+
+    tpu_plan = worker.resolve_worker_device_plan(worker.P9WorkerConfig(preset="tiny", use_compile=True, enable_dpo=True))
+    assert tpu_plan["compile_backend"] == "tpu"
+    assert tpu_plan["dpo_compile_ref"] is False
+
+    cuda_plan = worker.resolve_worker_device_plan(
+        worker.P9WorkerConfig(preset="tiny", use_compile=True, enable_dpo=True),
+        device_override="cuda",
+    )
+    assert cuda_plan["dpo_compile_ref"] is True
+
+    # 2. Run actual run_p9_dpo_stage on CPU tensors with compile_backend='tpu' and spied maybe_compile_taste_module.
+    torch.manual_seed(6201)
+    store = _make_small_catalog_store(20, seed=6201, gather_dtype=torch.float32)
+    dev_cat = store.to_device_table("cpu", dtype=torch.float32)
+    mcfg = TasteXfmrConfig.with_v22_heads("tiny", include_cf=True, dropout=0.1, cf_dropout_prob=0.1)
+    pol = UserTasteTransformer(mcfg)
+    pop_prior = np.linspace(1e-4, 1e-1, 20, dtype=np.float32)
+
+    def _make_idx_batch(seed: int) -> dict[str, object]:
+        gen = torch.Generator().manual_seed(seed)
+        h_idx = torch.randint(0, 20, (4, 4), generator=gen, dtype=torch.int32)
+        c_idx = torch.randint(0, 20, (4, 6), generator=gen, dtype=torch.int32)
+        pos_mask = torch.zeros(4, 6, dtype=torch.bool)
+        pos_mask[:, 0] = True
+        return {
+            "hist_item_idx": h_idx,
+            "cand_item_idx": c_idx,
+            "hist_engagement": ImplicitEngagement(
+                completion_ratio=torch.full((4, 4), 0.9),
+                play_count=torch.ones(4, 4),
+                recency_sec=torch.tensor([[400.0, 300.0, 200.0, 100.0]] * 4),
+                delta_prev_sec=torch.tensor([[0.0, 100.0, 100.0, 100.0]] * 4),
+                session_boundary=torch.tensor([[1.0, 0.0, 0.0, 0.0]] * 4),
+            ),
+            "hist_mask": torch.ones(4, 4, dtype=torch.bool),
+            "pos_mask": pos_mask,
+            "cand_valid_mask": torch.ones(4, 6, dtype=torch.bool),
+            "seen_cand_mask": torch.zeros(4, 6, dtype=torch.bool),
+        }
+
+    class _IdxLoader:
+        dataset = object()
+
+        def __iter__(self):
+            for i in range(1, 10):
+                yield _make_idx_batch(6300 + i)
+
+    compile_events: list[tuple[str, str | None]] = []
+    indexed_calls = {"ref": 0, "dpo": 0}
+
+    def _spy_worker_compile(mod: torch.nn.Module, **kwargs) -> torch.nn.Module:
+        compile_events.append((type(mod).__name__, kwargs.get("backend")))
+        orig_fwd = mod.forward
+
+        def _counted_dpo_fwd(*f_args, **f_kwargs):
+            indexed_calls["dpo"] += 1
+            return orig_fwd(*f_args, **f_kwargs)
+
+        mod.forward = _counted_dpo_fwd  # type: ignore[method-assign]
+        return mod
+
+    orig_build_clean = worker.build_indexed_dpo_modules
+
+    def _counted_build(*args, **kwargs):
+        ref_m, dpo_m = orig_build_clean(*args, **kwargs)
+        orig_ref_fwd = ref_m.forward
+
+        def _counted_ref_fwd(*f_args, **f_kwargs):
+            indexed_calls["ref"] += 1
+            return orig_ref_fwd(*f_args, **f_kwargs)
+
+        ref_m.forward = _counted_ref_fwd  # type: ignore[method-assign]
+        return ref_m, dpo_m
+
+    monkeypatch.setattr(worker, "maybe_compile_taste_module", _spy_worker_compile)
+    monkeypatch.setattr(worker, "build_indexed_dpo_modules", _counted_build)
+    monkeypatch.setattr(worker, "is_tpu_device", lambda _d: False)
+
+    # dpo_steps=3, log_every=50 -> step 1 is log, step 2 is non-log (exercises eager ref + compiled DPO), step 3 is final log
+    wcfg = worker.P9WorkerConfig(
+        preset="tiny",
+        use_bf16=False,
+        use_compile=True,
+        compile_backend="tpu",
+        enable_dpo=True,
+        dpo_steps=3,
+        dpo_warmup_steps=1,
+        dpo_eval_every=10,
+        log_every=50,
+        nan_check_every=1,
+        push_hf=False,
+    )
+    summary = worker.run_dpo_post_training(
+        pol,
+        _IdxLoader(),  # type: ignore[arg-type]
+        val_loader=None,
+        pop_prior=pop_prior,
+        wcfg=wcfg,
+        work_dir=tmp_path / "dpo_tpu_clean",
+        device=torch.device("cpu"),
+        device_catalog=dev_cat,
+    )
+    assert compile_events == [("TasteIndexedDPOForwardLossModule", "tpu")]
+    assert indexed_calls == {"ref": 1, "dpo": 1}
+    assert summary["dpo_ref_compiled"] is False
+    assert summary["dpo_policy_compiled"] is True
+    assert summary["steps_completed"] == 3
+    assert summary["final_loss"] is not None and math.isfinite(float(summary["final_loss"]))
+    for name, p in pol.named_parameters():
+        assert torch.isfinite(p).all(), f"Non-finite policy parameter {name} after TPU eager-ref DPO"
+
+    # 3. Mutant: inject NaN in trailing rows [2, 3] of TasteIndexedRefLogitsModule output on non-log step 2 ->
+    #    run_dpo_post_training MUST fail closed before opt.step() poisons weights.
+    pol_mutant = UserTasteTransformer(mcfg)
+    orig_build = orig_build_clean
+
+    def _poisoned_build(*args, **kwargs):
+        ref_m, dpo_m = orig_build(*args, **kwargs)
+        assert isinstance(dpo_m, TasteIndexedDPOForwardLossModule)
+        orig_fwd = ref_m.forward
+
+        def _nan_trailing_rows(*f_args, **f_kwargs):
+            out = orig_fwd(*f_args, **f_kwargs).clone()
+            out[-2:, :] = float("nan")
+            return out
+
+        ref_m.forward = _nan_trailing_rows  # type: ignore[method-assign]
+        return ref_m, dpo_m
+
+    monkeypatch.setattr(worker, "build_indexed_dpo_modules", _poisoned_build)
+    with pytest.raises(RuntimeError, match=r"Fail-closed NaN/Inf guard triggered in Phase 3b DPO"):
+        worker.run_dpo_post_training(
+            pol_mutant,
+            _IdxLoader(),  # type: ignore[arg-type]
+            val_loader=None,
+            pop_prior=pop_prior,
+            wcfg=wcfg,
+            work_dir=tmp_path / "dpo_tpu_nan_mutant",
+            device=torch.device("cpu"),
+            device_catalog=dev_cat,
+        )
+    for name, p in pol_mutant.named_parameters():
+        assert torch.isfinite(p).all(), f"opt.step() poisoned parameter {name} despite NaN ref_logits"
+
 
 
 

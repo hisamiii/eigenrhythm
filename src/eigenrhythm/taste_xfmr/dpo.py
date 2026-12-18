@@ -15,6 +15,7 @@ when `return_metrics=False`), and fail-closed on non-finite inputs.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 import math
 from dataclasses import dataclass
 
@@ -23,6 +24,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from eigenrhythm.device import is_tpu_device
 from eigenrhythm.taste_xfmr.model import (
     ImplicitEngagement,
     TrackAudioFeatures,
@@ -571,6 +573,8 @@ class TasteIndexedRefLogitsModule(nn.Module):
         session_boundary: torch.Tensor,
         hist_mask: torch.Tensor,
     ) -> torch.Tensor:
+        if self.ref_model.training:
+            self.ref_model.eval()
         cat = catalog_table_from_buffers(self)
         hist_audio = cat.gather_leading(hist_item_idx)
         cand_audio = cat.gather_leading(cand_item_idx)
@@ -581,7 +585,8 @@ class TasteIndexedRefLogitsModule(nn.Module):
             delta_prev_sec=delta_prev_sec,
             session_boundary=session_boundary,
         )
-        out = self.ref_model(hist_audio, hist_eng, hist_mask, cand_audio=cand_audio)
+        with torch.no_grad():
+            out = self.ref_model(hist_audio, hist_eng, hist_mask, cand_audio=cand_audio)
         return out["logits"]
 
 
@@ -662,3 +667,103 @@ class TasteIndexedDPOForwardLossModule(nn.Module):
             return_metrics=False,
         )
         return loss
+
+
+def _is_tpu_compile_target(
+    *,
+    backend: str | None = None,
+    device: torch.device | str | None = None,
+) -> bool:
+    """Return True when compilation targets TorchTPU (`backend='tpu'` or TPU device)."""
+    if backend is not None and str(backend).strip().lower() == "tpu":
+        return True
+    if device is not None and (is_tpu_device(device) or getattr(device, "type", None) == "tpu"):
+        return True
+    return False
+
+
+def should_compile_dpo_ref_module(
+    *,
+    enable_compile: bool = True,
+    backend: str | None = None,
+    device: torch.device | str | None = None,
+    compile_ref_on_tpu: bool = False,
+) -> bool:
+    """Decide whether `TasteIndexedRefLogitsModule` should be compiled (`#620`).
+
+    Live V6E1 TorchTPU DPO showed that compiling the `eval`/`no_grad` reference logits module
+    under `torch.compile(backend='tpu')` corrupts trailing rows (e.g. `[254, 255]`) to `NaN`,
+    while keeping `TasteIndexedRefLogitsModule` eager and compiling only
+    `TasteIndexedDPOForwardLossModule` stays 100% finite with exact numerical parity.
+    On non-TPU targets (CUDA/CPU), both modules keep their existing compile behavior.
+    """
+    if not enable_compile:
+        return False
+    if _is_tpu_compile_target(backend=backend, device=device) and not compile_ref_on_tpu:
+        return False
+    return True
+
+
+def build_indexed_dpo_modules(
+    policy_model: UserTasteTransformer,
+    ref_model: UserTasteTransformer,
+    dpo_criterion: TasteXfmrDPOLoss,
+    device_catalog: TrackAudioFeatures,
+    *,
+    enable_compile: bool = True,
+    compile_mode: str = "default",
+    backend: str | None = None,
+    device: torch.device | str | None = None,
+    fullgraph: bool = False,
+    match_eval_stochasticity: bool = True,
+    compile_ref_on_tpu: bool = False,
+    compile_fn: Callable[..., nn.Module] | None = None,
+) -> tuple[nn.Module, nn.Module]:
+    """Build `(ref_mod, dpo_mod)` indexed HBM wrappers with TPU-safe eager ref logits (`#620`).
+
+    On TPU (`is_tpu_device(device)` or `backend == 'tpu'`), keeps `TasteIndexedRefLogitsModule`
+    eager by default (`compile_ref_on_tpu=False`) while still compiling
+    `TasteIndexedDPOForwardLossModule`. On CUDA/CPU, compiles both when `enable_compile=True`.
+    """
+    ref_mod: nn.Module = TasteIndexedRefLogitsModule(ref_model, device_catalog)
+    dpo_mod: nn.Module = TasteIndexedDPOForwardLossModule(
+        policy_model,
+        ref_model,
+        dpo_criterion,
+        device_catalog,
+        match_eval_stochasticity=match_eval_stochasticity,
+    )
+    if not enable_compile:
+        return ref_mod, dpo_mod
+
+    if compile_fn is None:
+        from eigenrhythm.taste_xfmr.train import maybe_compile_taste_module
+
+        compile_fn = maybe_compile_taste_module
+
+    is_tpu = _is_tpu_compile_target(backend=backend, device=device)
+    eff_backend = backend if backend is not None else ("tpu" if is_tpu else None)
+
+    if should_compile_dpo_ref_module(
+        enable_compile=True,
+        backend=eff_backend,
+        device=device,
+        compile_ref_on_tpu=compile_ref_on_tpu,
+    ):
+        ref_mod = compile_fn(
+            ref_mod,
+            enable_compile=True,
+            compile_mode=str(compile_mode),
+            backend=eff_backend,
+            device=device,
+            fullgraph=bool(fullgraph),
+        )
+    dpo_mod = compile_fn(
+        dpo_mod,
+        enable_compile=True,
+        compile_mode=str(compile_mode),
+        backend=eff_backend,
+        device=device,
+        fullgraph=bool(fullgraph),
+    )
+    return ref_mod, dpo_mod

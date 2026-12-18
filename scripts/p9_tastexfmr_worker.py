@@ -46,11 +46,11 @@ from torch.utils.data import DataLoader
 from eigenrhythm.device import is_tpu_device, is_xla_device, resolve_torch_device
 from eigenrhythm.taste_xfmr.dpo import (
     TasteDPOForwardLossModule,
-    TasteIndexedDPOForwardLossModule,
-    TasteIndexedRefLogitsModule,
     TasteXfmrDPOConfig,
     TasteXfmrDPOLoss,
+    build_indexed_dpo_modules,
     mine_dpo_preference_indices,
+    should_compile_dpo_ref_module,
 )
 from eigenrhythm.taste_xfmr.model import TasteXfmrConfig, TrackAudioFeatures, UserTasteTransformer
 from eigenrhythm.taste_xfmr.train import (
@@ -186,6 +186,11 @@ def resolve_worker_device_plan(
     else:
         cat_on_dev_plan = bool(is_tpu or is_xla)
         cat_on_dev_mode = "auto_tpu_under_limit" if cat_on_dev_plan else "auto_off"
+    dpo_compile_ref = should_compile_dpo_ref_module(
+        enable_compile=bool(wcfg.use_compile),
+        backend=compile_backend,
+        device=dev,
+    )
     return {
         "device": str(dev),
         "device_type": dev.type,
@@ -195,6 +200,7 @@ def resolve_worker_device_plan(
         "adamw_fused": bool(dev.type == "cuda"),
         "clip_grad_foreach": bool(dev.type == "cuda"),
         "compile_backend": compile_backend,
+        "dpo_compile_ref": dpo_compile_ref,
         "drop_last_train": drop_last_train,
         "gather_bf16": gather_bf16,
         "catalog_on_device": cat_on_dev_plan,
@@ -283,32 +289,35 @@ def run_dpo_post_training(
     dpo_crit = TasteXfmrDPOLoss(dpo_cfg)
     dpo_step_mod = TasteDPOForwardLossModule(raw_policy, ref_model, dpo_crit, match_eval_stochasticity=True)
 
-    # Optional compiled single-graph indexed ref + DPO wrappers when catalog is resident in HBM
+    # Optional compiled single-graph indexed ref + DPO wrappers when catalog is resident in HBM.
+    # On TPU (#620), keep `TasteIndexedRefLogitsModule` eager by default while keeping
+    # `TasteIndexedDPOForwardLossModule` compiled to avoid TorchTPU eval/no_grad NaN corruption.
     compiled_ref_mod: torch.nn.Module | None = None
     compiled_dpo_mod: torch.nn.Module | None = None
+    dpo_ref_compiled = False
     if device_catalog is not None and bool(wcfg.use_compile):
         compile_backend = (
             wcfg.compile_backend
             if wcfg.compile_backend is not None
             else ("tpu" if is_tpu_device(device) else None)
         )
-        compiled_ref_mod = maybe_compile_taste_module(
-            TasteIndexedRefLogitsModule(ref_model, device_catalog),
+        compiled_ref_mod, compiled_dpo_mod = build_indexed_dpo_modules(
+            raw_policy,
+            ref_model,
+            dpo_crit,
+            device_catalog,
             enable_compile=True,
             compile_mode=str(wcfg.compile_mode),
             backend=compile_backend,
             device=device,
             fullgraph=False,
+            match_eval_stochasticity=True,
+            compile_fn=maybe_compile_taste_module,
         )
-        compiled_dpo_mod = maybe_compile_taste_module(
-            TasteIndexedDPOForwardLossModule(
-                raw_policy, ref_model, dpo_crit, device_catalog, match_eval_stochasticity=True
-            ),
+        dpo_ref_compiled = should_compile_dpo_ref_module(
             enable_compile=True,
-            compile_mode=str(wcfg.compile_mode),
             backend=compile_backend,
             device=device,
-            fullgraph=False,
         )
 
     opt = torch.optim.AdamW(
@@ -620,6 +629,8 @@ def run_dpo_post_training(
         "schema_version": "taste_xfmr_dpo_summary_v1",
         "dpo_cfg": asdict(dpo_cfg),
         "catalog_on_device": bool(device_catalog is not None),
+        "dpo_ref_compiled": bool(dpo_ref_compiled),
+        "dpo_policy_compiled": bool(compiled_dpo_mod is not None),
         "steps_completed": int(wcfg.dpo_steps),
         "final_loss": loss_history[-1]["loss_total"] if loss_history else None,
         "best_val_ndcg@20": best_val_ndcg if best_val_ndcg >= 0.0 else None,
