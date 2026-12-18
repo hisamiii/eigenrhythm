@@ -27,6 +27,8 @@ from eigenrhythm.taste_xfmr.model import (
     ImplicitEngagement,
     TrackAudioFeatures,
     UserTasteTransformer,
+    catalog_table_from_buffers,
+    register_catalog_table_buffers,
 )
 
 
@@ -538,3 +540,125 @@ class TasteDPOForwardLossModule(nn.Module):
                 metrics["loss_total"] = float(total.detach().item())
 
         return total, metrics
+
+
+class TasteIndexedRefLogitsModule(nn.Module):
+    """Compile-clean frozen SFT reference forward gathering `hist_audio`/`cand_audio` from HBM."""
+
+    uses_device_catalog: bool = True
+
+    def __init__(self, ref_model: UserTasteTransformer, device_catalog: TrackAudioFeatures):
+        super().__init__()
+        self.ref_model = ref_model
+        for p in self.ref_model.parameters():
+            p.requires_grad = False
+        self.ref_model.eval()
+        register_catalog_table_buffers(self, device_catalog)
+
+    def train(self, mode: bool = True) -> TasteIndexedRefLogitsModule:
+        super().train(mode)
+        self.ref_model.eval()
+        return self
+
+    def forward(
+        self,
+        hist_item_idx: torch.Tensor,
+        cand_item_idx: torch.Tensor,
+        completion_ratio: torch.Tensor,
+        play_count: torch.Tensor,
+        recency_sec: torch.Tensor,
+        delta_prev_sec: torch.Tensor,
+        session_boundary: torch.Tensor,
+        hist_mask: torch.Tensor,
+    ) -> torch.Tensor:
+        cat = catalog_table_from_buffers(self)
+        hist_audio = cat.gather_leading(hist_item_idx)
+        cand_audio = cat.gather_leading(cand_item_idx)
+        hist_eng = ImplicitEngagement(
+            completion_ratio=completion_ratio,
+            play_count=play_count,
+            recency_sec=recency_sec,
+            delta_prev_sec=delta_prev_sec,
+            session_boundary=session_boundary,
+        )
+        out = self.ref_model(hist_audio, hist_eng, hist_mask, cand_audio=cand_audio)
+        return out["logits"]
+
+
+class TasteIndexedDPOForwardLossModule(nn.Module):
+    """Single-graph compile-clean DPO step wrapper gathering item embeddings from HBM inside the compiled graph.
+
+    Delegates directly to `TasteDPOForwardLossModule` so `policy == ref` under `.train()`
+    preserves exact `KL == 0.0` and `loss_dpo == ln(2)` while transferring only `int32`/`int64`
+    index tensors over PCIe H2D.
+    """
+
+    uses_device_catalog: bool = True
+
+    def __init__(
+        self,
+        policy_model: UserTasteTransformer,
+        ref_model: UserTasteTransformer,
+        dpo_criterion: TasteXfmrDPOLoss,
+        device_catalog: TrackAudioFeatures,
+        *,
+        match_eval_stochasticity: bool = True,
+    ):
+        super().__init__()
+        self.dpo_mod = TasteDPOForwardLossModule(
+            policy_model,
+            ref_model,
+            dpo_criterion,
+            match_eval_stochasticity=match_eval_stochasticity,
+        )
+        register_catalog_table_buffers(self, device_catalog)
+
+    def train(self, mode: bool = True) -> TasteIndexedDPOForwardLossModule:
+        super().train(mode)
+        self.dpo_mod.train(mode)
+        return self
+
+    def forward(
+        self,
+        hist_item_idx: torch.Tensor,
+        cand_item_idx: torch.Tensor,
+        completion_ratio: torch.Tensor,
+        play_count: torch.Tensor,
+        recency_sec: torch.Tensor,
+        delta_prev_sec: torch.Tensor,
+        session_boundary: torch.Tensor,
+        hist_mask: torch.Tensor,
+        chosen_idx: torch.Tensor,
+        rejected_idx: torch.Tensor,
+        *,
+        chosen_pop: torch.Tensor | None = None,
+        pair_valid_mask: torch.Tensor | None = None,
+        cand_valid_mask: torch.Tensor | None = None,
+        seen_cand_mask: torch.Tensor | None = None,
+        ref_logits: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        cat = catalog_table_from_buffers(self)
+        hist_audio = cat.gather_leading(hist_item_idx)
+        cand_audio = cat.gather_leading(cand_item_idx)
+        hist_eng = ImplicitEngagement(
+            completion_ratio=completion_ratio,
+            play_count=play_count,
+            recency_sec=recency_sec,
+            delta_prev_sec=delta_prev_sec,
+            session_boundary=session_boundary,
+        )
+        loss, _ = self.dpo_mod(
+            hist_audio,
+            hist_eng,
+            hist_mask,
+            cand_audio,
+            chosen_idx,
+            rejected_idx,
+            chosen_pop=chosen_pop,
+            pair_valid_mask=pair_valid_mask,
+            cand_valid_mask=cand_valid_mask,
+            seen_cand_mask=seen_cand_mask,
+            ref_logits=ref_logits,
+            return_metrics=False,
+        )
+        return loss

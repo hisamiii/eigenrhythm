@@ -62,9 +62,12 @@ from eigenrhythm.taste_xfmr.model import (
     TrackAudioFeatures,
     UserTasteTransformer,
     _sanitize_completion_ratio,
+    catalog_table_from_buffers,
+    register_catalog_table_buffers,
 )
 
 _INV_LN2: float = 1.0 / math.log(2.0)
+DEFAULT_ON_DEVICE_CATALOG_MAX_BYTES: int = 8 * (1024 ** 3)
 
 # Peak BF16 TFLOPS lookup aligned with `scripts/w3_train_worker.py` (`#550` / `#606`)
 GPU_PEAK_BF16_TFLOPS: dict[str, float] = {
@@ -387,14 +390,90 @@ class TasteForwardLossModule(nn.Module):
         return loss
 
 
+class TasteIndexedForwardLossModule(nn.Module):
+    """Single-graph fused in-HBM catalog gather + forward + `TasteXfmrLoss` wrapper.
+
+    Holds frozen catalog embedding tables as `persistent=False` buffers (outside
+    `UserTasteTransformer`, strictly `requires_grad=False`, excluded from checkpoints)
+    so each step transfers only lightweight `int32`/`int64` index tensors over PCIe H2D
+    and gathers audio features inside the compiled TPU/GPU graph with zero graph breaks.
+    """
+
+    uses_device_catalog: bool = True
+
+    def __init__(
+        self,
+        model: UserTasteTransformer,
+        criterion: TasteXfmrLoss,
+        device_catalog: TrackAudioFeatures,
+    ):
+        super().__init__()
+        self.model = model
+        self.criterion = criterion
+        register_catalog_table_buffers(self, device_catalog)
+
+    def forward(
+        self,
+        hist_item_idx: torch.Tensor,
+        cand_item_idx: torch.Tensor,
+        completion_ratio: torch.Tensor,
+        play_count: torch.Tensor,
+        recency_sec: torch.Tensor,
+        delta_prev_sec: torch.Tensor,
+        session_boundary: torch.Tensor,
+        hist_mask: torch.Tensor,
+        pos_mask: torch.Tensor,
+        *,
+        cand_valid_mask: torch.Tensor | None = None,
+        log_q_correction: torch.Tensor | None = None,
+        skip_cand_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        cat = catalog_table_from_buffers(self)
+        hist_audio = cat.gather_leading(hist_item_idx)
+        cand_audio = cat.gather_leading(cand_item_idx)
+        hist_eng = ImplicitEngagement(
+            completion_ratio=completion_ratio,
+            play_count=play_count,
+            recency_sec=recency_sec,
+            delta_prev_sec=delta_prev_sec,
+            session_boundary=session_boundary,
+        )
+        out = self.model(hist_audio, hist_eng, hist_mask, cand_audio=cand_audio)
+        loss, _ = self.criterion(
+            out,
+            pos_mask,
+            cand_valid_mask=cand_valid_mask,
+            log_q_correction=log_q_correction,
+            skip_cand_mask=skip_cand_mask,
+            return_metrics=False,
+        )
+        return loss
+
+
 def call_taste_forward_loss_module(
     step_mod: nn.Module,
     batch: dict[str, Any],
 ) -> torch.Tensor:
-    """Invoke a raw or `torch.compile`-wrapped `TasteForwardLossModule` on a batch dict."""
+    """Invoke a raw or `torch.compile`-wrapped `TasteForwardLossModule` or `TasteIndexedForwardLossModule`."""
+    raw_mod = getattr(step_mod, "_orig_mod", step_mod)
+    eng: ImplicitEngagement = batch["hist_engagement"]
+    if bool(getattr(raw_mod, "uses_device_catalog", False)):
+        return step_mod(
+            batch["hist_item_idx"],
+            batch["cand_item_idx"],
+            eng.completion_ratio,
+            eng.play_count,
+            eng.recency_sec,
+            eng.delta_prev_sec,
+            eng.session_boundary,
+            batch["hist_mask"],
+            batch["pos_mask"],
+            cand_valid_mask=batch.get("cand_valid_mask"),
+            log_q_correction=batch.get("log_q_correction"),
+            skip_cand_mask=batch.get("skip_cand_mask"),
+        )
     ha: TrackAudioFeatures = batch["hist_audio"]
     ca: TrackAudioFeatures = batch["cand_audio"]
-    eng: ImplicitEngagement = batch["hist_engagement"]
     return step_mod(
         ha.stream_compact,
         ha.trajectory,
@@ -696,6 +775,8 @@ class TasteTrainConfig:
     hf_repo: str = "hisamiii/eigenrhythm-cache"
     hf_ckpt_prefix: str = DEFAULT_P9_HF_CKPT_PREFIX
     num_workers: int = 0
+    catalog_on_device: bool | None = None
+    catalog_on_device_max_gib: float = 8.0
 
 
 # ---------------------------------------------------------------------------
@@ -729,6 +810,106 @@ def _mean_l2_normalize_chunks(arr: np.ndarray) -> np.ndarray:
         x = x.mean(axis=1)
     norms = np.linalg.norm(x, axis=-1, keepdims=True)
     return np.where(norms > 1e-8, x / np.maximum(norms, 1e-8), 0.0).astype(np.float32)
+
+
+def validate_catalog_index_bounds(
+    indices: np.ndarray | torch.Tensor,
+    n_items: int,
+    *,
+    label: str = "indices",
+) -> None:
+    """Fail-closed CPU bounds check asserting every index lies in `[0, n_items)` (zero silent clamping)."""
+    n_cap = int(n_items)
+    if n_cap <= 0:
+        raise ValueError(f"Fail-closed catalog bounds violation ({label}): n_items must be > 0, got {n_cap}")
+    if isinstance(indices, torch.Tensor):
+        if indices.numel() == 0:
+            return
+        if indices.device.type != "cpu":
+            raise ValueError(
+                f"validate_catalog_index_bounds({label}) must run on CPU before H2D transfer to avoid device sync"
+            )
+        min_v = int(indices.min().item())
+        max_v = int(indices.max().item())
+    else:
+        arr = np.asarray(indices)
+        if arr.size == 0:
+            return
+        min_v = int(arr.min())
+        max_v = int(arr.max())
+    if min_v < 0 or max_v >= n_cap:
+        raise ValueError(
+            f"Fail-closed catalog bounds violation ({label}): index out of range [0, {n_cap}) "
+            f"(min={min_v}, max={max_v}). Increase --max-catalog-size or repack shards for this catalog."
+        )
+
+
+def resolve_batch_audio(
+    batch: Mapping[str, Any],
+    device_catalog: TrackAudioFeatures | None = None,
+) -> tuple[TrackAudioFeatures, TrackAudioFeatures | None]:
+    """Return `(hist_audio, cand_audio)` from a dense batch or gather on-device from `device_catalog`."""
+    if "hist_audio" in batch:
+        return batch["hist_audio"], batch.get("cand_audio")
+    if device_catalog is None:
+        raise ValueError(
+            "Batch is index-only (missing 'hist_audio') but no on-device catalog table was provided"
+        )
+    if "hist_item_idx" not in batch:
+        raise ValueError("Index-only batch is missing required 'hist_item_idx'")
+    hist_audio = device_catalog.gather_leading(batch["hist_item_idx"])
+    cand_audio = (
+        device_catalog.gather_leading(batch["cand_item_idx"])
+        if "cand_item_idx" in batch
+        else None
+    )
+    return hist_audio, cand_audio
+
+
+def should_use_catalog_on_device(
+    store: CatalogAudioStore,
+    device: torch.device | str,
+    *,
+    requested: bool | None = None,
+    dtype: torch.dtype | None = None,
+    max_gib: float = 8.0,
+    include_cf: bool = True,
+) -> tuple[bool, dict[str, Any]]:
+    """Decide whether to keep `store` resident in TPU/GPU HBM and report exact byte footprint.
+
+    Policy:
+      - `requested=True` (`--catalog-on-device`): always enable.
+      - `requested=False` (`--no-catalog-on-device`): always disable.
+      - `requested=None` (auto): enable on TPU/XLA when estimated catalog bytes `< max_gib` GiB.
+    """
+    eff_dtype = store.gather_dtype if dtype is None else dtype
+    est_bytes = store.estimate_bytes(dtype=eff_dtype, include_cf=include_cf)
+    max_bytes = int(max(0.0, float(max_gib)) * float(1024 ** 3))
+    is_tpu_like = is_tpu_device(device) or is_xla_device(device)
+    if requested is False:
+        enabled = False
+        reason = "explicit_disabled"
+    elif requested is True:
+        enabled = True
+        reason = "explicit_enabled" if est_bytes < max_bytes else "explicit_enabled_over_auto_limit"
+    else:
+        enabled = bool(is_tpu_like and est_bytes < max_bytes)
+        if not is_tpu_like:
+            reason = "auto_off_non_tpu"
+        elif enabled:
+            reason = "auto_tpu_under_limit"
+        else:
+            reason = "auto_tpu_over_limit"
+    info = {
+        "enabled": enabled,
+        "reason": reason,
+        "n_items": int(store.n_items),
+        "dtype": str(eff_dtype).replace("torch.", ""),
+        "estimated_bytes": int(est_bytes),
+        "estimated_gib": round(float(est_bytes) / float(1024 ** 3), 4),
+        "max_auto_gib": float(max_gib),
+    }
+    return enabled, info
 
 
 class CatalogAudioStore:
@@ -950,6 +1131,68 @@ class CatalogAudioStore:
             gather_dtype=gather_dtype,
         )
 
+    def estimate_bytes(
+        self,
+        dtype: torch.dtype | None = None,
+        *,
+        include_cf: bool = True,
+    ) -> int:
+        """Return exact byte footprint of all active catalog arrays when stored in `dtype`."""
+        out_dt = self.gather_dtype if dtype is None else dtype
+        elem_bytes = int(torch.empty((), dtype=out_dt).element_size())
+        total_elems = (
+            int(self.stream_compact.size)
+            + int(self.trajectory.size)
+            + int(self.dynamics_16.size)
+            + int(self.stem_active.size)
+        )
+        if self.global_acoustic is not None:
+            total_elems += int(self.global_acoustic.size)
+        if self.acoustic_mrl_emb is not None:
+            total_elems += int(self.acoustic_mrl_emb.size)
+        if include_cf and self.cf_emb is not None:
+            total_elems += int(self.cf_emb.size)
+        return int(total_elems * elem_bytes)
+
+    def to_device_table(
+        self,
+        device: torch.device | str,
+        *,
+        dtype: torch.dtype | None = None,
+        include_cf: bool = True,
+        chunk_rows: int = 16_384,
+    ) -> TrackAudioFeatures:
+        """Stage the full catalog table onto `device` (e.g. TPU/GPU HBM) as non-trainable tensors.
+
+        Converts in row chunks on CPU to avoid large fp32 peak allocations and read-only memmap
+        warnings, then performs a single contiguous H2D copy per tensor onto `device`.
+        """
+        dev = torch.device(device) if isinstance(device, str) else device
+        out_dt = self.gather_dtype if dtype is None else dtype
+        step = max(1, int(chunk_rows))
+
+        def _stage(arr: np.ndarray) -> torch.Tensor:
+            n = int(arr.shape[0])
+            out_shape = tuple(int(s) for s in arr.shape)
+            if n <= step:
+                buf = torch.from_numpy(np.array(arr, copy=True)).to(dtype=out_dt)
+            else:
+                buf = torch.empty(out_shape, dtype=out_dt)
+                for s in range(0, n, step):
+                    e = min(s + step, n)
+                    buf[s:e].copy_(torch.from_numpy(np.array(arr[s:e], copy=True)).to(dtype=out_dt))
+            return buf.to(device=dev, dtype=out_dt).detach().requires_grad_(False)
+
+        return TrackAudioFeatures(
+            stream_compact=_stage(self.stream_compact),
+            trajectory=_stage(self.trajectory),
+            dynamics_16=_stage(self.dynamics_16),
+            stem_active=_stage(self.stem_active),
+            global_acoustic=_stage(self.global_acoustic) if self.global_acoustic is not None else None,
+            acoustic_mrl_emb=_stage(self.acoustic_mrl_emb) if self.acoustic_mrl_emb is not None else None,
+            cf_emb=_stage(self.cf_emb) if (include_cf and self.cf_emb is not None) else None,
+        )
+
     def gather(
         self,
         indices: np.ndarray | torch.Tensor,
@@ -958,11 +1201,11 @@ class CatalogAudioStore:
         dtype: torch.dtype | None = None,
     ) -> TrackAudioFeatures:
         idx = np.asarray(indices, dtype=np.int64)
-        idx_clamped = np.clip(idx, 0, self.n_items - 1)
+        validate_catalog_index_bounds(idx, self.n_items, label="CatalogAudioStore.gather")
         out_dt = self.gather_dtype if dtype is None else dtype
 
         def _take(arr: np.ndarray) -> torch.Tensor:
-            t = torch.from_numpy(np.asarray(arr[idx_clamped], dtype=np.float32))
+            t = torch.from_numpy(np.asarray(arr[idx], dtype=np.float32))
             return t.to(dtype=out_dt) if out_dt != torch.float32 else t
 
         return TrackAudioFeatures(
@@ -1017,6 +1260,7 @@ class PackedTasteSequenceDataset(Dataset):
         blocked_track_indices: set[int] | None = None,
         catalog_name: str | None = None,
         seed: int = 42,
+        index_only: bool = False,
     ):
         self.shard_root = Path(shard_dir)
         self.manifest_path = self.shard_root / "manifest.json"
@@ -1066,6 +1310,7 @@ class PackedTasteSequenceDataset(Dataset):
         )
         self.seed = int(seed)
         self.epoch = 0
+        self.index_only = bool(index_only)
 
         self.readers: list[MemmapSequenceShardReader] = []
         self.index_map: list[tuple[int, int]] = []
@@ -1322,9 +1567,20 @@ class PackedTasteSequenceDataset(Dataset):
             dtype=np.bool_,
         )
 
-        return {
-            "hist_audio": self.catalog.gather(h_items),
-            "hist_item_idx": torch.from_numpy(h_items),
+        # Fail-closed CPU bounds check on both history and candidate indices before gather/H2D
+        validate_catalog_index_bounds(h_items, self.catalog.n_items, label="hist_item_idx")
+        validate_catalog_index_bounds(cand_items, self.catalog.n_items, label="cand_item_idx")
+
+        if self.index_only:
+            idx_np_dtype = np.int32 if self.catalog.n_items <= (2**31 - 1) else np.int64
+            h_idx_t = torch.from_numpy(h_items.astype(idx_np_dtype, copy=False))
+            c_idx_t = torch.from_numpy(cand_items.astype(idx_np_dtype, copy=False))
+        else:
+            h_idx_t = torch.from_numpy(h_items)
+            c_idx_t = torch.from_numpy(cand_items)
+
+        sample: dict[str, Any] = {
+            "hist_item_idx": h_idx_t,
             "hist_engagement": ImplicitEngagement(
                 completion_ratio=torch.from_numpy(h_comp),
                 play_count=torch.from_numpy(h_plays),
@@ -1335,18 +1591,21 @@ class PackedTasteSequenceDataset(Dataset):
             "hist_mask": torch.from_numpy(h_mask),
             "hist_dt_sec": torch.from_numpy(h_dt),
             "hist_dur_prev_sec": torch.from_numpy(h_dur_prev),
-            "cand_audio": self.catalog.gather(cand_items),
-            "cand_item_idx": torch.from_numpy(cand_items),
+            "cand_item_idx": c_idx_t,
             "pos_mask": torch.from_numpy(pos_mask),
             "cand_valid_mask": torch.from_numpy(cand_valid_mask),
             "skip_cand_mask": torch.from_numpy(skip_cand_mask),
             "seen_cand_mask": torch.from_numpy(seen_cand_mask),
             "log_q_correction": torch.from_numpy(log_q_corr),
         }
+        if not self.index_only:
+            sample["hist_audio"] = self.catalog.gather(h_items)
+            sample["cand_audio"] = self.catalog.gather(cand_items)
+        return sample
 
 
 def collate_taste_batch(samples: list[dict[str, Any]]) -> dict[str, Any]:
-    """Collate per-user `PackedTasteSequenceDataset` samples into a batched tensor dict."""
+    """Collate per-user `PackedTasteSequenceDataset` samples (dense audio or index-only) into a batch dict."""
     def _stack_audio(key: str) -> TrackAudioFeatures:
         items = [s[key] for s in samples]
         has_g = items[0].global_acoustic is not None
@@ -1364,7 +1623,6 @@ def collate_taste_batch(samples: list[dict[str, Any]]) -> dict[str, Any]:
 
     engs = [s["hist_engagement"] for s in samples]
     out: dict[str, Any] = {
-        "hist_audio": _stack_audio("hist_audio"),
         "hist_engagement": ImplicitEngagement(
             completion_ratio=torch.stack([e.completion_ratio for e in engs], dim=0),
             play_count=torch.stack([e.play_count for e in engs], dim=0),
@@ -1373,12 +1631,15 @@ def collate_taste_batch(samples: list[dict[str, Any]]) -> dict[str, Any]:
             session_boundary=torch.stack([e.session_boundary for e in engs], dim=0),
         ),
         "hist_mask": torch.stack([s["hist_mask"] for s in samples], dim=0),
-        "cand_audio": _stack_audio("cand_audio"),
         "cand_item_idx": torch.stack([s["cand_item_idx"] for s in samples], dim=0),
         "pos_mask": torch.stack([s["pos_mask"] for s in samples], dim=0),
         "cand_valid_mask": torch.stack([s["cand_valid_mask"] for s in samples], dim=0),
         "skip_cand_mask": torch.stack([s["skip_cand_mask"] for s in samples], dim=0),
     }
+    if "hist_audio" in samples[0]:
+        out["hist_audio"] = _stack_audio("hist_audio")
+    if "cand_audio" in samples[0]:
+        out["cand_audio"] = _stack_audio("cand_audio")
     if "hist_item_idx" in samples[0]:
         out["hist_item_idx"] = torch.stack([s["hist_item_idx"] for s in samples], dim=0)
     if "hist_dt_sec" in samples[0]:
@@ -1392,7 +1653,23 @@ def collate_taste_batch(samples: list[dict[str, Any]]) -> dict[str, Any]:
     return out
 
 
-def _move_batch_to_device(batch: dict[str, Any], device: torch.device) -> dict[str, Any]:
+def _move_batch_to_device(
+    batch: dict[str, Any],
+    device: torch.device,
+    *,
+    catalog_n_items: int | None = None,
+) -> dict[str, Any]:
+    if catalog_n_items is not None:
+        if "hist_item_idx" in batch and isinstance(batch["hist_item_idx"], torch.Tensor):
+            if batch["hist_item_idx"].device.type == "cpu":
+                validate_catalog_index_bounds(
+                    batch["hist_item_idx"], catalog_n_items, label="hist_item_idx"
+                )
+        if "cand_item_idx" in batch and isinstance(batch["cand_item_idx"], torch.Tensor):
+            if batch["cand_item_idx"].device.type == "cpu":
+                validate_catalog_index_bounds(
+                    batch["cand_item_idx"], catalog_n_items, label="cand_item_idx"
+                )
     out: dict[str, Any] = {}
     for k, v in batch.items():
         if isinstance(v, (TrackAudioFeatures, ImplicitEngagement)):
@@ -1417,6 +1694,7 @@ def build_taste_dataloaders(
     num_workers: int = 0,
     seed: int = 42,
     drop_last_train: bool = False,
+    index_only: bool = False,
 ) -> tuple[DataLoader, DataLoader | None, np.ndarray, dict[str, Any]]:
     """Build train & disjoint-val DataLoaders plus train-only item popularity prior."""
     train_ds = PackedTasteSequenceDataset(
@@ -1429,6 +1707,7 @@ def build_taste_dataloaders(
         blocked_track_indices=blocked_track_indices,
         catalog_name=catalog_name,
         seed=seed,
+        index_only=bool(index_only),
     )
     if len(train_ds) == 0:
         raise ValueError(f"Zero SPLIT_TRAIN users found in shard_dir={shard_dir}")
@@ -1442,6 +1721,7 @@ def build_taste_dataloaders(
         blocked_track_indices=blocked_track_indices,
         catalog_name=catalog_name,
         seed=seed + 10_000,
+        index_only=bool(index_only),
     )
     pop_prior = train_ds.compute_train_pop_prior()
 
@@ -1576,6 +1856,8 @@ class TastePreflightConfig:
     max_dead_grad_frac: float = 0.05
     min_measured_steps: int = 3
     warmup_steps: int = 2
+    sync_every_steps: int = 8
+    max_measured_steps: int = 64
     peak_tflops_override: float | None = None
     verify_zero_leakage: bool = True
     verify_checkpoint_resume: bool = True
@@ -2092,7 +2374,10 @@ def run_taste_preflight_gate(
                         f"checkpoint_resume: max_param_diff={max_p_diff:.3e}, loss_diff={loss_diff:.3e}"
                     )
 
-            # 4. Sustained MFU timing window (uses compiled zero-sync timed_step_fn when provided)
+            # 4. Sustained MFU timing window (uses compiled zero-sync timed_step_fn when provided).
+            # Properly brackets warmup + every async chunk with `_device_sync(dev)` (calling
+            # `tpu_sync(wait=True)` on TorchTPU) so host dispatch never races ahead of device
+            # execution and `elapsed` measures true steady-state device step wall-clock.
             dev = next(raw_model.parameters()).device
             is_accel = _is_accelerator_device(dev)
             bench_fn = timed_step_fn if timed_step_fn is not None else step_fn
@@ -2103,61 +2388,129 @@ def run_taste_preflight_gate(
                 n_candidates=n_candidates,
                 n_params=raw_model.param_count(),
             )
+            warmup_nonfinite = False
+            if is_accel:
+                _device_sync(dev)
             if timed_step_fn is not None:
-                # Warm up once outside the timing window so XLA/Inductor compile is excluded from MFU
+                # Warm up once outside the timing window and sync before starting timed chunks
+                # so XLA/TorchTPU/Inductor compilation + warmup step never bleed into MFU.
                 _warm_out = bench_fn()
-                if isinstance(_warm_out, torch.Tensor) and not bool(torch.isfinite(_warm_out).item()):
-                    failures.append("mfu_window: non-finite loss during compiled warmup")
+                if is_accel:
+                    _device_sync(dev)
+                if isinstance(_warm_out, torch.Tensor):
+                    if not bool(torch.isfinite(_warm_out).item()):
+                        warmup_nonfinite = True
                 elif isinstance(_warm_out, Mapping) and "loss_tensor" in _warm_out:
                     if not bool(torch.isfinite(_warm_out["loss_tensor"]).item()):
-                        failures.append("mfu_window: non-finite loss during compiled warmup")
-            if is_accel:
-                _device_sync(dev)
-            t0 = time.perf_counter()
+                        warmup_nonfinite = True
+                elif isinstance(_warm_out, Mapping) and "loss_total" in _warm_out:
+                    if not math.isfinite(float(_warm_out["loss_total"])):
+                        warmup_nonfinite = True
+                if warmup_nonfinite:
+                    failures.append("mfu_window: non-finite loss during compiled warmup")
+
+            min_steps = max(1, int(pfc.min_measured_steps))
+            max_steps = max(min_steps, int(pfc.max_measured_steps))
+            sync_every = max(1, int(pfc.sync_every_steps))
+            target_seconds = max(0.0, float(pfc.preflight_seconds))
+
             measured = 0
-            loss_accum_t: torch.Tensor | None = None
-            while measured < max(1, int(pfc.min_measured_steps)) or (
-                is_accel and (time.perf_counter() - t0) < float(pfc.preflight_seconds)
-            ):
-                m_out = bench_fn()
-                if isinstance(m_out, torch.Tensor):
-                    lt = m_out.detach()
-                    loss_accum_t = lt if loss_accum_t is None else (loss_accum_t + lt)
-                elif isinstance(m_out, Mapping) and "loss_tensor" in m_out and "loss_total" not in m_out:
-                    lt = m_out["loss_tensor"].detach()
-                    loss_accum_t = lt if loss_accum_t is None else (loss_accum_t + lt)
-                else:
-                    if not math.isfinite(float(m_out.get("loss_total", float("nan")))):
-                        failures.append("mfu_window: non-finite loss during timing window")
+            sync_chunks = 0
+            elapsed_raw = 0.0
+            window_nonfinite = False
+            if not warmup_nonfinite:
+                while measured < max_steps and (
+                    measured < min_steps or (is_accel and elapsed_raw < target_seconds)
+                ):
+                    chunk_steps = (
+                        min(sync_every, max_steps - measured)
+                        if is_accel
+                        else max(1, min_steps - measured)
+                    )
+                    chunk_loss_accum: torch.Tensor | None = None
+                    t_chunk0 = time.perf_counter()
+                    for _ in range(chunk_steps):
+                        m_out = bench_fn()
+                        measured += 1
+                        if isinstance(m_out, torch.Tensor):
+                            lt = m_out.detach().float()
+                            chunk_loss_accum = lt if chunk_loss_accum is None else (chunk_loss_accum + lt)
+                        elif isinstance(m_out, Mapping) and "loss_tensor" in m_out and "loss_total" not in m_out:
+                            lt = m_out["loss_tensor"].detach().float()
+                            chunk_loss_accum = lt if chunk_loss_accum is None else (chunk_loss_accum + lt)
+                        else:
+                            if not math.isfinite(float(m_out.get("loss_total", float("nan")))):
+                                failures.append("mfu_window: non-finite loss during timing window")
+                                window_nonfinite = True
+                                break
+                    if is_accel:
+                        _device_sync(dev)
+                    dt_chunk = time.perf_counter() - t_chunk0
+                    if not math.isfinite(dt_chunk) or dt_chunk < 0.0:
+                        elapsed_raw = float("nan")
+                        window_nonfinite = True
+                        failures.append("mfu_gate: non-finite or negative timing interval")
                         break
-                measured += 1
-            if is_accel:
-                _device_sync(dev)
-            elapsed = max(time.perf_counter() - t0, 1e-6)
-            if loss_accum_t is not None and not bool(torch.isfinite(loss_accum_t).item()):
-                failures.append("mfu_window: non-finite accumulated loss during zero-sync timing window")
-            step_s = elapsed / float(max(measured, 1))
-            achieved_tflops = (flops_per_step / step_s) / 1e12
+                    elapsed_raw += dt_chunk
+                    sync_chunks += 1
+                    # Perform host finiteness check outside the timed bracket so `.item()` never
+                    # skews steady-state step wall-clock, and reset accumulator per chunk.
+                    if chunk_loss_accum is not None and not bool(torch.isfinite(chunk_loss_accum).item()):
+                        failures.append("mfu_window: non-finite accumulated loss during zero-sync timing window")
+                        window_nonfinite = True
+                    if window_nonfinite:
+                        break
+
             peak_tflops = get_gpu_peak_bf16_tflops(gpu_name, override=pfc.peak_tflops_override)
-            mfu_pct = 100.0 * achieved_tflops / max(peak_tflops, 1e-6)
             enforce_mfu = is_accel or bool(pfc.enforce_mfu_on_cpu)
-            mfu_ok = (mfu_pct >= float(pfc.min_mfu_pct)) if enforce_mfu else True
+            if warmup_nonfinite or window_nonfinite or measured <= 0:
+                elapsed = float(elapsed_raw) if math.isfinite(elapsed_raw) else float("nan")
+                step_s = float("nan")
+                achieved_tflops = 0.0
+                mfu_pct = 0.0
+                steps_per_sec = 0.0
+                samples_per_sec = 0.0
+                mfu_ok = False
+            else:
+                elapsed = max(float(elapsed_raw), 1e-6)
+                step_s = elapsed / float(measured)
+                achieved_tflops = (flops_per_step / step_s) / 1e12
+                mfu_pct = 100.0 * achieved_tflops / max(peak_tflops, 1e-6)
+                steps_per_sec = 1.0 / step_s
+                samples_per_sec = float(batch_size) / step_s
+                metrics_finite = (
+                    math.isfinite(step_s)
+                    and step_s > 0.0
+                    and math.isfinite(achieved_tflops)
+                    and math.isfinite(mfu_pct)
+                )
+                if not metrics_finite:
+                    failures.append("mfu_gate: non-finite throughput/MFU measurement")
+                    mfu_ok = False
+                else:
+                    mfu_ok = (mfu_pct >= float(pfc.min_mfu_pct)) if enforce_mfu else True
+                    if not mfu_ok:
+                        failures.append(
+                            f"mfu_gate: achieved {mfu_pct:.2f}% < min_mfu_pct {pfc.min_mfu_pct:.2f}% on {gpu_name}"
+                        )
             report["mfu"] = {
                 "passed": mfu_ok,
                 "enforced": enforce_mfu,
                 "used_compiled_zero_sync": bool(timed_step_fn is not None),
                 "measured_steps": measured,
-                "elapsed_s": round(elapsed, 4),
-                "step_ms": round(step_s * 1000.0, 3),
+                "sync_every_steps": sync_every,
+                "max_measured_steps": max_steps,
+                "sync_chunks": sync_chunks,
+                "elapsed_s": round(elapsed, 4) if math.isfinite(elapsed) else None,
+                "step_ms": round(step_s * 1000.0, 3) if math.isfinite(step_s) else None,
+                "steps_per_sec": round(steps_per_sec, 3),
+                "samples_per_sec": round(samples_per_sec, 2),
                 "flops_per_step": flops_per_step,
                 "achieved_tflops": round(achieved_tflops, 4),
                 "peak_tflops": peak_tflops,
                 "mfu_pct": round(mfu_pct, 2),
+                "nonfinite_window": bool(warmup_nonfinite or window_nonfinite),
             }
-            if not mfu_ok:
-                failures.append(
-                    f"mfu_gate: achieved {mfu_pct:.2f}% < min_mfu_pct {pfc.min_mfu_pct:.2f}% on {gpu_name}"
-                )
         finally:
             # Always restore pristine initial state before actual training begins
             load_taste_checkpoint(
@@ -2192,6 +2545,7 @@ def run_single_train_step(
     scheduler: torch.optim.lr_scheduler.LRScheduler | None = None,
     compiled_step_module: nn.Module | None = None,
     return_metrics: bool = True,
+    device_catalog: TrackAudioFeatures | None = None,
 ) -> dict[str, Any]:
     """Execute one clean forward/backward/step on a TasteXfmr batch (zero `.item()` syncs when `return_metrics=False`)."""
     model.train()
@@ -2199,15 +2553,26 @@ def run_single_train_step(
     dev = next(model.parameters()).device
     amp_ctx = _amp_autocast_ctx(dev, use_bf16)
     metrics: dict[str, Any] = {}
+    raw_compiled = getattr(compiled_step_module, "_orig_mod", compiled_step_module) if compiled_step_module is not None else None
+    can_use_compiled = (
+        (not return_metrics)
+        and (compiled_step_module is not None)
+        and (
+            (bool(getattr(raw_compiled, "uses_device_catalog", False)) and ("cand_item_idx" in batch))
+            or ((not bool(getattr(raw_compiled, "uses_device_catalog", False))) and (batch.get("cand_audio") is not None))
+        )
+    )
     with amp_ctx:
-        if (not return_metrics) and (compiled_step_module is not None) and (batch.get("cand_audio") is not None):
+        if can_use_compiled:
+            assert compiled_step_module is not None
             loss = call_taste_forward_loss_module(compiled_step_module, batch)
         else:
+            hist_audio, cand_audio = resolve_batch_audio(batch, device_catalog)
             out = model(
-                batch["hist_audio"],
+                hist_audio,
                 batch["hist_engagement"],
                 batch["hist_mask"],
-                cand_audio=batch.get("cand_audio"),
+                cand_audio=cand_audio,
                 cand_sections=batch.get("cand_sections"),
             )
             loss, metrics = criterion(
@@ -2409,11 +2774,13 @@ def evaluate_val_loader_bits(
     device: torch.device | str = "cpu",
     use_bf16: bool = False,
     max_batches: int = 32,
+    device_catalog: TrackAudioFeatures | None = None,
 ) -> dict[str, Any]:
     """Evaluate disjoint validation loader `bits_per_play` + null-safe ranking metrics (`NDCG@20`, `Hit@20`, `MRR`)."""
     raw_model = getattr(model, "_orig_mod", model)
     raw_model.eval()
     dev = torch.device(device)
+    catalog_n_items = int(device_catalog.stream_compact.shape[0]) if device_catalog is not None else None
     scores_list: list[np.ndarray] = []
     pos_list: list[np.ndarray] = []
     cand_valid_list: list[np.ndarray] = []
@@ -2423,20 +2790,22 @@ def evaluate_val_loader_bits(
     for b_idx, batch in enumerate(val_loader):
         if b_idx >= int(max_batches):
             break
-        b_dev = _move_batch_to_device(batch, dev)
+        b_dev = _move_batch_to_device(batch, dev, catalog_n_items=catalog_n_items)
         with amp_ctx:
+            hist_audio, cand_audio = resolve_batch_audio(b_dev, device_catalog)
             out = raw_model(
-                b_dev["hist_audio"],
+                hist_audio,
                 b_dev["hist_engagement"],
                 b_dev["hist_mask"],
-                cand_audio=b_dev["cand_audio"],
+                cand_audio=cand_audio,
             )
         scores_list.append(out["logits"].float().cpu().numpy())
         pos_list.append(batch["pos_mask"].numpy().astype(bool))
         cand_valid_list.append(batch["cand_valid_mask"].numpy().astype(bool))
         if pop_prior is not None and "cand_item_idx" in batch:
-            c_idx = batch["cand_item_idx"].numpy()
-            pop_list.append(pop_prior[np.clip(c_idx, 0, len(pop_prior) - 1)])
+            c_idx = batch["cand_item_idx"].numpy().astype(np.int64, copy=False)
+            validate_catalog_index_bounds(c_idx, len(pop_prior), label="val_pop_prior_idx")
+            pop_list.append(pop_prior[c_idx])
     _device_sync(dev)
 
     scores = np.concatenate(scores_list, axis=0)
@@ -2493,6 +2862,7 @@ def maybe_fit_catalog_mean_from_loader(
     max_tracks: int = 4096,
     batch_size: int = 512,
     seed: int = 42,
+    device_catalog: TrackAudioFeatures | None = None,
 ) -> bool:
     """Fit `model.catalog_mean` strictly from non-blocked train-catalog tracks in `train_loader`.
 
@@ -2515,7 +2885,13 @@ def maybe_fit_catalog_mean_from_loader(
         idx = np.sort(rng.choice(pool, size=cap, replace=False))
     else:
         idx = pool
-    cat_audio = ds.catalog.gather(idx)
+    if device_catalog is not None:
+        n_cat = int(device_catalog.stream_compact.shape[0])
+        validate_catalog_index_bounds(idx, n_cat, label="catalog_mean_idx")
+        idx_t = torch.from_numpy(idx.astype(np.int32 if n_cat <= (2**31 - 1) else np.int64))
+        cat_audio = device_catalog.gather_leading(idx_t.to(device=device_catalog.stream_compact.device))
+    else:
+        cat_audio = ds.catalog.gather(idx)
     raw.fit_catalog_mean(cat_audio, batch_size=int(batch_size))
     return True
 
@@ -2534,6 +2910,7 @@ def train_taste_xfmr(
     resume_from: str | Path | None = None,
     device: str | torch.device = "cpu",
     run_preflight: bool = True,
+    device_catalog: TrackAudioFeatures | None = None,
 ) -> dict[str, Any]:
     """Full zero-sync `torch.compile`-capable training loop (`bf16`, fused `AdamW`, `_foreach_lerp_` EMA, fail-closed NaN guards)."""
     cfg = tcfg or TasteTrainConfig(preset=model.cfg.preset)
@@ -2549,13 +2926,32 @@ def train_taste_xfmr(
 
     model = model.to(dev)
     model.assert_no_item_id_tables()
+    if device_catalog is not None and device_catalog.stream_compact.device != dev:
+        device_catalog = device_catalog.to(device=dev)
+    catalog_n_items = int(device_catalog.stream_compact.shape[0]) if device_catalog is not None else None
+    catalog_on_device_bytes = 0
+    if device_catalog is not None:
+        for _t in (
+            device_catalog.stream_compact,
+            device_catalog.trajectory,
+            device_catalog.dynamics_16,
+            device_catalog.stem_active,
+            device_catalog.global_acoustic,
+            device_catalog.acoustic_mrl_emb,
+            device_catalog.cf_emb,
+        ):
+            if _t is not None:
+                catalog_on_device_bytes += int(_t.numel() * _t.element_size())
+
     if (
         resume_from is None
         and model.cfg.use_catalog_mean_center
         and model.catalog_mean is not None
         and float(model.catalog_mean.abs().max().item()) == 0.0
     ):
-        maybe_fit_catalog_mean_from_loader(model, train_loader, seed=int(cfg.seed))
+        maybe_fit_catalog_mean_from_loader(
+            model, train_loader, seed=int(cfg.seed), device_catalog=device_catalog
+        )
     crit = TasteXfmrLoss(loss_cfg)
     opt = torch.optim.AdamW(
         build_taste_optimizer_param_groups(model, weight_decay=float(cfg.weight_decay)),
@@ -2592,7 +2988,9 @@ def train_taste_xfmr(
             and model.catalog_mean is not None
             and float(model.catalog_mean.abs().max().item()) == 0.0
         ):
-            if maybe_fit_catalog_mean_from_loader(model, train_loader, seed=int(cfg.seed) + start_step):
+            if maybe_fit_catalog_mean_from_loader(
+                model, train_loader, seed=int(cfg.seed) + start_step, device_catalog=device_catalog
+            ):
                 if "catalog_mean" in ema.shadow:
                     ema.shadow["catalog_mean"].copy_(
                         model.catalog_mean.detach().to(
@@ -2601,8 +2999,13 @@ def train_taste_xfmr(
                         )
                     )
 
-    # Optional compiled single-graph fused forward+loss step module (0 graph breaks, 0 per-step .item() syncs)
-    step_module: nn.Module = TasteForwardLossModule(model, crit)
+    # Optional compiled single-graph fused forward+loss step module (0 graph breaks, 0 per-step .item() syncs).
+    # When `device_catalog` is resident in HBM, gather happens inside the compiled graph via index_select.
+    step_module: nn.Module = (
+        TasteIndexedForwardLossModule(model, crit, device_catalog)
+        if device_catalog is not None
+        else TasteForwardLossModule(model, crit)
+    )
     compiled_step_module: nn.Module | None = None
     if bool(cfg.use_compile):
         compiled_step_module = maybe_compile_taste_module(
@@ -2617,7 +3020,9 @@ def train_taste_xfmr(
     # Grab one real batch for fail-closed preflight gate before committing training steps
     preflight_report: dict[str, Any] | None = None
     if run_preflight:
-        probe_batch = _move_batch_to_device(next(iter(train_loader)), dev)
+        probe_batch = _move_batch_to_device(
+            next(iter(train_loader)), dev, catalog_n_items=catalog_n_items
+        )
         p_b = int(probe_batch["hist_mask"].shape[0])
         p_t = int(probe_batch["hist_mask"].shape[1])
         p_c = int(probe_batch["pos_mask"].shape[1])
@@ -2628,7 +3033,14 @@ def train_taste_xfmr(
             optimizer=opt,
             scheduler=sched,
             step_fn=lambda: run_single_train_step(
-                model, crit, opt, probe_batch, use_bf16=use_bf16, grad_clip=float(cfg.grad_clip), scheduler=sched
+                model,
+                crit,
+                opt,
+                probe_batch,
+                use_bf16=use_bf16,
+                grad_clip=float(cfg.grad_clip),
+                scheduler=sched,
+                device_catalog=device_catalog,
             ),
             timed_step_fn=lambda: run_single_train_step(
                 model,
@@ -2640,6 +3052,7 @@ def train_taste_xfmr(
                 scheduler=sched,
                 compiled_step_module=compiled_step_module,
                 return_metrics=False,
+                device_catalog=device_catalog,
             ),
             batch_size=p_b,
             hist_len=p_t,
@@ -2710,16 +3123,22 @@ def train_taste_xfmr(
         step_metrics: dict[str, float] = {}
         step_loss_tensor: torch.Tensor | None = None
         for _acc in range(grad_accum):
-            batch = _move_batch_to_device(_next_batch(), dev)
+            batch = _move_batch_to_device(_next_batch(), dev, catalog_n_items=catalog_n_items)
             with amp_ctx_factory():
-                if use_fused_zero_sync and batch.get("cand_audio") is not None:
+                can_fused = use_fused_zero_sync and (
+                    (device_catalog is not None and "cand_item_idx" in batch)
+                    or (device_catalog is None and batch.get("cand_audio") is not None)
+                )
+                if can_fused:
+                    assert compiled_step_module is not None
                     loss = call_taste_forward_loss_module(compiled_step_module, batch)
                 else:
+                    hist_audio, cand_audio = resolve_batch_audio(batch, device_catalog)
                     out = model(
-                        batch["hist_audio"],
+                        hist_audio,
                         batch["hist_engagement"],
                         batch["hist_mask"],
-                        cand_audio=batch.get("cand_audio"),
+                        cand_audio=cand_audio,
                         cand_sections=batch.get("cand_sections"),
                     )
                     loss, m = crit(
@@ -2773,7 +3192,9 @@ def train_taste_xfmr(
         # Periodic disjoint-val evaluation using EMA weights
         if is_eval_step and val_loader is not None:
             with ema.apply_to(model):
-                if maybe_fit_catalog_mean_from_loader(model, train_loader, seed=int(cfg.seed) + step):
+                if maybe_fit_catalog_mean_from_loader(
+                    model, train_loader, seed=int(cfg.seed) + step, device_catalog=device_catalog
+                ):
                     if "catalog_mean" in ema.shadow and model.catalog_mean is not None:
                         ema.shadow["catalog_mean"].copy_(
                             model.catalog_mean.detach().to(
@@ -2788,6 +3209,7 @@ def train_taste_xfmr(
                     device=dev,
                     use_bf16=use_bf16,
                     max_batches=int(cfg.eval_max_batches),
+                    device_catalog=device_catalog,
                 )
             if bool(val_bits.get("nonfinite_logits", False)):
                 raise RuntimeError(f"Fail-closed NaN/Inf guard triggered during val eval at step {step}")
@@ -2814,7 +3236,9 @@ def train_taste_xfmr(
 
         # Periodic atomic checkpoint save + optional incremental HF push
         if is_ckpt_step:
-            maybe_fit_catalog_mean_from_loader(model, train_loader, seed=int(cfg.seed) + step)
+            maybe_fit_catalog_mean_from_loader(
+                model, train_loader, seed=int(cfg.seed) + step, device_catalog=device_catalog
+            )
             ckpt_latest = save_taste_checkpoint(
                 out_dir / "ckpt_latest.pt",
                 model=model,
@@ -2851,6 +3275,8 @@ def train_taste_xfmr(
         "gpu_name": gpu_name,
         "use_compile": bool(cfg.use_compile),
         "compile_mode": str(cfg.compile_mode),
+        "catalog_on_device": bool(device_catalog is not None),
+        "catalog_on_device_bytes": int(catalog_on_device_bytes),
         "start_step": start_step,
         "steps_completed": int(cfg.steps),
         "epochs_cycled": epoch + 1,
@@ -2895,6 +3321,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--hf-ckpt-prefix", type=str, default=DEFAULT_P9_HF_CKPT_PREFIX)
     p.add_argument("--push-hf", action="store_true", default=False)
     p.add_argument("--num-workers", type=int, default=0)
+    p.add_argument(
+        "--catalog-on-device",
+        dest="catalog_on_device",
+        action="store_true",
+        default=None,
+        help="Keep catalog embedding tables resident in TPU/GPU HBM and ship index-only batches (auto on TPU when < 8 GiB).",
+    )
+    p.add_argument("--no-catalog-on-device", dest="catalog_on_device", action="store_false")
+    p.add_argument("--catalog-on-device-max-gib", type=float, default=8.0)
     p.add_argument("--device", type=str, default="auto")
     p.add_argument("--dry-run", action="store_true", help="CPU-only preflight + schema validation (0 CU).")
     return p.parse_args(argv)
@@ -2960,7 +3395,20 @@ def main(argv: list[str] | None = None) -> int:
         if args.catalog_audio_path
         else (shard_dir / "catalog_audio.npz")
     )
-    catalog_store = CatalogAudioStore.from_path(cat_path)
+    dev = resolve_torch_device(args.device)
+    use_bf16 = dev.type in ("cuda", "tpu", "xla")
+    cat_dtype = torch.bfloat16 if use_bf16 else torch.float32
+    catalog_store = CatalogAudioStore.from_path(cat_path, gather_dtype=cat_dtype)
+    use_cat_on_device, _cat_info = should_use_catalog_on_device(
+        catalog_store,
+        dev,
+        requested=args.catalog_on_device,
+        dtype=cat_dtype,
+        max_gib=float(args.catalog_on_device_max_gib),
+    )
+    device_catalog = (
+        catalog_store.to_device_table(dev, dtype=cat_dtype) if use_cat_on_device else None
+    )
     train_loader, val_loader, pop_prior, _ = build_taste_dataloaders(
         shard_dir,
         catalog_store,
@@ -2970,9 +3418,9 @@ def main(argv: list[str] | None = None) -> int:
         skip_threshold=float(mcfg.skip_threshold),
         catalog_name=args.catalog_name,
         num_workers=int(args.num_workers),
+        drop_last_train=bool(is_tpu_device(dev) or is_xla_device(dev)),
+        index_only=use_cat_on_device,
     )
-
-    dev = resolve_torch_device(args.device)
 
     tcfg = TasteTrainConfig(
         preset=args.preset,
@@ -2990,7 +3438,9 @@ def main(argv: list[str] | None = None) -> int:
         hf_repo=args.hf_repo,
         hf_ckpt_prefix=args.hf_ckpt_prefix,
         num_workers=int(args.num_workers),
-        use_bf16=(dev.type in ("cuda", "tpu", "xla")),
+        use_bf16=use_bf16,
+        catalog_on_device=use_cat_on_device,
+        catalog_on_device_max_gib=float(args.catalog_on_device_max_gib),
     )
     pfc = TastePreflightConfig(
         preflight_seconds=float(args.preflight_seconds),
@@ -3009,6 +3459,7 @@ def main(argv: list[str] | None = None) -> int:
         resume_from=args.resume_from,
         device=dev,
         run_preflight=True,
+        device_catalog=device_catalog,
     )
     print(json.dumps(summary, indent=2))
     return 0

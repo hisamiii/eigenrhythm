@@ -105,21 +105,34 @@ class TrackAudioFeatures:
         )
 
     def gather_leading(self, indices: torch.Tensor) -> TrackAudioFeatures:
-        """Index a 1D catalog `TrackAudioFeatures` `(N, ...)` with arbitrary integer tensor `indices`."""
-        idx = indices.to(device=self.stream_compact.device, dtype=torch.long)
+        """Index a 1D catalog `TrackAudioFeatures` `(N, ...)` with arbitrary integer tensor `indices`.
+
+        Uses `torch.index_select` over flattened indices plus a static reshape so compiled
+        TorchTPU/XLA/Inductor steps lower directly to a static-shape gather with zero graph
+        breaks and native `int32`/`int64` index support.
+        """
+        idx = indices.to(device=self.stream_compact.device)
+        if idx.dtype not in (torch.int32, torch.int64):
+            idx = idx.to(dtype=torch.int64)
+        lead = tuple(idx.shape)
+        flat_idx = idx.reshape(-1)
+
+        def _sel(t: torch.Tensor) -> torch.Tensor:
+            return torch.index_select(t, 0, flat_idx).reshape(*lead, *t.shape[1:])
+
         return TrackAudioFeatures(
-            stream_compact=self.stream_compact[idx],
-            trajectory=self.trajectory[idx],
-            dynamics_16=self.dynamics_16[idx],
-            stem_active=self.stem_active[idx],
+            stream_compact=_sel(self.stream_compact),
+            trajectory=_sel(self.trajectory),
+            dynamics_16=_sel(self.dynamics_16),
+            stem_active=_sel(self.stem_active),
             global_acoustic=(
-                self.global_acoustic[idx] if self.global_acoustic is not None else None
+                _sel(self.global_acoustic) if self.global_acoustic is not None else None
             ),
             acoustic_mrl_emb=(
-                self.acoustic_mrl_emb[idx] if self.acoustic_mrl_emb is not None else None
+                _sel(self.acoustic_mrl_emb) if self.acoustic_mrl_emb is not None else None
             ),
             cf_emb=(
-                self.cf_emb[idx] if self.cf_emb is not None else None
+                _sel(self.cf_emb) if self.cf_emb is not None else None
             ),
         )
 
@@ -153,6 +166,46 @@ class TrackAudioFeatures:
             acoustic_mrl_emb=mrl,
             cf_emb=cf,
         )
+
+
+def register_catalog_table_buffers(module: nn.Module, catalog: TrackAudioFeatures) -> None:
+    """Register frozen on-device catalog tensors as `persistent=False` buffers on a step wrapper.
+
+    Keeps the catalog outside `UserTasteTransformer` (preserving `assert_no_item_id_tables()`),
+    strictly non-trainable (`requires_grad=False`), and excluded from `state_dict()` checkpoints.
+    """
+    module.register_buffer("_cat_stream_compact", catalog.stream_compact.detach(), persistent=False)
+    module.register_buffer("_cat_trajectory", catalog.trajectory.detach(), persistent=False)
+    module.register_buffer("_cat_dynamics_16", catalog.dynamics_16.detach(), persistent=False)
+    module.register_buffer("_cat_stem_active", catalog.stem_active.detach(), persistent=False)
+    module.register_buffer(
+        "_cat_global_acoustic",
+        catalog.global_acoustic.detach() if catalog.global_acoustic is not None else None,
+        persistent=False,
+    )
+    module.register_buffer(
+        "_cat_acoustic_mrl_emb",
+        catalog.acoustic_mrl_emb.detach() if catalog.acoustic_mrl_emb is not None else None,
+        persistent=False,
+    )
+    module.register_buffer(
+        "_cat_cf_emb",
+        catalog.cf_emb.detach() if catalog.cf_emb is not None else None,
+        persistent=False,
+    )
+
+
+def catalog_table_from_buffers(module: nn.Module) -> TrackAudioFeatures:
+    """Reconstruct a `TrackAudioFeatures` view from buffers registered via `register_catalog_table_buffers`."""
+    return TrackAudioFeatures(
+        stream_compact=getattr(module, "_cat_stream_compact"),
+        trajectory=getattr(module, "_cat_trajectory"),
+        dynamics_16=getattr(module, "_cat_dynamics_16"),
+        stem_active=getattr(module, "_cat_stem_active"),
+        global_acoustic=getattr(module, "_cat_global_acoustic"),
+        acoustic_mrl_emb=getattr(module, "_cat_acoustic_mrl_emb"),
+        cf_emb=getattr(module, "_cat_cf_emb"),
+    )
 
 
 @dataclass

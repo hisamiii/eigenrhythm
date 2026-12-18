@@ -94,12 +94,17 @@ def encode_catalog_sections(
     chunk_size: int = 512,
     device: str | torch.device = "cpu",
     use_bf16: bool = False,
+    device_catalog: TrackAudioFeatures | None = None,
 ) -> torch.Tensor:
     """Encode all `N_catalog` tracks once into `(N_catalog, K, d_section)` tokens."""
     raw_model = getattr(model, "_orig_mod", model)
     raw_model.eval()
     dev = torch.device(device)
-    n_items = catalog_store.n_items
+    n_items = (
+        int(device_catalog.stream_compact.shape[0])
+        if device_catalog is not None
+        else catalog_store.n_items
+    )
     step = max(1, int(chunk_size))
     amp_ctx = (
         torch.amp.autocast(device_type=amp_device_type(dev), dtype=torch.bfloat16)
@@ -109,8 +114,16 @@ def encode_catalog_sections(
     chunks: list[torch.Tensor] = []
     for start in range(0, n_items, step):
         end = min(start + step, n_items)
-        idx = np.arange(start, end, dtype=np.int64)
-        audio = catalog_store.gather(idx, include_cf=include_cf).to(device=dev)
+        if device_catalog is not None:
+            idx_t = torch.arange(start, end, dtype=torch.int32, device=device_catalog.stream_compact.device)
+            audio = device_catalog.gather_leading(idx_t)
+            if not include_cf:
+                audio = audio.with_cf_zeroed()
+            if audio.stream_compact.device != dev:
+                audio = audio.to(device=dev)
+        else:
+            idx = np.arange(start, end, dtype=np.int64)
+            audio = catalog_store.gather(idx, include_cf=include_cf).to(device=dev)
         with amp_ctx:
             sec = raw_model.encode_candidates(audio)
         chunks.append(sec.float())
@@ -129,6 +142,7 @@ def score_user_histories_with_tastexfmr(
     cand_chunk_size: int = 2048,
     device: str | torch.device = "cpu",
     use_bf16: bool = False,
+    device_catalog: TrackAudioFeatures | None = None,
 ) -> tuple[np.ndarray, float]:
     """Score full catalog `(N_users, N_catalog)` for a list of `(item_indices, play_counts)` histories.
 
@@ -147,6 +161,11 @@ def score_user_histories_with_tastexfmr(
     dev = torch.device(device)
     n_users = len(user_histories)
     n_items = catalog_store.n_items
+    if device_catalog is not None and int(device_catalog.stream_compact.shape[0]) != n_items:
+        raise ValueError(
+            f"device_catalog length ({int(device_catalog.stream_compact.shape[0])}) != "
+            f"catalog_store.n_items ({n_items})"
+        )
     if n_users == 0:
         return np.zeros((0, n_items), dtype=np.float32), 0.0
 
@@ -156,6 +175,7 @@ def score_user_histories_with_tastexfmr(
         include_cf=include_cf,
         device=dev,
         use_bf16=use_bf16,
+        device_catalog=device_catalog,
     )
 
     T = max(1, int(hist_len))
@@ -223,7 +243,15 @@ def score_user_histories_with_tastexfmr(
                 h_sb[row_i, 0] = 1.0
                 h_mask[row_i, :n_h] = True
 
-        hist_audio: TrackAudioFeatures = catalog_store.gather(h_items, include_cf=include_cf).to(device=dev)
+        if device_catalog is not None:
+            h_idx_t = torch.from_numpy(h_items.astype(np.int32)).to(device=device_catalog.stream_compact.device)
+            hist_audio = device_catalog.gather_leading(h_idx_t)
+            if not include_cf:
+                hist_audio = hist_audio.with_cf_zeroed()
+            if hist_audio.stream_compact.device != dev:
+                hist_audio = hist_audio.to(device=dev)
+        else:
+            hist_audio = catalog_store.gather(h_items, include_cf=include_cf).to(device=dev)
         hist_eng = ImplicitEngagement(
             completion_ratio=torch.from_numpy(h_comp).to(dev),
             play_count=torch.from_numpy(h_plays).to(dev),

@@ -46,11 +46,13 @@ from torch.utils.data import DataLoader
 from eigenrhythm.device import is_tpu_device, is_xla_device, resolve_torch_device
 from eigenrhythm.taste_xfmr.dpo import (
     TasteDPOForwardLossModule,
+    TasteIndexedDPOForwardLossModule,
+    TasteIndexedRefLogitsModule,
     TasteXfmrDPOConfig,
     TasteXfmrDPOLoss,
     mine_dpo_preference_indices,
 )
-from eigenrhythm.taste_xfmr.model import TasteXfmrConfig, UserTasteTransformer
+from eigenrhythm.taste_xfmr.model import TasteXfmrConfig, TrackAudioFeatures, UserTasteTransformer
 from eigenrhythm.taste_xfmr.train import (
     DEFAULT_P9_HF_CKPT_PREFIX,
     CatalogAudioStore,
@@ -66,9 +68,12 @@ from eigenrhythm.taste_xfmr.train import (
     build_taste_optimizer_param_groups,
     evaluate_val_loader_bits,
     load_taste_checkpoint,
+    maybe_compile_taste_module,
     maybe_fit_catalog_mean_from_loader,
     push_checkpoint_to_hf,
+    resolve_batch_audio,
     save_taste_checkpoint,
+    should_use_catalog_on_device,
     train_taste_xfmr,
     validate_p9_hf_ckpt_prefix,
 )
@@ -107,6 +112,8 @@ class P9WorkerConfig:
     max_catalog_size: int | None = None
     drop_last: bool | None = None
     gather_bf16: bool | None = None
+    catalog_on_device: bool | None = None
+    catalog_on_device_max_gib: float = 8.0
     nan_check_every: int = 50
     ema_decay: float = 0.999
     eval_every: int = 500
@@ -169,6 +176,16 @@ def resolve_worker_device_plan(
     if wcfg.gather_bf16 is True and not eff_bf16:
         raise ValueError("Cannot enable --gather-bf16 when BF16 autocast is disabled (--no-bf16)")
     gather_bf16 = (is_tpu and eff_bf16) if wcfg.gather_bf16 is None else bool(wcfg.gather_bf16)
+    cat_on_dev_dtype = "bfloat16" if (eff_bf16 and gather_bf16) else "float32"
+    if wcfg.catalog_on_device is True:
+        cat_on_dev_plan = True
+        cat_on_dev_mode = "explicit_on"
+    elif wcfg.catalog_on_device is False:
+        cat_on_dev_plan = False
+        cat_on_dev_mode = "explicit_off"
+    else:
+        cat_on_dev_plan = bool(is_tpu or is_xla)
+        cat_on_dev_mode = "auto_tpu_under_limit" if cat_on_dev_plan else "auto_off"
     return {
         "device": str(dev),
         "device_type": dev.type,
@@ -180,6 +197,10 @@ def resolve_worker_device_plan(
         "compile_backend": compile_backend,
         "drop_last_train": drop_last_train,
         "gather_bf16": gather_bf16,
+        "catalog_on_device": cat_on_dev_plan,
+        "catalog_on_device_mode": cat_on_dev_mode,
+        "catalog_on_device_dtype": cat_on_dev_dtype,
+        "catalog_on_device_max_gib": float(wcfg.catalog_on_device_max_gib),
         "max_catalog_size": int(wcfg.max_catalog_size) if wcfg.max_catalog_size is not None else None,
     }
 
@@ -212,10 +233,14 @@ def run_dpo_post_training(
     ref_ckpt_path: str | Path | None = None,
     work_dir: str | Path,
     device: torch.device,
+    device_catalog: TrackAudioFeatures | None = None,
 ) -> dict[str, Any]:
     """Flag-gated Phase 3b offline discovery-RL / DPO refinement anchored to frozen SFT `TasteXfmr`."""
     raw_policy = getattr(policy_model, "_orig_mod", policy_model)
     raw_policy = raw_policy.to(device)
+    if device_catalog is not None and device_catalog.stream_compact.device != device:
+        device_catalog = device_catalog.to(device=device)
+    catalog_n_items = int(device_catalog.stream_compact.shape[0]) if device_catalog is not None else None
 
     # Build frozen SFT reference model (either from explicit SFT ckpt or deep copy of starting SFT policy)
     ref_model = copy.deepcopy(raw_policy).to(device)
@@ -239,7 +264,9 @@ def run_dpo_post_training(
     # Refresh catalog_mean cleanly against the active starting SFT/EMA weights before DPO
     # so neither policy nor frozen ref inherits a stale or zero-initialized catalog_mean buffer.
     if raw_policy.cfg.use_catalog_mean_center and raw_policy.catalog_mean is not None:
-        if maybe_fit_catalog_mean_from_loader(raw_policy, train_loader, seed=int(wcfg.seed)):
+        if maybe_fit_catalog_mean_from_loader(
+            raw_policy, train_loader, seed=int(wcfg.seed), device_catalog=device_catalog
+        ):
             if ref_model.catalog_mean is not None:
                 ref_model.catalog_mean.copy_(raw_policy.catalog_mean)
         elif ref_model.catalog_mean is not None:
@@ -255,6 +282,34 @@ def run_dpo_post_training(
     )
     dpo_crit = TasteXfmrDPOLoss(dpo_cfg)
     dpo_step_mod = TasteDPOForwardLossModule(raw_policy, ref_model, dpo_crit, match_eval_stochasticity=True)
+
+    # Optional compiled single-graph indexed ref + DPO wrappers when catalog is resident in HBM
+    compiled_ref_mod: torch.nn.Module | None = None
+    compiled_dpo_mod: torch.nn.Module | None = None
+    if device_catalog is not None and bool(wcfg.use_compile):
+        compile_backend = (
+            wcfg.compile_backend
+            if wcfg.compile_backend is not None
+            else ("tpu" if is_tpu_device(device) else None)
+        )
+        compiled_ref_mod = maybe_compile_taste_module(
+            TasteIndexedRefLogitsModule(ref_model, device_catalog),
+            enable_compile=True,
+            compile_mode=str(wcfg.compile_mode),
+            backend=compile_backend,
+            device=device,
+            fullgraph=False,
+        )
+        compiled_dpo_mod = maybe_compile_taste_module(
+            TasteIndexedDPOForwardLossModule(
+                raw_policy, ref_model, dpo_crit, device_catalog, match_eval_stochasticity=True
+            ),
+            enable_compile=True,
+            compile_mode=str(wcfg.compile_mode),
+            backend=compile_backend,
+            device=device,
+            fullgraph=False,
+        )
 
     opt = torch.optim.AdamW(
         build_taste_optimizer_param_groups(raw_policy, weight_decay=float(wcfg.weight_decay)),
@@ -279,6 +334,11 @@ def run_dpo_post_training(
     out_dir = Path(work_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     pop_t = torch.from_numpy(np.asarray(pop_prior, dtype=np.float32)).to(device) if pop_prior is not None else None
+    if pop_t is not None and catalog_n_items is not None and int(pop_t.shape[0]) < int(catalog_n_items):
+        raise ValueError(
+            f"pop_prior length ({int(pop_t.shape[0])}) < device_catalog items ({int(catalog_n_items)})"
+        )
+    bounds_cap = catalog_n_items if catalog_n_items is not None else (int(pop_t.shape[0]) if pop_t is not None else None)
 
     epoch = 0
     data_iter = iter(train_loader)
@@ -331,21 +391,44 @@ def run_dpo_post_training(
 
         step_loss_tensor: torch.Tensor | None = None
         metrics_accum: dict[str, float] = {}
+        use_compiled_indexed_dpo = (
+            (compiled_ref_mod is not None)
+            and (compiled_dpo_mod is not None)
+            and (not is_log)
+        )
         for _acc in range(grad_accum):
-            batch = _move_batch_to_device(_next_batch(), device)
+            batch = _move_batch_to_device(_next_batch(), device, catalog_n_items=bounds_cap)
+            eng = batch["hist_engagement"]
+            hist_audio: TrackAudioFeatures | None = None
+            cand_audio: TrackAudioFeatures | None = None
 
             # Single frozen SFT reference forward reused for both preference mining and DPO loss/KL
             with torch.no_grad(), amp_ctx_factory():
-                ref_probe = ref_model(
-                    batch["hist_audio"],
-                    batch["hist_engagement"],
-                    batch["hist_mask"],
-                    cand_audio=batch["cand_audio"],
-                )
+                if use_compiled_indexed_dpo and ("hist_item_idx" in batch) and ("cand_item_idx" in batch):
+                    assert compiled_ref_mod is not None
+                    ref_logits = compiled_ref_mod(
+                        batch["hist_item_idx"],
+                        batch["cand_item_idx"],
+                        eng.completion_ratio,
+                        eng.play_count,
+                        eng.recency_sec,
+                        eng.delta_prev_sec,
+                        eng.session_boundary,
+                        batch["hist_mask"],
+                    )
+                else:
+                    hist_audio, cand_audio = resolve_batch_audio(batch, device_catalog)
+                    ref_probe = ref_model(
+                        hist_audio,
+                        eng,
+                        batch["hist_mask"],
+                        cand_audio=cand_audio,
+                    )
+                    ref_logits = ref_probe["logits"]
             cand_pop = None
             if pop_t is not None and "cand_item_idx" in batch:
-                c_idx = batch["cand_item_idx"].clamp(0, pop_t.shape[0] - 1)
-                cand_pop = pop_t[c_idx]
+                c_idx = batch["cand_item_idx"]
+                cand_pop = torch.index_select(pop_t, 0, c_idx.reshape(-1)).reshape(c_idx.shape)
 
             seen_cand_mask = batch.get("seen_cand_mask")
             if seen_cand_mask is None and "hist_item_idx" in batch and "cand_item_idx" in batch:
@@ -354,15 +437,15 @@ def run_dpo_post_training(
                     eq_seen = eq_seen & batch["hist_mask"].bool().unsqueeze(1)
                 seen_cand_mask = eq_seen.any(dim=-1)
             mined = mine_dpo_preference_indices(
-                ref_probe["logits"],
+                ref_logits,
                 batch["pos_mask"],
                 cand_valid_mask=batch.get("cand_valid_mask"),
                 skip_cand_mask=batch.get("skip_cand_mask"),
                 cand_dt_sec=batch.get("cand_dt_sec"),
                 cand_dur_prev_sec=batch.get("cand_dur_prev_sec"),
-                hist_dt_sec=batch.get("hist_dt_sec", batch["hist_engagement"].delta_prev_sec),
+                hist_dt_sec=batch.get("hist_dt_sec", eng.delta_prev_sec),
                 hist_dur_prev_sec=batch.get("hist_dur_prev_sec"),
-                hist_session_boundary=batch["hist_engagement"].session_boundary,
+                hist_session_boundary=eng.session_boundary,
                 skip_dt_ratio=float(dpo_cfg.skip_dt_ratio),
                 seen_cand_mask=seen_cand_mask,
                 hist_item_idx=batch.get("hist_item_idx"),
@@ -372,21 +455,45 @@ def run_dpo_post_training(
                 pop_trap_quantile=float(dpo_cfg.pop_trap_quantile),
             )
 
+            m_acc: dict[str, float] = {}
             with amp_ctx_factory():
-                loss, m_acc = dpo_step_mod(
-                    batch["hist_audio"],
-                    batch["hist_engagement"],
-                    batch["hist_mask"],
-                    batch["cand_audio"],
-                    mined["chosen_idx"],
-                    mined["rejected_idx"],
-                    chosen_pop=mined.get("chosen_pop"),
-                    pair_valid_mask=mined["pair_valid_mask"],
-                    cand_valid_mask=batch.get("cand_valid_mask"),
-                    seen_cand_mask=seen_cand_mask,
-                    ref_logits=ref_probe["logits"],
-                    return_metrics=is_log,
-                )
+                if use_compiled_indexed_dpo and ("hist_item_idx" in batch) and ("cand_item_idx" in batch):
+                    assert compiled_dpo_mod is not None
+                    loss = compiled_dpo_mod(
+                        batch["hist_item_idx"],
+                        batch["cand_item_idx"],
+                        eng.completion_ratio,
+                        eng.play_count,
+                        eng.recency_sec,
+                        eng.delta_prev_sec,
+                        eng.session_boundary,
+                        batch["hist_mask"],
+                        mined["chosen_idx"],
+                        mined["rejected_idx"],
+                        chosen_pop=mined.get("chosen_pop"),
+                        pair_valid_mask=mined["pair_valid_mask"],
+                        cand_valid_mask=batch.get("cand_valid_mask"),
+                        seen_cand_mask=seen_cand_mask,
+                        ref_logits=ref_logits,
+                    )
+                else:
+                    if hist_audio is None or cand_audio is None:
+                        hist_audio, cand_audio = resolve_batch_audio(batch, device_catalog)
+                    assert cand_audio is not None
+                    loss, m_acc = dpo_step_mod(
+                        hist_audio,
+                        eng,
+                        batch["hist_mask"],
+                        cand_audio,
+                        mined["chosen_idx"],
+                        mined["rejected_idx"],
+                        chosen_pop=mined.get("chosen_pop"),
+                        pair_valid_mask=mined["pair_valid_mask"],
+                        cand_valid_mask=batch.get("cand_valid_mask"),
+                        seen_cand_mask=seen_cand_mask,
+                        ref_logits=ref_logits,
+                        return_metrics=is_log,
+                    )
 
             (loss / float(grad_accum)).backward()
             loss_detached = loss.detach() / float(grad_accum)
@@ -440,7 +547,9 @@ def run_dpo_post_training(
 
         if is_eval and val_loader is not None:
             with ema.apply_to(raw_policy):
-                if maybe_fit_catalog_mean_from_loader(raw_policy, train_loader, seed=int(wcfg.seed) + step):
+                if maybe_fit_catalog_mean_from_loader(
+                    raw_policy, train_loader, seed=int(wcfg.seed) + step, device_catalog=device_catalog
+                ):
                     if "catalog_mean" in ema.shadow and raw_policy.catalog_mean is not None:
                         ema.shadow["catalog_mean"].copy_(
                             raw_policy.catalog_mean.detach().to(
@@ -455,6 +564,7 @@ def run_dpo_post_training(
                     device=device,
                     use_bf16=use_bf16,
                     max_batches=int(wcfg.eval_max_batches),
+                    device_catalog=device_catalog,
                 )
             if bool(val_m.get("nonfinite_logits", False)):
                 raise RuntimeError(f"Fail-closed NaN/Inf guard triggered during DPO val eval at step {step}")
@@ -484,7 +594,9 @@ def run_dpo_post_training(
 
     _flush_finite_check(int(wcfg.dpo_steps))
     _device_sync(device)
-    maybe_fit_catalog_mean_from_loader(raw_policy, train_loader, seed=int(wcfg.seed) + int(wcfg.dpo_steps))
+    maybe_fit_catalog_mean_from_loader(
+        raw_policy, train_loader, seed=int(wcfg.seed) + int(wcfg.dpo_steps), device_catalog=device_catalog
+    )
     ckpt_dpo_latest = save_taste_checkpoint(
         out_dir / "ckpt_dpo_latest.pt",
         model=raw_policy,
@@ -507,6 +619,7 @@ def run_dpo_post_training(
     return {
         "schema_version": "taste_xfmr_dpo_summary_v1",
         "dpo_cfg": asdict(dpo_cfg),
+        "catalog_on_device": bool(device_catalog is not None),
         "steps_completed": int(wcfg.dpo_steps),
         "final_loss": loss_history[-1]["loss_total"] if loss_history else None,
         "best_val_ndcg@20": best_val_ndcg if best_val_ndcg >= 0.0 else None,
@@ -577,6 +690,7 @@ def run_p9_worker(
         torch.set_float32_matmul_precision("high")
 
     include_cf = wcfg.cf_mode == "s1_cf"
+    cat_dtype = torch.bfloat16 if device_plan["gather_bf16"] else torch.float32
     store = CatalogAudioStore.from_path(
         wcfg.catalog_audio_path,
         temporal_k=int(mcfg.temporal_k),
@@ -584,8 +698,31 @@ def run_p9_worker(
         include_acoustic_mrl=(int(mcfg.acoustic_mrl_dim) > 0),
         include_cf=include_cf,
         max_catalog_size=wcfg.max_catalog_size,
-        gather_dtype=(torch.bfloat16 if device_plan["gather_bf16"] else torch.float32),
+        gather_dtype=cat_dtype,
     )
+    use_catalog_on_device, cat_on_dev_info = should_use_catalog_on_device(
+        store,
+        dev,
+        requested=wcfg.catalog_on_device,
+        dtype=cat_dtype,
+        max_gib=float(wcfg.catalog_on_device_max_gib),
+        include_cf=include_cf,
+    )
+    plan["catalog_on_device_info"] = cat_on_dev_info
+    if use_catalog_on_device:
+        log.info(
+            "Staging catalog audio table on %s (%s): %d tracks, %.3f GiB (%s)",
+            dev,
+            cat_on_dev_info["reason"],
+            store.n_items,
+            cat_on_dev_info["estimated_gib"],
+            cat_on_dev_info["dtype"],
+        )
+        device_catalog: TrackAudioFeatures | None = store.to_device_table(
+            dev, dtype=cat_dtype, include_cf=include_cf
+        )
+    else:
+        device_catalog = None
     train_loader, val_loader, pop_prior, manifest = build_taste_dataloaders(
         wcfg.shard_dir,
         store,
@@ -597,6 +734,7 @@ def run_p9_worker(
         num_workers=int(wcfg.num_workers),
         seed=int(wcfg.seed),
         drop_last_train=bool(device_plan["drop_last_train"]),
+        index_only=use_catalog_on_device,
     )
 
     tcfg = TasteTrainConfig(
@@ -626,6 +764,8 @@ def run_p9_worker(
         hf_repo=wcfg.hf_repo,
         hf_ckpt_prefix=wcfg.hf_ckpt_prefix,
         num_workers=int(wcfg.num_workers),
+        catalog_on_device=use_catalog_on_device,
+        catalog_on_device_max_gib=float(wcfg.catalog_on_device_max_gib),
     )
     pf_cfg = TastePreflightConfig(
         preflight_seconds=float(wcfg.preflight_seconds),
@@ -647,6 +787,7 @@ def run_p9_worker(
             resume_from=wcfg.resume_from,
             device=dev,
             run_preflight=bool(wcfg.run_preflight),
+            device_catalog=device_catalog,
         )
     elif not (wcfg.enable_dpo and wcfg.dpo_ref_ckpt):
         raise ValueError("--dpo-only requires both --enable-dpo and --dpo-ref-ckpt")
@@ -674,6 +815,7 @@ def run_p9_worker(
             ref_ckpt_path=ref_ckpt,
             work_dir=wcfg.work_dir,
             device=dev,
+            device_catalog=device_catalog,
         )
         out["dpo"] = dpo_summary
 
@@ -716,6 +858,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--no-drop-last", dest="drop_last", action="store_false")
     p.add_argument("--gather-bf16", dest="gather_bf16", action="store_true", default=None, help="Gather CPU catalog slices in bf16 before H2D (auto True on TPU+bf16).")
     p.add_argument("--no-gather-bf16", dest="gather_bf16", action="store_false")
+    p.add_argument(
+        "--catalog-on-device",
+        dest="catalog_on_device",
+        action="store_true",
+        default=None,
+        help="Keep catalog embedding tables resident in TPU/GPU HBM and ship index-only batches (auto on TPU when < 8 GiB).",
+    )
+    p.add_argument("--no-catalog-on-device", dest="catalog_on_device", action="store_false")
+    p.add_argument("--catalog-on-device-max-gib", type=float, default=8.0)
     p.add_argument("--nan-check-every", type=int, default=50)
     p.add_argument("--ema-decay", type=float, default=0.999)
     p.add_argument("--eval-every", type=int, default=500)
@@ -780,6 +931,8 @@ def main(argv: list[str] | None = None) -> int:
         max_catalog_size=args.max_catalog_size,
         drop_last=args.drop_last,
         gather_bf16=args.gather_bf16,
+        catalog_on_device=args.catalog_on_device,
+        catalog_on_device_max_gib=float(args.catalog_on_device_max_gib),
         nan_check_every=int(args.nan_check_every),
         ema_decay=float(args.ema_decay),
         eval_every=int(args.eval_every),
