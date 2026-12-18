@@ -108,6 +108,26 @@ _LAZY_EVAL_BRIDGE_EXPORTS = frozenset({
     "score_user_histories_with_tastexfmr",
 })
 
+_LAZY_GRADCACHE_EXPORTS = frozenset({
+    "AlignedFrontendStore",
+    "EncoderMicroBatchForward",
+    "GradCacheCoTrainConfig",
+    "GradCacheCoTrainer",
+    "GradCacheNaNError",
+    "InMemoryFrontendStore",
+    "PackedUniqueTrackBatch",
+    "TasteGradCacheForwardLossModule",
+    "assert_no_catalog_buffer_leakage",
+    "build_encoder_layerwise_param_groups",
+    "configure_gradcache_encoder_unfreezing",
+    "load_models_for_cotrain",
+    "load_ordered_track_ids_from_manifest",
+    "pack_unique_track_batch",
+    "resolve_active_audio_fields",
+    "save_cotrain_checkpoints",
+    "stage1_anchor_loss",
+})
+
 
 def __getattr__(name: str):
     if name in _LAZY_TRAIN_EXPORTS:
@@ -118,6 +138,10 @@ def __getattr__(name: str):
         from eigenrhythm.taste_xfmr import eval_bridge as _eval_bridge
 
         return getattr(_eval_bridge, name)
+    if name in _LAZY_GRADCACHE_EXPORTS:
+        from eigenrhythm.taste_xfmr import gradcache_cotrain as _gradcache
+
+        return getattr(_gradcache, name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 __all__ = [
