@@ -963,36 +963,22 @@ def run_phase6g_benchmark(
         precs_main = {k[len("main__") :]: np.asarray(v, dtype=np.float32) for k, v in p_arrs.items() if k.startswith("main__")}
         precs_r6 = {k[len("r6__") :]: np.asarray(v, dtype=np.float32) for k, v in p_arrs.items() if k.startswith("r6__")}
     else:
-        prec_m_p = p6g_cache / "precs_1k_train40k.npz"
-        if baseline_cache.enabled and prec_m_p.exists():
-            with np.load(prec_m_p, allow_pickle=False) as dp:
-                precs_main = {k: np.asarray(dp[k], dtype=np.float32) for k in dp.files}
-        else:
-            precs_main = {
-                "cf_s": fit_external_taste_precision(cf_c2_main_s, train_npz, max_users=25000, seed=seed),
-                "cf_m": fit_external_taste_precision(cf_c2_main_m, train_npz, max_users=25000, seed=seed),
-                "mu_s": fit_external_taste_precision(views["mu_s"], train_npz, max_users=25000, seed=seed),
-                "mu_m": fit_external_taste_precision(views["mu_m"], train_npz, max_users=25000, seed=seed),
-                "mert_s": fit_external_taste_precision(views["mert_s"], train_npz, max_users=25000, seed=seed),
-                "clap2_s": fit_external_taste_precision(views["clap2_s"], train_npz, max_users=25000, seed=seed),
-            }
-            np.savez_compressed(prec_m_p, **precs_main)
-
-        prec_r_p = p6g_cache / "precs_1k_train40k_r6.npz"
-        if baseline_cache.enabled and prec_r_p.exists():
-            with np.load(prec_r_p, allow_pickle=False) as dp:
-                precs_r6 = {k: np.asarray(dp[k], dtype=np.float32) for k in dp.files}
-        else:
-            precs_r6 = {
-                "cf_s": fit_external_taste_precision(cf_c2_r6_s, train_npz, exclude_track_ids=held_r6_set, max_users=25000, seed=seed + 10),
-                "cf_m": fit_external_taste_precision(cf_c2_r6_m, train_npz, exclude_track_ids=held_r6_set, max_users=25000, seed=seed + 10),
-                "mu_s": fit_external_taste_precision(views["mu_s"], train_npz, exclude_track_ids=held_r6_set, max_users=25000, seed=seed + 10),
-                "mu_m": fit_external_taste_precision(views["mu_m"], train_npz, exclude_track_ids=held_r6_set, max_users=25000, seed=seed + 10),
-                "mert_s": fit_external_taste_precision(views["mert_s"], train_npz, exclude_track_ids=held_r6_set, max_users=25000, seed=seed + 10),
-                "clap2_s": fit_external_taste_precision(views["clap2_s"], train_npz, exclude_track_ids=held_r6_set, max_users=25000, seed=seed + 10),
-            }
-            np.savez_compressed(prec_r_p, **precs_r6)
-
+        precs_main = {
+            "cf_s": fit_external_taste_precision(cf_c2_main_s, train_npz, max_users=25000, seed=seed),
+            "cf_m": fit_external_taste_precision(cf_c2_main_m, train_npz, max_users=25000, seed=seed),
+            "mu_s": fit_external_taste_precision(views["mu_s"], train_npz, max_users=25000, seed=seed),
+            "mu_m": fit_external_taste_precision(views["mu_m"], train_npz, max_users=25000, seed=seed),
+            "mert_s": fit_external_taste_precision(views["mert_s"], train_npz, max_users=25000, seed=seed),
+            "clap2_s": fit_external_taste_precision(views["clap2_s"], train_npz, max_users=25000, seed=seed),
+        }
+        precs_r6 = {
+            "cf_s": fit_external_taste_precision(cf_c2_r6_s, train_npz, exclude_track_ids=held_r6_set, max_users=25000, seed=seed + 10),
+            "cf_m": fit_external_taste_precision(cf_c2_r6_m, train_npz, exclude_track_ids=held_r6_set, max_users=25000, seed=seed + 10),
+            "mu_s": fit_external_taste_precision(views["mu_s"], train_npz, exclude_track_ids=held_r6_set, max_users=25000, seed=seed + 10),
+            "mu_m": fit_external_taste_precision(views["mu_m"], train_npz, exclude_track_ids=held_r6_set, max_users=25000, seed=seed + 10),
+            "mert_s": fit_external_taste_precision(views["mert_s"], train_npz, exclude_track_ids=held_r6_set, max_users=25000, seed=seed + 10),
+            "clap2_s": fit_external_taste_precision(views["clap2_s"], train_npz, exclude_track_ids=held_r6_set, max_users=25000, seed=seed + 10),
+        }
         baseline_cache.save(
             artifact_name="p6g_precs_1k_train40k",
             input_digests=p6g_prec_inputs,
@@ -1528,7 +1514,7 @@ def run_phase6g_benchmark(
         r_cf258_r_m = np.asarray(d258["r_cf_r6_m"], dtype=np.float32)
 
     p258_inputs = (
-        files_manifest_sha256([ext_npz, bdir / "p6f_probes_clap2_cf.npz"])
+        files_manifest_sha256([ext_npz, bdir / "p6f_probes_clap2_cf.npz", bdir / "fast_pack_p6f.npz"])
         if (baseline_cache.enabled and (bdir / "p6f_probes_clap2_cf.npz").exists())
         else {}
     )

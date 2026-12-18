@@ -28,6 +28,7 @@ from eigenrhythm.bench.eval_emb_cache import (
 from eigenrhythm.bench.eval_fast_scoring import (
     batched_ease_score,
     batched_full_radio_grid_search,
+    batched_top_k_indices,
     batched_tune_beta_shrunk,
     batched_tune_splice_alpha,
 )
@@ -60,9 +61,12 @@ from eigenrhythm.bench.underground_1k.evaluate import (
     tune_beta_shrunk_internal,
 )
 from eigenrhythm.bench.v2_suite import (
+    _finalize_amp_outputs_fp32,
     _resolve_amp_autocast_dtype,
+    extract_catalog_embeddings_torch,
     extract_or_load_catalog_embeddings_torch,
     load_sqlite_catalog_keys_and_chunks,
+    resolve_effective_amp_precision,
 )
 from eigenrhythm.model.reranker_v1 import splice_top_k_scores
 
@@ -409,7 +413,9 @@ def test_embedding_cache_hit_miss_and_key_invalidation_mutants(tmp_path: Path) -
         {"catalog_id": "bench_p6"},
         {"catalog_track_list_sha256": track_list_sha256(list(reversed(keys)), list(reversed(chunk_paths)))},
         {"storage_dtype": "float32"},
-        {"cache_schema_version": "eval_emb_cache_v2"},
+        {"amp_dtype": "bf16"},
+        {"amp_dtype": "fp16"},
+        {"cache_schema_version": "eval_emb_cache_v999"},
     ]
     for mut in mutants:
         mk, _ = compute_embedding_cache_key(**{**base_kwargs, **mut})
@@ -994,3 +1000,343 @@ def test_real_data_readonly_sqlite_and_v2_suite_cache_smoke(tmp_path: Path) -> N
     for head in ("cf_emb", "clap2_emb", "mulan_emb", "stream_mix", "dynamics"):
         np.testing.assert_allclose(p1[head], p2[head], atol=0.0, rtol=0.0)
         assert np.isfinite(p2[head]).all()
+
+
+# ---------------------------------------------------------------------------
+# 6. Round-1 Adversarial Gate Regression Tests (all 7 fixes)
+# ---------------------------------------------------------------------------
+
+
+def test_emb_cache_amp_dtype_and_chunk_dir_invalidation(tmp_path: Path) -> None:
+    keys = [f"track:{i}" for i in range(4)]
+    dir_a = tmp_path / "chunks_a"
+    dir_b = tmp_path / "chunks_b"
+    dir_a.mkdir()
+    dir_b.mkdir()
+    chunks_a = [[dir_a / f"u{i:06d}_{c}.opus" for c in range(2)] for i in range(4)]
+    chunks_b = [[dir_b / f"u{i:06d}_{c}.opus" for c in range(2)] for i in range(4)]
+    for row in chunks_a:
+        for p in row:
+            p.write_bytes(b"audio-A")
+    for row in chunks_b:
+        for p in row:
+            p.write_bytes(b"audio-B-different-content")
+
+    # Different chunk dirs with identical basenames MUST produce distinct digests.
+    sha_a = track_list_sha256(keys, chunks_a)
+    sha_b = track_list_sha256(keys, chunks_b)
+    assert sha_a != sha_b
+
+    # In-place overwrite of identical byte length MUST also change the digest.
+    chunks_a[0][0].write_bytes(b"audio-X")
+    sha_a_mut = track_list_sha256(keys, chunks_a)
+    assert sha_a_mut != sha_a
+
+    # Effective precision (`amp_dtype`) MUST be part of the cache key so fp32/bf16/fp16 never collide.
+    common = dict(
+        ckpt_sha256="c" * 64,
+        catalog_id="bench_p6",
+        catalog_track_list_sha256=sha_a_mut,
+        arch_preset="encoder_v2:d=64",
+        head_set=("cf_emb", "mulan_emb"),
+        short_pad_mode="tile",
+        use_ema=True,
+        strip_untrained_trajectory=True,
+        storage_dtype="float32",
+    )
+    k_fp32, _ = compute_embedding_cache_key(**common, amp_dtype="fp32")
+    k_bf16, _ = compute_embedding_cache_key(**common, amp_dtype="bf16")
+    k_fp16, _ = compute_embedding_cache_key(**common, amp_dtype="fp16")
+    assert len({k_fp32, k_bf16, k_fp16}) == 3
+
+    # Effective precision resolver keeps CPU strictly fp32 while distinguishing XLA bf16/fp16/off.
+    assert resolve_effective_amp_precision("cpu", "bf16", use_amp=True) == "fp32"
+    assert resolve_effective_amp_precision("xla", "bf16", use_amp=True) == "bf16"
+    assert resolve_effective_amp_precision("xla", "fp16", use_amp=True) == "fp16"
+    assert resolve_effective_amp_precision("xla", "bf16", use_amp=False) == "fp32"
+
+    # SharedEmbeddingStore.get_or_extract MUST miss when amp_dtype flips.
+    store = SharedEmbeddingStore(tmp_path / "emb_amp_store")
+    calls = {"n": 0}
+
+    def _fake_extract() -> dict[str, np.ndarray]:
+        calls["n"] += 1
+        return {"keys": np.asarray(keys), "cf_emb": np.full((4, 2, 4), float(calls["n"]), dtype=np.float32)}
+
+    _, p_fp32, hit_fp32 = store.get_or_extract(
+        ckpt_sha256="c" * 64,
+        catalog_id="bench_p6",
+        keys=keys,
+        chunk_paths=chunks_a,
+        arch_preset="encoder_v2:d=64",
+        head_set=("cf_emb",),
+        short_pad_mode="tile",
+        use_ema=True,
+        strip_untrained_trajectory=True,
+        extract_fn=_fake_extract,
+        storage_dtype="float32",
+        amp_dtype="fp32",
+    )
+    _, p_bf16, hit_bf16 = store.get_or_extract(
+        ckpt_sha256="c" * 64,
+        catalog_id="bench_p6",
+        keys=keys,
+        chunk_paths=chunks_a,
+        arch_preset="encoder_v2:d=64",
+        head_set=("cf_emb",),
+        short_pad_mode="tile",
+        use_ema=True,
+        strip_untrained_trajectory=True,
+        extract_fn=_fake_extract,
+        storage_dtype="float32",
+        amp_dtype="bf16",
+    )
+    assert not hit_fp32 and not hit_bf16
+    assert p_fp32 != p_bf16
+    assert calls["n"] == 2
+
+
+def test_phase6g_no_legacy_prec_cache_poisoning_and_p258_inputs() -> None:
+    p6g_src = (REPO_ROOT / "src/eigenrhythm/bench/phase6g.py").read_text(encoding="utf-8")
+    # Legacy unkeyed `precs_1k_train40k*.npz` fallback MUST NOT read or write in phase6g.py.
+    assert "precs_1k_train40k.npz" not in p6g_src
+    assert "precs_1k_train40k_r6.npz" not in p6g_src
+    # `p258_inputs` MUST hash `fast_pack_p6f.npz` because r_cf_s / r_cf_m depend on `held_r6_set`.
+    idx = p6g_src.index("p258_inputs =")
+    snippet = p6g_src[idx : idx + 260]
+    assert "fast_pack_p6f.npz" in snippet
+
+
+def test_batched_tune_splice_alpha_adversarial_edge_cases() -> None:
+    rng = np.random.default_rng(123)
+    alpha_grid = (0.35, 0.50, 0.65, 0.80, 0.90, 1.00)
+
+    def _ref_tune(
+        base_sc: np.ndarray,
+        val_cands: list[np.ndarray],
+        val_preds: np.ndarray,
+        val_users: list[dict],
+        arts: np.ndarray,
+        *,
+        is_r6: bool,
+        held_r6: np.ndarray | None,
+        cap: int | None,
+    ) -> tuple[float, dict[str, float]]:
+        best_a, best_obj, res = alpha_grid[0], -1.0, {}
+        for a in alpha_grid:
+            sp = splice_top_k_scores(base_sc, val_cands, val_preds, alpha=a)
+            nd_u, nd_c = [], []
+            for ui, u in enumerate(val_users):
+                if is_r6:
+                    tgts = u["r6_test_tracks"]
+                    if not tgts:
+                        continue
+                    assert held_r6 is not None
+                    cand = np.asarray(held_r6, dtype=np.int64)
+                else:
+                    tgts = u["c_test_tracks"]
+                    seen = u["c_seen_artists"]
+                    cand = np.flatnonzero(~np.isin(arts, list(seen))) if seen else np.arange(len(arts), dtype=np.int64)
+                nd_u.append(rank_metrics_from_top(fast_rank_subset(sp[ui], cand, top_k=20), tgts, k_ndcg=20, k_rec=20)["ndcg"])
+                if cap is not None:
+                    nd_c.append(rank_metrics_from_top(fast_rank_subset_artist_capped(sp[ui], cand, arts, top_k=20, max_per_artist=cap), tgts, k_ndcg=20, k_rec=20)["ndcg"])
+            mu = float(np.mean(nd_u)) if nd_u else 0.0
+            mc = float(np.mean(nd_c)) if nd_c else mu
+            obj = 0.5 * mu + 0.5 * mc
+            res[f"{a:.2f}"] = round(obj, 5)
+            if obj > best_obj:
+                best_obj, best_a = obj, float(a)
+        return best_a, res
+
+    # Case A: Disjoint vc (`len(inside_cand) == 0`) must never crash.
+    U, N = 4, 100
+    arts = np.arange(N, dtype=np.int64) % 20
+    held_r6 = np.arange(50, 90, dtype=np.int64)
+    base_sc = rng.standard_normal((U, N)).astype(np.float32)
+    vc_disjoint = [np.arange(0, 10, dtype=np.int64) for _ in range(U)]
+    vp_disjoint = rng.standard_normal((U, 10)).astype(np.float32)
+    vu = [{"c_seen_artists": set(), "c_test_tracks": {55, 60}, "r6_test_tracks": {55, 60}} for _ in range(U)]
+    ra, rr = _ref_tune(base_sc, vc_disjoint, vp_disjoint, vu, arts, is_r6=True, held_r6=held_r6, cap=2)
+    fa, fr = batched_tune_splice_alpha(base_sc, vc_disjoint, vp_disjoint, vu, arts, is_r6=True, held_r6_indices=held_r6, max_per_artist=2)
+    assert fa == ra and fr == rr
+
+    # Case B: Unsorted `held_r6_indices` must have 0.0 drift.
+    held_unsorted = np.array([80, 10, 55, 2, 70, 33, 91, 15, 60, 44, 21, 77, 88, 99, 5, 18, 29, 41, 63, 72, 84, 95, 12, 24, 36], dtype=np.int64)
+    vc_b = [held_unsorted[:12].copy() for _ in range(U)]
+    vp_b = rng.standard_normal((U, 12)).astype(np.float32)
+    vu_b = [{"c_seen_artists": set(), "c_test_tracks": {80, 10, 55}, "r6_test_tracks": {80, 10, 55}} for _ in range(U)]
+    ra, rr = _ref_tune(base_sc, vc_b, vp_b, vu_b, arts, is_r6=True, held_r6=held_unsorted, cap=2)
+    fa, fr = batched_tune_splice_alpha(base_sc, vc_b, vp_b, vu_b, arts, is_r6=True, held_r6_indices=held_unsorted, max_per_artist=2)
+    assert fa == ra and max(abs(rr[k] - fr[k]) for k in rr) <= 1e-6
+
+    # Case C: Prolific artist (> 420 tracks) with `max_per_artist=1` (non-empty and empty vc).
+    N_c = 600
+    arts_c = np.zeros(N_c, dtype=np.int64)
+    arts_c[500:] = np.arange(1, 101, dtype=np.int64)
+    base_c = np.zeros((2, N_c), dtype=np.float32)
+    base_c[:, :500] = np.linspace(10.0, 2.0, 500, dtype=np.float32)
+    base_c[:, 500:] = np.linspace(1.0, 0.1, 100, dtype=np.float32)
+    vu_c = [{"c_seen_artists": set(), "c_test_tracks": {500, 501, 502, 503, 504}, "r6_test_tracks": {500, 501}} for _ in range(2)]
+    for vc_c, vp_c in (
+        ([np.arange(0, 20, dtype=np.int64) for _ in range(2)], rng.standard_normal((2, 20)).astype(np.float32)),
+        ([np.zeros(0, dtype=np.int64) for _ in range(2)], np.zeros((2, 0), dtype=np.float32)),
+    ):
+        ra, rr = _ref_tune(base_c, vc_c, vp_c, vu_c, arts_c, is_r6=False, held_r6=None, cap=1)
+        fa, fr = batched_tune_splice_alpha(base_c, vc_c, vp_c, vu_c, arts_c, is_r6=False, max_per_artist=1)
+        assert fa == ra and max(abs(rr[k] - fr[k]) for k in rr) <= 1e-6
+
+
+def test_v2_suite_rocm_safe_prefetch_and_bf16_fp32_head_norm(tmp_path: Path) -> None:
+    import soundfile as sf
+    from eigenrhythm.encoder_v1.model import EigenRhythmEncoderV1, EncoderV1Config
+    from eigenrhythm.encoder_v2.model import EncoderV2Base, EncoderV2BaseConfig
+
+    # 1. No DataLoader fork in v2_suite.py!
+    v2_src = (REPO_ROOT / "src/eigenrhythm/bench/v2_suite.py").read_text(encoding="utf-8")
+    assert "DataLoader(" not in v2_src
+
+    # 2. `_finalize_amp_outputs_fp32` eliminates bf16 unit-norm error (< 1e-6) in float32.
+    torch.manual_seed(7)
+    feats = torch.randn(2, 240, 200, dtype=torch.float32)
+    aux = torch.randn(2, 200, 4, dtype=torch.float32)
+    models = [
+        EigenRhythmEncoderV1(EncoderV1Config.nano(with_teacher_heads=False)).eval(),
+        EncoderV2Base(
+            EncoderV2BaseConfig(
+                d_model=64, n_layers=2, n_heads=4, n_kv_heads=2, n_early_layers=1,
+                compact_dim=32, mulan_dim=32, clap2_dim=32, mert_dim=32, cf_dim=32,
+                with_teacher_heads=False, with_acoustic_mrl_head=True, acoustic_mrl_dim=32,
+            )
+        ).eval(),
+    ]
+    for model in models:
+        with torch.no_grad():
+            with torch.amp.autocast("cpu", dtype=torch.bfloat16):
+                out_bf16 = model.forward_features(feats, aux, return_teacher=False)
+            fixed = _finalize_amp_outputs_fp32(out_bf16)
+        for k in ("mulan_emb", "clap2_emb", "mert_emb", "cf_emb", "acoustic_mrl_emb", "stream_compact"):
+            if k not in fixed:
+                continue
+            assert fixed[k].dtype == torch.float32
+            norm_err = float((fixed[k].norm(dim=-1) - 1.0).abs().max().item())
+            assert norm_err < 1e-6, f"Head {k} norm_err={norm_err:.2e} after fp32 finalize"
+
+    # 3. `num_workers=0` (inline) vs `num_workers=2` (bounded thread prefetch) match bit-for-bit.
+    rng = np.random.default_rng(11)
+    wav_chunks = []
+    for i in range(3):
+        p = tmp_path / f"t{i:02d}_0.wav"
+        sf.write(str(p), (rng.standard_normal((24000, 2)) * 0.1).astype(np.float32), 24000)
+        wav_chunks.append([p])
+    m = models[0]
+    p_w0 = extract_catalog_embeddings_torch(
+        m, ["t0", "t1", "t2"], wav_chunks, device="cpu", batch_size=2, num_workers=0, storage_dtype="float32"
+    )
+    p_w2 = extract_catalog_embeddings_torch(
+        m, ["t0", "t1", "t2"], wav_chunks, device="cpu", batch_size=2, num_workers=2, storage_dtype="float32"
+    )
+    for k in ("cf_emb", "mulan_emb", "clap2_emb", "stream_mix", "dynamics"):
+        np.testing.assert_allclose(p_w0[k], p_w2[k], atol=0.0, rtol=0.0)
+
+    # 4. `--num-workers` CLI flag wired cleanly across all 3 eval scripts.
+    mod_ind = _load_script_module("scripts/eval_v2_inductive.py", "_test_eval_v2_ind_nw")
+    assert mod_ind.parse_args(["--out-dir", "/tmp/o", "--num-workers", "0"]).num_workers == 0
+    mod_suite = _load_script_module("scripts/eval_encoder_v2_suite.py", "_test_eval_v2_suite_nw")
+    assert mod_suite.parse_args(["--out-dir", "/tmp/o", "--num-workers", "2"]).num_workers == 2
+    mod_tx = _load_script_module("scripts/eval_tastexfmr_v22_suite.py", "_test_eval_tx_nw")
+    assert mod_tx.parse_args(["--num-workers", "0"]).num_workers == 0
+
+
+def test_ug1k_temporal_scores_nan_inf_fail_closed() -> None:
+    corpus, neutral = _make_synthetic_ug1k_corpus(n_tracks=120, n_artists=30, n_users=8, seed=41)
+    rng = np.random.default_rng(42)
+    U, N = corpus["U"], corpus["N"]
+    sc_t = rng.standard_normal((U, N)).astype(np.float32)
+    sc_c = rng.standard_normal((U, N)).astype(np.float32)
+    sc_r = rng.standard_normal((U, N)).astype(np.float32)
+
+    for bad_val in (np.nan, np.inf, -np.inf):
+        bad_t = sc_t.copy()
+        bad_t[1, 3] = bad_val
+        with pytest.raises(ValueError, match="temporal_scores"):
+            evaluate_ug1k_model(corpus, neutral, temporal_scores=bad_t, cold_scores=sc_c, r6_scores=sc_r, max_per_artist=2, n_boot=10)
+
+        bad_r = sc_r.copy()
+        bad_r[1, 3] = bad_val
+        with pytest.raises(ValueError, match="r6_scores"):
+            evaluate_ug1k_model(corpus, neutral, temporal_scores=sc_t, cold_scores=sc_c, r6_scores=bad_r, max_per_artist=2, n_boot=10)
+
+
+def test_batched_top_k_and_tune_beta_exact_ties_parity() -> None:
+    # 1. 30-way exact tie at k=20 matches `np.argsort(..., kind="mergesort")[:, :20]` bit-for-bit.
+    sc_tie = np.zeros((4, 100), dtype=np.float32)
+    sc_tie[:, :30] = 1.0
+    top_fast = batched_top_k_indices(sc_tie, top_k=20, device="cpu")
+    top_stable = np.argsort(-sc_tie, axis=1, kind="mergesort")[:, :20]
+    assert np.array_equal(top_fast, top_stable)
+
+    cand = np.arange(100, dtype=np.int64)
+    assert np.array_equal(fast_rank_subset(sc_tie[0], cand, top_k=20), top_stable[0])
+
+    # 2. `batched_tune_beta_shrunk` with 35-way exact tie spanning k=20 matches reference with 0.0 drift.
+    U_t, N_t = 12, 300
+    arts_t = np.arange(N_t, dtype=np.int64) % 40
+    tr_tie = np.full((U_t, N_t), -0.5, dtype=np.float32)
+    ar_tie = np.full((U_t, N_t), -0.5, dtype=np.float32)
+    for ui in range(U_t):
+        tr_tie[ui, 10:45] = 1.0
+        ar_tie[ui, 20:55] = 0.25
+    val_seen_t = [{0, 1, 2} for _ in range(U_t)]
+    val_tgts_t = [{12, 25, 35, 42} for _ in range(U_t)]
+    beta_grid = (0.0, 0.15, 0.25, 0.35, 0.45, 0.55)
+
+    ref_scores = {}
+    ref_best_b, ref_best_v = 0.0, -1.0
+    for b in beta_grid:
+        comb = combine_track_and_artist_coherence(tr_tie, ar_tie, arts_t, beta=b, tau=2.0)
+        nds = []
+        for ui in range(U_t):
+            uh = np.ones(N_t, dtype=bool)
+            uh[list(val_seen_t[ui])] = False
+            cand_u = np.where(uh)[0]
+            top = cand_u[np.argsort(-comb[ui, cand_u], kind="mergesort")[:20]]
+            nds.append(extended_rank_metrics(top, val_tgts_t[ui])["ndcg@20"])
+        vm = float(np.mean(nds))
+        ref_scores[float(b)] = round(vm, 5)
+        if vm > ref_best_v:
+            ref_best_v, ref_best_b = vm, float(b)
+
+    fast_b, fast_scores = batched_tune_beta_shrunk(tr_tie, ar_tie, arts_t, val_tgts_t, val_seen_t, beta_grid=beta_grid, tau=2.0)
+    assert fast_b == ref_best_b
+    for b in beta_grid:
+        assert abs(fast_scores[float(b)] - ref_scores[float(b)]) <= 1e-6
+
+
+def test_baseline_cache_tuple_params_roundtrip(tmp_path: Path) -> None:
+    cache = BaselineScoreCache(tmp_path / "bcache_tuples", enabled=True)
+    arrs = {"scores": np.arange(16, dtype=np.float32).reshape(4, 4)}
+    params_tuple = {"caps": (1, 2, None), "nested": {"pair": (3, 4)}}
+    params_list = {"caps": [1, 2, None], "nested": {"pair": [3, 4]}}
+
+    cache.save(
+        artifact_name="tuple_roundtrip",
+        input_digests={"a": "111"},
+        code_schema_hash="v1",
+        arrays=arrs,
+        params=params_tuple,
+    )
+    hit_tuple = cache.load(
+        artifact_name="tuple_roundtrip",
+        input_digests={"a": "111"},
+        code_schema_hash="v1",
+        params=params_tuple,
+    )
+    hit_list = cache.load(
+        artifact_name="tuple_roundtrip",
+        input_digests={"a": "111"},
+        code_schema_hash="v1",
+        params=params_list,
+    )
+    assert hit_tuple is not None and hit_list is not None
+    np.testing.assert_allclose(hit_tuple[0]["scores"], arrs["scores"], atol=0.0, rtol=0.0)
+    np.testing.assert_allclose(hit_list[0]["scores"], arrs["scores"], atol=0.0, rtol=0.0)

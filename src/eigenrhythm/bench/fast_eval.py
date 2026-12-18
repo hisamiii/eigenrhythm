@@ -84,7 +84,7 @@ def ips_debiased_ndcg_at_k(
 
 
 def fast_rank_subset(scores: np.ndarray, candidate_indices: np.ndarray, top_k: int = 100) -> np.ndarray:
-    """Fast O(M + k log k) top-k ranking over `candidate_indices` using argpartition."""
+    """Fast O(M + k log k) top-k ranking over `candidate_indices` with deterministic stable tie-breaking."""
     n = len(candidate_indices)
     if n == 0:
         return np.zeros(0, dtype=np.int64)
@@ -92,7 +92,20 @@ def fast_rank_subset(scores: np.ndarray, candidate_indices: np.ndarray, top_k: i
     sc = scores[candidate_indices]
     if k < n:
         part = np.argpartition(-sc, k - 1)[:k]
-        sub_order = part[np.argsort(-sc[part], kind="mergesort")]
+        part_sc = sc[part]
+        thresh = part_sc.min()
+        if int(np.count_nonzero(sc >= thresh)) > k:
+            gt_pos = np.flatnonzero(sc > thresh)
+            gt_sorted = gt_pos[np.argsort(-sc[gt_pos], kind="mergesort")] if len(gt_pos) > 0 else gt_pos
+            eq_pos = np.flatnonzero(sc == thresh)[: k - len(gt_sorted)]
+            sub_order = np.concatenate([gt_sorted, eq_pos])
+        else:
+            local_ord = np.argsort(-part_sc, kind="mergesort")
+            sorted_sc = part_sc[local_ord]
+            if k > 1 and np.any(sorted_sc[1:] == sorted_sc[:-1]):
+                sub_order = part[np.lexsort((part, -part_sc))]
+            else:
+                sub_order = part[local_ord]
     else:
         sub_order = np.argsort(-sc, kind="mergesort")
     return candidate_indices[sub_order]

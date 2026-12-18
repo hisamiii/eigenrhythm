@@ -30,7 +30,7 @@ from typing import Any
 import numpy as np
 import soundfile as sf
 import torch
-from torch.utils.data import DataLoader, Dataset
+import torch.nn.functional as F
 from scipy import signal as sp_signal
 
 from eigenrhythm.bench.academic_suite import (
@@ -426,6 +426,18 @@ def _decode_chunk_to_stft(
     return np.asarray(fe[0], dtype=np.float32), np.asarray(au[0], dtype=np.float32)
 
 
+_UNIT_NORM_HEADS = frozenset(
+    {
+        "mulan_emb",
+        "clap2_emb",
+        "mert_emb",
+        "cf_emb",
+        "acoustic_mrl_emb",
+        "stream_compact",
+    }
+)
+
+
 def _resolve_amp_autocast_dtype(device: str | torch.device, amp_dtype: str) -> tuple[str | None, torch.dtype | None]:
     """Resolve safe autocast `(device_type, dtype)` for CUDA/ROCm/XLA while preserving CPU FP32."""
     dev_str = str(device).lower()
@@ -457,36 +469,38 @@ def _resolve_amp_autocast_dtype(device: str | torch.device, amp_dtype: str) -> t
     return None, None
 
 
-class _ChunkDecodeDataset(Dataset):
-    """Map-style dataset for parallel DataLoader audio decoding + pinned-memory prefetch."""
+def resolve_effective_amp_precision(
+    device: str | torch.device,
+    amp_dtype: str,
+    *,
+    use_amp: bool = True,
+) -> str:
+    """Return canonical effective extraction precision (`'fp32'`, `'bf16'`, or `'fp16'`)."""
+    if not use_amp:
+        return "fp32"
+    _, torch_dtype = _resolve_amp_autocast_dtype(device, amp_dtype)
+    if torch_dtype is torch.bfloat16:
+        return "bf16"
+    if torch_dtype is torch.float16:
+        return "fp16"
+    return "fp32"
 
-    def __init__(
-        self,
-        flat_items: Sequence[tuple[int, int, Path]],
-        *,
-        decode_wav_only: bool,
-        short_pad_mode: str,
-        contiguous_energy_bands: bool,
-    ) -> None:
-        self._items = list(flat_items)
-        self._decode_wav_only = bool(decode_wav_only)
-        self._short_pad_mode = str(short_pad_mode)
-        self._contiguous_energy_bands = bool(contiguous_energy_bands)
 
-    def __len__(self) -> int:
-        return len(self._items)
+def _finalize_amp_outputs_fp32(out: dict[str, Any]) -> dict[str, Any]:
+    """Cast autocast outputs to float32 and re-normalize unit-sphere heads outside autocast.
 
-    def __getitem__(self, idx: int) -> tuple[int, int, np.ndarray, np.ndarray]:
-        ti, ci, p = self._items[idx]
-        if self._decode_wav_only:
-            wav = _decode_chunk_to_wav(p, short_pad_mode=self._short_pad_mode)
-            return ti, ci, wav, np.empty((0,), dtype=np.float32)
-        fe, au = _decode_chunk_to_stft(
-            p,
-            short_pad_mode=self._short_pad_mode,
-            contiguous_energy_bands=self._contiguous_energy_bands,
-        )
-        return ti, ci, fe, au
+    Prevents bf16/fp16 rounding inside `F.normalize` from introducing ~0.0036 unit-norm error.
+    """
+    fixed: dict[str, Any] = {}
+    for k, v in out.items():
+        if isinstance(v, torch.Tensor):
+            vf = v.float()
+            if k in _UNIT_NORM_HEADS:
+                vf = F.normalize(vf, dim=-1)
+            fixed[k] = vf
+        else:
+            fixed[k] = v
+    return fixed
 
 
 def load_sqlite_catalog_keys_and_chunks(
@@ -520,16 +534,17 @@ def extract_catalog_embeddings_torch(
     out_npz: Path | None = None,
     device: str | torch.device = "cpu",
     batch_size: int = 32,
-    num_workers: int = 8,
+    num_workers: int = 4,
     use_amp: bool = True,
     amp_dtype: str = "bf16",
-    use_dataloader: bool = True,
+    use_dataloader: bool = False,
     pin_memory: bool | None = None,
     short_pad_mode: str = "tile",
     save_subtokens: bool = True,
     storage_dtype: str = "float16",
 ) -> dict[str, np.ndarray]:
     """Extract multi-head embeddings for a catalog directly using PyTorch on GPU/TPU/CPU."""
+    del use_dataloader  # Thread-pool bounded prefetch avoids fork-after-HIP/CUDA deadlock & extra worker RSS.
     if storage_dtype not in ("float16", "float32"):
         raise ValueError(f"Unsupported storage_dtype={storage_dtype!r}; expected 'float16' or 'float32'")
     out_np_dtype = np.float16 if storage_dtype == "float16" else np.float32
@@ -537,11 +552,13 @@ def extract_catalog_embeddings_torch(
     is_cuda = dev_str.startswith("cuda")
     is_xla = dev_str.startswith("xla")
     is_accel = is_cuda or is_xla
-    if is_cuda and getattr(torch.version, "hip", None):
+    is_rocm = bool(is_cuda and getattr(torch.version, "hip", None) is not None)
+    if is_rocm:
         torch.backends.cudnn.enabled = False
     amp_dev_type, amp_torch_dtype = (
         _resolve_amp_autocast_dtype(device, amp_dtype) if use_amp else (None, None)
     )
+    effective_amp = resolve_effective_amp_precision(device, amp_dtype, use_amp=use_amp)
     n_tracks = len(keys)
     n_chunks = len(chunk_paths[0]) if n_tracks > 0 else 1
     is_v2 = isinstance(model, EncoderV2Base)
@@ -588,7 +605,12 @@ def extract_catalog_embeddings_torch(
 
     use_contiguous_bands = bool(getattr(model.cfg, "contiguous_energy_bands", False))
     cuda_avail = bool(is_cuda and torch.cuda.is_available())
-    pin_mem = cuda_avail if pin_memory is None else bool(pin_memory and cuda_avail)
+    if is_rocm:
+        if pin_memory:
+            log.warning("Disabling pin_memory on unified-memory ROCm device to avoid host RAM lockup")
+        pin_mem = False
+    else:
+        pin_mem = cuda_avail if pin_memory is None else bool(pin_memory and cuda_avail)
 
     def _run_forward(arr0_t: torch.Tensor, arr1_t: torch.Tensor | None, bi_idx: int) -> dict[str, Any]:
         if is_accel:
@@ -597,6 +619,7 @@ def extract_catalog_embeddings_torch(
             if amp_dev_type is not None and amp_torch_dtype is not None:
                 with torch.amp.autocast(device_type=amp_dev_type, dtype=amp_torch_dtype):
                     out = model.forward_features(feats_t, aux_t, return_teacher=False)
+                out = _finalize_amp_outputs_fp32(out)
                 if any(
                     isinstance(v, torch.Tensor) and not torch.isfinite(v).all().item()
                     for v in out.values()
@@ -605,7 +628,7 @@ def extract_catalog_embeddings_torch(
                         "Non-finite %s output in batch %d/%d (%s); retrying in fp32",
                         amp_torch_dtype, bi_idx + 1, n_batches, label,
                     )
-                    out = model.forward_features(feats_t, aux_t, return_teacher=False)
+                    out = _finalize_amp_outputs_fp32(model.forward_features(feats_t, aux_t, return_teacher=False))
                 return out
             return model.forward_features(feats_t, aux_t, return_teacher=False)
         assert arr1_t is not None
@@ -614,28 +637,6 @@ def extract_catalog_embeddings_torch(
         return model.forward_features(feats_t, aux_t, return_teacher=False)
 
     def _iter_batches():
-        workers = max(1, int(num_workers)) if n_batches > 1 else 0
-        if use_dataloader and is_accel and n_batches > 1:
-            ds = _ChunkDecodeDataset(
-                flat_items,
-                decode_wav_only=True,
-                short_pad_mode=short_pad_mode,
-                contiguous_energy_bands=use_contiguous_bands,
-            )
-            dl_workers = min(workers, n_batches)
-            loader = DataLoader(
-                ds,
-                batch_size=bs,
-                shuffle=False,
-                num_workers=dl_workers,
-                pin_memory=pin_mem,
-                prefetch_factor=2 if dl_workers > 0 else None,
-            )
-            for bi_idx, (ti_t, ci_t, arr0_t, _) in enumerate(loader):
-                batch_meta = [(int(ti_t[i]), int(ci_t[i]), None) for i in range(len(ti_t))]
-                yield bi_idx, batch_meta, arr0_t, None
-            return
-
         def _decode_wav_mode(p: Path) -> np.ndarray:
             return _decode_chunk_to_wav(p, short_pad_mode=short_pad_mode)
 
@@ -644,6 +645,22 @@ def extract_catalog_embeddings_torch(
                 p,
                 short_pad_mode=short_pad_mode,
                 contiguous_energy_bands=use_contiguous_bands,
+            )
+
+        def _prep_batch_sync(
+            batch_items: list[tuple[int, int, Path]],
+        ) -> tuple[torch.Tensor, torch.Tensor | None]:
+            paths = [p for _, _, p in batch_items]
+            if is_accel:
+                wavs = [_decode_wav_mode(p) for p in paths]
+                t0 = torch.from_numpy(np.stack(wavs, axis=0))
+                if pin_mem and hasattr(t0, "pin_memory"):
+                    t0 = t0.pin_memory()
+                return t0, None
+            res = [_decode_stft_mode(p) for p in paths]
+            return (
+                torch.from_numpy(np.stack([r[0] for r in res], axis=0)),
+                torch.from_numpy(np.stack([r[1] for r in res], axis=0)),
             )
 
         def _prep_batch_threaded(
@@ -662,15 +679,19 @@ def extract_catalog_embeddings_torch(
                 torch.from_numpy(np.stack([r[1] for r in res], axis=0)),
             )
 
-        t_workers = max(1, int(num_workers)) if n_batches > 1 else 1
-        with ThreadPoolExecutor(max_workers=t_workers) as decode_ex, ThreadPoolExecutor(max_workers=1) as prefetch_ex:
-            next_fut = (
-                prefetch_ex.submit(_prep_batch_threaded, decode_ex, batches[0])
-                if n_batches > 0
-                else None
-            )
+        t_workers = max(0, int(num_workers))
+        if t_workers == 0 or n_batches <= 1:
             for bi_idx, batch in enumerate(batches):
-                assert next_fut is not None
+                arr0_t, arr1_t = _prep_batch_sync(batch)
+                yield bi_idx, batch, arr0_t, arr1_t
+            return
+
+        # Bounded thread-pool prefetch (<= 2 batches in memory: 1 active + 1 prefetched);
+        # zero fork() after HIP/CUDA init and zero extra worker process RSS.
+        decode_workers = min(t_workers, max(1, bs))
+        with ThreadPoolExecutor(max_workers=decode_workers) as decode_ex, ThreadPoolExecutor(max_workers=1) as prefetch_ex:
+            next_fut = prefetch_ex.submit(_prep_batch_threaded, decode_ex, batches[0])
+            for bi_idx, batch in enumerate(batches):
                 arr0_t, arr1_t = next_fut.result()
                 if bi_idx + 1 < n_batches:
                     next_fut = prefetch_ex.submit(_prep_batch_threaded, decode_ex, batches[bi_idx + 1])
@@ -813,7 +834,7 @@ def extract_catalog_embeddings_torch(
                 "short_pad_mode": short_pad_mode,
                 "save_subtokens": bool(save_subtokens),
                 "storage_dtype": storage_dtype,
-                "amp_dtype": amp_dtype if amp_dev_type is not None else "fp32",
+                "amp_dtype": effective_amp,
                 "trajectory_delta_enabled": bool(getattr(model, "trajectory_delta_enabled", True)),
             }).encode("utf-8"),
             dtype=np.uint8,
@@ -859,10 +880,10 @@ def extract_or_load_catalog_embeddings_torch(
     storage_dtype: str = "float16",
     device: str | torch.device = "cpu",
     batch_size: int = 32,
-    num_workers: int = 8,
+    num_workers: int = 4,
     use_amp: bool = True,
     amp_dtype: str = "bf16",
-    use_dataloader: bool = True,
+    use_dataloader: bool = False,
     use_emb_cache: bool = True,
     fallback_out_npz: Path | None = None,
     ckpt_sha256_override: str | None = None,
@@ -872,6 +893,7 @@ def extract_or_load_catalog_embeddings_torch(
     ckpt_digest = ckpt_sha256_override or file_sha256(ckpt_path)
     arch_preset = infer_arch_preset(model, model_meta)
     head_set = infer_model_head_set(model, save_subtokens=save_subtokens, with_teacher_heads=False)
+    effective_amp = resolve_effective_amp_precision(device, amp_dtype, use_amp=use_amp)
 
     def _run_extract() -> dict[str, np.ndarray]:
         return extract_catalog_embeddings_torch(
@@ -903,6 +925,7 @@ def extract_or_load_catalog_embeddings_torch(
         extract_fn=_run_extract,
         key_field="keys",
         storage_dtype=storage_dtype,
+        amp_dtype=effective_amp,
         cache_schema_version=CACHE_SCHEMA_VERSION,
         enabled=use_emb_cache,
         out_npz_if_disabled=fallback_out_npz,

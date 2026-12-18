@@ -835,6 +835,11 @@ def evaluate_ug1k_model_multi_cap(
         sub_loc = sub_pos_map.get(int(ui))
         sc_t = temporal_scores[loc_i if len(temporal_scores) == U_eval else ui]
         sc_c = cold_scores[loc_i if len(cold_scores) == U_eval else ui]
+        assert_scores_finite(sc_t, label=f"evaluate_ug1k_model.temporal_scores[user={ui}]")
+        assert_scores_finite(sc_c, label=f"evaluate_ug1k_model.cold_scores[user={ui}]")
+        if r6_scores is not None:
+            sc_r_chk = r6_scores[loc_i if len(r6_scores) == U_eval else ui]
+            assert_scores_finite(sc_r_chk, label=f"evaluate_ug1k_model.r6_scores[user={ui}]")
 
         # 1. Chrono New (strictly unheard tracks)
         tsp = corpus["t_splits"][ui]

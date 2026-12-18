@@ -761,6 +761,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     p.add_argument("--device", type=str, default="cuda")
     p.add_argument("--batch-size", type=int, default=64)
+    p.add_argument("--num-workers", type=int, default=4, help="Audio decode thread workers for --encoder-ckpt extraction (0=inline)")
     p.add_argument("--hist-len", type=int, default=64)
     p.add_argument("--use-bf16", action="store_true", default=True)
     p.add_argument("--no-bf16", dest="use_bf16", action="store_false")
@@ -790,6 +791,7 @@ def _resolve_catalog_npz_from_encoder(
     use_ema: bool,
     strip_untrained_trajectory_delta: bool,
     amp_dtype: str,
+    num_workers: int = 4,
 ) -> tuple[Path, Path]:
     enc_model, enc_meta = load_encoder_checkpoint(
         encoder_ckpt,
@@ -817,6 +819,8 @@ def _resolve_catalog_npz_from_encoder(
         save_subtokens=True,
         device=device,
         batch_size=batch_size,
+        num_workers=num_workers,
+        use_amp=(amp_dtype != "fp32"),
         amp_dtype=amp_dtype,
         use_emb_cache=use_emb_cache,
         fallback_out_npz=fallback_p6_npz,
@@ -839,6 +843,8 @@ def _resolve_catalog_npz_from_encoder(
         save_subtokens=True,
         device=device,
         batch_size=batch_size,
+        num_workers=num_workers,
+        use_amp=(amp_dtype != "fp32"),
         amp_dtype=amp_dtype,
         use_emb_cache=use_emb_cache,
         fallback_out_npz=fallback_ug1k_npz,
@@ -885,6 +891,7 @@ def main(argv: list[str] | None = None) -> int:
             use_ema=bool(args.use_ema),
             strip_untrained_trajectory_delta=bool(args.strip_untrained_trajectory_delta),
             amp_dtype=args.amp_dtype,
+            num_workers=int(args.num_workers),
         )
 
     # Load training metadata

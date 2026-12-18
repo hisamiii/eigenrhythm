@@ -136,7 +136,27 @@ def batched_top_k_indices(
     row_ar = np.arange(U)[:, None]
     part_sc = work[row_ar, part_idx]
     local_ord = np.argsort(-part_sc, axis=1, kind="mergesort")
-    return part_idx[row_ar, local_ord].astype(np.int64, copy=False)
+    out_idx = part_idx[row_ar, local_ord].astype(np.int64, copy=False)
+    out_sc = part_sc[row_ar, local_ord]
+
+    # Exact O(N) tie-breaking resolution matching `np.argsort(-work, axis=1, kind="mergesort")[:, :k]`:
+    # resolves any ties at the k-th threshold or strictly inside top-k by ascending item index.
+    thresh = out_sc[:, -1]
+    ge_counts = (work >= thresh[:, None]).sum(axis=1)
+    internal_ties = np.any(out_sc[:, 1:] == out_sc[:, :-1], axis=1) if k > 1 else np.zeros(U, dtype=bool)
+    boundary_rows = np.flatnonzero(ge_counts > k)
+    for r in boundary_rows:
+        row_w = work[r]
+        thr = thresh[r]
+        gt_idx = np.flatnonzero(row_w > thr)
+        gt_sorted = gt_idx[np.argsort(-row_w[gt_idx], kind="mergesort")] if len(gt_idx) > 0 else gt_idx
+        eq_idx = np.flatnonzero(row_w == thr)[: k - len(gt_sorted)]
+        out_idx[r] = np.concatenate([gt_sorted, eq_idx])
+    internal_only_rows = np.flatnonzero(internal_ties & (ge_counts == k))
+    for r in internal_only_rows:
+        ord_r = np.lexsort((part_idx[r], -part_sc[r]))
+        out_idx[r] = part_idx[r, ord_r]
+    return out_idx
 
 
 def ndcg_at_k_from_top_indices(top_indices: np.ndarray, targets: set[int], *, k: int = 20) -> float:
@@ -282,8 +302,9 @@ def batched_tune_splice_alpha(
 
     Because `splice_top_k_scores` leaves all tracks outside `val_cands[ui]` unchanged at
     `zscore_rows(base_val_scores)[ui]`, restricting per-user ranking to
-    `union(val_cands[ui] ∩ cand, top_outside_420)` is mathematically exact for top-20
-    (and `max_per_artist` pool `max(20*8, 400)=400`) while cutting per-alpha work ~10x.
+    `union(val_cands[ui] ∩ cand, top_20_uncapped(outside), top_20_capped(outside))` in original
+    `cand` order is mathematically exact for both uncapped and artist-capped top-20 regardless
+    of artist prolificness or `held_r6_indices` ordering.
     """
     if is_r6 and held_r6_indices is None:
         raise ValueError("batched_tune_splice_alpha(is_r6=True) requires explicit held_r6_indices")
@@ -296,11 +317,13 @@ def batched_tune_splice_alpha(
     n_art_slots = int(arts_i64.max()) + 1 if len(arts_i64) else 1
     seen_art_mask = np.zeros(n_art_slots, dtype=bool)
     in_vc_mask = np.zeros(N, dtype=bool)
+    keep_track_mask = np.zeros(N, dtype=bool)
+    need_cap = max_per_artist is not None and int(max_per_artist) > 0
+    cap_val = int(max_per_artist) if need_cap else None
 
-    # Precompute per-user reduced pools and alpha-invariant splice z-scores once!
+    # Precompute per-user exact reduced pools and alpha-invariant splice z-scores once!
     # Tuple: (tgts, small_cand, base_small_scores, vc_local_pos, b_z, r_z, lo, span, vc_valid_mask)
     precomp: list[tuple[set[int], np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, float, float, np.ndarray]] = []
-    outside_keep = 420
 
     for ui, u in enumerate(val_users):
         if is_r6:
@@ -339,25 +362,49 @@ def batched_tune_splice_alpha(
             outside_cand = cand[~cand_in_vc_mask]
             in_vc_mask[vc] = False
 
-            if len(outside_cand) > outside_keep:
-                top_out = fast_rank_subset(zb_u, outside_cand, top_k=outside_keep)
+            top_out_u = fast_rank_subset(zb_u, outside_cand, top_k=20)
+            keep_track_mask[top_out_u] = True
+            top_out_c: np.ndarray | None = None
+            if need_cap:
+                top_out_c = fast_rank_subset_artist_capped(
+                    zb_u, outside_cand, arts_i64, top_k=20, max_per_artist=cap_val
+                )
+                keep_track_mask[top_out_c] = True
+            keep_in_cand = cand_in_vc_mask | keep_track_mask[cand]
+            keep_track_mask[top_out_u] = False
+            if top_out_c is not None:
+                keep_track_mask[top_out_c] = False
+
+            small_cand = cand[keep_in_cand]
+            ins_in_small = np.flatnonzero(cand_in_vc_mask[keep_in_cand])
+            if len(ins_in_small) > 0:
+                ins_vals = small_cand[ins_in_small]
+                ins_ord = np.argsort(ins_vals, kind="mergesort")
+                ins_sorted = ins_vals[ins_ord]
+                pos = np.searchsorted(ins_sorted, vc)
+                in_bounds = pos < len(ins_sorted)
+                valid_vc = np.zeros(k_act, dtype=bool)
+                if np.any(in_bounds):
+                    valid_vc[in_bounds] = ins_sorted[pos[in_bounds]] == vc[in_bounds]
+                vc_local_pos = ins_in_small[ins_ord[pos[valid_vc]]]
             else:
-                top_out = outside_cand
-            inside_cand = cand[cand_in_vc_mask]
-            # Preserve exact membership of `cand` within `small_cand`
-            small_cand = np.concatenate([inside_cand, top_out]) if len(top_out) > 0 else inside_cand
-            # Map each element of `vc` that belongs to `inside_cand` into `small_cand` positions
-            # Note: `cand` is unique sorted, so searchsorted on `inside_cand` is O(k_act log k_act)
-            pos_in_inside = np.searchsorted(inside_cand, vc)
-            valid_vc = (pos_in_inside < len(inside_cand)) & (inside_cand[np.minimum(pos_in_inside, max(len(inside_cand) - 1, 0))] == vc)
-            vc_local_pos = pos_in_inside[valid_vc]
+                valid_vc = np.zeros(k_act, dtype=bool)
+                vc_local_pos = np.zeros(0, dtype=np.int64)
             base_small = zb_u[small_cand].astype(np.float32, copy=True)
             precomp.append((tgts, small_cand, base_small, vc_local_pos, b_z, r_z, lo, span, valid_vc))
         else:
-            if len(cand) > outside_keep:
-                small_cand = fast_rank_subset(zb_u, cand, top_k=outside_keep)
-            else:
-                small_cand = cand
+            top_u = fast_rank_subset(zb_u, cand, top_k=20)
+            keep_track_mask[top_u] = True
+            top_c_init: np.ndarray | None = None
+            if need_cap:
+                top_c_init = fast_rank_subset_artist_capped(
+                    zb_u, cand, arts_i64, top_k=20, max_per_artist=cap_val
+                )
+                keep_track_mask[top_c_init] = True
+            small_cand = cand[keep_track_mask[cand]]
+            keep_track_mask[top_u] = False
+            if top_c_init is not None:
+                keep_track_mask[top_c_init] = False
             base_small = zb_u[small_cand].astype(np.float32, copy=True)
             empty_i = np.zeros(0, dtype=np.int64)
             empty_f = np.zeros(0, dtype=np.float32)
@@ -367,8 +414,6 @@ def batched_tune_splice_alpha(
     best_a = float(alpha_grid[0])
     best_obj = -1.0
     res: dict[str, float] = {}
-    need_cap = max_per_artist is not None and int(max_per_artist) > 0
-    cap_val = int(max_per_artist) if need_cap else None
 
     for a in alpha_grid:
         af = float(a)
@@ -389,20 +434,12 @@ def batched_tune_splice_alpha(
                 scaled = (lo + (comb - c_min) / max(c_max - c_min, 1e-6) * span).astype(np.float32)
                 sc_local[vc_local_pos] = scaled[valid_vc]
 
-            # Single sort on tiny reduced pool (<= 920) feeds both uncapped and artist-capped top-20!
-            pool_k = min(n_sc, 400 if need_cap else 20)
-            if pool_k < n_sc:
-                part = np.argpartition(-sc_local, pool_k - 1)[:pool_k]
-                ord_p = part[np.argsort(-sc_local[part], kind="mergesort")]
-            else:
-                ord_p = np.argsort(-sc_local, kind="mergesort")
+            # Exact full stable sort on tiny exact reduced pool (<= len(inside_cand) + 40).
+            ord_p = np.argsort(-sc_local, kind="mergesort")
             ranked_pool = small_cand[ord_p]
             nd_u.append(ndcg_at_k_from_top_indices(ranked_pool[:20], tgts, k=20))
             if need_cap:
                 top_c = capped_top_k_from_sorted(ranked_pool, arts_i64, top_k=20, max_per_artist=cap_val)
-                if len(top_c) < min(20, n_sc) and pool_k < n_sc:
-                    full_ord = np.argsort(-sc_local, kind="mergesort")
-                    top_c = capped_top_k_from_sorted(small_cand[full_ord], arts_i64, top_k=20, max_per_artist=cap_val)
                 nd_c.append(ndcg_at_k_from_top_indices(top_c, tgts, k=20))
 
         mu = float(np.mean(nd_u)) if nd_u else 0.0

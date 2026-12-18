@@ -56,6 +56,7 @@ from eigenrhythm.bench.v2_suite import (
     extract_or_load_catalog_embeddings_torch,
     load_encoder_checkpoint,
     load_sqlite_catalog_keys_and_chunks,
+    resolve_effective_amp_precision,
     run_encoder_v2_eval_suite,
 )
 from eigenrhythm.device import configure_cpu_threads
@@ -85,6 +86,7 @@ def _extract_catalog_from_sqlite_chunks(
     strip_untrained_trajectory_delta: bool = True,
     amp_dtype: str = "bf16",
     storage_dtype: str = "float16",
+    num_workers: int = 4,
 ) -> Path:
     keys, chunk_paths = load_sqlite_catalog_keys_and_chunks(sqlite_path, chunks_dir, prefix=prefix)
     _, npz_path, _ = extract_or_load_catalog_embeddings_torch(
@@ -103,6 +105,8 @@ def _extract_catalog_from_sqlite_chunks(
         storage_dtype=storage_dtype,
         device=device,
         batch_size=batch_size,
+        num_workers=num_workers,
+        use_amp=(amp_dtype != "fp32"),
         amp_dtype=amp_dtype,
         use_emb_cache=use_emb_cache,
         fallback_out_npz=out_npz,
@@ -127,6 +131,7 @@ def _extract_mtt_cache(
     strip_untrained_trajectory_delta: bool = True,
     amp_dtype: str = "bf16",
     storage_dtype: str = "float16",
+    num_workers: int = 4,
 ) -> Path:
     mtt_dir = data_root / "academic_suite" / "mtt"
     ds = load_mtt_official_split(mtt_dir)
@@ -134,6 +139,8 @@ def _extract_mtt_cache(
     store = SharedEmbeddingStore(emb_cache_dir)
     arch_preset = infer_arch_preset(model, model_meta)
     head_set = infer_model_head_set(model, save_subtokens=False, extra_heads=("mtt_concat_embeddings",))
+    use_amp = amp_dtype != "fp32"
+    effective_amp = resolve_effective_amp_precision(device, amp_dtype, use_amp=use_amp)
 
     def _run_mtt() -> dict[str, np.ndarray]:
         raw = extract_catalog_embeddings_torch(
@@ -143,7 +150,9 @@ def _extract_mtt_cache(
             out_npz=None,
             device=device,
             batch_size=batch_size,
+            num_workers=num_workers,
             short_pad_mode=short_pad_mode,
+            use_amp=use_amp,
             amp_dtype=amp_dtype,
             storage_dtype=storage_dtype,
             save_subtokens=False,
@@ -183,6 +192,7 @@ def _extract_mtt_cache(
         extract_fn=_run_mtt,
         key_field="clip_ids",
         storage_dtype=storage_dtype,
+        amp_dtype=effective_amp,
         enabled=use_emb_cache,
         out_npz_if_disabled=out_npz,
     )
@@ -217,6 +227,7 @@ def _extract_personal_cache(
     strip_untrained_trajectory_delta: bool = True,
     amp_dtype: str = "bf16",
     storage_dtype: str = "float16",
+    num_workers: int = 4,
 ) -> Path:
     store = load_store(data_root / "embeddings")
     chunks_dir = data_root / "chunks"
@@ -238,6 +249,8 @@ def _extract_personal_cache(
         storage_dtype=storage_dtype,
         device=device,
         batch_size=batch_size,
+        num_workers=num_workers,
+        use_amp=(amp_dtype != "fp32"),
         amp_dtype=amp_dtype,
         use_emb_cache=use_emb_cache,
         fallback_out_npz=out_npz,
@@ -276,6 +289,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--no-5fold", action="store_true", help="Skip strict 5-fold 0-play-artist eval")
     p.add_argument("--n-boot", type=int, default=200)
     p.add_argument("--batch-size", type=int, default=32)
+    p.add_argument("--num-workers", type=int, default=4, help="Audio decode thread workers (0=inline, bounded prefetch <=2 batches)")
     p.add_argument("--device", default="auto", choices=("auto", "cpu", "cuda"))
     p.add_argument("--seed", type=int, default=7)
     return p.parse_args(argv)
@@ -341,6 +355,7 @@ def main(argv: list[str] | None = None) -> int:
                 strip_untrained_trajectory_delta=args.strip_untrained_trajectory_delta,
                 amp_dtype=args.amp_dtype,
                 storage_dtype=args.storage_dtype,
+                num_workers=args.num_workers,
             )
             del m1
         primary_ckpt = s2_ckpt or s1_ckpt
@@ -378,6 +393,7 @@ def main(argv: list[str] | None = None) -> int:
                         strip_untrained_trajectory_delta=args.strip_untrained_trajectory_delta,
                         amp_dtype=args.amp_dtype,
                         storage_dtype=args.storage_dtype,
+                        num_workers=args.num_workers,
                     )
                 if need_ug:
                     ug_npz = _extract_catalog_from_sqlite_chunks(
@@ -399,6 +415,7 @@ def main(argv: list[str] | None = None) -> int:
                         strip_untrained_trajectory_delta=args.strip_untrained_trajectory_delta,
                         amp_dtype=args.amp_dtype,
                         storage_dtype=args.storage_dtype,
+                        num_workers=args.num_workers,
                     )
                 if need_mtt:
                     mtt_npz = _extract_mtt_cache(
@@ -416,6 +433,7 @@ def main(argv: list[str] | None = None) -> int:
                         strip_untrained_trajectory_delta=args.strip_untrained_trajectory_delta,
                         amp_dtype=args.amp_dtype,
                         storage_dtype=args.storage_dtype,
+                        num_workers=args.num_workers,
                     )
                 if need_pers:
                     pers_npz = _extract_personal_cache(
@@ -434,6 +452,7 @@ def main(argv: list[str] | None = None) -> int:
                         strip_untrained_trajectory_delta=args.strip_untrained_trajectory_delta,
                         amp_dtype=args.amp_dtype,
                         storage_dtype=args.storage_dtype,
+                        num_workers=args.num_workers,
                     )
                 del mp
 

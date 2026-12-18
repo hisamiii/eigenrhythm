@@ -80,6 +80,7 @@ def _extract_catalog(
     strip_untrained_trajectory_delta: bool,
     amp_dtype: str = "bf16",
     storage_dtype: str = "float16",
+    num_workers: int = 4,
 ) -> tuple[Path, bool]:
     keys, chunk_paths = load_sqlite_catalog_keys_and_chunks(sqlite_path, chunks_dir, prefix=prefix)
     _, npz_path, hit = extract_or_load_catalog_embeddings_torch(
@@ -98,6 +99,8 @@ def _extract_catalog(
         storage_dtype=storage_dtype,
         device=device,
         batch_size=batch_size,
+        num_workers=num_workers,
+        use_amp=(amp_dtype != "fp32"),
         amp_dtype=amp_dtype,
         use_emb_cache=use_emb_cache,
         fallback_out_npz=fallback_out_npz,
@@ -133,6 +136,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--no-noise-mutant", action="store_true")
     p.add_argument("--n-boot", type=int, default=200)
     p.add_argument("--batch-size", type=int, default=64)
+    p.add_argument("--num-workers", type=int, default=4, help="Audio decode thread workers (0=inline, bounded prefetch <=2 batches)")
     p.add_argument("--device", default="auto", choices=("auto", "cpu", "cuda"))
     p.add_argument("--seed", type=int, default=7)
     return p.parse_args(argv)
@@ -282,6 +286,7 @@ def main(argv: list[str] | None = None) -> int:
             strip_untrained_trajectory_delta=args.strip_untrained_trajectory_delta,
             amp_dtype=args.amp_dtype,
             storage_dtype=args.storage_dtype,
+            num_workers=args.num_workers,
         )
 
     if "ug1k" in suites and ug_npz is None:
@@ -306,6 +311,7 @@ def main(argv: list[str] | None = None) -> int:
             strip_untrained_trajectory_delta=args.strip_untrained_trajectory_delta,
             amp_dtype=args.amp_dtype,
             storage_dtype=args.storage_dtype,
+            num_workers=args.num_workers,
         )
     report["emb_cache_hits"] = cache_hits
 

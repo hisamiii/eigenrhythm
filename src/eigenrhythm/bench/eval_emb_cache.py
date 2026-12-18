@@ -20,6 +20,7 @@ import json
 import logging
 import os
 import re
+import stat
 import time
 import uuid
 from collections.abc import Callable, Mapping, Sequence
@@ -31,7 +32,7 @@ import numpy as np
 
 log = logging.getLogger("eigenrhythm.bench.eval_emb_cache")
 
-CACHE_SCHEMA_VERSION = "eval_emb_cache_v1"
+CACHE_SCHEMA_VERSION = "eval_emb_cache_v2"
 BASELINE_CACHE_SCHEMA_VERSION = "eval_baseline_cache_v1"
 DEFAULT_SHARED_EMB_CACHE_SUBDIR = "eval_emb_cache"
 DEFAULT_SHARED_BASELINE_CACHE_SUBDIR = "eval_baseline_cache"
@@ -55,6 +56,33 @@ def _safe_slug(text: str) -> str:
 def canonical_json_bytes(obj: Any) -> bytes:
     """Serialize a JSON-compatible object deterministically to UTF-8 bytes."""
     return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+
+
+def _normalize_json_value(val: Any) -> Any:
+    """Recursively normalize Python containers (e.g. tuples -> lists) to canonical JSON-equivalent values."""
+    if isinstance(val, tuple):
+        return [_normalize_json_value(x) for x in val]
+    if isinstance(val, list):
+        return [_normalize_json_value(x) for x in val]
+    if isinstance(val, dict):
+        return {str(k): _normalize_json_value(v) for k, v in val.items()}
+    if isinstance(val, Mapping):
+        return {str(k): _normalize_json_value(v) for k, v in val.items()}
+    if isinstance(val, Path):
+        return str(val)
+    return val
+
+
+def normalize_amp_dtype(amp_dtype: str) -> str:
+    """Normalize an effective compute precision label to `'fp32'`, `'bf16'`, or `'fp16'`."""
+    mode = str(amp_dtype or "fp32").strip().lower()
+    if mode in ("fp32", "float32", "none", "off"):
+        return "fp32"
+    if mode in ("bf16", "bfloat16"):
+        return "bf16"
+    if mode in ("fp16", "float16"):
+        return "fp16"
+    raise ValueError(f"Unsupported amp_dtype={amp_dtype!r}; expected 'fp32', 'bf16', or 'fp16'")
 
 
 def bytes_sha256(data: bytes) -> str:
@@ -91,19 +119,49 @@ def files_manifest_sha256(paths: Sequence[str | Path]) -> dict[str, str]:
 def track_list_sha256(
     keys: Sequence[str],
     chunk_paths: Sequence[Sequence[Path | str]] | None = None,
+    *,
+    header_bytes: int = 4096,
 ) -> str:
-    """Hash ordered track keys (and optional per-track chunk basenames/counts).
+    """Hash ordered track keys and canonical chunk paths + file metadata/content fingerprints.
 
-    Any reordering, insertion, deletion, or chunk count change produces a distinct SHA-256.
+    Any reordering, insertion, deletion, directory change, or audio file content/size/mtime change
+    produces a distinct SHA-256 so two different chunk dirs with identical basenames never collide.
     """
     h = hashlib.sha256()
     h.update(f"n={len(keys)}\n".encode("utf-8"))
     if chunk_paths is not None:
         if len(chunk_paths) != len(keys):
             raise ValueError(f"chunk_paths length {len(chunk_paths)} != keys length {len(keys)}")
+        parent_cache: dict[Path, Path] = {}
+        read_n = max(0, int(header_bytes))
         for k, cpaths in zip(keys, chunk_paths, strict=True):
-            names = "|".join(Path(cp).name for cp in cpaths)
-            h.update(f"{k}\t{len(cpaths)}\t{names}\n".encode("utf-8"))
+            entries: list[str] = []
+            for cp in cpaths:
+                p = Path(cp)
+                par = p.parent
+                rpar = parent_cache.get(par)
+                if rpar is None:
+                    rpar = par.resolve()
+                    parent_cache[par] = rpar
+                try:
+                    st = os.lstat(p)
+                    if stat.S_ISLNK(st.st_mode):
+                        rp = p.resolve()
+                        canon = str(rp)
+                        st = os.stat(rp)
+                        open_p = rp
+                    else:
+                        canon = str(rpar / p.name)
+                        open_p = p
+                    head_dig = ""
+                    if read_n > 0 and stat.S_ISREG(st.st_mode):
+                        with open_p.open("rb") as f:
+                            head_dig = hashlib.sha256(f.read(read_n)).hexdigest()[:16]
+                    entries.append(f"{canon}:sz={st.st_size}:mt={st.st_mtime_ns}:hd={head_dig}")
+                except OSError:
+                    canon = str(rpar / p.name)
+                    entries.append(f"{canon}:missing")
+            h.update(f"{k}\t{len(cpaths)}\t{'|'.join(entries)}\n".encode("utf-8"))
     else:
         for k in keys:
             h.update(f"{k}\n".encode("utf-8"))
@@ -229,6 +287,7 @@ class EmbeddingCacheKeySpec:
     strip_untrained_trajectory: bool
     cache_schema_version: str = CACHE_SCHEMA_VERSION
     storage_dtype: str = "float16"
+    amp_dtype: str = "fp32"
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -242,6 +301,7 @@ class EmbeddingCacheKeySpec:
             "strip_untrained_trajectory": bool(self.strip_untrained_trajectory),
             "cache_schema_version": str(self.cache_schema_version),
             "storage_dtype": str(self.storage_dtype),
+            "amp_dtype": normalize_amp_dtype(self.amp_dtype),
         }
 
     def digest(self) -> str:
@@ -260,10 +320,12 @@ def compute_embedding_cache_key(
     strip_untrained_trajectory: bool,
     cache_schema_version: str = CACHE_SCHEMA_VERSION,
     storage_dtype: str = "float16",
+    amp_dtype: str = "fp32",
 ) -> tuple[str, dict[str, Any]]:
     """Compute canonical SHA-256 embedding cache key and normalized key component dict."""
     if storage_dtype not in ("float16", "float32"):
         raise ValueError(f"Unsupported storage_dtype={storage_dtype!r}; expected 'float16' or 'float32'")
+    norm_amp = normalize_amp_dtype(amp_dtype)
     spec = EmbeddingCacheKeySpec(
         ckpt_sha256=ckpt_sha256,
         catalog_id=catalog_id,
@@ -275,6 +337,7 @@ def compute_embedding_cache_key(
         strip_untrained_trajectory=bool(strip_untrained_trajectory),
         cache_schema_version=cache_schema_version,
         storage_dtype=storage_dtype,
+        amp_dtype=norm_amp,
     )
     return spec.digest(), spec.to_dict()
 
@@ -458,7 +521,7 @@ class SharedEmbeddingStore:
             raise EmbeddingCacheError(
                 f"Cache schema version mismatch in {meta_path}: {meta.get('cache_schema_version')!r}"
             )
-        if meta.get("key_components") != dict(key_components):
+        if _normalize_json_value(meta.get("key_components")) != _normalize_json_value(dict(key_components)):
             raise EmbeddingCacheError(f"Key components mismatch in {meta_path}")
         if meta.get("key_field") != key_field:
             raise EmbeddingCacheError(
@@ -509,6 +572,7 @@ class SharedEmbeddingStore:
         extract_fn: Callable[[], Mapping[str, np.ndarray]],
         key_field: str = "keys",
         storage_dtype: str = "float16",
+        amp_dtype: str = "fp32",
         cache_schema_version: str = CACHE_SCHEMA_VERSION,
         enabled: bool = True,
         out_npz_if_disabled: Path | None = None,
@@ -526,6 +590,7 @@ class SharedEmbeddingStore:
             strip_untrained_trajectory=strip_untrained_trajectory,
             cache_schema_version=cache_schema_version,
             storage_dtype=storage_dtype,
+            amp_dtype=amp_dtype,
         )
         if enabled:
             hit = self.load(cache_key, components, expected_keys=keys, key_field=key_field)
@@ -578,7 +643,7 @@ def compute_baseline_cache_key(
         "artifact_name": str(artifact_name),
         "input_digests": {str(k): str(v) for k, v in sorted(input_digests.items())},
         "code_schema_hash": str(code_schema_hash),
-        "params": dict(params) if params is not None else {},
+        "params": _normalize_json_value(dict(params)) if params is not None else {},
         "cache_schema_version": str(cache_schema_version),
     }
     return bytes_sha256(canonical_json_bytes(components)), components
@@ -664,7 +729,7 @@ class BaselineScoreCache:
             meta = json.loads(meta_path.read_text(encoding="utf-8"))
         except Exception as exc:
             raise BaselineCacheError(f"Corrupt baseline metadata JSON at {meta_path}: {exc}") from exc
-        if meta.get("cache_key") != cache_key or meta.get("key_components") != components:
+        if meta.get("cache_key") != cache_key or _normalize_json_value(meta.get("key_components")) != _normalize_json_value(components):
             raise BaselineCacheError(f"Baseline cache key/component mismatch at {meta_path}")
         if verify_npz_digest:
             exp_dig = str(meta.get("npz_sha256") or "")
