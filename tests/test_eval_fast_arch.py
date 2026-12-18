@@ -1196,30 +1196,31 @@ def test_v2_suite_rocm_safe_prefetch_and_bf16_fp32_head_norm(tmp_path: Path) -> 
     assert "DataLoader(" not in v2_src
 
     # 2. `_finalize_amp_outputs_fp32` eliminates bf16 unit-norm error (< 1e-6) in float32.
-    torch.manual_seed(7)
-    feats = torch.randn(2, 240, 200, dtype=torch.float32)
-    aux = torch.randn(2, 200, 4, dtype=torch.float32)
-    models = [
-        EigenRhythmEncoderV1(EncoderV1Config.nano(with_teacher_heads=False)).eval(),
-        EncoderV2Base(
-            EncoderV2BaseConfig(
-                d_model=64, n_layers=2, n_heads=4, n_kv_heads=2, n_early_layers=1,
-                compact_dim=32, mulan_dim=32, clap2_dim=32, mert_dim=32, cf_dim=32,
-                with_teacher_heads=False, with_acoustic_mrl_head=True, acoustic_mrl_dim=32,
-            )
-        ).eval(),
-    ]
-    for model in models:
-        with torch.no_grad():
-            with torch.amp.autocast("cpu", dtype=torch.bfloat16):
-                out_bf16 = model.forward_features(feats, aux, return_teacher=False)
-            fixed = _finalize_amp_outputs_fp32(out_bf16)
-        for k in ("mulan_emb", "clap2_emb", "mert_emb", "cf_emb", "acoustic_mrl_emb", "stream_compact"):
-            if k not in fixed:
-                continue
-            assert fixed[k].dtype == torch.float32
-            norm_err = float((fixed[k].norm(dim=-1) - 1.0).abs().max().item())
-            assert norm_err < 1e-6, f"Head {k} norm_err={norm_err:.2e} after fp32 finalize"
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(7)
+        feats = torch.randn(2, 240, 200, dtype=torch.float32)
+        aux = torch.randn(2, 200, 4, dtype=torch.float32)
+        models = [
+            EigenRhythmEncoderV1(EncoderV1Config.nano(with_teacher_heads=False)).eval(),
+            EncoderV2Base(
+                EncoderV2BaseConfig(
+                    d_model=64, n_layers=2, n_heads=4, n_kv_heads=2, n_early_layers=1,
+                    compact_dim=32, mulan_dim=32, clap2_dim=32, mert_dim=32, cf_dim=32,
+                    with_teacher_heads=False, with_acoustic_mrl_head=True, acoustic_mrl_dim=32,
+                )
+            ).eval(),
+        ]
+        for model in models:
+            with torch.no_grad():
+                with torch.amp.autocast("cpu", dtype=torch.bfloat16):
+                    out_bf16 = model.forward_features(feats, aux, return_teacher=False)
+                fixed = _finalize_amp_outputs_fp32(out_bf16)
+            for k in ("mulan_emb", "clap2_emb", "mert_emb", "cf_emb", "acoustic_mrl_emb", "stream_compact"):
+                if k not in fixed:
+                    continue
+                assert fixed[k].dtype == torch.float32
+                norm_err = float((fixed[k].norm(dim=-1) - 1.0).abs().max().item())
+                assert norm_err < 1e-6, f"Head {k} norm_err={norm_err:.2e} after fp32 finalize"
 
     # 3. `num_workers=0` (inline) vs `num_workers=2` (bounded thread prefetch) match bit-for-bit.
     rng = np.random.default_rng(11)
