@@ -151,10 +151,19 @@ def slice_and_normalize_chunks_32k(
     chunk_s: float = 15.0,
     chunk_indices: tuple[int, ...] = (0, 1, 2),
     sr: int = CLAP2_SAMPLE_RATE,
+    max_s: float | None = 30.0,
 ) -> list[tuple[int, float, np.ndarray, bool]]:
-    """Slice requested chunk indices from mono 32 kHz waveform and apply exact `-16 dBFS` CLAP2 preprocessing."""
+    """Slice requested chunk indices from mono 32 kHz waveform and apply exact `-16 dBFS` CLAP2 preprocessing.
+
+    Caps audio at `max_s=30.0` by default to match `w3_teacher_worker.py` (`max_seconds=30.0`) so
+    3-chunk offsets match `[0.0, 7.5, 15.0]` bit-for-bit even on audio longer than 30s.
+    """
     n_want = int(round(int(sr) * float(chunk_s)))
     y = np.asarray(mono_32k, dtype=np.float32)
+    if max_s is not None:
+        max_samples = int(round(int(sr) * float(max_s)))
+        if len(y) > max_samples:
+            y = y[:max_samples]
     offsets = compute_wave_3chunk_offsets(y, sr=sr, chunk_s=chunk_s)
     out: list[tuple[int, float, np.ndarray, bool]] = []
     for ci in chunk_indices:
@@ -321,7 +330,11 @@ def load_clap2_l_model(
     """Load `laion/clap2-large-audioxl-s1B` via `open_clip` (final 960-d text-aligned audio encoder)."""
     import open_clip
 
-    model, preproc = open_clip.create_model_from_pretrained(f"hf-hub:{model_id}")
+    model, pre_raw = open_clip.create_model_from_pretrained(f"hf-hub:{model_id}")
+    try:
+        preproc = pre_raw()
+    except TypeError:
+        preproc = pre_raw
     model = model.eval().to(device)
     return model, preproc
 
@@ -639,7 +652,7 @@ def run_clap2_l_catalog_extraction(
 
         def _default_decoder(row: dict[str, Any]) -> np.ndarray:
             raw = lookup.read_bytes(row)
-            return decode_audio_bytes_mono_32k(raw, max_s=max(30.0, float(cfg.chunk_s) * 3.0))
+            return decode_audio_bytes_mono_32k(raw, max_s=30.0)
 
         audio_decoder = _default_decoder
 

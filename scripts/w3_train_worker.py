@@ -2437,6 +2437,93 @@ def collate_stage1_paired_chunks(batch: list[tuple[Any, dict[str, torch.Tensor]]
     return x_batch, tgt_batch
 
 
+def slice_stage1_targets_subbatch(
+    targets: dict[str, torch.Tensor],
+    s0: int,
+    s1: int,
+    *,
+    chunks_per_track: int = 1,
+) -> dict[str, torch.Tensor]:
+    """Slice a Stage-1 target dict to `[s0:s1]`, preserving 2D `same_track_mask` and paired `pair_valid`.
+
+    When `chunks_per_track == 2` (or `"pair_valid"` is present), enforces even `s0`, `s1`, and
+    `sub_b = s1 - s0 >= 2` fail-closed so paired `[a, b]` chunk boundaries are never split.
+    """
+    s0_i = int(s0)
+    s1_i = int(s1)
+    sub_b = s1_i - s0_i
+    if s0_i < 0 or sub_b <= 0:
+        raise ValueError(f"Invalid Stage-1 sub-batch slice [{s0_i}:{s1_i}]")
+    paired = int(chunks_per_track) == 2 or ("pair_valid" in targets)
+    if paired:
+        if (s0_i % 2) != 0 or (s1_i % 2) != 0 or (sub_b % 2) != 0 or sub_b < 2:
+            raise ValueError(
+                f"stage1_chunks_per_track=2 requires even sub-batch boundaries/size >= 2, "
+                f"got s0={s0_i}, s1={s1_i}, sub_b={sub_b}"
+            )
+    out: dict[str, torch.Tensor] = {}
+    for k, v in targets.items():
+        if k == "same_track_mask":
+            if v.ndim != 2 or v.shape[0] != v.shape[1] or s1_i > int(v.shape[0]):
+                raise ValueError(
+                    f"same_track_mask must be square (B, B) with B >= {s1_i}, got shape={tuple(v.shape)}"
+                )
+            out[k] = v[s0_i:s1_i, s0_i:s1_i].contiguous()
+        elif k == "pair_valid":
+            if v.ndim != 1 or (s0_i % 2) != 0 or (s1_i % 2) != 0 or (s1_i // 2) > int(v.shape[0]):
+                raise ValueError(
+                    f"pair_valid must be 1D (B//2,) with even slice [{s0_i}:{s1_i}], got shape={tuple(v.shape)}"
+                )
+            out[k] = v[s0_i // 2 : s1_i // 2].contiguous()
+        else:
+            if s1_i > int(v.shape[0]):
+                raise ValueError(f"Target {k!r} dim-0 {int(v.shape[0])} < slice end {s1_i}")
+            out[k] = v[s0_i:s1_i].contiguous()
+    return out
+
+
+def assemble_stage1_resume_batch(
+    items: list[tuple[Any, dict[str, torch.Tensor]]],
+    *,
+    device: torch.device,
+    defer_u8_dequant: bool,
+    use_paired_chunks: bool,
+) -> tuple[Any, dict[str, torch.Tensor]]:
+    """Assemble Stage-1 resume items into `(x_b, tgt_b)` with identical keys/shapes to the main loop."""
+    if use_paired_chunks:
+        x_raw, tgt_raw = collate_stage1_paired_chunks(items)
+    else:
+        if isinstance(items[0][0], dict) and "feats_u8" in items[0][0]:
+            x_raw = {
+                "feats_u8": torch.stack([it[0]["feats_u8"] for it in items], dim=0),
+                "feats_lo_sc": torch.stack([it[0]["feats_lo_sc"] for it in items], dim=0),
+                "aux_stats": torch.stack([it[0]["aux_stats"] for it in items], dim=0),
+            }
+        elif isinstance(items[0][0], dict):
+            x_raw = {
+                "feats": torch.stack([it[0]["feats"] for it in items], dim=0),
+                "aux_stats": torch.stack([it[0]["aux_stats"] for it in items], dim=0),
+            }
+        else:
+            x_raw = torch.stack([it[0] for it in items], dim=0)
+        tgt_raw = {
+            k: torch.stack([it[1][k] for it in items], dim=0)
+            for k in items[0][1].keys()
+        }
+
+    if isinstance(x_raw, dict) and "feats_u8" in x_raw:
+        x_b: Any = _move_batch_to_device(x_raw, device, defer_u8_dequant=bool(defer_u8_dequant))
+    elif isinstance(x_raw, dict):
+        x_b = {
+            "feats": x_raw["feats"].to(device).float(),
+            "aux_stats": x_raw["aux_stats"].to(device).float(),
+        }
+    else:
+        x_b = x_raw.to(device).float() * (1.0 / 32768.0)
+    tgt_b = {k: v.to(device) for k, v in tgt_raw.items()}
+    return x_b, tgt_b
+
+
 class ShmOpusCache:
     """Low-RAM indexed audio store over NVMe `.tar` shards + optional `DiskFrontendMmapCache` / `DiskPcmMmapCache`.
 
@@ -9022,6 +9109,10 @@ def run_production_training(
                                 in_tail=in_tail,
                             )
                         else:
+                            if (B % tail_subsplit) != 0:
+                                raise ValueError(
+                                    f"tail_subsplit={tail_subsplit} must evenly divide micro-batch B={B}"
+                                )
                             sub_b = B // tail_subsplit
                             for sub in range(tail_subsplit):
                                 s0 = sub * sub_b
@@ -9031,7 +9122,12 @@ def run_production_training(
                                     feats_u8=None if f_u8 is None else f_u8[s0:s1].contiguous(),
                                     feats_lo_sc=None if f_sc is None else f_sc[s0:s1].contiguous(),
                                     aux_stats=a_b[s0:s1].contiguous(),
-                                    targets={k: v[s0:s1].contiguous() for k, v in tgt_w.items()},
+                                    targets=slice_stage1_targets_subbatch(
+                                        tgt_w,
+                                        s0,
+                                        s1,
+                                        chunks_per_track=int(tcfg.stage1_chunks_per_track),
+                                    ),
                                     is_first=(mb == 0 and sub == 0),
                                     loss_scale=loss_scale,
                                     apply_input_aug=fused_input_aug,
@@ -9183,32 +9279,18 @@ def run_production_training(
                     seed=tcfg.seed,
                     ram_slab_pool=ram_slab_pool,
                     defer_u8_dequant=bool(s1_single_graph is not None and s1_defer_u8),
+                    emit_pair_metadata=use_paired_chunks,
                 )
                 try:
                     items = [resume_ds[p] for p in sel_pos]
                 finally:
                     resume_ds.close_worker_handles()
-                if isinstance(items[0][0], dict) and "feats_u8" in items[0][0]:
-                    x_b: Any = _move_batch_to_device(
-                        {
-                            "feats_u8": torch.stack([it[0]["feats_u8"] for it in items], dim=0),
-                            "feats_lo_sc": torch.stack([it[0]["feats_lo_sc"] for it in items], dim=0),
-                            "aux_stats": torch.stack([it[0]["aux_stats"] for it in items], dim=0),
-                        },
-                        device,
-                        defer_u8_dequant=bool(s1_single_graph is not None and s1_defer_u8),
-                    )
-                elif isinstance(items[0][0], dict):
-                    x_b = {
-                        "feats": torch.stack([it[0]["feats"] for it in items], dim=0).to(device).float(),
-                        "aux_stats": torch.stack([it[0]["aux_stats"] for it in items], dim=0).to(device).float(),
-                    }
-                else:
-                    x_b = torch.stack([it[0] for it in items], dim=0).to(device).float() * (1.0 / 32768.0)
-                tgt_b = {
-                    k: torch.stack([it[1][k] for it in items], dim=0).to(device)
-                    for k in items[0][1].keys()
-                }
+                x_b, tgt_b = assemble_stage1_resume_batch(
+                    items,
+                    device=device,
+                    defer_u8_dequant=bool(s1_single_graph is not None and s1_defer_u8),
+                    use_paired_chunks=use_paired_chunks,
+                )
                 if s1_single_graph is not None:
                     pf_in_tail = _is_stage1_preflight_in_tail(
                         model,
@@ -9248,16 +9330,27 @@ def run_production_training(
                             in_tail=pf_in_tail,
                         )
                     else:
+                        if (B % det_subsplit) != 0:
+                            raise ValueError(
+                                f"det_subsplit={det_subsplit} must evenly divide micro-batch B={B}"
+                            )
                         sub_b = B // det_subsplit
                         sub_scale = 1.0 / float(det_subsplit)
                         for sb_i in range(det_subsplit):
-                            sl = slice(sb_i * sub_b, (sb_i + 1) * sub_b)
+                            s0 = sb_i * sub_b
+                            s1 = s0 + sub_b
+                            sl = slice(s0, s1)
                             s1_single_graph.run_microbatch(
-                                feats=f_b[sl] if f_b is not None else None,
-                                feats_u8=f_u8[sl] if f_u8 is not None else None,
-                                feats_lo_sc=f_sc[sl] if f_sc is not None else None,
-                                aux_stats=a_b[sl],
-                                targets={tk: tv[sl] for tk, tv in tgt_w.items()},
+                                feats=f_b[sl].contiguous() if f_b is not None else None,
+                                feats_u8=f_u8[sl].contiguous() if f_u8 is not None else None,
+                                feats_lo_sc=f_sc[sl].contiguous() if f_sc is not None else None,
+                                aux_stats=a_b[sl].contiguous(),
+                                targets=slice_stage1_targets_subbatch(
+                                    tgt_w,
+                                    s0,
+                                    s1,
+                                    chunks_per_track=int(tcfg.stage1_chunks_per_track),
+                                ),
                                 is_first=(sb_i == 0),
                                 loss_scale=sub_scale,
                                 apply_input_aug=fused_in_aug,

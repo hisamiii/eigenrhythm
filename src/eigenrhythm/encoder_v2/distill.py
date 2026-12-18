@@ -214,6 +214,27 @@ def _step_scheduler_device_safe(
         _rebind_xla_lr_groups(meta)
 
 
+def _step_optimizer_skip_zero_lr_groups(optimizer: torch.optim.Optimizer) -> None:
+    """Run eager `optimizer.step()` while skipping `lr <= 0.0` param groups so frozen groups keep clean moments/step."""
+    saved_grads: list[tuple[torch.nn.Parameter, torch.Tensor]] = []
+    for group in optimizer.param_groups:
+        if "_xla_lr_float" in group:
+            lr_f = float(group["_xla_lr_float"])
+        else:
+            lr_val = group.get("lr", 0.0)
+            lr_f = float(lr_val.item()) if isinstance(lr_val, torch.Tensor) else float(lr_val)
+        if lr_f <= 0.0:
+            for p in group["params"]:
+                if p.grad is not None:
+                    saved_grads.append((p, p.grad))
+                    p.grad = None
+    try:
+        optimizer.step()
+    finally:
+        for p, g in saved_grads:
+            p.grad = g
+
+
 # ---------------------------------------------------------------------------
 # 1b. Train-Split All-4 Teacher ZCA Whitener + Oblique Loudness-PC Removal (`v2.2`)
 # ---------------------------------------------------------------------------
@@ -4168,23 +4189,33 @@ class CompiledPostBackwardStep:
                     lr_t = lr_vec[idx]
                     st_t = step_tensors[idx]
 
-                    safe_grads = [torch.where(is_finite, g, torch.zeros_like(g)) for g in raw_grads]
+                    # Gate moment/step/param updates on `lr_t > 0.0` (0 host syncs, 0 Dynamo graph breaks)
+                    # so frozen trunk groups (e.g. `--warmstart-freeze-trunk-steps`) do NOT accumulate
+                    # `exp_avg`/`exp_avg_sq`/`step` from newly initialized heads while LR is 0.0.
+                    is_group_active = is_finite & (lr_t > 0.0)
+                    group_active_f = is_group_active.to(dtype=st_t.dtype)
+
+                    safe_grads = [torch.where(is_group_active, g, torch.zeros_like(g)) for g in raw_grads]
                     if clip_coef is not None:
                         torch._foreach_mul_(safe_grads, clip_coef)
 
-                    st_t.add_(fin_f)
+                    st_t.add_(group_active_f)
                     safe_st = st_t.clamp(min=1.0)
                     bc1 = 1.0 - (b1 ** safe_st)
                     bc2 = 1.0 - (b2 ** safe_st)
-                    neg_step_size = torch.where(is_finite, -(lr_t / bc1), torch.zeros_like(lr_t))
+                    neg_step_size = torch.where(is_group_active, -(lr_t / bc1), torch.zeros_like(lr_t))
                     inv_bc2_sqrt = bc2.sqrt().reciprocal()
 
                     if wd != 0.0:
-                        wd_scale = torch.where(is_finite, 1.0 - lr_t * wd, torch.ones_like(lr_t))
+                        wd_scale = torch.where(is_group_active, 1.0 - lr_t * wd, torch.ones_like(lr_t))
                         torch._foreach_mul_(params, wd_scale)
-                    one_minus_b1 = torch.where(is_finite, torch.full_like(lr_t, 1.0 - b1), torch.zeros_like(lr_t))
-                    b2_eff = torch.where(is_finite, torch.full_like(lr_t, b2), torch.ones_like(lr_t))
-                    one_minus_b2 = torch.where(is_finite, torch.full_like(lr_t, 1.0 - b2), torch.zeros_like(lr_t))
+                    one_minus_b1 = torch.where(
+                        is_group_active, torch.full_like(lr_t, 1.0 - b1), torch.zeros_like(lr_t)
+                    )
+                    b2_eff = torch.where(is_group_active, torch.full_like(lr_t, b2), torch.ones_like(lr_t))
+                    one_minus_b2 = torch.where(
+                        is_group_active, torch.full_like(lr_t, 1.0 - b2), torch.zeros_like(lr_t)
+                    )
 
                     # TorchTPU 2.14 compatible ops (no device-scalar `_foreach_addcmul_`/`_foreach_addcdiv_`)
                     torch._foreach_lerp_(exp_avgs, safe_grads, one_minus_b1)
@@ -5586,7 +5617,7 @@ def stage1_v2_train_step(
                 metrics["_loss_tensor"] = eff_loss_t
             return metrics
 
-    optimizer.step()
+    _step_optimizer_skip_zero_lr_groups(optimizer)
     if scheduler is not None:
         _step_scheduler_device_safe(scheduler, optimizer, is_xla=is_xla)
     if ema is not None:

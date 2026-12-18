@@ -5,6 +5,9 @@ from __future__ import annotations
 import json
 import math
 from pathlib import Path
+import sys
+import types
+import wave
 
 import numpy as np
 import pytest
@@ -14,6 +17,8 @@ import torch.nn.functional as F
 from eigenrhythm.encoder_v2.distill import (
     ALL4_WHITENED_TEACHER_KEYS,
     STAGE1_WARMSTART_ALLOWED_NEW_PREFIXES,
+    CompiledPostBackwardStep,
+    CompiledSingleGraphStage1Step,
     CompiledTeacherWhitener,
     EncoderV2Stage1Loss,
     Stage1ForwardLossModule,
@@ -23,6 +28,7 @@ from eigenrhythm.encoder_v2.distill import (
     build_v2_adamw,
     init_stage1_from_checkpoint,
     save_v2_checkpoint,
+    stage1_v2_train_step,
 )
 from eigenrhythm.encoder_v2.export_onnx import export_v2_fp32_onnx, verify_v2_onnx_parity
 from eigenrhythm.encoder_v2.model import (
@@ -39,9 +45,12 @@ from scripts.extract_clap2_l_catalog import (
     ThroughputGateError,
     ZeroLeakageViolationError,
     compute_wave_3chunk_offsets,
+    decode_audio_bytes_mono_32k,
+    load_clap2_l_model,
     run_clap2_l_catalog_extraction,
     run_clap2_l_throughput_gate,
     save_clap2_l_shard,
+    slice_and_normalize_chunks_32k,
 )
 from scripts.w3_teacher_worker import save_teacher_shard
 from scripts.w3_train_worker import (
@@ -49,10 +58,12 @@ from scripts.w3_train_worker import (
     TrainV2Config,
     Wave3TeacherShardIndex,
     _train_cfg_from_args,
+    assemble_stage1_resume_batch,
     build_model_from_train_cfg,
     collate_stage1_paired_chunks,
     fit_stage1_teacher_whitener,
     parse_args,
+    slice_stage1_targets_subbatch,
 )
 
 
@@ -1078,3 +1089,382 @@ def test_extract_clap2_l_catalog_mock_pipeline_gate_resume_and_zero_leakage(tmp_
     joined = Wave3TeacherShardIndex(main_dir, clap2_l_sidecar_dirs=out_dir, require_full_clap2_l_coverage=True)
     assert joined.clap2_l_sidecar_stats["n_matched"] == 18
     assert joined.clap2_l_sidecar_stats["n_valid"] == 18
+
+
+# ---------------------------------------------------------------------------
+# 9. Gate Regression Tests (Subsplit Paired Targets, Resume Parity,
+#    open_clip Unwrap + 45s 30s-Cap Parity, Clean Frozen-Trunk Moments)
+# ---------------------------------------------------------------------------
+
+
+def test_paired_subsplit_and_deterministic_resume_step_parity():
+    torch.manual_seed(31)
+    B = 8
+    model = EncoderV2Base(_tiny_cfg(use_clap2_l_head=True, clap2_l_dim=96))
+    feats_all, aux_all = _dummy_feats_aux(model, batch_size=B)
+    # Construct 8 dataset-like items: 3 paired 2-chunk tracks + 1 single-chunk track repeated
+    group_ids = [10, 10, 20, 20, 30, 30, 40, 40]
+    pos_ids = [0, 1, 2, 3, 4, 5, 6, 6]
+    items: list[tuple[dict[str, torch.Tensor], dict[str, torch.Tensor]]] = []
+    for i in range(B):
+        x_it = {
+            "feats": feats_all[i],
+            "aux_stats": aux_all[i],
+        }
+        t_it = {
+            "mulan": F.normalize(torch.randn(64), dim=-1),
+            "clap2_mid": F.normalize(torch.randn(64), dim=-1),
+            "clap2_l": F.normalize(torch.randn(96), dim=-1),
+            "mert_ep_alf": F.normalize(torch.randn(64), dim=-1),
+            "stream_compact": F.normalize(torch.randn(32), dim=-1),
+            "valid_mulan": torch.tensor(True),
+            "valid_clap2": torch.tensor(True),
+            "valid_clap2_l": torch.tensor(True),
+            "valid_mert": torch.tensor(True),
+            "valid_stream_compact": torch.tensor(True),
+            "_pair_track_group_id": torch.tensor(group_ids[i], dtype=torch.int64),
+            "_pair_chunk_pos_id": torch.tensor(pos_ids[i], dtype=torch.int64),
+        }
+        items.append((x_it, t_it))
+
+    # 1. Parity between main DataLoader collate and deterministic resume batch assembly
+    x_main, tgt_main = collate_stage1_paired_chunks(items)
+    x_res, tgt_res = assemble_stage1_resume_batch(
+        items,
+        device=torch.device("cpu"),
+        defer_u8_dequant=False,
+        use_paired_chunks=True,
+    )
+    assert set(tgt_res.keys()) == set(tgt_main.keys())
+    assert "_pair_track_group_id" not in tgt_res and "_pair_chunk_pos_id" not in tgt_res
+    assert "same_track_mask" in tgt_res and "pair_valid" in tgt_res
+    assert tgt_res["same_track_mask"].shape == (B, B)
+    assert tgt_res["pair_valid"].shape == (B // 2,)
+    assert torch.equal(tgt_res["same_track_mask"], tgt_main["same_track_mask"])
+    assert torch.equal(tgt_res["pair_valid"], tgt_main["pair_valid"])
+    assert tgt_res["pair_valid"].tolist() == [True, True, True, False]
+    assert torch.allclose(x_res["feats"], x_main["feats"])
+    assert torch.allclose(x_res["aux_stats"], x_main["aux_stats"])
+
+    # 2. tail_subsplit=2 slicing preserves 2D same_track_mask (4, 4) and pair_valid (2,)
+    sub0 = slice_stage1_targets_subbatch(tgt_res, 0, 4, chunks_per_track=2)
+    sub1 = slice_stage1_targets_subbatch(tgt_res, 4, 8, chunks_per_track=2)
+    assert sub0["same_track_mask"].shape == (4, 4)
+    assert sub1["same_track_mask"].shape == (4, 4)
+    assert torch.equal(sub0["same_track_mask"], tgt_res["same_track_mask"][0:4, 0:4])
+    assert torch.equal(sub1["same_track_mask"], tgt_res["same_track_mask"][4:8, 4:8])
+    assert sub0["pair_valid"].shape == (2,) and sub0["pair_valid"].tolist() == [True, True]
+    assert sub1["pair_valid"].shape == (2,) and sub1["pair_valid"].tolist() == [True, False]
+    assert sub0["mulan"].shape == (4, 64) and sub1["clap2_l"].shape == (4, 96)
+
+    # 3. Fail-closed ValueError on odd sub-batch boundaries/size or malformed same_track_mask
+    with pytest.raises(ValueError, match="even sub-batch"):
+        slice_stage1_targets_subbatch(tgt_res, 0, 3, chunks_per_track=2)
+    with pytest.raises(ValueError, match="even sub-batch"):
+        slice_stage1_targets_subbatch(tgt_res, 1, 5, chunks_per_track=2)
+    bad_tgt = dict(tgt_res)
+    bad_tgt["same_track_mask"] = torch.zeros(B, B - 1, dtype=torch.bool)
+    with pytest.raises(ValueError, match="square"):
+        slice_stage1_targets_subbatch(bad_tgt, 0, 4, chunks_per_track=2)
+
+    # 4. End-to-end CompiledSingleGraphStage1Step across tail_subsplit=2 microbatches with all #626 losses
+    crit = EncoderV2Stage1Loss(
+        w_clap2_l=1.0,
+        koleo_weight=0.05,
+        rel_kl_weight=0.1,
+        cross_head_cov_weight=0.04,
+        vicreg_var_weight=0.04,
+        chunk_consistency_weight=0.1,
+    )
+    opt = build_v2_adamw(model, crit, lr=1e-3, weight_decay=0.01, stage="stage1", exclude_cf_in_stage1=True)
+    ema = UnwrappedModelEMA(model, decay=0.99)
+    pb = CompiledPostBackwardStep(opt, model, ema=ema, grad_clip=1.0, skip_ema_prefixes=("cf_branch.",), compile_backend=None)
+    fwd_loss = Stage1ForwardLossModule(model, crit)
+    sg = CompiledSingleGraphStage1Step(fwd_loss, pb, compile_backend=None)
+    for sb_i, (s0, s1) in enumerate(((0, 4), (4, 8))):
+        sg.run_microbatch(
+            feats=x_res["feats"][s0:s1].contiguous(),
+            aux_stats=x_res["aux_stats"][s0:s1].contiguous(),
+            targets=slice_stage1_targets_subbatch(tgt_res, s0, s1, chunks_per_track=2),
+            is_first=(sb_i == 0),
+            loss_scale=0.5,
+        )
+    res_step = sg.step_optimizer(loss_scale=0.5, ema=ema, return_metrics=True, error_if_nonfinite=True)
+    assert math.isfinite(res_step["loss_total"])
+    assert math.isfinite(res_step["grad_norm"]) and res_step["grad_norm"] > 0.0
+
+
+def test_clap2_l_open_clip_unwrap_and_45s_audio_max_s_parity(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    # 1. Verify open_clip callable-factory unwrap (0-arg factory -> actual preprocessor)
+    #    AND direct 1-arg preprocessor fallback (TypeError -> returned directly)
+    class _DummyClapModel:
+        def __init__(self):
+            self.was_eval = False
+            self.moved_to = None
+
+        def eval(self):
+            self.was_eval = True
+            return self
+
+        def to(self, dev):
+            self.moved_to = dev
+            return self
+
+    def _real_preproc(audio_sr: tuple[torch.Tensor, int]) -> dict[str, torch.Tensor]:
+        w, _sr = audio_sr
+        return {"wav": w.squeeze(0)[::1600].float()}
+
+    # Case A: open_clip returns 0-arg factory returning `_real_preproc`
+    fake_oc_factory = types.ModuleType("open_clip")
+    fake_oc_factory.create_model_from_pretrained = lambda _hub: (_DummyClapModel(), lambda: _real_preproc)  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "open_clip", fake_oc_factory)
+    m_a, pre_a = load_clap2_l_model(torch.device("cpu"))
+    assert m_a.was_eval and m_a.moved_to == torch.device("cpu")
+    assert pre_a is _real_preproc
+    out_a = pre_a((torch.ones(1, 3200), CLAP2_SAMPLE_RATE))
+    assert "wav" in out_a and out_a["wav"].shape == (2,)
+
+    # Case B: open_clip returns already-instantiated 1-arg preprocessor
+    fake_oc_direct = types.ModuleType("open_clip")
+    fake_oc_direct.create_model_from_pretrained = lambda _hub: (_DummyClapModel(), _real_preproc)  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "open_clip", fake_oc_direct)
+    m_b, pre_b = load_clap2_l_model(torch.device("cpu"))
+    assert m_b.was_eval
+    assert pre_b is _real_preproc
+
+    # 2. Verify 45.0s audio is capped at 30.0s -> exact [0.0, 7.5, 15.0] offsets (NOT [0.0, 15.0, 30.0]!)
+    n_45s = 45 * CLAP2_SAMPLE_RATE
+    t = np.linspace(0.0, 45.0, n_45s, dtype=np.float32)
+    wav45 = (0.3 * np.sin(2.0 * np.pi * 440.0 * t)).astype(np.float32)
+
+    # Direct `slice_and_normalize_chunks_32k` on 45s float32 waveform
+    pieces = slice_and_normalize_chunks_32k(wav45, chunk_s=15.0, chunk_indices=(0, 1, 2))
+    assert [off for _ci, off, _w, _ok in pieces] == [0.0, 7.5, 15.0]
+    assert all(ok for _ci, _off, _w, ok in pieces)
+
+    # Real 45s WAV file on disk decoded via default `_default_decoder` in `run_clap2_l_catalog_extraction`
+    wav_path = tmp_path / "track_45s.wav"
+    pcm16 = np.clip(wav45 * 32767.0, -32768, 32767).astype(np.int16)
+    with wave.open(str(wav_path), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(CLAP2_SAMPLE_RATE)
+        wf.writeframes(pcm16.tobytes())
+
+    decoded = decode_audio_bytes_mono_32k(wav_path.read_bytes(), max_s=30.0)
+    assert len(decoded) == 30 * CLAP2_SAMPLE_RATE
+
+    manifest_p = tmp_path / "manifest_45s.jsonl"
+    manifest_p.write_text(
+        json.dumps(
+            {
+                "track_key": "tk_45s",
+                "track_id": "tk_45s",
+                "stem": "tk_45s",
+                "pack": "wave4_pack",
+                "audio_path": str(wav_path),
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    out_dir = tmp_path / "out_45s"
+    res = run_clap2_l_catalog_extraction(
+        Clap2LCatalogConfig(
+            manifest_paths=(str(manifest_p),),
+            audio_roots=(str(tmp_path),),
+            out_dir=str(out_dir),
+            chunk_s=15.0,
+            chunk_indices=(0, 1, 2),
+            batch_size=3,
+            shard_size=3,
+            device="cpu",
+            max_ms_per_track=5000.0,
+        ),
+        model=_MockClap2LModel(dim=CLAP2_L_DIM),
+        clap_preproc=_real_preproc,
+        audio_decoder=None,  # exercises `_default_decoder` with `max_s=30.0`!
+    )
+    assert res["total_rows"] == 3 and res["total_valid_rows"] == 3
+    with np.load(out_dir / "clap2_l_shard_0000.npz", allow_pickle=False) as d:
+        assert d["offset_s"].tolist() == [0.0, 7.5, 15.0]
+        assert np.all(d["valid_clap2_l"])
+
+
+def test_warmstart_freeze_trunk_clean_moments_compiled_and_eager_zero_dynamo_breaks():
+    torch.manual_seed(43)
+    B = 4
+    probe_m = EncoderV2Base(_tiny_cfg(use_clap2_l_head=True, clap2_l_dim=96))
+    feats, aux = _dummy_feats_aux(probe_m, batch_size=B)
+    targets = {
+        "mulan": F.normalize(torch.randn(B, 64), dim=-1),
+        "clap2_mid": F.normalize(torch.randn(B, 64), dim=-1),
+        "clap2_l": F.normalize(torch.randn(B, 96), dim=-1),
+        "mert_ep_alf": F.normalize(torch.randn(B, 64), dim=-1),
+        "valid_mulan": torch.ones(B, dtype=torch.bool),
+        "valid_clap2": torch.ones(B, dtype=torch.bool),
+        "valid_clap2_l": torch.ones(B, dtype=torch.bool),
+        "valid_mert": torch.ones(B, dtype=torch.bool),
+    }
+
+    def _make_setup():
+        torch.manual_seed(43)
+        m = EncoderV2Base(_tiny_cfg(use_clap2_l_head=True, clap2_l_dim=96))
+        c = EncoderV2Stage1Loss(w_clap2_l=1.0)
+        opt = build_v2_adamw(
+            m,
+            c,
+            lr=1e-3,
+            weight_decay=0.05,
+            stage="stage1",
+            exclude_cf_in_stage1=True,
+            separate_new_head_groups=True,
+            new_head_lr_mult=5.0,
+        )
+        sched = build_stage1_warmstart_cosine_scheduler(
+            opt,
+            warmup_steps=2,
+            total_steps=10,
+            freeze_trunk_steps=3,
+            min_lr_ratio=0.1,
+        )
+        ema = UnwrappedModelEMA(m, decay=0.99)
+        trunk_params = [p for g in opt.param_groups if not g.get("is_new_head", False) for p in g["params"]]
+        new_head_params = [p for g in opt.param_groups if g.get("is_new_head", False) for p in g["params"]]
+        assert trunk_params and new_head_params
+        return m, c, opt, sched, ema, trunk_params, new_head_params
+
+    # --- Part A: CompiledPostBackwardStep (0 host syncs, 0 Dynamo graph breaks) ---
+    m_c, c_c, opt_c, sched_c, ema_c, trunk_c, head_c = _make_setup()
+    pb = CompiledPostBackwardStep(
+        opt_c,
+        m_c,
+        ema=ema_c,
+        grad_clip=1.0,
+        skip_ema_prefixes=("cf_branch.",),
+        compile_backend=None,
+    )
+    trunk_snap_c = [p.detach().clone() for p in trunk_c]
+    head_snap_c = [p.detach().clone() for p in head_c]
+
+    for step in range(3):
+        opt_c.zero_grad(set_to_none=True)
+        out = m_c(feats=feats, aux_stats=aux, return_teacher=True, include_cf=False)
+        loss, _ = c_c(out, targets, return_metrics=False)
+        loss.backward()
+        # Verify trunk really receives non-zero gradients during warmup (static graph!)
+        assert any(p.grad is not None and float(p.grad.abs().max()) > 0.0 for p in trunk_c)
+        res_pb = pb.step()
+        assert res_pb is not None
+        sched_c.step()
+
+    pb.sync_optimizer_state_steps()
+    # Frozen trunk: bitwise identical weights, clean exp_avg == 0, exp_avg_sq == 0, step == 0!
+    for p, p0 in zip(trunk_c, trunk_snap_c, strict=True):
+        assert torch.equal(p.detach(), p0)
+        st = opt_c.state.get(p)
+        if st is not None:
+            assert float(st["step"].item() if isinstance(st["step"], torch.Tensor) else st["step"]) == 0.0
+            assert torch.all(st["exp_avg"] == 0.0)
+            assert torch.all(st["exp_avg_sq"] == 0.0)
+
+    # New clap2_l head: actively updated with step == 3 and non-zero moments!
+    assert any(not torch.equal(p.detach(), p0) for p, p0 in zip(head_c, head_snap_c, strict=True))
+    for p in head_c:
+        st = opt_c.state[p]
+        assert float(st["step"].item() if isinstance(st["step"], torch.Tensor) else st["step"]) == 3.0
+        assert float(st["exp_avg_sq"].abs().max()) > 0.0
+
+    # Verify ZERO Dynamo graph breaks on CompiledPostBackwardStep's fused AdamW+EMA core!
+    grads_pg = [[p.grad if p.grad is not None else torch.zeros_like(p) for p in sp["params"]] for sp in pb._group_specs]
+    params_pg = [sp["params"] for sp in pb._group_specs]
+    ea_pg = [sp["exp_avgs"] for sp in pb._group_specs]
+    eas_pg = [sp["exp_avg_sqs"] for sp in pb._group_specs]
+    st_ts = [sp["step_t"] for sp in pb._group_specs]
+    lr_vec = pb._refresh_lr_device()
+    expl = torch._dynamo.explain(pb._step_explicit_fn)(
+        grads_pg, params_pg, ea_pg, eas_pg, pb._ema_dsts, lr_vec, st_ts, pb._ema_step_t
+    )
+    assert expl.graph_break_count == 0, (
+        f"Expected 0 Dynamo graph breaks in CompiledPostBackwardStep, got {expl.graph_break_count}: {expl.break_reasons}"
+    )
+    assert expl.graph_count == 1
+
+    # Unfrozen step (step == 3 -> trunk LR > 0): trunk now steps cleanly from step=0 -> step=1!
+    m_c2, c_c2, opt_c2, sched_c2, ema_c2, trunk_c2, _head_c2 = _make_setup()
+    pb2 = CompiledPostBackwardStep(
+        opt_c2,
+        m_c2,
+        ema=ema_c2,
+        grad_clip=1.0,
+        skip_ema_prefixes=("cf_branch.",),
+        compile_backend=None,
+    )
+    trunk_snap_c2 = [p.detach().clone() for p in trunk_c2]
+    for _ in range(4):
+        opt_c2.zero_grad(set_to_none=True)
+        out = m_c2(feats=feats, aux_stats=aux, return_teacher=True, include_cf=False)
+        loss, _ = c_c2(out, targets, return_metrics=False)
+        loss.backward()
+        assert pb2.step() is not None
+        sched_c2.step()
+    pb2.sync_optimizer_state_steps()
+    assert any(not torch.equal(p.detach(), p0) for p, p0 in zip(trunk_c2, trunk_snap_c2, strict=True))
+    trunk_steps = [
+        float(opt_c2.state[p]["step"].item()) for p in trunk_c2 if p in opt_c2.state and "step" in opt_c2.state[p]
+    ]
+    assert trunk_steps and all(s == 1.0 for s in trunk_steps)
+
+    # --- Part B: Eager `stage1_v2_train_step` (no post_bwd_step) ---
+    m_e, c_e, opt_e, sched_e, ema_e, trunk_e, head_e = _make_setup()
+    trunk_snap_e = [p.detach().clone() for p in trunk_e]
+    head_snap_e = [p.detach().clone() for p in head_e]
+    for _ in range(3):
+        stage1_v2_train_step(
+            m_e,
+            c_e,
+            opt_e,
+            targets=targets,
+            feats=feats,
+            aux_stats=aux,
+            scheduler=sched_e,
+            ema=ema_e,
+            grad_clip=1.0,
+            return_metrics=True,
+            error_if_nonfinite=True,
+        )
+    # Gradients are restored on trunk after eager step, weights untouched, and NO moments/step accumulated!
+    assert any(p.grad is not None and float(p.grad.abs().max()) > 0.0 for p in trunk_e)
+    for p, p0 in zip(trunk_e, trunk_snap_e, strict=True):
+        assert torch.equal(p.detach(), p0)
+        st = opt_e.state.get(p)
+        assert st is None or (
+            float(st["step"].item() if isinstance(st["step"], torch.Tensor) else st["step"]) == 0.0
+            and torch.all(st["exp_avg"] == 0.0)
+            and torch.all(st["exp_avg_sq"] == 0.0)
+        )
+    assert any(not torch.equal(p.detach(), p0) for p, p0 in zip(head_e, head_snap_e, strict=True))
+    for p in head_e:
+        st = opt_e.state[p]
+        assert float(st["step"].item() if isinstance(st["step"], torch.Tensor) else st["step"]) == 3.0
+        assert float(st["exp_avg_sq"].abs().max()) > 0.0
+
+    # Step 3 (first unfrozen step): trunk now starts cleanly at step == 1!
+    stage1_v2_train_step(
+        m_e,
+        c_e,
+        opt_e,
+        targets=targets,
+        feats=feats,
+        aux_stats=aux,
+        scheduler=sched_e,
+        ema=ema_e,
+        grad_clip=1.0,
+        return_metrics=True,
+        error_if_nonfinite=True,
+    )
+    assert any(not torch.equal(p.detach(), p0) for p, p0 in zip(trunk_e, trunk_snap_e, strict=True))
+    trunk_steps_e = [
+        float(opt_e.state[p]["step"].item()) for p in trunk_e if p in opt_e.state and "step" in opt_e.state[p]
+    ]
+    assert trunk_steps_e and all(s == 1.0 for s in trunk_steps_e)
