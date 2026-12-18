@@ -25,8 +25,55 @@ from typing import Any
 import numpy as np
 import soundfile as sf
 
+from eigenrhythm.audio.center_decode import _LibOpusCenterDecoder, _fast_resample_2d
+
 _STREAM_AUDIO_EXTS = frozenset({".opus", ".ogg", ".wav", ".flac", ".mp3", ".m4a"})
+SHARD_SCHEMA_VERSION = "wave3_feats_u8_shard_v2"
 _U8_WORKER_STATE: dict[str, Any] = {}
+
+
+def _is_hidden_or_macosx_member(name: str) -> bool:
+    """Return True for AppleDouble (`._*`) or `__MACOSX` archive/directory entries."""
+    norm = str(name).replace("\\", "/")
+    parts = [p for p in norm.split("/") if p]
+    if not parts:
+        return True
+    if any(p == "__MACOSX" for p in parts):
+        return True
+    return parts[-1].startswith("._")
+
+
+def _is_tar_archive(path: Path) -> bool:
+    sufs = [s.lower() for s in path.suffixes]
+    if not sufs:
+        return False
+    if sufs[-1] in {".tar", ".tgz", ".tbz2", ".txz"}:
+        return True
+    return len(sufs) >= 2 and sufs[-2] == ".tar" and sufs[-1] in {".gz", ".bz2", ".xz"}
+
+
+def _make_shard_build_config(
+    *,
+    frontend_backend: str,
+    int16_roundtrip: bool,
+    run_dsp: bool,
+    target_sr: int,
+    n_samples: int,
+    hop_length: int,
+    max_seconds: float,
+    contiguous_energy_bands: bool,
+) -> dict[str, Any]:
+    return {
+        "schema_version": SHARD_SCHEMA_VERSION,
+        "frontend_backend": str(frontend_backend),
+        "int16_roundtrip": bool(int16_roundtrip),
+        "run_dsp": bool(run_dsp),
+        "target_sr": int(target_sr),
+        "n_samples": int(n_samples),
+        "hop_length": int(hop_length),
+        "max_seconds": float(max_seconds),
+        "contiguous_energy_bands": bool(contiguous_energy_bands),
+    }
 
 
 def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
@@ -120,33 +167,6 @@ def quantize_frontend_u8(
     return feats_u8, scales_f32, aux_fp16
 
 
-def _resample_stereo_2d_fast(pcm: np.ndarray, orig_sr: int, target_sr: int) -> np.ndarray:
-    """Fast C (`soxr`) or PyTorch Hann-sinc FIR resampler matching `w3_train_worker._fast_resample_2d`."""
-    if orig_sr == target_sr:
-        return pcm.astype(np.float32, copy=False)
-    try:
-        import soxr
-
-        return np.asarray(soxr.resample(pcm, int(orig_sr), int(target_sr), quality="MQ"), dtype=np.float32)
-    except Exception:  # noqa: BLE001
-        pass
-    import torch
-    import torch.nn.functional as F
-
-    x = torch.from_numpy(np.ascontiguousarray(pcm.T, dtype=np.float32))
-    if orig_sr == 2 * target_sr:
-        k_len = 15
-        n = torch.arange(k_len, dtype=torch.float32) - (k_len - 1) / 2.0
-        h = torch.sinc(0.5 * n) * torch.hann_window(k_len)
-        h = (h / h.sum()).view(1, 1, k_len)
-        x_pad = F.pad(x.unsqueeze(1), (k_len // 2, k_len // 2), mode="reflect")
-        y = F.conv1d(x_pad, h, stride=2).squeeze(1)
-        return y.T.numpy()
-    new_len = max(1, int(round(pcm.shape[0] * float(target_sr) / float(orig_sr))))
-    y = F.interpolate(x.unsqueeze(0), size=new_len, mode="linear", align_corners=False).squeeze(0)
-    return y.T.numpy()
-
-
 def _decode_center_window_pcm_stereo(
     raw_or_path: bytes | str | Path,
     *,
@@ -155,14 +175,54 @@ def _decode_center_window_pcm_stereo(
     max_seconds: float = 30.0,
     int16_roundtrip: bool = True,
     source_duration_s: float = 0.0,
+    opus_dec: _LibOpusCenterDecoder | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Decode center window (`n_samples` @ `target_sr`) directly to stereo `(2, n_samples)` float32."""
+    """Decode center window (`n_samples` @ `target_sr`) -> `(padded_ch_first, unpadded_pcm_2d)`.
+
+    - `padded_ch_first`: `(2, n_samples)` float32 matching `DiskFrontendMmapCache` bit-for-bit
+      (using direct 24 kHz `libopus` center seek when available for Ogg/Opus, plus `int16_roundtrip`).
+    - `unpadded_pcm_2d`: `(valid_t, 2)` float32 BEFORE zero-padding to `n_samples`, preserving
+      true clip duration for inline `analyze_pcm_dsp` (so short clips still trip `dsp_too_short`).
+    """
+    raw_bytes: bytes | None = None
+    if isinstance(raw_or_path, (bytes, bytearray, memoryview)):
+        raw_bytes = bytes(raw_or_path)
+    elif opus_dec is not None and opus_dec.available:
+        p = Path(raw_or_path)
+        if p.suffix.lower() in {".opus", ".ogg"}:
+            raw_bytes = p.read_bytes()
+
+    # 1. Direct 24 kHz libopus center-window decode (bit-exact with DiskFrontendMmapCache!)
+    if (
+        opus_dec is not None
+        and opus_dec.available
+        and raw_bytes is not None
+        and len(raw_bytes) >= 64
+        and raw_bytes[:4] == b"OggS"
+    ):
+        fast_res = opus_dec.decode_center_with_len(
+            raw_bytes,
+            target_samples=int(n_samples),
+            max_seconds=float(max_seconds),
+            as_int16=bool(int16_roundtrip),
+        )
+        if fast_res is not None:
+            wav_arr, valid_t = fast_res
+            if int16_roundtrip:
+                ch_first = wav_arr.astype(np.float32) * np.float32(1.0 / 32768.0)
+            else:
+                ch_first = np.ascontiguousarray(wav_arr, dtype=np.float32)
+                if not np.all(np.isfinite(ch_first)):
+                    raise ValueError("Decoded PCM contains non-finite values")
+            unpadded_2d = np.ascontiguousarray(ch_first[:, :valid_t].T, dtype=np.float32)
+            return ch_first, unpadded_2d
+
     pcm: np.ndarray | None = None
     sr: int = int(target_sr)
 
-    # Fast in-process libsndfile path (WAV/FLAC/OGG/OPUS; exact center seek matching DiskFrontendMmapCache)
+    # 2. Fast in-process libsndfile path (WAV/FLAC/OGG/fallback-OPUS; exact center seek)
     try:
-        src_obj: Any = io.BytesIO(raw_or_path) if isinstance(raw_or_path, (bytes, bytearray, memoryview)) else str(raw_or_path)
+        src_obj: Any = io.BytesIO(raw_bytes) if raw_bytes is not None else str(raw_or_path)
         with sf.SoundFile(src_obj) as s:
             sr = int(s.samplerate)
             total_frames = min(int(s.frames), int(round(max_seconds * sr)))
@@ -177,11 +237,11 @@ def _decode_center_window_pcm_stereo(
     except Exception:  # noqa: BLE001
         pcm = None
 
-    # Fallback: single-pass ffmpeg pipe (MP3/M4A/exotic formats) seeking directly to the center window
+    # 3. Fallback: single-pass ffmpeg pipe (MP3/M4A/exotic formats) seeking directly to the center window
     if pcm is None:
         clip_s = float(n_samples) / float(target_sr)
         seek_s = 0.0
-        if isinstance(raw_or_path, (str, Path)):
+        if raw_bytes is None and isinstance(raw_or_path, (str, Path)):
             dur = float(source_duration_s) if source_duration_s > 0.0 else _probe_duration_s(raw_or_path)
             eff_dur = min(dur, float(max_seconds)) if dur > 0.0 else 0.0
             if eff_dur > clip_s:
@@ -192,12 +252,13 @@ def _decode_center_window_pcm_stereo(
             cmd.extend(["-i", str(raw_or_path), "-t", f"{clip_s:.3f}", "-vn", "-ac", "2", "-ar", str(target_sr), "-f", "f32le", "-"])
             r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=30, check=False)
         else:
+            payload = raw_bytes if raw_bytes is not None else Path(raw_or_path).read_bytes()
             cmd = [
                 "nice", "-n", "19", "ffmpeg", "-nostdin", "-v", "error",
                 "-i", "pipe:0", "-t", f"{max_seconds:.3f}",
                 "-vn", "-ac", "2", "-ar", str(target_sr), "-f", "f32le", "-",
             ]
-            r = subprocess.run(cmd, input=bytes(raw_or_path), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=30, check=False)
+            r = subprocess.run(cmd, input=payload, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=30, check=False)
         if r.returncode != 0 or not r.stdout:
             raise ValueError("ffmpeg decode failed")
         n_f = (len(r.stdout) // 4) // 2
@@ -222,9 +283,10 @@ def _decode_center_window_pcm_stereo(
         raise ValueError("Decoded PCM contains non-finite values")
 
     if sr != int(target_sr):
-        pcm = _resample_stereo_2d_fast(pcm, sr, int(target_sr))
+        pcm = _fast_resample_2d(pcm, sr, int(target_sr))
 
     t = int(pcm.shape[0])
+    unpadded_2d = np.ascontiguousarray(pcm[:n_samples], dtype=np.float32)
     if t >= n_samples:
         seg = pcm[:n_samples]
     else:
@@ -234,7 +296,7 @@ def _decode_center_window_pcm_stereo(
     if int16_roundtrip:
         wav_i16 = np.clip(np.rint(ch_first * 32767.0), -32768.0, 32767.0).astype(np.int16)
         ch_first = wav_i16.astype(np.float32) * np.float32(1.0 / 32768.0)
-    return ch_first, np.ascontiguousarray(seg, dtype=np.float32)
+    return ch_first, unpadded_2d
 
 
 def _u8_worker_cleanup() -> None:
@@ -243,9 +305,20 @@ def _u8_worker_cleanup() -> None:
             os.close(fd)
         except OSError:
             pass
+    for tf, _members in list(_U8_WORKER_STATE.get("compressed_tars", {}).values()):
+        try:
+            tf.close()
+        except Exception:  # noqa: BLE001
+            pass
     for zf in list(_U8_WORKER_STATE.get("zip_objs", {}).values()):
         try:
             zf.close()
+        except Exception:  # noqa: BLE001
+            pass
+    opus_dec = _U8_WORKER_STATE.get("opus_dec")
+    if opus_dec is not None:
+        try:
+            opus_dec.close()
         except Exception:  # noqa: BLE001
             pass
     _U8_WORKER_STATE.clear()
@@ -253,6 +326,7 @@ def _u8_worker_cleanup() -> None:
 
 def _u8_worker_init(
     target_sr: int,
+    n_samples: int,
     contiguous_energy_bands: bool,
     frontend_backend: str,
     run_dsp: bool,
@@ -266,7 +340,12 @@ def _u8_worker_init(
     _U8_WORKER_STATE["frontend_backend"] = str(frontend_backend)
     _U8_WORKER_STATE["run_dsp"] = bool(run_dsp)
     _U8_WORKER_STATE["tar_fds"] = {}
+    _U8_WORKER_STATE["compressed_tars"] = {}
     _U8_WORKER_STATE["zip_objs"] = {}
+    _U8_WORKER_STATE["opus_dec"] = _LibOpusCenterDecoder(
+        target_sr=int(target_sr),
+        max_samples=max(360_000, int(n_samples)),
+    )
     atexit.register(_u8_worker_cleanup)
 
     if frontend_backend == "torch":
@@ -314,6 +393,22 @@ def _u8_worker_process_item(item: dict[str, Any]) -> dict[str, Any]:
                 fd = os.open(src, os.O_RDONLY)
                 tar_fds[src] = fd
             raw: bytes | str = os.pread(fd, int(item["size"]), int(item["offset"]))
+        elif kind == "tar_compressed":
+            comp_tars: dict[str, tuple[tarfile.TarFile, dict[str, tarfile.TarInfo]]] = _U8_WORKER_STATE["compressed_tars"]
+            entry = comp_tars.get(src)
+            if entry is None:
+                tf = tarfile.open(src, "r:*")
+                members_map = {m.name: m for m in tf.getmembers() if m.isfile()}
+                entry = (tf, members_map)
+                comp_tars[src] = entry
+            tf, members_map = entry
+            member = members_map.get(str(item["member"]))
+            if member is None:
+                raise FileNotFoundError(f"Tar member not found: {item['member']}")
+            fobj = tf.extractfile(member)
+            if fobj is None:
+                raise ValueError(f"Tar member is not readable: {item['member']}")
+            raw = fobj.read()
         elif kind == "zip":
             zip_objs: dict[str, zipfile.ZipFile] = _U8_WORKER_STATE["zip_objs"]
             zf = zip_objs.get(src)
@@ -326,19 +421,20 @@ def _u8_worker_process_item(item: dict[str, Any]) -> dict[str, Any]:
         else:
             raise ValueError(f"Unknown audio source kind: {kind!r}")
 
-        wav_ch, pcm_2d = _decode_center_window_pcm_stereo(
+        wav_ch, unpadded_pcm_2d = _decode_center_window_pcm_stereo(
             raw,
             target_sr=target_sr,
             n_samples=n_samples,
             max_seconds=max_s,
             int16_roundtrip=int16_rt,
             source_duration_s=src_dur,
+            opus_dec=_U8_WORKER_STATE.get("opus_dec"),
         )
 
         dsp_res: dict[str, Any] | None = None
         if _U8_WORKER_STATE.get("run_dsp"):
             dsp_res = _U8_WORKER_STATE["dsp_fn"](
-                pcm_2d,
+                unpadded_pcm_2d,
                 target_sr,
                 _U8_WORKER_STATE["dsp_cfg"],
                 post_opus=ext in {".opus", ".ogg"},
@@ -379,9 +475,10 @@ def _validate_feats_u8_shard(
     expected_requested_keys: list[str] | None,
     n_frames: int,
     contiguous_energy_bands: bool,
+    expected_build_config: dict[str, Any] | None = None,
     verify_checksums: bool = True,
 ) -> dict[str, Any] | None:
-    """Validate an existing committed `feats_u8` shard directory (sizes, metadata, SHA-256)."""
+    """Validate an existing committed `feats_u8` shard directory (config, unique keys, sizes, SHA-256)."""
     meta_p = shard_dir / "frontend_meta.json"
     f_p = shard_dir / "frontend_feats_u8.bin"
     s_p = shard_dir / "frontend_scales_f32.bin"
@@ -390,46 +487,84 @@ def _validate_feats_u8_shard(
         return None
     try:
         meta = json.loads(meta_p.read_text(encoding="utf-8"))
-    except Exception:  # noqa: BLE001
-        return None
-
-    if meta.get("dtype") != "uint8_per_channel" or meta.get("scales_dtype") != "float32":
-        return None
-    if int(meta.get("n_channels", -1)) != 240 or int(meta.get("aux_dim", -1)) != 4:
-        return None
-    if int(meta.get("n_frames", -1)) != int(n_frames):
-        return None
-    if bool(meta.get("contiguous_energy_bands", False)) != bool(contiguous_energy_bands):
-        return None
-    if expected_requested_keys is not None and meta.get("requested_keys") != expected_requested_keys:
-        return None
-
-    keys = meta.get("keys")
-    if not isinstance(keys, list) or len(keys) == 0:
-        return None
-    n_written = int(meta.get("n_written", -1))
-    if n_written != len(keys) or meta.get("present_keys") != keys:
-        return None
-
-    exp_f = n_written * 240 * int(n_frames)
-    exp_s = n_written * 240 * 2 * 4
-    exp_a = n_written * int(n_frames) * 4 * 2
-    if f_p.stat().st_size != exp_f or s_p.stat().st_size != exp_s or a_p.stat().st_size != exp_a:
-        return None
-
-    if verify_checksums:
-        cs = meta.get("checksums_sha256")
-        if not isinstance(cs, dict):
+        if not isinstance(meta, dict):
             return None
-        for fname, fp in (
-            ("frontend_feats_u8.bin", f_p),
-            ("frontend_scales_f32.bin", s_p),
-            ("frontend_aux_fp16.bin", a_p),
+        if meta.get("schema_version") != SHARD_SCHEMA_VERSION:
+            return None
+        build_cfg = meta.get("build_config")
+        if not isinstance(build_cfg, dict):
+            return None
+        if expected_build_config is not None and build_cfg != expected_build_config:
+            return None
+
+        if meta.get("dtype") != "uint8_per_channel" or meta.get("scales_dtype") != "float32":
+            return None
+        if int(meta.get("n_channels", -1)) != 240 or int(meta.get("aux_dim", -1)) != 4:
+            return None
+        if int(meta.get("n_frames", -1)) != int(n_frames):
+            return None
+        if bool(meta.get("contiguous_energy_bands", False)) != bool(contiguous_energy_bands):
+            return None
+        if expected_requested_keys is not None and meta.get("requested_keys") != expected_requested_keys:
+            return None
+
+        keys = meta.get("keys")
+        if (
+            not isinstance(keys, list)
+            or len(keys) == 0
+            or not all(isinstance(k, str) and len(k) > 0 for k in keys)
+            or len(set(keys)) != len(keys)
         ):
-            want_sha = cs.get(fname)
-            if not want_sha or _sha256_file_fast(fp) != want_sha:
+            return None
+        n_written = int(meta.get("n_written", -1))
+        if n_written != len(keys) or meta.get("present_keys") != keys:
+            return None
+
+        req_keys = meta.get("requested_keys")
+        if req_keys is not None:
+            if (
+                not isinstance(req_keys, list)
+                or not all(isinstance(k, str) and len(k) > 0 for k in req_keys)
+                or len(set(req_keys)) != len(req_keys)
+            ):
                 return None
-    return meta
+        failed_keys = meta.get("failed_keys")
+        if failed_keys is not None and (
+            not isinstance(failed_keys, dict)
+            or not all(isinstance(k, str) and isinstance(v, str) for k, v in failed_keys.items())
+        ):
+            return None
+        dsp_dropped = meta.get("dsp_dropped")
+        if dsp_dropped is not None and (
+            not isinstance(dsp_dropped, dict)
+            or not all(
+                isinstance(k, str) and isinstance(v, list) and all(isinstance(r, str) for r in v)
+                for k, v in dsp_dropped.items()
+            )
+        ):
+            return None
+
+        exp_f = n_written * 240 * int(n_frames)
+        exp_s = n_written * 240 * 2 * 4
+        exp_a = n_written * int(n_frames) * 4 * 2
+        if f_p.stat().st_size != exp_f or s_p.stat().st_size != exp_s or a_p.stat().st_size != exp_a:
+            return None
+
+        if verify_checksums:
+            cs = meta.get("checksums_sha256")
+            if not isinstance(cs, dict):
+                return None
+            for fname, fp in (
+                ("frontend_feats_u8.bin", f_p),
+                ("frontend_scales_f32.bin", s_p),
+                ("frontend_aux_fp16.bin", a_p),
+            ):
+                want_sha = cs.get(fname)
+                if not isinstance(want_sha, str) or not want_sha or _sha256_file_fast(fp) != want_sha:
+                    return None
+        return meta
+    except (TypeError, ValueError, OSError):
+        return None
 
 
 def _collect_streaming_audio_items(
@@ -440,7 +575,7 @@ def _collect_streaming_audio_items(
     max_seconds: float,
     key_mode: str = "stem",
 ) -> list[dict[str, Any]]:
-    """Index audio files, uncompressed `.tar` shards, or `.zip` archives into deterministic stream descriptors."""
+    """Index audio files, `.tar` (uncompressed or compressed) shards, or `.zip` archives deterministically."""
     items: list[dict[str, Any]] = []
     seen_keys: set[str] = set()
 
@@ -456,42 +591,84 @@ def _collect_streaming_audio_items(
             continue
         if inp.is_dir():
             for f in sorted(inp.rglob("*")):
-                if f.is_file() and f.suffix.lower() in _STREAM_AUDIO_EXTS:
-                    k = f.name if key_mode == "arcname" else f.stem
-                    _add(
-                        {
-                            "key": k,
-                            "kind": "file",
-                            "src": str(f),
-                            "ext": f.suffix.lower(),
-                            "n_samples": int(n_samples),
-                            "int16_roundtrip": bool(int16_roundtrip),
-                            "max_seconds": float(max_seconds),
-                        }
+                if not f.is_file():
+                    continue
+                rel = f.relative_to(inp).as_posix()
+                if _is_hidden_or_macosx_member(rel) or f.suffix.lower() not in _STREAM_AUDIO_EXTS:
+                    continue
+                k = f.name if key_mode == "arcname" else f.stem
+                _add(
+                    {
+                        "key": k,
+                        "kind": "file",
+                        "src": str(f),
+                        "ext": f.suffix.lower(),
+                        "n_samples": int(n_samples),
+                        "int16_roundtrip": bool(int16_roundtrip),
+                        "max_seconds": float(max_seconds),
+                    }
+                )
+        elif _is_tar_archive(inp):
+            # Strict `"r:"` fast path for uncompressed tar (`os.pread` offsets are ONLY valid uncompressed!).
+            try:
+                with tarfile.open(inp, "r:") as tf:
+                    members = sorted(
+                        (
+                            m
+                            for m in tf
+                            if m.isfile()
+                            and not _is_hidden_or_macosx_member(m.name)
+                            and Path(m.name).suffix.lower() in _STREAM_AUDIO_EXTS
+                        ),
+                        key=lambda m: m.name,
                     )
-        elif inp.suffix.lower() == ".tar":
-            with tarfile.open(inp, "r") as tf:
-                members = [m for m in tf if m.isfile() and Path(m.name).suffix.lower() in _STREAM_AUDIO_EXTS]
-                for m in members:
-                    k = m.name if key_mode == "arcname" else Path(m.name).stem
-                    _add(
-                        {
-                            "key": k,
-                            "kind": "tar",
-                            "src": str(inp),
-                            "offset": int(m.offset_data),
-                            "size": int(m.size),
-                            "ext": Path(m.name).suffix.lower(),
-                            "n_samples": int(n_samples),
-                            "int16_roundtrip": bool(int16_roundtrip),
-                            "max_seconds": float(max_seconds),
-                        }
+                    for m in members:
+                        k = m.name if key_mode == "arcname" else Path(m.name).stem
+                        _add(
+                            {
+                                "key": k,
+                                "kind": "tar",
+                                "src": str(inp),
+                                "offset": int(m.offset_data),
+                                "size": int(m.size),
+                                "ext": Path(m.name).suffix.lower(),
+                                "n_samples": int(n_samples),
+                                "int16_roundtrip": bool(int16_roundtrip),
+                                "max_seconds": float(max_seconds),
+                            }
+                        )
+            except tarfile.ReadError:
+                # Compressed tar (.tar with gz/bz2/xz, .tar.gz, .tgz, etc.): fall back cleanly to `"r:*"`.
+                with tarfile.open(inp, "r:*") as tf:
+                    members = sorted(
+                        (
+                            m
+                            for m in tf
+                            if m.isfile()
+                            and not _is_hidden_or_macosx_member(m.name)
+                            and Path(m.name).suffix.lower() in _STREAM_AUDIO_EXTS
+                        ),
+                        key=lambda m: m.name,
                     )
+                    for m in members:
+                        k = m.name if key_mode == "arcname" else Path(m.name).stem
+                        _add(
+                            {
+                                "key": k,
+                                "kind": "tar_compressed",
+                                "src": str(inp),
+                                "member": m.name,
+                                "ext": Path(m.name).suffix.lower(),
+                                "n_samples": int(n_samples),
+                                "int16_roundtrip": bool(int16_roundtrip),
+                                "max_seconds": float(max_seconds),
+                            }
+                        )
         elif inp.suffix.lower() == ".zip":
             with zipfile.ZipFile(inp, "r") as zf:
                 for mname in sorted(zf.namelist()):
                     p_m = Path(mname)
-                    if "/._" in mname or mname.startswith("__MACOSX") or p_m.suffix.lower() not in _STREAM_AUDIO_EXTS:
+                    if _is_hidden_or_macosx_member(mname) or p_m.suffix.lower() not in _STREAM_AUDIO_EXTS:
                         continue
                     k = mname if key_mode == "arcname" else p_m.stem
                     _add(
@@ -506,7 +683,7 @@ def _collect_streaming_audio_items(
                             "max_seconds": float(max_seconds),
                         }
                     )
-        elif inp.suffix.lower() in _STREAM_AUDIO_EXTS:
+        elif inp.suffix.lower() in _STREAM_AUDIO_EXTS and not _is_hidden_or_macosx_member(inp.name):
             k = inp.name if key_mode == "arcname" else inp.stem
             _add(
                 {
@@ -530,6 +707,7 @@ def assemble_feats_u8_shards_to_cache(
     target_sr: int = 24_000,
     hop_length: int = 250,
     contiguous_energy_bands: bool = True,
+    expected_build_config: dict[str, Any] | None = None,
     verify_checksums: bool = True,
     build_s: float = 0.0,
 ) -> dict[str, Any]:
@@ -546,6 +724,7 @@ def assemble_feats_u8_shards_to_cache(
             expected_requested_keys=None,
             n_frames=n_frames,
             contiguous_energy_bands=contiguous_energy_bands,
+            expected_build_config=expected_build_config,
             verify_checksums=verify_checksums,
         )
         if m is None:
@@ -577,50 +756,59 @@ def assemble_feats_u8_shards_to_cache(
         return total
 
     bytes_f = bytes_s = bytes_a = 0
-    with tmp_f.open("wb") as ff, tmp_s.open("wb") as fs, tmp_a.open("wb") as fa:
-        for sd, m in valid_metas:
-            all_keys.extend(m["keys"])
-            total_requested += int(m.get("n_requested", len(m["keys"])))
-            bytes_f += _copy_with_hash(sd / "frontend_feats_u8.bin", ff, hf)
-            bytes_s += _copy_with_hash(sd / "frontend_scales_f32.bin", fs, hs)
-            bytes_a += _copy_with_hash(sd / "frontend_aux_fp16.bin", fa, ha)
+    try:
+        with tmp_f.open("wb") as ff, tmp_s.open("wb") as fs, tmp_a.open("wb") as fa:
+            for sd, m in valid_metas:
+                all_keys.extend(m["keys"])
+                total_requested += int(m.get("n_requested", len(m["keys"])))
+                bytes_f += _copy_with_hash(sd / "frontend_feats_u8.bin", ff, hf)
+                bytes_s += _copy_with_hash(sd / "frontend_scales_f32.bin", fs, hs)
+                bytes_a += _copy_with_hash(sd / "frontend_aux_fp16.bin", fa, ha)
 
-    n_written = len(all_keys)
-    assert len(set(all_keys)) == n_written, "Duplicate keys detected across assembled feats_u8 shards!"
-    assert bytes_f == n_written * 240 * n_frames
-    assert bytes_s == n_written * 240 * 2 * 4
-    assert bytes_a == n_written * n_frames * 4 * 2
+        n_written = len(all_keys)
+        if len(set(all_keys)) != n_written:
+            raise ValueError("Duplicate keys detected across assembled feats_u8 shards!")
+        if bytes_f != n_written * 240 * n_frames:
+            raise ValueError(f"Assembled feats_u8 byte size mismatch: got {bytes_f}, expected {n_written * 240 * n_frames}")
+        if bytes_s != n_written * 240 * 2 * 4:
+            raise ValueError(f"Assembled scales_f32 byte size mismatch: got {bytes_s}, expected {n_written * 240 * 2 * 4}")
+        if bytes_a != n_written * n_frames * 4 * 2:
+            raise ValueError(f"Assembled aux_fp16 byte size mismatch: got {bytes_a}, expected {n_written * n_frames * 4 * 2}")
 
-    meta = {
-        "n_tracks": n_written,
-        "n_requested": total_requested,
-        "n_written": n_written,
-        "n_missing": max(0, total_requested - n_written),
-        "n_channels": 240,
-        "n_frames": n_frames,
-        "aux_dim": 4,
-        "n_samples": int(n_samples),
-        "target_sr": int(target_sr),
-        "contiguous_energy_bands": bool(contiguous_energy_bands),
-        "dtype": "uint8_per_channel",
-        "scales_dtype": "float32",
-        "keys": all_keys,
-        "present_keys": all_keys,
-        "disk_bytes": bytes_f + bytes_s + bytes_a,
-        "tars_unlinked": 0,
-        "build_s": round(float(build_s), 3),
-        "checksums_sha256": {
-            "frontend_feats_u8.bin": hf.hexdigest(),
-            "frontend_scales_f32.bin": hs.hexdigest(),
-            "frontend_aux_fp16.bin": ha.hexdigest(),
-        },
-    }
-    tmp_m.write_text(json.dumps(meta), encoding="utf-8")
-    os.replace(tmp_f, cache_dir / "frontend_feats_u8.bin")
-    os.replace(tmp_s, cache_dir / "frontend_scales_f32.bin")
-    os.replace(tmp_a, cache_dir / "frontend_aux_fp16.bin")
-    os.replace(tmp_m, cache_dir / "frontend_meta.json")
-    return meta
+        meta = {
+            "n_tracks": n_written,
+            "n_requested": total_requested,
+            "n_written": n_written,
+            "n_missing": max(0, total_requested - n_written),
+            "n_channels": 240,
+            "n_frames": n_frames,
+            "aux_dim": 4,
+            "n_samples": int(n_samples),
+            "target_sr": int(target_sr),
+            "contiguous_energy_bands": bool(contiguous_energy_bands),
+            "dtype": "uint8_per_channel",
+            "scales_dtype": "float32",
+            "keys": all_keys,
+            "present_keys": all_keys,
+            "disk_bytes": bytes_f + bytes_s + bytes_a,
+            "tars_unlinked": 0,
+            "build_s": round(float(build_s), 3),
+            "checksums_sha256": {
+                "frontend_feats_u8.bin": hf.hexdigest(),
+                "frontend_scales_f32.bin": hs.hexdigest(),
+                "frontend_aux_fp16.bin": ha.hexdigest(),
+            },
+        }
+        tmp_m.write_text(json.dumps(meta), encoding="utf-8")
+        os.replace(tmp_f, cache_dir / "frontend_feats_u8.bin")
+        os.replace(tmp_s, cache_dir / "frontend_scales_f32.bin")
+        os.replace(tmp_a, cache_dir / "frontend_aux_fp16.bin")
+        os.replace(tmp_m, cache_dir / "frontend_meta.json")
+        return meta
+    except Exception:
+        for tp in (tmp_f, tmp_s, tmp_a, tmp_m):
+            tp.unlink(missing_ok=True)
+        raise
 
 
 def stream_audio_to_feats_u8_shards(
@@ -671,6 +859,16 @@ def stream_audio_to_feats_u8_shards(
     tps = max(1, int(tracks_per_shard))
     shard_slices = [items[i : i + tps] for i in range(0, len(items), tps)]
     nw = max(1, int(workers))
+    build_config = _make_shard_build_config(
+        frontend_backend=frontend_backend,
+        int16_roundtrip=int16_roundtrip,
+        run_dsp=run_dsp,
+        target_sr=target_sr,
+        n_samples=n_samples,
+        hop_length=hop_length,
+        max_seconds=max_seconds,
+        contiguous_energy_bands=contiguous_energy_bands,
+    )
 
     shard_dirs: list[Path] = []
     reused_shards = 0
@@ -689,6 +887,7 @@ def stream_audio_to_feats_u8_shards(
             expected_requested_keys=req_keys,
             n_frames=n_frames,
             contiguous_energy_bands=contiguous_energy_bands,
+            expected_build_config=build_config,
             verify_checksums=verify_checksums,
         )
         if valid_meta is not None:
@@ -754,7 +953,8 @@ def stream_audio_to_feats_u8_shards(
                 return None
 
             s_meta = {
-                "schema_version": "wave3_feats_u8_shard_v1",
+                "schema_version": SHARD_SCHEMA_VERSION,
+                "build_config": build_config,
                 "shard_id": f"shard_{s_idx:04d}",
                 "n_tracks": n_w,
                 "n_requested": len(req_keys),
@@ -800,7 +1000,7 @@ def stream_audio_to_feats_u8_shards(
 
     if todo_indices:
         if nw <= 1:
-            _u8_worker_init(target_sr, contiguous_energy_bands, frontend_backend, run_dsp)
+            _u8_worker_init(target_sr, n_samples, contiguous_energy_bands, frontend_backend, run_dsp)
             try:
                 for s_idx in todo_indices:
                     sd = _run_shard_build(s_idx, (_u8_worker_process_item(it) for it in shard_slices[s_idx]))
@@ -816,7 +1016,7 @@ def stream_audio_to_feats_u8_shards(
                 max_workers=pool_workers,
                 mp_context=spawn_ctx,
                 initializer=_u8_worker_init,
-                initargs=(target_sr, contiguous_energy_bands, frontend_backend, run_dsp),
+                initargs=(target_sr, n_samples, contiguous_energy_bands, frontend_backend, run_dsp),
             ) as ex:
                 for s_idx in todo_indices:
                     sl = shard_slices[s_idx]
@@ -837,6 +1037,7 @@ def stream_audio_to_feats_u8_shards(
             target_sr=target_sr,
             hop_length=hop_length,
             contiguous_energy_bands=contiguous_energy_bands,
+            expected_build_config=build_config,
             verify_checksums=verify_checksums,
             build_s=wall_s,
         )

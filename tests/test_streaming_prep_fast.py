@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+import shutil
 import sqlite3
 import sys
 import tarfile
@@ -455,3 +457,289 @@ def test_streaming_prep_direct_vs_two_pass_throughput_sanity(tmp_path: Path) -> 
         r_dsp = analyze_pcm_dsp(pcm, int(sr), AudioHygieneConfig())
         assert r_dsp["ok"] is True or "dsp_too_short" in r_dsp["reasons"]
     assert (time.perf_counter() - dsp_t0) < 5.0
+
+
+def _write_opus_file(opus_path: Path, dur_s: float, freq: float, *, mono: bool = False) -> None:
+    pcm_48k = _make_stereo_track(sr=48_000, dur_s=dur_s, freq=freq, mono=mono)
+    sf.write(str(opus_path), pcm_48k, 48_000, format="OGG", subtype="OPUS", compression_level=0.7)
+
+
+def test_blocker1_inline_dsp_runs_on_unpadded_short_tracks(tmp_path: Path) -> None:
+    """Blocker 1: inline `run_dsp=True` must reject 3.0s WAV & Opus tracks with `dsp_too_short` (no pre-DSP zero-padding)."""
+    sr = 24_000
+    raw_dir = tmp_path / "short_dsp"
+    raw_dir.mkdir()
+
+    short_pcm = _make_stereo_track(sr=sr, dur_s=3.0, freq=260.0)
+    long_pcm = _make_stereo_track(sr=sr, dur_s=18.0, freq=310.0)
+
+    short_wav = raw_dir / "t01_short_wav.wav"
+    long_wav = raw_dir / "t02_long_wav.wav"
+    sf.write(str(short_wav), short_pcm, sr, subtype="PCM_16")
+    sf.write(str(long_wav), long_pcm, sr, subtype="PCM_16")
+
+    short_opus = raw_dir / "t03_short_opus.opus"
+    _write_opus_file(short_opus, dur_s=3.0, freq=260.0)
+
+    # Standalone DSP reference rejects 3.0s with dsp_too_short
+    ref_dsp = analyze_pcm_dsp(short_pcm, sr, AudioHygieneConfig())
+    assert ref_dsp["ok"] is False and "dsp_too_short" in ref_dsp["reasons"]
+
+    summary = pw3.stream_audio_to_feats_u8_shards(
+        [raw_dir],
+        tmp_path / "out_dsp",
+        tracks_per_shard=4,
+        workers=2,
+        n_samples=360_000,
+        frontend_backend="torch",
+        run_dsp=True,
+    )
+    assert summary["n_written"] == 3
+    assert summary["n_failed"] == 0
+    assert "t01_short_wav" in summary["dsp_dropped"]
+    assert "dsp_too_short" in summary["dsp_dropped"]["t01_short_wav"]
+    assert "t03_short_opus" in summary["dsp_dropped"]
+    assert "dsp_too_short" in summary["dsp_dropped"]["t03_short_opus"]
+    assert "t02_long_wav" not in summary["dsp_dropped"]
+
+
+def test_blocker2_compressed_tar_parity_across_workers(tmp_path: Path) -> None:
+    """Blocker 2: gzipped `.tar` (and `.tar.gz`) must never use raw `os.pread`; workers=1 & workers=4 match uncompressed tar."""
+    wav_paths, uncomp_tar, _ = _write_test_audio_set(tmp_path, n_tracks=4, dur_s=18.0, include_short=False)
+    gz_tar = tmp_path / "compressed_000.tar"
+    with tarfile.open(gz_tar, "w:gz") as tf:
+        for p in wav_paths:
+            tf.add(p, arcname=p.name)
+
+    # 1. clean_wave3_data.scan_audio_shards_dsp: workers=1 vs workers=4 on gzipped .tar (zero corrupt_or_nonfinite!)
+    rep_unc = cw3.scan_audio_shards_dsp([uncomp_tar], workers=2)
+    rep_gz1 = cw3.scan_audio_shards_dsp([gz_tar], workers=1)
+    rep_gz4 = cw3.scan_audio_shards_dsp([gz_tar], workers=4)
+    for rep in (rep_gz1, rep_gz4):
+        assert rep["n_total"] == rep_unc["n_total"] == 4
+        assert rep["n_kept"] == rep_unc["n_kept"]
+        assert rep["dropped_stems"] == rep_unc["dropped_stems"]
+        assert rep["reason_counts"] == rep_unc["reason_counts"]
+        assert rep["errors"] == {}
+
+    # 2. stream_audio_to_feats_u8_shards: workers=1 & workers=4 on gzipped .tar match uncompressed .tar bit-for-bit!
+    s_unc = pw3.stream_audio_to_feats_u8_shards(
+        [uncomp_tar], tmp_path / "u8_unc", tracks_per_shard=2, workers=2, n_samples=24_000, frontend_backend="torch"
+    )
+    ref_dir = Path(s_unc["frontend_cache_dir"])
+    for nw in (1, 4):
+        s_gz = pw3.stream_audio_to_feats_u8_shards(
+            [gz_tar], tmp_path / f"u8_gz_w{nw}", tracks_per_shard=2, workers=nw, n_samples=24_000, frontend_backend="torch"
+        )
+        assert s_gz["n_written"] == 4
+        assert s_gz["n_failed"] == 0
+        got_dir = Path(s_gz["frontend_cache_dir"])
+        for fname in ("frontend_feats_u8.bin", "frontend_scales_f32.bin", "frontend_aux_fp16.bin"):
+            assert (got_dir / fname).read_bytes() == (ref_dir / fname).read_bytes()
+
+
+def test_blocker3_resume_rebuilds_on_incompatible_build_config(tmp_path: Path) -> None:
+    """Blocker 3: resuming with changed backend / run_dsp / int16_roundtrip / max_seconds MUST invalidate and rebuild."""
+    sr = 24_000
+    raw_dir = tmp_path / "cfg_resume"
+    raw_dir.mkdir()
+    sf.write(str(raw_dir / "trk_0000.wav"), _make_stereo_track(sr=sr, dur_s=3.0, freq=220.0), sr, subtype="PCM_16")
+    sf.write(str(raw_dir / "trk_0001.wav"), _make_stereo_track(sr=sr, dur_s=18.0, freq=330.0), sr, subtype="PCM_16")
+
+    out_dir = tmp_path / "u8_cfg_resume"
+    # Build with numpy + run_dsp=False
+    s_np = pw3.stream_audio_to_feats_u8_shards(
+        [raw_dir],
+        out_dir,
+        tracks_per_shard=1,
+        workers=1,
+        n_samples=360_000,
+        frontend_backend="numpy",
+        run_dsp=False,
+        int16_roundtrip=True,
+    )
+    assert s_np["n_shards_built"] == 2
+    assert s_np["dsp_dropped"] == {}
+
+    # Resume with torch + run_dsp=True MUST rebuild both shards and populate dsp_dropped!
+    s_torch = pw3.stream_audio_to_feats_u8_shards(
+        [raw_dir],
+        out_dir,
+        tracks_per_shard=1,
+        workers=1,
+        n_samples=360_000,
+        frontend_backend="torch",
+        run_dsp=True,
+        int16_roundtrip=True,
+    )
+    assert s_torch["n_shards_reused"] == 0
+    assert s_torch["n_shards_built"] == 2
+    assert "trk_0000" in s_torch["dsp_dropped"]
+    assert "dsp_too_short" in s_torch["dsp_dropped"]["trk_0000"]
+
+    # Matches a fresh torch build bit-for-bit
+    s_fresh = pw3.stream_audio_to_feats_u8_shards(
+        [raw_dir],
+        tmp_path / "u8_fresh_torch",
+        tracks_per_shard=1,
+        workers=1,
+        n_samples=360_000,
+        frontend_backend="torch",
+        run_dsp=True,
+        int16_roundtrip=True,
+    )
+    for fname in ("frontend_feats_u8.bin", "frontend_scales_f32.bin", "frontend_aux_fp16.bin"):
+        assert (Path(s_torch["frontend_cache_dir"]) / fname).read_bytes() == (
+            Path(s_fresh["frontend_cache_dir"]) / fname
+        ).read_bytes()
+
+    # Changing max_seconds or int16_roundtrip also invalidates & rebuilds
+    s_maxs = pw3.stream_audio_to_feats_u8_shards(
+        [raw_dir],
+        out_dir,
+        tracks_per_shard=1,
+        workers=1,
+        n_samples=360_000,
+        max_seconds=20.0,
+        frontend_backend="torch",
+        run_dsp=True,
+        int16_roundtrip=True,
+    )
+    assert s_maxs["n_shards_reused"] == 0
+    assert s_maxs["n_shards_built"] == 2
+
+
+def test_blocker4_duplicate_keys_and_malformed_dsp_ckpt_fail_closed(tmp_path: Path) -> None:
+    """Blocker 4: duplicate shard keys & malformed DSP ckpt records fail closed and trigger clean rebuilds."""
+    wav_paths, tar_path, _ = _write_test_audio_set(tmp_path, n_tracks=4, dur_s=18.0, include_short=False)
+    out_dir = tmp_path / "u8_dupe"
+    s1 = pw3.stream_audio_to_feats_u8_shards(
+        [wav_paths[0].parent], out_dir, tracks_per_shard=2, workers=1, n_samples=24_000, frontend_backend="torch"
+    )
+    assert s1["n_shards_built"] == 2
+
+    # 1. Inject duplicate keys into shard_0000's frontend_meta.json (same length/sizes/checksums!)
+    sh0 = out_dir / "u8_shards" / "shard_0000"
+    meta0 = json.loads((sh0 / "frontend_meta.json").read_text(encoding="utf-8"))
+    meta0["keys"] = [meta0["keys"][0], meta0["keys"][0]]
+    meta0["present_keys"] = list(meta0["keys"])
+    (sh0 / "frontend_meta.json").write_text(json.dumps(meta0), encoding="utf-8")
+
+    # Resume must detect duplicate keys inside shard_0000, rebuild shard_0000, and reuse shard_0001
+    s2 = pw3.stream_audio_to_feats_u8_shards(
+        [wav_paths[0].parent], out_dir, tracks_per_shard=2, workers=1, n_samples=24_000, frontend_backend="torch"
+    )
+    assert s2["n_shards_reused"] == 1
+    assert s2["n_shards_built"] == 1
+
+    # 2. Cross-shard duplicate keys in assemble_feats_u8_shards_to_cache raise explicit ValueError (not assert)
+    sh0_dup = out_dir / "u8_shards" / "shard_0000_dup"
+    shutil.copytree(sh0, sh0_dup)
+    bad_cache = tmp_path / "bad_assemble_cache"
+    with pytest.raises(ValueError, match="Duplicate keys"):
+        pw3.assemble_feats_u8_shards_to_cache([sh0, sh0_dup], bad_cache, n_samples=24_000)
+    assert list(bad_cache.glob("*.tmp")) == []
+
+    # 3. Malformed DSP checkpoint records (missing shard/stem/ok/reasons or bad fingerprint) rebuild without KeyError
+    ckpt_dir = tmp_path / "dsp_bad_ckpt"
+    rep_ok = cw3.scan_audio_shards_dsp([tar_path], workers=1, resume=True, checkpoint_dir=ckpt_dir)
+    ckpt_file = ckpt_dir / f"{tar_path.name}.dsp.json"
+    ckpt_data = json.loads(ckpt_file.read_text(encoding="utf-8"))
+
+    for bad_rec in (
+        {"stem": "trk_0000"},  # missing shard, ok, reasons
+        {"shard": tar_path.name, "stem": "trk_0000", "ok": "yes", "reasons": []},  # bad ok type
+        {"shard": tar_path.name, "stem": "trk_0000", "ok": True, "reasons": [], "fingerprint": "not_hex_16_chars"},
+    ):
+        corrupted = dict(ckpt_data)
+        corrupted["records"] = [bad_rec] + list(ckpt_data["records"][1:])
+        ckpt_file.write_text(json.dumps(corrupted), encoding="utf-8")
+        rep_rec = cw3.scan_audio_shards_dsp([tar_path], workers=1, resume=True, checkpoint_dir=ckpt_dir)
+        assert rep_rec["n_resumed_shards"] == 0
+        assert rep_rec["dropped_stems"] == rep_ok["dropped_stems"]
+        assert rep_rec["n_kept"] == rep_ok["n_kept"]
+
+
+def test_blocker5_tar_deterministic_order_filter_and_opus_bit_exact_parity(tmp_path: Path) -> None:
+    """Blocker 5: `.tar` members are sorted + `._`/`__MACOSX` filtered, and `.opus` decodes bit-exact to DiskFrontendMmapCache."""
+    raw_dir = tmp_path / "opus_src"
+    raw_dir.mkdir()
+
+    # Create unsorted stereo + mono + short .opus tracks
+    specs = [
+        ("z_trk", 18.0, 220.0, False),
+        ("a_trk", 18.0, 340.0, True),
+        ("m_trk", 4.0, 440.0, False),
+    ]
+    opus_paths: list[Path] = []
+    for stem, dur, freq, is_mono in specs:
+        o = raw_dir / f"{stem}.opus"
+        _write_opus_file(o, dur_s=dur, freq=freq, mono=is_mono)
+        opus_paths.append(o)
+
+    # Clean tar for DiskFrontendMmapCache golden reference
+    clean_tar = tmp_path / "clean_opus.tar"
+    with tarfile.open(clean_tar, "w") as tf:
+        for o in opus_paths:
+            tf.add(o, arcname=o.name)
+
+    # Unsorted uncompressed .tar WITH AppleDouble/MACOSX junk entries for streaming_prep
+    unsorted_tar = tmp_path / "unsorted_opus.tar"
+    junk_file = tmp_path / "junk.opus"
+    junk_file.write_bytes(b"not valid opus appledouble resource fork")
+    with tarfile.open(unsorted_tar, "w") as tf:
+        for o in opus_paths:  # z_trk, a_trk, m_trk (intentionally unsorted!)
+            tf.add(o, arcname=o.name)
+        tf.add(junk_file, arcname="._a_trk.opus")
+        tf.add(junk_file, arcname="sub/._z_trk.opus")
+        tf.add(junk_file, arcname="__MACOSX/m_trk.opus")
+
+    expected_keys = ["a_trk", "m_trk", "z_trk"]
+    n_samples = 360_000
+
+    # Golden reference: DiskFrontendMmapCache.build_streaming (uses _LibOpusCenterDecoder)
+    ref_dir = tmp_path / "ref_opus_cache"
+    fe = StereoMultiResFrontend(sample_rate=24_000, contiguous_energy_bands=True).eval()
+    ref_cache = w3w.DiskFrontendMmapCache(ref_dir, n_samples=n_samples, target_sr=24_000)
+    ref_meta = ref_cache.build_streaming(
+        tar_sources=[clean_tar],
+        keys=expected_keys,
+        frontend=fe,
+        device=torch.device("cpu"),
+        batch_size=3,
+        num_workers=1,
+        quantize_u8=True,
+    )
+    assert ref_meta["n_written"] == 3
+
+    # Streaming from BOTH unsorted tar AND loose .opus dir must match DiskFrontendMmapCache BIT-FOR-BIT!
+    for label, inp in (("tar", [unsorted_tar]), ("loose_opus", [raw_dir])):
+        out_dir = tmp_path / f"stream_opus_{label}"
+        summary = pw3.stream_audio_to_feats_u8_shards(
+            inp,
+            out_dir,
+            tracks_per_shard=2,
+            workers=2,
+            n_samples=n_samples,
+            contiguous_energy_bands=True,
+            frontend_backend="torch",
+            int16_roundtrip=True,
+        )
+        assert summary["n_inputs"] == 3
+        assert summary["n_written"] == 3
+        assert summary["n_failed"] == 0
+
+        cache_dir = Path(summary["frontend_cache_dir"])
+        loaded = w3w.DiskFrontendMmapCache(cache_dir, n_samples=n_samples, target_sr=24_000)
+        loaded.load_meta()
+        assert loaded.keys == expected_keys, f"[{label}] Expected sorted keys {expected_keys}, got {loaded.keys}"
+
+        for fname in ("frontend_feats_u8.bin", "frontend_scales_f32.bin", "frontend_aux_fp16.bin"):
+            assert (cache_dir / fname).read_bytes() == (ref_dir / fname).read_bytes(), (
+                f"[{label}] Opus bit-exact mismatch on {fname}!"
+            )
+        for k in expected_keys:
+            rf, ra = ref_cache.read_pair_fp16(k)
+            gf, ga = loaded.read_pair_fp16(k)
+            assert torch.equal(rf, gf), f"[{label}] Opus read_pair_fp16 feats mismatch on {k}"
+            assert torch.equal(ra, ga), f"[{label}] Opus read_pair_fp16 aux mismatch on {k}"

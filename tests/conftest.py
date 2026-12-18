@@ -4,7 +4,20 @@
 from __future__ import annotations
 
 import json
+import os
 import time
+
+# Prevent CPU thread oversubscription under bare `pytest -n auto` (e.g. 32 xdist workers x 16 OMP threads).
+# Always override inherited host `OMP_NUM_THREADS` (often 16+) unless explicitly opted out.
+if os.environ.get("PYTEST_XDIST_WORKER") and not os.environ.get("EIGENRHYTHM_KEEP_XDIST_THREADS"):
+    for _var in (
+        "OMP_NUM_THREADS",
+        "MKL_NUM_THREADS",
+        "OPENBLAS_NUM_THREADS",
+        "VECLIB_MAXIMUM_THREADS",
+        "NUMEXPR_NUM_THREADS",
+    ):
+        os.environ[_var] = "1"
 
 import numpy as np
 import pytest
@@ -14,6 +27,20 @@ from eigenrhythm.config import config_from_dict
 from eigenrhythm.db import connect
 
 SR = 24000
+
+
+def pytest_configure(config: pytest.Config) -> None:
+    if os.environ.get("PYTEST_XDIST_WORKER") and not os.environ.get("EIGENRHYTHM_KEEP_XDIST_THREADS"):
+        try:
+            import torch
+
+            torch.set_num_threads(1)
+            try:
+                torch.set_num_interop_threads(1)
+            except RuntimeError:
+                pass
+        except Exception:  # noqa: BLE001
+            pass
 
 
 def _tone(path, freq, seconds=4.0, sr=SR):

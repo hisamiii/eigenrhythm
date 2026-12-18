@@ -129,7 +129,8 @@ def _list_uncompressed_tar_audio_entries(sp: Path) -> list[tuple[str, int, int, 
         return None
     entries: list[tuple[str, int, int, bool]] = []
     try:
-        with tarfile.open(sp, "r") as tf:
+        # Strict `"r:"` rejects compressed tars (gzip/bz2/xz) whose `offset_data` is NOT a raw file offset!
+        with tarfile.open(sp, "r:") as tf:
             for member in tf:
                 if not member.isfile():
                     continue
@@ -139,26 +140,54 @@ def _list_uncompressed_tar_audio_entries(sp: Path) -> list[tuple[str, int, int, 
                     continue
                 stem = str(name.with_suffix(""))
                 entries.append((stem, int(member.offset_data), int(member.size), suf in {".opus", ".ogg"}))
-    except tarfile.ReadError:
+    except (tarfile.ReadError, OSError):
         return None
     return entries
 
 
 def _load_valid_dsp_shard_ckpt(ckpt_path: Path, sp: Path, cfg_dict: dict[str, Any]) -> dict[str, Any] | None:
-    """Return validated shard DSP checkpoint payload, or None if missing/stale/corrupt."""
+    """Return validated shard DSP checkpoint payload, or None if missing/stale/corrupt/malformed."""
     if not ckpt_path.is_file():
         return None
     try:
         data = json.loads(ckpt_path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return None
         if data.get("shard") != sp.name:
             return None
         if int(data.get("shard_size", -1)) != int(sp.stat().st_size):
             return None
         if data.get("config") != cfg_dict:
             return None
+        if not isinstance(data.get("seconds", 0.0), (int, float)):
+            return None
         recs = data.get("records")
         if not isinstance(recs, list) or int(data.get("n_tracks", -1)) != len(recs):
             return None
+        for rec in recs:
+            if not isinstance(rec, dict):
+                return None
+            if rec.get("shard") != sp.name:
+                return None
+            stem = rec.get("stem")
+            if not isinstance(stem, str) or not stem:
+                return None
+            if not isinstance(rec.get("ok"), bool):
+                return None
+            reasons = rec.get("reasons")
+            if not isinstance(reasons, list) or not all(isinstance(r, str) for r in reasons):
+                return None
+            fp = rec.get("fingerprint", "")
+            if not isinstance(fp, str):
+                return None
+            if fp:
+                if len(fp) != 16:
+                    return None
+                int(fp, 16)
+            if "error" in rec and not isinstance(rec["error"], str):
+                return None
+            if "metrics" in rec and not isinstance(rec["metrics"], dict):
+                return None
         return data
     except Exception:  # noqa: BLE001
         return None
