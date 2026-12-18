@@ -187,6 +187,7 @@ def build_rich_encoder_views(
         dyn3 = np.asarray(d["dynamics"], dtype=np.float32)  # (N, 3, 16)
         trj3 = np.asarray(d["trajectory"], dtype=np.float32) if "trajectory" in d.files else None
         me3 = np.asarray(d["mert_emb"], dtype=np.float32) if "mert_emb" in d.files else None
+        c2l3 = np.asarray(d["clap2_l_emb"], dtype=np.float32) if "clap2_l_emb" in d.files else None
         ac_mrl3 = np.asarray(d["acoustic_mrl_emb"], dtype=np.float32) if "acoustic_mrl_emb" in d.files else None
         mx_k = np.asarray(d["stream_mix_k"], dtype=np.float32) if "stream_mix_k" in d.files else None
         st_k_std = np.asarray(d["stream_stems_k_std"], dtype=np.float32) if "stream_stems_k_std" in d.files else None
@@ -215,6 +216,9 @@ def build_rich_encoder_views(
     }
     if me_mean is not None:
         raw_health["mert_emb_raw"] = check_embedding_health(me_mean, raw_loudness=loud, seed=seed)
+    c2l_mean = _l2_norm(c2l3.mean(axis=1), axis=-1) if c2l3 is not None else None
+    if c2l_mean is not None:
+        raw_health["clap2_l_emb_raw"] = check_embedding_health(c2l_mean, raw_loudness=loud, seed=seed)
 
     # Whitened multi-scale audio views + health-guarded loudness removal
     whiteners: dict[str, PCAWhitener] = {}
@@ -362,6 +366,15 @@ def build_rich_encoder_views(
         )
         views["acoustic_mrl_w"] = ac_w
         views["r_acoustic_mrl_w"] = compute_csls_hubness(ac_w, 20)
+
+    if c2l3 is not None and c2l_mean is not None:
+        c2l_s, w_c2l_s, whitened_health["clap2_l_s"] = _whiten_with_health_guard(
+            c2l_mean, raw_loudness=loud, k=min(512, c2l_mean.shape[1]), eps_ratio=0.005, seed=seed + 27
+        )
+        whiteners["clap2_l_s"] = w_c2l_s
+        views["clap2_l_s"] = c2l_s
+        views["r_clap2_l_s"] = compute_csls_hubness(c2l_s, 20)
+        views["clap2_l3_w"] = _whiten_3chunk_with_fitted(c2l3, w_c2l_s)
 
     if cf3 is not None:
         cf3_n = _l2_norm(cf3, axis=-1)

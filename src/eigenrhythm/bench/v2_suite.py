@@ -138,6 +138,7 @@ ACOUSTIC_NON_FORGETTING_HEADS_V2: tuple[str, ...] = (
     "stem_active",
     "mulan_emb",
     "clap2_emb",
+    "clap2_l_emb",
     "mert_emb",
     "acoustic_mrl_emb",
     "dynamics_16",
@@ -575,6 +576,12 @@ def extract_catalog_embeddings_torch(
         if has_acoustic_mrl
         else None
     )
+    has_clap2_l = is_v2 and bool(getattr(model.cfg, "use_clap2_l_head", False))
+    c2l_arr = (
+        np.zeros((n_tracks, n_chunks, int(getattr(model.cfg, "clap2_l_dim", 960))), dtype=out_np_dtype)
+        if has_clap2_l
+        else None
+    )
     mx_arr = np.zeros((n_tracks, n_chunks, int(model.cfg.compact_dim)), dtype=out_np_dtype)
     st_arr = np.zeros((n_tracks, n_chunks, 4, int(model.cfg.compact_dim)), dtype=out_np_dtype)
     sa_arr = np.zeros((n_tracks, n_chunks, 4), dtype=out_np_dtype)
@@ -740,6 +747,7 @@ def extract_catalog_embeddings_torch(
             tj_np = out["trajectory"].detach().cpu().float().numpy()
             me_np = out["mert_emb"].detach().cpu().float().numpy() if (is_v2 and "mert_emb" in out) else None
             ac_mrl_np = out["acoustic_mrl_emb"].detach().cpu().float().numpy() if (has_acoustic_mrl and "acoustic_mrl_emb" in out) else None
+            c2l_np = out["clap2_l_emb"].detach().cpu().float().numpy() if (has_clap2_l and "clap2_l_emb" in out) else None
 
             with np.errstate(over="ignore"):
                 cf_out = cf_np.astype(out_np_dtype)
@@ -747,6 +755,7 @@ def extract_catalog_embeddings_torch(
                 mu_out = mu_np.astype(out_np_dtype)
                 me_out = me_np.astype(out_np_dtype) if (mert_arr is not None and me_np is not None) else None
                 ac_mrl_out = ac_mrl_np.astype(out_np_dtype) if (ac_mrl_arr is not None and ac_mrl_np is not None) else None
+                c2l_out = c2l_np.astype(out_np_dtype) if (c2l_arr is not None and c2l_np is not None) else None
                 mx_out = sc_mean[:, 0].astype(out_np_dtype)
                 st_out = sc_mean[:, 1:].astype(out_np_dtype)
                 sa_out = sa_mean.astype(out_np_dtype)
@@ -776,6 +785,8 @@ def extract_catalog_embeddings_torch(
                 batch_out_heads.append(("mert_emb", me_out))
             if ac_mrl_out is not None:
                 batch_out_heads.append(("acoustic_mrl_emb", ac_mrl_out))
+            if c2l_out is not None:
+                batch_out_heads.append(("clap2_l_emb", c2l_out))
             for head_name, arr_out in batch_out_heads:
                 if not np.isfinite(arr_out).all():
                     bad_bi = np.where(~np.isfinite(arr_out.reshape(len(batch), -1)).all(axis=1))[0]
@@ -795,6 +806,8 @@ def extract_catalog_embeddings_torch(
                     mert_arr[ti, ci] = me_out[bi]
                 if ac_mrl_arr is not None and ac_mrl_out is not None:
                     ac_mrl_arr[ti, ci] = ac_mrl_out[bi]
+                if c2l_arr is not None and c2l_out is not None:
+                    c2l_arr[ti, ci] = c2l_out[bi]
                 mx_arr[ti, ci] = mx_out[bi]
                 st_arr[ti, ci] = st_out[bi]
                 sa_arr[ti, ci] = sa_out[bi]
@@ -850,6 +863,8 @@ def extract_catalog_embeddings_torch(
         payload["mert_emb"] = mert_arr
     if ac_mrl_arr is not None:
         payload["acoustic_mrl_emb"] = ac_mrl_arr
+    if c2l_arr is not None:
+        payload["clap2_l_emb"] = c2l_arr
     for head_name, arr in payload.items():
         if np.issubdtype(arr.dtype, np.floating) and not np.isfinite(arr).all():
             bad_ti = np.where(~np.isfinite(arr.reshape(n_tracks, -1)).all(axis=1))[0]
@@ -949,6 +964,7 @@ def build_encoder_views(
         dyn3 = np.asarray(d["dynamics"], dtype=np.float32)
         has_mert = "mert_emb" in d.files
         me3 = np.asarray(d["mert_emb"], dtype=np.float32) if has_mert else None
+        c2l3 = np.asarray(d["clap2_l_emb"], dtype=np.float32) if "clap2_l_emb" in d.files else None
         ac_mrl3 = np.asarray(d["acoustic_mrl_emb"], dtype=np.float32) if "acoustic_mrl_emb" in d.files else None
         if include_cf and "cf_emb" in d.files:
             cf_raw = np.asarray(d["cf_emb"], dtype=np.float32)
@@ -987,6 +1003,9 @@ def build_encoder_views(
     }
     if me_mean is not None:
         health["mert_emb"] = check_embedding_health(me_mean, raw_loudness=loud, seed=seed)
+    c2l_mean = _l2_norm(c2l3.mean(axis=1), axis=-1) if c2l3 is not None else None
+    if c2l_mean is not None:
+        health["clap2_l_emb"] = check_embedding_health(c2l_mean, raw_loudness=loud, seed=seed)
 
     views: dict[str, np.ndarray] = {
         "mu_s": mu_s,
@@ -2190,7 +2209,7 @@ def check_encoder_neural_health(
     x_dbg = (torch.randn((2, 2, CHUNK_SAMPLES), generator=g, dtype=torch.float32) * 0.1).to(device)
     out_dbg = model(x_dbg, return_teacher=False)
 
-    unit_norm_heads = ("cf_emb", "clap2_emb", "mulan_emb", "mert_emb", "stream_compact", "acoustic_mrl_emb")
+    unit_norm_heads = ("cf_emb", "clap2_emb", "clap2_l_emb", "mulan_emb", "mert_emb", "stream_compact", "acoustic_mrl_emb")
     unnorm_heads = ("stem_active_logits", "dynamics_16", "trajectory")
     loss: torch.Tensor | None = None
     probed_heads: list[str] = []

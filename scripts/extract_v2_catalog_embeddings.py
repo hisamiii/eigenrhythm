@@ -199,6 +199,7 @@ class _ExtractStepModule(nn.Module):
         self.use_bf16 = bool(use_bf16)
         self.amp_dev = str(amp_dev)
         self.has_mrl = bool(getattr(model.cfg, "with_acoustic_mrl_head", False))
+        self.has_clap2_l = bool(getattr(model.cfg, "use_clap2_l_head", False))
 
     def forward(
         self,
@@ -239,6 +240,8 @@ class _ExtractStepModule(nn.Module):
         ]
         if self.has_mrl:
             tensors.append(out["acoustic_mrl_emb"].float())
+        if self.has_clap2_l and "clap2_l_emb" in out:
+            tensors.append(out["clap2_l_emb"].float())
         if self.include_cf and "cf_emb" in out:
             tensors.append(out["cf_emb"].float())
         return tuple(tensors)
@@ -519,6 +522,7 @@ def extract_catalog_embeddings(
         bsz = max(1, int(batch_size))
         temporal_k = int(model.cfg.temporal_k)
         has_mrl = bool(model.cfg.with_acoustic_mrl_head)
+        has_clap2_l = bool(getattr(model.cfg, "use_clap2_l_head", False))
         amp_dev = amp_device_type(dev)
 
         head_specs: list[tuple[str, tuple[int, ...]]] = [
@@ -536,6 +540,8 @@ def extract_catalog_embeddings(
         ]
         if has_mrl:
             head_specs.append(("acoustic_mrl_emb", (n_total, int(model.cfg.acoustic_mrl_dim))))
+        if has_clap2_l:
+            head_specs.append(("clap2_l_emb", (n_total, int(getattr(model.cfg, "clap2_l_dim", 960)))))
         if include_cf:
             head_specs.append(("cf_emb", (n_total, int(model.cfg.cf_dim))))
 

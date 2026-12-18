@@ -71,7 +71,15 @@ def export_v2_fp32_onnx(
     dummy_feats = torch.randn(export_batch, n_channels, n_frames, dtype=torch.float32)
     dummy_aux = torch.randn(export_batch, n_frames, 4, dtype=torch.float32)
 
-    out_names = list(ONNX_V22_OUTPUT_NAMES if getattr(raw_model.cfg, "with_acoustic_mrl_head", False) else ONNX_V2_OUTPUT_NAMES)
+    out_names = (
+        list(raw_model.serving_output_names())
+        if hasattr(raw_model, "serving_output_names")
+        else list(
+            ONNX_V22_OUTPUT_NAMES
+            if getattr(raw_model.cfg, "with_acoustic_mrl_head", False)
+            else ONNX_V2_OUTPUT_NAMES
+        )
+    )
     batch_dim = torch.export.Dim("batch", min=1, max=max(2, int(max_batch)))
     try:
         torch.onnx.export(
@@ -197,7 +205,15 @@ def verify_v2_onnx_parity(
     """Compare PyTorch `forward_serving` vs PocketFFT External-STFT ONNX across noise, silence, and zero-padded audio."""
     raw_model = getattr(model, "_orig_mod", model).eval().cpu()
     cases = {"custom": test_audio} if test_audio is not None else _build_default_parity_audio_cases(chunk_samples)
-    out_names = list(ONNX_V22_OUTPUT_NAMES if getattr(raw_model.cfg, "with_acoustic_mrl_head", False) else ONNX_V2_OUTPUT_NAMES)
+    out_names = (
+        list(raw_model.serving_output_names())
+        if hasattr(raw_model, "serving_output_names")
+        else list(
+            ONNX_V22_OUTPUT_NAMES
+            if getattr(raw_model.cfg, "with_acoustic_mrl_head", False)
+            else ONNX_V2_OUTPUT_NAMES
+        )
+    )
     contiguous_eb = bool(getattr(raw_model.cfg, "contiguous_energy_bands", False))
     sess = _make_ort_session(onnx_path, intra_threads=intra_threads)
 

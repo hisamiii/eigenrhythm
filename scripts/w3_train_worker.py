@@ -96,10 +96,12 @@ from eigenrhythm.encoder_v2.distill import (
     UnwrappedModelEMA,
     build_cosine_scheduler,
     build_stage1_anchor_reference,
+    build_stage1_warmstart_cosine_scheduler,
     build_v2_adamw,
     build_wsd_scheduler,
     compute_active_drop_ratio,
     in_raw_audio_parity_tail,
+    init_stage1_from_checkpoint,
     load_v2_checkpoint,
     save_v2_checkpoint,
     stage1_v2_train_step,
@@ -2164,6 +2166,277 @@ class RollingSlabBatchSampler:
             yield self._next_batch()
 
 
+_CHUNK_SUFFIX_RE = re.compile(r"(?:__|_)(?:c|chunk)(\d+)$", re.IGNORECASE)
+
+
+def parse_track_key_and_chunk_idx(
+    track_id: str,
+    stem: str,
+    *,
+    explicit_chunk_idx: int | None = None,
+    default_chunk_idx: int = 1,
+) -> tuple[str, int]:
+    """Extract canonical `(track_key, chunk_idx)` for multi-chunk pairing and fail-closed sidecar joins."""
+    st = str(stem or "").strip()
+    tid = str(track_id or "").strip()
+    m_st = _CHUNK_SUFFIX_RE.search(st)
+    m_tid = _CHUNK_SUFFIX_RE.search(tid)
+    if explicit_chunk_idx is not None:
+        c_idx = int(explicit_chunk_idx)
+    elif m_st is not None:
+        c_idx = int(m_st.group(1))
+    elif m_tid is not None:
+        c_idx = int(m_tid.group(1))
+    else:
+        c_idx = int(default_chunk_idx)
+    if tid:
+        base_tid = _CHUNK_SUFFIX_RE.sub("", tid) if m_tid is not None else tid
+        tkey = base_tid or tid
+    else:
+        tkey = _CHUNK_SUFFIX_RE.sub("", st) if m_st is not None else st
+    return tkey, c_idx
+
+
+class PairedChunkStage1BatchSampler:
+    """Static-shape 2-chunk-per-track Stage-1 batch sampler (`#626`, `F4`).
+
+    For even batch size `B = 2 * P`, each batch packs `P` tracks x 2 chunks `[t0_a, t0_b, t1_a, t1_b, ...]`:
+      - Tracks with >= 2 chunks emit 2 distinct chunk positions `(pos_a, pos_b)`.
+      - Tracks with only 1 chunk emit `(pos_a, pos_a)` so shapes stay 100% static; downstream
+        `collate_stage1_paired_chunks` marks `pair_valid[k] = False` and masks `same_track_mask`.
+    Supports both full-dataset non-slab sampling and `RollingRamSlabPool` active-slab sampling.
+    """
+
+    def __init__(
+        self,
+        track_keys: Sequence[str],
+        batch_size: int,
+        *,
+        wave4_mask: np.ndarray | None = None,
+        wave4_upsample_factor: float = 1.0,
+        pool: RollingRamSlabPool | None = None,
+        batches_per_epoch: int | None = None,
+        seed: int = 7,
+    ):
+        bs = int(batch_size)
+        if bs < 2 or (bs % 2) != 0:
+            raise ValueError(f"PairedChunkStage1BatchSampler requires even batch_size >= 2, got {batch_size}")
+        self.batch_size = bs
+        self.n_pairs = bs // 2
+        self.n_items = len(track_keys)
+        if self.n_items <= 0:
+            raise ValueError("PairedChunkStage1BatchSampler requires non-empty track_keys")
+        self.pool = pool
+        self.wave4_upsample_factor = float(wave4_upsample_factor)
+        self._wave4_mask: np.ndarray | None = (
+            np.asarray(wave4_mask, dtype=bool).copy() if wave4_mask is not None else None
+        )
+        if self._wave4_mask is not None and self._wave4_mask.shape != (self.n_items,):
+            raise ValueError(f"wave4_mask shape {self._wave4_mask.shape} must match n_items={self.n_items}")
+
+        # Group dataset positions by canonical track_key (preserving deterministic insertion order)
+        groups: dict[str, list[int]] = {}
+        for pos, tk in enumerate(track_keys):
+            groups.setdefault(str(tk), []).append(pos)
+        self._group_keys: list[str] = list(groups.keys())
+        self._group_positions: list[list[int]] = [groups[k] for k in self._group_keys]
+        self._n_groups = len(self._group_positions)
+        self._group_wave4_mask: np.ndarray | None = (
+            np.asarray(
+                [any(bool(self._wave4_mask[p]) for p in pos_list) for pos_list in self._group_positions],
+                dtype=bool,
+            )
+            if self._wave4_mask is not None
+            else None
+        )
+        self._pos_to_group: np.ndarray = np.empty(self.n_items, dtype=np.int64)
+        for gid, pos_list in enumerate(self._group_positions):
+            for p in pos_list:
+                self._pos_to_group[p] = gid
+
+        self._state_lock = threading.RLock()
+        self._rng = np.random.default_rng(int(seed))
+        self._deck_version: int = -1
+        self._deck: np.ndarray = np.empty(0, dtype=np.int64)
+        self._cursor: int = 0
+        self._active_group_positions: dict[int, list[int]] | None = None
+
+        deck_est = int(
+            self._n_groups
+            + (
+                round((self.wave4_upsample_factor - 1.0) * float(self._group_wave4_mask.sum()))
+                if (self._group_wave4_mask is not None and self.wave4_upsample_factor > 1.0)
+                else 0
+            )
+        )
+        self.batches_per_epoch = (
+            max(1, int(batches_per_epoch))
+            if batches_per_epoch is not None
+            else max(1, deck_est // self.n_pairs)
+        )
+
+    @property
+    def n_multi_chunk_tracks(self) -> int:
+        return sum(1 for ps in self._group_positions if len(ps) >= 2)
+
+    @property
+    def n_single_chunk_tracks(self) -> int:
+        return sum(1 for ps in self._group_positions if len(ps) == 1)
+
+    def _refill_deck(self, active_ver: int, active_gids: np.ndarray) -> None:
+        if len(active_gids) <= 0:
+            raise RuntimeError("PairedChunkStage1BatchSampler has 0 active tracks")
+        if self._group_wave4_mask is not None and self.wave4_upsample_factor > 1.0 + 1e-9:
+            self._deck = build_wave4_upsampled_deck(
+                active_gids,
+                self._group_wave4_mask[active_gids],
+                self.wave4_upsample_factor,
+                rng=self._rng,
+            )
+        else:
+            perm = self._rng.permutation(len(active_gids))
+            self._deck = active_gids[perm]
+        self._cursor = 0
+        self._deck_version = int(active_ver)
+
+    def _resolve_active(self) -> tuple[int, np.ndarray, dict[int, list[int]] | None]:
+        if self.pool is None:
+            return 0, np.arange(self._n_groups, dtype=np.int64), None
+        active_ver, active_pos = self.pool.active_positions_snapshot()
+        if active_ver == self._deck_version and self._active_group_positions is not None:
+            return active_ver, np.fromiter(self._active_group_positions.keys(), dtype=np.int64), self._active_group_positions
+        grp_map: dict[int, list[int]] = {}
+        for p in active_pos.tolist():
+            gid = int(self._pos_to_group[p])
+            grp_map.setdefault(gid, []).append(int(p))
+        self._active_group_positions = grp_map
+        return active_ver, np.fromiter(grp_map.keys(), dtype=np.int64), grp_map
+
+    def _draw_group_ids(self, active_ver: int, active_gids: np.ndarray) -> list[int]:
+        p_need = self.n_pairs
+        if self._deck_version != active_ver or len(self._deck) == 0:
+            self._refill_deck(active_ver, active_gids)
+        if p_need > len(self._deck):
+            out: list[int] = []
+            while len(out) < p_need:
+                if self._cursor >= len(self._deck):
+                    self._refill_deck(active_ver, active_gids)
+                take = min(p_need - len(out), len(self._deck) - self._cursor)
+                out.extend(self._deck[self._cursor : self._cursor + take].tolist())
+                self._cursor += take
+            return out
+        if self._cursor + p_need <= len(self._deck):
+            gids = self._deck[self._cursor : self._cursor + p_need].tolist()
+            self._cursor += p_need
+            return gids
+        rem = self._deck[self._cursor :]
+        rem_set = set(rem.tolist())
+        self._refill_deck(active_ver, active_gids)
+        need = p_need - len(rem)
+        if need <= 0:
+            return rem[:p_need].tolist()
+        if rem_set and p_need <= len(active_gids):
+            keep_mask = np.fromiter((int(x) not in rem_set for x in self._deck), dtype=bool, count=len(self._deck))
+            self._deck = np.concatenate([self._deck[keep_mask], self._deck[~keep_mask]])
+        head = self._deck[:need]
+        self._cursor = need
+        return np.concatenate([rem, head]).tolist()
+
+    def _next_batch(self) -> list[int]:
+        with self._state_lock:
+            active_ver, active_gids, active_map = self._resolve_active()
+            gids = self._draw_group_ids(active_ver, active_gids)
+            batch: list[int] = []
+            for gid in gids:
+                pos_list = active_map[gid] if active_map is not None else self._group_positions[gid]
+                if len(pos_list) >= 2:
+                    i_a = int(self._rng.integers(0, len(pos_list)))
+                    i_b = int(self._rng.integers(0, len(pos_list) - 1))
+                    if i_b >= i_a:
+                        i_b += 1
+                    batch.append(int(pos_list[i_a]))
+                    batch.append(int(pos_list[i_b]))
+                else:
+                    p0 = int(pos_list[0])
+                    batch.append(p0)
+                    batch.append(p0)
+            return batch
+
+    def snapshot_lightweight(self) -> dict[str, Any]:
+        with self._state_lock:
+            return {
+                "rng_state": RollingSlabBatchSampler._clone_rng_state(self._rng.bit_generator.state),
+                "deck_version": int(self._deck_version),
+                "deck_ref": self._deck,
+                "cursor": int(self._cursor),
+            }
+
+    def restore_lightweight(self, snap: dict[str, Any] | None) -> None:
+        if not snap:
+            return
+        with self._state_lock:
+            if "rng_state" in snap:
+                self._rng.bit_generator.state = RollingSlabBatchSampler._clone_rng_state(snap["rng_state"])
+            self._deck_version = int(snap.get("deck_version", -1))
+            deck_ref = snap.get("deck_ref")
+            if deck_ref is not None:
+                self._deck = np.asarray(deck_ref, dtype=np.int64)
+            self._cursor = int(snap.get("cursor", 0))
+
+    @classmethod
+    def materialize_state_dict(cls, snap: dict[str, Any]) -> dict[str, Any]:
+        deck_ref = snap.get("deck_ref")
+        return {
+            "rng_state": RollingSlabBatchSampler._clone_rng_state(snap["rng_state"]),
+            "deck_version": int(snap.get("deck_version", -1)),
+            "deck": deck_ref.tolist() if isinstance(deck_ref, np.ndarray) else list(snap.get("deck", [])),
+            "cursor": int(snap["cursor"]),
+        }
+
+    def state_dict(self) -> dict[str, Any]:
+        with self._state_lock:
+            return {
+                "rng_state": RollingSlabBatchSampler._clone_rng_state(self._rng.bit_generator.state),
+                "deck_version": int(self._deck_version),
+                "deck": self._deck.tolist(),
+                "cursor": int(self._cursor),
+            }
+
+    def load_state_dict(self, state: dict[str, Any] | None) -> None:
+        if not state:
+            return
+        with self._state_lock:
+            if "rng_state" in state:
+                self._rng.bit_generator.state = RollingSlabBatchSampler._clone_rng_state(state["rng_state"])
+            self._deck_version = int(state.get("deck_version", -1))
+            deck_l = state.get("deck")
+            if deck_l is not None:
+                self._deck = np.asarray(deck_l, dtype=np.int64)
+            self._cursor = int(state.get("cursor", 0))
+
+    def __len__(self) -> int:
+        return self.batches_per_epoch
+
+    def __iter__(self) -> Iterator[list[int]]:
+        for _ in range(self.batches_per_epoch):
+            yield self._next_batch()
+
+
+def collate_stage1_paired_chunks(batch: list[tuple[Any, dict[str, torch.Tensor]]]) -> tuple[Any, dict[str, torch.Tensor]]:
+    """Static-shape collate wrapper adding `pair_valid (B//2,)` and `same_track_mask (B, B)` to targets."""
+    from torch.utils.data._utils.collate import default_collate
+
+    x_batch, tgt_batch = default_collate(batch)
+    gids = tgt_batch.pop("_pair_track_group_id").to(dtype=torch.int64)
+    pids = tgt_batch.pop("_pair_chunk_pos_id").to(dtype=torch.int64)
+    B = int(gids.shape[0])
+    if B < 2 or (B % 2) != 0:
+        raise ValueError(f"collate_stage1_paired_chunks requires even batch size >= 2, got B={B}")
+    tgt_batch["same_track_mask"] = gids.unsqueeze(1) == gids.unsqueeze(0)
+    tgt_batch["pair_valid"] = (gids[0::2] == gids[1::2]) & (pids[0::2] != pids[1::2])
+    return x_batch, tgt_batch
+
+
 class ShmOpusCache:
     """Low-RAM indexed audio store over NVMe `.tar` shards + optional `DiskFrontendMmapCache` / `DiskPcmMmapCache`.
 
@@ -3815,6 +4088,7 @@ class Stage1Wave3Dataset(Dataset):
         seed: int = 7,
         ram_slab_pool: RollingRamSlabPool | None = None,
         defer_u8_dequant: bool = False,
+        emit_pair_metadata: bool = False,
     ):
         if random_crop:
             raise ValueError(
@@ -3827,6 +4101,17 @@ class Stage1Wave3Dataset(Dataset):
         self.shard_index = shard_index
         self.indices = [int(i) for i in indices]
         self.stems = [shard_index.stems[i] for i in self.indices]
+        self.track_keys = [
+            parse_track_key_and_chunk_idx(shard_index.track_ids[i], shard_index.stems[i])[0]
+            for i in self.indices
+        ]
+        self._emit_pair_metadata: bool = bool(emit_pair_metadata)
+        _tk_to_gid: dict[str, int] = {}
+        self._track_group_ids: list[int] = []
+        for tk in self.track_keys:
+            if tk not in _tk_to_gid:
+                _tk_to_gid[tk] = len(_tk_to_gid)
+            self._track_group_ids.append(_tk_to_gid[tk])
         self._ram_slab_pool: RollingRamSlabPool | None = ram_slab_pool
         self._defer_u8_dequant: bool = bool(defer_u8_dequant)
         self._ram_slab_fallback_reads: int = 0
@@ -3989,6 +4274,9 @@ class Stage1Wave3Dataset(Dataset):
         shard_i = self.indices[pos_i]
         stem = self.stems[pos_i]
         targets = self.shard_index.fetch_item_tensors(shard_i)
+        if self._emit_pair_metadata:
+            targets["_pair_track_group_id"] = torch.tensor(self._track_group_ids[pos_i], dtype=torch.int64)
+            targets["_pair_chunk_pos_id"] = torch.tensor(pos_i, dtype=torch.int64)
         if self._ram_slab_pool is not None:
             if self._defer_u8_dequant and self._ram_slab_pool.use_u8:
                 res_u8 = self._ram_slab_pool.read_resident_u8(pos_i)
@@ -4251,6 +4539,7 @@ def build_async_dataloader(
     seed: int = 7,
     device: torch.device = torch.device("cpu"),
     batch_sampler: Any | None = None,
+    collate_fn: Any | None = None,
 ) -> DataLoader:
     """Build a persistent multi-process `DataLoader` with pinned memory & per-worker seeded RNG."""
     nw = max(0, int(num_workers))
@@ -4262,6 +4551,8 @@ def build_async_dataloader(
         "worker_init_fn": make_worker_init_fn(seed) if nw > 0 else None,
         "generator": gen,
     }
+    if collate_fn is not None:
+        kwargs["collate_fn"] = collate_fn
     if batch_sampler is not None:
         kwargs["batch_sampler"] = batch_sampler
     else:
@@ -4830,6 +5121,7 @@ def fit_stage1_teacher_whitener(
         "mulan": "valid_mulan",
         "clap2_mid": "valid_clap2",
         "clap2": "valid_clap2",
+        "clap2_l": "valid_clap2_l",
         "mert_ep_alf": "valid_mert",
         "mert_groups": "valid_mert",
         "omar_mix_k": "valid_omar_mix",
@@ -4998,7 +5290,13 @@ def _is_loudness_normalized_pack(
 class Wave3TeacherShardIndex:
     """Memory-efficient loader over compact `fp16` `teacher_shard_*.npz` files (single or multi-pack dirs)."""
 
-    def __init__(self, shard_dir: str | Path | Sequence[str | Path]):
+    def __init__(
+        self,
+        shard_dir: str | Path | Sequence[str | Path],
+        *,
+        clap2_l_sidecar_dirs: str | Path | Sequence[str | Path] | None = None,
+        require_full_clap2_l_coverage: bool = False,
+    ):
         if isinstance(shard_dir, (str, Path)):
             dirs = [Path(shard_dir)]
         else:
@@ -5025,10 +5323,14 @@ class Wave3TeacherShardIndex:
                     meta_obj = None
             self._shard_metas.append(meta_obj)
         self.array_keys: list[str] = [
-            k for k in self._shards[0].keys() if k not in ("track_ids", "stems", "packs", "loudness_norm_mask")
+            k
+            for k in self._shards[0].keys()
+            if k not in ("track_ids", "stems", "packs", "loudness_norm_mask", "chunk_idx")
         ]
         self.stems: list[str] = []
         self.track_ids: list[str] = []
+        self.track_keys: list[str] = []
+        self.chunk_indices: list[int] = []
         self.packs: list[str] = []
         norm_flags: list[bool] = []
         wave4_flags: list[bool] = []
@@ -5039,6 +5341,7 @@ class Wave3TeacherShardIndex:
             n = len(sd["stems"])
             s_packs = sd.get("packs")
             s_norm = sd.get("loudness_norm_mask")
+            s_cidx = sd.get("chunk_idx")
             s_meta = self._shard_metas[s_idx]
             s_path = self.shard_paths[s_idx]
             for local_i in range(n):
@@ -5049,7 +5352,12 @@ class Wave3TeacherShardIndex:
                 seen_stems.add(st)
                 self._offsets.append((s_idx, local_i))
                 self.stems.append(st)
-                self.track_ids.append(str(sd["track_ids"][local_i]))
+                tid = str(sd["track_ids"][local_i])
+                self.track_ids.append(tid)
+                explicit_ci = int(s_cidx[local_i]) if s_cidx is not None else None
+                tkey, ci = parse_track_key_and_chunk_idx(tid, st, explicit_chunk_idx=explicit_ci)
+                self.track_keys.append(tkey)
+                self.chunk_indices.append(ci)
                 pack_str = str(s_packs[local_i]) if s_packs is not None else ""
                 self.packs.append(pack_str)
                 if s_norm is not None:
@@ -5060,6 +5368,166 @@ class Wave3TeacherShardIndex:
                 wave4_flags.append(_is_wave4_pack(pack_str, shard_path=s_path))
         self.loudness_norm_mask: np.ndarray = np.asarray(norm_flags, dtype=np.bool_)
         self.wave4_mask: np.ndarray = np.asarray(wave4_flags, dtype=np.bool_)
+        self._sidecar_clap2_l: np.ndarray | None = None
+        self._sidecar_valid_clap2_l: np.ndarray | None = None
+        self.clap2_l_sidecar_stats: dict[str, Any] = {}
+        if clap2_l_sidecar_dirs is not None:
+            self.attach_clap2_l_sidecars(
+                clap2_l_sidecar_dirs,
+                require_full_coverage=bool(require_full_clap2_l_coverage),
+            )
+
+    def attach_clap2_l_sidecars(
+        self,
+        sidecar_dirs: str | Path | Sequence[str | Path],
+        *,
+        expected_dim: int = 960,
+        require_full_coverage: bool = False,
+    ) -> dict[str, Any]:
+        """Attach optional sidecar `clap2_l` `.npz` shards with fail-closed `(track_key, chunk_idx)` alignment."""
+        if isinstance(sidecar_dirs, (str, Path)):
+            sdirs = [Path(sidecar_dirs)]
+        else:
+            sdirs = [Path(d) for d in sidecar_dirs if str(d).strip()]
+        if not sdirs:
+            return {"attached": False, "n_matched": 0, "n_total": len(self)}
+        files: list[Path] = []
+        for d in sdirs:
+            if d.is_file() and d.suffix == ".npz":
+                files.append(d)
+            elif d.is_dir():
+                found = sorted(d.glob("clap2_l_shard_*.npz")) or sorted(d.glob("*.npz"))
+                if not found:
+                    raise FileNotFoundError(f"No clap2_l sidecar .npz files found in {d}")
+                files.extend(found)
+            else:
+                raise FileNotFoundError(f"clap2_l sidecar path does not exist: {d}")
+
+        # Build fail-closed lookup table keyed by exact `(track_key, chunk_idx)`
+        by_key: dict[tuple[str, int], tuple[np.ndarray, bool]] = {}
+        stem_to_main_key = {
+            st: (tk, ci) for st, tk, ci in zip(self.stems, self.track_keys, self.chunk_indices)
+        }
+        dim_seen: int | None = None
+        n_sidecar_rows = 0
+        for fp in files:
+            with np.load(fp, allow_pickle=False) as d:
+                if "clap2_l" not in d.files:
+                    raise ValueError(f"clap2_l sidecar {fp} missing required 'clap2_l' array (keys={d.files})")
+                emb = np.asarray(d["clap2_l"])
+                if emb.ndim != 2 or emb.shape[1] != int(expected_dim):
+                    raise ValueError(
+                        f"clap2_l sidecar {fp} expected shape (N, {expected_dim}), got {tuple(emb.shape)}"
+                    )
+                if dim_seen is None:
+                    dim_seen = int(emb.shape[1])
+                elif int(emb.shape[1]) != dim_seen:
+                    raise ValueError(f"clap2_l sidecar {fp} dim {emb.shape[1]} != prior {dim_seen}")
+                n_rows = int(emb.shape[0])
+                n_sidecar_rows += n_rows
+
+                if "track_key" in d.files:
+                    raw_tks = [str(x) for x in d["track_key"]]
+                elif "track_ids" in d.files:
+                    raw_tks = [str(x) for x in d["track_ids"]]
+                elif "stems" in d.files:
+                    raw_tks = [parse_track_key_and_chunk_idx("", str(x))[0] for x in d["stems"]]
+                else:
+                    raise ValueError(
+                        f"clap2_l sidecar {fp} missing alignment key array ('track_key', 'track_ids', or 'stems')"
+                    )
+                if len(raw_tks) != n_rows:
+                    raise ValueError(f"clap2_l sidecar {fp} key length {len(raw_tks)} != clap2_l rows {n_rows}")
+
+                raw_stems = [str(x) for x in d["stems"]] if "stems" in d.files else None
+                if raw_stems is not None and len(raw_stems) != n_rows:
+                    raise ValueError(f"clap2_l sidecar {fp} stems length {len(raw_stems)} != clap2_l rows {n_rows}")
+
+                if "chunk_idx" in d.files:
+                    raw_cidx = np.asarray(d["chunk_idx"], dtype=np.int64)
+                    if raw_cidx.shape != (n_rows,):
+                        raise ValueError(f"clap2_l sidecar {fp} chunk_idx shape {raw_cidx.shape} != ({n_rows},)")
+                    cidx_list = [int(c) for c in raw_cidx]
+                elif raw_stems is not None:
+                    cidx_list = [parse_track_key_and_chunk_idx(tk, st)[1] for tk, st in zip(raw_tks, raw_stems)]
+                else:
+                    raise ValueError(
+                        f"clap2_l sidecar {fp} missing 'chunk_idx' (and no 'stems' fallback): refusing unaligned join"
+                    )
+
+                if "valid_clap2_l" in d.files:
+                    raw_valid = np.asarray(d["valid_clap2_l"], dtype=np.bool_)
+                    if raw_valid.shape != (n_rows,):
+                        raise ValueError(f"clap2_l sidecar {fp} valid_clap2_l shape {raw_valid.shape} != ({n_rows},)")
+                else:
+                    e32 = emb.astype(np.float32, copy=False)
+                    fin = np.isfinite(e32).all(axis=1)
+                    safe = np.where(np.isfinite(e32), e32, 0.0)
+                    raw_valid = fin & (np.linalg.norm(safe, axis=1) > 1e-6)
+
+                for i in range(n_rows):
+                    tk_i, ci_i = parse_track_key_and_chunk_idx(
+                        raw_tks[i],
+                        raw_stems[i] if raw_stems is not None else "",
+                        explicit_chunk_idx=cidx_list[i],
+                    )
+                    if raw_stems is not None and raw_stems[i] in stem_to_main_key:
+                        exp_tk, exp_ci = stem_to_main_key[raw_stems[i]]
+                        if (tk_i, ci_i) != (exp_tk, exp_ci):
+                            raise ValueError(
+                                f"clap2_l sidecar {fp} row {i} stem={raw_stems[i]!r} mismatch: "
+                                f"sidecar ({tk_i!r}, {ci_i}) != main shard ({exp_tk!r}, {exp_ci})"
+                            )
+                    k_pair = (tk_i, ci_i)
+                    if k_pair in by_key:
+                        raise ValueError(
+                            f"clap2_l sidecar {fp} contains duplicate (track_key, chunk_idx)={k_pair!r}"
+                        )
+                    by_key[k_pair] = (np.asarray(emb[i], dtype=np.float16).copy(), bool(raw_valid[i]))
+
+        assert dim_seen is not None
+        n_total = len(self)
+        aligned_emb = np.zeros((n_total, dim_seen), dtype=np.float16)
+        aligned_valid = np.zeros((n_total,), dtype=np.bool_)
+        n_matched = 0
+        missing_examples: list[tuple[str, int]] = []
+        for idx_i in range(n_total):
+            k_pair = (self.track_keys[idx_i], self.chunk_indices[idx_i])
+            hit = by_key.get(k_pair)
+            if hit is not None:
+                aligned_emb[idx_i] = hit[0]
+                aligned_valid[idx_i] = hit[1]
+                n_matched += 1
+            elif len(missing_examples) < 5:
+                missing_examples.append(k_pair)
+
+        if n_matched == 0:
+            raise ValueError(
+                f"clap2_l sidecar alignment failed closed: 0/{n_total} rows matched by (track_key, chunk_idx) "
+                f"(sidecar_rows={n_sidecar_rows}, sample_missing={missing_examples[:3]})"
+            )
+        if require_full_coverage and n_matched < n_total:
+            raise ValueError(
+                f"clap2_l sidecar incomplete coverage: matched {n_matched}/{n_total} rows "
+                f"(sample_missing={missing_examples[:5]})"
+            )
+
+        self._sidecar_clap2_l = aligned_emb
+        self._sidecar_valid_clap2_l = aligned_valid
+        for k_add in ("clap2_l", "valid_clap2_l"):
+            if k_add not in self.array_keys:
+                self.array_keys.append(k_add)
+        stats = {
+            "attached": True,
+            "n_files": len(files),
+            "n_sidecar_rows": int(n_sidecar_rows),
+            "n_matched": int(n_matched),
+            "n_valid": int(aligned_valid.sum()),
+            "n_total": int(n_total),
+            "dim": int(dim_seen),
+        }
+        self.clap2_l_sidecar_stats = stats
+        return stats
 
     def __len__(self) -> int:
         return len(self._offsets)
@@ -5084,6 +5552,12 @@ class Wave3TeacherShardIndex:
             return self.get_loudness_norm_mask(indices)
         if key == "packs":
             return np.asarray([self.packs[int(i)] for i in indices], dtype="U32")
+        if key == "clap2_l" and self._sidecar_clap2_l is not None:
+            idx_arr = np.asarray(indices, dtype=np.int64)
+            return self._sidecar_clap2_l[idx_arr].copy()
+        if key == "valid_clap2_l" and self._sidecar_valid_clap2_l is not None:
+            idx_arr = np.asarray(indices, dtype=np.int64)
+            return self._sidecar_valid_clap2_l[idx_arr].copy()
         arrs = [self._shards[self._offsets[int(i)][0]][key][self._offsets[int(i)][1]] for i in indices]
         return np.stack(arrs, axis=0)
 
@@ -5094,6 +5568,12 @@ class Wave3TeacherShardIndex:
         sd = self._shards[s_idx]
         out: dict[str, torch.Tensor] = {}
         for k in self.array_keys:
+            if k == "clap2_l" and self._sidecar_clap2_l is not None:
+                out[k] = torch.from_numpy(np.array(self._sidecar_clap2_l[idx_i], dtype=np.float32, copy=True))
+                continue
+            if k == "valid_clap2_l" and self._sidecar_valid_clap2_l is not None:
+                out[k] = torch.tensor(bool(self._sidecar_valid_clap2_l[idx_i]), dtype=torch.bool)
+                continue
             v = sd[k][local_i]
             if v.dtype == np.bool_:
                 out[k] = torch.from_numpy(np.array(v, dtype=np.bool_, copy=True))
@@ -5106,6 +5586,14 @@ class Wave3TeacherShardIndex:
         idx_list = [int(i) for i in indices]
         out: dict[str, torch.Tensor] = {}
         for k in self.array_keys:
+            if k == "clap2_l" and self._sidecar_clap2_l is not None:
+                arr = self._sidecar_clap2_l[idx_list].astype(np.float32, copy=True)
+                out[k] = torch.from_numpy(arr).to(device=device, non_blocking=True)
+                continue
+            if k == "valid_clap2_l" and self._sidecar_valid_clap2_l is not None:
+                arr_v = self._sidecar_valid_clap2_l[idx_list].copy()
+                out[k] = torch.from_numpy(arr_v).to(device=device, dtype=torch.bool, non_blocking=True)
+                continue
             arrs = [self._shards[self._offsets[i][0]][k][self._offsets[i][1]] for i in idx_list]
             stacked = np.stack(arrs, axis=0)
             if stacked.dtype == np.bool_:
@@ -6416,6 +6904,28 @@ class TrainV2Config:
     stage1_rel_cos_weight: float = 0.0
     stage1_rel_cos_loss_type: str = "mse"
     wave4_upsample_factor: float = 1.0
+    # ---- `#626` Stage-1 geometry polish + 960-d clap2_l head + 2-chunk paired sampling (default off/0.0!) ----
+    use_clap2_l_head: bool | None = None
+    clap2_l_dim: int = 960
+    clap2_l_sidecar_dirs: tuple[str, ...] = ()
+    require_full_clap2_l_coverage: bool = False
+    stage1_w_clap2_l: float = 0.0
+    stage1_min_eff_weight_clap2_l: float | None = None
+    stage1_log_var_hi_clap2_l: float | None = None
+    stage1_koleo_weight: float = 0.0
+    stage1_koleo_heads: tuple[str, ...] = ("mulan", "clap2", "clap2_l", "mert")
+    stage1_rel_kl_weight: float = 0.0
+    stage1_rel_kl_temp: float = 0.1
+    stage1_cross_head_cov_weight: float = 0.0
+    stage1_vicreg_var_weight: float = 0.0
+    stage1_vicreg_var_gamma: float = 1.0
+    stage1_chunks_per_track: int = 1
+    stage1_chunk_consistency_weight: float = 0.0
+    stage1_chunk_consistency_heads: tuple[str, ...] = ("mulan", "clap2", "clap2_l")
+    init_from_stage1: str | None = None
+    init_from_stage1_use_ema: bool = True
+    new_head_lr_mult: float = 1.0
+    warmstart_freeze_trunk_steps: int = 0
     # ---- `v2.3.1` Stage-2 scaled CF & hybrid loss upgrades (all default to legacy v2.3 values!) ----
     cf_dim: int | None = None
     mrl_dims: tuple[int, ...] | None = None
@@ -6490,7 +7000,7 @@ class TrainV2Config:
         if self.arch_preset is not None:
             ap = str(self.arch_preset).strip().lower() or None
             self.arch_preset = ap
-            if ap in ("v2.3-w4-wide", "v2.3.1-w4-wide") and self.version == "v2.1":
+            if ap in ("v2.3-w4-wide", "v2.3.1-w4-wide", "v2.3.1-polish") and self.version == "v2.1":
                 raise ValueError(
                     f"Incompatible config: --version v2.1 cannot be combined with --arch-preset {ap} "
                     "(v2.1 disables ZCA whitening, loudness PC removal, and v2.2+ input aug). "
@@ -6507,7 +7017,9 @@ class TrainV2Config:
                     "Omit --version or pass --version v2.1."
                 )
         if self.hf_ckpt_prefix is None:
-            if self.version == "v2.3.1" or self.arch_preset == "v2.3.1-w4-wide":
+            if self.arch_preset == "v2.3.1-polish":
+                self.hf_ckpt_prefix = "wave4_v231_polish_checkpoints"
+            elif self.version == "v2.3.1" or self.arch_preset == "v2.3.1-w4-wide":
                 self.hf_ckpt_prefix = "wave4_v231_checkpoints"
             elif self.version == "v2.3" or self.arch_preset == "v2.3-w4-wide":
                 self.hf_ckpt_prefix = "wave4_v23_checkpoints"
@@ -6547,6 +7059,29 @@ class TrainV2Config:
             raise ValueError(f"wave4_upsample_factor must be finite and >= 1.0, got {self.wave4_upsample_factor}")
         if float(self.stage1_rel_cos_weight) < 0.0 or not math.isfinite(float(self.stage1_rel_cos_weight)):
             raise ValueError(f"stage1_rel_cos_weight must be finite and >= 0.0, got {self.stage1_rel_cos_weight}")
+        if int(self.stage1_chunks_per_track) not in (1, 2):
+            raise ValueError(f"stage1_chunks_per_track must be 1 or 2, got {self.stage1_chunks_per_track}")
+        if self.resume_from and self.init_from_stage1:
+            raise ValueError("Cannot combine --resume-from and --init-from-stage1 simultaneously")
+        if not math.isfinite(float(self.new_head_lr_mult)) or float(self.new_head_lr_mult) <= 0.0:
+            raise ValueError(f"new_head_lr_mult must be finite and > 0.0, got {self.new_head_lr_mult}")
+        if int(self.warmstart_freeze_trunk_steps) < 0:
+            raise ValueError(f"warmstart_freeze_trunk_steps must be >= 0, got {self.warmstart_freeze_trunk_steps}")
+        for _w_attr in (
+            "stage1_w_clap2_l",
+            "stage1_koleo_weight",
+            "stage1_rel_kl_weight",
+            "stage1_cross_head_cov_weight",
+            "stage1_vicreg_var_weight",
+            "stage1_chunk_consistency_weight",
+        ):
+            _wv = float(getattr(self, _w_attr))
+            if not math.isfinite(_wv) or _wv < 0.0:
+                raise ValueError(f"{_w_attr} must be finite and >= 0.0, got {_wv}")
+        if not math.isfinite(float(self.stage1_rel_kl_temp)) or float(self.stage1_rel_kl_temp) <= 0.0:
+            raise ValueError(f"stage1_rel_kl_temp must be finite and > 0.0, got {self.stage1_rel_kl_temp}")
+        if not math.isfinite(float(self.stage1_vicreg_var_gamma)) or float(self.stage1_vicreg_var_gamma) <= 0.0:
+            raise ValueError(f"stage1_vicreg_var_gamma must be finite and > 0.0, got {self.stage1_vicreg_var_gamma}")
         if float(self.stage2_siglip_weight) < 0.0 or float(self.stage2_sym_infonce_weight) < 0.0:
             raise ValueError("stage2_siglip_weight and stage2_sym_infonce_weight must be >= 0.0")
         if float(self.stage2_min_logit_scale) <= 0.0 or float(self.stage2_max_logit_scale) < float(self.stage2_min_logit_scale):
@@ -6654,6 +7189,44 @@ class TrainV2Config:
             kw["attn_impl_explicit"] = True
         kw.update(overrides)
         return cls.v22_defaults(**kw)
+
+    @classmethod
+    def v231_polish_defaults(cls, **overrides: Any) -> TrainV2Config:
+        """Canonical `#626` `v2.3.1-polish` preset wiring all 4 Stage-1 geometry fixes + `clap2_l` + H9 loudness-norm."""
+        kw: dict[str, Any] = {
+            "version": "v2.3.1",
+            "arch_preset": "v2.3.1-polish",
+            "hf_ckpt_prefix": "wave4_v231_polish_checkpoints",
+            # H9 loudness-norm mask + ZCA whitener
+            "whitener_use_loudness_norm_mask": True,
+            "whitener_remove_loudness_pc": True,
+            "whitener_mode": "zca",
+            # F1: 960-d text-aligned clap2_l head + batch relational-KL
+            "use_clap2_l_head": True,
+            "clap2_l_dim": 960,
+            "stage1_w_clap2_l": 3.0,
+            "stage1_min_eff_weight_clap2_l": 3.0,
+            "stage1_log_var_hi_clap2_l": -0.10,
+            "stage1_rel_kl_weight": 0.50,
+            "stage1_rel_kl_temp": 0.1,
+            # F5: KoLeo anti-hubness uniformity
+            "stage1_koleo_weight": 0.05,
+            "stage1_koleo_heads": ("mulan", "clap2", "clap2_l", "mert"),
+            # F2: Cross-head VICReg covariance + variance floor
+            "stage1_cross_head_cov_weight": 0.04,
+            "stage1_vicreg_var_weight": 0.10,
+            "stage1_vicreg_var_gamma": 1.0,
+            # F4: 2-chunk-per-track paired sampling + intra-track consistency
+            "stage1_chunks_per_track": 2,
+            "stage1_chunk_consistency_weight": 0.50,
+            "stage1_chunk_consistency_heads": ("mulan", "clap2", "clap2_l"),
+            # Warm-start polish defaults
+            "init_from_stage1_use_ema": True,
+            "new_head_lr_mult": 5.0,
+            "warmstart_freeze_trunk_steps": 500,
+        }
+        kw.update(overrides)
+        return cls.v231_defaults(**kw)
 
 
 def verify_stage2_acoustic_invariance(
@@ -6899,10 +7472,14 @@ def build_model_from_train_cfg(tcfg: TrainV2Config, *, model_cfg: EncoderV2BaseC
     if bool(getattr(tcfg, "mxu_align_tokens_explicit", False)) or int(tcfg.mxu_align_tokens) > 0:
         cfg.mxu_align_tokens = max(0, int(tcfg.mxu_align_tokens))
     if bool(getattr(tcfg, "attn_impl_explicit", False)) or not (
-        cfg.arch_version in ("v2.3-w4-wide", "v2.3.1-w4-wide") and str(tcfg.attn_impl) == "auto"
+        cfg.arch_version in ("v2.3-w4-wide", "v2.3.1-w4-wide", "v2.3.1-polish") and str(tcfg.attn_impl) == "auto"
     ):
         cfg.attn_impl = str(tcfg.attn_impl)
     cfg.fused_layer_weighting = bool(tcfg.fused_layer_weighting)
+    if tcfg.use_clap2_l_head is not None:
+        cfg.use_clap2_l_head = bool(tcfg.use_clap2_l_head)
+    if int(tcfg.clap2_l_dim) != int(cfg.clap2_l_dim):
+        cfg.clap2_l_dim = int(tcfg.clap2_l_dim)
     if tcfg.cf_dim is not None:
         cfg.cf_dim = int(tcfg.cf_dim)
         if tcfg.mrl_dims is None:
@@ -7696,14 +8273,23 @@ def run_production_training(
                 resolved_bls = [Path(p) for p in blocklist_paths]
 
             # 2. Sync teacher shards from HF when not already present locally
+            sidecar_dirs = tuple(str(p) for p in tcfg.clap2_l_sidecar_dirs if str(p).strip()) or None
             if teacher_shard_dir is None or not Path(teacher_shard_dir).exists():
                 all_t_prefixes = [tcfg.hf_teachers_prefix, *tcfg.extra_teachers_prefixes]
                 resolved_shard_dirs = sync_teacher_shards_multi_from_hf(
                     tcfg.hf_repo, all_t_prefixes, cache_root / "teachers_hf"
                 )
-                shard_index = Wave3TeacherShardIndex(resolved_shard_dirs)
+                shard_index = Wave3TeacherShardIndex(
+                    resolved_shard_dirs,
+                    clap2_l_sidecar_dirs=sidecar_dirs,
+                    require_full_clap2_l_coverage=bool(tcfg.require_full_clap2_l_coverage),
+                )
             else:
-                shard_index = Wave3TeacherShardIndex(Path(teacher_shard_dir))
+                shard_index = Wave3TeacherShardIndex(
+                    Path(teacher_shard_dir),
+                    clap2_l_sidecar_dirs=sidecar_dirs,
+                    require_full_clap2_l_coverage=bool(tcfg.require_full_clap2_l_coverage),
+                )
             if "trajectory" not in shard_index.array_keys and model.cfg.use_trajectory_delta:
                 model.disable_trajectory_delta()
                 log.info(
@@ -7853,34 +8439,60 @@ def run_production_training(
                     len(val_s1_indices),
                 )
             B = min(micro_bs, n_train)
+            if int(tcfg.stage1_chunks_per_track) == 2:
+                if (B % 2) != 0:
+                    B -= 1
+                if B < 2:
+                    raise ValueError(f"stage1_chunks_per_track=2 requires even batch size >= 2, got micro_bs={micro_bs}, n_train={n_train}")
 
             s1_teacher_weights: dict[str, float] = {}
             if tcfg.stage1_w_mulan is not None:
                 s1_teacher_weights["mulan"] = float(tcfg.stage1_w_mulan)
             if tcfg.stage1_w_clap2 is not None:
                 s1_teacher_weights["clap2"] = float(tcfg.stage1_w_clap2)
+            if float(tcfg.stage1_w_clap2_l) > 0.0:
+                s1_teacher_weights["clap2_l"] = float(tcfg.stage1_w_clap2_l)
             s1_weight_floors: dict[str, float] = {}
             if tcfg.stage1_min_eff_weight_mulan is not None:
                 s1_weight_floors["mulan"] = float(tcfg.stage1_min_eff_weight_mulan)
             if tcfg.stage1_min_eff_weight_clap2 is not None:
                 s1_weight_floors["clap2"] = float(tcfg.stage1_min_eff_weight_clap2)
+            if tcfg.stage1_min_eff_weight_clap2_l is not None:
+                s1_weight_floors["clap2_l"] = float(tcfg.stage1_min_eff_weight_clap2_l)
             s1_lv_hi: dict[str, float] = {}
             if tcfg.stage1_log_var_hi_mulan is not None:
                 s1_lv_hi["mulan"] = float(tcfg.stage1_log_var_hi_mulan)
             if tcfg.stage1_log_var_hi_clap2 is not None:
                 s1_lv_hi["clap2"] = float(tcfg.stage1_log_var_hi_clap2)
+            if tcfg.stage1_log_var_hi_clap2_l is not None:
+                s1_lv_hi["clap2_l"] = float(tcfg.stage1_log_var_hi_clap2_l)
             crit1 = EncoderV2Stage1Loss(
                 teacher_weights=s1_teacher_weights or None,
                 weight_floors=s1_weight_floors or None,
                 log_var_upper_bounds=s1_lv_hi or None,
+                w_clap2_l=float(tcfg.stage1_w_clap2_l),
                 dispersive_weight=tcfg.dispersive_weight,
                 mulan_dispersive_weight=tcfg.mulan_dispersive_weight,
                 clap2_dispersive_weight=tcfg.clap2_dispersive_weight,
                 rel_cos_weight=float(tcfg.stage1_rel_cos_weight),
                 rel_cos_loss_type=str(tcfg.stage1_rel_cos_loss_type),
+                koleo_weight=float(tcfg.stage1_koleo_weight),
+                koleo_heads=tuple(tcfg.stage1_koleo_heads),
+                rel_kl_weight=float(tcfg.stage1_rel_kl_weight),
+                rel_kl_temp=float(tcfg.stage1_rel_kl_temp),
+                cross_head_cov_weight=float(tcfg.stage1_cross_head_cov_weight),
+                vicreg_var_weight=float(tcfg.stage1_vicreg_var_weight),
+                vicreg_var_gamma=float(tcfg.stage1_vicreg_var_gamma),
+                chunk_consistency_weight=float(tcfg.stage1_chunk_consistency_weight),
+                chunk_consistency_heads=tuple(tcfg.stage1_chunk_consistency_heads),
                 acoustic_mrl_weight=tcfg.acoustic_mrl_weight,
                 acoustic_mrl_dispersive_weight=tcfg.acoustic_mrl_dispersive_weight,
             ).to(device)
+            use_polish_groups = (
+                bool(tcfg.init_from_stage1)
+                or int(tcfg.warmstart_freeze_trunk_steps) > 0
+                or abs(float(tcfg.new_head_lr_mult) - 1.0) > 1e-12
+            )
             opt1 = build_v2_adamw(
                 model,
                 crit1,
@@ -7888,8 +8500,18 @@ def run_production_training(
                 weight_decay=tcfg.weight_decay,
                 stage="stage1",
                 exclude_cf_in_stage1=bool(tcfg.exclude_cf_in_stage1),
+                new_head_lr_mult=float(tcfg.new_head_lr_mult),
+                separate_new_head_groups=use_polish_groups,
             )
-            sched1 = build_wsd_scheduler(opt1, warmup_steps=tcfg.warmup_steps, total_steps=tcfg.total_steps_stage1)
+            if tcfg.init_from_stage1 or int(tcfg.warmstart_freeze_trunk_steps) > 0:
+                sched1 = build_stage1_warmstart_cosine_scheduler(
+                    opt1,
+                    warmup_steps=tcfg.warmup_steps,
+                    total_steps=tcfg.total_steps_stage1,
+                    freeze_trunk_steps=int(tcfg.warmstart_freeze_trunk_steps),
+                )
+            else:
+                sched1 = build_wsd_scheduler(opt1, warmup_steps=tcfg.warmup_steps, total_steps=tcfg.total_steps_stage1)
             ema = UnwrappedModelEMA(
                 model_exec,
                 decay=tcfg.ema_decay,
@@ -7955,6 +8577,32 @@ def run_production_training(
                     )
                     log.info("Reloaded & validated Stage-1 resume teacher whitener from %s", wp_loaded)
                 log.info("Resumed Stage-1 checkpoint from %s at step %d", resume_p, start_step)
+            elif tcfg.init_from_stage1:
+                init_p = _resolve_resume_ckpt_path(tcfg.init_from_stage1, tcfg.hf_repo, work_d / "s1_init_hf")
+                init_info = init_stage1_from_checkpoint(
+                    model,
+                    init_p,
+                    use_ema=bool(tcfg.init_from_stage1_use_ema),
+                    allow_cf_branch_mismatch=bool(tcfg.exclude_cf_in_stage1),
+                )
+                ema = UnwrappedModelEMA(
+                    model_exec,
+                    decay=tcfg.ema_decay,
+                    skip_prefixes=("cf_branch.",) if bool(tcfg.exclude_cf_in_stage1) else (),
+                )
+                ckpt_whitener = None
+                start_step = 0
+                log.info(
+                    "Initialized Stage-1 polish from %s (loaded=%d/%d, used_ema=%s, new_keys=%d, cf_reinit=%d, new_head_lr_mult=%.2f, freeze_trunk_steps=%d, step=0, fresh cosine/optimizer)",
+                    init_p,
+                    init_info["n_loaded"],
+                    init_info["n_expected"],
+                    init_info["used_ema"],
+                    len(init_info["new_module_keys"]),
+                    len(init_info["reinitialized_cf_keys"]),
+                    float(tcfg.new_head_lr_mult),
+                    int(tcfg.warmstart_freeze_trunk_steps),
+                )
             elif tcfg.warm_start_from:
                 ws_p = _resolve_resume_ckpt_path(tcfg.warm_start_from, tcfg.hf_repo, work_d / "s1_warmstart_hf")
                 ws_info = warm_start_stage1_weights(
@@ -8164,6 +8812,7 @@ def run_production_training(
                 v22_input_aug is not None or not tcfg.use_mastering_aug
             )
             s1_defer_u8 = bool(device.type == "tpu" and use_fused_s1_step)
+            use_paired_chunks = int(tcfg.stage1_chunks_per_track) == 2
             s1_train_ds = Stage1Wave3Dataset(
                 opus_s1,
                 shard_index,
@@ -8173,6 +8822,7 @@ def run_production_training(
                 seed=tcfg.seed,
                 ram_slab_pool=ram_slab_pool,
                 defer_u8_dequant=s1_defer_u8,
+                emit_pair_metadata=use_paired_chunks,
             )
             # In-process (`num_workers=0`) when backed by `RollingRamSlabPool` or native `torch_tpu` `uint8`
             # cache so forked workers never duplicate host RAM or evict active slabs (`AsyncCUDAPrefetcher`'s
@@ -8187,16 +8837,34 @@ def run_production_training(
                 if (float(tcfg.wave4_upsample_factor) > 1.0 + 1e-9 and hasattr(shard_index, "get_wave4_mask"))
                 else None
             )
-            if ram_slab_pool is not None:
-                s1_batch_sampler: RollingSlabBatchSampler | DeterministicWave4UpsampledBatchSampler | None = (
-                    RollingSlabBatchSampler(
-                        ram_slab_pool,
-                        batch_size=B,
-                        batches_per_epoch=max(1024, int(tcfg.ram_slab_swap_steps) * max(1, grad_accum)),
-                        wave4_mask=s1_train_wave4_mask,
-                        wave4_upsample_factor=float(tcfg.wave4_upsample_factor),
-                        seed=tcfg.seed,
-                    )
+            s1_batch_sampler: (
+                RollingSlabBatchSampler
+                | DeterministicWave4UpsampledBatchSampler
+                | PairedChunkStage1BatchSampler
+                | None
+            )
+            if use_paired_chunks:
+                s1_batch_sampler = PairedChunkStage1BatchSampler(
+                    s1_train_ds.track_keys,
+                    batch_size=B,
+                    wave4_mask=s1_train_wave4_mask,
+                    wave4_upsample_factor=float(tcfg.wave4_upsample_factor),
+                    pool=ram_slab_pool,
+                    batches_per_epoch=(
+                        max(1024, int(tcfg.ram_slab_swap_steps) * max(1, grad_accum))
+                        if ram_slab_pool is not None
+                        else None
+                    ),
+                    seed=tcfg.seed,
+                )
+            elif ram_slab_pool is not None:
+                s1_batch_sampler = RollingSlabBatchSampler(
+                    ram_slab_pool,
+                    batch_size=B,
+                    batches_per_epoch=max(1024, int(tcfg.ram_slab_swap_steps) * max(1, grad_accum)),
+                    wave4_mask=s1_train_wave4_mask,
+                    wave4_upsample_factor=float(tcfg.wave4_upsample_factor),
+                    seed=tcfg.seed,
                 )
             elif (
                 float(tcfg.wave4_upsample_factor) > 1.0 + 1e-9
@@ -8229,6 +8897,7 @@ def run_production_training(
                 seed=tcfg.seed,
                 device=device,
                 batch_sampler=s1_batch_sampler,
+                collate_fn=collate_stage1_paired_chunks if use_paired_chunks else None,
             )
             s1_trainable_params = [
                 p
@@ -9914,9 +10583,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument(
         "--arch-preset",
         dest="arch_preset",
-        choices=("v2.1-base", "v2.2-base", "v2.3-w4-wide", "v2.3.1-w4-wide"),
+        choices=("v2.1-base", "v2.2-base", "v2.3-w4-wide", "v2.3.1-w4-wide", "v2.3.1-polish"),
         default=None,
-        help="Opt-in architecture preset ('v2.1-base', 'v2.2-base', 'v2.3-w4-wide', 'v2.3.1-w4-wide')",
+        help="Opt-in architecture preset ('v2.1-base', 'v2.2-base', 'v2.3-w4-wide', 'v2.3.1-w4-wide', 'v2.3.1-polish')",
     )
     p.add_argument("--use-qk-norm", dest="use_qk_norm", action="store_true", default=True)
     p.add_argument("--no-qk-norm", dest="use_qk_norm", action="store_false")
@@ -10026,6 +10695,28 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--resume-from", default=None)
     p.add_argument("--warm-start-from", default=None, help="Load Stage-1 weights from checkpoint with start_step=0, fresh optimizer/WSD, and fresh ZCA whitener")
     p.add_argument("--no-warm-start-reset-heads", dest="warm_start_reset_heads", action="store_false", default=True)
+    # `#626` Stage-1 warm-start polish, 960-d clap2_l head, geometry losses, and 2-chunk paired sampling
+    p.add_argument("--init-from-stage1", default=None, help="Warm-start Stage-1 polish from existing v2.3/v2.3.1 Stage-1 checkpoint (strict whitelist, fresh cosine/optimizer, step=0)")
+    p.add_argument("--init-from-stage1-use-ema", dest="init_from_stage1_use_ema", action="store_true", default=None, help="Prefer EMA shadow weights when loading --init-from-stage1 (default True)")
+    p.add_argument("--no-init-from-stage1-use-ema", dest="init_from_stage1_use_ema", action="store_false")
+    p.add_argument("--new-head-lr-mult", type=float, default=None, help="LR multiplier for newly initialized clap2_l head params during Stage-1 polish (e.g. 5.0)")
+    p.add_argument("--warmstart-freeze-trunk-steps", type=int, default=None, help="Warmup steps with trunk LR scaled to 0.0 (static graph, zero requires_grad mutation)")
+    p.add_argument("--use-clap2-l-head", dest="use_clap2_l_head", action="store_true", default=None, help="Enable optional 960-d text-aligned clap2_l head")
+    p.add_argument("--no-use-clap2-l-head", dest="use_clap2_l_head", action="store_false")
+    p.add_argument("--clap2-l-dim", type=int, default=None)
+    p.add_argument("--clap2-l-sidecar-dir", action="append", default=[], help="Optional sidecar clap2_l .npz shard dir(s) aligned fail-closed by (track_key, chunk_idx)")
+    p.add_argument("--require-full-clap2-l-coverage", action="store_true", default=False)
+    p.add_argument("--stage1-w-clap2-l", type=float, default=None)
+    p.add_argument("--stage1-min-eff-weight-clap2-l", type=float, default=None)
+    p.add_argument("--stage1-log-var-hi-clap2-l", type=float, default=None)
+    p.add_argument("--stage1-koleo-weight", type=float, default=None)
+    p.add_argument("--stage1-rel-kl-weight", type=float, default=None)
+    p.add_argument("--stage1-rel-kl-temp", type=float, default=None)
+    p.add_argument("--stage1-cross-head-cov-weight", type=float, default=None)
+    p.add_argument("--stage1-vicreg-var-weight", type=float, default=None)
+    p.add_argument("--stage1-vicreg-var-gamma", type=float, default=None)
+    p.add_argument("--stage1-chunks-per-track", type=int, default=None, choices=[1, 2], help="Stage-1 chunks per track per batch (1 default, 2 for static-shape paired sampling)")
+    p.add_argument("--stage1-chunk-consistency-weight", type=float, default=None)
     p.add_argument("--seed", type=int, default=7)
     p.add_argument("--dry-run", action="store_true")
     return p.parse_args(argv)
@@ -10035,7 +10726,7 @@ def _train_cfg_from_args(args: argparse.Namespace) -> TrainV2Config:
     arch_preset_raw = getattr(args, "arch_preset", None)
     arch_preset = None if arch_preset_raw is None else (str(arch_preset_raw).strip().lower() or None)
     if args.version is None:
-        if arch_preset == "v2.3.1-w4-wide":
+        if arch_preset in ("v2.3.1-w4-wide", "v2.3.1-polish"):
             ver = "v2.3.1"
         elif arch_preset == "v2.3-w4-wide":
             ver = "v2.3"
@@ -10045,7 +10736,7 @@ def _train_cfg_from_args(args: argparse.Namespace) -> TrainV2Config:
             ver = "v2.1"
     else:
         ver = normalize_encoder_version(args.version)
-        if arch_preset in ("v2.3-w4-wide", "v2.3.1-w4-wide") and ver == "v2.1":
+        if arch_preset in ("v2.3-w4-wide", "v2.3.1-w4-wide", "v2.3.1-polish") and ver == "v2.1":
             raise ValueError(
                 f"Incompatible CLI flags: --version v2.1 cannot be combined with --arch-preset {arch_preset} "
                 "(v2.1 disables ZCA whitening, loudness PC removal, and v2.2+ input aug). "
@@ -10066,9 +10757,12 @@ def _train_cfg_from_args(args: argparse.Namespace) -> TrainV2Config:
         arch_preset = "v2.3.1-w4-wide"
     elif ver == "v2.3" and arch_preset is None and not getattr(args, "resume_from", None):
         arch_preset = "v2.3-w4-wide"
-    is_v231_wide = (ver == "v2.3.1") or (arch_preset == "v2.3.1-w4-wide")
+    is_v231_polish = arch_preset == "v2.3.1-polish"
+    is_v231_wide = is_v231_polish or (ver == "v2.3.1") or (arch_preset == "v2.3.1-w4-wide")
     is_v23_wide = is_v231_wide or (ver == "v2.3") or (arch_preset == "v2.3-w4-wide")
-    if is_v231_wide:
+    if is_v231_polish:
+        base = TrainV2Config.v231_polish_defaults(version=ver, arch_preset=arch_preset)
+    elif is_v231_wide:
         base = TrainV2Config.v231_defaults(version=ver, arch_preset=arch_preset)
     elif is_v23_wide:
         base = TrainV2Config.v23_defaults(version=ver, arch_preset=arch_preset)
@@ -10327,6 +11021,91 @@ def _train_cfg_from_args(args: argparse.Namespace) -> TrainV2Config:
         resume_from=args.resume_from,
         warm_start_from=getattr(args, "warm_start_from", None),
         warm_start_reset_heads=bool(getattr(args, "warm_start_reset_heads", True)),
+        init_from_stage1=getattr(args, "init_from_stage1", None),
+        init_from_stage1_use_ema=(
+            bool(args.init_from_stage1_use_ema)
+            if getattr(args, "init_from_stage1_use_ema", None) is not None
+            else base.init_from_stage1_use_ema
+        ),
+        new_head_lr_mult=(
+            float(args.new_head_lr_mult)
+            if getattr(args, "new_head_lr_mult", None) is not None
+            else base.new_head_lr_mult
+        ),
+        warmstart_freeze_trunk_steps=(
+            int(args.warmstart_freeze_trunk_steps)
+            if getattr(args, "warmstart_freeze_trunk_steps", None) is not None
+            else base.warmstart_freeze_trunk_steps
+        ),
+        use_clap2_l_head=(
+            bool(args.use_clap2_l_head)
+            if getattr(args, "use_clap2_l_head", None) is not None
+            else base.use_clap2_l_head
+        ),
+        clap2_l_dim=(
+            int(args.clap2_l_dim) if getattr(args, "clap2_l_dim", None) is not None else base.clap2_l_dim
+        ),
+        clap2_l_sidecar_dirs=tuple(getattr(args, "clap2_l_sidecar_dir", []) or base.clap2_l_sidecar_dirs),
+        require_full_clap2_l_coverage=bool(
+            getattr(args, "require_full_clap2_l_coverage", False) or base.require_full_clap2_l_coverage
+        ),
+        stage1_w_clap2_l=(
+            float(args.stage1_w_clap2_l)
+            if getattr(args, "stage1_w_clap2_l", None) is not None
+            else base.stage1_w_clap2_l
+        ),
+        stage1_min_eff_weight_clap2_l=(
+            float(args.stage1_min_eff_weight_clap2_l)
+            if getattr(args, "stage1_min_eff_weight_clap2_l", None) is not None
+            else base.stage1_min_eff_weight_clap2_l
+        ),
+        stage1_log_var_hi_clap2_l=(
+            float(args.stage1_log_var_hi_clap2_l)
+            if getattr(args, "stage1_log_var_hi_clap2_l", None) is not None
+            else base.stage1_log_var_hi_clap2_l
+        ),
+        stage1_koleo_weight=(
+            float(args.stage1_koleo_weight)
+            if getattr(args, "stage1_koleo_weight", None) is not None
+            else base.stage1_koleo_weight
+        ),
+        stage1_koleo_heads=base.stage1_koleo_heads,
+        stage1_rel_kl_weight=(
+            float(args.stage1_rel_kl_weight)
+            if getattr(args, "stage1_rel_kl_weight", None) is not None
+            else base.stage1_rel_kl_weight
+        ),
+        stage1_rel_kl_temp=(
+            float(args.stage1_rel_kl_temp)
+            if getattr(args, "stage1_rel_kl_temp", None) is not None
+            else base.stage1_rel_kl_temp
+        ),
+        stage1_cross_head_cov_weight=(
+            float(args.stage1_cross_head_cov_weight)
+            if getattr(args, "stage1_cross_head_cov_weight", None) is not None
+            else base.stage1_cross_head_cov_weight
+        ),
+        stage1_vicreg_var_weight=(
+            float(args.stage1_vicreg_var_weight)
+            if getattr(args, "stage1_vicreg_var_weight", None) is not None
+            else base.stage1_vicreg_var_weight
+        ),
+        stage1_vicreg_var_gamma=(
+            float(args.stage1_vicreg_var_gamma)
+            if getattr(args, "stage1_vicreg_var_gamma", None) is not None
+            else base.stage1_vicreg_var_gamma
+        ),
+        stage1_chunks_per_track=(
+            int(args.stage1_chunks_per_track)
+            if getattr(args, "stage1_chunks_per_track", None) is not None
+            else base.stage1_chunks_per_track
+        ),
+        stage1_chunk_consistency_weight=(
+            float(args.stage1_chunk_consistency_weight)
+            if getattr(args, "stage1_chunk_consistency_weight", None) is not None
+            else base.stage1_chunk_consistency_weight
+        ),
+        stage1_chunk_consistency_heads=base.stage1_chunk_consistency_heads,
         seed=args.seed,
     )
 
@@ -10366,6 +11145,7 @@ __all__ = [
     "CachedStage2PairDataset",
     "DiskFrontendMmapCache",
     "DiskPcmMmapCache",
+    "PairedChunkStage1BatchSampler",
     "PreflightConfig",
     "PreflightGateError",
     "ShmFrontendCache",
@@ -10385,6 +11165,7 @@ __all__ = [
     "apply_teacher_whitener_torch",
     "build_async_dataloader",
     "build_model_from_train_cfg",
+    "collate_stage1_paired_chunks",
     "decode_center_window_fast",
     "estimate_stage1_peak_vram_gb",
     "estimate_stage2_frozen_cache_bytes",
@@ -10396,6 +11177,7 @@ __all__ = [
     "maybe_compile_model",
     "maybe_enable_torchao_fp8",
     "normalize_encoder_version",
+    "parse_track_key_and_chunk_idx",
     "prune_local_step_ckpts",
     "push_checkpoint_to_hf",
     "prune_remote_hf_step_ckpts",

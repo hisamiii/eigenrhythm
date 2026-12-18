@@ -92,7 +92,14 @@ ONNX_V2_OUTPUT_NAMES: tuple[str, ...] = (
     "trajectory",
 )
 ONNX_V22_OUTPUT_NAMES: tuple[str, ...] = ONNX_V2_OUTPUT_NAMES + ("acoustic_mrl_emb",)
-ARCH_PRESET_NAMES: tuple[str, ...] = ("v2.1-base", "v2.2-base", "v2.3-w4-wide", "v2.3.1-w4-wide")
+ONNX_V231_POLISH_OUTPUT_NAMES: tuple[str, ...] = ONNX_V22_OUTPUT_NAMES + ("clap2_l_emb",)
+ARCH_PRESET_NAMES: tuple[str, ...] = (
+    "v2.1-base",
+    "v2.2-base",
+    "v2.3-w4-wide",
+    "v2.3.1-w4-wide",
+    "v2.3.1-polish",
+)
 STEM_TYPES: tuple[str, ...] = ("legacy", "mxu_patch")
 
 
@@ -821,6 +828,8 @@ class EncoderV2BaseConfig:
     with_acoustic_mrl_head: bool = False
     acoustic_mrl_dim: int = 256
     acoustic_mrl_dims: tuple[int, ...] = MRL_CF_DIMS
+    use_clap2_l_head: bool = False
+    clap2_l_dim: int = 960
     cf_side_adapter: bool = False
     cf_side_adapter_layers: int = 4
     cf_side_adapter_dim: int = 320
@@ -882,6 +891,8 @@ class EncoderV2BaseConfig:
                 "use_acoustic_cf_residual=True requires cf_side_adapter=True "
                 "(Stage2GatedCFSideAdapter); legacy Stage2NonForgettingCFBranch does not support it"
             )
+        if int(self.clap2_l_dim) < 16:
+            raise ValueError(f"clap2_l_dim must be >= 16, got {self.clap2_l_dim}")
 
     @property
     def token_drop_ratio(self) -> float:
@@ -1088,6 +1099,42 @@ class EncoderV2BaseConfig:
         return cfg
 
     @classmethod
+    def v231_polish(
+        cls,
+        *,
+        use_qk_norm: bool = True,
+        drop_ratio: float = 0.4667,
+        mxu_align_tokens: int = 128,
+        attn_impl: str = "diff_fused_math",
+        use_block_attnres: bool = False,
+        loop_upper_repeats: int = 1,
+        with_teacher_heads: bool = True,
+        cf_dim: int = 512,
+        mrl_dims: tuple[int, ...] = (64, 128, 256, 512),
+        svd_dim: int = 384,
+        use_acoustic_cf_residual: bool = True,
+        clap2_l_dim: int = 960,
+    ) -> EncoderV2BaseConfig:
+        """Wave-4 `v2.3.1-polish` preset (`#626`): `v2.3.1-w4-wide` + 960-d text-aligned `clap2_l` head."""
+        cfg = cls.v231_w4_wide(
+            use_qk_norm=use_qk_norm,
+            drop_ratio=drop_ratio,
+            mxu_align_tokens=mxu_align_tokens,
+            attn_impl=attn_impl,
+            use_block_attnres=use_block_attnres,
+            loop_upper_repeats=loop_upper_repeats,
+            with_teacher_heads=with_teacher_heads,
+            cf_dim=cf_dim,
+            mrl_dims=mrl_dims,
+            svd_dim=svd_dim,
+            use_acoustic_cf_residual=use_acoustic_cf_residual,
+        )
+        cfg.arch_version = "v2.3.1-polish"
+        cfg.use_clap2_l_head = True
+        cfg.clap2_l_dim = int(clap2_l_dim)
+        return cfg
+
+    @classmethod
     def from_preset(
         cls,
         preset: str,
@@ -1132,6 +1179,14 @@ class EncoderV2BaseConfig:
                 loop_upper_repeats=loop_upper_repeats,
                 with_teacher_heads=with_teacher_heads,
             )
+        if p in ("v2.3.1-polish", "v231-polish", "v2.3.1-w4-wide-polish", "v231-w4-wide-polish"):
+            return cls.v231_polish(
+                use_qk_norm=use_qk_norm,
+                drop_ratio=0.4667 if drop_ratio is None else float(drop_ratio),
+                use_block_attnres=use_block_attnres,
+                loop_upper_repeats=loop_upper_repeats,
+                with_teacher_heads=with_teacher_heads,
+            )
         raise ValueError(
             f"Unknown encoder_v2 arch preset {preset!r}; expected one of {ARCH_PRESET_NAMES}"
         )
@@ -1155,7 +1210,16 @@ class EncoderV2BaseConfig:
 class EncoderV2Base(nn.Module):
     """Wave 3 production `encoder_v2` `base` foundation audio encoder (`#550`)."""
 
-    ACOUSTIC_HEAD_FAMILIES: tuple[str, ...] = ("stream", "gate", "mulan", "clap2", "mert", "dynamics")
+    BASE_ACOUSTIC_HEAD_FAMILIES: tuple[str, ...] = ("stream", "gate", "mulan", "clap2", "mert", "dynamics")
+    ACOUSTIC_HEAD_FAMILIES: tuple[str, ...] = (
+        "stream",
+        "gate",
+        "mulan",
+        "clap2",
+        "clap2_l",
+        "mert",
+        "dynamics",
+    )
 
     def __init__(self, cfg: EncoderV2BaseConfig | None = None):
         super().__init__()
@@ -1249,12 +1313,15 @@ class EncoderV2Base(nn.Module):
             self.attnres_gates = nn.ModuleList()
 
         # 4. Per-head-family RMSNorm & PerHeadLayerWeighting (acoustic heads only; CF lives in cf_branch)
-        self.head_norms = nn.ModuleDict({k: RMSNorm(c.d_model) for k in self.ACOUSTIC_HEAD_FAMILIES})
+        self._acoustic_head_families: tuple[str, ...] = (
+            self.ACOUSTIC_HEAD_FAMILIES if c.use_clap2_l_head else self.BASE_ACOUSTIC_HEAD_FAMILIES
+        )
+        self.head_norms = nn.ModuleDict({k: RMSNorm(c.d_model) for k in self._acoustic_head_families})
         n_tot = c.total_backbone_layers
         self.use_layer_weighting = bool(c.use_layer_weighting)
         if self.use_layer_weighting:
             self.layer_weights = nn.ModuleDict({
-                k: PerHeadLayerWeighting(n_tot) for k in self.ACOUSTIC_HEAD_FAMILIES
+                k: PerHeadLayerWeighting(n_tot) for k in self._acoustic_head_families
             })
         else:
             self.layer_weights = nn.ModuleDict()
@@ -1284,6 +1351,18 @@ class EncoderV2Base(nn.Module):
         self.pool_clap2 = AttentiveStatsPool(c.d_model)
         self.pool_mert = AttentiveStatsPool(c.d_model)
         self.pool_dynamics = AttentiveStatsPool(c.d_model)
+        if c.use_clap2_l_head:
+            self.pool_clap2_l: AttentiveStatsPool | None = AttentiveStatsPool(c.d_model)
+            clap2_l_mid = max(512, c.d_model)
+            self.clap2_l_head: nn.Module | None = nn.Sequential(
+                RMSNorm(2 * c.d_model),
+                nn.Linear(2 * c.d_model, clap2_l_mid),
+                nn.SiLU(),
+                nn.Linear(clap2_l_mid, c.clap2_l_dim),
+            )
+        else:
+            self.pool_clap2_l = None
+            self.clap2_l_head = None
 
         self.mulan_head = nn.Sequential(
             RMSNorm(2 * c.d_model),
@@ -1528,6 +1607,8 @@ class EncoderV2Base(nn.Module):
             self.trajectory_delta,
         ]
         for opt in (
+            self.pool_clap2_l,
+            self.clap2_l_head,
             self.acoustic_mrl_head,
             self.teacher_proj,
             self.mert_ep_alf_proj,
@@ -1812,37 +1893,53 @@ class EncoderV2Base(nn.Module):
             # Run `torch.mm` with autocast disabled so exact `stacked_2d.dtype` is always preserved
             # (prevents silent fp32 -> fp16 downcast under fp16 autocast while keeping bf16 in bf16).
             mm_dev = amp_device_type(stacked_2d)
+            has_clap2_l = self.pool_clap2_l is not None
             if bool(c.isolate_dynamics_trunk):
-                main_names = ("stream", "gate", "mulan", "clap2", "mert")
+                main_names = (
+                    ("stream", "gate", "mulan", "clap2", "clap2_l", "mert")
+                    if has_clap2_l
+                    else ("stream", "gate", "mulan", "clap2", "mert")
+                )
                 w_main = torch.stack(
                     [F.softmax(self.layer_weights[k].logits.float(), dim=0) for k in main_names],
                     dim=0,
                 ).to(dtype=stacked_2d.dtype)
                 with torch.amp.autocast(device_type=mm_dev, enabled=False):
-                    h_main = torch.mm(w_main, stacked_2d).view(5, B_s, T_s, D_s)
+                    h_main = torch.mm(w_main, stacked_2d).view(len(main_names), B_s, T_s, D_s)
                 h_stream = self.head_norms["stream"](h_main[0])
                 h_gate = self.head_norms["gate"](h_main[1])
                 h_mulan = self.head_norms["mulan"](h_main[2])
                 h_clap2 = self.head_norms["clap2"](h_main[3])
-                h_mert = self.head_norms["mert"](h_main[4])
+                if has_clap2_l:
+                    h_clap2_l: torch.Tensor | None = self.head_norms["clap2_l"](h_main[4])
+                    h_mert = self.head_norms["mert"](h_main[5])
+                else:
+                    h_clap2_l = None
+                    h_mert = self.head_norms["mert"](h_main[4])
                 w_dyn = F.softmax(self.layer_weights["dynamics"].logits.float(), dim=0).to(dtype=stacked_2d.dtype)
                 with torch.amp.autocast(device_type=mm_dev, enabled=False):
                     h_dyn_in = torch.mm(w_dyn.unsqueeze(0), stacked_2d.detach()).view(B_s, T_s, D_s)
                 h_dyn = self.head_norms["dynamics"](h_dyn_in)
             else:
-                all_names = ("stream", "gate", "mulan", "clap2", "mert", "dynamics")
+                all_names = self._acoustic_head_families
                 w_all = torch.stack(
                     [F.softmax(self.layer_weights[k].logits.float(), dim=0) for k in all_names],
                     dim=0,
                 ).to(dtype=stacked_2d.dtype)
                 with torch.amp.autocast(device_type=mm_dev, enabled=False):
-                    h_all = torch.mm(w_all, stacked_2d).view(6, B_s, T_s, D_s)
+                    h_all = torch.mm(w_all, stacked_2d).view(len(all_names), B_s, T_s, D_s)
                 h_stream = self.head_norms["stream"](h_all[0])
                 h_gate = self.head_norms["gate"](h_all[1])
                 h_mulan = self.head_norms["mulan"](h_all[2])
                 h_clap2 = self.head_norms["clap2"](h_all[3])
-                h_mert = self.head_norms["mert"](h_all[4])
-                h_dyn = self.head_norms["dynamics"](h_all[5])
+                if has_clap2_l:
+                    h_clap2_l = self.head_norms["clap2_l"](h_all[4])
+                    h_mert = self.head_norms["mert"](h_all[5])
+                    h_dyn = self.head_norms["dynamics"](h_all[6])
+                else:
+                    h_clap2_l = None
+                    h_mert = self.head_norms["mert"](h_all[4])
+                    h_dyn = self.head_norms["dynamics"](h_all[5])
             # Zero-copy view for optional downstream CF branch (unused when include_cf=False)
             stacked = stacked_l.transpose(0, 1)
         else:
@@ -1859,6 +1956,7 @@ class EncoderV2Base(nn.Module):
             h_gate = _select_head("gate")
             h_mulan = _select_head("mulan")
             h_clap2 = _select_head("clap2")
+            h_clap2_l = _select_head("clap2_l") if self.pool_clap2_l is not None else None
             h_mert = _select_head("mert")
             # In v2.2 (`isolate_dynamics_trunk=True`), dynamics_16 reads detached trunk states + aux_stats
             # so mix_db supervision stays honest without pushing loudness gradients into upper_0..upper_11.
@@ -1927,6 +2025,9 @@ class EncoderV2Base(nn.Module):
             "dynamics_16": dynamics_16,
             "trajectory": trajectory,
         }
+        if self.pool_clap2_l is not None and self.clap2_l_head is not None and h_clap2_l is not None:
+            g_clap2_l = self.pool_clap2_l(h_clap2_l)
+            out["clap2_l_emb"] = F.normalize(self.clap2_l_head(g_clap2_l), dim=-1)
         if self.acoustic_mrl_head is not None:
             # Detach all serving head inputs so MRL Gram loss never contaminates dedicated serving heads,
             # and gate silent stems out of stream_summary via stem_active before averaging.
@@ -2078,13 +2179,22 @@ class EncoderV2Base(nn.Module):
             out["cf_svd"] = cf_svd
         return out
 
+    def serving_output_names(self) -> tuple[str, ...]:
+        """Return exact ordered serving output tensor names for ONNX export & parity checks."""
+        names = list(ONNX_V2_OUTPUT_NAMES)
+        if self.acoustic_mrl_head is not None:
+            names.append("acoustic_mrl_emb")
+        if self.clap2_l_head is not None:
+            names.append("clap2_l_emb")
+        return tuple(names)
+
     def forward_serving_features(
         self,
         feats: torch.Tensor,
         aux_stats: torch.Tensor,
     ) -> tuple[torch.Tensor, ...]:
         out = self.forward_features(feats, aux_stats, return_teacher=False)
-        base_outs = (
+        outs: list[torch.Tensor] = [
             out["stream_compact"],
             out["stem_active"],
             out["mulan_emb"],
@@ -2093,10 +2203,12 @@ class EncoderV2Base(nn.Module):
             out["cf_emb"],
             out["dynamics_16"],
             out["trajectory"],
-        )
+        ]
         if "acoustic_mrl_emb" in out:
-            return base_outs + (out["acoustic_mrl_emb"],)
-        return base_outs
+            outs.append(out["acoustic_mrl_emb"])
+        if "clap2_l_emb" in out:
+            outs.append(out["clap2_l_emb"])
+        return tuple(outs)
 
     def forward_serving(
         self, audio: torch.Tensor
@@ -2369,6 +2481,13 @@ def estimate_encoder_v2_base_step_flops(
         ac_in = cfg.mulan_dim + cfg.clap2_dim + cfg.mert_dim + cfg.n_streams * cfg.compact_dim
         ac_hid = min(512, max(128, D))
         fwd_trunk += 2.0 * B * (ac_in * ac_hid + ac_hid * cfg.acoustic_mrl_dim)
+    if cfg.use_clap2_l_head:
+        c2l_mid = max(512, D)
+        fwd_trunk += 2.0 * B * (
+            T_upper * (D * (D // 2))
+            + 2 * D * c2l_mid
+            + c2l_mid * cfg.clap2_l_dim
+        )
 
     if cfg.with_teacher_heads and stage == "stage1":
         fwd_trunk += 2.0 * B * (

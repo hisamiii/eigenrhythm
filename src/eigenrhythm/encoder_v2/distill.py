@@ -58,11 +58,19 @@ ALL4_WHITENED_TEACHER_KEYS: tuple[str, ...] = (
     "mulan",
     "clap2_mid",
     "clap2",
+    "clap2_l",
     "mert_ep_alf",
     "mert_groups",
     "omar_mix_k",
     "omar_mix_g",
     "omar_stems",
+)
+
+STAGE1_WARMSTART_ALLOWED_NEW_PREFIXES: tuple[str, ...] = (
+    "pool_clap2_l.",
+    "clap2_l_head.",
+    "head_norms.clap2_l.",
+    "layer_weights.clap2_l.",
 )
 
 # ---------------------------------------------------------------------------
@@ -938,6 +946,19 @@ class EncoderV2Stage1Loss(nn.Module):
         rel_cos_weight: float = 0.0,
         rel_cos_loss_type: str = "mse",
         rel_cos_huber_beta: float = 0.1,
+        w_clap2_l: float = 0.0,
+        koleo_weight: float = 0.0,
+        koleo_heads: tuple[str, ...] = ("mulan", "clap2", "clap2_l", "mert"),
+        koleo_eps: float = 1e-4,
+        rel_kl_weight: float = 0.0,
+        rel_kl_temp: float = 0.1,
+        cross_head_cov_weight: float = 0.0,
+        vicreg_var_weight: float = 0.0,
+        vicreg_var_gamma: float = 1.0,
+        chunk_consistency_weight: float = 0.0,
+        chunk_consistency_heads: tuple[str, ...] = ("mulan", "clap2", "clap2_l"),
+        chunk_consistency_delta_weight: float = 1.0,
+        chunk_consistency_spread_weight: float = 1.0,
         acoustic_mrl_weight: float = 1.5,
         acoustic_mrl_dims: tuple[int, ...] = MRL_CF_DIMS,
         acoustic_mrl_weights: tuple[float, ...] = (0.45, 0.30, 0.25),
@@ -952,10 +973,44 @@ class EncoderV2Stage1Loss(nn.Module):
             raise ValueError(f"rel_cos_loss_type must be 'mse' or 'huber', got {rel_cos_loss_type!r}")
         if float(rel_cos_huber_beta) <= 0.0 or not math.isfinite(float(rel_cos_huber_beta)):
             raise ValueError(f"rel_cos_huber_beta must be finite and > 0.0, got {rel_cos_huber_beta}")
+        for _wname, _wval in (
+            ("w_clap2_l", w_clap2_l),
+            ("koleo_weight", koleo_weight),
+            ("rel_kl_weight", rel_kl_weight),
+            ("cross_head_cov_weight", cross_head_cov_weight),
+            ("vicreg_var_weight", vicreg_var_weight),
+            ("chunk_consistency_weight", chunk_consistency_weight),
+            ("chunk_consistency_delta_weight", chunk_consistency_delta_weight),
+            ("chunk_consistency_spread_weight", chunk_consistency_spread_weight),
+        ):
+            if float(_wval) < 0.0 or not math.isfinite(float(_wval)):
+                raise ValueError(f"{_wname} must be finite and >= 0.0, got {_wval}")
+        for _pname, _pval in (
+            ("koleo_eps", koleo_eps),
+            ("rel_kl_temp", rel_kl_temp),
+            ("vicreg_var_gamma", vicreg_var_gamma),
+        ):
+            if float(_pval) <= 0.0 or not math.isfinite(float(_pval)):
+                raise ValueError(f"{_pname} must be finite and > 0.0, got {_pval}")
         self.use_uncertainty_weighting = bool(use_uncertainty_weighting)
         self.lo, self.hi = float(log_var_bounds[0]), float(log_var_bounds[1])
+
+        tw_in = dict(teacher_weights or {})
+        wf_in = dict(weight_floors or {})
+        eff_w_clap2_l = float(tw_in["clap2_l"]) if "clap2_l" in tw_in else float(w_clap2_l)
+        if eff_w_clap2_l < 0.0 or not math.isfinite(eff_w_clap2_l):
+            raise ValueError(f"teacher_weights['clap2_l'] must be finite and >= 0.0, got {eff_w_clap2_l}")
+        self.w_clap2_l = eff_w_clap2_l
+        self.use_clap2_l = self.w_clap2_l > 0.0
+        self._active_teacher_keys: tuple[str, ...] = (
+            self.TEACHER_KEYS + ("clap2_l",) if self.use_clap2_l else self.TEACHER_KEYS
+        )
+        self._active_dispersion_keys: tuple[str, ...] = (
+            self.DISPERSION_KEYS + ("clap2_l",) if self.use_clap2_l else self.DISPERSION_KEYS
+        )
+
         self.log_var_upper_bounds: dict[str, float] = {}
-        for k in self.TEACHER_KEYS:
+        for k in self._active_teacher_keys:
             raw_hi = float((log_var_upper_bounds or {}).get(k, self.hi))
             if not math.isfinite(raw_hi) or raw_hi < self.lo:
                 raise ValueError(
@@ -971,6 +1026,18 @@ class EncoderV2Stage1Loss(nn.Module):
         self.rel_cos_weight = float(rel_cos_weight)
         self.rel_cos_loss_type = rc_type
         self.rel_cos_huber_beta = float(rel_cos_huber_beta)
+        self.koleo_weight = float(koleo_weight)
+        self.koleo_heads = tuple(str(h).strip().lower() for h in koleo_heads)
+        self.koleo_eps = float(koleo_eps)
+        self.rel_kl_weight = float(rel_kl_weight)
+        self.rel_kl_temp = float(rel_kl_temp)
+        self.cross_head_cov_weight = float(cross_head_cov_weight)
+        self.vicreg_var_weight = float(vicreg_var_weight)
+        self.vicreg_var_gamma = float(vicreg_var_gamma)
+        self.chunk_consistency_weight = float(chunk_consistency_weight)
+        self.chunk_consistency_heads = tuple(str(h).strip().lower() for h in chunk_consistency_heads)
+        self.chunk_consistency_delta_weight = float(chunk_consistency_delta_weight)
+        self.chunk_consistency_spread_weight = float(chunk_consistency_spread_weight)
         self.acoustic_mrl_weight = float(acoustic_mrl_weight)
         self.acoustic_mrl_dims = tuple(int(d) for d in acoustic_mrl_dims)
         w_mrl = [float(w) for w in acoustic_mrl_weights]
@@ -980,18 +1047,21 @@ class EncoderV2Stage1Loss(nn.Module):
         self.center_relational_teachers = bool(center_relational_teachers)
 
         self.teacher_weights = {
-            k: float((teacher_weights or {}).get(k, self.DEFAULT_TEACHER_WEIGHTS[k]))
+            k: float(tw_in.get(k, self.DEFAULT_TEACHER_WEIGHTS[k]))
             for k in self.TEACHER_KEYS
         }
         self.weight_floors = {
-            k: float((weight_floors or {}).get(k, self.DEFAULT_WEIGHT_FLOORS[k]))
+            k: float(wf_in.get(k, self.DEFAULT_WEIGHT_FLOORS[k]))
             for k in self.TEACHER_KEYS
         }
+        if self.use_clap2_l:
+            self.teacher_weights["clap2_l"] = self.w_clap2_l
+            self.weight_floors["clap2_l"] = float(wf_in.get("clap2_l", min(1.0, self.w_clap2_l)))
         self.log_vars = nn.ParameterDict({
             k: nn.Parameter(torch.tensor(0.0, dtype=torch.float32))
-            for k in self.TEACHER_KEYS
+            for k in self._active_teacher_keys
         })
-        for k in self.DISPERSION_KEYS:
+        for k in self._active_dispersion_keys:
             self.register_buffer(f"disp_ema_{k}", torch.tensor(1.0, dtype=torch.float32))
 
     def _load_from_state_dict(
@@ -1010,6 +1080,8 @@ class EncoderV2Stage1Loss(nn.Module):
             "disp_ema_mert_ep": "disp_ema_mert",
             "disp_ema_mert_groups": "disp_ema_mert",
         }
+        if self.use_clap2_l:
+            fallback_map["disp_ema_clap2_l"] = "disp_ema_clap2"
         for child, parent in fallback_map.items():
             ck = prefix + child
             if ck not in state_dict:
@@ -1018,6 +1090,10 @@ class EncoderV2Stage1Loss(nn.Module):
                     state_dict[ck] = state_dict[pk].clone()
                 else:
                     state_dict[ck] = getattr(self, child).detach().clone()
+        if self.use_clap2_l:
+            lv_c2l_key = prefix + "log_vars.clap2_l"
+            if lv_c2l_key not in state_dict:
+                state_dict[lv_c2l_key] = self.log_vars["clap2_l"].detach().clone()
         super()._load_from_state_dict(
             state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
         )
@@ -1037,8 +1113,10 @@ class EncoderV2Stage1Loss(nn.Module):
         student: torch.Tensor,
         teacher: torch.Tensor,
         valid_mask: torch.Tensor,
+        *,
+        same_track_mask: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Static-shape batch relational-cosine loss (masks diagonal & invalid rows; 0 Dynamo graph breaks)."""
+        """Static-shape batch relational-cosine loss (masks diagonal, invalid rows & same-track pairs; 0 Dynamo graph breaks)."""
         B = student.shape[0]
         device = student.device
         vm = valid_mask.to(device=device, dtype=torch.bool)
@@ -1058,7 +1136,8 @@ class EncoderV2Stage1Loss(nn.Module):
         s_sim = s_n @ s_n.T
         t_sim = t_n @ t_n.T
         eye = torch.eye(B, device=device, dtype=torch.bool)
-        pair_mask = (vm.unsqueeze(1) & vm.unsqueeze(0) & (~eye)).float()
+        excl = eye if same_track_mask is None else (eye | same_track_mask.to(device=device, dtype=torch.bool))
+        pair_mask = (vm.unsqueeze(1) & vm.unsqueeze(0) & (~excl)).float()
         n_pairs = pair_mask.sum()
         has_pairs = n_pairs > 0.0
         if self.rel_cos_loss_type == "huber":
@@ -1068,6 +1147,203 @@ class EncoderV2Stage1Loss(nn.Module):
         raw_loss = (diff * pair_mask).sum() / n_pairs.clamp(min=1.0)
         zero = student.new_zeros((), dtype=torch.float32)
         return torch.where(has_pairs, raw_loss, zero), has_pairs.float()
+
+    def _koleo_loss(
+        self,
+        student: torch.Tensor,
+        valid_mask: torch.Tensor,
+        *,
+        same_track_mask: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Static-shape KoLeo anti-hubness loss `-mean(log(min_dist + eps))` masking self, invalid, & same-track pairs."""
+        B = student.shape[0]
+        device = student.device
+        zero = student.new_zeros((), dtype=torch.float32)
+        if B < 2:
+            return zero, zero
+        vm = valid_mask.to(device=device, dtype=torch.bool)
+        vm_row = vm.unsqueeze(-1)
+        s_f = student.float()
+        s_clean = torch.where(vm_row, s_f, torch.zeros_like(s_f))
+        z = F.normalize(s_clean, dim=-1)
+        dot = (z @ z.T).clamp(-1.0, 1.0)
+        sq_dist = (2.0 - 2.0 * dot).clamp(min=0.0)
+        dist = torch.sqrt(sq_dist + 1e-8)
+        eye = torch.eye(B, device=device, dtype=torch.bool)
+        excl = eye if same_track_mask is None else (eye | same_track_mask.to(device=device, dtype=torch.bool))
+        valid_pair = vm.unsqueeze(1) & vm.unsqueeze(0) & (~excl)
+        row_has_nbr = vm & valid_pair.any(dim=1)
+        large = dist.new_full((), 1e6)
+        dist_masked = torch.where(valid_pair, dist, large)
+        min_dist = dist_masked.amin(dim=1)
+        safe_min_dist = torch.where(row_has_nbr, min_dist, dist.new_ones(()))
+        row_loss = -torch.log(safe_min_dist + self.koleo_eps)
+        n_rows = row_has_nbr.float().sum()
+        has_rows = n_rows > 0.0
+        raw_loss = (row_loss * row_has_nbr.float()).sum() / n_rows.clamp(min=1.0)
+        return torch.where(has_rows, raw_loss, zero), has_rows.float()
+
+    def _pairwise_rel_kl_loss(
+        self,
+        student: torch.Tensor,
+        teacher: torch.Tensor,
+        valid_mask: torch.Tensor,
+        *,
+        same_track_mask: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Static-shape batch relational-KL `KL(softmax(T_sim/tau) || softmax(S_sim/tau))` (0 Dynamo graph breaks)."""
+        B = student.shape[0]
+        device = student.device
+        zero = student.new_zeros((), dtype=torch.float32)
+        if B < 2:
+            return zero, zero
+        vm = valid_mask.to(device=device, dtype=torch.bool)
+        vm_row = vm.unsqueeze(-1)
+        s_f = student.float()
+        t_f = teacher.detach().float()
+        s_clean = torch.where(vm_row, s_f, torch.zeros_like(s_f))
+        t_clean = torch.where(
+            vm_row,
+            t_f,
+            torch.nan_to_num(t_f, nan=0.0, posinf=0.0, neginf=0.0).mul(0.0),
+        )
+        s_n = F.normalize(s_clean, dim=-1)
+        t_n = F.normalize(t_clean, dim=-1)
+        inv_tau = 1.0 / self.rel_kl_temp
+        s_logits = (s_n @ s_n.T) * inv_tau
+        t_logits = (t_n @ t_n.T) * inv_tau
+        eye = torch.eye(B, device=device, dtype=torch.bool)
+        excl = eye if same_track_mask is None else (eye | same_track_mask.to(device=device, dtype=torch.bool))
+        pair_ok = vm.unsqueeze(1) & vm.unsqueeze(0) & (~excl)
+        row_ok = vm & pair_ok.any(dim=1)
+        safe_col_mask = torch.where(row_ok.unsqueeze(1), pair_ok, eye)
+        neg_large = s_logits.new_full((), -1e9)
+        s_masked = torch.where(safe_col_mask, s_logits, neg_large)
+        t_masked = torch.where(safe_col_mask, t_logits, neg_large)
+        log_p_s = F.log_softmax(s_masked, dim=-1)
+        log_p_t = F.log_softmax(t_masked, dim=-1)
+        p_t = torch.exp(log_p_t)
+        kl_elem = torch.where(pair_ok, p_t * (log_p_t - log_p_s), torch.zeros_like(log_p_s))
+        row_kl = kl_elem.sum(dim=-1)
+        n_rows = row_ok.float().sum()
+        has_rows = n_rows > 0.0
+        raw_kl = (row_kl * row_ok.float()).sum() / n_rows.clamp(min=1.0)
+        return torch.where(has_rows, raw_kl, zero), has_rows.float()
+
+    def _cross_head_vicreg_loss(
+        self,
+        head_entries: list[tuple[str, torch.Tensor, torch.Tensor]],
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Static-shape cross-head VICReg off-diagonal covariance + variance floor across active student heads.
+
+        Rescales each L2-normalized head by `sqrt(D_h)` so isotropic unit-sphere coordinates have unit
+        variance (calibrating `vicreg_var_gamma=1.0` and covariance blocks across 256/512/960-d heads).
+        Computes per-pair covariance blocks with exact joint validity masks `vm_i & vm_j`.
+        """
+        if len(head_entries) == 0:
+            raise ValueError("_cross_head_vicreg_loss requires at least one head entry")
+        ref = head_entries[0][1]
+        B = ref.shape[0]
+        device = ref.device
+        zero = ref.new_zeros((), dtype=torch.float32)
+        if B < 2:
+            return zero, zero
+
+        scaled_z: list[torch.Tensor] = []
+        valid_masks: list[torch.Tensor] = []
+        dims: list[int] = []
+        var_num = zero
+        var_den = zero
+
+        for _hname, s_t, vm_t in head_entries:
+            vm = vm_t.to(device=device, dtype=torch.bool)
+            d_h = int(s_t.shape[-1])
+            s_f = s_t.float()
+            s_clean = torch.where(vm.unsqueeze(-1), s_f, torch.zeros_like(s_f))
+            z_h = F.normalize(s_clean, dim=-1) * math.sqrt(float(d_h))
+            scaled_z.append(z_h)
+            valid_masks.append(vm)
+            dims.append(d_h)
+
+            if self.vicreg_var_weight > 0.0:
+                w_h = vm.float().unsqueeze(-1)
+                cnt_h = vm.float().sum()
+                mu_h = (z_h * w_h).sum(dim=0, keepdim=True) / cnt_h.clamp(min=1.0)
+                c_h = (z_h - mu_h) * w_h
+                var_h = c_h.pow(2).sum(dim=0) / (cnt_h - 1.0).clamp(min=1.0)
+                std_h = torch.sqrt(var_h + 1e-4)
+                l_vh = F.relu(self.vicreg_var_gamma - std_h).mean()
+                ok_h = (cnt_h >= 2.0).float()
+                var_num = var_num + torch.where(cnt_h >= 2.0, l_vh, zero)
+                var_den = var_den + ok_h
+
+        l_var = torch.where(var_den > 0.0, var_num / var_den.clamp(min=1.0), zero)
+        l_cov = zero
+        if self.cross_head_cov_weight > 0.0:
+            n_heads = len(scaled_z)
+            d_cat = max(1, sum(dims))
+            cov_sum = zero
+            for i in range(n_heads):
+                zi = scaled_z[i]
+                vmi = valid_masks[i]
+                di = dims[i]
+                for j in range(i, n_heads):
+                    zj = scaled_z[j]
+                    vmj = valid_masks[j]
+                    joint = vmi & vmj
+                    n_j = joint.float().sum()
+                    jw = joint.float().unsqueeze(-1)
+                    ci = (zi - (zi * jw).sum(dim=0, keepdim=True) / n_j.clamp(min=1.0)) * jw
+                    cj = ci if i == j else (zj - (zj * jw).sum(dim=0, keepdim=True) / n_j.clamp(min=1.0)) * jw
+                    cov_ij = (ci.T @ cj) / (n_j - 1.0).clamp(min=1.0)
+                    if i == j:
+                        eye_i = torch.eye(di, device=device, dtype=torch.bool)
+                        blk = torch.where(eye_i, torch.zeros_like(cov_ij), cov_ij).pow(2).sum()
+                    else:
+                        blk = 2.0 * cov_ij.pow(2).sum()
+                    cov_sum = cov_sum + torch.where(n_j >= 2.0, blk, zero)
+            l_cov = cov_sum / float(d_cat)
+        return l_cov, l_var
+
+    def _chunk_consistency_loss(
+        self,
+        student: torch.Tensor,
+        teacher: torch.Tensor,
+        valid_mask: torch.Tensor,
+        pair_valid: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Static-shape intra-track chunk consistency: delta MSE + excess spread penalty `ReLU(d_s - d_t)`."""
+        B = student.shape[0]
+        device = student.device
+        zero = student.new_zeros((), dtype=torch.float32)
+        if B < 2 or (B % 2) != 0:
+            return zero, zero
+        vm = valid_mask.to(device=device, dtype=torch.bool)
+        vm_row = vm.unsqueeze(-1)
+        s_f = student.float()
+        t_f = teacher.detach().float()
+        s_clean = torch.where(vm_row, s_f, torch.zeros_like(s_f))
+        t_clean = torch.where(
+            vm_row,
+            t_f,
+            torch.nan_to_num(t_f, nan=0.0, posinf=0.0, neginf=0.0).mul(0.0),
+        )
+        s_n = F.normalize(s_clean, dim=-1)
+        t_n = F.normalize(t_clean, dim=-1)
+        s_a, s_b = s_n[0::2], s_n[1::2]
+        t_a, t_b = t_n[0::2], t_n[1::2]
+        p_ok = pair_valid.to(device=device, dtype=torch.bool) & vm[0::2] & vm[1::2]
+        s_dist = torch.sqrt((s_a - s_b).pow(2).sum(dim=-1).clamp(min=0.0) + 1e-8)
+        t_dist = torch.sqrt((t_a - t_b).pow(2).sum(dim=-1).clamp(min=0.0) + 1e-8)
+        spread_pen = F.relu(s_dist - t_dist)
+        pair_loss = self.chunk_consistency_spread_weight * spread_pen
+        if int(student.shape[-1]) == int(teacher.shape[-1]) and self.chunk_consistency_delta_weight > 0.0:
+            delta_mse = ((s_a - s_b) - (t_a - t_b)).pow(2).sum(dim=-1)
+            pair_loss = pair_loss + self.chunk_consistency_delta_weight * delta_mse
+        n_ok = p_ok.float().sum()
+        has_ok = n_ok > 0.0
+        raw = (pair_loss * p_ok.float()).sum() / n_ok.clamp(min=1.0)
+        return torch.where(has_ok, raw, zero), has_ok.float()
 
     def effective_weight_tensor(self, key: str) -> torch.Tensor:
         """Compute floor-protected effective weight for head `key`."""
@@ -1195,6 +1471,10 @@ class EncoderV2Stage1Loss(nn.Module):
         c2_ok_any = torch.zeros(B, dtype=torch.bool, device=device)
         c2_rel_vec: torch.Tensor | None = None
         c2_rel_ok: torch.Tensor | None = None
+        c2m_clean: torch.Tensor | None = None
+        c2m_ok: torch.Tensor | None = None
+        c2s_clean: torch.Tensor | None = None
+        c2s_ok: torch.Tensor | None = None
         if tgt_clap2_mid is not None and "clap2_mid_teacher" in out:
             c2m_clean, c2m_ok = sanitize_teacher_target(tgt_clap2_mid, c2_vm)
             c2_ok_any = c2_ok_any | c2m_ok
@@ -1221,6 +1501,28 @@ class EncoderV2Stage1Loss(nn.Module):
             if return_metrics:
                 valid_frac_tensors["clap2"] = zero
 
+        # 2b. Optional 960-d text-aligned CLAP2-L head (`F1`, `#626`)
+        tgt_clap2_l_raw = targets.get("clap2_l_whitened", targets.get("clap2_l"))
+        c2l_clean: torch.Tensor | None = None
+        c2l_ok: torch.Tensor | None = None
+        l_clap2_l = zero
+        if self.use_clap2_l:
+            if tgt_clap2_l_raw is not None and "clap2_l_emb" in out:
+                c2l_clean, c2l_ok = sanitize_teacher_target(tgt_clap2_l_raw, targets.get("valid_clap2_l"))
+                c2l_has = (c2l_ok.float().sum() > 0.0).float()
+                l_clap2_l = cosine_smooth_l1_loss(out["clap2_l_emb"], c2l_clean, mask=c2l_ok)
+                l_clap2_l = l_clap2_l / self._angular_disp_scale("clap2_l", c2l_clean, c2l_ok)
+                active_flags["clap2_l"] = c2l_has
+                if return_metrics:
+                    valid_frac_tensors["clap2_l"] = c2l_ok.float().mean()
+            else:
+                c2l_ok = torch.zeros(B, dtype=torch.bool, device=device)
+                active_flags["clap2_l"] = zero
+                if return_metrics:
+                    valid_frac_tensors["clap2_l"] = zero
+        elif tgt_clap2_l_raw is not None and "clap2_l_emb" in out:
+            c2l_clean, c2l_ok = sanitize_teacher_target(tgt_clap2_l_raw, targets.get("valid_clap2_l"))
+
         # 3. MERT-v2-30s (EP/ALF 1024-d + optional 3-group 1024-d + optional 512-d whitened)
         tgt_mert_ep = targets.get("mert_ep_alf")
         tgt_mert_grp = targets.get("mert_groups", targets.get("mert"))
@@ -1230,6 +1532,10 @@ class EncoderV2Stage1Loss(nn.Module):
         mert_ok_any = torch.zeros(B, dtype=torch.bool, device=device)
         mert_rel_vec: torch.Tensor | None = None
         mert_rel_ok: torch.Tensor | None = None
+        me_clean: torch.Tensor | None = None
+        me_ok: torch.Tensor | None = None
+        ms_clean: torch.Tensor | None = None
+        ms_ok: torch.Tensor | None = None
         if tgt_mert_ep is not None and "mert_teacher_ep_alf" in out:
             me_clean, me_ok = sanitize_teacher_target(tgt_mert_ep, mert_vm)
             mert_ok_any = mert_ok_any | me_ok
@@ -1482,7 +1788,12 @@ class EncoderV2Stage1Loss(nn.Module):
             "compact_rel": l_rel,
             "dynamics": l_dyn,
         }
+        if self.use_clap2_l:
+            losses["clap2_l"] = l_clap2_l
         total, weights = self._combine(losses, active_flags=active_flags, return_metrics=return_metrics)
+
+        same_track_mask = targets.get("same_track_mask")
+        pair_valid = targets.get("pair_valid")
 
         # Dispersive repulsion on active serving heads (prevents anisotropic cone collapse)
         l_disp = zero
@@ -1509,25 +1820,189 @@ class EncoderV2Stage1Loss(nn.Module):
         if self.clap2_dispersive_weight > 0.0 and B >= 4:
             total = total + self.clap2_dispersive_weight * l_disp_clap2
 
-        # 7b. Optional `v2.3.1` batch relational-cosine loss on MuLan & CLAP2 heads (static-shape, 0 graph breaks!)
+        # 7b. Optional `v2.3.1` batch relational-cosine loss on MuLan, CLAP2 & optional CLAP2-L heads
         l_rel_cos = zero
         l_rel_cos_mulan = zero
         l_rel_cos_clap2 = zero
+        l_rel_cos_clap2_l = zero
         if self.rel_cos_weight > 0.0 and B >= 2:
             rc_num = zero
             rc_den = zero
             if mu_clean is not None and "mulan_emb" in out:
-                l_rc_mu, act_rc_mu = self._pairwise_rel_cos_loss(out["mulan_emb"], mu_clean, mu_ok)
+                l_rc_mu, act_rc_mu = self._pairwise_rel_cos_loss(
+                    out["mulan_emb"], mu_clean, mu_ok, same_track_mask=same_track_mask
+                )
                 l_rel_cos_mulan = l_rc_mu
                 rc_num = rc_num + act_rc_mu * l_rc_mu
                 rc_den = rc_den + act_rc_mu
             if c2_rel_vec is not None and c2_rel_ok is not None and "clap2_emb" in out:
-                l_rc_c2, act_rc_c2 = self._pairwise_rel_cos_loss(out["clap2_emb"], c2_rel_vec, c2_rel_ok)
+                l_rc_c2, act_rc_c2 = self._pairwise_rel_cos_loss(
+                    out["clap2_emb"], c2_rel_vec, c2_rel_ok, same_track_mask=same_track_mask
+                )
                 l_rel_cos_clap2 = l_rc_c2
                 rc_num = rc_num + act_rc_c2 * l_rc_c2
                 rc_den = rc_den + act_rc_c2
+            if c2l_clean is not None and c2l_ok is not None and "clap2_l_emb" in out:
+                l_rc_c2l, act_rc_c2l = self._pairwise_rel_cos_loss(
+                    out["clap2_l_emb"], c2l_clean, c2l_ok, same_track_mask=same_track_mask
+                )
+                l_rel_cos_clap2_l = l_rc_c2l
+                rc_num = rc_num + act_rc_c2l * l_rc_c2l
+                rc_den = rc_den + act_rc_c2l
             l_rel_cos = torch.where(rc_den > 0.0, rc_num / rc_den.clamp(min=1.0), zero)
             total = total + self.rel_cos_weight * l_rel_cos
+
+        # 7c. Optional `#626` KoLeo anti-hubness uniformity loss (masks self, invalid, & same-track pairs)
+        l_koleo = zero
+        koleo_per_head: dict[str, torch.Tensor] = {}
+        if self.koleo_weight > 0.0 and B >= 2:
+            all_true_b = torch.ones(B, dtype=torch.bool, device=device)
+            ko_num = zero
+            ko_den = zero
+            head_lookup: dict[str, tuple[torch.Tensor | None, torch.Tensor]] = {
+                "mulan": (out.get("mulan_emb"), mu_ok if mu_clean is not None else all_true_b),
+                "clap2": (out.get("clap2_emb"), c2_rel_ok if c2_rel_ok is not None else all_true_b),
+                "clap2_l": (out.get("clap2_l_emb"), c2l_ok if c2l_clean is not None else all_true_b),
+                "mert": (out.get("mert_emb"), mert_rel_ok if mert_rel_ok is not None else all_true_b),
+                "stream_compact": (compact_mix_pool, mix_ok_item if mix_pool_rel is not None else all_true_b),
+            }
+            for h_name in self.koleo_heads:
+                entry = head_lookup.get(h_name)
+                if entry is None or entry[0] is None:
+                    continue
+                l_kh, act_kh = self._koleo_loss(entry[0], entry[1], same_track_mask=same_track_mask)
+                koleo_per_head[h_name] = l_kh
+                ko_num = ko_num + act_kh * l_kh
+                ko_den = ko_den + act_kh
+            l_koleo = torch.where(ko_den > 0.0, ko_num / ko_den.clamp(min=1.0), zero)
+            total = total + self.koleo_weight * l_koleo
+
+        # 7d. Optional `#626` batch relational-KL distillation on MuLan, CLAP2 & CLAP2-L
+        l_rel_kl = zero
+        l_rel_kl_mulan = zero
+        l_rel_kl_clap2 = zero
+        l_rel_kl_clap2_l = zero
+        if self.rel_kl_weight > 0.0 and B >= 2:
+            rk_num = zero
+            rk_den = zero
+            if mu_clean is not None and "mulan_emb" in out:
+                l_rk_mu, act_rk_mu = self._pairwise_rel_kl_loss(
+                    out["mulan_emb"], mu_clean, mu_ok, same_track_mask=same_track_mask
+                )
+                l_rel_kl_mulan = l_rk_mu
+                rk_num = rk_num + act_rk_mu * l_rk_mu
+                rk_den = rk_den + act_rk_mu
+            if c2_rel_vec is not None and c2_rel_ok is not None and "clap2_emb" in out:
+                l_rk_c2, act_rk_c2 = self._pairwise_rel_kl_loss(
+                    out["clap2_emb"], c2_rel_vec, c2_rel_ok, same_track_mask=same_track_mask
+                )
+                l_rel_kl_clap2 = l_rk_c2
+                rk_num = rk_num + act_rk_c2 * l_rk_c2
+                rk_den = rk_den + act_rk_c2
+            if c2l_clean is not None and c2l_ok is not None and "clap2_l_emb" in out:
+                l_rk_c2l, act_rk_c2l = self._pairwise_rel_kl_loss(
+                    out["clap2_l_emb"], c2l_clean, c2l_ok, same_track_mask=same_track_mask
+                )
+                l_rel_kl_clap2_l = l_rk_c2l
+                rk_num = rk_num + act_rk_c2l * l_rk_c2l
+                rk_den = rk_den + act_rk_c2l
+            l_rel_kl = torch.where(rk_den > 0.0, rk_num / rk_den.clamp(min=1.0), zero)
+            total = total + self.rel_kl_weight * l_rel_kl
+
+        # 7e. Optional `#626` cross-head VICReg covariance decorrelation & variance floor (`F2`)
+        l_cross_cov = zero
+        l_vicreg_var = zero
+        if (self.cross_head_cov_weight > 0.0 or self.vicreg_var_weight > 0.0) and B >= 2:
+            all_true_v = torch.ones(B, dtype=torch.bool, device=device)
+            vic_entries: list[tuple[str, torch.Tensor, torch.Tensor]] = []
+            if "mulan_emb" in out:
+                vic_entries.append(("mulan", out["mulan_emb"], mu_ok if mu_clean is not None else all_true_v))
+            if "clap2_emb" in out:
+                vic_entries.append(("clap2", out["clap2_emb"], c2_rel_ok if c2_rel_ok is not None else all_true_v))
+            if "clap2_l_emb" in out:
+                vic_entries.append(("clap2_l", out["clap2_l_emb"], c2l_ok if c2l_clean is not None else all_true_v))
+            if "mert_emb" in out:
+                vic_entries.append(("mert", out["mert_emb"], mert_rel_ok if mert_rel_ok is not None else all_true_v))
+            vic_entries.append(
+                ("stream_compact", compact_mix_pool, mix_ok_item if mix_pool_rel is not None else all_true_v)
+            )
+            if vic_entries:
+                l_cross_cov, l_vicreg_var = self._cross_head_vicreg_loss(vic_entries)
+                if self.cross_head_cov_weight > 0.0:
+                    total = total + self.cross_head_cov_weight * l_cross_cov
+                if self.vicreg_var_weight > 0.0:
+                    total = total + self.vicreg_var_weight * l_vicreg_var
+
+        # 7f. Optional `#626` intra-track 2-chunk consistency loss (`F4`)
+        l_chunk_cons = zero
+        chunk_cons_per_head: dict[str, torch.Tensor] = {}
+        if self.chunk_consistency_weight > 0.0 and pair_valid is not None and B >= 2 and (B % 2) == 0:
+            cc_num = zero
+            cc_den = zero
+            for h_name in self.chunk_consistency_heads:
+                if h_name == "mulan" and mu_clean is not None and "mulan_emb" in out:
+                    l_cc, act_cc = self._chunk_consistency_loss(out["mulan_emb"], mu_clean, mu_ok, pair_valid)
+                    chunk_cons_per_head["mulan"] = l_cc
+                    cc_num = cc_num + act_cc * l_cc
+                    cc_den = cc_den + act_cc
+                elif h_name == "clap2":
+                    c2_cc_terms: list[torch.Tensor] = []
+                    c2_cc_acts: list[torch.Tensor] = []
+                    if c2s_clean is not None and c2s_ok is not None and "clap2_emb" in out:
+                        l_cc_s, act_cc_s = self._chunk_consistency_loss(out["clap2_emb"], c2s_clean, c2s_ok, pair_valid)
+                        c2_cc_terms.append(l_cc_s * act_cc_s)
+                        c2_cc_acts.append(act_cc_s)
+                    elif c2m_clean is not None and c2m_ok is not None and "clap2_emb" in out:
+                        # Serving 512-d clap2_emb still receives dimension-agnostic excess spread penalty vs clap2_mid
+                        l_cc_se, act_cc_se = self._chunk_consistency_loss(out["clap2_emb"], c2m_clean, c2m_ok, pair_valid)
+                        c2_cc_terms.append(l_cc_se * act_cc_se)
+                        c2_cc_acts.append(act_cc_se)
+                    if c2m_clean is not None and c2m_ok is not None and "clap2_mid_teacher" in out:
+                        l_cc_m, act_cc_m = self._chunk_consistency_loss(
+                            out["clap2_mid_teacher"], c2m_clean, c2m_ok, pair_valid
+                        )
+                        c2_cc_terms.append(l_cc_m * act_cc_m)
+                        c2_cc_acts.append(act_cc_m)
+                    if c2_cc_terms:
+                        c2_act_sum = sum(c2_cc_acts)
+                        l_cc_c2 = torch.where(c2_act_sum > 0.0, sum(c2_cc_terms) / c2_act_sum.clamp(min=1.0), zero)
+                        act_c2 = (c2_act_sum > 0.0).float()
+                        chunk_cons_per_head["clap2"] = l_cc_c2
+                        cc_num = cc_num + act_c2 * l_cc_c2
+                        cc_den = cc_den + act_c2
+                elif h_name == "clap2_l" and c2l_clean is not None and c2l_ok is not None and "clap2_l_emb" in out:
+                    l_cc_c2l, act_cc_c2l = self._chunk_consistency_loss(
+                        out["clap2_l_emb"], c2l_clean, c2l_ok, pair_valid
+                    )
+                    chunk_cons_per_head["clap2_l"] = l_cc_c2l
+                    cc_num = cc_num + act_cc_c2l * l_cc_c2l
+                    cc_den = cc_den + act_cc_c2l
+                elif h_name == "mert":
+                    m_cc_terms: list[torch.Tensor] = []
+                    m_cc_acts: list[torch.Tensor] = []
+                    if ms_clean is not None and ms_ok is not None and "mert_emb" in out:
+                        l_cc_ms, act_cc_ms = self._chunk_consistency_loss(out["mert_emb"], ms_clean, ms_ok, pair_valid)
+                        m_cc_terms.append(l_cc_ms * act_cc_ms)
+                        m_cc_acts.append(act_cc_ms)
+                    elif me_clean is not None and me_ok is not None and "mert_emb" in out:
+                        l_cc_me0, act_cc_me0 = self._chunk_consistency_loss(out["mert_emb"], me_clean, me_ok, pair_valid)
+                        m_cc_terms.append(l_cc_me0 * act_cc_me0)
+                        m_cc_acts.append(act_cc_me0)
+                    if me_clean is not None and me_ok is not None and "mert_teacher_ep_alf" in out:
+                        l_cc_me, act_cc_me = self._chunk_consistency_loss(
+                            out["mert_teacher_ep_alf"], me_clean, me_ok, pair_valid
+                        )
+                        m_cc_terms.append(l_cc_me * act_cc_me)
+                        m_cc_acts.append(act_cc_me)
+                    if m_cc_terms:
+                        m_act_sum = sum(m_cc_acts)
+                        l_cc_m = torch.where(m_act_sum > 0.0, sum(m_cc_terms) / m_act_sum.clamp(min=1.0), zero)
+                        act_m = (m_act_sum > 0.0).float()
+                        chunk_cons_per_head["mert"] = l_cc_m
+                        cc_num = cc_num + act_m * l_cc_m
+                        cc_den = cc_den + act_m
+            l_chunk_cons = torch.where(cc_den > 0.0, cc_num / cc_den.clamp(min=1.0), zero)
+            total = total + self.chunk_consistency_weight * l_chunk_cons
 
         # 8. Optional `v2.2` Acoustic MRL-64/128/256 coarse retrieval head supervision (zero leakage,
         # strictly branchless static-shape tensor ops for torch.compile / zero graph breaks!)
@@ -1631,13 +2106,32 @@ class EncoderV2Stage1Loss(nn.Module):
             metrics["loss_rel_cos"] = float(l_rel_cos.detach().item())
             metrics["loss_rel_cos_mulan"] = float(l_rel_cos_mulan.detach().item())
             metrics["loss_rel_cos_clap2"] = float(l_rel_cos_clap2.detach().item())
+            if self.use_clap2_l or "clap2_l_emb" in out:
+                metrics["loss_rel_cos_clap2_l"] = float(l_rel_cos_clap2_l.detach().item())
+        if self.koleo_weight > 0.0:
+            metrics["loss_koleo"] = float(l_koleo.detach().item())
+            for h_k, h_v in koleo_per_head.items():
+                metrics[f"loss_koleo_{h_k}"] = float(h_v.detach().item())
+        if self.rel_kl_weight > 0.0:
+            metrics["loss_rel_kl"] = float(l_rel_kl.detach().item())
+            metrics["loss_rel_kl_mulan"] = float(l_rel_kl_mulan.detach().item())
+            metrics["loss_rel_kl_clap2"] = float(l_rel_kl_clap2.detach().item())
+            if self.use_clap2_l or "clap2_l_emb" in out:
+                metrics["loss_rel_kl_clap2_l"] = float(l_rel_kl_clap2_l.detach().item())
+        if self.cross_head_cov_weight > 0.0 or self.vicreg_var_weight > 0.0:
+            metrics["loss_cross_head_cov"] = float(l_cross_cov.detach().item())
+            metrics["loss_vicreg_var"] = float(l_vicreg_var.detach().item())
+        if self.chunk_consistency_weight > 0.0:
+            metrics["loss_chunk_consistency"] = float(l_chunk_cons.detach().item())
+            for h_k, h_v in chunk_cons_per_head.items():
+                metrics[f"loss_chunk_consistency_{h_k}"] = float(h_v.detach().item())
         if "acoustic_mrl_emb" in out:
             metrics["loss_acoustic_mrl"] = float(l_ac_mrl.detach().item())
             metrics["loss_dispersive_acoustic_mrl"] = float(l_ac_mrl_disp.detach().item())
             for d_k, d_v in ac_mrl_per_dim.items():
                 metrics[f"loss_acoustic_mrl_d{d_k}"] = float(d_v.detach().item())
         w_sum = sum(weights.values()) or 1.0
-        for k in self.TEACHER_KEYS:
+        for k in self._active_teacher_keys:
             wk = weights.get(k, 0.0)
             metrics[f"weight_{k}"] = wk
             metrics[f"weight_share_{k}"] = wk / w_sum
@@ -1750,7 +2244,7 @@ def compute_v2_acoustic_anchor_loss(
         total = ref_t.new_zeros((), dtype=torch.float32)
         w_sum = 0.0
 
-        for key, weight in (("mulan_emb", 1.0), ("clap2_emb", 1.0), ("mert_emb", 1.0)):
+        for key, weight in (("mulan_emb", 1.0), ("clap2_emb", 1.0), ("clap2_l_emb", 1.0), ("mert_emb", 1.0)):
             if key in out and key in anchor:
                 total = total + weight * _unit_cosine_drift(out[key], anchor[key])
                 w_sum += weight
@@ -2952,6 +3446,160 @@ def build_cosine_scheduler(
     return sched
 
 
+def build_stage1_warmstart_cosine_scheduler(
+    optimizer: torch.optim.Optimizer,
+    *,
+    warmup_steps: int,
+    total_steps: int,
+    freeze_trunk_steps: int = 0,
+    min_lr_ratio: float = 0.05,
+) -> torch.optim.lr_scheduler.LambdaLR:
+    """Fresh cosine LR schedule for Stage-1 warm-start/polish with static-graph trunk freeze warmup.
+
+    For param groups tagged `is_new_head=True` (e.g. newly added `clap2_l` head):
+      standard linear warmup (`warmup_steps`) + cosine decay over `total_steps` down to `min_lr_ratio`.
+    For trunk / pretrained groups (`is_new_head=False`):
+      scales LR to exact `0.0` for `step < freeze_trunk_steps` (keeping static compiled graph without
+      mutating `requires_grad`!), then runs linear warmup + cosine decay over `[freeze_trunk_steps, total_steps]`.
+    """
+    w = max(0, int(warmup_steps))
+    tot = max(1, int(total_steps))
+    f_steps = max(0, int(freeze_trunk_steps))
+    min_r = min(1.0, max(0.0, float(min_lr_ratio)))
+
+    def _new_head_lambda(step: int) -> float:
+        s = int(step)
+        if w > 0 and s < w:
+            return float(s + 1) / float(w)
+        if tot <= w:
+            return min_r
+        prog = min(1.0, max(0.0, float(s - w) / float(max(1, tot - w))))
+        cos_val = 0.5 * (1.0 + math.cos(math.pi * prog))
+        return min_r + (1.0 - min_r) * cos_val
+
+    def _trunk_lambda(step: int) -> float:
+        s = int(step)
+        if s < f_steps:
+            return 0.0
+        s_eff = s - f_steps
+        tot_eff = max(1, tot - f_steps)
+        w_eff = min(w, tot_eff)
+        if w_eff > 0 and s_eff < w_eff:
+            return float(s_eff + 1) / float(w_eff)
+        if tot_eff <= w_eff:
+            return min_r
+        prog = min(1.0, max(0.0, float(s_eff - w_eff) / float(max(1, tot_eff - w_eff))))
+        cos_val = 0.5 * (1.0 + math.cos(math.pi * prog))
+        return min_r + (1.0 - min_r) * cos_val
+
+    lambdas = [
+        _new_head_lambda if bool(g.get("is_new_head", False)) else _trunk_lambda
+        for g in optimizer.param_groups
+    ]
+    meta = _extract_xla_lr_groups(optimizer)
+    try:
+        sched = torch.optim.lr_scheduler.LambdaLR(optimizer, lambdas)
+    finally:
+        _rebind_xla_lr_groups(meta)
+    return sched
+
+
+def build_stage1_warmstart_param_groups(
+    model: EncoderV2Base,
+    criterion: nn.Module | None,
+    *,
+    lr: float,
+    weight_decay: float = 0.05,
+    new_head_lr_mult: float = 1.0,
+    new_head_prefixes: tuple[str, ...] = STAGE1_WARMSTART_ALLOWED_NEW_PREFIXES,
+    exclude_cf_in_stage1: bool = False,
+) -> list[dict[str, Any]]:
+    """Split Stage-1 trainable params into trunk vs newly-initialized head groups (`new_head_lr_mult`)."""
+    eff_lr = float(lr)
+    mult = float(new_head_lr_mult)
+    if not math.isfinite(eff_lr) or eff_lr <= 0.0:
+        raise ValueError(f"lr must be finite and > 0, got {lr}")
+    if not math.isfinite(mult) or mult <= 0.0:
+        raise ValueError(f"new_head_lr_mult must be finite and > 0, got {new_head_lr_mult}")
+
+    raw_m = getattr(model, "_orig_mod", model)
+    prefixes = tuple(str(p) for p in new_head_prefixes if str(p))
+    no_decay_tokens = (
+        "bias",
+        "norm",
+        "ln_",
+        "subln",
+        "logits",
+        "log_vars",
+        "logit_scale",
+        "logit_bias",
+        "gamma_conv",
+        "gamma_ffn",
+        "tap_gates",
+        "fusion_gamma",
+        "acoustic_cf_res_gate",
+    )
+
+    trunk_decay: list[nn.Parameter] = []
+    trunk_no_decay: list[nn.Parameter] = []
+    new_decay: list[nn.Parameter] = []
+    new_no_decay: list[nn.Parameter] = []
+
+    for name, p in raw_m.named_parameters():
+        if not p.requires_grad:
+            continue
+        clean_name = name.removeprefix("_orig_mod.")
+        if exclude_cf_in_stage1 and clean_name.startswith("cf_branch."):
+            continue
+        lname = clean_name.lower()
+        is_no_decay = (p.ndim < 2) or any(tok in lname for tok in no_decay_tokens)
+        is_new = bool(prefixes) and clean_name.startswith(prefixes)
+        if is_new:
+            (new_no_decay if is_no_decay else new_decay).append(p)
+        else:
+            (trunk_no_decay if is_no_decay else trunk_decay).append(p)
+
+    if criterion is not None:
+        for p in criterion.parameters():
+            if p.requires_grad:
+                trunk_no_decay.append(p)
+
+    groups: list[dict[str, Any]] = []
+    if trunk_decay:
+        groups.append({
+            "params": trunk_decay,
+            "lr": eff_lr,
+            "weight_decay": float(weight_decay),
+            "group_name": "trunk_decay",
+            "is_new_head": False,
+        })
+    if trunk_no_decay:
+        groups.append({
+            "params": trunk_no_decay,
+            "lr": eff_lr,
+            "weight_decay": 0.0,
+            "group_name": "trunk_no_decay",
+            "is_new_head": False,
+        })
+    if new_decay:
+        groups.append({
+            "params": new_decay,
+            "lr": eff_lr * mult,
+            "weight_decay": float(weight_decay),
+            "group_name": "new_head_decay",
+            "is_new_head": True,
+        })
+    if new_no_decay:
+        groups.append({
+            "params": new_no_decay,
+            "lr": eff_lr * mult,
+            "weight_decay": 0.0,
+            "group_name": "new_head_no_decay",
+            "is_new_head": True,
+        })
+    return groups
+
+
 def apply_ema_state_to_model(
     model: nn.Module,
     ema_state: dict[str, Any] | None,
@@ -3092,12 +3740,19 @@ def build_v2_adamw(
     exclude_cf_in_stage1: bool = False,
     trunk_lr: float | None = None,
     lr_decay: float = 0.85,
+    new_head_lr_mult: float = 1.0,
+    new_head_prefixes: tuple[str, ...] | None = None,
+    separate_new_head_groups: bool = False,
 ) -> torch.optim.AdamW:
     """Construct `AdamW(fused=True)` on CUDA/TPU, `capturable=True, foreach=False` on XLA, or CPU fallback.
 
     When `stage == 'stage1'` and `exclude_cf_in_stage1=True`, excludes unused `cf_branch.*`
     parameters (74 tensors / 7.16M params in v2.2_base) from optimizer groups so `clip_grad_norm_`,
     AdamW state allocation, and compiled post-backward steps avoid pointless work on Stage-2 weights.
+    When `stage == 'stage1'` and (`separate_new_head_groups=True` or `new_head_lr_mult != 1.0`), splits
+    newly initialized head modules (`new_head_prefixes`, default `STAGE1_WARMSTART_ALLOWED_NEW_PREFIXES`)
+    into dedicated param groups with `lr * new_head_lr_mult` and `is_new_head=True` for static-graph
+    warm-start polish.
     When `stage == 'stage2'` and `model.stage2_unfrozen_blocks > 0`, applies exponential layer-wise
     LR decay (`trunk_lr * lr_decay^(top_block_idx - block_idx)`) across unfrozen trunk blocks while
     keeping `cf_branch` and `criterion` at `lr`.
@@ -3114,16 +3769,30 @@ def build_v2_adamw(
             lr_decay=lr_decay,
             weight_decay=weight_decay,
         )
+    elif stage == "stage1" and (bool(separate_new_head_groups) or abs(float(new_head_lr_mult) - 1.0) > 1e-12):
+        groups = build_stage1_warmstart_param_groups(
+            raw_m,
+            criterion,
+            lr=lr,
+            weight_decay=weight_decay,
+            new_head_lr_mult=float(new_head_lr_mult),
+            new_head_prefixes=(
+                STAGE1_WARMSTART_ALLOWED_NEW_PREFIXES
+                if new_head_prefixes is None
+                else tuple(new_head_prefixes)
+            ),
+            exclude_cf_in_stage1=bool(exclude_cf_in_stage1),
+        )
     else:
         groups = build_adamw_param_groups(model, criterion, lr=lr, weight_decay=weight_decay, cautious=False)
-    if stage == "stage1" and exclude_cf_in_stage1:
-        cf_ids = {id(p) for n, p in raw_m.named_parameters() if n.startswith("cf_branch.")}
-        if cf_ids:
-            groups = [
-                {**g, "params": [p for p in g["params"] if id(p) not in cf_ids]}
-                for g in groups
-            ]
-            groups = [g for g in groups if g["params"]]
+        if stage == "stage1" and exclude_cf_in_stage1:
+            cf_ids = {id(p) for n, p in raw_m.named_parameters() if n.startswith("cf_branch.")}
+            if cf_ids:
+                groups = [
+                    {**g, "params": [p for p in g["params"] if id(p) not in cf_ids]}
+                    for g in groups
+                ]
+                groups = [g for g in groups if g["params"]]
     any_cuda = any(p.is_cuda for g in groups for p in g["params"])
     any_tpu = any(p.device.type == "tpu" for g in groups for p in g["params"])
     any_xla = any(p.device.type == "xla" for g in groups for p in g["params"])
@@ -5746,8 +6415,129 @@ def load_v2_checkpoint(
     }
 
 
+def init_stage1_from_checkpoint(
+    model: EncoderV2Base,
+    ckpt_path: str | Path,
+    *,
+    use_ema: bool = True,
+    allowed_new_prefixes: tuple[str, ...] = STAGE1_WARMSTART_ALLOWED_NEW_PREFIXES,
+    allow_cf_branch_mismatch: bool = False,
+) -> dict[str, Any]:
+    """Strict-whitelist Stage-1 warm-start / polish weight loader (`#626`).
+
+    Loads weights from an existing `v2.3`/`v2.3.1` Stage-1 checkpoint onto CPU (preferring EMA shadow
+    weights when `use_ema=True`), allowing `strict=False` ONLY for explicitly whitelisted newly-added
+    modules (default: `pool_clap2_l.*`, `clap2_l_head.*`, `head_norms.clap2_l.*`, `layer_weights.clap2_l.*`,
+    plus opt-in adapter prefixes passed via `allowed_new_prefixes`).
+
+    FAILS CLOSED with `ValueError` on ANY:
+      - non-dict / empty checkpoint payload
+      - unexpected key not present in `model.state_dict()`
+      - shape mismatch on any loaded key
+      - missing key outside `allowed_new_prefixes`
+      - non-finite (NaN/Inf) floating-point tensor
+    """
+    raw_model = getattr(model, "_orig_mod", model)
+    ckpt_p = Path(ckpt_path)
+    blob = torch.load(ckpt_p, map_location="cpu", weights_only=False)
+    if not isinstance(blob, dict):
+        raise ValueError(f"Stage-1 warm-start checkpoint {ckpt_p} must be a dict payload, got {type(blob).__name__}")
+
+    def _clean(obj: Any) -> dict[str, torch.Tensor]:
+        if not isinstance(obj, dict):
+            return {}
+        return {
+            (k.removeprefix("_orig_mod.") if k.startswith("_orig_mod.") else k): v
+            for k, v in obj.items()
+            if isinstance(v, torch.Tensor)
+        }
+
+    model_state = _clean(blob.get("model_state"))
+    ema_shadow: dict[str, torch.Tensor] = {}
+    if use_ema:
+        raw_ema = blob.get("ema_state")
+        if isinstance(raw_ema, dict):
+            ema_shadow = _clean(raw_ema.get("shadow", raw_ema))
+
+    merged: dict[str, torch.Tensor] = {}
+    merged.update(model_state)
+    if use_ema and ema_shadow:
+        merged.update(ema_shadow)
+    if not merged:
+        raise ValueError(
+            f"Stage-1 warm-start checkpoint {ckpt_p} has no tensor weights in model_state"
+            + (" or ema_state" if use_ema else "")
+        )
+
+    target_sd = raw_model.state_dict()
+    eff_allowed = tuple(str(p) for p in allowed_new_prefixes if str(p))
+    if allow_cf_branch_mismatch:
+        eff_allowed = eff_allowed + ("cf_branch.",)
+
+    filtered: dict[str, torch.Tensor] = {}
+    unexpected_keys: list[str] = []
+    shape_mismatches: list[str] = []
+    reinitialized_cf_keys: list[str] = []
+
+    for k, v in merged.items():
+        if k not in target_sd:
+            if allow_cf_branch_mismatch and k.startswith("cf_branch."):
+                reinitialized_cf_keys.append(k)
+                continue
+            unexpected_keys.append(k)
+            continue
+        dst = target_sd[k]
+        if tuple(v.shape) != tuple(dst.shape):
+            if allow_cf_branch_mismatch and k.startswith("cf_branch."):
+                reinitialized_cf_keys.append(k)
+                continue
+            shape_mismatches.append(f"{k}: ckpt={tuple(v.shape)} vs model={tuple(dst.shape)}")
+            continue
+        if v.is_floating_point() and not bool(torch.isfinite(v).all().item()):
+            raise ValueError(f"Stage-1 warm-start checkpoint {ckpt_p} contains non-finite tensor for key {k!r}")
+        filtered[k] = v
+
+    if unexpected_keys:
+        raise ValueError(
+            f"Stage-1 warm-start fail-closed: {len(unexpected_keys)} unexpected key(s) in {ckpt_p}: "
+            f"{unexpected_keys[:8]}"
+        )
+    if shape_mismatches:
+        raise ValueError(
+            f"Stage-1 warm-start fail-closed: {len(shape_mismatches)} shape mismatch(es) in {ckpt_p}: "
+            f"{shape_mismatches[:8]}"
+        )
+
+    missing_keys = [k for k in target_sd.keys() if k not in filtered]
+    disallowed_missing = [k for k in missing_keys if not (eff_allowed and k.startswith(eff_allowed))]
+    if disallowed_missing:
+        raise ValueError(
+            f"Stage-1 warm-start fail-closed: {len(disallowed_missing)} non-whitelisted missing key(s) "
+            f"relative to {ckpt_p}: {disallowed_missing[:8]} (allowed prefixes={eff_allowed})"
+        )
+
+    raw_model.load_state_dict(filtered, strict=False)
+    if not raw_model.cfg.use_trajectory_delta:
+        raw_model.disable_trajectory_delta()
+
+    new_module_keys = [k for k in missing_keys if not k.startswith("cf_branch.")]
+    return {
+        "ckpt_path": str(ckpt_p),
+        "n_loaded": int(len(filtered)),
+        "n_expected": int(len(target_sd)),
+        "used_ema": bool(use_ema and bool(ema_shadow)),
+        "n_ema_shadow_keys": int(len(ema_shadow)),
+        "n_model_state_keys": int(len(model_state)),
+        "new_module_keys": new_module_keys,
+        "reinitialized_cf_keys": sorted(set(reinitialized_cf_keys + [k for k in missing_keys if k.startswith("cf_branch.")])),
+        "source_step": int(blob.get("step", 0)),
+        "source_arch_version": str(blob.get("arch_version") or "unknown"),
+    }
+
+
 __all__ = [
     "ALL4_WHITENED_TEACHER_KEYS",
+    "STAGE1_WARMSTART_ALLOWED_NEW_PREFIXES",
     "CFOnlyModelEMA",
     "CommercialMasteringAugConfig",
     "CommercialMasteringAugmentor",
@@ -5770,6 +6560,8 @@ __all__ = [
     "apply_ema_state_to_model",
     "build_cosine_scheduler",
     "build_stage1_anchor_reference",
+    "build_stage1_warmstart_cosine_scheduler",
+    "build_stage1_warmstart_param_groups",
     "build_stage2_llrd_param_groups",
     "build_v2_adamw",
     "build_wsd_lr_lambda",
@@ -5777,6 +6569,7 @@ __all__ = [
     "compute_active_drop_ratio",
     "compute_v2_acoustic_anchor_loss",
     "in_raw_audio_parity_tail",
+    "init_stage1_from_checkpoint",
     "load_v2_checkpoint",
     "sanitize_scalar_target",
     "sanitize_teacher_target",
