@@ -42,14 +42,19 @@ from w3_train_worker import PreflightConfig, run_preflight_gate
 
 def _tiny_v23_cfg(*, drop_ratio: float = 0.4667, grad_checkpoint: bool = True) -> EncoderV2BaseConfig:
     cfg = EncoderV2BaseConfig.from_preset("v2.3-w4-wide")
-    cfg.n_layers = 2
-    cfg.n_early_layers = 1
-    cfg.d_model = 128
+    cfg.n_layers = 1
+    cfg.n_early_layers = 0
+    cfg.d_model = 64
     cfg.n_heads = 2
     cfg.n_kv_heads = 2
-    cfg.ffn_dim = 256
-    cfg.early_ffn_dim = 256
+    cfg.ffn_dim = 128
+    cfg.early_ffn_dim = 128
+    cfg.stem_ffn_dim = 128
     cfg.readout_heads = 2
+    cfg.cf_side_adapter_layers = 1
+    cfg.cf_side_adapter_dim = 32
+    cfg.cf_side_adapter_ffn_dim = 64
+    cfg.cf_side_adapter_fusion_dim = 64
     cfg.grad_checkpoint = bool(grad_checkpoint)
     cfg.grad_checkpoint_every = 1
     cfg.grad_checkpoint_early = True
@@ -113,12 +118,11 @@ def _count_eager_device_ops(prof: Any) -> collections.Counter[str]:
     return eager_dev
 
 
-def test_compiled_fullstep_zero_graph_breaks_and_bounded_10step_recompiles() -> None:
-    """Verify 0 Dynamo graph breaks on all compiled kernels, 0 eager AccumulateGrad/aliasing ops, and <=4 Dynamo compiles over 10 steps (T=128 -> reset -> T=240)."""
+def test_compiled_fullstep_zero_graph_breaks() -> None:
+    """Verify 0 Dynamo graph breaks on Stage1ForwardLossModule (T=128 & T=240) + accum + step_accum."""
     torch.manual_seed(42)
     feats, aux, targets = build_synthetic_stage1_batch(2, torch.device("cpu"), seed=42)
 
-    # 1. Zero Dynamo graph breaks on Stage1ForwardLossModule (T=128 & T=240) + accum + step_accum
     m0 = EncoderV2Base(_tiny_v23_cfg()).train()
     c0 = EncoderV2Stage1Loss().train()
     o0 = build_v2_adamw(m0, c0, lr=3e-4, weight_decay=0.05, stage="stage1", exclude_cf_in_stage1=True)
@@ -173,9 +177,16 @@ def test_compiled_fullstep_zero_graph_breaks_and_bounded_10step_recompiles() -> 
     )
     assert int(exp_step.graph_count) == 1 and int(exp_step.graph_break_count) == 0, f"step_accum breaks: {exp_step.break_reasons}"
 
-    # 2. 10-step trace for grad_accum=2 (and ga=6 verified in separate profiling):
+
+@pytest.mark.parametrize("ga", [2, 6])
+def test_compiled_fullstep_zero_graph_breaks_and_bounded_10step_recompiles(ga: int) -> None:
+    """Verify 0 eager AccumulateGrad/aliasing ops and <=4 Dynamo compiles over 10 steps (T=128 -> reset -> T=240)."""
+    torch.manual_seed(42)
+    feats, aux, targets = build_synthetic_stage1_batch(2, torch.device("cpu"), seed=42)
+
+    # 10-step trace for grad_accum in (2, 6):
     # step 0 metrics=True, steps 1..6 T=128 with checkpoint+EMA restore + reset() before step 4, steps 7..9 T=240 tail
-    for ga in (2, 6):
+    for ga in (ga,):
         torch._dynamo.reset()
         compile_events: list[tuple[str, str, int]] = []
         compiled_inv: collections.Counter[str] = collections.Counter()
@@ -294,7 +305,7 @@ def test_compiled_fullstep_grad_accum_exact_parity(grad_accum: int) -> None:
         opt_new, m_new, ema=ema_new, grad_clip=1.0, skip_ema_prefixes=("cf_branch.",), compile_backend="aot_eager"
     )
 
-    batches = [build_synthetic_stage1_batch(2, torch.device("cpu"), seed=200 + i) for i in range(grad_accum * 3)]
+    batches = [build_synthetic_stage1_batch(2, torch.device("cpu"), t_frames=144, seed=200 + i) for i in range(grad_accum * 3)]
     loss_scale = 1.0 / float(grad_accum)
     for step in range(3):
         mb_sum_ref: torch.Tensor | None = None
@@ -355,7 +366,7 @@ def test_compiled_fullstep_nan_inf_fail_closed_all_microbatches_and_recovery(gra
         opt, m, ema=ema, grad_clip=grad_clip, skip_ema_prefixes=("cf_branch.",), compile_backend="aot_eager"
     )
 
-    feats, aux, targets = build_synthetic_stage1_batch(2, torch.device("cpu"), seed=91)
+    feats, aux, targets = build_synthetic_stage1_batch(2, torch.device("cpu"), t_frames=144, seed=91)
     ga = 2
     loss_scale = 0.5
 
@@ -473,7 +484,7 @@ def test_compiled_fullstep_preflight_gate_and_orphaned_state_fail_closed(tmp_pat
         compile_backend=_make_counting_backend("post_bwd", compile_events, compiled_inv),
     )
 
-    feats, aux, targets = build_synthetic_stage1_batch(2, torch.device("cpu"), seed=55)
+    feats, aux, targets = build_synthetic_stage1_batch(2, torch.device("cpu"), t_frames=144, seed=55)
     gate_calls = [0]
 
     def _step_fn() -> dict[str, Any]:

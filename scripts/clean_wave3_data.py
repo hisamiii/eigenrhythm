@@ -24,9 +24,9 @@ from __future__ import annotations
 import argparse
 import ast
 import csv
-import io
 import json
 import logging
+import multiprocessing
 import os
 import sys
 import tarfile
@@ -38,13 +38,13 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-import soundfile as sf
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(_REPO_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT / "src"))
 
 from eigenrhythm.audio.hygiene import (  # noqa: E402
+    AUDIO_SCAN_EXTS as _AUDIO_EXTS,
     GENERIC_PLACEHOLDER_TITLES as GENERIC_PLACEHOLDER_TITLES,
     AudioHygieneConfig as AudioHygieneConfig,
     _fp_pigeonhole_keys as _fp_pigeonhole_keys,
@@ -52,6 +52,8 @@ from eigenrhythm.audio.hygiene import (  # noqa: E402
     analyze_pcm_dsp as analyze_pcm_dsp,
     compute_clip_seek_offsets as compute_clip_seek_offsets,
     compute_compact_fingerprint as compute_compact_fingerprint,
+    scan_one_shard_worker as _scan_one_shard_worker,
+    scan_tar_entries_chunk_worker as _scan_tar_entries_chunk_worker,
 )
 
 log = logging.getLogger("wave3_hygiene")
@@ -121,56 +123,45 @@ def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
     os.replace(tmp, path)
 
 
-def _scan_one_shard_worker(args: tuple[str, dict[str, Any]]) -> dict[str, Any]:
-    """Decode and DSP-audit every `.opus` track inside a single `.tar` shard."""
-    shard_path_str, cfg_dict = args
-    cfg = AudioHygieneConfig(**cfg_dict)
-    sp = Path(shard_path_str)
-    t0 = time.time()
-    records: list[dict[str, Any]] = []
-    with tarfile.open(sp, "r:*") as tf:
-        for member in tf:
-            if not member.isfile():
-                continue
-            name = Path(member.name)
-            if name.suffix.lower() not in {".opus", ".ogg", ".wav", ".flac", ".mp3"}:
-                continue
-            stem = str(name.with_suffix(""))
-            fobj = tf.extractfile(member)
-            if fobj is None:
-                records.append({"stem": stem, "shard": sp.name, "ok": False, "reasons": ["corrupt_or_nonfinite"], "fingerprint": ""})
-                continue
-            raw = fobj.read()
-            err_msg = ""
-            try:
-                pcm, sr = sf.read(io.BytesIO(raw), dtype="float32", always_2d=True)
-                res = analyze_pcm_dsp(
-                    pcm,
-                    int(sr),
-                    cfg,
-                    post_opus=name.suffix.lower() in {".opus", ".ogg"},
-                )
-            except Exception as exc:  # noqa: BLE001
-                err_msg = f"{type(exc).__name__}: {exc}"
-                log.warning("DSP decode/audit failed on %s/%s: %s", sp.name, stem, err_msg)
-                res = {"ok": False, "reasons": ["corrupt_or_nonfinite"], "metrics": {}, "fingerprint": ""}
-            records.append(
-                {
-                    "stem": stem,
-                    "shard": sp.name,
-                    "ok": bool(res["ok"]),
-                    "reasons": list(res["reasons"]),
-                    "metrics": res.get("metrics", {}),
-                    "fingerprint": res.get("fingerprint", ""),
-                    "error": err_msg,
-                }
-            )
-    return {
-        "shard": sp.name,
-        "n_tracks": len(records),
-        "seconds": round(time.time() - t0, 2),
-        "records": records,
-    }
+def _list_uncompressed_tar_audio_entries(sp: Path) -> list[tuple[str, int, int, bool]] | None:
+    """Return `(stem, offset_data, size, is_post_opus)` if `sp` is an uncompressed `.tar`, else None."""
+    if sp.suffix.lower() != ".tar":
+        return None
+    entries: list[tuple[str, int, int, bool]] = []
+    try:
+        with tarfile.open(sp, "r") as tf:
+            for member in tf:
+                if not member.isfile():
+                    continue
+                name = Path(member.name)
+                suf = name.suffix.lower()
+                if suf not in _AUDIO_EXTS:
+                    continue
+                stem = str(name.with_suffix(""))
+                entries.append((stem, int(member.offset_data), int(member.size), suf in {".opus", ".ogg"}))
+    except tarfile.ReadError:
+        return None
+    return entries
+
+
+def _load_valid_dsp_shard_ckpt(ckpt_path: Path, sp: Path, cfg_dict: dict[str, Any]) -> dict[str, Any] | None:
+    """Return validated shard DSP checkpoint payload, or None if missing/stale/corrupt."""
+    if not ckpt_path.is_file():
+        return None
+    try:
+        data = json.loads(ckpt_path.read_text(encoding="utf-8"))
+        if data.get("shard") != sp.name:
+            return None
+        if int(data.get("shard_size", -1)) != int(sp.stat().st_size):
+            return None
+        if data.get("config") != cfg_dict:
+            return None
+        recs = data.get("records")
+        if not isinstance(recs, list) or int(data.get("n_tracks", -1)) != len(recs):
+            return None
+        return data
+    except Exception:  # noqa: BLE001
+        return None
 
 
 def scan_audio_shards_dsp(
@@ -179,24 +170,92 @@ def scan_audio_shards_dsp(
     *,
     cfg: AudioHygieneConfig = AudioHygieneConfig(),
     workers: int = 8,
+    resume: bool = False,
+    checkpoint_dir: Path | None = None,
 ) -> dict[str, Any]:
-    """Scan `.tar` audio shards in parallel on CPU and report DSP + spectral-fp drops."""
+    """Scan `.tar` audio shards in parallel on CPU and report DSP + spectral-fp drops.
+
+    Supports intra-shard member-chunk parallelism (when `len(shards) < workers`) and
+    optional atomic shard-level checkpoint/resume (`resume=True` or `checkpoint_dir`).
+    """
     t0 = time.time()
     cfg_dict = asdict(cfg)
-    jobs = [(str(p), cfg_dict) for p in sorted(shard_paths) if p.exists()]
+    valid_shards = [p for p in sorted(shard_paths) if p.exists()]
+    ckpt_root: Path | None = checkpoint_dir
+    if ckpt_root is None and resume and out_path is not None:
+        ckpt_root = out_path.parent / f"{out_path.stem}_dsp_shards"
+    if ckpt_root is not None:
+        ckpt_root.mkdir(parents=True, exist_ok=True)
+        for stale in ckpt_root.glob("*.tmp"):
+            stale.unlink(missing_ok=True)
+
     all_recs: list[dict[str, Any]] = []
     shard_timings: list[dict[str, Any]] = []
+    todo_shards: list[Path] = []
+    n_resumed_shards = 0
 
-    if workers > 1 and len(jobs) > 1:
-        with ProcessPoolExecutor(max_workers=min(workers, len(jobs))) as ex:
-            for res in ex.map(_scan_one_shard_worker, jobs):
-                shard_timings.append({"shard": res["shard"], "n_tracks": res["n_tracks"], "seconds": res["seconds"]})
-                all_recs.extend(res["records"])
+    for sp in valid_shards:
+        if ckpt_root is not None:
+            cp = ckpt_root / f"{sp.name}.dsp.json"
+            cached = _load_valid_dsp_shard_ckpt(cp, sp, cfg_dict)
+            if cached is not None:
+                shard_timings.append(
+                    {"shard": cached["shard"], "n_tracks": cached["n_tracks"], "seconds": cached.get("seconds", 0.0), "resumed": True}
+                )
+                all_recs.extend(cached["records"])
+                n_resumed_shards += 1
+                continue
+        todo_shards.append(sp)
+
+    def _commit_shard_res(sp: Path, res: dict[str, Any]) -> None:
+        shard_timings.append({"shard": res["shard"], "n_tracks": res["n_tracks"], "seconds": res["seconds"]})
+        all_recs.extend(res["records"])
+        if ckpt_root is not None:
+            payload = {
+                "shard": res["shard"],
+                "shard_size": int(sp.stat().st_size),
+                "n_tracks": res["n_tracks"],
+                "seconds": res["seconds"],
+                "config": cfg_dict,
+                "records": res["records"],
+            }
+            _atomic_write_json(ckpt_root / f"{sp.name}.dsp.json", payload)
+
+    nw = max(1, int(workers))
+    spawn_ctx = multiprocessing.get_context("spawn")
+    if nw > 1 and len(todo_shards) >= nw:
+        jobs = [(str(p), cfg_dict) for p in todo_shards]
+        with ProcessPoolExecutor(max_workers=nw, mp_context=spawn_ctx) as ex:
+            for sp, res in zip(todo_shards, ex.map(_scan_one_shard_worker, jobs)):
+                _commit_shard_res(sp, res)
+    elif nw > 1 and todo_shards:
+        # Intra-shard member-chunk parallelism when there are fewer shards than workers!
+        with ProcessPoolExecutor(max_workers=nw, mp_context=spawn_ctx) as ex:
+            for sp in todo_shards:
+                st0 = time.time()
+                entries = _list_uncompressed_tar_audio_entries(sp)
+                if entries is None or len(entries) <= 1:
+                    res = _scan_one_shard_worker((str(sp), cfg_dict))
+                else:
+                    chunk_sz = max(1, (len(entries) + nw * 2 - 1) // (nw * 2))
+                    c_jobs = [
+                        (str(sp), entries[i : i + chunk_sz], cfg_dict)
+                        for i in range(0, len(entries), chunk_sz)
+                    ]
+                    recs: list[dict[str, Any]] = []
+                    for chunk_recs in ex.map(_scan_tar_entries_chunk_worker, c_jobs):
+                        recs.extend(chunk_recs)
+                    res = {
+                        "shard": sp.name,
+                        "n_tracks": len(recs),
+                        "seconds": round(time.time() - st0, 2),
+                        "records": recs,
+                    }
+                _commit_shard_res(sp, res)
     else:
-        for job in jobs:
-            res = _scan_one_shard_worker(job)
-            shard_timings.append({"shard": res["shard"], "n_tracks": res["n_tracks"], "seconds": res["seconds"]})
-            all_recs.extend(res["records"])
+        for sp in todo_shards:
+            res = _scan_one_shard_worker((str(sp), cfg_dict))
+            _commit_shard_res(sp, res)
 
     # Deterministic order by (shard, stem) for Hamming-tolerant spectral fingerprint dedup
     all_recs.sort(key=lambda r: (r["shard"], r["stem"]))
@@ -247,7 +306,8 @@ def scan_audio_shards_dsp(
         "built_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "wall_seconds": wall_s,
         "tracks_per_second": round(n_total / max(wall_s, 1e-3), 1),
-        "n_shards": len(jobs),
+        "n_shards": len(valid_shards),
+        "n_resumed_shards": n_resumed_shards,
         "n_total": n_total,
         "n_kept": len(kept_stems),
         "n_dropped": n_drop,
@@ -284,6 +344,7 @@ def _load_fma_metadata(
             gid_to_title[int(r["genre_id"])] = r["title"].strip()
 
     out: dict[str, dict[str, Any]] = {}
+    alb_norm_cache: dict[str, str] = {}
     with tracks_csv.open("r", encoding="utf-8", errors="replace", newline="") as f:
         reader = csv.reader(f)
         h0 = next(reader)
@@ -304,17 +365,38 @@ def _load_fma_metadata(
             # Use track's explicit assigned subgenres; only fall back to track.genre_top when empty.
             gset: set[str] = set()
             raw_gs = row[i_gs].strip() if i_gs < len(row) else ""
-            if raw_gs:
-                try:
-                    for g in ast.literal_eval(raw_gs):
-                        gset.add(gid_to_title.get(int(g), str(g)))
-                except Exception:  # noqa: BLE001
-                    pass
+            if raw_gs and raw_gs != "[]":
+                if raw_gs[0] == "[" and raw_gs[-1] == "]":
+                    inner = raw_gs[1:-1].strip()
+                    if inner:
+                        try:
+                            for tok in inner.split(","):
+                                gid = int(tok.strip())
+                                gset.add(gid_to_title.get(gid, str(gid)))
+                        except ValueError:
+                            try:
+                                for g in ast.literal_eval(raw_gs):
+                                    gset.add(gid_to_title.get(int(g), str(g)))
+                            except Exception:  # noqa: BLE001
+                                pass
+                else:
+                    try:
+                        for g in ast.literal_eval(raw_gs):
+                            gset.add(gid_to_title.get(int(g), str(g)))
+                    except Exception:  # noqa: BLE001
+                        pass
             if not gset:
                 gt = row[i_gt].strip() if i_gt < len(row) else ""
                 if gt:
                     gset.add(gt)
             alb_raw = row[i_alb].strip() if (0 <= i_alb < len(row)) else ""
+            if alb_raw:
+                alb_norm = alb_norm_cache.get(alb_raw)
+                if alb_norm is None:
+                    alb_norm = norm_title(alb_raw)
+                    alb_norm_cache[alb_raw] = alb_norm
+            else:
+                alb_norm = ""
             orig_dur = 0.0
             if 0 <= i_dur < len(row) and row[i_dur].strip():
                 try:
@@ -323,7 +405,7 @@ def _load_fma_metadata(
                     orig_dur = 0.0
             out[tid6] = {
                 "genres": gset,
-                "norm_album": norm_title(alb_raw) if alb_raw else "",
+                "norm_album": alb_norm,
                 "orig_duration_s": orig_dur,
             }
     return out
@@ -549,14 +631,12 @@ def _filter_csr_users(
     nz = deg > 0
     usum = np.zeros(u_total, dtype=np.float64)
     umax = np.zeros(u_total, dtype=np.float64)
-    if np.all(nz):
-        usum = np.add.reduceat(cnt.astype(np.float64), ptr[:-1])
-        umax = np.maximum.reduceat(cnt.astype(np.float64), ptr[:-1])
-    else:
-        for u in np.flatnonzero(nz):
-            sl = cnt[ptr[u] : ptr[u + 1]]
-            usum[u] = float(sl.sum())
-            umax[u] = float(sl.max())
+    nz_idx = np.flatnonzero(nz)
+    if nz_idx.size > 0:
+        cnt_f64 = cnt.astype(np.float64, copy=False)
+        nz_starts = ptr[:-1] if nz_idx.size == u_total else ptr[nz_idx]
+        usum[nz_idx] = np.add.reduceat(cnt_f64, nz_starts)
+        umax[nz_idx] = np.maximum.reduceat(cnt_f64, nz_starts)
     top1_share = np.where(usum > 0.0, umax / np.maximum(usum, 1.0), 0.0)
 
     min_deg = cfg.min_deg_track if is_track else cfg.min_deg_artist
@@ -594,13 +674,12 @@ def _filter_csr_users(
     if cfg.loop_top1_share is not None:
         drop_loop = (top1_share >= float(cfg.loop_top1_share)) & (usum >= float(cfg.loop_min_plays))
 
-    if is_track and cfg.drop_single_artist_track_users and track_artist_id is not None:
-        for u in range(u_total):
-            p0, p1 = int(ptr[u]), int(ptr[u + 1])
-            if p1 > p0:
-                a0 = track_artist_id[idx[p0]]
-                if np.all(track_artist_id[idx[p0:p1]] == a0):
-                    drop_single_art[u] = True
+    if is_track and cfg.drop_single_artist_track_users and track_artist_id is not None and nz_idx.size > 0:
+        entry_art = track_artist_id[idx]
+        nz_starts = ptr[:-1] if nz_idx.size == u_total else ptr[nz_idx]
+        min_art = np.minimum.reduceat(entry_art, nz_starts)
+        max_art = np.maximum.reduceat(entry_art, nz_starts)
+        drop_single_art[nz_idx] = min_art == max_art
 
     drop_any = drop_sparse | drop_bot_deg | drop_bot_plays | drop_loop | drop_single_art
     keep_u = ~drop_any
@@ -946,12 +1025,12 @@ def select_taste_preset_on_internal_val(
     u_total = len(t_ptr) - 1
 
     # Select clean src==0 external users with >= 8 tracks across >= 4 distinct artists
+    t_deg = np.diff(t_ptr)
+    cand_u = np.flatnonzero((t_src == 0) & (t_deg >= 8))
     eligible: list[int] = []
-    for u in np.flatnonzero(t_src == 0).tolist():
+    for u in cand_u.tolist():
         p0, p1 = int(t_ptr[u]), int(t_ptr[u + 1])
-        if p1 - p0 < 8:
-            continue
-        if len(set(ug_arts[t_idx[p0:p1]].tolist())) >= 4:
+        if np.unique(ug_arts[t_idx[p0:p1]]).size >= 4:
             eligible.append(int(u))
     rng = np.random.default_rng(seed)
     chosen_val_u = sorted(rng.choice(eligible, size=min(n_val_users, len(eligible)), replace=False).tolist())
@@ -1480,8 +1559,10 @@ def main(argv: list[str] | None = None) -> int:
     p_ad = sub.add_parser("audio-dsp", help="Run fast parallel CPU DSP + spectral-fingerprint audit on .tar shards")
     p_ad.add_argument("--shards-dir", type=Path, required=True)
     p_ad.add_argument("--out", type=Path, required=True)
-    p_ad.add_argument("--workers", type=int, default=8)
+    p_ad.add_argument("--workers", type=int, default=min(16, max(1, os.cpu_count() or 8)))
     p_ad.add_argument("--glob", type=str, default="wave3_audio_*.tar")
+    p_ad.add_argument("--resume", action="store_true", help="Enable atomic shard-level checkpoint/resume")
+    p_ad.add_argument("--checkpoint-dir", type=Path, default=None, help="Directory for per-shard DSP checkpoints")
 
     p_tc = sub.add_parser("taste-clean", help="Scrub a Wave 3 external taste .npz matrix")
     p_tc.add_argument("--in-npz", type=Path, required=True)
@@ -1520,7 +1601,13 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.cmd == "audio-dsp":
         shards = sorted(args.shards_dir.glob(args.glob))
-        res = scan_audio_shards_dsp(shards, out_path=args.out, workers=args.workers)
+        res = scan_audio_shards_dsp(
+            shards,
+            out_path=args.out,
+            workers=args.workers,
+            resume=bool(args.resume),
+            checkpoint_dir=args.checkpoint_dir,
+        )
         log.info(
             "audio-dsp done: %d tracks in %.2fs (%.1f trk/s), dropped=%d (%.2f%%)",
             res["n_total"],

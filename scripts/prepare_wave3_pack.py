@@ -3195,7 +3195,7 @@ def pack_wave3_audio_shards(
         stage_mp3.mkdir(parents=True, exist_ok=True)
         stage_opus.mkdir(parents=True, exist_ok=True)
 
-        with zipfile.ZipFile(fma_zip, "r") as zf:
+        with zipfile.ZipFile(fma_zip, "r") as zf, ProcessPoolExecutor(max_workers=workers) as ex:
             mp3_members = sorted(
                 m for m in zf.namelist()
                 if m.endswith(".mp3") and "/._" not in m and not m.startswith("__MACOSX")
@@ -3247,21 +3247,21 @@ def pack_wave3_audio_shards(
                         "norm_artist": norm_artist(aname),
                         "norm_title": norm_title(title),
                         "license": meta_row.get("license", "CC"),
+                        "source_duration_s": float(meta_row.get("duration_s", 0.0) or 0.0),
                     }
                     jobs.append((str(dst_mp3), str(dst_opus), rec_meta))
 
                 if jobs:
-                    with ProcessPoolExecutor(max_workers=workers) as ex:
-                        for res in ex.map(_transcode_and_validate_opus, jobs, chunksize=8):
-                            if res is None:
-                                stats["fma_large"]["corrupt_or_short"] += 1
-                            else:
-                                seen_track_ids.add(res["track_id"])
-                                stats["fma_large"]["kept"] += 1
-                                stats["fma_large"]["by_subset"][res["fma_subset"]] += 1
-                                pending_recs.append(res)
-                                if len(pending_recs) >= tracks_per_shard:
-                                    _flush_shard()
+                    for res in ex.map(_transcode_and_validate_opus, jobs, chunksize=8):
+                        if res is None:
+                            stats["fma_large"]["corrupt_or_short"] += 1
+                        else:
+                            seen_track_ids.add(res["track_id"])
+                            stats["fma_large"]["kept"] += 1
+                            stats["fma_large"]["by_subset"][res["fma_subset"]] += 1
+                            pending_recs.append(res)
+                            if len(pending_recs) >= tracks_per_shard:
+                                _flush_shard()
 
                 # Clean extracted MP3 batch immediately
                 for mp3_f in stage_mp3.glob("*.mp3"):
@@ -3438,6 +3438,21 @@ def pack_wave3_audio_shards(
     }
     _atomic_write_json(out_dir / "wave3_audio_summary.json", summary)
     return summary
+
+
+# ---------------------------------------------------------------------------
+# 4b. Streaming Direct Audio -> DiskFrontendMmapCache (`feats_u8`) Builder
+# ---------------------------------------------------------------------------
+# Single source of truth in `eigenrhythm.audio.streaming_prep` so `spawn`
+# multiprocessing workers import cleanly from any entrypoint with zero fork deadlocks.
+from eigenrhythm.audio.streaming_prep import (  # noqa: E402
+    _collect_streaming_audio_items as _collect_streaming_audio_items,
+    _decode_center_window_pcm_stereo as _decode_center_window_pcm_stereo,
+    _validate_feats_u8_shard as _validate_feats_u8_shard,
+    assemble_feats_u8_shards_to_cache as assemble_feats_u8_shards_to_cache,
+    quantize_frontend_u8 as quantize_frontend_u8,
+    stream_audio_to_feats_u8_shards as stream_audio_to_feats_u8_shards,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -3800,6 +3815,26 @@ def main() -> None:
     p_aud.add_argument("--no-fma-large", action="store_true")
     p_aud.add_argument("--jamendo-shards", default="", help="Comma-separated Jamendo shard ints, e.g. 12,13,14,15")
     p_aud.add_argument("--keep-raw-zips", action="store_true")
+    p_aud.add_argument(
+        "--direct-feats-u8",
+        action="store_true",
+        help="Also stream produced audio shards directly into atomic DiskFrontendMmapCache feats_u8",
+    )
+
+    p_u8 = sub.add_parser(
+        "feats-u8",
+        help="Stream audio files/tars/zips directly to atomic DiskFrontendMmapCache feats_u8 shards (resumable)",
+    )
+    p_u8.add_argument("--inputs", type=Path, nargs="+", required=True, help="Audio files, dirs, .tar shards, or .zip archives")
+    p_u8.add_argument("--tracks-per-shard", type=int, default=1000)
+    p_u8.add_argument("--workers", type=int, default=min(16, max(1, os.cpu_count() or 8)))
+    p_u8.add_argument("--n-samples", type=int, default=360_000)
+    p_u8.add_argument("--contiguous-energy-bands", action="store_true", default=True)
+    p_u8.add_argument("--legacy-energy-bands", action="store_true", help="Use legacy v2.1 non-contiguous energy bands")
+    p_u8.add_argument("--frontend-backend", choices=["torch", "numpy"], default="torch")
+    p_u8.add_argument("--no-int16-roundtrip", action="store_true")
+    p_u8.add_argument("--run-dsp", action="store_true", help="Compute inline audio DSP hygiene in the same decode pass")
+    p_u8.add_argument("--no-assemble", action="store_true", help="Skip flat frontend_cache/ assembly (keep per-shard dirs only)")
 
     sub.add_parser("verify", help="Run deterministic zero-leakage assertions on all outputs")
 
@@ -3842,6 +3877,30 @@ def main() -> None:
             include_fma_large=not args.no_fma_large,
             jamendo_shards=j_shards,
             keep_raw_zips=args.keep_raw_zips,
+        )
+        if args.direct_feats_u8:
+            shard_tars = sorted((out_dir / "audio_shards").glob("wave3_audio_*.tar"))
+            if shard_tars:
+                res["feats_u8"] = stream_audio_to_feats_u8_shards(
+                    shard_tars,
+                    out_dir / "feats_u8_stream",
+                    tracks_per_shard=args.tracks_per_shard,
+                    workers=args.workers,
+                )
+        print(json.dumps(res, indent=2))
+    elif args.cmd == "feats-u8":
+        contig = not bool(args.legacy_energy_bands)
+        res = stream_audio_to_feats_u8_shards(
+            list(args.inputs),
+            out_dir,
+            tracks_per_shard=args.tracks_per_shard,
+            workers=args.workers,
+            n_samples=args.n_samples,
+            contiguous_energy_bands=contig,
+            frontend_backend=args.frontend_backend,
+            int16_roundtrip=not bool(args.no_int16_roundtrip),
+            run_dsp=bool(args.run_dsp),
+            assemble_flat_cache=not bool(args.no_assemble),
         )
         print(json.dumps(res, indent=2))
     elif args.cmd == "verify":

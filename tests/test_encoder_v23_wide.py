@@ -454,13 +454,13 @@ def test_v23_compiled_post_backward_3step_parity_and_dead_grad_guard(tmp_path: P
         save_v2_checkpoint(tmp_path / "bad_nan.pt", model=m_cmp, step=3, stage="stage1")
 
 
-def test_v23_wiring_across_worker_bench_and_roofline_sim():
+def test_v23_wiring_across_worker_bench_and_roofline_sim(monkeypatch: pytest.MonkeyPatch):
     """Verify --arch-preset v2.3-w4-wide wiring across w3_train_worker, bench_encoder_mfu, and sim_tpu_cuda_roofline."""
     import bench_encoder_mfu as bench
     import sim_tpu_cuda_roofline as sim
     import w3_train_worker as w3
 
-    # 1) w3_train_worker CLI default stays v2.2; --arch-preset v2.3-w4-wide wires cleanly
+    # 1) w3_train_worker CLI default stays v2.2; --arch-preset v2.3-w4-wide wires cleanly (meta device = zero CPU weight alloc)
     args_def = w3.parse_args([])
     tcfg_def = w3._train_cfg_from_args(args_def)
     assert tcfg_def.arch_preset is None
@@ -481,9 +481,26 @@ def test_v23_wiring_across_worker_bench_and_roofline_sim():
     assert m_23.cfg.n_kv_heads == 4
     assert m_23.cfg.ffn_dim == 3584
 
-    # 2) bench_encoder_mfu CLI + 0 Dynamo graph breaks on v2.3-w4-wide
+    # 2) bench_encoder_mfu CLI + 0 Dynamo graph breaks on v2.3-w4-wide (compact dims exercise exact MXU stem + diff_fused_math graph)
     b_args = bench.parse_args(["--arch-preset", "v2.3-w4-wide", "--device", "cpu"])
     assert b_args.arch_preset == "v2.3-w4-wide"
+
+    def _compact_v23_builder(
+        version: str,
+        *,
+        arch_preset: str | None = None,
+        drop_ratio: float = 0.0,
+        with_teacher_heads: bool = True,
+    ):
+        cfg_c = _compact_v23_cfg(
+            drop_ratio=float(drop_ratio),
+            mxu_align_tokens=128 if arch_preset == "v2.3-w4-wide" else 0,
+            attn_impl="diff_fused_math" if arch_preset == "v2.3-w4-wide" else "sdpa",
+            with_teacher_heads=with_teacher_heads,
+        )
+        return EncoderV2Base(cfg_c)
+
+    monkeypatch.setattr(bench, "_build_bench_model", _compact_v23_builder)
     dyn = bench.check_dynamo_graph_breaks(
         "v2.2",
         torch.device("cpu"),
@@ -495,7 +512,66 @@ def test_v23_wiring_across_worker_bench_and_roofline_sim():
     )
     assert dyn["graph_break_count"] == 0, f"Dynamo graph breaks on v2.3-w4-wide: {dyn}"
 
-    # 3) sim_tpu_cuda_roofline: 0 graph breaks, fits V6E1 32 GiB @ B=128 gc=0, beats v2.2_base MFU, FLOPs parity
+    # 3) sim_tpu_cuda_roofline: 0 graph breaks, MXU patch stem, FLOPs parity, v2.3 beats v2.2 MFU (compact overrides on CPU)
+    st_22 = sim.trace_stage1_step(
+        config_label="v22_base_compact",
+        batch_size=128,
+        grad_accum=2,
+        drop_ratio=0.4667,
+        mxu_align_tokens=128,
+        grad_checkpoint=False,
+        attn_impl="diff_fused_math",
+        fused_layer_weighting=True,
+        exclude_cf_from_opt_ema=True,
+        compiled_post_bwd=True,
+        arch_preset="v2.2-base",
+        d_model_override=128,
+        head_dim_override=64,
+        n_kv_heads_override=2,
+        ffn_dim_override=256,
+        n_layers_override=2,
+        n_early_layers_override=1,
+        stem_c2d_override=8,
+    )
+    st_23 = sim.trace_stage1_step(
+        config_label="v23_wide_compact",
+        batch_size=128,
+        grad_accum=2,
+        drop_ratio=0.4667,
+        mxu_align_tokens=128,
+        grad_checkpoint=False,
+        attn_impl="diff_fused_math",
+        fused_layer_weighting=True,
+        exclude_cf_from_opt_ema=True,
+        compiled_post_bwd=True,
+        arch_preset="v2.3-w4-wide",
+        d_model_override=128,
+        head_dim_override=64,
+        n_kv_heads_override=2,
+        ffn_dim_override=256,
+        n_layers_override=2,
+        n_early_layers_override=0,
+        stem_ffn_dim_override=256,
+    )
+    assert st_23.dynamo_graph_breaks == 0
+    assert st_23.stem_type == "mxu_patch"
+    traced_23_tf = (st_23.traced_honest_flops_fw + st_23.traced_honest_flops_bw) / 1e12
+    canon_23_tf = st_23.canonical_model_flops / 1e12
+    assert abs(canon_23_tf - traced_23_tf) / max(1e-9, traced_23_tf) < 0.03
+
+    p22 = sim.predict_roofline(st_22, sim.HARDWARE_SPECS["V6E1"], compiled=True, include_ema=True)
+    p23 = sim.predict_roofline(st_23, sim.HARDWARE_SPECS["V6E1"], compiled=True, include_ema=True)
+    assert p23.fits_hbm is True
+    assert p23.mxu_packing_eff_pct > p22.mxu_packing_eff_pct
+    assert p23.model_mfu_pct > p22.model_mfu_pct
+    assert p23.oracle_xla_mfu_pct > p22.oracle_xla_mfu_pct
+
+
+@pytest.mark.slow
+def test_v23_full_width_roofline_hbm_and_mfu_contract():
+    """Full-width 130M vs 230M roofline HBM (<24 GiB) and MFU (>45% oracle XLA) verification on V6E1."""
+    import sim_tpu_cuda_roofline as sim
+
     st_22 = sim.trace_stage1_step(
         config_label="v22_base",
         batch_size=128,

@@ -1227,8 +1227,8 @@ def test_fused_layer_weighting_and_small_q_cross_attn_parity_and_isolation():
         m_opt = EncoderV2Base(cfg_opt).eval()
         m_opt.load_state_dict(m_ref.state_dict())
 
-        feats = torch.randn(2, 240, 1440)
-        aux = torch.randn(2, 1440, 4)
+        feats = torch.randn(2, 240, 144)
+        aux = torch.randn(2, 144, 4)
         for inc_cf in (False, True):
             o_ref = m_ref(feats=feats, aux_stats=aux, return_teacher=True, include_cf=inc_cf)
             o_opt = m_opt(feats=feats, aux_stats=aux, return_teacher=True, include_cf=inc_cf)
@@ -1245,7 +1245,7 @@ def test_fused_layer_weighting_and_small_q_cross_attn_parity_and_isolation():
     cfg_iso.isolate_dynamics_trunk = True
     cfg_iso.fused_layer_weighting = True
     m_iso = EncoderV2Base(cfg_iso).train()
-    o_iso = m_iso(feats=torch.randn(2, 240, 1440), aux_stats=torch.randn(2, 1440, 4), include_cf=False)
+    o_iso = m_iso(feats=torch.randn(2, 240, 144), aux_stats=torch.randn(2, 144, 4), include_cf=False)
     o_iso["dynamics_16"].sum().backward()
     assert m_iso.layers[0].attn.q_proj.weight.grad is None or float(m_iso.layers[0].attn.q_proj.weight.grad.abs().max().item()) == 0.0
     assert m_iso.dynamics_head[0].weight.grad is not None and float(m_iso.dynamics_head[0].weight.grad.abs().max().item()) > 0.0
@@ -1288,7 +1288,7 @@ def test_compiled_post_backward_step_parity_cf_exclusion_and_zero_graph_breaks()
     )
 
     cf_init = {n: p.detach().clone() for n, p in m_opt.named_parameters() if n.startswith("cf_branch.")}
-    feats, aux, targets = build_synthetic_stage1_batch(2, torch.device("cpu"), seed=99)
+    feats, aux, targets = build_synthetic_stage1_batch(2, torch.device("cpu"), t_frames=144, seed=99)
 
     for _step in range(3):
         stage1_v2_train_step(
@@ -1361,7 +1361,7 @@ def test_compiled_post_backward_step_nan_inf_fail_closed_direct():
         opt, model, ema=ema, grad_clip=1.0, skip_ema_prefixes=("cf_branch.",), compile_backend=None
     )
 
-    feats, aux, targets = build_synthetic_stage1_batch(2, torch.device("cpu"), seed=123)
+    feats, aux, targets = build_synthetic_stage1_batch(2, torch.device("cpu"), t_frames=144, seed=123)
     # Step 1: valid finite step so params, exp_avg, exp_avg_sq, step_t, ema_step_t are non-zero
     stage1_v2_train_step(
         model, crit, opt, targets=targets, feats=feats, aux_stats=aux,
@@ -1461,7 +1461,7 @@ def test_resume_legacy_cba81ea_stage1_checkpoint_under_default_exclude_cf(tmp_pa
     opt_leg = build_v2_adamw(m_leg, c_leg, lr=3e-4, weight_decay=0.05, stage="stage1", exclude_cf_in_stage1=False)
     sched_leg = build_wsd_scheduler(opt_leg, warmup_steps=5, total_steps=20)
     ema_leg = UnwrappedModelEMA(m_leg, decay=0.99)
-    feats, aux, targets = build_synthetic_stage1_batch(2, torch.device("cpu"), seed=77)
+    feats, aux, targets = build_synthetic_stage1_batch(2, torch.device("cpu"), t_frames=144, seed=77)
     for _ in range(2):
         stage1_v2_train_step(
             m_leg, c_leg, opt_leg, targets=targets, feats=feats, aux_stats=aux,
@@ -1546,7 +1546,7 @@ def test_stage1_final_ckpt_syncs_compiled_post_bwd_step_and_ema_updates(tmp_path
     ema = UnwrappedModelEMA(model, decay=0.99, skip_prefixes=("cf_branch.",))
     post_bwd = CompiledPostBackwardStep(opt, model, ema=ema, grad_clip=1.0, compile_backend=None)
 
-    feats, aux, targets = build_synthetic_stage1_batch(2, torch.device("cpu"), seed=55)
+    feats, aux, targets = build_synthetic_stage1_batch(2, torch.device("cpu"), t_frames=144, seed=55)
     for _ in range(4):
         stage1_v2_train_step(
             model, crit, opt, targets=targets, feats=feats, aux_stats=aux,
@@ -1667,10 +1667,22 @@ def test_multi_query_cross_attn_fp16_prescale_no_overflow():
     assert torch.allclose(out16.float(), out32, atol=1e-2, rtol=1e-2)
 
 
-def test_fx_roofline_simulator_invariants_and_monotonicity():
-    """Verify calibrated FX roofline simulator FLOPs exactness, MXU-128 monotonicity, HBM fusion, and post_bwd savings."""
+def _assert_fx_roofline_simulator_invariants(*, compact: bool) -> None:
     import sim_tpu_cuda_roofline as sim
 
+    ov = (
+        dict(
+            d_model_override=128,
+            head_dim_override=64,
+            n_kv_heads_override=2,
+            ffn_dim_override=256,
+            n_layers_override=6,
+            n_early_layers_override=1,
+            stem_c2d_override=8,
+        )
+        if compact
+        else {}
+    )
     st_base = sim.trace_stage1_step(
         config_label="sim_test_base",
         batch_size=8,
@@ -1683,6 +1695,7 @@ def test_fx_roofline_simulator_invariants_and_monotonicity():
         exclude_cf_from_opt_ema=False,
         compiled_post_bwd=False,
         fused_layer_weighting=False,
+        **ov,
     )
     st_opt = sim.trace_stage1_step(
         config_label="sim_test_opt",
@@ -1696,12 +1709,14 @@ def test_fx_roofline_simulator_invariants_and_monotonicity():
         exclude_cf_from_opt_ema=True,
         compiled_post_bwd=True,
         fused_layer_weighting=True,
+        **ov,
     )
 
-    # FX-traced honest FLOPs must match canonical estimate_encoder_v2_base_step_flops closely (<2%)
+    # FX-traced honest FLOPs must match canonical estimate_encoder_v2_base_step_flops closely
     traced_tot = st_base.traced_honest_flops_fw + st_base.traced_honest_flops_bw
     rel_flops_err = abs(traced_tot - st_base.canonical_model_flops) / max(1.0, st_base.canonical_model_flops)
-    assert rel_flops_err < 0.02, f"FX FLOPs vs canonical mismatch: {rel_flops_err:.4f}"
+    max_err = 0.05 if compact else 0.02
+    assert rel_flops_err < max_err, f"FX FLOPs vs canonical mismatch: {rel_flops_err:.4f}"
 
     # Monotonicity invariants: MXU-128 padded >= honest, fused HBM < unfused HBM
     assert (st_base.traced_mxu128_flops_fw + st_base.traced_mxu128_flops_bw) >= traced_tot
@@ -1721,6 +1736,17 @@ def test_fx_roofline_simulator_invariants_and_monotonicity():
             f"Expected optimized Stage-1 loop to beat baseline MFU on {hw_name}: {p_opt.model_mfu_pct} <= {p_base.model_mfu_pct}"
         )
         assert p_opt.post_bwd_ms < p_base.post_bwd_ms
+
+
+def test_fx_roofline_simulator_invariants_and_monotonicity():
+    """Verify calibrated FX roofline simulator FLOPs exactness, MXU-128 monotonicity, HBM fusion, and post_bwd savings (compact CPU dims)."""
+    _assert_fx_roofline_simulator_invariants(compact=True)
+
+
+@pytest.mark.slow
+def test_fx_roofline_simulator_full_width_v22_base_contract():
+    """Full-width 130M v2.2-base FX roofline simulator FLOPs (<2%) and HBM/MFU monotonicity contract."""
+    _assert_fx_roofline_simulator_invariants(compact=False)
 
 
 
