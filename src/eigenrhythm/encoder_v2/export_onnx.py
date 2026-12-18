@@ -191,7 +191,7 @@ def verify_v2_onnx_parity(
     test_audio: torch.Tensor | None = None,
     chunk_samples: int = CHUNK_SAMPLES,
     min_cosine: float = 0.999,
-    mrl_dims: tuple[int, ...] = MRL_CF_DIMS,
+    mrl_dims: tuple[int, ...] | None = None,
     intra_threads: int | None = None,
 ) -> dict[str, dict]:
     """Compare PyTorch `forward_serving` vs PocketFFT External-STFT ONNX across noise, silence, and zero-padded audio."""
@@ -223,8 +223,14 @@ def verify_v2_onnx_parity(
                 "mean_abs_diff": round(mean_abs, 6),
             }
             if name in ("cf_emb", "acoustic_mrl_emb"):
+                if mrl_dims is not None:
+                    eff_mrl_dims = tuple(int(d) for d in mrl_dims)
+                elif name == "cf_emb":
+                    eff_mrl_dims = tuple(int(d) for d in getattr(raw_model.cfg, "mrl_dims", MRL_CF_DIMS))
+                else:
+                    eff_mrl_dims = tuple(int(d) for d in getattr(raw_model.cfg, "acoustic_mrl_dims", MRL_CF_DIMS))
                 mrl_cos: dict[str, float] = {}
-                for d in mrl_dims:
+                for d in eff_mrl_dims:
                     di = int(d)
                     if 0 < di <= pt_a.shape[-1]:
                         p_pre = pt_a[..., :di]

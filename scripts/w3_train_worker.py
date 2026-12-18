@@ -139,7 +139,7 @@ WHITENED_TEACHER_KEYS_V22: tuple[str, ...] = ALL4_WHITENED_TEACHER_KEYS
 
 
 def normalize_encoder_version(version: str | None) -> str:
-    """Normalize encoder version string (`'v2.1'` -> `'v2.1'`, `'v2.2'` -> `'v2.2'`, `'v2.3'` -> `'v2.3'`)."""
+    """Normalize encoder version string (`'v2.1'`, `'v2.2'`, `'v2.3'`, `'v2.3.1'`)."""
     raw = (version or "v2.1").strip().lower()
     if raw in ("v2.1", "v21", "2.1", "21"):
         return "v2.1"
@@ -147,7 +147,11 @@ def normalize_encoder_version(version: str | None) -> str:
         return "v2.2"
     if raw in ("v2.3", "v23", "2.3", "23"):
         return "v2.3"
-    raise ValueError(f"Unsupported encoder version {version!r}; expected 'v2.1', 'v2.2', or 'v2.3'")
+    if raw in ("v2.3.1", "v231", "2.3.1", "231"):
+        return "v2.3.1"
+    raise ValueError(
+        f"Unsupported encoder version {version!r}; expected 'v2.1', 'v2.2', 'v2.3', or 'v2.3.1'"
+    )
 
 
 class PreflightGateError(RuntimeError):
@@ -1810,6 +1814,204 @@ class RollingRamSlabPool:
         gc.collect()
 
 
+def build_wave4_upsampled_deck(
+    positions: np.ndarray,
+    is_wave4: np.ndarray | None,
+    factor: float,
+    *,
+    rng: np.random.Generator,
+) -> np.ndarray:
+    """Build a deterministic circular-stratified shuffled deck upsampling Wave-4 rows by `factor >= 1.0`.
+
+    Copies of each upsampled Wave-4 track are spaced evenly around `[0, 1)` (`(u_i + c / k) mod 1.0`),
+    so every mini-batch gets the exact target Wave-4 mix while keeping copies of the same track
+    maximally separated (~`N / k` positions apart -> zero intra-batch duplicates when `B <= N / k`).
+    """
+    pos = np.asarray(positions, dtype=np.int64)
+    n = int(pos.size)
+    if n <= 0:
+        return pos.copy()
+    f = float(factor)
+    if not math.isfinite(f) or f < 1.0:
+        raise ValueError(f"wave4_upsample_factor must be finite and >= 1.0, got {factor}")
+    if f <= 1.0 + 1e-9 or is_wave4 is None:
+        return pos[rng.permutation(n)]
+    w4_b = np.asarray(is_wave4, dtype=bool)
+    if w4_b.shape != (n,):
+        raise ValueError(f"is_wave4 shape {w4_b.shape} must match positions shape ({n},)")
+    n_w4 = int(w4_b.sum())
+    if n_w4 == 0 or n_w4 == n:
+        return pos[rng.permutation(n)]
+
+    whole_extra = int(math.floor(f)) - 1
+    frac_extra = f - float(math.floor(f))
+    copies = np.ones(n, dtype=np.int64)
+    copies[w4_b] = 1 + whole_extra
+    if frac_extra > 1e-9:
+        w4_idx = np.nonzero(w4_b)[0]
+        n_frac = int(round(frac_extra * float(n_w4)))
+        n_frac = max(0, min(n_w4, n_frac))
+        if n_frac > 0:
+            chosen = rng.choice(w4_idx, size=n_frac, replace=False)
+            copies[chosen] += 1
+
+    base_u = rng.random(n)
+    total_len = int(copies.sum())
+    out_pos = np.empty(total_len, dtype=np.int64)
+    out_keys = np.empty(total_len, dtype=np.float64)
+    cur = 0
+    max_k = int(copies.max())
+    for k in range(1, max_k + 1):
+        idx_k = np.nonzero(copies == k)[0]
+        m = int(idx_k.size)
+        if m == 0:
+            continue
+        p_k = pos[idx_k]
+        u_k = base_u[idx_k]
+        for c in range(k):
+            out_pos[cur : cur + m] = p_k
+            out_keys[cur : cur + m] = np.mod(u_k + (float(c) / float(k)), 1.0)
+            cur += m
+    order = np.argsort(out_keys, kind="mergesort")
+    return out_pos[order]
+
+
+class DeterministicWave4UpsampledBatchSampler:
+    """Deterministic resumable batch sampler supporting Wave-4 upsampling for non-slab Stage-1 DataLoaders."""
+
+    def __init__(
+        self,
+        n_items: int,
+        batch_size: int,
+        *,
+        wave4_mask: np.ndarray | None = None,
+        wave4_upsample_factor: float = 1.0,
+        seed: int = 7,
+        drop_last: bool = True,
+    ):
+        self.n_items = max(1, int(n_items))
+        self.batch_size = max(1, int(batch_size))
+        self.drop_last = bool(drop_last)
+        self.wave4_upsample_factor = float(wave4_upsample_factor)
+        if wave4_mask is not None:
+            wm = np.asarray(wave4_mask, dtype=bool)
+            if wm.shape != (self.n_items,):
+                raise ValueError(f"wave4_mask shape {wm.shape} must match n_items={self.n_items}")
+            self._wave4_mask: np.ndarray | None = wm.copy()
+        else:
+            self._wave4_mask = None
+        self._positions = np.arange(self.n_items, dtype=np.int64)
+        self._state_lock = threading.RLock()
+        self._rng = np.random.default_rng(int(seed))
+        self._deck: np.ndarray = np.empty(0, dtype=np.int64)
+        self._cursor: int = 0
+        self._deck_len_est = int(
+            self.n_items
+            + (
+                round((self.wave4_upsample_factor - 1.0) * float(self._wave4_mask.sum()))
+                if (self._wave4_mask is not None and self.wave4_upsample_factor > 1.0)
+                else 0
+            )
+        )
+
+    def _refill_deck(self) -> None:
+        self._deck = build_wave4_upsampled_deck(
+            self._positions,
+            self._wave4_mask,
+            self.wave4_upsample_factor,
+            rng=self._rng,
+        )
+        self._cursor = 0
+
+    def _next_batch(self) -> list[int]:
+        with self._state_lock:
+            if len(self._deck) == 0 or self._cursor >= len(self._deck):
+                self._refill_deck()
+            bs = self.batch_size
+            if bs > len(self._deck):
+                out: list[int] = []
+                while len(out) < bs:
+                    if self._cursor >= len(self._deck):
+                        self._refill_deck()
+                    take = min(bs - len(out), len(self._deck) - self._cursor)
+                    out.extend(self._deck[self._cursor : self._cursor + take].tolist())
+                    self._cursor += take
+                return out
+            if self._cursor + bs <= len(self._deck):
+                batch = self._deck[self._cursor : self._cursor + bs].tolist()
+                self._cursor += bs
+                return batch
+            rem = self._deck[self._cursor :]
+            rem_set = set(rem.tolist())
+            self._refill_deck()
+            need = bs - len(rem)
+            if need <= 0:
+                return rem[:bs].tolist()
+            if rem_set and bs <= self.n_items:
+                keep_mask = np.fromiter((int(x) not in rem_set for x in self._deck), dtype=bool, count=len(self._deck))
+                self._deck = np.concatenate([self._deck[keep_mask], self._deck[~keep_mask]])
+            head = self._deck[:need]
+            self._cursor = need
+            return np.concatenate([rem, head]).tolist()
+
+    def snapshot_lightweight(self) -> dict[str, Any]:
+        with self._state_lock:
+            return {
+                "rng_state": RollingSlabBatchSampler._clone_rng_state(self._rng.bit_generator.state),
+                "deck_ref": self._deck,
+                "cursor": int(self._cursor),
+            }
+
+    def restore_lightweight(self, snap: dict[str, Any] | None) -> None:
+        if not snap:
+            return
+        with self._state_lock:
+            if "rng_state" in snap:
+                self._rng.bit_generator.state = RollingSlabBatchSampler._clone_rng_state(snap["rng_state"])
+            deck_ref = snap.get("deck_ref")
+            if deck_ref is not None:
+                self._deck = np.asarray(deck_ref, dtype=np.int64)
+            self._cursor = int(snap.get("cursor", 0))
+
+    @classmethod
+    def materialize_state_dict(cls, snap: dict[str, Any]) -> dict[str, Any]:
+        deck_ref = snap.get("deck_ref")
+        return {
+            "rng_state": RollingSlabBatchSampler._clone_rng_state(snap["rng_state"]),
+            "deck": deck_ref.tolist() if isinstance(deck_ref, np.ndarray) else list(snap.get("deck", [])),
+            "cursor": int(snap["cursor"]),
+        }
+
+    def state_dict(self) -> dict[str, Any]:
+        with self._state_lock:
+            return {
+                "rng_state": RollingSlabBatchSampler._clone_rng_state(self._rng.bit_generator.state),
+                "deck": self._deck.tolist(),
+                "cursor": int(self._cursor),
+            }
+
+    def load_state_dict(self, state: dict[str, Any] | None) -> None:
+        if not state:
+            return
+        with self._state_lock:
+            if "rng_state" in state:
+                self._rng.bit_generator.state = RollingSlabBatchSampler._clone_rng_state(state["rng_state"])
+            deck_l = state.get("deck")
+            if deck_l is not None:
+                self._deck = np.asarray(deck_l, dtype=np.int64)
+            self._cursor = int(state.get("cursor", 0))
+
+    def __len__(self) -> int:
+        if self.drop_last:
+            return max(1, self._deck_len_est // self.batch_size)
+        return max(1, math.ceil(self._deck_len_est / self.batch_size))
+
+    def __iter__(self) -> Iterator[list[int]]:
+        n_batches = len(self)
+        for _ in range(n_batches):
+            yield self._next_batch()
+
+
 class RollingSlabBatchSampler:
     """Lazy without-replacement per-batch sampler over `RollingRamSlabPool` with resumable RNG state."""
 
@@ -1819,11 +2021,17 @@ class RollingSlabBatchSampler:
         batch_size: int,
         *,
         batches_per_epoch: int = 1024,
+        wave4_mask: np.ndarray | None = None,
+        wave4_upsample_factor: float = 1.0,
         seed: int = 7,
     ):
         self.pool = pool
         self.batch_size = max(1, int(batch_size))
         self.batches_per_epoch = max(1, int(batches_per_epoch))
+        self.wave4_upsample_factor = float(wave4_upsample_factor)
+        self._wave4_mask: np.ndarray | None = (
+            np.asarray(wave4_mask, dtype=bool).copy() if wave4_mask is not None else None
+        )
         self._state_lock = threading.RLock()
         self._rng = np.random.default_rng(int(seed))
         self._deck_version: int = -1
@@ -1845,8 +2053,16 @@ class RollingSlabBatchSampler:
     def _refill_deck(self, active_ver: int, active_pos: np.ndarray) -> None:
         if len(active_pos) <= 0:
             raise RuntimeError("RollingRamSlabPool has 0 active tracks (closed or uninitialized)")
-        perm = self._rng.permutation(len(active_pos))
-        self._deck = active_pos[perm]
+        if self._wave4_mask is not None and self.wave4_upsample_factor > 1.0 + 1e-9:
+            self._deck = build_wave4_upsampled_deck(
+                active_pos,
+                self._wave4_mask[active_pos],
+                self.wave4_upsample_factor,
+                rng=self._rng,
+            )
+        else:
+            perm = self._rng.permutation(len(active_pos))
+            self._deck = active_pos[perm]
         self._cursor = 0
         self._deck_version = int(active_ver)
 
@@ -2223,6 +2439,7 @@ class AlignedStage2CFDataset:
         *,
         surgical_npz_path: str | Path | None = None,
         stage2_cf_targets_path: str | Path | None = None,
+        svd_dim: int | None = None,
         wide_pairs_path: str | Path | None = None,
         wide_pair_pop_temp: float = 0.75,
         blocked_orig_ids: set[int] | None = None,
@@ -2267,7 +2484,8 @@ class AlignedStage2CFDataset:
         )
         self.artist_pair_weight_scale: float = float(artist_pair_weight_scale)
 
-        # Load optional targets (SVD, base pairs, FM-1 hard neg_pairs, dup_or_collab_pairs)
+        # Load optional targets (SVD 64-d or 384-d, base pairs, FM-1 hard neg_pairs, dup_or_collab_pairs)
+        self.svd_targets: np.ndarray | None = None
         self.svd_64: np.ndarray | None = None
         self.svd_mask: np.ndarray | None = None
         self.base_pairs: np.ndarray | None = None
@@ -2284,8 +2502,15 @@ class AlignedStage2CFDataset:
                     raise Stage2AlignmentError(
                         "stage2_cf_targets.npz orig_train_indices does NOT match bench_train_manifest orig_idx!"
                     )
-                if "svd_64" in s2.files:
-                    self.svd_64 = s2["svd_64"].astype(np.float32)
+                svd_key_order: list[str] = []
+                if svd_dim is not None:
+                    svd_key_order.append(f"svd_{int(svd_dim)}")
+                svd_key_order.extend(["svd_target", "svd_384", "svd_64", "svd"])
+                for sk in svd_key_order:
+                    if sk in s2.files:
+                        self.svd_targets = s2[sk].astype(np.float32)
+                        break
+                self.svd_64 = self.svd_targets
                 if "svd_mask" in s2.files:
                     self.svd_mask = s2["svd_mask"].astype(bool)
                 if "pairs" in s2.files and "weights" in s2.files:
@@ -2796,9 +3021,9 @@ class AlignedStage2CFDataset:
             "source_id": sid,
             "is_artist_pair": is_artist_pair,
         }
-        if self.svd_64 is not None and self.svd_mask is not None:
-            sa = self.svd_64[la].copy() if bool(self.svd_mask[la]) else np.zeros_like(self.svd_64[la])
-            sb = self.svd_64[lb].copy() if bool(self.svd_mask[lb]) else np.zeros_like(self.svd_64[lb])
+        if self.svd_targets is not None and self.svd_mask is not None:
+            sa = self.svd_targets[la].copy() if bool(self.svd_mask[la]) else np.zeros_like(self.svd_targets[la])
+            sb = self.svd_targets[lb].copy() if bool(self.svd_mask[lb]) else np.zeros_like(self.svd_targets[lb])
             out["svd_target_a"] = sa
             out["svd_target_b"] = sb
         return out
@@ -2857,9 +3082,9 @@ class AlignedStage2CFDataset:
             out["neg_weight_matrix"] = neg_mat
         if dup_mat is not None:
             out["extra_ignore_mask"] = dup_mat
-        if self.svd_64 is not None and self.svd_mask is not None:
-            sa = self.svd_64[local_a].copy()
-            sb = self.svd_64[local_b].copy()
+        if self.svd_targets is not None and self.svd_mask is not None:
+            sa = self.svd_targets[local_a].copy()
+            sb = self.svd_targets[local_b].copy()
             sa[~self.svd_mask[local_a]] = 0.0
             sb[~self.svd_mask[local_b]] = 0.0
             out["svd_target_a"] = sa
@@ -2884,7 +3109,8 @@ def _make_filtered_stage2_view(
     view.local_chunks = base_ds.local_chunks
     view.orig_to_local = base_ds.orig_to_local
     view.blocked_orig_ids = set(base_ds.blocked_orig_ids)
-    view.svd_64 = base_ds.svd_64
+    view.svd_targets = getattr(base_ds, "svd_targets", base_ds.svd_64)
+    view.svd_64 = view.svd_targets
     view.svd_mask = base_ds.svd_mask
     view.active_local_indices = set(allowed_locals)
     view.active_artist_ids = {int(base_ds.local_artist_id[i]) for i in allowed_locals}
@@ -4567,9 +4793,12 @@ def fit_stage1_teacher_whitener(
     whitener_mode: str = "pc1",
     remove_loudness_pc: bool = False,
     zca_eps_ratio: float = 0.05,
+    zca_eps_ratio_by_key: dict[str, float] | None = None,
     zca_power: float = 0.5,
+    max_loud_w_norm: float | None = None,
     per_slot: bool = False,
     max_fit_samples: int = 32_768,
+    use_loudness_norm_mask: bool = True,
     loudness_norm_mask: np.ndarray | None = None,
     loudness_subtract_non_norm_only: bool | None = None,
     seed: int = 7,
@@ -4626,14 +4855,18 @@ def fit_stage1_teacher_whitener(
             remove_loudness_pc=bool(remove_loudness_pc),
             drop_pc1=bool(drop_pc1),
             zca_eps_ratio=float(zca_eps_ratio),
+            zca_eps_ratio_by_key=zca_eps_ratio_by_key,
             zca_power=float(zca_power),
+            max_loud_w_norm=max_loud_w_norm,
             per_slot=bool(per_slot),
             max_fit_samples=int(max_fit_samples),
         )
     else:
         whitener = TeacherWhitener(drop_pc1=drop_pc1)
 
-    if loudness_norm_mask is None and hasattr(shard_index, "get_loudness_norm_mask"):
+    if not use_loudness_norm_mask:
+        loudness_norm_mask = None
+    elif loudness_norm_mask is None and hasattr(shard_index, "get_loudness_norm_mask"):
         auto_nm = np.asarray(shard_index.get_loudness_norm_mask(train_indices), dtype=bool)
         if auto_nm.ndim == 1 and auto_nm.shape[0] == len(train_indices) and bool(np.any(auto_nm)):
             loudness_norm_mask = auto_nm
@@ -4727,6 +4960,22 @@ def apply_teacher_whitener_torch(
 # ---------------------------------------------------------------------------
 
 
+def _is_wave4_pack(
+    pack: str,
+    *,
+    shard_path: Path | None = None,
+) -> bool:
+    """Identify Wave-4 commercial/Bandcamp expansion rows for Stage-1 source upsampling."""
+    p_low = str(pack or "").strip().lower()
+    if p_low.startswith(("wave4", "w4_", "w4-")) or "wave4" in p_low:
+        return True
+    if p_low.startswith(("wave3", "w3_", "w3-")):
+        return False
+    if shard_path is not None and "wave4" in str(shard_path.parent).lower():
+        return True
+    return False
+
+
 def _is_loudness_normalized_pack(
     pack: str,
     *,
@@ -4782,6 +5031,7 @@ class Wave3TeacherShardIndex:
         self.track_ids: list[str] = []
         self.packs: list[str] = []
         norm_flags: list[bool] = []
+        wave4_flags: list[bool] = []
         self._offsets: list[tuple[int, int]] = []
         seen_stems: set[str] = set()
         self.n_duplicate_stems_skipped = 0
@@ -4807,7 +5057,9 @@ class Wave3TeacherShardIndex:
                 else:
                     is_norm = _is_loudness_normalized_pack(pack_str, shard_meta=s_meta, shard_path=s_path)
                 norm_flags.append(is_norm)
+                wave4_flags.append(_is_wave4_pack(pack_str, shard_path=s_path))
         self.loudness_norm_mask: np.ndarray = np.asarray(norm_flags, dtype=np.bool_)
+        self.wave4_mask: np.ndarray = np.asarray(wave4_flags, dtype=np.bool_)
 
     def __len__(self) -> int:
         return len(self._offsets)
@@ -4818,6 +5070,13 @@ class Wave3TeacherShardIndex:
             return self.loudness_norm_mask.copy()
         idx_arr = np.asarray(indices, dtype=np.int64)
         return self.loudness_norm_mask[idx_arr].copy()
+
+    def get_wave4_mask(self, indices: Sequence[int] | np.ndarray | None = None) -> np.ndarray:
+        """Return boolean mask (`True` = Wave-4 commercial/Bandcamp shard row)."""
+        if indices is None:
+            return self.wave4_mask.copy()
+        idx_arr = np.asarray(indices, dtype=np.int64)
+        return self.wave4_mask[idx_arr].copy()
 
     def gather_numpy(self, key: str, indices: np.ndarray | list[int]) -> np.ndarray:
         """Gather a single teacher array across shards as a contiguous numpy array."""
@@ -4958,19 +5217,38 @@ def validate_hf_ckpt_prefix(version: str | None, hf_ckpt_prefix: str | None) -> 
         or norm.startswith("wave3_v22_checkpoints/")
         or norm == "wave3_v22_clean_checkpoints"
         or norm.startswith("wave3_v22_clean_checkpoints/")
+        or norm == "wave4_v231_checkpoints"
+        or norm.startswith("wave4_v231_checkpoints/")
     ):
         raise ValueError(
             "Namespace isolation violation: encoder v2.3 MUST NOT write to legacy 'wave3_v2_checkpoints', "
-            f"'wave3_v22_checkpoints', or 'wave3_v22_clean_checkpoints' (got {norm!r}); use 'wave4_v23_checkpoints'."
+            f"'wave3_v22_checkpoints', 'wave3_v22_clean_checkpoints', or 'wave4_v231_checkpoints' (got {norm!r}); "
+            "use 'wave4_v23_checkpoints'."
+        )
+    if ver == "v2.3.1" and (
+        norm == "wave3_v2_checkpoints"
+        or norm.startswith("wave3_v2_checkpoints/")
+        or norm == "wave3_v22_checkpoints"
+        or norm.startswith("wave3_v22_checkpoints/")
+        or norm == "wave3_v22_clean_checkpoints"
+        or norm.startswith("wave3_v22_clean_checkpoints/")
+        or norm == "wave4_v23_checkpoints"
+        or norm.startswith("wave4_v23_checkpoints/")
+    ):
+        raise ValueError(
+            "Namespace isolation violation: encoder v2.3.1 MUST NOT write to legacy 'wave3_v2*', "
+            f"or 'wave4_v23_checkpoints' (got {norm!r}); use 'wave4_v231_checkpoints'."
         )
     if ver == "v2.1" and (
         norm == "wave3_v22_checkpoints"
         or norm.startswith("wave3_v22_checkpoints/")
         or norm == "wave4_v23_checkpoints"
         or norm.startswith("wave4_v23_checkpoints/")
+        or norm == "wave4_v231_checkpoints"
+        or norm.startswith("wave4_v231_checkpoints/")
     ):
         raise ValueError(
-            "Namespace isolation violation: encoder v2.1 MUST NOT write to v2.2/v2.3 checkpoint namespaces "
+            "Namespace isolation violation: encoder v2.1 MUST NOT write to v2.2/v2.3/v2.3.1 checkpoint namespaces "
             f"(got {norm!r}); use 'wave3_v2_checkpoints'."
         )
     return norm
@@ -5348,6 +5626,23 @@ def _reload_and_validate_resume_whitener(
                 mismatches.append(
                     f"zca_power={loaded.zca_power} != cfg {float(tcfg.whitener_zca_power)}"
                 )
+            expected_eps_map = (
+                {"omar_*": float(tcfg.whitener_omar_zca_eps_ratio)}
+                if tcfg.whitener_omar_zca_eps_ratio is not None
+                else {}
+            )
+            if dict(getattr(loaded, "zca_eps_ratio_by_key", {}) or {}) != expected_eps_map:
+                mismatches.append(
+                    f"zca_eps_ratio_by_key={getattr(loaded, 'zca_eps_ratio_by_key', {})!r} != cfg {expected_eps_map!r}"
+                )
+        loaded_max_lw = getattr(loaded, "max_loud_w_norm", None)
+        cfg_max_lw = getattr(tcfg, "whitener_max_loud_w_norm", None)
+        if (loaded_max_lw is None) != (cfg_max_lw is None) or (
+            loaded_max_lw is not None
+            and cfg_max_lw is not None
+            and not math.isclose(float(loaded_max_lw), float(cfg_max_lw), rel_tol=1e-4, abs_tol=1e-7)
+        ):
+            mismatches.append(f"max_loud_w_norm={loaded_max_lw!r} != cfg {cfg_max_lw!r}")
         if mismatches:
             raise ValueError(
                 f"Stage-1 resume teacher whitener config mismatch ({resolved_p}): " + "; ".join(mismatches)
@@ -6105,9 +6400,34 @@ class TrainV2Config:
     # ---- `v2.2` (`#596`) knobs (all default to v2.1 legacy values!) ----
     whitener_mode: str = "pc1"  # "pc1" (v2.1) | "zca" (v2.2 all-4 teachers)
     whitener_remove_loudness_pc: bool = False
+    whitener_use_loudness_norm_mask: bool = True
     whitener_zca_eps_ratio: float = 0.05
+    whitener_omar_zca_eps_ratio: float | None = None
     whitener_zca_power: float = 0.5
+    whitener_max_loud_w_norm: float | None = None
     whitener_per_slot: bool = False  # False for v2.1/v2.2 compat; True fits per-slot stats for Wave 4
+    # ---- `v2.3.1` Stage-1 distillation upgrades (all default to legacy v2.3 values!) ----
+    stage1_w_mulan: float | None = None
+    stage1_w_clap2: float | None = None
+    stage1_min_eff_weight_mulan: float | None = None
+    stage1_min_eff_weight_clap2: float | None = None
+    stage1_log_var_hi_mulan: float | None = None
+    stage1_log_var_hi_clap2: float | None = None
+    stage1_rel_cos_weight: float = 0.0
+    stage1_rel_cos_loss_type: str = "mse"
+    wave4_upsample_factor: float = 1.0
+    # ---- `v2.3.1` Stage-2 scaled CF & hybrid loss upgrades (all default to legacy v2.3 values!) ----
+    cf_dim: int | None = None
+    mrl_dims: tuple[int, ...] | None = None
+    svd_dim: int | None = None
+    use_acoustic_cf_residual: bool | None = None
+    stage2_siglip_weight: float = 1.0
+    stage2_sym_infonce_weight: float = 0.0
+    stage2_min_logit_scale: float = 1.0
+    stage2_max_logit_scale: float = 40.0
+    stage2_init_logit_scale: float = 10.0
+    stage2_geo_anchor_weight: float = 0.0
+    stage2_svd_weight: float = 0.25
     dispersive_weight: float = 0.03
     mulan_dispersive_weight: float = 0.0
     clap2_dispersive_weight: float = 0.0
@@ -6170,11 +6490,11 @@ class TrainV2Config:
         if self.arch_preset is not None:
             ap = str(self.arch_preset).strip().lower() or None
             self.arch_preset = ap
-            if ap == "v2.3-w4-wide" and self.version == "v2.1":
+            if ap in ("v2.3-w4-wide", "v2.3.1-w4-wide") and self.version == "v2.1":
                 raise ValueError(
-                    "Incompatible config: --version v2.1 cannot be combined with --arch-preset v2.3-w4-wide "
+                    f"Incompatible config: --version v2.1 cannot be combined with --arch-preset {ap} "
                     "(v2.1 disables ZCA whitening, loudness PC removal, and v2.2+ input aug). "
-                    "Omit --version or pass --version v2.3 (or v2.2)."
+                    "Omit --version or pass --version v2.3 / v2.3.1 (or v2.2)."
                 )
             if ap == "v2.2-base" and self.version != "v2.2":
                 raise ValueError(
@@ -6187,7 +6507,9 @@ class TrainV2Config:
                     "Omit --version or pass --version v2.1."
                 )
         if self.hf_ckpt_prefix is None:
-            if self.version == "v2.3" or self.arch_preset == "v2.3-w4-wide":
+            if self.version == "v2.3.1" or self.arch_preset == "v2.3.1-w4-wide":
+                self.hf_ckpt_prefix = "wave4_v231_checkpoints"
+            elif self.version == "v2.3" or self.arch_preset == "v2.3-w4-wide":
                 self.hf_ckpt_prefix = "wave4_v23_checkpoints"
             elif self.version == "v2.2":
                 self.hf_ckpt_prefix = "wave3_v22_checkpoints"
@@ -6221,6 +6543,24 @@ class TrainV2Config:
             raise ValueError(f"stage2_hard_neg_temp must be > 0.0, got {self.stage2_hard_neg_temp}")
         if not (0.0 <= float(self.stage2_pair_pop_temp) <= 1.0):
             raise ValueError(f"stage2_pair_pop_temp must be in [0.0, 1.0], got {self.stage2_pair_pop_temp}")
+        if float(self.wave4_upsample_factor) < 1.0 or not math.isfinite(float(self.wave4_upsample_factor)):
+            raise ValueError(f"wave4_upsample_factor must be finite and >= 1.0, got {self.wave4_upsample_factor}")
+        if float(self.stage1_rel_cos_weight) < 0.0 or not math.isfinite(float(self.stage1_rel_cos_weight)):
+            raise ValueError(f"stage1_rel_cos_weight must be finite and >= 0.0, got {self.stage1_rel_cos_weight}")
+        if float(self.stage2_siglip_weight) < 0.0 or float(self.stage2_sym_infonce_weight) < 0.0:
+            raise ValueError("stage2_siglip_weight and stage2_sym_infonce_weight must be >= 0.0")
+        if float(self.stage2_min_logit_scale) <= 0.0 or float(self.stage2_max_logit_scale) < float(self.stage2_min_logit_scale):
+            raise ValueError(
+                f"Invalid Stage-2 logit_scale bounds: [{self.stage2_min_logit_scale}, {self.stage2_max_logit_scale}]"
+            )
+        if float(self.stage2_geo_anchor_weight) < 0.0 or float(self.stage2_svd_weight) < 0.0:
+            raise ValueError("stage2_geo_anchor_weight and stage2_svd_weight must be >= 0.0")
+        if self.whitener_omar_zca_eps_ratio is not None and float(self.whitener_omar_zca_eps_ratio) <= 0.0:
+            raise ValueError(f"whitener_omar_zca_eps_ratio must be > 0.0, got {self.whitener_omar_zca_eps_ratio}")
+        if self.whitener_max_loud_w_norm is not None and float(self.whitener_max_loud_w_norm) <= 0.0:
+            raise ValueError(f"whitener_max_loud_w_norm must be > 0.0, got {self.whitener_max_loud_w_norm}")
+        if self.mrl_dims is not None:
+            self.mrl_dims = tuple(int(d) for d in self.mrl_dims)
 
     @classmethod
     def v22_defaults(cls, **overrides: Any) -> TrainV2Config:
@@ -6264,6 +6604,49 @@ class TrainV2Config:
             "drop_ratio": 0.4667,
             "mxu_align_tokens": 128,
             "attn_impl": "diff_fused_math",
+        }
+        if "mxu_align_tokens" in overrides and "mxu_align_tokens_explicit" not in overrides:
+            kw["mxu_align_tokens_explicit"] = True
+        if "attn_impl" in overrides and "attn_impl_explicit" not in overrides:
+            kw["attn_impl_explicit"] = True
+        kw.update(overrides)
+        return cls.v22_defaults(**kw)
+
+    @classmethod
+    def v231_defaults(cls, **overrides: Any) -> TrainV2Config:
+        """Canonical `encoder_v2.3.1` Stage-1 + scaled 512-d Stage-2 configuration (`#619` P0 upgrades)."""
+        kw: dict[str, Any] = {
+            "version": "v2.3.1",
+            "arch_preset": "v2.3.1-w4-wide",
+            "hf_ckpt_prefix": "wave4_v231_checkpoints",
+            "drop_ratio": 0.4667,
+            "mxu_align_tokens": 128,
+            "attn_impl": "diff_fused_math",
+            # Part A: Stage-1 upgrades
+            "whitener_use_loudness_norm_mask": True,
+            "whitener_omar_zca_eps_ratio": 0.10,
+            "whitener_max_loud_w_norm": 10.0,
+            "stage1_w_mulan": 3.0,
+            "stage1_w_clap2": 3.0,
+            "stage1_min_eff_weight_mulan": 3.3,
+            "stage1_min_eff_weight_clap2": 3.3,
+            "stage1_log_var_hi_mulan": -0.10,
+            "stage1_log_var_hi_clap2": -0.10,
+            "stage1_rel_cos_weight": 0.25,
+            "stage1_rel_cos_loss_type": "mse",
+            "wave4_upsample_factor": 2.0,
+            # Part B: Scaled 512-d Stage-2 + hybrid SymInfoNCE/SigLIP2 + 384-d SVD + geo anchor
+            "cf_dim": 512,
+            "mrl_dims": (64, 128, 256, 512),
+            "svd_dim": 384,
+            "use_acoustic_cf_residual": True,
+            "stage2_siglip_weight": 0.30,
+            "stage2_sym_infonce_weight": 0.70,
+            "stage2_min_logit_scale": 10.0,
+            "stage2_max_logit_scale": 40.0,
+            "stage2_init_logit_scale": 14.0,
+            "stage2_geo_anchor_weight": 0.10,
+            "stage2_svd_weight": 0.25,
         }
         if "mxu_align_tokens" in overrides and "mxu_align_tokens_explicit" not in overrides:
             kw["mxu_align_tokens_explicit"] = True
@@ -6432,7 +6815,7 @@ def build_model_from_train_cfg(tcfg: TrainV2Config, *, model_cfg: EncoderV2BaseC
         cfg = copy.deepcopy(model_cfg)
     else:
         ver = normalize_encoder_version(tcfg.version)
-        is_v22_plus = ver in ("v2.2", "v2.3")
+        is_v22_plus = ver in ("v2.2", "v2.3", "v2.3.1")
         arch_key = None if tcfg.arch_preset is None else str(tcfg.arch_preset).strip().lower()
         preset_key = None if tcfg.model_preset is None else str(tcfg.model_preset).strip().lower()
         if arch_key:
@@ -6445,7 +6828,15 @@ def build_model_from_train_cfg(tcfg: TrainV2Config, *, model_cfg: EncoderV2BaseC
                 with_teacher_heads=True,
             )
         elif preset_key in (None, "", "base"):
-            if ver == "v2.3":
+            if ver == "v2.3.1":
+                cfg = EncoderV2BaseConfig.v231_w4_wide(
+                    use_qk_norm=tcfg.use_qk_norm,
+                    drop_ratio=tcfg.drop_ratio,
+                    use_block_attnres=tcfg.use_block_attnres,
+                    loop_upper_repeats=tcfg.loop_upper_repeats,
+                    with_teacher_heads=True,
+                )
+            elif ver == "v2.3":
                 cfg = EncoderV2BaseConfig.v23_w4_wide(
                     use_qk_norm=tcfg.use_qk_norm,
                     drop_ratio=tcfg.drop_ratio,
@@ -6508,10 +6899,23 @@ def build_model_from_train_cfg(tcfg: TrainV2Config, *, model_cfg: EncoderV2BaseC
     if bool(getattr(tcfg, "mxu_align_tokens_explicit", False)) or int(tcfg.mxu_align_tokens) > 0:
         cfg.mxu_align_tokens = max(0, int(tcfg.mxu_align_tokens))
     if bool(getattr(tcfg, "attn_impl_explicit", False)) or not (
-        cfg.arch_version == "v2.3-w4-wide" and str(tcfg.attn_impl) == "auto"
+        cfg.arch_version in ("v2.3-w4-wide", "v2.3.1-w4-wide") and str(tcfg.attn_impl) == "auto"
     ):
         cfg.attn_impl = str(tcfg.attn_impl)
     cfg.fused_layer_weighting = bool(tcfg.fused_layer_weighting)
+    if tcfg.cf_dim is not None:
+        cfg.cf_dim = int(tcfg.cf_dim)
+        if tcfg.mrl_dims is None:
+            if cfg.cf_dim >= 512:
+                cfg.mrl_dims = (64, 128, 256, 512)
+            elif cfg.cf_dim == 256:
+                cfg.mrl_dims = (64, 128, 256)
+    if tcfg.mrl_dims is not None:
+        cfg.mrl_dims = tuple(int(d) for d in tcfg.mrl_dims)
+    if tcfg.svd_dim is not None:
+        cfg.svd_dim = int(tcfg.svd_dim)
+    if tcfg.use_acoustic_cf_residual is not None:
+        cfg.use_acoustic_cf_residual = bool(tcfg.use_acoustic_cf_residual)
     return EncoderV2Base(cfg)
 
 
@@ -6550,7 +6954,11 @@ def _resolve_model_cfg_from_resume_or_stage2(
     arch_key = None if tcfg.arch_preset is None else str(tcfg.arch_preset).strip().lower()
     if arch_key:
         expected_cfg = EncoderV2BaseConfig.from_preset(arch_key)
-        if ckpt_cfg.arch_version != expected_cfg.arch_version or ckpt_cfg.stem_type != expected_cfg.stem_type:
+        # Allow v2.3 <-> v2.3.1 wide trunk compatibility during standalone Stage-2 CF upgrade
+        wide_pair = {ckpt_cfg.arch_version, expected_cfg.arch_version} <= {"v2.3-w4-wide", "v2.3.1-w4-wide"}
+        if (ckpt_cfg.arch_version != expected_cfg.arch_version and not (tcfg.stage == "stage2" and wide_pair)) or (
+            ckpt_cfg.stem_type != expected_cfg.stem_type
+        ):
             raise ValueError(
                 f"Conflicting --arch-preset {tcfg.arch_preset!r} "
                 f"(expects arch_version={expected_cfg.arch_version!r}, stem_type={expected_cfg.stem_type!r}) "
@@ -7117,7 +7525,7 @@ def run_production_training(
         gpu_name,
         vram_gb,
         requested_batch_size=tcfg.batch_size,
-        unmasked_safe=(ver in ("v2.2", "v2.3")),
+        unmasked_safe=(ver in ("v2.2", "v2.3", "v2.3.1")),
     )
     grad_accum = (
         int(tcfg.grad_accum)
@@ -7446,10 +7854,30 @@ def run_production_training(
                 )
             B = min(micro_bs, n_train)
 
+            s1_teacher_weights: dict[str, float] = {}
+            if tcfg.stage1_w_mulan is not None:
+                s1_teacher_weights["mulan"] = float(tcfg.stage1_w_mulan)
+            if tcfg.stage1_w_clap2 is not None:
+                s1_teacher_weights["clap2"] = float(tcfg.stage1_w_clap2)
+            s1_weight_floors: dict[str, float] = {}
+            if tcfg.stage1_min_eff_weight_mulan is not None:
+                s1_weight_floors["mulan"] = float(tcfg.stage1_min_eff_weight_mulan)
+            if tcfg.stage1_min_eff_weight_clap2 is not None:
+                s1_weight_floors["clap2"] = float(tcfg.stage1_min_eff_weight_clap2)
+            s1_lv_hi: dict[str, float] = {}
+            if tcfg.stage1_log_var_hi_mulan is not None:
+                s1_lv_hi["mulan"] = float(tcfg.stage1_log_var_hi_mulan)
+            if tcfg.stage1_log_var_hi_clap2 is not None:
+                s1_lv_hi["clap2"] = float(tcfg.stage1_log_var_hi_clap2)
             crit1 = EncoderV2Stage1Loss(
+                teacher_weights=s1_teacher_weights or None,
+                weight_floors=s1_weight_floors or None,
+                log_var_upper_bounds=s1_lv_hi or None,
                 dispersive_weight=tcfg.dispersive_weight,
                 mulan_dispersive_weight=tcfg.mulan_dispersive_weight,
                 clap2_dispersive_weight=tcfg.clap2_dispersive_weight,
+                rel_cos_weight=float(tcfg.stage1_rel_cos_weight),
+                rel_cos_loss_type=str(tcfg.stage1_rel_cos_loss_type),
                 acoustic_mrl_weight=tcfg.acoustic_mrl_weight,
                 acoustic_mrl_dispersive_weight=tcfg.acoustic_mrl_dispersive_weight,
             ).to(device)
@@ -7492,7 +7920,7 @@ def run_production_training(
                         eq_tilt_db=(-abs(float(tcfg.eq_tilt_db)), abs(float(tcfg.eq_tilt_db))),
                     )
                 ).to(device).train()
-                if ver in ("v2.2", "v2.3")
+                if ver in ("v2.2", "v2.3", "v2.3.1")
                 else None
             )
             v22_tail_input_aug: Stage1LoudnessEQAugment | None = (
@@ -7556,7 +7984,7 @@ def run_production_training(
             if tcfg.use_teacher_whitener:
                 s1_train_loud_norm_mask = (
                     shard_index.get_loudness_norm_mask(train_s1_indices)
-                    if hasattr(shard_index, "get_loudness_norm_mask")
+                    if (bool(tcfg.whitener_use_loudness_norm_mask) and hasattr(shard_index, "get_loudness_norm_mask"))
                     else None
                 )
                 n_train_loud_norm = int(np.sum(s1_train_loud_norm_mask)) if s1_train_loud_norm_mask is not None else 0
@@ -7565,8 +7993,13 @@ def run_production_training(
                 else:
                     w_keys = (
                         WHITENED_TEACHER_KEYS_V22
-                        if (ver in ("v2.2", "v2.3") or tcfg.whitener_mode == "zca")
+                        if (ver in ("v2.2", "v2.3", "v2.3.1") or tcfg.whitener_mode == "zca")
                         else WHITENED_TEACHER_KEYS
+                    )
+                    w_eps_by_key = (
+                        {"omar_*": float(tcfg.whitener_omar_zca_eps_ratio)}
+                        if tcfg.whitener_omar_zca_eps_ratio is not None
+                        else None
                     )
                     whitener = fit_stage1_teacher_whitener(
                         shard_index,
@@ -7577,8 +8010,11 @@ def run_production_training(
                         whitener_mode=tcfg.whitener_mode,
                         remove_loudness_pc=tcfg.whitener_remove_loudness_pc,
                         zca_eps_ratio=tcfg.whitener_zca_eps_ratio,
+                        zca_eps_ratio_by_key=w_eps_by_key,
                         zca_power=tcfg.whitener_zca_power,
+                        max_loud_w_norm=tcfg.whitener_max_loud_w_norm,
                         per_slot=tcfg.whitener_per_slot,
+                        use_loudness_norm_mask=bool(tcfg.whitener_use_loudness_norm_mask),
                         loudness_norm_mask=(s1_train_loud_norm_mask if n_train_loud_norm > 0 else None),
                         seed=tcfg.seed,
                     )
@@ -7746,16 +8182,38 @@ def run_production_training(
                 if (ram_slab_pool is not None or (device.type == "tpu" and getattr(s1_train_ds, "_fe_use_u8", False)))
                 else int(tcfg.num_workers)
             )
-            s1_batch_sampler = (
-                RollingSlabBatchSampler(
-                    ram_slab_pool,
-                    batch_size=B,
-                    batches_per_epoch=max(1024, int(tcfg.ram_slab_swap_steps) * max(1, grad_accum)),
-                    seed=tcfg.seed,
-                )
-                if ram_slab_pool is not None
+            s1_train_wave4_mask = (
+                shard_index.get_wave4_mask(train_s1_indices)
+                if (float(tcfg.wave4_upsample_factor) > 1.0 + 1e-9 and hasattr(shard_index, "get_wave4_mask"))
                 else None
             )
+            if ram_slab_pool is not None:
+                s1_batch_sampler: RollingSlabBatchSampler | DeterministicWave4UpsampledBatchSampler | None = (
+                    RollingSlabBatchSampler(
+                        ram_slab_pool,
+                        batch_size=B,
+                        batches_per_epoch=max(1024, int(tcfg.ram_slab_swap_steps) * max(1, grad_accum)),
+                        wave4_mask=s1_train_wave4_mask,
+                        wave4_upsample_factor=float(tcfg.wave4_upsample_factor),
+                        seed=tcfg.seed,
+                    )
+                )
+            elif (
+                float(tcfg.wave4_upsample_factor) > 1.0 + 1e-9
+                and s1_train_wave4_mask is not None
+                and bool(np.any(s1_train_wave4_mask))
+                and not bool(np.all(s1_train_wave4_mask))
+            ):
+                s1_batch_sampler = DeterministicWave4UpsampledBatchSampler(
+                    len(train_s1_indices),
+                    batch_size=B,
+                    wave4_mask=s1_train_wave4_mask,
+                    wave4_upsample_factor=float(tcfg.wave4_upsample_factor),
+                    seed=tcfg.seed,
+                    drop_last=True,
+                )
+            else:
+                s1_batch_sampler = None
             if s1_batch_sampler is not None and resume_extra_s1.get("s1_batch_sampler_state"):
                 s1_batch_sampler.load_state_dict(resume_extra_s1["s1_batch_sampler_state"])
             # Capture pristine pre-prefetcher sampler state BEFORE `AsyncCUDAPrefetcher` starts
@@ -8506,6 +8964,11 @@ def run_production_training(
                 use_ema=bool(tcfg.stage2_init_from_ema),
                 restore_rng=False,
                 map_location=device,
+                allow_cf_branch_reinit=(
+                    tcfg.cf_dim is not None
+                    or tcfg.svd_dim is not None
+                    or tcfg.use_acoustic_cf_residual is not None
+                ),
             )
             if not model.cfg.use_trajectory_delta:
                 model.disable_trajectory_delta()
@@ -8548,6 +9011,7 @@ def run_production_training(
                     s2_files["bench_manifest"],
                     surgical_npz_path=s2_files["surgical_npz"],
                     stage2_cf_targets_path=s2_files["stage2_cf_targets"],
+                    svd_dim=int(model.cfg.svd_dim),
                     wide_pairs_path=tcfg.stage2_pairs_path,
                     wide_pair_pop_temp=float(tcfg.stage2_pair_pop_temp),
                     source_weights=tcfg.stage2_source_weights,
@@ -8793,12 +9257,31 @@ def run_production_training(
                     float(tcfg.stage2_lr_decay),
                 )
 
+            if (
+                float(tcfg.stage2_svd_weight) > 0.0
+                and getattr(s2_ds, "svd_targets", None) is not None
+                and int(s2_ds.svd_targets.shape[-1]) != int(model.cfg.svd_dim)
+            ):
+                raise Stage2AlignmentError(
+                    f"Stage-2 SVD target dim mismatch: dataset has svd_dim={int(s2_ds.svd_targets.shape[-1])}, "
+                    f"but model.cfg.svd_dim={int(model.cfg.svd_dim)}. Pass --svd-dim {int(s2_ds.svd_targets.shape[-1])} "
+                    "or provide matching SVD targets."
+                )
+
             crit2 = EncoderV2Stage2Loss(
+                init_scale=float(tcfg.stage2_init_logit_scale),
+                min_logit_scale=float(tcfg.stage2_min_logit_scale),
+                max_logit_scale=float(tcfg.stage2_max_logit_scale),
+                siglip_weight=float(tcfg.stage2_siglip_weight),
+                sym_infonce_weight=float(tcfg.stage2_sym_infonce_weight),
+                geo_anchor_weight=float(tcfg.stage2_geo_anchor_weight),
                 hard_neg_weight=float(tcfg.stage2_hard_neg_weight),
                 hard_neg_temp=float(tcfg.stage2_hard_neg_temp),
                 anchor_weight=float(tcfg.stage2_anchor_weight),
                 falcon_thresh=float(tcfg.stage2_falcon_thresh),
                 falcon_z_thresh=tcfg.stage2_falcon_z_thresh,
+                svd_weight=float(tcfg.stage2_svd_weight),
+                mrl_dims=tuple(int(d) for d in model.cfg.mrl_dims),
             ).to(device)
             opt2 = build_v2_adamw(
                 model,
@@ -9377,7 +9860,11 @@ def run_production_training(
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Wave 3 high-MFU encoder_v2_base training worker (#550 / #596)")
-    p.add_argument("--version", choices=("v2.1", "v2.2", "v2.3", "v21", "v22", "v23"), default=None)
+    p.add_argument(
+        "--version",
+        choices=("v2.1", "v2.2", "v2.3", "v2.3.1", "v21", "v22", "v23", "v231"),
+        default=None,
+    )
     p.add_argument("--stage", choices=("stage1", "stage2", "both"), default="both")
     p.add_argument("--work-dir", default="/content/w3_train_work")
     p.add_argument("--shared-cache-dir", default=None, help="Shared cache root for s1/s2_frontend_mmap, teachers_hf, stage2_hf, meta_cache")
@@ -9427,9 +9914,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument(
         "--arch-preset",
         dest="arch_preset",
-        choices=("v2.1-base", "v2.2-base", "v2.3-w4-wide"),
+        choices=("v2.1-base", "v2.2-base", "v2.3-w4-wide", "v2.3.1-w4-wide"),
         default=None,
-        help="Opt-in architecture preset ('v2.1-base', 'v2.2-base', 'v2.3-w4-wide')",
+        help="Opt-in architecture preset ('v2.1-base', 'v2.2-base', 'v2.3-w4-wide', 'v2.3.1-w4-wide')",
     )
     p.add_argument("--use-qk-norm", dest="use_qk_norm", action="store_true", default=True)
     p.add_argument("--no-qk-norm", dest="use_qk_norm", action="store_false")
@@ -9455,6 +9942,32 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--no-remove-loudness-pc", dest="remove_loudness_pc", action="store_false")
     p.add_argument("--whitener-per-slot", dest="whitener_per_slot", action="store_true", default=None)
     p.add_argument("--no-whitener-per-slot", dest="whitener_per_slot", action="store_false")
+    p.add_argument("--loudness-norm-mask", dest="loudness_norm_mask", action="store_true", default=None)
+    p.add_argument("--no-loudness-norm-mask", dest="loudness_norm_mask", action="store_false")
+    p.add_argument("--whitener-zca-eps-ratio", type=float, default=None)
+    p.add_argument("--whitener-omar-zca-eps-ratio", type=float, default=None)
+    p.add_argument("--whitener-max-loud-w-norm", type=float, default=None)
+    p.add_argument("--w-mulan", type=float, default=None)
+    p.add_argument("--w-clap2", type=float, default=None)
+    p.add_argument("--min-eff-weight-mulan", type=float, default=None)
+    p.add_argument("--min-eff-weight-clap2", type=float, default=None)
+    p.add_argument("--log-var-hi-mulan", type=float, default=None)
+    p.add_argument("--log-var-hi-clap2", type=float, default=None)
+    p.add_argument("--rel-cos-weight", type=float, default=None)
+    p.add_argument("--rel-cos-loss-type", choices=("mse", "huber"), default=None)
+    p.add_argument("--wave4-upsample-factor", type=float, default=None)
+    p.add_argument("--cf-dim", type=int, default=None)
+    p.add_argument("--mrl-dims", default=None, help="Comma-separated MRL CF dims, e.g. '64,128,256,512'")
+    p.add_argument("--svd-dim", type=int, default=None)
+    p.add_argument("--use-acoustic-cf-residual", dest="use_acoustic_cf_residual", action="store_true", default=None)
+    p.add_argument("--no-use-acoustic-cf-residual", dest="use_acoustic_cf_residual", action="store_false")
+    p.add_argument("--stage2-siglip-weight", type=float, default=None)
+    p.add_argument("--stage2-sym-infonce-weight", type=float, default=None)
+    p.add_argument("--stage2-min-logit-scale", type=float, default=None)
+    p.add_argument("--stage2-max-logit-scale", type=float, default=None)
+    p.add_argument("--stage2-init-logit-scale", type=float, default=None)
+    p.add_argument("--stage2-geo-anchor-weight", type=float, default=None)
+    p.add_argument("--stage2-svd-weight", type=float, default=None)
     p.add_argument("--stage2-ema-init", dest="stage2_ema_init", action="store_true", default=True)
     p.add_argument("--no-stage2-ema-init", dest="stage2_ema_init", action="store_false")
     p.add_argument("--stage2-frozen-cache", dest="stage2_frozen_cache", action="store_true", default=None)
@@ -9522,7 +10035,9 @@ def _train_cfg_from_args(args: argparse.Namespace) -> TrainV2Config:
     arch_preset_raw = getattr(args, "arch_preset", None)
     arch_preset = None if arch_preset_raw is None else (str(arch_preset_raw).strip().lower() or None)
     if args.version is None:
-        if arch_preset == "v2.3-w4-wide":
+        if arch_preset == "v2.3.1-w4-wide":
+            ver = "v2.3.1"
+        elif arch_preset == "v2.3-w4-wide":
             ver = "v2.3"
         elif arch_preset == "v2.2-base":
             ver = "v2.2"
@@ -9530,11 +10045,11 @@ def _train_cfg_from_args(args: argparse.Namespace) -> TrainV2Config:
             ver = "v2.1"
     else:
         ver = normalize_encoder_version(args.version)
-        if arch_preset == "v2.3-w4-wide" and ver == "v2.1":
+        if arch_preset in ("v2.3-w4-wide", "v2.3.1-w4-wide") and ver == "v2.1":
             raise ValueError(
-                "Incompatible CLI flags: --version v2.1 cannot be combined with --arch-preset v2.3-w4-wide "
+                f"Incompatible CLI flags: --version v2.1 cannot be combined with --arch-preset {arch_preset} "
                 "(v2.1 disables ZCA whitening, loudness PC removal, and v2.2+ input aug). "
-                "Omit --version or pass --version v2.3 (or v2.2)."
+                "Omit --version or pass --version v2.3 / v2.3.1 (or v2.2)."
             )
         if arch_preset == "v2.2-base" and ver != "v2.2":
             raise ValueError(
@@ -9547,10 +10062,15 @@ def _train_cfg_from_args(args: argparse.Namespace) -> TrainV2Config:
                 "Omit --version or pass --version v2.1."
             )
 
-    if ver == "v2.3" and arch_preset is None and not getattr(args, "resume_from", None):
+    if ver == "v2.3.1" and arch_preset is None and not getattr(args, "resume_from", None):
+        arch_preset = "v2.3.1-w4-wide"
+    elif ver == "v2.3" and arch_preset is None and not getattr(args, "resume_from", None):
         arch_preset = "v2.3-w4-wide"
-    is_v23_wide = (ver == "v2.3") or (arch_preset == "v2.3-w4-wide")
-    if is_v23_wide:
+    is_v231_wide = (ver == "v2.3.1") or (arch_preset == "v2.3.1-w4-wide")
+    is_v23_wide = is_v231_wide or (ver == "v2.3") or (arch_preset == "v2.3-w4-wide")
+    if is_v231_wide:
+        base = TrainV2Config.v231_defaults(version=ver, arch_preset=arch_preset)
+    elif is_v23_wide:
         base = TrainV2Config.v23_defaults(version=ver, arch_preset=arch_preset)
     elif ver == "v2.2":
         base = TrainV2Config.v22_defaults()
@@ -9646,6 +10166,100 @@ def _train_cfg_from_args(args: argparse.Namespace) -> TrainV2Config:
         ),
         whitener_per_slot=(
             bool(args.whitener_per_slot) if args.whitener_per_slot is not None else base.whitener_per_slot
+        ),
+        whitener_use_loudness_norm_mask=(
+            bool(args.loudness_norm_mask)
+            if args.loudness_norm_mask is not None
+            else base.whitener_use_loudness_norm_mask
+        ),
+        whitener_zca_eps_ratio=(
+            float(args.whitener_zca_eps_ratio)
+            if args.whitener_zca_eps_ratio is not None
+            else base.whitener_zca_eps_ratio
+        ),
+        whitener_omar_zca_eps_ratio=(
+            float(args.whitener_omar_zca_eps_ratio)
+            if args.whitener_omar_zca_eps_ratio is not None
+            else base.whitener_omar_zca_eps_ratio
+        ),
+        whitener_max_loud_w_norm=(
+            float(args.whitener_max_loud_w_norm)
+            if args.whitener_max_loud_w_norm is not None
+            else base.whitener_max_loud_w_norm
+        ),
+        stage1_w_mulan=float(args.w_mulan) if args.w_mulan is not None else base.stage1_w_mulan,
+        stage1_w_clap2=float(args.w_clap2) if args.w_clap2 is not None else base.stage1_w_clap2,
+        stage1_min_eff_weight_mulan=(
+            float(args.min_eff_weight_mulan)
+            if args.min_eff_weight_mulan is not None
+            else base.stage1_min_eff_weight_mulan
+        ),
+        stage1_min_eff_weight_clap2=(
+            float(args.min_eff_weight_clap2)
+            if args.min_eff_weight_clap2 is not None
+            else base.stage1_min_eff_weight_clap2
+        ),
+        stage1_log_var_hi_mulan=(
+            float(args.log_var_hi_mulan) if args.log_var_hi_mulan is not None else base.stage1_log_var_hi_mulan
+        ),
+        stage1_log_var_hi_clap2=(
+            float(args.log_var_hi_clap2) if args.log_var_hi_clap2 is not None else base.stage1_log_var_hi_clap2
+        ),
+        stage1_rel_cos_weight=(
+            float(args.rel_cos_weight) if args.rel_cos_weight is not None else base.stage1_rel_cos_weight
+        ),
+        stage1_rel_cos_loss_type=(
+            str(args.rel_cos_loss_type) if args.rel_cos_loss_type is not None else base.stage1_rel_cos_loss_type
+        ),
+        wave4_upsample_factor=(
+            float(args.wave4_upsample_factor)
+            if args.wave4_upsample_factor is not None
+            else base.wave4_upsample_factor
+        ),
+        cf_dim=int(args.cf_dim) if args.cf_dim is not None else base.cf_dim,
+        mrl_dims=(
+            tuple(int(tok.strip()) for tok in str(args.mrl_dims).split(",") if tok.strip())
+            if args.mrl_dims is not None
+            else base.mrl_dims
+        ),
+        svd_dim=int(args.svd_dim) if args.svd_dim is not None else base.svd_dim,
+        use_acoustic_cf_residual=(
+            bool(args.use_acoustic_cf_residual)
+            if args.use_acoustic_cf_residual is not None
+            else base.use_acoustic_cf_residual
+        ),
+        stage2_siglip_weight=(
+            float(args.stage2_siglip_weight)
+            if args.stage2_siglip_weight is not None
+            else base.stage2_siglip_weight
+        ),
+        stage2_sym_infonce_weight=(
+            float(args.stage2_sym_infonce_weight)
+            if args.stage2_sym_infonce_weight is not None
+            else base.stage2_sym_infonce_weight
+        ),
+        stage2_min_logit_scale=(
+            float(args.stage2_min_logit_scale)
+            if args.stage2_min_logit_scale is not None
+            else base.stage2_min_logit_scale
+        ),
+        stage2_max_logit_scale=(
+            float(args.stage2_max_logit_scale)
+            if args.stage2_max_logit_scale is not None
+            else base.stage2_max_logit_scale
+        ),
+        stage2_init_logit_scale=(
+            float(args.stage2_init_logit_scale)
+            if args.stage2_init_logit_scale is not None
+            else base.stage2_init_logit_scale
+        ),
+        stage2_geo_anchor_weight=(
+            float(args.stage2_geo_anchor_weight)
+            if args.stage2_geo_anchor_weight is not None
+            else base.stage2_geo_anchor_weight
+        ),
+        stage2_svd_weight=(
+            float(args.stage2_svd_weight) if args.stage2_svd_weight is not None else base.stage2_svd_weight
         ),
         dispersive_weight=base.dispersive_weight,
         mulan_dispersive_weight=base.mulan_dispersive_weight,

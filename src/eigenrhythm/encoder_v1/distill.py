@@ -73,6 +73,7 @@ def build_adamw_param_groups(
         "gamma_ffn",
         "tap_gates",
         "fusion_gamma",
+        "acoustic_cf_res_gate",
     )
 
     for name, p in model.named_parameters():
@@ -692,6 +693,9 @@ class Stage2SigLIPTasteLoss(nn.Module):
         *,
         init_scale: float = 10.0,
         init_bias: float = -4.0,
+        min_logit_scale: float = 1.0,
+        max_logit_scale: float = 40.0,
+        siglip_weight: float = 1.0,
         hard_neg_weight: float = 2.5,
         anchor_weight: float = 1.0,
         gram_anchor_weight: float = 0.50,
@@ -705,10 +709,22 @@ class Stage2SigLIPTasteLoss(nn.Module):
         mrl_weights: tuple[float, ...] | None = None,
     ):
         super().__init__()
+        if not math.isfinite(float(min_logit_scale)) or float(min_logit_scale) <= 0.0:
+            raise ValueError(f"min_logit_scale must be finite and > 0.0, got {min_logit_scale}")
+        if not math.isfinite(float(max_logit_scale)) or float(max_logit_scale) < float(min_logit_scale):
+            raise ValueError(
+                f"max_logit_scale ({max_logit_scale}) must be finite and >= min_logit_scale ({min_logit_scale})"
+            )
+        if not math.isfinite(float(siglip_weight)) or float(siglip_weight) < 0.0:
+            raise ValueError(f"siglip_weight must be finite and >= 0.0, got {siglip_weight}")
+        self.min_logit_scale = float(min_logit_scale)
+        self.max_logit_scale = float(max_logit_scale)
+        self.siglip_weight = float(siglip_weight)
+        eff_init_scale = max(float(init_scale), self.min_logit_scale)
         self.mrl_dims = tuple(int(d) for d in mrl_dims)
         # Per-MRL-prefix temperature & bias (FM-10 fix: d=64 has 4x higher random cosine variance than d=256)
         self.logit_scale_by_dim = nn.ParameterDict({
-            str(d): nn.Parameter(torch.tensor(math.log(init_scale), dtype=torch.float32))
+            str(d): nn.Parameter(torch.tensor(math.log(eff_init_scale), dtype=torch.float32))
             for d in self.mrl_dims
         })
         self.logit_bias_by_dim = nn.ParameterDict({
@@ -716,7 +732,7 @@ class Stage2SigLIPTasteLoss(nn.Module):
             for d in self.mrl_dims
         })
         # Fallback parameters for non-MRL dimensions (e.g., direct siglip_loss calls with arbitrary D)
-        self.logit_scale = nn.Parameter(torch.tensor(math.log(init_scale), dtype=torch.float32))
+        self.logit_scale = nn.Parameter(torch.tensor(math.log(eff_init_scale), dtype=torch.float32))
         self.logit_bias = nn.Parameter(torch.tensor(float(init_bias), dtype=torch.float32))
         self.hard_neg_weight = float(hard_neg_weight)
         self.anchor_weight = float(anchor_weight)
@@ -807,7 +823,7 @@ class Stage2SigLIPTasteLoss(nn.Module):
             zb_n = F.normalize(zb.float(), dim=-1)
 
             scale_p, bias_p = self._get_scale_bias(za.shape[-1], dim_key=dim_key)
-            scale = scale_p.float().exp().clamp(1.0, 40.0)
+            scale = scale_p.float().exp().clamp(self.min_logit_scale, self.max_logit_scale)
             sim = za_n @ zb_n.T  # (B, B) strictly fp32 (P7-15 fix!)
             logits = scale * sim + bias_p.float()
 
@@ -984,24 +1000,28 @@ class Stage2SigLIPTasteLoss(nn.Module):
                 else:
                     audio_sim_matrix = mu_a @ mu_b.T
 
-        l_siglip, mrl_metrics = self.mrl_siglip_loss(
-            out_a["cf_emb"],
-            out_b["cf_emb"],
-            pair_weights=pair_weights,
-            artist_a=artist_a,
-            artist_b=artist_b,
-            idx_a=idx_a,
-            idx_b=idx_b,
-            y_matrix=y_matrix,
-            neg_weight_matrix=neg_weight_matrix,
-            audio_sim_matrix=audio_sim_matrix,
-            extra_ignore_mask=extra_ignore_mask,
-            return_metrics=return_metrics,
-        )
-        total = l_siglip
-        metrics: dict[str, float] = (
-            {"loss_siglip": float(l_siglip.detach().item()), **mrl_metrics} if return_metrics else {}
-        )
+        if self.siglip_weight > 0.0:
+            l_siglip, mrl_metrics = self.mrl_siglip_loss(
+                out_a["cf_emb"],
+                out_b["cf_emb"],
+                pair_weights=pair_weights,
+                artist_a=artist_a,
+                artist_b=artist_b,
+                idx_a=idx_a,
+                idx_b=idx_b,
+                y_matrix=y_matrix,
+                neg_weight_matrix=neg_weight_matrix,
+                audio_sim_matrix=audio_sim_matrix,
+                extra_ignore_mask=extra_ignore_mask,
+                return_metrics=return_metrics,
+            )
+            total = self.siglip_weight * l_siglip
+            metrics: dict[str, float] = (
+                {"loss_siglip": float(l_siglip.detach().item()), **mrl_metrics} if return_metrics else {}
+            )
+        else:
+            total = out_a["cf_emb"].new_zeros((), dtype=torch.float32)
+            metrics = {"loss_siglip": 0.0} if return_metrics else {}
 
         # Kaiming He Dispersive Loss (2506.09027) on Stage-2 CF embeddings
         if self.dispersive_weight > 0.0 and out_a["cf_emb"].shape[0] >= 4:

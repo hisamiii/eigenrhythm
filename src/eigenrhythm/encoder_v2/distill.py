@@ -24,6 +24,8 @@ Upgrades over `encoder_v1/distill.py`:
 
 from __future__ import annotations
 
+import fnmatch
+import json
 import math
 import os
 import random
@@ -300,22 +302,82 @@ class TeacherZCAWhitener:
         remove_loudness_pc: bool = True,
         drop_pc1: bool = False,
         zca_eps_ratio: float = 0.05,
+        zca_eps_ratio_by_key: dict[str, float] | None = None,
         zca_power: float = 0.5,
         loudness_ridge_ratio: float = 0.05,
+        max_loud_w_norm: float | None = None,
         max_fit_samples: int = 32_768,
         per_slot: bool = False,
     ):
         if mode not in ("zca", "pc1"):
             raise ValueError(f"Unsupported TeacherZCAWhitener mode={mode!r}; expected 'zca' or 'pc1'")
+        if max_loud_w_norm is not None and (not math.isfinite(float(max_loud_w_norm)) or float(max_loud_w_norm) <= 0.0):
+            raise ValueError(f"max_loud_w_norm must be finite and > 0.0, got {max_loud_w_norm}")
         self.mode = str(mode)
         self.remove_loudness_pc = bool(remove_loudness_pc)
         self.drop_pc1 = bool(drop_pc1)
         self.zca_eps_ratio = float(zca_eps_ratio)
+        self.zca_eps_ratio_by_key: dict[str, float] = {
+            str(k): float(v) for k, v in (zca_eps_ratio_by_key or {}).items()
+        }
+        for k, v in self.zca_eps_ratio_by_key.items():
+            if not math.isfinite(v) or v <= 0.0:
+                raise ValueError(f"zca_eps_ratio_by_key[{k!r}] must be finite and > 0.0, got {v}")
         self.zca_power = float(zca_power)
         self.loudness_ridge_ratio = float(loudness_ridge_ratio)
+        self.max_loud_w_norm: float | None = None if max_loud_w_norm is None else float(max_loud_w_norm)
         self.max_fit_samples = int(max_fit_samples)
         self.per_slot = bool(per_slot)
         self.stats: dict[str, dict[str, np.ndarray]] = {}
+
+    def resolve_zca_eps_ratio(self, key: str) -> float:
+        """Resolve per-head `zca_eps_ratio` (exact key first, then glob/prefix patterns like `'omar_*'`)."""
+        if key in self.zca_eps_ratio_by_key:
+            return float(self.zca_eps_ratio_by_key[key])
+        for pat, val in self.zca_eps_ratio_by_key.items():
+            if fnmatch.fnmatchcase(key, pat):
+                return float(val)
+        return float(self.zca_eps_ratio)
+
+    @staticmethod
+    def _regularize_loud_w(
+        loud_w: np.ndarray,
+        b: np.ndarray,
+        max_norm: float | None,
+    ) -> np.ndarray:
+        """Cap extreme oblique `loud_w` norms without breaking zero-covariance when feasible.
+
+        When `||loud_w|| > max_norm`:
+          1. If the minimum-norm exact orthogonal projector `w_orth = b / ||b||^2` satisfies
+             `||w_orth|| <= max_norm`, solve along the exact zero-covariance affine segment
+             `w(alpha) = (1 - alpha) * loud_w + alpha * w_orth` (where `w(alpha)^T b == 1` for
+             every `alpha`) so `||w(alpha)|| == max_norm` while preserving `Cov(x_p, l) == 0`.
+          2. Otherwise (tiny `||b||`, e.g. `omar_stems`), shrink `w_orth` smoothly to `max_norm`
+             so `||loud_w|| <= max_norm` strictly and noise amplification is bounded.
+        """
+        if max_norm is None:
+            return loud_w
+        cap = float(max_norm)
+        wn = float(np.linalg.norm(loud_w))
+        if wn <= cap or wn <= 1e-12:
+            return loud_w
+        b_norm_sq = float(np.dot(b, b))
+        if b_norm_sq <= 1e-16:
+            return loud_w * (cap / wn)
+        w_orth = b / b_norm_sq
+        w_orth_norm = float(np.linalg.norm(w_orth))
+        if w_orth_norm <= cap:
+            # Because w_orth is parallel to b and (loud_w - w_orth) is orthogonal to b (since loud_w^T b = 1),
+            # ||w_orth + (1 - alpha) * d||^2 = ||w_orth||^2 + (1 - alpha)^2 * ||d||^2 = cap^2.
+            d = loud_w - w_orth
+            d_norm_sq = float(np.dot(d, d))
+            if d_norm_sq > 1e-16:
+                scale_d = math.sqrt(max(0.0, cap * cap - w_orth_norm * w_orth_norm) / d_norm_sq)
+                cand = w_orth + min(1.0, scale_d) * d
+                cand_n = float(np.linalg.norm(cand))
+                return cand * (cap / cand_n) if cand_n > cap else cand
+            return w_orth
+        return w_orth * (cap / max(w_orth_norm, 1e-12))
 
     def _fit_flat_subset(
         self,
@@ -326,6 +388,7 @@ class TeacherZCAWhitener:
         *,
         norm_flat: np.ndarray | None = None,
         subtract_non_norm_only: bool | None = None,
+        zca_eps_ratio_override: float | None = None,
     ) -> tuple[dict[str, np.ndarray], dict[str, float]]:
         D = int(safe.shape[-1])
         valid_idx = np.nonzero(fin)[0]
@@ -387,6 +450,7 @@ class TeacherZCAWhitener:
                                 loud_w = b / (b_norm * b_norm)
                         except np.linalg.LinAlgError:
                             loud_w = b / (b_norm * b_norm)
+                        loud_w = self._regularize_loud_w(loud_w, b, self.max_loud_w_norm)
                         loud_b = b
                         # Apply oblique projection on train embeddings before ZCA fit.
                         # Default to subtracting ONLY on non-normalized rows when `norm_flat` is supplied so
@@ -403,6 +467,9 @@ class TeacherZCAWhitener:
                             xc = xc - np.outer(xc @ loud_w, loud_b)
                         loud_removed = 1.0
 
+        eps_ratio_eff = (
+            float(self.zca_eps_ratio) if zca_eps_ratio_override is None else float(zca_eps_ratio_override)
+        )
         pc1 = np.zeros((D,), dtype=np.float64)
         if self.mode == "zca":
             cov_y = (xc.T @ xc) / float(max(1, xc.shape[0] - 1))
@@ -422,7 +489,7 @@ class TeacherZCAWhitener:
                     evals = np.maximum(evals, 0.0)
                     tr_mean = float(np.mean(evals))
             if tr_mean > 1e-10:
-                eps = max(self.zca_eps_ratio * tr_mean, 1e-6)
+                eps = max(eps_ratio_eff * tr_mean, 1e-6)
                 scale = (tr_mean + eps) ** self.zca_power
                 inv_pow = np.power(evals + eps, -self.zca_power) * scale
                 zca_mat = (evecs * inv_pow[None, :]) @ evecs.T
@@ -458,6 +525,8 @@ class TeacherZCAWhitener:
             "n_valid": float(valid_idx.size),
             "loudness_removed": loud_removed,
             "loudness_fit_n": loud_fit_n,
+            "loud_w_norm": float(np.linalg.norm(loud_w)),
+            "zca_eps_ratio_used": float(eps_ratio_eff),
         }
 
     def fit_key(
@@ -482,6 +551,7 @@ class TeacherZCAWhitener:
         x = np.asarray(train_vecs, dtype=np.float64)
         D = int(x.shape[-1])
         prefix_shape = x.shape[:-1]
+        eps_ratio_key = self.resolve_zca_eps_ratio(key)
 
         if self.per_slot and x.ndim >= 3:
             slot_shape = x.shape[1:-1]
@@ -514,6 +584,7 @@ class TeacherZCAWhitener:
             n_val_tot = 0.0
             loud_rem_any = 0.0
             loud_fit_tot = 0.0
+            loud_w_norm_max = 0.0
             for s_i in range(S):
                 flat_s = xs[:, s_i, :]
                 fin_elem = np.isfinite(flat_s)
@@ -530,6 +601,7 @@ class TeacherZCAWhitener:
                     l_col,
                     norm_flat=nm_col,
                     subtract_non_norm_only=loudness_subtract_non_norm_only,
+                    zca_eps_ratio_override=eps_ratio_key,
                 )
                 mus[s_i] = st_s["mean"]
                 pc1s[s_i] = st_s["pc1"]
@@ -540,6 +612,7 @@ class TeacherZCAWhitener:
                 n_val_tot += rep_s["n_valid"]
                 loud_rem_any = max(loud_rem_any, rep_s["loudness_removed"])
                 loud_fit_tot += rep_s.get("loudness_fit_n", 0.0)
+                loud_w_norm_max = max(loud_w_norm_max, float(rep_s.get("loud_w_norm", 0.0)))
 
             self.stats[key] = {
                 "mean": mus.reshape(*slot_shape, D),
@@ -548,7 +621,13 @@ class TeacherZCAWhitener:
                 "loud_b": lbs.reshape(*slot_shape, D),
                 "zca_mat": zcas.reshape(*slot_shape, D, D) if self.mode == "zca" else zcas,
             }
-            return {"n_valid": n_val_tot, "loudness_removed": loud_rem_any, "loudness_fit_n": loud_fit_tot}
+            return {
+                "n_valid": n_val_tot,
+                "loudness_removed": loud_rem_any,
+                "loudness_fit_n": loud_fit_tot,
+                "loud_w_norm": loud_w_norm_max,
+                "zca_eps_ratio_used": float(eps_ratio_key),
+            }
 
         flat = x.reshape(-1, D)
         fin_elem = np.isfinite(flat)
@@ -579,6 +658,7 @@ class TeacherZCAWhitener:
             loud_flat,
             norm_flat=norm_flat,
             subtract_non_norm_only=loudness_subtract_non_norm_only,
+            zca_eps_ratio_override=eps_ratio_key,
         )
         self.stats[key] = st
         return rep
@@ -725,6 +805,12 @@ class TeacherZCAWhitener:
             "__meta_loudness_ridge_ratio": np.asarray(self.loudness_ridge_ratio, dtype=np.float64),
             "__meta_per_slot": np.asarray(int(self.per_slot), dtype=np.int64),
         }
+        if self.zca_eps_ratio_by_key:
+            payload["__meta_zca_eps_ratio_by_key"] = np.asarray(
+                json.dumps(self.zca_eps_ratio_by_key, sort_keys=True)
+            )
+        if self.max_loud_w_norm is not None:
+            payload["__meta_max_loud_w_norm"] = np.asarray(float(self.max_loud_w_norm), dtype=np.float64)
         for k, d in self.stats.items():
             payload[f"{k}__mean"] = d["mean"]
             payload[f"{k}__pc1"] = d["pc1"]
@@ -744,13 +830,25 @@ class TeacherZCAWhitener:
             zca_power = float(z["__meta_zca_power"].item()) if "__meta_zca_power" in z.files else 0.5
             loud_ridge = float(z["__meta_loudness_ridge_ratio"].item()) if "__meta_loudness_ridge_ratio" in z.files else 0.05
             per_slot = bool(int(z["__meta_per_slot"].item())) if "__meta_per_slot" in z.files else False
+            eps_by_key: dict[str, float] | None = None
+            if "__meta_zca_eps_ratio_by_key" in z.files:
+                raw_eps_map = json.loads(str(z["__meta_zca_eps_ratio_by_key"].item()))
+                if isinstance(raw_eps_map, dict):
+                    eps_by_key = {str(k): float(v) for k, v in raw_eps_map.items()}
+            max_loud_w: float | None = None
+            if "__meta_max_loud_w_norm" in z.files:
+                mlw = float(z["__meta_max_loud_w_norm"].item())
+                if math.isfinite(mlw) and mlw > 0.0:
+                    max_loud_w = mlw
             w = cls(
                 mode=mode,
                 remove_loudness_pc=remove_loud,
                 drop_pc1=drop_pc1,
                 zca_eps_ratio=eps_ratio,
+                zca_eps_ratio_by_key=eps_by_key,
                 zca_power=zca_power,
                 loudness_ridge_ratio=loud_ridge,
+                max_loud_w_norm=max_loud_w,
                 per_slot=per_slot,
             )
             keys = sorted({f.rsplit("__", 1)[0] for f in z.files if "__" in f and not f.startswith("__meta_")})
@@ -830,12 +928,16 @@ class EncoderV2Stage1Loss(nn.Module):
         teacher_weights: dict[str, float] | None = None,
         weight_floors: dict[str, float] | None = None,
         log_var_bounds: tuple[float, float] = (-0.5, 0.7),
+        log_var_upper_bounds: dict[str, float] | None = None,
         use_angular_dispersion_norm: bool = True,
         disp_momentum: float = 0.05,
         dispersive_weight: float = 0.03,
         mulan_dispersive_weight: float = 0.0,
         clap2_dispersive_weight: float = 0.0,
         dispersive_temperature: float = 0.5,
+        rel_cos_weight: float = 0.0,
+        rel_cos_loss_type: str = "mse",
+        rel_cos_huber_beta: float = 0.1,
         acoustic_mrl_weight: float = 1.5,
         acoustic_mrl_dims: tuple[int, ...] = MRL_CF_DIMS,
         acoustic_mrl_weights: tuple[float, ...] = (0.45, 0.30, 0.25),
@@ -843,14 +945,32 @@ class EncoderV2Stage1Loss(nn.Module):
         center_relational_teachers: bool = True,
     ):
         super().__init__()
+        if float(rel_cos_weight) < 0.0 or not math.isfinite(float(rel_cos_weight)):
+            raise ValueError(f"rel_cos_weight must be finite and >= 0.0, got {rel_cos_weight}")
+        rc_type = str(rel_cos_loss_type).strip().lower()
+        if rc_type not in ("mse", "huber"):
+            raise ValueError(f"rel_cos_loss_type must be 'mse' or 'huber', got {rel_cos_loss_type!r}")
+        if float(rel_cos_huber_beta) <= 0.0 or not math.isfinite(float(rel_cos_huber_beta)):
+            raise ValueError(f"rel_cos_huber_beta must be finite and > 0.0, got {rel_cos_huber_beta}")
         self.use_uncertainty_weighting = bool(use_uncertainty_weighting)
         self.lo, self.hi = float(log_var_bounds[0]), float(log_var_bounds[1])
+        self.log_var_upper_bounds: dict[str, float] = {}
+        for k in self.TEACHER_KEYS:
+            raw_hi = float((log_var_upper_bounds or {}).get(k, self.hi))
+            if not math.isfinite(raw_hi) or raw_hi < self.lo:
+                raise ValueError(
+                    f"log_var_upper_bounds[{k!r}]={raw_hi} must be finite and >= log_var_bounds[0]={self.lo}"
+                )
+            self.log_var_upper_bounds[k] = min(self.hi, raw_hi)
         self.use_angular_dispersion_norm = bool(use_angular_dispersion_norm)
         self.disp_momentum = float(disp_momentum)
         self.dispersive_weight = float(dispersive_weight)
         self.mulan_dispersive_weight = float(mulan_dispersive_weight)
         self.clap2_dispersive_weight = float(clap2_dispersive_weight)
         self.dispersive_temperature = float(dispersive_temperature)
+        self.rel_cos_weight = float(rel_cos_weight)
+        self.rel_cos_loss_type = rc_type
+        self.rel_cos_huber_beta = float(rel_cos_huber_beta)
         self.acoustic_mrl_weight = float(acoustic_mrl_weight)
         self.acoustic_mrl_dims = tuple(int(d) for d in acoustic_mrl_dims)
         w_mrl = [float(w) for w in acoustic_mrl_weights]
@@ -903,13 +1023,42 @@ class EncoderV2Stage1Loss(nn.Module):
         )
 
     def bounded_log_var(self, key: str) -> torch.Tensor:
-        """Smoothly bounded log-variance in `(lo, hi)` avoiding hard-clamp zero-gradient deadlock."""
+        """Smoothly bounded log-variance in `(lo, hi_k)` avoiding hard-clamp zero-gradient deadlock."""
         raw = self.log_vars[key]
-        mid = 0.5 * (self.lo + self.hi)
-        half = 0.5 * (self.hi - self.lo)
+        hi = self.log_var_upper_bounds.get(key, self.hi)
+        mid = 0.5 * (self.lo + hi)
+        half = 0.5 * (hi - self.lo)
         if half <= 1e-6:
             return raw.new_full((), mid)
         return mid + half * torch.tanh(raw / half)
+
+    def _pairwise_rel_cos_loss(
+        self,
+        student: torch.Tensor,
+        teacher: torch.Tensor,
+        valid_mask: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Static-shape batch relational-cosine loss (masks diagonal & invalid rows; 0 Dynamo graph breaks)."""
+        B = student.shape[0]
+        device = student.device
+        vm = valid_mask.to(device=device, dtype=torch.bool)
+        vm_f = vm.float()
+        w = vm_f.unsqueeze(-1)
+        s_n = F.normalize(student.float(), dim=-1) * w
+        t_n = F.normalize(teacher.float(), dim=-1) * w
+        s_sim = s_n @ s_n.T
+        t_sim = t_n @ t_n.T
+        eye = torch.eye(B, device=device, dtype=torch.bool)
+        pair_mask = (vm.unsqueeze(1) & vm.unsqueeze(0) & (~eye)).float()
+        n_pairs = pair_mask.sum()
+        has_pairs = n_pairs > 0.0
+        if self.rel_cos_loss_type == "huber":
+            diff = F.smooth_l1_loss(s_sim, t_sim, beta=self.rel_cos_huber_beta, reduction="none")
+        else:
+            diff = (s_sim - t_sim).pow(2)
+        raw_loss = (diff * pair_mask).sum() / n_pairs.clamp(min=1.0)
+        zero = student.new_zeros((), dtype=torch.float32)
+        return torch.where(has_pairs, raw_loss, zero), has_pairs.float()
 
     def effective_weight_tensor(self, key: str) -> torch.Tensor:
         """Compute floor-protected effective weight for head `key`."""
@@ -1351,6 +1500,26 @@ class EncoderV2Stage1Loss(nn.Module):
         if self.clap2_dispersive_weight > 0.0 and B >= 4:
             total = total + self.clap2_dispersive_weight * l_disp_clap2
 
+        # 7b. Optional `v2.3.1` batch relational-cosine loss on MuLan & CLAP2 heads (static-shape, 0 graph breaks!)
+        l_rel_cos = zero
+        l_rel_cos_mulan = zero
+        l_rel_cos_clap2 = zero
+        if self.rel_cos_weight > 0.0 and B >= 2:
+            rc_num = zero
+            rc_den = zero
+            if mu_clean is not None and "mulan_emb" in out:
+                l_rc_mu, act_rc_mu = self._pairwise_rel_cos_loss(out["mulan_emb"], mu_clean, mu_ok)
+                l_rel_cos_mulan = l_rc_mu
+                rc_num = rc_num + act_rc_mu * l_rc_mu
+                rc_den = rc_den + act_rc_mu
+            if c2_rel_vec is not None and c2_rel_ok is not None and "clap2_emb" in out:
+                l_rc_c2, act_rc_c2 = self._pairwise_rel_cos_loss(out["clap2_emb"], c2_rel_vec, c2_rel_ok)
+                l_rel_cos_clap2 = l_rc_c2
+                rc_num = rc_num + act_rc_c2 * l_rc_c2
+                rc_den = rc_den + act_rc_c2
+            l_rel_cos = torch.where(rc_den > 0.0, rc_num / rc_den.clamp(min=1.0), zero)
+            total = total + self.rel_cos_weight * l_rel_cos
+
         # 8. Optional `v2.2` Acoustic MRL-64/128/256 coarse retrieval head supervision (zero leakage,
         # strictly branchless static-shape tensor ops for torch.compile / zero graph breaks!)
         l_ac_mrl = zero
@@ -1449,6 +1618,10 @@ class EncoderV2Stage1Loss(nn.Module):
         metrics["loss_dispersive"] = float(l_disp.detach().item())
         metrics["loss_dispersive_mulan"] = float(l_disp_mulan.detach().item())
         metrics["loss_dispersive_clap2"] = float(l_disp_clap2.detach().item())
+        if self.rel_cos_weight > 0.0:
+            metrics["loss_rel_cos"] = float(l_rel_cos.detach().item())
+            metrics["loss_rel_cos_mulan"] = float(l_rel_cos_mulan.detach().item())
+            metrics["loss_rel_cos_clap2"] = float(l_rel_cos_clap2.detach().item())
         if "acoustic_mrl_emb" in out:
             metrics["loss_acoustic_mrl"] = float(l_ac_mrl.detach().item())
             metrics["loss_dispersive_acoustic_mrl"] = float(l_ac_mrl_disp.detach().item())
@@ -1619,6 +1792,11 @@ class EncoderV2Stage2Loss(nn.Module):
         *,
         init_scale: float = 10.0,
         init_bias: float = -4.0,
+        min_logit_scale: float = 1.0,
+        max_logit_scale: float = 40.0,
+        siglip_weight: float = 1.0,
+        sym_infonce_weight: float = 0.0,
+        geo_anchor_weight: float = 0.0,
         hard_neg_weight: float = 2.5,
         hard_neg_temp: float = 0.07,
         hard_neg_infonce_weight: float | None = None,
@@ -1635,6 +1813,12 @@ class EncoderV2Stage2Loss(nn.Module):
         super().__init__()
         if float(anchor_weight) < 0.0 or not math.isfinite(float(anchor_weight)):
             raise ValueError(f"anchor_weight must be finite and >= 0.0, got {anchor_weight}")
+        if float(siglip_weight) < 0.0 or not math.isfinite(float(siglip_weight)):
+            raise ValueError(f"siglip_weight must be finite and >= 0.0, got {siglip_weight}")
+        if float(sym_infonce_weight) < 0.0 or not math.isfinite(float(sym_infonce_weight)):
+            raise ValueError(f"sym_infonce_weight must be finite and >= 0.0, got {sym_infonce_weight}")
+        if float(geo_anchor_weight) < 0.0 or not math.isfinite(float(geo_anchor_weight)):
+            raise ValueError(f"geo_anchor_weight must be finite and >= 0.0, got {geo_anchor_weight}")
         if float(hard_neg_temp) <= 0.0 or not math.isfinite(float(hard_neg_temp)):
             raise ValueError(f"hard_neg_temp must be finite and > 0.0, got {hard_neg_temp}")
         if hard_neg_infonce_weight is not None and (
@@ -1643,6 +1827,11 @@ class EncoderV2Stage2Loss(nn.Module):
             raise ValueError(
                 f"hard_neg_infonce_weight must be finite and >= 0.0, got {hard_neg_infonce_weight}"
             )
+        self.min_logit_scale = float(min_logit_scale)
+        self.max_logit_scale = float(max_logit_scale)
+        self.siglip_weight = float(siglip_weight)
+        self.sym_infonce_weight = float(sym_infonce_weight)
+        self.geo_anchor_weight = float(geo_anchor_weight)
         self.hard_neg_weight = float(hard_neg_weight)
         self.hard_neg_temp = float(hard_neg_temp)
         self.hard_neg_infonce_weight = (
@@ -1654,6 +1843,9 @@ class EncoderV2Stage2Loss(nn.Module):
         self.core = Stage2SigLIPTasteLoss(
             init_scale=init_scale,
             init_bias=init_bias,
+            min_logit_scale=min_logit_scale,
+            max_logit_scale=max_logit_scale,
+            siglip_weight=siglip_weight,
             hard_neg_weight=hard_neg_weight,
             anchor_weight=0.0,
             gram_anchor_weight=0.0,
@@ -1666,6 +1858,164 @@ class EncoderV2Stage2Loss(nn.Module):
             mrl_dims=mrl_dims,
             mrl_weights=mrl_weights,
         )
+
+    @staticmethod
+    def _build_offdiag_ignore_mask(
+        B: int,
+        device: torch.device,
+        *,
+        artist_a: torch.Tensor | None = None,
+        artist_b: torch.Tensor | None = None,
+        idx_a: torch.Tensor | None = None,
+        idx_b: torch.Tensor | None = None,
+        y_matrix: torch.Tensor | None = None,
+        extra_ignore_mask: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Build `(eye, ignore_off)` boolean masks excluding same-artist, same-node, dup, and off-diag positives."""
+        eye = torch.eye(B, device=device, dtype=torch.bool)
+        ignore_off = torch.zeros((B, B), device=device, dtype=torch.bool)
+        if artist_a is not None and artist_b is not None:
+            aa = artist_a.to(device)
+            ab = artist_b.to(device)
+            ignore_off = ignore_off | ((aa.unsqueeze(1) == ab.unsqueeze(0)) & (~eye))
+        if idx_a is not None and idx_b is not None:
+            ia = idx_a.to(device)
+            ib = idx_b.to(device)
+            same_node = (
+                (ia.unsqueeze(1) == ia.unsqueeze(0))
+                | (ib.unsqueeze(1) == ib.unsqueeze(0))
+                | (ia.unsqueeze(1) == ib.unsqueeze(0))
+            )
+            ignore_off = ignore_off | (same_node & (~eye))
+        if extra_ignore_mask is not None:
+            ignore_off = ignore_off | (extra_ignore_mask.to(device=device, dtype=torch.bool) & (~eye))
+        if y_matrix is not None:
+            ignore_off = ignore_off | ((y_matrix.to(device=device, dtype=torch.float32) > 0.0) & (~eye))
+        return eye, ignore_off
+
+    def mrl_sym_infonce_loss(
+        self,
+        za: torch.Tensor,
+        zb: torch.Tensor,
+        *,
+        pair_weights: torch.Tensor | None = None,
+        artist_a: torch.Tensor | None = None,
+        artist_b: torch.Tensor | None = None,
+        idx_a: torch.Tensor | None = None,
+        idx_b: torch.Tensor | None = None,
+        y_matrix: torch.Tensor | None = None,
+        neg_weight_matrix: torch.Tensor | None = None,
+        audio_sim_matrix: torch.Tensor | None = None,
+        extra_ignore_mask: torch.Tensor | None = None,
+        return_metrics: bool = True,
+    ) -> tuple[torch.Tensor, dict[str, float]]:
+        """Static-shape MRL Symmetric InfoNCE (`0.5*(a->b + b->a)`) with FALCON, hard-neg log weights & scale floor."""
+        B = za.shape[0]
+        device = za.device
+        with torch.amp.autocast(device_type=_amp_dev_type(za), enabled=False):
+            za_f = za.float()
+            zb_f = zb.float()
+            eye, ignore_off = self._build_offdiag_ignore_mask(
+                B,
+                device,
+                artist_a=artist_a,
+                artist_b=artist_b,
+                idx_a=idx_a,
+                idx_b=idx_b,
+                y_matrix=y_matrix,
+                extra_ignore_mask=extra_ignore_mask,
+            )
+            off_valid = (~eye) & (~ignore_off)
+
+            neg_w = torch.ones((B, B), dtype=torch.float32, device=device)
+            is_explicit_hn = torch.zeros((B, B), dtype=torch.bool, device=device)
+            if neg_weight_matrix is not None and self.hard_neg_weight > 1.0:
+                nw = neg_weight_matrix.to(device=device, dtype=torch.float32).clamp(0.0, 1.0)
+                is_explicit_hn = nw > 0.0
+                neg_boost = 1.0 + (self.hard_neg_weight - 1.0) * nw
+                neg_w = torch.where(off_valid, neg_w * neg_boost, neg_w)
+
+            if audio_sim_matrix is not None and self.core.falcon_alpha > 0.0:
+                asim = audio_sim_matrix.to(device=device, dtype=torch.float32)
+                fn_keep = self.core.compute_falcon_keep_weights(asim, off_valid)
+                apply_fn = off_valid & (~is_explicit_hn)
+                neg_w = torch.where(apply_fn, neg_w * fn_keep, neg_w)
+
+            log_neg_w = torch.where(~eye, torch.log(neg_w.clamp(min=1e-4)), torch.zeros_like(neg_w))
+            neg_inf = torch.tensor(-1e4, device=device, dtype=torch.float32)
+
+            if pair_weights is not None:
+                pw = pair_weights.to(device=device, dtype=torch.float32).clamp(0.15, 1.0)
+                row_w = pw / pw.mean().clamp(min=1e-4)
+            else:
+                row_w = torch.ones((B,), device=device, dtype=torch.float32)
+
+            mrl_dims = tuple(int(d) for d in self.core.mrl_dims if int(d) <= int(za_f.shape[-1]))
+            if not mrl_dims:
+                mrl_dims = (int(za_f.shape[-1]),)
+            raw_mrl_w = getattr(self.core, "mrl_weights", None)
+            if raw_mrl_w is not None and len(raw_mrl_w) == len(self.core.mrl_dims):
+                dim_to_w = {int(d): float(w) for d, w in zip(self.core.mrl_dims, raw_mrl_w)}
+                weights_d = tuple(dim_to_w.get(d, 1.0) for d in mrl_dims)
+            else:
+                weights_d = tuple(1.0 for _ in mrl_dims)
+
+            total = za_f.new_zeros((), dtype=torch.float32)
+            w_acc = 0.0
+            per_dim: dict[str, float] = {}
+            for d, wd in zip(mrl_dims, weights_d):
+                ua = F.normalize(za_f[:, :d], dim=-1)
+                ub = F.normalize(zb_f[:, :d], dim=-1)
+                scale_p, _ = self.core._get_scale_bias(d, dim_key=str(d))
+                scale = scale_p.float().exp().clamp(self.min_logit_scale, self.max_logit_scale)
+                logits_ab = scale * (ua @ ub.T)
+                pos_diag = logits_ab.diagonal()
+                eff_ab = torch.where(ignore_off, neg_inf, logits_ab + log_neg_w)
+                eff_ba = torch.where(ignore_off.T, neg_inf, logits_ab.T + log_neg_w.T)
+                loss_ab = torch.logsumexp(eff_ab, dim=-1) - pos_diag
+                loss_ba = torch.logsumexp(eff_ba, dim=-1) - pos_diag
+                ld = 0.5 * ((loss_ab * row_w).mean() + (loss_ba * row_w).mean())
+                if return_metrics:
+                    per_dim[f"loss_sym_infonce_d{d}"] = float(ld.detach().item())
+                total = total + float(wd) * ld
+                w_acc += float(wd)
+            return total / max(w_acc, 1e-8), per_dim
+
+    def neg_geo_anchor_loss(
+        self,
+        za: torch.Tensor,
+        zb: torch.Tensor,
+        audio_sim: torch.Tensor,
+        *,
+        artist_a: torch.Tensor | None = None,
+        artist_b: torch.Tensor | None = None,
+        idx_a: torch.Tensor | None = None,
+        idx_b: torch.Tensor | None = None,
+        y_matrix: torch.Tensor | None = None,
+        extra_ignore_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Negative-pair acoustic geometry MSE anchor preventing CF rank collapse (static-shape, 0 graph breaks)."""
+        B = za.shape[0]
+        device = za.device
+        with torch.amp.autocast(device_type=_amp_dev_type(za), enabled=False):
+            za_n = F.normalize(za.float(), dim=-1)
+            zb_n = F.normalize(zb.float(), dim=-1)
+            cf_sim = za_n @ zb_n.T
+            eye, ignore_off = self._build_offdiag_ignore_mask(
+                B,
+                device,
+                artist_a=artist_a,
+                artist_b=artist_b,
+                idx_a=idx_a,
+                idx_b=idx_b,
+                y_matrix=y_matrix,
+                extra_ignore_mask=extra_ignore_mask,
+            )
+            neg_f = ((~eye) & (~ignore_off)).float()
+            n_neg = neg_f.sum()
+            has_neg = n_neg > 0.0
+            raw_mse = ((cf_sim - audio_sim.detach().float()).pow(2) * neg_f).sum() / n_neg.clamp(min=1.0)
+            return torch.where(has_neg, raw_mse, za_n.new_zeros((), dtype=torch.float32))
 
     def hard_neg_infonce_loss(
         self,
@@ -1800,6 +2150,48 @@ class EncoderV2Stage2Loss(nn.Module):
             svd_target_b=svd_target_b,
             return_metrics=return_metrics,
         )
+
+        # Optional MRL Symmetric InfoNCE (`v2.3.1` hybrid 0.70*SymInfoNCE + 0.30*SigLIP2)
+        if self.sym_infonce_weight > 0.0:
+            l_sym, sym_metrics = self.mrl_sym_infonce_loss(
+                out_a["cf_emb"],
+                out_b["cf_emb"],
+                pair_weights=pair_weights,
+                artist_a=artist_a,
+                artist_b=artist_b,
+                idx_a=idx_a,
+                idx_b=idx_b,
+                y_matrix=y_matrix,
+                neg_weight_matrix=neg_weight_matrix,
+                audio_sim_matrix=audio_sim,
+                extra_ignore_mask=extra_ignore_mask,
+                return_metrics=return_metrics,
+            )
+            total = total + self.sym_infonce_weight * l_sym
+            if return_metrics:
+                metrics["loss_sym_infonce"] = float(l_sym.detach().item())
+                metrics.update(sym_metrics)
+        elif return_metrics:
+            metrics["loss_sym_infonce"] = 0.0
+
+        # Optional negative-pair acoustic geometry MSE anchor (prevents CF rank collapse)
+        if self.geo_anchor_weight > 0.0 and audio_sim is not None:
+            l_geo = self.neg_geo_anchor_loss(
+                out_a["cf_emb"],
+                out_b["cf_emb"],
+                audio_sim,
+                artist_a=artist_a,
+                artist_b=artist_b,
+                idx_a=idx_a,
+                idx_b=idx_b,
+                y_matrix=y_matrix,
+                extra_ignore_mask=extra_ignore_mask,
+            )
+            total = total + self.geo_anchor_weight * l_geo
+            if return_metrics:
+                metrics["loss_geo_anchor"] = float(l_geo.detach().item())
+        elif return_metrics:
+            metrics["loss_geo_anchor"] = 0.0
 
         # Optional Stage-1 EMA acoustic drift anchor (unfrozen top-trunk Stage-2)
         if self.anchor_weight > 0.0 and (anchor_a is not None or anchor_b is not None):
@@ -2634,6 +3026,7 @@ def build_stage2_llrd_param_groups(
         "gamma_ffn",
         "tap_gates",
         "fusion_gamma",
+        "acoustic_cf_res_gate",
     )
 
     # Buckets keyed by (order_key, group_name, group_lr, wd)
@@ -5136,6 +5529,7 @@ def load_v2_checkpoint(
     restore_rng: bool = True,
     map_location: str | torch.device = "cpu",
     with_teacher_heads: bool | None = None,
+    allow_cf_branch_reinit: bool = False,
 ) -> dict[str, Any]:
     """Load an `encoder_v2` checkpoint and restore exact model/opt/sched/EMA/RNG states.
 
@@ -5192,10 +5586,48 @@ def load_v2_checkpoint(
             )
         if (not model_has_teachers) or (with_teacher_heads is False):
             state = {k: v for k, v in state.items() if not k.startswith(drop_prefixes)}
-        raw_model.load_state_dict(state, strict=True)
+        if allow_cf_branch_reinit:
+            # Check if any `cf_branch.*` key/shape differs from target model; if so, reinit ONLY `cf_branch.*`
+            # while enforcing strict 100% match on every Stage-1 acoustic trunk/head key!
+            target_sd = raw_model.state_dict()
+            cf_mismatch = any(
+                (k not in target_sd) or (tuple(v.shape) != tuple(target_sd[k].shape))
+                for k, v in state.items()
+                if k.startswith("cf_branch.")
+            ) or any(
+                k not in state for k in target_sd.keys() if k.startswith("cf_branch.")
+            )
+            if cf_mismatch:
+                non_cf_state = {k: v for k, v in state.items() if not k.startswith("cf_branch.")}
+                incompat = raw_model.load_state_dict(non_cf_state, strict=False)
+                bad_missing = [k for k in incompat.missing_keys if not k.startswith("cf_branch.")]
+                bad_unexpected = [k for k in incompat.unexpected_keys if not k.startswith("cf_branch.")]
+                if bad_missing or bad_unexpected:
+                    raise RuntimeError(
+                        f"Strict Stage-1 weight match failed during allow_cf_branch_reinit load from {path}: "
+                        f"missing={bad_missing}, unexpected={bad_unexpected}"
+                    )
+            else:
+                raw_model.load_state_dict(state, strict=True)
+        else:
+            raw_model.load_state_dict(state, strict=True)
     ema_load_info = {"loaded": False, "n_params_loaded": 0, "max_diff_vs_model_state": 0.0}
     if use_ema:
-        ema_load_info = apply_ema_state_to_model(raw_model, ckpt.get("ema_state"))
+        ema_state_eff = ckpt.get("ema_state")
+        if allow_cf_branch_reinit and isinstance(ema_state_eff, dict) and isinstance(ema_state_eff.get("shadow"), dict):
+            # Filter out mismatched `cf_branch.*` EMA shadow entries when upgrading cf_dim/svd_dim/residual
+            target_sd = raw_model.state_dict()
+            sh = ema_state_eff["shadow"]
+            filtered_sh = {
+                k: v
+                for k, v in sh.items()
+                if not (
+                    k.startswith("cf_branch.")
+                    and (k not in target_sd or tuple(v.shape) != tuple(target_sd[k].shape))
+                )
+            }
+            ema_state_eff = {**ema_state_eff, "shadow": filtered_sh}
+        ema_load_info = apply_ema_state_to_model(raw_model, ema_state_eff)
     if ckpt.get("stage2_frozen_trunk", False):
         raw_model.enter_stage2_frozen_trunk()
     elif int(ckpt.get("stage2_unfrozen_blocks", 0)) > 0:

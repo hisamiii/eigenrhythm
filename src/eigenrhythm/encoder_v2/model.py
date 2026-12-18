@@ -92,7 +92,7 @@ ONNX_V2_OUTPUT_NAMES: tuple[str, ...] = (
     "trajectory",
 )
 ONNX_V22_OUTPUT_NAMES: tuple[str, ...] = ONNX_V2_OUTPUT_NAMES + ("acoustic_mrl_emb",)
-ARCH_PRESET_NAMES: tuple[str, ...] = ("v2.1-base", "v2.2-base", "v2.3-w4-wide")
+ARCH_PRESET_NAMES: tuple[str, ...] = ("v2.1-base", "v2.2-base", "v2.3-w4-wide", "v2.3.1-w4-wide")
 STEM_TYPES: tuple[str, ...] = ("legacy", "mxu_patch")
 
 
@@ -562,9 +562,13 @@ class Stage2GatedCFSideAdapter(nn.Module):
         with_svd_head: bool = True,
         svd_dim: int = 64,
         per_group_norm: bool = True,
+        use_acoustic_cf_residual: bool = False,
     ):
         super().__init__()
         self.per_group_norm = bool(per_group_norm)
+        self.use_acoustic_cf_residual = bool(use_acoustic_cf_residual)
+        self.cf_dim = int(cf_dim)
+        self.svd_dim = int(svd_dim)
         self.n_tap = max(1, min(int(tap_layers), int(n_total_layers)))
         self.temporal_stride = max(1, int(temporal_stride))
         d_side = min(int(side_dim), max(32, int(d_model)))
@@ -598,6 +602,17 @@ class Stage2GatedCFSideAdapter(nn.Module):
         self.fusion_gamma = nn.Parameter(torch.full((1, f_dim), 0.25, dtype=torch.float32))
         self.cf_out_norm = RMSNorm(f_dim)
         self.cf_out_proj = nn.Linear(f_dim, cf_dim)
+        if self.use_acoustic_cf_residual:
+            ac_res_in = int(mulan_dim) + int(clap2_dim) + int(mert_dim)
+            self.acoustic_cf_res_norm: RMSNorm | None = RMSNorm(ac_res_in)
+            self.acoustic_cf_res_proj: nn.Linear | None = nn.Linear(ac_res_in, int(cf_dim))
+            self.acoustic_cf_res_gate: nn.Parameter | None = nn.Parameter(
+                torch.full((1, int(cf_dim)), 0.25, dtype=torch.float32)
+            )
+        else:
+            self.acoustic_cf_res_norm = None
+            self.acoustic_cf_res_proj = None
+            self.acoustic_cf_res_gate = None
         self.svd_head: nn.Linear | None = nn.Linear(cf_dim, svd_dim, bias=False) if with_svd_head else None
 
     def _concat_sem_inputs(
@@ -668,7 +683,24 @@ class Stage2GatedCFSideAdapter(nn.Module):
         gate = torch.sigmoid(self.fusion_gate(torch.cat([h_seq, h_sem], dim=-1)))
         h = gate * h_seq + (1.0 - gate) * h_sem
         h = h + self.fusion_gamma.to(h.dtype) * self.fusion_ffn(self.fusion_norm(h))
-        cf_emb = F.normalize(self.cf_out_proj(self.cf_out_norm(h)), dim=-1)
+        cf_pre = self.cf_out_proj(self.cf_out_norm(h))
+        if (
+            self.use_acoustic_cf_residual
+            and self.acoustic_cf_res_norm is not None
+            and self.acoustic_cf_res_proj is not None
+            and self.acoustic_cf_res_gate is not None
+        ):
+            ac_eq = torch.cat(
+                [
+                    _rms_equalize(mulan_emb),
+                    _rms_equalize(clap2_emb),
+                    _rms_equalize(mert_emb),
+                ],
+                dim=-1,
+            )
+            ac_res = self.acoustic_cf_res_proj(self.acoustic_cf_res_norm(ac_eq))
+            cf_pre = cf_pre + torch.tanh(self.acoustic_cf_res_gate.to(cf_pre.dtype)) * ac_res
+        cf_emb = F.normalize(cf_pre, dim=-1)
         cf_svd = (
             F.normalize(self.svd_head(cf_emb), dim=-1)
             if (return_svd and self.svd_head is not None)
@@ -795,6 +827,7 @@ class EncoderV2BaseConfig:
     cf_side_adapter_ffn_dim: int = 640
     cf_side_adapter_fusion_dim: int = 512
     cf_side_temporal_stride: int = 4
+    use_acoustic_cf_residual: bool = False
     isolate_dynamics_trunk: bool = False
     use_subln: bool = False
     contiguous_energy_bands: bool = False
@@ -1017,6 +1050,39 @@ class EncoderV2BaseConfig:
         )
 
     @classmethod
+    def v231_w4_wide(
+        cls,
+        *,
+        use_qk_norm: bool = True,
+        drop_ratio: float = 0.4667,
+        mxu_align_tokens: int = 128,
+        attn_impl: str = "diff_fused_math",
+        use_block_attnres: bool = False,
+        loop_upper_repeats: int = 1,
+        with_teacher_heads: bool = True,
+        cf_dim: int = 512,
+        mrl_dims: tuple[int, ...] = (64, 128, 256, 512),
+        svd_dim: int = 384,
+        use_acoustic_cf_residual: bool = True,
+    ) -> EncoderV2BaseConfig:
+        """Wave-4 `v2.3.1` wide preset: `v2.3-w4-wide` trunk + scaled 512-d CF side-adapter + 384-d SVD."""
+        cfg = cls.v23_w4_wide(
+            use_qk_norm=use_qk_norm,
+            drop_ratio=drop_ratio,
+            mxu_align_tokens=mxu_align_tokens,
+            attn_impl=attn_impl,
+            use_block_attnres=use_block_attnres,
+            loop_upper_repeats=loop_upper_repeats,
+            with_teacher_heads=with_teacher_heads,
+        )
+        cfg.arch_version = "v2.3.1-w4-wide"
+        cfg.cf_dim = int(cf_dim)
+        cfg.mrl_dims = tuple(int(d) for d in mrl_dims)
+        cfg.svd_dim = int(svd_dim)
+        cfg.use_acoustic_cf_residual = bool(use_acoustic_cf_residual)
+        return cfg
+
+    @classmethod
     def from_preset(
         cls,
         preset: str,
@@ -1047,6 +1113,14 @@ class EncoderV2BaseConfig:
             )
         if p in ("v2.3-w4-wide", "v23-w4-wide", "v2.3", "w4-wide"):
             return cls.v23_w4_wide(
+                use_qk_norm=use_qk_norm,
+                drop_ratio=0.4667 if drop_ratio is None else float(drop_ratio),
+                use_block_attnres=use_block_attnres,
+                loop_upper_repeats=loop_upper_repeats,
+                with_teacher_heads=with_teacher_heads,
+            )
+        if p in ("v2.3.1-w4-wide", "v231-w4-wide", "v2.3.1", "v231"):
+            return cls.v231_w4_wide(
                 use_qk_norm=use_qk_norm,
                 drop_ratio=0.4667 if drop_ratio is None else float(drop_ratio),
                 use_block_attnres=use_block_attnres,
@@ -1281,6 +1355,7 @@ class EncoderV2Base(nn.Module):
                 with_svd_head=c.with_teacher_heads,
                 svd_dim=c.svd_dim,
                 per_group_norm=use_cf_group_norm,
+                use_acoustic_cf_residual=c.use_acoustic_cf_residual,
             )
         else:
             self.cf_branch = Stage2NonForgettingCFBranch(

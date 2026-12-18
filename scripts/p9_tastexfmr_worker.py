@@ -89,6 +89,7 @@ class P9WorkerConfig:
     v22_all_heads: bool = True  # all 8 encoder_v2.2 acoustic heads including acoustic_mrl_emb
     acoustic_mrl_dim: int | None = None  # None -> auto (256 if v22_all_heads else 0); set 0 for v2.1 embeddings
     cf_mode: str = "s1_cf"  # "s1_cf" (includes cf_emb) or "0pct_cf" (pure audio, cf_dim=0)
+    cf_dim: int | None = None  # None -> auto-detect from catalog store (256 legacy / 512 v2.3.1) when s1_cf
     cf_dropout_prob: float = 0.25
     shard_dir: str | None = None
     catalog_audio_path: str | None = None
@@ -211,21 +212,34 @@ def resolve_worker_device_plan(
     }
 
 
-def build_p9_model_config(wcfg: P9WorkerConfig) -> TasteXfmrConfig:
-    """Build `TasteXfmrConfig` wired for frozen `encoder_v2.1`/`v2.2` embeddings (global heads + optional `acoustic_mrl_emb` & `cf_emb`)."""
+def build_p9_model_config(
+    wcfg: P9WorkerConfig,
+    *,
+    detected_cf_dim: int | None = None,
+) -> TasteXfmrConfig:
+    """Build `TasteXfmrConfig` wired for frozen `encoder_v2.1`/`v2.2`/`v2.3.1` embeddings (256-d or 512-d `cf_emb`)."""
     include_cf = wcfg.cf_mode == "s1_cf"
+    eff_cf_dim = 0
+    if include_cf:
+        if wcfg.cf_dim is not None:
+            eff_cf_dim = int(wcfg.cf_dim)
+        elif detected_cf_dim is not None and int(detected_cf_dim) > 0:
+            eff_cf_dim = int(detected_cf_dim)
+        else:
+            eff_cf_dim = 256
     if wcfg.v22_all_heads:
         mrl_dim = 256 if wcfg.acoustic_mrl_dim is None else int(wcfg.acoustic_mrl_dim)
         return TasteXfmrConfig.with_v22_heads(
             wcfg.preset,
             acoustic_mrl_dim=mrl_dim,
-            include_cf=include_cf,
-            cf_dropout_prob=float(wcfg.cf_dropout_prob) if include_cf else 0.0,
+            include_cf=(eff_cf_dim > 0),
+            cf_dim=eff_cf_dim,
+            cf_dropout_prob=float(wcfg.cf_dropout_prob) if eff_cf_dim > 0 else 0.0,
         )
     return TasteXfmrConfig.from_preset(
         wcfg.preset,
-        cf_dim=256 if include_cf else 0,
-        cf_dropout_prob=float(wcfg.cf_dropout_prob) if include_cf else 0.0,
+        cf_dim=eff_cf_dim,
+        cf_dropout_prob=float(wcfg.cf_dropout_prob) if eff_cf_dim > 0 else 0.0,
     )
 
 
@@ -711,6 +725,25 @@ def run_p9_worker(
         max_catalog_size=wcfg.max_catalog_size,
         gather_dtype=cat_dtype,
     )
+    if include_cf and store.cf_emb is not None:
+        store_cf_dim = int(store.cf_emb.shape[-1])
+        if wcfg.cf_dim is not None and int(wcfg.cf_dim) != store_cf_dim:
+            raise ValueError(
+                f"Configured --cf-dim={int(wcfg.cf_dim)} does not match catalog cf_emb dim={store_cf_dim}"
+            )
+        if store_cf_dim != int(mcfg.cf_dim):
+            log.info(
+                "Auto-detected catalog cf_emb dim=%d (updating TasteXfmrConfig from %d -> %d)",
+                store_cf_dim,
+                int(mcfg.cf_dim),
+                store_cf_dim,
+            )
+            mcfg = build_p9_model_config(wcfg, detected_cf_dim=store_cf_dim)
+            model = UserTasteTransformer(mcfg)
+            model.assert_no_item_id_tables()
+            n_params = model.param_count()
+            plan["n_params"] = int(n_params)
+            plan["model_cfg"] = mcfg.to_dict()
     use_catalog_on_device, cat_on_dev_info = should_use_catalog_on_device(
         store,
         dev,
@@ -847,6 +880,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--no-v22-all-heads", dest="v22_all_heads", action="store_false")
     p.add_argument("--acoustic-mrl-dim", type=int, default=None, help="Override acoustic_mrl_dim (set 0 for v2.1).")
     p.add_argument("--cf-mode", choices=("s1_cf", "0pct_cf"), default="s1_cf")
+    p.add_argument("--cf-dim", type=int, default=None, help="Override Stage-2 cf_emb dim (auto-detected from catalog: 256 legacy or 512 v2.3.1).")
     p.add_argument("--cf-dropout-prob", type=float, default=0.25)
     p.add_argument("--shard-dir", type=str, default=None)
     p.add_argument("--catalog-audio-path", type=str, default=None)
@@ -923,6 +957,7 @@ def main(argv: list[str] | None = None) -> int:
         v22_all_heads=bool(args.v22_all_heads),
         acoustic_mrl_dim=args.acoustic_mrl_dim,
         cf_mode=args.cf_mode,
+        cf_dim=args.cf_dim,
         cf_dropout_prob=float(args.cf_dropout_prob),
         shard_dir=args.shard_dir,
         catalog_audio_path=args.catalog_audio_path,

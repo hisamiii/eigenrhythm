@@ -17,7 +17,7 @@ Exact output head schema (`CatalogAudioStore` native layout):
   - `trajectory`:       `(N, 6)`         float16
   - `global_acoustic`:  `(N, 1536)`      float16  (exact concat: `[mulan(512), clap2(512), mert(512)]`)
   - `acoustic_mrl_emb`: `(N, 256)`       float16  (when `model.cfg.with_acoustic_mrl_head`)
-  - `cf_emb`:           `(N, 256)`       float16  (when `--include-cf`)
+  - `cf_emb`:           `(N, cf_dim)`    float16  (256 legacy / 512 v2.3.1, when `--include-cf`)
 """
 
 from __future__ import annotations

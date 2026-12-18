@@ -424,15 +424,17 @@ class TasteXfmrConfig:
         preset: str = "base",
         *,
         include_cf: bool = True,
+        cf_dim: int | None = None,
         cf_dropout_prob: float = 0.25,
         **overrides: Any,
     ) -> TasteXfmrConfig:
-        """Build a preset wired for all 8 `encoder_v2.2` acoustic heads + optional Stage-2 `cf_emb`."""
+        """Build a preset wired for all 8 `encoder_v2.2`/`v2.3.1` acoustic heads + optional Stage-2 `cf_emb`."""
+        eff_cf_dim = 0 if not include_cf else (256 if cf_dim is None else int(cf_dim))
         v22_defaults: dict[str, Any] = dict(
             global_acoustic_dim=1536,  # mulan_emb (512) + clap2_emb (512) + mert_emb (512)
             acoustic_mrl_dim=256,  # acoustic_mrl_emb (256)
-            cf_dim=256 if include_cf else 0,
-            cf_dropout_prob=float(cf_dropout_prob) if include_cf else 0.0,
+            cf_dim=eff_cf_dim,
+            cf_dropout_prob=float(cf_dropout_prob) if eff_cf_dim > 0 else 0.0,
         )
         v22_defaults.update(overrides)
         return cls.from_preset(preset, **v22_defaults)

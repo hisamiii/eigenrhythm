@@ -936,7 +936,7 @@ def build_encoder_views(
     emb_npz: str | Path,
     raw_loudness: np.ndarray | None = None,
     *,
-    mrl_dim: int = 256,
+    mrl_dim: int | None = None,
     include_cf: bool = True,
     seed: int = 7,
 ) -> tuple[dict[str, np.ndarray], dict[str, dict[str, Any]]]:
@@ -950,11 +950,13 @@ def build_encoder_views(
         has_mert = "mert_emb" in d.files
         me3 = np.asarray(d["mert_emb"], dtype=np.float32) if has_mert else None
         ac_mrl3 = np.asarray(d["acoustic_mrl_emb"], dtype=np.float32) if "acoustic_mrl_emb" in d.files else None
-        cf3 = (
-            np.asarray(d["cf_emb"], dtype=np.float32)[:, :, : int(mrl_dim)]
-            if (include_cf and "cf_emb" in d.files)
-            else None
-        )
+        if include_cf and "cf_emb" in d.files:
+            cf_raw = np.asarray(d["cf_emb"], dtype=np.float32)
+            eff_mrl_dim = int(cf_raw.shape[-1]) if mrl_dim is None else min(int(mrl_dim), int(cf_raw.shape[-1]))
+            cf3: np.ndarray | None = cf_raw[:, :, :eff_mrl_dim]
+        else:
+            eff_mrl_dim = 0
+            cf3 = None
 
     mu_mean = _l2_norm(mu3.mean(axis=1), axis=-1)
     mu_s = _pca_whiten_safe(mu_mean, k=min(384, mu_mean.shape[1]), eps_ratio=0.005, power=0.50, drop_pc1=False, seed=seed)
@@ -1015,12 +1017,12 @@ def build_encoder_views(
         cf_std = cf3_n.std(axis=1)
         cf_delta = cf3_n[:, -1] - cf3_n[:, 0]
         cf_cat = np.concatenate([cf_mean, 0.45 * _l2_norm(cf_std, axis=-1), 0.30 * _l2_norm(cf_delta, axis=-1)], axis=1)
-        cf_m = _pca_whiten_safe(cf_cat, k=min(256, cf_cat.shape[1]), eps_ratio=0.01, power=0.50, drop_pc1=False, seed=seed)
+        cf_m = _pca_whiten_safe(cf_cat, k=min(eff_mrl_dim, cf_cat.shape[1]), eps_ratio=0.01, power=0.50, drop_pc1=False, seed=seed)
         views["cf_s"] = cf_mean
         views["r_cf_s"] = compute_csls_hubness(cf_mean, 20)
         views["cf_m"] = cf_m
         views["r_cf_m"] = compute_csls_hubness(cf_m, 20)
-        health[f"cf_emb_d{mrl_dim}"] = check_embedding_health(cf_mean, raw_loudness=loud, seed=seed)
+        health[f"cf_emb_d{eff_mrl_dim}"] = check_embedding_health(cf_mean, raw_loudness=loud, seed=seed)
 
     return views, health
 

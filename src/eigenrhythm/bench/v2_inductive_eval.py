@@ -173,7 +173,7 @@ def build_rich_encoder_views(
     raw_loudness: np.ndarray | None = None,
     *,
     include_cf_enc: bool = False,
-    mrl_dim: int = 256,
+    mrl_dim: int | None = None,
     use_trajectory: bool = True,
     seed: int = 7,
 ) -> tuple[dict[str, np.ndarray], dict[str, Any], dict[str, PCAWhitener]]:
@@ -191,11 +191,13 @@ def build_rich_encoder_views(
         mx_k = np.asarray(d["stream_mix_k"], dtype=np.float32) if "stream_mix_k" in d.files else None
         st_k_std = np.asarray(d["stream_stems_k_std"], dtype=np.float32) if "stream_stems_k_std" in d.files else None
         sa_k = np.asarray(d["stem_active_k"], dtype=np.float32) if "stem_active_k" in d.files else None
-        cf3 = (
-            np.asarray(d["cf_emb"], dtype=np.float32)[:, :, : int(mrl_dim)]
-            if (include_cf_enc and "cf_emb" in d.files)
-            else None
-        )
+        if include_cf_enc and "cf_emb" in d.files:
+            cf_raw = np.asarray(d["cf_emb"], dtype=np.float32)
+            eff_mrl_dim = int(cf_raw.shape[-1]) if mrl_dim is None else min(int(mrl_dim), int(cf_raw.shape[-1]))
+            cf3: np.ndarray | None = cf_raw[:, :, :eff_mrl_dim]
+        else:
+            eff_mrl_dim = 0
+            cf3 = None
 
     n_tracks = int(mu3.shape[0])
     loud = raw_loudness if raw_loudness is not None else dyn3.mean(axis=1)[:, 8]
@@ -365,11 +367,11 @@ def build_rich_encoder_views(
         cf3_n = _l2_norm(cf3, axis=-1)
         cf_mean = _l2_norm(cf3_n.mean(axis=1), axis=-1)
         cf_enc_s, _, whitened_health["cf_enc_s"] = _whiten_with_health_guard(
-            cf_mean, raw_loudness=loud, k=min(256, cf_mean.shape[1]), eps_ratio=0.01, seed=seed + 30
+            cf_mean, raw_loudness=loud, k=min(eff_mrl_dim, cf_mean.shape[1]), eps_ratio=0.01, seed=seed + 30
         )
         views["cf_enc_s"] = cf_enc_s
         views["r_cf_enc_s"] = compute_csls_hubness(cf_enc_s, 20)
-        raw_health[f"cf_emb_d{mrl_dim}_raw"] = check_embedding_health(cf_mean, raw_loudness=loud, seed=seed)
+        raw_health[f"cf_emb_d{eff_mrl_dim}_raw"] = check_embedding_health(cf_mean, raw_loudness=loud, seed=seed)
 
     health = {"raw": raw_health, "whitened": whitened_health, "has_k_subtokens": bool(mx_k is not None)}
     return views, health, whiteners
