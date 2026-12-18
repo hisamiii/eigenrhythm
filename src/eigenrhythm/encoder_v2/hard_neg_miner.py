@@ -646,8 +646,10 @@ class WidePairTable:
         )
 
 
-def _read_raw_pair_columns(path: Path) -> tuple[np.ndarray, np.ndarray, np.ndarray, str | None]:
-    """Load `(track_a, track_b, weight, index_space)` from a `.npz` or `.parquet` pair file."""
+def _read_raw_pair_columns(
+    path: Path,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, str | None, np.ndarray | None]:
+    """Load `(track_a, track_b, weight, index_space, orig_train_indices)` from a `.npz` or `.parquet` pair file."""
     suffix = path.suffix.lower()
     if suffix == ".npz":
         with np.load(path, allow_pickle=False) as z:
@@ -655,6 +657,29 @@ def _read_raw_pair_columns(path: Path) -> tuple[np.ndarray, np.ndarray, np.ndarr
             idx_space = (
                 str(z["index_space"].item()) if "index_space" in files else None
             )
+            file_orig_train_indices: np.ndarray | None = None
+            if "orig_train_indices" in files:
+                raw_oti = z["orig_train_indices"]
+                if (
+                    raw_oti.ndim != 1
+                    or raw_oti.size == 0
+                    or not np.issubdtype(raw_oti.dtype, np.integer)
+                    or raw_oti.dtype == np.bool_
+                ):
+                    raise ValueError(
+                        f"Malformed orig_train_indices in {path}: expected non-empty 1D integer array, "
+                        f"got shape={raw_oti.shape} dtype={raw_oti.dtype}"
+                    )
+                file_orig_train_indices = raw_oti.astype(np.int64, copy=False)
+                if int(file_orig_train_indices.min()) < 0:
+                    raise ValueError(
+                        f"Malformed orig_train_indices in {path}: negative index "
+                        f"min={int(file_orig_train_indices.min())}; failing closed"
+                    )
+                if len(np.unique(file_orig_train_indices)) != len(file_orig_train_indices):
+                    raise ValueError(
+                        f"Malformed orig_train_indices in {path}: duplicate orig indices detected; failing closed"
+                    )
             if "track_a" in files and "track_b" in files:
                 ta = z["track_a"].astype(np.int64)
                 tb = z["track_b"].astype(np.int64)
@@ -677,7 +702,7 @@ def _read_raw_pair_columns(path: Path) -> tuple[np.ndarray, np.ndarray, np.ndarr
                 tw = z["weights"].astype(np.float32)
             else:
                 tw = np.ones(len(ta), dtype=np.float32)
-            return ta, tb, tw, idx_space
+            return ta, tb, tw, idx_space, file_orig_train_indices
 
     if suffix == ".parquet":
         cols_dict: dict[str, np.ndarray] | None = None
@@ -729,7 +754,7 @@ def _read_raw_pair_columns(path: Path) -> tuple[np.ndarray, np.ndarray, np.ndarr
             tw = np.asarray(cols_dict["weights"], dtype=np.float32)
         else:
             tw = np.ones(len(ta), dtype=np.float32)
-        return ta, tb, tw, None
+        return ta, tb, tw, None, None
 
     raise ValueError(f"Unsupported wide pair file extension {suffix!r} for {path}; expected .npz or .parquet")
 
@@ -806,7 +831,7 @@ def load_wide_stage2_pairs(
     then builds a popularity-temperature subsampling CDF (`pop_temp` in `[0.0, 1.0]`).
     """
     p = Path(path)
-    ta_raw, tb_raw, tw_raw, file_idx_space = _read_raw_pair_columns(p)
+    ta_raw, tb_raw, tw_raw, file_idx_space, file_orig_train_indices = _read_raw_pair_columns(p)
     if ta_raw.ndim != 1 or tb_raw.ndim != 1 or tw_raw.ndim != 1:
         raise ValueError(
             f"Wide pair columns must be 1D, got track_a={ta_raw.shape}, track_b={tb_raw.shape}, weight={tw_raw.shape}"
@@ -820,13 +845,71 @@ def load_wide_stage2_pairs(
     if not bool(np.isfinite(tw_raw).all()):
         raise ValueError(f"Wide pair file {p} contains NaN/Inf weights; failing closed")
 
-    eff_space = index_space
-    if eff_space == "auto":
-        eff_space = file_idx_space if file_idx_space in ("orig", "local") else (
-            "orig" if orig_to_local is not None else "local"
-        )
-    if eff_space not in ("orig", "local"):
+    if index_space not in ("auto", "orig", "local"):
         raise ValueError(f"index_space must be 'auto', 'orig', or 'local', got {index_space!r}")
+    if file_idx_space is not None and file_idx_space not in ("orig", "local"):
+        raise ValueError(
+            f"Wide pair file {p} has unsupported index_space={file_idx_space!r}; expected 'orig' or 'local'"
+        )
+
+    remapped_via_orig_train_indices = False
+    if file_orig_train_indices is not None:
+        if file_idx_space == "orig":
+            if index_space == "local":
+                raise ValueError(
+                    f"Wide pair file {p} declares index_space='orig', which conflicts with caller index_space='local'"
+                )
+            # File explicitly declares pairs are already in orig space; fail closed if any endpoint is absent
+            # from orig_train_indices (prevents silently treating local indices as orig).
+            max_oti = int(file_orig_train_indices.max())
+            if max_oti < 2_000_000:
+                present = np.zeros(max_oti + 1, dtype=bool)
+                present[file_orig_train_indices] = True
+                ok_bounds = (
+                    (ta_raw >= 0) & (ta_raw <= max_oti) & (tb_raw >= 0) & (tb_raw <= max_oti)
+                )
+                compat = bool(
+                    ok_bounds.all() and present[ta_raw].all() and present[tb_raw].all()
+                )
+            else:
+                compat = bool(
+                    np.isin(ta_raw, file_orig_train_indices).all()
+                    and np.isin(tb_raw, file_orig_train_indices).all()
+                )
+            if not compat:
+                raise ValueError(
+                    f"Wide pair file {p} declares index_space='orig' with orig_train_indices, "
+                    "but contains pair endpoints absent from orig_train_indices; failing closed"
+                )
+            eff_space = "orig"
+        else:
+            if index_space == "orig":
+                raise ValueError(
+                    f"Wide pair file {p} carries orig_train_indices (file index_space={file_idx_space!r}), "
+                    "which is incompatible with explicit index_space='orig'; "
+                    "pass index_space='auto' to remap pairs through orig_train_indices into orig space first"
+                )
+            n_oti = int(len(file_orig_train_indices))
+            min_idx = int(min(ta_raw.min(), tb_raw.min()))
+            max_idx = int(max(ta_raw.max(), tb_raw.max()))
+            if min_idx < 0 or max_idx >= n_oti:
+                raise ValueError(
+                    f"Wide pair file {p} has pair indices outside [0, len(orig_train_indices)={n_oti}): "
+                    f"min={min_idx}, max={max_idx}; failing closed"
+                )
+            if index_space == "local" or (file_idx_space == "local" and orig_to_local is None):
+                eff_space = "local"
+            else:
+                ta_raw = file_orig_train_indices[ta_raw]
+                tb_raw = file_orig_train_indices[tb_raw]
+                remapped_via_orig_train_indices = True
+                eff_space = "orig"
+    else:
+        eff_space = index_space
+        if eff_space == "auto":
+            eff_space = file_idx_space if file_idx_space in ("orig", "local") else (
+                "orig" if orig_to_local is not None else "local"
+            )
 
     blocked_set = {int(x) for x in (blocked_orig_ids or ())}
     n_raw = int(len(ta_raw))
@@ -921,6 +1004,7 @@ def load_wide_stage2_pairs(
         extra_meta={
             "source_path": str(p),
             "index_space": eff_space,
+            "remapped_via_orig_train_indices": remapped_via_orig_train_indices,
             "n_raw_pairs": n_raw,
             "n_dropped_blocked": n_dropped_blocked,
             "n_dropped_unaligned": max(0, n_dropped_unaligned),

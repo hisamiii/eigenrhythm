@@ -877,6 +877,11 @@ class EncoderV2BaseConfig:
                     f"loop_upper_repeats={self.loop_upper_repeats} requires n_layers >= {min_needed} "
                     f"(entry={self.loop_entry_layers}, exit={self.loop_exit_layers}), got {self.n_layers}"
                 )
+        if self.use_acoustic_cf_residual and not self.cf_side_adapter:
+            raise ValueError(
+                "use_acoustic_cf_residual=True requires cf_side_adapter=True "
+                "(Stage2GatedCFSideAdapter); legacy Stage2NonForgettingCFBranch does not support it"
+            )
 
     @property
     def token_drop_ratio(self) -> float:
@@ -1358,6 +1363,11 @@ class EncoderV2Base(nn.Module):
                 use_acoustic_cf_residual=c.use_acoustic_cf_residual,
             )
         else:
+            if c.use_acoustic_cf_residual:
+                raise ValueError(
+                    "use_acoustic_cf_residual=True requires cf_side_adapter=True "
+                    "(Stage2GatedCFSideAdapter); legacy Stage2NonForgettingCFBranch does not support it"
+                )
             self.cf_branch = Stage2NonForgettingCFBranch(
                 d_model=c.d_model,
                 n_total_layers=n_tot,

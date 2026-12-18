@@ -1007,3 +1007,324 @@ def test_zero_dynamo_graph_breaks_stage1_and_stage2_v231():
         need_svd=True,
     )
     assert exp_s2_u.graph_break_count == 0, f"Stage-2 unfrozen Dynamo graph breaks: {exp_s2_u.break_reasons}"
+
+
+# ---------------------------------------------------------------------------
+# Gate Blocker 1: `stage2_wide_cf_pairs.npz` `orig_train_indices` remapping
+# ---------------------------------------------------------------------------
+
+
+def test_blocker1_wide_pairs_orig_train_indices_remapping_and_real_artifact(tmp_path: Path) -> None:
+    """Blocker 1: remaps local manifest `pairs` via `orig_train_indices` before `orig_to_local`, failing closed on bad inputs."""
+    from eigenrhythm.encoder_v2.hard_neg_miner import load_wide_stage2_pairs
+
+    # 1. Synthetic #618-formatted .npz: pairs in local manifest index space [0, M) with non-contiguous orig_train_indices
+    #    (gaps like real 138,223 vs 141,781) and NO `index_space` key.
+    file_orig_ids = np.array([10, 12, 17, 25, 31, 40, 55, 62], dtype=np.int32)
+    # Local indices in file space: 0..7; artists: 0..3 (track 0 & 4 share artist 0 to verify same-artist filtering)
+    file_artists = np.array([0, 1, 2, 3, 0, 1, 2, 3], dtype=np.int32)
+    raw_pairs = np.array(
+        [
+            [0, 1],  # orig (10, 12) -> diff artist -> keep
+            [2, 5],  # orig (17, 40) -> diff artist -> keep
+            [3, 7],  # orig (25, 62) -> same artist 3 -> drop
+            [0, 4],  # orig (10, 31) -> same artist 0 -> drop
+            [6, 1],  # orig (55, 12) -> diff artist -> keep
+        ],
+        dtype=np.int32,
+    )
+    raw_weights = np.array([0.8, 0.5, 0.9, 0.7, 0.4], dtype=np.float32)
+    syn_npz = tmp_path / "stage2_wide_cf_pairs_syn.npz"
+    np.savez(
+        syn_npz,
+        pairs=raw_pairs,
+        weights=raw_weights,
+        orig_train_indices=file_orig_ids,
+        track_artist_id=file_artists,
+    )
+
+    # Worker manifest uses a DIFFERENT permuted local ordering of the same orig IDs (+ an extra track orig=99)
+    worker_orig_ids = np.array([99, 62, 12, 55, 10, 40, 25, 31, 17], dtype=np.int64)
+    worker_orig_to_local = {int(o): i for i, o in enumerate(worker_orig_ids)}
+    orig_to_artist = {int(o): int(a) for o, a in zip(file_orig_ids, file_artists)}
+    worker_artist_id = np.array([orig_to_artist.get(int(o), 999) for o in worker_orig_ids], dtype=np.int64)
+
+    tbl = load_wide_stage2_pairs(
+        syn_npz,
+        orig_to_local=worker_orig_to_local,
+        n_tracks=len(worker_orig_ids),
+        local_artist_id=worker_artist_id,
+        exclude_same_artist_pos=True,
+        index_space="auto",
+    )
+    assert tbl.metadata["remapped_via_orig_train_indices"] is True
+    assert tbl.metadata["index_space"] == "orig"
+    assert tbl.metadata["n_dropped_unaligned"] == 0
+    assert tbl.metadata["n_dropped_same_artist"] == 2
+
+    # Verify 100% exact edge preservation in orig space (0% shifted nodes, 0 same-artist pairs)
+    got_orig_edges = [
+        (int(worker_orig_ids[a]), int(worker_orig_ids[b]), round(float(w), 6))
+        for a, b, w in zip(tbl.track_a, tbl.track_b, tbl.weights)
+    ]
+    expected_orig_edges = [
+        (10, 12, 0.8),
+        (17, 40, 0.5),
+        (55, 12, 0.4),
+    ]
+    assert got_orig_edges == expected_orig_edges
+    assert int((worker_artist_id[tbl.track_a] == worker_artist_id[tbl.track_b]).sum()) == 0
+
+    # 2. Fail-closed adversarial mutants
+    # (a) Explicit index_space="orig" on file with orig_train_indices and no file index_space="orig" -> ValueError
+    with pytest.raises(ValueError, match="incompatible with explicit index_space='orig'"):
+        load_wide_stage2_pairs(
+            syn_npz,
+            orig_to_local=worker_orig_to_local,
+            n_tracks=len(worker_orig_ids),
+            index_space="orig",
+        )
+
+    # (b) Out-of-bounds pair index >= len(orig_train_indices) -> ValueError
+    oob_npz = tmp_path / "oob_pairs.npz"
+    np.savez(
+        oob_npz,
+        pairs=np.array([[0, 8]], dtype=np.int32),
+        weights=np.array([1.0], dtype=np.float32),
+        orig_train_indices=file_orig_ids,
+    )
+    with pytest.raises(ValueError, match="outside \\[0, len\\(orig_train_indices\\)"):
+        load_wide_stage2_pairs(oob_npz, orig_to_local=worker_orig_to_local, index_space="auto")
+
+    # (c) Malformed orig_train_indices (float, 2D, negative, duplicate) -> ValueError
+    for name, bad_oti in [
+        ("float", file_orig_ids.astype(np.float32)),
+        ("2d", file_orig_ids.reshape(2, 4)),
+        ("neg", np.array([-1, 2, 3, 4], dtype=np.int32)),
+        ("dup", np.array([10, 10, 17, 25], dtype=np.int32)),
+    ]:
+        bad_npz = tmp_path / f"bad_oti_{name}.npz"
+        np.savez(
+            bad_npz,
+            pairs=np.array([[0, 1]], dtype=np.int32),
+            weights=np.array([1.0], dtype=np.float32),
+            orig_train_indices=bad_oti,
+        )
+        with pytest.raises(ValueError, match="Malformed orig_train_indices"):
+            load_wide_stage2_pairs(bad_npz, orig_to_local=worker_orig_to_local, index_space="auto")
+
+    # (d) File explicitly declares index_space="orig" + orig_train_indices:
+    #     - incompatible endpoints absent from orig_train_indices -> fail closed
+    bad_orig_declared = tmp_path / "bad_orig_declared.npz"
+    np.savez(
+        bad_orig_declared,
+        pairs=np.array([[0, 1]], dtype=np.int32),  # 0 and 1 are NOT in file_orig_ids=[10, 12, ...]
+        weights=np.array([1.0], dtype=np.float32),
+        orig_train_indices=file_orig_ids,
+        index_space=np.array("orig"),
+    )
+    with pytest.raises(ValueError, match="absent from orig_train_indices"):
+        load_wide_stage2_pairs(bad_orig_declared, orig_to_local=worker_orig_to_local, index_space="auto")
+
+    #     - valid orig endpoints with file index_space="orig" -> succeeds without double-remapping
+    good_orig_declared = tmp_path / "good_orig_declared.npz"
+    np.savez(
+        good_orig_declared,
+        pairs=np.array([[10, 12], [17, 40]], dtype=np.int32),
+        weights=np.array([0.8, 0.5], dtype=np.float32),
+        orig_train_indices=file_orig_ids,
+        index_space=np.array("orig"),
+    )
+    tbl_declared = load_wide_stage2_pairs(
+        good_orig_declared,
+        orig_to_local=worker_orig_to_local,
+        n_tracks=len(worker_orig_ids),
+        local_artist_id=worker_artist_id,
+        index_space="auto",
+    )
+    assert tbl_declared.metadata["remapped_via_orig_train_indices"] is False
+    assert [
+        (int(worker_orig_ids[a]), int(worker_orig_ids[b]))
+        for a, b in zip(tbl_declared.track_a, tbl_declared.track_b)
+    ] == [(10, 12), (17, 40)]
+
+    # 3. Read-only real #618 artifact smoke & exact edge preservation check (when present locally)
+    real_npz = Path(
+        "/home/q/Development/Projects/music-discovery/outputs/lb_user_scale/stage2_wide_pairs/stage2_wide_cf_pairs.npz"
+    )
+    if real_npz.exists():
+        with np.load(real_npz, allow_pickle=False) as z:
+            real_pairs = z["pairs"].astype(np.int64)
+            real_weights = z["weights"].astype(np.float32)
+            real_orig = z["orig_train_indices"].astype(np.int64)
+            real_art = z["track_artist_id"].astype(np.int64)
+        real_o2l = {int(o): i for i, o in enumerate(real_orig.tolist())}
+        real_tbl = load_wide_stage2_pairs(
+            real_npz,
+            orig_to_local=real_o2l,
+            n_tracks=len(real_orig),
+            local_artist_id=real_art,
+            exclude_same_artist_pos=True,
+            index_space="auto",
+        )
+        assert real_tbl.metadata["remapped_via_orig_train_indices"] is True
+        assert real_tbl.metadata["n_dropped_unaligned"] == 0
+        # Exact edge-by-edge match against ground-truth filtered local pairs (0% shifted nodes!)
+        exp_keep = (
+            (real_pairs[:, 0] != real_pairs[:, 1])
+            & (real_weights > 0.0)
+            & (real_art[real_pairs[:, 0]] != real_art[real_pairs[:, 1]])
+        )
+        assert real_tbl.n_pairs == int(exp_keep.sum())
+        assert np.array_equal(real_tbl.track_a, real_pairs[exp_keep, 0])
+        assert np.array_equal(real_tbl.track_b, real_pairs[exp_keep, 1])
+        assert int((real_art[real_tbl.track_a] == real_art[real_tbl.track_b]).sum()) == 0
+        # Explicit index_space="orig" must fail closed on real #618 file
+        with pytest.raises(ValueError, match="incompatible with explicit index_space='orig'"):
+            load_wide_stage2_pairs(
+                real_npz,
+                orig_to_local=real_o2l,
+                n_tracks=len(real_orig),
+                index_space="orig",
+            )
+
+
+# ---------------------------------------------------------------------------
+# Gate Blocker 2: `allow_cf_branch_reinit=True, use_ema=True` EMA filtering
+# ---------------------------------------------------------------------------
+
+
+def test_blocker2_load_v2_checkpoint_cf_reinit_drops_all_cf_ema_weights(tmp_path: Path) -> None:
+    """Blocker 2: when cf_branch is reinitialized, drop ALL cf_branch.* EMA shadow entries (including shape-matching ones)."""
+    from eigenrhythm.encoder_v2.distill import ModelEMA, load_v2_checkpoint, save_v2_checkpoint
+    from eigenrhythm.encoder_v2.model import EncoderV2Base
+
+    torch.manual_seed(17)
+    cfg_256 = _tiny_v231_cfg(cf_dim=256, mrl_dims=(64, 128, 256), svd_dim=64, use_acoustic_cf_residual=False)
+    src_model = EncoderV2Base(cfg_256)
+    ema = ModelEMA(src_model, decay=0.999)
+
+    # Make EMA shadow unmistakably distinct from raw model_state on BOTH trunk and cf_branch
+    with torch.no_grad():
+        for k, v in ema.shadow.items():
+            if k.startswith("cf_branch."):
+                v.add_(7.5)
+            else:
+                v.add_(0.25)
+
+    ckpt_path = tmp_path / "stage1_256_with_ema.pt"
+    save_v2_checkpoint(ckpt_path, model=src_model, ema=ema, step=100, stage="stage1")
+
+    # Upgrade to v2.3.1 512-d + svd_dim=384 + acoustic residual with use_ema=True
+    torch.manual_seed(99)
+    cfg_512 = _tiny_v231_cfg(cf_dim=512, mrl_dims=(64, 128, 256, 512), svd_dim=384, use_acoustic_cf_residual=True)
+    dst_model = EncoderV2Base(cfg_512)
+    fresh_cf_snapshot = {
+        k: p.detach().clone()
+        for k, p in dst_model.named_parameters()
+        if k.startswith("cf_branch.")
+    }
+    assert len(fresh_cf_snapshot) > 0
+
+    # Confirm there are shape-matching cf_branch.* params between 256-d and 512-d (e.g. tap_projs, side_blocks, fusion_*)
+    src_sd = src_model.state_dict()
+    dst_sd = dst_model.state_dict()
+    shape_matching_cf_keys = [
+        k for k in fresh_cf_snapshot
+        if k in src_sd and tuple(src_sd[k].shape) == tuple(dst_sd[k].shape)
+    ]
+    assert len(shape_matching_cf_keys) > 0, "Expected shape-matching cf_branch.* layers to exercise Blocker 2"
+
+    meta = load_v2_checkpoint(
+        ckpt_path,
+        model=dst_model,
+        use_ema=True,
+        allow_cf_branch_reinit=True,
+    )
+    assert meta["loaded_from_ema"] is True
+
+    # 1. EVERY cf_branch.* parameter (including shape-matching tap_projs/side_blocks/fusion_*) MUST keep exact fresh init
+    for k, fresh_val in fresh_cf_snapshot.items():
+        cur_val = dict(dst_model.named_parameters())[k].detach()
+        max_drift = float((cur_val - fresh_val).abs().max().item())
+        assert max_drift == 0.0, f"Stale EMA leaked into cf_branch param {k}: max_drift={max_drift}"
+
+    # 2. EVERY non-cf_branch.* parameter MUST match checkpoint EMA shadow with 0.0 drift
+    n_trunk_checked = 0
+    for k, p in dst_model.named_parameters():
+        if k.startswith("cf_branch."):
+            continue
+        assert k in ema.shadow
+        max_ema_drift = float((p.detach() - ema.shadow[k]).abs().max().item())
+        assert max_ema_drift == 0.0, f"Non-cf_branch param {k} did not receive exact EMA weight: drift={max_ema_drift}"
+        n_trunk_checked += 1
+    assert n_trunk_checked > 0
+
+    # 3. Regression check: matching cf_dim=256 checkpoint with allow_cf_branch_reinit=True, use_ema=True
+    #    MUST still load cf_branch.* EMA weights!
+    same_dst = EncoderV2Base(cfg_256)
+    load_v2_checkpoint(ckpt_path, model=same_dst, use_ema=True, allow_cf_branch_reinit=True)
+    for k, p in same_dst.named_parameters():
+        assert float((p.detach() - ema.shadow[k]).abs().max().item()) == 0.0
+
+
+# ---------------------------------------------------------------------------
+# Quick Hardening 1 & 2
+# ---------------------------------------------------------------------------
+
+
+def test_hardening1_rel_cos_loss_masks_invalid_nan_rows_before_normalize() -> None:
+    """Hardening 1: direct `_pairwise_rel_cos_loss` with NaN/Inf in masked-out teacher rows stays finite; valid-row NaN fails closed."""
+    from eigenrhythm.encoder_v2.distill import EncoderV2Stage1Loss
+
+    torch.manual_seed(23)
+    loss_fn = EncoderV2Stage1Loss(rel_cos_weight=0.25, rel_cos_loss_type="mse")
+    B, D = 6, 32
+    valid_mask = torch.tensor([True, False, True, True, False, True], dtype=torch.bool)
+
+    student_clean = torch.randn(B, D, requires_grad=True)
+    teacher_clean = torch.randn(B, D)
+    teacher_clean[~valid_mask] = 0.0
+
+    ref_loss, ref_active = loss_fn._pairwise_rel_cos_loss(student_clean, teacher_clean, valid_mask)
+    assert torch.isfinite(ref_loss)
+    assert float(ref_active.item()) == 1.0
+
+    # Direct call with NaN and +Inf in masked-out teacher rows
+    student_nan_test = student_clean.detach().clone().requires_grad_(True)
+    teacher_masked_nan = teacher_clean.clone()
+    teacher_masked_nan[1, :] = float("nan")
+    teacher_masked_nan[4, :] = float("inf")
+
+    masked_loss, masked_active = loss_fn._pairwise_rel_cos_loss(student_nan_test, teacher_masked_nan, valid_mask)
+    assert torch.isfinite(masked_loss), f"Expected finite loss with NaN in masked-out rows, got {masked_loss}"
+    assert float(masked_active.item()) == 1.0
+    assert torch.allclose(masked_loss, ref_loss, atol=1e-6)
+
+    masked_loss.backward()
+    assert student_nan_test.grad is not None
+    assert torch.isfinite(student_nan_test.grad).all()
+    assert float(student_nan_test.grad[~valid_mask].abs().max().item()) == 0.0
+    assert float(student_nan_test.grad[valid_mask].abs().max().item()) > 0.0
+
+    # Adversarial mutant: NaN in a VALID teacher row MUST still produce non-finite loss (fail closed)
+    teacher_valid_nan = teacher_clean.clone()
+    teacher_valid_nan[0, 0] = float("nan")
+    bad_loss, _ = loss_fn._pairwise_rel_cos_loss(student_clean.detach(), teacher_valid_nan, valid_mask)
+    assert not torch.isfinite(bad_loss), "NaN in valid teacher row must fail closed (non-finite loss)"
+
+
+def test_hardening2_acoustic_cf_residual_requires_cf_side_adapter() -> None:
+    """Hardening 2: use_acoustic_cf_residual=True with cf_side_adapter=False raises ValueError (fail closed)."""
+    from eigenrhythm.encoder_v2.model import EncoderV2Base, EncoderV2BaseConfig
+
+    with pytest.raises(ValueError, match="use_acoustic_cf_residual=True requires cf_side_adapter=True"):
+        EncoderV2BaseConfig(cf_side_adapter=False, use_acoustic_cf_residual=True)
+
+    # Also verify EncoderV2Base.__init__ fails closed if config is mutated after __post_init__
+    cfg = _tiny_v231_cfg(use_acoustic_cf_residual=False)
+    cfg.cf_side_adapter = False
+    cfg.use_acoustic_cf_residual = True
+    with pytest.raises(ValueError, match="use_acoustic_cf_residual=True requires cf_side_adapter=True"):
+        EncoderV2Base(cfg)
+

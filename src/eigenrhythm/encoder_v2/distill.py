@@ -1042,10 +1042,19 @@ class EncoderV2Stage1Loss(nn.Module):
         B = student.shape[0]
         device = student.device
         vm = valid_mask.to(device=device, dtype=torch.bool)
-        vm_f = vm.float()
-        w = vm_f.unsqueeze(-1)
-        s_n = F.normalize(student.float(), dim=-1) * w
-        t_n = F.normalize(teacher.float(), dim=-1) * w
+        vm_row = vm.unsqueeze(-1)
+        # Mask/zero invalid rows BEFORE F.normalize (scrubbing NaN/Inf on masked-out rows only so
+        # direct calls with NaN in invalid teacher rows never produce NaN, while valid-row NaN still fails closed).
+        s_f = student.float()
+        t_f = teacher.float()
+        s_clean = torch.where(vm_row, s_f, torch.zeros_like(s_f))
+        t_clean = torch.where(
+            vm_row,
+            t_f,
+            torch.nan_to_num(t_f, nan=0.0, posinf=0.0, neginf=0.0).mul(0.0),
+        )
+        s_n = F.normalize(s_clean, dim=-1)
+        t_n = F.normalize(t_clean, dim=-1)
         s_sim = s_n @ s_n.T
         t_sim = t_n @ t_n.T
         eye = torch.eye(B, device=device, dtype=torch.bool)
@@ -5557,6 +5566,7 @@ def load_v2_checkpoint(
         "clap2_mid_proj.",
         "cf_branch.svd_head.",
     )
+    cf_mismatch = False
     if model is None:
         raw_cfg = ckpt.get("cfg")
         if not isinstance(raw_cfg, dict) or not raw_cfg:
@@ -5614,19 +5624,41 @@ def load_v2_checkpoint(
     ema_load_info = {"loaded": False, "n_params_loaded": 0, "max_diff_vs_model_state": 0.0}
     if use_ema:
         ema_state_eff = ckpt.get("ema_state")
-        if allow_cf_branch_reinit and isinstance(ema_state_eff, dict) and isinstance(ema_state_eff.get("shadow"), dict):
-            # Filter out mismatched `cf_branch.*` EMA shadow entries when upgrading cf_dim/svd_dim/residual
+        if allow_cf_branch_reinit and isinstance(ema_state_eff, dict):
+            # When cf_branch is reinitialized (cf_mismatch), drop ALL `cf_branch.*` entries from the EMA
+            # shadow overlay (including shape-matching layers like tap_projs/side_blocks/fusion_*) so the
+            # entire upgraded cf_branch stays cleanly freshly initialized while all acoustic/trunk weights
+            # receive exact EMA shadow weights.
+            raw_sh = ema_state_eff.get("shadow")
+            sh_dict = raw_sh if isinstance(raw_sh, dict) else ema_state_eff
             target_sd = raw_model.state_dict()
-            sh = ema_state_eff["shadow"]
-            filtered_sh = {
-                k: v
-                for k, v in sh.items()
-                if not (
-                    k.startswith("cf_branch.")
-                    and (k not in target_sd or tuple(v.shape) != tuple(target_sd[k].shape))
+            ema_cf_mismatch = cf_mismatch or any(
+                isinstance(v, torch.Tensor)
+                and (k.removeprefix("_orig_mod.") if k.startswith("_orig_mod.") else k).startswith("cf_branch.")
+                and (
+                    (k.removeprefix("_orig_mod.") if k.startswith("_orig_mod.") else k) not in target_sd
+                    or tuple(v.shape)
+                    != tuple(
+                        target_sd[k.removeprefix("_orig_mod.") if k.startswith("_orig_mod.") else k].shape
+                    )
                 )
-            }
-            ema_state_eff = {**ema_state_eff, "shadow": filtered_sh}
+                for k, v in sh_dict.items()
+            )
+            if ema_cf_mismatch:
+                filtered_sh = {
+                    k: v
+                    for k, v in sh_dict.items()
+                    if not (
+                        isinstance(v, torch.Tensor)
+                        and (k.removeprefix("_orig_mod.") if k.startswith("_orig_mod.") else k).startswith(
+                            "cf_branch."
+                        )
+                    )
+                }
+                if isinstance(raw_sh, dict):
+                    ema_state_eff = {**ema_state_eff, "shadow": filtered_sh}
+                else:
+                    ema_state_eff = filtered_sh
         ema_load_info = apply_ema_state_to_model(raw_model, ema_state_eff)
     if ckpt.get("stage2_frozen_trunk", False):
         raw_model.enter_stage2_frozen_trunk()
