@@ -736,6 +736,8 @@ def run_p9_worker(
         drop_last_train=bool(device_plan["drop_last_train"]),
         index_only=use_catalog_on_device,
     )
+    if use_catalog_on_device:
+        del store
 
     tcfg = TasteTrainConfig(
         preset=mcfg.preset,

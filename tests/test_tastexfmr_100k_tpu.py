@@ -1748,4 +1748,90 @@ def test_preflight_async_window_sync_bracketing_and_fail_closed_mfu(
     assert nan_rep["mfu"]["passed"] is False
 
 
+def test_index_only_dataset_pickle_size_and_num_workers_dataloader(tmp_path: Path):
+    """Gate round-1 regression: index_only=True drops catalog_store so pickle stays tiny and num_workers=2 works."""
+    import pickle
+
+    from torch.utils.data import DataLoader
+
+    from eigenrhythm.taste_xfmr.train import PackedTasteSequenceDataset, collate_taste_batch
+
+    rng = np.random.default_rng(77)
+    n_cat = 256  # ~5.0 MB fp16 catalog so any catalog retention in pickle is immediately obvious
+    store = _make_small_catalog_store(n_cat, seed=77, gather_dtype=torch.bfloat16)
+    cat_bytes = store.estimate_bytes(dtype=torch.bfloat16, include_cf=True)
+    assert cat_bytes > 4_000_000
+
+    recs = []
+    for u in range(12):
+        items = rng.choice(n_cat, size=6, replace=False).tolist()
+        evs = [
+            InteractionEvent(
+                item_idx=int(it),
+                play_count=1.0,
+                timestamp=float(1000 + i * 240),
+                completion_ratio=0.95,
+            )
+            for i, it in enumerate(items)
+        ]
+        recs.append(
+            UserSequenceRecord(
+                user_key=f"u_{u}",
+                source_name="listenbrainz_full_stream",
+                catalog="wave34_100k",
+                events=evs,
+                has_real_timestamps=True,
+            )
+        )
+    shard_dir = tmp_path / "shards_mp"
+    pack_user_sequences(
+        recs,
+        shard_dir,
+        blocklist=ZeroLeakageBlocklist(),
+        cfg=PackerConfig(min_history_len=3, n_targets=1, val_user_frac=0.0, test_user_frac=0.0, n_catalog_items=n_cat),
+    )
+
+    ds_idx = PackedTasteSequenceDataset(
+        shard_dir, store, hist_len=5, n_candidates=8, catalog_name="wave34_100k", index_only=True
+    )
+    ds_dense = PackedTasteSequenceDataset(
+        shard_dir, store, hist_len=5, n_candidates=8, catalog_name="wave34_100k", index_only=False
+    )
+    assert ds_idx.catalog is None
+    assert ds_idx.n_catalog_items == n_cat
+    assert ds_dense.catalog is store
+
+    pkl_idx = pickle.dumps(ds_idx)
+    pkl_dense = pickle.dumps(ds_dense)
+    # Index-only pickle MUST stay tiny (does NOT serialize catalog embedding arrays!)
+    assert len(pkl_idx) < 64 * 1024
+    assert len(pkl_idx) * 20 < cat_bytes
+    assert len(pkl_dense) > cat_bytes
+
+    # Round-trip unpickle works and preserves fail-closed bounds checking
+    ds_unpickled = pickle.loads(pkl_idx)
+    s0 = ds_unpickled[0]
+    assert "hist_audio" not in s0 and "cand_audio" not in s0
+    assert s0["hist_item_idx"].dtype == torch.int32
+    assert s0["cand_item_idx"].dtype == torch.int32
+    ds_unpickled.n_catalog_items = 1
+    with pytest.raises(ValueError, match="Fail-closed catalog bounds violation"):
+        _ = ds_unpickled[0]
+
+    # Multi-worker DataLoader (num_workers=2) iterates cleanly and matches num_workers=0
+    dl_0 = DataLoader(ds_idx, batch_size=4, shuffle=False, num_workers=0, collate_fn=collate_taste_batch)
+    dl_2 = DataLoader(ds_idx, batch_size=4, shuffle=False, num_workers=2, collate_fn=collate_taste_batch)
+    batches_0 = list(dl_0)
+    batches_2 = list(dl_2)
+    assert len(batches_2) == len(batches_0) == 3
+    for b0, b2 in zip(batches_0, batches_2):
+        assert "hist_audio" not in b2 and "cand_audio" not in b2
+        assert b2["hist_item_idx"].dtype == torch.int32
+        assert b2["cand_item_idx"].dtype == torch.int32
+        assert torch.equal(b2["hist_item_idx"], b0["hist_item_idx"])
+        assert torch.equal(b2["cand_item_idx"], b0["cand_item_idx"])
+        assert torch.equal(b2["pos_mask"], b0["pos_mask"])
+
+
+
 

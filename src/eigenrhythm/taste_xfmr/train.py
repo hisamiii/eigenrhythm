@@ -1296,7 +1296,11 @@ class PackedTasteSequenceDataset(Dataset):
                 )
             self._target_catalog_id = int(cat_name_to_id[str(catalog_name)])
 
-        self.catalog = catalog_store
+        self.index_only = bool(index_only)
+        self.n_catalog_items = int(catalog_store.n_items)
+        # Drop CatalogAudioStore reference in index_only mode so DataLoader workers never
+        # pickle or pin the multi-GiB host catalog under spawn/fork.
+        self.catalog: CatalogAudioStore | None = None if self.index_only else catalog_store
         self.split_id = int(split_id)
         self.hist_len = int(hist_len)
         self.n_candidates = int(n_candidates)
@@ -1310,7 +1314,6 @@ class PackedTasteSequenceDataset(Dataset):
         )
         self.seed = int(seed)
         self.epoch = 0
-        self.index_only = bool(index_only)
 
         self.readers: list[MemmapSequenceShardReader] = []
         self.index_map: list[tuple[int, int]] = []
@@ -1339,10 +1342,10 @@ class PackedTasteSequenceDataset(Dataset):
                 hs, he = int(u_ptr[ui]), int(u_ptr[ui + 1])
                 if he > hs:
                     h_slice = np.asarray(h_idx_arr[hs:he], dtype=np.int64)
-                    if np.any((h_slice < 0) | (h_slice >= self.catalog.n_items)):
+                    if np.any((h_slice < 0) | (h_slice >= self._catalog_n_items)):
                         raise ValueError(
                             f"Fail-closed catalog bounds violation in shard {sm['shard_name']} user={ui}: "
-                            f"non-padding history item_idx out of range [0, {self.catalog.n_items}) "
+                            f"non-padding history item_idx out of range [0, {self._catalog_n_items}) "
                             f"(min={int(h_slice.min())}, max={int(h_slice.max())}). "
                             "Increase --max-catalog-size or repack shards for this catalog."
                         )
@@ -1350,7 +1353,7 @@ class PackedTasteSequenceDataset(Dataset):
                 if te <= ts:
                     continue
                 t_slice = np.asarray(t_idx_arr[ts:te], dtype=np.int64)
-                if not np.any((t_slice >= 0) & (t_slice < self.catalog.n_items)):
+                if not np.any((t_slice >= 0) & (t_slice < self._catalog_n_items)):
                     continue
                 self.index_map.append((s_idx, ui))
 
@@ -1364,19 +1367,24 @@ class PackedTasteSequenceDataset(Dataset):
             if manifest_blocked:
                 blocked.update(int(i) for i in manifest_blocked)
         self.valid_neg_pool = np.asarray(
-            [i for i in range(self.catalog.n_items) if i not in blocked],
+            [i for i in range(self._catalog_n_items) if i not in blocked],
             dtype=np.int64,
         )
         if self.valid_neg_pool.size == 0:
             raise ValueError("No valid non-blocked items available for candidate sampling")
         self._valid_neg_pool_set: set[int] = set(self.valid_neg_pool.tolist())
 
+    @property
+    def _catalog_n_items(self) -> int:
+        return int(self.catalog.n_items) if self.catalog is not None else int(self.n_catalog_items)
+
     def set_epoch(self, epoch: int) -> None:
         self.epoch = int(epoch)
 
     def compute_train_pop_prior(self) -> np.ndarray:
         """Compute train-split item popularity counts strictly from `SPLIT_TRAIN` shards."""
-        counts = np.ones(self.catalog.n_items, dtype=np.float64)  # Laplace smoothing >= 1
+        n_cat = self._catalog_n_items
+        counts = np.ones(n_cat, dtype=np.float64)  # Laplace smoothing >= 1
         for rd in self.readers:
             splits = np.asarray(rd.user_split)
             if self._target_catalog_id is not None and rd.user_catalog is not None:
@@ -1391,7 +1399,7 @@ class PackedTasteSequenceDataset(Dataset):
                 h_it = np.asarray(rd.hist_item_idx[hs:he], dtype=np.int64)
                 t_it = np.asarray(rd.target_item_idx[ts:te], dtype=np.int64)
                 for arr in (h_it, t_it):
-                    ok = (arr >= 0) & (arr < self.catalog.n_items)
+                    ok = (arr >= 0) & (arr < n_cat)
                     if np.any(ok):
                         np.add.at(counts, arr[ok], 1.0)
         return counts / float(counts.sum())
@@ -1422,10 +1430,11 @@ class PackedTasteSequenceDataset(Dataset):
         h_dur_prev = np.zeros(T, dtype=np.float32)
         h_mask = np.zeros(T, dtype=np.bool_)
         has_real_ts = bool(u.get("has_real_ts", False))
+        n_cat = self._catalog_n_items
         if n_h > 0:
-            if np.any((h_items_raw < 0) | (h_items_raw >= self.catalog.n_items)):
+            if np.any((h_items_raw < 0) | (h_items_raw >= n_cat)):
                 raise ValueError(
-                    f"Fail-closed catalog bounds violation: history item_idx out of range [0, {self.catalog.n_items}) "
+                    f"Fail-closed catalog bounds violation: history item_idx out of range [0, {n_cat}) "
                     f"(min={int(h_items_raw.min())}, max={int(h_items_raw.max())})"
                 )
             h_items[:n_h] = h_items_raw
@@ -1451,7 +1460,7 @@ class PackedTasteSequenceDataset(Dataset):
 
         # Assemble candidate pool: positives + explicit skip-veto negatives + sampled negatives
         C = self.n_candidates
-        tgt_items = [int(i) for i in u["target_item_idx"] if 0 <= int(i) < self.catalog.n_items]
+        tgt_items = [int(i) for i in u["target_item_idx"] if 0 <= int(i) < n_cat]
         all_tgt_set = set(tgt_items)
         # Never fabricate a fake positive when tgt_items is empty; leave pos_list empty so loss masks the row
         if tgt_items:
@@ -1462,7 +1471,7 @@ class PackedTasteSequenceDataset(Dataset):
 
         # Full set of items seen in the user's complete or truncated causal history
         seen_hist_set = {
-            int(it) for it in u["hist_item_idx"] if 0 <= int(it) < self.catalog.n_items
+            int(it) for it in u["hist_item_idx"] if 0 <= int(it) < n_cat
         } | {int(it) for it in h_items[:n_h]}
 
         # Any skipped track in history provides direct skip-veto candidate supervision
@@ -1568,11 +1577,11 @@ class PackedTasteSequenceDataset(Dataset):
         )
 
         # Fail-closed CPU bounds check on both history and candidate indices before gather/H2D
-        validate_catalog_index_bounds(h_items, self.catalog.n_items, label="hist_item_idx")
-        validate_catalog_index_bounds(cand_items, self.catalog.n_items, label="cand_item_idx")
+        validate_catalog_index_bounds(h_items, n_cat, label="hist_item_idx")
+        validate_catalog_index_bounds(cand_items, n_cat, label="cand_item_idx")
 
         if self.index_only:
-            idx_np_dtype = np.int32 if self.catalog.n_items <= (2**31 - 1) else np.int64
+            idx_np_dtype = np.int32 if n_cat <= (2**31 - 1) else np.int64
             h_idx_t = torch.from_numpy(h_items.astype(idx_np_dtype, copy=False))
             c_idx_t = torch.from_numpy(cand_items.astype(idx_np_dtype, copy=False))
         else:
@@ -1599,6 +1608,7 @@ class PackedTasteSequenceDataset(Dataset):
             "log_q_correction": torch.from_numpy(log_q_corr),
         }
         if not self.index_only:
+            assert self.catalog is not None
             sample["hist_audio"] = self.catalog.gather(h_items)
             sample["cand_audio"] = self.catalog.gather(cand_items)
         return sample
@@ -2874,7 +2884,9 @@ def maybe_fit_catalog_mean_from_loader(
     if not bool(raw.cfg.use_catalog_mean_center) or raw.catalog_mean is None:
         return False
     ds = getattr(train_loader, "dataset", None)
-    if ds is None or not (hasattr(ds, "catalog") and hasattr(ds, "valid_neg_pool")):
+    if ds is None or not hasattr(ds, "valid_neg_pool"):
+        return False
+    if device_catalog is None and getattr(ds, "catalog", None) is None:
         return False
     pool = np.asarray(ds.valid_neg_pool, dtype=np.int64)
     if pool.size == 0:
@@ -3421,6 +3433,8 @@ def main(argv: list[str] | None = None) -> int:
         drop_last_train=bool(is_tpu_device(dev) or is_xla_device(dev)),
         index_only=use_cat_on_device,
     )
+    if use_cat_on_device:
+        del catalog_store
 
     tcfg = TasteTrainConfig(
         preset=args.preset,
