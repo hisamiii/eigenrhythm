@@ -6,9 +6,91 @@ Single source of truth imported by both `eigenrhythm.harvest.wave4` and `scripts
 from __future__ import annotations
 
 from dataclasses import dataclass
+import functools
+import io
+import logging
+import os
+from pathlib import Path
+import tarfile
+import time
 from typing import Any
 
 import numpy as np
+from numpy.lib.stride_tricks import as_strided, sliding_window_view
+
+_hygiene_log = logging.getLogger("wave3_hygiene")
+AUDIO_SCAN_EXTS = frozenset({".opus", ".ogg", ".wav", ".flac", ".mp3"})
+
+try:
+    from scipy import fft as _sp_fft
+except Exception:  # noqa: BLE001
+    _sp_fft = None
+
+
+def _rfft_f32(frames: np.ndarray) -> np.ndarray:
+    if _sp_fft is not None:
+        return _sp_fft.rfft(frames, axis=1, workers=1)
+    return np.fft.rfft(frames, axis=1)
+
+
+@functools.lru_cache(maxsize=32)
+def _hann_window_f32(n_fft: int) -> np.ndarray:
+    w = np.hanning(int(n_fft)).astype(np.float32)
+    w.setflags(write=False)
+    return w
+
+
+@functools.lru_cache(maxsize=64)
+def _fp_static_tables(
+    sr: int,
+    n_fft: int,
+    n_frames: int,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, float]:
+    """Precompute immutable filterbank projection matrices and temporal taper weights."""
+    win = _hann_window_f32(n_fft)
+    half = n_fft // 2 + 1
+    freqs = np.fft.rfftfreq(n_fft, d=1.0 / float(sr)).astype(np.float32)
+
+    # 12-bin chroma mean projection matrix (half, 12)
+    c_mask = (freqs >= 65.0) & (freqs <= min(4200.0, 0.45 * sr))
+    c_bins = np.flatnonzero(c_mask)
+    midi = np.round(69.0 + 12.0 * np.log2(np.maximum(freqs[c_bins], 1e-3) / 440.0)).astype(np.int32) % 12
+    chroma_mat = np.zeros((half, 12), dtype=np.float32)
+    for pc in range(12):
+        sel = c_bins[midi == pc]
+        if sel.size > 0:
+            chroma_mat[sel, pc] = np.float32(1.0 / float(sel.size))
+
+    # 17 log-spaced spectral band mean projection matrix (half, 17)
+    f_lo = max(1, int(round(80.0 * n_fft / sr)))
+    f_hi = min(half - 1, int(round(min(6000.0, 0.45 * sr) * n_fft / sr)))
+    edges = np.unique(np.round(np.geomspace(f_lo, max(f_hi, f_lo + 17), 18)).astype(np.int32))
+    if edges.size < 18:
+        edges = np.linspace(f_lo, max(f_hi, f_lo + 17), 18, dtype=np.int32)
+    band_mat = np.zeros((half, 17), dtype=np.float32)
+    for b in range(17):
+        b0, b1 = int(edges[b]), max(int(edges[b + 1]), int(edges[b]) + 1)
+        band_mat[b0:b1, b] = np.float32(1.0 / float(b1 - b0))
+
+    # Smooth Hann-tapered temporal weights
+    t_pos = np.linspace(0.0, 1.0, n_frames, dtype=np.float32)
+    w_glob = (np.sin(np.pi * t_pos) ** 2).astype(np.float32)
+    w_glob /= max(float(w_glob.sum()), 1e-8)
+
+    def _window_w(center: float, half_w: float) -> np.ndarray:
+        d = np.abs(t_pos - center) / half_w
+        w = np.where(d < 1.0, 0.5 * (1.0 + np.cos(np.pi * d)), 0.0).astype(np.float32)
+        return w / max(float(w.sum()), 1e-8)
+
+    w_q0 = _window_w(0.25, 0.25)
+    w_q1 = _window_w(0.50, 0.25)
+    w_q2 = _window_w(0.75, 0.25)
+    x_idx = np.linspace(-1.0, 1.0, 17, dtype=np.float32)
+    x_den = float(np.dot(x_idx, x_idx))
+
+    for arr in (chroma_mat, band_mat, w_glob, w_q0, w_q1, w_q2, x_idx):
+        arr.setflags(write=False)
+    return win, chroma_mat, band_mat, w_glob, w_q0, w_q1, w_q2, x_idx, x_den
 
 GENERIC_PLACEHOLDER_TITLES: frozenset[str] = frozenset(
     {
@@ -152,54 +234,26 @@ def compute_compact_fingerprint(mono: np.ndarray, sr: int) -> str:
     # Dense overlapping STFT frames across the entire clip (capped at 512 frames for fast CPU runtime)
     n_avail = (n - n_fft) // hop + 1
     if n_avail <= 512:
-        starts = np.arange(0, n - n_fft + 1, hop, dtype=np.int64)
+        frames = as_strided(
+            mono_n,
+            shape=(n_avail, n_fft),
+            strides=(hop * mono_n.strides[0], mono_n.strides[0]),
+        )
     else:
         starts = np.linspace(0, n - n_fft, 512, dtype=np.int64)
-    idx = starts[:, None] + np.arange(n_fft, dtype=np.int64)[None, :]
-    win = np.hanning(n_fft).astype(np.float32)
-    pwr = (np.abs(np.fft.rfft(mono_n[idx] * win[None, :], axis=1)) ** 2).astype(np.float32)
-    n_frames, half = pwr.shape
-    freqs = np.fft.rfftfreq(n_fft, d=1.0 / float(sr)).astype(np.float32)
+        frames = sliding_window_view(mono_n, n_fft)[starts]
+    n_frames = int(frames.shape[0])
+    win, chroma_mat, band_mat, w_glob, w_q0, w_q1, w_q2, x_idx, x_den = _fp_static_tables(sr, n_fft, n_frames)
+    spec = _rfft_f32(frames * win[None, :])
+    pwr = (spec.real * spec.real + spec.imag * spec.imag).astype(np.float32, copy=False)
 
-    # 1. 12-bin chroma energy per frame (65 Hz .. min(4200 Hz, 0.45*sr))
-    c_mask = (freqs >= 65.0) & (freqs <= min(4200.0, 0.45 * sr))
-    c_bins = np.flatnonzero(c_mask)
-    midi = np.round(69.0 + 12.0 * np.log2(np.maximum(freqs[c_bins], 1e-3) / 440.0)).astype(np.int32) % 12
-    chroma_f = np.zeros((n_frames, 12), dtype=np.float32)
-    for pc in range(12):
-        sel = c_bins[midi == pc]
-        if sel.size > 0:
-            chroma_f[:, pc] = pwr[:, sel].mean(axis=1)
-
-    # 2. 17 log-spaced spectral bands (80 Hz .. min(6000 Hz, 0.45*sr))
-    f_lo = max(1, int(round(80.0 * n_fft / sr)))
-    f_hi = min(half - 1, int(round(min(6000.0, 0.45 * sr) * n_fft / sr)))
-    edges = np.unique(np.round(np.geomspace(f_lo, max(f_hi, f_lo + 17), 18)).astype(np.int32))
-    if edges.size < 18:
-        edges = np.linspace(f_lo, max(f_hi, f_lo + 17), 18, dtype=np.int32)
-    band_f = np.empty((n_frames, 17), dtype=np.float32)
-    for b in range(17):
-        b0, b1 = int(edges[b]), max(int(edges[b + 1]), int(edges[b]) + 1)
-        band_f[:, b] = pwr[:, b0:b1].mean(axis=1)
-
-    # Smooth Hann-tapered temporal weights so head/tail trims & priming shifts barely perturb boundaries
-    t_pos = np.linspace(0.0, 1.0, n_frames, dtype=np.float32)
-    w_glob = (np.sin(np.pi * t_pos) ** 2).astype(np.float32)
-    w_glob /= max(float(w_glob.sum()), 1e-8)
-
-    def _window_w(center: float, half_w: float) -> np.ndarray:
-        d = np.abs(t_pos - center) / half_w
-        w = np.where(d < 1.0, 0.5 * (1.0 + np.cos(np.pi * d)), 0.0).astype(np.float32)
-        return w / max(float(w.sum()), 1e-8)
-
-    w_q0 = _window_w(0.25, 0.25)
-    w_q1 = _window_w(0.50, 0.25)
-    w_q2 = _window_w(0.75, 0.25)
+    # 1 & 2. 12-bin chroma + 17 log-spaced spectral bands via BLAS GEMM
+    chroma_f = pwr @ chroma_mat
+    band_f = pwr @ band_mat
 
     # Global tilt-detrended spectral-band deltas (16 bits)
     e_glob = np.log(w_glob @ band_f + 1e-8)
-    x_idx = np.linspace(-1.0, 1.0, 17, dtype=np.float32)
-    slope = float(np.dot(x_idx, e_glob - e_glob.mean()) / np.dot(x_idx, x_idx))
+    slope = float(np.dot(x_idx, e_glob - e_glob.mean()) / x_den)
     e_glob_dt = e_glob - slope * x_idx
     b_spec_glob = (e_glob_dt[1:] - e_glob_dt[:-1]) > 0.0
 
@@ -261,17 +315,22 @@ def analyze_pcm_dsp(
     if duration_s < cfg.min_duration_s:
         reasons.append("dsp_too_short")
 
-    # DC offset per channel
-    ch_means = np.mean(arr, axis=0)
+    # Transpose once to contiguous (C, T) so mean/var/mono/corr all hit contiguous SIMD reductions
+    ch_t = np.ascontiguousarray(arr.T)
+    ch_means = np.mean(ch_t, axis=1, dtype=np.float64).astype(np.float32)
     max_dc = float(np.max(np.abs(ch_means)))
     if max_dc > cfg.max_dc_offset:
         reasons.append("dc_offset")
 
-    # Per-channel RMS (DC-removed)
-    centered = arr - ch_means[None, :]
-    ch_rms = np.sqrt(np.mean(centered * centered, axis=0) + 1e-12)
-    mono = np.mean(centered, axis=1) if n_ch > 1 else centered[:, 0]
-    global_rms = float(np.sqrt(np.mean(mono * mono) + 1e-12))
+    # Per-channel RMS (DC-removed) on contiguous channels
+    ch_rms = np.sqrt(np.var(ch_t, axis=1, dtype=np.float64) + 1e-12).astype(np.float32)
+    if n_ch == 2:
+        mono = (ch_t[0] + ch_t[1]) * np.float32(0.5) - np.float32(0.5 * (float(ch_means[0]) + float(ch_means[1])))
+    elif n_ch > 1:
+        mono = np.mean(ch_t, axis=0) - np.float32(np.mean(ch_means))
+    else:
+        mono = ch_t[0] - ch_means[0]
+    global_rms = float(np.sqrt(np.mean(mono * mono, dtype=np.float64) + 1e-12))
     rms_dbfs = float(20.0 * np.log10(max(global_rms, 1e-12)))
 
     # 1-second window RMS distribution (safe for clips shorter than 1.0s)
@@ -297,36 +356,41 @@ def analyze_pcm_dsp(
             reasons.append("broken_channel")
         elif r0 > cfg.broken_ch_live_rms and r1 > cfg.broken_ch_live_rms:
             step = max(1, n_frames // 24000)
-            c0 = centered[::step, 0]
-            c1 = centered[::step, 1]
+            c0 = ch_t[0, ::step] - ch_means[0]
+            c1 = ch_t[1, ::step] - ch_means[1]
             denom = float(np.linalg.norm(c0) * np.linalg.norm(c1)) + 1e-12
             ch_corr = float(np.dot(c0, c1) / denom)
             if ch_corr < cfg.broken_ch_antiphase_corr:
                 reasons.append("broken_channel")
 
     # Severe digital clipping (>= 5% clipped samples OR >= max_clip_run_ms continuous rail-clipping).
-    abs_arr = np.abs(arr)
-    if post_opus:
-        if n_frames >= 2:
-            adiff = np.abs(np.diff(arr, axis=0))
-            flat_adj = np.empty_like(abs_arr, dtype=bool)
-            flat_adj[0] = adiff[0] <= cfg.clip_flat_diff_eps
-            flat_adj[1:] = adiff <= cfg.clip_flat_diff_eps
-        else:
-            flat_adj = np.zeros_like(abs_arr, dtype=bool)
-        clipped_mask = (abs_arr >= cfg.post_opus_clip_threshold) | (
-            (abs_arr >= cfg.clip_threshold) & flat_adj
-        )
-    else:
-        clipped_mask = abs_arr >= cfg.clip_threshold
-    clip_frac = float(np.mean(clipped_mask))
+    # Fast-path: if peak amplitude is strictly below clip threshold, skip all full-array diff/mask allocations.
+    min_clip_th = min(cfg.clip_threshold, cfg.post_opus_clip_threshold) if post_opus else cfg.clip_threshold
+    peak_abs = max(float(np.max(arr)), -float(np.min(arr)))
     max_clip_run_samples = max(1, int(round(sr * (cfg.max_clip_run_ms / 1000.0))))
+    clip_frac = 0.0
     max_run = 0
-    if clip_frac > 0.0:
-        for c in range(min(n_ch, 2)):
-            rlen = _longest_true_run(clipped_mask[:, c])
-            if rlen > max_run:
-                max_run = rlen
+    if peak_abs >= min_clip_th:
+        abs_arr = np.abs(arr)
+        if post_opus:
+            if n_frames >= 2:
+                adiff = np.abs(np.diff(arr, axis=0))
+                flat_adj = np.empty_like(abs_arr, dtype=bool)
+                flat_adj[0] = adiff[0] <= cfg.clip_flat_diff_eps
+                flat_adj[1:] = adiff <= cfg.clip_flat_diff_eps
+            else:
+                flat_adj = np.zeros_like(abs_arr, dtype=bool)
+            clipped_mask = (abs_arr >= cfg.post_opus_clip_threshold) | (
+                (abs_arr >= cfg.clip_threshold) & flat_adj
+            )
+        else:
+            clipped_mask = abs_arr >= cfg.clip_threshold
+        clip_frac = float(np.mean(clipped_mask))
+        if clip_frac > 0.0:
+            for c in range(min(n_ch, 2)):
+                rlen = _longest_true_run(clipped_mask[:, c])
+                if rlen > max_run:
+                    max_run = rlen
     if clip_frac >= cfg.max_clipped_sample_frac or max_run >= max_clip_run_samples:
         reasons.append("severe_clipping")
 
@@ -336,14 +400,15 @@ def analyze_pcm_dsp(
     if n_frames >= n_fft and global_rms >= 1e-5:
         n_win_frames = min(128, max(32, int(n_frames // max(n_fft // 2, 1)) - 1))
         starts = np.linspace(0, n_frames - n_fft, n_win_frames, dtype=np.int64)
-        win_fn = np.hanning(n_fft).astype(np.float32)
+        win_fn = _hann_window_f32(n_fft)
         lo_bin = max(1, int(round(cfg.white_noise_passband_lo_hz * n_fft / sr)))
         hi_hz = min(cfg.white_noise_passband_hi_hz, 0.45 * sr)
         hi_bin = min(n_fft // 2, max(lo_bin + 8, int(round(hi_hz * n_fft / sr))))
-        f_idx = starts[:, None] + np.arange(n_fft, dtype=np.int64)[None, :]
-        frames = mono[f_idx] * win_fn[None, :]
-        pw = (np.abs(np.fft.rfft(frames, axis=1)) ** 2).astype(np.float64)
-        psd = np.mean(pw[:, lo_bin:hi_bin], axis=0)
+        frames = sliding_window_view(mono, n_fft)[starts] * win_fn[None, :]
+        spec = _rfft_f32(frames)
+        pw_slice = spec[:, lo_bin:hi_bin]
+        pw = (pw_slice.real.astype(np.float64) ** 2) + (pw_slice.imag.astype(np.float64) ** 2)
+        psd = np.mean(pw, axis=0)
         mean_pw = float(np.mean(psd))
         if mean_pw > 1e-10:
             geo = float(np.exp(np.mean(np.log(psd + 1e-12))))
@@ -384,3 +449,95 @@ def _fp_pigeonhole_keys(fp_int: int) -> tuple[tuple[int, int], ...]:
         (3, (fp_int >> 12) & 0x1FFF),
         (4, fp_int & 0xFFF),
     )
+
+
+def scan_tar_entries_chunk_worker(
+    args: tuple[str, list[tuple[str, int, int, bool]], dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Spawn-safe worker: decode & DSP-audit a chunk of uncompressed `.tar` members via `os.pread`."""
+    import soundfile as sf
+
+    shard_path_str, entries, cfg_dict = args
+    cfg = AudioHygieneConfig(**cfg_dict)
+    shard_name = Path(shard_path_str).name
+    records: list[dict[str, Any]] = []
+    fd = os.open(shard_path_str, os.O_RDONLY)
+    try:
+        for stem, offset_data, size, is_post_opus in entries:
+            err_msg = ""
+            try:
+                raw = os.pread(fd, size, offset_data)
+                pcm, sr = sf.read(io.BytesIO(raw), dtype="float32", always_2d=True)
+                res = analyze_pcm_dsp(pcm, int(sr), cfg, post_opus=is_post_opus)
+            except Exception as exc:  # noqa: BLE001
+                err_msg = f"{type(exc).__name__}: {exc}"
+                _hygiene_log.warning("DSP decode/audit failed on %s/%s: %s", shard_name, stem, err_msg)
+                res = {"ok": False, "reasons": ["corrupt_or_nonfinite"], "metrics": {}, "fingerprint": ""}
+            records.append(
+                {
+                    "stem": stem,
+                    "shard": shard_name,
+                    "ok": bool(res["ok"]),
+                    "reasons": list(res["reasons"]),
+                    "metrics": res.get("metrics", {}),
+                    "fingerprint": res.get("fingerprint", ""),
+                    "error": err_msg,
+                }
+            )
+    finally:
+        os.close(fd)
+    return records
+
+
+def scan_one_shard_worker(args: tuple[str, dict[str, Any]]) -> dict[str, Any]:
+    """Spawn-safe worker: decode & DSP-audit every audio track inside a single `.tar` shard."""
+    import soundfile as sf
+
+    shard_path_str, cfg_dict = args
+    cfg = AudioHygieneConfig(**cfg_dict)
+    sp = Path(shard_path_str)
+    t0 = time.time()
+    records: list[dict[str, Any]] = []
+    with tarfile.open(sp, "r:*") as tf:
+        for member in tf:
+            if not member.isfile():
+                continue
+            name = Path(member.name)
+            if name.suffix.lower() not in AUDIO_SCAN_EXTS:
+                continue
+            stem = str(name.with_suffix(""))
+            fobj = tf.extractfile(member)
+            if fobj is None:
+                records.append({"stem": stem, "shard": sp.name, "ok": False, "reasons": ["corrupt_or_nonfinite"], "fingerprint": ""})
+                continue
+            raw = fobj.read()
+            err_msg = ""
+            try:
+                pcm, sr = sf.read(io.BytesIO(raw), dtype="float32", always_2d=True)
+                res = analyze_pcm_dsp(
+                    pcm,
+                    int(sr),
+                    cfg,
+                    post_opus=name.suffix.lower() in {".opus", ".ogg"},
+                )
+            except Exception as exc:  # noqa: BLE001
+                err_msg = f"{type(exc).__name__}: {exc}"
+                _hygiene_log.warning("DSP decode/audit failed on %s/%s: %s", sp.name, stem, err_msg)
+                res = {"ok": False, "reasons": ["corrupt_or_nonfinite"], "metrics": {}, "fingerprint": ""}
+            records.append(
+                {
+                    "stem": stem,
+                    "shard": sp.name,
+                    "ok": bool(res["ok"]),
+                    "reasons": list(res["reasons"]),
+                    "metrics": res.get("metrics", {}),
+                    "fingerprint": res.get("fingerprint", ""),
+                    "error": err_msg,
+                }
+            )
+    return {
+        "shard": sp.name,
+        "n_tracks": len(records),
+        "seconds": round(time.time() - t0, 2),
+        "records": records,
+    }

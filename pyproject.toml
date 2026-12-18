@@ -18,7 +18,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=8", "ruff>=0.6"]
+dev = ["pytest>=8", "pytest-xdist>=3.6", "ruff>=0.6"]
 # frozen encoders for local daily upkeep (embedding new previews, text-to-music vibe search)
 encoders = ["muq>=0.1.0", "omar-rq @ git+https://github.com/MTG/omar-rq", "torchaudio>=2.5", "torchvision>=0.20"]
 # optional yt-dlp python package (eigenrhythm also uses system `yt-dlp` on PATH automatically)
@@ -60,7 +60,11 @@ url = "https://download.pytorch.org/whl/cpu"
 explicit = true
 
 [tool.pytest.ini_options]
+pythonpath = ["src", "."]
 testpaths = ["tests"]
+markers = [
+    "slow: genuinely multi-minute full-width CPU stress or roofline tests",
+]
 
 [tool.ruff]
 line-length = 110

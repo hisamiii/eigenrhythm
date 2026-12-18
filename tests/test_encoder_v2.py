@@ -958,12 +958,13 @@ def test_v22_end_to_end_pipeline_and_colab_namespace_isolation(tmp_path: Path):
 def test_v22_stage1_compile_friendly_zero_graph_breaks():
     """Verify new Stage-1 loudness/EQ aug and v2.2 model forward have zero dynamo graph breaks."""
     cfg = _tiny_v22_cfg()
+    cfg.n_layers = 2
     model = EncoderV2Base(cfg).train()
     model.set_drop_ratio(0.0)
     aug = Stage1LoudnessEQAugment(Stage1LoudnessEQAugConfig()).train()
 
-    feats = torch.randn(4, 240, 144)
-    aux = torch.randn(4, 144, 4)
+    feats = torch.randn(2, 240, 144)
+    aux = torch.randn(2, 144, 4)
 
     def _aug_only(f: torch.Tensor, a: torch.Tensor):
         f2, a2, _t, _m = aug(f, a, None)
@@ -987,7 +988,7 @@ def test_v22_stage1_compile_friendly_zero_graph_breaks():
     ).train()
     spec_aug = FeatureSpecAugment().train()
     s1_mod = Stage1ForwardLossModule(model, crit1, input_aug=aug, spec_aug=spec_aug)
-    tgts = _make_targets(cfg, 4, seed=19)
+    tgts = _make_targets(cfg, 2, seed=19)
     torch._dynamo.reset()
 
     def _s1_fused(f: torch.Tensor, a: torch.Tensor, t: dict[str, torch.Tensor]):
@@ -1003,10 +1004,10 @@ def test_v22_stage1_compile_friendly_zero_graph_breaks():
     crit2 = EncoderV2Stage2Loss().train()
     s2_mod = Stage2CachedForwardLossModule(model, crit2)
     frozen_a = model.extract_frozen_cf_inputs(feats, aux)
-    frozen_b = model.extract_frozen_cf_inputs(torch.randn(4, 240, 144), torch.randn(4, 144, 4))
-    pw = torch.ones(4)
-    art_a = torch.arange(4)
-    art_b = torch.arange(4, 8)
+    frozen_b = model.extract_frozen_cf_inputs(torch.randn(2, 240, 144), torch.randn(2, 144, 4))
+    pw = torch.ones(2)
+    art_a = torch.arange(2)
+    art_b = torch.arange(2, 4)
     torch._dynamo.reset()
 
     def _s2_fused(fa, fb, w, aa, ab):

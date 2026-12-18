@@ -65,15 +65,19 @@ from w3_train_worker import (
 
 def _tiny_wide_cfg(*, drop_ratio: float = 0.4667, grad_checkpoint: bool = False) -> EncoderV2BaseConfig:
     cfg = EncoderV2BaseConfig.from_preset("v2.3-w4-wide")
-    cfg.n_layers = 2
+    cfg.n_layers = 1
     cfg.n_early_layers = 0
-    cfg.d_model = 128
-    cfg.n_heads = 4
+    cfg.d_model = 64
+    cfg.n_heads = 2
     cfg.n_kv_heads = 2
-    cfg.ffn_dim = 256
-    cfg.early_ffn_dim = 256
-    cfg.stem_ffn_dim = 256
+    cfg.ffn_dim = 128
+    cfg.early_ffn_dim = 128
+    cfg.stem_ffn_dim = 128
     cfg.readout_heads = 2
+    cfg.cf_side_adapter_layers = 1
+    cfg.cf_side_adapter_dim = 32
+    cfg.cf_side_adapter_ffn_dim = 64
+    cfg.cf_side_adapter_fusion_dim = 64
     cfg.grad_checkpoint = bool(grad_checkpoint)
     cfg.mxu_align_tokens = 128
     cfg.drop_ratio = float(drop_ratio)
@@ -138,7 +142,7 @@ def test_single_graph_stage1_parity_vs_eager_grad_accum() -> None:
 
     ga = 3
     loss_scale = 1.0 / float(ga)
-    batches = [build_synthetic_stage1_batch(2, torch.device("cpu"), seed=50 + i) for i in range(ga)]
+    batches = [build_synthetic_stage1_batch(2, torch.device("cpu"), t_frames=144, seed=50 + i) for i in range(ga)]
 
     # Reference eager accumulation
     ref_loss_sum = 0.0
@@ -187,7 +191,7 @@ def test_single_graph_nan_inf_fail_closed_and_grad_ckpt_guard() -> None:
     pb = CompiledPostBackwardStep(opt, m, ema=ema, grad_clip=1.0, skip_ema_prefixes=("cf_branch.",), compile_backend=None)
     sg = CompiledSingleGraphStage1Step(fwd, pb, amp_dtype=None, compile_backend=None)
 
-    f0, a0, t0 = build_synthetic_stage1_batch(2, torch.device("cpu"), seed=11)
+    f0, a0, t0 = build_synthetic_stage1_batch(2, torch.device("cpu"), t_frames=144, seed=11)
 
     # 1. Warm step to populate finite optimizer & EMA state
     sg.run_microbatch(feats=f0, aux_stats=a0, targets=t0, is_first=True, loss_scale=1.0)
