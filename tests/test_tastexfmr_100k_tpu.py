@@ -1833,5 +1833,357 @@ def test_index_only_dataset_pickle_size_and_num_workers_dataloader(tmp_path: Pat
         assert torch.equal(b2["pos_mask"], b0["pos_mask"])
 
 
+# ---------------------------------------------------------------------------
+# `#616` TorchTPU Compiled SDPA Masked-Dropout NaN Fix Regression & Mutant Tests
+# ---------------------------------------------------------------------------
+
+
+def _make_sdpa_test_batch(
+    cfg: TasteXfmrConfig,
+    *,
+    B: int = 2,
+    T: int = 4,
+    C: int = 6,
+    completion_ratio: torch.Tensor | None = None,
+    hist_mask: torch.Tensor | None = None,
+    seed: int = 616,
+) -> dict[str, object]:
+    gen = torch.Generator().manual_seed(seed)
+
+    def _randn(*shape: int) -> torch.Tensor:
+        return torch.randn(shape, generator=gen) * 0.1
+
+    def _rand(*shape: int) -> torch.Tensor:
+        return torch.rand(shape, generator=gen)
+
+    K = int(cfg.temporal_k)
+    hist_audio = TrackAudioFeatures(
+        stream_compact=_randn(B, T, cfg.n_streams, K, cfg.compact_dim),
+        trajectory=_randn(B, T, cfg.trajectory_dim),
+        dynamics_16=_randn(B, T, cfg.dynamics_dim),
+        stem_active=_rand(B, T, K, cfg.n_stems_gate),
+        global_acoustic=_randn(B, T, cfg.global_acoustic_dim) if cfg.global_acoustic_dim > 0 else None,
+        acoustic_mrl_emb=_randn(B, T, cfg.acoustic_mrl_dim) if cfg.acoustic_mrl_dim > 0 else None,
+        cf_emb=_randn(B, T, cfg.cf_dim) if cfg.cf_dim > 0 else None,
+    )
+    cand_audio = TrackAudioFeatures(
+        stream_compact=_randn(B, C, cfg.n_streams, K, cfg.compact_dim),
+        trajectory=_randn(B, C, cfg.trajectory_dim),
+        dynamics_16=_randn(B, C, cfg.dynamics_dim),
+        stem_active=_rand(B, C, K, cfg.n_stems_gate),
+        global_acoustic=_randn(B, C, cfg.global_acoustic_dim) if cfg.global_acoustic_dim > 0 else None,
+        acoustic_mrl_emb=_randn(B, C, cfg.acoustic_mrl_dim) if cfg.acoustic_mrl_dim > 0 else None,
+        cf_emb=_randn(B, C, cfg.cf_dim) if cfg.cf_dim > 0 else None,
+    )
+    comp = completion_ratio if completion_ratio is not None else torch.ones(B, T, dtype=torch.float32)
+    hmask = hist_mask if hist_mask is not None else torch.ones(B, T, dtype=torch.bool)
+    hist_eng = ImplicitEngagement(
+        completion_ratio=comp,
+        play_count=torch.ones(B, T, dtype=torch.float32),
+        recency_sec=torch.full((B, T), 120.0, dtype=torch.float32),
+        delta_prev_sec=torch.full((B, T), 60.0, dtype=torch.float32),
+        session_boundary=torch.zeros(B, T, dtype=torch.float32),
+    )
+    pos_mask = torch.zeros(B, C, dtype=torch.bool)
+    pos_mask[:, 0] = True
+    return {
+        "hist_audio": hist_audio,
+        "cand_audio": cand_audio,
+        "hist_engagement": hist_eng,
+        "hist_mask": hmask,
+        "pos_mask": pos_mask,
+        "cand_valid_mask": torch.ones(B, C, dtype=torch.bool),
+    }
+
+
+def test_tpu_sdpa_masked_dropout_disabled_and_main_blocks_preserved(monkeypatch: pytest.MonkeyPatch):
+    """`#616`: masked cross-attention SDPA forces dropout_p=0.0 while T>1 causal history blocks keep dropout>0."""
+    import torch.nn.functional as F
+
+    from eigenrhythm.taste_xfmr.model import CausalDiffV2Attention, CrossDiffV2Attention
+
+    torch.manual_seed(616)
+    cfg = TasteXfmrConfig.with_v22_heads("tiny", include_cf=True, dropout=0.1, cf_dropout_prob=0.0)
+    model = UserTasteTransformer(cfg)
+    model.train()
+
+    # Post-projection out_drop remains configured at 0.1 (only masked SDPA dropout_p is 0.0).
+    for blk in model.skip_veto_head.cross_blocks:
+        assert blk.cross_attn.out_drop.p == pytest.approx(0.1)
+    for blk in model.pos_cross_blocks:
+        assert blk.cross_attn.out_drop.p == pytest.approx(0.1)
+
+    orig_sdpa = F.scaled_dot_product_attention
+    sdpa_records: list[dict[str, object]] = []
+
+    def _spy_sdpa(q, k, v, attn_mask=None, dropout_p=0.0, is_causal=False, **kwargs):
+        sdpa_records.append(
+            {
+                "q_len": int(q.shape[-2]),
+                "k_len": int(k.shape[-2]),
+                "has_mask": attn_mask is not None,
+                "mask_dtype": attn_mask.dtype if attn_mask is not None else None,
+                "dropout_p": float(dropout_p),
+                "is_causal": bool(is_causal),
+            }
+        )
+        return orig_sdpa(q, k, v, attn_mask=attn_mask, dropout_p=dropout_p, is_causal=is_causal, **kwargs)
+
+    monkeypatch.setattr(F, "scaled_dot_product_attention", _spy_sdpa)
+
+    B, T, C = 2, 5, 6
+    batch_no_skips = _make_sdpa_test_batch(cfg, B=B, T=T, C=C, seed=616)
+    _ = model(
+        batch_no_skips["hist_audio"],
+        batch_no_skips["hist_engagement"],
+        batch_no_skips["hist_mask"],
+        cand_audio=batch_no_skips["cand_audio"],
+    )
+
+    # Expect 2 SDPA calls per block (DIFF V2 q1/q2):
+    # - history_blocks: n_layers * 2 with q_len=T, k_len=T, dropout_p=0.1
+    # - pos_cross_blocks: n_pos_cross_layers * 2 with q_len=n_pos_queries, k_len=T, dropout_p=0.0
+    # - skip_veto_head.cross_blocks: n_neg_cross_layers * 2 with q_len=n_neg_queries, k_len=T*K, dropout_p=0.0
+    hist_calls = [r for r in sdpa_records if r["q_len"] == T and r["k_len"] == T]
+    pos_calls = [r for r in sdpa_records if r["q_len"] == cfg.n_pos_queries and r["k_len"] == T]
+    skip_calls = [r for r in sdpa_records if r["q_len"] == cfg.n_neg_queries and r["k_len"] == T * cfg.temporal_k]
+
+    assert len(hist_calls) == cfg.n_layers * 2
+    assert len(pos_calls) == cfg.n_pos_cross_layers * 2
+    assert len(skip_calls) == cfg.n_neg_cross_layers * 2
+    assert all(r["dropout_p"] == pytest.approx(0.1) for r in hist_calls)
+    assert all(r["dropout_p"] == 0.0 for r in pos_calls)
+    assert all(r["dropout_p"] == 0.0 for r in skip_calls)
+
+    # Direct CrossDiffV2Attention contract: unmasked S>1 keeps dropout, masked or S==1 forces 0.0.
+    cross = CrossDiffV2Attention(d_model=64, n_heads=4, dropout=0.1).train()
+    q = torch.randn(2, 3, 64)
+    kv_multi = torch.randn(2, 5, 64)
+    kv_single = torch.randn(2, 1, 64)
+    kv_mask = torch.tensor([[True, False, False, False, False], [False, False, False, False, False]])
+
+    sdpa_records.clear()
+    _ = cross(q, kv_multi, kv_valid_mask=None)
+    assert len(sdpa_records) == 2 and all(r["dropout_p"] == pytest.approx(0.1) for r in sdpa_records)
+
+    sdpa_records.clear()
+    _ = cross(q, kv_multi, kv_valid_mask=kv_mask)
+    assert len(sdpa_records) == 2 and all(r["dropout_p"] == 0.0 for r in sdpa_records)
+
+    sdpa_records.clear()
+    _ = cross(q, kv_single, kv_valid_mask=None)
+    assert len(sdpa_records) == 2 and all(r["dropout_p"] == 0.0 for r in sdpa_records)
+
+    # Direct CausalDiffV2Attention contract: T==1 forces 0.0, T>1 keeps dropout=0.1.
+    causal = CausalDiffV2Attention(d_model=64, n_heads=4, dropout=0.1).train()
+    cos = torch.ones(1, 1, 4, 8)
+    sin = torch.zeros(1, 1, 4, 8)
+
+    sdpa_records.clear()
+    _ = causal(torch.randn(2, 1, 64), cos[:, :, :1, :], sin[:, :, :1, :])
+    assert len(sdpa_records) == 2 and all(r["dropout_p"] == 0.0 for r in sdpa_records)
+
+    sdpa_records.clear()
+    _ = causal(torch.randn(2, 4, 64), cos, sin)
+    assert len(sdpa_records) == 2 and all(r["dropout_p"] == pytest.approx(0.1) for r in sdpa_records)
+
+
+def test_tpu_sdpa_fix_zero_dynamo_breaks_and_eval_state_dict_parity():
+    """`#616`: 0 Dynamo graph breaks with dropout=0.1 on masked skip/history paths and exact eval/state_dict parity."""
+    torch.manual_seed(617)
+    cfg = TasteXfmrConfig.with_v22_heads("tiny", include_cf=True, dropout=0.1, cf_dropout_prob=0.25)
+    model = UserTasteTransformer(cfg)
+    crit = TasteXfmrLoss(TasteLossConfig())
+    step_mod = TasteForwardLossModule(model, crit)
+
+    # 1. Zero Dynamo graph breaks in training mode across has_skips=False, 1-key skip, and L=1 history.
+    B, T, C = 2, 4, 6
+    scenarios = [
+        ("has_skips_false", torch.ones(B, T), torch.ones(B, T, dtype=torch.bool)),
+        ("single_skip_key", torch.tensor([[0.05, 1.0, 1.0, 1.0], [1.0, 1.0, 1.0, 1.0]]), torch.ones(B, T, dtype=torch.bool)),
+        ("single_history_key", torch.ones(B, T), torch.tensor([[1, 0, 0, 0], [1, 0, 0, 0]], dtype=torch.bool)),
+    ]
+    for label, comp, hmask in scenarios:
+        b = _make_sdpa_test_batch(cfg, B=B, T=T, C=C, completion_ratio=comp, hist_mask=hmask, seed=617)
+        ha: TrackAudioFeatures = b["hist_audio"]  # type: ignore[assignment]
+        ca: TrackAudioFeatures = b["cand_audio"]  # type: ignore[assignment]
+        he: ImplicitEngagement = b["hist_engagement"]  # type: ignore[assignment]
+        args = (
+            ha.stream_compact,
+            ha.trajectory,
+            ha.dynamics_16,
+            ha.stem_active,
+            ca.stream_compact,
+            ca.trajectory,
+            ca.dynamics_16,
+            ca.stem_active,
+            he.completion_ratio,
+            he.play_count,
+            he.recency_sec,
+            he.delta_prev_sec,
+            he.session_boundary,
+            b["hist_mask"],
+            b["pos_mask"],
+        )
+        kwargs = dict(
+            cand_valid_mask=b["cand_valid_mask"],
+            hist_global_acoustic=ha.global_acoustic,
+            cand_global_acoustic=ca.global_acoustic,
+            hist_acoustic_mrl_emb=ha.acoustic_mrl_emb,
+            cand_acoustic_mrl_emb=ca.acoustic_mrl_emb,
+            hist_cf_emb=ha.cf_emb,
+            cand_cf_emb=ca.cf_emb,
+        )
+        step_mod.train()
+        torch._dynamo.reset()
+        exp = torch._dynamo.explain(step_mod)(*args, **kwargs)
+        assert exp.graph_break_count == 0, f"{label}: unexpected Dynamo graph breaks: {exp.break_reasons}"
+
+    # 2. Exact state_dict schema & eval() bit-identical output parity (dropout=0.1 vs dropout=0.0 clone).
+    cfg_drop0 = TasteXfmrConfig.with_v22_heads("tiny", include_cf=True, dropout=0.0, cf_dropout_prob=0.0)
+    ref_model = UserTasteTransformer(cfg_drop0)
+    sd_main = model.state_dict()
+    sd_ref = ref_model.state_dict()
+    assert list(sd_main.keys()) == list(sd_ref.keys())
+    for k in sd_main:
+        assert sd_main[k].shape == sd_ref[k].shape
+    ref_model.load_state_dict(sd_main, strict=True)
+
+    model.eval()
+    ref_model.eval()
+    b_eval = _make_sdpa_test_batch(
+        cfg,
+        B=2,
+        T=4,
+        C=6,
+        completion_ratio=torch.tensor([[0.05, 1.0, 1.0, 1.0], [1.0, 1.0, 1.0, 1.0]]),
+        seed=618,
+    )
+    with torch.no_grad():
+        out_main = model(
+            b_eval["hist_audio"],
+            b_eval["hist_engagement"],
+            b_eval["hist_mask"],
+            cand_audio=b_eval["cand_audio"],
+        )
+        out_ref = ref_model(
+            b_eval["hist_audio"],
+            b_eval["hist_engagement"],
+            b_eval["hist_mask"],
+            cand_audio=b_eval["cand_audio"],
+        )
+    assert set(out_main.keys()) == set(out_ref.keys())
+    for k in out_main:
+        if isinstance(out_main[k], torch.Tensor) and out_main[k].is_floating_point():
+            max_abs_diff = float((out_main[k] - out_ref[k]).abs().max().item())
+            assert max_abs_diff == 0.0, f"eval() parity drift on {k}: max_abs_diff={max_abs_diff}"
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_tpu_sdpa_fix_finite_grads_has_skips_false_and_single_key(dtype: torch.dtype):
+    """`#616`: finite gradients across has_skips=False, 1-key skip bank, L=1 history, and T=1 in fp32 & bf16."""
+    torch.manual_seed(619)
+    cfg = TasteXfmrConfig.with_v22_heads("tiny", include_cf=True, dropout=0.1, cf_dropout_prob=0.0)
+    crit = TasteXfmrLoss(TasteLossConfig())
+
+    cases = [
+        ("has_skips_false", 4, torch.ones(2, 4), torch.ones(2, 4, dtype=torch.bool)),
+        ("single_skip_key", 4, torch.tensor([[0.05, 1.0, 1.0, 1.0], [1.0, 1.0, 1.0, 1.0]]), torch.ones(2, 4, dtype=torch.bool)),
+        ("single_valid_history", 4, torch.ones(2, 4), torch.tensor([[1, 0, 0, 0], [1, 0, 0, 0]], dtype=torch.bool)),
+        ("degenerate_T1", 1, torch.ones(2, 1), torch.ones(2, 1, dtype=torch.bool)),
+    ]
+
+    for label, T, comp, hmask in cases:
+        model = UserTasteTransformer(cfg).train()
+        b = _make_sdpa_test_batch(cfg, B=2, T=T, C=6, completion_ratio=comp, hist_mask=hmask, seed=620 + T)
+        model.zero_grad(set_to_none=True)
+        with torch.amp.autocast(device_type="cpu", dtype=torch.bfloat16, enabled=(dtype == torch.bfloat16)):
+            out = model(
+                b["hist_audio"],
+                b["hist_engagement"],
+                b["hist_mask"],
+                cand_audio=b["cand_audio"],
+            )
+            loss, _ = crit(out, b["pos_mask"], cand_valid_mask=b["cand_valid_mask"], return_metrics=False)
+        assert torch.isfinite(loss), f"{label} ({dtype}): non-finite loss {loss}"
+        loss.backward()
+
+        nonzero_grads = 0
+        for name, p in model.named_parameters():
+            if not p.requires_grad:
+                continue
+            if p.grad is not None:
+                assert torch.isfinite(p.grad).all(), f"{label} ({dtype}): non-finite grad on {name}"
+                if float(p.grad.abs().max().item()) > 0.0:
+                    nonzero_grads += 1
+        assert nonzero_grads > 0, f"{label} ({dtype}): dead-grad mutant triggered (zero nonzero grads)"
+
+
+def test_train_nan_check_every_catches_finite_loss_nan_grad_before_opt_step(tmp_path: Path):
+    """`#616` mutant: finite loss + NaN backward grad on a non-log step fails closed BEFORE opt.step()."""
+    from eigenrhythm.taste_xfmr.train import TasteTrainConfig, train_taste_xfmr
+
+    torch.manual_seed(621)
+    mcfg = TasteXfmrConfig.with_v22_heads("tiny", include_cf=True, dropout=0.1, cf_dropout_prob=0.0)
+    model = UserTasteTransformer(mcfg)
+    tcfg = TasteTrainConfig(
+        preset="tiny",
+        batch_size=2,
+        hist_len=4,
+        n_candidates=6,
+        steps=5,
+        warmup_steps=1,
+        grad_clip=1.0,
+        use_bf16=False,
+        use_compile=False,
+        log_every=50,
+        nan_check_every=2,
+        eval_every=0,
+        ckpt_every=0,
+        push_hf=False,
+    )
+
+    step_counter = {"n": 0}
+
+    class _CleanBatchLoader:
+        dataset = object()
+
+        def __iter__(self):
+            for i in range(1, 10):
+                yield _make_sdpa_test_batch(mcfg, B=2, T=4, C=6, seed=700 + i)
+
+    # Simulate live V6E1 step 509: finite forward loss, NaN grad injected on non-log step 3
+    # (which is the nan_check_every=2 flush boundary after step 1's log flush).
+    target_param = next(model.audio_tokenizer.parameters())
+
+    def _inject_nan_grad(grad: torch.Tensor) -> torch.Tensor:
+        step_counter["n"] += 1
+        if step_counter["n"] == 3:
+            poisoned = grad.clone()
+            poisoned.view(-1)[0] = float("nan")
+            return poisoned
+        return grad
+
+    hook = target_param.register_hook(_inject_nan_grad)
+    try:
+        with pytest.raises(RuntimeError, match=r"Fail-closed NaN/Inf guard triggered at step 3:.*grad_norm"):
+            train_taste_xfmr(
+                model,
+                _CleanBatchLoader(),  # type: ignore[arg-type]
+                val_loader=None,
+                tcfg=tcfg,
+                work_dir=tmp_path / "nan_grad_guard",
+                device="cpu",
+                run_preflight=False,
+            )
+    finally:
+        hook.remove()
+
+    # Weights MUST remain 100% finite because _flush_finite_check aborted BEFORE opt.step()!
+    for name, p in model.named_parameters():
+        assert torch.isfinite(p).all(), f"opt.step() poisoned parameter {name} despite NaN guard"
+
+
+
 
 

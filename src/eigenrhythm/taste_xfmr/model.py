@@ -586,7 +586,9 @@ class CausalDiffV2Attention(nn.Module):
         v = self._expand_kv(v)
 
         lam = torch.sigmoid(self.lambda_proj(x)).transpose(1, 2).unsqueeze(-1)  # (B, H, T, 1)
-        drop_p = self.dropout if self.training else 0.0
+        # Keep configured SDPA dropout on normal T > 1 history blocks (verified 0/100 NaN steps on
+        # live V6E1); disable only for degenerate T <= 1 sequences where every row has 1 key.
+        drop_p = self.dropout if (self.training and T > 1) else 0.0
 
         attn_mask = self._build_causal_mask(B, T, valid_mask, x.device)
         if attn_mask is None:
@@ -699,7 +701,13 @@ class CrossDiffV2Attention(nn.Module):
         elif kv_bias is not None:
             attn_mask = kv_bias.to(device=q_in.device, dtype=q1.dtype)
 
-        drop_p = self.dropout if self.training else 0.0
+        # Disable SDPA attention dropout whenever a key validity mask is supplied (or S <= 1):
+        # under TorchTPU compiled FLASH_ATTENTION (bf16), dropout_p > 0 with a sparse or
+        # 1-active-key mask (e.g. SkipVetoHead has_skips=False fallback or L=1 history) triggers
+        # NaN backward gradients. Checking `kv_valid_mask is None and S > 1` is static for
+        # torch.compile (zero Dynamo graph breaks or device syncs), preserves eval() and
+        # state_dict() bit-for-bit, and keeps post-projection `self.out_drop` regularization.
+        drop_p = self.dropout if (self.training and kv_valid_mask is None and S > 1) else 0.0
         o1 = F.scaled_dot_product_attention(q1, k1, v, attn_mask=attn_mask, dropout_p=drop_p, is_causal=False)
         o2 = F.scaled_dot_product_attention(q2, k2, v, attn_mask=attn_mask, dropout_p=drop_p, is_causal=False)
         out = (o1 - lam * o2).transpose(1, 2).reshape(B, Q, D)

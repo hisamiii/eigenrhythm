@@ -3103,18 +3103,29 @@ def train_taste_xfmr(
 
     amp_ctx_factory = lambda: _amp_autocast_ctx(dev, use_bf16)
     loss_accum_tensor: torch.Tensor | None = None
+    grad_norm_accum_tensor: torch.Tensor | None = None
     loss_accum_count = 0
 
     def _flush_finite_check(cur_step: int) -> None:
-        nonlocal loss_accum_tensor, loss_accum_count
-        if loss_accum_tensor is not None:
+        nonlocal loss_accum_tensor, grad_norm_accum_tensor, loss_accum_count
+        if loss_accum_tensor is not None or grad_norm_accum_tensor is not None:
+            finite_t: torch.Tensor | None = None
+            if loss_accum_tensor is not None:
+                finite_t = torch.isfinite(loss_accum_tensor)
+            if grad_norm_accum_tensor is not None:
+                gn_ok = torch.isfinite(grad_norm_accum_tensor)
+                finite_t = gn_ok if finite_t is None else (finite_t & gn_ok)
+            assert finite_t is not None
             _device_sync(dev)
-            ok = bool(torch.isfinite(loss_accum_tensor).item())
+            ok = bool(finite_t.item())
             if not ok:
+                opt.zero_grad(set_to_none=True)
                 raise RuntimeError(
-                    f"Fail-closed NaN/Inf guard triggered at step {cur_step}: accumulated loss is non-finite"
+                    f"Fail-closed NaN/Inf guard triggered at step {cur_step}: "
+                    "accumulated loss or grad_norm is non-finite"
                 )
             loss_accum_tensor = None
+            grad_norm_accum_tensor = None
             loss_accum_count = 0
 
     for step in range(start_step + 1, int(cfg.steps) + 1):
@@ -3174,6 +3185,16 @@ def train_taste_xfmr(
                 foreach=(dev.type == "cuda"),
             )
 
+        if step_loss_tensor is not None:
+            loss_f = step_loss_tensor.float()
+            loss_accum_tensor = loss_f if loss_accum_tensor is None else (loss_accum_tensor + loss_f)
+            loss_accum_count += 1
+        if grad_norm_t is not None:
+            gn_f = grad_norm_t.detach().float()
+            grad_norm_accum_tensor = (
+                gn_f if grad_norm_accum_tensor is None else (grad_norm_accum_tensor + gn_f)
+            )
+
         if is_log_step:
             lv = float(step_metrics.get("loss_total", float("nan")))
             gn = float(grad_norm_t.detach().item()) if grad_norm_t is not None else 0.0
@@ -3184,17 +3205,14 @@ def train_taste_xfmr(
                 )
             step_metrics["grad_norm"] = gn
 
+        # Flush deferred on-device loss + grad_norm finiteness check BEFORE opt.step() on
+        # nan_check_every / log / eval / ckpt boundaries (zero per-step .item() syncs on TPU).
+        if (loss_accum_count >= nan_check_every) or is_log_step or is_eval_step or is_ckpt_step:
+            _flush_finite_check(step)
+
         opt.step()
         sched.step()
         ema.update(model)
-
-        if step_loss_tensor is not None:
-            loss_accum_tensor = (
-                step_loss_tensor if loss_accum_tensor is None else (loss_accum_tensor + step_loss_tensor)
-            )
-            loss_accum_count += 1
-        if (loss_accum_count >= nan_check_every) or is_log_step or is_eval_step or is_ckpt_step:
-            _flush_finite_check(step)
 
         if is_log_step:
             step_metrics["step"] = float(step)
