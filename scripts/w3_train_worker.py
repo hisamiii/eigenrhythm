@@ -86,13 +86,16 @@ from eigenrhythm.encoder_v2.distill import (
     EncoderV2Stage2Loss,
     FeatureSpecAugment,
     SpecAugmentConfig,
+    Stage1AcousticAnchorRef,
     Stage1ForwardLossModule,
     Stage1LoudnessEQAugConfig,
     Stage1LoudnessEQAugment,
     Stage2CachedForwardLossModule,
+    Stage2UnfrozenForwardLossModule,
     TeacherZCAWhitener,
     UnwrappedModelEMA,
     build_cosine_scheduler,
+    build_stage1_anchor_reference,
     build_v2_adamw,
     build_wsd_scheduler,
     compute_active_drop_ratio,
@@ -102,6 +105,13 @@ from eigenrhythm.encoder_v2.distill import (
     stage1_v2_train_step,
     stage2_v2_cached_train_step,
     stage2_v2_train_step,
+)
+from eigenrhythm.encoder_v2.hard_neg_miner import (
+    HardNegativeTable,
+    WidePairTable,
+    load_wide_stage2_pairs,
+    mine_teacher_hard_negatives,
+    verify_hard_negative_table,
 )
 from eigenrhythm.encoder_v2.model import (
     EncoderV2Base,
@@ -2213,6 +2223,8 @@ class AlignedStage2CFDataset:
         *,
         surgical_npz_path: str | Path | None = None,
         stage2_cf_targets_path: str | Path | None = None,
+        wide_pairs_path: str | Path | None = None,
+        wide_pair_pop_temp: float = 0.75,
         blocked_orig_ids: set[int] | None = None,
         source_weights: dict[int, float] | None = None,
         track_debias_alpha: float = 0.5,
@@ -2400,12 +2412,47 @@ class AlignedStage2CFDataset:
                         a_ptr, a_idx, a_cnt, a_src, allowed_arts
                     )
 
-        if not self.aligned_user_items and self.base_pairs is None:
-            raise Stage2AlignmentError("AlignedStage2CFDataset has neither aligned surgical users nor base_pairs")
+        self.wide_pairs: WidePairTable | None = None
+        if wide_pairs_path is not None:
+            self.wide_pairs = load_wide_stage2_pairs(
+                wide_pairs_path,
+                orig_to_local=self.orig_to_local,
+                n_tracks=self.n_tracks,
+                local_artist_id=self.local_artist_id,
+                blocked_orig_ids=self.blocked_orig_ids,
+                exclude_same_artist_pos=self.exclude_same_artist_pos,
+                pop_temp=float(wide_pair_pop_temp),
+            )
+
+        if not self.aligned_user_items and self.base_pairs is None and self.wide_pairs is None:
+            raise Stage2AlignmentError(
+                "AlignedStage2CFDataset has neither aligned surgical users, wide_pairs, nor base_pairs"
+            )
 
         self.active_local_indices: set[int] = set(range(self.n_tracks))
         self.active_artist_ids: set[int] = {int(a) for a in self.local_artist_id.tolist()}
         self._rebuild_sampling_tables()
+
+    def collect_co_listen_graph(
+        self,
+    ) -> tuple[np.ndarray | None, tuple[np.ndarray, np.ndarray] | None]:
+        """Collect all positive co-listen edges `(E, 2)` and user-item CSR for hard-negative exclusion."""
+        edge_parts: list[np.ndarray] = []
+        if self.wide_pairs is not None and self.wide_pairs.n_pairs > 0:
+            edge_parts.append(self.wide_pairs.edges_array())
+        if self.base_pairs is not None and len(self.base_pairs) > 0:
+            edge_parts.append(self.base_pairs.astype(np.int64, copy=False))
+        edges = np.concatenate(edge_parts, axis=0) if edge_parts else None
+
+        user_csr: tuple[np.ndarray, np.ndarray] | None = None
+        if self.aligned_user_items:
+            lens = [len(items) for items, _ in self.aligned_user_items]
+            ptr = np.empty(len(lens) + 1, dtype=np.int64)
+            ptr[0] = 0
+            np.cumsum(np.asarray(lens, dtype=np.int64), out=ptr[1:])
+            idx = np.concatenate([items.astype(np.int64, copy=False) for items, _ in self.aligned_user_items])
+            user_csr = (ptr, idx)
+        return edges, user_csr
 
     @staticmethod
     def _filter_artist_csr_to_allowed_artists(
@@ -2698,6 +2745,9 @@ class AlignedStage2CFDataset:
         return la, lb, w, int(self._art_source_ids[s_idx])
 
     def _draw_one_pair_core(self, g: np.random.Generator) -> tuple[int, int, float, int, bool]:
+        if self.wide_pairs is not None and self.wide_pairs.n_pairs > 0:
+            la, lb, w = self.wide_pairs.sample_one(g)
+            return la, lb, w, 0, False
         use_artist = (
             self.artist_pair_prob > 0.0
             and len(self._art_source_ids) > 0
@@ -2919,6 +2969,13 @@ def _make_filtered_stage2_view(
         view.base_pairs = None
         view.base_weights = None
 
+    if base_ds.wide_pairs is not None:
+        view.wide_pairs = base_ds.wide_pairs.filter_to_allowed_locals(
+            allowed_locals, n_tracks=base_ds.n_tracks
+        )
+    else:
+        view.wide_pairs = None
+
     view._rebuild_sampling_tables()
     return view
 
@@ -2985,8 +3042,16 @@ def split_stage2_cf_train_val(
     train_view = _make_filtered_stage2_view(dataset, train_locals, seed=seed)
     val_view = _make_filtered_stage2_view(dataset, val_locals, seed=seed + 777)
 
-    train_has_data = bool(train_view.aligned_user_items) or (train_view.base_pairs is not None and len(train_view.base_pairs) > 0)
-    val_has_data = bool(val_view.aligned_user_items) or (val_view.base_pairs is not None and len(val_view.base_pairs) > 0)
+    train_has_data = (
+        bool(train_view.aligned_user_items)
+        or (train_view.base_pairs is not None and len(train_view.base_pairs) > 0)
+        or (train_view.wide_pairs is not None and train_view.wide_pairs.n_pairs > 0)
+    )
+    val_has_data = (
+        bool(val_view.aligned_user_items)
+        or (val_view.base_pairs is not None and len(val_view.base_pairs) > 0)
+        or (val_view.wide_pairs is not None and val_view.wide_pairs.n_pairs > 0)
+    )
     if not train_has_data or not val_has_data:
         return dataset, None, {
             "enabled": False,
@@ -3734,11 +3799,15 @@ class Stage2AlignedAudioDataset(Dataset):
         n_samples: int = 360_000,
         target_sr: int = 24_000,
         seed: int = 7,
+        hard_neg_table: HardNegativeTable | None = None,
+        hard_neg_k: int = 0,
     ):
         self.cf_dataset = cf_dataset
         self.virtual_length = max(1, int(virtual_length))
         self.n_samples = int(n_samples)
         self.target_sr = int(target_sr)
+        self.hard_neg_table = hard_neg_table
+        self.hard_neg_k = max(0, int(hard_neg_k))
 
         self._fe_feats_path: str | None = None
         self._fe_u8_path: str | None = None
@@ -3918,6 +3987,30 @@ class Stage2AlignedAudioDataset(Dataset):
         if "svd_target_a" in pair:
             out["svd_target_a"] = torch.from_numpy(pair["svd_target_a"])
             out["svd_target_b"] = torch.from_numpy(pair["svd_target_b"])
+        if self.hard_neg_table is not None and self.hard_neg_k > 0:
+            hn_idx, hn_valid = self.hard_neg_table.sample_for_anchor(
+                pair["local_a"], self.hard_neg_k, rng=self._worker_rng
+            )
+            hn_chunks = [
+                self.cf_dataset.local_chunks[ji][
+                    int(self._worker_rng.integers(0, len(self.cf_dataset.local_chunks[ji])))
+                ]
+                for ji in hn_idx.tolist()
+            ]
+            out["hard_neg_indices"] = torch.from_numpy(hn_idx)
+            out["hard_neg_valid"] = torch.from_numpy(hn_valid)
+            if (
+                "feats_a" in out
+                and self._fe_slot_map is not None
+                and all(ch in self._fe_slot_map for ch in hn_chunks)
+            ):
+                fe_list = [self._read_frontend_fp16(ch) for ch in hn_chunks]
+                out["feats_hard_neg"] = torch.stack([p[0] for p in fe_list], dim=0)
+                out["aux_hard_neg"] = torch.stack([p[1] for p in fe_list], dim=0)
+            else:
+                out["wav_hard_neg"] = torch.stack(
+                    [self._read_wav_int16(ch) for ch in hn_chunks], dim=0
+                )
         return out
 
 
@@ -6044,6 +6137,17 @@ class TrainV2Config:
     stage2_hard_neg_weight: float = 2.5
     stage2_falcon_thresh: float = 0.55
     stage2_falcon_z_thresh: float | None = 2.5
+    # ---- `#621` Stage-2 unfrozen top-trunk + Stage-1 EMA anchor + teacher-hard negs + wide pairs ----
+    stage2_unfreeze_blocks: int = 0
+    stage2_lr_decay: float = 0.85
+    stage2_trunk_lr: float | None = None
+    stage2_anchor_weight: float = 0.0
+    stage2_hard_neg_k: int = 0
+    stage2_hard_neg_temp: float = 0.07
+    hard_neg_exclude_same_artist: bool = True
+    stage2_hard_neg_path: str | None = None
+    stage2_pairs_path: str | None = None
+    stage2_pair_pop_temp: float = 0.75
     # Pre-flight hard gate
     preflight_seconds: float = 30.0
     min_mfu_pct: float = 40.0
@@ -6103,6 +6207,20 @@ class TrainV2Config:
             self.tpu = str(self.tpu).strip().upper() or None
             if self.tpu is not None and self.device == "auto":
                 self.device = "tpu"
+        if int(self.stage2_unfreeze_blocks) < -1:
+            raise ValueError(f"stage2_unfreeze_blocks must be >= -1, got {self.stage2_unfreeze_blocks}")
+        if not (0.0 < float(self.stage2_lr_decay) <= 1.0):
+            raise ValueError(f"stage2_lr_decay must be in (0.0, 1.0], got {self.stage2_lr_decay}")
+        if self.stage2_trunk_lr is not None and float(self.stage2_trunk_lr) <= 0.0:
+            raise ValueError(f"stage2_trunk_lr must be > 0, got {self.stage2_trunk_lr}")
+        if float(self.stage2_anchor_weight) < 0.0:
+            raise ValueError(f"stage2_anchor_weight must be >= 0.0, got {self.stage2_anchor_weight}")
+        if int(self.stage2_hard_neg_k) < 0:
+            raise ValueError(f"stage2_hard_neg_k must be >= 0, got {self.stage2_hard_neg_k}")
+        if float(self.stage2_hard_neg_temp) <= 0.0:
+            raise ValueError(f"stage2_hard_neg_temp must be > 0.0, got {self.stage2_hard_neg_temp}")
+        if not (0.0 <= float(self.stage2_pair_pop_temp) <= 1.0):
+            raise ValueError(f"stage2_pair_pop_temp must be in [0.0, 1.0], got {self.stage2_pair_pop_temp}")
 
     @classmethod
     def v22_defaults(cls, **overrides: Any) -> TrainV2Config:
@@ -6189,6 +6307,77 @@ def verify_stage2_acoustic_invariance(
                 f"Stage-2 non-forgetting invariant VIOLATED on {k!r}: max_abs_diff={diff} != 0.0"
             )
     return diffs
+
+
+def measure_stage2_acoustic_drift(
+    model: EncoderV2Base,
+    before_outputs: dict[str, torch.Tensor],
+    feats: torch.Tensor,
+    aux_stats: torch.Tensor,
+) -> dict[str, float]:
+    """Measure finite acoustic head drift after unfrozen-trunk Stage-2 training (fail-closed on NaN/Inf)."""
+    acoustic_keys = [
+        "stream_compact",
+        "stem_active",
+        "mulan_emb",
+        "clap2_emb",
+        "mert_emb",
+        "dynamics_16",
+        "trajectory",
+    ]
+    if "acoustic_mrl_emb" in before_outputs:
+        acoustic_keys.append("acoustic_mrl_emb")
+    raw = getattr(model, "_orig_mod", model)
+    was_train = raw.training
+    raw.eval()
+    with torch.no_grad():
+        after = raw.forward_features(feats, aux_stats, return_teacher=False)
+    if was_train:
+        raw.train()
+    diffs: dict[str, float] = {}
+    for k in acoustic_keys:
+        a_f = after[k].float()
+        if not bool(torch.isfinite(a_f).all().item()):
+            raise RuntimeError(f"Non-finite output detected on acoustic head {k!r} after Stage-2!")
+        diffs[k] = float((a_f - before_outputs[k].float()).abs().max().item())
+    return diffs
+
+
+@torch.no_grad()
+def extract_stage1_catalog_embeddings_for_mining(
+    model: EncoderV2Base,
+    s2_ds: AlignedStage2CFDataset,
+    s2_opus: ShmOpusCache | TarAudioOffsetIndex | DiskPcmMmapCache | DiskFrontendMmapCache,
+    *,
+    device: torch.device,
+    batch_size: int = 64,
+    n_samples: int = 360_000,
+    amp_dtype: torch.dtype | None = None,
+) -> dict[str, np.ndarray]:
+    """Extract Stage-1 acoustic embeddings across `s2_ds` tracks for teacher-hard negative mining."""
+    raw = getattr(model, "_orig_mod", model)
+    was_train = raw.training
+    raw.eval()
+    dev_type = amp_device_type(device)
+    use_amp = amp_dtype is not None and dev_type in ("cuda", "tpu", "xla")
+    chunks = [s2_ds.local_chunks[i][0] for i in range(s2_ds.n_tracks)]
+    bs = max(1, int(batch_size))
+    out_lists: dict[str, list[np.ndarray]] = {}
+    try:
+        for start in range(0, len(chunks), bs):
+            end = min(len(chunks), start + bs)
+            f_b, a_b = _read_stage2_chunk_frontend_batch(
+                chunks[start:end], s2_opus, raw, device=device, n_samples=n_samples
+            )
+            with torch.amp.autocast(device_type=dev_type, dtype=amp_dtype or torch.bfloat16, enabled=use_amp):
+                pred = raw.forward_features(f_b, a_b, return_teacher=False, include_cf=False)
+            for key in ("mulan_emb", "clap2_emb", "mert_emb", "acoustic_mrl_emb"):
+                if key in pred:
+                    out_lists.setdefault(key, []).append(pred[key].detach().float().cpu().numpy())
+    finally:
+        if was_train:
+            raw.train()
+    return {k: np.concatenate(vs, axis=0) for k, vs in out_lists.items()}
 
 
 SCALING_MODEL_PRESETS: dict[str, dict[str, int | str]] = {
@@ -8359,6 +8548,8 @@ def run_production_training(
                     s2_files["bench_manifest"],
                     surgical_npz_path=s2_files["surgical_npz"],
                     stage2_cf_targets_path=s2_files["stage2_cf_targets"],
+                    wide_pairs_path=tcfg.stage2_pairs_path,
+                    wide_pair_pop_temp=float(tcfg.stage2_pair_pop_temp),
                     source_weights=tcfg.stage2_source_weights,
                     track_debias_alpha=tcfg.stage2_track_debias_alpha,
                     exclude_same_artist_pos=tcfg.stage2_exclude_same_artist_pos,
@@ -8494,13 +8685,130 @@ def run_production_training(
                     for k, v in model.forward_features(f_probe, a_probe, return_teacher=False).items()
                 }
 
-            model.enter_stage2_frozen_trunk()
+            amp_dt = torch.bfloat16 if device.type in ("cuda", "tpu", "xla") else None
+            unfreeze_n = int(tcfg.stage2_unfreeze_blocks)
+            hard_neg_k = int(tcfg.stage2_hard_neg_k)
+            use_frozen_cache_eff = (
+                bool(tcfg.stage2_use_frozen_cache) and (unfreeze_n == 0) and (hard_neg_k == 0)
+            )
+            if bool(tcfg.stage2_use_frozen_cache) and not use_frozen_cache_eff:
+                log.info(
+                    "STAGE2: disabling frozen trunk cache because stage2_unfreeze_blocks=%d / stage2_hard_neg_k=%d",
+                    unfreeze_n,
+                    hard_neg_k,
+                )
+
+            # Optional strictly disjoint held-out Stage-2 CF validation split (artist-disjoint & track-disjoint)
+            s2_train_ds = s2_ds
+            s2_val_ds: AlignedStage2CFDataset | None = None
+            if float(tcfg.stage2_val_frac) > 0.0:
+                s2_train_ds, s2_val_ds, stage2_split_info = split_stage2_cf_train_val(
+                    s2_ds, val_frac=float(tcfg.stage2_val_frac), seed=int(tcfg.seed)
+                )
+                log.info("STAGE2 CF SPLIT: %s", stage2_split_info)
+
+            # Build frozen Stage-1 EMA anchor reference BEFORE unfreezing trunk
+            anchor_ref: Stage1AcousticAnchorRef | None = None
+            if float(tcfg.stage2_anchor_weight) > 0.0 and unfreeze_n != 0:
+                anchor_ref = build_stage1_anchor_reference(model, dtype=amp_dt)
+                log.info(
+                    "STAGE2 ANCHOR: built frozen Stage-1 EMA reference (weight=%.3f, dtype=%s)",
+                    float(tcfg.stage2_anchor_weight),
+                    str(amp_dt or torch.float32),
+                )
+
+            # Load or mine teacher-hard negatives BEFORE unfreezing (zero leakage: block held-out val tracks!)
+            hard_neg_table: HardNegativeTable | None = None
+            if hard_neg_k > 0:
+                val_blocked_mask = np.zeros(s2_ds.n_tracks, dtype=bool)
+                if s2_val_ds is not None:
+                    for vi in s2_val_ds.active_local_indices:
+                        val_blocked_mask[int(vi)] = True
+                if tcfg.stage2_hard_neg_path:
+                    hard_neg_table = HardNegativeTable.load_npz(
+                        tcfg.stage2_hard_neg_path,
+                        expected_orig_ids=s2_ds.local_to_orig,
+                        blocked_orig_ids=s2_ds.blocked_orig_ids,
+                    )
+                    if bool(val_blocked_mask.any()):
+                        # Mask any pre-mined references pointing into held-out val tracks
+                        val_targets = val_blocked_mask[np.clip(hard_neg_table.indices, 0, s2_ds.n_tracks - 1)]
+                        hard_neg_table.valid &= ~val_targets
+                        hard_neg_table.valid[val_blocked_mask, :] = False
+                        hard_neg_table.indices[~hard_neg_table.valid] = -1
+                else:
+                    s1_embs = extract_stage1_catalog_embeddings_for_mining(
+                        model,
+                        s2_ds,
+                        s2_opus,
+                        device=device,
+                        batch_size=min(max(B, 64), max(1, s2_ds.n_tracks)),
+                        n_samples=n_samples,
+                        amp_dtype=amp_dt,
+                    )
+                    co_edges, co_csr = s2_ds.collect_co_listen_graph()
+                    mine_k = max(hard_neg_k, min(16, max(hard_neg_k, hard_neg_k * 2)))
+                    hard_neg_table = mine_teacher_hard_negatives(
+                        s1_embs,
+                        top_k=mine_k,
+                        co_listen_edges=co_edges,
+                        user_item_csr=co_csr,
+                        extra_exclude_adj=s2_ds.dup_adj,
+                        artist_ids=s2_ds.local_artist_id,
+                        exclude_same_artist=bool(tcfg.hard_neg_exclude_same_artist),
+                        blocked_mask=val_blocked_mask,
+                        blocked_orig_ids=s2_ds.blocked_orig_ids,
+                        orig_ids=s2_ds.local_to_orig,
+                    )
+                    verify_hard_negative_table(
+                        hard_neg_table,
+                        co_listen_edges=co_edges,
+                        user_item_csr=co_csr,
+                        extra_exclude_adj=s2_ds.dup_adj,
+                        artist_ids=s2_ds.local_artist_id,
+                        exclude_same_artist=bool(tcfg.hard_neg_exclude_same_artist),
+                        blocked_mask=val_blocked_mask,
+                        blocked_orig_ids=s2_ds.blocked_orig_ids,
+                        orig_ids=s2_ds.local_to_orig,
+                    )
+                log.info(
+                    "STAGE2 HARD NEGATIVES: k=%d pool_k=%d exclude_same_artist=%s meta=%s",
+                    hard_neg_k,
+                    hard_neg_table.top_k,
+                    bool(tcfg.hard_neg_exclude_same_artist),
+                    hard_neg_table.metadata,
+                )
+
+            if unfreeze_n == 0:
+                model.enter_stage2_frozen_trunk()
+                unfrozen_indices: tuple[int, ...] = ()
+            else:
+                unfrozen_indices = model.enter_stage2_unfrozen_trunk(unfreeze_n)
+                log.info(
+                    "STAGE2 UNFREEZE: unfrozen top %d/%d transformer blocks %s (trunk_lr=%s, lr_decay=%.3f)",
+                    len(unfrozen_indices),
+                    len(model.layers),
+                    unfrozen_indices,
+                    str(tcfg.stage2_trunk_lr if tcfg.stage2_trunk_lr is not None else 0.1 * tcfg.lr_stage2),
+                    float(tcfg.stage2_lr_decay),
+                )
+
             crit2 = EncoderV2Stage2Loss(
                 hard_neg_weight=float(tcfg.stage2_hard_neg_weight),
+                hard_neg_temp=float(tcfg.stage2_hard_neg_temp),
+                anchor_weight=float(tcfg.stage2_anchor_weight),
                 falcon_thresh=float(tcfg.stage2_falcon_thresh),
                 falcon_z_thresh=tcfg.stage2_falcon_z_thresh,
             ).to(device)
-            opt2 = build_v2_adamw(model, crit2, lr=tcfg.lr_stage2, weight_decay=tcfg.weight_decay, stage="stage2")
+            opt2 = build_v2_adamw(
+                model,
+                crit2,
+                lr=tcfg.lr_stage2,
+                trunk_lr=tcfg.stage2_trunk_lr,
+                lr_decay=float(tcfg.stage2_lr_decay),
+                weight_decay=tcfg.weight_decay,
+                stage="stage2",
+            )
             s2_warmup = min(500 if tcfg.stage2_lr_schedule == "cosine" else 200, max(1, tcfg.total_steps_stage2 // 10))
             if tcfg.stage2_lr_schedule == "cosine":
                 sched2 = build_cosine_scheduler(
@@ -8518,32 +8826,24 @@ def run_production_training(
                 CFOnlyModelEMA(model, decay=tcfg.stage2_ema_decay) if float(tcfg.stage2_ema_decay) > 0.0 else None
             )
 
-            # Optional strictly disjoint held-out Stage-2 CF validation split (artist-disjoint & track-disjoint)
-            s2_train_ds = s2_ds
-            s2_val_ds: AlignedStage2CFDataset | None = None
-            if float(tcfg.stage2_val_frac) > 0.0:
-                s2_train_ds, s2_val_ds, stage2_split_info = split_stage2_cf_train_val(
-                    s2_ds, val_frac=float(tcfg.stage2_val_frac), seed=int(tcfg.seed)
-                )
-                log.info("STAGE2 CF SPLIT: %s", stage2_split_info)
-
             B_s2 = resolve_stage2_batch_size(
                 B,
                 grad_accum,
                 s2_train_ds.n_tracks,
-                use_frozen_cache=bool(tcfg.stage2_use_frozen_cache),
+                use_frozen_cache=use_frozen_cache_eff,
                 requested_stage2_batch_size=tcfg.stage2_batch_size,
                 requested_batch_size=tcfg.batch_size,
             )
             log.info(
-                "Stage-2 batch size resolved: B_s2=%d (stage1_micro_bs=%d, grad_accum=%d, frozen_cache=%s, n_train_tracks=%d)",
+                "Stage-2 batch size resolved: B_s2=%d (stage1_micro_bs=%d, grad_accum=%d, frozen_cache=%s, unfreeze_blocks=%d, hard_neg_k=%d, n_train_tracks=%d)",
                 B_s2,
                 B,
                 grad_accum,
-                bool(tcfg.stage2_use_frozen_cache),
+                use_frozen_cache_eff,
+                unfreeze_n,
+                hard_neg_k,
                 s2_train_ds.n_tracks,
             )
-            amp_dt = torch.bfloat16 if device.type in ("cuda", "tpu", "xla") else None
             s2_val_batches: list[dict[str, Any]] = []
             best_val_s2_key: tuple[float, float] | None = None
             stage2_best_step: int | None = None
@@ -8612,7 +8912,7 @@ def run_production_training(
             s2_log_t0 = s2_t0
             s2_log_steps = 0
 
-            if tcfg.stage2_use_frozen_cache:
+            if use_frozen_cache_eff:
                 # Fast frozen-trunk Stage-2 path: extract trunk ONCE, train purely through cf_branch!
                 # Keep trunk extraction at HBM-safe Stage-1 micro_bs (not B_s2=256) so V5E1/V6E1 never OOM.
                 frozen_cache = extract_stage2_frozen_trunk_cache(
@@ -8771,16 +9071,32 @@ def run_production_training(
                     raise RuntimeError("Non-finite Stage-2 loss detected at end of Stage-2 cached loop")
                 stage2_wall_s = round(time.perf_counter() - s2_t0, 2)
             else:
-                # Fallback live frozen-trunk streaming path
-                model_s2_exec, _s2_compile_info = maybe_compile_model(
-                    model, enable_compile=tcfg.use_compile, compile_mode=tcfg.compile_mode, device=device
-                )
+                # Live trunk streaming path (frozen fallback OR unfrozen top-N + anchor + hard negatives)
+                s2_step_mod_raw: Stage2UnfrozenForwardLossModule | None = None
+                s2_step_mod_exec: Any = None
+                if unfreeze_n != 0 or hard_neg_k > 0 or anchor_ref is not None:
+                    s2_step_mod_raw = Stage2UnfrozenForwardLossModule(
+                        model, crit2, anchor_ref=anchor_ref
+                    )
+                    s2_step_mod_exec, _s2_compile_info = maybe_compile_model(
+                        s2_step_mod_raw,
+                        enable_compile=tcfg.use_compile,
+                        compile_mode=tcfg.compile_mode,
+                        device=device,
+                    )
+                    model_s2_exec = model
+                else:
+                    model_s2_exec, _s2_compile_info = maybe_compile_model(
+                        model, enable_compile=tcfg.use_compile, compile_mode=tcfg.compile_mode, device=device
+                    )
                 s2_audio_ds = Stage2AlignedAudioDataset(
                     s2_train_ds,
                     s2_opus,
                     virtual_length=max(B_s2 * 4, int(tcfg.total_steps_stage2) * B_s2),
                     n_samples=n_samples,
                     seed=tcfg.seed + 101,
+                    hard_neg_table=hard_neg_table,
+                    hard_neg_k=hard_neg_k,
                 )
                 s2_loader = build_async_dataloader(
                     s2_audio_ds,
@@ -8830,12 +9146,31 @@ def run_production_training(
                             with torch.no_grad():
                                 f_a, a_a = model.frontend(batch_p["wav_a"])
                                 f_b2, a_b2 = model.frontend(batch_p["wav_b"])
+                        f_hn: torch.Tensor | None = None
+                        a_hn: torch.Tensor | None = None
+                        hn_valid: torch.Tensor | None = batch_p.get("hard_neg_valid")
+                        if "feats_hard_neg" in batch_p and "aux_hard_neg" in batch_p:
+                            f_hn = batch_p["feats_hard_neg"]
+                            a_hn = batch_p["aux_hard_neg"]
+                        elif "wav_hard_neg" in batch_p:
+                            w_hn = batch_p["wav_hard_neg"]
+                            bh, kh = w_hn.shape[0], w_hn.shape[1]
+                            with torch.no_grad():
+                                f_hn_flat, a_hn_flat = model.frontend(w_hn.reshape(bh * kh, *w_hn.shape[2:]))
+                            f_hn = f_hn_flat.reshape(bh, kh, *f_hn_flat.shape[1:])
+                            a_hn = a_hn_flat.reshape(bh, kh, *a_hn_flat.shape[1:])
                         neg_m_np, dup_m_np = s2_train_ds.build_batch_pair_matrices(
                             batch_p["local_a"].detach().cpu().numpy(),
                             batch_p["local_b"].detach().cpu().numpy(),
                         )
                         neg_m_t = torch.from_numpy(neg_m_np).to(device=device, non_blocking=True) if neg_m_np is not None else None
                         dup_m_t = torch.from_numpy(dup_m_np).to(device=device, non_blocking=True) if dup_m_np is not None else None
+                        s2_step_num = step + 1
+                        s2_is_log_step = (
+                            s2_step_num == 1
+                            or s2_step_num % 500 == 0
+                            or s2_step_num == int(tcfg.total_steps_stage2)
+                        )
                         last_s2 = stage2_v2_train_step(
                             model_s2_exec,
                             crit2,
@@ -8844,6 +9179,11 @@ def run_production_training(
                             aux_a=a_a,
                             feats_b=f_b2,
                             aux_b=a_b2,
+                            feats_hard_neg=f_hn,
+                            aux_hard_neg=a_hn,
+                            hard_neg_valid=hn_valid,
+                            anchor_ref=anchor_ref,
+                            compiled_step_module=s2_step_mod_exec,
                             pair_weights=batch_p["pair_weights"],
                             artist_a=batch_p["artist_a"],
                             artist_b=batch_p["artist_b"],
@@ -8857,10 +9197,10 @@ def run_production_training(
                             ema=ema_s2,
                             grad_clip=tcfg.grad_clip,
                             amp_dtype=amp_dt,
+                            return_metrics=(s2_is_log_step or s2_step_mod_exec is None),
                         )
                         s2_log_steps += 1
-                        s2_step_num = step + 1
-                        if s2_step_num == 1 or s2_step_num % 500 == 0 or s2_step_num == int(tcfg.total_steps_stage2):
+                        if s2_is_log_step:
                             now_t = time.perf_counter()
                             dt_win = max(1e-6, now_t - s2_log_t0)
                             ms_step = 1000.0 * dt_win / max(1, s2_log_steps)
@@ -8936,7 +9276,10 @@ def run_production_training(
                         ema_applied_override=True,
                     )
 
-            invariance_diffs = verify_stage2_acoustic_invariance(model, s1_before, f_probe, a_probe)
+            if unfreeze_n == 0:
+                invariance_diffs = verify_stage2_acoustic_invariance(model, s1_before, f_probe, a_probe)
+            else:
+                invariance_diffs = measure_stage2_acoustic_drift(model, s1_before, f_probe, a_probe)
             log.info("STAGE2 DONE in %.1fm (%.1fs), last_loss=%.4f, invariance=%s", stage2_wall_s / 60.0, stage2_wall_s, float(last_s2.get("loss_total", float("nan"))), invariance_diffs)
             s2_final = save_v2_checkpoint(
                 work_d / "stage2_final.pt",
@@ -8953,6 +9296,13 @@ def run_production_training(
                     "stage2_split": stage2_split_info,
                     "stage2_frozen_cache": stage2_frozen_cache_info,
                     "stage2_val": val_s2,
+                    "stage2_unfrozen_blocks": int(getattr(model, "stage2_unfrozen_blocks", 0)),
+                    "stage2_anchor_weight": float(tcfg.stage2_anchor_weight),
+                    "stage2_hard_neg_k": hard_neg_k,
+                    "stage2_hard_neg_temp": float(tcfg.stage2_hard_neg_temp),
+                    "stage2_lr_decay": float(tcfg.stage2_lr_decay),
+                    "stage2_trunk_lr": tcfg.stage2_trunk_lr,
+                    "stage2_pairs_path": tcfg.stage2_pairs_path,
                     "arch_preset": tcfg.arch_preset,
                     "arch_version": str(model.cfg.arch_version),
                     "stem_type": str(model.cfg.stem_type),
@@ -9125,6 +9475,17 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--stage2-artist-pair-prob", type=float, default=0.0)
     p.add_argument("--stage2-artist-source-weights", default=None, help="Comma-separated artist source_id:weight pairs")
     p.add_argument("--stage2-hard-neg-weight", type=float, default=2.5)
+    p.add_argument("--stage2-hard-neg-k", type=int, default=0, help="Number of mined teacher-hard negatives K per anchor (0 disables)")
+    p.add_argument("--stage2-hard-neg-temp", type=float, default=0.07, help="InfoNCE temperature for mined teacher-hard negatives")
+    p.add_argument("--hard-neg-exclude-same-artist", dest="hard_neg_exclude_same_artist", action="store_true", default=True)
+    p.add_argument("--no-hard-neg-exclude-same-artist", dest="hard_neg_exclude_same_artist", action="store_false")
+    p.add_argument("--stage2-hard-neg-path", default=None, help="Optional pre-mined .npz teacher-hard negative table path")
+    p.add_argument("--stage2-unfreeze-blocks", type=int, default=0, help="Top N transformer blocks to unfreeze in Stage-2 (0=frozen default, -1=all transformer blocks)")
+    p.add_argument("--stage2-lr-decay", type=float, default=0.85, help="Exponential layer-wise LR decay factor across unfrozen Stage-2 trunk blocks")
+    p.add_argument("--stage2-trunk-lr", type=float, default=None, help="Top unfrozen trunk block LR in Stage-2 (defaults to 0.1 * lr_stage2)")
+    p.add_argument("--stage2-anchor-weight", type=float, default=0.0, help="Stage-1 EMA acoustic anchor drift weight when Stage-2 trunk is unfrozen")
+    p.add_argument("--stage2-pairs-path", default=None, help="Optional expanded ListenBrainz co-listen pairs (.npz/.parquet) path")
+    p.add_argument("--stage2-pair-pop-temp", type=float, default=0.75, help="Popularity-temperature subsampling exponent in [0.0, 1.0] for wide pairs")
     p.add_argument("--stage2-falcon-thresh", type=float, default=0.55)
     p.add_argument("--stage2-falcon-z-thresh", type=float, default=2.5, help="Adaptive z-score FALCON threshold for ZCA-whitened embeddings (<=0 disables adaptive z-score)")
     p.add_argument("--loudness-jitter-db", type=float, default=6.0)
@@ -9319,6 +9680,18 @@ def _train_cfg_from_args(args: argparse.Namespace) -> TrainV2Config:
         stage2_artist_pair_prob=float(args.stage2_artist_pair_prob),
         stage2_artist_source_weights=_parse_source_weights_spec(args.stage2_artist_source_weights),
         stage2_hard_neg_weight=float(args.stage2_hard_neg_weight),
+        stage2_hard_neg_k=int(args.stage2_hard_neg_k),
+        stage2_hard_neg_temp=float(args.stage2_hard_neg_temp),
+        hard_neg_exclude_same_artist=bool(args.hard_neg_exclude_same_artist),
+        stage2_hard_neg_path=args.stage2_hard_neg_path,
+        stage2_unfreeze_blocks=int(args.stage2_unfreeze_blocks),
+        stage2_lr_decay=float(args.stage2_lr_decay),
+        stage2_trunk_lr=(
+            float(args.stage2_trunk_lr) if args.stage2_trunk_lr is not None else None
+        ),
+        stage2_anchor_weight=float(args.stage2_anchor_weight),
+        stage2_pairs_path=args.stage2_pairs_path,
+        stage2_pair_pop_temp=float(args.stage2_pair_pop_temp),
         stage2_falcon_thresh=float(args.stage2_falcon_thresh),
         stage2_falcon_z_thresh=(
             float(args.stage2_falcon_z_thresh)

@@ -1088,6 +1088,8 @@ class EncoderV2Base(nn.Module):
         self.grad_checkpoint_early: bool = bool(c.grad_checkpoint_early)
         self.mxu_align_tokens: int = max(0, int(c.mxu_align_tokens))
         self._stage2_frozen_trunk: bool = False
+        self._stage2_unfrozen_blocks: int = 0
+        self._stage2_unfrozen_block_indices: tuple[int, ...] = ()
 
         # 1. Zero-parameter stateless external-STFT frontend
         self.frontend = StereoMultiResFrontend(
@@ -1326,6 +1328,19 @@ class EncoderV2Base(nn.Module):
         return self._stage2_frozen_trunk
 
     @property
+    def stage2_unfrozen_blocks(self) -> int:
+        return int(self._stage2_unfrozen_blocks)
+
+    @property
+    def stage2_unfrozen_block_indices(self) -> tuple[int, ...]:
+        return self._stage2_unfrozen_block_indices
+
+    @property
+    def stage2_mode_active(self) -> bool:
+        """True in either frozen-trunk Stage-2 or unfrozen-top-trunk Stage-2 mode."""
+        return bool(self._stage2_frozen_trunk or self._stage2_unfrozen_blocks > 0)
+
+    @property
     def token_drop_ratio(self) -> float:
         return float(self.drop_ratio)
 
@@ -1441,6 +1456,8 @@ class EncoderV2Base(nn.Module):
     def enter_stage2_frozen_trunk(self) -> None:
         """Freeze 100% of Stage-1 trunk + acoustic heads; unfreeze ONLY `self.cf_branch`."""
         self._stage2_frozen_trunk = True
+        self._stage2_unfrozen_blocks = 0
+        self._stage2_unfrozen_block_indices = ()
         self.drop_ratio = 0.0
         for p in self.parameters():
             p.requires_grad = False
@@ -1450,22 +1467,76 @@ class EncoderV2Base(nn.Module):
             p.requires_grad = True
         self.cf_branch.train()
 
+    def enter_stage2_unfrozen_trunk(self, unfreeze_blocks: int = 0) -> tuple[int, ...]:
+        """Configure Stage-2 training with top `N` transformer blocks unfrozen (`0` = frozen, `-1` = all).
+
+        Keeps frontend, stem, early ConvNeXt layers, frozen lower transformer blocks, and acoustic
+        head projection weights frozen in `.eval()`, while enabling gradients on the top `k` blocks
+        in `self.layers` and on `self.cf_branch`.
+        """
+        n_req = int(unfreeze_blocks)
+        if n_req < -1:
+            raise ValueError(f"unfreeze_blocks must be >= -1, got {unfreeze_blocks}")
+        if n_req == 0:
+            self.enter_stage2_frozen_trunk()
+            return ()
+
+        n_layers = len(self.layers)
+        if n_layers == 0:
+            self.enter_stage2_frozen_trunk()
+            return ()
+
+        k = n_layers if n_req == -1 else min(n_req, n_layers)
+        start_idx = n_layers - k
+        unfrozen = tuple(range(start_idx, n_layers))
+
+        self._stage2_frozen_trunk = False
+        self._stage2_unfrozen_blocks = k
+        self._stage2_unfrozen_block_indices = unfrozen
+        self.drop_ratio = 0.0
+
+        for p in self.parameters():
+            p.requires_grad = False
+        for m in self._stage1_modules():
+            m.eval()
+
+        for idx in unfrozen:
+            blk = self.layers[idx]
+            for p in blk.parameters():
+                p.requires_grad = True
+            blk.train()
+
+        for p in self.cf_branch.parameters():
+            p.requires_grad = True
+        self.cf_branch.train()
+        return unfrozen
+
     def exit_stage2_frozen_trunk(self) -> None:
         """Restore full-model trainability (Stage-1 / end-to-end)."""
         self._stage2_frozen_trunk = False
+        self._stage2_unfrozen_blocks = 0
+        self._stage2_unfrozen_block_indices = ()
         for p in self.parameters():
             p.requires_grad = True
 
     def stage2_trainable_parameters(self) -> list[nn.Parameter]:
-        """Return strictly the Stage-2 CF branch trainable parameters."""
+        """Return trainable Stage-2 parameters (`cf_branch` + any unfrozen top trunk blocks)."""
+        if self._stage2_unfrozen_blocks > 0:
+            return [p for p in self.parameters() if p.requires_grad]
         return [p for p in self.cf_branch.parameters() if p.requires_grad]
 
     def train(self, mode: bool = True) -> EncoderV2Base:
-        """Keep frozen Stage-1 trunk strictly in `.eval()` during Stage-2 so acoustic heads are bit-invariant."""
+        """Keep frozen Stage-1 modules strictly in `.eval()` during Stage-2 (frozen or top-unfrozen)."""
         super().train(mode)
         if self._stage2_frozen_trunk:
             for m in self._stage1_modules():
                 m.eval()
+            self.cf_branch.train(mode)
+        elif self._stage2_unfrozen_blocks > 0:
+            for m in self._stage1_modules():
+                m.eval()
+            for idx in self._stage2_unfrozen_block_indices:
+                self.layers[idx].train(mode)
             self.cf_branch.train(mode)
         return self
 
@@ -1499,12 +1570,16 @@ class EncoderV2Base(nn.Module):
         )
         ckpt_every = max(1, int(self.grad_checkpoint_every))
 
-        def _apply_step(blk: nn.Module, cur: torch.Tensor) -> torch.Tensor:
+        def _apply_step(blk: nn.Module, cur: torch.Tensor, *, block_idx: int) -> torch.Tensor:
             nonlocal step_idx
             if self.use_block_attnres and step_idx > 0 and (step_idx % self.attnres_block_size == 0):
                 gate_idx = min(len(self.attnres_gates) - 1, (step_idx // self.attnres_block_size) - 1)
                 cur = self.attnres_gates[gate_idx](cur, block_states)
-            if use_ckpt and (step_idx % ckpt_every == 0):
+            can_ckpt_blk = (
+                self._stage2_unfrozen_blocks == 0
+                or block_idx in self._stage2_unfrozen_block_indices
+            )
+            if use_ckpt and can_ckpt_blk and (step_idx % ckpt_every == 0):
                 if pos_ids is None:
                     cur = _grad_checkpoint(blk, cur, cos, sin, use_reentrant=False)
                 else:
@@ -1517,8 +1592,8 @@ class EncoderV2Base(nn.Module):
             return cur
 
         if int(c.loop_upper_repeats) <= 1:
-            for blk in self.layers:
-                h = _apply_step(blk, h)
+            for li, blk in enumerate(self.layers):
+                h = _apply_step(blk, h, block_idx=li)
                 upper_outs.append(h)
             return upper_outs
 
@@ -1529,18 +1604,18 @@ class EncoderV2Base(nn.Module):
         exit_start = n_layers - n_exit
 
         for li in range(entry_end):
-            h = _apply_step(self.layers[li], h)
+            h = _apply_step(self.layers[li], h, block_idx=li)
             upper_outs.append(h)
 
         for rep in range(int(c.loop_upper_repeats)):
             adapter = self.loop_adapters[rep]
             for li in range(entry_end, exit_start):
-                h = _apply_step(self.layers[li], h)
+                h = _apply_step(self.layers[li], h, block_idx=li)
                 h = adapter(h)
                 upper_outs.append(h)
 
         for li in range(exit_start, n_layers):
-            h = _apply_step(self.layers[li], h)
+            h = _apply_step(self.layers[li], h, block_idx=li)
             upper_outs.append(h)
 
         return upper_outs
@@ -1575,6 +1650,7 @@ class EncoderV2Base(nn.Module):
             and self.training
             and torch.is_grad_enabled()
             and not self._stage2_frozen_trunk
+            and self._stage2_unfrozen_blocks == 0
             and not torch.onnx.is_in_onnx_export()
         )
         early_outs: list[torch.Tensor] = []
@@ -1593,6 +1669,7 @@ class EncoderV2Base(nn.Module):
             elif (
                 self.training
                 and not self._stage2_frozen_trunk
+                and self._stage2_unfrozen_blocks == 0
                 and self.drop_ratio > 0.0
             ):
                 active_pos_ids = sample_token_drop_indices(

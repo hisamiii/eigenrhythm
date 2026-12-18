@@ -1470,13 +1470,148 @@ class EncoderV2Stage1Loss(nn.Module):
 # ---------------------------------------------------------------------------
 
 
-class EncoderV2Stage2Loss(nn.Module):
-    """Non-forgetting Stage-2 CF loss: MRL d64/128/256 SigLIP 2 + FALCON on frozen acoustic heads.
+class Stage1AcousticAnchorRef(nn.Module):
+    """Frozen, permanently `.eval()` Stage-1 EMA reference for Stage-2 acoustic drift anchoring."""
 
-    Because the Stage-1 trunk is frozen (`model.enter_stage2_frozen_trunk()`), acoustic heads are
-    already bit-for-bit invariant (`max_abs_diff == 0.0`), so `anchor_weight = 0.0` (saving ~40%
-    Stage-2 compute) while `mulan_emb`/`clap2_emb`/`mert_emb` supply exact zero-cost FALCON
-    false-negative downweighting!
+    def __init__(self, ref_model: EncoderV2Base, *, ref_dtype: torch.dtype | None = None):
+        super().__init__()
+        self.ref_model = ref_model
+        self.ref_dtype = ref_dtype
+        self.ref_model.eval()
+        self.ref_model.set_drop_ratio(0.0)
+        self.ref_model.set_grad_checkpoint(False)
+        for p in self.ref_model.parameters():
+            p.requires_grad = False
+
+    def train(self, mode: bool = True) -> Stage1AcousticAnchorRef:
+        """Keep Stage-1 anchor reference permanently in `.eval()` regardless of parent `.train()`."""
+        super().train(False)
+        self.ref_model.eval()
+        return self
+
+    def forward(self, feats: torch.Tensor, aux_stats: torch.Tensor) -> dict[str, torch.Tensor]:
+        with torch.no_grad():
+            if self.ref_dtype is not None:
+                f_in = feats.to(dtype=self.ref_dtype)
+                a_in = aux_stats.to(dtype=self.ref_dtype)
+                with torch.amp.autocast(device_type=_amp_dev_type(feats), enabled=False):
+                    out = self.ref_model.forward_features(
+                        f_in, a_in, return_teacher=False, include_cf=False
+                    )
+            else:
+                out = self.ref_model.forward_features(
+                    feats, aux_stats, return_teacher=False, include_cf=False
+                )
+            return {k: v.detach() for k, v in out.items()}
+
+
+def build_stage1_anchor_reference(
+    model: EncoderV2Base,
+    *,
+    dtype: torch.dtype | None = None,
+) -> Stage1AcousticAnchorRef:
+    """Create a lightweight frozen `.eval()` Stage-1 EMA reference snapshot for acoustic anchoring.
+
+    Drops Stage-1 training-only teacher heads (`with_teacher_heads=False`) so a 230M `v2.3`
+    reference occupies only ~460 MiB in `bfloat16`.
+    """
+    raw = getattr(model, "_orig_mod", model)
+    from eigenrhythm.encoder_v2.model import EncoderV2BaseConfig
+
+    cfg_dict = raw.cfg.to_dict()
+    cfg_dict["with_teacher_heads"] = False
+    cfg_dict["grad_checkpoint"] = False
+    cfg_dict["drop_ratio"] = 0.0
+    ref_cfg = EncoderV2BaseConfig.from_dict(cfg_dict)
+    ref_model = EncoderV2Base(ref_cfg)
+
+    drop_prefixes = (
+        "teacher_proj.",
+        "mert_ep_alf_proj.",
+        "mert_teacher_groups_proj.",
+        "clap2_mid_proj.",
+        "cf_branch.svd_head.",
+    )
+    src_state = {
+        k.removeprefix("_orig_mod."): v.detach().clone()
+        for k, v in raw.state_dict().items()
+        if not k.removeprefix("_orig_mod.").startswith(drop_prefixes)
+    }
+    ref_model.load_state_dict(src_state, strict=True)
+    ref_dev = next((p.device for p in raw.parameters()), torch.device("cpu"))
+    if dtype is not None:
+        ref_model = ref_model.to(device=ref_dev, dtype=dtype)
+    else:
+        ref_model = ref_model.to(device=ref_dev)
+    return Stage1AcousticAnchorRef(ref_model, ref_dtype=dtype)
+
+
+def _unit_cosine_drift(pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+    """Exact `1 - cos(u, v) = 0.5 * ||u - v||^2` for unit vectors (`0.0` bit-exact when equal)."""
+    u = F.normalize(pred.float(), dim=-1)
+    v = F.normalize(target.detach().float(), dim=-1)
+    return 0.5 * (u - v).pow(2).sum(dim=-1).mean()
+
+
+def compute_v2_acoustic_anchor_loss(
+    out: dict[str, torch.Tensor],
+    anchor: dict[str, torch.Tensor],
+) -> torch.Tensor:
+    """Penalize acoustic head drift vs frozen Stage-1 EMA reference across all serving heads.
+
+    Covers `mulan_emb`, `clap2_emb`, `mert_emb`, `mix_omar` (`stream_compact[:, 0]`),
+    `stem_omar` (`stream_compact[:, 1:]`), `acoustic_mrl_emb`, `dynamics_16`, and `stem_active`.
+    Returns exact `0.0` at init when student and Stage-1 reference outputs match identically.
+    """
+    ref_t = out["mulan_emb"] if "mulan_emb" in out else next(iter(out.values()))
+    with torch.amp.autocast(device_type=_amp_dev_type(ref_t), enabled=False):
+        total = ref_t.new_zeros((), dtype=torch.float32)
+        w_sum = 0.0
+
+        for key, weight in (("mulan_emb", 1.0), ("clap2_emb", 1.0), ("mert_emb", 1.0)):
+            if key in out and key in anchor:
+                total = total + weight * _unit_cosine_drift(out[key], anchor[key])
+                w_sum += weight
+
+        if "stream_compact" in out and "stream_compact" in anchor:
+            sc_p = out["stream_compact"]
+            sc_t = anchor["stream_compact"]
+            # Explicitly anchor mix OMAR ([:, 0]) and 4-stem OMAR ([:, 1:])
+            total = total + 1.0 * _unit_cosine_drift(sc_p[:, 0], sc_t[:, 0])
+            w_sum += 1.0
+            if sc_p.shape[1] > 1:
+                total = total + 1.0 * _unit_cosine_drift(sc_p[:, 1:], sc_t[:, 1:])
+                w_sum += 1.0
+
+        if "acoustic_mrl_emb" in out and "acoustic_mrl_emb" in anchor:
+            total = total + 0.5 * _unit_cosine_drift(out["acoustic_mrl_emb"], anchor["acoustic_mrl_emb"])
+            w_sum += 0.5
+
+        if "dynamics_16" in out and "dynamics_16" in anchor:
+            total = total + 0.25 * F.mse_loss(
+                out["dynamics_16"].float(), anchor["dynamics_16"].detach().float()
+            )
+            w_sum += 0.25
+
+        if "stem_active" in out and "stem_active" in anchor:
+            total = total + 0.25 * F.mse_loss(
+                out["stem_active"].float(), anchor["stem_active"].detach().float()
+            )
+            w_sum += 0.25
+
+        if w_sum <= 0.0:
+            return total
+        return total / float(w_sum)
+
+
+class EncoderV2Stage2Loss(nn.Module):
+    """Stage-2 CF contrastive loss: MRL d64/128/256 SigLIP 2 + FALCON + optional hard-neg InfoNCE & Stage-1 anchor.
+
+    When `anchor_weight == 0.0` (default) and `hard_neg_cf_emb is None` (default), behaves 100%
+    identically to frozen-trunk Stage-2 (`0.0` acoustic drift, zero extra anchor compute).
+    When unfrozen top trunk blocks are enabled, `anchor_weight > 0` penalizes drift on all Stage-1
+    acoustic serving heads, and `[B, K]` mined teacher-hard negatives enter static-shape InfoNCE
+    with zero Dynamo graph breaks and zero `.item()` device syncs when `return_metrics=False`.
     """
 
     def __init__(
@@ -1485,6 +1620,9 @@ class EncoderV2Stage2Loss(nn.Module):
         init_scale: float = 10.0,
         init_bias: float = -4.0,
         hard_neg_weight: float = 2.5,
+        hard_neg_temp: float = 0.07,
+        hard_neg_infonce_weight: float | None = None,
+        anchor_weight: float = 0.0,
         dispersive_weight: float = 0.03,
         falcon_thresh: float = 0.55,
         falcon_alpha: float = 0.80,
@@ -1495,6 +1633,24 @@ class EncoderV2Stage2Loss(nn.Module):
         mrl_weights: tuple[float, ...] | None = None,
     ):
         super().__init__()
+        if float(anchor_weight) < 0.0 or not math.isfinite(float(anchor_weight)):
+            raise ValueError(f"anchor_weight must be finite and >= 0.0, got {anchor_weight}")
+        if float(hard_neg_temp) <= 0.0 or not math.isfinite(float(hard_neg_temp)):
+            raise ValueError(f"hard_neg_temp must be finite and > 0.0, got {hard_neg_temp}")
+        if hard_neg_infonce_weight is not None and (
+            float(hard_neg_infonce_weight) < 0.0 or not math.isfinite(float(hard_neg_infonce_weight))
+        ):
+            raise ValueError(
+                f"hard_neg_infonce_weight must be finite and >= 0.0, got {hard_neg_infonce_weight}"
+            )
+        self.hard_neg_weight = float(hard_neg_weight)
+        self.hard_neg_temp = float(hard_neg_temp)
+        self.hard_neg_infonce_weight = (
+            float(hard_neg_infonce_weight)
+            if hard_neg_infonce_weight is not None
+            else (0.5 if float(hard_neg_weight) > 0.0 else 0.0)
+        )
+        self.anchor_weight = float(anchor_weight)
         self.core = Stage2SigLIPTasteLoss(
             init_scale=init_scale,
             init_bias=init_bias,
@@ -1511,6 +1667,87 @@ class EncoderV2Stage2Loss(nn.Module):
             mrl_weights=mrl_weights,
         )
 
+    def hard_neg_infonce_loss(
+        self,
+        za: torch.Tensor,
+        zb: torch.Tensor,
+        hard_neg_cf_emb: torch.Tensor,
+        *,
+        hard_neg_valid: torch.Tensor | None = None,
+        pair_weights: torch.Tensor | None = None,
+        artist_a: torch.Tensor | None = None,
+        artist_b: torch.Tensor | None = None,
+        idx_a: torch.Tensor | None = None,
+        idx_b: torch.Tensor | None = None,
+        extra_ignore_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Static-shape TPU/Dynamo-safe MRL weighted InfoNCE against `[B, K]` teacher-hard negatives."""
+        B = za.shape[0]
+        tau = float(self.hard_neg_temp)
+        log_w_hn = math.log(max(float(self.hard_neg_weight), 1e-6))
+
+        with torch.amp.autocast(device_type=_amp_dev_type(za), enabled=False):
+            za_f = za.float()
+            zb_f = zb.float()
+            zhn_f = hard_neg_cf_emb.float()
+
+            eye = torch.eye(B, device=za_f.device, dtype=torch.bool)
+            ignore_batch = eye
+            if artist_a is not None and artist_b is not None:
+                ignore_batch = ignore_batch | (artist_a.unsqueeze(1) == artist_b.unsqueeze(0))
+            if idx_a is not None and idx_b is not None:
+                ignore_batch = ignore_batch | (idx_a.unsqueeze(1) == idx_b.unsqueeze(0))
+            if extra_ignore_mask is not None:
+                ignore_batch = ignore_batch | extra_ignore_mask.to(device=za_f.device, dtype=torch.bool)
+
+            neg_inf = torch.tensor(-1e4, device=za_f.device, dtype=torch.float32)
+
+            if hard_neg_valid is not None:
+                valid_b = hard_neg_valid.to(device=za_f.device) > 0
+                valid_f = valid_b.float()
+                row_has_valid = (valid_f.sum(dim=-1) > 0.0).float()
+            else:
+                valid_b = None
+                row_has_valid = torch.ones((B,), device=za_f.device, dtype=torch.float32)
+
+            if pair_weights is not None:
+                pw = pair_weights.to(device=za_f.device, dtype=torch.float32).clamp(min=0.05)
+                row_w = pw * row_has_valid
+            else:
+                row_w = row_has_valid
+            row_w_denom = row_w.sum().clamp(min=1.0)
+
+            mrl_dims = tuple(int(d) for d in self.core.mrl_dims if int(d) <= int(za_f.shape[-1]))
+            if not mrl_dims:
+                mrl_dims = (int(za_f.shape[-1]),)
+            raw_mrl_w = getattr(self.core, "mrl_weights", None)
+            if raw_mrl_w is not None and len(raw_mrl_w) == len(self.core.mrl_dims):
+                dim_to_w = {int(d): float(w) for d, w in zip(self.core.mrl_dims, raw_mrl_w)}
+                weights_d = tuple(dim_to_w.get(d, 1.0) for d in mrl_dims)
+            else:
+                weights_d = tuple(1.0 for _ in mrl_dims)
+
+            total = za_f.new_zeros((), dtype=torch.float32)
+            w_acc = 0.0
+            for d, wd in zip(mrl_dims, weights_d):
+                ua = F.normalize(za_f[:, :d], dim=-1)
+                ub = F.normalize(zb_f[:, :d], dim=-1)
+                uhn = F.normalize(zhn_f[:, :, :d], dim=-1)
+
+                s_pos = (ua * ub).sum(dim=-1, keepdim=True) / tau  # (B, 1)
+                s_batch = (ua @ ub.T) / tau  # (B, B)
+                s_batch = torch.where(ignore_batch, neg_inf, s_batch)
+                s_hn = torch.einsum("bd,bkd->bk", ua, uhn) / tau + log_w_hn  # (B, K)
+                if valid_b is not None:
+                    s_hn = torch.where(valid_b, s_hn, neg_inf)
+
+                logits = torch.cat([s_pos, s_batch, s_hn], dim=-1)  # (B, 1 + B + K)
+                row_loss = torch.logsumexp(logits, dim=-1) - s_pos.squeeze(-1)
+                ld = (row_loss * row_w).sum() / row_w_denom
+                total = total + float(wd) * ld
+                w_acc += float(wd)
+            return total / max(w_acc, 1e-8)
+
     def forward(
         self,
         out_a: dict[str, torch.Tensor],
@@ -1526,19 +1763,26 @@ class EncoderV2Stage2Loss(nn.Module):
         extra_ignore_mask: torch.Tensor | None = None,
         svd_target_a: torch.Tensor | None = None,
         svd_target_b: torch.Tensor | None = None,
+        anchor_a: dict[str, torch.Tensor] | None = None,
+        anchor_b: dict[str, torch.Tensor] | None = None,
+        hard_neg_cf_emb: torch.Tensor | None = None,
+        hard_neg_valid: torch.Tensor | None = None,
         return_metrics: bool = True,
     ) -> tuple[torch.Tensor, dict[str, float]]:
-        # Compute FALCON false-negative similarity directly from detached frozen Stage-1 acoustic embeddings
+        # Compute FALCON false-negative similarity from frozen Stage-1 anchor when available,
+        # else directly from detached Stage-1 acoustic embeddings (legacy frozen-trunk parity).
+        src_a = anchor_a if (anchor_a is not None and anchor_b is not None) else out_a
+        src_b = anchor_b if (anchor_a is not None and anchor_b is not None) else out_b
         with torch.amp.autocast(device_type=_amp_dev_type(out_a["cf_emb"]), enabled=False):
             sim_parts: list[torch.Tensor] = []
             for key in ("mulan_emb", "clap2_emb", "mert_emb"):
-                if key in out_a and key in out_b:
-                    za = F.normalize(out_a[key].detach().float(), dim=-1)
-                    zb = F.normalize(out_b[key].detach().float(), dim=-1)
+                if key in src_a and key in src_b:
+                    za = F.normalize(src_a[key].detach().float(), dim=-1)
+                    zb = F.normalize(src_b[key].detach().float(), dim=-1)
                     sim_parts.append((za @ zb.T).detach())
             audio_sim = (sum(sim_parts) / float(len(sim_parts))).detach() if sim_parts else None
 
-        return self.core(
+        total, metrics = self.core(
             out_a,
             out_b,
             pair_weights=pair_weights,
@@ -1556,6 +1800,44 @@ class EncoderV2Stage2Loss(nn.Module):
             svd_target_b=svd_target_b,
             return_metrics=return_metrics,
         )
+
+        # Optional Stage-1 EMA acoustic drift anchor (unfrozen top-trunk Stage-2)
+        if self.anchor_weight > 0.0 and (anchor_a is not None or anchor_b is not None):
+            anchor_parts: list[torch.Tensor] = []
+            if anchor_a is not None:
+                anchor_parts.append(compute_v2_acoustic_anchor_loss(out_a, anchor_a))
+            if anchor_b is not None:
+                anchor_parts.append(compute_v2_acoustic_anchor_loss(out_b, anchor_b))
+            l_anchor = sum(anchor_parts) / float(len(anchor_parts))
+            total = total + self.anchor_weight * l_anchor
+            if return_metrics:
+                metrics["loss_anchor"] = float(l_anchor.detach().item())
+        elif return_metrics:
+            metrics.setdefault("loss_anchor", 0.0)
+
+        # Optional mined teacher-hard negative InfoNCE over static [B, K] embeddings
+        if hard_neg_cf_emb is not None and self.hard_neg_infonce_weight > 0.0 and self.hard_neg_weight > 0.0:
+            l_hn = self.hard_neg_infonce_loss(
+                out_a["cf_emb"],
+                out_b["cf_emb"],
+                hard_neg_cf_emb,
+                hard_neg_valid=hard_neg_valid,
+                pair_weights=pair_weights,
+                artist_a=artist_a,
+                artist_b=artist_b,
+                idx_a=idx_a,
+                idx_b=idx_b,
+                extra_ignore_mask=extra_ignore_mask,
+            )
+            total = total + self.hard_neg_infonce_weight * l_hn
+            if return_metrics:
+                metrics["loss_hard_neg_infonce"] = float(l_hn.detach().item())
+        elif return_metrics:
+            metrics["loss_hard_neg_infonce"] = 0.0
+
+        if return_metrics:
+            metrics["loss_total"] = float(total.detach().item())
+        return total, metrics
 
 
 # ---------------------------------------------------------------------------
@@ -2309,6 +2591,92 @@ def apply_ema_state_to_model(
     }
 
 
+def build_stage2_llrd_param_groups(
+    model: EncoderV2Base,
+    criterion: nn.Module | None,
+    *,
+    lr: float,
+    trunk_lr: float | None = None,
+    lr_decay: float = 0.85,
+    weight_decay: float = 0.05,
+) -> list[dict[str, Any]]:
+    """Build Stage-2 AdamW param groups with exponential layer-wise LR decay on unfrozen trunk blocks.
+
+    Formula:
+      - Unfrozen transformer block `block_idx` in `model.layers`:
+        `block_lr = trunk_lr * (lr_decay ** (top_block_idx - block_idx))`
+      - `cf_branch` and `criterion` parameters: base Stage-2 `lr`.
+      - Preserves the exact `decay` vs `no_decay` weight-decay split from `build_adamw_param_groups`.
+    """
+    eff_lr = float(lr)
+    eff_trunk_lr = float(trunk_lr) if trunk_lr is not None else (0.1 * eff_lr)
+    decay_rate = float(lr_decay)
+    if not math.isfinite(eff_lr) or eff_lr <= 0.0:
+        raise ValueError(f"lr must be finite and > 0, got {lr}")
+    if not math.isfinite(eff_trunk_lr) or eff_trunk_lr <= 0.0:
+        raise ValueError(f"trunk_lr must be finite and > 0, got {trunk_lr}")
+    if not math.isfinite(decay_rate) or not (0.0 < decay_rate <= 1.0):
+        raise ValueError(f"lr_decay must be finite and in (0.0, 1.0], got {lr_decay}")
+
+    raw_m = getattr(model, "_orig_mod", model)
+    n_layers = len(getattr(raw_m, "layers", ()))
+    top_block_idx = max(0, n_layers - 1)
+    no_decay_tokens = (
+        "bias",
+        "norm",
+        "ln_",
+        "subln",
+        "logits",
+        "log_vars",
+        "logit_scale",
+        "logit_bias",
+        "gamma_conv",
+        "gamma_ffn",
+        "tap_gates",
+        "fusion_gamma",
+    )
+
+    # Buckets keyed by (order_key, group_name, group_lr, wd)
+    buckets: dict[tuple[int, str, float, float], list[nn.Parameter]] = {}
+
+    for name, p in raw_m.named_parameters():
+        if not p.requires_grad:
+            continue
+        clean_name = name.removeprefix("_orig_mod.")
+        lname = clean_name.lower()
+        is_no_decay = (p.ndim < 2) or any(tok in lname for tok in no_decay_tokens)
+        wd = 0.0 if is_no_decay else float(weight_decay)
+        wd_tag = "no_decay" if is_no_decay else "decay"
+
+        if clean_name.startswith("layers."):
+            parts = clean_name.split(".")
+            block_idx = int(parts[1])
+            g_lr = eff_trunk_lr * (decay_rate ** max(0, top_block_idx - block_idx))
+            bkey = (10 + block_idx * 2 + (1 if is_no_decay else 0), f"trunk_layer_{block_idx}_{wd_tag}", g_lr, wd)
+        else:
+            bkey = (0 + (1 if is_no_decay else 0), f"cf_head_{wd_tag}", eff_lr, wd)
+        buckets.setdefault(bkey, []).append(p)
+
+    if criterion is not None:
+        crit_params = [p for p in criterion.parameters() if p.requires_grad]
+        if crit_params:
+            bkey = (1, "cf_head_no_decay", eff_lr, 0.0)
+            buckets.setdefault(bkey, []).extend(crit_params)
+
+    groups: list[dict[str, Any]] = []
+    for (_, gname, g_lr, wd), params in sorted(buckets.items(), key=lambda kv: kv[0][0]):
+        if params:
+            groups.append(
+                {
+                    "params": params,
+                    "lr": float(g_lr),
+                    "weight_decay": float(wd),
+                    "group_name": gname,
+                }
+            )
+    return groups
+
+
 def build_v2_adamw(
     model: EncoderV2Base,
     criterion: nn.Module | None,
@@ -2320,18 +2688,33 @@ def build_v2_adamw(
     fused: bool | None = None,
     stage: str = "stage1",
     exclude_cf_in_stage1: bool = False,
+    trunk_lr: float | None = None,
+    lr_decay: float = 0.85,
 ) -> torch.optim.AdamW:
     """Construct `AdamW(fused=True)` on CUDA/TPU, `capturable=True, foreach=False` on XLA, or CPU fallback.
 
     When `stage == 'stage1'` and `exclude_cf_in_stage1=True`, excludes unused `cf_branch.*`
     parameters (74 tensors / 7.16M params in v2.2_base) from optimizer groups so `clip_grad_norm_`,
     AdamW state allocation, and compiled post-backward steps avoid pointless work on Stage-2 weights.
+    When `stage == 'stage2'` and `model.stage2_unfrozen_blocks > 0`, applies exponential layer-wise
+    LR decay (`trunk_lr * lr_decay^(top_block_idx - block_idx)`) across unfrozen trunk blocks while
+    keeping `cf_branch` and `criterion` at `lr`.
     """
-    if stage == "stage2" and not model.stage2_frozen_trunk:
-        model.enter_stage2_frozen_trunk()
-    groups = build_adamw_param_groups(model, criterion, lr=lr, weight_decay=weight_decay, cautious=False)
+    raw_m = getattr(model, "_orig_mod", model)
+    if stage == "stage2" and not raw_m.stage2_mode_active:
+        raw_m.enter_stage2_frozen_trunk()
+    if stage == "stage2" and int(getattr(raw_m, "stage2_unfrozen_blocks", 0)) > 0:
+        groups = build_stage2_llrd_param_groups(
+            raw_m,
+            criterion,
+            lr=lr,
+            trunk_lr=trunk_lr,
+            lr_decay=lr_decay,
+            weight_decay=weight_decay,
+        )
+    else:
+        groups = build_adamw_param_groups(model, criterion, lr=lr, weight_decay=weight_decay, cautious=False)
     if stage == "stage1" and exclude_cf_in_stage1:
-        raw_m = getattr(model, "_orig_mod", model)
         cf_ids = {id(p) for n, p in raw_m.named_parameters() if n.startswith("cf_branch.")}
         if cf_ids:
             groups = [
@@ -3770,6 +4153,103 @@ class Stage2CachedForwardLossModule(nn.Module):
         return loss
 
 
+class Stage2UnfrozenForwardLossModule(nn.Module):
+    """Single-graph compilable Stage-2 live-trunk forward + Stage-1 anchor + hard-neg InfoNCE loss.
+
+    Concatenates `[feats_a, feats_b]` (plus flattened `[B, K]` hard-negative slices when present)
+    into ONE static-shape `model.forward_features(...)` pass, runs the frozen `.eval()` Stage-1
+    anchor reference over `[feats_a, feats_b]` under `torch.no_grad()`, and invokes
+    `EncoderV2Stage2Loss(..., return_metrics=False)` with zero Dynamo graph breaks and zero
+    per-step `.item()` device syncs.
+    """
+
+    def __init__(
+        self,
+        model: EncoderV2Base,
+        criterion: EncoderV2Stage2Loss,
+        *,
+        anchor_ref: Stage1AcousticAnchorRef | None = None,
+    ):
+        super().__init__()
+        self.model = model
+        self.criterion = criterion
+        self.anchor_ref = anchor_ref
+
+    def forward(
+        self,
+        feats_a: torch.Tensor,
+        aux_a: torch.Tensor,
+        feats_b: torch.Tensor,
+        aux_b: torch.Tensor,
+        *,
+        feats_hard_neg: torch.Tensor | None = None,
+        aux_hard_neg: torch.Tensor | None = None,
+        hard_neg_valid: torch.Tensor | None = None,
+        pair_weights: torch.Tensor | None = None,
+        artist_a: torch.Tensor | None = None,
+        artist_b: torch.Tensor | None = None,
+        idx_a: torch.Tensor | None = None,
+        idx_b: torch.Tensor | None = None,
+        y_matrix: torch.Tensor | None = None,
+        neg_weight_matrix: torch.Tensor | None = None,
+        extra_ignore_mask: torch.Tensor | None = None,
+        svd_target_a: torch.Tensor | None = None,
+        svd_target_b: torch.Tensor | None = None,
+        need_svd: bool = False,
+    ) -> torch.Tensor:
+        B = feats_a.shape[0]
+        feats_ab = torch.cat([feats_a, feats_b], dim=0)
+        aux_ab = torch.cat([aux_a, aux_b], dim=0)
+
+        hard_neg_cf_emb: torch.Tensor | None = None
+        if feats_hard_neg is not None and aux_hard_neg is not None:
+            K = feats_hard_neg.shape[1]
+            feats_hn_flat = feats_hard_neg.reshape(B * K, *feats_hard_neg.shape[2:])
+            aux_hn_flat = aux_hard_neg.reshape(B * K, *aux_hard_neg.shape[2:])
+            feats_all = torch.cat([feats_ab, feats_hn_flat], dim=0)
+            aux_all = torch.cat([aux_ab, aux_hn_flat], dim=0)
+            out_all = self.model.forward_features(
+                feats_all, aux_all, return_teacher=need_svd, include_cf=True
+            )
+            out_a = {k: v[:B] for k, v in out_all.items()}
+            out_b = {k: v[B : 2 * B] for k, v in out_all.items()}
+            hard_neg_cf_emb = out_all["cf_emb"][2 * B :].reshape(B, K, -1)
+        else:
+            out_ab = self.model.forward_features(
+                feats_ab, aux_ab, return_teacher=need_svd, include_cf=True
+            )
+            out_a = {k: v[:B] for k, v in out_ab.items()}
+            out_b = {k: v[B:] for k, v in out_ab.items()}
+
+        anchor_a: dict[str, torch.Tensor] | None = None
+        anchor_b: dict[str, torch.Tensor] | None = None
+        if self.anchor_ref is not None:
+            anchor_ab = self.anchor_ref(feats_ab, aux_ab)
+            anchor_a = {k: v[:B] for k, v in anchor_ab.items()}
+            anchor_b = {k: v[B:] for k, v in anchor_ab.items()}
+
+        loss, _ = self.criterion(
+            out_a,
+            out_b,
+            pair_weights=pair_weights,
+            artist_a=artist_a,
+            artist_b=artist_b,
+            idx_a=idx_a,
+            idx_b=idx_b,
+            y_matrix=y_matrix,
+            neg_weight_matrix=neg_weight_matrix,
+            extra_ignore_mask=extra_ignore_mask,
+            svd_target_a=svd_target_a,
+            svd_target_b=svd_target_b,
+            anchor_a=anchor_a,
+            anchor_b=anchor_b,
+            hard_neg_cf_emb=hard_neg_cf_emb,
+            hard_neg_valid=hard_neg_valid,
+            return_metrics=False,
+        )
+        return loss
+
+
 def stage1_v2_train_step(
     model: EncoderV2Base,
     criterion: EncoderV2Stage1Loss,
@@ -4062,6 +4542,11 @@ def stage2_v2_train_step(
     aux_a: torch.Tensor | None = None,
     feats_b: torch.Tensor | None = None,
     aux_b: torch.Tensor | None = None,
+    feats_hard_neg: torch.Tensor | None = None,
+    aux_hard_neg: torch.Tensor | None = None,
+    hard_neg_valid: torch.Tensor | None = None,
+    anchor_ref: Stage1AcousticAnchorRef | None = None,
+    compiled_step_module: nn.Module | None = None,
     pair_weights: torch.Tensor | None = None,
     artist_a: torch.Tensor | None = None,
     artist_b: torch.Tensor | None = None,
@@ -4076,12 +4561,15 @@ def stage2_v2_train_step(
     ema: ModelEMA | CFOnlyModelEMA | None = None,
     grad_clip: float = 1.0,
     amp_dtype: torch.dtype | None = None,
-) -> dict[str, float]:
-    """Run one non-forgetting Stage-2 CF step (strictly frozen Stage-1 trunk)."""
+    return_metrics: bool = True,
+) -> dict[str, Any]:
+    """Run one Stage-2 CF step (frozen trunk by default, or top-N unfrozen trunk + anchor + hard negs)."""
     raw_model = getattr(model, "_orig_mod", model)
-    if not raw_model.stage2_frozen_trunk:
+    if not raw_model.stage2_mode_active:
         raw_model.enter_stage2_frozen_trunk()
-    raw_model.train()  # keeps Stage-1 modules in .eval() and trains ONLY cf_branch
+    raw_model.train()  # keeps frozen Stage-1 modules in .eval() and trains cf_branch (+ unfrozen blocks)
+    if anchor_ref is not None:
+        anchor_ref.eval()
     optimizer.zero_grad(set_to_none=True)
     need_svd = svd_target_a is not None and svd_target_b is not None
 
@@ -4091,46 +4579,124 @@ def stage2_v2_train_step(
     is_xla = dev_type == "xla"
     use_amp = amp_dtype is not None and dev_type in ("cuda", "tpu", "xla")
 
+    metrics: dict[str, Any] = {}
     with torch.amp.autocast(device_type=dev_type, dtype=amp_dtype or torch.bfloat16, enabled=use_amp):
-        if feats_a is not None and aux_a is not None and feats_b is not None and aux_b is not None:
-            # Call through `model(...)` so `torch.compile` `OptimizedModule.__call__` executes compiled graphs.
-            out_a = model(feats=feats_a, aux_stats=aux_a, return_teacher=need_svd, include_cf=True)
-            out_b = model(feats=feats_b, aux_stats=aux_b, return_teacher=need_svd, include_cf=True)
+        if compiled_step_module is not None and feats_a is not None and aux_a is not None and feats_b is not None and aux_b is not None:
+            loss = compiled_step_module(
+                feats_a,
+                aux_a,
+                feats_b,
+                aux_b,
+                feats_hard_neg=feats_hard_neg,
+                aux_hard_neg=aux_hard_neg,
+                hard_neg_valid=hard_neg_valid,
+                pair_weights=pair_weights,
+                artist_a=artist_a,
+                artist_b=artist_b,
+                idx_a=idx_a,
+                idx_b=idx_b,
+                y_matrix=y_matrix,
+                neg_weight_matrix=neg_weight_matrix,
+                extra_ignore_mask=extra_ignore_mask,
+                svd_target_a=svd_target_a,
+                svd_target_b=svd_target_b,
+                need_svd=need_svd,
+            )
+            if return_metrics:
+                metrics["loss_total"] = float(loss.detach().item())
         else:
-            assert audio_a is not None and audio_b is not None
-            out_a = model(audio_a, return_teacher=need_svd, include_cf=True)
-            out_b = model(audio_b, return_teacher=need_svd, include_cf=True)
+            hard_neg_cf_emb: torch.Tensor | None = None
+            anchor_a: dict[str, torch.Tensor] | None = None
+            anchor_b: dict[str, torch.Tensor] | None = None
 
-        loss, metrics = criterion(
-            out_a,
-            out_b,
-            pair_weights=pair_weights,
-            artist_a=artist_a,
-            artist_b=artist_b,
-            idx_a=idx_a,
-            idx_b=idx_b,
-            y_matrix=y_matrix,
-            neg_weight_matrix=neg_weight_matrix,
-            extra_ignore_mask=extra_ignore_mask,
-            svd_target_a=svd_target_a,
-            svd_target_b=svd_target_b,
-        )
+            if feats_a is not None and aux_a is not None and feats_b is not None and aux_b is not None:
+                # Call through `model(...)` so `torch.compile` `OptimizedModule.__call__` executes compiled graphs.
+                if feats_hard_neg is not None and aux_hard_neg is not None:
+                    B = feats_a.shape[0]
+                    K = feats_hard_neg.shape[1]
+                    feats_ab = torch.cat([feats_a, feats_b], dim=0)
+                    aux_ab = torch.cat([aux_a, aux_b], dim=0)
+                    feats_hn_flat = feats_hard_neg.reshape(B * K, *feats_hard_neg.shape[2:])
+                    aux_hn_flat = aux_hard_neg.reshape(B * K, *aux_hard_neg.shape[2:])
+                    out_all = model(
+                        feats=torch.cat([feats_ab, feats_hn_flat], dim=0),
+                        aux_stats=torch.cat([aux_ab, aux_hn_flat], dim=0),
+                        return_teacher=need_svd,
+                        include_cf=True,
+                    )
+                    out_a = {k: v[:B] for k, v in out_all.items()}
+                    out_b = {k: v[B : 2 * B] for k, v in out_all.items()}
+                    hard_neg_cf_emb = out_all["cf_emb"][2 * B :].reshape(B, K, -1)
+                    if anchor_ref is not None:
+                        anchor_ab = anchor_ref(feats_ab, aux_ab)
+                        anchor_a = {k: v[:B] for k, v in anchor_ab.items()}
+                        anchor_b = {k: v[B:] for k, v in anchor_ab.items()}
+                else:
+                    out_a = model(feats=feats_a, aux_stats=aux_a, return_teacher=need_svd, include_cf=True)
+                    out_b = model(feats=feats_b, aux_stats=aux_b, return_teacher=need_svd, include_cf=True)
+                    if anchor_ref is not None:
+                        B = feats_a.shape[0]
+                        anchor_ab = anchor_ref(
+                            torch.cat([feats_a, feats_b], dim=0),
+                            torch.cat([aux_a, aux_b], dim=0),
+                        )
+                        anchor_a = {k: v[:B] for k, v in anchor_ab.items()}
+                        anchor_b = {k: v[B:] for k, v in anchor_ab.items()}
+            else:
+                assert audio_a is not None and audio_b is not None
+                if anchor_ref is not None:
+                    with torch.no_grad():
+                        fa_r, aa_r = raw_model.frontend(audio_a)
+                        fb_r, ab_r = raw_model.frontend(audio_b)
+                    B = fa_r.shape[0]
+                    anchor_ab = anchor_ref(
+                        torch.cat([fa_r, fb_r], dim=0),
+                        torch.cat([aa_r, ab_r], dim=0),
+                    )
+                    anchor_a = {k: v[:B] for k, v in anchor_ab.items()}
+                    anchor_b = {k: v[B:] for k, v in anchor_ab.items()}
+                out_a = model(audio_a, return_teacher=need_svd, include_cf=True)
+                out_b = model(audio_b, return_teacher=need_svd, include_cf=True)
+
+            loss, metrics = criterion(
+                out_a,
+                out_b,
+                pair_weights=pair_weights,
+                artist_a=artist_a,
+                artist_b=artist_b,
+                idx_a=idx_a,
+                idx_b=idx_b,
+                y_matrix=y_matrix,
+                neg_weight_matrix=neg_weight_matrix,
+                extra_ignore_mask=extra_ignore_mask,
+                svd_target_a=svd_target_a,
+                svd_target_b=svd_target_b,
+                anchor_a=anchor_a,
+                anchor_b=anchor_b,
+                hard_neg_cf_emb=hard_neg_cf_emb,
+                hard_neg_valid=hard_neg_valid,
+                return_metrics=return_metrics,
+            )
 
     loss.backward()
     if grad_clip > 0.0:
         params = raw_model.stage2_trainable_parameters() + [
             p for p in criterion.parameters() if p.requires_grad
         ]
-        metrics["grad_norm"] = float(
-            torch.nn.utils.clip_grad_norm_(params, grad_clip, foreach=(not is_xla)).item()
-        )
+        gnorm_t = torch.nn.utils.clip_grad_norm_(params, grad_clip, foreach=(not is_xla))
+        if return_metrics:
+            metrics["grad_norm"] = float(gnorm_t.item())
     optimizer.step()
     if scheduler is not None:
         _step_scheduler_device_safe(scheduler, optimizer, is_xla=is_xla)
     if ema is not None:
-        metrics["ema_decay"] = float(ema.update(raw_model))
+        d_ema = float(ema.update(raw_model))
+        if return_metrics:
+            metrics["ema_decay"] = d_ema
     if is_xla:
         xla_sync()
+    if not return_metrics:
+        metrics["_loss_tensor"] = loss.detach()
     return metrics
 
 
@@ -4437,6 +5003,7 @@ def save_v2_checkpoint(
         "step": int(step),
         "stage": str(stage),
         "stage2_frozen_trunk": bool(raw_model.stage2_frozen_trunk),
+        "stage2_unfrozen_blocks": int(getattr(raw_model, "stage2_unfrozen_blocks", 0)),
         "drop_ratio": float(raw_model.drop_ratio),
         "cfg": raw_model.cfg.to_dict(),
         "model_state": model_state,
@@ -4631,6 +5198,8 @@ def load_v2_checkpoint(
         ema_load_info = apply_ema_state_to_model(raw_model, ckpt.get("ema_state"))
     if ckpt.get("stage2_frozen_trunk", False):
         raw_model.enter_stage2_frozen_trunk()
+    elif int(ckpt.get("stage2_unfrozen_blocks", 0)) > 0:
+        raw_model.enter_stage2_unfrozen_trunk(int(ckpt["stage2_unfrozen_blocks"]))
     else:
         raw_model.exit_stage2_frozen_trunk()
         if "drop_ratio" in ckpt:
@@ -4726,18 +5295,23 @@ __all__ = [
     "FeatureSpecAugment",
     "ModelEMA",
     "SpecAugmentConfig",
+    "Stage1AcousticAnchorRef",
     "Stage1ForwardLossModule",
     "Stage1LoudnessEQAugConfig",
     "Stage1LoudnessEQAugment",
     "Stage2CachedForwardLossModule",
+    "Stage2UnfrozenForwardLossModule",
     "TeacherZCAWhitener",
     "UnwrappedModelEMA",
     "apply_ema_state_to_model",
     "build_cosine_scheduler",
+    "build_stage1_anchor_reference",
+    "build_stage2_llrd_param_groups",
     "build_v2_adamw",
     "build_wsd_lr_lambda",
     "build_wsd_scheduler",
     "compute_active_drop_ratio",
+    "compute_v2_acoustic_anchor_loss",
     "in_raw_audio_parity_tail",
     "load_v2_checkpoint",
     "sanitize_scalar_target",
