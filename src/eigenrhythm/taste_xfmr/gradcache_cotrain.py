@@ -1807,7 +1807,11 @@ class GradCacheCoTrainer:
                     for st in opt.state.values():
                         if isinstance(st, dict):
                             for sk, sv in st.items():
-                                if isinstance(sv, torch.Tensor) and sv.is_floating_point():
+                                if (
+                                    isinstance(sv, torch.Tensor)
+                                    and sv.is_floating_point()
+                                    and sv.device == finite_ok_t.device
+                                ):
                                     saved_opt_state.append((st, sk, sv.detach().clone()))
                 for ema in (self.enc_ema, self.taste_ema):
                     if ema is None or not hasattr(ema, "shadow"):

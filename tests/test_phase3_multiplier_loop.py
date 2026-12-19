@@ -768,3 +768,99 @@ def test_p1_fixes_muon_step_tensor_3d_decay_static_mask_gc_flops_ndarrays_distil
     crit.half()
     w = crit.effective_weight_tensor("mix_omar")
     assert w.dtype == torch.float32
+
+
+def test_p0_gradcache_opt_state_device_guard_no_cross_device_copy(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Gate #649 P0: deferred NaN guard must skip cross-device optimizer state (e.g. CPU AdamW step)."""
+    from eigenrhythm.taste_xfmr import gradcache_cotrain as gc_mod
+    from tests.test_gradcache_cotrain import (
+        _build_tiny_encoder_v2,
+        _build_tiny_taste_model,
+        _make_index_taste_batch,
+        _make_u8_frontend_tensors,
+    )
+
+    enc = _build_tiny_encoder_v2()
+    taste = _build_tiny_taste_model()
+    feats_u8, lo_sc, aux_fp16 = _make_u8_frontend_tensors(10)
+    store = gc_mod.InMemoryFrontendStore(feats_u8, aux_fp16, lo_sc=lo_sc)
+    cfg = gc_mod.GradCacheCoTrainConfig(
+        u_static=8, micro_bs=4, encoder_unfreeze_blocks=1, anchor_weight=0.0, nan_guard_before_step=True
+    )
+    trainer = gc_mod.GradCacheCoTrainer(enc, taste, store, cfg=cfg, device="cpu", use_ema=True)
+    # Explicitly use non-fused, non-capturable AdamW (allocates state["step"] as CPU float32).
+    trainer.taste_optimizer = torch.optim.AdamW(
+        trainer.taste_trainable_params, lr=1e-3, fused=False, capturable=False
+    )
+    trainer.enc_optimizer = torch.optim.AdamW(
+        trainer.enc_trainable_params, lr=1e-3, fused=False, capturable=False
+    )
+    batch = _make_index_taste_batch(n_tracks=10)
+
+    # Warm 1 clean step so state["step"], exp_avg, and exp_avg_sq are populated.
+    trainer.step(batch, step_optimizers=True, return_metrics=True, check_finite=True)
+
+    # Verify non-fused AdamW stores step as CPU float32 and moments exist on trainer device.
+    saved_moments: list[tuple[dict[str, object], str, torch.Tensor]] = []
+    sentinels: list[dict[str, object]] = []
+    for opt in (trainer.taste_optimizer, trainer.enc_optimizer):
+        assert opt is not None
+        assert len(opt.state) > 0
+        for st in opt.state.values():
+            assert isinstance(st["step"], torch.Tensor)
+            assert st["step"].dtype == torch.float32
+            assert st["step"].device.type == "cpu"
+            for mk in ("exp_avg", "exp_avg_sq"):
+                assert isinstance(st[mk], torch.Tensor)
+                saved_moments.append((st, mk, st[mk].detach().clone()))
+            # Inject a floating-point state tensor on a different device ("meta") so any
+            # missing sv.device == finite_ok_t.device guard crashes torch.where cross-device.
+            st["__xdev_sentinel"] = torch.tensor(1.0, device="meta", dtype=torch.float32)
+            sentinels.append(st)
+
+    real_where = torch.where
+    where_calls = 0
+
+    def _checked_where(cond: object, x: object = None, y: object = None):
+        nonlocal where_calls
+        if x is not None and y is not None:
+            where_calls += 1
+            if (
+                isinstance(cond, torch.Tensor)
+                and isinstance(x, torch.Tensor)
+                and isinstance(y, torch.Tensor)
+            ):
+                assert cond.device == x.device == y.device, (
+                    f"cross-device torch.where: cond={cond.device}, x={x.device}, y={y.device}"
+                )
+            return real_where(cond, x, y)
+        return real_where(cond)
+
+    monkeypatch.setattr(torch, "where", _checked_where)
+
+    def _poison_gz(gz: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+        out = {}
+        for k, v in gz.items():
+            t = v.clone()
+            t.reshape(-1)[0] = float("nan")
+            out[k] = t
+        return out
+
+    res = trainer.step(
+        batch,
+        step_optimizers=True,
+        return_metrics=False,
+        check_finite=False,
+        corrupt_gz_hook=_poison_gz,
+    )
+    assert where_calls > 0
+    assert "_finite_ok_tensor" in res and bool(res["_finite_ok_tensor"].item()) is False
+    # Same-device moments must still be rolled back cleanly (unpoisoned).
+    for st, mk, prev in saved_moments:
+        cur = st[mk]
+        assert isinstance(cur, torch.Tensor)
+        assert torch.equal(cur, prev), f"optimizer moment {mk} poisoned on deferred NaN"
+    # Cross-device sentinel must remain untouched on meta.
+    for st in sentinels:
+        sv = st["__xdev_sentinel"]
+        assert isinstance(sv, torch.Tensor) and sv.is_meta
