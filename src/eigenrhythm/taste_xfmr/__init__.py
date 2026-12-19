@@ -128,6 +128,34 @@ _LAZY_GRADCACHE_EXPORTS = frozenset({
     "stage1_anchor_loss",
 })
 
+_LAZY_MULTIPLIER_EXPORTS = frozenset({
+    "BestRecipe",
+    "ComputeMultiplierHarness",
+    "DEFAULT_MAX_CATALOG_RAM_MB",
+    "DEFAULT_MICRO_WALL_CLOCK_S",
+    "DEFAULT_SCALE_TRANSFER_FACTOR",
+    "FinalTestGuard",
+    "HardNegCurriculumSchedule",
+    "InMemoryStage2Catalog",
+    "LeakageGuardReport",
+    "LedgerRecord",
+    "MuonAdamWHybrid",
+    "Phase3MultiplierConfig",
+    "RunResult",
+    "STRICT_MFU_FLOOR",
+    "SigLIPPairwiseLoss",
+    "assert_artist_and_track_disjoint_split",
+    "assert_valid_mfu",
+    "assert_zero_leakage",
+    "build_default_phase3_candidates",
+    "build_muon_param_groups",
+    "build_phase3_optimizer",
+    "compute_dwell_time_weights",
+    "compute_multiplier_metrics",
+    "estimate_phase3_step_flops",
+    "zeropower_via_newtonschulz5",
+})
+
 
 def __getattr__(name: str):
     if name in _LAZY_TRAIN_EXPORTS:
@@ -142,6 +170,10 @@ def __getattr__(name: str):
         from eigenrhythm.taste_xfmr import gradcache_cotrain as _gradcache
 
         return getattr(_gradcache, name)
+    if name in _LAZY_MULTIPLIER_EXPORTS:
+        from eigenrhythm.taste_xfmr import multiplier_search as _ms
+
+        return getattr(_ms, name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 __all__ = [

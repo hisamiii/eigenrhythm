@@ -4756,12 +4756,14 @@ class AsyncCUDAPrefetcher:
         slab_pool: RollingRamSlabPool | None = None,
         force_bg_thread: bool = False,
         defer_u8_dequant: bool = False,
+        cpu_transform_fn: Callable[[Any], Any] | None = None,
     ):
         self.loader = loader
         self.device = device
         self._sampler = sampler
         self._slab_pool = slab_pool
         self._defer_u8_dequant = bool(defer_u8_dequant)
+        self._cpu_transform_fn = cpu_transform_fn
         self._iter: Iterator[Any] = iter(loader)
         self._use_cuda_stream = device.type == "cuda"
         self._use_bg_thread = (device.type == "tpu") or bool(force_bg_thread)
@@ -4798,6 +4800,8 @@ class AsyncCUDAPrefetcher:
                 if (self._sampler is not None and hasattr(self._sampler, "snapshot_lightweight"))
                 else None
             )
+            if self._cpu_transform_fn is not None:
+                raw = self._cpu_transform_fn(raw)
             return raw, snap
 
         if self._slab_pool is not None:
@@ -10353,7 +10357,20 @@ def run_production_training(
                     seed=tcfg.seed + 101,
                     device=device,
                 )
-                s2_prefetch = AsyncCUDAPrefetcher(s2_loader, device)
+                def _attach_s2_pair_matrices(raw_b: dict[str, Any]) -> dict[str, Any]:
+                    la_raw = raw_b.get("local_a")
+                    lb_raw = raw_b.get("local_b")
+                    if la_raw is not None and lb_raw is not None:
+                        la_np = la_raw.numpy() if isinstance(la_raw, torch.Tensor) else np.asarray(la_raw)
+                        lb_np = lb_raw.numpy() if isinstance(lb_raw, torch.Tensor) else np.asarray(lb_raw)
+                        neg_m_np, dup_m_np = s2_train_ds.build_batch_pair_matrices(la_np, lb_np)
+                        if neg_m_np is not None:
+                            raw_b["neg_weight_matrix"] = torch.from_numpy(neg_m_np)
+                        if dup_m_np is not None:
+                            raw_b["extra_ignore_mask"] = torch.from_numpy(dup_m_np)
+                    return raw_b
+
+                s2_prefetch = AsyncCUDAPrefetcher(s2_loader, device, cpu_transform_fn=_attach_s2_pair_matrices)
                 try:
                     if s2_val_ds is not None:
                         val_rng = np.random.default_rng(int(tcfg.seed) + 777)
@@ -10404,12 +10421,8 @@ def run_production_training(
                                 f_hn_flat, a_hn_flat = model.frontend(w_hn.reshape(bh * kh, *w_hn.shape[2:]))
                             f_hn = f_hn_flat.reshape(bh, kh, *f_hn_flat.shape[1:])
                             a_hn = a_hn_flat.reshape(bh, kh, *a_hn_flat.shape[1:])
-                        neg_m_np, dup_m_np = s2_train_ds.build_batch_pair_matrices(
-                            batch_p["local_a"].detach().cpu().numpy(),
-                            batch_p["local_b"].detach().cpu().numpy(),
-                        )
-                        neg_m_t = torch.from_numpy(neg_m_np).to(device=device, non_blocking=True) if neg_m_np is not None else None
-                        dup_m_t = torch.from_numpy(dup_m_np).to(device=device, non_blocking=True) if dup_m_np is not None else None
+                        neg_m_t = batch_p.get("neg_weight_matrix")
+                        dup_m_t = batch_p.get("extra_ignore_mask")
                         s2_step_num = step + 1
                         s2_is_log_step = (
                             s2_step_num == 1

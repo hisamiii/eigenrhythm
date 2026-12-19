@@ -389,10 +389,48 @@ def run_cotrain(args: argparse.Namespace) -> dict[str, Any]:
         history: list[dict[str, Any]] = []
         t_start = time.perf_counter()
         best_paths: tuple[Path, Path] | None = None
+        log_every = max(0, int(args.log_every))
+        ckpt_every = max(0, int(args.ckpt_every))
+        nan_check_every = max(1, min(50, log_every if log_every > 0 else 50))
+        finite_ok_accum: torch.Tensor | None = None
+        finite_accum_steps = 0
 
         for step_idx in range(1, total_steps + 1):
             batch = _next_batch()
-            m = trainer.step(batch, step_optimizers=True)
+            is_log = (
+                step_idx == 1
+                or (log_every > 0 and step_idx % log_every == 0)
+                or step_idx == total_steps
+            )
+            is_ckpt = ckpt_every > 0 and step_idx % ckpt_every == 0
+            need_host_check = is_log or is_ckpt or (finite_accum_steps + 1 >= nan_check_every)
+            m = trainer.step(
+                batch,
+                step_optimizers=True,
+                return_metrics=(is_log or is_ckpt),
+                check_finite=need_host_check,
+            )
+            if not (is_log or is_ckpt):
+                ok_t = m.get("_finite_ok_tensor")
+                if isinstance(ok_t, torch.Tensor):
+                    finite_ok_accum = ok_t if finite_ok_accum is None else (finite_ok_accum & ok_t)
+                    finite_accum_steps += 1
+                if need_host_check and finite_ok_accum is not None:
+                    if not bool(finite_ok_accum.item()):
+                        raise RuntimeError(
+                            f"Fail-closed NaN/Inf guard triggered in deferred GradCache window ending at step={step_idx}"
+                        )
+                    finite_ok_accum = None
+                    finite_accum_steps = 0
+                continue
+
+            if finite_ok_accum is not None:
+                if not bool(finite_ok_accum.item()):
+                    raise RuntimeError(
+                        f"Fail-closed NaN/Inf guard triggered in deferred GradCache window before step={step_idx}"
+                    )
+                finite_ok_accum = None
+                finite_accum_steps = 0
             history.append(m)
 
             if m["loss_total"] < best_loss:
@@ -412,7 +450,7 @@ def run_cotrain(args: argparse.Namespace) -> dict[str, Any]:
                     extra={"cotrain_cfg": cotrain_cfg.to_dict(), "last_metrics": m},
                 )
 
-            if int(args.ckpt_every) > 0 and step_idx % int(args.ckpt_every) == 0:
+            if is_ckpt:
                 save_cotrain_checkpoints(
                     out_dir,
                     audio_encoder=trainer.audio_encoder,
@@ -428,7 +466,7 @@ def run_cotrain(args: argparse.Namespace) -> dict[str, Any]:
                     extra={"cotrain_cfg": cotrain_cfg.to_dict(), "last_metrics": m},
                 )
 
-            if int(args.log_every) > 0 and (step_idx == 1 or step_idx % int(args.log_every) == 0 or step_idx == total_steps):
+            if is_log:
                 elapsed = max(time.perf_counter() - t_start, 1e-6)
                 log.info(
                     "step=%d/%d | loss_total=%.4f (taste=%.4f, anc=%.4f) | "

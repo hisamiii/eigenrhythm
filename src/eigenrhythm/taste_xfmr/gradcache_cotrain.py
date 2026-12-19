@@ -1539,6 +1539,8 @@ class GradCacheCoTrainer:
         ref_unique_features: Mapping[str, torch.Tensor] | None = None,
         step_optimizers: bool = True,
         corrupt_gz_hook: Any | None = None,
+        return_metrics: bool = True,
+        check_finite: bool = True,
     ) -> dict[str, Any]:
         """Execute one mathematically exact 3-pass `GradCache` step.
 
@@ -1552,6 +1554,11 @@ class GradCacheCoTrainer:
             without calling `opt.step()` (useful for exactness verification and grad accum).
           corrupt_gz_hook: Optional callable `(G_z_dict) -> G_z_dict` used strictly by
             adversarial mutant tests to prove Pass 3 depends faithfully on Pass 2 `G_z`.
+          return_metrics: When `False`, skips `_sync_if_needed()` and all `.item()` host syncs,
+            returning device tensors under `_loss_*_tensor` / `_*_grad_norm_tensor` for
+            deferred logging on `step % log_every == 0`.
+          check_finite: When `False`, defers the host-side `bool(all_ok_t.item())` guard and
+            returns `_finite_ok_tensor` on device (caller must flush before checkpointing).
         """
         u_static = int(self.cfg.u_static)
         micro_bs = int(self.cfg.micro_bs)
@@ -1560,8 +1567,10 @@ class GradCacheCoTrainer:
         if "hist_item_idx" not in batch or "cand_item_idx" not in batch:
             raise ValueError("GradCacheCoTrainer requires index-based batch with 'hist_item_idx' and 'cand_item_idx'")
 
-        hist_item_idx_cpu = batch["hist_item_idx"].detach().cpu()
-        cand_item_idx_cpu = batch["cand_item_idx"].detach().cpu()
+        raw_h_idx = batch["hist_item_idx"].detach()
+        raw_c_idx = batch["cand_item_idx"].detach()
+        hist_item_idx_cpu = raw_h_idx if raw_h_idx.device.type == "cpu" else raw_h_idx.cpu()
+        cand_item_idx_cpu = raw_c_idx if raw_c_idx.device.type == "cpu" else raw_c_idx.cpu()
 
         # 0. Static-shape unique-track packing (with fail-closed bounds validation)
         packed = pack_unique_track_batch(
@@ -1748,6 +1757,7 @@ class GradCacheCoTrainer:
         enc_grad_norm_t = _compute_grad_norm_no_clip(self.enc_trainable_params, loss_taste)
         taste_grad_norm_t = _compute_grad_norm_no_clip(self.taste_trainable_params, loss_taste)
 
+        finite_ok_t: torch.Tensor | None = None
         if self.cfg.nan_guard_before_step:
             z_finite = torch.stack([torch.isfinite(z.detach()).all() for z in z_leaf_tuple]).all()
             all_ok_t = (
@@ -1757,7 +1767,8 @@ class GradCacheCoTrainer:
                 & torch.isfinite(taste_grad_norm_t)
                 & z_finite
             )
-            if not bool(all_ok_t.item()):
+            finite_ok_t = all_ok_t
+            if check_finite and not bool(all_ok_t.item()):
                 self._zero_grads()
                 raise GradCacheNaNError(
                     f"Fail-closed NaN/Inf guard triggered BEFORE opt.step() at step={self.global_step}: "
@@ -1791,12 +1802,31 @@ class GradCacheCoTrainer:
                 self.taste_ema.update(self.taste_model)
             self.global_step += 1
 
+        if not return_metrics:
+            out_dev: dict[str, Any] = {
+                "step": int(self.global_step),
+                "_loss_taste_tensor": loss_taste.detach(),
+                "_loss_anchor_tensor": loss_anchor_accum.detach(),
+                "_loss_total_tensor": (loss_taste.detach() + anchor_w * loss_anchor_accum.detach()),
+                "_enc_grad_norm_tensor": enc_grad_norm_t.detach(),
+                "_taste_grad_norm_tensor": taste_grad_norm_t.detach(),
+                "n_unique_total": int(packed.n_unique_total),
+                "n_unique_cached": int(packed.n_unique_cached),
+                "n_overflow_tracks": int(packed.n_overflow_tracks),
+                "has_overflow": bool(packed.has_overflow),
+            }
+            if finite_ok_t is not None:
+                out_dev["_finite_ok_tensor"] = finite_ok_t.detach()
+            return out_dev
+
         _sync_if_needed(self.device)
+        lt_val = float(loss_taste.detach().item())
+        la_val = float(loss_anchor_accum.item())
         return {
             "step": int(self.global_step),
-            "loss_taste": float(loss_taste.detach().item()),
-            "loss_anchor": float(loss_anchor_accum.item()),
-            "loss_total": float(loss_taste.detach().item() + anchor_w * loss_anchor_accum.item()),
+            "loss_taste": lt_val,
+            "loss_anchor": la_val,
+            "loss_total": float(lt_val + anchor_w * la_val),
             "enc_grad_norm": float(enc_grad_norm_t.item()),
             "taste_grad_norm": float(taste_grad_norm_t.item()),
             "n_unique_total": int(packed.n_unique_total),

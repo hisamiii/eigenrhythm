@@ -1084,6 +1084,13 @@ class EncoderV2Stage1Loss(nn.Module):
         })
         for k in self._active_dispersion_keys:
             self.register_buffer(f"disp_ema_{k}", torch.tensor(1.0, dtype=torch.float32))
+        for k in self._active_teacher_keys:
+            static_w = max(self.teacher_weights.get(k, 1.0), self.weight_floors.get(k, 0.0))
+            self.register_buffer(
+                f"_static_eff_w_{k}",
+                torch.tensor(float(static_w), dtype=torch.float32),
+                persistent=False,
+            )
 
     def _load_from_state_dict(
         self,
@@ -1367,11 +1374,19 @@ class EncoderV2Stage1Loss(nn.Module):
         return torch.where(has_ok, raw, zero), has_ok.float()
 
     def effective_weight_tensor(self, key: str) -> torch.Tensor:
-        """Compute floor-protected effective weight for head `key`."""
+        """Compute floor-protected effective weight for head `key` with zero H2D allocation."""
         prior_w = self.teacher_weights.get(key, 1.0)
         floor_w = self.weight_floors.get(key, 0.0)
         if not self.use_uncertainty_weighting:
-            return torch.tensor(max(prior_w, floor_w), dtype=torch.float32, device=self.log_vars[key].device)
+            buf_name = f"_static_eff_w_{key}"
+            dev = self.log_vars[key].device
+            static_w = float(max(prior_w, floor_w))
+            if hasattr(self, buf_name):
+                buf: torch.Tensor = getattr(self, buf_name)
+                if buf.device != dev:
+                    buf = buf.to(device=dev)
+                return buf
+            return self.log_vars[key].new_full((), static_w, dtype=torch.float32)
         lv = self.bounded_log_var(key)
         raw_eff = prior_w * torch.exp(-lv)
         return torch.clamp(raw_eff, min=floor_w)
