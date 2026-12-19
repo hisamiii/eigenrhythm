@@ -32,6 +32,7 @@ from eigenrhythm.taste_xfmr.multiplier_search import (
     assert_valid_mfu,
     assert_zero_leakage,
     build_default_phase3_candidates,
+    build_muon_param_groups,
     build_phase3_optimizer,
     compute_dwell_time_weights,
     estimate_phase3_step_flops,
@@ -502,3 +503,268 @@ def test_hard_neg_curriculum_and_flops_accounting() -> None:
         mcfg, Phase3MultiplierConfig(use_muon=True), batch_size=8, hist_len=16, n_candidates=16, model=model
     )
     assert f_adam > 0.0 and f_muon > f_adam
+
+
+# ---------------------------------------------------------------------------
+# Gate #648 P0 & P1 Regression Tests
+# ---------------------------------------------------------------------------
+
+
+def test_p0_1_gradcache_xla_step_barrier_on_return_metrics_false(monkeypatch: pytest.MonkeyPatch) -> None:
+    """P0 #1: return_metrics=False must emit xla_sync(wait=False) on XLA devices."""
+    from eigenrhythm.taste_xfmr import gradcache_cotrain as gc_mod
+    from tests.test_gradcache_cotrain import (
+        _build_tiny_encoder_v2,
+        _build_tiny_taste_model,
+        _make_index_taste_batch,
+        _make_u8_frontend_tensors,
+    )
+
+    enc = _build_tiny_encoder_v2()
+    taste = _build_tiny_taste_model()
+    feats_u8, lo_sc, aux_fp16 = _make_u8_frontend_tensors(10)
+    store = gc_mod.InMemoryFrontendStore(feats_u8, aux_fp16, lo_sc=lo_sc)
+    cfg = gc_mod.GradCacheCoTrainConfig(u_static=8, micro_bs=4, encoder_unfreeze_blocks=1, anchor_weight=0.0)
+    trainer = gc_mod.GradCacheCoTrainer(enc, taste, store, cfg=cfg, device="cpu")
+    batch = _make_index_taste_batch(n_tracks=10)
+
+    sync_calls: list[bool] = []
+    monkeypatch.setattr(gc_mod, "is_xla_device", lambda _dev: True)
+    monkeypatch.setattr(gc_mod, "xla_sync", lambda wait=False: sync_calls.append(bool(wait)))
+
+    out = trainer.step(batch, step_optimizers=True, return_metrics=False, check_finite=False)
+    assert "_loss_total_tensor" in out
+    assert "_finite_ok_tensor" in out
+    assert sync_calls == [False], f"expected exactly one xla_sync(wait=False), got {sync_calls}"
+
+
+def test_p0_2_gradcache_nan_guard_deferred_no_weight_or_ema_poison() -> None:
+    """P0 #2: deferred check_finite=False must never poison weights/EMA on NaN; return_metrics=True must raise."""
+    from eigenrhythm.taste_xfmr import gradcache_cotrain as gc_mod
+    from tests.test_gradcache_cotrain import (
+        _build_tiny_encoder_v2,
+        _build_tiny_taste_model,
+        _make_index_taste_batch,
+        _make_u8_frontend_tensors,
+    )
+
+    enc = _build_tiny_encoder_v2()
+    taste = _build_tiny_taste_model()
+    feats_u8, lo_sc, aux_fp16 = _make_u8_frontend_tensors(10)
+    store = gc_mod.InMemoryFrontendStore(feats_u8, aux_fp16, lo_sc=lo_sc)
+    cfg = gc_mod.GradCacheCoTrainConfig(
+        u_static=8, micro_bs=4, encoder_unfreeze_blocks=1, anchor_weight=0.0, nan_guard_before_step=True
+    )
+    trainer = gc_mod.GradCacheCoTrainer(enc, taste, store, cfg=cfg, device="cpu", use_ema=True)
+    batch = _make_index_taste_batch(n_tracks=10)
+
+    # Warm 1 clean step so optimizer state and EMA are populated
+    trainer.step(batch, step_optimizers=True, return_metrics=True, check_finite=True)
+
+    enc_before = {k: v.detach().clone() for k, v in trainer.audio_encoder.state_dict().items()}
+    taste_before = {k: v.detach().clone() for k, v in trainer.taste_model.state_dict().items()}
+    enc_ema_before = {k: v.detach().clone() for k, v in trainer.enc_ema.shadow.items()}
+    taste_ema_before = {k: v.detach().clone() for k, v in trainer.taste_ema.shadow.items()}
+
+    def _poison_gz(gz: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+        out = {}
+        for k, v in gz.items():
+            t = v.clone()
+            t.reshape(-1)[0] = float("nan")
+            out[k] = t
+        return out
+
+    # Deferred step with NaN must flag _finite_ok_tensor=False AND leave weights + EMA untouched
+    res = trainer.step(
+        batch,
+        step_optimizers=True,
+        return_metrics=False,
+        check_finite=False,
+        corrupt_gz_hook=_poison_gz,
+    )
+    assert "_finite_ok_tensor" in res and bool(res["_finite_ok_tensor"].item()) is False
+    for k, v_prev in enc_before.items():
+        assert torch.equal(trainer.audio_encoder.state_dict()[k], v_prev), f"enc poisoned on {k}"
+    for k, v_prev in taste_before.items():
+        assert torch.equal(trainer.taste_model.state_dict()[k], v_prev), f"taste poisoned on {k}"
+    for k, v_prev in enc_ema_before.items():
+        assert torch.equal(trainer.enc_ema.shadow[k], v_prev), f"enc_ema poisoned on {k}"
+    for k, v_prev in taste_ema_before.items():
+        assert torch.equal(trainer.taste_ema.shadow[k], v_prev), f"taste_ema poisoned on {k}"
+
+    # return_metrics=True with check_finite=False MUST still fail closed (already host-sync step)
+    with pytest.raises(gc_mod.GradCacheNaNError):
+        trainer.step(
+            batch,
+            step_optimizers=True,
+            return_metrics=True,
+            check_finite=False,
+            corrupt_gz_hook=_poison_gz,
+        )
+
+
+def test_p0_3_siglip_soft_label_bce_proper_optimum_and_gradients() -> None:
+    """P0 #3: soft targets use BCE-with-logits with exact SigLIP binary parity and true optimum log(p/(1-p))."""
+    import torch.nn.functional as F
+
+    # Exact parity on binary {0, 1} targets
+    loss_fn = SigLIPPairwiseLoss(logit_scale_init=0.0, logit_bias_init=0.0)
+    torch.manual_seed(7)
+    q = torch.randn(4, 8)
+    k = torch.randn(4, 8)
+    l_bce, _ = loss_fn(q, k)
+    logits = F.normalize(q, dim=-1) @ F.normalize(k, dim=-1).T
+    labels_pm1 = 2.0 * torch.eye(4) - 1.0
+    l_ref = (-F.logsigmoid(labels_pm1 * logits)).sum() / 4.0
+    assert torch.allclose(l_bce, l_ref, atol=1e-5)
+
+    # Proper soft-target gradient checks directly on BCE formula used inside SigLIPPairwiseLoss
+    # 1) Nonzero gradient at p=0.5 when logit != 0
+    logit_half = torch.tensor(2.0, requires_grad=True)
+    loss_half = F.binary_cross_entropy_with_logits(logit_half, torch.tensor(0.5))
+    loss_half.backward()
+    assert logit_half.grad is not None and float(logit_half.grad.item()) > 0.3
+
+    # 2) At p=0.7, logit=5.0 (> log(0.7/0.3) ~= 0.8473), gradient must be positive (pushes logit down)
+    logit_hi = torch.tensor(5.0, requires_grad=True)
+    loss_hi = F.binary_cross_entropy_with_logits(logit_hi, torch.tensor(0.7))
+    loss_hi.backward()
+    assert logit_hi.grad is not None and float(logit_hi.grad.item()) > 0.25
+
+    # 3) At true optimum p=0.7, logit=log(0.7/0.3), gradient is 0
+    opt_logit = torch.tensor(math.log(0.7 / 0.3), requires_grad=True)
+    loss_opt = F.binary_cross_entropy_with_logits(opt_logit, torch.tensor(0.7))
+    loss_opt.backward()
+    assert opt_logit.grad is not None and abs(float(opt_logit.grad.item())) < 1e-6
+
+
+def test_p0_4_harness_mfu_bool_over100_target_and_3x_both_gates(tmp_path: Path) -> None:
+    """P0 #4: reject bool/>1.0 MFU, nonfinite/<=0 target ratios, and fake 0.1s or low-FLOPs 3x runs."""
+    for bad_mfu in (True, False, 1.01, 1.5):
+        with pytest.raises(ValueError):
+            assert_valid_mfu(bad_mfu)  # type: ignore[arg-type]
+    assert assert_valid_mfu(1.0) == pytest.approx(1.0)
+
+    h = ComputeMultiplierHarness(tmp_path / "p0_4", micro_wall_clock_s=300.0, scale_transfer_factor=3.0)
+    base_1x = _make_result(val_metric=0.40, wall_s=300.0, flops=1e15, steps=1000, mfu=0.35)
+    assert h.record_baseline("base", {"b": 1}, base_1x, scale_factor=1.0).decision == "baseline_accepted"
+
+    # Non-finite or <= 0 wall_to_target_s / flops_to_target must fail closed
+    for bad_kw in (
+        {"wall_to_target_s": float("nan")},
+        {"wall_to_target_s": 0.0},
+        {"flops_to_target": float("inf")},
+        {"flops_to_target": -10.0},
+    ):
+        r = RunResult(
+            val_metric=0.50,
+            wall_clock_s=300.0,
+            total_flops=1e15,
+            steps=1000,
+            mfu=0.35,
+            leakage_guard=_good_report(),
+            **bad_kw,
+        )
+        assert h.evaluate_candidate("bad_target", {"c": 1}, r).decision == "rejected_invalid_budget"
+
+    # Scaled baseline with fake 0.1s wall_clock (even with 3x FLOPs/steps) MUST fail
+    fake_base_fast = _make_result(val_metric=0.41, wall_s=0.1, flops=3e15, steps=3000, mfu=0.35)
+    assert h.record_baseline("base", {"b": 1}, fake_base_fast, scale_factor=3.0).decision == "rejected_insufficient_scale"
+    # Scaled baseline with fake 1/100x FLOPs (even with 3x wall_clock) MUST fail
+    fake_base_lowf = _make_result(val_metric=0.41, wall_s=900.0, flops=1e13, steps=3000, mfu=0.35)
+    assert h.record_baseline("base", {"b": 1}, fake_base_lowf, scale_factor=3.0).decision == "rejected_insufficient_scale"
+
+    # Valid 3x baseline accepted
+    base_3x = _make_result(val_metric=0.42, wall_s=900.0, flops=3e15, steps=3000, mfu=0.35)
+    assert h.record_baseline("base", {"b": 1}, base_3x, scale_factor=3.0).decision == "baseline_accepted"
+
+    # Stage candidate winner at 1x, then reject fake 0.1s / low-FLOPs 3x transfer
+    for cname, fake_3x in (
+        ("cand_fast", _make_result(val_metric=0.55, wall_s=0.1, flops=3e15, steps=3000, mfu=0.35)),
+        ("cand_lowf", _make_result(val_metric=0.55, wall_s=900.0, flops=1e13, steps=3000, mfu=0.35)),
+    ):
+        c1 = _make_result(val_metric=0.50, wall_s=300.0, flops=1e15, steps=1000, mfu=0.35)
+        assert h.evaluate_candidate(cname, {"c": 1}, c1).decision == "pending_scale_transfer"
+        assert h.confirm_scale_transfer(cname, {"c": 1}, fake_3x, scale_factor=3.0).decision == "rejected_insufficient_scale"
+
+
+def test_p1_fixes_muon_step_tensor_3d_decay_static_mask_gc_flops_ndarrays_distill_fp32() -> None:
+    """P1 regressions for XLA step tensor, >=3D weight decay, static sort mask, GC FLOPs, collab split, fp32 buf."""
+    # 1. AdamW step stored as 0-d tensor & >=3D param routed to adamw_decay (not weight_decay=0.0)
+    class _Net3D(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.lin = nn.Linear(8, 4)
+            self.conv = nn.Conv1d(4, 4, kernel_size=3)  # 3D weight tensor
+            self.norm = nn.LayerNorm(4)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.norm(self.lin(x))
+
+    net = _Net3D()
+    groups = build_muon_param_groups(net, lr=1e-3, weight_decay=0.05)
+    by_name = {g["name"]: g for g in groups}
+    assert "muon_2d_decay" in by_name
+    assert "adamw_decay" in by_name and by_name["adamw_decay"]["weight_decay"] == pytest.approx(0.05)
+    assert any(p is net.conv.weight for p in by_name["adamw_decay"]["params"])
+    assert not any(p is net.conv.weight for p in by_name["adamw_no_decay"]["params"])
+
+    opt = MuonAdamWHybrid(groups, lr=1e-3, weight_decay=0.05)
+    net.conv.weight.grad = torch.randn_like(net.conv.weight)
+    net.norm.weight.grad = torch.randn_like(net.norm.weight)
+    net.lin.weight.grad = torch.randn_like(net.lin.weight)
+    opt.step()
+    st_3d = opt.state[net.conv.weight]
+    assert isinstance(st_3d["step"], torch.Tensor) and st_3d["step"].ndim == 0
+    assert float(st_3d["step"].item()) == pytest.approx(1.0)
+
+    # 2. HardNegCurriculumSchedule.apply_soft_mask uses fixed-shape argsort (no dynamic topk k)
+    ms_src = (REPO_ROOT / "src/eigenrhythm/taste_xfmr/multiplier_search.py").read_text(encoding="utf-8")
+    ms_tree = ast.parse(ms_src, filename="multiplier_search.py")
+    mask_fn = _get_func_or_method(ms_tree, "HardNegCurriculumSchedule.apply_soft_mask")
+    topk_calls = [
+        n.lineno
+        for n in ast.walk(mask_fn)
+        if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr == "topk"
+    ]
+    assert topk_calls == [], f"dynamic topk found in apply_soft_mask: {topk_calls}"
+
+    # 3. estimate_phase3_step_flops includes GradCache encoder/recompute FLOPs
+    mcfg = TasteXfmrConfig.tiny()
+    f_no_gc = estimate_phase3_step_flops(
+        mcfg, Phase3MultiplierConfig(use_gradcache=False), batch_size=8, hist_len=16, n_candidates=16
+    )
+    f_gc_est = estimate_phase3_step_flops(
+        mcfg, Phase3MultiplierConfig(use_gradcache=True), batch_size=8, hist_len=16, n_candidates=16
+    )
+    f_gc_exact = estimate_phase3_step_flops(
+        mcfg,
+        Phase3MultiplierConfig(use_gradcache=True, gradcache_u_static=512, gradcache_micro_bs=64),
+        batch_size=8,
+        hist_len=16,
+        n_candidates=16,
+        encoder_params=10_000_000,
+    )
+    assert f_gc_est > f_no_gc and f_gc_exact > f_no_gc
+
+    # 4. np.ndarray inputs + & collab split + case-insensitive track IDs
+    with pytest.raises(ValueError, match="tv_artist_ov=1"):
+        assert_artist_and_track_disjoint_split(
+            np.array(["t1", "t2"]),
+            np.array(["t3", "t4"]),
+            np.array(["Artist A & Artist B"]),
+            np.array(["artist b"]),
+        )
+    with pytest.raises(ValueError, match="tv_track_ov=1"):
+        assert_artist_and_track_disjoint_split(
+            np.array(["TRK_1"]),
+            np.array(["trk_1"]),
+            np.array(["Artist A"]),
+            np.array(["Artist B"]),
+        )
+
+    # 5. distill._static_eff_w_{k} always returned as float32 even after .half()
+    crit = EncoderV2Stage1Loss(use_uncertainty_weighting=False)
+    crit.half()
+    w = crit.effective_weight_tensor("mix_omar")
+    assert w.dtype == torch.float32

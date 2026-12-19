@@ -1383,8 +1383,8 @@ class EncoderV2Stage1Loss(nn.Module):
             static_w = float(max(prior_w, floor_w))
             if hasattr(self, buf_name):
                 buf: torch.Tensor = getattr(self, buf_name)
-                if buf.device != dev:
-                    buf = buf.to(device=dev)
+                if buf.device != dev or buf.dtype != torch.float32:
+                    buf = buf.to(device=dev, dtype=torch.float32)
                 return buf
             return self.log_vars[key].new_full((), static_w, dtype=torch.float32)
         lv = self.bounded_log_var(key)

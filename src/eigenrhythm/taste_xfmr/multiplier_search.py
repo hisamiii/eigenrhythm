@@ -37,7 +37,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from eigenrhythm.taste_xfmr.model import TasteXfmrConfig
-from eigenrhythm.textnorm import norm_artist_nfkd
+from eigenrhythm.textnorm import norm_artist_nfkd, split_artists
 
 # Non-negotiable Phase-3 search constants (never silently lower STRICT_MFU_FLOOR).
 STRICT_MFU_FLOOR: float = 0.30
@@ -86,7 +86,7 @@ def _normalize_id_set(
     *,
     canonicalize_artist: bool = False,
 ) -> set[str]:
-    if not ids:
+    if len(ids) == 0:
         raise ValueError(f"{split_name} id list is empty; failing closed")
     out: set[str] = set()
     for raw in ids:
@@ -96,10 +96,17 @@ def _normalize_id_set(
         if not s:
             raise ValueError(f"{split_name} contains blank id; failing closed")
         if canonicalize_artist:
-            norm = norm_artist_nfkd(s)
-            out.add(norm if norm else s.lower())
+            parts = split_artists(s)
+            if not parts:
+                norm = norm_artist_nfkd(s)
+                out.add(norm if norm else s.lower())
+            else:
+                for part in parts:
+                    norm = norm_artist_nfkd(part)
+                    if norm:
+                        out.add(norm)
         else:
-            out.add(s)
+            out.add(s.lower())
     return out
 
 
@@ -184,19 +191,23 @@ def assert_artist_and_track_disjoint_split(
 
 
 def assert_valid_mfu(mfu: float | None, floor: float = STRICT_MFU_FLOOR) -> float:
-    """Strictly reject non-finite, missing, or below-floor achieved MFU."""
+    """Strictly reject bool, missing, non-finite, below-floor, or unphysical (>1.0) MFU."""
     if not math.isfinite(floor) or floor < STRICT_MFU_FLOOR:
         raise ValueError(
             f"mfu floor {floor!r} is invalid or below STRICT_MFU_FLOOR={STRICT_MFU_FLOOR:.2f}; "
             "refusing to silently lower the gate"
         )
     if mfu is None:
-        raise ValueError(f"MFU missing (None); required finite value >= {floor:.3f}")
+        raise ValueError(f"MFU missing (None); required finite value in [{floor:.3f}, 1.0]")
+    if isinstance(mfu, bool):
+        raise ValueError(f"MFU must be numeric, got bool ({mfu!r})")
     mfu_f = float(mfu)
     if not math.isfinite(mfu_f):
-        raise ValueError(f"MFU is non-finite ({mfu!r}); required finite value >= {floor:.3f}")
+        raise ValueError(f"MFU is non-finite ({mfu!r}); required finite value in [{floor:.3f}, 1.0]")
     if mfu_f < floor:
         raise ValueError(f"MFU {mfu_f:.4f} < strict floor {floor:.3f}")
+    if mfu_f > 1.0:
+        raise ValueError(f"MFU {mfu_f:.4f} > 1.0 (unphysical >100% MFU); failing closed")
     return mfu_f
 
 
@@ -472,11 +483,14 @@ class MuonAdamWHybrid(torch.optim.Optimizer):
                     p.add_(orth.to(dtype=p.dtype), alpha=-lr * muon_lr_mult * scale)
                 else:
                     if "step" not in state:
-                        state["step"] = 0
+                        state["step"] = torch.zeros((), dtype=torch.float32, device=p.device)
                         state["exp_avg"] = torch.zeros_like(p, dtype=torch.float32)
                         state["exp_avg_sq"] = torch.zeros_like(p, dtype=torch.float32)
-                    state["step"] += 1
-                    t = state["step"]
+                    step_t = state["step"]
+                    if not isinstance(step_t, torch.Tensor):
+                        step_t = torch.tensor(float(step_t), dtype=torch.float32, device=p.device)
+                        state["step"] = step_t
+                    step_t.add_(1.0)
                     exp_avg = state["exp_avg"]
                     exp_avg_sq = state["exp_avg_sq"]
                     g_f = grad.float()
@@ -484,14 +498,15 @@ class MuonAdamWHybrid(torch.optim.Optimizer):
                     exp_avg.mul_(beta1).add_(g_f, alpha=1.0 - beta1)
                     exp_avg_sq.mul_(beta2).addcmul_(g_f, g_f, value=1.0 - beta2)
 
-                    bc1 = 1.0 - (beta1 ** t)
-                    bc2 = 1.0 - (beta2 ** t)
-                    step_size = lr / bc1
-                    denom = (exp_avg_sq.sqrt() / math.sqrt(bc2)).add_(eps)
+                    bc1 = 1.0 - torch.pow(step_t.new_full((), beta1), step_t)
+                    bc2 = 1.0 - torch.pow(step_t.new_full((), beta2), step_t)
+                    step_size_t = lr / bc1
+                    denom = (exp_avg_sq.sqrt() / bc2.sqrt()).add_(eps)
 
                     if wd != 0.0:
                         p.mul_(1.0 - lr * wd)
-                    p.add_((exp_avg / denom).to(dtype=p.dtype), alpha=-step_size)
+                    update = (exp_avg / denom) * step_size_t
+                    p.add_(update.to(dtype=p.dtype), alpha=-1.0)
 
         return loss
 
@@ -503,18 +518,21 @@ def build_muon_param_groups(
     weight_decay: float = 0.01,
     muon_lr_mult: float = 1.0,
 ) -> list[dict[str, Any]]:
-    """Split trainable params into Muon (2D decayed matrices) and AdamW (1D/bias/norm/embed)."""
+    """Split trainable params into Muon (2D decayed matrices), AdamW decay (>=3D/non-Muon), and AdamW no-decay."""
     decay_2d: list[nn.Parameter] = []
+    decay_adamw: list[nn.Parameter] = []
     no_decay: list[nn.Parameter] = []
     seen: set[int] = set()
     for name, p in model.named_parameters():
         if not p.requires_grad or id(p) in seen:
             continue
         seen.add(id(p))
-        if _is_no_decay_param(name, p) or p.ndim != 2 or min(p.size(0), p.size(1)) < 2:
+        if _is_no_decay_param(name, p):
             no_decay.append(p)
-        else:
+        elif p.ndim == 2 and min(p.size(0), p.size(1)) >= 2:
             decay_2d.append(p)
+        else:
+            decay_adamw.append(p)
     groups: list[dict[str, Any]] = []
     if decay_2d:
         groups.append({
@@ -524,6 +542,15 @@ def build_muon_param_groups(
             "muon_lr_mult": float(muon_lr_mult),
             "weight_decay": float(weight_decay),
             "use_muon": True,
+        })
+    if decay_adamw:
+        groups.append({
+            "name": "adamw_decay",
+            "params": decay_adamw,
+            "lr": float(lr),
+            "muon_lr_mult": 1.0,
+            "weight_decay": float(weight_decay),
+            "use_muon": False,
         })
     if no_decay:
         groups.append({
@@ -601,11 +628,12 @@ class SigLIPPairwiseLoss(nn.Module):
         logits = (q @ k.transpose(0, 1)) * scale + self.logit_bias
 
         if soft_targets is not None:
-            # Map soft labels in [0, 1] to [-1, +1] for completion/dwell soft supervision.
-            labels = 2.0 * soft_targets.float().clamp(0.0, 1.0) - 1.0
+            targets = soft_targets.float().clamp(0.0, 1.0)
         else:
-            labels = 2.0 * torch.eye(bsz, device=logits.device, dtype=torch.float32) - 1.0
-        per_pair = -F.logsigmoid(labels * logits)
+            targets = torch.eye(bsz, device=logits.device, dtype=torch.float32)
+        # Proper cross-entropy: exact SigLIP for binary {0, 1} targets and proper
+        # optimum logit = log(p / (1 - p)) for soft targets p in (0, 1).
+        per_pair = F.binary_cross_entropy_with_logits(logits, targets, reduction="none")
 
         if dwell_weights is not None:
             dw = dwell_weights.float().clamp_min(0.0)
@@ -665,16 +693,18 @@ class HardNegCurriculumSchedule:
         *,
         valid_neg_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """Static-shape top-k curriculum weighting over negative candidates (zero host syncs)."""
-        B, C = neg_scores.shape
+        """Static fixed-shape sort/rank curriculum mask over negatives (zero host syncs, no dynamic topk k)."""
+        _B, C = neg_scores.shape
         frac, _ = self.get(step, total_steps)
         k = max(1, min(C, int(round(C * frac))))
         masked = neg_scores.detach()
         if valid_neg_mask is not None:
             masked = masked.masked_fill(~valid_neg_mask.to(device=neg_scores.device, dtype=torch.bool), -1e9)
-        _, topk_idx = torch.topk(masked, k=k, dim=-1, largest=True, sorted=False)
-        out = torch.zeros_like(masked)
-        out.scatter_(1, topk_idx, 1.0)
+        # Fixed-shape argsort + rank threshold keeps tensor shapes identical across every step on XLA.
+        order = torch.argsort(masked, dim=-1, descending=True)
+        ranks = torch.argsort(order, dim=-1)
+        k_t = masked.new_full((), float(k))
+        out = (ranks.to(dtype=masked.dtype) < k_t).to(dtype=masked.dtype)
         if valid_neg_mask is not None:
             out = out * valid_neg_mask.to(device=out.device, dtype=out.dtype)
         return out
@@ -774,8 +804,16 @@ def estimate_phase3_step_flops(
     hist_len: int,
     n_candidates: int,
     model: nn.Module | None = None,
+    encoder_params: int | None = None,
+    encoder_fwd_flops_per_track: float | None = None,
 ) -> float:
-    """Exact analytical FLOPs per Phase-3 step, reusing `estimate_taste_xfmr_step_flops`."""
+    """Exact analytical FLOPs per Phase-3 step, reusing `estimate_taste_xfmr_step_flops`.
+
+    Includes:
+      - Muon 5-step quintic Newton-Schulz orthogonalization FLOPs when `use_muon=True`.
+      - GradCache Pass 1 (`no_grad` fwd) + Pass 3 (fwd+bwd recompute) FLOPs over
+        `gradcache_u_static` tracks when `use_gradcache=True`.
+    """
     from eigenrhythm.taste_xfmr.train import estimate_taste_xfmr_step_flops
 
     n_params = sum(p.numel() for p in model.parameters() if p.requires_grad) if model is not None else None
@@ -800,7 +838,20 @@ def estimate_phase3_step_flops(
                 # A = X@X^T (2*s^2*l), A@A (2*s^3), B@X (2*s^2*l) per NS iteration
                 muon_flops += float(mult_cfg.muon_ns_steps) * (4.0 * short * short * long_ + 2.0 * short * short * short)
 
-    return base_flops + muon_flops
+    gradcache_flops = 0.0
+    if mult_cfg.use_gradcache:
+        u_static = float(mult_cfg.gradcache_u_static)
+        if encoder_fwd_flops_per_track is not None and encoder_fwd_flops_per_track > 0.0:
+            # Pass 1 (1x fwd) + Pass 3 (1x fwd + 2x bwd) = 4x forward FLOPs per unique track
+            gradcache_flops = 4.0 * u_static * float(encoder_fwd_flops_per_track)
+        elif encoder_params is not None and int(encoder_params) > 0:
+            # Pass 1 (2 FLOPs/param) + Pass 3 (6 FLOPs/param) = 8 FLOPs/param per unique track
+            gradcache_flops = 8.0 * u_static * float(encoder_params)
+        else:
+            # Conservative Pass-3 activation recompute factor when encoder size is omitted
+            gradcache_flops = (1.0 / 3.0) * base_flops
+
+    return base_flops + muon_flops + gradcache_flops
 
 
 def build_default_phase3_candidates() -> list[tuple[str, dict[str, Any]]]:
@@ -1156,6 +1207,20 @@ class ComputeMultiplierHarness:
             return "rejected_invalid_budget", f"total_flops must be positive finite, got {result.total_flops!r}"
         if result.steps <= 0:
             return "rejected_invalid_budget", f"steps must be positive int, got {result.steps!r}"
+        if result.wall_to_target_s is not None and (
+            not math.isfinite(result.wall_to_target_s) or result.wall_to_target_s <= 0.0
+        ):
+            return (
+                "rejected_invalid_budget",
+                f"wall_to_target_s must be positive finite when set, got {result.wall_to_target_s!r}",
+            )
+        if result.flops_to_target is not None and (
+            not math.isfinite(result.flops_to_target) or result.flops_to_target <= 0.0
+        ):
+            return (
+                "rejected_invalid_budget",
+                f"flops_to_target must be positive finite when set, got {result.flops_to_target!r}",
+            )
         for k, v in result.metrics_extra.items():
             if not math.isfinite(v):
                 return "rejected_nonfinite", f"metrics_extra[{k!r}] is non-finite ({v!r})"
@@ -1267,11 +1332,14 @@ class ComputeMultiplierHarness:
 
         if scale_factor >= self.scale_transfer_factor and 1.0 in self._baselines:
             _, base_1x = self._baselines[1.0]
-            wall_ok = result.wall_clock_s >= self.scale_transfer_factor * base_1x.wall_clock_s * (
+            min_wall_ref = max(base_1x.wall_clock_s, self.micro_wall_clock_s)
+            wall_ok = result.wall_clock_s >= scale_factor * min_wall_ref * (
                 1.0 - self.wall_tolerance_pct
             )
-            steps_ok = result.steps >= self.scale_transfer_factor * base_1x.steps
-            if not (wall_ok or steps_ok):
+            flops_ok = result.total_flops >= scale_factor * base_1x.total_flops * (
+                1.0 - self.flops_tolerance_pct
+            )
+            if not (wall_ok and flops_ok):
                 rec = self._build_record(
                     run_id=self._make_run_id(name, scale_factor),
                     candidate_name=name,
@@ -1282,7 +1350,11 @@ class ComputeMultiplierHarness:
                     result=result,
                     ratios=self._empty_ratios(),
                     decision="rejected_insufficient_scale",
-                    reason=f"scaled baseline at {scale_factor}x must have >= {self.scale_transfer_factor}x wall_clock or steps",
+                    reason=(
+                        f"scaled baseline at {scale_factor:g}x must have BOTH "
+                        f"wall_clock >= {scale_factor:g}x micro_wall_clock_s AND "
+                        f"total_flops >= {scale_factor:g}x 1x baseline FLOPs"
+                    ),
                 )
                 return self._record_and_revert(rec, trigger_callback=False)
 
@@ -1453,9 +1525,10 @@ class ComputeMultiplierHarness:
             if name in self.best.pending_scale_transfer:
                 self.best.pending_scale_transfer.remove(name)
 
-        wall_scaled = result.wall_clock_s >= scale_factor * base_1x.wall_clock_s * (1.0 - self.wall_tolerance_pct)
-        steps_scaled = result.steps >= scale_factor * base_1x.steps
-        if not (wall_scaled or steps_scaled):
+        min_wall_ref = max(base_1x.wall_clock_s, self.micro_wall_clock_s)
+        wall_scaled = result.wall_clock_s >= scale_factor * min_wall_ref * (1.0 - self.wall_tolerance_pct)
+        flops_scaled = result.total_flops >= scale_factor * base_1x.total_flops * (1.0 - self.flops_tolerance_pct)
+        if not (wall_scaled and flops_scaled):
             _clear_pending()
             rec = self._build_record(
                 run_id=run_id,
@@ -1467,7 +1540,10 @@ class ComputeMultiplierHarness:
                 result=result,
                 ratios=self._empty_ratios(),
                 decision="rejected_insufficient_scale",
-                reason=f"scale-transfer run must have >= {scale_factor:g}x wall_clock or steps vs 1x baseline",
+                reason=(
+                    f"scale-transfer run must have BOTH wall_clock >= {scale_factor:g}x "
+                    f"micro_wall_clock_s AND total_flops >= {scale_factor:g}x 1x baseline FLOPs"
+                ),
             )
             return self._record_and_revert(rec, trigger_callback=True)
 

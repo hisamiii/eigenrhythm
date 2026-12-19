@@ -1768,7 +1768,7 @@ class GradCacheCoTrainer:
                 & z_finite
             )
             finite_ok_t = all_ok_t
-            if check_finite and not bool(all_ok_t.item()):
+            if (check_finite or return_metrics) and not bool(all_ok_t.item()):
                 self._zero_grads()
                 raise GradCacheNaNError(
                     f"Fail-closed NaN/Inf guard triggered BEFORE opt.step() at step={self.global_step}: "
@@ -1780,6 +1780,42 @@ class GradCacheCoTrainer:
                 )
 
         if step_optimizers:
+            # On deferred check_finite=False steps with nan_guard_before_step=True, guard
+            # weights, optimizer state, and EMA shadows on-device with zero host syncs so
+            # a NaN/Inf step can never poison trainable weights or EMA.
+            guard_deferred = (
+                finite_ok_t is not None
+                and not (check_finite or return_metrics)
+            )
+            saved_params: list[tuple[torch.Tensor, torch.Tensor]] = []
+            saved_opt_state: list[tuple[dict[str, Any], str, torch.Tensor]] = []
+            saved_ema_shadows: list[tuple[dict[str, torch.Tensor], str, torch.Tensor]] = []
+            if guard_deferred:
+                assert finite_ok_t is not None
+                all_trainable = list(self.taste_trainable_params) + list(self.enc_trainable_params)
+                seen_pids: set[int] = set()
+                for p in all_trainable:
+                    if id(p) in seen_pids:
+                        continue
+                    seen_pids.add(id(p))
+                    saved_params.append((p, p.detach().clone()))
+                    if p.grad is not None:
+                        p.grad.copy_(torch.where(finite_ok_t, p.grad, torch.zeros_like(p.grad)))
+                for opt in (self.taste_optimizer, self.enc_optimizer):
+                    if opt is None:
+                        continue
+                    for st in opt.state.values():
+                        if isinstance(st, dict):
+                            for sk, sv in st.items():
+                                if isinstance(sv, torch.Tensor) and sv.is_floating_point():
+                                    saved_opt_state.append((st, sk, sv.detach().clone()))
+                for ema in (self.enc_ema, self.taste_ema):
+                    if ema is None or not hasattr(ema, "shadow"):
+                        continue
+                    for ek, ev in ema.shadow.items():
+                        if isinstance(ev, torch.Tensor):
+                            saved_ema_shadows.append((ema.shadow, ek, ev.detach().clone()))
+
             if self.taste_optimizer is not None and not self.cfg.freeze_tastexfmr:
                 if float(self.cfg.tastexfmr_grad_clip) > 0.0:
                     torch.nn.utils.clip_grad_norm_(
@@ -1800,9 +1836,24 @@ class GradCacheCoTrainer:
                 self.enc_ema.update(self.audio_encoder)
             if self.taste_ema is not None and not self.cfg.freeze_tastexfmr:
                 self.taste_ema.update(self.taste_model)
+
+            if guard_deferred:
+                assert finite_ok_t is not None
+                with torch.no_grad():
+                    for p, old_p in saved_params:
+                        p.copy_(torch.where(finite_ok_t, p, old_p))
+                    for st, sk, old_sv in saved_opt_state:
+                        cur_sv = st[sk]
+                        cur_sv.copy_(torch.where(finite_ok_t, cur_sv, old_sv))
+                    for shadow_dict, ek, old_ev in saved_ema_shadows:
+                        cur_ev = shadow_dict[ek]
+                        cur_ev.copy_(torch.where(finite_ok_t, cur_ev, old_ev))
+
             self.global_step += 1
 
         if not return_metrics:
+            if is_xla_device(self.device):
+                xla_sync(wait=False)
             out_dev: dict[str, Any] = {
                 "step": int(self.global_step),
                 "_loss_taste_tensor": loss_taste.detach(),
@@ -1822,7 +1873,7 @@ class GradCacheCoTrainer:
         _sync_if_needed(self.device)
         lt_val = float(loss_taste.detach().item())
         la_val = float(loss_anchor_accum.item())
-        return {
+        out_metrics: dict[str, Any] = {
             "step": int(self.global_step),
             "loss_taste": lt_val,
             "loss_anchor": la_val,
@@ -1844,6 +1895,7 @@ class GradCacheCoTrainer:
                 else 0.0
             ),
         }
+        return out_metrics
 
 
 # ---------------------------------------------------------------------------
