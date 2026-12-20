@@ -597,93 +597,94 @@ class ParaTTTMemoryCore(nn.Module):
         cdtype = self._compute_dtype(k_t)
         lead = k_t.shape[:-1]
 
-        k = k_t.to(cdtype)
-        v = v_t.to(cdtype)
-        q = q_t.to(cdtype)
-        a = alpha_t.to(cdtype)
-        et = eta_t.to(cdtype)
+        with torch.autocast(device_type=k_t.device.type, enabled=False):
+            k = k_t.to(cdtype)
+            v = v_t.to(cdtype)
+            q = q_t.to(cdtype)
+            a = alpha_t.to(cdtype)
+            et = eta_t.to(cdtype)
 
-        # 1. Decay
-        dw_bar = [a.unsqueeze(-1).unsqueeze(-1) * s.to(cdtype) for s in state]
+            # 1. Decay
+            dw_bar = [a.unsqueeze(-1).unsqueeze(-1) * s.to(cdtype) for s in state]
 
-        # 2. Forward key pass under decayed weights bar{W}_{t-1}
-        hs: list[torch.Tensor] = [k]
-        act_list: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []
-        h = k
-        for l_idx in range(self.n_layers - 1):
-            w0, b, gf = self._layer_params(l_idx, lead, cdtype, k.device)
-            z_slow = torch.matmul(w0, h.unsqueeze(-1)).squeeze(-1) + b
-            z_fast = torch.matmul(dw_bar[l_idx], h.unsqueeze(-1)).squeeze(-1)
-            z = z_slow + gf * z_fast
-            u, dsig = _act_and_deriv(z, self.activation)
-            if l_idx == self.n_layers - 2:
-                phi = _feature_clip(u, self.proj_mode)
-                act_list.append((u, phi, dsig))
-                h = phi
+            # 2. Forward key pass under decayed weights bar{W}_{t-1}
+            hs: list[torch.Tensor] = [k]
+            act_list: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []
+            h = k
+            for l_idx in range(self.n_layers - 1):
+                w0, b, gf = self._layer_params(l_idx, lead, cdtype, k.device)
+                z_slow = torch.matmul(w0, h.unsqueeze(-1)).squeeze(-1) + b
+                z_fast = torch.matmul(dw_bar[l_idx], h.unsqueeze(-1)).squeeze(-1)
+                z = z_slow + gf * z_fast
+                u, dsig = _act_and_deriv(z, self.activation)
+                if l_idx == self.n_layers - 2:
+                    phi = _feature_clip(u, self.proj_mode)
+                    act_list.append((u, phi, dsig))
+                    h = phi
+                else:
+                    act_list.append((u, u, dsig))
+                    h = u
+                hs.append(h)
+
+            phi_k = hs[-1]
+            w0_out, _, _ = self._layer_params(self.n_layers - 1, lead, cdtype, k.device)
+            if use_centered:
+                phi0_k = self._slow_mlp_features(k.unsqueeze(-2), lead, cdtype).squeeze(-2)
+                tilde_v = v - torch.matmul(w0_out, (phi_k - phi0_k).unsqueeze(-1)).squeeze(-1)
             else:
-                act_list.append((u, u, dsig))
-                h = u
-            hs.append(h)
+                phi0_k = None
+                tilde_v = v - torch.matmul(w0_out, phi_k.unsqueeze(-1)).squeeze(-1)
 
-        phi_k = hs[-1]
-        w0_out, _, _ = self._layer_params(self.n_layers - 1, lead, cdtype, k.device)
-        if use_centered:
-            phi0_k = self._slow_mlp_features(k.unsqueeze(-2), lead, cdtype).squeeze(-2)
-            tilde_v = v - torch.matmul(w0_out, (phi_k - phi0_k).unsqueeze(-1)).squeeze(-1)
-        else:
-            phi0_k = None
-            tilde_v = v - torch.matmul(w0_out, phi_k.unsqueeze(-1)).squeeze(-1)
+            pred_fast = torch.matmul(dw_bar[-1], phi_k.unsqueeze(-1)).squeeze(-1)
+            err = pred_fast - tilde_v  # delta z^{(L)}_t
 
-        pred_fast = torch.matmul(dw_bar[-1], phi_k.unsqueeze(-1)).squeeze(-1)
-        err = pred_fast - tilde_v  # delta z^{(L)}_t
+            # 3. Backward pass through memory MLP at decayed weights
+            w_out_bar = w0_out + dw_bar[-1]
+            g = torch.matmul(w_out_bar.transpose(-1, -2), err.unsqueeze(-1)).squeeze(-1)
+            dz_hidden: list[torch.Tensor] = [torch.empty(0)] * (self.n_layers - 1)
+            for l_idx in range(self.n_layers - 2, -1, -1):
+                u, phi, dsig = act_list[l_idx]
+                if l_idx == self.n_layers - 2:
+                    g_pre = _feature_clip_vjp(u, phi, g, self.proj_mode)
+                else:
+                    g_pre = g
+                dz_l = dsig * g_pre
+                dz_hidden[l_idx] = dz_l
+                if l_idx > 0:
+                    w0_l, _, gf_l = self._layer_params(l_idx, lead, cdtype, k.device)
+                    w_bar_l = w0_l + gf_l.unsqueeze(-1) * dw_bar[l_idx]
+                    g = torch.matmul(w_bar_l.transpose(-1, -2), dz_l.unsqueeze(-1)).squeeze(-1)
 
-        # 3. Backward pass through memory MLP at decayed weights
-        w_out_bar = w0_out + dw_bar[-1]
-        g = torch.matmul(w_out_bar.transpose(-1, -2), err.unsqueeze(-1)).squeeze(-1)
-        dz_hidden: list[torch.Tensor] = [torch.empty(0)] * (self.n_layers - 1)
-        for l_idx in range(self.n_layers - 2, -1, -1):
-            u, phi, dsig = act_list[l_idx]
-            if l_idx == self.n_layers - 2:
-                g_pre = _feature_clip_vjp(u, phi, g, self.proj_mode)
+            # 4. Exact online GD step on fast weights
+            new_state: list[torch.Tensor] = []
+            for l_idx in range(self.n_layers - 1):
+                _, _, gf_l = self._layer_params(l_idx, lead, cdtype, k.device)
+                eta_l = et[..., l_idx].unsqueeze(-1).unsqueeze(-1)
+                upd = eta_l * (gf_l * dz_hidden[l_idx]).unsqueeze(-1) * hs[l_idx].unsqueeze(-2)
+                new_state.append(dw_bar[l_idx] - upd)
+            eta_L = et[..., self.n_layers - 1].unsqueeze(-1).unsqueeze(-1)
+            new_state.append(dw_bar[-1] - eta_L * err.unsqueeze(-1) * phi_k.unsqueeze(-2))
+
+            # 5. Query output under updated weights W_t
+            hq = q
+            for l_idx in range(self.n_layers - 1):
+                w0_l, b_l, gf_l = self._layer_params(l_idx, lead, cdtype, q.device)
+                z_q = (
+                    torch.matmul(w0_l, hq.unsqueeze(-1)).squeeze(-1)
+                    + b_l
+                    + gf_l * torch.matmul(new_state[l_idx], hq.unsqueeze(-1)).squeeze(-1)
+                )
+                hq, _ = _act_and_deriv(z_q, self.activation)
+                if l_idx == self.n_layers - 2:
+                    hq = _feature_clip(hq, self.proj_mode)
+            if use_centered:
+                phi0_q = self._slow_mlp_features(q.unsqueeze(-2), lead, cdtype).squeeze(-2)
+                o_t = (
+                    torch.matmul(new_state[-1], hq.unsqueeze(-1)).squeeze(-1)
+                    + torch.matmul(w0_out, (hq - phi0_q).unsqueeze(-1)).squeeze(-1)
+                )
             else:
-                g_pre = g
-            dz_l = dsig * g_pre
-            dz_hidden[l_idx] = dz_l
-            if l_idx > 0:
-                w0_l, _, gf_l = self._layer_params(l_idx, lead, cdtype, k.device)
-                w_bar_l = w0_l + gf_l.unsqueeze(-1) * dw_bar[l_idx]
-                g = torch.matmul(w_bar_l.transpose(-1, -2), dz_l.unsqueeze(-1)).squeeze(-1)
-
-        # 4. Exact online GD step on fast weights
-        new_state: list[torch.Tensor] = []
-        for l_idx in range(self.n_layers - 1):
-            _, _, gf_l = self._layer_params(l_idx, lead, cdtype, k.device)
-            eta_l = et[..., l_idx].unsqueeze(-1).unsqueeze(-1)
-            upd = eta_l * (gf_l * dz_hidden[l_idx]).unsqueeze(-1) * hs[l_idx].unsqueeze(-2)
-            new_state.append(dw_bar[l_idx] - upd)
-        eta_L = et[..., self.n_layers - 1].unsqueeze(-1).unsqueeze(-1)
-        new_state.append(dw_bar[-1] - eta_L * err.unsqueeze(-1) * phi_k.unsqueeze(-2))
-
-        # 5. Query output under updated weights W_t
-        hq = q
-        for l_idx in range(self.n_layers - 1):
-            w0_l, b_l, gf_l = self._layer_params(l_idx, lead, cdtype, q.device)
-            z_q = (
-                torch.matmul(w0_l, hq.unsqueeze(-1)).squeeze(-1)
-                + b_l
-                + gf_l * torch.matmul(new_state[l_idx], hq.unsqueeze(-1)).squeeze(-1)
-            )
-            hq, _ = _act_and_deriv(z_q, self.activation)
-            if l_idx == self.n_layers - 2:
-                hq = _feature_clip(hq, self.proj_mode)
-        if use_centered:
-            phi0_q = self._slow_mlp_features(q.unsqueeze(-2), lead, cdtype).squeeze(-2)
-            o_t = (
-                torch.matmul(new_state[-1], hq.unsqueeze(-1)).squeeze(-1)
-                + torch.matmul(w0_out, (hq - phi0_q).unsqueeze(-1)).squeeze(-1)
-            )
-        else:
-            o_t = torch.matmul(w0_out + new_state[-1], hq.unsqueeze(-1)).squeeze(-1)
+                o_t = torch.matmul(w0_out + new_state[-1], hq.unsqueeze(-1)).squeeze(-1)
 
         return o_t.to(orig_dtype), new_state, dz_hidden
 
@@ -706,29 +707,36 @@ class ParaTTTMemoryCore(nn.Module):
         T = k.shape[-2]
         self._normalize_eta(eta, lead, T)
 
-        state = (
-            [s.to(device=k.device, dtype=cdtype) for s in initial_state]
-            if initial_state is not None
-            else self.init_state(lead, device=k.device, dtype=cdtype)
-        )
-        outs: list[torch.Tensor] = []
-        dz_traj: list[list[torch.Tensor]] = [[] for _ in range(self.n_layers - 1)]
-        for t in range(T):
-            o_t, state, dz_h = self.step_decode(
-                k[..., t, :],
-                v[..., t, :],
-                q[..., t, :],
-                alpha[..., t],
-                eta[..., t, :],
-                state,
-                centered=centered,
+        with torch.autocast(device_type=k.device.type, enabled=False):
+            state = (
+                [s.to(device=k.device, dtype=cdtype) for s in initial_state]
+                if initial_state is not None
+                else self.init_state(lead, device=k.device, dtype=cdtype)
             )
-            outs.append(o_t)
-            if return_aux:
-                for l_idx in range(self.n_layers - 1):
-                    dz_traj[l_idx].append(dz_h[l_idx])
+            outs: list[torch.Tensor] = []
+            dz_traj: list[list[torch.Tensor]] = [[] for _ in range(self.n_layers - 1)]
+            kf = k.to(cdtype)
+            vf = v.to(cdtype)
+            qf = q.to(cdtype)
+            af = alpha.to(cdtype)
+            ef = eta.to(cdtype)
+            for t in range(T):
+                o_t, state, dz_h = self.step_decode(
+                    kf[..., t, :],
+                    vf[..., t, :],
+                    qf[..., t, :],
+                    af[..., t],
+                    ef[..., t, :],
+                    state,
+                    centered=centered,
+                )
+                outs.append(o_t)
+                if return_aux:
+                    for l_idx in range(self.n_layers - 1):
+                        dz_traj[l_idx].append(dz_h[l_idx])
 
-        out = torch.stack(outs, dim=-2).to(orig_dtype)
+            out = torch.stack(outs, dim=-2)
+        out = out.to(orig_dtype)
         if return_aux:
             aux = {"D": [torch.stack(dz_l, dim=-2) for dz_l in dz_traj]}
             return out, state, aux
@@ -772,209 +780,210 @@ class ParaTTTMemoryCore(nn.Module):
         cs = max(1, int(self.chunk_size if chunk_size is None else chunk_size))
         n_it = max(0, int(n_iters))
 
-        kf = k.to(cdtype)
-        vf = v.to(cdtype)
-        qf = q.to(cdtype)
-        af = alpha.to(cdtype)
-        ef = eta.to(cdtype)
+        with torch.autocast(device_type=k.device.type, enabled=False):
+            kf = k.to(cdtype)
+            vf = v.to(cdtype)
+            qf = q.to(cdtype)
+            af = alpha.to(cdtype)
+            ef = eta.to(cdtype)
 
-        w0_out, _, _ = self._layer_params(self.n_layers - 1, lead, cdtype, kf.device)
-        # Slow features of keys (free for centered readout, also equals iteration 0 when D=0).
-        phi0_k = self._slow_mlp_features(kf, lead, cdtype) if use_centered else None
+            w0_out, _, _ = self._layer_params(self.n_layers - 1, lead, cdtype, kf.device)
+            # Slow features of keys (free for centered readout, also equals iteration 0 when D=0).
+            phi0_k = self._slow_mlp_features(kf, lead, cdtype) if use_centered else None
 
-        # Initial pseudo-label estimate D = 0 for every hidden layer l = 0..L-2
-        D: list[torch.Tensor] = [
-            torch.zeros((*lead, T, self.dims[l_idx + 1]), device=kf.device, dtype=cdtype)
-            for l_idx in range(self.n_layers - 1)
-        ]
-        # Previous iteration's shifted read r_prev for hidden delta rule (Appendix C.2)
-        r_prev: list[torch.Tensor] = [
-            torch.zeros((*lead, T, self.dims[l_idx + 1]), device=kf.device, dtype=cdtype)
-            for l_idx in range(self.n_layers - 1)
-        ]
+            # Initial pseudo-label estimate D = 0 for every hidden layer l = 0..L-2
+            D: list[torch.Tensor] = [
+                torch.zeros((*lead, T, self.dims[l_idx + 1]), device=kf.device, dtype=cdtype)
+                for l_idx in range(self.n_layers - 1)
+            ]
+            # Previous iteration's shifted read r_prev for hidden delta rule (Appendix C.2)
+            r_prev: list[torch.Tensor] = [
+                torch.zeros((*lead, T, self.dims[l_idx + 1]), device=kf.device, dtype=cdtype)
+                for l_idx in range(self.n_layers - 1)
+            ]
 
-        # Track whether D is known to be identically zero (skips first forward scan per Section 3.2)
-        is_d_zero = True
+            # Track whether D is known to be identically zero (skips first forward scan per Section 3.2)
+            is_d_zero = True
 
-        for _ in range(n_it):
-            # --- Step 1: parallel forward pass (shifted reads) ---
-            hs: list[torch.Tensor] = [kf]
-            act_cache: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []
-            scan_cache: list[tuple[torch.Tensor, torch.Tensor]] = []  # (k_scan, v_scan) for Step 3
-            h = kf
+            for _ in range(n_it):
+                # --- Step 1: parallel forward pass (shifted reads) ---
+                hs: list[torch.Tensor] = [kf]
+                act_cache: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []
+                scan_cache: list[tuple[torch.Tensor, torch.Tensor]] = []  # (k_scan, v_scan) for Step 3
+                h = kf
+                for l_idx in range(self.n_layers - 1):
+                    w0_l, b_l, gf_l = self._layer_params(l_idx, lead, cdtype, kf.device)
+                    z_slow = torch.matmul(h, w0_l.transpose(-1, -2)) + b_l.unsqueeze(-2)
+                    gf_seq = gf_l.unsqueeze(-2)
+                    if is_d_zero:
+                        fast_k = torch.zeros_like(z_slow)
+                        k_scan = torch.zeros_like(h)
+                        v_scan = torch.zeros_like(z_slow)
+                        if use_hdr:
+                            r_prev[l_idx] = torch.zeros_like(z_slow)
+                    elif use_hdr:
+                        hdr = _chunk_hidden_delta_rule(
+                            h,
+                            gf_seq * D[l_idx],
+                            r_prev[l_idx],
+                            af,
+                            ef[..., l_idx],
+                            chunk_size=cs,
+                        )
+                        fast_k = hdr["fast_k"]
+                        r_prev[l_idx] = hdr["r"]
+                        k_scan = hdr["k_hat"]
+                        v_scan = hdr["w_val"]
+                    else:
+                        v_scan = -(ef[..., l_idx].unsqueeze(-1) * gf_seq * D[l_idx])
+                        k_scan = h
+                        (fast_k,) = _chunk_gla_scan(k_scan, v_scan, h, af, chunk_size=cs, shifted=True)
+
+                    z = z_slow + gf_seq * fast_k
+                    u, dsig = _act_and_deriv(z, self.activation)
+                    if l_idx == self.n_layers - 2:
+                        phi = _feature_clip(u, self.proj_mode)
+                        act_cache.append((u, phi, dsig))
+                        h = phi
+                    else:
+                        act_cache.append((u, u, dsig))
+                        h = u
+                    hs.append(h)
+                    scan_cache.append((k_scan, v_scan))
+
+                # --- Step 2: exact readout trajectory and feature gradient (DeltaRuleGrad) ---
+                phi_k = hs[-1]
+                if use_centered:
+                    assert phi0_k is not None
+                    tilde_v = vf - torch.matmul(phi_k - phi0_k, w0_out.transpose(-1, -2))
+                else:
+                    tilde_v = vf - torch.matmul(phi_k, w0_out.transpose(-1, -2))
+
+                ro = _chunk_delta_rule_readout(
+                    phi_k,
+                    tilde_v,
+                    af,
+                    ef[..., self.n_layers - 1],
+                    w0_out,
+                    chunk_size=cs,
+                    phi_q=None,
+                    compute_grad=True,
+                    return_state=False,
+                )
+                g = ro["g"]  # exact e_t / eta_t^{(L)} with zero division by eta_t
+
+                # --- Step 3: parallel backward pass (shifted transposed scan) ---
+                D_hat: list[torch.Tensor] = [torch.empty(0)] * (self.n_layers - 1)
+                for l_idx in range(self.n_layers - 2, -1, -1):
+                    u, phi, dsig = act_cache[l_idx]
+                    if l_idx == self.n_layers - 2:
+                        g_pre = _feature_clip_vjp(u, phi, g, self.proj_mode)
+                    else:
+                        g_pre = g
+                    dz_hat = dsig * g_pre
+                    D_hat[l_idx] = dz_hat
+                    if l_idx > 0:
+                        w0_l, _, gf_l = self._layer_params(l_idx, lead, cdtype, kf.device)
+                        gf_seq = gf_l.unsqueeze(-2)
+                        g_slow = torch.matmul(dz_hat, w0_l)
+                        if is_d_zero:
+                            g = g_slow
+                        else:
+                            k_scan, v_scan = scan_cache[l_idx]
+                            # Delta W_{t-1}^T dz_hat: swap keys and values in shifted GLA scan (Eq. 6)
+                            (g_fast,) = _chunk_gla_scan(v_scan, k_scan, dz_hat, af, chunk_size=cs, shifted=True)
+                            g = g_slow + gf_seq * g_fast
+
+                # Damped Picard update (Eq. 7)
+                D = [D[l_idx] + lam * (D_hat[l_idx] - D[l_idx]) for l_idx in range(self.n_layers - 1)]
+                is_d_zero = False
+
+            # --- Final pass: keys shifted, queries unshifted ---
+            final_states: list[torch.Tensor] = []
+            hk = kf
+            hq = qf
             for l_idx in range(self.n_layers - 1):
                 w0_l, b_l, gf_l = self._layer_params(l_idx, lead, cdtype, kf.device)
-                z_slow = torch.matmul(h, w0_l.transpose(-1, -2)) + b_l.unsqueeze(-2)
                 gf_seq = gf_l.unsqueeze(-2)
+                zk_slow = torch.matmul(hk, w0_l.transpose(-1, -2)) + b_l.unsqueeze(-2)
+                zq_slow = torch.matmul(hq, w0_l.transpose(-1, -2)) + b_l.unsqueeze(-2)
+
                 if is_d_zero:
-                    fast_k = torch.zeros_like(z_slow)
-                    k_scan = torch.zeros_like(h)
-                    v_scan = torch.zeros_like(z_slow)
-                    if use_hdr:
-                        r_prev[l_idx] = torch.zeros_like(z_slow)
+                    fk = torch.zeros_like(zk_slow)
+                    fq = torch.zeros_like(zq_slow)
+                    if return_state:
+                        d_i, d_o = self.dims[l_idx], self.dims[l_idx + 1]
+                        final_states.append(torch.zeros((*lead, d_o, d_i), device=kf.device, dtype=cdtype))
                 elif use_hdr:
-                    hdr = _chunk_hidden_delta_rule(
-                        h,
+                    hdr_f = _chunk_hidden_delta_rule(
+                        hk,
                         gf_seq * D[l_idx],
                         r_prev[l_idx],
                         af,
                         ef[..., l_idx],
                         chunk_size=cs,
+                        q_prev=hq,
+                        return_state=return_state,
                     )
-                    fast_k = hdr["fast_k"]
-                    r_prev[l_idx] = hdr["r"]
-                    k_scan = hdr["k_hat"]
-                    v_scan = hdr["w_val"]
+                    fk = hdr_f["fast_k"]
+                    fq = hdr_f["fast_q"]
+                    if return_state:
+                        final_states.append(hdr_f["state"])
                 else:
                     v_scan = -(ef[..., l_idx].unsqueeze(-1) * gf_seq * D[l_idx])
-                    k_scan = h
-                    (fast_k,) = _chunk_gla_scan(k_scan, v_scan, h, af, chunk_size=cs, shifted=True)
+                    res_gla = _chunk_gla_scan(
+                        hk,
+                        v_scan,
+                        hk,
+                        af,
+                        chunk_size=cs,
+                        shifted=True,
+                        return_unshifted_queries=hq,
+                        return_state=return_state,
+                    )
+                    fk = res_gla[0]
+                    fq = res_gla[1]
+                    if return_state:
+                        final_states.append(res_gla[2])
 
-                z = z_slow + gf_seq * fast_k
-                u, dsig = _act_and_deriv(z, self.activation)
+                uk, _ = _act_and_deriv(zk_slow + gf_seq * fk, self.activation)
+                uq, _ = _act_and_deriv(zq_slow + gf_seq * fq, self.activation)
                 if l_idx == self.n_layers - 2:
-                    phi = _feature_clip(u, self.proj_mode)
-                    act_cache.append((u, phi, dsig))
-                    h = phi
+                    hk = _feature_clip(uk, self.proj_mode)
+                    hq = _feature_clip(uq, self.proj_mode)
                 else:
-                    act_cache.append((u, u, dsig))
-                    h = u
-                hs.append(h)
-                scan_cache.append((k_scan, v_scan))
+                    hk = uk
+                    hq = uq
 
-            # --- Step 2: exact readout trajectory and feature gradient (DeltaRuleGrad) ---
-            phi_k = hs[-1]
+            phi_k, phi_q = hk, hq
             if use_centered:
                 assert phi0_k is not None
+                phi0_q = self._slow_mlp_features(qf, lead, cdtype)
                 tilde_v = vf - torch.matmul(phi_k - phi0_k, w0_out.transpose(-1, -2))
             else:
+                phi0_q = None
                 tilde_v = vf - torch.matmul(phi_k, w0_out.transpose(-1, -2))
 
-            ro = _chunk_delta_rule_readout(
+            ro_final = _chunk_delta_rule_readout(
                 phi_k,
                 tilde_v,
                 af,
                 ef[..., self.n_layers - 1],
                 w0_out,
                 chunk_size=cs,
-                phi_q=None,
-                compute_grad=True,
-                return_state=False,
+                phi_q=phi_q,
+                compute_grad=False,
+                return_state=return_state,
             )
-            g = ro["g"]  # exact e_t / eta_t^{(L)} with zero division by eta_t
+            o_fast = ro_final["o_fast"]
+            if return_state:
+                final_states.append(ro_final["state"])
 
-            # --- Step 3: parallel backward pass (shifted transposed scan) ---
-            D_hat: list[torch.Tensor] = [torch.empty(0)] * (self.n_layers - 1)
-            for l_idx in range(self.n_layers - 2, -1, -1):
-                u, phi, dsig = act_cache[l_idx]
-                if l_idx == self.n_layers - 2:
-                    g_pre = _feature_clip_vjp(u, phi, g, self.proj_mode)
-                else:
-                    g_pre = g
-                dz_hat = dsig * g_pre
-                D_hat[l_idx] = dz_hat
-                if l_idx > 0:
-                    w0_l, _, gf_l = self._layer_params(l_idx, lead, cdtype, kf.device)
-                    gf_seq = gf_l.unsqueeze(-2)
-                    g_slow = torch.matmul(dz_hat, w0_l)
-                    if is_d_zero:
-                        g = g_slow
-                    else:
-                        k_scan, v_scan = scan_cache[l_idx]
-                        # Delta W_{t-1}^T dz_hat: swap keys and values in shifted GLA scan (Eq. 6)
-                        (g_fast,) = _chunk_gla_scan(v_scan, k_scan, dz_hat, af, chunk_size=cs, shifted=True)
-                        g = g_slow + gf_seq * g_fast
-
-            # Damped Picard update (Eq. 7)
-            D = [D[l_idx] + lam * (D_hat[l_idx] - D[l_idx]) for l_idx in range(self.n_layers - 1)]
-            is_d_zero = False
-
-        # --- Final pass: keys shifted, queries unshifted ---
-        final_states: list[torch.Tensor] = []
-        hk = kf
-        hq = qf
-        for l_idx in range(self.n_layers - 1):
-            w0_l, b_l, gf_l = self._layer_params(l_idx, lead, cdtype, kf.device)
-            gf_seq = gf_l.unsqueeze(-2)
-            zk_slow = torch.matmul(hk, w0_l.transpose(-1, -2)) + b_l.unsqueeze(-2)
-            zq_slow = torch.matmul(hq, w0_l.transpose(-1, -2)) + b_l.unsqueeze(-2)
-
-            if is_d_zero:
-                fk = torch.zeros_like(zk_slow)
-                fq = torch.zeros_like(zq_slow)
-                if return_state:
-                    d_i, d_o = self.dims[l_idx], self.dims[l_idx + 1]
-                    final_states.append(torch.zeros((*lead, d_o, d_i), device=kf.device, dtype=cdtype))
-            elif use_hdr:
-                hdr_f = _chunk_hidden_delta_rule(
-                    hk,
-                    gf_seq * D[l_idx],
-                    r_prev[l_idx],
-                    af,
-                    ef[..., l_idx],
-                    chunk_size=cs,
-                    q_prev=hq,
-                    return_state=return_state,
-                )
-                fk = hdr_f["fast_k"]
-                fq = hdr_f["fast_q"]
-                if return_state:
-                    final_states.append(hdr_f["state"])
+            if use_centered:
+                assert phi0_q is not None
+                out = o_fast + torch.matmul(phi_q - phi0_q, w0_out.transpose(-1, -2))
             else:
-                v_scan = -(ef[..., l_idx].unsqueeze(-1) * gf_seq * D[l_idx])
-                res_gla = _chunk_gla_scan(
-                    hk,
-                    v_scan,
-                    hk,
-                    af,
-                    chunk_size=cs,
-                    shifted=True,
-                    return_unshifted_queries=hq,
-                    return_state=return_state,
-                )
-                fk = res_gla[0]
-                fq = res_gla[1]
-                if return_state:
-                    final_states.append(res_gla[2])
-
-            uk, _ = _act_and_deriv(zk_slow + gf_seq * fk, self.activation)
-            uq, _ = _act_and_deriv(zq_slow + gf_seq * fq, self.activation)
-            if l_idx == self.n_layers - 2:
-                hk = _feature_clip(uk, self.proj_mode)
-                hq = _feature_clip(uq, self.proj_mode)
-            else:
-                hk = uk
-                hq = uq
-
-        phi_k, phi_q = hk, hq
-        if use_centered:
-            assert phi0_k is not None
-            phi0_q = self._slow_mlp_features(qf, lead, cdtype)
-            tilde_v = vf - torch.matmul(phi_k - phi0_k, w0_out.transpose(-1, -2))
-        else:
-            phi0_q = None
-            tilde_v = vf - torch.matmul(phi_k, w0_out.transpose(-1, -2))
-
-        ro_final = _chunk_delta_rule_readout(
-            phi_k,
-            tilde_v,
-            af,
-            ef[..., self.n_layers - 1],
-            w0_out,
-            chunk_size=cs,
-            phi_q=phi_q,
-            compute_grad=False,
-            return_state=return_state,
-        )
-        o_fast = ro_final["o_fast"]
-        if return_state:
-            final_states.append(ro_final["state"])
-
-        if use_centered:
-            assert phi0_q is not None
-            out = o_fast + torch.matmul(phi_q - phi0_q, w0_out.transpose(-1, -2))
-        else:
-            out = o_fast + torch.matmul(phi_q, w0_out.transpose(-1, -2))
+                out = o_fast + torch.matmul(phi_q, w0_out.transpose(-1, -2))
 
         out = out.to(orig_dtype)
         state_ret = final_states if return_state else None
@@ -1002,26 +1011,27 @@ class ParaTTTMemoryCore(nn.Module):
         orig_dtype = q.dtype
         cdtype = self._compute_dtype(q)
         lead = q.shape[:-2]
-        qf = q.to(cdtype)
-        hq = qf
-        for l_idx in range(self.n_layers - 1):
-            w0_l, b_l, gf_l = self._layer_params(l_idx, lead, cdtype, q.device)
-            st = state[l_idx].to(device=q.device, dtype=cdtype)
-            z = (
-                torch.matmul(hq, w0_l.transpose(-1, -2))
-                + b_l.unsqueeze(-2)
-                + gf_l.unsqueeze(-2) * torch.matmul(hq, st.transpose(-1, -2))
-            )
-            hq, _ = _act_and_deriv(z, self.activation)
-            if l_idx == self.n_layers - 2:
-                hq = _feature_clip(hq, self.proj_mode)
-        w0_out, _, _ = self._layer_params(self.n_layers - 1, lead, cdtype, q.device)
-        st_out = state[-1].to(device=q.device, dtype=cdtype)
-        if use_centered:
-            phi0_q = self._slow_mlp_features(qf, lead, cdtype)
-            out = torch.matmul(hq, st_out.transpose(-1, -2)) + torch.matmul(hq - phi0_q, w0_out.transpose(-1, -2))
-        else:
-            out = torch.matmul(hq, (w0_out + st_out).transpose(-1, -2))
+        with torch.autocast(device_type=q.device.type, enabled=False):
+            qf = q.to(cdtype)
+            hq = qf
+            for l_idx in range(self.n_layers - 1):
+                w0_l, b_l, gf_l = self._layer_params(l_idx, lead, cdtype, q.device)
+                st = state[l_idx].to(device=q.device, dtype=cdtype)
+                z = (
+                    torch.matmul(hq, w0_l.transpose(-1, -2))
+                    + b_l.unsqueeze(-2)
+                    + gf_l.unsqueeze(-2) * torch.matmul(hq, st.transpose(-1, -2))
+                )
+                hq, _ = _act_and_deriv(z, self.activation)
+                if l_idx == self.n_layers - 2:
+                    hq = _feature_clip(hq, self.proj_mode)
+            w0_out, _, _ = self._layer_params(self.n_layers - 1, lead, cdtype, q.device)
+            st_out = state[-1].to(device=q.device, dtype=cdtype)
+            if use_centered:
+                phi0_q = self._slow_mlp_features(qf, lead, cdtype)
+                out = torch.matmul(hq, st_out.transpose(-1, -2)) + torch.matmul(hq - phi0_q, w0_out.transpose(-1, -2))
+            else:
+                out = torch.matmul(hq, (w0_out + st_out).transpose(-1, -2))
         return out.to(orig_dtype)
 
 
@@ -1051,7 +1061,8 @@ class ParaTTTTasteLayer(nn.Module):
 
     Pure eager PyTorch (zero Triton/Inductor/CUDA extensions). Supports:
       - Causal width-4 short conv on ``q/k/v`` (Appendix D).
-      - RMS-normalized ``k, q`` per head (norm = ``sqrt(d_head)`` or unit norm for strict contraction).
+      - Normalized ``k, q`` per head (default unit norm ``||k|| = ||q|| = 1`` so ``eta * ||k||^2 < 1``
+        contracts cleanly at any ``d_head``; if ``norm_scale_sqrt_d=True`` scales ``eta`` by ``1/d_head``).
       - Shared Gated DeltaNet decay ``alpha_t in (0, 1]`` with optional causal ``dt_prev`` modulation.
       - Per-layer learning rates ``eta_t^{(l)} in (0, 1)`` with optional causal engagement/skip modulation.
       - Strict padding safety: when ``valid_mask[b, t] == False``, forces ``eta_t = 0`` and ``alpha_t = 1``
@@ -1077,7 +1088,7 @@ class ParaTTTTasteLayer(nn.Module):
         use_fast_gain: bool = True,
         use_engagement_mod: bool = True,
         use_dt_mod: bool = True,
-        norm_scale_sqrt_d: bool = True,
+        norm_scale_sqrt_d: bool = False,
     ):
         super().__init__()
         if d_model % n_heads != 0:
@@ -1156,25 +1167,37 @@ class ParaTTTTasteLayer(nn.Module):
         skip_flag: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         B, T, _ = x.shape
+        x_in = x.masked_fill(~valid_mask.unsqueeze(-1), 0.0) if valid_mask is not None else x
         # Shared decay gate alpha_t in (0, 1]
-        a_logit = self.alpha_proj(x) + self.dt_bias.to(x.dtype)
+        a_logit = self.alpha_proj(x_in) + self.dt_bias.to(x.dtype)
         if self.use_dt_mod and dt_prev is not None:
-            dt_feat = torch.log1p(torch.clamp(dt_prev.to(x.dtype), min=0.0)).unsqueeze(-1)
+            dt_clean = dt_prev.to(x.dtype)
+            if valid_mask is not None:
+                dt_clean = dt_clean.masked_fill(~valid_mask, 0.0)
+            dt_feat = torch.log1p(torch.clamp(dt_clean, min=0.0)).unsqueeze(-1)
             a_logit = a_logit + self.dt_alpha_proj(dt_feat)
         a_scale = torch.exp(self.A_log.float().clamp(-10.0, 5.0))
         alpha_f = torch.exp(-a_scale * F.softplus(a_logit.float()))
         alpha = alpha_f.transpose(1, 2).contiguous()  # (B, H, T)
 
         # Per-layer learning rates eta_t^{(l)} in (0, 1)
-        eta_logit = self.eta_proj(x)
+        eta_logit = self.eta_proj(x_in)
         if self.use_engagement_mod and (completion is not None or plays is not None or skip_flag is not None):
             c_f = completion.to(x.dtype) if completion is not None else torch.ones((B, T), device=x.device, dtype=x.dtype)
-            p_f = torch.log1p(torch.clamp(plays.to(x.dtype), min=0.0)) if plays is not None else torch.zeros((B, T), device=x.device, dtype=x.dtype)
+            p_raw = plays.to(x.dtype) if plays is not None else torch.zeros((B, T), device=x.device, dtype=x.dtype)
             s_f = skip_flag.to(x.dtype) if skip_flag is not None else torch.zeros((B, T), device=x.device, dtype=x.dtype)
+            if valid_mask is not None:
+                c_f = c_f.masked_fill(~valid_mask, 0.0)
+                p_raw = p_raw.masked_fill(~valid_mask, 0.0)
+                s_f = s_f.masked_fill(~valid_mask, 0.0)
+            p_f = torch.log1p(torch.clamp(p_raw, min=0.0))
             eng_feat = torch.stack([c_f, p_f, s_f], dim=-1)
             eta_logit = eta_logit + self.eng_eta_proj(eng_feat)
         eta = torch.sigmoid(eta_logit.float()).view(B, T, self.n_heads, self.n_memory_layers)
         eta = eta.permute(0, 2, 1, 3).contiguous()  # (B, H, T, L)
+        if self.norm_scale_sqrt_d:
+            # Keep eta * ||k||^2 = (eta / d_head) * d_head = eta < 1 under sqrt(d_head) key scaling.
+            eta = eta / float(self.d_head)
 
         if valid_mask is not None:
             vm = valid_mask.unsqueeze(1)  # (B, 1, T)
@@ -1189,7 +1212,7 @@ class ParaTTTTasteLayer(nn.Module):
         valid_mask: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         B, T, _ = x.shape
-        x_in = x * valid_mask.unsqueeze(-1).to(x.dtype) if valid_mask is not None else x
+        x_in = x.masked_fill(~valid_mask.unsqueeze(-1), 0.0) if valid_mask is not None else x
         q = self.q_proj(x_in)
         k = self.k_proj(x_in)
         v = self.v_proj(x_in)
@@ -1223,9 +1246,10 @@ class ParaTTTTasteLayer(nn.Module):
     ) -> torch.Tensor:
         """Forward pass ``(B, T, D) -> (B, T, D)``."""
         B, T, _ = x.shape
-        q, k, v = self._project_qkv(x, valid_mask=valid_mask)
+        x_in = x.masked_fill(~valid_mask.unsqueeze(-1), 0.0) if valid_mask is not None else x
+        q, k, v = self._project_qkv(x_in, valid_mask=valid_mask)
         alpha, eta = self._compute_gates_and_lr(
-            x,
+            x_in,
             valid_mask=valid_mask,
             dt_prev=dt_prev,
             completion=completion,
@@ -1241,7 +1265,7 @@ class ParaTTTTasteLayer(nn.Module):
         o = o.transpose(1, 2).contiguous().view(B, T, self.d_model)
         out = self.o_proj(o.to(x.dtype))
         if valid_mask is not None:
-            out = out * valid_mask.unsqueeze(-1).to(out.dtype)
+            out = out.masked_fill(~valid_mask.unsqueeze(-1), 0.0)
         return out
 
 
@@ -1277,9 +1301,10 @@ class ParaTTTTasteBlock(nn.Module):
         n_iters: int | None = None,
         use_sequential: bool = False,
     ) -> torch.Tensor:
-        x = x + self.drop(
+        x_in = x.masked_fill(~valid_mask.unsqueeze(-1), 0.0) if valid_mask is not None else x
+        x_in = x_in + self.drop(
             self.mixer(
-                self.norm1(x),
+                self.norm1(x_in),
                 valid_mask=valid_mask,
                 dt_prev=dt_prev,
                 completion=completion,
@@ -1289,12 +1314,12 @@ class ParaTTTTasteBlock(nn.Module):
                 use_sequential=use_sequential,
             )
         )
-        gu = self.w_gate_up(self.norm2(x))
+        gu = self.w_gate_up(self.norm2(x_in))
         g, u = gu.chunk(2, dim=-1)
-        x = x + self.drop(self.w_down(F.silu(g) * u))
+        x_out = x_in + self.drop(self.w_down(F.silu(g) * u))
         if valid_mask is not None:
-            x = x * valid_mask.unsqueeze(-1).to(x.dtype)
-        return x
+            x_out = x_out.masked_fill(~valid_mask.unsqueeze(-1), 0.0)
+        return x_out
 
 
 # ---------------------------------------------------------------------------

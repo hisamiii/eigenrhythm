@@ -41,9 +41,11 @@ from eigenrhythm.bench.bench_1k_p6 import (
     sample_stratified_1k_users,
 )
 from eigenrhythm.model.heads_v2 import score_closed_form_ridge
+from eigenrhythm.taste_xfmr.eval_bridge import evaluate_scores_apples_to_apples
 from eigenrhythm.taste_xfmr.parattt import ParaTTTAdapterConfig, ParaTTTTasteAdapter
 from eigenrhythm.taste_xfmr.train import compute_null_safe_ranking_metrics
 
+ALL_AUDIO_VIEWS = ("stream_mix", "mert_emb", "mulan_emb", "clap2_l_emb")
 DEFAULT_P6_CACHE = "bench_p6_d87eed587cc5983057b5309cd92db6508aea560214994683683081a3e6ef67b4.npz"
 DEFAULT_UG1K_CACHE = "ug1k_dcc571cc77bcaa5dd32e5a766ac4e771cbb856b518138ad83b573e9ae3b5a8a0.npz"
 
@@ -78,7 +80,7 @@ def load_multiview_audio_0pct_cf(
     view_map: dict[str, np.ndarray] = {}
     used_keys: list[str] = []
     with np.load(npz_path, allow_pickle=False) as z:
-        for key in ("stream_mix", "mert_emb", "mulan_emb", "clap2_l_emb"):
+        for key in ALL_AUDIO_VIEWS:
             if key not in z.files:
                 continue
             arr = z[key].astype(np.float32)
@@ -122,7 +124,7 @@ def load_bench_p6_val_only(
     *,
     max_users: int,
     seed: int = 9001,
-) -> tuple[list[tuple[np.ndarray, np.ndarray]], np.ndarray, np.ndarray, np.ndarray]:
+) -> dict[str, Any]:
     """Load disjoint bench_p6_val users ONLY (zero contact with external_lb_100k.npz)."""
     bench_dir = data_dir / "bench_p6"
     ext_val_npz = bench_dir / "bench_1k_cache/ext_lb_train_40k.npz"
@@ -130,6 +132,8 @@ def load_bench_p6_val_only(
     with np.load(fp6, allow_pickle=False) as z:
         raw_arts = z["track_artist_id"].astype(np.int64)
         held_r6 = z["held_r6_indices"].astype(np.int64)
+    with np.load(ext_val_npz, allow_pickle=False) as zv:
+        pop_prior = zv["train_user_pop"].astype(np.float64) if "train_user_pop" in zv else None
     if (bench_dir / "corpus.sqlite").is_file() and (bench_dir / "embeddings_v2/keys.json").is_file():
         cat_meta, _, _ = load_catalog_meta_and_genres(bench_dir)
         arts = canonicalize_entity_artist_ids(
@@ -155,24 +159,29 @@ def load_bench_p6_val_only(
         idx = np.linspace(0, len(val_users) - 1, max_users, dtype=int)
         val_users = [val_users[int(i)] for i in idx]
 
-    histories: list[tuple[np.ndarray, np.ndarray]] = []
-    cand_mask = np.zeros((len(val_users), n_cat), dtype=bool)
-    pos_mask = np.zeros((len(val_users), n_cat), dtype=bool)
-    all_idx = np.arange(n_cat, dtype=np.int64)
-    for ui, u in enumerate(val_users):
-        entry = u["c_train_items"]
+    def _unpack(entry: Any, raw_counts: Any) -> tuple[np.ndarray, np.ndarray]:
         if isinstance(entry, tuple) and len(entry) == 2:
             it = np.asarray(entry[0], dtype=np.int64)
             pl = (
-                np.asarray(u["c_train_counts"], dtype=np.float32)
-                if u.get("c_train_counts") is not None
+                np.asarray(raw_counts, dtype=np.float32)
+                if raw_counts is not None
                 else np.expm1(np.asarray(entry[1], dtype=np.float32)).clip(min=1.0)
             )
         else:
             it = np.asarray(entry, dtype=np.int64)
-            pl = np.asarray(u["c_train_counts"], dtype=np.float32) if u.get("c_train_counts") is not None else np.ones(len(it), dtype=np.float32)
+            pl = np.asarray(raw_counts, dtype=np.float32) if raw_counts is not None else np.ones(len(it), dtype=np.float32)
         ok = (it >= 0) & (it < n_cat)
-        it, pl = it[ok], pl[ok]
+        return it[ok], pl[ok]
+
+    histories: list[tuple[np.ndarray, np.ndarray]] = []
+    cand_mask = np.zeros((len(val_users), n_cat), dtype=bool)
+    pos_mask = np.zeros((len(val_users), n_cat), dtype=bool)
+    r6_histories: list[tuple[np.ndarray, np.ndarray]] = []
+    r6_cand_mask = np.zeros((len(val_users), n_cat), dtype=bool)
+    r6_pos_mask = np.zeros((len(val_users), n_cat), dtype=bool)
+    all_idx = np.arange(n_cat, dtype=np.int64)
+    for ui, u in enumerate(val_users):
+        it, pl = _unpack(u["c_train_items"], u.get("c_train_counts"))
         seen_a = set(int(a) for a in u.get("c_seen_artists", set())) or set(int(arts[i]) for i in it)
         pool = all_idx[~np.isin(arts, list(seen_a))]
         cand_mask[ui, pool] = True
@@ -180,8 +189,27 @@ def load_bench_p6_val_only(
         tgts = tgts[(tgts >= 0) & (tgts < n_cat)]
         pos_mask[ui, tgts] = True
         histories.append((it, pl))
+
+        r6_it, r6_pl = _unpack(u["r6_train_items"], u.get("r6_train_counts"))
+        r6_seen_a = {int(arts[int(i)]) for i in r6_it}
+        r6_pool = held_r6[~np.isin(arts[held_r6], list(r6_seen_a))] if r6_seen_a else held_r6
+        r6_cand_mask[ui, r6_pool] = True
+        r6_tgts = np.asarray(list(u.get("r6_test_tracks", [])), dtype=np.int64)
+        r6_tgts = r6_tgts[(r6_tgts >= 0) & (r6_tgts < n_cat)]
+        r6_pos_mask[ui, r6_tgts] = True
+        r6_histories.append((r6_it, r6_pl))
     pos_mask &= cand_mask
-    return histories, pos_mask, cand_mask, arts
+    r6_pos_mask &= r6_cand_mask
+    return {
+        "histories": histories,
+        "pos_mask": pos_mask,
+        "cand_mask": cand_mask,
+        "r6_histories": r6_histories,
+        "r6_pos_mask": r6_pos_mask,
+        "r6_cand_mask": r6_cand_mask,
+        "arts": arts,
+        "pop_prior": pop_prior,
+    }
 
 
 def load_ug1k_val_only(
@@ -189,7 +217,7 @@ def load_ug1k_val_only(
     *,
     max_users: int,
     seed: int = 7,
-) -> tuple[list[tuple[np.ndarray, np.ndarray]], np.ndarray, np.ndarray, np.ndarray]:
+) -> dict[str, Any]:
     """Load disjoint ug1k_val users ONLY from external_lb_underground.npz last 18%."""
     ext_ug = data_dir / "bench_underground_1k/external_lb_underground.npz"
     with np.load(ext_ug, allow_pickle=False) as z:
@@ -197,7 +225,12 @@ def load_ug1k_val_only(
         t_idx = z["t_idx"]
         t_cnt = z["t_cnt"]
         arts = z["track_artist_id"].astype(np.int64)
-    n_cat = int(len(arts))
+        n_cat = int(len(arts))
+        pop_prior = (
+            z["train_user_pop"].astype(np.float64)
+            if "train_user_pop" in z
+            else np.bincount(np.clip(t_idx, 0, n_cat - 1), minlength=n_cat).astype(np.float64)
+        )
     rng_v = np.random.default_rng(int(seed) + 700)
     cand_u: list[int] = []
     for ui in range(len(t_ptr) - 1):
@@ -207,6 +240,8 @@ def load_ug1k_val_only(
     rng_v.shuffle(cand_u)
     cand_u = cand_u[:3400]
     val_u_ids = cand_u[int(0.82 * len(cand_u)) :]
+    # Sort val users by history length before stratified linspace subsampling
+    val_u_ids = sorted(val_u_ids, key=lambda ui: int(t_ptr[ui + 1]) - int(t_ptr[ui]))
     if len(val_u_ids) > max_users:
         idx = np.linspace(0, len(val_u_ids) - 1, max_users, dtype=int)
         val_u_ids = [val_u_ids[int(i)] for i in idx]
@@ -232,7 +267,16 @@ def load_ug1k_val_only(
         pos_mask[row_i, te_it] = True
         histories.append((tr_it, tr_pl))
     pos_mask &= cand_mask
-    return histories, pos_mask, cand_mask, arts
+    return {
+        "histories": histories,
+        "pos_mask": pos_mask,
+        "cand_mask": cand_mask,
+        "r6_histories": None,
+        "r6_pos_mask": None,
+        "r6_cand_mask": None,
+        "arts": arts,
+        "pop_prior": pop_prior,
+    }
 
 
 def _stratified_cal_eval_split(histories: list[tuple[np.ndarray, np.ndarray]]) -> tuple[np.ndarray, np.ndarray]:
@@ -327,56 +371,105 @@ def _score_parattt_adapter(
 
 
 def _fmt_metrics(m: dict[str, Any]) -> str:
+    r6_s = f" r6_cap2={m['r6_ndcg@20_cap2']:.4f}" if "r6_ndcg@20_cap2" in m else ""
+    bpp_s = f" bpp={m['bits_per_play']:.2f}" if np.isfinite(m.get("bits_per_play", float("nan"))) else ""
     return (
-        f"ndcg@20={m['ndcg@20']:.4f} hit@20={m['hit@20']:.4f} "
-        f"rec@100={m['recall@100']:.4f} mrr={m['mrr']:.4f} auc={m['roc_auc']:.4f}"
+        f"cap2={m['ndcg@20_cap2']:.4f} ndcg@20={m['ndcg@20_peak']:.4f} "
+        f"auc={m['roc_auc']:.4f}{bpp_s}{r6_s} null_ok={m['beats_null']}"
     )
+
+
+def _score_aspect_ridge_4view(
+    view_map: dict[str, np.ndarray],
+    ord_histories: list[tuple[np.ndarray, np.ndarray]],
+    cand_mask: np.ndarray,
+) -> tuple[np.ndarray, list[str]]:
+    ridge_inputs = [(it, np.log1p(np.clip(pl, 0.0, 1e4)).astype(np.float32)) for it, pl in ord_histories]
+    aspect_parts = []
+    used_aspects = []
+    for vk in ALL_AUDIO_VIEWS:
+        if vk in view_map:
+            sc_v = score_closed_form_ridge(view_map[vk], ridge_inputs, lam=10.0, bg_weight=3.0)
+            aspect_parts.append(_zscore_rows(sc_v, cand_mask))
+            used_aspects.append(vk)
+    if not aspect_parts:
+        raise RuntimeError("No audio views available for A_aspect_ridge")
+    return np.mean(aspect_parts, axis=0).astype(np.float32), used_aspects
 
 
 def run_suite(
     name: str,
     npz_path: Path,
-    histories: list[tuple[np.ndarray, np.ndarray]],
-    pos_mask: np.ndarray,
-    cand_mask: np.ndarray,
+    split: dict[str, Any],
     *,
     pca_dim: int,
     hist_len: int,
     n_iters: int,
 ) -> dict[str, Any]:
+    histories = split["histories"]
+    pos_mask = split["pos_mask"]
+    cand_mask = split["cand_mask"]
+    r6_histories = split["r6_histories"]
+    r6_pos_mask = split["r6_pos_mask"]
+    r6_cand_mask = split["r6_cand_mask"]
+    arts = split["arts"]
+    pop_prior = split["pop_prior"]
+
     print(f"\n=== [{name}] loading 0%-CF audio cache: {npz_path.name} ===", flush=True)
     emb_low, emb_full, view_map, meta = load_multiview_audio_0pct_cf(npz_path, pca_dim=pca_dim, seed=42)
-    print(f"[{name}] views={meta['used_keys']} full_dim={meta['full_dim']} parattt_dim={meta['parattt_dim']} n_tracks={meta['n_tracks']} n_users={len(histories)}", flush=True)
+    print(f"[{name}] views={meta['used_keys']} full_dim={meta['full_dim']} parattt_dim={meta['parattt_dim']} n_tracks={meta['n_tracks']} n_users={len(histories)} hist_len={hist_len}", flush=True)
 
-    cal_idx, eval_idx = _stratified_cal_eval_split(histories)
-    print(f"[{name}] split: cal={len(cal_idx)} eval={len(eval_idx)} (zero final_test contact)", flush=True)
+    # Identical deterministic ordering & hist_len truncation across ALL methods (parity invariant)
+    ord_histories = [
+        _order_history_deterministic(it, pl, hist_len) if len(it) > 0 else (it, pl)
+        for it, pl in histories
+    ]
+    ord_r6 = (
+        [_order_history_deterministic(it, pl, hist_len) if len(it) > 0 else (it, pl) for it, pl in r6_histories]
+        if r6_histories is not None
+        else None
+    )
 
-    # 1. Baseline centroids (both 128-d same-space and full 2240-d 4-view)
+    cal_idx, eval_idx = _stratified_cal_eval_split(ord_histories)
+    assert len(set(cal_idx.tolist()) & set(eval_idx.tolist())) == 0, "cal/eval overlap detected!"
+    cal_lens = [len(ord_histories[int(i)][0]) for i in cal_idx]
+    eval_lens = [len(ord_histories[int(i)][0]) for i in eval_idx]
+    print(
+        f"[{name}] split: cal={len(cal_idx)} (len {min(cal_lens)}..{max(cal_lens)}) "
+        f"eval={len(eval_idx)} (len {min(eval_lens)}..{max(eval_lens)}) (zero final_test contact)",
+        flush=True,
+    )
+
+    # 1. Baseline centroids on identical truncated histories (128-d same-space & full 4-view 2240-d)
     t0 = time.perf_counter()
-    sc_cent_low = _score_centroid_baseline(emb_low, histories)
-    sc_cent = _score_centroid_baseline(emb_full, histories)
+    sc_cent_low = _score_centroid_baseline(emb_low, ord_histories)
+    sc_cent = _score_centroid_baseline(emb_full, ord_histories)
+    r6_cent_low = _score_centroid_baseline(emb_low, ord_r6) if ord_r6 is not None else None
+    r6_cent = _score_centroid_baseline(emb_full, ord_r6) if ord_r6 is not None else None
     print(f"[{name}] centroids computed in {(time.perf_counter()-t0)*1000:.1f}ms", flush=True)
 
-    # 2. A_aspect_ridge (per-view closed-form Ridge averaged across aspects + fast 128-d ridge)
-    ridge_inputs = [(it, np.log1p(np.clip(pl, 0.0, 1e4)).astype(np.float32)) for it, pl in histories]
+    # 2. A_aspect_ridge on exact same 4 views AND identical truncated histories
     t0 = time.perf_counter()
-    aspect_parts = []
-    for vk in ("stream_mix", "mert_emb", "mulan_emb"):
-        if vk in view_map:
-            sc_v = score_closed_form_ridge(view_map[vk], ridge_inputs, lam=10.0, bg_weight=3.0)
-            aspect_parts.append(_zscore_rows(sc_v, cand_mask))
-    sc_ridge = np.mean(aspect_parts, axis=0).astype(np.float32) if aspect_parts else score_closed_form_ridge(emb_low, ridge_inputs, lam=10.0, bg_weight=3.0)
-    print(f"[{name}] A_aspect_ridge ({len(aspect_parts)} aspects) computed in {(time.perf_counter()-t0)*1000:.1f}ms", flush=True)
+    sc_ridge, used_aspects = _score_aspect_ridge_4view(view_map, ord_histories, cand_mask)
+    r6_ridge = _score_aspect_ridge_4view(view_map, ord_r6, r6_cand_mask)[0] if (ord_r6 is not None and r6_cand_mask is not None) else None
+    assert tuple(used_aspects) == tuple(meta["used_keys"]), f"View mismatch: {used_aspects} vs {meta['used_keys']}"
+    print(f"[{name}] A_aspect_ridge ({used_aspects}) computed in {(time.perf_counter()-t0)*1000:.1f}ms", flush=True)
 
-    # 3. ParaTTT zero-pretraining causal adapter
+    # 3. ParaTTT zero-pretraining causal adapter on exact same 4-view projection & truncated histories
     sc_pt_raw, sc_pt_shrunk, ms_per_u = _score_parattt_adapter(
-        emb_low, histories, hist_len=hist_len, n_iters=n_iters
+        emb_low, ord_histories, hist_len=hist_len, n_iters=n_iters
     )
+    r6_pt_raw = r6_pt_shrunk = None
+    if ord_r6 is not None:
+        r6_pt_raw, r6_pt_shrunk, _ = _score_parattt_adapter(
+            emb_low, ord_r6, hist_len=hist_len, n_iters=n_iters
+        )
     print(f"[{name}] ParaTTT(n_iters={n_iters}) computed: {ms_per_u:.2f} ms/user", flush=True)
 
     # 4. Null sanity mutant (Gaussian noise scores)
     rng = np.random.default_rng(123)
     sc_null = rng.standard_normal(sc_cent.shape).astype(np.float32)
+    r6_null = rng.standard_normal(sc_cent.shape).astype(np.float32) if ord_r6 is not None else None
 
     # Calibrate ParaTTT + A_aspect_ridge blend strictly on `cal` split!
     z_pt = _zscore_rows(sc_pt_raw, cand_mask)
@@ -390,6 +483,11 @@ def run_suite(
             best_cal_ndcg = float(mc["ndcg@20"])
             best_w = w
     sc_blend = (1.0 - best_w) * z_ri + best_w * z_pt
+    r6_blend = (
+        (1.0 - best_w) * _zscore_rows(r6_ridge, r6_cand_mask) + best_w * _zscore_rows(r6_pt_raw, r6_cand_mask)
+        if (r6_ridge is not None and r6_pt_raw is not None and r6_cand_mask is not None)
+        else None
+    )
 
     # Also evaluate pure ParaTTT + centroid blend (calibrated on cal)
     z_ce = _zscore_rows(sc_cent, cand_mask)
@@ -402,25 +500,47 @@ def run_suite(
             best_cal_c = float(mc["ndcg@20"])
             best_wc = w
     sc_pt_cent = (1.0 - best_wc) * z_ce + best_wc * z_pt
+    r6_pt_cent = (
+        (1.0 - best_wc) * _zscore_rows(r6_cent, r6_cand_mask) + best_wc * _zscore_rows(r6_pt_raw, r6_cand_mask)
+        if (r6_cent is not None and r6_pt_raw is not None and r6_cand_mask is not None)
+        else None
+    )
 
+    eval_hist_items = [ord_histories[int(i)][0] for i in eval_idx]
     results = {}
-    for label, sc in (
-        ("null_gaussian", sc_null),
-        ("baseline_centroid_128d", sc_cent_low),
-        ("baseline_centroid_full", sc_cent),
-        ("A_aspect_ridge", sc_ridge),
-        ("parattt_raw", sc_pt_raw),
-        ("parattt_shrunk", sc_pt_shrunk),
-        (f"parattt+centroid(w={best_wc:.2f})", sc_pt_cent),
-        (f"parattt+ridge(w={best_w:.2f})", sc_blend),
+    for label, sc, r6_sc in (
+        ("null_gaussian", sc_null, r6_null),
+        ("baseline_centroid_128d", sc_cent_low, r6_cent_low),
+        ("baseline_centroid_full", sc_cent, r6_cent),
+        ("A_aspect_ridge", sc_ridge, r6_ridge),
+        ("parattt_raw", sc_pt_raw, r6_pt_raw),
+        ("parattt_shrunk", sc_pt_shrunk, r6_pt_shrunk),
+        (f"parattt+centroid(w={best_wc:.2f})", sc_pt_cent, r6_pt_cent),
+        (f"parattt+ridge(w={best_w:.2f})", sc_blend, r6_blend),
     ):
-        me = compute_null_safe_ranking_metrics(sc[eval_idx], pos_mask[eval_idx], cand_mask[eval_idx])
+        me = evaluate_scores_apples_to_apples(
+            val_scores=sc[cal_idx],
+            val_pos_mask=pos_mask[cal_idx],
+            val_cand_mask=cand_mask[cal_idx],
+            test_scores=sc[eval_idx],
+            test_pos_mask=pos_mask[eval_idx],
+            test_cand_mask=cand_mask[eval_idx],
+            track_artist_id=arts,
+            pop_prior=pop_prior,
+            r6_scores=r6_sc[eval_idx] if r6_sc is not None else None,
+            r6_pos_mask=r6_pos_mask[eval_idx] if (r6_sc is not None and r6_pos_mask is not None) else None,
+            r6_cand_mask=r6_cand_mask[eval_idx] if (r6_sc is not None and r6_cand_mask is not None) else None,
+            test_hist_items=eval_hist_items,
+            latency_ms=ms_per_u if "parattt" in label else None,
+            seed=2026,
+        )
         assert not me["nonfinite_logits"], f"Non-finite logits for {name}/{label}!"
         results[label] = me
         print(f"  [{name} eval] {label:28s} | {_fmt_metrics(me)}", flush=True)
 
     return {
         "meta": meta,
+        "used_aspects": used_aspects,
         "ms_per_user": ms_per_u,
         "best_w_ridge": best_w,
         "best_w_centroid": best_wc,
@@ -452,11 +572,11 @@ def main(argv: list[str] | None = None) -> int:
 
     print(f"[parattt_probe] device={args.device} max_users={args.max_users} modes={modes} pca_dim={args.pca_dim} n_iters={args.n_iters}", flush=True)
 
-    p6_hist, p6_pm, p6_cm, _ = load_bench_p6_val_only(data_dir, max_users=args.max_users)
-    run_suite("bench_p6_val", p6_npz, p6_hist, p6_pm, p6_cm, pca_dim=args.pca_dim, hist_len=args.hist_len, n_iters=args.n_iters)
+    p6_split = load_bench_p6_val_only(data_dir, max_users=args.max_users)
+    run_suite("bench_p6_val", p6_npz, p6_split, pca_dim=args.pca_dim, hist_len=args.hist_len, n_iters=args.n_iters)
 
-    ug_hist, ug_pm, ug_cm, _ = load_ug1k_val_only(data_dir, max_users=args.max_users)
-    run_suite("ug1k_val", ug_npz, ug_hist, ug_pm, ug_cm, pca_dim=args.pca_dim, hist_len=args.hist_len, n_iters=args.n_iters)
+    ug_split = load_ug1k_val_only(data_dir, max_users=args.max_users)
+    run_suite("ug1k_val", ug_npz, ug_split, pca_dim=args.pca_dim, hist_len=args.hist_len, n_iters=args.n_iters)
     return 0
 
 

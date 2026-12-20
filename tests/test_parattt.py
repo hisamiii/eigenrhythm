@@ -237,9 +237,8 @@ def test_parattt_taste_layer_end_to_end_autograd(dtype: torch.dtype) -> None:
         use_engagement_mod=True,
         use_dt_mod=True,
     ).to(dtype=dtype)
-    # Give slow readout nonzero initial weights? No, test default paper init (centered W0_out = 0)!
-    #Wait: in default paper init with centered=True, W0_out=0 -> hidden layer W0_0 gets 0 grad on step 0.
-    #Test nonzero W0_out (post-step-1 state) to verify gradient flow through ALL memory params including W0_0.
+    # Paper Appendix D sets centered W0_out=0 at init (so hidden W0_0 receives 0 grad on step 0).
+    # Initialize W0_out slightly nonzero to test post-step-1 gradient flow through all memory layers.
     with torch.no_grad():
         layer.memory.w0_list[1].normal_(0.0, 0.05)
 
@@ -446,3 +445,183 @@ def test_cpu_speedup_parattt_vs_sequential() -> None:
             speedup = t_seq / max(t_par, 1e-6)
             print(f"\n[speedup T={T} B={B} H={H} D={D}] parattt(n=2)={t_par:.2f}ms seq_exact={t_seq:.2f}ms speedup={speedup:.2f}x")
             assert t_par < t_seq, f"Expected ParaTTT faster than Python sequential loop at T={T}"
+
+
+@pytest.mark.parametrize("norm_scale_sqrt_d", [False, True])
+def test_b1_dhead64_contraction_fwd_and_bwd_convergence(norm_scale_sqrt_d: bool) -> None:
+    """b1 regression: ParaTTTTasteLayer contracts cleanly at D=256, H=4, d_head=64, T=64 (fwd + bwd)."""
+    torch.manual_seed(303)
+    B, T, D, H = 2, 64, 256, 4
+    layer = ParaTTTTasteLayer(
+        d_model=D,
+        n_heads=H,
+        n_memory_layers=2,
+        n_iters=2,
+        chunk_size=32,
+        centered=True,
+        hidden_delta_rule=True,
+        proj_mode="soft",
+        norm_scale_sqrt_d=norm_scale_sqrt_d,
+    )
+    if not norm_scale_sqrt_d:
+        assert layer.norm_scale_sqrt_d is False
+    with torch.no_grad():
+        layer.memory.w0_list[0].normal_(0.0, 0.1)
+        layer.memory.w0_list[1].normal_(0.0, 0.1)
+        # Slightly raise eta & tighten decay to test realistic non-trivial contraction at d_head=64
+        layer.eta_proj.bias.fill_(-1.2)
+        layer.dt_bias.fill_(-0.5)
+
+    x_base = torch.randn(B, T, D)
+    target = torch.randn(B, T, D)
+
+    def _run(n_iters: int | None, use_seq: bool) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+        layer.zero_grad(set_to_none=True)
+        x_in = x_base.clone().detach().requires_grad_(True)
+        out = layer(x_in, n_iters=n_iters, use_sequential=use_seq)
+        loss = F.mse_loss(out, target)
+        loss.backward()
+        grads = {"x": x_in.grad.detach().clone()}
+        for name, p in layer.named_parameters():
+            if p.grad is not None:
+                grads[name] = p.grad.detach().clone()
+        return out.detach(), grads
+
+    out_seq, g_seq = _run(None, True)
+    out_n2, g_n2 = _run(2, False)
+    out_n8, g_n8 = _run(8, False)
+
+    assert torch.isfinite(out_n2).all() and torch.isfinite(out_n8).all()
+    fwd_n2 = float((out_n2 - out_seq).abs().max().item())
+    fwd_n8 = float((out_n8 - out_seq).abs().max().item())
+    gx_n2 = float((g_n2["x"] - g_seq["x"]).abs().max().item())
+    gx_n8 = float((g_n8["x"] - g_seq["x"]).abs().max().item())
+    gw0_n2 = float((g_n2["memory.w0_list.0"] - g_seq["memory.w0_list.0"]).abs().max().item())
+    gw0_n8 = float((g_n8["memory.w0_list.0"] - g_seq["memory.w0_list.0"]).abs().max().item())
+
+    print(
+        f"\n[b1 sqrt_d={norm_scale_sqrt_d}] fwd n2={fwd_n2:.3e} n8={fwd_n8:.3e} | "
+        f"dx n2={gx_n2:.3e} n8={gx_n8:.3e} | dw0 n2={gw0_n2:.3e} n8={gw0_n8:.3e}"
+    )
+    assert fwd_n8 < fwd_n2 and fwd_n8 < 1e-4
+    assert gx_n8 < gx_n2 and gx_n8 < 1e-4
+    assert gw0_n8 < gw0_n2 and gw0_n8 < 1e-4
+
+
+def test_b2_bf16_autocast_keeps_memory_core_fp32_accurate() -> None:
+    """b2 regression: CPU bf16 autocast cannot silently downcast ParaTTTMemoryCore internal matmuls."""
+    torch.manual_seed(404)
+    B, T, D, H = 2, 64, 256, 4
+    d_head = D // H
+
+    core = ParaTTTMemoryCore(
+        d_in=d_head,
+        d_hidden=d_head,
+        d_out=d_head,
+        n_layers=2,
+        n_heads=H,
+        chunk_size=32,
+        centered=True,
+        hidden_delta_rule=True,
+        proj_mode="soft",
+    )
+    with torch.no_grad():
+        core.w0_list[0].normal_(0.0, 0.15)
+        core.w0_list[1].normal_(0.0, 0.15)
+
+    k = F.normalize(torch.randn(B, H, T, d_head), dim=-1)
+    q = F.normalize(torch.randn(B, H, T, d_head), dim=-1)
+    v = 0.5 * F.normalize(torch.randn(B, H, T, d_head), dim=-1)
+    alpha = torch.full((B, H, T), 0.85)
+    eta = torch.full((B, H, T, 2), 0.15)
+
+    out_fp32, _ = core.forward_parattt(k, v, q, alpha, eta, n_iters=3)
+    with torch.autocast(device_type="cpu", dtype=torch.bfloat16):
+        out_ac, _ = core.forward_parattt(k, v, q, alpha, eta, n_iters=3)
+    assert out_ac.dtype == torch.float32
+    assert torch.isfinite(out_ac).all()
+    core_diff = float((out_ac - out_fp32).abs().max().item())
+    assert core_diff < 1e-6, f"MemoryCore autocast drift too large: {core_diff:.3e}"
+
+    # Full ParaTTTTasteLayer under CPU bf16 autocast stays finite and tightly accurate
+    layer = ParaTTTTasteLayer(d_model=D, n_heads=H, n_iters=2, chunk_size=32, centered=True, hidden_delta_rule=True)
+    with torch.no_grad():
+        layer.memory.w0_list[0].normal_(0.0, 0.1)
+        layer.memory.w0_list[1].normal_(0.0, 0.1)
+    x = torch.randn(B, T, D, requires_grad=True)
+    dt_prev = torch.rand(B, T) * 5.0
+    comp = torch.rand(B, T) * 0.5 + 0.5
+    plays = torch.randint(1, 10, (B, T)).float()
+    skip = (torch.rand(B, T) < 0.2).float()
+    out_l_fp32 = layer(x, dt_prev=dt_prev, completion=comp, plays=plays, skip_flag=skip)
+    x_ac = x.detach().clone().requires_grad_(True)
+    with torch.autocast(device_type="cpu", dtype=torch.bfloat16):
+        out_l_ac = layer(x_ac, dt_prev=dt_prev, completion=comp, plays=plays, skip_flag=skip)
+        loss_ac = out_l_ac.float().pow(2).mean()
+    loss_ac.backward()
+
+    assert torch.isfinite(out_l_ac).all()
+    assert x_ac.grad is not None and torch.isfinite(x_ac.grad).all()
+    for name, p in layer.named_parameters():
+        assert p.grad is not None and torch.isfinite(p.grad).all(), f"Non-finite grad under bf16 autocast: {name}"
+    layer_diff = float((out_l_ac.float() - out_l_fp32.float()).abs().max().item())
+    assert layer_diff < 5e-2, f"Layer bf16 autocast drift too large: {layer_diff:.3e}"
+    print(f"\n[b2 autocast] core_diff={core_diff:.3e} layer_diff={layer_diff:.3e}")
+
+
+def test_b3_nan_in_masked_pad_slots_exact_zero_poisoning() -> None:
+    """b3 regression: NaN in masked pad slots (x, dt_prev, engagement) gives exact parity and zero NaN grads."""
+    torch.manual_seed(505)
+    B, T, D, H = 2, 32, 64, 4
+    vm = torch.ones(B, T, dtype=torch.bool)
+    vm[0, 22:] = False
+    vm[1, 18:] = False
+
+    def _run_case(module: torch.nn.Module, fill_val: float) -> tuple[torch.Tensor, torch.Tensor, dict[str, torch.Tensor]]:
+        module.zero_grad(set_to_none=True)
+        x = torch.randn(B, T, D)
+        dt_prev = torch.rand(B, T) * 5.0
+        comp = torch.rand(B, T) * 0.5 + 0.5
+        plays = torch.randint(1, 10, (B, T)).float()
+        skip = (torch.rand(B, T) < 0.2).float()
+
+        x[~vm] = fill_val
+        dt_prev[~vm] = fill_val
+        comp[~vm] = fill_val
+        plays[~vm] = fill_val
+        skip[~vm] = fill_val
+
+        x.requires_grad_(True)
+        out = module(x, valid_mask=vm, dt_prev=dt_prev, completion=comp, plays=plays, skip_flag=skip)
+        loss = out[vm].pow(2).mean()
+        loss.backward()
+        grads = {n: p.grad.detach().clone() for n, p in module.named_parameters() if p.grad is not None}
+        return out.detach(), x.grad.detach().clone(), grads
+
+    for cls, kwargs in (
+        (ParaTTTTasteLayer, dict(d_model=D, n_heads=H, n_iters=2, chunk_size=16)),
+        (ParaTTTTasteBlock, dict(d_model=D, n_heads=H, n_iters=2, chunk_size=16)),
+    ):
+        torch.manual_seed(606)
+        mod = cls(**kwargs)
+        if hasattr(mod, "memory"):
+            with torch.no_grad():
+                mod.memory.w0_list[1].normal_(0.0, 0.05)
+        else:
+            with torch.no_grad():
+                mod.mixer.memory.w0_list[1].normal_(0.0, 0.05)
+
+        torch.manual_seed(707)
+        out_zero, gx_zero, g_zero = _run_case(mod, 0.0)
+        torch.manual_seed(707)
+        out_nan, gx_nan, g_nan = _run_case(mod, float("nan"))
+
+        assert torch.isfinite(out_nan).all(), f"{cls.__name__} output poisoned by masked NaN!"
+        assert torch.equal(out_nan, out_zero), f"{cls.__name__} output differs from zero-padded input!"
+        assert torch.isfinite(gx_nan).all(), f"{cls.__name__} dx poisoned by masked NaN!"
+        assert torch.equal(gx_nan[vm], gx_zero[vm]), f"{cls.__name__} valid dx differs!"
+        assert float(gx_nan[~vm].abs().max().item()) == 0.0
+        for name in g_zero:
+            assert name in g_nan, f"Missing grad for {name}"
+            assert torch.isfinite(g_nan[name]).all(), f"{cls.__name__} grad {name} poisoned by masked NaN!"
+            assert torch.equal(g_nan[name], g_zero[name]), f"{cls.__name__} grad {name} differs from zero-pad!"
