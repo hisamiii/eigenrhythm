@@ -43,13 +43,34 @@ def zscore_rows(mat: np.ndarray) -> np.ndarray:
 
 
 @torch.no_grad()
-def compute_csls_hubness(emb: np.ndarray, k: int = 20, chunk_size: int = 1024) -> np.ndarray:
+def compute_csls_hubness(
+    emb: np.ndarray,
+    k: int = 20,
+    chunk_size: int = 1024,
+    *,
+    device: str | torch.device | None = None,
+) -> np.ndarray:
     """Unsupervised catalog CSLS hubness r_k(i) = mean cosine to top-k catalog neighbors."""
     N = emb.shape[0]
     if N <= 1:
         return np.zeros(N, dtype=np.float32)
     kk = min(k, N - 1)
-    E = torch.from_numpy(np.asarray(emb, dtype=np.float32))
+    dev = torch.device(device) if device is not None else torch.device("cpu")
+    use_gpu = dev.type == "cuda" and torch.cuda.is_available() and N >= 1024
+    E_np = np.ascontiguousarray(emb, dtype=np.float32)
+    if use_gpu:
+        E = torch.from_numpy(E_np).to(dev)
+        # Keep working similarity chunk <= ~256 MiB VRAM
+        eff_chunk = max(128, min(int(chunk_size), int((64 * 1024 * 1024) // max(N, 1))))
+        r_t = torch.empty(N, dtype=torch.float32, device=dev)
+        for i0 in range(0, N, eff_chunk):
+            i1 = min(N, i0 + eff_chunk)
+            sim = E[i0:i1] @ E.T
+            rows = torch.arange(i1 - i0, device=dev)
+            sim[rows, rows + i0] = -1e9
+            r_t[i0:i1] = torch.topk(sim, kk, dim=1, sorted=False).values.mean(dim=1)
+        return r_t.cpu().numpy()
+    E = torch.from_numpy(E_np)
     r = np.zeros(N, dtype=np.float32)
     for i0 in range(0, N, chunk_size):
         i1 = min(N, i0 + chunk_size)

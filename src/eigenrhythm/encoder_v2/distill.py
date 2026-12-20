@@ -29,7 +29,7 @@ import json
 import math
 import os
 import random
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, ClassVar
@@ -229,7 +229,10 @@ def _step_optimizer_skip_zero_lr_groups(optimizer: torch.optim.Optimizer) -> Non
                     saved_grads.append((p, p.grad))
                     p.grad = None
     try:
+        pre_cwd = snapshot_cautious_wd_params(optimizer)
         optimizer.step()
+        if pre_cwd:
+            apply_cautious_weight_decay_from_update(optimizer, pre_cwd)
     finally:
         for p, g in saved_grads:
             p.grad = g
@@ -899,6 +902,152 @@ class TeacherZCAWhitener:
 # ---------------------------------------------------------------------------
 
 
+def compute_koleo_loss(
+    student: torch.Tensor,
+    valid_mask: torch.Tensor,
+    *,
+    eps: float = 1e-4,
+    same_track_mask: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Static-shape KoLeo anti-hubness loss `-mean(log(min_dist + eps))` masking self, invalid, & same-track pairs."""
+    B = student.shape[0]
+    device = student.device
+    zero = student.new_zeros((), dtype=torch.float32)
+    if B < 2:
+        return zero, zero
+    vm = valid_mask.to(device=device, dtype=torch.bool)
+    vm_row = vm.unsqueeze(-1)
+    s_f = student.float()
+    s_clean = torch.where(vm_row, s_f, torch.zeros_like(s_f))
+    z = F.normalize(s_clean, dim=-1)
+    dot = (z @ z.T).clamp(-1.0, 1.0)
+    sq_dist = (2.0 - 2.0 * dot).clamp(min=0.0)
+    dist = torch.sqrt(sq_dist + 1e-8)
+    eye = torch.eye(B, device=device, dtype=torch.bool)
+    excl = eye if same_track_mask is None else (eye | same_track_mask.to(device=device, dtype=torch.bool))
+    valid_pair = vm.unsqueeze(1) & vm.unsqueeze(0) & (~excl)
+    row_has_nbr = vm & valid_pair.any(dim=1)
+    large = dist.new_full((), 1e6)
+    dist_masked = torch.where(valid_pair, dist, large)
+    min_dist = dist_masked.amin(dim=1)
+    safe_min_dist = torch.where(row_has_nbr, min_dist, dist.new_ones(()))
+    row_loss = -torch.log(safe_min_dist + float(eps))
+    n_rows = row_has_nbr.float().sum()
+    has_rows = n_rows > 0.0
+    raw_loss = (row_loss * row_has_nbr.float()).sum() / n_rows.clamp(min=1.0)
+    return torch.where(has_rows, raw_loss, zero), has_rows.float()
+
+
+def compute_cross_head_vicreg_loss(
+    head_entries: list[tuple[str, torch.Tensor, torch.Tensor]],
+    *,
+    cov_weight: float = 1.0,
+    var_weight: float = 1.0,
+    var_gamma: float = 1.0,
+    mean_norm_weight: float = 1.0,
+    corr_eps: float = 1e-4,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Static-shape cone-safe cross-head VICReg correlation + mean-norm + variance floor.
+
+    Rescales each L2-normalized head by `sqrt(D_h)` so isotropic unit-sphere coordinates have unit
+    variance (calibrating `var_gamma=1.0` across 256/512/960-d heads).
+
+    Uses per-dimension standardized (Pearson correlation) off-diagonal blocks plus an explicit
+    hypersphere mean-norm penalty (`||mean(unit_vec)||^2`, in `[0, 1]`) instead of raw centered
+    covariance so mean-shift cone collapse cannot shrink `l_cov` quadratically via `1 - ||mu||^2`.
+    Computes per-pair correlation blocks with exact joint validity masks `vm_i & vm_j`.
+    """
+    if len(head_entries) == 0:
+        raise ValueError("compute_cross_head_vicreg_loss requires at least one head entry")
+    if float(corr_eps) <= 0.0:
+        raise ValueError(f"corr_eps must be > 0, got {corr_eps}")
+    if float(mean_norm_weight) < 0.0:
+        raise ValueError(f"mean_norm_weight must be >= 0, got {mean_norm_weight}")
+    ref = head_entries[0][1]
+    B = ref.shape[0]
+    device = ref.device
+    zero = ref.new_zeros((), dtype=torch.float32)
+    if B < 2:
+        return zero, zero
+
+    eps = float(corr_eps)
+    want_cov = float(cov_weight) > 0.0
+    want_var = float(var_weight) > 0.0
+    want_mu = want_cov and float(mean_norm_weight) > 0.0
+
+    scaled_z: list[torch.Tensor] = []
+    valid_masks: list[torch.Tensor] = []
+    dims: list[int] = []
+    var_num = zero
+    var_den = zero
+    mu_num = zero
+    mu_den = zero
+
+    for _hname, s_t, vm_t in head_entries:
+        vm = vm_t.to(device=device, dtype=torch.bool)
+        d_h = int(s_t.shape[-1])
+        s_f = s_t.float()
+        s_clean = torch.where(vm.unsqueeze(-1), s_f, torch.zeros_like(s_f))
+        z_h = F.normalize(s_clean, dim=-1) * math.sqrt(float(d_h))
+        scaled_z.append(z_h)
+        valid_masks.append(vm)
+        dims.append(d_h)
+
+        if want_var or want_mu:
+            w_h = vm.float().unsqueeze(-1)
+            cnt_h = vm.float().sum()
+            mu_h = (z_h * w_h).sum(dim=0, keepdim=True) / cnt_h.clamp(min=1.0)
+            ok_h = (cnt_h >= 2.0).float()
+            if want_var:
+                c_h = (z_h - mu_h) * w_h
+                var_h = c_h.pow(2).sum(dim=0) / (cnt_h - 1.0).clamp(min=1.0)
+                std_h = torch.sqrt(var_h + eps)
+                l_vh = F.relu(float(var_gamma) - std_h).mean()
+                var_num = var_num + torch.where(cnt_h >= 2.0, l_vh, zero)
+                var_den = var_den + ok_h
+            if want_mu:
+                # mu_h.pow(2).mean() == ||mean(unit_vec_h)||^2 in [0, 1] (0=zero-mean, 1=full cone collapse)
+                mu_num = mu_num + torch.where(cnt_h >= 2.0, mu_h.pow(2).mean(), zero)
+                mu_den = mu_den + ok_h
+
+    l_var = torch.where(var_den > 0.0, var_num / var_den.clamp(min=1.0), zero)
+    l_cov = zero
+    if want_cov:
+        n_heads = len(scaled_z)
+        d_cat = max(1, sum(dims))
+        cov_sum = zero
+        for i in range(n_heads):
+            zi = scaled_z[i]
+            vmi = valid_masks[i]
+            di = dims[i]
+            for j in range(i, n_heads):
+                zj = scaled_z[j]
+                vmj = valid_masks[j]
+                joint = vmi & vmj
+                n_j = joint.float().sum()
+                jw = joint.float().unsqueeze(-1)
+                denom_j = (n_j - 1.0).clamp(min=1.0)
+                ci = (zi - (zi * jw).sum(dim=0, keepdim=True) / n_j.clamp(min=1.0)) * jw
+                var_i = ci.pow(2).sum(dim=0, keepdim=True) / denom_j
+                ci_n = ci / torch.sqrt(var_i + eps)
+                if i == j:
+                    cj_n = ci_n
+                else:
+                    cj = (zj - (zj * jw).sum(dim=0, keepdim=True) / n_j.clamp(min=1.0)) * jw
+                    var_j = cj.pow(2).sum(dim=0, keepdim=True) / denom_j
+                    cj_n = cj / torch.sqrt(var_j + eps)
+                corr_ij = (ci_n.T @ cj_n) / denom_j
+                if i == j:
+                    eye_i = torch.eye(di, device=device, dtype=torch.bool)
+                    blk = torch.where(eye_i, torch.zeros_like(corr_ij), corr_ij).pow(2).sum()
+                else:
+                    blk = 2.0 * corr_ij.pow(2).sum()
+                cov_sum = cov_sum + torch.where(n_j >= 2.0, blk, zero)
+        l_mu = torch.where(mu_den > 0.0, mu_num / mu_den.clamp(min=1.0), zero)
+        l_cov = cov_sum / float(d_cat) + float(mean_norm_weight) * l_mu
+    return l_cov, l_var
+
+
 class EncoderV2Stage1Loss(nn.Module):
     """Wave 3 Stage-1 distillation loss for `#573` promoted teachers with non-starvation floors.
 
@@ -1184,32 +1333,12 @@ class EncoderV2Stage1Loss(nn.Module):
         same_track_mask: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Static-shape KoLeo anti-hubness loss `-mean(log(min_dist + eps))` masking self, invalid, & same-track pairs."""
-        B = student.shape[0]
-        device = student.device
-        zero = student.new_zeros((), dtype=torch.float32)
-        if B < 2:
-            return zero, zero
-        vm = valid_mask.to(device=device, dtype=torch.bool)
-        vm_row = vm.unsqueeze(-1)
-        s_f = student.float()
-        s_clean = torch.where(vm_row, s_f, torch.zeros_like(s_f))
-        z = F.normalize(s_clean, dim=-1)
-        dot = (z @ z.T).clamp(-1.0, 1.0)
-        sq_dist = (2.0 - 2.0 * dot).clamp(min=0.0)
-        dist = torch.sqrt(sq_dist + 1e-8)
-        eye = torch.eye(B, device=device, dtype=torch.bool)
-        excl = eye if same_track_mask is None else (eye | same_track_mask.to(device=device, dtype=torch.bool))
-        valid_pair = vm.unsqueeze(1) & vm.unsqueeze(0) & (~excl)
-        row_has_nbr = vm & valid_pair.any(dim=1)
-        large = dist.new_full((), 1e6)
-        dist_masked = torch.where(valid_pair, dist, large)
-        min_dist = dist_masked.amin(dim=1)
-        safe_min_dist = torch.where(row_has_nbr, min_dist, dist.new_ones(()))
-        row_loss = -torch.log(safe_min_dist + self.koleo_eps)
-        n_rows = row_has_nbr.float().sum()
-        has_rows = n_rows > 0.0
-        raw_loss = (row_loss * row_has_nbr.float()).sum() / n_rows.clamp(min=1.0)
-        return torch.where(has_rows, raw_loss, zero), has_rows.float()
+        return compute_koleo_loss(
+            student,
+            valid_mask,
+            eps=self.koleo_eps,
+            same_track_mask=same_track_mask,
+        )
 
     def _pairwise_rel_kl_loss(
         self,
@@ -1262,76 +1391,13 @@ class EncoderV2Stage1Loss(nn.Module):
         self,
         head_entries: list[tuple[str, torch.Tensor, torch.Tensor]],
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Static-shape cross-head VICReg off-diagonal covariance + variance floor across active student heads.
-
-        Rescales each L2-normalized head by `sqrt(D_h)` so isotropic unit-sphere coordinates have unit
-        variance (calibrating `vicreg_var_gamma=1.0` and covariance blocks across 256/512/960-d heads).
-        Computes per-pair covariance blocks with exact joint validity masks `vm_i & vm_j`.
-        """
-        if len(head_entries) == 0:
-            raise ValueError("_cross_head_vicreg_loss requires at least one head entry")
-        ref = head_entries[0][1]
-        B = ref.shape[0]
-        device = ref.device
-        zero = ref.new_zeros((), dtype=torch.float32)
-        if B < 2:
-            return zero, zero
-
-        scaled_z: list[torch.Tensor] = []
-        valid_masks: list[torch.Tensor] = []
-        dims: list[int] = []
-        var_num = zero
-        var_den = zero
-
-        for _hname, s_t, vm_t in head_entries:
-            vm = vm_t.to(device=device, dtype=torch.bool)
-            d_h = int(s_t.shape[-1])
-            s_f = s_t.float()
-            s_clean = torch.where(vm.unsqueeze(-1), s_f, torch.zeros_like(s_f))
-            z_h = F.normalize(s_clean, dim=-1) * math.sqrt(float(d_h))
-            scaled_z.append(z_h)
-            valid_masks.append(vm)
-            dims.append(d_h)
-
-            if self.vicreg_var_weight > 0.0:
-                w_h = vm.float().unsqueeze(-1)
-                cnt_h = vm.float().sum()
-                mu_h = (z_h * w_h).sum(dim=0, keepdim=True) / cnt_h.clamp(min=1.0)
-                c_h = (z_h - mu_h) * w_h
-                var_h = c_h.pow(2).sum(dim=0) / (cnt_h - 1.0).clamp(min=1.0)
-                std_h = torch.sqrt(var_h + 1e-4)
-                l_vh = F.relu(self.vicreg_var_gamma - std_h).mean()
-                ok_h = (cnt_h >= 2.0).float()
-                var_num = var_num + torch.where(cnt_h >= 2.0, l_vh, zero)
-                var_den = var_den + ok_h
-
-        l_var = torch.where(var_den > 0.0, var_num / var_den.clamp(min=1.0), zero)
-        l_cov = zero
-        if self.cross_head_cov_weight > 0.0:
-            n_heads = len(scaled_z)
-            d_cat = max(1, sum(dims))
-            cov_sum = zero
-            for i in range(n_heads):
-                zi = scaled_z[i]
-                vmi = valid_masks[i]
-                di = dims[i]
-                for j in range(i, n_heads):
-                    zj = scaled_z[j]
-                    vmj = valid_masks[j]
-                    joint = vmi & vmj
-                    n_j = joint.float().sum()
-                    jw = joint.float().unsqueeze(-1)
-                    ci = (zi - (zi * jw).sum(dim=0, keepdim=True) / n_j.clamp(min=1.0)) * jw
-                    cj = ci if i == j else (zj - (zj * jw).sum(dim=0, keepdim=True) / n_j.clamp(min=1.0)) * jw
-                    cov_ij = (ci.T @ cj) / (n_j - 1.0).clamp(min=1.0)
-                    if i == j:
-                        eye_i = torch.eye(di, device=device, dtype=torch.bool)
-                        blk = torch.where(eye_i, torch.zeros_like(cov_ij), cov_ij).pow(2).sum()
-                    else:
-                        blk = 2.0 * cov_ij.pow(2).sum()
-                    cov_sum = cov_sum + torch.where(n_j >= 2.0, blk, zero)
-            l_cov = cov_sum / float(d_cat)
-        return l_cov, l_var
+        """Static-shape cross-head VICReg off-diagonal covariance + variance floor across active student heads."""
+        return compute_cross_head_vicreg_loss(
+            head_entries,
+            cov_weight=self.cross_head_cov_weight,
+            var_weight=self.vicreg_var_weight,
+            var_gamma=self.vicreg_var_gamma,
+        )
 
     def _chunk_consistency_loss(
         self,
@@ -3763,6 +3829,65 @@ def build_stage2_llrd_param_groups(
     return groups
 
 
+def convert_param_groups_to_cautious_wd(groups: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Convert AdamW param groups to Cautious Weight Decay (`arXiv:2510.12402`).
+
+    Moves each group's `weight_decay` into `cwd_weight_decay` and zeroes unconditional
+    `weight_decay` so `apply_cautious_weight_decay_from_update` applies decoupled WD
+    strictly where `update * param >= 0` (matching `p <- p - lr * update`).
+    """
+    for g in groups:
+        wd = float(g.get("cwd_weight_decay", g.get("weight_decay", 0.0)))
+        g["cwd_weight_decay"] = wd
+        g["weight_decay"] = 0.0
+    return groups
+
+
+@torch.no_grad()
+def snapshot_cautious_wd_params(optimizer: torch.optim.Optimizer) -> dict[int, torch.Tensor]:
+    """Snapshot pre-step parameter values for groups with active Cautious Weight Decay."""
+    if not any(float(g.get("cwd_weight_decay", 0.0)) > 0.0 for g in optimizer.param_groups):
+        return {}
+    snap: dict[int, torch.Tensor] = {}
+    for group in optimizer.param_groups:
+        wd = float(group.get("cwd_weight_decay", 0.0))
+        lr_raw = group.get("lr", 0.0)
+        lr = float(lr_raw.item()) if isinstance(lr_raw, torch.Tensor) else float(lr_raw)
+        if wd <= 0.0 or lr <= 0.0:
+            continue
+        for p in group["params"]:
+            if p.requires_grad and p.grad is not None:
+                snap[id(p)] = p.detach().clone()
+    return snap
+
+
+@torch.no_grad()
+def apply_cautious_weight_decay_from_update(
+    optimizer: torch.optim.Optimizer,
+    pre_step_params: Mapping[int, torch.Tensor],
+) -> None:
+    """Apply Cautious Weight Decay (`arXiv:2510.12402`) using the actual optimizer update direction.
+
+    For `p_after = p_before - lr * update` (e.g. AdamW momentum + adaptive scaling),
+    `update = (p_before - p_after) / lr`. Decoupled WD `-lr * wd * p_before` is applied
+    strictly on coordinates where `update * p_before >= 0`.
+    """
+    for group in optimizer.param_groups:
+        wd = float(group.get("cwd_weight_decay", 0.0))
+        lr_raw = group.get("lr", 0.0)
+        lr = float(lr_raw.item()) if isinstance(lr_raw, torch.Tensor) else float(lr_raw)
+        if wd <= 0.0 or lr <= 0.0:
+            continue
+        for p in group["params"]:
+            p_before = pre_step_params.get(id(p))
+            if p_before is None:
+                continue
+            # With lr > 0, sign(update * p_before) == sign((p_before - p_after) * p_before).
+            update = (p_before - p.data) / lr
+            mask = (update * p_before) >= 0
+            p.data.addcmul_(p_before, mask.to(p.dtype), value=-lr * wd)
+
+
 def build_v2_adamw(
     model: EncoderV2Base,
     criterion: nn.Module | None,
@@ -3779,6 +3904,7 @@ def build_v2_adamw(
     new_head_lr_mult: float = 1.0,
     new_head_prefixes: tuple[str, ...] | None = None,
     separate_new_head_groups: bool = False,
+    cautious: bool = False,
 ) -> torch.optim.AdamW:
     """Construct `AdamW(fused=True)` on CUDA/TPU, `capturable=True, foreach=False` on XLA, or CPU fallback.
 
@@ -3820,7 +3946,7 @@ def build_v2_adamw(
             exclude_cf_in_stage1=bool(exclude_cf_in_stage1),
         )
     else:
-        groups = build_adamw_param_groups(model, criterion, lr=lr, weight_decay=weight_decay, cautious=False)
+        groups = build_adamw_param_groups(model, criterion, lr=lr, weight_decay=weight_decay, cautious=bool(cautious))
         if stage == "stage1" and exclude_cf_in_stage1:
             cf_ids = {id(p) for n, p in raw_m.named_parameters() if n.startswith("cf_branch.")}
             if cf_ids:
@@ -3829,6 +3955,8 @@ def build_v2_adamw(
                     for g in groups
                 ]
                 groups = [g for g in groups if g["params"]]
+    if cautious:
+        convert_param_groups_to_cautious_wd(groups)
     any_cuda = any(p.is_cuda for g in groups for p in g["params"])
     any_tpu = any(p.device.type == "tpu" for g in groups for p in g["params"])
     any_xla = any(p.device.type == "xla" for g in groups for p in g["params"])
@@ -5803,7 +5931,10 @@ def stage2_v2_train_step(
         gnorm_t = torch.nn.utils.clip_grad_norm_(params, grad_clip, foreach=(not is_xla))
         if return_metrics:
             metrics["grad_norm"] = float(gnorm_t.item())
+    pre_cwd = snapshot_cautious_wd_params(optimizer)
     optimizer.step()
+    if pre_cwd:
+        apply_cautious_weight_decay_from_update(optimizer, pre_cwd)
     if scheduler is not None:
         _step_scheduler_device_safe(scheduler, optimizer, is_xla=is_xla)
     if ema is not None:
@@ -5983,7 +6114,10 @@ def stage2_v2_cached_train_step(
                 metrics["_loss_tensor"] = eff_loss_t
             return metrics
 
+    pre_cwd = snapshot_cautious_wd_params(optimizer)
     optimizer.step()
+    if pre_cwd:
+        apply_cautious_weight_decay_from_update(optimizer, pre_cwd)
     if post_bwd_step is not None:
         post_bwd_step.pull_steps_from_optimizer_state()
     if scheduler is not None:
