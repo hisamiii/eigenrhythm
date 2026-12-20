@@ -521,7 +521,29 @@ def compute_dual_causal_loss(
     """Single-pass causal all-position InfoNCE + exact eval-head `pos_cross_blocks` InfoNCE."""
     h_idx = torch.from_numpy(batch["h_idx"]).to(device=device)
     h_mask = torch.from_numpy(batch["h_mask"]).to(device=device)
-    h_eng = _to_engagement(batch, device)
+    if "h_causal_comp_v2" in batch:
+        c_comp = torch.from_numpy(batch["h_causal_comp_v2"]).to(device=device)
+        h_eng = ImplicitEngagement(
+            completion_ratio=c_comp,
+            play_count=torch.from_numpy(batch["h_play"]).to(device=device),
+            recency_sec=torch.zeros_like(c_comp),
+            delta_prev_sec=torch.from_numpy(batch["h_dp"]).to(device=device),
+            session_boundary=torch.from_numpy(batch["h_sb"]).to(device=device),
+            rel_age_days=(
+                torch.from_numpy(batch["h_rel_age_days"]).to(device=device)
+                if "h_rel_age_days" in batch
+                else None
+            ),
+            prev_is_skip_proxy=(
+                torch.from_numpy(batch["h_prev_is_skip_proxy"]).to(device=device)
+                if "h_prev_is_skip_proxy" in batch
+                else None
+            ),
+            is_skip_proxy=None,
+            causal_completion_v2=c_comp,
+        )
+    else:
+        h_eng = _to_engagement(batch, device)
     c_pos = torch.from_numpy(batch["c_pos"]).to(device=device)
     c_item = torch.from_numpy(batch["c_item"]).to(device=device)
     c_art = torch.from_numpy(batch["c_art"]).to(device=device)

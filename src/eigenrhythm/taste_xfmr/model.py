@@ -2334,6 +2334,77 @@ class CrucibleSessionScoringHead(nn.Module):
 # ---------------------------------------------------------------------------
 
 
+def _is_legacy_state_dict(state_dict: dict[str, torch.Tensor]) -> bool:
+    """Return True if `state_dict` appears to come from a legacy (`n_aspects == 0`) TasteXfmr."""
+    return not any(k.startswith("audio_tokenizer.aspect_projs.") for k in state_dict.keys())
+
+
+def compute_split_clap2_l_perm(
+    src_cfg: TasteXfmrConfig,
+    dst_cfg: TasteXfmrConfig,
+) -> tuple[int, int, int] | None:
+    """Return `(off_mid, clap2_l_dim, acoustic_mrl_dim)` when upgrading legacy packed `global_acoustic`
+    (which contains `[mulan+clap2+mert, clap2_l]`) to Wave-0 split `clap2_l` layout, else `None`."""
+    c2l_d = int(dst_cfg.clap2_l_dim)
+    mrl_d = int(dst_cfg.acoustic_mrl_dim)
+    if (
+        int(src_cfg.clap2_l_dim) != 0
+        or c2l_d <= 0
+        or mrl_d <= 0
+        or int(src_cfg.acoustic_mrl_dim) != mrl_d
+    ):
+        return None
+    base_glob = int(dst_cfg.global_acoustic_dim)
+    if int(src_cfg.global_acoustic_dim) != base_glob + c2l_d:
+        return None
+    for attr in ("n_streams", "compact_dim", "n_stems_gate", "trajectory_dim", "dynamics_dim"):
+        if int(getattr(src_cfg, attr)) != int(getattr(dst_cfg, attr)):
+            raise ValueError(
+                f"Fail-closed: incompatible {attr} during split-clap2_l upgrade: "
+                f"src={getattr(src_cfg, attr)} vs dst={getattr(dst_cfg, attr)}"
+            )
+    prefix_d = (
+        int(src_cfg.n_streams) * int(src_cfg.compact_dim)
+        + int(src_cfg.n_stems_gate)
+        + int(src_cfg.trajectory_dim)
+        + 1
+        + int(src_cfg.dynamics_dim)
+    )
+    return (prefix_d + base_glob, c2l_d, mrl_d)
+
+
+def build_clap2_l_col_perm(
+    split_clap2_l_perm: tuple[int, int, int],
+    raw_sec_dim: int,
+) -> torch.Tensor:
+    """Build exact column permutation from legacy `[..., base_glob, clap2_l, mrl, cf]`
+    to Wave-0 split `[..., base_glob, mrl, clap2_l, cf]` layout."""
+    off_mid, c2l_d, mrl_d = (int(v) for v in split_clap2_l_perm)
+    if off_mid < 0 or c2l_d <= 0 or mrl_d <= 0 or off_mid + c2l_d + mrl_d > int(raw_sec_dim):
+        raise ValueError(
+            f"Fail-closed: split_clap2_l_perm {split_clap2_l_perm} invalid for raw_sec_dim={raw_sec_dim}"
+        )
+    return torch.cat([
+        torch.arange(0, off_mid, dtype=torch.long),
+        torch.arange(off_mid + c2l_d, off_mid + c2l_d + mrl_d, dtype=torch.long),
+        torch.arange(off_mid, off_mid + c2l_d, dtype=torch.long),
+        torch.arange(off_mid + c2l_d + mrl_d, int(raw_sec_dim), dtype=torch.long),
+    ])
+
+
+def apply_clap2_l_col_perm(
+    key: str,
+    tensor: torch.Tensor,
+    col_perm: torch.Tensor,
+) -> torch.Tensor:
+    """Apply `col_perm` to `audio_tokenizer` input norm/projection tensors."""
+    if key in ("audio_tokenizer.sec_in_norm.weight", "audio_tokenizer.sec_in_norm.bias"):
+        return tensor.index_select(0, col_perm.to(device=tensor.device))
+    if key == "audio_tokenizer.sec_proj.0.weight":
+        return tensor.index_select(1, col_perm.to(device=tensor.device))
+    return tensor
+
+
 class UserTasteTransformer(nn.Module):
     """10M-50M Raw-Embedding Cross-Attention User-Taste Transformer (`#581`).
 
@@ -2498,13 +2569,36 @@ class UserTasteTransformer(nn.Module):
         self,
         state_dict: dict[str, torch.Tensor],
         *,
+        src_cfg: TasteXfmrConfig | dict[str, Any] | None = None,
         allow_pos_query_expand: bool = False,
     ) -> dict[str, list[str]]:
         """Warm-start matching weights via `strict=False`, preserving new ParaTTT/branch params.
 
-        Fails closed on incompatible shapes for any matching key (except optional `pos_queries`
-        row expansion when `allow_pos_query_expand=True`) and on any non-finite tensor.
+        When `src_cfg` is provided, automatically permutes `audio_tokenizer` input columns if
+        upgrading a legacy packed-`global_acoustic` (`2496-d`) checkpoint into split-`clap2_l`
+        layout via the shared `compute_split_clap2_l_perm` / `build_clap2_l_col_perm` helpers.
+        Fails closed (`ValueError`) if `src_cfg` is omitted when loading a legacy (`n_aspects == 0`)
+        state_dict into a split-`clap2_l` (`clap2_l_dim > 0` and `acoustic_mrl_dim > 0`) target,
+        on incompatible shapes (except optional `pos_queries` row expansion), or on non-finite tensors.
         """
+        col_perm_t: torch.Tensor | None = None
+        if src_cfg is not None:
+            src_cfg_obj = src_cfg if isinstance(src_cfg, TasteXfmrConfig) else TasteXfmrConfig(**src_cfg)
+            split_perm = compute_split_clap2_l_perm(src_cfg_obj, self.cfg)
+            if split_perm is not None:
+                raw_sec_d = int(self.audio_tokenizer.sec_in_norm.weight.shape[0])
+                col_perm_t = build_clap2_l_col_perm(split_perm, raw_sec_d)
+        elif (
+            int(self.cfg.clap2_l_dim) > 0
+            and int(self.cfg.acoustic_mrl_dim) > 0
+            and _is_legacy_state_dict(state_dict)
+        ):
+            raise ValueError(
+                "Fail-closed: src_cfg is required when warm-starting a split-clap2_l model "
+                f"(clap2_l_dim={self.cfg.clap2_l_dim}, acoustic_mrl_dim={self.cfg.acoustic_mrl_dim}) "
+                "from a legacy (n_aspects == 0) state_dict to prevent silent clap2_l <-> acoustic_mrl swap."
+            )
+
         dst_state = self.state_dict()
         loaded_state: dict[str, torch.Tensor] = {}
         loaded_keys: list[str] = []
@@ -2515,6 +2609,8 @@ class UserTasteTransformer(nn.Module):
                 continue
             src_t = state_dict[k].to(device=dst_t.device, dtype=dst_t.dtype)
             if tuple(src_t.shape) == tuple(dst_t.shape):
+                if col_perm_t is not None:
+                    src_t = apply_clap2_l_col_perm(k, src_t, col_perm_t)
                 loaded_state[k] = src_t
                 loaded_keys.append(k)
             elif (

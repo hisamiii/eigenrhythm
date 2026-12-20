@@ -627,3 +627,335 @@ def test_default_off_parity_config_roundtrip_and_cli_flags() -> None:
     src_c22 = (_SCRIPTS_DIR / "train_tastexfmr_causal22k.py").read_text(encoding="utf-8")
     assert '"--parattt-hybrid"' in src_c22
     assert '"--final-block-branch"' in src_c22
+
+
+def test_gradcache_step_propagates_causal_completion_v2_and_blocks_ts_lookahead() -> None:
+    """Blocker 1 regression: GradCacheCoTrainer.step must propagate causal_completion_v2 across
+    anchor + causal paths (including TasteGradCacheForwardLossModule & fallback to hist_engagement),
+    and perturbing unshifted ts[t+1]-derived completion_ratio / is_skip_proxy must change loss_causal
+    by exact 0.0."""
+    from eigenrhythm.encoder_v2.model import EncoderV2Base, EncoderV2BaseConfig
+    from eigenrhythm.taste_xfmr.gradcache_cotrain import (
+        GradCacheCoTrainConfig,
+        GradCacheCoTrainer,
+        InMemoryFrontendStore,
+    )
+
+    torch.manual_seed(201)
+    enc_cfg = EncoderV2BaseConfig(
+        tier="base",
+        backbone_type="wide_mxu_diffv2_drop47_qknorm",
+        arch_version="v2.3.1-w4-wide",
+        stem_type="mxu_patch",
+        stem_ffn_dim=128,
+        d_model=64,
+        n_early_layers=0,
+        n_layers=2,
+        n_heads=4,
+        n_kv_heads=2,
+        ffn_dim=128,
+        early_ffn_dim=128,
+        dropout=0.0,
+        readout_heads=4,
+        use_qk_norm=True,
+        drop_ratio=0.0,
+        mxu_align_tokens=0,
+        attn_impl="sdpa",
+        fused_layer_weighting=True,
+        use_block_attnres=False,
+        loop_upper_repeats=1,
+        with_teacher_heads=False,
+        with_acoustic_mrl_head=True,
+        acoustic_mrl_dim=256,
+        cf_dim=512,
+        use_clap2_l_head=True,
+        clap2_l_dim=960,
+        cf_side_adapter=True,
+        cf_side_adapter_layers=2,
+        cf_side_adapter_dim=64,
+        cf_side_adapter_ffn_dim=128,
+        cf_side_adapter_fusion_dim=64,
+        cf_side_temporal_stride=2,
+        isolate_dynamics_trunk=True,
+        use_subln=True,
+        contiguous_energy_bands=True,
+        use_trajectory_delta=False,
+        cf_per_group_norm=True,
+    )
+    enc = EncoderV2Base(enc_cfg)
+    taste_cfg = TasteXfmrConfig.wave0_aspect6(
+        "tiny",
+        include_cf=True,
+        cf_dim=512,
+        clap2_l_dim=960,
+        d_aspect=32,
+        n_pos_prototypes=8,
+        cf_dropout_prob=0.0,
+        max_seq_len=32,
+        n_layers=3,
+        use_parattt_hybrid=True,
+        parattt_layer_indices=(1,),
+        parattt_chunk_size=4,
+        parattt_n_iters=2,
+        dropout=0.0,
+    )
+    taste = UserTasteTransformer(taste_cfg)
+    pblk = taste.history_blocks[1]
+    assert isinstance(pblk, ParaTTTTasteBlock)
+    with torch.no_grad():
+        pblk.mixer.eng_eta_proj.weight.fill_(0.5)
+
+    n_items, n_frames = 24, 48
+    g = torch.Generator().manual_seed(203)
+    feats_u8 = torch.randint(0, 256, (n_items, 240, n_frames), generator=g, dtype=torch.uint8)
+    lo = torch.randn((n_items, 240, 1), generator=g) * 0.1
+    sc = torch.rand((n_items, 240, 1), generator=g) * 0.05 + 0.005
+    aux = torch.randn((n_items, n_frames, 4), generator=g) * 0.2
+    store = InMemoryFrontendStore(feats_u8, aux, lo_sc=torch.cat([lo, sc], dim=-1))
+
+    B, T, C, K = 2, 8, 6, 4
+    hist_idx = torch.tensor([[0, 1, 2, 3, 4, 5, 6, 7], [8, 9, 10, 11, 12, 13, 14, 15]], dtype=torch.long)
+    cand_idx = torch.tensor([[16, 17, 18, 19, 20, 21], [17, 18, 19, 20, 21, 22]], dtype=torch.long)
+    hist_mask = torch.ones((B, T), dtype=torch.bool)
+    pos_mask = torch.zeros((B, C), dtype=torch.bool)
+    pos_mask[:, 0] = True
+
+    comp_unshifted = torch.full((B, T), 0.12, dtype=torch.float32)
+    comp_causal = torch.full((B, T), 0.87, dtype=torch.float32)
+    prev_skip = torch.zeros((B, T), dtype=torch.float32)
+    prev_skip[:, 2] = 1.0
+    is_skip = torch.ones((B, T), dtype=torch.float32)
+    play = torch.ones((B, T), dtype=torch.float32)
+    rec = torch.linspace(1000.0, 10.0, T).unsqueeze(0).expand(B, T).clone()
+    dp = torch.full((B, T), 120.0, dtype=torch.float32)
+    sb = torch.zeros((B, T), dtype=torch.float32)
+    sb[:, 0] = 1.0
+    rel_age = torch.linspace(0.0, 5.0, T).unsqueeze(0).expand(B, T).clone()
+
+    h_eng = ImplicitEngagement(
+        completion_ratio=comp_unshifted,
+        play_count=play,
+        recency_sec=rec,
+        delta_prev_sec=dp,
+        session_boundary=sb,
+        rel_age_days=rel_age,
+        prev_is_skip_proxy=prev_skip,
+        is_skip_proxy=is_skip,
+        causal_completion_v2=comp_causal,
+    )
+    c_eng = ImplicitEngagement(
+        completion_ratio=comp_causal.clone(),
+        play_count=play.clone(),
+        recency_sec=torch.zeros_like(rec),
+        delta_prev_sec=dp.clone(),
+        session_boundary=sb.clone(),
+        rel_age_days=rel_age.clone(),
+        prev_is_skip_proxy=prev_skip.clone(),
+        is_skip_proxy=None,
+        causal_completion_v2=comp_causal.clone(),
+    )
+    c_pos = torch.tensor([[1, 2, 3, 4], [1, 2, 3, 4]], dtype=torch.long)
+    c_item = torch.tensor([[2, 3, 4, 5], [10, 11, 12, 13]], dtype=torch.long)
+    c_art = c_item.clone()
+    c_valid = torch.ones((B, K), dtype=torch.bool)
+
+    batch = {
+        "hist_item_idx": hist_idx,
+        "cand_item_idx": cand_idx,
+        "hist_mask": hist_mask,
+        "causal_hist_mask": hist_mask.clone(),
+        "pos_mask": pos_mask,
+        "hist_engagement": h_eng,
+        "causal_hist_engagement": c_eng,
+        "causal_pos": c_pos,
+        "causal_item_idx": c_item,
+        "causal_artist_id": c_art,
+        "causal_valid_mask": c_valid,
+    }
+    gc_cfg = GradCacheCoTrainConfig(
+        u_static=32,
+        micro_bs=16,
+        encoder_unfreeze_blocks=1,
+        anchor_weight=0.0,
+        use_bf16=False,
+        k_causal=K,
+        causal_loss_weight=1.0,
+    )
+    trainer = GradCacheCoTrainer(enc, taste, store, gc_cfg, device="cpu", use_ema=False)
+
+    # 1. Verify both anchor and causal paths deliver causal_completion_v2 & prev_is_skip_proxy
+    captured: list[tuple[torch.Tensor | None, torch.Tensor | None]] = []
+    orig_fwd = pblk.forward
+
+    def _spy(x, valid_mask=None, **kwargs):
+        captured.append((kwargs.get("completion"), kwargs.get("skip_flag")))
+        return orig_fwd(x, valid_mask=valid_mask, **kwargs)
+
+    pblk.forward = _spy  # type: ignore[method-assign]
+    try:
+        m_full = trainer.step(batch, step_optimizers=False, return_metrics=True)
+    finally:
+        pblk.forward = orig_fwd  # type: ignore[method-assign]
+
+    assert len(captured) >= 2, f"Expected >=2 ParaTTT calls (anchor+causal), got {len(captured)}"
+    for comp_seen, skip_seen in captured:
+        assert comp_seen is not None and torch.equal(comp_seen, comp_causal)
+        assert not torch.equal(comp_seen, comp_unshifted)
+        assert skip_seen is not None and torch.equal(skip_seen, prev_skip)
+        assert not torch.equal(skip_seen, is_skip)
+    assert float(m_full["loss_causal"]) > 0.0
+
+    # 2. Fallback path: causal_hist_engagement=None -> falls back to hist_engagement.
+    # Perturbing unshifted completion_ratio, is_skip_proxy, and recency_sec (ts[t+1] lookahead)
+    # must change loss_causal by EXACT 0.0!
+    batch_fb_a = dict(batch)
+    batch_fb_a["causal_hist_engagement"] = None
+    batch_fb_b = dict(batch)
+    batch_fb_b["causal_hist_engagement"] = None
+    batch_fb_b["hist_engagement"] = ImplicitEngagement(
+        completion_ratio=torch.full((B, T), 0.99, dtype=torch.float32),
+        play_count=play,
+        recency_sec=torch.full((B, T), 99999.0, dtype=torch.float32),
+        delta_prev_sec=dp,
+        session_boundary=sb,
+        rel_age_days=rel_age,
+        prev_is_skip_proxy=prev_skip,
+        is_skip_proxy=torch.zeros((B, T), dtype=torch.float32),
+        causal_completion_v2=comp_causal,
+    )
+    m_a = trainer.step(batch_fb_a, step_optimizers=False, return_metrics=True)
+    m_b = trainer.step(batch_fb_b, step_optimizers=False, return_metrics=True)
+    assert m_a["loss_causal"] == m_b["loss_causal"], (
+        f"Future ts[t+1] leaked into fallback loss_causal: {m_a['loss_causal']} vs {m_b['loss_causal']}"
+    )
+
+
+def test_warm_start_split_clap2_l_parity_and_fail_closed() -> None:
+    """Blocker 2 regression: warm-starting legacy packed 2496-d (n_aspects=0) -> split-clap2_l
+    must permute columns for exact audio_tokenizer parity (trk_cos == 1.0) when src_cfg is given,
+    and must fail closed (ValueError) when src_cfg is omitted."""
+    from eigenrhythm.taste_xfmr.model import build_clap2_l_col_perm, pool_track_section_vectors
+
+    base_glob, c2l_d, mrl_d, cf_d = 24, 12, 16, 16
+    torch.manual_seed(307)
+    legacy_cfg = TasteXfmrConfig(
+        d_model=64,
+        d_section=32,
+        n_heads=4,
+        n_kv_heads=4,
+        ffn_dim=128,
+        n_layers=3,
+        n_pos_cross_layers=1,
+        n_neg_cross_layers=1,
+        n_pos_queries=4,
+        n_neg_queries=2,
+        n_streams=5,
+        temporal_k=3,
+        compact_dim=16,
+        trajectory_dim=6,
+        dynamics_dim=16,
+        n_stems_gate=4,
+        global_acoustic_dim=base_glob + c2l_d,
+        clap2_l_dim=0,
+        acoustic_mrl_dim=mrl_d,
+        cf_dim=cf_d,
+        n_aspects=0,
+        dropout=0.0,
+    )
+    legacy_model = UserTasteTransformer(legacy_cfg).eval()
+    legacy_sd = copy.deepcopy(legacy_model.state_dict())
+
+    split_cfg = TasteXfmrConfig.wave0_aspect6(
+        "tiny",
+        d_model=64,
+        d_section=32,
+        n_heads=4,
+        n_kv_heads=4,
+        ffn_dim=128,
+        n_layers=3,
+        n_pos_cross_layers=1,
+        n_neg_cross_layers=1,
+        n_pos_queries=4,
+        n_neg_queries=2,
+        n_streams=5,
+        temporal_k=3,
+        compact_dim=16,
+        trajectory_dim=6,
+        dynamics_dim=16,
+        n_stems_gate=4,
+        global_acoustic_dim=base_glob,
+        clap2_l_dim=c2l_d,
+        acoustic_mrl_dim=mrl_d,
+        cf_dim=cf_d,
+        d_aspect=16,
+        n_pos_prototypes=8,
+        dropout=0.0,
+        use_parattt_hybrid=True,
+        parattt_layer_indices=(1,),
+    )
+    split_model = UserTasteTransformer(split_cfg).eval()
+
+    # 1. Fail closed when src_cfg is omitted for legacy (n_aspects == 0) -> split-clap2_l
+    with pytest.raises(ValueError, match="src_cfg is required"):
+        split_model.load_state_dict_warm_start(legacy_sd)
+
+    # 2. Exact audio_tokenizer parity (trk_cos == 1.0) when src_cfg is provided
+    rep = split_model.load_state_dict_warm_start(
+        legacy_sd, src_cfg=legacy_cfg, allow_pos_query_expand=True
+    )
+    assert any(k.startswith("history_blocks.1.mixer.") for k in rep["missing"])
+
+    g = torch.Generator().manual_seed(311)
+    N, K = 4, split_cfg.temporal_k
+    sc = torch.randn(N, split_cfg.n_streams, K, split_cfg.compact_dim, generator=g)
+    tr = torch.randn(N, split_cfg.trajectory_dim, generator=g)
+    dy = torch.randn(N, split_cfg.dynamics_dim, generator=g)
+    sa = (torch.rand(N, K, split_cfg.n_stems_gate, generator=g) > 0.3).float()
+    glob_base = F.normalize(torch.randn(N, base_glob, generator=g), dim=-1)
+    c2l = F.normalize(torch.randn(N, c2l_d, generator=g), dim=-1)
+    mrl = F.normalize(torch.randn(N, mrl_d, generator=g), dim=-1)
+    cf = F.normalize(torch.randn(N, cf_d, generator=g), dim=-1)
+
+    legacy_audio = TrackAudioFeatures(
+        stream_compact=sc,
+        trajectory=tr,
+        dynamics_16=dy,
+        stem_active=sa,
+        global_acoustic=torch.cat([glob_base, c2l], dim=-1),
+        acoustic_mrl_emb=mrl,
+        clap2_l_emb=None,
+        cf_emb=cf,
+    )
+    split_audio = TrackAudioFeatures(
+        stream_compact=sc,
+        trajectory=tr,
+        dynamics_16=dy,
+        stem_active=sa,
+        global_acoustic=glob_base,
+        acoustic_mrl_emb=mrl,
+        clap2_l_emb=c2l,
+        cf_emb=cf,
+    )
+    with torch.no_grad():
+        sec_leg, _, _ = legacy_model.audio_tokenizer(legacy_audio)
+        sec_spl, _, _ = split_model.audio_tokenizer(split_audio)
+        v_leg = pool_track_section_vectors(sec_leg)
+        v_spl = pool_track_section_vectors(sec_spl)
+        trk_cos = float(F.cosine_similarity(v_leg, v_spl, dim=-1).min().item())
+        max_diff = float((sec_leg - sec_spl).abs().max().item())
+    assert trk_cos > 1.0 - 1e-6, f"Expected trk_cos == 1.0 after clap2_l perm, got {trk_cos}"
+    assert max_diff < 1e-5, f"Expected section token parity after clap2_l perm, got {max_diff}"
+
+    # 3. Fail-closed bounds mutant on shared permutation helper
+    with pytest.raises(ValueError, match="invalid for raw_sec_dim"):
+        build_clap2_l_col_perm((10, 12, 16), 30)
+
+
+def test_train_tastexfmr_causal22k_propagates_causal_completion_v2() -> None:
+    """Ensure train_tastexfmr_causal22k.compute_dual_causal_loss routes h_causal_comp_v2 into
+    encode_history_causal rather than dropping it via legacy _to_engagement."""
+    src_c22 = (_SCRIPTS_DIR / "train_tastexfmr_causal22k.py").read_text(encoding="utf-8")
+    assert 'if "h_causal_comp_v2" in batch:' in src_c22
+    assert "causal_completion_v2=c_comp" in src_c22
+    assert "prev_is_skip_proxy=" in src_c22
+

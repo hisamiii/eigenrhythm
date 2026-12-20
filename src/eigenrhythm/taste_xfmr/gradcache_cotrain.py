@@ -1854,6 +1854,7 @@ class TasteGradCacheForwardLossModule(nn.Module):
         rel_age_days: torch.Tensor | None = None,
         prev_is_skip_proxy: torch.Tensor | None = None,
         is_skip_proxy: torch.Tensor | None = None,
+        causal_completion_v2: torch.Tensor | None = None,
     ) -> torch.Tensor:
         table = _table_tuple_to_track_audio_features(z_table_tensors, self.active_fields)
         hist_audio = table.gather_leading(hist_local_idx)
@@ -1867,6 +1868,7 @@ class TasteGradCacheForwardLossModule(nn.Module):
             rel_age_days=rel_age_days,
             prev_is_skip_proxy=prev_is_skip_proxy,
             is_skip_proxy=is_skip_proxy,
+            causal_completion_v2=causal_completion_v2,
         )
         out = self.taste_model(hist_audio, hist_eng, hist_mask, cand_audio=cand_audio)
         loss, _ = self.criterion(
@@ -3590,9 +3592,15 @@ class GradCacheCoTrainer:
             else batch_dev["hist_engagement"]
         )
         # Defense-in-depth: causal history encoding must never consume future-anchored
-        # recency_sec or unshifted is_skip_proxy (which depends on ts[t+1] - ts[t]).
+        # recency_sec, unshifted completion_v2 (when causal_completion_v2 is present),
+        # or unshifted is_skip_proxy (which depends on ts[t+1] - ts[t]).
+        safe_comp = (
+            eng_src.causal_completion_v2
+            if eng_src.causal_completion_v2 is not None
+            else eng_src.completion_ratio
+        )
         eng = ImplicitEngagement(
-            completion_ratio=eng_src.completion_ratio,
+            completion_ratio=safe_comp,
             play_count=eng_src.play_count,
             recency_sec=torch.zeros_like(eng_src.recency_sec),
             delta_prev_sec=eng_src.delta_prev_sec,
@@ -3600,6 +3608,7 @@ class GradCacheCoTrainer:
             rel_age_days=eng_src.rel_age_days,
             prev_is_skip_proxy=eng_src.prev_is_skip_proxy,
             is_skip_proxy=None,
+            causal_completion_v2=eng_src.causal_completion_v2,
         )
         enc = self.taste_model.encode_history_causal(hist_audio, eng, c_hist_mask, cf_keep_mask=cf_keep)
         hist_ctx = enc["hist_ctx"]
@@ -3870,6 +3879,11 @@ class GradCacheCoTrainer:
                 if eng_in.is_skip_proxy is not None
                 else None
             ),
+            causal_completion_v2=(
+                eng_in.causal_completion_v2.to(device=self.device, non_blocking=non_blocking)
+                if eng_in.causal_completion_v2 is not None
+                else None
+            ),
         )
         c_eng_in: ImplicitEngagement | None = batch.get("causal_hist_engagement")
         c_eng_dev: ImplicitEngagement | None = None
@@ -3891,6 +3905,11 @@ class GradCacheCoTrainer:
                     else None
                 ),
                 is_skip_proxy=None,
+                causal_completion_v2=(
+                    c_eng_in.causal_completion_v2.to(device=self.device, non_blocking=non_blocking)
+                    if c_eng_in.causal_completion_v2 is not None
+                    else None
+                ),
             )
         batch_dev: dict[str, Any] = {
             "hist_engagement": eng_dev,
@@ -4124,6 +4143,7 @@ class GradCacheCoTrainer:
                         rel_age_days=eng.rel_age_days,
                         prev_is_skip_proxy=eng.prev_is_skip_proxy,
                         is_skip_proxy=eng.is_skip_proxy,
+                        causal_completion_v2=eng.causal_completion_v2,
                     )
             else:
                 loss_taste = self._run_pass2_taste_with_overflow(
@@ -4569,7 +4589,6 @@ def load_models_for_cotrain(
     orig_taste_cfg = TasteXfmrConfig(**model_cfg_dict)
     eff_cfg_dict = dict(model_cfg_dict)
     wave0_upgraded = False
-    split_clap2_l_perm: tuple[int, int, int] | None = None  # (off_mid, c2l_dim, mrl_dim)
     if (
         wave0_aspect6
         or int(n_aspects) > 0
@@ -4599,16 +4618,6 @@ def load_models_for_cotrain(
                 if enc_c2l_dim > 0 and int(eff_cfg_dict.get("global_acoustic_dim", 0)) == base_glob + enc_c2l_dim:
                     eff_cfg_dict["global_acoustic_dim"] = base_glob
                     eff_cfg_dict["clap2_l_dim"] = enc_c2l_dim
-                    mrl_d = int(eff_cfg_dict.get("acoustic_mrl_dim", 0))
-                    if mrl_d > 0:
-                        prefix_d = (
-                            int(orig_taste_cfg.n_streams) * int(orig_taste_cfg.compact_dim)
-                            + int(orig_taste_cfg.n_stems_gate)
-                            + int(orig_taste_cfg.trajectory_dim)
-                            + 1
-                            + int(orig_taste_cfg.dynamics_dim)
-                        )
-                        split_clap2_l_perm = (prefix_d + base_glob, enc_c2l_dim, mrl_d)
         else:
             target_n_aspects = int(n_aspects) if int(n_aspects) > 0 else int(orig_taste_cfg.n_aspects)
             target_n_pos = int(n_pos_prototypes) if int(n_pos_prototypes) > 0 else int(orig_taste_cfg.n_pos_prototypes)
@@ -4650,50 +4659,12 @@ def load_models_for_cotrain(
             raise ValueError(
                 f"TasteXfmr checkpoint missing both 'model_state' and 'ema_state': {tastexfmr_ckpt}"
             )
-        dst_state = taste_model.state_dict()
-        loaded_state: dict[str, torch.Tensor] = {}
-        new_wave0_keys: list[str] = []
-        col_perm_t: torch.Tensor | None = None
-        if split_clap2_l_perm is not None:
-            off_mid, c2l_d, mrl_d = split_clap2_l_perm
-            raw_sec_d = int(taste_model.audio_tokenizer.sec_in_norm.weight.shape[0])
-            if off_mid + c2l_d + mrl_d > raw_sec_d:
-                raise ValueError(
-                    f"Fail-closed: split_clap2_l_perm {split_clap2_l_perm} exceeds raw_sec_dim={raw_sec_d}"
-                )
-            # Legacy raw_sec layout: [..., mulan+clap2+mert, clap2_l(c2l_d), mrl(mrl_d), cf]
-            # Wave-0 raw_sec layout: [..., mulan+clap2+mert, mrl(mrl_d), clap2_l(c2l_d), cf]
-            col_perm_t = torch.cat([
-                torch.arange(0, off_mid, dtype=torch.long),
-                torch.arange(off_mid + c2l_d, off_mid + c2l_d + mrl_d, dtype=torch.long),
-                torch.arange(off_mid, off_mid + c2l_d, dtype=torch.long),
-                torch.arange(off_mid + c2l_d + mrl_d, raw_sec_d, dtype=torch.long),
-            ])
-        for k, dst_t in dst_state.items():
-            if k in src_state:
-                src_t = src_state[k].to(device=dst_t.device, dtype=dst_t.dtype)
-                if tuple(src_t.shape) == tuple(dst_t.shape):
-                    if col_perm_t is not None and k in (
-                        "audio_tokenizer.sec_in_norm.weight",
-                        "audio_tokenizer.sec_in_norm.bias",
-                    ):
-                        src_t = src_t.index_select(0, col_perm_t.to(device=src_t.device))
-                    elif col_perm_t is not None and k == "audio_tokenizer.sec_proj.0.weight":
-                        src_t = src_t.index_select(1, col_perm_t.to(device=src_t.device))
-                    loaded_state[k] = src_t
-                elif k == "pos_queries" and src_t.ndim == 2 and dst_t.ndim == 2 and src_t.shape[1] == dst_t.shape[1]:
-                    merged = dst_t.clone()
-                    n_copy = min(int(src_t.shape[0]), int(dst_t.shape[0]))
-                    merged[:n_copy] = src_t[:n_copy]
-                    loaded_state[k] = merged
-                else:
-                    raise ValueError(
-                        f"Fail-closed: incompatible shape during Wave-0 upgrade for key={k!r}: "
-                        f"ckpt={tuple(src_t.shape)} vs model={tuple(dst_t.shape)}"
-                    )
-            else:
-                new_wave0_keys.append(k)
-        taste_model.load_state_dict(loaded_state, strict=False)
+        warm_rep = taste_model.load_state_dict_warm_start(
+            src_state,
+            src_cfg=orig_taste_cfg,
+            allow_pos_query_expand=True,
+        )
+        new_wave0_keys = warm_rep["missing"]
         log.info(
             "Upgraded TasteXfmr checkpoint %s -> Wave-0 config (n_aspects=%d, n_pos_prototypes=%d, "
             "v2_session_recency_emb=%s, global_acoustic_dim=%d, clap2_l_dim=%d; %d new keys initialized)",
