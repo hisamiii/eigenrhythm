@@ -477,3 +477,201 @@ def test_audit_wave0_corpora_blocklist_enforcement() -> None:
     assert not mod.check_record_against_blocklist(
         "fma_full", {"track_id": "fma:123", "artist": "Completely Unrelated", "title": "Safe Song"}, bl
     )[0]
+
+
+# ---------------------------------------------------------------------------
+# 5. Gate P0.1 & P0.2 adversarial regression tests
+# ---------------------------------------------------------------------------
+
+
+def test_p01_zeroed_cf_emb_gate_grad_and_cold_candidate_renorm() -> None:
+    torch.manual_seed(314)
+    cfg = TasteXfmrConfig.wave0_aspect6(
+        "tiny",
+        global_acoustic_dim=48,
+        acoustic_mrl_dim=16,
+        clap2_l_dim=32,
+        cf_dim=16,
+        d_aspect=32,
+        n_pos_prototypes=24,
+        compact_dim=16,
+        cf_dropout_prob=0.0,
+    )
+    model = UserTasteTransformer(cfg)
+    model.eval()
+    B, T, C = 3, 6, 5
+    hist_none = _make_audio(
+        (B, T), compact_dim=16, global_acoustic_dim=48, acoustic_mrl_dim=16, clap2_l_dim=32, cf_dim=0, seed=40
+    )
+    hist_zero = TrackAudioFeatures(
+        stream_compact=hist_none.stream_compact.clone(),
+        trajectory=hist_none.trajectory.clone(),
+        dynamics_16=hist_none.dynamics_16.clone(),
+        stem_active=hist_none.stem_active.clone(),
+        global_acoustic=hist_none.global_acoustic.clone() if hist_none.global_acoustic is not None else None,
+        acoustic_mrl_emb=hist_none.acoustic_mrl_emb.clone() if hist_none.acoustic_mrl_emb is not None else None,
+        clap2_l_emb=hist_none.clap2_l_emb.clone() if hist_none.clap2_l_emb is not None else None,
+        cf_emb=torch.zeros((B, T, 16), dtype=torch.float32),
+    )
+    cand_none = _make_audio(
+        (C,), compact_dim=16, global_acoustic_dim=48, acoustic_mrl_dim=16, clap2_l_dim=32, cf_dim=0, seed=41
+    )
+    cand_zero = TrackAudioFeatures(
+        stream_compact=cand_none.stream_compact.clone(),
+        trajectory=cand_none.trajectory.clone(),
+        dynamics_16=cand_none.dynamics_16.clone(),
+        stem_active=cand_none.stem_active.clone(),
+        global_acoustic=cand_none.global_acoustic.clone() if cand_none.global_acoustic is not None else None,
+        acoustic_mrl_emb=cand_none.acoustic_mrl_emb.clone() if cand_none.acoustic_mrl_emb is not None else None,
+        clap2_l_emb=cand_none.clap2_l_emb.clone() if cand_none.clap2_l_emb is not None else None,
+        cf_emb=torch.zeros((C, 16), dtype=torch.float32),
+    )
+    eng = _make_eng(B, T, seed=42)
+    mask = torch.ones((B, T), dtype=torch.bool)
+
+    # All-zero cf_emb must match cf_emb=None with 0.0 diff, 0.0 cf_gate, and 0.0 row-5 grad
+    model.train()
+    out_none = model(hist_none, eng, mask, cand_audio=cand_none)
+    out_zero = model(hist_zero, eng, mask, cand_audio=cand_zero)
+    assert torch.allclose(out_none["logits"], out_zero["logits"], atol=1e-6)
+    assert torch.allclose(out_none["user_aspect_gates"], out_zero["user_aspect_gates"], atol=1e-6)
+    assert torch.all(out_zero["user_aspect_gates"][:, 5] == 0.0)
+    assert torch.allclose(out_zero["user_aspect_gates"][:, :5].sum(dim=-1), torch.ones(B), atol=1e-5)
+
+    model.zero_grad()
+    out_zero["logits"].sum().backward()
+    assert model.aspect_head is not None
+    gate_lin = model.aspect_head.aspect_gate_head[1]
+    assert isinstance(gate_lin, torch.nn.Linear)
+    assert gate_lin.weight.grad is not None and torch.all(gate_lin.weight.grad[5] == 0.0)
+    assert gate_lin.bias.grad is not None and float(gate_lin.bias.grad[5].item()) == 0.0
+
+    # Mixed batch: user 0 has real cf_emb, user 1 has all-zero cf_emb, user 2 has cf_emb only on masked pad
+    model.eval()
+    mixed_cf = torch.randn((B, T, 16), generator=torch.Generator().manual_seed(43))
+    mixed_cf[1] = 0.0
+    mixed_cf[2, :3] = 0.0
+    mixed_mask = torch.ones((B, T), dtype=torch.bool)
+    mixed_mask[2, 3:] = False  # user 2's non-zero cf_emb sits strictly in padded slots
+    hist_mix = TrackAudioFeatures(
+        stream_compact=hist_none.stream_compact.clone(),
+        trajectory=hist_none.trajectory.clone(),
+        dynamics_16=hist_none.dynamics_16.clone(),
+        stem_active=hist_none.stem_active.clone(),
+        global_acoustic=hist_none.global_acoustic.clone() if hist_none.global_acoustic is not None else None,
+        acoustic_mrl_emb=hist_none.acoustic_mrl_emb.clone() if hist_none.acoustic_mrl_emb is not None else None,
+        clap2_l_emb=hist_none.clap2_l_emb.clone() if hist_none.clap2_l_emb is not None else None,
+        cf_emb=mixed_cf,
+    )
+    st_mix = model.encode_user_state(hist_mix, eng, mixed_mask)
+    assert float(st_mix["user_aspect_gates"][0, 5].item()) > 0.01
+    assert float(st_mix["user_aspect_gates"][1, 5].item()) == 0.0
+    assert float(st_mix["user_aspect_gates"][2, 5].item()) == 0.0
+
+    # Warm history + cold-start candidate re-normalizes active audio gates to sum to 1.0
+    cand_sec_cold, cand_asp_cold = model.encode_candidates(cand_zero, return_aspects=True)
+    assert torch.all(cand_asp_cold[:, :, 5, :] == 0.0)
+    asp_scores, per_asp = model.aspect_head.score_aspects(
+        st_mix["user_aspect_queries"][0:1],
+        st_mix["user_aspect_proto_weights"][0:1],
+        st_mix["user_aspect_gates"][0:1],
+        cand_asp_cold,
+    )
+    g_warm = st_mix["user_aspect_gates"][0]
+    assert float(g_warm[5].item()) > 0.01
+    g_renorm = g_warm[:5] / g_warm[:5].sum()
+    scale = model.aspect_head.log_logit_scale.exp().clamp(1.0, 50.0)
+    expected = (per_asp[0, :, :5] * g_renorm.unsqueeze(0)).sum(dim=-1) * scale
+    assert torch.allclose(asp_scores[0], expected, atol=1e-5)
+
+    # All-zero degenerate candidate produces exact 0.0 finite score (no NaN / div-by-zero)
+    zero_asp = torch.zeros_like(cand_asp_cold[:2])
+    zero_scores, _ = model.aspect_head.score_aspects(
+        st_mix["user_aspect_queries"][0:1],
+        st_mix["user_aspect_proto_weights"][0:1],
+        st_mix["user_aspect_gates"][0:1],
+        zero_asp,
+    )
+    assert torch.isfinite(zero_scores).all() and torch.all(zero_scores == 0.0)
+    _ = cand_sec_cold
+
+
+def test_p02_target_timestamp_lookahead_and_right_padded_completion() -> None:
+    # A. build_causal_history_completion right-padded batched masking & fail-closed guard
+    mod = _load_script_module("scripts/build_shards_4096_v2.py", "build_shards_4096_v2")
+    comp_v2 = np.array([
+        [0.10, 0.55, 0.08, 0.12, 0.00, 0.00],  # valid len 4 -> index 3 must be masked
+        [0.55, 0.06, 0.80, 0.55, 0.09, 0.11],  # valid len 6 -> index 5 must be masked
+        [0.05, 0.05, 0.05, 0.05, 0.05, 0.05],  # all-False row -> safe no-op
+    ], dtype=np.float32)
+    causal_c = np.full_like(comp_v2, 0.55)
+    vm = np.array([
+        [True, True, True, True, False, False],
+        [True, True, True, True, True, True],
+        [False, False, False, False, False, False],
+    ], dtype=bool)
+    with pytest.raises(ValueError, match="valid_mask"):
+        mod.build_causal_history_completion(comp_v2, causal_c)
+    masked = mod.build_causal_history_completion(comp_v2, causal_c, valid_mask=vm)
+    assert float(masked[0, 2]) == pytest.approx(0.08)  # interior skip preserved
+    assert float(masked[0, 3]) == pytest.approx(0.55)  # right-padded last valid masked!
+    assert float(masked[1, 4]) == pytest.approx(0.09)  # interior skip preserved
+    assert float(masked[1, 5]) == pytest.approx(0.55)  # last valid masked!
+    np.testing.assert_array_equal(masked[2], comp_v2[2])  # all-False row untouched
+
+    # B. Perturbing is_skip_proxy[:, last_valid] gives exact 0.0 diff in encode_user_state,
+    #    encode_history_causal, and direct SkipVetoHead.encode_skip_prototypes.
+    torch.manual_seed(271)
+    cfg = TasteXfmrConfig.tiny()
+    model = UserTasteTransformer(cfg)
+    model.eval()
+    B, T, C = 2, 8, 5
+    hist_audio = _make_audio((B, T), seed=50)
+    cand_audio = _make_audio((C,), seed=51)
+    hist_mask = torch.tensor([
+        [True, True, True, True, False, False, False, False],  # last_valid = 3
+        [True, True, True, True, True, True, True, False],     # last_valid = 6
+    ], dtype=torch.bool)
+    skip_base = torch.zeros((B, T), dtype=torch.float32)
+    skip_mut = skip_base.clone()
+    skip_mut[0, 3] = 1.0  # last valid position of row 0
+    skip_mut[1, 6] = 1.0  # last valid position of row 1
+    skip_mut[0, 7] = 1.0  # padded slot
+
+    eng_base = _make_eng(B, T, completion=torch.full((B, T), 0.7598), is_skip_proxy=skip_base)
+    eng_mut = _make_eng(B, T, completion=torch.full((B, T), 0.7598), is_skip_proxy=skip_mut)
+
+    h_base = model.encode_history_causal(hist_audio, eng_base, hist_mask)
+    h_mut = model.encode_history_causal(hist_audio, eng_mut, hist_mask)
+    for k in ("hist_ctx", "z_step", "mu_sess_final", "island_prototypes"):
+        assert torch.equal(h_base[k], h_mut[k]), f"is_skip_proxy leaked into encode_history_causal[{k}]"
+
+    s_base = model.encode_user_state(hist_audio, eng_base, hist_mask)
+    s_mut = model.encode_user_state(hist_audio, eng_mut, hist_mask)
+    assert not bool(s_mut["has_skips"].any())
+    for k in ("hist_ctx", "user_pos_queries", "user_neg_queries", "user_neg_weights", "has_skips"):
+        assert torch.equal(s_base[k], s_mut[k]), f"last_valid is_skip_proxy leaked into encode_user_state[{k}]"
+
+    # Direct SkipVetoHead call with unmasked override still blocks last_valid
+    nq0, nw0, hs0 = model.skip_veto_head.encode_skip_prototypes(
+        h_base["hist_ctx"], h_base["hist_sec_hidden"], eng_base.completion_ratio, hist_mask, skip_mask_override=skip_base
+    )
+    nq1, nw1, hs1 = model.skip_veto_head.encode_skip_prototypes(
+        h_base["hist_ctx"], h_base["hist_sec_hidden"], eng_mut.completion_ratio, hist_mask, skip_mask_override=skip_mut
+    )
+    assert torch.equal(hs0, hs1) and not bool(hs1.any())
+    assert torch.equal(nq0, nq1) and torch.equal(nw0, nw1)
+
+    # C. Earlier valid skip (< L_b - 1) still fires SkipVetoHead and yields finite non-zero grads
+    model.train()
+    skip_early = torch.zeros((B, T), dtype=torch.float32)
+    skip_early[0, 1] = 1.0  # < 3
+    skip_early[1, 4] = 1.0  # < 6
+    eng_early = _make_eng(B, T, completion=torch.full((B, T), 0.7598), is_skip_proxy=skip_early)
+    out_early = model(hist_audio, eng_early, hist_mask, cand_audio=cand_audio)
+    assert bool(out_early["has_skips"].all())
+    assert bool((out_early["veto_penalty"] < 0.0).any())
+    model.zero_grad()
+    out_early["logits"].sum().backward()
+    assert model.skip_veto_head.neg_prototypes.grad is not None
+    assert float(model.skip_veto_head.neg_prototypes.grad.abs().sum()) > 0.0

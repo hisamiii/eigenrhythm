@@ -1881,12 +1881,39 @@ class MultiAspectColBERTScoringHead(nn.Module):
         else:
             per_aspect = weighted_m
 
-        # Re-normalize aspect gates over active (non-zero) candidate aspects for safety
+        # Re-normalize aspect gates over active (non-zero) candidate aspects (no div-by-zero).
+        if s.ndim == 4:
+            # (C, K, M_a, d_a) -> (1, C, M_a)
+            cand_active = (torch.nan_to_num(s, nan=0.0, posinf=0.0, neginf=0.0).abs().amax(dim=(1, 3)) > 1e-6).unsqueeze(0)
+        else:
+            # (B, C, K, M_a, d_a) -> (B, C, M_a)
+            cand_active = torch.nan_to_num(s, nan=0.0, posinf=0.0, neginf=0.0).abs().amax(dim=(2, 4)) > 1e-6
         g = aspect_gates.float().unsqueeze(1)  # (B, 1, M_a)
-        raw_score = (per_aspect * g).sum(dim=-1)  # (B, C)
+        g_masked = g * cand_active.to(dtype=g.dtype)
+        g_denom = g_masked.sum(dim=-1, keepdim=True)
+        g_norm = torch.where(
+            g_denom > 1e-12,
+            g_masked / g_denom.clamp_min(1e-12),
+            torch.zeros_like(g_masked),
+        )
+        raw_score = (per_aspect * g_norm).sum(dim=-1)  # (B, C)
         logit_scale = self.log_logit_scale.exp().clamp(1.0, 50.0)
         aspect_scores = (raw_score * logit_scale).to(dtype=user_aspect_queries.dtype)
         return aspect_scores, per_aspect.to(dtype=user_aspect_queries.dtype)
+
+
+def _mask_last_valid_position(flags: torch.Tensor, valid_mask: torch.Tensor) -> torch.Tensor:
+    """Zero out the last `True` index per row in `flags` `(B, T)` (safe for right/left/unpadded rows)."""
+    if valid_mask.ndim != 2:
+        raise ValueError(f"valid_mask must be 2D (B, T), got shape {tuple(valid_mask.shape)}")
+    T = int(valid_mask.shape[1])
+    if T == 0:
+        return flags
+    vm = valid_mask.to(device=flags.device, dtype=torch.bool)
+    pos = torch.arange(T, device=flags.device).unsqueeze(0)
+    last_idx = torch.where(vm, pos, torch.full_like(pos, -1)).amax(dim=-1)  # (B,)
+    is_last = (pos == last_idx.unsqueeze(-1)) & vm
+    return flags.masked_fill(is_last, 0)
 
 
 class SkipVetoHead(nn.Module):
@@ -1968,17 +1995,23 @@ class SkipVetoHead(nn.Module):
         """
         B, T, K, D = hist_sec_hidden.shape
         comp_safe = _sanitize_completion_ratio(completion_ratio, device=hist_ctx.device)
-        skip_event_mask = hist_mask.bool() & (comp_safe < self.skip_threshold)  # (B, T)
+        hm_bool = hist_mask.to(device=hist_ctx.device, dtype=torch.bool)
+        skip_event_mask = hm_bool & (comp_safe < self.skip_threshold)  # (B, T)
+        ov_f: torch.Tensor | None = None
         if skip_mask_override is not None:
-            ov = _sanitize_unit_flag(skip_mask_override, device=hist_ctx.device) >= 0.5
-            skip_event_mask = skip_event_mask | (hist_mask.bool() & ov)
+            # Never allow unshifted `is_skip_proxy[L_b - 1]` (derived from ts[L_b] - ts[L_b - 1])
+            # to leak target-timestamp info into skip prototypes or `has_skips`.
+            ov_f = _mask_last_valid_position(
+                _sanitize_unit_flag(skip_mask_override, device=hist_ctx.device), hm_bool
+            )
+            ov = ov_f >= 0.5
+            skip_event_mask = skip_event_mask | (hm_bool & ov)
         has_skips = skip_event_mask.any(dim=-1)  # (B,)
 
         skip_severity = (
             (self.skip_threshold - comp_safe) / self.skip_threshold
         ).clamp(0.0, 1.0)
-        if skip_mask_override is not None:
-            ov_f = _sanitize_unit_flag(skip_mask_override, device=hist_ctx.device)
+        if ov_f is not None:
             # Ensure explicit rapid-advance skips carry non-zero severity even if completion_ratio wasn't lowered.
             skip_severity = torch.where(ov_f >= 0.5, torch.clamp(skip_severity, min=0.5), skip_severity)
         sev_exp = skip_severity[:, :, None, None].expand(B, T, K, 1).to(dtype=hist_ctx.dtype)
@@ -2523,9 +2556,6 @@ class UserTasteTransformer(nn.Module):
                 hist_engagement.completion_ratio, device=track_tokens.device
             )
             pos_event_mask = mask_b & (comp_clean >= float(self.cfg.skip_threshold))
-            if hist_engagement.is_skip_proxy is not None:
-                is_sk = _sanitize_unit_flag(hist_engagement.is_skip_proxy, device=track_tokens.device) >= 0.5
-                pos_event_mask = pos_event_mask & (~is_sk)
             geom = compute_causal_session_geometry(
                 hist_track_vecs,
                 hist_engagement.delta_prev_sec,
@@ -2650,12 +2680,20 @@ class UserTasteTransformer(nn.Module):
         pos_sec_q, pos_w = self.maxsim_head.project_queries(q_pos)
 
         # Negative skip-veto prototypes cross-attend over section tokens of skipped events ONLY.
+        # Mask last valid history index so `is_skip_proxy[L_b - 1]` cannot leak target timestamp.
+        safe_skip_override = (
+            _mask_last_valid_position(
+                _sanitize_unit_flag(hist_engagement.is_skip_proxy, device=hist_ctx.device), mask_b
+            )
+            if hist_engagement.is_skip_proxy is not None
+            else None
+        )
         neg_sec_q, neg_w, has_skips = self.skip_veto_head.encode_skip_prototypes(
             hist_ctx=hist_ctx,
             hist_sec_hidden=hist_sec_hidden,
             completion_ratio=hist_engagement.completion_ratio.to(device=hist_ctx.device),
             hist_mask=mask_b,
-            skip_mask_override=hist_engagement.is_skip_proxy,
+            skip_mask_override=safe_skip_override,
         )
 
         state: dict[str, torch.Tensor] = {
@@ -2667,11 +2705,21 @@ class UserTasteTransformer(nn.Module):
             "has_skips": has_skips,
         }
         if self.aspect_head is not None:
-            cf_active: torch.Tensor | None = None
             if cf_keep_mask is not None:
-                cf_active = cf_keep_mask
-            elif hist_audio.cf_emb is None:
+                cf_active = cf_keep_mask.to(device=hist_ctx.device, dtype=torch.bool)
+            else:
+                cf_active = torch.ones((B,), device=hist_ctx.device, dtype=torch.bool)
+            if hist_audio.cf_emb is None:
                 cf_active = torch.zeros((B,), device=hist_ctx.device, dtype=torch.bool)
+            else:
+                cf_clean = torch.nan_to_num(
+                    hist_audio.cf_emb.to(device=hist_ctx.device, dtype=torch.float32),
+                    nan=0.0,
+                    posinf=0.0,
+                    neginf=0.0,
+                )
+                cf_has_data = (cf_clean.abs().amax(dim=-1) * mask_b.float()).amax(dim=-1) > 1e-6
+                cf_active = cf_active & cf_has_data
             ua_q, ua_w, ua_g = self.aspect_head.project_user_aspects(q_pos, cf_active_mask=cf_active)
             state["user_aspect_queries"] = ua_q
             state["user_aspect_proto_weights"] = ua_w

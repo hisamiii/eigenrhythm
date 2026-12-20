@@ -297,21 +297,54 @@ def compute_user_signals_v2(
 def build_causal_history_completion(
     completion_v2_prefix: np.ndarray,
     causal_completion_v2_prefix: np.ndarray,
+    valid_mask: np.ndarray | None = None,
 ) -> np.ndarray:
-    """Return a strictly causal completion vector for history prefix `0..T-1` predicting step `T`.
+    """Return a strictly causal completion vector for history prefix `0..L_b-1` predicting step `L_b`.
 
-    For interior indices `i < T-1`, event `i+1` has already occurred so `completion_v2[i]`
+    For interior valid indices `i < L_b - 1`, event `i+1` has already occurred so `completion_v2[i]`
     (including observed rapid-advance skip `dt_next[i] = ts[i+1] - ts[i]`) is causally known.
-    For the final history index `T-1`, `ts[T]` has NOT occurred yet, so it MUST use
-    `causal_completion_v2[T-1]` (0-lookahead).
+    For each row's final valid history index `L_b - 1`, `ts[L_b]` has NOT occurred yet, so it MUST
+    use `causal_completion_v2[L_b - 1]` (0-lookahead).
+
+    For batched inputs (`ndim >= 2`), `valid_mask` is REQUIRED so right-padded batches mask the
+    true per-row last valid index `L_b - 1` rather than only `out[..., -1]`.
     """
     if completion_v2_prefix.shape != causal_completion_v2_prefix.shape:
         raise ValueError(
             f"shape mismatch: {completion_v2_prefix.shape} vs {causal_completion_v2_prefix.shape}"
         )
     out = np.array(completion_v2_prefix, copy=True)
-    if out.shape[-1] > 0:
-        out[..., -1] = causal_completion_v2_prefix[..., -1]
+    if out.ndim >= 2:
+        if valid_mask is None:
+            raise ValueError(
+                f"valid_mask is required for batched inputs (ndim={out.ndim}) to prevent right-padding lookahead"
+            )
+        vm = np.asarray(valid_mask, dtype=bool)
+        if vm.shape != out.shape:
+            raise ValueError(f"valid_mask shape mismatch: {vm.shape} vs {out.shape}")
+        T = out.shape[-1]
+        if T > 0:
+            out_2d = out.reshape(-1, T)
+            causal_2d = np.asarray(causal_completion_v2_prefix).reshape(-1, T)
+            vm_2d = vm.reshape(-1, T)
+            for r in range(out_2d.shape[0]):
+                idx = np.flatnonzero(vm_2d[r])
+                if idx.size > 0:
+                    last_i = int(idx[-1])
+                    out_2d[r, last_i] = causal_2d[r, last_i]
+        return out
+
+    if out.ndim == 1 and out.shape[0] > 0:
+        if valid_mask is not None:
+            vm = np.asarray(valid_mask, dtype=bool)
+            if vm.shape != out.shape:
+                raise ValueError(f"valid_mask shape mismatch: {vm.shape} vs {out.shape}")
+            idx = np.flatnonzero(vm)
+            if idx.size > 0:
+                last_i = int(idx[-1])
+                out[last_i] = causal_completion_v2_prefix[last_i]
+        else:
+            out[-1] = causal_completion_v2_prefix[-1]
     return out
 
 
