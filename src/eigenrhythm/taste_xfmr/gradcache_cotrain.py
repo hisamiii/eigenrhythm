@@ -4543,6 +4543,10 @@ def load_models_for_cotrain(
     n_aspects: int = 0,
     n_pos_prototypes: int = 0,
     use_v2_session_recency_emb: bool = False,
+    parattt_hybrid: bool = False,
+    parattt_layer_indices: tuple[int, ...] | None = None,
+    final_block_branch: bool = False,
+    final_branch_n: int = 0,
 ) -> tuple[EncoderV2Base, UserTasteTransformer, dict[str, Any]]:
     """Load `EncoderV2Base` (`stage2_best.pt`) and `UserTasteTransformer` (`sft_best.pt`) for co-training."""
     enc_ckpt = load_v2_checkpoint(
@@ -4566,7 +4570,16 @@ def load_models_for_cotrain(
     eff_cfg_dict = dict(model_cfg_dict)
     wave0_upgraded = False
     split_clap2_l_perm: tuple[int, int, int] | None = None  # (off_mid, c2l_dim, mrl_dim)
-    if wave0_aspect6 or int(n_aspects) > 0 or int(n_pos_prototypes) > 0 or use_v2_session_recency_emb:
+    if (
+        wave0_aspect6
+        or int(n_aspects) > 0
+        or int(n_pos_prototypes) > 0
+        or use_v2_session_recency_emb
+        or parattt_hybrid
+        or final_block_branch
+        or parattt_layer_indices is not None
+        or int(final_branch_n) > 0
+    ):
         if wave0_aspect6:
             target_n_aspects = int(n_aspects) if int(n_aspects) > 0 else 6
             target_n_pos = int(n_pos_prototypes) if int(n_pos_prototypes) > 0 else 24
@@ -4603,6 +4616,14 @@ def load_models_for_cotrain(
         eff_cfg_dict["n_aspects"] = target_n_aspects
         eff_cfg_dict["n_pos_prototypes"] = target_n_pos
         eff_cfg_dict["use_v2_session_recency_emb"] = target_v2_emb
+        if parattt_hybrid:
+            eff_cfg_dict["use_parattt_hybrid"] = True
+        if parattt_layer_indices is not None:
+            eff_cfg_dict["parattt_layer_indices"] = tuple(int(i) for i in parattt_layer_indices)
+        if final_block_branch:
+            eff_cfg_dict["use_final_block_branch"] = True
+        if int(final_branch_n) > 0:
+            eff_cfg_dict["final_branch_n"] = int(final_branch_n)
         taste_cfg = TasteXfmrConfig(**eff_cfg_dict)
         wave0_upgraded = (taste_cfg.to_dict() != orig_taste_cfg.to_dict())
     else:

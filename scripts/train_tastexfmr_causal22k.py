@@ -936,6 +936,18 @@ def main() -> int:
     ap.add_argument("--seed", type=int, default=2026)
     ap.add_argument("--mode", choices=("pilot", "train"), default="train")
     ap.add_argument("--no-compile", action="store_true", default=True)
+    ap.add_argument(
+        "--parattt-hybrid",
+        action="store_true",
+        default=False,
+        help="Opt-in ParaTTT hybrid blocks inside UserTasteTransformer (default False).",
+    )
+    ap.add_argument(
+        "--final-block-branch",
+        action="store_true",
+        default=False,
+        help="Opt-in Final-Block Width Branching (arXiv:2612.04683) on UserTasteTransformer (default False).",
+    )
     args = ap.parse_args()
 
     # Safety guards
@@ -981,6 +993,8 @@ def main() -> int:
         global_acoustic_dim=int(cat_info["global_acoustic_dim"]),
         acoustic_mrl_dim=int(cat_info["acoustic_mrl_dim"]),
         dropout=float(args.dropout),
+        use_parattt_hybrid=bool(args.parattt_hybrid),
+        use_final_block_branch=bool(args.final_block_branch),
     )
     model = UserTasteTransformer(mcfg).to(device=device)
     model.assert_no_item_id_tables()

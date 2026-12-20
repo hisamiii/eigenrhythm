@@ -240,6 +240,7 @@ class ImplicitEngagement:
     rel_age_days: torch.Tensor | None = None  # (B, T) >= 0.0 elapsed days since user's first listen
     prev_is_skip_proxy: torch.Tensor | None = None  # (B, T) in {0.0, 1.0} (causal shift of prior skip)
     is_skip_proxy: torch.Tensor | None = None  # (B, T) in {0.0, 1.0} (observed skip for SkipVetoHead)
+    causal_completion_v2: torch.Tensor | None = None  # (B, T) in [0.0, 1.0] (strictly causal completion for ParaTTT)
 
     def to(
         self,
@@ -265,6 +266,11 @@ class ImplicitEngagement:
             is_skip_proxy=(
                 self.is_skip_proxy.to(device=device, dtype=dtype)
                 if self.is_skip_proxy is not None
+                else None
+            ),
+            causal_completion_v2=(
+                self.causal_completion_v2.to(device=device, dtype=dtype)
+                if self.causal_completion_v2 is not None
                 else None
             ),
         )
@@ -341,6 +347,18 @@ class TasteXfmrConfig:
     island_dormant_mask: bool = True
     use_catalog_mean_center: bool = True
 
+    # Opt-in ParaTTT hybrid sequence layers (default-off => exact legacy parity)
+    use_parattt_hybrid: bool = False
+    parattt_layer_indices: tuple[int, ...] = (1, 3)
+    parattt_chunk_size: int = 32
+    parattt_n_iters: int = 2
+    parattt_use_hdr: bool = True
+    parattt_centered: bool = True
+
+    # Opt-in Final-Block Width Branching (arXiv:2612.04683; default-off => exact legacy parity)
+    use_final_block_branch: bool = False
+    final_branch_n: int = 2
+
     def __post_init__(self) -> None:
         if self.d_model % self.n_heads != 0:
             raise ValueError(f"d_model={self.d_model} must be divisible by n_heads={self.n_heads}")
@@ -372,6 +390,18 @@ class TasteXfmrConfig:
             raise ValueError(f"d_aspect must be >= 16 when n_aspects > 0, got {self.d_aspect}")
         if int(self.n_pos_prototypes) < 0:
             raise ValueError(f"n_pos_prototypes must be >= 0, got {self.n_pos_prototypes}")
+        if not isinstance(self.parattt_layer_indices, tuple):
+            self.parattt_layer_indices = tuple(int(i) for i in self.parattt_layer_indices)
+        else:
+            self.parattt_layer_indices = tuple(int(i) for i in self.parattt_layer_indices)
+        if any(i < 0 for i in self.parattt_layer_indices):
+            raise ValueError(f"parattt_layer_indices must be >= 0, got {self.parattt_layer_indices}")
+        if int(self.parattt_chunk_size) < 1:
+            raise ValueError(f"parattt_chunk_size must be >= 1, got {self.parattt_chunk_size}")
+        if int(self.parattt_n_iters) < 1:
+            raise ValueError(f"parattt_n_iters must be >= 1, got {self.parattt_n_iters}")
+        if int(self.final_branch_n) < 1:
+            raise ValueError(f"final_branch_n must be >= 1, got {self.final_branch_n}")
 
     @property
     def effective_n_pos_queries(self) -> int:
@@ -2319,19 +2349,80 @@ class UserTasteTransformer(nn.Module):
         self.audio_tokenizer = RawAudioSectionTokenizer(c)
         self.engagement_tokenizer = ImplicitEngagementTokenizer(c)
 
-        # Causal RoPE + DIFF V2 + QK-Norm user history encoder
-        self.history_blocks = nn.ModuleList([
-            TasteTransformerBlock(
-                c.d_model,
-                c.n_heads,
-                c.ffn_dim,
-                dropout=c.dropout,
-                n_kv_heads=c.n_kv_heads,
-                use_qk_norm=c.use_qk_norm,
-            )
-            for _ in range(int(c.n_layers))
-        ])
+        # Causal RoPE + DIFF V2 + QK-Norm user history encoder (with opt-in ParaTTT hybrid blocks)
+        self._parattt_layer_set: frozenset[int] = (
+            frozenset(int(i) for i in c.parattt_layer_indices if 0 <= int(i) < int(c.n_layers))
+            if c.use_parattt_hybrid
+            else frozenset()
+        )
+        self._has_parattt_hybrid: bool = bool(self._parattt_layer_set)
+        if self._has_parattt_hybrid:
+            from eigenrhythm.taste_xfmr.parattt import ParaTTTTasteBlock
+
+            res_std = 0.02 / math.sqrt(max(1.0, 2.0 * float(c.n_layers)))
+            blocks: list[nn.Module] = []
+            for layer_idx in range(int(c.n_layers)):
+                if layer_idx in self._parattt_layer_set:
+                    pblk = ParaTTTTasteBlock(
+                        c.d_model,
+                        c.n_heads,
+                        ffn_dim=c.ffn_dim,
+                        dropout=c.dropout,
+                        d_hidden=c.d_model // c.n_heads,
+                        chunk_size=int(c.parattt_chunk_size),
+                        n_iters=int(c.parattt_n_iters),
+                        hidden_delta_rule=bool(c.parattt_use_hdr),
+                        centered=bool(c.parattt_centered),
+                        norm_scale_sqrt_d=False,
+                    )
+                    # Smooth small-scale residual init so warm-started representations stay stable
+                    # while keeping immediate step-1 gradients flowing to every ParaTTT parameter.
+                    nn.init.normal_(pblk.mixer.o_proj.weight, mean=0.0, std=res_std)
+                    nn.init.normal_(pblk.w_down.weight, mean=0.0, std=res_std)
+                    blocks.append(pblk)
+                else:
+                    blocks.append(
+                        TasteTransformerBlock(
+                            c.d_model,
+                            c.n_heads,
+                            c.ffn_dim,
+                            dropout=c.dropout,
+                            n_kv_heads=c.n_kv_heads,
+                            use_qk_norm=c.use_qk_norm,
+                        )
+                    )
+            self.history_blocks = nn.ModuleList(blocks)
+        else:
+            self.history_blocks = nn.ModuleList([
+                TasteTransformerBlock(
+                    c.d_model,
+                    c.n_heads,
+                    c.ffn_dim,
+                    dropout=c.dropout,
+                    n_kv_heads=c.n_kv_heads,
+                    use_qk_norm=c.use_qk_norm,
+                )
+                for _ in range(int(c.n_layers))
+            ])
         self.history_norm = RMSNorm(c.d_model)
+
+        # Opt-in Final-Block Width Branching (arXiv:2612.04683; strictly causal per-position gate)
+        self._has_final_block_branch: bool = bool(
+            c.use_final_block_branch and int(c.final_branch_n) >= 2 and int(c.n_layers) >= 1
+        )
+        if self._has_final_block_branch:
+            n_br = int(c.final_branch_n)
+            offsets = torch.empty(n_br - 1, c.d_model)
+            nn.init.normal_(offsets, mean=0.0, std=1e-2)
+            self.final_branch_offsets = nn.Parameter(offsets)
+            self.final_branch_gate = nn.Linear(c.d_model, n_br, bias=True)
+            nn.init.zeros_(self.final_branch_gate.weight)
+            with torch.no_grad():
+                self.final_branch_gate.bias.fill_(-6.0)
+                self.final_branch_gate.bias[0] = 0.0
+        else:
+            self.register_parameter("final_branch_offsets", None)
+            self.final_branch_gate = None
 
         # Multi-query positive user-taste cross-attention stack
         n_pos_q = c.effective_n_pos_queries
@@ -2402,6 +2493,57 @@ class UserTasteTransformer(nn.Module):
         bad = [name for name, mod in self.named_modules() if isinstance(mod, nn.Embedding)]
         if bad:
             raise AssertionError(f"Item-ID nn.Embedding tables are strictly forbidden: {bad}")
+
+    def load_state_dict_warm_start(
+        self,
+        state_dict: dict[str, torch.Tensor],
+        *,
+        allow_pos_query_expand: bool = False,
+    ) -> dict[str, list[str]]:
+        """Warm-start matching weights via `strict=False`, preserving new ParaTTT/branch params.
+
+        Fails closed on incompatible shapes for any matching key (except optional `pos_queries`
+        row expansion when `allow_pos_query_expand=True`) and on any non-finite tensor.
+        """
+        dst_state = self.state_dict()
+        loaded_state: dict[str, torch.Tensor] = {}
+        loaded_keys: list[str] = []
+        missing_keys: list[str] = []
+        for k, dst_t in dst_state.items():
+            if k not in state_dict:
+                missing_keys.append(k)
+                continue
+            src_t = state_dict[k].to(device=dst_t.device, dtype=dst_t.dtype)
+            if tuple(src_t.shape) == tuple(dst_t.shape):
+                loaded_state[k] = src_t
+                loaded_keys.append(k)
+            elif (
+                allow_pos_query_expand
+                and k == "pos_queries"
+                and src_t.ndim == 2
+                and dst_t.ndim == 2
+                and src_t.shape[1] == dst_t.shape[1]
+            ):
+                merged = dst_t.clone()
+                n_copy = min(int(src_t.shape[0]), int(dst_t.shape[0]))
+                merged[:n_copy] = src_t[:n_copy]
+                loaded_state[k] = merged
+                loaded_keys.append(k)
+            else:
+                raise ValueError(
+                    f"Fail-closed: incompatible shape during warm-start for key={k!r}: "
+                    f"ckpt={tuple(src_t.shape)} vs model={tuple(dst_t.shape)}"
+                )
+        unexpected_keys = [k for k in state_dict.keys() if k not in dst_state]
+        self.load_state_dict(loaded_state, strict=False)
+        for k, v in self.state_dict().items():
+            if v.is_floating_point() and not bool(torch.isfinite(v).all().item()):
+                raise ValueError(f"Fail-closed: non-finite tensor after warm-start for key={k!r}")
+        return {
+            "loaded": loaded_keys,
+            "missing": missing_keys,
+            "unexpected": unexpected_keys,
+        }
 
     def _get_rope(self, seq_len: int, device: torch.device, dtype: torch.dtype) -> tuple[torch.Tensor, torch.Tensor]:
         if seq_len <= self.rope_cos.shape[2]:
@@ -2536,6 +2678,38 @@ class UserTasteTransformer(nn.Module):
         history event `t` pools only sections `k < ceil(clamp(completion_ratio[t], 0, 1) * K)`
         with `k=0` always retained).
         """
+        mask_b = hist_mask.to(device=hist_audio.stream_compact.device, dtype=torch.bool)
+        if self._has_parattt_hybrid or self._has_final_block_branch:
+            # Replace NaN/Inf in masked pad slots before audio/engagement tokenizers so backward
+            # through RMSNorm/Linear cannot produce 0.0 * NaN = NaN grads (e.g. sec_pos_emb).
+            def _mf_tail(t: torch.Tensor | None) -> torch.Tensor | None:
+                if t is None:
+                    return None
+                m = mask_b.view(*mask_b.shape, *([1] * (t.ndim - mask_b.ndim)))
+                return t.masked_fill(~m, 0.0)
+
+            hist_audio = TrackAudioFeatures(
+                stream_compact=_mf_tail(hist_audio.stream_compact),  # type: ignore[arg-type]
+                trajectory=_mf_tail(hist_audio.trajectory),  # type: ignore[arg-type]
+                dynamics_16=_mf_tail(hist_audio.dynamics_16),  # type: ignore[arg-type]
+                stem_active=_mf_tail(hist_audio.stem_active),  # type: ignore[arg-type]
+                global_acoustic=_mf_tail(hist_audio.global_acoustic),
+                acoustic_mrl_emb=_mf_tail(hist_audio.acoustic_mrl_emb),
+                cf_emb=_mf_tail(hist_audio.cf_emb),
+                clap2_l_emb=_mf_tail(hist_audio.clap2_l_emb),
+            )
+            hist_engagement = ImplicitEngagement(
+                completion_ratio=_mf_tail(hist_engagement.completion_ratio),  # type: ignore[arg-type]
+                play_count=_mf_tail(hist_engagement.play_count),  # type: ignore[arg-type]
+                recency_sec=_mf_tail(hist_engagement.recency_sec),  # type: ignore[arg-type]
+                delta_prev_sec=_mf_tail(hist_engagement.delta_prev_sec),  # type: ignore[arg-type]
+                session_boundary=_mf_tail(hist_engagement.session_boundary),  # type: ignore[arg-type]
+                rel_age_days=_mf_tail(hist_engagement.rel_age_days),
+                prev_is_skip_proxy=_mf_tail(hist_engagement.prev_is_skip_proxy),
+                is_skip_proxy=_mf_tail(hist_engagement.is_skip_proxy),
+                causal_completion_v2=_mf_tail(hist_engagement.causal_completion_v2),
+            )
+
         heard_mask: torch.Tensor | None = None
         if self.cfg.causal_heard_section_mask:
             heard_mask = build_heard_section_mask(
@@ -2574,16 +2748,107 @@ class UserTasteTransformer(nn.Module):
             hist_engagement,
             z_step=geom["z_step"] if (geom is not None and self.cfg.use_step_coherence) else None,
         )
-        x = x * mask_b.unsqueeze(-1).to(dtype=x.dtype)
+        if self._has_parattt_hybrid or self._has_final_block_branch:
+            x = x.masked_fill(~mask_b.unsqueeze(-1), 0.0)
+        else:
+            x = x * mask_b.unsqueeze(-1).to(dtype=x.dtype)
 
         T = x.shape[1]
         max_pos = int(pos_ids.max().item()) + 1 if pos_ids is not None and pos_ids.numel() > 0 else T
         cos, sin = self._get_rope(max(T, max_pos), x.device, x.dtype)
 
-        for blk in self.history_blocks:
-            x = blk(x, cos, sin, valid_mask=mask_b, pos_ids=pos_ids)
+        # Strictly causal engagement signals for ParaTTT layers: NEVER pass unshifted is_skip_proxy
+        # or unshifted completion_v2 (when causal_completion_v2 is available).
+        pt_dt_prev: torch.Tensor | None = None
+        pt_comp: torch.Tensor | None = None
+        pt_plays: torch.Tensor | None = None
+        pt_prev_skip: torch.Tensor | None = None
+        if self._has_parattt_hybrid:
+            pt_dt_prev = _sanitize_nonneg_scalar(
+                hist_engagement.delta_prev_sec, device=x.device
+            ).masked_fill(~mask_b, 0.0)
+            comp_src = (
+                hist_engagement.causal_completion_v2
+                if hist_engagement.causal_completion_v2 is not None
+                else hist_engagement.completion_ratio
+            )
+            pt_comp = _sanitize_completion_ratio(comp_src, device=x.device).masked_fill(~mask_b, 0.0)
+            pt_plays = _sanitize_nonneg_scalar(
+                hist_engagement.play_count, device=x.device
+            ).masked_fill(~mask_b, 0.0)
+            if hist_engagement.prev_is_skip_proxy is not None:
+                pt_prev_skip = _sanitize_unit_flag(
+                    hist_engagement.prev_is_skip_proxy, device=x.device
+                ).masked_fill(~mask_b, 0.0)
 
-        hist_ctx = self.history_norm(x) * mask_b.unsqueeze(-1).to(dtype=x.dtype)
+        def _run_block(
+            blk_idx: int,
+            blk: nn.Module,
+            h_in: torch.Tensor,
+            h_mask: torch.Tensor,
+            h_pos_ids: torch.Tensor | None,
+            h_dt: torch.Tensor | None,
+            h_comp: torch.Tensor | None,
+            h_plays: torch.Tensor | None,
+            h_skip: torch.Tensor | None,
+        ) -> torch.Tensor:
+            if blk_idx in self._parattt_layer_set:
+                return blk(
+                    h_in,
+                    valid_mask=h_mask,
+                    dt_prev=h_dt,
+                    completion=h_comp,
+                    plays=h_plays,
+                    skip_flag=h_skip,
+                )
+            return blk(h_in, cos, sin, valid_mask=h_mask, pos_ids=h_pos_ids)
+
+        n_blocks = len(self.history_blocks)
+        for blk_idx, blk in enumerate(self.history_blocks):
+            is_branched_last = (
+                self._has_final_block_branch
+                and blk_idx == n_blocks - 1
+                and self.final_branch_offsets is not None
+                and self.final_branch_gate is not None
+            )
+            if is_branched_last:
+                n_br = int(self.cfg.final_branch_n)
+                h_base = x.masked_fill(~mask_b.unsqueeze(-1), 0.0)
+                branches = [h_base]
+                for k_br in range(n_br - 1):
+                    off = self.final_branch_offsets[k_br].to(dtype=h_base.dtype).view(1, 1, -1)
+                    branches.append((h_base + off).masked_fill(~mask_b.unsqueeze(-1), 0.0))
+                h_all = torch.cat(branches, dim=0)
+                mask_all = mask_b.repeat(n_br, 1)
+                if pos_ids is None:
+                    pos_all = None
+                elif pos_ids.ndim == 2:
+                    pos_all = pos_ids.repeat(n_br, 1)
+                else:
+                    pos_all = pos_ids
+                dt_all = pt_dt_prev.repeat(n_br, 1) if pt_dt_prev is not None else None
+                comp_all = pt_comp.repeat(n_br, 1) if pt_comp is not None else None
+                plays_all = pt_plays.repeat(n_br, 1) if pt_plays is not None else None
+                skip_all = pt_prev_skip.repeat(n_br, 1) if pt_prev_skip is not None else None
+                y_all = _run_block(
+                    blk_idx, blk, h_all, mask_all, pos_all, dt_all, comp_all, plays_all, skip_all
+                )
+                y_br = torch.stack(y_all.chunk(n_br, dim=0), dim=2)  # (B, T, N, D)
+                g_logits = self.final_branch_gate(h_base).float()
+                g = torch.softmax(g_logits, dim=-1).to(dtype=y_br.dtype)  # (B, T, N)
+                x = (g.unsqueeze(-1) * y_br).sum(dim=2).masked_fill(~mask_b.unsqueeze(-1), 0.0)
+            elif self._has_parattt_hybrid or self._has_final_block_branch:
+                x = _run_block(
+                    blk_idx, blk, x, mask_b, pos_ids, pt_dt_prev, pt_comp, pt_plays, pt_prev_skip
+                )
+                x = x.masked_fill(~mask_b.unsqueeze(-1), 0.0)
+            else:
+                x = blk(x, cos, sin, valid_mask=mask_b, pos_ids=pos_ids)
+
+        if self._has_parattt_hybrid or self._has_final_block_branch:
+            hist_ctx = self.history_norm(x).masked_fill(~mask_b.unsqueeze(-1), 0.0)
+        else:
+            hist_ctx = self.history_norm(x) * mask_b.unsqueeze(-1).to(dtype=x.dtype)
         out: dict[str, torch.Tensor] = {
             "hist_ctx": hist_ctx,
             "hist_sec_tokens": sec_tokens,
@@ -2651,6 +2916,11 @@ class UserTasteTransformer(nn.Module):
                 is_skip_proxy=(
                     hist_engagement.is_skip_proxy[:, :p]
                     if hist_engagement.is_skip_proxy is not None
+                    else None
+                ),
+                causal_completion_v2=(
+                    hist_engagement.causal_completion_v2[:, :p]
+                    if hist_engagement.causal_completion_v2 is not None
                     else None
                 ),
             )

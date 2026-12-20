@@ -314,12 +314,14 @@ class Causal22kCSRBatchSampler:
                     rel_age_days=torch.from_numpy(c_rel),
                     prev_is_skip_proxy=torch.from_numpy(c_prev_sk),
                     is_skip_proxy=None,
+                    causal_completion_v2=torch.from_numpy(c_comp),
                 )
 
             # Anchor hist_engagement (strictly for encode_user_state / SkipVetoHead):
             # uses causal_completion_v2 at each row's last valid index and masks is_skip_proxy[plen-1:] = 0.
             h_rel_age = h_rel_age_full.copy()
             h_prev_skip = h_prev_skip_full.copy()
+            h_causal_comp = h_causal_comp_full.copy()
             h_sb = h_sb_full.copy()
             h_dp = h_dp_full.copy()
             h_comp = self._build_causal_history_completion(
@@ -350,6 +352,7 @@ class Causal22kCSRBatchSampler:
                     h_rec[b, :] = 0.0
                 if plen < self.hist_len:
                     h_comp[b, plen:] = 0.0
+                    h_causal_comp[b, plen:] = 0.0
                     h_dp[b, plen:] = 0.0
                     h_sb[b, plen:] = 0.0
                     h_rel_age[b, plen:] = 0.0
@@ -362,6 +365,7 @@ class Causal22kCSRBatchSampler:
                 h_sb[b, inv_m] = 0.0
                 h_dp[b, inv_m] = 0.0
                 h_comp[b, inv_m] = 0.0
+                h_causal_comp[b, inv_m] = 0.0
         elif self.k_causal > 1:
             inv_full = ~h_mask_full
             c_hist_engagement = ImplicitEngagement(
@@ -384,6 +388,7 @@ class Causal22kCSRBatchSampler:
                     rel_age_days=torch.from_numpy(h_rel_age),
                     prev_is_skip_proxy=torch.from_numpy(h_prev_skip),
                     is_skip_proxy=torch.from_numpy(h_is_skip),
+                    causal_completion_v2=torch.from_numpy(h_causal_comp),
                 )
             return ImplicitEngagement(
                 completion_ratio=torch.from_numpy(h_comp),
@@ -895,6 +900,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=False,
         help="Opt-in causal v2 session/recency/prev-skip residual embedding on TasteXfmr.",
     )
+    p.add_argument(
+        "--parattt-hybrid",
+        action="store_true",
+        default=False,
+        help="Opt-in ParaTTT hybrid blocks inside UserTasteTransformer (default False).",
+    )
+    p.add_argument(
+        "--final-block-branch",
+        action="store_true",
+        default=False,
+        help="Opt-in Final-Block Width Branching (arXiv:2612.04683) on UserTasteTransformer (default False).",
+    )
 
     # GradCache static packing & batching
     p.add_argument("--u-static", type=int, default=512, help="Fixed unique-track buffer size (multiple of --micro-bs).")
@@ -1064,6 +1081,8 @@ def run_cotrain(args: argparse.Namespace) -> dict[str, Any]:
             n_aspects=int(getattr(args, "n_aspects", 0)),
             n_pos_prototypes=int(getattr(args, "n_pos_prototypes", 0)),
             use_v2_session_recency_emb=bool(getattr(args, "use_v2_session_recency_emb", False)),
+            parattt_hybrid=bool(getattr(args, "parattt_hybrid", False)),
+            final_block_branch=bool(getattr(args, "final_block_branch", False)),
         )
         assert_no_catalog_buffer_leakage(taste_model)
 
