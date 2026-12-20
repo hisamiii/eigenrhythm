@@ -44,6 +44,7 @@ from eigenrhythm.bench.eval_harness import (
     run_hard_gates,
 )
 from eigenrhythm.bench.external_lb_cf import (
+    _extract_symmetric_topk_pairs,
     build_external_rdlae_fease_cf_pairs_and_svd,
     compute_exposure_background_gram,
     fit_debiased_taste_precision,
@@ -175,6 +176,9 @@ def build_rich_encoder_views(
     include_cf_enc: bool = False,
     mrl_dim: int | None = None,
     use_trajectory: bool = True,
+    device: str | torch.device | None = None,
+    clap2_l_eps: float = 0.005,
+    cf_enc_eps: float = 0.01,
     seed: int = 7,
 ) -> tuple[dict[str, np.ndarray], dict[str, Any], dict[str, PCAWhitener]]:
     """Build full W2A-parity audio views (3-chunk stats, K=6 sub-tokens, dynamics, stem_active, MaxSim)."""
@@ -327,29 +331,29 @@ def build_rich_encoder_views(
 
     views: dict[str, np.ndarray] = {
         "mu_s": mu_s,
-        "r_mu_s": compute_csls_hubness(mu_s, 20),
+        "r_mu_s": compute_csls_hubness(mu_s, 20, device=device),
         "mu_m": mu_m,
-        "r_mu_m": compute_csls_hubness(mu_m, 20),
+        "r_mu_m": compute_csls_hubness(mu_m, 20, device=device),
         "mu_st": mu_st,
-        "r_mu_st": compute_csls_hubness(mu_st, 20),
+        "r_mu_st": compute_csls_hubness(mu_st, 20, device=device),
         "clap2_s": clap2_s,
-        "r_clap2_s": compute_csls_hubness(clap2_s, 20),
+        "r_clap2_s": compute_csls_hubness(clap2_s, 20, device=device),
         "clap2_m": clap2_m,
-        "r_clap2_m": compute_csls_hubness(clap2_m, 20),
+        "r_clap2_m": compute_csls_hubness(clap2_m, 20, device=device),
         "clap2_st": clap2_st,
-        "r_clap2_st": compute_csls_hubness(clap2_st, 20),
+        "r_clap2_st": compute_csls_hubness(clap2_st, 20, device=device),
         "mert_s": mert_s,
-        "r_mert_s": compute_csls_hubness(mert_s, 20),
+        "r_mert_s": compute_csls_hubness(mert_s, 20, device=device),
         "mert_m": mert_m,
-        "r_mert_m": compute_csls_hubness(mert_m, 20),
+        "r_mert_m": compute_csls_hubness(mert_m, 20, device=device),
         "mert_std": mert_std,
-        "r_mert_std": compute_csls_hubness(mert_std, 20),
+        "r_mert_std": compute_csls_hubness(mert_std, 20, device=device),
         "omar_w": omar_w,
-        "r_omar_w": compute_csls_hubness(omar_w, 20),
+        "r_omar_w": compute_csls_hubness(omar_w, 20, device=device),
         "omar_k_st": omar_k_st,
-        "r_omar_k_st": compute_csls_hubness(omar_k_st, 20),
+        "r_omar_k_st": compute_csls_hubness(omar_k_st, 20, device=device),
         "stems_w": stems_w,
-        "r_stems_w": compute_csls_hubness(stems_w, 20),
+        "r_stems_w": compute_csls_hubness(stems_w, 20, device=device),
         "dyn_stem_traj_w": dyn_stem_traj_w,
         "mu3_w": mu3_w,
         "c23_w": c23_w,
@@ -365,25 +369,26 @@ def build_rich_encoder_views(
             ac_mean, raw_loudness=loud, k=min(256, ac_mean.shape[1]), eps_ratio=0.01, seed=seed + 25
         )
         views["acoustic_mrl_w"] = ac_w
-        views["r_acoustic_mrl_w"] = compute_csls_hubness(ac_w, 20)
+        views["r_acoustic_mrl_w"] = compute_csls_hubness(ac_w, 20, device=device)
 
     if c2l3 is not None and c2l_mean is not None:
         c2l_s, w_c2l_s, whitened_health["clap2_l_s"] = _whiten_with_health_guard(
-            c2l_mean, raw_loudness=loud, k=min(512, c2l_mean.shape[1]), eps_ratio=0.005, seed=seed + 27
+            c2l_mean, raw_loudness=loud, k=min(512, c2l_mean.shape[1]), eps_ratio=float(clap2_l_eps), seed=seed + 27
         )
         whiteners["clap2_l_s"] = w_c2l_s
         views["clap2_l_s"] = c2l_s
-        views["r_clap2_l_s"] = compute_csls_hubness(c2l_s, 20)
+        views["r_clap2_l_s"] = compute_csls_hubness(c2l_s, 20, device=device)
         views["clap2_l3_w"] = _whiten_3chunk_with_fitted(c2l3, w_c2l_s)
 
     if cf3 is not None:
         cf3_n = _l2_norm(cf3, axis=-1)
         cf_mean = _l2_norm(cf3_n.mean(axis=1), axis=-1)
-        cf_enc_s, _, whitened_health["cf_enc_s"] = _whiten_with_health_guard(
-            cf_mean, raw_loudness=loud, k=min(eff_mrl_dim, cf_mean.shape[1]), eps_ratio=0.01, seed=seed + 30
+        cf_enc_s, w_cf_enc, whitened_health["cf_enc_s"] = _whiten_with_health_guard(
+            cf_mean, raw_loudness=loud, k=min(eff_mrl_dim, cf_mean.shape[1]), eps_ratio=float(cf_enc_eps), seed=seed + 30
         )
+        whiteners["cf_enc_s"] = w_cf_enc
         views["cf_enc_s"] = cf_enc_s
-        views["r_cf_enc_s"] = compute_csls_hubness(cf_enc_s, 20)
+        views["r_cf_enc_s"] = compute_csls_hubness(cf_enc_s, 20, device=device)
         raw_health[f"cf_emb_d{eff_mrl_dim}_raw"] = check_embedding_health(cf_mean, raw_loudness=loud, seed=seed)
 
     health = {"raw": raw_health, "whitened": whitened_health, "has_k_subtokens": bool(mx_k is not None)}
@@ -392,8 +397,15 @@ def build_rich_encoder_views(
 
 def get_cf_projector_audio_inputs(
     views: dict[str, np.ndarray],
+    *,
+    include_clap2_l: bool = False,
+    include_cf_enc: bool = False,
 ) -> tuple[list[np.ndarray], list[str], tuple[int, ...]]:
-    """Canonical 100% pure-audio view list for `AttentiveStatsCFProjector` (W2A parity)."""
+    """Canonical 100% pure-audio view list for `AttentiveStatsCFProjector` (W2A parity).
+
+    Optional `clap2_l_s` (960-d teacher head) and native `cf_enc_s` (512-d encoder CF head)
+    are appended behind explicit flags so defaults remain bit-compatible with legacy W2A runs.
+    """
     names = [
         "mu_s", "mu_m", "mu_st",
         "mert_s", "mert_m", "mert_std",
@@ -403,9 +415,262 @@ def get_cf_projector_audio_inputs(
     ]
     if "acoustic_mrl_w" in views:
         names.append("acoustic_mrl_w")
+    if include_clap2_l and "clap2_l_s" in views:
+        names.append("clap2_l_s")
+    if include_cf_enc and "cf_enc_s" in views:
+        names.append("cf_enc_s")
     mats = [views[k] for k in names]
     # Anchor residually to primary acoustic heads (mu_s, mu_m, mert_s, clap2_s) matching W2A (0, 1, 3, 6)
     return mats, names, (0, 1, 3, 6)
+
+
+_CF_PROJECTED_STAGE1_NAMES = frozenset({"cf_s", "cf_m"})
+
+
+def make_stage1_specs_with_optional_heads(
+    cf_s: np.ndarray,
+    r_cf_s: np.ndarray,
+    cf_m: np.ndarray,
+    r_cf_m: np.ndarray,
+    views: dict[str, np.ndarray],
+    precs: dict[str, np.ndarray],
+    bg_grams: dict[str, np.ndarray] | None = None,
+    *,
+    clap2_l_weight: float = 0.0,
+    cf_enc_weight: float = 0.0,
+    pool_mode: str = "audio_only",
+    clap2_l_ridge_lam: float = 10.0,
+    clap2_l_ridge_bg: float = 3.0,
+    cf_enc_ridge_lam: float = 10.0,
+    cf_enc_ridge_bg: float = 3.0,
+) -> list[UnifiedViewSpec]:
+    """Build Stage-1 `UnifiedViewSpec` list with optional `clap2_l_s` and native `cf_enc_s` heads.
+
+    Forensics on `#622` v1 / `#679` (`bench_p6 [wave2]`) proved that global rescaling
+    (`pool_mode="global"`) steals `0.22 * 0.68 = 15.0%` of Stage-1 weight from the ~3x stronger
+    `cf_main_s/cf_main_m` projector (`0.112-0.119` standalone vs `0.036-0.043` for audio-grade
+    `clap2_l_s`/`cf_enc_s`), crashing Stage-1 by `-0.00756` (`0.10360 -> 0.09604`).
+
+    Default `pool_mode="audio_only"` strictly preserves the CF projector weight budget
+    (`cf_s + cf_m` untouched at `0.68*rw, 0.75*cw`) and reallocates weight solely inside the
+    non-CF audio pool (`mu/mert/clap2/omar/stems`), keeping total ridge/CSLS weights normalized
+    to `0.88` and `0.12`. When both optional weights are `0.0` (or absent from `views`), returns
+    the exact unmodified `make_p6g_stage1_specs(...)` weights.
+    """
+    if pool_mode not in ("audio_only", "global"):
+        raise ValueError(f"pool_mode must be 'audio_only' or 'global', got {pool_mode!r}")
+
+    c2l_w = float(clap2_l_weight)
+    cf_w = float(cf_enc_weight)
+    for name, val in (
+        ("clap2_l_weight", c2l_w),
+        ("cf_enc_weight", cf_w),
+        ("clap2_l_ridge_lam", float(clap2_l_ridge_lam)),
+        ("clap2_l_ridge_bg", float(clap2_l_ridge_bg)),
+        ("cf_enc_ridge_lam", float(cf_enc_ridge_lam)),
+        ("cf_enc_ridge_bg", float(cf_enc_ridge_bg)),
+    ):
+        if not math.isfinite(val) or val < 0.0:
+            raise ValueError(f"{name} must be finite and >= 0.0, got {val}")
+
+    rw, cw = 0.88, 0.12
+    specs = make_p6g_stage1_specs(cf_s, r_cf_s, cf_m, r_cf_m, views, precs)
+    bgm = bg_grams or {}
+    for sp in specs:
+        if sp.name in bgm:
+            sp.bg_gram = bgm[sp.name]
+
+    extras: list[tuple[str, float, float, float]] = []
+    if c2l_w > 0.0 and "clap2_l_s" in views and "r_clap2_l_s" in views:
+        extras.append(("clap2_l_s", c2l_w, float(clap2_l_ridge_lam), float(clap2_l_ridge_bg)))
+    if cf_w > 0.0 and "cf_enc_s" in views and "r_cf_enc_s" in views:
+        extras.append(("cf_enc_s", cf_w, float(cf_enc_ridge_lam), float(cf_enc_ridge_bg)))
+    if not extras:
+        return specs
+
+    total_extra = sum(w for _, w, _, _ in extras)
+    if total_extra >= 1.0:
+        raise ValueError(f"Sum of optional Stage-1 head weights must be < 1.0, got {total_extra:.4f}")
+
+    if pool_mode == "global":
+        scale = 1.0 - total_extra
+        for sp in specs:
+            sp.w_ridge = float(sp.w_ridge) * scale
+            sp.w_csls = float(sp.w_csls) * scale
+    else:
+        au_sum_r = sum(float(sp.w_ridge) for sp in specs if sp.name not in _CF_PROJECTED_STAGE1_NAMES)
+        au_sum_c = sum(float(sp.w_csls) for sp in specs if sp.name not in _CF_PROJECTED_STAGE1_NAMES)
+        req_r = total_extra * rw
+        req_c = total_extra * cw
+        if au_sum_r <= 0.0 or au_sum_c <= 0.0:
+            raise ValueError("Cannot use pool_mode='audio_only' with empty non-CF audio pool")
+        if req_r >= au_sum_r or req_c >= au_sum_c:
+            max_w = min(au_sum_r / rw, au_sum_c / cw)
+            raise ValueError(
+                f"pool_mode='audio_only' total_extra={total_extra:.4f} exceeds audio pool budget "
+                f"(must be < {max_w:.4f} to preserve CF weight)"
+            )
+        scale_r = (au_sum_r - req_r) / au_sum_r
+        scale_c = (au_sum_c - req_c) / au_sum_c
+        for sp in specs:
+            if sp.name not in _CF_PROJECTED_STAGE1_NAMES:
+                sp.w_ridge = float(sp.w_ridge) * scale_r
+                sp.w_csls = float(sp.w_csls) * scale_c
+
+    for k, w, lam, bgw in extras:
+        emb_k = np.asarray(views[k], dtype=np.float32)
+        rh_k = np.asarray(views[f"r_{k}"], dtype=np.float32)
+        if not np.all(np.isfinite(emb_k)) or not np.all(np.isfinite(rh_k)):
+            raise ValueError(f"Non-finite values detected in optional Stage-1 view {k!r}")
+        specs.append(
+            UnifiedViewSpec(
+                k,
+                emb_k,
+                rh_k,
+                w_ridge=w * rw,
+                w_csls=w * cw,
+                ridge_lam=lam,
+                ridge_bg=bgw,
+                eb_prec=precs.get(k),
+                bg_gram=bgm.get(k),
+            )
+        )
+    return specs
+
+
+def fit_stage1_optional_head_weights_cv(
+    base_cf_track: np.ndarray,
+    base_cf_art: np.ndarray,
+    base_audio_track: np.ndarray,
+    base_audio_art: np.ndarray,
+    optional_views: dict[str, tuple[np.ndarray, np.ndarray]],
+    pools: Sequence[np.ndarray],
+    targets: Sequence[set[int]],
+    arts: np.ndarray,
+    *,
+    weight_grid: Sequence[float] = (0.0, 0.04, 0.08, 0.10, 0.12),
+    pool_mode: str = "audio_only",
+    base_cf_share: float = 0.68,
+    n_folds: int = 5,
+    top_k: int = 20,
+    cap: int | None = 2,
+    coherence_beta: float = 0.35,
+    coherence_tau: float = 2.0,
+    val_user_ids: Sequence[int] | None = None,
+    excluded_user_ids: Sequence[int] | None = None,
+    seed: int = 42,
+) -> dict[str, Any]:
+    """Strictly leak-free inner K-fold user CV selector for optional Stage-1 head weights.
+
+    Fits weights exclusively on the provided validation users (asserting disjointness from
+    `excluded_user_ids` when supplied) and validates finite inputs before scoring.
+    """
+    if pool_mode not in ("audio_only", "global"):
+        raise ValueError(f"pool_mode must be 'audio_only' or 'global', got {pool_mode!r}")
+    if val_user_ids is not None and excluded_user_ids is not None:
+        if not set(int(x) for x in val_user_ids).isdisjoint(set(int(x) for x in excluded_user_ids)):
+            raise ValueError("LEAKAGE: val_user_ids overlaps excluded_user_ids in optional head CV")
+
+    n_users = int(base_cf_track.shape[0])
+    if n_users < max(2, int(n_folds)):
+        raise ValueError(f"Need at least max(2, n_folds={n_folds}) validation users, got {n_users}")
+    if len(pools) != n_users or len(targets) != n_users:
+        raise ValueError("pools/targets length must match number of validation users")
+
+    for arr_name, arr in (
+        ("base_cf_track", base_cf_track),
+        ("base_cf_art", base_cf_art),
+        ("base_audio_track", base_audio_track),
+        ("base_audio_art", base_audio_art),
+    ):
+        if not np.all(np.isfinite(arr)):
+            raise ValueError(f"Non-finite values in {arr_name}")
+
+    opt_keys = sorted(optional_views.keys())
+    for k in opt_keys:
+        tk, ak = optional_views[k]
+        if tk.shape != base_cf_track.shape or ak.shape != base_cf_art.shape:
+            raise ValueError(f"Shape mismatch for optional view {k!r}")
+        if not np.all(np.isfinite(tk)) or not np.all(np.isfinite(ak)):
+            raise ValueError(f"Non-finite values in optional view {k!r}")
+
+    au_share = 1.0 - float(base_cf_share)
+    if not (0.0 < float(base_cf_share) < 1.0):
+        raise ValueError(f"base_cf_share must be in (0, 1), got {base_cf_share}")
+
+    grid_vals = [float(w) for w in weight_grid]
+    if any(not math.isfinite(w) or w < 0.0 for w in grid_vals):
+        raise ValueError("weight_grid entries must be finite and >= 0.0")
+
+    import itertools
+
+    combos: list[tuple[float, ...]] = []
+    for tup in itertools.product(grid_vals, repeat=len(opt_keys)):
+        tot = sum(tup)
+        if pool_mode == "audio_only" and tot >= au_share:
+            continue
+        if pool_mode == "global" and tot >= 1.0:
+            continue
+        combos.append(tup)
+    if not combos:
+        raise ValueError("No valid weight combinations inside pool budget")
+
+    idcg_tbl = np.cumsum(1.0 / np.log2(np.arange(2, int(top_k) + 2, dtype=np.float64)))
+    ndcg_mat = np.zeros((len(combos), n_users), dtype=np.float64)
+    arts_i64 = np.asarray(arts, dtype=np.int64)
+
+    for gi, w_tup in enumerate(combos):
+        tot = sum(w_tup)
+        if pool_mode == "global":
+            sc_cf = float(base_cf_share) * (1.0 - tot)
+            sc_au = au_share * (1.0 - tot)
+        else:
+            sc_cf = float(base_cf_share)
+            sc_au = au_share - tot
+        t_mix = sc_cf * base_cf_track + sc_au * base_audio_track
+        a_mix = sc_cf * base_cf_art + sc_au * base_audio_art
+        for k, wk in zip(opt_keys, w_tup):
+            if wk > 0.0:
+                tk, ak = optional_views[k]
+                t_mix = t_mix + wk * tk
+                a_mix = a_mix + wk * ak
+        sc = combine_track_and_artist_coherence(
+            t_mix, a_mix, arts_i64, beta=coherence_beta, tau=coherence_tau, variance_preserve=True
+        )
+        if not np.all(np.isfinite(sc)):
+            raise ValueError(f"Non-finite blended scores for weights={w_tup}")
+        for ui in range(n_users):
+            tgt = targets[ui]
+            if not tgt:
+                continue
+            top = fast_rank_subset_artist_capped(sc[ui], pools[ui], arts_i64, top_k=int(top_k), max_per_artist=cap)
+            dcg = sum(1.0 / math.log2(rank + 2.0) for rank, tid in enumerate(top) if int(tid) in tgt)
+            ndcg_mat[gi, ui] = dcg / idcg_tbl[min(int(top_k), len(tgt)) - 1]
+
+    rng = np.random.default_rng(int(seed))
+    folds = np.array_split(rng.permutation(n_users), int(n_folds))
+    oof = np.zeros(n_users, dtype=np.float64)
+    fold_picks: list[dict[str, float]] = []
+    for fi in range(int(n_folds)):
+        te_idx = folds[fi]
+        tr_idx = np.concatenate([folds[j] for j in range(int(n_folds)) if j != fi])
+        best_gi = int(np.argmax(ndcg_mat[:, tr_idx].mean(axis=1)))
+        oof[te_idx] = ndcg_mat[best_gi, te_idx]
+        fold_picks.append({k: float(w) for k, w in zip(opt_keys, combos[best_gi])})
+
+    best_all = int(np.argmax(ndcg_mat.mean(axis=1)))
+    best_weights = {k: float(w) for k, w in zip(opt_keys, combos[best_all])}
+    return {
+        "pool_mode": pool_mode,
+        "selected_weights": best_weights,
+        "oof_ndcg_at_k": float(oof.mean()),
+        "best_val_ndcg_at_k": float(ndcg_mat[best_all].mean()),
+        "base_val_ndcg_at_k": float(ndcg_mat[0].mean()) if all(w == 0.0 for w in combos[0]) else None,
+        "fold_picks": fold_picks,
+        "n_users": n_users,
+        "n_folds": int(n_folds),
+        "n_candidates": len(combos),
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -413,6 +678,7 @@ def get_cf_projector_audio_inputs(
 # ---------------------------------------------------------------------------
 
 
+@torch.no_grad()
 def score_3chunk_maxsim_stage1(
     views: dict[str, np.ndarray],
     user_items: list[tuple[np.ndarray, np.ndarray]],
@@ -421,16 +687,29 @@ def score_3chunk_maxsim_stage1(
     precs: dict[str, np.ndarray] | None = None,
     bg_grams: dict[str, np.ndarray] | None = None,
     v3_cfg: UnifiedV3Config | None = None,
+    include_clap2_l: bool = False,
+    device: str | torch.device | None = None,
 ) -> np.ndarray:
-    """Fast vectorized `(U, N)` 3-chunk MaxSim ridge score across `mu3_w`, `c23_w`, `me3_w`."""
+    """Fast vectorized `(U, N)` 3-chunk MaxSim ridge score across `mu3_w`, `c23_w`, `me3_w` (and optional `clap2_l3_w`)."""
     pm = precs or {}
     bgm = bg_grams or {}
-    specs = [
-        ("mu_s", "mu3_w", 0.40),
-        ("clap2_s", "c23_w", 0.35),
-        ("mert_s", "me3_w", 0.25),
-    ]
+    dev = torch.device(device) if device is not None else torch.device("cpu")
+    use_gpu = dev.type == "cuda" and torch.cuda.is_available() and len(user_items) >= 16
+    if include_clap2_l and "clap2_l_s" in views and "clap2_l3_w" in views:
+        specs = [
+            ("mu_s", "mu3_w", 0.32),
+            ("clap2_s", "c23_w", 0.28),
+            ("mert_s", "me3_w", 0.20),
+            ("clap2_l_s", "clap2_l3_w", 0.20),
+        ]
+    else:
+        specs = [
+            ("mu_s", "mu3_w", 0.40),
+            ("clap2_s", "c23_w", 0.35),
+            ("mert_s", "me3_w", 0.25),
+        ]
     total: np.ndarray | None = None
+    u_cnt = len(user_items)
     for mean_k, ch_k, weight in specs:
         W = solve_eb_ridge_weights_fast(
             views[mean_k],
@@ -439,12 +718,26 @@ def score_3chunk_maxsim_stage1(
             prec_mat=pm.get(mean_k),
             bg_gram=bgm.get(mean_k),
             v3_cfg=v3_cfg,
+            device=dev if use_gpu else None,
         )  # (U, D)
-        ch = views[ch_k]  # (N, C, D)
+        ch = np.ascontiguousarray(views[ch_k], dtype=np.float32)  # (N, C, D)
         n_tracks, n_chunks, dim = ch.shape
-        # (U, D) @ (D, N*C) -> (U, N, C) -> max over chunks
-        sc_ch = (W @ ch.reshape(n_tracks * n_chunks, dim).T).reshape(len(user_items), n_tracks, n_chunks)
-        sc_max = zscore_rows(sc_ch.max(axis=2).astype(np.float32))
+        if use_gpu:
+            ch_t = torch.from_numpy(ch.reshape(n_tracks * n_chunks, dim)).to(dev)
+            W_t = torch.from_numpy(W).to(dev)
+            # Chunk users so (B, N, C) stays comfortably under ~256 MiB VRAM
+            u_chunk = max(32, min(u_cnt, int((64 * 1024 * 1024) // max(n_tracks * n_chunks, 1))))
+            sc_max_t = torch.empty((u_cnt, n_tracks), dtype=torch.float32, device=dev)
+            for i0 in range(0, u_cnt, u_chunk):
+                i1 = min(u_cnt, i0 + u_chunk)
+                sc_ch = (W_t[i0:i1] @ ch_t.T).view(i1 - i0, n_tracks, n_chunks)
+                sc_max_t[i0:i1] = sc_ch.amax(dim=2)
+            sc_max = zscore_rows(sc_max_t.cpu().numpy())
+            del ch_t, W_t, sc_max_t
+        else:
+            # (U, D) @ (D, N*C) -> (U, N, C) -> max over chunks
+            sc_ch = (W @ ch.reshape(n_tracks * n_chunks, dim).T).reshape(u_cnt, n_tracks, n_chunks)
+            sc_max = zscore_rows(sc_ch.max(axis=2).astype(np.float32))
         total = (weight * sc_max) if total is None else (total + weight * sc_max)
     assert total is not None
     return zscore_rows(total.astype(np.float32))
@@ -459,55 +752,124 @@ def compute_stage2_multichunk_extra_features(
     max_hist: int = 24,
     device: str = "cpu",
 ) -> np.ndarray:
-    """Compute 5 pure-audio Stage-2 extra features `(U, K, 5)`: 3-chunk MaxSim (mu/c2/mert), K=6 MaxSim, dyn/stem/traj."""
+    """Compute 5 pure-audio Stage-2 extra features `(U, K, 5)`: 3-chunk MaxSim (mu/c2/mert), K=6 MaxSim, dyn/stem/traj.
+
+    Batches users sorted by history length on GPU/CPU with bounded intermediate memory (`<= 512 MiB`),
+    producing exact parity with the per-user reference while eliminating Python kernel-launch overhead.
+    """
     u_cnt, k_cnt = cand_indices.shape
     out = np.zeros((u_cnt, k_cnt, 5), dtype=np.float32)
     if u_cnt == 0 or k_cnt == 0:
         return out
 
-    dev = torch.device(device)
-    mu3_t = torch.from_numpy(views["mu3_w"]).to(dev)  # (N, 3, D)
-    c23_t = torch.from_numpy(views["c23_w"]).to(dev)
-    me3_t = torch.from_numpy(views["me3_w"]).to(dev)
-    omk_t = torch.from_numpy(views["omar_k_tokens"]).to(dev)  # (N, T_k, 256)
-    dst_t = torch.from_numpy(views["dyn_stem_traj_w"]).to(dev)  # (N, D_dst)
-
-    def _chunk_maxsim_user(E_ch: torch.Tensor, h_idx: torch.Tensor, h_w: torch.Tensor, c_idx: torch.Tensor) -> torch.Tensor:
-        # E_ch[c_idx]: (K, C, D), E_ch[h_idx]: (L, C, D)
-        ec = E_ch[c_idx]
-        eh = E_ch[h_idx]
-        # Pairwise max over history chunks & candidate chunks: (K, C_c, L, C_h) -> max over C_c, C_h -> (K, L)
-        sim = torch.einsum("kcd,lhd->kclh", ec, eh).amax(dim=(1, 3))
-        # Top-k weighted history alignment (focus on closest history tracks)
-        if sim.shape[1] > 5:
-            top_v, top_i = torch.topk(sim, k=5, dim=1)
-            tw = h_w[top_i]
-            return (top_v * tw).sum(dim=1) / tw.sum(dim=1).clamp(min=1e-6)
-        return (sim * h_w.unsqueeze(0)).sum(dim=1) / h_w.sum().clamp(min=1e-6)
-
+    active_u: list[int] = []
+    trimmed_h: list[tuple[np.ndarray, np.ndarray]] = [([], []) for _ in range(u_cnt)]  # type: ignore[list-item]
     for ui in range(u_cnt):
         tr_idx, tr_w = user_items[ui]
         if len(tr_idx) == 0:
             continue
-        if len(tr_idx) > max_hist:
-            ord_h = np.argsort(-tr_w)[:max_hist]
-            tr_idx = tr_idx[ord_h]
-            tr_w = tr_w[ord_h]
-        h_idx_t = torch.from_numpy(np.asarray(tr_idx, dtype=np.int64)).to(dev)
-        h_w_t = torch.from_numpy(np.asarray(tr_w, dtype=np.float32)).to(dev)
-        h_w_t = h_w_t / h_w_t.sum().clamp(min=1e-6)
-        c_idx_t = torch.from_numpy(np.asarray(cand_indices[ui], dtype=np.int64)).to(dev)
+        idx_a = np.asarray(tr_idx, dtype=np.int64)
+        w_a = np.asarray(tr_w, dtype=np.float32)
+        if len(idx_a) > max_hist:
+            ord_h = np.argsort(-w_a)[:max_hist]
+            idx_a = idx_a[ord_h]
+            w_a = w_a[ord_h]
+        w_a = w_a / max(float(w_a.sum()), 1e-6)
+        trimmed_h[ui] = (idx_a, w_a)
+        active_u.append(ui)
+    if not active_u:
+        return out
 
-        f0 = _chunk_maxsim_user(mu3_t, h_idx_t, h_w_t, c_idx_t)
-        f1 = _chunk_maxsim_user(c23_t, h_idx_t, h_w_t, c_idx_t)
-        f2 = _chunk_maxsim_user(me3_t, h_idx_t, h_w_t, c_idx_t)
-        f3 = _chunk_maxsim_user(omk_t, h_idx_t, h_w_t, c_idx_t)
-        u_dst = F.normalize((dst_t[h_idx_t] * h_w_t.unsqueeze(1)).sum(dim=0, keepdim=True), dim=-1)
-        f4 = (dst_t[c_idx_t] * u_dst).sum(dim=-1)
+    dev = torch.device(device)
+    mu3_t = torch.from_numpy(np.ascontiguousarray(views["mu3_w"], dtype=np.float32)).to(dev)  # (N, 3, D)
+    c23_t = torch.from_numpy(np.ascontiguousarray(views["c23_w"], dtype=np.float32)).to(dev)
+    me3_t = torch.from_numpy(np.ascontiguousarray(views["me3_w"], dtype=np.float32)).to(dev)
+    omk_t = torch.from_numpy(np.ascontiguousarray(views["omar_k_tokens"], dtype=np.float32)).to(dev)  # (N, T_k, 256)
+    dst_t = torch.from_numpy(np.ascontiguousarray(views["dyn_stem_traj_w"], dtype=np.float32)).to(dev)  # (N, D_dst)
 
-        row = torch.stack([f0, f1, f2, f3, f4], dim=-1)  # (K, 5)
-        row = (row - row.mean(dim=0, keepdim=True)) / (row.std(dim=0, keepdim=True) + 1e-6)
-        out[ui] = row.cpu().numpy().astype(np.float32)
+    def _chunk_maxsim_batch(
+        E_ch: torch.Tensor,
+        h_idx_b: torch.Tensor,
+        h_w_b: torch.Tensor,
+        h_mask_b: torch.Tensor,
+        c_idx_b: torch.Tensor,
+    ) -> torch.Tensor:
+        # E_ch: (N, C, D); h_idx_b: (B, L); c_idx_b: (B, K)
+        bsz, l_max = h_idx_b.shape
+        n_c = E_ch.shape[1]
+        ec = E_ch[c_idx_b].reshape(bsz, k_cnt * n_c, -1)  # (B, K*C, D)
+        eh = E_ch[h_idx_b].reshape(bsz, l_max * n_c, -1)  # (B, L*C, D)
+        # Single batched GEMM per stream: (B, K*C, L*C) -> amax over candidate & history chunks -> (B, K, L)
+        sim_all = torch.bmm(ec, eh.transpose(1, 2)).view(bsz, k_cnt, n_c, l_max, n_c)
+        sim = sim_all.amax(dim=(2, 4))  # (B, K, L)
+        if l_max > 5:
+            sim_m = sim.masked_fill(~h_mask_b.unsqueeze(1), -1e9)
+            top_v, top_i = torch.topk(sim_m, k=5, dim=2)
+            # Gather history weights corresponding to top-5 closest valid history tracks per candidate
+            tw = torch.gather(h_w_b.unsqueeze(1).expand(bsz, k_cnt, l_max), 2, top_i)
+            return (top_v * tw).sum(dim=2) / tw.sum(dim=2).clamp(min=1e-6)
+        sim_z = sim * h_mask_b.unsqueeze(1).to(sim.dtype)
+        return (sim_z * h_w_b.unsqueeze(1)).sum(dim=2) / h_w_b.sum(dim=1, keepdim=True).clamp(min=1e-6)
+
+    # Sort active users by history length so each batch shares a tight padding bound L_max
+    active_u.sort(key=lambda ui: len(trimmed_h[ui][0]))
+    t_k = int(omk_t.shape[1])
+    use_gpu = dev.type == "cuda"
+    # Memory budget: keep (B, K*t_k, L*t_k) fp32 tensor <= ~256 MiB
+    idx_pos = 0
+    while idx_pos < len(active_u):
+        # Pick conservative batch size using largest L in next tentative window
+        max_b = 64 if use_gpu else 16
+        end_pos = min(len(active_u), idx_pos + max_b)
+        l_est = max(1, len(trimmed_h[active_u[end_pos - 1]][0]))
+        elems_per_u = max(1, k_cnt * t_k * l_est * t_k)
+        b_safe = max(1, min(max_b, int((64 * 1024 * 1024) // elems_per_u)))
+        b_u = active_u[idx_pos : idx_pos + b_safe]
+        idx_pos += len(b_u)
+        bsz = len(b_u)
+        l_max = max(len(trimmed_h[ui][0]) for ui in b_u)
+
+        h_idx_np = np.zeros((bsz, l_max), dtype=np.int64)
+        h_w_np = np.zeros((bsz, l_max), dtype=np.float32)
+        h_mask_np = np.zeros((bsz, l_max), dtype=bool)
+        for bi, ui in enumerate(b_u):
+            ia, wa = trimmed_h[ui]
+            ln = len(ia)
+            h_idx_np[bi, :ln] = ia
+            h_w_np[bi, :ln] = wa
+            h_mask_np[bi, :ln] = True
+        h_idx_b = torch.from_numpy(h_idx_np).to(dev)
+        h_w_b = torch.from_numpy(h_w_np).to(dev)
+        h_mask_b = torch.from_numpy(h_mask_np).to(dev)
+        c_idx_b = torch.from_numpy(np.asarray(cand_indices[b_u], dtype=np.int64)).to(dev)
+
+        f0 = _chunk_maxsim_batch(mu3_t, h_idx_b, h_w_b, h_mask_b, c_idx_b)
+        f1 = _chunk_maxsim_batch(c23_t, h_idx_b, h_w_b, h_mask_b, c_idx_b)
+        f2 = _chunk_maxsim_batch(me3_t, h_idx_b, h_w_b, h_mask_b, c_idx_b)
+        # Chunk omar_k_tokens along K if t_k is large (e.g. 18) to stay strictly under VRAM cap
+        if bsz * k_cnt * t_k * l_max * t_k > 64 * 1024 * 1024:
+            f3 = torch.empty((bsz, k_cnt), dtype=torch.float32, device=dev)
+            k_step = max(32, int((32 * 1024 * 1024) // max(bsz * t_k * l_max * t_k, 1)))
+            eh_o = omk_t[h_idx_b].reshape(bsz, l_max * t_k, -1).transpose(1, 2)
+            for k0 in range(0, k_cnt, k_step):
+                k1 = min(k_cnt, k0 + k_step)
+                ec_o = omk_t[c_idx_b[:, k0:k1]].reshape(bsz, (k1 - k0) * t_k, -1)
+                sim_o = torch.bmm(ec_o, eh_o).view(bsz, k1 - k0, t_k, l_max, t_k).amax(dim=(2, 4))
+                if l_max > 5:
+                    top_v, top_i = torch.topk(sim_o.masked_fill(~h_mask_b.unsqueeze(1), -1e9), k=5, dim=2)
+                    tw = torch.gather(h_w_b.unsqueeze(1).expand(bsz, k1 - k0, l_max), 2, top_i)
+                    f3[:, k0:k1] = (top_v * tw).sum(dim=2) / tw.sum(dim=2).clamp(min=1e-6)
+                else:
+                    sim_oz = sim_o * h_mask_b.unsqueeze(1).to(sim_o.dtype)
+                    f3[:, k0:k1] = (sim_oz * h_w_b.unsqueeze(1)).sum(dim=2) / h_w_b.sum(dim=1, keepdim=True).clamp(min=1e-6)
+        else:
+            f3 = _chunk_maxsim_batch(omk_t, h_idx_b, h_w_b, h_mask_b, c_idx_b)
+        u_dst = F.normalize((dst_t[h_idx_b] * h_w_b.unsqueeze(2)).sum(dim=1, keepdim=True), dim=-1)
+        f4 = (dst_t[c_idx_b] * u_dst).sum(dim=-1)
+
+        rows_b = torch.stack([f0, f1, f2, f3, f4], dim=-1)  # (B, K, 5)
+        rows_b = (rows_b - rows_b.mean(dim=1, keepdim=True)) / (rows_b.std(dim=1, keepdim=True) + 1e-6)
+        out[b_u] = rows_b.cpu().numpy().astype(np.float32)
 
     return out
 
@@ -531,6 +893,7 @@ def build_lb_rdlae_pairs_and_svd(
     hist_total_ratio: float = 0.15,
     use_artist_graph: bool = True,
     artist_graph_weight: float = 0.35,
+    device: str | None = None,
     seed: int = 7,
 ) -> dict[str, Any]:
     """Build strictly leak-free RDLAE pairs + SVD targets for either Wave-2 LB or Wave-3 multi-source LB.
@@ -557,6 +920,7 @@ def build_lb_rdlae_pairs_and_svd(
             woodbury_rank=woodbury_rank,
             top_k_per_track=top_k_per_track,
             svd_dim=svd_dim,
+            device=device,
             seed=seed,
         )
 
@@ -697,32 +1061,7 @@ def build_lb_rdlae_pairs_and_svd(
     B_sym[:, ~allow] = 0.0
     np.fill_diagonal(B_sym, 0.0)
 
-    edge_w: dict[tuple[int, int], float] = {}
-    for i in range(n_tracks):
-        if not allow[i]:
-            continue
-        row = B_sym[i]
-        nz = np.where(row > 1e-4)[0]
-        if len(nz) == 0:
-            continue
-        k = min(int(top_k_per_track), len(nz))
-        top_k = nz[np.argpartition(-row[nz], k - 1)[:k]] if len(nz) > k else nz
-        for j in top_k:
-            jj = int(j)
-            if i == jj:
-                continue
-            a, b = (i, jj) if i < jj else (jj, i)
-            w_ij = float(row[jj])
-            if w_ij > edge_w.get((a, b), 0.0):
-                edge_w[(a, b)] = w_ij
-
-    if edge_w:
-        se = sorted(edge_w.items())
-        pairs = np.array([e[0] for e in se], dtype=np.int64)
-        weights = np.array([e[1] for e in se], dtype=np.float32)
-    else:
-        pairs = np.zeros((0, 2), dtype=np.int64)
-        weights = np.zeros(0, dtype=np.float32)
+    pairs, weights = _extract_symmetric_topk_pairs(B_sym, allow, top_k_per_track, threshold=1e-4)
 
     if len(pairs) > 0:
         flat_p = pairs.ravel()
@@ -737,9 +1076,18 @@ def build_lb_rdlae_pairs_and_svd(
     svd_target = np.zeros((n_tracks, svd_dim), dtype=np.float32)
     if svd_mask.sum() > 8:
         k_eff = min(int(svd_dim), int(svd_mask.sum()) - 2)
+        dev_s = torch.device(device) if device is not None else torch.device("cpu")
+        use_gpu_svd = dev_s.type == "cuda" and torch.cuda.is_available() and n_tracks >= 1024 and (n_tracks * n_tracks * 4 <= 2 * 1024**3)
         torch.manual_seed(seed)
-        U_s, S_s, _ = torch.svd_lowrank(torch.from_numpy(B_sym), q=k_eff, niter=3)
-        emb_s = (U_s * torch.sqrt(S_s.clamp(min=0.0)).unsqueeze(0)).numpy().astype(np.float32)
+        if use_gpu_svd:
+            torch.cuda.manual_seed_all(seed)
+            B_t = torch.from_numpy(B_sym).to(dev_s)
+            U_s, S_s, _ = torch.svd_lowrank(B_t, q=k_eff, niter=3)
+            emb_s = (U_s * torch.sqrt(S_s.clamp(min=0.0)).unsqueeze(0)).cpu().numpy().astype(np.float32)
+            del B_t, U_s, S_s
+        else:
+            U_s, S_s, _ = torch.svd_lowrank(torch.from_numpy(B_sym), q=k_eff, niter=3)
+            emb_s = (U_s * torch.sqrt(S_s.clamp(min=0.0)).unsqueeze(0)).numpy().astype(np.float32)
         emb_s[~svd_mask] = 0.0
         norms = np.linalg.norm(emb_s, axis=1, keepdims=True)
         emb_s = np.where(norms > 1e-6, emb_s / np.maximum(norms, 1e-8), 0.0)
@@ -835,6 +1183,7 @@ def train_inductive_cf_bundle(
                         top_k_per_track=35,
                         svd_dim=svd_dim,
                         woodbury_rank=woodbury_rank,
+                        device=device,
                         seed=seed,
                     )
                     model_main, cf_main_raw = train_attentive_stats_cf_projector(
@@ -857,8 +1206,8 @@ def train_inductive_cf_bundle(
                     )
                     cf_main_s, w_main_s = fit_whiten_allow_only(cf_main_raw, k=proj_dim, eps_ratio=0.005, power=0.50, seed=seed)
                     cf_main_m, w_main_m = fit_whiten_allow_only(cf_main_raw, k=proj_dim, eps_ratio=0.04, power=0.50, seed=seed + 1)
-                    r_cf_main_s = compute_csls_hubness(cf_main_s, 20)
-                    r_cf_main_m = compute_csls_hubness(cf_main_m, 20)
+                    r_cf_main_s = compute_csls_hubness(cf_main_s, 20, device=device)
+                    r_cf_main_m = compute_csls_hubness(cf_main_m, 20, device=device)
                     n_pairs_main = ext_main["n_pairs"]
                     n_svd_main = ext_main["n_svd_covered_tracks"]
                 else:
@@ -905,6 +1254,7 @@ def train_inductive_cf_bundle(
         top_k_per_track=35,
         svd_dim=svd_dim,
         woodbury_rank=woodbury_rank,
+        device=device,
         seed=seed,
     )
     model_main, cf_main_raw = train_attentive_stats_cf_projector(
@@ -927,8 +1277,8 @@ def train_inductive_cf_bundle(
     )
     cf_main_s, w_main_s = fit_whiten_allow_only(cf_main_raw, k=proj_dim, eps_ratio=0.005, power=0.50, seed=seed)
     cf_main_m, w_main_m = fit_whiten_allow_only(cf_main_raw, k=proj_dim, eps_ratio=0.04, power=0.50, seed=seed + 1)
-    r_cf_main_s = compute_csls_hubness(cf_main_s, 20)
-    r_cf_main_m = compute_csls_hubness(cf_main_m, 20)
+    r_cf_main_s = compute_csls_hubness(cf_main_s, 20, device=device)
+    r_cf_main_m = compute_csls_hubness(cf_main_m, 20, device=device)
 
     # 2. Strict R6 inductive projector (held_r6 excluded from RDLAE, SVD, projector, AND whitening!)
     ext_r6 = build_lb_rdlae_pairs_and_svd(
@@ -940,6 +1290,7 @@ def train_inductive_cf_bundle(
         top_k_per_track=35,
         svd_dim=svd_dim,
         woodbury_rank=woodbury_rank,
+        device=device,
         seed=seed + 10,
     )
     _, cf_r6_raw = train_attentive_stats_cf_projector(
@@ -962,8 +1313,8 @@ def train_inductive_cf_bundle(
     )
     cf_r6_s, _ = fit_whiten_allow_only(cf_r6_raw, allow_mask=allow_r6, k=proj_dim, eps_ratio=0.005, power=0.50, seed=seed + 10)
     cf_r6_m, _ = fit_whiten_allow_only(cf_r6_raw, allow_mask=allow_r6, k=proj_dim, eps_ratio=0.04, power=0.50, seed=seed + 11)
-    r_cf_r6_s = compute_csls_hubness(cf_r6_s, 20)
-    r_cf_r6_m = compute_csls_hubness(cf_r6_m, 20)
+    r_cf_r6_s = compute_csls_hubness(cf_r6_s, 20, device=device)
+    r_cf_r6_m = compute_csls_hubness(cf_r6_m, 20, device=device)
 
     # 3. Strictly artist-disjoint 5-fold OOF inductive CF embeddings (for clean OOF Stage-2 & OOF R6!)
     uniq_arts = np.unique(arts)
@@ -989,6 +1340,7 @@ def train_inductive_cf_bundle(
                 top_k_per_track=35,
                 svd_dim=svd_dim,
                 woodbury_rank=woodbury_rank,
+                device=device,
                 seed=seed + 100 + fi,
             )
             _, cf_f_raw = train_attentive_stats_cf_projector(
@@ -1016,14 +1368,14 @@ def train_inductive_cf_bundle(
             fold_embs.append({
                 "cf_s": cf_fs,
                 "cf_m": cf_fm,
-                "r_cf_s": compute_csls_hubness(cf_fs, 20),
-                "r_cf_m": compute_csls_hubness(cf_fm, 20),
+                "r_cf_s": compute_csls_hubness(cf_fs, 20, device=device),
+                "r_cf_m": compute_csls_hubness(cf_fm, 20, device=device),
             })
             del ext_f, cf_f_raw
             gc.collect()
 
-    r_cf_oof_s = compute_csls_hubness(cf_oof_s, 20) if train_oof else np.zeros(n_tracks, dtype=np.float32)
-    r_cf_oof_m = compute_csls_hubness(cf_oof_m, 20) if train_oof else np.zeros(n_tracks, dtype=np.float32)
+    r_cf_oof_s = compute_csls_hubness(cf_oof_s, 20, device=device) if train_oof else np.zeros(n_tracks, dtype=np.float32)
+    r_cf_oof_m = compute_csls_hubness(cf_oof_m, 20, device=device) if train_oof else np.zeros(n_tracks, dtype=np.float32)
 
     bundle = {
         "model_main": model_main,
@@ -1092,6 +1444,8 @@ def run_random_noise_inductive_mutant_p6(
     p6_ctx_base: dict[str, Any],
     *,
     maxsim_alpha: float = 0.12,
+    clap2_l_weight: float = 0.0,
+    cf_enc_weight: float = 0.0,
     device: str = "cpu",
     seed: int = 1337,
 ) -> dict[str, Any]:
@@ -1113,22 +1467,33 @@ def run_random_noise_inductive_mutant_p6(
 
     cf_noise_s = w_main_s.transform(cf_noise_raw, l2_norm=True).astype(np.float32)
     cf_noise_m = w_main_m.transform(cf_noise_raw, l2_norm=True).astype(np.float32)
-    r_cf_ns = compute_csls_hubness(cf_noise_s, 20)
-    r_cf_nm = compute_csls_hubness(cf_noise_m, 20)
+    r_cf_ns = compute_csls_hubness(cf_noise_s, 20, device=device)
+    r_cf_nm = compute_csls_hubness(cf_noise_m, 20, device=device)
 
     noise_views: dict[str, np.ndarray] = {}
-    for k in ("mu_s", "mu_m", "mert_s", "clap2_s", "omar_w", "stems_w"):
+    for k in ("mu_s", "mu_m", "mert_s", "clap2_s", "omar_w", "stems_w", "clap2_l_s", "cf_enc_s"):
+        if k not in views_clean:
+            continue
         z = _l2_norm(rng.standard_normal(views_clean[k].shape).astype(np.float32), axis=-1)
         noise_views[k] = z
-        noise_views[f"r_{k}"] = compute_csls_hubness(z, 20)
-    for k in ("mu3_w", "c23_w", "me3_w"):
+        noise_views[f"r_{k}"] = compute_csls_hubness(z, 20, device=device)
+    for k in ("mu3_w", "c23_w", "me3_w", "clap2_l3_w"):
+        if k not in views_clean:
+            continue
         noise_views[k] = _l2_norm(rng.standard_normal(views_clean[k].shape).astype(np.float32), axis=-1)
 
-    specs = make_p6g_stage1_specs(cf_noise_s, r_cf_ns, cf_noise_m, r_cf_nm, noise_views, prec_m)
-    for sp in specs:
-        if sp.name in bg_grams_m:
-            sp.bg_gram = bg_grams_m[sp.name]
-    u_noise = EigenRhythmUnifiedV3(specs, cfg_v3)
+    specs = make_stage1_specs_with_optional_heads(
+        cf_noise_s,
+        r_cf_ns,
+        cf_noise_m,
+        r_cf_nm,
+        noise_views,
+        prec_m,
+        bg_grams_m,
+        clap2_l_weight=clap2_l_weight,
+        cf_enc_weight=cf_enc_weight,
+    )
+    u_noise = EigenRhythmUnifiedV3(specs, cfg_v3, device=device)
     c_items = [u["c_train_items"] for u in eval_users]
     r_items = [u["r6_train_items"] for u in eval_users]
     sc_n = combine_track_and_artist_coherence(
@@ -1140,8 +1505,9 @@ def run_random_noise_inductive_mutant_p6(
         arts, beta=0.35, tau=2.0, variance_preserve=True,
     )
     if maxsim_alpha > 0.0:
-        ms_c = score_3chunk_maxsim_stage1(noise_views, c_items, arts, precs=prec_m, bg_grams=bg_grams_m, v3_cfg=cfg_v3)
-        ms_r = score_3chunk_maxsim_stage1(noise_views, r_items, arts, precs=prec_m, bg_grams=bg_grams_m, v3_cfg=cfg_v3)
+        inc_c2l_ms = float(clap2_l_weight) > 0.0
+        ms_c = score_3chunk_maxsim_stage1(noise_views, c_items, arts, precs=prec_m, bg_grams=bg_grams_m, v3_cfg=cfg_v3, include_clap2_l=inc_c2l_ms, device=device)
+        ms_r = score_3chunk_maxsim_stage1(noise_views, r_items, arts, precs=prec_m, bg_grams=bg_grams_m, v3_cfg=cfg_v3, include_clap2_l=inc_c2l_ms, device=device)
         sc_n = (1.0 - maxsim_alpha) * zscore_rows(sc_n) + maxsim_alpha * ms_c
         sr_n = (1.0 - maxsim_alpha) * zscore_rows(sr_n) + maxsim_alpha * ms_r
 
@@ -1179,6 +1545,8 @@ def run_random_noise_inductive_mutant_ug1k(
     neutral: np.ndarray,
     *,
     maxsim_alpha: float = 0.0,
+    clap2_l_weight: float = 0.0,
+    cf_enc_weight: float = 0.0,
     device: str = "cpu",
     seed: int = 1337,
 ) -> dict[str, Any]:
@@ -1200,22 +1568,33 @@ def run_random_noise_inductive_mutant_ug1k(
 
     cf_noise_s = w_main_s.transform(cf_noise_raw, l2_norm=True).astype(np.float32)
     cf_noise_m = w_main_m.transform(cf_noise_raw, l2_norm=True).astype(np.float32)
-    r_cf_ns = compute_csls_hubness(cf_noise_s, 20)
-    r_cf_nm = compute_csls_hubness(cf_noise_m, 20)
+    r_cf_ns = compute_csls_hubness(cf_noise_s, 20, device=device)
+    r_cf_nm = compute_csls_hubness(cf_noise_m, 20, device=device)
 
     noise_views: dict[str, np.ndarray] = {}
-    for k in ("mu_s", "mu_m", "mert_s", "clap2_s", "omar_w", "stems_w"):
+    for k in ("mu_s", "mu_m", "mert_s", "clap2_s", "omar_w", "stems_w", "clap2_l_s", "cf_enc_s"):
+        if k not in views_clean:
+            continue
         z = _l2_norm(rng.standard_normal(views_clean[k].shape).astype(np.float32), axis=-1)
         noise_views[k] = z
-        noise_views[f"r_{k}"] = compute_csls_hubness(z, 20)
-    for k in ("mu3_w", "c23_w", "me3_w"):
+        noise_views[f"r_{k}"] = compute_csls_hubness(z, 20, device=device)
+    for k in ("mu3_w", "c23_w", "me3_w", "clap2_l3_w"):
+        if k not in views_clean:
+            continue
         noise_views[k] = _l2_norm(rng.standard_normal(views_clean[k].shape).astype(np.float32), axis=-1)
 
-    specs = make_p6g_stage1_specs(cf_noise_s, r_cf_ns, cf_noise_m, r_cf_nm, noise_views, prec_m)
-    for sp in specs:
-        if sp.name in bg_grams_m:
-            sp.bg_gram = bg_grams_m[sp.name]
-    u_noise = EigenRhythmUnifiedV3(specs, cfg_ug)
+    specs = make_stage1_specs_with_optional_heads(
+        cf_noise_s,
+        r_cf_ns,
+        cf_noise_m,
+        r_cf_nm,
+        noise_views,
+        prec_m,
+        bg_grams_m,
+        clap2_l_weight=clap2_l_weight,
+        cf_enc_weight=cf_enc_weight,
+    )
+    u_noise = EigenRhythmUnifiedV3(specs, cfg_ug, device=device)
     t_items, c_items, r_items = corpus["t_train_items"], corpus["c_train_items"], corpus["r6_train_items"]
     st_n = combine_track_and_artist_coherence(
         *u_noise.score_components(t_items, arts, compute_artist_coherence=True),
@@ -1230,9 +1609,10 @@ def run_random_noise_inductive_mutant_ug1k(
         arts, beta=0.35, tau=2.0, variance_preserve=True,
     )
     if maxsim_alpha > 0.0:
-        st_n = (1.0 - maxsim_alpha) * zscore_rows(st_n) + maxsim_alpha * score_3chunk_maxsim_stage1(noise_views, t_items, arts, precs=prec_m, bg_grams=bg_grams_m, v3_cfg=cfg_ug)
-        sc_n = (1.0 - maxsim_alpha) * zscore_rows(sc_n) + maxsim_alpha * score_3chunk_maxsim_stage1(noise_views, c_items, arts, precs=prec_m, bg_grams=bg_grams_m, v3_cfg=cfg_ug)
-        sr_n = (1.0 - maxsim_alpha) * zscore_rows(sr_n) + maxsim_alpha * score_3chunk_maxsim_stage1(noise_views, r_items, arts, precs=prec_m, bg_grams=bg_grams_m, v3_cfg=cfg_ug)
+        inc_c2l_ms = float(clap2_l_weight) > 0.0
+        st_n = (1.0 - maxsim_alpha) * zscore_rows(st_n) + maxsim_alpha * score_3chunk_maxsim_stage1(noise_views, t_items, arts, precs=prec_m, bg_grams=bg_grams_m, v3_cfg=cfg_ug, include_clap2_l=inc_c2l_ms, device=device)
+        sc_n = (1.0 - maxsim_alpha) * zscore_rows(sc_n) + maxsim_alpha * score_3chunk_maxsim_stage1(noise_views, c_items, arts, precs=prec_m, bg_grams=bg_grams_m, v3_cfg=cfg_ug, include_clap2_l=inc_c2l_ms, device=device)
+        sr_n = (1.0 - maxsim_alpha) * zscore_rows(sr_n) + maxsim_alpha * score_3chunk_maxsim_stage1(noise_views, r_items, arts, precs=prec_m, bg_grams=bg_grams_m, v3_cfg=cfg_ug, include_clap2_l=inc_c2l_ms, device=device)
 
     pl = CallableRankerPlugin("ug1k_random_noise_audio_mutant", lambda c: c["base_scores"])
     res_n = eval_bench_ug1k(
@@ -1339,7 +1719,8 @@ def _strip_depth_correlated_cols(
     max_abs_corr: float = 0.25,
 ) -> list[int]:
     """Zero out any Stage-2 feature column correlated with artist depth (prevents W1-BUG-2)."""
-    n_other_all = np.array([int((arts == a).sum()) - 1 for a in arts], dtype=np.float32)
+    _, inv_a, cnt_a = np.unique(arts, return_inverse=True, return_counts=True)
+    n_other_all = (cnt_a[inv_a] - 1).astype(np.float32)
     tr_depth = np.log1p(n_other_all[np.asarray(C_tr, dtype=np.int64)]).ravel()
     tr_depth_z = (tr_depth - tr_depth.mean()) / (tr_depth.std() + 1e-8)
     drop_cols: list[int] = []
@@ -1362,8 +1743,18 @@ def _make_pure_audio_rich_specs(
     views: dict[str, np.ndarray],
     precs: dict[str, np.ndarray] | None = None,
     bg_grams: dict[str, np.ndarray] | None = None,
+    *,
+    clap2_l_weight: float = 0.0,
+    clap2_l_ridge_lam: float = 10.0,
+    clap2_l_ridge_bg: float = 3.0,
 ) -> list[UnifiedViewSpec]:
-    """Rich 0%-CF pure-audio specs including 3-chunk temporal stats & K=6 sub-tokens."""
+    """Rich 0%-CF pure-audio specs including 3-chunk temporal stats & K=6 sub-tokens.
+
+    Optional `clap2_l_s` is added with normalized rescaling; `cf_enc_s` is never accepted here.
+    """
+    c2l_w = float(clap2_l_weight)
+    if not math.isfinite(c2l_w) or c2l_w < 0.0 or c2l_w >= 1.0:
+        raise ValueError(f"clap2_l_weight must be finite in [0, 1), got {clap2_l_weight}")
     p = precs or {}
     bg = bg_grams or {}
     specs = [
@@ -1376,7 +1767,77 @@ def _make_pure_audio_rich_specs(
         UnifiedViewSpec("stems_w", views["stems_w"], views["r_stems_w"], w_ridge=0.05 * 0.88, w_csls=0.05 * 0.12, ridge_lam=10.0, ridge_bg=3.0, eb_prec=p.get("stems_w"), bg_gram=bg.get("stems_w")),
         UnifiedViewSpec("omar_k_st", views["omar_k_st"], views["r_omar_k_st"], w_ridge=0.05 * 0.88, w_csls=0.05 * 0.12, ridge_lam=10.0, ridge_bg=3.0, eb_prec=p.get("omar_k_st"), bg_gram=bg.get("omar_k_st")),
     ]
+    if c2l_w > 0.0 and "clap2_l_s" in views and "r_clap2_l_s" in views:
+        emb_k = np.asarray(views["clap2_l_s"], dtype=np.float32)
+        rh_k = np.asarray(views["r_clap2_l_s"], dtype=np.float32)
+        if not np.all(np.isfinite(emb_k)) or not np.all(np.isfinite(rh_k)):
+            raise ValueError("Non-finite values detected in pure-audio view 'clap2_l_s'")
+        scale = 1.0 - c2l_w
+        for sp in specs:
+            sp.w_ridge = float(sp.w_ridge) * scale
+            sp.w_csls = float(sp.w_csls) * scale
+        specs.append(
+            UnifiedViewSpec(
+                "clap2_l_s",
+                emb_k,
+                rh_k,
+                w_ridge=c2l_w * 0.88,
+                w_csls=c2l_w * 0.12,
+                ridge_lam=float(clap2_l_ridge_lam),
+                ridge_bg=float(clap2_l_ridge_bg),
+                eb_prec=p.get("clap2_l_s"),
+                bg_gram=bg.get("clap2_l_s"),
+            )
+        )
     return specs
+
+
+@torch.no_grad()
+def _compute_stage2_catalog_aux(
+    views: dict[str, np.ndarray],
+    arts: np.ndarray,
+    *,
+    audio_aux: dict[str, np.ndarray] | None = None,
+    device: str | torch.device = "cpu",
+) -> dict[str, np.ndarray]:
+    """Compute catalog-level Stage-2 aux dict (`cat_kde_cf` + LOO embeddings/coherences) with optional GPU KDE."""
+    n_tracks = len(arts)
+    dev = torch.device(device)
+    use_gpu = dev.type == "cuda" and torch.cuda.is_available() and n_tracks >= 1024
+    E_cf_np = np.ascontiguousarray(views["cf_s"], dtype=np.float32)
+    E_cf_t = torch.from_numpy(E_cf_np).to(dev if use_gpu else "cpu")
+    cat_kde = torch.empty(n_tracks, dtype=torch.float32, device=E_cf_t.device)
+    log_n = math.log(max(n_tracks, 1))
+    chunk = max(128, min(1024, int((64 * 1024 * 1024) // max(n_tracks, 1)))) if use_gpu else 1024
+    for k0 in range(0, n_tracks, chunk):
+        k1 = min(n_tracks, k0 + chunk)
+        cat_kde[k0:k1] = torch.logsumexp((E_cf_t[k0:k1] @ E_cf_t.T) / 0.15, dim=1) - log_n
+    cat_kde_np = cat_kde.cpu().numpy().astype(np.float32)
+    del E_cf_t, cat_kde
+
+    loo_cf, _ = make_loo_artist_embeddings(E_cf_np, arts)
+    if audio_aux is not None:
+        loo_mu = audio_aux["loo_mu"]
+        loo_me = audio_aux["loo_mert"]
+        loo_c2 = audio_aux["loo_c2"]
+        coh_mu = audio_aux["coh_mu"]
+        coh_c2 = audio_aux["coh_c2"]
+    else:
+        loo_mu, _ = make_loo_artist_embeddings(views["mu_s"], arts)
+        loo_me, _ = make_loo_artist_embeddings(views["mert_s"], arts)
+        loo_c2, _ = make_loo_artist_embeddings(views["clap2_s"], arts)
+        coh_mu = np.sum(views["mu_s"] * loo_mu, axis=1).astype(np.float32)
+        coh_c2 = np.sum(views["clap2_s"] * loo_c2, axis=1).astype(np.float32)
+    return {
+        "cat_kde_cf": cat_kde_np,
+        "loo_cf": loo_cf,
+        "loo_mu": loo_mu,
+        "loo_mert": loo_me,
+        "loo_c2": loo_c2,
+        "coh_cf": np.sum(E_cf_np * loo_cf, axis=1).astype(np.float32),
+        "coh_mu": coh_mu,
+        "coh_c2": coh_c2,
+    }
 
 
 def _build_p6_stage2_chunked_clean(
@@ -1389,22 +1850,40 @@ def _build_p6_stage2_chunked_clean(
     *,
     top_k: int = 500,
     maxsim_alpha: float = 0.10,
+    clap2_l_weight: float = 0.0,
+    cf_enc_weight: float = 0.0,
     exclude_track_ids: set[int] | None = None,
     chunk_size: int = 800,
     device: str = "cpu",
+    catalog_aux: dict[str, np.ndarray] | None = None,
+    audio_loo_cache: dict[tuple[str, int, bytes], np.ndarray] | None = None,
+    audio_loo_rhub_cache: dict[tuple[str, int, bytes], np.ndarray] | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, list[tuple[np.ndarray, np.ndarray]]]:
     """Build clean debiased `(U, K, 48)` Stage-2 features (`build_wave1_stage2_features` + 5 pure-audio MaxSim/dyn)."""
-    specs = make_p6g_stage1_specs(views["cf_s"], views["r_cf_s"], views["cf_m"], views["r_cf_m"], views, precs)
-    for sp in specs:
-        if sp.name in bg_grams:
-            sp.bg_gram = bg_grams[sp.name]
-    u_v3 = EigenRhythmUnifiedV3(specs, cfg_v3)
+    specs = make_stage1_specs_with_optional_heads(
+        views["cf_s"],
+        views["r_cf_s"],
+        views["cf_m"],
+        views["r_cf_m"],
+        views,
+        precs,
+        bg_grams,
+        clap2_l_weight=clap2_l_weight,
+        cf_enc_weight=cf_enc_weight,
+    )
+    u_v3 = EigenRhythmUnifiedV3(
+        specs,
+        cfg_v3,
+        device=device,
+        precomputed_loo_cache=dict(audio_loo_cache) if audio_loo_cache is not None else None,
+        precomputed_loo_rhub_cache=dict(audio_loo_rhub_cache) if audio_loo_rhub_cache is not None else None,
+    )
     n_tracks = len(arts)
     excl_mask = np.zeros(n_tracks, dtype=bool)
     if exclude_track_ids:
         excl_mask[list(exclude_track_ids)] = True
 
-    aux_cat: dict[str, np.ndarray] | None = None
+    aux_cat: dict[str, np.ndarray] | None = catalog_aux
     X_chunks, Y_chunks, C_chunks, A_chunks, PA_chunks = [], [], [], [], []
     all_items: list[tuple[np.ndarray, np.ndarray]] = []
 
@@ -1412,10 +1891,12 @@ def _build_p6_stage2_chunked_clean(
         sub_u = users[i0 : i0 + chunk_size]
         u_items = [u["train_items"] for u in sub_u]
         all_items.extend(u_items)
-        s_tr, s_ar = u_v3.score_components(u_items, arts, compute_artist_coherence=True)
+        s_tr, s_ar, W_dict = u_v3.score_components(u_items, arts, compute_artist_coherence=True, return_W_dict=True)
         sc = combine_track_and_artist_coherence(s_tr, s_ar, arts, beta=cfg_v3.artist_coherence_beta, tau=cfg_v3.artist_coherence_tau, variance_preserve=True)
         if maxsim_alpha > 0.0:
-            ms = score_3chunk_maxsim_stage1(views, u_items, arts, precs=precs, bg_grams=bg_grams, v3_cfg=cfg_v3)
+            ms = score_3chunk_maxsim_stage1(
+                views, u_items, arts, precs=precs, bg_grams=bg_grams, v3_cfg=cfg_v3, include_clap2_l=(float(clap2_l_weight) > 0.0), device=device
+            )
             sc = (1.0 - maxsim_alpha) * zscore_rows(sc) + maxsim_alpha * ms
 
         cands = np.zeros((len(sub_u), top_k), dtype=np.int64)
@@ -1438,27 +1919,9 @@ def _build_p6_stage2_chunked_clean(
                 ys[ui, : len(ck)] = np.isin(ck, list(u["test_tracks"])).astype(np.float32)
 
         if aux_cat is None:
-            E_cf_t = torch.from_numpy(views["cf_s"])
-            cat_kde = torch.empty(n_tracks, dtype=torch.float32)
-            log_n = math.log(max(n_tracks, 1))
-            for k0 in range(0, n_tracks, 1024):
-                k1 = min(n_tracks, k0 + 1024)
-                cat_kde[k0:k1] = torch.logsumexp((E_cf_t[k0:k1] @ E_cf_t.T) / 0.15, dim=1) - log_n
-            loo_cf, _ = make_loo_artist_embeddings(views["cf_s"], arts)
-            loo_mu, _ = make_loo_artist_embeddings(views["mu_s"], arts)
-            loo_me, _ = make_loo_artist_embeddings(views["mert_s"], arts)
-            loo_c2, _ = make_loo_artist_embeddings(views["clap2_s"], arts)
-            aux_cat = {
-                "cat_kde_cf": cat_kde.numpy().astype(np.float32),
-                "loo_cf": loo_cf,
-                "loo_mu": loo_mu,
-                "loo_mert": loo_me,
-                "loo_c2": loo_c2,
-                "coh_cf": np.sum(views["cf_s"] * loo_cf, axis=1).astype(np.float32),
-                "coh_mu": np.sum(views["mu_s"] * loo_mu, axis=1).astype(np.float32),
-                "coh_c2": np.sum(views["clap2_s"] * loo_c2, axis=1).astype(np.float32),
-            }
+            aux_cat = _compute_stage2_catalog_aux(views, arts, device=device)
 
+        pre_w = {k: W_dict[k] for k in ("cf_s", "cf_m", "mu_s", "mert_s", "clap2_s") if k in W_dict}
         X_w1, A_w1, PA_w1, _ = build_wave1_stage2_features(
             u_items,
             [cands[i] for i in range(len(sub_u))],
@@ -1470,6 +1933,7 @@ def _build_p6_stage2_chunked_clean(
             precs=precs,
             bg_grams=bg_grams,
             v3_cfg=cfg_v3,
+            precomputed_W=pre_w if len(pre_w) == 5 else None,
             catalog_aux=aux_cat,
         )
         X_extra = compute_stage2_multichunk_extra_features(u_items, cands, views, device=device)
@@ -1500,6 +1964,8 @@ def _build_eval_stage2_feats(
     cfg_v3: UnifiedV3Config,
     *,
     device: str = "cpu",
+    precomputed_W: dict[str, np.ndarray] | None = None,
+    catalog_aux: dict[str, np.ndarray] | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     X_w1, A_w1, PA_w1, _ = build_wave1_stage2_features(
         u_items,
@@ -1512,6 +1978,8 @@ def _build_eval_stage2_feats(
         precs=precs,
         bg_grams=bg_grams,
         v3_cfg=cfg_v3,
+        precomputed_W=precomputed_W,
+        catalog_aux=catalog_aux,
     )
     X_extra = compute_stage2_multichunk_extra_features(u_items, cands, views, device=device)
     return np.concatenate([X_w1, X_extra], axis=-1).astype(np.float32), A_w1, PA_w1
@@ -1599,6 +2067,11 @@ def evaluate_bench_p6_inductive_w2a(
     device: str = "cpu",
     seed: int = 7,
     cache_dir: Path | None = None,
+    save_scores_dir: Path | None = None,
+    include_clap2_l: bool = False,
+    include_cf_enc: bool = False,
+    clap2_l_weight: float = 0.10,
+    cf_enc_weight: float = 0.12,
 ) -> dict[str, Any]:
     """Evaluate `bench_p6` with 100% audio-inductive `512-d` projector, OOF `r6`, and `W2A` Stage-2 ensemble."""
     t0 = time.perf_counter()
@@ -1693,11 +2166,32 @@ def evaluate_bench_p6_inductive_w2a(
 
     # --- 1. Build rich audio views (3-chunk stats, K=6, dynamics, stem_active, trajectory) ---
     views, health, _ = build_rich_encoder_views(
-        emb_npz, raw_loudness=mix_db, include_cf_enc=False, use_trajectory=use_trajectory, seed=seed
+        emb_npz,
+        raw_loudness=mix_db,
+        include_cf_enc=bool(include_cf_enc),
+        use_trajectory=use_trajectory,
+        device=device,
+        seed=seed,
     )
+    eff_c2l_w = float(clap2_l_weight) if (include_clap2_l and "clap2_l_s" in views) else 0.0
+    eff_cf_enc_w = float(cf_enc_weight) if (include_cf_enc and "cf_enc_s" in views) else 0.0
+    if include_clap2_l and eff_c2l_w == 0.0:
+        log.warning("bench_p6: --include-clap2-l requested but clap2_l_emb absent in %s; falling back to legacy views.", emb_npz)
+    if include_cf_enc and eff_cf_enc_w == 0.0:
+        log.warning("bench_p6: --include-cf-enc requested but cf_emb absent in %s; falling back to legacy views.", emb_npz)
 
-    # --- 2. Pure-Audio (0%-CF) with 3-chunk stats + K=6 + 3-chunk MaxSim ---
-    u_pa = EigenRhythmUnifiedV3(_make_pure_audio_rich_specs(views), cfg_v3)
+    # Immutable pure-audio LOO cache (copied per EigenRhythmUnifiedV3 so CF entries never mix across folds!)
+    audio_loo_cache: dict[tuple[str, int, bytes], np.ndarray] = {}
+    audio_loo_rhub_cache: dict[tuple[str, int, bytes], np.ndarray] = {}
+
+    # --- 2. Pure-Audio (0%-CF) with 3-chunk stats + K=6 + 3-chunk MaxSim (never cf_enc_s!) ---
+    u_pa = EigenRhythmUnifiedV3(
+        _make_pure_audio_rich_specs(views, clap2_l_weight=eff_c2l_w),
+        cfg_v3,
+        device=device,
+        precomputed_loo_cache=audio_loo_cache,
+        precomputed_loo_rhub_cache=audio_loo_rhub_cache,
+    )
     s_pa_c = combine_track_and_artist_coherence(
         *u_pa.score_components(c_train_items, arts, compute_artist_coherence=True),
         arts, beta=0.35, tau=2.0, variance_preserve=True,
@@ -1711,9 +2205,10 @@ def evaluate_bench_p6_inductive_w2a(
         arts, beta=0.35, tau=2.0, variance_preserve=True,
     )
     if maxsim_alpha_pa > 0.0:
-        ms_pa_c = score_3chunk_maxsim_stage1(views, c_train_items, arts, v3_cfg=cfg_v3)
-        ms_pa_r = score_3chunk_maxsim_stage1(views, r6_train_items, arts, v3_cfg=cfg_v3)
-        ms_pa_v = score_3chunk_maxsim_stage1(views, val_c_train_items, arts, v3_cfg=cfg_v3)
+        inc_c2l_pa = eff_c2l_w > 0.0
+        ms_pa_c = score_3chunk_maxsim_stage1(views, c_train_items, arts, v3_cfg=cfg_v3, include_clap2_l=inc_c2l_pa, device=device)
+        ms_pa_r = score_3chunk_maxsim_stage1(views, r6_train_items, arts, v3_cfg=cfg_v3, include_clap2_l=inc_c2l_pa, device=device)
+        ms_pa_v = score_3chunk_maxsim_stage1(views, val_c_train_items, arts, v3_cfg=cfg_v3, include_clap2_l=inc_c2l_pa, device=device)
         s_pa_c = (1.0 - maxsim_alpha_pa) * zscore_rows(s_pa_c) + maxsim_alpha_pa * ms_pa_c
         s_pa_r = (1.0 - maxsim_alpha_pa) * zscore_rows(s_pa_r) + maxsim_alpha_pa * ms_pa_r
         s_pa_val = (1.0 - maxsim_alpha_pa) * zscore_rows(s_pa_val) + maxsim_alpha_pa * ms_pa_v
@@ -1726,8 +2221,11 @@ def evaluate_bench_p6_inductive_w2a(
     )
 
     # --- 3. 100% Audio-Inductive 512-d AttentiveStatsCFProjector (Main, R6, 5-Fold OOF) ---
-    cf_inputs, cf_input_names, anchor_idx = get_cf_projector_audio_inputs(views)
-    cf_cache_p = (cache_dir / f"p6_ind_cf_{lb_regime}_s{seed}.npz") if cache_dir else None
+    cf_inputs, cf_input_names, anchor_idx = get_cf_projector_audio_inputs(
+        views, include_clap2_l=(eff_c2l_w > 0.0), include_cf_enc=(eff_cf_enc_w > 0.0)
+    )
+    opt_tag = f"{'_c2l' if eff_c2l_w > 0.0 else ''}{'_cfenc' if eff_cf_enc_w > 0.0 else ''}"
+    cf_cache_p = (cache_dir / f"p6_ind_cf_{lb_regime}_s{seed}{opt_tag}.npz") if cache_dir else None
     need_oof = bool(run_stage2 or run_5fold_inductive)
     cf_bundle = train_inductive_cf_bundle(
         cf_inputs,
@@ -1748,7 +2246,12 @@ def evaluate_bench_p6_inductive_w2a(
     )
 
     # Fit in-domain debiased taste precisions + exposure background Grams (strictly on train_w2_npz!)
-    base_audio_keys = ("mu_s", "mu_m", "mert_s", "clap2_s")
+    base_audio_keys_list = ["mu_s", "mu_m", "mert_s", "clap2_s"]
+    if eff_c2l_w > 0.0:
+        base_audio_keys_list.append("clap2_l_s")
+    if eff_cf_enc_w > 0.0:
+        base_audio_keys_list.append("cf_enc_s")
+    base_audio_keys = tuple(base_audio_keys_list)
     prec_m = {k: fit_debiased_taste_precision(views[k], train_w2_npz, max_users=25000, seed=seed) for k in base_audio_keys}
     prec_m["cf_s"] = fit_debiased_taste_precision(cf_bundle["cf_main_s"], train_w2_npz, max_users=25000, seed=seed)
     prec_m["cf_m"] = fit_debiased_taste_precision(cf_bundle["cf_main_m"], train_w2_npz, max_users=25000, seed=seed)
@@ -1775,28 +2278,45 @@ def evaluate_bench_p6_inductive_w2a(
         bg_oof["cf_s"] = compute_exposure_background_gram(cf_bundle["cf_oof_s"], pop_p6, eta=0.45, allow_mask=allow_r6)
         bg_oof["cf_m"] = compute_exposure_background_gram(cf_bundle["cf_oof_m"], pop_p6, eta=0.45, allow_mask=allow_r6)
 
-    specs_m = make_p6g_stage1_specs(cf_bundle["cf_main_s"], cf_bundle["r_cf_main_s"], cf_bundle["cf_main_m"], cf_bundle["r_cf_main_m"], views, prec_m)
-    for sp in specs_m:
-        if sp.name in bg_m:
-            sp.bg_gram = bg_m[sp.name]
-    specs_r = make_p6g_stage1_specs(cf_bundle["cf_r6_s"], cf_bundle["r_cf_r6_s"], cf_bundle["cf_r6_m"], cf_bundle["r_cf_r6_m"], views, prec_r)
-    for sp in specs_r:
-        if sp.name in bg_r:
-            sp.bg_gram = bg_r[sp.name]
+    specs_m = make_stage1_specs_with_optional_heads(
+        cf_bundle["cf_main_s"], cf_bundle["r_cf_main_s"], cf_bundle["cf_main_m"], cf_bundle["r_cf_main_m"],
+        views, prec_m, bg_m, clap2_l_weight=eff_c2l_w, cf_enc_weight=eff_cf_enc_w,
+    )
+    specs_r = make_stage1_specs_with_optional_heads(
+        cf_bundle["cf_r6_s"], cf_bundle["r_cf_r6_s"], cf_bundle["cf_r6_m"], cf_bundle["r_cf_r6_m"],
+        views, prec_r, bg_r, clap2_l_weight=eff_c2l_w, cf_enc_weight=eff_cf_enc_w,
+    )
 
-    u_s1_m = EigenRhythmUnifiedV3(specs_m, cfg_v3)
-    u_s1_r = EigenRhythmUnifiedV3(specs_r, cfg_v3)
+    u_s1_m = EigenRhythmUnifiedV3(
+        specs_m,
+        cfg_v3,
+        device=device,
+        precomputed_loo_cache=dict(audio_loo_cache),
+        precomputed_loo_rhub_cache=dict(audio_loo_rhub_cache),
+    )
+    u_s1_r = EigenRhythmUnifiedV3(
+        specs_r,
+        cfg_v3,
+        device=device,
+        precomputed_loo_cache=dict(audio_loo_cache),
+        precomputed_loo_rhub_cache=dict(audio_loo_rhub_cache),
+    )
 
-    s1_c = combine_track_and_artist_coherence(*u_s1_m.score_components(c_train_items, arts, compute_artist_coherence=True), arts, beta=0.35, tau=2.0, variance_preserve=True)
-    s1_r = combine_track_and_artist_coherence(*u_s1_r.score_components(r6_train_items, arts, compute_artist_coherence=True), arts, beta=0.35, tau=2.0, variance_preserve=True)
-    s1_vc = combine_track_and_artist_coherence(*u_s1_m.score_components(val_c_train_items, arts, compute_artist_coherence=True), arts, beta=0.35, tau=2.0, variance_preserve=True)
-    s1_vr = combine_track_and_artist_coherence(*u_s1_r.score_components(val_r6_train_items, arts, compute_artist_coherence=True), arts, beta=0.35, tau=2.0, variance_preserve=True)
+    s1_c_tr, s1_c_ar, w_s1_c = u_s1_m.score_components(c_train_items, arts, compute_artist_coherence=True, return_W_dict=True)
+    s1_r_tr, s1_r_ar, w_s1_r = u_s1_r.score_components(r6_train_items, arts, compute_artist_coherence=True, return_W_dict=True)
+    s1_vc_tr, s1_vc_ar, w_s1_vc = u_s1_m.score_components(val_c_train_items, arts, compute_artist_coherence=True, return_W_dict=True)
+    s1_vr_tr, s1_vr_ar, w_s1_vr = u_s1_r.score_components(val_r6_train_items, arts, compute_artist_coherence=True, return_W_dict=True)
+    s1_c = combine_track_and_artist_coherence(s1_c_tr, s1_c_ar, arts, beta=0.35, tau=2.0, variance_preserve=True)
+    s1_r = combine_track_and_artist_coherence(s1_r_tr, s1_r_ar, arts, beta=0.35, tau=2.0, variance_preserve=True)
+    s1_vc = combine_track_and_artist_coherence(s1_vc_tr, s1_vc_ar, arts, beta=0.35, tau=2.0, variance_preserve=True)
+    s1_vr = combine_track_and_artist_coherence(s1_vr_tr, s1_vr_ar, arts, beta=0.35, tau=2.0, variance_preserve=True)
 
     if maxsim_alpha_s1 > 0.0:
-        ms_c = score_3chunk_maxsim_stage1(views, c_train_items, arts, precs=prec_m, bg_grams=bg_m, v3_cfg=cfg_v3)
-        ms_r = score_3chunk_maxsim_stage1(views, r6_train_items, arts, precs=prec_r, bg_grams=bg_r, v3_cfg=cfg_v3)
-        ms_vc = score_3chunk_maxsim_stage1(views, val_c_train_items, arts, precs=prec_m, bg_grams=bg_m, v3_cfg=cfg_v3)
-        ms_vr = score_3chunk_maxsim_stage1(views, val_r6_train_items, arts, precs=prec_r, bg_grams=bg_r, v3_cfg=cfg_v3)
+        inc_c2l_ms = eff_c2l_w > 0.0
+        ms_c = score_3chunk_maxsim_stage1(views, c_train_items, arts, precs=prec_m, bg_grams=bg_m, v3_cfg=cfg_v3, include_clap2_l=inc_c2l_ms, device=device)
+        ms_r = score_3chunk_maxsim_stage1(views, r6_train_items, arts, precs=prec_r, bg_grams=bg_r, v3_cfg=cfg_v3, include_clap2_l=inc_c2l_ms, device=device)
+        ms_vc = score_3chunk_maxsim_stage1(views, val_c_train_items, arts, precs=prec_m, bg_grams=bg_m, v3_cfg=cfg_v3, include_clap2_l=inc_c2l_ms, device=device)
+        ms_vr = score_3chunk_maxsim_stage1(views, val_r6_train_items, arts, precs=prec_r, bg_grams=bg_r, v3_cfg=cfg_v3, include_clap2_l=inc_c2l_ms, device=device)
         s1_c = (1.0 - maxsim_alpha_s1) * zscore_rows(s1_c) + maxsim_alpha_s1 * ms_c
         s1_r = (1.0 - maxsim_alpha_s1) * zscore_rows(s1_r) + maxsim_alpha_s1 * ms_r
         s1_vc = (1.0 - maxsim_alpha_s1) * zscore_rows(s1_vc) + maxsim_alpha_s1 * ms_vc
@@ -1814,6 +2334,12 @@ def evaluate_bench_p6_inductive_w2a(
         "ext_cf_npz": str(ext_cf_npz),
         "transductive_z_tgt_used": False,
         "cf_input_views": cf_input_names,
+        "active_optional_heads": {
+            "include_clap2_l": bool(include_clap2_l),
+            "include_cf_enc": bool(include_cf_enc),
+            "eff_clap2_l_weight": eff_c2l_w,
+            "eff_cf_enc_weight": eff_cf_enc_w,
+        },
         "proj_dim": int(proj_dim),
         "n_pairs_main": cf_bundle["n_pairs_main"],
         "n_svd_main": cf_bundle["n_svd_main"],
@@ -1840,6 +2366,8 @@ def evaluate_bench_p6_inductive_w2a(
             eval_users,
             _make_p6_ctx(s1_c, s1_r),
             maxsim_alpha=maxsim_alpha_s1,
+            clap2_l_weight=eff_c2l_w,
+            cf_enc_weight=eff_cf_enc_w,
             device=device,
             seed=seed + 1330,
         )
@@ -1884,11 +2412,17 @@ def evaluate_bench_p6_inductive_w2a(
                 eta=0.45,
                 seed=seed + 300 + fi,
             )
-            f_specs = make_p6g_stage1_specs(fe["cf_s"], fe["r_cf_s"], fe["cf_m"], fe["r_cf_m"], views, prec_f)
-            for sp in f_specs:
-                if sp.name in bg_f:
-                    sp.bg_gram = bg_f[sp.name]
-            u_f = EigenRhythmUnifiedV3(f_specs, cfg_v3)
+            f_specs = make_stage1_specs_with_optional_heads(
+                fe["cf_s"], fe["r_cf_s"], fe["cf_m"], fe["r_cf_m"],
+                views, prec_f, bg_f, clap2_l_weight=eff_c2l_w, cf_enc_weight=eff_cf_enc_w,
+            )
+            u_f = EigenRhythmUnifiedV3(
+                f_specs,
+                cfg_v3,
+                device=device,
+                precomputed_loo_cache=dict(audio_loo_cache),
+                precomputed_loo_rhub_cache=dict(audio_loo_rhub_cache),
+            )
             sc_f = combine_track_and_artist_coherence(
                 *u_f.score_components(f_items, arts, compute_artist_coherence=True),
                 arts, beta=0.35, tau=2.0, variance_preserve=True,
@@ -1925,11 +2459,15 @@ def evaluate_bench_p6_inductive_w2a(
         views_r6 = {**views, "cf_s": cf_bundle["cf_r6_s"], "r_cf_s": cf_bundle["r_cf_r6_s"], "cf_m": cf_bundle["cf_r6_m"], "r_cf_m": cf_bundle["r_cf_r6_m"]}
         views_oof = {**views, "cf_s": cf_bundle["cf_oof_s"], "r_cf_s": cf_bundle["r_cf_oof_s"], "cf_m": cf_bundle["cf_oof_m"], "r_cf_m": cf_bundle["r_cf_oof_m"]}
 
+        aux_main = _compute_stage2_catalog_aux(views_main, arts, device=device)
+        aux_r6 = _compute_stage2_catalog_aux(views_r6, arts, audio_aux=aux_main, device=device)
+        aux_oof = _compute_stage2_catalog_aux(views_oof, arts, audio_aux=aux_main, device=device)
+
         X_tr1, Y_tr1, C_tr1, A_tr1, PA_tr1, it_tr1 = _build_p6_stage2_chunked_clean(
-            tr_users_oof, views_oof, prec_oof, bg_oof, arts, cfg_v3, top_k=top_k, maxsim_alpha=maxsim_alpha_s1, exclude_track_ids=held_r6_set, device=device
+            tr_users_oof, views_oof, prec_oof, bg_oof, arts, cfg_v3, top_k=top_k, maxsim_alpha=maxsim_alpha_s1, clap2_l_weight=eff_c2l_w, cf_enc_weight=eff_cf_enc_w, exclude_track_ids=held_r6_set, device=device, catalog_aux=aux_oof, audio_loo_cache=audio_loo_cache, audio_loo_rhub_cache=audio_loo_rhub_cache
         )
         X_tr2, Y_tr2, C_tr2, A_tr2, PA_tr2, it_tr2 = _build_p6_stage2_chunked_clean(
-            tr_users_main, views_main, prec_m, bg_m, arts, cfg_v3, top_k=top_k, maxsim_alpha=maxsim_alpha_s1, device=device
+            tr_users_main, views_main, prec_m, bg_m, arts, cfg_v3, top_k=top_k, maxsim_alpha=maxsim_alpha_s1, clap2_l_weight=eff_c2l_w, cf_enc_weight=eff_cf_enc_w, device=device, catalog_aux=aux_main, audio_loo_cache=audio_loo_cache, audio_loo_rhub_cache=audio_loo_rhub_cache
         )
         X_tr_c = np.concatenate([X_tr1, X_tr2], axis=0)
         Y_tr_c = np.concatenate([Y_tr1, Y_tr2], axis=0)
@@ -1942,7 +2480,7 @@ def evaluate_bench_p6_inductive_w2a(
 
         # R6 Stage-2 training strictly on 100% OOF inductive CF (NEVER in-sample allow_r6!)
         X_tr_r, Y_tr_r, C_tr_r, A_tr_r, PA_tr_r, it_tr_r = _build_p6_stage2_chunked_clean(
-            tr_users_r, views_oof, prec_oof, bg_oof, arts, cfg_v3, top_k=top_k, maxsim_alpha=maxsim_alpha_s1, exclude_track_ids=held_r6_set, device=device
+            tr_users_r, views_oof, prec_oof, bg_oof, arts, cfg_v3, top_k=top_k, maxsim_alpha=maxsim_alpha_s1, clap2_l_weight=eff_c2l_w, cf_enc_weight=eff_cf_enc_w, exclude_track_ids=held_r6_set, device=device, catalog_aux=aux_oof, audio_loo_cache=audio_loo_cache, audio_loo_rhub_cache=audio_loo_rhub_cache
         )
 
         def _cands(u_list: list[dict[str, Any]], sc: np.ndarray, sr: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -1956,10 +2494,14 @@ def evaluate_bench_p6_inductive_w2a(
         v_cc, v_rc = _cands(val_users, s1_vc, s1_vr)
         e_cc, e_rc = _cands(eval_users, s1_c, s1_r)
 
-        X_vc, A_vc, _ = _build_eval_stage2_feats(val_c_train_items, v_cc, s1_vc, views_main, prec_m, bg_m, arts, cfg_v3, device=device)
-        X_vr, A_vr, _ = _build_eval_stage2_feats(val_r6_train_items, v_rc, s1_vr, views_r6, prec_r, bg_r, arts, cfg_v3, device=device)
-        X_ec, A_ec, _ = _build_eval_stage2_feats(c_train_items, e_cc, s1_c, views_main, prec_m, bg_m, arts, cfg_v3, device=device)
-        X_er, A_er, _ = _build_eval_stage2_feats(r6_train_items, e_rc, s1_r, views_r6, prec_r, bg_r, arts, cfg_v3, device=device)
+        def _pick_w5(wd: dict[str, np.ndarray]) -> dict[str, np.ndarray] | None:
+            p5 = {k: wd[k] for k in ("cf_s", "cf_m", "mu_s", "mert_s", "clap2_s") if k in wd}
+            return p5 if len(p5) == 5 else None
+
+        X_vc, A_vc, _ = _build_eval_stage2_feats(val_c_train_items, v_cc, s1_vc, views_main, prec_m, bg_m, arts, cfg_v3, device=device, precomputed_W=_pick_w5(w_s1_vc), catalog_aux=aux_main)
+        X_vr, A_vr, _ = _build_eval_stage2_feats(val_r6_train_items, v_rc, s1_vr, views_r6, prec_r, bg_r, arts, cfg_v3, device=device, precomputed_W=_pick_w5(w_s1_vr), catalog_aux=aux_r6)
+        X_ec, A_ec, _ = _build_eval_stage2_feats(c_train_items, e_cc, s1_c, views_main, prec_m, bg_m, arts, cfg_v3, device=device, precomputed_W=_pick_w5(w_s1_c), catalog_aux=aux_main)
+        X_er, A_er, _ = _build_eval_stage2_feats(r6_train_items, e_rc, s1_r, views_r6, prec_r, bg_r, arts, cfg_v3, device=device, precomputed_W=_pick_w5(w_s1_r), catalog_aux=aux_r6)
 
         drop_cols = _strip_depth_correlated_cols(X_tr_c, C_tr_c, arts, (X_tr_r, X_vc, X_vr, X_ec, X_er), max_abs_corr=0.25)
 
@@ -2089,6 +2631,13 @@ def evaluate_bench_p6_inductive_w2a(
         val_s2_c = splice_top_k_scores(s1_vc, [v_cc[i] for i in range(len(v_cc))], vc_ens, alpha=alpha_c)
         s2_c = splice_top_k_scores(s1_c, [e_cc[i] for i in range(len(e_cc))], ec_ens, alpha=alpha_c)
         s2_r = splice_top_k_scores(s1_r, [e_rc[i] for i in range(len(e_rc))], er_ens, alpha=alpha_r)
+        if save_scores_dir is not None:
+            Path(save_scores_dir).mkdir(parents=True, exist_ok=True)
+            np.savez(
+                Path(save_scores_dir) / f"p6_s2_{lb_regime}_scores.npz",
+                val=np.asarray(val_s2_c, dtype=np.float32),
+                test=np.asarray(s2_c, dtype=np.float32),
+            )
 
         pl_ens = CallableRankerPlugin("w2a_3model_oof_stage2", lambda c: c["base_scores"])
         res_s2_cap2 = eval_bench_p6(pl_ens, _make_p6_ctx(s2_c, s2_r), cap=2, n_boot=n_boot, enforce_depth_gate=True)
@@ -2164,6 +2713,89 @@ def evaluate_bench_p6_inductive_w2a(
 # ---------------------------------------------------------------------------
 
 
+def sample_ug1k_ext_users(
+    t_ptr: np.ndarray,
+    t_idx: np.ndarray,
+    t_cnt: np.ndarray,
+    arts: np.ndarray,
+    *,
+    exclude_track_ids: set[int] | None = None,
+    max_users: int = 3400,
+    sample_seed: int = 707,
+    train_frac: float = 0.82,
+    val_hold_seed_base: int = 42,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Canonical `ug1k` external-LB train/val user sampler (single source of truth).
+
+    Matches `scripts/eval_tastexfmr_vs_4t.py::load_ug1k_data` bit-for-bit on validation users:
+      1. Scan eligible users sequentially (`15 <= len <= 1200` and `>= 8` unique artists after optional exclusion).
+      2. Shuffle eligible IDs with `np.random.default_rng(sample_seed)` and take `[:max_users]`.
+      3. Split at `int(train_frac * len(cand_u))`.
+      4. Split each validation user `idx_i` with `np.random.default_rng(val_hold_seed_base + idx_i)`
+         (20% unseen-artist holdout, clipped to `[2, n_art - 3]`).
+    """
+    n_tracks = len(arts)
+    excl_mask = np.zeros(n_tracks, dtype=bool)
+    if exclude_track_ids:
+        excl_mask[np.fromiter(exclude_track_ids, dtype=np.int64, count=len(exclude_track_ids))] = True
+
+    cand_u: list[int] = []
+    for ui in range(len(t_ptr) - 1):
+        p0, p1 = int(t_ptr[ui]), int(t_ptr[ui + 1])
+        if (p1 - p0) < 15 or (p1 - p0) > 1200:
+            continue
+        idxs = t_idx[p0:p1].astype(np.int64)
+        if exclude_track_ids:
+            idxs = idxs[~excl_mask[idxs]]
+            if len(idxs) < 15:
+                continue
+        if len(np.unique(arts[idxs])) < 8:
+            continue
+        cand_u.append(ui)
+
+    rng_v = np.random.default_rng(int(sample_seed))
+    rng_v.shuffle(cand_u)
+    cand_u = cand_u[: int(max_users)]
+    n_tr = int(float(train_frac) * len(cand_u))
+    tr_ids = cand_u[:n_tr]
+    val_ids = cand_u[n_tr:]
+
+    def _build_split(u_ids: list[int], *, is_val: bool) -> list[dict[str, Any]]:
+        out_u: list[dict[str, Any]] = []
+        for idx_i, ui in enumerate(u_ids):
+            p0, p1 = int(t_ptr[ui]), int(t_ptr[ui + 1])
+            idxs = t_idx[p0:p1].astype(np.int64)
+            cnts = t_cnt[p0:p1].astype(np.float32)
+            if exclude_track_ids:
+                keep = ~excl_mask[idxs]
+                idxs, cnts = idxs[keep], cnts[keep]
+            u_arts = np.unique(arts[idxs])
+            rng_u = np.random.default_rng(
+                int(val_hold_seed_base) + idx_i if is_val else int(sample_seed) + 100_000 + idx_i
+            )
+            n_hold = min(max(2, round(0.20 * len(u_arts))), len(u_arts) - 3)
+            hold_a = {int(a) for a in rng_u.choice(u_arts, size=n_hold, replace=False).tolist()}
+            is_hold = np.asarray([int(arts[it]) in hold_a for it in idxs], dtype=bool)
+            if is_val:
+                if not (np.any(~is_hold) and np.any(is_hold)):
+                    continue
+            elif int(is_hold.sum()) < 2 or int((~is_hold).sum()) < 8:
+                continue
+            tr_idx, te_idx = idxs[~is_hold], idxs[is_hold]
+            out_u.append({
+                "user_idx": int(ui),
+                "train_items": (tr_idx, np.log1p(cnts[~is_hold]).astype(np.float32)),
+                "train_plays": cnts[~is_hold].astype(np.float32),
+                "seen_artists": {int(a) for a in arts[tr_idx]},
+                "test_tracks": {int(x) for x in te_idx},
+                "test_tracks_list": te_idx.tolist(),
+                "test_plays": {int(x): float(c) for x, c in zip(te_idx, cnts[is_hold])},
+            })
+        return out_u
+
+    return _build_split(tr_ids, is_val=False), _build_split(val_ids, is_val=True)
+
+
 def evaluate_ug1k_inductive_w2a(
     data_root: Path,
     *,
@@ -2181,6 +2813,11 @@ def evaluate_ug1k_inductive_w2a(
     device: str = "cpu",
     seed: int = 7,
     cache_dir: Path | None = None,
+    save_scores_dir: Path | None = None,
+    include_clap2_l: bool = False,
+    include_cf_enc: bool = False,
+    clap2_l_weight: float = 0.10,
+    cf_enc_weight: float = 0.12,
 ) -> dict[str, Any]:
     """Evaluate `ug1k` with 100% audio-inductive `512-d` projector, OOF `r6`, and `W2A` Stage-2 ensemble."""
     t0 = time.perf_counter()
@@ -2218,51 +2855,12 @@ def evaluate_ug1k_inductive_w2a(
         assert int(meta_u["overlap_with_bench_users"]) == 0
     pop_ug = np.bincount(t_idx_u.astype(np.int64), minlength=n_tracks).astype(np.float64) + 1e-6
 
-    def _sample_ug_ext_users(
-        exclude_track_ids: set[int] | None = None,
-        *,
-        max_users: int = 3400,
-        sample_seed: int = seed + 700,
-    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-        rng_u = np.random.default_rng(sample_seed)
-        excl_mask = np.zeros(n_tracks, dtype=bool)
-        if exclude_track_ids:
-            excl_mask[np.fromiter(exclude_track_ids, dtype=np.int64, count=len(exclude_track_ids))] = True
-        all_u: list[dict[str, Any]] = []
-        for u_i in rng_u.permutation(len(t_ptr_u) - 1):
-            p0, p1 = int(t_ptr_u[u_i]), int(t_ptr_u[u_i + 1])
-            if (p1 - p0) < 15 or (p1 - p0) > 1200:
-                continue
-            idxs = t_idx_u[p0:p1].astype(np.int64)
-            cnts = t_cnt_u[p0:p1].astype(np.float32)
-            if exclude_track_ids:
-                keep = ~excl_mask[idxs]
-                idxs, cnts = idxs[keep], cnts[keep]
-                if len(idxs) < 15:
-                    continue
-            u_arts = arts[idxs]
-            uniq_a = np.unique(u_arts)
-            if len(uniq_a) < 8:
-                continue
-            n_hold = min(max(2, round(0.20 * len(uniq_a))), len(uniq_a) - 3)
-            hold_a = {int(a) for a in rng_u.choice(uniq_a, size=n_hold, replace=False)}
-            is_hold = np.array([int(a) in hold_a for a in u_arts], dtype=bool)
-            if int(is_hold.sum()) < 2 or int((~is_hold).sum()) < 8:
-                continue
-            tr_idx, te_idx = idxs[~is_hold], idxs[is_hold]
-            all_u.append({
-                "train_items": (tr_idx, np.log1p(cnts[~is_hold]).astype(np.float32)),
-                "seen_artists": {int(a) for a in arts[tr_idx]},
-                "test_tracks": {int(x) for x in te_idx},
-                "test_plays": {int(x): float(c) for x, c in zip(te_idx, cnts[is_hold])},
-            })
-            if len(all_u) >= max_users:
-                break
-        n_tr = int(0.82 * len(all_u))
-        return all_u[:n_tr], all_u[n_tr:]
-
-    ug_tr_u, ug_val_u = _sample_ug_ext_users(exclude_track_ids=None, max_users=3400, sample_seed=seed + 700)
-    ug_tr_u_r, ug_val_u_r = _sample_ug_ext_users(exclude_track_ids=held_r6_ug, max_users=3400, sample_seed=seed + 1700)
+    ug_tr_u, ug_val_u = sample_ug1k_ext_users(
+        t_ptr_u, t_idx_u, t_cnt_u, arts, exclude_track_ids=None, max_users=3400, sample_seed=seed + 700
+    )
+    ug_tr_u_r, ug_val_u_r = sample_ug1k_ext_users(
+        t_ptr_u, t_idx_u, t_cnt_u, arts, exclude_track_ids=held_r6_ug, max_users=3400, sample_seed=seed + 1700
+    )
 
     t_items, c_items, r_items = corpus["t_train_items"], corpus["c_train_items"], corpus["r6_train_items"]
     test_pools = [
@@ -2281,20 +2879,41 @@ def evaluate_ug1k_inductive_w2a(
 
     # --- 1. Build rich audio views ---
     views, health, _ = build_rich_encoder_views(
-        emb_npz, raw_loudness=mix_db_ug, include_cf_enc=False, use_trajectory=use_trajectory, seed=seed
+        emb_npz,
+        raw_loudness=mix_db_ug,
+        include_cf_enc=bool(include_cf_enc),
+        use_trajectory=use_trajectory,
+        device=device,
+        seed=seed,
     )
+    eff_c2l_w = float(clap2_l_weight) if (include_clap2_l and "clap2_l_s" in views) else 0.0
+    eff_cf_enc_w = float(cf_enc_weight) if (include_cf_enc and "cf_enc_s" in views) else 0.0
+    if include_clap2_l and eff_c2l_w == 0.0:
+        log.warning("ug1k: --include-clap2-l requested but clap2_l_emb absent in %s; falling back to legacy views.", emb_npz)
+    if include_cf_enc and eff_cf_enc_w == 0.0:
+        log.warning("ug1k: --include-cf-enc requested but cf_emb absent in %s; falling back to legacy views.", emb_npz)
 
-    # --- 2. Pure-Audio (0%-CF) on ug1k ---
-    u_pa = EigenRhythmUnifiedV3(_make_pure_audio_rich_specs(views), cfg_ug)
+    audio_loo_cache: dict[tuple[str, int, bytes], np.ndarray] = {}
+    audio_loo_rhub_cache: dict[tuple[str, int, bytes], np.ndarray] = {}
+
+    # --- 2. Pure-Audio (0%-CF) on ug1k (never cf_enc_s!) ---
+    u_pa = EigenRhythmUnifiedV3(
+        _make_pure_audio_rich_specs(views, clap2_l_weight=eff_c2l_w),
+        cfg_ug,
+        device=device,
+        precomputed_loo_cache=audio_loo_cache,
+        precomputed_loo_rhub_cache=audio_loo_rhub_cache,
+    )
     s_pa_t = combine_track_and_artist_coherence(*u_pa.score_components(t_items, arts, compute_artist_coherence=True), arts, beta=0.35, tau=2.0, variance_preserve=True)
     s_pa_c = combine_track_and_artist_coherence(*u_pa.score_components(c_items, arts, compute_artist_coherence=True), arts, beta=0.35, tau=2.0, variance_preserve=True)
     s_pa_r = combine_track_and_artist_coherence(*u_pa.score_components(r_items, arts, compute_artist_coherence=True), arts, beta=0.35, tau=2.0, variance_preserve=True)
     s_pa_v = combine_track_and_artist_coherence(*u_pa.score_components(val_items_ug, arts, compute_artist_coherence=True), arts, beta=0.35, tau=2.0, variance_preserve=True)
     if maxsim_alpha_pa > 0.0:
-        s_pa_t = (1.0 - maxsim_alpha_pa) * zscore_rows(s_pa_t) + maxsim_alpha_pa * score_3chunk_maxsim_stage1(views, t_items, arts, v3_cfg=cfg_ug)
-        s_pa_c = (1.0 - maxsim_alpha_pa) * zscore_rows(s_pa_c) + maxsim_alpha_pa * score_3chunk_maxsim_stage1(views, c_items, arts, v3_cfg=cfg_ug)
-        s_pa_r = (1.0 - maxsim_alpha_pa) * zscore_rows(s_pa_r) + maxsim_alpha_pa * score_3chunk_maxsim_stage1(views, r_items, arts, v3_cfg=cfg_ug)
-        s_pa_v = (1.0 - maxsim_alpha_pa) * zscore_rows(s_pa_v) + maxsim_alpha_pa * score_3chunk_maxsim_stage1(views, val_items_ug, arts, v3_cfg=cfg_ug)
+        inc_c2l_pa = eff_c2l_w > 0.0
+        s_pa_t = (1.0 - maxsim_alpha_pa) * zscore_rows(s_pa_t) + maxsim_alpha_pa * score_3chunk_maxsim_stage1(views, t_items, arts, v3_cfg=cfg_ug, include_clap2_l=inc_c2l_pa, device=device)
+        s_pa_c = (1.0 - maxsim_alpha_pa) * zscore_rows(s_pa_c) + maxsim_alpha_pa * score_3chunk_maxsim_stage1(views, c_items, arts, v3_cfg=cfg_ug, include_clap2_l=inc_c2l_pa, device=device)
+        s_pa_r = (1.0 - maxsim_alpha_pa) * zscore_rows(s_pa_r) + maxsim_alpha_pa * score_3chunk_maxsim_stage1(views, r_items, arts, v3_cfg=cfg_ug, include_clap2_l=inc_c2l_pa, device=device)
+        s_pa_v = (1.0 - maxsim_alpha_pa) * zscore_rows(s_pa_v) + maxsim_alpha_pa * score_3chunk_maxsim_stage1(views, val_items_ug, arts, v3_cfg=cfg_ug, include_clap2_l=inc_c2l_pa, device=device)
 
     pl_pa = CallableRankerPlugin("ug1k_pure_audio_0pct_cf", lambda c: c["base_scores"])
     res_ug_pa = eval_bench_ug1k(
@@ -2305,8 +2924,11 @@ def evaluate_ug1k_inductive_w2a(
     bits_pa = compute_disjoint_bits_per_play(s_pa_v, val_pools_ug, val_targets_ug, s_pa_c, test_pools, test_targets, pop_prior=pop_ug)
 
     # --- 3. 100% Audio-Inductive 512-d AttentiveStatsCFProjector (Main, R6, 5-Fold OOF) ---
-    cf_inputs, cf_input_names, anchor_idx = get_cf_projector_audio_inputs(views)
-    cf_cache_p = (cache_dir / f"ug1k_ind_cf_{lb_regime}_s{seed}.npz") if cache_dir else None
+    cf_inputs, cf_input_names, anchor_idx = get_cf_projector_audio_inputs(
+        views, include_clap2_l=(eff_c2l_w > 0.0), include_cf_enc=(eff_cf_enc_w > 0.0)
+    )
+    opt_tag = f"{'_c2l' if eff_c2l_w > 0.0 else ''}{'_cfenc' if eff_cf_enc_w > 0.0 else ''}"
+    cf_cache_p = (cache_dir / f"ug1k_ind_cf_{lb_regime}_s{seed}{opt_tag}.npz") if cache_dir else None
     cf_bundle = train_inductive_cf_bundle(
         cf_inputs,
         anchor_idx,
@@ -2326,7 +2948,12 @@ def evaluate_ug1k_inductive_w2a(
         need_fold_embs=False,
     )
 
-    base_audio_keys = ("mu_s", "mu_m", "mert_s", "clap2_s")
+    base_audio_keys_list = ["mu_s", "mu_m", "mert_s", "clap2_s"]
+    if eff_c2l_w > 0.0:
+        base_audio_keys_list.append("clap2_l_s")
+    if eff_cf_enc_w > 0.0:
+        base_audio_keys_list.append("cf_enc_s")
+    base_audio_keys = tuple(base_audio_keys_list)
     prec_m = {k: fit_debiased_taste_precision(views[k], ext_w2_npz, max_users=25000, seed=seed) for k in base_audio_keys}
     prec_m["cf_s"] = fit_debiased_taste_precision(cf_bundle["cf_main_s"], ext_w2_npz, max_users=25000, seed=seed)
     prec_m["cf_m"] = fit_debiased_taste_precision(cf_bundle["cf_main_m"], ext_w2_npz, max_users=25000, seed=seed)
@@ -2353,26 +2980,43 @@ def evaluate_ug1k_inductive_w2a(
         bg_oof["cf_s"] = compute_exposure_background_gram(cf_bundle["cf_oof_s"], pop_ug, eta=0.45, allow_mask=allow_r6)
         bg_oof["cf_m"] = compute_exposure_background_gram(cf_bundle["cf_oof_m"], pop_ug, eta=0.45, allow_mask=allow_r6)
 
-    specs_m = make_p6g_stage1_specs(cf_bundle["cf_main_s"], cf_bundle["r_cf_main_s"], cf_bundle["cf_main_m"], cf_bundle["r_cf_main_m"], views, prec_m)
-    for sp in specs_m:
-        if sp.name in bg_m:
-            sp.bg_gram = bg_m[sp.name]
-    specs_r = make_p6g_stage1_specs(cf_bundle["cf_r6_s"], cf_bundle["r_cf_r6_s"], cf_bundle["cf_r6_m"], cf_bundle["r_cf_r6_m"], views, prec_r)
-    for sp in specs_r:
-        if sp.name in bg_r:
-            sp.bg_gram = bg_r[sp.name]
+    specs_m = make_stage1_specs_with_optional_heads(
+        cf_bundle["cf_main_s"], cf_bundle["r_cf_main_s"], cf_bundle["cf_main_m"], cf_bundle["r_cf_main_m"],
+        views, prec_m, bg_m, clap2_l_weight=eff_c2l_w, cf_enc_weight=eff_cf_enc_w,
+    )
+    specs_r = make_stage1_specs_with_optional_heads(
+        cf_bundle["cf_r6_s"], cf_bundle["r_cf_r6_s"], cf_bundle["cf_r6_m"], cf_bundle["r_cf_r6_m"],
+        views, prec_r, bg_r, clap2_l_weight=eff_c2l_w, cf_enc_weight=eff_cf_enc_w,
+    )
 
-    u_m = EigenRhythmUnifiedV3(specs_m, cfg_ug)
-    u_r = EigenRhythmUnifiedV3(specs_r, cfg_ug)
-    s1_t = combine_track_and_artist_coherence(*u_m.score_components(t_items, arts, compute_artist_coherence=True), arts, beta=0.35, tau=2.0, variance_preserve=True)
-    s1_c = combine_track_and_artist_coherence(*u_m.score_components(c_items, arts, compute_artist_coherence=True), arts, beta=0.35, tau=2.0, variance_preserve=True)
-    s1_r = combine_track_and_artist_coherence(*u_r.score_components(r_items, arts, compute_artist_coherence=True), arts, beta=0.35, tau=2.0, variance_preserve=True)
-    s1_v = combine_track_and_artist_coherence(*u_m.score_components(val_items_ug, arts, compute_artist_coherence=True), arts, beta=0.35, tau=2.0, variance_preserve=True)
+    u_m = EigenRhythmUnifiedV3(
+        specs_m,
+        cfg_ug,
+        device=device,
+        precomputed_loo_cache=dict(audio_loo_cache),
+        precomputed_loo_rhub_cache=dict(audio_loo_rhub_cache),
+    )
+    u_r = EigenRhythmUnifiedV3(
+        specs_r,
+        cfg_ug,
+        device=device,
+        precomputed_loo_cache=dict(audio_loo_cache),
+        precomputed_loo_rhub_cache=dict(audio_loo_rhub_cache),
+    )
+    s1_t_tr, s1_t_ar, w_s1_t = u_m.score_components(t_items, arts, compute_artist_coherence=True, return_W_dict=True)
+    s1_c_tr, s1_c_ar, w_s1_c = u_m.score_components(c_items, arts, compute_artist_coherence=True, return_W_dict=True)
+    s1_r_tr, s1_r_ar, w_s1_r = u_r.score_components(r_items, arts, compute_artist_coherence=True, return_W_dict=True)
+    s1_v_tr, s1_v_ar, _ = u_m.score_components(val_items_ug, arts, compute_artist_coherence=True, return_W_dict=True)
+    s1_t = combine_track_and_artist_coherence(s1_t_tr, s1_t_ar, arts, beta=0.35, tau=2.0, variance_preserve=True)
+    s1_c = combine_track_and_artist_coherence(s1_c_tr, s1_c_ar, arts, beta=0.35, tau=2.0, variance_preserve=True)
+    s1_r = combine_track_and_artist_coherence(s1_r_tr, s1_r_ar, arts, beta=0.35, tau=2.0, variance_preserve=True)
+    s1_v = combine_track_and_artist_coherence(s1_v_tr, s1_v_ar, arts, beta=0.35, tau=2.0, variance_preserve=True)
     if maxsim_alpha_s1 > 0.0:
-        s1_t = (1.0 - maxsim_alpha_s1) * zscore_rows(s1_t) + maxsim_alpha_s1 * score_3chunk_maxsim_stage1(views, t_items, arts, precs=prec_m, bg_grams=bg_m, v3_cfg=cfg_ug)
-        s1_c = (1.0 - maxsim_alpha_s1) * zscore_rows(s1_c) + maxsim_alpha_s1 * score_3chunk_maxsim_stage1(views, c_items, arts, precs=prec_m, bg_grams=bg_m, v3_cfg=cfg_ug)
-        s1_r = (1.0 - maxsim_alpha_s1) * zscore_rows(s1_r) + maxsim_alpha_s1 * score_3chunk_maxsim_stage1(views, r_items, arts, precs=prec_r, bg_grams=bg_r, v3_cfg=cfg_ug)
-        s1_v = (1.0 - maxsim_alpha_s1) * zscore_rows(s1_v) + maxsim_alpha_s1 * score_3chunk_maxsim_stage1(views, val_items_ug, arts, precs=prec_m, bg_grams=bg_m, v3_cfg=cfg_ug)
+        inc_c2l_ms = eff_c2l_w > 0.0
+        s1_t = (1.0 - maxsim_alpha_s1) * zscore_rows(s1_t) + maxsim_alpha_s1 * score_3chunk_maxsim_stage1(views, t_items, arts, precs=prec_m, bg_grams=bg_m, v3_cfg=cfg_ug, include_clap2_l=inc_c2l_ms, device=device)
+        s1_c = (1.0 - maxsim_alpha_s1) * zscore_rows(s1_c) + maxsim_alpha_s1 * score_3chunk_maxsim_stage1(views, c_items, arts, precs=prec_m, bg_grams=bg_m, v3_cfg=cfg_ug, include_clap2_l=inc_c2l_ms, device=device)
+        s1_r = (1.0 - maxsim_alpha_s1) * zscore_rows(s1_r) + maxsim_alpha_s1 * score_3chunk_maxsim_stage1(views, r_items, arts, precs=prec_r, bg_grams=bg_r, v3_cfg=cfg_ug, include_clap2_l=inc_c2l_ms, device=device)
+        s1_v = (1.0 - maxsim_alpha_s1) * zscore_rows(s1_v) + maxsim_alpha_s1 * score_3chunk_maxsim_stage1(views, val_items_ug, arts, precs=prec_m, bg_grams=bg_m, v3_cfg=cfg_ug, include_clap2_l=inc_c2l_ms, device=device)
 
     pl_s1 = CallableRankerPlugin("ug1k_stage1_inductive_512d", lambda c: c["base_scores"])
     res_ug_s1 = eval_bench_ug1k(
@@ -2387,6 +3031,12 @@ def evaluate_ug1k_inductive_w2a(
         "ext_cf_npz": str(ext_cf_npz),
         "transductive_z_tgt_used": False,
         "cf_input_views": cf_input_names,
+        "active_optional_heads": {
+            "include_clap2_l": bool(include_clap2_l),
+            "include_cf_enc": bool(include_cf_enc),
+            "eff_clap2_l_weight": eff_c2l_w,
+            "eff_cf_enc_weight": eff_cf_enc_w,
+        },
         "proj_dim": int(proj_dim),
         "n_pairs_main": cf_bundle["n_pairs_main"],
         "n_svd_main": cf_bundle["n_svd_main"],
@@ -2421,6 +3071,8 @@ def evaluate_ug1k_inductive_w2a(
             corpus,
             neutral,
             maxsim_alpha=maxsim_alpha_s1,
+            clap2_l_weight=eff_c2l_w,
+            cf_enc_weight=eff_cf_enc_w,
             device=device,
             seed=seed + 1330,
         )
@@ -2439,12 +3091,16 @@ def evaluate_ug1k_inductive_w2a(
         views_r6 = {**views, "cf_s": cf_bundle["cf_r6_s"], "r_cf_s": cf_bundle["r_cf_r6_s"], "cf_m": cf_bundle["cf_r6_m"], "r_cf_m": cf_bundle["r_cf_r6_m"]}
         views_oof = {**views, "cf_s": cf_bundle["cf_oof_s"], "r_cf_s": cf_bundle["r_cf_oof_s"], "cf_m": cf_bundle["cf_oof_m"], "r_cf_m": cf_bundle["r_cf_oof_m"]}
 
+        aux_main = _compute_stage2_catalog_aux(views_main, arts, device=device)
+        aux_r6 = _compute_stage2_catalog_aux(views_r6, arts, audio_aux=aux_main, device=device)
+        aux_oof = _compute_stage2_catalog_aux(views_oof, arts, audio_aux=aux_main, device=device)
+
         n_half = len(ug_tr_u) // 2
         X_u1, Y_u1, C_u1, A_u1, PA_u1, _ = _build_p6_stage2_chunked_clean(
-            ug_tr_u[:n_half], views_oof, prec_oof, bg_oof, arts, cfg_ug, top_k=top_k, maxsim_alpha=maxsim_alpha_s1, exclude_track_ids=held_r6_ug, chunk_size=700, device=device
+            ug_tr_u[:n_half], views_oof, prec_oof, bg_oof, arts, cfg_ug, top_k=top_k, maxsim_alpha=maxsim_alpha_s1, clap2_l_weight=eff_c2l_w, cf_enc_weight=eff_cf_enc_w, exclude_track_ids=held_r6_ug, chunk_size=700, device=device, catalog_aux=aux_oof, audio_loo_cache=audio_loo_cache, audio_loo_rhub_cache=audio_loo_rhub_cache
         )
         X_u2, Y_u2, C_u2, A_u2, PA_u2, _ = _build_p6_stage2_chunked_clean(
-            ug_tr_u[n_half:], views_main, prec_m, bg_m, arts, cfg_ug, top_k=top_k, maxsim_alpha=maxsim_alpha_s1, chunk_size=700, device=device
+            ug_tr_u[n_half:], views_main, prec_m, bg_m, arts, cfg_ug, top_k=top_k, maxsim_alpha=maxsim_alpha_s1, clap2_l_weight=eff_c2l_w, cf_enc_weight=eff_cf_enc_w, chunk_size=700, device=device, catalog_aux=aux_main, audio_loo_cache=audio_loo_cache, audio_loo_rhub_cache=audio_loo_rhub_cache
         )
         X_utr = np.concatenate([X_u1, X_u2], axis=0)
         Y_utr = np.concatenate([Y_u1, Y_u2], axis=0)
@@ -2455,24 +3111,28 @@ def evaluate_ug1k_inductive_w2a(
         gc.collect()
 
         X_uva, Y_uva, C_uva, A_uva, _, _ = _build_p6_stage2_chunked_clean(
-            ug_val_u, views_main, prec_m, bg_m, arts, cfg_ug, top_k=top_k, maxsim_alpha=maxsim_alpha_s1, chunk_size=700, device=device
+            ug_val_u, views_main, prec_m, bg_m, arts, cfg_ug, top_k=top_k, maxsim_alpha=maxsim_alpha_s1, clap2_l_weight=eff_c2l_w, cf_enc_weight=eff_cf_enc_w, chunk_size=700, device=device, catalog_aux=aux_main, audio_loo_cache=audio_loo_cache, audio_loo_rhub_cache=audio_loo_rhub_cache
         )
 
         # Strictly 100% OOF inductive CF for R6 Stage-2 (NEVER in-sample allow_r6!)
         X_utr_r, Y_utr_r, C_utr_r, A_utr_r, PA_utr_r, _ = _build_p6_stage2_chunked_clean(
-            ug_tr_u_r, views_oof, prec_oof, bg_oof, arts, cfg_ug, top_k=top_k, maxsim_alpha=maxsim_alpha_s1, exclude_track_ids=held_r6_ug, chunk_size=700, device=device
+            ug_tr_u_r, views_oof, prec_oof, bg_oof, arts, cfg_ug, top_k=top_k, maxsim_alpha=maxsim_alpha_s1, clap2_l_weight=eff_c2l_w, cf_enc_weight=eff_cf_enc_w, exclude_track_ids=held_r6_ug, chunk_size=700, device=device, catalog_aux=aux_oof, audio_loo_cache=audio_loo_cache, audio_loo_rhub_cache=audio_loo_rhub_cache
         )
         X_uva_r, Y_uva_r, C_uva_r, A_uva_r, _, _ = _build_p6_stage2_chunked_clean(
-            ug_val_u_r, views_oof, prec_oof, bg_oof, arts, cfg_ug, top_k=top_k, maxsim_alpha=maxsim_alpha_s1, exclude_track_ids=held_r6_ug, chunk_size=700, device=device
+            ug_val_u_r, views_oof, prec_oof, bg_oof, arts, cfg_ug, top_k=top_k, maxsim_alpha=maxsim_alpha_s1, clap2_l_weight=eff_c2l_w, cf_enc_weight=eff_cf_enc_w, exclude_track_ids=held_r6_ug, chunk_size=700, device=device, catalog_aux=aux_oof, audio_loo_cache=audio_loo_cache, audio_loo_rhub_cache=audio_loo_rhub_cache
         )
 
         c_t = np.asarray([fast_rank_subset(s1_t[i], np.arange(n_tracks), top_k=top_k) for i in range(len(t_items))], dtype=np.int64)
         c_c = np.asarray([fast_rank_subset(s1_c[i], test_pools[i], top_k=top_k) for i in range(len(c_items))], dtype=np.int64)
         c_r = np.asarray([fast_rank_subset(s1_r[i], corpus["held_r6_arr"], top_k=top_k) for i in range(len(r_items))], dtype=np.int64)
 
-        X_et, A_et, _ = _build_eval_stage2_feats(t_items, c_t, s1_t, views_main, prec_m, bg_m, arts, cfg_ug, device=device)
-        X_ec, A_ec, _ = _build_eval_stage2_feats(c_items, c_c, s1_c, views_main, prec_m, bg_m, arts, cfg_ug, device=device)
-        X_er, A_er, _ = _build_eval_stage2_feats(r_items, c_r, s1_r, views_r6, prec_r, bg_r, arts, cfg_ug, device=device)
+        def _pick_w5(wd: dict[str, np.ndarray]) -> dict[str, np.ndarray] | None:
+            p5 = {k: wd[k] for k in ("cf_s", "cf_m", "mu_s", "mert_s", "clap2_s") if k in wd}
+            return p5 if len(p5) == 5 else None
+
+        X_et, A_et, _ = _build_eval_stage2_feats(t_items, c_t, s1_t, views_main, prec_m, bg_m, arts, cfg_ug, device=device, precomputed_W=_pick_w5(w_s1_t), catalog_aux=aux_main)
+        X_ec, A_ec, _ = _build_eval_stage2_feats(c_items, c_c, s1_c, views_main, prec_m, bg_m, arts, cfg_ug, device=device, precomputed_W=_pick_w5(w_s1_c), catalog_aux=aux_main)
+        X_er, A_er, _ = _build_eval_stage2_feats(r_items, c_r, s1_r, views_r6, prec_r, bg_r, arts, cfg_ug, device=device, precomputed_W=_pick_w5(w_s1_r), catalog_aux=aux_r6)
 
         drop_cols = _strip_depth_correlated_cols(X_utr, C_utr, arts, (X_utr_r, X_uva, X_uva_r, X_et, X_ec, X_er), max_abs_corr=0.25)
         f_dim = int(X_utr.shape[-1])
@@ -2563,6 +3223,13 @@ def evaluate_ug1k_inductive_w2a(
         s2_t = splice_top_k_scores(s1_t, [c_t[i] for i in range(len(c_t))], et_ens, alpha=best_a_c)
         s2_c = splice_top_k_scores(s1_c, [c_c[i] for i in range(len(c_c))], ec_ens, alpha=best_a_c)
         s2_r = splice_top_k_scores(s1_r, [c_r[i] for i in range(len(c_r))], er_ens, alpha=alpha_r)
+        if save_scores_dir is not None:
+            Path(save_scores_dir).mkdir(parents=True, exist_ok=True)
+            np.savez(
+                Path(save_scores_dir) / f"ug1k_s2_{lb_regime}_scores.npz",
+                val=np.asarray(s2_val, dtype=np.float32),
+                test=np.asarray(s2_c, dtype=np.float32),
+            )
 
         pl_s2 = CallableRankerPlugin("ug1k_w2a_3model_oof_s2", lambda c: c["base_scores"])
         res_ug_s2 = eval_bench_ug1k(
@@ -2832,8 +3499,10 @@ __all__ = [
     "evaluate_ug1k_padding_fidelity",
     "fit_whiten_allow_only",
     "get_cf_projector_audio_inputs",
+    "make_stage1_specs_with_optional_heads",
     "run_random_noise_inductive_mutant_p6",
     "run_random_noise_inductive_mutant_ug1k",
+    "sample_ug1k_ext_users",
     "score_3chunk_maxsim_stage1",
     "train_inductive_cf_bundle",
 ]

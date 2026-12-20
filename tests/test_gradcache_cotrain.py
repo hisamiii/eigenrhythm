@@ -331,6 +331,13 @@ def _run_naive_single_graph_backward(
             use_bf16=False,
             amp_dev="cpu",
         )
+        from eigenrhythm.taste_xfmr.gradcache_cotrain import (
+            get_global_head_dims,
+            resolve_global_acoustic_head_order,
+        )
+
+        head_order = resolve_global_acoustic_head_order(taste_model.cfg, ref_audio_encoder)
+        head_dims = get_global_head_dims(ref_audio_encoder, head_order)
         with torch.no_grad():
             z_ref_tuple = ref_fwd(u_feats, u_scales, u_aux)
         z_ref_map = dict(zip(active_fields, z_ref_tuple, strict=True))
@@ -340,6 +347,7 @@ def _run_naive_single_graph_backward(
             torch.ones((n_valid,), dtype=torch.bool),
             total_valid_count=torch.tensor(float(n_valid)),
             include_cf=anchor_include_cf,
+            global_head_dims=head_dims,
         )
         total = total + float(anchor_weight) * anc
 
@@ -1290,3 +1298,991 @@ def test_gradcache_cli_help_preflight_and_2step_cpu_smoke(tmp_path: Path):
     assert enc_reloaded["stage"] == "cotrain_gradcache"
     raw_t = torch.load(out_dir / "tastexfmr_cotrain_best.pt", map_location="cpu", weights_only=False)
     assert not any("_cat_" in k for k in raw_t["model_state"].keys())
+
+
+# ---------------------------------------------------------------------------
+# 9. #622b Presets, Acoustic-Only Anchor Mutant, VRAM Budget & hist_len=128/256
+# ---------------------------------------------------------------------------
+
+
+def test_622b_presets_cli_override_and_no_hf_push() -> None:
+    """#622b presets match spec, allow explicit CLI overrides, and --no-hf-push disables HF uploads."""
+    import importlib.util
+
+    from eigenrhythm.taste_xfmr.gradcache_cotrain import (
+        GRADCACHE_COTRAIN_PRESETS,
+        estimate_gradcache_peak_vram_gib,
+    )
+
+    for pname, exp_hl in (("622b", 128), ("622b_h256", 256)):
+        p = GRADCACHE_COTRAIN_PRESETS[pname]
+        assert p["hist_len"] == exp_hl
+        assert 1200 <= p["steps"] <= 2000
+        assert p["encoder_lr"] == 2.0e-5
+        assert p["tastexfmr_lr"] == 5e-5
+        assert p["anchor_weight"] == 0.50
+        assert p["anchor_include_cf"] is False
+        assert p["clap2_l_chunk_consistency_weight"] == 0.50
+        assert p["cross_head_vicreg_cov_weight"] == 0.005
+        assert p["cross_head_vicreg_var_weight"] == 0.05
+        assert p["cf_koleo_weight"] == 0.10
+        assert p["cf_var_weight"] == 0.05
+        assert p["no_hf_push"] is True
+
+    script = Path(__file__).resolve().parents[1] / "scripts" / "train_gradcache_cotrain.py"
+    spec = importlib.util.spec_from_file_location("train_gradcache_cotrain", script)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+
+    base_argv = [
+        "--frontend-cache-dir", "/tmp/fe",
+        "--shard-dir", "/tmp/sh",
+        "--encoder-ckpt", "/tmp/e.pt",
+        "--tastexfmr-ckpt", "/tmp/t.pt",
+        "--output-dir", "/tmp/out",
+    ]
+    args_p = mod.parse_args(["--preset", "622b", *base_argv])
+    assert args_p.hist_len == 128
+    assert args_p.encoder_lr == 2.0e-5
+    assert args_p.tastexfmr_lr == 5e-5
+    assert args_p.anchor_weight == 0.50
+    assert args_p.anchor_include_cf is False
+    assert args_p.cross_head_vicreg_cov_weight == 0.005
+    assert args_p.no_hf_push is True
+
+    args_ov = mod.parse_args(["--preset", "622b_h256", "--encoder-lr", "1e-4", "--steps", "2000", *base_argv])
+    assert args_ov.hist_len == 256
+    assert args_ov.encoder_lr == 1e-4
+    assert args_ov.steps == 2000
+
+    # VRAM estimator monotonicity & A100-40GB ceiling sanity check
+    enc = _build_tiny_encoder_v2(seed=91, n_layers=3, dropout=0.0)
+    taste = _build_tiny_taste_model(seed=92, dropout=0.0, cf_dropout_prob=0.0)
+    v128 = estimate_gradcache_peak_vram_gib(enc, taste, u_static=1920, micro_bs=64, batch_size=16, hist_len=128, n_candidates=64)
+    v256 = estimate_gradcache_peak_vram_gib(enc, taste, u_static=2048, micro_bs=64, batch_size=16, hist_len=256, n_candidates=64)
+    assert v256["est_peak_vram_gib"] > v128["est_peak_vram_gib"] > 0.0
+    assert v256["est_peak_vram_gib"] < 36.0
+
+
+def test_acoustic_only_anchor_mutant_leaves_cf_head_free() -> None:
+    """With include_cf=False, ONLY cf_emb is unanchored while pure-acoustic stream_compact stays anchored."""
+    torch.manual_seed(93)
+    valid = torch.tensor([True, True, True, False], dtype=torch.bool)
+    n_valid = valid.sum().float()
+
+    cf_live = torch.randn(4, 16, requires_grad=True)
+    sc_live = torch.randn(4, 5, 6, 8, requires_grad=True)
+    ga_live = torch.randn(4, 24, requires_grad=True)
+    cf_ref = torch.randn(4, 16) * 50.0
+    sc_ref = sc_live.detach().clone()
+    ga_ref = ga_live.detach().clone()
+
+    # Identical acoustic (global_acoustic + stream_compact) + wildly mutated CF -> exact 0 loss & 0 cf grad
+    loss_ac_id = stage1_anchor_loss(
+        {"global_acoustic": ga_live, "cf_emb": cf_live, "stream_compact": sc_live},
+        {"global_acoustic": ga_ref, "cf_emb": cf_ref, "stream_compact": sc_ref},
+        valid,
+        total_valid_count=n_valid,
+        include_cf=False,
+    )
+    assert float(loss_ac_id.item()) == pytest.approx(0.0, abs=1e-6)
+    loss_ac_id.backward()
+    assert cf_live.grad is None
+
+    # Mutated pure-acoustic stream_compact MUST be anchored even with include_cf=False (cf_emb still free!)
+    cf_live_m = cf_live.detach().clone().requires_grad_(True)
+    sc_live_m = sc_live.detach().clone().requires_grad_(True)
+    ga_live_m = ga_live.detach().clone().requires_grad_(True)
+    sc_ref_m = torch.randn(4, 5, 6, 8) * 50.0
+    loss_ac_sc = stage1_anchor_loss(
+        {"global_acoustic": ga_live_m, "cf_emb": cf_live_m, "stream_compact": sc_live_m},
+        {"global_acoustic": ga_ref, "cf_emb": cf_ref, "stream_compact": sc_ref_m},
+        valid,
+        total_valid_count=n_valid,
+        include_cf=False,
+    )
+    assert float(loss_ac_sc.item()) > 0.05
+    loss_ac_sc.backward()
+    assert cf_live_m.grad is None
+    assert sc_live_m.grad is not None and float(sc_live_m.grad[:3].abs().sum().item()) > 0.0
+    assert float(sc_live_m.grad[3].abs().sum().item()) == 0.0
+
+    # Positive control: include_cf=True MUST produce positive loss and non-zero cf & stream_compact grads
+    cf_live2 = cf_live.detach().clone().requires_grad_(True)
+    sc_live2 = sc_live.detach().clone().requires_grad_(True)
+    ga_live2 = ga_live.detach().clone().requires_grad_(True)
+    loss_cf = stage1_anchor_loss(
+        {"global_acoustic": ga_live2, "cf_emb": cf_live2, "stream_compact": sc_live2},
+        {"global_acoustic": ga_ref, "cf_emb": cf_ref, "stream_compact": sc_ref_m},
+        valid,
+        total_valid_count=n_valid,
+        include_cf=True,
+    )
+    assert float(loss_cf.item()) > 0.05
+    loss_cf.backward()
+    assert cf_live2.grad is not None and float(cf_live2.grad[:3].abs().sum().item()) > 0.0
+    assert float(cf_live2.grad[3].abs().sum().item()) == 0.0
+    assert sc_live2.grad is not None and float(sc_live2.grad[:3].abs().sum().item()) > 0.0
+    assert float(sc_live2.grad[3].abs().sum().item()) == 0.0
+
+
+def test_aligned_frontend_store_submit_read_batch_no_deadlock(tmp_path: Path) -> None:
+    """Concurrent submit_read_batch calls with io_workers=2 must complete cleanly with zero nested-pool deadlock."""
+    n_tracks = 16
+    keys = [f"trk_{i:04d}" for i in range(n_tracks)]
+    feats_u8, lo_sc, aux_fp16 = _make_u8_frontend_tensors(n_tracks=n_tracks, n_frames=48, seed=101)
+    fe_dir = _write_disk_frontend_u8_cache(tmp_path / "fe_deadlock_test", keys, feats_u8, lo_sc, aux_fp16)
+
+    with AlignedFrontendStore([fe_dir], ordered_track_ids=keys, io_workers=2, pin_memory=False) as store:
+        idx_a = torch.arange(0, 12, dtype=torch.long)
+        idx_b = torch.arange(4, 16, dtype=torch.long)
+        fut_a = store.submit_read_batch(idx_a)
+        fut_b = store.submit_read_batch(idx_b)
+        fa, sa, aa = fut_a.result(timeout=5.0)
+        fb, sb, ab = fut_b.result(timeout=5.0)
+        assert torch.equal(fa, feats_u8[idx_a])
+        assert torch.equal(sa, lo_sc[idx_a])
+        assert torch.equal(aa, aux_fp16[idx_a])
+        assert torch.equal(fb, feats_u8[idx_b])
+        assert torch.equal(sb, lo_sc[idx_b])
+        assert torch.equal(ab, aux_fp16[idx_b])
+
+        # Also verify > io_workers concurrent submits (3 submits on io_workers=2)
+        idx_all = torch.arange(n_tracks, dtype=torch.long)
+        futs = [store.submit_read_batch(idx_all) for _ in range(3)]
+        for fut in futs:
+            f_t, s_t, a_t = fut.result(timeout=5.0)
+            assert torch.equal(f_t, feats_u8)
+            assert torch.equal(s_t, lo_sc)
+            assert torch.equal(a_t, aux_fp16)
+
+
+@pytest.mark.parametrize("hist_len", [128, 256])
+def test_622b_hist_len_128_and_256_cpu_dry_run(hist_len: int) -> None:
+    """Verify 1-step CPU GradCache dry-run succeeds cleanly at hist_len=128 and 256 with #622b weights."""
+    n_items = 20
+    enc = _build_tiny_encoder_v2(seed=95, n_layers=3, dropout=0.0)
+    taste = _build_tiny_taste_model(seed=96, dropout=0.0, cf_dropout_prob=0.0)
+    feats, scales, aux = _make_u8_frontend_tensors(n_tracks=n_items, n_frames=48, seed=97)
+    fe_store = InMemoryFrontendStore(feats, aux, scales)
+    cfg = GradCacheCoTrainConfig(
+        u_static=20,
+        micro_bs=4,
+        encoder_unfreeze_blocks=2,
+        encoder_lr=2.0e-5,
+        tastexfmr_lr=5e-5,
+        anchor_weight=0.50,
+        anchor_include_cf=False,
+        cross_head_vicreg_cov_weight=0.005,
+        cross_head_vicreg_var_weight=0.05,
+        cf_koleo_weight=0.10,
+        cf_var_weight=0.05,
+        use_bf16=False,
+        total_steps=1600,
+    )
+    ref_enc = copy.deepcopy(enc).eval()
+    trainer = GradCacheCoTrainer(
+        enc, taste, fe_store, cfg, device="cpu", ref_audio_encoder=ref_enc, configure_unfreezing=True, use_ema=False
+    )
+    from eigenrhythm.taste_xfmr.model import ImplicitEngagement
+
+    g = torch.Generator(device="cpu").manual_seed(98 + hist_len)
+    batch = {
+        "hist_item_idx": torch.randint(1, n_items, (2, hist_len), generator=g),
+        "hist_mask": torch.ones((2, hist_len), dtype=torch.bool),
+        "hist_engagement": ImplicitEngagement(
+            completion_ratio=torch.full((2, hist_len), 0.9),
+            play_count=torch.ones((2, hist_len)),
+            recency_sec=torch.full((2, hist_len), 100.0),
+            delta_prev_sec=torch.full((2, hist_len), 60.0),
+            session_boundary=torch.zeros((2, hist_len), dtype=torch.bool),
+        ),
+        "cand_item_idx": torch.randint(1, n_items, (2, 8), generator=g),
+        "cand_valid_mask": torch.ones((2, 8), dtype=torch.bool),
+        "pos_mask": torch.zeros((2, 8), dtype=torch.bool),
+    }
+    batch["pos_mask"][:, 0] = True
+    metrics = trainer.step(batch, step_optimizers=False, return_metrics=True)
+    import math
+    for k in ("loss_total", "loss_taste", "loss_anchor", "loss_vicreg_cov", "loss_vicreg_var", "loss_cf_koleo", "loss_cf_var"):
+        assert math.isfinite(float(metrics[k])), f"Non-finite {k}={metrics[k]}"
+    assert float(metrics["enc_grad_norm"]) > 0.0
+    assert float(metrics["taste_grad_norm"]) > 0.0
+
+
+# ---------------------------------------------------------------------------
+# 10. #622b MFU Push Optimizations (Parity & Adversarial Mutant Tests)
+# ---------------------------------------------------------------------------
+
+
+def test_frozen_prefix_cache_exact_grad_and_loss_parity_fp32() -> None:
+    """Cached frozen-prefix Pass 3 matches full recompute to <= 1e-5 across losses & ALL grads (incl. layer_weights & cf)."""
+    n_items = 16
+    feats, scales, aux = _make_u8_frontend_tensors(n_tracks=n_items, n_frames=48, seed=1201)
+    fe_store = InMemoryFrontendStore(feats, aux, scales)
+    enc_base = _build_tiny_encoder_v2(seed=1202, n_layers=4, dropout=0.0)
+    taste_base = _build_tiny_taste_model(seed=1203, dropout=0.0, cf_dropout_prob=0.0)
+    ref_enc = copy.deepcopy(enc_base).eval()
+    batch = _make_index_taste_batch(n_tracks=n_items, seed=1204)
+
+    common_kw = dict(
+        u_static=12,
+        micro_bs=4,
+        encoder_unfreeze_blocks=2,
+        anchor_weight=0.12,
+        anchor_include_cf=False,
+        cross_head_vicreg_cov_weight=0.08,
+        cross_head_vicreg_var_weight=0.05,
+        cf_koleo_weight=0.10,
+        cf_var_weight=0.05,
+        use_bf16=False,
+        encoder_eval_mode=True,
+    )
+    t_off = GradCacheCoTrainer(
+        copy.deepcopy(enc_base),
+        copy.deepcopy(taste_base),
+        fe_store,
+        GradCacheCoTrainConfig(cache_frozen_prefix="off", **common_kw),
+        device="cpu",
+        ref_audio_encoder=copy.deepcopy(ref_enc),
+        configure_unfreezing=True,
+        use_ema=False,
+    )
+    t_on = GradCacheCoTrainer(
+        copy.deepcopy(enc_base),
+        copy.deepcopy(taste_base),
+        fe_store,
+        GradCacheCoTrainConfig(cache_frozen_prefix="on", **common_kw),
+        device="cpu",
+        ref_audio_encoder=copy.deepcopy(ref_enc),
+        configure_unfreezing=True,
+        use_ema=False,
+    )
+    assert t_off.use_frozen_prefix_cache is False
+    assert t_on.use_frozen_prefix_cache is True
+
+    m_off = t_off.step(batch, step_optimizers=False, return_metrics=True, check_finite=True)
+    m_on = t_on.step(batch, step_optimizers=False, return_metrics=True, check_finite=True)
+
+    for k in ("loss_taste", "loss_anchor", "loss_aux", "loss_total"):
+        assert abs(float(m_off[k]) - float(m_on[k])) <= 1e-5, f"{k}: off={m_off[k]} on={m_on[k]}"
+
+    # Every single trainable parameter (including layer_weights.logits, layers[2..3], cf_branch) must match <= 1e-5
+    max_enc_diff = 0.0
+    lw_checked = 0
+    for (n1, p1), (n2, p2) in zip(
+        t_off.audio_encoder.named_parameters(), t_on.audio_encoder.named_parameters(), strict=True
+    ):
+        assert n1 == n2
+        assert p1.requires_grad == p2.requires_grad
+        if p1.requires_grad:
+            assert p1.grad is not None and p2.grad is not None, f"Missing grad on {n1}"
+            d = float((p1.grad - p2.grad).abs().max().item())
+            max_enc_diff = max(max_enc_diff, d)
+            if "layer_weights" in n1:
+                lw_checked += 1
+        else:
+            assert p1.grad is None and p2.grad is None
+    assert lw_checked > 0
+    assert max_enc_diff <= 1e-5, f"max_enc_diff={max_enc_diff}"
+
+    # Verify frozen_prefix_cache strictly lowers Pass-3 FLOPs and never affects model_flops
+    bd_off = t_off.estimate_step_flops_breakdown(batch_size=2, hist_len=4, n_candidates=4, seq_len=8)
+    bd_on = t_on.estimate_step_flops_breakdown(batch_size=2, hist_len=4, n_candidates=4, seq_len=8)
+    assert bd_on["frozen_recompute_flops"] == 0.0
+    assert bd_off["frozen_recompute_flops"] > 0.0
+    assert bd_on["total_hw_flops"] < bd_off["total_hw_flops"]
+    assert abs(bd_on["model_flops"] - bd_off["model_flops"]) <= 1.0
+
+
+def test_frozen_prefix_cache_mutants_fail_closed() -> None:
+    """Ineligible configs (eval_mode=False, unfreeze_blocks=0, drop_ratio>0) MUST fail closed on 'on'."""
+    from eigenrhythm.taste_xfmr.gradcache_cotrain import can_cache_frozen_prefix
+
+    enc = _build_tiny_encoder_v2(seed=1210, n_layers=3, dropout=0.0)
+    taste = _build_tiny_taste_model(seed=1211, dropout=0.0, cf_dropout_prob=0.0)
+    feats, scales, aux = _make_u8_frontend_tensors(n_tracks=8, n_frames=48, seed=1212)
+    fe_store = InMemoryFrontendStore(feats, aux, scales)
+
+    with pytest.raises(ValueError, match="encoder_eval_mode=False"):
+        GradCacheCoTrainer(
+            copy.deepcopy(enc),
+            copy.deepcopy(taste),
+            fe_store,
+            GradCacheCoTrainConfig(
+                u_static=8, micro_bs=4, encoder_unfreeze_blocks=1, encoder_eval_mode=False,
+                cache_frozen_prefix="on", anchor_weight=0.0, use_bf16=False,
+            ),
+            device="cpu",
+            use_ema=False,
+        )
+
+    with pytest.raises(ValueError, match="no_unfrozen_blocks"):
+        GradCacheCoTrainer(
+            copy.deepcopy(enc),
+            copy.deepcopy(taste),
+            fe_store,
+            GradCacheCoTrainConfig(
+                u_static=8, micro_bs=4, encoder_unfreeze_blocks=0,
+                cache_frozen_prefix="on", anchor_weight=0.0, use_bf16=False,
+            ),
+            device="cpu",
+            use_ema=False,
+        )
+
+    enc_drop = copy.deepcopy(enc)
+    enc_drop.drop_ratio = 0.25
+    can_ok, _s_idx, reason = can_cache_frozen_prefix(
+        enc_drop,
+        GradCacheCoTrainConfig(u_static=8, micro_bs=4, encoder_unfreeze_blocks=1, use_bf16=False),
+    )
+    assert not can_ok and reason == "drop_ratio>0"
+
+    # P1 mutant: unfrozen stem parameter must be rejected at init
+    enc_stem = copy.deepcopy(enc)
+    for p in enc_stem.parameters():
+        p.requires_grad = False
+    next(enc_stem.stem.parameters()).requires_grad = True
+    can_stem, _si_s, r_stem = can_cache_frozen_prefix(
+        enc_stem,
+        GradCacheCoTrainConfig(u_static=8, micro_bs=4, encoder_unfreeze_blocks=1, use_bf16=False),
+    )
+    assert not can_stem and r_stem == "stem_requires_grad"
+
+    # P1 mutant: unfrozen early_layers parameter must be rejected at init
+    from eigenrhythm.encoder_v2.model import EncoderV2Base, EncoderV2BaseConfig
+
+    early_cfg = EncoderV2BaseConfig(
+        tier="base",
+        d_model=64,
+        n_early_layers=1,
+        n_layers=3,
+        n_heads=4,
+        n_kv_heads=4,
+        ffn_dim=128,
+        early_ffn_dim=128,
+        conv_kernel=5,
+        stem_c2d=8,
+        stem_c_aux=16,
+        readout_heads=4,
+        temporal_k=2,
+        compact_dim=16,
+        mulan_dim=16,
+        clap2_dim=16,
+        mert_dim=16,
+        dynamics_dim=16,
+        cf_dim=16,
+        cf_adapter_layers=1,
+        cf_adapter_rank=8,
+        dropout=0.0,
+        drop_ratio=0.0,
+        with_teacher_heads=False,
+        with_acoustic_mrl_head=True,
+        acoustic_mrl_dim=16,
+        acoustic_mrl_dims=(8, 16),
+    )
+    enc_early = EncoderV2Base(early_cfg).eval()
+    for p in enc_early.parameters():
+        p.requires_grad = False
+    next(enc_early.early_layers.parameters()).requires_grad = True
+    can_early, _si_e, r_early = can_cache_frozen_prefix(
+        enc_early,
+        GradCacheCoTrainConfig(u_static=8, micro_bs=4, encoder_unfreeze_blocks=1, use_bf16=False),
+    )
+    assert not can_early and r_early == "early_layers_requires_grad"
+
+    # P1 mutant: post-init unfrozen layers[0] MUST fail closed in step() (never silent zero grads)
+    t_post = GradCacheCoTrainer(
+        copy.deepcopy(enc),
+        copy.deepcopy(taste),
+        fe_store,
+        GradCacheCoTrainConfig(
+            u_static=8, micro_bs=4, encoder_unfreeze_blocks=1,
+            cache_frozen_prefix="on", anchor_weight=0.0, use_bf16=False,
+        ),
+        device="cpu",
+        configure_unfreezing=True,
+        use_ema=False,
+    )
+    assert t_post.use_frozen_prefix_cache is True
+    batch = _make_index_taste_batch(n_tracks=8, seed=1215)
+    next(t_post.audio_encoder.layers[0].parameters()).requires_grad = True
+    with pytest.raises(RuntimeError, match="frozen-prefix cache invalidated post-init"):
+        t_post.step(batch, step_optimizers=False, return_metrics=True, check_finite=True)
+
+
+def test_sdpa_vs_diff_fused_math_parity_and_rocm_compile_guard(monkeypatch: pytest.MonkeyPatch) -> None:
+    """`sdpa` matches `diff_fused_math` to <= 1e-5 fp32, and ROCm/HIP NEVER triggers torch.compile."""
+    from eigenrhythm.taste_xfmr.gradcache_cotrain import (
+        _maybe_compile_encoder_mb,
+        configure_cuda_encoder_attn_impl,
+    )
+
+    enc_math = _build_tiny_encoder_v2(seed=1220, n_layers=3, dropout=0.0).eval()
+    enc_sdpa = copy.deepcopy(enc_math).eval()
+    configure_cuda_encoder_attn_impl(enc_math, "diff_fused_math", torch.device("cpu"))
+    configure_cuda_encoder_attn_impl(enc_sdpa, "sdpa", torch.device("cpu"))
+
+    g = torch.Generator(device="cpu").manual_seed(1221)
+    f_in = torch.randn(2, 240, 48, generator=g)
+    a_in = torch.randn(2, 48, 4, generator=g)
+    with torch.no_grad():
+        o_m = enc_math.forward_features(f_in, a_in, include_cf=True)
+        o_s = enc_sdpa.forward_features(f_in, a_in, include_cf=True)
+    for k in ("stream_compact", "mulan_emb", "clap2_emb", "mert_emb", "cf_emb", "dynamics_16"):
+        diff = float((o_m[k] - o_s[k]).abs().max().item())
+        assert diff <= 1e-5, f"sdpa vs diff_fused_math drift on {k}: {diff}"
+
+    # Mutant: simulate ROCm/HIP runtime -> torch.compile MUST NEVER be called
+    compile_calls = 0
+
+    def _boom_compile(mod, *args, **kwargs):
+        nonlocal compile_calls
+        compile_calls += 1
+        raise AssertionError("torch.compile MUST NOT run on ROCm/HIP!")
+
+    monkeypatch.setattr(torch.version, "hip", "6.2.0", raising=False)
+    monkeypatch.setattr(torch, "compile", _boom_compile)
+    dummy = torch.nn.Linear(4, 4)
+    out = _maybe_compile_encoder_mb(
+        dummy,
+        enable_compile=True,
+        compile_mode="default",
+        compile_backend=None,
+        device=torch.device("cuda"),
+    )
+    assert out is dummy and compile_calls == 0
+
+
+def test_honest_flop_accounting_and_foreach_grad_norm_parity() -> None:
+    """FLOP accounting fixes #622 v1 1.61x overcount; _foreach_norm matches naive L2 norm exactly."""
+    from eigenrhythm.encoder_v2.model import EncoderV2Base, EncoderV2BaseConfig
+    from eigenrhythm.taste_xfmr.gradcache_cotrain import (
+        _compute_grad_norm_no_clip,
+        estimate_cotrain_step_flops_breakdown,
+    )
+
+    e_cfg = EncoderV2BaseConfig.v231_w4_wide()
+    e_cfg.use_clap2_l_head = True
+    e_cfg.clap2_l_dim = 960
+    e_cfg.use_trajectory_delta = False
+
+    class _EncStub:
+        cfg = e_cfg
+
+    taste = _build_tiny_taste_model(seed=1230, dropout=0.0, cf_dropout_prob=0.0)
+    bd_v1 = estimate_cotrain_step_flops_breakdown(
+        _EncStub(),  # type: ignore[arg-type]
+        taste,
+        u_static=1280,
+        batch_size=16,
+        hist_len=64,
+        n_candidates=64,
+        seq_len=240,
+        n_pair_tracks=256,
+        unfreeze_blocks=2,
+        include_cf=True,
+        frozen_prefix_cached=False,
+    )
+    bd_cached = estimate_cotrain_step_flops_breakdown(
+        _EncStub(),  # type: ignore[arg-type]
+        taste,
+        u_static=1280,
+        batch_size=16,
+        hist_len=64,
+        n_candidates=64,
+        seq_len=240,
+        n_pair_tracks=256,
+        unfreeze_blocks=2,
+        include_cf=True,
+        frozen_prefix_cached=True,
+    )
+    # #622 v1 legacy claimed ~574.6 TF while real executed FLOPs were ~356.3 TF (~1.61x overcount)
+    ratio = bd_v1["legacy_step_flops"] / bd_v1["total_hw_flops"]
+    assert 1.55 <= ratio <= 1.70, f"unexpected legacy/honest ratio: {ratio}"
+    assert bd_cached["frozen_recompute_flops"] == 0.0
+    assert bd_cached["total_hw_flops"] < bd_v1["total_hw_flops"] * 0.72
+
+    # Full unfreeze (12/12) has zero frozen_recompute_flops and higher Pass-3 FLOPs than unfreeze=2
+    bd_full = estimate_cotrain_step_flops_breakdown(
+        _EncStub(),  # type: ignore[arg-type]
+        taste,
+        u_static=1280,
+        batch_size=16,
+        hist_len=64,
+        n_candidates=64,
+        seq_len=240,
+        n_pair_tracks=256,
+        unfreeze_blocks=12,
+        include_cf=True,
+        frozen_prefix_cached=False,
+    )
+    assert bd_full["frozen_recompute_flops"] == 0.0
+    assert bd_full["pass3_flops"] > bd_v1["pass3_flops"]
+
+    # _compute_grad_norm_no_clip parity vs naive float32 sum-of-squares
+    params = [torch.nn.Parameter(torch.randn(5, 7)) for _ in range(4)]
+    for i, p in enumerate(params):
+        if i != 2:
+            p.grad = torch.randn_like(p)
+    fast = _compute_grad_norm_no_clip(params, params[0])
+    naive = torch.sqrt(torch.stack([(p.grad.float() ** 2).sum() for p in params if p.grad is not None]).sum())
+    assert float((fast - naive).abs().item()) <= 1e-5
+    # Empty grad mutant -> exact 0.0
+    assert float(_compute_grad_norm_no_clip([torch.nn.Parameter(torch.randn(3))], params[0]).item()) == 0.0
+    _ = EncoderV2Base
+
+
+def test_prefetched_pair_parity_and_guard_deferred_prealloc_rollback() -> None:
+    """Prefetched clap2_l pair matches sync read_pair_batch; prealloc guard rolls back NaN without poisoning."""
+    from eigenrhythm.taste_xfmr.gradcache_cotrain import (
+        pack_unique_track_batch,
+        select_clap2_l_pair_slots,
+    )
+
+    n_items = 12
+    feats, scales, aux = _make_u8_frontend_tensors(n_tracks=n_items, n_frames=48, seed=1240)
+    fe_store = InMemoryFrontendStore(feats, aux, scales)
+    enc = _build_tiny_encoder_v2(seed=1241, n_layers=3, dropout=0.0)
+    taste = _build_tiny_taste_model(seed=1242, dropout=0.0, cf_dropout_prob=0.0)
+    batch = _make_index_taste_batch(n_tracks=n_items, seed=1243)
+
+    cfg = GradCacheCoTrainConfig(
+        u_static=8,
+        micro_bs=4,
+        encoder_unfreeze_blocks=1,
+        anchor_weight=0.0,
+        use_bf16=False,
+        nan_guard_before_step=True,
+        guard_deferred_prealloc=True,
+    )
+    trainer = GradCacheCoTrainer(enc, taste, fe_store, cfg, device="cpu", use_ema=True)
+    # Warm 1 clean step to populate optimizer state + EMA + preallocated guard buffers
+    trainer.step(batch, step_optimizers=True, return_metrics=True, check_finite=True)
+    trainer.step(batch, step_optimizers=True, return_metrics=False, check_finite=False)
+    assert len(trainer._guard_param_bufs) > 0
+    assert len(trainer._guard_opt_bufs) > 0
+    assert len(trainer._guard_ema_bufs) > 0
+
+    enc_before = {k: v.detach().clone() for k, v in trainer.audio_encoder.state_dict().items()}
+    taste_before = {k: v.detach().clone() for k, v in trainer.taste_model.state_dict().items()}
+    ema_before = {k: v.detach().clone() for k, v in trainer.enc_ema.shadow.items()}
+    param_buf_ids_before = {k: v.data_ptr() for k, v in trainer._guard_param_bufs.items()}
+
+    def _poison_gz(gz: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+        return {k: torch.full_like(v, float("nan")) for k, v in gz.items()}
+
+    res_bad = trainer.step(
+        batch,
+        step_optimizers=True,
+        return_metrics=False,
+        check_finite=False,
+        corrupt_gz_hook=_poison_gz,
+    )
+    assert bool(res_bad["_finite_ok_tensor"].item()) is False
+    # Buffers must be reused in-place (zero reallocation churn!)
+    assert {k: v.data_ptr() for k, v in trainer._guard_param_bufs.items()} == param_buf_ids_before
+    for k, prev in enc_before.items():
+        assert torch.equal(trainer.audio_encoder.state_dict()[k], prev), f"enc poisoned: {k}"
+    for k, prev in taste_before.items():
+        assert torch.equal(trainer.taste_model.state_dict()[k], prev), f"taste poisoned: {k}"
+    for k, prev in ema_before.items():
+        assert torch.equal(trainer.enc_ema.shadow[k], prev), f"enc_ema poisoned: {k}"
+
+    # Verify select_clap2_l_pair_slots rotates deterministically and stays strictly in bounds
+    packed = pack_unique_track_batch(
+        batch["hist_item_idx"], batch["cand_item_idx"], u_static=8, n_catalog_items=n_items
+    )
+    s0, t0, a0 = select_clap2_l_pair_slots(packed, k_pair=4, global_step=0)
+    s1, _t1, a1 = select_clap2_l_pair_slots(packed, k_pair=4, global_step=1)
+    assert s0.shape == (4,) and t0.shape == (4,) and a0.shape == (4,)
+    assert int(s0.min()) >= 0 and int(s0.max()) < 8
+    assert not np.array_equal(s0, s1) or int(packed.valid_unique_mask.sum().item()) <= 4
+    assert a1.dtype == np.bool_
+
+
+def test_vram_estimator_prefix_cache_and_guard_buf_monotonicity() -> None:
+    """VRAM estimate increases honestly with cache_frozen_prefix and guard_deferred_prealloc."""
+    from eigenrhythm.taste_xfmr.gradcache_cotrain import estimate_gradcache_peak_vram_gib
+
+    enc = _build_tiny_encoder_v2(seed=1250, n_layers=4, dropout=0.0)
+    taste = _build_tiny_taste_model(seed=1251, dropout=0.0, cf_dropout_prob=0.0)
+    v_base = estimate_gradcache_peak_vram_gib(
+        enc, taste, u_static=1280, micro_bs=64, batch_size=16, hist_len=128, n_candidates=64, unfreeze_blocks=2
+    )
+    v_pref = estimate_gradcache_peak_vram_gib(
+        enc, taste, u_static=1280, micro_bs=64, batch_size=16, hist_len=128, n_candidates=64,
+        unfreeze_blocks=2, cache_frozen_prefix=True, guard_deferred_prealloc=True, seq_len=240,
+    )
+    assert v_pref["frozen_prefix_cache_gib"] > v_base["frozen_prefix_cache_gib"] == 0.0
+    assert v_pref["guard_buf_gib"] > v_base["guard_buf_gib"] == 0.0
+    assert v_pref["est_peak_vram_gib"] > v_base["est_peak_vram_gib"]
+
+
+def test_pinned_ring_dma_event_fence_waits_before_reuse(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P0 (#692): wrapped pinned ring slot MUST wait on its previous H2D event before os.pread."""
+    from typing import Any
+
+    from eigenrhythm.taste_xfmr.gradcache_cotrain import AlignedFrontendStore
+
+    n_items, c, t_f, aux_d = 8, 240, 24, 4
+    feats_u8, lo_sc, aux_fp16 = _make_u8_frontend_tensors(n_tracks=n_items, n_frames=t_f, seed=1260)
+    keys = [f"trk_{i}" for i in range(n_items)]
+    (tmp_path / "frontend_meta.json").write_text(
+        json.dumps(
+            {
+                "n_channels": c,
+                "n_frames": t_f,
+                "aux_dim": aux_d,
+                "dtype": "uint8_per_channel",
+                "scales_dtype": "float32",
+                "keys": keys,
+            }
+        ),
+        encoding="utf-8",
+    )
+    feats_u8.numpy().tofile(tmp_path / "frontend_feats_u8.bin")
+    lo_sc.numpy().tofile(tmp_path / "frontend_scales_f32.bin")
+    aux_fp16.numpy().tofile(tmp_path / "frontend_aux_fp16.bin")
+
+    trace: list[str] = []
+    events: list[_FakeEvent] = []
+
+    class _FakeEvent:
+        def __init__(self, idx: int) -> None:
+            self.idx = idx
+            self.recorded = 0
+            self.synced = 0
+            self.done = True
+
+        def record(self, stream: Any = None) -> None:
+            self.recorded += 1
+            self.done = False
+            trace.append(f"record_{self.idx}")
+
+        def query(self) -> bool:
+            trace.append(f"query_{self.idx}_{self.done}")
+            return self.done
+
+        def synchronize(self) -> None:
+            self.synced += 1
+            self.done = True
+            trace.append(f"sync_{self.idx}")
+
+    def _make_ev() -> _FakeEvent:
+        ev = _FakeEvent(len(events))
+        events.append(ev)
+        return ev
+
+    real_empty = torch.empty
+
+    def _empty_no_pin(*args: Any, **kwargs: Any) -> torch.Tensor:
+        kwargs.pop("pin_memory", None)
+        return real_empty(*args, **kwargs)
+
+    monkeypatch.setattr(torch, "empty", _empty_no_pin)
+
+    with AlignedFrontendStore([tmp_path], io_workers=1, pin_memory=False, max_pinned_slots=2) as store:
+        # Activate pinned ring with mock CUDA events on CPU
+        store.pin_memory = True
+        store._pin_event_factory = _make_ev
+        orig_read = store._readers[0].read_slot_into
+
+        def _traced_read(*args: Any, **kwargs: Any) -> None:
+            trace.append("pread")
+            return orig_read(*args, **kwargs)
+
+        monkeypatch.setattr(store._readers[0], "read_slot_into", _traced_read)
+
+        # untracked tensor must return False
+        assert store.record_pinned_h2d_done(torch.zeros((4,))) is False
+
+        idx = torch.arange(4, dtype=torch.long)
+        # Slot 0 -> H2D recorded (still in flight: done=False)
+        f0, _s0, _a0 = store.submit_read_batch(idx).result(timeout=5.0)
+        assert store.record_pinned_h2d_done(f0) is True
+        # Slot 1 -> H2D recorded
+        f1, _s1, _a1 = store.submit_read_batch(idx).result(timeout=5.0)
+        assert store.record_pinned_h2d_done(f1) is True
+        assert len(events) == 2 and events[0].recorded == 1 and events[1].recorded == 1
+
+        # Wraparound to slot 0 while ev0 is still in flight: sync_0 MUST precede next pread!
+        trace.clear()
+        f2, _s2, _a2 = store.submit_read_batch(idx).result(timeout=5.0)
+        assert int(f2.data_ptr()) == int(f0.data_ptr())
+        assert events[0].synced == 1
+        assert trace.index("sync_0") < trace.index("pread"), f"DMA race! trace={trace}"
+
+        # When ev1 already completed (done=True), query returns True and synchronize is skipped
+        events[1].done = True
+        trace.clear()
+        f3, _s3, _a3 = store.submit_read_batch(idx).result(timeout=5.0)
+        assert int(f3.data_ptr()) == int(f1.data_ptr())
+        assert events[1].synced == 0
+        assert "query_1_True" in trace
+
+
+def test_p2_flop_teacher_heads_consistency_and_ema_guard_meta_skip() -> None:
+    """P2 (#692): fwd_cf must not depend on with_teacher_heads; EMA guard skips meta safely."""
+    from eigenrhythm.encoder_v2.model import EncoderV2BaseConfig
+    from eigenrhythm.taste_xfmr.gradcache_cotrain import estimate_cotrain_step_flops_breakdown
+
+    e_on = EncoderV2BaseConfig.v231_w4_wide()
+    e_on.use_clap2_l_head = True
+    e_on.clap2_l_dim = 960
+    e_on.with_teacher_heads = True
+
+    e_off = copy.deepcopy(e_on)
+    e_off.with_teacher_heads = False
+
+    class _Stub:
+        def __init__(self, c: EncoderV2BaseConfig) -> None:
+            self.cfg = c
+
+    taste = _build_tiny_taste_model(seed=1270, dropout=0.0, cf_dropout_prob=0.0)
+    bd_on = estimate_cotrain_step_flops_breakdown(
+        _Stub(e_on), taste, u_static=1280, batch_size=16, hist_len=128, n_candidates=64,
+        seq_len=240, n_pair_tracks=256, unfreeze_blocks=2, include_cf=True, frozen_prefix_cached=True,
+    )
+    bd_off = estimate_cotrain_step_flops_breakdown(
+        _Stub(e_off), taste, u_static=1280, batch_size=16, hist_len=128, n_candidates=64,
+        seq_len=240, n_pair_tracks=256, unfreeze_blocks=2, include_cf=True, frozen_prefix_cached=True,
+    )
+    assert bd_on["fwd_cf_flops"] > 0.0
+    assert bd_on["fwd_cf_flops"] == bd_off["fwd_cf_flops"]
+    assert bd_on["total_hw_flops"] == bd_off["total_hw_flops"]
+    assert bd_on["model_flops"] == bd_off["model_flops"]
+
+    # EMA guard skips meta sentinel safely while rolling back real EMA shadows on NaN
+    enc = _build_tiny_encoder_v2(seed=1271, n_layers=3, dropout=0.0)
+    feats, scales, aux = _make_u8_frontend_tensors(n_tracks=8, n_frames=48, seed=1272)
+    store = InMemoryFrontendStore(feats, aux, scales)
+    trainer = GradCacheCoTrainer(
+        enc,
+        copy.deepcopy(taste),
+        store,
+        GradCacheCoTrainConfig(
+            u_static=8, micro_bs=4, encoder_unfreeze_blocks=1,
+            anchor_weight=0.0, use_bf16=False, nan_guard_before_step=True, guard_deferred_prealloc=True,
+        ),
+        device="cpu",
+        use_ema=True,
+    )
+    batch = _make_index_taste_batch(n_tracks=8, seed=1273)
+    trainer.step(batch, step_optimizers=True, return_metrics=True, check_finite=True)
+    assert trainer.enc_ema is not None
+    trainer.enc_ema.shadow["__meta_sentinel"] = torch.tensor(1.0, device="meta")
+    ema_before = {k: v.detach().clone() for k, v in trainer.enc_ema.shadow.items() if not v.is_meta}
+
+    res = trainer.step(
+        batch,
+        step_optimizers=True,
+        return_metrics=False,
+        check_finite=False,
+        corrupt_gz_hook=lambda gz: {k: torch.full_like(v, float("nan")) for k, v in gz.items()},
+    )
+    assert bool(res["_finite_ok_tensor"].item()) is False
+    assert trainer.enc_ema.shadow["__meta_sentinel"].is_meta
+    for k, prev in ema_before.items():
+        assert torch.equal(trainer.enc_ema.shadow[k], prev), f"EMA poisoned on {k}"
+
+
+
+
+def test_vicreg_cone_collapse_and_orthogonal_mutants() -> None:
+    """Adversarial mutant checks proving cone collapse & rank collapse strictly INCREASE VICReg loss."""
+    from eigenrhythm.encoder_v2.distill import compute_cross_head_vicreg_loss
+
+    torch.manual_seed(2026)
+    n_valid, n_pad, d_h = 128, 16, 32
+    x_iso = torch.nn.functional.normalize(torch.randn(n_valid, d_h), dim=-1)
+    pad = torch.randn(n_pad, d_h) * 100.0
+    x_full = torch.cat([x_iso, pad], dim=0)
+    vm = torch.cat([torch.ones(n_valid, dtype=torch.bool), torch.zeros(n_pad, dtype=torch.bool)])
+    rand_dir = torch.nn.functional.normalize(torch.randn(1, d_h), dim=-1)
+
+    cov_base, var_base = compute_cross_head_vicreg_loss([("h0", x_full, vm)], cov_weight=1.0, var_weight=1.0)
+    tot_base = float((cov_base + var_base).item())
+
+    # 1. Mean-shift cone-collapse mutants (+0.5 and +1.5 rand_dir) MUST strictly increase BOTH
+    #    l_cov alone AND total VICReg loss (previously dropped -35.4% and -90.4%!).
+    prev_cov = float(cov_base.item())
+    prev_tot = tot_base
+    for alpha in (0.5, 1.5, 5.0):
+        x_shift = torch.cat([torch.nn.functional.normalize(x_iso + alpha * rand_dir, dim=-1), pad], dim=0)
+        cov_s, var_s = compute_cross_head_vicreg_loss([("h0", x_shift, vm)], cov_weight=1.0, var_weight=1.0)
+        tot_s = float((cov_s + var_s).item())
+        assert float(cov_s.item()) > prev_cov, f"cone mutant alpha={alpha} decreased l_cov: {cov_s} <= {prev_cov}"
+        assert tot_s > prev_tot, f"cone mutant alpha={alpha} decreased total loss: {tot_s} <= {prev_tot}"
+        prev_cov = float(cov_s.item())
+        prev_tot = tot_s
+
+    # 2. Constant-vector collapse MUST strictly exceed isotropic baseline on both l_cov and total.
+    x_const = torch.cat([rand_dir.expand(n_valid, d_h), pad], dim=0)
+    cov_c, var_c = compute_cross_head_vicreg_loss([("h0", x_const, vm)], cov_weight=1.0, var_weight=1.0)
+    assert float(cov_c.item()) >= 0.99
+    assert float((cov_c + var_c).item()) > 5.0 * tot_base
+
+    # 3. Zero-mean orthogonal rank-2 collapse MUST be heavily penalized by total VICReg loss.
+    x_r2 = torch.zeros(n_valid, d_h)
+    x_r2[0::4, 0] = 1.0
+    x_r2[1::4, 0] = -1.0
+    x_r2[2::4, 1] = 1.0
+    x_r2[3::4, 1] = -1.0
+    x_r2_full = torch.cat([x_r2, pad], dim=0)
+    cov_r2, var_r2 = compute_cross_head_vicreg_loss([("h0", x_r2_full, vm)], cov_weight=1.0, var_weight=1.0)
+    assert float(var_r2.item()) > 0.90
+    assert float((cov_r2 + var_r2).item()) > 3.0 * tot_base
+
+    # 4. Padded-slot exact zero gradient + NaN propagation + fail-closed invalid args.
+    x_leaf = x_full.clone().detach().requires_grad_(True)
+    cov_g, var_g = compute_cross_head_vicreg_loss([("h0", x_leaf, vm)], cov_weight=1.0, var_weight=1.0)
+    (cov_g + var_g).backward()
+    assert x_leaf.grad is not None
+    assert float(x_leaf.grad[:n_valid].norm().item()) > 0.0
+    assert float(x_leaf.grad[n_valid:].abs().max().item()) == 0.0
+
+    x_nan = x_full.clone()
+    x_nan[0, 0] = float("nan")
+    cov_n, var_n = compute_cross_head_vicreg_loss([("h0", x_nan, vm)], cov_weight=1.0, var_weight=1.0)
+    assert not torch.isfinite(cov_n) and not torch.isfinite(var_n)
+
+    with pytest.raises(ValueError, match="corr_eps"):
+        compute_cross_head_vicreg_loss([("h0", x_full, vm)], corr_eps=0.0)
+    with pytest.raises(ValueError, match="mean_norm_weight"):
+        compute_cross_head_vicreg_loss([("h0", x_full, vm)], mean_norm_weight=-0.1)
+
+
+def test_stage1_anchor_per_head_and_stream_invariants() -> None:
+    """Adversarial mutant checks for #622b loss-audit findings on `stage1_anchor_loss`."""
+    torch.manual_seed(7)
+    vm = torch.tensor([True, True, True, False])
+    total_v = torch.tensor(3.0)
+
+    # 1. `stream_compact` MUST remain anchored when `include_cf=False` (acoustic, not CF).
+    sc_ref = torch.nn.functional.normalize(torch.randn(4, 5, 6, 16), dim=-1)
+    sc_loss = stage1_anchor_loss(
+        {"stream_compact": -sc_ref.clone()},
+        {"stream_compact": sc_ref},
+        vm,
+        total_valid_count=total_v,
+        include_cf=False,
+    )
+    assert float(sc_loss.item()) == pytest.approx(2.0, abs=1e-5)
+
+    # 2. Per-head `global_head_dims` catches single-head rotation strongly, stays 0 at identity,
+    #    ignores padded-slot corruption, and preserves exact micro-batch invariance.
+    dims = (8, 8, 8, 16)
+    d_tot = sum(dims)
+    ga_ref = torch.cat([torch.nn.functional.normalize(torch.randn(4, d), dim=-1) for d in dims], dim=-1)
+    ga_id = ga_ref.clone()
+    ga_id[3] = ga_id[3] + 50.0
+    assert float(
+        stage1_anchor_loss(
+            {"global_acoustic": ga_id},
+            {"global_acoustic": ga_ref},
+            vm,
+            total_valid_count=total_v,
+            global_head_dims=dims,
+        ).item()
+    ) == pytest.approx(0.0, abs=1e-6)
+
+    ga_mut = ga_ref.clone()
+    h2 = ga_ref[:, 16:24]
+    h2_orth = torch.roll(h2, shifts=1, dims=-1)
+    h2_orth[:, 0] = -h2_orth[:, 0]
+    ga_mut[:, 16:24] = torch.nn.functional.normalize(h2_orth, dim=-1)
+
+    ga_ref_scaled = ga_ref.clone()
+    ga_mut_scaled = ga_mut.clone()
+    ga_ref_scaled[:, :8] *= 10.0
+    ga_mut_scaled[:, :8] *= 10.0
+    l_concat_scaled = stage1_anchor_loss(
+        {"global_acoustic": ga_mut_scaled},
+        {"global_acoustic": ga_ref_scaled},
+        vm,
+        total_valid_count=total_v,
+    )
+    l_per_head_scaled = stage1_anchor_loss(
+        {"global_acoustic": ga_mut_scaled},
+        {"global_acoustic": ga_ref_scaled},
+        vm,
+        total_valid_count=total_v,
+        global_head_dims=dims,
+    )
+    assert float(l_per_head_scaled.item()) > 20.0 * float(l_concat_scaled.item())
+
+    l_mb = stage1_anchor_loss(
+        {"global_acoustic": ga_mut[:2]},
+        {"global_acoustic": ga_ref[:2]},
+        vm[:2],
+        total_valid_count=total_v,
+        global_head_dims=dims,
+    ) + stage1_anchor_loss(
+        {"global_acoustic": ga_mut[2:]},
+        {"global_acoustic": ga_ref[2:]},
+        vm[2:],
+        total_valid_count=total_v,
+        global_head_dims=dims,
+    )
+    l_per_head = stage1_anchor_loss(
+        {"global_acoustic": ga_mut},
+        {"global_acoustic": ga_ref},
+        vm,
+        total_valid_count=total_v,
+        global_head_dims=dims,
+    )
+    assert float(l_mb.item()) == pytest.approx(float(l_per_head.item()), abs=1e-6)
+
+    ga_leaf = ga_mut.clone().detach().requires_grad_(True)
+    l_ph_grad = stage1_anchor_loss(
+        {"global_acoustic": ga_leaf},
+        {"global_acoustic": ga_ref},
+        vm,
+        total_valid_count=total_v,
+        global_head_dims=dims,
+    )
+    l_ph_grad.backward()
+    assert ga_leaf.grad is not None
+    assert float(ga_leaf.grad[:3, 16:24].norm()) > 0.0
+    assert float(ga_leaf.grad[3].abs().max()) == 0.0
+
+    with pytest.raises(ValueError, match="sum to global_acoustic dim"):
+        stage1_anchor_loss(
+            {"global_acoustic": ga_mut},
+            {"global_acoustic": ga_ref},
+            vm,
+            total_valid_count=total_v,
+            global_head_dims=(8, 8, 8),
+        )
+    with pytest.raises(ValueError, match="positive"):
+        stage1_anchor_loss(
+            {"global_acoustic": ga_mut},
+            {"global_acoustic": ga_ref},
+            vm,
+            total_valid_count=total_v,
+            global_head_dims=(0, d_tot),
+        )
+    with pytest.raises(ValueError, match="shape mismatch"):
+        stage1_anchor_loss(
+            {"global_acoustic": ga_mut[:, :d_tot]},
+            {"global_acoustic": ga_ref[:, : d_tot - 1]},
+            vm,
+            total_valid_count=total_v,
+            global_head_dims=dims,
+        )
+
+    ga_nan = ga_ref.clone()
+    ga_nan[0, 0] = float("nan")
+    l_nan = stage1_anchor_loss(
+        {"global_acoustic": ga_nan},
+        {"global_acoustic": ga_ref},
+        vm,
+        total_valid_count=total_v,
+        global_head_dims=dims,
+    )
+    assert not torch.isfinite(l_nan)

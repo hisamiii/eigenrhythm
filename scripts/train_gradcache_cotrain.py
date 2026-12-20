@@ -30,8 +30,11 @@ import copy
 import json
 import logging
 import math
+import os
 import random
+import sys
 import time
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -41,21 +44,407 @@ import torch
 
 from eigenrhythm.device import is_tpu_device, is_xla_device, resolve_torch_device
 from eigenrhythm.taste_xfmr.gradcache_cotrain import (
+    GRADCACHE_COTRAIN_PRESETS,
     AlignedFrontendStore,
     GradCacheCoTrainConfig,
     GradCacheCoTrainer,
     assert_no_catalog_buffer_leakage,
+    enable_cuda_tf32_if_nvidia,
+    estimate_gradcache_peak_vram_gib,
     load_models_for_cotrain,
     load_ordered_track_ids_from_manifest,
+    pack_unique_track_batch,
     save_cotrain_checkpoints,
+    select_clap2_l_pair_slots,
 )
+from eigenrhythm.taste_xfmr.model import ImplicitEngagement
 from eigenrhythm.taste_xfmr.train import (
+    GPU_PEAK_BF16_TFLOPS,
     CatalogAudioStore,
     TasteLossConfig,
+    _resolve_accelerator_name,
     build_taste_dataloaders,
+    get_gpu_peak_bf16_tflops,
+    push_checkpoint_to_hf,
 )
 
 log = logging.getLogger("train_gradcache_cotrain")
+
+_GIB = float(1024 ** 3)
+
+
+def validate_unit_norm_finite_array(
+    arr: np.ndarray,
+    *,
+    label: str,
+    atol: float = 0.05,
+    chunk_rows: int = 16384,
+) -> tuple[float, float]:
+    """Fail-closed check verifying `arr` is 2D, 100% finite, and unit-normalized (within `atol`)."""
+    if arr.ndim != 2 or arr.shape[0] == 0 or arr.shape[1] == 0:
+        raise ValueError(f"{label} must be non-empty 2D array, got shape {arr.shape}")
+    min_n = math.inf
+    max_n = 0.0
+    n_rows = int(arr.shape[0])
+    step = max(1, int(chunk_rows))
+    for off in range(0, n_rows, step):
+        ch = np.asarray(arr[off : off + step], dtype=np.float32)
+        if not bool(np.isfinite(ch).all()):
+            raise ValueError(f"Fail-closed: {label} contains NaN/Inf in rows [{off}:{off + ch.shape[0]})")
+        norms = np.linalg.norm(ch, axis=-1)
+        c_min = float(norms.min())
+        c_max = float(norms.max())
+        min_n = min(min_n, c_min)
+        max_n = max(max_n, c_max)
+        if c_min < 1.0 - float(atol) or c_max > 1.0 + float(atol):
+            raise ValueError(
+                f"Fail-closed: {label} failed unit-norm check (tol={atol}) in rows "
+                f"[{off}:{off + ch.shape[0]}): min_norm={c_min:.6f}, max_norm={c_max:.6f}"
+            )
+    return min_n, max_n
+
+
+def check_hf_storage_budget(
+    hf_repo: str,
+    *,
+    max_gib: float = 90.0,
+    extra_bytes: int = 0,
+    api: Any | None = None,
+) -> float:
+    """Fail-closed read-only check keeping HF dataset repo usage strictly under `max_gib`."""
+    if api is None:
+        token = os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN")
+        if not token:
+            return 0.0
+        from huggingface_hub import HfApi
+
+        api = HfApi(token=token)
+    used_bytes = 0
+    for entry in api.list_repo_tree(repo_id=str(hf_repo), repo_type="dataset", recursive=True):
+        sz = getattr(entry, "size", None)
+        if sz is not None:
+            used_bytes += int(sz)
+    proj_gib = float(used_bytes + max(0, int(extra_bytes))) / _GIB
+    if proj_gib >= float(max_gib):
+        raise RuntimeError(
+            f"Fail-closed HF storage guard: {hf_repo} projected usage {proj_gib:.2f} GiB "
+            f">= max_hf_storage_gib={float(max_gib):.2f} GiB (aborting upload without deleting anything)"
+        )
+    return proj_gib
+
+
+class Causal22kCSRBatchSampler:
+    """Index-only `GradCache` batch sampler over `lb_causal22k_csr_v1` shards (single source of truth).
+
+    Reuses `Causal22kDataset` from `scripts/train_tastexfmr_causal22k.py` so leakage checks,
+    artist-balanced sampling, and unseen-artist target scrubbing stay 100% shared.
+    """
+
+    def __init__(
+        self,
+        shard_dir: str | Path,
+        *,
+        n_catalog_items: int,
+        batch_size: int,
+        hist_len: int = 64,
+        n_candidates: int = 64,
+        min_pos: int = 3,
+        seed: int = 42,
+        inv_sqrt_power: float = 0.5,
+    ):
+        scripts_dir = str(Path(__file__).resolve().parent)
+        if scripts_dir not in sys.path:
+            sys.path.insert(0, scripts_dir)
+        from train_tastexfmr_causal22k import Causal22kDataset
+
+        self.ds = Causal22kDataset(
+            Path(shard_dir),
+            int(n_catalog_items),
+            hist_len=int(hist_len),
+            min_pos=int(min_pos),
+            inv_sqrt_power=float(inv_sqrt_power),
+            eval_n_neg=0,
+            max_val_users=0,
+            seed=int(seed),
+        )
+        self.manifest: dict[str, Any] = self.ds.manifest
+        self.batch_size = int(batch_size)
+        self.hist_len = int(hist_len)
+        self.n_candidates = int(n_candidates)
+        if self.n_candidates < 2:
+            raise ValueError(f"n_candidates must be >= 2 for lb_causal22k_csr_v1, got {n_candidates}")
+        if self.batch_size > len(self.ds.train_users):
+            raise ValueError(
+                f"batch_size={self.batch_size} > train_users={len(self.ds.train_users)} in {shard_dir}"
+            )
+        self.rng = np.random.default_rng(int(seed))
+
+        # Build item -> artist_id lookup from CSR events so negatives exclude target artist
+        self._item_to_art = np.full((int(n_catalog_items),), -1, dtype=np.int64)
+        self._item_to_art[self.ds.item_idx] = self.ds.artist_id
+        self._pool = self.ds.train_catalog_pool
+        self._pool_len = int(self._pool.size)
+        if self._pool_len < self.n_candidates:
+            raise ValueError(
+                f"train_catalog_pool size={self._pool_len} < n_candidates={self.n_candidates}"
+            )
+
+    def __len__(self) -> int:
+        return int(len(self.ds.train_users))
+
+    def next_batch(self) -> dict[str, Any]:
+        raw = self.ds.sample_batch_np(
+            self.rng,
+            self.batch_size,
+            k_causal=1,
+            balanced_users=True,
+            balanced_positions=True,
+            n_extra_negs=0,
+        )
+        B = self.batch_size
+        C = self.n_candidates
+        h_idx = raw["h_idx"].copy()
+        h_comp = raw["h_comp"].copy()
+        h_play = raw["h_play"].copy()
+        h_rec = raw["h_rec"].copy()
+        h_dp = raw["h_dp"].copy()
+        h_sb = raw["h_sb"].copy()
+        h_mask = raw["h_mask"].copy()
+        h_art = raw["h_art"].copy()
+        e_prefix = raw["e_prefix_len"]
+        e_item = raw["e_item"]
+        e_art = raw["e_art"]
+
+        # Mask out events at/after e_prefix AND scrub any track by target artist (unseen-artist parity!)
+        cand_idx = np.empty((B, C), dtype=np.int64)
+        pos_mask = np.zeros((B, C), dtype=bool)
+        pos_mask[:, 0] = True
+        for b in range(B):
+            plen = int(e_prefix[b])
+            p_it = int(e_item[b])
+            p_ar = int(e_art[b])
+            h_mask[b, plen:] = False
+            if p_ar >= 0:
+                same_art = h_art[b, :plen] == p_ar
+                if same_art.any():
+                    h_mask[b, :plen] &= ~same_art
+            same_it = h_idx[b, :plen] == p_it
+            if same_it.any():
+                h_mask[b, :plen] &= ~same_it
+            # Ensure padded/masked positions keep valid indices inside [0, n_catalog)
+            if not h_mask[b].any():
+                h_mask[b, 0] = True
+                h_idx[b, 0] = int(self._pool[0])
+
+            cand_idx[b, 0] = p_it
+            negs_needed = C - 1
+            chosen: list[int] = []
+            seen: set[int] = {p_it}
+            attempts = 0
+            while len(chosen) < negs_needed and attempts < 16:
+                attempts += 1
+                picks = self._pool[self.rng.integers(0, self._pool_len, size=max(negs_needed * 3, 32))]
+                for cand in picks.tolist():
+                    if cand in seen:
+                        continue
+                    if p_ar >= 0 and int(self._item_to_art[cand]) == p_ar:
+                        continue
+                    seen.add(cand)
+                    chosen.append(cand)
+                    if len(chosen) == negs_needed:
+                        break
+            if len(chosen) < negs_needed:
+                # Fallback if tiny synthetic catalog has too few distinct artists
+                picks = self._pool[self.rng.integers(0, self._pool_len, size=negs_needed * 4)]
+                for cand in picks.tolist():
+                    if cand not in seen:
+                        seen.add(cand)
+                        chosen.append(cand)
+                        if len(chosen) == negs_needed:
+                            break
+            cand_idx[b, 1 : 1 + len(chosen)] = chosen
+            if len(chosen) < negs_needed:
+                cand_idx[b, 1 + len(chosen) :] = chosen[0] if chosen else p_it
+
+        return {
+            "hist_item_idx": torch.from_numpy(h_idx),
+            "cand_item_idx": torch.from_numpy(cand_idx),
+            "hist_engagement": ImplicitEngagement(
+                completion_ratio=torch.from_numpy(h_comp),
+                play_count=torch.from_numpy(h_play),
+                recency_sec=torch.from_numpy(h_rec),
+                delta_prev_sec=torch.from_numpy(h_dp),
+                session_boundary=torch.from_numpy(h_sb),
+            ),
+            "hist_mask": torch.from_numpy(h_mask),
+            "pos_mask": torch.from_numpy(pos_mask),
+            "cand_valid_mask": torch.ones((B, C), dtype=torch.bool),
+        }
+
+
+def run_mfu_preflight_gate(
+    trainer: GradCacheCoTrainer,
+    next_batch_fn: Any,
+    *,
+    batch_size: int,
+    hist_len: int,
+    n_candidates: int,
+    warmup_steps: int,
+    measure_steps: int,
+    min_mfu_pct: float,
+    peak_tflops_override: float | None = None,
+    max_vram_gib: float | None = None,
+    enforce_on_cpu: bool = False,
+    prefetch_fn: Any | None = None,
+) -> dict[str, Any]:
+    """Run timed pre-launch MFU/throughput + per-stage breakdown + VRAM headroom gate."""
+    dev = trainer.device
+    accel_name = _resolve_accelerator_name(dev)
+    peak_tflops = (
+        float(peak_tflops_override)
+        if (peak_tflops_override is not None and float(peak_tflops_override) > 0.0)
+        else (
+            get_gpu_peak_bf16_tflops(accel_name)
+            if dev.type in ("cuda", "tpu", "xla")
+            else 0.5
+        )
+    )
+    seq_len = max(1, int(getattr(trainer.frontend_store, "n_frames", 1440)) // 6)
+    flops_bd = trainer.estimate_step_flops_breakdown(
+        batch_size=int(batch_size),
+        hist_len=int(hist_len),
+        n_candidates=int(n_candidates),
+        seq_len=seq_len,
+    )
+    est_flops = float(flops_bd["total_hw_flops"])
+    model_flops = float(flops_bd["model_flops"])
+    legacy_flops = float(flops_bd["legacy_step_flops"])
+
+    if dev.type == "cuda" and torch.cuda.is_available():
+        torch.cuda.reset_peak_memory_stats()
+
+    n_wu = max(0, int(warmup_steps))
+    n_ms = max(1, int(measure_steps))
+    n_tot = n_wu + n_ms
+    timings: list[dict[str, float]] = []
+    if prefetch_fn is not None:
+        pf_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="gc_gate_pf")
+        try:
+            next_fut = pf_pool.submit(prefetch_fn, next_batch_fn())
+            for gi in range(n_tot):
+                b, packed_pf, uf_pf, us_pf, ua_pf, pair_pf = next_fut.result()
+                if gi + 1 < n_tot:
+                    next_fut = pf_pool.submit(prefetch_fn, next_batch_fn())
+                m = trainer.step(
+                    b,
+                    prefetched_frontend=(packed_pf, uf_pf, us_pf, ua_pf),
+                    prefetched_pair=pair_pf,
+                    step_optimizers=False,
+                    return_metrics=True,
+                    check_finite=True,
+                    sync_timings=True,
+                )
+                if gi >= n_wu:
+                    timings.append(m["stage_timings_ms"])
+        finally:
+            pf_pool.shutdown(wait=True)
+    else:
+        for _ in range(n_wu):
+            b = next_batch_fn()
+            trainer.step(
+                b,
+                step_optimizers=False,
+                return_metrics=True,
+                check_finite=True,
+                sync_timings=True,
+            )
+        for _ in range(n_ms):
+            b = next_batch_fn()
+            m = trainer.step(
+                b,
+                step_optimizers=False,
+                return_metrics=True,
+                check_finite=True,
+                sync_timings=True,
+            )
+            timings.append(m["stage_timings_ms"])
+
+    avg = {
+        k: round(sum(t[k] for t in timings) / len(timings), 3)
+        for k in ("h2d_ms", "pass1_ms", "pass2_ms", "pass3_ms", "opt_ms", "step_ms")
+    }
+    step_s = max(avg["step_ms"] / 1000.0, 1e-9)
+    est_tflops = (est_flops / step_s) / 1e12
+    mfu_pct = (est_tflops / max(peak_tflops, 1e-6)) * 100.0
+    model_mfu_pct = ((model_flops / step_s) / 1e12 / max(peak_tflops, 1e-6)) * 100.0
+    legacy_mfu_pct = ((legacy_flops / step_s) / 1e12 / max(peak_tflops, 1e-6)) * 100.0
+
+    peak_vram_gib: float | None = None
+    total_vram_gib: float | None = None
+    if dev.type == "cuda" and torch.cuda.is_available():
+        peak_vram_gib = round(float(torch.cuda.max_memory_allocated()) / _GIB, 3)
+        total_vram_gib = round(float(torch.cuda.get_device_properties(0).total_memory) / _GIB, 3)
+        if max_vram_gib is not None and peak_vram_gib > float(max_vram_gib):
+            raise RuntimeError(
+                f"Fail-closed VRAM gate FAILED: peak_vram_gib={peak_vram_gib:.2f} > max_vram_gib={float(max_vram_gib):.2f}"
+            )
+
+    enforce = (dev.type in ("cuda", "tpu", "xla")) or bool(enforce_on_cpu)
+    if enforce and float(min_mfu_pct) > 0.0 and mfu_pct < float(min_mfu_pct):
+        raise RuntimeError(
+            f"Fail-closed MFU gate FAILED on {accel_name}: mfu_pct={mfu_pct:.2f}% < "
+            f"min_mfu_pct={float(min_mfu_pct):.2f}% (step_ms={avg['step_ms']:.1f}, "
+            f"stages={avg}, est_tflops={est_tflops:.2f}, peak_tflops={peak_tflops:.1f})"
+        )
+
+    rep = {
+        "status": "PASS",
+        "accelerator": accel_name,
+        "peak_tflops": round(peak_tflops, 2),
+        "est_step_flops": round(est_flops, 1),
+        "model_step_flops": round(model_flops, 1),
+        "legacy_step_flops": round(legacy_flops, 1),
+        "flops_breakdown_tf": {k: round(v / 1e12, 3) for k, v in flops_bd.items()},
+        "est_tflops": round(est_tflops, 3),
+        "mfu_pct": round(mfu_pct, 2),
+        "hw_mfu_pct": round(mfu_pct, 2),
+        "model_mfu_pct": round(model_mfu_pct, 2),
+        "legacy_mfu_pct": round(legacy_mfu_pct, 2),
+        "attn_impl": str(getattr(trainer, "eff_attn_impl", "unknown")),
+        "use_compile": bool(getattr(trainer.cfg, "use_compile", False)),
+        "frozen_prefix_cached": bool(getattr(trainer, "use_frozen_prefix_cache", False)),
+        "frozen_prefix_reason": str(getattr(trainer, "frozen_prefix_reason", "")),
+        "min_mfu_pct": float(min_mfu_pct),
+        "warmup_steps": int(warmup_steps),
+        "measure_steps": len(timings),
+        "stage_timings_ms": avg,
+        "peak_vram_gib": peak_vram_gib,
+        "total_vram_gib": total_vram_gib,
+        "gpu_peak_lookup_keys": sorted(GPU_PEAK_BF16_TFLOPS.keys()),
+    }
+    log.info(
+        "MFU gate PASS (%s): hw_mfu=%.2f%% model_mfu=%.2f%% legacy_mfu=%.2f%% "
+        "(est=%.2f / peak=%.1f TFLOPS, attn=%s, compile=%s, prefix_cache=%s) | "
+        "step=%.1fms (h2d=%.1f p1=%.1f p2=%.1f p3=%.1f opt=%.1f) | peak_vram=%s/%s GiB",
+        accel_name,
+        rep["hw_mfu_pct"],
+        rep["model_mfu_pct"],
+        rep["legacy_mfu_pct"],
+        rep["est_tflops"],
+        rep["peak_tflops"],
+        rep["attn_impl"],
+        rep["use_compile"],
+        rep["frozen_prefix_cached"],
+        avg["step_ms"],
+        avg["h2d_ms"],
+        avg["pass1_ms"],
+        avg["pass2_ms"],
+        avg["pass3_ms"],
+        avg["opt_ms"],
+        rep["peak_vram_gib"],
+        rep["total_vram_gib"],
+    )
+    return rep
 
 
 @dataclass
@@ -95,7 +484,13 @@ def _resolve_ordered_track_ids(
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(
-        description="Mathematically exact 3-pass GradCache TasteXfmr -> AudioEncoder co-training (#622)."
+        description="Mathematically exact 3-pass GradCache TasteXfmr -> AudioEncoder co-training (#622 / #622b)."
+    )
+    p.add_argument(
+        "--preset",
+        choices=tuple(sorted(GRADCACHE_COTRAIN_PRESETS.keys())),
+        default=None,
+        help="Optional named preset (e.g. '622b' for hist_len=128 or '622b_h256' for hist_len=256). Explicit CLI flags always override preset values.",
     )
     # Required inputs
     p.add_argument(
@@ -104,6 +499,20 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         required=True,
         help="Repeatable path to staged DiskFrontendMmapCache directory (s1_frontend_mmap).",
     )
+    p.add_argument(
+        "--pair-frontend-cache-dir",
+        action="append",
+        default=None,
+        help="Optional repeatable 2nd-chunk DiskFrontendMmapCache dir(s) for clap2_l consistency.",
+    )
+    p.add_argument(
+        "--clap2-l-pair-npy",
+        type=str,
+        default=None,
+        help="Optional pre-extracted 2nd-chunk (N, 960) clap2_l .npy table (validated finite & unit-norm).",
+    )
+    p.add_argument("--clap2-l-pair-k", type=int, default=0, help="Static K_pair subset size for live 2nd-chunk forward (0=u_static).")
+    p.add_argument("--io-workers", type=int, default=8, help="ThreadPoolExecutor workers for parallel os.pread.")
     p.add_argument(
         "--shard-dir",
         type=str,
@@ -151,6 +560,20 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--no-compile", dest="use_compile", action="store_false")
     p.add_argument("--compile-mode", type=str, default="default")
     p.add_argument("--compile-backend", type=str, default=None)
+    p.add_argument(
+        "--attn-impl",
+        choices=("auto", "sdpa", "diff_fused_math"),
+        default="auto",
+        help="DiffV2 attention backend ('auto' switches to Flash/cuDNN SDPA on NVIDIA CUDA, preserves ckpt elsewhere).",
+    )
+    p.add_argument(
+        "--cache-frozen-prefix",
+        choices=("auto", "on", "off"),
+        default="auto",
+        help="Cache deterministic frozen prefix (stem+layers[:start_idx]) from Pass 1 to skip Pass-3 recompute.",
+    )
+    p.add_argument("--guard-deferred-prealloc", dest="guard_deferred_prealloc", action="store_true", default=True)
+    p.add_argument("--no-guard-deferred-prealloc", dest="guard_deferred_prealloc", action="store_false")
     p.add_argument("--bf16", dest="use_bf16", action="store_true", default=True)
     p.add_argument("--no-bf16", dest="use_bf16", action="store_false")
 
@@ -182,6 +605,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--freeze-tastexfmr", action="store_true", default=False, help="Freeze TasteXfmr weights (train encoder only).")
     p.add_argument("--anchor-weight", type=float, default=0.05, help="Stage-1 acoustic EMA anchor loss weight.")
     p.add_argument("--anchor-include-cf", action="store_true", default=False)
+    p.add_argument("--clap2-l-chunk-consistency-weight", type=float, default=0.0)
+    p.add_argument("--clap2-l-chunk-spread-target", type=float, default=0.15)
+    p.add_argument("--cross-head-vicreg-cov-weight", type=float, default=0.0)
+    p.add_argument("--cross-head-vicreg-var-weight", type=float, default=0.0)
+    p.add_argument("--cross-head-vicreg-var-gamma", type=float, default=1.0)
+    p.add_argument("--cf-koleo-weight", type=float, default=0.0)
+    p.add_argument("--cf-koleo-eps", type=float, default=1e-4)
+    p.add_argument("--cf-var-weight", type=float, default=0.0)
+    p.add_argument("--cf-var-gamma", type=float, default=1.0)
     p.add_argument("--encoder-ema-decay", type=float, default=0.999)
     p.add_argument("--tastexfmr-ema-decay", type=float, default=0.999)
     p.add_argument("--use-encoder-ema", dest="use_encoder_ema", action="store_true", default=True)
@@ -207,23 +639,46 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default="fallback_frozen",
     )
 
-    # Logging, checkpointing & preflight
+    # Logging, checkpointing, MFU gate, HF push & preflight
     p.add_argument("--log-every", type=int, default=20)
     p.add_argument("--ckpt-every", type=int, default=250)
+    p.add_argument("--mfu-gate-steps", type=int, default=0, help="Timed MFU/stage-breakdown preflight steps (0 disables).")
+    p.add_argument("--mfu-warmup-steps", type=int, default=1)
+    p.add_argument("--min-mfu-pct", type=float, default=0.0, help="Fail-closed minimum MFU%% on GPU/TPU.")
+    p.add_argument("--peak-tflops", type=float, default=None, help="Override GPU_PEAK_BF16_TFLOPS lookup (e.g. G4/RTX PRO 6000).")
+    p.add_argument("--max-vram-gib", type=float, default=None, help="Fail-closed peak VRAM ceiling (GiB) during MFU gate.")
+    p.add_argument("--enforce-mfu-on-cpu", action="store_true", default=False)
+    p.add_argument("--hf-repo", type=str, default=None, help="Optional HF dataset repo for incremental checkpoint push.")
+    p.add_argument("--hf-ckpt-prefix", type=str, default=None, help="Prefix inside --hf-repo for uploaded checkpoints.")
+    p.add_argument("--no-hf-push", action="store_true", default=False, help="Force local-first checkpointing; never query or upload to HF.")
+    p.add_argument("--max-hf-storage-gib", type=float, default=90.0, help="Fail-closed HF repo storage cap (GiB).")
     p.add_argument(
         "--preflight-only",
         action="store_true",
         default=False,
         help="Validate model loading, bounds, unfreezing, 1 exact GradCache step (no opt.step), and exit.",
     )
-    return p.parse_args(argv)
+    # Two-pass preset resolution so explicit CLI flags always override preset defaults.
+    pre_p = argparse.ArgumentParser(add_help=False)
+    pre_p.add_argument("--preset", choices=tuple(sorted(GRADCACHE_COTRAIN_PRESETS.keys())), default=None)
+    pre_args, _ = pre_p.parse_known_args(argv)
+    if pre_args.preset is not None:
+        p.set_defaults(**GRADCACHE_COTRAIN_PRESETS[str(pre_args.preset)])
+    args = p.parse_args(argv)
+    if getattr(args, "no_hf_push", False) and (args.hf_repo or args.hf_ckpt_prefix):
+        log.info("HF push disabled (--no-hf-push); ignoring --hf-repo/--hf-ckpt-prefix for local-first checkpointing.")
+    return args
 
 
 def run_cotrain(args: argparse.Namespace) -> dict[str, Any]:
     """Execute fail-closed `GradCache` co-training (or `--preflight-only`) and return JSON summary."""
     _seed_everything(int(args.seed))
     dev = resolve_torch_device(args.device)
+    tf32_enabled = enable_cuda_tf32_if_nvidia(dev)
     eff_bf16 = bool(args.use_bf16) and dev.type in ("cuda", "tpu", "xla")
+    if dev.type == "cuda" and eff_bf16 and not bool(torch.cuda.is_bf16_supported()):
+        log.warning("CUDA device does not report bf16 support; falling back to fp32.")
+        eff_bf16 = False
     if bool(args.use_bf16) and dev.type == "cpu":
         # Keep fp32 default on CPU unless explicitly needed for speed; avoids slow CPU bf16 emulation
         eff_bf16 = False
@@ -232,11 +687,50 @@ def run_cotrain(args: argparse.Namespace) -> dict[str, Any]:
         catalog_manifest=args.catalog_manifest,
         catalog_audio_path=args.catalog_audio_path,
     )
+    use_pin_mem = dev.type == "cuda"
     frontend_store = AlignedFrontendStore(
         args.frontend_cache_dir,
         ordered_track_ids=ordered_track_ids,
         max_catalog_size=args.max_catalog_size,
+        io_workers=int(args.io_workers),
+        pin_memory=use_pin_mem,
     )
+    pair_frontend_store: AlignedFrontendStore | None = None
+    if args.pair_frontend_cache_dir:
+        pair_frontend_store = AlignedFrontendStore(
+            args.pair_frontend_cache_dir,
+            ordered_track_ids=frontend_store.track_ids,
+            max_catalog_size=args.max_catalog_size,
+            io_workers=int(args.io_workers),
+            pin_memory=use_pin_mem,
+        )
+    clap2_l_pair_table: np.ndarray | None = None
+    if args.clap2_l_pair_npy is not None:
+        raw_p = np.load(args.clap2_l_pair_npy, mmap_mode="r")
+        if args.max_catalog_size is not None:
+            raw_p = raw_p[: int(args.max_catalog_size)]
+        validate_unit_norm_finite_array(raw_p, label=str(args.clap2_l_pair_npy), atol=0.05)
+        if int(raw_p.shape[0]) != int(frontend_store.n_items):
+            raise ValueError(
+                f"clap2_l_pair_npy rows={raw_p.shape[0]} != frontend_store.n_items={frontend_store.n_items}"
+            )
+        clap2_l_pair_table = raw_p
+
+    if float(args.clap2_l_chunk_consistency_weight) > 0.0:
+        has_pair_src = (
+            clap2_l_pair_table is not None
+            or pair_frontend_store is not None
+            or bool(frontend_store.has_multichunk)
+        )
+        if not has_pair_src:
+            frontend_store.close()
+            if pair_frontend_store is not None:
+                pair_frontend_store.close()
+            raise ValueError(
+                "Fail-closed: --clap2-l-chunk-consistency-weight > 0 requires a real second-chunk "
+                "source (--pair-frontend-cache-dir, --clap2-l-pair-npy, or multi-chunk __c0/__c1/__c2 "
+                "frontend cache). Refusing silent 0.0 no-op."
+            )
 
     try:
         audio_encoder, taste_model, ckpt_meta = load_models_for_cotrain(
@@ -258,6 +752,41 @@ def run_cotrain(args: argparse.Namespace) -> dict[str, Any]:
                 include_cf=int(taste_model.cfg.cf_dim) > 0,
                 max_catalog_size=args.max_catalog_size,
             )
+            cat_p = Path(args.catalog_audio_path)
+            c2l_p = cat_p / "clap2_l_emb.npy"
+            if (
+                int(taste_model.cfg.global_acoustic_dim) > 0
+                and frozen_catalog.global_acoustic is not None
+                and frozen_catalog.global_acoustic.shape[-1] < int(taste_model.cfg.global_acoustic_dim)
+                and cat_p.is_dir()
+                and c2l_p.is_file()
+            ):
+                c2l_arr = np.load(c2l_p, mmap_mode="r")
+                if args.max_catalog_size is not None:
+                    c2l_arr = c2l_arr[: int(args.max_catalog_size)]
+                if c2l_arr.shape[0] != frozen_catalog.global_acoustic.shape[0]:
+                    raise ValueError(
+                        f"clap2_l_emb.npy rows={c2l_arr.shape[0]} != global_acoustic rows={frozen_catalog.global_acoustic.shape[0]}"
+                    )
+                validate_unit_norm_finite_array(c2l_arr, label=str(c2l_p), atol=0.05)
+                combined_glob = np.concatenate(
+                    [np.asarray(frozen_catalog.global_acoustic), np.asarray(c2l_arr)],
+                    axis=-1,
+                )
+                if combined_glob.shape[-1] != int(taste_model.cfg.global_acoustic_dim):
+                    raise ValueError(
+                        f"Concatenated global_acoustic+clap2_l_emb dim={combined_glob.shape[-1]} "
+                        f"!= TasteXfmr global_acoustic_dim={taste_model.cfg.global_acoustic_dim}"
+                    )
+                frozen_catalog = CatalogAudioStore(
+                    stream_compact=frozen_catalog.stream_compact,
+                    trajectory=frozen_catalog.trajectory,
+                    dynamics_16=frozen_catalog.dynamics_16,
+                    stem_active=frozen_catalog.stem_active,
+                    global_acoustic=combined_glob,
+                    acoustic_mrl_emb=frozen_catalog.acoustic_mrl_emb,
+                    cf_emb=frozen_catalog.cf_emb,
+                )
             if frozen_catalog.n_items != frontend_store.n_items:
                 raise ValueError(
                     f"Catalog size mismatch: frozen_catalog.n_items={frozen_catalog.n_items} != "
@@ -277,22 +806,49 @@ def run_cotrain(args: argparse.Namespace) -> dict[str, Any]:
             for p in ref_encoder.parameters():
                 p.requires_grad = False
 
-        cat_for_loader: Any = (
-            frozen_catalog if frozen_catalog is not None else _IndexOnlyCatalogShim(n_items=frontend_store.n_items)
-        )
-        train_loader, _val_loader, _pop_prior, shard_manifest = build_taste_dataloaders(
-            args.shard_dir,
-            cat_for_loader,
-            batch_size=int(args.batch_size),
-            hist_len=int(args.hist_len),
-            n_candidates=int(args.n_candidates),
-            skip_threshold=float(taste_model.cfg.skip_threshold),
-            catalog_name=args.catalog_name,
-            num_workers=int(args.num_workers),
-            seed=int(args.seed),
-            drop_last_train=bool(is_tpu_device(dev) or is_xla_device(dev)),
-            index_only=True,
-        )
+        shard_manifest_path = Path(args.shard_dir) / "manifest.json"
+        shard_schema = ""
+        if shard_manifest_path.is_file():
+            shard_schema = str(json.loads(shard_manifest_path.read_text(encoding="utf-8")).get("schema_version", ""))
+
+        csr_sampler: Causal22kCSRBatchSampler | None = None
+        train_loader: Any = None
+        if shard_schema == "lb_causal22k_csr_v1":
+            csr_sampler = Causal22kCSRBatchSampler(
+                args.shard_dir,
+                n_catalog_items=int(frontend_store.n_items),
+                batch_size=int(args.batch_size),
+                hist_len=int(args.hist_len),
+                n_candidates=int(args.n_candidates),
+                seed=int(args.seed),
+            )
+            shard_manifest = csr_sampler.manifest
+            shard_users_train = len(csr_sampler)
+            log.info(
+                "Loaded lb_causal22k_csr_v1 shards from %s (train_users=%d, hist_len=%d, n_candidates=%d)",
+                args.shard_dir,
+                shard_users_train,
+                int(args.hist_len),
+                int(args.n_candidates),
+            )
+        else:
+            cat_for_loader: Any = (
+                frozen_catalog if frozen_catalog is not None else _IndexOnlyCatalogShim(n_items=frontend_store.n_items)
+            )
+            train_loader, _val_loader, _pop_prior, shard_manifest = build_taste_dataloaders(
+                args.shard_dir,
+                cat_for_loader,
+                batch_size=int(args.batch_size),
+                hist_len=int(args.hist_len),
+                n_candidates=int(args.n_candidates),
+                skip_threshold=float(taste_model.cfg.skip_threshold),
+                catalog_name=args.catalog_name,
+                num_workers=int(args.num_workers),
+                seed=int(args.seed),
+                drop_last_train=bool(is_tpu_device(dev) or is_xla_device(dev) or args.use_compile),
+                index_only=True,
+            )
+            shard_users_train = len(train_loader.dataset)
 
         cotrain_cfg = GradCacheCoTrainConfig(
             u_static=int(args.u_static),
@@ -310,12 +866,25 @@ def run_cotrain(args: argparse.Namespace) -> dict[str, Any]:
             freeze_tastexfmr=bool(args.freeze_tastexfmr),
             anchor_weight=float(args.anchor_weight),
             anchor_include_cf=bool(args.anchor_include_cf),
+            clap2_l_chunk_consistency_weight=float(args.clap2_l_chunk_consistency_weight),
+            clap2_l_chunk_spread_target=float(args.clap2_l_chunk_spread_target),
+            clap2_l_pair_k=int(args.clap2_l_pair_k),
+            cross_head_vicreg_cov_weight=float(args.cross_head_vicreg_cov_weight),
+            cross_head_vicreg_var_weight=float(args.cross_head_vicreg_var_weight),
+            cross_head_vicreg_var_gamma=float(args.cross_head_vicreg_var_gamma),
+            cf_koleo_weight=float(args.cf_koleo_weight),
+            cf_koleo_eps=float(args.cf_koleo_eps),
+            cf_var_weight=float(args.cf_var_weight),
+            cf_var_gamma=float(args.cf_var_gamma),
             encoder_ema_decay=float(args.encoder_ema_decay),
             tastexfmr_ema_decay=float(args.tastexfmr_ema_decay),
             use_bf16=eff_bf16,
             use_compile=bool(args.use_compile),
             compile_mode=str(args.compile_mode),
             compile_backend=args.compile_backend,
+            attn_impl=str(args.attn_impl),
+            cache_frozen_prefix=str(args.cache_frozen_prefix),
+            guard_deferred_prealloc=bool(args.guard_deferred_prealloc),
             strip_untrained_trajectory=bool(args.strip_untrained_trajectory),
             encoder_eval_mode=bool(args.encoder_eval_mode),
             overflow_policy=str(args.overflow_policy),
@@ -335,15 +904,82 @@ def run_cotrain(args: argparse.Namespace) -> dict[str, Any]:
             frozen_catalog_store=frozen_catalog,
             ref_audio_encoder=ref_encoder,
             ref_catalog_store=frozen_catalog,
+            pair_frontend_store=pair_frontend_store,
+            clap2_l_pair_table=clap2_l_pair_table,
             configure_unfreezing=True,
             use_ema=True,
+            est_batch_size=int(args.batch_size),
+            est_hist_len=int(args.hist_len),
+            est_n_candidates=int(args.n_candidates),
         )
 
-        train_iter = iter(train_loader)
+        vram_est = estimate_gradcache_peak_vram_gib(
+            trainer.audio_encoder,
+            trainer.taste_model,
+            u_static=int(cotrain_cfg.u_static),
+            micro_bs=int(cotrain_cfg.micro_bs),
+            batch_size=int(args.batch_size),
+            hist_len=int(args.hist_len),
+            n_candidates=int(args.n_candidates),
+            unfreeze_blocks=int(cotrain_cfg.encoder_unfreeze_blocks),
+            use_bf16=bool(eff_bf16),
+            has_ref_encoder=(ref_encoder is not None),
+            n_channels=int(frontend_store.n_channels),
+            n_frames=int(frontend_store.n_frames),
+            aux_dim=int(frontend_store.aux_dim),
+            use_u8_frontend=bool(frontend_store.use_u8),
+            cache_frozen_prefix=bool(trainer.use_frozen_prefix_cache),
+            guard_deferred_prealloc=bool(cotrain_cfg.guard_deferred_prealloc),
+            seq_len=max(1, int(frontend_store.n_frames) // 6),
+        )
+        hf_push_enabled = (not bool(args.no_hf_push)) and bool(args.hf_repo and args.hf_ckpt_prefix)
+        log.info(
+            "GradCache startup | preset=%s | device=%s bf16=%s tf32=%s attn=%s compile=%s prefix_cache=%s (%s) | "
+            "hist_len=%d B=%d C=%d u_static=%d micro_bs=%d | "
+            "steps=%d warmup=%d enc_lr=%.2e taste_lr=%.2e | anchor_w=%.3f (include_cf=%s) | "
+            "c2l=%.2f vic_cov=%.2f vic_var=%.2f cf_kol=%.2f cf_var=%.2f | hf_push=%s | est_peak_vram=%.2f GiB",
+            str(args.preset or "custom"),
+            str(dev),
+            eff_bf16,
+            tf32_enabled,
+            trainer.eff_attn_impl,
+            bool(args.use_compile),
+            bool(trainer.use_frozen_prefix_cache),
+            trainer.frozen_prefix_reason,
+            int(args.hist_len),
+            int(args.batch_size),
+            int(args.n_candidates),
+            int(cotrain_cfg.u_static),
+            int(cotrain_cfg.micro_bs),
+            int(args.steps),
+            int(args.warmup_steps),
+            float(cotrain_cfg.encoder_lr),
+            float(cotrain_cfg.tastexfmr_lr),
+            float(cotrain_cfg.anchor_weight),
+            bool(cotrain_cfg.anchor_include_cf),
+            float(cotrain_cfg.clap2_l_chunk_consistency_weight),
+            float(cotrain_cfg.cross_head_vicreg_cov_weight),
+            float(cotrain_cfg.cross_head_vicreg_var_weight),
+            float(cotrain_cfg.cf_koleo_weight),
+            float(cotrain_cfg.cf_var_weight),
+            "enabled" if hf_push_enabled else "disabled",
+            float(vram_est["est_peak_vram_gib"]),
+        )
+        if args.max_vram_gib is not None and float(vram_est["est_peak_vram_gib"]) > float(args.max_vram_gib):
+            raise RuntimeError(
+                f"Fail-closed analytical VRAM guard: estimated peak {vram_est['est_peak_vram_gib']:.2f} GiB "
+                f"> --max-vram-gib={float(args.max_vram_gib):.2f} GiB "
+                f"(lower --micro-bs, --batch-size, or --hist-len). Breakdown={vram_est}"
+            )
+
+        train_iter = iter(train_loader) if train_loader is not None else None
         epoch = 0
 
         def _next_batch() -> dict[str, Any]:
             nonlocal train_iter, epoch
+            if csr_sampler is not None:
+                return csr_sampler.next_batch()
+            assert train_iter is not None and train_loader is not None
             try:
                 return next(train_iter)
             except StopIteration:
@@ -353,27 +989,95 @@ def run_cotrain(args: argparse.Namespace) -> dict[str, Any]:
                 train_iter = iter(train_loader)
                 return next(train_iter)
 
+        need_live_pair_pf = (
+            float(cotrain_cfg.clap2_l_chunk_consistency_weight) > 0.0
+            and clap2_l_pair_table is None
+            and (pair_frontend_store is not None or bool(frontend_store.has_multichunk))
+        )
+
+        def _prefetch_one(
+            b: dict[str, Any], pair_step: int = 0
+        ) -> tuple[
+            Any,
+            Any,
+            torch.Tensor,
+            torch.Tensor,
+            torch.Tensor,
+            tuple[torch.Tensor, torch.Tensor, torch.Tensor, np.ndarray, torch.Tensor] | None,
+        ]:
+            packed = pack_unique_track_batch(
+                b["hist_item_idx"].detach().cpu(),
+                b["cand_item_idx"].detach().cpu(),
+                u_static=cotrain_cfg.u_static,
+                n_catalog_items=frontend_store.n_items,
+                hist_mask=b.get("hist_mask"),
+                cand_valid_mask=b.get("cand_valid_mask"),
+                pos_mask=b.get("pos_mask"),
+                overflow_policy=cotrain_cfg.overflow_policy,
+            )
+            fut = frontend_store.submit_read_batch(packed.unique_track_ids)
+            pair_pf: tuple[torch.Tensor, torch.Tensor, torch.Tensor, np.ndarray, torch.Tensor] | None = None
+            if need_live_pair_pf:
+                k_pair = int(cotrain_cfg.clap2_l_pair_k) if int(cotrain_cfg.clap2_l_pair_k) > 0 else int(cotrain_cfg.u_static)
+                sel_slots, sel_track_ids, sel_active = select_clap2_l_pair_slots(
+                    packed, k_pair=k_pair, global_step=int(pair_step)
+                )
+                if pair_frontend_store is not None:
+                    pf_cpu, ps_cpu, pa_cpu = pair_frontend_store.read_batch(sel_track_ids)
+                    pv_pair_cpu = torch.from_numpy(sel_active)
+                else:
+                    pf_cpu, ps_cpu, pa_cpu, raw_pv = frontend_store.read_pair_batch(
+                        sel_track_ids, seed=int(pair_step)
+                    )
+                    pv_pair_cpu = raw_pv & torch.from_numpy(sel_active)
+                pair_pf = (pf_cpu, ps_cpu, pa_cpu, sel_slots, pv_pair_cpu)
+            return b, packed, *fut.result(), pair_pf
+
+        mfu_report: dict[str, Any] | None = None
+        if int(args.mfu_gate_steps) > 0:
+            mfu_report = run_mfu_preflight_gate(
+                trainer,
+                _next_batch,
+                batch_size=int(args.batch_size),
+                hist_len=int(args.hist_len),
+                n_candidates=int(args.n_candidates),
+                warmup_steps=int(args.mfu_warmup_steps),
+                measure_steps=int(args.mfu_gate_steps),
+                min_mfu_pct=float(args.min_mfu_pct),
+                peak_tflops_override=args.peak_tflops,
+                max_vram_gib=args.max_vram_gib,
+                enforce_on_cpu=bool(args.enforce_mfu_on_cpu),
+                prefetch_fn=_prefetch_one,
+            )
+
         if bool(args.preflight_only):
             t0 = time.perf_counter()
             batch0 = _next_batch()
-            metrics0 = trainer.step(batch0, step_optimizers=False)
+            metrics0 = trainer.step(batch0, step_optimizers=False, sync_timings=True)
             wall_s = time.perf_counter() - t0
             assert_no_catalog_buffer_leakage(trainer.taste_model)
             summary: dict[str, Any] = {
                 "mode": "preflight_only",
                 "status": "PASS",
                 "device": str(dev),
+                "shard_schema": shard_schema or "legacy_taste_shards",
                 "use_bf16": eff_bf16,
                 "use_compile": bool(args.use_compile),
                 "active_fields": list(trainer.active_fields),
+                "global_head_order": list(trainer.global_head_order),
                 "frontend_n_items": int(frontend_store.n_items),
                 "frontend_use_u8": bool(frontend_store.use_u8),
+                "frontend_has_multichunk": bool(frontend_store.has_multichunk),
                 "unfreeze_report": trainer.unfreeze_report,
                 "ckpt_meta": ckpt_meta,
-                "shard_users_train": len(train_loader.dataset),
+                "shard_users_train": shard_users_train,
                 "leakage_audit_verified": bool(
                     (shard_manifest.get("leakage_audit") or {}).get("zero_overlap_verified", False)
                 ),
+                "mfu_gate": mfu_report,
+                "vram_estimate": vram_est,
+                "hf_push_enabled": hf_push_enabled,
+                "preset": args.preset,
                 "preflight_step": metrics0,
                 "preflight_wall_s": round(wall_s, 3),
             }
@@ -386,6 +1090,8 @@ def run_cotrain(args: argparse.Namespace) -> dict[str, Any]:
             raise ValueError(f"--steps must be > 0 when not running --preflight-only, got {total_steps}")
 
         best_loss = math.inf
+        best_step = -1
+        best_pushed_step = -1
         history: list[dict[str, Any]] = []
         t_start = time.perf_counter()
         best_paths: tuple[Path, Path] | None = None
@@ -394,112 +1100,188 @@ def run_cotrain(args: argparse.Namespace) -> dict[str, Any]:
         nan_check_every = max(1, min(50, log_every if log_every > 0 else 50))
         finite_ok_accum: torch.Tensor | None = None
         finite_accum_steps = 0
+        hf_pushed: list[str] = []
 
-        for step_idx in range(1, total_steps + 1):
-            batch = _next_batch()
-            is_log = (
-                step_idx == 1
-                or (log_every > 0 and step_idx % log_every == 0)
-                or step_idx == total_steps
+        def _maybe_push_hf(paths: tuple[Path, Path]) -> None:
+            if bool(args.no_hf_push) or not (args.hf_repo and args.hf_ckpt_prefix):
+                return
+            extra_bytes = sum(p.stat().st_size for p in paths if p.is_file())
+            check_hf_storage_budget(
+                str(args.hf_repo),
+                max_gib=float(args.max_hf_storage_gib),
+                extra_bytes=extra_bytes,
             )
-            is_ckpt = ckpt_every > 0 and step_idx % ckpt_every == 0
-            need_host_check = is_log or is_ckpt or (finite_accum_steps + 1 >= nan_check_every)
-            m = trainer.step(
-                batch,
-                step_optimizers=True,
-                return_metrics=(is_log or is_ckpt),
-                check_finite=need_host_check,
+            for p in paths:
+                remote = push_checkpoint_to_hf(
+                    p,
+                    hf_repo=str(args.hf_repo),
+                    hf_ckpt_prefix=str(args.hf_ckpt_prefix),
+                )
+                if remote:
+                    hf_pushed.append(remote)
+                    log.info("HF pushed checkpoint -> %s/%s", args.hf_repo, remote)
+
+        prefetch_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="gc_prefetch")
+        try:
+            next_fut: Future[Any] = prefetch_pool.submit(
+                _prefetch_one, _next_batch(), 0
             )
-            if not (is_log or is_ckpt):
-                ok_t = m.get("_finite_ok_tensor")
-                if isinstance(ok_t, torch.Tensor):
-                    finite_ok_accum = ok_t if finite_ok_accum is None else (finite_ok_accum & ok_t)
-                    finite_accum_steps += 1
-                if need_host_check and finite_ok_accum is not None:
+            for step_idx in range(1, total_steps + 1):
+                batch, packed_pf, uf_pf, us_pf, ua_pf, pair_pf = next_fut.result()
+                if step_idx < total_steps:
+                    next_fut = prefetch_pool.submit(_prefetch_one, _next_batch(), step_idx)
+
+                is_log = (
+                    step_idx == 1
+                    or (log_every > 0 and step_idx % log_every == 0)
+                    or step_idx == total_steps
+                )
+                is_ckpt = ckpt_every > 0 and step_idx % ckpt_every == 0
+                need_host_check = is_log or is_ckpt or (finite_accum_steps + 1 >= nan_check_every)
+                m = trainer.step(
+                    batch,
+                    prefetched_frontend=(packed_pf, uf_pf, us_pf, ua_pf),
+                    prefetched_pair=pair_pf,
+                    step_optimizers=True,
+                    return_metrics=(is_log or is_ckpt),
+                    check_finite=need_host_check,
+                )
+                if not (is_log or is_ckpt):
+                    ok_t = m.get("_finite_ok_tensor")
+                    if isinstance(ok_t, torch.Tensor):
+                        finite_ok_accum = ok_t if finite_ok_accum is None else (finite_ok_accum & ok_t)
+                        finite_accum_steps += 1
+                    if need_host_check and finite_ok_accum is not None:
+                        if not bool(finite_ok_accum.item()):
+                            raise RuntimeError(
+                                f"Fail-closed NaN/Inf guard triggered in deferred GradCache window ending at step={step_idx}"
+                            )
+                        finite_ok_accum = None
+                        finite_accum_steps = 0
+                    continue
+
+                if finite_ok_accum is not None:
                     if not bool(finite_ok_accum.item()):
                         raise RuntimeError(
-                            f"Fail-closed NaN/Inf guard triggered in deferred GradCache window ending at step={step_idx}"
+                            f"Fail-closed NaN/Inf guard triggered in deferred GradCache window before step={step_idx}"
                         )
                     finite_ok_accum = None
                     finite_accum_steps = 0
-                continue
+                history.append(m)
 
-            if finite_ok_accum is not None:
-                if not bool(finite_ok_accum.item()):
-                    raise RuntimeError(
-                        f"Fail-closed NaN/Inf guard triggered in deferred GradCache window before step={step_idx}"
+                if m["loss_total"] < best_loss:
+                    best_loss = float(m["loss_total"])
+                    best_step = step_idx
+                    best_paths = save_cotrain_checkpoints(
+                        out_dir,
+                        audio_encoder=trainer.audio_encoder,
+                        taste_model=trainer.taste_model,
+                        enc_optimizer=trainer.enc_optimizer,
+                        taste_optimizer=trainer.taste_optimizer,
+                        enc_scheduler=trainer.enc_scheduler,
+                        taste_scheduler=trainer.taste_scheduler,
+                        enc_ema=trainer.enc_ema,
+                        taste_ema=trainer.taste_ema,
+                        step=step_idx,
+                        tag="best",
+                        extra={"cotrain_cfg": cotrain_cfg.to_dict(), "last_metrics": m},
                     )
-                finite_ok_accum = None
-                finite_accum_steps = 0
-            history.append(m)
+                    if is_ckpt or step_idx == total_steps:
+                        _maybe_push_hf(best_paths)
+                        best_pushed_step = step_idx
 
-            if m["loss_total"] < best_loss:
-                best_loss = float(m["loss_total"])
-                best_paths = save_cotrain_checkpoints(
-                    out_dir,
-                    audio_encoder=trainer.audio_encoder,
-                    taste_model=trainer.taste_model,
-                    enc_optimizer=trainer.enc_optimizer,
-                    taste_optimizer=trainer.taste_optimizer,
-                    enc_scheduler=trainer.enc_scheduler,
-                    taste_scheduler=trainer.taste_scheduler,
-                    enc_ema=trainer.enc_ema,
-                    taste_ema=trainer.taste_ema,
-                    step=step_idx,
-                    tag="best",
-                    extra={"cotrain_cfg": cotrain_cfg.to_dict(), "last_metrics": m},
-                )
+                if is_ckpt:
+                    latest_paths = save_cotrain_checkpoints(
+                        out_dir,
+                        audio_encoder=trainer.audio_encoder,
+                        taste_model=trainer.taste_model,
+                        enc_optimizer=trainer.enc_optimizer,
+                        taste_optimizer=trainer.taste_optimizer,
+                        enc_scheduler=trainer.enc_scheduler,
+                        taste_scheduler=trainer.taste_scheduler,
+                        enc_ema=trainer.enc_ema,
+                        taste_ema=trainer.taste_ema,
+                        step=step_idx,
+                        tag="latest",
+                        extra={"cotrain_cfg": cotrain_cfg.to_dict(), "last_metrics": m},
+                    )
+                    _maybe_push_hf(latest_paths)
 
-            if is_ckpt:
-                save_cotrain_checkpoints(
-                    out_dir,
-                    audio_encoder=trainer.audio_encoder,
-                    taste_model=trainer.taste_model,
-                    enc_optimizer=trainer.enc_optimizer,
-                    taste_optimizer=trainer.taste_optimizer,
-                    enc_scheduler=trainer.enc_scheduler,
-                    taste_scheduler=trainer.taste_scheduler,
-                    enc_ema=trainer.enc_ema,
-                    taste_ema=trainer.taste_ema,
-                    step=step_idx,
-                    tag="latest",
-                    extra={"cotrain_cfg": cotrain_cfg.to_dict(), "last_metrics": m},
-                )
-
-            if is_log:
-                elapsed = max(time.perf_counter() - t_start, 1e-6)
-                log.info(
-                    "step=%d/%d | loss_total=%.4f (taste=%.4f, anc=%.4f) | "
-                    "gnorm=(enc=%.3f, taste=%.3f) | U=%d/%d (ovf=%d) | %.2f steps/s",
-                    step_idx,
-                    total_steps,
-                    m["loss_total"],
-                    m["loss_taste"],
-                    m["loss_anchor"],
-                    m["enc_grad_norm"],
-                    m["taste_grad_norm"],
-                    m["n_unique_cached"],
-                    cotrain_cfg.u_static,
-                    m["n_overflow_tracks"],
-                    step_idx / elapsed,
-                )
+                if is_log:
+                    elapsed = max(time.perf_counter() - t_start, 1e-6)
+                    log.info(
+                        "step=%d/%d | loss_total=%.4f (taste=%.4f, anc=%.4f, c2l=%.4f, vic_cov=%.4f, "
+                        "vic_var=%.4f, cf_kol=%.4f, cf_var=%.4f) | "
+                        "lr=(enc=%.2e, taste=%.2e) | gnorm=(enc=%.3f, taste=%.3f) | U=%d/%d (ovf=%d) | %.2f steps/s",
+                        step_idx,
+                        total_steps,
+                        m["loss_total"],
+                        m["loss_taste"],
+                        m["loss_anchor"],
+                        m["loss_clap2_l_cons"],
+                        m["loss_vicreg_cov"],
+                        m["loss_vicreg_var"],
+                        m["loss_cf_koleo"],
+                        m["loss_cf_var"],
+                        m.get("encoder_lr", 0.0),
+                        m.get("tastexfmr_lr", 0.0),
+                        m["enc_grad_norm"],
+                        m["taste_grad_norm"],
+                        m["n_unique_cached"],
+                        cotrain_cfg.u_static,
+                        m["n_overflow_tracks"],
+                        step_idx / elapsed,
+                    )
+        finally:
+            prefetch_pool.shutdown(wait=True)
 
         assert best_paths is not None
+        if best_pushed_step != best_step:
+            _maybe_push_hf(best_paths)
+            best_pushed_step = best_step
+        if ckpt_every == 0 or (total_steps % ckpt_every != 0):
+            latest_paths = save_cotrain_checkpoints(
+                out_dir,
+                audio_encoder=trainer.audio_encoder,
+                taste_model=trainer.taste_model,
+                enc_optimizer=trainer.enc_optimizer,
+                taste_optimizer=trainer.taste_optimizer,
+                enc_scheduler=trainer.enc_scheduler,
+                taste_scheduler=trainer.taste_scheduler,
+                enc_ema=trainer.enc_ema,
+                taste_ema=trainer.taste_ema,
+                step=total_steps,
+                tag="latest",
+                extra={"cotrain_cfg": cotrain_cfg.to_dict(), "last_metrics": history[-1]},
+            )
+            _maybe_push_hf(latest_paths)
         wall_s = max(time.perf_counter() - t_start, 1e-6)
         summary = {
             "mode": "train",
             "status": "PASS",
             "device": str(dev),
+            "shard_schema": shard_schema or "legacy_taste_shards",
             "use_bf16": eff_bf16,
             "use_compile": bool(args.use_compile),
+            "tf32_enabled": bool(tf32_enabled),
+            "attn_impl": str(trainer.eff_attn_impl),
+            "frozen_prefix_cached": bool(trainer.use_frozen_prefix_cache),
+            "frozen_prefix_reason": str(trainer.frozen_prefix_reason),
+            "guard_deferred_prealloc": bool(cotrain_cfg.guard_deferred_prealloc),
             "steps_completed": total_steps,
             "wall_s": round(wall_s, 3),
             "steps_per_sec": round(total_steps / wall_s, 3),
             "best_loss_total": round(best_loss, 6),
             "last_metrics": history[-1],
+            "mfu_gate": mfu_report,
+            "vram_estimate": vram_est,
+            "hf_push_enabled": hf_push_enabled,
+            "preset": args.preset,
+            "hf_pushed_files": hf_pushed,
             "n_overflow_steps": int(trainer.n_overflow_steps),
             "n_overflow_tracks_total": int(trainer.n_overflow_tracks_total),
             "active_fields": list(trainer.active_fields),
+            "global_head_order": list(trainer.global_head_order),
             "unfreeze_report": trainer.unfreeze_report,
             "encoder_best_ckpt": str(best_paths[0]),
             "tastexfmr_best_ckpt": str(best_paths[1]),
@@ -512,13 +1294,19 @@ def run_cotrain(args: argparse.Namespace) -> dict[str, Any]:
         return summary
     finally:
         frontend_store.close()
+        if pair_frontend_store is not None:
+            pair_frontend_store.close()
 
 
 def main(argv: list[str] | None = None) -> int:
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+        stream=sys.stderr,
+    )
     args = parse_args(argv)
     summary = run_cotrain(args)
-    print(json.dumps(summary, indent=2))
+    print(json.dumps(summary, indent=2), flush=True)
     return 0
 
 
