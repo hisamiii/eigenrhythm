@@ -49,11 +49,13 @@ from eigenrhythm.taste_xfmr.gradcache_cotrain import (
     GradCacheCoTrainConfig,
     GradCacheCoTrainer,
     assert_no_catalog_buffer_leakage,
+    count_unique_active_tracks,
     enable_cuda_tf32_if_nvidia,
     estimate_gradcache_peak_vram_gib,
     load_models_for_cotrain,
     load_ordered_track_ids_from_manifest,
     pack_unique_track_batch,
+    resolve_effective_u_cap,
     save_cotrain_checkpoints,
     select_clap2_l_pair_slots,
 )
@@ -151,6 +153,12 @@ class Causal22kCSRBatchSampler:
         min_pos: int = 3,
         seed: int = 42,
         inv_sqrt_power: float = 0.5,
+        shared_cand_pool: bool = False,
+        n_shared_negs: int = 128,
+        k_causal: int = 1,
+        hard_neg_table: Any | None = None,
+        hard_neg_k: int = 0,
+        item_artist_ids: np.ndarray | None = None,
     ):
         scripts_dir = str(Path(__file__).resolve().parent)
         if scripts_dir not in sys.path:
@@ -171,7 +179,18 @@ class Causal22kCSRBatchSampler:
         self.batch_size = int(batch_size)
         self.hist_len = int(hist_len)
         self.n_candidates = int(n_candidates)
-        if self.n_candidates < 2:
+        self.shared_cand_pool = bool(shared_cand_pool)
+        self.n_shared_negs = max(0, int(n_shared_negs))
+        self.k_causal = max(1, int(k_causal))
+        self.hard_neg_table = hard_neg_table
+        self.hard_neg_k = max(0, int(hard_neg_k))
+        if self.hard_neg_table is not None:
+            if int(self.hard_neg_table.n_tracks) != int(n_catalog_items):
+                raise ValueError(
+                    f"hard_neg_table.n_tracks={self.hard_neg_table.n_tracks} != "
+                    f"n_catalog_items={int(n_catalog_items)}"
+                )
+        if not self.shared_cand_pool and self.n_candidates < 2:
             raise ValueError(f"n_candidates must be >= 2 for lb_causal22k_csr_v1, got {n_candidates}")
         if self.batch_size > len(self.ds.train_users):
             raise ValueError(
@@ -179,12 +198,21 @@ class Causal22kCSRBatchSampler:
             )
         self.rng = np.random.default_rng(int(seed))
 
-        # Build item -> artist_id lookup from CSR events so negatives exclude target artist
-        self._item_to_art = np.full((int(n_catalog_items),), -1, dtype=np.int64)
+        # Build item -> artist_id lookup from CSR events (overlaid onto optional full catalog artist table)
+        if item_artist_ids is not None:
+            art_arr = np.asarray(item_artist_ids, dtype=np.int64)
+            if art_arr.shape != (int(n_catalog_items),):
+                raise ValueError(
+                    f"item_artist_ids shape {art_arr.shape} != ({int(n_catalog_items)},)"
+                )
+            self._item_to_art = art_arr.copy()
+        else:
+            self._item_to_art = np.full((int(n_catalog_items),), -1, dtype=np.int64)
         self._item_to_art[self.ds.item_idx] = self.ds.artist_id
         self._pool = self.ds.train_catalog_pool
         self._pool_len = int(self._pool.size)
-        if self._pool_len < self.n_candidates:
+        min_pool_req = (self.batch_size + self.n_shared_negs) if self.shared_cand_pool else self.n_candidates
+        if not self.shared_cand_pool and self._pool_len < min_pool_req:
             raise ValueError(
                 f"train_catalog_pool size={self._pool_len} < n_candidates={self.n_candidates}"
             )
@@ -196,7 +224,7 @@ class Causal22kCSRBatchSampler:
         raw = self.ds.sample_batch_np(
             self.rng,
             self.batch_size,
-            k_causal=1,
+            k_causal=self.k_causal,
             balanced_users=True,
             balanced_positions=True,
             n_extra_negs=0,
@@ -209,16 +237,14 @@ class Causal22kCSRBatchSampler:
         h_rec = raw["h_rec"].copy()
         h_dp = raw["h_dp"].copy()
         h_sb = raw["h_sb"].copy()
-        h_mask = raw["h_mask"].copy()
+        h_mask_full = raw["h_mask"].copy()
+        h_mask = h_mask_full.copy()
         h_art = raw["h_art"].copy()
         e_prefix = raw["e_prefix_len"]
         e_item = raw["e_item"]
         e_art = raw["e_art"]
 
         # Mask out events at/after e_prefix AND scrub any track by target artist (unseen-artist parity!)
-        cand_idx = np.empty((B, C), dtype=np.int64)
-        pos_mask = np.zeros((B, C), dtype=bool)
-        pos_mask[:, 0] = True
         for b in range(B):
             plen = int(e_prefix[b])
             p_it = int(e_item[b])
@@ -236,6 +262,127 @@ class Causal22kCSRBatchSampler:
                 h_mask[b, 0] = True
                 h_idx[b, 0] = int(self._pool[0])
 
+        extra_causal: dict[str, torch.Tensor] = {}
+        if self.k_causal > 1:
+            c_pos = raw["c_pos"].copy()
+            c_item = raw["c_item"].copy()
+            c_art = raw["c_art"].copy()
+            c_valid = raw["c_valid"].copy()
+            # Restrict causal targets strictly to tracks ALREADY inside h_idx[b, :hist_l]
+            # (guarantees ZERO extra audio encoder FLOPs!).
+            for b in range(B):
+                vis_items = h_idx[b, h_mask_full[b]]
+                vis_set = {int(x) for x in vis_items.tolist()}
+                for k_i in range(c_valid.shape[1]):
+                    if not c_valid[b, k_i]:
+                        continue
+                    t_prev = int(c_pos[b, k_i])
+                    if t_prev < 0 or t_prev >= self.hist_len or not h_mask_full[b, t_prev]:
+                        c_valid[b, k_i] = False
+                        continue
+                    if int(c_item[b, k_i]) not in vis_set:
+                        c_valid[b, k_i] = False
+                        continue
+            extra_causal = {
+                "causal_pos": torch.from_numpy(c_pos),
+                "causal_item_idx": torch.from_numpy(c_item),
+                "causal_artist_id": torch.from_numpy(c_art),
+                "causal_valid_mask": torch.from_numpy(c_valid),
+                "causal_hist_mask": torch.from_numpy(h_mask_full),
+            }
+
+        if self.shared_cand_pool:
+            # 1D shared candidate pool: B anchor positives + n_shared_negs (hard negs + uniform pool).
+            pos_items = [int(e_item[b]) for b in range(B)]
+            seen_pool: set[int] = set(pos_items)
+            neg_chosen: list[int] = []
+            negs_needed = int(self.n_shared_negs)
+
+            # Rank 5: inject acoustically hard cross-artist negatives from HardNegativeTable
+            if self.hard_neg_table is not None and self.hard_neg_k > 0 and negs_needed > 0:
+                target_hn = min(int(self.hard_neg_k), negs_needed)
+                per_anchor_k = max(1, (target_hn + B - 1) // B + 1)
+                hn_idx, hn_mask = self.hard_neg_table.sample_for_anchors(
+                    np.asarray(pos_items, dtype=np.int64), per_anchor_k, rng=self.rng
+                )
+                for b in range(B):
+                    p_ar = int(e_art[b])
+                    for j in range(hn_idx.shape[1]):
+                        if len(neg_chosen) >= target_hn:
+                            break
+                        if float(hn_mask[b, j]) <= 0.0:
+                            continue
+                        cand = int(hn_idx[b, j])
+                        if cand < 0 or cand >= int(self._item_to_art.shape[0]) or cand in seen_pool:
+                            continue
+                        cand_ar = int(self._item_to_art[cand])
+                        if p_ar >= 0 and (cand_ar < 0 or cand_ar == p_ar):
+                            continue
+                        seen_pool.add(cand)
+                        neg_chosen.append(cand)
+                    if len(neg_chosen) >= target_hn:
+                        break
+
+            # Fill remaining shared negative slots from clean train catalog pool
+            attempts = 0
+            while len(neg_chosen) < negs_needed and attempts < 16:
+                attempts += 1
+                rem = negs_needed - len(neg_chosen)
+                picks = self._pool[self.rng.integers(0, self._pool_len, size=max(rem * 3, 32))]
+                for cand in picks.tolist():
+                    if cand in seen_pool:
+                        continue
+                    seen_pool.add(cand)
+                    neg_chosen.append(cand)
+                    if len(neg_chosen) == negs_needed:
+                        break
+            while len(neg_chosen) < negs_needed:
+                neg_chosen.append(int(self._pool[self.rng.integers(0, self._pool_len)]))
+
+            cand_idx_1d = np.asarray(pos_items + neg_chosen, dtype=np.int64)
+            cand_art_1d = self._item_to_art[cand_idx_1d]
+            C_pool = int(cand_idx_1d.shape[0])
+            pos_mask = np.zeros((B, C_pool), dtype=bool)
+            cand_valid_mask = np.ones((B, C_pool), dtype=bool)
+            for b in range(B):
+                p_it = int(e_item[b])
+                p_ar = int(e_art[b])
+                pos_mask[b, b] = True
+                # Scrub duplicate target items, same-artist tracks, and user history tracks
+                same_it_c = cand_idx_1d == p_it
+                cand_valid_mask[b] &= ~same_it_c
+                if p_ar >= 0:
+                    cand_valid_mask[b] &= (cand_art_1d != p_ar)
+                vis_h = h_idx[b, h_mask[b]]
+                if vis_h.size > 0:
+                    cand_valid_mask[b] &= ~np.isin(cand_idx_1d, vis_h)
+                cand_valid_mask[b, b] = True
+
+            out_batch: dict[str, Any] = {
+                "hist_item_idx": torch.from_numpy(h_idx),
+                "cand_item_idx": torch.from_numpy(cand_idx_1d),
+                "cand_artist_id": torch.from_numpy(cand_art_1d),
+                "target_artist_id": torch.from_numpy(e_art.astype(np.int64).copy()),
+                "hist_engagement": ImplicitEngagement(
+                    completion_ratio=torch.from_numpy(h_comp),
+                    play_count=torch.from_numpy(h_play),
+                    recency_sec=torch.from_numpy(h_rec),
+                    delta_prev_sec=torch.from_numpy(h_dp),
+                    session_boundary=torch.from_numpy(h_sb),
+                ),
+                "hist_mask": torch.from_numpy(h_mask),
+                "pos_mask": torch.from_numpy(pos_mask),
+                "cand_valid_mask": torch.from_numpy(cand_valid_mask),
+            }
+            out_batch.update(extra_causal)
+            return out_batch
+
+        cand_idx = np.empty((B, C), dtype=np.int64)
+        pos_mask = np.zeros((B, C), dtype=bool)
+        pos_mask[:, 0] = True
+        for b in range(B):
+            p_it = int(e_item[b])
+            p_ar = int(e_art[b])
             cand_idx[b, 0] = p_it
             negs_needed = C - 1
             chosen: list[int] = []
@@ -266,7 +413,7 @@ class Causal22kCSRBatchSampler:
             if len(chosen) < negs_needed:
                 cand_idx[b, 1 + len(chosen) :] = chosen[0] if chosen else p_it
 
-        return {
+        out_batch = {
             "hist_item_idx": torch.from_numpy(h_idx),
             "cand_item_idx": torch.from_numpy(cand_idx),
             "hist_engagement": ImplicitEngagement(
@@ -280,6 +427,8 @@ class Causal22kCSRBatchSampler:
             "pos_mask": torch.from_numpy(pos_mask),
             "cand_valid_mask": torch.ones((B, C), dtype=torch.bool),
         }
+        out_batch.update(extra_causal)
+        return out_batch
 
 
 def run_mfu_preflight_gate(
@@ -577,6 +726,29 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--bf16", dest="use_bf16", action="store_true", default=True)
     p.add_argument("--no-bf16", dest="use_bf16", action="store_false")
 
+    # Opt-in true-FLOPs & MFU optimizations (all backward-compatible defaults)
+    p.add_argument(
+        "--shared-cand-pool",
+        action="store_true",
+        default=False,
+        help="Use 1D shared batch candidate pool (B positives + --n-shared-negs) with per-user same-artist/history scrubbing.",
+    )
+    p.add_argument("--n-shared-negs", type=int, default=128, help="Shared negatives added to 1D candidate pool.")
+    p.add_argument("--moco-neg-k", type=int, default=0, help="Detached MoCo ring-buffer negative queue capacity (0 disables).")
+    p.add_argument("--k-causal", type=int, default=1, help="Unseen-artist multi-target causal supervision count per user (default 1; e.g. 16..32).")
+    p.add_argument("--causal-loss-weight", type=float, default=1.0, help="Weight on auxiliary k_causal > 1 InfoNCE loss.")
+    p.add_argument("--subcrop-t", type=int, default=0, help="Deterministic center sub-crop token length (e.g. 128; 0 disables).")
+    p.add_argument("--subcrop-frac", type=float, default=0.0, help="Fraction of steps using --subcrop-t before full T=240 cooldown.")
+    p.add_argument(
+        "--dynamic-u-bucket",
+        action="store_true",
+        default=False,
+        help="On NVIDIA CUDA, round U up to nearest --micro-bs multiple instead of padding to --u-static (auto static fallback on XLA/TPU/ROCm).",
+    )
+    p.add_argument("--hard-neg-table", type=str, default=None, help="Optional pre-mined HardNegativeTable NPZ injected into shared candidate pool.")
+    p.add_argument("--hard-neg-k", type=int, default=0, help="Number of acoustically hard cross-artist negatives injected from --hard-neg-table.")
+    p.add_argument("--cautious-wd", action="store_true", default=False, help="Enable Cautious Weight Decay (applied strictly where update * param >= 0).")
+
     # GradCache static packing & batching
     p.add_argument("--u-static", type=int, default=512, help="Fixed unique-track buffer size (multiple of --micro-bs).")
     p.add_argument("--micro-bs", type=int, default=32, help="AudioEncoder micro-batch size for Pass 1 & Pass 3.")
@@ -814,6 +986,11 @@ def run_cotrain(args: argparse.Namespace) -> dict[str, Any]:
         csr_sampler: Causal22kCSRBatchSampler | None = None
         train_loader: Any = None
         if shard_schema == "lb_causal22k_csr_v1":
+            hn_table = None
+            if args.hard_neg_table is not None:
+                from eigenrhythm.encoder_v2.hard_neg_miner import HardNegativeTable
+
+                hn_table = HardNegativeTable.load_npz(args.hard_neg_table)
             csr_sampler = Causal22kCSRBatchSampler(
                 args.shard_dir,
                 n_catalog_items=int(frontend_store.n_items),
@@ -821,6 +998,11 @@ def run_cotrain(args: argparse.Namespace) -> dict[str, Any]:
                 hist_len=int(args.hist_len),
                 n_candidates=int(args.n_candidates),
                 seed=int(args.seed),
+                shared_cand_pool=bool(args.shared_cand_pool),
+                n_shared_negs=int(args.n_shared_negs),
+                k_causal=int(args.k_causal),
+                hard_neg_table=hn_table,
+                hard_neg_k=int(args.hard_neg_k),
             )
             shard_manifest = csr_sampler.manifest
             shard_users_train = len(csr_sampler)
@@ -885,6 +1067,14 @@ def run_cotrain(args: argparse.Namespace) -> dict[str, Any]:
             attn_impl=str(args.attn_impl),
             cache_frozen_prefix=str(args.cache_frozen_prefix),
             guard_deferred_prealloc=bool(args.guard_deferred_prealloc),
+            shared_cand_pool=bool(args.shared_cand_pool),
+            k_causal=int(args.k_causal),
+            causal_loss_weight=float(args.causal_loss_weight),
+            moco_neg_k=int(args.moco_neg_k),
+            subcrop_t=int(args.subcrop_t),
+            subcrop_frac=float(args.subcrop_frac),
+            dynamic_u_bucket=bool(args.dynamic_u_bucket),
+            cautious_wd=bool(args.cautious_wd),
             strip_untrained_trajectory=bool(args.strip_untrained_trajectory),
             encoder_eval_mode=bool(args.encoder_eval_mode),
             overflow_policy=str(args.overflow_policy),
@@ -1005,10 +1195,25 @@ def run_cotrain(args: argparse.Namespace) -> dict[str, Any]:
             torch.Tensor,
             tuple[torch.Tensor, torch.Tensor, torch.Tensor, np.ndarray, torch.Tensor] | None,
         ]:
+            u_eff_pf = int(cotrain_cfg.u_static)
+            if bool(cotrain_cfg.dynamic_u_bucket):
+                n_uniq_pf = count_unique_active_tracks(
+                    b["hist_item_idx"],
+                    b["cand_item_idx"],
+                    hist_mask=b.get("hist_mask"),
+                    cand_valid_mask=b.get("cand_valid_mask"),
+                )
+                u_eff_pf = resolve_effective_u_cap(
+                    n_uniq_pf,
+                    u_static=int(cotrain_cfg.u_static),
+                    micro_bs=int(cotrain_cfg.micro_bs),
+                    dynamic_u_bucket=True,
+                    device=dev,
+                )
             packed = pack_unique_track_batch(
                 b["hist_item_idx"].detach().cpu(),
                 b["cand_item_idx"].detach().cpu(),
-                u_static=cotrain_cfg.u_static,
+                u_static=u_eff_pf,
                 n_catalog_items=frontend_store.n_items,
                 hist_mask=b.get("hist_mask"),
                 cand_valid_mask=b.get("cand_valid_mask"),
@@ -1018,7 +1223,10 @@ def run_cotrain(args: argparse.Namespace) -> dict[str, Any]:
             fut = frontend_store.submit_read_batch(packed.unique_track_ids)
             pair_pf: tuple[torch.Tensor, torch.Tensor, torch.Tensor, np.ndarray, torch.Tensor] | None = None
             if need_live_pair_pf:
-                k_pair = int(cotrain_cfg.clap2_l_pair_k) if int(cotrain_cfg.clap2_l_pair_k) > 0 else int(cotrain_cfg.u_static)
+                raw_kp = int(cotrain_cfg.clap2_l_pair_k) if int(cotrain_cfg.clap2_l_pair_k) > 0 else u_eff_pf
+                k_pair = min(raw_kp, u_eff_pf)
+                mb = int(cotrain_cfg.micro_bs)
+                k_pair = max(mb, (k_pair // mb) * mb) if u_eff_pf >= mb else u_eff_pf
                 sel_slots, sel_track_ids, sel_active = select_clap2_l_pair_slots(
                     packed, k_pair=k_pair, global_step=int(pair_step)
                 )

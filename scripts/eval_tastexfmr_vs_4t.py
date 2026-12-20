@@ -554,13 +554,20 @@ def compute_v231_linear_scores_p6(
     *,
     emb_npz: Path | None = None,
     cf_cache_dir: Path | None = None,
+    device: str | torch.device = "cpu",
 ) -> dict[str, np.ndarray]:
+    dev_str = str(torch.device(device))
     bdir = DATA_DIR / "bench_p6"
     pack = load_fast_pack(bdir / "fast_pack_p6f.npz")
     arts = p6_data["arts"]
     held_r6 = p6_data["held_r6"]
     views, _, _ = build_rich_encoder_views(
-        emb_npz or P6_NPZ, raw_loudness=pack.dynamics[:, 8], include_cf_enc=False, use_trajectory=True, seed=seed
+        emb_npz or P6_NPZ,
+        raw_loudness=pack.dynamics[:, 8],
+        include_cf_enc=False,
+        use_trajectory=True,
+        device=dev_str,
+        seed=seed,
     )
     train_w2 = bdir / "bench_1k_cache/ext_lb_train_40k.npz"
     cf_bundle = train_inductive_cf_bundle(
@@ -575,7 +582,7 @@ def compute_v231_linear_scores_p6(
         svd_dim=384,
         woodbury_rank=384,
         train_oof=False,
-        device="cpu",
+        device=dev_str,
         seed=seed,
         cache_path=(cf_cache_dir or V231_CF_CACHE) / f"p6_ind_cf_wave2_s{seed}.npz",
         need_main_model=False,
@@ -598,7 +605,7 @@ def compute_v231_linear_scores_p6(
     ]
     for sp in pa_specs:
         sp.bg_gram = bg[sp.name]
-    u_pa = EigenRhythmUnifiedV3(pa_specs, make_p6g_v3_config())
+    u_pa = EigenRhythmUnifiedV3(pa_specs, make_p6g_v3_config(), device=dev_str)
     pa_val = combine_track_and_artist_coherence(
         *u_pa.score_components(val_items, arts, compute_artist_coherence=True), arts, beta=0.35, tau=2.0, variance_preserve=True
     ).astype(np.float32)
@@ -617,7 +624,7 @@ def compute_v231_linear_scores_p6(
     for sp in s1_specs:
         if sp.name in bg:
             sp.bg_gram = bg[sp.name]
-    u_s1 = EigenRhythmUnifiedV3(s1_specs, make_p6g_v3_config())
+    u_s1 = EigenRhythmUnifiedV3(s1_specs, make_p6g_v3_config(), device=dev_str)
     s1_val = combine_track_and_artist_coherence(
         *u_s1.score_components(val_items, arts, compute_artist_coherence=True), arts, beta=0.35, tau=2.0, variance_preserve=True
     ).astype(np.float32)
@@ -633,7 +640,9 @@ def compute_v231_linear_scores_ug1k(
     *,
     emb_npz: Path | None = None,
     cf_cache_dir: Path | None = None,
+    device: str | torch.device = "cpu",
 ) -> dict[str, np.ndarray]:
+    dev_str = str(torch.device(device))
     ug_dir = DATA_DIR / "bench_underground_1k"
     corpus = ug_data["corpus"]
     arts = ug_data["arts"]
@@ -641,7 +650,12 @@ def compute_v231_linear_scores_ug1k(
     dyn_ug_raw = np.asarray(np.load(ug_dir / "embeddings_v2/dynamics.npy", mmap_mode="r"), dtype=np.float32).mean(axis=1)
     mix_db_ug = dyn_ug_raw[:, 0] if dyn_ug_raw.shape[-1] == 8 else dyn_ug_raw[:, 8]
     views, _, _ = build_rich_encoder_views(
-        emb_npz or UG_NPZ, raw_loudness=mix_db_ug, include_cf_enc=False, use_trajectory=True, seed=seed
+        emb_npz or UG_NPZ,
+        raw_loudness=mix_db_ug,
+        include_cf_enc=False,
+        use_trajectory=True,
+        device=dev_str,
+        seed=seed,
     )
     ext_w2 = ug_dir / "external_lb_underground.npz"
     cf_inputs, _, anchor_idx = get_cf_projector_audio_inputs(views)
@@ -657,7 +671,7 @@ def compute_v231_linear_scores_ug1k(
         svd_dim=384,
         woodbury_rank=384,
         train_oof=False,
-        device="cpu",
+        device=dev_str,
         seed=seed,
         cache_path=(cf_cache_dir or V231_CF_CACHE) / f"ug1k_ind_cf_wave2_s{seed}.npz",
         need_main_model=False,
@@ -680,7 +694,7 @@ def compute_v231_linear_scores_ug1k(
     ]
     for sp in pa_specs:
         sp.bg_gram = bg[sp.name]
-    u_pa = EigenRhythmUnifiedV3(pa_specs, make_p6g_v3_config())
+    u_pa = EigenRhythmUnifiedV3(pa_specs, make_p6g_v3_config(), device=dev_str)
     pa_val = combine_track_and_artist_coherence(
         *u_pa.score_components(val_items, arts, compute_artist_coherence=True), arts, beta=0.35, tau=2.0, variance_preserve=True
     ).astype(np.float32)
@@ -699,7 +713,7 @@ def compute_v231_linear_scores_ug1k(
     for sp in s1_specs:
         if sp.name in bg:
             sp.bg_gram = bg[sp.name]
-    u_s1 = EigenRhythmUnifiedV3(s1_specs, make_p6g_v3_config())
+    u_s1 = EigenRhythmUnifiedV3(s1_specs, make_p6g_v3_config(), device=dev_str)
     s1_val = combine_track_and_artist_coherence(
         *u_s1.score_components(val_items, arts, compute_artist_coherence=True), arts, beta=0.35, tau=2.0, variance_preserve=True
     ).astype(np.float32)
