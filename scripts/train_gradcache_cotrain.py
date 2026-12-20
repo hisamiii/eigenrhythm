@@ -137,10 +137,12 @@ def check_hf_storage_budget(
 
 
 class Causal22kCSRBatchSampler:
-    """Index-only `GradCache` batch sampler over `lb_causal22k_csr_v1` shards (single source of truth).
+    """Index-only `GradCache` batch sampler over `lb_causal22k_csr_v1`/`v2` shards (single source of truth).
 
     Reuses `Causal22kDataset` from `scripts/train_tastexfmr_causal22k.py` so leakage checks,
     artist-balanced sampling, and unseen-artist target scrubbing stay 100% shared.
+    When `use_shards_v2=True`, loads strictly causal `shards_4096_v2` engagement/skip arrays
+    via `build_causal_history_completion(...)` with `is_skip_proxy[:, last_valid]` strictly zeroed.
     """
 
     def __init__(
@@ -160,11 +162,19 @@ class Causal22kCSRBatchSampler:
         hard_neg_table: Any | None = None,
         hard_neg_k: int = 0,
         item_artist_ids: np.ndarray | None = None,
+        use_shards_v2: bool = False,
     ):
         scripts_dir = str(Path(__file__).resolve().parent)
         if scripts_dir not in sys.path:
             sys.path.insert(0, scripts_dir)
         from train_tastexfmr_causal22k import Causal22kDataset
+
+        self.use_shards_v2 = bool(use_shards_v2)
+        self._build_causal_history_completion = None
+        if self.use_shards_v2:
+            from build_shards_4096_v2 import build_causal_history_completion
+
+            self._build_causal_history_completion = build_causal_history_completion
 
         self.ds = Causal22kDataset(
             Path(shard_dir),
@@ -175,6 +185,7 @@ class Causal22kCSRBatchSampler:
             eval_n_neg=0,
             max_val_users=0,
             seed=int(seed),
+            load_v2_signals=self.use_shards_v2,
         )
         self.manifest: dict[str, Any] = self.ds.manifest
         self.batch_size = int(batch_size)
@@ -262,6 +273,86 @@ class Causal22kCSRBatchSampler:
             if not h_mask[b].any():
                 h_mask[b, 0] = True
                 h_idx[b, 0] = int(self._pool[0])
+
+        h_rel_age: np.ndarray | None = None
+        h_prev_skip: np.ndarray | None = None
+        h_is_skip: np.ndarray | None = None
+        if self.use_shards_v2:
+            assert self._build_causal_history_completion is not None
+            h_same30 = raw["h_same30"].copy()
+            h_log_dt_prev = raw["h_log_dt_prev"].copy()
+            h_rel_age = raw["h_rel_age_days"].copy()
+            h_prev_skip = raw["h_prev_is_skip_proxy"].copy()
+            h_causal_comp = raw["h_causal_comp_v2"].copy()
+            h_comp_v2 = raw["h_comp_v2"].copy()
+            h_is_skip = raw["h_is_skip_proxy"].copy()
+            h_ts = raw["h_ts"]
+
+            # Strictly causal completion (uses causal_completion_v2 at each row's last valid index)
+            h_comp = self._build_causal_history_completion(
+                h_comp_v2, h_causal_comp, valid_mask=h_mask
+            ).astype(np.float32)
+            # Recompute session_boundary & delta_prev_sec from v2 strictly causal arrays
+            h_sb = np.where(h_same30 >= 0.5, 0.0, 1.0).astype(np.float32)
+            h_dp = np.expm1(np.clip(h_log_dt_prev, 0.0, 25.0)).astype(np.float32)
+
+            for b in range(B):
+                plen = int(e_prefix[b])
+                # Defense-in-depth: NEVER allow unshifted is_skip_proxy at/after last valid index (plen - 1)
+                # or any target timestamp >= ts[plen] to leak into any history engagement tensor.
+                if plen > 0:
+                    h_comp[b, plen - 1] = h_causal_comp[b, plen - 1]
+                    h_is_skip[b, plen - 1 :] = 0.0
+                    h_sb[b, 0] = 1.0
+                else:
+                    h_is_skip[b, :] = 0.0
+                valid_idx = np.flatnonzero(h_mask[b])
+                if valid_idx.size > 0:
+                    last_v = int(valid_idx[-1])
+                    h_is_skip[b, last_v:] = 0.0
+                    ref_ts = float(h_ts[b, last_v])
+                    h_rec[b, :] = np.where(
+                        h_mask[b],
+                        np.maximum(0.0, ref_ts - h_ts[b, :].astype(np.float32)),
+                        0.0,
+                    )
+                else:
+                    h_rec[b, :] = 0.0
+                if plen < self.hist_len:
+                    h_comp[b, plen:] = 0.0
+                    h_dp[b, plen:] = 0.0
+                    h_sb[b, plen:] = 0.0
+                    h_rel_age[b, plen:] = 0.0
+                    h_prev_skip[b, plen:] = 0.0
+                # Zero non-valid scrubbed slots to eliminate residual metadata noise
+                inv_m = ~h_mask[b]
+                h_rel_age[b, inv_m] = 0.0
+                h_prev_skip[b, inv_m] = 0.0
+                h_is_skip[b, inv_m] = 0.0
+                h_sb[b, inv_m] = 0.0
+                h_dp[b, inv_m] = 0.0
+                h_comp[b, inv_m] = 0.0
+
+        def _make_hist_engagement() -> ImplicitEngagement:
+            if self.use_shards_v2:
+                assert h_rel_age is not None and h_prev_skip is not None and h_is_skip is not None
+                return ImplicitEngagement(
+                    completion_ratio=torch.from_numpy(h_comp),
+                    play_count=torch.from_numpy(h_play),
+                    recency_sec=torch.from_numpy(h_rec),
+                    delta_prev_sec=torch.from_numpy(h_dp),
+                    session_boundary=torch.from_numpy(h_sb),
+                    rel_age_days=torch.from_numpy(h_rel_age),
+                    prev_is_skip_proxy=torch.from_numpy(h_prev_skip),
+                    is_skip_proxy=torch.from_numpy(h_is_skip),
+                )
+            return ImplicitEngagement(
+                completion_ratio=torch.from_numpy(h_comp),
+                play_count=torch.from_numpy(h_play),
+                recency_sec=torch.from_numpy(h_rec),
+                delta_prev_sec=torch.from_numpy(h_dp),
+                session_boundary=torch.from_numpy(h_sb),
+            )
 
         extra_causal: dict[str, torch.Tensor] = {}
         if self.k_causal > 1:
@@ -364,13 +455,7 @@ class Causal22kCSRBatchSampler:
                 "cand_item_idx": torch.from_numpy(cand_idx_1d),
                 "cand_artist_id": torch.from_numpy(cand_art_1d),
                 "target_artist_id": torch.from_numpy(e_art.astype(np.int64).copy()),
-                "hist_engagement": ImplicitEngagement(
-                    completion_ratio=torch.from_numpy(h_comp),
-                    play_count=torch.from_numpy(h_play),
-                    recency_sec=torch.from_numpy(h_rec),
-                    delta_prev_sec=torch.from_numpy(h_dp),
-                    session_boundary=torch.from_numpy(h_sb),
-                ),
+                "hist_engagement": _make_hist_engagement(),
                 "hist_mask": torch.from_numpy(h_mask),
                 "pos_mask": torch.from_numpy(pos_mask),
                 "cand_valid_mask": torch.from_numpy(cand_valid_mask),
@@ -417,13 +502,7 @@ class Causal22kCSRBatchSampler:
         out_batch = {
             "hist_item_idx": torch.from_numpy(h_idx),
             "cand_item_idx": torch.from_numpy(cand_idx),
-            "hist_engagement": ImplicitEngagement(
-                completion_ratio=torch.from_numpy(h_comp),
-                play_count=torch.from_numpy(h_play),
-                recency_sec=torch.from_numpy(h_rec),
-                delta_prev_sec=torch.from_numpy(h_dp),
-                session_boundary=torch.from_numpy(h_sb),
-            ),
+            "hist_engagement": _make_hist_engagement(),
             "hist_mask": torch.from_numpy(h_mask),
             "pos_mask": torch.from_numpy(pos_mask),
             "cand_valid_mask": torch.ones((B, C), dtype=torch.bool),
@@ -666,8 +745,20 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument(
         "--shard-dir",
         type=str,
-        required=True,
-        help="Path to zero-leakage packed taste_shards directory containing manifest.json.",
+        default=None,
+        help="Path to zero-leakage packed taste_shards directory containing manifest.json (or use --shards-v2-dir).",
+    )
+    p.add_argument(
+        "--shards-v2-dir",
+        type=str,
+        default=None,
+        help="Opt-in path to shards_4096_v2 directory (lb_causal22k_csr_v2) enabling strictly causal v2 engagement/skip signals.",
+    )
+    p.add_argument(
+        "--use-shards-v2",
+        action="store_true",
+        default=False,
+        help="Opt-in flag to load strictly causal engagement/skip arrays from lb_causal22k_csr_v2 shards.",
     )
     p.add_argument(
         "--encoder-ckpt",
@@ -749,6 +840,20 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--hard-neg-table", type=str, default=None, help="Optional pre-mined HardNegativeTable NPZ injected into shared candidate pool.")
     p.add_argument("--hard-neg-k", type=int, default=0, help="Number of acoustically hard cross-artist negatives injected from --hard-neg-table.")
     p.add_argument("--cautious-wd", action="store_true", default=False, help="Enable Cautious Weight Decay (applied strictly where update * param >= 0).")
+    p.add_argument(
+        "--wave0-aspect6",
+        action="store_true",
+        default=False,
+        help="Opt-in Wave-0 TasteXfmr un-bottlenecked mode (M_a=6 aspects, M_pos=24 prototypes, max routing, v2 session/recency emb).",
+    )
+    p.add_argument("--n-aspects", type=int, default=0, help="Override TasteXfmr n_aspects (0 preserves ckpt; 6 for Wave-0).")
+    p.add_argument("--n-pos-prototypes", type=int, default=0, help="Override TasteXfmr n_pos_prototypes (0 preserves ckpt; 24 for Wave-0).")
+    p.add_argument(
+        "--use-v2-session-recency-emb",
+        action="store_true",
+        default=False,
+        help="Opt-in causal v2 session/recency/prev-skip residual embedding on TasteXfmr.",
+    )
 
     # GradCache static packing & batching
     p.add_argument("--u-static", type=int, default=512, help="Fixed unique-track buffer size (multiple of --micro-bs).")
@@ -838,6 +943,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     if pre_args.preset is not None:
         p.set_defaults(**GRADCACHE_COTRAIN_PRESETS[str(pre_args.preset)])
     args = p.parse_args(argv)
+    if not args.shard_dir and not args.shards_v2_dir:
+        p.error("one of --shard-dir or --shards-v2-dir is required")
     if getattr(args, "no_hf_push", False) and (args.hf_repo or args.hf_ckpt_prefix):
         log.info("HF push disabled (--no-hf-push); ignoring --hf-repo/--hf-ckpt-prefix for local-first checkpointing.")
     return args
@@ -912,6 +1019,10 @@ def run_cotrain(args: argparse.Namespace) -> dict[str, Any]:
             use_encoder_ema=bool(args.use_encoder_ema),
             use_tastexfmr_ema=bool(args.use_tastexfmr_ema),
             map_location="cpu",
+            wave0_aspect6=bool(getattr(args, "wave0_aspect6", False)),
+            n_aspects=int(getattr(args, "n_aspects", 0)),
+            n_pos_prototypes=int(getattr(args, "n_pos_prototypes", 0)),
+            use_v2_session_recency_emb=bool(getattr(args, "use_v2_session_recency_emb", False)),
         )
         assert_no_catalog_buffer_leakage(taste_model)
 
@@ -979,21 +1090,29 @@ def run_cotrain(args: argparse.Namespace) -> dict[str, Any]:
             for p in ref_encoder.parameters():
                 p.requires_grad = False
 
-        shard_manifest_path = Path(args.shard_dir) / "manifest.json"
+        eff_shard_dir = str(args.shards_v2_dir) if getattr(args, "shards_v2_dir", None) else str(args.shard_dir)
+        want_shards_v2 = bool(getattr(args, "use_shards_v2", False) or getattr(args, "shards_v2_dir", None))
+        shard_manifest_path = Path(eff_shard_dir) / "manifest.json"
         shard_schema = ""
         if shard_manifest_path.is_file():
             shard_schema = str(json.loads(shard_manifest_path.read_text(encoding="utf-8")).get("schema_version", ""))
 
+        if want_shards_v2 and shard_schema != "lb_causal22k_csr_v2":
+            raise ValueError(
+                f"Fail-closed: --use-shards-v2/--shards-v2-dir requires schema_version='lb_causal22k_csr_v2', "
+                f"got {shard_schema!r} at {eff_shard_dir}"
+            )
+
         csr_sampler: Causal22kCSRBatchSampler | None = None
         train_loader: Any = None
-        if shard_schema == "lb_causal22k_csr_v1":
+        if shard_schema in ("lb_causal22k_csr_v1", "lb_causal22k_csr_v2"):
             hn_table = None
             if args.hard_neg_table is not None:
                 from eigenrhythm.encoder_v2.hard_neg_miner import HardNegativeTable
 
                 hn_table = HardNegativeTable.load_npz(args.hard_neg_table)
             csr_sampler = Causal22kCSRBatchSampler(
-                args.shard_dir,
+                eff_shard_dir,
                 n_catalog_items=int(frontend_store.n_items),
                 batch_size=int(args.batch_size),
                 hist_len=int(args.hist_len),
@@ -1004,12 +1123,15 @@ def run_cotrain(args: argparse.Namespace) -> dict[str, Any]:
                 k_causal=int(args.k_causal),
                 hard_neg_table=hn_table,
                 hard_neg_k=int(args.hard_neg_k),
+                use_shards_v2=want_shards_v2,
             )
             shard_manifest = csr_sampler.manifest
             shard_users_train = len(csr_sampler)
             log.info(
-                "Loaded lb_causal22k_csr_v1 shards from %s (train_users=%d, hist_len=%d, n_candidates=%d)",
-                args.shard_dir,
+                "Loaded %s shards from %s (use_shards_v2=%s, train_users=%d, hist_len=%d, n_candidates=%d)",
+                shard_schema,
+                eff_shard_dir,
+                want_shards_v2,
                 shard_users_train,
                 int(args.hist_len),
                 int(args.n_candidates),
@@ -1019,7 +1141,7 @@ def run_cotrain(args: argparse.Namespace) -> dict[str, Any]:
                 frozen_catalog if frozen_catalog is not None else _IndexOnlyCatalogShim(n_items=frontend_store.n_items)
             )
             train_loader, _val_loader, _pop_prior, shard_manifest = build_taste_dataloaders(
-                args.shard_dir,
+                eff_shard_dir,
                 cat_for_loader,
                 batch_size=int(args.batch_size),
                 hist_len=int(args.hist_len),

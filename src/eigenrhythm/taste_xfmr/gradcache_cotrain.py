@@ -121,6 +121,7 @@ TRACK_AUDIO_FIELDS: tuple[str, ...] = (
     "stem_active",
     "global_acoustic",
     "acoustic_mrl_emb",
+    "clap2_l_emb",
     "cf_emb",
 )
 _NO_DECAY_TOKENS: tuple[str, ...] = (
@@ -195,6 +196,37 @@ GRADCACHE_COTRAIN_PRESETS: dict[str, dict[str, Any]] = {
         "cross_head_vicreg_var_weight": 0.05,
         "cf_koleo_weight": 0.10,
         "cf_var_weight": 0.05,
+        "log_every": 20,
+        "ckpt_every": 200,
+        "no_hf_push": True,
+    },
+    "622c": {
+        "hist_len": 128,
+        "batch_size": 16,
+        "n_candidates": 64,
+        "u_static": 1920,
+        "micro_bs": 64,
+        "steps": 1600,
+        "warmup_steps": 80,
+        "encoder_lr": 2.0e-5,
+        "tastexfmr_lr": 5e-5,
+        "anchor_weight": 0.50,
+        "anchor_include_cf": False,
+        "clap2_l_chunk_consistency_weight": 0.50,
+        "clap2_l_pair_k": 128,
+        "cross_head_vicreg_cov_weight": 0.005,
+        "cross_head_vicreg_var_weight": 0.05,
+        "cf_koleo_weight": 0.10,
+        "cf_var_weight": 0.05,
+        "k_causal": 24,
+        "shared_cand_pool": True,
+        "moco_neg_k": 4096,
+        "cautious_wd": True,
+        "wave0_aspect6": True,
+        "n_aspects": 6,
+        "n_pos_prototypes": 24,
+        "use_v2_session_recency_emb": True,
+        "use_shards_v2": True,
         "log_every": 20,
         "ckpt_every": 200,
         "no_hf_push": True,
@@ -352,7 +384,15 @@ def resolve_global_acoustic_head_order(
     )
     clap2_l_dim = int(getattr(audio_encoder.cfg, "clap2_l_dim", 0)) if has_clap2_l else 0
     full_dim = base_dim + clap2_l_dim
+    separate_clap2_l = int(getattr(taste_cfg, "clap2_l_dim", 0)) > 0
 
+    if separate_clap2_l:
+        if glob_dim == base_dim:
+            return LEGACY_GLOBAL_ACOUSTIC_HEAD_ORDER
+        raise ValueError(
+            f"TasteXfmr uses separate clap2_l_dim={taste_cfg.clap2_l_dim}, so global_acoustic_dim={glob_dim} "
+            f"must match base_dim={base_dim} (mulan+clap2+mert)"
+        )
     if has_clap2_l and glob_dim == full_dim:
         return GLOBAL_ACOUSTIC_HEAD_ORDER
     if glob_dim == base_dim:
@@ -420,6 +460,22 @@ def resolve_active_audio_fields(
                 f"AudioEncoder acoustic_mrl_dim={audio_encoder.cfg.acoustic_mrl_dim}"
             )
         fields.append("acoustic_mrl_emb")
+    if int(getattr(taste_cfg, "clap2_l_dim", 0)) > 0:
+        has_c2l = (
+            bool(getattr(audio_encoder.cfg, "use_clap2_l_head", False))
+            and getattr(audio_encoder, "clap2_l_head", None) is not None
+        )
+        if not has_c2l:
+            raise ValueError(
+                "TasteXfmr expects clap2_l_emb (clap2_l_dim > 0) "
+                "but AudioEncoder has use_clap2_l_head=False / clap2_l_head=None"
+            )
+        if int(taste_cfg.clap2_l_dim) != int(audio_encoder.cfg.clap2_l_dim):
+            raise ValueError(
+                f"TasteXfmr clap2_l_dim={taste_cfg.clap2_l_dim} != "
+                f"AudioEncoder clap2_l_dim={audio_encoder.cfg.clap2_l_dim}"
+            )
+        fields.append("clap2_l_emb")
     if int(taste_cfg.cf_dim) > 0:
         if int(taste_cfg.cf_dim) != int(audio_encoder.cfg.cf_dim):
             raise ValueError(
@@ -1727,6 +1783,7 @@ def _table_tuple_to_track_audio_features(
         stem_active=by_name["stem_active"],
         global_acoustic=by_name.get("global_acoustic"),
         acoustic_mrl_emb=by_name.get("acoustic_mrl_emb"),
+        clap2_l_emb=by_name.get("clap2_l_emb"),
         cf_emb=by_name.get("cf_emb"),
     )
 
@@ -1754,6 +1811,7 @@ def _blend_track_audio_features(
         stem_active=_sel(refreshed.stem_active, frozen.stem_active),  # type: ignore[arg-type]
         global_acoustic=_sel(refreshed.global_acoustic, frozen.global_acoustic),
         acoustic_mrl_emb=_sel(refreshed.acoustic_mrl_emb, frozen.acoustic_mrl_emb),
+        clap2_l_emb=_sel(refreshed.clap2_l_emb, frozen.clap2_l_emb),
         cf_emb=_sel(refreshed.cf_emb, frozen.cf_emb),
     )
 
@@ -1793,6 +1851,9 @@ class TasteGradCacheForwardLossModule(nn.Module):
         log_q_correction: torch.Tensor | None,
         skip_cand_mask: torch.Tensor | None,
         *z_table_tensors: torch.Tensor,
+        rel_age_days: torch.Tensor | None = None,
+        prev_is_skip_proxy: torch.Tensor | None = None,
+        is_skip_proxy: torch.Tensor | None = None,
     ) -> torch.Tensor:
         table = _table_tuple_to_track_audio_features(z_table_tensors, self.active_fields)
         hist_audio = table.gather_leading(hist_local_idx)
@@ -1803,6 +1864,9 @@ class TasteGradCacheForwardLossModule(nn.Module):
             recency_sec=recency_sec,
             delta_prev_sec=delta_prev_sec,
             session_boundary=session_boundary,
+            rel_age_days=rel_age_days,
+            prev_is_skip_proxy=prev_is_skip_proxy,
+            is_skip_proxy=is_skip_proxy,
         )
         out = self.taste_model(hist_audio, hist_eng, hist_mask, cand_audio=cand_audio)
         loss, _ = self.criterion(
@@ -1879,6 +1943,12 @@ def stage1_anchor_loss(
     if "acoustic_mrl_emb" in z_mb and "acoustic_mrl_emb" in z_ref_mb:
         z = F.normalize(z_mb["acoustic_mrl_emb"].float(), dim=-1)
         zr = F.normalize(z_ref_mb["acoustic_mrl_emb"].detach().float(), dim=-1)
+        per_track = per_track + (1.0 - (z * zr).sum(dim=-1))
+        n_terms += 1
+
+    if "clap2_l_emb" in z_mb and "clap2_l_emb" in z_ref_mb:
+        z = F.normalize(z_mb["clap2_l_emb"].float(), dim=-1)
+        zr = F.normalize(z_ref_mb["clap2_l_emb"].detach().float(), dim=-1)
         per_track = per_track + (1.0 - (z * zr).sum(dim=-1))
         n_terms += 1
 
@@ -1998,6 +2068,8 @@ def compute_gradcache_aux_losses(
     heads: dict[str, torch.Tensor] = {}
     if "global_acoustic" in z_map and global_head_order:
         heads = split_global_acoustic_heads(z_map["global_acoustic"], global_head_order, global_head_dims)
+    if "clap2_l_emb" not in heads and "clap2_l_emb" in z_map:
+        heads["clap2_l_emb"] = z_map["clap2_l_emb"]
 
     weighted = zero
     if want_c2l and "clap2_l_emb" in heads:
@@ -2595,6 +2667,7 @@ def estimate_gradcache_peak_vram_gib(
         + int(t_cfg.n_stems_gate) * 3
         + int(t_cfg.global_acoustic_dim)
         + int(t_cfg.acoustic_mrl_dim)
+        + int(getattr(t_cfg, "clap2_l_dim", 0))
         + int(t_cfg.cf_dim)
     )
     z_bytes_per_track = 3 * z_dims_per_track * 4
@@ -2749,7 +2822,7 @@ class GradCacheCoTrainer:
                 unfreeze_blocks=self.cfg.encoder_unfreeze_blocks,
                 unfreeze_readout_heads=self.cfg.unfreeze_readout_heads,
                 include_global_heads="global_acoustic" in self.active_fields,
-                include_clap2_l="clap2_l_emb" in self.global_head_order,
+                include_clap2_l=("clap2_l_emb" in self.global_head_order) or ("clap2_l_emb" in self.active_fields),
                 include_acoustic_mrl="acoustic_mrl_emb" in self.active_fields,
                 include_cf="cf_emb" in self.active_fields,
                 unfreeze_cf_branch=self.cfg.unfreeze_cf_branch,
@@ -3082,14 +3155,21 @@ class GradCacheCoTrainer:
         """Resolve real 2nd-chunk `clap2_l` reference `(U_curr, D_c2l)` + bool mask from configured stores."""
         u_curr = int(packed.unique_track_ids.shape[0])
         micro_bs = int(self.cfg.micro_bs)
-        if "clap2_l_emb" not in self.global_head_order:
+        c2l_separate = "clap2_l_emb" in self.active_fields
+        c2l_in_global = "clap2_l_emb" in self.global_head_order
+        if not (c2l_separate or c2l_in_global):
             raise ValueError(
-                "clap2_l_chunk_consistency_weight > 0 requires 'clap2_l_emb' in global_head_order "
-                "(v2.3.1-polish 2496-d checkpoint)"
+                "clap2_l_chunk_consistency_weight > 0 requires 'clap2_l_emb' in active_fields or global_head_order "
+                "(v2.3.1-polish 2496-d checkpoint or wave0_aspect6 separate clap2_l_emb)"
             )
-        glob_idx = self.active_fields.index("global_acoustic")
-        c2l_dim = int(self.global_head_dims[self.global_head_order.index("clap2_l_emb")])
-        c2l_off = sum(int(d) for d in self.global_head_dims[: self.global_head_order.index("clap2_l_emb")])
+        if c2l_separate:
+            glob_idx = self.active_fields.index("clap2_l_emb")
+            c2l_dim = int(self.audio_encoder.cfg.clap2_l_dim)
+            c2l_off = 0
+        else:
+            glob_idx = self.active_fields.index("global_acoustic")
+            c2l_dim = int(self.global_head_dims[self.global_head_order.index("clap2_l_emb")])
+            c2l_off = sum(int(d) for d in self.global_head_dims[: self.global_head_order.index("clap2_l_emb")])
 
         # Path A: pre-extracted 2nd-chunk clap2_l table (zero extra encoder forward!)
         if self.clap2_l_pair_table is not None:
@@ -3351,6 +3431,7 @@ class GradCacheCoTrainer:
             stem_active=q_by_name["stem_active"],
             global_acoustic=q_by_name.get("global_acoustic"),
             acoustic_mrl_emb=q_by_name.get("acoustic_mrl_emb"),
+            clap2_l_emb=q_by_name.get("clap2_l_emb"),
             cf_emb=q_by_name.get("cf_emb"),
         )
 
@@ -3367,6 +3448,7 @@ class GradCacheCoTrainer:
             stem_active=torch.cat([live_cand_audio.stem_active, q_taf.stem_active], dim=0),
             global_acoustic=_cat_opt(live_cand_audio.global_acoustic, q_taf.global_acoustic),
             acoustic_mrl_emb=_cat_opt(live_cand_audio.acoustic_mrl_emb, q_taf.acoustic_mrl_emb),
+            clap2_l_emb=_cat_opt(live_cand_audio.clap2_l_emb, q_taf.clap2_l_emb),
             cf_emb=_cat_opt(live_cand_audio.cf_emb, q_taf.cf_emb),
         )
 
@@ -3757,6 +3839,21 @@ class GradCacheCoTrainer:
             recency_sec=eng_in.recency_sec.to(device=self.device, non_blocking=non_blocking),
             delta_prev_sec=eng_in.delta_prev_sec.to(device=self.device, non_blocking=non_blocking),
             session_boundary=eng_in.session_boundary.to(device=self.device, non_blocking=non_blocking),
+            rel_age_days=(
+                eng_in.rel_age_days.to(device=self.device, non_blocking=non_blocking)
+                if eng_in.rel_age_days is not None
+                else None
+            ),
+            prev_is_skip_proxy=(
+                eng_in.prev_is_skip_proxy.to(device=self.device, non_blocking=non_blocking)
+                if eng_in.prev_is_skip_proxy is not None
+                else None
+            ),
+            is_skip_proxy=(
+                eng_in.is_skip_proxy.to(device=self.device, non_blocking=non_blocking)
+                if eng_in.is_skip_proxy is not None
+                else None
+            ),
         )
         batch_dev: dict[str, Any] = {
             "hist_engagement": eng_dev,
@@ -3889,9 +3986,9 @@ class GradCacheCoTrainer:
         c2l_pair_full: torch.Tensor | None = None
         pvm_full: torch.Tensor | None = None
         if want_c2l:
-            if "clap2_l_emb" not in self.global_head_order:
+            if not (("clap2_l_emb" in self.global_head_order) or ("clap2_l_emb" in self.active_fields)):
                 raise ValueError(
-                    "clap2_l_chunk_consistency_weight > 0 requires 'clap2_l_emb' in global_head_order"
+                    "clap2_l_chunk_consistency_weight > 0 requires 'clap2_l_emb' in active_fields or global_head_order"
                 )
             raw_c2l_pair = clap2_l_pair_ref if clap2_l_pair_ref is not None else batch.get("clap2_l_pair_ref")
             raw_pvm = pair_valid_mask if pair_valid_mask is not None else batch.get("pair_valid_mask")
@@ -3986,6 +4083,9 @@ class GradCacheCoTrainer:
                         batch_dev["log_q_correction"],
                         batch_dev["skip_cand_mask"],
                         *z_leaf_tuple,
+                        rel_age_days=eng.rel_age_days,
+                        prev_is_skip_proxy=eng.prev_is_skip_proxy,
+                        is_skip_proxy=eng.is_skip_proxy,
                     )
             else:
                 loss_taste = self._run_pass2_taste_with_overflow(
@@ -4401,6 +4501,10 @@ def load_models_for_cotrain(
     use_encoder_ema: bool = True,
     use_tastexfmr_ema: bool = True,
     map_location: str | torch.device = "cpu",
+    wave0_aspect6: bool = False,
+    n_aspects: int = 0,
+    n_pos_prototypes: int = 0,
+    use_v2_session_recency_emb: bool = False,
 ) -> tuple[EncoderV2Base, UserTasteTransformer, dict[str, Any]]:
     """Load `EncoderV2Base` (`stage2_best.pt`) and `UserTasteTransformer` (`sft_best.pt`) for co-training."""
     enc_ckpt = load_v2_checkpoint(
@@ -4420,7 +4524,41 @@ def load_models_for_cotrain(
         raise ValueError(
             f"TasteXfmr checkpoint missing 'model_cfg' / 'config' dict: {tastexfmr_ckpt}"
         )
-    taste_cfg = TasteXfmrConfig(**model_cfg_dict)
+    orig_taste_cfg = TasteXfmrConfig(**model_cfg_dict)
+    eff_cfg_dict = dict(model_cfg_dict)
+    wave0_upgraded = False
+    if wave0_aspect6 or int(n_aspects) > 0 or int(n_pos_prototypes) > 0 or use_v2_session_recency_emb:
+        if wave0_aspect6:
+            target_n_aspects = int(n_aspects) if int(n_aspects) > 0 else 6
+            target_n_pos = int(n_pos_prototypes) if int(n_pos_prototypes) > 0 else 24
+            target_v2_emb = True
+            eff_cfg_dict["use_max_prototype_routing"] = True
+            if int(eff_cfg_dict.get("clap2_l_dim", 0)) == 0:
+                enc_c2l_ok = (
+                    bool(getattr(audio_encoder.cfg, "use_clap2_l_head", False))
+                    and getattr(audio_encoder, "clap2_l_head", None) is not None
+                )
+                enc_c2l_dim = int(getattr(audio_encoder.cfg, "clap2_l_dim", 0)) if enc_c2l_ok else 0
+                base_glob = (
+                    int(audio_encoder.cfg.mulan_dim)
+                    + int(audio_encoder.cfg.clap2_dim)
+                    + int(audio_encoder.cfg.mert_dim)
+                )
+                if enc_c2l_dim > 0 and int(eff_cfg_dict.get("global_acoustic_dim", 0)) == base_glob + enc_c2l_dim:
+                    eff_cfg_dict["global_acoustic_dim"] = base_glob
+                    eff_cfg_dict["clap2_l_dim"] = enc_c2l_dim
+        else:
+            target_n_aspects = int(n_aspects) if int(n_aspects) > 0 else int(orig_taste_cfg.n_aspects)
+            target_n_pos = int(n_pos_prototypes) if int(n_pos_prototypes) > 0 else int(orig_taste_cfg.n_pos_prototypes)
+            target_v2_emb = bool(use_v2_session_recency_emb or orig_taste_cfg.use_v2_session_recency_emb)
+        eff_cfg_dict["n_aspects"] = target_n_aspects
+        eff_cfg_dict["n_pos_prototypes"] = target_n_pos
+        eff_cfg_dict["use_v2_session_recency_emb"] = target_v2_emb
+        taste_cfg = TasteXfmrConfig(**eff_cfg_dict)
+        wave0_upgraded = (taste_cfg.to_dict() != orig_taste_cfg.to_dict())
+    else:
+        taste_cfg = orig_taste_cfg
+
     taste_model = UserTasteTransformer(taste_cfg)
     taste_model.assert_no_item_id_tables()
     assert_no_catalog_buffer_leakage(taste_model)
@@ -4428,7 +4566,53 @@ def load_models_for_cotrain(
     raw_model_state = raw_taste_ckpt.get("model_state")
     raw_ema_state = raw_taste_ckpt.get("ema_state")
     used_taste_ema = False
-    if isinstance(raw_model_state, dict):
+    if wave0_upgraded:
+        if isinstance(raw_ema_state, dict) and use_tastexfmr_ema:
+            src_state = raw_ema_state.get("shadow", raw_ema_state)
+            used_taste_ema = True
+        elif isinstance(raw_model_state, dict):
+            src_state = raw_model_state
+            used_taste_ema = str(raw_taste_ckpt.get("selected_source", "")).endswith("ema")
+        elif isinstance(raw_ema_state, dict):
+            src_state = raw_ema_state.get("shadow", raw_ema_state)
+            used_taste_ema = True
+        else:
+            raise ValueError(
+                f"TasteXfmr checkpoint missing both 'model_state' and 'ema_state': {tastexfmr_ckpt}"
+            )
+        dst_state = taste_model.state_dict()
+        loaded_state: dict[str, torch.Tensor] = {}
+        new_wave0_keys: list[str] = []
+        for k, dst_t in dst_state.items():
+            if k in src_state:
+                src_t = src_state[k].to(device=dst_t.device, dtype=dst_t.dtype)
+                if tuple(src_t.shape) == tuple(dst_t.shape):
+                    loaded_state[k] = src_t
+                elif k == "pos_queries" and src_t.ndim == 2 and dst_t.ndim == 2 and src_t.shape[1] == dst_t.shape[1]:
+                    merged = dst_t.clone()
+                    n_copy = min(int(src_t.shape[0]), int(dst_t.shape[0]))
+                    merged[:n_copy] = src_t[:n_copy]
+                    loaded_state[k] = merged
+                else:
+                    raise ValueError(
+                        f"Fail-closed: incompatible shape during Wave-0 upgrade for key={k!r}: "
+                        f"ckpt={tuple(src_t.shape)} vs model={tuple(dst_t.shape)}"
+                    )
+            else:
+                new_wave0_keys.append(k)
+        taste_model.load_state_dict(loaded_state, strict=False)
+        log.info(
+            "Upgraded TasteXfmr checkpoint %s -> Wave-0 config (n_aspects=%d, n_pos_prototypes=%d, "
+            "v2_session_recency_emb=%s, global_acoustic_dim=%d, clap2_l_dim=%d; %d new keys initialized)",
+            tastexfmr_ckpt,
+            int(taste_cfg.n_aspects),
+            int(taste_cfg.n_pos_prototypes),
+            bool(taste_cfg.use_v2_session_recency_emb),
+            int(taste_cfg.global_acoustic_dim),
+            int(taste_cfg.clap2_l_dim),
+            len(new_wave0_keys),
+        )
+    elif isinstance(raw_model_state, dict):
         taste_ema = TasteModelEMA(taste_model) if use_tastexfmr_ema else None
         load_taste_checkpoint(
             tastexfmr_ckpt,
