@@ -3010,7 +3010,7 @@ class GradCacheCoTrainer:
         self._moco_queue_track_ids: torch.Tensor | None = None
         self._moco_queue_artist_ids: torch.Tensor | None = None
         self._moco_queue_valid: torch.Tensor | None = None
-        self._moco_queue_ptr: int = 0
+        self._moco_queue_ptr: torch.Tensor | None = None
 
     def estimate_step_flops_breakdown(
         self,
@@ -3250,58 +3250,61 @@ class GradCacheCoTrainer:
                 k: z_t.detach().new_zeros((q_cap, *z_t.shape[1:]))
                 for k, z_t in zip(self.active_fields, z_leaf_tuple, strict=True)
             }
-            self._moco_queue_track_ids = torch.full((q_cap,), -1, dtype=torch.long)
-            self._moco_queue_artist_ids = torch.full((q_cap,), -1, dtype=torch.long)
+            self._moco_queue_track_ids = torch.full((q_cap,), -1, device=self.device, dtype=torch.long)
+            self._moco_queue_artist_ids = torch.full((q_cap,), -1, device=self.device, dtype=torch.long)
             self._moco_queue_valid = torch.zeros((q_cap,), device=self.device, dtype=torch.bool)
-            self._moco_queue_ptr = 0
+            self._moco_queue_ptr = torch.zeros((), device=self.device, dtype=torch.long)
 
         assert self._moco_queue_track_ids is not None
         assert self._moco_queue_artist_ids is not None
         assert self._moco_queue_valid is not None
-        aids_cpu = (
-            cand_artist_id_cpu.detach().cpu().to(dtype=torch.long)
+        assert self._moco_queue_ptr is not None
+        aids_dev = (
+            cand_artist_id_cpu.detach().to(device=self.device, dtype=torch.long)
             if cand_artist_id_cpu is not None
-            else torch.full((n_new,), -1, dtype=torch.long)
+            else torch.full((n_new,), -1, device=self.device, dtype=torch.long)
         )
-        tids_cpu = cand_item_idx_cpu.detach().cpu().to(dtype=torch.long)
+        tids_dev = cand_item_idx_cpu.detach().to(device=self.device, dtype=torch.long)
 
         # Keep at most the last q_cap items if a single batch exceeds q_cap
         if n_new >= q_cap:
             loc_dev = loc_dev[-q_cap:]
-            tids_cpu = tids_cpu[-q_cap:]
-            aids_cpu = aids_cpu[-q_cap:]
+            tids_dev = tids_dev[-q_cap:]
+            aids_dev = aids_dev[-q_cap:]
             n_new = q_cap
 
-        ptr = self._moco_queue_ptr
-        end = ptr + n_new
-        if end <= q_cap:
-            dst_idx_cpu = torch.arange(ptr, end, dtype=torch.long)
-        else:
-            first = q_cap - ptr
-            dst_idx_cpu = torch.cat(
-                [torch.arange(ptr, q_cap, dtype=torch.long), torch.arange(0, n_new - first, dtype=torch.long)],
-                dim=0,
-            )
-        dst_idx_dev = dst_idx_cpu.to(device=self.device, dtype=torch.long)
+        dst_idx_dev = (self._moco_queue_ptr + torch.arange(n_new, device=self.device, dtype=torch.long)) % q_cap
         with torch.no_grad():
+            ok_scalar: torch.Tensor | None = None
+            if finite_ok_t is not None:
+                ok_scalar = finite_ok_t.detach().to(device=self.device, dtype=torch.bool).reshape(())
             for k, z_t in zip(self.active_fields, z_leaf_tuple, strict=True):
                 new_vals = z_t.detach().index_select(0, loc_dev)
-                if finite_ok_t is not None:
+                if ok_scalar is not None:
                     old_vals = self._moco_queue_feats[k].index_select(0, dst_idx_dev)
-                    ok_m = finite_ok_t.to(device=new_vals.device, dtype=torch.bool)
+                    ok_m = ok_scalar
                     while ok_m.ndim < new_vals.ndim:
                         ok_m = ok_m.unsqueeze(-1)
                     new_vals = torch.where(ok_m, new_vals, old_vals)
                 self._moco_queue_feats[k].index_copy_(0, dst_idx_dev, new_vals)
-            self._moco_queue_track_ids.index_copy_(0, dst_idx_cpu, tids_cpu)
-            self._moco_queue_artist_ids.index_copy_(0, dst_idx_cpu, aids_cpu)
-            if finite_ok_t is not None:
-                ok_dev = finite_ok_t.to(device=self._moco_queue_valid.device, dtype=torch.bool).expand((n_new,))
+            if ok_scalar is not None:
+                ok_vec = ok_scalar.expand((n_new,))
+                old_tids = self._moco_queue_track_ids.index_select(0, dst_idx_dev)
+                old_aids = self._moco_queue_artist_ids.index_select(0, dst_idx_dev)
                 old_v = self._moco_queue_valid.index_select(0, dst_idx_dev)
-                self._moco_queue_valid.index_copy_(0, dst_idx_dev, torch.where(ok_dev, torch.ones_like(old_v), old_v))
+                new_tids = torch.where(ok_vec, tids_dev, old_tids)
+                new_aids = torch.where(ok_vec, aids_dev, old_aids)
+                new_v = torch.where(ok_vec, torch.ones_like(old_v), old_v)
+                new_ptr = torch.where(ok_scalar, (self._moco_queue_ptr + n_new) % q_cap, self._moco_queue_ptr)
             else:
-                self._moco_queue_valid.index_fill_(0, dst_idx_dev, True)
-        self._moco_queue_ptr = end % q_cap
+                new_tids = tids_dev
+                new_aids = aids_dev
+                new_v = torch.ones((n_new,), device=self.device, dtype=torch.bool)
+                new_ptr = (self._moco_queue_ptr + n_new) % q_cap
+            self._moco_queue_track_ids.index_copy_(0, dst_idx_dev, new_tids)
+            self._moco_queue_artist_ids.index_copy_(0, dst_idx_dev, new_aids)
+            self._moco_queue_valid.index_copy_(0, dst_idx_dev, new_v)
+            self._moco_queue_ptr.copy_(new_ptr)
 
     def _build_moco_augmented_candidates(
         self,
@@ -3331,11 +3334,10 @@ class GradCacheCoTrainer:
         ):
             return live_cand_audio, pos_mask, cand_valid_mask, log_q_corr, skip_cand_mask
 
-        q_valid_idx_cpu = torch.nonzero(self._moco_queue_valid.detach().cpu(), as_tuple=False).squeeze(-1)
-        q_valid_idx_dev = q_valid_idx_cpu.to(device=self.device, dtype=torch.long)
-        q_tids_cpu = self._moco_queue_track_ids.index_select(0, q_valid_idx_cpu)
-        q_aids_cpu = self._moco_queue_artist_ids.index_select(0, q_valid_idx_cpu)
-        Q = int(q_valid_idx_cpu.numel())
+        q_valid_idx_dev = torch.nonzero(self._moco_queue_valid.detach(), as_tuple=False).squeeze(-1)
+        q_tids_cpu = self._moco_queue_track_ids.detach().index_select(0, q_valid_idx_dev).cpu()
+        q_aids_cpu = self._moco_queue_artist_ids.detach().index_select(0, q_valid_idx_dev).cpu()
+        Q = int(q_valid_idx_dev.numel())
         B = int(pos_mask.shape[0])
 
         q_by_name = {

@@ -799,20 +799,95 @@ def test_moco_enqueues_on_deferred_fast_steps_and_blocks_nan(tmp_path: Path) -> 
         got = int(trainer._moco_queue_valid.sum().item())
         assert got == min(st * 12, 32), f"step {st}: expected {min(st * 12, 32)} valid MoCo entries, got {got}"
 
-    # Verify finite_ok_t=False never overwrites valid queue slots with NaN
+    # Verify all four queue tensors + ring pointer live on trainer.device and stay
+    # byte-identical when finite_ok_t=False right across the ring-buffer wrap boundary (ptr=28, n_new=12 -> 8)
     assert trainer._moco_queue_feats is not None
-    prev_snap = {k: v.clone() for k, v in trainer._moco_queue_feats.items()}
-    z_nan = tuple(torch.full_like(v[:12], float("nan")) for v in prev_snap.values())
+    assert trainer._moco_queue_valid is not None
+    assert trainer._moco_queue_track_ids is not None
+    assert trainer._moco_queue_artist_ids is not None
+    assert trainer._moco_queue_ptr is not None
+    assert trainer._moco_queue_track_ids.device == trainer.device
+    assert trainer._moco_queue_artist_ids.device == trainer.device
+    assert trainer._moco_queue_valid.device == trainer.device
+    assert trainer._moco_queue_ptr.device == trainer.device
+    assert int(trainer._moco_queue_ptr.item()) == (5 * 12) % 32 == 28
+
+    prev_feats = {k: v.clone() for k, v in trainer._moco_queue_feats.items()}
+    prev_valid = trainer._moco_queue_valid.clone()
+    prev_tids = trainer._moco_queue_track_ids.clone()
+    prev_aids = trainer._moco_queue_artist_ids.clone()
+    prev_ptr = trainer._moco_queue_ptr.clone()
+
+    z_nan = tuple(torch.full_like(v[:12], float("nan")) for v in prev_feats.values())
+    bad_tids = torch.arange(9000, 9012, dtype=torch.long)
+    bad_aids = torch.arange(8000, 8012, dtype=torch.long)
     trainer._init_or_append_moco_queue(
         z_nan,
         torch.arange(12, dtype=torch.long),
-        torch.arange(12, dtype=torch.long),
-        torch.zeros(12, dtype=torch.long),
+        bad_tids,
+        bad_aids,
         finite_ok_t=torch.tensor(False),
     )
-    for k, prev_v in prev_snap.items():
+    for k, prev_v in prev_feats.items():
         assert torch.all(torch.isfinite(trainer._moco_queue_feats[k]))
         assert torch.equal(trainer._moco_queue_feats[k], prev_v)
+    assert torch.equal(trainer._moco_queue_valid, prev_valid)
+    assert torch.equal(trainer._moco_queue_track_ids, prev_tids)
+    assert torch.equal(trainer._moco_queue_artist_ids, prev_aids)
+    assert torch.equal(trainer._moco_queue_ptr, prev_ptr)
+
+    # Now enqueue valid entries wrapping across ptr=28 -> 8 and confirm positive-artist scrub works post-wrap
+    b_check = sampler.next_batch()
+    pos_ar0 = int(b_check["target_artist_id"][0])
+    good_tids = torch.arange(5000, 5012, dtype=torch.long)
+    good_aids = torch.full((12,), 7777, dtype=torch.long)
+    good_aids[6] = pos_ar0  # lands at wrapped slot (28 + 6) % 32 == 2
+    z_ok = tuple(torch.zeros_like(v[:12]) for v in prev_feats.values())
+    trainer._init_or_append_moco_queue(
+        z_ok,
+        torch.arange(12, dtype=torch.long),
+        good_tids,
+        good_aids,
+        finite_ok_t=torch.tensor(True),
+    )
+    assert int(trainer._moco_queue_ptr.item()) == (28 + 12) % 32 == 8
+    assert int(trainer._moco_queue_track_ids[2].item()) == 5006
+    assert int(trainer._moco_queue_artist_ids[2].item()) == pos_ar0
+    assert not bool(torch.isin(trainer._moco_queue_track_ids, bad_tids).any().item())
+    assert not bool(torch.isin(trainer._moco_queue_artist_ids, bad_aids).any().item())
+
+    from eigenrhythm.taste_xfmr.gradcache_cotrain import _table_tuple_to_track_audio_features
+    C_live = int(b_check["cand_item_idx"].shape[0])
+    live_c = _table_tuple_to_track_audio_features(
+        tuple(trainer._moco_queue_feats[k][:C_live] for k in trainer.active_fields), trainer.active_fields
+    )
+    _, _, aug_vm, _, _ = trainer._build_moco_augmented_candidates(
+        live_c, b_check,
+        {"pos_mask": b_check["pos_mask"], "cand_valid_mask": b_check["cand_valid_mask"]},
+        b_check["hist_item_idx"], b_check["cand_item_idx"],
+    )
+    assert aug_vm is not None
+    assert not bool(aug_vm[0, C_live + 2]), "wrapped MoCo entry matching positive artist must be scrubbed"
+
+    # Also verify a non-finite step on a brand-new empty queue leaves all four tensors untouched
+    trainer_empty = GradCacheCoTrainer(
+        _tiny_encoder(n_layers=4, seed=85), _tiny_taste(seed=86), fe, cfg, device="cpu", use_ema=False
+    )
+    trainer_empty._init_or_append_moco_queue(
+        z_nan,
+        torch.arange(12, dtype=torch.long),
+        bad_tids,
+        bad_aids,
+        finite_ok_t=torch.tensor(False),
+    )
+    assert trainer_empty._moco_queue_valid is not None
+    assert trainer_empty._moco_queue_track_ids is not None
+    assert trainer_empty._moco_queue_artist_ids is not None
+    assert trainer_empty._moco_queue_ptr is not None
+    assert int(trainer_empty._moco_queue_valid.sum().item()) == 0
+    assert torch.all(trainer_empty._moco_queue_track_ids == -1)
+    assert torch.all(trainer_empty._moco_queue_artist_ids == -1)
+    assert int(trainer_empty._moco_queue_ptr.item()) == 0
 
 
 def test_moco_log_q_skip_mask_nondiag_pos_and_live_dup_scrub(tmp_path: Path) -> None:
