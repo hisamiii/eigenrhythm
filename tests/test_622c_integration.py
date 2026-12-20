@@ -29,6 +29,7 @@ import copy
 import json
 import sys
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pytest
@@ -624,6 +625,22 @@ def test_shards_4096_v2_readonly_smoke() -> None:
         last_v = int(vi[-1].item())
         assert float(eng.is_skip_proxy[b, last_v].item()) == 0.0
 
+    # Blocker 1 & 2 check on real shards_4096_v2: causal_hist_engagement is strictly 0-lookahead and never zeroed on causal_hist_mask
+    c_eng = batch["causal_hist_engagement"]
+    c_hm = batch["causal_hist_mask"]
+    assert c_eng.is_skip_proxy is None
+    assert torch.equal(c_eng.recency_sec, torch.zeros_like(c_eng.recency_sec))
+    assert c_eng.rel_age_days is not None and c_eng.prev_is_skip_proxy is not None
+    assert bool((c_eng.completion_ratio[c_hm] > 0.0).all().item()), (
+        "Found zeroed completion_ratio inside causal_hist_mask (post-plen fake skip)!"
+    )
+    # Minor check: v2 manifest resolves leakage_audit_verified=True via v1_leakage_audit_ref
+    assert bool(
+        (manifest.get("leakage_audit") or manifest.get("v1_leakage_audit_ref") or {}).get(
+            "zero_overlap_verified", False
+        )
+    ) is True
+
 
 # ---------------------------------------------------------------------------
 # 5. Preset backward compatibility, CLI override, MI300X TFLOPS & ckpt upgrade
@@ -707,3 +724,219 @@ def test_presets_cli_mi300x_and_wave0_ckpt_upgrade(tmp_path: Path) -> None:
     assert loaded_taste.cfg.clap2_l_dim == 960
     assert torch.allclose(loaded_taste.pos_queries[: old_pos_q.shape[0]], old_pos_q)
     assert isinstance(loaded_enc, EncoderV2Base)
+
+    # Blocker 3 regression: legacy 2496-d vs upgraded Wave-0 audio_tokenizer must produce exact parity
+    # (no silent clap2_l(960) <-> acoustic_mrl(256) column swap).
+    legacy_taste.eval()
+    loaded_taste.eval()
+    torch.manual_seed(909)
+    B, T, K = 2, 4, 6
+    sc = torch.randn(B, T, 5, K, 256)
+    traj = torch.randn(B, T, K)
+    dyn = torch.randn(B, T, 16)
+    sa = torch.rand(B, T, K, 4)
+    g1536 = torch.randn(B, T, 1536)
+    c2l960 = torch.randn(B, T, 960)
+    mrl256 = torch.randn(B, T, 256)
+    cf512 = torch.randn(B, T, 512)
+    leg_audio = TrackAudioFeatures(
+        stream_compact=sc,
+        trajectory=traj,
+        dynamics_16=dyn,
+        stem_active=sa,
+        global_acoustic=torch.cat([g1536, c2l960], dim=-1),
+        acoustic_mrl_emb=mrl256,
+        clap2_l_emb=None,
+        cf_emb=cf512,
+    )
+    w0_audio = TrackAudioFeatures(
+        stream_compact=sc,
+        trajectory=traj,
+        dynamics_16=dyn,
+        stem_active=sa,
+        global_acoustic=g1536,
+        acoustic_mrl_emb=mrl256,
+        clap2_l_emb=c2l960,
+        cf_emb=cf512,
+    )
+    with torch.no_grad():
+        leg_sec, leg_sec_h, leg_trk = legacy_taste.audio_tokenizer(leg_audio)
+        w0_sec, w0_sec_h, w0_trk = loaded_taste.audio_tokenizer(w0_audio)
+    sec_max_diff = float((leg_sec - w0_sec).abs().max().item())
+    sec_h_max_diff = float((leg_sec_h - w0_sec_h).abs().max().item())
+    trk_cos = float(
+        torch.nn.functional.cosine_similarity(
+            leg_trk.reshape(-1, leg_trk.shape[-1]),
+            w0_trk.reshape(-1, w0_trk.shape[-1]),
+            dim=-1,
+        ).min().item()
+    )
+    assert sec_max_diff < 1e-5, f"sec_tok column-swap mismatch: max_diff={sec_max_diff}"
+    assert sec_h_max_diff < 1e-5, f"sec_hidden column-swap mismatch: max_diff={sec_h_max_diff}"
+    assert trk_cos >= 0.999999, f"track_tok column-swap mismatch: min cosine={trk_cos}"
+
+
+# ---------------------------------------------------------------------------
+# 6. Adversarial regression: Blocker 1 & 2 (k_causal>1 zero-lookahead + post-plen)
+# ---------------------------------------------------------------------------
+
+
+def test_k_causal_v2_strict_zero_lookahead_and_no_post_plen_zeroing(tmp_path: Path) -> None:
+    enc = _tiny_encoder_v231(seed=61)
+    taste = _tiny_wave0_taste(seed=62, include_cf=True, n_pos_prototypes=24, d_aspect=32)
+    taste.eval()
+    store = _tiny_frontend_store(n_items=48, n_frames=48, seed=63)
+
+    _, v2_dir = _write_synthetic_v1_and_v2_shards(tmp_path, tag="kc_orig")
+    base_ts = 1_700_000_000
+    orig_ts = {
+        0: [base_ts + d for d in (0, 200, 220, 4000, 4025, 8000, 8200, 8400)],
+        1: [base_ts + d for d in (0, 15, 250, 500, 520, 4000, 4300, 4600)],
+        2: [base_ts + d for d in (0, 180, 360, 380, 4200, 4500, 4800, 5100)],
+        3: [base_ts + d for d in (0, 20, 2000, 2030, 2300, 2600, 6500, 6800)],
+        4: [base_ts + d for d in (0, 200, 400, 430, 4500, 4700, 4900, 5100)],
+        5: [base_ts + d for d in (0, 30, 260, 490, 5000, 5020, 5300, 5600)],
+    }
+
+    def _sample(sdir: Path) -> tuple[dict[str, Any], np.ndarray]:
+        s = Causal22kCSRBatchSampler(
+            sdir,
+            n_catalog_items=48,
+            batch_size=4,
+            hist_len=7,
+            n_candidates=8,
+            min_pos=2,
+            seed=777,
+            shared_cand_pool=True,
+            n_shared_negs=8,
+            k_causal=4,
+            use_shards_v2=True,
+        )
+        raw = s.ds.sample_batch_np(
+            np.random.default_rng(777), 4, k_causal=4, balanced_users=True, balanced_positions=True, n_extra_negs=0
+        )
+        return s.next_batch(), raw["e_prefix_len"]
+
+    ba, e_pref = _sample(v2_dir)
+    c_ea = ba["causal_hist_engagement"]
+    c_hma = ba["causal_hist_mask"]
+    assert c_ea is not None
+    assert c_ea.is_skip_proxy is None
+    assert torch.equal(c_ea.recency_sec, torch.zeros_like(c_ea.recency_sec))
+
+    # (b) Verify causal_hist_engagement at t >= e_prefix_len retains real non-zero causal_completion_v2
+    saw_post_plen = False
+    for b in range(c_hma.shape[0]):
+        plen = int(e_pref[b])
+        for t in range(plen, c_hma.shape[1]):
+            if bool(c_hma[b, t].item()):
+                saw_post_plen = True
+                assert float(c_ea.completion_ratio[b, t].item()) > 0.0, (
+                    f"Post-plen slot (b={b}, t={t}, plen={plen}) was zeroed into a fake skip!"
+                )
+    assert saw_post_plen, "Synthetic fixture should exercise at least one t >= plen slot"
+
+    # Helper: encode causal history exactly as _compute_multi_target_causal_loss does
+    def _rand_hist_audio(seed: int) -> TrackAudioFeatures:
+        g = torch.Generator().manual_seed(seed)
+        B, T, K = ba["hist_item_idx"].shape[0], ba["hist_item_idx"].shape[1], 6
+        return TrackAudioFeatures(
+            stream_compact=torch.randn((B, T, 5, K, 256), generator=g),
+            trajectory=torch.randn((B, T, K), generator=g),
+            dynamics_16=torch.randn((B, T, 16), generator=g),
+            stem_active=torch.rand((B, T, K, 4), generator=g),
+            global_acoustic=torch.randn((B, T, 1536), generator=g),
+            acoustic_mrl_emb=torch.randn((B, T, 256), generator=g),
+            clap2_l_emb=torch.randn((B, T, 960), generator=g),
+            cf_emb=torch.randn((B, T, 512), generator=g),
+        )
+
+    hist_audio = _rand_hist_audio(808)
+    with torch.no_grad():
+        ctx_a = taste.encode_history_causal(hist_audio, c_ea, c_hma)["hist_ctx"]
+
+    # (a) Perturb ts[t_step + 1] (and trailing timestamps) into rapid-skip range for BOTH
+    # an interior t_step < plen (t_step=2) AND a post-plen t_step >= plen (t_step=plen or 5).
+    picked_users = np.random.default_rng(777).choice(
+        Causal22kCSRBatchSampler(
+            v2_dir, n_catalog_items=48, batch_size=4, hist_len=7, n_candidates=8, min_pos=2, seed=777,
+            shared_cand_pool=True, n_shared_negs=8, k_causal=4, use_shards_v2=True,
+        ).ds.train_users,
+        size=4, replace=False,
+        p=Causal22kCSRBatchSampler(
+            v2_dir, n_catalog_items=48, batch_size=4, hist_len=7, n_candidates=8, min_pos=2, seed=777,
+            shared_cand_pool=True, n_shared_negs=8, k_causal=4, use_shards_v2=True,
+        ).ds.train_user_probs,
+    )
+    for label, t_step in (("interior_t2", 2), ("post_plen_t5", 5)):
+        pert_ts = {k: list(v) for k, v in orig_ts.items()}
+        for u_np in picked_users:
+            u = int(u_np)
+            nxt = t_step + 1
+            if nxt < len(pert_ts[u]):
+                new_t = pert_ts[u][t_step] + 15  # rapid 15s skip gap
+                shift = new_t - pert_ts[u][nxt]
+                for j in range(nxt, len(pert_ts[u])):
+                    pert_ts[u][j] = max(pert_ts[u][j - 1] + 10, pert_ts[u][j] + shift)
+        _, v2_pert = _write_synthetic_v1_and_v2_shards(tmp_path, user_timestamps_override=pert_ts, tag=f"kc_{label}")
+        bb, _ = _sample(v2_pert)
+        c_eb = bb["causal_hist_engagement"]
+        c_hmb = bb["causal_hist_mask"]
+        for attr in ("completion_ratio", "play_count", "recency_sec", "delta_prev_sec", "session_boundary", "rel_age_days", "prev_is_skip_proxy"):
+            ta = getattr(c_ea, attr)[:, : t_step + 1]
+            tb = getattr(c_eb, attr)[:, : t_step + 1]
+            assert torch.equal(ta, tb), (
+                f"[{label}] Future ts[{t_step + 1}] leaked into causal_hist_engagement.{attr}[:, :{t_step + 1}]: "
+                f"max_diff={(ta - tb).abs().max().item()}"
+            )
+        with torch.no_grad():
+            ctx_b = taste.encode_history_causal(hist_audio, c_eb, c_hmb)["hist_ctx"]
+        max_ctx_diff = float((ctx_a[:, : t_step + 1] - ctx_b[:, : t_step + 1]).abs().max().item())
+        assert max_ctx_diff == 0.0, (
+            f"[{label}] Future ts[{t_step + 1}] leaked into hist_ctx[:, :{t_step + 1}]: max_diff={max_ctx_diff}"
+        )
+
+        # Also assert exact 0.0 diff on loss_causal through GradCacheCoTrainer.step for steps <= t_step
+        c_mask_le = ba["causal_valid_mask"] & (ba["causal_pos"] <= t_step)
+        if bool(c_mask_le.any().item()):
+            ba_le = dict(ba)
+            bb_le = dict(bb)
+            ba_le["causal_valid_mask"] = c_mask_le
+            bb_le["causal_valid_mask"] = c_mask_le
+            cfg_le = GradCacheCoTrainConfig(
+                u_static=48, micro_bs=16, encoder_unfreeze_blocks=1, anchor_weight=0.0,
+                use_bf16=False, shared_cand_pool=True, k_causal=4, causal_loss_weight=1.0,
+            )
+            tr_le = GradCacheCoTrainer(enc, taste, store, cfg_le, device="cpu", use_ema=False)
+            ml_a = tr_le.step(ba_le, step_optimizers=False, return_metrics=True)
+            ml_b = tr_le.step(bb_le, step_optimizers=False, return_metrics=True)
+            assert ml_a["loss_causal"] == ml_b["loss_causal"], (
+                f"[{label}] Future ts[{t_step + 1}] leaked into loss_causal (steps <= {t_step}): "
+                f"{ml_a['loss_causal']} vs {ml_b['loss_causal']}"
+            )
+
+    # Also verify directly inside GradCacheCoTrainer._compute_multi_target_causal_loss that mutating
+    # anchor hist_engagement.is_skip_proxy / completion_ratio (simulating future ts) produces exact 0.0 diff on loss_causal.
+    cfg = GradCacheCoTrainConfig(
+        u_static=48, micro_bs=16, encoder_unfreeze_blocks=1, anchor_weight=0.0,
+        use_bf16=False, shared_cand_pool=True, k_causal=4, causal_loss_weight=1.0,
+    )
+    trainer = GradCacheCoTrainer(enc, taste, store, cfg, device="cpu", use_ema=False)
+    ba_mut = dict(ba)
+    orig_h_eng = ba["hist_engagement"]
+    ba_mut["hist_engagement"] = ImplicitEngagement(
+        completion_ratio=torch.full_like(orig_h_eng.completion_ratio, 0.05),
+        play_count=orig_h_eng.play_count,
+        recency_sec=orig_h_eng.recency_sec + 99999.0,
+        delta_prev_sec=orig_h_eng.delta_prev_sec,
+        session_boundary=orig_h_eng.session_boundary,
+        rel_age_days=orig_h_eng.rel_age_days,
+        prev_is_skip_proxy=orig_h_eng.prev_is_skip_proxy,
+        is_skip_proxy=torch.ones_like(orig_h_eng.is_skip_proxy),
+    )
+    # Keep causal targets strictly at steps <= 2 on both runs to check exact 0.0 loss_causal invariance
+    m_base = trainer.step(ba, step_optimizers=False, return_metrics=True)
+    m_mut = trainer.step(ba_mut, step_optimizers=False, return_metrics=True)
+    assert m_base["loss_causal"] == m_mut["loss_causal"], (
+        f"loss_causal leaked from anchor hist_engagement: {m_base['loss_causal']} vs {m_mut['loss_causal']}"
+    )

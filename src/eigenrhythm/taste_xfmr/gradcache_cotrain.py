@@ -3584,7 +3584,23 @@ class GradCacheCoTrainer:
                 >= float(self.taste_model.cfg.cf_dropout_prob)
             )
 
-        eng: ImplicitEngagement = batch_dev["hist_engagement"]
+        eng_src: ImplicitEngagement = (
+            batch_dev["causal_hist_engagement"]
+            if batch_dev.get("causal_hist_engagement") is not None
+            else batch_dev["hist_engagement"]
+        )
+        # Defense-in-depth: causal history encoding must never consume future-anchored
+        # recency_sec or unshifted is_skip_proxy (which depends on ts[t+1] - ts[t]).
+        eng = ImplicitEngagement(
+            completion_ratio=eng_src.completion_ratio,
+            play_count=eng_src.play_count,
+            recency_sec=torch.zeros_like(eng_src.recency_sec),
+            delta_prev_sec=eng_src.delta_prev_sec,
+            session_boundary=eng_src.session_boundary,
+            rel_age_days=eng_src.rel_age_days,
+            prev_is_skip_proxy=eng_src.prev_is_skip_proxy,
+            is_skip_proxy=None,
+        )
         enc = self.taste_model.encode_history_causal(hist_audio, eng, c_hist_mask, cf_keep_mask=cf_keep)
         hist_ctx = enc["hist_ctx"]
 
@@ -3855,8 +3871,30 @@ class GradCacheCoTrainer:
                 else None
             ),
         )
+        c_eng_in: ImplicitEngagement | None = batch.get("causal_hist_engagement")
+        c_eng_dev: ImplicitEngagement | None = None
+        if c_eng_in is not None:
+            c_eng_dev = ImplicitEngagement(
+                completion_ratio=c_eng_in.completion_ratio.to(device=self.device, non_blocking=non_blocking),
+                play_count=c_eng_in.play_count.to(device=self.device, non_blocking=non_blocking),
+                recency_sec=c_eng_in.recency_sec.to(device=self.device, non_blocking=non_blocking),
+                delta_prev_sec=c_eng_in.delta_prev_sec.to(device=self.device, non_blocking=non_blocking),
+                session_boundary=c_eng_in.session_boundary.to(device=self.device, non_blocking=non_blocking),
+                rel_age_days=(
+                    c_eng_in.rel_age_days.to(device=self.device, non_blocking=non_blocking)
+                    if c_eng_in.rel_age_days is not None
+                    else None
+                ),
+                prev_is_skip_proxy=(
+                    c_eng_in.prev_is_skip_proxy.to(device=self.device, non_blocking=non_blocking)
+                    if c_eng_in.prev_is_skip_proxy is not None
+                    else None
+                ),
+                is_skip_proxy=None,
+            )
         batch_dev: dict[str, Any] = {
             "hist_engagement": eng_dev,
+            "causal_hist_engagement": c_eng_dev,
             "hist_mask": batch["hist_mask"].to(device=self.device, non_blocking=non_blocking),
             "pos_mask": batch["pos_mask"].to(device=self.device, non_blocking=non_blocking),
             "cand_valid_mask": (
@@ -4527,6 +4565,7 @@ def load_models_for_cotrain(
     orig_taste_cfg = TasteXfmrConfig(**model_cfg_dict)
     eff_cfg_dict = dict(model_cfg_dict)
     wave0_upgraded = False
+    split_clap2_l_perm: tuple[int, int, int] | None = None  # (off_mid, c2l_dim, mrl_dim)
     if wave0_aspect6 or int(n_aspects) > 0 or int(n_pos_prototypes) > 0 or use_v2_session_recency_emb:
         if wave0_aspect6:
             target_n_aspects = int(n_aspects) if int(n_aspects) > 0 else 6
@@ -4547,6 +4586,16 @@ def load_models_for_cotrain(
                 if enc_c2l_dim > 0 and int(eff_cfg_dict.get("global_acoustic_dim", 0)) == base_glob + enc_c2l_dim:
                     eff_cfg_dict["global_acoustic_dim"] = base_glob
                     eff_cfg_dict["clap2_l_dim"] = enc_c2l_dim
+                    mrl_d = int(eff_cfg_dict.get("acoustic_mrl_dim", 0))
+                    if mrl_d > 0:
+                        prefix_d = (
+                            int(orig_taste_cfg.n_streams) * int(orig_taste_cfg.compact_dim)
+                            + int(orig_taste_cfg.n_stems_gate)
+                            + int(orig_taste_cfg.trajectory_dim)
+                            + 1
+                            + int(orig_taste_cfg.dynamics_dim)
+                        )
+                        split_clap2_l_perm = (prefix_d + base_glob, enc_c2l_dim, mrl_d)
         else:
             target_n_aspects = int(n_aspects) if int(n_aspects) > 0 else int(orig_taste_cfg.n_aspects)
             target_n_pos = int(n_pos_prototypes) if int(n_pos_prototypes) > 0 else int(orig_taste_cfg.n_pos_prototypes)
@@ -4583,10 +4632,33 @@ def load_models_for_cotrain(
         dst_state = taste_model.state_dict()
         loaded_state: dict[str, torch.Tensor] = {}
         new_wave0_keys: list[str] = []
+        col_perm_t: torch.Tensor | None = None
+        if split_clap2_l_perm is not None:
+            off_mid, c2l_d, mrl_d = split_clap2_l_perm
+            raw_sec_d = int(taste_model.audio_tokenizer.sec_in_norm.weight.shape[0])
+            if off_mid + c2l_d + mrl_d > raw_sec_d:
+                raise ValueError(
+                    f"Fail-closed: split_clap2_l_perm {split_clap2_l_perm} exceeds raw_sec_dim={raw_sec_d}"
+                )
+            # Legacy raw_sec layout: [..., mulan+clap2+mert, clap2_l(c2l_d), mrl(mrl_d), cf]
+            # Wave-0 raw_sec layout: [..., mulan+clap2+mert, mrl(mrl_d), clap2_l(c2l_d), cf]
+            col_perm_t = torch.cat([
+                torch.arange(0, off_mid, dtype=torch.long),
+                torch.arange(off_mid + c2l_d, off_mid + c2l_d + mrl_d, dtype=torch.long),
+                torch.arange(off_mid, off_mid + c2l_d, dtype=torch.long),
+                torch.arange(off_mid + c2l_d + mrl_d, raw_sec_d, dtype=torch.long),
+            ])
         for k, dst_t in dst_state.items():
             if k in src_state:
                 src_t = src_state[k].to(device=dst_t.device, dtype=dst_t.dtype)
                 if tuple(src_t.shape) == tuple(dst_t.shape):
+                    if col_perm_t is not None and k in (
+                        "audio_tokenizer.sec_in_norm.weight",
+                        "audio_tokenizer.sec_in_norm.bias",
+                    ):
+                        src_t = src_t.index_select(0, col_perm_t.to(device=src_t.device))
+                    elif col_perm_t is not None and k == "audio_tokenizer.sec_proj.0.weight":
+                        src_t = src_t.index_select(1, col_perm_t.to(device=src_t.device))
                     loaded_state[k] = src_t
                 elif k == "pos_queries" and src_t.ndim == 2 and dst_t.ndim == 2 and src_t.shape[1] == dst_t.shape[1]:
                     merged = dst_t.clone()

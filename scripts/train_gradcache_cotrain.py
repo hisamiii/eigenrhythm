@@ -277,31 +277,61 @@ class Causal22kCSRBatchSampler:
         h_rel_age: np.ndarray | None = None
         h_prev_skip: np.ndarray | None = None
         h_is_skip: np.ndarray | None = None
+        c_hist_engagement: ImplicitEngagement | None = None
         if self.use_shards_v2:
             assert self._build_causal_history_completion is not None
             h_same30 = raw["h_same30"].copy()
             h_log_dt_prev = raw["h_log_dt_prev"].copy()
-            h_rel_age = raw["h_rel_age_days"].copy()
-            h_prev_skip = raw["h_prev_is_skip_proxy"].copy()
-            h_causal_comp = raw["h_causal_comp_v2"].copy()
+            h_rel_age_full = raw["h_rel_age_days"].copy()
+            h_prev_skip_full = raw["h_prev_is_skip_proxy"].copy()
+            h_causal_comp_full = raw["h_causal_comp_v2"].copy()
             h_comp_v2 = raw["h_comp_v2"].copy()
             h_is_skip = raw["h_is_skip_proxy"].copy()
             h_ts = raw["h_ts"]
 
-            # Strictly causal completion (uses causal_completion_v2 at each row's last valid index)
-            h_comp = self._build_causal_history_completion(
-                h_comp_v2, h_causal_comp, valid_mask=h_mask
-            ).astype(np.float32)
             # Recompute session_boundary & delta_prev_sec from v2 strictly causal arrays
-            h_sb = np.where(h_same30 >= 0.5, 0.0, 1.0).astype(np.float32)
-            h_dp = np.expm1(np.clip(h_log_dt_prev, 0.0, 25.0)).astype(np.float32)
+            h_sb_full = np.where(h_same30 >= 0.5, 0.0, 1.0).astype(np.float32)
+            h_dp_full = np.expm1(np.clip(h_log_dt_prev, 0.0, 25.0)).astype(np.float32)
+            h_sb_full[:, 0] = np.where(h_mask_full[:, 0], 1.0, 0.0)
+
+            # Build separate strictly 0-lookahead causal_hist_engagement over FULL h_mask_full
+            # (NO completion_v2, NO is_skip_proxy, NO plen:/artist-scrub zeroing, recency_sec == 0.0).
+            if self.k_causal > 1:
+                inv_full = ~h_mask_full
+                c_comp = np.where(inv_full, 0.0, h_causal_comp_full).astype(np.float32)
+                c_play = np.where(inv_full, 0.0, h_play).astype(np.float32)
+                c_rec = np.zeros_like(c_comp, dtype=np.float32)
+                c_dp = np.where(inv_full, 0.0, h_dp_full).astype(np.float32)
+                c_sb = np.where(inv_full, 0.0, h_sb_full).astype(np.float32)
+                c_rel = np.where(inv_full, 0.0, h_rel_age_full).astype(np.float32)
+                c_prev_sk = np.where(inv_full, 0.0, h_prev_skip_full).astype(np.float32)
+                c_hist_engagement = ImplicitEngagement(
+                    completion_ratio=torch.from_numpy(c_comp),
+                    play_count=torch.from_numpy(c_play),
+                    recency_sec=torch.from_numpy(c_rec),
+                    delta_prev_sec=torch.from_numpy(c_dp),
+                    session_boundary=torch.from_numpy(c_sb),
+                    rel_age_days=torch.from_numpy(c_rel),
+                    prev_is_skip_proxy=torch.from_numpy(c_prev_sk),
+                    is_skip_proxy=None,
+                )
+
+            # Anchor hist_engagement (strictly for encode_user_state / SkipVetoHead):
+            # uses causal_completion_v2 at each row's last valid index and masks is_skip_proxy[plen-1:] = 0.
+            h_rel_age = h_rel_age_full.copy()
+            h_prev_skip = h_prev_skip_full.copy()
+            h_sb = h_sb_full.copy()
+            h_dp = h_dp_full.copy()
+            h_comp = self._build_causal_history_completion(
+                h_comp_v2, h_causal_comp_full, valid_mask=h_mask
+            ).astype(np.float32)
 
             for b in range(B):
                 plen = int(e_prefix[b])
                 # Defense-in-depth: NEVER allow unshifted is_skip_proxy at/after last valid index (plen - 1)
-                # or any target timestamp >= ts[plen] to leak into any history engagement tensor.
+                # or any target timestamp >= ts[plen] to leak into anchor hist_engagement.
                 if plen > 0:
-                    h_comp[b, plen - 1] = h_causal_comp[b, plen - 1]
+                    h_comp[b, plen - 1] = h_causal_comp_full[b, plen - 1]
                     h_is_skip[b, plen - 1 :] = 0.0
                     h_sb[b, 0] = 1.0
                 else:
@@ -332,6 +362,15 @@ class Causal22kCSRBatchSampler:
                 h_sb[b, inv_m] = 0.0
                 h_dp[b, inv_m] = 0.0
                 h_comp[b, inv_m] = 0.0
+        elif self.k_causal > 1:
+            inv_full = ~h_mask_full
+            c_hist_engagement = ImplicitEngagement(
+                completion_ratio=torch.from_numpy(np.where(inv_full, 0.0, raw["h_comp"]).astype(np.float32)),
+                play_count=torch.from_numpy(np.where(inv_full, 0.0, raw["h_play"]).astype(np.float32)),
+                recency_sec=torch.zeros((B, self.hist_len), dtype=torch.float32),
+                delta_prev_sec=torch.from_numpy(np.where(inv_full, 0.0, raw["h_dp"]).astype(np.float32)),
+                session_boundary=torch.from_numpy(np.where(inv_full, 0.0, raw["h_sb"]).astype(np.float32)),
+            )
 
         def _make_hist_engagement() -> ImplicitEngagement:
             if self.use_shards_v2:
@@ -354,7 +393,7 @@ class Causal22kCSRBatchSampler:
                 session_boundary=torch.from_numpy(h_sb),
             )
 
-        extra_causal: dict[str, torch.Tensor] = {}
+        extra_causal: dict[str, Any] = {}
         if self.k_causal > 1:
             c_pos = raw["c_pos"].copy()
             c_item = raw["c_item"].copy()
@@ -382,6 +421,8 @@ class Causal22kCSRBatchSampler:
                 "causal_valid_mask": torch.from_numpy(c_valid),
                 "causal_hist_mask": torch.from_numpy(h_mask_full),
             }
+            if c_hist_engagement is not None:
+                extra_causal["causal_hist_engagement"] = c_hist_engagement
 
         if self.shared_cand_pool:
             # 1D shared candidate pool: B anchor positives + n_shared_negs (hard negs + uniform pool).
@@ -1404,7 +1445,11 @@ def run_cotrain(args: argparse.Namespace) -> dict[str, Any]:
                 "ckpt_meta": ckpt_meta,
                 "shard_users_train": shard_users_train,
                 "leakage_audit_verified": bool(
-                    (shard_manifest.get("leakage_audit") or {}).get("zero_overlap_verified", False)
+                    (
+                        shard_manifest.get("leakage_audit")
+                        or shard_manifest.get("v1_leakage_audit_ref")
+                        or {}
+                    ).get("zero_overlap_verified", False)
                 ),
                 "mfu_gate": mfu_report,
                 "vram_estimate": vram_est,
