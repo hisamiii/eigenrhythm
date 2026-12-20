@@ -191,7 +191,9 @@ def _slice_strictly_causal_prefix(
         _assert_finite_tensor(weights_cut, "prefix_weights[:cutoff]")
         weights_cut = weights_cut.clamp_min(0.0)
 
-    # Hard skip causality boundary: NEVER read skip labels at t >= t_cut - 1
+    # Hard skip causality boundary: copy up to t_cut, filter invalid IDs FIRST,
+    # and THEN force the actual last VALID element's skip label to False.
+    # (Zeroing before filtering leaks last_valid when trailing -1 padding exists!)
     skip_cut = torch.zeros((t_cut,), dtype=torch.bool, device=device)
     if prefix_skip_mask is not None and t_cut > 1:
         if isinstance(prefix_skip_mask, torch.Tensor):
@@ -200,13 +202,19 @@ def _slice_strictly_causal_prefix(
             s_all = torch.as_tensor(np.asarray(prefix_skip_mask, dtype=bool), dtype=torch.bool, device=device)
         if int(s_all.shape[0]) < t_cut - 1:
             raise ValueError(f"prefix_skip_mask length ({int(s_all.shape[0])}) < cutoff - 1 ({t_cut - 1})")
-        skip_cut[: t_cut - 1] = s_all[: t_cut - 1]
+        copy_n = min(int(s_all.shape[0]), t_cut)
+        skip_cut[:copy_n] = s_all[:copy_n]
 
     # Filter out-of-range padding IDs while preserving causal order
     valid = (items_cut >= 0) & (items_cut < int(n_catalog))
     items_v = items_cut[valid]
     weights_v = weights_cut[valid]
     skip_v = skip_cut[valid]
+
+    # Guarantee the last VALID element (last_valid) NEVER exposes its skip label
+    if int(skip_v.shape[0]) > 0:
+        skip_v = skip_v.clone()
+        skip_v[-1] = False
 
     if max_history is not None and int(max_history) > 0 and int(items_v.shape[0]) > int(max_history):
         mh = int(max_history)
@@ -566,6 +574,31 @@ def _causal_running_mean(embs: torch.Tensor, weights: torch.Tensor, decay: float
     return _l2_normalize_torch(torch.stack(cents, dim=0))
 
 
+def _causal_running_mean_per_view_weighted(
+    bank: MultiViewTrackBank,
+    pos_items: torch.Tensor,
+    pos_weights: torch.Tensor,
+    weights: torch.Tensor,
+    *,
+    decay: float = 1.0,
+) -> torch.Tensor:
+    """Build `(L-1, D)` causal centroids matching `build_user_query_vector` norm convention.
+
+    L2-normalizes each view centroid independently before scaling by `sqrt(w_v)` and
+    concatenating, guaranteeing exact train/serve norm parity with `q_base`.
+    """
+    L = int(pos_items.shape[0])
+    if L < 2:
+        return torch.zeros((0, bank.total_dim), dtype=torch.float32, device=bank.device)
+    parts: list[torch.Tensor] = []
+    for i, name in enumerate(bank.active_names):
+        mat = bank.views[name][pos_items]  # (L, D_v)
+        c_v = _causal_running_mean(mat, pos_weights, decay=decay)  # (L-1, D_v) unit-norm per view
+        scale = float(max(0.0, weights[i].item())) ** 0.5
+        parts.append(c_v * scale)
+    return torch.cat(parts, dim=-1)
+
+
 def _compute_user_profile_per_view(
     bank: MultiViewTrackBank,
     pos_items: torch.Tensor,
@@ -795,10 +828,13 @@ def fit_ttt_lowrank_adapter(
     )
     neg_idx = _select_user_negatives(neg_pool, pos_items)
 
-    # Pooled weighted embeddings strictly for causal prefix positives and fixed global negatives
+    # Pooled weighted embeddings strictly for causal prefix positives and fixed global negatives.
+    # Use per-view L2-normalized causal centroids to match `build_user_query_vector` norm parity.
     h_emb = bank.gather_weighted(pos_items, w_base)  # (L, D)
     neg_emb = bank.gather_weighted(neg_idx, w_base)  # (M, D)
-    cents = _causal_running_mean(h_emb, pos_weights, decay=c.recency_decay)  # (T, D)
+    cents = _causal_running_mean_per_view_weighted(
+        bank, pos_items, pos_weights, w_base, decay=c.recency_decay
+    )  # (T, D)
     targets = _l2_normalize_torch(h_emb[1:])  # (T, D)
     neg_n = _l2_normalize_torch(neg_emb)  # (M, D)
 

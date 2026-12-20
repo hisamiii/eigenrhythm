@@ -297,6 +297,93 @@ def test_synthetic_ground_truth_aspect_and_subspace_recovery() -> None:
     assert m_lr_ridge["roc_auc"] > m_base["roc_auc"] + 0.03
 
 
+def test_trailing_padding_last_valid_skip_causality_regression() -> None:
+    """Regression: trailing -1 pads inside [:cutoff] must NOT leak last_valid skip flag."""
+    bank = _make_random_bank(n_items=200, seed=17)
+    rng = np.random.default_rng(19)
+    valid_prefix = rng.integers(0, bank.n_items, size=12).tolist()
+    # Trailing -1 padding inside cutoff=15 means last_valid is at index 11, NOT index 14.
+    items_a = valid_prefix + [-1, -1, -1, 5, 6, 7]
+    weights = [1.0] * len(items_a)
+    skip_a = [False] * len(items_a)
+    skip_a[2] = True  # genuine causal skip
+    skip_a[5] = True  # genuine causal skip
+
+    # Flip last_valid skip (index 11) AND trailing pad skips (12, 13, 14) AND future skips (15+)
+    skip_b = skip_a.copy()
+    skip_b[11] = True
+    skip_b[12] = True
+    skip_b[13] = True
+    skip_b[14] = True
+    skip_b[15] = True
+
+    for variant in ("aspect", "lowrank", "skip", "all"):
+        cfg = TTTAdapterConfig(
+            aspect_solver="logreg",
+            lowrank_solver="adam",
+            lowrank_steps=3,
+            skip_alpha=0.8,
+        )
+        sc_a, st_a = fit_and_score_user(
+            bank, bank.views, items_a, variant=variant, cutoff=15,  # type: ignore[arg-type]
+            prefix_weights=weights, prefix_skip_mask=skip_a, cfg=cfg,
+        )
+        sc_b, st_b = fit_and_score_user(
+            bank, bank.views, items_a, variant=variant, cutoff=15,  # type: ignore[arg-type]
+            prefix_weights=weights, prefix_skip_mask=skip_b, cfg=cfg,
+        )
+        assert float((sc_a - sc_b).abs().max().item()) == 0.0, f"trailing pad skip leak in {variant}"
+        assert float((st_a.q_final - st_b.q_final).abs().max().item()) == 0.0
+        if st_a.skip is not None and st_b.skip is not None:
+            assert st_a.skip.n_causal_skips == 2
+            assert st_b.skip.n_causal_skips == 2
+
+
+def test_variant_b_train_serve_per_view_norm_parity() -> None:
+    """Regression: Variant B causal centroid matches build_user_query_vector per-view norm convention."""
+    from eigenrhythm.taste_xfmr.ttt_adapter import (
+        _causal_running_mean_per_view_weighted,
+        build_user_query_vector,
+    )
+
+    bank = _make_random_bank(n_items=120, dims={"mulan": 16, "clap2": 16, "stems": 24}, include_cf=False, seed=71)
+    pos_items = torch.tensor([1, 5, 9, 13, 17, 21, 25], dtype=torch.int64)
+    pos_weights = torch.tensor([1.0, 2.5, 0.8, 1.4, 3.0, 1.2, 1.0], dtype=torch.float32)
+    w = torch.tensor([0.5, 0.2, 0.3], dtype=torch.float32)
+
+    cents = _causal_running_mean_per_view_weighted(bank, pos_items, pos_weights, w, decay=0.9)
+    q_serve = build_user_query_vector(
+        bank, pos_items[:-1], weights=w, prefix_weights=pos_weights[:-1], recency_decay=0.9
+    )
+    assert float((cents[-1] - q_serve).abs().max().item()) < 1e-6
+
+
+def test_eval_ttt_probe_stratified_bucket_split() -> None:
+    """Regression: concatenated p6 buckets subsample and split evenly into cal/eval."""
+    import importlib.util
+
+    script_path = Path(__file__).resolve().parent.parent / "scripts" / "eval_ttt_probe.py"
+    spec = importlib.util.spec_from_file_location("eval_ttt_probe_mod", script_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    raw_buckets = (
+        ["light_25_40"] * 200
+        + ["med_41_90"] * 200
+        + ["heavy_91_200"] * 100
+        + ["heavy_201p"] * 100
+    )
+    keep = mod._stratified_subsample_indices(raw_buckets, max_users=60, seed=9014)
+    assert len(keep) == 60
+    sub_buckets = [raw_buckets[i] for i in keep]
+    cal_idx, eval_idx, cal_cnt, eval_cnt = mod._stratified_cal_eval_indices(sub_buckets, seed=2079)
+    assert len(cal_idx) == 30 and len(eval_idx) == 30
+    assert set(cal_idx).isdisjoint(set(eval_idx))
+    assert cal_cnt == eval_cnt
+    assert cal_cnt == {"heavy_201p": 5, "heavy_91_200": 5, "light_25_40": 10, "med_41_90": 10}
+
+
 def test_real_data_ro_smoke_if_available() -> None:
     """Fast read-only smoke test against local v2.3.1 eval embedding cache when present."""
     cache_dir = Path("/home/q/Development/Projects/music-discovery/data/eval_emb_cache")

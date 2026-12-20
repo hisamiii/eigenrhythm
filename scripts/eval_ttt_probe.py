@@ -95,6 +95,107 @@ def _order_count_history_causal_deterministic(
     return it[order], np.clip(pl[order], 1.0, 1e4)
 
 
+def _stratified_subsample_indices(
+    buckets: Sequence[str],
+    *,
+    max_users: int | None,
+    seed: int,
+) -> list[int]:
+    """Deterministically shuffle within each activity bucket and subsample proportionally."""
+    rng = np.random.default_rng(int(seed))
+    by_bucket: dict[str, list[int]] = {}
+    for idx, b in enumerate(buckets):
+        by_bucket.setdefault(str(b), []).append(idx)
+    bucket_names = sorted(by_bucket.keys())
+    for b in bucket_names:
+        arr = np.asarray(by_bucket[b], dtype=np.int64)
+        rng.shuffle(arr)
+        by_bucket[b] = arr.tolist()
+
+    total = len(buckets)
+    if max_users is None or int(max_users) >= total:
+        out: list[int] = []
+        for b in bucket_names:
+            out.extend(by_bucket[b])
+        return out
+
+    target = max(1, int(max_users))
+    # Largest-remainder proportional allocation with floor >= 1 when target >= len(buckets)
+    raw_alloc: dict[str, float] = {b: (len(by_bucket[b]) / total) * target for b in bucket_names}
+    alloc: dict[str, int] = {b: int(math.floor(raw_alloc[b])) for b in bucket_names}
+    if target >= len(bucket_names):
+        for b in bucket_names:
+            if alloc[b] == 0 and by_bucket[b]:
+                alloc[b] = 1
+    while sum(alloc.values()) < target:
+        rem = [
+            (raw_alloc[b] - alloc[b], len(by_bucket[b]) - alloc[b], b)
+            for b in bucket_names
+            if alloc[b] < len(by_bucket[b])
+        ]
+        if not rem:
+            break
+        rem.sort(reverse=True)
+        alloc[rem[0][2]] += 1
+    while sum(alloc.values()) > target:
+        cand = [(alloc[b] - raw_alloc[b], alloc[b], b) for b in bucket_names if alloc[b] > 1]
+        if not cand:
+            cand = [(alloc[b] - raw_alloc[b], alloc[b], b) for b in bucket_names if alloc[b] > 0]
+        cand.sort(reverse=True)
+        alloc[cand[0][2]] -= 1
+
+    out = []
+    for b in bucket_names:
+        out.extend(by_bucket[b][: alloc[b]])
+    return out
+
+
+def _stratified_cal_eval_indices(
+    buckets: Sequence[str],
+    *,
+    seed: int,
+) -> tuple[list[int], list[int], dict[str, int], dict[str, int]]:
+    """Split indices 50/50 into `cal` and `eval` stratified evenly within every activity bucket."""
+    rng = np.random.default_rng(int(seed))
+    by_bucket: dict[str, list[int]] = {}
+    for idx, b in enumerate(buckets):
+        by_bucket.setdefault(str(b), []).append(idx)
+
+    cal_idx: list[int] = []
+    eval_idx: list[int] = []
+    cal_counts: dict[str, int] = {}
+    eval_counts: dict[str, int] = {}
+    # Alternate odd leftovers across buckets so total len(cal) and len(eval) stay balanced
+    odd_flip = False
+    for b in sorted(by_bucket.keys()):
+        arr = np.asarray(by_bucket[b], dtype=np.int64)
+        rng.shuffle(arr)
+        n_b = len(arr)
+        half = n_b // 2
+        if n_b % 2 == 1:
+            n_cal = half + (1 if not odd_flip else 0)
+            odd_flip = not odd_flip
+        else:
+            n_cal = half
+        c_part = arr[:n_cal].tolist()
+        e_part = arr[n_cal:].tolist()
+        cal_idx.extend(c_part)
+        eval_idx.extend(e_part)
+        cal_counts[b] = len(c_part)
+        eval_counts[b] = len(e_part)
+    return cal_idx, eval_idx, cal_counts, eval_counts
+
+
+def _length_bucket(n_tracks: int) -> str:
+    if n_tracks <= 40:
+        return "light_le40"
+    if n_tracks <= 90:
+        return "med_41_90"
+    if n_tracks <= 200:
+        return "heavy_91_200"
+    return "heavy_201p"
+
+
 def _load_bench_p6_val_split(
     data_dir: Path,
     *,
@@ -135,8 +236,10 @@ def _load_bench_p6_val_split(
         seed=int(seed),
         track_artist_id_override=arts,
     )
-    if max_users is not None:
-        val_users = val_users[: int(max_users)]
+    raw_buckets = [str(u.get("activity_bucket", _length_bucket(int(u.get("n_total_tracks", 0))))) for u in val_users]
+    keep_idx = _stratified_subsample_indices(raw_buckets, max_users=max_users, seed=int(seed) + 13)
+    val_users = [val_users[i] for i in keep_idx]
+    buckets = [raw_buckets[i] for i in keep_idx]
 
     with np.load(ext_val_npz, allow_pickle=False) as zv:
         pop_prior = zv["train_user_pop"].astype(np.float64) if "train_user_pop" in zv else None
@@ -169,6 +272,7 @@ def _load_bench_p6_val_split(
         "arts": arts,
         "n_cat": n_cat,
         "pop_prior": pop_prior,
+        "buckets": buckets,
         "c_hist": c_hist,
         "c_pools": c_pools,
         "c_tgts": c_tgts,
@@ -222,12 +326,14 @@ def _load_ug1k_val_split(
         cand_u = cand_u[:3400]
         split_at = int(0.82 * len(cand_u))
         val_u_ids = cand_u[split_at:]
-        if max_users is not None:
-            val_u_ids = val_u_ids[: int(max_users)]
+        ug_raw_buckets = [_length_bucket(int(t_ptr[ui + 1] - t_ptr[ui])) for ui in val_u_ids]
+        keep_ug = _stratified_subsample_indices(ug_raw_buckets, max_users=max_users, seed=int(seed) + 19)
+        val_u_ids = [val_u_ids[i] for i in keep_ug]
 
         all_idx = np.arange(n_cat, dtype=np.int64)
         c_hist, c_pools, c_tgts = [], [], []
         r6_hist, r6_pools, r6_tgts = [], [], []
+        buckets: list[str] = []
 
         for idx_i, ui in enumerate(val_u_ids):
             s, e = int(t_ptr[ui]), int(t_ptr[ui + 1])
@@ -241,6 +347,7 @@ def _load_ug1k_val_split(
             te_m = ~tr_m
             if not (np.any(tr_m) and np.any(te_m)):
                 continue
+            buckets.append(_length_bucket(int(len(items))))
             c_tr, c_pl = _order_count_history_causal_deterministic(items[tr_m], plays[tr_m], max_len=hist_len)
             seen_a = set(int(arts[it]) for it in items[tr_m])
             c_hist.append((c_tr, np.log1p(c_pl).astype(np.float32)))
@@ -267,6 +374,7 @@ def _load_ug1k_val_split(
         "arts": arts,
         "n_cat": n_cat,
         "pop_prior": pop_prior,
+        "buckets": buckets,
         "c_hist": c_hist,
         "c_pools": c_pools,
         "c_tgts": c_tgts,
@@ -319,10 +427,12 @@ def evaluate_split(
     emb_npz: str | Path,
     *,
     modes: Sequence[str],
+    variants: Sequence[str] | None = None,
     device: str,
     n_negatives: int,
     max_history: int,
     seed: int,
+    stream: bool = True,
 ) -> dict[str, Any]:
     arts = split["arts"]
     n_cat = int(split["n_cat"])
@@ -330,21 +440,58 @@ def evaluate_split(
     if n_u < 4:
         raise ValueError(f"Need at least 4 val users in {split['name']}, got {n_u}")
 
-    # Disjoint half-split within val ONLY: first half calibrates tau, second half evaluates metrics
-    cal_n = n_u // 2
-    cal_pm, cal_cm = _build_bool_masks_from_pools(split["c_pools"][:cal_n], split["c_tgts"][:cal_n], n_cat)
-    eval_pm, eval_cm = _build_bool_masks_from_pools(split["c_pools"][cal_n:], split["c_tgts"][cal_n:], n_cat)
-    r6_pm, r6_cm = _build_bool_masks_from_pools(split["r6_pools"][cal_n:], split["r6_tgts"][cal_n:], n_cat)
+    all_specs = _default_variant_specs()
+    if variants:
+        want = {v.strip() for v in variants if v.strip()}
+        specs = [sp for sp in all_specs if sp[0] in want]
+        unknown = want - {sp[0] for sp in all_specs}
+        if unknown:
+            valid = ", ".join(sp[0] for sp in all_specs)
+            raise ValueError(f"Unknown --variants entries {sorted(unknown)}; valid: {valid}")
+    else:
+        specs = all_specs
+
+    # Disjoint stratified 50/50 split within val ONLY (identical activity bucket proportions)
+    buckets = split.get("buckets") or [_length_bucket(len(h[0])) for h in split["c_hist"]]
+    cal_idx, eval_idx, cal_bcounts, eval_bcounts = _stratified_cal_eval_indices(buckets, seed=int(seed) + 53)
+    cal_hist = [split["c_hist"][i] for i in cal_idx]
+    eval_hist = [split["c_hist"][i] for i in eval_idx]
+    eval_r6_hist = [split["r6_hist"][i] for i in eval_idx]
+
+    cal_pm, cal_cm = _build_bool_masks_from_pools(
+        [split["c_pools"][i] for i in cal_idx],
+        [split["c_tgts"][i] for i in cal_idx],
+        n_cat,
+    )
+    eval_pm, eval_cm = _build_bool_masks_from_pools(
+        [split["c_pools"][i] for i in eval_idx],
+        [split["c_tgts"][i] for i in eval_idx],
+        n_cat,
+    )
+    r6_pm, r6_cm = _build_bool_masks_from_pools(
+        [split["r6_pools"][i] for i in eval_idx],
+        [split["r6_tgts"][i] for i in eval_idx],
+        n_cat,
+    )
     has_r6 = bool(r6_pm.any())
 
     out: dict[str, Any] = {
         "split": split["name"],
         "n_catalog": n_cat,
-        "n_val_cal_users": cal_n,
-        "n_val_eval_users": n_u - cal_n,
+        "n_val_cal_users": len(cal_idx),
+        "n_val_eval_users": len(eval_idx),
+        "cal_bucket_counts": cal_bcounts,
+        "eval_bucket_counts": eval_bcounts,
         "emb_npz": str(emb_npz),
         "modes": {},
     }
+
+    if stream:
+        print(
+            f"[ttt-probe] {split['name']} n_cat={n_cat} cal={len(cal_idx)} {cal_bcounts} "
+            f"eval={len(eval_idx)} {eval_bcounts}",
+            flush=True,
+        )
 
     for mode in modes:
         include_cf = mode != "0pct_cf"
@@ -362,21 +509,21 @@ def evaluate_split(
             "variants": {},
         }
 
-        for label, fit_var, overrides in _default_variant_specs():
+        for label, fit_var, overrides in specs:
             cfg = TTTAdapterConfig(
                 n_negatives=int(n_negatives),
                 max_history=int(max_history),
                 **overrides,
             )
             t0 = time.perf_counter()
-            cal_sc, _ = score_users_with_ttt(bank, split["c_hist"][:cal_n], variant=fit_var, cfg=cfg)
-            eval_sc, _ = score_users_with_ttt(bank, split["c_hist"][cal_n:], variant=fit_var, cfg=cfg)
+            cal_sc, _ = score_users_with_ttt(bank, cal_hist, variant=fit_var, cfg=cfg)
+            eval_sc, _ = score_users_with_ttt(bank, eval_hist, variant=fit_var, cfg=cfg)
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
             lat_ms_per_user = float(elapsed_ms / max(n_u, 1))
 
             r6_sc = None
             if has_r6:
-                r6_sc, _ = score_users_with_ttt(bank, split["r6_hist"][cal_n:], variant=fit_var, cfg=cfg)
+                r6_sc, _ = score_users_with_ttt(bank, eval_r6_hist, variant=fit_var, cfg=cfg)
 
             metrics = evaluate_scores_apples_to_apples(
                 val_scores=cal_sc,
@@ -390,11 +537,11 @@ def evaluate_split(
                 r6_scores=r6_sc,
                 r6_pos_mask=r6_pm if has_r6 else None,
                 r6_cand_mask=r6_cm if has_r6 else None,
-                test_hist_items=[h[0] for h in split["c_hist"][cal_n:]],
+                test_hist_items=[h[0] for h in eval_hist],
                 latency_ms=lat_ms_per_user,
                 seed=seed,
             )
-            mode_res["variants"][label] = {
+            vm = {
                 "cap2": float(metrics["ndcg@20_cap2"]),
                 "auc": float(metrics["roc_auc"]),
                 "bpp": float(metrics["bits_per_play"]),
@@ -403,6 +550,15 @@ def evaluate_split(
                 "beats_null": bool(metrics["beats_null"]),
                 "nonfinite_logits": bool(metrics["nonfinite_logits"]),
             }
+            mode_res["variants"][label] = vm
+            if stream:
+                r6_s = f"{vm['r6']:.4f}" if math.isfinite(vm["r6"]) else "n/a"
+                print(
+                    f"[ttt-probe] {split['name']} | {mode} | {label:18s} | "
+                    f"cap2={vm['cap2']:.4f} auc={vm['auc']:.4f} bpp={vm['bpp']:.4f} "
+                    f"r6={r6_s} ms/u={vm['latency_ms_per_user']:.2f}",
+                    flush=True,
+                )
         out["modes"][mode] = mode_res
     return out
 
@@ -436,6 +592,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--p6-emb-npz", type=str, default=None, help="Frozen v2/Stage-1 eval cache .npz for bench_p6.")
     p.add_argument("--ug1k-emb-npz", type=str, default=None, help="Frozen v2/Stage-1 eval cache .npz for ug1k.")
     p.add_argument("--modes", type=str, default="0pct_cf,s1_cf", help="Comma-separated modes: 0pct_cf,s1_cf")
+    p.add_argument("--variants", type=str, default=None, help="Optional comma-separated variant filter (e.g. baseline,A_aspect_ridge,B_lowrank_ridge).")
     p.add_argument("--device", type=str, default="cpu", choices=("cpu", "cuda"))
     p.add_argument("--max-users", type=int, default=None, help="Cap val users per benchmark for fast smoke tests.")
     p.add_argument("--max-history", type=int, default=128)
@@ -455,11 +612,13 @@ def main(argv: list[str] | None = None) -> int:
 
     data_dir = Path(args.data_dir)
     modes = tuple(m.strip() for m in args.modes.split(",") if m.strip())
+    variants = tuple(v.strip() for v in args.variants.split(",") if v.strip()) if args.variants else None
     reports: dict[str, Any] = {
         "schema_version": "ttt_probe_val_only_v1",
         "final_test_touched": False,
         "device": args.device,
         "modes": list(modes),
+        "variants": list(variants) if variants else None,
         "max_users": args.max_users,
     }
 
@@ -469,10 +628,12 @@ def main(argv: list[str] | None = None) -> int:
             p6_split,
             args.p6_emb_npz,
             modes=modes,
+            variants=variants,
             device=args.device,
             n_negatives=args.n_negatives,
             max_history=args.max_history,
             seed=args.seed,
+            stream=True,
         )
 
     if args.ug1k_emb_npz:
@@ -481,14 +642,16 @@ def main(argv: list[str] | None = None) -> int:
             ug_split,
             args.ug1k_emb_npz,
             modes=modes,
+            variants=variants,
             device=args.device,
             n_negatives=args.n_negatives,
             max_history=args.max_history,
             seed=args.seed,
+            stream=True,
         )
 
-    print(format_report_markdown(reports))
-    print("\nzero_leakage_audit: PASS (exact 0.0 diff under future & last_valid-skip perturbations)")
+    print(format_report_markdown(reports), flush=True)
+    print("\nzero_leakage_audit: PASS (exact 0.0 diff under future & last_valid-skip perturbations)", flush=True)
     if args.out_json:
         out_p = Path(args.out_json)
         out_p.parent.mkdir(parents=True, exist_ok=True)
