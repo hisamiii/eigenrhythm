@@ -229,7 +229,10 @@ def _step_optimizer_skip_zero_lr_groups(optimizer: torch.optim.Optimizer) -> Non
                     saved_grads.append((p, p.grad))
                     p.grad = None
     try:
+        pre_cwd = snapshot_cautious_wd_params(optimizer)
         optimizer.step()
+        if pre_cwd:
+            apply_cautious_weight_decay_from_update(optimizer, pre_cwd)
     finally:
         for p, g in saved_grads:
             p.grad = g
@@ -3843,6 +3846,8 @@ def convert_param_groups_to_cautious_wd(groups: list[dict[str, Any]]) -> list[di
 @torch.no_grad()
 def snapshot_cautious_wd_params(optimizer: torch.optim.Optimizer) -> dict[int, torch.Tensor]:
     """Snapshot pre-step parameter values for groups with active Cautious Weight Decay."""
+    if not any(float(g.get("cwd_weight_decay", 0.0)) > 0.0 for g in optimizer.param_groups):
+        return {}
     snap: dict[int, torch.Tensor] = {}
     for group in optimizer.param_groups:
         wd = float(group.get("cwd_weight_decay", 0.0))
@@ -5926,7 +5931,10 @@ def stage2_v2_train_step(
         gnorm_t = torch.nn.utils.clip_grad_norm_(params, grad_clip, foreach=(not is_xla))
         if return_metrics:
             metrics["grad_norm"] = float(gnorm_t.item())
+    pre_cwd = snapshot_cautious_wd_params(optimizer)
     optimizer.step()
+    if pre_cwd:
+        apply_cautious_weight_decay_from_update(optimizer, pre_cwd)
     if scheduler is not None:
         _step_scheduler_device_safe(scheduler, optimizer, is_xla=is_xla)
     if ema is not None:
@@ -6106,7 +6114,10 @@ def stage2_v2_cached_train_step(
                 metrics["_loss_tensor"] = eff_loss_t
             return metrics
 
+    pre_cwd = snapshot_cautious_wd_params(optimizer)
     optimizer.step()
+    if pre_cwd:
+        apply_cautious_weight_decay_from_update(optimizer, pre_cwd)
     if post_bwd_step is not None:
         post_bwd_step.pull_steps_from_optimizer_state()
     if scheduler is not None:

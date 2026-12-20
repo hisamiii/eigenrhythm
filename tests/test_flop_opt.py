@@ -377,7 +377,7 @@ def test_pack_1d_shared_candidates_and_gradcache_moco_k_causal_step(tmp_path: Pa
     live_c = _table_tuple_to_track_audio_features(
         tuple(table_dummy[k][:C_pool] for k in trainer.active_fields), trainer.active_fields
     )
-    _, _, aug_vm = trainer._build_moco_augmented_candidates(
+    _, _, aug_vm, _, _ = trainer._build_moco_augmented_candidates(
         live_c, b2,
         {"pos_mask": b2["pos_mask"], "cand_valid_mask": b2["cand_valid_mask"]},
         b2["hist_item_idx"], b2["cand_item_idx"],
@@ -654,3 +654,287 @@ def test_eval_causal22k_vs_4t_plumbs_device_and_scores_parity() -> None:
     for fn_name in ("compute_v231_linear_scores_p6", "compute_v231_linear_scores_ug1k"):
         sig = inspect.signature(getattr(et, fn_name))
         assert "device" in sig.parameters
+
+    # Confirm eval_tastexfmr_vs_4t.py call sites ALSO pass device=device (minor fix)
+    et_path = Path(_SCRIPTS_DIR) / "eval_tastexfmr_vs_4t.py"
+    et_tree = ast.parse(et_path.read_text(encoding="utf-8"))
+    et_calls: dict[str, bool] = {}
+    for node in ast.walk(et_tree):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+            if node.func.id in ("compute_v231_linear_scores_p6", "compute_v231_linear_scores_ug1k"):
+                et_calls[node.func.id] = any(kw.arg == "device" for kw in node.keywords)
+    assert et_calls == {
+        "compute_v231_linear_scores_p6": True,
+        "compute_v231_linear_scores_ug1k": True,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Gate regression tests (all 4 blockers + 3 minors from eigenrhythm-flop-gate)
+# ---------------------------------------------------------------------------
+
+
+def test_k_causal_pad_track0_invariance_and_overflow_blend(tmp_path: Path) -> None:
+    """Blocker 1 regression: valid causal history tracks MUST NOT remap to pad_track_id=0."""
+    from eigenrhythm.taste_xfmr.gradcache_cotrain import resolve_pack_hist_mask
+    from eigenrhythm.taste_xfmr.train import CatalogAudioStore
+
+    n_items = 120
+    _make_synthetic_causal22k_shard(
+        tmp_path / "csr", n_items=n_items, n_artists=40, n_train_users=6, seq_len=24, seed=71
+    )
+    sampler = Causal22kCSRBatchSampler(
+        tmp_path / "csr",
+        n_catalog_items=n_items,
+        batch_size=4,
+        hist_len=24,
+        min_pos=3,
+        seed=71,
+        shared_cand_pool=True,
+        n_shared_negs=12,
+        k_causal=16,
+    )
+    batch = sampler.next_batch()
+    # Remap every track ID +1 (into 1..n_items) so track 0 (pad_track_id=0) is strictly unused everywhere!
+    n_cat = n_items + 1
+    batch["hist_item_idx"] = batch["hist_item_idx"] + 1
+    batch["cand_item_idx"] = batch["cand_item_idx"] + 1
+    batch["causal_item_idx"] = batch["causal_item_idx"] + 1
+    assert not bool((batch["hist_item_idx"] == 0).any())
+    assert not bool((batch["cand_item_idx"] == 0).any())
+    assert not bool((batch["causal_item_idx"] == 0).any())
+
+    pack_hm = resolve_pack_hist_mask(batch)
+    assert pack_hm is not None
+    packed = pack_unique_track_batch(
+        batch["hist_item_idx"], batch["cand_item_idx"],
+        u_static=128, n_catalog_items=n_cat,
+        hist_mask=pack_hm, cand_valid_mask=batch["cand_valid_mask"], pos_mask=batch["pos_mask"],
+    )
+    # No valid causal_hist_mask slot may ever point to pad_slot!
+    c_hm = batch["causal_hist_mask"]
+    pad_slot = int(packed.unique_track_ids.shape[0]) - 1
+    if packed.n_unique_cached < int(packed.unique_track_ids.shape[0]):
+        assert not bool((packed.hist_local_idx[c_hm] == pad_slot).any())
+
+    # Wildly perturb unused track 0 and assert loss_causal changes by EXACT 0.0
+    fe_a = _make_frontend(n_cat, n_frames=48, seed=72)
+    fe_b = InMemoryFrontendStore(fe_a.feats.clone(), fe_a.aux_stats.clone(), lo_sc=fe_a.lo_sc.clone())
+    fe_b.feats[0] = (255 - fe_b.feats[0])
+    fe_b.aux_stats[0] = fe_b.aux_stats[0] + 100.0
+    fe_b.lo_sc[0, :, 0] = fe_b.lo_sc[0, :, 0] - 50.0
+
+    enc_a = _tiny_encoder(n_layers=4, seed=73)
+    enc_b = _tiny_encoder(n_layers=4, seed=73)
+    taste_a = _tiny_taste(seed=74)
+    taste_b = _tiny_taste(seed=74)
+    cfg = GradCacheCoTrainConfig(
+        u_static=128, micro_bs=16, encoder_unfreeze_blocks=2, anchor_weight=0.0,
+        use_bf16=False, shared_cand_pool=True, k_causal=16, total_steps=4,
+    )
+    tr_a = GradCacheCoTrainer(enc_a, taste_a, fe_a, cfg, device="cpu", use_ema=False)
+    tr_b = GradCacheCoTrainer(enc_b, taste_b, fe_b, cfg, device="cpu", use_ema=False)
+    ma = tr_a.step(batch, step_optimizers=False, return_metrics=True)
+    mb = tr_b.step(batch, step_optimizers=False, return_metrics=True)
+    assert ma["loss_causal"] > 0.0
+    assert abs(ma["loss_causal"] - mb["loss_causal"]) == 0.0, (
+        f"Unused track 0 perturbed loss_causal: {ma['loss_causal']} vs {mb['loss_causal']}"
+    )
+
+    # Overflow blending path in _compute_multi_target_causal_loss (u_static smaller than active unique tracks)
+    tcfg = taste_a.cfg
+    g = torch.Generator().manual_seed(75)
+    frozen = CatalogAudioStore(
+        stream_compact=torch.randn((n_cat, tcfg.n_streams, tcfg.temporal_k, tcfg.compact_dim), generator=g),
+        trajectory=torch.randn((n_cat, tcfg.trajectory_dim), generator=g),
+        dynamics_16=torch.randn((n_cat, tcfg.dynamics_dim), generator=g),
+        stem_active=torch.ones((n_cat, tcfg.temporal_k, tcfg.n_stems_gate)),
+        global_acoustic=torch.randn((n_cat, tcfg.global_acoustic_dim), generator=g),
+        acoustic_mrl_emb=torch.randn((n_cat, tcfg.acoustic_mrl_dim), generator=g),
+        cf_emb=torch.randn((n_cat, tcfg.cf_dim), generator=g),
+    )
+    cfg_ov = GradCacheCoTrainConfig(
+        u_static=16, micro_bs=16, encoder_unfreeze_blocks=2, anchor_weight=0.0,
+        use_bf16=False, shared_cand_pool=True, k_causal=16, overflow_policy="fallback_frozen", total_steps=4,
+    )
+    tr_ov = GradCacheCoTrainer(
+        _tiny_encoder(n_layers=4, seed=76), _tiny_taste(seed=77), fe_a, cfg_ov,
+        frozen_catalog_store=frozen, device="cpu", use_ema=False,
+    )
+    m_ov = tr_ov.step(batch, step_optimizers=False, return_metrics=True)
+    assert m_ov["has_overflow"] is True
+    assert np.isfinite(m_ov["loss_causal"]) and np.isfinite(m_ov["loss_taste"])
+
+
+def test_moco_enqueues_on_deferred_fast_steps_and_blocks_nan(tmp_path: Path) -> None:
+    """Blocker 2 regression: deferred fast steps (check_finite=False, return_metrics=False) fill MoCo queue."""
+    n_items = 120
+    _make_synthetic_causal22k_shard(
+        tmp_path / "csr", n_items=n_items, n_artists=40, n_train_users=6, seq_len=24, seed=81
+    )
+    sampler = Causal22kCSRBatchSampler(
+        tmp_path / "csr",
+        n_catalog_items=n_items,
+        batch_size=4,
+        hist_len=24,
+        min_pos=3,
+        seed=81,
+        shared_cand_pool=True,
+        n_shared_negs=8,
+        k_causal=1,
+    )
+    enc = _tiny_encoder(n_layers=4, seed=82)
+    taste = _tiny_taste(seed=83)
+    fe = _make_frontend(n_items, n_frames=48, seed=84)
+    cfg = GradCacheCoTrainConfig(
+        u_static=128, micro_bs=16, encoder_unfreeze_blocks=2, anchor_weight=0.0,
+        use_bf16=False, shared_cand_pool=True, moco_neg_k=32, nan_guard_before_step=True, total_steps=10,
+    )
+    trainer = GradCacheCoTrainer(enc, taste, fe, cfg, device="cpu", use_ema=False)
+    for st in range(1, 6):
+        b = sampler.next_batch()
+        out = trainer.step(b, step_optimizers=True, return_metrics=False, check_finite=False)
+        assert "_finite_ok_tensor" in out
+        assert trainer._moco_queue_valid is not None
+        got = int(trainer._moco_queue_valid.sum().item())
+        assert got == min(st * 12, 32), f"step {st}: expected {min(st * 12, 32)} valid MoCo entries, got {got}"
+
+    # Verify finite_ok_t=False never overwrites valid queue slots with NaN
+    assert trainer._moco_queue_feats is not None
+    prev_snap = {k: v.clone() for k, v in trainer._moco_queue_feats.items()}
+    z_nan = tuple(torch.full_like(v[:12], float("nan")) for v in prev_snap.values())
+    trainer._init_or_append_moco_queue(
+        z_nan,
+        torch.arange(12, dtype=torch.long),
+        torch.arange(12, dtype=torch.long),
+        torch.zeros(12, dtype=torch.long),
+        finite_ok_t=torch.tensor(False),
+    )
+    for k, prev_v in prev_snap.items():
+        assert torch.all(torch.isfinite(trainer._moco_queue_feats[k]))
+        assert torch.equal(trainer._moco_queue_feats[k], prev_v)
+
+
+def test_moco_log_q_skip_mask_nondiag_pos_and_live_dup_scrub(tmp_path: Path) -> None:
+    """Blocker 3 regression: log_q_correction, skip_cand_mask, non-diagonal pos_mask, and live-pool dedup."""
+    n_items = 120
+    _make_synthetic_causal22k_shard(
+        tmp_path / "csr", n_items=n_items, n_artists=40, n_train_users=6, seq_len=24, seed=91
+    )
+    sampler = Causal22kCSRBatchSampler(
+        tmp_path / "csr",
+        n_catalog_items=n_items,
+        batch_size=4,
+        hist_len=24,
+        min_pos=3,
+        seed=91,
+        shared_cand_pool=True,
+        n_shared_negs=8,
+        k_causal=1,
+    )
+    b1 = sampler.next_batch()
+    b2 = sampler.next_batch()
+    B = 4
+    C_live = int(b2["cand_item_idx"].shape[0])
+    # Non-diagonal pos_mask: user b's positive sits at column (b + 1) % B
+    nondiag_pm = torch.zeros((B, C_live), dtype=torch.bool)
+    for b in range(B):
+        nondiag_pm[b, (b + 1) % B] = True
+    b2["pos_mask"] = nondiag_pm
+    b2["cand_valid_mask"] = torch.ones((B, C_live), dtype=torch.bool)
+    b2["log_q_correction"] = torch.full((B, C_live), -0.5, dtype=torch.float32)
+    b2["skip_cand_mask"] = torch.zeros((B, C_live), dtype=torch.bool)
+    b2["skip_cand_mask"][0, C_live - 1] = True
+
+    enc = _tiny_encoder(n_layers=4, seed=92)
+    taste = _tiny_taste(seed=93)
+    fe = _make_frontend(n_items, n_frames=48, seed=94)
+    cfg = GradCacheCoTrainConfig(
+        u_static=128, micro_bs=16, encoder_unfreeze_blocks=2, anchor_weight=0.0,
+        use_bf16=False, shared_cand_pool=True, moco_neg_k=16, total_steps=5,
+    )
+    trainer = GradCacheCoTrainer(enc, taste, fe, cfg, device="cpu", use_ema=False)
+    trainer.step(b1, step_optimizers=True, return_metrics=True)
+
+    # Inject a non-diagonal positive track AND a live-pool duplicate negative into the MoCo queue
+    assert trainer._moco_queue_track_ids is not None and trainer._moco_queue_artist_ids is not None
+    nondiag_pos_tid = int(b2["cand_item_idx"][1])  # user 0's non-diagonal positive
+    live_dup_neg_tid = int(b2["cand_item_idx"][C_live - 1])
+    trainer._moco_queue_track_ids[0] = nondiag_pos_tid
+    trainer._moco_queue_artist_ids[0] = 7777
+    trainer._moco_queue_track_ids[1] = live_dup_neg_tid
+    trainer._moco_queue_artist_ids[1] = 6666
+
+    m2 = trainer.step(b2, step_optimizers=True, return_metrics=True)
+    assert np.isfinite(m2["loss_total"]) and m2["enc_grad_norm"] > 0.0
+
+    # Directly verify scrubbing + padding shapes on _build_moco_augmented_candidates
+    from eigenrhythm.taste_xfmr.gradcache_cotrain import _table_tuple_to_track_audio_features
+    assert trainer._moco_queue_feats is not None
+    trainer._moco_queue_track_ids[0] = nondiag_pos_tid
+    trainer._moco_queue_track_ids[1] = live_dup_neg_tid
+    live_c = _table_tuple_to_track_audio_features(
+        tuple(trainer._moco_queue_feats[k][:C_live] for k in trainer.active_fields), trainer.active_fields
+    )
+    _, aug_pm, aug_vm, aug_lq, aug_sk = trainer._build_moco_augmented_candidates(
+        live_c, b2,
+        {
+            "pos_mask": b2["pos_mask"],
+            "cand_valid_mask": b2["cand_valid_mask"],
+            "log_q_correction": b2["log_q_correction"],
+            "skip_cand_mask": b2["skip_cand_mask"],
+        },
+        b2["hist_item_idx"], b2["cand_item_idx"],
+    )
+    Q = int(trainer._moco_queue_valid.sum().item())  # type: ignore[union-attr]
+    assert aug_pm.shape == (B, C_live + Q)
+    assert aug_vm is not None and aug_vm.shape == (B, C_live + Q)
+    assert aug_lq is not None and aug_lq.shape == (B, C_live + Q)
+    assert aug_sk is not None and aug_sk.shape == (B, C_live + Q)
+    assert not bool(aug_vm[0, C_live + 0]), "non-diagonal positive track in MoCo queue must be scrubbed"
+    assert not bool(aug_vm[0, C_live + 1]), "live-pool duplicate track in MoCo queue must be scrubbed"
+
+
+def test_dynamic_u_bucket_disables_taste_step_compile_and_minors(tmp_path: Path) -> None:
+    """Blocker 4 + Minors 2 & 3: dynamic_u_bucket keeps taste_step_mod eager; distill CWD steps; k_causal CF dropout."""
+    from eigenrhythm.encoder_v2.distill import _step_optimizer_skip_zero_lr_groups
+
+    # Blocker 4: dynamic_u_bucket=True disables taste_step_mod compile (even if use_compile=True)
+    enc = _tiny_encoder(n_layers=4, seed=101)
+    taste = _tiny_taste(seed=102)
+    fe = _make_frontend(48, n_frames=48, seed=103)
+    cfg = GradCacheCoTrainConfig(
+        u_static=32, micro_bs=16, use_compile=True, dynamic_u_bucket=True,
+        use_bf16=False, anchor_weight=0.0, total_steps=2,
+    )
+    with patch("eigenrhythm.taste_xfmr.gradcache_cotrain.should_allow_torch_compile", return_value=True):
+        tr = GradCacheCoTrainer(enc, taste, fe, cfg, device="cpu", use_ema=False)
+    assert tr.taste_compile_enabled is False
+
+    # Minor 2: distill.py _step_optimizer_skip_zero_lr_groups actually applies CWD (not silent wd=0 no-op!)
+    p = torch.nn.Parameter(torch.tensor([2.0, -2.0]))
+    opt = torch.optim.SGD([{"params": [p], "lr": 0.1, "weight_decay": 0.0, "cwd_weight_decay": 0.5}])
+    p.grad = torch.tensor([1.0, 1.0])  # update*p = [+2, -2] => idx 0 decays, idx 1 untouched
+    _step_optimizer_skip_zero_lr_groups(opt)
+    assert torch.allclose(p.data, torch.tensor([1.8, -2.1]), atol=1e-6)
+
+    # Minor 3: k_causal with cf_dropout_prob=0.5 under train() exercises both CF-on and CF-off branches
+    n_items = 120
+    _make_synthetic_causal22k_shard(
+        tmp_path / "csr", n_items=n_items, n_artists=40, n_train_users=6, seq_len=24, seed=105
+    )
+    sampler = Causal22kCSRBatchSampler(
+        tmp_path / "csr", n_catalog_items=n_items, batch_size=6, hist_len=24,
+        min_pos=3, seed=105, shared_cand_pool=True, n_shared_negs=10, k_causal=16,
+    )
+    batch = sampler.next_batch()
+    taste_cf = _tiny_taste(seed=106, include_cf=True)
+    taste_cf.cfg.cf_dropout_prob = 0.5
+    cfg_cf = GradCacheCoTrainConfig(
+        u_static=128, micro_bs=16, encoder_unfreeze_blocks=2, anchor_weight=0.0,
+        use_bf16=False, shared_cand_pool=True, k_causal=16, total_steps=4,
+    )
+    tr_cf = GradCacheCoTrainer(_tiny_encoder(n_layers=4, seed=107), taste_cf, _make_frontend(n_items, n_frames=48), cfg_cf, device="cpu", use_ema=False)
+    m_cf = tr_cf.step(batch, step_optimizers=False, return_metrics=True)
+    assert np.isfinite(m_cf["loss_causal"]) and m_cf["loss_causal"] > 0.0
+    assert m_cf["taste_grad_norm"] > 0.0 and m_cf["enc_grad_norm"] > 0.0

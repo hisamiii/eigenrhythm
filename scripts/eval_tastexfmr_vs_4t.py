@@ -854,10 +854,10 @@ def main() -> int:
         print(f"[tx-eval] loaded cached linear PA/S1 from {lin_cache}", flush=True)
     else:
         t0 = time.perf_counter()
-        p6_lin = compute_v231_linear_scores_p6(p6_data, seed=7)
+        p6_lin = compute_v231_linear_scores_p6(p6_data, seed=7, device=device)
         print(f"[tx-eval] p6 v2.3.1 linear PA/S1 computed in {time.perf_counter()-t0:.1f}s", flush=True)
         t0 = time.perf_counter()
-        ug_lin = compute_v231_linear_scores_ug1k(ug_data, seed=7)
+        ug_lin = compute_v231_linear_scores_ug1k(ug_data, seed=7, device=device)
         print(f"[tx-eval] ug1k v2.3.1 linear PA/S1 computed in {time.perf_counter()-t0:.1f}s", flush=True)
         np.savez(
             lin_cache,

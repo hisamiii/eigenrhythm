@@ -2263,6 +2263,17 @@ def round_u_to_micro_bs(n_unique: int, *, micro_bs: int, u_max: int) -> int:
     return min(max(mb, rounded), cap)
 
 
+def resolve_pack_hist_mask(batch: Mapping[str, Any]) -> torch.Tensor | None:
+    """Return union of `hist_mask` and `causal_hist_mask` so k_causal>1 never remaps valid tracks to pad_slot."""
+    hm = batch.get("hist_mask")
+    chm = batch.get("causal_hist_mask")
+    if chm is None:
+        return hm
+    if hm is None:
+        return chm
+    return hm.to(dtype=torch.bool) | chm.to(dtype=torch.bool)
+
+
 def count_unique_active_tracks(
     hist_item_idx: torch.Tensor,
     cand_item_idx: torch.Tensor,
@@ -2873,13 +2884,24 @@ class GradCacheCoTrainer:
             self.criterion,
             active_fields=self.active_fields,
         )
-        allow_taste_compile = should_allow_torch_compile(bool(self.cfg.use_compile), self.device)
+        allow_taste_compile = (
+            should_allow_torch_compile(bool(self.cfg.use_compile), self.device)
+            and not bool(self.cfg.dynamic_u_bucket)
+        )
         if bool(self.cfg.use_compile) and not allow_taste_compile:
-            log.warning(
-                "torch.compile disabled by safety guard (device=%s, torch.version.hip=%s)",
-                self.device,
-                getattr(torch.version, "hip", None),
-            )
+            if bool(self.cfg.dynamic_u_bucket):
+                log.info(
+                    "Keeping taste_step_mod eager when dynamic_u_bucket=True to prevent per-bucket "
+                    "Dynamo recompiles / CUDAGraph thrashing on dynamic dim-0 z_leaf "
+                    "(fixed-shape micro_bs encoder modules remain compiled)."
+                )
+            else:
+                log.warning(
+                    "torch.compile disabled by safety guard (device=%s, torch.version.hip=%s)",
+                    self.device,
+                    getattr(torch.version, "hip", None),
+                )
+        self.taste_compile_enabled: bool = allow_taste_compile
         self.taste_step_mod: nn.Module = maybe_compile_taste_module(
             self.taste_step_raw,
             enable_compile=allow_taste_compile,
@@ -3206,8 +3228,16 @@ class GradCacheCoTrainer:
         cand_local_idx_cpu: torch.Tensor,
         cand_item_idx_cpu: torch.Tensor,
         cand_artist_id_cpu: torch.Tensor | None,
+        *,
+        finite_ok_t: torch.Tensor | None = None,
     ) -> None:
-        """Enqueue detached live candidate embeddings into the fixed-size MoCo ring buffer."""
+        """Enqueue detached live candidate embeddings into the fixed-size MoCo ring buffer.
+
+        Zero host syncs on deferred fast steps: when `finite_ok_t` is provided as a device
+        scalar bool tensor, updates slots via `torch.where(finite_ok_t, new, old)` so a
+        deferred non-finite step can never poison the ring buffer while valid steps fill
+        immediately on step 1..N.
+        """
         q_cap = int(self.cfg.moco_neg_k)
         if q_cap <= 0 or cand_item_idx_cpu.ndim != 1:
             return
@@ -3222,7 +3252,7 @@ class GradCacheCoTrainer:
             }
             self._moco_queue_track_ids = torch.full((q_cap,), -1, dtype=torch.long)
             self._moco_queue_artist_ids = torch.full((q_cap,), -1, dtype=torch.long)
-            self._moco_queue_valid = torch.zeros((q_cap,), dtype=torch.bool)
+            self._moco_queue_valid = torch.zeros((q_cap,), device=self.device, dtype=torch.bool)
             self._moco_queue_ptr = 0
 
         assert self._moco_queue_track_ids is not None
@@ -3255,10 +3285,22 @@ class GradCacheCoTrainer:
         dst_idx_dev = dst_idx_cpu.to(device=self.device, dtype=torch.long)
         with torch.no_grad():
             for k, z_t in zip(self.active_fields, z_leaf_tuple, strict=True):
-                self._moco_queue_feats[k].index_copy_(0, dst_idx_dev, z_t.detach().index_select(0, loc_dev))
+                new_vals = z_t.detach().index_select(0, loc_dev)
+                if finite_ok_t is not None:
+                    old_vals = self._moco_queue_feats[k].index_select(0, dst_idx_dev)
+                    ok_m = finite_ok_t.to(device=new_vals.device, dtype=torch.bool)
+                    while ok_m.ndim < new_vals.ndim:
+                        ok_m = ok_m.unsqueeze(-1)
+                    new_vals = torch.where(ok_m, new_vals, old_vals)
+                self._moco_queue_feats[k].index_copy_(0, dst_idx_dev, new_vals)
             self._moco_queue_track_ids.index_copy_(0, dst_idx_cpu, tids_cpu)
             self._moco_queue_artist_ids.index_copy_(0, dst_idx_cpu, aids_cpu)
-            self._moco_queue_valid.index_fill_(0, dst_idx_cpu, True)
+            if finite_ok_t is not None:
+                ok_dev = finite_ok_t.to(device=self._moco_queue_valid.device, dtype=torch.bool).expand((n_new,))
+                old_v = self._moco_queue_valid.index_select(0, dst_idx_dev)
+                self._moco_queue_valid.index_copy_(0, dst_idx_dev, torch.where(ok_dev, torch.ones_like(old_v), old_v))
+            else:
+                self._moco_queue_valid.index_fill_(0, dst_idx_dev, True)
         self._moco_queue_ptr = end % q_cap
 
     def _build_moco_augmented_candidates(
@@ -3268,10 +3310,17 @@ class GradCacheCoTrainer:
         batch_dev: Mapping[str, Any],
         hist_item_idx_cpu: torch.Tensor,
         cand_item_idx_cpu: torch.Tensor,
-    ) -> tuple[TrackAudioFeatures, torch.Tensor, torch.Tensor | None]:
-        """Append detached MoCo queue entries to 1D `live_cand_audio` with per-user scrubbing."""
+    ) -> tuple[TrackAudioFeatures, torch.Tensor, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
+        """Append detached MoCo queue entries to 1D `live_cand_audio` with per-user scrubbing.
+
+        Also pads optional `log_q_correction` and `skip_cand_mask` to `(B, C_live + Q)`,
+        reads actual positive track/artist IDs from `pos_mask` (supports non-diagonal &
+        multi-positive masks), and scrubs live-pool duplicate track IDs from the queue.
+        """
         pos_mask = batch_dev["pos_mask"]
         cand_valid_mask = batch_dev.get("cand_valid_mask")
+        log_q_corr = batch_dev.get("log_q_correction")
+        skip_cand_mask = batch_dev.get("skip_cand_mask")
         if (
             self.cfg.moco_neg_k <= 0
             or self._moco_queue_feats is None
@@ -3280,9 +3329,9 @@ class GradCacheCoTrainer:
             or self._moco_queue_artist_ids is None
             or not bool(self._moco_queue_valid.any().item())
         ):
-            return live_cand_audio, pos_mask, cand_valid_mask
+            return live_cand_audio, pos_mask, cand_valid_mask, log_q_corr, skip_cand_mask
 
-        q_valid_idx_cpu = torch.nonzero(self._moco_queue_valid, as_tuple=False).squeeze(-1)
+        q_valid_idx_cpu = torch.nonzero(self._moco_queue_valid.detach().cpu(), as_tuple=False).squeeze(-1)
         q_valid_idx_dev = q_valid_idx_cpu.to(device=self.device, dtype=torch.long)
         q_tids_cpu = self._moco_queue_track_ids.index_select(0, q_valid_idx_cpu)
         q_aids_cpu = self._moco_queue_artist_ids.index_select(0, q_valid_idx_cpu)
@@ -3319,11 +3368,23 @@ class GradCacheCoTrainer:
             cf_emb=_cat_opt(live_cand_audio.cf_emb, q_taf.cf_emb),
         )
 
-        # Scrub same-item, same-artist, and in-history tracks from queue candidates per user
-        q_mask_np = np.ones((B, Q), dtype=bool)
+        # Scrub live-pool duplicates, positive tracks (from actual pos_mask), same-artist, and in-history tracks
         q_tids_np = q_tids_cpu.numpy()
         q_aids_np = q_aids_cpu.numpy()
-        tgt_items_np = cand_item_idx_cpu[:B].numpy() if cand_item_idx_cpu.ndim == 1 else np.full((B,), -1, dtype=np.int64)
+        q_mask_np = np.ones((B, Q), dtype=bool)
+        cand_items_np = cand_item_idx_cpu.numpy() if cand_item_idx_cpu.ndim == 1 else np.empty((0,), dtype=np.int64)
+        raw_c_art = batch.get("cand_artist_id")
+        cand_arts_np = (
+            raw_c_art.detach().cpu().numpy().astype(np.int64)
+            if isinstance(raw_c_art, torch.Tensor) and raw_c_art.ndim == 1
+            else np.empty((0,), dtype=np.int64)
+        )
+        # Never duplicate tracks already present in the live candidate pool
+        if cand_items_np.size > 0:
+            not_in_live = ~np.isin(q_tids_np, cand_items_np)
+            q_mask_np &= not_in_live[None, :]
+
+        pos_mask_np = pos_mask.detach().cpu().numpy().astype(bool)
         raw_t_art = batch.get("target_artist_id")
         tgt_arts_np = (
             raw_t_art.detach().cpu().numpy().astype(np.int64)
@@ -3331,12 +3392,18 @@ class GradCacheCoTrainer:
             else np.full((B,), -1, dtype=np.int64)
         )
         h_idx_np = hist_item_idx_cpu.numpy()
-        h_mask_src = batch.get("causal_hist_mask") if batch.get("causal_hist_mask") is not None else batch.get("hist_mask")
+        h_mask_src = resolve_pack_hist_mask(batch)
         h_mask_np = h_mask_src.detach().cpu().numpy().astype(bool) if isinstance(h_mask_src, torch.Tensor) else np.ones_like(h_idx_np, dtype=bool)
         for b in range(B):
-            t_it = int(tgt_items_np[b])
-            if t_it >= 0:
-                q_mask_np[b] &= (q_tids_np != t_it)
+            pos_cols = np.flatnonzero(pos_mask_np[b])
+            if cand_items_np.size > 0 and pos_cols.size > 0:
+                pos_tids = cand_items_np[pos_cols]
+                q_mask_np[b] &= ~np.isin(q_tids_np, pos_tids)
+                if cand_arts_np.size == cand_items_np.size:
+                    pos_arts = cand_arts_np[pos_cols]
+                    pos_arts = pos_arts[pos_arts >= 0]
+                    if pos_arts.size > 0:
+                        q_mask_np[b] &= ~np.isin(q_aids_np, pos_arts)
             t_ar = int(tgt_arts_np[b])
             if t_ar >= 0:
                 q_mask_np[b] &= (q_aids_np != t_ar)
@@ -3348,7 +3415,22 @@ class GradCacheCoTrainer:
         aug_pos_mask = torch.cat([pos_mask, pos_mask.new_zeros((B, Q))], dim=1)
         base_vm = cand_valid_mask if cand_valid_mask is not None else pos_mask.new_ones(pos_mask.shape, dtype=torch.bool)
         aug_valid_mask = torch.cat([base_vm, q_mask_dev], dim=1)
-        return aug_audio, aug_pos_mask, aug_valid_mask
+
+        aug_log_q: torch.Tensor | None = None
+        if log_q_corr is not None:
+            if log_q_corr.ndim == 1:
+                aug_log_q = torch.cat([log_q_corr, log_q_corr.new_zeros((Q,))], dim=0)
+            else:
+                aug_log_q = torch.cat([log_q_corr, log_q_corr.new_zeros((B, Q))], dim=1)
+
+        aug_skip: torch.Tensor | None = None
+        if skip_cand_mask is not None:
+            aug_skip = torch.cat(
+                [skip_cand_mask, skip_cand_mask.new_zeros((B, Q), dtype=skip_cand_mask.dtype)],
+                dim=1,
+            )
+
+        return aug_audio, aug_pos_mask, aug_valid_mask, aug_log_q, aug_skip
 
     def _compute_multi_target_causal_loss(
         self,
@@ -3356,8 +3438,13 @@ class GradCacheCoTrainer:
         packed: PackedUniqueTrackBatch,
         batch: Mapping[str, Any],
         batch_dev: Mapping[str, Any],
+        hist_item_idx_cpu: torch.Tensor,
     ) -> torch.Tensor:
-        """All-position unseen-artist causal InfoNCE reusing already-encoded `Z_leaf` (0 extra encoder FLOPs)."""
+        """All-position unseen-artist causal InfoNCE reusing already-encoded `Z_leaf` (0 extra encoder FLOPs).
+
+        Supports `packed.has_overflow` via frozen-catalog blending and per-user `cf_keep_mask`
+        when `cf_dropout_prob > 0` during training (matching `train_tastexfmr_causal22k.py`).
+        """
         c_pos = batch["causal_pos"].to(device=self.device, dtype=torch.long)
         c_item_cpu = batch["causal_item_idx"].detach().cpu().to(dtype=torch.long)
         c_art = batch["causal_artist_id"].to(device=self.device, dtype=torch.long)
@@ -3372,34 +3459,58 @@ class GradCacheCoTrainer:
         if not bool(flat_valid.any().item()):
             return z_leaf_tuple[0].new_zeros(())
 
-        # Map causal target items onto packed unique slots (all are in hist_item_idx -> 0 extra encoder FLOPs!)
+        # Map causal target items onto packed unique slots (with overflow frozen-catalog fallback if needed)
         uniq_np = packed.unique_track_ids.numpy()
         n_cached = int(packed.n_unique_cached)
         selected = uniq_np[:n_cached]
         c_item_np = c_item_cpu.numpy()
+        c_valid_np = c_valid.detach().cpu().numpy()
         pos_s = np.searchsorted(selected, c_item_np.reshape(-1))
         pos_c = np.minimum(pos_s, max(n_cached - 1, 0))
         matched = (pos_s < n_cached) & (selected[pos_c] == c_item_np.reshape(-1))
-        if not bool((matched & c_valid.detach().cpu().numpy().reshape(-1)).all()):
-            # Restrict strictly to already-encoded Z_leaf slots so zero extra tracks are ever needed.
-            flat_valid = flat_valid & torch.from_numpy(matched).to(device=self.device, dtype=torch.bool)
-            if not bool(flat_valid.any().item()):
-                return z_leaf_tuple[0].new_zeros(())
+        if not packed.has_overflow and not bool((matched | ~c_valid_np.reshape(-1)).all()):
+            missing_n = int((~matched & c_valid_np.reshape(-1)).sum())
+            raise RuntimeError(
+                f"Fail-closed: {missing_n} valid k_causal targets were missing from packed Z_leaf "
+                "(check resolve_pack_hist_mask in batch packing)."
+            )
 
         c_local_dev = torch.from_numpy(pos_c.reshape(c_item_np.shape)).to(device=self.device, dtype=torch.long)
+        c_in_cache_dev = torch.from_numpy(matched.reshape(c_item_np.shape)).to(device=self.device, dtype=torch.bool)
         B = int(c_pos.shape[0])
         table = _table_tuple_to_track_audio_features(z_leaf_tuple, self.active_fields)
         hist_audio = table.gather_leading(packed.hist_local_idx.to(device=self.device))
+        if packed.has_overflow:
+            if self.frozen_catalog_store is None:
+                raise ValueError(
+                    "k_causal overflow blending requires frozen_catalog_store when overflow_policy='fallback_frozen'"
+                )
+            h_frozen = self.frozen_catalog_store.gather(hist_item_idx_cpu).to(
+                device=self.device, dtype=torch.float32
+            )
+            hist_audio = _blend_track_audio_features(
+                hist_audio, h_frozen, packed.hist_in_cache.to(device=self.device)
+            )
+
+        # Match `train_tastexfmr_causal22k.py` per-user CF modality dropout during training
+        cf_keep: torch.Tensor | None = None
+        if self.taste_model.training and self.taste_model.cfg.cf_dim > 0 and self.taste_model.cfg.cf_dropout_prob > 0.0:
+            cf_keep = (
+                torch.rand((B,), device=self.device, dtype=torch.float32)
+                >= float(self.taste_model.cfg.cf_dropout_prob)
+            )
 
         eng: ImplicitEngagement = batch_dev["hist_engagement"]
-        enc = self.taste_model.encode_history_causal(hist_audio, eng, c_hist_mask)
+        enc = self.taste_model.encode_history_causal(hist_audio, eng, c_hist_mask, cf_keep_mask=cf_keep)
         hist_ctx = enc["hist_ctx"]
 
         flat_b = torch.arange(B, device=self.device).unsqueeze(1).expand_as(c_pos).reshape(-1)[flat_valid]
         flat_t = c_pos.reshape(-1)[flat_valid]
         flat_art = c_art.reshape(-1)[flat_valid]
-        flat_item = c_item_cpu.to(device=self.device).reshape(-1)[flat_valid]
+        flat_item_cpu = c_item_cpu.reshape(-1)[flat_valid.cpu()]
+        flat_item = flat_item_cpu.to(device=self.device)
         flat_loc = c_local_dev.reshape(-1)[flat_valid]
+        flat_incache = c_in_cache_dev.reshape(-1)[flat_valid]
 
         h_prev = hist_ctx[flat_b, flat_t]
         q_causal = F.normalize(
@@ -3408,27 +3519,56 @@ class GradCacheCoTrainer:
             eps=1e-6,
         )
 
-        # Deduplicate target local slots inside Z_leaf and encode candidates once
-        u_locs, inv_idx = torch.unique(flat_loc, sorted=False, return_inverse=True)
-        u_items = packed.unique_track_ids.to(device=self.device).index_select(0, u_locs)
-        # Representative artist ID per unique local slot (from first matching causal occurrence)
-        u_arts = torch.full((int(u_locs.shape[0]),), -1, device=self.device, dtype=torch.long)
+        # Deduplicate target catalog item IDs (works identically with or without overflow)
+        u_items, inv_idx = torch.unique(flat_item, sorted=False, return_inverse=True)
+        u_locs = torch.zeros((int(u_items.shape[0]),), device=self.device, dtype=torch.long)
+        u_locs.scatter_(0, inv_idx, flat_loc)
+        u_incache = torch.ones((int(u_items.shape[0]),), device=self.device, dtype=torch.bool)
+        u_incache.scatter_(0, inv_idx, flat_incache)
+        u_arts = torch.full((int(u_items.shape[0]),), -1, device=self.device, dtype=torch.long)
         u_arts.scatter_(0, inv_idx, flat_art)
 
         cand_audio = table.gather_leading(u_locs)
-        sec_tok = self.taste_model.encode_candidates(cand_audio)
-        cand_vecs = pool_track_section_vectors(sec_tok, section_valid_mask=None).float()
+        if packed.has_overflow:
+            assert self.frozen_catalog_store is not None
+            c_frozen = self.frozen_catalog_store.gather(u_items.detach().cpu()).to(
+                device=self.device, dtype=torch.float32
+            )
+            cand_audio = _blend_track_audio_features(cand_audio, c_frozen, u_incache)
 
         logit_scale = self.taste_model.maxsim_head.log_logit_scale.exp().clamp(1.0, 100.0).float()
-        logits = (q_causal @ cand_vecs.T) * logit_scale
-
-        # Mask out same-artist and same-track negatives; always keep positive diagonal unmasked
         same_art = (flat_art.unsqueeze(1) >= 0) & (flat_art.unsqueeze(1) == u_arts.unsqueeze(0))
         same_trk = flat_item.unsqueeze(1) == u_items.unsqueeze(0)
         fn_mask = same_art | same_trk
         fn_mask.scatter_(1, inv_idx.unsqueeze(1), False)
-        logits = logits.masked_fill(fn_mask, -1e4)
-        return F.cross_entropy(logits, inv_idx)
+
+        if cf_keep is None:
+            sec_tok = self.taste_model.encode_candidates(cand_audio)
+            cand_vecs = pool_track_section_vectors(sec_tok, section_valid_mask=None).float()
+            logits = ((q_causal @ cand_vecs.T) * logit_scale).masked_fill(fn_mask, -1e4)
+            return F.cross_entropy(logits, inv_idx)
+
+        m_u = int(u_items.shape[0])
+        is_on_q = cf_keep[flat_b]
+        loss_sum = q_causal.new_zeros(())
+        cnt_sum = 0
+        if bool(is_on_q.any().item()):
+            sec_on = self.taste_model.encode_candidates(
+                cand_audio, cf_keep_mask=torch.ones((m_u,), device=self.device, dtype=torch.bool)
+            )
+            vec_on = pool_track_section_vectors(sec_on, section_valid_mask=None).float()
+            logits_on = ((q_causal[is_on_q] @ vec_on.T) * logit_scale).masked_fill(fn_mask[is_on_q], -1e4)
+            loss_sum = loss_sum + F.cross_entropy(logits_on, inv_idx[is_on_q], reduction="sum")
+            cnt_sum += int(is_on_q.sum().item())
+        if bool((~is_on_q).any().item()):
+            sec_off = self.taste_model.encode_candidates(
+                cand_audio, cf_keep_mask=torch.zeros((m_u,), device=self.device, dtype=torch.bool)
+            )
+            vec_off = pool_track_section_vectors(sec_off, section_valid_mask=None).float()
+            logits_off = ((q_causal[~is_on_q] @ vec_off.T) * logit_scale).masked_fill(fn_mask[~is_on_q], -1e4)
+            loss_sum = loss_sum + F.cross_entropy(logits_off, inv_idx[~is_on_q], reduction="sum")
+            cnt_sum += int((~is_on_q).sum().item())
+        return loss_sum / float(max(cnt_sum, 1))
 
     def _run_pass2_taste_with_overflow(
         self,
@@ -3537,7 +3677,8 @@ class GradCacheCoTrainer:
         hist_item_idx_cpu = raw_h_idx if raw_h_idx.device.type == "cpu" else raw_h_idx.cpu()
         cand_item_idx_cpu = raw_c_idx if raw_c_idx.device.type == "cpu" else raw_c_idx.cpu()
 
-        # 0. Unique-track packing (dynamic micro_bs-rounded U on NVIDIA CUDA; static u_static on XLA/TPU/ROCm)
+        # 0. Unique-track packing (union hist_mask | causal_hist_mask so k_causal>1 never maps valid tracks to pad_slot)
+        pack_hist_mask = resolve_pack_hist_mask(batch)
         if prefetched_frontend is not None:
             packed, u_feats_cpu, u_scales_cpu, u_aux_cpu = prefetched_frontend
             u_eff = int(packed.unique_track_ids.shape[0])
@@ -3547,7 +3688,7 @@ class GradCacheCoTrainer:
                 n_uniq_est = count_unique_active_tracks(
                     hist_item_idx_cpu,
                     cand_item_idx_cpu,
-                    hist_mask=batch.get("hist_mask"),
+                    hist_mask=pack_hist_mask,
                     cand_valid_mask=batch.get("cand_valid_mask"),
                 )
                 u_eff = resolve_effective_u_cap(
@@ -3562,7 +3703,7 @@ class GradCacheCoTrainer:
                 cand_item_idx_cpu,
                 u_static=u_eff,
                 n_catalog_items=self.frontend_store.n_items,
-                hist_mask=batch.get("hist_mask"),
+                hist_mask=pack_hist_mask,
                 cand_valid_mask=batch.get("cand_valid_mask"),
                 pos_mask=batch.get("pos_mask"),
                 overflow_policy=self.cfg.overflow_policy,
@@ -3814,16 +3955,18 @@ class GradCacheCoTrainer:
                     table_m = _table_tuple_to_track_audio_features(z_leaf_tuple, self.active_fields)
                     hist_audio_m = table_m.gather_leading(h_local_dev)
                     live_cand_audio_m = table_m.gather_leading(c_local_dev)
-                    aug_cand_audio, aug_pos_mask, aug_valid_mask = self._build_moco_augmented_candidates(
-                        live_cand_audio_m, batch, batch_dev, hist_item_idx_cpu, cand_item_idx_cpu
+                    aug_cand_audio, aug_pos_mask, aug_valid_mask, aug_log_q, aug_skip = (
+                        self._build_moco_augmented_candidates(
+                            live_cand_audio_m, batch, batch_dev, hist_item_idx_cpu, cand_item_idx_cpu
+                        )
                     )
                     out_m = self.taste_model(hist_audio_m, eng, batch_dev["hist_mask"], cand_audio=aug_cand_audio)
                     loss_taste, _ = self.criterion(
                         out_m,
                         aug_pos_mask,
                         cand_valid_mask=aug_valid_mask,
-                        log_q_correction=batch_dev["log_q_correction"],
-                        skip_cand_mask=batch_dev["skip_cand_mask"],
+                        log_q_correction=aug_log_q,
+                        skip_cand_mask=aug_skip,
                         return_metrics=False,
                     )
                 else:
@@ -3856,7 +3999,7 @@ class GradCacheCoTrainer:
                 and batch.get("causal_valid_mask") is not None
             ):
                 loss_causal_val = self._compute_multi_target_causal_loss(
-                    z_leaf_tuple, packed, batch, batch_dev
+                    z_leaf_tuple, packed, batch, batch_dev, hist_item_idx_cpu
                 )
                 loss_causal_t = loss_causal_val.detach()
                 loss_taste = loss_taste + float(self.cfg.causal_loss_weight) * loss_causal_val
@@ -4148,18 +4291,20 @@ class GradCacheCoTrainer:
 
             self.global_step += 1
 
-        # Enqueue detached live 1D candidate embeddings into MoCo ring buffer only after finite guard passes
+        # Enqueue detached live 1D candidate embeddings into MoCo ring buffer on every step.
+        # On deferred fast steps (check_finite=False, return_metrics=False), gate slot writes
+        # on-device with `finite_ok_t` so zero host syncs occur and NaN steps cannot poison the queue.
         if (
             int(self.cfg.moco_neg_k) > 0
             and cand_item_idx_cpu.ndim == 1
             and not packed.has_overflow
-            and (finite_ok_t is None or check_finite or return_metrics)
         ):
             self._init_or_append_moco_queue(
                 z_leaf_tuple,
                 packed.cand_local_idx,
                 cand_item_idx_cpu,
                 batch.get("cand_artist_id"),
+                finite_ok_t=(finite_ok_t if not (check_finite or return_metrics) else None),
             )
 
         if sync_timings:

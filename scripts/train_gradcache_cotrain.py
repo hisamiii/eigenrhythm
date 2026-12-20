@@ -56,6 +56,7 @@ from eigenrhythm.taste_xfmr.gradcache_cotrain import (
     load_ordered_track_ids_from_manifest,
     pack_unique_track_batch,
     resolve_effective_u_cap,
+    resolve_pack_hist_mask,
     save_cotrain_checkpoints,
     select_clap2_l_pair_slots,
 )
@@ -1195,12 +1196,13 @@ def run_cotrain(args: argparse.Namespace) -> dict[str, Any]:
             torch.Tensor,
             tuple[torch.Tensor, torch.Tensor, torch.Tensor, np.ndarray, torch.Tensor] | None,
         ]:
+            pack_hist_mask_pf = resolve_pack_hist_mask(b)
             u_eff_pf = int(cotrain_cfg.u_static)
             if bool(cotrain_cfg.dynamic_u_bucket):
                 n_uniq_pf = count_unique_active_tracks(
                     b["hist_item_idx"],
                     b["cand_item_idx"],
-                    hist_mask=b.get("hist_mask"),
+                    hist_mask=pack_hist_mask_pf,
                     cand_valid_mask=b.get("cand_valid_mask"),
                 )
                 u_eff_pf = resolve_effective_u_cap(
@@ -1215,7 +1217,7 @@ def run_cotrain(args: argparse.Namespace) -> dict[str, Any]:
                 b["cand_item_idx"].detach().cpu(),
                 u_static=u_eff_pf,
                 n_catalog_items=frontend_store.n_items,
-                hist_mask=b.get("hist_mask"),
+                hist_mask=pack_hist_mask_pf,
                 cand_valid_mask=b.get("cand_valid_mask"),
                 pos_mask=b.get("pos_mask"),
                 overflow_policy=cotrain_cfg.overflow_policy,
