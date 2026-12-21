@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import subprocess
 import sys
+import tarfile
 from pathlib import Path
 
 import numpy as np
@@ -22,10 +24,13 @@ from build_shards_4096_v2 import (  # noqa: E402
 )
 from eigenrhythm.data.zero_leakage_blocklist import (  # noqa: E402
     AUDIT_ID_FIELDS,
+    MB_SPECIAL_PURPOSE_ARTIST_MBIDS,
     ZeroLeakageBlocklist,
     ZeroLeakageViolationError,
     canonical_catalog_meta,
 )
+from eigenrhythm.data.zstd_fast import decompress_zstd  # noqa: E402
+from pack_mega_taste_graph import _save_chunk_npz, merge_chunks_streaming  # noqa: E402
 from pack_multi_source_taste_v2 import (  # noqa: E402
     SOURCE_LB,
     SOURCE_MLHD,
@@ -33,8 +38,12 @@ from pack_multi_source_taste_v2 import (  # noqa: E402
     _parse_feedback_score,
     _write_csr_and_v2_signals,
     build_or_load_canonical_mbid_map,
+    build_or_load_msid_mbid_map,
+    collapse_double_scrobbles_arrays,
     compute_graded_engagement_v2,
+    is_bot_or_spam_user,
     resolve_causal_feedback_for_event,
+    stream_lb_feedback_dump,
 )
 from train_tastexfmr_causal22k import Causal22kDataset  # noqa: E402
 
@@ -534,4 +543,197 @@ def test_causal22k_dataset_loads_packed_wave0_shards(tmp_path: Path) -> None:
     assert len(ds_v2.val_users_all) == n_val
     assert ds_v2.load_v2_signals is True
     assert ds_v2.causal_completion_v2 is not None
+
+
+def test_msid_mbid_resolution_blocklist_scrub_and_causal_gate(tmp_path: Path) -> None:
+    """Verify msid->mbid scrub on reload, LB feedback msid resolution, blocklist scrub, and causal gate."""
+    blocked_mbid = "c1bf99f1-1893-4e96-8473-b07158df5978"
+    clean_mbid = "11111111-2222-3333-4444-555555555555"
+    msid_clean = "aaaa0000-0000-0000-0000-000000000001"
+    msid_blocked = "bbbb0000-0000-0000-0000-000000000002"
+
+    # 1. Cached msid_to_mbid scrub drops blocked_mbid and rewrites cache
+    msid_cache = tmp_path / "msid_to_mbid_clean.json"
+    msid_cache.write_text(
+        json.dumps({msid_clean: clean_mbid, msid_blocked: blocked_mbid}), encoding="utf-8"
+    )
+    msid_map = build_or_load_msid_mbid_map(
+        msid_cache,
+        clean_mbid_to_idx={clean_mbid: 7, blocked_mbid: 8},
+        blocked_recording_mbids={blocked_mbid},
+        skip_download=True,
+    )
+    assert msid_map == {msid_clean: clean_mbid}
+    assert msid_blocked not in json.loads(msid_cache.read_text(encoding="utf-8"))
+
+    # 2. Build a tiny synthetic .tar.zst LB feedback archive with msid listens + blocked user/mbid
+    dl_dir = tmp_path / "downloads"
+    dl_dir.mkdir()
+    tar_path = tmp_path / "fb.tar"
+    zst_path = dl_dir / "synthetic-feedback.tar.zst"
+    lines = [
+        # Clean user, msid resolves to clean_mbid, explicit hate (-1) at ts=2000
+        json.dumps({"user_name": "clean_u", "recording_msid": msid_clean, "feedback": -1, "created": "1970-01-01T00:33:20+00:00"}),
+        # Blocked user -> must be dropped
+        json.dumps({"user_name": "EvalUser_Alpha", "recording_msid": msid_clean, "feedback": 1, "created": "1970-01-01T00:33:20+00:00"}),
+        # Blocked MBID directly -> must be dropped
+        json.dumps({"user_name": "clean_u", "recording_mbid": blocked_mbid, "feedback": -1, "created": "1970-01-01T00:33:20+00:00"}),
+    ]
+    data_json = tmp_path / "data.json"
+    data_json.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    with tarfile.open(tar_path, "w") as tf:
+        tf.add(data_json, arcname="lbdump/feedback/listens/2026/01/01/data.json")
+    subprocess.run(["zstd", "-q", "-f", str(tar_path), "-o", str(zst_path)], check=True)
+
+    bl = _make_synthetic_blocklist()
+    bl.blocked_recording_mbids.add(blocked_mbid)
+    user_fb, fb_stats = stream_lb_feedback_dump(
+        dl_dir,
+        mbid_to_idx={clean_mbid: 7, blocked_mbid: 8},
+        blocklist=bl,
+        blocked_tracks=set(),
+        val_artist_tracks=set(),
+        msid_to_mbid=msid_map,
+        feedback_url="https://example.invalid/synthetic-feedback.tar.zst",
+        skip_download=True,
+    )
+    assert fb_stats["matched_via_msid"] == 1
+    assert fb_stats["hate_events"] == 1
+    assert fb_stats["blocked_users_dropped"] == 1
+    assert fb_stats["blocked_tracks_dropped"] == 1
+    assert "clean_u" in user_fb
+    fb_score, fb_ts = user_fb["clean_u"][7]
+    assert fb_score == -1 and fb_ts == 2000
+    # Causal gate: listen before fb_ts=2000 must NOT get tagged; listen at >= 2000 DOES
+    assert resolve_causal_feedback_for_event(1500, (fb_score, fb_ts)) == 0
+    assert resolve_causal_feedback_for_event(2000, (fb_score, fb_ts)) == -1
+
+
+def test_fast_zstd_and_chunked_streaming_merge(tmp_path: Path) -> None:
+    """Verify in-process libzstd decompression and chunked streaming memmap merge."""
+    payload = b"1700000000\tart\trel\t11111111-2222-3333-4444-555555555555\n" * 50
+    comp = subprocess.run(["zstd", "-c"], input=payload, stdout=subprocess.PIPE, check=True).stdout
+    assert decompress_zstd(comp) == payload
+
+    c1 = tmp_path / "part_1.npz"
+    c2 = tmp_path / "part_2.npz"
+    _save_chunk_npz(
+        c1,
+        u_len=[4],
+        u_split=[0],
+        u_hash=[b"\x01" * 12],
+        item_chunks=[np.array([1, 2, 1, 1], dtype=np.int32)],
+        art_chunks=[np.array([1, 2, 1, 1], dtype=np.int32)],
+        ts_chunks=[np.array([1000, 1020, 90000, 180000], dtype=np.int64)],
+        dp_chunks=[np.array([0, 20, 88980, 90000], dtype=np.float32)],
+        sb_chunks=[np.array([1, 0, 1, 1], dtype=np.uint8)],
+        comp_chunks=[np.full(4, 0.7598, dtype=np.float16)],
+        src_chunks=[np.full(4, SOURCE_LB, dtype=np.uint8)],
+        fb_chunks=[np.array([0, -1, 0, 0], dtype=np.int8)],
+        meta={"source_label": "LB"},
+    )
+    _save_chunk_npz(
+        c2,
+        u_len=[4],
+        u_split=[1],
+        u_hash=[b"\x02" * 12],
+        item_chunks=[np.array([10, 11, 12, 13], dtype=np.int32)],
+        art_chunks=[np.array([10, 11, 12, 13], dtype=np.int32)],
+        ts_chunks=[np.array([2000, 2500, 5000, 90000], dtype=np.int64)],
+        dp_chunks=[np.array([0, 500, 2500, 85000], dtype=np.float32)],
+        sb_chunks=[np.array([1, 0, 1, 1], dtype=np.uint8)],
+        comp_chunks=[np.full(4, 0.7598, dtype=np.float16)],
+        src_chunks=[np.full(4, SOURCE_MLHD, dtype=np.uint8)],
+        fb_chunks=[np.zeros(4, dtype=np.int8)],
+        meta={"source_label": "MLHD+"},
+    )
+    shards_dir = tmp_path / "shards"
+    agg = merge_chunks_streaming([c1, c2], shards_dir)
+    assert agg["n_users"] == 2
+    assert agg["n_train_users"] == 1
+    assert agg["n_val_users"] == 1
+    assert agg["n_events"] == 8
+    assert agg["explicit_hate_events"] == 1
+    assert agg["sticky_events"] == 1
+    assert agg["val_one_and_done_zero_verified"] is True
+    assert np.load(shards_dir / "item_idx.npy").tolist() == [1, 2, 1, 1, 10, 11, 12, 13]
+
+
+def test_audit2_p03_hygiene_skip_double_scrobble_and_bot_quarantine(tmp_path: Path) -> None:
+    """Verify Audit #2 P0-3: same-track/artist skip fix, <10s double-scrobble collapse, and bot quarantine."""
+    # 1. Same-track & same-artist rapid transitions (dt=20s) must NOT be tagged as skips
+    items = np.array([10, 10, 11, 20, 30], dtype=np.int32)
+    arts = np.array([1, 1, 1, 2, 3], dtype=np.int32)
+    ts = np.array([1000, 1020, 1040, 1060, 1080], dtype=np.int64)
+    src = np.full(5, SOURCE_LB, dtype=np.uint8)
+    sig = compute_graded_engagement_v2(items, arts, ts, src, is_train=True)
+    # t=0->1 same track, t=1->2 same artist -> NOT skips
+    assert sig["is_skip_proxy"][0] == 0
+    assert sig["is_skip_proxy"][1] == 0
+    # t=2->3 (artist 1 -> artist 2, dt=20s) and t=3->4 (artist 2 -> artist 3, dt=20s) -> REAL skips!
+    assert sig["is_skip_proxy"][2] == 1
+    assert sig["is_skip_proxy"][3] == 1
+    assert sig["rapid_advance_skip_flag"][3] == 1
+    assert sig["rapid_advance_skip_flag"][4] == 1
+    assert sig["rapid_advance_skip_flag"][1] == 0
+    assert sig["rapid_advance_skip_flag"][2] == 0
+
+    # 2. Double-scrobble collapse (<10s consecutive same-track)
+    d_it = np.array([5, 5, 5, 6, 6], dtype=np.int32)
+    d_ar = np.array([1, 1, 1, 2, 2], dtype=np.int32)
+    d_ts = np.array([1000, 1003, 1008, 1050, 1070], dtype=np.int64)  # 1003 & 1008 collapsed (<10s from 1000)
+    d_cp = np.full(5, 0.75, dtype=np.float16)
+    d_sr = np.full(5, SOURCE_LB, dtype=np.uint8)
+    d_fb = np.array([0, -1, 0, 0, 0], dtype=np.int8)
+    c_it, c_ar, c_ts, c_cp, c_sr, c_fb, n_col = collapse_double_scrobbles_arrays(
+        d_it, d_ar, d_ts, d_cp, d_sr, d_fb
+    )
+    assert n_col == 2
+    assert c_it.tolist() == [5, 6, 6]
+    assert int(c_fb[0]) == -1  # explicit feedback preserved on collapsed duplicate
+
+    # 3. Bot/spam quarantine rules (all 4 triggers)
+    # 3a. plays_per_day > 200 over >= 1 day
+    bot_a_ts = np.arange(0, 250, dtype=np.int64) * 360  # 250 plays in 90,000s (1.04 days => 240/day)
+    bot_a_it = np.arange(250, dtype=np.int32)
+    is_b, r = is_bot_or_spam_user(bot_a_it, bot_a_ts, np.full(250, SOURCE_LB, dtype=np.uint8))
+    assert is_b and r == "bot_plays_per_day_gt_200"
+
+    # 3b. dt == 0 fraction > 0.25
+    bot_b_ts = np.array([1000, 1000, 1000, 1000, 5000, 9000], dtype=np.int64)
+    is_b, r = is_bot_or_spam_user(np.arange(6, dtype=np.int32), bot_b_ts, np.full(6, SOURCE_LB, dtype=np.uint8))
+    assert is_b and r == "bot_dt0_frac_gt_025"
+
+    # 3c. unbroken session >= 500 events (dt=1000s < 1800s => 86 plays/day, 1 unbroken session of 500)
+    bot_c_ts = np.arange(500, dtype=np.int64) * 1000
+    is_b, r = is_bot_or_spam_user(np.arange(500, dtype=np.int32), bot_c_ts, np.full(500, SOURCE_LB, dtype=np.uint8))
+    assert is_b and r == "bot_session_len_ge_500"
+
+    # 3d. adj-duplicate fraction > 0.50 on >= 20 events
+    bot_d_it = np.array([7] * 15 + list(range(10, 15)), dtype=np.int32)
+    bot_d_ts = np.arange(20, dtype=np.int64) * 3600
+    is_b, r = is_bot_or_spam_user(bot_d_it, bot_d_ts, np.full(20, SOURCE_LB, dtype=np.uint8))
+    assert is_b and r == "bot_adj_dup_frac_gt_050"
+
+    # Normal human user & MPD playlist pass
+    hum_ts = np.arange(20, dtype=np.int64) * 7200
+    assert not is_bot_or_spam_user(np.arange(20, dtype=np.int32), hum_ts, np.full(20, SOURCE_LB, dtype=np.uint8))[0]
+    assert not is_bot_or_spam_user(np.arange(20, dtype=np.int32), np.zeros(20, dtype=np.int64), np.full(20, SOURCE_MPD, dtype=np.uint8))[0]
+
+
+def test_audit4_p05_spa_artist_mbids_excluded_from_blocklist() -> None:
+    """Verify Audit #4 P0-5: MusicBrainz SPA MBIDs never enter blocked_artist_mbids or falsely block."""
+    bl = ZeroLeakageBlocklist()
+    assert len(MB_SPECIAL_PURPOSE_ARTIST_MBIDS) == 4
+    for spa_mbid in MB_SPECIAL_PURPOSE_ARTIST_MBIDS:
+        bl.add_blocked_track_meta({"artist_mbid": spa_mbid, "artist": "Some Eval Track Artist", "title": "Eval Song"})
+        assert spa_mbid not in bl.blocked_artist_mbids
+        # An unrelated clean artist sharing an SPA MBID must NOT be falsely blocked by artist_mbid
+        blocked, _ = bl.is_track_blocked(
+            meta={"artist_mbid": spa_mbid, "artist": "Totally Unrelated Clean Artist", "title": "Clean Song"}
+        )
+        assert not blocked
+
+
+
 

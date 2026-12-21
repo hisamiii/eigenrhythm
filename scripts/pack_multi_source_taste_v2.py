@@ -54,6 +54,7 @@ from eigenrhythm.data.zero_leakage_blocklist import (  # noqa: E402
     ZeroLeakageBlocklist,
     canonical_catalog_meta,
 )
+from eigenrhythm.data.zstd_fast import decompress_zstd  # noqa: E402
 from eigenrhythm.taste_xfmr.data_packer import (  # noqa: E402
     CatalogManifestIndex,
     collapse_artist_text,
@@ -87,6 +88,12 @@ SPLIT_VAL = 1
 STICKY_MIN_PLAYS = 3
 STICKY_MIN_SESSIONS = 2
 STICKY_MIN_SPAN_SEC = 86400  # 24 hours
+DOUBLE_SCROBBLE_GAP_SEC = 10  # collapse consecutive same-track plays with dt < 10s
+BOT_MAX_PLAYS_PER_DAY = 200.0
+BOT_MAX_DT0_FRAC = 0.25
+BOT_MAX_UNBROKEN_SESSION_EVENTS = 500
+BOT_MAX_ADJ_DUP_FRAC = 0.50
+BOT_ADJ_DUP_MIN_EVENTS = 20
 MIN_FREE_DISK_BYTES = 50 * (1024**3)  # 50 GiB safety floor
 
 DEFAULT_LB_FEEDBACK_URL = (
@@ -101,6 +108,10 @@ DEFAULT_CANONICAL_MB_URL = (
 )
 DEFAULT_MLHD_BASE_URL = "https://data.metabrainz.org/pub/musicbrainz/listenbrainz/mlhd"
 DEFAULT_MPD_HF_REPO = "shilpa-r/million-playlist-fixed"
+DEFAULT_MSID_MBID_URL = (
+    "https://data.metabrainz.org/pub/musicbrainz/listenbrainz/labs/mappings/"
+    "msid-mbid-mapping/msid-mbid-mapping-20200630-525068.tar.bz2"
+)
 
 
 def _check_disk_free(path: Path, min_free_bytes: int = MIN_FREE_DISK_BYTES) -> float:
@@ -133,6 +144,113 @@ def _parse_iso_ts(val: Any) -> int:
         return max(0, int(datetime.fromisoformat(s).timestamp()))
     except Exception:
         return 0
+
+
+def collapse_double_scrobbles_arrays(
+    item_idx: np.ndarray,
+    artist_id: np.ndarray,
+    timestamp: np.ndarray,
+    completion: np.ndarray,
+    source_id: np.ndarray,
+    explicit_feedback: np.ndarray,
+    *,
+    min_gap_sec: int = DOUBLE_SCROBBLE_GAP_SEC,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, int]:
+    """Collapse consecutive same-track double-scrobbles (`item[t] == item[t-1]` and `dt < min_gap_sec`).
+
+    Only applies to sequential sources; preserves non-zero explicit feedback if present on a collapsed duplicate.
+    """
+    L = int(item_idx.shape[0])
+    if L <= 1:
+        return item_idx, artist_id, timestamp, completion, source_id, explicit_feedback, 0
+    if bool(np.all(np.isin(source_id, list(PLAYLIST_SOURCES)))):
+        return item_idx, artist_id, timestamp, completion, source_id, explicit_feedback, 0
+
+    keep = np.ones(L, dtype=bool)
+    fb_out = explicit_feedback.copy()
+    comp_out = completion.copy()
+    last_kept = 0
+    collapsed = 0
+    items_py = item_idx.tolist()
+    ts_py = timestamp.tolist()
+    src_py = source_id.tolist()
+    fb_py = explicit_feedback.tolist()
+    for i in range(1, L):
+        if (
+            src_py[i] not in PLAYLIST_SOURCES
+            and items_py[i] == items_py[last_kept]
+            and 0 <= (ts_py[i] - ts_py[last_kept]) < min_gap_sec
+        ):
+            keep[i] = False
+            collapsed += 1
+            if fb_py[i] != 0 and int(fb_out[last_kept]) == 0:
+                fb_out[last_kept] = np.int8(fb_py[i])
+                comp_out[last_kept] = completion[i]
+        else:
+            last_kept = i
+
+    if collapsed == 0:
+        return item_idx, artist_id, timestamp, completion, source_id, explicit_feedback, 0
+    return (
+        item_idx[keep],
+        artist_id[keep],
+        timestamp[keep],
+        comp_out[keep],
+        source_id[keep],
+        fb_out[keep],
+        collapsed,
+    )
+
+
+def is_bot_or_spam_user(
+    item_idx: np.ndarray,
+    timestamp: np.ndarray,
+    source_id: np.ndarray,
+    *,
+    session_gap_sec: float = SESSION_GAP_SEC,
+) -> tuple[bool, str]:
+    """Quarantine bot/scrobble-spam users on sequential sources (Audit #2 P0-3).
+
+    Triggers if ANY of:
+      1. `plays_per_day > 200` over `>= 1` active day (`span_days >= 1.0`).
+      2. `dt == 0` fraction `> 0.25`.
+      3. Any single unbroken session (`dt < session_gap_sec`) has `>= 500` events.
+      4. Adjacent-duplicate fraction `> 0.50` on `>= 20` events.
+    """
+    L = int(item_idx.shape[0])
+    if L < 2:
+        return False, ""
+    if bool(np.all(np.isin(source_id, list(PLAYLIST_SOURCES)))):
+        return False, ""
+
+    ts = np.asarray(timestamp, dtype=np.int64)
+    span_days = float(max(int(ts[-1]) - int(ts[0]), 0)) / 86400.0
+    if span_days >= 1.0 and (float(L) / span_days) > BOT_MAX_PLAYS_PER_DAY:
+        return True, "bot_plays_per_day_gt_200"
+
+    dt = np.maximum(ts[1:] - ts[:-1], 0)
+    if float((dt == 0).mean()) > BOT_MAX_DT0_FRAC:
+        return True, "bot_dt0_frac_gt_025"
+
+    # Longest unbroken session length (in events)
+    cur_run = 1
+    max_run = 1
+    for d in dt.tolist():
+        if d < session_gap_sec:
+            cur_run += 1
+            if cur_run > max_run:
+                max_run = cur_run
+        else:
+            cur_run = 1
+    if max_run >= BOT_MAX_UNBROKEN_SESSION_EVENTS:
+        return True, "bot_session_len_ge_500"
+
+    if L >= BOT_ADJ_DUP_MIN_EVENTS:
+        adj_dup_frac = float((item_idx[1:] == item_idx[:-1]).mean())
+        if adj_dup_frac > BOT_MAX_ADJ_DUP_FRAC:
+            return True, "bot_adj_dup_frac_gt_050"
+
+    return False, ""
 
 
 def compute_graded_engagement_v2(
@@ -208,6 +326,23 @@ def compute_graded_engagement_v2(
                 and (t_cur - first_ts[it]) >= STICKY_MIN_SPAN_SEC
             ):
                 sticky_flag[i] = 1
+
+    # Audit #2 P0-3 skip-proxy fix: same-track / same-artist rapid transitions are NEVER skips!
+    if L >= 2 and not is_playlist_only:
+        same_item_next = item_idx[:-1] == item_idx[1:]
+        same_art_next = (
+            (artist_id[:-1] == artist_id[1:])
+            & (artist_id[:-1] >= 0)
+            & (artist_id[1:] >= 0)
+        )
+        false_skip = (sig["is_skip_proxy"][:-1] == 1) & (same_item_next | same_art_next)
+        if np.any(false_skip):
+            fidx = np.flatnonzero(false_skip)
+            sig["is_skip_proxy"][fidx] = 0
+            sig["completion_v2"][fidx] = sig["causal_completion_v2"][fidx]
+            sig["engagement_tier"][fidx] = sig["causal_engagement_tier"][fidx]
+            sig["prev_is_skip_proxy"][0] = 0
+            sig["prev_is_skip_proxy"][1:] = sig["is_skip_proxy"][:-1]
 
     # For playlist sources, zero out sequential skip/one-and-done proxies
     if is_playlist_only and L > 0:
@@ -484,6 +619,117 @@ def build_or_load_canonical_mbid_map(
     return mbid_to_idx
 
 
+def build_or_load_msid_mbid_map(
+    cache_path: Path,
+    clean_mbid_to_idx: dict[str, int],
+    *,
+    blocked_recording_mbids: set[str] | frozenset[str] = frozenset(),
+    msid_url: str = DEFAULT_MSID_MBID_URL,
+    skip_download: bool = False,
+) -> dict[str, str]:
+    """Stream ListenBrainz msid-mbid-mapping (0 disk unpack) keeping ONLY clean catalog MBIDs.
+
+    Strictly scrubs `blocked_recording_mbids` on BOTH build and cached JSON reload.
+    """
+    blocked_low = {str(m).strip().lower() for m in blocked_recording_mbids if m}
+    valid_mbids = {
+        str(m).strip().lower()
+        for m in clean_mbid_to_idx.keys()
+        if m and str(m).strip().lower() not in blocked_low
+    }
+    if cache_path.is_file():
+        data = json.loads(cache_path.read_text(encoding="utf-8"))
+        filtered: dict[str, str] = {}
+        n_scrubbed = 0
+        for msid, mbid in data.items():
+            ms = str(msid).strip().lower()
+            mb = str(mbid).strip().lower()
+            if not ms or not mb or mb in blocked_low or (valid_mbids and mb not in valid_mbids):
+                n_scrubbed += 1
+                continue
+            filtered[ms] = mb
+        if n_scrubbed > 0:
+            tmp = cache_path.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(filtered), encoding="utf-8")
+            os.replace(tmp, cache_path)
+            print(
+                f"[msid_map] scrubbed {n_scrubbed} blocked/stale entries from cached {cache_path.name}",
+                flush=True,
+            )
+        return filtered
+    if skip_download or not valid_mbids:
+        return {}
+
+    _check_disk_free(cache_path.parent)
+    print(f"[msid_map] streaming {msid_url} (on-the-fly bzip2 filter, 0 unpacked disk)...", flush=True)
+    t0 = time.perf_counter()
+    bz_bin = "lbzip2" if shutil.which("lbzip2") else "bzip2"
+    curl_proc = subprocess.Popen(
+        ["curl", "-fsSL", "--connect-timeout", "30", "--retry", "3", msid_url],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    bz_proc = subprocess.Popen(
+        [bz_bin, "-dc"],
+        stdin=curl_proc.stdout,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    assert curl_proc.stdout is not None
+    curl_proc.stdout.close()
+
+    msid_to_mbid: dict[str, str] = {}
+    rows_scanned = 0
+    try:
+        assert bz_proc.stdout is not None
+        with tarfile.open(fileobj=bz_proc.stdout, mode="r|") as tf:
+            for member in tf:
+                if not member.isfile() or not member.name.endswith(".json"):
+                    continue
+                fobj = tf.extractfile(member)
+                if fobj is None:
+                    continue
+                for raw_line in fobj:
+                    rows_scanned += 1
+                    try:
+                        rec = json.loads(raw_line)
+                    except Exception:
+                        continue
+                    mb = str(rec.get("mb_recording_mbid") or "").strip().lower()
+                    if not mb or mb in blocked_low or mb not in valid_mbids:
+                        continue
+                    ms = str(rec.get("msb_recording_msid") or "").strip().lower()
+                    if ms and ms not in msid_to_mbid:
+                        msid_to_mbid[ms] = mb
+                    if rows_scanned % 5_000_000 == 0:
+                        print(
+                            f"[msid_map] scanned {rows_scanned:,} rows -> matched {len(msid_to_mbid):,} msids "
+                            f"({time.perf_counter() - t0:.1f}s)",
+                            flush=True,
+                        )
+    finally:
+        for p in (bz_proc, curl_proc):
+            try:
+                p.terminate()
+            except Exception:
+                pass
+            try:
+                p.wait(timeout=5)
+            except Exception:
+                pass
+
+    cache_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = cache_path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(msid_to_mbid), encoding="utf-8")
+    os.replace(tmp, cache_path)
+    print(
+        f"[msid_map] DONE: scanned {rows_scanned:,} rows -> {len(msid_to_mbid):,} msids "
+        f"({len(set(msid_to_mbid.values())):,} unique MBIDs) in {time.perf_counter() - t0:.1f}s",
+        flush=True,
+    )
+    return msid_to_mbid
+
+
 def _parse_feedback_score(val: Any) -> int:
     """Parse ListenBrainz feedback score: returns -1 (hate/dislike), +1 (love/like), or 0."""
     if val is None:
@@ -506,13 +752,20 @@ def stream_lb_feedback_dump(
     blocked_tracks: set[int],
     val_artist_tracks: set[int],
     *,
+    msid_to_mbid: dict[str, str] | None = None,
     feedback_url: str = DEFAULT_LB_FEEDBACK_URL,
     skip_download: bool = False,
 ) -> tuple[dict[str, dict[int, tuple[int, int]]], dict[str, int]]:
-    """Download/stream the 94 MB ListenBrainz CC0 feedback dump (-1 hate / +1 love)."""
+    """Download/stream the 94 MB ListenBrainz CC0 feedback dump (-1 hate / +1 love).
+
+    Resolves both `recording_mbid` (recommendations/) and `recording_msid -> recording_mbid`
+    (listens/), strictly scrubbing every resolved MBID, track, and user through `blocklist`.
+    """
     stats = {
         "raw_lines": 0,
         "matched_events": 0,
+        "matched_via_mbid": 0,
+        "matched_via_msid": 0,
         "hate_events": 0,
         "love_events": 0,
         "blocked_users_dropped": 0,
@@ -565,6 +818,13 @@ def stream_lb_feedback_dump(
                     if score == 0:
                         continue
                     rmbid = str(rec.get("recording_mbid") or "").strip().lower()
+                    via_msid = False
+                    if not rmbid or rmbid == "none":
+                        if msid_to_mbid:
+                            rmsid = str(rec.get("recording_msid") or "").strip().lower()
+                            if rmsid and rmsid != "none":
+                                rmbid = msid_to_mbid.get(rmsid, "")
+                                via_msid = bool(rmbid)
                     if not rmbid or rmbid == "none":
                         continue
                     if rmbid in blocklist.blocked_recording_mbids:
@@ -591,6 +851,10 @@ def stream_lb_feedback_dump(
                     if prev is None or ts >= prev[1]:
                         user_fb[unorm][idx] = (score, ts)
                     stats["matched_events"] += 1
+                    if via_msid:
+                        stats["matched_via_msid"] += 1
+                    else:
+                        stats["matched_via_mbid"] += 1
                     if score < 0:
                         stats["hate_events"] += 1
                     else:
@@ -776,17 +1040,11 @@ def iter_mlhd_clean_users(
                         raw_zst = fobj.read()
                         if not raw_zst:
                             continue
-                        dec = subprocess.run(
-                            ["zstd", "-dc"],
-                            input=raw_zst,
-                            stdout=subprocess.PIPE,
-                            stderr=subprocess.DEVNULL,
-                            check=False,
-                        )
-                        if dec.returncode != 0 or not dec.stdout:
+                        dec_bytes = decompress_zstd(raw_zst)
+                        if not dec_bytes:
                             continue
                         ev_list: list[tuple[int, int]] = []
-                        for line in dec.stdout.splitlines():
+                        for line in dec_bytes.splitlines():
                             parts = line.split(b"\t")
                             if len(parts) < 4:
                                 continue

@@ -57,6 +57,17 @@ AUDIT_ID_FIELDS: tuple[str, ...] = (
     "art_title_coll",
 )
 
+# MusicBrainz Special Purpose Artist (SPA) MBIDs (Audit #4 P0-5):
+# Never allow placeholder artist MBIDs to enter `blocked_artist_mbids` and falsely block unrelated artists.
+MB_SPECIAL_PURPOSE_ARTIST_MBIDS: frozenset[str] = frozenset(
+    {
+        "125ec42a-7229-4250-afc5-e057484327fe",  # [unknown]
+        "89ad4ac3-39f7-470e-963a-56509c546377",  # Various Artists
+        "f731ccc4-e22a-43af-a747-64213329e088",  # [anonymous]
+        "eec63d3c-3b81-4ad4-b1e4-7c147d4d2b61",  # [no artist]
+    }
+)
+
 SEED_S2026 = 2026
 
 
@@ -162,6 +173,8 @@ def _load_sqlite_eval_suite_meta(db_path: Path) -> dict[str, set[str]]:
             meta = canonical_catalog_meta(rec)
             for k in AUDIT_ID_FIELDS:
                 if meta[k]:
+                    if k == "artist_mbid" and meta[k] in MB_SPECIAL_PURPOSE_ARTIST_MBIDS:
+                        continue
                     fields[k].add(meta[k])
             # Also add split artist tokens & ensemble bases to art_norm / art_coll
             a_src = rec.get("artist") or rec.get("norm_artist") or ""
@@ -301,6 +314,8 @@ class ZeroLeakageBlocklist:
         fmap = self._field_map()
         for k in AUDIT_ID_FIELDS:
             if cm[k]:
+                if k == "artist_mbid" and cm[k] in MB_SPECIAL_PURPOSE_ARTIST_MBIDS:
+                    continue
                 fmap[k].add(cm[k])
         # Also expand artist tokens
         a_src = meta.get("artist") or meta.get("norm_artist") or meta.get("artist_raw") or ""
@@ -358,6 +373,8 @@ class ZeroLeakageBlocklist:
             fmap = self._field_map()
             for k in AUDIT_ID_FIELDS:
                 v = cm.get(k, "")
+                if k == "artist_mbid" and v in MB_SPECIAL_PURPOSE_ARTIST_MBIDS:
+                    continue
                 if v and v in fmap[k]:
                     return True, f"blocked_{k}"
             # Also check ensemble suffix stripped artist
@@ -419,6 +436,7 @@ class ZeroLeakageBlocklist:
         bl.blocked_mpd_slices.update(base.blocked_mpd_slices)
         bl.blocked_recording_mbids.update(base.blocked_rec_mbids)
         bl.blocked_artist_mbids.update(base.blocked_art_mbids)
+        bl.blocked_artist_mbids.difference_update(MB_SPECIAL_PURPOSE_ARTIST_MBIDS)
         bl.blocked_art_norm.update(base.blocked_artists_norm)
         bl.blocked_art_coll.update(base.blocked_artists_collapsed)
         for tid in base.blocked_track_ids:
@@ -450,6 +468,7 @@ class ZeroLeakageBlocklist:
             fmap = bl._field_map()
             for k in AUDIT_ID_FIELDS:
                 fmap[k].update(smeta[k])
+            bl.blocked_artist_mbids.difference_update(MB_SPECIAL_PURPOSE_ARTIST_MBIDS)
             bl.loaded_sources.append(f"sqlite_ro:{suite_name}")
 
         # 3. Load all 3,000 sealed Spotify MPD eval PIDs + sealed slices
