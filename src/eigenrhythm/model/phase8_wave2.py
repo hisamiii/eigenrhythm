@@ -311,6 +311,31 @@ def _eval_val_ndcg20_fast(
     return float(np.mean(nds)) if nds else 0.0
 
 
+def build_phase8_wave2_param_groups(
+    model: nn.Module,
+    *,
+    weight_decay: float,
+) -> list[dict]:
+    """Partition Phase-8 Wave-2 ranker params into decay vs no-decay (excluding 1D norms/biases/gates/embeddings)."""
+    no_decay_tokens = ("bias", "norm", "ln_", "stage1_skip", "ema_logits", "step_emb", "emb")
+    decay: list[nn.Parameter] = []
+    no_decay: list[nn.Parameter] = []
+    for name, p in model.named_parameters():
+        if not p.requires_grad:
+            continue
+        lname = name.lower()
+        if p.ndim < 2 or any(tok in lname for tok in no_decay_tokens):
+            no_decay.append(p)
+        else:
+            decay.append(p)
+    groups: list[dict] = []
+    if decay:
+        groups.append({"params": decay, "weight_decay": float(weight_decay)})
+    if no_decay:
+        groups.append({"params": no_decay, "weight_decay": 0.0})
+    return groups
+
+
 def train_stage2_ranker(
     model: nn.Module,
     X_tr: np.ndarray,
@@ -361,7 +386,10 @@ def train_stage2_ranker(
         return model.cpu(), {"n_train_users": 0, "n_params": sum(p.numel() for p in model.parameters() if p.requires_grad)}
 
     valid_cf_idx = [i for i in cf_feature_indices if 0 <= i < F_dim]
-    opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
+    opt = torch.optim.AdamW(
+        build_phase8_wave2_param_groups(model, weight_decay=weight_decay),
+        lr=lr,
+    )
     steps_per_ep = max(1, (U_ok + batch_size - 1) // batch_size)
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=lr, total_steps=epochs * steps_per_ep, pct_start=0.15)
 

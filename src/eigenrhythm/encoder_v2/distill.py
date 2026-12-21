@@ -3682,6 +3682,9 @@ def build_stage1_warmstart_param_groups(
         "tap_gates",
         "fusion_gamma",
         "acoustic_cf_res_gate",
+        "emb",
+        "queries",
+        "prototypes",
     )
 
     trunk_decay: list[nn.Parameter] = []
@@ -3765,6 +3768,7 @@ def apply_ema_state_to_model(
         return {"loaded": False, "n_params_loaded": 0, "max_diff_vs_model_state": 0.0}
 
     n_loaded = 0
+    n_buffers_loaded = 0
     max_diff = 0.0
     with torch.no_grad():
         for name, param in raw_model.named_parameters():
@@ -3775,9 +3779,18 @@ def apply_ema_state_to_model(
                     max_diff = diff
                 param.copy_(src)
                 n_loaded += 1
+        for name, buf in raw_model.named_buffers():
+            if name in shadow and buf.is_floating_point():
+                src = shadow[name].to(device=buf.device, dtype=buf.dtype)
+                diff = float((buf.detach().float() - src.float()).abs().max().item())
+                if diff > max_diff:
+                    max_diff = diff
+                buf.copy_(src)
+                n_buffers_loaded += 1
     return {
-        "loaded": n_loaded > 0,
+        "loaded": (n_loaded + n_buffers_loaded) > 0,
         "n_params_loaded": n_loaded,
+        "n_buffers_loaded": n_buffers_loaded,
         "max_diff_vs_model_state": max_diff,
         "ema_decay": float(ema_state.get("decay", 0.0)) if "decay" in ema_state else None,
         "ema_num_updates": int(ema_state.get("num_updates", 0)) if "num_updates" in ema_state else None,
@@ -3828,6 +3841,9 @@ def build_stage2_llrd_param_groups(
         "tap_gates",
         "fusion_gamma",
         "acoustic_cf_res_gate",
+        "emb",
+        "queries",
+        "prototypes",
     )
 
     # Buckets keyed by (order_key, group_name, group_lr, wd)
@@ -4355,8 +4371,9 @@ class CompiledPostBackwardStep:
                 loss_check_t: torch.Tensor | None,
             ) -> torch.Tensor:
                 all_grads: list[torch.Tensor] = []
-                for gl in grads_per_group:
-                    all_grads.extend(gl)
+                for idx, gl in enumerate(grads_per_group):
+                    is_lr_pos = lr_vec[idx] > 0.0
+                    all_grads.extend([torch.where(is_lr_pos, g, torch.zeros_like(g)) for g in gl])
                 norms = torch._foreach_norm(all_grads, 2.0)
                 total_norm = torch.linalg.vector_norm(torch.stack(norms), 2.0)
                 # On-device fail-closed NaN/Inf gate (0 host syncs, 0 Dynamo graph breaks):
@@ -5772,7 +5789,6 @@ def stage1_v2_train_step(
     if post_bwd_step is not None:
         post_bwd_step.sync_optimizer_state_steps()
 
-    need_params = grad_clip > 0.0 or return_metrics or error_if_nonfinite
     params: list[nn.Parameter] = (
         trainable_params
         if trainable_params is not None
@@ -5780,38 +5796,47 @@ def stage1_v2_train_step(
             [p for p in model.parameters() if p.requires_grad]
             + [p for p in criterion.parameters() if p.requires_grad]
         )
-    ) if need_params else []
+    )
+    # P1-1: Exclude frozen-LR param groups (e.g. --warmstart-freeze-trunk-steps) from clip_grad_norm_
+    zero_lr_ids = {
+        id(p)
+        for g in optimizer.param_groups
+        if float(g.get("lr", 0.0)) <= 0.0
+        for p in g.get("params", ())
+    }
+    active_params = [p for p in params if id(p) not in zero_lr_ids] if zero_lr_ids else params
 
     gn_t: torch.Tensor | None = None
-    if grad_clip > 0.0:
-        gn_t = torch.nn.utils.clip_grad_norm_(params, grad_clip, foreach=(not is_xla))
+    if grad_clip > 0.0 and active_params:
+        gn_t = torch.nn.utils.clip_grad_norm_(active_params, grad_clip, foreach=(not is_xla))
 
-    # Guard against weight/EMA poisoning whenever syncing metrics or explicitly requested
-    if return_metrics or error_if_nonfinite:
-        if prior_loss_tensor is not None:
-            loss_val = float(eff_loss_t.item())
-        else:
-            loss_val = float(metrics["loss_total"]) if "loss_total" in metrics else float(step_loss_t.item())
+    # P0-1: Unconditional fail-closed finiteness guard on eager path (prevents silent NaN weight/EMA poisoning)
+    if prior_loss_tensor is not None:
+        loss_val = float(eff_loss_t.item())
+    else:
+        loss_val = float(metrics["loss_total"]) if "loss_total" in metrics else float(step_loss_t.item())
+    if return_metrics:
+        metrics["loss_total"] = loss_val
+    if gn_t is not None:
+        gn_val = float(gn_t.item())
+        grads_ok = math.isfinite(gn_val)
         if return_metrics:
-            metrics["loss_total"] = loss_val
-        if gn_t is not None:
-            gn_val = float(gn_t.item())
-            grads_ok = math.isfinite(gn_val)
-            if return_metrics:
-                metrics["grad_norm"] = gn_val
-        else:
-            grads_ok = _all_grads_finite(params)
-            gn_val = 0.0 if grads_ok else float("nan")
-        if not (math.isfinite(loss_val) and grads_ok):
-            optimizer.zero_grad(set_to_none=True)
-            metrics["skipped_nonfinite_step"] = True
-            if error_if_nonfinite:
-                raise RuntimeError(
-                    f"Non-finite Stage-1 step aborted before optimizer.step(): loss={loss_val}, grad_norm={gn_val}"
-                )
-            if not return_metrics:
-                metrics["_loss_tensor"] = eff_loss_t
-            return metrics
+            metrics["grad_norm"] = gn_val
+    else:
+        grads_ok = _all_grads_finite(active_params)
+        gn_val = 0.0 if grads_ok else float("nan")
+        if return_metrics:
+            metrics["grad_norm"] = gn_val
+    if not (math.isfinite(loss_val) and grads_ok):
+        optimizer.zero_grad(set_to_none=True)
+        metrics["skipped_nonfinite_step"] = True
+        if error_if_nonfinite:
+            raise RuntimeError(
+                f"Non-finite Stage-1 step aborted before optimizer.step(): loss={loss_val}, grad_norm={gn_val}"
+            )
+        if not return_metrics:
+            metrics["_loss_tensor"] = eff_loss_t
+        return metrics
 
     _step_optimizer_skip_zero_lr_groups(optimizer)
     if scheduler is not None:
@@ -5977,13 +6002,25 @@ def stage2_v2_train_step(
             )
 
     loss.backward()
-    if grad_clip > 0.0:
-        params = raw_model.stage2_trainable_parameters() + [
-            p for p in criterion.parameters() if p.requires_grad
-        ]
+    params = raw_model.stage2_trainable_parameters() + [
+        p for p in criterion.parameters() if p.requires_grad
+    ]
+    gnorm_t: torch.Tensor | None = None
+    if grad_clip > 0.0 and params:
         gnorm_t = torch.nn.utils.clip_grad_norm_(params, grad_clip, foreach=(not is_xla))
         if return_metrics:
             metrics["grad_norm"] = float(gnorm_t.item())
+    # P0-1: Unconditional fail-closed finiteness guard before optimizer.step() and ema.update()
+    loss_val = float(loss.detach().item())
+    grads_ok = bool(torch.isfinite(gnorm_t).item()) if gnorm_t is not None else _all_grads_finite(params)
+    if not (math.isfinite(loss_val) and grads_ok):
+        optimizer.zero_grad(set_to_none=True)
+        metrics["skipped_nonfinite_step"] = True
+        if is_xla:
+            xla_sync()
+        if not return_metrics:
+            metrics["_loss_tensor"] = loss.detach()
+        return metrics
     pre_cwd = snapshot_cautious_wd_params(optimizer)
     optimizer.step()
     if pre_cwd:
@@ -6126,7 +6163,6 @@ def stage2_v2_cached_train_step(
     if post_bwd_step is not None:
         post_bwd_step.sync_optimizer_state_steps()
 
-    need_params = grad_clip > 0.0 or return_metrics or error_if_nonfinite
     params: list[nn.Parameter] = (
         trainable_params
         if trainable_params is not None
@@ -6134,51 +6170,53 @@ def stage2_v2_cached_train_step(
             raw_model.stage2_trainable_parameters()
             + [p for p in criterion.parameters() if p.requires_grad]
         )
-    ) if need_params else []
+    )
 
     gn_t: torch.Tensor | None = None
-    if grad_clip > 0.0:
+    if grad_clip > 0.0 and params:
         gn_t = torch.nn.utils.clip_grad_norm_(params, grad_clip, foreach=(not is_xla))
 
-    # Guard against CF weight/EMA poisoning whenever syncing metrics or explicitly requested
-    if return_metrics or error_if_nonfinite:
-        if prior_loss_tensor is not None:
-            loss_val = float(eff_loss_t.item())
-            if return_metrics:
-                metrics["loss_total"] = loss_val
-        else:
-            loss_val = float(metrics["loss_total"]) if "loss_total" in metrics else float(step_loss_t.item())
-        if gn_t is not None:
-            gn_val = float(gn_t.item())
-            grads_ok = math.isfinite(gn_val)
-            if return_metrics:
-                metrics["grad_norm"] = gn_val
-        else:
-            grads_ok = _all_grads_finite(params)
-            gn_val = 0.0 if grads_ok else float("nan")
-        if not (math.isfinite(loss_val) and grads_ok):
-            optimizer.zero_grad(set_to_none=True)
-            metrics["skipped_nonfinite_step"] = True
-            if error_if_nonfinite:
-                raise RuntimeError(
-                    f"Non-finite Stage-2 step aborted before optimizer.step(): loss={loss_val}, grad_norm={gn_val}"
-                )
-            if not return_metrics:
-                metrics["_loss_tensor"] = eff_loss_t
-            return metrics
+    # P0-1: Unconditional fail-closed finiteness guard on eager cached Stage-2 path
+    if prior_loss_tensor is not None:
+        loss_val = float(eff_loss_t.item())
+        if return_metrics:
+            metrics["loss_total"] = loss_val
+    else:
+        loss_val = float(metrics["loss_total"]) if "loss_total" in metrics else float(step_loss_t.item())
+    if gn_t is not None:
+        gn_val = float(gn_t.item())
+        grads_ok = math.isfinite(gn_val)
+        if return_metrics:
+            metrics["grad_norm"] = gn_val
+    else:
+        grads_ok = _all_grads_finite(params)
+        gn_val = 0.0 if grads_ok else float("nan")
+        if return_metrics:
+            metrics["grad_norm"] = gn_val
+    if not (math.isfinite(loss_val) and grads_ok):
+        optimizer.zero_grad(set_to_none=True)
+        metrics["skipped_nonfinite_step"] = True
+        if error_if_nonfinite:
+            raise RuntimeError(
+                f"Non-finite Stage-2 step aborted before optimizer.step(): loss={loss_val}, grad_norm={gn_val}"
+            )
+        if not return_metrics:
+            metrics["_loss_tensor"] = eff_loss_t
+        return metrics
 
     pre_cwd = snapshot_cautious_wd_params(optimizer)
     optimizer.step()
     if pre_cwd:
         apply_cautious_weight_decay_from_update(optimizer, pre_cwd)
-    if post_bwd_step is not None:
-        post_bwd_step.pull_steps_from_optimizer_state()
     if scheduler is not None:
         _step_scheduler_device_safe(scheduler, optimizer, is_xla=is_xla)
     if ema is not None:
         ema_d = float(ema.update(raw_model))
         if return_metrics:
             metrics["ema_decay"] = ema_d
+    # P1-3: Sync compiled post-backward step counters AFTER ema.update() so pb_ema_step_t matches ema.num_updates
+    if post_bwd_step is not None:
+        post_bwd_step.pull_steps_from_optimizer_state()
     if is_xla:
         xla_sync()
     if not return_metrics:

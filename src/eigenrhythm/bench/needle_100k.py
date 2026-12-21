@@ -991,6 +991,7 @@ def build_haystack_views(
         "r_stems_w": compute_csls_hubness_fast(stems_w, 20, device=device, ref_emb=stems_w[:n_fit] if use_ref else None),
         "mert_s": mert_s,
         "r_mert_s": compute_csls_hubness_fast(mert_s, 20, device=device, ref_emb=mert_s[:n_fit] if use_ref else None),
+        "has_mert_head": np.asarray(me_raw is not None, dtype=bool),
         "cf_d64": cf64,
         "r_cf_d64": compute_csls_hubness_fast(cf64, 20, device=device, ref_emb=cf64[:n_fit] if use_ref else None),
         "cf_d256": cf256,
@@ -1054,9 +1055,11 @@ def solve_user_queries(
     return w_ridge, q_csls
 
 
-def _zscore_rows_inplace(s: np.ndarray) -> np.ndarray:
-    mu = s.mean(axis=1, keepdims=True)
-    sd = s.std(axis=1, keepdims=True)
+def _zscore_rows_inplace(s: np.ndarray, *, fit_n: int | None = None) -> np.ndarray:
+    """Row-wise z-score in-place; when `fit_n` is set, fit stats on `[:, :fit_n]` for distractor invariance."""
+    ref = s[:, : int(fit_n)] if (fit_n is not None and 0 < int(fit_n) < s.shape[1]) else s
+    mu = ref.mean(axis=1, keepdims=True)
+    sd = ref.std(axis=1, keepdims=True)
     sd = np.where(sd < 1e-8, 1.0, sd)
     s -= mu
     s /= sd
@@ -1160,17 +1163,17 @@ def score_two_stage_mrl64_rerank(
         else:
             part = np.where(np.isfinite(row_c))[0]
         topk_all[u, : part.size] = part
-        # Keep tail strictly below minimum reranked fine score with smooth gap
-        tail_mask = np.isfinite(row_c)
-        tail_mask[part] = False
+        # Audit #5 P0-6: Empirical quantile matching maps the sorted fine shortlist scores onto
+        # the exact sorted coarse shortlist values, preserving exact fine ordering within top-K
+        # and keeping every shortlisted item >= tail_max without fabricating a +2..+6 sigma step
+        # cliff that artificially distorts softmax bits_per_play.
         fine_sub = fine_scores[u, part]
-        if tail_mask.any():
-            tail_max = float(row_c[tail_mask].max())
-            fine_min = float(fine_sub.min())
-            shift = (tail_max - fine_min) + 1e-3 if fine_min <= tail_max else 0.0
-            out[u, part] = fine_sub + shift
-        else:
-            out[u, part] = fine_sub
+        if part.size > 0:
+            coarse_sorted = np.sort(row_c[part])
+            fine_order = np.argsort(fine_sub, kind="mergesort")
+            matched = np.empty_like(coarse_sorted)
+            matched[fine_order] = coarse_sorted
+            out[u, part] = matched
     return out, topk_all
 
 
@@ -1214,8 +1217,13 @@ def compute_needle_metrics(
             continue
         row = scores[u].astype(np.float64, copy=True)
         seen = seen_base_list[u]
+        unseen_mask = np.ones(n_items, dtype=bool)
         if seen.size > 0:
             row[seen] = -np.inf
+            unseen_mask[seen] = False
+        # Audit #5 P0-5: Fail closed on any NaN/Inf score among unseen candidates (never NDCG > 1.0!)
+        if not np.all(np.isfinite(row[unseen_mask])):
+            raise ValueError(f"Non-finite score detected in compute_needle_metrics for user {u}")
         valid_mask = np.isfinite(row)
         pool_sizes.append(int(valid_mask.sum()))
 
@@ -1225,6 +1233,8 @@ def compute_needle_metrics(
         tie_key: np.ndarray | None = None
         tgt_arr = np.asarray(tgts, dtype=np.int64)
         tgt_scores = row[tgt_arr]
+        if not np.all(np.isfinite(tgt_scores)):
+            raise ValueError(f"Non-finite target score in compute_needle_metrics for user {u}")
         ranks = np.empty(tgt_arr.size, dtype=np.int64)
         for ti in range(tgt_arr.size):
             ts = tgt_scores[ti]
@@ -1556,12 +1566,16 @@ def evaluate_model_needle_scaling(
             regimes_out[name] = entry
 
         # 1. 0%-CF Pure Acoustic individual heads + fused pure acoustic
+        has_mert_head = bool(np.asarray(views.get("has_mert_head", True)).item())
         for reg_name, vname in (
             ("pure_acoustic_mulan", "mu_s"),
             ("pure_acoustic_clap2", "clap2_s"),
             ("pure_acoustic_stream_mix", "omar_w"),
             ("pure_acoustic_mert", "mert_s"),
         ):
+            if vname == "mert_s" and not has_mert_head:
+                regimes_out[reg_name] = None
+                continue
             st = score_single_view_matrix(views[vname], views[f"r_{vname}"], *test_queries[vname], device=device)
             sv = score_single_view_matrix(views[vname], views[f"r_{vname}"], *val_queries[vname], device=device)
             _eval_regime(reg_name, "0%-CF", st, sv)
@@ -1646,12 +1660,41 @@ def evaluate_model_needle_scaling(
 
 def load_bench_p6_splits(data_root: Path) -> dict[str, Any]:
     """Load `bench_p6` 1,000 stratified test users + 600 strictly disjoint val users."""
+    import sqlite3
+
+    from eigenrhythm.bench.fast_eval import canonicalize_entity_artist_ids
+
     bdir = data_root / "bench_p6"
     pack = load_fast_pack(bdir / "fast_pack_p6f.npz")
     arts = np.asarray(pack.track_artist_id, dtype=np.int64)
+    corpus_db = bdir / "corpus.sqlite"
+    if corpus_db.exists():
+        con = sqlite3.connect(f"file:{corpus_db}?mode=ro", uri=True)
+        try:
+            cols = {r[1] for r in con.execute("PRAGMA table_info(catalog_tracks)").fetchall()}
+            has_dz = "deezer_artist_id" in cols
+            if has_dz:
+                rows = con.execute(
+                    "SELECT norm_artist, artist_mbid, deezer_artist_id FROM catalog_tracks ORDER BY track_id"
+                ).fetchall()
+            else:
+                rows = con.execute(
+                    "SELECT norm_artist, artist_mbid, NULL FROM catalog_tracks ORDER BY track_id"
+                ).fetchall()
+        finally:
+            con.close()
+        if len(rows) == len(arts):
+            arts, _ = canonicalize_entity_artist_ids(
+                arts,
+                norm_artists=[r[0] or "" for r in rows],
+                artist_mbids=[r[1] or "" for r in rows],
+                deezer_artist_ids=[r[2] for r in rows] if has_dz else None,
+            )
     held_r6 = np.asarray(pack.held_r6_indices, dtype=np.int64)
 
-    eval_users, eval_orig_ids, _ = sample_stratified_1k_users(bdir / "external_lb_100k.npz", held_r6, seed=2026)
+    eval_users, eval_orig_ids, _ = sample_stratified_1k_users(
+        bdir / "external_lb_100k.npz", held_r6, seed=2026, track_artist_id_override=arts
+    )
     train_npz = bdir / "bench_1k_cache" / "ext_lb_train_40k.npz"
     with np.load(train_npz, allow_pickle=False) as d:
         train_orig_ids = np.asarray(d["train_orig_ids"], dtype=np.int64)
@@ -1662,7 +1705,14 @@ def load_bench_p6_splits(data_root: Path) -> dict[str, Any]:
         raise HardGateViolation("bench_p6 train/eval user overlap detected")
 
     val_users, val_local_ids, _ = sample_stratified_1k_users(
-        train_npz, held_r6, n_light=200, n_medium=200, n_heavy_mid=100, n_heavy_super=100, seed=9001
+        train_npz,
+        held_r6,
+        n_light=200,
+        n_medium=200,
+        n_heavy_mid=100,
+        n_heavy_super=100,
+        seed=9001,
+        track_artist_id_override=arts,
     )
     val_orig_ids = train_orig_ids[val_local_ids]
     if not set(val_orig_ids.tolist()).isdisjoint(set(eval_orig_ids.tolist())):
@@ -1703,8 +1753,17 @@ def load_ug1k_splits(data_root: Path, *, seed: int = 7) -> dict[str, Any]:
         t_ptr = np.asarray(ed["t_ptr"], dtype=np.int64)
         t_idx = np.asarray(ed["t_idx"], dtype=np.int64)
         t_cnt = np.asarray(ed["t_cnt"], dtype=np.int64)
+        ext_uids = (
+            set(str(x) for x in np.asarray(ed["user_ids"]).tolist())
+            if "user_ids" in ed.files
+            else None
+        )
     if int(ext_meta.get("overlap_with_bench_users", -1)) != 0:
         raise HardGateViolation(f"ug1k external LB overlap_with_bench_users={ext_meta.get('overlap_with_bench_users')}")
+    if ext_uids is not None and "users" in ug:
+        bench_uids = {str(u.get("user_id", "")) for u in ug["users"] if u.get("user_id") is not None}
+        if not ext_uids.isdisjoint(bench_uids):
+            raise HardGateViolation("ug1k external LB user_ids overlap bench users")
 
     rng_u = np.random.default_rng(seed + 700)
     all_ext: list[dict[str, Any]] = []

@@ -686,14 +686,23 @@ def compute_known_artist_log_plays(
     if U == 0 or N == 0:
         return out
     n_art = int(arts.max()) + 1
+    if n_art <= 0:
+        return out
+    valid_cat = (arts >= 0) & (arts < n_art)
+    safe_arts = np.where(valid_cat, arts, 0)
     for ui, (idxs, y) in enumerate(user_items):
         if len(idxs) == 0:
             continue
         # `y` is typically `log1p(play_count)`; `expm1(max(y, 0))` recovers raw play counts cleanly.
+        idx_arr = np.asarray(idxs, dtype=np.int64)
         plays = np.expm1(np.maximum(np.asarray(y, dtype=np.float64), 0.0))
+        a_u = arts[idx_arr]
+        ok_u = (a_u >= 0) & (a_u < n_art)
+        if not np.any(ok_u):
+            continue
         art_plays = np.zeros(n_art, dtype=np.float64)
-        np.add.at(art_plays, arts[idxs], plays)
-        out[ui] = np.log1p(art_plays[arts]).astype(np.float32)
+        np.add.at(art_plays, a_u[ok_u], plays[ok_u])
+        out[ui] = np.where(valid_cat, np.log1p(art_plays[safe_arts]), 0.0).astype(np.float32)
     return out
 
 
@@ -1458,6 +1467,26 @@ class EigenRhythmUnifiedV3:
         w_dict: dict[str, np.ndarray] = {}
         w_sum = 0.0
 
+        def _zscore_excl_seen(mat: np.ndarray) -> np.ndarray:
+            """Z-score each user row strictly on items outside user's seen history (Audit #5 P1-7)."""
+            arr = np.asarray(mat, dtype=np.float32)
+            out_z = np.empty_like(arr)
+            for ui in range(U):
+                row = arr[ui]
+                seen_idx = user_items[ui][0] if ui < len(user_items) else ()
+                if len(seen_idx) > 0 and len(seen_idx) < N:
+                    m = np.ones(N, dtype=bool)
+                    m[np.asarray(seen_idx, dtype=np.int64)] = False
+                    ref = row[m]
+                else:
+                    ref = row
+                mu = float(ref.mean()) if ref.size > 0 else 0.0
+                sd = float(ref.std()) if ref.size > 0 else 1.0
+                if sd < 1e-8:
+                    sd = 1.0
+                out_z[ui] = (row - mu) / sd
+            return out_z
+
         for spec in self.views:
             sr, sl, sc, W_cached = _score_one_view_unified(
                 spec, user_items, user_recs, track_artist_id, self.cfg,
@@ -1466,13 +1495,13 @@ class EigenRhythmUnifiedV3:
             if return_W_dict and W_cached is not None:
                 w_dict[spec.name] = W_cached.numpy()
             if sr is not None:
-                track_tot += float(spec.w_ridge) * zscore_rows(sr)
+                track_tot += float(spec.w_ridge) * _zscore_excl_seen(sr)
                 w_sum += float(spec.w_ridge)
             if sl is not None:
-                track_tot += float(spec.w_local) * zscore_rows(sl)
+                track_tot += float(spec.w_local) * _zscore_excl_seen(sl)
                 w_sum += float(spec.w_local)
             if sc is not None:
-                track_tot += float(spec.w_csls) * zscore_rows(sc)
+                track_tot += float(spec.w_csls) * _zscore_excl_seen(sc)
                 w_sum += float(spec.w_csls)
 
             if compute_artist_coherence and art_tot is not None:
@@ -1487,16 +1516,37 @@ class EigenRhythmUnifiedV3:
                     device=self.device,
                 )
                 if asr is not None:
-                    art_tot += float(spec.w_ridge) * zscore_rows(asr)
+                    art_tot += float(spec.w_ridge) * _zscore_excl_seen(asr)
                 if asl is not None:
-                    art_tot += float(spec.w_local) * zscore_rows(asl)
+                    art_tot += float(spec.w_local) * _zscore_excl_seen(asl)
                 if asc is not None:
-                    art_tot += float(spec.w_csls) * zscore_rows(asc)
+                    art_tot += float(spec.w_csls) * _zscore_excl_seen(asc)
 
         if w_sum > 0.0:
             track_tot /= w_sum
             if art_tot is not None:
                 art_tot /= w_sum
+
+        # Audit #5 P1-7: Prevent chrono_new LOO self-history leak on seen artists (e.g. 2-track seen
+        # artist where LOO centroid == user's own history track, giving cos = 1.0). Neutralize LOO
+        # artist coherence to 0.0 for tracks belonging to artists already in the user's history.
+        if art_tot is not None and U > 0 and N > 0:
+            arts_arr = np.asarray(track_artist_id, dtype=np.int64)
+            n_art = int(arts_arr.max()) + 1
+            if n_art > 0:
+                valid_cat = (arts_arr >= 0) & (arts_arr < n_art)
+                safe_arts = np.where(valid_cat, arts_arr, 0)
+                for ui, (idxs, _w) in enumerate(user_items):
+                    if len(idxs) == 0:
+                        continue
+                    seen_a = arts_arr[np.asarray(idxs, dtype=np.int64)]
+                    ok_a = seen_a[(seen_a >= 0) & (seen_a < n_art)]
+                    if ok_a.size == 0:
+                        continue
+                    sm = np.zeros(n_art, dtype=bool)
+                    sm[ok_a] = True
+                    seen_art_mask = valid_cat & sm[safe_arts]
+                    art_tot[ui, seen_art_mask] = 0.0
 
         if self.cfg.dyn_weight > 0.0 and dynamicity_v2 is not None:
             dyn_b = score_concave_dynamicity_ridge(dynamicity_v2, user_items, lam=8.0, max_bonus=0.20)
@@ -1540,12 +1590,14 @@ class EigenRhythmUnifiedV3:
                 N_cat = len(arts_arr)
                 unseen_mask = np.ones((len(user_items), N_cat), dtype=bool)
                 n_art = int(arts_arr.max()) + 1 if N_cat > 0 else 0
+                valid_cat = (arts_arr >= 0) & (arts_arr < n_art) if n_art > 0 else np.zeros(N_cat, dtype=bool)
+                safe_arts = np.where(valid_cat, arts_arr, 0)
                 for ui, (idxs, _w) in enumerate(user_items):
                     if len(idxs) > 0 and n_art > 0:
                         seen_a = arts_arr[np.asarray(idxs, dtype=np.int64)]
                         sm = np.zeros(n_art, dtype=bool)
                         sm[seen_a[(seen_a >= 0) & (seen_a < n_art)]] = True
-                        unseen_mask[ui] = ~sm[arts_arr]
+                        unseen_mask[ui] = ~(valid_cat & sm[safe_arts])
             out = combine_track_and_artist_coherence(
                 tr_sc,
                 ar_sc,
@@ -1598,29 +1650,53 @@ def tune_artist_coherence_beta_internal(
     val_seen: list[set[int]],
     *,
     beta_grid: tuple[float, ...] = (0.0, 0.15, 0.25, 0.35, 0.50, 0.65, 0.80),
+    track_artist_id: np.ndarray | None = None,
+    tau: float = 0.0,
+    scale_preserve: bool = True,
+    variance_preserve: bool = True,
+    cap: int | None = None,
 ) -> tuple[float, dict[float, float]]:
     """Tune leave-one-out artist-centroid coherence `beta` strictly on internal pre-cutoff validation!"""
     from eigenrhythm.bench.eval_suite import rank_metrics_from_top
     from eigenrhythm.bench.fast_eval import fast_rank_subset
 
     U, N = tr_val_scores.shape
+    unseen_mask = np.ones((U, N), dtype=bool)
+    for ui in range(U):
+        if val_seen[ui]:
+            unseen_mask[ui, list(val_seen[ui])] = False
     tz = zscore_rows(tr_val_scores)
     az = zscore_rows(ar_val_scores)
     best_b = 0.0
     best_ndcg = -1.0
     scores_by_b: dict[float, float] = {}
     for b in beta_grid:
-        comb = tz + float(b) * az
+        if track_artist_id is not None:
+            comb = combine_track_and_artist_coherence(
+                tr_val_scores,
+                ar_val_scores,
+                track_artist_id,
+                beta=float(b),
+                tau=float(tau),
+                scale_preserve=bool(scale_preserve),
+                variance_preserve=bool(variance_preserve),
+                unseen_mask=unseen_mask,
+            )
+        else:
+            comb = tz + float(b) * az
         nds = []
         for ui in range(U):
             tgts = val_targets[ui]
             if not tgts:
                 continue
-            mask = np.ones(N, dtype=bool)
-            if val_seen[ui]:
-                mask[list(val_seen[ui])] = False
-            uh = np.where(mask)[0]
-            top = fast_rank_subset(comb[ui], uh, top_k=20)
+            uh = np.where(unseen_mask[ui])[0]
+            if cap is not None and int(cap) > 0 and track_artist_id is not None:
+                from eigenrhythm.bench.eval_p6b import capped_top_k_from_sorted
+
+                ord_u = uh[np.argsort(-comb[ui, uh], kind="mergesort")]
+                top = capped_top_k_from_sorted(ord_u, track_artist_id, top_k=20, max_per_artist=int(cap))
+            else:
+                top = fast_rank_subset(comb[ui], uh, top_k=20)
             nds.append(rank_metrics_from_top(top, tgts, k_ndcg=20, k_rec=20)["ndcg"])
         mean_nd = float(np.mean(nds)) if nds else 0.0
         scores_by_b[float(b)] = round(mean_nd, 5)

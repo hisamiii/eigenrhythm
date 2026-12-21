@@ -68,17 +68,61 @@ def _orthogonalize_residual(
     X_new: np.ndarray,
     X_base: np.ndarray,
     ridge_lam: float = 100.0,
+    allow_mask: np.ndarray | None = None,
 ) -> tuple[np.ndarray, float]:
-    """Project out linear component predictable from X_base (unsupervised catalog audio only)."""
+    """Project out linear component predictable from X_base (unsupervised catalog audio only).
+
+    When `allow_mask` `(N,)` bool is provided (Audit #5 P0-3), means and ridge projection
+    weights are fit strictly on `allow_mask == True` rows so held-out tracks cannot leak.
+    """
     X = np.asarray(X_new, dtype=np.float64)
     B = np.asarray(X_base, dtype=np.float64)
-    X_c = X - X.mean(axis=0, keepdims=True)
-    B_c = B - B.mean(axis=0, keepdims=True)
-    G = B_c.T @ B_c + ridge_lam * np.eye(B_c.shape[1], dtype=np.float64)
-    W = np.linalg.solve(G, B_c.T @ X_c)
-    R = X_c - B_c @ W
-    r2 = 1.0 - float(np.sum(R * R)) / (float(np.sum(X_c * X_c)) + 1e-12)
-    return _l2_norm(R.astype(np.float32), axis=-1), float(r2)
+    if allow_mask is not None:
+        am = np.asarray(allow_mask, dtype=bool)
+        X_fit = X[am]
+        B_fit = B[am]
+    else:
+        X_fit = X
+        B_fit = B
+    X_mean = X_fit.mean(axis=0, keepdims=True)
+    B_mean = B_fit.mean(axis=0, keepdims=True)
+    X_fit_c = X_fit - X_mean
+    B_fit_c = B_fit - B_mean
+    G = B_fit_c.T @ B_fit_c + ridge_lam * np.eye(B_fit_c.shape[1], dtype=np.float64)
+    W = np.linalg.solve(G, B_fit_c.T @ X_fit_c)
+    R_fit = X_fit_c - B_fit_c @ W
+    r2 = 1.0 - float(np.sum(R_fit * R_fit)) / (float(np.sum(X_fit_c * X_fit_c)) + 1e-12)
+    R_all = (X - X_mean) - (B - B_mean) @ W
+    return _l2_norm(R_all.astype(np.float32), axis=-1), float(r2)
+
+
+def apply_vocal_score_gate(
+    scores: np.ndarray,
+    g_clip: np.ndarray,
+    *,
+    user_g: np.ndarray | None = None,
+    vocal_thresh: float = 0.05,
+) -> np.ndarray:
+    """Apply vocal-activity gating strictly to positive vocal score contributions (Audit #5 P0-2).
+
+    Z-scores each user's row over vocal tracks (`g_clip >= vocal_thresh`) and clips to `>= 0.0`
+    before multiplying by `g_clip` (and optional `user_g`). Instrumentals (`g_clip == 0`) receive
+    `0.0` additive boost instead of being promoted above below-median vocal tracks.
+    """
+    mat = np.asarray(scores, dtype=np.float32)
+    g = np.clip(np.asarray(g_clip, dtype=np.float32), 0.0, 1.0)
+    voc_mask = g >= float(vocal_thresh)
+    if np.any(voc_mask):
+        mu = mat[:, voc_mask].mean(axis=1, keepdims=True)
+        sd = np.maximum(mat[:, voc_mask].std(axis=1, keepdims=True), 1e-6)
+        z_m = (mat - mu) / sd
+    else:
+        mu = mat.mean(axis=1, keepdims=True)
+        sd = np.maximum(mat.std(axis=1, keepdims=True), 1e-6)
+        z_m = (mat - mu) / sd
+    pos_z = np.maximum(z_m, 0.0)
+    mult = (np.asarray(user_g, dtype=np.float32) * g[None, :]) if user_g is not None else g[None, :]
+    return (pos_z * mult).astype(np.float32)
 
 
 def _compute_cohort_metrics(
@@ -226,6 +270,7 @@ def _build_vocal_views(
     *,
     device: str = "cpu",
     seed: int = 7,
+    allow_mask: np.ndarray | None = None,
 ) -> tuple[dict[str, dict[str, Any]], dict[str, Any], float]:
     from eigenrhythm.bench.v2_inductive_eval import _whiten_with_health_guard
     from eigenrhythm.model.heads_v2 import compute_csls_hubness
@@ -239,33 +284,54 @@ def _build_vocal_views(
     sub_vecs = [_l2_norm(hs[:, li, si, :], axis=-1) for li in range(hs.shape[1]) for si in range(hs.shape[2])]
     voc_concat = _l2_norm(np.concatenate(sub_vecs, axis=1), axis=-1)
     voc_w, _, h_voc = _whiten_with_health_guard(
-        voc_concat, raw_loudness=mix_db, k=512, eps_ratio=0.01, power=0.50, allow_drop_pc1_fallback=True, seed=seed
+        voc_concat,
+        raw_loudness=mix_db,
+        k=512,
+        eps_ratio=0.01,
+        power=0.50,
+        allow_drop_pc1_fallback=True,
+        seed=seed,
+        allow_mask=allow_mask,
     )
-    voc_orth_raw, r2_v = _orthogonalize_residual(voc_w, X_base_concat, ridge_lam=100.0)
+    voc_orth_raw, r2_v = _orthogonalize_residual(
+        voc_w, X_base_concat, ridge_lam=100.0, allow_mask=allow_mask
+    )
     voc_orth, _, h_voc_o = _whiten_with_health_guard(
-        voc_orth_raw, raw_loudness=mix_db, k=512, eps_ratio=0.01, power=0.50, allow_drop_pc1_fallback=True, seed=seed
+        voc_orth_raw,
+        raw_loudness=mix_db,
+        k=512,
+        eps_ratio=0.01,
+        power=0.50,
+        allow_drop_pc1_fallback=True,
+        seed=seed,
+        allow_mask=allow_mask,
     )
     assert h_voc_o["ok"], f"Fail-closed P0-9: vocal_orth failed embedding health guard: {h_voc_o}"
 
+    # Audit #5 P0-2: Keep voc_orth strictly unit-norm for compute_csls_hubness and Ridge/kNN so
+    # instrumentals never receive r_hub=0.0 and invert CSLS ranking against vocal tracks.
     g_clip = np.clip(voc_act, 0.0, 1.0).astype(np.float32)
+    rhub_raw = compute_csls_hubness(voc_w, 20, device=device, ref_mask=allow_mask)
+    rhub_orth = compute_csls_hubness(voc_orth, 20, device=device, ref_mask=allow_mask)
     v_views: dict[str, dict[str, Any]] = {
-        "vocal_raw": {"emb": voc_w, "rhub": compute_csls_hubness(voc_w, 20, device=device)},
-        "vocal_orth": {"emb": voc_orth, "rhub": compute_csls_hubness(voc_orth, 20, device=device)},
+        "vocal_raw": {"emb": voc_w, "rhub": rhub_raw},
+        "vocal_orth": {"emb": voc_orth, "rhub": rhub_orth},
     }
     for tag, g in [
         ("vocal_orth_gated_sqrt", np.sqrt(g_clip)),
         ("vocal_orth_gated_p1", g_clip),
         ("vocal_orth_gated_sq", g_clip * g_clip),
     ]:
-        eg = (voc_orth * g[:, None]).astype(np.float32)
-        v_views[tag] = {"emb": eg, "rhub": compute_csls_hubness(eg, 20, device=device), "gate": g}
+        v_views[tag] = {"emb": voc_orth, "rhub": rhub_orth, "gate": g}
 
     rng = np.random.default_rng(seed + 999)
     noise_v = _l2_norm(rng.standard_normal(voc_w.shape).astype(np.float32), axis=-1)
-    v_views["noise_vocal"] = {"emb": noise_v, "rhub": compute_csls_hubness(noise_v, 20, device=device)}
+    rhub_noise = compute_csls_hubness(noise_v, 20, device=device, ref_mask=allow_mask)
+    v_views["noise_vocal"] = {"emb": noise_v, "rhub": rhub_noise}
     v_views["noise_vocal_gated_p1"] = {
-        "emb": (noise_v * g_clip[:, None]).astype(np.float32),
-        "rhub": compute_csls_hubness((noise_v * g_clip[:, None]).astype(np.float32), 20, device=device),
+        "emb": noise_v,
+        "rhub": rhub_noise,
+        "gate": g_clip,
     }
 
     health = {"vocal_raw": h_voc, "vocal_orth": h_voc_o}
@@ -376,7 +442,6 @@ def run_ug1k(
         extended_rank_metrics,
         fast_rank_subset,
         fit_debiased_taste_precision,
-        fit_external_taste_precision,
         load_ug1k_corpus,
         make_p6g_v3_config,
         make_stage1_specs_with_optional_heads,
@@ -566,12 +631,12 @@ def run_ug1k(
         "cold": _user_mean_voc_act(c_items, g_clip)[:, None],
     }
     for sg_tag, use_u in [("score_gate_cand", False), ("score_gate_user_cand", True)]:
-        # Positive-part or zero-centered gating on z-scored solo score: gate * z_voc
+        # Audit #5 P0-2: Apply gating strictly to positive vocal score contribution (no instrumental promotion)
         gated_s = {}
         for split_k, mat in sc_solo_orth.items():
-            z_m = zscore_rows(mat)
-            mult = (u_g_map[split_k] * g_clip[None, :]) if use_u else g_clip[None, :]
-            gated_s[split_k] = (z_m * mult).astype(np.float32)
+            gated_s[split_k] = apply_vocal_score_gate(
+                mat, g_clip, user_g=(u_g_map[split_k] if use_u else None)
+            )
         best_w, best_vn = 0.0, -1.0
         for w in [0.0, 0.05, 0.10, 0.15, 0.20, 0.25, 0.30]:
             vn = _val_ndcg((1.0 - w) * zscore_rows(sc_pa_base["val"]) + w * gated_s["val"])
@@ -909,15 +974,24 @@ def run_ug1k(
         held_mask_ug[list(held_r6_ug)] = True
 
         def _fit_ug_r6_gate(emb_in: np.ndarray) -> np.ndarray:
-            return fit_external_taste_precision(emb_in, ext_w2_npz, exclude_track_ids=held_r6_ug, max_users=20000, seed=seed + 10)
+            # Audit #5 P0-3: Audit the vocal orthogonalization pipeline directly on ~held_mask_ug
+            voc_o, _ = _orthogonalize_residual(
+                emb_in, X_base_concat, ridge_lam=100.0, allow_mask=~held_mask_ug
+            )
+            return voc_o
 
+        placebo_ndcg = (
+            float(s2_results["622b_S2w2_base"]["cold_ndcg@20"])
+            if "622b_S2w2_base" in s2_results
+            else float(np.mean(null_ndcgs))
+        )
         gates = run_hard_gates(
-            zero_leakage={"fit_fn": _fit_ug_r6_gate, "clean_data": views["mu_s"], "held_mask": held_mask_ug},
+            zero_leakage={"fit_fn": _fit_ug_r6_gate, "clean_data": v_views["vocal_raw"]["emb"], "held_mask": held_mask_ug},
             depth_variance={"scores": s2_sc["cold"], "track_artist_id": arts, "unseen_masks": test_pools, "max_ratio": 1.05, "fallback_to_max_depth": True},
             placebo_and_null={
                 "candidate_score": float(r_s2["cold_ndcg@20"]),
                 "baseline_score": float(np.mean(null_ndcgs)),
-                "placebo_score": float(pa_results["622b_PA_base"]["cold_ndcg@20"]),
+                "placebo_score": placebo_ndcg,
                 "null_scores": null_ndcgs,
             },
             neural_health={"model": strm_ug, "max_dead_grad_frac": 0.05},

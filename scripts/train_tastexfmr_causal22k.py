@@ -1006,6 +1006,57 @@ def _save_ckpt(
     tmp.replace(path)
 
 
+def build_causal22k_model_config(
+    *,
+    preset: str,
+    wave0_aspect6: bool,
+    cf_dim: int,
+    cf_dropout_prob: float,
+    global_acoustic_dim: int,
+    acoustic_mrl_dim: int,
+    dropout: float,
+    use_parattt_hybrid: bool,
+    use_final_block_branch: bool,
+    use_crucible_head: bool = False,
+) -> TasteXfmrConfig:
+    """Build TasteXfmrConfig for causal22k training (both Wave-0 aspect6 and v22 paths)."""
+    common = dict(
+        include_cf=True,
+        cf_dim=int(cf_dim),
+        cf_dropout_prob=float(cf_dropout_prob),
+        global_acoustic_dim=int(global_acoustic_dim),
+        acoustic_mrl_dim=int(acoustic_mrl_dim),
+        dropout=float(dropout),
+        use_parattt_hybrid=bool(use_parattt_hybrid),
+        use_final_block_branch=bool(use_final_block_branch),
+        use_crucible_head=bool(use_crucible_head),
+    )
+    if bool(wave0_aspect6):
+        if int(global_acoustic_dim) == 2496:
+            common["clap2_l_dim"] = 0
+        return TasteXfmrConfig.wave0_aspect6(preset, **common)
+    return TasteXfmrConfig.with_v22_heads(preset, **common)
+
+
+def fit_and_sync_catalog_mean(
+    model: UserTasteTransformer,
+    ema: ModelEMA,
+    fit_cat_audio: TrackAudioFeatures,
+    *,
+    best_state: dict[str, torch.Tensor] | None = None,
+    batch_size: int = 512,
+) -> torch.Tensor | None:
+    """Fit catalog_mean on EMA-applied model and sync it into ema.shadow and best_state."""
+    if not getattr(model.cfg, "use_catalog_mean_center", False) or model.catalog_mean is None:
+        return None
+    fitted = model.fit_catalog_mean(fit_cat_audio, batch_size=int(batch_size))
+    if "catalog_mean" in ema.shadow:
+        ema.shadow["catalog_mean"].copy_(model.catalog_mean.detach().to(dtype=ema.shadow["catalog_mean"].dtype, device=ema.shadow["catalog_mean"].device))
+    if best_state is not None and "catalog_mean" in best_state:
+        best_state["catalog_mean"] = model.catalog_mean.detach().to(dtype=best_state["catalog_mean"].dtype).cpu().clone()
+    return fitted
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Train TasteXfmr causal22k (hist_len=256) on local 8060S.")
     ap.add_argument("--shards-dir", default="outputs/step1_causal22k/shards")
@@ -1096,32 +1147,18 @@ def main() -> int:
     print(f"[causal22k] dataset ready: {ds.summary}", flush=True)
 
     # 3. Build model + EMA + optimizer
-    if bool(args.wave0_aspect6):
-        mcfg = TasteXfmrConfig.wave0_aspect6(
-            args.preset,
-            include_cf=True,
-            cf_dim=int(cat_info["cf_dim"]),
-            cf_dropout_prob=float(args.cf_dropout),
-            global_acoustic_dim=int(cat_info["global_acoustic_dim"]),
-            acoustic_mrl_dim=int(cat_info["acoustic_mrl_dim"]),
-            dropout=float(args.dropout),
-            use_parattt_hybrid=bool(args.parattt_hybrid),
-            use_final_block_branch=bool(args.final_block_branch),
-            use_crucible_head=False,
-        )
-    else:
-        mcfg = TasteXfmrConfig.with_v22_heads(
-            args.preset,
-            include_cf=True,
-            cf_dim=int(cat_info["cf_dim"]),
-            cf_dropout_prob=float(args.cf_dropout),
-            global_acoustic_dim=int(cat_info["global_acoustic_dim"]),
-            acoustic_mrl_dim=int(cat_info["acoustic_mrl_dim"]),
-            dropout=float(args.dropout),
-            use_parattt_hybrid=bool(args.parattt_hybrid),
-            use_final_block_branch=bool(args.final_block_branch),
-            use_crucible_head=False,
-        )
+    mcfg = build_causal22k_model_config(
+        preset=args.preset,
+        wave0_aspect6=bool(args.wave0_aspect6),
+        cf_dim=int(cat_info["cf_dim"]),
+        cf_dropout_prob=float(args.cf_dropout),
+        global_acoustic_dim=int(cat_info["global_acoustic_dim"]),
+        acoustic_mrl_dim=int(cat_info["acoustic_mrl_dim"]),
+        dropout=float(args.dropout),
+        use_parattt_hybrid=bool(args.parattt_hybrid),
+        use_final_block_branch=bool(args.final_block_branch),
+        use_crucible_head=False,
+    )
     model = UserTasteTransformer(mcfg).to(device=device)
     model.assert_no_item_id_tables()
     n_params = sum(p.numel() for p in model.parameters())
@@ -1307,11 +1344,11 @@ def main() -> int:
     total_wall_s = time.perf_counter() - t_start
     ema.apply_to(model)
     if getattr(model.cfg, "use_catalog_mean_center", False) and model.catalog_mean is not None:
-        # P1-3: Fit catalog_mean strictly on train catalog tracks before saving checkpoint!
+        # P1-3: Fit catalog_mean strictly on train catalog tracks and sync into EMA shadow & best_state!
         n_fit_cat = min(int(cat_info["n_tracks"]), 8192)
         fit_ids = torch.arange(n_fit_cat, device=device, dtype=torch.long)
         fit_cat_audio = _gather_audio_device(catalog, fit_ids, dtype=torch.float32)
-        model.fit_catalog_mean(fit_cat_audio, batch_size=512)
+        fit_and_sync_catalog_mean(model, ema, fit_cat_audio, best_state=best_state, batch_size=512)
     final_s1 = evaluate_micro_val(model, catalog, ds, device, batch_size=64, zero_cf=False)
     final_pa = evaluate_micro_val(model, catalog, ds, device, batch_size=64, zero_cf=True)
     mut = evaluate_micro_val(model, catalog, ds, device, batch_size=64, zero_cf=False, noise_mutant=True)

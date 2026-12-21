@@ -348,6 +348,7 @@ class TasteXfmrConfig:
     island_ema_decay: float = 0.25
     island_dormant_mask: bool = True
     use_catalog_mean_center: bool = True
+    use_crucible_head: bool = True
 
     # Opt-in ParaTTT hybrid sequence layers (default-off => exact legacy parity)
     use_parattt_hybrid: bool = False
@@ -2629,7 +2630,7 @@ class UserTasteTransformer(nn.Module):
             or c.use_causal_taste_islands
             or c.use_catalog_mean_center
         )
-        if self._has_crucible_primitives:
+        if self._has_crucible_primitives and bool(c.use_crucible_head):
             self.crucible_head: CrucibleSessionScoringHead | None = CrucibleSessionScoringHead(c)
         else:
             self.crucible_head = None

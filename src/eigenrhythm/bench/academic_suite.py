@@ -1226,17 +1226,34 @@ def _multilabel_auc_pr(
     scores: np.ndarray,
     labels: np.ndarray,
 ) -> dict[str, Any]:
-    """Compute macro/micro ROC-AUC and PR-AUC across multi-label binary targets."""
+    """Compute macro/micro ROC-AUC and PR-AUC across multi-label binary targets.
+
+    Audit #5 P1-9: Fail closed on any non-finite scores or non-finite/non-binary labels
+    (never silently cast `NaN` labels to `True`).
+    """
     sc = np.asarray(scores, dtype=np.float64)
-    yb = np.asarray(labels, dtype=bool)
+    if not np.all(np.isfinite(sc)):
+        raise ValueError("Non-finite score detected in _multilabel_auc_pr")
+    y_raw = np.asarray(labels)
+    if np.issubdtype(y_raw.dtype, np.floating):
+        if not np.all(np.isfinite(y_raw)):
+            raise ValueError("Non-finite label detected in _multilabel_auc_pr (NaN/Inf cannot be cast to bool)")
+        if not np.all((y_raw == 0.0) | (y_raw == 1.0)):
+            raise ValueError("Floating labels in _multilabel_auc_pr must be strictly binary {0.0, 1.0}")
+    elif not np.issubdtype(y_raw.dtype, np.bool_):
+        if not np.all((y_raw == 0) | (y_raw == 1)):
+            raise ValueError("Integer labels in _multilabel_auc_pr must be strictly binary {0, 1}")
+    yb = y_raw.astype(bool)
     n_tags = yb.shape[1]
     per_roc: list[float] = []
     per_pr: list[float] = []
+    valid_tag_indices: list[int] = []
     for j in range(n_tags):
         yj = yb[:, j]
         if yj.any() and (~yj).any():
             per_roc.append(float(fast_roc_auc(sc[:, j], yj)))
             per_pr.append(float(fast_pr_auc(sc[:, j], yj)))
+            valid_tag_indices.append(j)
     flat_y = yb.ravel()
     flat_s = sc.ravel()
     micro_roc = float(fast_roc_auc(flat_s, flat_y)) if flat_y.any() and (~flat_y).any() else 0.5
@@ -1248,6 +1265,7 @@ def _multilabel_auc_pr(
         "micro_pr_auc": micro_pr,
         "per_tag_roc_auc": per_roc,
         "per_tag_pr_auc": per_pr,
+        "valid_tag_indices": valid_tag_indices,
         "n_valid_tags": len(per_roc),
     }
 
@@ -1259,11 +1277,19 @@ def _bootstrap_multilabel_ci(
     n_boot: int = 200,
     seed: int = 42,
 ) -> dict[str, dict[str, float]]:
-    """Bootstrap 95% CI over test clips for macro ROC-AUC and macro PR-AUC."""
+    """Bootstrap 95% CI over test clips for macro ROC-AUC and macro PR-AUC.
+
+    Audit #5 P1-9: Holds the valid tag set fixed across all bootstrap resamples (imputing
+    degenerate all-0/all-1 tag resamples with the tag's full-sample point estimate) so
+    rare low-AP tags are never preferentially dropped to upward-bias `macro_pr_auc` CIs.
+    """
     sc = np.asarray(scores, dtype=np.float64)
+    base = _multilabel_auc_pr(sc, labels)
     yb = np.asarray(labels, dtype=bool)
-    base = _multilabel_auc_pr(sc, yb)
-    if n_boot <= 0 or len(sc) < 4:
+    valid_tags: list[int] = base["valid_tag_indices"]
+    base_rocs = np.asarray(base["per_tag_roc_auc"], dtype=np.float64)
+    base_prs = np.asarray(base["per_tag_pr_auc"], dtype=np.float64)
+    if n_boot <= 0 or len(sc) < 4 or not valid_tags:
         return {
             "macro_roc_auc": {"mean": round(base["macro_roc_auc"], 5), "ci_low": round(base["macro_roc_auc"], 5), "ci_high": round(base["macro_roc_auc"], 5)},
             "macro_pr_auc": {"mean": round(base["macro_pr_auc"], 5), "ci_low": round(base["macro_pr_auc"], 5), "ci_high": round(base["macro_pr_auc"], 5)},
@@ -1274,9 +1300,20 @@ def _bootstrap_multilabel_ci(
     prs = np.empty(int(n_boot), dtype=np.float64)
     for b in range(int(n_boot)):
         idx = rng.integers(0, n, size=n)
-        m = _multilabel_auc_pr(sc[idx], yb[idx])
-        rocs[b] = m["macro_roc_auc"]
-        prs[b] = m["macro_pr_auc"]
+        sc_b = sc[idx]
+        yb_b = yb[idx]
+        tag_r = np.empty(len(valid_tags), dtype=np.float64)
+        tag_p = np.empty(len(valid_tags), dtype=np.float64)
+        for ti, j in enumerate(valid_tags):
+            yj = yb_b[:, j]
+            if yj.any() and (~yj).any():
+                tag_r[ti] = float(fast_roc_auc(sc_b[:, j], yj))
+                tag_p[ti] = float(fast_pr_auc(sc_b[:, j], yj))
+            else:
+                tag_r[ti] = base_rocs[ti]
+                tag_p[ti] = base_prs[ti]
+        rocs[b] = float(np.mean(tag_r))
+        prs[b] = float(np.mean(tag_p))
     return {
         "macro_roc_auc": {
             "mean": round(base["macro_roc_auc"], 5),
@@ -2219,12 +2256,15 @@ def load_sealed_spotify_mpd_context(
     def _compute_split_views(users: list[dict[str, Any]], pools: list[np.ndarray]) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray]]:
         vt_map: dict[str, np.ndarray] = {}
         va_map: dict[str, np.ndarray] = {}
+        u_mask = np.zeros((len(users), len(arts)), dtype=bool)
+        for ui, pool in enumerate(pools):
+            u_mask[ui, pool] = True
         for vn, E in view_embs.items():
             raw_tr = _score_view_eb_ridge(E, users, score_emb=E, bg_gram=bg_grams[vn], lam=0.05)
             raw_ar = _score_view_eb_ridge(E, users, score_emb=view_loo_embs[vn], bg_gram=bg_grams[vn], lam=0.05)
             z_tr = _zscore_rows_on_unseen(raw_tr, pools)
             comb = combine_track_and_artist_coherence(
-                raw_tr, raw_ar, arts, beta=0.20, tau=0.0, variance_preserve=True
+                raw_tr, raw_ar, arts, beta=0.20, tau=0.0, variance_preserve=True, unseen_mask=u_mask
             )
             vt_map[vn] = z_tr
             va_map[vn] = _zscore_rows_on_unseen(comb, pools)

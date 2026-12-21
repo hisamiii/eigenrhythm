@@ -377,7 +377,7 @@ def encode_clap2_l_batch(
         k: v.to(device, non_blocking=(device.type == "cuda")) if isinstance(v, torch.Tensor) else v
         for k, v in batch_cpu.items()
     }
-    if amp_dtype is not None and device.type in ("cuda", "xla"):
+    if amp_dtype is not None and device.type in ("cuda", "xla", "tpu"):
         with torch.amp.autocast(device.type, dtype=amp_dtype):
             out = model.encode_audio(batch, normalize=True)
     else:

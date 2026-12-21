@@ -74,6 +74,9 @@ def build_adamw_param_groups(
         "tap_gates",
         "fusion_gamma",
         "acoustic_cf_res_gate",
+        "emb",
+        "queries",
+        "prototypes",
     )
 
     for name, p in model.named_parameters():

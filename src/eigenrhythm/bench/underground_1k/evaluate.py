@@ -363,9 +363,18 @@ def load_ug1k_corpus(bench_dir: Path, *, r6_seed: int = 7) -> dict:
             cat_meta[idx] = dict(r)
     assert all(m is not None for m in cat_meta), "catalog metadata mismatch with keys.json"
 
+    from eigenrhythm.bench.fast_eval import canonicalize_entity_artist_ids
+
     uniq_artists = sorted({m["norm_artist"] for m in cat_meta})
     art_to_id = {a: i for i, a in enumerate(uniq_artists)}
-    track_artist_id = np.array([art_to_id[m["norm_artist"]] for m in cat_meta], dtype=np.int64)
+    raw_track_artist_id = np.array([art_to_id[m["norm_artist"]] for m in cat_meta], dtype=np.int64)
+    # Audit #5 P1-6: Canonicalize duplicate artist aliases via SPA-filtered MBID/Deezer union-find
+    track_artist_id, _ = canonicalize_entity_artist_ids(
+        raw_track_artist_id,
+        norm_artists=[m["norm_artist"] or "" for m in cat_meta],
+        artist_mbids=[m.get("artist_mbid") or "" for m in cat_meta],
+        deezer_artist_ids=[m.get("deezer_artist_id") for m in cat_meta],
+    )
 
     genre_to_id = {g: i for i, g in enumerate(MACRO_GENRES)}
     track_genre_id = np.array([genre_to_id[m["macro_genre"]] for m in cat_meta], dtype=np.int64)
@@ -985,7 +994,7 @@ def evaluate_ug1k_model_multi_cap(
             c_gen_dist = corpus.get("c_user_genre_dists", corpus["user_genre_dists"])[ui]
 
             for cap in caps:
-                if is_sparse_api:
+                if is_sparse_api and (cap is None or int(cap) <= 0):
                     top_c = top_c_sparse
                     top_lt_c = top_lt_sparse
                 else:
@@ -1009,7 +1018,7 @@ def evaluate_ug1k_model_multi_cap(
                 for tier_name, t_tgts, sorted_cand_t, auc_t in tier_precomp:
                     top_tier = (
                         top_tier_sparse[tier_name]
-                        if is_sparse_api
+                        if (is_sparse_api and (cap is None or int(cap) <= 0))
                         else capped_top_k_from_sorted(sorted_cand_t, arts, top_k=50, max_per_artist=cap)
                     )
                     tier_metrics_cap.append((tier_name, extended_rank_metrics(top_tier, t_tgts), auc_t))
@@ -1074,9 +1083,12 @@ def evaluate_ug1k_model_multi_cap(
                 top_r_tiebreak = rank_subset_tiebreak(sc_r, r6_pool, top_k=100, seed=seed + ui * 31)
 
             for cap in caps:
-                if is_sparse_api or cap is None:
-                    assert top_r_tiebreak is not None
-                    top_r = top_r_tiebreak
+                if cap is None or int(cap) <= 0:
+                    if is_sparse_api:
+                        assert top_r_tiebreak is not None
+                        top_r = top_r_tiebreak
+                    else:
+                        top_r = capped_top_k_from_sorted(sorted_r6, arts, top_k=100, max_per_artist=cap)
                 else:
                     top_r = capped_top_k_from_sorted(sorted_r6, arts, top_k=100, max_per_artist=cap)
                 rm_r = extended_rank_metrics(top_r, corpus["r6_test_tracks"][ui])

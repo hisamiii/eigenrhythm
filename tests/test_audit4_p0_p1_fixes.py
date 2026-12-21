@@ -768,3 +768,72 @@ def test_p1_9_audio_dsp_and_textnorm_mutants():
     assert norm_artist("BICIØ") == "bicio"
     assert norm_artist("Lars Strøm") == "lars strom"
     assert norm_artist("Łïnx Łïnüx") == "linx linux"
+
+
+# ---------------------------------------------------------------------------
+# Audit #4 Gate Blockers: use_crucible_head factory kwarg & catalog_mean EMA/best_state sync
+# ---------------------------------------------------------------------------
+
+
+def test_audit4_gate_blocker_1_use_crucible_head_factories_and_builder():
+    from eigenrhythm.taste_xfmr.model import TasteXfmrConfig, UserTasteTransformer
+
+    mod = _load_script_module("scripts/train_tastexfmr_causal22k.py", "train_causal22k_gate1")
+
+    for w0 in (False, True):
+        mcfg = mod.build_causal22k_model_config(
+            preset="tiny",
+            wave0_aspect6=w0,
+            cf_dim=32,
+            cf_dropout_prob=0.25,
+            global_acoustic_dim=2496 if w0 else 1536,
+            acoustic_mrl_dim=64,
+            dropout=0.1,
+            use_parattt_hybrid=False,
+            use_final_block_branch=False,
+            use_crucible_head=False,
+        )
+        assert mcfg.use_crucible_head is False
+        m = UserTasteTransformer(mcfg)
+        assert m.crucible_head is None
+
+    # Legacy default preserves crucible_head is not None
+    mcfg_legacy = TasteXfmrConfig.with_v22_heads("tiny", include_cf=True, cf_dim=32)
+    assert mcfg_legacy.use_crucible_head is True
+    assert UserTasteTransformer(mcfg_legacy).crucible_head is not None
+
+
+def test_audit4_gate_blocker_2_catalog_mean_synced_to_ema_and_best_and_final_state():
+    from eigenrhythm.taste_xfmr.model import TasteXfmrConfig, TrackAudioFeatures, UserTasteTransformer
+
+    mod = _load_script_module("scripts/train_tastexfmr_causal22k.py", "train_causal22k_gate2")
+    torch.manual_seed(13)
+    mcfg = TasteXfmrConfig.tiny(
+        cf_dim=0,
+        use_catalog_mean_center=True,
+        use_crucible_head=False,
+    )
+    model = UserTasteTransformer(mcfg)
+    ema = mod.ModelEMA(model, decay=0.99)
+    best_state = ema.cpu_state_dict(model)
+    assert torch.all(best_state["catalog_mean"] == 0.0)
+
+    B = 8
+    cat_audio = TrackAudioFeatures(
+        stream_compact=torch.randn(B, mcfg.n_streams, mcfg.temporal_k, mcfg.compact_dim),
+        trajectory=torch.randn(B, mcfg.trajectory_dim),
+        dynamics_16=torch.randn(B, mcfg.dynamics_dim),
+        stem_active=torch.ones(B, mcfg.temporal_k, mcfg.n_stems_gate),
+    )
+    ema.apply_to(model)
+    fitted = mod.fit_and_sync_catalog_mean(model, ema, cat_audio, best_state=best_state, batch_size=4)
+    assert fitted is not None
+    expected = model.catalog_mean.detach().cpu().clone()
+    final_state = ema.cpu_state_dict(model)
+    ema.restore(model)
+
+    assert float(expected.abs().max().item()) > 1e-4
+    assert torch.allclose(final_state["catalog_mean"], expected, atol=1e-6)
+    assert torch.allclose(best_state["catalog_mean"], expected, atol=1e-6)
+    assert torch.allclose(ema.shadow["catalog_mean"].cpu(), expected, atol=1e-6)
+

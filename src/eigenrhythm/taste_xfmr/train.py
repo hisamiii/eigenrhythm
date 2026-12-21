@@ -2129,10 +2129,12 @@ def build_taste_optimizer_param_groups(
     raw = getattr(model, "_orig_mod", model)
     decay_params: list[torch.nn.Parameter] = []
     no_decay_params: list[torch.nn.Parameter] = []
+    no_decay_tokens = ("bias", "norm", "emb", "queries", "prototypes")
     for name, param in raw.named_parameters():
         if not param.requires_grad:
             continue
-        if param.ndim < 2 or name.endswith(".bias") or name == "bias":
+        lname = name.lower()
+        if param.ndim < 2 or any(tok in lname for tok in no_decay_tokens):
             no_decay_params.append(param)
         else:
             decay_params.append(param)

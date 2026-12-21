@@ -9001,6 +9001,15 @@ def run_production_training(
                 batch_sampler=s1_batch_sampler,
                 collate_fn=collate_stage1_paired_chunks if use_paired_chunks else None,
             )
+            if s1_batch_sampler is None and getattr(s1_loader, "generator", None) is not None:
+                _gen_st = resume_extra_s1.get("s1_loader_gen_state")
+                if _gen_st is not None:
+                    s1_loader.generator.set_state(_gen_st.cpu().to(dtype=torch.uint8))
+            init_s1_loader_gen_state = (
+                s1_loader.generator.get_state().clone()
+                if (s1_batch_sampler is None and getattr(s1_loader, "generator", None) is not None)
+                else None
+            )
             s1_trainable_params = [
                 p
                 for n, p in model.named_parameters()
@@ -9454,6 +9463,12 @@ def run_production_training(
                 s1_prefetch.close()
                 if s1_batch_sampler is not None and pre_pf_sampler_state is not None:
                     s1_batch_sampler.load_state_dict(pre_pf_sampler_state)
+                elif (
+                    s1_batch_sampler is None
+                    and init_s1_loader_gen_state is not None
+                    and getattr(s1_loader, "generator", None) is not None
+                ):
+                    s1_loader.generator.set_state(init_s1_loader_gen_state.clone())
                 random.setstate(pre_pf_py_rng)
                 np.random.set_state(pre_pf_np_rng)
                 s1_prefetch = AsyncCUDAPrefetcher(
@@ -9585,6 +9600,8 @@ def run_production_training(
                             ckpt_extra["s1_batch_sampler_state"] = (
                                 s1_prefetch.last_yielded_sampler_state_dict() or s1_batch_sampler.state_dict()
                             )
+                        elif getattr(s1_loader, "generator", None) is not None:
+                            ckpt_extra["s1_loader_gen_state"] = s1_loader.generator.get_state().clone()
                         if ram_slab_pool is not None:
                             ckpt_extra["ram_slab_rotations"] = int(ram_slab_pool.rotations_completed)
                         if s1_post_bwd_step is not None:
