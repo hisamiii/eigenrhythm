@@ -950,6 +950,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--cf-koleo-eps", type=float, default=1e-4)
     p.add_argument("--cf-var-weight", type=float, default=0.0)
     p.add_argument("--cf-var-gamma", type=float, default=1.0)
+    p.add_argument(
+        "--head-mean-norm-weight",
+        type=float,
+        default=0.0,
+        help="Per-head anti-cone penalty weight on ||mean(unit(z_head))||^2 across mulan/clap2/mert/clap2_l.",
+    )
     p.add_argument("--encoder-ema-decay", type=float, default=0.999)
     p.add_argument("--tastexfmr-ema-decay", type=float, default=0.999)
     p.add_argument("--use-encoder-ema", dest="use_encoder_ema", action="store_true", default=True)
@@ -1241,6 +1247,7 @@ def run_cotrain(args: argparse.Namespace) -> dict[str, Any]:
             cf_koleo_eps=float(args.cf_koleo_eps),
             cf_var_weight=float(args.cf_var_weight),
             cf_var_gamma=float(args.cf_var_gamma),
+            head_mean_norm_weight=float(args.head_mean_norm_weight),
             encoder_ema_decay=float(args.encoder_ema_decay),
             tastexfmr_ema_decay=float(args.tastexfmr_ema_decay),
             use_bf16=eff_bf16,
@@ -1311,7 +1318,7 @@ def run_cotrain(args: argparse.Namespace) -> dict[str, Any]:
             "GradCache startup | preset=%s | device=%s bf16=%s tf32=%s attn=%s compile=%s prefix_cache=%s (%s) | "
             "hist_len=%d B=%d C=%d u_static=%d micro_bs=%d | "
             "steps=%d warmup=%d enc_lr=%.2e taste_lr=%.2e | anchor_w=%.3f (include_cf=%s) | "
-            "c2l=%.2f vic_cov=%.2f vic_var=%.2f cf_kol=%.2f cf_var=%.2f | hf_push=%s | est_peak_vram=%.2f GiB",
+            "c2l=%.2f vic_cov=%.2f vic_var=%.2f cf_kol=%.2f cf_var=%.2f mu_w=%.2f | hf_push=%s | est_peak_vram=%.2f GiB",
             str(args.preset or "custom"),
             str(dev),
             eff_bf16,
@@ -1336,6 +1343,7 @@ def run_cotrain(args: argparse.Namespace) -> dict[str, Any]:
             float(cotrain_cfg.cross_head_vicreg_var_weight),
             float(cotrain_cfg.cf_koleo_weight),
             float(cotrain_cfg.cf_var_weight),
+            float(cotrain_cfg.head_mean_norm_weight),
             "enabled" if hf_push_enabled else "disabled",
             float(vram_est["est_peak_vram_gib"]),
         )
@@ -1606,10 +1614,18 @@ def run_cotrain(args: argparse.Namespace) -> dict[str, Any]:
 
                 if is_log:
                     elapsed = max(time.perf_counter() - t_start, 1e-6)
+                    mu_map = m.get("head_mu_norms") or {}
+                    mu_str = (
+                        " | ||mu||=("
+                        + " ".join(f"{k.replace('_emb', '')}={float(v):.4f}" for k, v in mu_map.items())
+                        + ")"
+                        if mu_map
+                        else ""
+                    )
                     log.info(
                         "step=%d/%d | loss_total=%.4f (taste=%.4f, anc=%.4f, c2l=%.4f, vic_cov=%.4f, "
-                        "vic_var=%.4f, cf_kol=%.4f, cf_var=%.4f) | "
-                        "lr=(enc=%.2e, taste=%.2e) | gnorm=(enc=%.3f, taste=%.3f) | U=%d/%d (ovf=%d) | %.2f steps/s",
+                        "vic_var=%.4f, cf_kol=%.4f, cf_var=%.4f, mu=%.4f) | "
+                        "lr=(enc=%.2e, taste=%.2e) | gnorm=(enc=%.3f, taste=%.3f) | U=%d/%d (ovf=%d)%s | %.2f steps/s",
                         step_idx,
                         total_steps,
                         m["loss_total"],
@@ -1620,6 +1636,7 @@ def run_cotrain(args: argparse.Namespace) -> dict[str, Any]:
                         m["loss_vicreg_var"],
                         m["loss_cf_koleo"],
                         m["loss_cf_var"],
+                        m.get("loss_head_mean_norm", 0.0),
                         m.get("encoder_lr", 0.0),
                         m.get("tastexfmr_lr", 0.0),
                         m["enc_grad_norm"],
@@ -1627,6 +1644,7 @@ def run_cotrain(args: argparse.Namespace) -> dict[str, Any]:
                         m["n_unique_cached"],
                         cotrain_cfg.u_static,
                         m["n_overflow_tracks"],
+                        mu_str,
                         step_idx / elapsed,
                     )
         finally:

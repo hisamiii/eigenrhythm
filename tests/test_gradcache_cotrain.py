@@ -2456,3 +2456,158 @@ def test_estimate_gradcache_peak_vram_seq_len_scaling_and_auto_prefix_budgets(
     assert ok_l4, f"Expected L4 auto-enable, got {info_l4}"
     assert ok_a100, f"Expected A100 auto-enable, got {info_a100}"
     assert not ok_tiny, f"Expected 2 GiB auto-disable, got {info_tiny}"
+
+
+# ---------------------------------------------------------------------------
+# 14. Per-Head Anti-Cone Mean-Norm Guard & Periodic ||mu|| Logging (#622c/#622d)
+# ---------------------------------------------------------------------------
+
+
+def test_compute_head_mean_norm_loss_isotropic_collapsed_and_pad_mutant() -> None:
+    """Anti-cone penalty is 0 on antipodal zero-mean, 1 on collapsed cone, and blind to padded rows."""
+    import torch.nn.functional as F
+
+    from eigenrhythm.taste_xfmr.gradcache_cotrain import compute_head_mean_norm_loss
+
+    torch.manual_seed(7)
+    d = 16
+    half = F.normalize(torch.randn(8, d), dim=-1)
+    antipodal = torch.cat([half, -half], dim=0)  # exact zero mean on valid rows
+    pad_garbage = torch.full((4, d), 9999.0)  # collapsed huge values on padded rows
+    z_iso = torch.cat([antipodal, pad_garbage], dim=0).detach().requires_grad_(True)
+    vm = torch.tensor([True] * 16 + [False] * 4)
+
+    loss_iso, mu_iso = compute_head_mean_norm_loss({"mulan_emb": z_iso}, vm)
+    assert float(loss_iso.item()) == pytest.approx(0.0, abs=1e-6)
+    assert float(mu_iso["mulan_emb"].item()) < 1e-4
+
+    # Collapsed cone on valid rows -> loss == 1.0, mu_norm == 1.0, padded rows get exact 0 grad
+    v0 = F.normalize(torch.ones(1, d), dim=-1)
+    z_cone = torch.cat([v0.expand(16, d) + 1e-3 * torch.randn(16, d), pad_garbage], dim=0).detach().requires_grad_(True)
+    loss_cone, mu_cone = compute_head_mean_norm_loss({"mulan_emb": z_cone, "clap2_l_emb": z_cone}, vm)
+    assert float(loss_cone.item()) > 0.99
+    assert float(mu_cone["mulan_emb"].item()) > 0.995
+    assert float(mu_cone["clap2_l_emb"].item()) > 0.995
+    loss_cone.backward()
+    assert z_cone.grad is not None
+    assert torch.isfinite(z_cone.grad).all()
+    assert float(z_cone.grad[16:].abs().max().item()) == 0.0
+
+    # Degenerate < 2 valid tracks returns exact 0.0
+    vm_one = torch.zeros(20, dtype=torch.bool)
+    vm_one[0] = True
+    loss_one, mu_one = compute_head_mean_norm_loss({"mulan_emb": z_cone.detach()}, vm_one)
+    assert float(loss_one.item()) == 0.0
+    assert float(mu_one["mulan_emb"].item()) == 0.0
+
+
+def test_head_mean_norm_guard_reduces_cone_and_respects_zero_weight() -> None:
+    """Gradient step with head_mean_norm_weight > 0 strictly lowers ||mu||; weight=0 is exact no-op."""
+    import torch.nn.functional as F
+
+    from eigenrhythm.taste_xfmr.gradcache_cotrain import (
+        compute_gradcache_aux_losses,
+        compute_head_mean_norm_loss,
+    )
+
+    torch.manual_seed(11)
+    vm = torch.ones(32, dtype=torch.bool)
+    base_dir = F.normalize(torch.ones(1, 16), dim=-1)
+    z_init = (base_dir + 0.15 * torch.randn(32, 16)).detach()
+
+    # Zero-weight check: exact 0.0 loss and no grad
+    z0 = z_init.clone().requires_grad_(True)
+    cfg0 = GradCacheCoTrainConfig(u_static=32, micro_bs=16, head_mean_norm_weight=0.0)
+    out0 = compute_gradcache_aux_losses(
+        {"global_acoustic": torch.cat([z0, z0, z0], dim=-1), "clap2_l_emb": z0},
+        vm,
+        global_head_order=("mulan_emb", "clap2_emb", "mert_emb"),
+        global_head_dims=(16, 16, 16),
+        cfg=cfg0,
+    )
+    assert float(out0["head_mean_norm"].item()) == 0.0
+    assert float(out0["weighted_total"].item()) == 0.0
+
+    # Positive-weight descent check: ||mu|| strictly decreases
+    z_opt = z_init.clone().requires_grad_(True)
+    _, mu_before = compute_head_mean_norm_loss({"mulan_emb": z_opt.detach()}, vm)
+    cfg_pos = GradCacheCoTrainConfig(u_static=32, micro_bs=16, head_mean_norm_weight=0.5)
+    out_pos = compute_gradcache_aux_losses(
+        {"global_acoustic": torch.cat([z_opt, z_opt.detach(), z_opt.detach()], dim=-1), "clap2_l_emb": z_opt.detach()},
+        vm,
+        global_head_order=("mulan_emb", "clap2_emb", "mert_emb"),
+        global_head_dims=(16, 16, 16),
+        cfg=cfg_pos,
+    )
+    assert float(out_pos["head_mean_norm"].item()) > 0.5
+    assert float(out_pos["weighted_total"].item()) == pytest.approx(0.5 * float(out_pos["head_mean_norm"].item()), rel=1e-5)
+    out_pos["weighted_total"].backward()
+    assert z_opt.grad is not None and float(z_opt.grad.norm().item()) > 0.0
+    with torch.no_grad():
+        z_after = z_opt - 5.0 * z_opt.grad
+    _, mu_after = compute_head_mean_norm_loss({"mulan_emb": z_after}, vm)
+    assert float(mu_after["mulan_emb"].item()) < float(mu_before["mulan_emb"].item()) - 1e-3
+
+
+def test_622c_622d_presets_cli_and_train_step_head_mu_logging() -> None:
+    """622c/622d wire anti-cone defaults, CLI overrides work, and train_step logs periodic head_mu_norms."""
+    import importlib.util
+
+    from eigenrhythm.taste_xfmr.gradcache_cotrain import GRADCACHE_COTRAIN_PRESETS
+
+    assert GRADCACHE_COTRAIN_PRESETS["622c"]["head_mean_norm_weight"] == 0.50
+    p622d = GRADCACHE_COTRAIN_PRESETS["622d"]
+    assert p622d["head_mean_norm_weight"] == 0.50
+    assert p622d["anchor_weight"] == 1.50
+    assert p622d["steps"] == 800
+    assert p622d["k_causal"] == 24
+    assert p622d["wave0_aspect6"] is True
+
+    script_path = Path(__file__).resolve().parents[1] / "scripts" / "train_gradcache_cotrain.py"
+    spec = importlib.util.spec_from_file_location("train_gradcache_cotrain_mod_mu", script_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+
+    base_argv = [
+        "--frontend-cache-dir", "/tmp/fe",
+        "--shard-dir", "/tmp/sh",
+        "--encoder-ckpt", "/tmp/enc.pt",
+        "--tastexfmr-ckpt", "/tmp/tx.pt",
+        "--output-dir", "/tmp/out",
+    ]
+    a_d = mod.parse_args(["--preset", "622d", *base_argv])
+    assert a_d.head_mean_norm_weight == pytest.approx(0.50)
+    assert a_d.anchor_weight == pytest.approx(1.50)
+    a_ov = mod.parse_args(["--preset", "622d", "--head-mean-norm-weight", "0.25", *base_argv])
+    assert a_ov.head_mean_norm_weight == pytest.approx(0.25)
+
+    with pytest.raises(ValueError, match="head_mean_norm_weight"):
+        GradCacheCoTrainConfig(u_static=16, micro_bs=8, head_mean_norm_weight=-0.1)
+
+    n_items = 20
+    enc = _build_tiny_encoder_v2(seed=211, n_layers=3, dropout=0.0)
+    taste = _build_tiny_taste_model(seed=212, dropout=0.0, cf_dropout_prob=0.0)
+    feats, scales, aux = _make_u8_frontend_tensors(n_tracks=n_items, n_frames=48, seed=213)
+    fe_store = InMemoryFrontendStore(feats, aux, scales)
+    batch = _make_index_taste_batch(n_tracks=n_items, batch_size=2, hist_len=4, n_candidates=4, seed=214)
+    cfg = GradCacheCoTrainConfig(
+        u_static=20,
+        micro_bs=4,
+        encoder_unfreeze_blocks=1,
+        anchor_weight=0.0,
+        head_mean_norm_weight=0.50,
+        use_bf16=False,
+        use_compile=False,
+        total_steps=5,
+        warmup_steps=1,
+    )
+    trainer = GradCacheCoTrainer(enc, taste, fe_store, cfg, device=torch.device("cpu"), use_ema=False)
+    m = trainer.step(batch, return_metrics=True)
+    assert m["loss_head_mean_norm"] > 0.0
+    assert m["loss_aux"] == pytest.approx(0.50 * m["loss_head_mean_norm"], rel=1e-5, abs=1e-6)
+    assert "head_mu_norms" in m and len(m["head_mu_norms"]) >= 3
+    for hname, val in m["head_mu_norms"].items():
+        assert 0.0 <= float(val) <= 1.0001, f"out-of-range ||mu|| for {hname}: {val}"
+

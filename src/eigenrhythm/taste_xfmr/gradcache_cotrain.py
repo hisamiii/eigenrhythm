@@ -108,6 +108,7 @@ GLOBAL_ACOUSTIC_HEAD_ORDER: tuple[str, ...] = (
     "mert_emb",
     "clap2_l_emb",
 )
+ANTI_CONE_HEAD_NAMES: tuple[str, ...] = GLOBAL_ACOUSTIC_HEAD_ORDER
 _GLOBAL_HEAD_DIM_ATTR: dict[str, str] = {
     "mulan_emb": "mulan_dim",
     "clap2_emb": "clap2_dim",
@@ -218,6 +219,39 @@ GRADCACHE_COTRAIN_PRESETS: dict[str, dict[str, Any]] = {
         "cross_head_vicreg_var_weight": 0.05,
         "cf_koleo_weight": 0.10,
         "cf_var_weight": 0.05,
+        "head_mean_norm_weight": 0.50,
+        "k_causal": 24,
+        "shared_cand_pool": True,
+        "moco_neg_k": 4096,
+        "cautious_wd": True,
+        "wave0_aspect6": True,
+        "n_aspects": 6,
+        "n_pos_prototypes": 24,
+        "use_v2_session_recency_emb": True,
+        "use_shards_v2": True,
+        "log_every": 20,
+        "ckpt_every": 200,
+        "no_hf_push": True,
+    },
+    "622d": {
+        "hist_len": 128,
+        "batch_size": 16,
+        "n_candidates": 64,
+        "u_static": 1920,
+        "micro_bs": 64,
+        "steps": 800,
+        "warmup_steps": 80,
+        "encoder_lr": 2.0e-5,
+        "tastexfmr_lr": 5e-5,
+        "anchor_weight": 1.50,
+        "anchor_include_cf": False,
+        "clap2_l_chunk_consistency_weight": 0.50,
+        "clap2_l_pair_k": 128,
+        "cross_head_vicreg_cov_weight": 0.005,
+        "cross_head_vicreg_var_weight": 0.05,
+        "cf_koleo_weight": 0.10,
+        "cf_var_weight": 0.05,
+        "head_mean_norm_weight": 0.50,
         "k_causal": 24,
         "shared_cand_pool": True,
         "moco_neg_k": 4096,
@@ -264,6 +298,7 @@ class GradCacheCoTrainConfig:
     cf_koleo_eps: float = 1e-4
     cf_var_weight: float = 0.0
     cf_var_gamma: float = 1.0
+    head_mean_norm_weight: float = 0.0
     encoder_ema_decay: float = 0.999
     tastexfmr_ema_decay: float = 0.999
     use_bf16: bool = True
@@ -312,6 +347,7 @@ class GradCacheCoTrainConfig:
             "cross_head_vicreg_var_weight",
             "cf_koleo_weight",
             "cf_var_weight",
+            "head_mean_norm_weight",
         ):
             if float(getattr(self, attr)) < 0.0:
                 raise ValueError(f"{attr} must be >= 0.0, got {getattr(self, attr)}")
@@ -2019,6 +2055,47 @@ def clap2_l_chunk_consistency_loss(
     return torch.where(has_any, num / denom, clap2_l_a.new_zeros((), dtype=torch.float32))
 
 
+def compute_head_mean_norm_loss(
+    heads: Mapping[str, torch.Tensor],
+    valid_mask: torch.Tensor,
+    *,
+    head_names: Sequence[str] = ANTI_CONE_HEAD_NAMES,
+) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+    """Per-head anti-cone mean-norm penalty `mean_h ||mean_{i in valid} unit(z_h[i])||^2`.
+
+    Explicitly penalizes global mean-vector drift (cone collapse) independently of
+    `cross_head_vicreg_cov_weight`. Strictly zeroed on padded rows (`valid_mask=False`)
+    and returns `(0.0, {h: 0.0})` when fewer than 2 valid tracks are present.
+    """
+    ref = next(iter(heads.values())) if heads else valid_mask
+    zero = ref.new_zeros((), dtype=torch.float32)
+    vm = valid_mask.to(device=ref.device, dtype=torch.bool)
+    cnt = vm.float().sum()
+    has_pair = cnt >= 2.0
+    w = vm.float().unsqueeze(-1)
+    denom = cnt.clamp(min=1.0)
+
+    mu_norms: dict[str, torch.Tensor] = {}
+    sq_sum = zero
+    n_heads = 0
+    for hname in head_names:
+        if hname not in heads:
+            continue
+        z_f = heads[hname].float()
+        z_clean = torch.where(vm.unsqueeze(-1), z_f, torch.zeros_like(z_f))
+        z_unit = F.normalize(z_clean, dim=-1)
+        mu = (z_unit * w).sum(dim=0) / denom
+        mu_sq = torch.where(has_pair, mu.pow(2).sum(), zero)
+        mu_norm = torch.where(has_pair, torch.sqrt(mu_sq.clamp(min=0.0) + 1e-12), zero)
+        mu_norms[hname] = mu_norm
+        sq_sum = sq_sum + mu_sq
+        n_heads += 1
+
+    if n_heads == 0:
+        return zero, mu_norms
+    return sq_sum / float(n_heads), mu_norms
+
+
 def compute_gradcache_aux_losses(
     z_map: Mapping[str, torch.Tensor],
     valid_mask: torch.Tensor,
@@ -2056,6 +2133,7 @@ def compute_gradcache_aux_losses(
         "vicreg_var": zero,
         "cf_koleo": zero,
         "cf_var": zero,
+        "head_mean_norm": zero,
         "weighted_total": zero,
     }
 
@@ -2064,7 +2142,8 @@ def compute_gradcache_aux_losses(
     want_vic_var = float(cfg.cross_head_vicreg_var_weight) > 0.0
     want_cf_koleo = float(cfg.cf_koleo_weight) > 0.0
     want_cf_var = float(cfg.cf_var_weight) > 0.0
-    if not (want_c2l or want_vic_cov or want_vic_var or want_cf_koleo or want_cf_var):
+    want_head_mu = float(cfg.head_mean_norm_weight) > 0.0
+    if not (want_c2l or want_vic_cov or want_vic_var or want_cf_koleo or want_cf_var or want_head_mu):
         return out
 
     heads: dict[str, torch.Tensor] = {}
@@ -2138,6 +2217,12 @@ def compute_gradcache_aux_losses(
             l_cf_var = l_cf_var_raw * mb_scale
             out["cf_var"] = l_cf_var
             weighted = weighted + float(cfg.cf_var_weight) * l_cf_var
+
+    if want_head_mu and heads:
+        l_mu_raw, _ = compute_head_mean_norm_loss(heads, vm)
+        l_mu = l_mu_raw * mb_scale
+        out["head_mean_norm"] = l_mu
+        weighted = weighted + float(cfg.head_mean_norm_weight) * l_mu
 
     out["weighted_total"] = weighted
     return out
@@ -4039,6 +4124,7 @@ class GradCacheCoTrainer:
                 "cross_head_vicreg_var_weight",
                 "cf_koleo_weight",
                 "cf_var_weight",
+                "head_mean_norm_weight",
             )
         )
         c2l_pair_full: torch.Tensor | None = None
@@ -4169,7 +4255,7 @@ class GradCacheCoTrainer:
         loss_aux_t = loss_taste.detach().new_zeros(())
         aux_vals: dict[str, torch.Tensor] = {
             k: loss_taste.detach().new_zeros(())
-            for k in ("clap2_l_cons", "vicreg_cov", "vicreg_var", "cf_koleo", "cf_var")
+            for k in ("clap2_l_cons", "vicreg_cov", "vicreg_var", "cf_koleo", "cf_var", "head_mean_norm")
         }
         if has_aux_reg:
             z_leaf_map = dict(zip(self.active_fields, z_leaf_tuple, strict=True))
@@ -4486,6 +4572,7 @@ class GradCacheCoTrainer:
                 "_loss_vicreg_var_tensor": aux_vals["vicreg_var"].detach(),
                 "_loss_cf_koleo_tensor": aux_vals["cf_koleo"].detach(),
                 "_loss_cf_var_tensor": aux_vals["cf_var"].detach(),
+                "_loss_head_mean_norm_tensor": aux_vals["head_mean_norm"].detach(),
                 "_loss_total_tensor": (
                     loss_taste.detach() + anchor_w * loss_anchor_accum.detach() + loss_aux_t.detach()
                 ),
@@ -4514,6 +4601,7 @@ class GradCacheCoTrainer:
             "loss_vicreg_var": float(aux_vals["vicreg_var"].item()),
             "loss_cf_koleo": float(aux_vals["cf_koleo"].item()),
             "loss_cf_var": float(aux_vals["cf_var"].item()),
+            "loss_head_mean_norm": float(aux_vals["head_mean_norm"].item()),
             "loss_total": float(lt_val + anchor_w * la_val + laux_val),
             "enc_grad_norm": float(enc_grad_norm_t.item()),
             "taste_grad_norm": float(taste_grad_norm_t.item()),
@@ -4536,6 +4624,22 @@ class GradCacheCoTrainer:
                 else 0.0
             ),
         }
+        with torch.no_grad():
+            z_leaf_det = dict(zip(self.active_fields, z_leaf_tuple, strict=True))
+            det_heads: dict[str, torch.Tensor] = {}
+            if "global_acoustic" in z_leaf_det and self.global_head_order:
+                det_heads = split_global_acoustic_heads(
+                    z_leaf_det["global_acoustic"].detach(),
+                    self.global_head_order,
+                    self.global_head_dims,
+                )
+            if "clap2_l_emb" not in det_heads and "clap2_l_emb" in z_leaf_det:
+                det_heads["clap2_l_emb"] = z_leaf_det["clap2_l_emb"].detach()
+            if det_heads:
+                _, mu_norms_t = compute_head_mean_norm_loss(det_heads, valid_mask_dev)
+                out_metrics["head_mu_norms"] = {k: round(float(v.item()), 5) for k, v in mu_norms_t.items()}
+            else:
+                out_metrics["head_mu_norms"] = {}
         if sync_timings:
             out_metrics["stage_timings_ms"] = {
                 "h2d_ms": round(h2d_ms, 3),
