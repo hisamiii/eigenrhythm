@@ -46,6 +46,7 @@ from eigenrhythm.taste_xfmr.dpo import (
     mine_dpo_preference_indices,
 )
 from eigenrhythm.taste_xfmr.model import (
+    ASPECT_NAMES_6,
     AudioToTasteBridge,
     CausalDiffV2Attention,
     CrossDiffV2Attention,
@@ -53,6 +54,7 @@ from eigenrhythm.taste_xfmr.model import (
     ImplicitEngagement,
     ImplicitEngagementTokenizer,
     MaxSimScoringHead,
+    MultiAspectColBERTScoringHead,
     RawAudioSectionTokenizer,
     SkipVetoHead,
     TasteTransformerBlock,
@@ -177,6 +179,7 @@ def __getattr__(name: str):
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 __all__ = [
+    "ASPECT_NAMES_6",
     "CATALOG_NAME_TO_ID",
     "DEFAULT_P9_HF_CKPT_PREFIX",
     "ID_TO_CATALOG_NAME",
@@ -193,6 +196,7 @@ __all__ = [
     "InteractionEvent",
     "MaxSimScoringHead",
     "MemmapSequenceShardReader",
+    "MultiAspectColBERTScoringHead",
     "PackedTasteSequenceDataset",
     "PackerConfig",
     "RawAudioSectionTokenizer",

@@ -100,6 +100,7 @@ class Causal22kDataset:
         eval_n_neg: int = 255,
         max_val_users: int = 2048,
         seed: int = 2026,
+        load_v2_signals: bool = False,
     ) -> None:
         self.shards_dir = Path(shards_dir)
         self.n_catalog = int(n_catalog)
@@ -109,26 +110,80 @@ class Causal22kDataset:
         self.weight_cap = float(weight_cap)
         self.eval_n_neg = int(eval_n_neg)
         self.seed = int(seed)
+        self.load_v2_signals = bool(load_v2_signals)
 
         self.manifest = json.loads((self.shards_dir / "manifest.json").read_text(encoding="utf-8"))
-        audit = self.manifest.get("leakage_audit") or {}
-        if not bool(audit.get("zero_overlap_verified", False)):
+        schema = str(self.manifest.get("schema_version", ""))
+        audit = self.manifest.get("leakage_audit")
+        if isinstance(audit, dict) and audit:
+            if not bool(audit.get("zero_overlap_verified", False)):
+                raise RuntimeError("causal22k manifest leakage_audit.zero_overlap_verified != True")
+            if int(audit.get("final_test_user_overlap_train", -1)) != 0:
+                raise RuntimeError("final_test user overlap in train != 0")
+            if int(audit.get("final_test_unseen_artist_overlap_all_kept", -1)) != 0:
+                raise RuntimeError("final_test unseen artist overlap != 0")
+            if int(audit.get("blocked_track_overlap_all_kept", -1)) != 0:
+                raise RuntimeError("blocked track overlap != 0")
+        elif schema == "lb_causal22k_csr_v2":
+            v1_ref = self.manifest.get("v1_leakage_audit_ref") or {}
+            checks = self.manifest.get("checks") or {}
+            if not bool(v1_ref.get("zero_overlap_verified", False)):
+                raise RuntimeError("causal22k v2 manifest v1_leakage_audit_ref.zero_overlap_verified != True")
+            if int(v1_ref.get("final_test_user_overlap_train", -1)) != 0:
+                raise RuntimeError("causal22k v2 manifest final_test_user_overlap_train != 0")
+            if int(v1_ref.get("final_test_user_overlap_val", -1)) != 0:
+                raise RuntimeError("causal22k v2 manifest final_test_user_overlap_val != 0")
+            if checks.get("final_test_touched", True) is not False:
+                raise RuntimeError("causal22k v2 manifest checks.final_test_touched must be False")
+            chk_splits = checks.get("unique_user_splits")
+            if not isinstance(chk_splits, list) or not set(int(x) for x in chk_splits).issubset({0, 1}):
+                raise RuntimeError(f"causal22k v2 manifest has invalid unique_user_splits={chk_splits!r}")
+        else:
             raise RuntimeError("causal22k manifest leakage_audit.zero_overlap_verified != True")
-        if int(audit.get("final_test_user_overlap_train", -1)) != 0:
-            raise RuntimeError("final_test user overlap in train != 0")
-        if int(audit.get("final_test_unseen_artist_overlap_all_kept", -1)) != 0:
-            raise RuntimeError("final_test unseen artist overlap != 0")
-        if int(audit.get("blocked_track_overlap_all_kept", -1)) != 0:
-            raise RuntimeError("blocked track overlap != 0")
 
         self.u_ptr = np.load(self.shards_dir / "user_ptr.npy")
         self.u_split = np.load(self.shards_dir / "user_split.npy")
+        uniq_splits = set(np.unique(self.u_split).tolist())
+        if not uniq_splits.issubset({0, 1}):
+            raise RuntimeError(f"causal22k user_split contains forbidden split IDs: {sorted(uniq_splits)}")
         self.item_idx = np.load(self.shards_dir / "item_idx.npy")
         self.completion = np.load(self.shards_dir / "completion.npy").astype(np.float32)
         self.delta_prev = np.load(self.shards_dir / "delta_prev_sec.npy").astype(np.float32)
         self.session_boundary = np.load(self.shards_dir / "session_boundary.npy").astype(np.float32)
         self.artist_id = np.load(self.shards_dir / "artist_id.npy")
         self.timestamp = np.load(self.shards_dir / "timestamp.npy")
+
+        if self.load_v2_signals:
+            if schema != "lb_causal22k_csr_v2":
+                raise RuntimeError(
+                    f"load_v2_signals=True requires schema_version='lb_causal22k_csr_v2', got {schema!r}"
+                )
+            n_ev = int(self.item_idx.shape[0])
+            req_v2 = {
+                "same_session_30m": "same_session_30m",
+                "log_dt_prev": "log_dt_prev",
+                "rel_age_days": "rel_age_days",
+                "prev_is_skip_proxy": "prev_is_skip_proxy",
+                "causal_completion_v2": "causal_completion_v2",
+                "completion_v2": "completion_v2",
+                "is_skip_proxy": "is_skip_proxy",
+            }
+            for attr, fname in req_v2.items():
+                p = self.shards_dir / f"{fname}.npy"
+                if not p.is_file():
+                    raise FileNotFoundError(f"Missing required shards_4096_v2 array: {p}")
+                arr = np.load(p, mmap_mode="r")
+                if arr.shape != (n_ev,):
+                    raise ValueError(f"shards_4096_v2 array {fname}.npy shape {arr.shape} != ({n_ev},)")
+                setattr(self, attr, arr)
+        else:
+            self.same_session_30m = None
+            self.log_dt_prev = None
+            self.rel_age_days = None
+            self.prev_is_skip_proxy = None
+            self.causal_completion_v2 = None
+            self.completion_v2 = None
+            self.is_skip_proxy = None
 
         if int(self.item_idx.min()) < 0 or int(self.item_idx.max()) >= self.n_catalog:
             raise ValueError("item_idx out of catalog bounds")
@@ -272,6 +327,25 @@ class Causal22kDataset:
         h_mask = np.zeros((B, T), dtype=bool)
         h_art = np.full((B, T), -1, dtype=np.int64)
 
+        if self.load_v2_signals:
+            h_same30 = np.zeros((B, T), dtype=np.float32)
+            h_log_dt_prev = np.zeros((B, T), dtype=np.float32)
+            h_rel_age_days = np.zeros((B, T), dtype=np.float32)
+            h_prev_is_skip = np.zeros((B, T), dtype=np.float32)
+            h_causal_comp_v2 = np.zeros((B, T), dtype=np.float32)
+            h_comp_v2 = np.zeros((B, T), dtype=np.float32)
+            h_is_skip = np.zeros((B, T), dtype=np.float32)
+            h_ts = np.zeros((B, T), dtype=np.int64)
+        else:
+            h_same30 = None
+            h_log_dt_prev = None
+            h_rel_age_days = None
+            h_prev_is_skip = None
+            h_causal_comp_v2 = None
+            h_comp_v2 = None
+            h_is_skip = None
+            h_ts = None
+
         # Causal targets: (B, K) positions t in [min_pos, L-1] predicted from hist_ctx[b, t-1]
         c_pos = np.zeros((B, K), dtype=np.int64)
         c_item = np.zeros((B, K), dtype=np.int64)
@@ -295,6 +369,7 @@ class Causal22kDataset:
 
             # Fit at most T+1 events (so hist=seq[:L-1] <= T, targets in 1..L-1)
             max_ev = T + 1
+            off = 0
             if len(seq_i) > max_ev:
                 # 50% most recent window (recency parity), 50% random window across full history (unlocks all 20k+ artists!)
                 if rng.random() < 0.50:
@@ -318,6 +393,21 @@ class Causal22kDataset:
             # Recency relative to last history timestamp
             h_rec[i, :hist_l] = np.maximum(0.0, (seq_ts[hist_l - 1] - seq_ts[:hist_l]).astype(np.float32))
             h_mask[i, :hist_l] = True
+            if self.load_v2_signals:
+                v_s = s + off
+                v_e = v_s + hist_l
+                h_same30[i, :hist_l] = np.asarray(self.same_session_30m[v_s:v_e], dtype=np.float32)  # type: ignore[index]
+                h_log_dt_prev[i, :hist_l] = np.asarray(self.log_dt_prev[v_s:v_e], dtype=np.float32)  # type: ignore[index]
+                h_rel_age_days[i, :hist_l] = np.asarray(self.rel_age_days[v_s:v_e], dtype=np.float32)  # type: ignore[index]
+                h_prev_is_skip[i, :hist_l] = np.asarray(self.prev_is_skip_proxy[v_s:v_e], dtype=np.float32)  # type: ignore[index]
+                h_causal_comp_v2[i, :hist_l] = np.asarray(self.causal_completion_v2[v_s:v_e], dtype=np.float32)  # type: ignore[index]
+                h_comp_v2[i, :hist_l] = np.asarray(self.completion_v2[v_s:v_e], dtype=np.float32)  # type: ignore[index]
+                h_is_skip[i, :hist_l] = np.asarray(self.is_skip_proxy[v_s:v_e], dtype=np.float32)  # type: ignore[index]
+                if hist_l > 0:
+                    # Strictly forbid lookahead across window boundary at hist_l - 1.
+                    h_is_skip[i, hist_l - 1 :] = 0.0  # type: ignore[index]
+                    h_comp_v2[i, hist_l - 1] = h_causal_comp_v2[i, hist_l - 1]  # type: ignore[index]
+                h_ts[i, :hist_l] = np.asarray(seq_ts[:hist_l], dtype=np.int64)  # type: ignore[index]
 
             # Eligible causal target positions: STRICT UNSEEN-ARTIST discovery!
             # t in [min_pos, L-1] where artist[t] NOT in seq_a[0:t] AND item[t] NOT in seq_i[0:t].
@@ -385,7 +475,7 @@ class Causal22kDataset:
         # Sample extra random negatives from clean train catalog
         extra_negs = rng.choice(self.train_catalog_pool, size=max(0, int(n_extra_negs)), replace=False)
 
-        return {
+        out = {
             "h_idx": h_idx,
             "h_comp": h_comp,
             "h_play": h_play,
@@ -403,6 +493,16 @@ class Causal22kDataset:
             "e_art": e_art,
             "extra_negs": extra_negs,
         }
+        if self.load_v2_signals:
+            out["h_same30"] = h_same30  # type: ignore[assignment]
+            out["h_log_dt_prev"] = h_log_dt_prev  # type: ignore[assignment]
+            out["h_rel_age_days"] = h_rel_age_days  # type: ignore[assignment]
+            out["h_prev_is_skip_proxy"] = h_prev_is_skip  # type: ignore[assignment]
+            out["h_causal_comp_v2"] = h_causal_comp_v2  # type: ignore[assignment]
+            out["h_comp_v2"] = h_comp_v2  # type: ignore[assignment]
+            out["h_is_skip_proxy"] = h_is_skip  # type: ignore[assignment]
+            out["h_ts"] = h_ts  # type: ignore[assignment]
+        return out
 
 
 def compute_dual_causal_loss(
@@ -421,7 +521,29 @@ def compute_dual_causal_loss(
     """Single-pass causal all-position InfoNCE + exact eval-head `pos_cross_blocks` InfoNCE."""
     h_idx = torch.from_numpy(batch["h_idx"]).to(device=device)
     h_mask = torch.from_numpy(batch["h_mask"]).to(device=device)
-    h_eng = _to_engagement(batch, device)
+    if "h_causal_comp_v2" in batch:
+        c_comp = torch.from_numpy(batch["h_causal_comp_v2"]).to(device=device)
+        h_eng = ImplicitEngagement(
+            completion_ratio=c_comp,
+            play_count=torch.from_numpy(batch["h_play"]).to(device=device),
+            recency_sec=torch.zeros_like(c_comp),
+            delta_prev_sec=torch.from_numpy(batch["h_dp"]).to(device=device),
+            session_boundary=torch.from_numpy(batch["h_sb"]).to(device=device),
+            rel_age_days=(
+                torch.from_numpy(batch["h_rel_age_days"]).to(device=device)
+                if "h_rel_age_days" in batch
+                else None
+            ),
+            prev_is_skip_proxy=(
+                torch.from_numpy(batch["h_prev_is_skip_proxy"]).to(device=device)
+                if "h_prev_is_skip_proxy" in batch
+                else None
+            ),
+            is_skip_proxy=None,
+            causal_completion_v2=c_comp,
+        )
+    else:
+        h_eng = _to_engagement(batch, device)
     c_pos = torch.from_numpy(batch["c_pos"]).to(device=device)
     c_item = torch.from_numpy(batch["c_item"]).to(device=device)
     c_art = torch.from_numpy(batch["c_art"]).to(device=device)
@@ -836,6 +958,18 @@ def main() -> int:
     ap.add_argument("--seed", type=int, default=2026)
     ap.add_argument("--mode", choices=("pilot", "train"), default="train")
     ap.add_argument("--no-compile", action="store_true", default=True)
+    ap.add_argument(
+        "--parattt-hybrid",
+        action="store_true",
+        default=False,
+        help="Opt-in ParaTTT hybrid blocks inside UserTasteTransformer (default False).",
+    )
+    ap.add_argument(
+        "--final-block-branch",
+        action="store_true",
+        default=False,
+        help="Opt-in Final-Block Width Branching (arXiv:2612.04683) on UserTasteTransformer (default False).",
+    )
     args = ap.parse_args()
 
     # Safety guards
@@ -881,6 +1015,8 @@ def main() -> int:
         global_acoustic_dim=int(cat_info["global_acoustic_dim"]),
         acoustic_mrl_dim=int(cat_info["acoustic_mrl_dim"]),
         dropout=float(args.dropout),
+        use_parattt_hybrid=bool(args.parattt_hybrid),
+        use_final_block_branch=bool(args.final_block_branch),
     )
     model = UserTasteTransformer(mcfg).to(device=device)
     model.assert_no_item_id_tables()

@@ -59,7 +59,8 @@ class TrackAudioFeatures:
     stem_active: torch.Tensor  # (*lead, K, 4)
     global_acoustic: torch.Tensor | None = None  # optional (*lead, D_glob) e.g. mulan+clap2+mert (1536)
     acoustic_mrl_emb: torch.Tensor | None = None  # optional (*lead, 256) encoder_v2.2 MRL acoustic head
-    cf_emb: torch.Tensor | None = None  # optional (*lead, 256) Stage-2 CF head (None in 0%-CF mode)
+    cf_emb: torch.Tensor | None = None  # optional (*lead, 256/512) Stage-2 CF head (None in 0%-CF mode)
+    clap2_l_emb: torch.Tensor | None = None  # optional (*lead, 960) encoder_v2.3 CLAP2-L head
 
     @property
     def lead_shape(self) -> tuple[int, ...]:
@@ -90,6 +91,11 @@ class TrackAudioFeatures:
                 if self.cf_emb is not None
                 else None
             ),
+            clap2_l_emb=(
+                self.clap2_l_emb.to(device=device, dtype=dtype)
+                if self.clap2_l_emb is not None
+                else None
+            ),
         )
 
     def with_cf_zeroed(self) -> TrackAudioFeatures:
@@ -102,6 +108,7 @@ class TrackAudioFeatures:
             global_acoustic=self.global_acoustic,
             acoustic_mrl_emb=self.acoustic_mrl_emb,
             cf_emb=None,
+            clap2_l_emb=self.clap2_l_emb,
         )
 
     def gather_leading(self, indices: torch.Tensor) -> TrackAudioFeatures:
@@ -134,6 +141,9 @@ class TrackAudioFeatures:
             cf_emb=(
                 _sel(self.cf_emb) if self.cf_emb is not None else None
             ),
+            clap2_l_emb=(
+                _sel(self.clap2_l_emb) if self.clap2_l_emb is not None else None
+            ),
         )
 
     @classmethod
@@ -144,6 +154,7 @@ class TrackAudioFeatures:
         include_global_heads: bool = False,
         include_acoustic_mrl: bool = False,
         include_cf: bool = False,
+        include_clap2_l: bool = False,
     ) -> TrackAudioFeatures:
         """Build directly from `EncoderV2Base.forward_features(...)` output dictionary."""
         glob: torch.Tensor | None = None
@@ -157,6 +168,7 @@ class TrackAudioFeatures:
                 glob = torch.cat(parts, dim=-1)
         mrl = outputs.get("acoustic_mrl_emb") if include_acoustic_mrl else None
         cf = outputs.get("cf_emb") if include_cf else None
+        clap2_l = outputs.get("clap2_l_emb") if include_clap2_l else None
         return cls(
             stream_compact=outputs["stream_compact"],
             trajectory=outputs["trajectory"],
@@ -165,6 +177,7 @@ class TrackAudioFeatures:
             global_acoustic=glob,
             acoustic_mrl_emb=mrl,
             cf_emb=cf,
+            clap2_l_emb=clap2_l,
         )
 
 
@@ -193,6 +206,11 @@ def register_catalog_table_buffers(module: nn.Module, catalog: TrackAudioFeature
         catalog.cf_emb.detach() if catalog.cf_emb is not None else None,
         persistent=False,
     )
+    module.register_buffer(
+        "_cat_clap2_l_emb",
+        catalog.clap2_l_emb.detach() if catalog.clap2_l_emb is not None else None,
+        persistent=False,
+    )
 
 
 def catalog_table_from_buffers(module: nn.Module) -> TrackAudioFeatures:
@@ -205,6 +223,7 @@ def catalog_table_from_buffers(module: nn.Module) -> TrackAudioFeatures:
         global_acoustic=getattr(module, "_cat_global_acoustic"),
         acoustic_mrl_emb=getattr(module, "_cat_acoustic_mrl_emb"),
         cf_emb=getattr(module, "_cat_cf_emb"),
+        clap2_l_emb=getattr(module, "_cat_clap2_l_emb", None),
     )
 
 
@@ -217,6 +236,11 @@ class ImplicitEngagement:
     recency_sec: torch.Tensor  # (B, T) >= 0.0 seconds before prediction time
     delta_prev_sec: torch.Tensor  # (B, T) >= 0.0 seconds since previous event
     session_boundary: torch.Tensor  # (B, T) in {0.0, 1.0}
+    # Optional v2 strictly causal & skip-veto signals (None preserves exact legacy behavior)
+    rel_age_days: torch.Tensor | None = None  # (B, T) >= 0.0 elapsed days since user's first listen
+    prev_is_skip_proxy: torch.Tensor | None = None  # (B, T) in {0.0, 1.0} (causal shift of prior skip)
+    is_skip_proxy: torch.Tensor | None = None  # (B, T) in {0.0, 1.0} (observed skip for SkipVetoHead)
+    causal_completion_v2: torch.Tensor | None = None  # (B, T) in [0.0, 1.0] (strictly causal completion for ParaTTT)
 
     def to(
         self,
@@ -229,7 +253,30 @@ class ImplicitEngagement:
             recency_sec=self.recency_sec.to(device=device, dtype=dtype),
             delta_prev_sec=self.delta_prev_sec.to(device=device, dtype=dtype),
             session_boundary=self.session_boundary.to(device=device, dtype=dtype),
+            rel_age_days=(
+                self.rel_age_days.to(device=device, dtype=dtype)
+                if self.rel_age_days is not None
+                else None
+            ),
+            prev_is_skip_proxy=(
+                self.prev_is_skip_proxy.to(device=device, dtype=dtype)
+                if self.prev_is_skip_proxy is not None
+                else None
+            ),
+            is_skip_proxy=(
+                self.is_skip_proxy.to(device=device, dtype=dtype)
+                if self.is_skip_proxy is not None
+                else None
+            ),
+            causal_completion_v2=(
+                self.causal_completion_v2.to(device=device, dtype=dtype)
+                if self.causal_completion_v2 is not None
+                else None
+            ),
         )
+
+
+ASPECT_NAMES_6: tuple[str, ...] = ("mulan", "clap2", "clap2_l", "mert", "stems", "cf")
 
 
 @dataclass
@@ -246,8 +293,16 @@ class TasteXfmrConfig:
     n_stems_gate: int = 4
     global_acoustic_dim: int = 0
     acoustic_mrl_dim: int = 0
+    clap2_l_dim: int = 0
     cf_dim: int = 0
     cf_dropout_prob: float = 0.0
+
+    # Opt-in Wave 0 multi-aspect un-bottlenecking & expanded prototypes (0/False => exact legacy parity)
+    n_aspects: int = 0  # 0 => legacy single-vector bottleneck; 6 => (mulan, clap2, clap2_l, mert, stems, cf)
+    d_aspect: int = 128  # per-aspect L2-normed embedding dim when n_aspects > 0
+    n_pos_prototypes: int = 0  # 0 => use n_pos_queries; >0 => expanded positive prototype count (e.g. 24)
+    use_max_prototype_routing: bool = False  # max-routed prototype aggregation for eclectic Q4 users
+    use_v2_session_recency_emb: bool = False  # causal v2 session/recency/prev-skip residual embedding
 
     # Backbone dimensions (defaults aligned 1:1 with `TasteXfmrConfig.base()`, 10.27M params)
     d_model: int = 320
@@ -292,6 +347,18 @@ class TasteXfmrConfig:
     island_dormant_mask: bool = True
     use_catalog_mean_center: bool = True
 
+    # Opt-in ParaTTT hybrid sequence layers (default-off => exact legacy parity)
+    use_parattt_hybrid: bool = False
+    parattt_layer_indices: tuple[int, ...] = (1, 3)
+    parattt_chunk_size: int = 32
+    parattt_n_iters: int = 2
+    parattt_use_hdr: bool = True
+    parattt_centered: bool = True
+
+    # Opt-in Final-Block Width Branching (arXiv:2612.04683; default-off => exact legacy parity)
+    use_final_block_branch: bool = False
+    final_branch_n: int = 2
+
     def __post_init__(self) -> None:
         if self.d_model % self.n_heads != 0:
             raise ValueError(f"d_model={self.d_model} must be divisible by n_heads={self.n_heads}")
@@ -313,10 +380,32 @@ class TasteXfmrConfig:
             raise ValueError(f"session_ema_decay must be in (0, 1], got {self.session_ema_decay}")
         if not (0.0 < float(self.island_ema_decay) <= 1.0):
             raise ValueError(f"island_ema_decay must be in (0, 1], got {self.island_ema_decay}")
-        if int(self.acoustic_mrl_dim) < 0 or int(self.cf_dim) < 0:
-            raise ValueError("acoustic_mrl_dim and cf_dim must be >= 0")
+        if int(self.acoustic_mrl_dim) < 0 or int(self.cf_dim) < 0 or int(self.clap2_l_dim) < 0:
+            raise ValueError("acoustic_mrl_dim, clap2_l_dim, and cf_dim must be >= 0")
         if not (0.0 <= float(self.cf_dropout_prob) <= 1.0):
             raise ValueError(f"cf_dropout_prob must be in [0, 1], got {self.cf_dropout_prob}")
+        if int(self.n_aspects) not in (0, 6):
+            raise ValueError(f"n_aspects must be 0 (legacy) or 6 (Wave-0 aspect split), got {self.n_aspects}")
+        if int(self.n_aspects) > 0 and int(self.d_aspect) < 16:
+            raise ValueError(f"d_aspect must be >= 16 when n_aspects > 0, got {self.d_aspect}")
+        if int(self.n_pos_prototypes) < 0:
+            raise ValueError(f"n_pos_prototypes must be >= 0, got {self.n_pos_prototypes}")
+        if not isinstance(self.parattt_layer_indices, tuple):
+            self.parattt_layer_indices = tuple(int(i) for i in self.parattt_layer_indices)
+        else:
+            self.parattt_layer_indices = tuple(int(i) for i in self.parattt_layer_indices)
+        if any(i < 0 for i in self.parattt_layer_indices):
+            raise ValueError(f"parattt_layer_indices must be >= 0, got {self.parattt_layer_indices}")
+        if int(self.parattt_chunk_size) < 1:
+            raise ValueError(f"parattt_chunk_size must be >= 1, got {self.parattt_chunk_size}")
+        if int(self.parattt_n_iters) < 1:
+            raise ValueError(f"parattt_n_iters must be >= 1, got {self.parattt_n_iters}")
+        if int(self.final_branch_n) < 1:
+            raise ValueError(f"final_branch_n must be >= 1, got {self.final_branch_n}")
+
+    @property
+    def effective_n_pos_queries(self) -> int:
+        return int(self.n_pos_prototypes) if int(self.n_pos_prototypes) > 0 else int(self.n_pos_queries)
 
     @classmethod
     def small(cls, **overrides: Any) -> TasteXfmrConfig:
@@ -438,6 +527,38 @@ class TasteXfmrConfig:
         )
         v22_defaults.update(overrides)
         return cls.from_preset(preset, **v22_defaults)
+
+    @classmethod
+    def wave0_aspect6(
+        cls,
+        preset: str = "base",
+        *,
+        include_cf: bool = True,
+        cf_dim: int | None = None,
+        clap2_l_dim: int = 960,
+        d_aspect: int = 128,
+        n_pos_prototypes: int = 24,
+        cf_dropout_prob: float = 0.25,
+        max_seq_len: int = 4096,
+        **overrides: Any,
+    ) -> TasteXfmrConfig:
+        """Opt-in Wave-0 un-bottlenecked preset: `M_a=6` aspects + `M_pos=24` prototypes + v2 session/recency."""
+        eff_cf_dim = 0 if not include_cf else (512 if cf_dim is None else int(cf_dim))
+        w0_defaults: dict[str, Any] = dict(
+            global_acoustic_dim=1536,  # mulan (512) + clap2 (512) + mert (512)
+            acoustic_mrl_dim=256,
+            clap2_l_dim=int(clap2_l_dim),
+            cf_dim=eff_cf_dim,
+            cf_dropout_prob=float(cf_dropout_prob) if eff_cf_dim > 0 else 0.0,
+            n_aspects=6,
+            d_aspect=int(d_aspect),
+            n_pos_prototypes=int(n_pos_prototypes),
+            use_max_prototype_routing=True,
+            use_v2_session_recency_emb=True,
+            max_seq_len=int(max_seq_len),
+        )
+        w0_defaults.update(overrides)
+        return cls.from_preset(preset, **w0_defaults)
 
     @classmethod
     def from_preset(cls, name: str, **overrides: Any) -> TasteXfmrConfig:
@@ -1122,8 +1243,11 @@ class RawAudioSectionTokenizer(nn.Module):
         self.n_stems_gate = int(cfg.n_stems_gate)
         self.global_acoustic_dim = int(cfg.global_acoustic_dim)
         self.acoustic_mrl_dim = int(cfg.acoustic_mrl_dim)
+        self.clap2_l_dim = int(cfg.clap2_l_dim)
         self.cf_dim = int(cfg.cf_dim)
         self.cf_dropout_prob = float(cfg.cf_dropout_prob)
+        self.n_aspects = int(cfg.n_aspects)
+        self.d_aspect = int(cfg.d_aspect)
 
         raw_sec_dim = (
             self.n_streams * self.compact_dim
@@ -1133,6 +1257,7 @@ class RawAudioSectionTokenizer(nn.Module):
             + self.dynamics_dim
             + self.global_acoustic_dim
             + self.acoustic_mrl_dim
+            + self.clap2_l_dim
             + self.cf_dim
         )
         self.sec_in_norm = RMSNorm(raw_sec_dim)
@@ -1160,31 +1285,100 @@ class RawAudioSectionTokenizer(nn.Module):
         )
         self.track_out_norm = RMSNorm(cfg.d_model)
 
-    def forward(
+        # Opt-in Wave-0 M_a=6 multi-aspect subspace projections (mulan, clap2, clap2_l, mert, stems, cf).
+        # Omitted completely when n_aspects == 0 for exact legacy state_dict parity.
+        if self.n_aspects == 6:
+            stems_in_dim = (
+                self.n_streams * self.compact_dim
+                + self.n_stems_gate
+                + self.trajectory_dim
+                + 1
+                + self.dynamics_dim
+                + self.acoustic_mrl_dim
+            )
+            glob_slice = self.global_acoustic_dim // 3 if self.global_acoustic_dim >= 3 else self.global_acoustic_dim
+            aspect_in_dims: list[int] = [
+                max(glob_slice, 1),  # mulan
+                max(glob_slice, 1),  # clap2
+                max(self.clap2_l_dim, 1),  # clap2_l
+                max(self.global_acoustic_dim - 2 * glob_slice if self.global_acoustic_dim >= 3 else glob_slice, 1),  # mert
+                stems_in_dim,  # stems + dynamics + trajectory + optional mrl
+                max(self.cf_dim, 1),  # cf
+            ]
+            self.aspect_projs = nn.ModuleList([
+                nn.Sequential(
+                    RMSNorm(d_in),
+                    nn.Linear(d_in, self.d_aspect, bias=False),
+                    nn.SiLU(),
+                    nn.Linear(self.d_aspect, self.d_aspect, bias=False),
+                )
+                for d_in in aspect_in_dims
+            ])
+            self.aspect_in_dims = tuple(aspect_in_dims)
+        else:
+            self.aspect_projs = None
+            self.aspect_in_dims = ()
+
+    def _compute_aspect_tokens(
+        self,
+        *,
+        flat_n: int,
+        K: int,
+        device: torch.device,
+        dtype: torch.dtype,
+        g_f: torch.Tensor | None,
+        clap2_l_f: torch.Tensor | None,
+        stems_parts: list[torch.Tensor],
+        cf_f: torch.Tensor | None,
+    ) -> torch.Tensor:
+        """Build L2-normalized `(N, K, 6, d_aspect)` disentangled aspect tokens."""
+        assert self.aspect_projs is not None
+
+        def _pad_or_slice(t: torch.Tensor | None, target_d: int) -> torch.Tensor:
+            if t is None:
+                return torch.zeros((flat_n, K, target_d), device=device, dtype=dtype)
+            if t.ndim == 2:
+                t = t.unsqueeze(1).expand(flat_n, K, t.shape[-1])
+            if t.shape[-1] == target_d:
+                return t
+            if t.shape[-1] > target_d:
+                return t[..., :target_d]
+            pad = torch.zeros((flat_n, K, target_d - t.shape[-1]), device=device, dtype=dtype)
+            return torch.cat([t, pad], dim=-1)
+
+        if g_f is not None and self.global_acoustic_dim >= 3:
+            gs = self.global_acoustic_dim // 3
+            mulan_in = g_f[:, :gs]
+            clap2_in = g_f[:, gs : 2 * gs]
+            mert_in = g_f[:, 2 * gs :]
+        else:
+            mulan_in = g_f
+            clap2_in = g_f
+            mert_in = g_f
+
+        stems_raw = torch.cat(stems_parts, dim=-1)
+        raw_inputs = [
+            _pad_or_slice(mulan_in, self.aspect_in_dims[0]),
+            _pad_or_slice(clap2_in, self.aspect_in_dims[1]),
+            _pad_or_slice(clap2_l_f, self.aspect_in_dims[2]),
+            _pad_or_slice(mert_in, self.aspect_in_dims[3]),
+            stems_raw,
+            _pad_or_slice(cf_f, self.aspect_in_dims[5]),
+        ]
+        vecs: list[torch.Tensor] = []
+        for proj, inp in zip(self.aspect_projs, raw_inputs, strict=True):
+            h = proj(inp).float()
+            # Keep exact zero tensor for absent/dropped modalities so unit-norm doesn't amplify epsilon noise.
+            norm = h.norm(dim=-1, keepdim=True)
+            v = torch.where(norm > 1e-6, h / norm.clamp_min(1e-6), torch.zeros_like(h))
+            vecs.append(v.to(dtype=dtype))
+        return torch.stack(vecs, dim=2)  # (N, K, 6, d_aspect)
+
+    def _prepare_inputs(
         self,
         audio: TrackAudioFeatures,
-        section_valid_mask: torch.Tensor | None = None,
         cf_keep_mask: torch.Tensor | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Encode raw `TrackAudioFeatures` with arbitrary leading dims `(*lead)`.
-
-        Args:
-          audio: raw `TrackAudioFeatures` with leading shape `(*lead)`.
-          section_valid_mask: optional `(*lead, K)` boolean mask indicating which chronological
-            sections were causally heard (used for history events only; `None` for candidates).
-            When provided, masked sections (`False`) are excluded from `pool_scorer` softmax
-            (`-1e9` in fp32) and zeroed before pooling into `track_token`, guaranteeing zero
-            forward/backward influence of unheard section features (`stream_compact[..., k, :]`,
-            `stem_active[..., k, :]`) on `track_token` and downstream `hist_ctx`. At least `k=0`
-            is always kept valid to prevent all-False softmax NaNs. Track-level global summaries
-            (`dynamics_16`, `trajectory`, optional `global_acoustic`) are clip-level descriptors
-            rather than section-indexed tokens and remain unmasked.
-
-        Returns:
-          - `section_tokens`: `(*lead, K, d_section)` L2-normalized for `MaxSim` & `SkipVeto`
-          - `section_hidden`: `(*lead, K, d_model)` pre-head section states for token-level skip KV
-          - `track_token`: `(*lead, d_model)` fused per-track token for the history Transformer
-        """
+    ) -> tuple[tuple[int, ...], int, int, list[torch.Tensor], list[torch.Tensor], torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
         sc = audio.stream_compact
         traj = audio.trajectory
         dyn = audio.dynamics_16
@@ -1205,21 +1399,9 @@ class RawAudioSectionTokenizer(nn.Module):
         if traj.shape[-1] != self.trajectory_dim:
             raise ValueError(f"trajectory last dim must be {self.trajectory_dim}, got {traj.shape[-1]}")
 
-        lead = sc.shape[:-3]
+        lead = tuple(sc.shape[:-3])
         K = self.temporal_k
         flat_n = math.prod(lead) if lead else 1
-
-        valid_f: torch.Tensor | None = None
-        if section_valid_mask is not None:
-            if tuple(section_valid_mask.shape) != (*lead, K):
-                raise ValueError(
-                    f"section_valid_mask shape must be {(*lead, K)}, got {tuple(section_valid_mask.shape)}"
-                )
-            valid_f = section_valid_mask.to(device=sc.device, dtype=torch.bool).reshape(flat_n, K)
-            has_any = valid_f.any(dim=-1)
-            k0_force = torch.zeros_like(valid_f)
-            k0_force[:, 0] = ~has_any
-            valid_f = valid_f | k0_force
 
         sc_f = sc.reshape(flat_n, self.n_streams, K, self.compact_dim)
         sa_f = sa.reshape(flat_n, K, self.n_stems_gate).clamp(0.0, 1.0)
@@ -1231,7 +1413,6 @@ class RawAudioSectionTokenizer(nn.Module):
         stem_gates = (0.25 + 0.75 * sa_f.transpose(1, 2)).unsqueeze(-1)  # (N, 4, K, 1)
         gated_stems = sc_f[:, 1:, :, :] * stem_gates  # (N, 4, K, C)
         fused_streams = torch.cat([mix_stream, gated_stems], dim=1)  # (N, 5, K, C)
-        # Reorder to (N, K, 5 * C)
         sec_streams = fused_streams.permute(0, 2, 1, 3).reshape(flat_n, K, self.n_streams * self.compact_dim)
 
         dyn_exp = dyn_f.unsqueeze(1).expand(flat_n, K, self.dynamics_dim)
@@ -1241,7 +1422,10 @@ class RawAudioSectionTokenizer(nn.Module):
         else:
             traj_scalar = traj_f.mean(dim=-1, keepdim=True).unsqueeze(1).expand(flat_n, K, 1)
 
-        parts = [sec_streams, sa_f, traj_exp, traj_scalar, dyn_exp]
+        stems_parts = [sec_streams, sa_f, traj_exp, traj_scalar, dyn_exp]
+        parts = list(stems_parts)
+
+        g_f: torch.Tensor | None = None
         if self.global_acoustic_dim > 0:
             if audio.global_acoustic is None:
                 g_f = torch.zeros(
@@ -1252,6 +1436,7 @@ class RawAudioSectionTokenizer(nn.Module):
             else:
                 g_f = audio.global_acoustic.reshape(flat_n, self.global_acoustic_dim)
             parts.append(g_f.unsqueeze(1).expand(flat_n, K, self.global_acoustic_dim))
+
         if self.acoustic_mrl_dim > 0:
             if audio.acoustic_mrl_emb is None:
                 m_f = torch.zeros(
@@ -1261,7 +1446,23 @@ class RawAudioSectionTokenizer(nn.Module):
                 )
             else:
                 m_f = audio.acoustic_mrl_emb.reshape(flat_n, self.acoustic_mrl_dim)
-            parts.append(m_f.unsqueeze(1).expand(flat_n, K, self.acoustic_mrl_dim))
+            m_exp = m_f.unsqueeze(1).expand(flat_n, K, self.acoustic_mrl_dim)
+            parts.append(m_exp)
+            stems_parts.append(m_exp)
+
+        clap2_l_f: torch.Tensor | None = None
+        if self.clap2_l_dim > 0:
+            if audio.clap2_l_emb is None:
+                clap2_l_f = torch.zeros(
+                    (flat_n, self.clap2_l_dim),
+                    device=sc.device,
+                    dtype=sc.dtype,
+                )
+            else:
+                clap2_l_f = audio.clap2_l_emb.reshape(flat_n, self.clap2_l_dim)
+            parts.append(clap2_l_f.unsqueeze(1).expand(flat_n, K, self.clap2_l_dim))
+
+        cf_f: torch.Tensor | None = None
         if self.cf_dim > 0:
             if audio.cf_emb is None:
                 cf_f = torch.zeros(
@@ -1283,8 +1484,6 @@ class RawAudioSectionTokenizer(nn.Module):
                         )
                     cf_f = cf_f * km_exp.reshape(flat_n, 1)
                 elif self.training and self.cf_dropout_prob > 0.0:
-                    # Per-user / per-sequence CF modality dropout so cf_dropout_prob fraction of
-                    # training sequences genuinely experience the 0%-CF pure-audio regime.
                     if len(lead) >= 2:
                         keep_u = (
                             torch.rand((lead[0],), device=sc.device, dtype=torch.float32)
@@ -1302,6 +1501,69 @@ class RawAudioSectionTokenizer(nn.Module):
                         ).to(dtype=cf_f.dtype)
                     cf_f = cf_f * keep
             parts.append(cf_f.unsqueeze(1).expand(flat_n, K, self.cf_dim))
+
+        return lead, K, flat_n, parts, stems_parts, g_f, clap2_l_f, cf_f
+
+    def encode_aspects(
+        self,
+        audio: TrackAudioFeatures,
+        *,
+        cf_keep_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor | None:
+        """Encode candidate/history audio into `(*lead, K, 6, d_aspect)` when `n_aspects==6`, else `None`."""
+        if self.aspect_projs is None:
+            return None
+        sc = audio.stream_compact
+        lead, K, flat_n, _, stems_parts, g_f, clap2_l_f, cf_f = self._prepare_inputs(
+            audio, cf_keep_mask=cf_keep_mask
+        )
+        aspect_tok = self._compute_aspect_tokens(
+            flat_n=flat_n,
+            K=K,
+            device=sc.device,
+            dtype=sc.dtype,
+            g_f=g_f,
+            clap2_l_f=clap2_l_f,
+            stems_parts=stems_parts,
+            cf_f=cf_f,
+        )
+        return aspect_tok.reshape(*lead, K, self.n_aspects, self.d_aspect)
+
+    def forward(
+        self,
+        audio: TrackAudioFeatures,
+        section_valid_mask: torch.Tensor | None = None,
+        cf_keep_mask: torch.Tensor | None = None,
+        *,
+        return_aspects: bool = False,
+    ) -> Any:
+        """Encode raw `TrackAudioFeatures` with arbitrary leading dims `(*lead)`.
+
+        Returns `(section_tokens, section_hidden, track_token)` by default for 100% backward
+        compatibility. When `return_aspects=True`, returns a 4-tuple appending
+        `aspect_tokens: (*lead, K, n_aspects, d_aspect)` (or `None` when `n_aspects==0`).
+        """
+        sc = audio.stream_compact
+        traj = audio.trajectory
+        dyn = audio.dynamics_16
+        lead, K, flat_n, parts, stems_parts, g_f, clap2_l_f, cf_f = self._prepare_inputs(
+            audio, cf_keep_mask=cf_keep_mask
+        )
+
+        valid_f: torch.Tensor | None = None
+        if section_valid_mask is not None:
+            if tuple(section_valid_mask.shape) != (*lead, K):
+                raise ValueError(
+                    f"section_valid_mask shape must be {(*lead, K)}, got {tuple(section_valid_mask.shape)}"
+                )
+            valid_f = section_valid_mask.to(device=sc.device, dtype=torch.bool).reshape(flat_n, K)
+            has_any = valid_f.any(dim=-1)
+            k0_force = torch.zeros_like(valid_f)
+            k0_force[:, 0] = ~has_any
+            valid_f = valid_f | k0_force
+
+        dyn_f = dyn.reshape(flat_n, self.dynamics_dim)
+        traj_f = traj.reshape(flat_n, self.trajectory_dim)
 
         raw_sec = torch.cat(parts, dim=-1)
         sec_h = self.sec_proj(self.sec_in_norm(raw_sec))
@@ -1325,11 +1587,26 @@ class RawAudioSectionTokenizer(nn.Module):
         dyn_traj_res = self.dyn_traj_proj(torch.cat([dyn_f, traj_f], dim=-1))
         track_tok = self.track_out_norm(pooled + dyn_traj_res)
 
-        return (
+        out_tuple = (
             sec_tok.reshape(*lead, K, self.cfg.d_section),
             sec_h.reshape(*lead, K, self.cfg.d_model),
             track_tok.reshape(*lead, self.cfg.d_model),
         )
+        if not return_aspects:
+            return out_tuple
+        if self.aspect_projs is None:
+            return (*out_tuple, None)
+        aspect_tok = self._compute_aspect_tokens(
+            flat_n=flat_n,
+            K=K,
+            device=sc.device,
+            dtype=sc.dtype,
+            g_f=g_f,
+            clap2_l_f=clap2_l_f,
+            stems_parts=stems_parts,
+            cf_f=cf_f,
+        )
+        return (*out_tuple, aspect_tok.reshape(*lead, K, self.n_aspects, self.d_aspect))
 
 
 class ImplicitEngagementTokenizer(nn.Module):
@@ -1373,6 +1650,21 @@ class ImplicitEngagementTokenizer(nn.Module):
         else:
             self.step_coherence_norm = None
             self.step_coherence_mlp = None
+
+        # Opt-in Wave-0 causal session/recency/prev-skip residual embedding (omitted when False)
+        self.use_v2_session_recency_emb = bool(cfg.use_v2_session_recency_emb)
+        if self.use_v2_session_recency_emb:
+            self.v2_sess_rec_norm = RMSNorm(4)
+            self.v2_sess_rec_mlp = nn.Sequential(
+                nn.Linear(4, 32),
+                nn.SiLU(),
+                nn.Linear(32, cfg.d_model),
+            )
+            nn.init.zeros_(self.v2_sess_rec_mlp[-1].bias)
+            nn.init.normal_(self.v2_sess_rec_mlp[-1].weight, mean=0.0, std=0.02)
+        else:
+            self.v2_sess_rec_norm = None
+            self.v2_sess_rec_mlp = None
 
     def build_features(self, eng: ImplicitEngagement) -> torch.Tensor:
         """Transform raw continuous behavioral signals into normalized 18-D feature tensor `(B, T, 18)`."""
@@ -1430,6 +1722,20 @@ class ImplicitEngagementTokenizer(nn.Module):
         if self.step_coherence_mlp is not None and self.step_coherence_norm is not None and z_step is not None:
             z_in = torch.nan_to_num(z_step.float(), nan=0.0, posinf=0.0, neginf=0.0).to(dtype=track_tokens.dtype)
             out = out + self.step_coherence_mlp(self.step_coherence_norm(z_in))
+        if self.v2_sess_rec_mlp is not None and self.v2_sess_rec_norm is not None:
+            dev = track_tokens.device
+            same_sess = 1.0 - _sanitize_unit_flag(eng.session_boundary, device=dev)
+            log_dt = torch.log1p(_sanitize_nonneg_scalar(eng.delta_prev_sec, device=dev)) / 15.0
+            if eng.rel_age_days is not None:
+                rel_age = torch.log1p(_sanitize_nonneg_scalar(eng.rel_age_days, device=dev)) / 10.0
+            else:
+                rel_age = torch.zeros_like(log_dt)
+            if eng.prev_is_skip_proxy is not None:
+                prev_skip = _sanitize_unit_flag(eng.prev_is_skip_proxy, device=dev)
+            else:
+                prev_skip = torch.zeros_like(log_dt)
+            v2_feats = torch.stack([rel_age, prev_skip, log_dt, same_sess], dim=-1).to(dtype=track_tokens.dtype)
+            out = out + self.v2_sess_rec_mlp(self.v2_sess_rec_norm(v2_feats))
         return out
 
 
@@ -1503,6 +1809,143 @@ class MaxSimScoringHead(nn.Module):
         return pos_scores, max_sim, best_sec
 
 
+class MultiAspectColBERTScoringHead(nn.Module):
+    """Aspect-routed ColBERT MaxSim head for Wave-0 un-bottlenecked `M_a=6` subspaces.
+
+    Maintains `M_a` separate unit-norm embedding subspaces (`mulan`, `clap2`, `clap2_l`, `mert`,
+    `stems`, `cf`) with:
+      1. Per-user dynamic aspect gating `g_u in Delta^{M_a}` (automatically masks out `cf` when
+         `cf_active_mask` is False or `cfg.cf_dim == 0`).
+      2. Optional max-routed prototype aggregation (`use_max_prototype_routing=True`) across
+         `M_pos` taste prototypes (e.g. `24`) so eclectic `Q4` listeners hold disjoint genre
+         islands without softmax averaging interference.
+    """
+
+    def __init__(self, cfg: TasteXfmrConfig):
+        super().__init__()
+        self.cfg = cfg
+        self.n_aspects = int(cfg.n_aspects)
+        self.d_aspect = int(cfg.d_aspect)
+        self.cf_aspect_idx = 5  # ("mulan", "clap2", "clap2_l", "mert", "stems", "cf")
+        self.maxsim_temp = float(cfg.maxsim_temp)
+        self.use_max_prototype_routing = bool(cfg.use_max_prototype_routing)
+
+        self.aspect_query_proj = nn.Linear(cfg.d_model, self.n_aspects * self.d_aspect, bias=False)
+        self.proto_weight_head = nn.Linear(cfg.d_model, 1)
+        self.aspect_gate_head = nn.Sequential(
+            RMSNorm(cfg.d_model),
+            nn.Linear(cfg.d_model, self.n_aspects),
+        )
+        self.log_logit_scale = nn.Parameter(
+            torch.tensor(math.log(float(cfg.init_logit_scale)), dtype=torch.float32)
+        )
+        # Learnable blend favoring the multi-aspect head while keeping legacy MaxSim head alive.
+        self.aspect_blend_logit = nn.Parameter(torch.tensor(1.0, dtype=torch.float32))
+
+    def project_user_aspects(
+        self,
+        pos_query_states: torch.Tensor,
+        *,
+        cf_active_mask: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Project `(B, M_pos, D)` -> aspect queries `(B, M_pos, M_a, d_a)`, proto weights `(B, M_pos)`, aspect gates `(B, M_a)`."""
+        B, M_pos, _ = pos_query_states.shape
+        q_raw = self.aspect_query_proj(pos_query_states).reshape(
+            B, M_pos, self.n_aspects, self.d_aspect
+        )
+        q_asp = F.normalize(q_raw.float(), dim=-1, eps=1e-6).to(dtype=pos_query_states.dtype)
+        proto_w = torch.softmax(
+            self.proto_weight_head(pos_query_states).squeeze(-1).float(), dim=-1
+        ).to(dtype=pos_query_states.dtype)
+
+        u_summary = pos_query_states.mean(dim=1)  # (B, D)
+        gate_logits = self.aspect_gate_head(u_summary).float()  # (B, M_a)
+        if int(self.cfg.cf_dim) == 0:
+            gate_logits = gate_logits.clone()
+            gate_logits[:, self.cf_aspect_idx] = -1e9
+        elif cf_active_mask is not None:
+            cf_on = cf_active_mask.to(device=gate_logits.device, dtype=torch.bool)
+            if cf_on.ndim != 1 or int(cf_on.shape[0]) != B:
+                raise ValueError(f"cf_active_mask must have shape ({B},), got {tuple(cf_on.shape)}")
+            cf_mask = torch.zeros_like(gate_logits, dtype=torch.bool)
+            cf_mask[:, self.cf_aspect_idx] = ~cf_on
+            gate_logits = gate_logits.masked_fill(cf_mask, -1e9)
+        aspect_gates = torch.softmax(gate_logits, dim=-1).to(dtype=pos_query_states.dtype)
+        return q_asp, proto_w, aspect_gates
+
+    def score_aspects(
+        self,
+        user_aspect_queries: torch.Tensor,
+        proto_weights: torch.Tensor,
+        aspect_gates: torch.Tensor,
+        cand_aspects: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Compute aspect-routed ColBERT MaxSim scores `(B, C)` and per-aspect scores `(B, C, M_a)`."""
+        q = user_aspect_queries.float()
+        s = cand_aspects.float()
+        if s.ndim == 4:
+            # Shared candidates (C, K, M_a, d_a)
+            sim = torch.einsum("bmad,ckad->bcmak", q, s)
+        elif s.ndim == 5:
+            # Per-user candidates (B, C, K, M_a, d_a)
+            sim = torch.einsum("bmad,bckad->bcmak", q, s)
+        else:
+            raise ValueError(
+                f"cand_aspects must be 4D or 5D, got shape {tuple(cand_aspects.shape)}"
+            )
+
+        if self.maxsim_temp > 0.0:
+            k_f = float(s.shape[-3])
+            sec_max = self.maxsim_temp * (
+                torch.logsumexp(sim / self.maxsim_temp, dim=-1) - math.log(k_f)
+            )
+        else:
+            sec_max = sim.max(dim=-1).values  # (B, C, M_pos, M_a)
+
+        w_m = proto_weights.float()[:, None, :, None]  # (B, 1, M_pos, 1)
+        weighted_m = (sec_max * w_m).sum(dim=2)  # (B, C, M_a)
+        if self.use_max_prototype_routing:
+            hard_max_m = sec_max.max(dim=2).values  # (B, C, M_a)
+            # Dominant hard-max prototype routing with gentle weighted gradient path (prevents dead prototypes)
+            per_aspect = 0.75 * hard_max_m + 0.25 * weighted_m
+        else:
+            per_aspect = weighted_m
+
+        # Re-normalize aspect gates over active (non-zero) candidate aspects (no div-by-zero).
+        if s.ndim == 4:
+            # (C, K, M_a, d_a) -> (1, C, M_a)
+            cand_active = (torch.nan_to_num(s, nan=0.0, posinf=0.0, neginf=0.0).abs().amax(dim=(1, 3)) > 1e-6).unsqueeze(0)
+        else:
+            # (B, C, K, M_a, d_a) -> (B, C, M_a)
+            cand_active = torch.nan_to_num(s, nan=0.0, posinf=0.0, neginf=0.0).abs().amax(dim=(2, 4)) > 1e-6
+        g = aspect_gates.float().unsqueeze(1)  # (B, 1, M_a)
+        g_masked = g * cand_active.to(dtype=g.dtype)
+        g_denom = g_masked.sum(dim=-1, keepdim=True)
+        g_norm = torch.where(
+            g_denom > 1e-12,
+            g_masked / g_denom.clamp_min(1e-12),
+            torch.zeros_like(g_masked),
+        )
+        raw_score = (per_aspect * g_norm).sum(dim=-1)  # (B, C)
+        logit_scale = self.log_logit_scale.exp().clamp(1.0, 50.0)
+        aspect_scores = (raw_score * logit_scale).to(dtype=user_aspect_queries.dtype)
+        return aspect_scores, per_aspect.to(dtype=user_aspect_queries.dtype)
+
+
+def _mask_last_valid_position(flags: torch.Tensor, valid_mask: torch.Tensor) -> torch.Tensor:
+    """Zero out the last `True` index per row in `flags` `(B, T)` (safe for right/left/unpadded rows)."""
+    if valid_mask.ndim != 2:
+        raise ValueError(f"valid_mask must be 2D (B, T), got shape {tuple(valid_mask.shape)}")
+    T = int(valid_mask.shape[1])
+    if T == 0:
+        return flags
+    vm = valid_mask.to(device=flags.device, dtype=torch.bool)
+    pos = torch.arange(T, device=flags.device).unsqueeze(0)
+    last_idx = torch.where(vm, pos, torch.full_like(pos, -1)).amax(dim=-1)  # (B,)
+    is_last = (pos == last_idx.unsqueeze(-1)) & vm
+    return flags.masked_fill(is_last, 0)
+
+
 class SkipVetoHead(nn.Module):
     """Explicit token-level negative skip-veto head producing bounded non-positive penalties (`<= 0`).
 
@@ -1561,6 +2004,7 @@ class SkipVetoHead(nn.Module):
         hist_mask: torch.Tensor,
         *,
         heard_section_mask: torch.Tensor | None = None,
+        skip_mask_override: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Cross-attend negative-taste prototypes over section tokens of skipped history events.
 
@@ -1573,18 +2017,33 @@ class SkipVetoHead(nn.Module):
             When omitted and `cfg.causal_heard_section_mask=True`, computed via
             `build_heard_section_mask(completion_ratio, K)` so unheard sections `k >= n_heard`
             are strictly excluded from skip-veto cross-attention.
+          skip_mask_override: optional `(B, T)` boolean/0-1 mask of observed implicit skips
+            (e.g. `is_skip_proxy` from `shards_4096_v2`), unioned with `comp < skip_threshold`.
 
         Returns:
           `neg_queries (B, M_neg, d_section)`, `neg_weights (B, M_neg)`, `has_skips (B,) bool`.
         """
         B, T, K, D = hist_sec_hidden.shape
         comp_safe = _sanitize_completion_ratio(completion_ratio, device=hist_ctx.device)
-        skip_event_mask = hist_mask.bool() & (comp_safe < self.skip_threshold)  # (B, T)
+        hm_bool = hist_mask.to(device=hist_ctx.device, dtype=torch.bool)
+        skip_event_mask = hm_bool & (comp_safe < self.skip_threshold)  # (B, T)
+        ov_f: torch.Tensor | None = None
+        if skip_mask_override is not None:
+            # Never allow unshifted `is_skip_proxy[L_b - 1]` (derived from ts[L_b] - ts[L_b - 1])
+            # to leak target-timestamp info into skip prototypes or `has_skips`.
+            ov_f = _mask_last_valid_position(
+                _sanitize_unit_flag(skip_mask_override, device=hist_ctx.device), hm_bool
+            )
+            ov = ov_f >= 0.5
+            skip_event_mask = skip_event_mask | (hm_bool & ov)
         has_skips = skip_event_mask.any(dim=-1)  # (B,)
 
         skip_severity = (
             (self.skip_threshold - comp_safe) / self.skip_threshold
         ).clamp(0.0, 1.0)
+        if ov_f is not None:
+            # Ensure explicit rapid-advance skips carry non-zero severity even if completion_ratio wasn't lowered.
+            skip_severity = torch.where(ov_f >= 0.5, torch.clamp(skip_severity, min=0.5), skip_severity)
         sev_exp = skip_severity[:, :, None, None].expand(B, T, K, 1).to(dtype=hist_ctx.dtype)
         ctx_exp = hist_ctx.unsqueeze(2).expand(B, T, K, D)
         kv_tok = self.skip_kv_fuse(torch.cat([hist_sec_hidden, ctx_exp, sev_exp], dim=-1))
@@ -1875,6 +2334,77 @@ class CrucibleSessionScoringHead(nn.Module):
 # ---------------------------------------------------------------------------
 
 
+def _is_legacy_state_dict(state_dict: dict[str, torch.Tensor]) -> bool:
+    """Return True if `state_dict` appears to come from a legacy (`n_aspects == 0`) TasteXfmr."""
+    return not any(k.startswith("audio_tokenizer.aspect_projs.") for k in state_dict.keys())
+
+
+def compute_split_clap2_l_perm(
+    src_cfg: TasteXfmrConfig,
+    dst_cfg: TasteXfmrConfig,
+) -> tuple[int, int, int] | None:
+    """Return `(off_mid, clap2_l_dim, acoustic_mrl_dim)` when upgrading legacy packed `global_acoustic`
+    (which contains `[mulan+clap2+mert, clap2_l]`) to Wave-0 split `clap2_l` layout, else `None`."""
+    c2l_d = int(dst_cfg.clap2_l_dim)
+    mrl_d = int(dst_cfg.acoustic_mrl_dim)
+    if (
+        int(src_cfg.clap2_l_dim) != 0
+        or c2l_d <= 0
+        or mrl_d <= 0
+        or int(src_cfg.acoustic_mrl_dim) != mrl_d
+    ):
+        return None
+    base_glob = int(dst_cfg.global_acoustic_dim)
+    if int(src_cfg.global_acoustic_dim) != base_glob + c2l_d:
+        return None
+    for attr in ("n_streams", "compact_dim", "n_stems_gate", "trajectory_dim", "dynamics_dim"):
+        if int(getattr(src_cfg, attr)) != int(getattr(dst_cfg, attr)):
+            raise ValueError(
+                f"Fail-closed: incompatible {attr} during split-clap2_l upgrade: "
+                f"src={getattr(src_cfg, attr)} vs dst={getattr(dst_cfg, attr)}"
+            )
+    prefix_d = (
+        int(src_cfg.n_streams) * int(src_cfg.compact_dim)
+        + int(src_cfg.n_stems_gate)
+        + int(src_cfg.trajectory_dim)
+        + 1
+        + int(src_cfg.dynamics_dim)
+    )
+    return (prefix_d + base_glob, c2l_d, mrl_d)
+
+
+def build_clap2_l_col_perm(
+    split_clap2_l_perm: tuple[int, int, int],
+    raw_sec_dim: int,
+) -> torch.Tensor:
+    """Build exact column permutation from legacy `[..., base_glob, clap2_l, mrl, cf]`
+    to Wave-0 split `[..., base_glob, mrl, clap2_l, cf]` layout."""
+    off_mid, c2l_d, mrl_d = (int(v) for v in split_clap2_l_perm)
+    if off_mid < 0 or c2l_d <= 0 or mrl_d <= 0 or off_mid + c2l_d + mrl_d > int(raw_sec_dim):
+        raise ValueError(
+            f"Fail-closed: split_clap2_l_perm {split_clap2_l_perm} invalid for raw_sec_dim={raw_sec_dim}"
+        )
+    return torch.cat([
+        torch.arange(0, off_mid, dtype=torch.long),
+        torch.arange(off_mid + c2l_d, off_mid + c2l_d + mrl_d, dtype=torch.long),
+        torch.arange(off_mid, off_mid + c2l_d, dtype=torch.long),
+        torch.arange(off_mid + c2l_d + mrl_d, int(raw_sec_dim), dtype=torch.long),
+    ])
+
+
+def apply_clap2_l_col_perm(
+    key: str,
+    tensor: torch.Tensor,
+    col_perm: torch.Tensor,
+) -> torch.Tensor:
+    """Apply `col_perm` to `audio_tokenizer` input norm/projection tensors."""
+    if key in ("audio_tokenizer.sec_in_norm.weight", "audio_tokenizer.sec_in_norm.bias"):
+        return tensor.index_select(0, col_perm.to(device=tensor.device))
+    if key == "audio_tokenizer.sec_proj.0.weight":
+        return tensor.index_select(1, col_perm.to(device=tensor.device))
+    return tensor
+
+
 class UserTasteTransformer(nn.Module):
     """10M-50M Raw-Embedding Cross-Attention User-Taste Transformer (`#581`).
 
@@ -1890,23 +2420,85 @@ class UserTasteTransformer(nn.Module):
         self.audio_tokenizer = RawAudioSectionTokenizer(c)
         self.engagement_tokenizer = ImplicitEngagementTokenizer(c)
 
-        # Causal RoPE + DIFF V2 + QK-Norm user history encoder
-        self.history_blocks = nn.ModuleList([
-            TasteTransformerBlock(
-                c.d_model,
-                c.n_heads,
-                c.ffn_dim,
-                dropout=c.dropout,
-                n_kv_heads=c.n_kv_heads,
-                use_qk_norm=c.use_qk_norm,
-            )
-            for _ in range(int(c.n_layers))
-        ])
+        # Causal RoPE + DIFF V2 + QK-Norm user history encoder (with opt-in ParaTTT hybrid blocks)
+        self._parattt_layer_set: frozenset[int] = (
+            frozenset(int(i) for i in c.parattt_layer_indices if 0 <= int(i) < int(c.n_layers))
+            if c.use_parattt_hybrid
+            else frozenset()
+        )
+        self._has_parattt_hybrid: bool = bool(self._parattt_layer_set)
+        if self._has_parattt_hybrid:
+            from eigenrhythm.taste_xfmr.parattt import ParaTTTTasteBlock
+
+            res_std = 0.02 / math.sqrt(max(1.0, 2.0 * float(c.n_layers)))
+            blocks: list[nn.Module] = []
+            for layer_idx in range(int(c.n_layers)):
+                if layer_idx in self._parattt_layer_set:
+                    pblk = ParaTTTTasteBlock(
+                        c.d_model,
+                        c.n_heads,
+                        ffn_dim=c.ffn_dim,
+                        dropout=c.dropout,
+                        d_hidden=c.d_model // c.n_heads,
+                        chunk_size=int(c.parattt_chunk_size),
+                        n_iters=int(c.parattt_n_iters),
+                        hidden_delta_rule=bool(c.parattt_use_hdr),
+                        centered=bool(c.parattt_centered),
+                        norm_scale_sqrt_d=False,
+                    )
+                    # Smooth small-scale residual init so warm-started representations stay stable
+                    # while keeping immediate step-1 gradients flowing to every ParaTTT parameter.
+                    nn.init.normal_(pblk.mixer.o_proj.weight, mean=0.0, std=res_std)
+                    nn.init.normal_(pblk.w_down.weight, mean=0.0, std=res_std)
+                    blocks.append(pblk)
+                else:
+                    blocks.append(
+                        TasteTransformerBlock(
+                            c.d_model,
+                            c.n_heads,
+                            c.ffn_dim,
+                            dropout=c.dropout,
+                            n_kv_heads=c.n_kv_heads,
+                            use_qk_norm=c.use_qk_norm,
+                        )
+                    )
+            self.history_blocks = nn.ModuleList(blocks)
+        else:
+            self.history_blocks = nn.ModuleList([
+                TasteTransformerBlock(
+                    c.d_model,
+                    c.n_heads,
+                    c.ffn_dim,
+                    dropout=c.dropout,
+                    n_kv_heads=c.n_kv_heads,
+                    use_qk_norm=c.use_qk_norm,
+                )
+                for _ in range(int(c.n_layers))
+            ])
         self.history_norm = RMSNorm(c.d_model)
 
+        # Opt-in Final-Block Width Branching (arXiv:2612.04683; strictly causal per-position gate)
+        self._has_final_block_branch: bool = bool(
+            c.use_final_block_branch and int(c.final_branch_n) >= 2 and int(c.n_layers) >= 1
+        )
+        if self._has_final_block_branch:
+            n_br = int(c.final_branch_n)
+            offsets = torch.empty(n_br - 1, c.d_model)
+            nn.init.normal_(offsets, mean=0.0, std=1e-2)
+            self.final_branch_offsets = nn.Parameter(offsets)
+            self.final_branch_gate = nn.Linear(c.d_model, n_br, bias=True)
+            nn.init.zeros_(self.final_branch_gate.weight)
+            with torch.no_grad():
+                self.final_branch_gate.bias.fill_(-6.0)
+                self.final_branch_gate.bias[0] = 0.0
+        else:
+            self.register_parameter("final_branch_offsets", None)
+            self.final_branch_gate = None
+
         # Multi-query positive user-taste cross-attention stack
+        n_pos_q = c.effective_n_pos_queries
         self.pos_queries = nn.Parameter(
-            torch.randn(c.n_pos_queries, c.d_model) * (1.0 / math.sqrt(float(c.d_model)))
+            torch.randn(n_pos_q, c.d_model) * (1.0 / math.sqrt(float(c.d_model)))
         )
         self.pos_cross_blocks = nn.ModuleList([
             CrossTasteBlock(
@@ -1924,6 +2516,9 @@ class UserTasteTransformer(nn.Module):
         self.pos_eng_bias_scale = nn.Parameter(torch.tensor(0.5, dtype=torch.float32))
 
         self.maxsim_head = MaxSimScoringHead(c)
+        self.aspect_head: MultiAspectColBERTScoringHead | None = (
+            MultiAspectColBERTScoringHead(c) if int(c.n_aspects) > 0 else None
+        )
         self.skip_veto_head = SkipVetoHead(c)
 
         # Phase 2 Crucible session-geometry scoring head + optional non-trainable catalog_mean buffer
@@ -1970,6 +2565,82 @@ class UserTasteTransformer(nn.Module):
         if bad:
             raise AssertionError(f"Item-ID nn.Embedding tables are strictly forbidden: {bad}")
 
+    def load_state_dict_warm_start(
+        self,
+        state_dict: dict[str, torch.Tensor],
+        *,
+        src_cfg: TasteXfmrConfig | dict[str, Any] | None = None,
+        allow_pos_query_expand: bool = False,
+    ) -> dict[str, list[str]]:
+        """Warm-start matching weights via `strict=False`, preserving new ParaTTT/branch params.
+
+        When `src_cfg` is provided, automatically permutes `audio_tokenizer` input columns if
+        upgrading a legacy packed-`global_acoustic` (`2496-d`) checkpoint into split-`clap2_l`
+        layout via the shared `compute_split_clap2_l_perm` / `build_clap2_l_col_perm` helpers.
+        Fails closed (`ValueError`) if `src_cfg` is omitted when loading a legacy (`n_aspects == 0`)
+        state_dict into a split-`clap2_l` (`clap2_l_dim > 0` and `acoustic_mrl_dim > 0`) target,
+        on incompatible shapes (except optional `pos_queries` row expansion), or on non-finite tensors.
+        """
+        col_perm_t: torch.Tensor | None = None
+        if src_cfg is not None:
+            src_cfg_obj = src_cfg if isinstance(src_cfg, TasteXfmrConfig) else TasteXfmrConfig(**src_cfg)
+            split_perm = compute_split_clap2_l_perm(src_cfg_obj, self.cfg)
+            if split_perm is not None:
+                raw_sec_d = int(self.audio_tokenizer.sec_in_norm.weight.shape[0])
+                col_perm_t = build_clap2_l_col_perm(split_perm, raw_sec_d)
+        elif (
+            int(self.cfg.clap2_l_dim) > 0
+            and int(self.cfg.acoustic_mrl_dim) > 0
+            and _is_legacy_state_dict(state_dict)
+        ):
+            raise ValueError(
+                "Fail-closed: src_cfg is required when warm-starting a split-clap2_l model "
+                f"(clap2_l_dim={self.cfg.clap2_l_dim}, acoustic_mrl_dim={self.cfg.acoustic_mrl_dim}) "
+                "from a legacy (n_aspects == 0) state_dict to prevent silent clap2_l <-> acoustic_mrl swap."
+            )
+
+        dst_state = self.state_dict()
+        loaded_state: dict[str, torch.Tensor] = {}
+        loaded_keys: list[str] = []
+        missing_keys: list[str] = []
+        for k, dst_t in dst_state.items():
+            if k not in state_dict:
+                missing_keys.append(k)
+                continue
+            src_t = state_dict[k].to(device=dst_t.device, dtype=dst_t.dtype)
+            if tuple(src_t.shape) == tuple(dst_t.shape):
+                if col_perm_t is not None:
+                    src_t = apply_clap2_l_col_perm(k, src_t, col_perm_t)
+                loaded_state[k] = src_t
+                loaded_keys.append(k)
+            elif (
+                allow_pos_query_expand
+                and k == "pos_queries"
+                and src_t.ndim == 2
+                and dst_t.ndim == 2
+                and src_t.shape[1] == dst_t.shape[1]
+            ):
+                merged = dst_t.clone()
+                n_copy = min(int(src_t.shape[0]), int(dst_t.shape[0]))
+                merged[:n_copy] = src_t[:n_copy]
+                loaded_state[k] = merged
+                loaded_keys.append(k)
+            else:
+                raise ValueError(
+                    f"Fail-closed: incompatible shape during warm-start for key={k!r}: "
+                    f"ckpt={tuple(src_t.shape)} vs model={tuple(dst_t.shape)}"
+                )
+        unexpected_keys = [k for k in state_dict.keys() if k not in dst_state]
+        self.load_state_dict(loaded_state, strict=False)
+        for k, v in self.state_dict().items():
+            if v.is_floating_point() and not bool(torch.isfinite(v).all().item()):
+                raise ValueError(f"Fail-closed: non-finite tensor after warm-start for key={k!r}")
+        return {
+            "loaded": loaded_keys,
+            "missing": missing_keys,
+            "unexpected": unexpected_keys,
+        }
+
     def _get_rope(self, seq_len: int, device: torch.device, dtype: torch.dtype) -> tuple[torch.Tensor, torch.Tensor]:
         if seq_len <= self.rope_cos.shape[2]:
             return self.rope_cos.to(device=device, dtype=dtype), self.rope_sin.to(device=device, dtype=dtype)
@@ -1983,8 +2654,18 @@ class UserTasteTransformer(nn.Module):
         cand_audio: TrackAudioFeatures,
         *,
         cf_keep_mask: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        """Encode candidate tracks `(*lead)` into L2-normalized `(*lead, K, d_section)` section tokens."""
+        return_aspects: bool = False,
+    ) -> Any:
+        """Encode candidate tracks `(*lead)` into L2-normalized `(*lead, K, d_section)` section tokens.
+
+        When `return_aspects=True`, returns `(sec_tokens, aspect_tokens)` where `aspect_tokens`
+        has shape `(*lead, K, n_aspects, d_aspect)` (or `None` when `n_aspects == 0`).
+        """
+        if return_aspects:
+            sec_tokens, _, _, aspect_tokens = self.audio_tokenizer(
+                cand_audio, cf_keep_mask=cf_keep_mask, return_aspects=True
+            )
+            return sec_tokens, aspect_tokens
         sec_tokens, _, _ = self.audio_tokenizer(cand_audio, cf_keep_mask=cf_keep_mask)
         return sec_tokens
 
@@ -2060,6 +2741,11 @@ class UserTasteTransformer(nn.Module):
                         if train_catalog_audio.cf_emb is not None
                         else None
                     ),
+                    clap2_l_emb=(
+                        train_catalog_audio.clap2_l_emb[start:end]
+                        if train_catalog_audio.clap2_l_emb is not None
+                        else None
+                    ),
                 ).to(device=dev, dtype=param_dtype)
                 sec_tok = self.encode_candidates(sub)
                 track_vecs = pool_track_section_vectors(sec_tok, section_valid_mask=None)
@@ -2088,6 +2774,38 @@ class UserTasteTransformer(nn.Module):
         history event `t` pools only sections `k < ceil(clamp(completion_ratio[t], 0, 1) * K)`
         with `k=0` always retained).
         """
+        mask_b = hist_mask.to(device=hist_audio.stream_compact.device, dtype=torch.bool)
+        if self._has_parattt_hybrid or self._has_final_block_branch:
+            # Replace NaN/Inf in masked pad slots before audio/engagement tokenizers so backward
+            # through RMSNorm/Linear cannot produce 0.0 * NaN = NaN grads (e.g. sec_pos_emb).
+            def _mf_tail(t: torch.Tensor | None) -> torch.Tensor | None:
+                if t is None:
+                    return None
+                m = mask_b.view(*mask_b.shape, *([1] * (t.ndim - mask_b.ndim)))
+                return t.masked_fill(~m, 0.0)
+
+            hist_audio = TrackAudioFeatures(
+                stream_compact=_mf_tail(hist_audio.stream_compact),  # type: ignore[arg-type]
+                trajectory=_mf_tail(hist_audio.trajectory),  # type: ignore[arg-type]
+                dynamics_16=_mf_tail(hist_audio.dynamics_16),  # type: ignore[arg-type]
+                stem_active=_mf_tail(hist_audio.stem_active),  # type: ignore[arg-type]
+                global_acoustic=_mf_tail(hist_audio.global_acoustic),
+                acoustic_mrl_emb=_mf_tail(hist_audio.acoustic_mrl_emb),
+                cf_emb=_mf_tail(hist_audio.cf_emb),
+                clap2_l_emb=_mf_tail(hist_audio.clap2_l_emb),
+            )
+            hist_engagement = ImplicitEngagement(
+                completion_ratio=_mf_tail(hist_engagement.completion_ratio),  # type: ignore[arg-type]
+                play_count=_mf_tail(hist_engagement.play_count),  # type: ignore[arg-type]
+                recency_sec=_mf_tail(hist_engagement.recency_sec),  # type: ignore[arg-type]
+                delta_prev_sec=_mf_tail(hist_engagement.delta_prev_sec),  # type: ignore[arg-type]
+                session_boundary=_mf_tail(hist_engagement.session_boundary),  # type: ignore[arg-type]
+                rel_age_days=_mf_tail(hist_engagement.rel_age_days),
+                prev_is_skip_proxy=_mf_tail(hist_engagement.prev_is_skip_proxy),
+                is_skip_proxy=_mf_tail(hist_engagement.is_skip_proxy),
+                causal_completion_v2=_mf_tail(hist_engagement.causal_completion_v2),
+            )
+
         heard_mask: torch.Tensor | None = None
         if self.cfg.causal_heard_section_mask:
             heard_mask = build_heard_section_mask(
@@ -2126,16 +2844,107 @@ class UserTasteTransformer(nn.Module):
             hist_engagement,
             z_step=geom["z_step"] if (geom is not None and self.cfg.use_step_coherence) else None,
         )
-        x = x * mask_b.unsqueeze(-1).to(dtype=x.dtype)
+        if self._has_parattt_hybrid or self._has_final_block_branch:
+            x = x.masked_fill(~mask_b.unsqueeze(-1), 0.0)
+        else:
+            x = x * mask_b.unsqueeze(-1).to(dtype=x.dtype)
 
         T = x.shape[1]
         max_pos = int(pos_ids.max().item()) + 1 if pos_ids is not None and pos_ids.numel() > 0 else T
         cos, sin = self._get_rope(max(T, max_pos), x.device, x.dtype)
 
-        for blk in self.history_blocks:
-            x = blk(x, cos, sin, valid_mask=mask_b, pos_ids=pos_ids)
+        # Strictly causal engagement signals for ParaTTT layers: NEVER pass unshifted is_skip_proxy
+        # or unshifted completion_v2 (when causal_completion_v2 is available).
+        pt_dt_prev: torch.Tensor | None = None
+        pt_comp: torch.Tensor | None = None
+        pt_plays: torch.Tensor | None = None
+        pt_prev_skip: torch.Tensor | None = None
+        if self._has_parattt_hybrid:
+            pt_dt_prev = _sanitize_nonneg_scalar(
+                hist_engagement.delta_prev_sec, device=x.device
+            ).masked_fill(~mask_b, 0.0)
+            comp_src = (
+                hist_engagement.causal_completion_v2
+                if hist_engagement.causal_completion_v2 is not None
+                else hist_engagement.completion_ratio
+            )
+            pt_comp = _sanitize_completion_ratio(comp_src, device=x.device).masked_fill(~mask_b, 0.0)
+            pt_plays = _sanitize_nonneg_scalar(
+                hist_engagement.play_count, device=x.device
+            ).masked_fill(~mask_b, 0.0)
+            if hist_engagement.prev_is_skip_proxy is not None:
+                pt_prev_skip = _sanitize_unit_flag(
+                    hist_engagement.prev_is_skip_proxy, device=x.device
+                ).masked_fill(~mask_b, 0.0)
 
-        hist_ctx = self.history_norm(x) * mask_b.unsqueeze(-1).to(dtype=x.dtype)
+        def _run_block(
+            blk_idx: int,
+            blk: nn.Module,
+            h_in: torch.Tensor,
+            h_mask: torch.Tensor,
+            h_pos_ids: torch.Tensor | None,
+            h_dt: torch.Tensor | None,
+            h_comp: torch.Tensor | None,
+            h_plays: torch.Tensor | None,
+            h_skip: torch.Tensor | None,
+        ) -> torch.Tensor:
+            if blk_idx in self._parattt_layer_set:
+                return blk(
+                    h_in,
+                    valid_mask=h_mask,
+                    dt_prev=h_dt,
+                    completion=h_comp,
+                    plays=h_plays,
+                    skip_flag=h_skip,
+                )
+            return blk(h_in, cos, sin, valid_mask=h_mask, pos_ids=h_pos_ids)
+
+        n_blocks = len(self.history_blocks)
+        for blk_idx, blk in enumerate(self.history_blocks):
+            is_branched_last = (
+                self._has_final_block_branch
+                and blk_idx == n_blocks - 1
+                and self.final_branch_offsets is not None
+                and self.final_branch_gate is not None
+            )
+            if is_branched_last:
+                n_br = int(self.cfg.final_branch_n)
+                h_base = x.masked_fill(~mask_b.unsqueeze(-1), 0.0)
+                branches = [h_base]
+                for k_br in range(n_br - 1):
+                    off = self.final_branch_offsets[k_br].to(dtype=h_base.dtype).view(1, 1, -1)
+                    branches.append((h_base + off).masked_fill(~mask_b.unsqueeze(-1), 0.0))
+                h_all = torch.cat(branches, dim=0)
+                mask_all = mask_b.repeat(n_br, 1)
+                if pos_ids is None:
+                    pos_all = None
+                elif pos_ids.ndim == 2:
+                    pos_all = pos_ids.repeat(n_br, 1)
+                else:
+                    pos_all = pos_ids
+                dt_all = pt_dt_prev.repeat(n_br, 1) if pt_dt_prev is not None else None
+                comp_all = pt_comp.repeat(n_br, 1) if pt_comp is not None else None
+                plays_all = pt_plays.repeat(n_br, 1) if pt_plays is not None else None
+                skip_all = pt_prev_skip.repeat(n_br, 1) if pt_prev_skip is not None else None
+                y_all = _run_block(
+                    blk_idx, blk, h_all, mask_all, pos_all, dt_all, comp_all, plays_all, skip_all
+                )
+                y_br = torch.stack(y_all.chunk(n_br, dim=0), dim=2)  # (B, T, N, D)
+                g_logits = self.final_branch_gate(h_base).float()
+                g = torch.softmax(g_logits, dim=-1).to(dtype=y_br.dtype)  # (B, T, N)
+                x = (g.unsqueeze(-1) * y_br).sum(dim=2).masked_fill(~mask_b.unsqueeze(-1), 0.0)
+            elif self._has_parattt_hybrid or self._has_final_block_branch:
+                x = _run_block(
+                    blk_idx, blk, x, mask_b, pos_ids, pt_dt_prev, pt_comp, pt_plays, pt_prev_skip
+                )
+                x = x.masked_fill(~mask_b.unsqueeze(-1), 0.0)
+            else:
+                x = blk(x, cos, sin, valid_mask=mask_b, pos_ids=pos_ids)
+
+        if self._has_parattt_hybrid or self._has_final_block_branch:
+            hist_ctx = self.history_norm(x).masked_fill(~mask_b.unsqueeze(-1), 0.0)
+        else:
+            hist_ctx = self.history_norm(x) * mask_b.unsqueeze(-1).to(dtype=x.dtype)
         out: dict[str, torch.Tensor] = {
             "hist_ctx": hist_ctx,
             "hist_sec_tokens": sec_tokens,
@@ -2178,6 +2987,11 @@ class UserTasteTransformer(nn.Module):
                     if hist_audio.cf_emb is not None
                     else None
                 ),
+                clap2_l_emb=(
+                    hist_audio.clap2_l_emb[:, :p]
+                    if hist_audio.clap2_l_emb is not None
+                    else None
+                ),
             )
             hist_engagement = ImplicitEngagement(
                 completion_ratio=hist_engagement.completion_ratio[:, :p],
@@ -2185,6 +2999,26 @@ class UserTasteTransformer(nn.Module):
                 recency_sec=hist_engagement.recency_sec[:, :p],
                 delta_prev_sec=hist_engagement.delta_prev_sec[:, :p],
                 session_boundary=hist_engagement.session_boundary[:, :p],
+                rel_age_days=(
+                    hist_engagement.rel_age_days[:, :p]
+                    if hist_engagement.rel_age_days is not None
+                    else None
+                ),
+                prev_is_skip_proxy=(
+                    hist_engagement.prev_is_skip_proxy[:, :p]
+                    if hist_engagement.prev_is_skip_proxy is not None
+                    else None
+                ),
+                is_skip_proxy=(
+                    hist_engagement.is_skip_proxy[:, :p]
+                    if hist_engagement.is_skip_proxy is not None
+                    else None
+                ),
+                causal_completion_v2=(
+                    hist_engagement.causal_completion_v2[:, :p]
+                    if hist_engagement.causal_completion_v2 is not None
+                    else None
+                ),
             )
             hist_mask = hist_mask[:, :p]
 
@@ -2203,18 +3037,29 @@ class UserTasteTransformer(nn.Module):
         eng_signal = (comp - float(self.cfg.skip_threshold)) + 0.15 * plays
         pos_bias = (self.pos_eng_bias_scale * eng_signal)[:, None, None, :]  # (B, 1, 1, T)
 
-        q_pos = self.pos_queries.to(dtype=hist_ctx.dtype).unsqueeze(0).expand(B, self.cfg.n_pos_queries, self.cfg.d_model)
+        q_pos = self.pos_queries.to(dtype=hist_ctx.dtype).unsqueeze(0).expand(
+            B, self.cfg.effective_n_pos_queries, self.cfg.d_model
+        )
         for blk in self.pos_cross_blocks:
             q_pos = blk(q_pos, hist_ctx, kv_valid_mask=mask_b, kv_bias=pos_bias)
         q_pos = self.pos_out_norm(q_pos)
         pos_sec_q, pos_w = self.maxsim_head.project_queries(q_pos)
 
         # Negative skip-veto prototypes cross-attend over section tokens of skipped events ONLY.
+        # Mask last valid history index so `is_skip_proxy[L_b - 1]` cannot leak target timestamp.
+        safe_skip_override = (
+            _mask_last_valid_position(
+                _sanitize_unit_flag(hist_engagement.is_skip_proxy, device=hist_ctx.device), mask_b
+            )
+            if hist_engagement.is_skip_proxy is not None
+            else None
+        )
         neg_sec_q, neg_w, has_skips = self.skip_veto_head.encode_skip_prototypes(
             hist_ctx=hist_ctx,
             hist_sec_hidden=hist_sec_hidden,
             completion_ratio=hist_engagement.completion_ratio.to(device=hist_ctx.device),
             hist_mask=mask_b,
+            skip_mask_override=safe_skip_override,
         )
 
         state: dict[str, torch.Tensor] = {
@@ -2225,6 +3070,26 @@ class UserTasteTransformer(nn.Module):
             "user_neg_weights": neg_w,
             "has_skips": has_skips,
         }
+        if self.aspect_head is not None:
+            if cf_keep_mask is not None:
+                cf_active = cf_keep_mask.to(device=hist_ctx.device, dtype=torch.bool)
+            else:
+                cf_active = torch.ones((B,), device=hist_ctx.device, dtype=torch.bool)
+            if hist_audio.cf_emb is None:
+                cf_active = torch.zeros((B,), device=hist_ctx.device, dtype=torch.bool)
+            else:
+                cf_clean = torch.nan_to_num(
+                    hist_audio.cf_emb.to(device=hist_ctx.device, dtype=torch.float32),
+                    nan=0.0,
+                    posinf=0.0,
+                    neginf=0.0,
+                )
+                cf_has_data = (cf_clean.abs().amax(dim=-1) * mask_b.float()).amax(dim=-1) > 1e-6
+                cf_active = cf_active & cf_has_data
+            ua_q, ua_w, ua_g = self.aspect_head.project_user_aspects(q_pos, cf_active_mask=cf_active)
+            state["user_aspect_queries"] = ua_q
+            state["user_aspect_proto_weights"] = ua_w
+            state["user_aspect_gates"] = ua_g
         if self._has_crucible_primitives:
             for k in (
                 "z_step",
@@ -2244,14 +3109,33 @@ class UserTasteTransformer(nn.Module):
         user_state: dict[str, torch.Tensor],
         cand_sections: torch.Tensor,
         *,
+        cand_aspects: torch.Tensor | None = None,
         apply_temperature: bool = True,
     ) -> dict[str, torch.Tensor]:
         """Score pre-encoded candidate section tokens `(B, C, K, d_sec)` or `(C, K, d_sec)`."""
-        pos_scores, max_sim_per_q, best_sec = self.maxsim_head.score_sections(
+        legacy_pos_scores, max_sim_per_q, best_sec = self.maxsim_head.score_sections(
             user_state["user_pos_queries"],
             user_state["user_pos_weights"],
             cand_sections,
         )
+        aspect_scores: torch.Tensor | None = None
+        per_aspect_scores: torch.Tensor | None = None
+        if (
+            self.aspect_head is not None
+            and cand_aspects is not None
+            and "user_aspect_queries" in user_state
+        ):
+            aspect_scores, per_aspect_scores = self.aspect_head.score_aspects(
+                user_state["user_aspect_queries"],
+                user_state["user_aspect_proto_weights"],
+                user_state["user_aspect_gates"],
+                cand_aspects,
+            )
+            alpha = torch.sigmoid(self.aspect_head.aspect_blend_logit).to(dtype=legacy_pos_scores.dtype)
+            pos_scores = alpha * aspect_scores + (1.0 - alpha) * legacy_pos_scores
+        else:
+            pos_scores = legacy_pos_scores
+
         veto_penalty, neg_match = self.skip_veto_head.compute_veto(
             user_state["user_neg_queries"],
             user_state["user_neg_weights"],
@@ -2287,6 +3171,10 @@ class UserTasteTransformer(nn.Module):
             "best_section_idx": best_sec,
             "temperature": tau,
         }
+        if aspect_scores is not None and per_aspect_scores is not None:
+            result["aspect_pos_scores"] = aspect_scores
+            result["per_aspect_scores"] = per_aspect_scores
+            result["legacy_pos_scores"] = legacy_pos_scores
         if crucible_out is not None:
             result.update(crucible_out)
         return result
@@ -2299,6 +3187,7 @@ class UserTasteTransformer(nn.Module):
         cand_audio: TrackAudioFeatures | None = None,
         *,
         cand_sections: torch.Tensor | None = None,
+        cand_aspects: torch.Tensor | None = None,
         prefix_len: int | None = None,
         apply_temperature: bool = True,
     ) -> dict[str, torch.Tensor]:
@@ -2313,28 +3202,34 @@ class UserTasteTransformer(nn.Module):
                 >= float(self.cfg.cf_dropout_prob)
             )
 
+        need_aspects = self.aspect_head is not None
         if cand_sections is None:
             if cand_audio is None:
                 raise ValueError("Must provide either cand_audio or pre-encoded cand_sections")
             cand_lead = cand_audio.stream_compact.shape[:-3]
             if cf_keep_mask is not None and len(cand_lead) == 1:
-                # Shared 1D (C,) candidate pool during training with per-user CF dropout:
-                # encode once with CF kept and once with CF zeroed (O(2C)), then select per user
-                # so dropped users receive exact 0%-CF pure-audio candidate tokens.
                 dev_c = cand_audio.stream_compact.device
-                cand_with_cf = self.encode_candidates(
+                cand_with_cf, asp_with_cf = self.encode_candidates(
                     cand_audio,
                     cf_keep_mask=torch.ones(cand_lead, device=dev_c, dtype=torch.bool),
+                    return_aspects=True,
                 )
-                cand_no_cf = self.encode_candidates(
+                cand_no_cf, asp_no_cf = self.encode_candidates(
                     cand_audio,
                     cf_keep_mask=torch.zeros(cand_lead, device=dev_c, dtype=torch.bool),
+                    return_aspects=True,
                 )
                 cand_sections = torch.where(
                     cf_keep_mask[:, None, None, None],
                     cand_with_cf.unsqueeze(0),
                     cand_no_cf.unsqueeze(0),
                 )
+                if need_aspects and asp_with_cf is not None and asp_no_cf is not None:
+                    cand_aspects = torch.where(
+                        cf_keep_mask[:, None, None, None, None],
+                        asp_with_cf.unsqueeze(0),
+                        asp_no_cf.unsqueeze(0),
+                    )
             else:
                 cand_cf_keep = (
                     cf_keep_mask
@@ -2345,7 +3240,12 @@ class UserTasteTransformer(nn.Module):
                     )
                     else None
                 )
-                cand_sections = self.encode_candidates(cand_audio, cf_keep_mask=cand_cf_keep)
+                if need_aspects:
+                    cand_sections, cand_aspects = self.encode_candidates(
+                        cand_audio, cf_keep_mask=cand_cf_keep, return_aspects=True
+                    )
+                else:
+                    cand_sections = self.encode_candidates(cand_audio, cf_keep_mask=cand_cf_keep)
 
         user_state = self.encode_user_state(
             hist_audio,
@@ -2357,6 +3257,7 @@ class UserTasteTransformer(nn.Module):
         scored = self.score_candidate_sections(
             user_state,
             cand_sections,
+            cand_aspects=cand_aspects,
             apply_temperature=apply_temperature,
         )
         scored.update(user_state)
@@ -2514,6 +3415,7 @@ class AudioToTasteBridge(nn.Module):
         include_global_heads: bool = False,
         include_acoustic_mrl: bool = False,
         include_cf: bool = False,
+        include_clap2_l: bool = False,
     ):
         super().__init__()
         self.audio_encoder = audio_encoder
@@ -2521,6 +3423,7 @@ class AudioToTasteBridge(nn.Module):
         self.include_global_heads = bool(include_global_heads)
         self.include_acoustic_mrl = bool(include_acoustic_mrl)
         self.include_cf = bool(include_cf)
+        self.include_clap2_l = bool(include_clap2_l)
         self.finetune_report = configure_end_to_end_finetuning(
             self.audio_encoder,
             unfreeze_top_n=unfreeze_top_n,
@@ -2557,6 +3460,7 @@ class AudioToTasteBridge(nn.Module):
             include_global_heads=self.include_global_heads,
             include_acoustic_mrl=self.include_acoustic_mrl,
             include_cf=self.include_cf,
+            include_clap2_l=self.include_clap2_l,
         )
         return TrackAudioFeatures(
             stream_compact=taf.stream_compact.reshape(*lead, *taf.stream_compact.shape[1:]),
@@ -2576,6 +3480,11 @@ class AudioToTasteBridge(nn.Module):
             cf_emb=(
                 taf.cf_emb.reshape(*lead, *taf.cf_emb.shape[1:])
                 if taf.cf_emb is not None
+                else None
+            ),
+            clap2_l_emb=(
+                taf.clap2_l_emb.reshape(*lead, *taf.clap2_l_emb.shape[1:])
+                if taf.clap2_l_emb is not None
                 else None
             ),
         )

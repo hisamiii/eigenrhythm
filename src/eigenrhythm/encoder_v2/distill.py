@@ -29,7 +29,7 @@ import json
 import math
 import os
 import random
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, ClassVar
@@ -229,7 +229,10 @@ def _step_optimizer_skip_zero_lr_groups(optimizer: torch.optim.Optimizer) -> Non
                     saved_grads.append((p, p.grad))
                     p.grad = None
     try:
+        pre_cwd = snapshot_cautious_wd_params(optimizer)
         optimizer.step()
+        if pre_cwd:
+            apply_cautious_weight_decay_from_update(optimizer, pre_cwd)
     finally:
         for p, g in saved_grads:
             p.grad = g
@@ -3826,6 +3829,65 @@ def build_stage2_llrd_param_groups(
     return groups
 
 
+def convert_param_groups_to_cautious_wd(groups: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Convert AdamW param groups to Cautious Weight Decay (`arXiv:2510.12402`).
+
+    Moves each group's `weight_decay` into `cwd_weight_decay` and zeroes unconditional
+    `weight_decay` so `apply_cautious_weight_decay_from_update` applies decoupled WD
+    strictly where `update * param >= 0` (matching `p <- p - lr * update`).
+    """
+    for g in groups:
+        wd = float(g.get("cwd_weight_decay", g.get("weight_decay", 0.0)))
+        g["cwd_weight_decay"] = wd
+        g["weight_decay"] = 0.0
+    return groups
+
+
+@torch.no_grad()
+def snapshot_cautious_wd_params(optimizer: torch.optim.Optimizer) -> dict[int, torch.Tensor]:
+    """Snapshot pre-step parameter values for groups with active Cautious Weight Decay."""
+    if not any(float(g.get("cwd_weight_decay", 0.0)) > 0.0 for g in optimizer.param_groups):
+        return {}
+    snap: dict[int, torch.Tensor] = {}
+    for group in optimizer.param_groups:
+        wd = float(group.get("cwd_weight_decay", 0.0))
+        lr_raw = group.get("lr", 0.0)
+        lr = float(lr_raw.item()) if isinstance(lr_raw, torch.Tensor) else float(lr_raw)
+        if wd <= 0.0 or lr <= 0.0:
+            continue
+        for p in group["params"]:
+            if p.requires_grad and p.grad is not None:
+                snap[id(p)] = p.detach().clone()
+    return snap
+
+
+@torch.no_grad()
+def apply_cautious_weight_decay_from_update(
+    optimizer: torch.optim.Optimizer,
+    pre_step_params: Mapping[int, torch.Tensor],
+) -> None:
+    """Apply Cautious Weight Decay (`arXiv:2510.12402`) using the actual optimizer update direction.
+
+    For `p_after = p_before - lr * update` (e.g. AdamW momentum + adaptive scaling),
+    `update = (p_before - p_after) / lr`. Decoupled WD `-lr * wd * p_before` is applied
+    strictly on coordinates where `update * p_before >= 0`.
+    """
+    for group in optimizer.param_groups:
+        wd = float(group.get("cwd_weight_decay", 0.0))
+        lr_raw = group.get("lr", 0.0)
+        lr = float(lr_raw.item()) if isinstance(lr_raw, torch.Tensor) else float(lr_raw)
+        if wd <= 0.0 or lr <= 0.0:
+            continue
+        for p in group["params"]:
+            p_before = pre_step_params.get(id(p))
+            if p_before is None:
+                continue
+            # With lr > 0, sign(update * p_before) == sign((p_before - p_after) * p_before).
+            update = (p_before - p.data) / lr
+            mask = (update * p_before) >= 0
+            p.data.addcmul_(p_before, mask.to(p.dtype), value=-lr * wd)
+
+
 def build_v2_adamw(
     model: EncoderV2Base,
     criterion: nn.Module | None,
@@ -3842,6 +3904,7 @@ def build_v2_adamw(
     new_head_lr_mult: float = 1.0,
     new_head_prefixes: tuple[str, ...] | None = None,
     separate_new_head_groups: bool = False,
+    cautious: bool = False,
 ) -> torch.optim.AdamW:
     """Construct `AdamW(fused=True)` on CUDA/TPU, `capturable=True, foreach=False` on XLA, or CPU fallback.
 
@@ -3883,7 +3946,7 @@ def build_v2_adamw(
             exclude_cf_in_stage1=bool(exclude_cf_in_stage1),
         )
     else:
-        groups = build_adamw_param_groups(model, criterion, lr=lr, weight_decay=weight_decay, cautious=False)
+        groups = build_adamw_param_groups(model, criterion, lr=lr, weight_decay=weight_decay, cautious=bool(cautious))
         if stage == "stage1" and exclude_cf_in_stage1:
             cf_ids = {id(p) for n, p in raw_m.named_parameters() if n.startswith("cf_branch.")}
             if cf_ids:
@@ -3892,6 +3955,8 @@ def build_v2_adamw(
                     for g in groups
                 ]
                 groups = [g for g in groups if g["params"]]
+    if cautious:
+        convert_param_groups_to_cautious_wd(groups)
     any_cuda = any(p.is_cuda for g in groups for p in g["params"])
     any_tpu = any(p.device.type == "tpu" for g in groups for p in g["params"])
     any_xla = any(p.device.type == "xla" for g in groups for p in g["params"])
@@ -5866,7 +5931,10 @@ def stage2_v2_train_step(
         gnorm_t = torch.nn.utils.clip_grad_norm_(params, grad_clip, foreach=(not is_xla))
         if return_metrics:
             metrics["grad_norm"] = float(gnorm_t.item())
+    pre_cwd = snapshot_cautious_wd_params(optimizer)
     optimizer.step()
+    if pre_cwd:
+        apply_cautious_weight_decay_from_update(optimizer, pre_cwd)
     if scheduler is not None:
         _step_scheduler_device_safe(scheduler, optimizer, is_xla=is_xla)
     if ema is not None:
@@ -6046,7 +6114,10 @@ def stage2_v2_cached_train_step(
                 metrics["_loss_tensor"] = eff_loss_t
             return metrics
 
+    pre_cwd = snapshot_cautious_wd_params(optimizer)
     optimizer.step()
+    if pre_cwd:
+        apply_cautious_weight_decay_from_update(optimizer, pre_cwd)
     if post_bwd_step is not None:
         post_bwd_step.pull_steps_from_optimizer_state()
     if scheduler is not None:

@@ -106,8 +106,12 @@ def main() -> int:
             ug_lin = {k: lz[f"ug_{k}"].astype(np.float32) for k in ("pa_val", "pa_test", "s1_val", "s1_test")}
     else:
         print(f"[causal22k-eval] computing linear PA/S1 scores from {p6_npz_path.name} & {ug_npz_path.name} (cf_cache={cf_cache_dir})", flush=True)
-        p6_lin = compute_v231_linear_scores_p6(p6_data, seed=7, emb_npz=p6_npz_path, cf_cache_dir=cf_cache_dir)
-        ug_lin = compute_v231_linear_scores_ug1k(ug_data, seed=7, emb_npz=ug_npz_path, cf_cache_dir=cf_cache_dir)
+        p6_lin = compute_v231_linear_scores_p6(
+            p6_data, seed=7, emb_npz=p6_npz_path, cf_cache_dir=cf_cache_dir, device=device
+        )
+        ug_lin = compute_v231_linear_scores_ug1k(
+            ug_data, seed=7, emb_npz=ug_npz_path, cf_cache_dir=cf_cache_dir, device=device
+        )
         if lin_cache is not None:
             lin_cache.parent.mkdir(parents=True, exist_ok=True)
             np.savez(

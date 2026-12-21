@@ -71,6 +71,8 @@ DEFAULT_ON_DEVICE_CATALOG_MAX_BYTES: int = 8 * (1024 ** 3)
 
 # Peak BF16 TFLOPS lookup aligned with `scripts/w3_train_worker.py` (`#550` / `#606`)
 GPU_PEAK_BF16_TFLOPS: dict[str, float] = {
+    "MI300X": 1307.4,
+    "GFX942": 1307.4,
     "H200": 989.0,
     "H100": 989.0,
     "V6E-1": 918.0,
