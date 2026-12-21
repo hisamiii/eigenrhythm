@@ -820,18 +820,22 @@ class AudioHSTUColBERT(nn.Module):
         """P1: Set post-hoc validation calibration temperature (frozen to 1.0 during training)."""
         t_val = max(float(self.cfg.min_temperature), min(float(self.cfg.max_temperature), float(temperature)))
         with torch.no_grad():
-            self.temperature_buf.fill_(t_val)
+            t_src = torch.tensor(t_val, dtype=self.temperature_buf.dtype).to(device=self.temperature_buf.device)
+            self.temperature_buf.copy_(t_src)
 
     def set_csls_alpha(self, alpha: float) -> None:
         """Set post-hoc/eval `top5_csls` anti-hubness strength `alpha` in `[0, max_csls_alpha]`."""
         a_val = max(0.0, min(float(self.cfg.max_csls_alpha), float(alpha)))
         with torch.no_grad():
-            self.csls_alpha_buf.fill_(a_val)
+            a_src = torch.tensor(a_val, dtype=self.csls_alpha_buf.dtype).to(device=self.csls_alpha_buf.device)
+            self.csls_alpha_buf.copy_(a_src)
 
     def set_maxsim_temp(self, temp: float) -> None:
-        """P1: Update smooth-to-sharp `maxsim_temp` buffer (`0.12 -> 0.03`) in-place (zero XLA recompiles!)."""
+        """P1: Update smooth-to-sharp `maxsim_temp` buffer (`0.12 -> 0.03`) via tensor `.copy_` (zero XLA HLO constant bake)."""
+        t_val = max(0.0, float(temp))
         with torch.no_grad():
-            self.maxsim_temp_buf.fill_(max(0.0, float(temp)))
+            t_src = torch.tensor(t_val, dtype=self.maxsim_temp_buf.dtype).to(device=self.maxsim_temp_buf.device)
+            self.maxsim_temp_buf.copy_(t_src)
 
     def assert_no_item_id_tables(self) -> None:
         """Runtime contract assertion guaranteeing zero item-ID lookup tables inside AudioHSTU."""

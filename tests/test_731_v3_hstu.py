@@ -1059,22 +1059,26 @@ def test_gate_real_mega_shard_loader_and_zero_val_leak(tmp_path: Path) -> None:
         f"VAL-ONLY ITEM LEAKAGE DETECTED: {len(train_items_set & val_only_items)} val-only items inside _train_items!"
     )
 
-    # 3. Sample batches directly from real shards and prove ALL 4 graded engagement tiers (-2, -1, +1, +2) populate!
+    # 3. Sample batches directly from real shards and prove strictly causal tiers (-2, +1, +2) populate in h_tier
+    #    while retrospective 90-day one_and_done_flag populates future oad_neg_valid (never leaking into h_tier!).
     tier_counts = {
         ENGAGEMENT_TIER_SKIP: 0,
         ENGAGEMENT_TIER_ONE_AND_DONE: 0,
         ENGAGEMENT_TIER_EXPLORATORY: 0,
         ENGAGEMENT_TIER_STICKY: 0,
     }
+    oad_future_total = 0
     for _ in range(28):
         b = sampler.sample_batch()
         valid_tiers = b["h_tier"][b["h_mask"]]
         for tv in tier_counts:
             tier_counts[tv] += int(np.sum(valid_tiers == tv))
+        oad_future_total += int(np.sum(b["oad_neg_valid"]))
         # Ensure extra_negs never contain any val-only item
         assert len(set(b["extra_negs"].tolist()) & val_only_items) == 0
-    for tv, cnt in tier_counts.items():
-        assert cnt > 0, f"Expected non-zero count for real engagement tier {tv}, got {tier_counts}"
+    for tv in (ENGAGEMENT_TIER_SKIP, ENGAGEMENT_TIER_EXPLORATORY, ENGAGEMENT_TIER_STICKY):
+        assert tier_counts[tv] > 0, f"Expected non-zero count for real causal tier {tv}, got {tier_counts}"
+    assert oad_future_total > 0, f"Expected non-zero future one-and-done targets (oad_neg_valid), got {oad_future_total}"
 
     # 4. Run real 2-step Phase-1 (hstu_only) AND Phase-2 (joint_cotrain) training loops end-to-end against real shards!
     p1_cfg = t731.Train731Config(
@@ -1622,3 +1626,408 @@ def test_p1_upgrades_logq_frozen_temp_proto_balance_and_self_attn() -> None:
     assert len(hstu.pos_self_blocks) == 1
     assert hstu.pos_self_blocks[0].qkv.weight.grad is not None
     assert float(hstu.pos_self_blocks[0].qkv.weight.grad.abs().max().item()) > 0.0
+
+
+# ---------------------------------------------------------------------------
+# Audit #2 Regression Tests (4 Launch / Leakage / XLA Blockers)
+# ---------------------------------------------------------------------------
+
+
+def _write_synthetic_mega_shard(shard_dir: Path, *, oad_value: int = 1) -> None:
+    """Create a minimal read-only-compatible wave0 mega-shard fixture on disk."""
+    shard_dir.mkdir(parents=True, exist_ok=True)
+    n_users = 8
+    seq_len = 24
+    total_events = n_users * seq_len
+    user_ptr = np.arange(0, total_events + 1, seq_len, dtype=np.int64)
+    user_split = np.zeros((n_users,), dtype=np.int8)
+    user_split[-2:] = 1  # 6 train users, 2 val users
+
+    rng = np.random.default_rng(12345)
+    item_idx = rng.integers(0, 40, size=(total_events,), dtype=np.int64)
+    artist_id = (item_idx % 20).astype(np.int64)
+    # Give future tail disjoint artists so unseen-artist positive + OAD target extraction fires
+    for u in range(n_users):
+        st = int(user_ptr[u])
+        item_idx[st + 12 : st + seq_len] = 40 + (u * 12 + np.arange(12))
+        artist_id[st + 12 : st + seq_len] = 100 + (u * 12 + np.arange(12))
+
+    delta_prev = np.full((total_events,), 180.0, dtype=np.float32)
+    sess_b = np.zeros((total_events,), dtype=np.int8)
+    sess_b[::6] = 1
+    completion = np.full((total_events,), 0.85, dtype=np.float32)
+    causal_comp = np.full((total_events,), 0.85, dtype=np.float16)
+    plays_so_far = np.ones((total_events,), dtype=np.int32)
+    plays_so_far[::3] = 3
+    cet = np.where(plays_so_far >= 3, 2, 0).astype(np.int8)
+    et = cet.copy()
+    ras = np.zeros((total_events,), dtype=np.uint8)
+    ras[2::8] = 1
+    skp = np.zeros((total_events,), dtype=np.uint8)
+    stk = (plays_so_far >= 3).astype(np.uint8)
+    fb = np.zeros((total_events,), dtype=np.int8)
+    oad = np.full((total_events,), int(oad_value), dtype=np.uint8)
+    # Val users always have one_and_done_flag == 0 in real shards
+    oad[int(user_ptr[6]) :] = 0
+
+    (shard_dir / "manifest.json").write_text('{"checks": {"final_test_touched": false}}', encoding="utf-8")
+    np.save(shard_dir / "user_ptr.npy", user_ptr)
+    np.save(shard_dir / "user_split.npy", user_split)
+    np.save(shard_dir / "item_idx.npy", item_idx)
+    np.save(shard_dir / "artist_id.npy", artist_id)
+    np.save(shard_dir / "delta_prev_sec.npy", delta_prev)
+    np.save(shard_dir / "session_boundary.npy", sess_b)
+    np.save(shard_dir / "completion.npy", completion)
+    np.save(shard_dir / "causal_completion_v2.npy", causal_comp)
+    np.save(shard_dir / "plays_so_far_track.npy", plays_so_far)
+    np.save(shard_dir / "causal_engagement_tier.npy", cet)
+    np.save(shard_dir / "engagement_tier.npy", et)
+    np.save(shard_dir / "rapid_advance_skip_flag.npy", ras)
+    np.save(shard_dir / "is_skip_proxy.npy", skp)
+    np.save(shard_dir / "sticky_flag.npy", stk)
+    np.save(shard_dir / "explicit_feedback.npy", fb)
+    np.save(shard_dir / "one_and_done_flag.npy", oad)
+
+
+def test_audit2_no_future_oad_in_h_tier(tmp_path: Path) -> None:
+    """Audit #2 Blocker 1: retrospective 90d one_and_done_flag NEVER enters causal h_tier (stays on fut_oad only)."""
+    import train_731_v6e1 as t731
+
+    dir_a = tmp_path / "shard_oad_1"
+    dir_b = tmp_path / "shard_oad_0"
+    _write_synthetic_mega_shard(dir_a, oad_value=1)
+    _write_synthetic_mega_shard(dir_b, oad_value=0)
+
+    s_a = t731.MegaTasteGraphSampler(dir_a, batch_size=4, l_fast=12, l_slow=4, k_causal=6, k_neg_targets=6, seed=901)
+    s_b = t731.MegaTasteGraphSampler(dir_b, batch_size=4, l_fast=12, l_slow=4, k_causal=6, k_neg_targets=6, seed=901)
+
+    b_a = s_a.sample_batch()
+    b_b = s_b.sample_batch()
+
+    # Perturbing one_and_done_flag across the entire shard MUST produce EXACT 0 diff on causal h_tier!
+    assert np.array_equal(b_a["h_tier"], b_b["h_tier"]), (
+        f"Future-target leakage! one_and_done_flag mutated causal h_tier: "
+        f"diff_count={int(np.sum(b_a['h_tier'] != b_b['h_tier']))}"
+    )
+    assert np.array_equal(b_a["h_is_skip_proxy"], b_b["h_is_skip_proxy"])
+    # Meanwhile, future target oad_neg_valid MUST still receive one_and_done_flag!
+    assert int(np.sum(b_a["oad_neg_valid"])) > 0, "Expected future oad_neg_valid to be populated when one_and_done_flag=1"
+    assert int(np.sum(b_b["oad_neg_valid"])) == 0, "Expected 0 future oad_neg_valid when one_and_done_flag=0"
+
+    # Also verify rapid_advance_skip_flag is strictly masked at the final history position (n_fast - 1)
+    for bi in range(b_a["h_mask"].shape[0]):
+        n_valid = int(np.sum(b_a["h_mask"][bi]))
+        if n_valid >= 1:
+            assert float(b_a["h_is_skip_proxy"][bi, n_valid - 1]) == 0.0
+
+
+def test_audit2_xla_hygiene_no_fill_masked_select_cpu_sync(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Audit #2 Blocker 2: no .fill_ in set_maxsim_temp, no masked_select in CKA, capturable AdamW, 0 .cpu()/.numpy() on non-log steps."""
+    import ast
+    import inspect
+
+    import train_731_v6e1 as t731
+
+    # 1. set_maxsim_temp / set_posthoc_temperature / set_csls_alpha use .copy_ and ZERO .fill_
+    for fn in (
+        AudioHSTUColBERT.set_maxsim_temp,
+        AudioHSTUColBERT.set_posthoc_temperature,
+        AudioHSTUColBERT.set_csls_alpha,
+    ):
+        tree = ast.parse(inspect.getsource(fn).lstrip())
+        attrs = [
+            node.func.attr
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+        ]
+        assert "fill_" not in attrs, f"{fn.__name__} must not call .fill_ (bakes HLO constants on XLA)"
+        assert "copy_" in attrs, f"{fn.__name__} must use .copy_ from tensor"
+
+    hstu = AudioHSTUColBERT(AudioHSTUConfig.tiny(d_aspect=16))
+    hstu.set_maxsim_temp(0.07)
+    assert abs(float(hstu.maxsim_temp_buf.item()) - 0.07) < 1e-6
+
+    # 2. compute_cross_aspect_decorrelation_loss has ZERO masked_select and matches explicit off-diagonal formula
+    cka_tree = ast.parse(inspect.getsource(compute_cross_aspect_decorrelation_loss))
+    cka_attrs = [
+        node.func.attr
+        for node in ast.walk(cka_tree)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+    ]
+    assert "masked_select" not in cka_attrs, "compute_cross_aspect_decorrelation_loss must not use dynamic masked_select!"
+    torch.manual_seed(911)
+    asp = torch.randn(8, 8, 16)
+    asp = asp / asp.norm(dim=-1, keepdim=True)
+    vm = torch.tensor([True, True, True, True, True, True, False, False])
+    v_static = float(compute_cross_aspect_decorrelation_loss(asp, valid_mask=vm).item())
+    # Independent reference off-diagonal CKA
+    z = asp[vm]
+    zc = z - z.mean(dim=0, keepdim=True)
+    grams = [zc[:, m] @ zc[:, m].T for m in range(8)]
+    ref_vals = []
+    for i in range(8):
+        for j in range(8):
+            if i == j:
+                continue
+            num = (grams[i] * grams[j]).sum()
+            den = grams[i].norm() * grams[j].norm()
+            ref_vals.append(max(0.0, float((num / den.clamp_min(1e-6)).item())))
+    assert abs(v_static - (sum(ref_vals) / len(ref_vals))) < 1e-5
+
+    # 3. build_optimizer sets capturable=True, foreach=False, fused=False on XLA / tensor lr
+    enc = EncoderV3ChunkAggNet(EncoderV3Config.tiny())
+    cfg_xla = t731.Train731Config(preset="tiny", steps=2)
+    opt_xla = t731.build_optimizer(enc, hstu, cfg_xla, is_xla=True, device=torch.device("cpu"))
+    assert opt_xla.defaults["capturable"] is True
+    assert opt_xla.defaults["foreach"] is False
+    assert opt_xla.defaults["fused"] is False
+    for g in opt_xla.param_groups:
+        assert isinstance(g["lr"], torch.Tensor)
+    # Non-XLA CPU optimizer uses scalar lr and steps cleanly
+    opt_cpu = t731.build_optimizer(enc, hstu, cfg_xla, is_xla=False, device=torch.device("cpu"))
+    assert opt_cpu.defaults["capturable"] is False
+    p0 = opt_cpu.param_groups[0]["params"][0]
+    p0.grad = torch.ones_like(p0) * 1e-3
+    opt_cpu.step()
+
+    # 4. Zero .cpu() / .numpy() host-sync calls on device tensors during non-logging steps of run_mega_training!
+    shard_dir = tmp_path / "xla_sync_shard"
+    _write_synthetic_mega_shard(shard_dir, oad_value=1)
+    packed_check = t731.pack_mega_batch_to_static_u(
+        t731.MegaTasteGraphSampler(shard_dir, batch_size=2, l_fast=8, l_slow=4, k_causal=4, seed=912).sample_batch(),
+        u_static=8,
+        device=torch.device("cpu"),
+    )
+    assert "cand_local_idx_np" in packed_check and isinstance(packed_check["cand_local_idx_np"], np.ndarray)
+
+    orig_cpu = torch.Tensor.cpu
+    orig_numpy = torch.Tensor.numpy
+    cpu_calls = 0
+    numpy_calls = 0
+
+    def _spy_cpu(self: torch.Tensor, *args: Any, **kwargs: Any) -> torch.Tensor:
+        nonlocal cpu_calls
+        cpu_calls += 1
+        return orig_cpu(self, *args, **kwargs)
+
+    def _spy_numpy(self: torch.Tensor, *args: Any, **kwargs: Any) -> np.ndarray:
+        nonlocal numpy_calls
+        numpy_calls += 1
+        return orig_numpy(self, *args, **kwargs)
+
+    # Intercept right before step 2 logs by checking source has ZERO .cpu().numpy() on cand_local_idx
+    # AND running a 1-step Phase-1 inner-step spy with 0 .cpu()/.numpy() calls
+    sampler = t731.MegaTasteGraphSampler(shard_dir, batch_size=2, l_fast=8, l_slow=4, k_causal=4, seed=913)
+    hstu_s = AudioHSTUColBERT(AudioHSTUConfig.tiny(d_aspect=16))
+    hstu_s.configure_item_projection_trainable(True)
+    moco_s = t731.MoCoAspectQueue(queue_size=4, n_aspects=8, d_aspect=16, n_arc=4, dyn_dim=16)
+    loss_s = AudioHSTULoss(AudioHSTULossConfig())
+    store_s = t731.DeterministicHashAudioStore(n_aspects=8, d_aspect=16, n_arc_tokens=4, dynamics_dim=16, seed=913)
+    opt_s = t731.build_optimizer(None, hstu_s, cfg_xla, is_xla=False, device=torch.device("cpu"))
+    raw_b = sampler.sample_batch()
+
+    monkeypatch.setattr(torch.Tensor, "cpu", _spy_cpu)
+    monkeypatch.setattr(torch.Tensor, "numpy", _spy_numpy)
+    try:
+        packed = t731.pack_mega_batch_to_static_u(raw_b, u_static=8, device=torch.device("cpu"))
+        cand_local_np = packed["cand_local_idx_np"]
+        cand_ids_np = packed["unique_item_ids"][cand_local_np]
+        cand_vm_np = packed["unique_valid_mask_np"][cand_local_np]
+        log_q_live = torch.from_numpy(sampler.lookup_log_q(cand_ids_np, cand_vm_np)).to(dtype=torch.float32)
+        bank_feats = store_s.fetch_features(packed["unique_item_ids"], packed["unique_valid_mask_np"], device=torch.device("cpu"))
+        opt_s.zero_grad(set_to_none=True)
+        res = t731.run_phase1_hstu_step(
+            hstu=hstu_s,
+            hstu_loss_fn=loss_s,
+            moco_queue=moco_s,
+            bank_feats=bank_feats,
+            unique_valid_mask=packed["unique_valid_mask"],
+            hist_local_idx=packed["hist_local_idx"],
+            hist_mask=packed["hist_mask"],
+            eng=packed["eng"],
+            slow_local_idx=packed["slow_local_idx"],
+            slow_plays=packed["slow_plays"],
+            slow_sticky=packed["slow_sticky"],
+            slow_mask=packed["slow_mask"],
+            cand_local_idx=packed["cand_local_idx"],
+            pos_mask_live=packed["pos_mask_live"],
+            log_q_live=log_q_live,
+            use_bf16=False,
+        )
+        t731.clip_and_check_finite_on_device(
+            [p for p in hstu_s.parameters() if p.requires_grad],
+            res["loss_total"],
+            max_norm=1.0,
+        )
+        opt_s.step()
+    finally:
+        monkeypatch.setattr(torch.Tensor, "cpu", orig_cpu)
+        monkeypatch.setattr(torch.Tensor, "numpy", orig_numpy)
+
+    assert cpu_calls == 0 and numpy_calls == 0, (
+        f"Expected 0 .cpu()/.numpy() calls on non-logging step, got cpu={cpu_calls}, numpy={numpy_calls}"
+    )
+
+
+def test_audit2_log_q_centered_nonzero_grad_rare_pos() -> None:
+    """Audit #2 Blocker 3: centered log-Q prevents +30 clamp saturation (grad_pos > 0 on rare underground positives)."""
+    loss_fn = AudioHSTULoss(AudioHSTULossConfig(logit_clamp=30.0, proto_balance_weight=0.0, label_smoothing=0.0))
+
+    # Realistic wave0 log_q range [-18.84, -4.79], rare positive at index 0 with log_f=+16.0, lq=-18.84!
+    # Uncentered `16.0 - (-18.84) = +34.84` saturated clamp(+30.0) and killed grad_pos to 0.0.
+    logits = torch.tensor(
+        [[16.0, 14.0, 12.0, 10.0, 8.0, 6.0, 0.0, 0.0]],
+        dtype=torch.float32,
+        requires_grad=True,
+    )
+    pos_mask = torch.tensor([[True, False, False, False, False, False, False, False]])
+    cand_mask = torch.tensor([[True, True, True, True, True, True, False, False]])
+    log_q = torch.tensor([-18.84, -15.95, -14.20, -10.50, -7.20, -4.79, -99.0, 50.0], dtype=torch.float32)
+
+    out = loss_fn(logits, pos_mask, cand_mask=cand_mask, log_q_cand=log_q)
+    out.total.backward()
+    assert logits.grad is not None
+    assert torch.isfinite(logits.grad).all()
+    grad_pos = float(logits.grad[0, 0].item())
+    assert abs(grad_pos) > 1e-4, f"Rare positive gradient died in +30 clamp! grad_pos={grad_pos}"
+    # Invalid slots must receive exact 0.0 gradient
+    assert float(logits.grad[0, 6].item()) == 0.0 and float(logits.grad[0, 7].item()) == 0.0
+
+    # Shift-invariance + invalid-slot isolation check: adding +15.0 to valid lq AND mutating invalid lq gives exact 0 diff
+    logits2 = logits.detach().clone().requires_grad_(True)
+    log_q2 = log_q.clone()
+    log_q2[:6] = log_q2[:6] + 15.0
+    log_q2[6:] = torch.tensor([1234.0, -1234.0])
+    out2 = loss_fn(logits2, pos_mask, cand_mask=cand_mask, log_q_cand=log_q2)
+    out2.total.backward()
+    assert abs(float(out.total.item()) - float(out2.total.item())) < 1e-6
+    assert float((logits.grad - logits2.grad).abs().max().item()) < 1e-6
+
+
+def test_audit2_packed_window_cap_no_zero_track_and_bf16_pt_store(tmp_path: Path) -> None:
+    """Audit #2 Blocker 4: W_cap >= B preserves >=1 window/track, bf16 .pt store loads, #622b anchor & stage1_encoder wired."""
+    import train_731_v6e1 as t731
+
+    # 1. packed_window_cap with active > W_cap >= B: EVERY valid track keeps >= 1 window (zero all-zero tail tracks!)
+    torch.manual_seed(921)
+    enc_cfg = EncoderV3Config.tiny(max_windows=4)
+    enc = EncoderV3ChunkAggNet(enc_cfg).eval()
+    B, S, Tf = 6, 4, 36
+    wf = torch.randn(B, S, 240, Tf)
+    wa = torch.randn(B, S, Tf, 4)
+    wm = torch.ones(B, S, dtype=torch.bool)  # 24 active windows > W_cap = 8 >= B = 6
+
+    called_bs: list[int] = []
+    orig_fc = enc.forward_chunk
+
+    def _spy_fc(f: torch.Tensor, a: torch.Tensor, **kw: Any) -> dict[str, torch.Tensor]:
+        called_bs.append(int(f.shape[0]))
+        return orig_fc(f, a, **kw)
+
+    enc.forward_chunk = _spy_fc  # type: ignore[method-assign]
+    try:
+        with torch.no_grad():
+            out = enc.forward_windows(wf, wa, wm, packed_window_cap=8)
+    finally:
+        enc.forward_chunk = orig_fc  # type: ignore[method-assign]
+
+    assert called_bs == [8], f"Expected packed chunk batch 8, got {called_bs}"
+    w_sums = out["window_weights"].sum(dim=1)
+    assert bool((w_sums > 0.99).all().item()), f"Tail track lost all windows! window_weight sums={w_sums.tolist()}"
+    asp_norms = out["aspects"].float().norm(dim=-1)  # (B, 8)
+    assert bool((asp_norms > 0.999).all().item()), f"Erased zero-norm tail track detected! min_norm={asp_norms.min().item()}"
+
+    # W_cap < B must fail-loud with ValueError
+    with pytest.raises(ValueError, match="packed_window_cap"):
+        enc.forward_windows(wf, wa, wm, packed_window_cap=4)
+
+    # 2. PreExtractedV3EmbeddingStore loads bfloat16 .pt payloads cleanly (both aspects and flat embeddings)
+    bf16_pt = tmp_path / "v3_bf16.pt"
+    torch.save(
+        {
+            "aspects": torch.randn(10, 8, 16, dtype=torch.bfloat16),
+            "arc_tokens": torch.randn(10, 4, 16, dtype=torch.bfloat16),
+            "dynamics_16": torch.randn(10, 16, dtype=torch.bfloat16),
+        },
+        bf16_pt,
+    )
+    st_bf16 = t731.PreExtractedV3EmbeddingStore(bf16_pt, n_aspects=8, d_aspect=16, n_arc_tokens=4, dynamics_dim=16)
+    feats = st_bf16.fetch_features(np.array([0, 2, 0]), np.array([True, True, False]), device=torch.device("cpu"))
+    assert feats.aspects.shape == (3, 8, 16) and feats.aspects.dtype == torch.float32
+    assert torch.isfinite(feats.aspects).all()
+    assert float(feats.aspects[2].abs().max().item()) == 0.0
+
+    bf16_flat_pt = tmp_path / "flat_bf16.pt"
+    torch.save({"embeddings": torch.randn(10, 16, dtype=torch.bfloat16)}, bf16_flat_pt)
+    st_flat = t731.PreExtractedV3EmbeddingStore(bf16_flat_pt, n_aspects=8, d_aspect=16, n_arc_tokens=4, dynamics_dim=16)
+    assert st_flat.n_items == 10 and st_flat.aspects is not None and st_flat.aspects.dtype == np.float32
+
+    # 3. Frozen #622b reference anchor wired + explicit stage1_encoder dispatch (no silent fallthrough!)
+    shard_dir = tmp_path / "anchor_stage1_shard"
+    _write_synthetic_mega_shard(shard_dir, oad_value=1)
+
+    # Create a matching tiny #622b-format checkpoint using enc_cfg.to_encoder_v2_config()
+    from eigenrhythm.encoder_v2.model import EncoderV2Base
+
+    v2_tiny = EncoderV2Base(enc_cfg.to_encoder_v2_config())
+    ckpt_622b = tmp_path / "tiny_622b.pt"
+    torch.save({"model": v2_tiny.state_dict()}, ckpt_622b)
+
+    # 3a. joint_cotrain with warmstart_622b + anchor_622b_weight > 0 activates live loss_anchor_622b
+    cfg_joint = t731.Train731Config(
+        mode="joint_cotrain",
+        preset="tiny",
+        warmstart_622b=str(ckpt_622b),
+        anchor_622b_weight=0.10,
+        unfreeze_top_blocks=2,
+        steps=2,
+        batch_size=2,
+        l_fast=8,
+        l_slow=4,
+        k_causal=4,
+        u_static=8,
+        micro_bs=4,
+        packed_windows_per_mb=8,
+        queue_size=4,
+        log_every=2,
+        save_every=2,
+        seed=922,
+    )
+    sum_joint = t731.run_mega_training(cfg_joint, mega_shard_dir=shard_dir, out_dir=tmp_path / "joint_anc", device_spec="cpu")
+    assert sum_joint["anchor_622b_active"] is True
+    assert sum_joint["metrics"]["loss_anchor_622b"] > 0.0, (
+        f"Expected live >0 loss_anchor_622b on step 2 after step 1 update, got {sum_joint['metrics']}"
+    )
+
+    # 3b. stage1_encoder runs EncoderV3-only path cleanly (no HSTU state, no silent joint_cotrain fallthrough)
+    cfg_s1 = t731.Train731Config(
+        mode="stage1_encoder",
+        preset="tiny",
+        warmstart_622b=str(ckpt_622b),
+        anchor_622b_weight=0.10,
+        unfreeze_top_blocks=2,
+        steps=2,
+        batch_size=2,
+        l_fast=8,
+        l_slow=4,
+        k_causal=4,
+        u_static=8,
+        micro_bs=4,
+        packed_windows_per_mb=8,
+        log_every=2,
+        save_every=2,
+        seed=923,
+    )
+    sum_s1 = t731.run_mega_training(cfg_s1, mega_shard_dir=shard_dir, out_dir=tmp_path / "s1_out", device_spec="cpu")
+    assert sum_s1["mode"] == "stage1_encoder" and sum_s1["status"] == "completed"
+    assert sum_s1["anchor_622b_active"] is True
+    assert sum_s1["fuse_export"] is None
+    assert "loss_hstu" not in sum_s1["metrics"]
+    assert math.isfinite(sum_s1["metrics"]["loss_total"])
+    assert sum_s1["metrics"]["loss_anchor_622b"] > 0.0
+    s1_ckpt = torch.load(sum_s1["checkpoint"], map_location="cpu", weights_only=False)
+    assert "encoder_state" in s1_ckpt and "hstu_state" not in s1_ckpt
+
+    # 3c. CLI parser wires --packed-windows-per-mb cleanly
+    ns = t731.parse_args(["--packed-windows-per-mb", "32", "--mode", "stage1_encoder"])
+    assert ns.packed_windows_per_mb == 32 and ns.mode == "stage1_encoder"

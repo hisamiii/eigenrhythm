@@ -121,9 +121,8 @@ def compute_cross_aspect_decorrelation_loss(
     g_unit = torch.where(g_norm > 1e-6, flat_g / g_norm.clamp_min(1e-6), torch.zeros_like(flat_g))
     cka_mat = g_unit @ g_unit.T  # (M_use, M_use)
 
-    off_diag = ~torch.eye(n_use, device=device, dtype=torch.bool)
-    n_pairs = float(n_use * (n_use - 1))
-    decorr = cka_mat.masked_select(off_diag).clamp_min(0.0).sum() / max(n_pairs, 1.0)
+    off_diag_f = (~torch.eye(n_use, device=device, dtype=torch.bool)).to(dtype=cka_mat.dtype)
+    decorr = (cka_mat * off_diag_f).clamp_min(0.0).sum() / off_diag_f.sum().clamp_min(1.0)
     return torch.where(n_valid >= 2.0, decorr, zero)
 
 

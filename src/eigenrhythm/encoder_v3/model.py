@@ -809,10 +809,20 @@ class EncoderV3ChunkAggNet(nn.Module):
         use_packed = (packed_window_cap is not None) and (0 < int(packed_window_cap) < N_flat)
         if use_packed:
             W_cap = int(packed_window_cap)  # type: ignore[arg-type]
+            if W_cap < B:
+                raise ValueError(
+                    f"packed_window_cap={W_cap} must be >= batch size B={B} so every valid track keeps >= 1 window"
+                )
             flat_wm = wm.reshape(N_flat)
             pos_f = torch.arange(N_flat, device=device, dtype=torch.float32)
-            # Valid windows strictly precede invalid windows in deterministic chronological order
-            priority = flat_wm.float() * 2.0 - (pos_f / float(max(N_flat, 1)))
+            # Round-robin per-track priority: every valid track's 1st valid window (rank 0) strictly
+            # outranks ALL tracks' 2nd+ windows (rank >= 1), so whenever W_cap >= B zero valid tail
+            # tracks are ever silently dropped to all-zero embeddings!
+            win_rank_in_track = (wm.long().cumsum(dim=1) - 1).clamp_min(0).reshape(N_flat).float()
+            tie_break = (pos_f / float(max(N_flat + 1, 1))) * 0.5
+            valid_prio = 100.0 - win_rank_in_track - tie_break
+            invalid_prio = -1.0 - tie_break
+            priority = torch.where(flat_wm, valid_prio, invalid_prio)
             sel_idx = torch.topk(priority, k=W_cap, dim=0, largest=True, sorted=True).indices  # (W_cap,)
             sel_valid = flat_wm[sel_idx]  # (W_cap,) bool
 

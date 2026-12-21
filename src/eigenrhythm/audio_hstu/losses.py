@@ -102,12 +102,17 @@ class AudioHSTULoss(nn.Module):
         lim = float(self.cfg.logit_clamp)
         log_f = logits.float().clamp(-lim, lim)
 
-        # P1: Sampled-softmax log-Q popularity debiasing applied to InfoNCE logits only
+        # P1: Sampled-softmax log-Q popularity debiasing applied to InfoNCE logits only.
+        # Subtract masked valid mean of lq first (softmax is shift-invariant!) so uncentered
+        # negative log-Q values (e.g. [-18.84, -4.79]) never push rare positives into the +lim clamp.
         if log_q_cand is not None:
             lq = torch.nan_to_num(log_q_cand.to(device=device, dtype=torch.float32), nan=0.0, posinf=0.0, neginf=-20.0)
             if lq.ndim == 1:
                 lq = lq.unsqueeze(0).expand(B, C)
-            log_infonce = (log_f - lq).clamp(-lim, lim)
+            cm_f = cm.float()
+            lq_valid_mean = (lq * cm_f).sum(dim=-1, keepdim=True) / cm_f.sum(dim=-1, keepdim=True).clamp_min(1.0)
+            lq_centered = (lq - lq_valid_mean) * cm_f
+            log_infonce = (log_f - lq_centered).clamp(-lim, lim)
         else:
             log_infonce = log_f
 
