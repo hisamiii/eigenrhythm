@@ -39,6 +39,7 @@ class AudioHSTULossConfig:
     logit_clamp: float = 30.0
     label_smoothing: float = 0.02
     proto_usage_temp: float = 0.10
+    corrected_logq: bool = False  # arXiv:2507.09331 (RecSys 2025): exclude deterministic positive from Q
 
 
 @dataclass
@@ -103,16 +104,28 @@ class AudioHSTULoss(nn.Module):
         log_f = logits.float().clamp(-lim, lim)
 
         # P1: Sampled-softmax log-Q popularity debiasing applied to InfoNCE logits only.
-        # Subtract masked valid mean of lq first (softmax is shift-invariant!) so uncentered
-        # negative log-Q values (e.g. [-18.84, -4.79]) never push rare positives into the +lim clamp.
+        # Default (`corrected_logq=False`): centered log-Q over valid candidates (existing behavior).
+        # Opt-in (`corrected_logq=True`, arXiv:2507.09331 RecSys 2025): positive targets are deterministic
+        # (prob=1, zero log-Q shift); negatives are importance-weighted by proposal Q'(n) = Q(n) / (1 - Q_pos)
+        # excluding positive probability mass, with dynamic denominator normalization -log(K_neg).
         if log_q_cand is not None:
             lq = torch.nan_to_num(log_q_cand.to(device=device, dtype=torch.float32), nan=0.0, posinf=0.0, neginf=-20.0)
             if lq.ndim == 1:
                 lq = lq.unsqueeze(0).expand(B, C)
             cm_f = cm.float()
-            lq_valid_mean = (lq * cm_f).sum(dim=-1, keepdim=True) / cm_f.sum(dim=-1, keepdim=True).clamp_min(1.0)
-            lq_centered = (lq - lq_valid_mean) * cm_f
-            log_infonce = (log_f - lq_centered).clamp(-lim, lim)
+            if self.cfg.corrected_logq:
+                neg_mask = cm & (~pm)
+                neg_f = neg_mask.float()
+                k_neg = neg_f.sum(dim=-1, keepdim=True).clamp_min(1.0)
+                log_k_neg = torch.log(k_neg)
+                q_pos_mass = (torch.exp(lq.clamp(-40.0, 0.0)) * pm.float()).sum(dim=-1, keepdim=True).clamp(0.0, 1.0 - 1e-6)
+                log_one_minus_q_pos = torch.log1p(-q_pos_mass)
+                neg_log_infonce = (log_f - (lq - log_one_minus_q_pos) - log_k_neg).clamp(-lim, lim)
+                log_infonce = torch.where(pm, log_f, neg_log_infonce)
+            else:
+                lq_valid_mean = (lq * cm_f).sum(dim=-1, keepdim=True) / cm_f.sum(dim=-1, keepdim=True).clamp_min(1.0)
+                lq_centered = (lq - lq_valid_mean) * cm_f
+                log_infonce = (log_f - lq_centered).clamp(-lim, lim)
         else:
             log_infonce = log_f
 

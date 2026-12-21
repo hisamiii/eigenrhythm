@@ -22,6 +22,7 @@ from eigenrhythm.audio_hstu.model import (
     SlowMemoryBank,
     SlowMemoryInput,
     TrackV3Features,
+    compute_emb_norm_vs_playcount_corr,
     compute_static_top5_csls_hubness,
     fuse_item_projection_into_encoder,
 )
@@ -43,6 +44,7 @@ __all__ = [
     "SlowMemoryBank",
     "SlowMemoryInput",
     "TrackV3Features",
+    "compute_emb_norm_vs_playcount_corr",
     "compute_static_top5_csls_hubness",
     "fuse_item_projection_into_encoder",
     "scheduled_maxsim_temp",

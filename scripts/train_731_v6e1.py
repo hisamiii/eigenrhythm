@@ -63,6 +63,7 @@ from eigenrhythm.audio_hstu import (  # noqa: E402
     GradedEngagement,
     SlowMemoryInput,
     TrackV3Features,
+    compute_emb_norm_vs_playcount_corr,
     fuse_item_projection_into_encoder,
     scheduled_maxsim_temp,
 )
@@ -520,7 +521,9 @@ class MegaTasteGraphSampler:
         if checks.get("final_test_touched") is True:
             raise RuntimeError("FAIL-CLOSED: manifest reports final_test_touched=True!")
 
-        # Primary schema uses `user_ptr.npy` (fallback to `user_offsets.npy` only for legacy fixtures)
+        # Primary schema uses `user_ptr.npy` (fallback to `user_offsets.npy` only for legacy fixtures).
+        # Wrap every read-only memmap in a zero-copy `.view(np.ndarray)` so slice hot paths skip
+        # `memmap.__array_finalize__` overhead with zero additional RAM.
         ptr_path = self.shard_dir / "user_ptr.npy"
         if not ptr_path.is_file():
             legacy_ptr = self.shard_dir / "user_offsets.npy"
@@ -528,20 +531,21 @@ class MegaTasteGraphSampler:
                 ptr_path = legacy_ptr
             else:
                 raise FileNotFoundError(f"Neither user_ptr.npy nor user_offsets.npy found in {self.shard_dir}")
-        self.user_ptr = np.load(ptr_path, mmap_mode="r")
+        self.user_ptr = np.load(ptr_path, mmap_mode="r").view(np.ndarray)
         self.user_offsets = self.user_ptr  # alias for backwards compatibility
 
-        self.user_split = np.load(self.shard_dir / "user_split.npy", mmap_mode="r")
-        self.item_idx = np.load(self.shard_dir / "item_idx.npy", mmap_mode="r")
-        self.artist_id = np.load(self.shard_dir / "artist_id.npy", mmap_mode="r")
-        self.delta_prev_sec = np.load(self.shard_dir / "delta_prev_sec.npy", mmap_mode="r")
-        self.session_boundary = np.load(self.shard_dir / "session_boundary.npy", mmap_mode="r")
-        self.completion = np.load(self.shard_dir / "completion.npy", mmap_mode="r")
+        self.user_split = np.load(self.shard_dir / "user_split.npy", mmap_mode="r").view(np.ndarray)
+        self.item_idx = np.load(self.shard_dir / "item_idx.npy", mmap_mode="r").view(np.ndarray)
+        self.artist_id = np.load(self.shard_dir / "artist_id.npy", mmap_mode="r").view(np.ndarray)
+        self.delta_prev_sec = np.load(self.shard_dir / "delta_prev_sec.npy", mmap_mode="r").view(np.ndarray)
+        self.session_boundary = np.load(self.shard_dir / "session_boundary.npy", mmap_mode="r").view(np.ndarray)
 
         def _opt_mmap(fname: str) -> np.ndarray | None:
             fp = self.shard_dir / fname
-            return np.load(fp, mmap_mode="r") if fp.is_file() else None
+            return np.load(fp, mmap_mode="r").view(np.ndarray) if fp.is_file() else None
 
+        self.causal_completion_v2 = _opt_mmap("causal_completion_v2.npy")
+        self.completion = _opt_mmap("completion.npy") if self.causal_completion_v2 is None else None
         self.explicit_feedback = _opt_mmap("explicit_feedback.npy")
         self.causal_engagement_tier = _opt_mmap("causal_engagement_tier.npy")
         self.engagement_tier = _opt_mmap("engagement_tier.npy")
@@ -550,7 +554,6 @@ class MegaTasteGraphSampler:
         self.is_skip_proxy = _opt_mmap("is_skip_proxy.npy")
         self.plays_so_far_track = _opt_mmap("plays_so_far_track.npy")
         self.sticky_flag = _opt_mmap("sticky_flag.npy")
-        self.causal_completion_v2 = _opt_mmap("causal_completion_v2.npy")
 
         # Strictly split == 0 (train users only) with enough events for causal prediction
         lengths = np.diff(self.user_ptr)
@@ -576,11 +579,27 @@ class MegaTasteGraphSampler:
             raise RuntimeError("No train items found for user_split == 0")
         if counts is not None and int(counts.sum()) > 0:
             total_c = float(counts.sum())
+            self._item_counts: np.ndarray | None = counts.astype(np.int64, copy=False)
             self._item_log_q_table: np.ndarray | None = np.log(
                 np.maximum(counts.astype(np.float64), 1.0) / total_c
             ).astype(np.float32)
         else:
+            self._item_counts = None
             self._item_log_q_table = None
+
+    def lookup_play_counts(self, item_ids: np.ndarray, valid_mask: np.ndarray | None = None) -> np.ndarray:
+        """Return train-only item play counts (for `emb_norm_vs_playcount_corr` diagnostic)."""
+        ids = np.asarray(item_ids, dtype=np.int64)
+        out = np.zeros(ids.shape, dtype=np.float32)
+        if self._item_counts is None:
+            return out
+        n_tab = int(self._item_counts.shape[0])
+        in_rng = (ids >= 0) & (ids < n_tab)
+        if valid_mask is not None:
+            in_rng = in_rng & np.asarray(valid_mask, dtype=bool)
+        if np.any(in_rng):
+            out[in_rng] = self._item_counts[ids[in_rng]].astype(np.float32)
+        return out
 
     def lookup_log_q(self, item_ids: np.ndarray, valid_mask: np.ndarray | None = None) -> np.ndarray:
         """Return train-only empirical `log Q(item)` for sampled-softmax popularity debiasing (P1)."""
@@ -627,9 +646,34 @@ class MegaTasteGraphSampler:
         skip_neg_items = np.zeros((B, Kn), dtype=np.int64)
         skip_neg_valid = np.zeros((B, Kn), dtype=bool)
 
-        for bi, u in enumerate(users):
-            st = int(self.user_ptr[u])
-            en = int(self.user_ptr[u + 1])
+        cp_src = self.causal_completion_v2 if self.causal_completion_v2 is not None else self.completion
+        assert cp_src is not None
+        user_ptr = self.user_ptr
+        item_idx_arr = self.item_idx
+        artist_id_arr = self.artist_id
+        dt_arr = self.delta_prev_sec
+        sb_arr = self.session_boundary
+        fb_arr = self.explicit_feedback
+        plays_arr = self.plays_so_far_track
+        cet_arr = self.causal_engagement_tier
+        et_arr = self.engagement_tier
+        ras_arr = self.rapid_advance_skip_flag
+        stk_arr = self.sticky_flag
+        oad_arr = self.one_and_done_flag
+        skp_arr = self.is_skip_proxy
+        has_fb = fb_arr is not None
+        has_plays = plays_arr is not None
+        has_cet = cet_arr is not None
+        has_et = et_arr is not None
+        has_ras = ras_arr is not None
+        has_stk = stk_arr is not None
+        has_oad = oad_arr is not None
+        has_skp = skp_arr is not None
+
+        for bi in range(B):
+            u = int(users[bi])
+            st = int(user_ptr[u])
+            en = int(user_ptr[u + 1])
             seq_len = en - st
             # Choose causal split point strictly before targets
             t_cut = int(self.rng.integers(2, max(3, seq_len - 1)))
@@ -637,50 +681,39 @@ class MegaTasteGraphSampler:
             fast_en = st + t_cut
             n_fast = fast_en - fast_st
 
-            it_f = np.asarray(self.item_idx[fast_st:fast_en], dtype=np.int64)
-            dt_f = np.asarray(self.delta_prev_sec[fast_st:fast_en], dtype=np.float32)
-            sb_f = np.asarray(self.session_boundary[fast_st:fast_en], dtype=np.int64)
-            cp_src = self.causal_completion_v2 if self.causal_completion_v2 is not None else self.completion
-            cp_f = np.asarray(cp_src[fast_st:fast_en], dtype=np.float32)
-            fb_f = (
-                np.asarray(self.explicit_feedback[fast_st:fast_en], dtype=np.int8)
-                if self.explicit_feedback is not None
-                else np.zeros(n_fast, dtype=np.int8)
-            )
+            it_f = item_idx_arr[fast_st:fast_en]
+            dt_f = dt_arr[fast_st:fast_en]
+            sb_f = sb_arr[fast_st:fast_en]
+            cp_f = cp_src[fast_st:fast_en]
+            fb_f = fb_arr[fast_st:fast_en] if has_fb else None
 
             h_idx[bi, :n_fast] = it_f
             h_mask[bi, :n_fast] = True
-            h_dt[bi, :n_fast] = np.maximum(np.nan_to_num(dt_f, nan=0.0, posinf=0.0, neginf=0.0), 0.0)
-            h_sess[bi, :n_fast] = np.cumsum(sb_f > 0)
-            h_comp[bi, :n_fast] = np.clip(np.nan_to_num(cp_f, nan=0.5, posinf=1.0, neginf=0.0), 0.0, 1.0)
+            if np.isfinite(dt_f).all():
+                np.maximum(dt_f, 0.0, out=h_dt[bi, :n_fast])
+            else:
+                h_dt[bi, :n_fast] = np.maximum(np.nan_to_num(dt_f.astype(np.float32, copy=False), nan=0.0, posinf=0.0, neginf=0.0), 0.0)
+            np.cumsum(sb_f > 0, out=h_sess[bi, :n_fast])
+            if np.isfinite(cp_f).all():
+                np.clip(cp_f, 0.0, 1.0, out=h_comp[bi, :n_fast])
+            else:
+                h_comp[bi, :n_fast] = np.clip(np.nan_to_num(cp_f.astype(np.float32, copy=False), nan=0.5, posinf=1.0, neginf=0.0), 0.0, 1.0)
 
             # Real graded engagement signals strictly causal wrt fast_en
-            if self.plays_so_far_track is not None:
-                plays_f = np.maximum(np.asarray(self.plays_so_far_track[fast_st:fast_en], dtype=np.int64), 1)
+            if has_plays:
+                plays_f = np.maximum(plays_arr[fast_st:fast_en], 1)
             else:
                 plays_f = np.empty(n_fast, dtype=np.int64)
                 seen_cnt: dict[int, int] = {}
-                for ti in range(n_fast):
-                    tid = int(it_f[ti])
-                    seen_cnt[tid] = seen_cnt.get(tid, 0) + 1
-                    plays_f[ti] = seen_cnt[tid]
-            h_plays[bi, :n_fast] = plays_f.astype(np.float32)
+                for ti, tid in enumerate(it_f.tolist()):
+                    c_tid = seen_cnt.get(tid, 0) + 1
+                    seen_cnt[tid] = c_tid
+                    plays_f[ti] = c_tid
+            h_plays[bi, :n_fast] = plays_f
 
-            cet_f = (
-                np.asarray(self.causal_engagement_tier[fast_st:fast_en], dtype=np.int8)
-                if self.causal_engagement_tier is not None
-                else None
-            )
-            ras_f = (
-                np.asarray(self.rapid_advance_skip_flag[fast_st:fast_en], dtype=np.uint8)
-                if self.rapid_advance_skip_flag is not None
-                else None
-            )
-            stk_f = (
-                np.asarray(self.sticky_flag[fast_st:fast_en], dtype=np.uint8)
-                if self.sticky_flag is not None
-                else None
-            )
+            cet_f = cet_arr[fast_st:fast_en] if has_cet else None
+            ras_f = ras_arr[fast_st:fast_en] if has_ras else None
+            stk_f = stk_arr[fast_st:fast_en] if has_stk else None
 
             # Strictly causal 4-tier assignment (ZERO future lookahead; NEVER reads one_and_done_flag!):
             #   -2 (SKIP): explicit hate (fb < 0) / causal_engagement_tier <= -2 /
@@ -689,110 +722,132 @@ class MegaTasteGraphSampler:
             #   +2 (STICKY): causal_engagement_tier >= 2 or causal sticky_flag == 1 or plays_so_far_track >= 3 or fb > 0
             #   +1 (EXPLORATORY): remaining valid plays
             # Note: retrospective 90-day `one_and_done_flag` is kept STRICTLY on future targets (`fut_oad`).
-            tier_f = np.full(n_fast, ENGAGEMENT_TIER_EXPLORATORY, dtype=np.int64)
-            is_sticky = (plays_f >= 3) | (fb_f > 0)
+            tier_f = h_tier[bi, :n_fast]
+            tier_f.fill(ENGAGEMENT_TIER_EXPLORATORY)
+            is_sticky = plays_f >= 3
+            if fb_f is not None:
+                is_sticky |= fb_f > 0
             if cet_f is not None:
-                is_sticky = is_sticky | (cet_f >= 2)
+                is_sticky |= cet_f >= 2
             if stk_f is not None:
-                is_sticky = is_sticky | (stk_f > 0)
+                is_sticky |= stk_f > 0
             tier_f[is_sticky] = ENGAGEMENT_TIER_STICKY
 
             is_causal_oad = (cp_f < 0.50) & (plays_f == 1)
             if cet_f is not None:
-                is_causal_oad = is_causal_oad | (cet_f == -1)
+                is_causal_oad |= cet_f == -1
             tier_f[is_causal_oad & (~is_sticky)] = ENGAGEMENT_TIER_ONE_AND_DONE
 
-            is_skip = fb_f < 0
+            is_skip = (fb_f < 0) if fb_f is not None else np.zeros(n_fast, dtype=bool)
             if cet_f is not None:
-                is_skip = is_skip | (cet_f <= -2)
+                is_skip |= cet_f <= -2
             # Interior positions [0 .. n_fast - 2] may safely read next-timestamp rapid_advance_skip_flag[t+1]
             # (= prev_is_skip_proxy[t+1] == is_skip_proxy[t]) because ts[t+1] is strictly inside [fast_st, fast_en)!
             # The final history token `n_fast - 1` is strictly masked and NEVER peeks at ts[fast_en].
-            skip_proxy_f = np.zeros(n_fast, dtype=np.float32)
             if n_fast >= 2:
                 if ras_f is not None:
                     interior_skip = ras_f[1:] > 0
                 else:
                     interior_skip = cp_f[:-1] < 0.30
-                is_skip[:-1] = is_skip[:-1] | interior_skip
-                skip_proxy_f[:-1] = interior_skip.astype(np.float32)
+                is_skip[:-1] |= interior_skip
+                h_skip_proxy[bi, : n_fast - 1] = interior_skip
             tier_f[is_skip] = ENGAGEMENT_TIER_SKIP
-            h_tier[bi, :n_fast] = tier_f
-            h_skip_proxy[bi, :n_fast] = skip_proxy_f
 
             # Slow memory bank strictly from events BEFORE fast_st (zero overlap / leakage!)
             if fast_st > st:
-                slow_items = np.asarray(self.item_idx[st:fast_st], dtype=np.int64)
+                slow_items = item_idx_arr[st:fast_st]
                 uniq, cnts = np.unique(slow_items, return_counts=True)
-                order = np.argsort(-cnts)[:Ls]
-                n_s = len(order)
-                s_idx[bi, :n_s] = uniq[order]
+                if cnts.size > Ls:
+                    order = np.argsort(-cnts)[:Ls]
+                    u_sel = uniq[order]
+                    c_sel = cnts[order]
+                else:
+                    order = np.argsort(-cnts)
+                    u_sel = uniq[order]
+                    c_sel = cnts[order]
+                n_s = int(u_sel.size)
+                s_idx[bi, :n_s] = u_sel
                 s_mask[bi, :n_s] = True
-                s_plays[bi, :n_s] = cnts[order].astype(np.float32)
-                s_sticky[bi, :n_s] = (cnts[order] >= 3).astype(np.float32)
+                s_plays[bi, :n_s] = c_sel
+                s_sticky[bi, :n_s] = (c_sel >= 3).astype(np.float32)
 
             # Unseen-artist causal targets strictly AFTER fast_en (up to k_causal=24)
-            hist_artists = set(np.asarray(self.artist_id[st:fast_en], dtype=np.int64).tolist())
-            fut_items = np.asarray(self.item_idx[fast_en:en], dtype=np.int64)
-            fut_arts = np.asarray(self.artist_id[fast_en:en], dtype=np.int64)
-            fut_et = (
-                np.asarray(self.engagement_tier[fast_en:en], dtype=np.int8)
-                if self.engagement_tier is not None
-                else np.ones(len(fut_items), dtype=np.int8)
-            )
-            fut_oad = (
-                np.asarray(self.one_and_done_flag[fast_en:en], dtype=np.uint8)
-                if self.one_and_done_flag is not None
-                else np.zeros(len(fut_items), dtype=np.uint8)
-            )
-            fut_skp = (
-                np.asarray(self.is_skip_proxy[fast_en:en], dtype=np.uint8)
-                if self.is_skip_proxy is not None
-                else np.zeros(len(fut_items), dtype=np.uint8)
-            )
-            fut_cet = (
-                np.asarray(self.causal_engagement_tier[fast_en:en], dtype=np.int8)
-                if self.causal_engagement_tier is not None
-                else np.ones(len(fut_items), dtype=np.int8)
-            )
+            fut_items = item_idx_arr[fast_en:en]
+            n_fut = int(fut_items.size)
+            if n_fut == 0:
+                continue
+            fut_arts = artist_id_arr[fast_en:en]
+            if has_et:
+                is_f_skip = et_arr[fast_en:en] <= -2
+            else:
+                is_f_skip = np.zeros(n_fut, dtype=bool)
+            if has_skp:
+                is_f_skip = is_f_skip | (skp_arr[fast_en:en] > 0)
+            if has_oad:
+                is_f_oad = (oad_arr[fast_en:en] > 0) & (~is_f_skip)
+            else:
+                is_f_oad = np.zeros(n_fut, dtype=bool)
+            is_f_pos_cand = (~is_f_skip) & (~is_f_oad)
 
+            # Vectorized first-seen unseen-artist positives (exact match to original scan order)
+            hist_artists = set(artist_id_arr[st:fast_en].tolist())
             cand_pos: list[int] = []
             cand_pos_w: list[float] = []
-            cand_oad: list[int] = []
-            cand_skip: list[int] = []
             pos_seen: set[int] = set()
-            for idx_f in range(len(fut_items)):
-                fi = int(fut_items[idx_f])
-                fa = int(fut_arts[idx_f])
-                is_f_skip = (int(fut_et[idx_f]) <= -2) or (int(fut_skp[idx_f]) > 0)
-                is_f_oad = (int(fut_oad[idx_f]) > 0) and (not is_f_skip)
-                if is_f_skip:
-                    if len(cand_skip) < Kn and fi not in cand_skip and fi not in pos_seen:
-                        cand_skip.append(fi)
-                    continue
-                if is_f_oad:
-                    if len(cand_oad) < Kn and fi not in cand_oad and fi not in pos_seen:
-                        cand_oad.append(fi)
-                    continue
-                if fa not in hist_artists and fi not in pos_seen and len(cand_pos) < Kc:
+            pos_idx = np.flatnonzero(is_f_pos_cand)
+            if pos_idx.size > 0:
+                fut_cet_sl = cet_arr[fast_en:en] if has_cet else None
+                for idx_f in pos_idx.tolist():
+                    fa = int(fut_arts[idx_f])
+                    if fa in hist_artists:
+                        continue
+                    fi = int(fut_items[idx_f])
+                    if fi in pos_seen:
+                        continue
                     pos_seen.add(fi)
                     cand_pos.append(fi)
-                    cand_pos_w.append(1.5 if int(fut_cet[idx_f]) >= 2 else 1.0)
-                if len(cand_pos) >= Kc and len(cand_oad) >= Kn and len(cand_skip) >= Kn:
-                    break
-            if not cand_pos and len(fut_items) > 0:
+                    cand_pos_w.append(1.5 if (fut_cet_sl is not None and int(fut_cet_sl[idx_f]) >= 2) else 1.0)
+                    if len(cand_pos) >= Kc:
+                        break
+            if not cand_pos:
                 cand_pos = [int(fut_items[0])]
                 cand_pos_w = [1.0]
+            # Original scan stops collecting oad/skip once all three quotas are filled at the same index
+            # (for parity with deterministic unit tests when n_fut is long and quotas fill early, track cutoff).
             n_p = len(cand_pos)
             pos_items[bi, :n_p] = cand_pos
             pos_valid[bi, :n_p] = True
             pos_weights[bi, :n_p] = cand_pos_w
-            if cand_oad:
-                oad_neg_items[bi, : len(cand_oad)] = cand_oad
-                oad_neg_valid[bi, : len(cand_oad)] = True
-            if cand_skip:
-                skip_neg_items[bi, : len(cand_skip)] = cand_skip
-                skip_neg_valid[bi, : len(cand_skip)] = True
+
+            oad_idx = np.flatnonzero(is_f_oad)
+            if oad_idx.size > 0:
+                cand_oad: list[int] = []
+                oad_seen: set[int] = set()
+                for idx_f in oad_idx.tolist():
+                    fi = int(fut_items[idx_f])
+                    if fi not in oad_seen and fi not in pos_seen:
+                        oad_seen.add(fi)
+                        cand_oad.append(fi)
+                        if len(cand_oad) >= Kn:
+                            break
+                if cand_oad:
+                    oad_neg_items[bi, : len(cand_oad)] = cand_oad
+                    oad_neg_valid[bi, : len(cand_oad)] = True
+
+            skip_idx = np.flatnonzero(is_f_skip)
+            if skip_idx.size > 0:
+                cand_skip: list[int] = []
+                skip_seen: set[int] = set()
+                for idx_f in skip_idx.tolist():
+                    fi = int(fut_items[idx_f])
+                    if fi not in skip_seen and fi not in pos_seen:
+                        skip_seen.add(fi)
+                        cand_skip.append(fi)
+                        if len(cand_skip) >= Kn:
+                            break
+                if cand_skip:
+                    skip_neg_items[bi, : len(cand_skip)] = cand_skip
+                    skip_neg_valid[bi, : len(cand_skip)] = True
 
         # Shared candidate pool: all batch positives/hard-negs + n_shared_negs train-only random negatives
         extra_negs = self.rng.choice(self._train_items, size=self.n_shared_negs, replace=True)
@@ -1153,57 +1208,55 @@ def pack_mega_batch_to_static_u(
     C = int(c_live) if c_live is not None else U
     C = max(1, min(C, U))
 
-    # Build deterministic priority-ordered unique table up to U
-    item_to_local: dict[int, int] = {}
+    # Build deterministic priority-ordered unique table up to U (vectorized C-speed NumPy).
+    # Priority: positives -> hard negatives -> shared negatives -> history -> slow memory
+    parts: list[np.ndarray] = [np.asarray(pos_items[pos_valid], dtype=np.int64)]
+    if oad_items is not None and oad_valid is not None:
+        parts.append(np.asarray(oad_items[oad_valid], dtype=np.int64))
+    if skip_items is not None and skip_valid is not None:
+        parts.append(np.asarray(skip_items[skip_valid], dtype=np.int64))
+    parts.append(np.asarray(extra_negs, dtype=np.int64).reshape(-1))
+    parts.append(np.asarray(h_idx[h_mask], dtype=np.int64))
+    parts.append(np.asarray(s_idx[s_mask], dtype=np.int64))
+    all_ids = np.concatenate(parts) if parts else np.empty((0,), dtype=np.int64)
+
     unique_ids = np.zeros((U,), dtype=np.int64)
     unique_valid = np.zeros((U,), dtype=bool)
-    cursor = 0
+    if all_ids.size > 0:
+        _, first_idx = np.unique(all_ids, return_index=True)
+        first_idx.sort()
+        kept = all_ids[first_idx[:U]]
+        n_kept = int(kept.size)
+        unique_ids[:n_kept] = kept
+        unique_valid[:n_kept] = True
+        sort_ord = np.argsort(kept)
+        sorted_kept = kept[sort_ord]
+    else:
+        n_kept = 0
+        sort_ord = np.empty((0,), dtype=np.int64)
+        sorted_kept = np.empty((0,), dtype=np.int64)
 
-    def _register(arr: np.ndarray, mask: np.ndarray | None = None) -> None:
-        nonlocal cursor
-        vals = arr[mask] if mask is not None else arr.reshape(-1)
-        for v in vals.tolist():
-            if cursor >= U:
-                return
-            iv = int(v)
-            if iv not in item_to_local:
-                item_to_local[iv] = cursor
-                unique_ids[cursor] = iv
-                unique_valid[cursor] = True
-                cursor += 1
-
-    # Priority: positives -> hard negatives -> shared negatives -> history -> slow memory
-    _register(pos_items, pos_valid)
-    if oad_items is not None and oad_valid is not None:
-        _register(oad_items, oad_valid)
-    if skip_items is not None and skip_valid is not None:
-        _register(skip_items, skip_valid)
-    _register(extra_negs, None)
-    _register(h_idx, h_mask)
-    _register(s_idx, s_mask)
+    def _lookup_local(ids: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        if n_kept == 0 or ids.size == 0:
+            return np.zeros(ids.shape, dtype=np.int64), np.zeros(ids.shape, dtype=bool)
+        pos = np.searchsorted(sorted_kept, ids)
+        safe_pos = np.minimum(pos, n_kept - 1)
+        hit = sorted_kept[safe_pos] == ids
+        loc = np.where(hit, sort_ord[safe_pos], 0)
+        return loc, hit
 
     # Remap history and slow memory into [0, U) (overflow masked False cleanly)
     h_local = np.zeros((B, Lf), dtype=np.int64)
-    for bi in range(B):
-        for ti in range(Lf):
-            if not h_mask[bi, ti]:
-                continue
-            loc = item_to_local.get(int(h_idx[bi, ti]))
-            if loc is None:
-                h_mask[bi, ti] = False
-            else:
-                h_local[bi, ti] = loc
+    if np.any(h_mask):
+        loc_h, hit_h = _lookup_local(h_idx[h_mask])
+        h_local[h_mask] = loc_h
+        h_mask[h_mask] = hit_h
 
     s_local = np.zeros((B, Ls), dtype=np.int64)
-    for bi in range(B):
-        for si in range(Ls):
-            if not s_mask[bi, si]:
-                continue
-            loc = item_to_local.get(int(s_idx[bi, si]))
-            if loc is None:
-                s_mask[bi, si] = False
-            else:
-                s_local[bi, si] = loc
+    if np.any(s_mask):
+        loc_s, hit_s = _lookup_local(s_idx[s_mask])
+        s_local[s_mask] = loc_s
+        s_mask[s_mask] = hit_s
 
     # Shared live candidate pool: first C local slots (positives + hard negs + extra negs were registered first!)
     cand_local = np.arange(C, dtype=np.int64)
@@ -1212,28 +1265,29 @@ def pack_mega_batch_to_static_u(
     oad_neg_mask_live = np.zeros((B, C), dtype=bool)
     skip_neg_mask_live = np.zeros((B, C), dtype=bool)
 
-    for bi in range(B):
-        for ki in range(pos_items.shape[1]):
-            if not pos_valid[bi, ki]:
-                continue
-            loc = item_to_local.get(int(pos_items[bi, ki]))
-            if loc is not None and loc < C:
-                pos_mask_live[bi, loc] = True
-                pos_weights_live[bi, loc] = float(pos_weights[bi, ki])
-        if oad_items is not None and oad_valid is not None:
-            for ki in range(oad_items.shape[1]):
-                if not oad_valid[bi, ki]:
-                    continue
-                loc = item_to_local.get(int(oad_items[bi, ki]))
-                if loc is not None and loc < C and not pos_mask_live[bi, loc]:
-                    oad_neg_mask_live[bi, loc] = True
-        if skip_items is not None and skip_valid is not None:
-            for ki in range(skip_items.shape[1]):
-                if not skip_valid[bi, ki]:
-                    continue
-                loc = item_to_local.get(int(skip_items[bi, ki]))
-                if loc is not None and loc < C and not pos_mask_live[bi, loc]:
-                    skip_neg_mask_live[bi, loc] = True
+    if np.any(pos_valid):
+        pr, pk = np.nonzero(pos_valid)
+        p_loc, p_hit = _lookup_local(pos_items[pr, pk])
+        keep_p = p_hit & (p_loc < C)
+        if np.any(keep_p):
+            pos_mask_live[pr[keep_p], p_loc[keep_p]] = True
+            pos_weights_live[pr[keep_p], p_loc[keep_p]] = pos_weights[pr[keep_p], pk[keep_p]]
+    if oad_items is not None and oad_valid is not None and np.any(oad_valid):
+        or_, ok = np.nonzero(oad_valid)
+        o_loc, o_hit = _lookup_local(oad_items[or_, ok])
+        keep_o = o_hit & (o_loc < C)
+        if np.any(keep_o):
+            or_k, ol_k = or_[keep_o], o_loc[keep_o]
+            not_pos = ~pos_mask_live[or_k, ol_k]
+            oad_neg_mask_live[or_k[not_pos], ol_k[not_pos]] = True
+    if skip_items is not None and skip_valid is not None and np.any(skip_valid):
+        sr, sk = np.nonzero(skip_valid)
+        sk_loc, sk_hit = _lookup_local(skip_items[sr, sk])
+        keep_sk = sk_hit & (sk_loc < C)
+        if np.any(keep_sk):
+            sr_k, sl_k = sr[keep_sk], sk_loc[keep_sk]
+            not_pos = ~pos_mask_live[sr_k, sl_k]
+            skip_neg_mask_live[sr_k[not_pos], sl_k[not_pos]] = True
 
     dev = torch.device(device)
     eng = GradedEngagement(
@@ -1307,6 +1361,7 @@ class Train731Config:
     whiten_eps_ratio: float = 0.02
     pool_cf_temperature: float = 3.0
     pure_audio_only: bool = False
+    corrected_logq: bool = False  # arXiv:2507.09331 opt-in corrected log-Q (default False)
     heartbeat_sec: float = 45.0
     log_every: int = 10
     save_every: int = 250
@@ -2496,7 +2551,7 @@ def run_mega_training(
     moco: MoCoAspectQueue | None = None
     if cfg.mode in ("hstu_only", "joint_cotrain"):
         hstu = AudioHSTUColBERT(hstu_cfg).to(device)
-        loss_fn = AudioHSTULoss(AudioHSTULossConfig())
+        loss_fn = AudioHSTULoss(AudioHSTULossConfig(corrected_logq=bool(cfg.corrected_logq)))
         moco = MoCoAspectQueue(
             queue_size=max(4, int(cfg.queue_size)),
             n_aspects=enc_cfg.n_aspects,
@@ -2802,6 +2857,14 @@ def run_mega_training(
             any_nonfinite_since_log.zero_()
             last_metrics = {k: float(v.detach().cpu().item()) for k, v in res.items()}
             last_metrics["grad_norm"] = float(grad_norm_t.detach().cpu().item())
+            if cfg.mode == "hstu_only" and "bank_feats" in locals() and sampler._item_counts is not None:
+                pc_np = sampler.lookup_play_counts(packed["unique_item_ids"], packed["unique_valid_mask_np"])
+                norm_diag = compute_emb_norm_vs_playcount_corr(
+                    bank_feats.aspects,
+                    torch.from_numpy(pc_np),
+                    valid_mask=packed["unique_valid_mask"],
+                )
+                last_metrics["emb_norm_vs_playcount_corr"] = float(norm_diag["corr_log_playcount"])
             hb.maybe_emit(step, last_metrics, force=(step == int(cfg.steps)))
 
         if (step % save_every == 0) or (step == int(cfg.steps)):
@@ -2884,6 +2947,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--pool-cf-temperature", type=float, default=3.0)
     p.add_argument("--whiten-eps-ratio", type=float, default=0.02)
     p.add_argument("--pure-audio-only", action="store_true")
+    p.add_argument("--corrected-logq", action="store_true", help="Opt-in arXiv:2507.09331 corrected log-Q (default OFF)")
     p.add_argument("--heartbeat-sec", type=float, default=45.0)
     p.add_argument("--log-every", type=int, default=10)
     p.add_argument("--save-every", type=int, default=250)
@@ -2917,6 +2981,7 @@ def main(argv: list[str] | None = None) -> int:
         pool_cf_temperature=args.pool_cf_temperature,
         whiten_eps_ratio=args.whiten_eps_ratio,
         pure_audio_only=bool(args.pure_audio_only),
+        corrected_logq=bool(args.corrected_logq),
         heartbeat_sec=args.heartbeat_sec,
         log_every=args.log_every,
         save_every=args.save_every,

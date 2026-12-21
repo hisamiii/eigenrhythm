@@ -2366,3 +2366,150 @@ def test_audit3_resume_and_phase1_to_phase2_w_item_fold_and_fail_closed_load(tmp
     # Verify CLI wires --resume, --init-hstu-ckpt, --init-encoder-ckpt cleanly
     ns = t731.parse_args(["--resume", "r.pt", "--init-hstu-ckpt", "h.pt", "--init-encoder-ckpt", "e.pt"])
     assert ns.resume == "r.pt" and ns.init_hstu_ckpt == "h.pt" and ns.init_encoder_ckpt == "e.pt"
+
+
+def test_corrected_logq_arxiv_2507_09331_exact_numerics_and_grads() -> None:
+    """Opt-in `corrected_logq` (arXiv:2507.09331) excludes deterministic positive from Q and keeps default unchanged."""
+    import torch.nn.functional as F
+    import train_731_v6e1 as t731
+
+    # Default flag stays False
+    assert AudioHSTULossConfig().corrected_logq is False
+    assert t731.Train731Config().corrected_logq is False
+    assert t731.parse_args([]).corrected_logq is False
+    assert t731.parse_args(["--corrected-logq"]).corrected_logq is True
+
+    # 1. Uniform Q over full catalog recovers exact unweighted full softmax (loss + gradients)
+    torch.manual_seed(2025)
+    B, C = 4, 12
+    logits = torch.randn(B, C, requires_grad=True)
+    pos_mask = torch.zeros(B, C, dtype=torch.bool)
+    pos_idx = torch.tensor([0, 3, 7, 11])
+    pos_mask[torch.arange(B), pos_idx] = True
+    log_q_unif = torch.full((C,), -math.log(C), dtype=torch.float32)
+
+    cfg_corr = AudioHSTULossConfig(
+        infonce_weight=1.0,
+        proto_balance_weight=0.0,
+        listnet_weight=0.0,
+        oad_margin_weight=0.0,
+        skip_veto_weight=0.0,
+        label_smoothing=0.0,
+        corrected_logq=True,
+    )
+    loss_corr = AudioHSTULoss(cfg_corr)(logits, pos_mask, log_q_cand=log_q_unif).infonce
+    grad_corr = torch.autograd.grad(loss_corr, logits, retain_graph=True)[0]
+
+    loss_ref = F.cross_entropy(logits, pos_idx)
+    grad_ref = torch.autograd.grad(loss_ref, logits)[0]
+    assert torch.allclose(loss_corr, loss_ref, atol=1e-6), f"Uniform Q mismatch: {loss_corr} vs {loss_ref}"
+    assert torch.allclose(grad_corr, grad_ref, atol=1e-6), f"Uniform Q grad mismatch: {(grad_corr - grad_ref).abs().max()}"
+
+    # 2. Non-uniform Q exact gradient equivalence with uncertainty-weighted formulation:
+    #    w_up = sg(1 - P_hat(p|u)) * grad(-s_p + log Z_hat_neg)
+    counts = torch.tensor([1.0, 2.0, 5.0, 10.0, 50.0, 200.0, 1000.0, 3.0, 7.0, 25.0, 80.0, 500.0])
+    log_q_nu = torch.log(counts / counts.sum())
+    logits_nu = torch.randn(B, C, requires_grad=True)
+    loss_nu = AudioHSTULoss(cfg_corr)(logits_nu, pos_mask, log_q_cand=log_q_nu).infonce
+    grad_nu = torch.autograd.grad(loss_nu, logits_nu)[0]
+
+    logits_sg = logits_nu.detach().clone().requires_grad_(True)
+    q_pos = (torch.exp(log_q_nu).unsqueeze(0) * pos_mask.float()).sum(dim=-1, keepdim=True)
+    log_q_prime = log_q_nu.unsqueeze(0) - torch.log1p(-q_pos)
+    neg_mask = ~pos_mask
+    k_neg = neg_mask.float().sum(dim=-1, keepdim=True)
+    z_neg_terms = (logits_sg - log_q_prime - torch.log(k_neg)).masked_fill(~neg_mask, float("-inf"))
+    log_z_neg = torch.logsumexp(z_neg_terms, dim=-1)
+    s_pos = (logits_sg * pos_mask.float()).sum(dim=-1)
+    log_z_all = torch.logaddexp(s_pos, log_z_neg)
+    p_pos = torch.exp((s_pos - log_z_all).detach())
+    w_up = 1.0 - p_pos
+    loss_sg = (w_up * (-s_pos + log_z_neg)).mean()
+    grad_sg = torch.autograd.grad(loss_sg, logits_sg)[0]
+    assert torch.allclose(grad_nu, grad_sg, atol=1e-6), f"SG grad mismatch: {(grad_nu - grad_sg).abs().max()}"
+
+    # 3. Positive logit is NOT shifted by log_q (unlike standard centered log-Q)
+    #    For rare positive (Q_pos << 1), changing log_q[pos] leaves corrected loss nearly invariant,
+    #    whereas standard centered log-Q shifts dramatically.
+    cfg_std = AudioHSTULossConfig(
+        infonce_weight=1.0,
+        proto_balance_weight=0.0,
+        listnet_weight=0.0,
+        oad_margin_weight=0.0,
+        skip_veto_weight=0.0,
+        label_smoothing=0.0,
+        corrected_logq=False,
+    )
+    lq_a = torch.full((1, C), -10.0)
+    lq_b = lq_a.clone()
+    lq_b[0, 0] = -18.0  # tiny Q change ~4.5e-5 -> ~1e-8
+    pm_1 = torch.zeros(1, C, dtype=torch.bool)
+    pm_1[0, 0] = True
+    l_1 = torch.linspace(-2.0, 2.0, C).unsqueeze(0)
+    d_corr = abs(
+        float(AudioHSTULoss(cfg_corr)(l_1, pm_1, log_q_cand=lq_a).infonce.item())
+        - float(AudioHSTULoss(cfg_corr)(l_1, pm_1, log_q_cand=lq_b).infonce.item())
+    )
+    d_std = abs(
+        float(AudioHSTULoss(cfg_std)(l_1, pm_1, log_q_cand=lq_a).infonce.item())
+        - float(AudioHSTULoss(cfg_std)(l_1, pm_1, log_q_cand=lq_b).infonce.item())
+    )
+    assert d_corr < 1e-3 and d_std > 1.0, f"Expected corrected invariant vs std shift: d_corr={d_corr} d_std={d_std}"
+
+    # 4. Adversarial mutant: NaN/Inf in log_q_cand and zero-negative row fail closed (finite loss & grads)
+    lq_bad = torch.full((B, C), -8.0)
+    lq_bad[0, 1] = float("nan")
+    lq_bad[1, 2] = float("inf")
+    lq_bad[2, 3] = float("-inf")
+    logits_bad = torch.randn(B, C, requires_grad=True)
+    out_bad = AudioHSTULoss(cfg_corr)(logits_bad, pos_mask, log_q_cand=lq_bad)
+    assert torch.isfinite(out_bad.total)
+    g_bad = torch.autograd.grad(out_bad.total, logits_bad)[0]
+    assert torch.isfinite(g_bad).all()
+
+    # All-positive row (K_neg == 0) must remain finite
+    pm_all = torch.ones(2, 4, dtype=torch.bool)
+    la_all = torch.randn(2, 4, requires_grad=True)
+    out_all = AudioHSTULoss(cfg_corr)(la_all, pm_all, log_q_cand=torch.full((4,), -2.0))
+    assert torch.isfinite(out_all.total)
+    assert torch.isfinite(torch.autograd.grad(out_all.total, la_all)[0]).all()
+
+
+def test_emb_norm_vs_playcount_corr_diagnostic() -> None:
+    """`compute_emb_norm_vs_playcount_corr` (`arXiv:2611.03456`) detects norm growth & fails closed."""
+    from eigenrhythm.audio_hstu import compute_emb_norm_vs_playcount_corr
+
+    # 1. Constant-norm (L2-normalized) embeddings -> corr == 0.0
+    g = torch.Generator().manual_seed(77)
+    n = 64
+    e_unit = torch.randn(n, 8, 16, generator=g)
+    e_unit = e_unit / e_unit.norm(dim=-1, keepdim=True)
+    pc = torch.logspace(0, 5, n)
+    r_unit = compute_emb_norm_vs_playcount_corr(e_unit, pc)
+    assert r_unit["n_valid"] == n
+    assert abs(r_unit["corr_log_playcount"]) < 1e-4
+    assert r_unit["max_abs_aspect_corr_log_playcount"] < 1e-4
+
+    # 2. Single-aspect orthogonal norm inflation proportional to log1p(play_count)
+    scale = 1.0 + 0.5 * torch.log1p(pc)
+    e_infl = e_unit.clone()
+    e_infl[:, 3, :] = e_infl[:, 3, :] * scale.view(n, 1)
+    r_infl = compute_emb_norm_vs_playcount_corr(e_infl, pc)
+    assert r_infl["per_aspect_corr_log_playcount"][3] > 0.9999
+    assert r_infl["max_abs_aspect_corr_log_playcount"] > 0.9999
+    assert r_infl["corr_log_playcount"] > 0.99
+
+    # 3. 2D embedding + NaN/Inf/masked mutant fail-closed
+    e2 = torch.randn(n, 32, generator=g)
+    e2 = (e2 / e2.norm(dim=-1, keepdim=True)) * scale.view(n, 1)
+    vm = torch.ones(n, dtype=torch.bool)
+    e2[0, 0] = float("nan")
+    e2[1, 0] = float("inf")
+    vm[2] = False
+    r2 = compute_emb_norm_vs_playcount_corr(e2, pc, valid_mask=vm)
+    assert r2["n_valid"] == n - 3
+    assert r2["corr_log_playcount"] > 0.9999
+
+    # Fewer than 2 valid rows -> finite 0.0
+    r_empty = compute_emb_norm_vs_playcount_corr(e2[:1], pc[:1])
+    assert r_empty["n_valid"] == 0 and r_empty["corr_log_playcount"] == 0.0
