@@ -2513,3 +2513,157 @@ def test_emb_norm_vs_playcount_corr_diagnostic() -> None:
     # Fewer than 2 valid rows -> finite 0.0
     r_empty = compute_emb_norm_vs_playcount_corr(e2[:1], pc[:1])
     assert r_empty["n_valid"] == 0 and r_empty["corr_log_playcount"] == 0.0
+
+
+def test_trap3_no_fallback_positive_poison(tmp_path: Path) -> None:
+    """Trap #3 regression: sampler retries t_cut & users and NEVER emits seen-artist/skip/OAD fallback positives."""
+    import train_731_v6e1 as t731
+
+    # Construct shard with 4 train users:
+    # - u0, u1: single-artist only (MUST be skipped/resampled, never poisoned!)
+    # - u2: has only seen artists after t_cut=3, genuine unseen artist ONLY if t_cut=2
+    # - u3: normal user with unseen-artist non-skip non-OAD future item
+    items = np.array(
+        [
+            # u0 (0..5): single artist 100
+            10, 11, 12, 13, 14, 15,
+            # u1 (6..11): single artist 200
+            20, 21, 22, 23, 24, 25,
+            # u2 (12..17): artist 300 except idx 3 (item 33, artist 301), last 2 are skips
+            30, 31, 32, 33, 34, 35,
+            # u3 (18..23): unseen artist 401 at tail
+            40, 41, 42, 43, 44, 45,
+        ],
+        dtype=np.int64,
+    )
+    artists = np.array(
+        [
+            100, 100, 100, 100, 100, 100,
+            200, 200, 200, 200, 200, 200,
+            300, 300, 300, 301, 300, 300,
+            400, 400, 401, 401, 402, 402,
+        ],
+        dtype=np.int64,
+    )
+    user_ptr = np.array([0, 6, 12, 18, 24], dtype=np.int64)
+    user_split = np.array([0, 0, 0, 0], dtype=np.int8)
+    n = items.size
+    skips = np.zeros(n, dtype=np.uint8)
+    skips[16:18] = 1  # tail skips on u2
+    et = np.ones(n, dtype=np.int8)
+    et[16:18] = -2
+
+    sdir = tmp_path / "trap3_shards"
+    sdir.mkdir()
+    (sdir / "manifest.json").write_text(json.dumps({"checks": {"final_test_touched": False}}), encoding="utf-8")
+    np.save(sdir / "user_ptr.npy", user_ptr)
+    np.save(sdir / "user_split.npy", user_split)
+    np.save(sdir / "item_idx.npy", items)
+    np.save(sdir / "artist_id.npy", artists)
+    np.save(sdir / "delta_prev_sec.npy", np.full(n, 100.0, dtype=np.float32))
+    np.save(sdir / "session_boundary.npy", np.zeros(n, dtype=np.uint8))
+    np.save(sdir / "completion.npy", np.ones(n, dtype=np.float32))
+    np.save(sdir / "engagement_tier.npy", et)
+    np.save(sdir / "is_skip_proxy.npy", skips)
+
+    # 1. Mixed fixture: requesting batch_size=2 ALWAYS gets genuine unseen-artist positives (zero poison from u0/u1!)
+    sampler = t731.MegaTasteGraphSampler(sdir, batch_size=2, l_fast=8, l_slow=4, k_causal=4, n_shared_negs=4, seed=123)
+    poison_items = {10, 11, 12, 13, 14, 15, 20, 21, 22, 23, 24, 25, 34, 35}
+    for _ in range(30):
+        b = sampler.sample_batch()
+        assert sampler.last_batch_fallback_drops == 0
+        assert bool(b["pos_valid"].any(axis=1).all())
+        pos_ids = set(b["pos_items"][b["pos_valid"]].tolist())
+        assert pos_ids.isdisjoint(poison_items), f"Poisoned fallback positive leaked: {pos_ids & poison_items}"
+        assert pos_ids.issubset({33, 42, 43, 44, 45})
+
+    # 2. All-single-artist degenerate fixture: MUST fail closed (pos_valid all False), NEVER emit fake positive!
+    sdir_deg = tmp_path / "trap3_deg"
+    sdir_deg.mkdir()
+    (sdir_deg / "manifest.json").write_text(json.dumps({"checks": {"final_test_touched": False}}), encoding="utf-8")
+    np.save(sdir_deg / "user_ptr.npy", np.array([0, 6, 12], dtype=np.int64))
+    np.save(sdir_deg / "user_split.npy", np.array([0, 0], dtype=np.int8))
+    np.save(sdir_deg / "item_idx.npy", items[:12])
+    np.save(sdir_deg / "artist_id.npy", artists[:12])
+    np.save(sdir_deg / "delta_prev_sec.npy", np.full(12, 100.0, dtype=np.float32))
+    np.save(sdir_deg / "session_boundary.npy", np.zeros(12, dtype=np.uint8))
+    np.save(sdir_deg / "completion.npy", np.ones(12, dtype=np.float32))
+
+    deg_sampler = t731.MegaTasteGraphSampler(sdir_deg, batch_size=2, l_fast=8, l_slow=4, k_causal=4, n_shared_negs=2, seed=7)
+    bd = deg_sampler.sample_batch()
+    assert deg_sampler.last_batch_fallback_drops == 2
+    assert not bool(bd["pos_valid"].any()), "Single-artist degenerate fixture emitted fake positive target!"
+
+
+def test_trap4_history_prioritized_over_extra_negs() -> None:
+    """Trap #4 regression: `pack_mega_batch_to_static_u` keeps `h_idx` ahead of `extra_negs` when capping at `U_static`."""
+    import train_731_v6e1 as t731
+
+    B, Lf, Ls = 2, 12, 4
+    # Distinct disjoint ID ranges so eviction is unambiguous
+    pos_items = np.array([[1, 2], [3, 4]], dtype=np.int64)
+    pos_valid = np.ones((2, 2), dtype=bool)
+    pos_weights = np.ones((2, 2), dtype=np.float32)
+    h_idx = np.arange(100, 100 + B * Lf, dtype=np.int64).reshape(B, Lf)
+    h_mask = np.ones((B, Lf), dtype=bool)
+    s_idx = np.arange(200, 200 + B * Ls, dtype=np.int64).reshape(B, Ls)
+    s_mask = np.ones((B, Ls), dtype=bool)
+    extra_negs = np.arange(1000, 1128, dtype=np.int64)  # 128 shared negatives
+
+    batch = {
+        "h_idx": h_idx,
+        "h_mask": h_mask,
+        "h_tier": np.ones((B, Lf), dtype=np.int64),
+        "h_dt": np.ones((B, Lf), dtype=np.float32),
+        "h_sess": np.ones((B, Lf), dtype=np.int64),
+        "h_plays": np.ones((B, Lf), dtype=np.float32),
+        "h_comp": np.ones((B, Lf), dtype=np.float32),
+        "s_idx": s_idx,
+        "s_mask": s_mask,
+        "s_plays": np.ones((B, Ls), dtype=np.float32),
+        "s_sticky": np.ones((B, Ls), dtype=np.float32),
+        "pos_items": pos_items,
+        "pos_valid": pos_valid,
+        "pos_weights": pos_weights,
+        "extra_negs": extra_negs,
+    }
+    # U_static=40 holds all 4 pos + 24 hist + 8 slow = 36, leaving 4 slots for extra_negs (0 history dropped!)
+    pk = t731.pack_mega_batch_to_static_u(batch, u_static=40, device="cpu")
+    assert int(pk["hist_mask"].sum().item()) == B * Lf, "History was evicted by extra_negs!"
+    assert int(pk["slow_mask"].sum().item()) == B * Ls, "Slow memory was evicted by extra_negs!"
+    uids = set(pk["unique_item_ids"][pk["unique_valid_mask_np"]].tolist())
+    assert set(range(100, 100 + B * Lf)).issubset(uids)
+    assert len(uids & set(extra_negs.tolist())) == 4
+
+
+def test_trap2_skip_veto_zero_skip_exact_zero_loss_and_grads() -> None:
+    """Trap #2 verification: zero-skip batches emit exact 0.0 veto, 0.0 skip_veto loss, and zero NaN grads."""
+    torch.manual_seed(42)
+    cfg = AudioHSTUConfig.tiny()
+    model = AudioHSTUColBERT(cfg).train()
+    loss_fn = AudioHSTULoss(AudioHSTULossConfig(skip_veto_weight=0.25))
+
+    B, L, C = 3, 8, 10
+    hist_a = _make_synthetic_track_feats((B, L), d_aspect=cfg.d_aspect, seed=50)
+    cand_a = _make_synthetic_track_feats((C,), d_aspect=cfg.d_aspect, seed=51)
+    eng = _make_synthetic_engagement(B, L, seed=52)
+    # Remove ALL Tier -2 skips and skip proxies across entire batch
+    eng.tier.fill_(ENGAGEMENT_TIER_EXPLORATORY)
+    eng.is_skip_proxy = torch.zeros(B, L)
+    hm = torch.ones(B, L, dtype=torch.bool)
+
+    out = model(hist_a, eng, hm, cand_a)
+    assert not bool(out["has_neg"].any().item())
+    assert float(out["veto"].abs().max().item()) == 0.0
+
+    pos_mask = torch.zeros(B, C, dtype=torch.bool)
+    pos_mask[:, 0] = True
+    skip_neg_mask = torch.zeros(B, C, dtype=torch.bool)  # zero skip negatives
+    lo = loss_fn(out["logits"], pos_mask, skip_neg_mask=skip_neg_mask)
+    assert float(lo.skip_veto.item()) == 0.0
+    lo.total.backward()
+
+    for name, p in model.skip_veto.named_parameters():
+        if p.grad is not None:
+            assert torch.isfinite(p.grad).all(), f"Non-finite SkipVetoHead grad on zero-skip batch: {name}"
+            assert float(p.grad.abs().max().item()) == 0.0, f"Expected exact 0 grad on {name} when has_neg=False"

@@ -510,6 +510,8 @@ class MegaTasteGraphSampler:
         k_neg_targets: int = 8,
         n_shared_negs: int = 128,
         seed: int = 42,
+        max_cut_retries: int = 4,
+        max_user_retries: int = 16,
     ):
         self.shard_dir = Path(shard_dir)
         manifest_path = self.shard_dir / "manifest.json"
@@ -567,7 +569,10 @@ class MegaTasteGraphSampler:
         self.k_causal = int(k_causal)
         self.k_neg_targets = max(1, int(k_neg_targets))
         self.n_shared_negs = int(n_shared_negs)
+        self.max_cut_retries = max(1, int(max_cut_retries))
+        self.max_user_retries = max(0, int(max_user_retries))
         self.rng = np.random.default_rng(int(seed))
+        self.last_batch_fallback_drops = 0
 
         # Strictly train-user-only item universe + train-only empirical log-Q frequencies (ZERO val leak!)
         self._train_items, counts = _extract_train_only_unique_items(
@@ -669,16 +674,174 @@ class MegaTasteGraphSampler:
         has_stk = stk_arr is not None
         has_oad = oad_arr is not None
         has_skp = skp_arr is not None
+        max_cut_retries = self.max_cut_retries
+        max_user_retries = self.max_user_retries
+        used_users: set[int] | None = None
+        fallback_drops = 0
 
+        # Draw per-user primary t_cut_0 strictly from self.rng; use a derived retry_rng ONLY on retries
+        # so retry loops never shift primary RNG draws for subsequent users in the batch.
+        retry_rng = np.random.default_rng(int(self.rng.integers(0, 2**32 - 1)))
+
+        def _find_genuine_split(
+            u_cand: int,
+            *,
+            first_cut_override: int | None = None,
+        ) -> tuple[tuple[int, int, int, int, int, list[int], list[float], set[int], np.ndarray, np.ndarray, np.ndarray] | None, int]:
+            st_c = int(user_ptr[u_cand])
+            en_c = int(user_ptr[u_cand + 1])
+            seq_len_c = en_c - st_c
+            hi_cut = max(3, seq_len_c - 1)
+            n_possible = max(1, hi_cut - 2)
+            max_tries = min(max_cut_retries, n_possible)
+            tried: set[int] | None = None
+            t_cut_first = first_cut_override if first_cut_override is not None else int(retry_rng.integers(2, hi_cut))
+            for attempt in range(max_tries):
+                if attempt == 0:
+                    t_cut_c = t_cut_first
+                else:
+                    # On retry, search earlier half first (leaves more future room for unseen artists)
+                    if attempt == 1 and hi_cut > 4:
+                        t_cut_c = int(retry_rng.integers(2, max(3, seq_len_c // 2 + 1)))
+                    else:
+                        t_cut_c = int(retry_rng.integers(2, hi_cut))
+                    if tried is not None and t_cut_c in tried:
+                        # Linear probe within valid [2, hi_cut) so retries never waste work on duplicates
+                        for offset in range(1, n_possible):
+                            alt = 2 + ((t_cut_c - 2 + offset) % n_possible)
+                            if alt not in tried:
+                                t_cut_c = alt
+                                break
+                if max_tries > 1:
+                    if tried is None:
+                        tried = {t_cut_c}
+                    else:
+                        tried.add(t_cut_c)
+
+                fast_st_c = max(st_c, st_c + t_cut_c - Lf)
+                fast_en_c = st_c + t_cut_c
+                fut_items_c = item_idx_arr[fast_en_c:en_c]
+                n_fut_c = int(fut_items_c.size)
+                if n_fut_c == 0:
+                    continue
+                if has_et:
+                    is_f_skip_c = et_arr[fast_en_c:en_c] <= -2
+                else:
+                    is_f_skip_c = np.zeros(n_fut_c, dtype=bool)
+                if has_skp:
+                    is_f_skip_c |= skp_arr[fast_en_c:en_c] > 0
+                if has_oad:
+                    is_f_oad_c = (oad_arr[fast_en_c:en_c] > 0) & (~is_f_skip_c)
+                else:
+                    is_f_oad_c = np.zeros(n_fut_c, dtype=bool)
+                is_f_pos_cand_c = (~is_f_skip_c) & (~is_f_oad_c)
+                if not is_f_pos_cand_c.any():
+                    continue
+
+                fut_arts_c = artist_id_arr[fast_en_c:en_c]
+                hist_artists_c = set(artist_id_arr[st_c:fast_en_c].tolist())
+                cand_pos_c: list[int] = []
+                cand_pos_w_c: list[float] = []
+                pos_seen_c: set[int] = set()
+                pos_arts_l = fut_arts_c[is_f_pos_cand_c].tolist()
+                pos_items_l = fut_items_c[is_f_pos_cand_c].tolist()
+                if has_cet:
+                    pos_cet_l = cet_arr[fast_en_c:en_c][is_f_pos_cand_c].tolist()
+                    for fa, fi, fc in zip(pos_arts_l, pos_items_l, pos_cet_l):
+                        if fa in hist_artists_c or fi in pos_seen_c:
+                            continue
+                        pos_seen_c.add(fi)
+                        cand_pos_c.append(fi)
+                        cand_pos_w_c.append(1.5 if fc >= 2 else 1.0)
+                        if len(cand_pos_c) >= Kc:
+                            break
+                else:
+                    for fa, fi in zip(pos_arts_l, pos_items_l):
+                        if fa in hist_artists_c or fi in pos_seen_c:
+                            continue
+                        pos_seen_c.add(fi)
+                        cand_pos_c.append(fi)
+                        cand_pos_w_c.append(1.0)
+                        if len(cand_pos_c) >= Kc:
+                            break
+                if cand_pos_c:
+                    return (
+                        (
+                            st_c,
+                            en_c,
+                            fast_st_c,
+                            fast_en_c,
+                            t_cut_c,
+                            cand_pos_c,
+                            cand_pos_w_c,
+                            pos_seen_c,
+                            fut_items_c,
+                            is_f_oad_c,
+                            is_f_skip_c,
+                        ),
+                        t_cut_first,
+                    )
+            return None, t_cut_first
+
+        n_train_u = int(self.train_users.size)
         for bi in range(B):
-            u = int(users[bi])
-            st = int(user_ptr[u])
-            en = int(user_ptr[u + 1])
-            seq_len = en - st
-            # Choose causal split point strictly before targets
-            t_cut = int(self.rng.integers(2, max(3, seq_len - 1)))
-            fast_st = max(st, st + t_cut - Lf)
-            fast_en = st + t_cut
+            u_orig = int(users[bi])
+            u = u_orig
+            st_0 = int(user_ptr[u_orig])
+            en_0 = int(user_ptr[u_orig + 1])
+            t_cut_0 = int(self.rng.integers(2, max(3, en_0 - st_0 - 1)))
+            found, _ = _find_genuine_split(u, first_cut_override=t_cut_0)
+            if found is None and max_user_retries > 0:
+                if used_users is None:
+                    used_users = {int(x) for x in users.tolist()}
+                for _ in range(max_user_retries):
+                    if len(used_users) >= n_train_u:
+                        break
+                    start_idx = int(retry_rng.integers(0, n_train_u))
+                    u_alt = int(self.train_users[start_idx])
+                    if u_alt in used_users:
+                        found_alt = False
+                        for off in range(1, n_train_u):
+                            cand_u = int(self.train_users[(start_idx + off) % n_train_u])
+                            if cand_u not in used_users:
+                                u_alt = cand_u
+                                found_alt = True
+                                break
+                        if not found_alt:
+                            break
+                    used_users.add(u_alt)
+                    found, _ = _find_genuine_split(u_alt)
+                    if found is not None:
+                        u = u_alt
+                        break
+            has_genuine_pos = found is not None
+            if found is None:
+                # Fail-closed guard: NEVER poison positives with a seen-artist / skip / OAD fallback!
+                # Reuse (u_orig, t_cut_0) with pos_valid left all-False so causal history and future
+                # OAD/skip negative metadata remain strictly deterministic & leak-free.
+                fallback_drops += 1
+                st = st_0
+                en = en_0
+                t_cut = t_cut_0
+                fast_st = max(st, st + t_cut - Lf)
+                fast_en = st + t_cut
+                fut_items = item_idx_arr[fast_en:en]
+                n_fut = int(fut_items.size)
+                if has_et:
+                    is_f_skip = et_arr[fast_en:en] <= -2
+                else:
+                    is_f_skip = np.zeros(n_fut, dtype=bool)
+                if has_skp:
+                    is_f_skip |= skp_arr[fast_en:en] > 0
+                if has_oad:
+                    is_f_oad = (oad_arr[fast_en:en] > 0) & (~is_f_skip)
+                else:
+                    is_f_oad = np.zeros(n_fut, dtype=bool)
+                cand_pos = []
+                cand_pos_w = []
+                pos_seen = set()
+            else:
+                st, en, fast_st, fast_en, _t_cut, cand_pos, cand_pos_w, pos_seen, fut_items, is_f_oad, is_f_skip = found
             n_fast = fast_en - fast_st
 
             it_f = item_idx_arr[fast_st:fast_en]
@@ -771,60 +934,16 @@ class MegaTasteGraphSampler:
                 s_plays[bi, :n_s] = c_sel
                 s_sticky[bi, :n_s] = (c_sel >= 3).astype(np.float32)
 
-            # Unseen-artist causal targets strictly AFTER fast_en (up to k_causal=24)
-            fut_items = item_idx_arr[fast_en:en]
-            n_fut = int(fut_items.size)
-            if n_fut == 0:
-                continue
-            fut_arts = artist_id_arr[fast_en:en]
-            if has_et:
-                is_f_skip = et_arr[fast_en:en] <= -2
-            else:
-                is_f_skip = np.zeros(n_fut, dtype=bool)
-            if has_skp:
-                is_f_skip = is_f_skip | (skp_arr[fast_en:en] > 0)
-            if has_oad:
-                is_f_oad = (oad_arr[fast_en:en] > 0) & (~is_f_skip)
-            else:
-                is_f_oad = np.zeros(n_fut, dtype=bool)
-            is_f_pos_cand = (~is_f_skip) & (~is_f_oad)
+            if has_genuine_pos:
+                n_p = len(cand_pos)
+                pos_items[bi, :n_p] = cand_pos
+                pos_valid[bi, :n_p] = True
+                pos_weights[bi, :n_p] = cand_pos_w
 
-            # Vectorized first-seen unseen-artist positives (exact match to original scan order)
-            hist_artists = set(artist_id_arr[st:fast_en].tolist())
-            cand_pos: list[int] = []
-            cand_pos_w: list[float] = []
-            pos_seen: set[int] = set()
-            pos_idx = np.flatnonzero(is_f_pos_cand)
-            if pos_idx.size > 0:
-                fut_cet_sl = cet_arr[fast_en:en] if has_cet else None
-                for idx_f in pos_idx.tolist():
-                    fa = int(fut_arts[idx_f])
-                    if fa in hist_artists:
-                        continue
-                    fi = int(fut_items[idx_f])
-                    if fi in pos_seen:
-                        continue
-                    pos_seen.add(fi)
-                    cand_pos.append(fi)
-                    cand_pos_w.append(1.5 if (fut_cet_sl is not None and int(fut_cet_sl[idx_f]) >= 2) else 1.0)
-                    if len(cand_pos) >= Kc:
-                        break
-            if not cand_pos:
-                cand_pos = [int(fut_items[0])]
-                cand_pos_w = [1.0]
-            # Original scan stops collecting oad/skip once all three quotas are filled at the same index
-            # (for parity with deterministic unit tests when n_fut is long and quotas fill early, track cutoff).
-            n_p = len(cand_pos)
-            pos_items[bi, :n_p] = cand_pos
-            pos_valid[bi, :n_p] = True
-            pos_weights[bi, :n_p] = cand_pos_w
-
-            oad_idx = np.flatnonzero(is_f_oad)
-            if oad_idx.size > 0:
+            if is_f_oad.any():
                 cand_oad: list[int] = []
                 oad_seen: set[int] = set()
-                for idx_f in oad_idx.tolist():
-                    fi = int(fut_items[idx_f])
+                for fi in fut_items[is_f_oad].tolist():
                     if fi not in oad_seen and fi not in pos_seen:
                         oad_seen.add(fi)
                         cand_oad.append(fi)
@@ -834,12 +953,10 @@ class MegaTasteGraphSampler:
                     oad_neg_items[bi, : len(cand_oad)] = cand_oad
                     oad_neg_valid[bi, : len(cand_oad)] = True
 
-            skip_idx = np.flatnonzero(is_f_skip)
-            if skip_idx.size > 0:
+            if is_f_skip.any():
                 cand_skip: list[int] = []
                 skip_seen: set[int] = set()
-                for idx_f in skip_idx.tolist():
-                    fi = int(fut_items[idx_f])
+                for fi in fut_items[is_f_skip].tolist():
                     if fi not in skip_seen and fi not in pos_seen:
                         skip_seen.add(fi)
                         cand_skip.append(fi)
@@ -848,6 +965,8 @@ class MegaTasteGraphSampler:
                 if cand_skip:
                     skip_neg_items[bi, : len(cand_skip)] = cand_skip
                     skip_neg_valid[bi, : len(cand_skip)] = True
+
+        self.last_batch_fallback_drops = fallback_drops
 
         # Shared candidate pool: all batch positives/hard-negs + n_shared_negs train-only random negatives
         extra_negs = self.rng.choice(self._train_items, size=self.n_shared_negs, replace=True)
@@ -1209,15 +1328,16 @@ def pack_mega_batch_to_static_u(
     C = max(1, min(C, U))
 
     # Build deterministic priority-ordered unique table up to U (vectorized C-speed NumPy).
-    # Priority: positives -> hard negatives -> shared negatives -> history -> slow memory
+    # Priority: positives -> hard negatives -> history -> slow memory -> shared negatives
+    # (extra_negs only fill remaining slots up to U_static so real user history is never evicted!)
     parts: list[np.ndarray] = [np.asarray(pos_items[pos_valid], dtype=np.int64)]
     if oad_items is not None and oad_valid is not None:
         parts.append(np.asarray(oad_items[oad_valid], dtype=np.int64))
     if skip_items is not None and skip_valid is not None:
         parts.append(np.asarray(skip_items[skip_valid], dtype=np.int64))
-    parts.append(np.asarray(extra_negs, dtype=np.int64).reshape(-1))
     parts.append(np.asarray(h_idx[h_mask], dtype=np.int64))
     parts.append(np.asarray(s_idx[s_mask], dtype=np.int64))
+    parts.append(np.asarray(extra_negs, dtype=np.int64).reshape(-1))
     all_ids = np.concatenate(parts) if parts else np.empty((0,), dtype=np.int64)
 
     unique_ids = np.zeros((U,), dtype=np.int64)
