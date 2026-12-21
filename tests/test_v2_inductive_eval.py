@@ -24,7 +24,10 @@ from eigenrhythm.bench.v2_inductive_eval import (
     build_rich_encoder_views,
     fit_whiten_allow_only,
     get_cf_projector_audio_inputs,
+    make_stage1_specs_with_optional_heads,
     run_random_noise_inductive_mutant_ug1k,
+    sample_ug1k_ext_users,
+    score_3chunk_maxsim_stage1,
     train_inductive_cf_bundle,
 )
 from eigenrhythm.model.unified_v3 import train_attentive_stats_cf_projector
@@ -460,3 +463,398 @@ def test_wave3_rdlae_formula_and_r6_artist_graph_guard(tmp_path: Path) -> None:
     )
     assert np.array_equal(out_g1["pairs"], out_g3["pairs"])
     assert np.allclose(out_g1["weights"], out_g3["weights"], atol=1e-6)
+
+
+def test_clap2_l_and_cf_enc_view_wiring_and_backward_compat_fallback(tmp_path: Path) -> None:
+    """clap2_l_emb & native cf_emb wire cleanly into Stage-1/CF inputs, Pure-Audio never leaks CF, legacy .npz falls back."""
+    from eigenrhythm.bench.phase6g import make_p6g_stage1_specs
+    from eigenrhythm.bench.v2_inductive_eval import _make_pure_audio_rich_specs
+
+    rng = np.random.default_rng(77)
+    n_tracks, n_chunks = 64, 3
+    base_data = {
+        "mulan_emb": rng.standard_normal((n_tracks, n_chunks, 24)).astype(np.float32),
+        "clap2_emb": rng.standard_normal((n_tracks, n_chunks, 24)).astype(np.float32),
+        "mert_emb": rng.standard_normal((n_tracks, n_chunks, 24)).astype(np.float32),
+        "stream_mix": rng.standard_normal((n_tracks, n_chunks, 16)).astype(np.float32),
+        "stream_stems": rng.standard_normal((n_tracks, n_chunks, 4, 16)).astype(np.float32),
+        "dynamics": rng.standard_normal((n_tracks, n_chunks, 9)).astype(np.float32),
+        "stem_active": rng.uniform(0.0, 1.0, size=(n_tracks, n_chunks, 4)).astype(np.float32),
+    }
+    npz_full = tmp_path / "full.npz"
+    npz_legacy = tmp_path / "legacy.npz"
+    np.savez(
+        npz_full,
+        **base_data,
+        clap2_l_emb=rng.standard_normal((n_tracks, n_chunks, 32)).astype(np.float32),
+        cf_emb=rng.standard_normal((n_tracks, n_chunks, 24)).astype(np.float32),
+    )
+    np.savez(npz_legacy, **base_data)
+    loud = rng.standard_normal(n_tracks).astype(np.float32)
+
+    views_f, _, w_f = build_rich_encoder_views(npz_full, raw_loudness=loud, include_cf_enc=True, seed=7)
+    for k in ("clap2_l_s", "r_clap2_l_s", "clap2_l3_w", "cf_enc_s", "r_cf_enc_s"):
+        assert k in views_f
+        assert np.isfinite(views_f[k]).all()
+    assert "cf_enc_s" in w_f and "clap2_l_s" in w_f
+    assert np.allclose(np.linalg.norm(views_f["clap2_l_s"], axis=1), 1.0, atol=1e-4)
+    assert np.allclose(np.linalg.norm(views_f["cf_enc_s"], axis=1), 1.0, atol=1e-4)
+
+    # CF projector input gating & anchor index preservation
+    _, names_def, anc_def = get_cf_projector_audio_inputs(views_f)
+    _, names_both, anc_both = get_cf_projector_audio_inputs(views_f, include_clap2_l=True, include_cf_enc=True)
+    assert "clap2_l_s" not in names_def and "cf_enc_s" not in names_def
+    assert names_both[-2:] == ["clap2_l_s", "cf_enc_s"]
+    assert anc_def == anc_both == (0, 1, 3, 6)
+
+    # Stage-1 specs weight normalization & validation
+    def _u(d: int) -> np.ndarray:
+        a = rng.standard_normal((n_tracks, d)).astype(np.float32)
+        return a / np.linalg.norm(a, axis=1, keepdims=True)
+
+    cf_s, cf_m = _u(16), _u(16)
+    r_cf = np.zeros(n_tracks, dtype=np.float32)
+    base_specs = make_p6g_stage1_specs(cf_s, r_cf, cf_m, r_cf, views_f, {})
+    opt_off = make_stage1_specs_with_optional_heads(cf_s, r_cf, cf_m, r_cf, views_f, {}, clap2_l_weight=0.0, cf_enc_weight=0.0)
+    assert [s.name for s in opt_off] == [s.name for s in base_specs]
+    assert np.allclose([s.w_ridge for s in opt_off], [s.w_ridge for s in base_specs])
+
+    opt_on = make_stage1_specs_with_optional_heads(cf_s, r_cf, cf_m, r_cf, views_f, {}, clap2_l_weight=0.10, cf_enc_weight=0.12)
+    assert [s.name for s in opt_on][-2:] == ["clap2_l_s", "cf_enc_s"]
+    assert abs(sum(s.w_ridge for s in opt_on) - 0.88) < 1e-6
+    assert abs(sum(s.w_csls for s in opt_on) - 0.12) < 1e-6
+    with pytest.raises(ValueError):
+        make_stage1_specs_with_optional_heads(cf_s, r_cf, cf_m, r_cf, views_f, {}, clap2_l_weight=0.60, cf_enc_weight=0.50)
+
+    # Pure-Audio gets clap2_l_s when enabled, NEVER cf_enc_s
+    pa_specs = _make_pure_audio_rich_specs(views_f, clap2_l_weight=0.12)
+    pa_names = [s.name for s in pa_specs]
+    assert "clap2_l_s" in pa_names
+    assert "cf_enc_s" not in pa_names
+    assert abs(sum(s.w_ridge for s in pa_specs) - 0.88) < 1e-6
+    assert abs(sum(s.w_csls for s in pa_specs) - 0.12) < 1e-6
+
+    # 3-chunk MaxSim with clap2_l3_w returns finite scores
+    arts = np.repeat(np.arange(16, dtype=np.int64), 4)
+    u_items = [(np.arange(4, dtype=np.int64), np.ones(4, dtype=np.float32))]
+    ms_c2l = score_3chunk_maxsim_stage1(views_f, u_items, arts, include_clap2_l=True)
+    assert ms_c2l.shape == (1, n_tracks) and np.isfinite(ms_c2l).all()
+
+    # Legacy .npz backward-compat fallback
+    views_l, _, _ = build_rich_encoder_views(npz_legacy, raw_loudness=loud, include_cf_enc=True, seed=7)
+    assert "clap2_l_s" not in views_l and "cf_enc_s" not in views_l
+    _, names_l, _ = get_cf_projector_audio_inputs(views_l, include_clap2_l=True, include_cf_enc=True)
+    assert "clap2_l_s" not in names_l and "cf_enc_s" not in names_l
+    opt_l = make_stage1_specs_with_optional_heads(cf_s, r_cf, cf_m, r_cf, views_l, {}, clap2_l_weight=0.10, cf_enc_weight=0.12)
+    assert [s.name for s in opt_l] == [s.name for s in base_specs]
+
+
+def test_ug1k_ext_users_alignment_matches_eval_tastexfmr_and_real_ro() -> None:
+    """sample_ug1k_ext_users matches eval_tastexfmr_vs_4t.py val sampling bit-for-bit (and passes real-data RO smoke)."""
+    rng = np.random.default_rng(19)
+    n_tracks = 120
+    n_users = 80
+    arts = np.repeat(np.arange(30, dtype=np.int64), 4)
+    ptr = [0]
+    idxs, cnts = [], []
+    for _ in range(n_users):
+        k = int(rng.integers(18, 32))
+        chosen = rng.choice(n_tracks, size=k, replace=False)
+        idxs.append(chosen)
+        cnts.append(rng.integers(1, 10, size=k).astype(np.float32))
+        ptr.append(ptr[-1] + k)
+    t_ptr = np.asarray(ptr, dtype=np.int64)
+    t_idx = np.concatenate(idxs).astype(np.int64)
+    t_cnt = np.concatenate(cnts).astype(np.float32)
+
+    tr_u, val_u = sample_ug1k_ext_users(t_ptr, t_idx, t_cnt, arts, max_users=50, sample_seed=707)
+    assert len(tr_u) > 0 and len(val_u) > 0
+
+    # Independent legacy eval_tastexfmr_vs_4t.py loop
+    rng_v = np.random.default_rng(707)
+    cand_u = [
+        ui for ui in range(len(t_ptr) - 1)
+        if 15 <= (int(t_ptr[ui + 1]) - int(t_ptr[ui])) <= 1200
+        and len(set(int(arts[i]) for i in t_idx[int(t_ptr[ui]) : int(t_ptr[ui + 1])])) >= 8
+    ]
+    rng_v.shuffle(cand_u)
+    cand_u = cand_u[:50]
+    val_ids = cand_u[int(0.82 * len(cand_u)) :]
+    assert [u["user_idx"] for u in val_u] == val_ids
+    for idx_i, ui in enumerate(val_ids):
+        s, e = int(t_ptr[ui]), int(t_ptr[ui + 1])
+        items = t_idx[s:e]
+        u_arts = np.unique(arts[items])
+        rng_u = np.random.default_rng(42 + idx_i)
+        n_hold = min(max(2, round(0.20 * len(u_arts))), len(u_arts) - 3)
+        held_a = set(int(a) for a in rng_u.choice(u_arts, size=n_hold, replace=False).tolist())
+        exp_te = items[[int(arts[it]) in held_a for it in items]].tolist()
+        assert val_u[idx_i]["test_tracks_list"] == exp_te
+
+    # Read-only real-data smoke check when local ug1k cache is present
+    ug_npz = Path("data/bench_underground_1k/external_lb_underground.npz")
+    ug_sqlite = Path("data/bench_underground_1k/corpus.sqlite")
+    if ug_npz.is_file() and ug_sqlite.is_file():
+        from eigenrhythm.bench.underground_1k.evaluate import load_ug1k_corpus
+
+        corpus = load_ug1k_corpus(Path("data/bench_underground_1k"), r6_seed=7)
+        real_arts = np.asarray(corpus["track_artist_id"], dtype=np.int64)
+        with np.load(ug_npz, allow_pickle=False) as z:
+            r_tr, r_val = sample_ug1k_ext_users(
+                z["t_ptr"], z["t_idx"], z["t_cnt"], real_arts, max_users=3400, sample_seed=707
+            )
+        assert len(r_val) == 612
+        assert len({u["user_idx"] for u in r_tr}.intersection({u["user_idx"] for u in r_val})) == 0
+
+
+def test_eval_v2_inductive_optional_head_flags() -> None:
+    """scripts/eval_v2_inductive.py defaults optional heads off and parses explicit ablation flags."""
+    script = Path(__file__).resolve().parents[1] / "scripts" / "eval_v2_inductive.py"
+    spec = importlib.util.spec_from_file_location("eval_v2_inductive", script)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    args_def = mod.parse_args(["--out-dir", "/tmp/x"])
+    assert args_def.include_clap2_l is False
+    assert args_def.include_cf_enc is False
+
+    args_on = mod.parse_args([
+        "--out-dir", "/tmp/x",
+        "--include-clap2-l",
+        "--include-cf-enc",
+        "--clap2-l-weight", "0.08",
+        "--cf-enc-weight", "0.14",
+    ])
+    assert args_on.include_clap2_l is True
+    assert args_on.include_cf_enc is True
+    assert abs(args_on.clap2_l_weight - 0.08) < 1e-9
+    assert abs(args_on.cf_enc_weight - 0.14) < 1e-9
+
+
+def test_gpu_cpu_parity_and_multichunk_batching_invariants() -> None:
+    """Accelerated kernels match CPU reference strictly (scores <= 1e-4, metrics <= 1e-5) and stay finite."""
+    from eigenrhythm.bench.external_lb_cf import _extract_symmetric_topk_pairs
+    from eigenrhythm.bench.v2_inductive_eval import (
+        _compute_stage2_catalog_aux,
+        compute_stage2_multichunk_extra_features,
+        score_3chunk_maxsim_stage1,
+    )
+    from eigenrhythm.model.heads_v2 import compute_csls_hubness
+    from eigenrhythm.model.phase8_wave2 import MiniTastePFNRanker
+    from eigenrhythm.model.unified_v3 import EigenRhythmUnifiedV3, UnifiedViewSpec, solve_eb_ridge_weights_fast
+
+    rng = np.random.default_rng(101)
+    n_tracks, d = 1280, 64
+    arts = np.repeat(np.arange(160, dtype=np.int64), 8)
+
+    def _u(shape: tuple[int, ...]) -> np.ndarray:
+        a = rng.standard_normal(shape).astype(np.float32)
+        a /= np.linalg.norm(a, axis=-1, keepdims=True)
+        return a
+
+    # 1. Vectorized _extract_symmetric_topk_pairs matches exact per-row dict reference
+    M = rng.standard_normal((120, 120)).astype(np.float32)
+    B_sym = np.maximum(0.5 * (M + M.T), 0.0)
+    np.fill_diagonal(B_sym, 0.0)
+    allow = np.ones(120, dtype=bool)
+    allow[100:] = False
+    B_sym[~allow, :] = 0.0
+    B_sym[:, ~allow] = 0.0
+    pairs_vec, w_vec = _extract_symmetric_topk_pairs(B_sym, allow, top_k_per_track=12, threshold=1e-4)
+    edge_ref: dict[tuple[int, int], float] = {}
+    for i in range(120):
+        if not allow[i]:
+            continue
+        row = B_sym[i]
+        nz = np.where(row > 1e-4)[0]
+        if len(nz) == 0:
+            continue
+        k = min(12, len(nz))
+        tk = nz[np.argpartition(-row[nz], k - 1)[:k]] if len(nz) > k else nz
+        for j in tk:
+            jj = int(j)
+            if i == jj:
+                continue
+            a, b = (i, jj) if i < jj else (jj, i)
+            edge_ref[(a, b)] = max(edge_ref.get((a, b), 0.0), float(row[jj]))
+    se = sorted(edge_ref.items())
+    p_ref = np.array([e[0] for e in se], dtype=np.int64)
+    w_ref = np.array([e[1] for e in se], dtype=np.float32)
+    assert np.array_equal(pairs_vec, p_ref)
+    assert np.allclose(w_vec, w_ref, atol=1e-6)
+    # Zero leakage: disallowed tracks never appear
+    assert np.all(allow[pairs_vec.ravel()])
+
+    # 2. Batched compute_stage2_multichunk_extra_features matches naive per-user einsum reference (CPU & GPU if present)
+    n_s, n_u, k_cand = 200, 12, 30
+    views_mc = {
+        "mu3_w": _u((n_s, 3, 24)),
+        "c23_w": _u((n_s, 3, 24)),
+        "me3_w": _u((n_s, 3, 24)),
+        "omar_k_tokens": _u((n_s, 6, 16)),
+        "dyn_stem_traj_w": _u((n_s, 20)),
+    }
+    h_lens = [0, 1, 3, 5, 6, 10, 12, 24, 30, 2, 7, 15]
+    u_items_mc = [
+        (rng.choice(n_s, size=L, replace=False), rng.uniform(0.5, 4.0, size=L).astype(np.float32))
+        for L in h_lens
+    ]
+    cands_mc = np.array([rng.choice(n_s, size=k_cand, replace=False) for _ in range(n_u)], dtype=np.int64)
+    ref_mc = np.zeros((n_u, k_cand, 5), dtype=np.float32)
+    for ui, (tr_i, tr_w) in enumerate(u_items_mc):
+        if len(tr_i) == 0:
+            continue
+        if len(tr_i) > 24:
+            ord_h = np.argsort(-tr_w)[:24]
+            tr_i, tr_w = tr_i[ord_h], tr_w[ord_h]
+        ht = torch.from_numpy(tr_i.astype(np.int64))
+        hw = torch.from_numpy(tr_w.astype(np.float32))
+        hw = hw / hw.sum().clamp(min=1e-6)
+        ct = torch.from_numpy(cands_mc[ui])
+        cols = []
+        for k_v in ("mu3_w", "c23_w", "me3_w", "omar_k_tokens"):
+            E_t = torch.from_numpy(views_mc[k_v])
+            sim = torch.einsum("kcd,lhd->kclh", E_t[ct], E_t[ht]).amax(dim=(1, 3))
+            if sim.shape[1] > 5:
+                tv, ti = torch.topk(sim, k=5, dim=1)
+                tw = hw[ti]
+                cols.append((tv * tw).sum(dim=1) / tw.sum(dim=1).clamp(min=1e-6))
+            else:
+                cols.append((sim * hw.unsqueeze(0)).sum(dim=1) / hw.sum().clamp(min=1e-6))
+        dt = torch.from_numpy(views_mc["dyn_stem_traj_w"])
+        ud = torch.nn.functional.normalize((dt[ht] * hw.unsqueeze(1)).sum(dim=0, keepdim=True), dim=-1)
+        cols.append((dt[ct] * ud).sum(dim=-1))
+        row = torch.stack(cols, dim=-1)
+        row = (row - row.mean(dim=0, keepdim=True)) / (row.std(dim=0, keepdim=True) + 1e-6)
+        ref_mc[ui] = row.numpy()
+
+    got_cpu = compute_stage2_multichunk_extra_features(u_items_mc, cands_mc, views_mc, device="cpu")
+    assert np.isfinite(got_cpu).all()
+    assert float(np.max(np.abs(got_cpu - ref_mc))) <= 1e-5
+
+    # 3. _TallSkinnyLinearFn / MiniTastePFNRanker GPU parity + finite gradients (when CUDA/ROCm available)
+    if torch.cuda.is_available():
+        E = _u((n_tracks, d))
+        E3 = _u((n_tracks, 3, d))
+        P = np.eye(d, dtype=np.float32) + 0.02 * rng.standard_normal((d, d)).astype(np.float32)
+        P = 0.5 * (P + P.T)
+        G = 0.5 * ((E.T @ E) / n_tracks + ((E.T @ E) / n_tracks).T)
+        u_items = [
+            (rng.choice(n_tracks, size=int(rng.integers(12, 48)), replace=False), rng.uniform(0.5, 4.0, size=48).astype(np.float32))
+            for _ in range(48)
+        ]
+        u_items = [(idx, w[: len(idx)]) for idx, w in u_items]
+        cfg = make_p6g_v3_config(artist_coherence_beta=0.35, artist_coherence_tau=2.0)
+
+        r_cpu = compute_csls_hubness(E, 20, device="cpu")
+        r_gpu = compute_csls_hubness(E, 20, device="cuda")
+        assert np.isfinite(r_gpu).all()
+        assert float(np.max(np.abs(r_cpu - r_gpu))) <= 1e-5
+
+        W_cpu = solve_eb_ridge_weights_fast(E, u_items, arts, prec_mat=P, bg_gram=G, v3_cfg=cfg, device="cpu")
+        W_gpu = solve_eb_ridge_weights_fast(E, u_items, arts, prec_mat=P, bg_gram=G, v3_cfg=cfg, device="cuda")
+        assert np.isfinite(W_gpu).all()
+        assert float(np.max(np.abs(W_cpu - W_gpu))) <= 1e-4
+
+        spec = UnifiedViewSpec("cf_s", E, r_cpu, w_ridge=0.7, w_csls=0.3, ridge_lam=10.0, ridge_bg=3.0, eb_prec=P, bg_gram=G)
+        u_cpu = EigenRhythmUnifiedV3([spec], cfg, device="cpu")
+        u_gpu = EigenRhythmUnifiedV3([spec], cfg, device="cuda")
+        tr_c, ar_c, wd_c = u_cpu.score_components(u_items, arts, compute_artist_coherence=True, return_W_dict=True)
+        tr_g, ar_g, wd_g = u_gpu.score_components(u_items, arts, compute_artist_coherence=True, return_W_dict=True)
+        assert ar_c is not None and ar_g is not None
+        assert float(np.max(np.abs(tr_c - tr_g))) <= 1e-4
+        assert float(np.max(np.abs(ar_c - ar_g))) <= 1e-4
+        assert float(np.max(np.abs(wd_c["cf_s"] - wd_g["cf_s"]))) <= 1e-4
+
+        v_ms = {"mu_s": E, "clap2_s": E, "mert_s": E, "mu3_w": E3, "c23_w": E3, "me3_w": E3}
+        ms_c = score_3chunk_maxsim_stage1(v_ms, u_items, arts, precs={"mu_s": P, "clap2_s": P, "mert_s": P}, v3_cfg=cfg, device="cpu")
+        ms_g = score_3chunk_maxsim_stage1(v_ms, u_items, arts, precs={"mu_s": P, "clap2_s": P, "mert_s": P}, v3_cfg=cfg, device="cuda")
+        assert float(np.max(np.abs(ms_c - ms_g))) <= 1e-4
+
+        got_gpu = compute_stage2_multichunk_extra_features(u_items_mc, cands_mc, views_mc, device="cuda")
+        assert float(np.max(np.abs(got_gpu - ref_mc))) <= 1e-4
+
+        aux_c = _compute_stage2_catalog_aux({"cf_s": E, "mu_s": E, "mert_s": E, "clap2_s": E}, arts, device="cpu")
+        aux_g = _compute_stage2_catalog_aux({"cf_s": E, "mu_s": E, "mert_s": E, "clap2_s": E}, arts, device="cuda")
+        assert float(np.max(np.abs(aux_c["cat_kde_cf"] - aux_g["cat_kde_cf"]))) <= 1e-4
+
+        # Check NDCG@20 parity on CPU vs GPU scores (<= 1e-5)
+        from eigenrhythm.model.phase8_wave2 import _eval_val_ndcg20_fast
+
+        c_sub = np.array([rng.choice(n_tracks, size=100, replace=False) for _ in range(len(u_items))], dtype=np.int64)
+        y_sub = (rng.random((len(u_items), 100)) < 0.05).astype(np.float32)
+        sc_c_sub = np.take_along_axis(tr_c, c_sub, axis=1)
+        sc_g_sub = np.take_along_axis(tr_g, c_sub, axis=1)
+        nd_c = _eval_val_ndcg20_fast(sc_c_sub, y_sub, arts[c_sub], max_per_artist=2)
+        nd_g = _eval_val_ndcg20_fast(sc_g_sub, y_sub, arts[c_sub], max_per_artist=2)
+        assert abs(nd_c - nd_g) <= 1e-5
+
+        # Tall-skinny linear exact fwd + bwd parity (triggers chunked bmm path at M >= 65536)
+        torch.manual_seed(7)
+        m_c = MiniTastePFNRanker(16, pair_dim=5, d_model=32, n_heads=4, hidden_dim=32, dropout=0.0).eval()
+        m_g = MiniTastePFNRanker(16, pair_dim=5, d_model=32, n_heads=4, hidden_dim=32, dropout=0.0).eval()
+        m_g.load_state_dict(m_c.state_dict())
+        m_g = m_g.to("cuda")
+        x_t = torch.randn(8, 512, 16)
+        ps_t = torch.randn(8, 512, 16, 5, dtype=torch.float16)  # M = 8*512*16 = 65536
+        hm_t = torch.ones(8, 16, dtype=torch.bool)
+        g_out = torch.randn(8, 512)
+        o_c = m_c(x_t, pair_sims=ps_t, u_hist_mask=hm_t)
+        (o_c * g_out).sum().backward()
+        o_g = m_g(x_t.to("cuda"), pair_sims=ps_t.to("cuda"), u_hist_mask=hm_t.to("cuda"))
+        (o_g * g_out.to("cuda")).sum().backward()
+        assert float((o_c - o_g.cpu()).abs().max().item()) <= 1e-4
+        for (pn, pc), (_, pg) in zip(m_c.named_parameters(), m_g.named_parameters()):
+            assert pc.grad is not None and pg.grad is not None
+            assert torch.isfinite(pg.grad).all(), f"Non-finite grad in {pn}"
+            assert float((pc.grad - pg.grad.cpu()).abs().max().item()) <= 1e-2, f"Grad mismatch in {pn}"
+
+
+def test_gpu_csls_and_ridge_fail_closed_and_audio_cache_isolation() -> None:
+    """Mutant check: NaN/Inf embeddings never produce silent PASS, and audio LOO cache never mixes CF folds."""
+    from eigenrhythm.model.unified_v3 import EigenRhythmUnifiedV3, UnifiedViewSpec
+
+    rng = np.random.default_rng(77)
+    n_tracks, d = 64, 16
+    arts = np.repeat(np.arange(16, dtype=np.int64), 4)
+    E = rng.standard_normal((n_tracks, d)).astype(np.float32)
+    E /= np.linalg.norm(E, axis=1, keepdims=True)
+    # NaN in embeddings must propagate NaN (never silently turn into finite zero/1.0)
+    E_nan = E.copy()
+    E_nan[0, 0] = np.nan
+    from eigenrhythm.model.heads_v2 import compute_csls_hubness
+
+    r_nan = compute_csls_hubness(E_nan, 10, device="cpu")
+    assert not np.isfinite(r_nan).all()
+
+    # Audio-only cache copied per instance must NOT receive cf_s writes from fold 0 into fold 1
+    shared_audio: dict[tuple[str, int, bytes], np.ndarray] = {}
+    cf0 = E.copy()
+    cf1 = rng.standard_normal((n_tracks, d)).astype(np.float32)
+    cf1 /= np.linalg.norm(cf1, axis=1, keepdims=True)
+    u_a = EigenRhythmUnifiedV3(
+        [UnifiedViewSpec("mu_s", E, w_ridge=1.0)],
+        make_p6g_v3_config(artist_coherence_beta=0.35, artist_coherence_tau=2.0),
+        precomputed_loo_cache=shared_audio,
+    )
+    u_items = [(np.array([0, 4, 8]), np.array([1.0, 2.0, 1.5], dtype=np.float32))]
+    u_a.score_components(u_items, arts, compute_artist_coherence=True)
+    assert any(k[0] == "mu_s" for k in shared_audio)
+    assert not any(k[0] == "cf_s" for k in shared_audio)
+
+    u_f0 = EigenRhythmUnifiedV3(
+        [UnifiedViewSpec("cf_s", cf0, w_ridge=1.0), UnifiedViewSpec("mu_s", E, w_ridge=1.0)],
+        make_p6g_v3_config(artist_coherence_beta=0.35, artist_coherence_tau=2.0),
+        precomputed_loo_cache=dict(shared_audio),
+    )
+    u_f1 = EigenRhythmUnifiedV3(
+        [UnifiedViewSpec("cf_s", cf1, w_ridge=1.0), UnifiedViewSpec("mu_s", E, w_ridge=1.0)],
+        make_p6g_v3_config(artist_coherence_beta=0.35, artist_coherence_tau=2.0),
+        precomputed_loo_cache=dict(shared_audio),
+    )
+    _, ar0 = u_f0.score_components(u_items, arts, compute_artist_coherence=True)
+    _, ar1 = u_f1.score_components(u_items, arts, compute_artist_coherence=True)
+    assert ar0 is not None and ar1 is not None
+    assert not np.allclose(ar0, ar1), "Fold 0 cf_s LOO leaked into Fold 1!"
+    assert not any(k[0] == "cf_s" for k in shared_audio)

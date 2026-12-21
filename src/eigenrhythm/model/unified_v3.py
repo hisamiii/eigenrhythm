@@ -332,20 +332,53 @@ def train_attentive_stats_cf_projector(
     opt = torch.optim.AdamW(param_groups, lr=lr)
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=lr, total_steps=steps, pct_start=0.12)
 
+    dev_t = torch.device(device)
+    use_gpu_sample = dev_t.type == "cuda" and torch.cuda.is_available() and len(pairs) > 0
+    if use_gpu_sample:
+        pairs_t = torch.from_numpy(np.ascontiguousarray(pairs, dtype=np.int64)).to(dev_t)
+        p_prob_t = torch.from_numpy(np.ascontiguousarray(p_prob, dtype=np.float32)).to(dev_t)
+        # Pre-sample in bounded chunks to avoid per-step CPU rng.choice + H2D transfer
+        sample_chunk = 256
+        gen_gpu = torch.Generator(device=dev_t).manual_seed(int(seed) + 17)
+        sel_buf: torch.Tensor | None = None
+        swap_buf: torch.Tensor | None = None
+        buf_pos = sample_chunk
+    else:
+        pairs_t = None
+        p_prob_t = None
+
     model.train()
     for _ in range(steps):
-        sel = rng.choice(len(pairs), size=B, p=p_prob, replace=len(pairs) < B)
-        # Randomly orient each undirected pair so `a < b` canonicalization cannot bias rows vs cols
-        swap = rng.random(B) < 0.5
-        p0 = pairs[sel, 0]
-        p1 = pairs[sel, 1]
-        ia_np = np.where(swap, p1, p0)
-        ib_np = np.where(swap, p0, p1)
-        ia = torch.from_numpy(ia_np).to(device)
-        ib = torch.from_numpy(ib_np).to(device)
+        if use_gpu_sample and pairs_t is not None and p_prob_t is not None:
+            if buf_pos >= sample_chunk or sel_buf is None or swap_buf is None:
+                rem_steps = sample_chunk
+                sel_buf = torch.multinomial(
+                    p_prob_t, num_samples=B * rem_steps, replacement=True, generator=gen_gpu
+                ).view(rem_steps, B)
+                swap_buf = torch.rand((rem_steps, B), device=dev_t, generator=gen_gpu) < 0.5
+                buf_pos = 0
+            sel_t = sel_buf[buf_pos]
+            swap_t = swap_buf[buf_pos]
+            buf_pos += 1
+            p_b = pairs_t[sel_t]
+            ia = torch.where(swap_t, p_b[:, 1], p_b[:, 0])
+            ib = torch.where(swap_t, p_b[:, 0], p_b[:, 1])
+        else:
+            sel = rng.choice(len(pairs), size=B, p=p_prob, replace=len(pairs) < B)
+            # Randomly orient each undirected pair so `a < b` canonicalization cannot bias rows vs cols
+            swap = rng.random(B) < 0.5
+            p0 = pairs[sel, 0]
+            p1 = pairs[sel, 1]
+            ia_np = np.where(swap, p1, p0)
+            ib_np = np.where(swap, p0, p1)
+            ia = torch.from_numpy(ia_np).to(device)
+            ib = torch.from_numpy(ib_np).to(device)
 
-        za = model([v[ia] for v in vt], noise_std=noise_std)
-        zb = model([v[ib] for v in vt], noise_std=noise_std)
+        # Single concatenated 2*B forward pass halves eager kernel launches and doubles GEMM batch size.
+        i_both = torch.cat([ia, ib], dim=0)
+        z_both = model([v[i_both] for v in vt], noise_std=noise_std)
+        za = z_both[:B]
+        zb = z_both[B:]
 
         scale = model.logit_scale.exp().clamp(1.0, 35.0)
         sim_raw = za @ zb.T
@@ -384,8 +417,6 @@ def train_attentive_stats_cf_projector(
 
         # 4. Spectral PPMI-SVD target alignment (only on SVD-covered tracks!)
         if t_svd is not None and model.svd_head is not None and svd_weight > 0.0:
-            i_both = torch.cat([ia, ib], dim=0)
-            z_both = torch.cat([za, zb], dim=0)
             m_svd = t_svdm[i_both] if t_svdm is not None else (t_svd[i_both].norm(dim=-1) > 1e-4)
             if m_svd.any():
                 pred_s = F.normalize(model.svd_head(z_both[m_svd]), dim=-1)
@@ -730,6 +761,7 @@ def solve_eb_ridge_weights_fast(
     v3_cfg: UnifiedV3Config | None = None,
     user_neg_items: list[tuple[np.ndarray, np.ndarray]] | None = None,
     bg_gram: np.ndarray | None = None,
+    device: str | torch.device | None = None,
 ) -> np.ndarray:
     """Fast exact per-user (EB-)Ridge solver `(U, D)` float32 using Woodbury identity & parallel Cholesky.
 
@@ -873,7 +905,7 @@ def solve_eb_ridge_weights_fast(
             direct_users.extend(wb_users)
             wb_users = []
 
-    # Adaptive P_eb case: 3-tier length-grouped torch Cholesky (zero SciPy Python wrapper overhead!)
+    # Adaptive P_eb case: 3-tier length-grouped torch Cholesky (GPU-batched when CUDA/ROCm enabled!)
     #   - c_L == 1: direct (D, D) Cholesky + 1-RHS solve (4x fewer FLOPs than inverting M_L!)
     #   - c_L >= 2 and c_L * L < D: factor M_L once + solve c_L * L columns + LxL Woodbury
     #   - c_L * L >= D: invert M_L once + matmul + LxL Woodbury
@@ -885,71 +917,118 @@ def solve_eb_ridge_weights_fast(
             groups = list(by_L.items())
             groups.sort(key=lambda kv: -(len(kv[1]) * kv[0] + (D if len(kv[1]) > 1 else 0)))
 
-            I_t = torch.eye(D, dtype=torch.float32)
-            G_t = torch.from_numpy(G_all)
-            P_t = torch.from_numpy(P_eb)
-            E_t = torch.from_numpy(E_np)
-
-            def _wb_grouped_worker(grp_chunk: list[tuple[int, list[int]]]) -> None:
-                for L, u_list in grp_chunk:
+            dev_r = torch.device(device) if device is not None else torch.device("cpu")
+            use_gpu_r = dev_r.type == "cuda" and torch.cuda.is_available() and len(wb_users) >= 32 and D >= 64
+            if use_gpu_r:
+                I_g = torch.eye(D, dtype=torch.float32, device=dev_r)
+                G_g = torch.from_numpy(G_all).to(dev_r)
+                P_g = torch.from_numpy(P_eb).to(dev_r)
+                E_g = torch.from_numpy(E_np).to(dev_r)
+                W_g = torch.zeros((U, D), dtype=torch.float32, device=dev_r)
+                # Keep per-subbatch VRAM comfortably under ~256 MiB
+                for L, u_list in groups:
                     lam_eff, eb_eff, _ = compute_adaptive_eb_params(L, lam, v3_cfg)  # type: ignore[arg-type]
-                    P_reg = ((1.0 - eb_eff) * I_t + eb_eff * P_t) if eb_eff > 0.0 else I_t
-                    M_base = (float(bg * L)) * G_t + float(lam_eff) * P_reg
+                    P_reg = ((1.0 - eb_eff) * I_g + eb_eff * P_g) if eb_eff > 0.0 else I_g
+                    M_base = (float(bg * L)) * G_g + float(lam_eff) * P_reg
                     c_L = len(u_list)
                     if c_L == 1:
                         ui = u_list[0]
-                        idxs = user_items[ui][0]
-                        wr = wr_list[ui]
-                        assert wr is not None
-                        wr_t = torch.from_numpy(wr)
-                        Xp = E_t[idxs]
+                        idxs_t = torch.from_numpy(np.asarray(user_items[ui][0], dtype=np.int64)).to(dev_r)
+                        wr_t = torch.from_numpy(wr_list[ui]).to(dev_r)  # type: ignore[arg-type]
+                        Xp = E_g[idxs_t]
                         A = M_base + (Xp * wr_t[:, None]).T @ Xp
                         b = Xp.T @ wr_t
                         chol = torch.linalg.cholesky(A)
-                        W[ui] = torch.cholesky_solve(b[:, None], chol)[:, 0].numpy()
-                    elif c_L * L < D:
-                        chol_M = torch.linalg.cholesky(M_base)
-                        sw_list = [torch.from_numpy(np.sqrt(wr_list[ui])) for ui in u_list]  # type: ignore[arg-type]
-                        Xw_list = [E_t[user_items[ui][0]] * sw[:, None] for ui, sw in zip(u_list, sw_list)]
-                        X_cat = torch.cat(Xw_list, dim=0)
-                        V_cat = torch.cholesky_solve(X_cat.T, chol_M).T
-                        off = 0
-                        for ui, Xw, sw in zip(u_list, Xw_list, sw_list):
-                            V = V_cat[off : off + L]
-                            off += L
-                            K = V @ Xw.T
-                            K.diagonal().add_(1.0)
-                            chol_K = torch.linalg.cholesky(K)
-                            alpha = torch.cholesky_solve(sw[:, None], chol_K)[:, 0]
-                            W[ui] = (V.T @ alpha).numpy()
+                        W_g[ui] = torch.cholesky_solve(b[:, None], chol)[:, 0]
                     else:
                         chol_M = torch.linalg.cholesky(M_base)
-                        M_inv = torch.cholesky_solve(I_t, chol_M)
-                        for ui in u_list:
+                        max_sub = max(1, int((16 * 1024 * 1024) // max(L * D, 1)))
+                        for s0 in range(0, c_L, max_sub):
+                            u_sub = u_list[s0 : s0 + max_sub]
+                            b_sz = len(u_sub)
+                            idx_mat = torch.from_numpy(
+                                np.stack([np.asarray(user_items[ui][0], dtype=np.int64) for ui in u_sub])
+                            ).to(dev_r)
+                            sw_mat = torch.from_numpy(
+                                np.sqrt(np.stack([wr_list[ui] for ui in u_sub]))  # type: ignore[arg-type]
+                            ).to(dev_r)
+                            Xw = E_g[idx_mat] * sw_mat.unsqueeze(2)
+                            V = torch.cholesky_solve(Xw.reshape(-1, D).T, chol_M).T.reshape(b_sz, L, D)
+                            K = torch.bmm(V, Xw.transpose(1, 2))
+                            K.diagonal(dim1=1, dim2=2).add_(1.0)
+                            chol_K = torch.linalg.cholesky(K)
+                            alpha = torch.cholesky_solve(sw_mat.unsqueeze(2), chol_K)
+                            u_idx_t = torch.tensor(u_sub, dtype=torch.long, device=dev_r)
+                            W_g[u_idx_t] = torch.bmm(V.transpose(1, 2), alpha).squeeze(2)
+                W[wb_users] = W_g[wb_users].cpu().numpy()
+                del I_g, G_g, P_g, E_g, W_g
+                wb_users = []
+            else:
+                I_t = torch.eye(D, dtype=torch.float32)
+                G_t = torch.from_numpy(G_all)
+                P_t = torch.from_numpy(P_eb)
+                E_t = torch.from_numpy(E_np)
+
+                def _wb_grouped_worker(grp_chunk: list[tuple[int, list[int]]]) -> None:
+                    for L, u_list in grp_chunk:
+                        lam_eff, eb_eff, _ = compute_adaptive_eb_params(L, lam, v3_cfg)  # type: ignore[arg-type]
+                        P_reg = ((1.0 - eb_eff) * I_t + eb_eff * P_t) if eb_eff > 0.0 else I_t
+                        M_base = (float(bg * L)) * G_t + float(lam_eff) * P_reg
+                        c_L = len(u_list)
+                        if c_L == 1:
+                            ui = u_list[0]
                             idxs = user_items[ui][0]
                             wr = wr_list[ui]
                             assert wr is not None
-                            sw = torch.from_numpy(np.sqrt(wr))
-                            Xw = E_t[idxs] * sw[:, None]
-                            V = Xw @ M_inv
-                            K = V @ Xw.T
-                            K.diagonal().add_(1.0)
-                            chol_K = torch.linalg.cholesky(K)
-                            alpha = torch.cholesky_solve(sw[:, None], chol_K)[:, 0]
-                            W[ui] = (V.T @ alpha).numpy()
+                            wr_t = torch.from_numpy(wr)
+                            Xp = E_t[idxs]
+                            A = M_base + (Xp * wr_t[:, None]).T @ Xp
+                            b = Xp.T @ wr_t
+                            chol = torch.linalg.cholesky(A)
+                            W[ui] = torch.cholesky_solve(b[:, None], chol)[:, 0].numpy()
+                        elif c_L * L < D:
+                            chol_M = torch.linalg.cholesky(M_base)
+                            sw_list = [torch.from_numpy(np.sqrt(wr_list[ui])) for ui in u_list]  # type: ignore[arg-type]
+                            Xw_list = [E_t[user_items[ui][0]] * sw[:, None] for ui, sw in zip(u_list, sw_list)]
+                            X_cat = torch.cat(Xw_list, dim=0)
+                            V_cat = torch.cholesky_solve(X_cat.T, chol_M).T
+                            off = 0
+                            for ui, Xw, sw in zip(u_list, Xw_list, sw_list):
+                                V = V_cat[off : off + L]
+                                off += L
+                                K = V @ Xw.T
+                                K.diagonal().add_(1.0)
+                                chol_K = torch.linalg.cholesky(K)
+                                alpha = torch.cholesky_solve(sw[:, None], chol_K)[:, 0]
+                                W[ui] = (V.T @ alpha).numpy()
+                        else:
+                            chol_M = torch.linalg.cholesky(M_base)
+                            M_inv = torch.cholesky_solve(I_t, chol_M)
+                            for ui in u_list:
+                                idxs = user_items[ui][0]
+                                wr = wr_list[ui]
+                                assert wr is not None
+                                sw = torch.from_numpy(np.sqrt(wr))
+                                Xw = E_t[idxs] * sw[:, None]
+                                V = Xw @ M_inv
+                                K = V @ Xw.T
+                                K.diagonal().add_(1.0)
+                                chol_K = torch.linalg.cholesky(K)
+                                alpha = torch.cholesky_solve(sw[:, None], chol_K)[:, 0]
+                                W[ui] = (V.T @ alpha).numpy()
 
-            if len(groups) >= 4 and n_workers > 1:
-                g_chunks = [groups[i::n_workers] for i in range(min(n_workers, len(groups)))]
-                prev_t = torch.get_num_threads()
-                torch.set_num_threads(1)
-                try:
-                    with ThreadPoolExecutor(max_workers=len(g_chunks)) as ex:
-                        list(ex.map(_wb_grouped_worker, g_chunks))
-                finally:
-                    torch.set_num_threads(prev_t)
-            else:
-                _wb_grouped_worker(groups)
-            wb_users = []
+                if len(groups) >= 4 and n_workers > 1:
+                    g_chunks = [groups[i::n_workers] for i in range(min(n_workers, len(groups)))]
+                    prev_t = torch.get_num_threads()
+                    torch.set_num_threads(1)
+                    try:
+                        with ThreadPoolExecutor(max_workers=len(g_chunks)) as ex:
+                            list(ex.map(_wb_grouped_worker, g_chunks))
+                    finally:
+                        torch.set_num_threads(prev_t)
+                else:
+                    _wb_grouped_worker(groups)
+                wb_users = []
         except (np.linalg.LinAlgError, RuntimeError):
             direct_users.extend(wb_users)
             wb_users = []
@@ -995,6 +1074,7 @@ def _score_one_view_unified(
     user_neg_items: list[tuple[np.ndarray, np.ndarray]] | None = None,
     precomputed_W: torch.Tensor | None = None,
     return_W: bool = False,
+    device: str | torch.device | None = None,
 ) -> tuple[np.ndarray | None, np.ndarray | None, np.ndarray | None] | tuple[np.ndarray | None, np.ndarray | None, np.ndarray | None, torch.Tensor | None]:
     """Compute (ridge, local_knn, csls_knn) score matrices `(U, N)` for one view in float32."""
     need_r = spec.w_ridge > 0.0
@@ -1007,6 +1087,8 @@ def _score_one_view_unified(
     E_tr_np = np.ascontiguousarray(spec.emb, dtype=np.float32)
     N, _D = E_tr_np.shape
     E_ev_np = E_tr_np if eval_emb is None else np.ascontiguousarray(eval_emb, dtype=np.float32)
+    dev_s = torch.device(device) if device is not None else torch.device("cpu")
+    use_gpu_s = dev_s.type == "cuda" and torch.cuda.is_available() and N >= 1024 and U >= 16
     E_tr = torch.from_numpy(E_tr_np)
     E_ev = E_tr if eval_emb is None else torch.from_numpy(E_ev_np)
     rh_ev_src = spec.r_hub if eval_r_hub is None else eval_r_hub
@@ -1038,6 +1120,7 @@ def _score_one_view_unified(
             v3_cfg=cfg,
             user_neg_items=user_neg_items,
             bg_gram=spec.bg_gram,
+            device=dev_s if use_gpu_s else None,
         )
         W: torch.Tensor | None = torch.from_numpy(W_np)
     else:
@@ -1078,89 +1161,169 @@ def _score_one_view_unified(
             max_k = max(knn_ks)
             need_sort = len(knn_ks) > 1
             inv_n_ks = 1.0 / float(len(knn_ks))
-            use_s_full = (N <= 20_000) and (total_refs > N)
-            S_full = (E_tr @ E_ev.T) if use_s_full else None
+            use_gpu_knn = use_gpu_s and (N * N * 4 <= 2 * 1024**3)
+            if use_gpu_knn:
+                E_tr_g = E_tr.to(dev_s)
+                E_ev_g = E_tr_g if eval_emb is None else E_ev.to(dev_s)
+                use_s_full_g = (N <= 20_000) and (total_refs > N)
+                S_full_g = (E_tr_g @ E_ev_g.T) if use_s_full_g else None
+                rh_tr_g = rh_tr_t.to(dev_s) if rh_tr_t is not None else None
+                csls_shift_g = (
+                    torch.from_numpy(csls_shift_np).to(dev_s) if csls_shift_np is not None else None
+                )
+                out_loc_g = torch.zeros((U, N), dtype=torch.float32, device=dev_s) if need_l else None
+                out_csls_g = torch.zeros((U, N), dtype=torch.float32, device=dev_s) if need_c else None
+                half_a = 0.5 * float(spec.csls_alpha)
 
-            def _topk_weighted_mean(sim_mat: torch.Tensor, wb_t: torch.Tensor, L: int) -> np.ndarray:
-                kk_max = min(max_k, L)
-                if kk_max < L:
-                    vals, ix = torch.topk(sim_mat, kk_max, dim=0, sorted=need_sort)
-                else:
-                    if need_sort:
+                def _topk_wm_gpu(sim_mat: torch.Tensor, wb_g: torch.Tensor, L_u: int) -> torch.Tensor:
+                    kk_max = min(max_k, L_u)
+                    if kk_max < L_u:
+                        vals, ix = torch.topk(sim_mat, kk_max, dim=0, sorted=need_sort)
+                    elif need_sort:
                         vals, ix = torch.sort(sim_mat, dim=0, descending=True)
                     else:
-                        vals = sim_mat
-                        ix = None
-                acc = torch.zeros(N, dtype=torch.float32)
-                if ix is not None:
-                    tw_all = wb_t[ix]
-                    for k in knn_ks:
-                        kk = min(k, L)
-                        vk = vals[:kk]
-                        tw = tw_all[:kk]
-                        acc.add_((vk * tw).sum(dim=0) / (tw.sum(dim=0) + 1e-8))
-                else:
-                    wn = wb_t / (wb_t.sum() + 1e-8)
-                    acc.add_(wn @ vals)
-                return (acc * inv_n_ks).numpy()
+                        vals, ix = sim_mat, None
+                    acc = torch.zeros(N, dtype=torch.float32, device=dev_s)
+                    if ix is not None:
+                        tw_all = wb_g[ix]
+                        for k in knn_ks:
+                            kk = min(k, L_u)
+                            vk = vals[:kk]
+                            tw = tw_all[:kk]
+                            acc.add_((vk * tw).sum(dim=0) / (tw.sum(dim=0) + 1e-8))
+                    else:
+                        wn = wb_g / (wb_g.sum() + 1e-8)
+                        acc.add_(wn @ vals)
+                    return acc * inv_n_ks
 
-            def _score_knn_chunk(u_chunk: list[int]) -> None:
-                for ui in u_chunk:
-                    idxs = user_items[ui][0]
-                    L = len(idxs)
+                for ui in active_u:
+                    idxs_np = np.asarray(user_items[ui][0], dtype=np.int64)
+                    L_u = len(idxs_np)
+                    idxs_g = torch.from_numpy(idxs_np).to(dev_s)
                     wb_t = wb_list[ui]
                     assert wb_t is not None
-                    if S_full is not None:
-                        sim_t = S_full[idxs]  # (L, N) contiguous row gather
-                    else:
-                        sim_t = E_tr[idxs] @ E_ev.T  # (L, N)
+                    wb_g = wb_t.to(dev_s)
+                    sim_g = S_full_g[idxs_g] if S_full_g is not None else (E_tr_g[idxs_g] @ E_ev_g.T)
 
-                    neg_pen = None
+                    neg_pen_g = None
                     neg_info = neg_list[ui]
                     if neg_info is not None:
-                        n_idx, n_wt = neg_info
-                        sim_n = S_full[n_idx] if S_full is not None else (E_tr[n_idx] @ E_ev.T)
-                        kn = min(5, len(n_idx))
+                        n_idx_np, n_wt = neg_info
+                        n_idx_g = torch.from_numpy(n_idx_np).to(dev_s)
+                        n_wt_g = n_wt.to(dev_s)
+                        sim_n = S_full_g[n_idx_g] if S_full_g is not None else (E_tr_g[n_idx_g] @ E_ev_g.T)
+                        kn = min(5, len(n_idx_np))
                         vn, inx = torch.topk(sim_n, kn, dim=0, sorted=False)
-                        twn = n_wt[inx]
-                        neg_pen = (float(cfg.neg_local_penalty) * ((vn * twn).sum(dim=0) / (twn.sum(dim=0) + 1e-8))).numpy()
+                        twn = n_wt_g[inx]
+                        neg_pen_g = float(cfg.neg_local_penalty) * ((vn * twn).sum(dim=0) / (twn.sum(dim=0) + 1e-8))
 
-                    if out_loc is not None:
-                        res_loc = _topk_weighted_mean(sim_t, wb_t, L)
-                        if neg_pen is not None:
-                            res_loc = res_loc - neg_pen
-                        out_loc[ui] = res_loc
+                    if out_loc_g is not None:
+                        res_l = _topk_wm_gpu(sim_g, wb_g, L_u)
+                        if neg_pen_g is not None:
+                            res_l = res_l - neg_pen_g
+                        out_loc_g[ui] = res_l
 
-                    if out_csls is not None:
-                        # Exact two-sided CSLS (RET-04) on 1x cosine scale:
-                        # sim(i, j) - 0.5 * alpha * r_tr(i) - 0.5 * alpha * r_ev(j) - neg_pen
-                        # keeping `sim_t`, `csls_alpha`, and `neg_pen` on consistent 1x scale.
-                        if rh_tr_t is not None:
-                            sim_c = sim_t - (0.5 * float(spec.csls_alpha)) * rh_tr_t[idxs].unsqueeze(1)
-                            res_csls = _topk_weighted_mean(sim_c, wb_t, L)
+                    if out_csls_g is not None:
+                        if rh_tr_g is not None:
+                            sim_c = sim_g - half_a * rh_tr_g[idxs_g].unsqueeze(1)
+                            res_c = _topk_wm_gpu(sim_c, wb_g, L_u)
                         else:
-                            res_csls = _topk_weighted_mean(sim_t, wb_t, L)
-                        if csls_shift_np is not None:
-                            res_csls = res_csls - 0.5 * csls_shift_np
-                        if neg_pen is not None:
-                            res_csls = res_csls - neg_pen
-                        out_csls[ui] = res_csls
+                            res_c = _topk_wm_gpu(sim_g, wb_g, L_u)
+                        if csls_shift_g is not None:
+                            res_c = res_c - 0.5 * csls_shift_g
+                        if neg_pen_g is not None:
+                            res_c = res_c - neg_pen_g
+                        out_csls_g[ui] = res_c
 
-            n_cpu = os.cpu_count() or 4
-            # Memory-latency-bound S_full[idxs] + topk scales cleanly across SMT threads (32 on Zen 5)
-            n_workers = min(32, max(1, n_cpu))
-            if len(active_u) >= 16 and n_workers > 1:
-                prev_threads = torch.get_num_threads()
-                try:
-                    torch.set_num_threads(1)
-                    u_chunks = [active_u[i::n_workers] for i in range(n_workers)]
-                    with ThreadPoolExecutor(max_workers=n_workers) as ex:
-                        list(ex.map(_score_knn_chunk, u_chunks))
-                finally:
-                    torch.set_num_threads(prev_threads)
+                if out_loc_g is not None:
+                    out_loc = out_loc_g.cpu().numpy()
+                if out_csls_g is not None:
+                    out_csls = out_csls_g.cpu().numpy()
+                del S_full_g, E_tr_g, E_ev_g, rh_tr_g, csls_shift_g, out_loc_g, out_csls_g
             else:
-                _score_knn_chunk(active_u)
-            del S_full
+                use_s_full = (N <= 20_000) and (total_refs > N)
+                S_full = (E_tr @ E_ev.T) if use_s_full else None
+
+                def _topk_weighted_mean(sim_mat: torch.Tensor, wb_t: torch.Tensor, L: int) -> np.ndarray:
+                    kk_max = min(max_k, L)
+                    if kk_max < L:
+                        vals, ix = torch.topk(sim_mat, kk_max, dim=0, sorted=need_sort)
+                    else:
+                        if need_sort:
+                            vals, ix = torch.sort(sim_mat, dim=0, descending=True)
+                        else:
+                            vals = sim_mat
+                            ix = None
+                    acc = torch.zeros(N, dtype=torch.float32)
+                    if ix is not None:
+                        tw_all = wb_t[ix]
+                        for k in knn_ks:
+                            kk = min(k, L)
+                            vk = vals[:kk]
+                            tw = tw_all[:kk]
+                            acc.add_((vk * tw).sum(dim=0) / (tw.sum(dim=0) + 1e-8))
+                    else:
+                        wn = wb_t / (wb_t.sum() + 1e-8)
+                        acc.add_(wn @ vals)
+                    return (acc * inv_n_ks).numpy()
+
+                def _score_knn_chunk(u_chunk: list[int]) -> None:
+                    for ui in u_chunk:
+                        idxs = user_items[ui][0]
+                        L = len(idxs)
+                        wb_t = wb_list[ui]
+                        assert wb_t is not None
+                        if S_full is not None:
+                            sim_t = S_full[idxs]  # (L, N) contiguous row gather
+                        else:
+                            sim_t = E_tr[idxs] @ E_ev.T  # (L, N)
+
+                        neg_pen = None
+                        neg_info = neg_list[ui]
+                        if neg_info is not None:
+                            n_idx, n_wt = neg_info
+                            sim_n = S_full[n_idx] if S_full is not None else (E_tr[n_idx] @ E_ev.T)
+                            kn = min(5, len(n_idx))
+                            vn, inx = torch.topk(sim_n, kn, dim=0, sorted=False)
+                            twn = n_wt[inx]
+                            neg_pen = (float(cfg.neg_local_penalty) * ((vn * twn).sum(dim=0) / (twn.sum(dim=0) + 1e-8))).numpy()
+
+                        if out_loc is not None:
+                            res_loc = _topk_weighted_mean(sim_t, wb_t, L)
+                            if neg_pen is not None:
+                                res_loc = res_loc - neg_pen
+                            out_loc[ui] = res_loc
+
+                        if out_csls is not None:
+                            # Exact two-sided CSLS (RET-04) on 1x cosine scale:
+                            # sim(i, j) - 0.5 * alpha * r_tr(i) - 0.5 * alpha * r_ev(j) - neg_pen
+                            # keeping `sim_t`, `csls_alpha`, and `neg_pen` on consistent 1x scale.
+                            if rh_tr_t is not None:
+                                sim_c = sim_t - (0.5 * float(spec.csls_alpha)) * rh_tr_t[idxs].unsqueeze(1)
+                                res_csls = _topk_weighted_mean(sim_c, wb_t, L)
+                            else:
+                                res_csls = _topk_weighted_mean(sim_t, wb_t, L)
+                            if csls_shift_np is not None:
+                                res_csls = res_csls - 0.5 * csls_shift_np
+                            if neg_pen is not None:
+                                res_csls = res_csls - neg_pen
+                            out_csls[ui] = res_csls
+
+                n_cpu = os.cpu_count() or 4
+                # Memory-latency-bound S_full[idxs] + topk scales cleanly across SMT threads (32 on Zen 5)
+                n_workers = min(32, max(1, n_cpu))
+                if len(active_u) >= 16 and n_workers > 1:
+                    prev_threads = torch.get_num_threads()
+                    try:
+                        torch.set_num_threads(1)
+                        u_chunks = [active_u[i::n_workers] for i in range(n_workers)]
+                        with ThreadPoolExecutor(max_workers=n_workers) as ex:
+                            list(ex.map(_score_knn_chunk, u_chunks))
+                    finally:
+                        torch.set_num_threads(prev_threads)
+                else:
+                    _score_knn_chunk(active_u)
+                del S_full
 
     out_r = (W @ E_ev.T).numpy().astype(np.float32) if (need_r and W is not None) else None
     if return_W:
@@ -1171,13 +1334,26 @@ def _score_one_view_unified(
 class EigenRhythmUnifiedV3:
     """ONE single unified user-scoring architecture across ALL discovery regimes."""
 
-    def __init__(self, views: list[UnifiedViewSpec], cfg: UnifiedV3Config | None = None):
+    def __init__(
+        self,
+        views: list[UnifiedViewSpec],
+        cfg: UnifiedV3Config | None = None,
+        *,
+        device: str | torch.device | None = None,
+        precomputed_loo_cache: dict[tuple[str, int, bytes], np.ndarray] | None = None,
+        precomputed_loo_rhub_cache: dict[tuple[str, int, bytes], np.ndarray] | None = None,
+    ):
         if not views:
             raise ValueError("EigenRhythmUnifiedV3 requires at least one UnifiedViewSpec")
         self.views = views
         self.cfg = cfg or UnifiedV3Config()
-        self._loo_cache: dict[tuple[str, int, bytes], np.ndarray] = {}
-        self._loo_rhub_cache: dict[tuple[str, int, bytes], np.ndarray] = {}
+        self.device = device
+        self._loo_cache: dict[tuple[str, int, bytes], np.ndarray] = (
+            precomputed_loo_cache if precomputed_loo_cache is not None else {}
+        )
+        self._loo_rhub_cache: dict[tuple[str, int, bytes], np.ndarray] = (
+            precomputed_loo_rhub_cache if precomputed_loo_rhub_cache is not None else {}
+        )
 
     @staticmethod
     def _artist_key(spec_name: str, track_artist_id: np.ndarray | None) -> tuple[str, int, bytes]:
@@ -1210,23 +1386,26 @@ class EigenRhythmUnifiedV3:
                 self._loo_rhub_cache[ck] = np.zeros(N, dtype=np.float32)
             else:
                 kk = min(k, N - 1)
-                Q = torch.from_numpy(np.ascontiguousarray(loo_e, dtype=np.float32))
-                K_mat = torch.from_numpy(np.ascontiguousarray(spec.emb, dtype=np.float32))
+                dev_r = torch.device(self.device) if self.device is not None else torch.device("cpu")
+                use_gpu_r = dev_r.type == "cuda" and torch.cuda.is_available() and N >= 1024
+                Q = torch.from_numpy(np.ascontiguousarray(loo_e, dtype=np.float32)).to(dev_r if use_gpu_r else "cpu")
+                K_mat = torch.from_numpy(np.ascontiguousarray(spec.emb, dtype=np.float32)).to(dev_r if use_gpu_r else "cpu")
                 arts_t = (
-                    torch.from_numpy(np.ascontiguousarray(track_artist_id, dtype=np.int64))
+                    torch.from_numpy(np.ascontiguousarray(track_artist_id, dtype=np.int64)).to(dev_r if use_gpu_r else "cpu")
                     if track_artist_id is not None and len(track_artist_id) == N
                     else None
                 )
                 r = np.zeros(N, dtype=np.float32)
-                for i0 in range(0, N, 1024):
-                    i1 = min(N, i0 + 1024)
+                eff_chunk = max(128, min(1024, int((64 * 1024 * 1024) // max(N, 1)))) if use_gpu_r else 1024
+                for i0 in range(0, N, eff_chunk):
+                    i1 = min(N, i0 + eff_chunk)
                     sim = Q[i0:i1] @ K_mat.T
                     if arts_t is not None:
                         same_art = arts_t[i0:i1, None] == arts_t[None, :]
                         sim = sim.masked_fill(same_art, -1e9)
                         valid_cnt = (~same_art).sum(dim=1)
                         if int(valid_cnt.min().item()) >= kk:
-                            r[i0:i1] = torch.topk(sim, kk, dim=1, sorted=False).values.mean(dim=1).numpy()
+                            r[i0:i1] = torch.topk(sim, kk, dim=1, sorted=False).values.mean(dim=1).cpu().numpy()
                         else:
                             for ri in range(i1 - i0):
                                 vc = int(valid_cnt[ri].item())
@@ -1235,9 +1414,9 @@ class EigenRhythmUnifiedV3:
                                 else:
                                     r[i0 + ri] = 0.0
                     else:
-                        rows = torch.arange(i1 - i0)
+                        rows = torch.arange(i1 - i0, device=sim.device)
                         sim[rows, rows + i0] = -1e9
-                        r[i0:i1] = torch.topk(sim, kk, dim=1, sorted=False).values.mean(dim=1).numpy()
+                        r[i0:i1] = torch.topk(sim, kk, dim=1, sorted=False).values.mean(dim=1).cpu().numpy()
                 self._loo_rhub_cache[ck] = r
         return self._loo_rhub_cache[ck]
 
@@ -1250,19 +1429,23 @@ class EigenRhythmUnifiedV3:
         dynamicity_v2: np.ndarray | None = None,
         compute_artist_coherence: bool = False,
         user_neg_items: list[tuple[np.ndarray, np.ndarray]] | None = None,
-    ) -> tuple[np.ndarray, np.ndarray | None]:
-        """Return `(track_scores (U, N), loo_artist_centroid_scores (U, N) | None)`."""
+        return_W_dict: bool = False,
+    ) -> tuple[np.ndarray, np.ndarray | None] | tuple[np.ndarray, np.ndarray | None, dict[str, np.ndarray]]:
+        """Return `(track_scores (U, N), loo_artist_centroid_scores (U, N) | None)` (plus optional `W_dict`)."""
         U = len(user_items)
         N = self.views[0].emb.shape[0]
         track_tot = np.zeros((U, N), dtype=np.float32)
         art_tot = np.zeros((U, N), dtype=np.float32) if compute_artist_coherence else None
+        w_dict: dict[str, np.ndarray] = {}
         w_sum = 0.0
 
         for spec in self.views:
             sr, sl, sc, W_cached = _score_one_view_unified(
                 spec, user_items, user_recs, track_artist_id, self.cfg,
-                user_neg_items=user_neg_items, return_W=True,
+                user_neg_items=user_neg_items, return_W=True, device=self.device,
             )
+            if return_W_dict and W_cached is not None:
+                w_dict[spec.name] = W_cached.numpy()
             if sr is not None:
                 track_tot += float(spec.w_ridge) * zscore_rows(sr)
                 w_sum += float(spec.w_ridge)
@@ -1282,6 +1465,7 @@ class EigenRhythmUnifiedV3:
                     eval_emb=loo_e, eval_r_hub=loo_rhub,
                     user_neg_items=user_neg_items,
                     precomputed_W=W_cached,
+                    device=self.device,
                 )
                 if asr is not None:
                     art_tot += float(spec.w_ridge) * zscore_rows(asr)
@@ -1299,6 +1483,8 @@ class EigenRhythmUnifiedV3:
             dyn_b = score_concave_dynamicity_ridge(dynamicity_v2, user_items, lam=8.0, max_bonus=0.20)
             track_tot = zscore_rows(track_tot) + float(self.cfg.dyn_weight) * dyn_b
 
+        if return_W_dict:
+            return track_tot, art_tot, w_dict
         return track_tot, art_tot
 
     def score(

@@ -33,10 +33,15 @@ Exact 3-Pass Algorithm:
 
 from __future__ import annotations
 
+import copy
 import json
 import logging
 import os
+import re
+import threading
+import time
 from collections.abc import Mapping, Sequence
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import nullcontext
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -54,8 +59,18 @@ from eigenrhythm.device import (
     tpu_sync,
     xla_sync,
 )
-from eigenrhythm.encoder_v2.distill import UnwrappedModelEMA, load_v2_checkpoint, save_v2_checkpoint
-from eigenrhythm.encoder_v2.model import EncoderV2Base
+from eigenrhythm.encoder_v2.distill import (
+    CFOnlyModelEMA,
+    UnwrappedModelEMA,
+    compute_cross_head_vicreg_loss,
+    compute_koleo_loss,
+    load_v2_checkpoint,
+    save_v2_checkpoint,
+)
+from eigenrhythm.encoder_v2.model import (
+    EncoderV2Base,
+    estimate_encoder_v2_base_step_flops,
+)
 from eigenrhythm.taste_xfmr.model import (
     ImplicitEngagement,
     TasteXfmrConfig,
@@ -72,6 +87,7 @@ from eigenrhythm.taste_xfmr.train import (
     _device_sync,
     build_cosine_warmup_scheduler,
     build_taste_optimizer_param_groups,
+    estimate_taste_xfmr_step_flops,
     load_taste_checkpoint,
     maybe_compile_taste_module,
     save_taste_checkpoint,
@@ -80,7 +96,19 @@ from eigenrhythm.taste_xfmr.train import (
 
 log = logging.getLogger("gradcache_cotrain")
 
-GLOBAL_ACOUSTIC_HEAD_ORDER: tuple[str, ...] = ("mulan_emb", "clap2_emb", "mert_emb")
+LEGACY_GLOBAL_ACOUSTIC_HEAD_ORDER: tuple[str, ...] = ("mulan_emb", "clap2_emb", "mert_emb")
+GLOBAL_ACOUSTIC_HEAD_ORDER: tuple[str, ...] = (
+    "mulan_emb",
+    "clap2_emb",
+    "mert_emb",
+    "clap2_l_emb",
+)
+_GLOBAL_HEAD_DIM_ATTR: dict[str, str] = {
+    "mulan_emb": "mulan_dim",
+    "clap2_emb": "clap2_dim",
+    "mert_emb": "mert_dim",
+    "clap2_l_emb": "clap2_l_dim",
+}
 TRACK_AUDIO_FIELDS: tuple[str, ...] = (
     "stream_compact",
     "trajectory",
@@ -122,6 +150,52 @@ class GradCacheNaNError(RuntimeError):
 # ---------------------------------------------------------------------------
 
 
+GRADCACHE_COTRAIN_PRESETS: dict[str, dict[str, Any]] = {
+    "622b": {
+        "hist_len": 128,
+        "batch_size": 16,
+        "n_candidates": 64,
+        "u_static": 1920,
+        "micro_bs": 64,
+        "steps": 1600,
+        "warmup_steps": 80,
+        "encoder_lr": 2.0e-5,
+        "tastexfmr_lr": 5e-5,
+        "anchor_weight": 0.50,
+        "anchor_include_cf": False,
+        "clap2_l_chunk_consistency_weight": 0.50,
+        "cross_head_vicreg_cov_weight": 0.005,
+        "cross_head_vicreg_var_weight": 0.05,
+        "cf_koleo_weight": 0.10,
+        "cf_var_weight": 0.05,
+        "log_every": 20,
+        "ckpt_every": 200,
+        "no_hf_push": True,
+    },
+    "622b_h256": {
+        "hist_len": 256,
+        "batch_size": 16,
+        "n_candidates": 64,
+        "u_static": 2048,
+        "micro_bs": 64,
+        "steps": 1600,
+        "warmup_steps": 80,
+        "encoder_lr": 2.0e-5,
+        "tastexfmr_lr": 5e-5,
+        "anchor_weight": 0.50,
+        "anchor_include_cf": False,
+        "clap2_l_chunk_consistency_weight": 0.50,
+        "cross_head_vicreg_cov_weight": 0.005,
+        "cross_head_vicreg_var_weight": 0.05,
+        "cf_koleo_weight": 0.10,
+        "cf_var_weight": 0.05,
+        "log_every": 20,
+        "ckpt_every": 200,
+        "no_hf_push": True,
+    },
+}
+
+
 @dataclass
 class GradCacheCoTrainConfig:
     """Configuration for exact 3-pass `GradCache` `TasteXfmr -> AudioEncoder` co-training."""
@@ -141,12 +215,26 @@ class GradCacheCoTrainConfig:
     freeze_tastexfmr: bool = False
     anchor_weight: float = 0.05
     anchor_include_cf: bool = False
+    # Optional Step 2 V6E1 representation regularizers (all default 0.0 for exact backward compat)
+    clap2_l_chunk_consistency_weight: float = 0.0
+    clap2_l_chunk_spread_target: float = 0.15
+    clap2_l_pair_k: int = 0  # 0 => all u_static when live 2nd-chunk pair forward is used; >0 => static K_pair subset
+    cross_head_vicreg_cov_weight: float = 0.0
+    cross_head_vicreg_var_weight: float = 0.0
+    cross_head_vicreg_var_gamma: float = 1.0
+    cf_koleo_weight: float = 0.0
+    cf_koleo_eps: float = 1e-4
+    cf_var_weight: float = 0.0
+    cf_var_gamma: float = 1.0
     encoder_ema_decay: float = 0.999
     tastexfmr_ema_decay: float = 0.999
     use_bf16: bool = True
     use_compile: bool = False
     compile_mode: str = "default"
     compile_backend: str | None = None
+    attn_impl: str = "auto"  # "auto" (CUDA->sdpa, else keep ckpt) | "sdpa" | "diff_fused_math"
+    cache_frozen_prefix: str = "auto"  # "auto" | "on" | "off"
+    guard_deferred_prealloc: bool = True
     strip_untrained_trajectory: bool = True
     encoder_eval_mode: bool = True
     overflow_policy: str = "fallback_frozen"  # "fallback_frozen" | "error"
@@ -171,13 +259,119 @@ class GradCacheCoTrainConfig:
             raise ValueError(f"encoder_lr_decay must be in (0, 1], got {self.encoder_lr_decay}")
         if float(self.anchor_weight) < 0.0:
             raise ValueError(f"anchor_weight must be >= 0.0, got {self.anchor_weight}")
+        for attr in (
+            "clap2_l_chunk_consistency_weight",
+            "cross_head_vicreg_cov_weight",
+            "cross_head_vicreg_var_weight",
+            "cf_koleo_weight",
+            "cf_var_weight",
+        ):
+            if float(getattr(self, attr)) < 0.0:
+                raise ValueError(f"{attr} must be >= 0.0, got {getattr(self, attr)}")
+        if float(self.clap2_l_chunk_spread_target) < 0.0:
+            raise ValueError(
+                f"clap2_l_chunk_spread_target must be >= 0.0, got {self.clap2_l_chunk_spread_target}"
+            )
+        if int(self.clap2_l_pair_k) < 0:
+            raise ValueError(f"clap2_l_pair_k must be >= 0, got {self.clap2_l_pair_k}")
+        if int(self.clap2_l_pair_k) > 0:
+            if int(self.clap2_l_pair_k) > int(self.u_static):
+                raise ValueError(
+                    f"clap2_l_pair_k ({self.clap2_l_pair_k}) must be <= u_static ({self.u_static})"
+                )
+            if int(self.clap2_l_pair_k) % int(self.micro_bs) != 0:
+                raise ValueError(
+                    f"clap2_l_pair_k ({self.clap2_l_pair_k}) must be a multiple of micro_bs ({self.micro_bs}) "
+                    "for static-shape compilation"
+                )
+        if float(self.cf_koleo_eps) <= 0.0:
+            raise ValueError(f"cf_koleo_eps must be > 0.0, got {self.cf_koleo_eps}")
         if self.overflow_policy not in ("fallback_frozen", "error"):
             raise ValueError(
                 f"overflow_policy must be 'fallback_frozen' or 'error', got {self.overflow_policy!r}"
             )
+        if self.attn_impl not in ("auto", "sdpa", "diff_fused_math"):
+            raise ValueError(
+                f"attn_impl must be 'auto', 'sdpa', or 'diff_fused_math', got {self.attn_impl!r}"
+            )
+        if self.cache_frozen_prefix not in ("auto", "on", "off"):
+            raise ValueError(
+                f"cache_frozen_prefix must be 'auto', 'on', or 'off', got {self.cache_frozen_prefix!r}"
+            )
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+
+def resolve_global_acoustic_head_order(
+    taste_cfg: TasteXfmrConfig,
+    audio_encoder: EncoderV2Base,
+) -> tuple[str, ...]:
+    """Resolve ordered global acoustic heads matching `(taste_cfg, audio_encoder)`.
+
+    Supports both:
+      - `v2.3.1-polish` `2496-d`: `("mulan_emb", "clap2_emb", "mert_emb", "clap2_l_emb")`
+      - legacy `1536-d`: `("mulan_emb", "clap2_emb", "mert_emb")`
+    """
+    glob_dim = int(taste_cfg.global_acoustic_dim)
+    if glob_dim <= 0:
+        return ()
+    base_dim = (
+        int(audio_encoder.cfg.mulan_dim)
+        + int(audio_encoder.cfg.clap2_dim)
+        + int(audio_encoder.cfg.mert_dim)
+    )
+    has_clap2_l = (
+        bool(getattr(audio_encoder.cfg, "use_clap2_l_head", False))
+        and getattr(audio_encoder, "clap2_l_head", None) is not None
+    )
+    clap2_l_dim = int(getattr(audio_encoder.cfg, "clap2_l_dim", 0)) if has_clap2_l else 0
+    full_dim = base_dim + clap2_l_dim
+
+    if has_clap2_l and glob_dim == full_dim:
+        return GLOBAL_ACOUSTIC_HEAD_ORDER
+    if glob_dim == base_dim:
+        return LEGACY_GLOBAL_ACOUSTIC_HEAD_ORDER
+    raise ValueError(
+        f"TasteXfmr global_acoustic_dim={glob_dim} != AudioEncoder global head sum "
+        f"(legacy={base_dim}" + (f", v231_with_clap2_l={full_dim}" if has_clap2_l else "") + ")"
+    )
+
+
+def get_global_head_dims(
+    audio_encoder: EncoderV2Base,
+    head_order: Sequence[str],
+) -> tuple[int, ...]:
+    """Return ordered embedding dims for each head name in `head_order`."""
+    dims: list[int] = []
+    for name in head_order:
+        attr = _GLOBAL_HEAD_DIM_ATTR.get(name)
+        if attr is None:
+            raise ValueError(f"Unknown global acoustic head {name!r}")
+        dims.append(int(getattr(audio_encoder.cfg, attr)))
+    return tuple(dims)
+
+
+def split_global_acoustic_heads(
+    global_acoustic: torch.Tensor,
+    head_order: Sequence[str],
+    head_dims: Sequence[int],
+) -> dict[str, torch.Tensor]:
+    """Slice concatenated `global_acoustic` tensor into per-head embeddings."""
+    if len(head_order) != len(head_dims):
+        raise ValueError(f"head_order len={len(head_order)} != head_dims len={len(head_dims)}")
+    expected = sum(int(d) for d in head_dims)
+    if int(global_acoustic.shape[-1]) != expected:
+        raise ValueError(
+            f"global_acoustic last dim={global_acoustic.shape[-1]} != sum(head_dims)={expected}"
+        )
+    out: dict[str, torch.Tensor] = {}
+    off = 0
+    for name, d in zip(head_order, head_dims, strict=True):
+        di = int(d)
+        out[str(name)] = global_acoustic[..., off : off + di]
+        off += di
+    return out
 
 
 def resolve_active_audio_fields(
@@ -187,16 +381,7 @@ def resolve_active_audio_fields(
     """Return the exact ordered `TrackAudioFeatures` fields active for `(taste_cfg, audio_encoder)`."""
     fields: list[str] = ["stream_compact", "trajectory", "dynamics_16", "stem_active"]
     if int(taste_cfg.global_acoustic_dim) > 0:
-        expected_glob = (
-            int(audio_encoder.cfg.mulan_dim)
-            + int(audio_encoder.cfg.clap2_dim)
-            + int(audio_encoder.cfg.mert_dim)
-        )
-        if int(taste_cfg.global_acoustic_dim) != expected_glob:
-            raise ValueError(
-                f"TasteXfmr global_acoustic_dim={taste_cfg.global_acoustic_dim} != "
-                f"AudioEncoder global head sum={expected_glob}"
-            )
+        resolve_global_acoustic_head_order(taste_cfg, audio_encoder)
         fields.append("global_acoustic")
     if int(taste_cfg.acoustic_mrl_dim) > 0:
         if not bool(getattr(audio_encoder.cfg, "with_acoustic_mrl_head", False)):
@@ -342,12 +527,31 @@ class _SingleFrontendDirReader:
             feats_dst[row_idx] = np.frombuffer(f_raw, dtype=np.float16).reshape(self.n_channels, self.n_frames)
 
 
+_MULTICHUNK_KEY_RE = re.compile(r"^(?P<base>.+)__c(?P<chunk>\d+)$")
+
+
+def _parse_multichunk_key(key: str) -> tuple[str, int] | None:
+    """Parse `<track_id>__c<chunk_idx>` multi-chunk frontend cache keys."""
+    m = _MULTICHUNK_KEY_RE.match(key)
+    if m is None:
+        return None
+    return m.group("base"), int(m.group("chunk"))
+
+
 class AlignedFrontendStore:
     """Catalog-indexed read-only frontend store returning `(feats, lo_sc, aux_stats)` for `U_static` IDs.
 
     Aligns one or more `DiskFrontendMmapCache` directories to the exact catalog track index
     ordering (`0..N-1`) used by `PackedTasteSequenceDataset`, failing closed on any missing
     track ID or out-of-bounds index.
+
+    Performance & multi-chunk features:
+      - Uses a bounded `ThreadPoolExecutor` (`io_workers`) for parallel `os.pread` across tracks.
+      - Optional `pin_memory=True` (on CUDA) returns pinned CPU tensors so `non_blocking=True` H2D
+        transfers overlap compute cleanly.
+      - `submit_read_batch(...)` runs reads into fresh buffers for double-buffered prefetching.
+      - Automatically detects multi-chunk keys (`<track_id>__c0`, `__c1`, `__c2`) and exposes
+        `read_pair_batch(...)` returning a distinct second chunk view + `pair_valid_mask`.
     """
 
     def __init__(
@@ -356,6 +560,9 @@ class AlignedFrontendStore:
         *,
         ordered_track_ids: Sequence[str] | None = None,
         max_catalog_size: int | None = None,
+        io_workers: int = 8,
+        pin_memory: bool = False,
+        max_pinned_slots: int = 3,
     ):
         dirs = [Path(d) for d in frontend_cache_dirs]
         if not dirs:
@@ -366,6 +573,21 @@ class AlignedFrontendStore:
         self.n_frames = r0.n_frames
         self.aux_dim = r0.aux_dim
         self.use_u8 = r0.use_u8
+        self.io_workers = max(1, int(io_workers))
+        self.pin_memory = bool(pin_memory) and torch.cuda.is_available()
+        self.max_pinned_slots = max(1, int(max_pinned_slots))
+        self._io_pool: ThreadPoolExecutor | None = None
+        self._io_lock = threading.Lock()
+        self._pin_rings: dict[int, list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]]] = {}
+        self._pin_ring_idxs: dict[int, int] = {}
+        self._pin_ring_events: dict[int, list[Any]] = {}
+        self._pin_slot_used: dict[int, list[bool]] = {}
+        self._pin_ptr_to_slot: dict[int, tuple[int, int]] = {}
+        self._pin_event_factory: Any = (
+            (lambda: torch.cuda.Event())
+            if (self.pin_memory and torch.cuda.is_available())
+            else None
+        )
         for r in self._readers[1:]:
             if (r.n_channels, r.n_frames, r.aux_dim, r.use_u8) != (
                 self.n_channels,
@@ -380,13 +602,30 @@ class AlignedFrontendStore:
                 )
 
         key_to_src: dict[str, tuple[int, int]] = {}
+        base_to_chunks: dict[str, list[tuple[int, int, int]]] = {}  # base -> [(chunk_idx, r_idx, slot)]
         default_order: list[str] = []
         for r_idx, r in enumerate(self._readers):
             for k in r.keys:
+                slot = r.key_to_slot[k]
                 if k not in key_to_src:
-                    key_to_src[k] = (r_idx, r.key_to_slot[k])
+                    key_to_src[k] = (r_idx, slot)
                     default_order.append(k)
+                parsed = _parse_multichunk_key(k)
+                if parsed is not None:
+                    base_k, c_idx = parsed
+                    base_to_chunks.setdefault(base_k, []).append((c_idx, r_idx, slot))
 
+        # Index multi-chunk tracks (sorted by chunk_idx) if present
+        for base_k, clist in base_to_chunks.items():
+            clist.sort(key=lambda x: x[0])
+            if base_k not in key_to_src:
+                # Default primary chunk is the lowest-index chunk (preferring c1/center if 3 chunks exist)
+                pref = next((c for c in clist if c[0] == 1), clist[0])
+                key_to_src[base_k] = (pref[1], pref[2])
+
+        self._multichunk_default_order: list[str] = [
+            b for b, cl in base_to_chunks.items() if len(cl) >= 2
+        ]
         if ordered_track_ids is not None:
             keys = [str(k) for k in ordered_track_ids]
             missing = [k for k in keys if k not in key_to_src]
@@ -395,6 +634,8 @@ class AlignedFrontendStore:
                     f"Fail-closed frontend alignment error: {len(missing)} catalog track_ids missing "
                     f"from frontend caches (first 5: {missing[:5]})"
                 )
+        elif self._multichunk_default_order and not any(k in key_to_src and _parse_multichunk_key(k) is None for k in default_order):
+            keys = sorted(base_to_chunks.keys())
         else:
             keys = default_order
 
@@ -412,12 +653,59 @@ class AlignedFrontendStore:
         self._idx_to_reader = np.asarray([key_to_src[k][0] for k in keys], dtype=np.int32)
         self._idx_to_slot = np.asarray([key_to_src[k][1] for k in keys], dtype=np.int64)
 
+        # Build per-track alternate chunk sources (strictly different `(r_idx, slot)` from primary)
+        self._alt_chunks: list[tuple[tuple[int, int], ...]] = []
+        n_with_pair = 0
+        for i, k in enumerate(keys):
+            prim = (int(self._idx_to_reader[i]), int(self._idx_to_slot[i]))
+            alts: list[tuple[int, int]] = []
+            for _ci, ri, sl in base_to_chunks.get(k, ()):
+                cand = (int(ri), int(sl))
+                if cand != prim and cand not in alts:
+                    alts.append(cand)
+            if alts:
+                n_with_pair += 1
+            self._alt_chunks.append(tuple(alts))
+        self.n_items_with_pair: int = n_with_pair
+        self.has_multichunk: bool = n_with_pair > 0
+        self.has_pair_mask_np: np.ndarray = np.asarray(
+            [bool(alts) for alts in self._alt_chunks], dtype=bool
+        )
+
         self._buf_len: int = 0
         self._feats_buf: np.ndarray | None = None
         self._scales_buf: np.ndarray | None = None
         self._aux_buf: np.ndarray | None = None
 
+    def _get_io_pool(self) -> ThreadPoolExecutor:
+        with self._io_lock:
+            if self._io_pool is None:
+                self._io_pool = ThreadPoolExecutor(
+                    max_workers=self.io_workers, thread_name_prefix="fe_pread"
+                )
+            return self._io_pool
+
     def close(self) -> None:
+        with self._io_lock:
+            pool = self._io_pool
+            self._io_pool = None
+        if pool is not None:
+            pool.shutdown(wait=True)
+        with self._io_lock:
+            for n_key, ev_list in self._pin_ring_events.items():
+                used_list = self._pin_slot_used.get(n_key, [])
+                for si, ev in enumerate(ev_list):
+                    if ev is not None and si < len(used_list) and used_list[si]:
+                        try:
+                            if not ev.query():
+                                ev.synchronize()
+                        except Exception:
+                            pass
+            self._pin_rings.clear()
+            self._pin_ring_idxs.clear()
+            self._pin_ring_events.clear()
+            self._pin_slot_used.clear()
+            self._pin_ptr_to_slot.clear()
         for r in self._readers:
             r.close()
 
@@ -427,23 +715,101 @@ class AlignedFrontendStore:
     def __exit__(self, *args: object) -> None:
         self.close()
 
+    def _alloc_buffers(self, n: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        if self.use_u8:
+            feats_buf = np.empty((n, self.n_channels, self.n_frames), dtype=np.uint8)
+            scales_buf = np.empty((n, self.n_channels, 2), dtype=np.float32)
+        else:
+            feats_buf = np.empty((n, self.n_channels, self.n_frames), dtype=np.float16)
+            scales_buf = np.zeros((n, 1, 1), dtype=np.float32)
+        aux_buf = np.empty((n, self.n_frames, self.aux_dim), dtype=np.float16)
+        return feats_buf, scales_buf, aux_buf
+
+    def record_pinned_h2d_done(
+        self,
+        feats_cpu: torch.Tensor,
+        device: torch.device | str | None = None,
+    ) -> bool:
+        """Record a CUDA stream event after queuing async H2D from a pinned ring slot.
+
+        Must be called immediately after `.to(device, non_blocking=True)` completes queuing so
+        subsequent ring wraparound strictly waits for DMA completion before overwriting the slot.
+        """
+        ptr = int(feats_cpu.data_ptr())
+        with self._io_lock:
+            loc = self._pin_ptr_to_slot.get(ptr)
+            if loc is None:
+                return False
+            n_key, slot_i = loc
+            ev_list = self._pin_ring_events.get(n_key)
+            if not ev_list or slot_i >= len(ev_list):
+                return False
+            ev = ev_list[slot_i]
+            if ev is None:
+                return False
+            if device is not None and torch.cuda.is_available() and torch.device(device).type == "cuda":
+                ev.record(torch.cuda.current_stream(torch.device(device)))
+            else:
+                ev.record()
+            self._pin_slot_used[n_key][slot_i] = True
+            return True
+
+    def _alloc_pinned_submit_buffers(
+        self, n: int
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None]:
+        """Return reusable pinned host buffers for zero-copy `os.pread` -> async CUDA H2D when enabled.
+
+        Waits on the slot's previous H2D CUDA event (`query()` / `synchronize()`) before returning
+        a wrapped slot so background `os.pread` never races with an in-flight async DMA copy.
+        """
+        if not self.pin_memory:
+            fb, sb, ab = self._alloc_buffers(n)
+            return fb, sb, ab, None
+        ev_to_wait: Any = None
+        with self._io_lock:
+            ring = self._pin_rings.get(n)
+            if not ring:
+                ring = []
+                ev_list: list[Any] = []
+                used_list: list[bool] = []
+                for si in range(self.max_pinned_slots):
+                    if self.use_u8:
+                        ft = torch.empty((n, self.n_channels, self.n_frames), dtype=torch.uint8, pin_memory=True)
+                        st = torch.empty((n, self.n_channels, 2), dtype=torch.float32, pin_memory=True)
+                    else:
+                        ft = torch.empty((n, self.n_channels, self.n_frames), dtype=torch.float16, pin_memory=True)
+                        st = torch.zeros((n, 1, 1), dtype=torch.float32, pin_memory=True)
+                    at = torch.empty((n, self.n_frames, self.aux_dim), dtype=torch.float16, pin_memory=True)
+                    ring.append((ft, st, at))
+                    ev_list.append(self._pin_event_factory() if self._pin_event_factory is not None else None)
+                    used_list.append(False)
+                    self._pin_ptr_to_slot[int(ft.data_ptr())] = (n, si)
+                self._pin_rings[n] = ring
+                self._pin_ring_events[n] = ev_list
+                self._pin_slot_used[n] = used_list
+                self._pin_ring_idxs[n] = 0
+            idx = self._pin_ring_idxs[n]
+            slot_i = idx % len(ring)
+            slot = ring[slot_i]
+            self._pin_ring_idxs[n] = idx + 1
+            if self._pin_slot_used[n][slot_i]:
+                ev_to_wait = self._pin_ring_events[n][slot_i]
+        if ev_to_wait is not None and not ev_to_wait.query():
+            ev_to_wait.synchronize()
+        if ev_to_wait is not None:
+            with self._io_lock:
+                if n in self._pin_slot_used and slot_i < len(self._pin_slot_used[n]):
+                    self._pin_slot_used[n][slot_i] = False
+        ft, st, at = slot
+        return ft.numpy(), st.numpy(), at.numpy(), slot
+
     def _ensure_buffers(self, n: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         if self._buf_len != n or self._feats_buf is None or self._scales_buf is None or self._aux_buf is None:
-            if self.use_u8:
-                self._feats_buf = np.empty((n, self.n_channels, self.n_frames), dtype=np.uint8)
-                self._scales_buf = np.empty((n, self.n_channels, 2), dtype=np.float32)
-            else:
-                self._feats_buf = np.empty((n, self.n_channels, self.n_frames), dtype=np.float16)
-                self._scales_buf = np.zeros((n, 1, 1), dtype=np.float32)
-            self._aux_buf = np.empty((n, self.n_frames, self.aux_dim), dtype=np.float16)
+            self._feats_buf, self._scales_buf, self._aux_buf = self._alloc_buffers(n)
             self._buf_len = n
         return self._feats_buf, self._scales_buf, self._aux_buf
 
-    def read_batch(
-        self,
-        track_indices: torch.Tensor | np.ndarray,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Read `(feats, lo_sc, aux_stats)` CPU tensors for 1D catalog `track_indices` (fail-closed bounds)."""
+    def _validate_indices(self, track_indices: torch.Tensor | np.ndarray) -> np.ndarray:
         idx_np = (
             track_indices.detach().cpu().numpy()
             if isinstance(track_indices, torch.Tensor)
@@ -459,19 +825,163 @@ class AlignedFrontendStore:
             raise ValueError(
                 f"Fail-closed frontend index bounds violation: min={lo}, max={hi}, n_items={self.n_items}"
             )
+        return idx_np
 
+    def _to_cpu_tensors(
+        self, feats_buf: np.ndarray, scales_buf: np.ndarray, aux_buf: np.ndarray, *, copy: bool
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        ft = torch.from_numpy(feats_buf.copy() if copy else feats_buf)
+        st = torch.from_numpy(scales_buf.copy() if copy else scales_buf)
+        at = torch.from_numpy(aux_buf.copy() if copy else aux_buf)
+        if self.pin_memory:
+            ft = ft.pin_memory()
+            st = st.pin_memory()
+            at = at.pin_memory()
+        return ft, st, at
+
+    def _read_sources_into(
+        self,
+        sources: Sequence[tuple[int, int]],
+        feats_buf: np.ndarray,
+        scales_buf: np.ndarray,
+        aux_buf: np.ndarray,
+    ) -> None:
+        n = len(sources)
+        if self.io_workers > 1 and n > 4:
+            pool = self._get_io_pool()
+
+            def _do_chunk(row_slice: range) -> None:
+                for row_i in row_slice:
+                    r_idx, slot = sources[row_i]
+                    self._readers[r_idx].read_slot_into(slot, feats_buf, scales_buf, aux_buf, row_i)
+
+            n_chunks = min(self.io_workers, n)
+            step = (n + n_chunks - 1) // n_chunks
+            futs = [pool.submit(_do_chunk, range(s, min(n, s + step))) for s in range(0, n, step)]
+            for fut in futs:
+                fut.result()
+        else:
+            for row_i, (r_idx, slot) in enumerate(sources):
+                self._readers[r_idx].read_slot_into(slot, feats_buf, scales_buf, aux_buf, row_i)
+
+    def read_batch(
+        self,
+        track_indices: torch.Tensor | np.ndarray,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Read `(feats, lo_sc, aux_stats)` CPU tensors for 1D catalog `track_indices` (fail-closed bounds)."""
+        idx_np = self._validate_indices(track_indices)
         n = int(idx_np.shape[0])
         feats_buf, scales_buf, aux_buf = self._ensure_buffers(n)
-        for row_i, cat_idx in enumerate(idx_np.tolist()):
-            r_idx = int(self._idx_to_reader[cat_idx])
-            slot = int(self._idx_to_slot[cat_idx])
-            self._readers[r_idx].read_slot_into(slot, feats_buf, scales_buf, aux_buf, row_i)
+        sources = [
+            (int(self._idx_to_reader[cat_idx]), int(self._idx_to_slot[cat_idx]))
+            for cat_idx in idx_np.tolist()
+        ]
+        self._read_sources_into(sources, feats_buf, scales_buf, aux_buf)
+        return self._to_cpu_tensors(feats_buf, scales_buf, aux_buf, copy=True)
 
-        return (
-            torch.from_numpy(feats_buf.copy()),
-            torch.from_numpy(scales_buf.copy()),
-            torch.from_numpy(aux_buf.copy()),
-        )
+    def submit_read_batch(
+        self,
+        track_indices: torch.Tensor | np.ndarray,
+    ) -> Future[tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
+        """Schedule an asynchronous read into freshly allocated (optionally pinned) CPU buffers.
+
+        Dispatches chunk reads directly onto `self._io_pool` and resolves the returned `Future`
+        from chunk completion callbacks so workers never call `.result()` on sibling pool tasks
+        (prevents nested-pool thread starvation deadlock under any `io_workers >= 1`).
+        """
+        idx_np = self._validate_indices(track_indices).copy()
+        n = int(idx_np.shape[0])
+        feats_buf, scales_buf, aux_buf, pinned_slot = self._alloc_pinned_submit_buffers(n)
+        sources = [
+            (int(self._idx_to_reader[cat_idx]), int(self._idx_to_slot[cat_idx]))
+            for cat_idx in idx_np.tolist()
+        ]
+        pool = self._get_io_pool()
+
+        if self.io_workers <= 1 or n <= 4:
+
+            def _single() -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+                for row_i, (r_idx, slot) in enumerate(sources):
+                    self._readers[r_idx].read_slot_into(slot, feats_buf, scales_buf, aux_buf, row_i)
+                if pinned_slot is not None:
+                    return pinned_slot
+                return self._to_cpu_tensors(feats_buf, scales_buf, aux_buf, copy=False)
+
+            return pool.submit(_single)
+
+        n_chunks = min(self.io_workers, n)
+        step = (n + n_chunks - 1) // n_chunks
+        ranges = [range(s, min(n, s + step)) for s in range(0, n, step)]
+        out_fut: Future[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = Future()
+        cb_lock = threading.Lock()
+        state: dict[str, Any] = {"remaining": len(ranges), "failed": False}
+
+        def _do_chunk(row_slice: range) -> None:
+            for row_i in row_slice:
+                r_idx, slot = sources[row_i]
+                self._readers[r_idx].read_slot_into(slot, feats_buf, scales_buf, aux_buf, row_i)
+
+        def _on_chunk_done(cf: Future[None]) -> None:
+            try:
+                exc = cf.exception()
+            except BaseException as err:  # pragma: no cover - defensive for CancelledError
+                exc = err
+            if exc is not None:
+                with cb_lock:
+                    if not state["failed"]:
+                        state["failed"] = True
+                        if not out_fut.done():
+                            out_fut.set_exception(exc)
+                return
+            with cb_lock:
+                state["remaining"] -= 1
+                is_last = (state["remaining"] == 0) and (not state["failed"])
+            if is_last:
+                try:
+                    res = (
+                        pinned_slot
+                        if pinned_slot is not None
+                        else self._to_cpu_tensors(feats_buf, scales_buf, aux_buf, copy=False)
+                    )
+                except BaseException as err:
+                    with cb_lock:
+                        if not state["failed"] and not out_fut.done():
+                            state["failed"] = True
+                            out_fut.set_exception(err)
+                    return
+                with cb_lock:
+                    if not out_fut.done():
+                        out_fut.set_result(res)
+
+        for row_slice in ranges:
+            cf = pool.submit(_do_chunk, row_slice)
+            cf.add_done_callback(_on_chunk_done)
+        return out_fut
+
+    def read_pair_batch(
+        self,
+        track_indices: torch.Tensor | np.ndarray,
+        *,
+        seed: int = 0,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Read an alternate chunk view for each track in `track_indices` plus `pair_valid_mask` (CPU bool)."""
+        idx_np = self._validate_indices(track_indices)
+        n = int(idx_np.shape[0])
+        feats_buf, scales_buf, aux_buf = self._alloc_buffers(n)
+        pair_valid = np.zeros((n,), dtype=bool)
+        sources: list[tuple[int, int]] = []
+        s_int = int(seed)
+        for row_i, cat_idx in enumerate(idx_np.tolist()):
+            alts = self._alt_chunks[cat_idx]
+            if alts:
+                pick = alts[(cat_idx + s_int + row_i) % len(alts)]
+                sources.append(pick)
+                pair_valid[row_i] = True
+            else:
+                sources.append((int(self._idx_to_reader[cat_idx]), int(self._idx_to_slot[cat_idx])))
+        self._read_sources_into(sources, feats_buf, scales_buf, aux_buf)
+        ft, st, at = self._to_cpu_tensors(feats_buf, scales_buf, aux_buf, copy=False)
+        return ft, st, at, torch.from_numpy(pair_valid)
 
 
 class InMemoryFrontendStore:
@@ -734,6 +1244,7 @@ def configure_gradcache_encoder_unfreezing(
     unfreeze_blocks: int = 2,
     unfreeze_readout_heads: bool = True,
     include_global_heads: bool = True,
+    include_clap2_l: bool = True,
     include_acoustic_mrl: bool = True,
     include_cf: bool = True,
     unfreeze_cf_branch: bool = True,
@@ -778,6 +1289,31 @@ def configure_gradcache_encoder_unfreezing(
     unfrozen_modules: list[str] = list(report["unfrozen_modules"])
 
     if n_blocks > 0 and unfreeze_readout_heads:
+        if include_global_heads and include_clap2_l:
+            pool_c2l = getattr(audio_encoder, "pool_clap2_l", None)
+            if pool_c2l is not None:
+                for p in pool_c2l.parameters():
+                    p.requires_grad = True
+                unfrozen_modules.append("pool_clap2_l")
+            c2l_head = getattr(audio_encoder, "clap2_l_head", None)
+            if c2l_head is not None:
+                for p in c2l_head.parameters():
+                    p.requires_grad = True
+                unfrozen_modules.append("clap2_l_head")
+            head_norms = getattr(audio_encoder, "head_norms", None)
+            if isinstance(head_norms, nn.ModuleDict) and "clap2_l" in head_norms:
+                for p in head_norms["clap2_l"].parameters():
+                    p.requires_grad = True
+                unfrozen_modules.append("head_norms[clap2_l]")
+            layer_weights = getattr(audio_encoder, "layer_weights", None)
+            if (
+                isinstance(layer_weights, nn.ModuleDict)
+                and getattr(audio_encoder, "use_layer_weighting", len(layer_weights) > 0)
+                and "clap2_l" in layer_weights
+            ):
+                for p in layer_weights["clap2_l"].parameters():
+                    p.requires_grad = True
+                unfrozen_modules.append("layer_weights[clap2_l]")
         if include_acoustic_mrl and getattr(audio_encoder, "acoustic_mrl_head", None) is not None:
             for p in audio_encoder.acoustic_mrl_head.parameters():
                 p.requires_grad = True
@@ -898,6 +1434,7 @@ class EncoderMicroBatchForward(nn.Module):
         use_u8: bool,
         use_bf16: bool = False,
         amp_dev: str = "cpu",
+        global_head_order: Sequence[str] | None = None,
     ):
         super().__init__()
         self.audio_encoder = audio_encoder
@@ -908,6 +1445,15 @@ class EncoderMicroBatchForward(nn.Module):
         self.include_global_heads = "global_acoustic" in self.active_fields
         self.include_acoustic_mrl = "acoustic_mrl_emb" in self.active_fields
         self.include_cf = "cf_emb" in self.active_fields
+        if global_head_order is not None:
+            self.global_head_order: tuple[str, ...] = tuple(str(k) for k in global_head_order)
+        elif (
+            bool(getattr(audio_encoder.cfg, "use_clap2_l_head", False))
+            and getattr(audio_encoder, "clap2_l_head", None) is not None
+        ):
+            self.global_head_order = GLOBAL_ACOUSTIC_HEAD_ORDER
+        else:
+            self.global_head_order = LEGACY_GLOBAL_ACOUSTIC_HEAD_ORDER
 
     def forward(
         self,
@@ -939,11 +1485,202 @@ class EncoderMicroBatchForward(nn.Module):
         for field_name in self.active_fields:
             if field_name == "global_acoustic":
                 res.append(
-                    torch.cat([out[k].float() for k in GLOBAL_ACOUSTIC_HEAD_ORDER], dim=-1)
+                    torch.cat([out[k].float() for k in self.global_head_order], dim=-1)
                 )
             else:
                 res.append(out[field_name].float())
         return tuple(res)
+
+
+class EncoderFrozenPrefixForward(nn.Module):
+    """Fixed-shape `no_grad` frozen prefix (`dequant + stem + early_layers + layers[:start_idx]`)."""
+
+    def __init__(
+        self,
+        audio_encoder: EncoderV2Base,
+        *,
+        start_idx: int,
+        use_u8: bool,
+        use_bf16: bool = False,
+        amp_dev: str = "cpu",
+    ):
+        super().__init__()
+        self.audio_encoder = audio_encoder
+        self.start_idx = int(start_idx)
+        self.use_u8 = bool(use_u8)
+        self.use_bf16 = bool(use_bf16)
+        self.amp_dev = str(amp_dev)
+
+    def forward(
+        self,
+        feats: torch.Tensor,
+        lo_sc: torch.Tensor,
+    ) -> torch.Tensor:
+        if self.use_u8:
+            ls = lo_sc.float()
+            f_in = feats.float() * ls[..., 1:2] + ls[..., 0:1]
+        else:
+            f_in = feats.float()
+        ctx = (
+            torch.amp.autocast(device_type=self.amp_dev, dtype=torch.bfloat16)
+            if self.use_bf16
+            else nullcontext()
+        )
+        with ctx:
+            return self.audio_encoder.forward_frozen_prefix(f_in, start_idx=self.start_idx)
+
+
+class EncoderTrainableSuffixForward(nn.Module):
+    """Fixed-shape unfrozen suffix (`layers[start_idx:] + readout + cf_branch`) from cached prefix."""
+
+    def __init__(
+        self,
+        audio_encoder: EncoderV2Base,
+        *,
+        start_idx: int,
+        active_fields: Sequence[str],
+        use_bf16: bool = False,
+        amp_dev: str = "cpu",
+        global_head_order: Sequence[str] | None = None,
+    ):
+        super().__init__()
+        self.audio_encoder = audio_encoder
+        self.start_idx = int(start_idx)
+        self.active_fields: tuple[str, ...] = tuple(str(f) for f in active_fields)
+        self.use_bf16 = bool(use_bf16)
+        self.amp_dev = str(amp_dev)
+        self.include_cf = "cf_emb" in self.active_fields
+        if global_head_order is not None:
+            self.global_head_order: tuple[str, ...] = tuple(str(k) for k in global_head_order)
+        elif (
+            bool(getattr(audio_encoder.cfg, "use_clap2_l_head", False))
+            and getattr(audio_encoder, "clap2_l_head", None) is not None
+        ):
+            self.global_head_order = GLOBAL_ACOUSTIC_HEAD_ORDER
+        else:
+            self.global_head_order = LEGACY_GLOBAL_ACOUSTIC_HEAD_ORDER
+
+    def forward(
+        self,
+        frozen_prefix_outs: torch.Tensor,
+        aux_stats: torch.Tensor,
+    ) -> tuple[torch.Tensor, ...]:
+        a_in = aux_stats.float()
+        ctx = (
+            torch.amp.autocast(device_type=self.amp_dev, dtype=torch.bfloat16)
+            if self.use_bf16
+            else nullcontext()
+        )
+        with ctx:
+            out = self.audio_encoder.forward_features_from_prefix(
+                frozen_prefix_outs,
+                a_in,
+                start_idx=self.start_idx,
+                return_teacher=False,
+                include_cf=self.include_cf,
+            )
+        res: list[torch.Tensor] = []
+        for field_name in self.active_fields:
+            if field_name == "global_acoustic":
+                res.append(
+                    torch.cat([out[k].float() for k in self.global_head_order], dim=-1)
+                )
+            else:
+                res.append(out[field_name].float())
+        return tuple(res)
+
+
+def _has_module_hooks(mod: nn.Module) -> bool:
+    for m in mod.modules():
+        if (
+            getattr(m, "_forward_hooks", None)
+            or getattr(m, "_forward_pre_hooks", None)
+            or getattr(m, "_backward_hooks", None)
+            or getattr(m, "_backward_pre_hooks", None)
+        ):
+            return True
+    return False
+
+
+def can_cache_frozen_prefix(
+    audio_encoder: EncoderV2Base,
+    cfg: GradCacheCoTrainConfig,
+) -> tuple[bool, int, str]:
+    """Check whether deterministic frozen-prefix caching between Pass 1 and Pass 3 is exact."""
+    raw_enc = getattr(audio_encoder, "_orig_mod", audio_encoder)
+    if not bool(cfg.encoder_eval_mode):
+        return False, 0, "encoder_eval_mode=False"
+    if not hasattr(raw_enc, "forward_frozen_prefix") or not hasattr(raw_enc, "forward_features_from_prefix"):
+        return False, 0, "encoder_missing_prefix_methods"
+    if bool(getattr(raw_enc, "_stage2_frozen_trunk", False)):
+        return False, 0, "stage2_frozen_trunk=True"
+    n_layers = len(getattr(raw_enc, "layers", ()))
+    unfreeze = int(cfg.encoder_unfreeze_blocks)
+    if unfreeze <= 0 or n_layers <= 0:
+        return False, 0, "no_unfrozen_blocks"
+    start_idx = n_layers - min(unfreeze, n_layers)
+    if start_idx <= 0:
+        return False, 0, "all_blocks_unfrozen"
+    if int(getattr(raw_enc.cfg, "loop_upper_repeats", 1)) > 1:
+        return False, 0, "loop_upper_repeats>1"
+    if bool(getattr(raw_enc, "use_block_attnres", False)):
+        return False, 0, "use_block_attnres=True"
+    if float(getattr(raw_enc, "drop_ratio", 0.0)) > 0.0:
+        return False, 0, "drop_ratio>0"
+    if _has_module_hooks(raw_enc.stem) or _has_module_hooks(raw_enc.early_layers):
+        return False, 0, "stem_or_early_hooks"
+    if any(p.requires_grad for p in raw_enc.stem.parameters()):
+        return False, 0, "stem_requires_grad"
+    if any(p.requires_grad for p in raw_enc.early_layers.parameters()):
+        return False, 0, "early_layers_requires_grad"
+    for li in range(start_idx):
+        if _has_module_hooks(raw_enc.layers[li]):
+            return False, 0, f"frozen_layer_{li}_hooks"
+        if any(p.requires_grad for p in raw_enc.layers[li].parameters()):
+            return False, 0, f"layer_{li}_requires_grad"
+    return True, start_idx, "ok"
+
+
+def estimate_frozen_prefix_cache_gib(
+    audio_encoder: EncoderV2Base,
+    *,
+    u_static: int,
+    start_idx: int,
+    seq_len: int = 240,
+    use_bf16: bool = True,
+) -> float:
+    """Exact VRAM/RAM size (GiB) of contiguous `(U_static, n_frozen, seq_len, d_model)` prefix cache."""
+    raw_enc = getattr(audio_encoder, "_orig_mod", audio_encoder)
+    n_early = len(getattr(raw_enc, "early_layers", ()))
+    n_frozen = n_early + max(0, int(start_idx))
+    d_model = int(getattr(raw_enc.cfg, "d_model", 768))
+    elem_b = 2.0 if use_bf16 else 4.0
+    return (float(int(u_static)) * float(n_frozen) * float(int(seq_len)) * float(d_model) * elem_b) / float(1024 ** 3)
+
+
+def select_clap2_l_pair_slots(
+    packed: PackedUniqueTrackBatch,
+    *,
+    k_pair: int,
+    global_step: int,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Deterministic rotation selecting fixed `k_pair` unique slots for live 2nd-chunk `clap2_l` forward.
+
+    Single source of truth shared between async `_prefetch_one` and `GradCacheCoTrainer`.
+    """
+    kp = int(k_pair)
+    valid_slots_np = np.flatnonzero(packed.valid_unique_mask.numpy())
+    sel_slots = np.zeros((kp,), dtype=np.int64)
+    sel_track_ids = np.full((kp,), int(packed.unique_track_ids[0].item()), dtype=np.int64)
+    sel_active = np.zeros((kp,), dtype=bool)
+    if valid_slots_np.size > 0:
+        n_pick = min(kp, int(valid_slots_np.size))
+        rot = (int(global_step) * kp) % int(valid_slots_np.size)
+        rolled = np.roll(valid_slots_np, -rot)[:n_pick]
+        sel_slots[:n_pick] = rolled
+        sel_track_ids[:n_pick] = packed.unique_track_ids.numpy()[rolled]
+        sel_active[:n_pick] = True
+    return sel_slots, sel_track_ids, sel_active
 
 
 def _table_tuple_to_track_audio_features(
@@ -1059,12 +1796,18 @@ def stage1_anchor_loss(
     *,
     total_valid_count: torch.Tensor,
     include_cf: bool = False,
+    global_head_dims: Sequence[int] | None = None,
 ) -> torch.Tensor:
     """Micro-batch-invariant Stage-1 acoustic anchor loss strictly zeroed on padded slots.
 
     Normalizes by `total_valid_count` (count of valid unique tracks across the entire
     `U_static` buffer) so summing across micro-batches equals the exact full-batch mean
     independently of `micro_bs` and `U_static` padding.
+
+    `stream_compact` is a pure-acoustic representation and remains anchored even when
+    `include_cf=False` (only `cf_emb` is gated on `include_cf`). When `global_head_dims`
+    is provided, each sub-head slice inside `global_acoustic` receives its own cosine
+    anchor term rather than a single concatenated cosine.
     """
     m = valid_mask_mb.to(device=total_valid_count.device, dtype=torch.float32)
     denom = total_valid_count.to(dtype=torch.float32).clamp(min=1.0)
@@ -1080,8 +1823,26 @@ def stage1_anchor_loss(
     if "global_acoustic" in z_mb and "global_acoustic" in z_ref_mb:
         z = z_mb["global_acoustic"].float()
         zr = z_ref_mb["global_acoustic"].detach().float()
-        per_track = per_track + (1.0 - F.cosine_similarity(z, zr, dim=-1, eps=1e-6))
-        n_terms += 1
+        if global_head_dims is not None:
+            dims = [int(d) for d in global_head_dims]
+            if not dims or any(d <= 0 for d in dims) or sum(dims) != int(z.shape[-1]):
+                raise ValueError(
+                    f"global_head_dims {dims} must be positive and sum to global_acoustic dim {int(z.shape[-1])}"
+                )
+            if tuple(z.shape) != tuple(zr.shape):
+                raise ValueError(
+                    f"global_acoustic shape mismatch: z={tuple(z.shape)} vs z_ref={tuple(zr.shape)}"
+                )
+            off = 0
+            for d in dims:
+                zh = z[..., off : off + d]
+                zrh = zr[..., off : off + d]
+                per_track = per_track + (1.0 - F.cosine_similarity(zh, zrh, dim=-1, eps=1e-6))
+                n_terms += 1
+                off += d
+        else:
+            per_track = per_track + (1.0 - F.cosine_similarity(z, zr, dim=-1, eps=1e-6))
+            n_terms += 1
 
     if "acoustic_mrl_emb" in z_mb and "acoustic_mrl_emb" in z_ref_mb:
         z = F.normalize(z_mb["acoustic_mrl_emb"].float(), dim=-1)
@@ -1117,6 +1878,163 @@ def stage1_anchor_loss(
         return denom.new_zeros(())
     per_track = per_track / float(n_terms)
     return (per_track * m).sum() / denom
+
+
+# ---------------------------------------------------------------------------
+# Step 2 V6E1 Representation Regularizers (clap2_l consistency, VICReg, CF KoLeo)
+# ---------------------------------------------------------------------------
+
+
+def clap2_l_chunk_consistency_loss(
+    clap2_l_a: torch.Tensor,
+    clap2_l_b: torch.Tensor,
+    valid_mask: torch.Tensor,
+    *,
+    target_spread: float = 0.15,
+    total_valid_count: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Excess intra-track Euclidean chunk spread hinge `ReLU(||z_a - z_b||_2 - target_spread)`.
+
+    Uses unit-normalized vectors matching `encoder_v2.distill._chunk_consistency_loss` spread metric
+    so `clap2_l` jitter (`0.4868`) is pushed down toward `<= target_spread` (`0.15`).
+    """
+    vm = valid_mask.to(device=clap2_l_a.device, dtype=torch.bool)
+    a_f = torch.where(vm.unsqueeze(-1), clap2_l_a.float(), torch.zeros_like(clap2_l_a.float()))
+    b_f = torch.where(vm.unsqueeze(-1), clap2_l_b.float(), torch.zeros_like(clap2_l_b.float()))
+    a_n = F.normalize(a_f, dim=-1)
+    b_n = F.normalize(b_f, dim=-1)
+    spread = torch.sqrt((a_n - b_n).pow(2).sum(dim=-1).clamp(min=0.0) + 1e-8)
+    hinge = F.relu(spread - float(target_spread))
+    num = (hinge * vm.float()).sum()
+    denom = (
+        total_valid_count.to(device=clap2_l_a.device, dtype=torch.float32).clamp(min=1.0)
+        if total_valid_count is not None
+        else vm.float().sum().clamp(min=1.0)
+    )
+    has_any = vm.any()
+    return torch.where(has_any, num / denom, clap2_l_a.new_zeros((), dtype=torch.float32))
+
+
+def compute_gradcache_aux_losses(
+    z_map: Mapping[str, torch.Tensor],
+    valid_mask: torch.Tensor,
+    *,
+    global_head_order: Sequence[str],
+    global_head_dims: Sequence[int],
+    cfg: GradCacheCoTrainConfig,
+    total_valid_count: torch.Tensor | None = None,
+    clap2_l_pair_mb: torch.Tensor | None = None,
+    pair_valid_mask_mb: torch.Tensor | None = None,
+    total_pair_count: torch.Tensor | None = None,
+) -> dict[str, torch.Tensor]:
+    """Compute optional Step 2 V6E1 auxiliary regularizers on the full Pass-2 `Z_leaf` (`U_static`).
+
+    Computing VICReg covariance and KoLeo nearest-neighbor penalties on the full `U_static`
+    Pass-2 leaf table (instead of per Pass-3 micro-batch) avoids ~16x Wishart covariance blowup
+    and preserves exact `micro_bs`-invariance with zero extra encoder activation memory.
+
+    Reuses `compute_koleo_loss` and `compute_cross_head_vicreg_loss` from `encoder_v2.distill`
+    (single source of truth). All terms default to exact zero when weights are `0.0`.
+    """
+    ref = next(iter(z_map.values()))
+    zero = ref.new_zeros((), dtype=torch.float32)
+    vm = valid_mask.to(device=ref.device, dtype=torch.bool)
+    denom = (
+        total_valid_count.to(device=ref.device, dtype=torch.float32).clamp(min=1.0)
+        if total_valid_count is not None
+        else vm.float().sum().clamp(min=1.0)
+    )
+    mb_scale = vm.float().sum() / denom
+
+    out: dict[str, torch.Tensor] = {
+        "clap2_l_cons": zero,
+        "vicreg_cov": zero,
+        "vicreg_var": zero,
+        "cf_koleo": zero,
+        "cf_var": zero,
+        "weighted_total": zero,
+    }
+
+    want_c2l = float(cfg.clap2_l_chunk_consistency_weight) > 0.0
+    want_vic_cov = float(cfg.cross_head_vicreg_cov_weight) > 0.0
+    want_vic_var = float(cfg.cross_head_vicreg_var_weight) > 0.0
+    want_cf_koleo = float(cfg.cf_koleo_weight) > 0.0
+    want_cf_var = float(cfg.cf_var_weight) > 0.0
+    if not (want_c2l or want_vic_cov or want_vic_var or want_cf_koleo or want_cf_var):
+        return out
+
+    heads: dict[str, torch.Tensor] = {}
+    if "global_acoustic" in z_map and global_head_order:
+        heads = split_global_acoustic_heads(z_map["global_acoustic"], global_head_order, global_head_dims)
+
+    weighted = zero
+    if want_c2l and "clap2_l_emb" in heads:
+        c2l = heads["clap2_l_emb"]
+        if clap2_l_pair_mb is not None:
+            pvm = vm if pair_valid_mask_mb is None else (vm & pair_valid_mask_mb.to(device=ref.device, dtype=torch.bool))
+            l_c2l = clap2_l_chunk_consistency_loss(
+                c2l,
+                clap2_l_pair_mb,
+                pvm,
+                target_spread=float(cfg.clap2_l_chunk_spread_target),
+                total_valid_count=total_pair_count if total_pair_count is not None else denom,
+            )
+            out["clap2_l_cons"] = l_c2l
+            weighted = weighted + float(cfg.clap2_l_chunk_consistency_weight) * l_c2l
+        elif pair_valid_mask_mb is not None and int(c2l.shape[0]) >= 2 and (int(c2l.shape[0]) % 2 == 0):
+            pvm = pair_valid_mask_mb.to(device=ref.device, dtype=torch.bool) & vm[0::2] & vm[1::2]
+            l_c2l = clap2_l_chunk_consistency_loss(
+                c2l[0::2],
+                c2l[1::2],
+                pvm,
+                target_spread=float(cfg.clap2_l_chunk_spread_target),
+                total_valid_count=total_pair_count,
+            )
+            out["clap2_l_cons"] = l_c2l
+            weighted = weighted + float(cfg.clap2_l_chunk_consistency_weight) * l_c2l
+
+    if want_vic_cov or want_vic_var:
+        entries: list[tuple[str, torch.Tensor, torch.Tensor]] = [
+            (k, t, vm) for k, t in heads.items()
+        ]
+        if "acoustic_mrl_emb" in z_map:
+            entries.append(("acoustic_mrl_emb", z_map["acoustic_mrl_emb"], vm))
+        if entries:
+            l_cov_raw, l_var_raw = compute_cross_head_vicreg_loss(
+                entries,
+                cov_weight=float(cfg.cross_head_vicreg_cov_weight),
+                var_weight=float(cfg.cross_head_vicreg_var_weight),
+                var_gamma=float(cfg.cross_head_vicreg_var_gamma),
+            )
+            if want_vic_cov:
+                l_cov = l_cov_raw * mb_scale
+                out["vicreg_cov"] = l_cov
+                weighted = weighted + float(cfg.cross_head_vicreg_cov_weight) * l_cov
+            if want_vic_var:
+                l_var = l_var_raw * mb_scale
+                out["vicreg_var"] = l_var
+                weighted = weighted + float(cfg.cross_head_vicreg_var_weight) * l_var
+
+    if (want_cf_koleo or want_cf_var) and "cf_emb" in z_map:
+        cf_t = z_map["cf_emb"]
+        if want_cf_koleo:
+            l_kol_raw, _ = compute_koleo_loss(cf_t, vm, eps=float(cfg.cf_koleo_eps))
+            l_kol = l_kol_raw * mb_scale
+            out["cf_koleo"] = l_kol
+            weighted = weighted + float(cfg.cf_koleo_weight) * l_kol
+        if want_cf_var:
+            _, l_cf_var_raw = compute_cross_head_vicreg_loss(
+                [("cf_emb", cf_t, vm)],
+                cov_weight=0.0,
+                var_weight=float(cfg.cf_var_weight),
+                var_gamma=float(cfg.cf_var_gamma),
+            )
+            l_cf_var = l_cf_var_raw * mb_scale
+            out["cf_var"] = l_cf_var
+            weighted = weighted + float(cfg.cf_var_weight) * l_cf_var
+
+    out["weighted_total"] = weighted
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -1163,7 +2081,7 @@ def save_cotrain_checkpoints(
     taste_optimizer: torch.optim.Optimizer | None = None,
     enc_scheduler: torch.optim.lr_scheduler.LRScheduler | None = None,
     taste_scheduler: torch.optim.lr_scheduler.LRScheduler | None = None,
-    enc_ema: UnwrappedModelEMA | None = None,
+    enc_ema: UnwrappedModelEMA | CFOnlyModelEMA | None = None,
     taste_ema: TasteModelEMA | None = None,
     step: int = 0,
     tag: str = "best",
@@ -1212,8 +2130,54 @@ def save_cotrain_checkpoints(
 # ---------------------------------------------------------------------------
 
 
+def _is_nvidia_cuda(device: torch.device) -> bool:
+    """True strictly on NVIDIA CUDA (never ROCm/HIP such as gfx1151)."""
+    return device.type == "cuda" and getattr(torch.version, "hip", None) is None
+
+
+def enable_cuda_tf32_if_nvidia(device: torch.device) -> bool:
+    """Enable TF32 matmul/cuDNN fast paths strictly on NVIDIA CUDA (no-op on ROCm/CPU/TPU)."""
+    if not _is_nvidia_cuda(device):
+        return False
+    torch.set_float32_matmul_precision("high")
+    if hasattr(torch.backends, "cuda") and hasattr(torch.backends.cuda, "matmul"):
+        torch.backends.cuda.matmul.allow_tf32 = True
+    if hasattr(torch.backends, "cudnn"):
+        torch.backends.cudnn.allow_tf32 = True
+    return True
+
+
+def configure_cuda_encoder_attn_impl(
+    audio_encoder: EncoderV2Base,
+    attn_impl: str,
+    device: torch.device,
+) -> str:
+    """Configure `DiffV2Attention.attn_impl` (`auto` -> `sdpa` on NVIDIA CUDA, else preserve ckpt).
+
+    On NVIDIA CUDA (A100/H100/L4), `sdpa` routes DiffV2 to Flash/cuDNN SDPA (O(T) HBM, zero
+    materialized `(B, 2H, T, T)` fp32 softmax) while remaining mathematically equivalent to
+    `diff_fused_math`. TPU/ROCm/CPU retain the checkpoint's setting unless overridden explicitly.
+    """
+    raw_enc = getattr(audio_encoder, "_orig_mod", audio_encoder)
+    mode = str(attn_impl)
+    cur = str(getattr(raw_enc.cfg, "attn_impl", "diff_fused_math"))
+    if mode == "auto":
+        target = "sdpa" if _is_nvidia_cuda(device) else cur
+    elif mode in ("sdpa", "diff_fused_math"):
+        target = mode
+    else:
+        raise ValueError(f"Unsupported attn_impl={attn_impl!r}; expected 'auto', 'sdpa', or 'diff_fused_math'")
+    if target != cur:
+        raw_enc.cfg.attn_impl = target
+    for blk in getattr(raw_enc, "layers", ()):
+        attn = getattr(blk, "attn", None)
+        if attn is not None and hasattr(attn, "attn_impl"):
+            attn.attn_impl = target
+    return target
+
+
 def _maybe_compile_encoder_mb(
-    mod: EncoderMicroBatchForward,
+    mod: nn.Module,
     *,
     enable_compile: bool,
     compile_mode: str,
@@ -1223,6 +2187,9 @@ def _maybe_compile_encoder_mb(
     if not enable_compile or not hasattr(torch, "compile"):
         return mod
     if is_xla_device(device):
+        return mod
+    # Strictly forbid torch.compile on ROCm/HIP (gfx1151)
+    if device.type == "cuda" and getattr(torch.version, "hip", None) is not None:
         return mod
     eff_backend = compile_backend
     if eff_backend is None and is_tpu_device(device):
@@ -1246,11 +2213,343 @@ def _compute_grad_norm_no_clip(
     ref_tensor: torch.Tensor,
 ) -> torch.Tensor:
     """Compute exact L2 norm of parameter gradients as a single device scalar without mutating `.grad`."""
-    grads = [p.grad.detach().float() for p in params if p.grad is not None]
+    grads = [p.grad.detach() for p in params if p.grad is not None]
     if not grads:
         return ref_tensor.detach().new_zeros((), dtype=torch.float32)
-    sq_norms = torch.stack([(g * g).sum() for g in grads])
+    if not is_xla_device(grads[0].device) and hasattr(torch, "_foreach_norm"):
+        norms = torch._foreach_norm(grads, 2.0)
+        sq_sum = torch.stack([(n.float() * n.float()) for n in norms]).sum()
+        return torch.sqrt(sq_sum)
+    sq_norms = torch.stack([(g.float() * g.float()).sum() for g in grads])
     return torch.sqrt(sq_norms.sum())
+
+
+def estimate_cotrain_step_flops_breakdown(
+    audio_encoder: EncoderV2Base,
+    taste_model: UserTasteTransformer,
+    *,
+    u_static: int,
+    batch_size: int,
+    hist_len: int,
+    n_candidates: int,
+    seq_len: int = 240,
+    n_pair_tracks: int = 0,
+    unfreeze_blocks: int | None = None,
+    include_cf: bool = True,
+    frozen_prefix_cached: bool = False,
+) -> dict[str, float]:
+    """Honest analytical FLOP breakdown per 3-pass `GradCache` step (single source of truth).
+
+    Fixes the `#622` v1 `1.613x` FLOP overcount where Pass 3 blindly counted `3x` fwd+bwd on all
+    12 blocks even when `layers[0..9]` + `stem` had `requires_grad=False` and omitted `cf_branch`.
+    Also returns `legacy_step_flops` for apples-to-apples comparison against `#622` v1 (`25.99%`).
+    """
+    raw_enc = getattr(audio_encoder, "_orig_mod", audio_encoder)
+    raw_taste = getattr(taste_model, "_orig_mod", taste_model)
+    cfg = raw_enc.cfg
+    U = int(u_static)
+    T = int(seq_len)
+
+    # Evaluate both stage1 and stage2 with `with_teacher_heads=False` since GradCache runs
+    # `return_teacher=False`; otherwise subtracting stage1 (with teacher heads) from stage2
+    # (without teacher heads) undercounts `fwd_cf` (by ~5% when `with_teacher_heads=True`).
+    cfg_no_teacher = copy.copy(cfg)
+    cfg_no_teacher.with_teacher_heads = False
+    enc_stage1_fb = float(
+        estimate_encoder_v2_base_step_flops(
+            cfg_no_teacher,
+            U,
+            seq_len=T,
+            active_drop_ratio=0.0,
+            stage="stage1",
+            include_grad_checkpoint_recompute=False,
+        )
+    )
+    fwd_trunk = enc_stage1_fb / 3.0
+    if include_cf:
+        enc_stage2 = float(
+            estimate_encoder_v2_base_step_flops(
+                cfg_no_teacher,
+                U,
+                seq_len=T,
+                active_drop_ratio=0.0,
+                stage="stage2",
+                include_grad_checkpoint_recompute=False,
+            )
+        )
+        fwd_cf = max(0.0, (enc_stage2 - fwd_trunk) / 3.0)
+    else:
+        fwd_cf = 0.0
+
+    # Compute exact per-block & stem forward FLOPs matching `estimate_encoder_v2_base_step_flops`
+    D = int(cfg.d_model)
+    H = int(cfg.n_heads)
+    Hkv = int(cfg.n_kv_heads or H)
+    Dh = D // H
+    ffn = int(cfg.ffn_dim)
+    k_conv = int(cfg.conv_kernel)
+    T_frames = T * 6
+    if getattr(cfg, "stem_type", "legacy") == "mxu_patch":
+        in_c = cfg.n_mels_mid + cfg.n_mels_side + cfg.n_cqt_bins + cfg.n_energy_feats
+        patch_dim = 8 * in_c
+        stem_ffn = int(getattr(cfg, "stem_ffn_dim", 2048))
+        fwd_stem = 2.0 * U * T * (patch_dim * D + 3 * D * D + 3 * D * stem_ffn)
+    else:
+        c1 = max(8, cfg.stem_c2d // 2)
+        c2 = cfg.stem_c2d
+        ca = cfg.stem_c_aux
+        fwd_stem = 2.0 * U * (1 * c1 * 3 * 5 * 48 * (T_frames // 2) + c1 * c2 * 3 * 5 * 16 * T)
+        fwd_stem += 2.0 * U * (1 * c1 * 3 * 5 * 42 * (T_frames // 2) + c1 * c2 * 3 * 5 * 14 * T)
+        aux_in = cfg.n_mels_side + cfg.n_energy_feats
+        fwd_stem += 2.0 * U * (aux_in * ca * 5 * (T_frames // 2) + ca * ca * 5 * T)
+        fwd_stem += 2.0 * U * T * ((16 + 14) * c2 + ca) * D
+    fwd_early = float(int(cfg.n_early_layers)) * 2.0 * U * T * (D * k_conv + 3 * D * int(cfg.early_ffn_dim))
+    attn_proj = D * (2 * H * Dh + 2 * Hkv * Dh + Hkv * Dh + H + D)
+    attn_qk_av = 4.0 * H * T * T * Dh
+    one_blk_fwd = 2.0 * U * (T * attn_proj + attn_qk_av + T * (3 * D * ffn))
+    eff_u = int(getattr(cfg, "effective_upper_layers", cfg.n_layers))
+    n_layers_tot = max(1, int(getattr(cfg, "n_layers", 1)))
+
+    if unfreeze_blocks is None or int(unfreeze_blocks) < 0 or int(unfreeze_blocks) >= n_layers_tot:
+        n_frozen_blks = 0
+        fwd_frozen = 0.0
+    elif int(unfreeze_blocks) == 0:
+        n_frozen_blks = eff_u
+        fwd_frozen = fwd_trunk
+    else:
+        n_frozen_blks = max(0, eff_u - min(int(unfreeze_blocks), eff_u))
+        fwd_frozen = fwd_stem + fwd_early + float(n_frozen_blks) * one_blk_fwd
+
+    fwd_trainable_trunk = max(0.0, fwd_trunk - fwd_frozen)
+    fwd_enc_total = fwd_trunk + fwd_cf
+    pass1_flops = fwd_enc_total
+    pair_scale = (float(int(n_pair_tracks)) / float(max(U, 1))) if int(n_pair_tracks) > 0 else 0.0
+    pair_flops = pair_scale * fwd_enc_total
+    taste_fb = float(
+        estimate_taste_xfmr_step_flops(
+            raw_taste.cfg,
+            batch_size=int(batch_size),
+            hist_len=int(hist_len),
+            n_candidates=int(n_candidates),
+            n_params=sum(p.numel() for p in raw_taste.parameters()),
+        )
+    )
+    if unfreeze_blocks is not None and int(unfreeze_blocks) == 0:
+        # Only readout + cf_branch (approx) run backward; trunk stays frozen
+        frozen_recompute_flops = 0.0 if frozen_prefix_cached else fwd_frozen
+        pass3_flops = frozen_recompute_flops + 3.0 * fwd_cf
+    else:
+        frozen_recompute_flops = 0.0 if frozen_prefix_cached else fwd_frozen
+        pass3_flops = frozen_recompute_flops + 3.0 * (fwd_trainable_trunk + fwd_cf)
+
+    total_hw_flops = pass1_flops + pair_flops + taste_fb + pass3_flops
+    # Non-redundant model FLOPs (minimum forward+backward of active trainable layers + 1x frozen + taste)
+    model_flops = (
+        (fwd_frozen if n_frozen_blks > 0 else 0.0)
+        + 3.0 * (fwd_trainable_trunk + fwd_cf)
+        + taste_fb
+    )
+    legacy_pair = (
+        float(
+            estimate_encoder_v2_base_step_flops(
+                cfg,
+                int(n_pair_tracks),
+                seq_len=T,
+                active_drop_ratio=0.0,
+                stage="stage1",
+                include_grad_checkpoint_recompute=False,
+            )
+        )
+        / 3.0
+        if int(n_pair_tracks) > 0
+        else 0.0
+    )
+    legacy_step_flops = (enc_stage1_fb / 3.0) + legacy_pair + taste_fb + enc_stage1_fb
+    return {
+        "pass1_flops": pass1_flops,
+        "pair_flops": pair_flops,
+        "pass2_taste_flops": taste_fb,
+        "pass3_flops": pass3_flops,
+        "frozen_recompute_flops": frozen_recompute_flops,
+        "fwd_frozen_flops": fwd_frozen,
+        "fwd_trainable_trunk_flops": fwd_trainable_trunk,
+        "fwd_cf_flops": fwd_cf,
+        "total_hw_flops": total_hw_flops,
+        "model_flops": model_flops,
+        "legacy_step_flops": legacy_step_flops,
+    }
+
+
+def estimate_cotrain_step_flops(
+    audio_encoder: EncoderV2Base,
+    taste_model: UserTasteTransformer,
+    *,
+    u_static: int,
+    batch_size: int,
+    hist_len: int,
+    n_candidates: int,
+    seq_len: int = 240,
+    n_pair_tracks: int = 0,
+    unfreeze_blocks: int | None = None,
+    include_cf: bool = True,
+    frozen_prefix_cached: bool = False,
+) -> float:
+    """Honest executed FLOPs per 3-pass `GradCache` step reusing repo single-source-of-truth estimators."""
+    return float(
+        estimate_cotrain_step_flops_breakdown(
+            audio_encoder,
+            taste_model,
+            u_static=u_static,
+            batch_size=batch_size,
+            hist_len=hist_len,
+            n_candidates=n_candidates,
+            seq_len=seq_len,
+            n_pair_tracks=n_pair_tracks,
+            unfreeze_blocks=unfreeze_blocks,
+            include_cf=include_cf,
+            frozen_prefix_cached=frozen_prefix_cached,
+        )["total_hw_flops"]
+    )
+
+
+def estimate_gradcache_peak_vram_gib(
+    audio_encoder: EncoderV2Base,
+    taste_model: UserTasteTransformer,
+    *,
+    u_static: int,
+    micro_bs: int,
+    batch_size: int,
+    hist_len: int,
+    n_candidates: int,
+    unfreeze_blocks: int = 2,
+    use_bf16: bool = True,
+    has_ref_encoder: bool = False,
+    n_channels: int = 128,
+    n_frames: int = 240,
+    aux_dim: int = 16,
+    use_u8_frontend: bool = True,
+    cache_frozen_prefix: bool = False,
+    guard_deferred_prealloc: bool = False,
+    seq_len: int | None = None,
+) -> dict[str, float]:
+    """Conservative analytical peak VRAM estimate (GiB) for 3-pass `GradCache` co-training.
+
+    Calibrated against the measured `#622` v1 `A100-SXM4-40GB` run (`17.237 GiB` peak VRAM
+    at `total_enc=234.8M, trainable_enc=63.8M, taste=11.3M, bf16=True, u_static=1280, micro_bs=64,
+    batch_size=16, hist_len=64, n_candidates=64, unfreeze_blocks=2`).
+    """
+    gib = float(1024 ** 3)
+    raw_enc = getattr(audio_encoder, "_orig_mod", audio_encoder)
+    raw_taste = getattr(taste_model, "_orig_mod", taste_model)
+    enc_cfg = raw_enc.cfg
+    t_cfg = raw_taste.cfg
+
+    total_enc_params = sum(p.numel() for p in raw_enc.parameters())
+    trainable_enc_params = sum(p.numel() for p in raw_enc.parameters() if p.requires_grad)
+    if trainable_enc_params == 0:
+        n_layers = max(1, int(getattr(enc_cfg, "n_layers", 12)))
+        est_frac = min(1.0, (max(0, int(unfreeze_blocks)) + 1.2) / float(n_layers))
+        trainable_enc_params = int(total_enc_params * est_frac)
+    taste_params = sum(p.numel() for p in raw_taste.parameters())
+
+    enc_weights_gib = float(total_enc_params * 4) / gib
+    enc_opt_grad_ema_gib = float(trainable_enc_params * (4 + 8 + 4)) / gib
+    taste_all_gib = float(taste_params * (4 + 4 + 8 + 4)) / gib
+    ref_enc_gib = enc_weights_gib if has_ref_encoder else 0.0
+
+    # Static buffers for `U_static`: frontend inputs + `Z_leaf`, `G_z`, `Z_ref` in fp32
+    fe_elem_b = 1 if use_u8_frontend else 2
+    fe_bytes_per_track = int(n_channels) * int(n_frames) * (fe_elem_b + 2) + int(n_frames) * int(aux_dim) * 2
+    z_dims_per_track = (
+        int(t_cfg.n_streams) * int(t_cfg.temporal_k) * int(t_cfg.compact_dim)
+        + int(t_cfg.trajectory_dim)
+        + int(t_cfg.dynamics_dim)
+        + int(t_cfg.n_stems_gate) * 3
+        + int(t_cfg.global_acoustic_dim)
+        + int(t_cfg.acoustic_mrl_dim)
+        + int(t_cfg.cf_dim)
+    )
+    z_bytes_per_track = 3 * z_dims_per_track * 4
+    static_buf_gib = float(int(u_static) * (fe_bytes_per_track + z_bytes_per_track)) / gib
+
+    # Pass 3 micro-batched AudioEncoder activations (linear in micro_bs, scaled by unfrozen depth & dtype)
+    enc_d = int(getattr(enc_cfg, "d_model", 768))
+    enc_heads = int(getattr(enc_cfg, "n_heads", 12))
+    enc_dtype_b = 2.0 if use_bf16 else 4.0
+    n_active_blocks = max(1, int(unfreeze_blocks)) + 3  # unfrozen blocks + readout cross-attn heads
+    enc_act_per_track = (
+        float(n_active_blocks)
+        * (
+            float(n_frames) * float(enc_d) * 14.0
+            + float(enc_heads) * float(n_frames) * float(n_frames) * 2.5
+        )
+        * enc_dtype_b
+    )
+    # Conservative calibration factor (4.10x) matching measured #622 v1 A100-40GB peak (17.24 GiB)
+    # including diff_fused_math fp32 intermediates, cf_side_adapter, and 6 readout cross-attn heads.
+    enc_pass3_act_gib = (float(int(micro_bs)) * enc_act_per_track * 4.10) / gib
+
+    # Pass 2 TasteXfmr activations (linear in B, quadratic in hist_len)
+    t_d = int(t_cfg.d_model)
+    t_sec_d = int(t_cfg.d_section)
+    t_heads = int(t_cfg.n_heads)
+    t_layers = max(1, int(t_cfg.n_layers) + int(getattr(t_cfg, "n_pos_cross_layers", 0)))
+    t_tokens = int(t_cfg.n_streams) * int(t_cfg.temporal_k)
+    t_dtype_b = 2.0 if use_bf16 else 4.0
+    sec_bytes = float(batch_size) * float(hist_len) * float(t_tokens) * float(t_sec_d) * t_dtype_b * 3.0
+    xf_bytes = float(batch_size) * float(hist_len + n_candidates) * float(t_d) * t_dtype_b * float(t_layers) * 14.0
+    attn_bytes = float(batch_size) * float(t_heads) * float(hist_len * hist_len) * t_dtype_b * float(t_layers) * 4.0
+    taste_pass2_act_gib = (sec_bytes + xf_bytes + attn_bytes) / gib
+
+    frozen_prefix_cache_gib = 0.0
+    if cache_frozen_prefix:
+        n_layers_tot = len(getattr(raw_enc, "layers", ()))
+        s_idx = max(0, n_layers_tot - min(max(0, int(unfreeze_blocks)), n_layers_tot))
+        if s_idx > 0:
+            eff_seq = int(seq_len) if seq_len is not None else max(1, int(n_frames))
+            if eff_seq > 512:
+                eff_seq = max(1, eff_seq // 6)
+            frozen_prefix_cache_gib = estimate_frozen_prefix_cache_gib(
+                raw_enc,
+                u_static=int(u_static),
+                start_idx=s_idx,
+                seq_len=eff_seq,
+                use_bf16=use_bf16,
+            )
+    guard_buf_gib = (
+        float((trainable_enc_params + taste_params) * (4 + 8 + 4)) / gib
+        if guard_deferred_prealloc
+        else 0.0
+    )
+
+    cuda_overhead_gib = 2.0
+    subtotal_gib = (
+        enc_weights_gib
+        + enc_opt_grad_ema_gib
+        + taste_all_gib
+        + ref_enc_gib
+        + static_buf_gib
+        + frozen_prefix_cache_gib
+        + guard_buf_gib
+        + enc_pass3_act_gib
+        + taste_pass2_act_gib
+        + cuda_overhead_gib
+    )
+    # Peak is max(Pass2, Pass3) in practice; summing both + 1.10x fragmentation margin stays conservative
+    est_peak_gib = subtotal_gib * 1.10
+    return {
+        "enc_weights_gib": round(enc_weights_gib, 3),
+        "enc_opt_grad_ema_gib": round(enc_opt_grad_ema_gib, 3),
+        "taste_all_gib": round(taste_all_gib, 3),
+        "ref_enc_gib": round(ref_enc_gib, 3),
+        "static_buf_gib": round(static_buf_gib, 3),
+        "frozen_prefix_cache_gib": round(frozen_prefix_cache_gib, 3),
+        "guard_buf_gib": round(guard_buf_gib, 3),
+        "enc_pass3_act_gib": round(enc_pass3_act_gib, 3),
+        "taste_pass2_act_gib": round(taste_pass2_act_gib, 3),
+        "cuda_overhead_gib": round(cuda_overhead_gib, 3),
+        "est_peak_vram_gib": round(est_peak_gib, 3),
+    }
 
 
 class GradCacheCoTrainer:
@@ -1268,14 +2567,33 @@ class GradCacheCoTrainer:
         frozen_catalog_store: CatalogAudioStore | None = None,
         ref_audio_encoder: EncoderV2Base | None = None,
         ref_catalog_store: CatalogAudioStore | None = None,
+        pair_frontend_store: AlignedFrontendStore | InMemoryFrontendStore | None = None,
+        clap2_l_pair_table: np.ndarray | torch.Tensor | None = None,
+        clap2_l_pair_valid_table: np.ndarray | torch.Tensor | None = None,
         configure_unfreezing: bool = True,
         use_ema: bool = True,
+        est_batch_size: int = 16,
+        est_hist_len: int = 128,
+        est_n_candidates: int = 64,
     ):
         self.cfg = cfg if cfg is not None else GradCacheCoTrainConfig()
         self.device = torch.device(device)
         self.audio_encoder = audio_encoder.to(self.device)
         self.taste_model = taste_model.to(self.device)
         self.frontend_store = frontend_store
+        self.pair_frontend_store = pair_frontend_store
+        self.clap2_l_pair_table = clap2_l_pair_table
+        self.clap2_l_pair_valid_table = clap2_l_pair_valid_table
+        if self.clap2_l_pair_table is not None and int(self.clap2_l_pair_table.shape[0]) != int(self.frontend_store.n_items):
+            raise ValueError(
+                f"clap2_l_pair_table rows={self.clap2_l_pair_table.shape[0]} != "
+                f"frontend_store.n_items={self.frontend_store.n_items}"
+            )
+        if self.clap2_l_pair_valid_table is not None and int(self.clap2_l_pair_valid_table.shape[0]) != int(self.frontend_store.n_items):
+            raise ValueError(
+                f"clap2_l_pair_valid_table rows={self.clap2_l_pair_valid_table.shape[0]} != "
+                f"frontend_store.n_items={self.frontend_store.n_items}"
+            )
         self.frozen_catalog_store = frozen_catalog_store
         self.ref_catalog_store = ref_catalog_store
         self.ref_audio_encoder = ref_audio_encoder.to(self.device).eval() if ref_audio_encoder is not None else None
@@ -1283,6 +2601,12 @@ class GradCacheCoTrainer:
             for p in self.ref_audio_encoder.parameters():
                 p.requires_grad = False
 
+        self.global_head_order: tuple[str, ...] = resolve_global_acoustic_head_order(
+            self.taste_model.cfg, self.audio_encoder
+        )
+        self.global_head_dims: tuple[int, ...] = get_global_head_dims(
+            self.audio_encoder, self.global_head_order
+        )
         self.active_fields: tuple[str, ...] = resolve_active_audio_fields(
             self.taste_model.cfg, self.audio_encoder
         )
@@ -1294,6 +2618,7 @@ class GradCacheCoTrainer:
                 unfreeze_blocks=self.cfg.encoder_unfreeze_blocks,
                 unfreeze_readout_heads=self.cfg.unfreeze_readout_heads,
                 include_global_heads="global_acoustic" in self.active_fields,
+                include_clap2_l="clap2_l_emb" in self.global_head_order,
                 include_acoustic_mrl="acoustic_mrl_emb" in self.active_fields,
                 include_cf="cf_emb" in self.active_fields,
                 unfreeze_cf_branch=self.cfg.unfreeze_cf_branch,
@@ -1315,6 +2640,61 @@ class GradCacheCoTrainer:
 
         self.use_bf16 = bool(self.cfg.use_bf16) and self.device.type in ("cuda", "tpu", "xla", "cpu")
         self.amp_dev = amp_device_type(self.device)
+        self.eff_attn_impl: str = configure_cuda_encoder_attn_impl(
+            self.audio_encoder, self.cfg.attn_impl, self.device
+        )
+
+        # Enforce eval mode before checking drop_ratio/frozen-prefix eligibility
+        if self.cfg.encoder_eval_mode:
+            self.audio_encoder.eval()
+        else:
+            self.audio_encoder.train()
+
+        # Resolve deterministic frozen-prefix caching (eliminates frozen stem+block recompute in Pass 3)
+        pref_mode = str(self.cfg.cache_frozen_prefix)
+        can_pref, pref_start_idx, pref_reason = can_cache_frozen_prefix(self.audio_encoder, self.cfg)
+        self.frozen_prefix_start_idx: int = pref_start_idx
+        self.use_frozen_prefix_cache: bool = False
+        self.frozen_prefix_reason: str = pref_reason
+        if pref_mode == "off":
+            self.frozen_prefix_reason = "disabled_by_config"
+        elif pref_mode == "on":
+            if not can_pref:
+                raise ValueError(
+                    f"Fail-closed: cache_frozen_prefix='on' is ineligible ({pref_reason})"
+                )
+            self.use_frozen_prefix_cache = True
+        else:  # "auto"
+            if can_pref and self.device.type == "cuda" and torch.cuda.is_available():
+                seq_len_est = max(1, int(getattr(self.frontend_store, "n_frames", 1440)) // 6)
+                vram_with_pref = estimate_gradcache_peak_vram_gib(
+                    self.audio_encoder,
+                    self.taste_model,
+                    u_static=int(self.cfg.u_static),
+                    micro_bs=int(self.cfg.micro_bs),
+                    batch_size=int(est_batch_size),
+                    hist_len=int(est_hist_len),
+                    n_candidates=int(est_n_candidates),
+                    unfreeze_blocks=int(self.cfg.encoder_unfreeze_blocks),
+                    use_bf16=self.use_bf16,
+                    has_ref_encoder=(self.ref_audio_encoder is not None),
+                    n_channels=int(getattr(self.frontend_store, "n_channels", 240)),
+                    n_frames=int(getattr(self.frontend_store, "n_frames", 1440)),
+                    aux_dim=int(getattr(self.frontend_store, "aux_dim", 4)),
+                    use_u8_frontend=bool(self.frontend_store.use_u8),
+                    cache_frozen_prefix=True,
+                    guard_deferred_prealloc=bool(self.cfg.guard_deferred_prealloc),
+                    seq_len=seq_len_est,
+                )["est_peak_vram_gib"]
+                dev_idx = self.device.index if self.device.index is not None else torch.cuda.current_device()
+                total_vram_gib = float(torch.cuda.get_device_properties(dev_idx).total_memory) / float(1024 ** 3)
+                if vram_with_pref <= 0.85 * total_vram_gib:
+                    self.use_frozen_prefix_cache = True
+                    self.frozen_prefix_reason = f"auto_enabled_vram_{vram_with_pref:.1f}/{total_vram_gib:.1f}GiB"
+                else:
+                    self.frozen_prefix_reason = f"auto_disabled_vram_{vram_with_pref:.1f}/{total_vram_gib:.1f}GiB"
+            elif can_pref:
+                self.frozen_prefix_reason = f"auto_disabled_device_{self.device.type}"
 
         self.encoder_mb_raw = EncoderMicroBatchForward(
             self.audio_encoder,
@@ -1322,6 +2702,7 @@ class GradCacheCoTrainer:
             use_u8=bool(self.frontend_store.use_u8),
             use_bf16=self.use_bf16,
             amp_dev=self.amp_dev,
+            global_head_order=self.global_head_order,
         )
         self.encoder_mb_mod: nn.Module = _maybe_compile_encoder_mb(
             self.encoder_mb_raw,
@@ -1331,18 +2712,63 @@ class GradCacheCoTrainer:
             device=self.device,
         )
 
+        self.encoder_prefix_raw: EncoderFrozenPrefixForward | None = None
+        self.encoder_prefix_mod: nn.Module | None = None
+        self.encoder_suffix_raw: EncoderTrainableSuffixForward | None = None
+        self.encoder_suffix_mod: nn.Module | None = None
+        self._frozen_prefix_buf: torch.Tensor | None = None
+        if self.use_frozen_prefix_cache:
+            self.encoder_prefix_raw = EncoderFrozenPrefixForward(
+                self.audio_encoder,
+                start_idx=self.frozen_prefix_start_idx,
+                use_u8=bool(self.frontend_store.use_u8),
+                use_bf16=self.use_bf16,
+                amp_dev=self.amp_dev,
+            )
+            self.encoder_prefix_mod = _maybe_compile_encoder_mb(
+                self.encoder_prefix_raw,
+                enable_compile=self.cfg.use_compile,
+                compile_mode=self.cfg.compile_mode,
+                compile_backend=self.cfg.compile_backend,
+                device=self.device,
+            )
+            self.encoder_suffix_raw = EncoderTrainableSuffixForward(
+                self.audio_encoder,
+                start_idx=self.frozen_prefix_start_idx,
+                active_fields=self.active_fields,
+                use_bf16=self.use_bf16,
+                amp_dev=self.amp_dev,
+                global_head_order=self.global_head_order,
+            )
+            self.encoder_suffix_mod = _maybe_compile_encoder_mb(
+                self.encoder_suffix_raw,
+                enable_compile=self.cfg.use_compile,
+                compile_mode=self.cfg.compile_mode,
+                compile_backend=self.cfg.compile_backend,
+                device=self.device,
+            )
+
         self.taste_step_raw = TasteGradCacheForwardLossModule(
             self.taste_model,
             self.criterion,
             active_fields=self.active_fields,
         )
+        allow_taste_compile = bool(self.cfg.use_compile) and not (
+            self.device.type == "cuda" and getattr(torch.version, "hip", None) is not None
+        )
         self.taste_step_mod: nn.Module = maybe_compile_taste_module(
             self.taste_step_raw,
-            enable_compile=self.cfg.use_compile,
+            enable_compile=allow_taste_compile,
             compile_mode=self.cfg.compile_mode,
             backend=self.cfg.compile_backend,
             device=self.device,
         )
+
+        # Lazily allocated rollback buffers for zero-sync deferred NaN guard (avoids ~1.5 GiB/step clone churn)
+        self._guard_param_bufs: dict[int, torch.Tensor] = {}
+        self._guard_opt_bufs: dict[tuple[int, str], torch.Tensor] = {}
+        self._guard_ema_bufs: dict[tuple[int, str], torch.Tensor] = {}
+        self._guard_zero_scalars: dict[tuple[torch.device, torch.dtype], torch.Tensor] = {}
 
         # Optimizers & schedulers
         enc_groups = build_encoder_layerwise_param_groups(
@@ -1409,14 +2835,14 @@ class GradCacheCoTrainer:
             else None
         )
 
-        # EMAs
-        self.enc_ema: UnwrappedModelEMA | None = (
-            UnwrappedModelEMA(
+        # EMAs (restrict encoder EMA strictly to trainable params so frozen weights never drift or waste HBM)
+        self.enc_ema: CFOnlyModelEMA | None = (
+            CFOnlyModelEMA(
                 self.audio_encoder,
                 decay=self.cfg.encoder_ema_decay,
                 use_foreach=False if self.device.type in ("tpu", "xla") else None,
-            ).to(self.device)
-            if use_ema
+            )
+            if (use_ema and self.enc_trainable_params)
             else None
         )
         self.taste_ema: TasteModelEMA | None = (
@@ -1428,6 +2854,169 @@ class GradCacheCoTrainer:
         self.global_step: int = 0
         self.n_overflow_steps: int = 0
         self.n_overflow_tracks_total: int = 0
+
+    def estimate_step_flops_breakdown(
+        self,
+        *,
+        batch_size: int,
+        hist_len: int,
+        n_candidates: int,
+        seq_len: int = 240,
+    ) -> dict[str, float]:
+        has_live_pair = (
+            float(self.cfg.clap2_l_chunk_consistency_weight) > 0.0
+            and self.clap2_l_pair_table is None
+            and (
+                self.pair_frontend_store is not None
+                or bool(getattr(self.frontend_store, "has_multichunk", False))
+            )
+        )
+        n_pair = (
+            (int(self.cfg.clap2_l_pair_k) if int(self.cfg.clap2_l_pair_k) > 0 else int(self.cfg.u_static))
+            if has_live_pair
+            else 0
+        )
+        return estimate_cotrain_step_flops_breakdown(
+            self.audio_encoder,
+            self.taste_model,
+            u_static=int(self.cfg.u_static),
+            batch_size=int(batch_size),
+            hist_len=int(hist_len),
+            n_candidates=int(n_candidates),
+            seq_len=int(seq_len),
+            n_pair_tracks=n_pair,
+            unfreeze_blocks=int(self.cfg.encoder_unfreeze_blocks),
+            include_cf=("cf_emb" in self.active_fields),
+            frozen_prefix_cached=bool(self.use_frozen_prefix_cache),
+        )
+
+    def estimate_step_flops(
+        self,
+        *,
+        batch_size: int,
+        hist_len: int,
+        n_candidates: int,
+        seq_len: int = 240,
+    ) -> float:
+        return float(
+            self.estimate_step_flops_breakdown(
+                batch_size=batch_size,
+                hist_len=hist_len,
+                n_candidates=n_candidates,
+                seq_len=seq_len,
+            )["total_hw_flops"]
+        )
+
+    def _cudagraph_mark_step_begin(self) -> None:
+        if self.cfg.use_compile and _is_nvidia_cuda(self.device):
+            compiler_mod = getattr(torch, "compiler", None)
+            mark_fn = getattr(compiler_mod, "cudagraph_mark_step_begin", None)
+            if callable(mark_fn):
+                mark_fn()
+
+    def _build_clap2_l_pair_from_sources(
+        self,
+        packed: PackedUniqueTrackBatch,
+        *,
+        valid_mask_dev: torch.Tensor,
+        non_blocking: bool,
+        prefetched_pair: tuple[torch.Tensor, torch.Tensor, torch.Tensor, np.ndarray, torch.Tensor] | None = None,
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None, int]:
+        """Resolve real 2nd-chunk `clap2_l` reference `(U_static, D_c2l)` + bool mask from configured stores."""
+        u_static = int(self.cfg.u_static)
+        micro_bs = int(self.cfg.micro_bs)
+        if "clap2_l_emb" not in self.global_head_order:
+            raise ValueError(
+                "clap2_l_chunk_consistency_weight > 0 requires 'clap2_l_emb' in global_head_order "
+                "(v2.3.1-polish 2496-d checkpoint)"
+            )
+        glob_idx = self.active_fields.index("global_acoustic")
+        c2l_dim = int(self.global_head_dims[self.global_head_order.index("clap2_l_emb")])
+        c2l_off = sum(int(d) for d in self.global_head_dims[: self.global_head_order.index("clap2_l_emb")])
+
+        # Path A: pre-extracted 2nd-chunk clap2_l table (zero extra encoder forward!)
+        if self.clap2_l_pair_table is not None:
+            ids_cpu = packed.unique_track_ids.numpy() if isinstance(packed.unique_track_ids, np.ndarray) else packed.unique_track_ids.detach().cpu().numpy()
+            if isinstance(self.clap2_l_pair_table, torch.Tensor):
+                pair_cpu = torch.index_select(self.clap2_l_pair_table, 0, torch.as_tensor(ids_cpu, dtype=torch.long)).float()
+            else:
+                pair_cpu = torch.from_numpy(np.asarray(self.clap2_l_pair_table[ids_cpu], dtype=np.float32).copy())
+            if self.clap2_l_pair_valid_table is not None:
+                if isinstance(self.clap2_l_pair_valid_table, torch.Tensor):
+                    pv_cpu = torch.index_select(self.clap2_l_pair_valid_table, 0, torch.as_tensor(ids_cpu, dtype=torch.long)).to(dtype=torch.bool)
+                else:
+                    pv_cpu = torch.from_numpy(np.asarray(self.clap2_l_pair_valid_table[ids_cpu], dtype=bool).copy())
+            else:
+                pv_cpu = torch.ones((u_static,), dtype=torch.bool)
+            pv_eff_cpu = pv_cpu & packed.valid_unique_mask
+            n_valid = int(pv_eff_cpu.sum().item())
+            return (
+                pair_cpu.to(device=self.device, dtype=torch.float32, non_blocking=non_blocking),
+                pv_eff_cpu.to(device=self.device, dtype=torch.bool, non_blocking=non_blocking),
+                n_valid,
+            )
+
+        # Path B: live no_grad 2nd-chunk encoder forward on fixed K_pair subset (zero extra activation HBM)
+        k_pair = int(self.cfg.clap2_l_pair_k) if int(self.cfg.clap2_l_pair_k) > 0 else u_static
+        if prefetched_pair is not None:
+            pf_cpu, ps_cpu, pa_cpu, sel_slots, pv_pair_cpu = prefetched_pair
+            if int(sel_slots.shape[0]) != k_pair or int(pf_cpu.shape[0]) != k_pair:
+                raise ValueError(
+                    f"prefetched_pair size mismatch: sel_slots={sel_slots.shape}, pf_cpu={pf_cpu.shape}, k_pair={k_pair}"
+                )
+            if int(sel_slots.min()) < 0 or int(sel_slots.max()) >= u_static:
+                raise ValueError(
+                    f"prefetched_pair sel_slots out of bounds [0, {u_static})"
+                )
+        else:
+            use_ext_pair = self.pair_frontend_store is not None
+            use_self_mc = (not use_ext_pair) and bool(getattr(self.frontend_store, "has_multichunk", False))
+            if not (use_ext_pair or use_self_mc):
+                return None, None, 0
+
+            sel_slots, sel_track_ids, sel_active = select_clap2_l_pair_slots(
+                packed, k_pair=k_pair, global_step=int(self.global_step)
+            )
+            if use_ext_pair:
+                assert self.pair_frontend_store is not None
+                pf_cpu, ps_cpu, pa_cpu = self.pair_frontend_store.read_batch(sel_track_ids)
+                pv_pair_cpu = torch.from_numpy(sel_active)
+            else:
+                pf_cpu, ps_cpu, pa_cpu, raw_pv = self.frontend_store.read_pair_batch(  # type: ignore[union-attr]
+                    sel_track_ids, seed=int(self.global_step)
+                )
+                pv_pair_cpu = raw_pv & torch.from_numpy(sel_active)
+
+        n_valid = int(pv_pair_cpu.sum().item())
+        if n_valid == 0:
+            return None, pv_pair_cpu, 0
+
+        pf_dev = pf_cpu.to(device=self.device, non_blocking=non_blocking)
+        ps_dev = ps_cpu.to(device=self.device, non_blocking=non_blocking)
+        pa_dev = pa_cpu.to(device=self.device, non_blocking=non_blocking)
+
+        n_pair_micro = k_pair // micro_bs
+        c2l_chunks: list[torch.Tensor] = []
+        clone_out = self.cfg.use_compile and _is_nvidia_cuda(self.device)
+        with torch.no_grad():
+            for mb_i in range(n_pair_micro):
+                s = slice(mb_i * micro_bs, (mb_i + 1) * micro_bs)
+                self._cudagraph_mark_step_begin()
+                outs_mb = self.encoder_mb_mod(pf_dev[s], ps_dev[s], pa_dev[s])
+                c2l_mb = outs_mb[glob_idx][:, c2l_off : c2l_off + c2l_dim].float()
+                c2l_chunks.append(c2l_mb.clone() if clone_out else c2l_mb)
+        c2l_sel = torch.cat(c2l_chunks, dim=0).detach()
+
+        c2l_full = c2l_sel.new_zeros((u_static, c2l_dim))
+        pvm_int = valid_mask_dev.new_zeros((u_static,), dtype=torch.int32)
+        sel_slots_dev = torch.from_numpy(sel_slots).to(device=self.device, dtype=torch.long, non_blocking=non_blocking)
+        sel_act_dev = pv_pair_cpu.to(device=self.device, dtype=torch.bool, non_blocking=non_blocking)
+        # Use index_add_ with zeroed inactive rows so padded tail slots (pointing to slot 0) never overwrite valid slot 0
+        c2l_masked = torch.where(sel_act_dev.unsqueeze(-1), c2l_sel, torch.zeros_like(c2l_sel))
+        c2l_full.index_add_(0, sel_slots_dev, c2l_masked)
+        pvm_int.index_add_(0, sel_slots_dev, sel_act_dev.to(dtype=torch.int32))
+        pvm_full = (pvm_int > 0) & valid_mask_dev
+        return c2l_full, pvm_full, n_valid
 
     def _gather_ref_unique_features(
         self,
@@ -1455,6 +3044,7 @@ class GradCacheCoTrainer:
                 use_u8=bool(self.frontend_store.use_u8),
                 use_bf16=self.use_bf16,
                 amp_dev=self.amp_dev,
+                global_head_order=self.global_head_order,
             )
             micro_bs = int(self.cfg.micro_bs)
             n_micro = int(self.cfg.u_static) // micro_bs
@@ -1537,10 +3127,15 @@ class GradCacheCoTrainer:
         batch: Mapping[str, Any],
         *,
         ref_unique_features: Mapping[str, torch.Tensor] | None = None,
+        clap2_l_pair_ref: torch.Tensor | None = None,
+        pair_valid_mask: torch.Tensor | None = None,
+        prefetched_frontend: tuple[PackedUniqueTrackBatch, torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
+        prefetched_pair: tuple[torch.Tensor, torch.Tensor, torch.Tensor, np.ndarray, torch.Tensor] | None = None,
         step_optimizers: bool = True,
         corrupt_gz_hook: Any | None = None,
         return_metrics: bool = True,
         check_finite: bool = True,
+        sync_timings: bool = False,
     ) -> dict[str, Any]:
         """Execute one mathematically exact 3-pass `GradCache` step.
 
@@ -1564,6 +3159,10 @@ class GradCacheCoTrainer:
         micro_bs = int(self.cfg.micro_bs)
         n_micro = u_static // micro_bs
 
+        t_step0 = time.perf_counter() if sync_timings else 0.0
+        if sync_timings:
+            _sync_if_needed(self.device)
+
         if "hist_item_idx" not in batch or "cand_item_idx" not in batch:
             raise ValueError("GradCacheCoTrainer requires index-based batch with 'hist_item_idx' and 'cand_item_idx'")
 
@@ -1573,16 +3172,21 @@ class GradCacheCoTrainer:
         cand_item_idx_cpu = raw_c_idx if raw_c_idx.device.type == "cpu" else raw_c_idx.cpu()
 
         # 0. Static-shape unique-track packing (with fail-closed bounds validation)
-        packed = pack_unique_track_batch(
-            hist_item_idx_cpu,
-            cand_item_idx_cpu,
-            u_static=u_static,
-            n_catalog_items=self.frontend_store.n_items,
-            hist_mask=batch.get("hist_mask"),
-            cand_valid_mask=batch.get("cand_valid_mask"),
-            pos_mask=batch.get("pos_mask"),
-            overflow_policy=self.cfg.overflow_policy,
-        )
+        if prefetched_frontend is not None:
+            packed, u_feats_cpu, u_scales_cpu, u_aux_cpu = prefetched_frontend
+        else:
+            packed = pack_unique_track_batch(
+                hist_item_idx_cpu,
+                cand_item_idx_cpu,
+                u_static=u_static,
+                n_catalog_items=self.frontend_store.n_items,
+                hist_mask=batch.get("hist_mask"),
+                cand_valid_mask=batch.get("cand_valid_mask"),
+                pos_mask=batch.get("pos_mask"),
+                overflow_policy=self.cfg.overflow_policy,
+            )
+            u_feats_cpu, u_scales_cpu, u_aux_cpu = self.frontend_store.read_batch(packed.unique_track_ids)
+
         if packed.has_overflow:
             self.n_overflow_steps += 1
             self.n_overflow_tracks_total += packed.n_overflow_tracks
@@ -1596,17 +3200,27 @@ class GradCacheCoTrainer:
                 self.n_overflow_steps,
             )
 
-        # Read U_static frontend tensors & move batch metadata to device
-        u_feats_cpu, u_scales_cpu, u_aux_cpu = self.frontend_store.read_batch(packed.unique_track_ids)
+        # Move U_static frontend tensors & batch metadata to device
+        t_h2d0 = time.perf_counter() if sync_timings else 0.0
         non_blocking = self.device.type == "cuda"
         u_feats_dev = u_feats_cpu.to(device=self.device, non_blocking=non_blocking)
         u_scales_dev = u_scales_cpu.to(device=self.device, non_blocking=non_blocking)
         u_aux_dev = u_aux_cpu.to(device=self.device, non_blocking=non_blocking)
+        if non_blocking and hasattr(self.frontend_store, "record_pinned_h2d_done"):
+            self.frontend_store.record_pinned_h2d_done(u_feats_cpu, self.device)
         valid_mask_dev = packed.valid_unique_mask.to(device=self.device, non_blocking=non_blocking)
         total_valid_count = valid_mask_dev.float().sum().clamp(min=1.0)
 
+        eng_in: ImplicitEngagement = batch["hist_engagement"]
+        eng_dev = ImplicitEngagement(
+            completion_ratio=eng_in.completion_ratio.to(device=self.device, non_blocking=non_blocking),
+            play_count=eng_in.play_count.to(device=self.device, non_blocking=non_blocking),
+            recency_sec=eng_in.recency_sec.to(device=self.device, non_blocking=non_blocking),
+            delta_prev_sec=eng_in.delta_prev_sec.to(device=self.device, non_blocking=non_blocking),
+            session_boundary=eng_in.session_boundary.to(device=self.device, non_blocking=non_blocking),
+        )
         batch_dev: dict[str, Any] = {
-            "hist_engagement": batch["hist_engagement"].to(device=self.device),
+            "hist_engagement": eng_dev,
             "hist_mask": batch["hist_mask"].to(device=self.device, non_blocking=non_blocking),
             "pos_mask": batch["pos_mask"].to(device=self.device, non_blocking=non_blocking),
             "cand_valid_mask": (
@@ -1635,6 +3249,9 @@ class GradCacheCoTrainer:
             z_ref_full = self._gather_ref_unique_features(
                 packed.unique_track_ids, u_feats_dev, u_scales_dev, u_aux_dev
             )
+        if sync_timings:
+            _sync_if_needed(self.device)
+        h2d_ms = (time.perf_counter() - t_h2d0) * 1000.0 if sync_timings else 0.0
 
         # Configure encoder mode (eval/drop=0 by default for exact extraction parity & TPU XLA)
         if self.cfg.encoder_eval_mode:
@@ -1651,28 +3268,138 @@ class GradCacheCoTrainer:
         # ------------------------------------------------------------------
         # PASS 1: `no_grad` micro-batched AudioEncoder forward -> `Z_leaf`
         # (Zero `.item()` syncs inside inner micro-batch loop)
+        # When `use_frozen_prefix_cache` is True, splits into frozen prefix
+        # (saved into preallocated contiguous buffer) + unfrozen suffix so
+        # Pass 3 skips 100% of frozen stem/block recomputation.
         # ------------------------------------------------------------------
+        t_p10 = time.perf_counter() if sync_timings else 0.0
         rng_states: list[tuple[torch.Tensor, torch.Tensor | None]] | None = (
             [] if not self.cfg.encoder_eval_mode else None
         )
+        clone_p1_out = self.cfg.use_compile and _is_nvidia_cuda(self.device)
         p1_chunks: list[list[torch.Tensor]] = [[] for _ in self.active_fields]
+        use_pref_cache = (
+            self.use_frozen_prefix_cache
+            and self.encoder_prefix_mod is not None
+            and self.encoder_suffix_mod is not None
+        )
+        if use_pref_cache:
+            pref_ok_now, pref_start_now, pref_reason_now = can_cache_frozen_prefix(
+                self.audio_encoder, self.cfg
+            )
+            if not pref_ok_now or pref_start_now != self.frozen_prefix_start_idx:
+                raise RuntimeError(
+                    "Fail-closed: frozen-prefix cache invalidated post-init "
+                    f"(reason={pref_reason_now}, start_idx={pref_start_now} vs "
+                    f"{self.frozen_prefix_start_idx}); aborting so unfrozen prefix "
+                    "parameters never silently receive zero gradients."
+                )
         with torch.no_grad():
             for mb_i in range(n_micro):
                 s = slice(mb_i * micro_bs, (mb_i + 1) * micro_bs)
                 if rng_states is not None:
                     rng_states.append(_capture_device_rng_state(self.device))
-                outs_mb = self.encoder_mb_mod(u_feats_dev[s], u_scales_dev[s], u_aux_dev[s])
+                self._cudagraph_mark_step_begin()
+                if use_pref_cache:
+                    assert self.encoder_prefix_mod is not None and self.encoder_suffix_mod is not None
+                    pref_mb = self.encoder_prefix_mod(u_feats_dev[s], u_scales_dev[s])
+                    if (
+                        self._frozen_prefix_buf is None
+                        or self._frozen_prefix_buf.shape[0] != u_static
+                        or self._frozen_prefix_buf.shape[1:] != pref_mb.shape[1:]
+                        or self._frozen_prefix_buf.dtype != pref_mb.dtype
+                        or self._frozen_prefix_buf.device != pref_mb.device
+                    ):
+                        self._frozen_prefix_buf = torch.empty(
+                            (u_static, *pref_mb.shape[1:]),
+                            device=pref_mb.device,
+                            dtype=pref_mb.dtype,
+                        )
+                    self._frozen_prefix_buf[s].copy_(pref_mb)
+                    outs_mb = self.encoder_suffix_mod(self._frozen_prefix_buf[s], u_aux_dev[s])
+                else:
+                    outs_mb = self.encoder_mb_mod(u_feats_dev[s], u_scales_dev[s], u_aux_dev[s])
                 for fi, t in enumerate(outs_mb):
-                    p1_chunks[fi].append(t)
+                    p1_chunks[fi].append(t.clone() if clone_p1_out else t)
 
         z_leaf_tuple: tuple[torch.Tensor, ...] = tuple(
             torch.cat(p1_chunks[fi], dim=0).detach().requires_grad_(True)
             for fi in range(len(self.active_fields))
         )
+        if sync_timings:
+            _sync_if_needed(self.device)
+        pass1_ms = (time.perf_counter() - t_p10) * 1000.0 if sync_timings else 0.0
 
         # ------------------------------------------------------------------
-        # PASS 2: `TasteXfmr` forward + backward on `Z_leaf` -> `G_z`
+        # PASS 2: `TasteXfmr` forward + FULL-`U_static` Step 2 aux losses
+        # (`clap2_l` 2-chunk consistency, VICReg, CF KoLeo) -> exact `G_z`
         # ------------------------------------------------------------------
+        t_p20 = time.perf_counter() if sync_timings else 0.0
+        want_c2l = float(self.cfg.clap2_l_chunk_consistency_weight) > 0.0
+        has_aux_reg = any(
+            float(getattr(self.cfg, attr)) > 0.0
+            for attr in (
+                "clap2_l_chunk_consistency_weight",
+                "cross_head_vicreg_cov_weight",
+                "cross_head_vicreg_var_weight",
+                "cf_koleo_weight",
+                "cf_var_weight",
+            )
+        )
+        c2l_pair_full: torch.Tensor | None = None
+        pvm_full: torch.Tensor | None = None
+        if want_c2l:
+            if "clap2_l_emb" not in self.global_head_order:
+                raise ValueError(
+                    "clap2_l_chunk_consistency_weight > 0 requires 'clap2_l_emb' in global_head_order"
+                )
+            raw_c2l_pair = clap2_l_pair_ref if clap2_l_pair_ref is not None else batch.get("clap2_l_pair_ref")
+            raw_pvm = pair_valid_mask if pair_valid_mask is not None else batch.get("pair_valid_mask")
+            if raw_c2l_pair is not None:
+                c2l_pair_full = raw_c2l_pair.detach().to(device=self.device, dtype=torch.float32)
+                if raw_pvm is not None:
+                    pvm_cpu = raw_pvm.detach().cpu().to(dtype=torch.bool)
+                    if pvm_cpu.shape == packed.valid_unique_mask.shape:
+                        eff_pvm_cpu = pvm_cpu & packed.valid_unique_mask
+                        n_valid_pairs = int(eff_pvm_cpu.sum().item())
+                        pvm_full = eff_pvm_cpu.to(device=self.device, dtype=torch.bool, non_blocking=non_blocking)
+                    else:
+                        n_valid_pairs = int(pvm_cpu.sum().item())
+                        pvm_full = pvm_cpu.to(device=self.device, dtype=torch.bool, non_blocking=non_blocking)
+                else:
+                    n_valid_pairs = int(packed.valid_unique_mask.sum().item())
+                    pvm_full = valid_mask_dev
+                if n_valid_pairs == 0:
+                    raise ValueError(
+                        "Fail-closed: clap2_l_chunk_consistency_weight > 0 but pair_valid_mask has 0 valid pairs"
+                    )
+            elif raw_pvm is not None:
+                pvm_cpu = raw_pvm.detach().cpu().to(dtype=torch.bool)
+                if int(pvm_cpu.sum().item()) == 0:
+                    raise ValueError(
+                        "Fail-closed: clap2_l_chunk_consistency_weight > 0 but interleaved pair_valid_mask has 0 valid pairs"
+                    )
+                pvm_full = pvm_cpu.to(device=self.device, dtype=torch.bool, non_blocking=non_blocking)
+            else:
+                c2l_pair_full, pvm_full, n_valid_pairs = self._build_clap2_l_pair_from_sources(
+                    packed,
+                    valid_mask_dev=valid_mask_dev,
+                    non_blocking=non_blocking,
+                    prefetched_pair=prefetched_pair,
+                )
+                if c2l_pair_full is None or n_valid_pairs == 0:
+                    raise ValueError(
+                        "Fail-closed: clap2_l_chunk_consistency_weight > 0 requires a real second-chunk "
+                        "source (`clap2_l_pair_ref`, `clap2_l_pair_table`, `pair_frontend_store`, or a "
+                        "multi-chunk `__c0/__c1/__c2` frontend store) with >= 1 valid pair."
+                    )
+
+        total_pair_count = (
+            (pvm_full & valid_mask_dev).float().sum().clamp(min=1.0)
+            if (pvm_full is not None and pvm_full.shape == valid_mask_dev.shape)
+            else (pvm_full.float().sum().clamp(min=1.0) if pvm_full is not None else total_valid_count)
+        )
+
         eng: ImplicitEngagement = batch_dev["hist_engagement"]
         with _amp_autocast_ctx(self.device, self.use_bf16):
             if not packed.has_overflow:
@@ -1698,7 +3425,31 @@ class GradCacheCoTrainer:
                     z_leaf_tuple, packed, batch_dev, hist_item_idx_cpu, cand_item_idx_cpu
                 )
 
-        loss_taste.backward()
+        # Compute VICReg + CF KoLeo + clap2_l consistency ONCE on full Pass-2 Z_leaf (U_static) in fp32
+        loss_aux_t = loss_taste.detach().new_zeros(())
+        aux_vals: dict[str, torch.Tensor] = {
+            k: loss_taste.detach().new_zeros(())
+            for k in ("clap2_l_cons", "vicreg_cov", "vicreg_var", "cf_koleo", "cf_var")
+        }
+        if has_aux_reg:
+            z_leaf_map = dict(zip(self.active_fields, z_leaf_tuple, strict=True))
+            aux_out = compute_gradcache_aux_losses(
+                z_leaf_map,
+                valid_mask_dev,
+                global_head_order=self.global_head_order,
+                global_head_dims=self.global_head_dims,
+                cfg=self.cfg,
+                total_valid_count=total_valid_count,
+                clap2_l_pair_mb=c2l_pair_full,
+                pair_valid_mask_mb=pvm_full,
+                total_pair_count=total_pair_count,
+            )
+            loss_aux_t = aux_out["weighted_total"].detach()
+            for ak in aux_vals:
+                aux_vals[ak] = aux_out[ak].detach()
+            (loss_taste + aux_out["weighted_total"]).backward()
+        else:
+            loss_taste.backward()
 
         # Extract upstream gradients `G_z` strictly zeroed on padded slots
         gz_dict: dict[str, torch.Tensor] = {}
@@ -1713,11 +3464,15 @@ class GradCacheCoTrainer:
 
         if corrupt_gz_hook is not None:
             gz_dict = corrupt_gz_hook(gz_dict)
+        if sync_timings:
+            _sync_if_needed(self.device)
+        pass2_ms = (time.perf_counter() - t_p20) * 1000.0 if sync_timings else 0.0
 
         # ------------------------------------------------------------------
         # PASS 3: Micro-batched `AudioEncoder` forward WITH grad + exact VJP
         # surrogate + light Stage-1 EMA anchor (zero `.item()` syncs inside)
         # ------------------------------------------------------------------
+        t_p30 = time.perf_counter() if sync_timings else 0.0
         anchor_w = float(self.cfg.anchor_weight)
         loss_anchor_accum = loss_taste.detach().new_zeros(())
         if self.enc_trainable_params:
@@ -1725,7 +3480,12 @@ class GradCacheCoTrainer:
                 s = slice(mb_i * micro_bs, (mb_i + 1) * micro_bs)
                 if rng_states is not None:
                     _restore_device_rng_state(self.device, rng_states[mb_i])
-                z_mb_tuple = self.encoder_mb_mod(u_feats_dev[s], u_scales_dev[s], u_aux_dev[s])
+                self._cudagraph_mark_step_begin()
+                if use_pref_cache:
+                    assert self.encoder_suffix_mod is not None and self._frozen_prefix_buf is not None
+                    z_mb_tuple = self.encoder_suffix_mod(self._frozen_prefix_buf[s], u_aux_dev[s])
+                else:
+                    z_mb_tuple = self.encoder_mb_mod(u_feats_dev[s], u_scales_dev[s], u_aux_dev[s])
 
                 v_mb = valid_mask_dev[s]
                 surrogate = z_mb_tuple[0].new_zeros(())
@@ -1745,27 +3505,39 @@ class GradCacheCoTrainer:
                         v_mb,
                         total_valid_count=total_valid_count,
                         include_cf=bool(self.cfg.anchor_include_cf),
+                        global_head_dims=self.global_head_dims,
                     )
                     surrogate = surrogate + anchor_w * anc_mb
                     loss_anchor_accum = loss_anchor_accum + anc_mb.detach()
 
                 surrogate.backward()
+        if sync_timings:
+            _sync_if_needed(self.device)
+        pass3_ms = (time.perf_counter() - t_p30) * 1000.0 if sync_timings else 0.0
 
         # ------------------------------------------------------------------
         # Fail-Closed NaN/Inf Guard BEFORE `clip_grad_norm_` and `opt.step()`
         # ------------------------------------------------------------------
+        t_opt0 = time.perf_counter() if sync_timings else 0.0
         enc_grad_norm_t = _compute_grad_norm_no_clip(self.enc_trainable_params, loss_taste)
         taste_grad_norm_t = _compute_grad_norm_no_clip(self.taste_trainable_params, loss_taste)
 
         finite_ok_t: torch.Tensor | None = None
         if self.cfg.nan_guard_before_step:
             z_finite = torch.stack([torch.isfinite(z.detach()).all() for z in z_leaf_tuple]).all()
+            pair_finite = (
+                torch.isfinite(c2l_pair_full).all()
+                if c2l_pair_full is not None
+                else z_finite.new_tensor(True)
+            )
             all_ok_t = (
                 torch.isfinite(loss_taste.detach())
                 & torch.isfinite(loss_anchor_accum)
+                & torch.isfinite(loss_aux_t)
                 & torch.isfinite(enc_grad_norm_t)
                 & torch.isfinite(taste_grad_norm_t)
                 & z_finite
+                & pair_finite
             )
             finite_ok_t = all_ok_t
             if (check_finite or return_metrics) and not bool(all_ok_t.item()):
@@ -1774,9 +3546,11 @@ class GradCacheCoTrainer:
                     f"Fail-closed NaN/Inf guard triggered BEFORE opt.step() at step={self.global_step}: "
                     f"loss_taste={float(loss_taste.detach().item())}, "
                     f"loss_anchor={float(loss_anchor_accum.item())}, "
+                    f"loss_aux={float(loss_aux_t.item())}, "
                     f"enc_grad_norm={float(enc_grad_norm_t.item())}, "
                     f"taste_grad_norm={float(taste_grad_norm_t.item())}, "
-                    f"z_finite={bool(z_finite.item())}"
+                    f"z_finite={bool(z_finite.item())}, "
+                    f"pair_finite={bool(pair_finite.item())}"
                 )
 
         if step_optimizers:
@@ -1792,15 +3566,42 @@ class GradCacheCoTrainer:
             saved_ema_shadows: list[tuple[dict[str, torch.Tensor], str, torch.Tensor]] = []
             if guard_deferred:
                 assert finite_ok_t is not None
+                use_prealloc = bool(self.cfg.guard_deferred_prealloc)
                 all_trainable = list(self.taste_trainable_params) + list(self.enc_trainable_params)
                 seen_pids: set[int] = set()
+                p_srcs: list[torch.Tensor] = []
+                p_dsts: list[torch.Tensor] = []
                 for p in all_trainable:
-                    if id(p) in seen_pids:
+                    pid = id(p)
+                    if pid in seen_pids:
                         continue
-                    seen_pids.add(id(p))
-                    saved_params.append((p, p.detach().clone()))
+                    seen_pids.add(pid)
+                    if use_prealloc:
+                        buf = self._guard_param_bufs.get(pid)
+                        if buf is None or buf.shape != p.shape or buf.dtype != p.dtype or buf.device != p.device:
+                            buf = torch.empty_like(p.detach())
+                            self._guard_param_bufs[pid] = buf
+                        p_srcs.append(p.detach())
+                        p_dsts.append(buf)
+                        saved_params.append((p, buf))
+                    else:
+                        saved_params.append((p, p.detach().clone()))
                     if p.grad is not None:
-                        p.grad.copy_(torch.where(finite_ok_t, p.grad, torch.zeros_like(p.grad)))
+                        zk = (p.grad.device, p.grad.dtype)
+                        z_sc = self._guard_zero_scalars.get(zk)
+                        if z_sc is None:
+                            z_sc = torch.zeros((), device=p.grad.device, dtype=p.grad.dtype)
+                            self._guard_zero_scalars[zk] = z_sc
+                        p.grad.copy_(torch.where(finite_ok_t, p.grad, z_sc))
+                if use_prealloc and p_dsts:
+                    if not is_xla_device(finite_ok_t.device) and hasattr(torch, "_foreach_copy_"):
+                        torch._foreach_copy_(p_dsts, p_srcs)
+                    else:
+                        for d_t, s_t in zip(p_dsts, p_srcs, strict=True):
+                            d_t.copy_(s_t)
+
+                o_srcs: list[torch.Tensor] = []
+                o_dsts: list[torch.Tensor] = []
                 for opt in (self.taste_optimizer, self.enc_optimizer):
                     if opt is None:
                         continue
@@ -1812,18 +3613,59 @@ class GradCacheCoTrainer:
                                     and sv.is_floating_point()
                                     and sv.device == finite_ok_t.device
                                 ):
-                                    saved_opt_state.append((st, sk, sv.detach().clone()))
+                                    if use_prealloc:
+                                        ok_key = (id(st), sk)
+                                        buf = self._guard_opt_bufs.get(ok_key)
+                                        if buf is None or buf.shape != sv.shape or buf.dtype != sv.dtype or buf.device != sv.device:
+                                            buf = torch.empty_like(sv.detach())
+                                            self._guard_opt_bufs[ok_key] = buf
+                                        o_srcs.append(sv.detach())
+                                        o_dsts.append(buf)
+                                        saved_opt_state.append((st, sk, buf))
+                                    else:
+                                        saved_opt_state.append((st, sk, sv.detach().clone()))
+                if use_prealloc and o_dsts:
+                    if not is_xla_device(finite_ok_t.device) and hasattr(torch, "_foreach_copy_"):
+                        torch._foreach_copy_(o_dsts, o_srcs)
+                    else:
+                        for d_t, s_t in zip(o_dsts, o_srcs, strict=True):
+                            d_t.copy_(s_t)
+
+                e_groups: dict[torch.device, tuple[list[torch.Tensor], list[torch.Tensor]]] = {}
                 for ema in (self.enc_ema, self.taste_ema):
                     if ema is None or not hasattr(ema, "shadow"):
                         continue
+                    eid = id(ema)
                     for ek, ev in ema.shadow.items():
-                        if isinstance(ev, torch.Tensor):
-                            saved_ema_shadows.append((ema.shadow, ek, ev.detach().clone()))
+                        if isinstance(ev, torch.Tensor) and not ev.is_meta:
+                            if use_prealloc:
+                                ek_key = (eid, ek)
+                                buf = self._guard_ema_bufs.get(ek_key)
+                                if buf is None or buf.shape != ev.shape or buf.dtype != ev.dtype or buf.device != ev.device:
+                                    buf = torch.empty_like(ev.detach())
+                                    self._guard_ema_bufs[ek_key] = buf
+                                srcs_g, dsts_g = e_groups.setdefault(ev.device, ([], []))
+                                srcs_g.append(ev.detach())
+                                dsts_g.append(buf)
+                                saved_ema_shadows.append((ema.shadow, ek, buf))
+                            else:
+                                saved_ema_shadows.append((ema.shadow, ek, ev.detach().clone()))
+                if use_prealloc:
+                    for dev_g, (e_srcs, e_dsts) in e_groups.items():
+                        if e_dsts:
+                            if not is_xla_device(dev_g) and hasattr(torch, "_foreach_copy_"):
+                                torch._foreach_copy_(e_dsts, e_srcs)
+                            else:
+                                for d_t, s_t in zip(e_dsts, e_srcs, strict=True):
+                                    d_t.copy_(s_t)
 
+            use_foreach_clip = not is_xla_device(self.device)
             if self.taste_optimizer is not None and not self.cfg.freeze_tastexfmr:
                 if float(self.cfg.tastexfmr_grad_clip) > 0.0:
                     torch.nn.utils.clip_grad_norm_(
-                        self.taste_trainable_params, max_norm=float(self.cfg.tastexfmr_grad_clip)
+                        self.taste_trainable_params,
+                        max_norm=float(self.cfg.tastexfmr_grad_clip),
+                        foreach=use_foreach_clip,
                     )
                 self.taste_optimizer.step()
                 if self.taste_scheduler is not None:
@@ -1831,7 +3673,9 @@ class GradCacheCoTrainer:
             if self.enc_optimizer is not None:
                 if float(self.cfg.encoder_grad_clip) > 0.0:
                     torch.nn.utils.clip_grad_norm_(
-                        self.enc_trainable_params, max_norm=float(self.cfg.encoder_grad_clip)
+                        self.enc_trainable_params,
+                        max_norm=float(self.cfg.encoder_grad_clip),
+                        foreach=use_foreach_clip,
                     )
                 self.enc_optimizer.step()
                 if self.enc_scheduler is not None:
@@ -1843,6 +3687,7 @@ class GradCacheCoTrainer:
 
             if guard_deferred:
                 assert finite_ok_t is not None
+                ok_by_dev: dict[torch.device, torch.Tensor] = {finite_ok_t.device: finite_ok_t}
                 with torch.no_grad():
                     for p, old_p in saved_params:
                         p.copy_(torch.where(finite_ok_t, p, old_p))
@@ -1851,9 +3696,19 @@ class GradCacheCoTrainer:
                         cur_sv.copy_(torch.where(finite_ok_t, cur_sv, old_sv))
                     for shadow_dict, ek, old_ev in saved_ema_shadows:
                         cur_ev = shadow_dict[ek]
-                        cur_ev.copy_(torch.where(finite_ok_t, cur_ev, old_ev))
+                        ev_dev = cur_ev.device
+                        ok_ev = ok_by_dev.get(ev_dev)
+                        if ok_ev is None:
+                            ok_ev = finite_ok_t.to(device=ev_dev)
+                            ok_by_dev[ev_dev] = ok_ev
+                        cur_ev.copy_(torch.where(ok_ev, cur_ev, old_ev))
 
             self.global_step += 1
+
+        if sync_timings:
+            _sync_if_needed(self.device)
+        opt_ms = (time.perf_counter() - t_opt0) * 1000.0 if sync_timings else 0.0
+        step_ms = (time.perf_counter() - t_step0) * 1000.0 if sync_timings else 0.0
 
         if not return_metrics:
             if is_xla_device(self.device):
@@ -1862,7 +3717,15 @@ class GradCacheCoTrainer:
                 "step": int(self.global_step),
                 "_loss_taste_tensor": loss_taste.detach(),
                 "_loss_anchor_tensor": loss_anchor_accum.detach(),
-                "_loss_total_tensor": (loss_taste.detach() + anchor_w * loss_anchor_accum.detach()),
+                "_loss_aux_tensor": loss_aux_t.detach(),
+                "_loss_clap2_l_cons_tensor": aux_vals["clap2_l_cons"].detach(),
+                "_loss_vicreg_cov_tensor": aux_vals["vicreg_cov"].detach(),
+                "_loss_vicreg_var_tensor": aux_vals["vicreg_var"].detach(),
+                "_loss_cf_koleo_tensor": aux_vals["cf_koleo"].detach(),
+                "_loss_cf_var_tensor": aux_vals["cf_var"].detach(),
+                "_loss_total_tensor": (
+                    loss_taste.detach() + anchor_w * loss_anchor_accum.detach() + loss_aux_t.detach()
+                ),
                 "_enc_grad_norm_tensor": enc_grad_norm_t.detach(),
                 "_taste_grad_norm_tensor": taste_grad_norm_t.detach(),
                 "n_unique_total": int(packed.n_unique_total),
@@ -1877,17 +3740,25 @@ class GradCacheCoTrainer:
         _sync_if_needed(self.device)
         lt_val = float(loss_taste.detach().item())
         la_val = float(loss_anchor_accum.item())
+        laux_val = float(loss_aux_t.item())
         out_metrics: dict[str, Any] = {
             "step": int(self.global_step),
             "loss_taste": lt_val,
             "loss_anchor": la_val,
-            "loss_total": float(lt_val + anchor_w * la_val),
+            "loss_aux": laux_val,
+            "loss_clap2_l_cons": float(aux_vals["clap2_l_cons"].item()),
+            "loss_vicreg_cov": float(aux_vals["vicreg_cov"].item()),
+            "loss_vicreg_var": float(aux_vals["vicreg_var"].item()),
+            "loss_cf_koleo": float(aux_vals["cf_koleo"].item()),
+            "loss_cf_var": float(aux_vals["cf_var"].item()),
+            "loss_total": float(lt_val + anchor_w * la_val + laux_val),
             "enc_grad_norm": float(enc_grad_norm_t.item()),
             "taste_grad_norm": float(taste_grad_norm_t.item()),
             "n_unique_total": int(packed.n_unique_total),
             "n_unique_cached": int(packed.n_unique_cached),
             "n_overflow_tracks": int(packed.n_overflow_tracks),
             "has_overflow": bool(packed.has_overflow),
+            "global_head_order": list(self.global_head_order),
             "encoder_lr": (
                 float(self.enc_optimizer.param_groups[0]["lr"])
                 if self.enc_optimizer is not None
@@ -1899,6 +3770,15 @@ class GradCacheCoTrainer:
                 else 0.0
             ),
         }
+        if sync_timings:
+            out_metrics["stage_timings_ms"] = {
+                "h2d_ms": round(h2d_ms, 3),
+                "pass1_ms": round(pass1_ms, 3),
+                "pass2_ms": round(pass2_ms, 3),
+                "pass3_ms": round(pass3_ms, 3),
+                "opt_ms": round(opt_ms, 3),
+                "step_ms": round(step_ms, 3),
+            }
         return out_metrics
 
 
@@ -1928,26 +3808,60 @@ def load_models_for_cotrain(
     assert isinstance(audio_encoder, EncoderV2Base)
 
     raw_taste_ckpt = torch.load(Path(tastexfmr_ckpt), map_location="cpu", weights_only=False)
-    model_cfg_dict = raw_taste_ckpt.get("model_cfg")
+    model_cfg_dict = raw_taste_ckpt.get("model_cfg") or raw_taste_ckpt.get("config")
     if not isinstance(model_cfg_dict, dict):
-        raise ValueError(f"TasteXfmr checkpoint missing 'model_cfg': {tastexfmr_ckpt}")
+        raise ValueError(
+            f"TasteXfmr checkpoint missing 'model_cfg' / 'config' dict: {tastexfmr_ckpt}"
+        )
     taste_cfg = TasteXfmrConfig(**model_cfg_dict)
     taste_model = UserTasteTransformer(taste_cfg)
-    taste_ema = TasteModelEMA(taste_model) if use_tastexfmr_ema else None
-    load_taste_checkpoint(
-        tastexfmr_ckpt,
-        model=taste_model,
-        ema=taste_ema,
-        restore_rng=False,
-        map_location="cpu",
-    )
-    if use_tastexfmr_ema and taste_ema is not None and raw_taste_ckpt.get("ema_state") is not None:
-        raw_state = taste_model.state_dict()
-        taste_model.load_state_dict({
-            k: v.to(device=raw_state[k].device, dtype=raw_state[k].dtype)
-            for k, v in taste_ema.shadow.items()
-            if k in raw_state
-        })
+    taste_model.assert_no_item_id_tables()
+    assert_no_catalog_buffer_leakage(taste_model)
+
+    raw_model_state = raw_taste_ckpt.get("model_state")
+    raw_ema_state = raw_taste_ckpt.get("ema_state")
+    used_taste_ema = False
+    if isinstance(raw_model_state, dict):
+        taste_ema = TasteModelEMA(taste_model) if use_tastexfmr_ema else None
+        load_taste_checkpoint(
+            tastexfmr_ckpt,
+            model=taste_model,
+            ema=taste_ema,
+            restore_rng=False,
+            map_location="cpu",
+        )
+        if use_tastexfmr_ema and taste_ema is not None and raw_ema_state is not None:
+            raw_state = taste_model.state_dict()
+            taste_model.load_state_dict({
+                k: v.to(device=raw_state[k].device, dtype=raw_state[k].dtype)
+                for k, v in taste_ema.shadow.items()
+                if k in raw_state
+            })
+            used_taste_ema = True
+        elif str(raw_taste_ckpt.get("selected_source", "")).endswith("ema"):
+            used_taste_ema = True
+    elif isinstance(raw_ema_state, dict):
+        ema_src = raw_ema_state.get("shadow", raw_ema_state)
+        if not isinstance(ema_src, dict):
+            raise ValueError(f"TasteXfmr checkpoint has invalid 'ema_state': {tastexfmr_ckpt}")
+        taste_model.load_state_dict(ema_src)
+        used_taste_ema = True
+    else:
+        raise ValueError(
+            f"TasteXfmr checkpoint missing both 'model_state' and 'ema_state': {tastexfmr_ckpt}"
+        )
+
+    for k, v in taste_model.state_dict().items():
+        if v.is_floating_point() and not bool(torch.isfinite(v).all().item()):
+            raise ValueError(
+                f"Fail-closed: non-finite tensor in TasteXfmr checkpoint {tastexfmr_ckpt} key={k!r}"
+            )
+    assert_no_catalog_buffer_leakage(taste_model)
+
+    taste_step_raw = raw_taste_ckpt.get("step")
+    if taste_step_raw is None:
+        taste_step_raw = raw_taste_ckpt.get("selected_step", 0)
+    taste_step = int(taste_step_raw or 0)
 
     target_dev = torch.device(map_location)
     if target_dev.type != "cpu":
@@ -1960,7 +3874,10 @@ def load_models_for_cotrain(
         "encoder_step": int(enc_ckpt.get("step", 0)),
         "encoder_stage": str(enc_ckpt.get("stage", "")),
         "tastexfmr_ckpt": str(tastexfmr_ckpt),
-        "tastexfmr_step": int(raw_taste_ckpt.get("step", 0)),
+        "tastexfmr_step": taste_step,
+        "tastexfmr_selected_source": str(raw_taste_ckpt.get("selected_source", "")),
+        "tastexfmr_used_ema": bool(used_taste_ema),
+        "tastexfmr_cfg_key": "model_cfg" if isinstance(raw_taste_ckpt.get("model_cfg"), dict) else "config",
         "tastexfmr_cfg": taste_cfg.to_dict(),
     }
     return audio_encoder, taste_model, meta

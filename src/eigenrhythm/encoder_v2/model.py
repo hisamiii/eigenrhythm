@@ -1869,6 +1869,19 @@ class EncoderV2Base(nn.Module):
         # 3. Upper DIFF V2 stack (with optional Block AttnRes & looped core)
         upper_outs = self._run_upper_stack(h, cos_upper, sin_upper, upper_pos_ids)
         layer_outs.extend(upper_outs)
+        return self._finish_acoustic_trunk_from_layers(
+            layer_outs, aux_stats, return_teacher=return_teacher
+        )
+
+    def _finish_acoustic_trunk_from_layers(
+        self,
+        layer_outs: list[torch.Tensor],
+        aux_stats: torch.Tensor,
+        *,
+        return_teacher: bool = False,
+    ) -> tuple[dict[str, torch.Tensor], torch.Tensor, torch.Tensor]:
+        c = self.cfg
+        K = c.temporal_k
         last_hidden = layer_outs[-1]
 
         # 4. Per-head learned layer weighting + dedicated head norms
@@ -2051,6 +2064,131 @@ class EncoderV2Base(nn.Module):
                 out["clap2_mid_teacher"] = F.normalize(self.clap2_mid_proj(clap2_emb), dim=-1)
 
         return out, stacked, last_hidden
+
+    def forward_frozen_prefix(
+        self,
+        feats: torch.Tensor,
+        *,
+        start_idx: int,
+    ) -> torch.Tensor:
+        """Run deterministic frozen prefix (`stem + early_layers + layers[:start_idx]`).
+
+        Returns a contiguous `(B, n_frozen, T_seq, D)` tensor so GradCache Pass 3 can run only
+        the unfrozen suffix `layers[start_idx:] + readout + cf_branch` without recomputing
+        frozen blocks (exact mathematical parity when `eval()` and `drop_ratio == 0.0`).
+        """
+        c = self.cfg
+        s_idx = int(start_idx)
+        if s_idx <= 0 or s_idx > len(self.layers):
+            raise ValueError(f"start_idx must be in [1, {len(self.layers)}], got {s_idx}")
+        if int(c.loop_upper_repeats) > 1:
+            raise ValueError("forward_frozen_prefix does not support loop_upper_repeats > 1")
+        if bool(self.use_block_attnres):
+            raise ValueError("forward_frozen_prefix does not support use_block_attnres=True")
+
+        h = self.stem(feats)
+        _B, T_seq, _D = h.shape
+        if T_seq <= self.rope_cos.shape[2]:
+            if h.dtype == torch.bfloat16 and not torch.onnx.is_in_onnx_export():
+                cos, sin = self.rope_cos_bf16, self.rope_sin_bf16
+            else:
+                cos, sin = self.rope_cos, self.rope_sin
+        else:
+            cos, sin = _build_rope_cache(T_seq, c.d_model // c.n_heads)
+            cos, sin = cos.to(h.device, h.dtype), sin.to(h.device, h.dtype)
+
+        layer_outs: list[torch.Tensor] = []
+        for eblk in self.early_layers:
+            h = eblk(h)
+            layer_outs.append(h)
+
+        cos_upper = cos[:, :, :T_seq, :]
+        sin_upper = sin[:, :, :T_seq, :]
+        if cos_upper.dtype != h.dtype:
+            cos_upper = cos_upper.to(dtype=h.dtype)
+            sin_upper = sin_upper.to(dtype=h.dtype)
+
+        for li in range(s_idx):
+            h = self.layers[li](h, cos_upper, sin_upper, pos_ids=None)
+            layer_outs.append(h)
+        return torch.stack(layer_outs, dim=1).contiguous()
+
+    def forward_features_from_prefix(
+        self,
+        frozen_prefix_outs: torch.Tensor,
+        aux_stats: torch.Tensor,
+        *,
+        start_idx: int,
+        return_teacher: bool = False,
+        include_cf: bool = True,
+    ) -> dict[str, torch.Tensor]:
+        """Finish acoustic trunk + optional CF branch from cached `forward_frozen_prefix` states."""
+        c = self.cfg
+        s_idx = int(start_idx)
+        n_frozen = int(frozen_prefix_outs.shape[1])
+        expected_frozen = len(self.early_layers) + s_idx
+        if n_frozen != expected_frozen:
+            raise ValueError(
+                f"frozen_prefix_outs has {n_frozen} layers, expected {expected_frozen} "
+                f"(early={len(self.early_layers)} + start_idx={s_idx})"
+            )
+        T_seq = int(frozen_prefix_outs.shape[2])
+        h = frozen_prefix_outs[:, -1]
+        if T_seq <= self.rope_cos.shape[2]:
+            if h.dtype == torch.bfloat16 and not torch.onnx.is_in_onnx_export():
+                cos, sin = self.rope_cos_bf16, self.rope_sin_bf16
+            else:
+                cos, sin = self.rope_cos, self.rope_sin
+        else:
+            cos, sin = _build_rope_cache(T_seq, c.d_model // c.n_heads)
+            cos, sin = cos.to(h.device, h.dtype), sin.to(h.device, h.dtype)
+        cos_upper = cos[:, :, :T_seq, :]
+        sin_upper = sin[:, :, :T_seq, :]
+        if cos_upper.dtype != h.dtype:
+            cos_upper = cos_upper.to(dtype=h.dtype)
+            sin_upper = sin_upper.to(dtype=h.dtype)
+
+        layer_outs: list[torch.Tensor] = [frozen_prefix_outs[:, i] for i in range(n_frozen)]
+        use_ckpt = (
+            self.grad_checkpoint
+            and self.training
+            and torch.is_grad_enabled()
+            and not self._stage2_frozen_trunk
+            and not torch.onnx.is_in_onnx_export()
+        )
+        ckpt_every = max(1, int(self.grad_checkpoint_every))
+        for li in range(s_idx, len(self.layers)):
+            blk = self.layers[li]
+            can_ckpt = (
+                self._stage2_unfrozen_blocks == 0
+                or li in self._stage2_unfrozen_block_indices
+            )
+            if use_ckpt and can_ckpt and (li % ckpt_every == 0):
+                h = _grad_checkpoint(blk, h, cos_upper, sin_upper, use_reentrant=False)
+            else:
+                h = blk(h, cos_upper, sin_upper, pos_ids=None)
+            layer_outs.append(h)
+
+        out, stacked, last_hidden = self._finish_acoustic_trunk_from_layers(
+            layer_outs, aux_stats, return_teacher=return_teacher
+        )
+        if include_cf:
+            cf_emb, cf_svd = self.cf_branch(
+                stacked,
+                last_hidden,
+                stream_compact=out["stream_compact"],
+                stem_active_chunk=out["stem_active_chunk"],
+                stem_active=out["stem_active"],
+                mulan_emb=out["mulan_emb"],
+                clap2_emb=out["clap2_emb"],
+                mert_emb=out["mert_emb"],
+                detach_trunk=self._stage2_frozen_trunk,
+                return_svd=return_teacher,
+            )
+            out["cf_emb"] = cf_emb
+            if cf_svd is not None:
+                out["cf_svd"] = cf_svd
+        return out
 
     def forward_features(
         self,

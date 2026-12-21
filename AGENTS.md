@@ -42,7 +42,10 @@ Local-first standalone audio music discovery engine (`src/eigenrhythm`).
 - **Feature contract**: `dynamics[:, 8]` = `mix_db`.
 - **Eval harness & hard gates**: run all ML experiments via `bench/eval_harness.py` (`fit`/`score`/`latency_ms`) and pass `run_hard_gates(...)` (`assert_zero_leakage`, `assert_depth_variance_flat <= 1.05`, `assert_beats_placebo_and_null`, `assert_neural_health < 5%` dead grads / `> 70%` codebook util) before logging results or killing neural models.
 - **Standalone**: zero `seimei` coupling; keep paths/knobs in `config.toml` and secrets in `*_file` keys.
-- **Shared Colab**: never run `colab stop --all` or touch `[?]` sessions.
+- **Shared Colab**: never run `colab stop --all` or touch/stop any `[?]` or unnamed Colab session; only stop explicitly named sessions we created.
+  - **Mandatory kernel keepalive**: Colab reaps VMs whose Jupyter kernel is IDLE for ~20-30m even if `nohup` hammers the GPU; always run jobs in foreground `colab exec -s <name> --timeout 0` (streaming stdout every <=60s) or hold an active `BUSY` kernel heartbeat loop; never leave a `nohup` GPU job on an IDLE kernel.
+  - **Mandatory pre-launch MFU/throughput gate** (teacher extraction and training): profile per-stage ms/track on 1 real batch first (`bf16` autocast, no large GPU->CPU copies, async prefetch, VRAM-saturated batch size) before full runs; never lower `--min-mfu-pct` to bypass a failing preflight gate.
+  - **Checkpoints & sniping**: push shards/checkpoints incrementally to HF, never kill a warm VM on Python exception in `finally:`, and never put `L4` in round-1 snipe fallback (check `colab list` first for `412` slot limits, then race 2-3 targets in parallel under distinct `eigenrhythm-snipe-*` names with `COLAB_CLI_REQUEST_TIMEOUT=180` across `H100 / G4 / A100:HM / A100` then `V6E1` TPU [32 GiB HBM, 4.7x faster bf16] before `V5E1`; after a winner lands, stop only our losing `eigenrhythm-snipe-*` names immediately and re-check ~2m later to catch late server-side orphans).
 - **HF cache**: `hisamiii/eigenrhythm-cache`.
 - **Chart palette**: warm-paper `#faf9f5` background / `#d94e2a` accent.
 

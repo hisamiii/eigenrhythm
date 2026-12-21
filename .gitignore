@@ -7,4 +7,6 @@ __pycache__/
 config.toml
 data/
 !data/.gitkeep
+outputs/
+reports/
 *.log

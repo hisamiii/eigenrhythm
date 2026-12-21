@@ -384,8 +384,9 @@ def train_stage2_ranker(
             if cf_dropout_prob > 0.0 and valid_cf_idx:
                 drop_u = torch.rand(xb.shape[0], device=dev) < float(cf_dropout_prob)
                 if drop_u.any():
-                    for ci in valid_cf_idx:
-                        xb[drop_u, :, ci] = 0.0
+                    cf_idx_t = torch.tensor(valid_cf_idx, dtype=torch.long, device=dev)
+                    keep_u = (~drop_u).view(-1, 1, 1).to(xb.dtype)
+                    xb[:, :, cf_idx_t] = xb[:, :, cf_idx_t] * keep_u
                     if pab is not None:
                         pa_d = pab[drop_u]
                         xb[drop_u, :, 0] = pa_d
@@ -634,6 +635,58 @@ def build_pair_sims_coord_free(
     return out
 
 
+class _TallSkinnyLinearFn(torch.autograd.Function):
+    """Exact fp32 linear avoiding rocBLAS gfx1151 ~15x slowdown on tall-skinny `dW = go.T @ x`."""
+
+    @staticmethod
+    def forward(ctx: Any, x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None) -> torch.Tensor:
+        orig_shape = x.shape
+        x2 = x.reshape(-1, orig_shape[-1])
+        out = x2 @ weight.T
+        if bias is not None:
+            out = out + bias
+        ctx.save_for_backward(x2, weight)
+        ctx.has_bias = bias is not None
+        return out.reshape(*orig_shape[:-1], weight.shape[0])
+
+    @staticmethod
+    def backward(ctx: Any, grad_output: torch.Tensor) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
+        x2, weight = ctx.saved_tensors
+        go2 = grad_output.reshape(-1, weight.shape[0])
+        dx = (go2 @ weight).reshape(*grad_output.shape[:-1], weight.shape[1]) if ctx.needs_input_grad[0] else None
+        dw: torch.Tensor | None = None
+        if ctx.needs_input_grad[1]:
+            m, k_in = x2.shape
+            n_out = weight.shape[0]
+            # Split M into chunks of <= 65536 rows so rocBLAS runs batched GEMM instead of slow tall-skinny dW.
+            chunk = 65536
+            n_full = m // chunk
+            if n_full > 0:
+                m_full = n_full * chunk
+                go_c = go2[:m_full].reshape(n_full, chunk, n_out)
+                x_c = x2[:m_full].reshape(n_full, chunk, k_in)
+                dw = torch.bmm(go_c.transpose(1, 2), x_c).sum(dim=0)
+                if m_full < m:
+                    dw = dw + go2[m_full:].T @ x2[m_full:]
+            else:
+                dw = go2.T @ x2
+        db = go2.sum(dim=0) if (ctx.has_bias and ctx.needs_input_grad[2]) else None
+        return dx, dw, db
+
+
+def _fast_linear(x: torch.Tensor, lin: nn.Linear) -> torch.Tensor:
+    """Use chunked-bmm backward for tall-skinny CUDA/ROCm fp32 linears (exact math, 15x faster on gfx1151)."""
+    if (
+        x.is_cuda
+        and x.dtype == torch.float32
+        and lin.weight.dtype == torch.float32
+        and (x.numel() // max(x.shape[-1], 1)) >= 65536
+        and max(lin.in_features, lin.out_features) <= 64
+    ):
+        return _TallSkinnyLinearFn.apply(x, lin.weight, lin.bias)
+    return F.linear(x, lin.weight, lin.bias)
+
+
 class MiniTastePFNRanker(nn.Module):
     """Coordinate-free factorized in-context cross-attention ranker (`Mini-TastePFN`, `A10`).
 
@@ -697,13 +750,15 @@ class MiniTastePFNRanker(nn.Module):
         B, K, _ = x.shape
         if pair_sims is not None:
             L_h = pair_sims.shape[2]
-            hp = self.pair_enc(pair_sims.float())
+            ps_f = pair_sims.float()
+            h_lin = _fast_linear(ps_f, self.pair_enc[0])
+            hp = self.pair_enc[2](self.pair_enc[1](h_lin))
             cq = self.cand_q(x).unsqueeze(2)
-            att_logits = self.attn_score(torch.tanh(hp + cq))
+            att_logits = _fast_linear(torch.tanh(hp + cq), self.attn_score)
             if u_hist_mask is not None:
                 att_logits = att_logits.masked_fill(~u_hist_mask.view(B, 1, L_h, 1), -1e4)
             w = F.softmax(att_logits, dim=2)
-            v = self.val_proj(hp).view(B, K, L_h, self.n_heads, self.d_model // self.n_heads)
+            v = _fast_linear(hp, self.val_proj).view(B, K, L_h, self.n_heads, self.d_model // self.n_heads)
             ctx = (w.unsqueeze(-1) * v).sum(dim=2).reshape(B, K, self.d_model)
         else:
             ctx = torch.zeros(B, K, self.d_model, device=x.device, dtype=x.dtype)

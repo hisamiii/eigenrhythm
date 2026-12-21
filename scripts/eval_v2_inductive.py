@@ -132,10 +132,29 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--proj-dim", type=int, default=512)
     p.add_argument("--proj-steps", type=int, default=1400)
     p.add_argument("--oof-steps", type=int, default=900)
+    p.add_argument(
+        "--include-clap2-l",
+        dest="include_clap2_l",
+        action="store_true",
+        default=False,
+        help="Include clap2_l_emb (960-d -> 512-d whitened) in Pure-Audio, CF-projector & Stage-1 views (auto-falls back if absent).",
+    )
+    p.add_argument("--no-include-clap2-l", dest="include_clap2_l", action="store_false")
+    p.add_argument(
+        "--include-cf-enc",
+        dest="include_cf_enc",
+        action="store_true",
+        default=False,
+        help="Include native encoder cf_emb (512-d whitened) in CF-projector & Stage-1 views (NEVER in Pure-Audio 0%%-CF; auto-falls back if absent).",
+    )
+    p.add_argument("--no-include-cf-enc", dest="include_cf_enc", action="store_false")
+    p.add_argument("--clap2-l-weight", type=float, default=0.10, help="Stage-1/Pure-Audio weight for clap2_l_s when --include-clap2-l is set.")
+    p.add_argument("--cf-enc-weight", type=float, default=0.12, help="Stage-1 weight for native cf_enc_s when --include-cf-enc is set.")
     p.add_argument("--no-stage2", action="store_true")
     p.add_argument("--no-noise-mutant", action="store_true")
     p.add_argument("--n-boot", type=int, default=200)
     p.add_argument("--batch-size", type=int, default=64)
+    p.add_argument("--save-scores-dir", default=None, help="Optional directory to save Stage-2 val/test score matrices (.npz)")
     p.add_argument("--num-workers", type=int, default=4, help="Audio decode thread workers (0=inline, bounded prefetch <=2 batches)")
     p.add_argument("--device", default="auto", choices=("auto", "cpu", "cuda"))
     p.add_argument("--seed", type=int, default=7)
@@ -172,6 +191,10 @@ def main(argv: list[str] | None = None) -> int:
             "proj_dim": int(args.proj_dim),
             "proj_steps": int(args.proj_steps),
             "oof_steps": int(args.oof_steps),
+            "include_clap2_l": bool(args.include_clap2_l),
+            "include_cf_enc": bool(args.include_cf_enc),
+            "clap2_l_weight": float(args.clap2_l_weight),
+            "cf_enc_weight": float(args.cf_enc_weight),
             "lb_regimes": lb_regimes,
             "suites": suites,
             "seed": int(args.seed),
@@ -351,6 +374,11 @@ def main(argv: list[str] | None = None) -> int:
                 device=device,
                 seed=args.seed,
                 cache_dir=out_dir / "cf_cache",
+                save_scores_dir=Path(args.save_scores_dir) if args.save_scores_dir else None,
+                include_clap2_l=bool(args.include_clap2_l),
+                include_cf_enc=bool(args.include_cf_enc),
+                clap2_l_weight=float(args.clap2_l_weight),
+                cf_enc_weight=float(args.cf_enc_weight),
             )
             _atomic_write_json(json_path, report)
             gc.collect()
@@ -373,6 +401,11 @@ def main(argv: list[str] | None = None) -> int:
                 device=device,
                 seed=args.seed,
                 cache_dir=out_dir / "cf_cache",
+                save_scores_dir=Path(args.save_scores_dir) if args.save_scores_dir else None,
+                include_clap2_l=bool(args.include_clap2_l),
+                include_cf_enc=bool(args.include_cf_enc),
+                clap2_l_weight=float(args.clap2_l_weight),
+                cf_enc_weight=float(args.cf_enc_weight),
             )
             _atomic_write_json(json_path, report)
             gc.collect()
