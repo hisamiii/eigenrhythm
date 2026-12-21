@@ -226,6 +226,7 @@ def test_bug3_stage1_aug_no_post_ln_dc_shift_spectral_dynamics_mask_and_mono_dow
             p_mono_fold=0.0,
             p_stereo_jitter=0.0,
             p_noise=0.0,
+            p_10s_tile=0.0,
         )
     ).train()
     f_l, a_l, t_l, lm = aug_loud(f_ref, a_ref, {"valid_dynamics": torch.ones(2, dtype=torch.bool)})
@@ -312,15 +313,15 @@ def test_bug3_stage1_aug_no_post_ln_dc_shift_spectral_dynamics_mask_and_mono_dow
     assert bool(t_fe["valid_dynamics"].all().item())
     assert not bool(t_fe["valid_dynamics_spectral"].any().item())
 
-    # (c) Mono downmix aug (p=0.5 default, zeros side_mel, stereo_width, lr_balance, aux_stats[..., 3])
-    assert Stage1LoudnessEQAugConfig().p_mono_fold == 0.50
+    # (c) Mono downmix aug (Audit3 P1-2: p=0.35 default, zeros side_mel + aux_stats[..., 3], re-LayerNorms energy 228:240)
+    assert Stage1LoudnessEQAugConfig().p_mono_fold == 0.35
     assert CommercialMasteringAugConfig().p_mono_fold == 0.50
     mono_aug = Stage1LoudnessEQAugment(Stage1LoudnessEQAugConfig.mono_only(p_mono_fold=1.0)).train()
     f_m, a_m, t_m, lm_m = mono_aug(f_ref, a_ref, {"valid_dynamics": torch.ones(2, dtype=torch.bool)})
     assert not bool(lm_m.any().item())
     assert float(f_m[:, 96:144, :].abs().max().item()) == 0.0
-    assert float(f_m[:, 238, :].abs().max().item()) == 0.0
-    assert float(f_m[:, 239, :].abs().max().item()) == 0.0
+    assert float((f_m[:, 238, :] - f_m[:, 239, :]).abs().max().item()) < 1e-5
+    assert float(f_m[:, 228:240, :].mean(dim=1).abs().max().item()) < 1e-4
     assert float(a_m[:, :, 3].abs().max().item()) == 0.0
     assert t_m is not None and bool(t_m["valid_dynamics"].all().item()) and bool(t_m["valid_dynamics_spectral"].all().item())
 

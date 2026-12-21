@@ -219,6 +219,8 @@ def infer_model_head_set(
             heads.add("mert_emb")
         if bool(getattr(cfg, "with_acoustic_mrl_head", False)):
             heads.add("acoustic_mrl_emb")
+        if bool(getattr(cfg, "use_clap2_l_head", False)):
+            heads.add("clap2_l_emb")
     if with_teacher_heads:
         heads.add("teacher_heads")
     for h in extra_heads:

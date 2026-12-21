@@ -41,12 +41,14 @@ def build_multihead_teacher_embeddings(
     embeddings: np.ndarray | Mapping[str, np.ndarray],
     *,
     head_weights: Mapping[str, float] | None = None,
+    center_heads: bool = True,
     eps: float = 1e-8,
 ) -> np.ndarray:
     """Build unit-norm float32 catalog embeddings from a single matrix or multi-head dict.
 
-    When a mapping `{head_name: (N, D_h)}` is passed, each head is individually L2-normalized
-    before weighted concatenation and final L2-normalization so no head dominates by norm.
+    Audit3 P0-3: When `center_heads=True` (default) and `N >= 2`, centers each head by its
+    catalog mean and re-L2-normalizes before weighted concatenation so cone-collapsed heads
+    (e.g. `clap2`/`mert`) contribute balanced variance instead of being starved to `<0.5%`.
     """
     if isinstance(embeddings, Mapping):
         if not embeddings:
@@ -60,6 +62,9 @@ def build_multihead_teacher_embeddings(
             if w == 0.0:
                 continue
             normed = _normalize_rows_f32(embeddings[key], name=f"embeddings[{key!r}]", eps=eps)
+            if center_heads and int(normed.shape[0]) >= 2:
+                centered = normed - normed.mean(axis=0, keepdims=True)
+                normed = _normalize_rows_f32(centered, name=f"centered_embeddings[{key!r}]", eps=eps)
             if n_expected is None:
                 n_expected = int(normed.shape[0])
             elif int(normed.shape[0]) != n_expected:

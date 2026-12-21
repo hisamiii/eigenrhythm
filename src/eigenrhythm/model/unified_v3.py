@@ -81,15 +81,20 @@ def build_temporal_stats_embedding(
         fit_feats = feats[am]
         n_fit = int(fit_feats.shape[0])
         k_eff = min(int(k), feats.shape[1] - (1 if drop_pc1 else 0), max(n_fit - 2, 1))
-        xc = fit_feats.astype(np.float64) - fit_feats.astype(np.float64).mean(axis=0, keepdims=True)
-        mean_eig = float(np.mean(np.sum(xc * xc, axis=1)) / max(feats.shape[1], 1))
-        lam = max(float(eps_ratio) * mean_eig, 1e-6)
+        fit_f64 = fit_feats.astype(np.float64)
+        xc = fit_f64 - fit_f64.mean(axis=0, keepdims=True)
+        mean_eig = float(np.sum(xc * xc) / max((n_fit - 1) * feats.shape[1], 1))
+        lam = max(float(eps_ratio) * mean_eig, 1e-7)
         w = PCAWhitener.fit(fit_feats, k=k_eff, lam=lam, power=0.5, drop_pc1=drop_pc1, seed=seed)
         return w.transform(feats, l2_norm=True)
     k_eff = min(int(k), feats.shape[1], max(N - 2, 1))
     if drop_pc1:
-        # Use PCAWhitener with drop_pc1=True for loudness-bearing encoders (e.g., OMAR-RQ)
-        w = PCAWhitener.fit(feats, k=k_eff, lam=max(eps_ratio, 1e-3), power=0.5, drop_pc1=True, seed=seed)
+        # Audit3 P0-1: Scale `lam` by `mean_eig` (not absolute eps_ratio) for cone-scale invariance
+        f64 = feats.astype(np.float64)
+        xc = f64 - f64.mean(axis=0, keepdims=True)
+        mean_eig = float(np.sum(xc * xc) / max((N - 1) * feats.shape[1], 1))
+        lam = max(float(eps_ratio) * mean_eig, 1e-7)
+        w = PCAWhitener.fit(feats, k=k_eff, lam=lam, power=0.5, drop_pc1=True, seed=seed)
         return w.transform(feats, l2_norm=True)
     return pca_whiten_embeddings(feats, eps_ratio=eps_ratio, power=0.5, n_components=k_eff)
 

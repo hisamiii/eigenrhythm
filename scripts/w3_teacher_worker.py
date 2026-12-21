@@ -1095,17 +1095,24 @@ def extract_dynamics_and_gates(
     with torch.no_grad():
         dyn_t, stem_active_t = compute_chunk_dynamics(mix_t, stems_t)
         N, n24 = int(mix_t.shape[0]), int(mix_t.shape[1])
+        # Audit3 P0-5: Normalize mix + stems to shared chunk RMS (target 0.1, keeping true silence floor 1e-4)
+        # before computing continuous stem_active = clamp(rel / 0.35, 0, 1) -> zero r(mix_db) loudness leak!
+        chunk_rms = torch.sqrt(mix_t.pow(2).mean(dim=-1, keepdim=True) + 1e-12)  # (N, 1)
+        is_non_silent = (chunk_rms >= 1e-4).float()  # (N, 1)
+        rms_scale = (0.1 / chunk_rms.clamp_min(1e-4)) * is_non_silent  # (N, 1)
+        mix_norm = mix_t * rms_scale
+        stems_norm = stems_t * rms_scale.unsqueeze(-1)
+
         seg_len = max(1, n24 // int(temporal_k))
         stem_active_k_t = torch.zeros((N, int(temporal_k), 4), device=mix_t.device, dtype=torch.float32)
         for k_i in range(int(temporal_k)):
             s0 = k_i * seg_len
             s1 = n24 if k_i == int(temporal_k) - 1 else (k_i + 1) * seg_len
-            mix_rms_k = torch.sqrt(mix_t[:, s0:s1].pow(2).mean(dim=-1, keepdim=True) + 1e-12)
-            st_rms_k = torch.sqrt(stems_t[:, :, s0:s1].pow(2).mean(dim=-1) + 1e-12)
+            mix_rms_k = torch.sqrt(mix_norm[:, s0:s1].pow(2).mean(dim=-1, keepdim=True) + 1e-12)
+            st_rms_k = torch.sqrt(stems_norm[:, :, s0:s1].pow(2).mean(dim=-1) + 1e-12)
+            seg_non_silent = (mix_rms_k >= 1e-4).float()
             rel = st_rms_k / mix_rms_k.clamp_min(1e-4)
-            act = ((st_rms_k >= 0.012) & (rel >= 0.055)).float()
-            # Gate inactive segments strictly to 0.0 (avoid 0.11..0.50 residual targets on silent segments)
-            stem_active_k_t[:, k_i, :] = act * (0.5 + 0.5 * (rel / 0.25).clamp(0.0, 1.0)).clamp(0.0, 1.0)
+            stem_active_k_t[:, k_i, :] = (rel / 0.35).clamp(0.0, 1.0) * seg_non_silent
         stem_active_k_t = stem_active_k_t * stem_active_t.unsqueeze(1).float()
 
     dyn_16 = dyn_t.detach().float().cpu().numpy().astype(np.float32)

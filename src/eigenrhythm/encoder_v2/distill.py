@@ -1912,10 +1912,14 @@ class EncoderV2Stage1Loss(nn.Module):
             l_disp_clap2 = d_clap2
             l_disp = (d_compact + d_mulan + d_clap2 + d_mert) / 4.0
             total = total + self.dispersive_weight * l_disp
-            # Audit2 P0-2: Anti-cone mean-norm regularization on clap2_emb & mert_emb during Stage-1
-            mu_c2 = F.normalize(out["clap2_emb"].float(), dim=-1).mean(dim=0).pow(2).sum()
-            mu_me = F.normalize(out["mert_emb"].float(), dim=-1).mean(dim=0).pow(2).sum()
-            total = total + (0.5 * self.dispersive_weight) * (0.5 * (mu_c2 + mu_me))
+            # Audit3 P0-2: Explicit per-head mean-norm regularization on ALL serving heads during Stage-1
+            mu_terms = [
+                F.normalize(out[k].float(), dim=-1).mean(dim=0).pow(2).sum()
+                for k in ("mulan_emb", "clap2_emb", "mert_emb", "clap2_l_emb")
+                if k in out
+            ]
+            if mu_terms:
+                total = total + (0.5 * self.dispersive_weight) * (sum(mu_terms) / float(len(mu_terms)))
         elif B >= 4 and (self.mulan_dispersive_weight > 0.0 or self.clap2_dispersive_weight > 0.0):
             if self.mulan_dispersive_weight > 0.0:
                 l_disp_mulan = dispersive_loss(out["mulan_emb"], temperature=temp, same_track_mask=same_track_mask)
@@ -2731,14 +2735,23 @@ class EncoderV2Stage2Loss(nn.Module):
     ) -> tuple[torch.Tensor, dict[str, float]]:
         # Compute FALCON false-negative similarity from frozen Stage-1 anchor when available,
         # else directly from detached Stage-1 acoustic embeddings (legacy frozen-trunk parity).
+        # Audit3 P0-3: Center (subtract batch mean) and re-L2-normalize each acoustic head BEFORE
+        # computing `audio_sim` (and include `clap2_l_emb` when present) so cone-collapsed heads
+        # cannot break FALCON (`99.98%` downweight) or incentivize `cf_emb` cone collapse (349x)!
         src_a = anchor_a if (anchor_a is not None and anchor_b is not None) else out_a
         src_b = anchor_b if (anchor_a is not None and anchor_b is not None) else out_b
         with torch.amp.autocast(device_type=_amp_dev_type(out_a["cf_emb"]), enabled=False):
             sim_parts: list[torch.Tensor] = []
-            for key in ("mulan_emb", "clap2_emb", "mert_emb"):
+            for key in ("mulan_emb", "clap2_emb", "mert_emb", "clap2_l_emb"):
                 if key in src_a and key in src_b:
-                    za = F.normalize(src_a[key].detach().float(), dim=-1)
-                    zb = F.normalize(src_b[key].detach().float(), dim=-1)
+                    za_u = F.normalize(src_a[key].detach().float(), dim=-1)
+                    zb_u = F.normalize(src_b[key].detach().float(), dim=-1)
+                    if int(za_u.shape[0]) >= 2:
+                        mu_ab = 0.5 * (za_u.mean(dim=0, keepdim=True) + zb_u.mean(dim=0, keepdim=True))
+                        za = F.normalize(za_u - mu_ab, dim=-1, eps=1e-6)
+                        zb = F.normalize(zb_u - mu_ab, dim=-1, eps=1e-6)
+                    else:
+                        za, zb = za_u, zb_u
                     sim_parts.append((za @ zb.T).detach())
             audio_sim = (sum(sim_parts) / float(len(sim_parts))).detach() if sim_parts else None
 
@@ -2934,18 +2947,20 @@ class Stage1LoudnessEQAugConfig:
     p_eq_tilt: float = 0.45
     eq_tilt_db: tuple[float, float] = (-2.5, 2.5)
     p_stereo_jitter: float = 0.40
-    p_mono_fold: float = 0.50
+    p_mono_fold: float = 0.35
+    p_10s_tile: float = 0.20
     p_noise: float = 0.20
     noise_std: float = 0.025
 
     @classmethod
-    def mono_only(cls, p_mono_fold: float = 0.50) -> Stage1LoudnessEQAugConfig:
+    def mono_only(cls, p_mono_fold: float = 0.35) -> Stage1LoudnessEQAugConfig:
         """Parity-safe mono downmix aug only (active in Stage-1 tail without loudness/EQ distortion)."""
         return cls(
             p_loudness=0.0,
             p_eq_tilt=0.0,
             p_stereo_jitter=0.0,
             p_mono_fold=float(p_mono_fold),
+            p_10s_tile=0.0,
             p_noise=0.0,
         )
 
@@ -3081,6 +3096,22 @@ class Stage1LoudnessEQAugment(nn.Module):
             if crest_delta is not None:
                 f_e1 = f_e1 + crest_delta.to(dtype=f_dt).view(B, 1, 1)
 
+            # Audit3 P1-2: Re-apply per-frame LayerNorm across energy channels (228:240) after mono-fold/stereo jitter
+            # so mono-folded tracks preserve exact LayerNorm invariants (mean=0, std=1) matching real mono!
+            if stereo_w is not None:
+                f_eng_all = torch.cat([f_e0, f_e1, f_e2, f_band, f_e7, f_e89], dim=1)  # (B, 12, T)
+                eng_active = (f_eng_all.abs().amax(dim=1, keepdim=True) > 1e-6).to(dtype=f_dt)
+                f_eng_ln = F.layer_norm(f_eng_all.transpose(1, 2), (12,), eps=1e-5).transpose(1, 2) * eng_active
+                f_eng_out = torch.where(stereo_w.view(B, 1, 1) != 1.0, f_eng_ln, f_eng_all)
+                f_e0, f_e1, f_e2, f_band, f_e7, f_e89 = (
+                    f_eng_out[:, 0:3, :],
+                    f_eng_out[:, 3:4, :],
+                    f_eng_out[:, 4:5, :],
+                    f_eng_out[:, 5:9, :],
+                    f_eng_out[:, 9:10, :],
+                    f_eng_out[:, 10:12, :],
+                )
+
             if n_scale is not None:
                 ns = n_scale.to(dtype=f_dt)
                 noise = torch.randn((B, 228, T_len), generator=generator, device=gen_dev, dtype=f_dt)
@@ -3091,6 +3122,12 @@ class Stage1LoudnessEQAugment(nn.Module):
                 f_cqt = f_cqt + noise[:, 144:228, :] * ns
 
             f_out = torch.cat([f_mid, f_side, f_cqt, f_e0, f_e1, f_e2, f_band, f_e7, f_e89], dim=1)
+            # Audit3 P1-2: Optional 10s-tiled-to-15s augmentation (matches ug1k 10s mono eval domain!)
+            if float(getattr(c, "p_10s_tile", 0.0)) > 0.0 and T_len >= 6:
+                t10 = max(1, (2 * T_len) // 3)
+                tile_mask = (_rand_b() < float(c.p_10s_tile)).view(B, 1, 1)
+                f_tiled = torch.cat([f_out[:, :, :t10], f_out[:, :, : T_len - t10]], dim=2)
+                f_out = torch.where(tile_mask, f_tiled, f_out)
         else:
             f_out_f = feats.float().clone()
             side_active = (f_out_f[:, 96:144, :].abs().amax(dim=(1, 2)) > 1e-6).float().view(B, 1, 1) if C >= 144 else None
@@ -6448,11 +6485,19 @@ def load_v2_checkpoint(
         if not reconstructed_cfg.with_teacher_heads:
             state = {k: v for k, v in state.items() if not k.startswith(drop_prefixes)}
         else:
-            # Audit2 P0-2: Backwards-compatible load of legacy ckpts that had bias=True on teacher projs
+            # Audit2+Audit3 P0-2: Backwards-compatible load of legacy ckpts that had bias=True on teacher projs
             target_sd_rec = raw_model.state_dict()
-            for legacy_bk in ("mert_ep_alf_proj.1.bias", "clap2_mid_proj.1.bias"):
-                if legacy_bk in state and legacy_bk not in target_sd_rec:
-                    state = {k: v for k, v in state.items() if k != legacy_bk}
+            state = {
+                k: v
+                for k, v in state.items()
+                if not (
+                    k not in target_sd_rec
+                    and (
+                        k in ("mert_ep_alf_proj.1.bias", "clap2_mid_proj.1.bias")
+                        or (k.startswith("teacher_proj.stream_projs.") and k.endswith(".1.bias"))
+                    )
+                )
+            }
         raw_model.load_state_dict(state, strict=True)
         if isinstance(map_location, torch.device) or (
             isinstance(map_location, str) and map_location.strip().lower() != "cpu"
@@ -6468,11 +6513,19 @@ def load_v2_checkpoint(
         if (not model_has_teachers) or (with_teacher_heads is False):
             state = {k: v for k, v in state.items() if not k.startswith(drop_prefixes)}
         else:
-            # Audit2 P0-2: Backwards-compatible load of legacy ckpts that had bias=True on teacher projs
+            # Audit2+Audit3 P0-2: Backwards-compatible load of legacy ckpts that had bias=True on teacher projs
             target_sd_ex = raw_model.state_dict()
-            for legacy_bk in ("mert_ep_alf_proj.1.bias", "clap2_mid_proj.1.bias"):
-                if legacy_bk in state and legacy_bk not in target_sd_ex:
-                    state = {k: v for k, v in state.items() if k != legacy_bk}
+            state = {
+                k: v
+                for k, v in state.items()
+                if not (
+                    k not in target_sd_ex
+                    and (
+                        k in ("mert_ep_alf_proj.1.bias", "clap2_mid_proj.1.bias")
+                        or (k.startswith("teacher_proj.stream_projs.") and k.endswith(".1.bias"))
+                    )
+                )
+            }
         if allow_cf_branch_reinit:
             # Check if any `cf_branch.*` key/shape differs from target model; if so, reinit ONLY `cf_branch.*`
             # while enforcing strict 100% match on every Stage-1 acoustic trunk/head key!

@@ -364,6 +364,15 @@ class StereoMultiResFrontend(nn.Module):
         mid_mel_n = F.layer_norm(mid_mel, (self.n_mels_mid,), eps=1e-5)
         cqt_log_n = F.layer_norm(cqt_log, (self.n_cqt_bins,), eps=1e-5)
         energy_n = F.layer_norm(energy_feats, (self.n_energy_feats,), eps=1e-5)
+        # Audit3 P1-2: Silence-gate energy_n (`rms > 1e-5`) so digital silence produces 0.0 (not L2=3.4641 spike!)
+        t_use_sil = n_frames * self.hop_length
+        raw_rms_exact = torch.sqrt(
+            F.avg_pool1d(raw_mid[:, :t_use_sil].pow(2).unsqueeze(1), kernel_size=self.hop_length, stride=self.hop_length)
+            .squeeze(1)
+            .clamp_min(0.0)
+        )
+        sil_gate = (raw_rms_exact > 1e-5).to(dtype=energy_n.dtype).unsqueeze(-1)
+        energy_n = energy_n * sil_gate
         # Smoothly zero-gate side_mel when frame is mono (stereo_width -> 0)
         side_gate = torch.clamp(aux_stats[:, :, 3:4] / 0.01, 0.0, 1.0)
         side_mel_n = F.layer_norm(side_mel, (self.n_mels_side,), eps=1e-5) * side_gate
@@ -580,7 +589,10 @@ def extract_stft_features_numpy(
     # Independent per-block standardization + smooth mono zero-gating of side_mel (exact PyTorch match)
     mid_mel_n = _ln_last(mid_mel)
     cqt_log_n = _ln_last(cqt_log)
-    energy_n = _ln_last(energy_feats)
+    raw_blk_sil = raw_mid[:, :t_use].reshape(B, n_frames, hop_length)
+    raw_rms_exact = np.sqrt(np.maximum(np.mean(raw_blk_sil * raw_blk_sil, axis=-1), 0.0))
+    sil_gate = (raw_rms_exact > 1e-5).astype(np.float32)[..., None]
+    energy_n = _ln_last(energy_feats) * sil_gate
     side_gate = np.clip(stereo_width[..., None] / 0.01, 0.0, 1.0).astype(np.float32)
     side_mel_n = _ln_last(side_mel) * side_gate
     cat = np.concatenate([mid_mel_n, side_mel_n, cqt_log_n, energy_n], axis=-1).astype(np.float32)

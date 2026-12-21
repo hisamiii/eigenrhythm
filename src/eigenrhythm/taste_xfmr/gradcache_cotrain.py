@@ -1953,6 +1953,8 @@ def stage1_anchor_loss(
     total_valid_count: torch.Tensor,
     include_cf: bool = False,
     global_head_dims: Sequence[int] | None = None,
+    center_batch: bool = False,
+    head_means: Mapping[str, torch.Tensor] | None = None,
 ) -> torch.Tensor:
     """Micro-batch-invariant Stage-1 acoustic anchor loss strictly zeroed on padded slots.
 
@@ -1964,15 +1966,43 @@ def stage1_anchor_loss(
     `include_cf=False` (only `cf_emb` is gated on `include_cf`). When `global_head_dims`
     is provided, each sub-head slice inside `global_acoustic` receives its own cosine
     anchor term rather than a single concatenated cosine.
+
+    Audit3 P0-2: When `center_batch=True` or `head_means` is supplied, centers both `z`
+    and `z_ref` (by valid batch mean or running/catalog mean) and re-L2-normalizes before
+    cosine comparison so Stage-2 anchoring never locks in a collapsed Stage-1 cone!
     """
     m = valid_mask_mb.to(device=total_valid_count.device, dtype=torch.float32)
     denom = total_valid_count.to(dtype=torch.float32).clamp(min=1.0)
     per_track = torch.zeros_like(m)
     n_terms = 0
+    m_sum = m.sum()
+
+    def _maybe_center(
+        z_in: torch.Tensor, zr_in: torch.Tensor, key: str
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if head_means is not None and key in head_means:
+            mu = head_means[key].to(device=z_in.device, dtype=torch.float32)
+            z_u = F.normalize(z_in, dim=-1, eps=1e-6) - mu
+            zr_u = F.normalize(zr_in, dim=-1, eps=1e-6) - mu
+            return F.normalize(z_u, dim=-1, eps=1e-6), F.normalize(zr_u, dim=-1, eps=1e-6)
+        if center_batch and int(z_in.shape[0]) >= 2:
+            w = m.to(device=z_in.device, dtype=torch.float32)
+            while w.ndim < z_in.ndim:
+                w = w.unsqueeze(-1)
+            w_den = m_sum.clamp(min=1.0)
+            z_u = F.normalize(z_in, dim=-1, eps=1e-6)
+            zr_u = F.normalize(zr_in, dim=-1, eps=1e-6)
+            mu_z = (z_u * w).sum(dim=0, keepdim=True) / w_den
+            mu_zr = (zr_u * w).sum(dim=0, keepdim=True) / w_den
+            return F.normalize(z_u - mu_z, dim=-1, eps=1e-6), F.normalize(zr_u - mu_zr, dim=-1, eps=1e-6)
+        return z_in, zr_in
 
     if "stream_compact" in z_mb and "stream_compact" in z_ref_mb:
-        z = F.normalize(z_mb["stream_compact"].float(), dim=-1)
-        zr = F.normalize(z_ref_mb["stream_compact"].detach().float(), dim=-1)
+        z, zr = _maybe_center(
+            F.normalize(z_mb["stream_compact"].float(), dim=-1),
+            F.normalize(z_ref_mb["stream_compact"].detach().float(), dim=-1),
+            "stream_compact",
+        )
         per_track = per_track + (1.0 - (z * zr).sum(dim=-1)).mean(dim=(-2, -1))
         n_terms += 1
 
@@ -1990,25 +2020,31 @@ def stage1_anchor_loss(
                     f"global_acoustic shape mismatch: z={tuple(z.shape)} vs z_ref={tuple(zr.shape)}"
                 )
             off = 0
-            for d in dims:
-                zh = z[..., off : off + d]
-                zrh = zr[..., off : off + d]
+            for hi, d in enumerate(dims):
+                zh, zrh = _maybe_center(z[..., off : off + d], zr[..., off : off + d], f"global_head_{hi}")
                 per_track = per_track + (1.0 - F.cosine_similarity(zh, zrh, dim=-1, eps=1e-6))
                 n_terms += 1
                 off += d
         else:
-            per_track = per_track + (1.0 - F.cosine_similarity(z, zr, dim=-1, eps=1e-6))
+            zc, zrc = _maybe_center(z, zr, "global_acoustic")
+            per_track = per_track + (1.0 - F.cosine_similarity(zc, zrc, dim=-1, eps=1e-6))
             n_terms += 1
 
     if "acoustic_mrl_emb" in z_mb and "acoustic_mrl_emb" in z_ref_mb:
-        z = F.normalize(z_mb["acoustic_mrl_emb"].float(), dim=-1)
-        zr = F.normalize(z_ref_mb["acoustic_mrl_emb"].detach().float(), dim=-1)
+        z, zr = _maybe_center(
+            F.normalize(z_mb["acoustic_mrl_emb"].float(), dim=-1),
+            F.normalize(z_ref_mb["acoustic_mrl_emb"].detach().float(), dim=-1),
+            "acoustic_mrl_emb",
+        )
         per_track = per_track + (1.0 - (z * zr).sum(dim=-1))
         n_terms += 1
 
     if "clap2_l_emb" in z_mb and "clap2_l_emb" in z_ref_mb:
-        z = F.normalize(z_mb["clap2_l_emb"].float(), dim=-1)
-        zr = F.normalize(z_ref_mb["clap2_l_emb"].detach().float(), dim=-1)
+        z, zr = _maybe_center(
+            F.normalize(z_mb["clap2_l_emb"].float(), dim=-1),
+            F.normalize(z_ref_mb["clap2_l_emb"].detach().float(), dim=-1),
+            "clap2_l_emb",
+        )
         per_track = per_track + (1.0 - (z * zr).sum(dim=-1))
         n_terms += 1
 

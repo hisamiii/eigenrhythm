@@ -2346,20 +2346,31 @@ class PairedChunkStage1BatchSampler:
         with self._state_lock:
             active_ver, active_gids, active_map = self._resolve_active()
             gids = self._draw_group_ids(active_ver, active_gids)
+            # Audit3 P0-4: Never silently emit duplicate (p0, p0) pairs on 1-chunk shards
+            # (which sets pair_valid=ALL FALSE and wastes 50% of batch compute!).
+            multi_gids = [
+                g for g in active_gids
+                if len(active_map[g] if active_map is not None else self._group_positions[g]) >= 2
+            ]
+            if not multi_gids:
+                raise RuntimeError(
+                    "Fail-closed Audit3 P0-4: PairedChunkStage1BatchSampler found 0 multi-chunk tracks "
+                    "(all shards have only 1 chunk/track, which would emit 100% duplicate (p0, p0) pairs "
+                    "and waste 50% of batch compute with pair_valid=ALL FALSE)."
+                )
             batch: list[int] = []
             for gid in gids:
                 pos_list = active_map[gid] if active_map is not None else self._group_positions[gid]
-                if len(pos_list) >= 2:
-                    i_a = int(self._rng.integers(0, len(pos_list)))
-                    i_b = int(self._rng.integers(0, len(pos_list) - 1))
-                    if i_b >= i_a:
-                        i_b += 1
-                    batch.append(int(pos_list[i_a]))
-                    batch.append(int(pos_list[i_b]))
-                else:
-                    p0 = int(pos_list[0])
-                    batch.append(p0)
-                    batch.append(p0)
+                if len(pos_list) < 2:
+                    # Skip 1-chunk singleton instead of duplicating (p0, p0); draw a true multi-chunk track
+                    gid_alt = multi_gids[int(self._rng.integers(0, len(multi_gids)))]
+                    pos_list = active_map[gid_alt] if active_map is not None else self._group_positions[gid_alt]
+                i_a = int(self._rng.integers(0, len(pos_list)))
+                i_b = int(self._rng.integers(0, len(pos_list) - 1))
+                if i_b >= i_a:
+                    i_b += 1
+                batch.append(int(pos_list[i_a]))
+                batch.append(int(pos_list[i_b]))
             return batch
 
     def snapshot_lightweight(self) -> dict[str, Any]:

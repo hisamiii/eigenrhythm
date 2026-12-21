@@ -545,7 +545,7 @@ class TeacherDistillProjector(nn.Module):
         self.n_groups = n_groups
         self.teacher_dim = teacher_dim
         self.stream_projs = nn.ModuleList([
-            nn.Sequential(RMSNorm(compact_dim), nn.Linear(compact_dim, teacher_dim))
+            nn.Sequential(RMSNorm(compact_dim), nn.Linear(compact_dim, teacher_dim, bias=False))
             for _ in range(n_streams)
         ])
         self.group_projs = nn.ModuleList([

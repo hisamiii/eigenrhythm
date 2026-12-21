@@ -192,10 +192,21 @@ def compute_chunk_dynamics(
         ],
         dim=-1,
     )
-    stem_active = (stem_rms >= abs_rms_thresh) & (stem_rms >= rel_rms_thresh * (mix_rms.unsqueeze(-1) + eps))
+    # Audit3 P0-5: RMS-normalize mix + stems to shared chunk RMS (target 0.1) before stem_active
+    # thresholding so quiet acoustic masters (< -22 dBFS) never lose active stems (zero r(mix_db) leak!).
+    # Floor at 1e-3 (-60 dBFS, safely above sqrt(eps)=1e-4) so pure digital silence stays all-False.
+    silence_floor = 1e-3
+    is_non_silent = (mix_rms >= silence_floor) | (stem_rms.amax(dim=-1) >= silence_floor)
+    norm_scale = (0.1 / mix_rms.clamp_min(silence_floor)) * is_non_silent.float()
+    stem_rms_norm = stem_rms * norm_scale.unsqueeze(-1)
+    mix_rms_norm = mix_rms * norm_scale
+    stem_active = (
+        is_non_silent.unsqueeze(-1)
+        & (stem_rms_norm >= abs_rms_thresh * 0.1)
+        & (stem_rms_norm >= rel_rms_thresh * (mix_rms_norm.unsqueeze(-1) + eps))
+    )
     # Safety: if a NON-SILENT chunk somehow had all stems masked, keep the loudest stem active;
     # pure silence must stay all-False so silence never marks drums=True.
-    is_non_silent = (mix_rms >= abs_rms_thresh) | (stem_rms.amax(dim=-1) >= abs_rms_thresh)
     none_active = (~stem_active.any(dim=-1)) & is_non_silent
     if none_active.any():
         loudest = stem_rms.argmax(dim=-1)

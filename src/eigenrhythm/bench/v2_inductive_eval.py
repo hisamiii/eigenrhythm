@@ -125,10 +125,15 @@ def fit_whiten_allow_only(
     n_fit, d = fit_rows.shape
     k_eff = min(int(k), d - (1 if drop_pc1 else 0), max(n_fit - 2, 1))
     k_eff = max(1, k_eff)
+    # Audit3 P0-1: Scale `lam` by `mean_eig` on the fit split (cone-scale invariant, zero leakage).
+    fit_f64 = fit_rows.astype(np.float64)
+    xc = fit_f64 - fit_f64.mean(axis=0, keepdims=True)
+    mean_eig = float(np.sum(xc * xc) / max((n_fit - 1) * d, 1))
+    lam_eff = max(float(eps_ratio) * mean_eig, 1e-7)
     w = PCAWhitener.fit(
         fit_rows,
         k=k_eff,
-        lam=max(float(eps_ratio), 1e-4),
+        lam=lam_eff,
         power=float(power),
         drop_pc1=bool(drop_pc1),
         seed=int(seed),
@@ -280,9 +285,11 @@ def build_rich_encoder_views(
     whiteners["omar_w"] = w_om
 
     # Active-masked 4-stem fusion + K=6 sub-token temporal stats
+    # Audit3 P1-3: Floor denominator at 1.0 (not 1e-3) so inactive stems smoothly decay to 0.0
+    # instead of re-amplifying hallucinated vocals on instrumental tracks.
     sa_w = np.clip(sa3, 0.0, 1.0)[..., None]  # (N, 3, 4, 1)
     st_num = (st3 * sa_w).sum(axis=1)
-    st_den = np.maximum(sa_w.sum(axis=1), 1e-3)
+    st_den = np.maximum(sa_w.sum(axis=1), 1.0)
     st_active_mean = (st_num / st_den).reshape(n_tracks, -1)
     if st_k_std is not None:
         st_std_flat = st_k_std.mean(axis=1).reshape(n_tracks, -1)
