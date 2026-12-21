@@ -313,9 +313,9 @@ def test_shard_parity_with_shards_4096_v2_loader(tmp_path: Path) -> None:
     item_idx = np.array([1, 2, 1, 3, 1, 10, 11, 12, 13], dtype=np.int32)
     artist_id = np.array([1, 2, 1, 3, 1, 10, 11, 12, 13], dtype=np.int32)
     timestamp = np.array(
-        [1000, 1020, 90000, 90200, 180000, 2000, 2030, 2500, 5000], dtype=np.int64
+        [1000, 1200, 90000, 90200, 180000, 2000, 2030, 2500, 5000], dtype=np.int64
     )
-    delta_prev_sec = np.array([0, 20, 88980, 200, 89800, 0, 30, 470, 2500], dtype=np.float32)
+    delta_prev_sec = np.array([0, 200, 88800, 200, 89800, 0, 30, 470, 2500], dtype=np.float32)
     session_boundary = np.array([1, 0, 1, 0, 1, 1, 0, 0, 1], dtype=np.uint8)
     completion = np.full(9, 0.7598, dtype=np.float16)
     source_id = np.array([SOURCE_LB, SOURCE_LB, SOURCE_MLHD, SOURCE_MLHD, SOURCE_MLHD, SOURCE_LB, SOURCE_LB, SOURCE_LB, SOURCE_LB], dtype=np.uint8)
@@ -624,8 +624,8 @@ def test_fast_zstd_and_chunked_streaming_merge(tmp_path: Path) -> None:
         u_hash=[b"\x01" * 12],
         item_chunks=[np.array([1, 2, 1, 1], dtype=np.int32)],
         art_chunks=[np.array([1, 2, 1, 1], dtype=np.int32)],
-        ts_chunks=[np.array([1000, 1020, 90000, 180000], dtype=np.int64)],
-        dp_chunks=[np.array([0, 20, 88980, 90000], dtype=np.float32)],
+        ts_chunks=[np.array([1000, 1200, 90000, 180000], dtype=np.int64)],
+        dp_chunks=[np.array([0, 200, 88800, 90000], dtype=np.float32)],
         sb_chunks=[np.array([1, 0, 1, 1], dtype=np.uint8)],
         comp_chunks=[np.full(4, 0.7598, dtype=np.float16)],
         src_chunks=[np.full(4, SOURCE_LB, dtype=np.uint8)],
