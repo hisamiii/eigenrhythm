@@ -1286,6 +1286,7 @@ def run_cotrain(args: argparse.Namespace) -> dict[str, Any]:
             est_n_candidates=int(args.n_candidates),
         )
 
+        n_f_est = int(frontend_store.n_frames)
         vram_est = estimate_gradcache_peak_vram_gib(
             trainer.audio_encoder,
             trainer.taste_model,
@@ -1298,12 +1299,12 @@ def run_cotrain(args: argparse.Namespace) -> dict[str, Any]:
             use_bf16=bool(eff_bf16),
             has_ref_encoder=(ref_encoder is not None),
             n_channels=int(frontend_store.n_channels),
-            n_frames=int(frontend_store.n_frames),
+            n_frames=n_f_est,
             aux_dim=int(frontend_store.aux_dim),
             use_u8_frontend=bool(frontend_store.use_u8),
             cache_frozen_prefix=bool(trainer.use_frozen_prefix_cache),
             guard_deferred_prealloc=bool(cotrain_cfg.guard_deferred_prealloc),
-            seq_len=max(1, int(frontend_store.n_frames) // 6),
+            seq_len=(max(1, n_f_est // 6) if n_f_est > 512 else max(1, n_f_est)),
         )
         hf_push_enabled = (not bool(args.no_hf_push)) and bool(args.hf_repo and args.hf_ckpt_prefix)
         log.info(

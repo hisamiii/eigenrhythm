@@ -2872,7 +2872,8 @@ class GradCacheCoTrainer:
             self.use_frozen_prefix_cache = True
         else:  # "auto"
             if can_pref and self.device.type == "cuda" and torch.cuda.is_available():
-                seq_len_est = max(1, int(getattr(self.frontend_store, "n_frames", 1440)) // 6)
+                n_f_est = int(getattr(self.frontend_store, "n_frames", 1440))
+                seq_len_est = max(1, n_f_est // 6) if n_f_est > 512 else max(1, n_f_est)
                 vram_with_pref = estimate_gradcache_peak_vram_gib(
                     self.audio_encoder,
                     self.taste_model,
