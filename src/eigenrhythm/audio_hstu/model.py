@@ -282,6 +282,98 @@ def compute_static_top5_csls_hubness(
     raise ValueError(f"cand_aspects must be 3D or 4D, got shape {tuple(cand_aspects.shape)}")
 
 
+def _safe_pearson_corr(x: torch.Tensor, y: torch.Tensor) -> float:
+    """Finite-only Pearson correlation returning 0.0 when fewer than 2 points or zero/ULP-level variance."""
+    if x.numel() < 2 or y.numel() < 2 or x.shape != y.shape:
+        return 0.0
+    xc = x - x.mean()
+    yc = y - y.mean()
+    n = float(x.numel())
+    vx = (xc * xc).sum()
+    vy = (yc * yc).sum()
+    # Guard against amplifying fp32 L2-normalization rounding noise (~1e-7) into spurious correlation
+    x_scale = float(x.abs().mean().item())
+    y_scale = float(y.abs().mean().item())
+    if float(torch.sqrt(vx / n).item()) <= 1e-5 * max(x_scale, 1.0):
+        return 0.0
+    if float(torch.sqrt(vy / n).item()) <= 1e-5 * max(y_scale, 1.0):
+        return 0.0
+    denom = torch.sqrt(vx * vy)
+    if not torch.isfinite(denom) or float(denom.item()) <= 1e-12:
+        return 0.0
+    r = (xc * yc).sum() / denom
+    if not torch.isfinite(r):
+        return 0.0
+    return float(r.clamp(-1.0, 1.0).item())
+
+
+@torch.no_grad()
+def compute_emb_norm_vs_playcount_corr(
+    embeddings: torch.Tensor,
+    play_counts: torch.Tensor,
+    *,
+    valid_mask: torch.Tensor | None = None,
+) -> dict[str, Any]:
+    """Lightweight diagnostic (`arXiv:2611.03456`) measuring embedding L2 norm vs item play count.
+
+    Detects orthogonal norm growth (frequency-correlated norm inflation) that can bias dot-product
+    retrieval toward popular head items. Accepts `(N, D)` or multi-aspect `(N, M, Da)` tensors.
+    Fail-closed on non-finite values, empty masks, or zero-variance inputs (returns `0.0`).
+    """
+    if embeddings.ndim not in (2, 3):
+        raise ValueError(f"Expected embeddings of shape (N, D) or (N, M, Da), got {tuple(embeddings.shape)}")
+    n = int(embeddings.shape[0])
+    pc = play_counts.detach().to(device="cpu", dtype=torch.float32).reshape(-1)
+    if int(pc.shape[0]) != n:
+        raise ValueError(f"play_counts length {int(pc.shape[0])} does not match embeddings N={n}")
+    emb = embeddings.detach().to(device="cpu", dtype=torch.float32)
+
+    if emb.ndim == 3:
+        per_aspect_norms = emb.norm(dim=-1)  # (N, M)
+        overall_norm = emb.reshape(n, -1).norm(dim=-1)  # (N,)
+        finite_emb = torch.isfinite(per_aspect_norms).all(dim=-1) & torch.isfinite(overall_norm)
+    else:
+        per_aspect_norms = None
+        overall_norm = emb.norm(dim=-1)
+        finite_emb = torch.isfinite(overall_norm)
+
+    vm = torch.ones((n,), dtype=torch.bool) if valid_mask is None else valid_mask.detach().to(device="cpu", dtype=torch.bool).reshape(-1)
+    if int(vm.shape[0]) != n:
+        raise ValueError(f"valid_mask length {int(vm.shape[0])} does not match embeddings N={n}")
+    ok = vm & finite_emb & torch.isfinite(pc) & (pc >= 0.0)
+    n_valid = int(ok.sum().item())
+    if n_valid < 2:
+        out: dict[str, Any] = {
+            "n_valid": n_valid,
+            "corr_log_playcount": 0.0,
+            "corr_raw_playcount": 0.0,
+            "norm_mean": float(overall_norm[ok].mean().item()) if n_valid == 1 else 0.0,
+            "norm_std": 0.0,
+        }
+        if per_aspect_norms is not None:
+            m = int(per_aspect_norms.shape[1])
+            out["per_aspect_corr_log_playcount"] = [0.0] * m
+            out["max_abs_aspect_corr_log_playcount"] = 0.0
+        return out
+
+    norms_ok = overall_norm[ok]
+    pc_ok = pc[ok]
+    log_pc_ok = torch.log1p(pc_ok)
+    out = {
+        "n_valid": n_valid,
+        "corr_log_playcount": _safe_pearson_corr(norms_ok, log_pc_ok),
+        "corr_raw_playcount": _safe_pearson_corr(norms_ok, pc_ok),
+        "norm_mean": float(norms_ok.mean().item()),
+        "norm_std": float(norms_ok.std(unbiased=False).item()),
+    }
+    if per_aspect_norms is not None:
+        m = int(per_aspect_norms.shape[1])
+        pa_corrs = [_safe_pearson_corr(per_aspect_norms[ok, a], log_pc_ok) for a in range(m)]
+        out["per_aspect_corr_log_playcount"] = pa_corrs
+        out["max_abs_aspect_corr_log_playcount"] = max((abs(c) for c in pa_corrs), default=0.0)
+    return out
+
+
 class HSTUBlock(nn.Module):
     """Pointwise-gated Hierarchical Sequential Transduction Unit (`Zhai et al., ICML 2024`).
 

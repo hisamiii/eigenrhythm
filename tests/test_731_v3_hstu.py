@@ -2366,3 +2366,304 @@ def test_audit3_resume_and_phase1_to_phase2_w_item_fold_and_fail_closed_load(tmp
     # Verify CLI wires --resume, --init-hstu-ckpt, --init-encoder-ckpt cleanly
     ns = t731.parse_args(["--resume", "r.pt", "--init-hstu-ckpt", "h.pt", "--init-encoder-ckpt", "e.pt"])
     assert ns.resume == "r.pt" and ns.init_hstu_ckpt == "h.pt" and ns.init_encoder_ckpt == "e.pt"
+
+
+def test_corrected_logq_arxiv_2507_09331_exact_numerics_and_grads() -> None:
+    """Opt-in `corrected_logq` (arXiv:2507.09331) excludes deterministic positive from Q and keeps default unchanged."""
+    import torch.nn.functional as F
+    import train_731_v6e1 as t731
+
+    # Default flag stays False
+    assert AudioHSTULossConfig().corrected_logq is False
+    assert t731.Train731Config().corrected_logq is False
+    assert t731.parse_args([]).corrected_logq is False
+    assert t731.parse_args(["--corrected-logq"]).corrected_logq is True
+
+    # 1. Uniform Q over full catalog recovers exact unweighted full softmax (loss + gradients)
+    torch.manual_seed(2025)
+    B, C = 4, 12
+    logits = torch.randn(B, C, requires_grad=True)
+    pos_mask = torch.zeros(B, C, dtype=torch.bool)
+    pos_idx = torch.tensor([0, 3, 7, 11])
+    pos_mask[torch.arange(B), pos_idx] = True
+    log_q_unif = torch.full((C,), -math.log(C), dtype=torch.float32)
+
+    cfg_corr = AudioHSTULossConfig(
+        infonce_weight=1.0,
+        proto_balance_weight=0.0,
+        listnet_weight=0.0,
+        oad_margin_weight=0.0,
+        skip_veto_weight=0.0,
+        label_smoothing=0.0,
+        corrected_logq=True,
+    )
+    loss_corr = AudioHSTULoss(cfg_corr)(logits, pos_mask, log_q_cand=log_q_unif).infonce
+    grad_corr = torch.autograd.grad(loss_corr, logits, retain_graph=True)[0]
+
+    loss_ref = F.cross_entropy(logits, pos_idx)
+    grad_ref = torch.autograd.grad(loss_ref, logits)[0]
+    assert torch.allclose(loss_corr, loss_ref, atol=1e-6), f"Uniform Q mismatch: {loss_corr} vs {loss_ref}"
+    assert torch.allclose(grad_corr, grad_ref, atol=1e-6), f"Uniform Q grad mismatch: {(grad_corr - grad_ref).abs().max()}"
+
+    # 2. Non-uniform Q exact gradient equivalence with uncertainty-weighted formulation:
+    #    w_up = sg(1 - P_hat(p|u)) * grad(-s_p + log Z_hat_neg)
+    counts = torch.tensor([1.0, 2.0, 5.0, 10.0, 50.0, 200.0, 1000.0, 3.0, 7.0, 25.0, 80.0, 500.0])
+    log_q_nu = torch.log(counts / counts.sum())
+    logits_nu = torch.randn(B, C, requires_grad=True)
+    loss_nu = AudioHSTULoss(cfg_corr)(logits_nu, pos_mask, log_q_cand=log_q_nu).infonce
+    grad_nu = torch.autograd.grad(loss_nu, logits_nu)[0]
+
+    logits_sg = logits_nu.detach().clone().requires_grad_(True)
+    q_pos = (torch.exp(log_q_nu).unsqueeze(0) * pos_mask.float()).sum(dim=-1, keepdim=True)
+    log_q_prime = log_q_nu.unsqueeze(0) - torch.log1p(-q_pos)
+    neg_mask = ~pos_mask
+    k_neg = neg_mask.float().sum(dim=-1, keepdim=True)
+    z_neg_terms = (logits_sg - log_q_prime - torch.log(k_neg)).masked_fill(~neg_mask, float("-inf"))
+    log_z_neg = torch.logsumexp(z_neg_terms, dim=-1)
+    s_pos = (logits_sg * pos_mask.float()).sum(dim=-1)
+    log_z_all = torch.logaddexp(s_pos, log_z_neg)
+    p_pos = torch.exp((s_pos - log_z_all).detach())
+    w_up = 1.0 - p_pos
+    loss_sg = (w_up * (-s_pos + log_z_neg)).mean()
+    grad_sg = torch.autograd.grad(loss_sg, logits_sg)[0]
+    assert torch.allclose(grad_nu, grad_sg, atol=1e-6), f"SG grad mismatch: {(grad_nu - grad_sg).abs().max()}"
+
+    # 3. Positive logit is NOT shifted by log_q (unlike standard centered log-Q)
+    #    For rare positive (Q_pos << 1), changing log_q[pos] leaves corrected loss nearly invariant,
+    #    whereas standard centered log-Q shifts dramatically.
+    cfg_std = AudioHSTULossConfig(
+        infonce_weight=1.0,
+        proto_balance_weight=0.0,
+        listnet_weight=0.0,
+        oad_margin_weight=0.0,
+        skip_veto_weight=0.0,
+        label_smoothing=0.0,
+        corrected_logq=False,
+    )
+    lq_a = torch.full((1, C), -10.0)
+    lq_b = lq_a.clone()
+    lq_b[0, 0] = -18.0  # tiny Q change ~4.5e-5 -> ~1e-8
+    pm_1 = torch.zeros(1, C, dtype=torch.bool)
+    pm_1[0, 0] = True
+    l_1 = torch.linspace(-2.0, 2.0, C).unsqueeze(0)
+    d_corr = abs(
+        float(AudioHSTULoss(cfg_corr)(l_1, pm_1, log_q_cand=lq_a).infonce.item())
+        - float(AudioHSTULoss(cfg_corr)(l_1, pm_1, log_q_cand=lq_b).infonce.item())
+    )
+    d_std = abs(
+        float(AudioHSTULoss(cfg_std)(l_1, pm_1, log_q_cand=lq_a).infonce.item())
+        - float(AudioHSTULoss(cfg_std)(l_1, pm_1, log_q_cand=lq_b).infonce.item())
+    )
+    assert d_corr < 1e-3 and d_std > 1.0, f"Expected corrected invariant vs std shift: d_corr={d_corr} d_std={d_std}"
+
+    # 4. Adversarial mutant: NaN/Inf in log_q_cand and zero-negative row fail closed (finite loss & grads)
+    lq_bad = torch.full((B, C), -8.0)
+    lq_bad[0, 1] = float("nan")
+    lq_bad[1, 2] = float("inf")
+    lq_bad[2, 3] = float("-inf")
+    logits_bad = torch.randn(B, C, requires_grad=True)
+    out_bad = AudioHSTULoss(cfg_corr)(logits_bad, pos_mask, log_q_cand=lq_bad)
+    assert torch.isfinite(out_bad.total)
+    g_bad = torch.autograd.grad(out_bad.total, logits_bad)[0]
+    assert torch.isfinite(g_bad).all()
+
+    # All-positive row (K_neg == 0) must remain finite
+    pm_all = torch.ones(2, 4, dtype=torch.bool)
+    la_all = torch.randn(2, 4, requires_grad=True)
+    out_all = AudioHSTULoss(cfg_corr)(la_all, pm_all, log_q_cand=torch.full((4,), -2.0))
+    assert torch.isfinite(out_all.total)
+    assert torch.isfinite(torch.autograd.grad(out_all.total, la_all)[0]).all()
+
+
+def test_emb_norm_vs_playcount_corr_diagnostic() -> None:
+    """`compute_emb_norm_vs_playcount_corr` (`arXiv:2611.03456`) detects norm growth & fails closed."""
+    from eigenrhythm.audio_hstu import compute_emb_norm_vs_playcount_corr
+
+    # 1. Constant-norm (L2-normalized) embeddings -> corr == 0.0
+    g = torch.Generator().manual_seed(77)
+    n = 64
+    e_unit = torch.randn(n, 8, 16, generator=g)
+    e_unit = e_unit / e_unit.norm(dim=-1, keepdim=True)
+    pc = torch.logspace(0, 5, n)
+    r_unit = compute_emb_norm_vs_playcount_corr(e_unit, pc)
+    assert r_unit["n_valid"] == n
+    assert abs(r_unit["corr_log_playcount"]) < 1e-4
+    assert r_unit["max_abs_aspect_corr_log_playcount"] < 1e-4
+
+    # 2. Single-aspect orthogonal norm inflation proportional to log1p(play_count)
+    scale = 1.0 + 0.5 * torch.log1p(pc)
+    e_infl = e_unit.clone()
+    e_infl[:, 3, :] = e_infl[:, 3, :] * scale.view(n, 1)
+    r_infl = compute_emb_norm_vs_playcount_corr(e_infl, pc)
+    assert r_infl["per_aspect_corr_log_playcount"][3] > 0.9999
+    assert r_infl["max_abs_aspect_corr_log_playcount"] > 0.9999
+    assert r_infl["corr_log_playcount"] > 0.99
+
+    # 3. 2D embedding + NaN/Inf/masked mutant fail-closed
+    e2 = torch.randn(n, 32, generator=g)
+    e2 = (e2 / e2.norm(dim=-1, keepdim=True)) * scale.view(n, 1)
+    vm = torch.ones(n, dtype=torch.bool)
+    e2[0, 0] = float("nan")
+    e2[1, 0] = float("inf")
+    vm[2] = False
+    r2 = compute_emb_norm_vs_playcount_corr(e2, pc, valid_mask=vm)
+    assert r2["n_valid"] == n - 3
+    assert r2["corr_log_playcount"] > 0.9999
+
+    # Fewer than 2 valid rows -> finite 0.0
+    r_empty = compute_emb_norm_vs_playcount_corr(e2[:1], pc[:1])
+    assert r_empty["n_valid"] == 0 and r_empty["corr_log_playcount"] == 0.0
+
+
+def test_trap3_no_fallback_positive_poison(tmp_path: Path) -> None:
+    """Trap #3 regression: sampler retries t_cut & users and NEVER emits seen-artist/skip/OAD fallback positives."""
+    import train_731_v6e1 as t731
+
+    # Construct shard with 4 train users:
+    # - u0, u1: single-artist only (MUST be skipped/resampled, never poisoned!)
+    # - u2: has only seen artists after t_cut=3, genuine unseen artist ONLY if t_cut=2
+    # - u3: normal user with unseen-artist non-skip non-OAD future item
+    items = np.array(
+        [
+            # u0 (0..5): single artist 100
+            10, 11, 12, 13, 14, 15,
+            # u1 (6..11): single artist 200
+            20, 21, 22, 23, 24, 25,
+            # u2 (12..17): artist 300 except idx 3 (item 33, artist 301), last 2 are skips
+            30, 31, 32, 33, 34, 35,
+            # u3 (18..23): unseen artist 401 at tail
+            40, 41, 42, 43, 44, 45,
+        ],
+        dtype=np.int64,
+    )
+    artists = np.array(
+        [
+            100, 100, 100, 100, 100, 100,
+            200, 200, 200, 200, 200, 200,
+            300, 300, 300, 301, 300, 300,
+            400, 400, 401, 401, 402, 402,
+        ],
+        dtype=np.int64,
+    )
+    user_ptr = np.array([0, 6, 12, 18, 24], dtype=np.int64)
+    user_split = np.array([0, 0, 0, 0], dtype=np.int8)
+    n = items.size
+    skips = np.zeros(n, dtype=np.uint8)
+    skips[16:18] = 1  # tail skips on u2
+    et = np.ones(n, dtype=np.int8)
+    et[16:18] = -2
+
+    sdir = tmp_path / "trap3_shards"
+    sdir.mkdir()
+    (sdir / "manifest.json").write_text(json.dumps({"checks": {"final_test_touched": False}}), encoding="utf-8")
+    np.save(sdir / "user_ptr.npy", user_ptr)
+    np.save(sdir / "user_split.npy", user_split)
+    np.save(sdir / "item_idx.npy", items)
+    np.save(sdir / "artist_id.npy", artists)
+    np.save(sdir / "delta_prev_sec.npy", np.full(n, 100.0, dtype=np.float32))
+    np.save(sdir / "session_boundary.npy", np.zeros(n, dtype=np.uint8))
+    np.save(sdir / "completion.npy", np.ones(n, dtype=np.float32))
+    np.save(sdir / "engagement_tier.npy", et)
+    np.save(sdir / "is_skip_proxy.npy", skips)
+
+    # 1. Mixed fixture: requesting batch_size=2 ALWAYS gets genuine unseen-artist positives (zero poison from u0/u1!)
+    sampler = t731.MegaTasteGraphSampler(sdir, batch_size=2, l_fast=8, l_slow=4, k_causal=4, n_shared_negs=4, seed=123)
+    poison_items = {10, 11, 12, 13, 14, 15, 20, 21, 22, 23, 24, 25, 34, 35}
+    for _ in range(30):
+        b = sampler.sample_batch()
+        assert sampler.last_batch_fallback_drops == 0
+        assert bool(b["pos_valid"].any(axis=1).all())
+        pos_ids = set(b["pos_items"][b["pos_valid"]].tolist())
+        assert pos_ids.isdisjoint(poison_items), f"Poisoned fallback positive leaked: {pos_ids & poison_items}"
+        assert pos_ids.issubset({33, 42, 43, 44, 45})
+
+    # 2. All-single-artist degenerate fixture: MUST fail closed (pos_valid all False), NEVER emit fake positive!
+    sdir_deg = tmp_path / "trap3_deg"
+    sdir_deg.mkdir()
+    (sdir_deg / "manifest.json").write_text(json.dumps({"checks": {"final_test_touched": False}}), encoding="utf-8")
+    np.save(sdir_deg / "user_ptr.npy", np.array([0, 6, 12], dtype=np.int64))
+    np.save(sdir_deg / "user_split.npy", np.array([0, 0], dtype=np.int8))
+    np.save(sdir_deg / "item_idx.npy", items[:12])
+    np.save(sdir_deg / "artist_id.npy", artists[:12])
+    np.save(sdir_deg / "delta_prev_sec.npy", np.full(12, 100.0, dtype=np.float32))
+    np.save(sdir_deg / "session_boundary.npy", np.zeros(12, dtype=np.uint8))
+    np.save(sdir_deg / "completion.npy", np.ones(12, dtype=np.float32))
+
+    deg_sampler = t731.MegaTasteGraphSampler(sdir_deg, batch_size=2, l_fast=8, l_slow=4, k_causal=4, n_shared_negs=2, seed=7)
+    bd = deg_sampler.sample_batch()
+    assert deg_sampler.last_batch_fallback_drops == 2
+    assert not bool(bd["pos_valid"].any()), "Single-artist degenerate fixture emitted fake positive target!"
+
+
+def test_trap4_history_prioritized_over_extra_negs() -> None:
+    """Trap #4 regression: `pack_mega_batch_to_static_u` keeps `h_idx` ahead of `extra_negs` when capping at `U_static`."""
+    import train_731_v6e1 as t731
+
+    B, Lf, Ls = 2, 12, 4
+    # Distinct disjoint ID ranges so eviction is unambiguous
+    pos_items = np.array([[1, 2], [3, 4]], dtype=np.int64)
+    pos_valid = np.ones((2, 2), dtype=bool)
+    pos_weights = np.ones((2, 2), dtype=np.float32)
+    h_idx = np.arange(100, 100 + B * Lf, dtype=np.int64).reshape(B, Lf)
+    h_mask = np.ones((B, Lf), dtype=bool)
+    s_idx = np.arange(200, 200 + B * Ls, dtype=np.int64).reshape(B, Ls)
+    s_mask = np.ones((B, Ls), dtype=bool)
+    extra_negs = np.arange(1000, 1128, dtype=np.int64)  # 128 shared negatives
+
+    batch = {
+        "h_idx": h_idx,
+        "h_mask": h_mask,
+        "h_tier": np.ones((B, Lf), dtype=np.int64),
+        "h_dt": np.ones((B, Lf), dtype=np.float32),
+        "h_sess": np.ones((B, Lf), dtype=np.int64),
+        "h_plays": np.ones((B, Lf), dtype=np.float32),
+        "h_comp": np.ones((B, Lf), dtype=np.float32),
+        "s_idx": s_idx,
+        "s_mask": s_mask,
+        "s_plays": np.ones((B, Ls), dtype=np.float32),
+        "s_sticky": np.ones((B, Ls), dtype=np.float32),
+        "pos_items": pos_items,
+        "pos_valid": pos_valid,
+        "pos_weights": pos_weights,
+        "extra_negs": extra_negs,
+    }
+    # U_static=40 holds all 4 pos + 24 hist + 8 slow = 36, leaving 4 slots for extra_negs (0 history dropped!)
+    pk = t731.pack_mega_batch_to_static_u(batch, u_static=40, device="cpu")
+    assert int(pk["hist_mask"].sum().item()) == B * Lf, "History was evicted by extra_negs!"
+    assert int(pk["slow_mask"].sum().item()) == B * Ls, "Slow memory was evicted by extra_negs!"
+    uids = set(pk["unique_item_ids"][pk["unique_valid_mask_np"]].tolist())
+    assert set(range(100, 100 + B * Lf)).issubset(uids)
+    assert len(uids & set(extra_negs.tolist())) == 4
+
+
+def test_trap2_skip_veto_zero_skip_exact_zero_loss_and_grads() -> None:
+    """Trap #2 verification: zero-skip batches emit exact 0.0 veto, 0.0 skip_veto loss, and zero NaN grads."""
+    torch.manual_seed(42)
+    cfg = AudioHSTUConfig.tiny()
+    model = AudioHSTUColBERT(cfg).train()
+    loss_fn = AudioHSTULoss(AudioHSTULossConfig(skip_veto_weight=0.25))
+
+    B, L, C = 3, 8, 10
+    hist_a = _make_synthetic_track_feats((B, L), d_aspect=cfg.d_aspect, seed=50)
+    cand_a = _make_synthetic_track_feats((C,), d_aspect=cfg.d_aspect, seed=51)
+    eng = _make_synthetic_engagement(B, L, seed=52)
+    # Remove ALL Tier -2 skips and skip proxies across entire batch
+    eng.tier.fill_(ENGAGEMENT_TIER_EXPLORATORY)
+    eng.is_skip_proxy = torch.zeros(B, L)
+    hm = torch.ones(B, L, dtype=torch.bool)
+
+    out = model(hist_a, eng, hm, cand_a)
+    assert not bool(out["has_neg"].any().item())
+    assert float(out["veto"].abs().max().item()) == 0.0
+
+    pos_mask = torch.zeros(B, C, dtype=torch.bool)
+    pos_mask[:, 0] = True
+    skip_neg_mask = torch.zeros(B, C, dtype=torch.bool)  # zero skip negatives
+    lo = loss_fn(out["logits"], pos_mask, skip_neg_mask=skip_neg_mask)
+    assert float(lo.skip_veto.item()) == 0.0
+    lo.total.backward()
+
+    for name, p in model.skip_veto.named_parameters():
+        if p.grad is not None:
+            assert torch.isfinite(p.grad).all(), f"Non-finite SkipVetoHead grad on zero-skip batch: {name}"
+            assert float(p.grad.abs().max().item()) == 0.0, f"Expected exact 0 grad on {name} when has_neg=False"
