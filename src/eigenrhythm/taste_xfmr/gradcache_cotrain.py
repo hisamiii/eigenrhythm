@@ -241,6 +241,7 @@ GRADCACHE_COTRAIN_PRESETS: dict[str, dict[str, Any]] = {
         "micro_bs": 64,
         "steps": 800,
         "warmup_steps": 80,
+        "freeze_encoder_steps": 50,
         "encoder_lr": 2.0e-5,
         "tastexfmr_lr": 5e-5,
         "anchor_weight": 1.50,
@@ -285,6 +286,7 @@ class GradCacheCoTrainConfig:
     tastexfmr_weight_decay: float = 0.05
     tastexfmr_grad_clip: float = 1.0
     freeze_tastexfmr: bool = False
+    freeze_encoder_steps: int = 0
     anchor_weight: float = 0.05
     anchor_include_cf: bool = False
     # Optional Step 2 V6E1 representation regularizers (all default 0.0 for exact backward compat)
@@ -337,6 +339,8 @@ class GradCacheCoTrainConfig:
             )
         if int(self.encoder_unfreeze_blocks) < 0:
             raise ValueError(f"encoder_unfreeze_blocks must be >= 0, got {self.encoder_unfreeze_blocks}")
+        if int(self.freeze_encoder_steps) < 0:
+            raise ValueError(f"freeze_encoder_steps must be >= 0, got {self.freeze_encoder_steps}")
         if not (0.0 < float(self.encoder_lr_decay) <= 1.0):
             raise ValueError(f"encoder_lr_decay must be in (0, 1], got {self.encoder_lr_decay}")
         if float(self.anchor_weight) < 0.0:
@@ -3100,11 +3104,13 @@ class GradCacheCoTrainer:
             if enc_groups
             else None
         )
+        enc_total_steps = max(1, int(self.cfg.total_steps) - int(self.cfg.freeze_encoder_steps))
+        enc_warmup_steps = min(int(self.cfg.warmup_steps), enc_total_steps)
         self.enc_scheduler = (
             build_cosine_warmup_scheduler(
                 self.enc_optimizer,
-                warmup_steps=self.cfg.warmup_steps,
-                total_steps=self.cfg.total_steps,
+                warmup_steps=enc_warmup_steps,
+                total_steps=enc_total_steps,
                 min_lr_ratio=self.cfg.min_lr_ratio,
             )
             if self.enc_optimizer is not None
@@ -4299,9 +4305,10 @@ class GradCacheCoTrainer:
         # surrogate + light Stage-1 EMA anchor (zero `.item()` syncs inside)
         # ------------------------------------------------------------------
         t_p30 = time.perf_counter() if sync_timings else 0.0
+        encoder_frozen_this_step = int(self.global_step) < int(self.cfg.freeze_encoder_steps)
         anchor_w = float(self.cfg.anchor_weight)
         loss_anchor_accum = loss_taste.detach().new_zeros(())
-        if self.enc_trainable_params:
+        if self.enc_trainable_params and not encoder_frozen_this_step:
             for mb_i in range(n_micro):
                 s = slice(mb_i * micro_bs, (mb_i + 1) * micro_bs)
                 if rng_states is not None:
@@ -4500,7 +4507,7 @@ class GradCacheCoTrainer:
                     apply_cautious_weight_decay_from_update(self.taste_optimizer, taste_pre)
                 if self.taste_scheduler is not None:
                     self.taste_scheduler.step()
-            if self.enc_optimizer is not None:
+            if self.enc_optimizer is not None and not encoder_frozen_this_step:
                 if float(self.cfg.encoder_grad_clip) > 0.0:
                     torch.nn.utils.clip_grad_norm_(
                         self.enc_trainable_params,
@@ -4513,7 +4520,7 @@ class GradCacheCoTrainer:
                     apply_cautious_weight_decay_from_update(self.enc_optimizer, enc_pre)
                 if self.enc_scheduler is not None:
                     self.enc_scheduler.step()
-            if self.enc_ema is not None and self.enc_optimizer is not None:
+            if self.enc_ema is not None and self.enc_optimizer is not None and not encoder_frozen_this_step:
                 self.enc_ema.update(self.audio_encoder)
             if self.taste_ema is not None and not self.cfg.freeze_tastexfmr:
                 self.taste_ema.update(self.taste_model)
@@ -4613,9 +4620,10 @@ class GradCacheCoTrainer:
             "n_overflow_tracks": int(packed.n_overflow_tracks),
             "has_overflow": bool(packed.has_overflow),
             "global_head_order": list(self.global_head_order),
+            "encoder_frozen": bool(encoder_frozen_this_step),
             "encoder_lr": (
                 float(self.enc_optimizer.param_groups[0]["lr"])
-                if self.enc_optimizer is not None
+                if (self.enc_optimizer is not None and not encoder_frozen_this_step)
                 else 0.0
             ),
             "tastexfmr_lr": (

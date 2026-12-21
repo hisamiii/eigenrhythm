@@ -939,6 +939,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--tastexfmr-weight-decay", type=float, default=0.05)
     p.add_argument("--tastexfmr-grad-clip", type=float, default=1.0)
     p.add_argument("--freeze-tastexfmr", action="store_true", default=False, help="Freeze TasteXfmr weights (train encoder only).")
+    p.add_argument(
+        "--freeze-encoder-steps",
+        type=int,
+        default=0,
+        help="Keep audio encoder strictly frozen for the first N steps so newly initialized TasteXfmr keys warm up before unfreezing.",
+    )
     p.add_argument("--anchor-weight", type=float, default=0.05, help="Stage-1 acoustic EMA anchor loss weight.")
     p.add_argument("--anchor-include-cf", action="store_true", default=False)
     p.add_argument("--clap2-l-chunk-consistency-weight", type=float, default=0.0)
@@ -1235,6 +1241,7 @@ def run_cotrain(args: argparse.Namespace) -> dict[str, Any]:
             tastexfmr_weight_decay=float(args.tastexfmr_weight_decay),
             tastexfmr_grad_clip=float(args.tastexfmr_grad_clip),
             freeze_tastexfmr=bool(args.freeze_tastexfmr),
+            freeze_encoder_steps=int(args.freeze_encoder_steps),
             anchor_weight=float(args.anchor_weight),
             anchor_include_cf=bool(args.anchor_include_cf),
             clap2_l_chunk_consistency_weight=float(args.clap2_l_chunk_consistency_weight),

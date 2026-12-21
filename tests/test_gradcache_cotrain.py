@@ -2560,6 +2560,7 @@ def test_622c_622d_presets_cli_and_train_step_head_mu_logging() -> None:
     assert p622d["head_mean_norm_weight"] == 0.50
     assert p622d["anchor_weight"] == 1.50
     assert p622d["steps"] == 800
+    assert p622d["freeze_encoder_steps"] == 50
     assert p622d["k_causal"] == 24
     assert p622d["wave0_aspect6"] is True
 
@@ -2580,8 +2581,10 @@ def test_622c_622d_presets_cli_and_train_step_head_mu_logging() -> None:
     a_d = mod.parse_args(["--preset", "622d", *base_argv])
     assert a_d.head_mean_norm_weight == pytest.approx(0.50)
     assert a_d.anchor_weight == pytest.approx(1.50)
-    a_ov = mod.parse_args(["--preset", "622d", "--head-mean-norm-weight", "0.25", *base_argv])
+    assert a_d.freeze_encoder_steps == 50
+    a_ov = mod.parse_args(["--preset", "622d", "--head-mean-norm-weight", "0.25", "--freeze-encoder-steps", "10", *base_argv])
     assert a_ov.head_mean_norm_weight == pytest.approx(0.25)
+    assert a_ov.freeze_encoder_steps == 10
 
     with pytest.raises(ValueError, match="head_mean_norm_weight"):
         GradCacheCoTrainConfig(u_static=16, micro_bs=8, head_mean_norm_weight=-0.1)
@@ -2610,4 +2613,75 @@ def test_622c_622d_presets_cli_and_train_step_head_mu_logging() -> None:
     assert "head_mu_norms" in m and len(m["head_mu_norms"]) >= 3
     for hname, val in m["head_mu_norms"].items():
         assert 0.0 <= float(val) <= 1.0001, f"out-of-range ||mu|| for {hname}: {val}"
+
+
+def test_freeze_encoder_steps_warmup_and_unfreeze() -> None:
+    """Encoder params stay strictly frozen during step < freeze_encoder_steps and unfreeze cleanly at step == freeze_encoder_steps."""
+    with pytest.raises(ValueError, match="freeze_encoder_steps"):
+        GradCacheCoTrainConfig(u_static=16, micro_bs=8, freeze_encoder_steps=-1)
+
+    n_items = 20
+    enc = _build_tiny_encoder_v2(seed=311, n_layers=3, dropout=0.0)
+    taste = _build_tiny_taste_model(seed=312, dropout=0.0, cf_dropout_prob=0.0)
+    feats, scales, aux = _make_u8_frontend_tensors(n_tracks=n_items, n_frames=48, seed=313)
+    fe_store = InMemoryFrontendStore(feats, aux, scales)
+    batch = _make_index_taste_batch(n_tracks=n_items, batch_size=2, hist_len=4, n_candidates=4, seed=314)
+    cfg = GradCacheCoTrainConfig(
+        u_static=20,
+        micro_bs=4,
+        encoder_unfreeze_blocks=1,
+        freeze_encoder_steps=2,
+        encoder_lr=1e-2,
+        tastexfmr_lr=1e-2,
+        anchor_weight=0.0,
+        use_bf16=False,
+        use_compile=False,
+        total_steps=6,
+        warmup_steps=1,
+    )
+    trainer = GradCacheCoTrainer(enc, taste, fe_store, cfg, device=torch.device("cpu"), use_ema=True)
+    assert trainer.enc_ema is not None
+
+    enc_init = {n: p.detach().clone() for n, p in trainer.audio_encoder.named_parameters()}
+    ema_init = {n: v.detach().clone() for n, v in trainer.enc_ema.shadow.items()}
+    taste_init = {n: p.detach().clone() for n, p in trainer.taste_model.named_parameters()}
+
+    # Steps 0 and 1 (step < freeze_encoder_steps=2): encoder strictly frozen, TasteXfmr trains
+    for expected_step in (0, 1):
+        assert trainer.global_step == expected_step
+        m = trainer.step(batch, return_metrics=True)
+        assert m["encoder_frozen"] is True
+        assert float(m["enc_grad_norm"]) == 0.0
+        assert float(m["encoder_lr"]) == 0.0
+        assert float(m["taste_grad_norm"]) > 0.0
+        for n, p in trainer.audio_encoder.named_parameters():
+            assert torch.equal(p.detach(), enc_init[n]), f"encoder param {n} mutated while frozen at step {expected_step}"
+        for n, v in trainer.enc_ema.shadow.items():
+            assert torch.equal(v.detach(), ema_init[n]), f"encoder EMA {n} mutated while frozen at step {expected_step}"
+
+    taste_changed = any(
+        not torch.equal(p.detach(), taste_init[n])
+        for n, p in trainer.taste_model.named_parameters()
+        if p.requires_grad
+    )
+    assert taste_changed, "TasteXfmr should update during encoder freeze warmup steps"
+
+    # Step 2 (step == freeze_encoder_steps): encoder unfreezes cleanly and updates
+    assert trainer.global_step == 2
+    m2 = trainer.step(batch, return_metrics=True)
+    assert m2["encoder_frozen"] is False
+    assert float(m2["enc_grad_norm"]) > 0.0
+    assert float(m2["encoder_lr"]) > 0.0
+    enc_changed = any(
+        not torch.equal(p.detach(), enc_init[n])
+        for n, p in trainer.audio_encoder.named_parameters()
+        if p.requires_grad
+    )
+    assert enc_changed, "unfrozen encoder params must update once step == freeze_encoder_steps"
+    ema_changed = any(
+        not torch.equal(v.detach(), ema_init[n])
+        for n, v in trainer.enc_ema.shadow.items()
+    )
+    assert ema_changed, "encoder EMA shadow must update once step == freeze_encoder_steps"
+
 
