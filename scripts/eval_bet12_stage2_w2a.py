@@ -125,6 +125,31 @@ def apply_vocal_score_gate(
     return (pos_z * mult).astype(np.float32)
 
 
+def blend_base_with_vocal_view(
+    base_scores: np.ndarray,
+    solo_vocal_scores: np.ndarray,
+    weight: float,
+    *,
+    gate: np.ndarray | None = None,
+) -> np.ndarray:
+    """Blend base scores with a solo unit-norm vocal score matrix, applying optional score-level gating.
+
+    When `gate` is provided, applies `apply_vocal_score_gate` strictly at score level so
+    `vocal_orth_gated_*` differs from ungated `vocal_orth` on low-vocal tracks while keeping
+    unit-norm embeddings in CSLS/Ridge/kNN (zero instrumental rank inversion).
+    """
+    b = np.asarray(base_scores, dtype=np.float32)
+    w = float(weight)
+    if gate is not None:
+        v_eff = apply_vocal_score_gate(solo_vocal_scores, gate)
+    else:
+        sv = np.asarray(solo_vocal_scores, dtype=np.float32)
+        mu = sv.mean(axis=1, keepdims=True)
+        sd = np.maximum(sv.std(axis=1, keepdims=True), 1e-6)
+        v_eff = ((sv - mu) / sd).astype(np.float32)
+    return ((1.0 - w) * b + w * v_eff).astype(np.float32)
+
+
 def _compute_cohort_metrics(
     scores: np.ndarray,
     pools: list[np.ndarray],
@@ -524,7 +549,12 @@ def run_ug1k(
         axis=1,
     ).astype(np.float32)
 
+    allow_r6_ug = np.ones(n_tracks, dtype=bool)
+    allow_r6_ug[list(held_r6_ug)] = False
     v_views, v_health, r2_v = _build_vocal_views(whisper_npz, X_base_concat, mix_db_ug, voc_act, device=device, seed=seed)
+    v_views_r6, _, _ = _build_vocal_views(
+        whisper_npz, X_base_concat, mix_db_ug, voc_act, device=device, seed=seed, allow_mask=allow_r6_ug
+    )
     log.info("ug1k vocal views built: orth R2=%.4f, rss=%.2f GiB", r2_v, _rss_gib())
 
     loo_cache: dict[tuple[str, int, bytes], np.ndarray] = {}
@@ -593,7 +623,14 @@ def run_ug1k(
         pa_results["622b_PA_base"]["low_vocal_fp"]["low_vocal_fp_rate"],
     )
 
-    # Native UnifiedViewSpec (w=0.15) comparison: ungated vs audio-inductive vocal-gated variants
+    # Score-level gating ablation on PA (using solo vocal_orth + audio-inductive g_cand and g_user*g_cand)
+    sc_solo_orth = _score_pa([UnifiedViewSpec("vocal_orth", v_views["vocal_orth"]["emb"], v_views["vocal_orth"]["rhub"], w_ridge=0.88, w_csls=0.12, ridge_lam=10.0, ridge_bg=3.0)], run_tr=True)
+    sc_solo_orth_r6 = _score_pa([UnifiedViewSpec("vocal_orth_r6", v_views_r6["vocal_orth"]["emb"], v_views_r6["vocal_orth"]["rhub"], w_ridge=0.88, w_csls=0.12, ridge_lam=10.0, ridge_bg=3.0)], run_tr=True)
+    sc_solo_orth["r6"] = sc_solo_orth_r6["r6"]
+    sc_solo_noise = _score_pa([UnifiedViewSpec("noise_vocal", v_views["noise_vocal"]["emb"], v_views["noise_vocal"]["rhub"], w_ridge=0.88, w_csls=0.12, ridge_lam=10.0, ridge_bg=3.0)], run_tr=False)
+    pa_results["solo_noise_vocal"] = _eval_ug("solo_noise_vocal", sc_solo_noise)
+
+    # Native UnifiedViewSpec (w=0.15) comparison: ungated vs score-gated vocal variants
     native_pa_variants = [
         ("native_vocal_orth_ungated_w015", "vocal_orth", 0.15),
         ("native_vocal_orth_gated_sqrt_w015", "vocal_orth_gated_sqrt", 0.15),
@@ -603,8 +640,20 @@ def run_ug1k(
         ("native_noise_vocal_w015", "noise_vocal", 0.15),
     ]
     for label, vk, wv in native_pa_variants:
-        sp_n = _add_native_vocal_spec(pa_base_specs, vk, v_views[vk]["emb"], v_views[vk]["rhub"], wv, audio_only_rescale=False)
-        sc_n = _score_pa(sp_n, run_tr=(label in ("native_vocal_orth_ungated_w015", "native_vocal_orth_gated_p1_w015")))
+        run_tr = label in ("native_vocal_orth_ungated_w015", "native_vocal_orth_gated_p1_w015")
+        gate_vec = v_views[vk].get("gate")
+        if gate_vec is not None:
+            split_keys = ("val", "cold", "temporal", "r6") if run_tr else ("val", "cold")
+            sc_n = {
+                sk: blend_base_with_vocal_view(sc_pa_base[sk], sc_solo_orth[sk], wv, gate=gate_vec)
+                for sk in split_keys
+            }
+        else:
+            sp_n = _add_native_vocal_spec(pa_base_specs, vk, v_views[vk]["emb"], v_views[vk]["rhub"], wv, audio_only_rescale=False)
+            sc_n = _score_pa(sp_n, run_tr=run_tr)
+            if run_tr:
+                sp_nr = _add_native_vocal_spec(pa_base_specs, vk, v_views_r6[vk]["emb"], v_views_r6[vk]["rhub"], wv, audio_only_rescale=False)
+                sc_n["r6"] = _score_pa(sp_nr, run_tr=True)["r6"]
         r_n = _eval_ug(label, sc_n)
         pa_results[label] = r_n
         log.info(
@@ -619,11 +668,6 @@ def run_ug1k(
             r_n["non_ascii"]["ndcg@20"],
             r_n["low_vocal_fp"]["low_vocal_fp_rate"],
         )
-
-    # Score-level gating ablation on PA (using solo vocal_orth + audio-inductive g_cand and g_user*g_cand)
-    sc_solo_orth = _score_pa([UnifiedViewSpec("vocal_orth", v_views["vocal_orth"]["emb"], v_views["vocal_orth"]["rhub"], w_ridge=0.88, w_csls=0.12, ridge_lam=10.0, ridge_bg=3.0)], run_tr=False)
-    sc_solo_noise = _score_pa([UnifiedViewSpec("noise_vocal", v_views["noise_vocal"]["emb"], v_views["noise_vocal"]["rhub"], w_ridge=0.88, w_csls=0.12, ridge_lam=10.0, ridge_bg=3.0)], run_tr=False)
-    pa_results["solo_noise_vocal"] = _eval_ug("solo_noise_vocal", sc_solo_noise)
 
     g_clip = np.clip(voc_act, 0.0, 1.0).astype(np.float32)
     u_g_map = {
@@ -799,24 +843,34 @@ def run_ug1k(
         else:
             emb_v = v_views[vk]["emb"]
             rhub_v = v_views[vk]["rhub"]
+            emb_vr = v_views_r6[vk]["emb"]
+            rhub_vr = v_views_r6[vk]["rhub"]
+            gate_v = v_views[vk].get("gate")
             pm_v = fit_debiased_taste_precision(emb_v, ext_w2_npz, exclude_user_ids=ug_val_user_ids, max_users=25000, seed=seed)
-            pr_v = fit_debiased_taste_precision(emb_v, ext_w2_npz, exclude_track_ids=held_r6_ug, exclude_user_ids=ug_val_user_ids, max_users=25000, seed=seed + 10)
+            pr_v = fit_debiased_taste_precision(emb_vr, ext_w2_npz, exclude_track_ids=held_r6_ug, exclude_user_ids=ug_val_user_ids, max_users=25000, seed=seed + 10)
             bm_v = compute_exposure_background_gram(emb_v, pop_ug, eta=0.45)
-            br_v = compute_exposure_background_gram(emb_v, pop_ug, eta=0.45, allow_mask=allow_r6)
+            br_v = compute_exposure_background_gram(emb_vr, pop_ug, eta=0.45, allow_mask=allow_r6)
 
             um_v = EigenRhythmUnifiedV3(
                 [UnifiedViewSpec(vk, emb_v, rhub_v, w_ridge=0.88, w_csls=0.12, ridge_lam=10.0, ridge_bg=3.0, eb_prec=pm_v, bg_gram=bm_v)],
                 cfg_ug, device=device,
             )
             ur_v = EigenRhythmUnifiedV3(
-                [UnifiedViewSpec(vk, emb_v, rhub_v, w_ridge=0.88, w_csls=0.12, ridge_lam=10.0, ridge_bg=3.0, eb_prec=pr_v, bg_gram=br_v)],
+                [UnifiedViewSpec(vk, emb_vr, rhub_vr, w_ridge=0.88, w_csls=0.12, ridge_lam=10.0, ridge_bg=3.0, eb_prec=pr_v, bg_gram=br_v)],
                 cfg_ug, device=device,
             )
 
             def _sc_v(u_obj: EigenRhythmUnifiedV3, items_l: list[tuple[np.ndarray, np.ndarray]]) -> np.ndarray:
-                return zscore_rows(
-                    combine_track_and_artist_coherence(*u_obj.score_components(items_l, arts, compute_artist_coherence=True), arts, beta=0.35, tau=2.0, variance_preserve=True)
-                ).astype(np.float32)
+                raw_s = combine_track_and_artist_coherence(
+                    *u_obj.score_components(items_l, arts, compute_artist_coherence=True),
+                    arts,
+                    beta=0.35,
+                    tau=2.0,
+                    variance_preserve=True,
+                )
+                if gate_v is not None:
+                    return apply_vocal_score_gate(raw_s, gate_v)
+                return zscore_rows(raw_s).astype(np.float32)
 
             sv_val = _sc_v(um_v, val_items_ug)
             sv_cold = _sc_v(um_v, c_items)
@@ -1071,7 +1125,6 @@ def run_bench_p6(
         fast_rank_subset,
         fast_rank_subset_artist_capped,
         fit_debiased_taste_precision,
-        fit_external_taste_precision,
         load_catalog_meta_and_genres,
         load_fast_pack,
         make_p6g_v3_config,
@@ -1156,7 +1209,12 @@ def run_bench_p6(
         axis=1,
     ).astype(np.float32)
 
+    allow_r6_p6 = np.ones(n_tracks, dtype=bool)
+    allow_r6_p6[held_r6_arr] = False
     v_views, v_health, r2_v = _build_vocal_views(whisper_npz, X_base_concat, mix_db_p6, voc_act, device=device, seed=seed)
+    v_views_r6, _, _ = _build_vocal_views(
+        whisper_npz, X_base_concat, mix_db_p6, voc_act, device=device, seed=seed, allow_mask=allow_r6_p6
+    )
     log.info("bench_p6 vocal views built: orth R2=%.4f, rss=%.2f GiB", r2_v, _rss_gib())
 
     # 5-fold artist-grouped non_ascii linear probe AUC
@@ -1228,6 +1286,10 @@ def run_bench_p6(
         pa_results["622b_PA_base"]["low_vocal_fp"]["low_vocal_fp_rate"],
     )
 
+    sc_solo_orth_p6 = _score_pa([UnifiedViewSpec("vocal_orth", v_views["vocal_orth"]["emb"], v_views["vocal_orth"]["rhub"], w_ridge=0.88, w_csls=0.12, ridge_lam=10.0, ridge_bg=3.0)])
+    sc_solo_orth_p6_r6 = _score_pa([UnifiedViewSpec("vocal_orth_r6", v_views_r6["vocal_orth"]["emb"], v_views_r6["vocal_orth"]["rhub"], w_ridge=0.88, w_csls=0.12, ridge_lam=10.0, ridge_bg=3.0)])
+    sc_solo_orth_p6["r6"] = sc_solo_orth_p6_r6["r6"]
+
     for label, vk, wv in [
         ("native_vocal_orth_ungated_w015", "vocal_orth", 0.15),
         ("native_vocal_orth_gated_sqrt_w015", "vocal_orth_gated_sqrt", 0.15),
@@ -1235,8 +1297,18 @@ def run_bench_p6(
         ("native_vocal_orth_gated_sq_w015", "vocal_orth_gated_sq", 0.15),
         ("native_noise_vocal_w015", "noise_vocal", 0.15),
     ]:
-        sp_n = _add_native_vocal_spec(pa_base_specs, vk, v_views[vk]["emb"], v_views[vk]["rhub"], wv, audio_only_rescale=False)
-        r_n = _eval_p6(label, _score_pa(sp_n))
+        gate_vec = v_views[vk].get("gate")
+        if gate_vec is not None:
+            sc_n = {
+                sk: blend_base_with_vocal_view(sc_pa_base[sk], sc_solo_orth_p6[sk], wv, gate=gate_vec)
+                for sk in ("val", "cold", "r6")
+            }
+        else:
+            sp_n = _add_native_vocal_spec(pa_base_specs, vk, v_views[vk]["emb"], v_views[vk]["rhub"], wv, audio_only_rescale=False)
+            sc_n = _score_pa(sp_n)
+            sp_nr = _add_native_vocal_spec(pa_base_specs, vk, v_views_r6[vk]["emb"], v_views_r6[vk]["rhub"], wv, audio_only_rescale=False)
+            sc_n["r6"] = _score_pa(sp_nr)["r6"]
+        r_n = _eval_p6(label, sc_n)
         pa_results[label] = r_n
         log.info(
             "bench_p6 PA %s: cold=%.5f (%+.5f) r6=%.5f auc=%.5f bpp=%.4f non_ascii_ndcg=%.5f low_voc_fp=%.4f",
@@ -1413,24 +1485,34 @@ def run_bench_p6(
         log.info("=== bench_p6 S1 + Stage-2 W2A regime: %s (%s) ===", reg_tag, vk)
         emb_v = v_views[vk]["emb"]
         rhub_v = v_views[vk]["rhub"]
+        emb_vr = v_views_r6[vk]["emb"]
+        rhub_vr = v_views_r6[vk]["rhub"]
+        gate_v = v_views[vk].get("gate")
         pm_v = fit_debiased_taste_precision(emb_v, train_w2_npz, max_users=25000, seed=seed)
-        pr_v = fit_debiased_taste_precision(emb_v, train_w2_npz, exclude_track_ids=held_r6_set, max_users=25000, seed=seed + 10)
+        pr_v = fit_debiased_taste_precision(emb_vr, train_w2_npz, exclude_track_ids=held_r6_set, max_users=25000, seed=seed + 10)
         bm_v = compute_exposure_background_gram(emb_v, pop_p6, eta=0.45)
-        br_v = compute_exposure_background_gram(emb_v, pop_p6, eta=0.45, allow_mask=allow_r6)
+        br_v = compute_exposure_background_gram(emb_vr, pop_p6, eta=0.45, allow_mask=allow_r6)
 
         um_v = EigenRhythmUnifiedV3(
             [UnifiedViewSpec(vk, emb_v, rhub_v, w_ridge=0.88, w_csls=0.12, ridge_lam=10.0, ridge_bg=3.0, eb_prec=pm_v, bg_gram=bm_v)],
             cfg_p6, device=device,
         )
         ur_v = EigenRhythmUnifiedV3(
-            [UnifiedViewSpec(vk, emb_v, rhub_v, w_ridge=0.88, w_csls=0.12, ridge_lam=10.0, ridge_bg=3.0, eb_prec=pr_v, bg_gram=br_v)],
+            [UnifiedViewSpec(vk, emb_vr, rhub_vr, w_ridge=0.88, w_csls=0.12, ridge_lam=10.0, ridge_bg=3.0, eb_prec=pr_v, bg_gram=br_v)],
             cfg_p6, device=device,
         )
 
         def _sc_v(u_obj: EigenRhythmUnifiedV3, items_l: list[tuple[np.ndarray, np.ndarray]]) -> np.ndarray:
-            return zscore_rows(
-                combine_track_and_artist_coherence(*u_obj.score_components(items_l, arts, compute_artist_coherence=True), arts, beta=0.35, tau=2.0, variance_preserve=True)
-            ).astype(np.float32)
+            raw_s = combine_track_and_artist_coherence(
+                *u_obj.score_components(items_l, arts, compute_artist_coherence=True),
+                arts,
+                beta=0.35,
+                tau=2.0,
+                variance_preserve=True,
+            )
+            if gate_v is not None:
+                return apply_vocal_score_gate(raw_s, gate_v)
+            return zscore_rows(raw_s).astype(np.float32)
 
         def _sc_v_chunked(u_obj: EigenRhythmUnifiedV3, items_l: list[tuple[np.ndarray, np.ndarray]], chunk: int = 800) -> np.ndarray:
             return np.concatenate([_sc_v(u_obj, items_l[i0 : i0 + chunk]) for i0 in range(0, len(items_l), chunk)], axis=0)
@@ -1584,15 +1666,24 @@ def run_bench_p6(
         held_mask_r6[held_r6_arr] = True
 
         def _fit_r6_gate(emb_in: np.ndarray) -> np.ndarray:
-            return fit_external_taste_precision(emb_in, train_w2_npz, exclude_track_ids=held_r6_set, max_users=20000, seed=seed + 10)
+            # Audit #5 P0-3: Audit the vocal orthogonalization pipeline directly on ~held_mask_r6
+            voc_o, _ = _orthogonalize_residual(
+                emb_in, X_base_concat, ridge_lam=100.0, allow_mask=~held_mask_r6
+            )
+            return voc_o
 
+        p6_placebo = (
+            float(s2_results["622b_S2w2_base"]["cold_cap2"])
+            if "622b_S2w2_base" in s2_results
+            else float(s1_results["622b_S1_base"]["cold_cap2"])
+        )
         gates = run_hard_gates(
-            zero_leakage={"fit_fn": _fit_r6_gate, "clean_data": views["mu_s"], "held_mask": held_mask_r6},
+            zero_leakage={"fit_fn": _fit_r6_gate, "clean_data": v_views["vocal_raw"]["emb"], "held_mask": held_mask_r6},
             depth_variance={"scores": s2_sc["cold"], "track_artist_id": arts, "unseen_masks": test_pools, "max_ratio": 1.05},
             placebo_and_null={
                 "candidate_score": float(r_s2["cold_cap2"]),
                 "baseline_score": float(np.mean(null_ndcgs)),
-                "placebo_score": float(pa_results["622b_PA_base"]["cold_cap2"]),
+                "placebo_score": p6_placebo,
                 "null_scores": null_ndcgs,
             },
             neural_health={"model": strm_c, "max_dead_grad_frac": 0.05},

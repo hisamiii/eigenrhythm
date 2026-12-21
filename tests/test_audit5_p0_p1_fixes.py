@@ -268,8 +268,13 @@ def test_p0_5_needle_nan_fail_closed_and_real_p6_disjointness() -> None:
 
     # Read-only smoke check against real data/bench_p6 if present
     if (MAIN_DATA_ROOT / "bench_p6" / "fast_pack_p6f.npz").exists():
+        from eigenrhythm.bench.fast_eval import load_fast_pack
+
+        raw_pack = load_fast_pack(MAIN_DATA_ROOT / "bench_p6" / "fast_pack_p6f.npz")
         sp = load_bench_p6_splits(MAIN_DATA_ROOT)
         arts = sp["arts"]
+        # Proves canonicalization actually ran against WHERE chunk_status='ok' (10,247 rows)
+        assert len(np.unique(arts)) < len(np.unique(raw_pack.track_artist_id))
         leaks = 0
         for (tr_idx, _), tgts in zip(sp["test_train_items"], sp["test_targets"]):
             tr_arts = set(arts[tr_idx].tolist())
@@ -500,3 +505,77 @@ def test_p1_9_academic_suite_nan_labels_fail_closed_and_bootstrap_fixed_tags() -
     ci = _bootstrap_multilabel_ci(s, y, n_boot=80, seed=42)
     mid = 0.5 * (ci["macro_pr_auc"]["ci_low"] + ci["macro_pr_auc"]["ci_high"])
     assert abs(mid - base["macro_pr_auc"]) < 0.15
+
+
+# ---------------------------------------------------------------------------
+# Audit #5 Gate Regression Tests: Real ug1k ?mode=ro canonicalization +
+# _build_vocal_views allow_mask zero-leakage & score-gated non-identity
+# ---------------------------------------------------------------------------
+
+
+def test_audit5_gate_ug1k_real_readonly_canonicalize_smoke() -> None:
+    ug_dir = MAIN_DATA_ROOT / "bench_underground_1k"
+    if not (ug_dir / "corpus.sqlite").exists():
+        pytest.skip("bench_underground_1k corpus.sqlite not present locally")
+    import sqlite3
+
+    from eigenrhythm.bench.underground_1k.evaluate import load_ug1k_corpus
+
+    ug = load_ug1k_corpus(ug_dir, r6_seed=7)
+    arts = np.asarray(ug["track_artist_id"], dtype=np.int64)
+    con = sqlite3.connect(f"file:{ug_dir / 'corpus.sqlite'}?mode=ro", uri=True)
+    try:
+        raw_n_art = con.execute(
+            "SELECT COUNT(DISTINCT norm_artist) FROM catalog_tracks WHERE chunk_status = 'ok'"
+        ).fetchone()[0]
+    finally:
+        con.close()
+    assert len(np.unique(arts)) < int(raw_n_art), "Expected canonicalize_entity_artist_ids to merge duplicate ug1k artists"
+    # Zero canonical-artist overlap in cold splits
+    for csp in ug["c_splits"]:
+        te_arts = {int(arts[t]) for t in csp.test_tracks}
+        assert set(csp.seen_artists).isdisjoint(te_arts)
+
+
+def test_audit5_gate_bet12_vocal_allow_mask_and_gated_score_diff(tmp_path: Path) -> None:
+    from eigenrhythm.bench.eval_harness import assert_zero_leakage
+
+    bet12 = _load_script_module("scripts/eval_bet12_stage2_w2a.py", "eval_bet12_stage2_w2a_gate")
+    rng = np.random.default_rng(29)
+    N = 120
+    # Synthetic whisper hidden_mean_std (N, 3, 2, 32)
+    hs = rng.standard_normal((N, 3, 2, 32)).astype(np.float32)
+    X_base = rng.standard_normal((N, 32)).astype(np.float32)
+    mix_db = rng.uniform(-24.0, -6.0, size=N).astype(np.float32)
+    voc_act = np.concatenate([np.zeros(40, dtype=np.float32), np.full(80, 0.85, dtype=np.float32)])
+    held_mask = np.zeros(N, dtype=bool)
+    held_mask[-20:] = True
+
+    def _run_vocal_pipeline(hs_in: np.ndarray) -> np.ndarray:
+        p = tmp_path / "whisper_probe.npz"
+        np.savez(p, hidden_mean_std=hs_in.astype(np.float32))
+        vv, _, _ = bet12._build_vocal_views(
+            p, X_base, mix_db, voc_act, device="cpu", seed=7, allow_mask=~held_mask
+        )
+        return np.concatenate([vv["vocal_orth"]["emb"], vv["vocal_orth"]["rhub"][:, None]], axis=1)
+
+    # (a) Full _build_vocal_views with allow_mask=~held_mask passes Gate 1 (zero_leakage)
+    gate_res = assert_zero_leakage(_run_vocal_pipeline, hs, held_mask)
+    assert gate_res["passed"] is True
+    assert gate_res["max_abs_diff"] <= 1e-6
+
+    # (b) vocal_orth_gated_* differs from ungated vocal_orth on low-vocal tracks and never inverts instrumentals
+    base_scores = rng.standard_normal((8, N)).astype(np.float32)
+    solo_vocal = rng.standard_normal((8, N)).astype(np.float32)
+    solo_vocal[:, :40] = -2.5  # bad-match instrumentals
+    solo_vocal[:, 40:] = rng.uniform(-1.0, 2.5, size=(8, 80)).astype(np.float32)
+
+    blended_ungated = bet12.blend_base_with_vocal_view(base_scores, solo_vocal, 0.15, gate=None)
+    blended_gated = bet12.blend_base_with_vocal_view(base_scores, solo_vocal, 0.15, gate=voc_act)
+    # Must differ on low-vocal tracks
+    assert float(np.abs(blended_gated[:, :40] - blended_ungated[:, :40]).max()) > 1e-2
+    # Gated vocal contribution on instrumentals is strictly 0.0 (no promotion above vocal tracks)
+    g_contrib = bet12.apply_vocal_score_gate(solo_vocal, voc_act)
+    assert np.all(g_contrib[:, :40] == 0.0)
+    assert np.all(g_contrib[:, 40:] >= 0.0)
+

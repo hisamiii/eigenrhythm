@@ -369,10 +369,10 @@ def load_ug1k_corpus(bench_dir: Path, *, r6_seed: int = 7) -> dict:
     art_to_id = {a: i for i, a in enumerate(uniq_artists)}
     raw_track_artist_id = np.array([art_to_id[m["norm_artist"]] for m in cat_meta], dtype=np.int64)
     # Audit #5 P1-6: Canonicalize duplicate artist aliases via SPA-filtered MBID/Deezer union-find
-    track_artist_id, _ = canonicalize_entity_artist_ids(
+    track_artist_id = canonicalize_entity_artist_ids(
         raw_track_artist_id,
-        norm_artists=[m["norm_artist"] or "" for m in cat_meta],
         artist_mbids=[m.get("artist_mbid") or "" for m in cat_meta],
+        deezer_track_ids=[m.get("deezer_track_id") for m in cat_meta],
         deezer_artist_ids=[m.get("deezer_artist_id") for m in cat_meta],
     )
 

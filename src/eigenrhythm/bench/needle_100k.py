@@ -1672,24 +1672,27 @@ def load_bench_p6_splits(data_root: Path) -> dict[str, Any]:
         con = sqlite3.connect(f"file:{corpus_db}?mode=ro", uri=True)
         try:
             cols = {r[1] for r in con.execute("PRAGMA table_info(catalog_tracks)").fetchall()}
-            has_dz = "deezer_artist_id" in cols
-            if has_dz:
-                rows = con.execute(
-                    "SELECT norm_artist, artist_mbid, deezer_artist_id FROM catalog_tracks ORDER BY track_id"
-                ).fetchall()
-            else:
-                rows = con.execute(
-                    "SELECT norm_artist, artist_mbid, NULL FROM catalog_tracks ORDER BY track_id"
-                ).fetchall()
+            has_dz_art = "deezer_artist_id" in cols
+            has_dz_trk = "deezer_track_id" in cols
+            dz_trk_sel = "deezer_track_id" if has_dz_trk else "NULL"
+            dz_art_sel = "deezer_artist_id" if has_dz_art else "NULL"
+            where_sql = "WHERE chunk_status = 'ok'" if "chunk_status" in cols else ""
+            rows = con.execute(
+                f"SELECT track_id, artist_mbid, {dz_trk_sel}, {dz_art_sel} "
+                f"FROM catalog_tracks {where_sql} ORDER BY track_id"
+            ).fetchall()
         finally:
             con.close()
-        if len(rows) == len(arts):
-            arts, _ = canonicalize_entity_artist_ids(
-                arts,
-                norm_artists=[r[0] or "" for r in rows],
-                artist_mbids=[r[1] or "" for r in rows],
-                deezer_artist_ids=[r[2] for r in rows] if has_dz else None,
+        if len(rows) != len(arts):
+            raise RuntimeError(
+                f"bench_p6 corpus.sqlite ok-row count ({len(rows)}) != fast_pack_p6f.npz track count ({len(arts)})"
             )
+        arts = canonicalize_entity_artist_ids(
+            arts,
+            artist_mbids=[r[1] or "" for r in rows],
+            deezer_track_ids=[r[2] for r in rows] if has_dz_trk else None,
+            deezer_artist_ids=[r[3] for r in rows] if has_dz_art else None,
+        )
     held_r6 = np.asarray(pack.held_r6_indices, dtype=np.int64)
 
     eval_users, eval_orig_ids, _ = sample_stratified_1k_users(
