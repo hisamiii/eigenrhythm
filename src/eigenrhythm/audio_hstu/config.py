@@ -1,0 +1,141 @@
+"""Configuration & engagement tier contract for `AudioHSTU-ColBERT` (`#731`)."""
+
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass
+from typing import Any
+
+from eigenrhythm.encoder_v3.config import TASTE_DIRECT_ASPECT_INDEX
+
+# 4-tier graded engagement tokens (+ 0 padding)
+ENGAGEMENT_TIER_SKIP: int = -2
+ENGAGEMENT_TIER_ONE_AND_DONE: int = -1
+ENGAGEMENT_TIER_PAD: int = 0
+ENGAGEMENT_TIER_EXPLORATORY: int = 1
+ENGAGEMENT_TIER_STICKY: int = 2
+
+
+@dataclass
+class AudioHSTUConfig:
+    """Configuration for `AudioHSTU-ColBERT` (`~43M` params in `base()`, strictly 35-50M)."""
+
+    preset: str = "base"
+
+    # Input EncoderV3 contract (zero item-ID lookup tables!)
+    n_aspects: int = 8
+    d_aspect: int = 256
+    n_arc_tokens: int = 4
+    dynamics_dim: int = 16
+    taste_direct_index: int = TASTE_DIRECT_ASPECT_INDEX
+
+    # Fast+Medium HSTU Transducer (L=256)
+    d_model: int = 768
+    n_layers: int = 8
+    n_heads: int = 8
+    max_fast_len: int = 256
+    rope_theta: float = 10000.0
+    dropout: float = 0.0
+    layer_scale_init: float = 0.1
+
+    # Slow Memory Bank (<= 4,096 history -> K_long=16 persistent prototypes)
+    max_slow_len: int = 4096
+    n_slow_prototypes: int = 16
+    d_slow: int = 512
+    n_slow_layers: int = 2
+    n_slow_heads: int = 8
+    slow_ffn_dim: int = 1024
+
+    # Aspect-Routed ColBERT MaxSim Positive Prototypes (K_u = 16..32)
+    n_pos_prototypes: int = 24
+    n_pos_cross_layers: int = 1
+    pos_cross_ffn_dim: int = 1536
+    maxsim_temp: float = 0.0  # 0.0 => exact hard max_m; >0 => smooth logsumexp
+
+    # Skip/One-and-Done Veto Head (K_neg = 4..8)
+    n_neg_prototypes: int = 6
+    d_neg: int = 512
+    n_neg_heads: int = 8
+    n_neg_cross_layers: int = 1
+    neg_ffn_dim: int = 1024
+    max_veto_penalty: float = 6.0
+    veto_init_margin: float = 0.25
+    veto_init_beta: float = 4.0
+
+    # top5_csls anti-hubness & bounded calibrated scoring
+    csls_k: int = 5
+    csls_init_alpha: float = 0.25
+    max_csls_alpha: float = 1.0
+    arc_bonus_init: float = 0.10
+    init_logit_scale: float = 8.0
+    min_logit_scale: float = 1.0
+    max_logit_scale: float = 32.0
+    init_temperature: float = 1.0
+    min_temperature: float = 0.05
+    max_temperature: float = 5.0
+
+    def __post_init__(self) -> None:
+        if int(self.n_aspects) != 8:
+            raise ValueError(f"AudioHSTUConfig requires n_aspects=8, got {self.n_aspects}")
+        if int(self.d_model) % int(self.n_heads) != 0:
+            raise ValueError(f"d_model={self.d_model} not divisible by n_heads={self.n_heads}")
+        if (int(self.d_model) // int(self.n_heads)) % 2 != 0:
+            raise ValueError(f"head_dim={self.d_model // self.n_heads} must be even for FP32 RoPE")
+        if int(self.d_slow) % int(self.n_slow_heads) != 0:
+            raise ValueError(f"d_slow={self.d_slow} not divisible by n_slow_heads={self.n_slow_heads}")
+        if int(self.d_neg) % int(self.n_neg_heads) != 0:
+            raise ValueError(f"d_neg={self.d_neg} not divisible by n_neg_heads={self.n_neg_heads}")
+        if not (1 <= int(self.n_pos_prototypes) <= 64):
+            raise ValueError(f"n_pos_prototypes must be in [1, 64], got {self.n_pos_prototypes}")
+        if not (1 <= int(self.n_neg_prototypes) <= 32):
+            raise ValueError(f"n_neg_prototypes must be in [1, 32], got {self.n_neg_prototypes}")
+        if int(self.n_slow_prototypes) < 1:
+            raise ValueError(f"n_slow_prototypes must be >= 1, got {self.n_slow_prototypes}")
+        if float(self.max_veto_penalty) <= 0.0:
+            raise ValueError(f"max_veto_penalty must be > 0, got {self.max_veto_penalty}")
+        if not (0.0 < float(self.min_logit_scale) <= float(self.init_logit_scale) <= float(self.max_logit_scale)):
+            raise ValueError("logit_scale bounds invalid")
+        if not (0.0 < float(self.min_temperature) <= float(self.init_temperature) <= float(self.max_temperature)):
+            raise ValueError("temperature bounds invalid")
+
+    @classmethod
+    def base(cls, **overrides: Any) -> AudioHSTUConfig:
+        """Production `V6E1` `AudioHSTU-ColBERT` preset (~43M params, target 35-50M)."""
+        return cls(**overrides)
+
+    @classmethod
+    def tiny(cls, **overrides: Any) -> AudioHSTUConfig:
+        """Lightweight deterministic CPU preset (~1.2M params) for fast adversarial tests."""
+        params: dict[str, Any] = dict(
+            preset="tiny",
+            d_aspect=32,
+            n_arc_tokens=4,
+            dynamics_dim=16,
+            d_model=128,
+            n_layers=2,
+            n_heads=4,
+            max_fast_len=64,
+            max_slow_len=128,
+            n_slow_prototypes=4,
+            d_slow=64,
+            n_slow_layers=1,
+            n_slow_heads=4,
+            slow_ffn_dim=128,
+            n_pos_prototypes=8,
+            n_pos_cross_layers=1,
+            pos_cross_ffn_dim=256,
+            n_neg_prototypes=4,
+            d_neg=64,
+            n_neg_heads=4,
+            n_neg_cross_layers=1,
+            neg_ffn_dim=128,
+            dropout=0.0,
+        )
+        params.update(overrides)
+        return cls(**params)
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> AudioHSTUConfig:
+        return cls(**dict(data))

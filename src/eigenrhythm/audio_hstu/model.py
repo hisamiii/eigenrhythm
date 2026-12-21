@@ -1,0 +1,1114 @@
+"""`#731` V6E1 XLA-native `AudioHSTU-ColBERT` (`~35-50M` params).
+
+Architecture highlights:
+  - **Zero item-ID lookup tables** (`assert_no_item_id_tables()`): operates 100% on `EncoderV3`
+    multi-aspect audio vectors (`8 x 256-d` + `4 x 256-d` arc tokens + `16-d` dynamics).
+  - **Fast+Medium HSTU Transducer (`L = 256`)**: pointwise-gated SiLU attention (Zhai et al.,
+    ICML 2024) with per-head `QK-Norm`, `FP32 RoPE` (`apply_rope_indexed`), continuous `log-dt`,
+    `session_id` boundaries, dual-timescale exponential decay, and 4-tier graded engagement tokens
+    (`skip=-2`, `one-and-done=-1`, `exploratory=+1`, `sticky=+2`). Strictly `ts[t+1]` causal!
+  - **Slow Memory Bank (`<= 4,096` history -> `K_long = 16` prototypes)**: static-shape
+    cross-attention compression weighted by `log1p(play_count)` and `sticky_flag`.
+  - **Aspect-Routed ColBERT MaxSim + `top5_csls` + `SkipVetoHead`**: `K_u = 16..32` positive
+    aspect-aware prototypes + per-user aspect gate `g_u in Delta^8` + `K_neg = 4..8` bounded
+    non-positive skip/one-and-done veto prototypes + static-shape `top5_csls` hubness suppression.
+  - **`0%-CF` pure-audio mode**: `pure_audio_only=True` cleanly zeros `v_taste_direct` (aspect 7)
+    and renormalizes `g_u` over acoustic aspects `0..6`.
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+from typing import Any
+
+import torch
+import torch.nn.functional as F
+from torch import nn
+
+from eigenrhythm.audio_hstu.config import (
+    ENGAGEMENT_TIER_ONE_AND_DONE,
+    ENGAGEMENT_TIER_PAD,
+    ENGAGEMENT_TIER_SKIP,
+    AudioHSTUConfig,
+)
+from eigenrhythm.encoder_v1.model import RMSNorm, SwiGLUConformerFFN, _build_rope_cache
+from eigenrhythm.encoder_v2.backbone import apply_rope_indexed
+
+
+def _safe_l2_normalize(x: torch.Tensor, dim: int = -1, eps: float = 1e-6) -> torch.Tensor:
+    xf = x.float()
+    norm = xf.norm(dim=dim, keepdim=True)
+    out = torch.where(norm > eps, xf / norm.clamp_min(eps), torch.zeros_like(xf))
+    return out.to(dtype=x.dtype)
+
+
+def _inv_softplus(y: float) -> float:
+    return math.log(math.expm1(max(float(y), 1e-4)))
+
+
+def _mask_last_valid_position(values: torch.Tensor, valid_mask: torch.Tensor) -> torch.Tensor:
+    """Zero out the final valid position `L_b - 1` per batch row (prevents unshifted `ts[t+1]` skip leakage)."""
+    B, T = valid_mask.shape
+    idx = torch.arange(T, device=valid_mask.device, dtype=torch.long).unsqueeze(0).expand(B, T)
+    valid_pos = torch.where(valid_mask, idx, torch.full_like(idx, -1))
+    last_pos = valid_pos.max(dim=-1, keepdim=True).values  # (B, 1)
+    is_last = valid_mask & (idx == last_pos)
+    return values.masked_fill(is_last, 0.0)
+
+
+@dataclass
+class TrackV3Features:
+    """`EncoderV3-Chunk/AggNet` track representation for history or candidate tracks (`*lead` leading dims)."""
+
+    aspects: torch.Tensor  # (*lead, 8, d_aspect)
+    arc_tokens: torch.Tensor  # (*lead, K_s=4, d_aspect)
+    dynamics_16: torch.Tensor  # (*lead, 16) with [..., 8] == mix_db
+
+    @property
+    def lead_shape(self) -> tuple[int, ...]:
+        return tuple(self.aspects.shape[:-2])
+
+    def to(
+        self,
+        device: torch.device | str | None = None,
+        dtype: torch.dtype | None = None,
+    ) -> TrackV3Features:
+        return TrackV3Features(
+            aspects=self.aspects.to(device=device, dtype=dtype),
+            arc_tokens=self.arc_tokens.to(device=device, dtype=dtype),
+            dynamics_16=self.dynamics_16.to(device=device, dtype=dtype),
+        )
+
+    def with_pure_audio_only(self, taste_direct_index: int = 7) -> TrackV3Features:
+        """Zero out `v_taste_direct` (aspect 7) for strict `0%-CF` pure-audio scoring."""
+        mask = torch.ones((self.aspects.shape[-2], 1), device=self.aspects.device, dtype=self.aspects.dtype)
+        mask[int(taste_direct_index), 0] = 0.0
+        view_shape = (1,) * (self.aspects.ndim - 2) + (self.aspects.shape[-2], 1)
+        return TrackV3Features(
+            aspects=self.aspects * mask.view(view_shape),
+            arc_tokens=self.arc_tokens,
+            dynamics_16=self.dynamics_16,
+        )
+
+    def gather_leading(self, indices: torch.Tensor) -> TrackV3Features:
+        """Static-shape XLA-safe `index_select` gather from a 1D catalog `(N, ...)`."""
+        idx = indices.to(device=self.aspects.device)
+        if idx.dtype not in (torch.int32, torch.int64):
+            idx = idx.to(dtype=torch.int64)
+        lead = tuple(idx.shape)
+        flat_idx = idx.reshape(-1)
+
+        def _sel(t: torch.Tensor) -> torch.Tensor:
+            return torch.index_select(t, 0, flat_idx).reshape(*lead, *t.shape[1:])
+
+        return TrackV3Features(
+            aspects=_sel(self.aspects),
+            arc_tokens=_sel(self.arc_tokens),
+            dynamics_16=_sel(self.dynamics_16),
+        )
+
+    @classmethod
+    def from_encoder_v3_outputs(cls, outputs: dict[str, torch.Tensor]) -> TrackV3Features:
+        return cls(
+            aspects=outputs["aspects"],
+            arc_tokens=outputs["arc_tokens"],
+            dynamics_16=outputs["dynamics_16"],
+        )
+
+
+@dataclass
+class GradedEngagement:
+    """Strictly causal 4-tier graded engagement & temporal context for Fast+Medium HSTU `(B, L)`.
+
+    All signals at position `t` MUST be observable at or before `ts[t]`.
+    `tier` values: `-2` (skip/hate), `-1` (one-and-done), `0` (pad/unknown), `+1` (exploratory), `+2` (sticky).
+    """
+
+    tier: torch.Tensor  # (B, L) int in {-2, -1, 0, 1, 2}
+    delta_prev_sec: torch.Tensor  # (B, L) float >= 0.0 (ts[t] - ts[t-1])
+    session_id: torch.Tensor  # (B, L) int >= 0 (monotone session id)
+    play_count: torch.Tensor  # (B, L) float >= 0.0 (causal plays so far)
+    completion_ratio: torch.Tensor  # (B, L) float in [0, 1]
+    is_skip_proxy: torch.Tensor | None = None  # optional (B, L) 0/1 (last valid pos auto-masked!)
+
+    def to(
+        self,
+        device: torch.device | str | None = None,
+        dtype: torch.dtype | None = None,
+    ) -> GradedEngagement:
+        return GradedEngagement(
+            tier=self.tier.to(device=device),
+            delta_prev_sec=self.delta_prev_sec.to(device=device, dtype=dtype),
+            session_id=self.session_id.to(device=device),
+            play_count=self.play_count.to(device=device, dtype=dtype),
+            completion_ratio=self.completion_ratio.to(device=device, dtype=dtype),
+            is_skip_proxy=(
+                self.is_skip_proxy.to(device=device, dtype=dtype)
+                if self.is_skip_proxy is not None
+                else None
+            ),
+        )
+
+
+@dataclass
+class SlowMemoryInput:
+    """Static-shape padded long-term user history (`<= 4,096` events) for `SlowMemoryBank`."""
+
+    aspects: torch.Tensor  # (B, L_slow, 8, d_aspect)
+    play_count: torch.Tensor  # (B, L_slow) float >= 0.0
+    sticky_flag: torch.Tensor  # (B, L_slow) float in {0.0, 1.0}
+    valid_mask: torch.Tensor  # (B, L_slow) bool
+
+    def to(
+        self,
+        device: torch.device | str | None = None,
+        dtype: torch.dtype | None = None,
+    ) -> SlowMemoryInput:
+        return SlowMemoryInput(
+            aspects=self.aspects.to(device=device, dtype=dtype),
+            play_count=self.play_count.to(device=device, dtype=dtype),
+            sticky_flag=self.sticky_flag.to(device=device, dtype=dtype),
+            valid_mask=self.valid_mask.to(device=device, dtype=torch.bool),
+        )
+
+
+def compute_static_top5_csls_hubness(
+    cand_aspects: torch.Tensor,
+    *,
+    k: int = 5,
+    aspect_weights: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Static-shape XLA-safe `top5_csls` hubness `r_top5` over a candidate pool.
+
+    Accepts shared catalog `(C, 8, Da)` -> `(C,)` OR per-user pool `(B, C, 8, Da)` -> `(B, C)`.
+    Uses pure matmul + masked diagonal + `torch.topk` with zero dynamic shapes.
+    """
+    if cand_aspects.ndim == 3:
+        C, M, Da = cand_aspects.shape
+        x = cand_aspects.float()
+        if aspect_weights is not None:
+            w = aspect_weights.float().view(1, M, 1)
+            x = x * torch.sqrt(w.clamp_min(0.0))
+        flat = _safe_l2_normalize(x.reshape(C, M * Da), dim=-1)
+        if C <= 1:
+            return cand_aspects.new_zeros((C,), dtype=torch.float32)
+        k_eff = min(int(k), C - 1)
+        sim = flat @ flat.T  # (C, C)
+        eye = torch.eye(C, device=cand_aspects.device, dtype=torch.bool)
+        sim = sim.masked_fill(eye, -2.0)
+        top_vals = torch.topk(sim, k=k_eff, dim=-1, largest=True).values
+        return top_vals.mean(dim=-1)
+
+    if cand_aspects.ndim == 4:
+        B, C, M, Da = cand_aspects.shape
+        x = cand_aspects.float()
+        if aspect_weights is not None:
+            w = aspect_weights.float()
+            if w.ndim == 1:
+                w = w.view(1, 1, M, 1)
+            elif w.ndim == 2:
+                w = w.view(B, 1, M, 1)
+            x = x * torch.sqrt(w.clamp_min(0.0))
+        flat = _safe_l2_normalize(x.reshape(B, C, M * Da), dim=-1)
+        if C <= 1:
+            return cand_aspects.new_zeros((B, C), dtype=torch.float32)
+        k_eff = min(int(k), C - 1)
+        sim = torch.bmm(flat, flat.transpose(1, 2))  # (B, C, C)
+        eye = torch.eye(C, device=cand_aspects.device, dtype=torch.bool).unsqueeze(0)
+        sim = sim.masked_fill(eye, -2.0)
+        top_vals = torch.topk(sim, k=k_eff, dim=-1, largest=True).values
+        return top_vals.mean(dim=-1)
+
+    raise ValueError(f"cand_aspects must be 3D or 4D, got shape {tuple(cand_aspects.shape)}")
+
+
+class HSTUBlock(nn.Module):
+    """Pointwise-gated Hierarchical Sequential Transduction Unit (`Zhai et al., ICML 2024`).
+
+    Strictly causal (`j <= i` intersected with `valid_mask[j]`, self-diagonal unmasked on padded
+    rows for zero `NaN` gradients), with per-head `QK-Norm`, `FP32 RoPE`, continuous causal `log-dt`
+    + `session_id` relative attention bias, dual-timescale exponential decay, and `LayerScale`.
+    """
+
+    def __init__(
+        self,
+        d_model: int,
+        n_heads: int,
+        *,
+        dropout: float = 0.0,
+        layer_scale_init: float = 0.1,
+    ):
+        super().__init__()
+        self.d_model = int(d_model)
+        self.n_heads = int(n_heads)
+        self.head_dim = self.d_model // self.n_heads
+        self.scale = 1.0 / math.sqrt(float(self.head_dim))
+
+        self.in_norm = RMSNorm(self.d_model)
+        self.uvqk = nn.Linear(self.d_model, 4 * self.d_model, bias=False)
+        self.q_norm = RMSNorm(self.head_dim)
+        self.k_norm = RMSNorm(self.head_dim)
+        self.attn_norm = RMSNorm(self.d_model)
+        self.out_proj = nn.Linear(self.d_model, self.d_model, bias=False)
+        self.drop = nn.Dropout(float(dropout))
+        self.ls = nn.Parameter(torch.full((self.d_model,), float(layer_scale_init)))
+
+        # Dual-timescale per-head causal relative time + session bias:
+        # half heads fast (session-local minutes/hours), half heads medium (30-180d drift)
+        half_h = max(1, self.n_heads // 2)
+        fast_rates = [0.25 * (1.6**i) for i in range(half_h)]
+        med_rates = [0.01 * (1.8**i) for i in range(self.n_heads - half_h)]
+        init_rates = torch.tensor(fast_rates + med_rates, dtype=torch.float32)
+        self.raw_time_decay = nn.Parameter(torch.tensor([_inv_softplus(float(r)) for r in init_rates]))
+        self.same_session_bias = nn.Parameter(torch.full((self.n_heads,), 0.15, dtype=torch.float32))
+        self.rel_pos_decay = nn.Parameter(torch.full((self.n_heads,), _inv_softplus(0.02), dtype=torch.float32))
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        valid_mask: torch.Tensor,
+        cum_time_sec: torch.Tensor,
+        session_id: torch.Tensor,
+    ) -> torch.Tensor:
+        """Run one strictly causal HSTU block over `(B, L, D)`."""
+        B, L, D = x.shape
+        H, Dh = self.n_heads, self.head_dim
+        dtype = x.dtype
+        device = x.device
+
+        h = self.in_norm(x)
+        uvqk = F.silu(self.uvqk(h))
+        u, v, q, k = uvqk.chunk(4, dim=-1)
+
+        q = self.q_norm(q.reshape(B, L, H, Dh)).transpose(1, 2)  # (B, H, L, Dh)
+        k = self.k_norm(k.reshape(B, L, H, Dh)).transpose(1, 2)
+        v = v.reshape(B, L, H, Dh).transpose(1, 2)
+
+        q = apply_rope_indexed(q, cos, sin, pos_ids=None)
+        k = apply_rope_indexed(k, cos, sin, pos_ids=None)
+
+        # Pairwise causal time gap `dt(i, j) = max(cum_time[i] - cum_time[j], 0)` depends ONLY on <= i
+        dt_ij = (cum_time_sec.unsqueeze(2) - cum_time_sec.unsqueeze(1)).clamp_min(0.0)  # (B, L, L)
+        log_dt_ij = torch.log1p(dt_ij / 60.0)  # minutes scale
+        same_sess = (session_id.unsqueeze(2) == session_id.unsqueeze(1)).float()  # (B, L, L)
+        pos_idx = torch.arange(L, device=device, dtype=torch.float32)
+        dist_ij = (pos_idx.unsqueeze(1) - pos_idx.unsqueeze(0)).clamp_min(0.0)  # (L, L)
+
+        time_decay = F.softplus(self.raw_time_decay.float()).view(1, H, 1, 1)
+        pos_decay = F.softplus(self.rel_pos_decay.float()).view(1, H, 1, 1)
+        sess_b = self.same_session_bias.float().view(1, H, 1, 1)
+        rel_bias = (
+            -time_decay * log_dt_ij.unsqueeze(1)
+            - pos_decay * torch.log1p(dist_ij).view(1, 1, L, L)
+            + sess_b * same_sess.unsqueeze(1)
+        )  # (B, H, L, L)
+
+        # Strict causal mask: j <= i AND valid_mask[b, j]; unmask self-diagonal on padded rows (zero NaN)
+        causal_tri = torch.tril(torch.ones((L, L), device=device, dtype=torch.bool))  # (L, L)
+        eye = torch.eye(L, device=device, dtype=torch.bool).unsqueeze(0)
+        allow = (causal_tri.unsqueeze(0) & valid_mask.unsqueeze(1)) | eye  # (B, L, L)
+        # Strictly zero-out non-causal/invalid entries AFTER pointwise SiLU (true HSTU normalization)
+        scores = torch.matmul(q.float() * self.scale, k.float().transpose(-2, -1)) + rel_bias
+        # Clamp scores mildly before SiLU for numerical stability in long sequences
+        scores = scores.clamp(-20.0, 20.0)
+        attn_unnorm = F.silu(scores) * allow.unsqueeze(1).float()
+        denom = allow.float().sum(dim=-1, keepdim=True).clamp_min(1.0).unsqueeze(1)  # (B, 1, L, 1)
+        attn = (attn_unnorm / denom).to(dtype=dtype)
+        attn = self.drop(attn)
+
+        agg = torch.matmul(attn, v).transpose(1, 2).reshape(B, L, D)
+        gated = self.attn_norm(agg) * u
+        out = self.out_proj(gated)
+        y = x + self.ls.to(dtype=out.dtype) * out
+        return y.masked_fill(~valid_mask.unsqueeze(-1), 0.0)
+
+
+class _CrossAttnBlock(nn.Module):
+    """Static-shape QK-Norm Multi-Head Cross-Attention + SwiGLU block (zero NaN on all-False masks)."""
+
+    def __init__(
+        self,
+        d_model: int,
+        n_heads: int,
+        ffn_dim: int,
+        *,
+        dropout: float = 0.0,
+    ):
+        super().__init__()
+        self.d_model = int(d_model)
+        self.n_heads = int(n_heads)
+        self.head_dim = self.d_model // self.n_heads
+        self.scale = 1.0 / math.sqrt(float(self.head_dim))
+
+        self.q_in_norm = RMSNorm(self.d_model)
+        self.kv_in_norm = RMSNorm(self.d_model)
+        self.q_proj = nn.Linear(self.d_model, self.d_model, bias=False)
+        self.k_proj = nn.Linear(self.d_model, self.d_model, bias=False)
+        self.v_proj = nn.Linear(self.d_model, self.d_model, bias=False)
+        self.q_norm = RMSNorm(self.head_dim)
+        self.k_norm = RMSNorm(self.head_dim)
+        self.out_proj = nn.Linear(self.d_model, self.d_model, bias=False)
+        self.drop = nn.Dropout(float(dropout))
+
+        self.ln_ff = RMSNorm(self.d_model)
+        self.ff = SwiGLUConformerFFN(self.d_model, ffn_dim, dropout=float(dropout))
+
+    def forward(
+        self,
+        q_in: torch.Tensor,
+        kv_in: torch.Tensor,
+        kv_valid_mask: torch.Tensor,
+    ) -> torch.Tensor:
+        B, Q, D = q_in.shape
+        S = kv_in.shape[1]
+        H, Dh = self.n_heads, self.head_dim
+        dtype = q_in.dtype
+
+        kv_m = kv_valid_mask.to(device=q_in.device, dtype=torch.bool)
+        has_any = kv_m.any(dim=-1)  # (B,)
+        kv_safe = kv_m.clone()
+        k0 = torch.zeros_like(kv_safe)
+        k0[:, 0] = ~has_any
+        kv_safe = kv_safe | k0
+
+        qh = self.q_norm(self.q_proj(self.q_in_norm(q_in)).reshape(B, Q, H, Dh)).transpose(1, 2)
+        kvh = self.kv_in_norm(kv_in)
+        kh = self.k_norm(self.k_proj(kvh).reshape(B, S, H, Dh)).transpose(1, 2)
+        vh = self.v_proj(kvh).reshape(B, S, H, Dh).transpose(1, 2)
+
+        scores = torch.matmul(qh.float() * self.scale, kh.float().transpose(-2, -1))
+        scores = scores.masked_fill(~kv_safe[:, None, None, :], -1e4)
+        w = torch.softmax(scores, dim=-1).to(dtype=dtype)
+        w = w * kv_m[:, None, None, :].to(dtype=dtype)
+        w = self.drop(w)
+
+        ctx = torch.matmul(w, vh).transpose(1, 2).reshape(B, Q, D)
+        x = q_in + self.out_proj(ctx)
+        x = x + self.ff(self.ln_ff(x))
+        return torch.where(has_any[:, None, None], x, torch.zeros_like(x))
+
+
+class SlowMemoryBank(nn.Module):
+    """Static-shape long-term memory bank compressing `<= 4,096` history events into `K_long = 16` prototypes."""
+
+    def __init__(self, cfg: AudioHSTUConfig):
+        super().__init__()
+        self.cfg = cfg
+        self.n_slow_prototypes = int(cfg.n_slow_prototypes)
+        self.d_slow = int(cfg.d_slow)
+
+        in_dim = cfg.n_aspects * cfg.d_aspect + 3  # aspects + log_plays + play_sat + sticky_flag
+        self.in_norm = RMSNorm(in_dim)
+        self.in_proj = nn.Linear(in_dim, self.d_slow, bias=False)
+        self.queries = nn.Parameter(
+            torch.randn(self.n_slow_prototypes, self.d_slow) * (1.0 / math.sqrt(float(self.d_slow)))
+        )
+        self.blocks = nn.ModuleList([
+            _CrossAttnBlock(
+                self.d_slow,
+                cfg.n_slow_heads,
+                cfg.slow_ffn_dim,
+                dropout=cfg.dropout,
+            )
+            for _ in range(int(cfg.n_slow_layers))
+        ])
+        self.out_norm = RMSNorm(self.d_slow)
+        self.to_fast = nn.Linear(self.d_slow, cfg.d_model, bias=False)
+
+    def forward(
+        self,
+        slow_input: SlowMemoryInput | None,
+        *,
+        batch_size: int,
+        device: torch.device,
+        dtype: torch.dtype,
+        pure_audio_only: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return `(slow_bank: (B, K_long, d_model), slow_has_any: (B,) bool)`."""
+        if slow_input is None:
+            return (
+                torch.zeros((batch_size, self.n_slow_prototypes, self.cfg.d_model), device=device, dtype=dtype),
+                torch.zeros((batch_size,), device=device, dtype=torch.bool),
+            )
+
+        vm = slow_input.valid_mask.to(device=device, dtype=torch.bool)
+        B, L_s = vm.shape
+        asp = torch.where(
+            vm[:, :, None, None],
+            torch.nan_to_num(slow_input.aspects.to(device=device, dtype=dtype), nan=0.0, posinf=0.0, neginf=0.0),
+            torch.zeros_like(slow_input.aspects, device=device, dtype=dtype),
+        )
+        if pure_audio_only:
+            m_td = torch.ones((1, 1, self.cfg.n_aspects, 1), device=device, dtype=dtype)
+            m_td[:, :, self.cfg.taste_direct_index, :] = 0.0
+            asp = asp * m_td
+
+        plays = torch.where(
+            vm,
+            torch.nan_to_num(slow_input.play_count.to(device=device, dtype=torch.float32), nan=0.0, posinf=1e4, neginf=0.0).clamp_min(0.0),
+            torch.zeros((B, L_s), device=device, dtype=torch.float32),
+        )
+        log_p = torch.log1p(plays)
+        p_norm = log_p / 4.0
+        p_sat = log_p / (1.0 + log_p)
+        sticky = torch.where(
+            vm,
+            torch.nan_to_num(slow_input.sticky_flag.to(device=device, dtype=torch.float32), nan=0.0, posinf=1.0, neginf=0.0).clamp(0.0, 1.0),
+            torch.zeros((B, L_s), device=device, dtype=torch.float32),
+        )
+
+        # Balance 3 scalar features to unit-sphere scale
+        sc_scale = 1.0 / math.sqrt(512.0)
+        sc_feats = torch.stack([p_norm, p_sat, sticky], dim=-1).to(dtype=dtype) * sc_scale
+        kv_in = torch.cat([asp.reshape(B, L_s, -1), sc_feats], dim=-1)
+        kv = self.in_proj(self.in_norm(kv_in)).masked_fill(~vm.unsqueeze(-1), 0.0)
+
+        q = self.queries.to(dtype=dtype).unsqueeze(0).expand(B, self.n_slow_prototypes, self.d_slow)
+        for blk in self.blocks:
+            q = blk(q, kv, vm)
+        q = self.to_fast(self.out_norm(q))
+        has_any = vm.any(dim=-1)
+        q = torch.where(has_any[:, None, None], q, torch.zeros_like(q))
+        return q, has_any
+
+
+class AspectSkipVetoHead(nn.Module):
+    """Aspect-routed negative skip/one-and-done veto head producing bounded non-positive penalties `[-max_veto, 0]`."""
+
+    def __init__(self, cfg: AudioHSTUConfig):
+        super().__init__()
+        self.cfg = cfg
+        self.n_neg_prototypes = int(cfg.n_neg_prototypes)
+        self.n_aspects = int(cfg.n_aspects)
+        self.d_aspect = int(cfg.d_aspect)
+        self.d_neg = int(cfg.d_neg)
+        self.max_veto_penalty = float(cfg.max_veto_penalty)
+
+        # Fuse track aspects + causal history context + severity scalar -> d_neg
+        kv_in_dim = self.n_aspects * self.d_aspect + cfg.d_model + 1
+        self.kv_fuse = nn.Sequential(
+            RMSNorm(kv_in_dim),
+            nn.Linear(kv_in_dim, self.d_neg, bias=False),
+            nn.SiLU(),
+            nn.Linear(self.d_neg, self.d_neg, bias=False),
+        )
+        self.neg_queries = nn.Parameter(
+            torch.randn(self.n_neg_prototypes, self.d_neg) * (1.0 / math.sqrt(float(self.d_neg)))
+        )
+        self.cross_blocks = nn.ModuleList([
+            _CrossAttnBlock(
+                self.d_neg,
+                cfg.n_neg_heads,
+                cfg.neg_ffn_dim,
+                dropout=cfg.dropout,
+            )
+            for _ in range(int(cfg.n_neg_cross_layers))
+        ])
+        self.out_norm = RMSNorm(self.d_neg)
+        self.neg_aspect_proj = nn.Linear(self.d_neg, self.n_aspects * self.d_aspect, bias=False)
+        self.neg_weight_head = nn.Linear(self.d_neg, 1)
+
+        self.raw_beta = nn.Parameter(torch.tensor(_inv_softplus(cfg.veto_init_beta), dtype=torch.float32))
+        self.margin = nn.Parameter(torch.tensor(float(cfg.veto_init_margin), dtype=torch.float32))
+
+    def encode_neg_prototypes(
+        self,
+        hist_ctx: torch.Tensor,
+        hist_aspects: torch.Tensor,
+        tier: torch.Tensor,
+        hist_mask: torch.Tensor,
+        *,
+        is_skip_proxy: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Cross-attend negative prototypes over Tier `-2` (skip) and Tier `-1` (one-and-done) events."""
+        B, L, M, Da = hist_aspects.shape
+        device = hist_ctx.device
+        dtype = hist_ctx.dtype
+        hm = hist_mask.to(device=device, dtype=torch.bool)
+        tier_l = tier.to(device=device, dtype=torch.long)
+
+        # Tier -2 (hard skip, severity 1.0) and Tier -1 (one-and-done, severity 0.5)
+        is_hard_skip = hm & (tier_l == ENGAGEMENT_TIER_SKIP)
+        is_oad = hm & (tier_l == ENGAGEMENT_TIER_ONE_AND_DONE)
+        neg_mask = is_hard_skip | is_oad
+        severity = torch.where(is_hard_skip, torch.ones((B, L), device=device), torch.zeros((B, L), device=device))
+        severity = torch.where(is_oad, torch.full((B, L), 0.5, device=device), severity)
+
+        if is_skip_proxy is not None:
+            # Strict ts[t+1] causality: mask unshifted skip proxy on the last valid event L_b - 1!
+            sp_clean = torch.nan_to_num(
+                is_skip_proxy.to(device=device, dtype=torch.float32), nan=0.0, posinf=0.0, neginf=0.0
+            ).clamp(0.0, 1.0)
+            sp_causal = _mask_last_valid_position(sp_clean, hm)
+            sp_flag = hm & (sp_causal >= 0.5)
+            neg_mask = neg_mask | sp_flag
+            severity = torch.where(sp_flag, torch.clamp(severity, min=0.8), severity)
+
+        has_neg = neg_mask.any(dim=-1)  # (B,)
+
+        kv_raw = torch.cat(
+            [
+                hist_aspects.reshape(B, L, M * Da),
+                hist_ctx,
+                severity.unsqueeze(-1).to(dtype=dtype) * (1.0 / math.sqrt(512.0)),
+            ],
+            dim=-1,
+        )
+        kv = self.kv_fuse(kv_raw).masked_fill(~neg_mask.unsqueeze(-1), 0.0)
+
+        q = self.neg_queries.to(dtype=dtype).unsqueeze(0).expand(B, self.n_neg_prototypes, self.d_neg)
+        for blk in self.cross_blocks:
+            q = blk(q, kv, neg_mask)
+        q = self.out_norm(q)
+
+        q_neg = _safe_l2_normalize(
+            self.neg_aspect_proj(q).reshape(B, self.n_neg_prototypes, M, Da),
+            dim=-1,
+        )
+        w_neg = torch.softmax(self.neg_weight_head(q).squeeze(-1).float(), dim=-1).to(dtype=dtype)
+        return q_neg, w_neg, has_neg
+
+    def compute_veto(
+        self,
+        q_neg: torch.Tensor,
+        w_neg: torch.Tensor,
+        has_neg: torch.Tensor,
+        g_u: torch.Tensor,
+        cand_aspects: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Compute bounded non-positive aspect-routed veto penalty `(B, C)` in `[-max_veto, 0.0]`."""
+        q = q_neg.float()  # (B, K_neg, 8, Da)
+        c = cand_aspects.float()
+        if c.ndim == 3:
+            # Shared candidates (C, 8, Da) -> (B, C, K_neg, 8)
+            sim_a = torch.einsum("bkad,cad->bcka", q, c)
+        elif c.ndim == 4:
+            # Per-user candidates (B, C, 8, Da) -> (B, C, K_neg, 8)
+            sim_a = torch.einsum("bkad,bcad->bcka", q, c)
+        else:
+            raise ValueError(f"cand_aspects must be 3D or 4D, got {tuple(cand_aspects.shape)}")
+
+        # Weight aspect matches by user's aspect gate g_u: (B, 1, 1, 8)
+        proto_sim = (sim_a * g_u.float()[:, None, None, :]).sum(dim=-1)  # (B, C, K_neg)
+        worst = proto_sim.max(dim=-1).values
+        weighted = (proto_sim * w_neg.float().unsqueeze(1)).sum(dim=-1)
+        neg_match = 0.65 * worst + 0.35 * weighted  # (B, C)
+
+        beta = F.softplus(self.raw_beta.float()) + 1e-3
+        excess = F.softplus(beta * (neg_match - self.margin.float()))
+        bounded = self.max_veto_penalty * torch.tanh(excess / self.max_veto_penalty)
+        veto_f32 = torch.where(has_neg.unsqueeze(-1), -bounded, torch.zeros_like(bounded))
+        return veto_f32.to(dtype=q_neg.dtype), neg_match.to(dtype=q_neg.dtype)
+
+
+class AudioHSTUColBERT(nn.Module):
+    """Unified `AudioHSTU-ColBERT` (`~35-50M` params, XLA-native, zero item-ID lookup tables)."""
+
+    def __init__(self, cfg: AudioHSTUConfig | None = None):
+        super().__init__()
+        self.cfg = cfg or AudioHSTUConfig.base()
+        c = self.cfg
+
+        # 0. Strictly linear zero-bias per-aspect item projection W_item_a (identity init, foldable into EncoderV3!)
+        self.item_aspect_proj = nn.Parameter(
+            torch.eye(c.d_aspect, dtype=torch.float32).unsqueeze(0).repeat(c.n_aspects, 1, 1)
+        )
+
+        # 1. Track + 4-tier graded engagement tokenizer (zero item-ID tables; only 5 engagement tier embeddings!)
+        track_in_dim = c.n_aspects * c.d_aspect + c.n_arc_tokens * c.d_aspect + c.dynamics_dim
+        self.track_in_norm = RMSNorm(track_in_dim)
+        self.track_proj = nn.Linear(track_in_dim, c.d_model, bias=False)
+
+        # Tier mapping {-2, -1, 0, +1, +2} -> {0, 1, 2, 3, 4} (5 tokens total, NOT item IDs!)
+        self.tier_emb = nn.Embedding(5, c.d_model)
+        nn.init.normal_(self.tier_emb.weight, mean=0.0, std=0.02)
+
+        # Continuous causal temporal + engagement FiLM (10 features: comp, comp^2, log_plays, play_sat,
+        # 5 multi-scale log_dt, session_boundary)
+        self.eng_in_norm = RMSNorm(10)
+        self.eng_film = nn.Sequential(
+            nn.Linear(10, c.d_model // 2),
+            nn.SiLU(),
+            nn.Linear(c.d_model // 2, 2 * c.d_model),
+        )
+        nn.init.zeros_(self.eng_film[-1].bias)
+        nn.init.normal_(self.eng_film[-1].weight, mean=0.0, std=0.02)
+        self.tok_out_norm = RMSNorm(c.d_model)
+
+        # 2. Fast+Medium HSTU Transducer (L=256) + FP32 RoPE cache
+        cos, sin = _build_rope_cache(c.max_fast_len, c.d_model // c.n_heads, base=c.rope_theta)
+        self.register_buffer("rope_cos", cos, persistent=False)
+        self.register_buffer("rope_sin", sin, persistent=False)
+        self.hstu_blocks = nn.ModuleList([
+            HSTUBlock(
+                c.d_model,
+                c.n_heads,
+                dropout=c.dropout,
+                layer_scale_init=c.layer_scale_init,
+            )
+            for _ in range(int(c.n_layers))
+        ])
+        self.hstu_out_norm = RMSNorm(c.d_model)
+
+        # 3. Slow Memory Bank (<= 4,096 -> K_long=16 prototypes)
+        self.slow_bank = SlowMemoryBank(c)
+
+        # 4. Positive Aspect-Routed ColBERT Prototype Readout (K_u = 16..32) + Per-User Aspect Gate g_u
+        self.pos_queries = nn.Parameter(
+            torch.randn(c.n_pos_prototypes, c.d_model) * (1.0 / math.sqrt(float(c.d_model)))
+        )
+        self.pos_cross_blocks = nn.ModuleList([
+            _CrossAttnBlock(
+                c.d_model,
+                c.n_heads,
+                c.pos_cross_ffn_dim,
+                dropout=c.dropout,
+            )
+            for _ in range(int(c.n_pos_cross_layers))
+        ])
+        self.pos_out_norm = RMSNorm(c.d_model)
+        self.pos_aspect_proj = nn.Linear(c.d_model, c.n_aspects * c.d_aspect, bias=False)
+        self.arc_query_proj = nn.Linear(c.d_model, c.d_aspect, bias=False)
+
+        # Per-user aspect gating network g_u in Delta^8
+        self.aspect_gate_mlp = nn.Sequential(
+            RMSNorm(c.d_model),
+            nn.Linear(c.d_model, c.d_model // 4),
+            nn.SiLU(),
+            nn.Linear(c.d_model // 4, c.n_aspects),
+        )
+        nn.init.zeros_(self.aspect_gate_mlp[-1].weight)
+        nn.init.zeros_(self.aspect_gate_mlp[-1].bias)
+
+        # 5. Aspect-Routed Skip/One-and-Done Veto Head
+        self.skip_veto = AspectSkipVetoHead(c)
+
+        # 6. Bounded Calibrated Scoring Parameters (`top5_csls` alpha, arc bonus, logit_scale, temperature)
+        self.raw_csls_alpha = nn.Parameter(torch.tensor(_inv_softplus(c.csls_init_alpha), dtype=torch.float32))
+        self.arc_bonus_weight = nn.Parameter(torch.tensor(float(c.arc_bonus_init), dtype=torch.float32))
+        self.raw_logit_scale = nn.Parameter(torch.tensor(math.log(float(c.init_logit_scale)), dtype=torch.float32))
+        self.raw_temperature = nn.Parameter(torch.tensor(math.log(float(c.init_temperature)), dtype=torch.float32))
+
+        self.assert_no_item_id_tables()
+
+    def assert_no_item_id_tables(self) -> None:
+        """Runtime contract assertion guaranteeing zero item-ID lookup tables inside AudioHSTU."""
+        for name, mod in self.named_modules():
+            if isinstance(mod, nn.Embedding) and int(mod.num_embeddings) > 16:
+                raise AssertionError(
+                    f"Forbidden item-ID embedding table detected at {name!r} "
+                    f"(num_embeddings={mod.num_embeddings})"
+                )
+
+    @property
+    def logit_scale(self) -> torch.Tensor:
+        return torch.exp(self.raw_logit_scale.float()).clamp(
+            min=float(self.cfg.min_logit_scale),
+            max=float(self.cfg.max_logit_scale),
+        )
+
+    @property
+    def temperature(self) -> torch.Tensor:
+        return torch.exp(self.raw_temperature.float()).clamp(
+            min=float(self.cfg.min_temperature),
+            max=float(self.cfg.max_temperature),
+        )
+
+    @property
+    def csls_alpha(self) -> torch.Tensor:
+        return F.softplus(self.raw_csls_alpha.float()).clamp(max=float(self.cfg.max_csls_alpha))
+
+    def project_item_aspects(
+        self,
+        aspects: torch.Tensor,
+        *,
+        pure_audio_only: bool = False,
+    ) -> torch.Tensor:
+        """Apply strictly linear zero-bias `W_item_a` per aspect followed by FP32-safe L2 norm.
+
+        Because L2-normalization is positively 1-homogeneous, `W_item_a` folds exactly into
+        `EncoderV3.agg_net.final_aspect_proj` via `fuse_item_projection_into_encoder(...)`.
+        """
+        a_f = torch.nan_to_num(aspects.float(), nan=0.0, posinf=0.0, neginf=0.0)
+        w = self.item_aspect_proj.float()  # (8, Da, Da)
+        proj = torch.einsum("aij,...aj->...ai", w, a_f)
+        out = _safe_l2_normalize(proj, dim=-1).to(dtype=aspects.dtype)
+        if pure_audio_only:
+            m_td = torch.ones((self.cfg.n_aspects, 1), device=aspects.device, dtype=aspects.dtype)
+            m_td[self.cfg.taste_direct_index, 0] = 0.0
+            view_shape = (1,) * (aspects.ndim - 2) + (self.cfg.n_aspects, 1)
+            out = out * m_td.view(view_shape)
+        return out
+
+    def _sanitize_history(
+        self,
+        hist_audio: TrackV3Features,
+        eng: GradedEngagement,
+        hist_mask: torch.Tensor,
+        *,
+        pure_audio_only: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Mask & sanitize all padded/non-finite slots BEFORE linear/norm layers (zero NaN grads)."""
+        device = hist_audio.aspects.device
+        hm = hist_mask.to(device=device, dtype=torch.bool)
+        B, L = hm.shape
+
+        asp = torch.where(
+            hm[:, :, None, None],
+            self.project_item_aspects(hist_audio.aspects, pure_audio_only=pure_audio_only),
+            torch.zeros_like(hist_audio.aspects),
+        )
+
+        arc = torch.where(
+            hm[:, :, None, None],
+            torch.nan_to_num(hist_audio.arc_tokens, nan=0.0, posinf=0.0, neginf=0.0),
+            torch.zeros_like(hist_audio.arc_tokens),
+        )
+        dyn = torch.where(
+            hm[:, :, None],
+            torch.nan_to_num(hist_audio.dynamics_16, nan=0.0, posinf=0.0, neginf=0.0),
+            torch.zeros_like(hist_audio.dynamics_16),
+        )
+
+        tier = torch.where(
+            hm,
+            eng.tier.to(device=device, dtype=torch.long).clamp(-2, 2),
+            torch.full((B, L), ENGAGEMENT_TIER_PAD, device=device, dtype=torch.long),
+        )
+        dt_prev = torch.where(
+            hm,
+            torch.nan_to_num(eng.delta_prev_sec.to(device=device, dtype=torch.float32), nan=0.0, posinf=1e7, neginf=0.0).clamp_min(0.0),
+            torch.zeros((B, L), device=device, dtype=torch.float32),
+        )
+        sess_id = torch.where(
+            hm,
+            eng.session_id.to(device=device, dtype=torch.long).clamp_min(0),
+            torch.zeros((B, L), device=device, dtype=torch.long),
+        )
+        plays = torch.where(
+            hm,
+            torch.nan_to_num(eng.play_count.to(device=device, dtype=torch.float32), nan=0.0, posinf=1e4, neginf=0.0).clamp_min(0.0),
+            torch.zeros((B, L), device=device, dtype=torch.float32),
+        )
+        comp = torch.where(
+            hm,
+            torch.nan_to_num(eng.completion_ratio.to(device=device, dtype=torch.float32), nan=0.0, posinf=1.0, neginf=0.0).clamp(0.0, 1.0),
+            torch.zeros((B, L), device=device, dtype=torch.float32),
+        )
+        return asp, arc, dyn, tier, dt_prev, sess_id, plays, comp
+
+    def encode_history_causal(
+        self,
+        hist_audio: TrackV3Features,
+        eng: GradedEngagement,
+        hist_mask: torch.Tensor,
+        *,
+        pure_audio_only: bool = False,
+    ) -> dict[str, torch.Tensor]:
+        """Run the strictly `ts[t+1]`-causal Fast+Medium HSTU transducer over `(B, L)` history events.
+
+        Guarantee: perturbing ANY input at index `> t` produces exact `0.0` change in `hist_ctx[:, :t+1]`.
+        """
+        device = hist_audio.aspects.device
+        dtype = hist_audio.aspects.dtype
+        hm = hist_mask.to(device=device, dtype=torch.bool)
+        B, L = hm.shape
+
+        asp, arc, dyn, tier, dt_prev, sess_id, plays, comp = self._sanitize_history(
+            hist_audio, eng, hm, pure_audio_only=pure_audio_only
+        )
+
+        # Build track token without crushing the 8 aspects (d_model=768)
+        flat_track = torch.cat(
+            [
+                asp.reshape(B, L, -1),
+                arc.reshape(B, L, -1),
+                dyn * (1.0 / math.sqrt(512.0)),
+            ],
+            dim=-1,
+        )
+        h_track = self.track_proj(self.track_in_norm(flat_track))
+
+        # 4-tier graded engagement embedding: {-2, -1, 0, +1, +2} + 2 -> {0, 1, 2, 3, 4}
+        tier_tok = self.tier_emb(tier + 2).to(dtype=dtype)
+
+        # Causal session boundary flag: strictly compares sess_id[t] != sess_id[t-1] (t=0 => 1.0)
+        prev_sess = torch.cat([sess_id[:, :1] - 1, sess_id[:, :-1]], dim=1)
+        sess_bnd = (sess_id != prev_sess).float()
+
+        log_p = torch.log1p(plays)
+        dt_scales = (10.0, 60.0, 600.0, 3600.0, 86400.0)
+        dt_feats = [torch.log1p(dt_prev / s) / 10.0 for s in dt_scales]
+        eng_vec = torch.stack(
+            [comp, comp * comp, log_p / 4.0, log_p / (1.0 + log_p), *dt_feats, sess_bnd],
+            dim=-1,
+        ).to(dtype=dtype)
+        gamma, beta = self.eng_film(self.eng_in_norm(eng_vec)).chunk(2, dim=-1)
+
+        x = self.tok_out_norm((h_track + tier_tok) * (1.0 + 0.25 * torch.tanh(gamma)) + beta)
+        x = x.masked_fill(~hm.unsqueeze(-1), 0.0)
+
+        # Causal cumulative elapsed time (depends strictly on delta_prev_sec[0..t], zero future leakage)
+        cum_time_sec = torch.cumsum(dt_prev, dim=1)
+
+        if L <= self.rope_cos.shape[2]:
+            cos, sin = self.rope_cos[:, :, :L, :], self.rope_sin[:, :, :L, :]
+        else:
+            cos, sin = _build_rope_cache(L, self.cfg.d_model // self.cfg.n_heads, base=self.cfg.rope_theta)
+            cos, sin = cos.to(device=device, dtype=torch.float32), sin.to(device=device, dtype=torch.float32)
+
+        for blk in self.hstu_blocks:
+            x = blk(x, cos, sin, hm, cum_time_sec, sess_id)
+
+        hist_ctx = self.hstu_out_norm(x).masked_fill(~hm.unsqueeze(-1), 0.0)
+        return {
+            "hist_ctx": hist_ctx,
+            "hist_aspects": asp,
+            "hist_mask": hm,
+            "tier": tier,
+            "cum_time_sec": cum_time_sec,
+        }
+
+    def encode_user_state(
+        self,
+        hist_audio: TrackV3Features,
+        eng: GradedEngagement,
+        hist_mask: torch.Tensor,
+        *,
+        slow_memory: SlowMemoryInput | None = None,
+        pure_audio_only: bool = False,
+    ) -> dict[str, torch.Tensor]:
+        """Produce positive aspect-routed prototypes `q_pos`, aspect gate `g_u`, and `SkipVetoHead` state."""
+        causal = self.encode_history_causal(
+            hist_audio, eng, hist_mask, pure_audio_only=pure_audio_only
+        )
+        hist_ctx = causal["hist_ctx"]  # (B, L, D)
+        hist_aspects = causal["hist_aspects"]  # (B, L, 8, Da)
+        hm = causal["hist_mask"]  # (B, L)
+        tier = causal["tier"]  # (B, L)
+        B, _L, D = hist_ctx.shape
+        device = hist_ctx.device
+        dtype = hist_ctx.dtype
+
+        # Slow Memory Bank (<= 4,096 -> K_long=16 persistent prototypes)
+        if slow_memory is not None:
+            slow_memory_proj = SlowMemoryInput(
+                aspects=self.project_item_aspects(slow_memory.aspects, pure_audio_only=pure_audio_only),
+                play_count=slow_memory.play_count,
+                sticky_flag=slow_memory.sticky_flag,
+                valid_mask=slow_memory.valid_mask,
+            )
+        else:
+            slow_memory_proj = None
+        slow_tokens, slow_has_any = self.slow_bank(
+            slow_memory_proj,
+            batch_size=B,
+            device=device,
+            dtype=dtype,
+            pure_audio_only=pure_audio_only,
+        )
+        slow_slot_mask = slow_has_any.unsqueeze(1).expand(B, self.cfg.n_slow_prototypes)
+
+        # Positive memory pool: only non-skip / positive-or-neutral events + slow memory prototypes
+        pos_hist_mask = hm & (tier > ENGAGEMENT_TIER_SKIP)
+        # Fallback: if a user only has skip events, still allow hm so positive readout stays well-defined
+        has_pos = pos_hist_mask.any(dim=-1, keepdim=True)
+        eff_hist_mask = torch.where(has_pos, pos_hist_mask, hm)
+
+        mem_kv = torch.cat([hist_ctx, slow_tokens], dim=1)  # (B, L + K_long, D)
+        mem_mask = torch.cat([eff_hist_mask, slow_slot_mask], dim=1)  # (B, L + K_long)
+
+        q = self.pos_queries.to(dtype=dtype).unsqueeze(0).expand(B, self.cfg.n_pos_prototypes, D)
+        for blk in self.pos_cross_blocks:
+            q = blk(q, mem_kv, mem_mask)
+        q = self.pos_out_norm(q)  # (B, K_u, D)
+
+        q_pos = _safe_l2_normalize(
+            self.pos_aspect_proj(q).reshape(B, self.cfg.n_pos_prototypes, self.cfg.n_aspects, self.cfg.d_aspect),
+            dim=-1,
+        )
+        if pure_audio_only:
+            m_td = torch.ones((1, 1, self.cfg.n_aspects, 1), device=device, dtype=dtype)
+            m_td[:, :, self.cfg.taste_direct_index, :] = 0.0
+            q_pos = q_pos * m_td
+
+        user_summary = q.mean(dim=1)  # (B, D)
+        q_arc = _safe_l2_normalize(self.arc_query_proj(user_summary), dim=-1)  # (B, Da)
+
+        # Per-user aspect gate g_u in Delta^8 (zeros aspect 7 and renormalizes in pure-audio 0%-CF mode!)
+        g_logits = self.aspect_gate_mlp(user_summary).float()  # (B, 8)
+        if pure_audio_only:
+            td_mask = torch.zeros((1, self.cfg.n_aspects), device=device, dtype=torch.bool)
+            td_mask[0, self.cfg.taste_direct_index] = True
+            g_logits = g_logits.masked_fill(td_mask, -1e4)
+        g_u = torch.softmax(g_logits, dim=-1).to(dtype=dtype)  # (B, 8)
+
+        # Negative Skip/One-and-Done Veto Prototypes
+        q_neg, w_neg, has_neg = self.skip_veto.encode_neg_prototypes(
+            hist_ctx,
+            hist_aspects,
+            tier,
+            hm,
+            is_skip_proxy=eng.is_skip_proxy,
+        )
+
+        return {
+            "q_pos": q_pos,
+            "g_u": g_u,
+            "q_arc": q_arc,
+            "q_neg": q_neg,
+            "w_neg": w_neg,
+            "has_neg": has_neg,
+            "hist_ctx": hist_ctx,
+            "slow_bank": slow_tokens,
+        }
+
+    def score_candidates(
+        self,
+        user_state: dict[str, torch.Tensor],
+        cand_audio: TrackV3Features,
+        *,
+        cand_r_top5: torch.Tensor | None = None,
+        pure_audio_only: bool = False,
+    ) -> dict[str, torch.Tensor]:
+        """Aspect-Routed ColBERT MaxSim + `top5_csls` + `SkipVetoHead` candidate scoring."""
+        q_pos = user_state["q_pos"].float()  # (B, K_u, 8, Da)
+        g_u = user_state["g_u"].float()  # (B, 8)
+        q_arc = user_state["q_arc"].float()  # (B, Da)
+        out_dtype = user_state["q_pos"].dtype
+
+        c_asp = self.project_item_aspects(cand_audio.aspects, pure_audio_only=pure_audio_only).float()
+        c_arc = torch.nan_to_num(cand_audio.arc_tokens.float(), nan=0.0, posinf=0.0, neginf=0.0)
+
+        # Aspect-Routed ColBERT MaxSim: sum_{a=0..7} g_{u,a} * max_{m=1..K_u} <q_{u,m,a}, v_{c,a}>
+        if c_asp.ndim == 3:
+            # Shared candidate pool: (C, 8, Da)
+            sim_pm = torch.einsum("bmad,cad->bcma", q_pos, c_asp)  # (B, C, K_u, 8)
+            arc_sim = torch.einsum("bd,crd->bcr", q_arc, c_arc).max(dim=-1).values  # (B, C)
+        elif c_asp.ndim == 4:
+            # Per-user candidate pool: (B, C, 8, Da)
+            sim_pm = torch.einsum("bmad,bcad->bcma", q_pos, c_asp)  # (B, C, K_u, 8)
+            arc_sim = torch.einsum("bd,bcrd->bcr", q_arc, c_arc).max(dim=-1).values  # (B, C)
+        else:
+            raise ValueError(f"cand_audio.aspects must be 3D or 4D, got {tuple(cand_audio.aspects.shape)}")
+
+        if float(self.cfg.maxsim_temp) > 0.0:
+            tau = float(self.cfg.maxsim_temp)
+            max_per_aspect = tau * torch.logsumexp(sim_pm / tau, dim=2)  # (B, C, 8)
+        else:
+            max_per_aspect = sim_pm.max(dim=2).values  # (B, C, 8)
+
+        aspect_sim = (max_per_aspect * g_u.unsqueeze(1)).sum(dim=-1)  # (B, C)
+        arc_w = torch.tanh(self.arc_bonus_weight.float()) * 0.25  # bounded structural bonus
+        sim_raw = aspect_sim + arc_w * arc_sim
+
+        # top5_csls anti-hubness correction
+        if cand_r_top5 is not None:
+            r_top5 = torch.nan_to_num(cand_r_top5.float(), nan=0.0, posinf=1.0, neginf=-1.0)
+            if r_top5.ndim == 1:
+                r_top5 = r_top5.unsqueeze(0).expand_as(sim_raw)
+        else:
+            r_c = compute_static_top5_csls_hubness(c_asp, k=self.cfg.csls_k)
+            r_top5 = r_c.unsqueeze(0).expand_as(sim_raw) if r_c.ndim == 1 else r_c
+
+        sim_csls = sim_raw - self.csls_alpha * r_top5
+
+        # Bounded non-positive SkipVetoHead penalty
+        veto, neg_match = self.skip_veto.compute_veto(
+            user_state["q_neg"],
+            user_state["w_neg"],
+            user_state["has_neg"],
+            user_state["g_u"],
+            c_asp.to(dtype=out_dtype),
+        )
+
+        logits = (self.logit_scale / self.temperature) * sim_csls + veto.float()
+        return {
+            "logits": logits.to(dtype=out_dtype),
+            "sim_raw": sim_raw.to(dtype=out_dtype),
+            "r_top5": r_top5.to(dtype=out_dtype),
+            "veto": veto,
+            "neg_match": neg_match,
+            "max_per_aspect": max_per_aspect.to(dtype=out_dtype),
+        }
+
+    def forward(
+        self,
+        hist_audio: TrackV3Features,
+        eng: GradedEngagement,
+        hist_mask: torch.Tensor,
+        cand_audio: TrackV3Features,
+        *,
+        slow_memory: SlowMemoryInput | None = None,
+        cand_r_top5: torch.Tensor | None = None,
+        pure_audio_only: bool = False,
+    ) -> dict[str, torch.Tensor]:
+        user_state = self.encode_user_state(
+            hist_audio,
+            eng,
+            hist_mask,
+            slow_memory=slow_memory,
+            pure_audio_only=pure_audio_only,
+        )
+        scored = self.score_candidates(
+            user_state,
+            cand_audio,
+            cand_r_top5=cand_r_top5,
+            pure_audio_only=pure_audio_only,
+        )
+        return {**user_state, **scored}
+
+
+@torch.no_grad()
+def fuse_item_projection_into_encoder(
+    encoder_v3: Any,
+    audio_hstu: AudioHSTUColBERT,
+    *,
+    extra_rotations: torch.Tensor | None = None,
+    reset_hstu_proj: bool = True,
+) -> dict[str, Any]:
+    """Mathematically fold `AudioHSTU-ColBERT`'s linear `W_item_a` (and optional `P0-1` rotation) into `EncoderV3`.
+
+    Computes `W_head_a' = W_item_a @ R_a @ W_head_a` directly on `encoder_v3.agg_net.final_aspect_proj`
+    (zero extra runtime layer!) and resets `audio_hstu.item_aspect_proj` to exact identity `I` when
+    `reset_hstu_proj=True`. Because `L2Norm` is positively 1-homogeneous, standalone `EncoderV3` emits
+    embeddings identical to pre-fold `L2Norm(W_item_a @ R_a @ EncoderV3(x))` (`max_abs_diff < 1e-5`).
+    """
+    w_head = encoder_v3.agg_net.final_aspect_proj
+    w_item = audio_hstu.item_aspect_proj
+    if tuple(w_head.shape) != tuple(w_item.shape):
+        raise ValueError(
+            f"Shape mismatch between encoder final_aspect_proj {tuple(w_head.shape)} and "
+            f"audio_hstu item_aspect_proj {tuple(w_item.shape)}"
+        )
+    M, Da, _ = w_head.shape
+    w_h_f = w_head.detach().float()
+    w_i_f = w_item.detach().to(device=w_head.device, dtype=torch.float32)
+
+    if extra_rotations is not None:
+        r_f = extra_rotations.detach().to(device=w_head.device, dtype=torch.float32)
+        if tuple(r_f.shape) != (M, Da, Da):
+            raise ValueError(f"extra_rotations shape must be {(M, Da, Da)}, got {tuple(r_f.shape)}")
+        if not bool(torch.isfinite(r_f).all().item()):
+            raise ValueError("extra_rotations contains non-finite values")
+        combined = torch.bmm(torch.bmm(w_i_f, r_f), w_h_f)
+    else:
+        combined = torch.bmm(w_i_f, w_h_f)
+
+    if not bool(torch.isfinite(combined).all().item()):
+        raise ValueError("Fused projection contains non-finite values")
+
+    w_head.copy_(combined.to(dtype=w_head.dtype))
+    if reset_hstu_proj:
+        eye = torch.eye(Da, device=w_item.device, dtype=w_item.dtype).unsqueeze(0).expand(M, Da, Da)
+        w_item.copy_(eye)
+
+    return {
+        "n_aspects": int(M),
+        "d_aspect": int(Da),
+        "used_extra_rotations": extra_rotations is not None,
+        "reset_hstu_proj": bool(reset_hstu_proj),
+    }

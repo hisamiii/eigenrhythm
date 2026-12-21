@@ -1,0 +1,837 @@
+"""`#731` XLA-native `EncoderV3-Chunk/AggNet` architecture.
+
+Combines:
+  1. Level-1 Chunk Trunk: wraps `EncoderV2Base` (`MXUPatchAudioStem` + `PureRoPEDiffV2Block`)
+     with Audit #6 stability ON by default (`QK-Norm`, `FP32 RoPE`, `LayerScale`, `DropPath`,
+     bounded `DiffV2` lambda), WSP `pool_cf T=3.0` temperature tempering, and 1-to-1 warm-start
+     loading from `#622b` (`encoder_cotrain_best.pt`).
+  2. Multi-Layer Tap Routing + `M_a = 8` Disentangled `256-d` Aspect Adapters with `#622b` seed
+     projections and near-zero residual gates so step-0 starts at `#622b` quality with live grads.
+  3. Level-2 `SongStructureAggNet` (2-layer Pre-RMSNorm Transformer over static `S_max = 6`
+     chronological `15s` windows) with relative song-position `t/dur`, log-duration embedding,
+     section-asymmetry weighting, `K_s = 4` structural arc tokens, and static-shape XLA masking.
+"""
+
+from __future__ import annotations
+
+import math
+from typing import Any
+
+import torch
+from torch import nn
+
+from eigenrhythm.encoder_v1.model import AttentiveStatsPool, RMSNorm, SwiGLUConformerFFN
+from eigenrhythm.encoder_v2.model import EncoderV2Base
+from eigenrhythm.encoder_v3.config import (
+    ASPECT_NAMES_8,
+    TASTE_DIRECT_ASPECT_INDEX,
+    VOCAL_LYRIC_ASPECT_INDEX,
+    EncoderV3Config,
+)
+
+
+def _safe_l2_normalize(x: torch.Tensor, dim: int = -1, eps: float = 1e-6) -> torch.Tensor:
+    """FP32-safe unit-sphere normalization that returns exact zero on near-zero vectors."""
+    xf = x.float()
+    norm = xf.norm(dim=dim, keepdim=True)
+    out = torch.where(norm > eps, xf / norm.clamp_min(eps), torch.zeros_like(xf))
+    return out.to(dtype=x.dtype)
+
+
+class TemperedAttentiveStatsPool(nn.Module):
+    """Temperature-calibrated wrapper around `AttentiveStatsPool` (`pool_cf T=3.0` from WSP #732).
+
+    Preserves the exact `score.*` submodule state_dict keys of `AttentiveStatsPool` so `#622b`
+    checkpoints load 1-to-1 with zero key remapping while preventing single-token pooling collapse.
+    """
+
+    def __init__(self, base_pool: AttentiveStatsPool, temperature: float = 3.0):
+        super().__init__()
+        if float(temperature) <= 0.0:
+            raise ValueError(f"temperature must be > 0, got {temperature}")
+        self.score = base_pool.score
+        self.temperature = float(temperature)
+
+    def set_temperature(self, temperature: float) -> None:
+        if float(temperature) <= 0.0:
+            raise ValueError(f"temperature must be > 0, got {temperature}")
+        self.temperature = float(temperature)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        logits = self.score(x).float() / self.temperature
+        w = torch.softmax(logits, dim=1)  # (B, T, 1)
+        w_t = w.to(dtype=x.dtype).transpose(1, 2)  # (B, 1, T)
+        mean = torch.bmm(w_t, x).squeeze(1)
+        diff = x - mean.unsqueeze(1)
+        var = torch.bmm(w_t, diff * diff).squeeze(1).float()
+        std = torch.sqrt(var.clamp_min(0.0) + 1e-6).to(dtype=x.dtype)
+        return torch.cat([mean, std], dim=-1)
+
+
+class _SingleAspectTapAdapter(nn.Module):
+    """Per-aspect multi-layer tap router + SwiGLU adapter + `#622b` step-0 seed residual."""
+
+    def __init__(
+        self,
+        d_model: int,
+        n_taps: int,
+        seed_dim: int,
+        d_aspect: int,
+        ffn_dim: int,
+        *,
+        res_gate_init: float = 1e-4,
+        identity_seed: bool = False,
+        dropout: float = 0.0,
+    ):
+        super().__init__()
+        self.d_model = int(d_model)
+        self.n_taps = int(n_taps)
+        self.seed_dim = int(seed_dim)
+        self.d_aspect = int(d_aspect)
+        self.identity_seed = bool(identity_seed)
+
+        # Learned softmax over tapped trunk layers (e.g. layers[4, 7, 10, 11])
+        self.tap_logits = nn.Parameter(torch.zeros(self.n_taps, dtype=torch.float32))
+        self.tap_norm = RMSNorm(self.d_model)
+        self.pool_scorer = nn.Linear(self.d_model, 1)
+
+        # 2-layer SwiGLU aspect adapter over attentive mean + std pooled tap state
+        self.in_norm = RMSNorm(2 * self.d_model)
+        self.in_proj = nn.Linear(2 * self.d_model, ffn_dim, bias=False)
+        self.ffn = SwiGLUConformerFFN(ffn_dim, ffn_dim, dropout=float(dropout))
+        self.out_norm = RMSNorm(ffn_dim)
+        self.out_proj = nn.Linear(ffn_dim, self.d_aspect, bias=False)
+
+        if self.identity_seed and self.seed_dim >= self.d_aspect:
+            self.seed_proj: nn.Module | None = None
+        else:
+            self.seed_proj = nn.Sequential(
+                RMSNorm(self.seed_dim),
+                nn.Linear(self.seed_dim, self.d_aspect, bias=False),
+            )
+        # Learnable residual gate (near-zero init: preserves #622b seed at step-0 while keeping step-0 grads live)
+        self.res_gate = nn.Parameter(torch.full((self.d_aspect,), float(res_gate_init), dtype=torch.float32))
+
+    def forward(self, tapped_layers: torch.Tensor, seed_vec: torch.Tensor) -> torch.Tensor:
+        """Compute `(B, d_aspect)` unit-norm aspect vector from `(B, N_taps, T, D)` and `(B, seed_dim)`."""
+        w_tap = torch.softmax(self.tap_logits.float(), dim=0).to(dtype=tapped_layers.dtype)  # (N_taps,)
+        h = torch.einsum("n,bntd->btd", w_tap, tapped_layers)
+        h = self.tap_norm(h)
+
+        # Attentive mean + std pooling (fp32 softmax for bf16 stability)
+        pw = torch.softmax(self.pool_scorer(h).float(), dim=1).to(dtype=h.dtype)  # (B, T, 1)
+        mean = (h * pw).sum(dim=1)
+        diff = h - mean.unsqueeze(1)
+        var = ((diff * diff).float() * pw.float()).sum(dim=1)
+        std = torch.sqrt(var.clamp_min(0.0) + 1e-6).to(dtype=h.dtype)
+        pooled = torch.cat([mean, std], dim=-1)  # (B, 2*D)
+
+        a_hid = self.in_proj(self.in_norm(pooled))
+        a_hid = a_hid + self.ffn(a_hid)
+        delta = self.out_proj(self.out_norm(a_hid))
+
+        if self.seed_proj is None:
+            seed = seed_vec[..., : self.d_aspect]
+        else:
+            seed = self.seed_proj(seed_vec)
+
+        gate = torch.tanh(self.res_gate.to(dtype=delta.dtype))
+        return _safe_l2_normalize(seed + gate * delta, dim=-1)
+
+
+class AspectTapAdapterBank(nn.Module):
+    """Multi-layer tap-routed `M_a = 8` disentangled `256-d` aspect adapter bank."""
+
+    def __init__(self, cfg: EncoderV3Config, *, n_total_layers: int):
+        super().__init__()
+        self.cfg = cfg
+        self.n_total_layers = int(n_total_layers)
+        self.tap_indices: tuple[int, ...] = tuple(
+            max(0, min(self.n_total_layers - 1, int(idx))) for idx in cfg.tap_layers
+        )
+        n_taps = len(self.tap_indices)
+        c = cfg
+
+        seed_dims: dict[str, int] = {
+            "v_timbre_inst": c.mert_dim + 2 * c.compact_dim,
+            "v_rhythm_groove": 2 * c.compact_dim + c.dynamics_dim,
+            "v_vocal_lyric": c.compact_dim + c.mulan_dim,
+            "v_harmony_melody": c.mert_dim + c.compact_dim,
+            "v_production_era": c.clap2_dim + c.compact_dim,
+            "v_section_arc": c.acoustic_mrl_dim + c.compact_dim + c.trajectory_dim,
+            "v_semantic_mood": c.mulan_dim + c.clap2_l_dim,
+            "v_taste_direct": c.cf_dim,
+        }
+
+        self.adapters = nn.ModuleDict({
+            name: _SingleAspectTapAdapter(
+                d_model=c.d_model,
+                n_taps=n_taps,
+                seed_dim=seed_dims[name],
+                d_aspect=c.d_aspect,
+                ffn_dim=c.aspect_ffn_dim,
+                res_gate_init=c.aspect_res_gate_init,
+                identity_seed=(name == "v_taste_direct"),
+                dropout=c.dropout,
+            )
+            for name in ASPECT_NAMES_8
+        })
+
+    def forward(
+        self,
+        stacked_layers: torch.Tensor,
+        chunk_out: dict[str, torch.Tensor],
+        *,
+        zero_taste_direct: bool = False,
+    ) -> torch.Tensor:
+        """Return `(B, 8, d_aspect)` unit-norm aspect bank (`v_taste_direct` zeroed when `zero_taste_direct=True`)."""
+        # Static-shape layer gather along dim=1: (B, L_tot, T, D) -> (B, N_taps, T, D)
+        tapped = torch.stack([stacked_layers[:, li] for li in self.tap_indices], dim=1)
+
+        sc = chunk_out["stream_compact"]  # (B, 5, K, compact_dim)
+        sa = chunk_out["stem_active"].clamp(0.0, 1.0)  # (B, K, 4)
+        mix_mean = sc[:, 0].mean(dim=1)  # (B, C)
+        # Gate stems [drums=1, bass=2, other=3, vocals=4] by stem_active
+        gate = (0.25 + 0.75 * sa.transpose(1, 2)).unsqueeze(-1).to(dtype=sc.dtype)  # (B, 4, K, 1)
+        stems = (sc[:, 1:] * gate).mean(dim=2)  # (B, 4, C)
+        drums_m, bass_m, other_m, vocal_m = stems[:, 0], stems[:, 1], stems[:, 2], stems[:, 3]
+        mix_std = torch.sqrt(sc[:, 0].float().var(dim=1, unbiased=False).clamp_min(0.0) + 1e-6).to(dtype=sc.dtype)
+
+        dyn = chunk_out["dynamics_16"]
+        traj = chunk_out["trajectory"]
+        mulan = chunk_out["mulan_emb"]
+        clap2 = chunk_out["clap2_emb"]
+        mert = chunk_out["mert_emb"]
+        clap2_l = chunk_out["clap2_l_emb"]
+        ac_mrl = chunk_out["acoustic_mrl_emb"]
+        cf_emb = chunk_out["cf_emb"]
+
+        dyn_s = dyn * (1.0 / math.sqrt(512.0))
+        traj_s = traj * (1.0 / math.sqrt(512.0))
+
+        seeds: dict[str, torch.Tensor] = {
+            "v_timbre_inst": torch.cat([mert, mix_mean, other_m], dim=-1),
+            "v_rhythm_groove": torch.cat([drums_m, bass_m, dyn_s], dim=-1),
+            "v_vocal_lyric": torch.cat([vocal_m, mulan], dim=-1),
+            "v_harmony_melody": torch.cat([mert, other_m], dim=-1),
+            "v_production_era": torch.cat([clap2, mix_mean], dim=-1),
+            "v_section_arc": torch.cat([ac_mrl, mix_std, traj_s], dim=-1),
+            "v_semantic_mood": torch.cat([mulan, clap2_l], dim=-1),
+            "v_taste_direct": cf_emb,
+        }
+
+        outs: list[torch.Tensor] = []
+        for idx, name in enumerate(ASPECT_NAMES_8):
+            v = self.adapters[name](tapped, seeds[name])
+            if zero_taste_direct and idx == TASTE_DIRECT_ASPECT_INDEX:
+                v = torch.zeros_like(v)
+            outs.append(v)
+        return torch.stack(outs, dim=1)  # (B, 8, d_aspect)
+
+
+class _MaskedAggTransformerBlock(nn.Module):
+    """Static-shape Pre-RMSNorm Transformer block with QK-Norm, masked attention, and LayerScale."""
+
+    def __init__(
+        self,
+        d_model: int,
+        n_heads: int,
+        ffn_dim: int,
+        *,
+        dropout: float = 0.0,
+        layer_scale_init: float = 1e-4,
+    ):
+        super().__init__()
+        self.d_model = int(d_model)
+        self.n_heads = int(n_heads)
+        self.head_dim = self.d_model // self.n_heads
+        self.scale = 1.0 / math.sqrt(float(self.head_dim))
+
+        self.ln_attn = RMSNorm(self.d_model)
+        self.qkv = nn.Linear(self.d_model, 3 * self.d_model, bias=False)
+        self.q_norm = RMSNorm(self.head_dim)
+        self.k_norm = RMSNorm(self.head_dim)
+        self.out_proj = nn.Linear(self.d_model, self.d_model, bias=False)
+        self.drop = nn.Dropout(float(dropout))
+
+        self.ln_ff = RMSNorm(self.d_model)
+        self.ff = SwiGLUConformerFFN(self.d_model, ffn_dim, dropout=float(dropout))
+
+        self.ls_attn = nn.Parameter(torch.full((self.d_model,), float(layer_scale_init)))
+        self.ls_ff = nn.Parameter(torch.full((self.d_model,), float(layer_scale_init)))
+
+    def forward(self, x: torch.Tensor, window_mask: torch.Tensor) -> torch.Tensor:
+        """Self-attend over `(B, S, D)` with static boolean `window_mask: (B, S)` (zero NaN on padded rows)."""
+        B, S, D = x.shape
+        H, Dh = self.n_heads, self.head_dim
+        h = self.ln_attn(x)
+        q, k, v = self.qkv(h).chunk(3, dim=-1)
+        q = self.q_norm(q.reshape(B, S, H, Dh)).transpose(1, 2)  # (B, H, S, Dh)
+        k = self.k_norm(k.reshape(B, S, H, Dh)).transpose(1, 2)
+        v = v.reshape(B, S, H, Dh).transpose(1, 2)
+
+        # Static-shape attention mask: allow valid keys + self-diagonal on padded rows (zero NaN grads)
+        eye = torch.eye(S, device=x.device, dtype=torch.bool).unsqueeze(0)  # (1, S, S)
+        valid_k = window_mask.unsqueeze(1).expand(B, S, S)
+        allow = valid_k | eye
+        scores = torch.matmul(q.float() * self.scale, k.float().transpose(-2, -1))  # (B, H, S, S)
+        scores = scores.masked_fill(~allow.unsqueeze(1), -1e4)
+        attn = torch.softmax(scores, dim=-1).to(dtype=v.dtype)
+        attn = self.drop(attn)
+        out = torch.matmul(attn, v).transpose(1, 2).reshape(B, S, D)
+        out = self.out_proj(out)
+
+        x = x + (self.ls_attn.to(dtype=out.dtype) * out)
+        f = self.ff(self.ln_ff(x))
+        x = x + (self.ls_ff.to(dtype=f.dtype) * f)
+        return x.masked_fill(~window_mask.unsqueeze(-1), 0.0)
+
+
+class SongStructureAggNet(nn.Module):
+    """Level-2 2-layer Transformer over static `S_max = 6` chronological `15s` windows.
+
+    Features:
+      - Relative song-position embedding `t_w / duration_s` + log-duration embedding `log1p(dur / 60s)`.
+      - Section-asymmetry weighting (zero-init scorer => exact uniform mean over valid windows at step-0).
+      - Near-zero `LayerScale` and `agg_gate` => step-0 song aspects match masked window mean of `#622b`.
+      - `K_s = 4` learned structural arc cross-attention queries (`intro`, `body`, `peak`, `outro`).
+      - 100% static-shape XLA masks; safe under all-False masks or `NaN` in padded window slots.
+    """
+
+    def __init__(self, cfg: EncoderV3Config):
+        super().__init__()
+        self.cfg = cfg
+        self.n_aspects = int(cfg.n_aspects)
+        self.d_aspect = int(cfg.d_aspect)
+        self.d_agg = int(cfg.agg_d_model)
+        self.n_arc_tokens = int(cfg.n_arc_tokens)
+        self.n_heads = int(cfg.agg_n_heads)
+        self.head_dim = self.d_agg // self.n_heads
+
+        in_dim = self.n_aspects * self.d_aspect + int(cfg.dynamics_dim)
+        self.in_norm = RMSNorm(in_dim)
+        self.in_proj = nn.Linear(in_dim, self.d_agg, bias=False)
+
+        # Relative song-position (t/dur + sinusoidal harmonic basis) + log-duration embedding
+        self.pos_mlp = nn.Sequential(
+            nn.Linear(7, self.d_agg // 2),
+            nn.SiLU(),
+            nn.Linear(self.d_agg // 2, self.d_agg),
+        )
+        self.dur_mlp = nn.Sequential(
+            nn.Linear(2, self.d_agg // 2),
+            nn.SiLU(),
+            nn.Linear(self.d_agg // 2, self.d_agg),
+        )
+
+        self.blocks = nn.ModuleList([
+            _MaskedAggTransformerBlock(
+                self.d_agg,
+                self.n_heads,
+                cfg.agg_ffn_dim,
+                dropout=cfg.agg_dropout,
+                layer_scale_init=cfg.agg_layer_scale_init,
+            )
+            for _ in range(int(cfg.agg_n_layers))
+        ])
+        self.out_norm = RMSNorm(self.d_agg)
+
+        # Section-asymmetry weighting scorer (zero-init => uniform mean over valid windows at step-0)
+        self.asym_scorer = nn.Sequential(
+            RMSNorm(self.d_agg),
+            nn.Linear(self.d_agg, self.d_agg // 4),
+            nn.SiLU(),
+            nn.Linear(self.d_agg // 4, 1),
+        )
+        nn.init.zeros_(self.asym_scorer[-1].weight)
+        nn.init.zeros_(self.asym_scorer[-1].bias)
+
+        # Residual structural delta onto weighted chunk aspects
+        self.aspect_delta_proj = nn.Linear(self.d_agg, self.n_aspects * self.d_aspect, bias=False)
+        self.agg_gate = nn.Parameter(
+            torch.full((self.n_aspects, 1), float(cfg.agg_res_gate_init), dtype=torch.float32)
+        )
+        # Final strictly linear zero-bias per-aspect projection (identity init; folds AudioHSTU W_item_a + P0-1 rotation)
+        self.final_aspect_proj = nn.Parameter(
+            torch.eye(self.d_aspect, dtype=torch.float32).unsqueeze(0).repeat(self.n_aspects, 1, 1)
+        )
+
+        # K_s = 4 structural arc cross-attention queries (intro, body, peak, outro)
+        self.arc_queries = nn.Parameter(
+            torch.randn(self.n_arc_tokens, self.d_agg) * (1.0 / math.sqrt(float(self.d_agg)))
+        )
+        self.arc_q_norm = RMSNorm(self.head_dim)
+        self.arc_k_norm = RMSNorm(self.head_dim)
+        self.arc_q_proj = nn.Linear(self.d_agg, self.d_agg, bias=False)
+        self.arc_k_proj = nn.Linear(self.d_agg, self.d_agg, bias=False)
+        self.arc_v_proj = nn.Linear(self.d_agg, self.d_agg, bias=False)
+        self.arc_out_proj = nn.Linear(self.d_agg, self.d_aspect, bias=False)
+
+    def forward(
+        self,
+        chunk_aspects: torch.Tensor,
+        chunk_dynamics: torch.Tensor,
+        window_mask: torch.Tensor,
+        *,
+        rel_pos: torch.Tensor | None = None,
+        duration_sec: torch.Tensor | None = None,
+        zero_taste_direct: bool = False,
+    ) -> dict[str, torch.Tensor]:
+        """Aggregate `(B, S, 8, d_aspect)` -> song-level `aspects`, `arc_tokens`, `window_weights`."""
+        B, S, M, Da = chunk_aspects.shape
+        device = chunk_aspects.device
+        dtype = chunk_aspects.dtype
+        wm = window_mask.to(device=device, dtype=torch.bool)  # (B, S)
+
+        # Sanitize padded slots BEFORE any linear/norm so NaN in masked windows cannot corrupt grads
+        ca = torch.where(wm[:, :, None, None], chunk_aspects, torch.zeros_like(chunk_aspects))
+        cd = torch.where(wm[:, :, None], chunk_dynamics, torch.zeros_like(chunk_dynamics))
+        cd = torch.nan_to_num(cd, nan=0.0, posinf=0.0, neginf=0.0)
+        ca = torch.nan_to_num(ca, nan=0.0, posinf=0.0, neginf=0.0)
+
+        if rel_pos is None:
+            # Default uniform chronological relative positions over valid window count
+            idx_f = torch.arange(S, device=device, dtype=torch.float32).unsqueeze(0).expand(B, S)
+            valid_cnt = wm.float().sum(dim=-1, keepdim=True).clamp_min(1.0)
+            rp = ((idx_f + 0.5) / valid_cnt).clamp(0.0, 1.0)
+        else:
+            rp = torch.where(wm, rel_pos.to(device=device, dtype=torch.float32), torch.zeros((B, S), device=device))
+            rp = torch.nan_to_num(rp, nan=0.0, posinf=1.0, neginf=0.0).clamp(0.0, 1.0)
+
+        if duration_sec is None:
+            dur = wm.float().sum(dim=-1).clamp_min(1.0) * 15.0  # (B,)
+        else:
+            dur = torch.nan_to_num(
+                duration_sec.to(device=device, dtype=torch.float32), nan=30.0, posinf=600.0, neginf=15.0
+            ).clamp(1.0, 3600.0)
+
+        # Build window tokens
+        flat_in = torch.cat([ca.reshape(B, S, M * Da), cd * (1.0 / math.sqrt(512.0))], dim=-1)
+        h = self.in_proj(self.in_norm(flat_in))
+
+        # Relative song position features (7-d: rp, sin/cos 1pi, 2pi, 4pi)
+        ang1 = rp * math.pi
+        ang2 = rp * (2.0 * math.pi)
+        ang4 = rp * (4.0 * math.pi)
+        pos_feats = torch.stack(
+            [rp, torch.sin(ang1), torch.cos(ang1), torch.sin(ang2), torch.cos(ang2), torch.sin(ang4), torch.cos(ang4)],
+            dim=-1,
+        ).to(dtype=dtype)
+        dur_feats = torch.stack(
+            [torch.log1p(dur / 60.0), (dur / 240.0).clamp(0.0, 2.0)],
+            dim=-1,
+        ).to(dtype=dtype)
+        h = h + self.pos_mlp(pos_feats) + self.dur_mlp(dur_feats).unsqueeze(1)
+        h = h.masked_fill(~wm.unsqueeze(-1), 0.0)
+
+        for blk in self.blocks:
+            h = blk(h, wm)
+        h = self.out_norm(h).masked_fill(~wm.unsqueeze(-1), 0.0)
+
+        # Section-asymmetry weights (uniform across valid windows at step-0; exact 0 on padded windows)
+        has_any = wm.any(dim=-1)  # (B,)
+        asym_logits = self.asym_scorer(h).squeeze(-1).float()  # (B, S)
+        # Ensure at least slot 0 is unmasked inside softmax for all-False rows so softmax never produces NaN
+        wm_safe = wm.clone()
+        k0_guard = torch.zeros_like(wm_safe)
+        k0_guard[:, 0] = ~has_any
+        wm_safe = wm_safe | k0_guard
+        asym_logits = asym_logits.masked_fill(~wm_safe, -1e4)
+        w_raw = torch.softmax(asym_logits, dim=-1) * wm.float()
+        w_norm = w_raw / w_raw.sum(dim=-1, keepdim=True).clamp_min(1e-6)  # (B, S)
+
+        # Song-level aspects: weighted chunk aspects + gated structural delta -> foldable linear projection
+        base_aspects = (ca.float() * w_norm[:, :, None, None]).sum(dim=1)  # (B, 8, Da)
+        pooled_h = (h.float() * w_norm[:, :, None]).sum(dim=1).to(dtype=dtype)  # (B, d_agg)
+        delta_aspects = self.aspect_delta_proj(pooled_h).reshape(B, M, Da).float()
+        gate = torch.tanh(self.agg_gate.float()).unsqueeze(0)  # (1, 8, 1)
+        raw_aspects = base_aspects + gate * delta_aspects
+        proj_aspects = torch.einsum("aij,baj->bai", self.final_aspect_proj.float(), raw_aspects)
+        song_aspects = _safe_l2_normalize(proj_aspects, dim=-1).to(dtype=dtype)
+        song_aspects = torch.where(has_any[:, None, None], song_aspects, torch.zeros_like(song_aspects))
+        if zero_taste_direct:
+            mask_td = torch.ones((1, M, 1), device=device, dtype=dtype)
+            mask_td[:, TASTE_DIRECT_ASPECT_INDEX, :] = 0.0
+            song_aspects = song_aspects * mask_td
+
+        # K_s = 4 learned structural arc tokens via multi-head cross-attention over h
+        H, Dh = self.n_heads, self.head_dim
+        Q = self.n_arc_tokens
+        q = self.arc_q_proj(self.arc_queries.to(dtype=dtype)).reshape(1, Q, H, Dh).permute(0, 2, 1, 3)
+        q = self.arc_q_norm(q).expand(B, H, Q, Dh)
+        k = self.arc_k_norm(self.arc_k_proj(h).reshape(B, S, H, Dh).permute(0, 2, 1, 3))
+        v = self.arc_v_proj(h).reshape(B, S, H, Dh).permute(0, 2, 1, 3)
+        arc_scores = torch.matmul(q.float() * (1.0 / math.sqrt(float(Dh))), k.float().transpose(-2, -1))
+        arc_scores = arc_scores.masked_fill(~wm_safe[:, None, None, :], -1e4)
+        arc_w = torch.softmax(arc_scores, dim=-1).to(dtype=dtype)
+        arc_ctx = torch.matmul(arc_w, v).transpose(1, 2).reshape(B, Q, self.d_agg)
+        arc_tokens = _safe_l2_normalize(self.arc_out_proj(arc_ctx), dim=-1)
+        arc_tokens = torch.where(has_any[:, None, None], arc_tokens, torch.zeros_like(arc_tokens))
+
+        # Song-level dynamics (masked mean; preserves dynamics[:, 8] == mix_db)
+        song_dyn = (cd.float() * w_norm[:, :, None]).sum(dim=1).to(dtype=dtype)
+
+        return {
+            "aspects": song_aspects,
+            "arc_tokens": arc_tokens,
+            "window_weights": w_norm.to(dtype=dtype),
+            "dynamics_16": song_dyn,
+            "agg_hidden": h,
+        }
+
+
+class EncoderV3ChunkAggNet(nn.Module):
+    """Unified `EncoderV3-Chunk/AggNet` (`#731`) with `#622b` warm-start and static-shape XLA execution."""
+
+    def __init__(self, cfg: EncoderV3Config | None = None):
+        super().__init__()
+        self.cfg = cfg or EncoderV3Config.base()
+        c = self.cfg
+
+        # Level-1 chunk encoder reusing EncoderV2Base (single source of truth; 1:1 #622b warm-start)
+        v2_cfg = c.to_encoder_v2_config()
+        self.chunk_encoder = EncoderV2Base(v2_cfg)
+
+        # Apply WSP #732 pool_cf temperature calibration without altering state_dict key names
+        if hasattr(self.chunk_encoder, "cf_branch") and hasattr(self.chunk_encoder.cf_branch, "pool_cf"):
+            self.chunk_encoder.cf_branch.pool_cf = TemperedAttentiveStatsPool(
+                self.chunk_encoder.cf_branch.pool_cf,
+                temperature=c.pool_cf_temperature,
+            )
+
+        # Multi-layer tap-routed M_a = 8 aspect adapter bank
+        self.aspect_bank = AspectTapAdapterBank(
+            c,
+            n_total_layers=self.chunk_encoder.cfg.total_backbone_layers,
+        )
+
+        # Level-2 SongStructureAggNet
+        self.agg_net = SongStructureAggNet(c)
+
+        # Optional static-masked offline teacher projection heads (training-only, unused when teacher_mask=0)
+        self.teacher_vocal_lyric_proj = nn.Linear(c.d_aspect, c.teacher_vocal_lyric_dim, bias=False)
+        self.teacher_mulan_proj = nn.Linear(c.d_aspect, c.teacher_mulan_dim, bias=False)
+        self.teacher_stem_proj = nn.Linear(
+            2 * c.d_aspect, c.teacher_n_stems * c.teacher_stem_dim, bias=False
+        )
+        self.teacher_acoustic_desc_proj = nn.Linear(
+            2 * c.d_aspect, c.teacher_acoustic_desc_dim, bias=False
+        )
+
+    def set_pool_cf_temperature(self, temperature: float) -> None:
+        pool = getattr(getattr(self.chunk_encoder, "cf_branch", None), "pool_cf", None)
+        if isinstance(pool, TemperedAttentiveStatsPool):
+            pool.set_temperature(float(temperature))
+        self.cfg.pool_cf_temperature = float(temperature)
+
+    def configure_stage2_unfreezing(self, unfreeze_top_blocks: int = 4) -> dict[str, int]:
+        """Freeze lower Level-1 trunk blocks while keeping top `N` blocks + heads + aspects + AggNet trainable."""
+        n_layers = len(self.chunk_encoder.layers)
+        n_unfreeze = max(0, min(n_layers, int(unfreeze_top_blocks)))
+        cut = n_layers - n_unfreeze
+
+        for p in self.chunk_encoder.parameters():
+            p.requires_grad = True
+        for p in self.chunk_encoder.stem.parameters():
+            p.requires_grad = False
+        for li in range(cut):
+            for p in self.chunk_encoder.layers[li].parameters():
+                p.requires_grad = False
+
+        # Always keep aspect adapters, SongStructureAggNet, and optional teacher projs trainable
+        for mod in (
+            self.aspect_bank,
+            self.agg_net,
+            self.teacher_vocal_lyric_proj,
+            self.teacher_mulan_proj,
+            self.teacher_stem_proj,
+            self.teacher_acoustic_desc_proj,
+        ):
+            for p in mod.parameters():
+                p.requires_grad = True
+
+        n_train = sum(p.numel() for p in self.parameters() if p.requires_grad)
+        n_total = sum(p.numel() for p in self.parameters())
+        return {
+            "total_params": int(n_total),
+            "trainable_params": int(n_train),
+            "frozen_layers": int(cut),
+            "unfrozen_layers": int(n_unfreeze),
+        }
+
+    def load_from_encoder_v2_622b(
+        self,
+        ckpt_or_state: str | dict[str, Any],
+        *,
+        prefer_ema: bool = True,
+        strict_step0_parity: bool = False,
+    ) -> dict[str, Any]:
+        """Warm-start Level-1 chunk trunk & acoustic/CF heads cleanly from a `#622b` (`EncoderV2Base`) checkpoint.
+
+        Sets trunk `LayerScale` (`ls_attn`, `ls_ff`) to `1.0` so `#622b` layers produce exact identity
+        residual scales at step 0, and optionally sets `pool_cf` temperature to `1.0` + `aspect_res_gate=0`
+        when `strict_step0_parity=True`.
+        """
+        if isinstance(ckpt_or_state, str):
+            payload = torch.load(ckpt_or_state, map_location="cpu", weights_only=False)
+        else:
+            payload = ckpt_or_state
+
+        source_key = "raw_state_dict"
+        if isinstance(payload, dict):
+            base_sd: dict[str, Any] = {}
+            if isinstance(payload.get("model_state"), dict):
+                base_sd.update(payload["model_state"])
+                source_key = "model_state"
+            elif isinstance(payload.get("state_dict"), dict):
+                base_sd.update(payload["state_dict"])
+                source_key = "state_dict"
+
+            ema_obj = payload.get("ema_state") if prefer_ema else None
+            if isinstance(ema_obj, dict):
+                if isinstance(ema_obj.get("shadow"), dict):
+                    # ModelEMA / CFOnlyModelEMA format: overlay shadow tensors onto full model_state
+                    base_sd.update(ema_obj["shadow"])
+                    source_key = "model_state+ema_state.shadow" if source_key != "raw_state_dict" else "ema_state.shadow"
+                else:
+                    base_sd.update(ema_obj)
+                    source_key = "ema_state"
+            raw_sd = base_sd if base_sd else payload
+        else:
+            raise TypeError(f"Unsupported checkpoint object type: {type(ckpt_or_state)!r}")
+
+        # Strip optional `_orig_mod.` or `chunk_encoder.` prefix
+        cleaned_sd: dict[str, torch.Tensor] = {}
+        for k, v in raw_sd.items():
+            if not isinstance(v, torch.Tensor):
+                continue
+            nk = k
+            if nk.startswith("_orig_mod."):
+                nk = nk[len("_orig_mod.") :]
+            if nk.startswith("chunk_encoder."):
+                nk = nk[len("chunk_encoder.") :]
+            cleaned_sd[nk] = v
+
+        target_sd = self.chunk_encoder.state_dict()
+        loadable: dict[str, torch.Tensor] = {}
+        shape_mismatches: list[str] = []
+        unexpected: list[str] = []
+        for k, v in cleaned_sd.items():
+            if k not in target_sd:
+                unexpected.append(k)
+                continue
+            if tuple(v.shape) != tuple(target_sd[k].shape):
+                shape_mismatches.append(f"{k}: src={tuple(v.shape)} != dst={tuple(target_sd[k].shape)}")
+                continue
+            loadable[k] = v
+
+        if shape_mismatches:
+            raise ValueError(
+                f"Warm-start shape mismatch loading #622b into EncoderV3: {shape_mismatches[:8]}"
+            )
+
+        res = self.chunk_encoder.load_state_dict(loadable, strict=False)
+
+        # Ensure newly added Audit #6 LayerScale parameters on loaded trunk blocks start at exact 1.0
+        with torch.no_grad():
+            for blk in self.chunk_encoder.layers:
+                if getattr(blk, "ls_attn", None) is not None and "layers.0.ls_attn" not in loadable:
+                    blk.ls_attn.fill_(1.0)
+                if getattr(blk, "ls_ff", None) is not None and "layers.0.ls_ff" not in loadable:
+                    blk.ls_ff.fill_(1.0)
+            if strict_step0_parity:
+                self.set_pool_cf_temperature(1.0)
+                for ad in self.aspect_bank.adapters.values():
+                    ad.res_gate.zero_()
+                self.agg_net.agg_gate.zero_()
+                for blk in self.agg_net.blocks:
+                    blk.ls_attn.zero_()
+                    blk.ls_ff.zero_()
+
+        return {
+            "source_key": source_key,
+            "loaded_tensors": len(loadable),
+            "missing_keys": list(res.missing_keys),
+            "unexpected_keys": unexpected,
+            "pool_cf_temperature": float(self.cfg.pool_cf_temperature),
+        }
+
+    def forward_chunk(
+        self,
+        feats: torch.Tensor,
+        aux_stats: torch.Tensor,
+        *,
+        include_cf: bool = True,
+        zero_taste_direct: bool = False,
+        pos_ids: torch.Tensor | None = None,
+    ) -> dict[str, torch.Tensor]:
+        """Encode single 15s chunks `(B, 240, T_frames)` -> preserved `#622b` heads + `(B, 8, d_aspect)`."""
+        out, stacked, last_hidden = self.chunk_encoder._forward_acoustic_trunk(
+            feats,
+            aux_stats,
+            return_teacher=False,
+            pos_ids=pos_ids,
+        )
+        if include_cf:
+            stem_active_chunk = out["stem_active"].mean(dim=1)
+            cf_emb, _ = self.chunk_encoder.cf_branch(
+                stacked,
+                last_hidden,
+                stream_compact=out["stream_compact"],
+                stem_active_chunk=stem_active_chunk,
+                mulan_emb=out["mulan_emb"],
+                clap2_emb=out["clap2_emb"],
+                mert_emb=out["mert_emb"],
+                stem_active=out["stem_active"],
+                detach_trunk=False,
+                return_svd=False,
+            )
+            out["cf_emb"] = cf_emb
+        else:
+            out["cf_emb"] = torch.zeros(
+                (feats.shape[0], self.cfg.cf_dim),
+                device=feats.device,
+                dtype=out["mulan_emb"].dtype,
+            )
+
+        chunk_aspects = self.aspect_bank(
+            stacked,
+            out,
+            zero_taste_direct=(bool(zero_taste_direct) or not bool(include_cf)),
+        )
+        out["chunk_aspects"] = chunk_aspects
+        return out
+
+    def forward_windows(
+        self,
+        window_feats: torch.Tensor,
+        window_aux_stats: torch.Tensor,
+        window_mask: torch.Tensor,
+        *,
+        rel_pos: torch.Tensor | None = None,
+        duration_sec: torch.Tensor | None = None,
+        include_cf: bool = True,
+        zero_taste_direct: bool = False,
+        return_teacher_preds: bool = False,
+    ) -> dict[str, torch.Tensor]:
+        """Static-shape multi-window song forward `(B, S, 240, T_frames)` -> song-level `EncoderV3` outputs."""
+        if window_feats.ndim != 4:
+            raise ValueError(
+                f"window_feats must have shape (B, S, 240, T_frames), got {tuple(window_feats.shape)}"
+            )
+        B, S, C, Tf = window_feats.shape
+        wm = window_mask.to(device=window_feats.device, dtype=torch.bool)
+        if tuple(wm.shape) != (B, S):
+            raise ValueError(f"window_mask shape {tuple(wm.shape)} != {(B, S)}")
+
+        # Mask out padded window inputs BEFORE stem/trunk so NaNs in padded windows never taint grads
+        wf_clean = torch.where(wm[:, :, None, None], window_feats, torch.zeros_like(window_feats))
+        wa_mask = wm.view(B, S, *([1] * (window_aux_stats.ndim - 2)))
+        wa_clean = torch.where(wa_mask, window_aux_stats, torch.zeros_like(window_aux_stats))
+
+        flat_feats = wf_clean.reshape(B * S, C, Tf)
+        flat_aux = wa_clean.reshape(B * S, *window_aux_stats.shape[2:])
+        chunk_out = self.forward_chunk(
+            flat_feats,
+            flat_aux,
+            include_cf=include_cf,
+            zero_taste_direct=zero_taste_direct,
+        )
+
+        chunk_aspects = chunk_out["chunk_aspects"].reshape(B, S, self.cfg.n_aspects, self.cfg.d_aspect)
+        chunk_dyn = chunk_out["dynamics_16"].reshape(B, S, self.cfg.dynamics_dim)
+
+        agg = self.agg_net(
+            chunk_aspects,
+            chunk_dyn,
+            wm,
+            rel_pos=rel_pos,
+            duration_sec=duration_sec,
+            zero_taste_direct=(bool(zero_taste_direct) or not bool(include_cf)),
+        )
+
+        # Masked-mean preserved #622b song-level heads (for #622b anchor & backward-compatible eval)
+        w = agg["window_weights"].float()  # (B, S)
+
+        def _pool_vec(t: torch.Tensor, *, norm: bool = True) -> torch.Tensor:
+            t_rs = t.reshape(B, S, *t.shape[1:])
+            w_exp = w.view(B, S, *([1] * (t_rs.ndim - 2)))
+            p = (t_rs.float() * w_exp).sum(dim=1)
+            if norm:
+                p = _safe_l2_normalize(p, dim=-1)
+            return p.to(dtype=t.dtype)
+
+        out: dict[str, torch.Tensor] = {
+            "aspects": agg["aspects"],
+            "arc_tokens": agg["arc_tokens"],
+            "dynamics_16": agg["dynamics_16"],
+            "window_weights": agg["window_weights"],
+            "chunk_aspects": chunk_aspects,
+            "mulan_emb": _pool_vec(chunk_out["mulan_emb"], norm=True),
+            "clap2_emb": _pool_vec(chunk_out["clap2_emb"], norm=True),
+            "mert_emb": _pool_vec(chunk_out["mert_emb"], norm=True),
+            "clap2_l_emb": _pool_vec(chunk_out["clap2_l_emb"], norm=True),
+            "cf_emb": _pool_vec(chunk_out["cf_emb"], norm=True),
+            "acoustic_mrl_emb": _pool_vec(chunk_out["acoustic_mrl_emb"], norm=True),
+            "stream_compact": _pool_vec(chunk_out["stream_compact"], norm=True),
+            "stem_active": _pool_vec(chunk_out["stem_active"], norm=False),
+            "trajectory": _pool_vec(chunk_out["trajectory"], norm=False),
+        }
+
+        if return_teacher_preds:
+            asp = agg["aspects"]  # (B, 8, d_aspect)
+            out["pred_vocal_lyric"] = _safe_l2_normalize(
+                self.teacher_vocal_lyric_proj(asp[:, VOCAL_LYRIC_ASPECT_INDEX]), dim=-1
+            )
+            out["pred_mulan_teacher"] = _safe_l2_normalize(
+                self.teacher_mulan_proj(asp[:, 6]), dim=-1
+            )
+            stem_in = torch.cat([asp[:, 1], asp[:, VOCAL_LYRIC_ASPECT_INDEX]], dim=-1)
+            out["pred_roformer_stems"] = _safe_l2_normalize(
+                self.teacher_stem_proj(stem_in).reshape(
+                    B, self.cfg.teacher_n_stems, self.cfg.teacher_stem_dim
+                ),
+                dim=-1,
+            )
+            desc_in = torch.cat([asp[:, 3], asp[:, 4]], dim=-1)
+            out["pred_acoustic_desc"] = self.teacher_acoustic_desc_proj(desc_in)
+
+        return out
+
+    def forward(
+        self,
+        feats: torch.Tensor,
+        aux_stats: torch.Tensor,
+        window_mask: torch.Tensor | None = None,
+        *,
+        rel_pos: torch.Tensor | None = None,
+        duration_sec: torch.Tensor | None = None,
+        include_cf: bool = True,
+        zero_taste_direct: bool = False,
+        return_teacher_preds: bool = False,
+    ) -> dict[str, torch.Tensor]:
+        """Unified forward accepting either 3D single chunks `(B, 240, T)` or 4D multi-windows `(B, S, 240, T)`."""
+        if feats.ndim == 3:
+            wm = torch.ones((feats.shape[0], 1), device=feats.device, dtype=torch.bool)
+            return self.forward_windows(
+                feats.unsqueeze(1),
+                aux_stats.unsqueeze(1),
+                wm,
+                rel_pos=rel_pos,
+                duration_sec=duration_sec,
+                include_cf=include_cf,
+                zero_taste_direct=zero_taste_direct,
+                return_teacher_preds=return_teacher_preds,
+            )
+        if window_mask is None:
+            window_mask = torch.ones((feats.shape[0], feats.shape[1]), device=feats.device, dtype=torch.bool)
+        return self.forward_windows(
+            feats,
+            aux_stats,
+            window_mask,
+            rel_pos=rel_pos,
+            duration_sec=duration_sec,
+            include_cf=include_cf,
+            zero_taste_direct=zero_taste_direct,
+            return_teacher_preds=return_teacher_preds,
+        )
