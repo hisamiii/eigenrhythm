@@ -249,9 +249,9 @@ def assert_zero_leakage(
 def assert_depth_variance_flat(
     scores: np.ndarray, track_artist_id: np.ndarray,
     *, unseen_masks: np.ndarray | Sequence[np.ndarray] | None = None, max_ratio: float = 1.05,
-    high_depth_min: int = 16, fallback_to_max_depth: bool = False,
+    max_mean_shift: float = 0.50, high_depth_min: int = 16, fallback_to_max_depth: bool = False,
 ) -> dict[str, Any]:
-    """Gate 2: Unseen-pool `std(score[d>=16]) / std(score[d==0]) <= 1.05` (prevents `W1-BUG-2`)."""
+    """Gate 2: Unseen-pool `std(score[d>=16]) / std(score[d==0]) <= 1.05` AND bounded depth mean-shift."""
     sc = np.atleast_2d(np.asarray(scores, dtype=np.float64))
     arts = np.asarray(track_artist_id, dtype=np.int64)
     if sc.shape[1] != len(arts) or not np.all(np.isfinite(sc)):
@@ -264,6 +264,7 @@ def assert_depth_variance_flat(
     if unseen_masks is None:
         sc_c = sc - sc.mean(axis=1, keepdims=True)
         v0, v_hi = sc_c[:, m0].ravel(), sc_c[:, m_hi].ravel()
+        v_all = sc_c.ravel()
     elif isinstance(unseen_masks, np.ndarray):
         um = unseen_masks.astype(bool)
         um2 = np.broadcast_to(um[None, :] if um.ndim == 1 else um, sc.shape)
@@ -271,14 +272,17 @@ def assert_depth_variance_flat(
         mu = np.where(cnt > 0, np.where(um2, sc, 0.0).sum(axis=1, keepdims=True) / np.maximum(cnt, 1), 0.0)
         sc_c = sc - mu
         v0, v_hi = sc_c[um2 & m0[None, :]], sc_c[um2 & m_hi[None, :]]
+        v_all = sc_c[um2]
     else:
         pools = [np.asarray(p, dtype=np.int64) for p in unseen_masks]
         v0_parts: list[np.ndarray] = []
         vhi_parts: list[np.ndarray] = []
+        vall_parts: list[np.ndarray] = []
         for ui, p in enumerate(pools):
             if len(p) == 0:
                 continue
             mu_u = float(sc[ui, p].mean())
+            vall_parts.append(sc[ui, p] - mu_u)
             p0 = p[m0[p]]
             phi = p[m_hi[p]]
             if len(p0) > 0:
@@ -287,12 +291,30 @@ def assert_depth_variance_flat(
                 vhi_parts.append(sc[ui, phi] - mu_u)
         v0 = np.concatenate(v0_parts) if v0_parts else np.zeros(0)
         v_hi = np.concatenate(vhi_parts) if vhi_parts else np.zeros(0)
+        v_all = np.concatenate(vall_parts) if vall_parts else np.zeros(0)
     if len(v0) < 2 or len(v_hi) < 2:
         raise HardGateViolation(f"Gate 2 (depth_variance_flat) FAILED: insufficient unseen items (d==0: {len(v0)}, d>={eff_hi}: {len(v_hi)})")
     sd0, sd_hi = float(v0.std()), float(v_hi.std())
     if not (math.isfinite(sd0) and math.isfinite(sd_hi)) or sd0 <= 1e-8 or (sd_hi / sd0) > float(max_ratio):
         raise HardGateViolation(f"Gate 2 (depth_variance_flat) FAILED: unseen std(d>={eff_hi})/std(d==0) = {sd_hi / max(sd0, 1e-12):.4f} > {max_ratio:.4f}")
-    return {"passed": True, "ratio": round(sd_hi / sd0, 5), "std_d0": round(sd0, 5), "std_d_high": round(sd_hi, 5), "high_depth_min": eff_hi, "max_ratio": float(max_ratio)}
+    sd_all = float(v_all.std()) if len(v_all) > 1 else max(sd0, sd_hi)
+    mean_d0, mean_d_hi = float(v0.mean()), float(v_hi.mean())
+    mean_shift = abs(mean_d_hi - mean_d0) / max(sd_all, 1e-12)
+    if not math.isfinite(mean_shift) or mean_shift > float(max_mean_shift):
+        raise HardGateViolation(
+            f"Gate 2 (depth_variance_flat) FAILED: normalized depth mean-shift |mean(d>={eff_hi}) - mean(d==0)| / std(all) = "
+            f"{mean_shift:.4f} > {max_mean_shift:.4f} (mean_d0={mean_d0:.4f}, mean_d_hi={mean_d_hi:.4f})"
+        )
+    return {
+        "passed": True,
+        "ratio": round(sd_hi / sd0, 5),
+        "mean_shift": round(mean_shift, 5),
+        "std_d0": round(sd0, 5),
+        "std_d_high": round(sd_hi, 5),
+        "high_depth_min": eff_hi,
+        "max_ratio": float(max_ratio),
+        "max_mean_shift": float(max_mean_shift),
+    }
 
 
 def assert_beats_placebo_and_null(
@@ -627,7 +649,16 @@ def eval_bench_p6(
         if u.get("c_sticky_test_tracks"):
             sticky_nd.append(extended_rank_metrics(top20, u["c_sticky_test_tracks"])["ndcg@20"])
         if sc_r6 is not None and held_r6 is not None and u.get("r6_test_tracks"):
-            r6_nd.append(extended_rank_metrics(_rank_top(sc_r6[ui], held_r6, arts, 20, cap, seed=ui * 43 + 2), u["r6_test_tracks"])["ndcg@20"])
+            r6_seen = u.get("r6_seen_artists")
+            if r6_seen is None and u.get("r6_train_items") is not None:
+                r6_tr = u["r6_train_items"]
+                r6_idx = r6_tr[0] if isinstance(r6_tr, tuple) else r6_tr
+                r6_seen = {int(arts[int(t)]) for t in r6_idx if 0 <= int(t) < len(arts)}
+            if r6_seen:
+                r6_pool = held_r6[~np.isin(arts[held_r6], np.fromiter(r6_seen, dtype=np.int64, count=len(r6_seen)))]
+            else:
+                r6_pool = held_r6
+            r6_nd.append(extended_rank_metrics(_rank_top(sc_r6[ui], r6_pool, arts, 20, cap, seed=ui * 43 + 2), u["r6_test_tracks"])["ndcg@20"])
     out = {
         "model": plugin.name, "benchmark": "bench_p6", "cap": cap,
         "cold_ndcg@20": bootstrap_ci(m["ndcg"], n_boot=n_boot),

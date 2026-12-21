@@ -262,8 +262,9 @@ def compute_compact_fingerprint(mono: np.ndarray, sr: int) -> str:
     b_ch_adj = (c_glob - np.roll(c_glob, -1)) > 0.0
     b_ch_5th = (c_glob - np.roll(c_glob, -5)) > 0.0
 
-    # Broad temporal 6-band spectral evolution (6 + 6 = 12 bits)
-    coarse_f = np.stack([band_f[:, i * 2 : (i + 1) * 2 + 1].mean(axis=1) for i in range(6)], axis=1)
+    # Broad temporal 6-band spectral evolution covering ALL 17 mel bands (0..16, including 2.18-6.0 kHz vocal presence!)
+    edges = np.linspace(0, band_f.shape[1], 7, dtype=np.int64)
+    coarse_f = np.stack([band_f[:, int(edges[i]) : int(edges[i + 1])].mean(axis=1) for i in range(6)], axis=1)
     cq0 = np.log(w_q0 @ coarse_f + 1e-8)
     cq1 = np.log(w_q1 @ coarse_f + 1e-8)
     cq2 = np.log(w_q2 @ coarse_f + 1e-8)

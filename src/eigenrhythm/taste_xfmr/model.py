@@ -1345,6 +1345,7 @@ class RawAudioSectionTokenizer(nn.Module):
 
         # Opt-in Wave-0 M_a=6 multi-aspect subspace projections (mulan, clap2, clap2_l, mert, stems, cf).
         # Omitted completely when n_aspects == 0 for exact legacy state_dict parity.
+        self._packed_global_2496 = False
         if self.n_aspects == 6:
             stems_in_dim = (
                 self.n_streams * self.compact_dim
@@ -1354,15 +1355,35 @@ class RawAudioSectionTokenizer(nn.Module):
                 + self.dynamics_dim
                 + self.acoustic_mrl_dim
             )
-            glob_slice = self.global_acoustic_dim // 3 if self.global_acoustic_dim >= 3 else self.global_acoustic_dim
-            aspect_in_dims: list[int] = [
-                max(glob_slice, 1),  # mulan
-                max(glob_slice, 1),  # clap2
-                max(self.clap2_l_dim, 1),  # clap2_l
-                max(self.global_acoustic_dim - 2 * glob_slice if self.global_acoustic_dim >= 3 else glob_slice, 1),  # mert
-                stems_in_dim,  # stems + dynamics + trajectory + optional mrl
-                max(self.cf_dim, 1),  # cf
-            ]
+            if self.global_acoustic_dim == 2496:
+                if self.clap2_l_dim != 0:
+                    raise ValueError(
+                        "Ambiguous Wave-0 global_acoustic_dim=2496 with non-zero clap2_l_dim="
+                        f"{self.clap2_l_dim}; expected global_acoustic_dim=1536 when clap2_l_emb is separate."
+                    )
+                self._packed_global_2496 = True
+                aspect_in_dims: list[int] = [
+                    512,  # mulan  [0:512]
+                    512,  # clap2  [512:1024]
+                    960,  # clap2_l [1536:2496]
+                    512,  # mert   [1024:1536]
+                    stems_in_dim,
+                    max(self.cf_dim, 1),
+                ]
+            else:
+                if self.global_acoustic_dim >= 3 and self.global_acoustic_dim % 3 != 0:
+                    raise ValueError(
+                        f"Wave-0 global_acoustic_dim={self.global_acoustic_dim} must be 1536, 2496 (packed), or divisible by 3."
+                    )
+                glob_slice = self.global_acoustic_dim // 3 if self.global_acoustic_dim >= 3 else self.global_acoustic_dim
+                aspect_in_dims = [
+                    max(glob_slice, 1),  # mulan
+                    max(glob_slice, 1),  # clap2
+                    max(self.clap2_l_dim, 1),  # clap2_l
+                    max(self.global_acoustic_dim - 2 * glob_slice if self.global_acoustic_dim >= 3 else glob_slice, 1),  # mert
+                    stems_in_dim,  # stems + dynamics + trajectory + optional mrl
+                    max(self.cf_dim, 1),  # cf
+                ]
             self.aspect_projs = nn.ModuleList([
                 nn.Sequential(
                     RMSNorm(d_in),
@@ -1404,21 +1425,29 @@ class RawAudioSectionTokenizer(nn.Module):
             pad = torch.zeros((flat_n, K, target_d - t.shape[-1]), device=device, dtype=dtype)
             return torch.cat([t, pad], dim=-1)
 
-        if g_f is not None and self.global_acoustic_dim >= 3:
+        if self._packed_global_2496 and g_f is not None:
+            # Explicit modality boundaries: [mulan(512), clap2(512), mert(512), clap2_l(960)].
+            mulan_in = g_f[:, 0:512]
+            clap2_in = g_f[:, 512:1024]
+            mert_in = g_f[:, 1024:1536]
+            clap2_l_in = g_f[:, 1536:2496]
+        elif g_f is not None and self.global_acoustic_dim >= 3:
             gs = self.global_acoustic_dim // 3
             mulan_in = g_f[:, :gs]
             clap2_in = g_f[:, gs : 2 * gs]
             mert_in = g_f[:, 2 * gs :]
+            clap2_l_in = clap2_l_f
         else:
             mulan_in = g_f
             clap2_in = g_f
             mert_in = g_f
+            clap2_l_in = clap2_l_f
 
         stems_raw = torch.cat(stems_parts, dim=-1)
         raw_inputs = [
             _pad_or_slice(mulan_in, self.aspect_in_dims[0]),
             _pad_or_slice(clap2_in, self.aspect_in_dims[1]),
-            _pad_or_slice(clap2_l_f, self.aspect_in_dims[2]),
+            _pad_or_slice(clap2_l_in, self.aspect_in_dims[2]),
             _pad_or_slice(mert_in, self.aspect_in_dims[3]),
             stems_raw,
             _pad_or_slice(cf_f, self.aspect_in_dims[5]),
@@ -1480,7 +1509,15 @@ class RawAudioSectionTokenizer(nn.Module):
         else:
             traj_scalar = traj_f.mean(dim=-1, keepdim=True).unsqueeze(1).expand(flat_n, K, 1)
 
-        stems_parts = [sec_streams, sa_f, traj_exp, traj_scalar, dyn_exp]
+        # Balance raw scalar dims (stem_active, trajectory, dynamics_16) to match unit-norm
+        # embedding coordinate RMS (~1/sqrt(512)) so 26 scalars never consume ~40% of sec_in_norm energy.
+        scalar_scale = 1.0 / math.sqrt(512.0)
+        sa_bal = sa_f * scalar_scale
+        traj_bal = traj_exp * scalar_scale
+        traj_s_bal = traj_scalar * scalar_scale
+        dyn_bal = dyn_exp * scalar_scale
+
+        stems_parts = [sec_streams, sa_bal, traj_bal, traj_s_bal, dyn_bal]
         parts = list(stems_parts)
 
         g_f: torch.Tensor | None = None
@@ -2551,7 +2588,9 @@ class UserTasteTransformer(nn.Module):
             self.final_branch_gate = nn.Linear(c.d_model, n_br, bias=True)
             nn.init.zeros_(self.final_branch_gate.weight)
             with torch.no_grad():
-                self.final_branch_gate.bias.fill_(-6.0)
+                # P1-3: Init secondary branches at -1.5 (not -6.0) so softmax stays active (~18%)
+                # and branch-2 gate gradients aren't attenuated by ~40,000x.
+                self.final_branch_gate.bias.fill_(-1.5)
                 self.final_branch_gate.bias[0] = 0.0
         else:
             self.register_parameter("final_branch_offsets", None)

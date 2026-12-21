@@ -918,7 +918,8 @@ def evaluate_ug1k_model_multi_cap(
             cand_sc = np.asarray(sc_c[cand_c], dtype=np.float64)
             assert_scores_finite(cand_sc, label=f"evaluate_ug1k_model.cold_scores[user={ui}]")
 
-            ord_c = np.argsort(-cand_sc, kind="mergesort")
+            rng_c = np.random.default_rng(seed + ui * 23)
+            ord_c = np.lexsort((rng_c.random(len(cand_sc)), -cand_sc))
             s_desc = cand_sc[ord_c]
             dist_c = np.flatnonzero(s_desc[1:] != s_desc[:-1])
             sorted_cand_c = cand_c[ord_c]
@@ -1054,7 +1055,8 @@ def evaluate_ug1k_model_multi_cap(
             r6_sc = np.asarray(sc_r[r6_pool], dtype=np.float64)
             assert_scores_finite(r6_sc, label=f"evaluate_ug1k_model.r6_scores[user={ui}]")
 
-            ord_r = np.argsort(-r6_sc, kind="mergesort")
+            rng_r = np.random.default_rng(seed + ui * 31)
+            ord_r = np.lexsort((rng_r.random(len(r6_sc)), -r6_sc))
             s_desc_r = r6_sc[ord_r]
             dist_r = np.flatnonzero(s_desc_r[1:] != s_desc_r[:-1])
             sorted_r6 = r6_pool[ord_r]

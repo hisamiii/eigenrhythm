@@ -63,7 +63,10 @@ def spectrum_db(y: np.ndarray, sr: int, n_fft: int = 4096) -> tuple[np.ndarray, 
 def analyse_spectrum(f: np.ndarray, S: np.ndarray, floor_drop_db: float = 70.0) -> tuple[float, float | None, float, bool]:
     """returns (cutoff_hz, cliff_hz, cliff_db, is_shelf)."""
     k = max(3, int(len(f) * 200 / f[-1]))  # ~200 hz smoothing
-    Ss = np.convolve(S, np.ones(k) / k, mode="same")
+    # Edge-pad S before smoothing so negative dB values near Nyquist are never zero-padded to 0.0 dB.
+    pad_l = k // 2
+    pad_r = k - 1 - pad_l
+    Ss = np.convolve(np.pad(S, (pad_l, pad_r), mode="edge"), np.ones(k) / k, mode="valid")
     ref = np.median(Ss[(f >= 2000) & (f <= 8000)])
     above = np.where((Ss > ref - floor_drop_db) & (f > 1000))[0]
     cutoff = float(f[above[-1]]) if len(above) else 0.0

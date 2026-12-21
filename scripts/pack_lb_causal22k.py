@@ -25,6 +25,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import re
 import sqlite3
 import struct
 import time
@@ -42,6 +43,20 @@ from eigenrhythm.taste_xfmr.data_packer import (
     normalize_text,
     normalize_title,
 )
+from eigenrhythm.textnorm import MUSICBRAINZ_SPA_MBIDS, split_artists
+
+_DZ_TRACK_ID_RE = re.compile(r"^(?:deezer:|dz_)(\d+)$", re.I)
+
+
+def _extract_deezer_track_id(rec: dict[str, Any], stem: str) -> str:
+    raw = str(rec.get("deezer_track_id") or "").strip()
+    if raw and raw.isdigit():
+        return raw
+    for cand in (str(rec.get("track_id") or "").strip(), stem):
+        m = _DZ_TRACK_ID_RE.match(cand)
+        if m:
+            return m.group(1)
+    return raw
 
 REC_STRUCT = struct.Struct("<HIIh")
 N_BUCKETS = 64
@@ -84,7 +99,9 @@ def _load_sqlite_eval_meta(db_path: Path) -> dict[str, set[str]]:
             if rm is not None and str(rm).strip():
                 rec_mbid.add(str(rm).strip().lower())
             if am is not None and str(am).strip():
-                art_mbid.add(str(am).strip().lower())
+                amb_l = str(am).strip().lower()
+                if amb_l not in MUSICBRAINZ_SPA_MBIDS:
+                    art_mbid.add(amb_l)
             a_s = normalize_artist(na or artist or "")
             t_s = normalize_title(nt or title or "")
             if a_s:
@@ -161,6 +178,8 @@ def _load_catalog_meta_by_idx(
         data_dir / "wave3_vocal_boost/wave3_vocal_boost_manifest.jsonl",
         data_dir / "wave4_expansion/wave4_manifest.jsonl",
     ]
+    n_dz_stems = 0
+    n_dz_parsed = 0
     for mp in manifest_files:
         if not mp.is_file():
             continue
@@ -173,21 +192,38 @@ def _load_catalog_meta_by_idx(
                 stem = str(rec.get("stem") or rec.get("track_id") or "").strip()
                 if not stem:
                     continue
-                artist = str(rec.get("artist") or "")
-                title = str(rec.get("title") or "")
+                tid_raw = str(rec.get("track_id") or "").strip()
+                is_dz = stem.lower().startswith("dz_") or tid_raw.lower().startswith("deezer:")
+                dz_tid = _extract_deezer_track_id(rec, stem)
+                if is_dz:
+                    n_dz_stems += 1
+                    if dz_tid:
+                        n_dz_parsed += 1
+                artist = str(rec.get("artist") or rec.get("artist_raw") or "")
+                title = str(rec.get("title") or rec.get("title_raw") or "")
                 a_s = normalize_artist(rec.get("norm_artist") or artist)
                 t_s = normalize_title(rec.get("norm_title") or title)
                 ac = collapse_artist_text(a_s) if a_s else ""
                 tc = collapse_artist_text(t_s) if t_s else ""
+                amb_l = str(rec.get("artist_mbid") or rec.get("art_mbid") or "").strip().lower()
+                if amb_l in MUSICBRAINZ_SPA_MBIDS:
+                    amb_l = ""
                 stem_to_meta[stem] = {
-                    "deezer_track_id": str(rec.get("deezer_track_id") or "").strip(),
+                    "deezer_track_id": dz_tid,
                     "deezer_artist_id": str(rec.get("deezer_artist_id") or "").strip(),
                     "recording_mbid": str(rec.get("recording_mbid") or rec.get("rec_mbid") or "").strip().lower(),
-                    "artist_mbid": str(rec.get("artist_mbid") or rec.get("art_mbid") or "").strip().lower(),
+                    "artist_mbid": amb_l,
                     "art_norm": a_s,
+                    "art_tokens": "|".join(split_artists(artist)) if artist else a_s,
                     "art_title_norm": f"{a_s}||{t_s}" if (a_s and t_s) else "",
                     "art_title_coll": f"{ac}||{tc}" if (ac and tc) else "",
                 }
+
+    if n_dz_stems > 0 and n_dz_parsed == 0:
+        raise RuntimeError(
+            f"FAIL-CLOSED: parsed 0/{n_dz_stems} Deezer track IDs from manifests; "
+            "refusing vacuous deezer_track_id overlap audit."
+        )
 
     out: dict[int, dict[str, str]] = {}
     for idx, tid in enumerate(track_ids):

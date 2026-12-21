@@ -113,7 +113,7 @@ def _is_rapid_advance(
         return False
     if not (skip_min_sec <= dt_sec < skip_max_sec):
         return False
-    if track_dur_sec is not None and np.isfinite(track_dur_sec) and track_dur_sec > skip_max_sec:
+    if track_dur_sec is not None and np.isfinite(track_dur_sec) and track_dur_sec > 0.0:
         if dt_sec >= skip_max_dur_frac * track_dur_sec:
             return False
     return True
@@ -175,22 +175,25 @@ def compute_user_signals_v2(
     if L >= 2 and np.any(ts_l[1:] < ts_l[:-1]):
         raise ValueError("User timestamps must be non-decreasingly sorted")
 
-    if delta_prev_sec is None:
-        dt_prev = np.zeros(L, dtype=np.float64)
-        if L >= 2:
-            dt_prev[1:] = np.maximum((ts_l[1:] - ts_l[:-1]).astype(np.float64), 0.0)
-    else:
-        dt_prev = np.maximum(np.asarray(delta_prev_sec, dtype=np.float64), 0.0)
-        if L >= 1:
-            dt_prev[0] = 0.0
-
-    # Vectorized strictly-causal temporal/session features
+    # Vectorized strictly-causal temporal/session features (always int64/float64 timestamp diff first!)
     if L >= 2:
+        dt_from_ts = np.maximum((ts_l[1:] - ts_l[:-1]).astype(np.float64), 0.0)
+        if delta_prev_sec is None:
+            dt_prev = np.zeros(L, dtype=np.float64)
+            dt_prev[1:] = dt_from_ts
+        else:
+            # Prefer exact int64 timestamp difference when timestamps are strictly non-zero/monotone
+            # to avoid float32 delta_prev_sec precision drift (up to 31s on large timestamps).
+            dt_prev = np.zeros(L, dtype=np.float64)
+            if int(ts_l[-1]) > int(ts_l[0]):
+                dt_prev[1:] = dt_from_ts
+            else:
+                dt_prev[1:] = np.maximum(np.asarray(delta_prev_sec[1:], dtype=np.float64), 0.0)
         same30 = (dt_prev[1:] >= 0.0) & (dt_prev[1:] < session_gap_sec)
         out["same_session_30m"][1:] = same30.astype(np.uint8)
         out["log_dt_prev"][1:] = np.log1p(dt_prev[1:]).astype(np.float32)
 
-        dt_next = np.maximum((ts_l[1:] - ts_l[:-1]).astype(np.float64), 0.0)
+        dt_next = dt_from_ts
         out["dt_next_sec"][:-1] = dt_next.astype(np.float32)
     else:
         dt_next = np.zeros(0, dtype=np.float64)
@@ -198,13 +201,13 @@ def compute_user_signals_v2(
     t0 = int(ts_l[0])
     out["rel_age_days"] = (np.maximum(ts_l - t0, 0).astype(np.float64) / 86400.0).astype(np.float32)
 
-    # Vectorized rapid-advance skip detection (with optional track duration guard)
+    # Vectorized rapid-advance skip detection (with optional track duration guard: durs > 0!)
     if L >= 2:
         same30_next = (dt_next >= 0.0) & (dt_next < session_gap_sec)
         rapid = same30_next & (dt_next >= skip_min_sec) & (dt_next < skip_max_sec)
         if track_durations is not None:
             durs = np.asarray(track_durations[items_l[:-1]], dtype=np.float64)
-            dur_valid = np.isfinite(durs) & (durs > skip_max_sec)
+            dur_valid = np.isfinite(durs) & (durs > 0.0)
             rapid = rapid & (~dur_valid | (dt_next < SKIP_MAX_DUR_FRAC * durs))
         skip_u8 = rapid.astype(np.uint8)
         out["is_skip_proxy"][:-1] = skip_u8
@@ -212,11 +215,18 @@ def compute_user_signals_v2(
         out["prev_is_skip_proxy"][1:] = skip_u8
 
     # Strictly causal cumulative play & distinct-session counts
+    # P1-7: Gate plays_so_far_track / artist / sessions on non-skipped prior plays (causal:
+    # at step i, whether step i-1 was a skip is known via prev_is_skip_proxy[i]; we only commit
+    # step i's increment if step i is NOT a skip when retrospective skip_proxy is known, and
+    # strictly causally we roll back step i-1 if prev_is_skip_proxy[i] == 1 so skipped plays
+    # are NEVER promoted to repeat2/sticky3+!).
     same_arr = out["same_session_30m"]
+    prev_skip_arr = out["prev_is_skip_proxy"]
     track_counts: dict[int, int] = {}
     artist_counts: dict[int, int] = {}
     track_sess_counts: dict[int, int] = {}
     track_last_sess: dict[int, int] = {}
+    track_prev_sess_before: dict[int, int] = {}
 
     plays_t = out["plays_so_far_track"]
     plays_a = out["plays_so_far_artist"]
@@ -225,8 +235,21 @@ def compute_user_signals_v2(
     items_py = items_l.tolist()
     arts_py = arts_l.tolist()
     same_py = same_arr.tolist()
+    prev_skip_py = prev_skip_arr.tolist()
     sess_id = 0
     for i in range(L):
+        # Strictly causal rollback of step i-1 if step i reveals step i-1 was a rapid skip!
+        if i > 0 and prev_skip_py[i] == 1:
+            prev_it = items_py[i - 1]
+            prev_ar = arts_py[i - 1]
+            track_counts[prev_it] = max(0, track_counts.get(prev_it, 0) - 1)
+            artist_counts[prev_ar] = max(0, artist_counts.get(prev_ar, 0) - 1)
+            if prev_it in track_prev_sess_before:
+                prev_s_val = track_prev_sess_before.pop(prev_it)
+                if prev_s_val != -2:
+                    track_last_sess[prev_it] = prev_s_val
+                    track_sess_counts[prev_it] = max(0, track_sess_counts.get(prev_it, 0) - 1)
+
         if i > 0 and same_py[i] == 0:
             sess_id += 1
         it = items_py[i]
@@ -239,11 +262,14 @@ def compute_user_signals_v2(
         artist_counts[ar] = ca
         plays_a[i] = ca
 
-        if track_last_sess.get(it, -1) != sess_id:
+        last_s = track_last_sess.get(it, -1)
+        if last_s != sess_id:
+            track_prev_sess_before[it] = last_s
             track_last_sess[it] = sess_id
             sc = track_sess_counts.get(it, 0) + 1
             track_sess_counts[it] = sc
         else:
+            track_prev_sess_before[it] = -2
             sc = track_sess_counts[it]
         sess_t[i] = sc
 

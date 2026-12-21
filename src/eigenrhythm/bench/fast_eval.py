@@ -33,6 +33,8 @@ from pathlib import Path
 
 import numpy as np
 
+from eigenrhythm.textnorm import MUSICBRAINZ_SPA_MBIDS
+
 from eigenrhythm.bench.dynamicity import compute_dynamicity_features
 from eigenrhythm.bench.eval_p6b import load_p6b_corpus_readonly, rank_subset_tiebreak
 from eigenrhythm.bench.eval_suite import (
@@ -206,11 +208,12 @@ def canonicalize_entity_artist_ids(
     *,
     artist_mbids: list[str | None] | None = None,
     deezer_track_ids: list[int | None] | None = None,
+    deezer_artist_ids: list[int | None] | None = None,
 ) -> np.ndarray:
-    """Merge fragmented artist IDs that share an `artist_mbid` or bit-identical `deezer_track_id` (union-find)."""
+    """Merge fragmented artist IDs that share a non-SPA `artist_mbid`, `deezer_artist_id`, or `deezer_track_id`."""
     base = np.asarray(arts, dtype=np.int64)
     n = len(base)
-    if n == 0 or (artist_mbids is None and deezer_track_ids is None):
+    if n == 0 or (artist_mbids is None and deezer_track_ids is None and deezer_artist_ids is None):
         return base.copy()
 
     parent = list(range(n))
@@ -231,6 +234,9 @@ def canonicalize_entity_artist_ids(
 
     first_by_art: dict[int, int] = {}
     for i, a in enumerate(base.tolist()):
+        if a < 0:
+            # Never merge negative sentinel artist IDs across unrelated rows.
+            continue
         prev = first_by_art.get(a)
         if prev is None:
             first_by_art[a] = i
@@ -243,7 +249,7 @@ def canonicalize_entity_artist_ids(
             if not mb:
                 continue
             key = str(mb).strip().lower()
-            if not key:
+            if not key or key in MUSICBRAINZ_SPA_MBIDS:
                 continue
             prev = first_by_mbid.get(key)
             if prev is None:
@@ -251,22 +257,57 @@ def canonicalize_entity_artist_ids(
             else:
                 _union(prev, i)
 
+    if deezer_artist_ids is not None:
+        first_by_daid: dict[int, int] = {}
+        for i, da in enumerate(deezer_artist_ids):
+            if da is None:
+                continue
+            try:
+                key_da = int(da)
+            except (TypeError, ValueError):
+                continue
+            if key_da <= 0:
+                continue
+            prev = first_by_daid.get(key_da)
+            if prev is None:
+                first_by_daid[key_da] = i
+            else:
+                _union(prev, i)
+
     if deezer_track_ids is not None:
         first_by_dtid: dict[int, int] = {}
         for i, dt in enumerate(deezer_track_ids):
-            if dt is None or int(dt) <= 0:
+            if dt is None:
                 continue
-            key_i = int(dt)
+            try:
+                key_i = int(dt)
+            except (TypeError, ValueError):
+                continue
+            if key_i <= 0:
+                continue
             prev = first_by_dtid.get(key_i)
             if prev is None:
                 first_by_dtid[key_i] = i
             else:
                 _union(prev, i)
 
-    root_to_id: dict[int, int] = {}
-    out = np.empty(n, dtype=np.int64)
+    root_has_nonneg: set[int] = set()
+    root_size: dict[int, int] = {}
     for i in range(n):
         r = _find(i)
+        root_size[r] = root_size.get(r, 0) + 1
+        if int(base[i]) >= 0:
+            root_has_nonneg.add(r)
+
+    root_to_id: dict[int, int] = {}
+    out = np.empty(n, dtype=np.int64)
+    next_neg = -1
+    for i in range(n):
+        r = _find(i)
+        if int(base[i]) < 0 and r not in root_has_nonneg and root_size[r] == 1:
+            out[i] = next_neg
+            next_neg -= 1
+            continue
         cid = root_to_id.get(r)
         if cid is None:
             cid = len(root_to_id)

@@ -374,6 +374,7 @@ class MultiViewTrackBank:
         npz_path: str | Path,
         *,
         include_cf: bool = True,
+        center_views: bool = True,
         device: torch.device | str = "cpu",
         views_to_load: Sequence[str] | None = None,
     ) -> MultiViewTrackBank:
@@ -407,6 +408,8 @@ class MultiViewTrackBank:
                         pooled = st
                     t = torch.as_tensor(pooled, device=dev, dtype=torch.float32)
                     _assert_finite_tensor(t, "stream_stems")
+                    if center_views and t.shape[0] > 1:
+                        t = t - t.mean(dim=0, keepdim=True)
                     loaded["stems"] = _l2_normalize_torch(t)
                     continue
                 key = _NPZ_VIEW_MAP.get(name, name)
@@ -419,6 +422,8 @@ class MultiViewTrackBank:
                     raise ValueError(f"Unexpected shape {arr.shape} for {key!r}")
                 t = torch.as_tensor(arr, device=dev, dtype=torch.float32)
                 _assert_finite_tensor(t, key)
+                if center_views and t.shape[0] > 1:
+                    t = t - t.mean(dim=0, keepdim=True)
                 loaded[name] = _l2_normalize_torch(t)
         return cls(views=loaded, include_cf=include_cf)
 
@@ -718,13 +723,19 @@ def fit_ttt_aspect_weights(
     lam_eff = max(1e-4, float(c.aspect_l2_lambda) * (1.0 + shrink_boost))
 
     if c.aspect_solver == "ridge":
-        # Pairwise lift X = s_pos - mean_neg(s_neg), solve (X^T X + lam_eff * I) w = X^T y + lam_eff * w0
-        x = (s_pos - s_neg.mean(dim=1)) * active_mask[None, :].to(s_pos.dtype)  # (T, V)
+        # P1-4: Standardize per-view lifts (s_pos - mean_neg) / std_neg so collapsed/anisotropic
+        # views (e.g. mert) are compared on equal SNR scale rather than raw unstandardized spread.
+        neg_mean = s_neg.mean(dim=1)
+        neg_std = s_neg.std(dim=1, unbiased=False).clamp_min(1e-3)
+        x = ((s_pos - neg_mean) / neg_std) * active_mask[None, :].to(s_pos.dtype)  # (T, V)
         y = torch.ones((n_trans,), dtype=s_pos.dtype, device=s_pos.device)
         xtx = (x.T @ x) / float(n_trans)
         xty = (x.T @ y) / float(n_trans)
-        A = xtx + lam_eff * torch.eye(n_views, dtype=s_pos.dtype, device=s_pos.device)
-        b = xty + lam_eff * w0
+        # Scale ridge penalty to empirical feature energy so lam_eff doesn't drown out xtx
+        diag_scale = float(torch.diagonal(xtx)[active_mask].mean().item()) if active_mask.any() else 1.0
+        eff_reg = lam_eff * max(diag_scale, 1e-3)
+        A = xtx + eff_reg * torch.eye(n_views, dtype=s_pos.dtype, device=s_pos.device)
+        b = xty + eff_reg * w0
         w_raw = torch.linalg.solve(A, b)
         w = _project_simplex_active(w_raw, active_mask)
     elif c.aspect_solver == "logreg":
@@ -903,7 +914,7 @@ def fit_ttt_lowrank_adapter(
         v_d = torch.zeros_like(d_u)
         m_M = torch.zeros_like(M_u)
         v_M = torch.zeros_like(M_u)
-        beta1, beta2, eps = 0.9, 0.999, 1e-8
+        beta1, beta2 = 0.9, 0.999
         lr = float(c.lowrank_lr)
 
         for step_i in range(1, max(1, int(c.lowrank_steps)) + 1):
@@ -932,7 +943,10 @@ def fit_ttt_lowrank_adapter(
                     v_d = beta2 * v_d + (1.0 - beta2) * (g_d * g_d)
                     m_hat = m_d / (1.0 - beta1**step_i)
                     v_hat = v_d / (1.0 - beta2**step_i)
-                    d_u = d_u - lr * m_hat / (torch.sqrt(v_hat) + eps)
+                    # P1-4: SNR-damped Adam denominator prevents tiny 1e-5 noise coordinates from
+                    # getting the exact same ±lr sign-kick as 1.0 signal coordinates in 1-3 steps.
+                    snr_floor = max(float(g_d.pow(2).mean().sqrt().item()), 1e-3)
+                    d_u = d_u - lr * m_hat / (torch.sqrt(v_hat) + snr_floor)
                 else:
                     d_u = d_u - lr * g_d
                 d_u = d_u.clamp(-float(c.lowrank_diag_scale), float(c.lowrank_diag_scale))
@@ -946,7 +960,8 @@ def fit_ttt_lowrank_adapter(
                     v_M = beta2 * v_M + (1.0 - beta2) * (g_M * g_M)
                     m_hat = m_M / (1.0 - beta1**step_i)
                     v_hat = v_M / (1.0 - beta2**step_i)
-                    M_u = M_u - lr * m_hat / (torch.sqrt(v_hat) + eps)
+                    snr_floor_m = max(float(g_M.pow(2).mean().sqrt().item()), 1e-3)
+                    M_u = M_u - lr * m_hat / (torch.sqrt(v_hat) + snr_floor_m)
                 else:
                     M_u = M_u - lr * g_M
                 m_norm = float(M_u.norm().item())

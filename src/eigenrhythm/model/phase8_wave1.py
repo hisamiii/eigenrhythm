@@ -1206,12 +1206,12 @@ WAVE1_S2_CLEAN_FEATURES: tuple[str, ...] = (
     "sticky_maxsim_mu_z",
     "sticky_maxsim_c2_z",
     "r_hub_cf_z",
-    # Group C: Free A08 Mahalanobis Atypicality & A05 Posterior t-stat (22..26)
+    # Group C: Free A08 Mahalanobis Atypicality & Optional V2.3/622b Heads (22..26)
     "atyp_clap2_z",
     "atyp_mulan_z",
     "atyp_user_match",
-    "post_sigma_z",
-    "post_t_stat_z",
+    "clap2_l_s_ridge_z",
+    "cf_enc_s_ridge_z",
     # Group D: User Context & Modality Gating (27..33)
     "u_log_len",
     "u_entropy",
@@ -1234,8 +1234,8 @@ WAVE1_S2_CLEAN_FEATURES: tuple[str, ...] = (
 
 # Indices of CF-dependent features masked during 35% CF-modality dropout (`VLM2Rec` / `MAMEX`).
 # Includes ALL CF-derived proxies (`W1-BUG-1` fix): `stage1_gap_top1` (2), `ridge_view_std` (9),
-# `post_sigma_z` (25), `post_t_stat_z` (26, corr=0.9997 with `cf_s_ridge_z`!), and `within_art_rank_inv` (42).
-WAVE1_CF_FEATURE_INDICES: tuple[int, ...] = (2, 3, 4, 9, 10, 11, 12, 17, 18, 21, 25, 26, 30, 32, 34, 38, 42)
+# `cf_enc_s_ridge_z` (26), and `within_art_rank_inv` (42). Col 25 (`clap2_l_s_ridge_z`) is pure audio.
+WAVE1_CF_FEATURE_INDICES: tuple[int, ...] = (2, 3, 4, 9, 10, 11, 12, 17, 18, 21, 26, 30, 32, 34, 38, 42)
 
 
 @torch.no_grad()
@@ -1285,6 +1285,8 @@ def build_wave1_stage2_features(
     E_mu = np.asarray(views["mu_s"], dtype=np.float32)
     E_mert = np.asarray(views["mert_s"], dtype=np.float32)
     E_c2 = np.asarray(views["clap2_s"], dtype=np.float32)
+    E_c2l = np.asarray(views["clap2_l_s"], dtype=np.float32) if "clap2_l_s" in views else None
+    E_cfenc = np.asarray(views["cf_enc_s"], dtype=np.float32) if "cf_enc_s" in views else None
     E_omar = np.asarray(views["omar_w"], dtype=np.float32)
     E_stems = np.asarray(views.get("stems_w", views["omar_w"]), dtype=np.float32)
 
@@ -1303,12 +1305,20 @@ def build_wave1_stage2_features(
         W_mu = precomputed_W["mu_s"]
         W_mert = precomputed_W["mert_s"]
         W_c2 = precomputed_W["clap2_s"]
+        W_c2l = precomputed_W.get("clap2_l_s")
+        W_cfenc = precomputed_W.get("cf_enc_s")
     else:
         W_cf = solve_eb_ridge_weights_fast(E_cf, user_items, track_artist_id, prec_mat=pm.get("cf_s"), bg_gram=bgm.get("cf_s"), user_recs=user_recs, rec_boost=rec_boost, v3_cfg=v3_cfg)
         W_cfm = solve_eb_ridge_weights_fast(E_cfm, user_items, track_artist_id, prec_mat=pm.get("cf_m"), bg_gram=bgm.get("cf_m"), user_recs=user_recs, rec_boost=rec_boost, v3_cfg=v3_cfg)
         W_mu = solve_eb_ridge_weights_fast(E_mu, user_items, track_artist_id, prec_mat=pm.get("mu_s"), bg_gram=bgm.get("mu_s"), user_recs=user_recs, rec_boost=rec_boost, v3_cfg=v3_cfg)
         W_mert = solve_eb_ridge_weights_fast(E_mert, user_items, track_artist_id, prec_mat=pm.get("mert_s"), bg_gram=bgm.get("mert_s"), user_recs=user_recs, rec_boost=rec_boost, v3_cfg=v3_cfg)
         W_c2 = solve_eb_ridge_weights_fast(E_c2, user_items, track_artist_id, prec_mat=pm.get("clap2_s"), bg_gram=bgm.get("clap2_s"), user_recs=user_recs, rec_boost=rec_boost, v3_cfg=v3_cfg)
+        W_c2l = None
+        W_cfenc = None
+    if E_c2l is not None and W_c2l is None:
+        W_c2l = solve_eb_ridge_weights_fast(E_c2l, user_items, track_artist_id, prec_mat=pm.get("clap2_l_s"), bg_gram=bgm.get("clap2_l_s"), user_recs=user_recs, rec_boost=rec_boost, v3_cfg=v3_cfg)
+    if E_cfenc is not None and W_cfenc is None:
+        W_cfenc = solve_eb_ridge_weights_fast(E_cfenc, user_items, track_artist_id, prec_mat=pm.get("cf_enc_s"), bg_gram=bgm.get("cf_enc_s"), user_recs=user_recs, rec_boost=rec_boost, v3_cfg=v3_cfg)
 
     if catalog_aux is not None:
         aux = catalog_aux
@@ -1337,8 +1347,34 @@ def build_wave1_stage2_features(
 
     base_gz = zscore_rows(base_stage1_scores)
     cat_kde_cf_np = aux["cat_kde_cf"]
-    loo_cf, loo_mu, loo_mert, loo_c2 = aux["loo_cf"], aux["loo_mu"], aux["loo_mert"], aux["loo_c2"]
-    coh_cf, coh_mu, coh_c2 = aux["coh_cf"], aux["coh_mu"], aux["coh_c2"]
+    # P1-2: Impute singleton-artist LOO embeddings with track self-embedding (and singleton
+    # coherence with median non-singleton coherence) instead of zero-filling, eliminating the
+    # artificial depth correlation that previously caused `_strip_depth_correlated_cols` to wipe LOO cols.
+    def _impute_singleton_loo(loo_e: np.ndarray, base_e: np.ndarray) -> np.ndarray:
+        norms = np.linalg.norm(loo_e, axis=1)
+        sing = norms < 1e-6
+        if not np.any(sing):
+            return loo_e
+        out_e = loo_e.copy()
+        out_e[sing] = base_e[sing]
+        return out_e
+
+    def _impute_singleton_coh(coh: np.ndarray, loo_e: np.ndarray) -> np.ndarray:
+        norms = np.linalg.norm(loo_e, axis=1)
+        sing = norms < 1e-6
+        if not np.any(sing) or np.all(sing):
+            return coh
+        out_c = coh.copy()
+        out_c[sing] = float(np.median(coh[~sing]))
+        return out_c
+
+    loo_cf = _impute_singleton_loo(aux["loo_cf"], E_cf)
+    loo_mu = _impute_singleton_loo(aux["loo_mu"], E_mu)
+    loo_mert = _impute_singleton_loo(aux["loo_mert"], E_mert)
+    loo_c2 = _impute_singleton_loo(aux["loo_c2"], E_c2)
+    coh_cf = _impute_singleton_coh(aux["coh_cf"], aux["loo_cf"])
+    coh_mu = _impute_singleton_coh(aux["coh_mu"], aux["loo_mu"])
+    coh_c2 = _impute_singleton_coh(aux["coh_c2"], aux["loo_c2"])
     arts_all = np.asarray(track_artist_id, dtype=np.int64)
     at_c2 = np.asarray(atyp_clap2, dtype=np.float32)
     at_mu = np.asarray(atyp_mulan, dtype=np.float32)
@@ -1437,17 +1473,23 @@ def build_wave1_stage2_features(
             f_st_mu = _zn(st_mu.mean(axis=1) if ks >= len(st_pos) else np.partition(st_mu, -ks, axis=1)[:, -ks:].mean(axis=1))
             f_st_c2 = _zn(st_c2.mean(axis=1) if ks >= len(st_pos) else np.partition(st_c2, -ks, axis=1)[:, -ks:].mean(axis=1))
 
-            # Group C: Free A08 Mahalanobis Atypicality & A05 Posterior Uncertainty
+            # Group C: Free A08 Mahalanobis Atypicality & Optional V2.3/622b Heads (clap2_l_s, cf_enc_s)
             f_at_c2 = at_c2[cands]
             f_at_mu = at_mu[cands]
             f_at_match = -np.abs(0.5 * (f_at_c2 + f_at_mu) - u_atyp).astype(np.float32)
-            if post_sigma is not None:
-                sig_c = np.maximum(post_sigma[ui, :k_act], 1e-4)
-                f_sig = _zn(sig_c)
-                f_tstat = _zn(raw_cfr / np.sqrt(0.05 + sig_c * sig_c))
+            if E_c2l is not None and W_c2l is not None:
+                f_c2l = _zn((E_c2l[cands] @ W_c2l[ui]).astype(np.float32))
+            elif post_sigma is not None:
+                f_c2l = _zn(np.maximum(post_sigma[ui, :k_act], 1e-4))
             else:
-                f_sig = np.zeros(k_act, dtype=np.float32)
-                f_tstat = f_cfr
+                f_c2l = _zn(0.5 * (f_c2r + f_mur))
+            if E_cfenc is not None and W_cfenc is not None:
+                f_cfenc = _zn((E_cfenc[cands] @ W_cfenc[ui]).astype(np.float32))
+            elif post_sigma is not None:
+                sig_c = np.maximum(post_sigma[ui, :k_act], 1e-4)
+                f_cfenc = _zn(raw_cfr / np.sqrt(0.05 + sig_c * sig_c))
+            else:
+                f_cfenc = _zn(0.5 * (f_cfr + f_cfmr))
 
             # Group E: Debiased LOO Artist Coherence & Within-Artist Pure-Audio Delta (ZERO art_log_depth!)
             # Compute within-artist audio delta & within-artist rank purely relative to same-artist peers in Top-K
@@ -1474,7 +1516,7 @@ def build_wave1_stage2_features(
                 f_cfr, f_cfmr, f_mur, f_mer, f_c2r, f_aud, f_rstd,
                 f_cf5, f_cf15, f_cfc15, f_muc15, f_mec15, f_c2c15, f_dbsn,
                 f_kde, f_st_cf, f_st_mu, f_st_c2, _zn(r_cf[cands]),
-                f_at_c2, f_at_mu, f_at_match, f_sig, f_tstat,
+                f_at_c2, f_at_mu, f_at_match, f_c2l, f_cfenc,
                 np.full(k_act, u_llen, dtype=np.float32),
                 np.full(k_act, u_ent, dtype=np.float32),
                 np.full(k_act, u_top_share, dtype=np.float32),

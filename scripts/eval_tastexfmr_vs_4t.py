@@ -492,14 +492,39 @@ def eval_score_matrix(
     pu_ndcg = per_user_ndcg20(scores_test, cm, pm, arts, cap=cap, seed=seed)
     null_m = compute_null_safe_ranking_metrics(scores_test, pm, cand_mask=cm, k_ndcg=20, k_hit=20, k_recall=100)
 
-    # Calibrate softmax temperature strictly on disjoint val users
+    # Calibrate softmax temperature strictly on disjoint val users (or 50/50 cross-fit split-half
+    # when val_scores is unavailable, e.g. cached 4T baselines, avoiding hardcoded tau=1.0 penalty).
     tau = 1.0
     if scores_val is not None and np.isfinite(scores_val).all():
         cal = calibrate_softmax_temperature(scores_val, data["val_pm"], candidate_mask=data["val_cm"])
         tau = float(cal["tau"])
-    bpp = compute_bits_per_play_metrics(
-        scores_test, pm, candidate_mask=cm, tau=tau, pop_prior=pop_prior
-    )
+        bpp = compute_bits_per_play_metrics(
+            scores_test, pm, candidate_mask=cm, tau=tau, pop_prior=pop_prior
+        )
+    elif scores_test.shape[0] >= 4 and np.isfinite(scores_test).all():
+        n_u = int(scores_test.shape[0])
+        perm = np.random.default_rng(int(seed) + 404).permutation(n_u)
+        half = n_u // 2
+        idx_a, idx_b = perm[:half], perm[half:]
+        cal_a = calibrate_softmax_temperature(scores_test[idx_a], pm[idx_a], candidate_mask=cm[idx_a])
+        cal_b = calibrate_softmax_temperature(scores_test[idx_b], pm[idx_b], candidate_mask=cm[idx_b])
+        bpp_b = compute_bits_per_play_metrics(
+            scores_test[idx_b], pm[idx_b], candidate_mask=cm[idx_b], tau=float(cal_a["tau"]), pop_prior=pop_prior
+        )
+        bpp_a = compute_bits_per_play_metrics(
+            scores_test[idx_a], pm[idx_a], candidate_mask=cm[idx_a], tau=float(cal_b["tau"]), pop_prior=pop_prior
+        )
+        tau = 0.5 * (float(cal_a["tau"]) + float(cal_b["tau"]))
+        wa, wb = float(len(idx_a)) / float(n_u), float(len(idx_b)) / float(n_u)
+        bpp = {
+            "bits_per_play": wa * float(bpp_a["bits_per_play"]) + wb * float(bpp_b["bits_per_play"]),
+            "bits_saved_vs_uniform": wa * float(bpp_a["bits_saved_vs_uniform"]) + wb * float(bpp_b["bits_saved_vs_uniform"]),
+            "bits_saved_vs_pop": wa * float(bpp_a["bits_saved_vs_pop"]) + wb * float(bpp_b["bits_saved_vs_pop"]),
+        }
+    else:
+        bpp = compute_bits_per_play_metrics(
+            scores_test, pm, candidate_mask=cm, tau=tau, pop_prior=pop_prior
+        )
     out: dict[str, Any] = {
         "cold_ndcg@20": round(float(primary["ndcg@20"]), 5),
         "hit@20": round(float(primary["hit@20"]), 5),
@@ -595,7 +620,7 @@ def compute_v231_linear_scores_p6(
     val_items = [u["c_train_items"] for u in p6_data["val_users"]]
     test_items = [u["c_train_items"] for u in p6_data["test_users"]]
 
-    # Pure audio (0% CF)
+    # Audio + LB precision/background linear baseline (uses 40k LB precision + exposure bg, not 0% CF)
     pa_specs = [
         sp
         for sp in make_p6g_stage1_specs(

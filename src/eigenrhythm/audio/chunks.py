@@ -72,12 +72,15 @@ def frame_features(y: np.ndarray, sr: int, hop_s: float = 0.05) -> tuple[np.ndar
 
 def choose_sections(y: np.ndarray, sr: int, chunk_s: float) -> list[tuple[float, str, float]]:
     """return [(start_seconds, kind, energy_score)] for early / peak / late."""
-    dur = len(y) / sr
+    yf = np.asarray(y, dtype=np.float32)
+    if not np.all(np.isfinite(yf)):
+        raise ValueError("choose_sections: non-finite audio samples (NaN/Inf) detected")
+    dur = len(yf) / sr
     if dur <= chunk_s * 3:
         span = max(dur - chunk_s, 0.0)
         return [(span * f, k, 0.0) for f, k in zip((0.0, 0.5, 1.0), KINDS)]
     hop_s = 0.05
-    rms_db, flux = frame_features(y, sr, hop_s)
+    rms_db, flux = frame_features(yf, sr, hop_s)
     w = int(chunk_s / hop_s)
     z = lambda a: (a - a.mean()) / (a.std() + 1e-6)  # noqa: E731
     score = z(np.maximum(rms_db, rms_db.max() - 60)) + 0.5 * z(np.log1p(flux))

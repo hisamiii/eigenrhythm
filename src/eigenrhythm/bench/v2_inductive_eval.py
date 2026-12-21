@@ -1176,6 +1176,52 @@ def build_lb_rdlae_pairs_and_svd(
 # ---------------------------------------------------------------------------
 
 
+def align_oof_fold_procrustes(
+    fold_emb: np.ndarray,
+    ref_emb: np.ndarray,
+    fit_mask: np.ndarray,
+) -> np.ndarray:
+    """Orthogonally rotate `fold_emb` into `ref_emb`'s coordinate frame using ONLY `fit_mask` rows.
+
+    Orthogonal Procrustes (`R = U @ Vt` from `fold_emb[fit_mask].T @ ref_emb[fit_mask]`) is an
+    exact isometry (`(x R) . (y R) == x . y`), preserving all within-fold inner products while
+    eliminating arbitrary cross-fold basis rotations with zero held-out track leakage.
+    """
+    mask = np.asarray(fit_mask, dtype=bool)
+    if mask.ndim != 1 or len(mask) != len(fold_emb) or int(mask.sum()) < 2:
+        return np.asarray(fold_emb, dtype=np.float32)
+    A = np.asarray(fold_emb[mask], dtype=np.float64)
+    B = np.asarray(ref_emb[mask], dtype=np.float64)
+    M = A.T @ B
+    U, _, Vt = np.linalg.svd(M, full_matrices=False)
+    R = (U @ Vt).astype(np.float32)
+    return _l2_norm(np.asarray(fold_emb, dtype=np.float32) @ R)
+
+
+def _fit_oof_aligned_folds(
+    cf_oof_s: np.ndarray,
+    cf_oof_m: np.ndarray,
+    cf_fs: np.ndarray,
+    cf_fm: np.ndarray,
+    f_mask: np.ndarray,
+    f_allow: np.ndarray,
+    ref_state: dict[str, np.ndarray],
+) -> tuple[np.ndarray, np.ndarray]:
+    """Align fold embeddings to fold-0 strictly on `f_allow & fold0_allow` before writing OOF slices."""
+    if "ref_s" not in ref_state:
+        ref_state["ref_s"] = cf_fs
+        ref_state["ref_m"] = cf_fm
+        ref_state["fold0_allow"] = f_allow.copy()
+        cf_fs_al, cf_fm_al = cf_fs, cf_fm
+    else:
+        fit_mask = f_allow & ref_state["fold0_allow"]
+        cf_fs_al = align_oof_fold_procrustes(cf_fs, ref_state["ref_s"], fit_mask)
+        cf_fm_al = align_oof_fold_procrustes(cf_fm, ref_state["ref_m"], fit_mask)
+    cf_oof_s[f_mask] = cf_fs_al[f_mask]
+    cf_oof_m[f_mask] = cf_fm_al[f_mask]
+    return cf_fs_al, cf_fm_al
+
+
 def train_inductive_cf_bundle(
     cf_inputs: list[np.ndarray],
     anchor_indices: tuple[int, ...],
@@ -1392,6 +1438,7 @@ def train_inductive_cf_bundle(
     cf_oof_s = np.zeros((n_tracks, proj_dim), dtype=np.float32)
     cf_oof_m = np.zeros((n_tracks, proj_dim), dtype=np.float32)
     fold_embs: list[dict[str, np.ndarray]] = []
+    oof_ref_state: dict[str, np.ndarray] = {}
     if train_oof:
         for fi in range(n_oof_folds):
             held_a = {a for a, ff in art_fold.items() if ff == fi}
@@ -1431,13 +1478,14 @@ def train_inductive_cf_bundle(
             )
             cf_fs, _ = fit_whiten_allow_only(cf_f_raw, allow_mask=f_allow, k=proj_dim, eps_ratio=0.005, power=0.50, seed=seed + 100 + fi)
             cf_fm, _ = fit_whiten_allow_only(cf_f_raw, allow_mask=f_allow, k=proj_dim, eps_ratio=0.04, power=0.50, seed=seed + 200 + fi)
-            cf_oof_s[f_mask] = cf_fs[f_mask]
-            cf_oof_m[f_mask] = cf_fm[f_mask]
+            cf_fs_al, cf_fm_al = _fit_oof_aligned_folds(
+                cf_oof_s, cf_oof_m, cf_fs, cf_fm, f_mask, f_allow, oof_ref_state
+            )
             fold_embs.append({
-                "cf_s": cf_fs,
-                "cf_m": cf_fm,
-                "r_cf_s": compute_csls_hubness(cf_fs, 20, device=device, ref_mask=f_allow),
-                "r_cf_m": compute_csls_hubness(cf_fm, 20, device=device, ref_mask=f_allow),
+                "cf_s": cf_fs_al,
+                "cf_m": cf_fm_al,
+                "r_cf_s": compute_csls_hubness(cf_fs_al, 20, device=device, ref_mask=f_allow),
+                "r_cf_m": compute_csls_hubness(cf_fm_al, 20, device=device, ref_mask=f_allow),
             })
             del ext_f, cf_f_raw
             gc.collect()
@@ -2067,6 +2115,7 @@ def _fit_fold_inductive_precisions_and_bg(
     *,
     held_a: set[int],
     held_r6_set: set[int],
+    exclude_user_ids: set[int] | None = None,
     base_audio_keys: tuple[str, ...] = ("mu_s", "mu_m", "mert_s", "clap2_s"),
     max_users: int = 25000,
     eta: float = 0.45,
@@ -2086,6 +2135,7 @@ def _fit_fold_inductive_precisions_and_bg(
             train_npz,
             exclude_track_ids=held_r6_set,
             exclude_artist_ids=held_a,
+            exclude_user_ids=exclude_user_ids,
             max_users=max_users,
             seed=seed,
         )
@@ -2096,6 +2146,7 @@ def _fit_fold_inductive_precisions_and_bg(
         train_npz,
         exclude_track_ids=held_r6_set,
         exclude_artist_ids=held_a,
+        exclude_user_ids=exclude_user_ids,
         max_users=max_users,
         seed=seed,
     )
@@ -2104,6 +2155,7 @@ def _fit_fold_inductive_precisions_and_bg(
         train_npz,
         exclude_track_ids=held_r6_set,
         exclude_artist_ids=held_a,
+        exclude_user_ids=exclude_user_ids,
         max_users=max_users,
         seed=seed,
     )
@@ -2151,6 +2203,7 @@ def evaluate_bench_p6_inductive_w2a(
             np.asarray(pack.track_artist_id, dtype=np.int64),
             artist_mbids=[m.get("artist_mbid") for m in cat_meta],
             deezer_track_ids=[m.get("deezer_track_id") for m in cat_meta],
+            deezer_artist_ids=[m.get("deezer_artist_id") for m in cat_meta],
         )
     else:
         arts = np.asarray(pack.track_artist_id, dtype=np.int64)
@@ -2174,8 +2227,9 @@ def evaluate_bench_p6_inductive_w2a(
 
     with np.load(train_w2_npz, allow_pickle=False) as d:
         train_orig_ids = np.asarray(d["train_orig_ids"], dtype=np.int64)
-        pop_p6 = np.asarray(d["train_user_pop"], dtype=np.float64)
-        plays_p6 = np.asarray(d["train_play_sum"], dtype=np.float64)
+        t_ptr_p6 = np.asarray(d["t_ptr"], dtype=np.int64)
+        t_idx_p6 = np.asarray(d["t_idx"], dtype=np.int64)
+        t_cnt_p6 = np.asarray(d["t_cnt"], dtype=np.float64)
         train_meta = json.loads(bytes(d["meta_json"]).decode("utf-8"))
     assert train_meta["zero_overlap_verified"] is True
     assert set(train_orig_ids.tolist()).isdisjoint(set(eval_orig_ids.tolist()))
@@ -2194,6 +2248,15 @@ def evaluate_bench_p6_inductive_w2a(
     val_local_set = {int(x) for x in val_local_ids}
     val_orig_ids = train_orig_ids[val_local_ids]
     assert set(val_orig_ids.tolist()).isdisjoint(set(eval_orig_ids.tolist()))
+
+    # P1-1: Hold val_local_set strictly out of train_w2_npz BEFORE fitting pop_p6, RDLAE, cf_main, prec_m, bg_m!
+    u_tot_p6 = len(t_ptr_p6) - 1
+    u_keep_p6 = np.ones(u_tot_p6, dtype=bool)
+    if val_local_set:
+        u_keep_p6[np.fromiter((u for u in val_local_set if 0 <= u < u_tot_p6), dtype=np.int64)] = False
+    ev_keep_p6 = np.repeat(u_keep_p6, np.diff(t_ptr_p6))
+    pop_p6 = np.bincount(t_idx_p6[ev_keep_p6], minlength=len(arts)).astype(np.float64)
+    plays_p6 = np.bincount(t_idx_p6[ev_keep_p6], weights=t_cnt_p6[ev_keep_p6], minlength=len(arts)).astype(np.float64)
 
     lt_mask = pop_p6 <= float(np.median(pop_p6[pop_p6 > 0]))
     pop_prior_train = np.maximum(pop_p6.astype(np.float64), 0.0) + 1e-6
@@ -2311,27 +2374,28 @@ def evaluate_bench_p6_inductive_w2a(
         cache_path=cf_cache_p,
         need_main_model=bool(run_noise_mutant),
         need_fold_embs=bool(run_5fold_inductive),
+        exclude_user_ids=val_local_set,
     )
 
-    # Fit in-domain debiased taste precisions + exposure background Grams (strictly on train_w2_npz!)
+    # Fit in-domain debiased taste precisions + exposure background Grams (strictly excluding val_local_set!)
     base_audio_keys_list = ["mu_s", "mu_m", "mert_s", "clap2_s"]
     if eff_c2l_w > 0.0:
         base_audio_keys_list.append("clap2_l_s")
     if eff_cf_enc_w > 0.0:
         base_audio_keys_list.append("cf_enc_s")
     base_audio_keys = tuple(base_audio_keys_list)
-    prec_m = {k: fit_debiased_taste_precision(views[k], train_w2_npz, max_users=25000, seed=seed) for k in base_audio_keys}
-    prec_m["cf_s"] = fit_debiased_taste_precision(cf_bundle["cf_main_s"], train_w2_npz, max_users=25000, seed=seed)
-    prec_m["cf_m"] = fit_debiased_taste_precision(cf_bundle["cf_main_m"], train_w2_npz, max_users=25000, seed=seed)
+    prec_m = {k: fit_debiased_taste_precision(views[k], train_w2_npz, exclude_user_ids=val_local_set, max_users=25000, seed=seed) for k in base_audio_keys}
+    prec_m["cf_s"] = fit_debiased_taste_precision(cf_bundle["cf_main_s"], train_w2_npz, exclude_user_ids=val_local_set, max_users=25000, seed=seed)
+    prec_m["cf_m"] = fit_debiased_taste_precision(cf_bundle["cf_main_m"], train_w2_npz, exclude_user_ids=val_local_set, max_users=25000, seed=seed)
 
-    prec_r = {k: fit_debiased_taste_precision(views[k], train_w2_npz, exclude_track_ids=held_r6_set, max_users=25000, seed=seed + 10) for k in base_audio_keys}
-    prec_r["cf_s"] = fit_debiased_taste_precision(cf_bundle["cf_r6_s"], train_w2_npz, exclude_track_ids=held_r6_set, max_users=25000, seed=seed + 10)
-    prec_r["cf_m"] = fit_debiased_taste_precision(cf_bundle["cf_r6_m"], train_w2_npz, exclude_track_ids=held_r6_set, max_users=25000, seed=seed + 10)
+    prec_r = {k: fit_debiased_taste_precision(views[k], train_w2_npz, exclude_track_ids=held_r6_set, exclude_user_ids=val_local_set, max_users=25000, seed=seed + 10) for k in base_audio_keys}
+    prec_r["cf_s"] = fit_debiased_taste_precision(cf_bundle["cf_r6_s"], train_w2_npz, exclude_track_ids=held_r6_set, exclude_user_ids=val_local_set, max_users=25000, seed=seed + 10)
+    prec_r["cf_m"] = fit_debiased_taste_precision(cf_bundle["cf_r6_m"], train_w2_npz, exclude_track_ids=held_r6_set, exclude_user_ids=val_local_set, max_users=25000, seed=seed + 10)
 
     prec_oof = dict(prec_r)
     if need_oof:
-        prec_oof["cf_s"] = fit_debiased_taste_precision(cf_bundle["cf_oof_s"], train_w2_npz, exclude_track_ids=held_r6_set, max_users=25000, seed=seed + 20)
-        prec_oof["cf_m"] = fit_debiased_taste_precision(cf_bundle["cf_oof_m"], train_w2_npz, exclude_track_ids=held_r6_set, max_users=25000, seed=seed + 20)
+        prec_oof["cf_s"] = fit_debiased_taste_precision(cf_bundle["cf_oof_s"], train_w2_npz, exclude_track_ids=held_r6_set, exclude_user_ids=val_local_set, max_users=25000, seed=seed + 20)
+        prec_oof["cf_m"] = fit_debiased_taste_precision(cf_bundle["cf_oof_m"], train_w2_npz, exclude_track_ids=held_r6_set, exclude_user_ids=val_local_set, max_users=25000, seed=seed + 20)
 
     bg_m = {k: compute_exposure_background_gram(views[k], pop_p6, eta=0.45) for k in base_audio_keys}
     bg_m["cf_s"] = compute_exposure_background_gram(cf_bundle["cf_main_s"], pop_p6, eta=0.45)
@@ -2475,6 +2539,7 @@ def evaluate_bench_p6_inductive_w2a(
                 pop_p6,
                 held_a=held_a,
                 held_r6_set=held_r6_set,
+                exclude_user_ids=val_local_set,
                 base_audio_keys=base_audio_keys,
                 max_users=25000,
                 eta=0.45,
@@ -2537,6 +2602,9 @@ def evaluate_bench_p6_inductive_w2a(
         X_tr2, Y_tr2, C_tr2, A_tr2, PA_tr2, it_tr2 = _build_p6_stage2_chunked_clean(
             tr_users_main, views_main, prec_m, bg_m, arts, cfg_v3, top_k=top_k, maxsim_alpha=maxsim_alpha_s1, clap2_l_weight=eff_c2l_w, cf_enc_weight=eff_cf_enc_w, device=device, catalog_aux=aux_main, audio_loo_cache=audio_loo_cache, audio_loo_rhub_cache=audio_loo_rhub_cache
         )
+        n_tr_oof = len(it_tr1)
+        C_tr1_copy = C_tr1.copy()
+        C_tr2_copy = C_tr2.copy()
         X_tr_c = np.concatenate([X_tr1, X_tr2], axis=0)
         Y_tr_c = np.concatenate([Y_tr1, Y_tr2], axis=0)
         C_tr_c = np.concatenate([C_tr1, C_tr2], axis=0)
@@ -2591,14 +2659,27 @@ def evaluate_bench_p6_inductive_w2a(
             return {"pair_sims": ps, "u_hist_mask": hm}
 
         # Cold Stage-2 3-model W2A ensemble: STRM-Set-T2 + MiniWHALE + MiniTastePFN
-        ex_tr_c = _make_pfn_extra(it_tr_c, C_tr_c, embs_c_pfn)
+        # Use OOF CF embeddings for the OOF half of training users and Main CF for the Main half!
+        ex_tr1 = _make_pfn_extra(it_tr_c[:n_tr_oof], C_tr1_copy, embs_oof_pfn)
+        ex_tr2 = _make_pfn_extra(it_tr_c[n_tr_oof:], C_tr2_copy, embs_c_pfn)
+        ex_tr_c = {
+            "pair_sims": np.concatenate([ex_tr1["pair_sims"], ex_tr2["pair_sims"]], axis=0),
+            "u_hist_mask": np.concatenate([ex_tr1["u_hist_mask"], ex_tr2["u_hist_mask"]], axis=0),
+        }
+        del ex_tr1, ex_tr2, C_tr1_copy, C_tr2_copy
         ex_vc = _make_pfn_extra(val_c_train_items, v_cc, embs_c_pfn)
         ex_ec = _make_pfn_extra(c_train_items, e_cc, embs_c_pfn)
+
+        # P1-1: Split val into disjoint early-stopping (val_es) vs ensemble/alpha-tuning (val_ens) folds
+        n_val_es = len(val_users) // 2
+        val_ens_users = val_users[n_val_es:]
+        ex_vc_es = {k: v[:n_val_es] for k, v in ex_vc.items()}
+        ex_vc_ens = {k: v[n_val_es:] for k, v in ex_vc.items()}
 
         strm_c, _ = train_stage2_ranker(
             STRMStage2Ranker(f_dim, d_model=48, n_steps=2, dropout=0.15, use_set_context=True),
             X_tr_c, Y_tr_c, A_tr_c, pure_aud_tr=PA_tr_c,
-            X_val=X_vc, y_val=y_vc, cand_arts_val=A_vc,
+            X_val=X_vc[:n_val_es], y_val=y_vc[:n_val_es], cand_arts_val=A_vc[:n_val_es],
             cf_dropout_prob=0.35, cf_feature_indices=WAVE1_CF_FEATURE_INDICES,
             cap=2, mult_ips_target=0.35, audio_corr_penalty=0.10,
             epochs=16, batch_size=128, lr=1.5e-3, weight_decay=0.04, seed=seed, device=device,
@@ -2606,7 +2687,7 @@ def evaluate_bench_p6_inductive_w2a(
         whale_c, _ = train_stage2_ranker(
             MiniWHALERanker(f_dim, d_emb=32, n_fm=16, dropout=0.25),
             X_tr_c, Y_tr_c, A_tr_c, pure_aud_tr=PA_tr_c,
-            X_val=X_vc, y_val=y_vc, cand_arts_val=A_vc,
+            X_val=X_vc[:n_val_es], y_val=y_vc[:n_val_es], cand_arts_val=A_vc[:n_val_es],
             cf_dropout_prob=0.35, cf_feature_indices=WAVE1_CF_FEATURE_INDICES,
             cap=2, mult_ips_target=0.35, audio_corr_penalty=0.10,
             epochs=16, batch_size=128, lr=1.5e-3, weight_decay=0.04, seed=seed + 1, device=device,
@@ -2614,7 +2695,7 @@ def evaluate_bench_p6_inductive_w2a(
         pfn_c, _ = train_stage2_ranker(
             MiniTastePFNRanker(f_dim, pair_dim=5, d_model=32, n_heads=4, hidden_dim=64, dropout=0.20),
             X_tr_c, Y_tr_c, A_tr_c, pure_aud_tr=PA_tr_c, extra_tr=ex_tr_c,
-            X_val=X_vc, y_val=y_vc, cand_arts_val=A_vc, extra_val=ex_vc,
+            X_val=X_vc[:n_val_es], y_val=y_vc[:n_val_es], cand_arts_val=A_vc[:n_val_es], extra_val=ex_vc_es,
             cf_dropout_prob=0.35, cf_feature_indices=WAVE1_CF_FEATURE_INDICES,
             cap=2, mult_ips_target=0.35, audio_corr_penalty=0.10,
             epochs=16, batch_size=128, lr=1.5e-3, weight_decay=0.04, seed=seed + 2, device=device,
@@ -2627,12 +2708,14 @@ def evaluate_bench_p6_inductive_w2a(
         # R6 Stage-2 3-model W2A ensemble (strictly 100% OOF inductive training!)
         ex_tr_r = _make_pfn_extra(it_tr_r, C_tr_r, embs_oof_pfn)
         ex_vr = _make_pfn_extra(val_r6_train_items, v_rc, embs_r_pfn)
+        ex_vr_es = {k: v[:n_val_es] for k, v in ex_vr.items()}
+        ex_vr_ens = {k: v[n_val_es:] for k, v in ex_vr.items()}
         ex_er = _make_pfn_extra(r6_train_items, e_rc, embs_r_pfn)
 
         strm_r, _ = train_stage2_ranker(
             STRMStage2Ranker(f_dim, d_model=48, n_steps=2, dropout=0.15, use_set_context=True),
             X_tr_r, Y_tr_r, A_tr_r, pure_aud_tr=PA_tr_r,
-            X_val=X_vr, y_val=y_vr, cand_arts_val=A_vr,
+            X_val=X_vr[:n_val_es], y_val=y_vr[:n_val_es], cand_arts_val=A_vr[:n_val_es],
             cf_dropout_prob=0.35, cf_feature_indices=WAVE1_CF_FEATURE_INDICES,
             cap=2, mult_ips_target=0.35, audio_corr_penalty=0.10,
             epochs=16, batch_size=128, lr=1.5e-3, weight_decay=0.04, seed=seed + 10, device=device,
@@ -2640,7 +2723,7 @@ def evaluate_bench_p6_inductive_w2a(
         whale_r, _ = train_stage2_ranker(
             MiniWHALERanker(f_dim, d_emb=32, n_fm=16, dropout=0.25),
             X_tr_r, Y_tr_r, A_tr_r, pure_aud_tr=PA_tr_r,
-            X_val=X_vr, y_val=y_vr, cand_arts_val=A_vr,
+            X_val=X_vr[:n_val_es], y_val=y_vr[:n_val_es], cand_arts_val=A_vr[:n_val_es],
             cf_dropout_prob=0.35, cf_feature_indices=WAVE1_CF_FEATURE_INDICES,
             cap=2, mult_ips_target=0.35, audio_corr_penalty=0.10,
             epochs=16, batch_size=128, lr=1.5e-3, weight_decay=0.04, seed=seed + 11, device=device,
@@ -2648,7 +2731,7 @@ def evaluate_bench_p6_inductive_w2a(
         pfn_r, _ = train_stage2_ranker(
             MiniTastePFNRanker(f_dim, pair_dim=5, d_model=32, n_heads=4, hidden_dim=64, dropout=0.20),
             X_tr_r, Y_tr_r, A_tr_r, pure_aud_tr=PA_tr_r, extra_tr=ex_tr_r,
-            X_val=X_vr, y_val=y_vr, cand_arts_val=A_vr, extra_val=ex_vr,
+            X_val=X_vr[:n_val_es], y_val=y_vr[:n_val_es], cand_arts_val=A_vr[:n_val_es], extra_val=ex_vr_es,
             cf_dropout_prob=0.35, cf_feature_indices=WAVE1_CF_FEATURE_INDICES,
             cap=2, mult_ips_target=0.35, audio_corr_penalty=0.10,
             epochs=16, batch_size=128, lr=1.5e-3, weight_decay=0.04, seed=seed + 12, device=device,
@@ -2656,16 +2739,21 @@ def evaluate_bench_p6_inductive_w2a(
         del X_tr_r, Y_tr_r, C_tr_r, A_tr_r, PA_tr_r, ex_tr_r
         gc.collect()
 
-        # Predict & tune ensemble weights + splice alphas strictly on disjoint val
+        # Predict & tune ensemble weights + splice alphas strictly on disjoint val_ens fold
+        vc_preds_ens = {
+            "strm_set_t2": predict_stage2_ranker(strm_c, X_vc[n_val_es:], cand_arts=A_vc[n_val_es:], device=device),
+            "mini_whale": predict_stage2_ranker(whale_c, X_vc[n_val_es:], cand_arts=A_vc[n_val_es:], device=device),
+            "mini_tastepfn": predict_stage2_ranker(pfn_c, X_vc[n_val_es:], cand_arts=A_vc[n_val_es:], extra=ex_vc_ens, device=device),
+        }
+        vr_preds_ens = {
+            "strm_set_t2": predict_stage2_ranker(strm_r, X_vr[n_val_es:], cand_arts=A_vr[n_val_es:], device=device),
+            "mini_whale": predict_stage2_ranker(whale_r, X_vr[n_val_es:], cand_arts=A_vr[n_val_es:], device=device),
+            "mini_tastepfn": predict_stage2_ranker(pfn_r, X_vr[n_val_es:], cand_arts=A_vr[n_val_es:], extra=ex_vr_ens, device=device),
+        }
         vc_preds = {
             "strm_set_t2": predict_stage2_ranker(strm_c, X_vc, cand_arts=A_vc, device=device),
             "mini_whale": predict_stage2_ranker(whale_c, X_vc, cand_arts=A_vc, device=device),
             "mini_tastepfn": predict_stage2_ranker(pfn_c, X_vc, cand_arts=A_vc, extra=ex_vc, device=device),
-        }
-        vr_preds = {
-            "strm_set_t2": predict_stage2_ranker(strm_r, X_vr, cand_arts=A_vr, device=device),
-            "mini_whale": predict_stage2_ranker(whale_r, X_vr, cand_arts=A_vr, device=device),
-            "mini_tastepfn": predict_stage2_ranker(pfn_r, X_vr, cand_arts=A_vr, extra=ex_vr, device=device),
         }
         ec_preds = {
             "strm_set_t2": predict_stage2_ranker(strm_c, X_ec, cand_arts=A_ec, device=device),
@@ -2678,17 +2766,18 @@ def evaluate_bench_p6_inductive_w2a(
             "mini_tastepfn": predict_stage2_ranker(pfn_r, X_er, cand_arts=A_er, extra=ex_er, device=device),
         }
 
-        val_w_c, vc_ens, val_ndcg_c = _grid_search_ensemble_weights(vc_preds, y_vc, A_vc, cap=2)
-        val_w_r, vr_ens, val_ndcg_r = _grid_search_ensemble_weights(vr_preds, y_vr, A_vr, cap=2)
+        val_w_c, vc_ens_sub, val_ndcg_c = _grid_search_ensemble_weights(vc_preds_ens, y_vc[n_val_es:], A_vc[n_val_es:], cap=2)
+        val_w_r, vr_ens_sub, val_ndcg_r = _grid_search_ensemble_weights(vr_preds_ens, y_vr[n_val_es:], A_vr[n_val_es:], cap=2)
+        vc_ens = sum(val_w_c[k] * zscore_rows(vc_preds[k]) for k in val_w_c).astype(np.float32)
         ec_ens = sum(val_w_c[k] * zscore_rows(ec_preds[k]) for k in val_w_c).astype(np.float32)
         er_ens = sum(val_w_r[k] * zscore_rows(er_preds[k]) for k in val_w_r).astype(np.float32)
 
-        alpha_c, _ = _tune_splice_alpha_internal(s1_vc, [v_cc[i] for i in range(len(v_cc))], vc_ens, val_users, arts, is_r6=False)
-        alpha_r, _ = _tune_splice_alpha_internal(s1_vr, [v_rc[i] for i in range(len(v_rc))], vr_ens, val_users, arts, is_r6=True, held_r6_indices=held_r6)
+        alpha_c, _ = _tune_splice_alpha_internal(s1_vc[n_val_es:], [v_cc[i] for i in range(n_val_es, len(v_cc))], vc_ens_sub, val_ens_users, arts, is_r6=False)
+        alpha_r, _ = _tune_splice_alpha_internal(s1_vr[n_val_es:], [v_rc[i] for i in range(n_val_es, len(v_rc))], vr_ens_sub, val_ens_users, arts, is_r6=True, held_r6_indices=held_r6)
 
         # Also evaluate solo STRM-Set-T2 for step-by-step ablation transparency
-        alpha_c_strm, _ = _tune_splice_alpha_internal(s1_vc, [v_cc[i] for i in range(len(v_cc))], vc_preds["strm_set_t2"], val_users, arts, is_r6=False)
-        alpha_r_strm, _ = _tune_splice_alpha_internal(s1_vr, [v_rc[i] for i in range(len(v_rc))], vr_preds["strm_set_t2"], val_users, arts, is_r6=True, held_r6_indices=held_r6)
+        alpha_c_strm, _ = _tune_splice_alpha_internal(s1_vc[n_val_es:], [v_cc[i] for i in range(n_val_es, len(v_cc))], vc_preds_ens["strm_set_t2"], val_ens_users, arts, is_r6=False)
+        alpha_r_strm, _ = _tune_splice_alpha_internal(s1_vr[n_val_es:], [v_rc[i] for i in range(n_val_es, len(v_rc))], vr_preds_ens["strm_set_t2"], val_ens_users, arts, is_r6=True, held_r6_indices=held_r6)
         s2_c_strm = splice_top_k_scores(s1_c, [e_cc[i] for i in range(len(e_cc))], ec_preds["strm_set_t2"], alpha=alpha_c_strm)
         s2_r_strm = splice_top_k_scores(s1_r, [e_rc[i] for i in range(len(e_rc))], er_preds["strm_set_t2"], alpha=alpha_r_strm)
         pl_strm = CallableRankerPlugin("strm_solo_oof", lambda c: c["base_scores"])
@@ -3189,13 +3278,65 @@ def evaluate_ug1k_inductive_w2a(
             ug_val_u, views_main, prec_m, bg_m, arts, cfg_ug, top_k=top_k, maxsim_alpha=maxsim_alpha_s1, clap2_l_weight=eff_c2l_w, cf_enc_weight=eff_cf_enc_w, chunk_size=700, device=device, catalog_aux=aux_main, audio_loo_cache=audio_loo_cache, audio_loo_rhub_cache=audio_loo_rhub_cache
         )
 
-        # Strictly 100% OOF inductive CF for R6 Stage-2 (NEVER in-sample allow_r6!)
+        # P0-1: Validate ug1k r6 on held-out zero-play artists (`held_r6_ug`) inside coherent single-basis `views_r6`!
+        held_r6_arr = np.asarray(corpus["held_r6_arr"], dtype=np.int64)
+        ug_val_r6_held: list[dict[str, Any]] = []
+        for uid in sorted(ug_val_user_ids):
+            p0, p1 = int(t_ptr_u[uid]), int(t_ptr_u[uid + 1])
+            idxs = np.asarray(t_idx_u[p0:p1], dtype=np.int64)
+            cnts = np.asarray(t_cnt_u[p0:p1], dtype=np.float32)
+            if len(idxs) < 4:
+                continue
+            in_r6 = np.isin(idxs, held_r6_arr)
+            tr_i, tr_c = idxs[~in_r6], cnts[~in_r6]
+            te_i = idxs[in_r6]
+            if len(tr_i) < 2 or len(te_i) < 1:
+                continue
+            seen_a = set(arts[tr_i].tolist())
+            te_unseen = [int(t) for t in te_i.tolist() if int(arts[t]) not in seen_a]
+            if not te_unseen:
+                continue
+            ug_val_r6_held.append({
+                "user_idx": int(uid),
+                "train_items": (tr_i.astype(np.int64), tr_c.astype(np.float32)),
+                "seen_artists": seen_a,
+                "test_tracks": set(te_unseen),
+            })
+
+        # Strictly 100% OOF inductive CF for R6 Stage-2 training (aligned coherent basis!)
         X_utr_r, Y_utr_r, C_utr_r, A_utr_r, PA_utr_r, _ = _build_p6_stage2_chunked_clean(
             ug_tr_u_r, views_oof, prec_oof, bg_oof, arts, cfg_ug, top_k=top_k, maxsim_alpha=maxsim_alpha_s1, clap2_l_weight=eff_c2l_w, cf_enc_weight=eff_cf_enc_w, exclude_track_ids=held_r6_ug, chunk_size=700, device=device, catalog_aux=aux_oof, audio_loo_cache=audio_loo_cache, audio_loo_rhub_cache=audio_loo_rhub_cache
         )
-        X_uva_r, Y_uva_r, C_uva_r, A_uva_r, _, _ = _build_p6_stage2_chunked_clean(
-            ug_val_u_r, views_oof, prec_oof, bg_oof, arts, cfg_ug, top_k=top_k, maxsim_alpha=maxsim_alpha_s1, clap2_l_weight=eff_c2l_w, cf_enc_weight=eff_cf_enc_w, exclude_track_ids=held_r6_ug, chunk_size=700, device=device, catalog_aux=aux_oof, audio_loo_cache=audio_loo_cache, audio_loo_rhub_cache=audio_loo_rhub_cache
-        )
+        if len(ug_val_r6_held) >= 16:
+            vr6_items = [u["train_items"] for u in ug_val_r6_held]
+            s1_vr_tr, s1_vr_ar, w_s1_vr = u_r.score_components(vr6_items, arts, compute_artist_coherence=True, return_W_dict=True)
+            s1_vr = combine_track_and_artist_coherence(s1_vr_tr, s1_vr_ar, arts, beta=0.35, tau=2.0, variance_preserve=True)
+            if maxsim_alpha_s1 > 0.0:
+                inc_c2l_ms = eff_c2l_w > 0.0
+                s1_vr = (1.0 - maxsim_alpha_s1) * zscore_rows(s1_vr) + maxsim_alpha_s1 * score_3chunk_maxsim_stage1(
+                    views, vr6_items, arts, precs=prec_r, bg_grams=bg_r, v3_cfg=cfg_ug, include_clap2_l=inc_c2l_ms, device=device
+                )
+            C_uva_r = np.asarray(
+                [fast_rank_subset(s1_vr[i], held_r6_arr, top_k=min(top_k, len(held_r6_arr))) for i in range(len(ug_val_r6_held))],
+                dtype=np.int64,
+            )
+            Y_uva_r = np.zeros(C_uva_r.shape, dtype=np.float32)
+            for i, u in enumerate(ug_val_r6_held):
+                Y_uva_r[i] = np.isin(C_uva_r[i], list(u["test_tracks"])).astype(np.float32)
+            p5_vr = {k: w_s1_vr[k] for k in ("cf_s", "cf_m", "mu_s", "mert_s", "clap2_s") if k in w_s1_vr}
+            X_uva_r, A_uva_r, _ = _build_eval_stage2_feats(
+                vr6_items, C_uva_r, s1_vr, views_r6, prec_r, bg_r, arts, cfg_ug,
+                device=device, precomputed_W=(p5_vr if len(p5_vr) == 5 else None), catalog_aux=aux_r6,
+            )
+            val_r6_targets = [u["test_tracks"] for u in ug_val_r6_held]
+            val_r6_pools = [held_r6_arr for _ in ug_val_r6_held]
+        else:
+            s1_vr = None
+            X_uva_r, Y_uva_r, C_uva_r, A_uva_r, _, _ = _build_p6_stage2_chunked_clean(
+                ug_val_u_r, views_oof, prec_oof, bg_oof, arts, cfg_ug, top_k=top_k, maxsim_alpha=maxsim_alpha_s1, clap2_l_weight=eff_c2l_w, cf_enc_weight=eff_cf_enc_w, exclude_track_ids=held_r6_ug, chunk_size=700, device=device, catalog_aux=aux_oof, audio_loo_cache=audio_loo_cache, audio_loo_rhub_cache=audio_loo_rhub_cache
+            )
+            val_r6_targets = [u["test_tracks"] for u in ug_val_u_r]
+            val_r6_pools = [C_uva_r[i] for i in range(len(C_uva_r))]
 
         c_t = np.asarray([fast_rank_subset(s1_t[i], np.arange(n_tracks), top_k=top_k) for i in range(len(t_items))], dtype=np.int64)
         c_c = np.asarray([fast_rank_subset(s1_c[i], test_pools[i], top_k=top_k) for i in range(len(c_items))], dtype=np.int64)
@@ -3275,16 +3416,16 @@ def evaluate_ug1k_inductive_w2a(
             "dealrank_16x32": predict_stage2_ranker(deal_ugr, X_uva_r, cand_arts=A_uva_r, device=device),
         }
         val_w_c, va_ens, val_ndcg_c = _grid_search_ensemble_weights(va_preds, Y_uva, A_uva, cap=None)
-        val_w_r, _, val_ndcg_r = _grid_search_ensemble_weights(var_preds, Y_uva_r, A_uva_r, cap=None)
+        val_w_r, var_ens, val_ndcg_r = _grid_search_ensemble_weights(var_preds, Y_uva_r, A_uva_r, cap=None)
 
         et_ens = sum(val_w_c[k] * zscore_rows(predict_stage2_ranker(m, X_et, cand_arts=A_et, device=device)) for k, m in (("strm_pointwise_t2", strm_ug), ("mini_whale", whale_ug), ("dealrank_16x32", deal_ug))).astype(np.float32)
         ec_ens = sum(val_w_c[k] * zscore_rows(predict_stage2_ranker(m, X_ec, cand_arts=A_ec, device=device)) for k, m in (("strm_pointwise_t2", strm_ug), ("mini_whale", whale_ug), ("dealrank_16x32", deal_ug))).astype(np.float32)
         er_ens = sum(val_w_r[k] * zscore_rows(predict_stage2_ranker(m, X_er, cand_arts=A_er, device=device)) for k, m in (("strm_pointwise_t2", strm_ugr), ("mini_whale", whale_ugr), ("dealrank_16x32", deal_ugr))).astype(np.float32)
 
-        # Tune splice alpha strictly on disjoint ug1k val users
-        best_a_c, best_val_s = 0.80, -1.0
-        for a_try in (0.35, 0.50, 0.65, 0.75, 0.85, 0.95):
-            sc_try = splice_top_k_scores(s1_v, [C_uva[i] for i in range(len(C_uva))], va_ens, alpha=a_try)
+        # Tune splice alpha strictly on disjoint ug1k val users (including 0.0 Stage-1 fallback!)
+        best_a_c, best_val_s = 0.0, -1.0
+        for a_try in (0.0, 0.35, 0.50, 0.65, 0.75, 0.85, 0.95):
+            sc_try = s1_v if a_try == 0.0 else splice_top_k_scores(s1_v, [C_uva[i] for i in range(len(C_uva))], va_ens, alpha=a_try)
             nd = float(np.mean([
                 extended_rank_metrics(fast_rank_subset(sc_try[i], val_pools_ug[i], top_k=20), val_targets_ug[i])["ndcg@20"]
                 for i in range(len(ug_val_u))
@@ -3293,11 +3434,24 @@ def evaluate_ug1k_inductive_w2a(
                 best_val_s = nd
                 best_a_c = a_try
 
-        alpha_r = 0.80
-        s2_val = splice_top_k_scores(s1_v, [C_uva[i] for i in range(len(C_uva))], va_ens, alpha=best_a_c)
-        s2_t = splice_top_k_scores(s1_t, [c_t[i] for i in range(len(c_t))], et_ens, alpha=best_a_c)
-        s2_c = splice_top_k_scores(s1_c, [c_c[i] for i in range(len(c_c))], ec_ens, alpha=best_a_c)
-        s2_r = splice_top_k_scores(s1_r, [c_r[i] for i in range(len(c_r))], er_ens, alpha=alpha_r)
+        # P0-1: Tune alpha_r on coherent held-out r6 val split (including 0.0 Stage-1 fallback!)
+        alpha_r, best_val_r = 0.0, -1.0
+        if s1_vr is not None and len(val_r6_targets) > 0:
+            for a_try in (0.0, 0.20, 0.35, 0.50, 0.65, 0.75, 0.85, 0.95):
+                sc_try_r = s1_vr if a_try == 0.0 else splice_top_k_scores(s1_vr, [C_uva_r[i] for i in range(len(C_uva_r))], var_ens, alpha=a_try)
+                nd_r = float(np.mean([
+                    extended_rank_metrics(fast_rank_subset(sc_try_r[i], val_r6_pools[i], top_k=20), val_r6_targets[i])["ndcg@20"]
+                    for i in range(len(val_r6_targets))
+                ]))
+                if nd_r > best_val_r:
+                    best_val_r = nd_r
+                    alpha_r = a_try
+        else:
+            alpha_r = best_a_c
+        s2_val = s1_v if best_a_c == 0.0 else splice_top_k_scores(s1_v, [C_uva[i] for i in range(len(C_uva))], va_ens, alpha=best_a_c)
+        s2_t = s1_t if best_a_c == 0.0 else splice_top_k_scores(s1_t, [c_t[i] for i in range(len(c_t))], et_ens, alpha=best_a_c)
+        s2_c = s1_c if best_a_c == 0.0 else splice_top_k_scores(s1_c, [c_c[i] for i in range(len(c_c))], ec_ens, alpha=best_a_c)
+        s2_r = s1_r if alpha_r == 0.0 else splice_top_k_scores(s1_r, [c_r[i] for i in range(len(c_r))], er_ens, alpha=alpha_r)
         if save_scores_dir is not None:
             Path(save_scores_dir).mkdir(parents=True, exist_ok=True)
             np.savez(

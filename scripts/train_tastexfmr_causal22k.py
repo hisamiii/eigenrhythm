@@ -630,8 +630,8 @@ def compute_dual_causal_loss(
         enc = model.encode_history_causal(hist_audio, h_eng, h_mask, cf_keep_mask=cf_keep)
         hist_ctx = enc["hist_ctx"]  # (B, T, D)
 
-        # Learned temperature (clamped safely)
-        logit_scale = model.maxsim_head.log_logit_scale.exp().clamp(1.0, 100.0).float()
+        # Learned temperature (clamped safely to match MaxSimScoringHead [1.0, 50.0])
+        logit_scale = model.maxsim_head.log_logit_scale.exp().clamp(1.0, 50.0).float()
 
         loss_causal = hist_ctx.new_zeros((), dtype=torch.float32)
         n_causal_pos = int(flat_c_item.numel())
@@ -744,7 +744,8 @@ def compute_dual_causal_loss(
                 scores_on, _, _ = model.maxsim_head.score_sections(
                     pos_sec_q[cf_keep], pos_w[cf_keep], c_sec_on
                 )
-                logits_e_on = scores_on.float() * logit_scale
+                # score_sections() already scales by log_logit_scale.exp().clamp(1.0, 50.0).
+                logits_e_on = scores_on.float()
                 logits_e_on = logits_e_on.masked_fill(fn_e[cf_keep], -1e4)
                 loss_e_sum = loss_e_sum + F.cross_entropy(logits_e_on, pos_targets[cf_keep], reduction="sum")
                 cnt_e += int(cf_keep.sum().item())
@@ -755,7 +756,8 @@ def compute_dual_causal_loss(
                 scores_off, _, _ = model.maxsim_head.score_sections(
                     pos_sec_q[~cf_keep], pos_w[~cf_keep], c_sec_off
                 )
-                logits_e_off = scores_off.float() * logit_scale
+                # score_sections() already scales by log_logit_scale.exp().clamp(1.0, 50.0).
+                logits_e_off = scores_off.float()
                 logits_e_off = logits_e_off.masked_fill(fn_e[~cf_keep], -1e4)
                 loss_e_sum = loss_e_sum + F.cross_entropy(logits_e_off, pos_targets[~cf_keep], reduction="sum")
                 cnt_e += int((~cf_keep).sum().item())
@@ -1044,6 +1046,18 @@ def main() -> int:
         default=False,
         help="Opt-in Final-Block Width Branching (arXiv:2612.04683) on UserTasteTransformer (default False).",
     )
+    ap.add_argument(
+        "--wave0-aspect6",
+        action="store_true",
+        default=False,
+        help="Enable Wave-0 M_a=6 multi-aspect subspace projections (TasteXfmrConfig.wave0_aspect6).",
+    )
+    ap.add_argument(
+        "--load-v2-signals",
+        action="store_true",
+        default=False,
+        help="Load shards_4096_v2 causal session/recency/skip signals into Causal22kDataset.",
+    )
     args = ap.parse_args()
 
     # Safety guards
@@ -1077,21 +1091,37 @@ def main() -> int:
         inv_sqrt_power=float(args.inv_sqrt_power),
         max_val_users=int(args.max_val_users),
         seed=int(args.seed),
+        load_v2_signals=bool(args.load_v2_signals),
     )
     print(f"[causal22k] dataset ready: {ds.summary}", flush=True)
 
     # 3. Build model + EMA + optimizer
-    mcfg = TasteXfmrConfig.with_v22_heads(
-        args.preset,
-        include_cf=True,
-        cf_dim=int(cat_info["cf_dim"]),
-        cf_dropout_prob=float(args.cf_dropout),
-        global_acoustic_dim=int(cat_info["global_acoustic_dim"]),
-        acoustic_mrl_dim=int(cat_info["acoustic_mrl_dim"]),
-        dropout=float(args.dropout),
-        use_parattt_hybrid=bool(args.parattt_hybrid),
-        use_final_block_branch=bool(args.final_block_branch),
-    )
+    if bool(args.wave0_aspect6):
+        mcfg = TasteXfmrConfig.wave0_aspect6(
+            args.preset,
+            include_cf=True,
+            cf_dim=int(cat_info["cf_dim"]),
+            cf_dropout_prob=float(args.cf_dropout),
+            global_acoustic_dim=int(cat_info["global_acoustic_dim"]),
+            acoustic_mrl_dim=int(cat_info["acoustic_mrl_dim"]),
+            dropout=float(args.dropout),
+            use_parattt_hybrid=bool(args.parattt_hybrid),
+            use_final_block_branch=bool(args.final_block_branch),
+            use_crucible_head=False,
+        )
+    else:
+        mcfg = TasteXfmrConfig.with_v22_heads(
+            args.preset,
+            include_cf=True,
+            cf_dim=int(cat_info["cf_dim"]),
+            cf_dropout_prob=float(args.cf_dropout),
+            global_acoustic_dim=int(cat_info["global_acoustic_dim"]),
+            acoustic_mrl_dim=int(cat_info["acoustic_mrl_dim"]),
+            dropout=float(args.dropout),
+            use_parattt_hybrid=bool(args.parattt_hybrid),
+            use_final_block_branch=bool(args.final_block_branch),
+            use_crucible_head=False,
+        )
     model = UserTasteTransformer(mcfg).to(device=device)
     model.assert_no_item_id_tables()
     n_params = sum(p.numel() for p in model.parameters())
@@ -1273,9 +1303,15 @@ def main() -> int:
                 best_state = ema.cpu_state_dict(model)
             next_eval_s = elapsed_now + eval_every_s
 
-    # Final eval (EMA) + noise mutant check
+    # Final eval (EMA) + fit catalog_mean (anti-hubness) + noise mutant check
     total_wall_s = time.perf_counter() - t_start
     ema.apply_to(model)
+    if getattr(model.cfg, "use_catalog_mean_center", False) and model.catalog_mean is not None:
+        # P1-3: Fit catalog_mean strictly on train catalog tracks before saving checkpoint!
+        n_fit_cat = min(int(cat_info["n_tracks"]), 8192)
+        fit_ids = torch.arange(n_fit_cat, device=device, dtype=torch.long)
+        fit_cat_audio = _gather_audio_device(catalog, fit_ids, dtype=torch.float32)
+        model.fit_catalog_mean(fit_cat_audio, batch_size=512)
     final_s1 = evaluate_micro_val(model, catalog, ds, device, batch_size=64, zero_cf=False)
     final_pa = evaluate_micro_val(model, catalog, ds, device, batch_size=64, zero_cf=True)
     mut = evaluate_micro_val(model, catalog, ds, device, batch_size=64, zero_cf=False, noise_mutant=True)

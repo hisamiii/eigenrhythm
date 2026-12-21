@@ -234,14 +234,17 @@ class TasteXfmrLoss(nn.Module):
 
         has_negs = neg_mask.any(dim=-1) & active_rows
         if c.w_hard_neg > 0.0 and C > 1:
+            # P1-8: Mine hard negatives & compute 16-way hard-neg InfoNCE on unshifted `logits`
+            # (not `adj_logits`), so explicit skips aren't penalized by -7.07 and the 16-way
+            # softmax denominator isn't distorted by full-catalog importance weights.
             k_hard = min(int(c.hard_neg_k), max(1, C - 1))
-            neg_scores_for_pick = adj_logits.detach().masked_fill(~neg_mask, -1e9)
+            neg_scores_for_pick = logits.detach().masked_fill(~neg_mask, -1e9)
             hard_idx = torch.topk(neg_scores_for_pick, k=k_hard, dim=-1).indices  # (B, K_hard)
             hard_valid = torch.gather(neg_mask, 1, hard_idx)  # (B, K_hard)
-            hard_logits = torch.gather(adj_logits, 1, hard_idx).masked_fill(~hard_valid, -1e9)
+            hard_logits = torch.gather(logits, 1, hard_idx).masked_fill(~hard_valid, -1e9)
 
             pos_logit_mean = (
-                (adj_logits * pm.float()).sum(dim=-1, keepdim=True)
+                (logits * pm.float()).sum(dim=-1, keepdim=True)
                 / pos_cnt.clamp(min=1).float().unsqueeze(-1)
             )
             hn_cat = torch.cat([pos_logit_mean, hard_logits], dim=-1)  # (B, 1 + K_hard)

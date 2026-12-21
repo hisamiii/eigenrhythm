@@ -241,6 +241,9 @@ class _LibOpusCenterDecoder:
                     else:
                         pkt = raw[off_p : off_p + sl]
                     off_p += sl
+                    if len(pkt) == 0:
+                        # Zero-length packet: fail closed to soundfile fallback instead of invoking Opus PLC.
+                        return None
                     if write_pos + max_frame > cap:
                         return None
                     if as_int16:
@@ -325,9 +328,14 @@ def _fast_resample_2d(pcm: np.ndarray, orig_sr: int, target_sr: int) -> np.ndarr
         x_pad = F.pad(x.unsqueeze(1), (k_len // 2, k_len // 2), mode="reflect")
         y = F.conv1d(x_pad, h, stride=2).squeeze(1)
         return y.T.numpy()
-    new_len = max(1, int(round(pcm.shape[0] * float(target_sr) / float(orig_sr))))
-    y = F.interpolate(x.unsqueeze(0), size=new_len, mode="linear", align_corners=False).squeeze(0)
-    return y.T.numpy()
+    # Anti-aliased polyphase resampling when soxr is unavailable (never naive linear interpolation!).
+    import math as _math
+    from scipy.signal import resample_poly
+
+    g = _math.gcd(int(target_sr), int(orig_sr))
+    up = int(target_sr) // g
+    down = int(orig_sr) // g
+    return resample_poly(pcm, up, down, axis=0).astype(np.float32, copy=False)
 
 
 def decode_center_window_fast(
@@ -370,9 +378,13 @@ def decode_center_window_fast(
         pcm = np.repeat(pcm, 2, axis=1)
     elif pcm.shape[1] > 2:
         pcm = pcm[:, :2]
+    if not np.all(np.isfinite(pcm)):
+        raise ValueError("decode_center_window_fast: non-finite PCM samples decoded by soundfile")
 
     if sr != int(target_sr):
         pcm = _fast_resample_2d(pcm, sr, int(target_sr))
+    if not np.all(np.isfinite(pcm)):
+        raise ValueError("decode_center_window_fast: non-finite PCM samples after resampling")
 
     t = pcm.shape[0]
     if t >= target_samples:

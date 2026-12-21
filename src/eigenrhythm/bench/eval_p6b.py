@@ -13,6 +13,7 @@ import math
 import os
 import sqlite3
 import time
+from collections.abc import Sequence
 from pathlib import Path
 
 import numpy as np
@@ -158,17 +159,49 @@ def _events_to_log1p_weights(events: list[tuple[int, int]]) -> dict[int, float]:
     return {k: math.log1p(v) for k, v in counts.items()}
 
 
+def dedupe_ranked_by_deezer_track_id(
+    ranked_indices: np.ndarray,
+    deezer_track_ids: Sequence[int | None] | np.ndarray | None,
+    *,
+    top_k: int | None = None,
+) -> np.ndarray:
+    """Deduplicate bit-identical preview tracks sharing a positive `deezer_track_id` in ranked order (P1-5)."""
+    arr = np.asarray(ranked_indices, dtype=np.int64)
+    if len(arr) == 0 or deezer_track_ids is None:
+        return arr[:top_k] if top_k is not None else arr
+    seen_dz: set[int] = set()
+    kept: list[int] = []
+    limit = int(top_k) if top_k is not None else len(arr)
+    for ti in arr.tolist():
+        dz = deezer_track_ids[ti] if 0 <= ti < len(deezer_track_ids) else None
+        if dz is not None:
+            try:
+                dz_i = int(dz)
+            except (TypeError, ValueError):
+                dz_i = 0
+            if dz_i > 0:
+                if dz_i in seen_dz:
+                    continue
+                seen_dz.add(dz_i)
+        kept.append(ti)
+        if len(kept) >= limit:
+            break
+    return np.asarray(kept, dtype=np.int64)
+
+
 def rank_subset_tiebreak(
     scores: np.ndarray,
     candidate_indices: np.ndarray,
     *,
     top_k: int = 100,
     seed: int = 7,
+    deezer_track_ids: Sequence[int | None] | np.ndarray | None = None,
 ) -> np.ndarray:
     """Rank `candidate_indices` descending by `scores` with deterministic random tie-breaking.
 
     Prevents flat-zero scores (e.g. `popularity` and `ease_r` on strictly 0-play Regime 6 tracks)
-    from leaking catalog `track_id` insertion order via index-order tie-breaking.
+    from leaking catalog `track_id` insertion order via index-order tie-breaking, and optionally
+    deduplicates bit-identical `deezer_track_id` previews so duplicates never consume multiple Top-K slots.
     """
     n = len(candidate_indices)
     if n == 0:
@@ -177,7 +210,10 @@ def rank_subset_tiebreak(
     rng = np.random.default_rng(seed)
     tie_key = rng.random(n)
     order = np.lexsort((tie_key, -sc))
-    return candidate_indices[order[: min(top_k, n)]]
+    ranked = candidate_indices[order]
+    if deezer_track_ids is not None:
+        return dedupe_ranked_by_deezer_track_id(ranked, deezer_track_ids, top_k=min(top_k, n))
+    return ranked[: min(top_k, n)]
 
 
 def evaluate_zero_play_cold_start(

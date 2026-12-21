@@ -41,12 +41,14 @@ import numpy as np
 
 from eigenrhythm.bench.academic_suite import DISJOINT_MPD_SLICES_100
 from eigenrhythm.textnorm import (
+    MUSICBRAINZ_SPA_MBIDS,
     collapse_artist_key_safe as _textnorm_collapse_artist_key_safe,
     extract_leakage_artist_tokens as _textnorm_extract_leakage_artist_tokens,
     fold as _textnorm_fold,
     fold_latin_extra as _textnorm_fold_latin_extra,
     norm_artist_nfkd as _textnorm_artist_nfkd,
     norm_title_nfkd as _textnorm_title_nfkd,
+    split_artists as _textnorm_split_artists,
 )
 
 
@@ -468,7 +470,9 @@ class ZeroLeakageBlocklist:
         if rec_mbid:
             self.blocked_rec_mbids.add(str(rec_mbid).strip().lower())
         if art_mbid:
-            self.blocked_art_mbids.add(str(art_mbid).strip().lower())
+            amb_l = str(art_mbid).strip().lower()
+            if amb_l and amb_l not in MUSICBRAINZ_SPA_MBIDS:
+                self.blocked_art_mbids.add(amb_l)
 
     def add_blocked_artist_title_key(self, raw_at: str) -> None:
         """Ingest a pre-formatted `artist|||title` blocklist entry through hardened normalization."""
@@ -529,8 +533,10 @@ class ZeroLeakageBlocklist:
                 return True, "blocked_track_id"
         if rec_mbid and str(rec_mbid).strip().lower() in self.blocked_rec_mbids:
             return True, "blocked_rec_mbid"
-        if art_mbid and str(art_mbid).strip().lower() in self.blocked_art_mbids:
-            return True, "blocked_art_mbid"
+        if art_mbid:
+            amb_l = str(art_mbid).strip().lower()
+            if amb_l and amb_l not in MUSICBRAINZ_SPA_MBIDS and amb_l in self.blocked_art_mbids:
+                return True, "blocked_art_mbid"
         if artist or title:
             norm_keys, col_keys = extract_artist_keys(artist, title=title, include_extra_splits=True)
             if norm_keys & self.blocked_artists_norm:
@@ -937,11 +943,63 @@ class CatalogManifestIndex:
         self.artist_title_norm_to_idx: dict[str, int] = {}
         self.artist_title_collapsed_to_idx: dict[str, int] = {}
 
-        artist_key_to_id: dict[str, int] = {}
         artist_ids = np.full(self.n_tracks, -1, dtype=np.int64)
         updated_tracks: list[CatalogTrackMeta] = []
 
-        for meta in self.tracks:
+        # Build canonical artist_ids using split_artists + non-SPA artist_mbid union-find
+        # so collaborations (`feat.`, `&`) and MBID-linked aliases share the same canonical artist ID.
+        n_m = len(self.tracks)
+        uf_parent = list(range(n_m))
+
+        def _uf_find(x: int) -> int:
+            while uf_parent[x] != x:
+                uf_parent[x] = uf_parent[uf_parent[x]]
+                x = uf_parent[x]
+            return x
+
+        def _uf_union(a: int, b: int) -> None:
+            ra, rb = _uf_find(a), _uf_find(b)
+            if ra != rb:
+                if ra < rb:
+                    uf_parent[rb] = ra
+                else:
+                    uf_parent[ra] = rb
+
+        first_by_explicit: dict[int, int] = {}
+        first_by_token: dict[str, int] = {}
+        first_by_mbid: dict[str, int] = {}
+        for pos, meta in enumerate(self.tracks):
+            if meta.artist_id >= 0:
+                prev = first_by_explicit.get(int(meta.artist_id))
+                if prev is None:
+                    first_by_explicit[int(meta.artist_id)] = pos
+                else:
+                    _uf_union(prev, pos)
+            if meta.artist:
+                toks = _textnorm_split_artists(meta.artist)
+                if not toks:
+                    na_tok = normalize_artist(meta.artist)
+                    if na_tok:
+                        toks = [na_tok]
+                for tok in toks:
+                    ntok = normalize_artist(tok)
+                    if not ntok:
+                        continue
+                    prev = first_by_token.get(ntok)
+                    if prev is None:
+                        first_by_token[ntok] = pos
+                    else:
+                        _uf_union(prev, pos)
+            amb = meta.art_mbid.strip().lower() if meta.art_mbid else ""
+            if amb and amb not in MUSICBRAINZ_SPA_MBIDS:
+                prev = first_by_mbid.get(amb)
+                if prev is None:
+                    first_by_mbid[amb] = pos
+                else:
+                    _uf_union(prev, pos)
+
+        root_to_aid: dict[int, int] = {}
+        for pos, meta in enumerate(self.tracks):
             idx = int(meta.idx)
             if meta.track_id:
                 self.track_id_to_idx.setdefault(meta.track_id, idx)
@@ -960,11 +1018,16 @@ class CatalogManifestIndex:
                 if ca:
                     self.artist_title_collapsed_to_idx.setdefault(f"{ca}|||{nt}", idx)
 
-            if meta.artist_id >= 0:
-                aid = int(meta.artist_id)
-            else:
-                akey = na or (meta.art_mbid.strip().lower() if meta.art_mbid else "") or f"__track_{idx}"
-                aid = artist_key_to_id.setdefault(akey, len(artist_key_to_id))
+            r = _uf_find(pos)
+            if meta.artist_id >= 0 and r not in root_to_aid:
+                root_to_aid[r] = int(meta.artist_id)
+            aid = root_to_aid.get(r)
+            if aid is None:
+                # Allocate next unused non-negative artist ID
+                aid = len(root_to_aid)
+                while aid in root_to_aid.values():
+                    aid += 1
+                root_to_aid[r] = aid
             artist_ids[idx] = aid
             updated_tracks.append(
                 CatalogTrackMeta(
@@ -1211,6 +1274,7 @@ class InteractionEvent:
     title: str | None = None
     rec_mbid: str | None = None
     art_mbid: str | None = None
+    extra_art_mbids: tuple[str, ...] = ()
     track_id: str | None = None
     stem: str | None = None
 
@@ -1549,14 +1613,20 @@ def iter_listenbrainz_jsonl(
             ts = float(row.get("listened_at", 0.0))
             comp: float | None = None
             dur_ms = add.get("duration_ms")
-            listened_ms = add.get("listened_ms") or row.get("listened_ms")
-            if dur_ms and listened_ms is not None and float(dur_ms) > 0.0:
+            listened_ms = add.get("listened_ms") if add.get("listened_ms") is not None else row.get("listened_ms")
+            if dur_ms is not None and listened_ms is not None and float(dur_ms) > 0.0:
                 comp = float(np.clip(float(listened_ms) / float(dur_ms), 0.0, 1.0))
             elif "completion_ratio" in row and row["completion_ratio"] is not None:
                 comp = float(np.clip(float(row["completion_ratio"]), 0.0, 1.0))
             meta = catalog_index.get_meta(int(item_idx)) if catalog_index is not None else None
-            art_mbids = add.get("artist_mbids")
-            art_mbid = str(art_mbids[0]).lower() if isinstance(art_mbids, list) and art_mbids else None
+            art_mbids_raw = add.get("artist_mbids")
+            art_mbids_clean = [
+                str(m).strip().lower()
+                for m in (art_mbids_raw if isinstance(art_mbids_raw, list) else [])
+                if m and str(m).strip().lower() not in MUSICBRAINZ_SPA_MBIDS
+            ]
+            art_mbid = art_mbids_clean[0] if art_mbids_clean else None
+            extra_art_mbids = tuple(art_mbids_clean[1:]) if len(art_mbids_clean) > 1 else ()
             by_user[uname].append(
                 InteractionEvent(
                     item_idx=int(item_idx),
@@ -1568,6 +1638,7 @@ def iter_listenbrainz_jsonl(
                     title=trk_name or (meta.title if meta is not None and meta.title else None),
                     rec_mbid=mbid or ((meta.rec_mbid or None) if meta is not None else None),
                     art_mbid=art_mbid or ((meta.art_mbid or None) if meta is not None else None),
+                    extra_art_mbids=extra_art_mbids,
                     track_id=(tid_raw or None) or ((meta.track_id or None) if meta is not None else None),
                     stem=(meta.stem or None) if meta is not None else None,
                 )
@@ -1636,7 +1707,11 @@ def _deterministic_user_seed(global_seed: int, source_name: str, user_key: str) 
 
 
 def _assign_user_split(global_seed: int, source_name: str, user_key: str, val_frac: float, test_frac: float) -> int:
-    digest = hashlib.sha256(f"split:{global_seed}:{source_name}:{user_key}".encode("utf-8")).digest()
+    # P1-7: Hash strictly on normalized user_key (not source_name) so the same user across
+    # ListenBrainz / Last.fm always lands in the same split with zero cross-source leakage.
+    del source_name
+    uk = normalize_text(user_key) or str(user_key).strip().lower()
+    digest = hashlib.sha256(f"split:{global_seed}:{uk}".encode("utf-8")).digest()
     u = int.from_bytes(digest[:8], "little") / float(1 << 64)
     if u < val_frac:
         return SPLIT_VAL
@@ -1656,7 +1731,8 @@ def _flush_shard(shard_dir: Path, buf: dict[str, list[Any]]) -> dict[str, Any]:
     np.save(shard_dir / "user_has_real_ts.npy", np.asarray(buf["user_has_real_ts"], dtype=np.uint8))
     np.save(shard_dir / "hist_item_idx.npy", np.asarray(buf["hist_item_idx"], dtype=np.int32))
     np.save(shard_dir / "hist_completion.npy", np.asarray(buf["hist_completion"], dtype=np.float16))
-    np.save(shard_dir / "hist_play_count.npy", np.asarray(buf["hist_play_count"], dtype=np.float16))
+    # P1-7: Store hist_play_count in float32 so heavy-user counts (>65504) never overflow to inf!
+    np.save(shard_dir / "hist_play_count.npy", np.asarray(buf["hist_play_count"], dtype=np.float32))
     np.save(shard_dir / "hist_recency_sec.npy", np.asarray(buf["hist_recency_sec"], dtype=np.float32))
     np.save(shard_dir / "hist_delta_prev_sec.npy", np.asarray(buf["hist_delta_prev_sec"], dtype=np.float32))
     np.save(shard_dir / "hist_session_boundary.npy", np.asarray(buf["hist_session_boundary"], dtype=np.uint8))
@@ -1806,6 +1882,11 @@ def pack_user_sequences(
                 track_id=ev.track_id,
                 stem=ev.stem,
             )
+            if not t_blocked and getattr(ev, "extra_art_mbids", ()):
+                for extra_mb in ev.extra_art_mbids:
+                    t_blocked, t_reason = blocklist.is_track_blocked(art_mbid=extra_mb)
+                    if t_blocked:
+                        break
             if t_blocked:
                 rejected_events[t_reason] += 1
                 continue
@@ -1852,7 +1933,11 @@ def pack_user_sequences(
             rejected_users["invalid_causal_cut"] += 1
             continue
 
-        # Assert strict causal temporal invariant: max(hist_ts) <= min(target_ts)
+        # Assert finite timestamps & strict causal temporal invariant: max(hist_ts) <= min(target_ts)
+        if not np.all(np.isfinite(timestamps)):
+            raise ZeroLeakagePackError(
+                f"Non-finite timestamp detected for user {rec.user_key}; refusing causal check bypass."
+            )
         if float(timestamps[cut - 1]) > float(timestamps[cut]):
             raise ZeroLeakagePackError(
                 f"Causal temporal violation for user {rec.user_key}: "

@@ -102,9 +102,45 @@ _PROTECTED_BANDS: frozenset[str] = frozenset({
     "tyler, the creator",
 })
 
-# Unambiguous collaboration delimiters (never splits unspaced slashes like AC/DC)
+# MusicBrainz Special Purpose Artist (SPA) MBIDs that MUST NEVER be used for
+# artist union-find or blocklist artist_mbid matching (Audit #4 P0-5).
+MUSICBRAINZ_SPA_MBIDS: frozenset[str] = frozenset({
+    "125ec42a-7229-4250-afc5-e057484327fe",  # [unknown]
+    "89ad4ac3-39f7-470e-963a-56509c546377",  # Various Artists
+    "f731ccc4-e22a-43af-a747-64213329e088",  # [anonymous]
+    "eec63d3c-3b81-4ad4-b1e4-7c147d4d2b61",  # [no artist]
+})
+
+# Known standalone acts starting with "the " that are NOT backing bands when
+# appearing after `&` / `and` (e.g. "Drake & The Weeknd").
+_KNOWN_STANDALONE_THE_ACTS: frozenset[str] = frozenset({
+    "the weeknd",
+    "the alchemist",
+    "the chainsmokers",
+    "the kid laroi",
+    "the notorious big",
+    "the notorious b.i.g.",
+    "the prodigy",
+    "the roots",
+    "the game",
+    "the cure",
+    "the killers",
+    "the strokes",
+    "the smiths",
+    "the 1975",
+    "the xx",
+    "the neighbourhood",
+    "the chemical brothers",
+    "the avalanches",
+    "the pharcyde",
+    "the dream",
+    "the-dream",
+})
+
+# Unambiguous collaboration delimiters (never splits unspaced slashes like AC/DC
+# or leading "X " in band names like "X Japan").
 _STRONG_ARTIST_SPLIT = re.compile(
-    r"\s*(?:;|×|\bx\b(?=\s)|\bvs\.?\b|\bfeat\.?\b|\bft\.?\b|\bfeaturing\b|\s+/\s+)\s*",
+    r"(?:\s*(?:;|×|\bvs\.?\b|\bfeat\.?\b|\bft\.?\b|\bfeaturing\b|\s+/\s+)\s*|(?<=\S)\s+\bx\b(?=\s)\s*)",
     re.I,
 )
 # Secondary split on `&`, `and`, or `,` when NOT a band epithet/backing-band pattern
@@ -181,6 +217,7 @@ def fold(s: str | None) -> str:
 
 def norm_artist(s: str | None) -> str:
     s = fold(s)
+    s = s.translate(_LATIN_EXTRA_FOLD)
     s = _DISCOGRAPHY_PREFIX.sub("", s)
     s = _TOPIC.sub("", s)
     s = _PAREN_WITH.sub("", s)
@@ -239,15 +276,26 @@ def split_artists(s: str | None) -> list[str]:
         c_ws = _normalize_whitespace(chunk)
         if not c_ws:
             continue
-        # Protect known atomic band names, "X & the Y" backing bands, and "X, the Y" monikers
-        if c_ws in _PROTECTED_BANDS or _BACKING_BAND_RE.match(c_ws) or _EPITHET_THE_RE.match(c_ws):
+        # Protect known atomic band names, "X & the Y" backing bands (unless RHS is a
+        # known standalone "the ..." act like "Drake & The Weeknd"), and "X, the Y" monikers.
+        is_backing_band = bool(_BACKING_BAND_RE.match(c_ws))
+        if is_backing_band:
+            rhs_m = re.search(r"\s+(?:&|and)\s+(the\s+.+)$", c_ws, flags=re.I)
+            if rhs_m and _normalize_whitespace(rhs_m.group(1)).lower() in _KNOWN_STANDALONE_THE_ACTS:
+                is_backing_band = False
+        if c_ws in _PROTECTED_BANDS or is_backing_band or _EPITHET_THE_RE.match(c_ws):
             na = norm_artist(c_ws)
             if na and na not in seen:
                 seen.add(na)
                 out.append(na)
             continue
         # Handle "& the ..." inside a compound string cleanly by not splitting `&` before `the`
-        sub_parts = re.split(r"\s*(?:&(?!\s+the\b)|\band\b(?!\s+the\b)|,(?!\s+the\b))\s*", c_ws, flags=re.I)
+        # unless the RHS is a known standalone "the ..." act.
+        rhs_m2 = re.search(r"\s+(?:&|and)\s+(the\s+.+)$", c_ws, flags=re.I)
+        if rhs_m2 and _normalize_whitespace(rhs_m2.group(1)).lower() in _KNOWN_STANDALONE_THE_ACTS:
+            sub_parts = re.split(r"\s*(?:&|\band\b|,(?!\s+the\b))\s*", c_ws, flags=re.I)
+        else:
+            sub_parts = re.split(r"\s*(?:&(?!\s+the\b)|\band\b(?!\s+the\b)|,(?!\s+the\b))\s*", c_ws, flags=re.I)
         for sp in sub_parts:
             na = norm_artist(sp)
             if na and na not in seen:
