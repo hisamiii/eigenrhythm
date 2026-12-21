@@ -30,6 +30,54 @@ from eigenrhythm.encoder_v3.config import (
 )
 
 
+MIX_DB_DYNAMICS_INDEX: int = 8  # Feature contract: dynamics[:, 8] == mix_db
+
+
+def mask_mix_db_from_dynamics(dyn: torch.Tensor, *, mix_db_index: int = MIX_DB_DYNAMICS_INDEX) -> torch.Tensor:
+    """Zero out `dynamics[..., 8]` (`mix_db`) before downstream aspect/AggNet/HSTU consumption (P0-8 loudness invariance)."""
+    if dyn.shape[-1] <= int(mix_db_index):
+        return dyn
+    mask = torch.ones((dyn.shape[-1],), device=dyn.device, dtype=dyn.dtype)
+    mask[int(mix_db_index)] = 0.0
+    view_shape = (1,) * (dyn.ndim - 1) + (dyn.shape[-1],)
+    return dyn * mask.view(view_shape)
+
+
+def compute_relative_window_positions(window_mask: torch.Tensor) -> torch.Tensor:
+    """Compute relative positions `(cumsum(wm) - 0.5) / valid_cnt` strictly within valid windows (P0-2).
+
+    Guarantees any contiguous `W=2` crop gets exact `[0.25, 0.75]` regardless of start offset,
+    matching 30s eval (`[True, True, False, ...]`) with zero position shift.
+    """
+    wm = window_mask.to(dtype=torch.bool)
+    valid_cnt = wm.float().sum(dim=-1, keepdim=True).clamp_min(1.0)
+    rank_in_valid = torch.cumsum(wm.float(), dim=-1)
+    rp = ((rank_in_valid - 0.5) / valid_cnt).clamp(0.0, 1.0)
+    return torch.where(wm, rp, torch.zeros_like(rp))
+
+
+# Staggered domain-prior initial tap logits over (early, mid, upper, top) layers (P0-4 anti-collapse)
+_ASPECT_TAP_PRIORS_4: dict[str, tuple[float, float, float, float]] = {
+    "v_timbre_inst": (1.2, 0.6, -0.4, -0.8),
+    "v_rhythm_groove": (1.0, 0.8, -0.3, -0.7),
+    "v_vocal_lyric": (0.2, 1.0, 0.6, -0.4),
+    "v_harmony_melody": (0.4, 1.0, 0.5, -0.5),
+    "v_production_era": (0.8, 0.4, 0.2, -0.4),
+    "v_section_arc": (-0.4, 0.3, 1.0, 0.6),
+    "v_semantic_mood": (-0.8, -0.2, 0.8, 1.2),
+    "v_taste_direct": (-1.0, -0.4, 0.6, 1.4),
+}
+
+
+def _build_tap_init_logits(name: str, n_taps: int) -> torch.Tensor:
+    prior = torch.tensor(_ASPECT_TAP_PRIORS_4.get(name, (0.0, 0.0, 0.0, 0.0)), dtype=torch.float32)
+    if int(n_taps) == 4:
+        return prior
+    return torch.nn.functional.interpolate(
+        prior.view(1, 1, 4), size=int(n_taps), mode="linear", align_corners=True
+    ).view(int(n_taps))
+
+
 def _safe_l2_normalize(x: torch.Tensor, dim: int = -1, eps: float = 1e-6) -> torch.Tensor:
     """FP32-safe unit-sphere normalization that returns exact zero on near-zero vectors."""
     xf = x.float()
@@ -79,7 +127,8 @@ class _SingleAspectTapAdapter(nn.Module):
         d_aspect: int,
         ffn_dim: int,
         *,
-        res_gate_init: float = 1e-4,
+        res_gate_init: float = 0.05,
+        tap_init_logits: torch.Tensor | None = None,
         identity_seed: bool = False,
         dropout: float = 0.0,
     ):
@@ -90,8 +139,13 @@ class _SingleAspectTapAdapter(nn.Module):
         self.d_aspect = int(d_aspect)
         self.identity_seed = bool(identity_seed)
 
-        # Learned softmax over tapped trunk layers (e.g. layers[4, 7, 10, 11])
-        self.tap_logits = nn.Parameter(torch.zeros(self.n_taps, dtype=torch.float32))
+        # Learned softmax over tapped trunk layers (P0-4: staggered per-aspect priors!)
+        init_tl = (
+            tap_init_logits.detach().clone().to(dtype=torch.float32)
+            if tap_init_logits is not None
+            else torch.zeros(self.n_taps, dtype=torch.float32)
+        )
+        self.tap_logits = nn.Parameter(init_tl)
         self.tap_norm = RMSNorm(self.d_model)
         self.pool_scorer = nn.Linear(self.d_model, 1)
 
@@ -105,11 +159,14 @@ class _SingleAspectTapAdapter(nn.Module):
         if self.identity_seed and self.seed_dim >= self.d_aspect:
             self.seed_proj: nn.Module | None = None
         else:
+            proj_lin = nn.Linear(self.seed_dim, self.d_aspect, bias=False)
+            # P0-4: Orthogonal projection preserves #622b view geometry without shrinking seed norms
+            nn.init.orthogonal_(proj_lin.weight)
             self.seed_proj = nn.Sequential(
                 RMSNorm(self.seed_dim),
-                nn.Linear(self.seed_dim, self.d_aspect, bias=False),
+                proj_lin,
             )
-        # Learnable residual gate (near-zero init: preserves #622b seed at step-0 while keeping step-0 grads live)
+        # Learnable residual gate (P0-4: 0.05 init avoids bf16 1e-4 starvation!)
         self.res_gate = nn.Parameter(torch.full((self.d_aspect,), float(res_gate_init), dtype=torch.float32))
 
     def forward(self, tapped_layers: torch.Tensor, seed_vec: torch.Tensor) -> torch.Tensor:
@@ -171,6 +228,7 @@ class AspectTapAdapterBank(nn.Module):
                 d_aspect=c.d_aspect,
                 ffn_dim=c.aspect_ffn_dim,
                 res_gate_init=c.aspect_res_gate_init,
+                tap_init_logits=_build_tap_init_logits(name, n_taps),
                 identity_seed=(name == "v_taste_direct"),
                 dropout=c.dropout,
             )
@@ -197,7 +255,7 @@ class AspectTapAdapterBank(nn.Module):
         drums_m, bass_m, other_m, vocal_m = stems[:, 0], stems[:, 1], stems[:, 2], stems[:, 3]
         mix_std = torch.sqrt(sc[:, 0].float().var(dim=1, unbiased=False).clamp_min(0.0) + 1e-6).to(dtype=sc.dtype)
 
-        dyn = chunk_out["dynamics_16"]
+        dyn = mask_mix_db_from_dynamics(chunk_out["dynamics_16"])  # P0-8: zero dynamics[:, 8] (mix_db) before v_rhythm_groove!
         traj = chunk_out["trajectory"]
         mulan = chunk_out["mulan_emb"]
         clap2 = chunk_out["clap2_emb"]
@@ -336,14 +394,14 @@ class SongStructureAggNet(nn.Module):
         ])
         self.out_norm = RMSNorm(self.d_agg)
 
-        # Section-asymmetry weighting scorer (zero-init => uniform mean over valid windows at step-0)
+        # Section-asymmetry weighting scorer (P0-4: small normal init so asym_scorer[1] gets live step-0 grad!)
         self.asym_scorer = nn.Sequential(
             RMSNorm(self.d_agg),
             nn.Linear(self.d_agg, self.d_agg // 4),
             nn.SiLU(),
             nn.Linear(self.d_agg // 4, 1),
         )
-        nn.init.zeros_(self.asym_scorer[-1].weight)
+        nn.init.normal_(self.asym_scorer[-1].weight, mean=0.0, std=1e-2)
         nn.init.zeros_(self.asym_scorer[-1].bias)
 
         # Residual structural delta onto weighted chunk aspects
@@ -388,25 +446,26 @@ class SongStructureAggNet(nn.Module):
         cd = torch.where(wm[:, :, None], chunk_dynamics, torch.zeros_like(chunk_dynamics))
         cd = torch.nan_to_num(cd, nan=0.0, posinf=0.0, neginf=0.0)
         ca = torch.nan_to_num(ca, nan=0.0, posinf=0.0, neginf=0.0)
+        # P0-8: mask dynamics[:, 8] (mix_db) before feeding AggNet so +6 dB gain gives exact cos=1.0000 invariance
+        cd_nomix = mask_mix_db_from_dynamics(cd)
 
+        valid_cnt_1d = wm.float().sum(dim=-1)  # (B,)
         if rel_pos is None:
-            # Default uniform chronological relative positions over valid window count
-            idx_f = torch.arange(S, device=device, dtype=torch.float32).unsqueeze(0).expand(B, S)
-            valid_cnt = wm.float().sum(dim=-1, keepdim=True).clamp_min(1.0)
-            rp = ((idx_f + 0.5) / valid_cnt).clamp(0.0, 1.0)
+            # P0-2: relative position strictly within valid windows => any W=2 crop gets exact [0.25, 0.75]!
+            rp = compute_relative_window_positions(wm)
         else:
             rp = torch.where(wm, rel_pos.to(device=device, dtype=torch.float32), torch.zeros((B, S), device=device))
             rp = torch.nan_to_num(rp, nan=0.0, posinf=1.0, neginf=0.0).clamp(0.0, 1.0)
 
         if duration_sec is None:
-            dur = wm.float().sum(dim=-1).clamp_min(1.0) * 15.0  # (B,)
+            dur = valid_cnt_1d.clamp_min(1.0) * 15.0  # (B,)
         else:
             dur = torch.nan_to_num(
                 duration_sec.to(device=device, dtype=torch.float32), nan=30.0, posinf=600.0, neginf=15.0
             ).clamp(1.0, 3600.0)
 
-        # Build window tokens
-        flat_in = torch.cat([ca.reshape(B, S, M * Da), cd * (1.0 / math.sqrt(512.0))], dim=-1)
+        # Build window tokens (using mix_db-masked dynamics!)
+        flat_in = torch.cat([ca.reshape(B, S, M * Da), cd_nomix * (1.0 / math.sqrt(512.0))], dim=-1)
         h = self.in_proj(self.in_norm(flat_in))
 
         # Relative song position features (7-d: rp, sin/cos 1pi, 2pi, 4pi)
@@ -421,7 +480,10 @@ class SongStructureAggNet(nn.Module):
             [torch.log1p(dur / 60.0), (dur / 240.0).clamp(0.0, 2.0)],
             dim=-1,
         ).to(dtype=dtype)
-        h = h + self.pos_mlp(pos_feats) + self.dur_mlp(dur_feats).unsqueeze(1)
+        # P0-2: Zero out dur_mlp whenever valid window count <= preview_crop_windows (W<=2)
+        # so AggNet cannot branch on clip length between 30s preview eval and W=2 crops!
+        use_dur = (valid_cnt_1d > float(self.cfg.preview_crop_windows)).to(dtype=dtype)[:, None, None]
+        h = h + self.pos_mlp(pos_feats) + use_dur * self.dur_mlp(dur_feats).unsqueeze(1)
         h = h.masked_fill(~wm.unsqueeze(-1), 0.0)
 
         for blk in self.blocks:
@@ -468,7 +530,7 @@ class SongStructureAggNet(nn.Module):
         arc_tokens = _safe_l2_normalize(self.arc_out_proj(arc_ctx), dim=-1)
         arc_tokens = torch.where(has_any[:, None, None], arc_tokens, torch.zeros_like(arc_tokens))
 
-        # Song-level dynamics (masked mean; preserves dynamics[:, 8] == mix_db)
+        # Song-level dynamics (masked mean; preserves dynamics[:, 8] == mix_db for telemetry)
         song_dyn = (cd.float() * w_norm[:, :, None]).sum(dim=1).to(dtype=dtype)
 
         return {
@@ -476,6 +538,7 @@ class SongStructureAggNet(nn.Module):
             "arc_tokens": arc_tokens,
             "window_weights": w_norm.to(dtype=dtype),
             "dynamics_16": song_dyn,
+            "rel_pos": rp.to(dtype=dtype),
             "agg_hidden": h,
         }
 
@@ -644,6 +707,8 @@ class EncoderV3ChunkAggNet(nn.Module):
                 for ad in self.aspect_bank.adapters.values():
                     ad.res_gate.zero_()
                 self.agg_net.agg_gate.zero_()
+                self.agg_net.asym_scorer[-1].weight.zero_()
+                self.agg_net.asym_scorer[-1].bias.zero_()
                 for blk in self.agg_net.blocks:
                     blk.ls_attn.zero_()
                     blk.ls_ff.zero_()
@@ -713,14 +778,22 @@ class EncoderV3ChunkAggNet(nn.Module):
         include_cf: bool = True,
         zero_taste_direct: bool = False,
         return_teacher_preds: bool = False,
+        packed_window_cap: int | None = None,
     ) -> dict[str, torch.Tensor]:
-        """Static-shape multi-window song forward `(B, S, 240, T_frames)` -> song-level `EncoderV3` outputs."""
+        """Static-shape multi-window song forward `(B, S, 240, T_frames)` -> song-level `EncoderV3` outputs.
+
+        When `packed_window_cap` (`W_total < B * S`) is set (P0-8), statically packs active valid
+        windows via `torch.topk` into a fixed `(W_total, ...)` buffer (ZERO `.nonzero()`, 100% static
+        XLA shapes!) before running the `235M` chunk trunk, and scatters back to `(B, S, ...)` via
+        `index_add` so padded/cropped-out zero slots consume ZERO trunk FLOPs!
+        """
         if window_feats.ndim != 4:
             raise ValueError(
                 f"window_feats must have shape (B, S, 240, T_frames), got {tuple(window_feats.shape)}"
             )
         B, S, C, Tf = window_feats.shape
-        wm = window_mask.to(device=window_feats.device, dtype=torch.bool)
+        device = window_feats.device
+        wm = window_mask.to(device=device, dtype=torch.bool)
         if tuple(wm.shape) != (B, S):
             raise ValueError(f"window_mask shape {tuple(wm.shape)} != {(B, S)}")
 
@@ -729,14 +802,49 @@ class EncoderV3ChunkAggNet(nn.Module):
         wa_mask = wm.view(B, S, *([1] * (window_aux_stats.ndim - 2)))
         wa_clean = torch.where(wa_mask, window_aux_stats, torch.zeros_like(window_aux_stats))
 
-        flat_feats = wf_clean.reshape(B * S, C, Tf)
-        flat_aux = wa_clean.reshape(B * S, *window_aux_stats.shape[2:])
-        chunk_out = self.forward_chunk(
-            flat_feats,
-            flat_aux,
-            include_cf=include_cf,
-            zero_taste_direct=zero_taste_direct,
-        )
+        N_flat = B * S
+        flat_feats = wf_clean.reshape(N_flat, C, Tf)
+        flat_aux = wa_clean.reshape(N_flat, *window_aux_stats.shape[2:])
+
+        use_packed = (packed_window_cap is not None) and (0 < int(packed_window_cap) < N_flat)
+        if use_packed:
+            W_cap = int(packed_window_cap)  # type: ignore[arg-type]
+            flat_wm = wm.reshape(N_flat)
+            pos_f = torch.arange(N_flat, device=device, dtype=torch.float32)
+            # Valid windows strictly precede invalid windows in deterministic chronological order
+            priority = flat_wm.float() * 2.0 - (pos_f / float(max(N_flat, 1)))
+            sel_idx = torch.topk(priority, k=W_cap, dim=0, largest=True, sorted=True).indices  # (W_cap,)
+            sel_valid = flat_wm[sel_idx]  # (W_cap,) bool
+
+            p_feats = torch.where(sel_valid[:, None, None], flat_feats[sel_idx], flat_feats.new_zeros((W_cap, C, Tf)))
+            p_aux_mask = sel_valid.view(W_cap, *([1] * (flat_aux.ndim - 1)))
+            p_aux = torch.where(p_aux_mask, flat_aux[sel_idx], flat_aux.new_zeros((W_cap, *flat_aux.shape[1:])))
+
+            packed_out = self.forward_chunk(
+                p_feats,
+                p_aux,
+                include_cf=include_cf,
+                zero_taste_direct=zero_taste_direct,
+            )
+
+            def _scatter_flat(t_packed: torch.Tensor) -> torch.Tensor:
+                m_p = sel_valid.view(W_cap, *([1] * (t_packed.ndim - 1)))
+                t_clean = torch.where(m_p, t_packed, torch.zeros_like(t_packed))
+                out_flat = t_packed.new_zeros((N_flat, *t_packed.shape[1:]))
+                return out_flat.index_add(0, sel_idx, t_clean)
+
+            chunk_out = {k: _scatter_flat(v) for k, v in packed_out.items()}
+            wm_eff_flat = torch.zeros((N_flat,), device=device, dtype=torch.bool)
+            wm_eff_flat = wm_eff_flat.scatter(0, sel_idx, sel_valid)
+            wm_eff = wm_eff_flat.reshape(B, S)
+        else:
+            chunk_out = self.forward_chunk(
+                flat_feats,
+                flat_aux,
+                include_cf=include_cf,
+                zero_taste_direct=zero_taste_direct,
+            )
+            wm_eff = wm
 
         chunk_aspects = chunk_out["chunk_aspects"].reshape(B, S, self.cfg.n_aspects, self.cfg.d_aspect)
         chunk_dyn = chunk_out["dynamics_16"].reshape(B, S, self.cfg.dynamics_dim)
@@ -744,7 +852,7 @@ class EncoderV3ChunkAggNet(nn.Module):
         agg = self.agg_net(
             chunk_aspects,
             chunk_dyn,
-            wm,
+            wm_eff,
             rel_pos=rel_pos,
             duration_sec=duration_sec,
             zero_taste_direct=(bool(zero_taste_direct) or not bool(include_cf)),
@@ -766,6 +874,7 @@ class EncoderV3ChunkAggNet(nn.Module):
             "arc_tokens": agg["arc_tokens"],
             "dynamics_16": agg["dynamics_16"],
             "window_weights": agg["window_weights"],
+            "rel_pos": agg["rel_pos"],
             "chunk_aspects": chunk_aspects,
             "mulan_emb": _pool_vec(chunk_out["mulan_emb"], norm=True),
             "clap2_emb": _pool_vec(chunk_out["clap2_emb"], norm=True),

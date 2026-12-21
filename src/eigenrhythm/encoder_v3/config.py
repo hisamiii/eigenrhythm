@@ -103,7 +103,7 @@ class EncoderV3Config:
     n_aspects: int = 8
     d_aspect: int = 256
     aspect_ffn_dim: int = 512
-    aspect_res_gate_init: float = 1e-4  # near-zero init: step-0 ~ #622b parity + live step-0 grads
+    aspect_res_gate_init: float = 0.05  # P0-4: above bf16 rounding floor (no 1e-4 starvation!)
 
     # Level-2 SongStructureAggNet over static S_max=6 chronological 15s windows
     max_windows: int = 6
@@ -113,8 +113,8 @@ class EncoderV3Config:
     agg_ffn_dim: int = 1024
     agg_dropout: float = 0.0
     n_arc_tokens: int = 4
-    agg_layer_scale_init: float = 1e-4  # near-zero LayerScale: step-0 ~ identity + live grads
-    agg_res_gate_init: float = 1e-4
+    agg_layer_scale_init: float = 0.08  # P0-4: live bf16 gradients at step-0
+    agg_res_gate_init: float = 0.05     # P0-4: live bf16 gradients at step-0
 
     # Default lean preview-to-full parity (variable-W crop dropout, 0 extra forward pass)
     preview_crop_prob: float = 0.50
@@ -241,17 +241,17 @@ class EncoderV3Config:
 
     @classmethod
     def from_622b_warmstart(cls, **overrides: Any) -> EncoderV3Config:
-        """Primary `#622b` warm-start preset: step-0 identity trunk LayerScale (`1.0`), `pool_cf T=3.0`."""
+        """Primary `#622b` warm-start preset: zero-mutation trunk (`diff_lambda_bounds=None`, `ls=1.0`), `pool_cf T=3.0`."""
         params: dict[str, Any] = dict(
             cross_attn_qk_norm=False,  # matches #622b cross-attention weights exactly at step-0
-            diff_lambda_bounds=(0.05, 0.95),
-            layer_scale_init=1.0,  # identity scale at step-0 so #622b forward matches cleanly
+            diff_lambda_bounds=None,   # P0-3: #622b trained with diff_lambda_bounds=None; avoid 12L affine mutation!
+            layer_scale_init=1.0,      # identity scale at step-0 so #622b forward matches cleanly
             drop_path_rate=0.0,
             pool_cf_temperature=3.0,
-            drop_ratio=0.0,  # full unmasked sequence during warm-started end-to-end training
-            aspect_res_gate_init=1e-4,
-            agg_layer_scale_init=1e-4,
-            agg_res_gate_init=1e-4,
+            drop_ratio=0.0,            # full unmasked sequence during warm-started end-to-end training
+            aspect_res_gate_init=0.05, # P0-4: non-starving bf16 gate init
+            agg_layer_scale_init=0.08,
+            agg_res_gate_init=0.05,
         )
         params.update(overrides)
         return cls(**params)

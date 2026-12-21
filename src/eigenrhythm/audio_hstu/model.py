@@ -27,13 +27,14 @@ import torch.nn.functional as F
 from torch import nn
 
 from eigenrhythm.audio_hstu.config import (
-    ENGAGEMENT_TIER_ONE_AND_DONE,
+    ENGAGEMENT_TIER_EXPLORATORY,
     ENGAGEMENT_TIER_PAD,
     ENGAGEMENT_TIER_SKIP,
     AudioHSTUConfig,
 )
 from eigenrhythm.encoder_v1.model import RMSNorm, SwiGLUConformerFFN, _build_rope_cache
 from eigenrhythm.encoder_v2.backbone import apply_rope_indexed
+from eigenrhythm.encoder_v3.model import mask_mix_db_from_dynamics
 
 
 def _safe_l2_normalize(x: torch.Tensor, dim: int = -1, eps: float = 1e-6) -> torch.Tensor:
@@ -178,31 +179,80 @@ def compute_static_top5_csls_hubness(
     *,
     k: int = 5,
     aspect_weights: torch.Tensor | None = None,
+    cand_mask: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Static-shape XLA-safe `top5_csls` hubness `r_top5` over a candidate pool.
 
-    Accepts shared catalog `(C, 8, Da)` -> `(C,)` OR per-user pool `(B, C, 8, Da)` -> `(B, C)`.
-    Uses pure matmul + masked diagonal + `torch.topk` with zero dynamic shapes.
+    Accepts shared catalog `(C, 8, Da)` -> `(C,)` (or `(B, C)` when 2D `cand_mask (B, C)` is
+    supplied) OR per-user pool `(B, C, 8, Da)` -> `(B, C)`.
+    Uses pure matmul + masked diagonal/invalid slots (`-inf`) + `torch.topk` with zero dynamic
+    shapes. Invalid slots have exact `0.0` output, `0.0` effect on valid `r_top5`, and `0.0`
+    gradient leakage even if invalid slots contain `NaN`/`Inf` or adversarial values.
     """
     if cand_aspects.ndim == 3:
         C, M, Da = cand_aspects.shape
+        device = cand_aspects.device
         x = cand_aspects.float()
+        if cand_mask is not None and cand_mask.ndim == 1:
+            vm1 = cand_mask.to(device=device, dtype=torch.bool)
+            x = torch.where(vm1[:, None, None], x, torch.zeros_like(x))
+        elif cand_mask is not None and cand_mask.ndim == 2:
+            vm_any = cand_mask.to(device=device, dtype=torch.bool).any(dim=0)
+            x = torch.where(vm_any[:, None, None], x, torch.zeros_like(x))
         if aspect_weights is not None:
             w = aspect_weights.float().view(1, M, 1)
             x = x * torch.sqrt(w.clamp_min(0.0))
         flat = _safe_l2_normalize(x.reshape(C, M * Da), dim=-1)
         if C <= 1:
+            if cand_mask is not None and cand_mask.ndim == 2:
+                return cand_aspects.new_zeros((int(cand_mask.shape[0]), C), dtype=torch.float32)
             return cand_aspects.new_zeros((C,), dtype=torch.float32)
         k_eff = min(int(k), C - 1)
         sim = flat @ flat.T  # (C, C)
-        eye = torch.eye(C, device=cand_aspects.device, dtype=torch.bool)
-        sim = sim.masked_fill(eye, -2.0)
+        eye = torch.eye(C, device=device, dtype=torch.bool)
+        if cand_mask is not None and cand_mask.ndim == 2:
+            B = int(cand_mask.shape[0])
+            vm2 = cand_mask.to(device=device, dtype=torch.bool)  # (B, C)
+            sim_b = sim.unsqueeze(0).expand(B, C, C)
+            invalid_k = eye.unsqueeze(0) | (~vm2.unsqueeze(1))
+            sim_b = sim_b.masked_fill(invalid_k, float("-inf"))
+            top_vals = torch.topk(sim_b, k=k_eff, dim=-1, largest=True).values
+            top_valid = torch.isfinite(top_vals)
+            safe_top = torch.where(top_valid, top_vals, torch.zeros_like(top_vals))
+            denom = top_valid.float().sum(dim=-1).clamp_min(1.0)
+            r_b = safe_top.sum(dim=-1) / denom
+            return torch.where(vm2, r_b, torch.zeros_like(r_b))
+
+        if cand_mask is not None:
+            if cand_mask.ndim != 1 or int(cand_mask.shape[0]) != C:
+                raise ValueError(f"Expected 1D/2D cand_mask matching C={C}, got shape {tuple(cand_mask.shape)}")
+            vm1 = cand_mask.to(device=device, dtype=torch.bool)
+            invalid_k = eye | (~vm1.unsqueeze(0))
+            sim = sim.masked_fill(invalid_k, float("-inf"))
+            top_vals = torch.topk(sim, k=k_eff, dim=-1, largest=True).values
+            top_valid = torch.isfinite(top_vals)
+            safe_top = torch.where(top_valid, top_vals, torch.zeros_like(top_vals))
+            denom = top_valid.float().sum(dim=-1).clamp_min(1.0)
+            r = safe_top.sum(dim=-1) / denom
+            return torch.where(vm1, r, torch.zeros_like(r))
+
+        sim = sim.masked_fill(eye, float("-inf"))
         top_vals = torch.topk(sim, k=k_eff, dim=-1, largest=True).values
         return top_vals.mean(dim=-1)
 
     if cand_aspects.ndim == 4:
         B, C, M, Da = cand_aspects.shape
+        device = cand_aspects.device
         x = cand_aspects.float()
+        vm: torch.Tensor | None = None
+        if cand_mask is not None:
+            if cand_mask.ndim == 1 and int(cand_mask.shape[0]) == C:
+                vm = cand_mask.to(device=device, dtype=torch.bool).unsqueeze(0).expand(B, C)
+            elif cand_mask.ndim == 2 and tuple(cand_mask.shape) == (B, C):
+                vm = cand_mask.to(device=device, dtype=torch.bool)
+            else:
+                raise ValueError(f"Expected cand_mask of shape ({B}, {C}) or ({C},), got {tuple(cand_mask.shape)}")
+            x = torch.where(vm[:, :, None, None], x, torch.zeros_like(x))
         if aspect_weights is not None:
             w = aspect_weights.float()
             if w.ndim == 1:
@@ -215,8 +265,17 @@ def compute_static_top5_csls_hubness(
             return cand_aspects.new_zeros((B, C), dtype=torch.float32)
         k_eff = min(int(k), C - 1)
         sim = torch.bmm(flat, flat.transpose(1, 2))  # (B, C, C)
-        eye = torch.eye(C, device=cand_aspects.device, dtype=torch.bool).unsqueeze(0)
-        sim = sim.masked_fill(eye, -2.0)
+        eye = torch.eye(C, device=device, dtype=torch.bool).unsqueeze(0)
+        if vm is not None:
+            invalid_k = eye | (~vm.unsqueeze(1))
+            sim = sim.masked_fill(invalid_k, float("-inf"))
+            top_vals = torch.topk(sim, k=k_eff, dim=-1, largest=True).values
+            top_valid = torch.isfinite(top_vals)
+            safe_top = torch.where(top_valid, top_vals, torch.zeros_like(top_vals))
+            denom = top_valid.float().sum(dim=-1).clamp_min(1.0)
+            r = safe_top.sum(dim=-1) / denom
+            return torch.where(vm, r, torch.zeros_like(r))
+        sim = sim.masked_fill(eye, float("-inf"))
         top_vals = torch.topk(sim, k=k_eff, dim=-1, largest=True).values
         return top_vals.mean(dim=-1)
 
@@ -249,7 +308,10 @@ class HSTUBlock(nn.Module):
         self.uvqk = nn.Linear(self.d_model, 4 * self.d_model, bias=False)
         self.q_norm = RMSNorm(self.head_dim)
         self.k_norm = RMSNorm(self.head_dim)
-        self.attn_norm = RMSNorm(self.d_model)
+        # P0-7: Per-head RMSNorm(head_dim) (Zhai et al. HSTU) + learned per-head QK scale
+        # prevents fast session heads from being attenuated 3.4x vs medium heads!
+        self.attn_norm = RMSNorm(self.head_dim)
+        self.raw_qk_scale = nn.Parameter(torch.full((self.n_heads,), _inv_softplus(1.0), dtype=torch.float32))
         self.out_proj = nn.Linear(self.d_model, self.d_model, bias=False)
         self.drop = nn.Dropout(float(dropout))
         self.ls = nn.Parameter(torch.full((self.d_model,), float(layer_scale_init)))
@@ -300,6 +362,7 @@ class HSTUBlock(nn.Module):
         time_decay = F.softplus(self.raw_time_decay.float()).view(1, H, 1, 1)
         pos_decay = F.softplus(self.rel_pos_decay.float()).view(1, H, 1, 1)
         sess_b = self.same_session_bias.float().view(1, H, 1, 1)
+        qk_s = F.softplus(self.raw_qk_scale.float()).view(1, H, 1, 1)
         rel_bias = (
             -time_decay * log_dt_ij.unsqueeze(1)
             - pos_decay * torch.log1p(dist_ij).view(1, 1, L, L)
@@ -310,20 +373,54 @@ class HSTUBlock(nn.Module):
         causal_tri = torch.tril(torch.ones((L, L), device=device, dtype=torch.bool))  # (L, L)
         eye = torch.eye(L, device=device, dtype=torch.bool).unsqueeze(0)
         allow = (causal_tri.unsqueeze(0) & valid_mask.unsqueeze(1)) | eye  # (B, L, L)
-        # Strictly zero-out non-causal/invalid entries AFTER pointwise SiLU (true HSTU normalization)
-        scores = torch.matmul(q.float() * self.scale, k.float().transpose(-2, -1)) + rel_bias
-        # Clamp scores mildly before SiLU for numerical stability in long sequences
+        # P0-7: Non-negative softplus (eliminates SiLU negative valley!) normalized by active decayed
+        # attention mass per head (eliminates 1/L fast-head crush at L=256!)
+        scores = qk_s * torch.matmul(q.float() * self.scale, k.float().transpose(-2, -1)) + rel_bias
         scores = scores.clamp(-20.0, 20.0)
-        attn_unnorm = F.silu(scores) * allow.unsqueeze(1).float()
-        denom = allow.float().sum(dim=-1, keepdim=True).clamp_min(1.0).unsqueeze(1)  # (B, 1, L, 1)
-        attn = (attn_unnorm / denom).to(dtype=dtype)
+        attn_pos = F.softplus(scores) * allow.unsqueeze(1).float()
+        active_mass = attn_pos.sum(dim=-1, keepdim=True).clamp_min(1e-4)  # (B, H, L, 1)
+        attn = (attn_pos / active_mass).to(dtype=dtype)
         attn = self.drop(attn)
 
-        agg = torch.matmul(attn, v).transpose(1, 2).reshape(B, L, D)
-        gated = self.attn_norm(agg) * u
+        # Per-head RMSNorm(head_dim) before concatenating heads & gating by u
+        agg_h = torch.matmul(attn, v).transpose(1, 2)  # (B, L, H, Dh)
+        agg = self.attn_norm(agg_h).reshape(B, L, D)
+        gated = agg * u
         out = self.out_proj(gated)
         y = x + self.ls.to(dtype=out.dtype) * out
         return y.masked_fill(~valid_mask.unsqueeze(-1), 0.0)
+
+
+class _ProtoSelfAttnBlock(nn.Module):
+    """P1: Lightweight QK-Norm Multi-Head Self-Attention block coordinating the `K_u=24` prototypes."""
+
+    def __init__(self, d_model: int, n_heads: int, *, dropout: float = 0.0, layer_scale_init: float = 0.1):
+        super().__init__()
+        self.d_model = int(d_model)
+        self.n_heads = int(n_heads)
+        self.head_dim = self.d_model // self.n_heads
+        self.scale = 1.0 / math.sqrt(float(self.head_dim))
+
+        self.in_norm = RMSNorm(self.d_model)
+        self.qkv = nn.Linear(self.d_model, 3 * self.d_model, bias=False)
+        self.q_norm = RMSNorm(self.head_dim)
+        self.k_norm = RMSNorm(self.head_dim)
+        self.out_proj = nn.Linear(self.d_model, self.d_model, bias=False)
+        self.drop = nn.Dropout(float(dropout))
+        self.ls = nn.Parameter(torch.full((self.d_model,), float(layer_scale_init)))
+
+    def forward(self, q_in: torch.Tensor) -> torch.Tensor:
+        B, K, D = q_in.shape
+        H, Dh = self.n_heads, self.head_dim
+        h = self.in_norm(q_in)
+        q, k, v = self.qkv(h).chunk(3, dim=-1)
+        q = self.q_norm(q.reshape(B, K, H, Dh)).transpose(1, 2)
+        k = self.k_norm(k.reshape(B, K, H, Dh)).transpose(1, 2)
+        v = v.reshape(B, K, H, Dh).transpose(1, 2)
+        scores = torch.matmul(q.float() * self.scale, k.float().transpose(-2, -1))
+        attn = self.drop(torch.softmax(scores, dim=-1).to(dtype=v.dtype))
+        out = self.out_proj(torch.matmul(attn, v).transpose(1, 2).reshape(B, K, D))
+        return q_in + self.ls.to(dtype=out.dtype) * out
 
 
 class _CrossAttnBlock(nn.Module):
@@ -523,19 +620,21 @@ class AspectSkipVetoHead(nn.Module):
         *,
         is_skip_proxy: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Cross-attend negative prototypes over Tier `-2` (skip) and Tier `-1` (one-and-done) events."""
+        """Cross-attend negative prototypes STRICTLY over Tier `-2` (explicit hate + causal skip proxy).
+
+        P0-6: Tier `-1` (one-and-done, 48.5% of history) is explicitly EXCLUDED from `SkipVetoHead`
+        and handled strictly as a soft negative margin (`oad_margin_weight=0.18`) in `AudioHSTULoss`!
+        """
         B, L, M, Da = hist_aspects.shape
         device = hist_ctx.device
         dtype = hist_ctx.dtype
         hm = hist_mask.to(device=device, dtype=torch.bool)
         tier_l = tier.to(device=device, dtype=torch.long)
 
-        # Tier -2 (hard skip, severity 1.0) and Tier -1 (one-and-done, severity 0.5)
+        # P0-6: Strictly Tier -2 (hard skip / explicit hate) ONLY; never Tier -1 (one-and-done)!
         is_hard_skip = hm & (tier_l == ENGAGEMENT_TIER_SKIP)
-        is_oad = hm & (tier_l == ENGAGEMENT_TIER_ONE_AND_DONE)
-        neg_mask = is_hard_skip | is_oad
+        neg_mask = is_hard_skip
         severity = torch.where(is_hard_skip, torch.ones((B, L), device=device), torch.zeros((B, L), device=device))
-        severity = torch.where(is_oad, torch.full((B, L), 0.5, device=device), severity)
 
         if is_skip_proxy is not None:
             # Strict ts[t+1] causality: mask unshifted skip proxy on the last valid event L_b - 1!
@@ -669,6 +768,16 @@ class AudioHSTUColBERT(nn.Module):
             )
             for _ in range(int(c.n_pos_cross_layers))
         ])
+        # P1: Lightweight prototype self-attention coordinating Q4 eclectic K_u=24 prototypes
+        self.pos_self_blocks = nn.ModuleList([
+            _ProtoSelfAttnBlock(
+                c.d_model,
+                c.n_heads,
+                dropout=c.dropout,
+                layer_scale_init=c.layer_scale_init,
+            )
+            for _ in range(int(c.n_pos_self_layers))
+        ])
         self.pos_out_norm = RMSNorm(c.d_model)
         self.pos_aspect_proj = nn.Linear(c.d_model, c.n_aspects * c.d_aspect, bias=False)
         self.arc_query_proj = nn.Linear(c.d_model, c.d_aspect, bias=False)
@@ -683,16 +792,46 @@ class AudioHSTUColBERT(nn.Module):
         nn.init.zeros_(self.aspect_gate_mlp[-1].weight)
         nn.init.zeros_(self.aspect_gate_mlp[-1].bias)
 
-        # 5. Aspect-Routed Skip/One-and-Done Veto Head
+        # 5. Aspect-Routed Skip Veto Head (strictly Tier -2 only!)
         self.skip_veto = AspectSkipVetoHead(c)
 
-        # 6. Bounded Calibrated Scoring Parameters (`top5_csls` alpha, arc bonus, logit_scale, temperature)
-        self.raw_csls_alpha = nn.Parameter(torch.tensor(_inv_softplus(c.csls_init_alpha), dtype=torch.float32))
+        # 6. Bounded Calibrated Scoring Parameters:
+        #   - P0-1: fixed non-trainable csls_alpha buffer (eval-only by default, zero cluster-repulsion grad!)
+        #   - P1: single bounded trainable logit_scale <= 32 + frozen temperature=1.0 buffer (post-hoc val calibration only!)
+        #   - P1: XLA-safe 0-d maxsim_temp buffer for smooth-to-sharp 0.12 -> 0.03 schedule (zero recompiles!)
+        self.register_buffer("csls_alpha_buf", torch.tensor(float(c.csls_init_alpha), dtype=torch.float32))
         self.arc_bonus_weight = nn.Parameter(torch.tensor(float(c.arc_bonus_init), dtype=torch.float32))
         self.raw_logit_scale = nn.Parameter(torch.tensor(math.log(float(c.init_logit_scale)), dtype=torch.float32))
-        self.raw_temperature = nn.Parameter(torch.tensor(math.log(float(c.init_temperature)), dtype=torch.float32))
+        self.register_buffer("temperature_buf", torch.tensor(float(c.init_temperature), dtype=torch.float32))
+        self.register_buffer("maxsim_temp_buf", torch.tensor(float(c.maxsim_temp), dtype=torch.float32))
 
         self.assert_no_item_id_tables()
+
+    def configure_item_projection_trainable(self, trainable: bool, *, reset_to_identity: bool = False) -> None:
+        """P0-5: freeze `item_aspect_proj = I` in joint co-train; unfreeze ONLY in `hstu_only`."""
+        if reset_to_identity:
+            with torch.no_grad():
+                M, Da, _ = self.item_aspect_proj.shape
+                eye = torch.eye(Da, device=self.item_aspect_proj.device, dtype=self.item_aspect_proj.dtype).unsqueeze(0).expand(M, Da, Da)
+                self.item_aspect_proj.copy_(eye)
+        self.item_aspect_proj.requires_grad_(bool(trainable))
+
+    def set_posthoc_temperature(self, temperature: float) -> None:
+        """P1: Set post-hoc validation calibration temperature (frozen to 1.0 during training)."""
+        t_val = max(float(self.cfg.min_temperature), min(float(self.cfg.max_temperature), float(temperature)))
+        with torch.no_grad():
+            self.temperature_buf.fill_(t_val)
+
+    def set_csls_alpha(self, alpha: float) -> None:
+        """Set post-hoc/eval `top5_csls` anti-hubness strength `alpha` in `[0, max_csls_alpha]`."""
+        a_val = max(0.0, min(float(self.cfg.max_csls_alpha), float(alpha)))
+        with torch.no_grad():
+            self.csls_alpha_buf.fill_(a_val)
+
+    def set_maxsim_temp(self, temp: float) -> None:
+        """P1: Update smooth-to-sharp `maxsim_temp` buffer (`0.12 -> 0.03`) in-place (zero XLA recompiles!)."""
+        with torch.no_grad():
+            self.maxsim_temp_buf.fill_(max(0.0, float(temp)))
 
     def assert_no_item_id_tables(self) -> None:
         """Runtime contract assertion guaranteeing zero item-ID lookup tables inside AudioHSTU."""
@@ -712,14 +851,14 @@ class AudioHSTUColBERT(nn.Module):
 
     @property
     def temperature(self) -> torch.Tensor:
-        return torch.exp(self.raw_temperature.float()).clamp(
+        return self.temperature_buf.float().clamp(
             min=float(self.cfg.min_temperature),
             max=float(self.cfg.max_temperature),
         )
 
     @property
     def csls_alpha(self) -> torch.Tensor:
-        return F.softplus(self.raw_csls_alpha.float()).clamp(max=float(self.cfg.max_csls_alpha))
+        return self.csls_alpha_buf.float().clamp(min=0.0, max=float(self.cfg.max_csls_alpha))
 
     def project_item_aspects(
         self,
@@ -772,6 +911,8 @@ class AudioHSTUColBERT(nn.Module):
             torch.nan_to_num(hist_audio.dynamics_16, nan=0.0, posinf=0.0, neginf=0.0),
             torch.zeros_like(hist_audio.dynamics_16),
         )
+        # P0-8: Mask dynamics[:, 8] (mix_db) before feeding AudioHSTU tokenizer so +6 dB gain gives cos=1.0000
+        dyn = mask_mix_db_from_dynamics(dyn)
 
         tier = torch.where(
             hm,
@@ -912,11 +1053,13 @@ class AudioHSTUColBERT(nn.Module):
         )
         slow_slot_mask = slow_has_any.unsqueeze(1).expand(B, self.cfg.n_slow_prototypes)
 
-        # Positive memory pool: only non-skip / positive-or-neutral events + slow memory prototypes
-        pos_hist_mask = hm & (tier > ENGAGEMENT_TIER_SKIP)
-        # Fallback: if a user only has skip events, still allow hm so positive readout stays well-defined
+        # P0-6: Positive memory pool uses strictly positive (+1/+2) events (falling back to non-skip -> hm
+        # if a user has no +1/+2 events), preventing Tier -1 dual-routing!
+        pos_hist_mask = hm & (tier >= ENGAGEMENT_TIER_EXPLORATORY)
+        non_skip_mask = hm & (tier > ENGAGEMENT_TIER_SKIP)
         has_pos = pos_hist_mask.any(dim=-1, keepdim=True)
-        eff_hist_mask = torch.where(has_pos, pos_hist_mask, hm)
+        has_non_skip = non_skip_mask.any(dim=-1, keepdim=True)
+        eff_hist_mask = torch.where(has_pos, pos_hist_mask, torch.where(has_non_skip, non_skip_mask, hm))
 
         mem_kv = torch.cat([hist_ctx, slow_tokens], dim=1)  # (B, L + K_long, D)
         mem_mask = torch.cat([eff_hist_mask, slow_slot_mask], dim=1)  # (B, L + K_long)
@@ -924,6 +1067,8 @@ class AudioHSTUColBERT(nn.Module):
         q = self.pos_queries.to(dtype=dtype).unsqueeze(0).expand(B, self.cfg.n_pos_prototypes, D)
         for blk in self.pos_cross_blocks:
             q = blk(q, mem_kv, mem_mask)
+        for sblk in self.pos_self_blocks:
+            q = sblk(q)
         q = self.pos_out_norm(q)  # (B, K_u, D)
 
         q_pos = _safe_l2_normalize(
@@ -972,9 +1117,11 @@ class AudioHSTUColBERT(nn.Module):
         cand_audio: TrackV3Features,
         *,
         cand_r_top5: torch.Tensor | None = None,
+        cand_mask: torch.Tensor | None = None,
+        apply_csls: bool | None = None,
         pure_audio_only: bool = False,
     ) -> dict[str, torch.Tensor]:
-        """Aspect-Routed ColBERT MaxSim + `top5_csls` + `SkipVetoHead` candidate scoring."""
+        """Aspect-Routed ColBERT MaxSim + eval-only `top5_csls` + `SkipVetoHead` candidate scoring."""
         q_pos = user_state["q_pos"].float()  # (B, K_u, 8, Da)
         g_u = user_state["g_u"].float()  # (B, 8)
         q_arc = user_state["q_arc"].float()  # (B, Da)
@@ -996,7 +1143,8 @@ class AudioHSTUColBERT(nn.Module):
             raise ValueError(f"cand_audio.aspects must be 3D or 4D, got {tuple(cand_audio.aspects.shape)}")
 
         if float(self.cfg.maxsim_temp) > 0.0:
-            tau = float(self.cfg.maxsim_temp)
+            # P1: Smooth-to-sharp temperature read from 0-d device buffer (zero XLA recompiles!)
+            tau = self.maxsim_temp_buf.float().clamp_min(1e-3)
             max_per_aspect = tau * torch.logsumexp(sim_pm / tau, dim=2)  # (B, C, 8)
         else:
             max_per_aspect = sim_pm.max(dim=2).values  # (B, C, 8)
@@ -1005,18 +1153,35 @@ class AudioHSTUColBERT(nn.Module):
         arc_w = torch.tanh(self.arc_bonus_weight.float()) * 0.25  # bounded structural bonus
         sim_raw = aspect_sim + arc_w * arc_sim
 
-        # top5_csls anti-hubness correction
-        if cand_r_top5 is not None:
-            r_top5 = torch.nan_to_num(cand_r_top5.float(), nan=0.0, posinf=1.0, neginf=-1.0)
-            if r_top5.ndim == 1:
-                r_top5 = r_top5.unsqueeze(0).expand_as(sim_raw)
+        # P0-1: Disable differentiable top5_csls during training (default OFF in train, ON at eval;
+        # strictly detached if explicitly enabled during training to eliminate cluster-repulsion grad!)
+        use_csls = (
+            bool(apply_csls)
+            if apply_csls is not None
+            else ((not self.training) or bool(self.cfg.apply_csls_in_train))
+        )
+        if not use_csls:
+            r_top5 = sim_raw.new_zeros(sim_raw.shape)
+            sim_csls = sim_raw
         else:
-            r_c = compute_static_top5_csls_hubness(c_asp, k=self.cfg.csls_k)
-            r_top5 = r_c.unsqueeze(0).expand_as(sim_raw) if r_c.ndim == 1 else r_c
+            if cand_r_top5 is not None:
+                r_top5 = torch.nan_to_num(cand_r_top5.float(), nan=0.0, posinf=1.0, neginf=-1.0)
+                if r_top5.ndim == 1:
+                    r_top5 = r_top5.unsqueeze(0).expand_as(sim_raw)
+                if cand_mask is not None:
+                    cm_b = cand_mask.to(device=r_top5.device, dtype=torch.bool)
+                    if cm_b.ndim == 1:
+                        cm_b = cm_b.unsqueeze(0).expand_as(r_top5)
+                    r_top5 = torch.where(cm_b, r_top5, torch.zeros_like(r_top5))
+            else:
+                c_for_csls = c_asp.detach() if (self.training and bool(self.cfg.detach_csls_in_train)) else c_asp
+                r_c = compute_static_top5_csls_hubness(c_for_csls, k=self.cfg.csls_k, cand_mask=cand_mask)
+                r_top5 = r_c.unsqueeze(0).expand_as(sim_raw) if r_c.ndim == 1 else r_c
+            if self.training and bool(self.cfg.detach_csls_in_train):
+                r_top5 = r_top5.detach()
+            sim_csls = sim_raw - self.csls_alpha.detach() * r_top5
 
-        sim_csls = sim_raw - self.csls_alpha * r_top5
-
-        # Bounded non-positive SkipVetoHead penalty
+        # Bounded non-positive SkipVetoHead penalty (strictly Tier -2 only)
         veto, neg_match = self.skip_veto.compute_veto(
             user_state["q_neg"],
             user_state["w_neg"],
@@ -1025,7 +1190,8 @@ class AudioHSTUColBERT(nn.Module):
             c_asp.to(dtype=out_dtype),
         )
 
-        logits = (self.logit_scale / self.temperature) * sim_csls + veto.float()
+        # P1: temperature is frozen to 1.0 in training (post-hoc val calibration only); single bounded logit_scale <= 32
+        logits = (self.logit_scale / self.temperature.detach()) * sim_csls + veto.float()
         return {
             "logits": logits.to(dtype=out_dtype),
             "sim_raw": sim_raw.to(dtype=out_dtype),
@@ -1033,6 +1199,7 @@ class AudioHSTUColBERT(nn.Module):
             "veto": veto,
             "neg_match": neg_match,
             "max_per_aspect": max_per_aspect.to(dtype=out_dtype),
+            "sim_pm": sim_pm.to(dtype=out_dtype),
         }
 
     def forward(
@@ -1044,6 +1211,8 @@ class AudioHSTUColBERT(nn.Module):
         *,
         slow_memory: SlowMemoryInput | None = None,
         cand_r_top5: torch.Tensor | None = None,
+        cand_mask: torch.Tensor | None = None,
+        apply_csls: bool | None = None,
         pure_audio_only: bool = False,
     ) -> dict[str, torch.Tensor]:
         user_state = self.encode_user_state(
@@ -1057,6 +1226,8 @@ class AudioHSTUColBERT(nn.Module):
             user_state,
             cand_audio,
             cand_r_top5=cand_r_top5,
+            cand_mask=cand_mask,
+            apply_csls=apply_csls,
             pure_audio_only=pure_audio_only,
         )
         return {**user_state, **scored}
@@ -1068,15 +1239,30 @@ def fuse_item_projection_into_encoder(
     audio_hstu: AudioHSTUColBERT,
     *,
     extra_rotations: torch.Tensor | None = None,
+    extra_mean_shift: torch.Tensor | None = None,
     reset_hstu_proj: bool = True,
 ) -> dict[str, Any]:
-    """Mathematically fold `AudioHSTU-ColBERT`'s linear `W_item_a` (and optional `P0-1` rotation) into `EncoderV3`.
+    """Mathematically fold `AudioHSTU-ColBERT`'s linear `W_item_a` (and optional strictly linear `R_a`) into `EncoderV3`.
 
     Computes `W_head_a' = W_item_a @ R_a @ W_head_a` directly on `encoder_v3.agg_net.final_aspect_proj`
     (zero extra runtime layer!) and resets `audio_hstu.item_aspect_proj` to exact identity `I` when
-    `reset_hstu_proj=True`. Because `L2Norm` is positively 1-homogeneous, standalone `EncoderV3` emits
-    embeddings identical to pre-fold `L2Norm(W_item_a @ R_a @ EncoderV3(x))` (`max_abs_diff < 1e-5`).
+    `reset_hstu_proj=True`.
+
+    P0-5 Affine Safety Contract:
+      - `extra_rotations` MUST be strictly linear (zero bias, e.g. orthogonal Procrustes / linear whitening matrix).
+      - `PCAWhitener` affine mean centering (`-mu` when `mu != 0`) CANNOT be folded into a zero-bias linear
+        matrix before `L2Norm` and MUST remain explicit at eval/serving. Passing a non-zero `extra_mean_shift`
+        fails closed with `ValueError`.
     """
+    if extra_mean_shift is not None:
+        mu_f = extra_mean_shift.detach().float()
+        if not bool(torch.isfinite(mu_f).all().item()):
+            raise ValueError("extra_mean_shift contains non-finite values")
+        if float(mu_f.abs().max().item()) > 0.0:
+            raise ValueError(
+                "FAIL-CLOSED (P0-5): Cannot fold non-zero affine mean shift (-mu) into zero-bias linear "
+                "final_aspect_proj; keep PCAWhitener affine centering explicit at eval/serving!"
+            )
     w_head = encoder_v3.agg_net.final_aspect_proj
     w_item = audio_hstu.item_aspect_proj
     if tuple(w_head.shape) != tuple(w_item.shape):

@@ -31,17 +31,22 @@ from eigenrhythm.audio_hstu import (  # noqa: E402
     GradedEngagement,
     SlowMemoryInput,
     TrackV3Features,
+    compute_static_top5_csls_hubness,
     fuse_item_projection_into_encoder,
+    scheduled_maxsim_temp,
 )
 from eigenrhythm.encoder_v2.model import EncoderV2Base, EncoderV2BaseConfig  # noqa: E402
 from eigenrhythm.encoder_v3 import (  # noqa: E402
     ASPECT_NAMES_8,
+    MIX_DB_DYNAMICS_INDEX,
     TASTE_DIRECT_ASPECT_INDEX,
     EncoderV3ChunkAggNet,
     EncoderV3Config,
     apply_variable_w_crop_dropout,
+    compute_cross_aspect_decorrelation_loss,
     compute_encoder_v3_aux_losses,
     compute_preview_parity_dino_loss,
+    compute_relative_window_positions,
 )
 
 
@@ -489,13 +494,14 @@ def test_f_backward_grad_flow_all_8_aspects_aggnet_hstu_skipveto() -> None:
         ("hstu.hstu_blocks", hstu.hstu_blocks),
         ("hstu.slow_bank", hstu.slow_bank),
         ("hstu.pos_cross_blocks", hstu.pos_cross_blocks),
+        ("hstu.pos_self_blocks", hstu.pos_self_blocks),
         ("hstu.aspect_gate_mlp", hstu.aspect_gate_mlp),
         ("hstu.skip_veto", hstu.skip_veto),
     ):
         g_norm = sum(float(p.grad.abs().sum().item()) for p in mod.parameters() if p.grad is not None)
         assert g_norm > 0.0 and math.isfinite(g_norm), f"Dead grad in {sub_name}!"
     assert hstu.item_aspect_proj.grad is not None and float(hstu.item_aspect_proj.grad.abs().sum().item()) > 0.0
-    assert hstu.raw_csls_alpha.grad is not None and float(hstu.raw_csls_alpha.grad.abs().sum().item()) > 0.0
+    assert hstu.raw_logit_scale.grad is not None and float(hstu.raw_logit_scale.grad.abs().sum().item()) > 0.0
 
 
 # ---------------------------------------------------------------------------
@@ -720,3 +726,899 @@ def test_i_harness_param_budget_p01_whitening_and_drive_v3(tmp_path: Path) -> No
     assert summary["drive_upload"]["file_id"] == "file_123"
     assert [m for m, _u in calls] == ["GET", "POST", "PUT"]
     assert all("googleapis.com" in u for _m, u in calls)
+
+
+# ---------------------------------------------------------------------------
+# Gate Blocker Regression Tests (Blockers 1, 2, 3)
+# ---------------------------------------------------------------------------
+
+
+def test_gate_csls_invalid_slot_zero_contamination() -> None:
+    """Blocker 2A: perturbing invalid CSLS slots (incl. NaN/Inf/1e6) gives 0.0 diff on valid r_top5 & 0.0 grad leak."""
+    torch.manual_seed(701)
+
+    # Case 1: Shared 3D catalog (C=10, 8, 16) with 1D cand_mask (6 valid, 4 invalid)
+    C, M, Da = 10, 8, 16
+    base = torch.randn(C, M, Da, dtype=torch.float32)
+    base = base / base.norm(dim=-1, keepdim=True).clamp_min(1e-6)
+    mask_1d = torch.tensor([True, True, False, True, False, True, True, False, True, False], dtype=torch.bool)
+
+    x_clean = base.clone().detach().requires_grad_(True)
+    r_clean = compute_static_top5_csls_hubness(x_clean, k=5, cand_mask=mask_1d)
+    assert r_clean.shape == (C,)
+    assert torch.isfinite(r_clean).all()
+    assert float(r_clean[~mask_1d].abs().max().item()) == 0.0
+    r_clean.sum().backward()
+    assert x_clean.grad is not None
+    assert torch.isfinite(x_clean.grad).all()
+    assert float(x_clean.grad[~mask_1d].abs().max().item()) == 0.0
+
+    # Mutant A: huge finite adversarial values in invalid slots
+    x_mut = base.clone().detach()
+    x_mut[~mask_1d] = torch.randn_like(x_mut[~mask_1d]) * 1e5 + 777.0
+    x_mut.requires_grad_(True)
+    r_mut = compute_static_top5_csls_hubness(x_mut, k=5, cand_mask=mask_1d)
+    assert float((r_clean[mask_1d] - r_mut[mask_1d]).abs().max().item()) == 0.0
+    assert float(r_mut[~mask_1d].abs().max().item()) == 0.0
+    r_mut.sum().backward()
+    assert x_mut.grad is not None
+    assert torch.isfinite(x_mut.grad).all()
+    assert float(x_mut.grad[~mask_1d].abs().max().item()) == 0.0
+    assert float((x_clean.grad[mask_1d] - x_mut.grad[mask_1d]).abs().max().item()) == 0.0
+
+    # Mutant B: NaN and +Inf in invalid slots
+    x_nan = base.clone().detach()
+    x_nan[2] = float("nan")
+    x_nan[4] = float("inf")
+    x_nan[7] = float("-inf")
+    x_nan.requires_grad_(True)
+    r_nan = compute_static_top5_csls_hubness(x_nan, k=5, cand_mask=mask_1d)
+    assert torch.isfinite(r_nan).all()
+    assert float((r_clean[mask_1d] - r_nan[mask_1d]).abs().max().item()) == 0.0
+    r_nan.sum().backward()
+    assert x_nan.grad is not None
+    assert torch.isfinite(x_nan.grad).all()
+    assert float(x_nan.grad[~mask_1d].abs().max().item()) == 0.0
+
+    # Case 2: Fewer than k valid neighbors (3 valid, k=5) + 1 valid + 0 valid (all finite, zero NaN grad!)
+    for n_val in (3, 1, 0):
+        m_small = torch.zeros(C, dtype=torch.bool)
+        m_small[:n_val] = True
+        xs = base.clone().detach()
+        xs[~m_small] = float("nan")
+        xs.requires_grad_(True)
+        rs = compute_static_top5_csls_hubness(xs, k=5, cand_mask=m_small)
+        assert torch.isfinite(rs).all()
+        assert float(rs[~m_small].abs().max().item()) == 0.0
+        rs.sum().backward()
+        assert xs.grad is not None and torch.isfinite(xs.grad).all()
+        assert float(xs.grad[~m_small].abs().max().item()) == 0.0
+
+    # Case 3: 4D per-user pool (B=2, C=8, M=8, Da=16) with per-row 2D mask
+    B = 2
+    x4 = torch.randn(B, 8, M, Da)
+    m4 = torch.tensor(
+        [
+            [True, True, True, False, True, False, False, True],
+            [False, True, True, True, False, True, True, False],
+        ],
+        dtype=torch.bool,
+    )
+    x4_clean = x4.clone().detach().requires_grad_(True)
+    r4_clean = compute_static_top5_csls_hubness(x4_clean, k=5, cand_mask=m4)
+    x4_mut = x4.clone().detach()
+    x4_mut[~m4] = float("nan")
+    x4_mut.requires_grad_(True)
+    r4_mut = compute_static_top5_csls_hubness(x4_mut, k=5, cand_mask=m4)
+    assert torch.isfinite(r4_mut).all()
+    assert float((r4_clean[m4] - r4_mut[m4]).abs().max().item()) == 0.0
+    assert float(r4_mut[~m4].abs().max().item()) == 0.0
+    r4_mut.sum().backward()
+    assert x4_mut.grad is not None and torch.isfinite(x4_mut.grad).all()
+    assert float(x4_mut.grad[~m4].abs().max().item()) == 0.0
+
+
+def test_gate_gradcache_partial_valid_and_droppath_parity() -> None:
+    """Blocker 2: 3-pass GradCache matches monolithic backward (`max_abs < 1e-4`, `rel < 1e-3`) under partial_valid + drop_path_rate=0.05."""
+    import copy
+
+    import train_731_v6e1 as t731
+    from eigenrhythm.encoder_v3 import compute_aspect_uniformity_loss
+
+    def _run_parity_case(*, drop_path_rate: float, micro_bs: int, uniformity_w: float, seed: int) -> tuple[float, float]:
+        torch.manual_seed(seed)
+        enc_cfg = EncoderV3Config.tiny(
+            drop_path_rate=drop_path_rate,
+            preview_crop_prob=0.0,  # isolate DropPath + partial_valid + CSLS parity cleanly
+            grad_checkpoint=False,
+        )
+        hstu_cfg = AudioHSTUConfig.tiny(d_aspect=enc_cfg.d_aspect)
+        enc_gc = EncoderV3ChunkAggNet(enc_cfg).train()
+        hstu_gc = AudioHSTUColBERT(hstu_cfg).train()
+        enc_ref = copy.deepcopy(enc_gc).train()
+        hstu_ref = copy.deepcopy(hstu_gc).train()
+
+        U, B, L_f, S_max, Tf = 8, 2, 5, enc_cfg.max_windows, 36
+        # Partial valid unique tracks (5 True, 3 False) with adversarial values in invalid slots
+        u_vm = torch.tensor([True, True, True, False, True, True, False, False], dtype=torch.bool)
+        wf = torch.randn(U, S_max, 240, Tf)
+        wa = torch.randn(U, S_max, Tf, 4)
+        wm = torch.ones(U, S_max, dtype=torch.bool)
+        wm[2:5, 2:] = False  # mix of W=6 and W=2
+
+        # History/slow indices strictly reference valid unique slots [0, 1, 2, 4, 5]
+        h_idx = torch.tensor([[0, 1, 2, 4, 5], [5, 4, 2, 1, 0]], dtype=torch.long)
+        h_mask = torch.tensor([[True, True, True, True, False], [True, True, True, True, True]], dtype=torch.bool)
+        eng = _make_synthetic_engagement(B, L_f, seed=seed + 1)
+        s_idx = torch.tensor([[0, 1, 2], [4, 5, 0]], dtype=torch.long)
+        s_plays = torch.tensor([[4.0, 2.0, 1.0], [5.0, 3.0, 1.0]])
+        s_sticky = (s_plays >= 3.0).float()
+        s_mask = torch.tensor([[True, True, False], [True, True, True]], dtype=torch.bool)
+
+        cand_idx = torch.arange(U, dtype=torch.long)
+        pos_mask = torch.zeros(B, U, dtype=torch.bool)
+        pos_mask[0, 1] = True
+        pos_mask[0, 4] = True
+        pos_mask[1, 0] = True
+        pos_mask[1, 5] = True
+
+        # Partially filled MoCo queue (2 valid, 4 invalid) to exercise queue CSLS masking too!
+        moco_gc = t731.MoCoAspectQueue(queue_size=6, n_aspects=enc_cfg.n_aspects, d_aspect=enc_cfg.d_aspect, n_arc=enc_cfg.n_arc_tokens, dyn_dim=enc_cfg.dynamics_dim)
+        q_seed = TrackV3Features(
+            aspects=torch.randn(2, enc_cfg.n_aspects, enc_cfg.d_aspect),
+            arc_tokens=torch.randn(2, enc_cfg.n_arc_tokens, enc_cfg.d_aspect),
+            dynamics_16=torch.randn(2, enc_cfg.dynamics_dim),
+        )
+        moco_gc.enqueue(q_seed, torch.tensor([True, True], dtype=torch.bool))
+        moco_ref = copy.deepcopy(moco_gc)
+
+        loss_fn = AudioHSTULoss(AudioHSTULossConfig())
+        tcfg = t731.Train731Config(
+            preset="tiny",
+            u_static=U,
+            micro_bs=micro_bs,
+            preview_crop_prob=0.0,
+            enable_self_distill=False,
+            anchor_622b_weight=0.0,
+            uniformity_cov_weight=uniformity_w,
+            uniformity_var_weight=uniformity_w,
+            cross_aspect_decorr_weight=uniformity_w,
+            vocal_teacher_weight=0.0,
+        )
+
+        # ---- Run GradCache step ----
+        torch.manual_seed(seed + 100)
+        enc_gc.zero_grad(set_to_none=True)
+        hstu_gc.zero_grad(set_to_none=True)
+        res_gc = t731.run_v3_gradcache_step(
+            encoder=enc_gc,
+            hstu=hstu_gc,
+            hstu_loss_fn=loss_fn,
+            moco_queue=moco_gc,
+            unique_window_feats=wf,
+            unique_window_aux=wa,
+            unique_window_mask=wm,
+            unique_valid_mask=u_vm,
+            hist_local_idx=h_idx,
+            hist_mask=h_mask,
+            eng=eng,
+            slow_local_idx=s_idx,
+            slow_plays=s_plays,
+            slow_sticky=s_sticky,
+            slow_mask=s_mask,
+            cand_local_idx=cand_idx,
+            pos_mask_live=pos_mask,
+            micro_bs=micro_bs,
+            cfg=tcfg,
+            use_bf16=False,
+        )
+
+        # ---- Run Monolithic / Direct Autograd Reference with identical RNG stream ----
+        torch.manual_seed(seed + 100)
+        enc_ref.zero_grad(set_to_none=True)
+        hstu_ref.zero_grad(set_to_none=True)
+        if drop_path_rate > 0.0 and micro_bs < U:
+            # Match identical micro-batch RNG stream with full retained autograd graph (no GradCache detachment)
+            n_chunks = U // micro_bs
+            outs = [
+                enc_ref.forward_windows(
+                    wf[ci * micro_bs : (ci + 1) * micro_bs],
+                    wa[ci * micro_bs : (ci + 1) * micro_bs],
+                    wm[ci * micro_bs : (ci + 1) * micro_bs],
+                    include_cf=True,
+                    zero_taste_direct=False,
+                    return_teacher_preds=False,
+                )
+                for ci in range(n_chunks)
+            ]
+            ref_asp = torch.cat([o["aspects"].float() for o in outs], dim=0)
+            ref_arc = torch.cat([o["arc_tokens"].float() for o in outs], dim=0)
+            ref_dyn = torch.cat([o["dynamics_16"].float() for o in outs], dim=0)
+        else:
+            o_mono = enc_ref.forward_windows(wf, wa, wm, include_cf=True, zero_taste_direct=False, return_teacher_preds=False)
+            ref_asp = o_mono["aspects"].float()
+            ref_arc = o_mono["arc_tokens"].float()
+            ref_dyn = o_mono["dynamics_16"].float()
+
+        bank_ref = TrackV3Features(aspects=ref_asp, arc_tokens=ref_arc, dynamics_16=ref_dyn)
+        q_f, q_v = moco_ref.get_features(dtype=ref_asp.dtype)
+        live_c = bank_ref.gather_leading(cand_idx)
+        cand_all = TrackV3Features(
+            aspects=torch.cat([live_c.aspects, q_f.aspects], dim=0),
+            arc_tokens=torch.cat([live_c.arc_tokens, q_f.arc_tokens], dim=0),
+            dynamics_16=torch.cat([live_c.dynamics_16, q_f.dynamics_16], dim=0),
+        )
+        cand_valid_live = u_vm[cand_idx]
+        cand_mask_pool = torch.cat([cand_valid_live, q_v], dim=0)
+        cand_mask_all = cand_mask_pool.unsqueeze(0).expand(B, cand_mask_pool.shape[0])
+        pos_mask_all = torch.cat([pos_mask, torch.zeros((B, q_v.shape[0]), dtype=torch.bool)], dim=1)
+        slow_a = bank_ref.gather_leading(s_idx)
+        slow_in = SlowMemoryInput(aspects=slow_a.aspects, play_count=s_plays, sticky_flag=s_sticky, valid_mask=s_mask)
+        h_out_ref = hstu_ref(bank_ref.gather_leading(h_idx), eng, h_mask, cand_all, slow_memory=slow_in, cand_mask=cand_mask_pool)
+        loss_h_ref = loss_fn(
+            h_out_ref["logits"],
+            pos_mask_all,
+            cand_mask=cand_mask_all,
+            q_pos=h_out_ref["q_pos"],
+            sim_pm=h_out_ref["sim_pm"],
+            g_u=h_out_ref["g_u"],
+        )
+        if uniformity_w > 0.0:
+            c_l, v_l = compute_aspect_uniformity_loss(ref_asp, valid_mask=u_vm, include_taste_direct=True)
+            d_l = compute_cross_aspect_decorrelation_loss(ref_asp, valid_mask=u_vm, include_taste_direct=True)
+            tot_ref = loss_h_ref.total + uniformity_w * (c_l + v_l + d_l)
+        else:
+            tot_ref = loss_h_ref.total
+        tot_ref.backward()
+
+        assert abs(float(res_gc["loss_total"].item()) - float(tot_ref.detach().item())) < 1e-5
+
+        max_abs = 0.0
+        max_rel = 0.0
+        compared = 0
+        for (n1, p1), (n2, p2) in zip(
+            list(enc_gc.named_parameters()) + list(hstu_gc.named_parameters()),
+            list(enc_ref.named_parameters()) + list(hstu_ref.named_parameters()),
+            strict=True,
+        ):
+            assert n1 == n2
+            if p1.grad is None and p2.grad is None:
+                continue
+            g1 = p1.grad if p1.grad is not None else torch.zeros_like(p1)
+            g2 = p2.grad if p2.grad is not None else torch.zeros_like(p2)
+            assert torch.isfinite(g1).all() and torch.isfinite(g2).all(), f"Non-finite grad on {n1}"
+            diff = float((g1 - g2).abs().max().item())
+            max_abs = max(max_abs, diff)
+            g_scale = float(g2.abs().max().item())
+            if g_scale >= 1e-3:
+                max_rel = max(max_rel, diff / g_scale)
+            compared += 1
+        assert compared > 40
+        return max_abs, max_rel
+
+    # 1. partial_valid + drop_path_rate=0.05 + multi-chunk GradCache (micro_bs=4 < U=8) + uniformity
+    ma1, mr1 = _run_parity_case(drop_path_rate=0.05, micro_bs=4, uniformity_w=0.05, seed=711)
+    assert ma1 < 1e-4 and mr1 < 1e-3, f"DropPath multi-chunk parity failed: max_abs={ma1:.2e}, rel={mr1:.2e}"
+
+    # 2. partial_valid + drop_path_rate=0.05 + monolithic single-call (micro_bs=U=8)
+    ma2, mr2 = _run_parity_case(drop_path_rate=0.05, micro_bs=8, uniformity_w=0.05, seed=712)
+    assert ma2 < 1e-4 and mr2 < 1e-3, f"DropPath monolithic parity failed: max_abs={ma2:.2e}, rel={mr2:.2e}"
+
+    # 3. partial_valid + drop_path_rate=0.0 + multi-chunk GradCache (micro_bs=4 < U=8) vs monolithic single-call
+    ma3, mr3 = _run_parity_case(drop_path_rate=0.0, micro_bs=4, uniformity_w=0.05, seed=713)
+    assert ma3 < 1e-4 and mr3 < 1e-3, f"Multi-chunk vs monolithic parity failed: max_abs={ma3:.2e}, rel={mr3:.2e}"
+
+
+def test_gate_real_mega_shard_loader_and_zero_val_leak(tmp_path: Path) -> None:
+    """Blocker 1: real mega-shard loader uses user_ptr.npy, leaks 0 val items, populates -2/-1/+1/+2 tiers, and runs Phase-1/2."""
+    import train_731_v6e1 as t731
+
+    real_shards = Path("/home/q/Development/Projects/music-discovery/outputs/wave0_multi_source_mega/shards")
+    if not real_shards.is_dir():
+        pytest.skip(f"Real mega shards not present at {real_shards}")
+
+    # 1. Load real mega-taste shards read-only (must load user_ptr.npy with zero FileNotFoundError)
+    sampler = t731.MegaTasteGraphSampler(
+        real_shards,
+        batch_size=64,
+        l_fast=256,
+        l_slow=64,
+        k_causal=16,
+        n_shared_negs=64,
+        seed=731,
+    )
+    assert sampler.train_users.size > 500_000
+    assert (real_shards / "user_ptr.npy").is_file()
+    assert sampler.causal_engagement_tier is not None
+    assert sampler.engagement_tier is not None
+    assert sampler.one_and_done_flag is not None
+    assert sampler.rapid_advance_skip_flag is not None
+    assert sampler.plays_so_far_track is not None
+
+    # 2. Prove ZERO val-only item leakage into sampler._train_items!
+    #    Verify every val user (user_split == 1) vs every train user (user_split == 0):
+    #    val users share popular train-artist history tracks, while held-out val-ONLY items MUST NEVER leak!
+    us = np.load(real_shards / "user_split.npy", mmap_mode="r")
+    up = np.load(real_shards / "user_ptr.npy", mmap_mode="r")
+    it = np.load(real_shards / "item_idx.npy", mmap_mode="r")
+    val_users = np.nonzero(us == 1)[0]
+    assert val_users.size > 0
+    val_item_parts = [np.asarray(it[int(up[u]) : int(up[u + 1])], dtype=np.int64) for u in val_users.tolist()]
+    val_items_set = set(np.unique(np.concatenate(val_item_parts)).tolist())
+
+    # Independently build ground-truth train-only items via explicit user_split == 0 event mask on val span
+    # and compare exact set equality with sampler._train_items
+    true_train_items, _ = t731._extract_train_only_unique_items(it, up, us)
+    true_train_set = set(true_train_items.tolist())
+    val_only_items = val_items_set - true_train_set
+    # Confirm val_only_items is non-empty (so the naive [ptr[0]:ptr[-1]] bug WOULD have leaked!)
+    assert len(val_only_items) > 0, "Expected non-empty val-only item set in real mega shards"
+    train_items_set = set(sampler._train_items.tolist())
+    assert train_items_set == true_train_set
+    assert len(train_items_set & val_only_items) == 0, (
+        f"VAL-ONLY ITEM LEAKAGE DETECTED: {len(train_items_set & val_only_items)} val-only items inside _train_items!"
+    )
+
+    # 3. Sample batches directly from real shards and prove ALL 4 graded engagement tiers (-2, -1, +1, +2) populate!
+    tier_counts = {
+        ENGAGEMENT_TIER_SKIP: 0,
+        ENGAGEMENT_TIER_ONE_AND_DONE: 0,
+        ENGAGEMENT_TIER_EXPLORATORY: 0,
+        ENGAGEMENT_TIER_STICKY: 0,
+    }
+    for _ in range(28):
+        b = sampler.sample_batch()
+        valid_tiers = b["h_tier"][b["h_mask"]]
+        for tv in tier_counts:
+            tier_counts[tv] += int(np.sum(valid_tiers == tv))
+        # Ensure extra_negs never contain any val-only item
+        assert len(set(b["extra_negs"].tolist()) & val_only_items) == 0
+    for tv, cnt in tier_counts.items():
+        assert cnt > 0, f"Expected non-zero count for real engagement tier {tv}, got {tier_counts}"
+
+    # 4. Run real 2-step Phase-1 (hstu_only) AND Phase-2 (joint_cotrain) training loops end-to-end against real shards!
+    p1_cfg = t731.Train731Config(
+        mode="hstu_only",
+        preset="tiny",
+        steps=2,
+        batch_size=4,
+        l_fast=16,
+        l_slow=8,
+        k_causal=4,
+        u_static=32,
+        micro_bs=8,
+        queue_size=8,
+        log_every=2,
+        save_every=2,
+        seed=732,
+    )
+    p1_sum = t731.run_mega_training(
+        p1_cfg,
+        mega_shard_dir=real_shards,
+        out_dir=tmp_path / "real_p1",
+        device_spec="cpu",
+    )
+    assert p1_sum["status"] == "completed"
+    assert p1_sum["mode"] == "hstu_only"
+    assert p1_sum["steps"] == 2
+    assert math.isfinite(p1_sum["metrics"]["loss_total"])
+    assert Path(p1_sum["checkpoint"]).is_file()
+
+    p2_cfg = t731.Train731Config(
+        mode="joint_cotrain",
+        preset="tiny",
+        steps=2,
+        batch_size=2,
+        l_fast=8,
+        l_slow=4,
+        k_causal=4,
+        u_static=8,
+        micro_bs=4,
+        queue_size=4,
+        log_every=2,
+        save_every=2,
+        seed=733,
+    )
+    p2_sum = t731.run_mega_training(
+        p2_cfg,
+        mega_shard_dir=real_shards,
+        out_dir=tmp_path / "real_p2",
+        device_spec="cpu",
+    )
+    assert p2_sum["status"] == "completed"
+    assert p2_sum["mode"] == "joint_cotrain"
+    assert p2_sum["steps"] == 2
+    assert math.isfinite(p2_sum["metrics"]["loss_total"])
+    assert p2_sum["fuse_export"] is not None
+    assert Path(p2_sum["checkpoint"]).is_file()
+
+    # 5. Also verify real on-disk memmap PreExtractedV3EmbeddingStore & RawAudioWindowStore readers
+    emb_dir = tmp_path / "pre_emb"
+    emb_dir.mkdir()
+    np.save(emb_dir / "aspects.npy", np.random.randn(16, 8, 32).astype(np.float32))
+    np.save(emb_dir / "arc_tokens.npy", np.random.randn(16, 4, 32).astype(np.float32))
+    np.save(emb_dir / "dynamics_16.npy", np.random.randn(16, 16).astype(np.float32))
+    emb_store = t731.PreExtractedV3EmbeddingStore(emb_dir, n_aspects=8, d_aspect=32, n_arc_tokens=4, dynamics_dim=16)
+    tf_out = emb_store.fetch_features(np.array([0, 3, 5, 0]), np.array([True, True, True, False]), device=torch.device("cpu"))
+    assert tf_out.aspects.shape == (4, 8, 32)
+    assert float(tf_out.aspects[3].abs().max().item()) == 0.0
+
+    raw_dir = tmp_path / "raw_win"
+    raw_dir.mkdir()
+    np.save(raw_dir / "window_feats.npy", np.random.randn(16, 6, 240, 36).astype(np.float16))
+    np.save(raw_dir / "window_aux.npy", np.random.randn(16, 6, 36, 4).astype(np.float16))
+    np.save(raw_dir / "window_mask.npy", np.ones((16, 6), dtype=np.bool_))
+    raw_store = t731.RawAudioWindowStore(raw_dir, vocal_dim=64)
+    w_out = raw_store.fetch_windows(np.array([1, 2, 0]), np.array([True, True, False]), device=torch.device("cpu"))
+    assert w_out["window_feats"].shape == (3, 6, 240, 36)
+    assert not bool(w_out["window_mask"][2].any().item())
+
+
+def test_gate_no_per_param_item_sync(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Blocker 3: zero per-parameter `.item()` calls in finite check; host sync ONLY on log_every."""
+    import inspect
+
+    import train_731_v6e1 as t731
+
+    # 1. Legacy per-parameter `.item()` loop helper must be completely removed; AST confirms 0 `.item()` calls!
+    import ast
+
+    assert not hasattr(t731, "_check_all_grads_finite"), "Per-parameter _check_all_grads_finite must be removed!"
+    src_fn = inspect.getsource(t731.clip_and_check_finite_on_device)
+    tree = ast.parse(src_fn)
+    item_ast_calls = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "item"
+    ]
+    assert len(item_ast_calls) == 0, f"clip_and_check_finite_on_device must never call .item(), found {len(item_ast_calls)}"
+
+    # 2. Runtime spy on torch.Tensor.item proving clip_and_check_finite_on_device does ZERO `.item()` across 120 params
+    orig_item = torch.Tensor.item
+    item_calls = 0
+
+    def _counted_item(self: torch.Tensor) -> Any:
+        nonlocal item_calls
+        item_calls += 1
+        return orig_item(self)
+
+    params = [nn.Parameter(torch.randn(8, 8)) for _ in range(120)]
+    loss = sum((p * p).sum() for p in params)
+    assert isinstance(loss, torch.Tensor)
+    loss.backward()
+
+    monkeypatch.setattr(torch.Tensor, "item", _counted_item)
+    try:
+        item_calls = 0
+        gn, ok = t731.clip_and_check_finite_on_device(params, loss.detach(), max_norm=1.0)
+        assert item_calls == 0, f"Expected 0 .item() calls in clip_and_check_finite_on_device, got {item_calls}"
+    finally:
+        monkeypatch.setattr(torch.Tensor, "item", orig_item)
+    assert bool(ok.item()) is True and math.isfinite(float(gn.item()))
+
+    # 3. Non-finite mutant: zeros grads on-device (protects weights!) and flags all_finite=False with 0 `.item()` calls
+    params_bad = [nn.Parameter(torch.ones(4, 4)) for _ in range(20)]
+    opt_bad = torch.optim.SGD(params_bad, lr=0.1)
+    for p in params_bad:
+        p.grad = torch.ones_like(p)
+    params_bad[7].grad[0, 0] = float("nan")
+    monkeypatch.setattr(torch.Tensor, "item", _counted_item)
+    try:
+        item_calls = 0
+        _gn_bad, ok_bad = t731.clip_and_check_finite_on_device(params_bad, torch.tensor(1.0), max_norm=1.0)
+        assert item_calls == 0, f"Expected 0 .item() calls on NaN grad check, got {item_calls}"
+        opt_bad.step()
+    finally:
+        monkeypatch.setattr(torch.Tensor, "item", orig_item)
+    assert bool(ok_bad.item()) is False
+    # Weights must remain 100% finite and uncorrupted despite opt.step()!
+    assert all(bool(torch.isfinite(p).all().item()) for p in params_bad)
+    assert all(float((p - 1.0).abs().max().item()) == 0.0 for p in params_bad)
+
+    # 4. End-to-end 3-step run with log_every=3 proves `.item()` happens ONLY on step 3 (not steps 1 or 2)
+    per_step_item_counts: list[int] = []
+    orig_clip = t731.clip_and_check_finite_on_device
+
+    def _spy_clip(*args: Any, **kwargs: Any) -> tuple[torch.Tensor, torch.Tensor]:
+        nonlocal item_calls
+        item_calls = 0
+        out = orig_clip(*args, **kwargs)
+        per_step_item_counts.append(item_calls)
+        return out
+
+    monkeypatch.setattr(t731, "clip_and_check_finite_on_device", _spy_clip)
+    monkeypatch.setattr(torch.Tensor, "item", _counted_item)
+    try:
+        smoke_cfg = t731.Train731Config(
+            preset="tiny",
+            steps=3,
+            batch_size=2,
+            u_static=4,
+            micro_bs=2,
+            queue_size=4,
+            log_every=3,
+            enable_self_distill=False,
+        )
+        t731.run_synthetic_smoke(smoke_cfg, out_dir=tmp_path / "sync_check")
+    finally:
+        monkeypatch.setattr(torch.Tensor, "item", orig_item)
+        monkeypatch.setattr(t731, "clip_and_check_finite_on_device", orig_clip)
+
+    assert per_step_item_counts == [0, 0, 0], f"Expected 0 .item() inside clip/finite check per step, got {per_step_item_counts}"
+
+
+# ---------------------------------------------------------------------------
+# Deep Arch Audit P0 (#1-#8) & P1 (#1-#4) Regression Tests
+# ---------------------------------------------------------------------------
+
+
+def test_p0_1_csls_off_or_detached_in_train_active_at_eval() -> None:
+    """P0-1: top5_csls is OFF by default in train (zero cluster-repulsion grad), detached if opted in, ON at eval."""
+    torch.manual_seed(801)
+    hstu_cfg = AudioHSTUConfig.tiny(d_aspect=16)
+    hstu = AudioHSTUColBERT(hstu_cfg).train()
+    B, L, C = 2, 6, 8
+
+    hist = _make_synthetic_track_feats((B, L), d_aspect=16, seed=802)
+    eng = _make_synthetic_engagement(B, L, seed=803)
+    hm = torch.ones(B, L, dtype=torch.bool)
+    cand = _make_synthetic_track_feats((C,), d_aspect=16, seed=804)
+    cand.aspects.requires_grad_(True)
+
+    # 1. Default train(): r_top5 == 0.0 (disabled -> zero cluster-repulsion gradient!)
+    out_tr = hstu(hist, eng, hm, cand)
+    assert float(out_tr["r_top5"].abs().max().item()) == 0.0
+    assert torch.allclose(out_tr["sim_raw"], out_tr["sim_raw"], atol=0.0)
+
+    # 2. Opt-in apply_csls_in_train=True + detach_csls_in_train=True: r_top5 non-zero, yet d(r_top5)/d(cand) == 0.0!
+    hstu_det = AudioHSTUColBERT(AudioHSTUConfig.tiny(d_aspect=16, apply_csls_in_train=True, detach_csls_in_train=True)).train()
+    c_asp_in = cand.aspects.detach().clone().requires_grad_(True)
+    cand_det = TrackV3Features(aspects=c_asp_in, arc_tokens=cand.arc_tokens, dynamics_16=cand.dynamics_16)
+    out_det = hstu_det(hist, eng, hm, cand_det)
+    assert float(out_det["r_top5"].abs().max().item()) > 0.0
+    assert not out_det["r_top5"].requires_grad, "r_top5 MUST be strictly detached during training!"
+
+    # 3. Eval mode: top5_csls active and non-zero
+    hstu.eval()
+    with torch.no_grad():
+        out_ev = hstu(hist, eng, hm, cand.to(dtype=torch.float32))
+    assert float(out_ev["r_top5"].abs().max().item()) > 0.0
+
+
+def test_p0_2_w2_crop_rel_pos_and_dur_mlp_invariance() -> None:
+    """P0-2: W=2 crops ALWAYS get rel_pos == [0.25, 0.75] across all start offsets AND dur_mlp is masked for W<=2."""
+    torch.manual_seed(811)
+    enc_cfg = EncoderV3Config.tiny()
+    enc = EncoderV3ChunkAggNet(enc_cfg).eval()
+    S = enc_cfg.max_windows
+    M, Da = enc_cfg.n_aspects, enc_cfg.d_aspect
+
+    # Two fixed 15s chunk embeddings placed at EVERY valid start offset 0..S-2
+    c_two = torch.randn(1, 2, M, Da)
+    c_two = c_two / c_two.norm(dim=-1, keepdim=True).clamp_min(1e-6)
+    d_two = torch.randn(1, 2, enc_cfg.dynamics_dim)
+
+    ref_out = None
+    for start in range(S - 1):
+        ca = torch.zeros(1, S, M, Da)
+        cd = torch.zeros(1, S, enc_cfg.dynamics_dim)
+        wm = torch.zeros(1, S, dtype=torch.bool)
+        ca[0, start : start + 2] = c_two[0]
+        cd[0, start : start + 2] = d_two[0]
+        wm[0, start : start + 2] = True
+
+        rp = compute_relative_window_positions(wm)
+        assert torch.allclose(rp[0, start : start + 2], torch.tensor([0.25, 0.75]), atol=1e-7), (
+            f"W=2 crop at start={start} got rel_pos={rp[0, start:start+2].tolist()}, expected [0.25, 0.75]"
+        )
+
+        # Also pass wildly different duration_sec (30s vs 360s) -> must produce IDENTICAL outputs when W=2!
+        with torch.no_grad():
+            o_30 = enc.agg_net(ca, cd, wm, duration_sec=torch.tensor([30.0]))
+            o_360 = enc.agg_net(ca, cd, wm, duration_sec=torch.tensor([360.0]))
+        assert float((o_30["aspects"] - o_360["aspects"]).abs().max().item()) == 0.0, "dur_mlp leaked on W=2!"
+        assert float((o_30["arc_tokens"] - o_360["arc_tokens"]).abs().max().item()) == 0.0
+        if ref_out is None:
+            ref_out = o_30
+        else:
+            diff_a = float((ref_out["aspects"] - o_30["aspects"]).abs().max().item())
+            diff_r = float((ref_out["arc_tokens"] - o_30["arc_tokens"]).abs().max().item())
+            assert diff_a < 1e-6 and diff_r < 1e-6, f"W=2 start offset {start} shifted output: {diff_a:.2e}, {diff_r:.2e}"
+
+    # Verify full-length W=6 tracks DO use dur_mlp (duration_sec 90s vs 360s differs!)
+    ca_full = torch.randn(1, S, M, Da)
+    cd_full = torch.randn(1, S, enc_cfg.dynamics_dim)
+    wm_full = torch.ones(1, S, dtype=torch.bool)
+    with torch.no_grad():
+        f_90 = enc.agg_net(ca_full, cd_full, wm_full, duration_sec=torch.tensor([90.0]))
+        f_360 = enc.agg_net(ca_full, cd_full, wm_full, duration_sec=torch.tensor([360.0]))
+    assert float((f_90["aspects"] - f_360["aspects"]).abs().max().item()) > 1e-5
+
+
+def test_p0_3_warmstart_diff_lambda_bounds_zero_mutation() -> None:
+    """P0-3: from_622b_warmstart sets diff_lambda_bounds=None so all 12 layers match #622b to <1e-5."""
+    ws_prod = EncoderV3Config.from_622b_warmstart()
+    assert ws_prod.diff_lambda_bounds is None, f"Expected diff_lambda_bounds=None on warmstart, got {ws_prod.diff_lambda_bounds}"
+
+    torch.manual_seed(821)
+    v3_ws_cfg = EncoderV3Config.tiny(
+        cross_attn_qk_norm=False,
+        diff_lambda_bounds=None,
+        layer_scale_init=1.0,
+        drop_path_rate=0.0,
+        pool_cf_temperature=3.0,
+    )
+    v2_cfg = v3_ws_cfg.to_encoder_v2_config()
+    v2_cfg.layer_scale_init = 0.0
+    v2_cfg.diff_lambda_bounds = None
+    v2_m = EncoderV2Base(v2_cfg).eval()
+    v3_m = EncoderV3ChunkAggNet(v3_ws_cfg).eval()
+    v3_m.load_from_encoder_v2_622b({"model_state": v2_m.state_dict()}, strict_step0_parity=True)
+
+    feats = torch.randn(2, 240, 36)
+    aux = torch.randn(2, 36, 4)
+    with torch.no_grad():
+        o2 = v2_m.forward_features(feats, aux, include_cf=True)
+        o3 = v3_m.forward(feats, aux, include_cf=True)
+    for k in ("mulan_emb", "clap2_emb", "mert_emb", "cf_emb", "dynamics_16"):
+        diff = float((o2[k] - o3[k]).abs().max().item())
+        assert diff < 1e-5, f"Warm-start diff_lambda mutation on {k}: {diff}"
+
+
+def test_p0_4_gate_bf16_non_starvation_staggered_taps_and_decorr() -> None:
+    """P0-4: >=0.05 gates stay live in bf16, asym_scorer[1] has non-zero step-0 grad, staggered taps, CKA decorr works."""
+    torch.manual_seed(831)
+    cfg = EncoderV3Config.tiny()
+    assert cfg.aspect_res_gate_init >= 0.05
+    assert cfg.agg_layer_scale_init >= 0.05
+    assert cfg.agg_res_gate_init >= 0.05
+
+    enc = EncoderV3ChunkAggNet(cfg).train()
+
+    # 1. Verify staggered tap priors: early/mid prior for timbre vs top prior for mood/taste
+    w_timbre = torch.softmax(enc.aspect_bank.adapters["v_timbre_inst"].tap_logits, dim=0)
+    w_taste = torch.softmax(enc.aspect_bank.adapters["v_taste_direct"].tap_logits, dim=0)
+    assert float(w_timbre[0].item()) > float(w_timbre[-1].item())
+    assert float(w_taste[-1].item()) > float(w_taste[0].item())
+
+    # 2. bf16 forward + backward: verify asym_scorer[1], agg_gate, and all 8 res_gates receive live non-zero grads
+    wf = torch.randn(4, cfg.max_windows, 240, 36)
+    wa = torch.randn(4, cfg.max_windows, 36, 4)
+    wm = torch.ones(4, cfg.max_windows, dtype=torch.bool)
+    with torch.amp.autocast(device_type="cpu", dtype=torch.bfloat16):
+        out = enc.forward_windows(wf, wa, wm)
+        decorr = compute_cross_aspect_decorrelation_loss(out["aspects"])
+        loss = (out["aspects"].float() ** 2).mean() + out["aspects"].float().sum() * 0.01 + decorr
+    loss.backward()
+
+    assert enc.agg_net.asym_scorer[1].weight.grad is not None
+    assert float(enc.agg_net.asym_scorer[1].weight.grad.abs().max().item()) > 0.0, "asym_scorer[1] starved at step 0!"
+    assert enc.agg_net.agg_gate.grad is not None
+    assert float(enc.agg_net.agg_gate.grad.abs().max().item()) > 0.0, "agg_gate starved in bf16!"
+    for name, ad in enc.aspect_bank.adapters.items():
+        assert ad.res_gate.grad is not None and float(ad.res_gate.grad.abs().max().item()) > 0.0, f"{name} res_gate starved!"
+
+    # 3. Cross-aspect decorrelation mutant: identical/rotated copies -> CKA ~ 1.0 vs independent -> small
+    z_base = torch.randn(32, 16)
+    q_rot = torch.linalg.qr(torch.randn(16, 16)).Q
+    z_copy = torch.stack([z_base if i % 2 == 0 else z_base @ q_rot for i in range(8)], dim=1).requires_grad_(True)
+    l_copy = compute_cross_aspect_decorrelation_loss(z_copy)
+    assert float(l_copy.item()) > 0.99, f"Expected CKA ~ 1.0 for orthogonally rotated aspect copies, got {l_copy.item()}"
+    l_copy.backward()
+    assert z_copy.grad is not None and float(z_copy.grad.abs().max().item()) > 0.0
+
+    z_indep = torch.randn(64, 8, 16)
+    l_indep = compute_cross_aspect_decorrelation_loss(z_indep)
+    assert float(l_indep.item()) < 0.25, f"Expected low CKA for independent aspects, got {l_indep.item()}"
+
+
+def test_p0_5_w_item_joint_freeze_and_affine_fold_fail_closed() -> None:
+    """P0-5: joint co-train freezes W_item_a = I; hstu_only unfreezes it; non-zero affine -mu fails closed."""
+    enc = EncoderV3ChunkAggNet(EncoderV3Config.tiny())
+    hstu = AudioHSTUColBERT(AudioHSTUConfig.tiny(d_aspect=enc.cfg.d_aspect))
+
+    hstu.configure_item_projection_trainable(False, reset_to_identity=True)
+    assert not hstu.item_aspect_proj.requires_grad
+    eye = torch.eye(enc.cfg.d_aspect).unsqueeze(0).expand(8, enc.cfg.d_aspect, enc.cfg.d_aspect)
+    assert float((hstu.item_aspect_proj - eye).abs().max().item()) == 0.0
+
+    hstu.configure_item_projection_trainable(True)
+    assert hstu.item_aspect_proj.requires_grad
+
+    # Non-zero PCAWhitener affine mean shift MUST fail closed!
+    mu_nonzero = torch.full((8, enc.cfg.d_aspect), 0.1)
+    with pytest.raises(ValueError, match="Cannot fold non-zero affine mean shift"):
+        fuse_item_projection_into_encoder(enc, hstu, extra_mean_shift=mu_nonzero)
+
+
+def test_p0_6_tier_minus_1_excluded_from_skip_veto() -> None:
+    """P0-6: Tier -1 (one-and-done) is strictly excluded from SkipVetoHead and routed to oad_margin_weight=0.15-0.20."""
+    torch.manual_seed(851)
+    hstu = AudioHSTUColBERT(AudioHSTUConfig.tiny(d_aspect=16)).eval()
+    B, L, C = 2, 6, 5
+    hist = _make_synthetic_track_feats((B, L), d_aspect=16, seed=852)
+    cand = _make_synthetic_track_feats((C,), d_aspect=16, seed=853)
+    hm = torch.ones(B, L, dtype=torch.bool)
+
+    # User 0: Tier -1 (one-and-done) + Tier +1/+2 ONLY (NO Tier -2, NO skip_proxy!) -> has_neg MUST be False & veto == 0.0!
+    # User 1: Has Tier -2 -> has_neg MUST be True!
+    tiers = torch.tensor(
+        [
+            [ENGAGEMENT_TIER_ONE_AND_DONE, ENGAGEMENT_TIER_ONE_AND_DONE, ENGAGEMENT_TIER_EXPLORATORY, ENGAGEMENT_TIER_STICKY, ENGAGEMENT_TIER_ONE_AND_DONE, ENGAGEMENT_TIER_EXPLORATORY],
+            [ENGAGEMENT_TIER_SKIP, ENGAGEMENT_TIER_EXPLORATORY, ENGAGEMENT_TIER_STICKY, ENGAGEMENT_TIER_EXPLORATORY, ENGAGEMENT_TIER_EXPLORATORY, ENGAGEMENT_TIER_STICKY],
+        ],
+        dtype=torch.long,
+    )
+    eng = GradedEngagement(
+        tier=tiers,
+        delta_prev_sec=torch.full((B, L), 120.0),
+        session_id=torch.zeros(B, L, dtype=torch.long),
+        play_count=torch.ones(B, L),
+        completion_ratio=torch.full((B, L), 0.8),
+        is_skip_proxy=None,
+    )
+    with torch.no_grad():
+        out = hstu(hist, eng, hm, cand)
+    assert bool(out["has_neg"][0].item()) is False, "Tier -1 leaked into SkipVetoHead!"
+    assert float(out["veto"][0].abs().max().item()) == 0.0, "Non-zero veto produced from Tier -1!"
+    assert bool(out["has_neg"][1].item()) is True
+
+    lcfg = AudioHSTULossConfig()
+    assert 0.15 <= lcfg.oad_margin_weight <= 0.20
+
+
+def test_p0_7_hstu_per_head_norm_and_fast_med_rms_balance() -> None:
+    """P0-7: per-head RMSNorm + active-mass non-negative attention eliminates 3.4x fast-head crush at L=256."""
+    torch.manual_seed(861)
+    hstu_cfg = AudioHSTUConfig.tiny(d_model=128, n_heads=8, n_layers=2, max_fast_len=256)
+    blk = AudioHSTUColBERT(hstu_cfg).hstu_blocks[0].eval()
+    assert blk.attn_norm.weight.shape == (hstu_cfg.d_model // hstu_cfg.n_heads,), "Expected per-head RMSNorm(head_dim)!"
+
+    B, L, D = 2, 256, 128
+    H, Dh = 8, 16
+    x = torch.randn(B, L, D)
+    vm = torch.ones(B, L, dtype=torch.bool)
+    # Realistic multi-day listening span (minutes inside session, hours/days across sessions)
+    dt = torch.where(torch.arange(L) % 12 == 0, torch.full((L,), 86400.0), torch.full((L,), 180.0))
+    cum_t = torch.cumsum(dt, dim=0).unsqueeze(0).expand(B, L)
+    sess = (torch.arange(L) // 12).unsqueeze(0).expand(B, L)
+
+    from eigenrhythm.encoder_v1.model import _build_rope_cache
+
+    cos, sin = _build_rope_cache(L, Dh)
+    captured: list[torch.Tensor] = []
+
+    def _hook(_mod: nn.Module, _inp: Any, out: torch.Tensor) -> None:
+        captured.append(out.detach())
+
+    handle = blk.attn_norm.register_forward_hook(_hook)
+    try:
+        with torch.no_grad():
+            y = blk(x, cos, sin, vm, cum_t, sess)
+    finally:
+        handle.remove()
+
+    assert torch.isfinite(y).all()
+    normed_h = captured[0]  # (B, L, H, Dh)
+    fast_rms = float(normed_h[:, :, : H // 2, :].float().pow(2).mean().sqrt().item())
+    med_rms = float(normed_h[:, :, H // 2 :, :].float().pow(2).mean().sqrt().item())
+    ratio = fast_rms / max(med_rms, 1e-6)
+    assert 0.6 <= ratio <= 1.6, f"Fast/medium head RMS imbalanced at L=256: ratio={ratio:.3f} (fast={fast_rms:.3f}, med={med_rms:.3f})"
+
+
+def test_p0_8_packed_window_equivalence_and_mix_db_invariance() -> None:
+    """P0-8: static W_total window packing matches full B*S (<1e-5) with fewer chunk FLOPs + +6 dB mix_db gives cos=1.0000."""
+    torch.manual_seed(871)
+    enc_cfg = EncoderV3Config.tiny()
+    enc = EncoderV3ChunkAggNet(enc_cfg).eval()
+    B, S, Tf = 4, enc_cfg.max_windows, 36
+    wf = torch.randn(B, S, 240, Tf)
+    wa = torch.randn(B, S, Tf, 4)
+    # 9 active windows out of 24 total (W_cap = 12 saves 2x chunk FLOPs!)
+    wm = torch.zeros(B, S, dtype=torch.bool)
+    wm[0, :3] = True
+    wm[1, 1:3] = True
+    wm[2, :2] = True
+    wm[3, 2:4] = True
+
+    called_batch_sizes: list[int] = []
+    orig_fc = enc.forward_chunk
+
+    def _spy_fc(f: torch.Tensor, a: torch.Tensor, **kw: Any) -> dict[str, torch.Tensor]:
+        called_batch_sizes.append(int(f.shape[0]))
+        return orig_fc(f, a, **kw)
+
+    enc.forward_chunk = _spy_fc  # type: ignore[method-assign]
+    try:
+        with torch.no_grad():
+            o_full = enc.forward_windows(wf, wa, wm, packed_window_cap=None)
+            o_pack = enc.forward_windows(wf, wa, wm, packed_window_cap=12)
+    finally:
+        enc.forward_chunk = orig_fc  # type: ignore[method-assign]
+
+    assert called_batch_sizes == [B * S, 12], f"Expected chunk batch sizes [24, 12], got {called_batch_sizes}"
+    for k in ("aspects", "arc_tokens", "dynamics_16", "window_weights", "mulan_emb", "cf_emb"):
+        diff = float((o_full[k] - o_pack[k]).abs().max().item())
+        assert diff < 1e-5, f"Packed W_total mismatch on {k}: max_abs={diff}"
+
+    # Verify +6 dB mix_db invariance (dynamics[:, 8] == mix_db) across AspectBank, AggNet, AND AudioHSTU!
+    M, Da = enc_cfg.n_aspects, enc_cfg.d_aspect
+    ca = torch.randn(2, S, M, Da)
+    ca = ca / ca.norm(dim=-1, keepdim=True).clamp_min(1e-6)
+    cd = torch.randn(2, S, enc_cfg.dynamics_dim)
+    cd_plus6 = cd.clone()
+    cd_plus6[:, :, MIX_DB_DYNAMICS_INDEX] += 6.0  # +6 dB mix_db shift!
+
+    with torch.no_grad():
+        agg0 = enc.agg_net(ca, cd, wm[:2])
+        agg6 = enc.agg_net(ca, cd_plus6, wm[:2])
+    cos_agg = float((agg0["aspects"] * agg6["aspects"]).sum(dim=-1).min().item())
+    assert cos_agg > 0.99999, f"AggNet leaked mix_db (+6 dB): min_cos={cos_agg}"
+    assert float((agg0["arc_tokens"] - agg6["arc_tokens"]).abs().max().item()) < 1e-6
+
+    hstu = AudioHSTUColBERT(AudioHSTUConfig.tiny(d_aspect=Da)).eval()
+    hist0 = _make_synthetic_track_feats((2, 4), d_aspect=Da, seed=872)
+    hist6 = TrackV3Features(
+        aspects=hist0.aspects.clone(),
+        arc_tokens=hist0.arc_tokens.clone(),
+        dynamics_16=hist0.dynamics_16.clone(),
+    )
+    hist6.dynamics_16[:, :, MIX_DB_DYNAMICS_INDEX] += 6.0
+    cand = _make_synthetic_track_feats((6,), d_aspect=Da, seed=873)
+    eng = _make_synthetic_engagement(2, 4, seed=874)
+    hm = torch.ones(2, 4, dtype=torch.bool)
+    with torch.no_grad():
+        h0 = hstu(hist0, eng, hm, cand)
+        h6 = hstu(hist6, eng, hm, cand)
+    assert float((h0["logits"] - h6["logits"]).abs().max().item()) < 1e-6, "AudioHSTU leaked mix_db (+6 dB)!"
+
+
+def test_p1_upgrades_logq_frozen_temp_proto_balance_and_self_attn() -> None:
+    """P1 upgrades: log-Q debiasing, frozen temp=1.0, proto_balance replaces ListNet, maxsim schedule + proto self-attn."""
+    torch.manual_seed(881)
+    hstu_cfg = AudioHSTUConfig.tiny(d_aspect=16)
+    hstu = AudioHSTUColBERT(hstu_cfg).train()
+
+    # 1. Frozen temperature=1.0 buffer (not trainable parameter!) + post-hoc calibration setter
+    param_names = {n for n, _ in hstu.named_parameters()}
+    assert "raw_temperature" not in param_names, "temperature must be frozen buffer during training!"
+    assert float(hstu.temperature.item()) == 1.0
+    hstu.set_posthoc_temperature(2.0)
+    assert float(hstu.temperature.item()) == 2.0
+    hstu.set_posthoc_temperature(1.0)
+
+    # 2. Smooth-to-sharp maxsim_temp schedule (0.12 -> 0.03) + buffer update
+    assert abs(scheduled_maxsim_temp(1, 100, t_start=0.12, t_end=0.03) - 0.12) < 1e-6
+    assert abs(scheduled_maxsim_temp(100, 100, t_start=0.12, t_end=0.03) - 0.03) < 1e-6
+    hstu.set_maxsim_temp(0.05)
+    assert abs(float(hstu.maxsim_temp_buf.item()) - 0.05) < 1e-6
+
+    # 3. ListNet disabled by default; proto_balance active & lower for orthogonal prototypes than collapsed copies
+    lcfg = AudioHSTULossConfig()
+    assert lcfg.listnet_weight == 0.0 and lcfg.proto_balance_weight > 0.0
+    loss_fn = AudioHSTULoss(lcfg)
+
+    B, L, C = 2, 6, 8
+    hist = _make_synthetic_track_feats((B, L), d_aspect=16, seed=882)
+    cand = _make_synthetic_track_feats((C,), d_aspect=16, seed=883)
+    eng = _make_synthetic_engagement(B, L, seed=884)
+    hm = torch.ones(B, L, dtype=torch.bool)
+    pos_m = torch.zeros(B, C, dtype=torch.bool)
+    pos_m[0, 0] = True
+    pos_m[1, 1] = True
+
+    out = hstu(hist, eng, hm, cand)
+    log_q = torch.tensor([-2.0, -10.0, -3.0, -8.0, -4.0, -9.0, -5.0, -6.0])
+    l_no_q = loss_fn(out["logits"], pos_m, q_pos=out["q_pos"], sim_pm=out["sim_pm"], g_u=out["g_u"])
+    l_with_q = loss_fn(out["logits"], pos_m, log_q_cand=log_q, q_pos=out["q_pos"], sim_pm=out["sim_pm"], g_u=out["g_u"])
+    assert float(l_with_q.listnet.item()) == 0.0
+    assert float(l_with_q.proto_balance.item()) > 0.0
+    assert abs(float(l_no_q.infonce.item()) - float(l_with_q.infonce.item())) > 1e-3, "log_q_cand had no effect on InfoNCE!"
+
+    # 4. Prototype self-attention receives live gradients
+    l_with_q.total.backward()
+    assert len(hstu.pos_self_blocks) == 1
+    assert hstu.pos_self_blocks[0].qkv.weight.grad is not None
+    assert float(hstu.pos_self_blocks[0].qkv.weight.grad.abs().max().item()) > 0.0

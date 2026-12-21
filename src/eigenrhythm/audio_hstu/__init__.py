@@ -12,6 +12,7 @@ from eigenrhythm.audio_hstu.losses import (
     AudioHSTULoss,
     AudioHSTULossConfig,
     AudioHSTULossOutput,
+    scheduled_maxsim_temp,
 )
 from eigenrhythm.audio_hstu.model import (
     AspectSkipVetoHead,
@@ -44,4 +45,5 @@ __all__ = [
     "TrackV3Features",
     "compute_static_top5_csls_hubness",
     "fuse_item_projection_into_encoder",
+    "scheduled_maxsim_temp",
 ]

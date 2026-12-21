@@ -12,20 +12,25 @@ from eigenrhythm.encoder_v3.losses import (
     apply_variable_w_crop_dropout,
     compute_622b_anchor_loss,
     compute_aspect_uniformity_loss,
+    compute_cross_aspect_decorrelation_loss,
     compute_encoder_v3_aux_losses,
     compute_optional_teacher_distill_loss,
     compute_preview_parity_dino_loss,
     compute_vocal_lyric_teacher_loss,
 )
 from eigenrhythm.encoder_v3.model import (
+    MIX_DB_DYNAMICS_INDEX,
     AspectTapAdapterBank,
     EncoderV3ChunkAggNet,
     SongStructureAggNet,
     TemperedAttentiveStatsPool,
+    compute_relative_window_positions,
+    mask_mix_db_from_dynamics,
 )
 
 __all__ = [
     "ASPECT_NAMES_8",
+    "MIX_DB_DYNAMICS_INDEX",
     "OPTIONAL_TEACHER_NAMES",
     "TASTE_DIRECT_ASPECT_INDEX",
     "VOCAL_LYRIC_ASPECT_INDEX",
@@ -38,8 +43,11 @@ __all__ = [
     "apply_variable_w_crop_dropout",
     "compute_622b_anchor_loss",
     "compute_aspect_uniformity_loss",
+    "compute_cross_aspect_decorrelation_loss",
     "compute_encoder_v3_aux_losses",
     "compute_optional_teacher_distill_loss",
     "compute_preview_parity_dino_loss",
+    "compute_relative_window_positions",
     "compute_vocal_lyric_teacher_loss",
+    "mask_mix_db_from_dynamics",
 ]

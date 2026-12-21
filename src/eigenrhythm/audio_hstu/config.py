@@ -45,13 +45,16 @@ class AudioHSTUConfig:
     n_slow_heads: int = 8
     slow_ffn_dim: int = 1024
 
-    # Aspect-Routed ColBERT MaxSim Positive Prototypes (K_u = 16..32)
+    # Aspect-Routed ColBERT MaxSim Positive Prototypes (K_u = 16..32) + Prototype Self-Attn (P1)
     n_pos_prototypes: int = 24
     n_pos_cross_layers: int = 1
+    n_pos_self_layers: int = 1  # P1: 1 lightweight self-attention layer across K_u=24 prototypes
     pos_cross_ffn_dim: int = 1536
-    maxsim_temp: float = 0.0  # 0.0 => exact hard max_m; >0 => smooth logsumexp
+    maxsim_temp: float = 0.12        # P1: smooth-to-sharp schedule (0.12 -> 0.03; <=0 => hard max)
+    maxsim_temp_start: float = 0.12
+    maxsim_temp_end: float = 0.03
 
-    # Skip/One-and-Done Veto Head (K_neg = 4..8)
+    # Skip Veto Head (K_neg = 4..8, strictly Tier -2 only; Tier -1 excluded per P0-6!)
     n_neg_prototypes: int = 6
     d_neg: int = 512
     n_neg_heads: int = 8
@@ -61,11 +64,16 @@ class AudioHSTUConfig:
     veto_init_margin: float = 0.25
     veto_init_beta: float = 4.0
 
-    # top5_csls anti-hubness & bounded calibrated scoring
+    # top5_csls anti-hubness (P0-1: OFF in train by default, ON at eval; detached if enabled in train)
     csls_k: int = 5
     csls_init_alpha: float = 0.25
     max_csls_alpha: float = 1.0
+    apply_csls_in_train: bool = False
+    detach_csls_in_train: bool = True
+    # P0-5: freeze W_item_a = I during joint co-train so EncoderV3.final_aspect_proj is the single linear head
+    freeze_item_proj_in_joint: bool = True
     arc_bonus_init: float = 0.10
+    # P1: single bounded trainable logit_scale <= 32; temperature frozen to 1.0 in train (post-hoc val calibration only!)
     init_logit_scale: float = 8.0
     min_logit_scale: float = 1.0
     max_logit_scale: float = 32.0

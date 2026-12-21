@@ -37,6 +37,7 @@ class EncoderV3LossOutput:
     total: torch.Tensor
     uniformity_cov: torch.Tensor
     uniformity_var: torch.Tensor
+    cross_aspect_decorr: torch.Tensor
     anchor_622b: torch.Tensor
     dino_preview: torch.Tensor
     optional_teachers: torch.Tensor
@@ -79,6 +80,51 @@ def apply_variable_w_crop_dropout(
     crop_nonempty = crop_slice.any(dim=-1)
     eff_crop = do_crop & crop_nonempty
     return torch.where(eff_crop.unsqueeze(1), crop_slice, wm)
+
+
+def compute_cross_aspect_decorrelation_loss(
+    aspects: torch.Tensor,
+    valid_mask: torch.Tensor | None = None,
+    *,
+    include_taste_direct: bool = True,
+) -> torch.Tensor:
+    """P0-4 cross-aspect off-diagonal linear CKA / HSIC decorrelation loss (`i != j` across `M_a = 8` aspects).
+
+    Rotation- and scale-invariant via centered batch-dual Gram matrices `G_m = A_m @ A_m^T` (`(M, B, B)`):
+    `CKA(A_i, A_j) = <G_i, G_j>_F / (||G_i||_F * ||G_j||_F) in [0, 1]`. Penalizing off-diagonal
+    entries (`i != j`) prevents the 8 aspect adapters from collapsing into rotated copies of one another.
+    100% static-shape XLA-safe with exact `0.0` when `< 2` valid samples exist.
+    """
+    B, M, D = aspects.shape
+    device = aspects.device
+    zero = aspects.new_zeros((), dtype=torch.float32)
+    n_use = M if include_taste_direct else min(M, 7)
+    if B < 2 or n_use < 2:
+        return zero
+
+    vm = (
+        torch.ones((B,), device=device, dtype=torch.bool)
+        if valid_mask is None
+        else valid_mask.to(device=device, dtype=torch.bool)
+    )
+    n_valid = vm.float().sum()
+    vf = vm.float()[:, None, None]  # (B, 1, 1)
+
+    z = torch.nan_to_num(aspects[:, :n_use, :].float(), nan=0.0, posinf=0.0, neginf=0.0) * vf  # (B, M_use, D)
+    mean = z.sum(dim=0, keepdim=True) / n_valid.clamp_min(1.0)
+    centered = (z - mean) * vf  # (B, M_use, D)
+
+    # Batch-dual Gram matrices G_m = A_m @ A_m^T: (M_use, B, B)
+    gram = torch.einsum("bmd,nmd->mbn", centered, centered)
+    flat_g = gram.reshape(n_use, B * B)
+    g_norm = flat_g.norm(dim=-1, keepdim=True)
+    g_unit = torch.where(g_norm > 1e-6, flat_g / g_norm.clamp_min(1e-6), torch.zeros_like(flat_g))
+    cka_mat = g_unit @ g_unit.T  # (M_use, M_use)
+
+    off_diag = ~torch.eye(n_use, device=device, dtype=torch.bool)
+    n_pairs = float(n_use * (n_use - 1))
+    decorr = cka_mat.masked_select(off_diag).clamp_min(0.0).sum() / max(n_pairs, 1.0)
+    return torch.where(n_valid >= 2.0, decorr, zero)
 
 
 def compute_aspect_uniformity_loss(
@@ -304,18 +350,28 @@ def compute_encoder_v3_aux_losses(
     teacher_masks: Mapping[str, torch.Tensor] | None = None,
     uniformity_cov_weight: float = 0.05,
     uniformity_var_weight: float = 0.05,
+    cross_aspect_decorr_weight: float = 0.05,
     anchor_622b_weight: float = 0.05,
     dino_preview_weight: float = 0.0,
     optional_teacher_weight: float = 0.25,
     include_taste_direct: bool = True,
 ) -> EncoderV3LossOutput:
-    """Compute all auxiliary `EncoderV3` regularization, `#622b` anchor, opt-in DINO-A, and masked vocal/teacher losses."""
+    """Compute all auxiliary `EncoderV3` regularization, cross-aspect decorr, `#622b` anchor, opt-in DINO-A, and masked vocal/teacher losses."""
     l_cov, l_var = compute_aspect_uniformity_loss(
         outputs["aspects"],
         valid_mask=valid_mask,
         cov_weight=1.0 if float(uniformity_cov_weight) > 0.0 else 0.0,
         var_weight=1.0 if float(uniformity_var_weight) > 0.0 else 0.0,
         include_taste_direct=include_taste_direct,
+    )
+    l_decorr = (
+        compute_cross_aspect_decorrelation_loss(
+            outputs["aspects"],
+            valid_mask=valid_mask,
+            include_taste_direct=include_taste_direct,
+        )
+        if float(cross_aspect_decorr_weight) > 0.0
+        else outputs["aspects"].new_zeros((), dtype=torch.float32)
     )
     l_anc = compute_622b_anchor_loss(outputs, ref_622b_outputs, valid_mask=valid_mask)
     l_dino = (
@@ -338,6 +394,7 @@ def compute_encoder_v3_aux_losses(
     total = (
         float(uniformity_cov_weight) * l_cov
         + float(uniformity_var_weight) * l_var
+        + float(cross_aspect_decorr_weight) * l_decorr
         + float(anchor_622b_weight) * l_anc
         + float(dino_preview_weight) * l_dino
         + float(optional_teacher_weight) * l_teach
@@ -346,6 +403,7 @@ def compute_encoder_v3_aux_losses(
         total=total,
         uniformity_cov=l_cov,
         uniformity_var=l_var,
+        cross_aspect_decorr=l_decorr,
         anchor_622b=l_anc,
         dino_preview=l_dino,
         optional_teachers=l_teach,
