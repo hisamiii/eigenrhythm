@@ -125,55 +125,64 @@ def _load_sqlite_eval_suite_meta(db_path: Path) -> dict[str, set[str]]:
         tables = {
             r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
         }
-        if "users" in tables:
-            for (u,) in con.execute("SELECT user_name FROM users").fetchall():
-                if u:
-                    s = str(u)
-                    users_raw.add(s)
-                    un = normalize_text(s)
-                    if un:
-                        users_norm.add(un)
-        if "catalog_tracks" in tables:
-            cols = {
-                r[1] for r in con.execute("PRAGMA table_info(catalog_tracks)").fetchall()
-            }
-            sel = [
-                c
-                for c in (
-                    "artist",
-                    "title",
-                    "norm_artist",
-                    "norm_title",
-                    "recording_mbid",
-                    "artist_mbid",
-                    "deezer_track_id",
-                    "deezer_artist_id",
-                )
-                if c in cols
-            ]
-            rows = con.execute(f"SELECT {', '.join(sel)} FROM catalog_tracks").fetchall()
-            for row in rows:
-                rec = dict(zip(sel, row, strict=True))
-                meta = canonical_catalog_meta(rec)
-                for k in AUDIT_ID_FIELDS:
-                    if meta[k]:
-                        fields[k].add(meta[k])
-                # Also add split artist tokens & ensemble bases to art_norm / art_coll
-                a_src = rec.get("artist") or rec.get("norm_artist") or ""
-                t_src = rec.get("title") or rec.get("norm_title") or ""
-                if a_src:
-                    nk_set, ck_set = extract_artist_keys(str(a_src), title=str(t_src))
-                    for nk in nk_set:
-                        if nk:
-                            fields["art_norm"].add(nk)
-                            eb = strip_ensemble_suffixes(nk)
-                            if eb:
-                                fields["art_norm"].add(eb)
-                    for ck in ck_set:
-                        if ck:
-                            fields["art_coll"].add(ck)
+        if "users" not in tables or "catalog_tracks" not in tables:
+            raise ValueError(
+                f"FAIL-CLOSED: eval corpus SQLite {db_path} missing required tables "
+                f"(found={sorted(tables)}, need=['catalog_tracks', 'users'])"
+            )
+        for (u,) in con.execute("SELECT user_name FROM users").fetchall():
+            if u:
+                s = str(u)
+                users_raw.add(s)
+                un = normalize_text(s)
+                if un:
+                    users_norm.add(un)
+        cols = {
+            r[1] for r in con.execute("PRAGMA table_info(catalog_tracks)").fetchall()
+        }
+        sel = [
+            c
+            for c in (
+                "artist",
+                "title",
+                "norm_artist",
+                "norm_title",
+                "recording_mbid",
+                "artist_mbid",
+                "deezer_track_id",
+                "deezer_artist_id",
+            )
+            if c in cols
+        ]
+        if not sel:
+            raise ValueError(f"FAIL-CLOSED: catalog_tracks in {db_path} has no recognized ID columns")
+        rows = con.execute(f"SELECT {', '.join(sel)} FROM catalog_tracks").fetchall()
+        for row in rows:
+            rec = dict(zip(sel, row, strict=True))
+            meta = canonical_catalog_meta(rec)
+            for k in AUDIT_ID_FIELDS:
+                if meta[k]:
+                    fields[k].add(meta[k])
+            # Also add split artist tokens & ensemble bases to art_norm / art_coll
+            a_src = rec.get("artist") or rec.get("norm_artist") or ""
+            t_src = rec.get("title") or rec.get("norm_title") or ""
+            if a_src:
+                nk_set, ck_set = extract_artist_keys(str(a_src), title=str(t_src))
+                for nk in nk_set:
+                    if nk:
+                        fields["art_norm"].add(nk)
+                        eb = strip_ensemble_suffixes(nk)
+                        if eb:
+                            fields["art_norm"].add(eb)
+                for ck in ck_set:
+                    if ck:
+                        fields["art_coll"].add(ck)
     finally:
         con.close()
+    if not users_raw or not users_norm:
+        raise ValueError(f"FAIL-CLOSED: eval corpus SQLite {db_path} has empty users table")
+    if not any(fields.values()):
+        raise ValueError(f"FAIL-CLOSED: eval corpus SQLite {db_path} has empty catalog_tracks table")
     return {
         "users_raw": users_raw,
         "users_norm": users_norm,
@@ -372,6 +381,30 @@ class ZeroLeakageBlocklist:
         root = Path(data_dir)
         bl = cls()
 
+        # 0. Fail-closed presence check for required eval blocklist artifacts
+        required_files = [
+            root / "library.db",
+            root / "bench_p6/fast_pack_p6f.npz",
+            root / "wave3_dataprep/wave3_blocklist.json",
+            root / "wave4_expansion/wave4_blocklist.json",
+        ]
+        if require_sealed_mpd:
+            required_files.extend(
+                [
+                    root / "academic_suite/spotify_mpd_sealed/sealed_mpd_split.npz",
+                    root / "academic_suite/spotify_mpd_sealed/sealed_mpd_manifest.json",
+                ]
+            )
+        missing_req = [str(p) for p in required_files if not p.is_file()]
+        if missing_req:
+            raise FileNotFoundError(
+                f"FAIL-CLOSED: required eval blocklist artifact(s) missing: {missing_req}"
+            )
+        if require_s2026_final_test and lb_dir is None:
+            raise FileNotFoundError(
+                "FAIL-CLOSED: require_s2026_final_test=True requires non-None lb_dir"
+            )
+
         # 1. Reuse existing base ZeroLeakageBlocklist (p6, ug1k, wave3/4 blocklists, library.db)
         base = _BaseZeroLeakageBlocklist.from_data_dir(
             root,
@@ -388,6 +421,16 @@ class ZeroLeakageBlocklist:
         bl.blocked_artist_mbids.update(base.blocked_art_mbids)
         bl.blocked_art_norm.update(base.blocked_artists_norm)
         bl.blocked_art_coll.update(base.blocked_artists_collapsed)
+        for tid in base.blocked_track_ids:
+            s_tid = str(tid).strip().lower()
+            if s_tid.startswith("deezer:"):
+                num = s_tid.split(":", 1)[1].strip()
+                if num:
+                    bl.blocked_deezer_track_ids.add(num)
+            elif s_tid.startswith("dz_"):
+                num = s_tid[3:].strip()
+                if num:
+                    bl.blocked_deezer_track_ids.add(num)
         for at in base.blocked_artist_titles_norm:
             bl.blocked_art_title_norm.add(at.replace("|||", "||"))
         for atc in base.blocked_artist_titles_collapsed:
@@ -422,11 +465,19 @@ class ZeroLeakageBlocklist:
             raise FileNotFoundError(
                 f"FAIL-CLOSED: sealed MPD split missing: {mpd_npz}"
             )
+        if require_sealed_mpd and len(bl.blocked_mpd_pids) < 3000:
+            raise ValueError(
+                f"FAIL-CLOSED: expected >= 3000 sealed MPD eval PIDs, got {len(bl.blocked_mpd_pids)}"
+            )
         if mpd_man.is_file():
             mm = json.loads(mpd_man.read_text(encoding="utf-8"))
             for sl in mm.get("slices_used", []) + mm.get("disjoint_slices", []):
                 bl.add_blocked_user(mpd_slice=str(sl))
             bl.loaded_sources.append("sealed_mpd_manifest.json")
+        elif require_sealed_mpd:
+            raise FileNotFoundError(
+                f"FAIL-CLOSED: sealed MPD manifest missing: {mpd_man}"
+            )
 
         # 4. Reconstruct sealed final_test (s2026) artist/track split without evaluating
         if lb_dir is not None:

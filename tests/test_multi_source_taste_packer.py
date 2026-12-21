@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+import sqlite3
 import sys
 from pathlib import Path
 
@@ -30,8 +32,11 @@ from pack_multi_source_taste_v2 import (  # noqa: E402
     SOURCE_MPD,
     _parse_feedback_score,
     _write_csr_and_v2_signals,
+    build_or_load_canonical_mbid_map,
     compute_graded_engagement_v2,
+    resolve_causal_feedback_for_event,
 )
+from train_tastexfmr_causal22k import Causal22kDataset  # noqa: E402
 
 
 def _make_synthetic_blocklist() -> ZeroLeakageBlocklist:
@@ -220,8 +225,10 @@ def test_graded_engagement_strict_causality_and_signals() -> None:
     assert sig_train["sticky_flag"][2] == 0
     assert sig_train["sticky_flag"][6] == 1
 
-    # Check rapid_advance_skip_flag & causal prev_is_skip_proxy
-    assert sig_train["rapid_advance_skip_flag"][3] == 1
+    # Check strictly causal rapid_advance_skip_flag (prev_is_skip_proxy) vs target label
+    assert sig_train["target_rapid_advance_skip_flag"][3] == 1
+    assert sig_train["rapid_advance_skip_flag"][3] == 0
+    assert sig_train["rapid_advance_skip_flag"][4] == 1
     assert sig_train["prev_is_skip_proxy"][3] == 0
     assert sig_train["prev_is_skip_proxy"][4] == 1
 
@@ -248,13 +255,24 @@ def test_graded_engagement_strict_causality_and_signals() -> None:
     fb_mut[t_cut + 1 :] = -1
 
     sig_mut = compute_graded_engagement_v2(items_mut, arts_mut, ts_mut, src_a, fb_mut, is_train=True)
-    causal_keys = list(CAUSAL_HISTORY_KEYS) + ["play_count_prior", "sticky_flag"]
+    causal_keys = list(CAUSAL_HISTORY_KEYS) + [
+        "play_count_prior",
+        "sticky_flag",
+        "rapid_advance_skip_flag",
+    ]
     for k in causal_keys:
         np.testing.assert_array_equal(
             sig_train[k][: t_cut + 1],
             sig_mut[k][: t_cut + 1],
             err_msg=f"CAUSALITY LEAK in {k} at <= {t_cut}",
         )
+
+    # Explicit feedback causality: future fb_ts > ts[t] must NOT overwrite earlier history at t
+    assert resolve_causal_feedback_for_event(ts_event=1000, fb_entry=(-1, 2000)) == 0
+    assert resolve_causal_feedback_for_event(ts_event=1999, fb_entry=(1, 2000)) == 0
+    assert resolve_causal_feedback_for_event(ts_event=2000, fb_entry=(-1, 2000)) == -1
+    assert resolve_causal_feedback_for_event(ts_event=2500, fb_entry=(1, 2000)) == 1
+    assert resolve_causal_feedback_for_event(ts_event=1000, fb_entry=(-1, 0)) == -1
 
 
 def test_mpd_playlist_disables_sequential_skip_and_sticky() -> None:
@@ -325,6 +343,7 @@ def test_shard_parity_with_shards_4096_v2_loader(tmp_path: Path) -> None:
             "sticky_flag.npy",
             "one_and_done_flag.npy",
             "rapid_advance_skip_flag.npy",
+            "target_rapid_advance_skip_flag.npy",
         ]
     )
     for fname in expected_v2:
@@ -376,3 +395,143 @@ def test_real_data_ro_blocklist_smoke() -> None:
     )
     assert rep["zero_overlap_verified"] is True
     assert rep["total_violations"] == 0
+
+
+def test_fail_closed_missing_and_empty_eval_artifacts(tmp_path: Path) -> None:
+    """Fix #1: fail-closed raises on missing/empty eval files and lb_dir=None with require_s2026_final_test."""
+    # Missing required eval files raises FileNotFoundError
+    with pytest.raises(FileNotFoundError):
+        ZeroLeakageBlocklist.from_data_dir(tmp_path, require_sealed_mpd=True)
+
+    # Create minimal required files but leave lb_dir=None with require_s2026_final_test=True
+    (tmp_path / "library.db").write_bytes(b"")
+    (tmp_path / "bench_p6").mkdir()
+    (tmp_path / "bench_p6/fast_pack_p6f.npz").write_bytes(b"")
+    (tmp_path / "wave3_dataprep").mkdir()
+    (tmp_path / "wave3_dataprep/wave3_blocklist.json").write_text("{}", encoding="utf-8")
+    (tmp_path / "wave4_expansion").mkdir()
+    (tmp_path / "wave4_expansion/wave4_blocklist.json").write_text("{}", encoding="utf-8")
+    (tmp_path / "academic_suite/spotify_mpd_sealed").mkdir(parents=True)
+    (tmp_path / "academic_suite/spotify_mpd_sealed/sealed_mpd_split.npz").write_bytes(b"")
+    (tmp_path / "academic_suite/spotify_mpd_sealed/sealed_mpd_manifest.json").write_text("{}", encoding="utf-8")
+
+    with pytest.raises(FileNotFoundError, match="require_s2026_final_test"):
+        ZeroLeakageBlocklist.from_data_dir(
+            tmp_path, lb_dir=None, require_sealed_mpd=True, require_s2026_final_test=True
+        )
+
+    # Empty SQLite users/catalog_tracks table must fail closed with ValueError
+    from eigenrhythm.data.zero_leakage_blocklist import _load_sqlite_eval_suite_meta
+
+    empty_db = tmp_path / "empty_corpus.sqlite"
+    con = sqlite3.connect(empty_db)
+    con.execute("CREATE TABLE users (user_name TEXT)")
+    con.execute("CREATE TABLE catalog_tracks (artist TEXT, title TEXT)")
+    con.commit()
+    con.close()
+    with pytest.raises(ValueError, match="empty users"):
+        _load_sqlite_eval_suite_meta(empty_db)
+
+
+def test_blocked_recording_mbid_scrubbed_on_cached_json_reload(tmp_path: Path) -> None:
+    """Fix #2: blocked recording_mbids (incl. c1bf99f1-...) are scrubbed on cached JSON reload and rewritten."""
+    blocked_mbid = "c1bf99f1-1893-4e96-8473-b07158df5978"
+    clean_mbid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+    cache_path = tmp_path / "canonical_mbid_to_catalog_idx.json"
+    cache_path.write_text(json.dumps({blocked_mbid: 42, clean_mbid: 99}), encoding="utf-8")
+
+    loaded = build_or_load_canonical_mbid_map(
+        cache_path,
+        art_title_norm_to_idx={},
+        art_title_coll_to_idx={},
+        blocked_recording_mbids={blocked_mbid},
+        skip_download=True,
+    )
+    assert blocked_mbid not in loaded
+    assert loaded == {clean_mbid: 99}
+    # Verify on-disk cache was also scrubbed
+    on_disk = json.loads(cache_path.read_text(encoding="utf-8"))
+    assert blocked_mbid not in on_disk
+    assert on_disk == {clean_mbid: 99}
+
+
+def test_causal22k_dataset_loads_packed_wave0_shards(tmp_path: Path) -> None:
+    """Fix #4: real Causal22kDataset loads packed shards cleanly with load_v2_signals=True and False."""
+    # Build 1 train user + 6 val users (6 distinct val target artists so eval_n_neg=4 samples cleanly)
+    n_val = 6
+    n_users = 1 + n_val
+    u_ptr = np.arange(0, n_users * 6 + 1, 6, dtype=np.int64)
+    u_split = np.array([0] + [1] * n_val, dtype=np.uint8)
+    u_hash = np.zeros((n_users, 12), dtype=np.uint8)
+
+    items_list = [1, 2, 3, 4, 5, 6]
+    arts_list = [1, 2, 3, 4, 5, 6]
+    ts_list = [1000, 1020, 90000, 90200, 180000, 180500]
+    for v in range(n_val):
+        base_t = 10 + v * 6
+        items_list.extend([base_t + k for k in range(6)])
+        arts_list.extend([base_t + k for k in range(6)])
+        ts_list.extend([2000, 2030, 2500, 5000, 90000, 90500])
+
+    n_ev = len(items_list)
+    item_idx = np.array(items_list, dtype=np.int32)
+    artist_id = np.array(arts_list, dtype=np.int32)
+    timestamp = np.array(ts_list, dtype=np.int64)
+    delta_prev_sec = np.zeros(n_ev, dtype=np.float32)
+    session_boundary = np.zeros(n_ev, dtype=np.uint8)
+    for u in range(n_users):
+        s, e = int(u_ptr[u]), int(u_ptr[u + 1])
+        session_boundary[s] = 1
+        diffs = np.maximum(timestamp[s + 1 : e] - timestamp[s : e - 1], 0).astype(np.float32)
+        delta_prev_sec[s + 1 : e] = diffs
+        session_boundary[s + 1 : e] = (diffs >= 1800.0).astype(np.uint8)
+    completion = np.full(n_ev, 0.7598, dtype=np.float16)
+    source_id = np.full(n_ev, SOURCE_LB, dtype=np.uint8)
+    explicit_feedback = np.zeros(n_ev, dtype=np.int8)
+
+    _write_csr_and_v2_signals(
+        tmp_path,
+        u_ptr=u_ptr,
+        u_split=u_split,
+        u_hash=u_hash,
+        item_idx=item_idx,
+        artist_id=artist_id,
+        timestamp=timestamp,
+        delta_prev_sec=delta_prev_sec,
+        session_boundary=session_boundary,
+        completion=completion,
+        source_id=source_id,
+        explicit_feedback=explicit_feedback,
+    )
+    leak_compat = {
+        "zero_overlap_verified": True,
+        "final_test_user_overlap_train": 0,
+        "final_test_user_overlap_val": 0,
+        "final_test_unseen_artist_overlap_all_kept": 0,
+        "blocked_track_overlap_all_kept": 0,
+    }
+    manifest = {
+        "schema_version": "lb_causal22k_csr_v2",
+        "wave0_schema_version": "wave0_multi_source_csr_v2",
+        "n_users": n_users,
+        "n_events": n_ev,
+        "leakage_audit": leak_compat,
+        "v1_leakage_audit_ref": leak_compat,
+        "checks": {
+            "unique_user_splits": [0, 1],
+            "final_test_touched": False,
+            "all_finite_verified": True,
+            "val_one_and_done_90d_zero": True,
+        },
+    }
+    (tmp_path / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+    ds_v1 = Causal22kDataset(tmp_path, n_catalog=64, hist_len=8, eval_n_neg=4, load_v2_signals=False)
+    ds_v2 = Causal22kDataset(tmp_path, n_catalog=64, hist_len=8, eval_n_neg=4, load_v2_signals=True)
+    assert len(ds_v1.train_users) == 1
+    assert len(ds_v1.val_users_all) == n_val
+    assert len(ds_v2.train_users) == 1
+    assert len(ds_v2.val_users_all) == n_val
+    assert ds_v2.load_v2_signals is True
+    assert ds_v2.causal_completion_v2 is not None
+
