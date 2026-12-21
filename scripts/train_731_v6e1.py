@@ -77,6 +77,8 @@ from eigenrhythm.device import (  # noqa: E402
 )
 from eigenrhythm.encoder_v2.distill import (  # noqa: E402
     _ema_lerp_update,
+    _extract_xla_lr_groups,
+    _rebind_xla_lr_groups,
     _step_scheduler_device_safe,
 )
 from eigenrhythm.encoder_v3 import (  # noqa: E402
@@ -170,8 +172,10 @@ def estimate_v6e1_hbm_gib(
     queue_size: int = 512,
     unfreeze_top_blocks: int = 4,
     enable_self_distill: bool = False,
+    anchor_622b_active: bool = True,
+    t_frames: int = 1440,
 ) -> dict[str, float]:
-    """Analytic HBM breakdown (GiB) for `V6E1` (`32.0 GiB` total HBM)."""
+    """Analytic HBM breakdown (GiB) for `V6E1` (`32.0 GiB` total HBM) with host-streamed micro-batch audio."""
     # Exact parameter counts at production scale (or scaled proportionally for smaller configs)
     d = encoder_cfg.d_model
     l_enc = encoder_cfg.n_layers
@@ -181,7 +185,7 @@ def estimate_v6e1_hbm_gib(
     )
     p_enc_total = l_enc * p_trunk_per_layer + 55_000_000 * (d / 1024.0) ** 2
     p_enc_train = min(p_enc_total, unfreeze_top_blocks * p_trunk_per_layer + 55_000_000 * (d / 1024.0) ** 2)
-    p_hstu_total = 47_047_277.0 * (hstu_cfg.d_model / 768.0) ** 2
+    p_hstu_total = 49_402_987.0 * (hstu_cfg.d_model / 768.0) ** 2
     p_total = p_enc_total + p_hstu_total
     p_train = p_enc_train + p_hstu_total
 
@@ -189,16 +193,21 @@ def estimate_v6e1_hbm_gib(
     weights_gib = (p_total * 2.0 + p_train * 4.0) / gib
     opt_gib = (p_train * 8.0) / gib
     ema_gib = (p_enc_total * 2.0) / gib if enable_self_distill else 0.0
+    ref_622b_gib = (p_enc_total * 2.0) / gib if anchor_622b_active else 0.0
+    # Only the `[s0:s1]` bf16 micro-batch window slice is resident on HBM (host streams full U=1024!)
+    mb_win_gib = (micro_bs * encoder_cfg.max_windows * 240 * int(t_frames) * 2.0) / gib
     # Pass-1/3 micro-batch activations with selective checkpointing
     enc_act_gib = (micro_bs * encoder_cfg.max_windows * 128 * d * 2.0 * 32.0) / gib
     hstu_act_gib = (batch_size * hstu_cfg.max_fast_len * hstu_cfg.d_model * 2.0 * 48.0 + batch_size * (u_static + queue_size) * 32.0) / gib
     cache_gib = ((u_static + queue_size) * (encoder_cfg.n_aspects + encoder_cfg.n_arc_tokens) * encoder_cfg.d_aspect * 8.0) / gib
     xla_ws_gib = 4.50
-    peak_gib = weights_gib + opt_gib + ema_gib + enc_act_gib + hstu_act_gib + cache_gib + xla_ws_gib
+    peak_gib = weights_gib + opt_gib + ema_gib + ref_622b_gib + mb_win_gib + enc_act_gib + hstu_act_gib + cache_gib + xla_ws_gib
     return {
         "weights_gib": round(weights_gib, 3),
         "optimizer_gib": round(opt_gib, 3),
         "ema_self_distill_gib": round(ema_gib, 3),
+        "ref_622b_bf16_gib": round(ref_622b_gib, 3),
+        "mb_window_feats_gib": round(mb_win_gib, 3),
         "encoder_act_gib": round(enc_act_gib, 3),
         "hstu_act_gib": round(hstu_act_gib, 3),
         "gradcache_moco_gib": round(cache_gib, 3),
@@ -975,6 +984,8 @@ class RawAudioWindowStore:
         valid_mask: np.ndarray,
         *,
         device: torch.device,
+        keep_windows_on_host: bool = False,
+        window_dtype: torch.dtype | None = None,
     ) -> dict[str, torch.Tensor]:
         ids = np.asarray(item_ids, dtype=np.int64)
         vm = np.asarray(valid_mask, dtype=bool)
@@ -983,8 +994,12 @@ class RawAudioWindowStore:
             if int(v_ids.min()) < 0 or int(v_ids.max()) >= self.n_items:
                 raise IndexError(f"item_idx out of bounds [0, {self.n_items}): min={v_ids.min()} max={v_ids.max()}")
         safe_ids = np.where(vm, ids, 0)
-        wf = np.array(self.window_feats[safe_ids], dtype=np.float32, copy=True)
-        wa = np.array(self.window_aux[safe_ids], dtype=np.float32, copy=True)
+        # Keep large (U, S_max, 240, T_frames) window buffers in compact half precision on CPU host
+        # when streaming micro-batches to TPU/GPU HBM (avoids parking 8.04 GiB fp32 on V6E1 HBM!).
+        use_half_np = bool(keep_windows_on_host) or (window_dtype in (torch.float16, torch.bfloat16))
+        np_dt = np.float16 if use_half_np else np.float32
+        wf = np.array(self.window_feats[safe_ids], dtype=np_dt, copy=True)
+        wa = np.array(self.window_aux[safe_ids], dtype=np_dt, copy=True)
         wm = np.array(self.window_mask[safe_ids], dtype=bool, copy=True)
         wf[~vm] = 0.0
         wa[~vm] = 0.0
@@ -996,12 +1011,19 @@ class RawAudioWindowStore:
         else:
             ve = np.zeros((len(ids), self.vocal_dim), dtype=np.float32)
             v_ok = np.zeros((len(ids),), dtype=bool)
+
+        win_dev = torch.device("cpu") if keep_windows_on_host else device
+        t_wf = torch.from_numpy(wf)
+        t_wa = torch.from_numpy(wa)
+        if window_dtype is not None:
+            t_wf = t_wf.to(dtype=window_dtype)
+            t_wa = t_wa.to(dtype=window_dtype)
         return {
-            "window_feats": torch.from_numpy(wf).to(device=device),
-            "window_aux": torch.from_numpy(wa).to(device=device),
-            "window_mask": torch.from_numpy(wm).to(device=device),
-            "vocal_teacher_emb": torch.from_numpy(ve).to(device=device),
-            "vocal_teacher_mask": torch.from_numpy(v_ok).to(device=device),
+            "window_feats": t_wf.to(device=win_dev),
+            "window_aux": t_wa.to(device=win_dev),
+            "window_mask": torch.from_numpy(wm).to(device=win_dev),
+            "vocal_teacher_emb": torch.from_numpy(ve).to(device=win_dev),
+            "vocal_teacher_mask": torch.from_numpy(v_ok).to(device=win_dev),
         }
 
 
@@ -1067,25 +1089,35 @@ class DeterministicHashAudioStore:
         valid_mask: np.ndarray,
         *,
         device: torch.device,
+        keep_windows_on_host: bool = False,
+        window_dtype: torch.dtype | None = None,
     ) -> dict[str, torch.Tensor]:
         U = int(len(item_ids))
-        wf = np.zeros((U, self.max_windows, 240, self.t_frames), dtype=np.float32)
-        wa = np.zeros((U, self.max_windows, self.t_frames, 4), dtype=np.float32)
+        use_half_np = bool(keep_windows_on_host) or (window_dtype in (torch.float16, torch.bfloat16))
+        np_dt = np.float16 if use_half_np else np.float32
+        wf = np.zeros((U, self.max_windows, 240, self.t_frames), dtype=np_dt)
+        wa = np.zeros((U, self.max_windows, self.t_frames, 4), dtype=np_dt)
         wm = np.zeros((U, self.max_windows), dtype=bool)
         for i, (tid, ok) in enumerate(zip(item_ids.tolist(), valid_mask.tolist(), strict=True)):
             if not ok:
                 continue
             g = np.random.default_rng((int(tid) * 2654435761 + self.seed) & 0xFFFFFFFF)
             n_w = self.max_windows if (int(tid) % 2 == 0) else min(2, self.max_windows)
-            wf[i, :n_w] = g.standard_normal((n_w, 240, self.t_frames), dtype=np.float32) * 0.25
-            wa[i, :n_w] = g.standard_normal((n_w, self.t_frames, 4), dtype=np.float32) * 0.25
+            wf[i, :n_w] = (g.standard_normal((n_w, 240, self.t_frames), dtype=np.float32) * 0.25).astype(np_dt)
+            wa[i, :n_w] = (g.standard_normal((n_w, self.t_frames, 4), dtype=np.float32) * 0.25).astype(np_dt)
             wm[i, :n_w] = True
+        win_dev = torch.device("cpu") if keep_windows_on_host else device
+        t_wf = torch.from_numpy(wf)
+        t_wa = torch.from_numpy(wa)
+        if window_dtype is not None:
+            t_wf = t_wf.to(dtype=window_dtype)
+            t_wa = t_wa.to(dtype=window_dtype)
         return {
-            "window_feats": torch.from_numpy(wf).to(device=device),
-            "window_aux": torch.from_numpy(wa).to(device=device),
-            "window_mask": torch.from_numpy(wm).to(device=device),
-            "vocal_teacher_emb": torch.zeros((U, self.vocal_dim), device=device, dtype=torch.float32),
-            "vocal_teacher_mask": torch.zeros((U,), device=device, dtype=torch.bool),
+            "window_feats": t_wf.to(device=win_dev),
+            "window_aux": t_wa.to(device=win_dev),
+            "window_mask": torch.from_numpy(wm).to(device=win_dev),
+            "vocal_teacher_emb": torch.zeros((U, self.vocal_dim), device=win_dev, dtype=torch.float32),
+            "vocal_teacher_mask": torch.zeros((U,), device=win_dev, dtype=torch.bool),
         }
 
 
@@ -1311,6 +1343,107 @@ def _restore_rng_state(state: dict[str, Any], device: torch.device) -> None:
             pass
 
 
+def _stage_mb_tensor(
+    t: torch.Tensor,
+    s0: int,
+    s1: int,
+    *,
+    device: torch.device,
+    cast_compute_dtype: torch.dtype | None = None,
+) -> torch.Tensor:
+    """Slice `[s0:s1]` on host/source device and transfer ONLY the micro-batch to `device`."""
+    sl = t[s0:s1]
+    if sl.device != device:
+        sl = sl.to(device=device, non_blocking=(device.type == "cuda"))
+    if cast_compute_dtype is not None and sl.is_floating_point() and sl.dtype != cast_compute_dtype:
+        sl = sl.to(dtype=cast_compute_dtype)
+    return sl
+
+
+def _extract_tensor_lr_groups(
+    optimizer: torch.optim.Optimizer,
+) -> list[tuple[dict[str, Any], torch.device, torch.dtype]]:
+    """Extract XLA/tensor `group['lr']` as pure Python floats (zero `.item()` sync) via `encoder_v2.distill`."""
+    meta = _extract_xla_lr_groups(optimizer)
+    for g in optimizer.param_groups:
+        lr_obj = g.get("lr")
+        if isinstance(lr_obj, torch.Tensor):
+            meta.append((g, lr_obj.device, lr_obj.dtype))
+            if "_xla_lr_float" in g:
+                g["lr"] = float(g["_xla_lr_float"])
+            else:
+                g["lr"] = float(lr_obj.detach().cpu().item())
+    return meta
+
+
+def build_xla_safe_lambda_lr(
+    optimizer: torch.optim.Optimizer,
+    lr_lambda: Any,
+) -> torch.optim.lr_scheduler.LambdaLR:
+    """Construct `LambdaLR` with pure Python float `base_lrs` and rebound tensor LRs (matches `encoder_v2/distill.py:3590`)."""
+    meta = _extract_tensor_lr_groups(optimizer)
+    try:
+        sched = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda=lr_lambda)
+    finally:
+        _rebind_xla_lr_groups(meta)
+    return sched
+
+
+def _step_scheduler_xla_safe(
+    scheduler: torch.optim.lr_scheduler.LRScheduler,
+    optimizer: torch.optim.Optimizer,
+    *,
+    is_xla: bool,
+) -> None:
+    """Step LR scheduler with zero `.item()` sync and zero HLO scalar `.fill_` baking."""
+    if not is_xla:
+        _step_scheduler_device_safe(scheduler, optimizer, is_xla=False)
+        return
+    meta = _extract_tensor_lr_groups(optimizer)
+    try:
+        scheduler.step()
+    finally:
+        _rebind_xla_lr_groups(meta)
+
+
+def _export_optimizer_state_portable(optimizer: torch.optim.Optimizer) -> dict[str, Any]:
+    """Serialize `optimizer.state_dict()` with pure Python float LRs (never device-bound XLA tensors)."""
+    meta = _extract_tensor_lr_groups(optimizer)
+    try:
+        sd = copy.deepcopy(optimizer.state_dict())
+    finally:
+        _rebind_xla_lr_groups(meta)
+    return sd
+
+
+def _load_optimizer_state_portable(
+    optimizer: torch.optim.Optimizer,
+    state_dict: dict[str, Any],
+    *,
+    is_xla: bool,
+    device: torch.device,
+) -> None:
+    """Restore `optimizer.state_dict()` onto `device` and rebind XLA tensor LRs cleanly."""
+    meta = _extract_tensor_lr_groups(optimizer)
+    optimizer.load_state_dict(state_dict)
+    for st in optimizer.state.values():
+        if isinstance(st, dict):
+            for k, v in list(st.items()):
+                if isinstance(v, torch.Tensor) and v.device != device:
+                    st[k] = v.to(device=device)
+    if is_xla or meta:
+        rebind_meta: list[tuple[dict[str, Any], torch.device, torch.dtype]] = []
+        for g in optimizer.param_groups:
+            lr_val = g.get("lr")
+            if isinstance(lr_val, torch.Tensor):
+                f_lr = float(g.get("_xla_lr_float", float(lr_val.detach().cpu().item())))
+            else:
+                f_lr = float(lr_val)
+            g["lr"] = f_lr
+            rebind_meta.append((g, device, torch.float32))
+        _rebind_xla_lr_groups(rebind_meta)
+
+
 def run_v3_gradcache_step(
     *,
     encoder: EncoderV3ChunkAggNet,
@@ -1352,13 +1485,15 @@ def run_v3_gradcache_step(
     if U_static % int(micro_bs) != 0:
         raise ValueError(f"U_static={U_static} must be an exact multiple of micro_bs={micro_bs} for static XLA shapes")
 
-    device = unique_window_feats.device
-    amp_dev = amp_device_type(unique_window_feats)
+    device = next(encoder.parameters()).device
+    is_xla = is_xla_device(device)
+    amp_dev = amp_device_type(next(encoder.parameters()))
     amp_ctx = (
         torch.amp.autocast(device_type=amp_dev, dtype=torch.bfloat16)
         if use_bf16 and amp_dev in ("cuda", "cpu", "xla", "tpu")
         else nullcontext()
     )
+    mb_compute_dtype = torch.bfloat16 if (use_bf16 and device.type != "cpu") else torch.float32
 
     # Apply default lean variable-W crop dropout ONCE per step so Pass 1 & Pass 3 see identical masks
     eff_window_mask = apply_variable_w_crop_dropout(
@@ -1375,6 +1510,8 @@ def run_v3_gradcache_step(
 
     # ---- PASS 1: no_grad micro-batched EncoderV3 forward -> detached leaf bank Z_leaf ----
     # Snapshot exact RNG state per micro-batch so Pass 3 replays identical DropPath/Dropout masks!
+    # Stream ONLY the `[s0:s1]` slice to `device` and emit `xla_sync()` per micro-batch so XLA
+    # compiles ONE static micro-batch graph instead of unrolling `n_chunks` copies.
     n_chunks = U_static // int(micro_bs)
     asp_parts: list[torch.Tensor] = []
     arc_parts: list[torch.Tensor] = []
@@ -1385,12 +1522,15 @@ def run_v3_gradcache_step(
         for ci in range(n_chunks):
             s0 = ci * int(micro_bs)
             s1 = s0 + int(micro_bs)
+            mb_wf = _stage_mb_tensor(unique_window_feats, s0, s1, device=device, cast_compute_dtype=mb_compute_dtype)
+            mb_wa = _stage_mb_tensor(unique_window_aux, s0, s1, device=device, cast_compute_dtype=mb_compute_dtype)
+            mb_wm = _stage_mb_tensor(eff_window_mask, s0, s1, device=device)
             mb_rng_states.append(_capture_rng_state(device))
             with amp_ctx:
                 mb_out = encoder.forward_windows(
-                    unique_window_feats[s0:s1],
-                    unique_window_aux[s0:s1],
-                    eff_window_mask[s0:s1],
+                    mb_wf,
+                    mb_wa,
+                    mb_wm,
                     include_cf=(not c.pure_audio_only),
                     zero_taste_direct=c.pure_audio_only,
                     return_teacher_preds=False,
@@ -1399,6 +1539,8 @@ def run_v3_gradcache_step(
             asp_parts.append(mb_out["aspects"].detach().float())
             arc_parts.append(mb_out["arc_tokens"].detach().float())
             dyn_parts.append(mb_out["dynamics_16"].detach().float())
+            if is_xla:
+                xla_sync()
     post_pass1_rng = _capture_rng_state(device)
 
     z_asp_leaf = torch.cat(asp_parts, dim=0).detach().requires_grad_(True)
@@ -1515,6 +1657,8 @@ def run_v3_gradcache_step(
     g_asp = (z_asp_leaf.grad.detach() if z_asp_leaf.grad is not None else torch.zeros_like(z_asp_leaf)) * u_vm[:, None, None].float()
     g_arc = (z_arc_leaf.grad.detach() if z_arc_leaf.grad is not None else torch.zeros_like(z_arc_leaf)) * u_vm[:, None, None].float()
     g_dyn = (z_dyn_leaf.grad.detach() if z_dyn_leaf.grad is not None else torch.zeros_like(z_dyn_leaf)) * u_vm[:, None].float()
+    if is_xla:
+        xla_sync()
 
     # ---- PASS 3: micro-batched EncoderV3 forward + exact VJP surrogate + per-sample aux losses ----
     aux_total_acc = (unif_loss + decorr_term).detach()
@@ -1532,18 +1676,24 @@ def run_v3_gradcache_step(
     else:
         total_voc_f = total_valid_f
 
+    ref_dtype = next(ref_622b_encoder.parameters()).dtype if ref_622b_encoder is not None else mb_compute_dtype
+
     for ci in range(n_chunks):
         s0 = ci * int(micro_bs)
         s1 = s0 + int(micro_bs)
         mb_vm = u_vm[s0:s1]
+        mb_wf = _stage_mb_tensor(unique_window_feats, s0, s1, device=device, cast_compute_dtype=mb_compute_dtype)
+        mb_wa = _stage_mb_tensor(unique_window_aux, s0, s1, device=device, cast_compute_dtype=mb_compute_dtype)
+        mb_wm = _stage_mb_tensor(eff_window_mask, s0, s1, device=device)
 
         ema_full_asp: torch.Tensor | None = None
         if want_dino and ema_encoder is not None:
+            mb_wm_full = _stage_mb_tensor(unique_window_mask, s0, s1, device=device)
             with torch.no_grad(), amp_ctx:
                 ema_out = ema_encoder.forward_windows(
-                    unique_window_feats[s0:s1],
-                    unique_window_aux[s0:s1],
-                    unique_window_mask[s0:s1],  # uncropped full-track windows for EMA teacher
+                    mb_wf,
+                    mb_wa,
+                    mb_wm_full,  # uncropped full-track windows for EMA teacher
                     include_cf=(not c.pure_audio_only),
                     zero_taste_direct=c.pure_audio_only,
                     return_teacher_preds=False,
@@ -1555,9 +1705,9 @@ def run_v3_gradcache_step(
         _restore_rng_state(mb_rng_states[ci], device)
         with amp_ctx:
             mb_out = encoder.forward_windows(
-                unique_window_feats[s0:s1],
-                unique_window_aux[s0:s1],
-                eff_window_mask[s0:s1],
+                mb_wf,
+                mb_wa,
+                mb_wm,
                 include_cf=(not c.pure_audio_only),
                 zero_taste_direct=c.pure_audio_only,
                 return_teacher_preds=want_vocal,
@@ -1572,13 +1722,15 @@ def run_v3_gradcache_step(
         )
 
         if ref_622b_outputs is not None:
-            ref_slice: dict[str, torch.Tensor] | None = {k: v[s0:s1] for k, v in ref_622b_outputs.items()}
+            ref_slice: dict[str, torch.Tensor] | None = {
+                k: _stage_mb_tensor(v, s0, s1, device=device) for k, v in ref_622b_outputs.items()
+            }
         elif ref_622b_encoder is not None and float(c.anchor_622b_weight) > 0.0:
             with torch.no_grad(), amp_ctx:
                 ref_slice = ref_622b_encoder.forward_windows(
-                    unique_window_feats[s0:s1],
-                    unique_window_aux[s0:s1],
-                    eff_window_mask[s0:s1],
+                    mb_wf.to(dtype=ref_dtype),
+                    mb_wa.to(dtype=ref_dtype),
+                    mb_wm,
                     include_cf=False,
                     zero_taste_direct=True,
                     return_teacher_preds=False,
@@ -1586,8 +1738,8 @@ def run_v3_gradcache_step(
                 )
         else:
             ref_slice = None
-        voc_e_mb = vocal_teacher_emb[s0:s1] if vocal_teacher_emb is not None else None
-        voc_m_mb = vocal_teacher_mask[s0:s1] if vocal_teacher_mask is not None else None
+        voc_e_mb = _stage_mb_tensor(vocal_teacher_emb, s0, s1, device=device) if vocal_teacher_emb is not None else None
+        voc_m_mb = _stage_mb_tensor(vocal_teacher_mask, s0, s1, device=device) if vocal_teacher_mask is not None else None
 
         aux = compute_encoder_v3_aux_losses(
             mb_out,
@@ -1622,6 +1774,8 @@ def run_v3_gradcache_step(
         anc_acc = anc_acc + (chunk_w * aux.anchor_622b.detach())
         dino_acc = dino_acc + (chunk_w * aux.dino_preview.detach())
         voc_acc = voc_acc + (voc_w * aux.optional_teachers.detach())
+        if is_xla:
+            xla_sync()
 
     # Restore post-Pass-1 RNG state so subsequent steps advance RNG cleanly
     _restore_rng_state(post_pass1_rng, device)
@@ -1848,13 +2002,15 @@ def run_stage1_encoder_step(
             f"packed_windows_per_mb={packed_cap} must be >= micro_bs={micro_bs} so every valid track keeps >= 1 window"
         )
 
-    device = unique_window_feats.device
-    amp_dev = amp_device_type(unique_window_feats)
+    device = next(encoder.parameters()).device
+    is_xla = is_xla_device(device)
+    amp_dev = amp_device_type(next(encoder.parameters()))
     amp_ctx = (
         torch.amp.autocast(device_type=amp_dev, dtype=torch.bfloat16)
         if use_bf16 and amp_dev in ("cuda", "cpu", "xla", "tpu")
         else nullcontext()
     )
+    mb_compute_dtype = torch.bfloat16 if (use_bf16 and device.type != "cpu") else torch.float32
     eff_window_mask = apply_variable_w_crop_dropout(
         unique_window_mask,
         crop_windows=c.preview_crop_windows,
@@ -1871,18 +2027,23 @@ def run_stage1_encoder_step(
         for ci in range(n_chunks):
             s0 = ci * int(micro_bs)
             s1 = s0 + int(micro_bs)
+            mb_wf = _stage_mb_tensor(unique_window_feats, s0, s1, device=device, cast_compute_dtype=mb_compute_dtype)
+            mb_wa = _stage_mb_tensor(unique_window_aux, s0, s1, device=device, cast_compute_dtype=mb_compute_dtype)
+            mb_wm = _stage_mb_tensor(eff_window_mask, s0, s1, device=device)
             mb_rng_states.append(_capture_rng_state(device))
             with amp_ctx:
                 mb_out = encoder.forward_windows(
-                    unique_window_feats[s0:s1],
-                    unique_window_aux[s0:s1],
-                    eff_window_mask[s0:s1],
+                    mb_wf,
+                    mb_wa,
+                    mb_wm,
                     include_cf=(not c.pure_audio_only),
                     zero_taste_direct=c.pure_audio_only,
                     return_teacher_preds=False,
                     packed_window_cap=packed_cap,
                 )
             asp_parts.append(mb_out["aspects"].detach().float())
+            if is_xla:
+                xla_sync()
     post_pass1_rng = _capture_rng_state(device)
 
     z_asp_leaf = torch.cat(asp_parts, dim=0).detach().requires_grad_(True)
@@ -1916,6 +2077,8 @@ def run_stage1_encoder_step(
     g_asp = (
         z_asp_leaf.grad.detach() if z_asp_leaf.grad is not None else torch.zeros_like(z_asp_leaf)
     ) * u_vm[:, None, None].float()
+    if is_xla:
+        xla_sync()
 
     # Pass 2: micro-batched VJP + frozen #622b anchor + optional vocal teacher + optional DINO-A
     total_valid_f = u_vm.float().sum().clamp_min(1.0)
@@ -1930,19 +2093,24 @@ def run_stage1_encoder_step(
     anc_acc = z_asp_leaf.new_zeros((), dtype=torch.float32)
     dino_acc = z_asp_leaf.new_zeros((), dtype=torch.float32)
     voc_acc = z_asp_leaf.new_zeros((), dtype=torch.float32)
+    ref_dtype = next(ref_622b_encoder.parameters()).dtype if ref_622b_encoder is not None else mb_compute_dtype
 
     for ci in range(n_chunks):
         s0 = ci * int(micro_bs)
         s1 = s0 + int(micro_bs)
         mb_vm = u_vm[s0:s1]
+        mb_wf = _stage_mb_tensor(unique_window_feats, s0, s1, device=device, cast_compute_dtype=mb_compute_dtype)
+        mb_wa = _stage_mb_tensor(unique_window_aux, s0, s1, device=device, cast_compute_dtype=mb_compute_dtype)
+        mb_wm = _stage_mb_tensor(eff_window_mask, s0, s1, device=device)
 
         ema_full_asp: torch.Tensor | None = None
         if want_dino and ema_encoder is not None:
+            mb_wm_full = _stage_mb_tensor(unique_window_mask, s0, s1, device=device)
             with torch.no_grad(), amp_ctx:
                 ema_out = ema_encoder.forward_windows(
-                    unique_window_feats[s0:s1],
-                    unique_window_aux[s0:s1],
-                    unique_window_mask[s0:s1],
+                    mb_wf,
+                    mb_wa,
+                    mb_wm_full,
                     include_cf=(not c.pure_audio_only),
                     zero_taste_direct=c.pure_audio_only,
                     return_teacher_preds=False,
@@ -1951,13 +2119,15 @@ def run_stage1_encoder_step(
                 ema_full_asp = ema_out["aspects"].detach()
 
         if ref_622b_outputs is not None:
-            ref_slice: dict[str, torch.Tensor] | None = {k: v[s0:s1] for k, v in ref_622b_outputs.items()}
+            ref_slice: dict[str, torch.Tensor] | None = {
+                k: _stage_mb_tensor(v, s0, s1, device=device) for k, v in ref_622b_outputs.items()
+            }
         elif ref_622b_encoder is not None and float(c.anchor_622b_weight) > 0.0:
             with torch.no_grad(), amp_ctx:
                 ref_slice = ref_622b_encoder.forward_windows(
-                    unique_window_feats[s0:s1],
-                    unique_window_aux[s0:s1],
-                    eff_window_mask[s0:s1],
+                    mb_wf.to(dtype=ref_dtype),
+                    mb_wa.to(dtype=ref_dtype),
+                    mb_wm,
                     include_cf=False,
                     zero_taste_direct=True,
                     return_teacher_preds=False,
@@ -1969,9 +2139,9 @@ def run_stage1_encoder_step(
         _restore_rng_state(mb_rng_states[ci], device)
         with amp_ctx:
             mb_out = encoder.forward_windows(
-                unique_window_feats[s0:s1],
-                unique_window_aux[s0:s1],
-                eff_window_mask[s0:s1],
+                mb_wf,
+                mb_wa,
+                mb_wm,
                 include_cf=(not c.pure_audio_only),
                 zero_taste_direct=c.pure_audio_only,
                 return_teacher_preds=want_vocal,
@@ -1979,8 +2149,8 @@ def run_stage1_encoder_step(
             )
 
         vjp = (mb_out["aspects"].float() * g_asp[s0:s1]).sum()
-        voc_e_mb = vocal_teacher_emb[s0:s1] if vocal_teacher_emb is not None else None
-        voc_m_mb = vocal_teacher_mask[s0:s1] if vocal_teacher_mask is not None else None
+        voc_e_mb = _stage_mb_tensor(vocal_teacher_emb, s0, s1, device=device) if vocal_teacher_emb is not None else None
+        voc_m_mb = _stage_mb_tensor(vocal_teacher_mask, s0, s1, device=device) if vocal_teacher_mask is not None else None
         aux = compute_encoder_v3_aux_losses(
             mb_out,
             valid_mask=mb_vm,
@@ -2012,6 +2182,8 @@ def run_stage1_encoder_step(
         anc_acc = anc_acc + (chunk_w * aux.anchor_622b.detach())
         dino_acc = dino_acc + (chunk_w * aux.dino_preview.detach())
         voc_acc = voc_acc + (voc_w * aux.optional_teachers.detach())
+        if is_xla:
+            xla_sync()
 
     _restore_rng_state(post_pass1_rng, device)
     return {
@@ -2126,7 +2298,7 @@ def run_synthetic_smoke(cfg: Train731Config, *, out_dir: Path, uploader: NativeD
         dyn_dim=enc_cfg.dynamics_dim,
     ).to(device)
     opt = build_optimizer(encoder, hstu, cfg, is_xla=is_xla, device=device)
-    sched = torch.optim.lr_scheduler.LambdaLR(opt, lr_lambda=lambda s: min(1.0, (s + 1) / max(1, min(10, cfg.steps))))
+    sched = build_xla_safe_lambda_lr(opt, lr_lambda=lambda s: min(1.0, (s + 1) / max(1, min(10, cfg.steps))))
     hb = ForegroundHeartbeat(interval_sec=cfg.heartbeat_sec)
 
     U = max(4, min(cfg.u_static, 8))
@@ -2201,7 +2373,7 @@ def run_synthetic_smoke(cfg: Train731Config, *, out_dir: Path, uploader: NativeD
         )
         any_nonfinite_since_log = any_nonfinite_since_log | (~step_finite_t)
         opt.step()
-        _step_scheduler_device_safe(sched, opt, is_xla=is_xla)
+        _step_scheduler_xla_safe(sched, opt, is_xla=is_xla)
         if ema_encoder is not None:
             _ema_lerp_update(list(ema_encoder.parameters()), list(encoder.parameters()), 1.0 - float(cfg.ema_decay))
         if is_xla:
@@ -2219,18 +2391,23 @@ def run_synthetic_smoke(cfg: Train731Config, *, out_dir: Path, uploader: NativeD
             hb.maybe_emit(step, last_metrics, force=(step == int(cfg.steps)))
 
     # Save atomic checkpoint + optional fused standalone export + optional Drive API v3 upload
-    ckpt_path = _save_atomic_checkpoint(
-        out_dir / "ckpt_731_latest.pt",
-        {
-            "arch_version": enc_cfg.arch_version,
-            "encoder_cfg": enc_cfg.to_dict(),
-            "hstu_cfg": hstu_cfg.to_dict(),
-            "train_cfg": asdict(cfg),
-            "encoder_state": encoder.state_dict(),
-            "hstu_state": hstu.state_dict(),
-            "metrics": last_metrics,
-        },
-    )
+    smoke_payload: dict[str, Any] = {
+        "step": int(cfg.steps),
+        "mode": cfg.mode,
+        "arch_version": enc_cfg.arch_version,
+        "encoder_cfg": enc_cfg.to_dict(),
+        "hstu_cfg": hstu_cfg.to_dict(),
+        "train_cfg": asdict(cfg),
+        "encoder_state": encoder.state_dict(),
+        "hstu_state": hstu.state_dict(),
+        "moco_queue_state": moco.state_dict(),
+        "optimizer_state": _export_optimizer_state_portable(opt),
+        "scheduler_state": sched.state_dict(),
+        "metrics": last_metrics,
+    }
+    if ema_encoder is not None:
+        smoke_payload["ema_encoder_state"] = ema_encoder.state_dict()
+    ckpt_path = _save_atomic_checkpoint(out_dir / "ckpt_731_latest.pt", smoke_payload)
     upload_res = uploader.upload_file(ckpt_path) if (uploader is not None and uploader.enabled) else {"uploaded": False}
 
     # Verify standalone fused export cleanly on a copy
@@ -2254,10 +2431,16 @@ def run_mega_training(
     out_dir: Path,
     audio_shard_dir: str | Path | None = None,
     preextracted_emb_path: str | Path | None = None,
+    resume_path: str | Path | None = None,
+    init_hstu_ckpt: str | Path | None = None,
+    init_encoder_ckpt: str | Path | None = None,
     uploader: NativeDriveV3Uploader | None = None,
     device_spec: str = "auto",
 ) -> dict[str, Any]:
     """Real non-synthetic `--mega-shard-dir` training loop (Phase-1 HSTU warmup & Phase-2/3 GradCache co-train)."""
+    if resume_path and (init_hstu_ckpt or init_encoder_ckpt):
+        raise ValueError("Cannot specify --resume together with --init-hstu-ckpt or --init-encoder-ckpt")
+
     torch.manual_seed(cfg.seed)
     device = resolve_torch_device(device_spec)
     is_xla = is_xla_device(device)
@@ -2331,6 +2514,7 @@ def run_mega_training(
     ref_622b_encoder: EncoderV3ChunkAggNet | None = None
     unfreeze_info: dict[str, Any] | None = None
     ws_info: dict[str, Any] | None = None
+    handoff_fuse_info: dict[str, Any] | None = None
     emb_store: PreExtractedV3EmbeddingStore | DeterministicHashAudioStore | None = None
     raw_store: RawAudioWindowStore | DeterministicHashAudioStore | None = None
 
@@ -2338,6 +2522,11 @@ def run_mega_training(
         assert hstu is not None
         # P0-5: Unfreeze W_item_a ONLY in hstu_only (regularized by uniformity + decorr!)
         hstu.configure_item_projection_trainable(True)
+        if init_hstu_ckpt:
+            hp = torch.load(init_hstu_ckpt, map_location="cpu", weights_only=False)
+            if not isinstance(hp, dict) or "hstu_state" not in hp:
+                raise RuntimeError(f"FAIL-CLOSED: --init-hstu-ckpt {init_hstu_ckpt} missing 'hstu_state'")
+            hstu.load_state_dict(hp["hstu_state"], strict=True)
         if preextracted_emb_path:
             emb_store = PreExtractedV3EmbeddingStore(
                 preextracted_emb_path,
@@ -2359,11 +2548,6 @@ def run_mega_training(
         opt = build_optimizer(None, hstu, cfg, is_xla=is_xla, device=device)
         trainable_params = [p for p in hstu.parameters() if p.requires_grad]
     elif cfg.mode in ("stage1_encoder", "joint_cotrain"):
-        if cfg.mode == "joint_cotrain":
-            assert hstu is not None
-            # P0-5: Freeze W_item_a = I in joint co-train so EncoderV3.agg_net.final_aspect_proj is the single linear head!
-            if hstu_cfg.freeze_item_proj_in_joint:
-                hstu.configure_item_projection_trainable(False, reset_to_identity=True)
         encoder = EncoderV3ChunkAggNet(enc_cfg).to(device)
         if cfg.warmstart_622b:
             ws_info = encoder.load_from_encoder_v2_622b(cfg.warmstart_622b)
@@ -2372,6 +2556,31 @@ def run_mega_training(
                 ref_622b_encoder = copy.deepcopy(encoder).eval()
                 for p in ref_622b_encoder.parameters():
                     p.requires_grad = False
+                if device.type != "cpu":
+                    ref_622b_encoder = ref_622b_encoder.to(dtype=torch.bfloat16)
+        if init_encoder_ckpt:
+            ep = torch.load(init_encoder_ckpt, map_location="cpu", weights_only=False)
+            if not isinstance(ep, dict) or "encoder_state" not in ep:
+                raise RuntimeError(f"FAIL-CLOSED: --init-encoder-ckpt {init_encoder_ckpt} missing 'encoder_state'")
+            encoder.load_state_dict(ep["encoder_state"], strict=True)
+        if cfg.mode == "joint_cotrain":
+            assert hstu is not None
+            if init_hstu_ckpt:
+                hp = torch.load(init_hstu_ckpt, map_location="cpu", weights_only=False)
+                if not isinstance(hp, dict) or "hstu_state" not in hp:
+                    raise RuntimeError(f"FAIL-CLOSED: --init-hstu-ckpt {init_hstu_ckpt} missing 'hstu_state'")
+                hstu.load_state_dict(hp["hstu_state"], strict=True)
+                if moco is not None and isinstance(hp.get("moco_queue_state"), dict):
+                    try:
+                        moco.load_state_dict(hp["moco_queue_state"], strict=True)
+                    except RuntimeError:
+                        pass
+                # Phase-1 -> Phase-2 handoff: fold Phase-1's learned W_item_a into EncoderV3 BEFORE freezing W_item_a = I!
+                handoff_fuse_info = fuse_item_projection_into_encoder(encoder, hstu, reset_hstu_proj=True)
+                print(f"[train_731_v6e1] Phase-1 -> Phase-2 W_item_a folded into EncoderV3: {handoff_fuse_info}", flush=True)
+            # P0-5: Freeze W_item_a = I in joint co-train so EncoderV3.agg_net.final_aspect_proj is the single linear head!
+            if hstu_cfg.freeze_item_proj_in_joint:
+                hstu.configure_item_projection_trainable(False, reset_to_identity=True)
         unfreeze_info = encoder.configure_stage2_unfreezing(min(int(cfg.unfreeze_top_blocks), enc_cfg.n_layers))
         if cfg.enable_self_distill:
             ema_encoder = copy.deepcopy(encoder).eval()
@@ -2398,7 +2607,7 @@ def run_mega_training(
             all_mods.extend(hstu.parameters())
         trainable_params = [p for p in all_mods if p.requires_grad]
 
-    sched = torch.optim.lr_scheduler.LambdaLR(opt, lr_lambda=lambda s: min(1.0, (s + 1) / max(1, min(100, cfg.steps))))
+    sched = build_xla_safe_lambda_lr(opt, lr_lambda=lambda s: min(1.0, (s + 1) / max(1, min(100, cfg.steps))))
 
     tier_counts: dict[int, int] = {
         ENGAGEMENT_TIER_SKIP: 0,
@@ -2407,10 +2616,54 @@ def run_mega_training(
         ENGAGEMENT_TIER_STICKY: 0,
     }
     last_metrics: dict[str, float] = {}
+    start_step = 0
+    resumed_from: str | None = None
+
+    if resume_path:
+        rp = Path(resume_path)
+        if not rp.is_file():
+            raise FileNotFoundError(f"Resume checkpoint not found: {rp}")
+        rc = torch.load(rp, map_location="cpu", weights_only=False)
+        if not isinstance(rc, dict):
+            raise RuntimeError(f"Invalid resume checkpoint format at {rp}")
+        if rc.get("mode") is not None and str(rc["mode"]) != cfg.mode:
+            raise ValueError(f"Resume checkpoint mode {rc['mode']!r} != requested mode {cfg.mode!r}")
+        if encoder is not None:
+            if "encoder_state" not in rc:
+                raise RuntimeError(f"Resume checkpoint {rp} missing 'encoder_state'")
+            encoder.load_state_dict(rc["encoder_state"], strict=True)
+        if hstu is not None:
+            if "hstu_state" not in rc:
+                raise RuntimeError(f"Resume checkpoint {rp} missing 'hstu_state'")
+            hstu.load_state_dict(rc["hstu_state"], strict=True)
+        if ema_encoder is not None and isinstance(rc.get("ema_encoder_state"), dict):
+            ema_encoder.load_state_dict(rc["ema_encoder_state"], strict=True)
+        if moco is not None and isinstance(rc.get("moco_queue_state"), dict):
+            moco.load_state_dict(rc["moco_queue_state"], strict=True)
+        if isinstance(rc.get("optimizer_state"), dict):
+            _load_optimizer_state_portable(opt, rc["optimizer_state"], is_xla=is_xla, device=device)
+        if isinstance(rc.get("scheduler_state"), dict):
+            sched_sd = copy.deepcopy(rc["scheduler_state"])
+            if "base_lrs" in sched_sd:
+                sched_sd["base_lrs"] = [float(x) for x in sched_sd["base_lrs"]]
+            sched.load_state_dict(sched_sd)
+        start_step = int(rc.get("step", 0))
+        if isinstance(rc.get("tier_counts"), dict):
+            for k, v in rc["tier_counts"].items():
+                ik = int(k)
+                if ik in tier_counts:
+                    tier_counts[ik] = int(v)
+        if isinstance(rc.get("metrics"), dict):
+            last_metrics = {str(k): float(v) for k, v in rc["metrics"].items()}
+        sampler.rng = np.random.default_rng(int(cfg.seed) + start_step)
+        resumed_from = str(rp)
+
     any_nonfinite_since_log = torch.tensor(False, device=device, dtype=torch.bool)
     ckpt_path = out_dir / "ckpt_731_latest.pt"
+    keep_win_host = device.type != "cpu"
+    win_fetch_dtype = torch.bfloat16 if device.type != "cpu" else torch.float32
 
-    for step in range(1, int(cfg.steps) + 1):
+    for step in range(start_step + 1, int(cfg.steps) + 1):
         # P1: Smooth-to-sharp cosine schedule for ColBERT maxsim_temp (0.12 -> 0.03, zero XLA HLO constant bake!)
         if hstu is not None and float(hstu_cfg.maxsim_temp) > 0.0:
             hstu.set_maxsim_temp(
@@ -2471,6 +2724,8 @@ def run_mega_training(
                 packed["unique_item_ids"],
                 packed["unique_valid_mask_np"],
                 device=device,
+                keep_windows_on_host=keep_win_host,
+                window_dtype=win_fetch_dtype,
             )
             res = run_stage1_encoder_step(
                 encoder=encoder,
@@ -2492,6 +2747,8 @@ def run_mega_training(
                 packed["unique_item_ids"],
                 packed["unique_valid_mask_np"],
                 device=device,
+                keep_windows_on_host=keep_win_host,
+                window_dtype=win_fetch_dtype,
             )
             res = run_v3_gradcache_step(
                 encoder=encoder,
@@ -2531,7 +2788,7 @@ def run_mega_training(
         )
         any_nonfinite_since_log = any_nonfinite_since_log | (~step_finite_t)
         opt.step()
-        _step_scheduler_device_safe(sched, opt, is_xla=is_xla)
+        _step_scheduler_xla_safe(sched, opt, is_xla=is_xla)
         if ema_encoder is not None and encoder is not None:
             _ema_lerp_update(list(ema_encoder.parameters()), list(encoder.parameters()), 1.0 - float(cfg.ema_decay))
         if is_xla:
@@ -2555,6 +2812,8 @@ def run_mega_training(
                 "encoder_cfg": enc_cfg.to_dict(),
                 "hstu_cfg": hstu_cfg.to_dict(),
                 "train_cfg": asdict(cfg),
+                "optimizer_state": _export_optimizer_state_portable(opt),
+                "scheduler_state": sched.state_dict(),
                 "metrics": last_metrics,
                 "tier_counts": {str(k): int(v) for k, v in tier_counts.items()},
             }
@@ -2562,6 +2821,10 @@ def run_mega_training(
                 payload["hstu_state"] = hstu.state_dict()
             if encoder is not None:
                 payload["encoder_state"] = encoder.state_dict()
+            if ema_encoder is not None:
+                payload["ema_encoder_state"] = ema_encoder.state_dict()
+            if moco is not None:
+                payload["moco_queue_state"] = moco.state_dict()
             _save_atomic_checkpoint(ckpt_path, payload)
             if uploader is not None and uploader.enabled:
                 uploader.upload_file(ckpt_path)
@@ -2577,11 +2840,14 @@ def run_mega_training(
         "mode": cfg.mode,
         "device": str(device),
         "audio_source": audio_source,
+        "start_step": int(start_step),
         "steps": int(cfg.steps),
+        "resumed_from": resumed_from,
         "train_users": int(sampler.train_users.size),
         "n_train_items": int(sampler._train_items.size),
         "tier_counts": {str(k): int(v) for k, v in tier_counts.items()},
         "warmstart_info": ws_info,
+        "handoff_fuse_info": handoff_fuse_info,
         "anchor_622b_active": bool(ref_622b_encoder is not None),
         "unfreeze_info": unfreeze_info,
         "metrics": last_metrics,
@@ -2595,6 +2861,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--mode", choices=("joint_cotrain", "stage1_encoder", "hstu_only"), default="joint_cotrain")
     p.add_argument("--preset", choices=("base", "tiny"), default="base")
     p.add_argument("--warmstart-622b", type=str, default="", help="Path to #622b encoder_cotrain_best.pt")
+    p.add_argument("--resume", type=str, default="", help="Resume full training state from ckpt_731_latest.pt")
+    p.add_argument("--init-hstu-ckpt", type=str, default="", help="Phase-1 AudioHSTU checkpoint for Phase-2 handoff (folds W_item_a!)")
+    p.add_argument("--init-encoder-ckpt", type=str, default="", help="Optional EncoderV3 checkpoint to initialize joint co-train")
     p.add_argument("--mega-shard-dir", type=str, default="", help="Path to outputs/wave0_multi_source_mega/shards")
     p.add_argument("--audio-shard-dir", type=str, default="", help="Optional read-only dir of multi-window audio .npy shards")
     p.add_argument("--preextracted-emb-path", type=str, default="", help="Optional pre-extracted embeddings dir/.npz/.pt for hstu_only")
@@ -2665,6 +2934,7 @@ def main(argv: list[str] | None = None) -> int:
         queue_size=cfg.queue_size,
         unfreeze_top_blocks=cfg.unfreeze_top_blocks,
         enable_self_distill=cfg.enable_self_distill,
+        anchor_622b_active=(bool(cfg.warmstart_622b) and float(cfg.anchor_622b_weight) > 0.0),
     )
     if args.print_hbm_budget:
         print(json.dumps(budget, indent=2), flush=True)
@@ -2690,6 +2960,9 @@ def main(argv: list[str] | None = None) -> int:
         out_dir=out_dir,
         audio_shard_dir=args.audio_shard_dir or None,
         preextracted_emb_path=args.preextracted_emb_path or None,
+        resume_path=args.resume or None,
+        init_hstu_ckpt=args.init_hstu_ckpt or None,
+        init_encoder_ckpt=args.init_encoder_ckpt or None,
         uploader=uploader,
     )
     summary["hbm_budget"] = budget

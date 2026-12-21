@@ -692,6 +692,12 @@ class EncoderV3ChunkAggNet(nn.Module):
             raise ValueError(
                 f"Warm-start shape mismatch loading #622b into EncoderV3: {shape_mismatches[:8]}"
             )
+        if len(loadable) == 0:
+            avail_keys = list(payload.keys())[:8] if isinstance(payload, dict) else [type(payload).__name__]
+            raise RuntimeError(
+                f"FAIL-CLOSED: loaded 0 tensors from #622b checkpoint into EncoderV3 "
+                f"(source_key={source_key!r}, top_keys={avail_keys}, unexpected={len(unexpected)})"
+            )
 
         res = self.chunk_encoder.load_state_dict(loadable, strict=False)
 

@@ -724,7 +724,8 @@ def test_i_harness_param_budget_p01_whitening_and_drive_v3(tmp_path: Path) -> No
     assert summary["metrics"]["loss_vocal_teacher"] == 0.0
     assert summary["drive_upload"]["uploaded"] is True
     assert summary["drive_upload"]["file_id"] == "file_123"
-    assert [m for m, _u in calls] == ["GET", "POST", "PUT"]
+    methods = [m for m, _u in calls]
+    assert methods[:2] == ["GET", "POST"] and len(methods) >= 3 and all(m == "PUT" for m in methods[2:])
     assert all("googleapis.com" in u for _m, u in calls)
 
 
@@ -1966,12 +1967,12 @@ def test_audit2_packed_window_cap_no_zero_track_and_bf16_pt_store(tmp_path: Path
     shard_dir = tmp_path / "anchor_stage1_shard"
     _write_synthetic_mega_shard(shard_dir, oad_value=1)
 
-    # Create a matching tiny #622b-format checkpoint using enc_cfg.to_encoder_v2_config()
+    # Create a matching tiny #622b-format checkpoint using canonical 'model_state' key
     from eigenrhythm.encoder_v2.model import EncoderV2Base
 
     v2_tiny = EncoderV2Base(enc_cfg.to_encoder_v2_config())
     ckpt_622b = tmp_path / "tiny_622b.pt"
-    torch.save({"model": v2_tiny.state_dict()}, ckpt_622b)
+    torch.save({"model_state": v2_tiny.state_dict()}, ckpt_622b)
 
     # 3a. joint_cotrain with warmstart_622b + anchor_622b_weight > 0 activates live loss_anchor_622b
     cfg_joint = t731.Train731Config(
@@ -2031,3 +2032,337 @@ def test_audit2_packed_window_cap_no_zero_track_and_bf16_pt_store(tmp_path: Path
     # 3c. CLI parser wires --packed-windows-per-mb cleanly
     ns = t731.parse_args(["--packed-windows-per-mb", "32", "--mode", "stage1_encoder"])
     assert ns.packed_windows_per_mb == 32 and ns.mode == "stage1_encoder"
+
+
+# ---------------------------------------------------------------------------
+# Audit #3 Regression Tests (3 Final V6E1 XLA / Checkpoint Launch Blockers)
+# ---------------------------------------------------------------------------
+
+
+def test_audit3_lambdalr_base_lrs_are_python_floats(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Audit #3 Blocker 1: LambdaLR base_lrs are pure Python floats (never Tensor), zero .item() sync on step."""
+    import ast
+    import inspect
+
+    import train_731_v6e1 as t731
+
+    # 1. Neither run_synthetic_smoke nor run_mega_training constructs raw LambdaLR directly (uses build_xla_safe_lambda_lr)
+    for fn in (t731.run_synthetic_smoke, t731.run_mega_training):
+        tree = ast.parse(inspect.getsource(fn))
+        raw_lambda_calls = [
+            node
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "LambdaLR"
+        ]
+        assert len(raw_lambda_calls) == 0, f"{fn.__name__} must use build_xla_safe_lambda_lr, not raw LambdaLR"
+
+    # 2. Construct XLA tensor-LR optimizer + scheduler; prove base_lrs are all Python floats and LRs stay Tensor
+    enc = EncoderV3ChunkAggNet(EncoderV3Config.tiny())
+    hstu = AudioHSTUColBERT(AudioHSTUConfig.tiny(d_aspect=16))
+    cfg = t731.Train731Config(preset="tiny", steps=10)
+    opt = t731.build_optimizer(enc, hstu, cfg, is_xla=True, device=torch.device("cpu"))
+    assert all(isinstance(g["lr"], torch.Tensor) for g in opt.param_groups)
+
+    sched = t731.build_xla_safe_lambda_lr(opt, lr_lambda=lambda s: min(1.0, (s + 1) / 5.0))
+    assert len(sched.base_lrs) == len(opt.param_groups)
+    assert all(type(b) is float for b in sched.base_lrs), f"Non-float base_lrs detected: {[type(b) for b in sched.base_lrs]}"
+    assert all(isinstance(g["lr"], torch.Tensor) for g in opt.param_groups)
+
+    # 3. Stepping scheduler on XLA tensor LRs MUST make ZERO .item() host-sync calls!
+    orig_item = torch.Tensor.item
+    item_calls = 0
+
+    def _spy_item(self: torch.Tensor) -> Any:
+        nonlocal item_calls
+        item_calls += 1
+        return orig_item(self)
+
+    monkeypatch.setattr(torch.Tensor, "item", _spy_item)
+    try:
+        for _ in range(3):
+            t731._step_scheduler_xla_safe(sched, opt, is_xla=True)
+    finally:
+        monkeypatch.setattr(torch.Tensor, "item", orig_item)
+
+    assert item_calls == 0, f"Expected 0 .item() host sync calls during XLA scheduler step, got {item_calls}"
+    assert all(isinstance(g["lr"], torch.Tensor) for g in opt.param_groups)
+    # After 3 steps (last_epoch=3 -> scale (3+1)/5 = 0.8), verify exact LR scaling
+    for g, base in zip(opt.param_groups, sched.base_lrs, strict=True):
+        assert abs(float(g["lr"].item()) - base * 0.8) < 1e-9
+        assert abs(float(g["_xla_lr_float"]) - base * 0.8) < 1e-9
+
+
+def test_audit3_gradcache_xla_sync_and_microbatch_slice_streaming(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Audit #3 Blocker 2: per-micro-batch xla_sync boundaries + CPU-sliced bf16/fp16 window streaming + HBM budget."""
+    import train_731_v6e1 as t731
+
+    # 1. RawAudioWindowStore keeps full-U windows on CPU in half precision when keep_windows_on_host=True
+    raw_dir = tmp_path / "raw_host_stream"
+    raw_dir.mkdir()
+    np.save(raw_dir / "window_feats.npy", np.random.randn(12, 4, 240, 36).astype(np.float16))
+    np.save(raw_dir / "window_aux.npy", np.random.randn(12, 4, 36, 4).astype(np.float16))
+    np.save(raw_dir / "window_mask.npy", np.ones((12, 4), dtype=np.bool_))
+    store = t731.RawAudioWindowStore(raw_dir, vocal_dim=32)
+    wb = store.fetch_windows(
+        np.arange(8, dtype=np.int64),
+        np.ones(8, dtype=bool),
+        device=torch.device("cpu"),
+        keep_windows_on_host=True,
+        window_dtype=torch.bfloat16,
+    )
+    assert wb["window_feats"].device.type == "cpu" and wb["window_feats"].dtype == torch.bfloat16
+    assert wb["window_aux"].device.type == "cpu" and wb["window_aux"].dtype == torch.bfloat16
+
+    # 2. Verify xla_sync() fires per micro-batch & pass in BOTH run_v3_gradcache_step and run_stage1_encoder_step
+    #    and encoder.forward_windows ONLY ever sees micro_bs=4 slices (never full U=8)!
+    torch.manual_seed(931)
+    enc_cfg = EncoderV3Config.tiny(max_windows=4, teacher_vocal_lyric_dim=32)
+    hstu_cfg = AudioHSTUConfig.tiny(d_aspect=enc_cfg.d_aspect)
+    enc = EncoderV3ChunkAggNet(enc_cfg).train()
+    hstu = AudioHSTUColBERT(hstu_cfg).train()
+    loss_fn = AudioHSTULoss(AudioHSTULossConfig())
+    moco = t731.MoCoAspectQueue(queue_size=4, n_aspects=8, d_aspect=enc_cfg.d_aspect, n_arc=enc_cfg.n_arc_tokens, dyn_dim=16)
+
+    U, mb, B, Lf = 8, 4, 2, 6
+    n_chunks = U // mb
+    u_vm = torch.ones(U, dtype=torch.bool)
+    h_idx = torch.randint(0, U, (B, Lf))
+    h_mask = torch.ones(B, Lf, dtype=torch.bool)
+    eng = _make_synthetic_engagement(B, Lf, seed=932)
+    cand_idx = torch.arange(U)
+    pos_m = torch.zeros(B, U, dtype=torch.bool)
+    pos_m[0, 0] = True
+    pos_m[1, 1] = True
+
+    sync_calls = 0
+
+    def _spy_xla_sync(*args: Any, **kwargs: Any) -> None:
+        nonlocal sync_calls
+        sync_calls += 1
+
+    seen_mb_sizes: list[int] = []
+    orig_fw = enc.forward_windows
+
+    def _spy_fw(wf_in: torch.Tensor, *args: Any, **kwargs: Any) -> dict[str, torch.Tensor]:
+        seen_mb_sizes.append(int(wf_in.shape[0]))
+        return orig_fw(wf_in, *args, **kwargs)
+
+    monkeypatch.setattr(t731, "is_xla_device", lambda _d: True)
+    monkeypatch.setattr(t731, "xla_sync", _spy_xla_sync)
+    enc.forward_windows = _spy_fw  # type: ignore[method-assign]
+    try:
+        # 2a. run_v3_gradcache_step: Pass 1 (2) + Pass 2 (1) + Pass 3 (2) == 5 xla_sync calls
+        sync_calls = 0
+        seen_mb_sizes.clear()
+        res_gc = t731.run_v3_gradcache_step(
+            encoder=enc,
+            hstu=hstu,
+            hstu_loss_fn=loss_fn,
+            moco_queue=moco,
+            unique_window_feats=wb["window_feats"],  # bf16 on host CPU!
+            unique_window_aux=wb["window_aux"],
+            unique_window_mask=wb["window_mask"],
+            unique_valid_mask=u_vm,
+            hist_local_idx=h_idx,
+            hist_mask=h_mask,
+            eng=eng,
+            slow_local_idx=None,
+            slow_plays=None,
+            slow_sticky=None,
+            slow_mask=None,
+            cand_local_idx=cand_idx,
+            pos_mask_live=pos_m,
+            micro_bs=mb,
+            cfg=t731.Train731Config(preset="tiny", preview_crop_prob=0.5),
+            use_bf16=False,
+        )
+        assert sync_calls == 2 * n_chunks + 1, f"Expected {2 * n_chunks + 1} xla_sync calls in GradCache, got {sync_calls}"
+        assert seen_mb_sizes == [mb] * (2 * n_chunks), f"Expected micro_bs slices {[mb] * (2 * n_chunks)}, got {seen_mb_sizes}"
+        assert torch.isfinite(res_gc["loss_total"]).all()
+
+        # 2b. run_stage1_encoder_step: Pass 1 (2) + reg backward (1) + Pass 2 (2) == 5 xla_sync calls
+        enc.zero_grad(set_to_none=True)
+        sync_calls = 0
+        seen_mb_sizes.clear()
+        res_s1 = t731.run_stage1_encoder_step(
+            encoder=enc,
+            unique_window_feats=wb["window_feats"],
+            unique_window_aux=wb["window_aux"],
+            unique_window_mask=wb["window_mask"],
+            unique_valid_mask=u_vm,
+            micro_bs=mb,
+            cfg=t731.Train731Config(preset="tiny", mode="stage1_encoder"),
+            use_bf16=False,
+        )
+        assert sync_calls == 2 * n_chunks + 1, f"Expected {2 * n_chunks + 1} xla_sync calls in Stage1, got {sync_calls}"
+        assert seen_mb_sizes == [mb] * (2 * n_chunks)
+        assert torch.isfinite(res_s1["loss_total"]).all()
+    finally:
+        enc.forward_windows = orig_fw  # type: ignore[method-assign]
+
+    # 3. HBM budget reflects micro-batch bf16 window streaming (<0.1 GiB, not 8.04 GiB) + bf16 ref_622b (<0.6 GiB)
+    budget = t731.estimate_v6e1_hbm_gib(
+        EncoderV3Config.base(),
+        AudioHSTUConfig.base(),
+        anchor_622b_active=True,
+    )
+    assert 0.3 < budget["ref_622b_bf16_gib"] < 0.7
+    assert 0.01 < budget["mb_window_feats_gib"] < 0.15
+    assert budget["estimated_peak_gib"] < 32.0 and budget["headroom_gib"] > 0.0
+
+
+def test_audit3_resume_and_phase1_to_phase2_w_item_fold_and_fail_closed_load(tmp_path: Path) -> None:
+    """Audit #3 Blocker 3: full --resume, Phase-1 -> Phase-2 W_item_a fold parity (<1e-5), fail-closed 622b load."""
+    import train_731_v6e1 as t731
+
+    # 1. Fail-closed load_from_encoder_v2_622b: empty/wrong-key checkpoints MUST raise RuntimeError!
+    enc_cfg = EncoderV3Config.tiny()
+    enc_probe = EncoderV3ChunkAggNet(enc_cfg)
+    with pytest.raises(RuntimeError, match="loaded 0 tensors"):
+        enc_probe.load_from_encoder_v2_622b({"model": {}})
+    with pytest.raises(RuntimeError, match="loaded 0 tensors"):
+        enc_probe.load_from_encoder_v2_622b({})
+
+    shard_dir = tmp_path / "audit3_shard"
+    _write_synthetic_mega_shard(shard_dir, oad_value=1)
+
+    # 2. Full --resume round-trip (saves & restores optimizer, scheduler, moco_queue, ema_encoder, step)
+    out_res = tmp_path / "resume_run"
+    cfg_r1 = t731.Train731Config(
+        mode="joint_cotrain",
+        preset="tiny",
+        enable_self_distill=True,
+        steps=2,
+        batch_size=2,
+        l_fast=8,
+        l_slow=4,
+        k_causal=4,
+        u_static=8,
+        micro_bs=4,
+        queue_size=4,
+        log_every=2,
+        save_every=2,
+        seed=941,
+    )
+    sum_r1 = t731.run_mega_training(cfg_r1, mega_shard_dir=shard_dir, out_dir=out_res, device_spec="cpu")
+    ckpt_r1 = torch.load(sum_r1["checkpoint"], map_location="cpu", weights_only=False)
+    for req_key in ("step", "encoder_state", "hstu_state", "ema_encoder_state", "moco_queue_state", "optimizer_state", "scheduler_state"):
+        assert req_key in ckpt_r1, f"Missing {req_key!r} in saved checkpoint!"
+    assert ckpt_r1["step"] == 2
+    assert all(type(g["lr"]) is float for g in ckpt_r1["optimizer_state"]["param_groups"])
+
+    cfg_r2 = copy.deepcopy(cfg_r1)
+    cfg_r2.steps = 4
+    sum_r2 = t731.run_mega_training(
+        cfg_r2,
+        mega_shard_dir=shard_dir,
+        out_dir=out_res,
+        resume_path=sum_r1["checkpoint"],
+        device_spec="cpu",
+    )
+    assert sum_r2["start_step"] == 2 and sum_r2["steps"] == 4
+    assert sum_r2["resumed_from"] == sum_r1["checkpoint"]
+    assert math.isfinite(sum_r2["metrics"]["loss_total"])
+    ckpt_r2 = torch.load(sum_r2["checkpoint"], map_location="cpu", weights_only=False)
+    assert ckpt_r2["step"] == 4
+    # Verify optimizer state step counters advanced continuously to 4 (not reset to 2!)
+    opt_steps = [int(v["step"].item()) for v in ckpt_r2["optimizer_state"]["state"].values() if "step" in v]
+    assert len(opt_steps) > 0 and max(opt_steps) == 4, f"Expected resumed optimizer step=4, got {opt_steps[:5]}"
+
+    # Also verify _load_optimizer_state_portable rebinds XLA tensor LRs cleanly on resume
+    enc_xla_res = EncoderV3ChunkAggNet(enc_cfg)
+    enc_xla_res.configure_stage2_unfreezing(min(int(cfg_r1.unfreeze_top_blocks), enc_cfg.n_layers))
+    hstu_xla_res = AudioHSTUColBERT(AudioHSTUConfig.tiny(d_aspect=16))
+    hstu_xla_res.configure_item_projection_trainable(False, reset_to_identity=True)
+    opt_xla_res = t731.build_optimizer(enc_xla_res, hstu_xla_res, cfg_r1, is_xla=True, device=torch.device("cpu"))
+    t731._load_optimizer_state_portable(opt_xla_res, ckpt_r1["optimizer_state"], is_xla=True, device=torch.device("cpu"))
+    assert all(isinstance(g["lr"], torch.Tensor) and "_xla_lr_float" in g for g in opt_xla_res.param_groups)
+
+    # 3. Phase-1 -> Phase-2 handoff: preserves Phase-1's non-identity W_item_a via fold with EXACT logit parity < 1e-5!
+    torch.manual_seed(942)
+    enc_p1 = EncoderV3ChunkAggNet(enc_cfg).eval()
+    hstu_p1 = AudioHSTUColBERT(AudioHSTUConfig.tiny(d_aspect=enc_cfg.d_aspect)).eval()
+    # Give Phase-1 HSTU a clearly non-identity orthogonal+scaled W_item_a per aspect
+    with torch.no_grad():
+        for a in range(enc_cfg.n_aspects):
+            q, _ = torch.linalg.qr(torch.randn(enc_cfg.d_aspect, enc_cfg.d_aspect))
+            hstu_p1.item_aspect_proj[a].copy_(q * 1.15)
+    eye = torch.eye(enc_cfg.d_aspect).unsqueeze(0).expand_as(hstu_p1.item_aspect_proj)
+    assert float((hstu_p1.item_aspect_proj - eye).abs().max().item()) > 0.5
+
+    p1_enc_ckpt = tmp_path / "p1_enc.pt"
+    p1_hstu_ckpt = tmp_path / "p1_hstu.pt"
+    torch.save({"encoder_state": enc_p1.state_dict()}, p1_enc_ckpt)
+    torch.save({"hstu_state": hstu_p1.state_dict()}, p1_hstu_ckpt)
+
+    # Compute exact pre-handoff logits using (enc_p1 + non-identity hstu_p1)
+    U_eval, S_eval, Tf_eval = 6, enc_cfg.max_windows, 36
+    wf_e = torch.randn(U_eval, S_eval, 240, Tf_eval)
+    wa_e = torch.randn(U_eval, S_eval, Tf_eval, 4)
+    wm_e = torch.ones(U_eval, S_eval, dtype=torch.bool)
+    h_idx_e = torch.tensor([[0, 1, 2, 3], [1, 2, 3, 4]], dtype=torch.long)
+    hm_e = torch.ones(2, 4, dtype=torch.bool)
+    eng_e = _make_synthetic_engagement(2, 4, seed=943)
+
+    with torch.no_grad():
+        eo_pre = enc_p1.forward_windows(wf_e, wa_e, wm_e)
+        bank_pre = TrackV3Features(aspects=eo_pre["aspects"], arc_tokens=eo_pre["arc_tokens"], dynamics_16=eo_pre["dynamics_16"])
+        logits_pre = hstu_p1(bank_pre.gather_leading(h_idx_e), eng_e, hm_e, bank_pre)["logits"]
+
+    # Hand off Phase-1 -> Phase-2 joint_cotrain with lr=0, wd=0 for 1 step so weights reflect exact post-handoff fold
+    cfg_p2_zero = t731.Train731Config(
+        mode="joint_cotrain",
+        preset="tiny",
+        steps=1,
+        batch_size=2,
+        l_fast=8,
+        l_slow=4,
+        k_causal=4,
+        u_static=8,
+        micro_bs=4,
+        queue_size=4,
+        lr_encoder=0.0,
+        lr_new_heads=0.0,
+        lr_hstu=0.0,
+        weight_decay=0.0,
+        log_every=1,
+        save_every=1,
+        seed=944,
+    )
+    sum_p2 = t731.run_mega_training(
+        cfg_p2_zero,
+        mega_shard_dir=shard_dir,
+        out_dir=tmp_path / "p2_handoff",
+        init_encoder_ckpt=p1_enc_ckpt,
+        init_hstu_ckpt=p1_hstu_ckpt,
+        device_spec="cpu",
+    )
+    assert sum_p2["handoff_fuse_info"] is not None
+    p2_ckpt = torch.load(sum_p2["checkpoint"], map_location="cpu", weights_only=False)
+
+    enc_p2 = EncoderV3ChunkAggNet(enc_cfg).eval()
+    hstu_p2 = AudioHSTUColBERT(AudioHSTUConfig.tiny(d_aspect=enc_cfg.d_aspect)).eval()
+    enc_p2.load_state_dict(p2_ckpt["encoder_state"], strict=True)
+    hstu_p2.load_state_dict(p2_ckpt["hstu_state"], strict=True)
+
+    # Phase-2 HSTU item_aspect_proj is reset to exact identity I, while Phase-1 W_item_a is preserved in EncoderV3!
+    assert float((hstu_p2.item_aspect_proj - eye).abs().max().item()) < 1e-6
+    assert float((enc_p2.agg_net.final_aspect_proj - enc_p1.agg_net.final_aspect_proj).abs().max().item()) > 0.5
+    # Align eval maxsim_temp_buf (step 1 of steps=1 schedules maxsim_temp=0.03 vs init 0.12)
+    hstu_p2.set_maxsim_temp(float(hstu_p1.maxsim_temp_buf.item()))
+    with torch.no_grad():
+        eo_post = enc_p2.forward_windows(wf_e, wa_e, wm_e)
+        bank_post = TrackV3Features(aspects=eo_post["aspects"], arc_tokens=eo_post["arc_tokens"], dynamics_16=eo_post["dynamics_16"])
+        logits_post = hstu_p2(bank_post.gather_leading(h_idx_e), eng_e, hm_e, bank_post)["logits"]
+
+    logit_diff = float((logits_pre - logits_post).abs().max().item())
+    assert logit_diff < 1e-5, f"Phase-1 -> Phase-2 W_item_a handoff logit mismatch: max_abs={logit_diff}"
+
+    # Verify CLI wires --resume, --init-hstu-ckpt, --init-encoder-ckpt cleanly
+    ns = t731.parse_args(["--resume", "r.pt", "--init-hstu-ckpt", "h.pt", "--init-encoder-ckpt", "e.pt"])
+    assert ns.resume == "r.pt" and ns.init_hstu_ckpt == "h.pt" and ns.init_encoder_ckpt == "e.pt"
