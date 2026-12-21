@@ -2217,7 +2217,7 @@ class EncoderV2Base(nn.Module):
 
         cos_upper = cos[:, :, :T_seq, :]
         sin_upper = sin[:, :, :T_seq, :]
-        if cos_upper.dtype != h.dtype:
+        if (not c.rope_fp32) and cos_upper.dtype != h.dtype:
             cos_upper = cos_upper.to(dtype=h.dtype)
             sin_upper = sin_upper.to(dtype=h.dtype)
 
@@ -2258,7 +2258,7 @@ class EncoderV2Base(nn.Module):
             cos, sin = cos.to(h.device, rope_dt), sin.to(h.device, rope_dt)
         cos_upper = cos[:, :, :T_seq, :]
         sin_upper = sin[:, :, :T_seq, :]
-        if cos_upper.dtype != h.dtype:
+        if (not c.rope_fp32) and cos_upper.dtype != h.dtype:
             cos_upper = cos_upper.to(dtype=h.dtype)
             sin_upper = sin_upper.to(dtype=h.dtype)
 

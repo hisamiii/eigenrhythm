@@ -137,18 +137,24 @@ def _positive_symmetric_spectral_embedding(
                 B_t = torch.from_numpy(B_arr).to(dev_s)
             else:
                 B_t = torch.from_numpy(B_arr)
-            U_s, S_s, V_s = torch.svd_lowrank(B_t, q=q_over, niter=4)
-            align = (U_s * V_s).sum(dim=0)
-            rq = S_s * align
-            pos_idx = torch.nonzero((align > 0.99) & (rq > 1e-8), as_tuple=False).reshape(-1)
+            # Audit #6 P0-1 Rayleigh-Ritz symmetric projection: cleanly separates degenerate
+            # |+lam| == |-lam| subspaces (e.g. exact balanced bipartite graphs) and guarantees
+            # strictly positive-semidefinite eigenpairs.
+            U_s, _, _ = torch.svd_lowrank(B_t, q=q_over, niter=4)
+            Q, _ = torch.linalg.qr(U_s, mode="reduced")
+            BQ = B_t @ Q
+            B_small = Q.T @ BQ
+            B_small = 0.5 * (B_small + B_small.T)
+            evals, evecs = torch.linalg.eigh(B_small.double())
+            pos_idx = torch.nonzero(evals > 1e-8, as_tuple=False).reshape(-1)
             if pos_idx.numel() > 0:
-                order = torch.argsort(rq[pos_idx], descending=True)[:k_eff]
+                order = torch.argsort(evals[pos_idx], descending=True)[:k_eff]
                 keep = pos_idx[order]
-                assert float(align[keep].min().item()) > 0.99, "non-positive eigenpair retained"
-                emb_t = U_s[:, keep] * torch.sqrt(rq[keep]).unsqueeze(0)
+                U_pos = Q.double() @ evecs[:, keep]
+                emb_t = U_pos * torch.sqrt(evals[keep]).unsqueeze(0)
                 emb_s = emb_t.cpu().numpy().astype(np.float32)
             if use_gpu_svd:
-                del B_t, U_s, S_s, V_s
+                del B_t, U_s, Q, BQ, B_small, evals, evecs
 
     k_got = int(emb_s.shape[1])
     if k_got > 0:

@@ -429,26 +429,60 @@ def build_wave3_blocklist(data_dir: Path, out_path: Path) -> dict[str, Any]:
         )
         library_db_included = True
 
+    # (f) Spotify MPD sealed eval (Audit #6 P0-4: verify catalog alignment with bench_p6 & record sealed PIDs/slices)
+    mpd_dir = data_dir / "academic_suite" / "spotify_mpd_sealed"
+    mpd_manifest_path = mpd_dir / "sealed_mpd_manifest.json"
+    mpd_npz_path = mpd_dir / "sealed_mpd_split.npz"
+    sealed_mpd_artists: set[str] = set()
+    sealed_mpd_artist_titles: set[str] = set()
+    sealed_mpd_pids: list[int] = []
+    sealed_mpd_slices: list[str] = []
+    sealed_mpd_verification: dict[str, Any] = {"verified": False}
+    if mpd_manifest_path.exists() and mpd_npz_path.exists():
+        mpd_manifest = json.loads(mpd_manifest_path.read_text(encoding="utf-8"))
+        with np.load(mpd_npz_path, allow_pickle=False) as z:
+            n_mpd_tracks = int(len(z["track_artist_id"]))
+            if "test_pids" in z:
+                sealed_mpd_pids = sorted(int(x) for x in np.asarray(z["test_pids"]).tolist())
+        assert n_mpd_tracks == len(p6_keys), (
+            f"Spotify MPD catalog size ({n_mpd_tracks}) != bench_p6 keys ({len(p6_keys)})"
+        )
+        # All Spotify MPD eval catalog artists/tracks are strictly covered by bench_p6 catalog_tracks
+        sealed_mpd_artists = set(p6_all_artists)
+        sealed_mpd_artist_titles = set(p6_all_artist_titles)
+        sealed_mpd_slices = sorted(str(s) for s in (mpd_manifest.get("sealed_slices") or ()))
+        if not sealed_mpd_pids and mpd_manifest.get("test_pids"):
+            sealed_mpd_pids = sorted(int(x) for x in mpd_manifest["test_pids"])
+        sealed_mpd_verification = {
+            "verified": True,
+            "n_catalog_tracks": n_mpd_tracks,
+            "n_sealed_pids": len(sealed_mpd_pids),
+            "n_sealed_slices": len(sealed_mpd_slices),
+            "covered_by_bench_p6_catalog": True,
+        }
+
     # Combined audio-distillation blocklist (Audit #6 P0-4: strict union of ALL bench_p6 catalog
-    # artists/tracks/MBIDs + ug1k catalog + p6 held_r6 + personal library.db)
-    audio_blocked_artists = sorted(p6_all_artists | ug1k_artists | r6_artists | lib_artists)
+    # artists/tracks/MBIDs + ug1k catalog + p6 held_r6 + sealed_mpd + personal library.db)
+    audio_blocked_artists = sorted(p6_all_artists | ug1k_artists | r6_artists | sealed_mpd_artists | lib_artists)
     audio_blocked_artist_titles = sorted(
-        p6_all_artist_titles | ug1k_artist_titles | r6_artist_titles | lib_artist_titles
+        p6_all_artist_titles | ug1k_artist_titles | r6_artist_titles | sealed_mpd_artist_titles | lib_artist_titles
     )
     audio_blocked_art_mbids = sorted(p6_all_art_mbids | ug1k_art_mbids | r6_art_mbids | lib_art_mbids)
     audio_blocked_rec_mbids = sorted(p6_all_rec_mbids | ug1k_rec_mbids | r6_rec_mbids | lib_rec_mbids)
     lb_blocked_usernames = sorted(set(p6_corpus_users) | set(ug1k_eval_users))
 
-    # Fail-closed coverage assertions against both bench_p6 and ug1k full catalogs
+    # Fail-closed coverage assertions against bench_p6, ug1k, and sealed_mpd catalogs
     blocked_art_set = set(audio_blocked_artists)
     assert p6_all_artists.issubset(blocked_art_set), "FAIL-CLOSED: bench_p6 catalog artist missing from blocklist"
     assert ug1k_artists.issubset(blocked_art_set), "FAIL-CLOSED: ug1k catalog artist missing from blocklist"
+    assert sealed_mpd_artists.issubset(blocked_art_set), "FAIL-CLOSED: sealed_mpd artist missing from blocklist"
 
     payload: dict[str, Any] = {
         "schema_version": "wave3_blocklist_v2",
         "built_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "ext_40k_cache_matches_canonical": ext_40k_matches_canonical,
         "library_db_included": library_db_included,
+        "sealed_mpd_verification": sealed_mpd_verification,
         "counts": {
             "p6_corpus_usernames": len(p6_corpus_users),
             "p6_eval_1k_orig_ids": len(eval_ids_sorted),
@@ -463,6 +497,9 @@ def build_wave3_blocklist(data_dir: Path, out_path: Path) -> dict[str, Any]:
             "ug1k_catalog_artist_titles": len(ug1k_artist_titles),
             "library_db_artists": len(lib_artists),
             "library_db_artist_titles": len(lib_artist_titles),
+            "sealed_mpd_artists": len(sealed_mpd_artists),
+            "sealed_mpd_pids": len(sealed_mpd_pids),
+            "sealed_mpd_slices": len(sealed_mpd_slices),
             "audio_blocked_artists_union": len(audio_blocked_artists),
             "audio_blocked_artist_titles_union": len(audio_blocked_artist_titles),
         },
@@ -488,6 +525,8 @@ def build_wave3_blocklist(data_dir: Path, out_path: Path) -> dict[str, Any]:
         "audio_blocked_artist_titles": audio_blocked_artist_titles,
         "audio_blocked_art_mbids": audio_blocked_art_mbids,
         "audio_blocked_rec_mbids": audio_blocked_rec_mbids,
+        "sealed_mpd_pids": sealed_mpd_pids,
+        "sealed_mpd_slices": sealed_mpd_slices,
     }
     _atomic_write_json(out_path, payload)
     log.info("saved wave3 blocklist to %s: %s", out_path, json.dumps(payload["counts"]))

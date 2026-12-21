@@ -178,7 +178,7 @@ def test_p0_3_qknorm_diffv2_lambda_fp32_rope_and_legacy_compat() -> None:
 def test_p0_4_wave3_pack_blocks_all_p6_artists() -> None:
     src = (ROOT / "scripts" / "prepare_wave3_pack.py").read_text(encoding="utf-8")
     assert "p6_all_artists" in src
-    assert "audio_blocked_artists = sorted(p6_all_artists | ug1k_artists | r6_artists | lib_artists)" in src
+    assert "audio_blocked_artists = sorted(p6_all_artists | ug1k_artists | r6_artists | sealed_mpd_artists | lib_artists)" in src
     assert "assert p6_all_artists.issubset(blocked_art_set)" in src
 
 
@@ -676,3 +676,161 @@ def test_p0_12_layerscale_and_siglip_init_bias() -> None:
     assert recommended_siglip_init_bias(256) == pytest.approx(-math.log(256.0))
     crit = Stage2SigLIPTasteLoss(target_batch_size=256)
     assert float(crit.logit_bias.item()) == pytest.approx(-math.log(256.0))
+
+
+# ---------------------------------------------------------------------------
+# Gate-identified regression tests (1..4)
+# ---------------------------------------------------------------------------
+
+
+def test_gate_1_rope_fp32_split_forward_parity(monkeypatch: pytest.MonkeyPatch) -> None:
+    import eigenrhythm.encoder_v2.backbone as bb
+    from eigenrhythm.encoder_v2.model import EncoderV2Base, EncoderV2BaseConfig
+
+    torch.manual_seed(17)
+    cfg = EncoderV2BaseConfig(
+        d_model=64,
+        n_early_layers=1,
+        n_layers=4,
+        n_heads=4,
+        n_kv_heads=4,
+        ffn_dim=128,
+        early_ffn_dim=128,
+        readout_heads=4,
+        drop_ratio=0.0,
+        dropout=0.0,
+        rope_fp32=True,
+        with_teacher_heads=False,
+    )
+    m = EncoderV2Base(cfg).eval()
+    feats, aux = m.frontend(torch.randn(1, 2, 24000))
+
+    seen_dtypes: list[tuple[torch.dtype, torch.dtype]] = []
+    orig_apply = bb.apply_rope_indexed
+
+    def _wrapped(x, cos, sin, pos_ids=None):
+        seen_dtypes.append((cos.dtype, sin.dtype))
+        return orig_apply(x, cos, sin, pos_ids=pos_ids)
+
+    monkeypatch.setattr(bb, "apply_rope_indexed", _wrapped)
+
+    with torch.no_grad(), torch.amp.autocast(device_type="cpu", dtype=torch.bfloat16):
+        out_full = m.forward_features(feats, aux)
+        n_full = len(seen_dtypes)
+        assert n_full > 0
+        assert all(cd == torch.float32 and sd == torch.float32 for cd, sd in seen_dtypes)
+
+        seen_dtypes.clear()
+        prefix = m.forward_frozen_prefix(feats, start_idx=2)
+        out_split = m.forward_features_from_prefix(prefix, aux, start_idx=2)
+        assert len(seen_dtypes) == n_full
+        assert all(cd == torch.float32 and sd == torch.float32 for cd, sd in seen_dtypes)
+
+    max_diff = float((out_full["mulan_emb"].float() - out_split["mulan_emb"].float()).abs().max().item())
+    assert max_diff < 1e-4, f"Full vs split-forward diverged under bf16 autocast: {max_diff}"
+
+
+def test_gate_2_wave3_pack_sealed_mpd_coverage() -> None:
+    src = (ROOT / "scripts" / "prepare_wave3_pack.py").read_text(encoding="utf-8")
+    assert "sealed_mpd_manifest.json" in src
+    assert "sealed_mpd_split.npz" in src
+    assert "sealed_mpd_artists" in src
+    assert "assert sealed_mpd_artists.issubset(blocked_art_set)" in src
+
+
+def test_gate_3_vocal_boost_blocklist_track_ids_and_ensemble_suffixes(tmp_path: Path) -> None:
+    import sqlite3
+    import prepare_wave3_vocal_boost
+
+    # Create minimal bench_p6, ug1k, mtt, spotify_mpd_sealed, and library.db
+    p6_db = tmp_path / "bench_p6" / "corpus.sqlite"
+    p6_db.parent.mkdir(parents=True, exist_ok=True)
+    con = sqlite3.connect(str(p6_db))
+    con.executescript(
+        """
+        CREATE TABLE catalog_tracks (
+            artist TEXT, norm_artist TEXT, title TEXT, norm_title TEXT,
+            recording_mbid TEXT, artist_mbid TEXT, deezer_artist_id INTEGER,
+            deezer_track_id INTEGER, itunes_track_id INTEGER
+        );
+        INSERT INTO catalog_tracks VALUES (
+            'Bill Laurance Trio', 'bill laurance trio', 'Swag Times', 'swag times',
+            '', '', 101, 555001, 777001
+        );
+        """
+    )
+    con.commit()
+    con.close()
+    p6_keys_dir = tmp_path / "bench_p6" / "embeddings_v2"
+    p6_keys_dir.mkdir(parents=True, exist_ok=True)
+    (p6_keys_dir / "keys.json").write_text(json.dumps(["track:1"]), encoding="utf-8")
+
+    ug_db = tmp_path / "bench_underground_1k" / "corpus.sqlite"
+    ug_db.parent.mkdir(parents=True, exist_ok=True)
+    con = sqlite3.connect(str(ug_db))
+    con.executescript(
+        """
+        CREATE TABLE catalog_tracks (
+            artist TEXT, norm_artist TEXT, title TEXT, norm_title TEXT,
+            recording_mbid TEXT, artist_mbid TEXT, deezer_artist_id INTEGER,
+            deezer_track_id INTEGER, itunes_track_id INTEGER
+        );
+        INSERT INTO catalog_tracks VALUES (
+            'UG Ensemble Band', 'ug ensemble band', 'Song', 'song',
+            '', '', 202, 555002, 777002
+        );
+        """
+    )
+    con.commit()
+    con.close()
+
+    mtt_csv = tmp_path / "academic_suite" / "mtt" / "clip_info_final.csv"
+    mtt_csv.parent.mkdir(parents=True, exist_ok=True)
+    mtt_csv.write_text("clip_id\tartist\ttitle\n1\tMTT Artist\tMTT Song\n", encoding="utf-8")
+
+    mpd_dir = tmp_path / "academic_suite" / "spotify_mpd_sealed"
+    mpd_dir.mkdir(parents=True, exist_ok=True)
+    (mpd_dir / "sealed_mpd_manifest.json").write_text(json.dumps({"n_test_users": 10}), encoding="utf-8")
+    np.savez(mpd_dir / "sealed_mpd_split.npz", track_artist_id=np.array([0]), zero_train_artist_mask=np.array([True]))
+
+    lib_db = tmp_path / "library.db"
+    con = sqlite3.connect(str(lib_db))
+    con.executescript("CREATE TABLE tracks (artist TEXT, album_artist TEXT, norm_artist TEXT, title TEXT, norm_title TEXT);")
+    con.commit()
+    con.close()
+
+    out_dir = tmp_path / "out_vb"
+    payload = prepare_wave3_vocal_boost.build_vocal_boost_blocklist(tmp_path, out_dir, resolve_cjk_aliases=False)
+    assert 555001 in payload["blocked_deezer_track_ids"]
+    assert 555002 in payload["blocked_deezer_track_ids"]
+    assert 777001 in payload["blocked_itunes_track_ids"]
+    assert 777002 in payload["blocked_itunes_track_ids"]
+    assert "bill laurance" in payload["blocked_ensemble_bases"]
+
+    bl = prepare_wave3_vocal_boost.BlocklistIndex(payload)
+    assert prepare_wave3_vocal_boost._check_manifest_row_leakage(
+        {"norm_artist": "clean", "norm_title": "t", "deezer_track_id": "deezer:555001"}, bl
+    )[0] is True
+    assert prepare_wave3_vocal_boost._check_manifest_row_leakage(
+        {"norm_artist": "clean", "norm_title": "t", "itunes_track_id": 777002}, bl
+    )[0] is True
+    assert prepare_wave3_vocal_boost._check_manifest_row_leakage(
+        {"artist_raw": "BillLaurance", "title_raw": "Other"}, bl
+    )[0] is True
+
+
+def test_gate_4_dense_n600_balanced_bipartite_rayleigh_ritz() -> None:
+    from eigenrhythm.bench.external_lb_cf import _positive_symmetric_spectral_embedding
+
+    # N=600 (> 512) exercises the dense Rayleigh-Ritz path on an exact degenerate |+1| == |-1| bipartite graph
+    N = 600
+    half = N // 2
+    B = np.zeros((N, N), dtype=np.float32)
+    B[:half, half:] = 1.0 / half
+    B[half:, :half] = 1.0 / half
+    mask = np.ones(N, dtype=bool)
+
+    emb = _positive_symmetric_spectral_embedding(B, svd_dim=16, mask=mask, seed=7)
+    assert np.isfinite(emb).all()
+    cross_cos = float(np.dot(emb[0], emb[half]))
+    assert cross_cos > 0.99, f"Rayleigh-Ritz failed on degenerate N=600 bipartite graph: cross_cos={cross_cos}"

@@ -780,6 +780,8 @@ def build_vocal_boost_blocklist(
     blocked_art_mbids: set[str] = set()
     blocked_deezer_artist_ids: set[int] = set()
     blocked_itunes_artist_ids: set[int] = set()
+    blocked_deezer_track_ids: set[int] = set()
+    blocked_itunes_track_ids: set[int] = set()
     cjk_mbid_sources: dict[str, set[str]] = defaultdict(set)
 
     # 1. bench_p6 (full catalog_tracks + raw_listens + artist_deezer_cache)
@@ -788,10 +790,19 @@ def build_vocal_boost_blocklist(
         raise FileNotFoundError(f"missing required exclusion DB: {p6_db}")
     con_p6 = _connect_ro(p6_db)
     try:
-        for r in con_p6.execute(
-            "SELECT artist, norm_artist, title, norm_title, recording_mbid, artist_mbid, deezer_artist_id "
-            "FROM catalog_tracks"
-        ):
+        p6_cols = [
+            "artist",
+            "norm_artist",
+            "title",
+            "norm_title",
+            "recording_mbid",
+            "artist_mbid",
+            "deezer_artist_id",
+        ]
+        for opt_col in ("deezer_track_id", "itunes_artist_id", "itunes_track_id"):
+            if _column_exists(con_p6, "catalog_tracks", opt_col):
+                p6_cols.append(opt_col)
+        for r in con_p6.execute(f"SELECT {', '.join(p6_cols)} FROM catalog_tracks"):
             _add_artist_and_title(
                 r["artist"], r["title"], r["norm_artist"], r["norm_title"],
                 per_source_artists["bench_p6"], per_source_at["bench_p6"],
@@ -806,7 +817,30 @@ def build_vocal_boost_blocklist(
                     cjk_mbid_sources[amb].add("bench_p6")
             if r["deezer_artist_id"] is not None:
                 try:
-                    blocked_deezer_artist_ids.add(int(r["deezer_artist_id"]))
+                    daid = int(r["deezer_artist_id"])
+                    if daid > 0:
+                        blocked_deezer_artist_ids.add(daid)
+                except (TypeError, ValueError):
+                    pass
+            if "deezer_track_id" in p6_cols and r["deezer_track_id"] is not None:
+                try:
+                    dtid = int(r["deezer_track_id"])
+                    if dtid > 0:
+                        blocked_deezer_track_ids.add(dtid)
+                except (TypeError, ValueError):
+                    pass
+            if "itunes_artist_id" in p6_cols and r["itunes_artist_id"] is not None:
+                try:
+                    iaid = int(r["itunes_artist_id"])
+                    if iaid > 0:
+                        blocked_itunes_artist_ids.add(iaid)
+                except (TypeError, ValueError):
+                    pass
+            if "itunes_track_id" in p6_cols and r["itunes_track_id"] is not None:
+                try:
+                    itid = int(r["itunes_track_id"])
+                    if itid > 0:
+                        blocked_itunes_track_ids.add(itid)
                 except (TypeError, ValueError):
                     pass
         if _table_exists(con_p6, "raw_listens"):
@@ -863,10 +897,19 @@ def build_vocal_boost_blocklist(
         raise FileNotFoundError(f"missing required exclusion DB: {ug_db}")
     con_ug = _connect_ro(ug_db)
     try:
-        for r in con_ug.execute(
-            "SELECT artist, norm_artist, title, norm_title, recording_mbid, artist_mbid, deezer_artist_id "
-            "FROM catalog_tracks"
-        ):
+        ug_cols = [
+            "artist",
+            "norm_artist",
+            "title",
+            "norm_title",
+            "recording_mbid",
+            "artist_mbid",
+            "deezer_artist_id",
+        ]
+        for opt_col in ("deezer_track_id", "itunes_artist_id", "itunes_track_id"):
+            if _column_exists(con_ug, "catalog_tracks", opt_col):
+                ug_cols.append(opt_col)
+        for r in con_ug.execute(f"SELECT {', '.join(ug_cols)} FROM catalog_tracks"):
             _add_artist_and_title(
                 r["artist"], r["title"], r["norm_artist"], r["norm_title"],
                 per_source_artists["ug1k"], per_source_at["ug1k"],
@@ -881,7 +924,30 @@ def build_vocal_boost_blocklist(
                     cjk_mbid_sources[amb].add("ug1k")
             if r["deezer_artist_id"] is not None:
                 try:
-                    blocked_deezer_artist_ids.add(int(r["deezer_artist_id"]))
+                    daid = int(r["deezer_artist_id"])
+                    if daid > 0:
+                        blocked_deezer_artist_ids.add(daid)
+                except (TypeError, ValueError):
+                    pass
+            if "deezer_track_id" in ug_cols and r["deezer_track_id"] is not None:
+                try:
+                    dtid = int(r["deezer_track_id"])
+                    if dtid > 0:
+                        blocked_deezer_track_ids.add(dtid)
+                except (TypeError, ValueError):
+                    pass
+            if "itunes_artist_id" in ug_cols and r["itunes_artist_id"] is not None:
+                try:
+                    iaid = int(r["itunes_artist_id"])
+                    if iaid > 0:
+                        blocked_itunes_artist_ids.add(iaid)
+                except (TypeError, ValueError):
+                    pass
+            if "itunes_track_id" in ug_cols and r["itunes_track_id"] is not None:
+                try:
+                    itid = int(r["itunes_track_id"])
+                    if itid > 0:
+                        blocked_itunes_track_ids.add(itid)
                 except (TypeError, ValueError):
                     pass
         if _table_exists(con_ug, "artist_deezer_meta"):
@@ -1067,10 +1133,20 @@ def build_vocal_boost_blocklist(
     all_artists: set[str] = set()
     all_at: set[str] = set()
     per_source_collapsed: dict[str, set[str]] = {}
+    from eigenrhythm.harvest.leakage_gate import strip_ensemble_suffixes
+
     all_artists_collapsed: set[str] = set()
+    blocked_ensemble_bases: set[str] = set()
     for src_k, s in per_source_artists.items():
         all_artists |= s
         col_s = {ck for a in s if (ck := collapse_artist_key(a))}
+        for a in s:
+            eb = strip_ensemble_suffixes(a)
+            if eb:
+                blocked_ensemble_bases.add(eb)
+                ck_eb = collapse_artist_key(eb)
+                if ck_eb:
+                    col_s.add(ck_eb)
         per_source_collapsed[src_k] = col_s
         all_artists_collapsed |= col_s
     for s in per_source_at.values():
@@ -1091,20 +1167,26 @@ def build_vocal_boost_blocklist(
         "cjk_aliases_ingested": cjk_aliases_added,
         "union_blocked_artists": len(all_artists),
         "union_blocked_artists_collapsed": len(all_artists_collapsed),
+        "union_blocked_ensemble_bases": len(blocked_ensemble_bases),
         "union_blocked_artist_titles": len(all_at),
         "union_blocked_recording_mbids": len(blocked_rec_mbids),
         "union_blocked_artist_mbids": len(blocked_art_mbids),
         "union_blocked_deezer_artist_ids": len(blocked_deezer_artist_ids),
         "union_blocked_itunes_artist_ids": len(blocked_itunes_artist_ids),
+        "union_blocked_deezer_track_ids": len(blocked_deezer_track_ids),
+        "union_blocked_itunes_track_ids": len(blocked_itunes_track_ids),
     }
     checksums = {
         "union_blocked_artists": _sha256_sorted_strings(all_artists),
         "union_blocked_artists_collapsed": _sha256_sorted_strings(all_artists_collapsed),
+        "union_blocked_ensemble_bases": _sha256_sorted_strings(blocked_ensemble_bases),
         "union_blocked_artist_titles": _sha256_sorted_strings(all_at),
         "union_blocked_recording_mbids": _sha256_sorted_strings(blocked_rec_mbids),
         "union_blocked_artist_mbids": _sha256_sorted_strings(blocked_art_mbids),
         "union_blocked_deezer_artist_ids": _sha256_sorted_strings([str(x) for x in blocked_deezer_artist_ids]),
         "union_blocked_itunes_artist_ids": _sha256_sorted_strings([str(x) for x in blocked_itunes_artist_ids]),
+        "union_blocked_deezer_track_ids": _sha256_sorted_strings([str(x) for x in blocked_deezer_track_ids]),
+        "union_blocked_itunes_track_ids": _sha256_sorted_strings([str(x) for x in blocked_itunes_track_ids]),
     }
 
     full_payload: dict[str, Any] = {
@@ -1116,11 +1198,14 @@ def build_vocal_boost_blocklist(
         "spotify_mpd_eval_verification": mpd_verification,
         "blocked_artists": sorted(all_artists),
         "blocked_artists_collapsed": sorted(all_artists_collapsed),
+        "blocked_ensemble_bases": sorted(blocked_ensemble_bases),
         "blocked_artist_titles": sorted(all_at),
         "blocked_recording_mbids": sorted(blocked_rec_mbids),
         "blocked_artist_mbids": sorted(blocked_art_mbids),
         "blocked_deezer_artist_ids": sorted(blocked_deezer_artist_ids),
         "blocked_itunes_artist_ids": sorted(blocked_itunes_artist_ids),
+        "blocked_deezer_track_ids": sorted(blocked_deezer_track_ids),
+        "blocked_itunes_track_ids": sorted(blocked_itunes_track_ids),
         "per_source_artists": {k: sorted(v) for k, v in per_source_artists.items()},
         "per_source_artists_collapsed": {k: sorted(v) for k, v in per_source_collapsed.items()},
     }
@@ -1143,16 +1228,29 @@ class BlocklistIndex:
     """Fast O(1) in-memory zero-leakage filter."""
 
     def __init__(self, payload: dict[str, Any]) -> None:
+        from eigenrhythm.harvest.leakage_gate import strip_ensemble_suffixes
+
         self.blocked_artists: set[str] = set(payload.get("blocked_artists", ()))
         if "blocked_artists_collapsed" in payload:
             self.blocked_artists_collapsed: set[str] = set(payload.get("blocked_artists_collapsed", ()))
         else:
             self.blocked_artists_collapsed = {ck for a in self.blocked_artists if (ck := collapse_artist_key(a))}
+        self.blocked_ensemble_bases: set[str] = set(payload.get("blocked_ensemble_bases", ()))
+        for a in self.blocked_artists:
+            eb = strip_ensemble_suffixes(a)
+            if eb:
+                self.blocked_ensemble_bases.add(eb)
+        for eb in self.blocked_ensemble_bases:
+            ck_eb = collapse_artist_key(eb)
+            if ck_eb:
+                self.blocked_artists_collapsed.add(ck_eb)
         self.blocked_artist_titles: set[str] = set(payload.get("blocked_artist_titles", ()))
         self.blocked_recording_mbids: set[str] = set(payload.get("blocked_recording_mbids", ()))
         self.blocked_artist_mbids: set[str] = set(payload.get("blocked_artist_mbids", ()))
         self.blocked_deezer_artist_ids: set[int] = {int(x) for x in payload.get("blocked_deezer_artist_ids", ())}
         self.blocked_itunes_artist_ids: set[int] = {int(x) for x in payload.get("blocked_itunes_artist_ids", ())}
+        self.blocked_deezer_track_ids: set[int] = {int(x) for x in payload.get("blocked_deezer_track_ids", ())}
+        self.blocked_itunes_track_ids: set[int] = {int(x) for x in payload.get("blocked_itunes_track_ids", ())}
         self.per_source_artists: dict[str, set[str]] = {
             k: set(v) for k, v in payload.get("per_source_artists", {}).items()
         }
@@ -1180,8 +1278,32 @@ class BlocklistIndex:
         artist_mbids: list[str] | tuple[str, ...] | set[str] | None = None,
         deezer_artist_id: int | None = None,
         itunes_artist_id: int | None = None,
+        deezer_track_id: int | str | None = None,
+        itunes_track_id: int | str | None = None,
     ) -> tuple[bool, str]:
-        """Return `(blocked, reason)` checking MBIDs, platform IDs, NFKD/collapsed/split artists, and `(artist, title)`."""
+        """Return `(blocked, reason)` checking MBIDs, platform IDs, NFKD/collapsed/ensemble/split artists, and `(artist, title)`."""
+        from eigenrhythm.harvest.leakage_gate import strip_ensemble_suffixes
+
+        if deezer_track_id is not None:
+            s_dt = str(deezer_track_id).strip()
+            for pref in ("deezer:", "dz_"):
+                if s_dt.startswith(pref):
+                    s_dt = s_dt[len(pref) :].strip()
+            try:
+                if int(s_dt) in self.blocked_deezer_track_ids:
+                    return True, "blocked_deezer_track_id"
+            except (TypeError, ValueError):
+                pass
+        if itunes_track_id is not None:
+            s_it = str(itunes_track_id).strip()
+            for pref in ("itunes:", "it_"):
+                if s_it.startswith(pref):
+                    s_it = s_it[len(pref) :].strip()
+            try:
+                if int(s_it) in self.blocked_itunes_track_ids:
+                    return True, "blocked_itunes_track_id"
+            except (TypeError, ValueError):
+                pass
         if deezer_artist_id is not None:
             try:
                 if int(deezer_artist_id) in self.blocked_deezer_artist_ids:
@@ -1207,6 +1329,11 @@ class BlocklistIndex:
         for a in cand_artists:
             if a in self.blocked_artists:
                 return True, "blocked_artist"
+            if a in self.blocked_ensemble_bases:
+                return True, "blocked_ensemble_artist"
+            eb = strip_ensemble_suffixes(a)
+            if eb and (eb in self.blocked_ensemble_bases or eb in self.blocked_artists):
+                return True, "blocked_ensemble_artist"
             ck = collapse_artist_key(a)
             if ck and ck in self.blocked_artists_collapsed:
                 return True, "blocked_artist_collapsed"
@@ -3094,6 +3221,8 @@ def _check_manifest_row_leakage(
         artist_mbids=amb_list,
         deezer_artist_id=dz_aid,
         itunes_artist_id=it_aid,
+        deezer_track_id=row.get("deezer_track_id"),
+        itunes_track_id=row.get("itunes_track_id"),
     )
     if not blocked and (na or nt) and (na != eff_artist or nt != eff_title):
         b_norm, r_norm = blocklist.is_blocked(
