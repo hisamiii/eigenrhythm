@@ -49,35 +49,73 @@ def compute_csls_hubness(
     chunk_size: int = 1024,
     *,
     device: str | torch.device | None = None,
+    ref_mask: np.ndarray | None = None,
 ) -> np.ndarray:
-    """Unsupervised catalog CSLS hubness r_k(i) = mean cosine to top-k catalog neighbors."""
+    """Unsupervised catalog CSLS hubness r_k(i) = mean cosine to top-k catalog neighbors.
+
+    When `ref_mask` `(N,)` bool is supplied (P0-7 zero-leakage), neighbors are drawn strictly
+    from `ref_mask == True` tracks so mutating held-out tracks changes `r_k` on allowed tracks
+    by exact `0.0`.
+    """
     N = emb.shape[0]
     if N <= 1:
         return np.zeros(N, dtype=np.float32)
-    kk = min(k, N - 1)
+    E_np = np.ascontiguousarray(emb, dtype=np.float32)
+    if ref_mask is not None:
+        rm = np.asarray(ref_mask, dtype=bool)
+        if rm.shape != (N,):
+            raise ValueError(f"ref_mask shape {rm.shape} != ({N},)")
+        ref_idx = np.flatnonzero(rm)
+        M = int(ref_idx.size)
+        if M <= 1:
+            return np.zeros(N, dtype=np.float32)
+        kk = min(k, M - 1)
+        R_np = np.ascontiguousarray(E_np[ref_idx], dtype=np.float32)
+        orig_to_ref = np.full(N, -1, dtype=np.int64)
+        orig_to_ref[ref_idx] = np.arange(M, dtype=np.int64)
+    else:
+        M = N
+        kk = min(k, N - 1)
+        R_np = E_np
+        orig_to_ref = None
+
     dev = torch.device(device) if device is not None else torch.device("cpu")
     use_gpu = dev.type == "cuda" and torch.cuda.is_available() and N >= 1024
-    E_np = np.ascontiguousarray(emb, dtype=np.float32)
     if use_gpu:
         E = torch.from_numpy(E_np).to(dev)
+        R = E if orig_to_ref is None else torch.from_numpy(R_np).to(dev)
+        o2r_t = None if orig_to_ref is None else torch.from_numpy(orig_to_ref).to(dev)
         # Keep working similarity chunk <= ~256 MiB VRAM
-        eff_chunk = max(128, min(int(chunk_size), int((64 * 1024 * 1024) // max(N, 1))))
+        eff_chunk = max(128, min(int(chunk_size), int((64 * 1024 * 1024) // max(M, 1))))
         r_t = torch.empty(N, dtype=torch.float32, device=dev)
         for i0 in range(0, N, eff_chunk):
             i1 = min(N, i0 + eff_chunk)
-            sim = E[i0:i1] @ E.T
+            sim = E[i0:i1] @ R.T
             rows = torch.arange(i1 - i0, device=dev)
-            sim[rows, rows + i0] = -1e9
+            if o2r_t is None:
+                sim[rows, rows + i0] = -1e9
+            else:
+                cols = o2r_t[i0:i1]
+                has_self = cols >= 0
+                if bool(has_self.any().item()):
+                    sim[rows[has_self], cols[has_self]] = -1e9
             r_t[i0:i1] = torch.topk(sim, kk, dim=1, sorted=False).values.mean(dim=1)
         return r_t.cpu().numpy()
     E = torch.from_numpy(E_np)
+    R = E if orig_to_ref is None else torch.from_numpy(R_np)
     r = np.zeros(N, dtype=np.float32)
     for i0 in range(0, N, chunk_size):
         i1 = min(N, i0 + chunk_size)
-        sim = E[i0:i1] @ E.T
+        sim = E[i0:i1] @ R.T
         # Mask exact self-diagonal so unsorted topk excludes self cleanly without needing sorted=True
         rows = torch.arange(i1 - i0)
-        sim[rows, rows + i0] = -1e9
+        if orig_to_ref is None:
+            sim[rows, rows + i0] = -1e9
+        else:
+            cols = torch.from_numpy(orig_to_ref[i0:i1])
+            has_self = cols >= 0
+            if bool(has_self.any().item()):
+                sim[rows[has_self], cols[has_self]] = -1e9
         topv = torch.topk(sim, kk, dim=1, sorted=False).values
         r[i0:i1] = topv.mean(dim=1).numpy()
     return r

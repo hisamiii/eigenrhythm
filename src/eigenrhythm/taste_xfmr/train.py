@@ -213,7 +213,13 @@ class TasteXfmrLoss(nn.Module):
             raise ValueError("pos_mask contains zero valid positive targets in batch")
 
         # 1. Listwise / Sampled-Softmax Cross-Entropy (optimizes exact bits_per_play)
-        adj_logits = logits - log_q_correction.float() if log_q_correction is not None else logits
+        # #727 / arXiv:2507.09331: LogQ correction applies strictly to NEGATIVE logits only,
+        # never subtracting log_q from positive targets.
+        adj_logits = (
+            torch.where(pm, logits, logits - log_q_correction.float())
+            if log_q_correction is not None
+            else logits
+        )
         masked_logits = adj_logits.masked_fill(~vm, -1e9)
         log_probs = F.log_softmax(masked_logits, dim=-1)
         pos_w = pm.float() / pos_cnt.clamp(min=1).float().unsqueeze(-1)
@@ -277,18 +283,30 @@ class TasteXfmrLoss(nn.Module):
             loss_skip_veto = logits.new_zeros(())
 
         # 4. Multi-Query Non-Collapse Diversity Regularizer (branchless, no masked_select)
-        if c.w_query_diversity > 0.0 and "user_pos_queries" in outputs:
-            q = outputs["user_pos_queries"].float()  # (B, M, D)
-            M = q.shape[1]
-            if M > 1:
-                gram = torch.bmm(q, q.transpose(1, 2))  # (B, M, M)
-                eye = torch.eye(M, device=q.device, dtype=torch.bool).unsqueeze(0)
-                off_pen = F.relu(gram.abs() - float(c.query_div_target_cos)).pow(2).masked_fill(eye, 0.0)
-                loss_div = off_pen.sum() / float(B * M * (M - 1))
-            else:
-                loss_div = logits.new_zeros(())
-        else:
-            loss_div = logits.new_zeros(())
+        # Audit2 P1-1: Also regularize Wave-0 `user_aspect_queries` `(B, M_pos, M_a, D_a)` per aspect!
+        loss_div = logits.new_zeros(())
+        if c.w_query_diversity > 0.0:
+            div_terms: list[torch.Tensor] = []
+            if "user_pos_queries" in outputs:
+                q = outputs["user_pos_queries"].float()  # (B, M, D)
+                M = q.shape[1]
+                if M > 1:
+                    gram = torch.bmm(q, q.transpose(1, 2))  # (B, M, M)
+                    eye = torch.eye(M, device=q.device, dtype=torch.bool).unsqueeze(0)
+                    off_pen = F.relu(gram.abs() - float(c.query_div_target_cos)).pow(2).masked_fill(eye, 0.0)
+                    div_terms.append(off_pen.sum() / float(B * M * (M - 1)))
+            if "user_aspect_queries" in outputs:
+                qa = outputs["user_aspect_queries"].float()  # (B, M_pos, M_a, D_a)
+                M_pos = int(qa.shape[1])
+                M_a = int(qa.shape[2])
+                if M_pos > 1 and M_a > 0:
+                    qa_t = qa.transpose(1, 2).reshape(B * M_a, M_pos, -1)  # (B*M_a, M_pos, D_a)
+                    gram_a = torch.bmm(qa_t, qa_t.transpose(1, 2))  # (B*M_a, M_pos, M_pos)
+                    eye_a = torch.eye(M_pos, device=qa.device, dtype=torch.bool).unsqueeze(0)
+                    off_pen_a = F.relu(gram_a.abs() - float(c.query_div_target_cos)).pow(2).masked_fill(eye_a, 0.0)
+                    div_terms.append(off_pen_a.sum() / float(B * M_a * M_pos * (M_pos - 1)))
+            if div_terms:
+                loss_div = sum(div_terms) / float(len(div_terms))
 
         total = (
             float(c.w_listwise) * loss_listwise
@@ -935,6 +953,7 @@ class CatalogAudioStore:
         stem_active: np.ndarray | torch.Tensor,
         global_acoustic: np.ndarray | torch.Tensor | None = None,
         acoustic_mrl_emb: np.ndarray | torch.Tensor | None = None,
+        clap2_l_emb: np.ndarray | torch.Tensor | None = None,
         cf_emb: np.ndarray | torch.Tensor | None = None,
         max_catalog_size: int | None = None,
         gather_dtype: torch.dtype = torch.float32,
@@ -954,6 +973,11 @@ class CatalogAudioStore:
             acoustic_mrl_emb.detach().cpu().numpy()
             if isinstance(acoustic_mrl_emb, torch.Tensor)
             else acoustic_mrl_emb
+        )
+        self.clap2_l_emb = (
+            clap2_l_emb.detach().cpu().numpy()
+            if isinstance(clap2_l_emb, torch.Tensor)
+            else clap2_l_emb
         )
         self.cf_emb = cf_emb.detach().cpu().numpy() if isinstance(cf_emb, torch.Tensor) else cf_emb
         self.gather_dtype = gather_dtype
@@ -979,6 +1003,8 @@ class CatalogAudioStore:
                     self.global_acoustic = self.global_acoustic[:cap]
                 if self.acoustic_mrl_emb is not None:
                     self.acoustic_mrl_emb = self.acoustic_mrl_emb[:cap]
+                if self.clap2_l_emb is not None:
+                    self.clap2_l_emb = self.clap2_l_emb[:cap]
                 if self.cf_emb is not None:
                     self.cf_emb = self.cf_emb[:cap]
         self.n_items = int(self.stream_compact.shape[0])
@@ -1012,6 +1038,7 @@ class CatalogAudioStore:
                     stem_active=z["stem_active"][sl].copy(),
                     global_acoustic=z["global_acoustic"][sl].copy() if (include_global_heads and "global_acoustic" in z) else None,
                     acoustic_mrl_emb=z["acoustic_mrl_emb"][sl].copy() if (include_acoustic_mrl and "acoustic_mrl_emb" in z) else None,
+                    clap2_l_emb=z["clap2_l_emb"][sl].copy() if "clap2_l_emb" in z else None,
                     cf_emb=z["cf_emb"][sl].copy() if (include_cf and "cf_emb" in z) else None,
                     gather_dtype=gather_dtype,
                 )
@@ -1042,6 +1069,10 @@ class CatalogAudioStore:
             if include_acoustic_mrl and "acoustic_mrl_emb" in z:
                 mrl = _mean_l2_normalize_chunks(z["acoustic_mrl_emb"][sl]).astype(np.float16)
 
+            c2l: np.ndarray | None = None
+            if "clap2_l_emb" in z:
+                c2l = _mean_l2_normalize_chunks(z["clap2_l_emb"][sl]).astype(np.float16)
+
             cf: np.ndarray | None = None
             if include_cf and "cf_emb" in z:
                 cf = _mean_l2_normalize_chunks(z["cf_emb"][sl]).astype(np.float16)
@@ -1053,6 +1084,7 @@ class CatalogAudioStore:
                 stem_active=stem_active,
                 global_acoustic=glob,
                 acoustic_mrl_emb=mrl,
+                clap2_l_emb=c2l,
                 cf_emb=cf,
                 gather_dtype=gather_dtype,
             )
@@ -1073,6 +1105,7 @@ class CatalogAudioStore:
         if p.is_dir():
             glob_p = p / "global_acoustic.npy"
             mrl_p = p / "acoustic_mrl_emb.npy"
+            c2l_p = p / "clap2_l_emb.npy"
             cf_p = p / "cf_emb.npy"
             return cls(
                 stream_compact=np.load(p / "stream_compact.npy", mmap_mode="r"),
@@ -1081,6 +1114,7 @@ class CatalogAudioStore:
                 stem_active=np.load(p / "stem_active.npy", mmap_mode="r"),
                 global_acoustic=np.load(glob_p, mmap_mode="r") if (include_global_heads and glob_p.is_file()) else None,
                 acoustic_mrl_emb=np.load(mrl_p, mmap_mode="r") if (include_acoustic_mrl and mrl_p.is_file()) else None,
+                clap2_l_emb=np.load(c2l_p, mmap_mode="r") if c2l_p.is_file() else None,
                 cf_emb=np.load(cf_p, mmap_mode="r") if (include_cf and cf_p.is_file()) else None,
                 max_catalog_size=max_catalog_size,
                 gather_dtype=gather_dtype,
@@ -1108,6 +1142,7 @@ class CatalogAudioStore:
                     stem_active=z["stem_active"][sl].copy(),
                     global_acoustic=z["global_acoustic"][sl].copy() if (include_global_heads and "global_acoustic" in z) else None,
                     acoustic_mrl_emb=z["acoustic_mrl_emb"][sl].copy() if (include_acoustic_mrl and "acoustic_mrl_emb" in z) else None,
+                    clap2_l_emb=z["clap2_l_emb"][sl].copy() if "clap2_l_emb" in z else None,
                     cf_emb=z["cf_emb"][sl].copy() if (include_cf and "cf_emb" in z) else None,
                     gather_dtype=gather_dtype,
                 )
@@ -1128,6 +1163,7 @@ class CatalogAudioStore:
             stem_active=audio.stem_active,
             global_acoustic=audio.global_acoustic,
             acoustic_mrl_emb=audio.acoustic_mrl_emb,
+            clap2_l_emb=audio.clap2_l_emb,
             cf_emb=audio.cf_emb,
             max_catalog_size=max_catalog_size,
             gather_dtype=gather_dtype,
@@ -1152,6 +1188,8 @@ class CatalogAudioStore:
             total_elems += int(self.global_acoustic.size)
         if self.acoustic_mrl_emb is not None:
             total_elems += int(self.acoustic_mrl_emb.size)
+        if self.clap2_l_emb is not None:
+            total_elems += int(self.clap2_l_emb.size)
         if include_cf and self.cf_emb is not None:
             total_elems += int(self.cf_emb.size)
         return int(total_elems * elem_bytes)
@@ -1192,6 +1230,7 @@ class CatalogAudioStore:
             stem_active=_stage(self.stem_active),
             global_acoustic=_stage(self.global_acoustic) if self.global_acoustic is not None else None,
             acoustic_mrl_emb=_stage(self.acoustic_mrl_emb) if self.acoustic_mrl_emb is not None else None,
+            clap2_l_emb=_stage(self.clap2_l_emb) if self.clap2_l_emb is not None else None,
             cf_emb=_stage(self.cf_emb) if (include_cf and self.cf_emb is not None) else None,
         )
 
@@ -1217,6 +1256,7 @@ class CatalogAudioStore:
             stem_active=_take(self.stem_active),
             global_acoustic=_take(self.global_acoustic) if self.global_acoustic is not None else None,
             acoustic_mrl_emb=_take(self.acoustic_mrl_emb) if self.acoustic_mrl_emb is not None else None,
+            clap2_l_emb=_take(self.clap2_l_emb) if self.clap2_l_emb is not None else None,
             cf_emb=_take(self.cf_emb) if (include_cf and self.cf_emb is not None) else None,
         )
 

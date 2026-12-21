@@ -141,17 +141,26 @@ class Causal22kDataset:
         else:
             raise RuntimeError("causal22k manifest leakage_audit.zero_overlap_verified != True")
 
-        self.u_ptr = np.load(self.shards_dir / "user_ptr.npy")
-        self.u_split = np.load(self.shards_dir / "user_split.npy")
+        self.u_ptr = np.load(self.shards_dir / "user_ptr.npy", mmap_mode="r")
+        self.u_split = np.load(self.shards_dir / "user_split.npy", mmap_mode="r")
         uniq_splits = set(np.unique(self.u_split).tolist())
         if not uniq_splits.issubset({0, 1}):
             raise RuntimeError(f"causal22k user_split contains forbidden split IDs: {sorted(uniq_splits)}")
-        self.item_idx = np.load(self.shards_dir / "item_idx.npy")
-        self.completion = np.load(self.shards_dir / "completion.npy").astype(np.float32)
-        self.delta_prev = np.load(self.shards_dir / "delta_prev_sec.npy").astype(np.float32)
-        self.session_boundary = np.load(self.shards_dir / "session_boundary.npy").astype(np.float32)
-        self.artist_id = np.load(self.shards_dir / "artist_id.npy")
-        self.timestamp = np.load(self.shards_dir / "timestamp.npy")
+        self.item_idx = np.load(self.shards_dir / "item_idx.npy", mmap_mode="r")
+        self.completion = np.load(self.shards_dir / "completion.npy", mmap_mode="r")
+        self.delta_prev = np.load(self.shards_dir / "delta_prev_sec.npy", mmap_mode="r")
+        self.session_boundary = np.load(self.shards_dir / "session_boundary.npy", mmap_mode="r")
+        self.artist_id = np.load(self.shards_dir / "artist_id.npy", mmap_mode="r")
+        self.timestamp = np.load(self.shards_dir / "timestamp.npy", mmap_mode="r")
+        plays_path = self.shards_dir / "plays_so_far_track.npy"
+        if plays_path.is_file():
+            self.plays_so_far_track: np.ndarray | None = np.load(plays_path, mmap_mode="r")
+            if self.plays_so_far_track.shape != self.item_idx.shape:
+                raise ValueError(
+                    f"plays_so_far_track.npy shape {self.plays_so_far_track.shape} != {self.item_idx.shape}"
+                )
+        else:
+            self.plays_so_far_track = None
 
         if self.load_v2_signals:
             if schema != "lb_causal22k_csr_v2":
@@ -226,28 +235,34 @@ class Causal22kDataset:
                 u_w[i] = float(self.art_weights[a_uniq].mean()) * math.sqrt(float(min(len(a_uniq), 32)))
         self.train_user_probs = u_w / np.maximum(u_w.sum(), 1e-12)
         self.train_catalog_pool = np.flatnonzero(train_tracks_mask).astype(np.int64)
+        # O(1) epoch-shuffled slicing buffers (avoids O(N_users) rng.choice per step & guarantees 100% epoch coverage)
+        self._epoch_order_weighted: np.ndarray | None = None
+        self._epoch_cursor_weighted: int = 0
+        self._epoch_order_uniform: np.ndarray | None = None
+        self._epoch_cursor_uniform: int = 0
 
         # Build deterministic UNSEEN-ARTIST micro_val pack (matching bench_p6 / ug1k 1:1!):
         # scrub ALL tracks by the target artist from the user's history so repeat-item
         # copying gets AUC ~ 0.50 on Gaussian noise!
         rng = np.random.default_rng(self.seed + 101)
         val_clean_entries: list[tuple[int, int, int, np.ndarray]] = []  # (u, pos_item, pos_art, keep_indices)
-        for u in self.val_users_all.tolist():
-            s, e = int(self.u_ptr[u]), int(self.u_ptr[u + 1]) - 1
-            pos_it = int(self.item_idx[e])
-            pos_ar = int(self.artist_id[e])
-            h_slice_i = self.item_idx[s:e]
-            h_slice_a = self.artist_id[s:e]
-            keep = (h_slice_a != pos_ar) & (h_slice_i != pos_it)
-            keep_pos = np.flatnonzero(keep) + s
-            if len(keep_pos) >= 3:
-                if len(keep_pos) > self.hist_len:
-                    keep_pos = keep_pos[-self.hist_len :]
-                val_clean_entries.append((u, pos_it, pos_ar, keep_pos))
+        if max_val_users != 0:
+            for u in self.val_users_all.tolist():
+                s, e = int(self.u_ptr[u]), int(self.u_ptr[u + 1]) - 1
+                pos_it = int(self.item_idx[e])
+                pos_ar = int(self.artist_id[e])
+                h_slice_i = self.item_idx[s:e]
+                h_slice_a = self.artist_id[s:e]
+                keep = (h_slice_a != pos_ar) & (h_slice_i != pos_it)
+                keep_pos = np.flatnonzero(keep) + s
+                if len(keep_pos) >= 3:
+                    if len(keep_pos) > self.hist_len:
+                        keep_pos = keep_pos[-self.hist_len :]
+                    val_clean_entries.append((u, pos_it, pos_ar, keep_pos))
 
-        if max_val_users > 0 and len(val_clean_entries) > max_val_users:
-            picks_idx = np.sort(rng.choice(len(val_clean_entries), size=max_val_users, replace=False))
-            val_clean_entries = [val_clean_entries[i] for i in picks_idx.tolist()]
+            if max_val_users > 0 and len(val_clean_entries) > max_val_users:
+                picks_idx = np.sort(rng.choice(len(val_clean_entries), size=max_val_users, replace=False))
+                val_clean_entries = [val_clean_entries[i] for i in picks_idx.tolist()]
 
         self.val_users = np.array([x[0] for x in val_clean_entries], dtype=np.int64)
         self.val_keep_pos: list[np.ndarray] = [x[3] for x in val_clean_entries]
@@ -257,32 +272,35 @@ class Causal22kDataset:
         val_art_set = set(val_last_arts.tolist())
         if tr_art_set & val_art_set:
             raise RuntimeError(f"train/val unseen artist overlap={len(tr_art_set & val_art_set)}")
-        self.val_neg_pool = np.array(
-            sorted({int(self.item_idx[self.u_ptr[u + 1] - 1]) for u in self.val_users_all.tolist()}),
-            dtype=np.int64,
-        )
-
-        # Also precompute item->artist lookup for val neg pool so negatives exclude same-artist
-        val_item_to_art = {
-            int(self.item_idx[self.u_ptr[u + 1] - 1]): int(self.artist_id[self.u_ptr[u + 1] - 1])
-            for u in self.val_users_all.tolist()
-        }
         c_eval = 1 + self.eval_n_neg
-        self.val_cands = np.empty((len(self.val_users), c_eval), dtype=np.int64)
-        pool_n = len(self.val_neg_pool)
-        for i, (_u, pos, pos_a, _kp) in enumerate(val_clean_entries):
-            self.val_cands[i, 0] = pos
-            negs: list[int] = []
-            seen: set[int] = {pos}
-            while len(negs) < self.eval_n_neg:
-                picks = self.val_neg_pool[rng.integers(0, pool_n, size=self.eval_n_neg * 2)]
-                for p in picks.tolist():
-                    if p not in seen and val_item_to_art.get(p, -2) != pos_a:
-                        seen.add(p)
-                        negs.append(p)
-                        if len(negs) == self.eval_n_neg:
-                            break
-            self.val_cands[i, 1:] = negs
+        if len(val_clean_entries) > 0:
+            self.val_neg_pool = np.array(
+                sorted({int(self.item_idx[self.u_ptr[u + 1] - 1]) for u in self.val_users_all.tolist()}),
+                dtype=np.int64,
+            )
+            # Also precompute item->artist lookup for val neg pool so negatives exclude same-artist
+            val_item_to_art = {
+                int(self.item_idx[self.u_ptr[u + 1] - 1]): int(self.artist_id[self.u_ptr[u + 1] - 1])
+                for u in self.val_users_all.tolist()
+            }
+            self.val_cands = np.empty((len(self.val_users), c_eval), dtype=np.int64)
+            pool_n = len(self.val_neg_pool)
+            for i, (_u, pos, pos_a, _kp) in enumerate(val_clean_entries):
+                self.val_cands[i, 0] = pos
+                negs: list[int] = []
+                seen: set[int] = {pos}
+                while len(negs) < self.eval_n_neg:
+                    picks = self.val_neg_pool[rng.integers(0, pool_n, size=self.eval_n_neg * 2)]
+                    for p in picks.tolist():
+                        if p not in seen and val_item_to_art.get(p, -2) != pos_a:
+                            seen.add(p)
+                            negs.append(p)
+                            if len(negs) == self.eval_n_neg:
+                                break
+                self.val_cands[i, 1:] = negs
+        else:
+            self.val_neg_pool = np.empty((0,), dtype=np.int64)
+            self.val_cands = np.empty((0, c_eval), dtype=np.int64)
         _ = val_last_items
 
         # Track stats for logging
@@ -297,6 +315,30 @@ class Causal22kDataset:
             "weight_cap": self.weight_cap,
             "hist_len": self.hist_len,
         }
+
+    def _next_epoch_users(self, rng: np.random.Generator, batch_size: int, *, balanced_users: bool) -> np.ndarray:
+        """O(1) per-step epoch-shuffled user batch slicing with 100% epoch coverage."""
+        n = int(len(self.train_users))
+        B = int(batch_size)
+        if B > n:
+            if balanced_users:
+                return rng.choice(self.train_users, size=B, replace=True, p=self.train_user_probs)
+            return rng.choice(self.train_users, size=B, replace=True)
+        if balanced_users:
+            if self._epoch_order_weighted is None or self._epoch_cursor_weighted + B > n:
+                # Weighted reservoir / exponential race order: O(N) once per epoch, O(1) per step
+                keys = rng.exponential(1.0, size=n) / np.maximum(self.train_user_probs, 1e-12)
+                self._epoch_order_weighted = self.train_users[np.argsort(keys)]
+                self._epoch_cursor_weighted = 0
+            start = self._epoch_cursor_weighted
+            self._epoch_cursor_weighted = start + B
+            return self._epoch_order_weighted[start : start + B]
+        if self._epoch_order_uniform is None or self._epoch_cursor_uniform + B > n:
+            self._epoch_order_uniform = rng.permutation(self.train_users)
+            self._epoch_cursor_uniform = 0
+        start = self._epoch_cursor_uniform
+        self._epoch_cursor_uniform = start + B
+        return self._epoch_order_uniform[start : start + B]
 
     def sample_batch_np(
         self,
@@ -313,10 +355,7 @@ class Causal22kDataset:
         T = self.hist_len
         K = int(k_causal)
 
-        if balanced_users:
-            users = rng.choice(self.train_users, size=B, replace=False, p=self.train_user_probs)
-        else:
-            users = rng.choice(self.train_users, size=B, replace=False)
+        users = self._next_epoch_users(rng, B, balanced_users=balanced_users)
 
         h_idx = np.zeros((B, T), dtype=np.int64)
         h_comp = np.zeros((B, T), dtype=np.float32)
@@ -326,6 +365,7 @@ class Causal22kDataset:
         h_sb = np.zeros((B, T), dtype=np.float32)
         h_mask = np.zeros((B, T), dtype=bool)
         h_art = np.full((B, T), -1, dtype=np.int64)
+        h_ts = np.zeros((B, T), dtype=np.int64)
 
         if self.load_v2_signals:
             h_same30 = np.zeros((B, T), dtype=np.float32)
@@ -335,7 +375,6 @@ class Causal22kDataset:
             h_causal_comp_v2 = np.zeros((B, T), dtype=np.float32)
             h_comp_v2 = np.zeros((B, T), dtype=np.float32)
             h_is_skip = np.zeros((B, T), dtype=np.float32)
-            h_ts = np.zeros((B, T), dtype=np.int64)
         else:
             h_same30 = None
             h_log_dt_prev = None
@@ -344,7 +383,6 @@ class Causal22kDataset:
             h_causal_comp_v2 = None
             h_comp_v2 = None
             h_is_skip = None
-            h_ts = None
 
         # Causal targets: (B, K) positions t in [min_pos, L-1] predicted from hist_ctx[b, t-1]
         c_pos = np.zeros((B, K), dtype=np.int64)
@@ -386,10 +424,16 @@ class Causal22kDataset:
             L = len(seq_i)
             hist_l = L - 1  # <= T
             h_idx[i, :hist_l] = seq_i[:hist_l]
-            h_comp[i, :hist_l] = seq_c[:hist_l]
-            h_dp[i, :hist_l] = seq_d[:hist_l]
-            h_sb[i, :hist_l] = seq_sb[:hist_l]
+            h_comp[i, :hist_l] = np.asarray(seq_c[:hist_l], dtype=np.float32)
+            h_dp[i, :hist_l] = np.asarray(seq_d[:hist_l], dtype=np.float32)
+            h_sb[i, :hist_l] = np.asarray(seq_sb[:hist_l], dtype=np.float32)
             h_art[i, :hist_l] = seq_a[:hist_l]
+            h_ts[i, :hist_l] = np.asarray(seq_ts[:hist_l], dtype=np.int64)
+            if self.plays_so_far_track is not None:
+                v_s_p = s + off
+                h_play[i, :hist_l] = np.maximum(
+                    1.0, np.asarray(self.plays_so_far_track[v_s_p : v_s_p + hist_l], dtype=np.float32)
+                )
             # Recency relative to last history timestamp
             h_rec[i, :hist_l] = np.maximum(0.0, (seq_ts[hist_l - 1] - seq_ts[:hist_l]).astype(np.float32))
             h_mask[i, :hist_l] = True
@@ -407,7 +451,6 @@ class Causal22kDataset:
                     # Strictly forbid lookahead across window boundary at hist_l - 1.
                     h_is_skip[i, hist_l - 1 :] = 0.0  # type: ignore[index]
                     h_comp_v2[i, hist_l - 1] = h_causal_comp_v2[i, hist_l - 1]  # type: ignore[index]
-                h_ts[i, :hist_l] = np.asarray(seq_ts[:hist_l], dtype=np.int64)  # type: ignore[index]
 
             # Eligible causal target positions: STRICT UNSEEN-ARTIST discovery!
             # t in [min_pos, L-1] where artist[t] NOT in seq_a[0:t] AND item[t] NOT in seq_i[0:t].
@@ -492,6 +535,7 @@ class Causal22kDataset:
             "e_item": e_item,
             "e_art": e_art,
             "extra_negs": extra_negs,
+            "h_ts": h_ts,
         }
         if self.load_v2_signals:
             out["h_same30"] = h_same30  # type: ignore[assignment]
@@ -501,8 +545,42 @@ class Causal22kDataset:
             out["h_causal_comp_v2"] = h_causal_comp_v2  # type: ignore[assignment]
             out["h_comp_v2"] = h_comp_v2  # type: ignore[assignment]
             out["h_is_skip_proxy"] = h_is_skip  # type: ignore[assignment]
-            out["h_ts"] = h_ts  # type: ignore[assignment]
         return out
+
+
+def _to_causal_engagement(batch: dict[str, np.ndarray], device: torch.device) -> ImplicitEngagement:
+    """Build strictly 0-lookahead `ImplicitEngagement` for `encode_history_causal` (always zeroes `recency_sec`)."""
+    if "h_causal_comp_v2" in batch:
+        c_comp = torch.from_numpy(batch["h_causal_comp_v2"]).to(device=device)
+        return ImplicitEngagement(
+            completion_ratio=c_comp,
+            play_count=torch.from_numpy(batch["h_play"]).to(device=device),
+            recency_sec=torch.zeros_like(c_comp),
+            delta_prev_sec=torch.from_numpy(batch["h_dp"]).to(device=device),
+            session_boundary=torch.from_numpy(batch["h_sb"]).to(device=device),
+            rel_age_days=(
+                torch.from_numpy(batch["h_rel_age_days"]).to(device=device)
+                if "h_rel_age_days" in batch
+                else None
+            ),
+            prev_is_skip_proxy=(
+                torch.from_numpy(batch["h_prev_is_skip_proxy"]).to(device=device)
+                if "h_prev_is_skip_proxy" in batch
+                else None
+            ),
+            is_skip_proxy=None,
+            causal_completion_v2=c_comp,
+            completion_is_proxy=True,
+        )
+    base = _to_engagement(batch, device)
+    return ImplicitEngagement(
+        completion_ratio=base.completion_ratio,
+        play_count=base.play_count,
+        recency_sec=torch.zeros_like(base.recency_sec),
+        delta_prev_sec=base.delta_prev_sec,
+        session_boundary=base.session_boundary,
+        completion_is_proxy=True,
+    )
 
 
 def compute_dual_causal_loss(
@@ -521,29 +599,7 @@ def compute_dual_causal_loss(
     """Single-pass causal all-position InfoNCE + exact eval-head `pos_cross_blocks` InfoNCE."""
     h_idx = torch.from_numpy(batch["h_idx"]).to(device=device)
     h_mask = torch.from_numpy(batch["h_mask"]).to(device=device)
-    if "h_causal_comp_v2" in batch:
-        c_comp = torch.from_numpy(batch["h_causal_comp_v2"]).to(device=device)
-        h_eng = ImplicitEngagement(
-            completion_ratio=c_comp,
-            play_count=torch.from_numpy(batch["h_play"]).to(device=device),
-            recency_sec=torch.zeros_like(c_comp),
-            delta_prev_sec=torch.from_numpy(batch["h_dp"]).to(device=device),
-            session_boundary=torch.from_numpy(batch["h_sb"]).to(device=device),
-            rel_age_days=(
-                torch.from_numpy(batch["h_rel_age_days"]).to(device=device)
-                if "h_rel_age_days" in batch
-                else None
-            ),
-            prev_is_skip_proxy=(
-                torch.from_numpy(batch["h_prev_is_skip_proxy"]).to(device=device)
-                if "h_prev_is_skip_proxy" in batch
-                else None
-            ),
-            is_skip_proxy=None,
-            causal_completion_v2=c_comp,
-        )
-    else:
-        h_eng = _to_engagement(batch, device)
+    h_eng = _to_causal_engagement(batch, device)
     c_pos = torch.from_numpy(batch["c_pos"]).to(device=device)
     c_item = torch.from_numpy(batch["c_item"]).to(device=device)
     c_art = torch.from_numpy(batch["c_art"]).to(device=device)
@@ -779,9 +835,11 @@ def evaluate_micro_val(
                 kp = ds.val_keep_pos[gi]
                 hl = len(kp)
                 h_idx[i, :hl] = ds.item_idx[kp]
-                h_comp[i, :hl] = ds.completion[kp]
-                h_dp[i, :hl] = ds.delta_prev[kp]
-                h_sb[i, :hl] = ds.session_boundary[kp]
+                h_comp[i, :hl] = np.asarray(ds.completion[kp], dtype=np.float32)
+                if ds.plays_so_far_track is not None:
+                    h_play[i, :hl] = np.maximum(1.0, np.asarray(ds.plays_so_far_track[kp], dtype=np.float32))
+                h_dp[i, :hl] = np.asarray(ds.delta_prev[kp], dtype=np.float32)
+                h_sb[i, :hl] = np.asarray(ds.session_boundary[kp], dtype=np.float32)
                 h_rec[i, :hl] = np.maximum(0.0, (ds.timestamp[kp[-1]] - ds.timestamp[kp]).astype(np.float32))
                 h_mask[i, :hl] = True
 
@@ -794,6 +852,7 @@ def evaluate_micro_val(
                 recency_sec=torch.from_numpy(h_rec).to(device=device),
                 delta_prev_sec=torch.from_numpy(h_dp).to(device=device),
                 session_boundary=torch.from_numpy(h_sb).to(device=device),
+                completion_is_proxy=True,
             )
             ha = _gather_audio_device(cat_eval, h_idx_t, dtype=torch.bfloat16 if device.type == "cuda" else torch.float32)
             ca = _gather_audio_device(cat_eval, c_idx_t, dtype=torch.bfloat16 if device.type == "cuda" else torch.float32)
@@ -857,7 +916,7 @@ def _check_causal_prefix_leakage(
     ds: Causal22kDataset,
     device: torch.device,
 ) -> float:
-    """Mutant check: corrupting future tokens `t >= 32` must change `hist_ctx[:, :32]` by `0.0`."""
+    """Mutant check: corrupting future tokens & timestamps `t >= 32` must change `hist_ctx[:, :32]` by `0.0`."""
     was_training = model.training
     model.eval()
     try:
@@ -865,15 +924,30 @@ def _check_causal_prefix_leakage(
         b = ds.sample_batch_np(rng, 4, k_causal=8, balanced_users=False, balanced_positions=False, n_extra_negs=0)
         h_idx = torch.from_numpy(b["h_idx"]).to(device=device)
         h_mask = torch.from_numpy(b["h_mask"]).to(device=device)
-        h_eng = _to_engagement(b, device)
+        h_eng1 = _to_causal_engagement(b, device)
         ha1 = _gather_audio_device(catalog, h_idx)
+
+        b_mut = dict(b)
+        h_ts_mut = b["h_ts"].copy()
+        h_ts_mut[:, 32:] = h_ts_mut[:, 32:] + 86400 * 30
+        h_rec_mut = b["h_rec"].copy()
+        for row_i in range(h_rec_mut.shape[0]):
+            valid_idx = np.flatnonzero(b["h_mask"][row_i])
+            if valid_idx.size > 0:
+                last_v = int(valid_idx[-1])
+                h_rec_mut[row_i, valid_idx] = np.maximum(
+                    0.0, (h_ts_mut[row_i, last_v] - h_ts_mut[row_i, valid_idx]).astype(np.float32)
+                )
+        b_mut["h_ts"] = h_ts_mut
+        b_mut["h_rec"] = h_rec_mut
+        h_eng2 = _to_causal_engagement(b_mut, device)
 
         h_idx_mut = h_idx.clone()
         h_idx_mut[:, 32:] = (h_idx_mut[:, 32:] + 12345) % ds.n_catalog
         ha2 = _gather_audio_device(catalog, h_idx_mut)
         with torch.no_grad():
-            ctx1 = model.encode_history_causal(ha1, h_eng, h_mask)["hist_ctx"][:, :32]
-            ctx2 = model.encode_history_causal(ha2, h_eng, h_mask)["hist_ctx"][:, :32]
+            ctx1 = model.encode_history_causal(ha1, h_eng1, h_mask)["hist_ctx"][:, :32]
+            ctx2 = model.encode_history_causal(ha2, h_eng2, h_mask)["hist_ctx"][:, :32]
         diff = float((ctx1 - ctx2).abs().max().item())
         if diff > 1e-5:
             raise RuntimeError(f"CAUSAL LEAKAGE DETECTED! max_diff={diff}")

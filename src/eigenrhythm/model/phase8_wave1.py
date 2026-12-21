@@ -56,22 +56,34 @@ def compute_whitened_atypicality(
     drop_pc1: bool = False,
     silence_db: float = -50.0,
     seed: int = 7,
+    allow_mask: np.ndarray | None = None,
 ) -> tuple[np.ndarray, PCAWhitener]:
     """Compute pre-L2 Mahalanobis atypicality `log(||z_white||)` before unit-norm projection (`A08`).
 
     Tracks far from the mainstream catalog covariance ellipsoid have larger `||z_white||` before L2
     normalization (`2609.23117`). Winsorized at `[p01, p99]` and gated by `mix_db > silence_db`
     so silent or clipped tracks cannot create false atypicality spikes.
+    When `allow_mask` is supplied (P0-7 zero-leakage), PCA, percentiles, and z-scaling are fit
+    strictly on `allow_mask == True` rows.
     """
     arr = np.asarray(raw_emb, dtype=np.float64)
     if arr.ndim == 3:
         arr = arr.mean(axis=1)
     N, D = arr.shape
-    xc = arr - arr.mean(axis=0, keepdims=True)
+    if allow_mask is not None:
+        am = np.asarray(allow_mask, dtype=bool)
+        if am.shape != (N,):
+            raise ValueError(f"allow_mask shape {am.shape} != ({N},)")
+        fit_arr = arr[am]
+    else:
+        am = np.ones(N, dtype=bool)
+        fit_arr = arr
+    n_fit = int(fit_arr.shape[0])
+    xc = fit_arr - fit_arr.mean(axis=0, keepdims=True)
     mean_eig = float(np.mean(np.sum(xc * xc, axis=1)) / max(D, 1))
     lam = max(float(eps_ratio) * mean_eig, 1e-6)
-    k_eff = min(int(k), D - (1 if drop_pc1 else 0), max(N - 2, 1))
-    w = PCAWhitener.fit(arr, k=k_eff, lam=lam, power=power, drop_pc1=drop_pc1, seed=seed)
+    k_eff = min(int(k), D - (1 if drop_pc1 else 0), max(n_fit - 2, 1))
+    w = PCAWhitener.fit(fit_arr, k=k_eff, lam=lam, power=power, drop_pc1=drop_pc1, seed=seed)
     z_pre = w.transform(arr, l2_norm=False).astype(np.float64)
     norms = np.linalg.norm(z_pre, axis=1)
     log_norm = np.log(np.maximum(norms, 1e-6))
@@ -79,25 +91,29 @@ def compute_whitened_atypicality(
     if mix_db is not None and len(mix_db) == N:
         mix_arr = np.asarray(mix_db, dtype=np.float64)
         finite_mix = np.isfinite(mix_arr)
+        finite_fit = finite_mix & am
         # Contract: `dynamics[:, 8]` (`mix_db`) is normalized `dB / 60.0` in `[-1.0, 0.0]`.
         # When `silence_db <= -1.0` (raw dB, e.g. `-50.0`) and `mix_db` is normalized in
         # `[-1.0, 0.0]`, convert `silence_db` to `/ 60.0` so silent tracks (`-1.0` = `-60 dB`) are gated.
         thresh = float(silence_db)
         if (
             thresh <= -1.0
-            and np.any(finite_mix)
-            and float(np.min(mix_arr[finite_mix])) >= -1.05
-            and float(np.max(mix_arr[finite_mix])) <= 0.05
+            and np.any(finite_fit)
+            and float(np.min(mix_arr[finite_fit])) >= -1.05
+            and float(np.max(mix_arr[finite_fit])) <= 0.05
         ):
             thresh = thresh / 60.0
         valid = finite_mix & (mix_arr > thresh)
-        if np.any(valid):
-            med = float(np.median(log_norm[valid]))
+        valid_fit = valid & am
+        if np.any(valid_fit):
+            med = float(np.median(log_norm[valid_fit]))
             log_norm = np.where(valid, log_norm, med)
 
-    lo, hi = np.percentile(log_norm, [1.0, 99.0])
+    lo, hi = np.percentile(log_norm[am], [1.0, 99.0])
     log_norm = np.clip(log_norm, lo, hi)
-    z_atyp = ((log_norm - log_norm.mean()) / (log_norm.std() + 1e-6)).astype(np.float32)
+    mu_fit = float(log_norm[am].mean())
+    sd_fit = float(log_norm[am].std())
+    z_atyp = ((log_norm - mu_fit) / (sd_fit + 1e-6)).astype(np.float32)
     return z_atyp, w
 
 

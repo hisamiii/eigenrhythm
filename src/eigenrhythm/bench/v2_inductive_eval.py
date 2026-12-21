@@ -146,15 +146,30 @@ def _whiten_with_health_guard(
     drop_pc1: bool = False,
     allow_drop_pc1_fallback: bool = False,
     seed: int = 7,
+    allow_mask: np.ndarray | None = None,
 ) -> tuple[np.ndarray, PCAWhitener, dict[str, Any]]:
-    """PCA-whiten an audio view; optionally retry with `drop_pc1=True` for loudness-heavy heads (OMAR/stems)."""
-    arr, w = fit_whiten_allow_only(emb, k=k, eps_ratio=eps_ratio, power=power, drop_pc1=drop_pc1, seed=seed)
-    rep = check_embedding_health(arr, raw_loudness=raw_loudness, seed=seed)
+    """PCA-whiten an audio view; optionally retry with `drop_pc1=True` for loudness-heavy heads (OMAR/stems).
+
+    When `allow_mask` is provided (P0-7), PCA and health-guard checks are computed strictly on
+    `allow_mask == True` rows so held-out tracks cannot leak into whitening or fallback selection.
+    """
+    am = np.asarray(allow_mask, dtype=bool) if allow_mask is not None else None
+    loud_eval = raw_loudness[am] if (am is not None and raw_loudness is not None) else raw_loudness
+    arr, w = fit_whiten_allow_only(
+        emb, allow_mask=am, k=k, eps_ratio=eps_ratio, power=power, drop_pc1=drop_pc1, seed=seed
+    )
+    rep = check_embedding_health(arr[am] if am is not None else arr, raw_loudness=loud_eval, seed=seed)
     if allow_drop_pc1_fallback and not rep["ok"] and not drop_pc1:
         arr2, w2 = fit_whiten_allow_only(
-            emb, k=min(k, emb.shape[1] - 1), eps_ratio=max(eps_ratio, 0.02), power=power, drop_pc1=True, seed=seed
+            emb,
+            allow_mask=am,
+            k=min(k, emb.shape[1] - 1),
+            eps_ratio=max(eps_ratio, 0.02),
+            power=power,
+            drop_pc1=True,
+            seed=seed,
         )
-        rep2 = check_embedding_health(arr2, raw_loudness=raw_loudness, seed=seed)
+        rep2 = check_embedding_health(arr2[am] if am is not None else arr2, raw_loudness=loud_eval, seed=seed)
         if rep2["ok"] or rep2["max_loudness_pc_corr"] < rep["max_loudness_pc_corr"]:
             arr, w, rep = arr2, w2, rep2
     return arr, w, rep
@@ -180,6 +195,7 @@ def build_rich_encoder_views(
     clap2_l_eps: float = 0.005,
     cf_enc_eps: float = 0.01,
     seed: int = 7,
+    allow_mask: np.ndarray | None = None,
 ) -> tuple[dict[str, np.ndarray], dict[str, Any], dict[str, PCAWhitener]]:
     """Build full W2A-parity audio views (3-chunk stats, K=6 sub-tokens, dynamics, stem_active, MaxSim)."""
     with np.load(Path(emb_npz), allow_pickle=False) as d:
@@ -229,27 +245,37 @@ def build_rich_encoder_views(
     whitened_health: dict[str, Any] = {}
 
     mu_s, w_mu_s, whitened_health["mu_s"] = _whiten_with_health_guard(
-        mu_mean, raw_loudness=loud, k=min(384, mu_mean.shape[1]), eps_ratio=0.005, seed=seed
+        mu_mean, raw_loudness=loud, k=min(384, mu_mean.shape[1]), eps_ratio=0.005, seed=seed, allow_mask=allow_mask
     )
     mu_m, w_mu_m, whitened_health["mu_m"] = _whiten_with_health_guard(
-        mu_mean, raw_loudness=loud, k=min(384, mu_mean.shape[1]), eps_ratio=0.05, seed=seed + 1
+        mu_mean, raw_loudness=loud, k=min(384, mu_mean.shape[1]), eps_ratio=0.05, seed=seed + 1, allow_mask=allow_mask
     )
-    mu_st = build_temporal_stats_embedding(mu3, k=min(512, 4 * mu3.shape[-1]), eps_ratio=0.005, seed=seed + 2)
+    mu_st = build_temporal_stats_embedding(
+        mu3, k=min(512, 4 * mu3.shape[-1]), eps_ratio=0.005, seed=seed + 2, allow_mask=allow_mask
+    )
     whiteners["mu_s"] = w_mu_s
     whiteners["mu_m"] = w_mu_m
 
     clap2_s, w_c2_s, whitened_health["clap2_s"] = _whiten_with_health_guard(
-        c2_mean, raw_loudness=loud, k=min(384, c2_mean.shape[1]), eps_ratio=0.005, seed=seed + 3
+        c2_mean, raw_loudness=loud, k=min(384, c2_mean.shape[1]), eps_ratio=0.005, seed=seed + 3, allow_mask=allow_mask
     )
     clap2_m, w_c2_m, whitened_health["clap2_m"] = _whiten_with_health_guard(
-        c2_mean, raw_loudness=loud, k=min(384, c2_mean.shape[1]), eps_ratio=0.05, seed=seed + 4
+        c2_mean, raw_loudness=loud, k=min(384, c2_mean.shape[1]), eps_ratio=0.05, seed=seed + 4, allow_mask=allow_mask
     )
-    clap2_st = build_temporal_stats_embedding(c23, k=min(384, 4 * c23.shape[-1]), eps_ratio=0.01, seed=seed + 5)
+    clap2_st = build_temporal_stats_embedding(
+        c23, k=min(384, 4 * c23.shape[-1]), eps_ratio=0.01, seed=seed + 5, allow_mask=allow_mask
+    )
     whiteners["clap2_s"] = w_c2_s
     whiteners["clap2_m"] = w_c2_m
 
     omar_w, w_om, whitened_health["omar_w"] = _whiten_with_health_guard(
-        mx_mean, raw_loudness=loud, k=min(256, mx_mean.shape[1]), eps_ratio=0.01, allow_drop_pc1_fallback=True, seed=seed + 6
+        mx_mean,
+        raw_loudness=loud,
+        k=min(256, mx_mean.shape[1]),
+        eps_ratio=0.01,
+        allow_drop_pc1_fallback=True,
+        seed=seed + 6,
+        allow_mask=allow_mask,
     )
     whiteners["omar_w"] = w_om
 
@@ -264,31 +290,43 @@ def build_rich_encoder_views(
     else:
         st_in = st_active_mean
     stems_w, w_st, whitened_health["stems_w"] = _whiten_with_health_guard(
-        st_in, raw_loudness=loud, k=min(256, st_in.shape[1]), eps_ratio=0.01, allow_drop_pc1_fallback=True, seed=seed + 7
+        st_in,
+        raw_loudness=loud,
+        k=min(256, st_in.shape[1]),
+        eps_ratio=0.01,
+        allow_drop_pc1_fallback=True,
+        seed=seed + 7,
+        allow_mask=allow_mask,
     )
     whiteners["stems_w"] = w_st
 
     if mx_k is not None:
         # Preserve K=6 sub-tokens across all 3 chunks: (N, 3*K, 256)
         mx_k_flat = mx_k.reshape(n_tracks, -1, mx_k.shape[-1])
-        omar_k_st = build_temporal_stats_embedding(mx_k_flat, k=min(256, 4 * mx_k.shape[-1]), eps_ratio=0.01, seed=seed + 8)
+        omar_k_st = build_temporal_stats_embedding(
+            mx_k_flat, k=min(256, 4 * mx_k.shape[-1]), eps_ratio=0.01, seed=seed + 8, allow_mask=allow_mask
+        )
     else:
-        omar_k_st = build_temporal_stats_embedding(mx3, k=min(256, 4 * mx3.shape[-1]), eps_ratio=0.01, seed=seed + 8)
+        omar_k_st = build_temporal_stats_embedding(
+            mx3, k=min(256, 4 * mx3.shape[-1]), eps_ratio=0.01, seed=seed + 8, allow_mask=allow_mask
+        )
 
     if me3 is not None and me_mean is not None:
         mert_s, w_me_s, whitened_health["mert_s"] = _whiten_with_health_guard(
-            me_mean, raw_loudness=loud, k=min(384, me_mean.shape[1]), eps_ratio=0.01, seed=seed + 9
+            me_mean, raw_loudness=loud, k=min(384, me_mean.shape[1]), eps_ratio=0.01, seed=seed + 9, allow_mask=allow_mask
         )
         mert_m, w_me_m, whitened_health["mert_m"] = _whiten_with_health_guard(
-            me_mean, raw_loudness=loud, k=min(384, me_mean.shape[1]), eps_ratio=0.05, seed=seed + 10
+            me_mean, raw_loudness=loud, k=min(384, me_mean.shape[1]), eps_ratio=0.05, seed=seed + 10, allow_mask=allow_mask
         )
-        mert_std = build_temporal_stats_embedding(me3, k=min(256, 4 * me3.shape[-1]), eps_ratio=0.02, seed=seed + 11)
+        mert_std = build_temporal_stats_embedding(
+            me3, k=min(256, 4 * me3.shape[-1]), eps_ratio=0.02, seed=seed + 11, allow_mask=allow_mask
+        )
         whiteners["mert_s"] = w_me_s
         whiteners["mert_m"] = w_me_m
     else:
         mert_cat = _l2_norm(np.concatenate([0.65 * omar_w, 0.55 * stems_w], axis=1), axis=-1)
         mert_s, w_me_s, whitened_health["mert_s"] = _whiten_with_health_guard(
-            mert_cat, raw_loudness=loud, k=min(256, mert_cat.shape[1]), eps_ratio=0.01, seed=seed + 9
+            mert_cat, raw_loudness=loud, k=min(256, mert_cat.shape[1]), eps_ratio=0.01, seed=seed + 9, allow_mask=allow_mask
         )
         mert_m = mert_s
         mert_std = omar_k_st
@@ -308,8 +346,9 @@ def build_rich_encoder_views(
         dyn_parts.append(trj3.mean(axis=1))
         dyn_parts.append(trj3.std(axis=1))
     dst_raw = np.concatenate(dyn_parts, axis=1).astype(np.float32)
-    dst_mu = dst_raw.mean(axis=0, keepdims=True)
-    dst_sd = np.maximum(dst_raw.std(axis=0, keepdims=True), 1e-4)
+    dst_fit = dst_raw[np.asarray(allow_mask, dtype=bool)] if allow_mask is not None else dst_raw
+    dst_mu = dst_fit.mean(axis=0, keepdims=True)
+    dst_sd = np.maximum(dst_fit.std(axis=0, keepdims=True), 1e-4)
     dst_z = np.clip((dst_raw - dst_mu) / dst_sd, -5.0, 5.0)
     dyn_stem_traj_w = _l2_norm(dst_z, axis=-1).astype(np.float32)
 
@@ -326,34 +365,34 @@ def build_rich_encoder_views(
         omar_k_tokens = _l2_norm(mx3, axis=-1)
 
     # Pre-L2 whitened atypicality (A04, matching W2A build_wave1_stage2_features)
-    atyp_c2, _ = compute_whitened_atypicality(c2_mean, eps_ratio=0.01, seed=seed + 20)
-    atyp_mu, _ = compute_whitened_atypicality(mu_mean, eps_ratio=0.01, seed=seed + 21)
+    atyp_c2, _ = compute_whitened_atypicality(c2_mean, eps_ratio=0.01, seed=seed + 20, allow_mask=allow_mask)
+    atyp_mu, _ = compute_whitened_atypicality(mu_mean, eps_ratio=0.01, seed=seed + 21, allow_mask=allow_mask)
 
     views: dict[str, np.ndarray] = {
         "mu_s": mu_s,
-        "r_mu_s": compute_csls_hubness(mu_s, 20, device=device),
+        "r_mu_s": compute_csls_hubness(mu_s, 20, device=device, ref_mask=allow_mask),
         "mu_m": mu_m,
-        "r_mu_m": compute_csls_hubness(mu_m, 20, device=device),
+        "r_mu_m": compute_csls_hubness(mu_m, 20, device=device, ref_mask=allow_mask),
         "mu_st": mu_st,
-        "r_mu_st": compute_csls_hubness(mu_st, 20, device=device),
+        "r_mu_st": compute_csls_hubness(mu_st, 20, device=device, ref_mask=allow_mask),
         "clap2_s": clap2_s,
-        "r_clap2_s": compute_csls_hubness(clap2_s, 20, device=device),
+        "r_clap2_s": compute_csls_hubness(clap2_s, 20, device=device, ref_mask=allow_mask),
         "clap2_m": clap2_m,
-        "r_clap2_m": compute_csls_hubness(clap2_m, 20, device=device),
+        "r_clap2_m": compute_csls_hubness(clap2_m, 20, device=device, ref_mask=allow_mask),
         "clap2_st": clap2_st,
-        "r_clap2_st": compute_csls_hubness(clap2_st, 20, device=device),
+        "r_clap2_st": compute_csls_hubness(clap2_st, 20, device=device, ref_mask=allow_mask),
         "mert_s": mert_s,
-        "r_mert_s": compute_csls_hubness(mert_s, 20, device=device),
+        "r_mert_s": compute_csls_hubness(mert_s, 20, device=device, ref_mask=allow_mask),
         "mert_m": mert_m,
-        "r_mert_m": compute_csls_hubness(mert_m, 20, device=device),
+        "r_mert_m": compute_csls_hubness(mert_m, 20, device=device, ref_mask=allow_mask),
         "mert_std": mert_std,
-        "r_mert_std": compute_csls_hubness(mert_std, 20, device=device),
+        "r_mert_std": compute_csls_hubness(mert_std, 20, device=device, ref_mask=allow_mask),
         "omar_w": omar_w,
-        "r_omar_w": compute_csls_hubness(omar_w, 20, device=device),
+        "r_omar_w": compute_csls_hubness(omar_w, 20, device=device, ref_mask=allow_mask),
         "omar_k_st": omar_k_st,
-        "r_omar_k_st": compute_csls_hubness(omar_k_st, 20, device=device),
+        "r_omar_k_st": compute_csls_hubness(omar_k_st, 20, device=device, ref_mask=allow_mask),
         "stems_w": stems_w,
-        "r_stems_w": compute_csls_hubness(stems_w, 20, device=device),
+        "r_stems_w": compute_csls_hubness(stems_w, 20, device=device, ref_mask=allow_mask),
         "dyn_stem_traj_w": dyn_stem_traj_w,
         "mu3_w": mu3_w,
         "c23_w": c23_w,
@@ -366,29 +405,39 @@ def build_rich_encoder_views(
     if ac_mrl3 is not None:
         ac_mean = _l2_norm(ac_mrl3.mean(axis=1), axis=-1)
         ac_w, _, whitened_health["acoustic_mrl_w"] = _whiten_with_health_guard(
-            ac_mean, raw_loudness=loud, k=min(256, ac_mean.shape[1]), eps_ratio=0.01, seed=seed + 25
+            ac_mean, raw_loudness=loud, k=min(256, ac_mean.shape[1]), eps_ratio=0.01, seed=seed + 25, allow_mask=allow_mask
         )
         views["acoustic_mrl_w"] = ac_w
-        views["r_acoustic_mrl_w"] = compute_csls_hubness(ac_w, 20, device=device)
+        views["r_acoustic_mrl_w"] = compute_csls_hubness(ac_w, 20, device=device, ref_mask=allow_mask)
 
     if c2l3 is not None and c2l_mean is not None:
         c2l_s, w_c2l_s, whitened_health["clap2_l_s"] = _whiten_with_health_guard(
-            c2l_mean, raw_loudness=loud, k=min(512, c2l_mean.shape[1]), eps_ratio=float(clap2_l_eps), seed=seed + 27
+            c2l_mean,
+            raw_loudness=loud,
+            k=min(512, c2l_mean.shape[1]),
+            eps_ratio=float(clap2_l_eps),
+            seed=seed + 27,
+            allow_mask=allow_mask,
         )
         whiteners["clap2_l_s"] = w_c2l_s
         views["clap2_l_s"] = c2l_s
-        views["r_clap2_l_s"] = compute_csls_hubness(c2l_s, 20, device=device)
+        views["r_clap2_l_s"] = compute_csls_hubness(c2l_s, 20, device=device, ref_mask=allow_mask)
         views["clap2_l3_w"] = _whiten_3chunk_with_fitted(c2l3, w_c2l_s)
 
     if cf3 is not None:
         cf3_n = _l2_norm(cf3, axis=-1)
         cf_mean = _l2_norm(cf3_n.mean(axis=1), axis=-1)
         cf_enc_s, w_cf_enc, whitened_health["cf_enc_s"] = _whiten_with_health_guard(
-            cf_mean, raw_loudness=loud, k=min(eff_mrl_dim, cf_mean.shape[1]), eps_ratio=float(cf_enc_eps), seed=seed + 30
+            cf_mean,
+            raw_loudness=loud,
+            k=min(eff_mrl_dim, cf_mean.shape[1]),
+            eps_ratio=float(cf_enc_eps),
+            seed=seed + 30,
+            allow_mask=allow_mask,
         )
         whiteners["cf_enc_s"] = w_cf_enc
         views["cf_enc_s"] = cf_enc_s
-        views["r_cf_enc_s"] = compute_csls_hubness(cf_enc_s, 20, device=device)
+        views["r_cf_enc_s"] = compute_csls_hubness(cf_enc_s, 20, device=device, ref_mask=allow_mask)
         raw_health[f"cf_emb_d{eff_mrl_dim}_raw"] = check_embedding_health(cf_mean, raw_loudness=loud, seed=seed)
 
     health = {"raw": raw_health, "whitened": whitened_health, "has_k_subtokens": bool(mx_k is not None)}
@@ -884,6 +933,7 @@ def build_lb_rdlae_pairs_and_svd(
     *,
     exclude_track_ids: set[int] | None = None,
     exclude_artist_ids: set[int] | None = None,
+    exclude_user_ids: set[int] | None = None,
     ease_l2: float = 25.0,
     prop_alpha: float = 0.65,
     rdlae_xi: float = 0.45,
@@ -914,6 +964,7 @@ def build_lb_rdlae_pairs_and_svd(
             ext_p,
             exclude_track_ids=exclude_track_ids,
             exclude_artist_ids=exclude_artist_ids,
+            exclude_user_ids=exclude_user_ids,
             ease_l2=ease_l2,
             prop_alpha=prop_alpha,
             rdlae_xi=rdlae_xi,
@@ -965,7 +1016,12 @@ def build_lb_rdlae_pairs_and_svd(
         val = np.log1p(cnt[keep].astype(np.float32))
         X = sparse.csr_matrix((val, (row, col)), shape=(u_tot, n_cols), dtype=np.float32)
         nnz = np.diff(X.indptr)
-        valid_u = (nnz >= 2) & (nnz <= 1500)
+        allow_u = np.ones(u_tot, dtype=bool)
+        if exclude_user_ids:
+            eu_arr = np.fromiter((int(u) for u in exclude_user_ids if 0 <= int(u) < u_tot), dtype=np.int64)
+            if eu_arr.size > 0:
+                allow_u[eu_arr] = False
+        valid_u = allow_u & (nnz >= 2) & (nnz <= 1500)
         X = X[valid_u]
         src_v = src[valid_u]
         u_sc = 1.0 / np.sqrt(np.maximum(np.diff(X.indptr), 1).astype(np.float32))
@@ -1133,6 +1189,7 @@ def train_inductive_cf_bundle(
     reuse_cache: bool = True,
     need_main_model: bool = True,
     need_fold_embs: bool = False,
+    exclude_user_ids: set[int] | None = None,
 ) -> dict[str, Any]:
     """Train 100% audio-inductive `AttentiveStatsCFProjector` models for Main, R6, and 5-fold OOF.
 
@@ -1177,6 +1234,7 @@ def train_inductive_cf_bundle(
                 if need_main_model:
                     ext_main = build_lb_rdlae_pairs_and_svd(
                         ext_npz,
+                        exclude_user_ids=exclude_user_ids,
                         ease_l2=25.0,
                         prop_alpha=0.65,
                         rdlae_xi=0.45,
@@ -1248,6 +1306,7 @@ def train_inductive_cf_bundle(
     # 1. Main inductive projector (100% audio-only inference, zero Z_tgt!)
     ext_main = build_lb_rdlae_pairs_and_svd(
         ext_npz,
+        exclude_user_ids=exclude_user_ids,
         ease_l2=25.0,
         prop_alpha=0.65,
         rdlae_xi=0.45,
@@ -1284,6 +1343,7 @@ def train_inductive_cf_bundle(
     ext_r6 = build_lb_rdlae_pairs_and_svd(
         ext_npz,
         exclude_track_ids=held_r6_set,
+        exclude_user_ids=exclude_user_ids,
         ease_l2=25.0,
         prop_alpha=0.65,
         rdlae_xi=0.45,
@@ -1313,8 +1373,8 @@ def train_inductive_cf_bundle(
     )
     cf_r6_s, _ = fit_whiten_allow_only(cf_r6_raw, allow_mask=allow_r6, k=proj_dim, eps_ratio=0.005, power=0.50, seed=seed + 10)
     cf_r6_m, _ = fit_whiten_allow_only(cf_r6_raw, allow_mask=allow_r6, k=proj_dim, eps_ratio=0.04, power=0.50, seed=seed + 11)
-    r_cf_r6_s = compute_csls_hubness(cf_r6_s, 20, device=device)
-    r_cf_r6_m = compute_csls_hubness(cf_r6_m, 20, device=device)
+    r_cf_r6_s = compute_csls_hubness(cf_r6_s, 20, device=device, ref_mask=allow_r6)
+    r_cf_r6_m = compute_csls_hubness(cf_r6_m, 20, device=device, ref_mask=allow_r6)
 
     # 3. Strictly artist-disjoint 5-fold OOF inductive CF embeddings (for clean OOF Stage-2 & OOF R6!)
     uniq_arts = np.unique(arts)
@@ -1334,6 +1394,7 @@ def train_inductive_cf_bundle(
                 ext_npz,
                 exclude_track_ids=held_r6_set,
                 exclude_artist_ids=held_a,
+                exclude_user_ids=exclude_user_ids,
                 ease_l2=25.0,
                 prop_alpha=0.65,
                 rdlae_xi=0.45,
@@ -1368,14 +1429,14 @@ def train_inductive_cf_bundle(
             fold_embs.append({
                 "cf_s": cf_fs,
                 "cf_m": cf_fm,
-                "r_cf_s": compute_csls_hubness(cf_fs, 20, device=device),
-                "r_cf_m": compute_csls_hubness(cf_fm, 20, device=device),
+                "r_cf_s": compute_csls_hubness(cf_fs, 20, device=device, ref_mask=f_allow),
+                "r_cf_m": compute_csls_hubness(cf_fm, 20, device=device, ref_mask=f_allow),
             })
             del ext_f, cf_f_raw
             gc.collect()
 
-    r_cf_oof_s = compute_csls_hubness(cf_oof_s, 20, device=device) if train_oof else np.zeros(n_tracks, dtype=np.float32)
-    r_cf_oof_m = compute_csls_hubness(cf_oof_m, 20, device=device) if train_oof else np.zeros(n_tracks, dtype=np.float32)
+    r_cf_oof_s = compute_csls_hubness(cf_oof_s, 20, device=device, ref_mask=allow_r6) if train_oof else np.zeros(n_tracks, dtype=np.float32)
+    r_cf_oof_m = compute_csls_hubness(cf_oof_m, 20, device=device, ref_mask=allow_r6) if train_oof else np.zeros(n_tracks, dtype=np.float32)
 
     bundle = {
         "model_main": model_main,
@@ -2853,14 +2914,20 @@ def evaluate_ug1k_inductive_w2a(
         t_ptr_u, t_idx_u, t_cnt_u = du["t_ptr"], du["t_idx"], du["t_cnt"]
         meta_u = json.loads(bytes(du["meta_json"]).decode("utf-8"))
         assert int(meta_u["overlap_with_bench_users"]) == 0
-    pop_ug = np.bincount(t_idx_u.astype(np.int64), minlength=n_tracks).astype(np.float64) + 1e-6
-
     ug_tr_u, ug_val_u = sample_ug1k_ext_users(
         t_ptr_u, t_idx_u, t_cnt_u, arts, exclude_track_ids=None, max_users=3400, sample_seed=seed + 700
     )
     ug_tr_u_r, ug_val_u_r = sample_ug1k_ext_users(
         t_ptr_u, t_idx_u, t_cnt_u, arts, exclude_track_ids=held_r6_ug, max_users=3400, sample_seed=seed + 1700
     )
+    # P0-8: Exclude ug_val_u / ug_val_u_r user IDs from ext_w2_npz BEFORE fitting pop_ug, cf_main, prec_m, bg_m!
+    ug_val_user_ids: set[int] = {int(u["user_idx"]) for u in ug_val_u} | {int(u["user_idx"]) for u in ug_val_u_r}
+    u_tot_ug = len(t_ptr_u) - 1
+    u_keep_ug = np.ones(u_tot_ug, dtype=bool)
+    if ug_val_user_ids:
+        u_keep_ug[np.fromiter((u for u in ug_val_user_ids if 0 <= u < u_tot_ug), dtype=np.int64)] = False
+    ev_keep_ug = np.repeat(u_keep_ug, np.diff(t_ptr_u))
+    pop_ug = np.bincount(t_idx_u[ev_keep_ug].astype(np.int64), minlength=n_tracks).astype(np.float64) + 1e-6
 
     t_items, c_items, r_items = corpus["t_train_items"], corpus["c_train_items"], corpus["r6_train_items"]
     test_pools = [
@@ -2946,6 +3013,7 @@ def evaluate_ug1k_inductive_w2a(
         cache_path=cf_cache_p,
         need_main_model=bool(run_noise_mutant),
         need_fold_embs=False,
+        exclude_user_ids=ug_val_user_ids,
     )
 
     base_audio_keys_list = ["mu_s", "mu_m", "mert_s", "clap2_s"]
@@ -2954,18 +3022,18 @@ def evaluate_ug1k_inductive_w2a(
     if eff_cf_enc_w > 0.0:
         base_audio_keys_list.append("cf_enc_s")
     base_audio_keys = tuple(base_audio_keys_list)
-    prec_m = {k: fit_debiased_taste_precision(views[k], ext_w2_npz, max_users=25000, seed=seed) for k in base_audio_keys}
-    prec_m["cf_s"] = fit_debiased_taste_precision(cf_bundle["cf_main_s"], ext_w2_npz, max_users=25000, seed=seed)
-    prec_m["cf_m"] = fit_debiased_taste_precision(cf_bundle["cf_main_m"], ext_w2_npz, max_users=25000, seed=seed)
+    prec_m = {k: fit_debiased_taste_precision(views[k], ext_w2_npz, exclude_user_ids=ug_val_user_ids, max_users=25000, seed=seed) for k in base_audio_keys}
+    prec_m["cf_s"] = fit_debiased_taste_precision(cf_bundle["cf_main_s"], ext_w2_npz, exclude_user_ids=ug_val_user_ids, max_users=25000, seed=seed)
+    prec_m["cf_m"] = fit_debiased_taste_precision(cf_bundle["cf_main_m"], ext_w2_npz, exclude_user_ids=ug_val_user_ids, max_users=25000, seed=seed)
 
-    prec_r = {k: fit_debiased_taste_precision(views[k], ext_w2_npz, exclude_track_ids=held_r6_ug, max_users=25000, seed=seed + 10) for k in base_audio_keys}
-    prec_r["cf_s"] = fit_debiased_taste_precision(cf_bundle["cf_r6_s"], ext_w2_npz, exclude_track_ids=held_r6_ug, max_users=25000, seed=seed + 10)
-    prec_r["cf_m"] = fit_debiased_taste_precision(cf_bundle["cf_r6_m"], ext_w2_npz, exclude_track_ids=held_r6_ug, max_users=25000, seed=seed + 10)
+    prec_r = {k: fit_debiased_taste_precision(views[k], ext_w2_npz, exclude_track_ids=held_r6_ug, exclude_user_ids=ug_val_user_ids, max_users=25000, seed=seed + 10) for k in base_audio_keys}
+    prec_r["cf_s"] = fit_debiased_taste_precision(cf_bundle["cf_r6_s"], ext_w2_npz, exclude_track_ids=held_r6_ug, exclude_user_ids=ug_val_user_ids, max_users=25000, seed=seed + 10)
+    prec_r["cf_m"] = fit_debiased_taste_precision(cf_bundle["cf_r6_m"], ext_w2_npz, exclude_track_ids=held_r6_ug, exclude_user_ids=ug_val_user_ids, max_users=25000, seed=seed + 10)
 
     prec_oof = dict(prec_r)
     if run_stage2:
-        prec_oof["cf_s"] = fit_debiased_taste_precision(cf_bundle["cf_oof_s"], ext_w2_npz, exclude_track_ids=held_r6_ug, max_users=25000, seed=seed + 20)
-        prec_oof["cf_m"] = fit_debiased_taste_precision(cf_bundle["cf_oof_m"], ext_w2_npz, exclude_track_ids=held_r6_ug, max_users=25000, seed=seed + 20)
+        prec_oof["cf_s"] = fit_debiased_taste_precision(cf_bundle["cf_oof_s"], ext_w2_npz, exclude_track_ids=held_r6_ug, exclude_user_ids=ug_val_user_ids, max_users=25000, seed=seed + 20)
+        prec_oof["cf_m"] = fit_debiased_taste_precision(cf_bundle["cf_oof_m"], ext_w2_npz, exclude_track_ids=held_r6_ug, exclude_user_ids=ug_val_user_ids, max_users=25000, seed=seed + 20)
 
     bg_m = {k: compute_exposure_background_gram(views[k], pop_ug, eta=0.45) for k in base_audio_keys}
     bg_m["cf_s"] = compute_exposure_background_gram(cf_bundle["cf_main_s"], pop_ug, eta=0.45)

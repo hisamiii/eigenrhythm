@@ -297,18 +297,37 @@ def _amp_dev_type(t: torch.Tensor) -> str:
     return "cpu"
 
 
-def dispersive_loss(emb: torch.Tensor, *, temperature: float = 0.5) -> torch.Tensor:
-    """Kaiming He `Dispersive Loss` (`arXiv:2506.09027`): InfoNCE-without-positives batch repulsion in fp32."""
+def dispersive_loss(
+    emb: torch.Tensor,
+    *,
+    temperature: float = 0.5,
+    same_track_mask: torch.Tensor | None = None,
+    valid_mask: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Kaiming He `Dispersive Loss` (`arXiv:2506.09027`): InfoNCE-without-positives batch repulsion in fp32.
+
+    Audit2 P1-2: Optional `same_track_mask` `(B, B)` masks out same-track `c0/c1` mates so dispersive
+    repulsion never pushes apart paired chunks of the same track, and optional `valid_mask` `(B,)`
+    excludes padded/invalid rows.
+    """
     if emb.shape[0] < 2:
         return emb.sum() * 0.0
     with torch.amp.autocast(device_type=_amp_dev_type(emb), enabled=False):
-        B = emb.shape[0]
+        B = int(emb.shape[0])
         z = F.normalize(emb.float(), dim=-1)
         sim = (z @ z.T) / float(temperature)
-        eye = torch.eye(B, dtype=torch.bool, device=emb.device)
-        sim = sim.masked_fill(eye, -1e4)
-        # log(mean_{i != j} exp(sim_ij / tau)) = logsumexp(off_diag) - log(B*(B-1))
-        return torch.logsumexp(sim.reshape(-1), dim=0) - math.log(float(B * (B - 1)))
+        exclude = torch.eye(B, dtype=torch.bool, device=emb.device)
+        if same_track_mask is not None:
+            exclude = exclude | same_track_mask.to(device=emb.device, dtype=torch.bool)
+        if valid_mask is not None:
+            vm = valid_mask.to(device=emb.device, dtype=torch.bool)
+            exclude = exclude | (~(vm.unsqueeze(1) & vm.unsqueeze(0)))
+        active = ~exclude
+        n_valid = active.float().sum()
+        has_pairs = n_valid >= 1.0
+        sim_masked = sim.masked_fill(exclude, -1e4)
+        lse = torch.logsumexp(sim_masked.reshape(-1), dim=0) - torch.log(n_valid.clamp(min=1.0))
+        return torch.where(has_pairs, lse, emb.new_zeros((), dtype=torch.float32))
 
 
 def dinov3_gram_anchor_loss(student_stream: torch.Tensor, anchor_stream: torch.Tensor) -> torch.Tensor:

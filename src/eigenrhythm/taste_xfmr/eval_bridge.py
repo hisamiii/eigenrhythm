@@ -95,11 +95,16 @@ def encode_catalog_sections(
     device: str | torch.device = "cpu",
     use_bf16: bool = False,
     device_catalog: TrackAudioFeatures | None = None,
-) -> torch.Tensor:
-    """Encode all `N_catalog` tracks once into `(N_catalog, K, d_section)` tokens."""
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+    """Encode all `N_catalog` tracks once into `(N_catalog, K, d_section)` tokens.
+
+    When `raw_model.aspect_head is not None` (Wave-0 `n_aspects > 0`), returns
+    `(cand_sections, cand_aspects)` so `score_candidate_sections` never drops `aspect_head`.
+    """
     raw_model = getattr(model, "_orig_mod", model)
     raw_model.eval()
     dev = torch.device(device)
+    has_aspects = getattr(raw_model, "aspect_head", None) is not None
     n_items = (
         int(device_catalog.stream_compact.shape[0])
         if device_catalog is not None
@@ -112,6 +117,7 @@ def encode_catalog_sections(
         else nullcontext()
     )
     chunks: list[torch.Tensor] = []
+    aspect_chunks: list[torch.Tensor] = []
     for start in range(0, n_items, step):
         end = min(start + step, n_items)
         if device_catalog is not None:
@@ -125,9 +131,17 @@ def encode_catalog_sections(
             idx = np.arange(start, end, dtype=np.int64)
             audio = catalog_store.gather(idx, include_cf=include_cf).to(device=dev)
         with amp_ctx:
-            sec = raw_model.encode_candidates(audio)
-        chunks.append(sec.float())
-    return torch.cat(chunks, dim=0)
+            if has_aspects:
+                sec, asp = raw_model.encode_candidates(audio, return_aspects=True)
+                chunks.append(sec.float())
+                aspect_chunks.append(asp.float())
+            else:
+                sec = raw_model.encode_candidates(audio)
+                chunks.append(sec.float())
+    cat_sec = torch.cat(chunks, dim=0)
+    if has_aspects:
+        return cat_sec, torch.cat(aspect_chunks, dim=0)
+    return cat_sec
 
 
 @torch.no_grad()
@@ -169,7 +183,7 @@ def score_user_histories_with_tastexfmr(
     if n_users == 0:
         return np.zeros((0, n_items), dtype=np.float32), 0.0
 
-    cand_sections = encode_catalog_sections(
+    encoded_cat = encode_catalog_sections(
         raw_model,
         catalog_store,
         include_cf=include_cf,
@@ -177,6 +191,10 @@ def score_user_histories_with_tastexfmr(
         use_bf16=use_bf16,
         device_catalog=device_catalog,
     )
+    if isinstance(encoded_cat, tuple):
+        cand_sections, cand_aspects = encoded_cat
+    else:
+        cand_sections, cand_aspects = encoded_cat, None
 
     T = max(1, int(hist_len))
     bs = max(1, int(batch_size))
@@ -268,6 +286,7 @@ def score_user_histories_with_tastexfmr(
                 scored = raw_model.score_candidate_sections(
                     user_state,
                     cand_sections[c_start:c_end],
+                    cand_aspects=(cand_aspects[c_start:c_end] if cand_aspects is not None else None),
                     apply_temperature=True,
                 )
                 scores_out[u_start:u_end, c_start:c_end] = scored["logits"].float().cpu().numpy()

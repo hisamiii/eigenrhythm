@@ -433,20 +433,29 @@ def splice_top_k_scores(
     *,
     alpha: float = 1.0,
 ) -> np.ndarray:
-    """Splice reranked Top-K scores cleanly into global `base_scores`, preserving global AUC."""
+    """Splice reranked Top-K scores cleanly into global `base_scores` via exact empirical quantile matching.
+
+    Audit2 P0-4: Maps the blended Top-K rank order onto the exact sorted values `np.sort(b_c)`
+    of the Top-K `base_scores` slice. Preserves the exact marginal score distribution of `base_scores`
+    (`delta_bpp == 0.0` for any identity-order reranker, zero rank-K boundary cliff, exact `alpha == 0.0` identity).
+    """
     out = zscore_rows(base_scores).copy()
+    a = float(alpha)
+    if a <= 0.0:
+        return out
     for ui, cands in enumerate(cand_idxs):
         k_act = len(cands)
-        if k_act == 0:
+        if k_act <= 1:
             continue
-        b_c = out[ui, cands]
-        r_c = rerank_scores[ui, :k_act]
+        b_c = out[ui, cands].astype(np.float64)
+        r_c = rerank_scores[ui, :k_act].astype(np.float64)
         r_z = (r_c - r_c.mean()) / (r_c.std() + 1e-6)
         b_z = (b_c - b_c.mean()) / (b_c.std() + 1e-6)
-        comb = (1.0 - float(alpha)) * b_z + float(alpha) * r_z
-        lo = float(b_c.min())
-        hi = float(b_c.max())
-        c_min, c_max = float(comb.min()), float(comb.max())
-        scaled = lo + (comb - c_min) / max(c_max - c_min, 1e-6) * max(hi - lo, 0.5)
-        out[ui, cands] = scaled.astype(np.float32)
+        comb = (1.0 - a) * b_z + a * r_z
+        # Exact empirical quantile matching onto np.sort(b_c) (deterministic tie-break by b_c)
+        order = np.lexsort((b_c, comb))
+        b_sorted = np.sort(b_c)
+        matched = np.empty_like(b_c, dtype=np.float32)
+        matched[order] = b_sorted.astype(np.float32)
+        out[ui, cands] = matched
     return out

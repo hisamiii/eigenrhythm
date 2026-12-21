@@ -257,16 +257,19 @@ def _eval_val_ndcg20_fast(
     cand_arts: np.ndarray | None = None,
     *,
     max_per_artist: int | None = None,
+    seed: int = 42,
 ) -> float:
-    """Fast validation NDCG@20 over Stage-2 `(U, K)` candidate matrices."""
-    U, _ = preds.shape
+    """Fast validation NDCG@20 over Stage-2 `(U, K)` candidate matrices with deterministic tie-breaking (Audit2 P1-4)."""
+    U, K = preds.shape
     inv_log2 = 1.0 / np.log2(np.arange(20, dtype=np.float64) + 2.0)
+    rng = np.random.default_rng(int(seed))
     nds: list[float] = []
     for u in range(U):
         yu = y_val[u]
         if not np.any(yu > 0.0):
             continue
-        order = np.argsort(-preds[u], kind="mergesort")
+        # Deterministic random tie-breaking prevents collapsed constant rankers from inheriting Stage-1 order!
+        order = np.lexsort((rng.random(K), -preds[u]))
         if max_per_artist is not None and max_per_artist > 0 and cand_arts is not None:
             au = cand_arts[u]
             cnts: dict[int, int] = {}
@@ -623,7 +626,8 @@ def build_pair_sims_coord_free(
         i1 = min(U, i0 + 128)
         cb = torch.from_numpy(cands[i0:i1].astype(np.int64)).to(dev)
         hb = torch.from_numpy(h_idx[i0:i1].astype(np.int64)).to(dev)
-        wb = torch.from_numpy(np.log1p(h_w[i0:i1]).astype(np.float32)).to(dev)
+        # Audit2 P1-4: train_items weights `h_w` are already `log1p(plays)`; avoid double `log1p`!
+        wb = torch.from_numpy(np.asarray(h_w[i0:i1], dtype=np.float32)).to(dev)
         mb = torch.from_numpy(h_mask[i0:i1]).to(dev)
         B = cb.shape[0]
         s_list = []
@@ -760,6 +764,10 @@ class MiniTastePFNRanker(nn.Module):
             w = F.softmax(att_logits, dim=2)
             v = _fast_linear(hp, self.val_proj).view(B, K, L_h, self.n_heads, self.d_model // self.n_heads)
             ctx = (w.unsqueeze(-1) * v).sum(dim=2).reshape(B, K, self.d_model)
+            # Audit2 P1-4: Zero out ctx strictly on rows where u_hist_mask is all-False (no softmax(-1e4) bias leak!)
+            if u_hist_mask is not None:
+                has_hist = u_hist_mask.any(dim=1).to(dtype=ctx.dtype).view(B, 1, 1)
+                ctx = ctx * has_hist
         else:
             ctx = torch.zeros(B, K, self.d_model, device=x.device, dtype=x.dtype)
 
@@ -876,23 +884,34 @@ class DealRank16x32Ranker(nn.Module):
         B, K, _ = x.shape
         NB, BS = self.n_buckets, self.bucket_size
         K_pad = NB * BS
+        cand_arts = kwargs.get("cand_arts")
+        if cand_arts is not None:
+            valid_k = (cand_arts.to(device=x.device) >= 0)
+        else:
+            valid_k = torch.ones(B, K, dtype=torch.bool, device=x.device)
 
-        h = self.in_proj(x)
+        h = self.in_proj(x) * valid_k.unsqueeze(-1).to(dtype=x.dtype)
         if K < K_pad:
             pad_len = K_pad - K
             h_pad = F.pad(h, (0, 0, 0, pad_len))
             valid_pad = torch.cat([
-                torch.ones(B, K, dtype=torch.bool, device=x.device),
+                valid_k,
                 torch.zeros(B, pad_len, dtype=torch.bool, device=x.device),
             ], dim=1)
         else:
             h_pad = h[:, :K_pad]
-            valid_pad = torch.ones(B, K_pad, dtype=torch.bool, device=x.device)
+            valid_pad = valid_k[:, :K_pad]
 
         h_deal = h_pad.view(B, BS, NB, self.d_model).transpose(1, 2).reshape(B * NB, BS, self.d_model)
         v_deal = valid_pad.view(B, BS, NB).transpose(1, 2).reshape(B * NB, BS)
+        # Guard all-False buckets against NaN in MultiheadAttention
+        bucket_has_any = v_deal.any(dim=1)
+        v_deal_safe = v_deal.clone()
+        if not bool(bucket_has_any.all().item()):
+            v_deal_safe[~bucket_has_any, 0] = True
 
-        attn_out, _ = self.bucket_attn(h_deal, h_deal, h_deal, key_padding_mask=~v_deal, need_weights=False)
+        attn_out, _ = self.bucket_attn(h_deal, h_deal, h_deal, key_padding_mask=~v_deal_safe, need_weights=False)
+        attn_out = attn_out * v_deal.unsqueeze(-1).to(dtype=attn_out.dtype)
         hb = self.b_ln1(h_deal + attn_out)
         hb = self.b_ln2(hb + self.b_ffn(hb))
 
@@ -904,16 +923,21 @@ class DealRank16x32Ranker(nn.Module):
         )
 
         k_fin = min(2, BS)
-        b_scores = F.pad(base_logits, (0, max(0, K_pad - K)), value=-1e4)[:, :K_pad]
+        masked_base = base_logits.masked_fill(~valid_k, -1e4)
+        b_scores = F.pad(masked_base, (0, max(0, K_pad - K)), value=-1e4)[:, :K_pad]
         b_scores = b_scores.view(B, BS, NB).transpose(1, 2)
         _, top_slot = torch.topk(b_scores, k=k_fin, dim=-1)
         b_ids = torch.arange(NB, device=x.device).view(1, NB, 1)
         raw_fin_pos = (top_slot * NB + b_ids).reshape(B, NB * k_fin)
-        valid_fin = raw_fin_pos < K
         fin_pos = raw_fin_pos.clamp(max=K - 1)
+        valid_fin = (raw_fin_pos < K) & torch.gather(valid_k, 1, fin_pos)
+        fin_has_any = valid_fin.any(dim=1)
+        valid_fin_safe = valid_fin.clone()
+        if not bool(fin_has_any.all().item()):
+            valid_fin_safe[~fin_has_any, 0] = True
 
         h_fin = torch.gather(h_un, 1, fin_pos.unsqueeze(-1).expand(-1, -1, self.d_model))
-        c_out, _ = self.champ_attn(h_fin, h_fin, h_fin, key_padding_mask=~valid_fin, need_weights=False)
+        c_out, _ = self.champ_attn(h_fin, h_fin, h_fin, key_padding_mask=~valid_fin_safe, need_weights=False)
         c_h = self.c_ln(h_fin + c_out)
         c_delta = 0.25 * self.champ_head(c_h).squeeze(-1) * valid_fin.float()
 

@@ -186,6 +186,15 @@ def _user_mean_voc_act(user_items: list[tuple[np.ndarray, np.ndarray]], voc_act:
     return out
 
 
+def rms_normalize_waveform(wav: np.ndarray, *, target_rms: float = 0.1, eps: float = 1e-8) -> np.ndarray:
+    """RMS-normalize a 16 kHz audio waveform before ASR extraction (P0-9 loudness invariance)."""
+    x = np.asarray(wav, dtype=np.float32)
+    rms = float(np.sqrt(np.mean(x.astype(np.float64) ** 2)))
+    if not np.isfinite(rms) or rms <= eps:
+        return np.zeros_like(x, dtype=np.float32)
+    return (x * (float(target_rms) / rms)).astype(np.float32, copy=False)
+
+
 def _append_vocal_stage2_features(
     X: np.ndarray,
     cands: np.ndarray,
@@ -234,8 +243,9 @@ def _build_vocal_views(
     )
     voc_orth_raw, r2_v = _orthogonalize_residual(voc_w, X_base_concat, ridge_lam=100.0)
     voc_orth, _, h_voc_o = _whiten_with_health_guard(
-        voc_orth_raw, raw_loudness=mix_db, k=512, eps_ratio=0.01, power=0.50, seed=seed
+        voc_orth_raw, raw_loudness=mix_db, k=512, eps_ratio=0.01, power=0.50, allow_drop_pc1_fallback=True, seed=seed
     )
+    assert h_voc_o["ok"], f"Fail-closed P0-9: vocal_orth failed embedding health guard: {h_voc_o}"
 
     g_clip = np.clip(voc_act, 0.0, 1.0).astype(np.float32)
     v_views: dict[str, dict[str, Any]] = {
@@ -412,14 +422,20 @@ def run_ug1k(
         t_ptr_u, t_idx_u, t_cnt_u = du["t_ptr"], du["t_idx"], du["t_cnt"]
         meta_u = json.loads(bytes(du["meta_json"]).decode("utf-8"))
         assert int(meta_u["overlap_with_bench_users"]) == 0
-    pop_ug = np.bincount(t_idx_u.astype(np.int64), minlength=n_tracks).astype(np.float64) + 1e-6
-
     ug_tr_u, ug_val_u = sample_ug1k_ext_users(
         t_ptr_u, t_idx_u, t_cnt_u, arts, exclude_track_ids=None, max_users=3400, sample_seed=seed + 700
     )
     ug_tr_u_r, ug_val_u_r = sample_ug1k_ext_users(
         t_ptr_u, t_idx_u, t_cnt_u, arts, exclude_track_ids=held_r6_ug, max_users=3400, sample_seed=seed + 710
     )
+    # P0-8: Exclude ug_val_u / ug_val_u_r user IDs from ext_w2_npz BEFORE fitting pop_ug, prec_m, bg_m, pm_v!
+    ug_val_user_ids: set[int] = {int(u["user_idx"]) for u in ug_val_u} | {int(u["user_idx"]) for u in ug_val_u_r}
+    u_tot_ug = len(t_ptr_u) - 1
+    u_keep_ug = np.ones(u_tot_ug, dtype=bool)
+    if ug_val_user_ids:
+        u_keep_ug[np.fromiter((u for u in ug_val_user_ids if 0 <= u < u_tot_ug), dtype=np.int64)] = False
+    ev_keep_ug = np.repeat(u_keep_ug, np.diff(t_ptr_u))
+    pop_ug = np.bincount(t_idx_u[ev_keep_ug].astype(np.int64), minlength=n_tracks).astype(np.float64) + 1e-6
 
     t_items, c_items, r_items = corpus["t_train_items"], corpus["c_train_items"], corpus["r6_train_items"]
     test_pools = [
@@ -467,6 +483,9 @@ def run_ug1k(
         ]))
 
     def _eval_ug(name: str, sc_d: dict[str, np.ndarray], enforce_depth: bool = False) -> dict[str, Any]:
+        has_r6 = "r6" in sc_d
+        has_temp = "temporal" in sc_d
+        zero_placeholder = np.zeros_like(sc_d["cold"])
         pl = CallableRankerPlugin(name, lambda c: c["base_scores"])
         res = eval_bench_ug1k(
             pl,
@@ -474,9 +493,9 @@ def run_ug1k(
                 "corpus": corpus,
                 "arts": arts,
                 "neutral_emb": neutral,
-                "temporal_ctx": {"base_scores": sc_d.get("temporal", sc_d["cold"])},
+                "temporal_ctx": {"base_scores": sc_d["temporal"] if has_temp else zero_placeholder},
                 "cold_ctx": {"base_scores": sc_d["cold"]},
-                "r6_ctx": {"base_scores": sc_d.get("r6", sc_d["cold"])},
+                "r6_ctx": {"base_scores": sc_d["r6"] if has_r6 else zero_placeholder},
             },
             cap=None,
             n_boot=n_boot,
@@ -488,7 +507,7 @@ def run_ug1k(
             "cold_ndcg@20": float(res["cold_ndcg@20"]),
             "ultra_ndcg@20": float(res["ultra_underground_ndcg@20"]),
             "indie_ndcg@20": float(res["indie_underground_ndcg@20"]),
-            "r6_ndcg@20": float(res["r6_ndcg@20"]),
+            "r6_ndcg@20": float(res["r6_ndcg@20"]) if has_r6 else None,
             "roc_auc": float(res["roc_auc"]),
             "bpp": float(bits["bits_per_play"]),
             "non_ascii": _compute_cohort_metrics(sc_d["cold"], test_pools, test_targets, non_ascii_mask),
@@ -587,15 +606,15 @@ def run_ug1k(
         )}
 
     base_audio_keys = ("mu_s", "mu_m", "mert_s", "clap2_s", "clap2_l_s", "cf_enc_s")
-    prec_m = {k: fit_debiased_taste_precision(views[k], ext_w2_npz, max_users=25000, seed=seed) for k in base_audio_keys}
-    prec_m["cf_s"] = fit_debiased_taste_precision(cf_bundle["cf_main_s"], ext_w2_npz, max_users=25000, seed=seed)
-    prec_m["cf_m"] = fit_debiased_taste_precision(cf_bundle["cf_main_m"], ext_w2_npz, max_users=25000, seed=seed)
-    prec_r = {k: fit_debiased_taste_precision(views[k], ext_w2_npz, exclude_track_ids=held_r6_ug, max_users=25000, seed=seed + 10) for k in base_audio_keys}
-    prec_r["cf_s"] = fit_debiased_taste_precision(cf_bundle["cf_r6_s"], ext_w2_npz, exclude_track_ids=held_r6_ug, max_users=25000, seed=seed + 10)
-    prec_r["cf_m"] = fit_debiased_taste_precision(cf_bundle["cf_r6_m"], ext_w2_npz, exclude_track_ids=held_r6_ug, max_users=25000, seed=seed + 10)
+    prec_m = {k: fit_debiased_taste_precision(views[k], ext_w2_npz, exclude_user_ids=ug_val_user_ids, max_users=25000, seed=seed) for k in base_audio_keys}
+    prec_m["cf_s"] = fit_debiased_taste_precision(cf_bundle["cf_main_s"], ext_w2_npz, exclude_user_ids=ug_val_user_ids, max_users=25000, seed=seed)
+    prec_m["cf_m"] = fit_debiased_taste_precision(cf_bundle["cf_main_m"], ext_w2_npz, exclude_user_ids=ug_val_user_ids, max_users=25000, seed=seed)
+    prec_r = {k: fit_debiased_taste_precision(views[k], ext_w2_npz, exclude_track_ids=held_r6_ug, exclude_user_ids=ug_val_user_ids, max_users=25000, seed=seed + 10) for k in base_audio_keys}
+    prec_r["cf_s"] = fit_debiased_taste_precision(cf_bundle["cf_r6_s"], ext_w2_npz, exclude_track_ids=held_r6_ug, exclude_user_ids=ug_val_user_ids, max_users=25000, seed=seed + 10)
+    prec_r["cf_m"] = fit_debiased_taste_precision(cf_bundle["cf_r6_m"], ext_w2_npz, exclude_track_ids=held_r6_ug, exclude_user_ids=ug_val_user_ids, max_users=25000, seed=seed + 10)
     prec_oof = {**prec_r}
-    prec_oof["cf_s"] = fit_debiased_taste_precision(cf_bundle["cf_oof_s"], ext_w2_npz, exclude_track_ids=held_r6_ug, max_users=25000, seed=seed + 20)
-    prec_oof["cf_m"] = fit_debiased_taste_precision(cf_bundle["cf_oof_m"], ext_w2_npz, exclude_track_ids=held_r6_ug, max_users=25000, seed=seed + 20)
+    prec_oof["cf_s"] = fit_debiased_taste_precision(cf_bundle["cf_oof_s"], ext_w2_npz, exclude_track_ids=held_r6_ug, exclude_user_ids=ug_val_user_ids, max_users=25000, seed=seed + 20)
+    prec_oof["cf_m"] = fit_debiased_taste_precision(cf_bundle["cf_oof_m"], ext_w2_npz, exclude_track_ids=held_r6_ug, exclude_user_ids=ug_val_user_ids, max_users=25000, seed=seed + 20)
 
     bg_m = {k: compute_exposure_background_gram(views[k], pop_ug, eta=0.45) for k in base_audio_keys}
     bg_m["cf_s"] = compute_exposure_background_gram(cf_bundle["cf_main_s"], pop_ug, eta=0.45)
@@ -695,81 +714,98 @@ def run_ug1k(
     X_er_base, A_er_base, _ = _build_eval_stage2_feats(r_items, c_r_base, s1_base["r6"], views_r6, prec_r, bg_r, arts, cfg_ug, device=device, precomputed_W=_pick_w5(w_s1_r), catalog_aux=aux_r6)
 
     s2_results: dict[str, Any] = {}
-    # Evaluate 3 Stage-1 + Stage-2 W2A regimes: ungated vocal_orth, val-selected gated vocal_orth, and noise mutant
+    # P0-9: Include true `622b_S2w2_base` (maxsim_alpha=0.10, no vocal) control alongside vocal regimes & clean noise mutant!
     for reg_tag, vk in [
+        ("base", None),
         ("vocal_orth_ungated", "vocal_orth"),
         (f"vocal_orth_gated_{best_gate_key.split('_')[-1]}", best_gate_key),
         ("noise_mutant", "noise_vocal"),
     ]:
         log.info("=== ug1k S1 + Stage-2 W2A regime: %s (%s) ===", reg_tag, vk)
-        emb_v = v_views[vk]["emb"]
-        rhub_v = v_views[vk]["rhub"]
-        pm_v = fit_debiased_taste_precision(emb_v, ext_w2_npz, max_users=25000, seed=seed)
-        pr_v = fit_debiased_taste_precision(emb_v, ext_w2_npz, exclude_track_ids=held_r6_ug, max_users=25000, seed=seed + 10)
-        bm_v = compute_exposure_background_gram(emb_v, pop_ug, eta=0.45)
-        br_v = compute_exposure_background_gram(emb_v, pop_ug, eta=0.45, allow_mask=allow_r6)
+        if vk is None:
+            s1_new = s1_base
+            X_utr = X_utr_base.copy()
+            X_uva = X_uva_base.copy()
+            X_utr_r = X_utr_r_base.copy()
+            X_uva_r = X_uva_r_base.copy()
+            X_et = X_et_base.copy()
+            X_ec = X_ec_base.copy()
+            X_er = X_er_base.copy()
+        else:
+            emb_v = v_views[vk]["emb"]
+            rhub_v = v_views[vk]["rhub"]
+            pm_v = fit_debiased_taste_precision(emb_v, ext_w2_npz, exclude_user_ids=ug_val_user_ids, max_users=25000, seed=seed)
+            pr_v = fit_debiased_taste_precision(emb_v, ext_w2_npz, exclude_track_ids=held_r6_ug, exclude_user_ids=ug_val_user_ids, max_users=25000, seed=seed + 10)
+            bm_v = compute_exposure_background_gram(emb_v, pop_ug, eta=0.45)
+            br_v = compute_exposure_background_gram(emb_v, pop_ug, eta=0.45, allow_mask=allow_r6)
 
-        um_v = EigenRhythmUnifiedV3(
-            [UnifiedViewSpec(vk, emb_v, rhub_v, w_ridge=0.88, w_csls=0.12, ridge_lam=10.0, ridge_bg=3.0, eb_prec=pm_v, bg_gram=bm_v)],
-            cfg_ug, device=device,
-        )
-        ur_v = EigenRhythmUnifiedV3(
-            [UnifiedViewSpec(vk, emb_v, rhub_v, w_ridge=0.88, w_csls=0.12, ridge_lam=10.0, ridge_bg=3.0, eb_prec=pr_v, bg_gram=br_v)],
-            cfg_ug, device=device,
-        )
+            um_v = EigenRhythmUnifiedV3(
+                [UnifiedViewSpec(vk, emb_v, rhub_v, w_ridge=0.88, w_csls=0.12, ridge_lam=10.0, ridge_bg=3.0, eb_prec=pm_v, bg_gram=bm_v)],
+                cfg_ug, device=device,
+            )
+            ur_v = EigenRhythmUnifiedV3(
+                [UnifiedViewSpec(vk, emb_v, rhub_v, w_ridge=0.88, w_csls=0.12, ridge_lam=10.0, ridge_bg=3.0, eb_prec=pr_v, bg_gram=br_v)],
+                cfg_ug, device=device,
+            )
 
-        def _sc_v(u_obj: EigenRhythmUnifiedV3, items_l: list[tuple[np.ndarray, np.ndarray]]) -> np.ndarray:
-            return zscore_rows(
-                combine_track_and_artist_coherence(*u_obj.score_components(items_l, arts, compute_artist_coherence=True), arts, beta=0.35, tau=2.0, variance_preserve=True)
-            ).astype(np.float32)
+            def _sc_v(u_obj: EigenRhythmUnifiedV3, items_l: list[tuple[np.ndarray, np.ndarray]]) -> np.ndarray:
+                return zscore_rows(
+                    combine_track_and_artist_coherence(*u_obj.score_components(items_l, arts, compute_artist_coherence=True), arts, beta=0.35, tau=2.0, variance_preserve=True)
+                ).astype(np.float32)
 
-        sv_val = _sc_v(um_v, val_items_ug)
-        sv_cold = _sc_v(um_v, c_items)
-        sv_temp = _sc_v(um_v, t_items)
-        sv_r6 = _sc_v(ur_v, r_items)
+            sv_val = _sc_v(um_v, val_items_ug)
+            sv_cold = _sc_v(um_v, c_items)
+            sv_temp = _sc_v(um_v, t_items)
+            sv_r6 = _sc_v(ur_v, r_items)
 
-        # Tune Stage-1 blend weight strictly on disjoint val users
-        best_wv, best_vn = 0.0, -1.0
-        for wv in [0.0, 0.04, 0.07, 0.10, 0.14, 0.18]:
-            vn = _val_ndcg((1.0 - wv) * s1_base["val"] + wv * sv_val)
-            if vn > best_vn:
-                best_vn, best_wv = vn, wv
+            # Tune Stage-1 blend weight strictly on disjoint val users
+            best_wv, best_vn = 0.0, -1.0
+            for wv in [0.0, 0.04, 0.07, 0.10, 0.14, 0.18]:
+                vn = _val_ndcg((1.0 - wv) * s1_base["val"] + wv * sv_val)
+                if vn > best_vn:
+                    best_vn, best_wv = vn, wv
 
-        s1_new = {
-            "val": ((1.0 - best_wv) * s1_base["val"] + best_wv * sv_val).astype(np.float32),
-            "cold": ((1.0 - best_wv) * s1_base["cold"] + best_wv * sv_cold).astype(np.float32),
-            "temporal": ((1.0 - best_wv) * s1_base["temporal"] + best_wv * sv_temp).astype(np.float32),
-            "r6": ((1.0 - best_wv) * s1_base["r6"] + best_wv * sv_r6).astype(np.float32),
-        }
-        r_s1 = _eval_ug(f"622b_S1_{reg_tag}", s1_new, enforce_depth=True)
-        r_s1["val_tuned_w_vocal"] = best_wv
-        s1_results[f"622b_S1_{reg_tag}"] = r_s1
-        log.info(
-            "ug1k S1 %s (w=%.2f): cold=%.5f (%+.5f) ultra=%.5f (%+.5f) indie=%.5f bpp=%.4f low_voc_fp=%.4f",
-            reg_tag, best_wv,
-            r_s1["cold_ndcg@20"], r_s1["cold_ndcg@20"] - s1_results["622b_S1_base"]["cold_ndcg@20"],
-            r_s1["ultra_ndcg@20"], r_s1["ultra_ndcg@20"] - s1_results["622b_S1_base"]["ultra_ndcg@20"],
-            r_s1["indie_ndcg@20"], r_s1["bpp"], r_s1["low_vocal_fp"]["low_vocal_fp_rate"],
-        )
+            s1_new = {
+                "val": ((1.0 - best_wv) * s1_base["val"] + best_wv * sv_val).astype(np.float32),
+                "cold": ((1.0 - best_wv) * s1_base["cold"] + best_wv * sv_cold).astype(np.float32),
+                "temporal": ((1.0 - best_wv) * s1_base["temporal"] + best_wv * sv_temp).astype(np.float32),
+                "r6": ((1.0 - best_wv) * s1_base["r6"] + best_wv * sv_r6).astype(np.float32),
+            }
+            r_s1 = _eval_ug(f"622b_S1_{reg_tag}", s1_new, enforce_depth=True)
+            r_s1["val_tuned_w_vocal"] = best_wv
+            s1_results[f"622b_S1_{reg_tag}"] = r_s1
+            log.info(
+                "ug1k S1 %s (w=%.2f): cold=%.5f (%+.5f) ultra=%.5f (%+.5f) indie=%.5f bpp=%.4f low_voc_fp=%.4f",
+                reg_tag, best_wv,
+                r_s1["cold_ndcg@20"], r_s1["cold_ndcg@20"] - s1_results["622b_S1_base"]["cold_ndcg@20"],
+                r_s1["ultra_ndcg@20"], r_s1["ultra_ndcg@20"] - s1_results["622b_S1_base"]["ultra_ndcg@20"],
+                r_s1["indie_ndcg@20"], r_s1["bpp"], r_s1["low_vocal_fp"]["low_vocal_fp_rate"],
+            )
 
-        # Compute vocal scores for Stage-2 training/val users in chunks
-        def _sc_v_chunked(u_obj: EigenRhythmUnifiedV3, items_l: list[tuple[np.ndarray, np.ndarray]], chunk: int = 700) -> np.ndarray:
-            parts = []
-            for i0 in range(0, len(items_l), chunk):
-                parts.append(_sc_v(u_obj, items_l[i0 : i0 + chunk]))
-            return np.concatenate(parts, axis=0)
+            # Compute vocal scores for Stage-2 training/val users in chunks
+            def _sc_v_chunked(u_obj: EigenRhythmUnifiedV3, items_l: list[tuple[np.ndarray, np.ndarray]], chunk: int = 700) -> np.ndarray:
+                parts = []
+                for i0 in range(0, len(items_l), chunk):
+                    parts.append(_sc_v(u_obj, items_l[i0 : i0 + chunk]))
+                return np.concatenate(parts, axis=0)
 
-        sv_tr_c = _sc_v_chunked(um_v, it_utr_base)
-        sv_tr_r = _sc_v_chunked(ur_v, it_utr_r_base)
-        sv_va_r = _sc_v_chunked(ur_v, it_uva_r_base)
+            sv_tr_c = _sc_v_chunked(um_v, it_utr_base)
+            sv_tr_r = _sc_v_chunked(ur_v, it_utr_r_base)
+            sv_va_r = _sc_v_chunked(ur_v, it_uva_r_base)
 
-        X_utr = _append_vocal_stage2_features(X_utr_base, C_utr_base, sv_tr_c, it_utr_base, g_clip)
-        X_uva = _append_vocal_stage2_features(X_uva_base, C_uva_base, sv_val, it_uva_base, g_clip)
-        X_utr_r = _append_vocal_stage2_features(X_utr_r_base, C_utr_r_base, sv_tr_r, it_utr_r_base, g_clip)
-        X_uva_r = _append_vocal_stage2_features(X_uva_r_base, C_uva_r_base, sv_va_r, it_uva_r_base, g_clip)
-        X_et = _append_vocal_stage2_features(X_et_base, c_t_base, sv_temp, t_items, g_clip)
-        X_ec = _append_vocal_stage2_features(X_ec_base, c_c_base, sv_cold, c_items, g_clip)
-        X_er = _append_vocal_stage2_features(X_er_base, c_r_base, sv_r6, r_items, g_clip)
+            # P0-9: For noise_mutant, randomize va_c/va_match instead of injecting real #622b stem_active!
+            g_use = (
+                np.random.default_rng(seed + 4242).uniform(0.0, 1.0, size=g_clip.shape).astype(np.float32)
+                if reg_tag == "noise_mutant"
+                else g_clip
+            )
+            X_utr = _append_vocal_stage2_features(X_utr_base, C_utr_base, sv_tr_c, it_utr_base, g_use)
+            X_uva = _append_vocal_stage2_features(X_uva_base, C_uva_base, sv_val, it_uva_base, g_use)
+            X_utr_r = _append_vocal_stage2_features(X_utr_r_base, C_utr_r_base, sv_tr_r, it_utr_r_base, g_use)
+            X_uva_r = _append_vocal_stage2_features(X_uva_r_base, C_uva_r_base, sv_va_r, it_uva_r_base, g_use)
+            X_et = _append_vocal_stage2_features(X_et_base, c_t_base, sv_temp, t_items, g_use)
+            X_ec = _append_vocal_stage2_features(X_ec_base, c_c_base, sv_cold, c_items, g_use)
+            X_er = _append_vocal_stage2_features(X_er_base, c_r_base, sv_r6, r_items, g_use)
 
         drop_cols = _strip_depth_correlated_cols(X_utr, C_utr_base, arts, (X_utr_r, X_uva, X_uva_r, X_et, X_ec, X_er), max_abs_corr=0.25)
         f_dim = int(X_utr.shape[-1])
@@ -900,7 +936,7 @@ def run_ug1k(
             "ug1k S2w2 %s: cold=%.5f ultra=%.5f indie=%.5f r6=%.5f auc=%.5f bpp=%.4f non_ascii_ndcg=%.5f low_voc_fp=%.4f gates_ok=%s",
             reg_tag, r_s2["cold_ndcg@20"], r_s2["ultra_ndcg@20"], r_s2["indie_ndcg@20"],
             r_s2["r6_ndcg@20"], r_s2["roc_auc"], r_s2["bpp"], r_s2["non_ascii"]["ndcg@20"],
-            r_s2["low_vocal_fp"]["low_vocal_fp_rate"], gates.get("all_passed", True),
+            r_s2["low_vocal_fp"]["low_vocal_fp_rate"], gates.get("passed", False),
         )
         del X_utr, X_uva, X_utr_r, X_uva_r, X_et, X_ec, X_er
         gc.collect()
@@ -1354,12 +1390,17 @@ def run_bench_p6(
         sv_tr_c = _sc_v_chunked(um_v, it_tr_c_base)
         sv_tr_r = _sc_v_chunked(ur_v, it_tr_r_base)
 
-        X_tr_c = _append_vocal_stage2_features(X_tr_c_base, C_tr_c_base, sv_tr_c, it_tr_c_base, g_clip)
-        X_tr_r = _append_vocal_stage2_features(X_tr_r_base, C_tr_r_base, sv_tr_r, it_tr_r_base, g_clip)
-        X_vc = _append_vocal_stage2_features(X_vc_base, v_cc, sv_vc, val_c_items, g_clip)
-        X_vr = _append_vocal_stage2_features(X_vr_base, v_rc, sv_vr, val_r_items, g_clip)
-        X_ec = _append_vocal_stage2_features(X_ec_base, e_cc, sv_ec, c_items, g_clip)
-        X_er = _append_vocal_stage2_features(X_er_base, e_rc, sv_er, r_items, g_clip)
+        g_use_p6 = (
+            np.random.default_rng(seed + 4242).uniform(0.0, 1.0, size=g_clip.shape).astype(np.float32)
+            if reg_tag == "noise_mutant"
+            else g_clip
+        )
+        X_tr_c = _append_vocal_stage2_features(X_tr_c_base, C_tr_c_base, sv_tr_c, it_tr_c_base, g_use_p6)
+        X_tr_r = _append_vocal_stage2_features(X_tr_r_base, C_tr_r_base, sv_tr_r, it_tr_r_base, g_use_p6)
+        X_vc = _append_vocal_stage2_features(X_vc_base, v_cc, sv_vc, val_c_items, g_use_p6)
+        X_vr = _append_vocal_stage2_features(X_vr_base, v_rc, sv_vr, val_r_items, g_use_p6)
+        X_ec = _append_vocal_stage2_features(X_ec_base, e_cc, sv_ec, c_items, g_use_p6)
+        X_er = _append_vocal_stage2_features(X_er_base, e_rc, sv_er, r_items, g_use_p6)
 
         drop_cols = _strip_depth_correlated_cols(X_tr_c, C_tr_c_base, arts, (X_tr_r, X_vc, X_vr, X_ec, X_er), max_abs_corr=0.25)
         f_dim = int(X_tr_c.shape[-1])
@@ -1497,7 +1538,7 @@ def run_bench_p6(
             "bench_p6 S2w2 %s: cold=%.5f r6=%.5f auc=%.5f bpp=%.4f non_ascii_ndcg=%.5f low_voc_fp=%.4f gates_ok=%s",
             reg_tag, r_s2["cold_cap2"], r_s2["r6_cap2"], r_s2["roc_auc"],
             r_s2["bpp"], r_s2["non_ascii"]["ndcg@20"], r_s2["low_vocal_fp"]["low_vocal_fp_rate"],
-            gates.get("all_passed", True),
+            gates.get("passed", False),
         )
         del X_tr_c, X_tr_r, X_vc, X_vr, X_ec, X_er
         gc.collect()

@@ -241,6 +241,7 @@ class ImplicitEngagement:
     prev_is_skip_proxy: torch.Tensor | None = None  # (B, T) in {0.0, 1.0} (causal shift of prior skip)
     is_skip_proxy: torch.Tensor | None = None  # (B, T) in {0.0, 1.0} (observed skip for SkipVetoHead)
     causal_completion_v2: torch.Tensor | None = None  # (B, T) in [0.0, 1.0] (strictly causal completion for ParaTTT)
+    completion_is_proxy: bool = False  # True when completion_ratio is an engagement-tier proxy (not true playback frac)
 
     def to(
         self,
@@ -273,6 +274,7 @@ class ImplicitEngagement:
                 if self.causal_completion_v2 is not None
                 else None
             ),
+            completion_is_proxy=bool(self.completion_is_proxy),
         )
 
 
@@ -709,9 +711,10 @@ class CausalDiffV2Attention(nn.Module):
         v = self._expand_kv(v)
 
         lam = torch.sigmoid(self.lambda_proj(x)).transpose(1, 2).unsqueeze(-1)  # (B, H, T, 1)
-        # Keep configured SDPA dropout on normal T > 1 history blocks (verified 0/100 NaN steps on
-        # live V6E1); disable only for degenerate T <= 1 sequences where every row has 1 key.
-        drop_p = self.dropout if (self.training and T > 1) else 0.0
+        # Audit2 P1-1: Dual SDPA calls must use dropout_p=0.0 so independent random masks
+        # never break differential common-mode noise cancellation (`o1 - lam * o2`);
+        # regularization is preserved by `self.out_drop`.
+        drop_p = 0.0
 
         attn_mask = self._build_causal_mask(B, T, valid_mask, x.device)
         if attn_mask is None:
@@ -824,13 +827,9 @@ class CrossDiffV2Attention(nn.Module):
         elif kv_bias is not None:
             attn_mask = kv_bias.to(device=q_in.device, dtype=q1.dtype)
 
-        # Disable SDPA attention dropout whenever a key validity mask is supplied (or S <= 1):
-        # under TorchTPU compiled FLASH_ATTENTION (bf16), dropout_p > 0 with a sparse or
-        # 1-active-key mask (e.g. SkipVetoHead has_skips=False fallback or L=1 history) triggers
-        # NaN backward gradients. Checking `kv_valid_mask is None and S > 1` is static for
-        # torch.compile (zero Dynamo graph breaks or device syncs), preserves eval() and
-        # state_dict() bit-for-bit, and keeps post-projection `self.out_drop` regularization.
-        drop_p = self.dropout if (self.training and kv_valid_mask is None and S > 1) else 0.0
+        # Audit2 P1-1: Keep SDPA dropout_p=0.0 inside CrossDiffV2Attention so dual SDPA calls
+        # preserve exact differential common-mode cancellation (regularization via self.out_drop).
+        drop_p = 0.0
         o1 = F.scaled_dot_product_attention(q1, k1, v, attn_mask=attn_mask, dropout_p=drop_p, is_causal=False)
         o2 = F.scaled_dot_product_attention(q2, k2, v, attn_mask=attn_mask, dropout_p=drop_p, is_causal=False)
         out = (o1 - lam * o2).transpose(1, 2).reshape(B, Q, D)
@@ -1225,6 +1224,63 @@ def build_heard_section_mask(
     return k_idx < n_heard.unsqueeze(-1)
 
 
+def fit_global_head_means(
+    global_acoustic: torch.Tensor | Any,
+    head_dims: tuple[int, ...] = (512, 512, 512),
+    *,
+    allow_mask: torch.Tensor | Any | None = None,
+) -> torch.Tensor:
+    """Fit train-only per-head mean vectors for global acoustic heads (Audit2 P0-2).
+
+    Returns a flat `(sum(head_dims),)` fp32 tensor storing the mean of each L2-normalized head
+    computed strictly on `allow_mask == True` rows (zero test/held-out leakage).
+    """
+    g = torch.as_tensor(global_acoustic, dtype=torch.float32)
+    if g.ndim != 2:
+        raise ValueError(f"global_acoustic must be 2D (N, D), got shape {tuple(g.shape)}")
+    if sum(head_dims) != int(g.shape[1]):
+        raise ValueError(f"sum(head_dims)={sum(head_dims)} != global_acoustic dim {int(g.shape[1])}")
+    if allow_mask is not None:
+        am = torch.as_tensor(allow_mask, dtype=torch.bool, device=g.device)
+        if am.shape != (int(g.shape[0]),):
+            raise ValueError(f"allow_mask shape {tuple(am.shape)} != ({int(g.shape[0])},)")
+        g_fit = g[am]
+    else:
+        g_fit = g
+    if int(g_fit.shape[0]) == 0:
+        return torch.zeros((int(g.shape[1]),), dtype=torch.float32, device=g.device)
+    means: list[torch.Tensor] = []
+    off = 0
+    for d in head_dims:
+        sub = F.normalize(g_fit[:, off : off + int(d)], dim=-1, eps=1e-6)
+        means.append(sub.mean(dim=0))
+        off += int(d)
+    return torch.cat(means, dim=0)
+
+
+def center_and_renorm_global_heads(
+    global_acoustic: torch.Tensor,
+    head_means: torch.Tensor,
+    head_dims: tuple[int, ...] = (512, 512, 512),
+) -> torch.Tensor:
+    """Center each global acoustic head by its train-only mean and L2-renormalize (Audit2 P0-2)."""
+    if sum(head_dims) != int(global_acoustic.shape[-1]):
+        raise ValueError(
+            f"sum(head_dims)={sum(head_dims)} != global_acoustic last dim {int(global_acoustic.shape[-1])}"
+        )
+    mu = head_means.to(device=global_acoustic.device, dtype=torch.float32)
+    g_f = global_acoustic.float()
+    parts: list[torch.Tensor] = []
+    off = 0
+    for d in head_dims:
+        sl = slice(off, off + int(d))
+        sub = F.normalize(g_f[..., sl], dim=-1, eps=1e-6)
+        centered = sub - mu[sl]
+        parts.append(F.normalize(centered, dim=-1, eps=1e-6))
+        off += int(d)
+    return torch.cat(parts, dim=-1).to(dtype=global_acoustic.dtype)
+
+
 class RawAudioSectionTokenizer(nn.Module):
     """Converts raw `encoder_v2_base` embeddings into `K` song-section tokens + track token.
 
@@ -1248,6 +1304,8 @@ class RawAudioSectionTokenizer(nn.Module):
         self.cf_dropout_prob = float(cfg.cf_dropout_prob)
         self.n_aspects = int(cfg.n_aspects)
         self.d_aspect = int(cfg.d_aspect)
+        self.register_buffer("global_head_means", None, persistent=False)
+        self._global_head_dims: tuple[int, ...] = ()
 
         raw_sec_dim = (
             self.n_streams * self.compact_dim
@@ -1435,6 +1493,8 @@ class RawAudioSectionTokenizer(nn.Module):
                 )
             else:
                 g_f = audio.global_acoustic.reshape(flat_n, self.global_acoustic_dim)
+                if self.global_head_means is not None and self._global_head_dims:
+                    g_f = center_and_renorm_global_heads(g_f, self.global_head_means, self._global_head_dims)
             parts.append(g_f.unsqueeze(1).expand(flat_n, K, self.global_acoustic_dim))
 
         if self.acoustic_mrl_dim > 0:
@@ -1826,6 +1886,8 @@ class MultiAspectColBERTScoringHead(nn.Module):
         self.cfg = cfg
         self.n_aspects = int(cfg.n_aspects)
         self.d_aspect = int(cfg.d_aspect)
+        self.register_buffer("global_head_means", None, persistent=False)
+        self._global_head_dims: tuple[int, ...] = ()
         self.cf_aspect_idx = 5  # ("mulan", "clap2", "clap2_l", "mert", "stems", "cf")
         self.maxsim_temp = float(cfg.maxsim_temp)
         self.use_max_prototype_routing = bool(cfg.use_max_prototype_routing)
@@ -2670,6 +2732,25 @@ class UserTasteTransformer(nn.Module):
         return sec_tokens
 
     @torch.no_grad()
+    def set_global_head_means(
+        self,
+        head_means: torch.Tensor | None,
+        head_dims: tuple[int, ...] = (512, 512, 512),
+    ) -> None:
+        """Install train-only per-head mean vectors for zero-retrain global head centering (Audit2 P0-2)."""
+        if head_means is None:
+            self.audio_tokenizer.global_head_means = None
+            self.audio_tokenizer._global_head_dims = ()
+            return
+        if sum(head_dims) != int(self.cfg.global_acoustic_dim):
+            raise ValueError(
+                f"sum(head_dims)={sum(head_dims)} != global_acoustic_dim={self.cfg.global_acoustic_dim}"
+            )
+        dev = next(self.parameters()).device
+        self.audio_tokenizer.global_head_means = head_means.detach().to(device=dev, dtype=torch.float32).clone()
+        self.audio_tokenizer._global_head_dims = tuple(int(d) for d in head_dims)
+
+    @torch.no_grad()
     def set_catalog_mean(
         self,
         mean_vec: torch.Tensor | None,
@@ -2804,14 +2885,33 @@ class UserTasteTransformer(nn.Module):
                 prev_is_skip_proxy=_mf_tail(hist_engagement.prev_is_skip_proxy),
                 is_skip_proxy=_mf_tail(hist_engagement.is_skip_proxy),
                 causal_completion_v2=_mf_tail(hist_engagement.causal_completion_v2),
+                completion_is_proxy=bool(hist_engagement.completion_is_proxy),
             )
 
         heard_mask: torch.Tensor | None = None
         if self.cfg.causal_heard_section_mask:
-            heard_mask = build_heard_section_mask(
-                hist_engagement.completion_ratio.to(device=hist_audio.stream_compact.device),
-                self.cfg.temporal_k,
-            )
+            if (
+                hist_engagement.completion_is_proxy
+                or hist_engagement.causal_completion_v2 is not None
+                or hist_engagement.is_skip_proxy is not None
+            ):
+                # P0-5: Engagement-tier proxies (e.g. v1 constant 0.76 or v2 COMP_ONE_PLAY=0.55)
+                # are NOT chronological playback fractions; keep all K sections valid unless
+                # explicit rapid-advance skip (`is_skip_proxy >= 0.5`).
+                comp_dev = hist_engagement.completion_ratio.to(device=hist_audio.stream_compact.device)
+                comp_for_mask = torch.ones_like(comp_dev)
+                if hist_engagement.is_skip_proxy is not None:
+                    skip_p = _mask_last_valid_position(
+                        hist_engagement.is_skip_proxy.to(device=comp_dev.device, dtype=comp_dev.dtype),
+                        hist_mask.to(device=comp_dev.device, dtype=torch.bool),
+                    )
+                    comp_for_mask = torch.where(skip_p >= 0.5, comp_dev, comp_for_mask)
+                heard_mask = build_heard_section_mask(comp_for_mask, self.cfg.temporal_k)
+            else:
+                heard_mask = build_heard_section_mask(
+                    hist_engagement.completion_ratio.to(device=hist_audio.stream_compact.device),
+                    self.cfg.temporal_k,
+                )
         sec_tokens, sec_hidden, track_tokens = self.audio_tokenizer(
             hist_audio,
             section_valid_mask=heard_mask,
@@ -3019,6 +3119,7 @@ class UserTasteTransformer(nn.Module):
                     if hist_engagement.causal_completion_v2 is not None
                     else None
                 ),
+                completion_is_proxy=bool(hist_engagement.completion_is_proxy),
             )
             hist_mask = hist_mask[:, :p]
 
@@ -3120,19 +3221,22 @@ class UserTasteTransformer(nn.Module):
         )
         aspect_scores: torch.Tensor | None = None
         per_aspect_scores: torch.Tensor | None = None
-        if (
-            self.aspect_head is not None
-            and cand_aspects is not None
-            and "user_aspect_queries" in user_state
-        ):
-            aspect_scores, per_aspect_scores = self.aspect_head.score_aspects(
-                user_state["user_aspect_queries"],
-                user_state["user_aspect_proto_weights"],
-                user_state["user_aspect_gates"],
-                cand_aspects,
+        if self.aspect_head is not None:
+            assert cand_aspects is not None, (
+                "Fail-closed Audit2 P0-1: cand_aspects is required when self.aspect_head is not None "
+                "(pass return_aspects=True to encode_candidates)."
             )
-            alpha = torch.sigmoid(self.aspect_head.aspect_blend_logit).to(dtype=legacy_pos_scores.dtype)
-            pos_scores = alpha * aspect_scores + (1.0 - alpha) * legacy_pos_scores
+            if "user_aspect_queries" in user_state:
+                aspect_scores, per_aspect_scores = self.aspect_head.score_aspects(
+                    user_state["user_aspect_queries"],
+                    user_state["user_aspect_proto_weights"],
+                    user_state["user_aspect_gates"],
+                    cand_aspects,
+                )
+                alpha = torch.sigmoid(self.aspect_head.aspect_blend_logit).to(dtype=legacy_pos_scores.dtype)
+                pos_scores = alpha * aspect_scores + (1.0 - alpha) * legacy_pos_scores
+            else:
+                pos_scores = legacy_pos_scores
         else:
             pos_scores = legacy_pos_scores
 

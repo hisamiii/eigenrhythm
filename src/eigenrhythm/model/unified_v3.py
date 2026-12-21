@@ -49,10 +49,12 @@ def build_temporal_stats_embedding(
     eps_ratio: float = 0.005,
     drop_pc1: bool = False,
     seed: int = 7,
+    allow_mask: np.ndarray | None = None,
 ) -> np.ndarray:
     """Pool `(N, T, D)` temporal/section embeddings via `[mean, std, mean|diff|, max|diff|]` + PCA whitening.
 
-    Strictly unsupervised over the unlabeled catalog; passes `diagnostics.check_embedding_health`.
+    When `allow_mask` is supplied (P0-7 zero-leakage), PCA whitening is fit strictly on
+    `allow_mask == True` rows and applied inductively to all `N` rows.
     """
     arr = np.asarray(seq_emb, dtype=np.float32)
     if arr.ndim != 3:
@@ -72,6 +74,18 @@ def build_temporal_stats_embedding(
         d_max = np.zeros_like(mu)
 
     feats = np.concatenate([mu, sd, d_mean, d_max], axis=1)  # (N, 4*D)
+    if allow_mask is not None:
+        am = np.asarray(allow_mask, dtype=bool)
+        if am.shape != (N,):
+            raise ValueError(f"allow_mask shape {am.shape} != ({N},)")
+        fit_feats = feats[am]
+        n_fit = int(fit_feats.shape[0])
+        k_eff = min(int(k), feats.shape[1] - (1 if drop_pc1 else 0), max(n_fit - 2, 1))
+        xc = fit_feats.astype(np.float64) - fit_feats.astype(np.float64).mean(axis=0, keepdims=True)
+        mean_eig = float(np.mean(np.sum(xc * xc, axis=1)) / max(feats.shape[1], 1))
+        lam = max(float(eps_ratio) * mean_eig, 1e-6)
+        w = PCAWhitener.fit(fit_feats, k=k_eff, lam=lam, power=0.5, drop_pc1=drop_pc1, seed=seed)
+        return w.transform(feats, l2_norm=True)
     k_eff = min(int(k), feats.shape[1], max(N - 2, 1))
     if drop_pc1:
         # Use PCAWhitener with drop_pc1=True for loudness-bearing encoders (e.g., OMAR-RQ)

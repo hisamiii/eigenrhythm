@@ -1898,24 +1898,29 @@ class EncoderV2Stage1Loss(nn.Module):
         pair_valid = targets.get("pair_valid")
 
         # Dispersive repulsion on active serving heads (prevents anisotropic cone collapse)
+        # Audit2 P1-2: Pass same_track_mask so c0/c1 mates are never pushed apart 5.95x harder!
         l_disp = zero
         l_disp_mulan = zero
         l_disp_clap2 = zero
         temp = self.dispersive_temperature
         if self.dispersive_weight > 0.0 and B >= 4:
-            d_compact = dispersive_loss(compact_mix_pool, temperature=temp)
-            d_mulan = dispersive_loss(out["mulan_emb"], temperature=temp)
-            d_clap2 = dispersive_loss(out["clap2_emb"], temperature=temp)
-            d_mert = dispersive_loss(out["mert_emb"], temperature=temp)
+            d_compact = dispersive_loss(compact_mix_pool, temperature=temp, same_track_mask=same_track_mask)
+            d_mulan = dispersive_loss(out["mulan_emb"], temperature=temp, same_track_mask=same_track_mask)
+            d_clap2 = dispersive_loss(out["clap2_emb"], temperature=temp, same_track_mask=same_track_mask)
+            d_mert = dispersive_loss(out["mert_emb"], temperature=temp, same_track_mask=same_track_mask)
             l_disp_mulan = d_mulan
             l_disp_clap2 = d_clap2
             l_disp = (d_compact + d_mulan + d_clap2 + d_mert) / 4.0
             total = total + self.dispersive_weight * l_disp
+            # Audit2 P0-2: Anti-cone mean-norm regularization on clap2_emb & mert_emb during Stage-1
+            mu_c2 = F.normalize(out["clap2_emb"].float(), dim=-1).mean(dim=0).pow(2).sum()
+            mu_me = F.normalize(out["mert_emb"].float(), dim=-1).mean(dim=0).pow(2).sum()
+            total = total + (0.5 * self.dispersive_weight) * (0.5 * (mu_c2 + mu_me))
         elif B >= 4 and (self.mulan_dispersive_weight > 0.0 or self.clap2_dispersive_weight > 0.0):
             if self.mulan_dispersive_weight > 0.0:
-                l_disp_mulan = dispersive_loss(out["mulan_emb"], temperature=temp)
+                l_disp_mulan = dispersive_loss(out["mulan_emb"], temperature=temp, same_track_mask=same_track_mask)
             if self.clap2_dispersive_weight > 0.0:
-                l_disp_clap2 = dispersive_loss(out["clap2_emb"], temperature=temp)
+                l_disp_clap2 = dispersive_loss(out["clap2_emb"], temperature=temp, same_track_mask=same_track_mask)
 
         if self.mulan_dispersive_weight > 0.0 and B >= 4:
             total = total + self.mulan_dispersive_weight * l_disp_mulan
@@ -3883,8 +3888,9 @@ def apply_cautious_weight_decay_from_update(
             if p_before is None:
                 continue
             # With lr > 0, sign(update * p_before) == sign((p_before - p_after) * p_before).
+            # Strict `> 0` ensures unexercised zero-grad parameters receive exact 0.0 decay.
             update = (p_before - p.data) / lr
-            mask = (update * p_before) >= 0
+            mask = (update * p_before) > 0
             p.data.addcmul_(p_before, mask.to(p.dtype), value=-lr * wd)
 
 
@@ -4194,6 +4200,7 @@ class CompiledPostBackwardStep:
                     "beta2": float(b2),
                     "eps": float(g.get("eps", 1e-8)),
                     "weight_decay": float(g.get("weight_decay", 0.0)),
+                    "cwd_weight_decay": float(g.get("cwd_weight_decay", 0.0)),
                     "step_t": torch.tensor(init_step, dtype=torch.float32, device=dev),
                 }
             )
@@ -4291,6 +4298,7 @@ class CompiledPostBackwardStep:
                     float(sp["beta2"]),
                     float(sp["eps"]),
                     float(sp["weight_decay"]),
+                    float(sp.get("cwd_weight_decay", 0.0)),
                 )
                 for sp in specs
             )
@@ -4324,7 +4332,7 @@ class CompiledPostBackwardStep:
                 safe_norm = torch.where(is_finite, total_norm, torch.ones_like(total_norm))
                 clip_coef = (grad_clip_val / (safe_norm + 1e-6)).clamp(max=1.0) if grad_clip_val > 0.0 else None
 
-                for idx, (_n_p, b1, b2, eps, wd) in enumerate(group_meta):
+                for idx, (_n_p, b1, b2, eps, wd, cwd_wd) in enumerate(group_meta):
                     params = params_per_group[idx]
                     raw_grads = grads_per_group[idx]
                     exp_avgs = exp_avgs_per_group[idx]
@@ -4371,7 +4379,15 @@ class CompiledPostBackwardStep:
                     torch._foreach_add_(denom, eps)
                     step_upd = torch._foreach_div(exp_avgs, denom)
                     torch._foreach_mul_(step_upd, neg_step_size)
-                    torch._foreach_add_(params, step_upd)
+                    if cwd_wd != 0.0:
+                        # P1-2: Cautious Weight Decay inside CompiledPostBackwardStep.
+                        # `step_upd = -lr * update`, so `(update * p) > 0` iff `(step_upd * p) < 0`.
+                        cwd_scale = torch.where(is_group_active, -lr_t * cwd_wd, torch.zeros_like(lr_t))
+                        for p, su in zip(params, step_upd, strict=True):
+                            cwd_mask = ((su * p) < 0).to(p.dtype)
+                            p.add_(su + p * cwd_mask * cwd_scale)
+                    else:
+                        torch._foreach_add_(params, step_upd)
 
                 if ema_locs_static and ema_step_t_in is not None:
                     ema_step_t_in.add_(fin_f)
@@ -4446,7 +4462,7 @@ class CompiledPostBackwardStep:
                     eff_grads.append(eg)
                 grads_per_group: list[list[torch.Tensor]] = []
                 offset = 0
-                for n_p, _b1, _b2, _eps, _wd in group_meta:
+                for n_p, _b1, _b2, _eps, _wd, _cwd_wd in group_meta:
                     grads_per_group.append(eff_grads[offset : offset + n_p])
                     offset += n_p
                 total_norm = _apply_adamw_ema_core(
@@ -4478,7 +4494,7 @@ class CompiledPostBackwardStep:
                 eff_loss = loss_accum_in * inv_accum_t.to(dtype=loss_accum_in.dtype)
                 grads_per_group: list[list[torch.Tensor]] = []
                 offset = 0
-                for n_p, _b1, _b2, _eps, _wd in group_meta:
+                for n_p, _b1, _b2, _eps, _wd, _cwd_wd in group_meta:
                     grads_per_group.append(grad_bufs_in[offset : offset + n_p])
                     offset += n_p
                 total_norm = _apply_adamw_ema_core(
@@ -6431,6 +6447,12 @@ def load_v2_checkpoint(
         raw_model = EncoderV2Base(reconstructed_cfg)
         if not reconstructed_cfg.with_teacher_heads:
             state = {k: v for k, v in state.items() if not k.startswith(drop_prefixes)}
+        else:
+            # Audit2 P0-2: Backwards-compatible load of legacy ckpts that had bias=True on teacher projs
+            target_sd_rec = raw_model.state_dict()
+            for legacy_bk in ("mert_ep_alf_proj.1.bias", "clap2_mid_proj.1.bias"):
+                if legacy_bk in state and legacy_bk not in target_sd_rec:
+                    state = {k: v for k, v in state.items() if k != legacy_bk}
         raw_model.load_state_dict(state, strict=True)
         if isinstance(map_location, torch.device) or (
             isinstance(map_location, str) and map_location.strip().lower() != "cpu"
@@ -6445,6 +6467,12 @@ def load_v2_checkpoint(
             )
         if (not model_has_teachers) or (with_teacher_heads is False):
             state = {k: v for k, v in state.items() if not k.startswith(drop_prefixes)}
+        else:
+            # Audit2 P0-2: Backwards-compatible load of legacy ckpts that had bias=True on teacher projs
+            target_sd_ex = raw_model.state_dict()
+            for legacy_bk in ("mert_ep_alf_proj.1.bias", "clap2_mid_proj.1.bias"):
+                if legacy_bk in state and legacy_bk not in target_sd_ex:
+                    state = {k: v for k, v in state.items() if k != legacy_bk}
         if allow_cf_branch_reinit:
             # Check if any `cf_branch.*` key/shape differs from target model; if so, reinit ONLY `cf_branch.*`
             # while enforcing strict 100% match on every Stage-1 acoustic trunk/head key!

@@ -657,6 +657,7 @@ def build_external_ease_cf_pairs_and_svd(
     *,
     exclude_track_ids: set[int] | None = None,
     exclude_artist_ids: set[int] | None = None,
+    exclude_user_ids: set[int] | None = None,
     ease_l2: float = 25.0,
     top_k_per_track: int = 35,
     svd_dim: int = 384,
@@ -700,7 +701,12 @@ def build_external_ease_cf_pairs_and_svd(
     X_t = sparse.csr_matrix((val_t, (row_t, col_t)), shape=(U_t, N), dtype=np.float32)
 
     nnz = np.diff(X_t.indptr)
-    X_t = X_t[(nnz >= 2) & (nnz <= 1500)]
+    allow_user = np.ones(U_t, dtype=bool)
+    if exclude_user_ids:
+        excl_u = np.fromiter((int(u) for u in exclude_user_ids if 0 <= int(u) < U_t), dtype=np.int64)
+        if excl_u.size > 0:
+            allow_user[excl_u] = False
+    X_t = X_t[allow_user & (nnz >= 2) & (nnz <= 1500)]
     u_sc = 1.0 / np.sqrt(np.maximum(np.diff(X_t.indptr), 1).astype(np.float32))
     X_tn = sparse.diags(u_sc) @ X_t
 
@@ -825,6 +831,7 @@ def compute_external_rdlae_fease_matrix(
     audio_side_features: np.ndarray | None = None,
     exclude_track_ids: set[int] | None = None,
     exclude_artist_ids: set[int] | None = None,
+    exclude_user_ids: set[int] | None = None,
     ease_l2: float = 25.0,
     prop_alpha: float = 0.65,
     prop_beta: float | None = None,
@@ -884,7 +891,12 @@ def compute_external_rdlae_fease_matrix(
     X_t = sparse.csr_matrix((val_t, (row_t, col_t)), shape=(U_t, N), dtype=np.float32)
 
     nnz = np.diff(X_t.indptr)
-    X_t = X_t[(nnz >= 2) & (nnz <= 1500)]
+    allow_user = np.ones(U_t, dtype=bool)
+    if exclude_user_ids:
+        excl_u = np.fromiter((int(u) for u in exclude_user_ids if 0 <= int(u) < U_t), dtype=np.int64)
+        if excl_u.size > 0:
+            allow_user[excl_u] = False
+    X_t = X_t[allow_user & (nnz >= 2) & (nnz <= 1500)]
     u_sc = 1.0 / np.sqrt(np.maximum(np.diff(X_t.indptr), 1).astype(np.float32))
     X_tn = sparse.diags(u_sc) @ X_t
     item_pop = np.asarray(X_t.getnnz(axis=0), dtype=np.float64)
@@ -1136,6 +1148,7 @@ def build_external_rdlae_fease_cf_pairs_and_svd(
     audio_side_features: np.ndarray | None = None,
     exclude_track_ids: set[int] | None = None,
     exclude_artist_ids: set[int] | None = None,
+    exclude_user_ids: set[int] | None = None,
     ease_l2: float = 25.0,
     prop_alpha: float = 0.65,
     rdlae_xi: float = 0.45,
@@ -1160,11 +1173,13 @@ def build_external_rdlae_fease_cf_pairs_and_svd(
 
     excl_t = set(int(x) for x in (exclude_track_ids or ()))
     excl_a = set(int(x) for x in (exclude_artist_ids or ()))
+    excl_u = set(int(x) for x in (exclude_user_ids or ()))
     B_mat, allow_track, track_artist_id, meta = compute_external_rdlae_fease_matrix(
         ext_npz_path,
         audio_side_features=audio_side_features,
         exclude_track_ids=excl_t,
         exclude_artist_ids=excl_a,
+        exclude_user_ids=excl_u,
         ease_l2=ease_l2,
         prop_alpha=prop_alpha,
         rdlae_xi=rdlae_xi,
@@ -1286,7 +1301,7 @@ def build_external_rdlae_fease_cf_pairs_and_svd(
     return out_rdlae
 
 
-@lru_cache(maxsize=4)
+@lru_cache(maxsize=8)
 def _load_filtered_taste_csr(
     resolved_path: str,
     mtime_ns: int,
@@ -1297,6 +1312,7 @@ def _load_filtered_taste_csr(
     max_users: int,
     min_items: int,
     seed: int,
+    excl_users: frozenset[int] = frozenset(),
 ) -> sparse.csr_matrix:
     """Cached filtered external user-item CSR matrix for multi-view precision estimation."""
     del mtime_ns, file_size  # part of cache key only
@@ -1319,7 +1335,12 @@ def _load_filtered_taste_csr(
     val = np.log1p(t_cnt[keep].astype(np.float32))
     X = sparse.csr_matrix((val, (row, col)), shape=(U_t, n_items), dtype=np.float32)
     nnz = np.diff(X.indptr)
-    valid = np.where((nnz >= min_items) & (nnz <= 1500))[0]
+    allow_user = np.ones(U_t, dtype=bool)
+    if excl_users:
+        eu_arr = np.fromiter((int(u) for u in excl_users if 0 <= int(u) < U_t), dtype=np.int64)
+        if eu_arr.size > 0:
+            allow_user[eu_arr] = False
+    valid = np.where(allow_user & (nnz >= min_items) & (nnz <= 1500))[0]
     rng = np.random.default_rng(seed)
     if len(valid) > max_users:
         valid = rng.choice(valid, size=max_users, replace=False)
@@ -1332,6 +1353,7 @@ def fit_external_taste_precision(
     *,
     exclude_track_ids: set[int] | None = None,
     exclude_artist_ids: set[int] | None = None,
+    exclude_user_ids: set[int] | None = None,
     max_users: int = 25000,
     min_items: int = 4,
     eig_floor: float = 0.05,
@@ -1339,8 +1361,8 @@ def fit_external_taste_precision(
 ) -> np.ndarray:
     """Estimate Ledoit-Wolf shrunk cross-user taste precision `Sigma_taste^{-1}` for EB-Ridge.
 
-    Strictly strips `exclude_track_ids` (Regime 6) and `exclude_artist_ids` (strict 5-fold audit)
-    from external LB user histories BEFORE computing user taste vectors.
+    Strictly strips `exclude_track_ids` (Regime 6), `exclude_artist_ids` (strict 5-fold audit),
+    and `exclude_user_ids` (disjoint validation users, P0-8) BEFORE computing user taste vectors.
     """
     from sklearn.covariance import LedoitWolf
 
@@ -1349,6 +1371,7 @@ def fit_external_taste_precision(
     st = p.stat()
     excl_t = frozenset(int(x) for x in exclude_track_ids) if exclude_track_ids else frozenset()
     excl_a = frozenset(int(x) for x in exclude_artist_ids) if exclude_artist_ids else frozenset()
+    excl_u = frozenset(int(x) for x in exclude_user_ids) if exclude_user_ids else frozenset()
     X_valid = _load_filtered_taste_csr(
         str(p),
         st.st_mtime_ns,
@@ -1359,6 +1382,7 @@ def fit_external_taste_precision(
         int(max_users),
         int(min_items),
         int(seed),
+        excl_u,
     )
     if X_valid.shape[0] < max(32, D // 4):
         return np.eye(D, dtype=np.float32)
@@ -1384,6 +1408,7 @@ def fit_debiased_taste_precision(
     *,
     exclude_track_ids: set[int] | None = None,
     exclude_artist_ids: set[int] | None = None,
+    exclude_user_ids: set[int] | None = None,
     max_users: int = 25000,
     min_items: int = 4,
     ips_gamma: float = 0.45,
@@ -1409,6 +1434,7 @@ def fit_debiased_taste_precision(
     st = p.stat()
     excl_t = frozenset(int(x) for x in exclude_track_ids) if exclude_track_ids else frozenset()
     excl_a = frozenset(int(x) for x in exclude_artist_ids) if exclude_artist_ids else frozenset()
+    excl_u = frozenset(int(x) for x in exclude_user_ids) if exclude_user_ids else frozenset()
     X_valid = _load_filtered_taste_csr(
         str(p),
         st.st_mtime_ns,
@@ -1419,6 +1445,7 @@ def fit_debiased_taste_precision(
         int(max_users),
         int(min_items),
         int(seed),
+        excl_u,
     )
     if X_valid.shape[0] < max(32, D // 4):
         return np.eye(D, dtype=np.float32)

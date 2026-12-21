@@ -117,6 +117,19 @@ def compute_upper_seq_len(
     return max(1, min(t, int(round(t * (1.0 - dr)))))
 
 
+def compute_balanced_segment_quotas(t_keep: int, n_segments: int) -> tuple[int, ...]:
+    """Compute center-balanced per-segment token quotas summing to `t_keep` (Audit2 P0-5).
+
+    For `t_keep=128, n_segments=6`, returns `(21, 21, 22, 22, 21, 21)` so MXU-128 alignment
+    is preserved with 0.0% out-of-window tokens and 0.0% tail duplication.
+    """
+    k = int(n_segments)
+    tk = int(t_keep)
+    q, rem = divmod(tk, k)
+    start = (k - rem) // 2
+    return tuple(q + (1 if start <= s < start + rem else 0) for s in range(k))
+
+
 def sample_token_drop_indices(
     batch_size: int,
     seq_len: int,
@@ -129,10 +142,11 @@ def sample_token_drop_indices(
 ) -> torch.Tensor:
     """Sample AudioMAE-style random kept token indices `(B, T_keep)` in ascending time order.
 
-    If `n_segments` is provided and evenly divides both `seq_len` and `T_keep`, applies stratified
-    random dropping within each temporal window so downstream `K`-segment heads stay strictly
-    aligned to their temporal windows while preserving exact RoPE `pos_ids` across `[0, seq_len - 1]`.
-    If `align_to` (e.g. `128` for TPU MXU-128) is set, `T_keep` is snapped via `compute_upper_seq_len`.
+    If `n_segments` is provided and evenly divides `seq_len`, ALWAYS applies stratified random
+    dropping within each temporal window using `compute_balanced_segment_quotas(T_keep, K)`
+    (e.g. `[21, 21, 22, 22, 21, 21]` for `T_keep=128, K=6`) so downstream `K`-segment heads
+    stay 100% aligned to their temporal windows while preserving exact RoPE `pos_ids` and
+    MXU-128 alignment.
     """
     b = int(batch_size)
     t = int(seq_len)
@@ -151,15 +165,26 @@ def sample_token_drop_indices(
         mxu_align_tokens=int(align_to or 0),
     )
 
-    if k > 1 and (t % k == 0) and (t_keep % k == 0):
+    if k > 1 and (t % k == 0):
         w = t // k
-        w_keep = t_keep // k
-        noise = torch.rand(b, k, w, device=device, generator=generator)
-        local_idx = torch.topk(noise, k=w_keep, dim=-1, largest=False).indices
-        local_idx = torch.sort(local_idx, dim=-1).values  # (B, K, w_keep)
-        offsets = (torch.arange(k, device=device, dtype=torch.long) * w).view(1, k, 1)
-        pos_ids = (local_idx + offsets).reshape(b, k * w_keep)
-        return pos_ids
+        if t_keep % k == 0:
+            w_keep = t_keep // k
+            noise = torch.rand(b, k, w, device=device, generator=generator)
+            local_idx = torch.topk(noise, k=w_keep, dim=-1, largest=False).indices
+            local_idx = torch.sort(local_idx, dim=-1).values  # (B, K, w_keep)
+            offsets = (torch.arange(k, device=device, dtype=torch.long) * w).view(1, k, 1)
+            pos_ids = (local_idx + offsets).reshape(b, k * w_keep)
+            return pos_ids
+        # Audit2 P0-5: Balanced per-segment quotas (e.g. [21, 21, 22, 22, 21, 21] for 128/6)
+        quotas = compute_balanced_segment_quotas(t_keep, k)
+        if max(quotas) <= w and min(quotas) >= 1:
+            seg_parts: list[torch.Tensor] = []
+            for s_idx, qs in enumerate(quotas):
+                noise_s = torch.rand(b, w, device=device, generator=generator)
+                idx_s = torch.topk(noise_s, k=qs, dim=-1, largest=False).indices
+                idx_s = torch.sort(idx_s, dim=-1).values + (s_idx * w)
+                seg_parts.append(idx_s)
+            return torch.cat(seg_parts, dim=-1)
 
     noise = torch.rand(b, t, device=device, generator=generator)
     pos_ids = torch.topk(noise, k=t_keep, dim=-1, largest=False).indices

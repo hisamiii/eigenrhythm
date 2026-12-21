@@ -258,8 +258,13 @@ class MultiQueryStemCrossAttention(nn.Module):
         self.out_proj = nn.Linear(self.d_model, self.d_model)
         self.attn_drop = nn.Dropout(float(dropout))
 
-    def forward(self, h_seg: torch.Tensor) -> torch.Tensor:
-        """Cross-attend `(B, K, W, D)` -> `(B, n_queries, K, D)`."""
+    def forward(
+        self,
+        h_seg: torch.Tensor,
+        *,
+        seg_valid_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Cross-attend `(B, K, W, D)` -> `(B, n_queries, K, D)` with optional `(B, K, W)` key mask."""
         B, K, W, D = h_seg.shape
         H, Dh = self.n_heads, self.head_dim
         Q = self.n_queries
@@ -272,6 +277,8 @@ class MultiQueryStemCrossAttention(nn.Module):
             k = self.k_proj(kv).reshape(B, K, W, H, Dh).permute(0, 1, 3, 2, 4)
             v = self.v_proj(kv).reshape(B, K, W, H, Dh).permute(0, 1, 3, 2, 4)
             logits = torch.matmul(q * self.scale, k.transpose(-2, -1))  # (B, K, H, Q, W)
+            if seg_valid_mask is not None:
+                logits = logits.masked_fill(~seg_valid_mask[:, :, None, None, :], -1e4)
             w = self.attn_drop(torch.softmax(logits, dim=-1))
             out = torch.matmul(w, v)  # (B, K, H, Q, Dh)
         else:
@@ -296,6 +303,8 @@ class MultiQueryStemCrossAttention(nn.Module):
                 # 128-row padding waste (32x MXU waste on Q=4) and fuses cleanly in XLA/Inductor.
                 # Pre-scale q BEFORE matmul to prevent fp16 dot-product overflow.
                 logits = torch.matmul(q * self.scale, k.transpose(-2, -1))  # (B, K, H, Q, W)
+                if seg_valid_mask is not None:
+                    logits = logits.masked_fill(~seg_valid_mask[:, :, None, None, :], -1e4)
                 w = self.attn_drop(torch.softmax(logits, dim=-1, dtype=torch.float32).to(dtype=v.dtype))
                 out = torch.matmul(w, v)  # (B, K, H, Q, Dh)
             else:
@@ -303,7 +312,14 @@ class MultiQueryStemCrossAttention(nn.Module):
                 k_flat = k.reshape(B * K, H, W, Dh)
                 v_flat = v.reshape(B * K, H, W, Dh)
                 drop_p = float(self.attn_drop.p) if self.training else 0.0
-                out = F.scaled_dot_product_attention(q_exp, k_flat, v_flat, dropout_p=drop_p, is_causal=False)
+                attn_m = (
+                    seg_valid_mask.reshape(B * K, 1, 1, W)
+                    if seg_valid_mask is not None
+                    else None
+                )
+                out = F.scaled_dot_product_attention(
+                    q_exp, k_flat, v_flat, attn_mask=attn_m, dropout_p=drop_p, is_causal=False
+                )
                 out = out.reshape(B, K, H, Q, Dh)
         out = out.permute(0, 3, 1, 2, 4).reshape(B, Q, K, D)
         return self.out_proj(out)
@@ -1472,14 +1488,14 @@ class EncoderV2Base(nn.Module):
             )
             self.mert_ep_alf_proj: nn.Module | None = nn.Sequential(
                 RMSNorm(c.mert_dim),
-                nn.Linear(c.mert_dim, c.teacher_mert_dim),
+                nn.Linear(c.mert_dim, c.teacher_mert_dim, bias=False),
             )
             self.mert_teacher_groups_proj: MERTTeacherProjector | None = MERTTeacherProjector(
                 2 * c.d_model, n_groups=c.teacher_mert_groups, teacher_dim=c.teacher_mert_dim
             )
             self.clap2_mid_proj: nn.Module | None = nn.Sequential(
                 RMSNorm(c.clap2_dim),
-                nn.Linear(c.clap2_dim, c.teacher_clap2_mid_dim),
+                nn.Linear(c.clap2_dim, c.teacher_clap2_mid_dim, bias=False),
             )
         else:
             self.teacher_proj = None
@@ -1716,6 +1732,44 @@ class EncoderV2Base(nn.Module):
             T = T + pad_n
         return x.reshape(B, k, T // k, D)
 
+    def _segment_pack_with_mask(
+        self,
+        x: torch.Tensor,
+        k: int,
+        *,
+        active_pos_ids: torch.Tensor | None = None,
+        orig_seq_len: int | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """Pack `(B, T_cur, D)` into `(B, K, W_max, D)` with exact `active_pos_ids // seg_w == k` mask (Audit2 P0-5)."""
+        B, T_cur, D = x.shape
+        if active_pos_ids is None or orig_seq_len is None or (int(orig_seq_len) % k != 0) or (T_cur % k == 0):
+            return self._segment_reshape(x, k), None
+        from eigenrhythm.encoder_v2.backbone import compute_balanced_segment_quotas
+
+        quotas = compute_balanced_segment_quotas(T_cur, k)
+        w_max = max(quotas)
+        seg_slices: list[torch.Tensor] = []
+        mask_slices: list[torch.Tensor] = []
+        off = 0
+        for qs in quotas:
+            seg_x = x[:, off : off + qs, :]
+            if qs < w_max:
+                pad_n = w_max - qs
+                seg_x = torch.cat([seg_x, x.new_zeros((B, pad_n, D))], dim=1)
+                m_s = torch.cat(
+                    [
+                        torch.ones((B, qs), device=x.device, dtype=torch.bool),
+                        torch.zeros((B, pad_n), device=x.device, dtype=torch.bool),
+                    ],
+                    dim=1,
+                )
+            else:
+                m_s = torch.ones((B, qs), device=x.device, dtype=torch.bool)
+            seg_slices.append(seg_x)
+            mask_slices.append(m_s)
+            off += qs
+        return torch.stack(seg_slices, dim=1), torch.stack(mask_slices, dim=1)
+
     def _run_upper_stack(
         self,
         h: torch.Tensor,
@@ -1870,7 +1924,11 @@ class EncoderV2Base(nn.Module):
         upper_outs = self._run_upper_stack(h, cos_upper, sin_upper, upper_pos_ids)
         layer_outs.extend(upper_outs)
         return self._finish_acoustic_trunk_from_layers(
-            layer_outs, aux_stats, return_teacher=return_teacher
+            layer_outs,
+            aux_stats,
+            return_teacher=return_teacher,
+            active_pos_ids=active_pos_ids,
+            orig_seq_len=T_seq,
         )
 
     def _finish_acoustic_trunk_from_layers(
@@ -1879,6 +1937,8 @@ class EncoderV2Base(nn.Module):
         aux_stats: torch.Tensor,
         *,
         return_teacher: bool = False,
+        active_pos_ids: torch.Tensor | None = None,
+        orig_seq_len: int | None = None,
     ) -> tuple[dict[str, torch.Tensor], torch.Tensor, torch.Tensor]:
         c = self.cfg
         K = c.temporal_k
@@ -1975,15 +2035,21 @@ class EncoderV2Base(nn.Module):
             # so mix_db supervision stays honest without pushing loudness gradients into upper_0..upper_11.
             h_dyn = _select_head("dynamics", detach_trunk=bool(c.isolate_dynamics_trunk))
 
-        # 5. Multi-query / per-stem cross-attention readout
-        stream_h = self.stream_cross_attn(self._segment_reshape(h_stream, K))  # (B, 5, K, D)
+        # 5. Multi-query / per-stem cross-attention readout (exact segment mask under MXU-128 drop, Audit2 P0-5)
+        h_stream_seg, seg_vm = self._segment_pack_with_mask(
+            h_stream, K, active_pos_ids=active_pos_ids, orig_seq_len=orig_seq_len
+        )
+        stream_h = self.stream_cross_attn(h_stream_seg, seg_valid_mask=seg_vm)  # (B, 5, K, D)
         stream_raw = torch.stack([proj(stream_h[:, s]) for s, proj in enumerate(self.stream_projs)], dim=1)
         stream_compact = F.normalize(stream_raw, dim=-1)  # (B, 5, K, 256)
 
         aux_seg = self._segment_reshape(aux_stats, K).mean(dim=2)
         aux_global = torch.cat([aux_stats.mean(dim=1), aux_stats.amax(dim=1)], dim=-1)
 
-        gate_base = self.gate_cross_attn(self._segment_reshape(h_gate, K))
+        h_gate_seg, gate_vm = self._segment_pack_with_mask(
+            h_gate, K, active_pos_ids=active_pos_ids, orig_seq_len=orig_seq_len
+        )
+        gate_base = self.gate_cross_attn(h_gate_seg, seg_valid_mask=gate_vm)
         stems_gate_h = gate_base + self.stem_id_emb.to(dtype=gate_base.dtype).view(1, 4, 1, -1)
         aux_seg_rel = torch.cat(
             [aux_seg[:, :, 0:1] - aux_seg[:, :, 0:1].mean(dim=1, keepdim=True), aux_seg[:, :, 1:]],

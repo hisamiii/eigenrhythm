@@ -252,6 +252,7 @@ class Causal22kCSRBatchSampler:
         h_mask_full = raw["h_mask"].copy()
         h_mask = h_mask_full.copy()
         h_art = raw["h_art"].copy()
+        h_ts = raw["h_ts"]
         e_prefix = raw["e_prefix_len"]
         e_item = raw["e_item"]
         e_art = raw["e_art"]
@@ -273,6 +274,18 @@ class Causal22kCSRBatchSampler:
             if not h_mask[b].any():
                 h_mask[b, 0] = True
                 h_idx[b, 0] = int(self._pool[0])
+            # P0-6: Unconditionally re-anchor h_rec to last valid index <= plen - 1 (no future timestamp leak!)
+            valid_idx = np.flatnonzero(h_mask[b])
+            if valid_idx.size > 0:
+                last_v = int(valid_idx[-1])
+                ref_ts = float(h_ts[b, last_v])
+                h_rec[b, :] = np.where(
+                    h_mask[b],
+                    np.maximum(0.0, ref_ts - h_ts[b, :].astype(np.float32)),
+                    0.0,
+                )
+            else:
+                h_rec[b, :] = 0.0
 
         h_rel_age: np.ndarray | None = None
         h_prev_skip: np.ndarray | None = None
@@ -315,6 +328,7 @@ class Causal22kCSRBatchSampler:
                     prev_is_skip_proxy=torch.from_numpy(c_prev_sk),
                     is_skip_proxy=None,
                     causal_completion_v2=torch.from_numpy(c_comp),
+                    completion_is_proxy=True,
                 )
 
             # Anchor hist_engagement (strictly for encode_user_state / SkipVetoHead):
@@ -374,6 +388,7 @@ class Causal22kCSRBatchSampler:
                 recency_sec=torch.zeros((B, self.hist_len), dtype=torch.float32),
                 delta_prev_sec=torch.from_numpy(np.where(inv_full, 0.0, raw["h_dp"]).astype(np.float32)),
                 session_boundary=torch.from_numpy(np.where(inv_full, 0.0, raw["h_sb"]).astype(np.float32)),
+                completion_is_proxy=True,
             )
 
         def _make_hist_engagement() -> ImplicitEngagement:
@@ -389,6 +404,7 @@ class Causal22kCSRBatchSampler:
                     prev_is_skip_proxy=torch.from_numpy(h_prev_skip),
                     is_skip_proxy=torch.from_numpy(h_is_skip),
                     causal_completion_v2=torch.from_numpy(h_causal_comp),
+                    completion_is_proxy=True,
                 )
             return ImplicitEngagement(
                 completion_ratio=torch.from_numpy(h_comp),
@@ -396,6 +412,7 @@ class Causal22kCSRBatchSampler:
                 recency_sec=torch.from_numpy(h_rec),
                 delta_prev_sec=torch.from_numpy(h_dp),
                 session_boundary=torch.from_numpy(h_sb),
+                completion_is_proxy=True,
             )
 
         extra_causal: dict[str, Any] = {}
@@ -404,11 +421,8 @@ class Causal22kCSRBatchSampler:
             c_item = raw["c_item"].copy()
             c_art = raw["c_art"].copy()
             c_valid = raw["c_valid"].copy()
-            # Restrict causal targets strictly to tracks ALREADY inside h_idx[b, :hist_l]
-            # (guarantees ZERO extra audio encoder FLOPs!).
+            # P0-2: Keep valid causal targets including t = L - 1 (packed via extra_item_idx into Z_leaf).
             for b in range(B):
-                vis_items = h_idx[b, h_mask_full[b]]
-                vis_set = {int(x) for x in vis_items.tolist()}
                 for k_i in range(c_valid.shape[1]):
                     if not c_valid[b, k_i]:
                         continue
@@ -416,7 +430,8 @@ class Causal22kCSRBatchSampler:
                     if t_prev < 0 or t_prev >= self.hist_len or not h_mask_full[b, t_prev]:
                         c_valid[b, k_i] = False
                         continue
-                    if int(c_item[b, k_i]) not in vis_set:
+                    it_k = int(c_item[b, k_i])
+                    if it_k < 0 or it_k >= self.ds.n_catalog:
                         c_valid[b, k_i] = False
                         continue
             extra_causal = {
@@ -602,6 +617,7 @@ def run_mfu_preflight_gate(
     n_ms = max(1, int(measure_steps))
     n_tot = n_wu + n_ms
     timings: list[dict[str, float]] = []
+    u_effs: list[int] = []
     if prefetch_fn is not None:
         pf_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="gc_gate_pf")
         try:
@@ -618,9 +634,11 @@ def run_mfu_preflight_gate(
                     return_metrics=True,
                     check_finite=True,
                     sync_timings=True,
+                    force_unfrozen_encoder=True,
                 )
                 if gi >= n_wu:
                     timings.append(m["stage_timings_ms"])
+                    u_effs.append(int(m.get("u_effective", trainer.cfg.u_static)))
         finally:
             pf_pool.shutdown(wait=True)
     else:
@@ -632,6 +650,7 @@ def run_mfu_preflight_gate(
                 return_metrics=True,
                 check_finite=True,
                 sync_timings=True,
+                force_unfrozen_encoder=True,
             )
         for _ in range(n_ms):
             b = next_batch_fn()
@@ -641,8 +660,23 @@ def run_mfu_preflight_gate(
                 return_metrics=True,
                 check_finite=True,
                 sync_timings=True,
+                force_unfrozen_encoder=True,
             )
             timings.append(m["stage_timings_ms"])
+            u_effs.append(int(m.get("u_effective", trainer.cfg.u_static)))
+
+    # P0-3: Compute preflight FLOPs & MFU against actual executed u_eff (not inflated u_static).
+    u_eff_mean = max(1, int(round(sum(u_effs) / max(len(u_effs), 1))))
+    flops_bd = trainer.estimate_step_flops_breakdown(
+        batch_size=int(batch_size),
+        hist_len=int(hist_len),
+        n_candidates=int(n_candidates),
+        seq_len=seq_len,
+        u_static_override=u_eff_mean,
+    )
+    est_flops = float(flops_bd["total_hw_flops"])
+    model_flops = float(flops_bd["model_flops"])
+    legacy_flops = float(flops_bd["legacy_step_flops"])
 
     avg = {
         k: round(sum(t[k] for t in timings) / len(timings), 3)
@@ -720,6 +754,65 @@ def run_mfu_preflight_gate(
         rep["total_vram_gib"],
     )
     return rep
+
+
+def restore_cotrain_resume_state(
+    trainer: GradCacheCoTrainer,
+    resume_dir: str | Path,
+    *,
+    tag: str | None = None,
+) -> int:
+    """Restore encoder/taste weights, optimizers, schedulers, EMAs, global_step, and MoCo queue."""
+    rdir = Path(resume_dir)
+    if not rdir.is_dir():
+        raise FileNotFoundError(f"--resume-from directory does not exist: {rdir}")
+    tags = [tag] if tag is not None else ["latest", "best"]
+    enc_path: Path | None = None
+    taste_path: Path | None = None
+    for tg in tags:
+        ep = rdir / f"encoder_cotrain_{tg}.pt"
+        tp = rdir / f"tastexfmr_cotrain_{tg}.pt"
+        if ep.is_file() and tp.is_file():
+            enc_path, taste_path = ep, tp
+            break
+    if enc_path is None or taste_path is None:
+        raise FileNotFoundError(
+            f"--resume-from {rdir} missing encoder_cotrain_{{latest,best}}.pt and tastexfmr_cotrain_{{latest,best}}.pt"
+        )
+
+    enc_ckpt = torch.load(enc_path, map_location="cpu", weights_only=False)
+    taste_ckpt = torch.load(taste_path, map_location="cpu", weights_only=False)
+
+    raw_enc = getattr(trainer.audio_encoder, "_orig_mod", trainer.audio_encoder)
+    raw_taste = getattr(trainer.taste_model, "_orig_mod", trainer.taste_model)
+    if isinstance(enc_ckpt.get("model_state"), dict):
+        raw_enc.load_state_dict(enc_ckpt["model_state"], strict=True)
+    if isinstance(taste_ckpt.get("model_state"), dict):
+        raw_taste.load_state_dict(taste_ckpt["model_state"], strict=True)
+
+    if trainer.enc_optimizer is not None and enc_ckpt.get("optimizer_state") is not None:
+        trainer.enc_optimizer.load_state_dict(enc_ckpt["optimizer_state"])
+    if trainer.taste_optimizer is not None and taste_ckpt.get("optimizer_state") is not None:
+        trainer.taste_optimizer.load_state_dict(taste_ckpt["optimizer_state"])
+    if trainer.enc_scheduler is not None and enc_ckpt.get("scheduler_state") is not None:
+        trainer.enc_scheduler.load_state_dict(enc_ckpt["scheduler_state"])
+    if trainer.taste_scheduler is not None and taste_ckpt.get("scheduler_state") is not None:
+        trainer.taste_scheduler.load_state_dict(taste_ckpt["scheduler_state"])
+
+    if trainer.enc_ema is not None and isinstance(enc_ckpt.get("ema_state"), dict):
+        trainer.enc_ema.load_state_dict(enc_ckpt["ema_state"])
+    if trainer.taste_ema is not None and isinstance(taste_ckpt.get("ema_state"), dict):
+        trainer.taste_ema.load_state_dict(taste_ckpt["ema_state"])
+
+    resumed_step = int(enc_ckpt.get("step", taste_ckpt.get("step", 0)))
+    trainer.global_step = resumed_step
+
+    enc_extra = enc_ckpt.get("extra") if isinstance(enc_ckpt.get("extra"), dict) else {}
+    taste_extra = taste_ckpt.get("extra") if isinstance(taste_ckpt.get("extra"), dict) else {}
+    moco_state = enc_extra.get("moco_queue_state") or taste_extra.get("moco_queue_state")
+    if moco_state is not None:
+        trainer.load_moco_queue_state(moco_state)
+    return resumed_step
 
 
 @dataclass
@@ -823,6 +916,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         type=str,
         required=True,
         help="Output directory for encoder_cotrain_best.pt, tastexfmr_cotrain_best.pt, and summary JSON.",
+    )
+    p.add_argument(
+        "--resume-from",
+        type=str,
+        default=None,
+        help="Optional checkpoint directory containing encoder_cotrain_latest.pt + tastexfmr_cotrain_latest.pt to resume optimizer, scheduler, EMA, step, and MoCo queue.",
     )
 
     # Optional catalog alignment & frozen reference
@@ -1402,6 +1501,8 @@ def run_cotrain(args: argparse.Namespace) -> dict[str, Any]:
                     b["cand_item_idx"],
                     hist_mask=pack_hist_mask_pf,
                     cand_valid_mask=b.get("cand_valid_mask"),
+                    extra_item_idx=b.get("causal_item_idx"),
+                    extra_valid_mask=b.get("causal_valid_mask"),
                 )
                 u_eff_pf = resolve_effective_u_cap(
                     n_uniq_pf,
@@ -1418,6 +1519,8 @@ def run_cotrain(args: argparse.Namespace) -> dict[str, Any]:
                 hist_mask=pack_hist_mask_pf,
                 cand_valid_mask=b.get("cand_valid_mask"),
                 pos_mask=b.get("pos_mask"),
+                extra_item_idx=b.get("causal_item_idx"),
+                extra_valid_mask=b.get("causal_valid_mask"),
                 overflow_policy=cotrain_cfg.overflow_policy,
             )
             fut = frontend_store.submit_read_batch(packed.unique_track_ids)
@@ -1501,6 +1604,23 @@ def run_cotrain(args: argparse.Namespace) -> dict[str, Any]:
         if total_steps <= 0:
             raise ValueError(f"--steps must be > 0 when not running --preflight-only, got {total_steps}")
 
+        start_step = 0
+        if getattr(args, "resume_from", None):
+            start_step = restore_cotrain_resume_state(trainer, Path(args.resume_from))
+            log.info("Resumed co-training state from %s at global_step=%d", args.resume_from, start_step)
+
+        c_live_est = (
+            int(args.batch_size) + int(args.n_shared_negs)
+            if bool(args.shared_cand_pool)
+            else max(1, int(args.n_candidates))
+        )
+        moco_fill_steps = (
+            math.ceil(int(cotrain_cfg.moco_neg_k) / max(1, c_live_est))
+            if int(cotrain_cfg.moco_neg_k) > 0
+            else 0
+        )
+        best_min_step = max(int(cotrain_cfg.freeze_encoder_steps), moco_fill_steps)
+
         best_loss = math.inf
         best_step = -1
         best_pushed_step = -1
@@ -1535,16 +1655,17 @@ def run_cotrain(args: argparse.Namespace) -> dict[str, Any]:
 
         prefetch_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="gc_prefetch")
         try:
-            next_fut: Future[Any] = prefetch_pool.submit(
-                _prefetch_one, _next_batch(), 0
-            )
-            for step_idx in range(1, total_steps + 1):
+            if start_step < total_steps:
+                next_fut: Future[Any] = prefetch_pool.submit(
+                    _prefetch_one, _next_batch(), start_step
+                )
+            for step_idx in range(start_step + 1, total_steps + 1):
                 batch, packed_pf, uf_pf, us_pf, ua_pf, pair_pf = next_fut.result()
                 if step_idx < total_steps:
                     next_fut = prefetch_pool.submit(_prefetch_one, _next_batch(), step_idx)
 
                 is_log = (
-                    step_idx == 1
+                    step_idx == start_step + 1
                     or (log_every > 0 and step_idx % log_every == 0)
                     or step_idx == total_steps
                 )
@@ -1581,9 +1702,16 @@ def run_cotrain(args: argparse.Namespace) -> dict[str, Any]:
                     finite_accum_steps = 0
                 history.append(m)
 
-                if m["loss_total"] < best_loss:
+                # P0-4: Never lock `best` onto step_idx=1 before encoder unfreezes and MoCo queue fills!
+                can_update_best = (step_idx > best_min_step) or (step_idx == total_steps and best_step < 0)
+                if can_update_best and m["loss_total"] < best_loss:
                     best_loss = float(m["loss_total"])
                     best_step = step_idx
+                    ckpt_extra = {
+                        "cotrain_cfg": cotrain_cfg.to_dict(),
+                        "last_metrics": m,
+                        "moco_queue_state": trainer.get_moco_queue_state(),
+                    }
                     best_paths = save_cotrain_checkpoints(
                         out_dir,
                         audio_encoder=trainer.audio_encoder,
@@ -1596,13 +1724,18 @@ def run_cotrain(args: argparse.Namespace) -> dict[str, Any]:
                         taste_ema=trainer.taste_ema,
                         step=step_idx,
                         tag="best",
-                        extra={"cotrain_cfg": cotrain_cfg.to_dict(), "last_metrics": m},
+                        extra=ckpt_extra,
                     )
                     if is_ckpt or step_idx == total_steps:
                         _maybe_push_hf(best_paths)
                         best_pushed_step = step_idx
 
                 if is_ckpt:
+                    ckpt_extra = {
+                        "cotrain_cfg": cotrain_cfg.to_dict(),
+                        "last_metrics": m,
+                        "moco_queue_state": trainer.get_moco_queue_state(),
+                    }
                     latest_paths = save_cotrain_checkpoints(
                         out_dir,
                         audio_encoder=trainer.audio_encoder,
@@ -1615,7 +1748,7 @@ def run_cotrain(args: argparse.Namespace) -> dict[str, Any]:
                         taste_ema=trainer.taste_ema,
                         step=step_idx,
                         tag="latest",
-                        extra={"cotrain_cfg": cotrain_cfg.to_dict(), "last_metrics": m},
+                        extra=ckpt_extra,
                     )
                     _maybe_push_hf(latest_paths)
 
@@ -1674,7 +1807,11 @@ def run_cotrain(args: argparse.Namespace) -> dict[str, Any]:
                 taste_ema=trainer.taste_ema,
                 step=total_steps,
                 tag="latest",
-                extra={"cotrain_cfg": cotrain_cfg.to_dict(), "last_metrics": history[-1]},
+                extra={
+                    "cotrain_cfg": cotrain_cfg.to_dict(),
+                    "last_metrics": history[-1] if history else {},
+                    "moco_queue_state": trainer.get_moco_queue_state(),
+                },
             )
             _maybe_push_hf(latest_paths)
         wall_s = max(time.perf_counter() - t_start, 1e-6)
