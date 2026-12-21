@@ -497,7 +497,9 @@ def build_audio_clean_mask(
 
     # Deterministic order by track_id for deduplication
     rows_sorted = sorted(rows, key=lambda r: (str(r.get("track_id", "")), -int(r.get("opus_bytes", 0))))
-    seen_meta_key: dict[tuple[str, str, str, int], str] = {}
+    seen_meta_key: dict[tuple[str, str, int], str] = {}
+    seen_audio_hash: dict[str, str] = {}
+    seen_audio_fp: dict[str, str] = {}
 
     reason_counts: Counter[str] = Counter()
     source_stats: dict[str, dict[str, int]] = defaultdict(lambda: {"total": 0, "kept": 0, "dropped": 0})
@@ -513,7 +515,6 @@ def build_audio_clean_mask(
         ob = int(r.get("opus_bytes", 0))
         na = str(r.get("norm_artist", "")).strip()
         nt = str(r.get("norm_title", "")).strip()
-        norm_album = str(r.get("norm_album", "")).strip()
         orig_dur = dur
         source_stats[src]["total"] += 1
 
@@ -528,8 +529,6 @@ def build_audio_clean_mask(
             tid6 = tid.split(":")[1]
             fm = fma_meta.get(tid6, {})
             gset: set[str] = fm.get("genres", set())
-            if fm.get("norm_album"):
-                norm_album = str(fm["norm_album"])
             if float(fm.get("orig_duration_s", 0.0)) > 0.0:
                 orig_dur = float(fm["orig_duration_s"])
             # Musical-genre rescue: ONLY drop if ALL assigned genres are non-music!
@@ -562,22 +561,35 @@ def build_audio_clean_mask(
                 if dr not in reasons:
                     reasons.append(dr)
 
-        # Metadata + album + duration dedup (30s-cap-safe: never collapse distinct albums on capped 30s clips)
-        if not reasons and cfg.dedup_metadata_duration and na and nt:
-            if len(nt) > 2 and nt not in GENERIC_PLACEHOLDER_TITLES:
-                if dur >= 29.9:
-                    if norm_album or src.startswith("mtg_jamendo"):
-                        mkey = (na, nt, norm_album, int(round(orig_dur)))
-                        if mkey in seen_meta_key:
-                            reasons.append("near_duplicate_meta_duration")
-                        else:
-                            seen_meta_key[mkey] = stem
+        # Audit #6 P0-5: exact raw-bytes SHA-256 + spectral fingerprint dedup (excluding "0"*16 sentinel)
+        if not reasons:
+            ahash = str(
+                r.get("audio_sha256") or r.get("content_sha256") or r.get("sha256") or ""
+            ).strip().lower()
+            if ahash:
+                if ahash in seen_audio_hash:
+                    reasons.append("exact_duplicate_audio_sha256")
                 else:
-                    mkey = (na, nt, norm_album, int(round(dur * 2.0)))
-                    if mkey in seen_meta_key:
-                        reasons.append("near_duplicate_meta_duration")
-                    else:
-                        seen_meta_key[mkey] = stem
+                    seen_audio_hash[ahash] = stem
+        if not reasons:
+            afp = str(r.get("audio_fingerprint") or r.get("fingerprint") or "").strip().lower()
+            if afp and afp != ("0" * 16) and len(afp) >= 8:
+                if afp in seen_audio_fp:
+                    reasons.append("duplicate_audio_fingerprint")
+                else:
+                    seen_audio_fp[afp] = stem
+
+        # Metadata + duration dedup (Audit #6 P0-5: include short 1-2 char titles and dedup across albums)
+        if not reasons and cfg.dedup_metadata_duration and na and nt:
+            if len(nt) >= 1 and nt not in GENERIC_PLACEHOLDER_TITLES:
+                if dur >= 29.9 and orig_dur > 0.0:
+                    mkey = (na, nt, int(round(orig_dur)))
+                else:
+                    mkey = (na, nt, int(round(dur * 2.0)))
+                if mkey in seen_meta_key:
+                    reasons.append("near_duplicate_meta_duration")
+                else:
+                    seen_meta_key[mkey] = stem
 
         if reasons:
             drop_reasons_by_stem[stem] = reasons

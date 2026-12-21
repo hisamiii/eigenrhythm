@@ -300,11 +300,29 @@ def build_wave3_blocklist(data_dir: Path, out_path: Path) -> dict[str, Any]:
             }
         )
         p6_tracks_by_tid: dict[int, dict[str, Any]] = {}
+        p6_all_artists: set[str] = set()
+        p6_all_artist_titles: set[str] = set()
+        p6_all_art_mbids: set[str] = set()
+        p6_all_rec_mbids: set[str] = set()
         for r in con_p6.execute(
-            "SELECT track_id, norm_artist, norm_title, artist, title, recording_mbid, artist_mbid "
-            "FROM catalog_tracks WHERE chunk_status='ok'"
+            "SELECT track_id, norm_artist, norm_title, artist, title, recording_mbid, artist_mbid, chunk_status "
+            "FROM catalog_tracks"
         ):
-            p6_tracks_by_tid[int(r["track_id"])] = dict(r)
+            rec = dict(r)
+            if str(rec.get("chunk_status") or "") == "ok":
+                p6_tracks_by_tid[int(rec["track_id"])] = rec
+            na_all = norm_artist(str(rec.get("artist") or rec.get("norm_artist") or ""))
+            nt_all = norm_title(str(rec.get("title") or rec.get("norm_title") or ""))
+            if na_all:
+                p6_all_artists.add(na_all)
+            if na_all and nt_all:
+                p6_all_artist_titles.add(f"{na_all}|||{nt_all}")
+            amb_all = (rec.get("artist_mbid") or "").strip().lower()
+            rmb_all = (rec.get("recording_mbid") or "").strip().lower()
+            if amb_all:
+                p6_all_art_mbids.add(amb_all)
+            if rmb_all:
+                p6_all_rec_mbids.add(rmb_all)
     finally:
         con_p6.close()
 
@@ -411,12 +429,20 @@ def build_wave3_blocklist(data_dir: Path, out_path: Path) -> dict[str, Any]:
         )
         library_db_included = True
 
-    # Combined audio-distillation blocklist (strict union of ug1k catalog + p6 held_r6 + personal library.db)
-    audio_blocked_artists = sorted(ug1k_artists | r6_artists | lib_artists)
-    audio_blocked_artist_titles = sorted(ug1k_artist_titles | r6_artist_titles | lib_artist_titles)
-    audio_blocked_art_mbids = sorted(ug1k_art_mbids | r6_art_mbids | lib_art_mbids)
-    audio_blocked_rec_mbids = sorted(ug1k_rec_mbids | r6_rec_mbids | lib_rec_mbids)
+    # Combined audio-distillation blocklist (Audit #6 P0-4: strict union of ALL bench_p6 catalog
+    # artists/tracks/MBIDs + ug1k catalog + p6 held_r6 + personal library.db)
+    audio_blocked_artists = sorted(p6_all_artists | ug1k_artists | r6_artists | lib_artists)
+    audio_blocked_artist_titles = sorted(
+        p6_all_artist_titles | ug1k_artist_titles | r6_artist_titles | lib_artist_titles
+    )
+    audio_blocked_art_mbids = sorted(p6_all_art_mbids | ug1k_art_mbids | r6_art_mbids | lib_art_mbids)
+    audio_blocked_rec_mbids = sorted(p6_all_rec_mbids | ug1k_rec_mbids | r6_rec_mbids | lib_rec_mbids)
     lb_blocked_usernames = sorted(set(p6_corpus_users) | set(ug1k_eval_users))
+
+    # Fail-closed coverage assertions against both bench_p6 and ug1k full catalogs
+    blocked_art_set = set(audio_blocked_artists)
+    assert p6_all_artists.issubset(blocked_art_set), "FAIL-CLOSED: bench_p6 catalog artist missing from blocklist"
+    assert ug1k_artists.issubset(blocked_art_set), "FAIL-CLOSED: ug1k catalog artist missing from blocklist"
 
     payload: dict[str, Any] = {
         "schema_version": "wave3_blocklist_v2",
@@ -430,6 +456,8 @@ def build_wave3_blocklist(data_dir: Path, out_path: Path) -> dict[str, Any]:
             "lb_blocked_usernames_union": len(lb_blocked_usernames),
             "p6_held_r6_tracks": len(held_r6_indices),
             "p6_held_r6_artist_titles": len(r6_artist_titles),
+            "p6_all_catalog_artists": len(p6_all_artists),
+            "p6_all_catalog_artist_titles": len(p6_all_artist_titles),
             "p6_held_r6_artists": len(r6_artists),
             "ug1k_catalog_artists": len(ug1k_artists),
             "ug1k_catalog_artist_titles": len(ug1k_artist_titles),

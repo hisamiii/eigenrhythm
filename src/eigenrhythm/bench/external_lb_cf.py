@@ -40,6 +40,125 @@ LB_INCREMENTAL_BASE = "https://data.metabrainz.org/pub/musicbrainz/listenbrainz/
 LB_FULLEXPORT_BASE = "https://data.metabrainz.org/pub/musicbrainz/listenbrainz/fullexport/"
 
 
+def _positive_symmetric_spectral_embedding(
+    mat: np.ndarray | sparse.spmatrix,
+    *,
+    svd_dim: int,
+    mask: np.ndarray,
+    seed: int = 7,
+    device: str | None = None,
+    oversample_factor: float = 1.6,
+) -> np.ndarray:
+    """Compute strictly positive-eigenvalue spectral embeddings for a symmetric (possibly indefinite) matrix.
+
+    Audit #6 P0-1: Zero-diagonal / cross-artist-zeroed RDLAE, EASE, and PPMI matrices are strongly
+    indefinite (`tr == 0`). Unsigned SVD (`U * sqrt(S)`) flips negative eigenvalues `-|lam| -> +|lam|`,
+    turning repelled pairs into attraction targets. This helper retains ONLY strictly positive
+    eigenpairs (`eigval > 1e-8` and `(U * V).sum(0) > 0.99` on SVD paths).
+    """
+    N = int(mat.shape[0])
+    svd_dim = int(svd_dim)
+    svd_target = np.zeros((N, svd_dim), dtype=np.float32)
+    mask_b = np.asarray(mask, dtype=bool)
+    n_active = int(mask_b.sum())
+    if n_active <= 2 or svd_dim <= 0:
+        return svd_target
+
+    k_eff = min(svd_dim, n_active - 1)
+    emb_s = np.zeros((N, 0), dtype=np.float32)
+
+    if sparse.issparse(mat):
+        from scipy.sparse.linalg import eigsh, svds
+
+        mat_csr = mat.tocsr().astype(np.float64, copy=False)
+        # Symmetrize defensively
+        mat_sym = 0.5 * (mat_csr + mat_csr.T)
+        if N <= 512:
+            evals, evecs = np.linalg.eigh(mat_sym.toarray())
+            order = np.argsort(evals)[::-1]
+            evals = evals[order]
+            evecs = evecs[:, order]
+            pos = evals > 1e-8
+            evals_p = evals[pos][:k_eff]
+            evecs_p = evecs[:, pos][:, :k_eff]
+            if len(evals_p) > 0:
+                emb_s = (evecs_p * np.sqrt(evals_p)[None, :]).astype(np.float32)
+        else:
+            k_eig = min(k_eff, N - 2)
+            v0 = np.random.default_rng(seed).standard_normal(N)
+            try:
+                evals, evecs = eigsh(mat_sym, k=k_eig, which="LA", v0=v0)
+                order = np.argsort(evals)[::-1]
+                evals = evals[order]
+                evecs = evecs[:, order]
+                pos = evals > 1e-8
+                evals_p = evals[pos][:k_eff]
+                evecs_p = evecs[:, pos][:, :k_eff]
+                if len(evals_p) > 0:
+                    emb_s = (evecs_p * np.sqrt(evals_p)[None, :]).astype(np.float32)
+            except Exception:  # noqa: BLE001
+                q_over = min(N - 2, max(k_eff + 8, int(round(float(oversample_factor) * k_eff))))
+                u_s, s_s, vt_s = svds(mat_sym, k=q_over, random_state=seed)
+                align = np.sum(u_s * vt_s.T, axis=0)
+                rq = s_s * align
+                pos = (align > 0.99) & (rq > 1e-8)
+                pos_idx = np.flatnonzero(pos)
+                if len(pos_idx) > 0:
+                    order = pos_idx[np.argsort(rq[pos_idx])[::-1][:k_eff]]
+                    assert float(np.min(align[order])) > 0.99, "non-positive eigenpair retained"
+                    emb_s = (u_s[:, order] * np.sqrt(rq[order])[None, :]).astype(np.float32)
+    else:
+        import torch
+
+        B_arr = np.asarray(mat, dtype=np.float32)
+        if N <= 512:
+            B_sym = 0.5 * (B_arr + B_arr.T)
+            evals, evecs = np.linalg.eigh(B_sym.astype(np.float64))
+            order = np.argsort(evals)[::-1]
+            evals = evals[order]
+            evecs = evecs[:, order]
+            pos = evals > 1e-8
+            evals_p = evals[pos][:k_eff]
+            evecs_p = evecs[:, pos][:, :k_eff]
+            if len(evals_p) > 0:
+                emb_s = (evecs_p * np.sqrt(evals_p)[None, :]).astype(np.float32)
+        else:
+            dev_s = torch.device(device) if device is not None else torch.device("cpu")
+            use_gpu_svd = (
+                dev_s.type == "cuda"
+                and torch.cuda.is_available()
+                and N >= 1024
+                and (N * N * 4 <= 2 * 1024**3)
+            )
+            q_over = min(N - 1, max(k_eff + 16, int(round(float(oversample_factor) * k_eff))))
+            torch.manual_seed(seed)
+            if use_gpu_svd:
+                torch.cuda.manual_seed_all(seed)
+                B_t = torch.from_numpy(B_arr).to(dev_s)
+            else:
+                B_t = torch.from_numpy(B_arr)
+            U_s, S_s, V_s = torch.svd_lowrank(B_t, q=q_over, niter=4)
+            align = (U_s * V_s).sum(dim=0)
+            rq = S_s * align
+            pos_idx = torch.nonzero((align > 0.99) & (rq > 1e-8), as_tuple=False).reshape(-1)
+            if pos_idx.numel() > 0:
+                order = torch.argsort(rq[pos_idx], descending=True)[:k_eff]
+                keep = pos_idx[order]
+                assert float(align[keep].min().item()) > 0.99, "non-positive eigenpair retained"
+                emb_t = U_s[:, keep] * torch.sqrt(rq[keep]).unsqueeze(0)
+                emb_s = emb_t.cpu().numpy().astype(np.float32)
+            if use_gpu_svd:
+                del B_t, U_s, S_s, V_s
+
+    k_got = int(emb_s.shape[1])
+    if k_got > 0:
+        emb_s[~mask_b] = 0.0
+        norms = np.linalg.norm(emb_s, axis=1, keepdims=True)
+        emb_s = np.where(norms > 1e-6, emb_s / np.maximum(norms, 1e-8), 0.0)
+        svd_target[:, :k_got] = emb_s.astype(np.float32)
+    return svd_target
+
+
 def discover_latest_fullexport_listens_url() -> str | None:
     """Discover the latest full ListenBrainz listens `.tar.zst` dump URL."""
     html = urllib.request.urlopen(LB_FULLEXPORT_BASE, timeout=30).read().decode("utf-8", errors="replace")
@@ -504,7 +623,10 @@ def build_external_cf_pairs_and_svd(
     X_t_bin = X_t.copy()
     X_t_bin.data[:] = 1.0
     C_bin = (X_t_bin.T @ X_t_bin).tocsr()
-    raw_co = np.asarray(C_bin[r_t, c_t]).ravel()
+    if len(r_t) > 0:
+        raw_co = np.asarray(C_bin[r_t, c_t]).ravel()
+    else:
+        raw_co = np.empty(0, dtype=np.float64)
     ok_co = raw_co >= float(min_track_cooccur)
     r_t, c_t, v_t, raw_co = r_t[ok_co], c_t[ok_co], v_t[ok_co], raw_co[ok_co]
 
@@ -546,11 +668,31 @@ def build_external_cf_pairs_and_svd(
             if aid not in art_to_allowed_tracks:
                 allow_art[aid] = False
 
-        keep_a = allow_art[a_idx]
-        row_a = np.repeat(np.arange(U_a, dtype=np.int32), np.diff(a_ptr))[keep_a]
-        col_a = a_idx[keep_a]
-        val_a = np.log1p(a_cnt[keep_a].astype(np.float32))
-        X_a = sparse.csr_matrix((val_a, (row_a, col_a)), shape=(U_a, A), dtype=np.float32)
+        # Audit #6 P0-10: When `exclude_track_ids` is set, rebuild artist-level plays strictly from
+        # non-excluded tracks (`X_t`) so excluded R6 tracks belonging to multi-track artists NEVER
+        # leak through pre-aggregated `a_idx`/`a_cnt` into `X_a` or `M_ppmi`.
+        if excl_t:
+            # Map non-excluded track CSR `X_t` -> user-artist CSR `X_a`
+            t_art_valid = (track_artist_id >= 0) & (track_artist_id < A) & allow_track
+            t_rows = np.flatnonzero(t_art_valid)
+            t_to_a = sparse.csr_matrix(
+                (np.ones(len(t_rows), dtype=np.float32), (t_rows, track_artist_id[t_rows])),
+                shape=(N, A),
+                dtype=np.float32,
+            )
+            X_a_raw = (X_t @ t_to_a).tocsr()
+            if excl_a:
+                X_a_raw = X_a_raw @ sparse.diags(allow_art.astype(np.float32))
+            X_a = X_a_raw.tocsr()
+            X_a.eliminate_zeros()
+        else:
+            valid_a_idx = (a_idx >= 0) & (a_idx < A)
+            keep_a = np.zeros(len(a_idx), dtype=bool)
+            keep_a[valid_a_idx] = allow_art[a_idx[valid_a_idx]]
+            row_a = np.repeat(np.arange(U_a, dtype=np.int32), np.diff(a_ptr))[keep_a]
+            col_a = a_idx[keep_a]
+            val_a = np.log1p(a_cnt[keep_a].astype(np.float32))
+            X_a = sparse.csr_matrix((val_a, (row_a, col_a)), shape=(U_a, A), dtype=np.float32)
         ua_nnz = np.diff(X_a.indptr)
         X_a = X_a[(ua_nnz >= 2) & (ua_nnz <= 800)]
         ua_scale = 1.0 / np.sqrt(np.maximum(np.diff(X_a.indptr), 1).astype(np.float32))
@@ -565,7 +707,10 @@ def build_external_cf_pairs_and_svd(
 
         m_a = C_a.row < C_a.col
         ra, ca, va = C_a.row[m_a], C_a.col[m_a], C_a.data[m_a]
-        raw_coa = np.asarray(C_a_bin[ra, ca]).ravel()
+        if len(ra) > 0:
+            raw_coa = np.asarray(C_a_bin[ra, ca]).ravel()
+        else:
+            raw_coa = np.empty(0, dtype=np.float64)
         ok_a = raw_coa >= float(min_artist_cooccur)
         ra, ca, va, raw_coa = ra[ok_a], ca[ok_a], va[ok_a], raw_coa[ok_a]
 
@@ -616,27 +761,21 @@ def build_external_cf_pairs_and_svd(
             assert set(int(track_artist_id[x]) for x in flat_p).isdisjoint(excl_a), "LEAKAGE: excluded artist in CF pairs!"
         assert np.all(track_artist_id[pairs[:, 0]] != track_artist_id[pairs[:, 1]]), "same-artist pair found!"
 
-    # Compute normalized spectral SVD targets (N, svd_dim) strictly over active allowed tracks!
+    # Compute normalized positive-eigenvalue spectral targets (N, svd_dim) strictly over active allowed tracks!
     row_deg = np.asarray(M_ppmi.sum(axis=1)).ravel()
     svd_mask = (row_deg > 1e-6) & allow_track
     svd_target = np.zeros((N, svd_dim), dtype=np.float32)
-    if svd_mask.sum() > svd_dim + 16:
+    if svd_mask.sum() > 8:
         inv_sqrt = np.where(row_deg > 1e-6, 1.0 / np.sqrt(np.maximum(row_deg, 1e-6)), 0.0).astype(np.float32)
         D_inv = sparse.diags(inv_sqrt)
         M_norm = (D_inv @ M_ppmi @ D_inv).tocsr()
-        from scipy.sparse.linalg import svds
-
-        k_eff = min(int(svd_dim), int(svd_mask.sum()) - 2)
-        u_s, s_s, _ = svds(M_norm, k=k_eff, random_state=seed)
-        order = np.argsort(s_s)[::-1]
-        u_s = u_s[:, order]
-        s_s = np.maximum(s_s[order], 0.0)
-        emb_s = u_s * np.sqrt(s_s)[None, :]
-        # Zero out any non-allowed track strictly & L2-normalize active tracks!
-        emb_s[~svd_mask] = 0.0
-        norms = np.linalg.norm(emb_s, axis=1, keepdims=True)
-        emb_s = np.where(norms > 1e-6, emb_s / np.maximum(norms, 1e-8), 0.0)
-        svd_target[:, :k_eff] = emb_s.astype(np.float32)
+        svd_target = _positive_symmetric_spectral_embedding(
+            M_norm,
+            svd_dim=int(svd_dim),
+            mask=svd_mask,
+            seed=int(seed),
+            device=None,
+        )
         if excl_t:
             assert np.all(svd_target[list(excl_t)] == 0.0), "LEAKAGE: excluded track has non-zero SVD target!"
 
@@ -789,23 +928,13 @@ def build_external_ease_cf_pairs_and_svd(
     svd_mask = (row_sum > 1e-3) & allow_track
     svd_target = np.zeros((N, svd_dim), dtype=np.float32)
     if svd_mask.sum() > 8:
-        k_eff = min(int(svd_dim), int(svd_mask.sum()) - 2)
-        dev_s = torch.device(device) if device is not None else torch.device("cpu")
-        use_gpu_svd = dev_s.type == "cuda" and torch.cuda.is_available() and N >= 1024 and (N * N * 4 <= 2 * 1024**3)
-        torch.manual_seed(seed)
-        if use_gpu_svd:
-            torch.cuda.manual_seed_all(seed)
-            B_t = torch.from_numpy(B_sym).to(dev_s)
-            U_s, S_s, _ = torch.svd_lowrank(B_t, q=k_eff, niter=3)
-            emb_s = (U_s * torch.sqrt(S_s.clamp(min=0.0)).unsqueeze(0)).cpu().numpy().astype(np.float32)
-            del B_t, U_s, S_s
-        else:
-            U_s, S_s, _ = torch.svd_lowrank(torch.from_numpy(B_sym), q=k_eff, niter=3)
-            emb_s = (U_s * torch.sqrt(S_s.clamp(min=0.0)).unsqueeze(0)).numpy().astype(np.float32)
-        emb_s[~svd_mask] = 0.0
-        norms = np.linalg.norm(emb_s, axis=1, keepdims=True)
-        emb_s = np.where(norms > 1e-6, emb_s / np.maximum(norms, 1e-8), 0.0)
-        svd_target[:, :k_eff] = emb_s.astype(np.float32)
+        svd_target = _positive_symmetric_spectral_embedding(
+            B_sym,
+            svd_dim=int(svd_dim),
+            mask=svd_mask,
+            seed=int(seed),
+            device=device,
+        )
         if excl_t:
             assert np.all(svd_target[list(excl_t)] == 0.0), "LEAKAGE: excluded track has non-zero SVD target!"
 
@@ -1169,8 +1298,6 @@ def build_external_rdlae_fease_cf_pairs_and_svd(
     seed: int = 7,
 ) -> dict:
     """Build strictly leak-free cross-artist pairs + spectral SVD targets via Propensity-RDLAE / DEQL / L^3AE."""
-    import torch
-
     excl_t = set(int(x) for x in (exclude_track_ids or ()))
     excl_a = set(int(x) for x in (exclude_artist_ids or ()))
     excl_u = set(int(x) for x in (exclude_user_ids or ()))
@@ -1265,23 +1392,13 @@ def build_external_rdlae_fease_cf_pairs_and_svd(
     svd_mask = (row_sum > 1e-3) & allow_track
     svd_target = np.zeros((N, svd_dim), dtype=np.float32)
     if svd_mask.sum() > 8:
-        k_eff = min(int(svd_dim), int(svd_mask.sum()) - 2)
-        dev_s = torch.device(device) if device is not None else torch.device("cpu")
-        use_gpu_svd = dev_s.type == "cuda" and torch.cuda.is_available() and N >= 1024 and (N * N * 4 <= 2 * 1024**3)
-        torch.manual_seed(seed)
-        if use_gpu_svd:
-            torch.cuda.manual_seed_all(seed)
-            B_t = torch.from_numpy(B_sym).to(dev_s)
-            U_s, S_s, _ = torch.svd_lowrank(B_t, q=k_eff, niter=3)
-            emb_s = (U_s * torch.sqrt(S_s.clamp(min=0.0)).unsqueeze(0)).cpu().numpy().astype(np.float32)
-            del B_t, U_s, S_s
-        else:
-            U_s, S_s, _ = torch.svd_lowrank(torch.from_numpy(B_sym), q=k_eff, niter=3)
-            emb_s = (U_s * torch.sqrt(S_s.clamp(min=0.0)).unsqueeze(0)).numpy().astype(np.float32)
-        emb_s[~svd_mask] = 0.0
-        norms = np.linalg.norm(emb_s, axis=1, keepdims=True)
-        emb_s = np.where(norms > 1e-6, emb_s / np.maximum(norms, 1e-8), 0.0)
-        svd_target[:, :k_eff] = emb_s.astype(np.float32)
+        svd_target = _positive_symmetric_spectral_embedding(
+            B_sym,
+            svd_dim=int(svd_dim),
+            mask=svd_mask,
+            seed=int(seed),
+            device=device,
+        )
         if excl_t:
             assert np.all(svd_target[list(excl_t)] == 0.0), "LEAKAGE: excluded track has non-zero SVD target!"
 
@@ -1390,6 +1507,8 @@ def fit_external_taste_precision(
     T = X_valid @ np.asarray(emb, dtype=np.float32)
     norms = np.linalg.norm(T, axis=1, keepdims=True)
     ok = norms[:, 0] > 1e-6
+    if int(ok.sum()) < max(32, D // 4):
+        return np.eye(D, dtype=np.float32)
     T = T[ok] / norms[ok]
     lw = LedoitWolf(assume_centered=False).fit(T.astype(np.float64))
     cov = lw.covariance_

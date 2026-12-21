@@ -240,6 +240,8 @@ class MultiQueryStemCrossAttention(nn.Module):
         n_queries: int,
         n_heads: int = 4,
         dropout: float = 0.0,
+        *,
+        use_qk_norm: bool = False,
     ):
         super().__init__()
         if d_model % n_heads != 0:
@@ -252,6 +254,15 @@ class MultiQueryStemCrossAttention(nn.Module):
 
         self.queries = nn.Parameter(torch.randn(self.n_queries, self.d_model) / math.sqrt(float(self.d_model)))
         self.norm_kv = RMSNorm(self.d_model)
+        self.use_qk_norm = bool(use_qk_norm)
+        if self.use_qk_norm:
+            self.norm_q: nn.Module | None = RMSNorm(self.d_model)
+            self.q_norm: nn.Module | None = RMSNorm(self.head_dim)
+            self.k_norm: nn.Module | None = RMSNorm(self.head_dim)
+        else:
+            self.norm_q = None
+            self.q_norm = None
+            self.k_norm = None
         self.q_proj = nn.Linear(self.d_model, self.d_model)
         self.k_proj = nn.Linear(self.d_model, self.d_model)
         self.v_proj = nn.Linear(self.d_model, self.d_model)
@@ -270,11 +281,16 @@ class MultiQueryStemCrossAttention(nn.Module):
         Q = self.n_queries
 
         kv = self.norm_kv(h_seg)
+        q_in = self.norm_q(self.queries) if self.norm_q is not None else self.queries
         # Queries: (Q, D) -> (1, 1, H, Q, Dh)
-        q = self.q_proj(self.queries).reshape(1, 1, Q, H, Dh).permute(0, 1, 3, 2, 4)
+        q = self.q_proj(q_in).reshape(1, 1, Q, H, Dh).permute(0, 1, 3, 2, 4)
+        if self.q_norm is not None:
+            q = self.q_norm(q)
 
         if torch.onnx.is_in_onnx_export():
             k = self.k_proj(kv).reshape(B, K, W, H, Dh).permute(0, 1, 3, 2, 4)
+            if self.k_norm is not None:
+                k = self.k_norm(k)
             v = self.v_proj(kv).reshape(B, K, W, H, Dh).permute(0, 1, 3, 2, 4)
             logits = torch.matmul(q * self.scale, k.transpose(-2, -1))  # (B, K, H, Q, W)
             if seg_valid_mask is not None:
@@ -296,6 +312,8 @@ class MultiQueryStemCrossAttention(nn.Module):
                 )
                 k_raw, v_raw = F.linear(kv, w_kv, b_kv).chunk(2, dim=-1)
             k = k_raw.reshape(B, K, W, H, Dh).permute(0, 1, 3, 2, 4)
+            if self.k_norm is not None:
+                k = self.k_norm(k)
             v = v_raw.reshape(B, K, W, H, Dh).permute(0, 1, 3, 2, 4)
 
             if Q <= 16:
@@ -864,6 +882,12 @@ class EncoderV2BaseConfig:
     mxu_align_tokens: int = 0
     attn_impl: str = "sdpa"
     fused_layer_weighting: bool = True
+    # Audit #6 P0-3 / P0-12 stability controls (default-off on legacy presets for #622b / v2.3.1-polish compat)
+    cross_attn_qk_norm: bool = False
+    diff_lambda_bounds: tuple[float, float] | None = None
+    rope_fp32: bool = True
+    layer_scale_init: float = 0.0
+    drop_path_rate: float = 0.0
 
     # Stage-1 promoted `#573` teacher projection dims (training-only, excluded from ONNX)
     teacher_omar_dim: int = 1024
@@ -1211,6 +1235,8 @@ class EncoderV2BaseConfig:
         d = asdict(self)
         d["mrl_dims"] = list(self.mrl_dims)
         d["acoustic_mrl_dims"] = list(self.acoustic_mrl_dims)
+        if self.diff_lambda_bounds is not None:
+            d["diff_lambda_bounds"] = [float(self.diff_lambda_bounds[0]), float(self.diff_lambda_bounds[1])]
         return d
 
     @classmethod
@@ -1220,6 +1246,9 @@ class EncoderV2BaseConfig:
             d["mrl_dims"] = tuple(int(x) for x in d["mrl_dims"])
         if "acoustic_mrl_dims" in d:
             d["acoustic_mrl_dims"] = tuple(int(x) for x in d["acoustic_mrl_dims"])
+        if d.get("diff_lambda_bounds") is not None:
+            b = d["diff_lambda_bounds"]
+            d["diff_lambda_bounds"] = (float(b[0]), float(b[1]))
         return cls(**d)
 
 
@@ -1294,7 +1323,12 @@ class EncoderV2Base(nn.Module):
             for _ in range(int(c.n_early_layers))
         ])
 
-        # 3. Upper Pure RoPE DIFF V2 Transformer stack (+ #580 modular hooks)
+        # 3. Upper Pure RoPE DIFF V2 Transformer stack (+ #580 modular hooks + Audit #6 LayerScale/DropPath)
+        n_u = int(c.n_layers)
+        dp_rates = [
+            float(c.drop_path_rate) * (li / max(n_u - 1, 1)) if float(c.drop_path_rate) > 0.0 else 0.0
+            for li in range(n_u)
+        ]
         self.layers = nn.ModuleList([
             PureRoPEDiffV2Block(
                 c.d_model,
@@ -1305,8 +1339,11 @@ class EncoderV2Base(nn.Module):
                 use_qk_norm=c.use_qk_norm,
                 use_subln=c.use_subln,
                 attn_impl=c.attn_impl,
+                lambda_bounds=c.diff_lambda_bounds,
+                layer_scale_init=c.layer_scale_init,
+                drop_path=dp_rates[li],
             )
-            for _ in range(int(c.n_layers))
+            for li in range(n_u)
         ])
 
         # #580 Hook: optional per-loop LoRA specialization when loop_upper_repeats > 1
@@ -1344,7 +1381,11 @@ class EncoderV2Base(nn.Module):
 
         # 5. Multi-query / per-stem cross-attention readout
         self.stream_cross_attn = MultiQueryStemCrossAttention(
-            c.d_model, n_queries=c.n_streams, n_heads=c.readout_heads, dropout=c.dropout
+            c.d_model,
+            n_queries=c.n_streams,
+            n_heads=c.readout_heads,
+            dropout=c.dropout,
+            use_qk_norm=c.cross_attn_qk_norm,
         )
         self.stream_projs = nn.ModuleList([
             nn.Sequential(RMSNorm(c.d_model), nn.Linear(c.d_model, c.compact_dim))
@@ -1352,7 +1393,11 @@ class EncoderV2Base(nn.Module):
         ])
 
         self.gate_cross_attn = MultiQueryStemCrossAttention(
-            c.d_model, n_queries=4, n_heads=c.readout_heads, dropout=c.dropout
+            c.d_model,
+            n_queries=4,
+            n_heads=c.readout_heads,
+            dropout=c.dropout,
+            use_qk_norm=c.cross_attn_qk_norm,
         )
         self.stem_id_emb = nn.Parameter(torch.randn(4, c.d_model) * 0.02)
         self.stem_gate_head = nn.Sequential(
@@ -1855,13 +1900,14 @@ class EncoderV2Base(nn.Module):
         B, T_seq, _ = h.shape
 
         if T_seq <= self.rope_cos.shape[2]:
-            if h.dtype == torch.bfloat16 and not torch.onnx.is_in_onnx_export():
+            if (not c.rope_fp32) and h.dtype == torch.bfloat16 and not torch.onnx.is_in_onnx_export():
                 cos, sin = self.rope_cos_bf16, self.rope_sin_bf16
             else:
                 cos, sin = self.rope_cos, self.rope_sin
         else:
             cos, sin = _build_rope_cache(T_seq, c.d_model // c.n_heads)
-            cos, sin = cos.to(h.device, h.dtype), sin.to(h.device, h.dtype)
+            rope_dt = torch.float32 if c.rope_fp32 else h.dtype
+            cos, sin = cos.to(h.device, rope_dt), sin.to(h.device, rope_dt)
 
         # 1. Early local ConvNeXt1D blocks on full unmasked sequence
         use_early_ckpt = (
@@ -1907,7 +1953,7 @@ class EncoderV2Base(nn.Module):
             # Pre-gather RoPE cos/sin ONCE for all upper layers (eliminates 48 redundant gathers/step)
             cos_upper = cos[0, 0][active_pos_ids].unsqueeze(1)
             sin_upper = sin[0, 0][active_pos_ids].unsqueeze(1)
-            if cos_upper.dtype != h.dtype:
+            if (not c.rope_fp32) and cos_upper.dtype != h.dtype:
                 cos_upper = cos_upper.to(dtype=h.dtype)
                 sin_upper = sin_upper.to(dtype=h.dtype)
             upper_pos_ids: torch.Tensor | None = None
@@ -1915,7 +1961,7 @@ class EncoderV2Base(nn.Module):
             layer_outs = list(early_outs)
             cos_upper = cos[:, :, :T_seq, :]
             sin_upper = sin[:, :, :T_seq, :]
-            if cos_upper.dtype != h.dtype:
+            if (not c.rope_fp32) and cos_upper.dtype != h.dtype:
                 cos_upper = cos_upper.to(dtype=h.dtype)
                 sin_upper = sin_upper.to(dtype=h.dtype)
             upper_pos_ids = None
@@ -2155,13 +2201,14 @@ class EncoderV2Base(nn.Module):
         h = self.stem(feats)
         _B, T_seq, _D = h.shape
         if T_seq <= self.rope_cos.shape[2]:
-            if h.dtype == torch.bfloat16 and not torch.onnx.is_in_onnx_export():
+            if (not c.rope_fp32) and h.dtype == torch.bfloat16 and not torch.onnx.is_in_onnx_export():
                 cos, sin = self.rope_cos_bf16, self.rope_sin_bf16
             else:
                 cos, sin = self.rope_cos, self.rope_sin
         else:
             cos, sin = _build_rope_cache(T_seq, c.d_model // c.n_heads)
-            cos, sin = cos.to(h.device, h.dtype), sin.to(h.device, h.dtype)
+            rope_dt = torch.float32 if c.rope_fp32 else h.dtype
+            cos, sin = cos.to(h.device, rope_dt), sin.to(h.device, rope_dt)
 
         layer_outs: list[torch.Tensor] = []
         for eblk in self.early_layers:
@@ -2201,13 +2248,14 @@ class EncoderV2Base(nn.Module):
         T_seq = int(frozen_prefix_outs.shape[2])
         h = frozen_prefix_outs[:, -1]
         if T_seq <= self.rope_cos.shape[2]:
-            if h.dtype == torch.bfloat16 and not torch.onnx.is_in_onnx_export():
+            if (not c.rope_fp32) and h.dtype == torch.bfloat16 and not torch.onnx.is_in_onnx_export():
                 cos, sin = self.rope_cos_bf16, self.rope_sin_bf16
             else:
                 cos, sin = self.rope_cos, self.rope_sin
         else:
             cos, sin = _build_rope_cache(T_seq, c.d_model // c.n_heads)
-            cos, sin = cos.to(h.device, h.dtype), sin.to(h.device, h.dtype)
+            rope_dt = torch.float32 if c.rope_fp32 else h.dtype
+            cos, sin = cos.to(h.device, rope_dt), sin.to(h.device, rope_dt)
         cos_upper = cos[:, :, :T_seq, :]
         sin_upper = sin[:, :, :T_seq, :]
         if cos_upper.dtype != h.dtype:

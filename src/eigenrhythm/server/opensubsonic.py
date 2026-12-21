@@ -84,7 +84,20 @@ def _subsonic_response(request: Request, payload: dict | None = None, ok: bool =
     if fmt == "jsonp":
         cb = request.query_params.get("callback", "callback")
         import json
-        return Response(f"{cb}({json.dumps({'subsonic-response': body})});", media_type="application/javascript")
+        import re
+
+        # Audit #6 P0-11: prevent reflected XSS via unvalidated JSONP callback interpolation
+        if not re.fullmatch(r"[A-Za-z_$][0-9A-Za-z_$.]{0,63}", cb):
+            return JSONResponse(
+                {"subsonic-response": {"status": "failed", "error": {"code": 10, "message": "Invalid JSONP callback"}}},
+                status_code=400,
+                headers={"X-Content-Type-Options": "nosniff"},
+            )
+        return Response(
+            f"{cb}({json.dumps({'subsonic-response': body})});",
+            media_type="application/javascript",
+            headers={"X-Content-Type-Options": "nosniff"},
+        )
 
     root = _dict_to_xml("subsonic-response", body)
     root.set("xmlns", SUBSONIC_NS)

@@ -1013,38 +1013,41 @@ def compute_cross_head_vicreg_loss(
     l_var = torch.where(var_den > 0.0, var_num / var_den.clamp(min=1.0), zero)
     l_cov = zero
     if want_cov:
+        # Audit #6 P0-2: Per-head batch-dual Gram uniformity loss (zero cross-head i!=j orthogonalization
+        # so multi-teacher agreement is preserved, and O(1/D_i) isotropic Gaussian noise floor independent
+        # of batch size B instead of the O(D_cat / B) Marchenko-Pastur rank-deficiency explosion).
         n_heads = len(scaled_z)
-        d_cat = max(1, sum(dims))
-        cov_sum = zero
+        cov_num = zero
+        cov_den = zero
         for i in range(n_heads):
             zi = scaled_z[i]
             vmi = valid_masks[i]
             di = dims[i]
-            for j in range(i, n_heads):
-                zj = scaled_z[j]
-                vmj = valid_masks[j]
-                joint = vmi & vmj
-                n_j = joint.float().sum()
-                jw = joint.float().unsqueeze(-1)
-                denom_j = (n_j - 1.0).clamp(min=1.0)
-                ci = (zi - (zi * jw).sum(dim=0, keepdim=True) / n_j.clamp(min=1.0)) * jw
-                var_i = ci.pow(2).sum(dim=0, keepdim=True) / denom_j
-                ci_n = ci / torch.sqrt(var_i + eps)
-                if i == j:
-                    cj_n = ci_n
-                else:
-                    cj = (zj - (zj * jw).sum(dim=0, keepdim=True) / n_j.clamp(min=1.0)) * jw
-                    var_j = cj.pow(2).sum(dim=0, keepdim=True) / denom_j
-                    cj_n = cj / torch.sqrt(var_j + eps)
-                corr_ij = (ci_n.T @ cj_n) / denom_j
-                if i == j:
-                    eye_i = torch.eye(di, device=device, dtype=torch.bool)
-                    blk = torch.where(eye_i, torch.zeros_like(corr_ij), corr_ij).pow(2).sum()
-                else:
-                    blk = 2.0 * corr_ij.pow(2).sum()
-                cov_sum = cov_sum + torch.where(n_j >= 2.0, blk, zero)
+            n_i = vmi.float().sum()
+            wi = vmi.float().unsqueeze(-1)
+            denom_i = (n_i - 1.0).clamp(min=1.0)
+            ci = (zi - (zi * wi).sum(dim=0, keepdim=True) / n_i.clamp(min=1.0)) * wi
+            var_i = ci.pow(2).sum(dim=0, keepdim=True) / denom_i
+            ui = ci / torch.sqrt(var_i + eps)
+            # Dual Gram G_i = (1 / D_i) U_i U_i^T has expectation P_center = I_n - (1/n) 1 1^T on valid rows.
+            # On isotropic Gaussian: E[||G_i - P_center||_F^2 / (n*(n-1))] ~= 1 / D_i (independent of B!).
+            # On rank-r collapse: loss ~= 1 / r (e.g. ~1.0 for rank-1 collapse).
+            valid_pair = vmi.unsqueeze(1) & vmi.unsqueeze(0)
+            eye_b = torch.eye(B, device=device, dtype=torch.float32)
+            p_center = torch.where(
+                valid_pair,
+                eye_b - (1.0 / n_i.clamp(min=1.0)),
+                torch.zeros((B, B), device=device, dtype=torch.float32),
+            )
+            gram_i = (ui @ ui.T) / float(max(di, 1))
+            diff_i = torch.where(valid_pair, gram_i - p_center, torch.zeros_like(gram_i))
+            blk = diff_i.pow(2).sum() / (n_i * denom_i).clamp(min=1.0)
+            ok_i = (n_i >= 2.0).float()
+            cov_num = cov_num + torch.where(n_i >= 2.0, blk, zero)
+            cov_den = cov_den + ok_i
         l_mu = torch.where(mu_den > 0.0, mu_num / mu_den.clamp(min=1.0), zero)
-        l_cov = cov_sum / float(d_cat) + float(mean_norm_weight) * l_mu
+        l_gram = torch.where(cov_den > 0.0, cov_num / cov_den.clamp(min=1.0), zero)
+        l_cov = l_gram + float(mean_norm_weight) * l_mu
     return l_cov, l_var
 
 
@@ -2405,7 +2408,8 @@ class EncoderV2Stage2Loss(nn.Module):
         self,
         *,
         init_scale: float = 10.0,
-        init_bias: float = -4.0,
+        init_bias: float | None = -4.0,
+        target_batch_size: int | None = None,
         min_logit_scale: float = 1.0,
         max_logit_scale: float = 40.0,
         siglip_weight: float = 1.0,
@@ -2457,6 +2461,7 @@ class EncoderV2Stage2Loss(nn.Module):
         self.core = Stage2SigLIPTasteLoss(
             init_scale=init_scale,
             init_bias=init_bias,
+            target_batch_size=target_batch_size,
             min_logit_scale=min_logit_scale,
             max_logit_scale=max_logit_scale,
             siglip_weight=siglip_weight,

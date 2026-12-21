@@ -849,7 +849,10 @@ def compute_teacher_quality_masks(
             stem_valid[:, s] = base_ok & sa_fin & ok_s & active_s
 
         masks["stem_valid_mask"] = stem_valid
-        masks["valid_stem_active"] = base_ok & sa_fin
+        # Audit #6 P0-5: mask out all-zero stem_active rows (or rows with 0 active stems) so
+        # stem_gate_head is never trained to predict [0, 0, 0, 0] on audible tracks.
+        sa_has_signal = np.any(stem_valid, axis=1) & (np.max(sa_safe.reshape(N, -1), axis=1) > 0.0)
+        masks["valid_stem_active"] = base_ok & sa_fin & sa_has_signal
         masks["valid_omar_stems"] = np.any(stem_valid, axis=1)
         masks["non_vocal_mask"] = ~stem_valid[:, 3]
     else:

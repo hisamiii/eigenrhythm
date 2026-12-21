@@ -499,6 +499,10 @@ def eval_next_session(
                 if same_art_mask is not None:
                     arr[same_art_mask] = -1e9
                     arr[tgt_p] = sc[tgt_p]
+                # Audit #6 P0-11: fail closed on NaN/Inf scores so IEEE-754 NaN comparisons
+                # can never fabricate rank=0.5 (hit@20=1.0, ndcg=1.71, mrr=2.0).
+                if not np.isfinite(arr).all():
+                    raise ValueError(f"Non-finite score detected in eval_next_session ({name})")
                 tgt_sc = arr[tgt_p]
                 # Expected average tie rank (RANK-03): all-zero/constant scores get (P+1)/2, never optimistic rank=1!
                 n_gt = int((arr > tgt_sc).sum())

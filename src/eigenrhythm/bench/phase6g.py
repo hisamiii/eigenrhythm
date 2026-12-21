@@ -459,10 +459,14 @@ def run_readonly_library_skip_subspace_check(project_root: Path, *, seed: int = 
 
     lab_c = make_labels(lcfg, uni, cutoff, include_feedback=False)
     u_c_items, u_c_rec = _split_labels_to_user_items(lab_c, p_k2i, uni=uni, cutoff=cutoff)
+    u_c_idx_set = {int(i) for i in u_c_items}
 
     veto_keys, veto_is_play, veto_skips = [], [], []
     art_has_play, art_has_skip = set(), set()
     for k in local:
+        # Audit #6 P0-10: exclude pre-cutoff positives fit into Ridge from veto evaluation keys
+        if p_k2i.get(k, -1) in u_c_idx_set:
+            continue
         q = uni.quodlibet.get(k)
         if not q:
             continue
@@ -488,7 +492,6 @@ def run_readonly_library_skip_subspace_check(project_root: Path, *, seed: int = 
     veto_is_play_arr = np.array(veto_is_play, dtype=bool)
 
     p_mulan = store.mulan.astype(np.float32).mean(axis=1)
-    p_mu_w = PCAWhitener.fit(p_mulan, k=384, lam=0.002, power=0.5, seed=seed).transform(p_mulan, l2_norm=True)
     a_map: dict[str, int] = {}
     p_arts = np.zeros(len(p_keys), dtype=np.int64)
     for i, k in enumerate(p_keys):
@@ -497,9 +500,12 @@ def run_readonly_library_skip_subspace_check(project_root: Path, *, seed: int = 
             a_map[a] = len(a_map)
         p_arts[i] = a_map[a]
 
-    spec = [UnifiedViewSpec("mu_w", p_mu_w, None, w_ridge=1.0, ridge_lam=10.0, ridge_bg=3.0)]
+    # Audit #6 P0-10: split CV strictly by artist (not track) and fit PCAWhitener per fold on train artists only
     rng = np.random.default_rng(seed)
-    fold_ids = rng.integers(0, 5, size=len(veto_keys))
+    veto_art_ids = np.array([p_arts[p_k2i[k]] for k in veto_keys], dtype=np.int64)
+    uniq_veto_arts = np.unique(veto_art_ids)
+    art_fold_map = {int(a): int(f) for a, f in zip(uniq_veto_arts, rng.integers(0, 5, size=len(uniq_veto_arts)))}
+    fold_ids = np.array([art_fold_map[int(a)] for a in veto_art_ids], dtype=np.int64)
 
     sweep: dict[str, dict] = {}
     for label, alpha_n, targ_n in (
@@ -510,12 +516,20 @@ def run_readonly_library_skip_subspace_check(project_root: Path, *, seed: int = 
         oof = np.zeros(len(veto_keys), dtype=np.float32)
         for fi in range(5):
             val_m = fold_ids == fi
+            val_arts_f = set(int(a) for a in veto_art_ids[val_m].tolist())
+            fit_mask = ~np.isin(p_arts, list(val_arts_f))
+            if int(fit_mask.sum()) >= 32:
+                w_fold = PCAWhitener.fit(p_mulan[fit_mask], k=min(384, int(fit_mask.sum()) - 1), lam=0.002, power=0.5, seed=seed)
+            else:
+                w_fold = PCAWhitener.fit(p_mulan, k=384, lam=0.002, power=0.5, seed=seed)
+            p_mu_w_fold = w_fold.transform(p_mulan, l2_norm=True)
+            spec_fold = [UnifiedViewSpec("mu_w", p_mu_w_fold, None, w_ridge=1.0, ridge_lam=10.0, ridge_bg=3.0)]
             tr_skip_i = [i for i in range(len(veto_keys)) if (not val_m[i]) and (not veto_is_play[i])]
             neg_idxs = np.array([p_k2i[veto_keys[i]] for i in tr_skip_i], dtype=np.int64)
             neg_ws = np.array([math.log1p(veto_skips[i]) for i in tr_skip_i], dtype=np.float32)
             assert set(neg_idxs.tolist()).isdisjoint(set(veto_idx[val_m].tolist())), "Leakage in veto CV!"
             u_v = EigenRhythmUnifiedV3(
-                spec,
+                spec_fold,
                 UnifiedV3Config(ridge_art_alpha=0.25, rec_boost=0.45, neg_ridge_alpha=alpha_n, neg_ridge_target=targ_n),
             )
             sc = u_v.score(
@@ -803,6 +817,9 @@ def run_phase6g_benchmark(
     arts = np.asarray(pack.track_artist_id, dtype=np.int64)
     held_r6_indices = np.asarray(pack.held_r6_indices, dtype=np.int64)
     held_r6_set = {int(x) for x in held_r6_indices}
+    # Audit #6 P0-10: exclude ALL tracks by artists owning any held R6 track (entire R6 artist cliques)
+    r6_artist_set = {int(arts[i]) for i in held_r6_indices}
+    r6_exclude_all = {int(i) for i in np.flatnonzero(np.isin(arts, list(r6_artist_set)))} | held_r6_set
     N = pack.N
     mix_db = pack.dynamics[:, 8]
 
@@ -837,7 +854,7 @@ def run_phase6g_benchmark(
     )
     sr_train_users_r, _sr_train_ids_r = sample_disjoint_external_users(
         train_npz, arts, n_users=n_setrank_train_r6, exclude_local_user_ids=val_local_set,
-        exclude_track_ids=held_r6_set, seed=seed + 3037
+        exclude_track_ids=r6_exclude_all, seed=seed + 3037
     )
     assert set(sr_train_ids_m.tolist()).isdisjoint(val_local_set), "LEAKAGE: SetRank train overlaps internal val!"
     assert set(train_orig_ids[sr_train_ids_m].tolist()).isdisjoint(set(eval_orig_ids.tolist())), "LEAKAGE: SetRank train overlaps 1k test!"
@@ -1612,21 +1629,21 @@ def run_phase6g_benchmark(
     W258_t = _precompute_setrank_W(pack.t_train_items, views258_rr_m, precs258_m, cfg258_t, user_recs=pack.t_train_rec, rec_boost=0.45)
     W258_c = _precompute_setrank_W(pack.c_train_items, views258_rr_m, precs258_m, cfg258_t, user_recs=pack.c_train_rec, rec_boost=0.45)
     W258_r = _precompute_setrank_W(pack.r6_train_items, views258_rr_r, precs258_r, cfg258_r)
-    X258_t1, _, _ = build_setrank_features(pack.t_train_items, tc258_1, s258_1t_t, views258_rr_m, arts, user_recs=pack.t_train_rec, rec_boost=0.45, precs=precs258_m, v3_cfg=cfg258_t, include_artist_features=False, catalog_aux=aux258_m, precomputed_W=W258_t)
-    X258_c1, _, _ = build_setrank_features(pack.c_train_items, cc258_1, s258_1t_c, views258_rr_m, arts, user_recs=pack.c_train_rec, rec_boost=0.45, precs=precs258_m, v3_cfg=cfg258_t, include_artist_features=False, catalog_aux=aux258_m, precomputed_W=W258_c)
-    X258_r1, _, _ = build_setrank_features(pack.r6_train_items, rc258_1, s258_1t_r, views258_rr_r, arts, precs=precs258_r, v3_cfg=cfg258_r, include_artist_features=False, catalog_aux=aux258_r, precomputed_W=W258_r)
+    X258_t1, _, A258_t1 = build_setrank_features(pack.t_train_items, tc258_1, s258_1t_t, views258_rr_m, arts, user_recs=pack.t_train_rec, rec_boost=0.45, precs=precs258_m, v3_cfg=cfg258_t, include_artist_features=False, catalog_aux=aux258_m, precomputed_W=W258_t)
+    X258_c1, _, A258_c1 = build_setrank_features(pack.c_train_items, cc258_1, s258_1t_c, views258_rr_m, arts, user_recs=pack.c_train_rec, rec_boost=0.45, precs=precs258_m, v3_cfg=cfg258_t, include_artist_features=False, catalog_aux=aux258_m, precomputed_W=W258_c)
+    X258_r1, _, A258_r1 = build_setrank_features(pack.r6_train_items, rc258_1, s258_1t_r, views258_rr_r, arts, precs=precs258_r, v3_cfg=cfg258_r, include_artist_features=False, catalog_aux=aux258_r, precomputed_W=W258_r)
 
-    X258_ta, _, _ = build_setrank_features(pack.t_train_items, tc258_a, s258_loo_t, views258_rr_m, arts, user_recs=pack.t_train_rec, rec_boost=0.45, precs=precs258_m, v3_cfg=cfg258_t, include_artist_features=True, catalog_aux=aux258_m, precomputed_W=W258_t)
-    X258_ca, _, _ = build_setrank_features(pack.c_train_items, cc258_a, s258_loo_c, views258_rr_m, arts, user_recs=pack.c_train_rec, rec_boost=0.45, precs=precs258_m, v3_cfg=cfg258_t, include_artist_features=True, catalog_aux=aux258_m, precomputed_W=W258_c)
-    X258_ra, _, _ = build_setrank_features(pack.r6_train_items, rc258_a, s258_loo_r, views258_rr_r, arts, precs=precs258_r, v3_cfg=cfg258_r, include_artist_features=True, catalog_aux=aux258_r, precomputed_W=W258_r)
+    X258_ta, _, A258_ta = build_setrank_features(pack.t_train_items, tc258_a, s258_loo_t, views258_rr_m, arts, user_recs=pack.t_train_rec, rec_boost=0.45, precs=precs258_m, v3_cfg=cfg258_t, include_artist_features=True, catalog_aux=aux258_m, precomputed_W=W258_t)
+    X258_ca, _, A258_ca = build_setrank_features(pack.c_train_items, cc258_a, s258_loo_c, views258_rr_m, arts, user_recs=pack.c_train_rec, rec_boost=0.45, precs=precs258_m, v3_cfg=cfg258_t, include_artist_features=True, catalog_aux=aux258_m, precomputed_W=W258_c)
+    X258_ra, _, A258_ra = build_setrank_features(pack.r6_train_items, rc258_a, s258_loo_r, views258_rr_r, arts, precs=precs258_r, v3_cfg=cfg258_r, include_artist_features=True, catalog_aux=aux258_r, precomputed_W=W258_r)
 
-    sr258_1t_t = splice_top_k_scores(s258_1t_t, tc258_1, predict_setrank_v2(sr_1t_m, X258_t1), alpha=alpha_sr_1m)
-    sr258_1t_c = splice_top_k_scores(s258_1t_c, cc258_1, predict_setrank_v2(sr_1t_m, X258_c1), alpha=alpha_sr_1m)
-    sr258_1t_r = splice_top_k_scores(s258_1t_r, rc258_1, predict_setrank_v2(sr_1t_r, X258_r1), alpha=alpha_sr_1r)
+    sr258_1t_t = splice_top_k_scores(s258_1t_t, tc258_1, predict_setrank_v2(sr_1t_m, X258_t1, cand_arts=A258_t1), alpha=alpha_sr_1m)
+    sr258_1t_c = splice_top_k_scores(s258_1t_c, cc258_1, predict_setrank_v2(sr_1t_m, X258_c1, cand_arts=A258_c1), alpha=alpha_sr_1m)
+    sr258_1t_r = splice_top_k_scores(s258_1t_r, rc258_1, predict_setrank_v2(sr_1t_r, X258_r1, cand_arts=A258_r1), alpha=alpha_sr_1r)
 
-    pred_ta = predict_setrank_v2(sr_art_m, X258_ta) if promote_setrank else predict_listnet_reranker(mlp500_m, X258_ta)
-    pred_ca = predict_setrank_v2(sr_art_m, X258_ca) if promote_setrank else predict_listnet_reranker(mlp500_m, X258_ca)
-    pred_ra = predict_setrank_v2(sr_art_r, X258_ra) if promote_setrank else predict_listnet_reranker(mlp500_r, X258_ra)
+    pred_ta = predict_setrank_v2(sr_art_m, X258_ta, cand_arts=A258_ta) if promote_setrank else predict_listnet_reranker(mlp500_m, X258_ta)
+    pred_ca = predict_setrank_v2(sr_art_m, X258_ca, cand_arts=A258_ca) if promote_setrank else predict_listnet_reranker(mlp500_m, X258_ca)
+    pred_ra = predict_setrank_v2(sr_art_r, X258_ra, cand_arts=A258_ra) if promote_setrank else predict_listnet_reranker(mlp500_r, X258_ra)
     a_m258 = alpha_sr_am if promote_setrank else alpha_mlp_am
     a_r258 = alpha_sr_ar if promote_setrank else alpha_mlp_ar
     sr258_art_t = splice_top_k_scores(s258_loo_t, tc258_a, pred_ta, alpha=a_m258)
@@ -1761,8 +1778,8 @@ def run_phase6g_benchmark(
             for k_i, ui in enumerate(f_users):
                 seen_arr = np.fromiter(pack.c_seen_artists[ui], dtype=np.int64, count=len(pack.c_seen_artists[ui]))
                 fcands.append(fast_rank_subset(sub_loo[k_i], np.where(~np.isin(arts, seen_arr))[0], top_k=top_k))
-            Xf_ev, _, _ = build_setrank_features(sub_items, fcands, sub_loo, vd_f, arts, user_recs=sub_recs, rec_boost=0.45, precs=precs_f, v3_cfg=cfg258_t, include_artist_features=True, catalog_aux=aux_f)
-            preds_f = predict_setrank_v2(m_f, Xf_ev) if promote_setrank else predict_listnet_reranker(m_f, Xf_ev)
+            Xf_ev, _, Af_ev = build_setrank_features(sub_items, fcands, sub_loo, vd_f, arts, user_recs=sub_recs, rec_boost=0.45, precs=precs_f, v3_cfg=cfg258_t, include_artist_features=True, catalog_aux=aux_f)
+            preds_f = predict_setrank_v2(m_f, Xf_ev, cand_arts=Af_ev) if promote_setrank else predict_listnet_reranker(m_f, Xf_ev)
             sub_s2 = splice_top_k_scores(sub_loo, fcands, preds_f, alpha=a_m258)
 
             for k_i, ui in enumerate(f_users):

@@ -107,14 +107,18 @@ def check_record_against_blocklist(
     spec_map = {s.name: s for s in WAVE0_CORPUS_SPECS}
     if corpus_name not in spec_map:
         raise ValueError(f"Unknown Wave-0 corpus {corpus_name!r}; expected {sorted(spec_map)}")
-    spec = spec_map[corpus_name]
 
-    if "username" in spec.user_blocklist_fields:
-        u = record.get("username") or record.get("user_key")
-        if u is not None:
+    # Audit #6 P0-9: check username, user_key, creator, owner, orig_user_id, and mpd_pid/mpd_slice
+    for u_field in ("username", "user_key", "creator", "owner"):
+        u = record.get(u_field)
+        if u is not None and str(u).strip():
             blocked, reason = blocklist.is_user_blocked(str(u))
             if blocked:
                 return True, f"{corpus_name}:{reason}"
+    if record.get("orig_user_id") is not None:
+        blocked, reason = blocklist.is_user_blocked(orig_user_id=int(record["orig_user_id"]))
+        if blocked:
+            return True, f"{corpus_name}:{reason}"
     if record.get("mpd_pid") is not None or record.get("mpd_slice") is not None:
         blocked, reason = blocklist.is_user_blocked(
             mpd_pid=record.get("mpd_pid"),
@@ -123,16 +127,30 @@ def check_record_against_blocklist(
         if blocked:
             return True, f"{corpus_name}:{reason}"
 
-    blocked, reason = blocklist.is_track_blocked(
-        artist=record.get("artist") or record.get("norm_artist"),
-        title=record.get("title") or record.get("norm_title"),
-        rec_mbid=record.get("rec_mbid") or record.get("recording_mbid"),
-        art_mbid=record.get("art_mbid") or record.get("artist_mbid"),
-        track_id=record.get("track_id"),
-        stem=record.get("stem"),
-    )
+    def _check_one_track(rec: dict[str, Any]) -> tuple[bool, str]:
+        return blocklist.is_track_blocked(
+            artist=rec.get("artist_raw") or rec.get("artist") or rec.get("norm_artist"),
+            title=rec.get("title_raw") or rec.get("title") or rec.get("norm_title"),
+            rec_mbid=rec.get("rec_mbid") or rec.get("recording_mbid"),
+            art_mbid=rec.get("art_mbid") or rec.get("artist_mbid"),
+            track_id=rec.get("track_id"),
+            stem=rec.get("stem"),
+            deezer_track_id=rec.get("deezer_track_id"),
+            itunes_track_id=rec.get("itunes_track_id"),
+        )
+
+    blocked, reason = _check_one_track(record)
     if blocked:
         return True, f"{corpus_name}:{reason}"
+
+    # Also check nested `tracks` inside playlist records
+    nested_tracks = record.get("tracks")
+    if isinstance(nested_tracks, list):
+        for tr in nested_tracks:
+            if isinstance(tr, dict):
+                b_tr, r_tr = _check_one_track(tr)
+                if b_tr:
+                    return True, f"{corpus_name}:playlist_track:{r_tr}"
     return False, ""
 
 
@@ -154,6 +172,7 @@ def audit_wave0_corpora(
             block_ug1k_eval_tracks=True,
             block_ug1k_metadata=True,
             block_mtt_eval_tracks=True,
+            block_personal_library_tracks=True,
         )
         fingerprint = bl.audit_fingerprint()
 

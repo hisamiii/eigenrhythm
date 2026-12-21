@@ -44,11 +44,13 @@ def posterior(
     """
     mu_f = np.asarray(mu, dtype=np.float64)
     sd_f = np.asarray(sigma, dtype=np.float64)
-    a_f = np.asarray(alpha, dtype=np.float64)
-    b_f = np.asarray(beta, dtype=np.float64)
-    n = np.maximum(a_f + b_f, 0.0)
+    a_f = np.maximum(np.asarray(alpha, dtype=np.float64), 0.0)
+    b_f = np.maximum(np.asarray(beta, dtype=np.float64), 0.0)
+    n = a_f + b_f
     tau0 = float(max(prior_strength, 1e-6))
-    post_mu = (tau0 * mu_f + (a_f - b_f)) / (tau0 + n)
+    # Audit #6 P0-11: shift relative to prior mu so d(post_mu)/d(alpha) > 0 and d(post_mu)/d(beta) < 0
+    # everywhere (never inverting "love" into a penalty when mu > 1.0 or "hate" into a reward when mu < -1.0).
+    post_mu = mu_f + (a_f - b_f) / (tau0 + n)
     post_sd = sd_f / np.sqrt(1.0 + n) + 0.05
     return post_mu, post_sd
 

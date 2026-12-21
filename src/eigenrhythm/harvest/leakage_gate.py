@@ -15,6 +15,7 @@ from eigenrhythm.textnorm import (
     collapse_artist_key_safe,
     expand_cjk_romaji_aliases,
     extract_leakage_artist_tokens,
+    extract_url_artist_slugs,
     norm_title_nfkd,
 )
 
@@ -154,27 +155,44 @@ def strip_ensemble_suffixes(norm_artist: str | None) -> str:
 
 
 def _extract_row_artist_candidates(row: dict[str, Any]) -> set[str]:
-    """Extract all zero-leakage artist tokens from raw/norm artist, raw/norm title, and `artist_tokens`."""
+    """Extract all zero-leakage artist tokens from raw/norm artist, raw/norm title, URLs, and `artist_tokens`."""
     candidates: set[str] = set()
     araw = row.get("artist_raw")
+    a_plain = row.get("artist")
     anorm = row.get("norm_artist")
     traw = row.get("title_raw")
+    t_plain = row.get("title")
     tnorm = row.get("norm_title")
+    title_any = str(traw or t_plain or tnorm or "")
 
-    for a_src in (araw, anorm):
+    for a_src in (araw, a_plain, anorm):
         if a_src:
             na = normalize_text_nfkd(str(a_src))
             if na:
                 candidates.add(na)
-            for tok in extract_leakage_artist_tokens(str(a_src), str(traw or tnorm or "")):
+            for tok in extract_leakage_artist_tokens(str(a_src), title_any):
                 ntok = normalize_text_nfkd(tok)
                 if ntok:
                     candidates.add(ntok)
-    if traw or tnorm:
-        for tok in extract_leakage_artist_tokens(None, str(traw or tnorm)):
-            ntok = normalize_text_nfkd(tok)
-            if ntok:
-                candidates.add(ntok)
+    for t_src in (traw, t_plain, tnorm):
+        if t_src:
+            for tok in extract_leakage_artist_tokens(None, str(t_src)):
+                ntok = normalize_text_nfkd(tok)
+                if ntok:
+                    candidates.add(ntok)
+    # Audit #6 P0-9: also extract Bandcamp / platform subdomain artist slugs from URL fields
+    for url_key in ("item_url", "url", "track_url", "artist_url", "source_url"):
+        uval = row.get(url_key)
+        if uval:
+            for slug in extract_url_artist_slugs(url=str(uval), source_seed=row.get("source_seed")):
+                nslug = normalize_text_nfkd(slug)
+                if nslug:
+                    candidates.add(nslug)
+    if row.get("source_seed") and not any(row.get(k) for k in ("item_url", "url", "track_url", "artist_url", "source_url")):
+        for slug in extract_url_artist_slugs(url=None, source_seed=str(row["source_seed"])):
+            nslug = normalize_text_nfkd(slug)
+            if nslug:
+                candidates.add(nslug)
     for tok in row.get("artist_tokens") or ():
         if tok:
             ntok = normalize_text_nfkd(str(tok))
@@ -251,10 +269,16 @@ def load_blocklist_sets(
                     eb = strip_ensemble_suffixes(t)
                     if eb:
                         ensemble_bases.add(eb)
+                        ceb = collapse_artist_text(eb)
+                        if ceb:
+                            artists_collapsed.add(ceb)
         for eb in doc.get("blocked_ensemble_bases", []):
             neb = normalize_text_nfkd(str(eb)) if eb else ""
             if neb:
                 ensemble_bases.add(neb)
+                ceb = collapse_artist_text(neb)
+                if ceb:
+                    artists_collapsed.add(ceb)
         for ca in doc.get("blocked_artists_collapsed", []):
             if ca:
                 cs = collapse_artist_text(normalize_text_nfkd(str(ca)))
@@ -312,7 +336,15 @@ def load_blocklist_sets(
 def _extract_platform_artist_id(row: dict[str, Any], field: str, prefix: str) -> str | None:
     val = row.get(field)
     if val is not None and str(val).strip():
-        return str(val).strip()
+        s = str(val).strip()
+        if s.startswith(prefix):
+            s = s[len(prefix) :].strip()
+        elif ":" in s:
+            head, rest = s.split(":", 1)
+            if head.lower() in ("deezer", "deezer_artist", "itunes", "itunes_artist") and rest.strip():
+                s = rest.strip()
+        if s:
+            return s
     aid = str(row.get("artist_id") or "").strip()
     if aid.startswith(prefix):
         rest = aid[len(prefix) :].strip()
@@ -329,7 +361,13 @@ def _extract_platform_track_id(
 ) -> str | None:
     val = row.get(field)
     if val is not None and str(val).strip():
-        return str(val).strip()
+        s = str(val).strip()
+        if s.startswith(tid_prefix):
+            s = s[len(tid_prefix) :].strip()
+        elif s.startswith(stem_prefix):
+            s = s[len(stem_prefix) :].strip()
+        if s:
+            return s
     tid = str(row.get("track_id") or "").strip()
     if tid.startswith(tid_prefix):
         rest = tid[len(tid_prefix) :].strip()
@@ -362,6 +400,7 @@ def _row_blocklist_reason(
         for t in (
             normalize_text_nfkd(row.get("norm_title", "")),
             normalize_text_nfkd(norm_title_nfkd(row.get("title_raw", ""))),
+            normalize_text_nfkd(norm_title_nfkd(row.get("title", ""))),
         )
         if t
     }

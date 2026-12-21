@@ -813,6 +813,12 @@ class Wave4Blocklist:
                 ):
                     for pair in doc.get(k) or []:
                         if isinstance(pair, str) and "|||" in pair:
+                            # Audit #6 P0-9: NFKD-fold ingested artist|||title pairs to match block_reason()
+                            raw_a, raw_t = pair.split("|||", 1)
+                            na_p = norm_artist_nfkd(raw_a)
+                            nt_p = norm_title_nfkd(raw_t)
+                            if na_p and nt_p:
+                                bl.blocked_artist_titles.add(f"{na_p}|||{nt_p}")
                             bl.blocked_artist_titles.add(pair)
                 for k in ("blocked_artist_mbids", "audio_blocked_art_mbids"):
                     for mb in doc.get(k) or []:

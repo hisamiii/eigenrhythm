@@ -255,14 +255,14 @@ def verify_v2_onnx_parity(
                         o_pre = o_pre / np.maximum(np.linalg.norm(o_pre, axis=-1, keepdims=True), 1e-8)
                         c_pre = _cosine_similarity_np(p_pre, o_pre)
                         mrl_cos[f"d{di}"] = round(c_pre, 6)
-                        if c_pre < min_cosine:
+                        if not (np.isfinite(c_pre) and c_pre >= min_cosine):
                             raise AssertionError(
                                 f"ONNX v2 MRL parity failed for {name}[:{di}] [{case_name}] ({onnx_path}): "
                                 f"{c_pre:.6f} < {min_cosine}"
                             )
                 entry["mrl_cosines"] = mrl_cos
             case_rep[name] = entry
-            if cos < min_cosine:
+            if not (np.isfinite(cos) and cos >= min_cosine):
                 raise AssertionError(
                     f"ONNX v2 parity failed for {name!r} [{case_name}] ({onnx_path}): cosine={cos:.6f} < {min_cosine}"
                 )

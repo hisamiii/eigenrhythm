@@ -438,6 +438,10 @@ def run_dpo_post_training(
                         eng.delta_prev_sec,
                         eng.session_boundary,
                         batch["hist_mask"],
+                        rel_age_days=eng.rel_age_days,
+                        prev_is_skip_proxy=eng.prev_is_skip_proxy,
+                        is_skip_proxy=eng.is_skip_proxy,
+                        causal_completion_v2=eng.causal_completion_v2,
                     )
                 else:
                     hist_audio, cand_audio = resolve_batch_audio(batch, device_catalog)
@@ -498,6 +502,10 @@ def run_dpo_post_training(
                         cand_valid_mask=batch.get("cand_valid_mask"),
                         seen_cand_mask=seen_cand_mask,
                         ref_logits=ref_logits,
+                        rel_age_days=eng.rel_age_days,
+                        prev_is_skip_proxy=eng.prev_is_skip_proxy,
+                        is_skip_proxy=eng.is_skip_proxy,
+                        causal_completion_v2=eng.causal_completion_v2,
                     )
                 else:
                     if hist_audio is None or cand_audio is None:

@@ -63,26 +63,31 @@ def apply_rope_indexed(
 ) -> torch.Tensor:
     """Apply real-valued RoPE to `(B, H, T, D)` preserving exact original time positions.
 
-    When `pos_ids is None`, uses contiguous positions `0..T-1` (static-shape ONNX export path).
-    When `pos_ids` has shape `(B, T)` (int64), gathers exact `cos[pos_ids]` and `sin[pos_ids]`
-    so dropped-token training preserves true original inter-token temporal distances.
+    Audit #6 P0-3: Performs the RoPE rotation in FP32 when `cos`/`sin` are FP32 (or whenever
+    `x` is reduced precision) before casting back to `x.dtype`, eliminating `bf16` unit-circle
+    phase drift (`0.00551` -> `1.19e-7`).
     """
+    orig_dtype = x.dtype
+    use_fp32 = (cos.dtype == torch.float32) or (orig_dtype in (torch.bfloat16, torch.float16))
+    work_dtype = torch.float32 if use_fp32 else orig_dtype
     if pos_ids is None:
         t = x.shape[2]
-        if cos.shape[2] == t and cos.dtype == x.dtype:
+        if cos.shape[2] == t and cos.dtype == work_dtype:
             c, s = cos, sin
         else:
-            c = cos[:, :, :t, :].to(dtype=x.dtype)
-            s = sin[:, :, :t, :].to(dtype=x.dtype)
+            c = cos[:, :, :t, :].to(dtype=work_dtype)
+            s = sin[:, :, :t, :].to(dtype=work_dtype)
     else:
         # cos/sin: (1, 1, max_len, D/2) -> base: (max_len, D/2)
         base_c = cos[0, 0]
         base_s = sin[0, 0]
         # Gather -> (B, T, D/2) -> (B, 1, T, D/2)
-        c = base_c[pos_ids].unsqueeze(1).to(dtype=x.dtype)
-        s = base_s[pos_ids].unsqueeze(1).to(dtype=x.dtype)
-    x1, x2 = x.chunk(2, dim=-1)
-    return torch.cat([x1 * c - x2 * s, x1 * s + x2 * c], dim=-1)
+        c = base_c[pos_ids].unsqueeze(1).to(dtype=work_dtype)
+        s = base_s[pos_ids].unsqueeze(1).to(dtype=work_dtype)
+    xw = x.to(dtype=work_dtype) if x.dtype != work_dtype else x
+    x1, x2 = xw.chunk(2, dim=-1)
+    out = torch.cat([x1 * c - x2 * s, x1 * s + x2 * c], dim=-1)
+    return out.to(dtype=orig_dtype) if out.dtype != orig_dtype else out
 
 
 def compute_upper_seq_len(
@@ -217,6 +222,7 @@ class DiffV2Attention(nn.Module):
         use_subln: bool = False,
         attn_impl: str = "sdpa",
         fused_qkv: bool = True,
+        lambda_bounds: tuple[float, float] | None = None,
     ):
         super().__init__()
         if d_model % n_heads != 0:
@@ -238,6 +244,13 @@ class DiffV2Attention(nn.Module):
         self.use_subln = bool(use_subln)
         self.attn_impl = str(attn_impl)
         self.fused_qkv = bool(fused_qkv)
+        if lambda_bounds is not None:
+            lo, hi = float(lambda_bounds[0]), float(lambda_bounds[1])
+            if not (0.0 <= lo < hi <= 1.0):
+                raise ValueError(f"lambda_bounds must satisfy 0 <= lo < hi <= 1, got {lambda_bounds}")
+            self.lambda_bounds: tuple[float, float] | None = (lo, hi)
+        else:
+            self.lambda_bounds = None
 
         self.q_dim = self.n_heads * self.head_dim
         self.kv_dim = self.n_kv_heads * self.head_dim
@@ -292,7 +305,12 @@ class DiffV2Attention(nn.Module):
             k2 = self._expand_kv(k2)
             v = self._expand_kv(v)
 
-            lam = torch.sigmoid(self.lambda_proj(x)).transpose(1, 2).unsqueeze(-1)  # (B, H, T, 1)
+            lam_sig = torch.sigmoid(self.lambda_proj(x)).transpose(1, 2).unsqueeze(-1)  # (B, H, T, 1)
+            if self.lambda_bounds is not None:
+                lo, hi = self.lambda_bounds
+                lam = lo + (hi - lo) * lam_sig
+            else:
+                lam = lam_sig
             a1 = torch.softmax(torch.matmul(q1 * self.scale, k1.transpose(-2, -1)), dim=-1)
             a2 = torch.softmax(torch.matmul(q2 * self.scale, k2.transpose(-2, -1)), dim=-1)
             out = torch.matmul(a1 - lam * a2, v)
@@ -329,7 +347,12 @@ class DiffV2Attention(nn.Module):
                 lam_raw = self.lambda_proj(x)
 
             v = v_raw.reshape(B, T, self.n_kv_heads, self.head_dim).transpose(1, 2)
-            lam = torch.sigmoid(lam_raw).transpose(1, 2).unsqueeze(-1)  # (B, H, T, 1)
+            lam_sig = torch.sigmoid(lam_raw).transpose(1, 2).unsqueeze(-1)  # (B, H, T, 1)
+            if self.lambda_bounds is not None:
+                lo, hi = self.lambda_bounds
+                lam = lo + (hi - lo) * lam_sig
+            else:
+                lam = lam_sig
 
             # Keep fused F.rms_norm(..., weight) inside q1_norm/q2_norm/k1_norm/k2_norm so autograd
             # never saves both pre-norm and post-norm tensors (saving ~2.4 GB HBM traffic across 12
@@ -354,8 +377,10 @@ class DiffV2Attention(nn.Module):
             q12 = apply_rope_indexed(q12, cos, sin, pos_ids)
             k12 = apply_rope_indexed(k12, cos, sin, pos_ids)
 
-            use_diff_math = self.attn_impl == "diff_fused_math" or (
-                self.attn_impl == "auto" and x.device.type == "tpu" and T <= 192
+            # Audit #6 P0-3 length safety: never materialize quadratic (B, 2H, T, T) scores for T > 1024
+            use_diff_math = (
+                (self.attn_impl == "diff_fused_math" and T <= 1024)
+                or (self.attn_impl == "auto" and x.device.type == "tpu" and T <= 192)
             )
             if use_diff_math:
                 # Algebraic DiffV2 factorization: (A1 - lam * A2) @ V == A1 @ V - lam * (A2 @ V).
@@ -449,6 +474,9 @@ class PureRoPEDiffV2Block(nn.Module):
         use_qk_norm: bool = True,
         use_subln: bool = False,
         attn_impl: str = "sdpa",
+        lambda_bounds: tuple[float, float] | None = None,
+        layer_scale_init: float = 0.0,
+        drop_path: float = 0.0,
     ):
         super().__init__()
         self.ln_attn = RMSNorm(d_model)
@@ -460,9 +488,32 @@ class PureRoPEDiffV2Block(nn.Module):
             use_qk_norm=use_qk_norm,
             use_subln=use_subln,
             attn_impl=attn_impl,
+            lambda_bounds=lambda_bounds,
         )
         self.ln_ff = RMSNorm(d_model)
         self.ff = SwiGLUConformerFFN(d_model, ffn_dim, dropout)
+        ls_val = float(layer_scale_init)
+        if ls_val < 0.0:
+            raise ValueError(f"layer_scale_init must be >= 0.0, got {layer_scale_init}")
+        if ls_val > 0.0:
+            # 1D LayerScale parameters (excluded from weight decay by ndim < 2)
+            self.ls_attn: nn.Parameter | None = nn.Parameter(torch.full((d_model,), ls_val))
+            self.ls_ff: nn.Parameter | None = nn.Parameter(torch.full((d_model,), ls_val))
+        else:
+            self.ls_attn = None
+            self.ls_ff = None
+        dp = float(drop_path)
+        if not (0.0 <= dp < 1.0):
+            raise ValueError(f"drop_path must be in [0.0, 1.0), got {drop_path}")
+        self.drop_path = dp
+
+    def _apply_drop_path(self, h: torch.Tensor) -> torch.Tensor:
+        if self.drop_path <= 0.0 or not self.training:
+            return h
+        keep_prob = 1.0 - self.drop_path
+        shape = (h.shape[0],) + (1,) * (h.ndim - 1)
+        rand = h.new_empty(shape).bernoulli_(keep_prob)
+        return h * rand / keep_prob
 
     def forward(
         self,
@@ -471,8 +522,14 @@ class PureRoPEDiffV2Block(nn.Module):
         sin: torch.Tensor,
         pos_ids: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        x = x + self.attn(self.ln_attn(x), cos, sin, pos_ids=pos_ids)
-        x = x + self.ff(self.ln_ff(x))
+        a = self.attn(self.ln_attn(x), cos, sin, pos_ids=pos_ids)
+        if self.ls_attn is not None:
+            a = a * self.ls_attn
+        x = x + self._apply_drop_path(a)
+        f = self.ff(self.ln_ff(x))
+        if self.ls_ff is not None:
+            f = f * self.ls_ff
+        x = x + self._apply_drop_path(f)
         return x
 
 

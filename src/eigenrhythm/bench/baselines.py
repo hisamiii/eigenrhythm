@@ -173,11 +173,12 @@ class SASRecNet(nn.Module):
         x = self.emb_drop(self.item_emb(seq_1idx) + self.pos_emb(pos))
         causal = torch.triu(torch.ones((L, L), dtype=torch.bool, device=seq_1idx.device), diagonal=1)
         pad_mask = seq_1idx == 0
-        # Avoid all-True rows causing NaN in attention by unmasking last position if empty
+        # Audit #6 P0-11: unmask position 0 (not -1) for all-pad rows so causal query 0 can attend
+        # to key 0 instead of masking all keys and producing 100% NaN from softmax(-inf).
         all_pad = pad_mask.all(dim=1)
         if all_pad.any():
             pad_mask = pad_mask.clone()
-            pad_mask[all_pad, -1] = False
+            pad_mask[all_pad, 0] = False
         h = self.encoder(x, mask=causal, src_key_padding_mask=pad_mask)
         return self.out_norm(h)
 

@@ -50,10 +50,18 @@ def _file_size_mb(path: Path) -> float:
 def _cosine_similarity_np(a: np.ndarray, b: np.ndarray) -> float:
     af = np.asarray(a, dtype=np.float64).reshape(-1)
     bf = np.asarray(b, dtype=np.float64).reshape(-1)
+    # Audit #6 P0-8: fail closed on NaN/Inf so non-finite outputs can NEVER pass parity checks.
+    if not (np.isfinite(af).all() and np.isfinite(bf).all()):
+        raise ValueError("Non-finite values (NaN/Inf) detected in ONNX parity comparison")
     denom = float(np.linalg.norm(af) * np.linalg.norm(bf))
+    if not np.isfinite(denom):
+        raise ValueError("Non-finite norm detected in ONNX parity comparison")
     if denom < 1e-12:
         return 1.0 if float(np.max(np.abs(af - bf))) < 1e-6 else 0.0
-    return float(np.dot(af, bf) / denom)
+    cos = float(np.dot(af, bf) / denom)
+    if not np.isfinite(cos):
+        raise ValueError("Non-finite cosine similarity in ONNX parity comparison")
+    return cos
 
 
 def export_fp32_onnx(
@@ -299,14 +307,14 @@ def verify_onnx_parity(
                         o_pre = o_pre / np.maximum(np.linalg.norm(o_pre, axis=-1, keepdims=True), 1e-8)
                         c_pre = _cosine_similarity_np(p_pre, o_pre)
                         mrl_cos[f"d{di}"] = round(c_pre, 6)
-                        if c_pre < min_cosine:
+                        if not (np.isfinite(c_pre) and c_pre >= min_cosine):
                             raise AssertionError(
                                 f"ONNX MRL parity failed for cf_emb[:{di}] [{case_name}] ({onnx_path}): "
                                 f"cosine={c_pre:.6f} < {min_cosine}"
                             )
                 entry["mrl_cosines"] = mrl_cos
             case_rep[name] = entry
-            if cos < min_cosine:
+            if not (np.isfinite(cos) and cos >= min_cosine):
                 raise AssertionError(
                     f"ONNX parity failed for {name!r} [{case_name}] ({onnx_path}): cosine={cos:.6f} < {min_cosine}"
                 )

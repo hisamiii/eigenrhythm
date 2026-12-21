@@ -209,8 +209,9 @@ class TasteXfmrDPOLoss(nn.Module):
             w_nov = vm.float()
 
         valid_weight_sum = w_nov.sum().clamp(min=1e-6)
-        has_valid = vm.any().float()
-        loss_dpo = ((per_pair_dpo * w_nov).sum() / valid_weight_sum) * has_valid
+        has_valid = vm.any()
+        safe_dpo = torch.where(vm, per_pair_dpo * w_nov, torch.zeros_like(per_pair_dpo))
+        loss_dpo = torch.where(has_valid, safe_dpo.sum() / valid_weight_sum, safe_dpo.new_zeros(()))
 
         # Explicit reverse KL anchor KL(pi_theta || pi_ref) to frozen SFT reference (exact 0.0 when policy == ref).
         # Reverse (mode-seeking) KL satisfies 0 * log(0) = 0, letting the policy suppress rejected
@@ -231,7 +232,8 @@ class TasteXfmrDPOLoss(nn.Module):
                 log_r = F.log_softmax(r_masked, dim=-1)
                 prob_p = torch.softmax(p_masked, dim=-1).masked_fill(~cvm_safe, 0.0)
                 row_kl = (prob_p * (log_p - log_r).masked_fill(~cvm_safe, 0.0)).sum(dim=-1)
-                loss_kl = (row_kl * row_any.float()).sum() / row_any.float().sum().clamp(min=1.0)
+                safe_row_kl = torch.where(row_any, row_kl, torch.zeros_like(row_kl))
+                loss_kl = safe_row_kl.sum() / row_any.float().sum().clamp(min=1.0)
             else:
                 log_p = F.log_softmax(p_full, dim=-1)
                 log_r = F.log_softmax(r_full, dim=-1)
@@ -240,7 +242,8 @@ class TasteXfmrDPOLoss(nn.Module):
             loss_kl = loss_kl.clamp(min=0.0)
         else:
             drift_sq = 0.5 * ((s_pi_w - s_ref_w).pow(2) + (s_pi_l - s_ref_l).pow(2))
-            loss_kl = ((drift_sq * vm.float()).sum() / vm.float().sum().clamp(min=1.0)) * has_valid
+            safe_drift = torch.where(vm, drift_sq, torch.zeros_like(drift_sq))
+            loss_kl = torch.where(has_valid, safe_drift.sum() / vm.float().sum().clamp(min=1.0), safe_drift.new_zeros(()))
 
         total = loss_dpo + float(c.kl_anchor_weight) * loss_kl
 
@@ -572,6 +575,11 @@ class TasteIndexedRefLogitsModule(nn.Module):
         delta_prev_sec: torch.Tensor,
         session_boundary: torch.Tensor,
         hist_mask: torch.Tensor,
+        *,
+        rel_age_days: torch.Tensor | None = None,
+        prev_is_skip_proxy: torch.Tensor | None = None,
+        is_skip_proxy: torch.Tensor | None = None,
+        causal_completion_v2: torch.Tensor | None = None,
     ) -> torch.Tensor:
         if self.ref_model.training:
             self.ref_model.eval()
@@ -584,6 +592,10 @@ class TasteIndexedRefLogitsModule(nn.Module):
             recency_sec=recency_sec,
             delta_prev_sec=delta_prev_sec,
             session_boundary=session_boundary,
+            rel_age_days=rel_age_days,
+            prev_is_skip_proxy=prev_is_skip_proxy,
+            is_skip_proxy=is_skip_proxy,
+            causal_completion_v2=causal_completion_v2,
         )
         with torch.no_grad():
             out = self.ref_model(hist_audio, hist_eng, hist_mask, cand_audio=cand_audio)
@@ -641,6 +653,10 @@ class TasteIndexedDPOForwardLossModule(nn.Module):
         cand_valid_mask: torch.Tensor | None = None,
         seen_cand_mask: torch.Tensor | None = None,
         ref_logits: torch.Tensor | None = None,
+        rel_age_days: torch.Tensor | None = None,
+        prev_is_skip_proxy: torch.Tensor | None = None,
+        is_skip_proxy: torch.Tensor | None = None,
+        causal_completion_v2: torch.Tensor | None = None,
     ) -> torch.Tensor:
         cat = catalog_table_from_buffers(self)
         hist_audio = cat.gather_leading(hist_item_idx)
@@ -651,6 +667,10 @@ class TasteIndexedDPOForwardLossModule(nn.Module):
             recency_sec=recency_sec,
             delta_prev_sec=delta_prev_sec,
             session_boundary=session_boundary,
+            rel_age_days=rel_age_days,
+            prev_is_skip_proxy=prev_is_skip_proxy,
+            is_skip_proxy=is_skip_proxy,
+            causal_completion_v2=causal_completion_v2,
         )
         loss, _ = self.dpo_mod(
             hist_audio,

@@ -457,13 +457,27 @@ def train_taste_projector(
             norm_vals = vals_sp * inv_sqrt_d[rows_sp] * inv_sqrt_d[cols_sp]
             idx_sp = torch.tensor(np.stack([rows_sp, cols_sp]), dtype=torch.long)
             S_sp = torch.sparse_coo_tensor(idx_sp, torch.from_numpy(norm_vals), size=(n_nodes, n_nodes)).coalesce()
-            U, sig, _ = torch.svd_lowrank(S_sp, q=k_svd, niter=4)
-            u_emb = U * torch.sqrt(sig.clamp(min=1e-6)).unsqueeze(0)  # (N, k_svd)
-            if k_svd < model.svd_dim:
-                u_emb = F.pad(u_emb, (0, model.svd_dim - k_svd))
+            # Audit #6 P0-1: symmetric zero-diagonal / cross-artist matrices are indefinite;
+            # retain strictly positive eigenpairs ((U * V).sum(0) > 0.99 and rq > 0) so negative
+            # eigenvalues are NEVER sign-flipped into positive attraction targets.
+            q_over = min(n_nodes - 1, max(k_svd + 8, int(round(1.6 * k_svd))))
+            U, sig, V = torch.svd_lowrank(S_sp, q=q_over, niter=4)
+            align = (U * V).sum(dim=0)
+            rq = sig * align
+            pos_mask = (align > 0.99) & (rq > 1e-6)
+            pos_idx = torch.nonzero(pos_mask, as_tuple=False).reshape(-1)
+            if pos_idx.numel() > 0:
+                order = torch.argsort(rq[pos_idx], descending=True)[:k_svd]
+                keep = pos_idx[order]
+                assert float(align[keep].min().item()) > 0.99, "non-positive symmetric eigenpair retained"
+                u_emb = U[:, keep] * torch.sqrt(rq[keep]).unsqueeze(0)
+            else:
+                u_emb = torch.zeros((n_nodes, 0), dtype=U.dtype, device=U.device)
+            if u_emb.shape[1] < model.svd_dim:
+                u_emb = F.pad(u_emb, (0, model.svd_dim - u_emb.shape[1]))
             u_emb = F.normalize(u_emb, dim=-1)
             svd_targets = u_emb.to(device)
-            svd_valid = torch.from_numpy(deg > 0).to(device)
+            svd_valid = torch.from_numpy((deg > 0) & (u_emb.norm(dim=-1).cpu().numpy() > 1e-6)).to(device)
     except Exception as e:  # noqa: BLE001
         log.debug("spectral SVD anchor skipped: %s", e)
 

@@ -585,12 +585,15 @@ class ShardedTarDistillDataset(IterableDataset):
         shards = list(self.shard_paths)
         epoch = self._epoch
         self._epoch += 1
-        rng = np.random.default_rng(self.seed + epoch * 1009 + (wi.id if wi is not None else 0))
+        # Audit #6 P0-6: shuffle shards with a worker-INDEPENDENT seed BEFORE striding across workers
+        # so every shard is visited by exactly one worker (0% drop, 0% duplicate).
         if self.shuffle_shards and len(shards) > 1:
-            order = rng.permutation(len(shards))
+            shard_rng = np.random.default_rng(self.seed + epoch * 1009)
+            order = shard_rng.permutation(len(shards))
             shards = [shards[int(i)] for i in order]
         if wi is not None and wi.num_workers > 1:
             shards = shards[wi.id :: wi.num_workers]
+        rng = np.random.default_rng(self.seed + epoch * 1009 + (wi.id if wi is not None else 0))
 
         if self.shuffle_buffer <= 1:
             yield from self._raw_iter(shards, rng)

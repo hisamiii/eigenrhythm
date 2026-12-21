@@ -3064,29 +3064,51 @@ def _check_manifest_row_leakage(
     row: dict[str, Any],
     blocklist: BlocklistIndex,
 ) -> tuple[bool, str, dict[str, bool]]:
-    """Check one manifest row against the tightened blocklist across all dimensions."""
+    """Check one manifest row against the tightened blocklist across all dimensions.
+
+    Audit #6 P0-9: Always inspect raw `artist_raw`/`artist` and `title_raw`/`title` (which retain
+    `(feat. ...)` and `(X Remix)` credits) in addition to pre-normalized `norm_artist`/`norm_title`,
+    and read `row.get("itunes_artist_id")` directly.
+    """
+    araw = str(row.get("artist_raw") or row.get("artist") or "").strip()
+    traw = str(row.get("title_raw") or row.get("title") or "").strip()
     na = str(row.get("norm_artist", "")).strip()
     nt = str(row.get("norm_title", "")).strip()
+    eff_artist = araw or na
+    eff_title = traw or nt
     amb = str(row.get("artist_mbid", "")).strip().lower()
     amb_list = [str(m).strip().lower() for m in (row.get("artist_mbids") or ()) if str(m).strip()]
     if amb and amb not in amb_list:
         amb_list.append(amb)
     rmb = str(row.get("recording_mbid", "")).strip().lower()
     dz_aid = row.get("deezer_artist_id")
-    it_aid = _extract_itunes_artist_id_from_row(row)
+    it_aid = row.get("itunes_artist_id")
+    if it_aid is None or str(it_aid).strip() == "":
+        it_aid = _extract_itunes_artist_id_from_row(row)
     extra_tokens = [str(t).strip() for t in (row.get("artist_tokens") or ()) if str(t).strip()]
 
     blocked, reason = blocklist.is_blocked(
-        na,
-        nt,
+        eff_artist,
+        eff_title,
         recording_mbid=rmb or None,
         artist_mbids=amb_list,
         deezer_artist_id=dz_aid,
         itunes_artist_id=it_aid,
     )
+    if not blocked and (na or nt) and (na != eff_artist or nt != eff_title):
+        b_norm, r_norm = blocklist.is_blocked(
+            na or eff_artist,
+            nt or eff_title,
+            recording_mbid=rmb or None,
+            artist_mbids=amb_list,
+            deezer_artist_id=dz_aid,
+            itunes_artist_id=it_aid,
+        )
+        if b_norm:
+            blocked, reason = b_norm, r_norm
     if not blocked and extra_tokens:
         for tok in extra_tokens:
-            b2, r2 = blocklist.is_blocked(tok, nt)
+            b2, r2 = blocklist.is_blocked(tok, eff_title)
             if b2:
                 blocked, reason = b2, r2
                 break
@@ -3099,12 +3121,13 @@ def _check_manifest_row_leakage(
             ck = collapse_artist_key(v)
             if ck:
                 check_collapsed.add(ck)
-    if na:
-        for v in extract_candidate_artists(na, nt):
-            check_tokens.add(v)
-            ck = collapse_artist_key(v)
-            if ck:
-                check_collapsed.add(ck)
+    for a_cand, t_cand in ((araw, traw), (na, nt)):
+        if a_cand or t_cand:
+            for v in extract_candidate_artists(a_cand or None, t_cand or None):
+                check_tokens.add(v)
+                ck = collapse_artist_key(v)
+                if ck:
+                    check_collapsed.add(ck)
 
     src_hits: dict[str, bool] = {}
     for src_name, aset in blocklist.per_source_artists.items():

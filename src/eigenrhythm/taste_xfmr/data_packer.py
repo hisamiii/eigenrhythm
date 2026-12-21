@@ -520,6 +520,8 @@ class ZeroLeakageBlocklist:
         art_mbid: str | None = None,
         track_id: str | None = None,
         stem: str | None = None,
+        deezer_track_id: int | str | None = None,
+        itunes_track_id: int | str | None = None,
     ) -> tuple[bool, str]:
         if catalog is not None:
             cat = str(catalog)
@@ -527,8 +529,13 @@ class ZeroLeakageBlocklist:
                 return True, f"blocked_track_idx:{cat}"
             if artist_id is not None and int(artist_id) in self.blocked_artist_ids.get(cat, set()):
                 return True, f"blocked_artist_id:{cat}"
-        if (track_id or stem) and self.blocked_track_ids:
-            aliases = _expand_canonical_track_id_aliases(track_id=track_id, stem=stem)
+        if (track_id or stem or deezer_track_id is not None or itunes_track_id is not None) and self.blocked_track_ids:
+            aliases = _expand_canonical_track_id_aliases(
+                track_id=track_id,
+                stem=stem,
+                deezer_track_id=deezer_track_id,
+                itunes_track_id=itunes_track_id,
+            )
             if aliases & self.blocked_track_ids:
                 return True, "blocked_track_id"
         if rec_mbid and str(rec_mbid).strip().lower() in self.blocked_rec_mbids:

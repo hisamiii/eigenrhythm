@@ -695,6 +695,14 @@ class AMRadioMultiTeacherLoss(nn.Module):
         return total, metrics
 
 
+def recommended_siglip_init_bias(batch_size: int) -> float:
+    """Batch-size-calibrated SigLIP initial bias `-ln(max(B, 16))` (Audit #6 P0-12).
+
+    Prevents `(B - 1) * sigmoid(init_bias)` from drifting linearly with batch size `B`.
+    """
+    return -math.log(float(max(int(batch_size), 16)))
+
+
 class Stage2SigLIPTasteLoss(nn.Module):
     """Stage 2 Global ListenBrainz SigLIP 2 Taste Alignment + MRL `[64, 128, 256]` + Acoustic Anchor.
 
@@ -714,7 +722,8 @@ class Stage2SigLIPTasteLoss(nn.Module):
         self,
         *,
         init_scale: float = 10.0,
-        init_bias: float = -4.0,
+        init_bias: float | None = -4.0,
+        target_batch_size: int | None = None,
         min_logit_scale: float = 1.0,
         max_logit_scale: float = 40.0,
         siglip_weight: float = 1.0,
@@ -743,6 +752,12 @@ class Stage2SigLIPTasteLoss(nn.Module):
         self.max_logit_scale = float(max_logit_scale)
         self.siglip_weight = float(siglip_weight)
         eff_init_scale = max(float(init_scale), self.min_logit_scale)
+        if target_batch_size is not None:
+            eff_init_bias = recommended_siglip_init_bias(int(target_batch_size))
+        elif init_bias is None:
+            eff_init_bias = -4.0
+        else:
+            eff_init_bias = float(init_bias)
         self.mrl_dims = tuple(int(d) for d in mrl_dims)
         # Per-MRL-prefix temperature & bias (FM-10 fix: d=64 has 4x higher random cosine variance than d=256)
         self.logit_scale_by_dim = nn.ParameterDict({
@@ -750,12 +765,12 @@ class Stage2SigLIPTasteLoss(nn.Module):
             for d in self.mrl_dims
         })
         self.logit_bias_by_dim = nn.ParameterDict({
-            str(d): nn.Parameter(torch.tensor(float(init_bias), dtype=torch.float32))
+            str(d): nn.Parameter(torch.tensor(eff_init_bias, dtype=torch.float32))
             for d in self.mrl_dims
         })
         # Fallback parameters for non-MRL dimensions (e.g., direct siglip_loss calls with arbitrary D)
         self.logit_scale = nn.Parameter(torch.tensor(math.log(eff_init_scale), dtype=torch.float32))
-        self.logit_bias = nn.Parameter(torch.tensor(float(init_bias), dtype=torch.float32))
+        self.logit_bias = nn.Parameter(torch.tensor(eff_init_bias, dtype=torch.float32))
         self.hard_neg_weight = float(hard_neg_weight)
         self.anchor_weight = float(anchor_weight)
         self.gram_anchor_weight = float(gram_anchor_weight)
