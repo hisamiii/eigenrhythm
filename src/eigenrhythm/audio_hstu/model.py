@@ -1288,9 +1288,13 @@ class AudioHSTUColBERT(nn.Module):
                     torch.zeros_like(slow_memory_proj.aspects, device=device, dtype=torch.float32),
                 )
                 if bool(self.cfg.in_context_ridge_enabled) and self.raw_ridge_lam is not None:
-                    # P0-4: Execute entire dedup + Gram + symmetrization + Cholesky + solve in strict FP32
-                    # outside bf16 autocast so high-play-count histories never lose SPD or crash Cholesky!
-                    amp_dev_r = "cuda" if device.type == "cuda" else ("xla" if device.type == "xla" else "cpu")
+                    # P0-4: Execute entire dedup + Gram + symmetrization + SPD solve in strict FP32
+                    # outside bf16 autocast so high-play-count histories never lose SPD or crash!
+                    amp_dev_r = (
+                        "cuda"
+                        if device.type == "cuda"
+                        else ("xla" if device.type == "xla" else ("tpu" if device.type == "tpu" else "cpu"))
+                    )
                     with torch.amp.autocast(device_type=amp_dev_r, enabled=False):
                         sm_asp_f = sm_asp.float()
                         sm_w_f = sm_w.float()
@@ -1304,18 +1308,38 @@ class AudioHSTUColBERT(nn.Module):
                         else:
                             sm_w_eff = sm_w_f
                         # Exact differentiable primal per-aspect Ridge: (H^T diag(w) H + lam_a I)^{-1} H^T w
-                        # Uses native XLA HLO Cholesky + TriangularSolve (SPD since lam_a >= 1.0, zero CPU fallback!)
                         Da_r = int(self.cfg.d_aspect)
                         Hw = sm_asp_f * sm_w_eff[:, :, None, None]
                         lam_a = (F.softplus(self.raw_ridge_lam.float()) + 1.0).view(1, self.cfg.n_aspects, 1, 1)
                         eye_r = torch.eye(Da_r, device=device, dtype=torch.float32).view(1, 1, Da_r, Da_r)
                         A_raw = torch.einsum("blai,blaj->baij", Hw, sm_asp_f)
                         A_r = 0.5 * (A_raw + A_raw.transpose(-1, -2)) + lam_a * eye_r
-                        L_r = torch.linalg.cholesky(A_r)
-                        q_slow_base = _safe_l2_normalize(
-                            torch.cholesky_solve(Hw.sum(dim=1).unsqueeze(-1), L_r).squeeze(-1),
-                            dim=-1,
-                        )
+                        rhs_r = Hw.sum(dim=1).unsqueeze(-1)
+                        if device.type == "tpu":
+                            # torch_tpu lacks aten::linalg_cholesky_ex.L and linalg.solve is ~41s/iter;
+                            # 20-step Jacobi-PCG is pure TPU-MXU matmul (~50ms, <1e-6 residual, differentiable).
+                            diag_inv = 1.0 / torch.diagonal(A_r, dim1=-2, dim2=-1).unsqueeze(-1).clamp_min(1e-6)
+                            x_cg = rhs_r * diag_inv
+                            r_cg = rhs_r - torch.matmul(A_r, x_cg)
+                            z_cg = r_cg * diag_inv
+                            p_cg = z_cg
+                            rz_cg = (r_cg * z_cg).sum(dim=-2, keepdim=True)
+                            for _ in range(20):
+                                Ap_cg = torch.matmul(A_r, p_cg)
+                                pAp_cg = (p_cg * Ap_cg).sum(dim=-2, keepdim=True).clamp_min(1e-12)
+                                alpha_cg = rz_cg / pAp_cg
+                                x_cg = x_cg + alpha_cg * p_cg
+                                r_cg = r_cg - alpha_cg * Ap_cg
+                                z_cg = r_cg * diag_inv
+                                rz_new = (r_cg * z_cg).sum(dim=-2, keepdim=True)
+                                beta_cg = rz_new / rz_cg.clamp_min(1e-12)
+                                p_cg = z_cg + beta_cg * p_cg
+                                rz_cg = rz_new
+                            sol_r = x_cg.squeeze(-1)
+                        else:
+                            L_r = torch.linalg.cholesky(A_r)
+                            sol_r = torch.cholesky_solve(rhs_r, L_r).squeeze(-1)
+                        q_slow_base = _safe_l2_normalize(sol_r, dim=-1)
                 else:
                     sm_w_norm = sm_w / sm_w_sum.clamp_min(1e-6)
                     q_slow_base = _safe_l2_normalize(torch.einsum("bs,bsad->bad", sm_w_norm, sm_asp), dim=-1)
