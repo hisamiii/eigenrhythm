@@ -106,14 +106,20 @@ class TemperedAttentiveStatsPool(nn.Module):
         self.temperature = float(temperature)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        # V12-01 / w2_audit_er_07: compute attention-weighted moments strictly in FP32 outside
+        # fp16 autocast so |x| >= ~256 never overflows `diff * diff` to +inf.
         logits = self.score(x).float() / self.temperature
-        w = torch.softmax(logits, dim=1)  # (B, T, 1)
-        w_t = w.to(dtype=x.dtype).transpose(1, 2)  # (B, 1, T)
-        mean = torch.bmm(w_t, x).squeeze(1)
-        diff = x - mean.unsqueeze(1)
-        var = torch.bmm(w_t, diff * diff).squeeze(1).float()
-        std = torch.sqrt(var.clamp_min(0.0) + 1e-6).to(dtype=x.dtype)
-        return torch.cat([mean, std], dim=-1)
+        dev_type = x.device.type
+        amp_dev = "cuda" if dev_type == "cuda" else ("xla" if dev_type == "xla" else ("tpu" if dev_type == "tpu" else "cpu"))
+        with torch.amp.autocast(device_type=amp_dev, enabled=False):
+            xf = x.float()
+            w = torch.softmax(logits, dim=1)  # (B, T, 1) fp32
+            w_t = w.transpose(1, 2)  # (B, 1, T) fp32
+            mean = torch.bmm(w_t, xf).squeeze(1)
+            diff = xf - mean.unsqueeze(1)
+            var = torch.bmm(w_t, diff * diff).squeeze(1)
+            std = torch.sqrt(var.clamp_min(0.0) + 1e-6)
+        return torch.cat([mean.to(dtype=x.dtype), std.to(dtype=x.dtype)], dim=-1)
 
 
 class _SingleAspectTapAdapter(nn.Module):

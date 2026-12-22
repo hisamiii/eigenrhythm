@@ -41,6 +41,7 @@ class EncoderV3LossOutput:
     anchor_622b: torch.Tensor
     dino_preview: torch.Tensor
     optional_teachers: torch.Tensor
+    anchor_v3_aspect: torch.Tensor | None = None
 
 
 def apply_variable_w_crop_dropout(
@@ -190,6 +191,45 @@ def compute_622b_anchor_loss(
     if n_heads == 0:
         return zero
     return total / float(n_heads)
+
+
+def compute_v3_aspect_anchor_loss(
+    outputs: Mapping[str, torch.Tensor],
+    ref_outputs: Mapping[str, torch.Tensor] | None,
+    valid_mask: torch.Tensor | None = None,
+    *,
+    include_taste_direct: bool = True,
+) -> torch.Tensor:
+    """Cosine anchor on all active V3 aspects directly against frozen `v3_init` reference aspects.
+
+    Prevents Phase-2 aspect adapters and `SongStructureAggNet` from drifting unanchored into a
+    mean-shift cone while `#622b` trunk anchor only constrains legacy acoustic heads.
+    """
+    pred_asp = outputs["aspects"].float()
+    zero = pred_asp.new_zeros((), dtype=torch.float32)
+    if ref_outputs is None or "aspects" not in ref_outputs:
+        return zero
+    ref_asp = ref_outputs["aspects"].detach().float()
+    B, M, _D = pred_asp.shape
+    n_use = M if include_taste_direct else min(M, 7)
+    if B == 0 or n_use == 0:
+        return zero
+    device = pred_asp.device
+    vm = (
+        torch.ones((B,), device=device, dtype=torch.bool)
+        if valid_mask is None
+        else valid_mask.to(device=device, dtype=torch.bool)
+    )
+    p = pred_asp[:, :n_use, :]
+    r = ref_asp[:, :n_use, :]
+    finite_ok = torch.isfinite(p).all(dim=(-2, -1)) & torch.isfinite(r).all(dim=(-2, -1))
+    ok = vm & finite_ok
+    p_n = F.normalize(torch.nan_to_num(p, nan=0.0, posinf=0.0, neginf=0.0), dim=-1, eps=1e-6)
+    r_n = F.normalize(torch.nan_to_num(r, nan=0.0, posinf=0.0, neginf=0.0), dim=-1, eps=1e-6)
+    cos_err = (1.0 - (p_n * r_n).sum(dim=-1)).mean(dim=-1)  # (B,)
+    ok_f = ok.float()
+    denom = ok_f.sum()
+    return torch.where(denom > 0.0, (cos_err * ok_f).sum() / denom.clamp_min(1.0), zero)
 
 
 def compute_preview_parity_dino_loss(
@@ -349,18 +389,21 @@ def compute_encoder_v3_aux_losses(
     teacher_masks: Mapping[str, torch.Tensor] | None = None,
     uniformity_cov_weight: float = 0.05,
     uniformity_var_weight: float = 0.05,
+    mean_norm_weight: float = 1.0,
     cross_aspect_decorr_weight: float = 0.05,
     anchor_622b_weight: float = 0.05,
+    anchor_v3_aspect_weight: float = 0.0,
     dino_preview_weight: float = 0.0,
     optional_teacher_weight: float = 0.25,
     include_taste_direct: bool = True,
 ) -> EncoderV3LossOutput:
-    """Compute all auxiliary `EncoderV3` regularization, cross-aspect decorr, `#622b` anchor, opt-in DINO-A, and masked vocal/teacher losses."""
+    """Compute all auxiliary `EncoderV3` regularization, cross-aspect decorr, `#622b` + `v3_init` anchors, opt-in DINO-A, and masked vocal/teacher losses."""
     l_cov, l_var = compute_aspect_uniformity_loss(
         outputs["aspects"],
         valid_mask=valid_mask,
         cov_weight=1.0 if float(uniformity_cov_weight) > 0.0 else 0.0,
         var_weight=1.0 if float(uniformity_var_weight) > 0.0 else 0.0,
+        mean_norm_weight=float(mean_norm_weight),
         include_taste_direct=include_taste_direct,
     )
     l_decorr = (
@@ -373,6 +416,16 @@ def compute_encoder_v3_aux_losses(
         else outputs["aspects"].new_zeros((), dtype=torch.float32)
     )
     l_anc = compute_622b_anchor_loss(outputs, ref_622b_outputs, valid_mask=valid_mask)
+    l_anc_v3 = (
+        compute_v3_aspect_anchor_loss(
+            outputs,
+            ref_622b_outputs,
+            valid_mask=valid_mask,
+            include_taste_direct=include_taste_direct,
+        )
+        if float(anchor_v3_aspect_weight) > 0.0 and ref_622b_outputs is not None
+        else outputs["aspects"].new_zeros((), dtype=torch.float32)
+    )
     l_dino = (
         compute_preview_parity_dino_loss(outputs["aspects"], ema_full_aspects, valid_mask=valid_mask)
         if float(dino_preview_weight) > 0.0 and ema_full_aspects is not None
@@ -395,6 +448,7 @@ def compute_encoder_v3_aux_losses(
         + float(uniformity_var_weight) * l_var
         + float(cross_aspect_decorr_weight) * l_decorr
         + float(anchor_622b_weight) * l_anc
+        + float(anchor_v3_aspect_weight) * l_anc_v3
         + float(dino_preview_weight) * l_dino
         + float(optional_teacher_weight) * l_teach
     )
@@ -406,4 +460,5 @@ def compute_encoder_v3_aux_losses(
         anchor_622b=l_anc,
         dino_preview=l_dino,
         optional_teachers=l_teach,
+        anchor_v3_aspect=l_anc_v3,
     )

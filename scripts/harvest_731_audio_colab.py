@@ -18,9 +18,12 @@ Key guarantees:
 from __future__ import annotations
 
 import argparse
+import bz2
+import concurrent.futures
 import hashlib
 import io
 import json
+import lzma
 import os
 import resource
 import shutil
@@ -98,8 +101,14 @@ def check_disk_guard(path: Path, min_free_gib: float) -> tuple[bool, float]:
     return free >= min_free_gib, free
 
 
+_ENCODER_CACHE: dict[tuple[str, str], bool] = {}
+
+
 def ffmpeg_has_encoder(encoder_name: str, *, ffmpeg_bin: str = "ffmpeg") -> bool:
-    """Return True if the given encoder name is compiled into ffmpeg."""
+    """Return True if the given encoder name is compiled into ffmpeg (cached)."""
+    key = (ffmpeg_bin, encoder_name)
+    if key in _ENCODER_CACHE:
+        return _ENCODER_CACHE[key]
     try:
         res = subprocess.run(
             [ffmpeg_bin, "-hide_banner", "-encoders"],
@@ -108,13 +117,15 @@ def ffmpeg_has_encoder(encoder_name: str, *, ffmpeg_bin: str = "ffmpeg") -> bool
             check=False,
             timeout=10,
         )
-        if res.returncode != 0:
-            return False
-        for line in res.stdout.splitlines():
-            parts = line.split()
-            if len(parts) >= 2 and parts[1] == encoder_name:
-                return True
-        return False
+        ok = False
+        if res.returncode == 0:
+            for line in res.stdout.splitlines():
+                parts = line.split()
+                if len(parts) >= 2 and parts[1] == encoder_name:
+                    ok = True
+                    break
+        _ENCODER_CACHE[key] = ok
+        return ok
     except Exception:
         return False
 
@@ -126,12 +137,24 @@ def build_ffmpeg_cmd(
     samplerate: int = 24000,
     channels: int = 2,
     opus_bitrate: str = "64k",
+    opus_complexity: int = 10,
     codec: str = "libopus",
     ffmpeg_bin: str = "ffmpeg",
 ) -> list[str]:
     """Build full-length transcode command (STRICTLY ZERO duration-cropping flags)."""
     if codec == "libopus":
-        enc_args = ["-c:a", "libopus", "-b:a", str(opus_bitrate), "-vbr", "on", "-application", "audio"]
+        enc_args = [
+            "-c:a",
+            "libopus",
+            "-b:a",
+            str(opus_bitrate),
+            "-vbr",
+            "on",
+            "-compression_level",
+            str(int(opus_complexity)),
+            "-application",
+            "audio",
+        ]
     elif codec == "flac":
         enc_args = ["-c:a", "flac", "-compression_level", "5"]
     elif codec == "opus":
@@ -167,11 +190,11 @@ def _transcode_via_soundfile_opus(
     in_path: Path,
     out_path: Path,
     *,
-    samplerate: int = 24000,
+    samplerate: int = 48000,
     channels: int = 2,
     compression_level: float = 0.85,
 ) -> tuple[bool, str]:
-    """Fallback 24kHz stereo OGG/OPUS encode via libsndfile when ffmpeg lacks libopus."""
+    """Fallback 48kHz stereo OGG/OPUS encode via libsndfile when ffmpeg lacks libopus (Opus RFC 6716 is 48kHz native)."""
     import numpy as np
     import soundfile as sf
 
@@ -258,16 +281,24 @@ def verify_and_transcode_audio(
     min_duration_s: float = DEFAULT_MIN_DURATION_S,
     max_duration_s: float = DEFAULT_MAX_DURATION_S,
     preserve_codec: bool = False,
-    samplerate: int = 24000,
+    samplerate: int = 48000,
     channels: int = 2,
     opus_bitrate: str = "64k",
+    opus_complexity: int = 10,
     truncation_tol_s: float = 2.0,
 ) -> tuple[Path | None, dict[str, Any], str]:
-    """Verify full-length duration and optionally transcode to 24kHz stereo OGG/OPUS.
+    """Verify full-length duration and optionally transcode to 48kHz stereo OGG/OPUS (Opus RFC 6716 native rate).
 
+    Downstream 24kHz consumers resample at decode time; requesting a non-48kHz Opus rate fails closed
+    instead of silently auto-resampling to 48kHz.
     Returns (output_path_or_none, audio_meta, status) where status in
-    {'ok', 'skip_short', 'skip_long', 'err_probe', 'err_transcode', 'err_truncated'}.
+    {'ok', 'skip_short', 'skip_long', 'err_probe', 'err_transcode', 'err_truncated', 'err_samplerate'}.
     """
+    if (not preserve_codec) and int(samplerate) != 48000:
+        raise ValueError(
+            f"Opus (RFC 6716) only supports 48000 Hz output, got samplerate={samplerate}. "
+            "Use samplerate=48000 and resample to 24000 Hz at decode time."
+        )
     try:
         in_meta = probe_audio_duration(in_path)
     except Exception as exc:
@@ -294,6 +325,7 @@ def verify_and_transcode_audio(
                 samplerate=samplerate,
                 channels=channels,
                 opus_bitrate=opus_bitrate,
+                opus_complexity=opus_complexity,
                 codec="libopus",
             )
             res = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=180)
@@ -373,7 +405,8 @@ def _load_drive_access_token(
             if "access_token" in info and "refresh_token" not in info and "client_id" not in info:
                 tok = str(info["access_token"]).strip()
                 return tok, (lambda: tok)
-            creds = Credentials.from_authorized_user_info(info, scopes=scopes)
+            eff_scopes = info.get("scopes") or scopes
+            creds = Credentials.from_authorized_user_info(info, scopes=eff_scopes)
             if not creds.valid:
                 creds.refresh(Request())
 
@@ -413,10 +446,12 @@ class DriveV3Client:
         return h
 
     def _request_with_retry(self, method: str, url: str, **kwargs: Any) -> requests.Response:
+        # w2_audit_er_16 F1: pop caller headers ONCE outside retry loop so retries preserve X-Upload-* headers
+        extra_headers = kwargs.pop("headers", None)
         last_exc: Exception | None = None
         for attempt in range(self.max_retries):
             try:
-                hdrs = self._headers(kwargs.pop("headers", None))
+                hdrs = self._headers(extra_headers)
                 resp = self._sess.request(method, url, headers=hdrs, timeout=180, **kwargs)
                 if resp.status_code in (429, 500, 502, 503, 504):
                     time.sleep(min(2.0**attempt, 30.0))
@@ -598,8 +633,10 @@ class HttpRangeRemoteZip:
 
     def __init__(self, url: str, *, session: requests.Session | None = None) -> None:
         self.url = url
-        self._sess = session or requests.Session()
-        h = self._sess.head(url, allow_redirects=True, timeout=30)
+        self._base_sess = session
+        self._local = threading.local()
+        sess = self._get_session()
+        h = sess.head(url, allow_redirects=True, timeout=30)
         h.raise_for_status()
         accept = str(h.headers.get("Accept-Ranges", "")).lower()
         if "bytes" not in accept:
@@ -608,15 +645,35 @@ class HttpRangeRemoteZip:
         self._index: dict[str, tuple[int, int, int, int]] = {}  # name -> (method, comp_size, uncomp_size, lfh_off)
         self._parse_central_directory()
 
+    def _get_session(self) -> requests.Session:
+        if self._base_sess is not None:
+            return self._base_sess
+        s = getattr(self._local, "sess", None)
+        if s is None:
+            s = requests.Session()
+            self._local.sess = s
+        return s
+
     def _get_range(self, start: int, end: int) -> bytes:
-        resp = self._sess.get(
-            self.url,
-            headers={"Range": f"bytes={start}-{end}"},
-            timeout=120,
-        )
-        if resp.status_code not in (200, 206):
-            resp.raise_for_status()
-        return resp.content
+        sess = self._get_session()
+        for attempt in range(5):
+            try:
+                resp = sess.get(
+                    self.url,
+                    headers={"Range": f"bytes={start}-{end}"},
+                    timeout=120,
+                )
+                if resp.status_code in (200, 206):
+                    return resp.content
+                if resp.status_code in (429, 500, 502, 503, 504):
+                    time.sleep(min(2.0**attempt, 16.0))
+                    continue
+                resp.raise_for_status()
+            except Exception:
+                if attempt + 1 >= 5:
+                    raise
+                time.sleep(min(2.0**attempt, 16.0))
+        raise RuntimeError(f"Range fetch failed after retries: {start}-{end}")
 
     def _parse_central_directory(self) -> None:
         tail_len = min(self.size, 65536 + 1024)
@@ -699,6 +756,10 @@ class HttpRangeRemoteZip:
             return raw
         if method == 8:
             return zlib.decompress(raw, -zlib.MAX_WBITS)
+        if method == 12:
+            return bz2.decompress(raw)
+        if method == 14:
+            return lzma.decompress(raw)
         raise ValueError(f"unsupported ZIP compression method {method} for {name}")
 
 
@@ -713,6 +774,10 @@ class HarvesterStats:
     bytes_packed: int = 0
     bytes_uploaded: int = 0
     started_at: float = field(default_factory=time.monotonic)
+
+
+class DailyUploadCapReached(RuntimeError):
+    """Raised cleanly when uploaded bytes reach --max-upload-gb safety ceiling."""
 
 
 class ShardPacker:
@@ -730,6 +795,7 @@ class ShardPacker:
         shard_index: int = 0,
         target_shard_bytes: int = int(DEFAULT_TARGET_SHARD_GB * (1024**3)),
         min_free_disk_gib: float = DEFAULT_MIN_FREE_DISK_GIB,
+        max_upload_bytes: int = 0,
         resume_state_path: Path | None = None,
         stats: HarvesterStats | None = None,
     ) -> None:
@@ -740,6 +806,7 @@ class ShardPacker:
         self.shard_index = int(shard_index)
         self.target_shard_bytes = int(target_shard_bytes)
         self.min_free_disk_gib = float(min_free_disk_gib)
+        self.max_upload_bytes = int(max_upload_bytes)
         self.resume_state_path = resume_state_path or (work_dir / f"resume_state_{shard_index:04d}.json")
         self.stats = stats or HarvesterStats()
 
@@ -752,6 +819,8 @@ class ShardPacker:
         self._cur_entries: list[dict[str, Any]] = []
         self._cur_bytes: int = 0
         self._cur_duration_s: float = 0.0
+        self._lock = threading.Lock()
+        self._seen_in_cur_shard: set[str] = set()
 
         self._load_local_resume()
 
@@ -779,6 +848,13 @@ class ShardPacker:
             name = str(sc.get("name", ""))
             if name.startswith(prefix) and name.endswith(".tar.json"):
                 part_str = name[len(prefix) : -len(".tar.json")]
+                if part_str.isdigit():
+                    max_part = max(max_part, int(part_str))
+        # w2_audit_er_16 F3: also scan existing .tar files so part_idx never collides with an orphaned .tar
+        for tf_item in self.drive.list_files(self.folder_id, suffix=".tar"):
+            tname = str(tf_item.get("name", ""))
+            if tname.startswith(prefix) and tname.endswith(".tar"):
+                part_str = tname[len(prefix) : -len(".tar")]
                 if part_str.isdigit():
                     max_part = max(max_part, int(part_str))
         if max_part + 1 > self.part_idx:
@@ -813,46 +889,56 @@ class ShardPacker:
         self._cur_duration_s = 0.0
 
     def add_track(self, audio_path: Path, candidate: Mapping[str, Any], audio_meta: Mapping[str, Any]) -> bool:
-        """Add one verified full-length track to the active shard; auto-flushes on target size."""
+        """Thread-safe add of one verified full-length track; auto-flushes on target size."""
         cid = str(candidate["candidate_id"])
-        if cid in self.completed_ids:
-            self.stats.tracks_skip_resume += 1
-            return False
-        if self._cur_tar is None:
-            self._open_new_shard()
-        assert self._cur_tar is not None
+        with self._lock:
+            if cid in self.completed_ids or cid in self._seen_in_cur_shard:
+                self.stats.tracks_skip_resume += 1
+                return False
+            if self._cur_tar is None:
+                self._open_new_shard()
+            assert self._cur_tar is not None
 
-        arcname = str(audio_meta["arcname"])
-        self._cur_tar.add(audio_path, arcname=arcname)
-        entry = {
-            "candidate_id": cid,
-            "source_tier": candidate.get("source_tier", ""),
-            "source": candidate.get("source", ""),
-            "catalog_track_id": candidate.get("catalog_track_id", ""),
-            "recording_mbid": candidate.get("recording_mbid", ""),
-            "artist_mbid": candidate.get("artist_mbid", ""),
-            "artist": candidate.get("artist", ""),
-            "title": candidate.get("title", ""),
-            "is_upgrade_from_30s": bool(candidate.get("is_upgrade_from_30s", False)),
-            "non_ascii": bool(candidate.get("non_ascii", False)),
-            "organic": bool(candidate.get("organic", False)),
-            "mega_track_users": int(candidate.get("mega_track_users", 0)),
-            "mega_track_plays": int(candidate.get("mega_track_plays", 0)),
-            **dict(audio_meta),
-        }
-        self._cur_entries.append(entry)
-        sz = int(audio_meta["bytes"])
-        self._cur_bytes += sz
-        self._cur_duration_s += float(audio_meta["duration_s"])
-        self.stats.tracks_ok += 1
-        self.stats.bytes_packed += sz
+            arcname = str(audio_meta["arcname"])
+            self._cur_tar.add(audio_path, arcname=arcname)
+            entry = {
+                "candidate_id": cid,
+                "source_tier": candidate.get("source_tier", ""),
+                "source": candidate.get("source", ""),
+                "catalog_track_id": candidate.get("catalog_track_id", ""),
+                "recording_mbid": candidate.get("recording_mbid", ""),
+                "artist_mbid": candidate.get("artist_mbid", ""),
+                "artist": candidate.get("artist", ""),
+                "title": candidate.get("title", ""),
+                "is_upgrade_from_30s": bool(candidate.get("is_upgrade_from_30s", False)),
+                "non_ascii": bool(candidate.get("non_ascii", False)),
+                "organic": bool(candidate.get("organic", False)),
+                "mega_track_users": int(candidate.get("mega_track_users", 0)),
+                "mega_track_plays": int(candidate.get("mega_track_plays", 0)),
+                **dict(audio_meta),
+            }
+            self._cur_entries.append(entry)
+            self._seen_in_cur_shard.add(cid)
+            sz = int(audio_meta["bytes"])
+            self._cur_bytes += sz
+            self._cur_duration_s += float(audio_meta["duration_s"])
+            self.stats.tracks_ok += 1
+            self.stats.bytes_packed += sz
 
-        ok, _free_g = check_disk_guard(self.work_dir, self.min_free_disk_gib)
-        if self._cur_bytes >= self.target_shard_bytes or not ok:
-            self.flush_shard()
-        return True
+            ok, _free_g = check_disk_guard(self.work_dir, self.min_free_disk_gib)
+            if self._cur_bytes >= self.target_shard_bytes or not ok:
+                self._flush_shard_locked()
+            if self.max_upload_bytes > 0 and self.stats.bytes_uploaded >= self.max_upload_bytes:
+                raise DailyUploadCapReached(
+                    f"reached max_upload_bytes={self.max_upload_bytes} (uploaded={self.stats.bytes_uploaded})"
+                )
+            return True
 
     def flush_shard(self) -> dict[str, Any] | None:
+        with self._lock:
+            return self._flush_shard_locked()
+
+    def _flush_shard_locked(self) -> dict[str, Any] | None:
         """Finalize tar with `manifest.json`, MD5-verify Drive upload, upload sidecar, delete local tar."""
         if self._cur_tar is None or self._cur_tar_path is None:
             return None
@@ -883,35 +969,56 @@ class ShardPacker:
         self._cur_tar.close()
         self._cur_tar = None
         self._cur_tar_path = None
+        cur_duration_s = float(self._cur_duration_s)
+        # w2_audit_er_15 F1 + w2_audit_er_16 F2/F3:
+        # 1) Advance & persist part_idx BEFORE network uploads so a failed upload can NEVER reuse a shard name.
+        # 2) Clear in-memory shard buffer atomically (never silently dropped by _open_new_shard on retry).
+        # 3) Upload sidecar BEFORE tar (with local md5/sha256/bytes) so resume is conservative and never blind
+        #    to an uploaded shard; on upload failure revert tracks_ok accounting so stats never claim silent success.
+        self._cur_entries = []
+        self._cur_bytes = 0
+        self._cur_duration_s = 0.0
+        self._seen_in_cur_shard.clear()
+        self.part_idx += 1
+        self._save_local_resume()
 
-        # Upload shard tar & verify remote MD5 + size BEFORE deleting local copy
-        tar_up = self.drive.upload_file_verified(
-            tar_path,
-            self.folder_id,
-            remote_name=tar_path.name,
-            mime_type="application/x-tar",
-        )
-
+        local_md5, local_sha256, local_size = md5_and_sha256_file(tar_path)
         completed_in_shard = [str(e["candidate_id"]) for e in entries]
         sidecar_path = tar_path.with_suffix(".tar.json")
         sidecar_obj = {
             "shard_name": tar_path.name,
-            "tar_drive_id": tar_up["id"],
-            "tar_md5": tar_up["md5"],
-            "tar_sha256": tar_up["sha256"],
-            "tar_bytes": tar_up["size"],
+            "tar_md5": local_md5,
+            "tar_sha256": local_sha256,
+            "tar_bytes": local_size,
             "n_tracks": len(entries),
-            "total_duration_s": round(self._cur_duration_s, 3),
+            "total_duration_s": round(cur_duration_s, 3),
             "completed_candidate_ids": completed_in_shard,
+            "upload_order": "sidecar_first",
             "uploaded_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         }
         sidecar_path.write_text(json.dumps(sidecar_obj, indent=2), encoding="utf-8")
-        self.drive.upload_file_verified(
-            sidecar_path,
-            self.folder_id,
-            remote_name=sidecar_path.name,
-            mime_type="application/json",
-        )
+
+        try:
+            sc_up = self.drive.upload_file_verified(
+                sidecar_path,
+                self.folder_id,
+                remote_name=sidecar_path.name,
+                mime_type="application/json",
+            )
+            tar_up = self.drive.upload_file_verified(
+                tar_path,
+                self.folder_id,
+                remote_name=tar_path.name,
+                mime_type="application/x-tar",
+            )
+        except Exception:
+            # Roll back tracks_ok so failed-flush tracks are never silently reported as uploaded
+            self.stats.tracks_ok = max(0, int(self.stats.tracks_ok) - len(entries))
+            self.stats.tracks_err += len(entries)
+            raise
+
+        sidecar_obj["sidecar_drive_id"] = sc_up["id"]
+        sidecar_obj["tar_drive_id"] = tar_up["id"]
 
         # Delete local shard & sidecar IMMEDIATELY after verified upload
         tar_path.unlink(missing_ok=True)
@@ -919,12 +1026,8 @@ class ShardPacker:
 
         self.completed_ids.update(completed_in_shard)
         self.uploaded_shards.append(sidecar_obj)
-        self.part_idx += 1
         self.stats.shards_uploaded += 1
         self.stats.bytes_uploaded += int(tar_up["size"])
-        self._cur_entries = []
-        self._cur_bytes = 0
-        self._cur_duration_s = 0.0
         self._save_local_resume()
         return sidecar_obj
 
@@ -1008,28 +1111,41 @@ def _process_fma_candidates(
     tmp_dir: Path,
     args: argparse.Namespace,
     stats: HarvesterStats,
+    *,
+    cap_event: threading.Event | None = None,
 ) -> None:
     if not fma_rows:
         return
     url = str(fma_rows[0]["download_url"])
-    print(f"[fma_full] opening HTTP Range ZIP64 index for {url} ({len(fma_rows):,} targets)...", flush=True)
+    workers = max(1, int(getattr(args, "download_workers", 1)))
+    print(
+        f"[fma_full] opening HTTP Range ZIP64 index for {url} ({len(fma_rows):,} targets, workers={workers})...",
+        flush=True,
+    )
     rzip = HttpRangeRemoteZip(url)
     enc_dir = tmp_dir / "enc"
     raw_dir = tmp_dir / "raw"
     enc_dir.mkdir(parents=True, exist_ok=True)
     raw_dir.mkdir(parents=True, exist_ok=True)
+    cap_ev = cap_event or threading.Event()
+    stat_lock = threading.Lock()
+    inflight_sem = threading.Semaphore(max(workers * 3, 24))
 
-    for c in fma_rows:
-        cid = str(c["candidate_id"])
-        if cid in packer.completed_ids:
-            stats.tracks_skip_resume += 1
-            continue
-        member = str(c["archive_member"])
-        if not rzip.has_member(member):
-            stats.tracks_err += 1
-            continue
+    def _one_fma(c: dict[str, Any]) -> None:
         raw_p = raw_dir / f"fma_{int(c['fma_track_id']):06d}.mp3"
         try:
+            if cap_ev.is_set():
+                return
+            cid = str(c["candidate_id"])
+            if cid in packer.completed_ids:
+                with stat_lock:
+                    stats.tracks_skip_resume += 1
+                return
+            member = str(c["archive_member"])
+            if not rzip.has_member(member):
+                with stat_lock:
+                    stats.tracks_err += 1
+                return
             raw_p.write_bytes(rzip.read_member(member))
             out_p, ameta, status = verify_and_transcode_audio(
                 raw_p,
@@ -1039,21 +1155,47 @@ def _process_fma_candidates(
                 max_duration_s=args.max_dur_s,
                 preserve_codec=args.preserve_codec,
                 opus_bitrate=args.opus_bitrate,
+                opus_complexity=getattr(args, "opus_complexity", 5),
             )
             if status == "ok" and out_p is not None:
-                packer.add_track(out_p, c, ameta)
-                out_p.unlink(missing_ok=True)
+                try:
+                    packer.add_track(out_p, c, ameta)
+                except DailyUploadCapReached:
+                    cap_ev.set()
+                    raise
+                finally:
+                    out_p.unlink(missing_ok=True)
             elif status == "skip_short":
-                stats.tracks_skip_short += 1
+                with stat_lock:
+                    stats.tracks_skip_short += 1
             elif status == "skip_long":
-                stats.tracks_skip_long += 1
+                with stat_lock:
+                    stats.tracks_skip_long += 1
             else:
-                stats.tracks_err += 1
+                with stat_lock:
+                    stats.tracks_err += 1
+        except DailyUploadCapReached:
+            cap_ev.set()
+            raise
         except Exception as exc:
-            stats.tracks_err += 1
-            print(f"[fma_full] err {cid}: {exc}", flush=True)
+            with stat_lock:
+                stats.tracks_err += 1
+            print(f"[fma_full] err {c.get('candidate_id')}: {exc}", flush=True)
         finally:
             raw_p.unlink(missing_ok=True)
+            inflight_sem.release()
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
+        futs: list[concurrent.futures.Future[None]] = []
+        for c in fma_rows:
+            if cap_ev.is_set():
+                break
+            inflight_sem.acquire()
+            futs.append(ex.submit(_one_fma, c))
+        for f in futs:
+            f.result()
+    if cap_ev.is_set():
+        raise DailyUploadCapReached("daily upload cap reached during fma_full")
 
 
 def _process_jamendo_candidates(
@@ -1062,6 +1204,8 @@ def _process_jamendo_candidates(
     tmp_dir: Path,
     args: argparse.Namespace,
     stats: HarvesterStats,
+    *,
+    cap_event: threading.Event | None = None,
 ) -> None:
     if not jam_rows:
         return
@@ -1080,65 +1224,140 @@ def _process_jamendo_candidates(
     raw_dir = tmp_dir / "raw"
     enc_dir.mkdir(parents=True, exist_ok=True)
     raw_dir.mkdir(parents=True, exist_ok=True)
+    dl_workers = max(1, int(getattr(args, "jamendo_workers", 4)))
+    tc_workers = max(1, int(getattr(args, "transcode_workers", 4)))
+    cap_ev = cap_event or threading.Event()
+    stat_lock = threading.Lock()
+    inflight_sem = threading.Semaphore(max(tc_workers * 4, 32))
 
-    for sh in sorted(by_shard.keys()):
-        targets = by_shard[sh]
+    def _transcode_one(raw_p: Path, stem: str, c: dict[str, Any], sh: str) -> None:
+        try:
+            if cap_ev.is_set():
+                return
+            out_p, ameta, status = verify_and_transcode_audio(
+                raw_p,
+                enc_dir,
+                stem,
+                min_duration_s=args.min_dur_s,
+                max_duration_s=args.max_dur_s,
+                preserve_codec=args.preserve_codec,
+                opus_bitrate=args.opus_bitrate,
+                opus_complexity=getattr(args, "opus_complexity", 5),
+            )
+            if status == "ok" and out_p is not None:
+                try:
+                    packer.add_track(out_p, c, ameta)
+                except DailyUploadCapReached:
+                    cap_ev.set()
+                    raise
+                finally:
+                    out_p.unlink(missing_ok=True)
+            elif status == "skip_short":
+                with stat_lock:
+                    stats.tracks_skip_short += 1
+            elif status == "skip_long":
+                with stat_lock:
+                    stats.tracks_skip_long += 1
+            else:
+                with stat_lock:
+                    stats.tracks_err += 1
+        except DailyUploadCapReached:
+            cap_ev.set()
+            raise
+        except Exception as exc:
+            with stat_lock:
+                stats.tracks_err += 1
+            print(f"[jamendo:{sh}] err {c.get('candidate_id')}: {exc}", flush=True)
+        finally:
+            raw_p.unlink(missing_ok=True)
+            inflight_sem.release()
+
+    def _stream_shard(sh: str, targets: dict[str, dict[str, Any]], tc_ex: concurrent.futures.ThreadPoolExecutor) -> None:
+        if cap_ev.is_set():
+            return
         tar_name = (
             f"raw_30s_audio-low-{sh}.tar"
             if args.jamendo_quality == "low"
             else f"raw_30s_audio-{sh}.tar"
         )
         tar_url = f"{base_url}/{tar_name}"
-        print(f"[jamendo:{sh}] streaming {tar_url} ({len(targets):,} targets)...", flush=True)
-        with requests.get(tar_url, stream=True, timeout=60) as resp:
-            resp.raise_for_status()
-            resp.raw.decode_content = True
-            with tarfile.open(fileobj=resp.raw, mode="r|") as tf:
-                for member in tf:
-                    if not member.isfile():
+        submitted_cids: set[str] = set()
+        for attempt in range(5):
+            if cap_ev.is_set():
+                return
+            print(
+                f"[jamendo:{sh}] streaming {tar_url} ({len(targets):,} targets, attempt {attempt + 1}/5)...",
+                flush=True,
+            )
+            futs: list[concurrent.futures.Future[None]] = []
+            try:
+                with requests.get(tar_url, stream=True, timeout=60) as resp:
+                    if resp.status_code in (429, 500, 502, 503, 504):
+                        wait_s = min(5.0 * (2.0**attempt), 60.0)
+                        print(f"[jamendo:{sh}] HTTP {resp.status_code}, backing off {wait_s:.0f}s", flush=True)
+                        time.sleep(wait_s)
                         continue
-                    rel = member.name.lstrip("./")
-                    # Strip leading folder prefix if present (e.g. "00/1234.mp3" vs "audio/00/1234.mp3")
-                    c = targets.get(rel)
-                    if c is None:
-                        parts = rel.split("/")
-                        if len(parts) >= 2:
-                            c = targets.get(f"{parts[-2]}/{parts[-1]}")
-                    if c is None:
-                        continue
-                    cid = str(c["candidate_id"])
-                    if cid in packer.completed_ids:
-                        continue
-                    fobj = tf.extractfile(member)
-                    if fobj is None:
-                        continue
-                    stem = f"jam_full_{sh}_{Path(rel).stem}"
-                    raw_p = raw_dir / f"{stem}.mp3"
+                    resp.raise_for_status()
+                    resp.raw.decode_content = True
+                    with tarfile.open(fileobj=resp.raw, mode="r|") as tf:
+                        for member in tf:
+                            if cap_ev.is_set():
+                                break
+                            if not member.isfile():
+                                continue
+                            rel = member.name.lstrip("./")
+                            c = targets.get(rel)
+                            if c is None:
+                                parts = rel.split("/")
+                                if len(parts) >= 2:
+                                    c = targets.get(f"{parts[-2]}/{parts[-1]}")
+                            if c is None:
+                                continue
+                            cid = str(c["candidate_id"])
+                            if cid in packer.completed_ids or cid in submitted_cids:
+                                continue
+                            fobj = tf.extractfile(member)
+                            if fobj is None:
+                                continue
+                            stem = f"jam_full_{sh}_{Path(rel).stem}"
+                            raw_p = raw_dir / f"{stem}.mp3"
+                            data = fobj.read()
+                            inflight_sem.acquire()
+                            raw_p.write_bytes(data)
+                            submitted_cids.add(cid)
+                            futs.append(tc_ex.submit(_transcode_one, raw_p, stem, c, sh))
+                for f in futs:
+                    f.result()
+                print(f"[jamendo:{sh}] DONE submitted={len(submitted_cids):,}/{len(targets):,}", flush=True)
+                return
+            except DailyUploadCapReached:
+                for f in futs:
+                    f.cancel()
+                raise
+            except Exception as exc:
+                for f in futs:
                     try:
-                        raw_p.write_bytes(fobj.read())
-                        out_p, ameta, status = verify_and_transcode_audio(
-                            raw_p,
-                            enc_dir,
-                            stem,
-                            min_duration_s=args.min_dur_s,
-                            max_duration_s=args.max_dur_s,
-                            preserve_codec=args.preserve_codec,
-                            opus_bitrate=args.opus_bitrate,
-                        )
-                        if status == "ok" and out_p is not None:
-                            packer.add_track(out_p, c, ameta)
-                            out_p.unlink(missing_ok=True)
-                        elif status == "skip_short":
-                            stats.tracks_skip_short += 1
-                        elif status == "skip_long":
-                            stats.tracks_skip_long += 1
-                        else:
-                            stats.tracks_err += 1
-                    except Exception as exc:
-                        stats.tracks_err += 1
-                        print(f"[jamendo:{sh}] err {cid}: {exc}", flush=True)
-                    finally:
-                        raw_p.unlink(missing_ok=True)
+                        f.result()
+                    except Exception:
+                        pass
+                wait_s = min(5.0 * (2.0**attempt), 60.0)
+                print(f"[jamendo:{sh}] stream err (attempt {attempt + 1}/5): {exc}; backoff {wait_s:.0f}s", flush=True)
+                time.sleep(wait_s)
+        print(f"[jamendo:{sh}] GAVE_UP submitted={len(submitted_cids):,}/{len(targets):,}", flush=True)
+
+    print(
+        f"[jamendo] starting {len(by_shard)} shards (dl_workers={dl_workers}, tc_workers={tc_workers})",
+        flush=True,
+    )
+    with (
+        concurrent.futures.ThreadPoolExecutor(max_workers=tc_workers) as tc_ex,
+        concurrent.futures.ThreadPoolExecutor(max_workers=dl_workers) as dl_ex,
+    ):
+        dl_futs = [dl_ex.submit(_stream_shard, sh, by_shard[sh], tc_ex) for sh in sorted(by_shard.keys())]
+        for f in dl_futs:
+            f.result()
+    if cap_ev.is_set():
+        raise DailyUploadCapReached("daily upload cap reached during mtg_jamendo_full")
 
 
 def _search_archive_org_cc(artist: str, *, max_items: int = 2) -> list[dict[str, Any]]:
@@ -1184,6 +1403,11 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--min-free-disk-gib", type=float, default=DEFAULT_MIN_FREE_DISK_GIB)
     p.add_argument("--preserve-codec", action="store_true", help="Store verified original audio bytes without Opus transcode.")
     p.add_argument("--opus-bitrate", type=str, default="64k")
+    p.add_argument("--opus-complexity", type=int, default=5, help="libopus -compression_level (0=fastest, 10=default).")
+    p.add_argument("--download-workers", type=int, default=12, help="Parallel HTTP download workers (FMA Range).")
+    p.add_argument("--jamendo-workers", type=int, default=4, help="Parallel Jamendo tar streams (Freesound limits concurrency).")
+    p.add_argument("--transcode-workers", type=int, default=8, help="Parallel ffmpeg transcode workers.")
+    p.add_argument("--max-upload-gb", type=float, default=0.0, help="0 = unlimited; stop cleanly after uploading >= N GiB.")
     p.add_argument("--max-tracks", type=int, default=0, help="0 = unlimited; >0 for smoke runs.")
     p.add_argument("--heartbeat-sec", type=float, default=DEFAULT_HEARTBEAT_SEC)
     return p.parse_args()
@@ -1221,6 +1445,7 @@ def main() -> int:
         shard_index=args.shard_index,
         target_shard_bytes=int(args.target_shard_gb * (1024**3)),
         min_free_disk_gib=args.min_free_disk_gib,
+        max_upload_bytes=int(args.max_upload_gb * (1024**3)) if args.max_upload_gb > 0 else 0,
         stats=stats,
     )
     synced = packer.sync_resume_from_drive()
@@ -1228,22 +1453,27 @@ def main() -> int:
 
     stop_ev = threading.Event()
     hb = _start_heartbeat_thread(stats, args.work_dir, stop_ev, interval_s=args.heartbeat_sec)
+    cap_reached = False
     try:
         with tempfile.TemporaryDirectory(dir=args.work_dir) as tmp_s:
             tmp_dir = Path(tmp_s)
             jam_rows = [r for r in rows if r.get("source") == "mtg_jamendo_full"]
             fma_rows = [r for r in rows if r.get("source") == "fma_full"]
-            if jam_rows:
-                _process_jamendo_candidates(jam_rows, packer, tmp_dir, args, stats)
             if fma_rows:
                 _process_fma_candidates(fma_rows, packer, tmp_dir, args, stats)
+            if jam_rows:
+                _process_jamendo_candidates(jam_rows, packer, tmp_dir, args, stats)
         packer.flush_shard()
+    except DailyUploadCapReached as exc:
+        cap_reached = True
+        print(f"[731-colab] DAILY CAP REACHED: {exc}", flush=True)
     finally:
         stop_ev.set()
         hb.join(timeout=2.0)
 
+    status = "PAUSED_CAP" if cap_reached else "DONE"
     print(
-        f"[731-colab] DONE: tracks_ok={stats.tracks_ok:,} skip_short={stats.tracks_skip_short:,} "
+        f"[731-colab] {status}: tracks_ok={stats.tracks_ok:,} skip_short={stats.tracks_skip_short:,} "
         f"skip_resume={stats.tracks_skip_resume:,} err={stats.tracks_err:,} "
         f"shards_uploaded={stats.shards_uploaded} up_gb={stats.bytes_uploaded / (1024**3):.2f}",
         flush=True,

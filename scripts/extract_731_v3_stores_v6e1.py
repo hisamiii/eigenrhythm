@@ -86,11 +86,12 @@ def decode_stereo_24k(raw_bytes: bytes, *, max_s: float = 30.0) -> np.ndarray:
         ]
         proc = subprocess.run(cmd, input=raw_bytes, capture_output=True, check=False)
         if proc.returncode != 0 or not proc.stdout:
-            return np.zeros((2, CHUNK_SAMPLES), dtype=np.float32)
+            err = proc.stderr.decode("utf-8", errors="replace").strip()[:200] if proc.stderr else "empty stdout"
+            raise RuntimeError(f"Audio decode failed (ffmpeg rc={proc.returncode}): {err}")
         arr = np.frombuffer(proc.stdout, dtype=np.float32)
         n = (arr.size // 2) * 2
         if n == 0:
-            return np.zeros((2, CHUNK_SAMPLES), dtype=np.float32)
+            raise RuntimeError("Audio decode produced 0 stereo samples")
         wav = arr[:n].reshape(-1, 2)[:max_samples].T
         return np.ascontiguousarray(wav, dtype=np.float32)
 
@@ -106,7 +107,6 @@ def slice_two_windows(wav: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         mask[0] = True
     # Second 15s window if track is >= 18s (at least 3s of real second-half audio)
     if T >= int(18.0 * SAMPLE_RATE):
-        s1 = min(T - CHUNK_SAMPLES, CHUNK_SAMPLES) if T >= CHUNK_SAMPLES else 0
         s1 = max(CHUNK_SAMPLES, 0) if T >= 2 * CHUNK_SAMPLES else max(0, T - CHUNK_SAMPLES)
         n1 = min(T - s1, CHUNK_SAMPLES)
         if n1 > 0:
@@ -299,6 +299,7 @@ def run_extraction(args: argparse.Namespace) -> dict[str, Any]:
     pending_iids: list[int] = []
     seen_slots = np.zeros((n_mega,), dtype=bool)
     nonfinite_count = 0
+    decode_errors = 0
     t_last_log = time.monotonic()
 
     def flush_batch() -> None:
@@ -389,7 +390,19 @@ def run_extraction(args: argparse.Namespace) -> dict[str, Any]:
                 pass
 
             if raw_items:
-                decoded = list(decode_pool.map(lambda kv: (kv[0], slice_two_windows(decode_stereo_24k(kv[1]))), raw_items))
+                def _decode_one(kv: tuple[int, bytes]) -> tuple[int, tuple[np.ndarray, np.ndarray] | None]:
+                    try:
+                        return (kv[0], slice_two_windows(decode_stereo_24k(kv[1])))
+                    except Exception:
+                        return (kv[0], None)
+
+                decoded_all = list(decode_pool.map(_decode_one, raw_items))
+                decoded = []
+                for iid_d, sl_d in decoded_all:
+                    if sl_d is None or not bool(sl_d[1].any()):
+                        decode_errors += 1
+                        continue
+                    decoded.append((iid_d, sl_d))
                 # Run CPU StereoMultiResFrontend in micro-chunks of 32 tracks (=64 15s windows)
                 fe_bs = 32
                 for k0 in range(0, len(decoded), fe_bs):
@@ -442,6 +455,7 @@ def run_extraction(args: argparse.Namespace) -> dict[str, Any]:
         "covered": covered,
         "coverage_pct": round(100.0 * covered / max(1, n_mega), 4),
         "nonfinite_batches": nonfinite_count,
+        "decode_errors": decode_errors,
         "step0_taste_direct_cos": round(step0_td_cos, 6),
         "aspect_norm_min": float(asp_norms.min()) if asp_norms.size else 0.0,
         "aspect_norm_mean": float(asp_norms.mean()) if asp_norms.size else 0.0,

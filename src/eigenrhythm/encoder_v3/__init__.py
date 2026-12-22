@@ -16,6 +16,7 @@ from eigenrhythm.encoder_v3.losses import (
     compute_encoder_v3_aux_losses,
     compute_optional_teacher_distill_loss,
     compute_preview_parity_dino_loss,
+    compute_v3_aspect_anchor_loss,
     compute_vocal_lyric_teacher_loss,
 )
 from eigenrhythm.encoder_v3.model import (
@@ -53,6 +54,7 @@ __all__ = [
     "compute_optional_teacher_distill_loss",
     "compute_preview_parity_dino_loss",
     "compute_relative_window_positions",
+    "compute_v3_aspect_anchor_loss",
     "compute_vocal_lyric_teacher_loss",
     "fit_aspect_p01_zca",
     "mask_mix_db_from_dynamics",

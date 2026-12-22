@@ -192,7 +192,7 @@ class AudioHSTULoss(nn.Module):
         if float(self.cfg.proto_balance_weight) > 0.0:
             # 2a. Prototype orthogonality / diversity across K_u prototypes per user & active aspect
             # Note: average over ALL active aspects (not g_u.detach()), so low-weight aspects cannot collapse!
-            if q_pos is not None and int(q_pos.shape[1]) > 1:
+            if q_pos is not None and B > 0 and int(q_pos.shape[1]) > 1:
                 qp = q_pos.float()  # (B, K_u, 8, Da)
                 K_u = int(qp.shape[1])
                 gram_p = torch.einsum("bmad,bnad->bamn", qp, qp)  # (B, 8, K_u, K_u)
@@ -239,7 +239,7 @@ class AudioHSTULoss(nn.Module):
 
         # 2d. #731 collapse fix: Aspect-gate g_u entropy / load-balance regularizer (prevents aspect death!)
         l_gate = zero
-        if float(self.cfg.gate_entropy_weight) > 0.0 and g_u is not None:
+        if float(self.cfg.gate_entropy_weight) > 0.0 and g_u is not None and B > 0:
             gf = g_u.float().clamp_min(0.0)  # (B, 8)
             M_g = int(gf.shape[-1])
             active_g = torch.ones((M_g,), device=device, dtype=torch.float32)

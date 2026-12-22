@@ -1315,27 +1315,49 @@ class AudioHSTUColBERT(nn.Module):
                         A_raw = torch.einsum("blai,blaj->baij", Hw, sm_asp_f)
                         A_r = 0.5 * (A_raw + A_raw.transpose(-1, -2)) + lam_a * eye_r
                         rhs_r = Hw.sum(dim=1).unsqueeze(-1)
-                        if device.type == "tpu":
-                            # torch_tpu lacks aten::linalg_cholesky_ex.L and linalg.solve is ~41s/iter;
-                            # 20-step Jacobi-PCG is pure TPU-MXU matmul (~50ms, <1e-6 residual, differentiable).
+                        if device.type == "tpu" or (
+                            device.type == "cuda" and getattr(torch.version, "hip", None) is not None
+                        ):
+                            # w2_audit_er_03: 32-step masked Jacobi-PCG with per-system convergence
+                            # freeze, NaN guard, and non-TPU exact Cholesky fallback on high residual.
                             diag_inv = 1.0 / torch.diagonal(A_r, dim1=-2, dim2=-1).unsqueeze(-1).clamp_min(1e-6)
-                            x_cg = rhs_r * diag_inv
+                            x_init = rhs_r * diag_inv
+                            x_cg = x_init
                             r_cg = rhs_r - torch.matmul(A_r, x_cg)
                             z_cg = r_cg * diag_inv
                             p_cg = z_cg
                             rz_cg = (r_cg * z_cg).sum(dim=-2, keepdim=True)
-                            for _ in range(20):
+                            rhs_norm_sq = (rhs_r * rhs_r).sum(dim=-2, keepdim=True).clamp_min(1e-12)
+                            tol_sq = 1e-12 * rhs_norm_sq
+                            for _ in range(32):
+                                r_norm_sq = (r_cg * r_cg).sum(dim=-2, keepdim=True)
+                                active = (r_norm_sq > tol_sq) & (rz_cg > 1e-24)
                                 Ap_cg = torch.matmul(A_r, p_cg)
-                                pAp_cg = (p_cg * Ap_cg).sum(dim=-2, keepdim=True).clamp_min(1e-12)
-                                alpha_cg = rz_cg / pAp_cg
+                                pAp_cg = (p_cg * Ap_cg).sum(dim=-2, keepdim=True)
+                                step_ok = active & (pAp_cg > 1e-24) & torch.isfinite(pAp_cg)
+                                alpha_cg = torch.where(step_ok, rz_cg / pAp_cg.clamp_min(1e-24), torch.zeros_like(rz_cg))
                                 x_cg = x_cg + alpha_cg * p_cg
                                 r_cg = r_cg - alpha_cg * Ap_cg
                                 z_cg = r_cg * diag_inv
                                 rz_new = (r_cg * z_cg).sum(dim=-2, keepdim=True)
-                                beta_cg = rz_new / rz_cg.clamp_min(1e-12)
-                                p_cg = z_cg + beta_cg * p_cg
-                                rz_cg = rz_new
-                            sol_r = x_cg.squeeze(-1)
+                                beta_cg = torch.where(
+                                    step_ok & (rz_cg > 1e-24),
+                                    rz_new / rz_cg.clamp_min(1e-24),
+                                    torch.zeros_like(rz_new),
+                                )
+                                p_cg = torch.where(step_ok, z_cg + beta_cg * p_cg, p_cg)
+                                rz_cg = torch.where(step_ok, rz_new, rz_cg)
+                            pcg_finite = torch.isfinite(x_cg).all(dim=-2, keepdim=True)
+                            rel_res_sq = (r_cg * r_cg).sum(dim=-2, keepdim=True) / rhs_norm_sq
+                            if device.type != "tpu" and (
+                                not bool(pcg_finite.all().item()) or float(rel_res_sq.max().item()) > 1e-8
+                            ):
+                                # Non-TPU (e.g. ROCm): fall back to exact Cholesky if PCG residual > 1e-4 or non-finite
+                                L_r = torch.linalg.cholesky(A_r)
+                                sol_r = torch.cholesky_solve(rhs_r, L_r).squeeze(-1)
+                            else:
+                                # TPU XLA-safe zero-host-sync NaN guard: fall back to Jacobi init per system
+                                sol_r = torch.where(pcg_finite, x_cg, x_init).squeeze(-1)
                         else:
                             L_r = torch.linalg.cholesky(A_r)
                             sol_r = torch.cholesky_solve(rhs_r, L_r).squeeze(-1)
@@ -1433,14 +1455,21 @@ class AudioHSTUColBERT(nn.Module):
         c_arc = torch.nan_to_num(cand_audio.arc_tokens.float(), nan=0.0, posinf=0.0, neginf=0.0)
 
         # Aspect-Routed ColBERT MaxSim: sum_{a=0..7} g_{u,a} * max_{m=1..K_u} <q_{u,m,a}, v_{c,a}>
+        # w2_audit_er_11: mask zero/padded arc tokens (norm <= 1e-6) so they never pin arc_sim >= 0.0
+        arc_valid = c_arc.norm(dim=-1) > 1e-6  # (C, R) or (B, C, R)
         if c_asp.ndim == 3:
             # Shared candidate pool: (C, 8, Da)
             sim_pm = torch.einsum("bmad,cad->bcma", q_pos, c_asp)  # (B, C, K_u, 8)
-            arc_sim = torch.einsum("bd,crd->bcr", q_arc, c_arc).max(dim=-1).values  # (B, C)
+            arc_dots = torch.einsum("bd,crd->bcr", q_arc, c_arc)  # (B, C, R)
+            arc_vm = arc_valid.unsqueeze(0)  # (1, C, R)
+            has_arc = arc_vm.any(dim=-1)  # (1, C)
+            arc_sim = torch.where(has_arc, arc_dots.masked_fill(~arc_vm, -1e9).max(dim=-1).values, torch.zeros_like(arc_dots[:, :, 0]))
         elif c_asp.ndim == 4:
             # Per-user candidate pool: (B, C, 8, Da)
             sim_pm = torch.einsum("bmad,bcad->bcma", q_pos, c_asp)  # (B, C, K_u, 8)
-            arc_sim = torch.einsum("bd,bcrd->bcr", q_arc, c_arc).max(dim=-1).values  # (B, C)
+            arc_dots = torch.einsum("bd,bcrd->bcr", q_arc, c_arc)  # (B, C, R)
+            has_arc = arc_valid.any(dim=-1)  # (B, C)
+            arc_sim = torch.where(has_arc, arc_dots.masked_fill(~arc_valid, -1e9).max(dim=-1).values, torch.zeros_like(arc_dots[:, :, 0]))
         else:
             raise ValueError(f"cand_audio.aspects must be 3D or 4D, got {tuple(cand_audio.aspects.shape)}")
 

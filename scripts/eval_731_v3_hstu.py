@@ -368,6 +368,7 @@ def prepare_eval_aspects_for_hstu(
     is_phase2_encoder_npz: bool = False,
     npz_aspect_zca_enabled: bool = False,
     fallback_apply_p01_zca: bool = False,
+    allow_mask: np.ndarray | None = None,
 ) -> tuple[np.ndarray, str, bool]:
     """Prepare aspects for AudioHSTU eval without raw-vs-ZCA mismatch or double-ZCA (Audit-8 P0-2).
 
@@ -395,7 +396,11 @@ def prepare_eval_aspects_for_hstu(
         return apply_aspect_p01_zca(asp_f, mu_np, mat_np), "ckpt_aspect_zca_state", True
 
     if fallback_apply_p01_zca:
-        return zca_whiten_aspects_preserve_frame(asp_f, eps_ratio=0.02, power=0.5), "eval_refit_p01_zca", True
+        return (
+            zca_whiten_aspects_preserve_frame(asp_f, eps_ratio=0.02, power=0.5, allow_mask=allow_mask),
+            "eval_refit_p01_zca",
+            True,
+        )
 
     return asp_f, "raw", False
 
@@ -411,8 +416,8 @@ def eval_scores_bench_p6(
     """Compute exact apples-to-apples bench_p6 metrics (cap2 + peak: ndcg@20, recall@50, roc_auc, cov@20, head/tail)."""
     assert_finite_array(scores, "bench_p6.scores")
     N = int(arts.shape[0])
-    nd_c2, r50_c2, auc_c2 = [], [], []
-    nd_pk, r50_pk = [], []
+    nd_c2, r50_c2, h20_c2, auc_c2 = [], [], [], []
+    nd_pk, r50_pk, h20_pk = [], [], []
     nd_tail, nd_head = [], []
     cov_c2_set: set[int] = set()
     cov_pk_set: set[int] = set()
@@ -428,12 +433,14 @@ def eval_scores_bench_p6(
         top_c2 = fast_rank_subset_artist_capped(sc_u, pool, arts, top_k=50, max_per_artist=2)
         m_c2 = extended_rank_metrics(top_c2, tgts)
         nd_c2.append(float(m_c2["ndcg@20"]))
+        h20_c2.append(float(m_c2["hit@20"]))
         r50_c2.append(float(m_c2["recall@50"]))
         cov_c2_set.update(int(x) for x in top_c2[:20])
 
         top_pk = fast_rank_subset_artist_capped(sc_u, pool, arts, top_k=50, max_per_artist=None)
         m_pk = extended_rank_metrics(top_pk, tgts)
         nd_pk.append(float(m_pk["ndcg@20"]))
+        h20_pk.append(float(m_pk["hit@20"]))
         r50_pk.append(float(m_pk["recall@50"]))
         cov_pk_set.update(int(x) for x in top_pk[:20])
 
@@ -451,9 +458,11 @@ def eval_scores_bench_p6(
 
     out: dict[str, Any] = {
         "cap2_ndcg@20": round(float(np.mean(nd_c2)), 5),
+        "cap2_hit@20": round(float(np.mean(h20_c2)), 5),
         "cap2_recall@50": round(float(np.mean(r50_c2)), 5),
         "cap2_cov@20_pct": round(100.0 * len(cov_c2_set) / float(N), 3),
         "peak_ndcg@20": round(float(np.mean(nd_pk)), 5),
+        "peak_hit@20": round(float(np.mean(h20_pk)), 5),
         "peak_recall@50": round(float(np.mean(r50_pk)), 5),
         "peak_cov@20_pct": round(100.0 * len(cov_pk_set) / float(N), 3),
         "cold_roc_auc": round(float(np.mean(auc_c2)), 5),
@@ -478,7 +487,7 @@ def eval_scores_ug1k(
     ext_plays = np.asarray(corpus["ext_track_plays"], dtype=np.float64)
     N = int(arts.shape[0])
 
-    nd_all, r50_all, auc_all = [], [], []
+    nd_all, h20_all, r50_all, auc_all = [], [], [], []
     nd_uug_full, nd_uug_sub, auc_uug = [], [], []
     nd_indie_sub, auc_indie = [], []
     cov20_set: set[int] = set()
@@ -496,6 +505,7 @@ def eval_scores_ug1k(
         top = fast_rank_subset_artist_capped(sc_u, pool, arts, top_k=50, max_per_artist=None)
         m = extended_rank_metrics(top, tgts)
         nd_all.append(float(m["ndcg@20"]))
+        h20_all.append(float(m["hit@20"]))
         r50_all.append(float(m["recall@50"]))
         cov20_set.update(int(x) for x in top[:20])
         rec_top20_plays.append(float(np.mean(ext_plays[top[:20]])))
@@ -523,6 +533,7 @@ def eval_scores_ug1k(
 
     return {
         "cold_ndcg@20": round(float(np.mean(nd_all)), 5),
+        "cold_hit@20": round(float(np.mean(h20_all)), 5),
         "cold_recall@50": round(float(np.mean(r50_all)), 5),
         "cold_roc_auc": round(float(np.mean(auc_all)), 5),
         "cov@20_pct": round(100.0 * len(cov20_set) / float(N), 3),
@@ -630,6 +641,12 @@ def eval_pure_audio_encoder_npz(
 
     # 3. Direct EncoderV3 aspects (if present): raw & P0-1 whitened, all-8 and 0%-CF acoustic-7
     if v3_aspects is not None:
+        allow_mask = build_eval_allow_mask(
+            int(v3_aspects.shape[0]),
+            suite=suite,
+            eval_users=eval_users,
+            corpus=corpus,
+        )
         for tag, asp_slice in (("v3_aspects_8", slice(0, 8)), ("v3_aspects_7_0cf", slice(0, 7))):
             specs_raw_v3: list[UnifiedViewSpec] = []
             specs_p01_v3: list[UnifiedViewSpec] = []
@@ -642,7 +659,14 @@ def eval_pure_audio_encoder_npz(
                         w_ridge=0.88, w_csls=0.12, ridge_lam=10.0, ridge_bg=3.0,
                     )
                 )
-                a_w, _ = fit_whiten_allow_only(a_vec, k=min(256, a_vec.shape[1]), eps_ratio=0.02, power=0.5, seed=seed)
+                a_w, _ = fit_whiten_allow_only(
+                    a_vec,
+                    allow_mask=allow_mask,
+                    k=min(256, a_vec.shape[1]),
+                    eps_ratio=0.02,
+                    power=0.5,
+                    seed=seed,
+                )
                 specs_p01_v3.append(
                     UnifiedViewSpec(
                         f"a{a_idx}_w", a_w, _compute_csls_r_cpu(a_w, k=5),
@@ -656,26 +680,72 @@ def eval_pure_audio_encoder_npz(
     return out
 
 
+def build_eval_allow_mask(
+    n_items: int,
+    *,
+    suite: str,
+    eval_users: list[dict[str, Any]] | None = None,
+    corpus: dict[str, Any] | None = None,
+) -> np.ndarray:
+    """Build zero-leakage `allow_mask` excluding ALL held-out eval `test_tracks` from whitening fits.
+
+    w2_audit_er_13 fix: ensures `fit_whiten_allow_only` and `zca_whiten_aspects_preserve_frame`
+    never fit statistics on held-out test target tracks.
+    """
+    mask = np.ones((int(n_items),), dtype=bool)
+    if suite == "bench_p6" and eval_users is not None:
+        for u in eval_users:
+            for t in (u.get("c_test_tracks") or u.get("test_tracks") or ()):
+                ti = int(t)
+                if 0 <= ti < int(n_items):
+                    mask[ti] = False
+    elif corpus is not None and "c_splits" in corpus:
+        for sp in corpus["c_splits"]:
+            for t in sp.test_tracks:
+                ti = int(t)
+                if 0 <= ti < int(n_items):
+                    mask[ti] = False
+    if int(mask.sum()) < 2:
+        raise ValueError(f"FAIL-CLOSED: allow_mask for suite={suite} has <2 allowed tracks ({int(mask.sum())}/{n_items})")
+    return mask
+
+
 def zca_whiten_aspects_preserve_frame(
     aspects: np.ndarray,
     *,
     eps_ratio: float = 0.02,
     power: float = 0.5,
+    allow_mask: np.ndarray | None = None,
 ) -> np.ndarray:
-    """ZCA whitening per aspect (`V @ diag((eig + lam)^-p) @ V^T`), preserving the coordinate frame of HSTU queries."""
+    """ZCA whitening per aspect (`V @ diag((eig + lam)^-p) @ V^T`), preserving the coordinate frame of HSTU queries.
+
+    When `allow_mask` is provided (bool `(N,)`), `mu` and `cov` are fit STRICTLY on `aspects[allow_mask]`
+    (zero held-out test-track leakage) and applied to all `N` rows.
+    """
     N, M, D = aspects.shape
+    if allow_mask is not None:
+        am = np.asarray(allow_mask, dtype=bool)
+        if am.shape != (N,):
+            raise ValueError(f"allow_mask shape {am.shape} != ({N},)")
+        n_fit = int(am.sum())
+        if n_fit < 2:
+            raise ValueError(f"allow_mask must have >= 2 True entries, got {n_fit}")
+    else:
+        am = None
+        n_fit = N
     out = np.empty((N, M, D), dtype=np.float32)
     for a in range(M):
         x = np.asarray(aspects[:, a, :], dtype=np.float64)
-        mu = x.mean(axis=0, keepdims=True)
-        xc = x - mu
-        cov = (xc.T @ xc) / max(N - 1, 1)
+        x_fit = x[am] if am is not None else x
+        mu = x_fit.mean(axis=0, keepdims=True)
+        xc_fit = x_fit - mu
+        cov = (xc_fit.T @ xc_fit) / max(n_fit - 1, 1)
         eigvals, eigvecs = np.linalg.eigh(cov)
         eigvals = np.maximum(eigvals, 0.0)
         lam = max(float(eps_ratio) * float(eigvals.mean()), 1e-7)
         inv_scale = np.power(eigvals + lam, -float(power))
         zca = (eigvecs * inv_scale[None, :]) @ eigvecs.T
-        xw = (xc @ zca).astype(np.float32)
+        xw = ((x - mu) @ zca).astype(np.float32)
         nrm = np.linalg.norm(xw, axis=-1, keepdims=True)
         out[:, a, :] = xw / np.maximum(nrm, 1e-8)
     return out
@@ -706,30 +776,37 @@ def build_hstu_user_batches_ug1k(
         ev = sp.train_events  # chronologically sorted [(ts, track_idx), ...]
         if not ev:
             continue
-        # Track cumulative causal play counts over full train history
+        # Track cumulative causal play counts, true inter-event dt, and true session IDs over full train history
+        # (w2_audit_er_13: never re-anchor dt/sess after fast-window truncation!)
         cum_counts: dict[int, int] = {}
         ev_plays = np.empty(len(ev), dtype=np.float32)
-        for j, (_, tid) in enumerate(ev):
+        ev_dt = np.empty(len(ev), dtype=np.float32)
+        ev_sess = np.empty(len(ev), dtype=np.int64)
+        sess = 0
+        prev_ts = int(ev[0][0])
+        for j, (ts, tid) in enumerate(ev):
             t_int = int(tid)
             c = cum_counts.get(t_int, 0) + 1
             cum_counts[t_int] = c
             ev_plays[j] = float(c)
-
-        # Fast window: most recent l_fast events
-        start = max(0, len(ev) - l_fast)
-        ev_f = ev[start:]
-        pl_f = ev_plays[start:]
-        sess = 0
-        prev_ts = int(ev_f[0][0])
-        for j, (ts, tid) in enumerate(ev_f):
             dt = max(0, int(ts) - prev_ts) if j > 0 else 0
             if j > 0 and dt >= 1800:
                 sess += 1
             prev_ts = int(ts)
+            ev_dt[j] = float(dt)
+            ev_sess[j] = sess
+
+        # Fast window: most recent l_fast events (preserving true boundary dt and cumulative session IDs)
+        start = max(0, len(ev) - l_fast)
+        ev_f = ev[start:]
+        pl_f = ev_plays[start:]
+        dt_f = ev_dt[start:]
+        sess_f = ev_sess[start:]
+        for j, (_ts, tid) in enumerate(ev_f):
             h_idx[u_i, j] = int(tid)
             h_mask[u_i, j] = True
-            h_dt[u_i, j] = float(dt)
-            h_sess[u_i, j] = sess
+            h_dt[u_i, j] = dt_f[j]
+            h_sess[u_i, j] = sess_f[j]
             h_plays[u_i, j] = pl_f[j]
             h_tier[u_i, j] = ENGAGEMENT_TIER_STICKY if pl_f[j] >= 3.0 else ENGAGEMENT_TIER_EXPLORATORY
 
@@ -1162,17 +1239,19 @@ def run_full_eval(args: argparse.Namespace) -> dict[str, Any]:
 
     v3_init_ckpt = ckpt_dir / "v3_init_from_622b.pt"
     p1_ckpt = ckpt_dir / "phase1_hstu_best.pt"
-    p2_ckpt = ckpt_dir / "phase2_joint_best.pt"
+    p2_name = str(getattr(args, "p2_ckpt_name", "") or "phase2_joint_best.pt")
+    p2_ckpt = ckpt_dir / p2_name
     for p in (v3_init_ckpt, p1_ckpt, p2_ckpt):
         if not p.is_file():
             raise FileNotFoundError(f"Missing required checkpoint: {p}")
 
     # Step 1: Extract or load cached V3 embeddings for both suites
     suites = ("bench_p6", "ug1k")
+    p2_cache_tag = "phase2_joint" if p2_name == "phase2_joint_best.pt" else Path(p2_name).stem
     cache_paths: dict[str, dict[str, Path]] = {
         s: {
             "v3_init": cache_dir / f"v3_init_{s}.npz",
-            "phase2_joint": cache_dir / f"phase2_joint_{s}.npz",
+            "phase2_joint": cache_dir / f"{p2_cache_tag}_{s}.npz",
         }
         for s in suites
     }
@@ -1311,15 +1390,25 @@ def run_full_eval(args: argparse.Namespace) -> dict[str, Any]:
                 fallback_apply_p01_zca=False,
             )
 
-            # 1. Standard 8-aspect AudioHSTU-ColBERT (raw MaxSim + post-hoc top5_csls)
+            # 1. Standard 8-aspect AudioHSTU-ColBERT (raw MaxSim + post-hoc top5_csls + LOO unseen-artist coherence)
             sc_out = score_hstu_catalog(
                 hstu_m, asp, arc, dyn, user_batches, device=device, user_bs=32, cand_chunk=4096, pure_audio_only=False
             )
+            sc_raw_m = sc_out["scores_raw"]
+            uniq_a, inv_a, cnt_a = np.unique(arts, return_inverse=True, return_counts=True)
+            a_sum = np.zeros((sc_raw_m.shape[0], len(uniq_a)), dtype=np.float32)
+            np.add.at(a_sum.T, inv_a, sc_raw_m.T)
+            denom_a = np.maximum(cnt_a[inv_a] - 1, 1).astype(np.float32)[None, :]
+            s_ar = np.where((cnt_a[inv_a] > 1)[None, :], (a_sum[:, inv_a] - sc_raw_m) / denom_a, sc_raw_m)
+            sc_ac = combine_track_and_artist_coherence(sc_raw_m, s_ar, arts, beta=0.35, tau=2.0, variance_preserve=True)
+
             m_res: dict[str, Any] = {
                 "aspect_zca_mode": zca_mode,
                 "raw_maxsim": _eval_sc_hstu(sc_out["scores_raw"]),
                 "top5_csls": _eval_sc_hstu(sc_out["scores_csls"]),
+                "artist_coherence_035": _eval_sc_hstu(sc_ac),
             }
+            del sc_ac, s_ar, a_sum
 
             # 2. Pure-audio 0%-CF mode (`pure_audio_only=True`, zeros aspect 7 v_taste_direct)
             sc_pa = score_hstu_catalog(
@@ -1334,8 +1423,38 @@ def run_full_eval(args: argparse.Namespace) -> dict[str, Any]:
                 m_res["zca_p01_skipped_already_applied"] = True
                 m_res["zca_p01_raw_maxsim"] = m_res["raw_maxsim"]
                 m_res["zca_p01_top5_csls"] = m_res["top5_csls"]
+                # Diagnostic for Phase-1 train-ZCA domain shift: compare train-fitted ZCA vs zero-leakage allow-only suite-refit ZCA on raw asp_raw (never double-ZCA)
+                if zca_mode == "ckpt_aspect_zca_state" and not is_p2_enc:
+                    suite_allow_mask = build_eval_allow_mask(
+                        int(asp_raw.shape[0]), suite=suite, eval_users=eval_users, corpus=corpus
+                    )
+                    asp_refit = zca_whiten_aspects_preserve_frame(
+                        asp_raw, eps_ratio=0.02, power=0.5, allow_mask=suite_allow_mask
+                    )
+                    sc_refit = score_hstu_catalog(
+                        hstu_m, asp_refit, arc, dyn, user_batches, device=device, user_bs=32, cand_chunk=4096, pure_audio_only=False
+                    )
+                    sr_m = sc_refit["scores_raw"]
+                    a_sum_r = np.zeros((sr_m.shape[0], len(uniq_a)), dtype=np.float32)
+                    np.add.at(a_sum_r.T, inv_a, sr_m.T)
+                    s_ar_r = np.where((cnt_a[inv_a] > 1)[None, :], (a_sum_r[:, inv_a] - sr_m) / denom_a, sr_m)
+                    sc_ac_r = combine_track_and_artist_coherence(sr_m, s_ar_r, arts, beta=0.35, tau=2.0, variance_preserve=True)
+                    m_res["eval_refit_p01_zca_diagnostic"] = {
+                        "raw_maxsim": _eval_sc_hstu(sc_refit["scores_raw"]),
+                        "top5_csls": _eval_sc_hstu(sc_refit["scores_csls"]),
+                        "artist_coherence_035": _eval_sc_hstu(sc_ac_r),
+                        "collapse_geometry": compute_hstu_collapse_geometry(
+                            sc_refit["scores_raw"], sc_refit["q_pos"], sc_refit["g_u"], sc_refit["c_asp_proj"]
+                        ),
+                    }
+                    del sc_refit, asp_refit, sc_ac_r, s_ar_r, a_sum_r
             else:
-                asp_zca = zca_whiten_aspects_preserve_frame(asp, eps_ratio=0.02, power=0.5)
+                suite_allow_mask = build_eval_allow_mask(
+                    int(asp.shape[0]), suite=suite, eval_users=eval_users, corpus=corpus
+                )
+                asp_zca = zca_whiten_aspects_preserve_frame(
+                    asp, eps_ratio=0.02, power=0.5, allow_mask=suite_allow_mask
+                )
                 sc_zca = score_hstu_catalog(
                     hstu_m, asp_zca, arc, dyn, user_batches, device=device, user_bs=32, cand_chunk=4096, pure_audio_only=False
                 )
@@ -1397,7 +1516,8 @@ def run_full_eval(args: argparse.Namespace) -> dict[str, Any]:
     results["total_elapsed_s"] = round(time.perf_counter() - t_start, 2)
     results["rss_peak_gib"] = round(rss_gib(), 3)
 
-    out_json = ckpt_dir / "eval_731_metrics.json"
+    out_json = Path(args.out_json) if getattr(args, "out_json", "") else (ckpt_dir / "eval_731_metrics.json")
+    out_json.parent.mkdir(parents=True, exist_ok=True)
     tmp = out_json.with_name(f".tmp_{os.getpid()}_{out_json.name}")
     tmp.write_text(json.dumps(results, indent=2), encoding="utf-8")
     os.replace(tmp, out_json)
@@ -1509,6 +1629,7 @@ def run_single_hstu_eval(args: argparse.Namespace) -> dict[str, Any]:
 def main() -> int:
     p = argparse.ArgumentParser(description="Offline zero-leakage eval for #731 V6E1 checkpoints.")
     p.add_argument("--ckpt-dir", default=str(DEFAULT_CKPT_DIR))
+    p.add_argument("--p2-ckpt-name", default="phase2_joint_best.pt", help="Filename of Phase-2 checkpoint inside --ckpt-dir")
     p.add_argument("--single-hstu-ckpt", default="", help="Optional single Phase-1 HSTU checkpoint to eval against cached v3_init npz")
     p.add_argument("--v3-cache-dir", default=str(DEFAULT_CKPT_DIR / "eval_cache"))
     p.add_argument("--apply-p01-zca", action="store_true", help="Apply unsupervised audio-only P0-1 ZCA to cached aspects")

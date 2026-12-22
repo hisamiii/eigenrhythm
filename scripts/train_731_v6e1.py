@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import hashlib
 import json
 import logging
 import math
@@ -92,6 +93,7 @@ from eigenrhythm.encoder_v3 import (  # noqa: E402
     compute_aspect_uniformity_loss,
     compute_cross_aspect_decorrelation_loss,
     compute_encoder_v3_aux_losses,
+    compute_preview_parity_dino_loss,
     fit_aspect_p01_zca,
 )
 
@@ -1133,8 +1135,12 @@ class MegaTasteGraphSampler:
             if has_plays:
                 plays_f = np.maximum(plays_arr[fast_st:fast_en], 1)
             else:
+                # W1 audit_11 F1: compute global causal play counts from user start `st` (not truncated `fast_st`)
                 plays_f = np.empty(n_fast, dtype=np.int64)
                 seen_cnt: dict[int, int] = {}
+                if fast_st > st:
+                    for tid_pre in item_idx_arr[st:fast_st].tolist():
+                        seen_cnt[tid_pre] = seen_cnt.get(tid_pre, 0) + 1
                 for ti, tid in enumerate(it_f.tolist()):
                     c_tid = seen_cnt.get(tid, 0) + 1
                     seen_cnt[tid] = c_tid
@@ -1299,6 +1305,8 @@ class PreExtractedV3EmbeddingStore:
         self.arc_tokens: np.ndarray | None = None
         self.dynamics_16: np.ndarray | None = None
         self.aspect_zca_state: dict[str, Any] | None = None
+        store_zca_baked = False
+        store_sidecar_zca: dict[str, Any] | None = None
 
         if self.path.is_dir():
             asp_p = self.path / "aspects.npy"
@@ -1311,10 +1319,13 @@ class PreExtractedV3EmbeddingStore:
                 self.arc_tokens = np.load(arc_p, mmap_mode="r")
             if dyn_p.is_file():
                 self.dynamics_16 = np.load(dyn_p, mmap_mode="r")
+            baked_p = self.path / "aspect_zca_enabled.npy"
+            if baked_p.is_file():
+                store_zca_baked = bool(np.asarray(np.load(baked_p)).item())
             mu_p = self.path / "zca_mu.npy"
             mat_p = self.path / "zca_mat.npy"
             if mu_p.is_file() and mat_p.is_file():
-                self.aspect_zca_state = {
+                store_sidecar_zca = {
                     "mu": torch.from_numpy(np.asarray(np.load(mu_p), dtype=np.float32)),
                     "mat": torch.from_numpy(np.asarray(np.load(mat_p), dtype=np.float32)),
                     "enabled": True,
@@ -1331,8 +1342,10 @@ class PreExtractedV3EmbeddingStore:
                 self.arc_tokens = np.asarray(z["arc_tokens"], dtype=np.float32)
             if "dynamics_16" in z:
                 self.dynamics_16 = np.asarray(z["dynamics_16"], dtype=np.float32)
+            if "aspect_zca_enabled" in z.files:
+                store_zca_baked = bool(np.asarray(z["aspect_zca_enabled"]).item())
             if "zca_mu" in z and "zca_mat" in z:
-                self.aspect_zca_state = {
+                store_sidecar_zca = {
                     "mu": torch.from_numpy(np.asarray(z["zca_mu"], dtype=np.float32)),
                     "mat": torch.from_numpy(np.asarray(z["zca_mat"], dtype=np.float32)),
                     "enabled": True,
@@ -1355,8 +1368,10 @@ class PreExtractedV3EmbeddingStore:
                     self.arc_tokens = _to_f32_numpy(payload["arc_tokens"])
                 if "dynamics_16" in payload:
                     self.dynamics_16 = _to_f32_numpy(payload["dynamics_16"])
+                if "aspect_zca_enabled" in payload:
+                    store_zca_baked = bool(payload["aspect_zca_enabled"])
                 if "zca_mu" in payload and "zca_mat" in payload:
-                    self.aspect_zca_state = {
+                    store_sidecar_zca = {
                         "mu": torch.from_numpy(_to_f32_numpy(payload["zca_mu"])),
                         "mat": torch.from_numpy(_to_f32_numpy(payload["zca_mat"])),
                         "enabled": True,
@@ -1370,30 +1385,48 @@ class PreExtractedV3EmbeddingStore:
                 f"Expected aspects shape (N, {self.n_aspects}, {self.d_aspect}), got {tuple(self.aspects.shape)}"
             )
         self.n_items = int(self.aspects.shape[0])
-        if self.aspect_zca_state is None and isinstance(aspect_zca_state, dict):
-            if aspect_zca_state.get("enabled", True) and "mu" in aspect_zca_state and "mat" in aspect_zca_state:
-                mu_z = torch.as_tensor(aspect_zca_state["mu"], dtype=torch.float32).detach().cpu().numpy()
-                mat_z = torch.as_tensor(aspect_zca_state["mat"], dtype=torch.float32).detach().cpu().numpy()
+        self.aspect_zca_baked = bool(store_zca_baked)
+        # w2_audit_er_02 fix:
+        # - If store aspects are already ZCA-baked (`aspect_zca_enabled=True`), NEVER double-whiten.
+        # - Otherwise, prefer explicit checkpoint `aspect_zca_state` on resume, else sidecar `zca_mu`/`zca_mat`,
+        #   and ALWAYS apply it to `self.aspects` so training & online ug1k gate share identical geometry!
+        if store_zca_baked:
+            if store_sidecar_zca is not None:
+                self.aspect_zca_state = store_sidecar_zca
+        else:
+            chosen_zca: dict[str, Any] | None = None
+            if (
+                isinstance(aspect_zca_state, dict)
+                and aspect_zca_state.get("enabled", True)
+                and "mu" in aspect_zca_state
+                and "mat" in aspect_zca_state
+            ):
+                chosen_zca = aspect_zca_state
+            elif store_sidecar_zca is not None:
+                chosen_zca = store_sidecar_zca
+            if chosen_zca is not None:
+                mu_z = torch.as_tensor(chosen_zca["mu"], dtype=torch.float32).detach().cpu().numpy()
+                mat_z = torch.as_tensor(chosen_zca["mat"], dtype=torch.float32).detach().cpu().numpy()
                 self.aspects = apply_aspect_p01_zca(self.aspects, mu_z, mat_z)
                 self.aspect_zca_state = {
                     "mu": torch.from_numpy(mu_z.copy()),
                     "mat": torch.from_numpy(mat_z.copy()),
-                    "eps_ratio": float(aspect_zca_state.get("eps_ratio", whiten_eps_ratio)),
+                    "eps_ratio": float(chosen_zca.get("eps_ratio", whiten_eps_ratio)),
                     "enabled": True,
                 }
-        if apply_p01_zca and self.aspect_zca_state is None:
-            fit_idx = None
-            if fit_item_ids is not None:
-                fi = np.asarray(fit_item_ids, dtype=np.int64)
-                fit_idx = fi[(fi >= 0) & (fi < self.n_items)]
-            mu_z, mat_z = fit_aspect_p01_zca(self.aspects, eps_ratio=float(whiten_eps_ratio), fit_indices=fit_idx)
-            self.aspects = apply_aspect_p01_zca(self.aspects, mu_z, mat_z)
-            self.aspect_zca_state = {
-                "mu": torch.from_numpy(mu_z),
-                "mat": torch.from_numpy(mat_z),
-                "eps_ratio": float(whiten_eps_ratio),
-                "enabled": True,
-            }
+            elif apply_p01_zca:
+                fit_idx = None
+                if fit_item_ids is not None:
+                    fi = np.asarray(fit_item_ids, dtype=np.int64)
+                    fit_idx = fi[(fi >= 0) & (fi < self.n_items)]
+                mu_z, mat_z = fit_aspect_p01_zca(self.aspects, eps_ratio=float(whiten_eps_ratio), fit_indices=fit_idx)
+                self.aspects = apply_aspect_p01_zca(self.aspects, mu_z, mat_z)
+                self.aspect_zca_state = {
+                    "mu": torch.from_numpy(mu_z),
+                    "mat": torch.from_numpy(mat_z),
+                    "eps_ratio": float(whiten_eps_ratio),
+                    "enabled": True,
+                }
 
     def _expand_flat_embeddings(self, emb: np.ndarray) -> np.ndarray:
         N, D = emb.shape
@@ -1494,10 +1527,13 @@ class RawAudioWindowStore:
                 missing = ids[vm & (slots < 0)][:8].tolist()
                 raise IndexError(f"item_idx missing from compact item_to_slot map: {missing}")
             safe_ids = np.where(vm, slots, 0)
-        # Keep large (U, S_max, 240, T_frames) window buffers in compact half precision on CPU host
-        # when streaming micro-batches to TPU/GPU HBM (avoids parking 8.04 GiB fp32 on V6E1 HBM!).
-        use_half_np = bool(keep_windows_on_host) or (window_dtype in (torch.float16, torch.bfloat16))
-        np_dt = np.float16 if use_half_np else np.float32
+        # W1 audit_12 F1: NEVER cast float32 -> np.float16 when window_dtype == torch.bfloat16!
+        # Only use np.float16 when explicitly targeting float16 or when source memmap is already float16.
+        src_is_fp16 = (self.window_feats.dtype == np.float16) and (self.window_aux.dtype == np.float16)
+        use_fp16_np = (window_dtype == torch.float16) or (
+            bool(keep_windows_on_host) and window_dtype is None and src_is_fp16
+        )
+        np_dt = np.float16 if use_fp16_np else np.float32
         wf = np.array(self.window_feats[safe_ids], dtype=np_dt, copy=True)
         wa = np.array(self.window_aux[safe_ids], dtype=np_dt, copy=True)
         wm = np.array(self.window_mask[safe_ids], dtype=bool, copy=True)
@@ -1593,8 +1629,8 @@ class DeterministicHashAudioStore:
         window_dtype: torch.dtype | None = None,
     ) -> dict[str, torch.Tensor]:
         U = int(len(item_ids))
-        use_half_np = bool(keep_windows_on_host) or (window_dtype in (torch.float16, torch.bfloat16))
-        np_dt = np.float16 if use_half_np else np.float32
+        use_fp16_np = window_dtype == torch.float16
+        np_dt = np.float16 if use_fp16_np else np.float32
         wf = np.zeros((U, self.max_windows, 240, self.t_frames), dtype=np_dt)
         wa = np.zeros((U, self.max_windows, self.t_frames, 4), dtype=np_dt)
         wm = np.zeros((U, self.max_windows), dtype=bool)
@@ -1834,8 +1870,10 @@ class Train731Config:
     dino_preview_weight: float = 0.25
     ema_decay: float = 0.996
     anchor_622b_weight: float = 0.05
-    uniformity_cov_weight: float = 0.05
-    uniformity_var_weight: float = 0.05
+    anchor_v3_aspect_weight: float = 0.0   # #731 v3 anti-drift: CLI defaults to 0.25 in joint_cotrain
+    uniformity_cov_weight: float = 0.05    # #731 v3 anti-drift: CLI defaults to 2.0 in joint_cotrain
+    uniformity_var_weight: float = 0.05    # #731 v3 anti-drift: CLI defaults to 0.30 in joint_cotrain
+    mean_norm_weight: float = 1.0          # #731 v3 anti-drift: CLI defaults to 5.0 in joint_cotrain
     cross_aspect_decorr_weight: float = 0.05  # P0-4: off-diagonal CKA/HSIC cross-aspect decorrelation
     vocal_teacher_weight: float = 0.25
     packed_windows_per_mb: int = 0            # P0-8: >0 enables static W_total active-window packing
@@ -2082,6 +2120,8 @@ def run_v3_gradcache_step(
     arc_parts: list[torch.Tensor] = []
     dyn_parts: list[torch.Tensor] = []
     pre_norm_parts: list[torch.Tensor] = []
+    want_dino = bool(c.enable_self_distill) and (ema_encoder is not None) and float(c.dino_preview_weight) > 0.0
+    ema_full_parts: list[torch.Tensor] = []
     mb_rng_states: list[dict[str, Any]] = []
 
     with torch.no_grad():
@@ -2106,6 +2146,19 @@ def run_v3_gradcache_step(
             arc_parts.append(mb_out["arc_tokens"].detach().float())
             dyn_parts.append(mb_out["dynamics_16"].detach().float())
             pre_norm_parts.append(mb_out["pre_l2_aspect_norms"].detach().float())
+            if want_dino and ema_encoder is not None:
+                mb_wm_full = _stage_mb_tensor(unique_window_mask, s0, s1, device=device)
+                with amp_ctx:
+                    ema_out = ema_encoder.forward_windows(
+                        mb_wf,
+                        mb_wa,
+                        mb_wm_full,
+                        include_cf=(not c.pure_audio_only),
+                        zero_taste_direct=c.pure_audio_only,
+                        return_teacher_preds=False,
+                        packed_window_cap=packed_cap,
+                    )
+                ema_full_parts.append(ema_out["aspects"].detach().float())
             if is_xla:
                 xla_sync()
     post_pass1_rng = _capture_rng_state(device)
@@ -2114,6 +2167,7 @@ def run_v3_gradcache_step(
     z_arc_leaf = torch.cat(arc_parts, dim=0).detach().requires_grad_(True)
     z_dyn_leaf = torch.cat(dyn_parts, dim=0).detach().requires_grad_(True)
     pre_l2_norms_all = torch.cat(pre_norm_parts, dim=0).detach()
+    ema_full_all = torch.cat(ema_full_parts, dim=0).detach() if ema_full_parts else None
     if diag_out is not None:
         diag_out["pre_l2_aspect_norms"] = pre_l2_norms_all
 
@@ -2231,12 +2285,13 @@ def run_v3_gradcache_step(
             g_u=hstu_out["g_u"],
         )
 
-    # Full-batch Audit #6 P0-2 aspect uniformity + P0-4 cross-aspect decorrelation on z_asp_leaf
+    # Full-batch Audit #6 P0-2 aspect uniformity (with post-agg_net mean_norm_weight) + P0-4 cross-aspect decorr + full-batch DINO-A
     want_unif = (float(c.uniformity_cov_weight) > 0.0) or (float(c.uniformity_var_weight) > 0.0)
     if want_unif:
         cov_loss, var_loss = compute_aspect_uniformity_loss(
             z_asp_leaf,
             valid_mask=u_vm,
+            mean_norm_weight=float(c.mean_norm_weight),
             include_taste_direct=(not c.pure_audio_only),
         )
         unif_loss = float(c.uniformity_cov_weight) * cov_loss + float(c.uniformity_var_weight) * var_loss
@@ -2256,7 +2311,15 @@ def run_v3_gradcache_step(
         decorr_loss = z_asp_leaf.new_zeros((), dtype=torch.float32)
         decorr_term = z_asp_leaf.new_zeros((), dtype=torch.float32)
 
-    (loss_hstu.total + unif_loss + decorr_term).backward()
+    # w2_audit_er_05 fix: compute DINO-A relational KL full-batch over all U items in Pass 2
+    if want_dino and ema_full_all is not None:
+        dino_loss = compute_preview_parity_dino_loss(z_asp_leaf, ema_full_all, valid_mask=u_vm)
+        dino_term = float(c.dino_preview_weight) * dino_loss
+    else:
+        dino_loss = z_asp_leaf.new_zeros((), dtype=torch.float32)
+        dino_term = z_asp_leaf.new_zeros((), dtype=torch.float32)
+
+    (loss_hstu.total + unif_loss + decorr_term + dino_term).backward()
 
     # Mask upstream leaf gradients strictly to valid unique slots (exact 0.0 on padding)
     g_asp = (z_asp_leaf.grad.detach() if z_asp_leaf.grad is not None else torch.zeros_like(z_asp_leaf)) * u_vm[:, None, None].float()
@@ -2266,16 +2329,19 @@ def run_v3_gradcache_step(
         xla_sync()
 
     # ---- PASS 3: micro-batched EncoderV3 forward + exact VJP surrogate + per-sample aux losses ----
-    aux_total_acc = (unif_loss + decorr_term).detach()
+    aux_total_acc = (unif_loss + decorr_term + dino_term).detach()
     cov_acc = cov_loss.detach()
     decorr_acc = decorr_loss.detach()
     anc_acc = z_asp_leaf.new_zeros((), dtype=torch.float32)
-    dino_acc = z_asp_leaf.new_zeros((), dtype=torch.float32)
+    anc_v3_acc = z_asp_leaf.new_zeros((), dtype=torch.float32)
+    dino_acc = dino_loss.detach()
     voc_acc = z_asp_leaf.new_zeros((), dtype=torch.float32)
     norm_reg_acc = z_asp_leaf.new_zeros((), dtype=torch.float32)
 
     want_vocal = (vocal_teacher_emb is not None) and (float(c.vocal_teacher_weight) > 0.0)
-    want_dino = bool(c.enable_self_distill) and (ema_encoder is not None) and float(c.dino_preview_weight) > 0.0
+    want_ref_enc = ref_622b_encoder is not None and (
+        float(c.anchor_622b_weight) > 0.0 or float(c.anchor_v3_aspect_weight) > 0.0
+    )
     total_valid_f = u_vm.float().sum().clamp_min(1.0)
     if want_vocal and vocal_teacher_mask is not None:
         total_voc_f = (u_vm & vocal_teacher_mask.to(device=device, dtype=torch.bool)).float().sum().clamp_min(1.0)
@@ -2291,21 +2357,6 @@ def run_v3_gradcache_step(
         mb_wf = _stage_mb_tensor(unique_window_feats, s0, s1, device=device, cast_compute_dtype=mb_compute_dtype)
         mb_wa = _stage_mb_tensor(unique_window_aux, s0, s1, device=device, cast_compute_dtype=mb_compute_dtype)
         mb_wm = _stage_mb_tensor(eff_window_mask, s0, s1, device=device)
-
-        ema_full_asp: torch.Tensor | None = None
-        if want_dino and ema_encoder is not None:
-            mb_wm_full = _stage_mb_tensor(unique_window_mask, s0, s1, device=device)
-            with torch.no_grad(), amp_ctx:
-                ema_out = ema_encoder.forward_windows(
-                    mb_wf,
-                    mb_wa,
-                    mb_wm_full,  # uncropped full-track windows for EMA teacher
-                    include_cf=(not c.pure_audio_only),
-                    zero_taste_direct=c.pure_audio_only,
-                    return_teacher_preds=False,
-                    packed_window_cap=packed_cap,
-                )
-                ema_full_asp = ema_out["aspects"].detach()
 
         # Restore exact micro-batch RNG state so DropPath/Dropout draw the identical subnetwork as Pass 1
         _restore_rng_state(mb_rng_states[ci], device)
@@ -2331,14 +2382,15 @@ def run_v3_gradcache_step(
             ref_slice: dict[str, torch.Tensor] | None = {
                 k: _stage_mb_tensor(v, s0, s1, device=device) for k, v in ref_622b_outputs.items()
             }
-        elif ref_622b_encoder is not None and float(c.anchor_622b_weight) > 0.0:
+        elif want_ref_enc and ref_622b_encoder is not None:
+            need_cf_ref = (float(c.anchor_v3_aspect_weight) > 0.0) and (not c.pure_audio_only)
             with torch.no_grad(), amp_ctx:
                 ref_slice = ref_622b_encoder.forward_windows(
                     mb_wf.to(dtype=ref_dtype),
                     mb_wa.to(dtype=ref_dtype),
                     mb_wm,
-                    include_cf=False,
-                    zero_taste_direct=True,
+                    include_cf=need_cf_ref,
+                    zero_taste_direct=(not need_cf_ref),
                     return_teacher_preds=False,
                     packed_window_cap=packed_cap,
                 )
@@ -2351,14 +2403,15 @@ def run_v3_gradcache_step(
             mb_out,
             valid_mask=mb_vm,
             ref_622b_outputs=ref_slice,
-            ema_full_aspects=ema_full_asp,
+            ema_full_aspects=None,      # already computed full-batch in Pass 2!
             vocal_teacher_emb=voc_e_mb,
             vocal_teacher_mask=voc_m_mb,
             uniformity_cov_weight=0.0,  # already computed full-batch in Pass 2!
             uniformity_var_weight=0.0,
             cross_aspect_decorr_weight=0.0,  # already computed full-batch in Pass 2!
             anchor_622b_weight=c.anchor_622b_weight,
-            dino_preview_weight=c.dino_preview_weight if want_dino else 0.0,
+            anchor_v3_aspect_weight=c.anchor_v3_aspect_weight,
+            dino_preview_weight=0.0,    # already computed full-batch in Pass 2!
             optional_teacher_weight=c.vocal_teacher_weight if want_vocal else 0.0,
             include_taste_direct=(not c.pure_audio_only),
         )
@@ -2376,9 +2429,10 @@ def run_v3_gradcache_step(
         else:
             mb_norm_reg = z_asp_leaf.new_zeros((), dtype=torch.float32)
 
+        l_anc_v3 = aux.anchor_v3_aspect if aux.anchor_v3_aspect is not None else z_asp_leaf.new_zeros((), dtype=torch.float32)
         aux_chunk_weighted = (
             float(c.anchor_622b_weight) * chunk_w * aux.anchor_622b
-            + (float(c.dino_preview_weight) if want_dino else 0.0) * chunk_w * aux.dino_preview
+            + float(c.anchor_v3_aspect_weight) * chunk_w * l_anc_v3
             + (float(c.vocal_teacher_weight) if want_vocal else 0.0) * voc_w * aux.optional_teachers
             + float(c.w_item_norm_reg_weight) * mb_norm_reg
         )
@@ -2387,7 +2441,7 @@ def run_v3_gradcache_step(
 
         aux_total_acc = aux_total_acc + aux_chunk_weighted.detach()
         anc_acc = anc_acc + (chunk_w * aux.anchor_622b.detach())
-        dino_acc = dino_acc + (chunk_w * aux.dino_preview.detach())
+        anc_v3_acc = anc_v3_acc + (chunk_w * l_anc_v3.detach())
         voc_acc = voc_acc + (voc_w * aux.optional_teachers.detach())
         norm_reg_acc = norm_reg_acc + mb_norm_reg.detach()
         if is_xla:
@@ -2436,6 +2490,7 @@ def run_v3_gradcache_step(
         "loss_cov": cov_acc,
         "loss_decorr": decorr_acc,
         "loss_anchor_622b": anc_acc,
+        "loss_anchor_v3_aspect": anc_v3_acc,
         "loss_dino": dino_acc,
         "loss_vocal_teacher": voc_acc,
         "loss_item_norm_reg": norm_reg_acc,
@@ -2740,8 +2795,10 @@ def run_stage1_encoder_step(
     u_vm = unique_valid_mask.to(device=device, dtype=torch.bool)
     n_chunks = U_static // int(micro_bs)
 
-    # Pass 1: detached full-batch aspects for full-rank uniformity + cross-aspect CKA decorrelation
+    # Pass 1: detached full-batch aspects for full-rank uniformity + cross-aspect CKA decorrelation + full-batch DINO-A
+    want_dino = bool(c.enable_self_distill) and (ema_encoder is not None) and float(c.dino_preview_weight) > 0.0
     asp_parts: list[torch.Tensor] = []
+    ema_full_parts: list[torch.Tensor] = []
     mb_rng_states: list[dict[str, Any]] = []
     with torch.no_grad():
         for ci in range(n_chunks):
@@ -2762,16 +2819,31 @@ def run_stage1_encoder_step(
                     packed_window_cap=packed_cap,
                 )
             asp_parts.append(mb_out["aspects"].detach().float())
+            if want_dino and ema_encoder is not None:
+                mb_wm_full = _stage_mb_tensor(unique_window_mask, s0, s1, device=device)
+                with amp_ctx:
+                    ema_out = ema_encoder.forward_windows(
+                        mb_wf,
+                        mb_wa,
+                        mb_wm_full,
+                        include_cf=(not c.pure_audio_only),
+                        zero_taste_direct=c.pure_audio_only,
+                        return_teacher_preds=False,
+                        packed_window_cap=packed_cap,
+                    )
+                ema_full_parts.append(ema_out["aspects"].detach().float())
             if is_xla:
                 xla_sync()
     post_pass1_rng = _capture_rng_state(device)
 
     z_asp_leaf = torch.cat(asp_parts, dim=0).detach().requires_grad_(True)
+    ema_full_all = torch.cat(ema_full_parts, dim=0).detach() if ema_full_parts else None
     want_unif = (float(c.uniformity_cov_weight) > 0.0) or (float(c.uniformity_var_weight) > 0.0)
     if want_unif:
         cov_loss, var_loss = compute_aspect_uniformity_loss(
             z_asp_leaf,
             valid_mask=u_vm,
+            mean_norm_weight=float(c.mean_norm_weight),
             include_taste_direct=(not c.pure_audio_only),
         )
         unif_loss = float(c.uniformity_cov_weight) * cov_loss + float(c.uniformity_var_weight) * var_loss
@@ -2791,7 +2863,14 @@ def run_stage1_encoder_step(
         decorr_loss = z_asp_leaf.new_zeros((), dtype=torch.float32)
         decorr_term = z_asp_leaf.new_zeros((), dtype=torch.float32)
 
-    full_reg = unif_loss + decorr_term
+    if want_dino and ema_full_all is not None:
+        dino_loss = compute_preview_parity_dino_loss(z_asp_leaf, ema_full_all, valid_mask=u_vm)
+        dino_term = float(c.dino_preview_weight) * dino_loss
+    else:
+        dino_loss = z_asp_leaf.new_zeros((), dtype=torch.float32)
+        dino_term = z_asp_leaf.new_zeros((), dtype=torch.float32)
+
+    full_reg = unif_loss + decorr_term + dino_term
     if full_reg.requires_grad:
         full_reg.backward()
     g_asp = (
@@ -2800,10 +2879,9 @@ def run_stage1_encoder_step(
     if is_xla:
         xla_sync()
 
-    # Pass 2: micro-batched VJP + frozen #622b anchor + optional vocal teacher + optional DINO-A
+    # Pass 2: micro-batched VJP + frozen #622b anchor + optional vocal teacher
     total_valid_f = u_vm.float().sum().clamp_min(1.0)
     want_vocal = (vocal_teacher_emb is not None) and (float(c.vocal_teacher_weight) > 0.0)
-    want_dino = bool(c.enable_self_distill) and (ema_encoder is not None) and float(c.dino_preview_weight) > 0.0
     if want_vocal and vocal_teacher_mask is not None:
         total_voc_f = (u_vm & vocal_teacher_mask.to(device=device, dtype=torch.bool)).float().sum().clamp_min(1.0)
     else:
@@ -2811,7 +2889,7 @@ def run_stage1_encoder_step(
 
     aux_total_acc = full_reg.detach()
     anc_acc = z_asp_leaf.new_zeros((), dtype=torch.float32)
-    dino_acc = z_asp_leaf.new_zeros((), dtype=torch.float32)
+    dino_acc = dino_loss.detach()
     voc_acc = z_asp_leaf.new_zeros((), dtype=torch.float32)
     ref_dtype = next(ref_622b_encoder.parameters()).dtype if ref_622b_encoder is not None else mb_compute_dtype
 
@@ -2822,21 +2900,6 @@ def run_stage1_encoder_step(
         mb_wf = _stage_mb_tensor(unique_window_feats, s0, s1, device=device, cast_compute_dtype=mb_compute_dtype)
         mb_wa = _stage_mb_tensor(unique_window_aux, s0, s1, device=device, cast_compute_dtype=mb_compute_dtype)
         mb_wm = _stage_mb_tensor(eff_window_mask, s0, s1, device=device)
-
-        ema_full_asp: torch.Tensor | None = None
-        if want_dino and ema_encoder is not None:
-            mb_wm_full = _stage_mb_tensor(unique_window_mask, s0, s1, device=device)
-            with torch.no_grad(), amp_ctx:
-                ema_out = ema_encoder.forward_windows(
-                    mb_wf,
-                    mb_wa,
-                    mb_wm_full,
-                    include_cf=(not c.pure_audio_only),
-                    zero_taste_direct=c.pure_audio_only,
-                    return_teacher_preds=False,
-                    packed_window_cap=packed_cap,
-                )
-                ema_full_asp = ema_out["aspects"].detach()
 
         if ref_622b_outputs is not None:
             ref_slice: dict[str, torch.Tensor] | None = {
@@ -2875,14 +2938,14 @@ def run_stage1_encoder_step(
             mb_out,
             valid_mask=mb_vm,
             ref_622b_outputs=ref_slice,
-            ema_full_aspects=ema_full_asp,
+            ema_full_aspects=None,
             vocal_teacher_emb=voc_e_mb,
             vocal_teacher_mask=voc_m_mb,
             uniformity_cov_weight=0.0,
             uniformity_var_weight=0.0,
             cross_aspect_decorr_weight=0.0,
             anchor_622b_weight=c.anchor_622b_weight,
-            dino_preview_weight=c.dino_preview_weight if want_dino else 0.0,
+            dino_preview_weight=0.0,
             optional_teacher_weight=c.vocal_teacher_weight if want_vocal else 0.0,
             include_taste_direct=(not c.pure_audio_only),
         )
@@ -2894,13 +2957,11 @@ def run_stage1_encoder_step(
 
         aux_chunk_weighted = (
             float(c.anchor_622b_weight) * chunk_w * aux.anchor_622b
-            + (float(c.dino_preview_weight) if want_dino else 0.0) * chunk_w * aux.dino_preview
             + (float(c.vocal_teacher_weight) if want_vocal else 0.0) * voc_w * aux.optional_teachers
         )
         (vjp + aux_chunk_weighted).backward()
         aux_total_acc = aux_total_acc + aux_chunk_weighted.detach()
         anc_acc = anc_acc + (chunk_w * aux.anchor_622b.detach())
-        dino_acc = dino_acc + (chunk_w * aux.dino_preview.detach())
         voc_acc = voc_acc + (voc_w * aux.optional_teachers.detach())
         if is_xla:
             xla_sync()
@@ -3091,7 +3152,16 @@ def run_synthetic_smoke(cfg: Train731Config, *, out_dir: Path, uploader: NativeD
             res["loss_total"],
             max_norm=float(cfg.grad_clip),
         )
-        any_nonfinite_since_log = any_nonfinite_since_log | (~step_finite_t)
+        # W1 audit_12 F2: raise NonFiniteStepError STRICTLY BEFORE opt.step() on eager devices,
+        # and zero LR on-device on XLA/TPU so momentum/weight-decay never mutates weights!
+        if (not is_xla) and (not is_tpu):
+            if not bool(step_finite_t.item()):
+                raise NonFiniteStepError(f"Non-finite loss or gradient detected BEFORE opt.step() at step {step}")
+        else:
+            any_nonfinite_since_log = any_nonfinite_since_log | (~step_finite_t)
+            for g in opt.param_groups:
+                if isinstance(g.get("lr"), torch.Tensor):
+                    g["lr"].mul_(step_finite_t.to(dtype=g["lr"].dtype))
         opt.step()
         _step_scheduler_xla_safe(sched, opt, is_xla=is_xla)
         if ema_encoder is not None:
@@ -3216,6 +3286,8 @@ class OnlineUG1kEvaluator:
         whiten_eps_ratio: float = 0.02,
         aspect_zca_state: dict[str, Any] | None = None,
         item_aspect_proj: torch.Tensor | np.ndarray | None = None,
+        expected_v3_init_sha256: str | None = None,
+        strict_provenance: bool = False,
     ):
         from eigenrhythm.bench.fast_eval import fast_rank_subset_artist_capped
         from eigenrhythm.bench.underground_1k.evaluate import (
@@ -3228,6 +3300,12 @@ class OnlineUG1kEvaluator:
         self._fast_rank = fast_rank_subset_artist_capped
         self._fast_roc_auc = fast_roc_auc
         self._cpu_hstu: AudioHSTUColBERT | None = None
+        self._saved_zca_state = aspect_zca_state
+        self._apply_p01_zca = bool(apply_p01_zca)
+        self._whiten_eps_ratio = float(whiten_eps_ratio)
+        self.bank_refresh_count: int = 0
+        self.npz_provenance_sha256: str | None = None
+        self._bank_windows: dict[str, np.ndarray] | None = None
 
         with np.load(v3_ug1k_npz, allow_pickle=False) as z:
             asp = np.asarray(z["aspects"], dtype=np.float32)
@@ -3235,6 +3313,18 @@ class OnlineUG1kEvaluator:
             arc = np.asarray(z["arc_tokens"], dtype=np.float32)
             dyn = np.asarray(z["dynamics_16"], dtype=np.float32)
             npz_has_zca = bool(np.asarray(z["aspect_zca_enabled"]).item()) if "aspect_zca_enabled" in z.files else False
+            for pk in ("v3_init_sha256", "source_ckpt_sha256", "ckpt_sha256"):
+                if pk in z.files:
+                    val_p = str(np.asarray(z[pk]).item()).strip()
+                    if val_p:
+                        self.npz_provenance_sha256 = val_p
+                        break
+            if "window_feats" in z.files and "window_aux" in z.files and "window_mask" in z.files:
+                self._bank_windows = {
+                    "window_feats": np.asarray(z["window_feats"]),
+                    "window_aux": np.asarray(z["window_aux"]),
+                    "window_mask": np.asarray(z["window_mask"], dtype=bool),
+                }
             is_self_contained = "h_idx" in z.files and "arts" in z.files and "pool_ptr" in z.files
             bundle_data: dict[str, np.ndarray] = {}
             if is_self_contained:
@@ -3257,6 +3347,27 @@ class OnlineUG1kEvaluator:
                     "target_idx",
                 ):
                     bundle_data[bk] = np.asarray(z[bk])
+
+        # #731 v3 Part 2: Fail-closed provenance verification for online_ug1k_npz
+        if expected_v3_init_sha256:
+            exp_sha = str(expected_v3_init_sha256).strip().lower()
+            if self.npz_provenance_sha256 is None:
+                if strict_provenance:
+                    raise ValueError(
+                        f"FAIL-CLOSED: online_ug1k_npz={v3_ug1k_npz} has no v3_init_sha256 provenance metadata "
+                        f"(expected {exp_sha[:12]}...)"
+                    )
+                print(
+                    f"[OnlineUG1kEvaluator] WARNING: {v3_ug1k_npz} lacks v3_init_sha256 provenance metadata "
+                    f"(expected {exp_sha[:12]}...); rebuild bundle to guarantee v3_init parity!",
+                    flush=True,
+                )
+            elif self.npz_provenance_sha256.lower() != exp_sha:
+                raise ValueError(
+                    f"FAIL-CLOSED: online_ug1k_npz provenance mismatch! "
+                    f"bundle={self.npz_provenance_sha256[:12]}... != expected v3_init={exp_sha[:12]}... "
+                    f"({v3_ug1k_npz})"
+                )
         self.aspect_zca_mode: str = "none"
         if npz_has_zca:
             self.aspect_zca_mode = "npz_baked"
@@ -3338,27 +3449,38 @@ class OnlineUG1kEvaluator:
 
         for u_i, sp in enumerate(self.splits):
             ev = sp.train_events
+            if not ev:
+                seen = np.fromiter(sp.seen_artists, dtype=np.int64, count=len(sp.seen_artists))
+                self.pools.append(np.where(~np.isin(self.arts, seen))[0])
+                self.targets.append(set(int(x) for x in sp.test_tracks))
+                continue
             cum_counts: dict[int, int] = {}
             ev_plays = np.empty(len(ev), dtype=np.float32)
-            for j, (_, tid) in enumerate(ev):
+            ev_dt = np.empty(len(ev), dtype=np.float32)
+            ev_sess = np.empty(len(ev), dtype=np.int64)
+            sess = 0
+            prev_ts = int(ev[0][0])
+            for j, (ts, tid) in enumerate(ev):
                 t_int = int(tid)
                 c = cum_counts.get(t_int, 0) + 1
                 cum_counts[t_int] = c
                 ev_plays[j] = float(c)
-            start = max(0, len(ev) - l_fast)
-            ev_f = ev[start:]
-            pl_f = ev_plays[start:]
-            sess = 0
-            prev_ts = int(ev_f[0][0]) if ev_f else 0
-            for j, (ts, tid) in enumerate(ev_f):
                 dt = max(0, int(ts) - prev_ts) if j > 0 else 0
                 if j > 0 and dt >= 1800:
                     sess += 1
                 prev_ts = int(ts)
+                ev_dt[j] = float(dt)
+                ev_sess[j] = sess
+            start = max(0, len(ev) - l_fast)
+            ev_f = ev[start:]
+            pl_f = ev_plays[start:]
+            dt_f = ev_dt[start:]
+            sess_f = ev_sess[start:]
+            for j, (_ts, tid) in enumerate(ev_f):
                 h_idx[u_i, j] = int(tid)
                 h_mask[u_i, j] = True
-                h_dt[u_i, j] = float(dt)
-                h_sess[u_i, j] = sess
+                h_dt[u_i, j] = dt_f[j]
+                h_sess[u_i, j] = sess_f[j]
                 h_plays[u_i, j] = pl_f[j]
                 h_tier[u_i, j] = ENGAGEMENT_TIER_STICKY if pl_f[j] >= 3.0 else ENGAGEMENT_TIER_EXPLORATORY
             items_sorted = sorted(cum_counts.items(), key=lambda kv: (-kv[1], kv[0]))[:l_slow]
@@ -3378,6 +3500,63 @@ class OnlineUG1kEvaluator:
         }
 
     @torch.no_grad()
+    def refresh_item_bank(
+        self,
+        encoder: EncoderV3ChunkAggNet,
+        *,
+        window_feats: np.ndarray | torch.Tensor,
+        window_aux: np.ndarray | torch.Tensor,
+        window_mask: np.ndarray | torch.Tensor,
+        pure_audio_only: bool = False,
+        batch_size: int = 64,
+    ) -> None:
+        """Re-extract live `cat_asp`/`cat_arc`/`cat_dyn` from co-training `EncoderV3` (w2_audit_er_04 fix)."""
+        enc_was_train = encoder.training
+        encoder.eval()
+        enc_dev = next(encoder.parameters()).device
+        enc_dtype = next(encoder.parameters()).dtype
+        N = int(window_feats.shape[0])
+        if N != self.n_items:
+            raise ValueError(f"refresh_item_bank N={N} != evaluator n_items={self.n_items}")
+        asp_parts: list[np.ndarray] = []
+        arc_parts: list[np.ndarray] = []
+        dyn_parts: list[np.ndarray] = []
+        bs = max(1, int(batch_size))
+        for i0 in range(0, N, bs):
+            i1 = min(i0 + bs, N)
+            wf = torch.as_tensor(window_feats[i0:i1], device=enc_dev, dtype=enc_dtype)
+            wa = torch.as_tensor(window_aux[i0:i1], device=enc_dev, dtype=enc_dtype)
+            wm = torch.as_tensor(window_mask[i0:i1], device=enc_dev, dtype=torch.bool)
+            out = encoder.forward_windows(
+                wf,
+                wa,
+                wm,
+                include_cf=(not pure_audio_only),
+                zero_taste_direct=pure_audio_only,
+                return_teacher_preds=False,
+            )
+            asp_parts.append(out["aspects"].detach().float().cpu().numpy())
+            arc_parts.append(out["arc_tokens"].detach().float().cpu().numpy())
+            dyn_parts.append(out["dynamics_16"].detach().float().cpu().numpy())
+        encoder.train(enc_was_train)
+        asp = np.concatenate(asp_parts, axis=0)
+        asp = asp / np.maximum(np.linalg.norm(asp, axis=-1, keepdims=True), 1e-6)
+        if not encoder.has_aspect_zca():
+            if (
+                isinstance(self._saved_zca_state, dict)
+                and self._saved_zca_state.get("enabled", True)
+                and "mu" in self._saved_zca_state
+                and "mat" in self._saved_zca_state
+            ):
+                mu_z = torch.as_tensor(self._saved_zca_state["mu"], dtype=torch.float32).detach().cpu().numpy()
+                mat_z = torch.as_tensor(self._saved_zca_state["mat"], dtype=torch.float32).detach().cpu().numpy()
+                asp = apply_aspect_p01_zca(asp, mu_z, mat_z)
+        self.cat_asp = asp
+        self.cat_arc = np.concatenate(arc_parts, axis=0)
+        self.cat_dyn = np.concatenate(dyn_parts, axis=0)
+        self.bank_refresh_count += 1
+
+    @torch.no_grad()
     def evaluate(
         self,
         hstu: AudioHSTUColBERT,
@@ -3389,12 +3568,26 @@ class OnlineUG1kEvaluator:
         run_on_cpu: bool | None = None,
         encoder: EncoderV3ChunkAggNet | None = None,
         probe_windows: dict[str, torch.Tensor] | None = None,
+        refresh_bank_windows: dict[str, np.ndarray | torch.Tensor] | None = None,
         live_aspects: torch.Tensor | None = None,
         live_valid_mask: torch.Tensor | None = None,
         live_aspect_cos_max: float | None = None,
         live_aspect_pr_min: float | None = None,
         min_live_pr: float | None = None,
     ) -> dict[str, float]:
+        # w2_audit_er_04: refresh item bank from live co-training encoder when bank windows are available
+        bank_refreshed = False
+        bw = refresh_bank_windows if refresh_bank_windows is not None else self._bank_windows
+        if encoder is not None and bw is not None:
+            self.refresh_item_bank(
+                encoder,
+                window_feats=bw["window_feats"],
+                window_aux=bw["window_aux"],
+                window_mask=bw["window_mask"],
+                pure_audio_only=pure_audio_only,
+            )
+            bank_refreshed = True
+        bank_stale = bool(encoder is not None and not bank_refreshed)
         # On XLA/TPU, run periodic 128-user ug1k eval on a CPU shadow copy of HSTU so the TPU
         # training graph stays 100% static with zero extra XLA compilations or HBM spikes.
         use_cpu_shadow = is_xla_device(device) if run_on_cpu is None else bool(run_on_cpu)
@@ -3563,6 +3756,8 @@ class OnlineUG1kEvaluator:
             "ug1k_cov@20_pct": round(100.0 * len(cov_set) / float(N), 3),
             "ug1k_xuser_score_corr": round(xcorr, 4),
             "ug1k_xuser_qmean_cos": round(xuser_q, 4),
+            "ug1k_bank_refreshed": 1.0 if bank_refreshed else 0.0,
+            "ug1k_bank_stale": 1.0 if bank_stale else 0.0,
             "ug1k_within_proto_cos": round(within_c, 4),
             "ug1k_g_u_eff": round(g_eff, 3),
             "ug1k_g_u_min": round(float(geom["g_u_min"].item()), 4),
@@ -3593,6 +3788,7 @@ def run_mega_training(
     online_ug1k_npz: str | Path | None = None,
     online_ug1k_users: int = 128,
     online_ug1k_p01_zca: bool = False,
+    online_ug1k_expected_sha256: str | None = None,
     apply_p01_zca_train: bool = False,
     aspect_zca_path: str | Path | None = None,
     eval_every: int = 0,
@@ -3763,10 +3959,10 @@ def run_mega_training(
 
     if cfg.mode == "hstu_only":
         assert hstu is not None
-        # P0-5: Unfreeze W_item_a in hstu_only unless --freeze-w-item preserves P0-1 item isotropy!
-        hstu.configure_item_projection_trainable(not bool(cfg.freeze_w_item), reset_to_identity=bool(cfg.freeze_w_item))
         if hp_preloaded is not None:
             hstu.load_state_dict(hp_preloaded["hstu_state"], strict=True)
+        # P0-5 / w2_audit_er_01: configure W_item_a AFTER load_state_dict so --freeze-w-item is never overwritten!
+        hstu.configure_item_projection_trainable(not bool(cfg.freeze_w_item), reset_to_identity=bool(cfg.freeze_w_item))
         if preextracted_emb_path:
             saved_zca_state: dict[str, Any] | None = None
             if rc_preloaded is not None and isinstance(rc_preloaded.get("aspect_zca_state"), dict):
@@ -3868,8 +4064,17 @@ def run_mega_training(
                 handoff_fuse_info = fuse_item_projection_into_encoder(encoder, hstu, reset_hstu_proj=True)
                 print(f"[train_731_v6e1] Phase-1 -> Phase-2 W_item_a folded into EncoderV3: {handoff_fuse_info}", flush=True)
             # P0-5: Freeze W_item_a = I in joint co-train so EncoderV3.agg_net.final_aspect_proj is the single linear head!
-            if hstu_cfg.freeze_item_proj_in_joint:
+            if hstu_cfg.freeze_item_proj_in_joint or bool(cfg.freeze_w_item):
                 hstu.configure_item_projection_trainable(False, reset_to_identity=True)
+            # #731 v3 Part 2: sync ref_622b_encoder with encoder's step-0 ZCA + folded W_item_a so
+            # anchor_v3_aspect starts at exact 0.0 at step 0!
+            if ref_622b_encoder is not None and float(cfg.anchor_v3_aspect_weight) > 0.0:
+                ref_622b_encoder.load_state_dict(encoder.state_dict(), strict=True)
+                ref_622b_encoder.eval()
+                for p in ref_622b_encoder.parameters():
+                    p.requires_grad = False
+                if device.type != "cpu":
+                    ref_622b_encoder = ref_622b_encoder.to(dtype=torch.bfloat16)
         unfreeze_info = encoder.configure_stage2_unfreezing(min(int(cfg.unfreeze_top_blocks), enc_cfg.n_layers))
         if cfg.enable_self_distill:
             ema_encoder = copy.deepcopy(encoder).eval()
@@ -3929,6 +4134,8 @@ def run_mega_training(
             if "hstu_state" not in rc:
                 raise RuntimeError(f"Resume checkpoint {rp} missing 'hstu_state'")
             hstu.load_state_dict(rc["hstu_state"], strict=True)
+            if bool(cfg.freeze_w_item):
+                hstu.configure_item_projection_trainable(False, reset_to_identity=True)
         if ema_encoder is not None and isinstance(rc.get("ema_encoder_state"), dict):
             ema_encoder.load_state_dict(rc["ema_encoder_state"], strict=True)
         if moco is not None and isinstance(rc.get("moco_queue_state"), dict):
@@ -3980,6 +4187,15 @@ def run_mega_training(
                 online_zca_state = encoder.get_aspect_zca_state()
             elif p1_folded_w_item is not None:
                 online_w_item = p1_folded_w_item
+        expected_v3_sha: str | None = online_ug1k_expected_sha256 or None
+        if expected_v3_sha is None and init_encoder_ckpt:
+            iep = Path(init_encoder_ckpt)
+            if iep.is_file():
+                h_sha = hashlib.sha256()
+                with iep.open("rb") as fh_sha:
+                    for blk_sha in iter(lambda: fh_sha.read(1 << 20), b""):
+                        h_sha.update(blk_sha)
+                expected_v3_sha = h_sha.hexdigest()
         online_eval = OnlineUG1kEvaluator(
             online_ug1k_npz,
             n_users=int(online_ug1k_users),
@@ -3990,6 +4206,7 @@ def run_mega_training(
             whiten_eps_ratio=float(cfg.whiten_eps_ratio),
             aspect_zca_state=online_zca_state,
             item_aspect_proj=online_w_item,
+            expected_v3_init_sha256=expected_v3_sha,
         )
         print(
             f"[train_731_v6e1] online zero-leakage ug1k gate active: n_users={online_eval.n_users} "
@@ -4332,7 +4549,16 @@ def run_mega_training(
             res["loss_total"],
             max_norm=float(cfg.grad_clip),
         )
-        any_nonfinite_since_log = any_nonfinite_since_log | (~step_finite_t)
+        # W1 audit_12 F2: raise NonFiniteStepError STRICTLY BEFORE opt.step() on eager devices,
+        # and zero LR on-device on XLA/TPU so momentum/weight-decay never mutates weights!
+        if (not is_xla) and (not is_tpu):
+            if not bool(step_finite_t.item()):
+                raise NonFiniteStepError(f"Non-finite loss or gradient detected BEFORE opt.step() at step {step}")
+        else:
+            any_nonfinite_since_log = any_nonfinite_since_log | (~step_finite_t)
+            for g in opt.param_groups:
+                if isinstance(g.get("lr"), torch.Tensor):
+                    g["lr"].mul_(step_finite_t.to(dtype=g["lr"].dtype))
         opt.step()
         _step_scheduler_xla_safe(sched, opt, is_xla=is_xla)
         if ema_encoder is not None and encoder is not None:
@@ -4422,6 +4648,7 @@ def run_mega_training(
                     hstu,
                     device,
                     pure_audio_only=cfg.pure_audio_only,
+                    encoder=(encoder if cfg.mode == "joint_cotrain" else None),
                     live_aspect_cos_max=live_cos_v,
                     live_aspect_pr_min=live_pr_v,
                 )
@@ -4545,6 +4772,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--preview-crop-prob", type=float, default=0.50)
     p.add_argument("--enable-self-distill", action="store_true", help="Opt-in DINO-A EMA self-distillation (OFF by default)")
     p.add_argument("--anchor-622b-weight", type=float, default=0.05)
+    p.add_argument("--anchor-v3-aspect-weight", type=float, default=None, help="V3-aspect cosine anchor to v3_init (default 0.25 in joint_cotrain, 0.0 otherwise)")
     p.add_argument("--pool-cf-temperature", type=float, default=3.0)
     p.add_argument("--whiten-eps-ratio", type=float, default=0.02)
     p.add_argument("--pure-audio-only", action="store_true")
@@ -4553,11 +4781,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--logq-proposal", choices=("mixture", "unigram"), default="mixture")
     p.add_argument("--n-uniform-negs", type=int, default=256)
     p.add_argument("--lr-encoder", type=float, default=3e-5)
-    p.add_argument("--lr-new-heads", type=float, default=2e-4)
-    p.add_argument("--lr-hstu", type=float, default=3e-4)
+    p.add_argument("--lr-new-heads", type=float, default=5e-5)
+    p.add_argument("--lr-hstu", type=float, default=None, help="HSTU learning rate (default 5e-5 in joint_cotrain, 3e-4 in hstu_only)")
     p.add_argument("--lr-schedule", choices=("cosine", "constant"), default="cosine")
-    p.add_argument("--uniformity-cov-weight", type=float, default=0.05)
-    p.add_argument("--uniformity-var-weight", type=float, default=0.05)
+    p.add_argument("--uniformity-cov-weight", type=float, default=None, help="Aspect uniformity cov weight (default 2.0 in joint_cotrain, 0.05 otherwise)")
+    p.add_argument("--uniformity-var-weight", type=float, default=None, help="Aspect uniformity var weight (default 0.30 in joint_cotrain, 0.05 otherwise)")
+    p.add_argument("--mean-norm-weight", type=float, default=5.0, help="Post-agg_net aspect mean-centering penalty weight (>= 5.0 anti-drift)")
     p.add_argument("--proto-balance-weight", type=float, default=0.05)
     p.add_argument("--xuser-unif-weight", type=float, default=0.25)
     p.add_argument("--q-vicreg-weight", type=float, default=0.50)
@@ -4565,7 +4794,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--gate-entropy-weight", type=float, default=0.20)
     p.add_argument("--w-item-norm-reg-weight", type=float, default=0.10)
     p.add_argument("--w-item-id-reg-weight", type=float, default=0.0)
-    p.add_argument("--freeze-w-item", action="store_true", help="Freeze W_item_a = I in hstu_only to preserve P0-1 item isotropy")
+    p.add_argument("--freeze-w-item", action="store_true", default=None, help="Freeze W_item_a = I (default True in joint_cotrain)")
+    p.add_argument("--no-freeze-w-item", dest="freeze_w_item", action="store_false", help="Explicitly unfreeze W_item_a")
     p.add_argument("--init-logit-scale", type=float, default=12.0)
     p.add_argument("--scoring-mode", choices=("aspect_maxsim", "coupled_maxsim", "hybrid_coupled"), default="hybrid_coupled")
     p.add_argument("--hybrid-centroid-weight-init", type=float, default=0.85)
@@ -4576,6 +4806,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--maxsim-temp-start", type=float, default=0.15)
     p.add_argument("--maxsim-temp-end", type=float, default=0.08)
     p.add_argument("--online-ug1k-npz", type=str, default="", help="Cached v3_init_ug1k.npz for fast 128-user zero-leakage gate")
+    p.add_argument("--online-ug1k-expected-sha256", type=str, default="", help="Optional expected v3_init SHA256 for fail-closed online bundle provenance check")
     p.add_argument("--online-ug1k-users", type=int, default=128)
     p.add_argument("--online-ug1k-p01-zca", action="store_true", help="Apply unsupervised audio-only P0-1 ZCA to online ug1k aspects")
     p.add_argument("--apply-p01-zca", action="store_true", help="Fit train-only P0-1 ZCA on pre-extracted Phase-1 aspects and save into ckpt")
@@ -4596,6 +4827,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    is_joint = str(args.mode) == "joint_cotrain"
+    eff_lr_hstu = float(args.lr_hstu) if args.lr_hstu is not None else (5e-5 if is_joint else 3e-4)
+    eff_unif_cov = float(args.uniformity_cov_weight) if args.uniformity_cov_weight is not None else (2.0 if is_joint else 0.05)
+    eff_unif_var = float(args.uniformity_var_weight) if args.uniformity_var_weight is not None else (0.30 if is_joint else 0.05)
+    eff_anc_v3 = float(args.anchor_v3_aspect_weight) if args.anchor_v3_aspect_weight is not None else (0.25 if is_joint else 0.0)
+    eff_freeze_w = bool(args.freeze_w_item) if args.freeze_w_item is not None else is_joint
     cfg = Train731Config(
         mode=args.mode,
         preset=args.preset,
@@ -4613,6 +4850,7 @@ def main(argv: list[str] | None = None) -> int:
         preview_crop_prob=args.preview_crop_prob,
         enable_self_distill=bool(args.enable_self_distill),
         anchor_622b_weight=args.anchor_622b_weight,
+        anchor_v3_aspect_weight=eff_anc_v3,
         pool_cf_temperature=args.pool_cf_temperature,
         whiten_eps_ratio=args.whiten_eps_ratio,
         pure_audio_only=bool(args.pure_audio_only),
@@ -4622,10 +4860,11 @@ def main(argv: list[str] | None = None) -> int:
         n_uniform_negs=int(args.n_uniform_negs),
         lr_encoder=float(args.lr_encoder),
         lr_new_heads=float(args.lr_new_heads),
-        lr_hstu=float(args.lr_hstu),
+        lr_hstu=eff_lr_hstu,
         lr_schedule=str(args.lr_schedule),
-        uniformity_cov_weight=float(args.uniformity_cov_weight),
-        uniformity_var_weight=float(args.uniformity_var_weight),
+        uniformity_cov_weight=eff_unif_cov,
+        uniformity_var_weight=eff_unif_var,
+        mean_norm_weight=float(args.mean_norm_weight),
         proto_balance_weight=float(args.proto_balance_weight),
         xuser_unif_weight=float(args.xuser_unif_weight),
         q_vicreg_weight=float(args.q_vicreg_weight),
@@ -4633,7 +4872,7 @@ def main(argv: list[str] | None = None) -> int:
         gate_entropy_weight=float(args.gate_entropy_weight),
         w_item_norm_reg_weight=float(args.w_item_norm_reg_weight),
         w_item_id_reg_weight=float(args.w_item_id_reg_weight),
-        freeze_w_item=bool(args.freeze_w_item),
+        freeze_w_item=eff_freeze_w,
         init_logit_scale=float(args.init_logit_scale),
         scoring_mode=str(args.scoring_mode),
         hybrid_centroid_weight_init=float(args.hybrid_centroid_weight_init),
@@ -4695,6 +4934,7 @@ def main(argv: list[str] | None = None) -> int:
         online_ug1k_npz=args.online_ug1k_npz or None,
         online_ug1k_users=int(args.online_ug1k_users),
         online_ug1k_p01_zca=bool(args.online_ug1k_p01_zca),
+        online_ug1k_expected_sha256=args.online_ug1k_expected_sha256 or None,
         apply_p01_zca_train=bool(args.apply_p01_zca),
         aspect_zca_path=args.aspect_zca_path or None,
         eval_every=int(args.eval_every),

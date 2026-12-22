@@ -169,6 +169,16 @@ def _is_candidate_blocked(
     # 2. Primary ZeroLeakageBlocklist check (s2026 final_test + 8 ID fields + ensemble base)
     artist_raw = str(rec.get("artist") or rec.get("artist_raw") or rec.get("norm_artist") or "")
     title_raw = str(rec.get("title") or rec.get("title_raw") or rec.get("norm_title") or "")
+    # w2_audit_er_17 F3: fail closed on track rows lacking any verifiable artist identity
+    if (
+        str(rec.get("record_type") or "track") == "track"
+        and not artist_raw.strip()
+        and not str(rec.get("norm_artist") or "").strip()
+        and not str(rec.get("artist_mbid") or "").strip()
+        and not str(rec.get("deezer_artist_id") or "").strip()
+        and a_id_i is None
+    ):
+        return True, "missing_artist_identity_fail_closed"
     meta_in = {
         "artist": artist_raw,
         "title": title_raw,
@@ -342,11 +352,80 @@ def compute_priority_score(
     return round(score, 5)
 
 
+def align_final_test_artist_ids_to_catalog(
+    blocklist: ZeroLeakageBlocklist,
+    catalog_artist_ids: np.ndarray,
+    *,
+    wave34_manifest_path: Path | None = None,
+) -> dict[str, Any]:
+    """Align wave34-space `final_test_artist_ids` / `val_artist_ids` to current `CatalogManifestIndex` space.
+
+    w2_audit_er_17 CRITICAL fix: `reconstruct_s2026_artist_splits` emits artist IDs in the wave34
+    manifest space (max 39,579), whereas `CatalogManifestIndex.from_manifests` builds current-space
+    artist IDs (max 38,501). Translates old-space artist IDs via shared `orig_idx` track alignment
+    plus direct `final_test_track_indices` lookup and asserts 100% coverage + bounds fail-closed.
+    """
+    cur_aids = np.asarray(catalog_artist_ids, dtype=np.int64)
+    n_tracks = int(cur_aids.shape[0])
+    n_artists = int(cur_aids.max()) + 1 if n_tracks > 0 else 0
+
+    old_to_cur: dict[int, set[int]] = {}
+    if wave34_manifest_path is not None and wave34_manifest_path.is_file():
+        w34_rows = json.loads(wave34_manifest_path.read_text(encoding="utf-8"))
+        for row in w34_rows:
+            t_idx = int(row["orig_idx"])
+            if 0 <= t_idx < n_tracks:
+                old_a = int(row["artist_id"])
+                old_to_cur.setdefault(old_a, set()).add(int(cur_aids[t_idx]))
+
+    def _translate_set(old_set: set[int], track_set: set[int]) -> set[int]:
+        out: set[int] = set()
+        for t in track_set:
+            ti = int(t)
+            if 0 <= ti < n_tracks:
+                out.add(int(cur_aids[ti]))
+        for old_a in old_set:
+            mapped = old_to_cur.get(int(old_a))
+            if mapped:
+                out.update(mapped)
+        return out
+
+    raw_ft_n = len(blocklist.final_test_artist_ids)
+    aligned_ft = _translate_set(set(blocklist.final_test_artist_ids), set(blocklist.final_test_track_indices))
+    aligned_val = _translate_set(set(blocklist.val_artist_ids), set(blocklist.val_track_indices))
+
+    if aligned_ft and max(aligned_ft) >= n_artists:
+        raise ValueError(
+            f"FAIL-CLOSED artist-ID space mismatch: max(aligned_final_test_artist_ids)={max(aligned_ft)} >= n_artists={n_artists}"
+        )
+    missing_ft = [
+        int(t) for t in blocklist.final_test_track_indices
+        if 0 <= int(t) < n_tracks and int(cur_aids[int(t)]) not in aligned_ft
+    ]
+    if missing_ft:
+        raise ValueError(
+            f"FAIL-CLOSED artist-ID alignment failed: {len(missing_ft)} final_test tracks missing from aligned_ft"
+        )
+    if raw_ft_n > 0 and not aligned_ft:
+        raise ValueError("FAIL-CLOSED: final_test_artist_ids became empty after artist-space alignment")
+
+    blocklist.final_test_artist_ids = aligned_ft
+    blocklist.val_artist_ids = aligned_val
+    return {
+        "n_artists_catalog": n_artists,
+        "raw_final_test_artist_ids": raw_ft_n,
+        "aligned_final_test_artist_ids": len(aligned_ft),
+        "aligned_val_artist_ids": len(aligned_val),
+        "wave34_old_artists_mapped": len(old_to_cur),
+    }
+
+
 def compute_mega_taste_stats(
     mega_shards_dir: Path,
     *,
     n_tracks: int,
     n_artists: int,
+    catalog_artist_ids: np.ndarray | None = None,
     user_batch: int = 2000,
 ) -> dict[str, Any]:
     """Compute per-track and per-artist taste stats strictly on train split (`user_split == 0`).
@@ -374,6 +453,17 @@ def compute_mega_taste_stats(
     artist_plays = np.zeros(n_artists, dtype=np.int64)
     artist_users = np.zeros(n_artists, dtype=np.int32)
 
+    cat_aids_arr = np.asarray(catalog_artist_ids, dtype=np.int64) if catalog_artist_ids is not None else None
+    if cat_aids_arr is not None:
+        if int(cat_aids_arr.shape[0]) != int(n_tracks):
+            raise ValueError(f"catalog_artist_ids len {len(cat_aids_arr)} != n_tracks {n_tracks}")
+        if len(cat_aids_arr) > 0 and (int(cat_aids_arr.min()) < 0 or int(cat_aids_arr.max()) >= int(n_artists)):
+            raise ValueError(
+                f"catalog_artist_ids out of range [0, {n_artists}): min={cat_aids_arr.min()} max={cat_aids_arr.max()}"
+            )
+
+    dropped_track_events = 0
+    dropped_artist_events = 0
     # Deduplicate (item_idx, user_id) within each user batch (users are disjoint across batches!)
     stride_t = np.int64(n_tracks)
     stride_a = np.int64(n_artists)
@@ -414,6 +504,7 @@ def compute_mega_taste_stats(
 
         # Track plays & sticky plays
         valid_t = (it_b >= 0) & (it_b < n_tracks)
+        dropped_track_events += int(len(it_b) - int(valid_t.sum()))
         it_v = it_b[valid_t]
         lu_t = local_u[valid_t]
         sr_v = sr_b[valid_t]
@@ -435,26 +526,40 @@ def compute_mega_taste_stats(
                 (uniq_ext % stride_t).astype(np.int32), minlength=n_tracks
             ).astype(np.int32)
 
-        # Artist plays & unique users
-        valid_a = (ar_b >= 0) & (ar_b < n_artists)
-        ar_v = ar_b[valid_a]
-        lu_a = local_u[valid_a]
+        # Artist plays & unique users (w2_audit_er_17 F4: map via current-space catalog_artist_ids[it_v])
+        if cat_aids_arr is not None:
+            ar_v = cat_aids_arr[it_v]
+            lu_a = lu_t
+        else:
+            valid_a = (ar_b >= 0) & (ar_b < n_artists)
+            dropped_artist_events += int(len(ar_b) - int(valid_a.sum()))
+            ar_v = ar_b[valid_a]
+            lu_a = local_u[valid_a]
         artist_plays += np.bincount(ar_v, minlength=n_artists)
         enc_a = lu_a * stride_a + ar_v.astype(np.int64)
         uniq_a = np.unique(enc_a)
         artist_users += np.bincount((uniq_a % stride_a).astype(np.int32), minlength=n_artists).astype(np.int32)
 
+    if dropped_artist_events > 0:
+        raise ValueError(
+            f"FAIL-CLOSED artist-ID space mismatch in compute_mega_taste_stats: "
+            f"{dropped_artist_events:,}/{total_train_events:,} shard artist events out of [0, {n_artists}). "
+            "Pass catalog_artist_ids to align shard events into current catalog artist space."
+        )
+
     elapsed = round(time.perf_counter() - t0, 2)
     print(
         f"[mega] train-only stats ({n_train_users:,}/{n_users_total:,} users, "
-        f"{total_train_events:,} events) in {elapsed:.1f}s | "
-        f"covered_tracks={(track_plays > 0).sum():,} covered_artists={(artist_plays > 0).sum():,}",
+        f"{total_train_events:,} events, dropped_track={dropped_track_events:,}, dropped_artist={dropped_artist_events:,}) "
+        f"in {elapsed:.1f}s | covered_tracks={(track_plays > 0).sum():,} covered_artists={(artist_plays > 0).sum():,}",
         flush=True,
     )
     return {
         "n_train_users": n_train_users,
         "n_total_users": n_users_total,
         "n_train_events": total_train_events,
+        "dropped_track_events": dropped_track_events,
+        "dropped_artist_events": dropped_artist_events,
         "track_plays": track_plays,
         "track_users": track_users,
         "track_sticky": track_sticky,
@@ -797,12 +902,12 @@ def _build_jamendo_candidates(
                     "catalog_artist_id": caid,
                     "jamendo_artist_id": aid_str,
                     "jamendo_album_id": alb_str,
-                    "artist": "",
-                    "title": "",
-                    "norm_artist": "",
-                    "norm_title": "",
+                    "artist": str(cinfo.get("artist_raw") or cinfo.get("norm_artist") or "") if cinfo else "",
+                    "title": str(cinfo.get("title_raw") or cinfo.get("norm_title") or "") if cinfo else "",
+                    "norm_artist": str(cinfo.get("norm_artist") or "") if cinfo else "",
+                    "norm_title": str(cinfo.get("norm_title") or "") if cinfo else "",
                     "recording_mbid": rec_mbid,
-                    "artist_mbid": "",
+                    "artist_mbid": str(cinfo.get("artist_mbid") or "") if cinfo else "",
                     "license": "CC (MTG-Jamendo)",
                     "tags": tags[:20],
                     "genre": next((t.split("---", 1)[1] for t in tags if t.startswith("genre---")), ""),
@@ -1134,10 +1239,17 @@ def main() -> int:
     )
 
     cat = _load_catalog_index_and_manifests(data_dir, emb_dir, mbid_rev_path)
+    align_info = align_final_test_artist_ids_to_catalog(
+        blocklist,
+        cat["artist_ids"],
+        wave34_manifest_path=lb_dir / "stage2_wide_pairs/wave34_train_manifest.json",
+    )
+    print(f"[731] aligned blocklist artist space to catalog: {align_info}", flush=True)
     mega = compute_mega_taste_stats(
         mega_shards_dir,
         n_tracks=cat["n_tracks"],
         n_artists=cat["n_artists"],
+        catalog_artist_ids=cat["artist_ids"],
         user_batch=args.user_batch,
     )
 
