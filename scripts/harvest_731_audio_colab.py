@@ -835,9 +835,19 @@ class ShardPacker:
         """Merge completed candidate IDs from remote Drive `.tar.json` sidecars."""
         added = 0
         sidecars = self.drive.list_files(self.folder_id, suffix=".tar.json")
+        remote_tars = self.drive.list_files(self.folder_id, suffix=".tar")
+        remote_tar_names = {str(t.get("name", "")) for t in remote_tars}
         prefix = f"harvest_731_shard_{self.shard_index:04d}_"
         max_part = self.part_idx - 1
         for sc in sidecars:
+            name = str(sc.get("name", ""))
+            # er6_a028 + er6_a030: fail-closed pairing check; only trust a sidecar for THIS
+            # shard when its matching .tar is verifiably present on Drive
+            if not name.startswith(prefix) or not name.endswith(".tar.json"):
+                continue
+            tar_name = name[: -len(".json")]
+            if tar_name not in remote_tar_names:
+                continue
             raw = self.drive.download_bytes(str(sc["id"]))
             doc = json.loads(raw.decode("utf-8"))
             for cid in doc.get("completed_candidate_ids", []):
@@ -845,13 +855,11 @@ class ShardPacker:
                 if s not in self.completed_ids:
                     self.completed_ids.add(s)
                     added += 1
-            name = str(sc.get("name", ""))
-            if name.startswith(prefix) and name.endswith(".tar.json"):
-                part_str = name[len(prefix) : -len(".tar.json")]
-                if part_str.isdigit():
-                    max_part = max(max_part, int(part_str))
+            part_str = name[len(prefix) : -len(".tar.json")]
+            if part_str.isdigit():
+                max_part = max(max_part, int(part_str))
         # w2_audit_er_16 F3: also scan existing .tar files so part_idx never collides with an orphaned .tar
-        for tf_item in self.drive.list_files(self.folder_id, suffix=".tar"):
+        for tf_item in remote_tars:
             tname = str(tf_item.get("name", ""))
             if tname.startswith(prefix) and tname.endswith(".tar"):
                 part_str = tname[len(prefix) : -len(".tar")]
@@ -970,18 +978,11 @@ class ShardPacker:
         self._cur_tar = None
         self._cur_tar_path = None
         cur_duration_s = float(self._cur_duration_s)
-        # w2_audit_er_15 F1 + w2_audit_er_16 F2/F3:
-        # 1) Advance & persist part_idx BEFORE network uploads so a failed upload can NEVER reuse a shard name.
-        # 2) Clear in-memory shard buffer atomically (never silently dropped by _open_new_shard on retry).
-        # 3) Upload sidecar BEFORE tar (with local md5/sha256/bytes) so resume is conservative and never blind
-        #    to an uploaded shard; on upload failure revert tracks_ok accounting so stats never claim silent success.
-        self._cur_entries = []
-        self._cur_bytes = 0
-        self._cur_duration_s = 0.0
-        self._seen_in_cur_shard.clear()
-        self.part_idx += 1
-        self._save_local_resume()
-
+        # er6_a028 + er6_a029 + er6_a030:
+        # 1) Upload .tar FIRST, then .tar.json commit sidecar (`tar_first`) so an upload failure
+        #    NEVER leaves an orphaned sidecar that would permanently skip un-uploaded tracks.
+        # 2) Clear buffer, advance part_idx, and persist resume ONLY AFTER verified uploads succeed
+        #    (while keeping failed local tar/sidecar artifacts cleaned up on error so retry is safe).
         local_md5, local_sha256, local_size = md5_and_sha256_file(tar_path)
         completed_in_shard = [str(e["candidate_id"]) for e in entries]
         sidecar_path = tar_path.with_suffix(".tar.json")
@@ -993,29 +994,39 @@ class ShardPacker:
             "n_tracks": len(entries),
             "total_duration_s": round(cur_duration_s, 3),
             "completed_candidate_ids": completed_in_shard,
-            "upload_order": "sidecar_first",
+            "upload_order": "tar_first",
             "uploaded_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         }
         sidecar_path.write_text(json.dumps(sidecar_obj, indent=2), encoding="utf-8")
 
         try:
-            sc_up = self.drive.upload_file_verified(
-                sidecar_path,
-                self.folder_id,
-                remote_name=sidecar_path.name,
-                mime_type="application/json",
-            )
             tar_up = self.drive.upload_file_verified(
                 tar_path,
                 self.folder_id,
                 remote_name=tar_path.name,
                 mime_type="application/x-tar",
             )
+            sc_up = self.drive.upload_file_verified(
+                sidecar_path,
+                self.folder_id,
+                remote_name=sidecar_path.name,
+                mime_type="application/json",
+            )
         except Exception:
-            # Roll back tracks_ok so failed-flush tracks are never silently reported as uploaded
+            # Roll back tracks_ok and clear stale in-memory entries without advancing part_idx
+            self._cur_entries = []
+            self._cur_bytes = 0
+            self._cur_duration_s = 0.0
+            self._seen_in_cur_shard.clear()
             self.stats.tracks_ok = max(0, int(self.stats.tracks_ok) - len(entries))
             self.stats.tracks_err += len(entries)
             raise
+
+        self._cur_entries = []
+        self._cur_bytes = 0
+        self._cur_duration_s = 0.0
+        self._seen_in_cur_shard.clear()
+        self.part_idx += 1
 
         sidecar_obj["sidecar_drive_id"] = sc_up["id"]
         sidecar_obj["tar_drive_id"] = tar_up["id"]
@@ -1395,6 +1406,12 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--drive-sa-file", type=Path, default=None, help="Service account JSON file path.")
     p.add_argument("--shard-index", type=int, default=0)
     p.add_argument("--num-shards", type=int, default=1)
+    p.add_argument(
+        "--exclude-catalog-idx-file",
+        type=Path,
+        default=None,
+        help="Newline-separated catalog_idx values to exclude (sealed val/final_test target tracks; er6_a025).",
+    )
     p.add_argument("--sources", type=str, default="fma_full,mtg_jamendo_full", help="Comma-separated source filter.")
     p.add_argument("--jamendo-quality", choices=("high", "low"), default="high")
     p.add_argument("--min-dur-s", type=float, default=DEFAULT_MIN_DURATION_S)
@@ -1421,6 +1438,9 @@ def main() -> int:
     rows = load_manifest_zst(args.manifest)
     allowed_sources = {s.strip() for s in args.sources.split(",") if s.strip()}
     rows = [r for r in rows if r.get("source") in allowed_sources and r.get("record_type") == "track"]
+    if args.exclude_catalog_idx_file is not None:
+        excluded = {int(x) for x in args.exclude_catalog_idx_file.read_text(encoding="utf-8").split()}
+        rows = [r for r in rows if int(r.get("catalog_idx", -1)) not in excluded]
     rows = partition_candidates(rows, shard_index=args.shard_index, num_shards=args.num_shards)
     if args.max_tracks > 0:
         rows = rows[: args.max_tracks]

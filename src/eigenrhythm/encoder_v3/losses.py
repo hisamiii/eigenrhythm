@@ -256,9 +256,18 @@ def compute_preview_parity_dino_loss(
         else valid_mask.to(device=device, dtype=torch.bool)
     )
 
-    s_f = F.normalize(student_aspects_crop.float(), dim=-1, eps=1e-6)
-    t_f = F.normalize(teacher_aspects_full.detach().float(), dim=-1, eps=1e-6)
-    finite_ok = torch.isfinite(s_f).all(dim=(-2, -1)) & torch.isfinite(t_f).all(dim=(-2, -1))
+    # er6_a051: check finiteness and sanitize before F.normalize so NaN*0 cannot poison valid rows
+    finite_ok = torch.isfinite(student_aspects_crop).all(dim=(-2, -1)) & torch.isfinite(teacher_aspects_full).all(dim=(-2, -1))
+    s_f = F.normalize(
+        torch.nan_to_num(student_aspects_crop.float(), nan=0.0, posinf=0.0, neginf=0.0),
+        dim=-1,
+        eps=1e-6,
+    )
+    t_f = F.normalize(
+        torch.nan_to_num(teacher_aspects_full.detach().float(), nan=0.0, posinf=0.0, neginf=0.0),
+        dim=-1,
+        eps=1e-6,
+    )
     ok = vm & finite_ok
     ok_f = ok.float()
     n_ok = ok_f.sum()

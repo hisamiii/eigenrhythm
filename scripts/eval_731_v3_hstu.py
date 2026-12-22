@@ -168,6 +168,34 @@ def load_hstu_model(ckpt_path: Path, device: torch.device) -> tuple[AudioHSTUCol
     return model, ck
 
 
+def compute_reference_querybank_lme_hubness(
+    scores_ref: np.ndarray,
+    mask_ref: np.ndarray | None = None,
+    *,
+    beta: float = 1.0,
+) -> np.ndarray:
+    """Inductive count-normalized QueryBank LogMeanExp hubness bias `b_j` (`#774`).
+
+    Given reference-user scores `scores_ref (U_ref, N)` from disjoint users, computes
+    `b_j = beta * logmeanexp_{u' in ref}(scores_ref[u', j] / beta)` with zero count bias.
+    Subtract `alpha * b_j` from any new user's score vector inductively at inference.
+    """
+    sc = np.asarray(scores_ref, dtype=np.float32)
+    b = max(float(beta), 1e-6)
+    if mask_ref is None:
+        mask = np.ones(sc.shape, dtype=bool)
+    else:
+        mask = np.asarray(mask_ref, dtype=bool)
+    m_scaled = np.where(mask, sc / np.float32(b), -np.inf).astype(np.float32)
+    col_max = m_scaled.max(axis=0)
+    finite = np.isfinite(col_max)
+    max_safe = np.where(finite, col_max, 0.0).astype(np.float32)
+    ex = np.where(mask, np.exp(m_scaled - max_safe[None, :]), 0.0).astype(np.float32)
+    cnt = np.maximum(mask.sum(axis=0).astype(np.float32), 1.0)
+    lme = max_safe + np.log(np.maximum(ex.sum(axis=0) / cnt, 1e-30))
+    return np.where(finite, np.float32(b) * lme, 0.0).astype(np.float32)
+
+
 @torch.no_grad()
 def _forward_encoder_v3_full_for_eval(
     encoder: EncoderV3ChunkAggNet,
@@ -248,6 +276,25 @@ def _forward_encoder_v3_full_for_eval(
     }
 
 
+def _ckpt_fingerprint(path: Path) -> str:
+    """Fast checkpoint provenance fingerprint (`mtime_ns:size`) for fail-closed eval cache reuse."""
+    st = path.stat()
+    return f"{int(st.st_mtime_ns)}:{int(st.st_size)}"
+
+
+def _cache_fresh(p: Path, ckpt_fingerprints: dict[str, str] | None, name: str) -> bool:
+    """Reuse an eval cache `.npz` only when it exists and matches `ckpt_fingerprint` (er6_a010)."""
+    if not p.is_file():
+        return False
+    if not ckpt_fingerprints:
+        return True
+    try:
+        with np.load(p, allow_pickle=False) as z:
+            return "ckpt_fingerprint" in z.files and str(z["ckpt_fingerprint"].item()) == ckpt_fingerprints.get(name, "")
+    except Exception:
+        return False
+
+
 def extract_dual_v3_caches(
     suite: str,
     encoders: dict[str, EncoderV3ChunkAggNet],
@@ -256,9 +303,10 @@ def extract_dual_v3_caches(
     device: torch.device,
     batch_tracks: int = 16,
     num_workers: int = 3,
+    ckpt_fingerprints: dict[str, str] | None = None,
 ) -> dict[str, Path]:
     """Decode each suite's audio chunks ONCE and extract all needed EncoderV3 caches in one pass."""
-    needed = {name: p for name, p in out_paths.items() if not p.is_file()}
+    needed = {name: p for name, p in out_paths.items() if not _cache_fresh(p, ckpt_fingerprints, name)}
     if not needed:
         print(f"[extract:{suite}] all caches already exist, skipping extraction.", flush=True)
         return out_paths
@@ -316,6 +364,9 @@ def extract_dual_v3_caches(
                     buffers[mname] = {
                         "keys": np.asarray(keys),
                         "aspect_zca_enabled": np.asarray(bool(encoders[mname].has_aspect_zca()), dtype=np.bool_),
+                        "ckpt_fingerprint": np.asarray(
+                            str((ckpt_fingerprints or {}).get(mname, "")), dtype=object
+                        ).astype(str),
                     }
                     for k, v in out.items():
                         dt = np.float32 if k in ("pre_l2_aspect_norms", "window_weights") else np.float16
@@ -600,8 +651,18 @@ def eval_pure_audio_encoder_npz(
         return eval_scores_ug1k(sc, corpus, arts)
 
     # 1. Exact #622b 5-head protocol under P0-1 whitening (`build_rich_encoder_views` uses P0-1 by default on master)
+    # er6_a011: exclude all held-out test tracks from whitening/scaling/hubness fit (zero target leakage)
+    with np.load(emb_npz, allow_pickle=False) as _z:
+        _n_items = int(_z["clap2_emb"].shape[0])
+    _allow_mask = build_eval_allow_mask(_n_items, suite=suite, eval_users=eval_users, corpus=corpus)
     views_p01, _, whiteners = build_rich_encoder_views(
-        emb_npz, raw_loudness=mix_db, include_cf_enc=True, use_trajectory=True, device="cpu", seed=seed
+        emb_npz,
+        raw_loudness=mix_db,
+        include_cf_enc=True,
+        use_trajectory=True,
+        device="cpu",
+        seed=seed,
+        allow_mask=_allow_mask,
     )
     specs_5h_p01 = _make_pure_audio_rich_specs(views_p01, clap2_l_weight=0.10)
     sc_5h_p01 = _score_pure_audio_unified_v3(specs_5h_p01, c_items, arts)
@@ -1255,7 +1316,13 @@ def run_full_eval(args: argparse.Namespace) -> dict[str, Any]:
         }
         for s in suites
     }
-    need_any = any(not p.is_file() for s in suites for p in cache_paths[s].values())
+    ckpt_fps = {
+        "v3_init": _ckpt_fingerprint(v3_init_ckpt),
+        "phase2_joint": _ckpt_fingerprint(p2_ckpt),
+    }
+    need_any = any(
+        not _cache_fresh(p, ckpt_fps, name) for s in suites for name, p in cache_paths[s].items()
+    )
     if need_any:
         encoders = {
             "v3_init": load_v3_encoder(v3_init_ckpt, device),
@@ -1263,7 +1330,13 @@ def run_full_eval(args: argparse.Namespace) -> dict[str, Any]:
         }
         for s in suites:
             extract_dual_v3_caches(
-                s, encoders, cache_paths[s], device=device, batch_tracks=args.batch_tracks, num_workers=args.num_workers
+                s,
+                encoders,
+                cache_paths[s],
+                device=device,
+                batch_tracks=args.batch_tracks,
+                num_workers=args.num_workers,
+                ckpt_fingerprints=ckpt_fps,
             )
         del encoders
         gc.collect()

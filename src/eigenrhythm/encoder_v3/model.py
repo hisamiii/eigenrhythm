@@ -37,10 +37,11 @@ def mask_mix_db_from_dynamics(dyn: torch.Tensor, *, mix_db_index: int = MIX_DB_D
     """Zero out `dynamics[..., 8]` (`mix_db`) before downstream aspect/AggNet/HSTU consumption (P0-8 loudness invariance)."""
     if dyn.shape[-1] <= int(mix_db_index):
         return dyn
-    mask = torch.ones((dyn.shape[-1],), device=dyn.device, dtype=dyn.dtype)
-    mask[int(mix_db_index)] = 0.0
+    # er6_a045: use torch.where instead of multiplicative * 0.0 so NaN/Inf at mix_db_index cannot survive
+    keep = torch.ones((dyn.shape[-1],), device=dyn.device, dtype=torch.bool)
+    keep[int(mix_db_index)] = False
     view_shape = (1,) * (dyn.ndim - 1) + (dyn.shape[-1],)
-    return dyn * mask.view(view_shape)
+    return torch.where(keep.view(view_shape), dyn, torch.zeros_like(dyn))
 
 
 def compute_relative_window_positions(window_mask: torch.Tensor) -> torch.Tensor:
@@ -185,7 +186,8 @@ class _SingleAspectTapAdapter(nn.Module):
         pw = torch.softmax(self.pool_scorer(h).float(), dim=1).to(dtype=h.dtype)  # (B, T, 1)
         mean = (h * pw).sum(dim=1)
         diff = h - mean.unsqueeze(1)
-        var = ((diff * diff).float() * pw.float()).sum(dim=1)
+        diff_f = diff.float()  # er6_a044: upcast before squaring to prevent fp16 overflow
+        var = ((diff_f * diff_f) * pw.float()).sum(dim=1)
         std = torch.sqrt(var.clamp_min(0.0) + 1e-6).to(dtype=h.dtype)
         pooled = torch.cat([mean, std], dim=-1)  # (B, 2*D)
 

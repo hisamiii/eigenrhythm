@@ -1287,6 +1287,7 @@ def train_inductive_cf_bundle(
                 if need_main_model:
                     ext_main = build_lb_rdlae_pairs_and_svd(
                         ext_npz,
+                        exclude_track_ids=held_r6_set,
                         exclude_user_ids=exclude_user_ids,
                         ease_l2=25.0,
                         prop_alpha=0.65,
@@ -1359,6 +1360,7 @@ def train_inductive_cf_bundle(
     # 1. Main inductive projector (100% audio-only inference, zero Z_tgt!)
     ext_main = build_lb_rdlae_pairs_and_svd(
         ext_npz,
+        exclude_track_ids=held_r6_set,
         exclude_user_ids=exclude_user_ids,
         ease_l2=25.0,
         prop_alpha=0.65,
@@ -2233,6 +2235,10 @@ def evaluate_bench_p6_inductive_w2a(
         train_meta = json.loads(bytes(d["meta_json"]).decode("utf-8"))
     assert train_meta["zero_overlap_verified"] is True
     assert set(train_orig_ids.tolist()).isdisjoint(set(eval_orig_ids.tolist()))
+    if lb_regime == "wave3" and ext_cf_npz != train_w2_npz:
+        with np.load(ext_cf_npz, allow_pickle=False) as d:
+            ext_meta = json.loads(bytes(d["meta_json"]).decode("utf-8"))
+        assert ext_meta.get("zero_overlap_verified") is True, "wave3 CF matrix user-disjointness not verified"
 
     # Disjoint validation users strictly from in-domain LB 2026 (train_w2_npz)
     val_users, val_local_ids, _ = sample_stratified_1k_users(

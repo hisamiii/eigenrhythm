@@ -1898,6 +1898,10 @@ class Train731Config:
     hybrid_centroid_weight_init: float = 0.85
     aspect_gate_floor: float = 0.55
     aspect_gate_temp: float = 1.5
+    top4_aspect_prior_logit: float = 0.0
+    batch_hubness_alpha: float = 0.0
+    batch_hubness_beta: float = 1.0
+    online_ug1k_min_ndcg: float = 0.0
     history_anchor_enabled: bool = True
     in_context_ridge_enabled: bool = True
     maxsim_temp_start: float = 0.15
@@ -2992,9 +2996,10 @@ def build_optimizer(
     cfg: Train731Config,
     *,
     is_xla: bool = False,
+    is_tpu: bool = False,
     device: torch.device | None = None,
 ) -> torch.optim.AdamW:
-    """Build parameter-grouped AdamW (differential LRs + XLA-safe `capturable=True, foreach=False`)."""
+    """Build parameter-grouped AdamW (differential LRs + XLA/TPU-safe `capturable=True, foreach=False`)."""
     no_decay_tokens = ("bias", "norm", "ln_", "subln", "ls_", "gate", "logit", "alpha", "beta", "margin", "temperature", "raw_")
     groups_map: dict[tuple[str, bool], list[nn.Parameter]] = {
         ("trunk", True): [],
@@ -3020,6 +3025,7 @@ def build_optimizer(
             groups_map[("hstu", decay)].append(p)
 
     lr_map = {"trunk": cfg.lr_encoder, "new_v3": cfg.lr_new_heads, "hstu": cfg.lr_hstu}
+    use_device_lr = bool(is_xla or is_tpu)
     param_groups: list[dict[str, Any]] = []
     for (bucket, decay), params in groups_map.items():
         if not params:
@@ -3027,14 +3033,14 @@ def build_optimizer(
         lr_val = float(lr_map[bucket])
         g: dict[str, Any] = {
             "params": params,
-            "lr": torch.tensor(lr_val, dtype=torch.float32).to(device=device) if (is_xla and device is not None) else lr_val,
+            "lr": torch.tensor(lr_val, dtype=torch.float32).to(device=device) if (use_device_lr and device is not None) else lr_val,
             "weight_decay": float(cfg.weight_decay) if decay else 0.0,
         }
-        if is_xla:
+        if use_device_lr:
             g["_xla_lr_float"] = lr_val
         param_groups.append(g)
 
-    use_tensor_lr = bool(is_xla) or any(isinstance(g.get("lr"), torch.Tensor) for g in param_groups)
+    use_tensor_lr = use_device_lr or any(isinstance(g.get("lr"), torch.Tensor) for g in param_groups)
     if use_tensor_lr:
         # Match encoder_v2/distill.py:4034-4042 so PyTorch AdamW accepts tensor LRs without XLA/capturable crashes
         return torch.optim.AdamW(
@@ -3078,7 +3084,7 @@ def run_synthetic_smoke(cfg: Train731Config, *, out_dir: Path, uploader: NativeD
         n_arc=enc_cfg.n_arc_tokens,
         dyn_dim=enc_cfg.dynamics_dim,
     ).to(device)
-    opt = build_optimizer(encoder, hstu, cfg, is_xla=is_xla, device=device)
+    opt = build_optimizer(encoder, hstu, cfg, is_xla=is_xla, is_tpu=is_tpu, device=device)
     sched = build_xla_safe_lambda_lr(opt, lr_lambda=lambda s: min(1.0, (s + 1) / max(1, min(10, cfg.steps))))
     hb = ForegroundHeartbeat(interval_sec=cfg.heartbeat_sec)
 
@@ -3163,7 +3169,7 @@ def run_synthetic_smoke(cfg: Train731Config, *, out_dir: Path, uploader: NativeD
                 if isinstance(g.get("lr"), torch.Tensor):
                     g["lr"].mul_(step_finite_t.to(dtype=g["lr"].dtype))
         opt.step()
-        _step_scheduler_xla_safe(sched, opt, is_xla=is_xla)
+        _step_scheduler_xla_safe(sched, opt, is_xla=is_xla or is_tpu)
         if ema_encoder is not None:
             _ema_lerp_update(list(ema_encoder.parameters()), list(encoder.parameters()), 1.0 - float(cfg.ema_decay))
         if is_xla:
@@ -3382,10 +3388,24 @@ class OnlineUG1kEvaluator:
             asp = apply_aspect_p01_zca(asp, mu_z, mat_z)
             self.aspect_zca_mode = "train_aspect_zca_state"
         elif apply_p01_zca:
-            # Unsupervised audio-only P0-1 ZCA whitening (frame-preserving, zero user/target leakage!)
-            mu_z, mat_z = fit_aspect_p01_zca(asp, eps_ratio=float(whiten_eps_ratio))
+            # er6_a001: NEVER fit P0-1 ZCA on held-out target_idx rows (zero target-in-fit leakage).
+            if not is_self_contained or "target_idx" not in bundle_data:
+                raise ValueError(
+                    "FAIL-CLOSED: OnlineUG1kEvaluator apply_p01_zca=True requires a train-fitted "
+                    "aspect_zca_state or a self-contained bundle with target_idx for allow_only fit."
+                )
+            allow_mask = np.ones((int(asp.shape[0]),), dtype=bool)
+            t_all = np.asarray(bundle_data["target_idx"], dtype=np.int64)
+            t_all = t_all[(t_all >= 0) & (t_all < int(asp.shape[0]))]
+            allow_mask[t_all] = False
+            fit_idx = np.flatnonzero(allow_mask)
+            if fit_idx.size < 2:
+                raise ValueError(
+                    f"FAIL-CLOSED: OnlineUG1kEvaluator allow_only ZCA has only {fit_idx.size} non-target rows."
+                )
+            mu_z, mat_z = fit_aspect_p01_zca(asp, eps_ratio=float(whiten_eps_ratio), fit_indices=fit_idx)
             asp = apply_aspect_p01_zca(asp, mu_z, mat_z)
-            self.aspect_zca_mode = "eval_refit_p01_zca"
+            self.aspect_zca_mode = "allow_only_p01_zca"
         if item_aspect_proj is not None:
             w_np = torch.as_tensor(item_aspect_proj, dtype=torch.float32).detach().cpu().numpy()
             if w_np.shape != (asp.shape[1], asp.shape[2], asp.shape[2]):
@@ -3574,6 +3594,7 @@ class OnlineUG1kEvaluator:
         live_aspect_cos_max: float | None = None,
         live_aspect_pr_min: float | None = None,
         min_live_pr: float | None = None,
+        min_ndcg_gate: float = 0.0,
     ) -> dict[str, float]:
         # w2_audit_er_04: refresh item bank from live co-training encoder when bank windows are available
         bank_refreshed = False
@@ -3749,9 +3770,18 @@ class OnlineUG1kEvaluator:
         g_eff = float(geom["g_u_eff"].item())
         within_c = float(geom["within_user_proto_cos"].item())
         xuser_q = float(geom["cross_user_qmean_cos"].item())
-        guard_ok = (xcorr < 0.50) and (g_eff >= 5.0) and (eff_aspect_cos_max < 0.45) and live_pr_ok
+        mean_ndcg = float(np.mean(nd_all))
+        # #731 v3 tightened fail-closed collapse guard: xcorr < 0.40, asp_cos_max < 0.25, g_eff >= 5.0
+        guard_ok = (
+            (xcorr < 0.40)
+            and (g_eff >= 5.0)
+            and (eff_aspect_cos_max < 0.25)
+            and live_pr_ok
+            and (mean_ndcg >= float(min_ndcg_gate))
+        )
         out_m = {
-            "ug1k_cold_ndcg@20": round(float(np.mean(nd_all)), 5),
+            "ug1k_cold_ndcg@20": round(mean_ndcg, 5),
+            "ug1k_beats_774_inductive": 1.0 if mean_ndcg > 0.15956 else 0.0,
             "ug1k_roc_auc": round(float(np.mean(auc_all)), 5),
             "ug1k_cov@20_pct": round(100.0 * len(cov_set) / float(N), 3),
             "ug1k_xuser_score_corr": round(xcorr, 4),
@@ -3852,6 +3882,7 @@ def run_mega_training(
             hybrid_centroid_weight_init=cfg.hybrid_centroid_weight_init,
             aspect_gate_floor=cfg.aspect_gate_floor,
             aspect_gate_temp=cfg.aspect_gate_temp,
+            top4_aspect_prior_logit=cfg.top4_aspect_prior_logit,
             history_anchor_enabled=cfg.history_anchor_enabled,
             in_context_ridge_enabled=cfg.in_context_ridge_enabled,
             maxsim_temp=cfg.maxsim_temp_start,
@@ -3871,6 +3902,7 @@ def run_mega_training(
             hybrid_centroid_weight_init=cfg.hybrid_centroid_weight_init,
             aspect_gate_floor=cfg.aspect_gate_floor,
             aspect_gate_temp=cfg.aspect_gate_temp,
+            top4_aspect_prior_logit=cfg.top4_aspect_prior_logit,
             history_anchor_enabled=cfg.history_anchor_enabled,
             in_context_ridge_enabled=cfg.in_context_ridge_enabled,
             maxsim_temp=cfg.maxsim_temp_start,
@@ -3933,6 +3965,8 @@ def run_mega_training(
                 q_vicreg_weight=float(cfg.q_vicreg_weight),
                 hard_neg_weight=float(cfg.hard_neg_weight),
                 gate_entropy_weight=float(cfg.gate_entropy_weight),
+                batch_hubness_alpha=float(cfg.batch_hubness_alpha),
+                batch_hubness_beta=float(cfg.batch_hubness_beta),
             )
         )
         moco = MoCoAspectQueue(
@@ -3995,7 +4029,7 @@ def run_mega_training(
                 seed=cfg.seed,
             )
             audio_source = "deterministic_item_hash_fallback"
-        opt = build_optimizer(None, hstu, cfg, is_xla=is_xla, device=device)
+        opt = build_optimizer(None, hstu, cfg, is_xla=is_xla, is_tpu=is_tpu, device=device)
         trainable_params = [p for p in hstu.parameters() if p.requires_grad]
     elif cfg.mode in ("stage1_encoder", "joint_cotrain"):
         encoder = EncoderV3ChunkAggNet(enc_cfg).to(device)
@@ -4095,7 +4129,7 @@ def run_mega_training(
                 seed=cfg.seed,
             )
             audio_source = "deterministic_item_hash_fallback"
-        opt = build_optimizer(encoder, hstu, cfg, is_xla=is_xla, device=device)
+        opt = build_optimizer(encoder, hstu, cfg, is_xla=is_xla, is_tpu=is_tpu, device=device)
         all_mods: list[nn.Parameter] = list(encoder.parameters())
         if hstu is not None:
             all_mods.extend(hstu.parameters())
@@ -4135,13 +4169,16 @@ def run_mega_training(
                 raise RuntimeError(f"Resume checkpoint {rp} missing 'hstu_state'")
             hstu.load_state_dict(rc["hstu_state"], strict=True)
             if bool(cfg.freeze_w_item):
-                hstu.configure_item_projection_trainable(False, reset_to_identity=True)
+                # er6_a002 F2: do not wipe a learned W_item_a to identity when resuming a freeze_w_item=False ckpt
+                ckpt_tc = rc.get("train_cfg") if isinstance(rc.get("train_cfg"), dict) else {}
+                ckpt_froze_w = bool(ckpt_tc.get("freeze_w_item", True))
+                hstu.configure_item_projection_trainable(False, reset_to_identity=ckpt_froze_w)
         if ema_encoder is not None and isinstance(rc.get("ema_encoder_state"), dict):
             ema_encoder.load_state_dict(rc["ema_encoder_state"], strict=True)
         if moco is not None and isinstance(rc.get("moco_queue_state"), dict):
             moco.load_state_dict(rc["moco_queue_state"], strict=True)
         if isinstance(rc.get("optimizer_state"), dict):
-            _load_optimizer_state_portable(opt, rc["optimizer_state"], is_xla=is_xla, device=device)
+            _load_optimizer_state_portable(opt, rc["optimizer_state"], is_xla=is_xla or is_tpu, device=device)
         if isinstance(rc.get("scheduler_state"), dict):
             sched_sd = copy.deepcopy(rc["scheduler_state"])
             if "base_lrs" in sched_sd:
@@ -4560,7 +4597,7 @@ def run_mega_training(
                 if isinstance(g.get("lr"), torch.Tensor):
                     g["lr"].mul_(step_finite_t.to(dtype=g["lr"].dtype))
         opt.step()
-        _step_scheduler_xla_safe(sched, opt, is_xla=is_xla)
+        _step_scheduler_xla_safe(sched, opt, is_xla=is_xla or is_tpu)
         if ema_encoder is not None and encoder is not None:
             _ema_lerp_update(list(ema_encoder.parameters()), list(encoder.parameters()), 1.0 - float(cfg.ema_decay))
         if is_xla:
@@ -4651,6 +4688,7 @@ def run_mega_training(
                     encoder=(encoder if cfg.mode == "joint_cotrain" else None),
                     live_aspect_cos_max=live_cos_v,
                     live_aspect_pr_min=live_pr_v,
+                    min_ndcg_gate=float(cfg.online_ug1k_min_ndcg),
                 )
                 last_metrics.update(online_m)
                 guard_str = "PASS" if online_m["collapse_guard_pass"] >= 0.5 else "COLLAPSE_GUARD_FAIL"
@@ -4809,6 +4847,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--online-ug1k-expected-sha256", type=str, default="", help="Optional expected v3_init SHA256 for fail-closed online bundle provenance check")
     p.add_argument("--online-ug1k-users", type=int, default=128)
     p.add_argument("--online-ug1k-p01-zca", action="store_true", help="Apply unsupervised audio-only P0-1 ZCA to online ug1k aspects")
+    p.add_argument("--online-ug1k-min-ndcg", type=float, default=0.0, help="Fail-closed minimum online ug1k NDCG@20 gate (e.g. 0.15956 for Phase-2 promotion)")
+    p.add_argument("--batch-hubness-alpha", type=float, default=0.0, help="Differentiable LOO batch QueryBank LogMeanExp hubness suppression weight (e.g. 0.50)")
+    p.add_argument("--batch-hubness-beta", type=float, default=1.0, help="Temperature beta for batch QueryBank LogMeanExp hubness")
+    p.add_argument("--top4-aspect-prior", type=float, default=0.0, help="Warm logit prior on #774 top-4 aspects [7,6,2,5] (e.g. 0.35)")
     p.add_argument("--apply-p01-zca", action="store_true", help="Fit train-only P0-1 ZCA on pre-extracted Phase-1 aspects and save into ckpt")
     p.add_argument("--aspect-zca-path", type=str, default="", help="Optional saved P0-1 ZCA (.npz/.pt) to embed into EncoderV3")
     p.add_argument("--eval-every", type=int, default=0)
@@ -4878,6 +4920,10 @@ def main(argv: list[str] | None = None) -> int:
         hybrid_centroid_weight_init=float(args.hybrid_centroid_weight_init),
         aspect_gate_floor=float(args.aspect_gate_floor),
         aspect_gate_temp=float(args.aspect_gate_temp),
+        top4_aspect_prior_logit=float(args.top4_aspect_prior),
+        batch_hubness_alpha=float(args.batch_hubness_alpha),
+        batch_hubness_beta=float(args.batch_hubness_beta),
+        online_ug1k_min_ndcg=float(args.online_ug1k_min_ndcg),
         history_anchor_enabled=(not bool(args.no_history_anchor)),
         in_context_ridge_enabled=(not bool(args.no_in_context_ridge)),
         maxsim_temp_start=float(args.maxsim_temp_start),

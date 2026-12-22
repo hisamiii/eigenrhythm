@@ -512,6 +512,8 @@ def build_shards_4096_v2(
     comp_v1 = np.load(v1_path / "completion.npy", mmap_mode="r")
     user_ptr = np.load(v1_path / "user_ptr.npy", mmap_mode="r")
     user_split = np.load(v1_path / "user_split.npy", mmap_mode="r")
+    session_boundary = np.load(v1_path / "session_boundary.npy", mmap_mode="r")
+    user_hash = np.load(v1_path / "user_hash.npy", mmap_mode="r")
 
     unique_splits = sorted(int(x) for x in np.unique(user_split))
     if not set(unique_splits).issubset({0, 1}):
@@ -627,6 +629,11 @@ def build_shards_4096_v2(
     # Save subset index files if pilot mode, otherwise link/copy immutable v1 arrays
     linked_v1: list[str] = []
     if is_subset:
+        # er6_a177: unlink any pre-existing symlinks before np.save so we NEVER mutate read-only v1 source!
+        for name in V1_ARRAY_FILES:
+            dst = out_path / name
+            if dst.exists() or dst.is_symlink():
+                dst.unlink()
         np.save(out_path / "user_ptr.npy", np.array(user_ptr[: n_users + 1], copy=True))
         np.save(out_path / "user_split.npy", np.array(user_split[:n_users], copy=True))
         np.save(out_path / "item_idx.npy", np.array(item_idx[:n_events], copy=True))
@@ -634,6 +641,9 @@ def build_shards_4096_v2(
         np.save(out_path / "timestamp.npy", np.array(timestamp[:n_events], copy=True))
         np.save(out_path / "delta_prev_sec.npy", np.array(delta_prev[:n_events], copy=True))
         np.save(out_path / "completion.npy", np.array(comp_v1[:n_events], copy=True))
+        np.save(out_path / "session_boundary.npy", np.array(session_boundary[:n_events], copy=True))
+        np.save(out_path / "user_hash.npy", np.array(user_hash[:n_users], copy=True))
+        linked_v1 = [n for n in V1_ARRAY_FILES if (out_path / n).is_file()]
     else:
         linked_v1 = _link_or_copy_v1(v1_path, out_path, copy_v1=copy_v1, is_subset=False)
 

@@ -771,7 +771,7 @@ def compute_dual_causal_loss(
         "loss_eval": float(loss_eval.detach().item()),
         "loss_qdiv": float(loss_qdiv.detach().item()),
         "n_causal_pos": float(n_causal_pos),
-        "n_unique_causal_items": float(all_u_items.numel()) if n_causal_pos > 0 else 0.0,
+        "n_unique_causal_items": float(all_u_items.numel()) if (w_causal > 0.0 and n_causal_pos > 0) else 0.0,
         "logit_scale": float(logit_scale.detach().item()),
     }
 
@@ -851,7 +851,8 @@ def evaluate_micro_val(
             h_eng = ImplicitEngagement(
                 completion_ratio=torch.from_numpy(h_comp).to(device=device),
                 play_count=torch.from_numpy(h_play).to(device=device),
-                recency_sec=torch.from_numpy(h_rec).to(device=device),
+                # er6_a180: match training (_to_causal_engagement zeroes recency_sec)
+                recency_sec=torch.zeros_like(torch.from_numpy(h_rec)).to(device=device),
                 delta_prev_sec=torch.from_numpy(h_dp).to(device=device),
                 session_boundary=torch.from_numpy(h_sb).to(device=device),
                 completion_is_proxy=True,

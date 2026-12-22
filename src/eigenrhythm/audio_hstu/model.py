@@ -30,6 +30,7 @@ from eigenrhythm.audio_hstu.config import (
     ENGAGEMENT_TIER_EXPLORATORY,
     ENGAGEMENT_TIER_PAD,
     ENGAGEMENT_TIER_SKIP,
+    TOP4_ASPECT_INDICES,
     AudioHSTUConfig,
 )
 from eigenrhythm.encoder_v1.model import RMSNorm, SwiGLUConformerFFN, _build_rope_cache
@@ -468,7 +469,8 @@ class HSTUBlock(nn.Module):
         # P0-7: Non-negative softplus (eliminates SiLU negative valley!) normalized by active decayed
         # attention mass per head (eliminates 1/L fast-head crush at L=256!)
         scores = qk_s * torch.matmul(q.float() * self.scale, k.float().transpose(-2, -1)) + rel_bias
-        scores = scores.clamp(-20.0, 20.0)
+        # er6_a036: straight-through clamp keeps forward bound while preserving grad flow
+        scores = scores + (scores.clamp(-20.0, 20.0) - scores).detach()
         attn_pos = F.softplus(scores) * allow.unsqueeze(1).float()
         active_mass = attn_pos.sum(dim=-1, keepdim=True).clamp_min(1e-4)  # (B, H, L, 1)
         attn = (attn_pos / active_mass).to(dtype=dtype)
@@ -943,6 +945,11 @@ class AudioHSTUColBERT(nn.Module):
         )
         nn.init.zeros_(self.aspect_gate_mlp[-1].weight)
         nn.init.zeros_(self.aspect_gate_mlp[-1].bias)
+        if float(c.top4_aspect_prior_logit) > 0.0:
+            with torch.no_grad():
+                for a_i in TOP4_ASPECT_INDICES:
+                    if int(a_i) < int(c.n_aspects):
+                        self.aspect_gate_mlp[-1].bias[int(a_i)] = float(c.top4_aspect_prior_logit)
 
         # 5. Aspect-Routed Skip Veto Head (strictly Tier -2 only!)
         self.skip_veto = AspectSkipVetoHead(c)
@@ -1000,10 +1007,14 @@ class AudioHSTUColBERT(nn.Module):
 
     @property
     def logit_scale(self) -> torch.Tensor:
-        return torch.exp(self.raw_logit_scale.float()).clamp(
-            min=float(self.cfg.min_logit_scale),
-            max=float(self.cfg.max_logit_scale),
-        )
+        # er6_a032 + er6_a033: clamp in log-space before exp() (avoids fp32 inf -> 0*inf=NaN)
+        # with straight-through gradient so raw_logit_scale never freezes at [min, max].
+        lo = math.log(float(self.cfg.min_logit_scale))
+        hi = math.log(float(self.cfg.max_logit_scale))
+        raw = self.raw_logit_scale.float()
+        clamped_raw = raw.clamp(min=lo, max=hi)
+        eff_raw = raw + (clamped_raw - raw).detach()
+        return torch.exp(eff_raw)
 
     @property
     def temperature(self) -> torch.Tensor:

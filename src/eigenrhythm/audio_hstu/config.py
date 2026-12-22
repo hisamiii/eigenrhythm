@@ -13,6 +13,8 @@ ENGAGEMENT_TIER_ONE_AND_DONE: int = -1
 ENGAGEMENT_TIER_PAD: int = 0
 ENGAGEMENT_TIER_EXPLORATORY: int = 1
 ENGAGEMENT_TIER_STICKY: int = 2
+# #774 verified top-4 inductive aspects: v_taste_direct(7), v_semantic_mood(6), v_vocal_lyric(2), v_section_arc(5)
+TOP4_ASPECT_INDICES: tuple[int, ...] = (7, 6, 2, 5)
 
 
 @dataclass
@@ -64,6 +66,7 @@ class AudioHSTUConfig:
     in_context_ridge_dedup_alpha: float = 0.50
     aspect_gate_floor: float = 0.55
     aspect_gate_temp: float = 1.5
+    top4_aspect_prior_logit: float = 0.0  # #774: optional warm prior boost on aspects [7, 6, 2, 5]
     scoring_mode: str = "hybrid_coupled"  # "aspect_maxsim" | "coupled_maxsim" | "hybrid_coupled"
     hybrid_centroid_weight_init: float = 0.85
 
@@ -123,6 +126,8 @@ class AudioHSTUConfig:
             raise ValueError(f"aspect_gate_floor must be in [0, 1], got {self.aspect_gate_floor}")
         if float(self.aspect_gate_temp) <= 0.0:
             raise ValueError(f"aspect_gate_temp must be > 0, got {self.aspect_gate_temp}")
+        if float(self.top4_aspect_prior_logit) < 0.0:
+            raise ValueError(f"top4_aspect_prior_logit must be >= 0, got {self.top4_aspect_prior_logit}")
         if self.scoring_mode not in ("aspect_maxsim", "coupled_maxsim", "hybrid_coupled"):
             raise ValueError(f"Unsupported scoring_mode={self.scoring_mode!r}")
         if not (0.0 < float(self.hybrid_centroid_weight_init) < 1.0):

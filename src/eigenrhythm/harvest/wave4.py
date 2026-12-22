@@ -854,6 +854,19 @@ class Wave4Blocklist:
             if eb:
                 bl.blocked_ensemble_bases.add(eb)
 
+        # er6_a080: close collapsed-key gaps so glued/trailing-stopword name variants
+        # (e.g. "TheWeeknd" / "Weeknd The" vs blocked "The Weeknd" -> token "weeknd")
+        # and ensemble bases cannot bypass Wave4Blocklist.
+        for tok in list(bl.blocked_artists):
+            ck = collapse_artist_key_safe(tok)
+            if ck:
+                bl.blocked_artists_collapsed.add("the" + ck)
+                bl.blocked_artists_collapsed.add(ck + "the")
+        for eb in list(bl.blocked_ensemble_bases):
+            ck = collapse_artist_key_safe(eb)
+            if ck:
+                bl.blocked_artists_collapsed.add(ck)
+
         if not bl.blocked_artists:
             raise RuntimeError(
                 f"FAIL-CLOSED: Wave4Blocklist built from {ddir} contains 0 blocked artists"
@@ -1222,6 +1235,7 @@ class Wave3DedupIndex:
         if not p.is_file():
             return 0
         n = 0
+        n_no_fp = 0
         with p.open("r", encoding="utf-8") as f:
             for line in f:
                 line = line.strip()
@@ -1231,14 +1245,23 @@ class Wave3DedupIndex:
                     row = json.loads(line)
                 except json.JSONDecodeError:
                     continue
+                fp_hex = row.get("fingerprint")
+                if not fp_hex or len(str(fp_hex)) != 16:
+                    n_no_fp += 1
                 self.add(
                     track_id=row.get("track_id"),
                     stem=row.get("stem"),
                     artist=row.get("artist_raw") or row.get("norm_artist"),
                     title=row.get("title_raw") or row.get("norm_title"),
-                    fingerprint_hex=row.get("fingerprint"),
+                    fingerprint_hex=fp_hex,
                 )
                 n += 1
+        if n_no_fp:
+            raise RuntimeError(
+                f"FAIL-CLOSED: {n_no_fp}/{n} rows in {p} lack a 16-hex 'fingerprint'; "
+                "audio-fingerprint dedup (Wave3DedupIndex.fp_buckets) would be silently "
+                "disabled for these tracks; backfill 'fingerprint' in the manifest."
+            )
         return n
 
     def add(

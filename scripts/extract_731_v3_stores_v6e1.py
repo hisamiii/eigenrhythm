@@ -65,6 +65,8 @@ def decode_stereo_24k(raw_bytes: bytes, *, max_s: float = 30.0) -> np.ndarray:
         if sr != SAMPLE_RATE:
             raise ValueError(f"resample needed: {sr} != {SAMPLE_RATE}")
         wav = wav[:max_samples].T  # (2, T)
+        if not np.isfinite(wav).all():
+            raise ValueError("non-finite samples in decoded audio")
         return np.ascontiguousarray(wav, dtype=np.float32)
     except Exception:
         cmd = [
@@ -93,6 +95,8 @@ def decode_stereo_24k(raw_bytes: bytes, *, max_s: float = 30.0) -> np.ndarray:
         if n == 0:
             raise RuntimeError("Audio decode produced 0 stereo samples")
         wav = arr[:n].reshape(-1, 2)[:max_samples].T
+        if not np.isfinite(wav).all():
+            raise RuntimeError("non-finite samples in decoded audio")
         return np.ascontiguousarray(wav, dtype=np.float32)
 
 
@@ -331,6 +335,9 @@ def run_extraction(args: argparse.Namespace) -> dict[str, Any]:
         if not (np.isfinite(asp_np).all() and np.isfinite(arc_np).all() and np.isfinite(dyn_np).all()):
             nonfinite_count += 1
             raise RuntimeError(f"Non-finite V3 output in batch starting iid={pending_iids[0]}")
+        if not (np.isfinite(wf_buf[:n]).all() and np.isfinite(wa_buf[:n]).all()):
+            nonfinite_count += 1
+            raise RuntimeError(f"Non-finite raw window features in batch starting iid={pending_iids[0]}")
 
         for idx, iid in enumerate(pending_iids):
             slot = int(item_to_slot[iid])

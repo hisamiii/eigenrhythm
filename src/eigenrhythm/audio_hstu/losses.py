@@ -46,6 +46,8 @@ class AudioHSTULossConfig:
     proto_usage_temp: float = 0.10
     corrected_logq: bool = False  # arXiv:2507.09331 (RecSys 2025): exclude deterministic positive from Q
     pop_prior_alpha: float = 0.0  # Causal popularity prior (Menon et al. / PDA): 1.0 => Bayes-optimal s*(u,i) = PMI(u,i)!
+    batch_hubness_alpha: float = 0.0  # #774: differentiable LOO batch QueryBank LogMeanExp hubness suppression
+    batch_hubness_beta: float = 1.0
 
 
 @dataclass
@@ -111,12 +113,40 @@ class AudioHSTULoss(nn.Module):
         # Clamp raw model logits symmetrically to prevent exp overflow and guarantee calibrated bpp
         lim = float(self.cfg.logit_clamp)
         log_f = logits.float().clamp(-lim, lim)
+        cm_f = cm.float()
+
+        # #774: Differentiable leave-one-out batch QueryBank LogMeanExp hubness suppression.
+        # Computes b_{u,j} = beta * logmeanexp_{u' != u, cm[u',j]}(log_f[u',j] / beta) and subtracts
+        # alpha * b_{u,j} from log_f, directly suppressing universal user-manifold hubs during training!
+        hub_alpha = float(self.cfg.batch_hubness_alpha)
+        if hub_alpha > 0.0 and B >= 2 and C > 0:
+            hub_beta = max(float(self.cfg.batch_hubness_beta), 1e-3)
+            scaled = log_f / hub_beta  # (B, C)
+            if B <= 64:
+                off_eye = ~torch.eye(B, device=device, dtype=torch.bool)  # (B, B)
+                # m_loo[u, u', c] = True iff u' != u and candidate c is valid for user u'
+                m_loo = off_eye.unsqueeze(-1) & cm.unsqueeze(0)  # (B, B, C)
+                has_ref = m_loo.any(dim=1)  # (B, C)
+                s_exp = scaled.unsqueeze(0).expand(B, B, C)
+                # Guard all-masked columns via a safe sentinel so logsumexp never produces -inf/NaN
+                s_masked = s_exp.masked_fill(~m_loo, -1e4)
+                lse_loo = torch.logsumexp(s_masked, dim=1)  # (B, C)
+                cnt_loo = m_loo.float().sum(dim=1).clamp_min(1.0)  # (B, C)
+                b_hub = torch.where(has_ref, hub_beta * (lse_loo - torch.log(cnt_loo)), torch.zeros_like(log_f))
+            else:
+                has_ref = cm.any(dim=0, keepdim=True)  # (1, C)
+                s_masked = scaled.masked_fill(~cm, -1e4)
+                lse_col = torch.logsumexp(s_masked, dim=0, keepdim=True)
+                cnt_col = cm_f.sum(dim=0, keepdim=True).clamp_min(1.0)
+                b_hub = torch.where(has_ref, hub_beta * (lse_col - torch.log(cnt_col)), torch.zeros_like(log_f))
+            # Center per user across valid candidates so global logit scale is preserved
+            b_mean = (b_hub * cm_f).sum(dim=-1, keepdim=True) / cm_f.sum(dim=-1, keepdim=True).clamp_min(1.0)
+            log_f = (log_f - hub_alpha * ((b_hub - b_mean) * cm_f)).clamp(-lim, lim)
 
         # Optional causal popularity prior (Menon et al. ICLR 2021 / PDA):
         # Adding alpha * log P_train(c) to training logits (dropped at inference!) makes the Bayes-optimal
         # model logit equal to PMI(u, i) = log[P(i|u) / P_train(i)] when alpha=1.0, eliminating global
         # popularity shortcuts on heavy-tailed graphs (gini=0.952) without altering inference!
-        cm_f = cm.float()
         pop_alpha = float(self.cfg.pop_prior_alpha)
         if log_p_prior is not None and pop_alpha > 0.0:
             lp = torch.nan_to_num(log_p_prior.to(device=device, dtype=torch.float32), nan=0.0, posinf=0.0, neginf=-20.0)
