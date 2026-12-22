@@ -193,7 +193,10 @@ class _SingleAspectTapAdapter(nn.Module):
             seed = self.seed_proj(seed_vec)
 
         gate = torch.tanh(self.res_gate.to(dtype=delta.dtype))
-        return _safe_l2_normalize(seed + gate * delta, dim=-1)
+        return _safe_l2_normalize(
+            _safe_l2_normalize(seed, dim=-1) + gate * _safe_l2_normalize(delta, dim=-1),
+            dim=-1,
+        )
 
 
 class AspectTapAdapterBank(nn.Module):
@@ -502,15 +505,17 @@ class SongStructureAggNet(nn.Module):
         w_raw = torch.softmax(asym_logits, dim=-1) * wm.float()
         w_norm = w_raw / w_raw.sum(dim=-1, keepdim=True).clamp_min(1e-6)  # (B, S)
 
-        # Song-level aspects: weighted chunk aspects + gated structural delta -> foldable linear projection
-        base_aspects = (ca.float() * w_norm[:, :, None, None]).sum(dim=1)  # (B, 8, Da)
+        # Song-level aspects: unit-normalized weighted chunk aspects + bounded gated structural delta
+        base_aspects = _safe_l2_normalize((ca.float() * w_norm[:, :, None, None]).sum(dim=1), dim=-1)  # (B, 8, Da)
         pooled_h = (h.float() * w_norm[:, :, None]).sum(dim=1).to(dtype=dtype)  # (B, d_agg)
-        delta_aspects = self.aspect_delta_proj(pooled_h).reshape(B, M, Da).float()
+        delta_aspects = _safe_l2_normalize(self.aspect_delta_proj(pooled_h).reshape(B, M, Da).float(), dim=-1)
         gate = torch.tanh(self.agg_gate.float()).unsqueeze(0)  # (1, 8, 1)
         raw_aspects = base_aspects + gate * delta_aspects
         proj_aspects = torch.einsum("aij,baj->bai", self.final_aspect_proj.float(), raw_aspects)
         song_aspects = _safe_l2_normalize(proj_aspects, dim=-1).to(dtype=dtype)
         song_aspects = torch.where(has_any[:, None, None], song_aspects, torch.zeros_like(song_aspects))
+        pre_l2_norms = proj_aspects.norm(dim=-1)
+        pre_l2_norms = torch.where(has_any[:, None], pre_l2_norms, torch.zeros_like(pre_l2_norms))
         if zero_taste_direct:
             mask_td = torch.ones((1, M, 1), device=device, dtype=dtype)
             mask_td[:, TASTE_DIRECT_ASPECT_INDEX, :] = 0.0
@@ -535,6 +540,7 @@ class SongStructureAggNet(nn.Module):
 
         return {
             "aspects": song_aspects,
+            "pre_l2_aspect_norms": pre_l2_norms,
             "arc_tokens": arc_tokens,
             "window_weights": w_norm.to(dtype=dtype),
             "dynamics_16": song_dyn,

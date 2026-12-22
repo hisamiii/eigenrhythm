@@ -31,6 +31,7 @@ import argparse
 import copy
 import json
 import logging
+import math
 import os
 import sys
 import time
@@ -115,6 +116,8 @@ class MoCoAspectQueue(nn.Module):
         self.register_buffer("dynamics_16", torch.zeros(self.queue_size, dyn_dim, dtype=torch.float32))
         self.register_buffer("valid", torch.zeros(self.queue_size, dtype=torch.bool))
         self.register_buffer("log_q", torch.zeros(self.queue_size, dtype=torch.float32))
+        self.register_buffer("log_p_prior", torch.zeros(self.queue_size, dtype=torch.float32))
+        self.register_buffer("item_ids", torch.full((self.queue_size,), -1, dtype=torch.long))
 
     def get_features(self, *, dtype: torch.dtype) -> tuple[TrackV3Features, torch.Tensor]:
         return (
@@ -133,8 +136,17 @@ class MoCoAspectQueue(nn.Module):
         valid_mask: torch.Tensor,
         *,
         log_q: torch.Tensor | None = None,
+        log_p_prior: torch.Tensor | None = None,
+        item_ids: torch.Tensor | None = None,
+        select_idx: torch.Tensor | None = None,
     ) -> None:
-        """Roll queue by static `N` slots and insert detached batch items (zero dynamic shapes)."""
+        """Roll queue by static `N` slots and insert detached batch items (zero dynamic shapes).
+
+        When `n >= queue_size` (e.g. `U_static=1536` into `Q=512`), NEVER copies the right-padded tail
+        `[-queue_size:]` (which was 93% empty padding!). Instead takes `select_idx` (or the valid-first
+        prefix `[:k]` with `k = max(1, queue_size // 4)`) so the ring buffer stays 100% valid and retains
+        multi-step negative diversity.
+        """
         asp = track_feats.aspects.detach().to(device=self.aspects.device, dtype=self.aspects.dtype)
         arc = track_feats.arc_tokens.detach().to(device=self.arc_tokens.device, dtype=self.arc_tokens.dtype)
         dyn = track_feats.dynamics_16.detach().to(device=self.dynamics_16.device, dtype=self.dynamics_16.dtype)
@@ -144,23 +156,48 @@ class MoCoAspectQueue(nn.Module):
             if log_q is not None
             else torch.zeros((int(asp.shape[0]),), device=self.log_q.device, dtype=self.log_q.dtype)
         )
+        lp = (
+            log_p_prior.detach().to(device=self.log_p_prior.device, dtype=self.log_p_prior.dtype)
+            if log_p_prior is not None
+            else torch.zeros((int(asp.shape[0]),), device=self.log_p_prior.device, dtype=self.log_p_prior.dtype)
+        )
+        iids = (
+            item_ids.detach().to(device=self.item_ids.device, dtype=torch.long)
+            if item_ids is not None
+            else torch.full((int(asp.shape[0]),), -1, device=self.item_ids.device, dtype=torch.long)
+        )
+
+        if select_idx is not None:
+            sidx = select_idx.to(device=self.aspects.device, dtype=torch.long)
+            asp = torch.index_select(asp, 0, sidx)
+            arc = torch.index_select(arc, 0, sidx)
+            dyn = torch.index_select(dyn, 0, sidx)
+            vm = torch.index_select(vm, 0, sidx)
+            lq = torch.index_select(lq, 0, sidx)
+            lp = torch.index_select(lp, 0, sidx)
+            iids = torch.index_select(iids, 0, sidx)
 
         n = int(asp.shape[0])
         if n <= 0:
             return
         if n >= self.queue_size:
-            self.aspects.copy_(asp[-self.queue_size :])
-            self.arc_tokens.copy_(arc[-self.queue_size :])
-            self.dynamics_16.copy_(dyn[-self.queue_size :])
-            self.valid.copy_(vm[-self.queue_size :])
-            self.log_q.copy_(lq[-self.queue_size :])
-            return
+            k = max(1, self.queue_size // 4)
+            asp = asp[:k]
+            arc = arc[:k]
+            dyn = dyn[:k]
+            vm = vm[:k]
+            lq = lq[:k]
+            lp = lp[:k]
+            iids = iids[:k]
+            n = k
 
         self.aspects.copy_(torch.cat([self.aspects[n:], asp], dim=0))
         self.arc_tokens.copy_(torch.cat([self.arc_tokens[n:], arc], dim=0))
         self.dynamics_16.copy_(torch.cat([self.dynamics_16[n:], dyn], dim=0))
         self.valid.copy_(torch.cat([self.valid[n:], vm], dim=0))
         self.log_q.copy_(torch.cat([self.log_q[n:], lq], dim=0))
+        self.log_p_prior.copy_(torch.cat([self.log_p_prior[n:], lp], dim=0))
+        self.item_ids.copy_(torch.cat([self.item_ids[n:], iids], dim=0))
 
 
 def estimate_v6e1_hbm_gib(
@@ -310,23 +347,72 @@ class NativeDriveV3Uploader:
         self.timeout_sec = float(timeout_sec)
         self.chunk_bytes = max(256 * 1024, int(chunk_bytes))
         self._urlopen = urlopen_fn or urllib.request.urlopen
+        self._cached_access_token: str | None = None
+        self._oauth_refresh_cfg: dict[str, str] | None = None
 
     @property
     def enabled(self) -> bool:
         return bool(self.folder_id and self.token_file is not None and self.token_file.is_file())
 
-    def _read_access_token(self) -> str:
+    def _refresh_oauth_token(self) -> str:
+        cfg = self._oauth_refresh_cfg
+        if not cfg:
+            raise RuntimeError("No OAuth refresh configuration available")
+        data = urllib.parse.urlencode(
+            {
+                "client_id": cfg["client_id"],
+                "client_secret": cfg["client_secret"],
+                "refresh_token": cfg["refresh_token"],
+                "grant_type": "refresh_token",
+            }
+        ).encode("utf-8")
+        req = urllib.request.Request(
+            "https://oauth2.googleapis.com/token",
+            data=data,
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+            method="POST",
+        )
+        with self._urlopen(req, timeout=self.timeout_sec) as resp:
+            body = json.loads(resp.read().decode("utf-8"))
+        tok = str(body.get("access_token") or "").strip()
+        if not tok:
+            raise RuntimeError("OAuth token refresh response missing access_token")
+        self._cached_access_token = tok
+        return tok
+
+    def _read_access_token(self, *, force_refresh: bool = False) -> str:
         if self.token_file is None or not self.token_file.is_file():
             raise RuntimeError("Drive API v3 token_file is not configured or missing")
+        if force_refresh and self._oauth_refresh_cfg:
+            return self._refresh_oauth_token()
+        if not force_refresh and self._cached_access_token and self._oauth_refresh_cfg:
+            return self._cached_access_token
         raw = self.token_file.read_text(encoding="utf-8").strip()
-        # Support either raw access token string or JSON {"access_token": "..."}
-        if raw.startswith("{"):
+        # Support rclone.conf INI format with OAuth2 auto-refresh (never logs secrets)
+        if "[gdrive]" in raw or ("refresh_token" in raw and "client_id" in raw and not raw.startswith("{")):
+            import configparser
+
+            cp = configparser.ConfigParser()
+            cp.read_string(raw)
+            sec_name = "gdrive" if "gdrive" in cp else cp.sections()[0]
+            sec = cp[sec_name]
+            tok_raw = sec.get("token", "").strip()
+            tok_json = json.loads(tok_raw) if tok_raw else {}
+            cid = sec.get("client_id", "").strip()
+            csec = sec.get("client_secret", "").strip()
+            rtok = str(tok_json.get("refresh_token") or "").strip()
+            if cid and rtok:
+                self._oauth_refresh_cfg = {"client_id": cid, "client_secret": csec, "refresh_token": rtok}
+                return self._refresh_oauth_token()
+            tok = str(tok_json.get("access_token") or "").strip()
+        elif raw.startswith("{"):
             parsed = json.loads(raw)
             tok = str(parsed.get("access_token") or parsed.get("token") or "").strip()
         else:
             tok = raw
         if not tok:
             raise RuntimeError("Drive API v3 token_file contained an empty access token")
+        self._cached_access_token = tok
         return tok
 
     def _find_existing_file_id(self, remote_name: str, token: str) -> str | None:
@@ -350,7 +436,14 @@ class NativeDriveV3Uploader:
         token = self._read_access_token()
         name = remote_name or path.name
         size = path.stat().st_size
-        existing_id = self._find_existing_file_id(name, token)
+        try:
+            existing_id = self._find_existing_file_id(name, token)
+        except urllib.error.HTTPError as exc:
+            if exc.code == 401 and self._oauth_refresh_cfg:
+                token = self._read_access_token(force_refresh=True)
+                existing_id = self._find_existing_file_id(name, token)
+            else:
+                raise
 
         if existing_id:
             init_url = f"{self.UPLOAD_ENDPOINT}/{existing_id}?uploadType=resumable"
@@ -512,6 +605,7 @@ class MegaTasteGraphSampler:
         seed: int = 42,
         max_cut_retries: int = 4,
         max_user_retries: int = 16,
+        split: int = 0,
     ):
         self.shard_dir = Path(shard_dir)
         manifest_path = self.shard_dir / "manifest.json"
@@ -557,11 +651,14 @@ class MegaTasteGraphSampler:
         self.plays_so_far_track = _opt_mmap("plays_so_far_track.npy")
         self.sticky_flag = _opt_mmap("sticky_flag.npy")
 
-        # Strictly split == 0 (train users only) with enough events for causal prediction
+        # Strictly split == 0 (train) or split == 1 (val only, never final_test!)
+        if int(split) not in (0, 1):
+            raise ValueError(f"FAIL-CLOSED: MegaTasteGraphSampler only allows split in (0, 1), got {split}")
+        self.split = int(split)
         lengths = np.diff(self.user_ptr)
-        self.train_users = np.nonzero((self.user_split == 0) & (lengths >= 4))[0].astype(np.int64)
+        self.train_users = np.nonzero((self.user_split == self.split) & (lengths >= 4))[0].astype(np.int64)
         if self.train_users.size < batch_size:
-            raise ValueError(f"Only {self.train_users.size} train users available (< batch_size={batch_size})")
+            raise ValueError(f"Only {self.train_users.size} split={self.split} users available (< batch_size={batch_size})")
 
         self.batch_size = int(batch_size)
         self.l_fast = int(l_fast)
@@ -585,12 +682,27 @@ class MegaTasteGraphSampler:
         if counts is not None and int(counts.sum()) > 0:
             total_c = float(counts.sum())
             self._item_counts: np.ndarray | None = counts.astype(np.int64, copy=False)
-            self._item_log_q_table: np.ndarray | None = np.log(
-                np.maximum(counts.astype(np.float64), 1.0) / total_c
-            ).astype(np.float32)
+            p_ev = np.maximum(counts.astype(np.float64), 1.0) / total_c
+            self._item_log_q_table: np.ndarray | None = np.log(p_ev).astype(np.float32)
+            # Exact deduplicated mixture inclusion proposal Q_mix(i) for U_static + uniform extra_negs:
+            # p_batch(i) = 1 - exp(-M_draws * p_ev(i)), p_unif = n_shared_negs / N_train,
+            # p_inc(i) = 1 - (1 - p_batch(i)) * (1 - p_unif), normalized over train items so sum(Q_mix) == 1.
+            m_draws = float(max(1, self.batch_size * 35))
+            n_tr_items = float(max(1, int(self._train_items.size)))
+            p_unif = min(0.5, float(max(1, self.n_shared_negs)) / n_tr_items)
+            p_batch = -np.expm1(-m_draws * p_ev)
+            p_inc = 1.0 - (1.0 - p_batch) * (1.0 - p_unif)
+            z_inc = float(np.sum(p_inc[self._train_items]))
+            q_mix = np.maximum(p_inc / max(z_inc, 1e-12), 1e-12)
+            self._item_log_q_mix_table: np.ndarray | None = np.log(q_mix).astype(np.float32)
+            self._min_log_q_unigram: float = float(np.log(1.0 / total_c))
+            self._min_log_q_mix: float = float(np.log(max(p_unif / max(z_inc, 1e-12), 1e-12)))
         else:
             self._item_counts = None
             self._item_log_q_table = None
+            self._item_log_q_mix_table = None
+            self._min_log_q_unigram = -15.0
+            self._min_log_q_mix = -11.0
 
     def lookup_play_counts(self, item_ids: np.ndarray, valid_mask: np.ndarray | None = None) -> np.ndarray:
         """Return train-only item play counts (for `emb_norm_vs_playcount_corr` diagnostic)."""
@@ -606,18 +718,34 @@ class MegaTasteGraphSampler:
             out[in_rng] = self._item_counts[ids[in_rng]].astype(np.float32)
         return out
 
-    def lookup_log_q(self, item_ids: np.ndarray, valid_mask: np.ndarray | None = None) -> np.ndarray:
-        """Return train-only empirical `log Q(item)` for sampled-softmax popularity debiasing (P1)."""
+    def lookup_log_q(
+        self,
+        item_ids: np.ndarray,
+        valid_mask: np.ndarray | None = None,
+        *,
+        use_mixture: bool = False,
+    ) -> np.ndarray:
+        """Return train-only `log Q(item)` for sampled-softmax popularity debiasing.
+
+        Args:
+          use_mixture: when True, returns the exact normalized deduplicated mixture proposal
+            `log Q_mix(item)` accounting for both in-batch deduplication and uniform `extra_negs`
+            (prevents 300,000x tail negative over-repulsion under `arXiv:2507.09331`).
+        """
         ids = np.asarray(item_ids, dtype=np.int64)
         out = np.zeros(ids.shape, dtype=np.float32)
-        if self._item_log_q_table is None:
+        table = self._item_log_q_mix_table if use_mixture else self._item_log_q_table
+        if table is None:
             return out
-        n_tab = int(self._item_log_q_table.shape[0])
-        in_rng = (ids >= 0) & (ids < n_tab)
-        if valid_mask is not None:
-            in_rng = in_rng & np.asarray(valid_mask, dtype=bool)
+        min_lq = self._min_log_q_mix if use_mixture else self._min_log_q_unigram
+        n_tab = int(table.shape[0])
+        vm = np.ones(ids.shape, dtype=bool) if valid_mask is None else np.asarray(valid_mask, dtype=bool)
+        in_rng = vm & (ids >= 0) & (ids < n_tab)
+        oob_valid = vm & (~in_rng)
         if np.any(in_rng):
-            out[in_rng] = self._item_log_q_table[ids[in_rng]]
+            out[in_rng] = table[ids[in_rng]]
+        if np.any(oob_valid):
+            out[oob_valid] = min_lq
         return out
 
     def sample_batch(self) -> dict[str, np.ndarray]:
@@ -916,9 +1044,10 @@ class MegaTasteGraphSampler:
                 h_skip_proxy[bi, : n_fast - 1] = interior_skip
             tier_f[is_skip] = ENGAGEMENT_TIER_SKIP
 
-            # Slow memory bank strictly from events BEFORE fast_st (zero overlap / leakage!)
-            if fast_st > st:
-                slow_items = item_idx_arr[st:fast_st]
+            # Slow memory bank: top-Ls unique tracks across user's ENTIRE causal history [st:fast_en)
+            # (strictly causal <= fast_en, exact train-vs-eval parity with ug1k & bench_p6!)
+            if fast_en > st:
+                slow_items = item_idx_arr[st:fast_en]
                 uniq, cnts = np.unique(slow_items, return_counts=True)
                 if cnts.size > Ls:
                     order = np.argsort(-cnts)[:Ls]
@@ -1149,8 +1278,11 @@ class RawAudioWindowStore:
 
         v_emb_p = self.shard_dir / "vocal_teacher_emb.npy"
         v_msk_p = self.shard_dir / "vocal_teacher_mask.npy"
+        slot_p = self.shard_dir / "item_to_slot.npy"
         self.vocal_teacher_emb = np.load(v_emb_p, mmap_mode="r") if v_emb_p.is_file() else None
         self.vocal_teacher_mask = np.load(v_msk_p, mmap_mode="r") if v_msk_p.is_file() else None
+        self.item_to_slot = np.load(slot_p, mmap_mode="r") if slot_p.is_file() else None
+        self.max_item_id = int(self.item_to_slot.shape[0]) if self.item_to_slot is not None else self.n_items
 
     def fetch_windows(
         self,
@@ -1165,9 +1297,15 @@ class RawAudioWindowStore:
         vm = np.asarray(valid_mask, dtype=bool)
         if np.any(vm):
             v_ids = ids[vm]
-            if int(v_ids.min()) < 0 or int(v_ids.max()) >= self.n_items:
-                raise IndexError(f"item_idx out of bounds [0, {self.n_items}): min={v_ids.min()} max={v_ids.max()}")
+            if int(v_ids.min()) < 0 or int(v_ids.max()) >= self.max_item_id:
+                raise IndexError(f"item_idx out of bounds [0, {self.max_item_id}): min={v_ids.min()} max={v_ids.max()}")
         safe_ids = np.where(vm, ids, 0)
+        if self.item_to_slot is not None:
+            slots = np.asarray(self.item_to_slot[safe_ids], dtype=np.int64)
+            if np.any(vm & (slots < 0)):
+                missing = ids[vm & (slots < 0)][:8].tolist()
+                raise IndexError(f"item_idx missing from compact item_to_slot map: {missing}")
+            safe_ids = np.where(vm, slots, 0)
         # Keep large (U, S_max, 240, T_frames) window buffers in compact half precision on CPU host
         # when streaming micro-batches to TPU/GPU HBM (avoids parking 8.04 GiB fp32 on V6E1 HBM!).
         use_half_np = bool(keep_windows_on_host) or (window_dtype in (torch.float16, torch.bfloat16))
@@ -1409,6 +1547,25 @@ def pack_mega_batch_to_static_u(
             not_pos = ~pos_mask_live[sr_k, sl_k]
             skip_neg_mask_live[sr_k[not_pos], sl_k[not_pos]] = True
 
+    # P0 collapse fix: mask each user's own history & slow-memory items out of their InfoNCE negative pool!
+    # Without this, every user's ~24 own favorite history tracks act as hard negatives, actively repelling
+    # q_pos[u] away from user u's listening history and into a user-independent global popularity attractor!
+    self_exclude_mask_live = np.zeros((B, C), dtype=bool)
+    if np.any(h_mask):
+        hr, hk = np.nonzero(h_mask)
+        hl = h_local[hr, hk]
+        keep_h = hl < C
+        if np.any(keep_h):
+            self_exclude_mask_live[hr[keep_h], hl[keep_h]] = True
+    if np.any(s_mask):
+        sr_m, sk_m = np.nonzero(s_mask)
+        sl = s_local[sr_m, sk_m]
+        keep_s = sl < C
+        if np.any(keep_s):
+            self_exclude_mask_live[sr_m[keep_s], sl[keep_s]] = True
+    # Never mask explicitly labeled targets or graded negatives (pos / oad / skip)
+    self_exclude_mask_live &= ~(pos_mask_live | oad_neg_mask_live | skip_neg_mask_live)
+
     dev = torch.device(device)
     eng = GradedEngagement(
         tier=torch.from_numpy(batch["h_tier"]).to(device=dev, dtype=torch.long),
@@ -1440,6 +1597,7 @@ def pack_mega_batch_to_static_u(
         "pos_weights_live": torch.from_numpy(pos_weights_live).to(device=dev, dtype=torch.float32),
         "oad_neg_mask_live": torch.from_numpy(oad_neg_mask_live).to(device=dev, dtype=torch.bool),
         "skip_neg_mask_live": torch.from_numpy(skip_neg_mask_live).to(device=dev, dtype=torch.bool),
+        "self_exclude_mask_live": torch.from_numpy(self_exclude_mask_live).to(device=dev, dtype=torch.bool),
     }
 
 
@@ -1482,6 +1640,27 @@ class Train731Config:
     pool_cf_temperature: float = 3.0
     pure_audio_only: bool = False
     corrected_logq: bool = False  # arXiv:2507.09331 opt-in corrected log-Q (default False)
+    pop_prior_alpha: float = 0.0  # Causal popularity prior (Menon et al. / PDA): 1.0 => Bayes-optimal PMI(u,i)
+    logq_proposal: str = "mixture"  # "mixture" (exact deduplicated U_static+uniform) | "unigram"
+    n_uniform_negs: int = 256
+    lr_schedule: str = "cosine"  # "cosine" | "constant"
+    proto_balance_weight: float = 0.05
+    xuser_unif_weight: float = 0.25
+    q_vicreg_weight: float = 0.50
+    hard_neg_weight: float = 0.25
+    gate_entropy_weight: float = 0.20
+    w_item_norm_reg_weight: float = 0.10
+    w_item_id_reg_weight: float = 0.0
+    freeze_w_item: bool = False
+    init_logit_scale: float = 12.0
+    scoring_mode: str = "hybrid_coupled"
+    hybrid_centroid_weight_init: float = 0.85
+    aspect_gate_floor: float = 0.55
+    aspect_gate_temp: float = 1.5
+    history_anchor_enabled: bool = True
+    in_context_ridge_enabled: bool = True
+    maxsim_temp_start: float = 0.15
+    maxsim_temp_end: float = 0.08
     heartbeat_sec: float = 45.0
     log_every: int = 10
     save_every: int = 250
@@ -1641,7 +1820,10 @@ def run_v3_gradcache_step(
     pos_weights_live: torch.Tensor | None = None,
     oad_neg_mask_live: torch.Tensor | None = None,
     skip_neg_mask_live: torch.Tensor | None = None,
+    self_exclude_mask_live: torch.Tensor | None = None,
     log_q_live: torch.Tensor | None = None,
+    log_p_prior_live: torch.Tensor | None = None,
+    moco_select_idx: torch.Tensor | None = None,
     micro_bs: int = 16,
     cfg: Train731Config | None = None,
     ref_622b_outputs: dict[str, torch.Tensor] | None = None,
@@ -1753,6 +1935,12 @@ def run_v3_gradcache_step(
     cand_valid_live = u_vm[cand_local_idx]  # (C_live,)
     cand_mask_pool = torch.cat([cand_valid_live, q_valid.to(device=device, dtype=torch.bool)], dim=0)  # (C_live + Q_sz,)
     cand_mask_all = cand_mask_pool.unsqueeze(0).expand(B, C_live + Q_sz)
+    if self_exclude_mask_live is not None:
+        self_excl_all = torch.cat(
+            [self_exclude_mask_live.to(device=device, dtype=torch.bool), torch.zeros((B, Q_sz), device=device, dtype=torch.bool)],
+            dim=1,
+        )
+        cand_mask_all = cand_mask_all & (~self_excl_all)
     pos_mask_all = torch.cat(
         [pos_mask_live.to(device=device, dtype=torch.bool), torch.zeros((B, Q_sz), device=device, dtype=torch.bool)],
         dim=1,
@@ -1777,6 +1965,11 @@ def run_v3_gradcache_step(
         if log_q_live is not None
         else None
     )
+    log_p_all = (
+        torch.cat([log_p_prior_live.to(device=device, dtype=torch.float32), moco_queue.log_p_prior.to(device=device, dtype=torch.float32)], dim=0)
+        if log_p_prior_live is not None
+        else None
+    )
 
     with amp_ctx:
         hstu_out = hstu(
@@ -1796,6 +1989,7 @@ def run_v3_gradcache_step(
             oad_neg_mask=oad_all,
             skip_neg_mask=skip_all,
             log_q_cand=log_q_all,
+            log_p_prior=log_p_all,
             q_pos=hstu_out["q_pos"],
             sim_pm=hstu_out["sim_pm"],
             g_u=hstu_out["g_u"],
@@ -1955,6 +2149,10 @@ def run_v3_gradcache_step(
     # Restore post-Pass-1 RNG state so subsequent steps advance RNG cleanly
     _restore_rng_state(post_pass1_rng, device)
 
+    # Detach lightweight batch geometry telemetry (zero extra graph/sync!)
+    with torch.no_grad():
+        geom = compute_hstu_geometry_diagnostics(hstu_out["q_pos"].detach(), hstu_out["g_u"].detach())
+
     # Enqueue freshly encoded live candidate pool into MoCo ring buffer (detached)
     moco_queue.enqueue(
         TrackV3Features(
@@ -1964,6 +2162,8 @@ def run_v3_gradcache_step(
         ),
         cand_valid_live,
         log_q=log_q_live,
+        log_p_prior=log_p_prior_live,
+        select_idx=moco_select_idx,
     )
 
     return {
@@ -1971,6 +2171,8 @@ def run_v3_gradcache_step(
         "loss_hstu": loss_hstu.total.detach(),
         "loss_infonce": loss_hstu.infonce.detach(),
         "loss_proto_balance": loss_hstu.proto_balance.detach(),
+        "loss_xuser_unif": (loss_hstu.xuser_unif.detach() if loss_hstu.xuser_unif is not None else loss_hstu.total.new_zeros(())),
+        "loss_gate_entropy": (loss_hstu.gate_entropy.detach() if loss_hstu.gate_entropy is not None else loss_hstu.total.new_zeros(())),
         "loss_listnet": loss_hstu.listnet.detach(),
         "loss_aux": aux_total_acc,
         "loss_cov": cov_acc,
@@ -1978,6 +2180,10 @@ def run_v3_gradcache_step(
         "loss_anchor_622b": anc_acc,
         "loss_dino": dino_acc,
         "loss_vocal_teacher": voc_acc,
+        "batch_xuser_qmean_cos": geom["cross_user_qmean_cos"],
+        "batch_within_proto_cos": geom["within_user_proto_cos"],
+        "batch_g_u_eff": geom["g_u_eff"],
+        "batch_g_u_min": geom["g_u_min"],
     }
 
 
@@ -2031,9 +2237,14 @@ def run_phase1_hstu_step(
     pos_weights_live: torch.Tensor | None = None,
     oad_neg_mask_live: torch.Tensor | None = None,
     skip_neg_mask_live: torch.Tensor | None = None,
+    self_exclude_mask_live: torch.Tensor | None = None,
     log_q_live: torch.Tensor | None = None,
+    log_p_prior_live: torch.Tensor | None = None,
     uniformity_weight: float = 0.05,
     cross_aspect_decorr_weight: float = 0.05,
+    w_item_norm_reg_weight: float = 0.0,
+    w_item_id_reg_weight: float = 0.0,
+    moco_select_idx: torch.Tensor | None = None,
     pure_audio_only: bool = False,
     use_bf16: bool = True,
 ) -> dict[str, torch.Tensor]:
@@ -2073,6 +2284,12 @@ def run_phase1_hstu_step(
     cand_valid_live = u_vm[cand_local_idx]
     cand_mask_pool = torch.cat([cand_valid_live, q_valid.to(device=device, dtype=torch.bool)], dim=0)
     cand_mask_all = cand_mask_pool.unsqueeze(0).expand(B, C_live + Q_sz)
+    if self_exclude_mask_live is not None:
+        self_excl_all = torch.cat(
+            [self_exclude_mask_live.to(device=device, dtype=torch.bool), torch.zeros((B, Q_sz), device=device, dtype=torch.bool)],
+            dim=1,
+        )
+        cand_mask_all = cand_mask_all & (~self_excl_all)
     pos_mask_all = torch.cat(
         [pos_mask_live.to(device=device, dtype=torch.bool), torch.zeros((B, Q_sz), device=device, dtype=torch.bool)],
         dim=1,
@@ -2097,6 +2314,11 @@ def run_phase1_hstu_step(
         if log_q_live is not None
         else None
     )
+    log_p_all = (
+        torch.cat([log_p_prior_live.to(device=device, dtype=torch.float32), moco_queue.log_p_prior.to(device=device, dtype=torch.float32)], dim=0)
+        if log_p_prior_live is not None
+        else None
+    )
 
     with amp_ctx:
         hstu_out = hstu(
@@ -2116,14 +2338,20 @@ def run_phase1_hstu_step(
             oad_neg_mask=oad_all,
             skip_neg_mask=skip_all,
             log_q_cand=log_q_all,
+            log_p_prior=log_p_all,
             q_pos=hstu_out["q_pos"],
             sim_pm=hstu_out["sim_pm"],
             g_u=hstu_out["g_u"],
         )
 
-    # P0-5: Regularize W_item_a with uniformity + cross-aspect decorrelation ONLY when unfrozen in hstu_only!
+    # P0-5: Regularize W_item_a with uniformity + cross-aspect decorrelation + pre-L2 norm control ONLY in hstu_only!
     reg_loss = loss_hstu.total.new_zeros((), dtype=torch.float32)
-    if hstu.item_aspect_proj.requires_grad and (float(uniformity_weight) > 0.0 or float(cross_aspect_decorr_weight) > 0.0):
+    if hstu.item_aspect_proj.requires_grad and (
+        float(uniformity_weight) > 0.0
+        or float(cross_aspect_decorr_weight) > 0.0
+        or float(w_item_norm_reg_weight) > 0.0
+        or float(w_item_id_reg_weight) > 0.0
+    ):
         proj_bank = hstu.project_item_aspects(bank_feats.aspects, pure_audio_only=pure_audio_only)
         if float(uniformity_weight) > 0.0:
             c_l, v_l = compute_aspect_uniformity_loss(proj_bank, valid_mask=u_vm, include_taste_direct=(not pure_audio_only))
@@ -2131,17 +2359,38 @@ def run_phase1_hstu_step(
         if float(cross_aspect_decorr_weight) > 0.0:
             d_l = compute_cross_aspect_decorrelation_loss(proj_bank, valid_mask=u_vm, include_taste_direct=(not pure_audio_only))
             reg_loss = reg_loss + float(cross_aspect_decorr_weight) * d_l
+        if float(w_item_norm_reg_weight) > 0.0:
+            pre_l2 = torch.einsum("aij,naj->nai", hstu.item_aspect_proj.float(), bank_feats.aspects.float())
+            pre_norms = pre_l2.norm(dim=-1)  # (U, 8)
+            n_m = float(pre_norms.shape[1])
+            norm_reg = ((pre_norms - 1.0).pow(2) * u_vm[:, None].float()).sum() / (u_vm.float().sum().clamp_min(1.0) * n_m)
+            reg_loss = reg_loss + float(w_item_norm_reg_weight) * norm_reg
+        if float(w_item_id_reg_weight) > 0.0:
+            w_f = hstu.item_aspect_proj.float()
+            eye_w = torch.eye(w_f.shape[1], device=device, dtype=torch.float32).unsqueeze(0).expand_as(w_f)
+            id_reg = (w_f - eye_w).pow(2).mean() * float(w_f.shape[1])
+            reg_loss = reg_loss + float(w_item_id_reg_weight) * id_reg
 
     total_loss = loss_hstu.total + reg_loss
     total_loss.backward()
 
-    moco_queue.enqueue(live_cand_audio, cand_valid_live, log_q=log_q_live)
+    # Detach lightweight batch geometry telemetry (zero extra graph/sync!)
+    with torch.no_grad():
+        geom = compute_hstu_geometry_diagnostics(hstu_out["q_pos"].detach(), hstu_out["g_u"].detach())
+
+    moco_queue.enqueue(live_cand_audio, cand_valid_live, log_q=log_q_live, log_p_prior=log_p_prior_live, select_idx=moco_select_idx)
     return {
         "loss_total": total_loss.detach(),
         "loss_hstu": loss_hstu.total.detach(),
         "loss_infonce": loss_hstu.infonce.detach(),
         "loss_proto_balance": loss_hstu.proto_balance.detach(),
+        "loss_xuser_unif": (loss_hstu.xuser_unif.detach() if loss_hstu.xuser_unif is not None else total_loss.new_zeros(())),
+        "loss_gate_entropy": (loss_hstu.gate_entropy.detach() if loss_hstu.gate_entropy is not None else total_loss.new_zeros(())),
         "loss_item_proj_reg": reg_loss.detach(),
+        "batch_xuser_qmean_cos": geom["cross_user_qmean_cos"],
+        "batch_within_proto_cos": geom["within_user_proto_cos"],
+        "batch_g_u_eff": geom["g_u_eff"],
+        "batch_g_u_min": geom["g_u_min"],
     }
 
 
@@ -2599,6 +2848,348 @@ def run_synthetic_smoke(cfg: Train731Config, *, out_dir: Path, uploader: NativeD
     }
 
 
+def compute_hstu_geometry_diagnostics(
+    q_pos: torch.Tensor,
+    g_u: torch.Tensor,
+    *,
+    scores: torch.Tensor | None = None,
+) -> dict[str, torch.Tensor]:
+    """On-device static-shape geometry monitor catching query collapse & aspect-gate death immediately."""
+    qp = q_pos.detach().float()  # (B, K_u, 8, Da)
+    gf = g_u.detach().float()  # (B, 8)
+    B, K_u, M, _Da = qp.shape
+    device = qp.device
+    zero = qp.new_zeros(())
+
+    active_a = (qp.norm(dim=-1).mean(dim=(0, 1)) > 1e-4).float()  # (8,)
+    n_act = active_a.sum().clamp_min(1.0)
+
+    if K_u > 1:
+        gp = torch.einsum("bmad,bnad->bamn", qp, qp)
+        off_p = (~torch.eye(K_u, device=device, dtype=torch.bool)).float()
+        w_ba = (gp * off_p[None, None, :, :]).sum(dim=(-2, -1)) / float(K_u * (K_u - 1))
+        within_cos = (w_ba.mean(dim=0) * active_a).sum() / n_act
+    else:
+        within_cos = zero
+
+    if B > 1:
+        qm = qp.mean(dim=1)  # (B, 8, Da)
+        qm_n = qm.norm(dim=-1, keepdim=True)
+        qbar = torch.where(qm_n > 1e-6, qm / qm_n.clamp_min(1e-6), torch.zeros_like(qm))
+        gu_mat = torch.einsum("bad,cad->abc", qbar, qbar)  # (8, B, B)
+        off_u = (~torch.eye(B, device=device, dtype=torch.bool)).float()
+        x_a = (gu_mat * off_u.unsqueeze(0)).sum(dim=(-2, -1)) / float(B * (B - 1))
+        xuser_cos = (x_a * active_a).sum() / n_act
+    else:
+        xuser_cos = zero
+
+    g_eff = (1.0 / gf.pow(2).sum(dim=-1).clamp_min(1e-6)).mean()
+    g_mean_a = gf.mean(dim=0)  # (8,)
+    g_min = torch.where(active_a > 0.5, g_mean_a, torch.ones_like(g_mean_a)).min()
+
+    out = {
+        "within_user_proto_cos": within_cos,
+        "cross_user_qmean_cos": xuser_cos,
+        "g_u_eff": g_eff,
+        "g_u_min": g_min,
+    }
+    if scores is not None and int(scores.shape[0]) > 1:
+        sf = scores.detach().float()
+        sc = sf - sf.mean(dim=-1, keepdim=True)
+        sd = sc.std(dim=-1, unbiased=False, keepdim=True).clamp_min(1e-6)
+        sz = sc / sd
+        cmat = (sz @ sz.T) / float(max(1, int(sf.shape[1])))
+        off_s = (~torch.eye(int(sf.shape[0]), device=device, dtype=torch.bool)).float()
+        out["cross_user_score_corr"] = (cmat * off_s).sum() / float(int(sf.shape[0]) * (int(sf.shape[0]) - 1))
+    return out
+
+
+class OnlineUG1kEvaluator:
+    """Fast zero-leakage 128-user `ug1k` retrieval & collapse gate (`final_test` STRICTLY untouched!)."""
+
+    def __init__(
+        self,
+        v3_ug1k_npz: str | Path,
+        *,
+        n_users: int = 128,
+        l_fast: int = 256,
+        l_slow: int = 256,
+        seed: int = 7,
+        ug1k_dir: str | Path | None = None,
+        apply_p01_zca: bool = False,
+        whiten_eps_ratio: float = 0.02,
+    ):
+        from eigenrhythm.bench.fast_eval import fast_rank_subset_artist_capped
+        from eigenrhythm.bench.underground_1k.evaluate import (
+            extended_rank_metrics,
+            fast_roc_auc,
+            load_ug1k_corpus,
+        )
+
+        self._extended_rank_metrics = extended_rank_metrics
+        self._fast_rank = fast_rank_subset_artist_capped
+        self._fast_roc_auc = fast_roc_auc
+        self._cpu_hstu: AudioHSTUColBERT | None = None
+
+        with np.load(v3_ug1k_npz, allow_pickle=False) as z:
+            asp = np.asarray(z["aspects"], dtype=np.float32)
+            asp = asp / np.maximum(np.linalg.norm(asp, axis=-1, keepdims=True), 1e-6)
+            arc = np.asarray(z["arc_tokens"], dtype=np.float32)
+            dyn = np.asarray(z["dynamics_16"], dtype=np.float32)
+            is_self_contained = "h_idx" in z.files and "arts" in z.files and "pool_ptr" in z.files
+            bundle_data: dict[str, np.ndarray] = {}
+            if is_self_contained:
+                for bk in (
+                    "arts",
+                    "h_idx",
+                    "h_mask",
+                    "h_tier",
+                    "h_dt",
+                    "h_sess",
+                    "h_plays",
+                    "h_comp",
+                    "s_idx",
+                    "s_plays",
+                    "s_sticky",
+                    "s_mask",
+                    "pool_ptr",
+                    "pool_idx",
+                    "target_ptr",
+                    "target_idx",
+                ):
+                    bundle_data[bk] = np.asarray(z[bk])
+        if apply_p01_zca:
+            # Unsupervised audio-only P0-1 ZCA whitening (frame-preserving, zero user/target leakage!)
+            asp_w = np.empty_like(asp, dtype=np.float32)
+            for a in range(asp.shape[1]):
+                xa = asp[:, a, :]
+                xc = xa - xa.mean(axis=0, keepdims=True)
+                cov = (xc.T @ xc) / float(max(1, xc.shape[0]))
+                eigvals, eigvecs = np.linalg.eigh(cov)
+                eigvals = np.maximum(eigvals, 0.0)
+                lam = max(float(whiten_eps_ratio) * float(np.mean(eigvals)), 1e-7)
+                inv_s = 1.0 / np.sqrt(eigvals + lam)
+                xw = (xc @ eigvecs) * inv_s[None, :] @ eigvecs.T
+                asp_w[:, a, :] = xw / np.maximum(np.linalg.norm(xw, axis=-1, keepdims=True), 1e-6)
+            asp = asp_w
+        self.cat_asp = asp
+        self.cat_arc = arc
+        self.cat_dyn = dyn
+        self.n_items = int(asp.shape[0])
+
+        if is_self_contained:
+            self.arts = bundle_data["arts"].astype(np.int64, copy=False)
+            u_avail = int(bundle_data["h_idx"].shape[0])
+            self.n_users = max(2, min(int(n_users), u_avail))
+            U = self.n_users
+            self.ub = {
+                "h_idx": bundle_data["h_idx"][:U, :l_fast].astype(np.int64, copy=False),
+                "h_mask": bundle_data["h_mask"][:U, :l_fast].astype(bool, copy=False),
+                "h_tier": bundle_data["h_tier"][:U, :l_fast].astype(np.int64, copy=False),
+                "h_dt": bundle_data["h_dt"][:U, :l_fast].astype(np.float32, copy=False),
+                "h_sess": bundle_data["h_sess"][:U, :l_fast].astype(np.int64, copy=False),
+                "h_plays": bundle_data["h_plays"][:U, :l_fast].astype(np.float32, copy=False),
+                "h_comp": bundle_data["h_comp"][:U, :l_fast].astype(np.float32, copy=False),
+                "s_idx": bundle_data["s_idx"][:U, :l_slow].astype(np.int64, copy=False),
+                "s_plays": bundle_data["s_plays"][:U, :l_slow].astype(np.float32, copy=False),
+                "s_sticky": bundle_data["s_sticky"][:U, :l_slow].astype(np.float32, copy=False),
+                "s_mask": bundle_data["s_mask"][:U, :l_slow].astype(bool, copy=False),
+            }
+            p_ptr = bundle_data["pool_ptr"]
+            p_idx = bundle_data["pool_idx"]
+            t_ptr = bundle_data["target_ptr"]
+            t_idx = bundle_data["target_idx"]
+            self.pools = [np.asarray(p_idx[int(p_ptr[i]) : int(p_ptr[i + 1])], dtype=np.int64) for i in range(U)]
+            self.targets = [set(int(x) for x in t_idx[int(t_ptr[i]) : int(t_ptr[i + 1])]) for i in range(U)]
+            return
+
+        ug_path = Path(ug1k_dir) if ug1k_dir else (_REPO_ROOT / "data" / "bench_underground_1k")
+        corpus = load_ug1k_corpus(ug_path, r6_seed=int(seed))
+        self.arts = np.asarray(corpus["track_artist_id"], dtype=np.int64)
+        all_splits = corpus["c_splits"]
+        self.splits = all_splits[: max(2, min(int(n_users), len(all_splits)))]
+        self.n_users = len(self.splits)
+
+        U = self.n_users
+        h_idx = np.zeros((U, l_fast), dtype=np.int64)
+        h_mask = np.zeros((U, l_fast), dtype=bool)
+        h_tier = np.full((U, l_fast), ENGAGEMENT_TIER_PAD, dtype=np.int64)
+        h_dt = np.zeros((U, l_fast), dtype=np.float32)
+        h_sess = np.zeros((U, l_fast), dtype=np.int64)
+        h_plays = np.zeros((U, l_fast), dtype=np.float32)
+        h_comp = np.ones((U, l_fast), dtype=np.float32)
+        s_idx = np.zeros((U, l_slow), dtype=np.int64)
+        s_plays = np.zeros((U, l_slow), dtype=np.float32)
+        s_sticky = np.zeros((U, l_slow), dtype=np.float32)
+        s_mask = np.zeros((U, l_slow), dtype=bool)
+        self.pools: list[np.ndarray] = []
+        self.targets: list[set[int]] = []
+
+        for u_i, sp in enumerate(self.splits):
+            ev = sp.train_events
+            cum_counts: dict[int, int] = {}
+            ev_plays = np.empty(len(ev), dtype=np.float32)
+            for j, (_, tid) in enumerate(ev):
+                t_int = int(tid)
+                c = cum_counts.get(t_int, 0) + 1
+                cum_counts[t_int] = c
+                ev_plays[j] = float(c)
+            start = max(0, len(ev) - l_fast)
+            ev_f = ev[start:]
+            pl_f = ev_plays[start:]
+            sess = 0
+            prev_ts = int(ev_f[0][0]) if ev_f else 0
+            for j, (ts, tid) in enumerate(ev_f):
+                dt = max(0, int(ts) - prev_ts) if j > 0 else 0
+                if j > 0 and dt >= 1800:
+                    sess += 1
+                prev_ts = int(ts)
+                h_idx[u_i, j] = int(tid)
+                h_mask[u_i, j] = True
+                h_dt[u_i, j] = float(dt)
+                h_sess[u_i, j] = sess
+                h_plays[u_i, j] = pl_f[j]
+                h_tier[u_i, j] = ENGAGEMENT_TIER_STICKY if pl_f[j] >= 3.0 else ENGAGEMENT_TIER_EXPLORATORY
+            items_sorted = sorted(cum_counts.items(), key=lambda kv: (-kv[1], kv[0]))[:l_slow]
+            for j, (tid, cnt) in enumerate(items_sorted):
+                s_idx[u_i, j] = int(tid)
+                s_plays[u_i, j] = float(cnt)
+                s_sticky[u_i, j] = 1.0 if cnt >= 3 else 0.0
+                s_mask[u_i, j] = True
+            seen = np.fromiter(sp.seen_artists, dtype=np.int64, count=len(sp.seen_artists))
+            self.pools.append(np.where(~np.isin(self.arts, seen))[0])
+            self.targets.append(set(int(x) for x in sp.test_tracks))
+
+        self.ub = {
+            "h_idx": h_idx, "h_mask": h_mask, "h_tier": h_tier, "h_dt": h_dt,
+            "h_sess": h_sess, "h_plays": h_plays, "h_comp": h_comp,
+            "s_idx": s_idx, "s_plays": s_plays, "s_sticky": s_sticky, "s_mask": s_mask,
+        }
+
+    @torch.no_grad()
+    def evaluate(
+        self,
+        hstu: AudioHSTUColBERT,
+        device: torch.device,
+        *,
+        pure_audio_only: bool = False,
+        user_bs: int = 32,
+        cand_chunk: int = 4096,
+        run_on_cpu: bool | None = None,
+    ) -> dict[str, float]:
+        # On XLA/TPU, run periodic 128-user ug1k eval on a CPU shadow copy of HSTU so the TPU
+        # training graph stays 100% static with zero extra XLA compilations or HBM spikes.
+        use_cpu_shadow = is_xla_device(device) if run_on_cpu is None else bool(run_on_cpu)
+        if use_cpu_shadow:
+            if is_xla_device(device):
+                xla_sync(wait=True)
+            if self._cpu_hstu is None:
+                self._cpu_hstu = AudioHSTUColBERT(hstu.cfg).eval()
+            self._cpu_hstu.load_state_dict({k: v.detach().cpu() for k, v in hstu.state_dict().items()}, strict=True)
+            eval_model = self._cpu_hstu
+            eval_dev = torch.device("cpu")
+            was_train = False
+        else:
+            eval_model = hstu
+            eval_dev = device
+            was_train = eval_model.training
+            eval_model.eval()
+        U, N = self.n_users, self.n_items
+        cat_asp_t = torch.from_numpy(self.cat_asp).to(device=eval_dev, dtype=torch.float32)
+        cat_arc_t = torch.from_numpy(self.cat_arc).to(device=eval_dev, dtype=torch.float32)
+        cat_dyn_t = torch.from_numpy(self.cat_dyn).to(device=eval_dev, dtype=torch.float32)
+        cat_feat = TrackV3Features(aspects=cat_asp_t, arc_tokens=cat_arc_t, dynamics_16=cat_dyn_t)
+
+        c_proj = eval_model.project_item_aspects(cat_asp_t[: min(N, 1024)], pure_audio_only=pure_audio_only).float()
+        n_s = int(c_proj.shape[0])
+        aspect_cos_vals = []
+        for a in range(int(c_proj.shape[1])):
+            if pure_audio_only and a == int(eval_model.cfg.taste_direct_index):
+                continue
+            va = c_proj[:, a, :]
+            gm = va @ va.T
+            aspect_cos_vals.append(float(((gm.sum() - n_s) / max(1, n_s * (n_s - 1))).item()))
+        max_aspect_cos = max(aspect_cos_vals) if aspect_cos_vals else 0.0
+
+        scores = np.empty((U, N), dtype=np.float32)
+        q_pos_list: list[torch.Tensor] = []
+        g_u_list: list[torch.Tensor] = []
+        for u0 in range(0, U, user_bs):
+            u1 = min(u0 + user_bs, U)
+            h_idx = torch.from_numpy(self.ub["h_idx"][u0:u1]).to(device=eval_dev, dtype=torch.long)
+            h_mask = torch.from_numpy(self.ub["h_mask"][u0:u1]).to(device=eval_dev, dtype=torch.bool)
+            eng = GradedEngagement(
+                tier=torch.from_numpy(self.ub["h_tier"][u0:u1]).to(device=eval_dev, dtype=torch.long),
+                delta_prev_sec=torch.from_numpy(self.ub["h_dt"][u0:u1]).to(device=eval_dev, dtype=torch.float32),
+                session_id=torch.from_numpy(self.ub["h_sess"][u0:u1]).to(device=eval_dev, dtype=torch.long),
+                play_count=torch.from_numpy(self.ub["h_plays"][u0:u1]).to(device=eval_dev, dtype=torch.float32),
+                completion_ratio=torch.from_numpy(self.ub["h_comp"][u0:u1]).to(device=eval_dev, dtype=torch.float32),
+                is_skip_proxy=None,
+            )
+            s_idx = torch.from_numpy(self.ub["s_idx"][u0:u1]).to(device=eval_dev, dtype=torch.long)
+            s_mask = torch.from_numpy(self.ub["s_mask"][u0:u1]).to(device=eval_dev, dtype=torch.bool)
+            slow_mem = SlowMemoryInput(
+                aspects=cat_feat.gather_leading(s_idx).aspects,
+                play_count=torch.from_numpy(self.ub["s_plays"][u0:u1]).to(device=eval_dev, dtype=torch.float32),
+                sticky_flag=torch.from_numpy(self.ub["s_sticky"][u0:u1]).to(device=eval_dev, dtype=torch.float32),
+                valid_mask=s_mask,
+            )
+            us = eval_model.encode_user_state(
+                cat_feat.gather_leading(h_idx), eng, h_mask, slow_memory=slow_mem, pure_audio_only=pure_audio_only
+            )
+            q_pos_list.append(us["q_pos"].float().cpu())
+            g_u_list.append(us["g_u"].float().cpu())
+            for c0 in range(0, N, cand_chunk):
+                c1 = min(c0 + cand_chunk, N)
+                cand_sub = TrackV3Features(
+                    aspects=cat_asp_t[c0:c1], arc_tokens=cat_arc_t[c0:c1], dynamics_16=cat_dyn_t[c0:c1]
+                )
+                out_s = eval_model.score_candidates(us, cand_sub, apply_csls=False, pure_audio_only=pure_audio_only)
+                scores[u0:u1, c0:c1] = out_s["logits"].float().cpu().numpy()
+
+        if not use_cpu_shadow:
+            eval_model.train(was_train)
+        del cat_asp_t, cat_arc_t, cat_dyn_t, cat_feat, c_proj
+
+        if not np.isfinite(scores).all():
+            return {"ug1k_cold_ndcg@20": 0.0, "ug1k_roc_auc": 0.5, "ug1k_cov@20_pct": 0.0, "ug1k_xuser_score_corr": 1.0, "ug1k_g_u_eff": 0.0, "ug1k_aspect_cos_max": 1.0, "collapse_guard_pass": 0.0}
+
+        nd_all, auc_all = [], []
+        cov_set: set[int] = set()
+        for i in range(U):
+            pool = self.pools[i]
+            tgts = self.targets[i]
+            sc_u = scores[i]
+            top = self._fast_rank(sc_u, pool, self.arts, top_k=20, max_per_artist=None)
+            nd_all.append(float(self._extended_rank_metrics(top, tgts)["ndcg@20"]))
+            cov_set.update(int(x) for x in top[:20])
+            pos_m = np.isin(pool, np.fromiter(tgts, dtype=np.int64, count=len(tgts)))
+            auc_all.append(float(self._fast_roc_auc(sc_u[pool], pos_m)))
+
+        geom = compute_hstu_geometry_diagnostics(
+            torch.cat(q_pos_list, dim=0),
+            torch.cat(g_u_list, dim=0),
+            scores=torch.from_numpy(scores),
+        )
+        xcorr = float(geom["cross_user_score_corr"].item())
+        g_eff = float(geom["g_u_eff"].item())
+        within_c = float(geom["within_user_proto_cos"].item())
+        xuser_q = float(geom["cross_user_qmean_cos"].item())
+        guard_ok = (xcorr < 0.50) and (g_eff >= 5.0) and (max_aspect_cos < 0.45)
+        return {
+            "ug1k_cold_ndcg@20": round(float(np.mean(nd_all)), 5),
+            "ug1k_roc_auc": round(float(np.mean(auc_all)), 5),
+            "ug1k_cov@20_pct": round(100.0 * len(cov_set) / float(N), 3),
+            "ug1k_xuser_score_corr": round(xcorr, 4),
+            "ug1k_xuser_qmean_cos": round(xuser_q, 4),
+            "ug1k_within_proto_cos": round(within_c, 4),
+            "ug1k_g_u_eff": round(g_eff, 3),
+            "ug1k_g_u_min": round(float(geom["g_u_min"].item()), 4),
+            "ug1k_aspect_cos_max": round(max_aspect_cos, 4),
+            "collapse_guard_pass": 1.0 if guard_ok else 0.0,
+        }
+
+
 def run_mega_training(
     cfg: Train731Config,
     *,
@@ -2611,6 +3202,12 @@ def run_mega_training(
     init_encoder_ckpt: str | Path | None = None,
     uploader: NativeDriveV3Uploader | None = None,
     device_spec: str = "auto",
+    val_batches: int = 0,
+    best_ckpt_name: str = "ckpt_731_best.pt",
+    online_ug1k_npz: str | Path | None = None,
+    online_ug1k_users: int = 128,
+    online_ug1k_p01_zca: bool = False,
+    eval_every: int = 0,
 ) -> dict[str, Any]:
     """Real non-synthetic `--mega-shard-dir` training loop (Phase-1 HSTU warmup & Phase-2/3 GradCache co-train)."""
     if resume_path and (init_hstu_ckpt or init_encoder_ckpt):
@@ -2618,6 +3215,8 @@ def run_mega_training(
 
     torch.manual_seed(cfg.seed)
     device = resolve_torch_device(device_spec)
+    if device.type == "cuda" and getattr(torch.version, "hip", None) is not None:
+        torch.backends.cudnn.enabled = False
     is_xla = is_xla_device(device)
     is_tpu = is_tpu_device(device)
 
@@ -2637,14 +3236,37 @@ def run_mega_training(
                 grad_checkpoint=True,
             )
         )
-        hstu_cfg = AudioHSTUConfig.base()
+        hstu_cfg = AudioHSTUConfig.base(
+            init_logit_scale=cfg.init_logit_scale,
+            scoring_mode=cfg.scoring_mode,
+            hybrid_centroid_weight_init=cfg.hybrid_centroid_weight_init,
+            aspect_gate_floor=cfg.aspect_gate_floor,
+            aspect_gate_temp=cfg.aspect_gate_temp,
+            history_anchor_enabled=cfg.history_anchor_enabled,
+            in_context_ridge_enabled=cfg.in_context_ridge_enabled,
+            maxsim_temp=cfg.maxsim_temp_start,
+            maxsim_temp_start=cfg.maxsim_temp_start,
+            maxsim_temp_end=cfg.maxsim_temp_end,
+        )
     else:
         enc_cfg = EncoderV3Config.tiny(
             pool_cf_temperature=cfg.pool_cf_temperature,
             preview_crop_prob=cfg.preview_crop_prob,
             preview_crop_windows=cfg.preview_crop_windows,
         )
-        hstu_cfg = AudioHSTUConfig.tiny(d_aspect=enc_cfg.d_aspect)
+        hstu_cfg = AudioHSTUConfig.tiny(
+            d_aspect=enc_cfg.d_aspect,
+            init_logit_scale=cfg.init_logit_scale,
+            scoring_mode=cfg.scoring_mode,
+            hybrid_centroid_weight_init=cfg.hybrid_centroid_weight_init,
+            aspect_gate_floor=cfg.aspect_gate_floor,
+            aspect_gate_temp=cfg.aspect_gate_temp,
+            history_anchor_enabled=cfg.history_anchor_enabled,
+            in_context_ridge_enabled=cfg.in_context_ridge_enabled,
+            maxsim_temp=cfg.maxsim_temp_start,
+            maxsim_temp_start=cfg.maxsim_temp_start,
+            maxsim_temp_end=cfg.maxsim_temp_end,
+        )
 
     sampler = MegaTasteGraphSampler(
         mega_shard_dir,
@@ -2652,6 +3274,7 @@ def run_mega_training(
         l_fast=cfg.l_fast,
         l_slow=cfg.l_slow,
         k_causal=cfg.k_causal,
+        n_shared_negs=int(cfg.n_uniform_negs),
         seed=cfg.seed,
     )
 
@@ -2671,7 +3294,17 @@ def run_mega_training(
     moco: MoCoAspectQueue | None = None
     if cfg.mode in ("hstu_only", "joint_cotrain"):
         hstu = AudioHSTUColBERT(hstu_cfg).to(device)
-        loss_fn = AudioHSTULoss(AudioHSTULossConfig(corrected_logq=bool(cfg.corrected_logq)))
+        loss_fn = AudioHSTULoss(
+            AudioHSTULossConfig(
+                corrected_logq=bool(cfg.corrected_logq),
+                pop_prior_alpha=float(cfg.pop_prior_alpha),
+                proto_balance_weight=float(cfg.proto_balance_weight),
+                xuser_unif_weight=float(cfg.xuser_unif_weight),
+                q_vicreg_weight=float(cfg.q_vicreg_weight),
+                hard_neg_weight=float(cfg.hard_neg_weight),
+                gate_entropy_weight=float(cfg.gate_entropy_weight),
+            )
+        )
         moco = MoCoAspectQueue(
             queue_size=max(4, int(cfg.queue_size)),
             n_aspects=enc_cfg.n_aspects,
@@ -2695,8 +3328,8 @@ def run_mega_training(
 
     if cfg.mode == "hstu_only":
         assert hstu is not None
-        # P0-5: Unfreeze W_item_a ONLY in hstu_only (regularized by uniformity + decorr!)
-        hstu.configure_item_projection_trainable(True)
+        # P0-5: Unfreeze W_item_a in hstu_only unless --freeze-w-item preserves P0-1 item isotropy!
+        hstu.configure_item_projection_trainable(not bool(cfg.freeze_w_item), reset_to_identity=bool(cfg.freeze_w_item))
         if init_hstu_ckpt:
             hp = torch.load(init_hstu_ckpt, map_location="cpu", weights_only=False)
             if not isinstance(hp, dict) or "hstu_state" not in hp:
@@ -2782,7 +3415,17 @@ def run_mega_training(
             all_mods.extend(hstu.parameters())
         trainable_params = [p for p in all_mods if p.requires_grad]
 
-    sched = build_xla_safe_lambda_lr(opt, lr_lambda=lambda s: min(1.0, (s + 1) / max(1, min(100, cfg.steps))))
+    warmup_steps = max(1, min(100, int(cfg.steps)))
+    if cfg.lr_schedule == "cosine" and int(cfg.steps) > warmup_steps:
+        def _lr_lambda(s: int) -> float:
+            if s < warmup_steps:
+                return float(s + 1) / float(warmup_steps)
+            prog = min(1.0, float(s - warmup_steps) / float(max(1, int(cfg.steps) - warmup_steps)))
+            return 0.05 + 0.95 * 0.5 * (1.0 + math.cos(math.pi * prog))
+    else:
+        def _lr_lambda(s: int) -> float:
+            return min(1.0, float(s + 1) / float(warmup_steps))
+    sched = build_xla_safe_lambda_lr(opt, lr_lambda=_lr_lambda)
 
     tier_counts: dict[int, int] = {
         ENGAGEMENT_TIER_SKIP: 0,
@@ -2835,8 +3478,172 @@ def run_mega_training(
 
     any_nonfinite_since_log = torch.tensor(False, device=device, dtype=torch.bool)
     ckpt_path = out_dir / "ckpt_731_latest.pt"
+    best_ckpt_path = out_dir / str(best_ckpt_name)
+    hist_path = out_dir / "train_history.jsonl"
+    out_dir.mkdir(parents=True, exist_ok=True)
     keep_win_host = device.type != "cpu"
     win_fetch_dtype = torch.bfloat16 if device.type != "cpu" else torch.float32
+
+    best_val_loss = float("inf")
+    best_online_score = -1.0
+    if resume_path and "rc" in locals() and isinstance(rc, dict):
+        if rc.get("best_val_loss") is not None:
+            best_val_loss = float(rc["best_val_loss"])
+        if rc.get("best_online_score") is not None:
+            best_online_score = float(rc["best_online_score"])
+
+    use_logq_mixture = str(cfg.logq_proposal) == "mixture"
+    online_eval: OnlineUG1kEvaluator | None = None
+    if online_ug1k_npz and cfg.mode in ("hstu_only", "joint_cotrain"):
+        online_eval = OnlineUG1kEvaluator(
+            online_ug1k_npz,
+            n_users=int(online_ug1k_users),
+            l_fast=cfg.l_fast,
+            l_slow=cfg.l_slow,
+            seed=7,
+            apply_p01_zca=bool(online_ug1k_p01_zca),
+            whiten_eps_ratio=float(cfg.whiten_eps_ratio),
+        )
+        print(
+            f"[train_731_v6e1] online zero-leakage ug1k gate active: n_users={online_eval.n_users} "
+            f"n_items={online_eval.n_items} p01_zca={bool(online_ug1k_p01_zca)} (final_test untouched)",
+            flush=True,
+        )
+    eff_eval_every = int(eval_every) if int(eval_every) > 0 else save_every
+
+    val_sampler: MegaTasteGraphSampler | None = None
+    if int(val_batches) > 0 and cfg.mode in ("hstu_only", "joint_cotrain"):
+        val_sampler = MegaTasteGraphSampler(
+            mega_shard_dir,
+            batch_size=cfg.batch_size,
+            l_fast=cfg.l_fast,
+            l_slow=cfg.l_slow,
+            k_causal=cfg.k_causal,
+            n_shared_negs=int(cfg.n_uniform_negs),
+            seed=int(cfg.seed) + 9999,
+            split=1,
+        )
+
+    def _eval_val_loss() -> dict[str, float]:
+        if val_sampler is None or hstu is None or loss_fn is None:
+            return {}
+        val_sampler.rng = np.random.default_rng(int(cfg.seed) + 9999)
+        was_hstu_train = hstu.training
+        was_enc_train = encoder.training if encoder is not None else False
+        hstu.eval()
+        if encoder is not None:
+            encoder.eval()
+        amp_dev_v = amp_device_type(next(hstu.parameters()))
+        amp_ctx_v = (
+            torch.amp.autocast(device_type=amp_dev_v, dtype=torch.bfloat16)
+            if (device.type != "cpu") and amp_dev_v in ("cuda", "cpu", "xla", "tpu")
+            else nullcontext()
+        )
+        tot_loss = 0.0
+        tot_nce = 0.0
+        n_v = max(1, int(val_batches))
+        with torch.no_grad():
+            for _ in range(n_v):
+                vb = val_sampler.sample_batch()
+                vp = pack_mega_batch_to_static_u(vb, u_static=u_static, device=device)
+                v_cand_np = vp["cand_local_idx_np"]
+                v_cand_ids = vp["unique_item_ids"][v_cand_np]
+                v_cand_vm = vp["unique_valid_mask_np"][v_cand_np]
+                v_log_q = torch.from_numpy(
+                    sampler.lookup_log_q(v_cand_ids, v_cand_vm, use_mixture=use_logq_mixture)
+                ).to(device=device, dtype=torch.float32)
+                v_log_p_prior = (
+                    torch.from_numpy(sampler.lookup_log_q(v_cand_ids, v_cand_vm, use_mixture=False)).to(
+                        device=device, dtype=torch.float32
+                    )
+                    if float(cfg.pop_prior_alpha) > 0.0
+                    else None
+                )
+                if cfg.mode == "hstu_only":
+                    assert emb_store is not None
+                    v_bank = emb_store.fetch_features(vp["unique_item_ids"], vp["unique_valid_mask_np"], device=device)
+                else:
+                    assert encoder is not None and raw_store is not None
+                    vw = raw_store.fetch_windows(
+                        vp["unique_item_ids"],
+                        vp["unique_valid_mask_np"],
+                        device=device,
+                        keep_windows_on_host=keep_win_host,
+                        window_dtype=win_fetch_dtype,
+                    )
+                    n_ch = u_static // mb
+                    a_p, r_p, d_p = [], [], []
+                    for ci in range(n_ch):
+                        s0 = ci * mb
+                        s1 = s0 + mb
+                        mwf = _stage_mb_tensor(vw["window_feats"], s0, s1, device=device, cast_compute_dtype=win_fetch_dtype)
+                        mwa = _stage_mb_tensor(vw["window_aux"], s0, s1, device=device, cast_compute_dtype=win_fetch_dtype)
+                        mwm = _stage_mb_tensor(vw["window_mask"], s0, s1, device=device)
+                        with amp_ctx_v:
+                            mo = encoder.forward_windows(mwf, mwa, mwm, include_cf=(not cfg.pure_audio_only), zero_taste_direct=cfg.pure_audio_only)
+                        a_p.append(mo["aspects"].float())
+                        r_p.append(mo["arc_tokens"].float())
+                        d_p.append(mo["dynamics_16"].float())
+                        if is_xla:
+                            xla_sync()
+                    v_bank = TrackV3Features(
+                        aspects=torch.cat(a_p, dim=0),
+                        arc_tokens=torch.cat(r_p, dim=0),
+                        dynamics_16=torch.cat(d_p, dim=0),
+                    )
+                v_hist = v_bank.gather_leading(vp["hist_local_idx"])
+                v_cand = v_bank.gather_leading(vp["cand_local_idx"])
+                v_slow = None
+                if vp["slow_local_idx"] is not None:
+                    v_sa = v_bank.gather_leading(vp["slow_local_idx"])
+                    v_slow = SlowMemoryInput(
+                        aspects=v_sa.aspects,
+                        play_count=vp["slow_plays"],
+                        sticky_flag=vp["slow_sticky"],
+                        valid_mask=vp["slow_mask"],
+                    )
+                B_v = int(vp["hist_local_idx"].shape[0])
+                C_v = int(vp["cand_local_idx"].shape[0])
+                v_cmask_pool = vp["unique_valid_mask"][vp["cand_local_idx"]].to(device=device, dtype=torch.bool)
+                v_cmask = v_cmask_pool.unsqueeze(0).expand(B_v, C_v) & (~vp["self_exclude_mask_live"])
+                with amp_ctx_v:
+                    v_out = hstu(
+                        v_hist,
+                        vp["eng"],
+                        vp["hist_mask"],
+                        v_cand,
+                        slow_memory=v_slow,
+                        cand_mask=v_cmask_pool,
+                        apply_csls=False,
+                        pure_audio_only=cfg.pure_audio_only,
+                    )
+                    v_loss = loss_fn(
+                        v_out["logits"],
+                        vp["pos_mask_live"],
+                        cand_mask=v_cmask,
+                        pos_weights=vp["pos_weights_live"],
+                        oad_neg_mask=vp["oad_neg_mask_live"],
+                        skip_neg_mask=vp["skip_neg_mask_live"],
+                        log_q_cand=v_log_q,
+                        log_p_prior=v_log_p_prior,
+                        q_pos=v_out["q_pos"],
+                        sim_pm=v_out["sim_pm"],
+                        g_u=v_out["g_u"],
+                    )
+                if is_xla:
+                    xla_sync(wait=True)
+                elif is_tpu:
+                    tpu_sync(wait=True)
+                tot_loss += float(v_loss.total.detach().cpu().item())
+                tot_nce += float(v_loss.infonce.detach().cpu().item())
+        hstu.train(was_hstu_train)
+        if encoder is not None:
+            encoder.train(was_enc_train)
+        return {"val_loss_total": tot_loss / n_v, "val_loss_infonce": tot_nce / n_v}
+
+    val_history: list[dict[str, Any]] = []
+    t_window_start = time.monotonic()
+    steps_in_window = 0
 
     for step in range(start_step + 1, int(cfg.steps) + 1):
         # P1: Smooth-to-sharp cosine schedule for ColBERT maxsim_temp (0.12 -> 0.03, zero XLA HLO constant bake!)
@@ -2859,8 +3666,25 @@ def run_mega_training(
         cand_local_np = packed["cand_local_idx_np"]
         cand_ids_np = packed["unique_item_ids"][cand_local_np]
         cand_vm_np = packed["unique_valid_mask_np"][cand_local_np]
-        log_q_live = torch.from_numpy(sampler.lookup_log_q(cand_ids_np, cand_vm_np)).to(device=device, dtype=torch.float32)
+        log_q_live = torch.from_numpy(
+            sampler.lookup_log_q(cand_ids_np, cand_vm_np, use_mixture=use_logq_mixture)
+        ).to(device=device, dtype=torch.float32)
+        log_p_prior_live = (
+            torch.from_numpy(sampler.lookup_log_q(cand_ids_np, cand_vm_np, use_mixture=False)).to(
+                device=device, dtype=torch.float32
+            )
+            if float(cfg.pop_prior_alpha) > 0.0
+            else None
+        )
         opt.zero_grad(set_to_none=True)
+
+        # Always construct a static-shape (k_moco,) selection vector for MoCo queue (zero XLA recompiles!)
+        moco_sidx: torch.Tensor | None = None
+        if moco is not None:
+            n_val_live = int(cand_vm_np.sum())
+            k_moco = max(1, int(moco.queue_size) // 4)
+            hi_moco = max(0, n_val_live - 1) if n_val_live >= k_moco else min(int(cand_vm_np.size) - 1, k_moco - 1)
+            moco_sidx = torch.from_numpy(np.linspace(0, max(0, hi_moco), k_moco, dtype=np.int64)).to(device=device)
 
         if cfg.mode == "hstu_only":
             assert emb_store is not None and hstu is not None and loss_fn is not None and moco is not None
@@ -2887,9 +3711,14 @@ def run_mega_training(
                 pos_weights_live=packed["pos_weights_live"],
                 oad_neg_mask_live=packed["oad_neg_mask_live"],
                 skip_neg_mask_live=packed["skip_neg_mask_live"],
+                self_exclude_mask_live=packed["self_exclude_mask_live"],
                 log_q_live=log_q_live,
+                log_p_prior_live=log_p_prior_live,
                 uniformity_weight=cfg.uniformity_cov_weight,
                 cross_aspect_decorr_weight=cfg.cross_aspect_decorr_weight,
+                w_item_norm_reg_weight=cfg.w_item_norm_reg_weight,
+                w_item_id_reg_weight=cfg.w_item_id_reg_weight,
+                moco_select_idx=moco_sidx,
                 pure_audio_only=cfg.pure_audio_only,
                 use_bf16=(device.type != "cpu"),
             )
@@ -2946,7 +3775,10 @@ def run_mega_training(
                 pos_weights_live=packed["pos_weights_live"],
                 oad_neg_mask_live=packed["oad_neg_mask_live"],
                 skip_neg_mask_live=packed["skip_neg_mask_live"],
+                self_exclude_mask_live=packed["self_exclude_mask_live"],
                 log_q_live=log_q_live,
+                log_p_prior_live=log_p_prior_live,
+                moco_select_idx=moco_sidx,
                 micro_bs=mb,
                 cfg=cfg,
                 ref_622b_encoder=ref_622b_encoder,
@@ -2971,46 +3803,119 @@ def run_mega_training(
         elif is_tpu:
             tpu_sync(wait=False)
 
+        steps_in_window += 1
         if (step % log_every == 0) or (step == int(cfg.steps)):
             if bool(any_nonfinite_since_log.item()):
                 raise NonFiniteStepError(f"Non-finite loss or gradient detected at/before step {step}")
             any_nonfinite_since_log.zero_()
+            now_m = time.monotonic()
+            dt_win = max(1e-6, now_m - t_window_start)
+            sps = steps_in_window / dt_win
+            step_ms = 1000.0 * dt_win / max(1, steps_in_window)
+            t_window_start = now_m
+            steps_in_window = 0
             last_metrics = {k: float(v.detach().cpu().item()) for k, v in res.items()}
             last_metrics["grad_norm"] = float(grad_norm_t.detach().cpu().item())
-            if cfg.mode == "hstu_only" and "bank_feats" in locals() and sampler._item_counts is not None:
+            if cfg.mode == "hstu_only" and "bank_feats" in locals() and hstu is not None and sampler._item_counts is not None:
                 pc_np = sampler.lookup_play_counts(packed["unique_item_ids"], packed["unique_valid_mask_np"])
+                with torch.no_grad():
+                    w_cpu = hstu.item_aspect_proj.detach().float().cpu()
+                    a_cpu = bank_feats.aspects.detach().float().cpu()
+                    pre_l2_diag = torch.einsum("aij,naj->nai", w_cpu, a_cpu)
                 norm_diag = compute_emb_norm_vs_playcount_corr(
-                    bank_feats.aspects,
+                    pre_l2_diag,
                     torch.from_numpy(pc_np),
-                    valid_mask=packed["unique_valid_mask"],
+                    valid_mask=torch.from_numpy(packed["unique_valid_mask_np"]),
                 )
                 last_metrics["emb_norm_vs_playcount_corr"] = float(norm_diag["corr_log_playcount"])
-            hb.maybe_emit(step, last_metrics, force=(step == int(cfg.steps)))
+            last_metrics["step_ms"] = round(step_ms, 2)
+            last_metrics["steps_per_sec"] = round(sps, 3)
+            hb.maybe_emit(step, last_metrics, force=(step == int(cfg.steps) or step <= start_step + 30))
+            if is_xla and (step == start_step + 30 or step == int(cfg.steps)):
+                try:
+                    import torch_xla.debug.metrics as _xmet  # type: ignore[import-not-found]
 
-        if (step % save_every == 0) or (step == int(cfg.steps)):
-            payload: dict[str, Any] = {
-                "step": step,
-                "mode": cfg.mode,
-                "arch_version": enc_cfg.arch_version,
-                "encoder_cfg": enc_cfg.to_dict(),
-                "hstu_cfg": hstu_cfg.to_dict(),
-                "train_cfg": asdict(cfg),
-                "optimizer_state": _export_optimizer_state_portable(opt),
-                "scheduler_state": sched.state_dict(),
-                "metrics": last_metrics,
-                "tier_counts": {str(k): int(v) for k, v in tier_counts.items()},
-            }
-            if hstu is not None:
-                payload["hstu_state"] = hstu.state_dict()
-            if encoder is not None:
-                payload["encoder_state"] = encoder.state_dict()
-            if ema_encoder is not None:
-                payload["ema_encoder_state"] = ema_encoder.state_dict()
-            if moco is not None:
-                payload["moco_queue_state"] = moco.state_dict()
-            _save_atomic_checkpoint(ckpt_path, payload)
-            if uploader is not None and uploader.enabled:
-                uploader.upload_file(ckpt_path)
+                    rep = _xmet.metrics_report()
+                    xla_lines = [
+                        ln
+                        for ln in rep.splitlines()
+                        if any(k in ln for k in ("CompileTime", "ExecuteTime", "CachedCompile", "aten::", "TransferToDevice"))
+                    ]
+                    print(f"[train_731_v6e1] xla_metrics step={step}:\n" + "\n".join(xla_lines[:40]), flush=True)
+                except Exception as exc:
+                    print(f"[train_731_v6e1] xla_metrics unavailable: {exc}", flush=True)
+            with hist_path.open("a", encoding="utf-8") as hf:
+                hf.write(json.dumps({"step": step, **last_metrics}) + "\n")
+
+        do_eval = (step % eff_eval_every == 0) or (step == int(cfg.steps))
+        do_save = (step % save_every == 0) or (step == int(cfg.steps))
+        if do_eval or do_save:
+            val_m = _eval_val_loss() if do_eval else {}
+            if val_m:
+                last_metrics.update(val_m)
+                print(
+                    f"[train_731_v6e1] val step={step} val_loss_total={val_m['val_loss_total']:.4f} "
+                    f"val_loss_infonce={val_m['val_loss_infonce']:.4f}",
+                    flush=True,
+                )
+            online_m: dict[str, float] = {}
+            if do_eval and online_eval is not None and hstu is not None:
+                online_m = online_eval.evaluate(hstu, device, pure_audio_only=cfg.pure_audio_only)
+                last_metrics.update(online_m)
+                guard_str = "PASS" if online_m["collapse_guard_pass"] >= 0.5 else "COLLAPSE_GUARD_FAIL"
+                print(
+                    f"[train_731_v6e1] online_ug1k step={step} cold_ndcg@20={online_m['ug1k_cold_ndcg@20']:.5f} "
+                    f"auc={online_m['ug1k_roc_auc']:.5f} cov@20={online_m['ug1k_cov@20_pct']:.2f}% "
+                    f"xcorr={online_m['ug1k_xuser_score_corr']:.4f} g_eff={online_m['ug1k_g_u_eff']:.2f} "
+                    f"asp_cos={online_m['ug1k_aspect_cos_max']:.4f} [{guard_str}]",
+                    flush=True,
+                )
+            if val_m or online_m:
+                val_history.append({"step": step, **val_m, **online_m})
+
+            if do_save or (online_m and online_m["collapse_guard_pass"] >= 0.5 and online_m["ug1k_cold_ndcg@20"] > best_online_score):
+                payload: dict[str, Any] = {
+                    "step": step,
+                    "mode": cfg.mode,
+                    "arch_version": enc_cfg.arch_version,
+                    "encoder_cfg": enc_cfg.to_dict(),
+                    "hstu_cfg": hstu_cfg.to_dict(),
+                    "train_cfg": asdict(cfg),
+                    "optimizer_state": _export_optimizer_state_portable(opt),
+                    "scheduler_state": sched.state_dict(),
+                    "metrics": last_metrics,
+                    "best_val_loss": None if best_val_loss == float("inf") else best_val_loss,
+                    "best_online_score": None if best_online_score < 0.0 else best_online_score,
+                    "tier_counts": {str(k): int(v) for k, v in tier_counts.items()},
+                }
+                if hstu is not None:
+                    payload["hstu_state"] = hstu.state_dict()
+                if encoder is not None:
+                    payload["encoder_state"] = encoder.state_dict()
+                if ema_encoder is not None:
+                    payload["ema_encoder_state"] = ema_encoder.state_dict()
+                if moco is not None:
+                    payload["moco_queue_state"] = moco.state_dict()
+                if do_save:
+                    _save_atomic_checkpoint(ckpt_path, payload)
+                if online_m:
+                    is_best = (online_m["collapse_guard_pass"] >= 0.5) and (online_m["ug1k_cold_ndcg@20"] > best_online_score)
+                    if is_best:
+                        best_online_score = float(online_m["ug1k_cold_ndcg@20"])
+                        payload["best_online_score"] = best_online_score
+                        _save_atomic_checkpoint(best_ckpt_path, payload)
+                else:
+                    is_best = (val_m and val_m["val_loss_total"] < best_val_loss) or (not val_m and step == int(cfg.steps))
+                    if is_best:
+                        if val_m:
+                            best_val_loss = val_m["val_loss_total"]
+                            payload["best_val_loss"] = best_val_loss
+                        _save_atomic_checkpoint(best_ckpt_path, payload)
+                if uploader is not None and uploader.enabled:
+                    if do_save:
+                        uploader.upload_file(ckpt_path)
+                    if is_best:
+                        uploader.upload_file(best_ckpt_path)
 
     fuse_info: dict[str, Any] | None = None
     if encoder is not None and hstu is not None:
@@ -3034,7 +3939,10 @@ def run_mega_training(
         "anchor_622b_active": bool(ref_622b_encoder is not None),
         "unfreeze_info": unfreeze_info,
         "metrics": last_metrics,
+        "val_history": val_history,
+        "best_val_loss": None if best_val_loss == float("inf") else best_val_loss,
         "checkpoint": str(ckpt_path),
+        "best_checkpoint": str(best_ckpt_path) if best_ckpt_path.is_file() else None,
         "fuse_export": fuse_info,
     }
 
@@ -3068,9 +3976,41 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--whiten-eps-ratio", type=float, default=0.02)
     p.add_argument("--pure-audio-only", action="store_true")
     p.add_argument("--corrected-logq", action="store_true", help="Opt-in arXiv:2507.09331 corrected log-Q (default OFF)")
+    p.add_argument("--pop-prior-alpha", type=float, default=0.0, help="Causal popularity prior weight (1.0 => exact PMI(u,i) optimum)")
+    p.add_argument("--logq-proposal", choices=("mixture", "unigram"), default="mixture")
+    p.add_argument("--n-uniform-negs", type=int, default=256)
+    p.add_argument("--lr-encoder", type=float, default=3e-5)
+    p.add_argument("--lr-new-heads", type=float, default=2e-4)
+    p.add_argument("--lr-hstu", type=float, default=3e-4)
+    p.add_argument("--lr-schedule", choices=("cosine", "constant"), default="cosine")
+    p.add_argument("--uniformity-cov-weight", type=float, default=0.05)
+    p.add_argument("--uniformity-var-weight", type=float, default=0.05)
+    p.add_argument("--proto-balance-weight", type=float, default=0.05)
+    p.add_argument("--xuser-unif-weight", type=float, default=0.25)
+    p.add_argument("--q-vicreg-weight", type=float, default=0.50)
+    p.add_argument("--hard-neg-weight", type=float, default=0.25)
+    p.add_argument("--gate-entropy-weight", type=float, default=0.20)
+    p.add_argument("--w-item-norm-reg-weight", type=float, default=0.10)
+    p.add_argument("--w-item-id-reg-weight", type=float, default=0.0)
+    p.add_argument("--freeze-w-item", action="store_true", help="Freeze W_item_a = I in hstu_only to preserve P0-1 item isotropy")
+    p.add_argument("--init-logit-scale", type=float, default=12.0)
+    p.add_argument("--scoring-mode", choices=("aspect_maxsim", "coupled_maxsim", "hybrid_coupled"), default="hybrid_coupled")
+    p.add_argument("--hybrid-centroid-weight-init", type=float, default=0.85)
+    p.add_argument("--aspect-gate-floor", type=float, default=0.55)
+    p.add_argument("--aspect-gate-temp", type=float, default=1.5)
+    p.add_argument("--no-history-anchor", action="store_true")
+    p.add_argument("--no-in-context-ridge", action="store_true")
+    p.add_argument("--maxsim-temp-start", type=float, default=0.15)
+    p.add_argument("--maxsim-temp-end", type=float, default=0.08)
+    p.add_argument("--online-ug1k-npz", type=str, default="", help="Cached v3_init_ug1k.npz for fast 128-user zero-leakage gate")
+    p.add_argument("--online-ug1k-users", type=int, default=128)
+    p.add_argument("--online-ug1k-p01-zca", action="store_true", help="Apply unsupervised audio-only P0-1 ZCA to online ug1k aspects")
+    p.add_argument("--eval-every", type=int, default=0)
     p.add_argument("--heartbeat-sec", type=float, default=45.0)
     p.add_argument("--log-every", type=int, default=10)
     p.add_argument("--save-every", type=int, default=250)
+    p.add_argument("--val-batches", type=int, default=0)
+    p.add_argument("--best-ckpt-name", type=str, default="ckpt_731_best.pt")
     p.add_argument("--gdrive-folder-id", type=str, default="")
     p.add_argument("--gdrive-token-file", type=str, default="")
     p.add_argument("--synthetic-smoke", action="store_true", help="Run fast static-shape synthetic smoke test")
@@ -3102,6 +4042,32 @@ def main(argv: list[str] | None = None) -> int:
         whiten_eps_ratio=args.whiten_eps_ratio,
         pure_audio_only=bool(args.pure_audio_only),
         corrected_logq=bool(args.corrected_logq),
+        pop_prior_alpha=float(args.pop_prior_alpha),
+        logq_proposal=str(args.logq_proposal),
+        n_uniform_negs=int(args.n_uniform_negs),
+        lr_encoder=float(args.lr_encoder),
+        lr_new_heads=float(args.lr_new_heads),
+        lr_hstu=float(args.lr_hstu),
+        lr_schedule=str(args.lr_schedule),
+        uniformity_cov_weight=float(args.uniformity_cov_weight),
+        uniformity_var_weight=float(args.uniformity_var_weight),
+        proto_balance_weight=float(args.proto_balance_weight),
+        xuser_unif_weight=float(args.xuser_unif_weight),
+        q_vicreg_weight=float(args.q_vicreg_weight),
+        hard_neg_weight=float(args.hard_neg_weight),
+        gate_entropy_weight=float(args.gate_entropy_weight),
+        w_item_norm_reg_weight=float(args.w_item_norm_reg_weight),
+        w_item_id_reg_weight=float(args.w_item_id_reg_weight),
+        freeze_w_item=bool(args.freeze_w_item),
+        init_logit_scale=float(args.init_logit_scale),
+        scoring_mode=str(args.scoring_mode),
+        hybrid_centroid_weight_init=float(args.hybrid_centroid_weight_init),
+        aspect_gate_floor=float(args.aspect_gate_floor),
+        aspect_gate_temp=float(args.aspect_gate_temp),
+        history_anchor_enabled=(not bool(args.no_history_anchor)),
+        in_context_ridge_enabled=(not bool(args.no_in_context_ridge)),
+        maxsim_temp_start=float(args.maxsim_temp_start),
+        maxsim_temp_end=float(args.maxsim_temp_end),
         heartbeat_sec=args.heartbeat_sec,
         log_every=args.log_every,
         save_every=args.save_every,
@@ -3149,6 +4115,12 @@ def main(argv: list[str] | None = None) -> int:
         init_hstu_ckpt=args.init_hstu_ckpt or None,
         init_encoder_ckpt=args.init_encoder_ckpt or None,
         uploader=uploader,
+        val_batches=args.val_batches,
+        best_ckpt_name=args.best_ckpt_name,
+        online_ug1k_npz=args.online_ug1k_npz or None,
+        online_ug1k_users=int(args.online_ug1k_users),
+        online_ug1k_p01_zca=bool(args.online_ug1k_p01_zca),
+        eval_every=int(args.eval_every),
     )
     summary["hbm_budget"] = budget
     print(json.dumps(summary, indent=2), flush=True)

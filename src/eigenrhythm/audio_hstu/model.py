@@ -550,7 +550,9 @@ class _CrossAttnBlock(nn.Module):
         q_in: torch.Tensor,
         kv_in: torch.Tensor,
         kv_valid_mask: torch.Tensor,
-    ) -> torch.Tensor:
+        *,
+        return_attn: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         B, Q, D = q_in.shape
         S = kv_in.shape[1]
         H, Dh = self.n_heads, self.head_dim
@@ -570,14 +572,16 @@ class _CrossAttnBlock(nn.Module):
 
         scores = torch.matmul(qh.float() * self.scale, kh.float().transpose(-2, -1))
         scores = scores.masked_fill(~kv_safe[:, None, None, :], -1e4)
-        w = torch.softmax(scores, dim=-1).to(dtype=dtype)
-        w = w * kv_m[:, None, None, :].to(dtype=dtype)
-        w = self.drop(w)
+        w_f32 = torch.softmax(scores, dim=-1) * kv_m[:, None, None, :].float()
+        w = self.drop(w_f32.to(dtype=dtype))
 
         ctx = torch.matmul(w, vh).transpose(1, 2).reshape(B, Q, D)
         x = q_in + self.out_proj(ctx)
         x = x + self.ff(self.ln_ff(x))
-        return torch.where(has_any[:, None, None], x, torch.zeros_like(x))
+        out = torch.where(has_any[:, None, None], x, torch.zeros_like(x))
+        if return_attn:
+            return out, w_f32.mean(dim=1)  # (B, Q, S)
+        return out
 
 
 class SlowMemoryBank(nn.Module):
@@ -615,13 +619,20 @@ class SlowMemoryBank(nn.Module):
         device: torch.device,
         dtype: torch.dtype,
         pure_audio_only: bool = False,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Return `(slow_bank: (B, K_long, d_model), slow_has_any: (B,) bool)`."""
+        return_aspects: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor] | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Return `(slow_bank: (B, K_long, d_model), slow_has_any: (B,) bool)` (plus optional `(B, K_long, 8, Da)`)."""
         if slow_input is None:
-            return (
-                torch.zeros((batch_size, self.n_slow_prototypes, self.cfg.d_model), device=device, dtype=dtype),
-                torch.zeros((batch_size,), device=device, dtype=torch.bool),
-            )
+            z_tok = torch.zeros((batch_size, self.n_slow_prototypes, self.cfg.d_model), device=device, dtype=dtype)
+            z_any = torch.zeros((batch_size,), device=device, dtype=torch.bool)
+            if return_aspects:
+                z_asp = torch.zeros(
+                    (batch_size, self.n_slow_prototypes, self.cfg.n_aspects, self.cfg.d_aspect),
+                    device=device,
+                    dtype=dtype,
+                )
+                return z_tok, z_any, z_asp
+            return z_tok, z_any
 
         vm = slow_input.valid_mask.to(device=device, dtype=torch.bool)
         B, L_s = vm.shape
@@ -656,11 +667,20 @@ class SlowMemoryBank(nn.Module):
         kv = self.in_proj(self.in_norm(kv_in)).masked_fill(~vm.unsqueeze(-1), 0.0)
 
         q = self.queries.to(dtype=dtype).unsqueeze(0).expand(B, self.n_slow_prototypes, self.d_slow)
-        for blk in self.blocks:
-            q = blk(q, kv, vm)
+        last_w: torch.Tensor | None = None
+        for bi, blk in enumerate(self.blocks):
+            if return_aspects and bi == len(self.blocks) - 1:
+                q, last_w = blk(q, kv, vm, return_attn=True)
+            else:
+                q = blk(q, kv, vm)
         q = self.to_fast(self.out_norm(q))
         has_any = vm.any(dim=-1)
         q = torch.where(has_any[:, None, None], q, torch.zeros_like(q))
+        if return_aspects:
+            assert last_w is not None
+            slow_asp = _safe_l2_normalize(torch.einsum("bqs,bsad->bqad", last_w, asp.float()), dim=-1).to(dtype=dtype)
+            slow_asp = torch.where(has_any[:, None, None, None], slow_asp, torch.zeros_like(slow_asp))
+            return q, has_any, slow_asp
         return q, has_any
 
 
@@ -873,6 +893,46 @@ class AudioHSTUColBERT(nn.Module):
         self.pos_out_norm = RMSNorm(c.d_model)
         self.pos_aspect_proj = nn.Linear(c.d_model, c.n_aspects * c.d_aspect, bias=False)
         self.arc_query_proj = nn.Linear(c.d_model, c.d_aspect, bias=False)
+
+        # History-anchored aspect-space prototype readout (#731 collapse fix):
+        # Anchors each prototype directly into a convex combination of the user's own causal
+        # history+slow aspects, adding a bounded learnable HSTU contextual residual `pos_res_gate * q_delta`.
+        if bool(c.history_anchor_enabled):
+            d_anc = int(c.history_anchor_dim)
+            self.anchor_q_norm = RMSNorm(c.d_model)
+            self.anchor_k_norm = RMSNorm(c.d_model)
+            self.anchor_q_proj = nn.Linear(c.d_model, d_anc, bias=False)
+            self.anchor_k_proj = nn.Linear(c.d_model, d_anc, bias=False)
+            self.anchor_qk_q_norm = RMSNorm(d_anc)
+            self.anchor_qk_k_norm = RMSNorm(d_anc)
+            g_max = max(0.05, min(1.0, float(c.history_anchor_res_gate_max)))
+            init_ratio = max(-0.95, min(0.95, float(c.history_anchor_res_gate_init) / g_max))
+            self.pos_res_gate = nn.Parameter(
+                torch.full((c.n_aspects,), math.atanh(init_ratio), dtype=torch.float32)
+            )
+            if bool(c.in_context_ridge_enabled):
+                self.raw_ridge_lam = nn.Parameter(
+                    torch.full((c.n_aspects,), _inv_softplus(float(c.in_context_ridge_lam)), dtype=torch.float32)
+                )
+            else:
+                self.raw_ridge_lam = None
+        else:
+            self.anchor_q_norm = None
+            self.anchor_k_norm = None
+            self.anchor_q_proj = None
+            self.anchor_k_proj = None
+            self.anchor_qk_q_norm = None
+            self.anchor_qk_k_norm = None
+            self.pos_res_gate = None
+            self.raw_ridge_lam = None
+
+        if c.scoring_mode == "hybrid_coupled":
+            w_c = float(c.hybrid_centroid_weight_init)
+            self.hybrid_centroid_logit = nn.Parameter(
+                torch.tensor(math.log(w_c / (1.0 - w_c)), dtype=torch.float32)
+            )
+        else:
+            self.hybrid_centroid_logit = None
 
         # Per-user aspect gating network g_u in Delta^8
         self.aspect_gate_mlp = nn.Sequential(
@@ -1140,13 +1200,26 @@ class AudioHSTUColBERT(nn.Module):
             )
         else:
             slow_memory_proj = None
-        slow_tokens, slow_has_any = self.slow_bank(
-            slow_memory_proj,
-            batch_size=B,
-            device=device,
-            dtype=dtype,
-            pure_audio_only=pure_audio_only,
-        )
+        use_anchor = bool(self.cfg.history_anchor_enabled) and (self.anchor_q_proj is not None)
+        if use_anchor:
+            slow_tokens, slow_has_any, slow_anchor_aspects = self.slow_bank(
+                slow_memory_proj,
+                batch_size=B,
+                device=device,
+                dtype=dtype,
+                pure_audio_only=pure_audio_only,
+                return_aspects=True,
+            )
+        else:
+            slow_tokens, slow_has_any = self.slow_bank(
+                slow_memory_proj,
+                batch_size=B,
+                device=device,
+                dtype=dtype,
+                pure_audio_only=pure_audio_only,
+                return_aspects=False,
+            )
+            slow_anchor_aspects = None
         slow_slot_mask = slow_has_any.unsqueeze(1).expand(B, self.cfg.n_slow_prototypes)
 
         # P0-6: Positive memory pool uses strictly positive (+1/+2) events (falling back to non-skip -> hm
@@ -1167,25 +1240,123 @@ class AudioHSTUColBERT(nn.Module):
             q = sblk(q)
         q = self.pos_out_norm(q)  # (B, K_u, D)
 
-        q_pos = _safe_l2_normalize(
+        q_delta = _safe_l2_normalize(
             self.pos_aspect_proj(q).reshape(B, self.cfg.n_pos_prototypes, self.cfg.n_aspects, self.cfg.d_aspect),
             dim=-1,
         )
+        if use_anchor:
+            assert slow_anchor_aspects is not None and self.anchor_q_norm is not None and self.anchor_k_norm is not None
+            assert self.anchor_k_proj is not None and self.anchor_qk_q_norm is not None and self.anchor_qk_k_norm is not None
+            assert self.pos_res_gate is not None
+            mem_aspects = torch.cat([hist_aspects, slow_anchor_aspects], dim=1)  # (B, L + K_long, 8, Da)
+            has_mem = mem_mask.any(dim=-1)  # (B,)
+            mem_safe = mem_mask.clone()
+            k0_m = torch.zeros_like(mem_safe)
+            k0_m[:, 0] = ~has_mem
+            mem_safe = mem_safe | k0_m
+
+            aq = self.anchor_qk_q_norm(self.anchor_q_proj(self.anchor_q_norm(q))).float()
+            ak = self.anchor_qk_k_norm(self.anchor_k_proj(self.anchor_k_norm(mem_kv))).float()
+            # Sharper 4x QK scale lets K_u=24 prototypes specialize to distinct history clusters
+            a_scale = 4.0 / math.sqrt(float(aq.shape[-1]))
+            a_scores = torch.matmul(aq * a_scale, ak.transpose(-2, -1))  # (B, K_u, L + K_long)
+            a_scores = a_scores.masked_fill(~mem_safe.unsqueeze(1), -1e4)
+            a_w = torch.softmax(a_scores, dim=-1) * mem_mask.unsqueeze(1).float()
+            q_anchor = _safe_l2_normalize(
+                torch.einsum("bkl,blad->bkad", a_w, mem_aspects.float()),
+                dim=-1,
+            )
+            res_max = max(0.05, min(1.0, float(self.cfg.history_anchor_res_gate_max)))
+            res_g = (res_max * torch.tanh(self.pos_res_gate.float())).view(1, 1, self.cfg.n_aspects, 1)
+            q_comb = _safe_l2_normalize(q_anchor + res_g * q_delta.float(), dim=-1).to(dtype=dtype)
+            q_pos = torch.where(has_mem[:, None, None, None], q_comb, q_delta)
+
+            # Sublinear log1p(play_count) unique-history base centroid (with optional differentiable
+            # in-context per-aspect Ridge + pure-audio redundancy de-duplication, 100% zero-leakage!)
+            if slow_memory_proj is not None:
+                sm_vm = slow_memory_proj.valid_mask.to(device=device, dtype=torch.bool)
+                sm_pl = torch.where(
+                    sm_vm,
+                    torch.nan_to_num(slow_memory_proj.play_count.to(device=device, dtype=torch.float32), nan=0.0, posinf=1e4, neginf=0.0).clamp_min(0.0),
+                    torch.zeros_like(slow_memory_proj.play_count, device=device, dtype=torch.float32),
+                )
+                sm_w = torch.log1p(sm_pl) * sm_vm.float()
+                sm_w_sum = sm_w.sum(dim=-1, keepdim=True)
+                sm_asp = torch.where(
+                    sm_vm[:, :, None, None],
+                    torch.nan_to_num(slow_memory_proj.aspects.to(device=device, dtype=torch.float32), nan=0.0, posinf=0.0, neginf=0.0),
+                    torch.zeros_like(slow_memory_proj.aspects, device=device, dtype=torch.float32),
+                )
+                if bool(self.cfg.in_context_ridge_enabled) and self.raw_ridge_lam is not None:
+                    # Pure-audio redundancy de-duplication over user's own history (zero artist_id!)
+                    dedup_a = float(self.cfg.in_context_ridge_dedup_alpha)
+                    if dedup_a > 0.0:
+                        h_flat = _safe_l2_normalize(sm_asp.reshape(B, sm_asp.shape[1], -1), dim=-1)
+                        sim_hh = torch.bmm(h_flat, h_flat.transpose(1, 2))
+                        n_sim = (F.relu(sim_hh - 0.30) * sm_vm.float().unsqueeze(1)).sum(dim=-1).clamp_min(1.0)
+                        sm_w_eff = sm_w / n_sim.pow(dedup_a)
+                    else:
+                        sm_w_eff = sm_w
+                    # Exact differentiable primal per-aspect Ridge: (H^T diag(w) H + lam_a I)^{-1} H^T w
+                    # Uses native XLA HLO Cholesky + TriangularSolve (SPD since lam_a >= 1.0, zero CPU fallback!)
+                    Da_r = int(self.cfg.d_aspect)
+                    Hw = sm_asp * sm_w_eff[:, :, None, None]
+                    lam_a = (F.softplus(self.raw_ridge_lam.float()) + 1.0).view(1, self.cfg.n_aspects, 1, 1)
+                    eye_r = torch.eye(Da_r, device=device, dtype=torch.float32).view(1, 1, Da_r, Da_r)
+                    A_r = torch.einsum("blai,blaj->baij", Hw, sm_asp) + lam_a * eye_r
+                    L_r = torch.linalg.cholesky(A_r)
+                    q_slow_base = _safe_l2_normalize(
+                        torch.cholesky_solve(Hw.sum(dim=1).unsqueeze(-1), L_r).squeeze(-1),
+                        dim=-1,
+                    )
+                else:
+                    sm_w_norm = sm_w / sm_w_sum.clamp_min(1e-6)
+                    q_slow_base = _safe_l2_normalize(torch.einsum("bs,bsad->bad", sm_w_norm, sm_asp), dim=-1)
+                has_slow_base = sm_w_sum.squeeze(-1) > 1e-6
+            else:
+                q_slow_base = torch.zeros((B, self.cfg.n_aspects, self.cfg.d_aspect), device=device, dtype=torch.float32)
+                has_slow_base = torch.zeros((B,), device=device, dtype=torch.bool)
+            # Fallback from fast positive history with sublinear repeat de-weighting
+            fh_w = eff_hist_mask.float()
+            fh_w_norm = fh_w / fh_w.sum(dim=-1, keepdim=True).clamp_min(1e-6)
+            q_fast_base = _safe_l2_normalize(torch.einsum("bl,blad->bad", fh_w_norm, hist_aspects.float()), dim=-1)
+            q_base_cent = torch.where(has_slow_base[:, None, None], q_slow_base, q_fast_base).to(dtype=dtype)
+        else:
+            q_pos = q_delta
+            q_base_cent = None
         if pure_audio_only:
             m_td = torch.ones((1, 1, self.cfg.n_aspects, 1), device=device, dtype=dtype)
             m_td[:, :, self.cfg.taste_direct_index, :] = 0.0
             q_pos = q_pos * m_td
+            if q_base_cent is not None:
+                q_base_cent = q_base_cent * m_td.squeeze(1)
 
         user_summary = q.mean(dim=1)  # (B, D)
+        q_cent_delta = _safe_l2_normalize(
+            self.pos_aspect_proj(user_summary).reshape(B, self.cfg.n_aspects, self.cfg.d_aspect),
+            dim=-1,
+        )
+        if pure_audio_only:
+            m_td_c = torch.ones((1, self.cfg.n_aspects, 1), device=device, dtype=dtype)
+            m_td_c[:, self.cfg.taste_direct_index, :] = 0.0
+            q_cent_delta = q_cent_delta * m_td_c
         q_arc = _safe_l2_normalize(self.arc_query_proj(user_summary), dim=-1)  # (B, Da)
 
-        # Per-user aspect gate g_u in Delta^8 (zeros aspect 7 and renormalizes in pure-audio 0%-CF mode!)
-        g_logits = self.aspect_gate_mlp(user_summary).float()  # (B, 8)
+        # Per-user aspect gate g_u in Delta^8 with anti-death floor & temperature (zeros aspect 7 in 0%-CF mode!)
+        g_logits = self.aspect_gate_mlp(user_summary).float() / max(float(self.cfg.aspect_gate_temp), 1e-3)
+        active_g = torch.ones((1, self.cfg.n_aspects), device=device, dtype=torch.float32)
         if pure_audio_only:
             td_mask = torch.zeros((1, self.cfg.n_aspects), device=device, dtype=torch.bool)
             td_mask[0, self.cfg.taste_direct_index] = True
             g_logits = g_logits.masked_fill(td_mask, -1e4)
-        g_u = torch.softmax(g_logits, dim=-1).to(dtype=dtype)  # (B, 8)
+            active_g[0, self.cfg.taste_direct_index] = 0.0
+        g_soft = torch.softmax(g_logits, dim=-1)
+        g_floor = float(self.cfg.aspect_gate_floor)
+        if g_floor > 0.0:
+            g_unif = active_g / active_g.sum(dim=-1, keepdim=True).clamp_min(1.0)
+            g_u = ((1.0 - g_floor) * g_soft + g_floor * g_unif).to(dtype=dtype)
+        else:
+            g_u = g_soft.to(dtype=dtype)  # (B, 8)
 
         # Negative Skip/One-and-Done Veto Prototypes
         q_neg, w_neg, has_neg = self.skip_veto.encode_neg_prototypes(
@@ -1196,7 +1367,7 @@ class AudioHSTUColBERT(nn.Module):
             is_skip_proxy=eng.is_skip_proxy,
         )
 
-        return {
+        out_state: dict[str, torch.Tensor] = {
             "q_pos": q_pos,
             "g_u": g_u,
             "q_arc": q_arc,
@@ -1206,6 +1377,10 @@ class AudioHSTUColBERT(nn.Module):
             "hist_ctx": hist_ctx,
             "slow_bank": slow_tokens,
         }
+        if q_base_cent is not None:
+            out_state["q_base_cent"] = q_base_cent
+            out_state["q_cent_delta"] = q_cent_delta
+        return out_state
 
     def score_candidates(
         self,
@@ -1238,14 +1413,44 @@ class AudioHSTUColBERT(nn.Module):
         else:
             raise ValueError(f"cand_audio.aspects must be 3D or 4D, got {tuple(cand_audio.aspects.shape)}")
 
+        K_u = int(sim_pm.shape[2])
+        log_k_u = math.log(float(max(K_u, 1)))
         if float(self.cfg.maxsim_temp) > 0.0:
             # P1: Smooth-to-sharp temperature read from 0-d device buffer (zero XLA recompiles!)
             tau = self.maxsim_temp_buf.float().clamp_min(1e-3)
-            max_per_aspect = tau * torch.logsumexp(sim_pm / tau, dim=2)  # (B, C, 8)
+            max_per_aspect = tau * (torch.logsumexp(sim_pm / tau, dim=2) - log_k_u)  # (B, C, 8)
         else:
             max_per_aspect = sim_pm.max(dim=2).values  # (B, C, 8)
 
-        aspect_sim = (max_per_aspect * g_u.unsqueeze(1)).sum(dim=-1)  # (B, C)
+        if self.cfg.scoring_mode == "aspect_maxsim":
+            aspect_sim = (max_per_aspect * g_u.unsqueeze(1)).sum(dim=-1)  # (B, C)
+        else:
+            # Coherent multi-interest prototype scoring: aspect-weighted match per prototype FIRST,
+            # then smooth-max across K_u prototypes (eliminates cross-prototype Frankensteining!).
+            proto_sim = (sim_pm * g_u[:, None, None, :]).sum(dim=-1)  # (B, C, K_u)
+            if float(self.cfg.maxsim_temp) > 0.0:
+                tau = self.maxsim_temp_buf.float().clamp_min(1e-3)
+                coupled_sim = tau * (torch.logsumexp(proto_sim / tau, dim=-1) - log_k_u)  # (B, C)
+            else:
+                coupled_sim = proto_sim.max(dim=-1).values  # (B, C)
+            if self.cfg.scoring_mode == "coupled_maxsim" or self.hybrid_centroid_logit is None:
+                aspect_sim = coupled_sim
+            else:
+                q_pos_mean = _safe_l2_normalize(q_pos.mean(dim=1), dim=-1)  # (B, 8, Da)
+                if "q_base_cent" in user_state and self.pos_res_gate is not None:
+                    res_max_c = max(0.05, min(1.0, float(self.cfg.history_anchor_res_gate_max)))
+                    res_g_c = (res_max_c * torch.tanh(self.pos_res_gate.float())).view(1, self.cfg.n_aspects, 1)
+                    q_cd = user_state["q_cent_delta"].float() if "q_cent_delta" in user_state else q_pos_mean
+                    q_cent = _safe_l2_normalize(user_state["q_base_cent"].float() + res_g_c * q_cd, dim=-1)
+                else:
+                    q_cent = q_pos_mean
+                if c_asp.ndim == 3:
+                    cent_a = torch.einsum("bad,cad->bca", q_cent, c_asp)
+                else:
+                    cent_a = torch.einsum("bad,bcad->bca", q_cent, c_asp)
+                cent_sim = (cent_a * g_u.unsqueeze(1)).sum(dim=-1)  # (B, C)
+                alpha_c = torch.sigmoid(self.hybrid_centroid_logit.float())
+                aspect_sim = alpha_c * cent_sim + (1.0 - alpha_c) * coupled_sim
         arc_w = torch.tanh(self.arc_bonus_weight.float()) * 0.25  # bounded structural bonus
         sim_raw = aspect_sim + arc_w * arc_sim
 

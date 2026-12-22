@@ -54,6 +54,19 @@ class AudioHSTUConfig:
     maxsim_temp_start: float = 0.12
     maxsim_temp_end: float = 0.03
 
+    # Anti-collapse query anchoring, in-context Ridge, aspect-gate floor, and coherent scoring (#731 collapse fix)
+    history_anchor_enabled: bool = True
+    history_anchor_res_gate_init: float = 0.10
+    history_anchor_res_gate_max: float = 0.30
+    history_anchor_dim: int = 64
+    in_context_ridge_enabled: bool = True
+    in_context_ridge_lam: float = 10.0
+    in_context_ridge_dedup_alpha: float = 0.50
+    aspect_gate_floor: float = 0.55
+    aspect_gate_temp: float = 1.5
+    scoring_mode: str = "hybrid_coupled"  # "aspect_maxsim" | "coupled_maxsim" | "hybrid_coupled"
+    hybrid_centroid_weight_init: float = 0.85
+
     # Skip Veto Head (K_neg = 4..8, strictly Tier -2 only; Tier -1 excluded per P0-6!)
     n_neg_prototypes: int = 6
     d_neg: int = 512
@@ -104,6 +117,16 @@ class AudioHSTUConfig:
             raise ValueError("logit_scale bounds invalid")
         if not (0.0 < float(self.min_temperature) <= float(self.init_temperature) <= float(self.max_temperature)):
             raise ValueError("temperature bounds invalid")
+        if int(self.history_anchor_dim) < 8:
+            raise ValueError(f"history_anchor_dim must be >= 8, got {self.history_anchor_dim}")
+        if not (0.0 <= float(self.aspect_gate_floor) <= 1.0):
+            raise ValueError(f"aspect_gate_floor must be in [0, 1], got {self.aspect_gate_floor}")
+        if float(self.aspect_gate_temp) <= 0.0:
+            raise ValueError(f"aspect_gate_temp must be > 0, got {self.aspect_gate_temp}")
+        if self.scoring_mode not in ("aspect_maxsim", "coupled_maxsim", "hybrid_coupled"):
+            raise ValueError(f"Unsupported scoring_mode={self.scoring_mode!r}")
+        if not (0.0 < float(self.hybrid_centroid_weight_init) < 1.0):
+            raise ValueError(f"hybrid_centroid_weight_init must be in (0, 1), got {self.hybrid_centroid_weight_init}")
 
     @classmethod
     def base(cls, **overrides: Any) -> AudioHSTUConfig:
@@ -131,6 +154,7 @@ class AudioHSTUConfig:
             n_pos_prototypes=8,
             n_pos_cross_layers=1,
             pos_cross_ffn_dim=256,
+            history_anchor_dim=32,
             n_neg_prototypes=4,
             d_neg=64,
             n_neg_heads=4,
@@ -146,4 +170,15 @@ class AudioHSTUConfig:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> AudioHSTUConfig:
-        return cls(**dict(data))
+        d = dict(data)
+        # Backward compatibility for pre-collapse-fix checkpoints saved without these keys
+        if "history_anchor_enabled" not in d:
+            d["history_anchor_enabled"] = False
+            d.setdefault("in_context_ridge_enabled", False)
+            d.setdefault("aspect_gate_floor", 0.0)
+            d.setdefault("aspect_gate_temp", 1.0)
+            d.setdefault("scoring_mode", "aspect_maxsim")
+        elif "in_context_ridge_enabled" not in d:
+            d["in_context_ridge_enabled"] = False
+            d.setdefault("history_anchor_res_gate_max", 1.0)
+        return cls(**d)

@@ -1,0 +1,478 @@
+#!/usr/bin/env python3
+"""Stream HF audio tars on V6E1 TPU (or GPU/CPU) to build #731 V3 stores:
+  1. `v3_init_from_622b.pt`: deterministic `EncoderV3ChunkAggNet` initialized from `#622b`.
+  2. `v3_windows/`: compact `(N_mega, 2, 240, 1440)` fp16 `RawAudioWindowStore` + `item_to_slot.npy`.
+  3. `v3_aspects/`: `(N_catalog, 8, 256)` fp16 `PreExtractedV3EmbeddingStore` aligned 1:1 with `v3_init_from_622b.pt`.
+
+Deletes each HF audio tar immediately after decoding to keep disk usage bounded.
+"""
+
+from __future__ import annotations
+
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+import hashlib
+import io
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tarfile
+import time
+from typing import Any
+
+import numpy as np
+import torch
+
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(_REPO_ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT / "src"))
+
+from eigenrhythm.device import amp_device_type, is_tpu_device, is_xla_device, resolve_torch_device, tpu_sync, xla_sync
+from eigenrhythm.encoder_v1.frontend import CHUNK_SAMPLES, SAMPLE_RATE, StereoMultiResFrontend
+from eigenrhythm.encoder_v3 import EncoderV3ChunkAggNet, EncoderV3Config
+
+HF_REPO = "hisamiii/eigenrhythm-cache"
+TAR_PREFIXES = (
+    "wave3_pack/audio_shards",
+    "wave3_vocal_boost/audio_shards",
+    "wave4_expansion/audio_shards",
+)
+
+
+def sha256_file(path: Path, chunk: int = 8 * 1024 * 1024) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        while True:
+            b = f.read(chunk)
+            if not b:
+                break
+            h.update(b)
+    return h.hexdigest()
+
+
+def decode_stereo_24k(raw_bytes: bytes, *, max_s: float = 30.0) -> np.ndarray:
+    """Decode audio bytes to `(2, T)` float32 stereo at 24 kHz (capped to `max_s`)."""
+    max_samples = int(round(max_s * SAMPLE_RATE))
+    try:
+        import soundfile as sf
+
+        wav, sr = sf.read(io.BytesIO(raw_bytes), dtype="float32", always_2d=True)
+        if wav.shape[1] == 1:
+            wav = np.repeat(wav, 2, axis=1)
+        elif wav.shape[1] > 2:
+            wav = wav[:, :2]
+        if sr != SAMPLE_RATE:
+            raise ValueError(f"resample needed: {sr} != {SAMPLE_RATE}")
+        wav = wav[:max_samples].T  # (2, T)
+        return np.ascontiguousarray(wav, dtype=np.float32)
+    except Exception:
+        cmd = [
+            "ffmpeg",
+            "-nostdin",
+            "-v",
+            "error",
+            "-i",
+            "pipe:0",
+            "-f",
+            "f32le",
+            "-ac",
+            "2",
+            "-ar",
+            str(SAMPLE_RATE),
+            "-t",
+            f"{max_s:.2f}",
+            "pipe:1",
+        ]
+        proc = subprocess.run(cmd, input=raw_bytes, capture_output=True, check=False)
+        if proc.returncode != 0 or not proc.stdout:
+            return np.zeros((2, CHUNK_SAMPLES), dtype=np.float32)
+        arr = np.frombuffer(proc.stdout, dtype=np.float32)
+        n = (arr.size // 2) * 2
+        if n == 0:
+            return np.zeros((2, CHUNK_SAMPLES), dtype=np.float32)
+        wav = arr[:n].reshape(-1, 2)[:max_samples].T
+        return np.ascontiguousarray(wav, dtype=np.float32)
+
+
+def slice_two_windows(wav: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Slice `(2, T)` 24 kHz waveform into `(2, 2, CHUNK_SAMPLES)` + `(2,)` bool mask."""
+    T = int(wav.shape[1])
+    out = np.zeros((2, 2, CHUNK_SAMPLES), dtype=np.float32)
+    mask = np.zeros((2,), dtype=bool)
+    n0 = min(T, CHUNK_SAMPLES)
+    if n0 > 0:
+        out[0, :, :n0] = wav[:, :n0]
+        mask[0] = True
+    # Second 15s window if track is >= 18s (at least 3s of real second-half audio)
+    if T >= int(18.0 * SAMPLE_RATE):
+        s1 = min(T - CHUNK_SAMPLES, CHUNK_SAMPLES) if T >= CHUNK_SAMPLES else 0
+        s1 = max(CHUNK_SAMPLES, 0) if T >= 2 * CHUNK_SAMPLES else max(0, T - CHUNK_SAMPLES)
+        n1 = min(T - s1, CHUNK_SAMPLES)
+        if n1 > 0:
+            out[1, :, :n1] = wav[:, s1 : s1 + n1]
+            mask[1] = True
+    return out, mask
+
+
+def build_v3_init_ckpt(
+    ckpt_622b: Path,
+    out_path: Path,
+    *,
+    preset: str = "base",
+    pool_cf_temperature: float = 3.0,
+    seed: int = 42,
+) -> tuple[EncoderV3ChunkAggNet, dict[str, Any]]:
+    torch.manual_seed(int(seed))
+    if preset == "base":
+        enc_cfg = EncoderV3Config.from_622b_warmstart(
+            pool_cf_temperature=float(pool_cf_temperature),
+            grad_checkpoint=False,
+        )
+    else:
+        enc_cfg = EncoderV3Config.tiny(pool_cf_temperature=float(pool_cf_temperature))
+    encoder = EncoderV3ChunkAggNet(enc_cfg).eval()
+    ws_info: dict[str, Any] | None = None
+    if preset == "base":
+        ws_info = encoder.load_from_encoder_v2_622b(str(ckpt_622b))
+        if int(ws_info["loaded_tensors"]) < 450:
+            raise RuntimeError(f"Expected ~460 loaded tensors from #622b, got {ws_info}")
+    payload = {
+        "encoder_state": encoder.state_dict(),
+        "encoder_cfg": enc_cfg.to_dict(),
+        "warmstart_info": ws_info,
+        "source_622b": str(ckpt_622b),
+        "seed": int(seed),
+    }
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = out_path.with_suffix(out_path.suffix + ".tmp")
+    torch.save(payload, tmp)
+    tmp.replace(out_path)
+    return encoder, ws_info or {}
+
+
+def run_extraction(args: argparse.Namespace) -> dict[str, Any]:
+    t0 = time.monotonic()
+    out_root = Path(args.out_dir)
+    win_dir = out_root / "v3_windows"
+    asp_dir = out_root / "v3_aspects"
+    win_dir.mkdir(parents=True, exist_ok=True)
+    asp_dir.mkdir(parents=True, exist_ok=True)
+
+    v3_init_path = out_root / "v3_init_from_622b.pt"
+    encoder, ws_info = build_v3_init_ckpt(
+        Path(args.ckpt_622b),
+        v3_init_path,
+        preset=args.preset,
+        pool_cf_temperature=args.pool_cf_temperature,
+        seed=args.seed,
+    )
+    print(f"[extract_731] saved {v3_init_path} ws_info={ws_info}", flush=True)
+
+    # Step-0 unit-norm fidelity gate: verify v_taste_direct preserves #622b cf_emb[:256] (cos >= 0.995)
+    step0_td_cos = 1.0
+    if args.preset == "base" and not args.synthetic_smoke:
+        with torch.no_grad():
+            g_probe = torch.Generator().manual_seed(int(args.seed) + 731)
+            p_wf = torch.randn((4, 2, 240, 1440), generator=g_probe, dtype=torch.float32) * 0.1
+            p_wa = torch.randn((4, 2, 1440, 4), generator=g_probe, dtype=torch.float32) * 0.1
+            p_wm = torch.ones((4, 2), dtype=torch.bool)
+            p_out = encoder.forward_windows(p_wf, p_wa, p_wm, include_cf=True)
+            v_td = torch.nn.functional.normalize(p_out["aspects"][:, 7, :].float(), dim=-1)
+            cf_ref = torch.nn.functional.normalize(p_out["cf_emb"].float()[:, : encoder.cfg.d_aspect], dim=-1)
+            step0_td_cos = float((v_td * cf_ref).sum(dim=-1).mean().item())
+        print(f"[extract_731] step0_taste_direct_cos(#622b, v3_init)={step0_td_cos:.6f}", flush=True)
+        if not np.isfinite(step0_td_cos) or step0_td_cos < 0.995:
+            raise RuntimeError(
+                f"FAIL-CLOSED: step-0 v_taste_direct cosine {step0_td_cos:.6f} < 0.995 (EncoderV3 unit-norm regression!)"
+            )
+
+    dev = resolve_torch_device(args.device)
+    is_xla = is_xla_device(dev)
+    is_tpu = is_tpu_device(dev)
+    amp_dev = amp_device_type(dev)
+    use_bf16 = dev.type != "cpu"
+    print(f"[extract_731] device={dev} is_xla={is_xla} use_bf16={use_bf16}", flush=True)
+
+    encoder = encoder.to(dev).eval()
+    frontend = StereoMultiResFrontend().eval()  # CPU fp32 (fast STFT/mel/CQT, avoids XLA complex STFT issues)
+
+    if args.synthetic_smoke:
+        n_catalog = 64
+        unique_ids = np.arange(0, 32, dtype=np.int64)
+        n_mega = int(unique_ids.size)
+        item_to_slot = np.full((n_catalog,), -1, dtype=np.int32)
+        item_to_slot[unique_ids] = np.arange(n_mega, dtype=np.int32)
+        np.save(win_dir / "item_to_slot.npy", item_to_slot)
+
+        wf_mm = np.lib.format.open_memmap(win_dir / "window_feats.npy", mode="w+", dtype=np.float16, shape=(n_mega, 2, 240, 1440))
+        wa_mm = np.lib.format.open_memmap(win_dir / "window_aux.npy", mode="w+", dtype=np.float16, shape=(n_mega, 2, 1440, 4))
+        wm_mm = np.lib.format.open_memmap(win_dir / "window_mask.npy", mode="w+", dtype=bool, shape=(n_mega, 2))
+        asp_mm = np.lib.format.open_memmap(asp_dir / "aspects.npy", mode="w+", dtype=np.float16, shape=(n_catalog, 8, encoder.cfg.d_aspect))
+        arc_mm = np.lib.format.open_memmap(asp_dir / "arc_tokens.npy", mode="w+", dtype=np.float16, shape=(n_catalog, 4, encoder.cfg.d_aspect))
+        dyn_mm = np.lib.format.open_memmap(asp_dir / "dynamics_16.npy", mode="w+", dtype=np.float16, shape=(n_catalog, 16))
+        asp_mm[:] = 0
+        arc_mm[:] = 0
+        dyn_mm[:] = 0
+
+        rng = np.random.default_rng(args.seed)
+        bsz = max(1, int(args.batch_size))
+        for s0 in range(0, n_mega, bsz):
+            s1 = min(s0 + bsz, n_mega)
+            n = s1 - s0
+            wavs = torch.from_numpy((rng.standard_normal((n * 2, 2, CHUNK_SAMPLES)) * 0.1).astype(np.float32))
+            with torch.no_grad():
+                f_out, a_out = frontend(wavs)
+            f_np = f_out.reshape(n, 2, 240, 1440).numpy()
+            a_np = a_out.reshape(n, 2, 1440, 4).numpy()
+            m_np = np.ones((n, 2), dtype=bool)
+            wf_mm[s0:s1] = f_np.astype(np.float16)
+            wa_mm[s0:s1] = a_np.astype(np.float16)
+            wm_mm[s0:s1] = m_np
+
+            wf_t = torch.from_numpy(f_np).to(dev)
+            wa_t = torch.from_numpy(a_np).to(dev)
+            wm_t = torch.from_numpy(m_np).to(dev)
+            with torch.no_grad():
+                out = encoder.forward_windows(wf_t, wa_t, wm_t, include_cf=True)
+            ids = unique_ids[s0:s1]
+            asp_mm[ids] = out["aspects"].float().cpu().numpy().astype(np.float16)
+            arc_mm[ids] = out["arc_tokens"].float().cpu().numpy().astype(np.float16)
+            dyn_mm[ids] = out["dynamics_16"].float().cpu().numpy().astype(np.float16)
+        for mm in (wf_mm, wa_mm, wm_mm, asp_mm, arc_mm, dyn_mm):
+            mm.flush()
+        assert np.isfinite(asp_mm[unique_ids]).all()
+        assert np.isfinite(wf_mm[:]).all()
+        return {
+            "status": "synthetic_smoke_ok",
+            "n_mega": n_mega,
+            "v3_init_ckpt": str(v3_init_path),
+            "win_dir": str(win_dir),
+            "asp_dir": str(asp_dir),
+            "elapsed_s": round(time.monotonic() - t0, 2),
+        }
+
+    # Real mode: load 141k track_ids + mega unique item_idx
+    manifest = json.loads(Path(args.catalog_manifest).read_text(encoding="utf-8"))
+    track_ids: list[str] = [str(x) for x in manifest["track_ids"]]
+    n_catalog = len(track_ids)
+
+    item_idx_arr = np.load(Path(args.mega_shard_dir) / "item_idx.npy", mmap_mode="r")
+    unique_ids = np.unique(item_idx_arr).astype(np.int64)
+    n_mega = int(unique_ids.size)
+    print(f"[extract_731] catalog={n_catalog} mega_unique_items={n_mega}", flush=True)
+
+    stem_to_item: dict[str, int] = {}
+    item_to_slot = np.full((n_catalog,), -1, dtype=np.int32)
+    for slot, iid in enumerate(unique_ids.tolist()):
+        item_to_slot[iid] = slot
+        stem_to_item[track_ids[iid]] = iid
+    np.save(win_dir / "item_to_slot.npy", item_to_slot)
+
+    # Preallocate memmaps
+    wf_mm = np.lib.format.open_memmap(win_dir / "window_feats.npy", mode="w+", dtype=np.float16, shape=(n_mega, 2, 240, 1440))
+    wa_mm = np.lib.format.open_memmap(win_dir / "window_aux.npy", mode="w+", dtype=np.float16, shape=(n_mega, 2, 1440, 4))
+    wm_mm = np.lib.format.open_memmap(win_dir / "window_mask.npy", mode="w+", dtype=bool, shape=(n_mega, 2))
+    asp_mm = np.lib.format.open_memmap(asp_dir / "aspects.npy", mode="w+", dtype=np.float16, shape=(n_catalog, 8, encoder.cfg.d_aspect))
+    arc_mm = np.lib.format.open_memmap(asp_dir / "arc_tokens.npy", mode="w+", dtype=np.float16, shape=(n_catalog, 4, encoder.cfg.d_aspect))
+    dyn_mm = np.lib.format.open_memmap(asp_dir / "dynamics_16.npy", mode="w+", dtype=np.float16, shape=(n_catalog, 16))
+    asp_mm[:] = 0
+    arc_mm[:] = 0
+    dyn_mm[:] = 0
+
+    from huggingface_hub import HfApi, hf_hub_download
+
+    api = HfApi()
+    all_files = api.list_repo_files(args.hf_repo, repo_type="dataset")
+    tar_files = sorted(
+        f for f in all_files if f.endswith(".tar") and any(f.startswith(p + "/") for p in TAR_PREFIXES)
+    )
+    if args.max_tars > 0:
+        tar_files = tar_files[: int(args.max_tars)]
+    print(f"[extract_731] streaming {len(tar_files)} HF audio tars from {args.hf_repo}", flush=True)
+
+    bsz = max(1, int(args.batch_size))
+    # Static-shape host buffers for zero-recompilation XLA forward
+    wf_buf = np.zeros((bsz, 2, 240, 1440), dtype=np.float32)
+    wa_buf = np.zeros((bsz, 2, 1440, 4), dtype=np.float32)
+    wm_buf = np.zeros((bsz, 2), dtype=bool)
+    pending_iids: list[int] = []
+    seen_slots = np.zeros((n_mega,), dtype=bool)
+    nonfinite_count = 0
+    t_last_log = time.monotonic()
+
+    def flush_batch() -> None:
+        nonlocal nonfinite_count
+        n = len(pending_iids)
+        if n == 0:
+            return
+        if n < bsz:
+            wf_buf[n:] = wf_buf[n - 1]
+            wa_buf[n:] = wa_buf[n - 1]
+            wm_buf[n:] = wm_buf[n - 1]
+
+        wf_t = torch.from_numpy(wf_buf).to(dev)
+        wa_t = torch.from_numpy(wa_buf).to(dev)
+        wm_t = torch.from_numpy(wm_buf).to(dev)
+        if use_bf16:
+            wf_t = wf_t.to(dtype=torch.bfloat16)
+            wa_t = wa_t.to(dtype=torch.bfloat16)
+        ctx = torch.amp.autocast(device_type=amp_dev, dtype=torch.bfloat16) if use_bf16 else torch.no_grad()
+        with torch.no_grad(), ctx:
+            out = encoder.forward_windows(wf_t, wa_t, wm_t, include_cf=True)
+        if is_xla:
+            xla_sync(wait=True)
+        elif is_tpu:
+            tpu_sync(wait=True)
+        asp_np = out["aspects"][:n].float().cpu().numpy()
+        arc_np = out["arc_tokens"][:n].float().cpu().numpy()
+        dyn_np = out["dynamics_16"][:n].float().cpu().numpy()
+        if not (np.isfinite(asp_np).all() and np.isfinite(arc_np).all() and np.isfinite(dyn_np).all()):
+            nonfinite_count += 1
+            raise RuntimeError(f"Non-finite V3 output in batch starting iid={pending_iids[0]}")
+
+        for idx, iid in enumerate(pending_iids):
+            slot = int(item_to_slot[iid])
+            wf_mm[slot] = wf_buf[idx].astype(np.float16)
+            wa_mm[slot] = wa_buf[idx].astype(np.float16)
+            wm_mm[slot] = wm_buf[idx]
+            asp_mm[iid] = asp_np[idx].astype(np.float16)
+            arc_mm[iid] = arc_np[idx].astype(np.float16)
+            dyn_mm[iid] = dyn_np[idx].astype(np.float16)
+            seen_slots[slot] = True
+        pending_iids.clear()
+
+    tmp_tar_dir = out_root / "_tmp_tars"
+    tmp_tar_dir.mkdir(parents=True, exist_ok=True)
+    decode_pool = ThreadPoolExecutor(max_workers=max(2, int(args.decode_workers)))
+    dl_pool = ThreadPoolExecutor(max_workers=2)
+
+    def _dl_one(rel: str) -> Path:
+        local = hf_hub_download(
+            args.hf_repo,
+            rel,
+            repo_type="dataset",
+            local_dir=str(tmp_tar_dir),
+            local_dir_use_symlinks=False,
+        )
+        return Path(local)
+
+    # Prefetch next tar while processing current tar
+    next_fut = dl_pool.submit(_dl_one, tar_files[0]) if tar_files else None
+    try:
+        for ti, rel in enumerate(tar_files):
+            assert next_fut is not None
+            tar_path = next_fut.result()
+            next_fut = dl_pool.submit(_dl_one, tar_files[ti + 1]) if (ti + 1) < len(tar_files) else None
+
+            raw_items: list[tuple[int, bytes]] = []
+            with tarfile.open(tar_path, "r") as tf:
+                for mem in tf:
+                    if not mem.isfile():
+                        continue
+                    stem = Path(mem.name).stem
+                    iid = stem_to_item.get(stem)
+                    if iid is None:
+                        continue
+                    slot = int(item_to_slot[iid])
+                    if seen_slots[slot]:
+                        continue
+                    fh = tf.extractfile(mem)
+                    if fh is None:
+                        continue
+                    raw_items.append((iid, fh.read()))
+
+            # Delete tar immediately after reading needed bytes into RAM
+            try:
+                tar_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+            if raw_items:
+                decoded = list(decode_pool.map(lambda kv: (kv[0], slice_two_windows(decode_stereo_24k(kv[1]))), raw_items))
+                # Run CPU StereoMultiResFrontend in micro-chunks of 32 tracks (=64 15s windows)
+                fe_bs = 32
+                for k0 in range(0, len(decoded), fe_bs):
+                    chunk = decoded[k0 : k0 + fe_bs]
+                    wav_t = torch.from_numpy(np.concatenate([c[1][0] for c in chunk], axis=0))  # (2*m, 2, 360000)
+                    with torch.no_grad():
+                        f_t, a_t = frontend(wav_t)
+                    f_np = f_t.reshape(len(chunk), 2, 240, 1440).numpy()
+                    a_np = a_t.reshape(len(chunk), 2, 1440, 4).numpy()
+                    for j, (iid, (_w, wm)) in enumerate(chunk):
+                        pos = len(pending_iids)
+                        wf_buf[pos] = f_np[j]
+                        wa_buf[pos] = a_np[j]
+                        wm_buf[pos] = wm
+                        pending_iids.append(iid)
+                        if len(pending_iids) == bsz:
+                            flush_batch()
+
+            now = time.monotonic()
+            done_n = int(seen_slots.sum())
+            if (now - t_last_log) >= 30.0 or (ti + 1) == len(tar_files):
+                elapsed = max(1e-3, now - t0)
+                print(
+                    f"[extract_731] tar {ti + 1}/{len(tar_files)} done={done_n}/{n_mega} "
+                    f"({100.0 * done_n / max(1, n_mega):.1f}%) rate={done_n / elapsed:.1f} trk/s elapsed={elapsed:.1f}s",
+                    flush=True,
+                )
+                t_last_log = now
+
+        flush_batch()
+    finally:
+        decode_pool.shutdown(wait=False)
+        dl_pool.shutdown(wait=False)
+
+    for mm in (wf_mm, wa_mm, wm_mm, asp_mm, arc_mm, dyn_mm):
+        mm.flush()
+
+    covered = int(seen_slots.sum())
+    # Verify finite & nonzero on covered items
+    cov_ids = unique_ids[seen_slots]
+    asp_norms = np.linalg.norm(asp_mm[cov_ids].astype(np.float32), axis=-1) if cov_ids.size else np.zeros((0, 8))
+    summary = {
+        "status": "completed",
+        "v3_init_ckpt": str(v3_init_path),
+        "v3_init_sha256": sha256_file(v3_init_path),
+        "win_dir": str(win_dir),
+        "asp_dir": str(asp_dir),
+        "n_catalog": n_catalog,
+        "n_mega": n_mega,
+        "covered": covered,
+        "coverage_pct": round(100.0 * covered / max(1, n_mega), 4),
+        "nonfinite_batches": nonfinite_count,
+        "step0_taste_direct_cos": round(step0_td_cos, 6),
+        "aspect_norm_min": float(asp_norms.min()) if asp_norms.size else 0.0,
+        "aspect_norm_mean": float(asp_norms.mean()) if asp_norms.size else 0.0,
+        "elapsed_s": round(time.monotonic() - t0, 2),
+    }
+    (out_root / "extract_731_summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    print(json.dumps(summary, indent=2), flush=True)
+    if args.max_tars <= 0 and covered < n_mega:
+        raise RuntimeError(f"Incomplete coverage: {covered}/{n_mega}")
+    return summary
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Extract #731 V3 aspects + compact windows on V6E1 TPU")
+    ap.add_argument("--ckpt-622b", type=str, default="encoder_622b_best.pt")
+    ap.add_argument("--catalog-manifest", type=str, default="embeddings_622b/manifest.json")
+    ap.add_argument("--mega-shard-dir", type=str, default="wave0_mega_shards")
+    ap.add_argument("--out-dir", type=str, default="v3_stores")
+    ap.add_argument("--hf-repo", type=str, default=HF_REPO)
+    ap.add_argument("--preset", choices=("base", "tiny"), default="base")
+    ap.add_argument("--batch-size", type=int, default=64)
+    ap.add_argument("--decode-workers", type=int, default=8)
+    ap.add_argument("--pool-cf-temperature", type=float, default=3.0)
+    ap.add_argument("--device", type=str, default="auto")
+    ap.add_argument("--max-tars", type=int, default=0)
+    ap.add_argument("--synthetic-smoke", action="store_true")
+    ap.add_argument("--seed", type=int, default=42)
+    args = ap.parse_args()
+    run_extraction(args)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,1449 @@
+#!/usr/bin/env python3
+"""Apples-to-apples 100% audio-inductive zero-leakage offline eval for #731 V6E1 checkpoints.
+
+Evaluates `v3_init_from_622b.pt`, `phase1_hstu_best.pt`, and `phase2_joint_best.pt` on:
+  - `bench_p6` (full 1,000 users, cap2 + peak, unseen-artist cold-start)
+  - `ug1k` (full 1,000 users, unseen-artist cold-start, ultra_underground + indie_underground)
+
+Hard invariants:
+  - `final_test` is NEVER touched.
+  - 100% audio-inductive on unseen target items (ZERO CF / item-ID / artist-ID leakage).
+  - Eager ROCm only on local Flow Z13 (`gfx1151`, peak memory <= 18 GiB, no torch.compile).
+"""
+
+from __future__ import annotations
+
+import argparse
+import gc
+import json
+import math
+import os
+import resource
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(_REPO_ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT / "src"))
+
+from eigenrhythm.audio_hstu import (  # noqa: E402
+    AudioHSTUColBERT,
+    AudioHSTUConfig,
+    GradedEngagement,
+    SlowMemoryInput,
+    TrackV3Features,
+    compute_emb_norm_vs_playcount_corr,
+)
+from eigenrhythm.audio_hstu.config import (  # noqa: E402
+    ENGAGEMENT_TIER_EXPLORATORY,
+    ENGAGEMENT_TIER_PAD,
+    ENGAGEMENT_TIER_STICKY,
+)
+from eigenrhythm.bench.bench_1k_p6 import (  # noqa: E402
+    load_catalog_meta_and_genres,
+    sample_stratified_1k_users,
+)
+from eigenrhythm.bench.fast_eval import (  # noqa: E402
+    canonicalize_entity_artist_ids,
+    fast_rank_subset_artist_capped,
+    load_fast_pack,
+)
+from eigenrhythm.bench.phase6g import make_p6g_v3_config  # noqa: E402
+from eigenrhythm.bench.underground_1k.evaluate import (  # noqa: E402
+    extended_rank_metrics,
+    fast_roc_auc,
+    load_ug1k_corpus,
+)
+from eigenrhythm.bench.v2_inductive_eval import (  # noqa: E402
+    _make_pure_audio_rich_specs,
+    build_rich_encoder_views,
+    fit_whiten_allow_only,
+)
+from eigenrhythm.bench.v2_suite import (  # noqa: E402
+    _decode_chunk_to_stft,
+    load_sqlite_catalog_keys_and_chunks,
+)
+from eigenrhythm.encoder_v3 import (  # noqa: E402
+    ASPECT_NAMES_8,
+    EncoderV3ChunkAggNet,
+    EncoderV3Config,
+)
+from eigenrhythm.model.unified_v3 import (  # noqa: E402
+    EigenRhythmUnifiedV3,
+    UnifiedViewSpec,
+    combine_track_and_artist_coherence,
+)
+
+DEFAULT_CKPT_DIR = _REPO_ROOT / "outputs" / "v3_731_v6e1"
+DEFAULT_622B_P6_NPZ = (
+    _REPO_ROOT
+    / "outputs/step2_gradcache_cotrain_v2/eval_emb_cache/"
+    / "bench_p6_2a1c91dd4234073b6205b3a785364f1b359d42424e91a52b07bb1bb24181ea19.npz"
+)
+DEFAULT_622B_UG1K_NPZ = (
+    _REPO_ROOT
+    / "outputs/step2_gradcache_cotrain_v2/eval_emb_cache/"
+    / "ug1k_a47d218ceb68c33c79b1f71b3a3fa6c4a3f90f5cccbde6505c2f306839898bc8.npz"
+)
+
+
+def rss_gib() -> float:
+    return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / (1024.0 * 1024.0)
+
+
+def participation_ratio(x: np.ndarray) -> float:
+    arr = np.asarray(x, dtype=np.float64)
+    if arr.ndim != 2 or arr.shape[0] < 2:
+        return 0.0
+    xc = arr - arr.mean(axis=0, keepdims=True)
+    cov = (xc.T @ xc) / max(arr.shape[0] - 1, 1)
+    eig = np.maximum(np.linalg.eigvalsh(cov), 0.0)
+    s1 = float(eig.sum())
+    s2 = float(np.sum(eig * eig))
+    return float((s1 * s1) / max(s2, 1e-18))
+
+
+def assert_finite_array(arr: np.ndarray, name: str) -> None:
+    if not np.all(np.isfinite(arr)):
+        bad = int(np.sum(~np.isfinite(arr)))
+        raise ValueError(f"FAIL-CLOSED: non-finite values in {name} (count={bad}, shape={arr.shape})")
+
+
+def assert_zero_artist_leakage(
+    pool: np.ndarray,
+    seen_artists: set[int] | np.ndarray,
+    arts: np.ndarray,
+    *,
+    train_items: np.ndarray | set[int] | None = None,
+) -> None:
+    """Verify candidate pool has zero seen-artist overlap and zero train-item overlap."""
+    if pool.size == 0:
+        return
+    seen_arr = (
+        np.fromiter(seen_artists, dtype=np.int64, count=len(seen_artists))
+        if isinstance(seen_artists, set)
+        else np.asarray(seen_artists, dtype=np.int64)
+    )
+    pool_arts = arts[pool]
+    if np.any(np.isin(pool_arts, seen_arr)):
+        raise AssertionError("FAIL-CLOSED: seen artist leaked into unseen-artist candidate pool!")
+    if train_items is not None:
+        tr_arr = (
+            np.fromiter(train_items, dtype=np.int64, count=len(train_items))
+            if isinstance(train_items, set)
+            else np.asarray(train_items, dtype=np.int64)
+        )
+        if np.any(np.isin(pool, tr_arr)):
+            raise AssertionError("FAIL-CLOSED: train item leaked into candidate pool!")
+
+
+def load_v3_encoder(ckpt_path: Path, device: torch.device) -> EncoderV3ChunkAggNet:
+    ck = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+    cfg = EncoderV3Config.from_dict(ck["encoder_cfg"])
+    model = EncoderV3ChunkAggNet(cfg)
+    missing, unexpected = model.load_state_dict(ck["encoder_state"], strict=True)
+    if missing or unexpected:
+        raise RuntimeError(f"Unexpected state_dict mismatch loading {ckpt_path}: {missing}, {unexpected}")
+    model.to(device).eval()
+    return model
+
+
+def load_hstu_model(ckpt_path: Path, device: torch.device) -> tuple[AudioHSTUColBERT, dict[str, Any]]:
+    ck = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+    cfg = AudioHSTUConfig.from_dict(ck["hstu_cfg"])
+    model = AudioHSTUColBERT(cfg)
+    missing, unexpected = model.load_state_dict(ck["hstu_state"], strict=True)
+    if missing or unexpected:
+        raise RuntimeError(f"Unexpected hstu_state mismatch loading {ckpt_path}: {missing}, {unexpected}")
+    model.assert_no_item_id_tables()
+    model.to(device).eval()
+    return model, ck
+
+
+@torch.no_grad()
+def _forward_encoder_v3_full_for_eval(
+    encoder: EncoderV3ChunkAggNet,
+    wf: torch.Tensor,
+    wa: torch.Tensor,
+    wm: torch.Tensor,
+    *,
+    use_bf16: bool,
+) -> dict[str, torch.Tensor]:
+    """Run EncoderV3 on `(B, S, 240, T)` returning BOTH per-chunk `#622b` heads and song-level V3 outputs.
+
+    Also captures pre-L2Norm aspect norms (`pre_l2_aspect_norms`) for the arXiv:2611.03456 norm-growth diagnostic.
+    """
+    B, S, C, Tf = wf.shape
+    flat_f = wf.reshape(B * S, C, Tf)
+    flat_a = wa.reshape(B * S, *wa.shape[2:])
+
+    amp_ctx = (
+        torch.amp.autocast("cuda", dtype=torch.bfloat16)
+        if (use_bf16 and wf.device.type == "cuda")
+        else torch.amp.autocast("cpu", enabled=False)
+    )
+    with amp_ctx:
+        chunk_out = encoder.forward_chunk(flat_f, flat_a, include_cf=True, zero_taste_direct=False)
+        chunk_aspects = chunk_out["chunk_aspects"].reshape(B, S, encoder.cfg.n_aspects, encoder.cfg.d_aspect)
+        chunk_dyn = chunk_out["dynamics_16"].reshape(B, S, encoder.cfg.dynamics_dim)
+        agg = encoder.agg_net(
+            chunk_aspects,
+            chunk_dyn,
+            wm,
+            rel_pos=None,
+            duration_sec=None,
+            zero_taste_direct=False,
+        )
+
+    # Compute exact pre-L2Norm aspect norms after final_aspect_proj (arXiv:2611.03456 diagnostic)
+    w_norm = agg["window_weights"].float()  # (B, S)
+    base_aspects = (chunk_aspects.float() * w_norm[:, :, None, None]).sum(dim=1)  # (B, 8, Da)
+    # Apply final_aspect_proj to base_aspects to measure linear projection norm growth
+    proj_w = encoder.agg_net.final_aspect_proj.detach().float()  # (8, Da, Da)
+    proj_base = torch.einsum("mad,bmd->bma", proj_w, base_aspects)
+    pre_l2_norms = proj_base.norm(dim=-1)  # (B, 8)
+
+    # Per-chunk #622b heads in fp32 (re-normalized for unit-sphere heads outside autocast)
+    def _rs(t: torch.Tensor, norm: bool = False) -> torch.Tensor:
+        tf = t.float()
+        if norm:
+            tf = F.normalize(tf, dim=-1)
+        return tf.reshape(B, S, *tf.shape[1:])
+
+    sc = _rs(chunk_out["stream_compact"], norm=True)  # (B, S, 5, K, 256)
+    sa = chunk_out["stem_active"].float().reshape(B, S, *chunk_out["stem_active"].shape[1:])  # (B, S, K, 4)
+
+    stream_mix = F.normalize(sc[:, :, 0].mean(dim=2), dim=-1)  # (B, S, 256)
+    stream_stems = F.normalize(sc[:, :, 1:].mean(dim=3), dim=-1)  # (B, S, 4, 256)
+    stream_mix_k = sc[:, :, 0]  # (B, S, K, 256)
+    stream_stems_k_std = sc[:, :, 1:].std(dim=3, unbiased=False)  # (B, S, 4, 256)
+    stem_active = sa.mean(dim=2)  # (B, S, 4)
+
+    return {
+        # Song-level EncoderV3 outputs
+        "aspects": F.normalize(agg["aspects"].float(), dim=-1),
+        "arc_tokens": F.normalize(agg["arc_tokens"].float(), dim=-1),
+        "dynamics_16": agg["dynamics_16"].float(),
+        "window_weights": w_norm,
+        "pre_l2_aspect_norms": pre_l2_norms,
+        # Per-chunk #622b heads (exact build_rich_encoder_views schema)
+        "cf_emb": _rs(chunk_out["cf_emb"], norm=True),
+        "clap2_emb": _rs(chunk_out["clap2_emb"], norm=True),
+        "mulan_emb": _rs(chunk_out["mulan_emb"], norm=True),
+        "mert_emb": _rs(chunk_out["mert_emb"], norm=True),
+        "clap2_l_emb": _rs(chunk_out["clap2_l_emb"], norm=False),
+        "acoustic_mrl_emb": _rs(chunk_out["acoustic_mrl_emb"], norm=True),
+        "stream_mix": stream_mix,
+        "stream_stems": stream_stems,
+        "stream_mix_k": stream_mix_k,
+        "stream_stems_k_std": stream_stems_k_std,
+        "stem_active": stem_active,
+        "stem_active_k": sa,
+        "dynamics": _rs(chunk_out["dynamics_16"], norm=False),
+        "trajectory": _rs(chunk_out["trajectory"], norm=False),
+    }
+
+
+def extract_dual_v3_caches(
+    suite: str,
+    encoders: dict[str, EncoderV3ChunkAggNet],
+    out_paths: dict[str, Path],
+    *,
+    device: torch.device,
+    batch_tracks: int = 16,
+    num_workers: int = 3,
+) -> dict[str, Path]:
+    """Decode each suite's audio chunks ONCE and extract all needed EncoderV3 caches in one pass."""
+    needed = {name: p for name, p in out_paths.items() if not p.is_file()}
+    if not needed:
+        print(f"[extract:{suite}] all caches already exist, skipping extraction.", flush=True)
+        return out_paths
+
+    if suite == "bench_p6":
+        db_p = _REPO_ROOT / "data/bench_p6/corpus.sqlite"
+        ch_dir = _REPO_ROOT / "data/bench_p6/chunks"
+        pfx = "b"
+    else:
+        db_p = _REPO_ROOT / "data/bench_underground_1k/corpus.sqlite"
+        ch_dir = _REPO_ROOT / "data/bench_underground_1k/chunks"
+        pfx = "u"
+
+    keys, cpaths = load_sqlite_catalog_keys_and_chunks(db_p, ch_dir, prefix=pfx, n_chunks=3)
+    N = len(keys)
+    S = len(cpaths[0])
+    print(
+        f"[extract:{suite}] N={N} tracks x {S} chunks for models={list(needed.keys())} "
+        f"(bs={batch_tracks}, nw={num_workers}, dev={device})",
+        flush=True,
+    )
+
+    buffers: dict[str, dict[str, np.ndarray]] = {}
+    t0 = time.perf_counter()
+
+    def _decode_track(paths: list[Path]) -> tuple[np.ndarray, np.ndarray]:
+        fe_list, au_list = [], []
+        for cp in paths:
+            fe, au = _decode_chunk_to_stft(cp, short_pad_mode="tile", contiguous_energy_bands=False)
+            fe_list.append(fe)
+            au_list.append(au)
+        return np.stack(fe_list, axis=0), np.stack(au_list, axis=0)
+
+    def _decode_batch(i0: int, i1: int, pool: ThreadPoolExecutor) -> tuple[np.ndarray, np.ndarray]:
+        res = list(pool.map(_decode_track, cpaths[i0:i1]))
+        wf = np.stack([r[0] for r in res], axis=0)  # (B, S, 240, T)
+        wa = np.stack([r[1] for r in res], axis=0)  # (B, S, T, 4)
+        return wf, wa
+
+    use_bf16 = device.type == "cuda"
+    with ThreadPoolExecutor(max_workers=num_workers) as pool:
+        for i0 in range(0, N, batch_tracks):
+            i1 = min(i0 + batch_tracks, N)
+            B = i1 - i0
+            wf_np, wa_np = _decode_batch(i0, i1, pool)
+            wf_t = torch.from_numpy(wf_np).to(device=device, dtype=torch.float32)
+            wa_t = torch.from_numpy(wa_np).to(device=device, dtype=torch.float32)
+            wm_t = torch.ones((B, S), device=device, dtype=torch.bool)
+
+            for mname in needed:
+                out = _forward_encoder_v3_full_for_eval(
+                    encoders[mname], wf_t, wa_t, wm_t, use_bf16=use_bf16
+                )
+                if mname not in buffers:
+                    buffers[mname] = {"keys": np.asarray(keys)}
+                    for k, v in out.items():
+                        dt = np.float32 if k in ("pre_l2_aspect_norms", "window_weights") else np.float16
+                        buffers[mname][k] = np.empty((N, *v.shape[1:]), dtype=dt)
+                for k, v in out.items():
+                    arr = v.detach().cpu().numpy()
+                    assert_finite_array(arr, f"{suite}.{mname}.{k}[{i0}:{i1}]")
+                    buffers[mname][k][i0:i1] = arr.astype(buffers[mname][k].dtype, copy=False)
+
+            if (i1 == N) or ((i0 // batch_tracks) % 100 == 0):
+                dt_s = time.perf_counter() - t0
+                rate = i1 / max(dt_s, 1e-6)
+                print(
+                    f"  [extract:{suite}] {i1}/{N} ({100.0 * i1 / N:.1f}%) "
+                    f"rate={rate:.1f} trk/s elapsed={dt_s:.1f}s rss={rss_gib():.2f} GiB",
+                    flush=True,
+                )
+
+    for mname, out_p in needed.items():
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        tmp = out_p.with_name(f".tmp_{os.getpid()}_{out_p.name}")
+        np.savez(tmp, **buffers[mname])
+        os.replace(tmp, out_p)
+        print(f"[extract:{suite}] saved {out_p} ({out_p.stat().st_size / 1e6:.1f} MB)", flush=True)
+
+    del buffers
+    gc.collect()
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
+    return out_paths
+
+
+def eval_scores_bench_p6(
+    scores: np.ndarray,
+    eval_users: list[dict[str, Any]],
+    arts: np.ndarray,
+    *,
+    long_tail_mask: np.ndarray | None = None,
+    verify_leakage: bool = True,
+) -> dict[str, Any]:
+    """Compute exact apples-to-apples bench_p6 metrics (cap2 + peak: ndcg@20, recall@50, roc_auc, cov@20, head/tail)."""
+    assert_finite_array(scores, "bench_p6.scores")
+    N = int(arts.shape[0])
+    nd_c2, r50_c2, auc_c2 = [], [], []
+    nd_pk, r50_pk = [], []
+    nd_tail, nd_head = [], []
+    cov_c2_set: set[int] = set()
+    cov_pk_set: set[int] = set()
+
+    for i, u in enumerate(eval_users):
+        seen = np.fromiter(u["c_seen_artists"], dtype=np.int64, count=len(u["c_seen_artists"]))
+        pool = np.where(~np.isin(arts, seen))[0]
+        if verify_leakage and i < 16:
+            assert_zero_artist_leakage(pool, seen, arts, train_items=u["c_train_items"][0])
+
+        sc_u = scores[i]
+        tgts = u["c_test_tracks"]
+        top_c2 = fast_rank_subset_artist_capped(sc_u, pool, arts, top_k=50, max_per_artist=2)
+        m_c2 = extended_rank_metrics(top_c2, tgts)
+        nd_c2.append(float(m_c2["ndcg@20"]))
+        r50_c2.append(float(m_c2["recall@50"]))
+        cov_c2_set.update(int(x) for x in top_c2[:20])
+
+        top_pk = fast_rank_subset_artist_capped(sc_u, pool, arts, top_k=50, max_per_artist=None)
+        m_pk = extended_rank_metrics(top_pk, tgts)
+        nd_pk.append(float(m_pk["ndcg@20"]))
+        r50_pk.append(float(m_pk["recall@50"]))
+        cov_pk_set.update(int(x) for x in top_pk[:20])
+
+        pool_sc = sc_u[pool]
+        pos_mask = np.isin(pool, np.fromiter(tgts, dtype=np.int64, count=len(tgts)))
+        auc_c2.append(float(fast_roc_auc(pool_sc, pos_mask)))
+
+        if long_tail_mask is not None:
+            tg_tail = {t for t in tgts if bool(long_tail_mask[t])}
+            tg_head = {t for t in tgts if not bool(long_tail_mask[t])}
+            if tg_tail:
+                nd_tail.append(float(extended_rank_metrics(top_c2, tg_tail)["ndcg@20"]))
+            if tg_head:
+                nd_head.append(float(extended_rank_metrics(top_c2, tg_head)["ndcg@20"]))
+
+    out: dict[str, Any] = {
+        "cap2_ndcg@20": round(float(np.mean(nd_c2)), 5),
+        "cap2_recall@50": round(float(np.mean(r50_c2)), 5),
+        "cap2_cov@20_pct": round(100.0 * len(cov_c2_set) / float(N), 3),
+        "peak_ndcg@20": round(float(np.mean(nd_pk)), 5),
+        "peak_recall@50": round(float(np.mean(r50_pk)), 5),
+        "peak_cov@20_pct": round(100.0 * len(cov_pk_set) / float(N), 3),
+        "cold_roc_auc": round(float(np.mean(auc_c2)), 5),
+    }
+    if long_tail_mask is not None:
+        out["cap2_tail_ndcg@20"] = round(float(np.mean(nd_tail)), 5) if nd_tail else 0.0
+        out["cap2_head_ndcg@20"] = round(float(np.mean(nd_head)), 5) if nd_head else 0.0
+    return out
+
+
+def eval_scores_ug1k(
+    scores: np.ndarray,
+    corpus: dict[str, Any],
+    arts: np.ndarray,
+    *,
+    verify_leakage: bool = True,
+) -> dict[str, Any]:
+    """Compute exact apples-to-apples ug1k metrics (cold, uug subpool + fullpool, indie, cov@20, roc_auc)."""
+    assert_finite_array(scores, "ug1k.scores")
+    c_splits = corpus["c_splits"]
+    is_ultra = np.asarray(corpus["is_ultra_ug"], dtype=bool)
+    ext_plays = np.asarray(corpus["ext_track_plays"], dtype=np.float64)
+    N = int(arts.shape[0])
+
+    nd_all, r50_all, auc_all = [], [], []
+    nd_uug_full, nd_uug_sub, auc_uug = [], [], []
+    nd_indie_sub, auc_indie = [], []
+    cov20_set: set[int] = set()
+    rec_top20_plays: list[float] = []
+
+    for i, sp in enumerate(c_splits):
+        seen = np.fromiter(sp.seen_artists, dtype=np.int64, count=len(sp.seen_artists))
+        pool = np.where(~np.isin(arts, seen))[0]
+        if verify_leakage and i < 16:
+            tr_ids = {int(t) for _, t in sp.train_events}
+            assert_zero_artist_leakage(pool, seen, arts, train_items=tr_ids)
+
+        sc_u = scores[i]
+        tgts = sp.test_tracks
+        top = fast_rank_subset_artist_capped(sc_u, pool, arts, top_k=50, max_per_artist=None)
+        m = extended_rank_metrics(top, tgts)
+        nd_all.append(float(m["ndcg@20"]))
+        r50_all.append(float(m["recall@50"]))
+        cov20_set.update(int(x) for x in top[:20])
+        rec_top20_plays.append(float(np.mean(ext_plays[top[:20]])))
+
+        pool_sc = sc_u[pool]
+        pos_mask = np.isin(pool, np.fromiter(tgts, dtype=np.int64, count=len(tgts)))
+        auc_all.append(float(fast_roc_auc(pool_sc, pos_mask)))
+
+        tg_u = {t for t in tgts if bool(is_ultra[t])}
+        if tg_u:
+            nd_uug_full.append(float(extended_rank_metrics(top, tg_u)["ndcg@20"]))
+            pool_u = pool[is_ultra[pool]]
+            top_u = fast_rank_subset_artist_capped(sc_u, pool_u, arts, top_k=50, max_per_artist=None)
+            nd_uug_sub.append(float(extended_rank_metrics(top_u, tg_u)["ndcg@20"]))
+            pos_u = np.isin(pool_u, np.fromiter(tg_u, dtype=np.int64, count=len(tg_u)))
+            auc_uug.append(float(fast_roc_auc(sc_u[pool_u], pos_u)))
+
+        tg_in = {t for t in tgts if not bool(is_ultra[t])}
+        if tg_in:
+            pool_in = pool[~is_ultra[pool]]
+            top_in = fast_rank_subset_artist_capped(sc_u, pool_in, arts, top_k=50, max_per_artist=None)
+            nd_indie_sub.append(float(extended_rank_metrics(top_in, tg_in)["ndcg@20"]))
+            pos_in = np.isin(pool_in, np.fromiter(tg_in, dtype=np.int64, count=len(tg_in)))
+            auc_indie.append(float(fast_roc_auc(sc_u[pool_in], pos_in)))
+
+    return {
+        "cold_ndcg@20": round(float(np.mean(nd_all)), 5),
+        "cold_recall@50": round(float(np.mean(r50_all)), 5),
+        "cold_roc_auc": round(float(np.mean(auc_all)), 5),
+        "cov@20_pct": round(100.0 * len(cov20_set) / float(N), 3),
+        "uug_ndcg@20_subpool": round(float(np.mean(nd_uug_sub)), 5) if nd_uug_sub else 0.0,
+        "uug_ndcg@20_fullpool": round(float(np.mean(nd_uug_full)), 5) if nd_uug_full else 0.0,
+        "uug_roc_auc": round(float(np.mean(auc_uug)), 5) if auc_uug else 0.0,
+        "indie_ndcg@20_subpool": round(float(np.mean(nd_indie_sub)), 5) if nd_indie_sub else 0.0,
+        "indie_roc_auc": round(float(np.mean(auc_indie)), 5) if auc_indie else 0.0,
+        "rec_top20_mean_ext_plays": round(float(np.mean(rec_top20_plays)), 2),
+        "catalog_mean_ext_plays": round(float(np.mean(ext_plays)), 2),
+        "catalog_median_ext_plays": round(float(np.median(ext_plays)), 2),
+    }
+
+
+def _score_pure_audio_unified_v3(
+    specs: list[UnifiedViewSpec],
+    c_items: list[tuple[np.ndarray, np.ndarray]],
+    arts: np.ndarray,
+) -> np.ndarray:
+    cfg = make_p6g_v3_config(rec_boost=0.0, artist_coherence_beta=0.35, artist_coherence_tau=2.0)
+    u = EigenRhythmUnifiedV3(specs, cfg, device="cpu")
+    s_tr, s_ar = u.score_components(c_items, arts, compute_artist_coherence=True)
+    return combine_track_and_artist_coherence(
+        s_tr, s_ar, arts, beta=0.35, tau=2.0, variance_preserve=True
+    ).astype(np.float32)
+
+
+def _compute_csls_r_cpu(x: np.ndarray, k: int = 5) -> np.ndarray:
+    """Exact top-k CSLS hubness on unit-norm rows `(N, D)` in float32 chunks."""
+    xf = np.asarray(x, dtype=np.float32)
+    n = xf.shape[0]
+    r = np.zeros((n,), dtype=np.float32)
+    bs = 1024
+    for i0 in range(0, n, bs):
+        i1 = min(i0 + bs, n)
+        sim = xf[i0:i1] @ xf.T  # (B, N)
+        rows = np.arange(i1 - i0)
+        sim[rows, np.arange(i0, i1)] = -1e9
+        topk = np.partition(sim, -k, axis=1)[:, -k:]
+        r[i0:i1] = topk.mean(axis=1)
+    return r
+
+
+def eval_pure_audio_encoder_npz(
+    emb_npz: Path,
+    suite: str,
+    *,
+    c_items: list[tuple[np.ndarray, np.ndarray]],
+    arts: np.ndarray,
+    mix_db: np.ndarray,
+    eval_users: list[dict[str, Any]] | None = None,
+    corpus: dict[str, Any] | None = None,
+    long_tail_mask: np.ndarray | None = None,
+    seed: int = 7,
+) -> dict[str, Any]:
+    """Evaluate `#622b`-protocol pure-audio 5-head (raw + P0-1 whitening) and V3 8-aspect pure-audio ridge/CSLS."""
+    out: dict[str, Any] = {}
+
+    def _eval_sc(sc: np.ndarray) -> dict[str, Any]:
+        if suite == "bench_p6":
+            assert eval_users is not None
+            return eval_scores_bench_p6(sc, eval_users, arts, long_tail_mask=long_tail_mask)
+        assert corpus is not None
+        return eval_scores_ug1k(sc, corpus, arts)
+
+    # 1. Exact #622b 5-head protocol under P0-1 whitening (`build_rich_encoder_views` uses P0-1 by default on master)
+    views_p01, _, whiteners = build_rich_encoder_views(
+        emb_npz, raw_loudness=mix_db, include_cf_enc=True, use_trajectory=True, device="cpu", seed=seed
+    )
+    specs_5h_p01 = _make_pure_audio_rich_specs(views_p01, clap2_l_weight=0.10)
+    sc_5h_p01 = _score_pure_audio_unified_v3(specs_5h_p01, c_items, arts)
+    out["5head_p01"] = _eval_sc(sc_5h_p01)
+    out["5head_p01_pr"] = {
+        h: round(participation_ratio(views_p01[h]), 2)
+        for h in ("mu_s", "clap2_s", "mert_s", "clap2_l_s", "cf_enc_s")
+        if h in views_p01
+    }
+    del views_p01, whiteners, sc_5h_p01
+
+    # 2. Raw (unwhitened) 5-head pure audio (chunk-averaged + L2-normalized)
+    with np.load(emb_npz, allow_pickle=False) as z:
+        def _mean_l2(key: str) -> np.ndarray:
+            arr = np.asarray(z[key], dtype=np.float32)
+            if arr.ndim == 3:
+                arr = arr.mean(axis=1)
+            nrm = np.linalg.norm(arr, axis=-1, keepdims=True)
+            return (arr / np.maximum(nrm, 1e-8)).astype(np.float32)
+
+        raw_heads = {
+            "mu_s": _mean_l2("mulan_emb"),
+            "clap2_s": _mean_l2("clap2_emb"),
+            "mert_s": _mean_l2("mert_emb"),
+            "clap2_l_s": _mean_l2("clap2_l_emb"),
+        }
+        has_v3_aspects = "aspects" in z.files
+        v3_aspects = np.asarray(z["aspects"], dtype=np.float32) if has_v3_aspects else None
+
+    raw_specs = [
+        UnifiedViewSpec(h, emb, _compute_csls_r_cpu(emb, k=5), w_ridge=0.88, w_csls=0.12, ridge_lam=10.0, ridge_bg=3.0)
+        for h, emb in raw_heads.items()
+    ]
+    sc_raw = _score_pure_audio_unified_v3(raw_specs, c_items, arts)
+    out["4head_raw_unwhitened"] = _eval_sc(sc_raw)
+    del sc_raw, raw_heads, raw_specs
+
+    # 3. Direct EncoderV3 aspects (if present): raw & P0-1 whitened, all-8 and 0%-CF acoustic-7
+    if v3_aspects is not None:
+        for tag, asp_slice in (("v3_aspects_8", slice(0, 8)), ("v3_aspects_7_0cf", slice(0, 7))):
+            specs_raw_v3: list[UnifiedViewSpec] = []
+            specs_p01_v3: list[UnifiedViewSpec] = []
+            for a_idx in range(asp_slice.start, asp_slice.stop):
+                a_vec = v3_aspects[:, a_idx, :]
+                a_vec = a_vec / np.maximum(np.linalg.norm(a_vec, axis=-1, keepdims=True), 1e-8)
+                specs_raw_v3.append(
+                    UnifiedViewSpec(
+                        f"a{a_idx}", a_vec, _compute_csls_r_cpu(a_vec, k=5),
+                        w_ridge=0.88, w_csls=0.12, ridge_lam=10.0, ridge_bg=3.0,
+                    )
+                )
+                a_w, _ = fit_whiten_allow_only(a_vec, k=min(256, a_vec.shape[1]), eps_ratio=0.02, power=0.5, seed=seed)
+                specs_p01_v3.append(
+                    UnifiedViewSpec(
+                        f"a{a_idx}_w", a_w, _compute_csls_r_cpu(a_w, k=5),
+                        w_ridge=0.88, w_csls=0.12, ridge_lam=10.0, ridge_bg=3.0,
+                    )
+                )
+            out[f"{tag}_raw_ridge"] = _eval_sc(_score_pure_audio_unified_v3(specs_raw_v3, c_items, arts))
+            out[f"{tag}_p01_ridge"] = _eval_sc(_score_pure_audio_unified_v3(specs_p01_v3, c_items, arts))
+
+    gc.collect()
+    return out
+
+
+def zca_whiten_aspects_preserve_frame(
+    aspects: np.ndarray,
+    *,
+    eps_ratio: float = 0.02,
+    power: float = 0.5,
+) -> np.ndarray:
+    """ZCA whitening per aspect (`V @ diag((eig + lam)^-p) @ V^T`), preserving the coordinate frame of HSTU queries."""
+    N, M, D = aspects.shape
+    out = np.empty((N, M, D), dtype=np.float32)
+    for a in range(M):
+        x = np.asarray(aspects[:, a, :], dtype=np.float64)
+        mu = x.mean(axis=0, keepdims=True)
+        xc = x - mu
+        cov = (xc.T @ xc) / max(N - 1, 1)
+        eigvals, eigvecs = np.linalg.eigh(cov)
+        eigvals = np.maximum(eigvals, 0.0)
+        lam = max(float(eps_ratio) * float(eigvals.mean()), 1e-7)
+        inv_scale = np.power(eigvals + lam, -float(power))
+        zca = (eigvecs * inv_scale[None, :]) @ eigvecs.T
+        xw = (xc @ zca).astype(np.float32)
+        nrm = np.linalg.norm(xw, axis=-1, keepdims=True)
+        out[:, a, :] = xw / np.maximum(nrm, 1e-8)
+    return out
+
+
+def build_hstu_user_batches_ug1k(
+    c_splits: list[Any],
+    *,
+    l_fast: int = 256,
+    l_slow: int = 256,
+) -> dict[str, np.ndarray]:
+    """Build strictly causal `GradedEngagement` and `SlowMemoryInput` arrays for ug1k users."""
+    U = len(c_splits)
+    h_idx = np.zeros((U, l_fast), dtype=np.int64)
+    h_mask = np.zeros((U, l_fast), dtype=bool)
+    h_tier = np.full((U, l_fast), ENGAGEMENT_TIER_PAD, dtype=np.int64)
+    h_dt = np.zeros((U, l_fast), dtype=np.float32)
+    h_sess = np.zeros((U, l_fast), dtype=np.int64)
+    h_plays = np.zeros((U, l_fast), dtype=np.float32)
+    h_comp = np.ones((U, l_fast), dtype=np.float32)
+
+    s_idx = np.zeros((U, l_slow), dtype=np.int64)
+    s_plays = np.zeros((U, l_slow), dtype=np.float32)
+    s_sticky = np.zeros((U, l_slow), dtype=np.float32)
+    s_mask = np.zeros((U, l_slow), dtype=bool)
+
+    for u_i, sp in enumerate(c_splits):
+        ev = sp.train_events  # chronologically sorted [(ts, track_idx), ...]
+        if not ev:
+            continue
+        # Track cumulative causal play counts over full train history
+        cum_counts: dict[int, int] = {}
+        ev_plays = np.empty(len(ev), dtype=np.float32)
+        for j, (_, tid) in enumerate(ev):
+            t_int = int(tid)
+            c = cum_counts.get(t_int, 0) + 1
+            cum_counts[t_int] = c
+            ev_plays[j] = float(c)
+
+        # Fast window: most recent l_fast events
+        start = max(0, len(ev) - l_fast)
+        ev_f = ev[start:]
+        pl_f = ev_plays[start:]
+        sess = 0
+        prev_ts = int(ev_f[0][0])
+        for j, (ts, tid) in enumerate(ev_f):
+            dt = max(0, int(ts) - prev_ts) if j > 0 else 0
+            if j > 0 and dt >= 1800:
+                sess += 1
+            prev_ts = int(ts)
+            h_idx[u_i, j] = int(tid)
+            h_mask[u_i, j] = True
+            h_dt[u_i, j] = float(dt)
+            h_sess[u_i, j] = sess
+            h_plays[u_i, j] = pl_f[j]
+            h_tier[u_i, j] = ENGAGEMENT_TIER_STICKY if pl_f[j] >= 3.0 else ENGAGEMENT_TIER_EXPLORATORY
+
+        # Slow memory: top-l_slow unique tracks by play count
+        items_sorted = sorted(cum_counts.items(), key=lambda kv: (-kv[1], kv[0]))[:l_slow]
+        for j, (tid, cnt) in enumerate(items_sorted):
+            s_idx[u_i, j] = int(tid)
+            s_plays[u_i, j] = float(cnt)
+            s_sticky[u_i, j] = 1.0 if cnt >= 3 else 0.0
+            s_mask[u_i, j] = True
+
+    return {
+        "h_idx": h_idx,
+        "h_mask": h_mask,
+        "h_tier": h_tier,
+        "h_dt": h_dt,
+        "h_sess": h_sess,
+        "h_plays": h_plays,
+        "h_comp": h_comp,
+        "s_idx": s_idx,
+        "s_plays": s_plays,
+        "s_sticky": s_sticky,
+        "s_mask": s_mask,
+    }
+
+
+def build_hstu_user_batches_bench_p6(
+    eval_users: list[dict[str, Any]],
+    *,
+    l_fast: int = 256,
+    l_slow: int = 256,
+) -> dict[str, np.ndarray]:
+    """Build deterministic `GradedEngagement` and `SlowMemoryInput` arrays for bench_p6 bag-of-tracks users."""
+    U = len(eval_users)
+    h_idx = np.zeros((U, l_fast), dtype=np.int64)
+    h_mask = np.zeros((U, l_fast), dtype=bool)
+    h_tier = np.full((U, l_fast), ENGAGEMENT_TIER_PAD, dtype=np.int64)
+    h_dt = np.zeros((U, l_fast), dtype=np.float32)
+    h_sess = np.zeros((U, l_fast), dtype=np.int64)
+    h_plays = np.zeros((U, l_fast), dtype=np.float32)
+    h_comp = np.ones((U, l_fast), dtype=np.float32)
+
+    s_idx = np.zeros((U, l_slow), dtype=np.int64)
+    s_plays = np.zeros((U, l_slow), dtype=np.float32)
+    s_sticky = np.zeros((U, l_slow), dtype=np.float32)
+    s_mask = np.zeros((U, l_slow), dtype=bool)
+
+    for u_i, u in enumerate(eval_users):
+        t_ids = np.asarray(u["c_train_items"][0], dtype=np.int64)
+        t_cnts = np.asarray(u["c_train_counts"], dtype=np.float32)
+        if t_ids.size == 0:
+            continue
+        # Order ascending by play count (highest-affinity sticky tracks most recent)
+        order = np.lexsort((t_ids, t_cnts))
+        t_ids_ord = t_ids[order]
+        t_cnts_ord = t_cnts[order]
+
+        # Fast window: most recent (highest affinity) l_fast tracks
+        t_f = t_ids_ord[-l_fast:]
+        c_f = t_cnts_ord[-l_fast:]
+        nf = int(t_f.size)
+        h_idx[u_i, :nf] = t_f
+        h_mask[u_i, :nf] = True
+        h_dt[u_i, 1:nf] = 240.0
+        h_sess[u_i, :nf] = np.arange(nf, dtype=np.int64) // 8
+        h_plays[u_i, :nf] = c_f
+        h_tier[u_i, :nf] = np.where(c_f >= 3.0, ENGAGEMENT_TIER_STICKY, ENGAGEMENT_TIER_EXPLORATORY)
+
+        # Slow memory: top-l_slow tracks by play count
+        t_s = t_ids_ord[::-1][:l_slow]
+        c_s = t_cnts_ord[::-1][:l_slow]
+        ns = int(t_s.size)
+        s_idx[u_i, :ns] = t_s
+        s_plays[u_i, :ns] = c_s
+        s_sticky[u_i, :ns] = (c_s >= 3.0).astype(np.float32)
+        s_mask[u_i, :ns] = True
+
+    return {
+        "h_idx": h_idx,
+        "h_mask": h_mask,
+        "h_tier": h_tier,
+        "h_dt": h_dt,
+        "h_sess": h_sess,
+        "h_plays": h_plays,
+        "h_comp": h_comp,
+        "s_idx": s_idx,
+        "s_plays": s_plays,
+        "s_sticky": s_sticky,
+        "s_mask": s_mask,
+    }
+
+
+@torch.no_grad()
+def score_hstu_catalog(
+    hstu: AudioHSTUColBERT,
+    cat_aspects: np.ndarray,
+    cat_arc: np.ndarray,
+    cat_dyn: np.ndarray,
+    user_batches: dict[str, np.ndarray],
+    *,
+    device: torch.device,
+    user_bs: int = 32,
+    cand_chunk: int = 4096,
+    pure_audio_only: bool = False,
+) -> dict[str, Any]:
+    """Score all users against the full catalog with AudioHSTU-ColBERT (raw MaxSim + top5_csls + per-aspect).
+
+    Returns:
+      - `scores_raw`: `(U, N)` float32 raw MaxSim logits (`apply_csls=False`)
+      - `scores_csls`: `(U, N)` float32 post-hoc `top5_csls` logits (`apply_csls=True`, checkpoint `csls_alpha`)
+      - `g_u`: `(U, 8)` float32 learned per-user aspect gates
+      - `aspect_scores_mean_std`: per-aspect MaxSim contribution stats
+      - `per_aspect_solo_scores`: `(8, U, N)` optional? No, computed via compact callback/mean to save RAM!
+        Instead we return `q_pos` `(U, K_u, 8, Da)` and `c_asp_proj` `(N, 8, Da)`? Better: compute `r_top5` once!
+    """
+    N = int(cat_aspects.shape[0])
+    U = int(user_batches["h_idx"].shape[0])
+
+    cat_asp_t = torch.from_numpy(np.asarray(cat_aspects, dtype=np.float32)).to(device)
+    cat_arc_t = torch.from_numpy(np.asarray(cat_arc, dtype=np.float32)).to(device)
+    cat_dyn_t = torch.from_numpy(np.asarray(cat_dyn, dtype=np.float32)).to(device)
+    cat_feat = TrackV3Features(aspects=cat_asp_t, arc_tokens=cat_arc_t, dynamics_16=cat_dyn_t)
+
+    # Precompute exact catalog top5_csls hubness on projected candidate aspects
+    c_asp_proj = hstu.project_item_aspects(cat_asp_t, pure_audio_only=pure_audio_only).float()
+    # Chunked exact top-5 CSLS on GPU to keep peak VRAM low (<1.5 GiB for N=17,303)
+    M, Da = c_asp_proj.shape[1], c_asp_proj.shape[2]
+    c_flat = F.normalize(c_asp_proj.reshape(N, M * Da), dim=-1)
+    r_top5_cat = torch.zeros((N,), device=device, dtype=torch.float32)
+    csls_k = int(hstu.cfg.csls_k)
+    for c0 in range(0, N, 2048):
+        c1 = min(c0 + 2048, N)
+        sim_cc = c_flat[c0:c1] @ c_flat.T  # (B_c, N)
+        rows = torch.arange(c1 - c0, device=device)
+        sim_cc[rows, torch.arange(c0, c1, device=device)] = float("-inf")
+        r_top5_cat[c0:c1] = torch.topk(sim_cc, k=csls_k, dim=-1, largest=True).values.mean(dim=-1)
+
+    scores_raw = np.empty((U, N), dtype=np.float32)
+    scores_csls = np.empty((U, N), dtype=np.float32)
+    g_u_all = np.empty((U, M), dtype=np.float32)
+    q_pos_all = np.empty((U, int(hstu.cfg.n_pos_prototypes), M, Da), dtype=np.float16)
+
+    for u0 in range(0, U, user_bs):
+        u1 = min(u0 + user_bs, U)
+        h_idx = torch.from_numpy(user_batches["h_idx"][u0:u1]).to(device=device, dtype=torch.long)
+        h_mask = torch.from_numpy(user_batches["h_mask"][u0:u1]).to(device=device, dtype=torch.bool)
+        eng = GradedEngagement(
+            tier=torch.from_numpy(user_batches["h_tier"][u0:u1]).to(device=device, dtype=torch.long),
+            delta_prev_sec=torch.from_numpy(user_batches["h_dt"][u0:u1]).to(device=device, dtype=torch.float32),
+            session_id=torch.from_numpy(user_batches["h_sess"][u0:u1]).to(device=device, dtype=torch.long),
+            play_count=torch.from_numpy(user_batches["h_plays"][u0:u1]).to(device=device, dtype=torch.float32),
+            completion_ratio=torch.from_numpy(user_batches["h_comp"][u0:u1]).to(device=device, dtype=torch.float32),
+            is_skip_proxy=None,
+        )
+        hist_audio = cat_feat.gather_leading(h_idx)
+
+        s_idx = torch.from_numpy(user_batches["s_idx"][u0:u1]).to(device=device, dtype=torch.long)
+        s_mask = torch.from_numpy(user_batches["s_mask"][u0:u1]).to(device=device, dtype=torch.bool)
+        slow_mem = SlowMemoryInput(
+            aspects=cat_feat.gather_leading(s_idx).aspects,
+            play_count=torch.from_numpy(user_batches["s_plays"][u0:u1]).to(device=device, dtype=torch.float32),
+            sticky_flag=torch.from_numpy(user_batches["s_sticky"][u0:u1]).to(device=device, dtype=torch.float32),
+            valid_mask=s_mask,
+        )
+
+        user_state = hstu.encode_user_state(
+            hist_audio,
+            eng,
+            h_mask,
+            slow_memory=slow_mem,
+            pure_audio_only=pure_audio_only,
+        )
+        g_u_all[u0:u1] = user_state["g_u"].float().cpu().numpy()
+        q_pos_all[u0:u1] = user_state["q_pos"].float().cpu().numpy().astype(np.float16)
+
+        for c0 in range(0, N, cand_chunk):
+            c1 = min(c0 + cand_chunk, N)
+            cand_sub = TrackV3Features(
+                aspects=cat_asp_t[c0:c1],
+                arc_tokens=cat_arc_t[c0:c1],
+                dynamics_16=cat_dyn_t[c0:c1],
+            )
+            out_raw = hstu.score_candidates(
+                user_state,
+                cand_sub,
+                cand_r_top5=r_top5_cat[c0:c1],
+                apply_csls=False,
+                pure_audio_only=pure_audio_only,
+            )
+            out_csls = hstu.score_candidates(
+                user_state,
+                cand_sub,
+                cand_r_top5=r_top5_cat[c0:c1],
+                apply_csls=True,
+                pure_audio_only=pure_audio_only,
+            )
+            scores_raw[u0:u1, c0:c1] = out_raw["logits"].float().cpu().numpy()
+            scores_csls[u0:u1, c0:c1] = out_csls["logits"].float().cpu().numpy()
+
+    assert_finite_array(scores_raw, "hstu.scores_raw")
+    assert_finite_array(scores_csls, "hstu.scores_csls")
+
+    c_asp_proj_np = c_asp_proj.cpu().numpy()
+    del cat_asp_t, cat_arc_t, cat_dyn_t, cat_feat, c_asp_proj, c_flat, r_top5_cat
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
+
+    return {
+        "scores_raw": scores_raw,
+        "scores_csls": scores_csls,
+        "g_u": g_u_all,
+        "q_pos": q_pos_all,
+        "c_asp_proj": c_asp_proj_np,
+    }
+
+
+def compute_hstu_collapse_geometry(
+    scores_raw: np.ndarray,
+    q_pos: np.ndarray,
+    g_u: np.ndarray,
+    c_asp_proj: np.ndarray,
+    *,
+    n_probe_users: int = 128,
+) -> dict[str, Any]:
+    """Compute exact cross-user score correlation, query prototype collapse, and aspect-gate health."""
+    u_n = min(int(n_probe_users), int(scores_raw.shape[0]))
+    sc = np.asarray(scores_raw[:u_n], dtype=np.float64)
+    sc_z = (sc - sc.mean(axis=1, keepdims=True)) / np.maximum(sc.std(axis=1, keepdims=True), 1e-8)
+    corr_m = (sc_z @ sc_z.T) / float(max(1, sc.shape[1]))
+    off_u = ~np.eye(u_n, dtype=bool)
+    xuser_score_corr = float(corr_m[off_u].mean()) if u_n > 1 else 0.0
+
+    qp = np.asarray(q_pos[:u_n], dtype=np.float32)  # (U, K, 8, Da)
+    K_u = int(qp.shape[1])
+    M = int(qp.shape[2])
+    if K_u > 1:
+        gp = np.einsum("ukad,ulad->uakl", qp, qp)
+        off_k = ~np.eye(K_u, dtype=bool)
+        within_cos = float(gp[:, :, off_k].mean())
+    else:
+        within_cos = 0.0
+
+    qm = qp.mean(axis=1)  # (U, 8, Da)
+    qm /= np.maximum(np.linalg.norm(qm, axis=-1, keepdims=True), 1e-8)
+    xuser_q_per_asp = []
+    for a in range(M):
+        gm = qm[:, a, :] @ qm[:, a, :].T
+        xuser_q_per_asp.append(round(float(gm[off_u].mean()) if u_n > 1 else 0.0, 4))
+
+    gu = np.asarray(g_u, dtype=np.float64)
+    g_eff = float(np.mean(1.0 / np.maximum(np.sum(gu * gu, axis=-1), 1e-8)))
+    g_mean = gu.mean(axis=0)
+    g_min = float(np.min(g_mean))
+
+    n_s = min(2048, int(c_asp_proj.shape[0]))
+    cp = np.asarray(c_asp_proj[:n_s], dtype=np.float32)
+    off_s = ~np.eye(n_s, dtype=bool)
+    asp_cos = []
+    for a in range(M):
+        gm = cp[:, a, :] @ cp[:, a, :].T
+        asp_cos.append(round(float(gm[off_s].mean()), 4))
+
+    return {
+        "n_probe_users": u_n,
+        "cross_user_score_corr": round(xuser_score_corr, 4),
+        "within_user_proto_cos": round(within_cos, 4),
+        "cross_user_qmean_cos_per_aspect": xuser_q_per_asp,
+        "cross_user_qmean_cos_mean": round(float(np.mean(xuser_q_per_asp)), 4),
+        "g_u_eff": round(g_eff, 3),
+        "g_u_min": round(g_min, 4),
+        "g_u_mean_per_aspect": [round(float(x), 4) for x in g_mean],
+        "aspect_mean_pairwise_cos_per_aspect": asp_cos,
+        "aspect_mean_pairwise_cos_max": round(float(max(asp_cos)), 4),
+    }
+
+
+def compute_aspect_diagnostics(
+    c_asp_proj: np.ndarray,
+    g_u: np.ndarray,
+    q_pos: np.ndarray,
+    *,
+    suite: str,
+    arts: np.ndarray,
+    eval_users: list[dict[str, Any]] | None = None,
+    corpus: dict[str, Any] | None = None,
+    maxsim_temp: float = 0.089,
+    device: torch.device = torch.device("cpu"),
+) -> dict[str, Any]:
+    """Compute per-aspect PR, pairwise cosine, cross-aspect correlation, g_u stats, and solo-aspect ndcg@20."""
+    N, M, D = c_asp_proj.shape
+    U = g_u.shape[0]
+    rng = np.random.default_rng(42)
+    sub_idx = rng.choice(N, size=min(2048, N), replace=False)
+
+    per_aspect: dict[str, Any] = {}
+    mean_vecs = np.zeros((M, D), dtype=np.float64)
+    for a in range(M):
+        name = ASPECT_NAMES_8[a] if a < len(ASPECT_NAMES_8) else f"aspect_{a}"
+        xa = np.asarray(c_asp_proj[:, a, :], dtype=np.float32)
+        xa_n = xa / np.maximum(np.linalg.norm(xa, axis=-1, keepdims=True), 1e-8)
+        pr = participation_ratio(xa_n)
+        xsub = xa_n[sub_idx]
+        sim = xsub @ xsub.T
+        np.fill_diagonal(sim, np.nan)
+        mean_cos = float(np.nanmean(sim))
+        std_cos = float(np.nanstd(sim))
+        var_sum = float(np.var(xa_n, axis=0).sum())
+        mean_vecs[a] = xa_n.mean(axis=0)
+
+        # Solo-aspect MaxSim retrieval score
+        q_a = torch.from_numpy(q_pos[:, :, a, :].astype(np.float32)).to(device)  # (U, K, D)
+        c_a = torch.from_numpy(xa_n).to(device)  # (N, D)
+        sc_a = np.empty((U, N), dtype=np.float32)
+        for u0 in range(0, U, 64):
+            u1 = min(u0 + 64, U)
+            sim_pm = torch.einsum("bkd,nd->bnk", q_a[u0:u1], c_a)  # (B, N, K)
+            if maxsim_temp > 0.0:
+                s_bn = float(maxsim_temp) * torch.logsumexp(sim_pm / float(maxsim_temp), dim=-1)
+            else:
+                s_bn = sim_pm.max(dim=-1).values
+            sc_a[u0:u1] = s_bn.cpu().numpy()
+
+        if suite == "bench_p6":
+            assert eval_users is not None
+            solo_m = eval_scores_bench_p6(sc_a, eval_users, arts, verify_leakage=False)
+            solo_headliner = solo_m["cap2_ndcg@20"]
+            solo_auc = solo_m["cold_roc_auc"]
+        else:
+            assert corpus is not None
+            solo_m = eval_scores_ug1k(sc_a, corpus, arts, verify_leakage=False)
+            solo_headliner = solo_m["cold_ndcg@20"]
+            solo_auc = solo_m["cold_roc_auc"]
+
+        per_aspect[name] = {
+            "index": a,
+            "g_u_mean": round(float(g_u[:, a].mean()), 5),
+            "g_u_std": round(float(g_u[:, a].std()), 5),
+            "g_u_min": round(float(g_u[:, a].min()), 5),
+            "g_u_max": round(float(g_u[:, a].max()), 5),
+            "pr": round(pr, 2),
+            "mean_pairwise_cos": round(mean_cos, 4),
+            "std_pairwise_cos": round(std_cos, 4),
+            "total_var": round(var_sum, 4),
+            "solo_ndcg@20": solo_headliner,
+            "solo_roc_auc": solo_auc,
+        }
+
+    # Cross-aspect similarity across tracks (mean |cos(v_{i,a}, v_{i,b})|)
+    x_sub_all = c_asp_proj[sub_idx].astype(np.float32)
+    x_sub_all = x_sub_all / np.maximum(np.linalg.norm(x_sub_all, axis=-1, keepdims=True), 1e-8)
+    cross_cos = np.einsum("nad,nbd->nab", x_sub_all, x_sub_all)  # (S, M, M)
+    cross_abs_mean = np.abs(cross_cos).mean(axis=0)
+    off_mask = ~np.eye(M, dtype=bool)
+    g_entropy = -np.sum(g_u * np.log(np.clip(g_u, 1e-8, 1.0)), axis=-1)
+
+    return {
+        "per_aspect": per_aspect,
+        "g_u_entropy_mean": round(float(g_entropy.mean()), 4),
+        "g_u_entropy_max_log8": round(math.log(M), 4),
+        "g_u_effective_aspects": round(float(np.exp(g_entropy.mean())), 3),
+        "cross_aspect_offdiag_abs_cos_mean": round(float(cross_abs_mean[off_mask].mean()), 4),
+        "cross_aspect_offdiag_abs_cos_max": round(float(cross_abs_mean[off_mask].max()), 4),
+    }
+
+
+def load_suite_context(suite: str, seed: int = 7) -> dict[str, Any]:
+    data_root = _REPO_ROOT / "data"
+    if suite == "bench_p6":
+        bdir = data_root / "bench_p6"
+        pack = load_fast_pack(bdir / "fast_pack_p6f.npz")
+        cat_meta, _, _ = load_catalog_meta_and_genres(bdir)
+        arts = canonicalize_entity_artist_ids(
+            np.asarray(pack.track_artist_id, dtype=np.int64),
+            artist_mbids=[m.get("artist_mbid") for m in cat_meta],
+            deezer_track_ids=[m.get("deezer_track_id") for m in cat_meta],
+        )
+        held_r6_arr = np.asarray(pack.held_r6_indices, dtype=np.int64)
+        mix_db = pack.dynamics[:, 8].astype(np.float32)
+        eval_users, _, _ = sample_stratified_1k_users(
+            bdir / "external_lb_100k.npz", held_r6_arr, seed=2026, track_artist_id_override=arts
+        )
+        c_items = [u["c_train_items"] for u in eval_users]
+        # Track play counts from external_lb_100k (sum of t_cnt per track)
+        with np.load(bdir / "external_lb_100k.npz", allow_pickle=False) as zext:
+            t_idx = np.asarray(zext["t_idx"], dtype=np.int64)
+            t_cnt = np.asarray(zext["t_cnt"], dtype=np.float64)
+            play_counts = np.bincount(t_idx, weights=t_cnt, minlength=len(arts)).astype(np.float32)
+        med_plays = float(np.median(play_counts[play_counts > 0])) if np.any(play_counts > 0) else 1.0
+        long_tail_mask = play_counts <= med_plays
+        return {
+            "suite": "bench_p6",
+            "arts": arts,
+            "mix_db": mix_db,
+            "eval_users": eval_users,
+            "corpus": None,
+            "c_items": c_items,
+            "play_counts": play_counts,
+            "long_tail_mask": long_tail_mask,
+            "ref_622b_npz": DEFAULT_622B_P6_NPZ,
+        }
+
+    ug_dir = data_root / "bench_underground_1k"
+    corpus = load_ug1k_corpus(ug_dir, r6_seed=seed)
+    arts = np.asarray(corpus["track_artist_id"], dtype=np.int64)
+    dyn_raw = np.asarray(np.load(ug_dir / "embeddings_v2" / "dynamics.npy", mmap_mode="r"), dtype=np.float32).mean(axis=1)
+    mix_db = dyn_raw[:, 0] if dyn_raw.shape[-1] == 8 else dyn_raw[:, 8]
+    play_counts = np.asarray(corpus["ext_track_plays"], dtype=np.float32)
+    return {
+        "suite": "ug1k",
+        "arts": arts,
+        "mix_db": mix_db,
+        "eval_users": None,
+        "corpus": corpus,
+        "c_items": corpus["c_train_items"],
+        "play_counts": play_counts,
+        "long_tail_mask": np.asarray(corpus["is_ultra_ug"], dtype=bool),
+        "ref_622b_npz": DEFAULT_622B_UG1K_NPZ,
+    }
+
+
+def run_full_eval(args: argparse.Namespace) -> dict[str, Any]:
+    t_start = time.perf_counter()
+    ckpt_dir = Path(args.ckpt_dir)
+    cache_dir = ckpt_dir / "eval_cache"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+
+    device = torch.device(args.device)
+    if device.type == "cuda" and getattr(torch.version, "hip", None) is not None:
+        torch.backends.cudnn.enabled = False
+
+    v3_init_ckpt = ckpt_dir / "v3_init_from_622b.pt"
+    p1_ckpt = ckpt_dir / "phase1_hstu_best.pt"
+    p2_ckpt = ckpt_dir / "phase2_joint_best.pt"
+    for p in (v3_init_ckpt, p1_ckpt, p2_ckpt):
+        if not p.is_file():
+            raise FileNotFoundError(f"Missing required checkpoint: {p}")
+
+    # Step 1: Extract or load cached V3 embeddings for both suites
+    suites = ("bench_p6", "ug1k")
+    cache_paths: dict[str, dict[str, Path]] = {
+        s: {
+            "v3_init": cache_dir / f"v3_init_{s}.npz",
+            "phase2_joint": cache_dir / f"phase2_joint_{s}.npz",
+        }
+        for s in suites
+    }
+    need_any = any(not p.is_file() for s in suites for p in cache_paths[s].values())
+    if need_any:
+        encoders = {
+            "v3_init": load_v3_encoder(v3_init_ckpt, device),
+            "phase2_joint": load_v3_encoder(p2_ckpt, device),
+        }
+        for s in suites:
+            extract_dual_v3_caches(
+                s, encoders, cache_paths[s], device=device, batch_tracks=args.batch_tracks, num_workers=args.num_workers
+            )
+        del encoders
+        gc.collect()
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
+
+    # Load HSTU models
+    hstu_p1, ck_p1 = load_hstu_model(p1_ckpt, device)
+    hstu_p2, ck_p2 = load_hstu_model(p2_ckpt, device)
+
+    results: dict[str, Any] = {
+        "provenance": {
+            "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "device": str(device),
+            "torch_version": torch.__version__,
+            "hip_version": getattr(torch.version, "hip", None),
+            "final_test_touched": False,
+            "audio_inductive_zero_leakage": True,
+            "checkpoints": {
+                "v3_init": str(v3_init_ckpt),
+                "phase1_hstu": str(p1_ckpt),
+                "phase2_joint": str(p2_ckpt),
+            },
+            "phase1_step": int(ck_p1.get("step", -1)),
+            "phase2_step": int(ck_p2.get("step", -1)),
+            "phase1_csls_alpha": float(hstu_p1.csls_alpha.item()),
+            "phase2_csls_alpha": float(hstu_p2.csls_alpha.item()),
+            "phase1_maxsim_temp": float(hstu_p1.maxsim_temp_buf.item()),
+            "phase2_maxsim_temp": float(hstu_p2.maxsim_temp_buf.item()),
+            "phase1_logit_scale": float(hstu_p1.logit_scale.item()),
+            "phase2_logit_scale": float(hstu_p2.logit_scale.item()),
+        },
+        "suites": {},
+    }
+
+    for suite in suites:
+        t_s = time.perf_counter()
+        print(f"\n================ {suite.upper()} ================", flush=True)
+        ctx = load_suite_context(suite, seed=args.seed)
+        arts = ctx["arts"]
+        eval_users = ctx["eval_users"]
+        corpus = ctx["corpus"]
+        c_items = ctx["c_items"]
+        mix_db = ctx["mix_db"]
+        play_counts = ctx["play_counts"]
+        lt_mask = ctx["long_tail_mask"]
+
+        suite_res: dict[str, Any] = {
+            "pure_audio": {},
+            "hstu_colbert": {},
+            "diagnostics": {},
+        }
+
+        # --- A. Pure-Audio Encoder Eval: #622b ref (if present), v3_init_from_622b, phase2_joint ---
+        pa_targets: list[tuple[str, Path]] = [
+            ("v3_init_from_622b", cache_paths[suite]["v3_init"]),
+            ("phase2_joint_best", cache_paths[suite]["phase2_joint"]),
+        ]
+        if ctx["ref_622b_npz"].is_file():
+            pa_targets.insert(0, ("ref_622b_cached", ctx["ref_622b_npz"]))
+
+        for label, npz_p in pa_targets:
+            print(f"[{suite}] pure-audio eval: {label} ...", flush=True)
+            suite_res["pure_audio"][label] = eval_pure_audio_encoder_npz(
+                npz_p,
+                suite,
+                c_items=c_items,
+                arts=arts,
+                mix_db=mix_db,
+                eval_users=eval_users,
+                corpus=corpus,
+                long_tail_mask=lt_mask,
+                seed=args.seed,
+            )
+
+        # Sanity check: v3_init_from_622b pure-audio 5-head P0-1 matches ref_622b_cached closely
+        if "ref_622b_cached" in suite_res["pure_audio"]:
+            key_m = "cap2_ndcg@20" if suite == "bench_p6" else "cold_ndcg@20"
+            ref_v = suite_res["pure_audio"]["ref_622b_cached"]["5head_p01"][key_m]
+            v3i_v = suite_res["pure_audio"]["v3_init_from_622b"]["5head_p01"][key_m]
+            diff = abs(ref_v - v3i_v)
+            suite_res["sanity_v3_init_vs_622b"] = {
+                "metric": key_m,
+                "ref_622b": ref_v,
+                "v3_init": v3i_v,
+                "abs_diff": round(diff, 5),
+                "passed": bool(diff <= 0.005),
+            }
+            print(f"[{suite}] sanity v3_init vs 622b ({key_m}): {v3i_v:.5f} vs {ref_v:.5f} (diff={diff:.5f})", flush=True)
+
+        # --- B. End-to-End AudioHSTU-ColBERT Eval ---
+        user_batches = (
+            build_hstu_user_batches_bench_p6(eval_users, l_fast=256, l_slow=256)
+            if suite == "bench_p6"
+            else build_hstu_user_batches_ug1k(corpus["c_splits"], l_fast=256, l_slow=256)
+        )
+
+        def _eval_sc_hstu(sc: np.ndarray) -> dict[str, Any]:
+            if suite == "bench_p6":
+                return eval_scores_bench_p6(sc, eval_users, arts, long_tail_mask=lt_mask)
+            return eval_scores_ug1k(sc, corpus, arts)
+
+        for model_name, hstu_m, emb_p in (
+            ("phase1_hstu_best", hstu_p1, cache_paths[suite]["v3_init"]),
+            ("phase2_joint_best", hstu_p2, cache_paths[suite]["phase2_joint"]),
+        ):
+            print(f"[{suite}] AudioHSTU-ColBERT eval: {model_name} ...", flush=True)
+            with np.load(emb_p, allow_pickle=False) as z:
+                asp = np.asarray(z["aspects"], dtype=np.float32)
+                arc = np.asarray(z["arc_tokens"], dtype=np.float32)
+                dyn = np.asarray(z["dynamics_16"], dtype=np.float32)
+                pre_l2_norms = np.asarray(z["pre_l2_aspect_norms"], dtype=np.float32)
+
+            # 1. Standard 8-aspect AudioHSTU-ColBERT (raw MaxSim + post-hoc top5_csls)
+            sc_out = score_hstu_catalog(
+                hstu_m, asp, arc, dyn, user_batches, device=device, user_bs=32, cand_chunk=4096, pure_audio_only=False
+            )
+            m_res: dict[str, Any] = {
+                "raw_maxsim": _eval_sc_hstu(sc_out["scores_raw"]),
+                "top5_csls": _eval_sc_hstu(sc_out["scores_csls"]),
+            }
+
+            # 2. Pure-audio 0%-CF mode (`pure_audio_only=True`, zeros aspect 7 v_taste_direct)
+            sc_pa = score_hstu_catalog(
+                hstu_m, asp, arc, dyn, user_batches, device=device, user_bs=32, cand_chunk=4096, pure_audio_only=True
+            )
+            m_res["pure_audio_0cf_raw_maxsim"] = _eval_sc_hstu(sc_pa["scores_raw"])
+            m_res["pure_audio_0cf_top5_csls"] = _eval_sc_hstu(sc_pa["scores_csls"])
+            del sc_pa
+
+            # 3. Frame-preserving ZCA P0-1 whitening on aspects (`eps_ratio=0.02`, `power=0.5`)
+            asp_zca = zca_whiten_aspects_preserve_frame(asp, eps_ratio=0.02, power=0.5)
+            sc_zca = score_hstu_catalog(
+                hstu_m, asp_zca, arc, dyn, user_batches, device=device, user_bs=32, cand_chunk=4096, pure_audio_only=False
+            )
+            m_res["zca_p01_raw_maxsim"] = _eval_sc_hstu(sc_zca["scores_raw"])
+            m_res["zca_p01_top5_csls"] = _eval_sc_hstu(sc_zca["scores_csls"])
+            del sc_zca, asp_zca
+
+            suite_res["hstu_colbert"][model_name] = m_res
+
+            # --- C. Diagnostics: per-aspect utilization/variance + norm-vs-playcount ---
+            print(f"[{suite}] diagnostics: {model_name} ...", flush=True)
+            asp_diag = compute_aspect_diagnostics(
+                sc_out["c_asp_proj"],
+                sc_out["g_u"],
+                sc_out["q_pos"],
+                suite=suite,
+                arts=arts,
+                eval_users=eval_users,
+                corpus=corpus,
+                maxsim_temp=float(hstu_m.maxsim_temp_buf.item()),
+                device=device,
+            )
+
+            # Norm vs playcount (arXiv:2611.03456) on:
+            # (a) final L2-normalized aspects, (b) pre-L2Norm projected aspects (before final L2 norm)
+            pc_t = torch.from_numpy(play_counts)
+            norm_final = compute_emb_norm_vs_playcount_corr(
+                torch.from_numpy(sc_out["c_asp_proj"]), pc_t
+            )
+            # For pre-L2Norm, construct dummy vectors whose norms equal pre_l2_norms (N, 8, 1)
+            # and for phase1 also apply W_item_a before L2Norm to detect W_item_a norm growth!
+            if model_name == "phase1_hstu_best":
+                w_item = hstu_m.item_aspect_proj.detach().cpu().float()  # (8, D, D)
+                raw_proj = torch.einsum("mad,nmd->nma", w_item, torch.from_numpy(asp))
+                norm_pre_l2 = compute_emb_norm_vs_playcount_corr(raw_proj, pc_t)
+            else:
+                # EncoderV3 pre-L2Norm norms already captured in pre_l2_norms (N, 8)
+                norm_pre_l2 = compute_emb_norm_vs_playcount_corr(
+                    torch.from_numpy(pre_l2_norms).unsqueeze(-1), pc_t
+                )
+
+            collapse_geom = compute_hstu_collapse_geometry(
+                sc_out["scores_raw"], sc_out["q_pos"], sc_out["g_u"], sc_out["c_asp_proj"]
+            )
+            suite_res["diagnostics"][model_name] = {
+                "collapse_geometry": collapse_geom,
+                "aspect_utilization": asp_diag,
+                "emb_norm_vs_playcount_final_l2": norm_final,
+                "emb_norm_vs_playcount_pre_l2": norm_pre_l2,
+            }
+            del sc_out
+            gc.collect()
+
+        suite_res["elapsed_s"] = round(time.perf_counter() - t_s, 2)
+        results["suites"][suite] = suite_res
+        print(f"[{suite}] DONE in {suite_res['elapsed_s']}s | rss={rss_gib():.2f} GiB", flush=True)
+
+    results["total_elapsed_s"] = round(time.perf_counter() - t_start, 2)
+    results["rss_peak_gib"] = round(rss_gib(), 3)
+
+    out_json = ckpt_dir / "eval_731_metrics.json"
+    tmp = out_json.with_name(f".tmp_{os.getpid()}_{out_json.name}")
+    tmp.write_text(json.dumps(results, indent=2), encoding="utf-8")
+    os.replace(tmp, out_json)
+    print(f"\nWrote {out_json} (total={results['total_elapsed_s']}s, peak_rss={results['rss_peak_gib']:.2f} GiB)", flush=True)
+    return results
+
+
+def run_single_hstu_eval(args: argparse.Namespace) -> dict[str, Any]:
+    """Fast full 1,000-user zero-leakage eval of one Phase-1 AudioHSTU checkpoint on cached v3_init npz files."""
+    t_start = time.perf_counter()
+    hstu_ckpt = Path(args.single_hstu_ckpt)
+    cache_dir = Path(args.v3_cache_dir)
+    device = torch.device(args.device)
+    if device.type == "cuda" and getattr(torch.version, "hip", None) is not None:
+        torch.backends.cudnn.enabled = False
+
+    hstu_m, _ = load_hstu_model(hstu_ckpt, device)
+    out: dict[str, Any] = {
+        "hstu_ckpt": str(hstu_ckpt),
+        "v3_cache_dir": str(cache_dir),
+        "final_test_touched": False,
+        "suites": {},
+    }
+    for suite in ("bench_p6", "ug1k"):
+        ctx = load_suite_context(suite, seed=int(args.seed))
+        arts = ctx["arts"]
+        eval_users = ctx["eval_users"]
+        corpus = ctx["corpus"]
+        play_counts = ctx["play_counts"]
+        long_tail_mask = ctx["long_tail_mask"]
+
+        npz_p = cache_dir / f"v3_init_{suite}.npz"
+        with np.load(npz_p, allow_pickle=False) as z:
+            asp = np.asarray(z["aspects"], dtype=np.float32)
+            arc = np.asarray(z["arc_tokens"], dtype=np.float32)
+            dyn = np.asarray(z["dynamics_16"], dtype=np.float32)
+        if bool(getattr(args, "apply_p01_zca", False)):
+            asp = zca_whiten_aspects_preserve_frame(asp, eps_ratio=0.02, power=0.5)
+
+        ub = (
+            build_hstu_user_batches_bench_p6(eval_users, l_fast=256, l_slow=256)
+            if suite == "bench_p6"
+            else build_hstu_user_batches_ug1k(corpus["c_splits"], l_fast=256, l_slow=256)
+        )
+        sc_out = score_hstu_catalog(hstu_m, asp, arc, dyn, ub, device=device, pure_audio_only=False)
+        if suite == "bench_p6":
+            m_raw = eval_scores_bench_p6(sc_out["scores_raw"], eval_users, arts, long_tail_mask=long_tail_mask)
+            m_csls = eval_scores_bench_p6(sc_out["scores_csls"], eval_users, arts, long_tail_mask=long_tail_mask)
+        else:
+            m_raw = eval_scores_ug1k(sc_out["scores_raw"], corpus, arts)
+            m_csls = eval_scores_ug1k(sc_out["scores_csls"], corpus, arts)
+
+        # Also compute apples-to-apples LOO unseen-artist coherence (beta=0.35, tau=2.0, variance_preserve=True)
+        # matching the exact #622b PA & v3_init ridge protocol in _score_pure_audio_unified_v3 (100% unseen artists!).
+        sc_raw_m = sc_out["scores_raw"]
+        uniq_a, inv_a, cnt_a = np.unique(arts, return_inverse=True, return_counts=True)
+        a_sum = np.zeros((sc_raw_m.shape[0], len(uniq_a)), dtype=np.float32)
+        np.add.at(a_sum.T, inv_a, sc_raw_m.T)
+        denom_a = np.maximum(cnt_a[inv_a] - 1, 1).astype(np.float32)[None, :]
+        s_ar = np.where((cnt_a[inv_a] > 1)[None, :], (a_sum[:, inv_a] - sc_raw_m) / denom_a, sc_raw_m)
+        sc_ac = combine_track_and_artist_coherence(sc_raw_m, s_ar, arts, beta=0.35, tau=2.0, variance_preserve=True)
+        m_ac = (
+            eval_scores_bench_p6(sc_ac, eval_users, arts, long_tail_mask=long_tail_mask)
+            if suite == "bench_p6"
+            else eval_scores_ug1k(sc_ac, corpus, arts)
+        )
+
+        cgeom = compute_hstu_collapse_geometry(
+            sc_out["scores_raw"], sc_out["q_pos"], sc_out["g_u"], sc_out["c_asp_proj"]
+        )
+        w_item = hstu_m.item_aspect_proj.detach().cpu().float()
+        raw_proj = torch.einsum("mad,nmd->nma", w_item, torch.from_numpy(asp))
+        norm_pre = compute_emb_norm_vs_playcount_corr(raw_proj, torch.from_numpy(play_counts))
+        out["suites"][suite] = {
+            "raw_maxsim": m_raw,
+            "top5_csls": m_csls,
+            "artist_coherence_035": m_ac,
+            "collapse_geometry": cgeom,
+            "emb_norm_vs_playcount_pre_l2": norm_pre,
+        }
+        print(
+            f"[{suite}] raw={m_raw} | csls_ndcg={m_csls.get('cold_ndcg@20', m_csls.get('cap2_ndcg@20'))} "
+            f"| art_coh_ndcg={m_ac.get('cold_ndcg@20', m_ac.get('cap2_ndcg@20'))} "
+            f"| xcorr={cgeom['cross_user_score_corr']} g_eff={cgeom['g_u_eff']} "
+            f"within_cos={cgeom['within_user_proto_cos']} pre_l2_pc_corr={norm_pre['corr_log_playcount']:.4f}",
+            flush=True,
+        )
+        del sc_out
+        gc.collect()
+
+    out["elapsed_s"] = round(time.perf_counter() - t_start, 2)
+    out["rss_peak_gib"] = round(rss_gib(), 3)
+    if args.out_json:
+        op = Path(args.out_json)
+        op.parent.mkdir(parents=True, exist_ok=True)
+        op.write_text(json.dumps(out, indent=2), encoding="utf-8")
+        print(f"Wrote {op}", flush=True)
+    return out
+
+
+def main() -> int:
+    p = argparse.ArgumentParser(description="Offline zero-leakage eval for #731 V6E1 checkpoints.")
+    p.add_argument("--ckpt-dir", default=str(DEFAULT_CKPT_DIR))
+    p.add_argument("--single-hstu-ckpt", default="", help="Optional single Phase-1 HSTU checkpoint to eval against cached v3_init npz")
+    p.add_argument("--v3-cache-dir", default=str(DEFAULT_CKPT_DIR / "eval_cache"))
+    p.add_argument("--apply-p01-zca", action="store_true", help="Apply unsupervised audio-only P0-1 ZCA to cached aspects")
+    p.add_argument("--out-json", default="")
+    p.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
+    p.add_argument("--batch-tracks", type=int, default=16)
+    p.add_argument("--num-workers", type=int, default=3)
+    p.add_argument("--seed", type=int, default=7)
+    args = p.parse_args()
+    if args.single_hstu_ckpt:
+        run_single_hstu_eval(args)
+    else:
+        run_full_eval(args)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

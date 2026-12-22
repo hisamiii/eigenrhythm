@@ -31,6 +31,11 @@ class AudioHSTULossConfig:
 
     infonce_weight: float = 1.0
     proto_balance_weight: float = 0.05  # P1: replaces redundant ListNet (cos=0.997 with InfoNCE)
+    xuser_unif_weight: float = 0.25     # #731 collapse fix: cross-user q_pos off-diag Gram uniformity
+    q_vicreg_weight: float = 0.0        # Optional VICReg full-rank cov+var guard on user query Q (prevents Wiener PR collapse)
+    hard_neg_weight: float = 0.0        # Optional top-K unshifted hard-negative InfoNCE (sharpens top-20 NDCG@20)
+    hard_neg_k: int = 16
+    gate_entropy_weight: float = 0.15   # #731 collapse fix: g_u population + per-user entropy guard
     listnet_weight: float = 0.0         # Deprecated/disabled by default (redundant with InfoNCE)
     oad_margin_weight: float = 0.18     # P0-6: Tier -1 handled strictly via soft negative margin (0.15-0.20)
     oad_margin: float = 0.50
@@ -40,6 +45,7 @@ class AudioHSTULossConfig:
     label_smoothing: float = 0.02
     proto_usage_temp: float = 0.10
     corrected_logq: bool = False  # arXiv:2507.09331 (RecSys 2025): exclude deterministic positive from Q
+    pop_prior_alpha: float = 0.0  # Causal popularity prior (Menon et al. / PDA): 1.0 => Bayes-optimal s*(u,i) = PMI(u,i)!
 
 
 @dataclass
@@ -50,6 +56,8 @@ class AudioHSTULossOutput:
     listnet: torch.Tensor
     oad_margin: torch.Tensor
     skip_veto: torch.Tensor
+    xuser_unif: torch.Tensor | None = None
+    gate_entropy: torch.Tensor | None = None
 
 
 class AudioHSTULoss(nn.Module):
@@ -69,6 +77,7 @@ class AudioHSTULoss(nn.Module):
         oad_neg_mask: torch.Tensor | None = None,
         skip_neg_mask: torch.Tensor | None = None,
         log_q_cand: torch.Tensor | None = None,
+        log_p_prior: torch.Tensor | None = None,
         q_pos: torch.Tensor | None = None,
         sim_pm: torch.Tensor | None = None,
         g_u: torch.Tensor | None = None,
@@ -99,9 +108,26 @@ class AudioHSTULoss(nn.Module):
         )
         pm = pos_mask.to(device=device, dtype=torch.bool) & cm
 
-        # Clamp logits symmetrically to prevent exp overflow and guarantee calibrated bpp
+        # Clamp raw model logits symmetrically to prevent exp overflow and guarantee calibrated bpp
         lim = float(self.cfg.logit_clamp)
         log_f = logits.float().clamp(-lim, lim)
+
+        # Optional causal popularity prior (Menon et al. ICLR 2021 / PDA):
+        # Adding alpha * log P_train(c) to training logits (dropped at inference!) makes the Bayes-optimal
+        # model logit equal to PMI(u, i) = log[P(i|u) / P_train(i)] when alpha=1.0, eliminating global
+        # popularity shortcuts on heavy-tailed graphs (gini=0.952) without altering inference!
+        cm_f = cm.float()
+        pop_alpha = float(self.cfg.pop_prior_alpha)
+        if log_p_prior is not None and pop_alpha > 0.0:
+            lp = torch.nan_to_num(log_p_prior.to(device=device, dtype=torch.float32), nan=0.0, posinf=0.0, neginf=-20.0)
+            if lp.ndim == 1:
+                lp = lp.unsqueeze(0).expand(B, C)
+            lp_mean = (lp * cm_f).sum(dim=-1, keepdim=True) / cm_f.sum(dim=-1, keepdim=True).clamp_min(1.0)
+            log_eff = log_f + pop_alpha * ((lp - lp_mean) * cm_f)
+            infonce_lim = max(lim, 60.0)
+        else:
+            log_eff = log_f
+            infonce_lim = lim
 
         # P1: Sampled-softmax log-Q popularity debiasing applied to InfoNCE logits only.
         # Default (`corrected_logq=False`): centered log-Q over valid candidates (existing behavior).
@@ -112,7 +138,6 @@ class AudioHSTULoss(nn.Module):
             lq = torch.nan_to_num(log_q_cand.to(device=device, dtype=torch.float32), nan=0.0, posinf=0.0, neginf=-20.0)
             if lq.ndim == 1:
                 lq = lq.unsqueeze(0).expand(B, C)
-            cm_f = cm.float()
             if self.cfg.corrected_logq:
                 neg_mask = cm & (~pm)
                 neg_f = neg_mask.float()
@@ -120,14 +145,14 @@ class AudioHSTULoss(nn.Module):
                 log_k_neg = torch.log(k_neg)
                 q_pos_mass = (torch.exp(lq.clamp(-40.0, 0.0)) * pm.float()).sum(dim=-1, keepdim=True).clamp(0.0, 1.0 - 1e-6)
                 log_one_minus_q_pos = torch.log1p(-q_pos_mass)
-                neg_log_infonce = (log_f - (lq - log_one_minus_q_pos) - log_k_neg).clamp(-lim, lim)
-                log_infonce = torch.where(pm, log_f, neg_log_infonce)
+                neg_log_infonce = (log_eff - (lq - log_one_minus_q_pos) - log_k_neg).clamp(-infonce_lim, infonce_lim)
+                log_infonce = torch.where(pm, log_eff.clamp(-infonce_lim, infonce_lim), neg_log_infonce)
             else:
                 lq_valid_mean = (lq * cm_f).sum(dim=-1, keepdim=True) / cm_f.sum(dim=-1, keepdim=True).clamp_min(1.0)
                 lq_centered = (lq - lq_valid_mean) * cm_f
-                log_infonce = (log_f - lq_centered).clamp(-lim, lim)
+                log_infonce = (log_eff - lq_centered).clamp(-infonce_lim, infonce_lim)
         else:
-            log_infonce = log_f
+            log_infonce = log_eff.clamp(-infonce_lim, infonce_lim)
 
         # Ensure softmax never receives an all-masked row
         row_has_cand = cm.any(dim=-1)
@@ -165,17 +190,17 @@ class AudioHSTULoss(nn.Module):
         # 2. P1: Prototype load-balancing + off-diagonal diversity across K_u prototypes (replaces redundant ListNet!)
         l_proto = zero
         if float(self.cfg.proto_balance_weight) > 0.0:
-            # 2a. Prototype orthogonality / diversity across K_u prototypes per user & aspect
+            # 2a. Prototype orthogonality / diversity across K_u prototypes per user & active aspect
+            # Note: average over ALL active aspects (not g_u.detach()), so low-weight aspects cannot collapse!
             if q_pos is not None and int(q_pos.shape[1]) > 1:
                 qp = q_pos.float()  # (B, K_u, 8, Da)
                 K_u = int(qp.shape[1])
                 gram_p = torch.einsum("bmad,bnad->bamn", qp, qp)  # (B, 8, K_u, K_u)
                 off_p = ~torch.eye(K_u, device=device, dtype=torch.bool)
                 div_per_ba = (gram_p.pow(2) * off_p.float()[None, None, :, :]).sum(dim=(-2, -1)) / float(K_u * (K_u - 1))
-                if g_u is not None:
-                    l_div = (div_per_ba * g_u.float().detach()).sum(dim=-1).mean()
-                else:
-                    l_div = div_per_ba.mean()
+                active_a = (qp.norm(dim=-1).mean(dim=(0, 1)) > 1e-4).float()  # (8,)
+                n_act = active_a.sum().clamp_min(1.0)
+                l_div = (div_per_ba * active_a.unsqueeze(0)).sum(dim=-1).mean() / n_act
                 l_proto = l_proto + l_div
 
             # 2b. Soft prototype assignment load-balancing over positive candidates (Switch/MoE balance loss)
@@ -197,6 +222,78 @@ class AudioHSTULoss(nn.Module):
                     zero,
                 )
                 l_proto = l_proto + l_load
+
+        # 2c. #731 collapse fix: Cross-user q_pos batch-uniformity (prevents global hub query collapse!)
+        l_xuser = zero
+        if float(self.cfg.xuser_unif_weight) > 0.0 and q_pos is not None and B > 1:
+            qp_f = q_pos.float()  # (B, K_u, 8, Da)
+            q_mean = qp_f.mean(dim=1)  # (B, 8, Da)
+            q_mean_norm = q_mean.norm(dim=-1, keepdim=True)
+            q_bar = torch.where(q_mean_norm > 1e-6, q_mean / q_mean_norm.clamp_min(1e-6), torch.zeros_like(q_mean))
+            gram_u = torch.einsum("bad,cad->abc", q_bar, q_bar)  # (8, B, B)
+            off_u = ~torch.eye(B, device=device, dtype=torch.bool)
+            # Penalize squared off-diagonal cosine across distinct users on active aspects
+            off_sq = (gram_u.pow(2) * off_u.float().unsqueeze(0)).sum(dim=(-2, -1)) / float(B * (B - 1))  # (8,)
+            active_a = (qp_f.norm(dim=-1).mean(dim=(0, 1)) > 1e-4).float()
+            l_xuser = (off_sq * active_a).sum() / active_a.sum().clamp_min(1.0)
+
+        # 2d. #731 collapse fix: Aspect-gate g_u entropy / load-balance regularizer (prevents aspect death!)
+        l_gate = zero
+        if float(self.cfg.gate_entropy_weight) > 0.0 and g_u is not None:
+            gf = g_u.float().clamp_min(0.0)  # (B, 8)
+            M_g = int(gf.shape[-1])
+            active_g = torch.ones((M_g,), device=device, dtype=torch.float32)
+            # Only exclude aspect 7 (v_taste_direct) when pure_audio_only explicitly zeroed q_pos[:, :, 7, :]
+            if q_pos is not None and M_g >= 8:
+                q7_act = (q_pos.float()[:, :, 7, :].norm(dim=-1).amax() > 1e-5).to(dtype=torch.float32)
+                active_g = torch.cat([active_g[:7], q7_act.unsqueeze(0), active_g[8:]], dim=0)
+            m_act = active_g.sum().clamp_min(1.0)
+            max_ent = torch.log(m_act)
+            # Population-level balance (prevents killing any aspect globally while allowing per-user routing)
+            g_pop = gf.mean(dim=0)  # (8,)
+            h_pop = -(g_pop * torch.log(g_pop.clamp_min(1e-8)) * active_g).sum()
+            kl_pop = (max_ent - h_pop).clamp_min(0.0)
+            # Gentle per-user entropy floor (prevents individual user single-aspect collapse)
+            h_user = -(gf * torch.log(gf.clamp_min(1e-8)) * active_g.unsqueeze(0)).sum(dim=-1).mean()
+            kl_user = (max_ent - h_user).clamp_min(0.0)
+            l_gate = 0.75 * kl_pop + 0.25 * kl_user
+
+        # 2e. Optional VICReg full-rank covariance/variance guard on user mean queries (prevents Wiener PR_Q collapse!)
+        l_q_vicreg = zero
+        if float(self.cfg.q_vicreg_weight) > 0.0 and q_pos is not None and B > 2:
+            qp_f = q_pos.float()
+            q_mean = qp_f.mean(dim=1)  # (B, 8, Da)
+            q_n = q_mean.norm(dim=-1, keepdim=True)
+            q_bar = torch.where(q_n > 1e-6, q_mean / q_n.clamp_min(1e-6), torch.zeros_like(q_mean))
+            Da_q = int(q_bar.shape[-1])
+            q_c = q_bar - q_bar.mean(dim=0, keepdim=True)  # (B, 8, Da)
+            cov_q = torch.einsum("bai,baj->aij", q_c, q_c) / float(B - 1)  # (8, Da, Da)
+            off_d = (~torch.eye(Da_q, device=device, dtype=torch.bool)).float().unsqueeze(0)
+            cov_pen = (cov_q.pow(2) * off_d).sum(dim=(-2, -1)) / float(Da_q)
+            std_q = torch.sqrt(q_c.pow(2).mean(dim=0).clamp_min(0.0) + 1e-6)  # (8, Da)
+            target_std = 1.0 / math.sqrt(float(Da_q))
+            var_pen = F.relu(target_std - std_q).mean(dim=-1)
+            active_a = (qp_f.norm(dim=-1).mean(dim=(0, 1)) > 1e-4).float()
+            l_q_vicreg = ((cov_pen + var_pen) * active_a).sum() / active_a.sum().clamp_min(1.0)
+
+        # 2f. Optional top-K unshifted hard-negative InfoNCE (sharpens top-20 NDCG@20 directly)
+        l_hard_neg = zero
+        if float(self.cfg.hard_neg_weight) > 0.0 and C > 1:
+            neg_m = cm & (~pm)
+            k_h = min(int(self.cfg.hard_neg_k), max(1, C - 1))
+            neg_sc = log_f.detach().masked_fill(~neg_m, -1e4)
+            h_idx = torch.topk(neg_sc, k=k_h, dim=-1).indices  # (B, K_h)
+            h_valid = torch.gather(neg_m, 1, h_idx)
+            h_logits = torch.gather(log_f, 1, h_idx).masked_fill(~h_valid, -1e4)
+            p_mean_hn = (log_f * target_dist).sum(dim=-1, keepdim=True)
+            hn_logp = F.log_softmax(torch.cat([p_mean_hn, h_logits], dim=-1), dim=-1)[:, 0]
+            has_hn = row_has_pos & neg_m.any(dim=-1)
+            n_hn = has_hn.float().sum()
+            l_hard_neg = torch.where(
+                n_hn > 0.0,
+                (-hn_logp * has_hn.float()).sum() / n_hn.clamp_min(1.0),
+                zero,
+            )
 
         # Optional legacy ListNet (default weight 0.0; dropped in favor of proto_balance)
         if float(self.cfg.listnet_weight) > 0.0:
@@ -245,6 +342,10 @@ class AudioHSTULoss(nn.Module):
         total = (
             float(self.cfg.infonce_weight) * l_infonce
             + float(self.cfg.proto_balance_weight) * l_proto
+            + float(self.cfg.xuser_unif_weight) * l_xuser
+            + float(self.cfg.q_vicreg_weight) * l_q_vicreg
+            + float(self.cfg.hard_neg_weight) * l_hard_neg
+            + float(self.cfg.gate_entropy_weight) * l_gate
             + float(self.cfg.listnet_weight) * l_listnet
             + float(self.cfg.oad_margin_weight) * l_oad
             + float(self.cfg.skip_veto_weight) * l_skip
@@ -256,4 +357,6 @@ class AudioHSTULoss(nn.Module):
             listnet=l_listnet,
             oad_margin=l_oad,
             skip_veto=l_skip,
+            xuser_unif=l_xuser,
+            gate_entropy=l_gate,
         )

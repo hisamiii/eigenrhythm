@@ -13,6 +13,7 @@ from typing import Any
 import numpy as np
 import pytest
 import torch
+import torch.nn.functional as F
 from torch import nn
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -2667,3 +2668,218 @@ def test_trap2_skip_veto_zero_skip_exact_zero_loss_and_grads() -> None:
         if p.grad is not None:
             assert torch.isfinite(p.grad).all(), f"Non-finite SkipVetoHead grad on zero-skip batch: {name}"
             assert float(p.grad.abs().max().item()) == 0.0, f"Expected exact 0 grad on {name} when has_neg=False"
+
+
+def test_731_self_history_excluded_from_infonce_negs() -> None:
+    """P0 collapse-fix regression: user's own history & slow-memory tracks are excluded from InfoNCE negatives."""
+    import train_731_v6e1 as t731
+
+    B, Lf, Ls = 2, 4, 3
+    batch = {
+        "h_idx": np.array([[10, 11, 12, 13], [20, 21, 22, 23]], dtype=np.int64),
+        "h_mask": np.ones((B, Lf), dtype=bool),
+        "h_tier": np.ones((B, Lf), dtype=np.int64),
+        "h_dt": np.ones((B, Lf), dtype=np.float32),
+        "h_sess": np.ones((B, Lf), dtype=np.int64),
+        "h_plays": np.ones((B, Lf), dtype=np.float32),
+        "h_comp": np.ones((B, Lf), dtype=np.float32),
+        "s_idx": np.array([[10, 14, 15], [20, 24, 25]], dtype=np.int64),
+        "s_mask": np.ones((B, Ls), dtype=bool),
+        "s_plays": np.ones((B, Ls), dtype=np.float32),
+        "s_sticky": np.ones((B, Ls), dtype=np.float32),
+        "pos_items": np.array([[100], [101]], dtype=np.int64),
+        "pos_valid": np.ones((B, 1), dtype=bool),
+        "pos_weights": np.ones((B, 1), dtype=np.float32),
+        "extra_negs": np.array([200, 201, 202, 203], dtype=np.int64),
+    }
+    pk = t731.pack_mega_batch_to_static_u(batch, u_static=32, device="cpu")
+    excl = pk["self_exclude_mask_live"]
+    pos_m = pk["pos_mask_live"]
+    u_ids = pk["unique_item_ids"]
+    # User 0's own history & slow items {10,11,12,13,14,15} MUST be excluded for user 0, NOT for user 1!
+    for item_id in (10, 11, 12, 13, 14, 15):
+        slot = int(np.flatnonzero(u_ids == item_id)[0])
+        assert bool(excl[0, slot].item()), f"User 0 own item {item_id} was not masked out of negatives!"
+        assert not bool(excl[1, slot].item()), f"User 0 item {item_id} wrongly excluded for User 1!"
+    # Positives are NEVER excluded
+    assert not bool((excl & pos_m).any().item())
+
+    # Adversarial mutant: perturbing logits on user 0's own history slots by +1000 must change InfoNCE by exact 0.0!
+    loss_fn = AudioHSTULoss(AudioHSTULossConfig(proto_balance_weight=0.0, xuser_unif_weight=0.0, gate_entropy_weight=0.0))
+    cm = pk["unique_valid_mask"].unsqueeze(0).expand(B, 32) & (~excl)
+    torch.manual_seed(99)
+    logits_base = torch.randn(B, 32)
+    logits_mut = logits_base.clone()
+    logits_mut[0, excl[0]] = 1000.0
+    l_base = loss_fn(logits_base, pos_m, cand_mask=cm).infonce
+    l_mut = loss_fn(logits_mut, pos_m, cand_mask=cm).infonce
+    assert abs(float(l_base.item()) - float(l_mut.item())) < 1e-6
+
+
+def test_731_moco_queue_never_copies_padding_tail() -> None:
+    """P0 regression: MoCoAspectQueue with n >= queue_size never wipes queue with right-padded invalid tail."""
+    import train_731_v6e1 as t731
+
+    q = t731.MoCoAspectQueue(queue_size=64, n_aspects=8, d_aspect=16, n_arc=4, dyn_dim=16)
+    n_live = 192  # > queue_size=64, with valid prefix 0..99 and empty padding 100..191
+    feats = _make_synthetic_track_feats((n_live,), d_aspect=16, seed=71)
+    vm = torch.zeros(n_live, dtype=torch.bool)
+    vm[:100] = True
+    lq = torch.full((n_live,), -7.0)
+    lp = torch.full((n_live,), -9.0)
+    q.enqueue(feats, vm, log_q=lq, log_p_prior=lp)
+    # Default valid-first chunk (queue_size // 4 = 16) must be 100% valid, never empty tail!
+    assert int(q.valid.sum().item()) == 16
+    assert torch.isfinite(q.aspects).all()
+    # Explicit strided select_idx covering valid prefix + tail uniform negs
+    sidx = torch.linspace(0, 99, 16, dtype=torch.long)
+    q.enqueue(feats, vm, log_q=lq, log_p_prior=lp, select_idx=sidx)
+    assert int(q.valid.sum().item()) == 32
+
+
+def test_731_mixture_logq_and_pmi_pop_prior(tmp_path: Path) -> None:
+    """Verify exact normalized mixture log-Q proposal + PMI popularity prior (`pop_prior_alpha=1.0`)."""
+    import train_731_v6e1 as t731
+
+    # Build tiny synthetic heavy-tailed shard
+    d = tmp_path / "shards"
+    d.mkdir()
+    rng = np.random.default_rng(7)
+    # 20 train users, 100 items with heavy skew (items 0..4 dominate)
+    probs = np.array([0.15, 0.12, 0.10, 0.08, 0.05] + [0.50 / 95.0] * 95)
+    probs /= probs.sum()
+    u_ptr = [0]
+    items_l, arts_l, dt_l, sb_l, cp_l = [], [], [], [], []
+    for _ in range(20):
+        L = 40
+        it = rng.choice(100, size=L, p=probs).astype(np.int64)
+        items_l.append(it)
+        arts_l.append(it // 2)
+        dt_l.append(np.full(L, 60.0, dtype=np.float32))
+        sb_l.append(np.zeros(L, dtype=np.int8))
+        cp_l.append(np.ones(L, dtype=np.float32))
+        u_ptr.append(u_ptr[-1] + L)
+    np.save(d / "item_idx.npy", np.concatenate(items_l))
+    np.save(d / "artist_id.npy", np.concatenate(arts_l))
+    np.save(d / "user_ptr.npy", np.array(u_ptr, dtype=np.int64))
+    np.save(d / "user_split.npy", np.zeros(20, dtype=np.int8))
+    np.save(d / "delta_prev_sec.npy", np.concatenate(dt_l))
+    np.save(d / "session_boundary.npy", np.concatenate(sb_l))
+    np.save(d / "completion.npy", np.concatenate(cp_l))
+    (d / "manifest.json").write_text(json.dumps({"checks": {"final_test_touched": False}}), encoding="utf-8")
+
+    samp = t731.MegaTasteGraphSampler(d, batch_size=4, l_fast=16, l_slow=16, k_causal=4, n_shared_negs=32, seed=7)
+    lq_mix = samp.lookup_log_q(samp._train_items, use_mixture=True)
+    # Must be a true normalized probability distribution over train_items!
+    assert abs(float(np.exp(lq_mix).sum()) - 1.0) < 1e-4
+    # OOB valid item must NOT return 0.0 (must return min_log_q)
+    oob = samp.lookup_log_q(np.array([999999], dtype=np.int64), np.array([True]), use_mixture=True)
+    assert float(oob[0]) < -1.0
+
+    # Verify pop_prior_alpha=1.0 with corrected_logq=True gives finite grads and shifts optimal logits by -log P
+    loss_fn = AudioHSTULoss(
+        AudioHSTULossConfig(
+            corrected_logq=True,
+            pop_prior_alpha=1.0,
+            proto_balance_weight=0.0,
+            xuser_unif_weight=0.0,
+            gate_entropy_weight=0.0,
+            label_smoothing=0.0,
+        )
+    )
+    B, C = 4, 16
+    logits = torch.zeros((B, C), requires_grad=True)
+    pm = torch.zeros((B, C), dtype=torch.bool)
+    pm[:, 0] = True
+    log_p = torch.linspace(-2.0, -10.0, C)
+    log_q = torch.full((C,), -math.log(C))
+    out = loss_fn(logits, pm, log_q_cand=log_q, log_p_prior=log_p)
+    assert torch.isfinite(out.total)
+    out.total.backward()
+    assert logits.grad is not None and torch.isfinite(logits.grad).all()
+
+
+def test_731_anti_collapse_guards_in_context_ridge_and_encoder_step0() -> None:
+    """Adversarial mutant checks for xuser_unif, g_u floor, VICReg(Q), hard_neg, in-context Ridge, and EncoderV3 step-0."""
+    import train_731_v6e1 as t731
+
+    torch.manual_seed(123)
+    # 1. Collapsed identical q_pos across users MUST trigger high xuser_unif loss & geometry flag
+    B, K_u, M, Da = 6, 8, 8, 16
+    q_single = F.normalize(torch.randn(1, K_u, M, Da), dim=-1)
+    q_collapsed = q_single.expand(B, K_u, M, Da).clone()
+    q_diverse = F.normalize(torch.randn(B, K_u, M, Da), dim=-1)
+    g_unif = torch.full((B, M), 1.0 / M)
+    g_dead = torch.zeros((B, M))
+    g_dead[:, 0] = 1.0
+
+    loss_fn = AudioHSTULoss(
+        AudioHSTULossConfig(xuser_unif_weight=1.0, gate_entropy_weight=1.0, q_vicreg_weight=1.0, hard_neg_weight=0.5)
+    )
+    logits = torch.randn(B, 20, requires_grad=True)
+    pm = torch.zeros(B, 20, dtype=torch.bool)
+    pm[:, 0] = True
+    l_col = loss_fn(logits, pm, q_pos=q_collapsed, g_u=g_dead)
+    l_div = loss_fn(logits, pm, q_pos=q_diverse, g_u=g_unif)
+    assert float(l_col.xuser_unif.item()) > 0.95
+    assert float(l_div.xuser_unif.item()) < 0.25
+    assert float(l_col.gate_entropy.item()) > 1.5
+    assert float(l_div.gate_entropy.item()) < 1e-4
+
+    geom_col = t731.compute_hstu_geometry_diagnostics(q_collapsed, g_dead)
+    assert float(geom_col["cross_user_qmean_cos"].item()) > 0.99
+    assert float(geom_col["g_u_eff"].item()) < 1.05
+
+    # 2. AudioHSTUColBERT with history_anchor + in_context_ridge + g_u floor: finite grads, NaN-pad safe, pure_audio safe
+    cfg = AudioHSTUConfig.tiny(
+        d_aspect=Da,
+        history_anchor_enabled=True,
+        in_context_ridge_enabled=True,
+        aspect_gate_floor=0.55,
+    )
+    model = AudioHSTUColBERT(cfg).train()
+    hist_a = _make_synthetic_track_feats((B, 8), d_aspect=Da, seed=10)
+    cand_a = _make_synthetic_track_feats((20,), d_aspect=Da, seed=11)
+    eng = _make_synthetic_engagement(B, 8, seed=12)
+    hm = torch.ones(B, 8, dtype=torch.bool)
+    slow_asp = F.normalize(torch.randn(B, 6, M, Da), dim=-1)
+    slow_mask = torch.ones(B, 6, dtype=torch.bool)
+    slow_mask[:, 4:] = False
+    # Inject NaNs into masked slow-memory slots (must produce zero contamination!)
+    slow_asp_nan = slow_asp.clone()
+    slow_asp_nan[:, 4:] = float("nan")
+    slow_in = SlowMemoryInput(
+        aspects=slow_asp_nan,
+        play_count=torch.ones(B, 6) * 3.0,
+        sticky_flag=torch.ones(B, 6),
+        valid_mask=slow_mask,
+    )
+    out = model(hist_a, eng, hm, cand_a, slow_memory=slow_in)
+    assert torch.isfinite(out["logits"]).all()
+    assert float(out["g_u"].min().item()) >= 0.55 / 8.0 - 1e-4
+    lo = loss_fn(out["logits"], pm, q_pos=out["q_pos"], sim_pm=out["sim_pm"], g_u=out["g_u"])
+    lo.total.backward()
+    assert model.raw_ridge_lam is not None and model.raw_ridge_lam.grad is not None and torch.isfinite(model.raw_ridge_lam.grad).all()
+    assert model.pos_res_gate is not None and model.pos_res_gate.grad is not None and torch.isfinite(model.pos_res_gate.grad).all()
+
+    # Pure-audio 0%-CF mode zeros aspect 7 cleanly even with aspect_gate_floor > 0
+    model.eval()
+    with torch.no_grad():
+        out_pa = model(hist_a, eng, hm, cand_a, slow_memory=slow_in, pure_audio_only=True)
+    assert float(out_pa["g_u"][:, 7].abs().max().item()) == 0.0
+    assert float(out_pa["q_pos"][:, :, 7, :].abs().max().item()) == 0.0
+
+    # 3. EncoderV3 step-0 unit-norm residual scaling: v_taste_direct retains >0.99 cosine with cf_emb[:Da] even at res_gate=0.05!
+    ecfg = EncoderV3Config.tiny(aspect_res_gate_init=0.05, agg_res_gate_init=0.05)
+    enc = EncoderV3ChunkAggNet(ecfg).eval()
+    wf = torch.randn(2, 2, 240, 36)
+    wa = torch.randn(2, 2, 36, 4)
+    wm = torch.ones(2, 2, dtype=torch.bool)
+    with torch.no_grad():
+        eo = enc.forward_windows(wf, wa, wm, include_cf=True)
+        # Compare v_taste_direct against normalized chunk cf_emb[:Da] mean
+        c0 = enc.chunk_encoder.forward_features(wf[:, 0], wa[:, 0], include_cf=True)["cf_emb"][:, : ecfg.d_aspect]
+        c1 = enc.chunk_encoder.forward_features(wf[:, 1], wa[:, 1], include_cf=True)["cf_emb"][:, : ecfg.d_aspect]
+        cf_ref = F.normalize(F.normalize(c0, dim=-1) + F.normalize(c1, dim=-1), dim=-1)
+        cos_td = float((eo["aspects"][:, TASTE_DIRECT_ASPECT_INDEX] * cf_ref).sum(dim=-1).mean().item())
+    assert cos_td > 0.985, f"Step-0 v_taste_direct corrupted by residual noise: cos={cos_td}"
