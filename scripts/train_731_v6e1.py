@@ -87,10 +87,12 @@ from eigenrhythm.encoder_v3 import (  # noqa: E402
     ASPECT_NAMES_8,
     EncoderV3ChunkAggNet,
     EncoderV3Config,
+    apply_aspect_p01_zca,
     apply_variable_w_crop_dropout,
     compute_aspect_uniformity_loss,
     compute_cross_aspect_decorrelation_loss,
     compute_encoder_v3_aux_losses,
+    fit_aspect_p01_zca,
 )
 
 log = logging.getLogger("train_731_v6e1")
@@ -198,53 +200,6 @@ class MoCoAspectQueue(nn.Module):
         self.log_q.copy_(torch.cat([self.log_q[n:], lq], dim=0))
         self.log_p_prior.copy_(torch.cat([self.log_p_prior[n:], lp], dim=0))
         self.item_ids.copy_(torch.cat([self.item_ids[n:], iids], dim=0))
-
-
-def fit_aspect_p01_zca(
-    aspects: np.ndarray,
-    *,
-    eps_ratio: float = 0.02,
-    fit_indices: np.ndarray | None = None,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Fit per-aspect unsupervised audio-only P0-1 ZCA `(mu, W_zca)` (single source of truth).
-
-    Strictly fits on `fit_indices` when provided (zero val/test leakage). Returns:
-      - `mu`: `(M, Da)` float32 mean per aspect
-      - `mat`: `(M, Da, Da)` float32 symmetric ZCA matrix `V @ diag(1 / sqrt(eig + lam)) @ V^T`
-    """
-    asp = np.asarray(aspects, dtype=np.float32)
-    if asp.ndim != 3:
-        raise ValueError(f"Expected aspects shape (N, M, Da), got {asp.shape}")
-    sub = asp[fit_indices] if fit_indices is not None else asp
-    sub = sub / np.maximum(np.linalg.norm(sub, axis=-1, keepdims=True), 1e-6)
-    _, M, Da = sub.shape
-    mu = np.zeros((M, Da), dtype=np.float32)
-    mat = np.zeros((M, Da, Da), dtype=np.float32)
-    for a in range(M):
-        xa = sub[:, a, :].astype(np.float64, copy=False)
-        m_a = xa.mean(axis=0, keepdims=True)
-        xc = xa - m_a
-        cov = (xc.T @ xc) / float(max(1, xc.shape[0]))
-        eigvals, eigvecs = np.linalg.eigh(cov)
-        eigvals = np.maximum(eigvals, 0.0)
-        lam = max(float(eps_ratio) * float(np.mean(eigvals)), 1e-7)
-        inv_s = 1.0 / np.sqrt(eigvals + lam)
-        w_a = (eigvecs * inv_s[None, :]) @ eigvecs.T
-        mu[a] = m_a[0].astype(np.float32)
-        mat[a] = w_a.astype(np.float32)
-    return mu, mat
-
-
-def apply_aspect_p01_zca(aspects: np.ndarray, mu: np.ndarray, mat: np.ndarray) -> np.ndarray:
-    """Apply per-aspect P0-1 ZCA `(mu, W_zca)` followed by L2-normalization in FP32."""
-    asp = np.asarray(aspects, dtype=np.float32)
-    asp_n = asp / np.maximum(np.linalg.norm(asp, axis=-1, keepdims=True), 1e-6)
-    out = np.empty_like(asp_n, dtype=np.float32)
-    for a in range(asp_n.shape[1]):
-        xc = asp_n[:, a, :] - mu[a][None, :]
-        xw = xc @ mat[a]
-        out[:, a, :] = xw / np.maximum(np.linalg.norm(xw, axis=-1, keepdims=True), 1e-6)
-    return out
 
 
 def _build_moco_exclude_mask(
@@ -1330,6 +1285,7 @@ class PreExtractedV3EmbeddingStore:
         apply_p01_zca: bool = False,
         whiten_eps_ratio: float = 0.02,
         fit_item_ids: np.ndarray | None = None,
+        aspect_zca_state: dict[str, Any] | None = None,
     ):
         self.path = Path(path)
         if not self.path.exists():
@@ -1414,6 +1370,17 @@ class PreExtractedV3EmbeddingStore:
                 f"Expected aspects shape (N, {self.n_aspects}, {self.d_aspect}), got {tuple(self.aspects.shape)}"
             )
         self.n_items = int(self.aspects.shape[0])
+        if self.aspect_zca_state is None and isinstance(aspect_zca_state, dict):
+            if aspect_zca_state.get("enabled", True) and "mu" in aspect_zca_state and "mat" in aspect_zca_state:
+                mu_z = torch.as_tensor(aspect_zca_state["mu"], dtype=torch.float32).detach().cpu().numpy()
+                mat_z = torch.as_tensor(aspect_zca_state["mat"], dtype=torch.float32).detach().cpu().numpy()
+                self.aspects = apply_aspect_p01_zca(self.aspects, mu_z, mat_z)
+                self.aspect_zca_state = {
+                    "mu": torch.from_numpy(mu_z.copy()),
+                    "mat": torch.from_numpy(mat_z.copy()),
+                    "eps_ratio": float(aspect_zca_state.get("eps_ratio", whiten_eps_ratio)),
+                    "enabled": True,
+                }
         if apply_p01_zca and self.aspect_zca_state is None:
             fit_idx = None
             if fit_item_ids is not None:
@@ -3247,6 +3214,8 @@ class OnlineUG1kEvaluator:
         ug1k_dir: str | Path | None = None,
         apply_p01_zca: bool = False,
         whiten_eps_ratio: float = 0.02,
+        aspect_zca_state: dict[str, Any] | None = None,
+        item_aspect_proj: torch.Tensor | np.ndarray | None = None,
     ):
         from eigenrhythm.bench.fast_eval import fast_rank_subset_artist_capped
         from eigenrhythm.bench.underground_1k.evaluate import (
@@ -3265,6 +3234,7 @@ class OnlineUG1kEvaluator:
             asp = asp / np.maximum(np.linalg.norm(asp, axis=-1, keepdims=True), 1e-6)
             arc = np.asarray(z["arc_tokens"], dtype=np.float32)
             dyn = np.asarray(z["dynamics_16"], dtype=np.float32)
+            npz_has_zca = bool(np.asarray(z["aspect_zca_enabled"]).item()) if "aspect_zca_enabled" in z.files else False
             is_self_contained = "h_idx" in z.files and "arts" in z.files and "pool_ptr" in z.files
             bundle_data: dict[str, np.ndarray] = {}
             if is_self_contained:
@@ -3287,10 +3257,32 @@ class OnlineUG1kEvaluator:
                     "target_idx",
                 ):
                     bundle_data[bk] = np.asarray(z[bk])
-        if apply_p01_zca:
+        self.aspect_zca_mode: str = "none"
+        if npz_has_zca:
+            self.aspect_zca_mode = "npz_baked"
+        elif (
+            isinstance(aspect_zca_state, dict)
+            and aspect_zca_state.get("enabled", True)
+            and "mu" in aspect_zca_state
+            and "mat" in aspect_zca_state
+        ):
+            mu_z = torch.as_tensor(aspect_zca_state["mu"], dtype=torch.float32).detach().cpu().numpy()
+            mat_z = torch.as_tensor(aspect_zca_state["mat"], dtype=torch.float32).detach().cpu().numpy()
+            asp = apply_aspect_p01_zca(asp, mu_z, mat_z)
+            self.aspect_zca_mode = "train_aspect_zca_state"
+        elif apply_p01_zca:
             # Unsupervised audio-only P0-1 ZCA whitening (frame-preserving, zero user/target leakage!)
             mu_z, mat_z = fit_aspect_p01_zca(asp, eps_ratio=float(whiten_eps_ratio))
             asp = apply_aspect_p01_zca(asp, mu_z, mat_z)
+            self.aspect_zca_mode = "eval_refit_p01_zca"
+        if item_aspect_proj is not None:
+            w_np = torch.as_tensor(item_aspect_proj, dtype=torch.float32).detach().cpu().numpy()
+            if w_np.shape != (asp.shape[1], asp.shape[2], asp.shape[2]):
+                raise ValueError(f"item_aspect_proj shape {w_np.shape} != {(asp.shape[1], asp.shape[2], asp.shape[2])}")
+            if not np.all(np.isfinite(w_np)):
+                raise ValueError("item_aspect_proj contains non-finite values")
+            asp_proj = np.einsum("mad,nmd->nma", w_np, asp).astype(np.float32)
+            asp = asp_proj / np.maximum(np.linalg.norm(asp_proj, axis=-1, keepdims=True), 1e-6)
         self.cat_asp = asp
         self.cat_arc = arc
         self.cat_dyn = dyn
@@ -3765,6 +3757,7 @@ def run_mega_training(
     unfreeze_info: dict[str, Any] | None = None
     ws_info: dict[str, Any] | None = None
     handoff_fuse_info: dict[str, Any] | None = None
+    p1_folded_w_item: torch.Tensor | None = None
     emb_store: PreExtractedV3EmbeddingStore | DeterministicHashAudioStore | None = None
     raw_store: RawAudioWindowStore | DeterministicHashAudioStore | None = None
 
@@ -3775,6 +3768,11 @@ def run_mega_training(
         if hp_preloaded is not None:
             hstu.load_state_dict(hp_preloaded["hstu_state"], strict=True)
         if preextracted_emb_path:
+            saved_zca_state: dict[str, Any] | None = None
+            if rc_preloaded is not None and isinstance(rc_preloaded.get("aspect_zca_state"), dict):
+                saved_zca_state = rc_preloaded["aspect_zca_state"]
+            elif hp_preloaded is not None and isinstance(hp_preloaded.get("aspect_zca_state"), dict):
+                saved_zca_state = hp_preloaded["aspect_zca_state"]
             emb_store = PreExtractedV3EmbeddingStore(
                 preextracted_emb_path,
                 n_aspects=enc_cfg.n_aspects,
@@ -3784,7 +3782,13 @@ def run_mega_training(
                 apply_p01_zca=bool(apply_p01_zca_train),
                 whiten_eps_ratio=float(cfg.whiten_eps_ratio),
                 fit_item_ids=sampler._train_items,
+                aspect_zca_state=saved_zca_state,
             )
+            if saved_zca_state is not None and emb_store.aspect_zca_state is not None:
+                print(
+                    "[train_731_v6e1] P1-2: auto-restored saved aspect_zca_state into PreExtractedV3EmbeddingStore",
+                    flush=True,
+                )
             audio_source = f"preextracted:{preextracted_emb_path}"
         else:
             emb_store = DeterministicHashAudioStore(
@@ -3810,6 +3814,23 @@ def run_mega_training(
                     ref_622b_encoder = ref_622b_encoder.to(dtype=torch.bfloat16)
         if ep_preloaded is not None:
             encoder.load_state_dict(ep_preloaded["encoder_state"], strict=True)
+        if float(cfg.anchor_622b_weight) > 0.0 and ref_622b_encoder is None:
+            if ep_preloaded is not None:
+                ref_622b_encoder = copy.deepcopy(encoder).eval()
+                for p in ref_622b_encoder.parameters():
+                    p.requires_grad = False
+                if device.type != "cpu":
+                    ref_622b_encoder = ref_622b_encoder.to(dtype=torch.bfloat16)
+                print(
+                    f"[train_731_v6e1] P1-3: initialized ref_622b_encoder from --init-encoder-ckpt "
+                    f"(anchor_622b_weight={float(cfg.anchor_622b_weight):.4f})",
+                    flush=True,
+                )
+            elif cfg.preset == "base":
+                raise ValueError(
+                    "FAIL-CLOSED (P1-3): --anchor-622b-weight > 0 on preset='base' requires "
+                    "--warmstart-622b or --init-encoder-ckpt so anchor_622b is never silently zeroed"
+                )
         if aspect_zca_path:
             zp = Path(aspect_zca_path)
             if not zp.exists():
@@ -3842,6 +3863,8 @@ def run_mega_training(
                 # P0-1: NEVER load stale Phase-1 moco_queue_state into Phase-2 live EncoderV3!
                 # Starting Phase 2 with a fresh empty MoCo queue guarantees 100% space parity.
                 # Phase-1 -> Phase-2 handoff: fold Phase-1's learned W_item_a into EncoderV3 BEFORE freezing W_item_a = I!
+                if not encoder.has_aspect_zca():
+                    p1_folded_w_item = hstu.item_aspect_proj.detach().cpu().float().clone()
                 handoff_fuse_info = fuse_item_projection_into_encoder(encoder, hstu, reset_hstu_proj=True)
                 print(f"[train_731_v6e1] Phase-1 -> Phase-2 W_item_a folded into EncoderV3: {handoff_fuse_info}", flush=True)
             # P0-5: Freeze W_item_a = I in joint co-train so EncoderV3.agg_net.final_aspect_proj is the single linear head!
@@ -3947,6 +3970,16 @@ def run_mega_training(
     use_logq_mixture = str(cfg.logq_proposal) == "mixture"
     online_eval: OnlineUG1kEvaluator | None = None
     if online_ug1k_npz and cfg.mode in ("hstu_only", "joint_cotrain"):
+        online_zca_state: dict[str, Any] | None = None
+        online_w_item: torch.Tensor | None = None
+        if cfg.mode == "hstu_only" and emb_store is not None:
+            online_zca_state = getattr(emb_store, "aspect_zca_state", None)
+        elif cfg.mode == "joint_cotrain" and encoder is not None:
+            if encoder.has_aspect_zca():
+                # Includes Phase-1 folded W_item_a inside aspect_zca_mat (W_zca @ W_item_a^T)!
+                online_zca_state = encoder.get_aspect_zca_state()
+            elif p1_folded_w_item is not None:
+                online_w_item = p1_folded_w_item
         online_eval = OnlineUG1kEvaluator(
             online_ug1k_npz,
             n_users=int(online_ug1k_users),
@@ -3955,10 +3988,13 @@ def run_mega_training(
             seed=7,
             apply_p01_zca=bool(online_ug1k_p01_zca),
             whiten_eps_ratio=float(cfg.whiten_eps_ratio),
+            aspect_zca_state=online_zca_state,
+            item_aspect_proj=online_w_item,
         )
         print(
             f"[train_731_v6e1] online zero-leakage ug1k gate active: n_users={online_eval.n_users} "
-            f"n_items={online_eval.n_items} p01_zca={bool(online_ug1k_p01_zca)} (final_test untouched)",
+            f"n_items={online_eval.n_items} zca_mode={online_eval.aspect_zca_mode} "
+            f"folded_w_item={online_w_item is not None} (final_test untouched)",
             flush=True,
         )
     eff_eval_every = int(eval_every) if int(eval_every) > 0 else save_every

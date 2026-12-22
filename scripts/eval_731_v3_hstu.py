@@ -74,6 +74,7 @@ from eigenrhythm.encoder_v3 import (  # noqa: E402
     ASPECT_NAMES_8,
     EncoderV3ChunkAggNet,
     EncoderV3Config,
+    apply_aspect_p01_zca,
 )
 from eigenrhythm.model.unified_v3 import (  # noqa: E402
     EigenRhythmUnifiedV3,
@@ -312,7 +313,10 @@ def extract_dual_v3_caches(
                     encoders[mname], wf_t, wa_t, wm_t, use_bf16=use_bf16
                 )
                 if mname not in buffers:
-                    buffers[mname] = {"keys": np.asarray(keys)}
+                    buffers[mname] = {
+                        "keys": np.asarray(keys),
+                        "aspect_zca_enabled": np.asarray(bool(encoders[mname].has_aspect_zca()), dtype=np.bool_),
+                    }
                     for k, v in out.items():
                         dt = np.float32 if k in ("pre_l2_aspect_norms", "window_weights") else np.float16
                         buffers[mname][k] = np.empty((N, *v.shape[1:]), dtype=dt)
@@ -342,6 +346,58 @@ def extract_dual_v3_caches(
     if device.type == "cuda":
         torch.cuda.empty_cache()
     return out_paths
+
+
+def _ckpt_has_baked_encoder_zca(ck: dict[str, Any] | None) -> bool:
+    """Return True if an EncoderV3 checkpoint has aspect ZCA already baked into `agg_net`."""
+    if not isinstance(ck, dict):
+        return False
+    enc_sd = ck.get("encoder_state")
+    if isinstance(enc_sd, dict) and "agg_net.aspect_zca_enabled" in enc_sd:
+        val = enc_sd["agg_net.aspect_zca_enabled"]
+        if isinstance(val, torch.Tensor):
+            return bool(val.detach().cpu().item())
+        return bool(val)
+    return False
+
+
+def prepare_eval_aspects_for_hstu(
+    asp: np.ndarray,
+    ck: dict[str, Any] | None,
+    *,
+    is_phase2_encoder_npz: bool = False,
+    npz_aspect_zca_enabled: bool = False,
+    fallback_apply_p01_zca: bool = False,
+) -> tuple[np.ndarray, str, bool]:
+    """Prepare aspects for AudioHSTU eval without raw-vs-ZCA mismatch or double-ZCA (Audit-8 P0-2).
+
+    Returns `(prepared_aspects, zca_mode, zca_already_applied)`:
+      - Phase-2 checkpoints whose `EncoderV3.agg_net` already has ZCA baked in (`npz_aspect_zca_enabled`
+        or `agg_net.aspect_zca_enabled`) MUST NEVER receive a second ZCA pass.
+      - Phase-1 checkpoints with saved `ck["aspect_zca_state"]` MUST apply that EXACT saved `(mu, mat)`
+        to raw `v3_init` aspects before scoring `hstu_p1`.
+      - Legacy checkpoints without `aspect_zca_state` optionally fall back to `zca_whiten_aspects_preserve_frame`.
+    """
+    asp_f = np.asarray(asp, dtype=np.float32)
+    baked_in_enc = bool(npz_aspect_zca_enabled) or (bool(is_phase2_encoder_npz) and _ckpt_has_baked_encoder_zca(ck))
+    if baked_in_enc:
+        return asp_f, "encoder_baked_zca", True
+
+    zca_state = ck.get("aspect_zca_state") if isinstance(ck, dict) else None
+    if (
+        isinstance(zca_state, dict)
+        and zca_state.get("enabled", True)
+        and "mu" in zca_state
+        and "mat" in zca_state
+    ):
+        mu_np = torch.as_tensor(zca_state["mu"], dtype=torch.float32).detach().cpu().numpy()
+        mat_np = torch.as_tensor(zca_state["mat"], dtype=torch.float32).detach().cpu().numpy()
+        return apply_aspect_p01_zca(asp_f, mu_np, mat_np), "ckpt_aspect_zca_state", True
+
+    if fallback_apply_p01_zca:
+        return zca_whiten_aspects_preserve_frame(asp_f, eps_ratio=0.02, power=0.5), "eval_refit_p01_zca", True
+
+    return asp_f, "raw", False
 
 
 def eval_scores_bench_p6(
@@ -1231,22 +1287,36 @@ def run_full_eval(args: argparse.Namespace) -> dict[str, Any]:
                 return eval_scores_bench_p6(sc, eval_users, arts, long_tail_mask=lt_mask)
             return eval_scores_ug1k(sc, corpus, arts)
 
-        for model_name, hstu_m, emb_p in (
-            ("phase1_hstu_best", hstu_p1, cache_paths[suite]["v3_init"]),
-            ("phase2_joint_best", hstu_p2, cache_paths[suite]["phase2_joint"]),
+        for model_name, hstu_m, ck_m, emb_p, is_p2_enc in (
+            ("phase1_hstu_best", hstu_p1, ck_p1, cache_paths[suite]["v3_init"], False),
+            ("phase2_joint_best", hstu_p2, ck_p2, cache_paths[suite]["phase2_joint"], True),
         ):
             print(f"[{suite}] AudioHSTU-ColBERT eval: {model_name} ...", flush=True)
             with np.load(emb_p, allow_pickle=False) as z:
-                asp = np.asarray(z["aspects"], dtype=np.float32)
+                asp_raw = np.asarray(z["aspects"], dtype=np.float32)
                 arc = np.asarray(z["arc_tokens"], dtype=np.float32)
                 dyn = np.asarray(z["dynamics_16"], dtype=np.float32)
                 pre_l2_norms = np.asarray(z["pre_l2_aspect_norms"], dtype=np.float32)
+                npz_zca_flag = (
+                    bool(np.asarray(z["aspect_zca_enabled"]).item()) if "aspect_zca_enabled" in z.files else False
+                )
+
+            # Audit-8 P0-2: apply exact saved Phase-1 aspect_zca_state (eliminating raw-vs-ZCA mismatch)
+            # and NEVER double-ZCA Phase-2 when ZCA is already baked into EncoderV3.agg_net!
+            asp, zca_mode, zca_already_applied = prepare_eval_aspects_for_hstu(
+                asp_raw,
+                ck_m,
+                is_phase2_encoder_npz=is_p2_enc,
+                npz_aspect_zca_enabled=npz_zca_flag,
+                fallback_apply_p01_zca=False,
+            )
 
             # 1. Standard 8-aspect AudioHSTU-ColBERT (raw MaxSim + post-hoc top5_csls)
             sc_out = score_hstu_catalog(
                 hstu_m, asp, arc, dyn, user_batches, device=device, user_bs=32, cand_chunk=4096, pure_audio_only=False
             )
             m_res: dict[str, Any] = {
+                "aspect_zca_mode": zca_mode,
                 "raw_maxsim": _eval_sc_hstu(sc_out["scores_raw"]),
                 "top5_csls": _eval_sc_hstu(sc_out["scores_csls"]),
             }
@@ -1259,14 +1329,20 @@ def run_full_eval(args: argparse.Namespace) -> dict[str, Any]:
             m_res["pure_audio_0cf_top5_csls"] = _eval_sc_hstu(sc_pa["scores_csls"])
             del sc_pa
 
-            # 3. Frame-preserving ZCA P0-1 whitening on aspects (`eps_ratio=0.02`, `power=0.5`)
-            asp_zca = zca_whiten_aspects_preserve_frame(asp, eps_ratio=0.02, power=0.5)
-            sc_zca = score_hstu_catalog(
-                hstu_m, asp_zca, arc, dyn, user_batches, device=device, user_bs=32, cand_chunk=4096, pure_audio_only=False
-            )
-            m_res["zca_p01_raw_maxsim"] = _eval_sc_hstu(sc_zca["scores_raw"])
-            m_res["zca_p01_top5_csls"] = _eval_sc_hstu(sc_zca["scores_csls"])
-            del sc_zca, asp_zca
+            # 3. Frame-preserving ZCA P0-1 whitening ONLY when not already applied/baked (zero double-ZCA!)
+            if zca_already_applied:
+                m_res["zca_p01_skipped_already_applied"] = True
+                m_res["zca_p01_raw_maxsim"] = m_res["raw_maxsim"]
+                m_res["zca_p01_top5_csls"] = m_res["top5_csls"]
+            else:
+                asp_zca = zca_whiten_aspects_preserve_frame(asp, eps_ratio=0.02, power=0.5)
+                sc_zca = score_hstu_catalog(
+                    hstu_m, asp_zca, arc, dyn, user_batches, device=device, user_bs=32, cand_chunk=4096, pure_audio_only=False
+                )
+                m_res["zca_p01_skipped_already_applied"] = False
+                m_res["zca_p01_raw_maxsim"] = _eval_sc_hstu(sc_zca["scores_raw"])
+                m_res["zca_p01_top5_csls"] = _eval_sc_hstu(sc_zca["scores_csls"])
+                del sc_zca, asp_zca
 
             suite_res["hstu_colbert"][model_name] = m_res
 
@@ -1338,7 +1414,7 @@ def run_single_hstu_eval(args: argparse.Namespace) -> dict[str, Any]:
     if device.type == "cuda" and getattr(torch.version, "hip", None) is not None:
         torch.backends.cudnn.enabled = False
 
-    hstu_m, _ = load_hstu_model(hstu_ckpt, device)
+    hstu_m, ck_single = load_hstu_model(hstu_ckpt, device)
     out: dict[str, Any] = {
         "hstu_ckpt": str(hstu_ckpt),
         "v3_cache_dir": str(cache_dir),
@@ -1355,11 +1431,19 @@ def run_single_hstu_eval(args: argparse.Namespace) -> dict[str, Any]:
 
         npz_p = cache_dir / f"v3_init_{suite}.npz"
         with np.load(npz_p, allow_pickle=False) as z:
-            asp = np.asarray(z["aspects"], dtype=np.float32)
+            asp_raw = np.asarray(z["aspects"], dtype=np.float32)
             arc = np.asarray(z["arc_tokens"], dtype=np.float32)
             dyn = np.asarray(z["dynamics_16"], dtype=np.float32)
-        if bool(getattr(args, "apply_p01_zca", False)):
-            asp = zca_whiten_aspects_preserve_frame(asp, eps_ratio=0.02, power=0.5)
+            npz_zca_flag = (
+                bool(np.asarray(z["aspect_zca_enabled"]).item()) if "aspect_zca_enabled" in z.files else False
+            )
+        asp, zca_mode, _ = prepare_eval_aspects_for_hstu(
+            asp_raw,
+            ck_single,
+            is_phase2_encoder_npz=False,
+            npz_aspect_zca_enabled=npz_zca_flag,
+            fallback_apply_p01_zca=bool(getattr(args, "apply_p01_zca", False)),
+        )
 
         ub = (
             build_hstu_user_batches_bench_p6(eval_users, l_fast=256, l_slow=256)

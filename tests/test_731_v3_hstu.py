@@ -3339,3 +3339,148 @@ def test_audit7_p1_3_dynamic_q_mix_and_eval_val_loss_q_pad_parity(tmp_path: Path
     res = t731.run_mega_training(cfg, mega_shard_dir=shard_dir, out_dir=out_dir, val_batches=1, device_spec="cpu")
     assert math.isfinite(res["metrics"]["val_loss_total"])
     assert math.isfinite(res["metrics"]["val_loss_infonce"])
+
+
+def test_audit8_p1_1_online_ug1k_uses_train_zca_and_folded_w_item(tmp_path: Path) -> None:
+    """Audit-8 P1-1: OnlineUG1kEvaluator uses exact train aspect_zca_state and folded W_item_a parity."""
+    import copy
+
+    import train_731_v6e1 as t731
+
+    rng = np.random.default_rng(801)
+    N_ug, U_ug, M, Da = 48, 6, 8, 16
+    asp_raw = rng.standard_normal((N_ug, M, Da)).astype(np.float32)
+    asp_raw /= np.linalg.norm(asp_raw, axis=-1, keepdims=True)
+    arc_raw = rng.standard_normal((N_ug, 4, Da)).astype(np.float32)
+    arc_raw /= np.linalg.norm(arc_raw, axis=-1, keepdims=True)
+    dyn_raw = rng.standard_normal((N_ug, 16)).astype(np.float32)
+
+    # Different "train" distribution so train ZCA != eval-catalog ZCA
+    tr_asp = rng.standard_normal((128, M, Da)).astype(np.float32) * 2.0 + 0.5
+    tr_asp /= np.linalg.norm(tr_asp, axis=-1, keepdims=True)
+    mu_tr, mat_tr = t731.fit_aspect_p01_zca(tr_asp, eps_ratio=0.02)
+
+    arts = np.arange(N_ug, dtype=np.int64)
+    h_idx = np.stack([(np.arange(4) + u * 4) % N_ug for u in range(U_ug)], axis=0).astype(np.int64)
+    h_mask = np.ones((U_ug, 4), dtype=bool)
+    pool_list, tgt_list, pool_ptr, tgt_ptr = [], [], [0], [0]
+    for u in range(U_ug):
+        seen = set(h_idx[u].tolist())
+        pl = [i for i in range(N_ug) if i not in seen]
+        pool_list.extend(pl)
+        pool_ptr.append(len(pool_list))
+        tgt_list.append(pl[0])
+        tgt_ptr.append(len(tgt_list))
+
+    ug_p = tmp_path / "ug_p11.npz"
+    np.savez(
+        ug_p,
+        aspects=asp_raw, arc_tokens=arc_raw, dynamics_16=dyn_raw, arts=arts,
+        h_idx=h_idx, h_mask=h_mask, h_tier=np.ones((U_ug, 4), dtype=np.int64),
+        h_dt=np.full((U_ug, 4), 100.0, dtype=np.float32), h_sess=np.zeros((U_ug, 4), dtype=np.int64),
+        h_plays=np.ones((U_ug, 4), dtype=np.float32), h_comp=np.ones((U_ug, 4), dtype=np.float32),
+        s_idx=h_idx, s_plays=np.ones((U_ug, 4), dtype=np.float32), s_sticky=np.zeros((U_ug, 4), dtype=np.float32),
+        s_mask=h_mask, pool_ptr=np.asarray(pool_ptr, dtype=np.int64), pool_idx=np.asarray(pool_list, dtype=np.int64),
+        target_ptr=np.asarray(tgt_ptr, dtype=np.int64), target_idx=np.asarray(tgt_list, dtype=np.int64),
+    )
+
+    zca_state = {"mu": torch.from_numpy(mu_tr), "mat": torch.from_numpy(mat_tr), "enabled": True}
+    ev_tr = t731.OnlineUG1kEvaluator(ug_p, n_users=U_ug, l_fast=4, l_slow=4, apply_p01_zca=True, aspect_zca_state=zca_state)
+    assert ev_tr.aspect_zca_mode == "train_aspect_zca_state"
+    expected_asp = t731.apply_aspect_p01_zca(asp_raw, mu_tr, mat_tr)
+    assert float(np.max(np.abs(ev_tr.cat_asp - expected_asp))) < 1e-6
+
+    # Non-identity W_item_a parity when Phase-2 resets hstu.item_aspect_proj = I
+    torch.manual_seed(17)
+    hcfg = AudioHSTUConfig.tiny(d_aspect=Da, scoring_mode="hybrid_coupled")
+    hstu_p1 = AudioHSTUColBERT(hcfg).eval()
+    with torch.no_grad():
+        hstu_p1.item_aspect_proj.add_(torch.randn_like(hstu_p1.item_aspect_proj) * 0.2)
+    w_item = hstu_p1.item_aspect_proj.detach().clone()
+    hstu_p2 = copy.deepcopy(hstu_p1).eval()
+    hstu_p2.configure_item_projection_trainable(False, reset_to_identity=True)
+
+    ev_folded = t731.OnlineUG1kEvaluator(
+        ug_p, n_users=U_ug, l_fast=4, l_slow=4, aspect_zca_state=zca_state, item_aspect_proj=w_item
+    )
+    m_p1 = ev_tr.evaluate(hstu_p1, torch.device("cpu"))
+    m_p2 = ev_folded.evaluate(hstu_p2, torch.device("cpu"))
+    assert abs(m_p1["ug1k_cold_ndcg@20"] - m_p2["ug1k_cold_ndcg@20"]) < 1e-6
+    assert abs(m_p1["ug1k_roc_auc"] - m_p2["ug1k_roc_auc"]) < 1e-6
+
+
+def test_audit8_p1_2_phase1_resume_auto_restores_aspect_zca_state(tmp_path: Path) -> None:
+    """Audit-8 P1-2: Phase-1 --resume auto-restores saved aspect_zca_state even if --apply-p01-zca is omitted."""
+    import train_731_v6e1 as t731
+
+    shard_dir = tmp_path / "mega_p12_zca"
+    _write_synthetic_mega_shard(shard_dir, oad_value=1)
+    rng = np.random.default_rng(802)
+    emb_npz = tmp_path / "pre_p12.npz"
+    asp = rng.standard_normal((128, 8, 32)).astype(np.float32)
+    asp /= np.linalg.norm(asp, axis=-1, keepdims=True)
+    np.savez(
+        emb_npz,
+        aspects=asp,
+        arc_tokens=rng.standard_normal((128, 4, 32)).astype(np.float32),
+        dynamics_16=rng.standard_normal((128, 16)).astype(np.float32),
+    )
+
+    p1_cfg = t731.Train731Config(
+        mode="hstu_only", preset="tiny", batch_size=2, l_fast=16, l_slow=16, k_causal=4,
+        u_static=16, micro_bs=8, queue_size=8, steps=1, log_every=1, save_every=1, n_uniform_negs=4,
+    )
+    p1_res = t731.run_mega_training(
+        p1_cfg, mega_shard_dir=shard_dir, out_dir=tmp_path / "p1_a",
+        preextracted_emb_path=emb_npz, apply_p01_zca_train=True, device_spec="cpu",
+    )
+    p1_ck = torch.load(p1_res["checkpoint"], map_location="cpu", weights_only=False)
+    assert isinstance(p1_ck.get("aspect_zca_state"), dict)
+
+    # Resume WITHOUT apply_p01_zca_train=True -> MUST auto-restore exact saved aspect_zca_state!
+    p1_res_cfg = t731.Train731Config(
+        mode="hstu_only", preset="tiny", batch_size=2, l_fast=16, l_slow=16, k_causal=4,
+        u_static=16, micro_bs=8, queue_size=8, steps=2, log_every=1, save_every=1, n_uniform_negs=4,
+    )
+    res2 = t731.run_mega_training(
+        p1_res_cfg, mega_shard_dir=shard_dir, out_dir=tmp_path / "p1_b",
+        preextracted_emb_path=emb_npz, resume_path=Path(p1_res["checkpoint"]),
+        apply_p01_zca_train=False, device_spec="cpu",
+    )
+    ck2 = torch.load(res2["checkpoint"], map_location="cpu", weights_only=False)
+    assert isinstance(ck2.get("aspect_zca_state"), dict) and ck2["aspect_zca_state"].get("enabled") is True
+    assert torch.allclose(p1_ck["aspect_zca_state"]["mu"], ck2["aspect_zca_state"]["mu"], atol=0.0)
+    assert torch.allclose(p1_ck["aspect_zca_state"]["mat"], ck2["aspect_zca_state"]["mat"], atol=0.0)
+
+
+def test_audit8_p1_3_phase2_anchor_622b_from_init_encoder_ckpt_or_fail_closed(tmp_path: Path) -> None:
+    """Audit-8 P1-3: Phase-2 initializes ref_622b_encoder from --init-encoder-ckpt when --warmstart-622b is omitted."""
+    import train_731_v6e1 as t731
+
+    shard_dir = tmp_path / "mega_p13_anc"
+    _write_synthetic_mega_shard(shard_dir, oad_value=1)
+    enc_cfg = EncoderV3Config.tiny()
+    enc = EncoderV3ChunkAggNet(enc_cfg).eval()
+    init_enc_p = tmp_path / "v3_init.pt"
+    torch.save({"encoder_state": enc.state_dict(), "encoder_cfg": enc_cfg.to_dict()}, init_enc_p)
+
+    # 1. --init-encoder-ckpt WITHOUT --warmstart-622b activates anchor_622b_active=True!
+    p2_cfg = t731.Train731Config(
+        mode="joint_cotrain", preset="tiny", warmstart_622b="", anchor_622b_weight=0.05,
+        batch_size=2, l_fast=16, l_slow=16, k_causal=4, u_static=16, micro_bs=8,
+        queue_size=8, steps=1, log_every=1, save_every=1, n_uniform_negs=4,
+    )
+    res = t731.run_mega_training(
+        p2_cfg, mega_shard_dir=shard_dir, out_dir=tmp_path / "p2_anc",
+        init_encoder_ckpt=init_enc_p, device_spec="cpu",
+    )
+    assert res["anchor_622b_active"] is True
+
+    # 2. Adversarial mutant: preset='base' with anchor_622b_weight > 0 and neither warmstart nor init_encoder fails closed!
+    bad_cfg = t731.Train731Config(
+        mode="joint_cotrain", preset="base", warmstart_622b="", anchor_622b_weight=0.05,
+        batch_size=2, l_fast=16, l_slow=16, k_causal=4, u_static=16, micro_bs=8,
+        queue_size=8, steps=1, log_every=1, save_every=1, n_uniform_negs=4,
+    )
+    with pytest.raises(ValueError, match="P1-3"):
+        t731.run_mega_training(bad_cfg, mega_shard_dir=shard_dir, out_dir=tmp_path / "p2_bad", device_spec="cpu")

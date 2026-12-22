@@ -27,6 +27,10 @@ from eigenrhythm.encoder_v3.model import (
     compute_relative_window_positions,
     mask_mix_db_from_dynamics,
 )
+from eigenrhythm.encoder_v3.zca import (
+    apply_aspect_p01_zca,
+    fit_aspect_p01_zca,
+)
 
 __all__ = [
     "ASPECT_NAMES_8",
@@ -40,6 +44,7 @@ __all__ = [
     "EncoderV3LossOutput",
     "SongStructureAggNet",
     "TemperedAttentiveStatsPool",
+    "apply_aspect_p01_zca",
     "apply_variable_w_crop_dropout",
     "compute_622b_anchor_loss",
     "compute_aspect_uniformity_loss",
@@ -49,5 +54,6 @@ __all__ = [
     "compute_preview_parity_dino_loss",
     "compute_relative_window_positions",
     "compute_vocal_lyric_teacher_loss",
+    "fit_aspect_p01_zca",
     "mask_mix_db_from_dynamics",
 ]

@@ -144,3 +144,50 @@ def test_mutant_collapse_geometry_detector_flags_collapsed_vs_diverse() -> None:
     assert abs(res_div["cross_user_score_corr"]) < 0.05
     assert abs(res_div["within_user_proto_cos"]) < 0.10
     assert res_div["g_u_eff"] > 7.99
+
+
+def test_audit8_p0_2_prepare_eval_aspects_phase1_and_phase2_no_double_zca() -> None:
+    """Audit-8 P0-2: Phase-1 applies exact saved aspect_zca_state; Phase-2 NEVER double-ZCAs; NaN fails closed."""
+    import torch
+
+    from eigenrhythm.encoder_v3 import apply_aspect_p01_zca, fit_aspect_p01_zca
+
+    mod = _load_eval_module()
+    rng = np.random.default_rng(731)
+    asp_raw = rng.standard_normal((64, 8, 16)).astype(np.float32)
+    asp_raw /= np.linalg.norm(asp_raw, axis=-1, keepdims=True)
+    mu, mat = fit_aspect_p01_zca(asp_raw, eps_ratio=0.02)
+    expected_zca = apply_aspect_p01_zca(asp_raw, mu, mat)
+
+    # 1. Phase-1 checkpoint with saved aspect_zca_state -> applies exact saved (mu, mat)
+    ck_p1 = {"aspect_zca_state": {"mu": torch.from_numpy(mu), "mat": torch.from_numpy(mat), "enabled": True}}
+    got_p1, mode_p1, already_p1 = mod.prepare_eval_aspects_for_hstu(
+        asp_raw, ck_p1, is_phase2_encoder_npz=False, npz_aspect_zca_enabled=False, fallback_apply_p01_zca=False
+    )
+    assert mode_p1 == "ckpt_aspect_zca_state" and already_p1 is True
+    assert float(np.max(np.abs(got_p1 - expected_zca))) < 1e-6
+
+    # 2. Phase-2 checkpoint with ZCA baked into EncoderV3.agg_net -> NEVER double-ZCA even if fallback=True
+    ck_p2 = {
+        "encoder_state": {"agg_net.aspect_zca_enabled": torch.tensor(True)},
+        "aspect_zca_state": {"mu": torch.from_numpy(mu), "mat": torch.from_numpy(mat), "enabled": True},
+    }
+    got_p2, mode_p2, already_p2 = mod.prepare_eval_aspects_for_hstu(
+        expected_zca, ck_p2, is_phase2_encoder_npz=True, npz_aspect_zca_enabled=False, fallback_apply_p01_zca=True
+    )
+    assert mode_p2 == "encoder_baked_zca" and already_p2 is True
+    assert float(np.max(np.abs(got_p2 - expected_zca))) == 0.0
+
+    # 3. NPZ metadata flag aspect_zca_enabled=True also prevents double-ZCA even without ckpt encoder_state
+    got_npz, mode_npz, already_npz = mod.prepare_eval_aspects_for_hstu(
+        expected_zca, {}, is_phase2_encoder_npz=False, npz_aspect_zca_enabled=True, fallback_apply_p01_zca=True
+    )
+    assert mode_npz == "encoder_baked_zca" and already_npz is True
+    assert float(np.max(np.abs(got_npz - expected_zca))) == 0.0
+
+    # 4. Adversarial mutant: NaN in saved aspect_zca_state must fail closed
+    bad_mat = mat.copy()
+    bad_mat[0, 0, 0] = np.nan
+    ck_bad = {"aspect_zca_state": {"mu": torch.from_numpy(mu), "mat": torch.from_numpy(bad_mat), "enabled": True}}
+    with pytest.raises(ValueError, match="non-finite"):
+        mod.prepare_eval_aspects_for_hstu(asp_raw, ck_bad, is_phase2_encoder_npz=False)
