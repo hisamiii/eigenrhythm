@@ -1288,27 +1288,34 @@ class AudioHSTUColBERT(nn.Module):
                     torch.zeros_like(slow_memory_proj.aspects, device=device, dtype=torch.float32),
                 )
                 if bool(self.cfg.in_context_ridge_enabled) and self.raw_ridge_lam is not None:
-                    # Pure-audio redundancy de-duplication over user's own history (zero artist_id!)
-                    dedup_a = float(self.cfg.in_context_ridge_dedup_alpha)
-                    if dedup_a > 0.0:
-                        h_flat = _safe_l2_normalize(sm_asp.reshape(B, sm_asp.shape[1], -1), dim=-1)
-                        sim_hh = torch.bmm(h_flat, h_flat.transpose(1, 2))
-                        n_sim = (F.relu(sim_hh - 0.30) * sm_vm.float().unsqueeze(1)).sum(dim=-1).clamp_min(1.0)
-                        sm_w_eff = sm_w / n_sim.pow(dedup_a)
-                    else:
-                        sm_w_eff = sm_w
-                    # Exact differentiable primal per-aspect Ridge: (H^T diag(w) H + lam_a I)^{-1} H^T w
-                    # Uses native XLA HLO Cholesky + TriangularSolve (SPD since lam_a >= 1.0, zero CPU fallback!)
-                    Da_r = int(self.cfg.d_aspect)
-                    Hw = sm_asp * sm_w_eff[:, :, None, None]
-                    lam_a = (F.softplus(self.raw_ridge_lam.float()) + 1.0).view(1, self.cfg.n_aspects, 1, 1)
-                    eye_r = torch.eye(Da_r, device=device, dtype=torch.float32).view(1, 1, Da_r, Da_r)
-                    A_r = torch.einsum("blai,blaj->baij", Hw, sm_asp) + lam_a * eye_r
-                    L_r = torch.linalg.cholesky(A_r)
-                    q_slow_base = _safe_l2_normalize(
-                        torch.cholesky_solve(Hw.sum(dim=1).unsqueeze(-1), L_r).squeeze(-1),
-                        dim=-1,
-                    )
+                    # P0-4: Execute entire dedup + Gram + symmetrization + Cholesky + solve in strict FP32
+                    # outside bf16 autocast so high-play-count histories never lose SPD or crash Cholesky!
+                    amp_dev_r = "cuda" if device.type == "cuda" else ("xla" if device.type == "xla" else "cpu")
+                    with torch.amp.autocast(device_type=amp_dev_r, enabled=False):
+                        sm_asp_f = sm_asp.float()
+                        sm_w_f = sm_w.float()
+                        # Pure-audio redundancy de-duplication over user's own history (zero artist_id!)
+                        dedup_a = float(self.cfg.in_context_ridge_dedup_alpha)
+                        if dedup_a > 0.0:
+                            h_flat = _safe_l2_normalize(sm_asp_f.reshape(B, sm_asp_f.shape[1], -1), dim=-1)
+                            sim_hh = torch.bmm(h_flat, h_flat.transpose(1, 2))
+                            n_sim = (F.relu(sim_hh - 0.30) * sm_vm.float().unsqueeze(1)).sum(dim=-1).clamp_min(1.0)
+                            sm_w_eff = sm_w_f / n_sim.pow(dedup_a)
+                        else:
+                            sm_w_eff = sm_w_f
+                        # Exact differentiable primal per-aspect Ridge: (H^T diag(w) H + lam_a I)^{-1} H^T w
+                        # Uses native XLA HLO Cholesky + TriangularSolve (SPD since lam_a >= 1.0, zero CPU fallback!)
+                        Da_r = int(self.cfg.d_aspect)
+                        Hw = sm_asp_f * sm_w_eff[:, :, None, None]
+                        lam_a = (F.softplus(self.raw_ridge_lam.float()) + 1.0).view(1, self.cfg.n_aspects, 1, 1)
+                        eye_r = torch.eye(Da_r, device=device, dtype=torch.float32).view(1, 1, Da_r, Da_r)
+                        A_raw = torch.einsum("blai,blaj->baij", Hw, sm_asp_f)
+                        A_r = 0.5 * (A_raw + A_raw.transpose(-1, -2)) + lam_a * eye_r
+                        L_r = torch.linalg.cholesky(A_r)
+                        q_slow_base = _safe_l2_normalize(
+                            torch.cholesky_solve(Hw.sum(dim=1).unsqueeze(-1), L_r).squeeze(-1),
+                            dim=-1,
+                        )
                 else:
                     sm_w_norm = sm_w / sm_w_sum.clamp_min(1e-6)
                     q_slow_base = _safe_l2_normalize(torch.einsum("bs,bsad->bad", sm_w_norm, sm_asp), dim=-1)
@@ -1572,7 +1579,6 @@ def fuse_item_projection_into_encoder(
             f"audio_hstu item_aspect_proj {tuple(w_item.shape)}"
         )
     M, Da, _ = w_head.shape
-    w_h_f = w_head.detach().float()
     w_i_f = w_item.detach().to(device=w_head.device, dtype=torch.float32)
 
     if extra_rotations is not None:
@@ -1581,14 +1587,29 @@ def fuse_item_projection_into_encoder(
             raise ValueError(f"extra_rotations shape must be {(M, Da, Da)}, got {tuple(r_f.shape)}")
         if not bool(torch.isfinite(r_f).all().item()):
             raise ValueError("extra_rotations contains non-finite values")
-        combined = torch.bmm(torch.bmm(w_i_f, r_f), w_h_f)
+        w_eff = torch.bmm(w_i_f, r_f)
     else:
-        combined = torch.bmm(w_i_f, w_h_f)
+        w_eff = w_i_f
 
-    if not bool(torch.isfinite(combined).all().item()):
-        raise ValueError("Fused projection contains non-finite values")
+    # P0-1: When EncoderV3 has frozen P0-1 affine ZCA enabled (applied AFTER final_aspect_proj + L2Norm),
+    # W_item_a acts AFTER ZCA: L2Norm(W_item @ L2Norm((x - mu) @ W_zca)) == L2Norm((x - mu) @ (W_zca @ W_item^T)).
+    # Folding into aspect_zca_mat preserves exact step-0 handoff parity (max|d_logits| < 1e-5)!
+    has_zca = bool(getattr(encoder_v3, "has_aspect_zca", lambda: False)())
+    if has_zca:
+        w_zca = encoder_v3.agg_net.aspect_zca_mat
+        combined = torch.bmm(w_zca.detach().float(), w_eff.transpose(-1, -2))
+        if not bool(torch.isfinite(combined).all().item()):
+            raise ValueError("Fused ZCA projection contains non-finite values")
+        w_zca.copy_(combined.to(dtype=w_zca.dtype))
+        fused_target = "aspect_zca_mat"
+    else:
+        w_h_f = w_head.detach().float()
+        combined = torch.bmm(w_eff, w_h_f)
+        if not bool(torch.isfinite(combined).all().item()):
+            raise ValueError("Fused projection contains non-finite values")
+        w_head.copy_(combined.to(dtype=w_head.dtype))
+        fused_target = "final_aspect_proj"
 
-    w_head.copy_(combined.to(dtype=w_head.dtype))
     if reset_hstu_proj:
         eye = torch.eye(Da, device=w_item.device, dtype=w_item.dtype).unsqueeze(0).expand(M, Da, Da)
         w_item.copy_(eye)
@@ -1598,4 +1619,5 @@ def fuse_item_projection_into_encoder(
         "d_aspect": int(Da),
         "used_extra_rotations": extra_rotations is not None,
         "reset_hstu_proj": bool(reset_hstu_proj),
+        "fused_target": fused_target,
     }

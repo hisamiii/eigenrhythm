@@ -886,6 +886,7 @@ def test_gate_gradcache_partial_valid_and_droppath_parity() -> None:
             uniformity_var_weight=uniformity_w,
             cross_aspect_decorr_weight=uniformity_w,
             vocal_teacher_weight=0.0,
+            w_item_norm_reg_weight=0.0,
         )
 
         # ---- Run GradCache step ----
@@ -2883,3 +2884,458 @@ def test_731_anti_collapse_guards_in_context_ridge_and_encoder_step0() -> None:
         cf_ref = F.normalize(F.normalize(c0, dim=-1) + F.normalize(c1, dim=-1), dim=-1)
         cos_td = float((eo["aspects"][:, TASTE_DIRECT_ASPECT_INDEX] * cf_ref).sum(dim=-1).mean().item())
     assert cos_td > 0.985, f"Step-0 v_taste_direct corrupted by residual noise: cos={cos_td}"
+
+
+# ---------------------------------------------------------------------------
+# Audit #7 Regression Tests (ALL 4 P0 Blockers + ALL 3 P1 Findings)
+# ---------------------------------------------------------------------------
+
+
+def test_audit7_p0_1_phase1_zca_to_phase2_exact_handoff_and_fresh_moco(tmp_path: Path) -> None:
+    """P0-1: Embedded frozen ZCA in EncoderV3 gives <1e-4 Phase-1->Phase-2 handoff parity & fresh MoCo queue."""
+    import train_731_v6e1 as t731
+
+    torch.manual_seed(7001)
+    ecfg = EncoderV3Config.tiny()
+    enc = EncoderV3ChunkAggNet(ecfg).eval()
+    Da = ecfg.d_aspect
+    N, S, Tf = 24, 2, 36
+    wf = torch.randn(N, S, 240, Tf)
+    wa = torch.randn(N, S, Tf, 4)
+    wm = torch.ones(N, S, dtype=torch.bool)
+
+    with torch.no_grad():
+        raw_out = enc.forward_windows(wf, wa, wm, include_cf=True)
+    raw_asp = raw_out["aspects"].cpu().numpy()
+
+    # 1. Fit P0-1 ZCA and verify EncoderV3 embedded ZCA matches numpy apply_aspect_p01_zca (<1e-5)
+    mu_z, mat_z = t731.fit_aspect_p01_zca(raw_asp, eps_ratio=0.02)
+    zca_asp_np = t731.apply_aspect_p01_zca(raw_asp, mu_z, mat_z)
+    enc.set_aspect_zca(torch.from_numpy(mu_z), torch.from_numpy(mat_z))
+    assert enc.has_aspect_zca()
+    with torch.no_grad():
+        zca_out = enc.forward_windows(wf, wa, wm, include_cf=True)
+    diff_zca = float((zca_out["aspects"] - torch.from_numpy(zca_asp_np)).abs().max().item())
+    assert diff_zca < 1e-5, f"Embedded ZCA mismatch vs apply_aspect_p01_zca: max_abs={diff_zca}"
+
+    # 2. Phase-1 (pre-extracted ZCA + non-identity W_item_a) -> Phase-2 (live EncoderV3 with folded W_item_a)
+    hcfg = AudioHSTUConfig.tiny(d_aspect=Da, scoring_mode="hybrid_coupled")
+    hstu = AudioHSTUColBERT(hcfg).eval()
+    with torch.no_grad():
+        hstu.item_aspect_proj.add_(0.15 * torch.randn_like(hstu.item_aspect_proj))
+
+    hist_f1 = TrackV3Features(
+        aspects=torch.from_numpy(zca_asp_np[:8]).unsqueeze(0).expand(2, 8, 8, Da).clone(),
+        arc_tokens=raw_out["arc_tokens"][:8].unsqueeze(0).expand(2, 8, ecfg.n_arc_tokens, Da).clone(),
+        dynamics_16=raw_out["dynamics_16"][:8].unsqueeze(0).expand(2, 8, ecfg.dynamics_dim).clone(),
+    )
+    cand_f1 = TrackV3Features(
+        aspects=torch.from_numpy(zca_asp_np[8:20]),
+        arc_tokens=raw_out["arc_tokens"][8:20],
+        dynamics_16=raw_out["dynamics_16"][8:20],
+    )
+    eng = _make_synthetic_engagement(2, 8, seed=7002)
+    hm = torch.ones(2, 8, dtype=torch.bool)
+    with torch.no_grad():
+        logits_p1 = hstu(hist_f1, eng, hm, cand_f1)["logits"]
+
+    fuse_info = fuse_item_projection_into_encoder(enc, hstu, reset_hstu_proj=True)
+    assert fuse_info["fused_target"] == "aspect_zca_mat"
+    with torch.no_grad():
+        live_out = enc.forward_windows(wf, wa, wm, include_cf=True)
+        hist_f2 = TrackV3Features(
+            aspects=live_out["aspects"][:8].unsqueeze(0).expand(2, 8, 8, Da).clone(),
+            arc_tokens=live_out["arc_tokens"][:8].unsqueeze(0).expand(2, 8, ecfg.n_arc_tokens, Da).clone(),
+            dynamics_16=live_out["dynamics_16"][:8].unsqueeze(0).expand(2, 8, ecfg.dynamics_dim).clone(),
+        )
+        cand_f2 = TrackV3Features(
+            aspects=live_out["aspects"][8:20],
+            arc_tokens=live_out["arc_tokens"][8:20],
+            dynamics_16=live_out["dynamics_16"][8:20],
+        )
+        logits_p2 = hstu(hist_f2, eng, hm, cand_f2)["logits"]
+    max_d_logits = float((logits_p1 - logits_p2).abs().max().item())
+    assert max_d_logits < 1e-4, f"Phase-1->Phase-2 ZCA handoff drift too large: max|d_logits|={max_d_logits}"
+
+    # 3. Legacy EncoderV3 checkpoint without aspect_zca_* keys loads cleanly under strict=True
+    legacy_sd = {k: v for k, v in enc.state_dict().items() if "aspect_zca_" not in k}
+    enc_leg = EncoderV3ChunkAggNet(ecfg).eval()
+    enc_leg.load_state_dict(legacy_sd, strict=True)
+    assert not enc_leg.has_aspect_zca()
+
+    # 4. End-to-end run_mega_training Phase-1 (with ZCA) -> Phase-2: installs ZCA and resets MoCo queue (no stale load)
+    shard_dir = tmp_path / "mega_p01"
+    _write_synthetic_mega_shard(shard_dir, oad_value=1)
+    emb_npz = tmp_path / "preext_tiny.npz"
+    rng = np.random.default_rng(7003)
+    asp_all = rng.standard_normal((200, 8, Da)).astype(np.float32)
+    asp_all /= np.maximum(np.linalg.norm(asp_all, axis=-1, keepdims=True), 1e-6)
+    np.savez(emb_npz, aspects=asp_all)
+
+    p1_dir = tmp_path / "p1_run"
+    p1_cfg = t731.Train731Config(
+        mode="hstu_only", preset="tiny", batch_size=2, l_fast=16, l_slow=16, k_causal=4,
+        u_static=32, micro_bs=8, queue_size=8, steps=2, log_every=2, save_every=2, n_uniform_negs=8,
+    )
+    p1_res = t731.run_mega_training(
+        p1_cfg, mega_shard_dir=shard_dir, out_dir=p1_dir, preextracted_emb_path=emb_npz,
+        apply_p01_zca_train=True, device_spec="cpu",
+    )
+    p1_ckpt = torch.load(p1_res["checkpoint"], map_location="cpu", weights_only=False)
+    assert isinstance(p1_ckpt.get("aspect_zca_state"), dict) and p1_ckpt["aspect_zca_state"].get("enabled") is True
+    # Tag Phase-1 MoCo item_ids with a sentinel value to verify Phase-2 does NOT load stale Phase-1 MoCo state
+    p1_ckpt["moco_queue_state"]["item_ids"].fill_(999999)
+    p1_ckpt["moco_queue_state"]["valid"].fill_(True)
+    p1_tagged = tmp_path / "p1_tagged.pt"
+    torch.save(p1_ckpt, p1_tagged)
+
+    p2_dir = tmp_path / "p2_run"
+    p2_cfg = t731.Train731Config(
+        mode="joint_cotrain", preset="tiny", batch_size=2, l_fast=16, l_slow=16, k_causal=4,
+        u_static=16, micro_bs=8, queue_size=8, steps=1, log_every=1, save_every=1, n_uniform_negs=4,
+    )
+    p2_res = t731.run_mega_training(
+        p2_cfg, mega_shard_dir=shard_dir, out_dir=p2_dir, init_hstu_ckpt=p1_tagged, device_spec="cpu",
+    )
+    p2_ckpt = torch.load(p2_res["checkpoint"], map_location="cpu", weights_only=False)
+    assert p2_res["handoff_fuse_info"]["fused_target"] == "aspect_zca_mat"
+    assert bool(p2_ckpt["encoder_state"]["agg_net.aspect_zca_enabled"].item()) is True
+    assert not bool((p2_ckpt["moco_queue_state"]["item_ids"] == 999999).any().item()), "Stale Phase-1 MoCo queue leaked into Phase 2!"
+
+
+def test_audit7_p0_2_phase2_online_ug1k_catches_live_encoder_collapse(tmp_path: Path) -> None:
+    """P0-2: OnlineUG1kEvaluator fails closed on rank-1 live EncoderV3 collapse even with healthy frozen npz."""
+    import train_731_v6e1 as t731
+
+    rng = np.random.default_rng(7021)
+    N, U, Da = 64, 6, 32
+    asp = rng.standard_normal((N, 8, Da)).astype(np.float32)
+    asp /= np.maximum(np.linalg.norm(asp, axis=-1, keepdims=True), 1e-6)
+    arc = rng.standard_normal((N, 4, Da)).astype(np.float32)
+    arc /= np.maximum(np.linalg.norm(arc, axis=-1, keepdims=True), 1e-6)
+    dyn = np.zeros((N, 16), dtype=np.float32)
+    arts = np.arange(N, dtype=np.int64)
+    h_idx = rng.integers(0, N, size=(U, 8), dtype=np.int64)
+    h_mask = np.ones((U, 8), dtype=bool)
+    h_tier = np.full((U, 8), 2, dtype=np.int64)
+    h_dt = np.full((U, 8), 60.0, dtype=np.float32)
+    h_sess = np.zeros((U, 8), dtype=np.int64)
+    h_plays = np.ones((U, 8), dtype=np.float32)
+    h_comp = np.ones((U, 8), dtype=np.float32)
+    s_idx = h_idx.copy()
+    s_plays = np.ones((U, 8), dtype=np.float32)
+    s_sticky = np.zeros((U, 8), dtype=np.float32)
+    s_mask = np.ones((U, 8), dtype=bool)
+    pool_idx = np.tile(np.arange(N, dtype=np.int64), U)
+    pool_ptr = np.arange(0, (U + 1) * N, N, dtype=np.int64)
+    target_idx = np.arange(U, dtype=np.int64)
+    target_ptr = np.arange(0, U + 1, dtype=np.int64)
+
+    npz_p = tmp_path / "mini_ug1k.npz"
+    np.savez(
+        npz_p, aspects=asp, arc_tokens=arc, dynamics_16=dyn, arts=arts,
+        h_idx=h_idx, h_mask=h_mask, h_tier=h_tier, h_dt=h_dt, h_sess=h_sess,
+        h_plays=h_plays, h_comp=h_comp, s_idx=s_idx, s_plays=s_plays, s_sticky=s_sticky,
+        s_mask=s_mask, pool_ptr=pool_ptr, pool_idx=pool_idx, target_ptr=target_ptr, target_idx=target_idx,
+    )
+    ev = t731.OnlineUG1kEvaluator(npz_p, n_users=U, l_fast=8, l_slow=8)
+    hstu = AudioHSTUColBERT(AudioHSTUConfig.tiny(d_aspect=Da, aspect_gate_floor=0.55)).eval()
+    hstu.configure_item_projection_trainable(False, reset_to_identity=True)
+
+    # Healthy isotropic live aspects -> PASS
+    live_healthy = F.normalize(torch.randn(32, 8, Da), dim=-1)
+    m_ok = ev.evaluate(hstu, torch.device("cpu"), live_aspects=live_healthy)
+    assert m_ok["collapse_guard_pass"] == 1.0, f"Healthy live aspects should pass guard: {m_ok}"
+    assert m_ok["ug1k_live_aspect_cos_max"] < 0.45
+    assert m_ok["ug1k_live_aspect_pr_min"] >= 4.0
+
+    # Mutant 1: Rank-1 collapsed live aspects (all items near-identical on aspect 0) -> FAIL CLOSED
+    live_collapsed = live_healthy.clone()
+    v0 = F.normalize(torch.randn(1, Da), dim=-1)
+    live_collapsed[:, 0, :] = F.normalize(v0.expand(32, Da) + 0.01 * torch.randn(32, Da), dim=-1)
+    m_col = ev.evaluate(hstu, torch.device("cpu"), live_aspects=live_collapsed)
+    assert m_col["collapse_guard_pass"] == 0.0, f"Rank-1 live collapse was NOT caught: {m_col}"
+    assert m_col["ug1k_live_aspect_cos_max"] > 0.90
+    assert m_col["ug1k_live_aspect_pr_min"] < 1.5
+
+    # Mutant 2: Live EncoderV3 with rank-1 collapsed final_aspect_proj passed via encoder + probe_windows -> FAIL CLOSED
+    enc = EncoderV3ChunkAggNet(EncoderV3Config.tiny()).eval()
+    with torch.no_grad():
+        u_vec = F.normalize(torch.randn(Da, 1), dim=0)
+        enc.agg_net.final_aspect_proj[0].copy_(u_vec @ u_vec.T)
+    probe_win = {
+        "window_feats": torch.randn(16, 2, 240, 36),
+        "window_aux": torch.randn(16, 2, 36, 4),
+        "window_mask": torch.ones(16, 2, dtype=torch.bool),
+    }
+    m_enc_col = ev.evaluate(hstu, torch.device("cpu"), encoder=enc, probe_windows=probe_win)
+    assert m_enc_col["collapse_guard_pass"] == 0.0, f"Collapsed live EncoderV3 was NOT caught: {m_enc_col}"
+
+    # Mutant 3: NaN in live aspects -> FAIL CLOSED
+    live_nan = live_healthy.clone()
+    live_nan[0, 0, 0] = float("nan")
+    m_nan = ev.evaluate(hstu, torch.device("cpu"), live_aspects=live_nan)
+    assert m_nan["collapse_guard_pass"] == 0.0
+
+
+def test_audit7_p0_3_moco_queue_zero_history_pos_dup_leaks(tmp_path: Path) -> None:
+    """P0-3: MoCoAspectQueue stores real item_ids and masks 100% of history, positives, and live duplicates."""
+    import train_731_v6e1 as t731
+
+    torch.manual_seed(7031)
+    shard_dir = tmp_path / "mega_p03"
+    _write_synthetic_mega_shard(shard_dir, oad_value=0)
+    sampler = t731.MegaTasteGraphSampler(shard_dir, batch_size=4, l_fast=16, l_slow=16, k_causal=4, n_shared_negs=8, seed=7031)
+    Da = 32
+    hstu = AudioHSTUColBERT(AudioHSTUConfig.tiny(d_aspect=Da)).train()
+    loss_fn = AudioHSTULoss(AudioHSTULossConfig())
+    moco = t731.MoCoAspectQueue(queue_size=16, n_aspects=8, d_aspect=Da)
+    store = t731.DeterministicHashAudioStore(d_aspect=Da, seed=7031)
+
+    # Step 1 populates MoCo queue with real item IDs
+    b1 = sampler.sample_batch()
+    p1 = t731.pack_mega_batch_to_static_u(b1, u_static=32, device="cpu")
+    feats1 = store.fetch_features(p1["unique_item_ids"], p1["unique_valid_mask_np"], device=torch.device("cpu"))
+    t731.run_phase1_hstu_step(
+        hstu=hstu, hstu_loss_fn=loss_fn, moco_queue=moco, bank_feats=feats1,
+        unique_valid_mask=p1["unique_valid_mask"], hist_local_idx=p1["hist_local_idx"],
+        hist_mask=p1["hist_mask"], eng=p1["eng"], slow_local_idx=p1["slow_local_idx"],
+        slow_plays=p1["slow_plays"], slow_sticky=p1["slow_sticky"], slow_mask=p1["slow_mask"],
+        cand_local_idx=p1["cand_local_idx"], pos_mask_live=p1["pos_mask_live"],
+        self_exclude_mask_live=p1["self_exclude_mask_live"],
+        unique_item_ids=p1["unique_item_ids_t"],
+        hist_item_ids_raw=p1["hist_item_ids_raw"],
+        slow_item_ids_raw=p1["slow_item_ids_raw"],
+        pos_item_ids_raw=p1["pos_item_ids_raw"],
+        use_bf16=False,
+    )
+    assert bool((moco.item_ids[moco.valid] >= 0).all().item()), "MoCo queue did not store real item_ids!"
+
+    # Step 2: intentionally plant user 0's history item, slow item, true positive, and live dup into MoCo queue
+    b2 = sampler.sample_batch()
+    p2 = t731.pack_mega_batch_to_static_u(b2, u_static=32, device="cpu")
+    u0_hist_id = int(p2["hist_item_ids_raw"][0, 0].item())
+    u0_slow_id = int(p2["slow_item_ids_raw"][0, 0].item())
+    u0_pos_id = int(p2["pos_item_ids_raw"][0, 0].item())
+    live_dup_id = int(p2["unique_item_ids_t"][0].item())
+    assert u0_hist_id >= 0 and u0_slow_id >= 0 and u0_pos_id >= 0 and live_dup_id >= 0
+    with torch.no_grad():
+        moco.valid[:4] = True
+        moco.item_ids[0] = u0_hist_id
+        moco.item_ids[1] = u0_slow_id
+        moco.item_ids[2] = u0_pos_id
+        moco.item_ids[3] = live_dup_id
+        moco.valid[4] = True
+        moco.item_ids[4] = 888888  # completely disjoint clean negative
+
+    u_vm = p2["unique_valid_mask"]
+    cand_ids = p2["unique_item_ids_t"][p2["cand_local_idx"]]
+    q_excl = t731._build_moco_exclude_mask(
+        moco_queue=moco, q_valid=moco.valid, B=4, device=torch.device("cpu"),
+        cand_item_ids_live=cand_ids, cand_valid_live=u_vm[p2["cand_local_idx"]],
+        unique_item_ids=p2["unique_item_ids_t"], u_vm=u_vm,
+        hist_local_idx=p2["hist_local_idx"], hist_mask=p2["hist_mask"],
+        slow_local_idx=p2["slow_local_idx"], slow_mask=p2["slow_mask"],
+        hist_item_ids_raw=p2["hist_item_ids_raw"],
+        slow_item_ids_raw=p2["slow_item_ids_raw"],
+        pos_item_ids_raw=p2["pos_item_ids_raw"],
+    )
+    assert bool(q_excl[0, 0].item()) is True, "User history item leaked in MoCo queue!"
+    assert bool(q_excl[0, 1].item()) is True, "User slow-memory item leaked in MoCo queue!"
+    assert bool(q_excl[0, 2].item()) is True, "User true positive leaked as false negative in MoCo queue!"
+    assert bool(q_excl[:, 3].all().item()) is True, "Live-candidate duplicate leaked in MoCo queue!"
+    assert bool(q_excl[0, 4].item()) is False, "Clean disjoint MoCo negative was falsely masked!"
+
+    # Also verify Phase-2 GradCache populates real item_ids into MoCo queue
+    enc = EncoderV3ChunkAggNet(EncoderV3Config.tiny()).train()
+    moco2 = t731.MoCoAspectQueue(queue_size=16, n_aspects=8, d_aspect=Da)
+    win2 = store.fetch_windows(p2["unique_item_ids"], p2["unique_valid_mask_np"], device=torch.device("cpu"))
+    t731.run_v3_gradcache_step(
+        encoder=enc, hstu=hstu, hstu_loss_fn=loss_fn, moco_queue=moco2,
+        unique_window_feats=win2["window_feats"], unique_window_aux=win2["window_aux"],
+        unique_window_mask=win2["window_mask"], unique_valid_mask=p2["unique_valid_mask"],
+        hist_local_idx=p2["hist_local_idx"], hist_mask=p2["hist_mask"], eng=p2["eng"],
+        slow_local_idx=p2["slow_local_idx"], slow_plays=p2["slow_plays"],
+        slow_sticky=p2["slow_sticky"], slow_mask=p2["slow_mask"],
+        cand_local_idx=p2["cand_local_idx"], pos_mask_live=p2["pos_mask_live"],
+        self_exclude_mask_live=p2["self_exclude_mask_live"],
+        unique_item_ids=p2["unique_item_ids_t"],
+        hist_item_ids_raw=p2["hist_item_ids_raw"],
+        slow_item_ids_raw=p2["slow_item_ids_raw"],
+        pos_item_ids_raw=p2["pos_item_ids_raw"],
+        micro_bs=8, cfg=t731.Train731Config(preset="tiny", u_static=32, micro_bs=8), use_bf16=False,
+    )
+    assert bool((moco2.item_ids[moco2.valid] >= 0).all().item()), "Phase-2 GradCache did not populate MoCo item_ids!"
+
+
+def test_audit7_p0_4_hybrid_coupled_cholesky_bf16_autocast_spd() -> None:
+    """P0-4: hybrid_coupled in-context Ridge Cholesky stays strict FP32 SPD under bf16 autocast at D=256, L_slow=256."""
+    torch.manual_seed(7041)
+    Da = 256
+    cfg = AudioHSTUConfig.tiny(
+        d_aspect=Da,
+        d_model=128,
+        n_heads=4,
+        max_slow_len=256,
+        scoring_mode="hybrid_coupled",
+        in_context_ridge_enabled=True,
+    )
+    model = AudioHSTUColBERT(cfg).eval()
+    # Set raw_ridge_lam so softplus(raw_ridge_lam) + 1.0 == 1.001 (tightest SPD margin!)
+    with torch.no_grad():
+        assert model.raw_ridge_lam is not None
+        model.raw_ridge_lam.fill_(math.log(math.expm1(0.001)))
+
+    B, Lf, Ls, C = 2, 8, 256, 12
+    hist = _make_synthetic_track_feats((B, Lf), d_aspect=Da, seed=7042)
+    cand = _make_synthetic_track_feats((C,), d_aspect=Da, seed=7043)
+    eng = _make_synthetic_engagement(B, Lf, seed=7044)
+    hm = torch.ones(B, Lf, dtype=torch.bool)
+    # Near-collinear high-play-count slow history (plays=1e4) that broke bf16 Gram SPD
+    base_v = F.normalize(torch.randn(B, 1, 8, Da), dim=-1)
+    slow_asp = F.normalize(base_v + 0.05 * torch.randn(B, Ls, 8, Da), dim=-1)
+    slow_in = SlowMemoryInput(
+        aspects=slow_asp,
+        play_count=torch.full((B, Ls), 1e4, dtype=torch.float32),
+        sticky_flag=torch.ones(B, Ls, dtype=torch.float32),
+        valid_mask=torch.ones(B, Ls, dtype=torch.bool),
+    )
+
+    with torch.no_grad():
+        out_fp32 = model(hist, eng, hm, cand, slow_memory=slow_in)
+        with torch.amp.autocast(device_type="cpu", dtype=torch.bfloat16):
+            out_bf16 = model(hist, eng, hm, cand, slow_memory=slow_in)
+
+    assert torch.isfinite(out_fp32["logits"]).all()
+    assert torch.isfinite(out_bf16["logits"]).all()
+    assert torch.isfinite(out_bf16["q_base_cent"]).all()
+    # In-context Ridge base centroid MUST match fp32 closely (zero bf16 Cholesky blowup!)
+    cent_diff = float((out_fp32["q_base_cent"].float() - out_bf16["q_base_cent"].float()).abs().max().item())
+    assert cent_diff < 5e-3, f"bf16 autocast drifted q_base_cent Cholesky: max_abs={cent_diff}"
+
+
+def test_audit7_p1_1_pre_l2_norms_phase2_wired_and_eval_parity() -> None:
+    """P1-1: pre_l2_aspect_norms preserved in forward_windows, w_item_norm_reg wired in Phase 2, eval formula exact."""
+    import eval_731_v3_hstu as e731
+    import train_731_v6e1 as t731
+
+    torch.manual_seed(7111)
+    ecfg = EncoderV3Config.tiny()
+    enc = EncoderV3ChunkAggNet(ecfg).eval()
+    with torch.no_grad():
+        enc.agg_net.agg_gate.fill_(0.4)
+        enc.agg_net.final_aspect_proj.mul_(1.5)
+    wf = torch.randn(4, 2, 240, 36)
+    wa = torch.randn(4, 2, 36, 4)
+    wm = torch.ones(4, 2, dtype=torch.bool)
+
+    with torch.no_grad():
+        fw_out = enc.forward_windows(wf, wa, wm, include_cf=True)
+        ev_out = e731._forward_encoder_v3_full_for_eval(enc, wf, wa, wm, use_bf16=False)
+    assert "pre_l2_aspect_norms" in fw_out
+    diff_eval = float((fw_out["pre_l2_aspect_norms"].float() - ev_out["pre_l2_aspect_norms"].float()).abs().max().item())
+    assert diff_eval < 1e-4, f"eval_731_v3_hstu pre_l2_aspect_norms drifted from EncoderV3: max_abs={diff_eval}"
+
+    # Verify w_item_norm_reg_weight > 0 produces live norm_reg loss and grad on final_aspect_proj in Phase-2 GradCache
+    enc.train()
+    hstu = AudioHSTUColBERT(AudioHSTUConfig.tiny(d_aspect=ecfg.d_aspect)).train()
+    loss_fn = AudioHSTULoss(AudioHSTULossConfig())
+    moco = t731.MoCoAspectQueue(queue_size=8, n_aspects=8, d_aspect=ecfg.d_aspect)
+    u_vm = torch.ones(4, dtype=torch.bool)
+    h_loc = torch.tensor([[0, 1], [2, 3]], dtype=torch.long)
+    hm = torch.ones(2, 2, dtype=torch.bool)
+    eng = _make_synthetic_engagement(2, 2, seed=7112)
+    c_loc = torch.arange(4, dtype=torch.long)
+    pm = torch.zeros(2, 4, dtype=torch.bool)
+    pm[0, 2] = True
+    pm[1, 0] = True
+    res = t731.run_v3_gradcache_step(
+        encoder=enc, hstu=hstu, hstu_loss_fn=loss_fn, moco_queue=moco,
+        unique_window_feats=wf, unique_window_aux=wa, unique_window_mask=wm, unique_valid_mask=u_vm,
+        hist_local_idx=h_loc, hist_mask=hm, eng=eng,
+        slow_local_idx=None, slow_plays=None, slow_sticky=None, slow_mask=None,
+        cand_local_idx=c_loc, pos_mask_live=pm, micro_bs=2,
+        cfg=t731.Train731Config(preset="tiny", u_static=4, micro_bs=2, w_item_norm_reg_weight=0.5, anchor_622b_weight=0.0),
+        use_bf16=False,
+    )
+    assert float(res["loss_item_norm_reg"].item()) > 0.05, f"w_item_norm_reg unwired in Phase 2: {res['loss_item_norm_reg']}"
+    assert float(res["pre_l2_aspect_norm_mean"].item()) > 1.2
+    assert enc.agg_net.final_aspect_proj.grad is not None and float(enc.agg_net.final_aspect_proj.grad.abs().max().item()) > 0.0
+
+
+def test_audit7_p1_2_run_mega_training_restores_hstu_cfg_on_init_and_resume(tmp_path: Path) -> None:
+    """P1-2: run_mega_training restores saved hstu_cfg non-tensor fields on --resume and --init-hstu-ckpt (<1e-6)."""
+    import train_731_v6e1 as t731
+
+    shard_dir = tmp_path / "mega_p12"
+    _write_synthetic_mega_shard(shard_dir, oad_value=1)
+    p1_dir = tmp_path / "p1_custom"
+    p1_cfg = t731.Train731Config(
+        mode="hstu_only", preset="tiny", batch_size=2, l_fast=16, l_slow=16, k_causal=4,
+        u_static=32, micro_bs=8, queue_size=8, steps=1, log_every=1, save_every=1, n_uniform_negs=4,
+        scoring_mode="coupled_maxsim", aspect_gate_floor=0.25, aspect_gate_temp=2.2,
+    )
+    p1_res = t731.run_mega_training(p1_cfg, mega_shard_dir=shard_dir, out_dir=p1_dir, device_spec="cpu")
+    p1_ckpt_p = Path(p1_res["checkpoint"])
+
+    # Resume with DIFFERENT CLI cfg defaults -> MUST keep checkpoint's scoring_mode & floats!
+    res_dir = tmp_path / "p1_resumed"
+    diff_cfg = t731.Train731Config(
+        mode="hstu_only", preset="tiny", batch_size=2, l_fast=16, l_slow=16, k_causal=4,
+        u_static=32, micro_bs=8, queue_size=8, steps=2, log_every=1, save_every=1, n_uniform_negs=4,
+        scoring_mode="hybrid_coupled", aspect_gate_floor=0.55, aspect_gate_temp=1.5,
+    )
+    res_out = t731.run_mega_training(diff_cfg, mega_shard_dir=shard_dir, out_dir=res_dir, resume_path=p1_ckpt_p, device_spec="cpu")
+    res_ckpt = torch.load(res_out["checkpoint"], map_location="cpu", weights_only=False)
+    assert res_ckpt["hstu_cfg"]["scoring_mode"] == "coupled_maxsim"
+    assert abs(float(res_ckpt["hstu_cfg"]["aspect_gate_floor"]) - 0.25) < 1e-6
+    assert abs(float(res_ckpt["hstu_cfg"]["aspect_gate_temp"]) - 2.2) < 1e-6
+
+    # Init Phase-2 with DIFFERENT CLI cfg defaults -> MUST preserve Phase-1 hstu_cfg non-tensor fields!
+    p2_dir = tmp_path / "p2_init"
+    p2_cfg = t731.Train731Config(
+        mode="joint_cotrain", preset="tiny", batch_size=2, l_fast=16, l_slow=16, k_causal=4,
+        u_static=16, micro_bs=8, queue_size=8, steps=1, log_every=1, save_every=1, n_uniform_negs=4,
+        scoring_mode="aspect_maxsim", aspect_gate_floor=0.70, aspect_gate_temp=0.9,
+    )
+    p2_out = t731.run_mega_training(p2_cfg, mega_shard_dir=shard_dir, out_dir=p2_dir, init_hstu_ckpt=p1_ckpt_p, device_spec="cpu")
+    p2_ckpt = torch.load(p2_out["checkpoint"], map_location="cpu", weights_only=False)
+    assert p2_ckpt["hstu_cfg"]["scoring_mode"] == "coupled_maxsim"
+    assert abs(float(p2_ckpt["hstu_cfg"]["aspect_gate_floor"]) - 0.25) < 1e-6
+    assert abs(float(p2_ckpt["hstu_cfg"]["aspect_gate_temp"]) - 2.2) < 1e-6
+
+
+def test_audit7_p1_3_dynamic_q_mix_and_eval_val_loss_q_pad_parity(tmp_path: Path) -> None:
+    """P1-3: exact dynamic q_mix from n_extra_negs_kept normalizes to 1.0 + _eval_val_loss Q-pad parity."""
+    import train_731_v6e1 as t731
+
+    shard_dir = tmp_path / "mega_p13"
+    _write_synthetic_mega_shard(shard_dir, oad_value=1)
+    sampler = t731.MegaTasteGraphSampler(shard_dir, batch_size=4, l_fast=16, l_slow=16, k_causal=4, n_shared_negs=32, seed=7131)
+
+    tr_items = sampler._train_items
+    for k_kept in (0, 5, 32):
+        lq = sampler.lookup_log_q(tr_items, use_mixture=True, n_uniform_kept=k_kept)
+        z_sum = float(np.sum(np.exp(lq.astype(np.float64))))
+        assert abs(z_sum - 1.0) < 1e-4, f"Dynamic q_mix not normalized for n_uniform_kept={k_kept}: sum={z_sum}"
+
+    # Verify smaller n_uniform_kept lowers tail proposal probability vs inflated n_shared_negs=32
+    lq_0 = sampler.lookup_log_q(tr_items, use_mixture=True, n_uniform_kept=0)
+    lq_32 = sampler.lookup_log_q(tr_items, use_mixture=True, n_uniform_kept=32)
+    min_item_idx = int(np.argmin(sampler._item_counts[tr_items]))
+    assert float(lq_0[min_item_idx]) < float(lq_32[min_item_idx]), "Dynamic q_mix failed to reduce tail proposal at k=0!"
+
+    # Verify pack_mega_batch_to_static_u reports exact n_extra_negs_kept (0 when U_static is tight)
+    b = sampler.sample_batch()
+    p_tight = t731.pack_mega_batch_to_static_u(b, u_static=8, device="cpu")
+    assert p_tight["n_extra_negs_kept"] == 0
+
+    # Verify _eval_val_loss runs cleanly with Q-padded candidate dim (val_batches=1)
+    out_dir = tmp_path / "p13_run"
+    cfg = t731.Train731Config(
+        mode="hstu_only", preset="tiny", batch_size=2, l_fast=16, l_slow=16, k_causal=4,
+        u_static=16, micro_bs=8, queue_size=8, steps=1, log_every=1, save_every=1, n_uniform_negs=4,
+    )
+    res = t731.run_mega_training(cfg, mega_shard_dir=shard_dir, out_dir=out_dir, val_batches=1, device_spec="cpu")
+    assert math.isfinite(res["metrics"]["val_loss_total"])
+    assert math.isfinite(res["metrics"]["val_loss_infonce"])

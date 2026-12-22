@@ -416,6 +416,14 @@ class SongStructureAggNet(nn.Module):
         self.final_aspect_proj = nn.Parameter(
             torch.eye(self.d_aspect, dtype=torch.float32).unsqueeze(0).repeat(self.n_aspects, 1, 1)
         )
+        # Optional frozen P0-1 affine ZCA whitening buffers (Phase-1 <-> Phase-2 exact space parity!)
+        self.register_buffer("aspect_zca_mu", torch.zeros(self.n_aspects, self.d_aspect, dtype=torch.float32))
+        self.register_buffer(
+            "aspect_zca_mat",
+            torch.eye(self.d_aspect, dtype=torch.float32).unsqueeze(0).repeat(self.n_aspects, 1, 1),
+        )
+        self.register_buffer("aspect_zca_enabled", torch.tensor(False, dtype=torch.bool))
+        self._use_aspect_zca: bool = False
 
         # K_s = 4 structural arc cross-attention queries (intro, body, peak, outro)
         self.arc_queries = nn.Parameter(
@@ -427,6 +435,62 @@ class SongStructureAggNet(nn.Module):
         self.arc_k_proj = nn.Linear(self.d_agg, self.d_agg, bias=False)
         self.arc_v_proj = nn.Linear(self.d_agg, self.d_agg, bias=False)
         self.arc_out_proj = nn.Linear(self.d_agg, self.d_aspect, bias=False)
+
+    def _load_from_state_dict(
+        self,
+        state_dict: dict[str, Any],
+        prefix: str,
+        local_metadata: dict[str, Any],
+        strict: bool,
+        missing_keys: list[str],
+        unexpected_keys: list[str],
+        error_msgs: list[str],
+    ) -> None:
+        # Backward compatibility with pre-ZCA EncoderV3 checkpoints under strict=True
+        for buf_name, default_val in (
+            ("aspect_zca_mu", torch.zeros(self.n_aspects, self.d_aspect, dtype=torch.float32)),
+            (
+                "aspect_zca_mat",
+                torch.eye(self.d_aspect, dtype=torch.float32).unsqueeze(0).repeat(self.n_aspects, 1, 1),
+            ),
+            ("aspect_zca_enabled", torch.tensor(False, dtype=torch.bool)),
+        ):
+            k = prefix + buf_name
+            if k not in state_dict:
+                state_dict[k] = default_val.to(device=self.aspect_zca_mu.device)
+        super()._load_from_state_dict(
+            state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
+        )
+        self._use_aspect_zca = bool(self.aspect_zca_enabled.detach().cpu().item())
+
+    @torch.no_grad()
+    def set_aspect_zca(self, mu: torch.Tensor, mat: torch.Tensor, *, enabled: bool = True) -> None:
+        """Install frozen per-aspect P0-1 ZCA whitening transform `(mu, W_zca)` into registered buffers."""
+        mu_f = mu.detach().to(device=self.aspect_zca_mu.device, dtype=torch.float32)
+        mat_f = mat.detach().to(device=self.aspect_zca_mat.device, dtype=torch.float32)
+        if tuple(mu_f.shape) != (self.n_aspects, self.d_aspect):
+            raise ValueError(f"aspect_zca_mu shape must be {(self.n_aspects, self.d_aspect)}, got {tuple(mu_f.shape)}")
+        if tuple(mat_f.shape) != (self.n_aspects, self.d_aspect, self.d_aspect):
+            raise ValueError(
+                f"aspect_zca_mat shape must be {(self.n_aspects, self.d_aspect, self.d_aspect)}, got {tuple(mat_f.shape)}"
+            )
+        if not bool(torch.isfinite(mu_f).all().item()) or not bool(torch.isfinite(mat_f).all().item()):
+            raise ValueError("aspect_zca_mu / aspect_zca_mat must be strictly finite")
+        self.aspect_zca_mu.copy_(mu_f)
+        self.aspect_zca_mat.copy_(mat_f)
+        self.aspect_zca_enabled.fill_(bool(enabled))
+        self._use_aspect_zca = bool(enabled)
+
+    @torch.no_grad()
+    def clear_aspect_zca(self) -> None:
+        self.aspect_zca_mu.zero_()
+        eye = torch.eye(self.d_aspect, device=self.aspect_zca_mat.device, dtype=torch.float32).unsqueeze(0)
+        self.aspect_zca_mat.copy_(eye.expand(self.n_aspects, self.d_aspect, self.d_aspect))
+        self.aspect_zca_enabled.fill_(False)
+        self._use_aspect_zca = False
+
+    def has_aspect_zca(self) -> bool:
+        return bool(self._use_aspect_zca)
 
     def forward(
         self,
@@ -512,7 +576,12 @@ class SongStructureAggNet(nn.Module):
         gate = torch.tanh(self.agg_gate.float()).unsqueeze(0)  # (1, 8, 1)
         raw_aspects = base_aspects + gate * delta_aspects
         proj_aspects = torch.einsum("aij,baj->bai", self.final_aspect_proj.float(), raw_aspects)
-        song_aspects = _safe_l2_normalize(proj_aspects, dim=-1).to(dtype=dtype)
+        song_aspects = _safe_l2_normalize(proj_aspects, dim=-1)
+        if self._use_aspect_zca:
+            xc = song_aspects - self.aspect_zca_mu.float().unsqueeze(0)
+            xw = torch.einsum("bad,adk->bak", xc, self.aspect_zca_mat.float())
+            song_aspects = _safe_l2_normalize(xw, dim=-1)
+        song_aspects = song_aspects.to(dtype=dtype)
         song_aspects = torch.where(has_any[:, None, None], song_aspects, torch.zeros_like(song_aspects))
         pre_l2_norms = proj_aspects.norm(dim=-1)
         pre_l2_norms = torch.where(has_any[:, None], pre_l2_norms, torch.zeros_like(pre_l2_norms))
@@ -592,6 +661,25 @@ class EncoderV3ChunkAggNet(nn.Module):
         if isinstance(pool, TemperedAttentiveStatsPool):
             pool.set_temperature(float(temperature))
         self.cfg.pool_cf_temperature = float(temperature)
+
+    def set_aspect_zca(self, mu: torch.Tensor, mat: torch.Tensor, *, enabled: bool = True) -> None:
+        """Install frozen per-aspect P0-1 ZCA whitening transform into `self.agg_net`."""
+        self.agg_net.set_aspect_zca(mu, mat, enabled=enabled)
+
+    def clear_aspect_zca(self) -> None:
+        self.agg_net.clear_aspect_zca()
+
+    def has_aspect_zca(self) -> bool:
+        return self.agg_net.has_aspect_zca()
+
+    def get_aspect_zca_state(self) -> dict[str, Any] | None:
+        if not self.agg_net.has_aspect_zca():
+            return None
+        return {
+            "mu": self.agg_net.aspect_zca_mu.detach().cpu().clone(),
+            "mat": self.agg_net.aspect_zca_mat.detach().cpu().clone(),
+            "enabled": True,
+        }
 
     def configure_stage2_unfreezing(self, unfreeze_top_blocks: int = 4) -> dict[str, int]:
         """Freeze lower Level-1 trunk blocks while keeping top `N` blocks + heads + aspects + AggNet trainable."""
@@ -893,6 +981,7 @@ class EncoderV3ChunkAggNet(nn.Module):
 
         out: dict[str, torch.Tensor] = {
             "aspects": agg["aspects"],
+            "pre_l2_aspect_norms": agg["pre_l2_aspect_norms"],
             "arc_tokens": agg["arc_tokens"],
             "dynamics_16": agg["dynamics_16"],
             "window_weights": agg["window_weights"],

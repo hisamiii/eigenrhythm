@@ -202,13 +202,9 @@ def _forward_encoder_v3_full_for_eval(
             zero_taste_direct=False,
         )
 
-    # Compute exact pre-L2Norm aspect norms after final_aspect_proj (arXiv:2611.03456 diagnostic)
+    # P1-1: Use exact EncoderV3 SongStructureAggNet pre-L2Norm aspect norms (single source of truth, zero drift!)
     w_norm = agg["window_weights"].float()  # (B, S)
-    base_aspects = (chunk_aspects.float() * w_norm[:, :, None, None]).sum(dim=1)  # (B, 8, Da)
-    # Apply final_aspect_proj to base_aspects to measure linear projection norm growth
-    proj_w = encoder.agg_net.final_aspect_proj.detach().float()  # (8, Da, Da)
-    proj_base = torch.einsum("mad,bmd->bma", proj_w, base_aspects)
-    pre_l2_norms = proj_base.norm(dim=-1)  # (B, 8)
+    pre_l2_norms = agg["pre_l2_aspect_norms"].float()  # (B, 8)
 
     # Per-chunk #622b heads in fp32 (re-normalized for unit-sphere heads outside autocast)
     def _rs(t: torch.Tensor, norm: bool = False) -> torch.Tensor:
