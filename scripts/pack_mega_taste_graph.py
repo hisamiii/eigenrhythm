@@ -626,7 +626,12 @@ def main() -> int:
         require_sealed_mpd=True,
         require_s2026_final_test=True,
     )
-    cat = build_catalog_lookup(data_dir, emb_dir, blocklist)
+    cat = build_catalog_lookup(
+        data_dir,
+        emb_dir,
+        blocklist,
+        wave34_manifest_path=lb_dir / "stage2_wide_pairs/wave34_train_manifest.json",
+    )
     n_tracks = cat["n_tracks"]
     artist_ids_cat = cat["artist_ids_cat"]
     blocked_tracks = cat["blocked_tracks"]
