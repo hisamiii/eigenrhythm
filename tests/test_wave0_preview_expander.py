@@ -456,6 +456,103 @@ def test_shard_packer_upload_cap_fails_closed(tmp_path: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
+# bandcamp tail: pure parsing / policy functions (no network)
+# ---------------------------------------------------------------------------
+
+
+def test_bandcamp_slugify_and_challenge_policy() -> None:
+    assert H.bandcamp_slugify("Wolves in the Throne Room") == "wolvesinthethroneroom"
+    assert H.bandcamp_slugify("!!") == ""
+    # DNS label limit: long transliterated names must not crash URL construction
+    assert len(H.bandcamp_slugify("a" * 200)) == 63
+    assert len(H.bandcamp_slugify("siyaahi dhanji acharya neil c k " * 10)) <= 63
+    # hard gates and challenge pages are detected; normal pages are not
+    assert H.bandcamp_challenge_detected(403, b"") is True
+    assert H.bandcamp_challenge_detected(429, b"") is True
+    assert H.bandcamp_challenge_detected(200, b"<html>Please verify you are human</html>") is True
+    assert H.bandcamp_challenge_detected(200, b"<html><body>normal album page</body></html>") is False
+
+
+def test_preview_arcname_bandcamp() -> None:
+    assert H.preview_arcname({"source": "bandcamp_preview", "bandcamp_track_id": "99", "preview_url": "https://t4.bcbits.com/stream/x/mp3-128/1"}) == "bc_99.mp3"
+
+
+class _FakeBc:
+    """Canned bandcamp pages: /music lists one album; album page carries data-tralbum."""
+
+    def __init__(self, challenge_album: bool = False) -> None:
+        self.challenge_album = challenge_album
+        self.n_requests = 0
+        self.n_429 = 0
+        self.n_403 = 0
+        self.n_challenges = 0
+        import html as _html
+        import json as _json
+
+        tralbum = {
+            "current": {"title": "Demo", "artist": "Tail Artist"},
+            "trackinfo": [
+                {"title": "Song One", "duration": 200.0, "track_id": 11, "file": {"mp3-128": "https://t4.bcbits.com/stream/aaa/mp3-128/11"}},
+                {"title": "Song Two", "duration": 180.0, "track_id": 12, "file": {"mp3-128": "https://t4.bcbits.com/stream/bbb/mp3-128/12"}},
+                {"title": "No Stream", "duration": 100.0, "track_id": 13, "file": {}},
+            ],
+        }
+        self.album_html = (
+            '<html><div data-tralbum="' + _html.escape(_json.dumps(tralbum), quote=True) + '"></div></html>'
+        ).encode()
+        self.music_html = b'<html><a href="/album/demo">Demo</a><a href="/album/demo2">Demo2</a></html>'
+
+    def get(self, url: str):
+        self.n_requests += 1
+        if url.endswith("/music"):
+            return 200, self.music_html, False
+        if "/album/" in url:
+            if self.challenge_album:
+                self.n_challenges += 1
+                return 403, b"<html>captcha challenge</html>", True
+            return 200, self.album_html, False
+        return 404, b"", False
+
+
+def test_bandcamp_artist_streams_parsing_and_caps() -> None:
+    bc = _FakeBc()
+    streams, stats = H.bandcamp_artist_streams(bc, "Tail Artist", max_albums=1, max_tracks=40)
+    assert stats["challenge"] == 0
+    assert stats["albums"] == 1  # capped by max_albums
+    assert len(streams) == 2  # track without mp3-128 file is skipped
+    assert streams[0]["source"] == "bandcamp_preview"
+    assert streams[0]["bandcamp_track_id"] == "11"
+    assert streams[0]["preview_url"].startswith("https://t4.bcbits.com/stream/")
+    assert streams[0]["artist"] == "Tail Artist"
+
+
+def test_bandcamp_artist_streams_aborts_on_challenge() -> None:
+    bc = _FakeBc(challenge_album=True)
+    streams, stats = H.bandcamp_artist_streams(bc, "Tail Artist")
+    assert streams == []
+    assert stats["challenge"] == 1
+
+
+def test_bandcamp_artist_streams_miss_and_search_fallback() -> None:
+    class _MissBc(_FakeBc):
+        def get(self, url: str):
+            self.n_requests += 1
+            if "bandcamp.com/search" in url:
+                return 200, b'<a href="https://realslug.bandcamp.com/music">x</a>', False
+            if url.startswith("https://realslug.bandcamp.com/music"):
+                return 200, self.music_html, False
+            if "/album/" in url:
+                return 200, self.album_html, False
+            return 404, b"", False
+
+    bc = _MissBc()
+    streams, stats = H.bandcamp_artist_streams(bc, "No Such Slug Artist")
+    assert stats["page_miss"] == 1
+    # found via search-page fallback subdomain; fake /music lists 2 albums x 2 streams
+    assert len(streams) == 4
+
+
+# ---------------------------------------------------------------------------
 # real-data read-only smoke probe (skipped when local data/ is absent)
 # ---------------------------------------------------------------------------
 

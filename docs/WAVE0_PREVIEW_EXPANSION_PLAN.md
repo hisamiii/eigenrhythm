@@ -160,6 +160,35 @@ Colab harvester should use parallel download workers to saturate the NIC. At 468
 a 4 GiB shard holds ~9,200 Deezer previews (~4,300 iTunes M4A); the ~8,000 previews/shard
 planning figure is consistent.
 
+### 4.4 Bandcamp fallback tail (three live probe rounds, 2026-12-23)
+
+Bandcamp has no public preview API; the tail resolves artist public pages
+(`{slug}.bandcamp.com/music` -> album links -> `data-tralbum` JSON ->
+`trackinfo[].file["mp3-128"]` bcbits stream URLs), single-threaded at >= 1.2 s between
+requests, with 429/403 backoff and clean abort on any CAPTCHA/Cloudflare challenge
+(never bypassed; the harvester disables the tail after 3 consecutive challenges).
+
+| round | cohort | result |
+|---|---|---|
+| 1 | 40 deep-tail artists, strict both-miss filter | 1/40 missed both; that 1 had no bandcamp page either (0 hits) |
+| 2 | 150 miss-biased tail artists -> 13 strict both-miss + 39 partial-miss, 30 bandcamp-probed | 0/30 hits; the strict-miss tail is dominated by noise strings (compilation credits, "bts recommended for you", translated names), not real artists; 51 requests, 0 x 429, 0 x 403, 0 challenges |
+| 3 | 5 positive-control bandcamp artists + 13 deezer-weak real-underground targets (ascii, lb_stage1 20-500) | controls 4/5 hit (19-40 streams each; 1 slug-guess 404); weak cohort 1/13 hit ("exit dream", 20 streams) -- the rest are again collaboration-credit strings; 48 requests, 0 x 429, 0 x 403, 0 challenges |
+
+Measured bandcamp stream physics (positive controls, ffprobe-verified): full-track
+MP3 128 kbps (measured 129,282 bps), 44.1 kHz stereo, bcbits stream URLs expire
+(`p`/`ts` params) so download immediately; full-stream download 13.36 mb/s single
+file; bounded 1.25 MB range-prefix downloads 1.39 mb/s (14 files). ffprobe reports
+the FULL track duration from the xing header even on truncated prefixes, so the
+harvester derives prefix duration from bytes (nominal 128 kbps) for bandcamp and
+records `full_track_duration_s` from page metadata.
+
+Honest conclusion: bandcamp's incremental yield on the deezer+itunes-missed tail is
+small (1/13 on the realistic weak cohort, 0/30 on the strict-miss noise tail) because
+the missed population is mostly non-artist noise strings; where a real underground
+artist is missed, bandcamp carries them well (4/5 controls, up to 40 streams/artist).
+The tail is wired as optional `--enable-bandcamp-tail` (default off) with conservative
+single-threaded pacing, so it costs little when it finds nothing.
+
 ## 5. Yield & ETA estimates (300k and 500k tracks)
 
 Assumptions: combined artist-first resolution at 86.5 candidates/s (measured), match/accept rate
@@ -198,9 +227,18 @@ not the bottleneck at these sizes.
   `corpus.sqlite` + `fast_pack_p6f.npz`, `library.db`, sealed MPD `sealed_mpd_split.npz` +
   `sealed_mpd_manifest.json`, MTT `clip_info_final.csv`, and `outputs/lb_user_scale`
   s2026 manifests). There is deliberately no flag to skip this gate.
-- `tests/test_wave0_preview_expander.py` -- 17 deterministic tests incl. adversarial/mutant
+  **Bandcamp tail:** optional `--enable-bandcamp-tail` pass 3 resolves artists that the
+  Deezer+iTunes passes accepted nothing for, via bandcamp public pages (slug guess ->
+  /music -> album pages -> data-tralbum mp3-128 streams), single-threaded at
+  `--bandcamp-interval-s` (default 1.5 s), 429/403 backoff, clean abort on
+  CAPTCHA/Cloudflare challenges (never bypassed; tail disables itself after
+  `--bandcamp-max-consecutive-challenges` default 3), bounded `--bandcamp-max-bytes`
+  prefix downloads (default 600 KB ~ 37 s at 128 kbps) since bandcamp streams are
+  full tracks. See section 4.4 for measured hit rates.
+- `tests/test_wave0_preview_expander.py` -- 23 deterministic tests incl. adversarial/mutant
   checks (blocked artists dropped, audit raises on injected violations, covered tracks never
-  emitted, cap fails closed, packer resume) + 2 real-data read-only smoke probes.
+  emitted, cap fails closed, packer resume, bandcamp parsing/challenge-abort/slug-limit) +
+  2 real-data read-only smoke probes.
 - Live audit caches + probe report under `outputs/wave0_preview_expand/` (gitignored).
 
 ## 7. Verification run (this session)
@@ -214,7 +252,9 @@ not the bottleneck at these sizes.
 - Builder end-to-end on real data, three runs: local-signals-only (352,802 rows, audit 0
   violations), MPD cache (801,610 rows, audit 0 violations), final full cache
   (1,000,000 rows capped, 1,000,000 rows re-audited, 0 violations, wall 438 s).
-- Live probe: section 4 (real APIs, real uncovered targets, ffprobe-verified codecs).
+- Live probe: section 4 (real APIs, real uncovered targets, ffprobe-verified codecs),
+  including three bandcamp tail probe rounds (section 4.4; reports
+  `bandcamp_probe_report{,2,3}.json` under `outputs/wave0_preview_expand/`).
 - Live audits: MPD full clean scan (384 s), MLHD+ shard 0 (1,210 s, 1.33B lines), canonical
   join (248 s, 32.3M CSV rows).
 - Note: two intermediate builder runs were OOM-killed by global memory contention from other
@@ -242,4 +282,10 @@ not the bottleneck at these sizes.
   (4.29-10.06 MB/s); parallel-worker download throughput on Colab unverified.
 - Actual harvester end-to-end run against Drive (needs Colab + credentials + staged
   blocklist artifacts) not performed; `--resolve-only` mode and all pure logic are
-  unit-tested, and the live probe exercised the real resolver functions.
+  unit-tested, and the live probes exercised the real resolver functions (Deezer, iTunes,
+  Bandcamp).
+- Bandcamp tail hit rate on the strict both-miss population is genuinely low (0/30 round 2,
+  1/13 round 3 weak cohort) because that population is mostly non-artist noise strings;
+  positive controls confirm the pipeline works (4/5, up to 40 streams/artist). No CAPTCHA or
+  Cloudflare challenge was encountered in ~100 polite bandcamp requests, so the challenge
+  abort path is unit-tested but not live-triggered.

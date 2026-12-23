@@ -556,11 +556,194 @@ def preview_arcname(cand: Mapping[str, Any]) -> str:
         ext = ".mp3"
         tid = str(cand.get("deezer_track_id") or "")
         return f"dz_{tid}{ext}"
+    if cand.get("source") == "bandcamp_preview":
+        tid = str(cand.get("bandcamp_track_id") or "")
+        return f"bc_{tid}.mp3"
     ext = ".m4a"
     if ".mp3" in url.lower():
         ext = ".mp3"
     tid = str(cand.get("itunes_track_id") or "")
     return f"it_{tid}{ext}"
+
+
+# ---------------------------------------------------------------------------
+# Bandcamp fallback tail (optional, conservative, never bypasses challenges)
+# ---------------------------------------------------------------------------
+
+BANDCAMP_UA = "Mozilla/5.0 (X11; Linux x86_64; rv:128.0) Gecko/20100101 Firefox/128.0"
+BANDCAMP_CHALLENGE_MARKERS = (
+    "captcha",
+    "cf-challenge",
+    "cf-chl",
+    "ray id",
+    "checking your browser",
+    "attention required",
+    "verify you are human",
+)
+
+
+def bandcamp_slugify(name: str) -> str:
+    """Deterministic bandcamp subdomain slug guess from an artist name.
+
+    Truncated to 63 chars (DNS label limit) so long transliterated names cannot
+    crash URL construction.
+    """
+    import re as _re
+
+    return _re.sub(r"[^a-z0-9]+", "", name.lower())[:63]
+
+
+def bandcamp_challenge_detected(status: int, raw: bytes) -> bool:
+    """True when the response is a CAPTCHA/Cloudflare-style challenge or a hard gate.
+
+    Policy: detect and abort cleanly, NEVER attempt to bypass.
+    """
+    if status in (403, 429, 503):
+        return True
+    low = raw[:4000].decode("utf-8", errors="ignore").lower()
+    return any(m in low for m in BANDCAMP_CHALLENGE_MARKERS)
+
+
+class BandcampClient:
+    """Single-threaded polite bandcamp page client with 429/403 backoff and challenge abort."""
+
+    def __init__(self, *, min_interval_s: float = 1.5, max_retries: int = 2, timeout_s: float = 25.0) -> None:
+        self.min_interval_s = float(min_interval_s)
+        self.max_retries = int(max_retries)
+        self.timeout_s = float(timeout_s)
+        self._last = 0.0
+        self.n_requests = 0
+        self.n_429 = 0
+        self.n_403 = 0
+        self.n_challenges = 0
+
+    def get(self, url: str) -> tuple[int, bytes, bool]:
+        """GET a page; returns (status, body, challenge_detected). Backs off on 429/403."""
+        import urllib.error as _ue
+
+        wait = self.min_interval_s - (time.monotonic() - self._last)
+        if wait > 0:
+            time.sleep(wait)
+        self._last = time.monotonic()
+        status = 0
+        raw = b""
+        for attempt in range(self.max_retries + 1):
+            self.n_requests += 1
+            req = urllib.request.Request(url, headers={"User-Agent": BANDCAMP_UA})
+            try:
+                with urllib.request.urlopen(req, timeout=self.timeout_s) as r:
+                    status, raw = r.status, r.read()
+            except _ue.HTTPError as exc:
+                status, raw = exc.code, exc.read()
+            except Exception:  # noqa: BLE001
+                status, raw = 0, b""
+            if status == 429:
+                self.n_429 += 1
+                time.sleep(20.0 * (attempt + 1))
+                continue
+            if status == 403:
+                self.n_403 += 1
+                if bandcamp_challenge_detected(status, raw):
+                    self.n_challenges += 1
+                    return status, raw, True
+                time.sleep(10.0 * (attempt + 1))
+                continue
+            challenged = bandcamp_challenge_detected(status, raw)
+            if challenged:
+                self.n_challenges += 1
+            return status, raw, challenged
+        return status, raw, True
+
+
+def bandcamp_artist_streams(
+    bc: BandcampClient,
+    artist_name: str,
+    *,
+    max_albums: int = 4,
+    max_tracks: int = 40,
+) -> tuple[list[dict[str, Any]], dict[str, int]]:
+    """Resolve one artist's bandcamp public pages to mp3-128 stream candidates.
+
+    Flow: subdomain slug guess -> /music page -> album/track links -> album pages ->
+    data-tralbum JSON -> trackinfo[].file["mp3-128"]. Falls back to the bandcamp search
+    page when the slug guess 404s. Aborts the artist cleanly on any challenge.
+    """
+    import html as _html
+    import json as _json
+    import re as _re
+
+    stats = {"page_miss": 0, "challenge": 0, "albums": 0, "streams": 0}
+    slug = bandcamp_slugify(artist_name)
+    if not slug:
+        stats["page_miss"] = 1
+        return [], stats
+    base = f"https://{slug}.bandcamp.com"
+    status, raw, challenged = bc.get(f"{base}/music")
+    if challenged:
+        stats["challenge"] = 1
+        return [], stats
+    if status != 200:
+        stats["page_miss"] = 1
+        q = urllib.parse.quote(artist_name)
+        status2, raw2, ch2 = bc.get(f"https://bandcamp.com/search?q={q}&item_type=b")
+        if ch2:
+            stats["challenge"] = 1
+            return [], stats
+        m = _re.search(rb"https?://([a-z0-9-]+)\.bandcamp\.com", raw2) if status2 == 200 else None
+        if not m:
+            return [], stats
+        base = f"https://{m.group(1).decode()}.bandcamp.com"
+        status, raw, challenged = bc.get(f"{base}/music")
+        if challenged:
+            stats["challenge"] = 1
+            return [], stats
+        if status != 200:
+            return [], stats
+    text = raw.decode("utf-8", errors="ignore")
+    album_paths = sorted(set(_re.findall(r'href="(/(?:album|track)/[a-z0-9-]+)"', text)))[:max_albums]
+    streams: list[dict[str, Any]] = []
+    for ap in album_paths:
+        if len(streams) >= max_tracks:
+            break
+        status, raw, challenged = bc.get(base + ap)
+        if challenged:
+            stats["challenge"] = 1
+            break
+        if status != 200:
+            continue
+        stats["albums"] += 1
+        m = _re.search(r'data-tralbum="([^"]+)"', raw.decode("utf-8", errors="ignore"))
+        if not m:
+            continue
+        try:
+            doc = _json.loads(_html.unescape(m.group(1)))
+        except Exception:  # noqa: BLE001
+            continue
+        current = doc.get("current") or {}
+        artist_raw = str(current.get("artist") or doc.get("artist") or artist_name)
+        album_title = str(current.get("title") or "")
+        for t in doc.get("trackinfo") or []:
+            if len(streams) >= max_tracks:
+                break
+            file = t.get("file") or {}
+            url = file.get("mp3-128")
+            title = str(t.get("title") or "")
+            if not url or not title:
+                continue
+            streams.append(
+                {
+                    "source": "bandcamp_preview",
+                    "bandcamp_track_id": str(t.get("track_id") or t.get("id") or ""),
+                    "artist": artist_raw or artist_name,
+                    "title": title,
+                    "album": album_title,
+                    "preview_url": str(url),
+                    "duration_s": float(t.get("duration") or 0.0),
+                    "item_url": base + ap,
+                }
+            )
+    stats["streams"] = len(streams)
+    return streams, stats
 
 
 def partition_targets(rows: list[dict[str, Any]], *, shard_index: int, num_shards: int) -> list[dict[str, Any]]:
@@ -629,6 +812,7 @@ def filter_candidate(
         "deezer_artist_id": str(cand.get("deezer_artist_id") or ""),
         "recording_mbid": str(cand.get("recording_mbid") or ""),
         "artist_mbid": str(cand.get("artist_mbid") or ""),
+        "item_url": str(cand.get("item_url") or ""),
     }
     blocked, reason = T.is_candidate_blocked(rec, blocklist)
     if blocked:
@@ -655,6 +839,10 @@ class HarvesterStats:
     shards_uploaded: int = 0
     bytes_packed: int = 0
     bytes_uploaded: int = 0
+    bandcamp_artists_tried: int = 0
+    bandcamp_artists_hit: int = 0
+    bandcamp_streams: int = 0
+    bandcamp_challenges: int = 0
     started_at: float = field(default_factory=time.monotonic)
 
 
@@ -900,6 +1088,9 @@ class PreviewShardPacker:
                 "title": candidate.get("title", ""),
                 "deezer_track_id": candidate.get("deezer_track_id", ""),
                 "itunes_track_id": candidate.get("itunes_track_id", ""),
+                "bandcamp_track_id": candidate.get("bandcamp_track_id", ""),
+                "album": candidate.get("album", ""),
+                "item_url": candidate.get("item_url", ""),
                 "recording_mbid": candidate.get("recording_mbid", ""),
                 "artist_mbid": candidate.get("artist_mbid", ""),
                 "preview_url": candidate.get("preview_url", ""),
@@ -1017,13 +1208,22 @@ def resolve_track_pair(
     return cands
 
 
-def download_preview_to_file(url: str, dest: Path, *, timeout_s: float = 60.0) -> tuple[int, float]:
-    """Download a preview URL immediately (URLs expire fast); returns (bytes, seconds)."""
+def download_preview_to_file(url: str, dest: Path, *, timeout_s: float = 60.0, max_bytes: int = 0) -> tuple[int, float]:
+    """Download a preview URL immediately (URLs expire fast); returns (bytes, seconds).
+
+    `max_bytes > 0` requests a bounded prefix via HTTP Range (used for bandcamp
+    full-track streams, where only the first ~30-40s are wanted).
+    """
     t0 = time.perf_counter()
-    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    headers = {"User-Agent": USER_AGENT}
+    if max_bytes > 0:
+        headers["Range"] = f"bytes=0-{max_bytes - 1}"
+    req = urllib.request.Request(url, headers=headers)
     with urllib.request.urlopen(req, timeout=timeout_s) as r:
         data = r.read()
     dt = time.perf_counter() - t0
+    if max_bytes > 0:
+        data = data[:max_bytes]
     dest.write_bytes(data)
     return len(data), dt
 
@@ -1057,6 +1257,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--heartbeat-sec", type=float, default=DEFAULT_HEARTBEAT_SEC)
     p.add_argument("--resolve-only", action="store_true", help="dry run: resolve + match stats only, no download/upload")
     p.add_argument("--upload-workers", type=int, default=3)
+    p.add_argument("--enable-bandcamp-tail", action="store_true",
+                   help="fallback tail: resolve deezer+itunes-missed artists via bandcamp public pages")
+    p.add_argument("--bandcamp-interval-s", type=float, default=1.5, help="min seconds between bandcamp page requests")
+    p.add_argument("--bandcamp-max-albums", type=int, default=4)
+    p.add_argument("--bandcamp-max-tracks-per-artist", type=int, default=40)
+    p.add_argument("--bandcamp-max-bytes", type=int, default=600_000,
+                   help="bounded prefix bytes per bandcamp full-track stream (~37s at 128kbps)")
+    p.add_argument("--bandcamp-max-consecutive-challenges", type=int, default=3,
+                   help="disable the bandcamp tail cleanly after this many consecutive CAPTCHA/Cloudflare challenges")
     return p.parse_args(argv)
 
 
@@ -1148,6 +1357,7 @@ def main(argv: list[str] | None = None) -> int:
     hb.start()
 
     seen_keys: set[str] = set()
+    accepted_artists: set[str] = set()
     n_downloaded = 0
     dl_bytes = 0
     dl_seconds = 0.0
@@ -1192,21 +1402,27 @@ def main(argv: list[str] | None = None) -> int:
             return False
         key = reason
         seen_keys.add(key)
+        accepted_artists.add(key.split("||", 1)[0])
         na, nt = key.split("||", 1)
         cand = dict(cand)
         cand["norm_artist"] = na
         cand["norm_title"] = nt
-        cand["candidate_id"] = f"{cand['source']}:{cand.get('deezer_track_id') or cand.get('itunes_track_id') or key}"
+        src_id = cand.get("deezer_track_id") or cand.get("itunes_track_id") or cand.get("bandcamp_track_id") or key
+        cand["candidate_id"] = f"{cand['source']}:{src_id}"
         if args.resolve_only:
             stats.tracks_ok += 1
             return True
         # download immediately (preview URLs expire quickly)
         arc = preview_arcname(cand)
         dest = tmp_dir / arc
+        is_bc = cand.get("source") == "bandcamp_preview"
         try:
-            nbytes, dt = download_preview_to_file(str(cand["preview_url"]), dest)
+            nbytes, dt = download_preview_to_file(
+                str(cand["preview_url"]), dest,
+                max_bytes=args.bandcamp_max_bytes if is_bc else 0,
+            )
         except Exception as exc:  # noqa: BLE001
-            stats.tracks_err += 1;
+            stats.tracks_err += 1
             print(f"[dl] error {arc}: {exc}"[:200], flush=True)
             return False
         n_downloaded += 1
@@ -1214,7 +1430,16 @@ def main(argv: list[str] | None = None) -> int:
         dl_seconds += dt
         probe = probe_audio_duration(dest)
         dur = float(probe.get("duration_s") or 0.0)
-        if not probe.get("ok") or not (PREVIEW_MIN_DURATION_S <= dur <= PREVIEW_MAX_DURATION_S):
+        if is_bc:
+            # bandcamp streams are full tracks served as mp3-128; we keep a bounded
+            # prefix. ffprobe reports the FULL duration from the xing header even on
+            # truncated files, so derive the prefix duration from bytes instead and
+            # only require a decodable mp3 stream.
+            duration_ok = bool(probe.get("ok")) and nbytes >= 10_000 and (probe.get("codec") or "mp3") == "mp3"
+            dur = round(nbytes * 8 / 128_000, 1)  # nominal 128 kbps prefix duration
+        else:
+            duration_ok = bool(probe.get("ok")) and (PREVIEW_MIN_DURATION_S <= dur <= PREVIEW_MAX_DURATION_S)
+        if not duration_ok:
             stats.tracks_skip_bad_duration += 1
             dest.unlink(missing_ok=True)
             return False
@@ -1230,6 +1455,9 @@ def main(argv: list[str] | None = None) -> int:
             "channels": probe.get("channels") or 0,
             "preserve_codec": True,
         }
+        if is_bc:
+            audio_meta["full_track_duration_s"] = round(float(cand.get("duration_s") or 0.0), 3)
+            audio_meta["prefix_bytes_capped"] = bool(args.bandcamp_max_bytes > 0)
         assert packer is not None
         packed = packer.add_track(dest, cand, audio_meta)
         dest.unlink(missing_ok=True)
@@ -1280,6 +1508,45 @@ def main(argv: list[str] | None = None) -> int:
                 _handle_candidate(c, want_key=key)
             if (j + 1) % 250 == 0:
                 print(f"[track] {j + 1:,}/{len(track_rows):,} track targets resolved, ok={stats.tracks_ok:,}", flush=True)
+
+        # ---- pass 3 (optional): bandcamp fallback tail for deezer+itunes-missed artists ----
+        if args.enable_bandcamp_tail and not stop.is_set():
+            bc = BandcampClient(min_interval_s=args.bandcamp_interval_s)
+            consecutive_challenges = 0
+            tail_artists = [r for r in artist_rows if str(r.get("norm_artist") or "") not in accepted_artists]
+            print(f"[bandcamp] tail enabled: {len(tail_artists):,} artists missed by deezer+itunes passes", flush=True)
+            for k, arow in enumerate(tail_artists):
+                if stop.is_set():
+                    break
+                if consecutive_challenges >= args.bandcamp_max_consecutive_challenges:
+                    print("[bandcamp] consecutive challenge limit reached; disabling tail cleanly (no bypass attempted)", flush=True)
+                    break
+                name = str(arow.get("artist") or arow.get("norm_artist") or "")
+                if not name:
+                    continue
+                stats.bandcamp_artists_tried += 1
+                streams, bst = bandcamp_artist_streams(
+                    bc, name,
+                    max_albums=args.bandcamp_max_albums,
+                    max_tracks=args.bandcamp_max_tracks_per_artist,
+                )
+                if bst.get("challenge"):
+                    consecutive_challenges += 1
+                    stats.bandcamp_challenges += 1
+                else:
+                    consecutive_challenges = 0
+                if streams:
+                    stats.bandcamp_artists_hit += 1
+                    stats.bandcamp_streams += len(streams)
+                for c in streams:
+                    if stop.is_set():
+                        break
+                    _handle_candidate(c)
+                if (k + 1) % 10 == 0:
+                    print(f"[bandcamp] {k + 1:,}/{len(tail_artists):,} tried, hit={stats.bandcamp_artists_hit:,}, "
+                          f"streams={stats.bandcamp_streams:,}, challenges={stats.bandcamp_challenges}", flush=True)
+            print(f"[bandcamp] tail done: tried={stats.bandcamp_artists_tried:,} hit={stats.bandcamp_artists_hit:,} "
+                  f"streams={stats.bandcamp_streams:,} 429={bc.n_429} 403={bc.n_403} challenges={bc.n_challenges}", flush=True)
     except DailyUploadCapReached as exc:
         print(f"[harvest] upload cap reached, stopping cleanly: {exc}", flush=True)
     finally:
@@ -1319,6 +1586,11 @@ def main(argv: list[str] | None = None) -> int:
         "deezer_429": deezer.n_429,
         "itunes_requests": itunes.n_requests,
         "itunes_429": itunes.n_429,
+        "bandcamp_enabled": bool(args.enable_bandcamp_tail),
+        "bandcamp_artists_tried": stats.bandcamp_artists_tried,
+        "bandcamp_artists_hit": stats.bandcamp_artists_hit,
+        "bandcamp_streams": stats.bandcamp_streams,
+        "bandcamp_challenges": stats.bandcamp_challenges,
         "finished_utc": utc_now(),
     }
     print("[summary] " + json.dumps(summary, indent=2), flush=True)
