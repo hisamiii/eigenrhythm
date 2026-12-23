@@ -1,0 +1,53 @@
+{
+  "set_name": "r1_stageA_1p33x",
+  "generated_by": "scripts/scaling_grid_r1_configs/generate_r1_configs.py",
+  "regime": {
+    "steps_rule": "steps_stage1 = default_steps_full * sqrt(D/106266) * 0.35 (original grid rule)",
+    "steps_scale": 0.35,
+    "steps_stage2": 1000,
+    "seed": 7,
+    "d0_reference": 106266,
+    "note": "keep identical to the original 12-cell grid so the joint refit is regime-consistent"
+  },
+  "combined_identifiability": {
+    "identifiable": true,
+    "n_cells": 14,
+    "n_unique_N": 3,
+    "n_unique_D": 5,
+    "n_unique_points": 14,
+    "dof": 9,
+    "log_nd_corr": 0.130793,
+    "abs_log_nd_corr": 0.130793,
+    "max_abs_log_nd_corr": 0.7,
+    "n_original_points": 12,
+    "n_r1_points": 2,
+    "combined_points": 14
+  },
+  "requires_pool_min_max": 140820,
+  "runtime_estimate": {
+    "basis": "per-tier s/step measured on the original H100 grid + 15% large-pool loading allowance; ESTIMATE, unverified for R1 pool sizes",
+    "sequential_wall_s": 2127.1,
+    "sequential_wall_min": 35.5,
+    "per_cell": [
+      {
+        "cell_id": "r1_125m_d140820",
+        "est_stage1_wall_s": 833.8,
+        "est_stage2_wall_s": 175.4,
+        "est_stage1_pflops": 80.022
+      },
+      {
+        "cell_id": "r1_250m_d140820",
+        "est_stage1_wall_s": 968.7,
+        "est_stage2_wall_s": 149.2,
+        "est_stage1_pflops": 108.349
+      }
+    ]
+  },
+  "cells_file": "/home/q/Development/Projects/music-discovery/scripts/scaling_grid_r1_configs/r1_stageA_1p33x_cells.json",
+  "fire_command": "python3 scripts/scaling_grid_r1_configs/fire_r1.py --cells /home/q/Development/Projects/music-discovery/scripts/scaling_grid_r1_configs/r1_stageA_1p33x_cells.json --dry-run (then without --dry-run when H100 time is available and pool gates pass)",
+  "go_no_go": {
+    "pool_gate": "union pool (wave-3 + wave-4 + R1 harvest pack, leakage-clean, with teachers) must be >= 140,820 tracks BEFORE dispatch; fire_r1.py enforces via --pool-manifest",
+    "actual_d_gate": "record actual n_train from worker logs and use it (not the planned D) in the refit",
+    "identifiability_gate": "combined design validated: dof=9, |corr(logN,logD)|=0.130793"
+  }
+}
