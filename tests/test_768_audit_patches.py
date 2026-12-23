@@ -274,7 +274,7 @@ def test_w2_er_04_and_part2_online_eval_refresh_and_provenance(tmp_path: Path) -
         aspects=np.zeros((N, enc_cfg.n_aspects, enc_cfg.d_aspect), dtype=np.float32),
         arc_tokens=np.zeros((N, enc_cfg.n_arc_tokens, enc_cfg.d_aspect), dtype=np.float32),
         dynamics_16=np.zeros((N, enc_cfg.dynamics_dim), dtype=np.float32),
-        v3_init_sha256=np.array("abc123def456"),
+        v3_init_sha256=np.array("e861b2eab679927cfa36fe256e9deb1969b0468ad0744d61064f9d188333aec6"),
         arts=np.arange(N, dtype=np.int64),
         h_idx=np.zeros((U, Lf), dtype=np.int64),
         h_mask=np.ones((U, Lf), dtype=bool),
@@ -295,10 +295,10 @@ def test_w2_er_04_and_part2_online_eval_refresh_and_provenance(tmp_path: Path) -
 
     # Provenance mismatch MUST fail closed
     with pytest.raises(ValueError, match="provenance mismatch"):
-        tr.OnlineUG1kEvaluator(npz_p, n_users=2, l_fast=Lf, l_slow=Ls, expected_v3_init_sha256="deadbeef0000")
+        tr.OnlineUG1kEvaluator(npz_p, n_users=2, l_fast=Lf, l_slow=Ls, expected_v3_init_sha256="11773c436328905af3515b45cc71b934fa8f8499f71abdaa06fd4311f98cebde")
 
     # Matching provenance succeeds and refreshes item bank from live encoder
-    ev = tr.OnlineUG1kEvaluator(npz_p, n_users=2, l_fast=Lf, l_slow=Ls, expected_v3_init_sha256="abc123def456")
+    ev = tr.OnlineUG1kEvaluator(npz_p, n_users=2, l_fast=Lf, l_slow=Ls, expected_v3_init_sha256="e861b2eab679927cfa36fe256e9deb1969b0468ad0744d61064f9d188333aec6")
     assert float(np.abs(ev.cat_asp).max()) == 0.0
     bw = {
         "window_feats": torch.randn(N, enc_cfg.max_windows, 240, 36),

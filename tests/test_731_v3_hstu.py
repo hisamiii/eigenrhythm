@@ -3034,11 +3034,12 @@ def test_audit7_p0_2_phase2_online_ug1k_catches_live_encoder_collapse(tmp_path: 
     npz_p = tmp_path / "mini_ug1k.npz"
     np.savez(
         npz_p, aspects=asp, arc_tokens=arc, dynamics_16=dyn, arts=arts,
+        v3_init_sha256=np.array("fb28951524fa4005f0b685b52a076218e55c1744095594c11c13daad308570e6"),  # wave-7 p0-3: strict provenance requires bundle metadata
         h_idx=h_idx, h_mask=h_mask, h_tier=h_tier, h_dt=h_dt, h_sess=h_sess,
         h_plays=h_plays, h_comp=h_comp, s_idx=s_idx, s_plays=s_plays, s_sticky=s_sticky,
         s_mask=s_mask, pool_ptr=pool_ptr, pool_idx=pool_idx, target_ptr=target_ptr, target_idx=target_idx,
     )
-    ev = t731.OnlineUG1kEvaluator(npz_p, n_users=U, l_fast=8, l_slow=8)
+    ev = t731.OnlineUG1kEvaluator(npz_p, n_users=U, l_fast=8, l_slow=8, expected_v3_init_sha256="fb28951524fa4005f0b685b52a076218e55c1744095594c11c13daad308570e6")
     hstu = AudioHSTUColBERT(AudioHSTUConfig.tiny(d_aspect=Da, aspect_gate_floor=0.55)).eval()
     hstu.configure_item_projection_trainable(False, reset_to_identity=True)
 
@@ -3376,6 +3377,7 @@ def test_audit8_p1_1_online_ug1k_uses_train_zca_and_folded_w_item(tmp_path: Path
     np.savez(
         ug_p,
         aspects=asp_raw, arc_tokens=arc_raw, dynamics_16=dyn_raw, arts=arts,
+        v3_init_sha256=np.array("a8ab33d883ab8ce22f3429bfecb8b88fcd48350f76b501fdd15ab15981391c86"),  # wave-7 p0-3: strict provenance requires bundle metadata
         h_idx=h_idx, h_mask=h_mask, h_tier=np.ones((U_ug, 4), dtype=np.int64),
         h_dt=np.full((U_ug, 4), 100.0, dtype=np.float32), h_sess=np.zeros((U_ug, 4), dtype=np.int64),
         h_plays=np.ones((U_ug, 4), dtype=np.float32), h_comp=np.ones((U_ug, 4), dtype=np.float32),
@@ -3385,7 +3387,7 @@ def test_audit8_p1_1_online_ug1k_uses_train_zca_and_folded_w_item(tmp_path: Path
     )
 
     zca_state = {"mu": torch.from_numpy(mu_tr), "mat": torch.from_numpy(mat_tr), "enabled": True}
-    ev_tr = t731.OnlineUG1kEvaluator(ug_p, n_users=U_ug, l_fast=4, l_slow=4, apply_p01_zca=True, aspect_zca_state=zca_state)
+    ev_tr = t731.OnlineUG1kEvaluator(ug_p, n_users=U_ug, l_fast=4, l_slow=4, apply_p01_zca=True, aspect_zca_state=zca_state, expected_v3_init_sha256="a8ab33d883ab8ce22f3429bfecb8b88fcd48350f76b501fdd15ab15981391c86")
     assert ev_tr.aspect_zca_mode == "train_aspect_zca_state"
     expected_asp = t731.apply_aspect_p01_zca(asp_raw, mu_tr, mat_tr)
     assert float(np.max(np.abs(ev_tr.cat_asp - expected_asp))) < 1e-6
@@ -3401,7 +3403,7 @@ def test_audit8_p1_1_online_ug1k_uses_train_zca_and_folded_w_item(tmp_path: Path
     hstu_p2.configure_item_projection_trainable(False, reset_to_identity=True)
 
     ev_folded = t731.OnlineUG1kEvaluator(
-        ug_p, n_users=U_ug, l_fast=4, l_slow=4, aspect_zca_state=zca_state, item_aspect_proj=w_item
+        ug_p, n_users=U_ug, l_fast=4, l_slow=4, aspect_zca_state=zca_state, item_aspect_proj=w_item, expected_v3_init_sha256="a8ab33d883ab8ce22f3429bfecb8b88fcd48350f76b501fdd15ab15981391c86"
     )
     m_p1 = ev_tr.evaluate(hstu_p1, torch.device("cpu"))
     m_p2 = ev_folded.evaluate(hstu_p2, torch.device("cpu"))

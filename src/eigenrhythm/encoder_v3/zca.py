@@ -22,6 +22,11 @@ def fit_aspect_p01_zca(
         raise ValueError(f"Expected aspects shape (N, M, Da), got {asp.shape}")
     sub = asp[fit_indices] if fit_indices is not None else asp
     sub = sub / np.maximum(np.linalg.norm(sub, axis=-1, keepdims=True), 1e-6)
+    if not np.all(np.isfinite(sub)):
+        raise ValueError(
+            "FAIL-CLOSED: fit_aspect_p01_zca fit rows contain NaN/Inf; refusing to fit whitening "
+            "statistics on non-finite data (nan/inf must fail closed, never silently poison mu/mat)."
+        )
     _, M, Da = sub.shape
     mu = np.zeros((M, Da), dtype=np.float32)
     mat = np.zeros((M, Da, Da), dtype=np.float32)
