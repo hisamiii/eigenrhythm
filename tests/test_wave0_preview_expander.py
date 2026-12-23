@@ -1,0 +1,639 @@
+#!/usr/bin/env python3
+"""Deterministic unit + adversarial tests for the Wave-0 preview expander (#731).
+
+Covers `scripts/build_wave0_preview_targets.py` and `scripts/harvest_wave0_previews_colab.py`:
+  - happy-path shape tests,
+  - adversarial/mutant checks (blocked artists/tracks must be dropped fail-closed; the
+    post-build audit must RAISE on any injected violation; covered tracks must never be
+    emitted; NaN/empty identities fail closed),
+  - a real-data read-only smoke probe against local `data/` + `outputs/` when present.
+
+No network access and no sealed `final_test` contents are used anywhere in this file.
+"""
+
+from __future__ import annotations
+
+import json
+import sys
+import tarfile
+from pathlib import Path
+
+import pytest
+
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+for _p in (str(_REPO_ROOT / "src"), str(_REPO_ROOT / "scripts")):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+from eigenrhythm.data.zero_leakage_blocklist import ZeroLeakageBlocklist  # noqa: E402
+from eigenrhythm.harvest.leakage_gate import ZeroLeakageViolationError  # noqa: E402
+
+import build_wave0_preview_targets as T  # noqa: E402
+import harvest_wave0_previews_colab as H  # noqa: E402
+
+DATA_DIR = Path("/home/q/Development/Projects/music-discovery/data")
+OUTPUTS_DIR = Path("/home/q/Development/Projects/music-discovery/outputs")
+
+
+# ---------------------------------------------------------------------------
+# helpers
+# ---------------------------------------------------------------------------
+
+
+def _fake_catalog(covered_keys: set[str], covered_artists: set[str] | None = None) -> dict:
+    import numpy as np
+
+    return {
+        "n_tracks": 2,
+        "n_artists": 1,
+        "artist_ids": np.zeros(2, dtype=np.int32),
+        "covered_keys": set(covered_keys),
+        "covered_artists": set(covered_artists or {k.split("||", 1)[0] for k in covered_keys}),
+        "artist_id_to_norm": {0: "covered artist"},
+        "track_ids": ["a", "b"],
+    }
+
+
+def _fake_phase1(covered_keys: set[str]) -> dict:
+    return {
+        "covered_keys": set(covered_keys),
+        "covered_artists": {k.split("||", 1)[0] for k in covered_keys},
+        "n_track_rows": len(covered_keys),
+        "n_artist_target_rows": 0,
+    }
+
+
+def _artist_signals() -> dict:
+    return {
+        "new artist": {
+            "norm_artist": "new artist",
+            "freqs": {"lb_stage1": 120, "wave4_queue": 30},
+            "raw_names": {"New Artist"},
+            "deezer_artist_id": "12345",
+            "artist_mbid": "",
+        },
+        "covered artist": {
+            "norm_artist": "covered artist",
+            "freqs": {"mega_artist": 999},
+            "raw_names": {"Covered Artist"},
+            "deezer_artist_id": "",
+            "artist_mbid": "",
+        },
+    }
+
+
+def _track_signals() -> dict:
+    return {
+        "new artist||new song": {
+            "norm_artist": "new artist",
+            "norm_title": "new song",
+            "freqs": {"mpd": 45, "mlhd_sample": 12},
+            "raw": {"artist": "New Artist", "title": "New Song"},
+            "mbids": {"recording_mbid": "aaaa", "artist_mbid": "bbbb"},
+        },
+        "covered artist||covered song": {
+            "norm_artist": "covered artist",
+            "norm_title": "covered song",
+            "freqs": {"mpd": 500},
+            "raw": {},
+            "mbids": {},
+        },
+        "blocked artist||blocked song": {
+            "norm_artist": "blocked artist",
+            "norm_title": "blocked song",
+            "freqs": {"mpd": 999},
+            "raw": {},
+            "mbids": {},
+        },
+    }
+
+
+def _blocklist_with_blocked_artist() -> ZeroLeakageBlocklist:
+    bl = ZeroLeakageBlocklist()
+    bl.add_blocked_track_meta({"norm_artist": "blocked artist", "norm_title": "blocked song"})
+    return bl
+
+
+# ---------------------------------------------------------------------------
+# builder: pure functions
+# ---------------------------------------------------------------------------
+
+
+def test_norm_key_and_priority_score_deterministic() -> None:
+    assert T.norm_key("a", "b") == "a||b"
+    s1 = T.priority_score({"mpd": 100, "mlhd_sample": 10})
+    s2 = T.priority_score({"mpd": 100, "mlhd_sample": 10})
+    assert s1 == s2
+    assert T.priority_score({"mpd": 100}) > T.priority_score({"mpd": 1})
+    assert T.priority_score({}) == 0.0
+    # unknown sources contribute nothing
+    assert T.priority_score({"nope": 5}) == 0.0
+
+
+def test_build_targets_excludes_covered_and_ranks() -> None:
+    catalog = _fake_catalog({"covered artist||covered song"})
+    phase1 = _fake_phase1(set())
+    rows, stats = T.build_targets(
+        catalog=catalog,
+        phase1=phase1,
+        artist_signals=_artist_signals(),
+        track_signals=_track_signals(),
+        mega=None,
+        blocklist=ZeroLeakageBlocklist(),
+    )
+    keys = {r["target_key"] for r in rows}
+    # covered track must never be emitted
+    assert "covered artist||covered song" not in keys
+    assert stats["track_targets_covered_skipped"] == 1
+    # uncovered track + artists emitted
+    assert "new artist||new song" in keys
+    assert "new artist" in keys
+    # deterministic ordering: sorted by (-priority_score, target_key)
+    scores = [(-r["priority_score"], r["target_key"]) for r in rows]
+    assert scores == sorted(scores)
+    # blocked artist dropped fail-closed
+    bl = _blocklist_with_blocked_artist()
+    rows2, stats2 = T.build_targets(
+        catalog=catalog,
+        phase1=phase1,
+        artist_signals=_artist_signals(),
+        track_signals=_track_signals(),
+        mega=None,
+        blocklist=bl,
+    )
+    keys2 = {r["target_key"] for r in rows2}
+    assert "blocked artist||blocked song" not in keys2
+    assert any(k.startswith("track:blocked_") for k in stats2["drop_reasons"])
+
+
+def test_build_targets_deterministic_across_runs() -> None:
+    catalog = _fake_catalog({"covered artist||covered song"})
+    phase1 = _fake_phase1(set())
+    kwargs = dict(
+        catalog=catalog,
+        phase1=phase1,
+        artist_signals=_artist_signals(),
+        track_signals=_track_signals(),
+        mega=None,
+        blocklist=ZeroLeakageBlocklist(),
+    )
+    rows1, _ = T.build_targets(**kwargs)
+    rows2, _ = T.build_targets(**kwargs)
+    assert [r["target_key"] for r in rows1] == [r["target_key"] for r in rows2]
+    assert json.dumps(rows1, sort_keys=True) == json.dumps(rows2, sort_keys=True)
+
+
+def test_build_targets_min_freq_and_max_targets() -> None:
+    catalog = _fake_catalog(set())
+    phase1 = _fake_phase1(set())
+    rows, stats = T.build_targets(
+        catalog=catalog,
+        phase1=phase1,
+        artist_signals=_artist_signals(),
+        track_signals=_track_signals(),
+        mega=None,
+        blocklist=ZeroLeakageBlocklist(),
+        min_freq=1000,
+    )
+    # every signal freq < 1000 -> only the mega_artist=999 artist also below -> nothing emitted
+    assert rows == []
+    assert stats["emitted_rows"] == 0
+    rows2, _ = T.build_targets(
+        catalog=catalog,
+        phase1=phase1,
+        artist_signals=_artist_signals(),
+        track_signals=_track_signals(),
+        mega=None,
+        blocklist=ZeroLeakageBlocklist(),
+        max_targets=1,
+    )
+    assert len(rows2) == 1
+
+
+def test_is_candidate_blocked_fail_closed_on_missing_identity() -> None:
+    bl = ZeroLeakageBlocklist()
+    blocked, reason = T.is_candidate_blocked({"record_type": "track", "title": "x"}, bl)
+    assert blocked and reason == "missing_artist_identity_fail_closed"
+    # artist_target rows without identity are not fail-closed on identity (artist may be mbid-only)
+    blocked2, _ = T.is_candidate_blocked({"record_type": "artist_target", "artist_mbid": "abc"}, bl)
+    assert not blocked2
+
+
+def test_audit_target_rows_raises_on_injected_violation() -> None:
+    """Mutant check: the post-build audit must RAISE when a blocked row is injected."""
+    bl = _blocklist_with_blocked_artist()
+    good = [{"record_type": "track", "target_key": "ok artist||ok song", "norm_artist": "ok artist", "norm_title": "ok song", "artist": "Ok Artist", "title": "Ok Song"}]
+    report = T.audit_target_rows(good, bl)
+    assert report["zero_overlap_verified"] is True
+    bad = good + [
+        {
+            "record_type": "track",
+            "target_key": "blocked artist||blocked song",
+            "norm_artist": "blocked artist",
+            "norm_title": "blocked song",
+            "artist": "Blocked Artist",
+            "title": "Blocked Song",
+        }
+    ]
+    with pytest.raises(ZeroLeakageViolationError):
+        T.audit_target_rows(bad, bl)
+
+
+def test_zst_roundtrip(tmp_path: Path) -> None:
+    pytest.importorskip("shutil").which("zstd") or pytest.skip("zstd CLI not on PATH")
+    rows = [{"a": 1, "norm_artist": "x"}, {"a": 2, "norm_artist": "y"}]
+    out = tmp_path / "t.jsonl.zst"
+    n = T.write_jsonl_zst(rows, out)
+    assert n == 2
+    back = list(T.iter_zstd_jsonl(out))
+    assert back == rows
+
+
+def test_load_track_signals_from_audit_cache(tmp_path: Path) -> None:
+    pytest.importorskip("shutil").which("zstd") or pytest.skip("zstd CLI not on PATH")
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    T.write_jsonl_zst(
+        [{"norm_artist": "a", "norm_title": "s", "count": 7}],
+        cache / "mpd_track_counts.jsonl.zst",
+    )
+    T.write_jsonl_zst(
+        [
+            {
+                "recording_mbid": "m1",
+                "artist_mbid": "am1",
+                "artist": "A",
+                "title": "S",
+                "norm_artist": "a",
+                "norm_title": "s",
+                "count": 3,
+                "source": "mlhd_sample_shard_0",
+            }
+        ],
+        cache / "mlhd_joined_0.jsonl.zst",
+    )
+    signals = T.load_track_signals(cache, DATA_DIR if (DATA_DIR / "bench_p6").is_dir() else tmp_path)
+    key = "a||s"
+    assert key in signals
+    assert signals[key]["freqs"]["mpd"] == 7
+    assert signals[key]["freqs"]["mlhd_sample"] == 3
+    assert signals[key]["mbids"]["recording_mbid"] == "m1"
+
+
+# ---------------------------------------------------------------------------
+# harvester: pure resolution/matching functions
+# ---------------------------------------------------------------------------
+
+
+def test_dz_and_it_candidate_conversion() -> None:
+    dz = {"id": 1, "title": "Song", "preview": "https://x/p.mp3", "duration": 30, "artist": {"name": "A", "id": 9}}
+    c = H.dz_track_to_candidate(dz)
+    assert c is not None and c["source"] == "deezer_preview" and c["deezer_track_id"] == "1"
+    assert H.dz_track_to_candidate({"id": 2, "title": "NoPreview", "artist": {"name": "A"}}) is None
+    it = {"trackId": 5, "trackName": "T", "artistName": "A", "previewUrl": "https://y/p.m4a", "trackTimeMillis": 30000}
+    c2 = H.it_track_to_candidate(it)
+    assert c2 is not None and c2["source"] == "itunes_preview" and c2["itunes_track_id"] == "5"
+    assert H.it_track_to_candidate({"trackId": 6, "trackName": "T", "artistName": "A"}) is None
+
+
+def test_preview_arcname_preserves_codec_container() -> None:
+    assert H.preview_arcname({"source": "deezer_preview", "deezer_track_id": "42", "preview_url": "https://x/p"}) == "dz_42.mp3"
+    assert H.preview_arcname({"source": "itunes_preview", "itunes_track_id": "7", "preview_url": "https://y/p.m4a"}) == "it_7.m4a"
+    assert H.preview_arcname({"source": "itunes_preview", "itunes_track_id": "8", "preview_url": "https://y/p.mp3"}) == "it_8.mp3"
+
+
+def test_partition_targets_disjoint_and_complete() -> None:
+    rows = [{"target_key": f"k{i}"} for i in range(100)]
+    parts = [H.partition_targets(rows, shard_index=i, num_shards=4) for i in range(4)]
+    all_keys = [r["target_key"] for p in parts for r in p]
+    assert sorted(all_keys) == sorted(r["target_key"] for r in rows)
+    assert len(all_keys) == len(set(all_keys))
+    # deterministic
+    assert H.partition_targets(rows, shard_index=0, num_shards=4) == parts[0]
+
+
+def test_filter_candidate_accept_reject_matrix() -> None:
+    bl = ZeroLeakageBlocklist()
+    covered = {"covered artist||covered song"}
+    cand = {
+        "source": "deezer_preview",
+        "artist": "New Artist",
+        "title": "New Song",
+        "preview_url": "https://x/p.mp3",
+        "deezer_track_id": "1",
+    }
+    ok, key = H.filter_candidate(cand, covered_keys=covered, blocklist=bl, accept_keys={"new artist||new song"})
+    assert ok and key == "new artist||new song"
+    # covered -> reject
+    ok2, r2 = H.filter_candidate(
+        {**cand, "artist": "Covered Artist", "title": "Covered Song"},
+        covered_keys=covered, blocklist=bl, accept_keys=None, accept_artists=None,
+    )
+    assert not ok2 and r2 == "already_covered"
+    # not a target -> reject
+    ok3, r3 = H.filter_candidate(cand, covered_keys=covered, blocklist=bl, accept_keys={"other||key"})
+    assert not ok3 and r3 == "not_a_target"
+    # duplicate -> reject
+    seen = {"new artist||new song"}
+    ok4, r4 = H.filter_candidate(cand, covered_keys=covered, blocklist=bl, accept_keys=None, accept_artists=None, seen_keys=seen)
+    assert not ok4 and r4 == "duplicate"
+    # no preview url -> reject
+    ok5, r5 = H.filter_candidate({**cand, "preview_url": ""}, covered_keys=covered, blocklist=bl, accept_keys=None, accept_artists=None)
+    assert not ok5 and r5 == "no_preview_url"
+    # blocked by zero-leakage gate -> reject (mutant)
+    bl2 = ZeroLeakageBlocklist()
+    bl2.add_blocked_track_meta({"norm_artist": "new artist", "norm_title": "new song"})
+    ok6, r6 = H.filter_candidate(cand, covered_keys=covered, blocklist=bl2, accept_keys=None, accept_artists=None)
+    assert not ok6 and r6.startswith("blocked:")
+
+
+# ---------------------------------------------------------------------------
+# harvester: shard packer with a fake Drive client (no network)
+# ---------------------------------------------------------------------------
+
+
+class _FakeDrive:
+    def __init__(self) -> None:
+        self.files: dict[str, bytes] = {}
+
+    def list_files(self, folder_id: str, *, suffix: str | None = None) -> list[dict]:
+        out = []
+        for name, data in self.files.items():
+            if suffix is None or name.endswith(suffix):
+                out.append({"id": name, "name": name, "size": len(data)})
+        return out
+
+    def download_bytes(self, file_id: str) -> bytes:
+        return self.files[file_id]
+
+    def upload_file_verified(self, local_path: Path, folder_id: str, *, remote_name: str | None = None, mime_type: str = "application/x-tar") -> dict:
+        data = local_path.read_bytes()
+        name = remote_name or local_path.name
+        self.files[name] = data
+        import hashlib
+
+        return {
+            "id": name,
+            "name": name,
+            "size": len(data),
+            "md5": hashlib.md5(data).hexdigest(),
+            "sha256": hashlib.sha256(data).hexdigest(),
+            "verified": True,
+        }
+
+
+def _make_audio(tmp_path: Path, name: str, n_bytes: int = 2048) -> Path:
+    p = tmp_path / name
+    p.write_bytes(b"\xab" * n_bytes)
+    return p
+
+
+def test_shard_packer_upload_resume_and_cap(tmp_path: Path) -> None:
+    drive = _FakeDrive()
+    work = tmp_path / "work"
+    stats = H.HarvesterStats()
+    packer = H.PreviewShardPacker(
+        work, drive, "folder", shard_index=0, target_shard_bytes=4096,
+        min_free_disk_gib=0.0, stats=stats, upload_workers=1,
+    )
+    for i in range(3):
+        audio = _make_audio(tmp_path, f"a{i}.mp3")
+        cand = {"candidate_id": f"c{i}", "source": "deezer_preview", "norm_artist": "a", "norm_title": f"t{i}"}
+        meta = {"arcname": f"dz_{i}.mp3", "bytes": 2048, "md5": "x", "sha256": "y", "duration_s": 30.0, "codec": "mp3", "samplerate": 44100, "channels": 2, "preserve_codec": True}
+        assert packer.add_track(audio, cand, meta) is True
+    packer.flush_shard(wait=True)
+    packer.close()
+    # tar + sidecar uploaded, local shard deleted
+    names = sorted(drive.files)
+    assert any(n.endswith(".tar") for n in names)
+    assert any(n.endswith(".tar.json") for n in names)
+    assert not list(work.glob("*.tar"))
+    # tar contains manifest.json + audio members (shard flushed at target size: 2 + 1 tracks)
+    import io
+
+    n_mp3 = 0
+    for tar_name in (n for n in names if n.endswith(".tar")):
+        with tarfile.open(fileobj=io.BytesIO(drive.files[tar_name])) as tf:
+            members = tf.getnames()
+        assert "manifest.json" in members
+        n_mp3 += sum(1 for m in members if m.endswith(".mp3"))
+    assert n_mp3 == 3
+    # resume state persisted with completed ids
+    resume = json.loads((work / "resume_state_0000.json").read_text())
+    assert set(resume["completed_candidate_ids"]) == {"c0", "c1", "c2"}
+    # re-open: completed ids are skipped (resume), and drive sync merges sidecars
+    stats2 = H.HarvesterStats()
+    packer2 = H.PreviewShardPacker(work, drive, "folder", shard_index=0, target_shard_bytes=4096, min_free_disk_gib=0.0, stats=stats2, upload_workers=1)
+    added = packer2.sync_resume_from_drive()
+    assert added >= 0
+    audio = _make_audio(tmp_path, "a9.mp3")
+    cand = {"candidate_id": "c0", "source": "deezer_preview"}
+    meta = {"arcname": "dz_9.mp3", "bytes": 2048, "md5": "x", "sha256": "y", "duration_s": 30.0}
+    assert packer2.add_track(audio, cand, meta) is False  # already completed
+    assert stats2.tracks_skip_resume == 1
+    packer2.close()
+
+
+def test_shard_packer_upload_cap_fails_closed(tmp_path: Path) -> None:
+    drive = _FakeDrive()
+    work = tmp_path / "work2"
+    stats = H.HarvesterStats()
+    packer = H.PreviewShardPacker(
+        work, drive, "folder", shard_index=0, target_shard_bytes=1024,
+        min_free_disk_gib=0.0, max_upload_bytes=1, stats=stats, upload_workers=1,
+    )
+    audio = _make_audio(tmp_path, "b0.mp3")
+    cand = {"candidate_id": "b0", "source": "deezer_preview"}
+    meta = {"arcname": "dz_b0.mp3", "bytes": 2048, "md5": "x", "sha256": "y", "duration_s": 30.0}
+    packer.add_track(audio, cand, meta)
+    packer.flush_shard(wait=True)  # first upload completes and trips the cap
+    assert stats.bytes_uploaded > 0
+    # the cap is enforced fail-closed on the next add
+    audio2 = _make_audio(tmp_path, "b1.mp3")
+    with pytest.raises(H.DailyUploadCapReached):
+        packer.add_track(audio2, {"candidate_id": "b1", "source": "deezer_preview"}, {**meta, "arcname": "dz_b1.mp3"})
+    packer.close()
+
+
+# ---------------------------------------------------------------------------
+# bandcamp tail: pure parsing / policy functions (no network)
+# ---------------------------------------------------------------------------
+
+
+def test_bandcamp_slugify_and_challenge_policy() -> None:
+    assert H.bandcamp_slugify("Wolves in the Throne Room") == "wolvesinthethroneroom"
+    assert H.bandcamp_slugify("!!") == ""
+    # DNS label limit: long transliterated names must not crash URL construction
+    assert len(H.bandcamp_slugify("a" * 200)) == 63
+    assert len(H.bandcamp_slugify("siyaahi dhanji acharya neil c k " * 10)) <= 63
+    # hard gates and challenge pages are detected; normal pages are not
+    assert H.bandcamp_challenge_detected(403, b"") is True
+    assert H.bandcamp_challenge_detected(429, b"") is True
+    assert H.bandcamp_challenge_detected(200, b"<html>Please verify you are human</html>") is True
+    assert H.bandcamp_challenge_detected(200, b"<html><body>normal album page</body></html>") is False
+
+
+def test_preview_arcname_bandcamp() -> None:
+    assert H.preview_arcname({"source": "bandcamp_preview", "bandcamp_track_id": "99", "preview_url": "https://t4.bcbits.com/stream/x/mp3-128/1"}) == "bc_99.mp3"
+
+
+class _FakeBc:
+    """Canned bandcamp pages: /music lists one album; album page carries data-tralbum."""
+
+    def __init__(self, challenge_album: bool = False) -> None:
+        self.challenge_album = challenge_album
+        self.n_requests = 0
+        self.n_429 = 0
+        self.n_403 = 0
+        self.n_challenges = 0
+        import html as _html
+        import json as _json
+
+        tralbum = {
+            "current": {"title": "Demo", "artist": "Tail Artist"},
+            "trackinfo": [
+                {"title": "Song One", "duration": 200.0, "track_id": 11, "file": {"mp3-128": "https://t4.bcbits.com/stream/aaa/mp3-128/11"}},
+                {"title": "Song Two", "duration": 180.0, "track_id": 12, "file": {"mp3-128": "https://t4.bcbits.com/stream/bbb/mp3-128/12"}},
+                {"title": "No Stream", "duration": 100.0, "track_id": 13, "file": {}},
+            ],
+        }
+        self.album_html = (
+            '<html><div data-tralbum="' + _html.escape(_json.dumps(tralbum), quote=True) + '"></div></html>'
+        ).encode()
+        self.music_html = b'<html><a href="/album/demo">Demo</a><a href="/album/demo2">Demo2</a></html>'
+
+    def get(self, url: str):
+        self.n_requests += 1
+        if url.endswith("/music"):
+            return 200, self.music_html, False
+        if "/album/" in url:
+            if self.challenge_album:
+                self.n_challenges += 1
+                return 403, b"<html>captcha challenge</html>", True
+            return 200, self.album_html, False
+        return 404, b"", False
+
+
+def test_bandcamp_artist_streams_parsing_and_caps() -> None:
+    bc = _FakeBc()
+    streams, stats = H.bandcamp_artist_streams(bc, "Tail Artist", max_albums=1, max_tracks=40)
+    assert stats["challenge"] == 0
+    assert stats["albums"] == 1  # capped by max_albums
+    assert len(streams) == 2  # track without mp3-128 file is skipped
+    assert streams[0]["source"] == "bandcamp_preview"
+    assert streams[0]["bandcamp_track_id"] == "11"
+    assert streams[0]["preview_url"].startswith("https://t4.bcbits.com/stream/")
+    assert streams[0]["artist"] == "Tail Artist"
+
+
+def test_bandcamp_artist_streams_aborts_on_challenge() -> None:
+    bc = _FakeBc(challenge_album=True)
+    streams, stats = H.bandcamp_artist_streams(bc, "Tail Artist")
+    assert streams == []
+    assert stats["challenge"] == 1
+
+
+def test_bandcamp_artist_streams_miss_and_search_fallback() -> None:
+    class _MissBc(_FakeBc):
+        def get(self, url: str):
+            self.n_requests += 1
+            if "bandcamp.com/search" in url:
+                return 200, b'<a href="https://realslug.bandcamp.com/music">x</a>', False
+            if url.startswith("https://realslug.bandcamp.com/music"):
+                return 200, self.music_html, False
+            if "/album/" in url:
+                return 200, self.album_html, False
+            return 404, b"", False
+
+    bc = _MissBc()
+    streams, stats = H.bandcamp_artist_streams(bc, "No Such Slug Artist")
+    assert stats["page_miss"] == 1
+    # found via search-page fallback subdomain; fake /music lists 2 albums x 2 streams
+    assert len(streams) == 4
+
+
+# ---------------------------------------------------------------------------
+# real-data read-only smoke probe (skipped when local data/ is absent)
+# ---------------------------------------------------------------------------
+
+
+def test_build_targets_bounded_heap_keeps_top_n_deterministic() -> None:
+    """max_targets caps emitted rows via a bounded heap: exactly the top-N by
+    (-priority_score, target_key) survive, deterministically."""
+    catalog = _fake_catalog(set())
+    phase1 = _fake_phase1(set())
+    signals = {}
+    for i in range(10):
+        signals[f"artist{i}||song{i}"] = {
+            "norm_artist": f"artist{i}",
+            "norm_title": f"song{i}",
+            "freqs": {"mpd": 100 - i},  # descending scores
+            "raw": {},
+            "mbids": {},
+        }
+    kwargs = dict(
+        catalog=catalog,
+        phase1=phase1,
+        artist_signals={},
+        track_signals=signals,
+        mega=None,
+        blocklist=ZeroLeakageBlocklist(),
+    )
+    rows1, stats1 = T.build_targets(max_targets=3, **kwargs)
+    rows2, _ = T.build_targets(max_targets=3, **kwargs)
+    assert len(rows1) == 3
+    assert stats1["emitted_rows"] == 3
+    keys1 = [r["target_key"] for r in rows1]
+    assert keys1 == ["artist0||song0", "artist1||song1", "artist2||song2"]
+    assert [r["target_key"] for r in rows2] == keys1
+    # unlimited mode emits everything
+    rows_all, _ = T.build_targets(max_targets=0, **kwargs)
+    assert len(rows_all) == 10
+
+
+def test_load_catalog_coverage_maps_artist_ids_via_stems(tmp_path: Path) -> None:
+    """Regression: embeddings `track_ids` are stems (fma_000002), manifest rows key by
+    track_id (fma:000002) -- the artist-id -> norm-artist map must resolve via stems."""
+    data = tmp_path / "data"
+    (data / "wave3_dataprep").mkdir(parents=True)
+    (data / "wave3_vocal_boost").mkdir(parents=True)
+    (data / "wave4_expansion").mkdir(parents=True)
+    (data / "wave3_hygiene").mkdir(parents=True)
+    emb = tmp_path / "emb"
+    emb.mkdir()
+    rows = [
+        {"track_id": "fma:000001", "stem": "fma_000001", "norm_artist": "artist one", "norm_title": "song one", "source": "fma_large", "duration_s": 30.0},
+        {"track_id": "fma:000002", "stem": "fma_000002", "norm_artist": "artist two", "norm_title": "song two", "source": "fma_large", "duration_s": 30.0},
+    ]
+    (data / "wave3_dataprep/wave3_audio_manifest.jsonl").write_text(
+        "".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8"
+    )
+    (data / "wave3_vocal_boost/wave3_vocal_boost_manifest.jsonl").write_text("", encoding="utf-8")
+    (data / "wave4_expansion/wave4_manifest.jsonl").write_text("", encoding="utf-8")
+    (data / "wave3_hygiene/wave3_audio_clean_mask.json").write_text(
+        json.dumps({"keep_stems": ["fma_000001", "fma_000002"]}), encoding="utf-8"
+    )
+    (emb / "manifest.json").write_text(json.dumps({"track_ids": ["fma_000001", "fma_000002"]}), encoding="utf-8")
+    cat = T.load_catalog_coverage(data, emb)
+    assert cat["n_tracks"] == 2
+    assert cat["covered_keys"] == {"artist one||song one", "artist two||song two"}
+    assert set(cat["artist_id_to_norm"].values()) == {"artist one", "artist two"}
+    assert len(cat["artist_id_to_norm"]) == 2
+
+
+@pytest.mark.skipif(not (DATA_DIR / "wave3_dataprep/wave3_audio_manifest.jsonl").is_file(), reason="local data/ not present")
+def test_real_data_catalog_coverage_smoke_readonly() -> None:
+    """Read-only smoke probe against the real local catalog (AGENTS guardrail #3)."""
+    cat = T.load_catalog_coverage(DATA_DIR, DATA_DIR / "wave4_v231_polish_embeddings")
+    assert cat["n_tracks"] == 141_782
+    assert len(cat["covered_keys"]) > 100_000
+    assert len(cat["covered_artists"]) > 10_000
+
+
+@pytest.mark.skipif(not (OUTPUTS_DIR / "harvest_731/harvest_731_manifest.jsonl.zst").is_file(), reason="local outputs/ not present")
+def test_real_data_phase1_coverage_smoke_readonly() -> None:
+    """Read-only smoke probe against the real phase-1 harvest manifest."""
+    ph = T.load_phase1_coverage(OUTPUTS_DIR)
+    assert ph["n_track_rows"] == 160_229
+    assert ph["n_artist_target_rows"] == 65_619
+    assert len(ph["covered_keys"]) > 90_000
