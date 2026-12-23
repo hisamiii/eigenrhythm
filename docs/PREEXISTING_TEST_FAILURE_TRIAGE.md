@@ -101,12 +101,13 @@ Rationale: reuses the existing `len(p) >= 3 or not p.isascii()` guard so 1-2 cha
 
 - #8-#10 (test_strict_zero_leakage_causality, 3 params): FIXED by 557d27a (heard_mask skip override now reads shifted prev_is_skip_proxy only), merged as 41172d3. All 3 params pass with diff 0.0.
 - #16 (wave4 separator tokenization): FIXED by b0346bb, merged as e527b37.
+- #17 (wave4 manifest smoke test, deezer:75785672): RESOLVED as over-block, not a leak. Root cause (nekomata's dig): the #16 separator-split len>=3 guard false-positive blocked 67 wave4 tracks on short name fragments (KRS-One->"one", Hi-Tek->"tek", F-MAN->"man", P-SOL->"sol", J-flo->"flo", IAM_PHI->"phi", etc.). Fix: guard raised to len>=4 (7c8bee7, merged as f6004ad); #16 intent preserved (X-Coast still catches "coast", 5 chars). Verified by nekomata: wave4 manifest test PASS, 30/30 regression, invariant gate 40/40, ruff clean.
 
 ### New pre-existing failures (verified on unmodified master)
 
 | # | Test | Signature (--tb=line, approx mapping) | Category | Severity | Confidence |
 |---|------|----------------------------------------|----------|----------|------------|
-| 17 | test_tastexfmr_100k_tpu.py::test_real_data_ro_smoke_wave4_manifest_and_inventory | "Unexpected leak in Wave-4 track deezer:75785672: blocked_artist_norm" | **possible real over-block/leak surfaced by the merged #16 stricter extractor** -- needs owner dig on deezer:75785672 artist credits vs current blocklist | **high (pending dig)** | medium |
+| 17 | test_tastexfmr_100k_tpu.py::test_real_data_ro_smoke_wave4_manifest_and_inventory | "Unexpected leak in Wave-4 track deezer:75785672: blocked_artist_norm" | **RESOLVED (over-block, not a leak)** -- len>=3 guard false-positive on short name fragments; fixed by len>=4 (7c8bee7 / f6004ad), see Resolved section | low (resolved) | high |
 | 18 | test_tastexfmr_100k_tpu.py::test_tpu_sdpa_masked_dropout_disabled_and_main_blocks_preserved | bare "assert False" | uncategorized -- needs owner dig | medium | low |
 | 19 | test_wave0_signals_and_tastexfmr.py::test_v2_signals_skip_proxy_duration_guard_and_val_isolation | assert plays_so_far_track[2] == 2, got 1 | code-bug or data drift in shard-builder plays accumulation | medium | medium-high |
 | 20 | test_v2_interp_eval.py::test_w3_train_worker_scaling_presets_and_deterministic_subsampling | config dict mismatch ({'tier': 'bas...': 24000, ...} != {...}) | code-bug or stale test premise (preset registry drift) | medium | medium |
@@ -120,7 +121,7 @@ Rationale: reuses the existing `len(p) >= 3 or not p.isascii()` guard so 1-2 cha
 
 ### Notes for the cleanup line
 
-- #17 is the one to dig first: the wave4 real-data manifest smoke test now flags deezer:75785672 as a blocked-artist leak. This failure was not present in the original triage window and master already contained the #16 separator fix (e527b37) during this sweep, so the stricter separator-part extractor is the prime suspect -- either a genuine previously-missed leak (fix working as intended, manifest/data needs regeneration) or an accepted-trade-off over-block on a hyphenated credit. Owner dig needed before the next wave4 manifest verification run.
+- #17 (deezer:75785672 wave4 manifest flag) is RESOLVED -- see the Resolved section: it was an over-block from the len>=3 separator guard (67 tracks false-positive blocked), fixed by raising the guard to len>=4 (f6004ad). Lesson recorded: separator-part expansion guards must be validated against real artist-name fragment lengths before merging (2-3 char fragments like "one"/"tek"/"man"/"sol"/"flo"/"phi" are common in stylized names); the original #16 review accepted the over-block trade-off in principle, but the len>=3 threshold was too permissive in practice.
 - #24 + #13 share the 'post_t_stat_z' registry signature -- one fix likely clears both.
 - #25-#27 look like mechanical API/stub drift (renames: wide_pairs->base_pairs, track_ids missing on _StubIdx) -- likely fast fixes.
-- Running total on master @ 41172d3: 16 original (2 resolved: #8-10, #16) + 11 new = 25 open pre-existing failures.
+- Running total on master @ f6004ad: 16 original + 11 new = 27 tracked, 3 resolved (#8-10, #16, #17) = **24 open pre-existing failures**.
