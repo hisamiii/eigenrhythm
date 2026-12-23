@@ -521,8 +521,31 @@ def test_p0_5_proxy_completion_preserves_sections_and_loads_plays_so_far(tmp_pat
         c2 = taste.encode_history_causal(ha2, eng_proxy, h_mask)["hist_ctx"]
     assert float((c1 - c2).abs().max().item()) > 1e-3, "P0-5 regression: section k=5 was dropped on proxy completion!"
 
-    # Mutant: explicit skip (is_skip_proxy=1.0, completion=0.15) MUST still mask section k=5!
+    # Mutant: explicit skip MUST still mask unheard section k=5 -- but only via the
+    # SHIFTED field. prev_is_skip_proxy[t] == is_skip_proxy[t-1] (gap ts[t]-ts[t-1])
+    # is observed at t; unshifted is_skip_proxy[t] encodes ts[t+1]-ts[t] (next-event
+    # timing) and must never gate heard sections (skip-proxy causality fix).
     eng_skip = ImplicitEngagement(
+        completion_ratio=torch.full((B, T), 0.15),
+        play_count=torch.ones((B, T)),
+        recency_sec=torch.zeros((B, T)),
+        delta_prev_sec=torch.full((B, T), 180.0),
+        session_boundary=torch.zeros((B, T)),
+        prev_is_skip_proxy=torch.ones((B, T)),
+        is_skip_proxy=torch.ones((B, T)),  # ignored by the model (unshifted)
+        completion_is_proxy=True,
+    )
+    with torch.no_grad():
+        s1 = taste.encode_history_causal(ha1, eng_skip, h_mask)["hist_ctx"]
+        s2 = taste.encode_history_causal(ha2, eng_skip, h_mask)["hist_ctx"]
+    # Shifted skip at every position masks unheard section k=5 everywhere: prev[t]
+    # is observed in-history information at every t, so no last-valid carve-out
+    # remains (the old unshifted path masked the last valid position instead).
+    assert float((s1 - s2).abs().max().item()) == 0.0
+
+    # Control: unshifted is_skip_proxy alone (prev=None) must NOT mask anything --
+    # the proxy-tier default keeps all K sections (fail-safe, zero future dependence).
+    eng_is_only = ImplicitEngagement(
         completion_ratio=torch.full((B, T), 0.15),
         play_count=torch.ones((B, T)),
         recency_sec=torch.zeros((B, T)),
@@ -532,10 +555,11 @@ def test_p0_5_proxy_completion_preserves_sections_and_loads_plays_so_far(tmp_pat
         completion_is_proxy=True,
     )
     with torch.no_grad():
-        s1 = taste.encode_history_causal(ha1, eng_skip, h_mask)["hist_ctx"]
-        s2 = taste.encode_history_causal(ha2, eng_skip, h_mask)["hist_ctx"]
-    # Non-last valid skip positions mask unheard section k=5 (last_valid masks is_skip_proxy to prevent lookahead)
-    assert float((s1[:, :-1] - s2[:, :-1]).abs().max().item()) == 0.0
+        u1 = taste.encode_history_causal(ha1, eng_is_only, h_mask)["hist_ctx"]
+        u2 = taste.encode_history_causal(ha2, eng_is_only, h_mask)["hist_ctx"]
+    assert float((u1 - u2).abs().max().item()) > 1e-3, (
+        "unshifted is_skip_proxy must not gate heard sections (causality regression)"
+    )
 
     # Verify Causal22kDataset loads plays_so_far_track.npy into h_play
     from train_tastexfmr_causal22k import Causal22kDataset

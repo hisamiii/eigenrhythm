@@ -265,6 +265,59 @@ def test_strict_zero_leakage_causality(use_parattt: bool, use_branch: bool) -> N
         assert diff_skip == 0.0, f"hist_ctx leaked unshifted is_skip_proxy: {diff_skip}"
 
 
+def test_heard_mask_skip_override_reads_shifted_prev_field_only() -> None:
+    """Mutant tests for the skip-proxy causality fix in `encode_history_causal`.
+
+    The heard_mask skip override must read ONLY `prev_is_skip_proxy` (shifted:
+    prev[t] == is[t-1], the gap ts[t] - ts[t-1] observed at t). The unshifted
+    `is_skip_proxy[t]` encodes ts[t+1] - ts[t] (next-event timing) and must never
+    influence hist_ctx. Controls: (1) shifted field still fires the override
+    (not dead code), (2) unshifted field cannot fire it, (3) no backward leak
+    (off-by-one check), (4) NaN in the shifted field fails safe (no override).
+    """
+    torch.manual_seed(31)
+    cfg = _make_cfg(n_layers=2)
+    assert cfg.causal_heard_section_mask
+    model = UserTasteTransformer(cfg).eval()
+
+    B, T = 2, 12
+    s = 5  # probe position (not last valid, so old-code masks would not hide it)
+    audio = _make_audio((B, T), cfg, seed=33)
+    eng = _make_engagement(B, T, seed=35)
+    # Deterministic proxy-tier branch with an observable override: low completion
+    # at s shrinks heard sections from K to 1 when the override fires.
+    eng.completion_ratio = torch.full((B, T), 0.9)
+    eng.completion_ratio[:, s] = 0.05
+    eng.causal_completion_v2 = None
+    eng.completion_is_proxy = True
+    hist_mask = torch.ones(B, T, dtype=torch.bool)
+
+    base = _clone_eng(eng)
+    base.prev_is_skip_proxy = torch.zeros(B, T)
+    base.is_skip_proxy = torch.zeros(B, T)
+
+    eng_prev = _clone_eng(base)
+    eng_prev.prev_is_skip_proxy[:, s] = 1.0  # shifted field fires override
+    eng_is = _clone_eng(base)
+    eng_is.is_skip_proxy[:, s] = 1.0  # unshifted field must NOT fire it
+    eng_nan = _clone_eng(base)
+    eng_nan.prev_is_skip_proxy[:, s] = float("nan")  # must fail safe (no override)
+
+    with torch.no_grad():
+        h_base = model.encode_history_causal(audio, base, hist_mask)["hist_ctx"]
+        h_prev = model.encode_history_causal(audio, eng_prev, hist_mask)["hist_ctx"]
+        h_is = model.encode_history_causal(audio, eng_is, hist_mask)["hist_ctx"]
+        h_nan = model.encode_history_causal(audio, eng_nan, hist_mask)["hist_ctx"]
+
+    d_is = (h_base - h_is).abs().max().item()
+    assert d_is == 0.0, f"unshifted is_skip_proxy still drives heard_mask: {d_is}"
+    d_nan = (h_base - h_nan).abs().max().item()
+    assert d_nan == 0.0, f"NaN prev_is_skip_proxy must fail safe to no-override: {d_nan}"
+    d_prev = (h_base - h_prev).abs().amax(dim=-1)  # (B, T)
+    assert d_prev[:, s].max().item() > 0.0, "shifted prev_is_skip_proxy override is dead code"
+    assert d_prev[:, :s].max().item() == 0.0, "prev override leaked backwards (off-by-one)"
+
+
 def test_parattt_prefers_causal_completion_v2_over_unshifted_completion() -> None:
     """When causal_completion_v2 is supplied, flipping unshifted completion_ratio only changes
     upstream audio/engagement tokenizers if used; isolate ParaTTTTasteBlock directly."""
