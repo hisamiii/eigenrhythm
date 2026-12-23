@@ -6,6 +6,10 @@ Single source of truth reusing `eigenrhythm.textnorm`, `eigenrhythm.harvest.leak
   - `ug1k` (`data/bench_underground_1k/corpus.sqlite`, read-only `?mode=ro`)
   - Personal library (`data/library.db`, read-only `?mode=ro`)
   - Sealed `final_test` (`lb_wide_v231_artist_disjoint_s2026` reconstructed without evaluation)
+    (wording note per nekomata s2026 ruling 2026-12-23: the config name is a proper noun and
+    stays; 'artist_disjoint' for s2026 means OLD-ID-space (wave34 manifest space) disjointness,
+    verified 0 direct exposure -- NOT canonical-union-find disjointness; measured canonical-group
+    overlap exists and is an upper bound only, token-merge inflated)
   - Sealed Spotify MPD eval (`3,000` PIDs from `sealed_mpd_split.npz` + sealed slices)
 
 Enforces strict `0` overlap across all 7 ID fields + usernames + sealed MPD PIDs:
@@ -33,6 +37,10 @@ from typing import Any
 import numpy as np
 
 from eigenrhythm.bench.academic_suite import DISJOINT_MPD_SLICES_100
+from eigenrhythm.bench.id_validation import (
+    validate_integer_id_scalar,
+    validate_integer_ids,
+)
 from eigenrhythm.harvest.leakage_gate import (
     ZeroLeakageViolationError,
     strip_ensemble_suffixes,
@@ -208,7 +216,16 @@ def reconstruct_s2026_artist_splits(
     wave34_manifest_path: Path,
     seed: int = SEED_S2026,
 ) -> dict[str, Any]:
-    """Reconstruct exact `lb_wide_v231_artist_disjoint_s2026` artist/target ID sets without eval."""
+    """Reconstruct exact `lb_wide_v231_artist_disjoint_s2026` artist/target ID sets without eval.
+
+    Wording note (nekomata s2026 ruling 2026-12-23): the config name is a proper noun and
+    stays; 'artist_disjoint' for s2026 denotes OLD-ID-space (wave34 manifest space)
+    disjointness, verified 0 direct exposure -- never canonical-union-find disjointness;
+    measured canonical-group overlap exists and is an upper bound only (token-merge
+    inflated). The artist IDs reconstructed here are wave34 old-space IDs, which is why
+    align_final_test_artist_ids_to_catalog must translate them before any comparison
+    against current-catalog-space IDs.
+    """
     t_m = json.loads((taste_shards_dir / "manifest.json").read_text(encoding="utf-8"))
     w34 = json.loads(wave34_manifest_path.read_text(encoding="utf-8"))
     orig_to_artist = {int(r["orig_idx"]): int(r["artist_id"]) for r in w34}
@@ -267,6 +284,12 @@ class ZeroLeakageBlocklist:
     final_test_track_indices: set[int] = field(default_factory=set)
     val_artist_ids: set[int] = field(default_factory=set)
     val_track_indices: set[int] = field(default_factory=set)
+
+    # One-shot guard for `align_final_test_artist_ids_to_catalog`: set to True after a
+    # successful in-place artist-ID space alignment. Any repeat alignment call on the same
+    # blocklist fails closed, because re-translating already-current-space IDs through the
+    # wave34 map can silently flip them under coincidental ID collisions.
+    artist_id_space_aligned: bool = field(default=False, repr=False)
 
     # Per-suite meta for granular audit reporting
     suite_eval_meta: dict[str, dict[str, set[str]]] = field(default_factory=dict)
@@ -633,3 +656,285 @@ class ZeroLeakageBlocklist:
                 f"ft_tracks={ft_track_hits}, ft_artists={ft_artist_hits}"
             )
         return report
+
+
+def align_final_test_artist_ids_to_catalog(
+    blocklist: ZeroLeakageBlocklist,
+    catalog_artist_ids: np.ndarray,
+    *,
+    wave34_manifest_path: Path | None = None,
+) -> dict[str, Any]:
+    """Align wave34-space `final_test_artist_ids` / `val_artist_ids` to current `CatalogManifestIndex` space.
+
+    w2_audit_er_17 CRITICAL fix (wave-7 p0-1): `reconstruct_s2026_artist_splits` emits artist IDs
+    in the wave34 manifest space (max ~39,579), whereas `CatalogManifestIndex.from_manifests` builds
+    current-space artist IDs (max ~38,501). Comparisons across these two spaces pass vacuously.
+    Translates old-space artist IDs via shared `orig_idx` track alignment plus direct
+    `final_test_track_indices` lookup.
+
+    Fails closed on ALL of:
+      - repeat call on an already-aligned blocklist (one-shot guard)
+      - non-integer IDs: only genuine python/numpy integers are accepted, bools and
+        fractional floats are rejected BEFORE any int() conversion (catalog array dtype,
+        wave34 orig_idx/artist_id, final_test/val artist IDs, final_test/val track indices).
+        All integer coercion is delegated to the shared fail-closed validators in
+        eigenrhythm.bench.id_validation (single source of truth); this helper calls them
+        with negative_policy="defer" and performs every domain-specific negative/range
+        check itself, in this function, keeping the message families and error
+        precedence pinned by tests/test_wave7_p0_1_artist_id_alignment.py
+      - non-1-D catalog arrays (0-d scalars, 2-D+ matrices, generators): refused with a
+        shape error BEFORE any coercion; the catalog must be a 1-D per-track array and
+        is never flattened or reinterpreted as a track axis
+      - negative artist IDs (catalog, wave34 manifest rows, final_test, val)
+      - missing wave34 manifest when old-space IDs are present
+      - any unmappable old-space artist ID
+      - any out-of-range wave34 manifest row (orig_idx outside [0, n_tracks))
+      - any out-of-range final_test/val track index
+      - empty alignment from non-empty input
+      - out-of-bounds aligned IDs
+      - final_test OR val track-to-aligned coverage gaps
+
+    ONE-SHOT: mutates `blocklist.final_test_artist_ids` and `blocklist.val_artist_ids` in place
+    exactly once per blocklist and arms `blocklist.artist_id_space_aligned`. A repeat call on an
+    already-aligned blocklist fails closed, because re-translating current-space IDs back through
+    the wave34 map can silently flip them under coincidental ID collisions
+    (e.g. old 0->current 1 and old 1->current 0 maps {0} -> {1} -> {0} on repeat calls).
+
+    Artist IDs are indices, so they must be genuine python/numpy integers (bools and
+    fractional floats are invalid) and >= 0 in every input: catalog `catalog_artist_ids`,
+    wave34 manifest `orig_idx`/`artist_id` rows, and the blocklist's `final_test_artist_ids`
+    / `val_artist_ids` / `final_test_track_indices` / `val_track_indices`. Valid numpy
+    integer inputs (e.g. int32/int64 arrays and np.integer scalars) are preserved.
+    """
+    # FAIL-CLOSED one-shot guard: never re-align an already-aligned blocklist.
+    if blocklist.artist_id_space_aligned:
+        raise ValueError(
+            "FAIL-CLOSED artist-ID alignment: align_final_test_artist_ids_to_catalog is ONE-SHOT; "
+            "this blocklist was already aligned to catalog artist-ID space. Refusing repeat call: "
+            "re-translating current-space IDs through the wave34 map can silently flip them under "
+            "coincidental ID collisions. Build a fresh blocklist instead of re-aligning."
+        )
+
+    # FAIL-CLOSED: catalog artist IDs must be a genuine integer array (numpy integer
+    # dtype or python ints). Fractional or bool values are rejected BEFORE any
+    # conversion, because np.asarray(..., dtype=np.int64) would silently truncate them.
+    # Coercion is delegated to the shared fail-closed validator (single source of
+    # truth, eigenrhythm.bench.id_validation); the np.asarray pre-step keeps list /
+    # object-dtype / ragged inputs behaving exactly as before. Negatives are DEFERRED
+    # so the domain-specific negative check below keeps its own message family.
+    raw_cat = np.asarray(catalog_artist_ids)
+    # FAIL-CLOSED (nekomata snapshot-verification required fix): the catalog must be
+    # a 1-D per-track array. Non-1-D input (0-d scalars, 2-D+ matrices, generators
+    # that asarray turns into 0-d object arrays) is refused HERE, before any
+    # coercion, because the shared validator flattens ndarray input and a silently
+    # flattened 2-D catalog would reinterpret every track index (n_tracks becomes
+    # n*m and artist ids get remapped) -- the silent id-space reinterpretation class
+    # this helper exists to prevent. All production call sites pass 1-D arrays
+    # (CatalogManifestIndex.artist_ids, possibly .astype(np.int32)).
+    if raw_cat.ndim != 1:
+        raise ValueError(
+            "FAIL-CLOSED artist-ID alignment: catalog artist IDs must be a 1-D per-track "
+            f"array, got shape={raw_cat.shape} (ndim={raw_cat.ndim}); refusing to flatten "
+            "or reinterpret a non-1-D catalog as a track axis"
+        )
+    cur_aids = validate_integer_ids(
+        raw_cat,
+        label="catalog artist IDs",
+        require_integer_dtype=True,
+        negative_policy="defer",
+    )
+    n_tracks = int(cur_aids.shape[0])
+    # FAIL-CLOSED: catalog artist IDs are indices and must be >= 0. This is the
+    # domain-specific negative check paired with the negative_policy="defer" catalog
+    # call above (pinned by test_align_all_negative_cur_aids_fails_closed and
+    # test_mutant_single_negative_catalog_aid_fails_closed).
+    if n_tracks > 0 and int(cur_aids.min()) < 0:
+        raise ValueError(
+            "FAIL-CLOSED artist-ID alignment: negative catalog artist IDs are invalid "
+            f"(indices must be >= 0; min={int(cur_aids.min())}, n_tracks={n_tracks})"
+        )
+    n_artists = int(cur_aids.max()) + 1 if n_tracks > 0 else 0
+
+    # FAIL-CLOSED: blocklist IDs must be genuine integers (python int / numpy integer);
+    # bools and fractional floats are rejected before any int() conversion by the shared
+    # scalar validator. Negatives are DEFERRED here so the domain-specific negative
+    # checks below keep their own message families and precedence.
+    raw_ft = {
+        validate_integer_id_scalar(a, label="final_test_artist_ids entry", negative_policy="defer")
+        for a in blocklist.final_test_artist_ids
+    }
+    raw_val = {
+        validate_integer_id_scalar(a, label="val_artist_ids entry", negative_policy="defer")
+        for a in blocklist.val_artist_ids
+    }
+    raw_ft_tracks = {
+        validate_integer_id_scalar(t, label="final_test_track_indices entry", negative_policy="defer")
+        for t in blocklist.final_test_track_indices
+    }
+    raw_val_tracks = {
+        validate_integer_id_scalar(t, label="val_track_indices entry", negative_policy="defer")
+        for t in blocklist.val_track_indices
+    }
+
+    # FAIL-CLOSED: artist IDs are indices; negative final_test/val artist IDs are invalid.
+    # Domain-specific negative checks paired with the defer calls above (pinned by
+    # test_mutant_negative_final_test_artist_id_fails_closed /
+    # test_mutant_negative_val_artist_id_fails_closed). Track-index negatives are
+    # caught by the range check inside _translate_set below
+    # (pinned by test_align_negative_track_index_fails_closed).
+    neg_ft = sorted(a for a in raw_ft if a < 0)
+    if neg_ft:
+        raise ValueError(
+            "FAIL-CLOSED artist-ID alignment: negative final_test artist IDs are invalid "
+            f"(indices must be >= 0; sample={neg_ft[:5]})"
+        )
+    neg_val = sorted(a for a in raw_val if a < 0)
+    if neg_val:
+        raise ValueError(
+            "FAIL-CLOSED artist-ID alignment: negative val artist IDs are invalid "
+            f"(indices must be >= 0; sample={neg_val[:5]})"
+        )
+
+    old_to_cur: dict[int, set[int]] = {}
+    manifest_available = wave34_manifest_path is not None and wave34_manifest_path.is_file()
+    if manifest_available:
+        w34_rows = json.loads(wave34_manifest_path.read_text(encoding="utf-8"))
+        out_of_range_rows: list[tuple[int, int]] = []
+        negative_artist_rows: list[tuple[int, int]] = []
+        for row in w34_rows:
+            # FAIL-CLOSED: wave34 orig_idx/artist_id must be genuine integers; bools and
+            # fractional floats are rejected before any int() conversion by the shared
+            # scalar validator. Negatives are DEFERRED so the domain-specific checks
+            # below (negative artist_id rows, out-of-range orig_idx rows) keep their
+            # own message families and precedence.
+            t_idx = validate_integer_id_scalar(
+                row["orig_idx"], label="wave34 manifest orig_idx", negative_policy="defer"
+            )
+            old_a = validate_integer_id_scalar(
+                row["artist_id"], label="wave34 manifest artist_id", negative_policy="defer"
+            )
+            if old_a < 0:
+                negative_artist_rows.append((t_idx, old_a))
+            if 0 <= t_idx < n_tracks:
+                old_to_cur.setdefault(old_a, set()).add(int(cur_aids[t_idx]))
+            else:
+                out_of_range_rows.append((t_idx, old_a))
+        # FAIL-CLOSED: artist IDs are indices; negative wave34 artist_id rows are invalid.
+        # Domain-specific negative check paired with the defer calls above (pinned by
+        # test_mutant_negative_wave34_artist_id_fails_closed); raised before the
+        # out-of-range orig_idx check below, preserving the existing precedence.
+        if negative_artist_rows:
+            sample = negative_artist_rows[:5]
+            raise ValueError(
+                f"FAIL-CLOSED artist-ID alignment: {len(negative_artist_rows)} wave34 manifest rows "
+                f"have negative artist_id (indices must be >= 0; sample={sample})"
+            )
+        # FAIL-CLOSED: any out-of-range wave34 manifest row means partial coverage.
+        # An old artist with some valid + some out-of-range rows would be silently
+        # under-mapped, missing current-space artist IDs that should be blocked.
+        # Domain-specific range check paired with the defer calls above; negative
+        # orig_idx values land here too (pinned by test_align_negative_orig_idx_fails_closed
+        # and test_align_out_of_range_orig_idx_fails_closed).
+        if out_of_range_rows:
+            sample = out_of_range_rows[:5]
+            raise ValueError(
+                f"FAIL-CLOSED artist-ID alignment: {len(out_of_range_rows)} wave34 manifest rows "
+                f"have out-of-range orig_idx (sample={sample}), causing partial artist coverage"
+            )
+
+    # FAIL-CLOSED: old-space artist IDs exist but the wave34 manifest is missing -> cannot align.
+    if (raw_ft or raw_val) and not manifest_available:
+        raise ValueError(
+            "FAIL-CLOSED artist-ID alignment: wave34 manifest missing but "
+            f"final_test_artist_ids={len(raw_ft)} val_artist_ids={len(raw_val)} are in wave34 space"
+        )
+
+    # FAIL-CLOSED: every old-space artist ID must be mappable via the wave34 manifest.
+    unmapped_ft = raw_ft - set(old_to_cur.keys())
+    unmapped_val = raw_val - set(old_to_cur.keys())
+    if unmapped_ft:
+        raise ValueError(
+            f"FAIL-CLOSED artist-ID alignment: {len(unmapped_ft)} old-space final_test artist IDs "
+            f"unmappable via wave34 manifest (sample={sorted(unmapped_ft)[:5]})"
+        )
+    if unmapped_val:
+        raise ValueError(
+            f"FAIL-CLOSED artist-ID alignment: {len(unmapped_val)} old-space val artist IDs "
+            f"unmappable via wave34 manifest (sample={sorted(unmapped_val)[:5]})"
+        )
+
+    def _translate_set(old_set: set[int], track_set: set[int], label: str) -> set[int]:
+        out: set[int] = set()
+        out_of_range_tracks: list[int] = []
+        for t in track_set:
+            ti = int(t)
+            if 0 <= ti < n_tracks:
+                out.add(int(cur_aids[ti]))
+            else:
+                out_of_range_tracks.append(ti)
+        # FAIL-CLOSED: out-of-range track indices must raise, not be silently skipped.
+        if out_of_range_tracks:
+            raise ValueError(
+                f"FAIL-CLOSED artist-ID alignment: {len(out_of_range_tracks)} {label} track indices "
+                f"out of range [0, {n_tracks}) (sample={sorted(out_of_range_tracks)[:5]})"
+            )
+        for old_a in old_set:
+            mapped = old_to_cur.get(int(old_a))
+            if mapped:
+                out.update(mapped)
+        return out
+
+    aligned_ft = _translate_set(raw_ft, raw_ft_tracks, "final_test")
+    aligned_val = _translate_set(raw_val, raw_val_tracks, "val")
+
+    if aligned_ft and max(aligned_ft) >= n_artists:
+        raise ValueError(
+            f"FAIL-CLOSED artist-ID space mismatch: max(aligned_final_test_artist_ids)={max(aligned_ft)} >= n_artists={n_artists}"
+        )
+    if aligned_val and max(aligned_val) >= n_artists:
+        raise ValueError(
+            f"FAIL-CLOSED artist-ID space mismatch: max(aligned_val_artist_ids)={max(aligned_val)} >= n_artists={n_artists}"
+        )
+
+    # FAIL-CLOSED: every in-range final_test track's current artist must be in aligned_ft.
+    missing_ft = [
+        int(t) for t in raw_ft_tracks
+        if int(cur_aids[int(t)]) not in aligned_ft
+    ]
+    if missing_ft:
+        raise ValueError(
+            f"FAIL-CLOSED artist-ID alignment failed: {len(missing_ft)} final_test tracks missing from aligned_ft"
+        )
+
+    # FAIL-CLOSED: every in-range val track's current artist must be in aligned_val.
+    missing_val = [
+        int(t) for t in raw_val_tracks
+        if int(cur_aids[int(t)]) not in aligned_val
+    ]
+    if missing_val:
+        raise ValueError(
+            f"FAIL-CLOSED artist-ID alignment failed: {len(missing_val)} val tracks missing from aligned_val"
+        )
+
+    if raw_ft and not aligned_ft:
+        raise ValueError("FAIL-CLOSED: final_test_artist_ids became empty after artist-space alignment")
+    if raw_val and not aligned_val:
+        raise ValueError("FAIL-CLOSED: val_artist_ids became empty after artist-space alignment")
+
+    # ONE-SHOT: apply the aligned sets in place exactly once and arm the repeat-call guard.
+    # A pure no-op (all four input sets empty) changes nothing and leaves the guard disarmed,
+    # so a blocklist populated later can still be aligned on its first real call.
+    blocklist.final_test_artist_ids = aligned_ft
+    blocklist.val_artist_ids = aligned_val
+    if raw_ft or raw_val or raw_ft_tracks or raw_val_tracks:
+        blocklist.artist_id_space_aligned = True
+    return {
+        "n_artists_catalog": n_artists,
+        "raw_final_test_artist_ids": len(raw_ft),
+        "raw_val_artist_ids": len(raw_val),
+        "aligned_final_test_artist_ids": len(aligned_ft),
+        "aligned_val_artist_ids": len(aligned_val),
+        "wave34_old_artists_mapped": len(old_to_cur),
+        "wave34_manifest_available": manifest_available,
+        "one_shot_guard_armed": blocklist.artist_id_space_aligned,
+    }

@@ -52,6 +52,7 @@ from build_shards_4096_v2 import (  # noqa: E402
 )
 from eigenrhythm.data.zero_leakage_blocklist import (  # noqa: E402
     ZeroLeakageBlocklist,
+    align_final_test_artist_ids_to_catalog,
     canonical_catalog_meta,
 )
 from eigenrhythm.data.zstd_fast import decompress_zstd  # noqa: E402
@@ -392,8 +393,15 @@ def build_catalog_lookup(
     data_dir: Path,
     emb_dir: Path,
     blocklist: ZeroLeakageBlocklist,
+    *,
+    wave34_manifest_path: Path | None = None,
 ) -> dict[str, Any]:
-    """Load 141,782-track catalog metadata, artist IDs, block masks, and text/MBID lookup maps."""
+    """Load 141,782-track catalog metadata, artist IDs, block masks, and text/MBID lookup maps.
+
+    When `wave34_manifest_path` is provided, aligns wave34-space `final_test_artist_ids` /
+    `val_artist_ids` to current catalog space via the shared
+    `align_final_test_artist_ids_to_catalog` helper BEFORE computing ft/val artist track sets.
+    """
     emb_manifest = json.loads((emb_dir / "manifest.json").read_text(encoding="utf-8"))
     track_ids = [str(x) for x in emb_manifest["track_ids"]]
     n_tracks = len(track_ids)
@@ -441,6 +449,16 @@ def build_catalog_lookup(
         m = stem_to_meta.get(tid)
         if m is not None:
             cat_meta_by_idx[idx] = m
+
+    # Wave-7 p0-1: align wave34-space final_test/val artist IDs to current catalog space
+    # BEFORE any comparison, so artist-level blocking and overlap checks cannot pass vacuously.
+    # ALWAYS call the align helper -- it fails closed when old-space IDs are present but the
+    # wave34 manifest is missing (wave34_manifest_path=None or nonexistent file).
+    align_info = align_final_test_artist_ids_to_catalog(
+        blocklist,
+        artist_ids_cat,
+        wave34_manifest_path=wave34_manifest_path,
+    )
 
     # Enforce strict 7-field + final_test blocking
     ft_artist_tracks = {
@@ -500,6 +518,7 @@ def build_catalog_lookup(
         "art_title_coll_to_idx": art_title_coll_to_idx,
         "rec_mbid_to_idx": rec_mbid_to_idx,
         "train_eligible_tracks": train_eligible_tracks,
+        "artist_id_align_info": align_info,
     }
 
 
@@ -1242,7 +1261,12 @@ def main() -> int:
         require_sealed_mpd=True,
         require_s2026_final_test=True,
     )
-    cat = build_catalog_lookup(data_dir, emb_dir, blocklist)
+    cat = build_catalog_lookup(
+        data_dir,
+        emb_dir,
+        blocklist,
+        wave34_manifest_path=lb_dir / "stage2_wide_pairs/wave34_train_manifest.json",
+    )
     n_tracks = cat["n_tracks"]
     artist_ids_cat = cat["artist_ids_cat"]
     blocked_tracks = cat["blocked_tracks"]

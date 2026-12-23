@@ -51,6 +51,7 @@ if str(_REPO_ROOT / "src") not in sys.path:
 from eigenrhythm.data.zero_leakage_blocklist import (  # noqa: E402
     MB_SPECIAL_PURPOSE_ARTIST_MBIDS,
     ZeroLeakageBlocklist,
+    align_final_test_artist_ids_to_catalog,
     canonical_catalog_meta,
 )
 from eigenrhythm.data.zstd_fast import decompress_zstd  # noqa: E402
@@ -350,74 +351,6 @@ def compute_priority_score(
             score += 0.5
 
     return round(score, 5)
-
-
-def align_final_test_artist_ids_to_catalog(
-    blocklist: ZeroLeakageBlocklist,
-    catalog_artist_ids: np.ndarray,
-    *,
-    wave34_manifest_path: Path | None = None,
-) -> dict[str, Any]:
-    """Align wave34-space `final_test_artist_ids` / `val_artist_ids` to current `CatalogManifestIndex` space.
-
-    w2_audit_er_17 CRITICAL fix: `reconstruct_s2026_artist_splits` emits artist IDs in the wave34
-    manifest space (max 39,579), whereas `CatalogManifestIndex.from_manifests` builds current-space
-    artist IDs (max 38,501). Translates old-space artist IDs via shared `orig_idx` track alignment
-    plus direct `final_test_track_indices` lookup and asserts 100% coverage + bounds fail-closed.
-    """
-    cur_aids = np.asarray(catalog_artist_ids, dtype=np.int64)
-    n_tracks = int(cur_aids.shape[0])
-    n_artists = int(cur_aids.max()) + 1 if n_tracks > 0 else 0
-
-    old_to_cur: dict[int, set[int]] = {}
-    if wave34_manifest_path is not None and wave34_manifest_path.is_file():
-        w34_rows = json.loads(wave34_manifest_path.read_text(encoding="utf-8"))
-        for row in w34_rows:
-            t_idx = int(row["orig_idx"])
-            if 0 <= t_idx < n_tracks:
-                old_a = int(row["artist_id"])
-                old_to_cur.setdefault(old_a, set()).add(int(cur_aids[t_idx]))
-
-    def _translate_set(old_set: set[int], track_set: set[int]) -> set[int]:
-        out: set[int] = set()
-        for t in track_set:
-            ti = int(t)
-            if 0 <= ti < n_tracks:
-                out.add(int(cur_aids[ti]))
-        for old_a in old_set:
-            mapped = old_to_cur.get(int(old_a))
-            if mapped:
-                out.update(mapped)
-        return out
-
-    raw_ft_n = len(blocklist.final_test_artist_ids)
-    aligned_ft = _translate_set(set(blocklist.final_test_artist_ids), set(blocklist.final_test_track_indices))
-    aligned_val = _translate_set(set(blocklist.val_artist_ids), set(blocklist.val_track_indices))
-
-    if aligned_ft and max(aligned_ft) >= n_artists:
-        raise ValueError(
-            f"FAIL-CLOSED artist-ID space mismatch: max(aligned_final_test_artist_ids)={max(aligned_ft)} >= n_artists={n_artists}"
-        )
-    missing_ft = [
-        int(t) for t in blocklist.final_test_track_indices
-        if 0 <= int(t) < n_tracks and int(cur_aids[int(t)]) not in aligned_ft
-    ]
-    if missing_ft:
-        raise ValueError(
-            f"FAIL-CLOSED artist-ID alignment failed: {len(missing_ft)} final_test tracks missing from aligned_ft"
-        )
-    if raw_ft_n > 0 and not aligned_ft:
-        raise ValueError("FAIL-CLOSED: final_test_artist_ids became empty after artist-space alignment")
-
-    blocklist.final_test_artist_ids = aligned_ft
-    blocklist.val_artist_ids = aligned_val
-    return {
-        "n_artists_catalog": n_artists,
-        "raw_final_test_artist_ids": raw_ft_n,
-        "aligned_final_test_artist_ids": len(aligned_ft),
-        "aligned_val_artist_ids": len(aligned_val),
-        "wave34_old_artists_mapped": len(old_to_cur),
-    }
 
 
 def compute_mega_taste_stats(
