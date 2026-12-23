@@ -2937,13 +2937,21 @@ class UserTasteTransformer(nn.Module):
             ):
                 # P0-5: Engagement-tier proxies (e.g. v1 constant 0.76 or v2 COMP_ONE_PLAY=0.55)
                 # are NOT chronological playback fractions; keep all K sections valid unless
-                # explicit rapid-advance skip (`is_skip_proxy >= 0.5`).
+                # explicit rapid-advance skip (shifted `prev_is_skip_proxy >= 0.5`, see below).
                 comp_dev = hist_engagement.completion_ratio.to(device=hist_audio.stream_compact.device)
                 comp_for_mask = torch.ones_like(comp_dev)
-                if hist_engagement.is_skip_proxy is not None:
-                    skip_p = _mask_last_valid_position(
-                        hist_engagement.is_skip_proxy.to(device=comp_dev.device, dtype=comp_dev.dtype),
-                        hist_mask.to(device=comp_dev.device, dtype=torch.bool),
+                if hist_engagement.prev_is_skip_proxy is not None:
+                    # Strict causality (skip-proxy incident): the skip override must read the
+                    # SHIFTED field only. `is_skip_proxy[t]` encodes ts[t+1] - ts[t] (next-event
+                    # timing), so any same-position read leaks the future into hist_ctx[t].
+                    # `prev_is_skip_proxy[t] == is_skip_proxy[t-1]` (gap ts[t] - ts[t-1], observed
+                    # at t; shard packers set prev[0] = 0), so hist_ctx[t] depends only on
+                    # is_skip_proxy[0..t-1]. No last-valid mask is needed here: prev[last_valid]
+                    # describes an observed in-history gap, not the target timestamp. Callers that
+                    # pass only unshifted `is_skip_proxy` (without `prev_is_skip_proxy`) get the
+                    # P0-5 all-sections-heard default -- the model never consumes unshifted values.
+                    skip_p = hist_engagement.prev_is_skip_proxy.to(
+                        device=comp_dev.device, dtype=comp_dev.dtype
                     )
                     comp_for_mask = torch.where(skip_p >= 0.5, comp_dev, comp_for_mask)
                 heard_mask = build_heard_section_mask(comp_for_mask, self.cfg.temporal_k)
