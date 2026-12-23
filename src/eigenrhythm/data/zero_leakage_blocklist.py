@@ -6,6 +6,10 @@ Single source of truth reusing `eigenrhythm.textnorm`, `eigenrhythm.harvest.leak
   - `ug1k` (`data/bench_underground_1k/corpus.sqlite`, read-only `?mode=ro`)
   - Personal library (`data/library.db`, read-only `?mode=ro`)
   - Sealed `final_test` (`lb_wide_v231_artist_disjoint_s2026` reconstructed without evaluation)
+    (wording note per nekomata s2026 ruling 2026-12-23: the config name is a proper noun and
+    stays; 'artist_disjoint' for s2026 means OLD-ID-space (wave34 manifest space) disjointness,
+    verified 0 direct exposure -- NOT canonical-union-find disjointness; measured canonical-group
+    overlap exists and is an upper bound only, token-merge inflated)
   - Sealed Spotify MPD eval (`3,000` PIDs from `sealed_mpd_split.npz` + sealed slices)
 
 Enforces strict `0` overlap across all 7 ID fields + usernames + sealed MPD PIDs:
@@ -33,6 +37,10 @@ from typing import Any
 import numpy as np
 
 from eigenrhythm.bench.academic_suite import DISJOINT_MPD_SLICES_100
+from eigenrhythm.bench.id_validation import (
+    validate_integer_id_scalar,
+    validate_integer_ids,
+)
 from eigenrhythm.harvest.leakage_gate import (
     ZeroLeakageViolationError,
     strip_ensemble_suffixes,
@@ -208,7 +216,16 @@ def reconstruct_s2026_artist_splits(
     wave34_manifest_path: Path,
     seed: int = SEED_S2026,
 ) -> dict[str, Any]:
-    """Reconstruct exact `lb_wide_v231_artist_disjoint_s2026` artist/target ID sets without eval."""
+    """Reconstruct exact `lb_wide_v231_artist_disjoint_s2026` artist/target ID sets without eval.
+
+    Wording note (nekomata s2026 ruling 2026-12-23): the config name is a proper noun and
+    stays; 'artist_disjoint' for s2026 denotes OLD-ID-space (wave34 manifest space)
+    disjointness, verified 0 direct exposure -- never canonical-union-find disjointness;
+    measured canonical-group overlap exists and is an upper bound only (token-merge
+    inflated). The artist IDs reconstructed here are wave34 old-space IDs, which is why
+    align_final_test_artist_ids_to_catalog must translate them before any comparison
+    against current-catalog-space IDs.
+    """
     t_m = json.loads((taste_shards_dir / "manifest.json").read_text(encoding="utf-8"))
     w34 = json.loads(wave34_manifest_path.read_text(encoding="utf-8"))
     orig_to_artist = {int(r["orig_idx"]): int(r["artist_id"]) for r in w34}
@@ -641,27 +658,6 @@ class ZeroLeakageBlocklist:
         return report
 
 
-def _strict_index_id(value: Any, *, label: str) -> int:
-    """Fail-closed strict coercion for artist/track index IDs.
-
-    IDs are indices, so only genuine Python or NumPy integers are accepted. Bools and
-    non-integer types (e.g. floats) are rejected BEFORE any conversion, because `int()`
-    would silently truncate them (`int(0.9) == 0`, `int(True) == 1`) and turn invalid
-    IDs into valid-looking ones.
-    """
-    if isinstance(value, (bool, np.bool_)):
-        raise ValueError(
-            f"FAIL-CLOSED artist-ID alignment: {label} must be a genuine integer index, "
-            f"got bool {value!r} (bools are not valid IDs)"
-        )
-    if isinstance(value, (int, np.integer)):
-        return int(value)
-    raise ValueError(
-        f"FAIL-CLOSED artist-ID alignment: {label} must be a genuine integer index, "
-        f"got {type(value).__name__} {value!r} (silent int() truncation is not allowed)"
-    )
-
-
 def align_final_test_artist_ids_to_catalog(
     blocklist: ZeroLeakageBlocklist,
     catalog_artist_ids: np.ndarray,
@@ -680,7 +676,15 @@ def align_final_test_artist_ids_to_catalog(
       - repeat call on an already-aligned blocklist (one-shot guard)
       - non-integer IDs: only genuine python/numpy integers are accepted, bools and
         fractional floats are rejected BEFORE any int() conversion (catalog array dtype,
-        wave34 orig_idx/artist_id, final_test/val artist IDs, final_test/val track indices)
+        wave34 orig_idx/artist_id, final_test/val artist IDs, final_test/val track indices).
+        All integer coercion is delegated to the shared fail-closed validators in
+        eigenrhythm.bench.id_validation (single source of truth); this helper calls them
+        with negative_policy="defer" and performs every domain-specific negative/range
+        check itself, in this function, keeping the message families and error
+        precedence pinned by tests/test_wave7_p0_1_artist_id_alignment.py
+      - non-1-D catalog arrays (0-d scalars, 2-D+ matrices, generators): refused with a
+        shape error BEFORE any coercion; the catalog must be a 1-D per-track array and
+        is never flattened or reinterpreted as a track axis
       - negative artist IDs (catalog, wave34 manifest rows, final_test, val)
       - missing wave34 manifest when old-space IDs are present
       - any unmappable old-space artist ID
@@ -714,16 +718,36 @@ def align_final_test_artist_ids_to_catalog(
     # FAIL-CLOSED: catalog artist IDs must be a genuine integer array (numpy integer
     # dtype or python ints). Fractional or bool values are rejected BEFORE any
     # conversion, because np.asarray(..., dtype=np.int64) would silently truncate them.
+    # Coercion is delegated to the shared fail-closed validator (single source of
+    # truth, eigenrhythm.bench.id_validation); the np.asarray pre-step keeps list /
+    # object-dtype / ragged inputs behaving exactly as before. Negatives are DEFERRED
+    # so the domain-specific negative check below keeps its own message family.
     raw_cat = np.asarray(catalog_artist_ids)
-    if not np.issubdtype(raw_cat.dtype, np.integer):
+    # FAIL-CLOSED (nekomata snapshot-verification required fix): the catalog must be
+    # a 1-D per-track array. Non-1-D input (0-d scalars, 2-D+ matrices, generators
+    # that asarray turns into 0-d object arrays) is refused HERE, before any
+    # coercion, because the shared validator flattens ndarray input and a silently
+    # flattened 2-D catalog would reinterpret every track index (n_tracks becomes
+    # n*m and artist ids get remapped) -- the silent id-space reinterpretation class
+    # this helper exists to prevent. All production call sites pass 1-D arrays
+    # (CatalogManifestIndex.artist_ids, possibly .astype(np.int32)).
+    if raw_cat.ndim != 1:
         raise ValueError(
-            "FAIL-CLOSED artist-ID alignment: catalog artist IDs must be a genuine integer "
-            f"array (numpy integer dtype or python ints), got dtype={raw_cat.dtype} "
-            "(silent truncation of fractional/bool values is not allowed)"
+            "FAIL-CLOSED artist-ID alignment: catalog artist IDs must be a 1-D per-track "
+            f"array, got shape={raw_cat.shape} (ndim={raw_cat.ndim}); refusing to flatten "
+            "or reinterpret a non-1-D catalog as a track axis"
         )
-    cur_aids = raw_cat.astype(np.int64, copy=False)
+    cur_aids = validate_integer_ids(
+        raw_cat,
+        label="catalog artist IDs",
+        require_integer_dtype=True,
+        negative_policy="defer",
+    )
     n_tracks = int(cur_aids.shape[0])
-    # FAIL-CLOSED: catalog artist IDs are indices and must be >= 0.
+    # FAIL-CLOSED: catalog artist IDs are indices and must be >= 0. This is the
+    # domain-specific negative check paired with the negative_policy="defer" catalog
+    # call above (pinned by test_align_all_negative_cur_aids_fails_closed and
+    # test_mutant_single_negative_catalog_aid_fails_closed).
     if n_tracks > 0 and int(cur_aids.min()) < 0:
         raise ValueError(
             "FAIL-CLOSED artist-ID alignment: negative catalog artist IDs are invalid "
@@ -732,13 +756,32 @@ def align_final_test_artist_ids_to_catalog(
     n_artists = int(cur_aids.max()) + 1 if n_tracks > 0 else 0
 
     # FAIL-CLOSED: blocklist IDs must be genuine integers (python int / numpy integer);
-    # bools and fractional floats are rejected before any int() conversion.
-    raw_ft = {_strict_index_id(a, label="final_test_artist_ids entry") for a in blocklist.final_test_artist_ids}
-    raw_val = {_strict_index_id(a, label="val_artist_ids entry") for a in blocklist.val_artist_ids}
-    raw_ft_tracks = {_strict_index_id(t, label="final_test_track_indices entry") for t in blocklist.final_test_track_indices}
-    raw_val_tracks = {_strict_index_id(t, label="val_track_indices entry") for t in blocklist.val_track_indices}
+    # bools and fractional floats are rejected before any int() conversion by the shared
+    # scalar validator. Negatives are DEFERRED here so the domain-specific negative
+    # checks below keep their own message families and precedence.
+    raw_ft = {
+        validate_integer_id_scalar(a, label="final_test_artist_ids entry", negative_policy="defer")
+        for a in blocklist.final_test_artist_ids
+    }
+    raw_val = {
+        validate_integer_id_scalar(a, label="val_artist_ids entry", negative_policy="defer")
+        for a in blocklist.val_artist_ids
+    }
+    raw_ft_tracks = {
+        validate_integer_id_scalar(t, label="final_test_track_indices entry", negative_policy="defer")
+        for t in blocklist.final_test_track_indices
+    }
+    raw_val_tracks = {
+        validate_integer_id_scalar(t, label="val_track_indices entry", negative_policy="defer")
+        for t in blocklist.val_track_indices
+    }
 
     # FAIL-CLOSED: artist IDs are indices; negative final_test/val artist IDs are invalid.
+    # Domain-specific negative checks paired with the defer calls above (pinned by
+    # test_mutant_negative_final_test_artist_id_fails_closed /
+    # test_mutant_negative_val_artist_id_fails_closed). Track-index negatives are
+    # caught by the range check inside _translate_set below
+    # (pinned by test_align_negative_track_index_fails_closed).
     neg_ft = sorted(a for a in raw_ft if a < 0)
     if neg_ft:
         raise ValueError(
@@ -760,9 +803,16 @@ def align_final_test_artist_ids_to_catalog(
         negative_artist_rows: list[tuple[int, int]] = []
         for row in w34_rows:
             # FAIL-CLOSED: wave34 orig_idx/artist_id must be genuine integers; bools and
-            # fractional floats are rejected before any int() conversion.
-            t_idx = _strict_index_id(row["orig_idx"], label="wave34 manifest orig_idx")
-            old_a = _strict_index_id(row["artist_id"], label="wave34 manifest artist_id")
+            # fractional floats are rejected before any int() conversion by the shared
+            # scalar validator. Negatives are DEFERRED so the domain-specific checks
+            # below (negative artist_id rows, out-of-range orig_idx rows) keep their
+            # own message families and precedence.
+            t_idx = validate_integer_id_scalar(
+                row["orig_idx"], label="wave34 manifest orig_idx", negative_policy="defer"
+            )
+            old_a = validate_integer_id_scalar(
+                row["artist_id"], label="wave34 manifest artist_id", negative_policy="defer"
+            )
             if old_a < 0:
                 negative_artist_rows.append((t_idx, old_a))
             if 0 <= t_idx < n_tracks:
@@ -770,6 +820,9 @@ def align_final_test_artist_ids_to_catalog(
             else:
                 out_of_range_rows.append((t_idx, old_a))
         # FAIL-CLOSED: artist IDs are indices; negative wave34 artist_id rows are invalid.
+        # Domain-specific negative check paired with the defer calls above (pinned by
+        # test_mutant_negative_wave34_artist_id_fails_closed); raised before the
+        # out-of-range orig_idx check below, preserving the existing precedence.
         if negative_artist_rows:
             sample = negative_artist_rows[:5]
             raise ValueError(
@@ -779,6 +832,9 @@ def align_final_test_artist_ids_to_catalog(
         # FAIL-CLOSED: any out-of-range wave34 manifest row means partial coverage.
         # An old artist with some valid + some out-of-range rows would be silently
         # under-mapped, missing current-space artist IDs that should be blocked.
+        # Domain-specific range check paired with the defer calls above; negative
+        # orig_idx values land here too (pinned by test_align_negative_orig_idx_fails_closed
+        # and test_align_out_of_range_orig_idx_fails_closed).
         if out_of_range_rows:
             sample = out_of_range_rows[:5]
             raise ValueError(
