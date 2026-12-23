@@ -687,15 +687,20 @@ def extract_leakage_artist_tokens(
             # evade the zero-leakage gate. fold() preserves dashes/underscores/slashes
             # (norm_artist maps them to spaces, which is why the plain token path
             # missed them), so split the folded form on those separators and emit each
-            # part as a candidate token, reusing the collab-split over-blocking guard
-            # (>=3 chars or non-ASCII). Whitespace splitting is deliberately NOT done:
-            # it would emit every word of every multi-word artist name as a match
-            # candidate (much larger over-blocking surface) -- follow-up decision.
+            # part as a candidate token. Guard is >=4 chars (not the collab-split >=3):
+            # 3-char separator parts cause mass over-blocking on legitimate hyphenated
+            # artist names whose short segments collide with common blocked words
+            # (e.g. "KRS-One" -> "one", "Hi-Tek" -> "tek", "F-MAN" -> "man" -- 67
+            # wave4 tracks false-positive blocked at >=3). The #16 intent (catch
+            # "X-Coast" when "coast" is blocked) is preserved: "coast" is 5 chars.
+            # Whitespace splitting is deliberately NOT done: it would emit every word
+            # of every multi-word artist name as a match candidate (much larger
+            # over-blocking surface) -- follow-up decision.
             for part in re.split(r"[-_/]+", folded):
                 p = part.strip()
                 if not p or p == folded:
                     continue
-                if p in _PROTECTED_BANDS or len(p) >= 3 or not p.isascii():
+                if p in _PROTECTED_BANDS or len(p) >= 4 or not p.isascii():
                     raw_chunks.append(p)
 
     if artist_raw:
