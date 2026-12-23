@@ -682,6 +682,21 @@ def extract_leakage_artist_tokens(
                     continue
                 if p in _PROTECTED_BANDS or len(p) >= 3 or not p.isascii():
                     raw_chunks.append(p)
+            # Wave-7 triage #16 (real leakage-gate weakness): separator-prefixed
+            # variants of blocked artists (e.g. "X-Coast" vs blocked "coast") must not
+            # evade the zero-leakage gate. fold() preserves dashes/underscores/slashes
+            # (norm_artist maps them to spaces, which is why the plain token path
+            # missed them), so split the folded form on those separators and emit each
+            # part as a candidate token, reusing the collab-split over-blocking guard
+            # (>=3 chars or non-ASCII). Whitespace splitting is deliberately NOT done:
+            # it would emit every word of every multi-word artist name as a match
+            # candidate (much larger over-blocking surface) -- follow-up decision.
+            for part in re.split(r"[-_/]+", folded):
+                p = part.strip()
+                if not p or p == folded:
+                    continue
+                if p in _PROTECTED_BANDS or len(p) >= 3 or not p.isascii():
+                    raw_chunks.append(p)
 
     if artist_raw:
         _collect_credit(artist_raw)
