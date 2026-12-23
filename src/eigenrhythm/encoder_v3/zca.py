@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import hashlib
+from typing import Any
+
 import numpy as np
 
 
@@ -66,3 +69,48 @@ def apply_aspect_p01_zca(aspects: np.ndarray, mu: np.ndarray, mat: np.ndarray) -
         xw = xc @ mat_f[a]
         out[:, a, :] = xw / np.maximum(np.linalg.norm(xw, axis=-1, keepdims=True), 1e-6)
     return out
+
+
+def zca_transform_fingerprint(mu: Any, mat: Any) -> str:
+    """SHA-256 fingerprint of a P0-1 ZCA `(mu, mat)` transform (single source of truth).
+
+    Both arrays are canonicalized to C-contiguous float32 before hashing, so the same
+    transform yields the same fingerprint regardless of input dtype, byte order, or
+    memory layout (torch tensors, float64 numpy, non-contiguous views all agree when
+    their float32 values agree). Shape mismatches and non-finite values fail closed.
+
+    Used to verify transform identity across artifact boundaries (e.g. the ZCA baked
+    into an eval bundle npz vs the ZCA baked into a live encoder at bank refresh):
+    comparing fingerprints catches two DIFFERENT whitened spaces that a raw-vs-whitened
+    mode check cannot see.
+    """
+    mu_f = np.ascontiguousarray(np.asarray(mu, dtype=np.float32))
+    mat_f = np.ascontiguousarray(np.asarray(mat, dtype=np.float32))
+    if mu_f.ndim != 2 or mat_f.ndim != 3:
+        raise ValueError(
+            f"FAIL-CLOSED: zca fingerprint expects mu (M, Da) and mat (M, Da, Da), "
+            f"got mu.shape={mu_f.shape} mat.shape={mat_f.shape}"
+        )
+    if mat_f.shape != (mu_f.shape[0], mu_f.shape[1], mu_f.shape[1]):
+        raise ValueError(
+            f"FAIL-CLOSED: zca fingerprint mat shape {mat_f.shape} != expected "
+            f"{(mu_f.shape[0], mu_f.shape[1], mu_f.shape[1])} for mu shape {mu_f.shape}"
+        )
+    if not (bool(np.all(np.isfinite(mu_f))) and bool(np.all(np.isfinite(mat_f)))):
+        raise ValueError("FAIL-CLOSED: zca fingerprint mu / mat contains non-finite values")
+    h = hashlib.sha256()
+    h.update(b"eigenrhythm/encoder_v3/p01-zca-transform/v1")
+    for arr in (mu_f, mat_f):
+        h.update(str(arr.shape).encode("utf-8"))
+        h.update(arr.tobytes())
+    return h.hexdigest()
+
+
+def normalize_zca_fingerprint(value: Any, *, label: str = "zca transform fingerprint") -> str:
+    """Validate a stored ZCA transform fingerprint (64 hex chars); fail closed on malformed."""
+    s = str(value).strip().lower()
+    if len(s) != 64 or any(c not in "0123456789abcdef" for c in s):
+        raise ValueError(
+            f"FAIL-CLOSED: {label} must be exactly 64 hexadecimal characters, got {value!r}"
+        )
+    return s

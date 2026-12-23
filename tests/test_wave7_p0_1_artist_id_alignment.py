@@ -419,6 +419,34 @@ def test_mutant_bool_catalog_aids_fail_closed(tmp_path: Path) -> None:
     _assert_blocklist_untouched(bl, before)
 
 
+def test_mutant_2d_catalog_fails_closed_via_shared_validator(tmp_path: Path) -> None:
+    """MUTANT (f1 follow-up): a 2-D catalog must raise via the SHARED validator's 1-D guard
+    (the ndim guard moved from this helper into validate_integer_ids). Previously the shared
+    validator silently flattened 2-D input via reshape(-1), reinterpreting the track axis."""
+    w34 = _write_wave34_manifest(tmp_path / "w34.json", W34_ROWS)
+    bl = _make_blocklist(ft_artists={100})
+    before = _snapshot_blocklist(bl)
+    with pytest.raises(ValueError, match="1-D"):
+        align_final_test_artist_ids_to_catalog(bl, CUR_ARTIST_IDS.reshape(2, 5), wave34_manifest_path=w34)
+    _assert_blocklist_untouched(bl, before)
+
+
+def test_mutant_0d_and_generator_catalog_fail_closed(tmp_path: Path) -> None:
+    """MUTANT (f1 follow-up): 0-d scalar arrays and generators (asarray -> 0-d object array)
+    must raise via the shared 1-D guard, leaving the blocklist untouched."""
+    w34 = _write_wave34_manifest(tmp_path / "w34.json", W34_ROWS)
+    bl = _make_blocklist(ft_artists={100})
+    before = _snapshot_blocklist(bl)
+    with pytest.raises(ValueError, match="1-D"):
+        align_final_test_artist_ids_to_catalog(bl, np.asarray(5), wave34_manifest_path=w34)
+    _assert_blocklist_untouched(bl, before)
+    bl2 = _make_blocklist(ft_artists={100})
+    before2 = _snapshot_blocklist(bl2)
+    with pytest.raises(ValueError, match="1-D"):
+        align_final_test_artist_ids_to_catalog(bl2, (x for x in [0, 1, 2]), wave34_manifest_path=w34)
+    _assert_blocklist_untouched(bl2, before2)
+
+
 def test_mutant_fractional_wave34_orig_idx_fails_closed(tmp_path: Path) -> None:
     """MUTANT: fractional wave34 orig_idx must raise, not be truncated via int()."""
     rows = [

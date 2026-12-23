@@ -725,18 +725,13 @@ def align_final_test_artist_ids_to_catalog(
     raw_cat = np.asarray(catalog_artist_ids)
     # FAIL-CLOSED (nekomata snapshot-verification required fix): the catalog must be
     # a 1-D per-track array. Non-1-D input (0-d scalars, 2-D+ matrices, generators
-    # that asarray turns into 0-d object arrays) is refused HERE, before any
-    # coercion, because the shared validator flattens ndarray input and a silently
-    # flattened 2-D catalog would reinterpret every track index (n_tracks becomes
-    # n*m and artist ids get remapped) -- the silent id-space reinterpretation class
-    # this helper exists to prevent. All production call sites pass 1-D arrays
+    # that asarray turns into 0-d object arrays) is refused by the SHARED validator
+    # below (eigenrhythm.bench.id_validation.validate_integer_ids rejects any ndarray
+    # with ndim != 1 before any coercion), because a silently flattened 2-D catalog
+    # would reinterpret every track index (n_tracks becomes n*m and artist ids get
+    # remapped) -- the silent id-space reinterpretation class this helper exists to
+    # prevent. All production call sites pass 1-D arrays
     # (CatalogManifestIndex.artist_ids, possibly .astype(np.int32)).
-    if raw_cat.ndim != 1:
-        raise ValueError(
-            "FAIL-CLOSED artist-ID alignment: catalog artist IDs must be a 1-D per-track "
-            f"array, got shape={raw_cat.shape} (ndim={raw_cat.ndim}); refusing to flatten "
-            "or reinterpret a non-1-D catalog as a track axis"
-        )
     cur_aids = validate_integer_ids(
         raw_cat,
         label="catalog artist IDs",

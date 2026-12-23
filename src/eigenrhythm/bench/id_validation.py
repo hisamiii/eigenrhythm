@@ -18,7 +18,11 @@ _NEGATIVE_POLICIES = ("reject", "defer")
 
 
 def _original_scalars(values: Any) -> Any:
-    """Yield scalars without first coercing a mixed Python sequence to one dtype."""
+    """Yield scalars without first coercing a mixed Python sequence to one dtype.
+
+    ndarray input is flattened here, but ``validate_integer_ids`` refuses non-1-D
+    ndarrays BEFORE calling this, so the flatten is always a no-op on valid input.
+    """
     if isinstance(values, np.ndarray):
         return values.reshape(-1)
     if isinstance(values, (str, bytes)) or np.isscalar(values):
@@ -89,8 +93,20 @@ def validate_integer_ids(
     a numpy integer dtype. ``negative_policy='defer'`` returns negative ids for
     domain-specific caller checks instead of raising immediately; the default
     ``'reject'`` preserves the original fail-closed behavior.
+
+    ndarray inputs must be exactly 1-D: 0-d scalar arrays and 2-D+ matrices are
+    refused BEFORE any coercion, because ``_original_scalars`` flattens ndarray
+    input and a silently flattened 2-D id array would reinterpret every index
+    (the silent id-space reinterpretation class these validators exist to prevent).
+    Plain python sequences (lists/tuples/sets/generators of scalars) remain valid.
     """
     _validate_negative_policy(label, negative_policy)
+    if isinstance(values, np.ndarray) and values.ndim != 1:
+        raise ValueError(
+            f"FAIL-CLOSED: {label} must be a 1-D array of ids; got shape={values.shape} "
+            f"(ndim={values.ndim}). Refusing to silently flatten or reinterpret a "
+            "non-1-D input as an id axis."
+        )
     if (
         require_integer_dtype
         and isinstance(values, np.ndarray)

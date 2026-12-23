@@ -421,8 +421,20 @@ def test_p04_consistent_whitened_refresh_ok_with_state_parity(tmp_path: Path) ->
     np.testing.assert_allclose(ev.cat_asp, expected, atol=1e-5)
 
 
-def test_p04_whitened_to_whitened_pair_allowed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """p0-4: npz_baked init + encoder-baked refresh are BOTH whitened -> no raw/whitened flip, allowed."""
+def _fit_tiny_zca(seed: int, n: int = 64, m: int = 8, da: int = 32) -> tuple[np.ndarray, np.ndarray]:
+    """Fit a deterministic tiny P0-1 ZCA transform for refresh-identity tests."""
+    import train_731_v6e1 as tr
+
+    rng = np.random.default_rng(seed)
+    asp = rng.standard_normal((n, m, da)).astype(np.float32)
+    asp /= np.maximum(np.linalg.norm(asp, axis=-1, keepdims=True), 1e-6)
+    return tr.fit_aspect_p01_zca(asp, eps_ratio=0.02)
+
+
+def test_p04_whitened_to_whitened_unverifiable_identity_raises(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """p0-4 follow-up (cat2 residual gap): npz_baked init WITHOUT transform material +
+    encoder-baked refresh are BOTH whitened, but transform identity is unverifiable.
+    Previously this passed silently (test enshrined the fail-open); now must RAISE."""
     import train_731_v6e1 as tr
 
     enc, bw = _tiny_enc_and_windows(8)
@@ -438,9 +450,178 @@ def test_p04_whitened_to_whitened_pair_allowed(tmp_path: Path, monkeypatch: pyte
     )
     ev = tr.OnlineUG1kEvaluator(npz_p, n_users=2, l_fast=4, l_slow=4, expected_v3_init_sha256="ad877a1d9050651a7b3e0aeb9ce363af942ad486ce71444ea327791ca7c70b85")
     assert ev.aspect_zca_mode == "npz_baked"
+    assert ev._bank_zca_fingerprint is None  # bundle carries no zca material
     monkeypatch.setattr(enc, "has_aspect_zca", lambda: True)
+    with pytest.raises(ValueError, match="transform identity"):
+        ev.refresh_item_bank(enc, window_feats=bw["window_feats"], window_aux=bw["window_aux"], window_mask=bw["window_mask"])
+    assert ev.bank_refresh_count == 0  # fail BEFORE touching the bank
+
+
+def test_p04_whitened_to_whitened_matching_transform_allowed(tmp_path: Path) -> None:
+    """p0-4 follow-up happy path: npz_baked bundle carrying zca_mu/zca_mat + encoder baked
+    with the SAME transform -> fingerprints match -> refresh allowed."""
+    import train_731_v6e1 as tr
+
+    enc, bw = _tiny_enc_and_windows(8)
+    mu, mat = _fit_tiny_zca(11)
+    enc.set_aspect_zca(torch.from_numpy(mu), torch.from_numpy(mat))
+    assert enc.has_aspect_zca()
+    npz_p = _write_bundle(
+        tmp_path / "b.npz",
+        n=8,
+        u=2,
+        lf=4,
+        ls=4,
+        d_aspect=32,
+        provenance={"v3_init_sha256": "ad877a1d9050651a7b3e0aeb9ce363af942ad486ce71444ea327791ca7c70b85"},
+        aspect_zca_enabled=True,
+        extra={"zca_mu": mu, "zca_mat": mat},
+    )
+    ev = tr.OnlineUG1kEvaluator(npz_p, n_users=2, l_fast=4, l_slow=4, expected_v3_init_sha256="ad877a1d9050651a7b3e0aeb9ce363af942ad486ce71444ea327791ca7c70b85")
+    assert ev.aspect_zca_mode == "npz_baked"
+    assert ev._bank_zca_fingerprint == tr.zca_transform_fingerprint(mu, mat)
     ev.refresh_item_bank(enc, window_feats=bw["window_feats"], window_aux=bw["window_aux"], window_mask=bw["window_mask"])
     assert ev.bank_refresh_count == 1
+    assert np.all(np.isfinite(ev.cat_asp))
+
+
+def test_p04_whitened_to_whitened_mismatched_transform_raises(tmp_path: Path) -> None:
+    """p0-4 follow-up mutant: bundle baked with transform A, live encoder baked with a
+    DIFFERENT transform B (both whitened) -> fingerprints differ -> must RAISE."""
+    import train_731_v6e1 as tr
+
+    enc, bw = _tiny_enc_and_windows(8)
+    mu_a, mat_a = _fit_tiny_zca(11)
+    mu_b, mat_b = _fit_tiny_zca(22)
+    assert tr.zca_transform_fingerprint(mu_a, mat_a) != tr.zca_transform_fingerprint(mu_b, mat_b)
+    enc.set_aspect_zca(torch.from_numpy(mu_b), torch.from_numpy(mat_b))
+    npz_p = _write_bundle(
+        tmp_path / "b.npz",
+        n=8,
+        u=2,
+        lf=4,
+        ls=4,
+        d_aspect=32,
+        provenance={"v3_init_sha256": "ad877a1d9050651a7b3e0aeb9ce363af942ad486ce71444ea327791ca7c70b85"},
+        aspect_zca_enabled=True,
+        extra={"zca_mu": mu_a, "zca_mat": mat_a},
+    )
+    ev = tr.OnlineUG1kEvaluator(npz_p, n_users=2, l_fast=4, l_slow=4, expected_v3_init_sha256="ad877a1d9050651a7b3e0aeb9ce363af942ad486ce71444ea327791ca7c70b85")
+    with pytest.raises(ValueError, match="transform identity"):
+        ev.refresh_item_bank(enc, window_feats=bw["window_feats"], window_aux=bw["window_aux"], window_mask=bw["window_mask"])
+    assert ev.bank_refresh_count == 0
+
+
+def test_p04_stored_fingerprint_key_match_allowed_and_mismatch_raises(tmp_path: Path) -> None:
+    """p0-4 follow-up: bundle carrying ONLY zca_transform_sha256 (no mu/mat) is verified
+    against the encoder's baked transform; match allowed, mismatch raises."""
+    import train_731_v6e1 as tr
+
+    enc, bw = _tiny_enc_and_windows(8)
+    mu_a, mat_a = _fit_tiny_zca(11)
+    mu_b, mat_b = _fit_tiny_zca(22)
+    fp_a = tr.zca_transform_fingerprint(mu_a, mat_a)
+    enc.set_aspect_zca(torch.from_numpy(mu_a), torch.from_numpy(mat_a))
+    sha = "ad877a1d9050651a7b3e0aeb9ce363af942ad486ce71444ea327791ca7c70b85"
+
+    npz_ok = _write_bundle(
+        tmp_path / "ok.npz", n=8, u=2, lf=4, ls=4, d_aspect=32,
+        provenance={"v3_init_sha256": sha}, aspect_zca_enabled=True,
+        extra={"zca_transform_sha256": np.asarray(fp_a)},
+    )
+    ev_ok = tr.OnlineUG1kEvaluator(npz_ok, n_users=2, l_fast=4, l_slow=4, expected_v3_init_sha256=sha)
+    assert ev_ok._bank_zca_fingerprint == fp_a
+    ev_ok.refresh_item_bank(enc, window_feats=bw["window_feats"], window_aux=bw["window_aux"], window_mask=bw["window_mask"])
+    assert ev_ok.bank_refresh_count == 1
+
+    # mutant: stored fingerprint of a DIFFERENT transform than the encoder's baked one
+    enc_b, bw_b = _tiny_enc_and_windows(8)
+    enc_b.set_aspect_zca(torch.from_numpy(mu_b), torch.from_numpy(mat_b))
+    npz_bad = _write_bundle(
+        tmp_path / "bad.npz", n=8, u=2, lf=4, ls=4, d_aspect=32,
+        provenance={"v3_init_sha256": sha}, aspect_zca_enabled=True,
+        extra={"zca_transform_sha256": np.asarray(fp_a)},
+    )
+    ev_bad = tr.OnlineUG1kEvaluator(npz_bad, n_users=2, l_fast=4, l_slow=4, expected_v3_init_sha256=sha)
+    with pytest.raises(ValueError, match="transform identity"):
+        ev_bad.refresh_item_bank(enc_b, window_feats=bw_b["window_feats"], window_aux=bw_b["window_aux"], window_mask=bw_b["window_mask"])
+    assert ev_bad.bank_refresh_count == 0
+
+
+def test_p04_malformed_stored_fingerprint_fails_closed_at_load(tmp_path: Path) -> None:
+    """p0-4 follow-up: a malformed zca_transform_sha256 in the bundle fails closed at load."""
+    import train_731_v6e1 as tr
+
+    sha = "ad877a1d9050651a7b3e0aeb9ce363af942ad486ce71444ea327791ca7c70b85"
+    npz_p = _write_bundle(
+        tmp_path / "b.npz", n=8, u=2, lf=4, ls=4, d_aspect=32,
+        provenance={"v3_init_sha256": sha}, aspect_zca_enabled=True,
+        extra={"zca_transform_sha256": np.asarray("not-a-valid-hash")},
+    )
+    with pytest.raises(ValueError, match="64 hexadecimal"):
+        tr.OnlineUG1kEvaluator(npz_p, n_users=2, l_fast=4, l_slow=4, expected_v3_init_sha256=sha)
+
+
+def test_p04_state_init_vs_encoder_baked_transform_identity(tmp_path: Path) -> None:
+    """p0-4 follow-up: train_aspect_zca_state init (saved state A applied to a raw bundle)
+    vs an encoder-baked refresh: same transform A allowed, different transform B raises."""
+    import train_731_v6e1 as tr
+
+    sha = "1184a0692b069cc92226c4b94064537d718523f49128bc8ab622747fb70a4eac"
+    mu_a, mat_a = _fit_tiny_zca(11)
+    mu_b, mat_b = _fit_tiny_zca(22)
+    zca_state = {"mu": torch.from_numpy(mu_a), "mat": torch.from_numpy(mat_a), "enabled": True}
+
+    # same transform on both sides -> allowed
+    enc_ok, bw_ok = _tiny_enc_and_windows(8)
+    enc_ok.set_aspect_zca(torch.from_numpy(mu_a), torch.from_numpy(mat_a))
+    npz_ok = _write_bundle(tmp_path / "ok.npz", n=8, u=2, lf=4, ls=4, d_aspect=32, provenance={"v3_init_sha256": sha})
+    ev_ok = tr.OnlineUG1kEvaluator(npz_ok, n_users=2, l_fast=4, l_slow=4, aspect_zca_state=zca_state, expected_v3_init_sha256=sha)
+    assert ev_ok.aspect_zca_mode == "train_aspect_zca_state"
+    ev_ok.refresh_item_bank(enc_ok, window_feats=bw_ok["window_feats"], window_aux=bw_ok["window_aux"], window_mask=bw_ok["window_mask"])
+    assert ev_ok.bank_refresh_count == 1
+
+    # different transform on the refresh side -> must RAISE (both sides whitened)
+    enc_bad, bw_bad = _tiny_enc_and_windows(8)
+    enc_bad.set_aspect_zca(torch.from_numpy(mu_b), torch.from_numpy(mat_b))
+    npz_bad = _write_bundle(tmp_path / "bad.npz", n=8, u=2, lf=4, ls=4, d_aspect=32, provenance={"v3_init_sha256": sha})
+    ev_bad = tr.OnlineUG1kEvaluator(npz_bad, n_users=2, l_fast=4, l_slow=4, aspect_zca_state=zca_state, expected_v3_init_sha256=sha)
+    with pytest.raises(ValueError, match="transform identity"):
+        ev_bad.refresh_item_bank(enc_bad, window_feats=bw_bad["window_feats"], window_aux=bw_bad["window_aux"], window_mask=bw_bad["window_mask"])
+    assert ev_bad.bank_refresh_count == 0
+
+
+def test_zca_transform_fingerprint_helpers() -> None:
+    """f1/p0-4 follow-up: fingerprint is deterministic, layout/dtype invariant, and fail-closed."""
+    import torch
+
+    from eigenrhythm.encoder_v3.zca import normalize_zca_fingerprint, zca_transform_fingerprint
+
+    rng = np.random.default_rng(0)
+    mu = rng.standard_normal((8, 32)).astype(np.float32)
+    mat = rng.standard_normal((8, 32, 32)).astype(np.float32)
+    fp = zca_transform_fingerprint(mu, mat)
+    assert len(fp) == 64 and fp == fp.lower()
+    # dtype / memory-layout invariance (canonicalized to C-contiguous float32)
+    assert zca_transform_fingerprint(mu.astype(np.float64), mat.astype(np.float64)) == fp
+    assert zca_transform_fingerprint(np.asfortranarray(mu), np.asfortranarray(mat)) == fp
+    assert zca_transform_fingerprint(torch.from_numpy(mu), torch.from_numpy(mat)) == fp
+    # different values -> different fingerprint
+    mu2 = mu.copy()
+    mu2[0, 0] += 1.0
+    assert zca_transform_fingerprint(mu2, mat) != fp
+    # shape mismatch and non-finite values fail closed
+    with pytest.raises(ValueError, match="shape"):
+        zca_transform_fingerprint(mu, mat[:, :16, :16])
+    bad = mu.copy()
+    bad[0, 0] = np.nan
+    with pytest.raises(ValueError, match="non-finite"):
+        zca_transform_fingerprint(bad, mat)
+    # stored-fingerprint normalization validates format, fail closed on malformed
+    assert normalize_zca_fingerprint(fp.upper()) == fp
+    for bad_fp in ("", "abc", "g" * 64, 123, None):
+        with pytest.raises(ValueError, match="64 hexadecimal"):
+            normalize_zca_fingerprint(bad_fp)
 
 
 # ---------------------------------------------------------------------------
@@ -730,6 +911,36 @@ def test_strict_id_array_negative_policy_preserves_dtype_and_bounds() -> None:
         )
     with pytest.raises(ValueError, match="unknown negative_policy"):
         validate_integer_ids([1], label="array ids", negative_policy="ignore")
+
+
+def test_strict_id_validator_rejects_non_1d_ndarray_inputs() -> None:
+    """f1 follow-up: the SHARED validator itself must refuse non-1-D ndarrays instead of
+    silently flattening them via reshape(-1) (previously fail-open for 2-D int arrays)."""
+    from eigenrhythm.bench.id_validation import validate_integer_ids
+
+    # happy paths still work: 1-D ndarray and plain python sequences
+    assert validate_integer_ids(np.asarray([1, 2, 3], dtype=np.int64), label="ids").tolist() == [1, 2, 3]
+    assert validate_integer_ids([1, 2, 3], label="ids").tolist() == [1, 2, 3]
+    assert validate_integer_ids((x for x in [1, 2]), label="ids").tolist() == [1, 2]
+    for bad in (
+        np.asarray([[1, 2], [3, 4]], dtype=np.int64),  # 2-D int: previously silently flattened
+        np.asarray([[1.0, 2.0]], dtype=np.float64),  # 2-D float
+        np.asarray(5, dtype=np.int64),  # 0-d scalar array
+        np.zeros((2, 2, 2), dtype=np.int64),  # 3-D
+    ):
+        with pytest.raises(ValueError, match="1-D"):
+            validate_integer_ids(bad, label="ids")
+    # the guard fires regardless of the other flags
+    with pytest.raises(ValueError, match="1-D"):
+        validate_integer_ids(
+            np.asarray([[1, 2]], dtype=np.int64),
+            label="ids",
+            require_integer_dtype=True,
+            negative_policy="defer",
+        )
+    # nested python lists are not ndarrays: rows are non-integer scalars -> fail closed
+    with pytest.raises(ValueError, match="non-integer"):
+        validate_integer_ids([[1, 2], [3, 4]], label="ids")
 
 
 def test_p15_eval_allow_mask_accepts_numpy_integer_ids() -> None:
