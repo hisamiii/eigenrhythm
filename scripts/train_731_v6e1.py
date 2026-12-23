@@ -69,6 +69,7 @@ from eigenrhythm.audio_hstu import (  # noqa: E402
     fuse_item_projection_into_encoder,
     scheduled_maxsim_temp,
 )
+from eigenrhythm.bench.id_validation import validate_integer_ids  # noqa: E402
 from eigenrhythm.bench.v2_inductive_eval import fit_whiten_allow_only  # noqa: E402
 from eigenrhythm.device import (  # noqa: E402
     amp_device_type,
@@ -3276,6 +3277,49 @@ def compute_hstu_geometry_diagnostics(
     return out
 
 
+def _normalize_sha256(value: Any, *, label: str) -> str:
+    """Return a lowercase sha256 pin or reject anything except exactly 64 hex digits."""
+    if not isinstance(value, (str, np.str_)):
+        raise ValueError(f"FAIL-CLOSED: {label} must be a string of exactly 64 hexadecimal characters.")
+    normalized = str(value).strip().lower()
+    if len(normalized) != 64 or any(char not in "0123456789abcdef" for char in normalized):
+        raise ValueError(
+            f"FAIL-CLOSED: {label} must be exactly 64 hexadecimal characters; "
+            f"got length {len(normalized)} with non-hex or malformed content."
+        )
+    return normalized
+
+
+def _online_ug1k_guard_ok(
+    *,
+    xcorr: float,
+    g_eff: float,
+    aspect_cos_max: float,
+    live_pr_ok: bool,
+    mean_ndcg: float,
+    min_ndcg_gate: float,
+    bank_stale: bool,
+) -> bool:
+    """Fail-closed online ug1k collapse guard (#731 v3: xcorr < 0.40, asp_cos_max < 0.25, g_eff >= 5.0).
+
+    Wave-7 p0-2: a STALE item bank (live encoder present but the bank could not be refreshed)
+    never passes, even when every geometric clause is healthy, because the gate would score a
+    frozen bank. Any non-finite input also fails closed (NaN/Inf never PASS).
+    """
+    vals = (xcorr, g_eff, aspect_cos_max, mean_ndcg, min_ndcg_gate)
+    if not all(math.isfinite(float(v)) for v in vals):
+        return False
+    if bool(bank_stale):
+        return False
+    return bool(
+        (float(xcorr) < 0.40)
+        and (float(g_eff) >= 5.0)
+        and (float(aspect_cos_max) < 0.25)
+        and bool(live_pr_ok)
+        and (float(mean_ndcg) >= float(min_ndcg_gate))
+    )
+
+
 class OnlineUG1kEvaluator:
     """Fast zero-leakage 128-user `ug1k` retrieval & collapse gate (`final_test` STRICTLY untouched!)."""
 
@@ -3293,7 +3337,6 @@ class OnlineUG1kEvaluator:
         aspect_zca_state: dict[str, Any] | None = None,
         item_aspect_proj: torch.Tensor | np.ndarray | None = None,
         expected_v3_init_sha256: str | None = None,
-        strict_provenance: bool = False,
     ):
         from eigenrhythm.bench.fast_eval import fast_rank_subset_artist_capped
         from eigenrhythm.bench.underground_1k.evaluate import (
@@ -3311,6 +3354,7 @@ class OnlineUG1kEvaluator:
         self._whiten_eps_ratio = float(whiten_eps_ratio)
         self.bank_refresh_count: int = 0
         self.npz_provenance_sha256: str | None = None
+        self.npz_provenance_keys: dict[str, str] = {}
         self._bank_windows: dict[str, np.ndarray] | None = None
 
         with np.load(v3_ug1k_npz, allow_pickle=False) as z:
@@ -3319,12 +3363,13 @@ class OnlineUG1kEvaluator:
             arc = np.asarray(z["arc_tokens"], dtype=np.float32)
             dyn = np.asarray(z["dynamics_16"], dtype=np.float32)
             npz_has_zca = bool(np.asarray(z["aspect_zca_enabled"]).item()) if "aspect_zca_enabled" in z.files else False
+            # Wave-7 p0-3: collect ALL provenance keys; a stale key must never shadow a fresh one.
             for pk in ("v3_init_sha256", "source_ckpt_sha256", "ckpt_sha256"):
                 if pk in z.files:
-                    val_p = str(np.asarray(z[pk]).item()).strip()
-                    if val_p:
-                        self.npz_provenance_sha256 = val_p
-                        break
+                    self.npz_provenance_keys[pk] = _normalize_sha256(
+                        np.asarray(z[pk]).item(),
+                        label=f"bundle provenance {pk}",
+                    )
             if "window_feats" in z.files and "window_aux" in z.files and "window_mask" in z.files:
                 self._bank_windows = {
                     "window_feats": np.asarray(z["window_feats"]),
@@ -3354,26 +3399,63 @@ class OnlineUG1kEvaluator:
                 ):
                     bundle_data[bk] = np.asarray(z[bk])
 
-        # #731 v3 Part 2: Fail-closed provenance verification for online_ug1k_npz
-        if expected_v3_init_sha256:
-            exp_sha = str(expected_v3_init_sha256).strip().lower()
-            if self.npz_provenance_sha256 is None:
-                if strict_provenance:
-                    raise ValueError(
-                        f"FAIL-CLOSED: online_ug1k_npz={v3_ug1k_npz} has no v3_init_sha256 provenance metadata "
-                        f"(expected {exp_sha[:12]}...)"
-                    )
-                print(
-                    f"[OnlineUG1kEvaluator] WARNING: {v3_ug1k_npz} lacks v3_init_sha256 provenance metadata "
-                    f"(expected {exp_sha[:12]}...); rebuild bundle to guarantee v3_init parity!",
-                    flush=True,
-                )
-            elif self.npz_provenance_sha256.lower() != exp_sha:
+        # Wave-7 p0-3: provenance is STRICT always (no warning-only bypass, no stale-key shadowing).
+        # A bundle's own hash is only a claim; an external pin is required before it can be trusted.
+        distinct_prov = {v.strip().lower() for v in self.npz_provenance_keys.values()}
+        if len(distinct_prov) > 1:
+            raise ValueError(
+                f"FAIL-CLOSED: online_ug1k_npz={v3_ug1k_npz} has CONFLICTING provenance keys "
+                f"{self.npz_provenance_keys}; a stale key must never shadow a fresh one. Rebuild the bundle."
+            )
+        if self.npz_provenance_keys:
+            self.npz_provenance_sha256 = next(iter(self.npz_provenance_keys.values()))
+        if expected_v3_init_sha256 is None or (
+            isinstance(expected_v3_init_sha256, (str, np.str_))
+            and not str(expected_v3_init_sha256).strip()
+        ):
+            raise ValueError(
+                f"FAIL-CLOSED: online_ug1k_npz={v3_ug1k_npz} has no external expected sha256; "
+                "bundle origin is unverifiable because self-described provenance is not external verification. "
+                "Derive the expected sha from the init encoder checkpoint, pass "
+                "--online-ug1k-expected-sha256, or resume from a checkpoint pinning online_ug1k_provenance "
+                "(wave-7 p0-3 strict provenance)."
+            )
+        exp_sha = _normalize_sha256(expected_v3_init_sha256, label="expected_v3_init_sha256")
+        if self.npz_provenance_sha256 is None:
+            raise ValueError(
+                f"FAIL-CLOSED: online_ug1k_npz={v3_ug1k_npz} has no provenance metadata "
+                f"(expected {exp_sha[:12]}...); rebuild the bundle with v3_init_sha256! "
+                "(wave-7 p0-3: warning-only bypass removed, provenance is strict by default)"
+            )
+        if self.npz_provenance_sha256.lower() != exp_sha:
+            raise ValueError(
+                f"FAIL-CLOSED: online_ug1k_npz provenance mismatch! "
+                f"bundle={self.npz_provenance_sha256[:12]}... != expected v3_init={exp_sha[:12]}... "
+                f"({v3_ug1k_npz})"
+            )
+        bundle_arts: np.ndarray | None = None
+        bundle_targets: np.ndarray | None = None
+        if is_self_contained:
+            n_items_bundle = int(asp.shape[0])
+            bundle_arts = validate_integer_ids(
+                bundle_data["arts"],
+                label="OnlineUG1kEvaluator arts",
+            )
+            if bundle_arts.shape[0] != n_items_bundle:
                 raise ValueError(
-                    f"FAIL-CLOSED: online_ug1k_npz provenance mismatch! "
-                    f"bundle={self.npz_provenance_sha256[:12]}... != expected v3_init={exp_sha[:12]}... "
-                    f"({v3_ug1k_npz})"
+                    f"FAIL-CLOSED: OnlineUG1kEvaluator allow_only ZCA requires per-track artist ids "
+                    f"(arts has {bundle_arts.shape[0]} rows != n_items {n_items_bundle}); cannot verify "
+                    "artist-sibling exclusion."
                 )
+            bundle_data["arts"] = bundle_arts
+            if "target_idx" in bundle_data:
+                bundle_targets = validate_integer_ids(
+                    bundle_data["target_idx"],
+                    label="OnlineUG1kEvaluator target_idx",
+                    n_items=n_items_bundle,
+                )
+                bundle_data["target_idx"] = bundle_targets
+
         self.aspect_zca_mode: str = "none"
         if npz_has_zca:
             self.aspect_zca_mode = "npz_baked"
@@ -3389,19 +3471,30 @@ class OnlineUG1kEvaluator:
             self.aspect_zca_mode = "train_aspect_zca_state"
         elif apply_p01_zca:
             # er6_a001: NEVER fit P0-1 ZCA on held-out target_idx rows (zero target-in-fit leakage).
-            if not is_self_contained or "target_idx" not in bundle_data:
+            if (
+                not is_self_contained
+                or "target_idx" not in bundle_data
+                or bundle_targets is None
+                or bundle_arts is None
+            ):
                 raise ValueError(
                     "FAIL-CLOSED: OnlineUG1kEvaluator apply_p01_zca=True requires a train-fitted "
                     "aspect_zca_state or a self-contained bundle with target_idx for allow_only fit."
                 )
             allow_mask = np.ones((int(asp.shape[0]),), dtype=bool)
-            t_all = np.asarray(bundle_data["target_idx"], dtype=np.int64)
-            t_all = t_all[(t_all >= 0) & (t_all < int(asp.shape[0]))]
+            t_all = bundle_targets
             allow_mask[t_all] = False
+            # Wave-7 p1-5: also exclude held-out ARTIST SIBLINGS (any track sharing an artist with a
+            # target track), not just the target rows, so artist-level statistics cannot leak into the fit.
+            arts_b = bundle_arts
+            if t_all.size:
+                target_artists = np.unique(arts_b[t_all])
+                allow_mask[np.isin(arts_b, target_artists)] = False
             fit_idx = np.flatnonzero(allow_mask)
             if fit_idx.size < 2:
                 raise ValueError(
-                    f"FAIL-CLOSED: OnlineUG1kEvaluator allow_only ZCA has only {fit_idx.size} non-target rows."
+                    f"FAIL-CLOSED: OnlineUG1kEvaluator allow_only ZCA has only {fit_idx.size} rows after "
+                    "excluding target tracks and their artist siblings."
                 )
             mu_z, mat_z = fit_aspect_p01_zca(asp, eps_ratio=float(whiten_eps_ratio), fit_indices=fit_idx)
             asp = apply_aspect_p01_zca(asp, mu_z, mat_z)
@@ -3420,7 +3513,8 @@ class OnlineUG1kEvaluator:
         self.n_items = int(asp.shape[0])
 
         if is_self_contained:
-            self.arts = bundle_data["arts"].astype(np.int64, copy=False)
+            # bundle_data["arts"] and target_idx were validated before any sibling exclusion or cast.
+            self.arts = bundle_data["arts"]
             u_avail = int(bundle_data["h_idx"].shape[0])
             self.n_users = max(2, min(int(n_users), u_avail))
             U = self.n_users
@@ -3442,12 +3536,20 @@ class OnlineUG1kEvaluator:
             t_ptr = bundle_data["target_ptr"]
             t_idx = bundle_data["target_idx"]
             self.pools = [np.asarray(p_idx[int(p_ptr[i]) : int(p_ptr[i + 1])], dtype=np.int64) for i in range(U)]
-            self.targets = [set(int(x) for x in t_idx[int(t_ptr[i]) : int(t_ptr[i + 1])]) for i in range(U)]
+            self.targets = [set(t_idx[int(t_ptr[i]) : int(t_ptr[i + 1])].tolist()) for i in range(U)]
             return
 
         ug_path = Path(ug1k_dir) if ug1k_dir else (_REPO_ROOT / "data" / "bench_underground_1k")
         corpus = load_ug1k_corpus(ug_path, r6_seed=int(seed))
-        self.arts = np.asarray(corpus["track_artist_id"], dtype=np.int64)
+        self.arts = validate_integer_ids(
+            corpus["track_artist_id"],
+            label="ug1k corpus track_artist_id",
+        )
+        if self.arts.shape[0] != self.n_items:
+            raise ValueError(
+                f"FAIL-CLOSED: ug1k corpus track_artist_id has {self.arts.shape[0]} rows != "
+                f"n_items {self.n_items}; cannot verify artist-sibling exclusion."
+            )
         all_splits = corpus["c_splits"]
         self.splits = all_splits[: max(2, min(int(n_users), len(all_splits)))]
         self.n_users = len(self.splits)
@@ -3468,11 +3570,16 @@ class OnlineUG1kEvaluator:
         self.targets: list[set[int]] = []
 
         for u_i, sp in enumerate(self.splits):
+            test_tracks = validate_integer_ids(
+                sp.test_tracks,
+                label=f"ug1k corpus split {u_i} test_tracks",
+                n_items=self.n_items,
+            )
             ev = sp.train_events
             if not ev:
-                seen = np.fromiter(sp.seen_artists, dtype=np.int64, count=len(sp.seen_artists))
+                seen = validate_integer_ids(sp.seen_artists, label=f"ug1k split {u_i} seen_artists")
                 self.pools.append(np.where(~np.isin(self.arts, seen))[0])
-                self.targets.append(set(int(x) for x in sp.test_tracks))
+                self.targets.append(set(test_tracks.tolist()))
                 continue
             cum_counts: dict[int, int] = {}
             ev_plays = np.empty(len(ev), dtype=np.float32)
@@ -3509,9 +3616,9 @@ class OnlineUG1kEvaluator:
                 s_plays[u_i, j] = float(cnt)
                 s_sticky[u_i, j] = 1.0 if cnt >= 3 else 0.0
                 s_mask[u_i, j] = True
-            seen = np.fromiter(sp.seen_artists, dtype=np.int64, count=len(sp.seen_artists))
+            seen = validate_integer_ids(sp.seen_artists, label=f"ug1k split {u_i} seen_artists")
             self.pools.append(np.where(~np.isin(self.arts, seen))[0])
-            self.targets.append(set(int(x) for x in sp.test_tracks))
+            self.targets.append(set(test_tracks.tolist()))
 
         self.ub = {
             "h_idx": h_idx, "h_mask": h_mask, "h_tier": h_tier, "h_dt": h_dt,
@@ -3531,6 +3638,25 @@ class OnlineUG1kEvaluator:
         batch_size: int = 64,
     ) -> None:
         """Re-extract live `cat_asp`/`cat_arc`/`cat_dyn` from co-training `EncoderV3` (w2_audit_er_04 fix)."""
+        # Wave-7 p0-4: fail closed on ANY raw-vs-whitened ZCA mode change between bank init and refresh.
+        # A silent flip would score the live encoder against a bank in the wrong space mid-training.
+        enc_baked_zca = bool(encoder.has_aspect_zca())
+        saved_zca_ok = bool(
+            isinstance(self._saved_zca_state, dict)
+            and self._saved_zca_state.get("enabled", True)
+            and "mu" in self._saved_zca_state
+            and "mat" in self._saved_zca_state
+        )
+        refresh_whitened = bool(enc_baked_zca or saved_zca_ok)
+        init_whitened = str(self.aspect_zca_mode) != "none"
+        if refresh_whitened != init_whitened:
+            raise ValueError(
+                "FAIL-CLOSED: refresh_item_bank ZCA mode change detected: bank init mode="
+                f"{self.aspect_zca_mode!r} ({'whitened' if init_whitened else 'raw'} space) but refresh would "
+                f"produce a {'whitened' if refresh_whitened else 'raw'} bank (encoder_has_aspect_zca={enc_baked_zca}, "
+                f"saved_zca_state={saved_zca_ok}). Raw-vs-whitened flips silently corrupt the online gate; "
+                "rebuild the bundle or pass a matching aspect_zca_state."
+            )
         enc_was_train = encoder.training
         encoder.eval()
         enc_dev = next(encoder.parameters()).device
@@ -3561,13 +3687,8 @@ class OnlineUG1kEvaluator:
         encoder.train(enc_was_train)
         asp = np.concatenate(asp_parts, axis=0)
         asp = asp / np.maximum(np.linalg.norm(asp, axis=-1, keepdims=True), 1e-6)
-        if not encoder.has_aspect_zca():
-            if (
-                isinstance(self._saved_zca_state, dict)
-                and self._saved_zca_state.get("enabled", True)
-                and "mu" in self._saved_zca_state
-                and "mat" in self._saved_zca_state
-            ):
+        if not enc_baked_zca:
+            if saved_zca_ok:
                 mu_z = torch.as_tensor(self._saved_zca_state["mu"], dtype=torch.float32).detach().cpu().numpy()
                 mat_z = torch.as_tensor(self._saved_zca_state["mat"], dtype=torch.float32).detach().cpu().numpy()
                 asp = apply_aspect_p01_zca(asp, mu_z, mat_z)
@@ -3746,6 +3867,8 @@ class OnlineUG1kEvaluator:
                 "ug1k_aspect_cos_max": 1.0,
                 "ug1k_live_aspect_cos_max": 1.0,
                 "ug1k_live_aspect_pr_min": 0.0,
+                "ug1k_bank_refreshed": 1.0 if bank_refreshed else 0.0,
+                "ug1k_bank_stale": 1.0 if bank_stale else 0.0,
                 "collapse_guard_pass": 0.0,
             }
 
@@ -3771,13 +3894,15 @@ class OnlineUG1kEvaluator:
         within_c = float(geom["within_user_proto_cos"].item())
         xuser_q = float(geom["cross_user_qmean_cos"].item())
         mean_ndcg = float(np.mean(nd_all))
-        # #731 v3 tightened fail-closed collapse guard: xcorr < 0.40, asp_cos_max < 0.25, g_eff >= 5.0
-        guard_ok = (
-            (xcorr < 0.40)
-            and (g_eff >= 5.0)
-            and (eff_aspect_cos_max < 0.25)
-            and live_pr_ok
-            and (mean_ndcg >= float(min_ndcg_gate))
+        # #731 v3 tightened fail-closed collapse guard + wave-7 p0-2: stale bank NEVER passes.
+        guard_ok = _online_ug1k_guard_ok(
+            xcorr=xcorr,
+            g_eff=g_eff,
+            aspect_cos_max=eff_aspect_cos_max,
+            live_pr_ok=live_pr_ok,
+            mean_ndcg=mean_ndcg,
+            min_ndcg_gate=float(min_ndcg_gate),
+            bank_stale=bank_stale,
         )
         out_m = {
             "ug1k_cold_ndcg@20": round(mean_ndcg, 5),
@@ -4224,7 +4349,31 @@ def run_mega_training(
                 online_zca_state = encoder.get_aspect_zca_state()
             elif p1_folded_w_item is not None:
                 online_w_item = p1_folded_w_item
+        resume_pin_sha: str | None = None
+        if rc_preloaded is not None:
+            pin = rc_preloaded.get("online_ug1k_provenance")
+            if isinstance(pin, dict) and "sha256" in pin:
+                resume_pin_sha = _normalize_sha256(
+                    pin["sha256"],
+                    label="resume checkpoint online_ug1k_provenance.sha256",
+                )
+            if isinstance(pin, dict) and isinstance(pin.get("provenance_keys"), dict):
+                for pk, pv in pin["provenance_keys"].items():
+                    normalized_pv = _normalize_sha256(
+                        pv,
+                        label=f"resume checkpoint provenance {pk}",
+                    )
+                    if resume_pin_sha is not None and normalized_pv != resume_pin_sha:
+                        raise ValueError(
+                            "FAIL-CLOSED: resume checkpoint has CONFLICTING online_ug1k_provenance values; "
+                            "refusing to select a self-described or stale pin."
+                        )
         expected_v3_sha: str | None = online_ug1k_expected_sha256 or None
+        if expected_v3_sha is not None:
+            expected_v3_sha = _normalize_sha256(
+                expected_v3_sha,
+                label="online_ug1k_expected_sha256",
+            )
         if expected_v3_sha is None and init_encoder_ckpt:
             iep = Path(init_encoder_ckpt)
             if iep.is_file():
@@ -4232,7 +4381,20 @@ def run_mega_training(
                 with iep.open("rb") as fh_sha:
                     for blk_sha in iter(lambda: fh_sha.read(1 << 20), b""):
                         h_sha.update(blk_sha)
-                expected_v3_sha = h_sha.hexdigest()
+                expected_v3_sha = _normalize_sha256(
+                    h_sha.hexdigest(),
+                    label="init_encoder_ckpt sha256",
+                )
+        if expected_v3_sha is None and rc_preloaded is not None:
+            # Wave-7 p0-3: resume paths MUST verify bundle provenance against the sha pinned by the
+            # original run instead of skipping the provenance check entirely.
+            if resume_pin_sha is None:
+                raise ValueError(
+                    "FAIL-CLOSED: resuming with an online ug1k gate but the resume checkpoint pins no "
+                    "online_ug1k_provenance sha256 and --online-ug1k-expected-sha256 was not given; "
+                    "refusing to run the gate without verifiable bundle provenance (wave-7 p0-3)."
+                )
+            expected_v3_sha = resume_pin_sha
         online_eval = OnlineUG1kEvaluator(
             online_ug1k_npz,
             n_users=int(online_ug1k_users),
@@ -4734,6 +4896,14 @@ def run_mega_training(
                     payload["aspect_zca_state"] = emb_store.aspect_zca_state
                 elif encoder is not None and encoder.has_aspect_zca():
                     payload["aspect_zca_state"] = encoder.get_aspect_zca_state()
+                if online_eval is not None:
+                    # Wave-7 p0-3: pin the online bundle provenance so --resume re-verifies it.
+                    payload["online_ug1k_provenance"] = {
+                        "npz_path": str(online_ug1k_npz),
+                        "sha256": online_eval.npz_provenance_sha256,
+                        "provenance_keys": dict(online_eval.npz_provenance_keys),
+                        "zca_mode": online_eval.aspect_zca_mode,
+                    }
                 if do_save:
                     _save_atomic_checkpoint(ckpt_path, payload)
                 if online_m:

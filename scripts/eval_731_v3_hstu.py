@@ -55,6 +55,7 @@ from eigenrhythm.bench.fast_eval import (  # noqa: E402
     fast_rank_subset_artist_capped,
     load_fast_pack,
 )
+from eigenrhythm.bench.id_validation import validate_integer_ids  # noqa: E402
 from eigenrhythm.bench.phase6g import make_p6g_v3_config  # noqa: E402
 from eigenrhythm.bench.underground_1k.evaluate import (  # noqa: E402
     extended_rank_metrics,
@@ -125,21 +126,19 @@ def assert_zero_artist_leakage(
     train_items: np.ndarray | set[int] | None = None,
 ) -> None:
     """Verify candidate pool has zero seen-artist overlap and zero train-item overlap."""
+    arts = validate_integer_ids(arts, label="artist leakage arts")
+    pool = validate_integer_ids(pool, label="artist leakage pool", n_items=int(arts.shape[0]))
+    seen_arr = validate_integer_ids(seen_artists, label="artist leakage seen_artists")
     if pool.size == 0:
         return
-    seen_arr = (
-        np.fromiter(seen_artists, dtype=np.int64, count=len(seen_artists))
-        if isinstance(seen_artists, set)
-        else np.asarray(seen_artists, dtype=np.int64)
-    )
     pool_arts = arts[pool]
     if np.any(np.isin(pool_arts, seen_arr)):
         raise AssertionError("FAIL-CLOSED: seen artist leaked into unseen-artist candidate pool!")
     if train_items is not None:
-        tr_arr = (
-            np.fromiter(train_items, dtype=np.int64, count=len(train_items))
-            if isinstance(train_items, set)
-            else np.asarray(train_items, dtype=np.int64)
+        tr_arr = validate_integer_ids(
+            train_items,
+            label="artist leakage train_items",
+            n_items=int(arts.shape[0]),
         )
         if np.any(np.isin(pool, tr_arr)):
             raise AssertionError("FAIL-CLOSED: train item leaked into candidate pool!")
@@ -466,6 +465,7 @@ def eval_scores_bench_p6(
 ) -> dict[str, Any]:
     """Compute exact apples-to-apples bench_p6 metrics (cap2 + peak: ndcg@20, recall@50, roc_auc, cov@20, head/tail)."""
     assert_finite_array(scores, "bench_p6.scores")
+    arts = validate_integer_ids(arts, label="bench_p6 eval arts")
     N = int(arts.shape[0])
     nd_c2, r50_c2, h20_c2, auc_c2 = [], [], [], []
     nd_pk, r50_pk, h20_pk = [], [], []
@@ -474,13 +474,22 @@ def eval_scores_bench_p6(
     cov_pk_set: set[int] = set()
 
     for i, u in enumerate(eval_users):
-        seen = np.fromiter(u["c_seen_artists"], dtype=np.int64, count=len(u["c_seen_artists"]))
+        seen = validate_integer_ids(u["c_seen_artists"], label=f"bench_p6 user {i} seen_artists")
+        train_items = validate_integer_ids(
+            u["c_train_items"][0],
+            label=f"bench_p6 user {i} train_items",
+            n_items=N,
+        )
         pool = np.where(~np.isin(arts, seen))[0]
         if verify_leakage and i < 16:
-            assert_zero_artist_leakage(pool, seen, arts, train_items=u["c_train_items"][0])
+            assert_zero_artist_leakage(pool, seen, arts, train_items=train_items)
 
         sc_u = scores[i]
-        tgts = u["c_test_tracks"]
+        tgts = validate_integer_ids(
+            u["c_test_tracks"],
+            label=f"bench_p6 user {i} c_test_tracks",
+            n_items=N,
+        ).tolist()
         top_c2 = fast_rank_subset_artist_capped(sc_u, pool, arts, top_k=50, max_per_artist=2)
         m_c2 = extended_rank_metrics(top_c2, tgts)
         nd_c2.append(float(m_c2["ndcg@20"]))
@@ -496,7 +505,7 @@ def eval_scores_bench_p6(
         cov_pk_set.update(int(x) for x in top_pk[:20])
 
         pool_sc = sc_u[pool]
-        pos_mask = np.isin(pool, np.fromiter(tgts, dtype=np.int64, count=len(tgts)))
+        pos_mask = np.isin(pool, tgts)
         auc_c2.append(float(fast_roc_auc(pool_sc, pos_mask)))
 
         if long_tail_mask is not None:
@@ -533,6 +542,7 @@ def eval_scores_ug1k(
 ) -> dict[str, Any]:
     """Compute exact apples-to-apples ug1k metrics (cold, uug subpool + fullpool, indie, cov@20, roc_auc)."""
     assert_finite_array(scores, "ug1k.scores")
+    arts = validate_integer_ids(arts, label="ug1k eval arts")
     c_splits = corpus["c_splits"]
     is_ultra = np.asarray(corpus["is_ultra_ug"], dtype=bool)
     ext_plays = np.asarray(corpus["ext_track_plays"], dtype=np.float64)
@@ -545,14 +555,19 @@ def eval_scores_ug1k(
     rec_top20_plays: list[float] = []
 
     for i, sp in enumerate(c_splits):
-        seen = np.fromiter(sp.seen_artists, dtype=np.int64, count=len(sp.seen_artists))
+        seen = validate_integer_ids(sp.seen_artists, label=f"ug1k split {i} seen_artists")
         pool = np.where(~np.isin(arts, seen))[0]
         if verify_leakage and i < 16:
-            tr_ids = {int(t) for _, t in sp.train_events}
+            # Preserve the original scalar types for the leakage validator; never pre-cast them here.
+            tr_ids = [tid for _, tid in sp.train_events]
             assert_zero_artist_leakage(pool, seen, arts, train_items=tr_ids)
 
         sc_u = scores[i]
-        tgts = sp.test_tracks
+        tgts = validate_integer_ids(
+            sp.test_tracks,
+            label=f"ug1k split {i} test_tracks",
+            n_items=N,
+        ).tolist()
         top = fast_rank_subset_artist_capped(sc_u, pool, arts, top_k=50, max_per_artist=None)
         m = extended_rank_metrics(top, tgts)
         nd_all.append(float(m["ndcg@20"]))
@@ -562,7 +577,7 @@ def eval_scores_ug1k(
         rec_top20_plays.append(float(np.mean(ext_plays[top[:20]])))
 
         pool_sc = sc_u[pool]
-        pos_mask = np.isin(pool, np.fromiter(tgts, dtype=np.int64, count=len(tgts)))
+        pos_mask = np.isin(pool, tgts)
         auc_all.append(float(fast_roc_auc(pool_sc, pos_mask)))
 
         tg_u = {t for t in tgts if bool(is_ultra[t])}
@@ -571,7 +586,7 @@ def eval_scores_ug1k(
             pool_u = pool[is_ultra[pool]]
             top_u = fast_rank_subset_artist_capped(sc_u, pool_u, arts, top_k=50, max_per_artist=None)
             nd_uug_sub.append(float(extended_rank_metrics(top_u, tg_u)["ndcg@20"]))
-            pos_u = np.isin(pool_u, np.fromiter(tg_u, dtype=np.int64, count=len(tg_u)))
+            pos_u = np.isin(pool_u, list(tg_u))
             auc_uug.append(float(fast_roc_auc(sc_u[pool_u], pos_u)))
 
         tg_in = {t for t in tgts if not bool(is_ultra[t])}
@@ -579,7 +594,7 @@ def eval_scores_ug1k(
             pool_in = pool[~is_ultra[pool]]
             top_in = fast_rank_subset_artist_capped(sc_u, pool_in, arts, top_k=50, max_per_artist=None)
             nd_indie_sub.append(float(extended_rank_metrics(top_in, tg_in)["ndcg@20"]))
-            pos_in = np.isin(pool_in, np.fromiter(tg_in, dtype=np.int64, count=len(tg_in)))
+            pos_in = np.isin(pool_in, list(tg_in))
             auc_indie.append(float(fast_roc_auc(sc_u[pool_in], pos_in)))
 
     return {
@@ -654,7 +669,9 @@ def eval_pure_audio_encoder_npz(
     # er6_a011: exclude all held-out test tracks from whitening/scaling/hubness fit (zero target leakage)
     with np.load(emb_npz, allow_pickle=False) as _z:
         _n_items = int(_z["clap2_emb"].shape[0])
-    _allow_mask = build_eval_allow_mask(_n_items, suite=suite, eval_users=eval_users, corpus=corpus)
+    _allow_mask = build_eval_allow_mask(
+        _n_items, suite=suite, eval_users=eval_users, corpus=corpus, track_artist_ids=arts
+    )
     views_p01, _, whiteners = build_rich_encoder_views(
         emb_npz,
         raw_loudness=mix_db,
@@ -707,6 +724,7 @@ def eval_pure_audio_encoder_npz(
             suite=suite,
             eval_users=eval_users,
             corpus=corpus,
+            track_artist_ids=arts,
         )
         for tag, asp_slice in (("v3_aspects_8", slice(0, 8)), ("v3_aspects_7_0cf", slice(0, 7))):
             specs_raw_v3: list[UnifiedViewSpec] = []
@@ -747,25 +765,68 @@ def build_eval_allow_mask(
     suite: str,
     eval_users: list[dict[str, Any]] | None = None,
     corpus: dict[str, Any] | None = None,
+    track_artist_ids: np.ndarray | None = None,
 ) -> np.ndarray:
-    """Build zero-leakage `allow_mask` excluding ALL held-out eval `test_tracks` from whitening fits.
+    """Build zero-leakage `allow_mask` excluding ALL held-out eval tracks AND their artist siblings.
 
     w2_audit_er_13 fix: ensures `fit_whiten_allow_only` and `zca_whiten_aspects_preserve_frame`
     never fit statistics on held-out test target tracks.
+    Wave-7 p1-5: also excludes every track sharing an artist with a held-out test track
+    (artist-sibling leakage), so whitening statistics stay artist-disjoint from eval targets.
+    `track_artist_ids` (per-track artist ids, shape `(n_items,)`) is REQUIRED: without it sibling
+    exclusion cannot be verified, so the mask fails closed instead of silently fitting on siblings.
     """
-    mask = np.ones((int(n_items),), dtype=bool)
+    n_items = int(n_items)
+    held_out: list[int] = []
+
     if suite == "bench_p6" and eval_users is not None:
         for u in eval_users:
-            for t in (u.get("c_test_tracks") or u.get("test_tracks") or ()):
-                ti = int(t)
-                if 0 <= ti < int(n_items):
-                    mask[ti] = False
+            primary = u.get("c_test_tracks")
+            secondary = u.get("test_tracks")
+            try:
+                primary_empty = (
+                    primary is not None
+                    and not isinstance(primary, (str, bytes))
+                    and len(primary) == 0
+                )
+            except TypeError:
+                primary_empty = False
+            raw_tracks = (secondary if secondary is not None else ()) if primary is None or primary_empty else primary
+            held_out.extend(
+                validate_integer_ids(
+                    raw_tracks,
+                    label="bench_p6 eval_users held-out track ids",
+                    n_items=n_items,
+                ).tolist()
+            )
     elif corpus is not None and "c_splits" in corpus:
         for sp in corpus["c_splits"]:
-            for t in sp.test_tracks:
-                ti = int(t)
-                if 0 <= ti < int(n_items):
-                    mask[ti] = False
+            held_out.extend(
+                validate_integer_ids(
+                    sp.test_tracks,
+                    label="corpus c_splits held-out track ids",
+                    n_items=n_items,
+                ).tolist()
+            )
+    if track_artist_ids is None:
+        raise ValueError(
+            "FAIL-CLOSED: build_eval_allow_mask requires track_artist_ids to exclude held-out artist "
+            "siblings (wave-7 p1-5); refusing to build a target-only mask that leaks siblings into fits."
+        )
+    arts_arr = validate_integer_ids(track_artist_ids, label="track_artist_ids")
+    if arts_arr.shape[0] != n_items:
+        raise ValueError(
+            f"FAIL-CLOSED: track_artist_ids has {arts_arr.shape[0]} rows != n_items {n_items}; "
+            "cannot verify artist-sibling exclusion."
+        )
+
+    # Validate every input before creating or mutating the returned mask.
+    mask = np.ones((n_items,), dtype=bool)
+    if held_out:
+        held_idx = np.asarray(held_out, dtype=np.int64)
+        mask[held_idx] = False
+        held_artists = np.unique(arts_arr[held_idx])
+        mask[np.isin(arts_arr, held_artists)] = False
     if int(mask.sum()) < 2:
         raise ValueError(f"FAIL-CLOSED: allow_mask for suite={suite} has <2 allowed tracks ({int(mask.sum())}/{n_items})")
     return mask
@@ -1239,8 +1300,9 @@ def load_suite_context(suite: str, seed: int = 7) -> dict[str, Any]:
         bdir = data_root / "bench_p6"
         pack = load_fast_pack(bdir / "fast_pack_p6f.npz")
         cat_meta, _, _ = load_catalog_meta_and_genres(bdir)
+        pack_arts = validate_integer_ids(pack.track_artist_id, label="bench_p6 pack track_artist_id")
         arts = canonicalize_entity_artist_ids(
-            np.asarray(pack.track_artist_id, dtype=np.int64),
+            pack_arts,
             artist_mbids=[m.get("artist_mbid") for m in cat_meta],
             deezer_track_ids=[m.get("deezer_track_id") for m in cat_meta],
         )
@@ -1271,7 +1333,7 @@ def load_suite_context(suite: str, seed: int = 7) -> dict[str, Any]:
 
     ug_dir = data_root / "bench_underground_1k"
     corpus = load_ug1k_corpus(ug_dir, r6_seed=seed)
-    arts = np.asarray(corpus["track_artist_id"], dtype=np.int64)
+    arts = validate_integer_ids(corpus["track_artist_id"], label="ug1k corpus track_artist_id")
     dyn_raw = np.asarray(np.load(ug_dir / "embeddings_v2" / "dynamics.npy", mmap_mode="r"), dtype=np.float32).mean(axis=1)
     mix_db = dyn_raw[:, 0] if dyn_raw.shape[-1] == 8 else dyn_raw[:, 8]
     play_counts = np.asarray(corpus["ext_track_plays"], dtype=np.float32)
@@ -1499,7 +1561,7 @@ def run_full_eval(args: argparse.Namespace) -> dict[str, Any]:
                 # Diagnostic for Phase-1 train-ZCA domain shift: compare train-fitted ZCA vs zero-leakage allow-only suite-refit ZCA on raw asp_raw (never double-ZCA)
                 if zca_mode == "ckpt_aspect_zca_state" and not is_p2_enc:
                     suite_allow_mask = build_eval_allow_mask(
-                        int(asp_raw.shape[0]), suite=suite, eval_users=eval_users, corpus=corpus
+                        int(asp_raw.shape[0]), suite=suite, eval_users=eval_users, corpus=corpus, track_artist_ids=arts
                     )
                     asp_refit = zca_whiten_aspects_preserve_frame(
                         asp_raw, eps_ratio=0.02, power=0.5, allow_mask=suite_allow_mask
@@ -1523,7 +1585,7 @@ def run_full_eval(args: argparse.Namespace) -> dict[str, Any]:
                     del sc_refit, asp_refit, sc_ac_r, s_ar_r, a_sum_r
             else:
                 suite_allow_mask = build_eval_allow_mask(
-                    int(asp.shape[0]), suite=suite, eval_users=eval_users, corpus=corpus
+                    int(asp.shape[0]), suite=suite, eval_users=eval_users, corpus=corpus, track_artist_ids=arts
                 )
                 asp_zca = zca_whiten_aspects_preserve_frame(
                     asp, eps_ratio=0.02, power=0.5, allow_mask=suite_allow_mask

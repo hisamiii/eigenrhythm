@@ -64,6 +64,7 @@ def test_er6_a001_online_eval_allow_only_zca_excludes_targets(tmp_path: Path) ->
         aspects=asp,
         arc_tokens=np.zeros((N, 4, 16), dtype=np.float32),
         dynamics_16=np.zeros((N, 16), dtype=np.float32),
+        v3_init_sha256=np.array("ca21e570b6b6c4bccb2276fc564f82723c071a0cf98e844f0e8e6686905736ce"),  # wave-7 p0-3: strict provenance requires bundle metadata
         arts=np.arange(N, dtype=np.int64),
         h_idx=np.zeros((U, Lf), dtype=np.int64),
         h_mask=np.ones((U, Lf), dtype=bool),
@@ -81,7 +82,7 @@ def test_er6_a001_online_eval_allow_only_zca_excludes_targets(tmp_path: Path) ->
         target_ptr=np.array([0, 1, 2], dtype=np.int64),
         target_idx=np.array([18, 19], dtype=np.int64),
     )
-    ev = tr.OnlineUG1kEvaluator(npz_p, n_users=U, l_fast=Lf, l_slow=Ls, apply_p01_zca=True)
+    ev = tr.OnlineUG1kEvaluator(npz_p, n_users=U, l_fast=Lf, l_slow=Ls, apply_p01_zca=True, expected_v3_init_sha256="ca21e570b6b6c4bccb2276fc564f82723c071a0cf98e844f0e8e6686905736ce")
     assert ev.aspect_zca_mode == "allow_only_p01_zca"
     # Verify exact parity with explicit fit_indices excluding target_idx={18, 19}
     mu_ref, mat_ref = tr.fit_aspect_p01_zca(asp, eps_ratio=0.02, fit_indices=np.arange(18, dtype=np.int64))
