@@ -31,6 +31,8 @@ from eigenrhythm.encoder_v3.model import (
 from eigenrhythm.encoder_v3.zca import (
     apply_aspect_p01_zca,
     fit_aspect_p01_zca,
+    normalize_zca_fingerprint,
+    zca_transform_fingerprint,
 )
 
 __all__ = [
@@ -58,4 +60,6 @@ __all__ = [
     "compute_vocal_lyric_teacher_loss",
     "fit_aspect_p01_zca",
     "mask_mix_db_from_dynamics",
+    "normalize_zca_fingerprint",
+    "zca_transform_fingerprint",
 ]

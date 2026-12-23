@@ -96,6 +96,8 @@ from eigenrhythm.encoder_v3 import (  # noqa: E402
     compute_encoder_v3_aux_losses,
     compute_preview_parity_dino_loss,
     fit_aspect_p01_zca,
+    normalize_zca_fingerprint,
+    zca_transform_fingerprint,
 )
 
 log = logging.getLogger("train_731_v6e1")
@@ -3363,6 +3365,19 @@ class OnlineUG1kEvaluator:
             arc = np.asarray(z["arc_tokens"], dtype=np.float32)
             dyn = np.asarray(z["dynamics_16"], dtype=np.float32)
             npz_has_zca = bool(np.asarray(z["aspect_zca_enabled"]).item()) if "aspect_zca_enabled" in z.files else False
+            # Wave-7 p0-4 follow-up (cat2 residual gap): capture the ZCA transform material
+            # baked into the bundle so refresh_item_bank can verify transform IDENTITY
+            # (not just raw-vs-whitened mode) against the live encoder.
+            bundle_zca_mu = np.asarray(z["zca_mu"], dtype=np.float32) if "zca_mu" in z.files else None
+            bundle_zca_mat = np.asarray(z["zca_mat"], dtype=np.float32) if "zca_mat" in z.files else None
+            bundle_zca_fp = (
+                normalize_zca_fingerprint(
+                    np.asarray(z["zca_transform_sha256"]).item(),
+                    label="bundle zca_transform_sha256",
+                )
+                if "zca_transform_sha256" in z.files
+                else None
+            )
             # Wave-7 p0-3: collect ALL provenance keys; a stale key must never shadow a fresh one.
             for pk in ("v3_init_sha256", "source_ckpt_sha256", "ckpt_sha256"):
                 if pk in z.files:
@@ -3457,8 +3472,17 @@ class OnlineUG1kEvaluator:
                 bundle_data["target_idx"] = bundle_targets
 
         self.aspect_zca_mode: str = "none"
+        # Fingerprint of the exact ZCA (mu, mat) transform that produced self.cat_asp.
+        # None means "raw" (mode none) or "whitened but unverifiable" (npz_baked bundle
+        # without zca_mu/zca_mat/zca_transform_sha256) -- refresh_item_bank fails closed
+        # on the latter when the refresh side is also whitened.
+        self._bank_zca_fingerprint: str | None = None
         if npz_has_zca:
             self.aspect_zca_mode = "npz_baked"
+            if bundle_zca_mu is not None and bundle_zca_mat is not None:
+                self._bank_zca_fingerprint = zca_transform_fingerprint(bundle_zca_mu, bundle_zca_mat)
+            elif bundle_zca_fp is not None:
+                self._bank_zca_fingerprint = bundle_zca_fp
         elif (
             isinstance(aspect_zca_state, dict)
             and aspect_zca_state.get("enabled", True)
@@ -3469,6 +3493,7 @@ class OnlineUG1kEvaluator:
             mat_z = torch.as_tensor(aspect_zca_state["mat"], dtype=torch.float32).detach().cpu().numpy()
             asp = apply_aspect_p01_zca(asp, mu_z, mat_z)
             self.aspect_zca_mode = "train_aspect_zca_state"
+            self._bank_zca_fingerprint = zca_transform_fingerprint(mu_z, mat_z)
         elif apply_p01_zca:
             # er6_a001: NEVER fit P0-1 ZCA on held-out target_idx rows (zero target-in-fit leakage).
             if (
@@ -3499,6 +3524,7 @@ class OnlineUG1kEvaluator:
             mu_z, mat_z = fit_aspect_p01_zca(asp, eps_ratio=float(whiten_eps_ratio), fit_indices=fit_idx)
             asp = apply_aspect_p01_zca(asp, mu_z, mat_z)
             self.aspect_zca_mode = "allow_only_p01_zca"
+            self._bank_zca_fingerprint = zca_transform_fingerprint(mu_z, mat_z)
         if item_aspect_proj is not None:
             w_np = torch.as_tensor(item_aspect_proj, dtype=torch.float32).detach().cpu().numpy()
             if w_np.shape != (asp.shape[1], asp.shape[2], asp.shape[2]):
@@ -3657,6 +3683,32 @@ class OnlineUG1kEvaluator:
                 f"saved_zca_state={saved_zca_ok}). Raw-vs-whitened flips silently corrupt the online gate; "
                 "rebuild the bundle or pass a matching aspect_zca_state."
             )
+        if init_whitened and refresh_whitened:
+            # Wave-7 p0-4 follow-up (cat2 residual gap): the mode check above cannot see two
+            # DIFFERENT whitened spaces, so a whitened-to-whitened refresh is only allowed when
+            # the ZCA transform is IDENTICAL on both sides. Verify the (mu, mat) fingerprint
+            # recorded at bank init against the transform this refresh would actually apply
+            # (the encoder's baked transform when enc_baked_zca, else the saved state that the
+            # refresh path applies below). Missing material on either side fails closed.
+            refresh_fp: str | None = None
+            if enc_baked_zca:
+                enc_zca_state = encoder.get_aspect_zca_state()
+                if enc_zca_state is not None:
+                    refresh_fp = zca_transform_fingerprint(enc_zca_state["mu"], enc_zca_state["mat"])
+            elif saved_zca_ok:
+                refresh_fp = zca_transform_fingerprint(
+                    self._saved_zca_state["mu"], self._saved_zca_state["mat"]
+                )
+            init_fp = self._bank_zca_fingerprint
+            if init_fp is None or refresh_fp is None or init_fp != refresh_fp:
+                raise ValueError(
+                    "FAIL-CLOSED: refresh_item_bank whitened-to-whitened ZCA transform identity "
+                    f"unverified: bank init fingerprint={init_fp!r} vs refresh fingerprint={refresh_fp!r} "
+                    f"(init mode={self.aspect_zca_mode!r}, encoder_has_aspect_zca={enc_baked_zca}, "
+                    f"saved_zca_state={saved_zca_ok}). Two different whitened spaces corrupt the online "
+                    "gate silently; rebuild the bundle with zca_mu/zca_mat (or zca_transform_sha256) "
+                    "matching the encoder's baked transform, or pass the matching aspect_zca_state."
+                )
         enc_was_train = encoder.training
         encoder.eval()
         enc_dev = next(encoder.parameters()).device

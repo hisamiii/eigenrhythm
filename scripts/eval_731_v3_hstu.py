@@ -76,6 +76,7 @@ from eigenrhythm.encoder_v3 import (  # noqa: E402
     EncoderV3ChunkAggNet,
     EncoderV3Config,
     apply_aspect_p01_zca,
+    zca_transform_fingerprint,
 )
 from eigenrhythm.model.unified_v3 import (  # noqa: E402
     EigenRhythmUnifiedV3,
@@ -367,6 +368,20 @@ def extract_dual_v3_caches(
                             str((ckpt_fingerprints or {}).get(mname, "")), dtype=object
                         ).astype(str),
                     }
+                    # Wave-7 p0-4 follow-up (cat2 residual gap): when the encoder has ZCA baked
+                    # in, store the transform material + its fingerprint in the bundle so
+                    # OnlineUG1kEvaluator.refresh_item_bank can verify transform IDENTITY
+                    # (whitened-to-whitened refreshes with a different mu/mat must fail closed).
+                    if encoders[mname].has_aspect_zca():
+                        zca_state = encoders[mname].get_aspect_zca_state()
+                        if zca_state is not None:
+                            zca_mu_np = np.asarray(zca_state["mu"], dtype=np.float32)
+                            zca_mat_np = np.asarray(zca_state["mat"], dtype=np.float32)
+                            buffers[mname]["zca_mu"] = zca_mu_np
+                            buffers[mname]["zca_mat"] = zca_mat_np
+                            buffers[mname]["zca_transform_sha256"] = np.asarray(
+                                zca_transform_fingerprint(zca_mu_np, zca_mat_np)
+                            )
                     for k, v in out.items():
                         dt = np.float32 if k in ("pre_l2_aspect_norms", "window_weights") else np.float16
                         buffers[mname][k] = np.empty((N, *v.shape[1:]), dtype=dt)
@@ -792,6 +807,12 @@ def build_eval_allow_mask(
             except TypeError:
                 primary_empty = False
             raw_tracks = (secondary if secondary is not None else ()) if primary is None or primary_empty else primary
+            if isinstance(raw_tracks, np.ndarray) and raw_tracks.ndim == 0:
+                # A single held-out track id may legitimately be given as a 0-d scalar array.
+                # Normalize EXPLICITLY here: the shared validator (eigenrhythm.bench.id_validation)
+                # refuses all non-1-D ndarrays fail-closed, so scalar input must be reshaped by
+                # the caller that owns the scalar semantics, never silently inside the validator.
+                raw_tracks = raw_tracks.reshape(1)
             held_out.extend(
                 validate_integer_ids(
                     raw_tracks,
