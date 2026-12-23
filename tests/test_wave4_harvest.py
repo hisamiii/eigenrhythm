@@ -160,6 +160,20 @@ def test_zero_leakage_blocklist_mutants_and_fail_closed(tmp_path: Path) -> None:
     bl.blocked_artists.update({"chocho", "coast"})
     assert bl.block_reason("ChouCho", "DreamRiser") is not None
     assert bl.block_reason("X-Coast", "Boing Trak") is not None
+    # Wave-7 triage #16: separator variants (dash/underscore/slash) of blocked artists
+    # must be caught at harvest time (real leakage-gate weakness, fixed in
+    # extract_leakage_artist_tokens via separator-part expansion).
+    assert bl.block_reason("X_Coast", "Boing Trak") is not None
+    assert bl.block_reason("X/Coast", "Boing Trak") is not None
+    # Accepted over-blocking trade-off (nekomata sign-off 2026-12-23): a separator
+    # segment of a blocked artist matches even inside longer hyphenated names.
+    assert bl.block_reason("Port-Coast", "Boing Trak") is not None
+    # Substring lookalikes must NOT match (exact token match, no substring blocking).
+    assert bl.block_reason("Coastline", "Boing Trak") is None
+    # Short ASCII fragments are guarded out by the len>=3 guard: blocked "al" must not
+    # match via the separator parts of "X-Al-Y" (all parts < 3 ASCII chars).
+    bl.blocked_artists.add("al")
+    assert bl.block_reason("X-Al-Y", "Boing Trak") is None
 
     # Clean artist MUST pass
     assert bl.block_reason("Completely Clean Artist", "Dance With Me") is None
