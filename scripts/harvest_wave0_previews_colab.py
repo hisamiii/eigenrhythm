@@ -149,6 +149,184 @@ def probe_audio_duration(path: Path, *, ffprobe_bin: str = "ffprobe") -> dict[st
         return {"ok": False, "error": str(exc)[:200]}
 
 
+# ---------------------------------------------------------------------------
+# In-process container header probe (mp3 frame header / m4a atoms)
+#
+# Replaces the per-track ffprobe subprocess (measured 115 ms cpu per track and
+# a gil-holding fork spawn that collapsed the concurrent pack stage from
+# ~1200 to ~40 tracks/s). Header parsing costs ~50 us per track. ffprobe is
+# kept as an opt-in flag (--verify-with-ffprobe) and as the automatic fallback
+# whenever a file's header is ambiguous or unrecognized.
+# ---------------------------------------------------------------------------
+
+_MP3_BITRATES_KBPS: dict[tuple[int, int], list[int]] = {
+    (1, 3): [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0],
+    (2, 3): [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0],
+    (25, 3): [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0],
+}
+_MP3_SAMPLERATES_HZ: dict[int, list[int]] = {
+    1: [44100, 48000, 32000, 0],
+    2: [22050, 24000, 16000, 0],
+    25: [11025, 12000, 8000, 0],
+}
+_MP3_SAMPLES_PER_FRAME: dict[tuple[int, int], int] = {(1, 3): 1152, (2, 3): 576, (25, 3): 576}
+_MP3_SIDE_INFO_BYTES: dict[tuple[int, int], int] = {(1, 2): 32, (1, 1): 17, (2, 2): 17, (2, 1): 9, (25, 2): 17, (25, 1): 9}
+
+
+def _parse_mp3_header(path: Path, size: int) -> dict[str, Any]:
+    """Parse an mp3 frame header (after any id3v2 tag); xing/info frame gives exact duration."""
+    with open(path, "rb") as f:
+        head = f.read(10)
+        offset = 0
+        if head[:3] == b"ID3" and len(head) >= 10:
+            b6 = head[6:10]
+            tag_size = (b6[0] << 21) | (b6[1] << 14) | (b6[2] << 7) | b6[3]
+            offset = 10 + tag_size
+            f.seek(offset)
+            head = f.read(4)
+        else:
+            head = head[:4]
+        if len(head) < 4 or head[0] != 0xFF or (head[1] & 0xE0) != 0xE0:
+            return {"ok": False, "error": "no_mp3_frame_sync"}
+        version = {0: 25, 2: 2, 3: 1}.get((head[1] >> 3) & 0x03)
+        layer = {1: 3, 2: 2, 3: 1}.get((head[1] >> 1) & 0x03)
+        if version is None or layer != 3:
+            return {"ok": False, "error": "unsupported_mp3_version_or_layer"}
+        br_idx = (head[2] >> 4) & 0x0F
+        sr_idx = (head[2] >> 2) & 0x03
+        bitrate_kbps = _MP3_BITRATES_KBPS[(version, layer)][br_idx] if br_idx < 15 else 0
+        samplerate = _MP3_SAMPLERATES_HZ[version][sr_idx] if sr_idx < 3 else 0
+        if not bitrate_kbps or not samplerate:
+            return {"ok": False, "error": "free_format_or_bad_bitrate"}
+        channel_mode = (head[3] >> 6) & 0x03
+        channels = 1 if channel_mode == 3 else 2
+        # xing/info header (vbr frame count) for exact duration; else cbr byte estimate
+        side_info = _MP3_SIDE_INFO_BYTES[(version, channels)]
+        f.seek(offset + 4 + side_info)
+        xing = f.read(16)
+        duration_s: float | None = None
+        if len(xing) >= 8 and xing[:4] in (b"Xing", b"Info"):
+            flags = int.from_bytes(xing[4:8], "big")
+            pos = 8
+            frames = None
+            if flags & 0x1 and len(xing) >= pos + 4:
+                frames = int.from_bytes(xing[pos:pos + 4], "big")
+            if frames:
+                duration_s = frames * _MP3_SAMPLES_PER_FRAME[(version, layer)] / samplerate
+        if duration_s is None:
+            duration_s = (size - offset) * 8 / (bitrate_kbps * 1000)
+        return {
+            "ok": True,
+            "duration_s": duration_s,
+            "codec": "mp3",
+            "samplerate": samplerate,
+            "channels": channels,
+            "bitrate": bitrate_kbps * 1000,
+        }
+
+
+_MP4_CONTAINER_ATOMS = {b"moov", b"trak", b"mdia", b"minf", b"stbl", b"edts", b"dinf", b"udta"}
+
+
+def _walk_mp4_atoms(data: bytes, start: int, end: int, path: tuple[bytes, ...] = ()):
+    """Yield (atom_type, content_start, atom_end, path) for top-level and container atoms."""
+    pos = start
+    while pos + 8 <= end:
+        size = int.from_bytes(data[pos:pos + 4], "big")
+        typ = data[pos + 4:pos + 8]
+        header = 8
+        if size == 1:
+            if pos + 16 > end:
+                break
+            size = int.from_bytes(data[pos + 8:pos + 16], "big")
+            header = 16
+        elif size == 0:
+            size = end - pos
+        if size < header or pos + size > end:
+            break
+        yield typ, pos + header, pos + size, path
+        if typ in _MP4_CONTAINER_ATOMS:
+            yield from _walk_mp4_atoms(data, pos + header, pos + size, path + (typ,))
+        pos += size
+
+
+def _parse_m4a_header(path: Path, size: int) -> dict[str, Any]:
+    """Parse ftyp + moov/mvhd (duration) + stsd/mp4a (codec, channels, samplerate)."""
+    data = path.read_bytes()
+    brand = None
+    duration_s: float | None = None
+    timescale = 0
+    codec = ""
+    channels = 0
+    samplerate = 0
+    for typ, cstart, cend, atom_path in _walk_mp4_atoms(data, 0, len(data)):
+        if typ == b"ftyp" and cstart + 4 <= cend:
+            brand = data[cstart:cstart + 4]
+        elif typ == b"mvhd" and b"moov" in atom_path:
+            version = data[cstart]
+            if version == 1 and cstart + 32 <= cend:
+                timescale = int.from_bytes(data[cstart + 20:cstart + 24], "big")
+                duration_units = int.from_bytes(data[cstart + 24:cstart + 32], "big")
+            elif cstart + 20 <= cend:
+                timescale = int.from_bytes(data[cstart + 12:cstart + 16], "big")
+                duration_units = int.from_bytes(data[cstart + 16:cstart + 20], "big")
+            else:
+                continue
+            if timescale:
+                duration_s = duration_units / timescale
+        elif typ == b"stsd" and cend >= cstart + 16:
+            entry_type = data[cstart + 12:cstart + 16]
+            # audio sample entry content starts at cstart+16; channelcount at +16,
+            # samplerate (16.16 fixed point) at +24 within that content
+            if entry_type == b"mp4a" and cstart + 44 <= cend:
+                codec = "aac"
+                channels = int.from_bytes(data[cstart + 32:cstart + 34], "big")
+                sr_fixed = int.from_bytes(data[cstart + 40:cstart + 44], "big")
+                samplerate = sr_fixed >> 16
+            elif entry_type:
+                codec = entry_type.decode("latin-1")
+    if brand is None or duration_s is None:
+        return {"ok": False, "error": "no_ftyp_or_mvhd"}
+    return {
+        "ok": True,
+        "duration_s": duration_s,
+        "codec": codec or "aac",
+        "samplerate": samplerate,
+        "channels": channels,
+        "brand": brand.decode("latin-1"),
+    }
+
+
+def probe_audio_header(path: Path) -> dict[str, Any]:
+    """In-process header probe; returns ok=False when the container is unrecognized."""
+    try:
+        size = path.stat().st_size
+        with open(path, "rb") as f:
+            head = f.read(12)
+        if head[:3] == b"ID3" or (len(head) >= 2 and head[0] == 0xFF and (head[1] & 0xE0) == 0xE0):
+            return _parse_mp3_header(path, size)
+        if len(head) >= 8 and head[4:8] == b"ftyp":
+            return _parse_m4a_header(path, size)
+        return {"ok": False, "error": "unrecognized_container"}
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "error": str(exc)[:200]}
+
+
+def probe_audio_auto(path: Path, *, force_ffprobe: bool = False) -> dict[str, Any]:
+    """Header probe first; automatic ffprobe fallback on ambiguous/unrecognized headers."""
+    if force_ffprobe:
+        result = probe_audio_duration(path)
+        result["verify_method"] = "ffprobe"
+        return result
+    result = probe_audio_header(path)
+    if result.get("ok"):
+        result["verify_method"] = "header"
+        return result
+    result = probe_audio_duration(path)
+    result["verify_method"] = "ffprobe_fallback"
+    return result
+
+
 def utc_now() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -957,6 +1135,7 @@ class HarvesterStats:
     dl_files: int = 0
     dl_bytes: int = 0
     dl_seconds: float = 0.0
+    probe_ffprobe_fallbacks: int = 0
     started_at: float = field(default_factory=time.monotonic)
 
 
@@ -1439,7 +1618,7 @@ class PipelineContext:
         self.it_counters = SharedCounters()
         # injectable seams for tests (no network / no ffprobe in unit tests)
         self.download_fn: Callable = _session_download_to_file
-        self.probe_fn: Callable = probe_audio_duration
+        self.probe_fn: Callable = lambda p: probe_audio_auto(p, force_ffprobe=args.verify_with_ffprobe)
 
 
 def _offer(ctx: PipelineContext, q: queue.Queue, tracker: TaskTracker, item: Any) -> bool:
@@ -1642,6 +1821,9 @@ def download_worker(ctx: PipelineContext, wid: int) -> None:
                 stats.dl_bytes += nbytes
                 stats.dl_seconds += dt
             probe = ctx.probe_fn(dest)
+            if probe.get("verify_method") == "ffprobe_fallback":
+                with ctx.stats_lock:
+                    stats.probe_ffprobe_fallbacks += 1
             dur = float(probe.get("duration_s") or 0.0)
             if is_bc:
                 # bandcamp streams are full tracks served as mp3-128; we keep a bounded
@@ -1841,6 +2023,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--itunes-country", type=str, default="US")
     p.add_argument("--heartbeat-sec", type=float, default=DEFAULT_HEARTBEAT_SEC)
     p.add_argument("--resolve-only", action="store_true", help="dry run: resolve + match stats only, no download/upload")
+    p.add_argument("--verify-with-ffprobe", action="store_true",
+                   help="force the ffprobe subprocess for every track instead of in-process header parsing "
+                        "(header parsing falls back to ffprobe automatically on ambiguous headers)")
     p.add_argument("--upload-workers", type=int, default=3)
     p.add_argument("--enable-bandcamp-tail", action="store_true",
                    help="fallback tail: resolve deezer+itunes-missed artists via bandcamp public pages")
@@ -1951,6 +2136,7 @@ def main(argv: list[str] | None = None) -> int:
                 f"resolved={stats.resolved_candidates:,} dl={stats.dl_files:,} "
                 f"skip_covered={stats.tracks_skip_covered:,} skip_blocked={stats.tracks_skip_blocked:,} "
                 f"skip_dup={stats.tracks_skip_duplicate:,} skip_baddir={stats.tracks_skip_bad_duration:,} "
+                f"ffprobe_fb={stats.probe_ffprobe_fallbacks:,} "
                 f"err={stats.tracks_err:,} q_task={ctx.task_q.qsize()} q_dl={ctx.dl_q.qsize()} q_miss={ctx.miss_q.qsize()} "
                 f"up={stats.bytes_uploaded / (1024**3):.2f} GiB shards={stats.shards_uploaded} rate={rate:.2f} tracks/s "
                 f"dz_req={dzr} (429={dz4} quota={dzq}) it_req={itr} (429={it4})",
@@ -2023,6 +2209,8 @@ def main(argv: list[str] | None = None) -> int:
         "bandcamp_artists_hit": stats.bandcamp_artists_hit,
         "bandcamp_streams": stats.bandcamp_streams,
         "bandcamp_challenges": stats.bandcamp_challenges,
+        "probe_ffprobe_fallbacks": stats.probe_ffprobe_fallbacks,
+        "verify_with_ffprobe": bool(args.verify_with_ffprobe),
         "finished_utc": utc_now(),
     }
     print("[summary] " + json.dumps(summary, indent=2), flush=True)

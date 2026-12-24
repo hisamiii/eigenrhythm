@@ -862,3 +862,128 @@ def test_pipeline_end_to_end_with_fakes(tmp_path: Path, monkeypatch: pytest.Monk
     assert any(n.endswith(".tar.json") for n in names)
     resume = json.loads((work / "resume_state_0000.json").read_text())
     assert len(resume["completed_candidate_ids"]) == 5
+
+
+# ---------------------------------------------------------------------------
+# in-process header probe (mp3 frame header / m4a atoms) + ffprobe fallback
+# ---------------------------------------------------------------------------
+
+
+def _mp3_frame_header(bitrate_idx: int = 9, sr_idx: int = 0, channel_mode: int = 0) -> bytes:
+    # MPEG1 Layer III, no CRC: 0xFF 0xFB; bitrate/sr byte; channel mode byte
+    return bytes([0xFF, 0xFB, (bitrate_idx << 4) | (sr_idx << 2), channel_mode << 6])
+
+
+def test_mp3_header_parser_cbr_duration(tmp_path: Path) -> None:
+    p = tmp_path / "a.mp3"
+    size = 479827
+    p.write_bytes(_mp3_frame_header() + b"\x00" * (size - 4))
+    r = H.probe_audio_header(p)
+    assert r["ok"] and r["codec"] == "mp3"
+    assert r["samplerate"] == 44100 and r["channels"] == 2
+    assert r["bitrate"] == 128000
+    # cbr estimate: bytes * 8 / 128000
+    assert abs(r["duration_s"] - size * 8 / 128000) < 1e-6
+    assert 20.0 <= r["duration_s"] <= 40.0
+
+
+def test_mp3_header_parser_skips_id3v2_tag(tmp_path: Path) -> None:
+    p = tmp_path / "b.mp3"
+    tag_payload = b"\x00" * 100
+    syncsafe = bytes([0x00, 0x00, 0x00, 100])  # 100 in 4x7-bit syncsafe
+    id3 = b"ID3\x04\x00\x00" + syncsafe + tag_payload
+    audio = _mp3_frame_header() + b"\x00" * (479827 - 4)
+    p.write_bytes(id3 + audio)
+    r = H.probe_audio_header(p)
+    assert r["ok"] and r["codec"] == "mp3" and r["samplerate"] == 44100
+    total = len(id3) + len(audio)
+    assert abs(r["duration_s"] - (total - len(id3)) * 8 / 128000) < 1e-6
+
+
+def test_mp3_header_parser_xing_frame_count_exact_duration(tmp_path: Path) -> None:
+    p = tmp_path / "c.mp3"
+    frames = 1148  # 1148 * 1152 / 44100 = 29.98s
+    side_info = b"\x00" * 32  # MPEG1 stereo
+    xing = b"Xing" + (1).to_bytes(4, "big") + frames.to_bytes(4, "big") + b"\x00" * 4
+    p.write_bytes(_mp3_frame_header() + side_info + xing + b"\x00" * 1000)
+    r = H.probe_audio_header(p)
+    assert r["ok"] and r["codec"] == "mp3"
+    assert abs(r["duration_s"] - frames * 1152 / 44100) < 1e-9
+
+
+def _atom(typ: bytes, content: bytes) -> bytes:
+    return (8 + len(content)).to_bytes(4, "big") + typ + content
+
+
+def _make_m4a(duration_units: int = 1323000, timescale: int = 44100, channels: int = 2, samplerate: int = 44100) -> bytes:
+    mvhd_content = b"\x00\x00\x00\x00" + b"\x00" * 8 + timescale.to_bytes(4, "big") + duration_units.to_bytes(4, "big")
+    mp4a_content = (
+        b"\x00" * 6 + (1).to_bytes(2, "big")          # reserved + data_reference_index
+        + b"\x00" * 2 + b"\x00" * 2 + b"\x00" * 4     # version + revision + vendor
+        + channels.to_bytes(2, "big")                 # channelcount (entry content +16)
+        + (16).to_bytes(2, "big") + b"\x00" * 4       # samplesize + pre_defined + reserved
+        + (samplerate << 16).to_bytes(4, "big")       # samplerate 16.16 fixed (entry content +24)
+    )
+    mp4a_entry = (8 + len(mp4a_content)).to_bytes(4, "big") + b"mp4a" + mp4a_content
+    stsd = _atom(b"stsd", b"\x00" * 4 + (1).to_bytes(4, "big") + mp4a_entry)
+    moov = _atom(b"moov", _atom(b"mvhd", mvhd_content) + _atom(b"trak", _atom(b"mdia", _atom(b"minf", _atom(b"stbl", stsd)))))
+    ftyp = _atom(b"ftyp", b"M4A " + b"\x00" * 4 + b"M4A mp42")
+    return ftyp + moov
+
+
+def test_m4a_header_parser_duration_codec_channels(tmp_path: Path) -> None:
+    p = tmp_path / "a.m4a"
+    p.write_bytes(_make_m4a())
+    r = H.probe_audio_header(p)
+    assert r["ok"] and r["codec"] == "aac"
+    assert abs(r["duration_s"] - 1323000 / 44100) < 1e-9
+    assert r["samplerate"] == 44100 and r["channels"] == 2
+    assert r["brand"] == "M4A "
+
+
+def test_probe_audio_header_unrecognized_container(tmp_path: Path) -> None:
+    p = tmp_path / "garbage.bin"
+    p.write_bytes(b"\x01\x02\x03\x04" * 100)
+    r = H.probe_audio_header(p)
+    assert not r["ok"] and r["error"] == "unrecognized_container"
+
+
+def test_probe_audio_auto_falls_back_to_ffprobe_on_ambiguous(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    p = tmp_path / "garbage.bin"
+    p.write_bytes(b"\x01\x02\x03\x04" * 100)
+    calls = []
+
+    def fake_ffprobe(path: Path, *, ffprobe_bin: str = "ffprobe") -> dict:
+        calls.append(str(path))
+        return {"ok": True, "duration_s": 30.0, "codec": "mp3", "samplerate": 44100, "channels": 2}
+
+    monkeypatch.setattr(H, "probe_audio_duration", fake_ffprobe)
+    r = H.probe_audio_auto(p)
+    assert r["ok"] and r["verify_method"] == "ffprobe_fallback"
+    assert len(calls) == 1
+
+
+def test_probe_audio_auto_header_path_never_calls_ffprobe(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    p = tmp_path / "a.mp3"
+    p.write_bytes(_mp3_frame_header() + b"\x00" * (479827 - 4))
+
+    def boom(path: Path, *, ffprobe_bin: str = "ffprobe") -> dict:
+        raise AssertionError("ffprobe must not be called when the header parses")
+
+    monkeypatch.setattr(H, "probe_audio_duration", boom)
+    r = H.probe_audio_auto(p)
+    assert r["ok"] and r["verify_method"] == "header" and r["codec"] == "mp3"
+
+
+def test_probe_audio_auto_force_ffprobe_flag(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    p = tmp_path / "a.mp3"
+    p.write_bytes(_mp3_frame_header() + b"\x00" * (479827 - 4))
+    calls = []
+
+    def fake_ffprobe(path: Path, *, ffprobe_bin: str = "ffprobe") -> dict:
+        calls.append(str(path))
+        return {"ok": True, "duration_s": 29.99, "codec": "mp3", "samplerate": 44100, "channels": 2}
+
+    monkeypatch.setattr(H, "probe_audio_duration", fake_ffprobe)
+    r = H.probe_audio_auto(p, force_ffprobe=True)
+    assert r["verify_method"] == "ffprobe" and len(calls) == 1
