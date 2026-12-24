@@ -1263,3 +1263,191 @@ def test_accept_candidate_early_resume_skip(tmp_path: Path) -> None:
         ctx.dl_tracker.done()
     finally:
         packer.close()
+
+
+# ---------------------------------------------------------------------------
+# run 3: pure-itunes mode, decoupled partitioning, cross-shard resume seeding,
+# itunes aimd api pacer
+# ---------------------------------------------------------------------------
+
+
+def test_parse_args_run3_flags(tmp_path: Path) -> None:
+    args = H.parse_args([
+        "--targets", str(tmp_path / "t.zst"),
+        "--shard-index", "1", "--partition-index", "0", "--num-partitions", "2",
+        "--resume-from-shards", "0",
+        "--disable-deezer", "--itunes-aimd",
+        "--itunes-req-per-s", "0.7", "--itunes-bucket-capacity", "1.0",
+    ])
+    assert args.shard_index == 1
+    assert args.partition_index == 0
+    assert args.num_partitions == 2
+    assert args.resume_from_shards == "0"
+    assert args.disable_deezer is True
+    assert args.itunes_aimd is True
+    assert args.itunes_req_per_s == 0.7
+    # defaults keep prior behavior
+    d = H.parse_args(["--targets", "x"])
+    assert d.partition_index is None and d.num_partitions is None
+    assert d.disable_deezer is False and d.itunes_aimd is False
+    assert d.resume_from_shards == ""
+
+
+def test_partition_targets_decoupled_index_matches_shard_index_math() -> None:
+    """partition index is independent of the drive shard filename index."""
+    rows = [{"target_key": f"k{i}", "norm_artist": f"a{i}"} for i in range(200)]
+    p0 = H.partition_targets(rows, shard_index=0, num_shards=2)
+    p1 = H.partition_targets(rows, shard_index=1, num_shards=2)
+    assert p0 and p1
+    assert {r["target_key"] for r in p0}.isdisjoint({r["target_key"] for r in p1})
+    assert len(p0) + len(p1) == len(rows)
+
+
+def test_partition_targets_keeps_artist_rows_with_their_track_rows() -> None:
+    """artist-consistent partitioning: an artist row and its track rows co-locate."""
+    rows = []
+    for i in range(50):
+        rows.append({"record_type": "artist_target", "norm_artist": f"artist {i}", "target_key": f"artist {i}"})
+        for j in range(3):
+            rows.append({"record_type": "track", "norm_artist": f"artist {i}",
+                         "target_key": f"artist {i}||song {j}"})
+    for side in (0, 1):
+        part = H.partition_targets(rows, shard_index=side, num_shards=2)
+        artists = {r["norm_artist"] for r in part if r["record_type"] == "artist_target"}
+        track_artists = {r["norm_artist"] for r in part if r["record_type"] == "track"}
+        assert track_artists <= artists, f"side {side}: track rows without their artist row"
+
+
+def test_disable_deezer_accept_drops_dzcdn_before_seen_keys(tmp_path: Path) -> None:
+    ctx, packer = _make_dl_worker_ctx(tmp_path, "--disable-deezer")
+    try:
+        ctx.target_artist_keys.add("alpha")
+        dz = _dl_cand()  # dzcdn url
+        assert H.accept_candidate(ctx, dict(dz)) is False
+        assert ctx.stats.tracks_skip_deezer_disabled == 1
+        assert ctx.dl_q.empty()
+        assert not ctx.seen_keys  # dropped before dedup: an itunes twin is still eligible
+        # apple cdn candidate for the same track is still accepted
+        it = _dl_cand(url="https://audio-ssl.itunes.apple.com/x/p.m4a")
+        it["source"] = "itunes_preview"
+        assert H.accept_candidate(ctx, it) is True
+        assert ctx.dl_q.qsize() == 1
+        ctx.dl_q.get()
+        ctx.dl_q.task_done()
+        ctx.dl_tracker.done()
+    finally:
+        packer.close()
+
+
+def test_disable_deezer_producer_feeds_only_itunes_queue(tmp_path: Path) -> None:
+    import threading as _th
+    import time as _time
+
+    ctx = _make_ctx(tmp_path, "--disable-deezer")
+    ctx.artist_rows = [{"record_type": "artist_target", "artist": "Alpha", "norm_artist": "alpha"}]
+    t = _th.Thread(target=H.producer, args=(ctx,), daemon=True)
+    t.start()
+    deadline = _time.monotonic() + 5.0
+    while ctx.it_task_q.empty() and _time.monotonic() < deadline:
+        _time.sleep(0.01)
+    assert not ctx.it_task_q.empty()
+    assert ctx.task_q.empty()
+    ctx.stop.set()
+    t.join(timeout=5.0)
+    assert not t.is_alive()
+
+
+def test_run_pipeline_disable_deezer_starts_no_deezer_workers(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    called = {"dz": 0, "it": 0}
+
+    def fake_dz(ctx: H.PipelineContext, wid: int) -> None:
+        called["dz"] += 1
+
+    def fake_it(ctx: H.PipelineContext, wid: int) -> None:
+        called["it"] += 1
+
+    monkeypatch.setattr(H, "deezer_resolver_worker", fake_dz)
+    monkeypatch.setattr(H, "itunes_resolver_worker", fake_it)
+    ctx = _make_ctx(tmp_path, "--disable-deezer", "--deezer-workers", "3", "--itunes-workers", "2")
+    H.run_pipeline(ctx)
+    assert called["dz"] == 0
+    assert called["it"] == 2
+    # without the flag the deezer pool starts as before
+    called["dz"] = called["it"] = 0
+    ctx2 = _make_ctx(tmp_path, "--deezer-workers", "3", "--itunes-workers", "2")
+    H.run_pipeline(ctx2)
+    assert called["dz"] == 3
+    assert called["it"] == 2
+
+
+def test_resume_from_shards_seeds_ids_without_advancing_part_idx(tmp_path: Path) -> None:
+    drive = _FakeDrive()
+    tar0 = "wave0_preview_shard_0000_0003.tar"
+    drive.files[tar0] = b"fake-tar-bytes"
+    drive.files[tar0 + ".json"] = json.dumps({
+        "completed_candidate_ids": ["itunes_preview:1", "itunes_preview:2"],
+    }).encode()
+    # fail-closed pairing: an orphaned sidecar (no matching .tar) is never trusted
+    drive.files["wave0_preview_shard_0000_0009.tar.json"] = json.dumps({
+        "completed_candidate_ids": ["itunes_preview:orphan"],
+    }).encode()
+    work = tmp_path / "work"
+    packer = H.PreviewShardPacker(
+        work, drive, "folder", shard_index=1, resume_from_shards=(0,),
+        target_shard_bytes=1 << 20, min_free_disk_gib=0.0, upload_workers=1,
+    )
+    added = packer.sync_resume_from_drive()
+    assert added == 2
+    assert packer.completed_ids == {"itunes_preview:1", "itunes_preview:2"}
+    assert packer.part_idx == 0  # seed sidecars must not move this shard's filename counter
+    packer.close()
+    # own-shard sidecar still advances part_idx and merges ids
+    drive.files["wave0_preview_shard_0001_0005.tar"] = b"x"
+    drive.files["wave0_preview_shard_0001_0005.tar.json"] = json.dumps({
+        "completed_candidate_ids": ["itunes_preview:9"],
+    }).encode()
+    packer2 = H.PreviewShardPacker(
+        work, drive, "folder", shard_index=1, resume_from_shards=(0,),
+        target_shard_bytes=1 << 20, min_free_disk_gib=0.0, upload_workers=1,
+    )
+    added2 = packer2.sync_resume_from_drive()
+    assert added2 == 1
+    assert packer2.part_idx == 6
+    assert "itunes_preview:9" in packer2.completed_ids
+    packer2.close()
+
+
+def test_itunes_pacer_disabled_by_default(tmp_path: Path) -> None:
+    ctx = _make_ctx(tmp_path)
+    assert ctx.itunes_pacer is None
+
+
+def test_itunes_aimd_pacer_wiring_halves_rate_on_429(tmp_path: Path) -> None:
+    ctx = _make_ctx(tmp_path, "--itunes-aimd", "--itunes-req-per-s", "0.7",
+                    "--itunes-bucket-capacity", "1.0", "--itunes-pacer-min-rate", "0.2",
+                    "--itunes-pacer-cooldown-s", "60")
+    assert ctx.itunes_pacer is not None
+    rate, _cd, n = ctx.itunes_pacer.snapshot()
+    assert rate == 0.7 and n == 0
+    sess = _FakeSession([_FakeResp(429, None)])
+    c = H.SessionJsonClient(session=sess, pacer=ctx.itunes_pacer, stop_event=ctx.stop,
+                            on_429=ctx.itunes_pacer.on_429, max_retries=1)
+    with pytest.raises(H.ApiError):
+        c.get_json("https://itunes.apple.com/search?term=x")
+    rate2, cd2, n2 = ctx.itunes_pacer.snapshot()
+    assert n2 == 1
+    assert rate2 == pytest.approx(0.35)  # multiplicative decrease, above the 0.2 floor
+    assert cd2 > 0.0
+    assert c.n_429 == 1
+
+
+def test_session_client_pacer_acquire_interrupted_on_stop(tmp_path: Path) -> None:
+    ctx = _make_ctx(tmp_path, "--itunes-aimd", "--itunes-req-per-s", "0.7",
+                    "--itunes-bucket-capacity", "1.0", "--itunes-pacer-cooldown-s", "60")
+    assert ctx.itunes_pacer is not None
+    ctx.itunes_pacer.on_429()  # zeroes tokens + 60s cooldown
+    ctx.stop.set()
+    c = H.SessionJsonClient(session=_FakeSession([_FakeResp(200, {})]), pacer=ctx.itunes_pacer,
+                            stop_event=ctx.stop, on_429=ctx.itunes_pacer.on_429)
+    with pytest.raises(H.ApiError):
+        c.get_json("https://x/y")

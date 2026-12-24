@@ -652,6 +652,9 @@ class SessionJsonClient:
         quota_codes: tuple[int, ...] = (4,),
         counters: SharedCounters | None = None,
         session: Any = None,
+        pacer: Any = None,
+        stop_event: threading.Event | None = None,
+        on_429: Callable[[], None] | None = None,
     ) -> None:
         import requests
 
@@ -666,6 +669,9 @@ class SessionJsonClient:
         self._timeout = float(timeout_s)
         self._quota_codes = tuple(int(c) for c in quota_codes)
         self.counters = counters or SharedCounters()
+        self._pacer = pacer
+        self._stop_event = stop_event or threading.Event()
+        self._on_429 = on_429
         self._pace_lock = threading.Lock()
         self._last_request_at = 0.0
 
@@ -682,7 +688,10 @@ class SessionJsonClient:
         return self.counters.n_quota
 
     def _acquire(self) -> None:
-        if self._bucket is not None and not self._bucket.acquire():
+        if self._pacer is not None:
+            if not self._pacer.acquire(self._stop_event):
+                raise ApiError("aimd pacer acquire interrupted")
+        elif self._bucket is not None and not self._bucket.acquire():
             raise ApiError("token bucket acquire timed out")
         if self._min_interval > 0:
             with self._pace_lock:
@@ -710,6 +719,8 @@ class SessionJsonClient:
                 self.counters.bump("n_requests")
                 if resp.status_code == 429:
                     self.counters.bump("n_429")
+                    if self._on_429 is not None:
+                        self._on_429()
                     raise _Retryable(f"HTTP 429 {url}")
                 if resp.status_code in (500, 502, 503, 504):
                     raise _Retryable(f"HTTP {resp.status_code} {url}")
@@ -1037,12 +1048,19 @@ def bandcamp_artist_streams(
 
 
 def partition_targets(rows: list[dict[str, Any]], *, shard_index: int, num_shards: int) -> list[dict[str, Any]]:
-    """Deterministic blake2b partition of target rows across harvester shards."""
+    """Deterministic blake2b partition of target rows across harvester shards.
+
+    Keys on `norm_artist` (present on both artist_target and track rows) so an
+    artist's artist row and all of its track rows always land in the SAME
+    partition: each shard owns whole artists and its pass-1 artist searches can
+    accept every matched target track. Falls back to `target_key` for rows
+    without `norm_artist`.
+    """
     if num_shards <= 1:
         return list(rows)
     out = []
     for r in rows:
-        key = str(r.get("target_key") or r.get("norm_artist") or "")
+        key = str(r.get("norm_artist") or r.get("target_key") or "")
         h = hashlib.blake2b(key.encode("utf-8"), digest_size=4).digest()
         if int.from_bytes(h, "big") % num_shards == shard_index:
             out.append(r)
@@ -1124,6 +1142,7 @@ class HarvesterStats:
     tracks_skip_duplicate: int = 0
     tracks_skip_bad_duration: int = 0
     tracks_skip_resume: int = 0
+    tracks_skip_deezer_disabled: int = 0
     tracks_err: int = 0
     resolved_candidates: int = 0
     shards_uploaded: int = 0
@@ -1165,6 +1184,7 @@ class PreviewShardPacker:
         drive_folder_id: str,
         *,
         shard_index: int = 0,
+        resume_from_shards: tuple[int, ...] = (),
         target_shard_bytes: int = int(DEFAULT_TARGET_SHARD_GB * (1024**3)),
         min_free_disk_gib: float = DEFAULT_MIN_FREE_DISK_GIB,
         max_upload_bytes: int = 0,
@@ -1177,6 +1197,7 @@ class PreviewShardPacker:
         self.drive = drive_client
         self.folder_id = drive_folder_id
         self.shard_index = int(shard_index)
+        self.resume_from_shards = tuple(int(s) for s in resume_from_shards if int(s) != int(shard_index))
         self.target_shard_bytes = int(target_shard_bytes)
         self.min_free_disk_gib = float(min_free_disk_gib)
         self.max_upload_bytes = int(max_upload_bytes)
@@ -1210,16 +1231,25 @@ class PreviewShardPacker:
             self.part_idx = int(doc.get("next_part_idx", len(self.uploaded_shards)))
 
     def sync_resume_from_drive(self) -> int:
-        """Merge completed candidate IDs from remote Drive `.tar.json` sidecars (fail-closed pairing)."""
+        """Merge completed candidate IDs from remote Drive `.tar.json` sidecars (fail-closed pairing).
+
+        Sidecars of this shard index additionally advance `part_idx`; sidecars of
+        `--resume-from-shards` indices only seed `completed_ids` (their part_idx belongs
+        to those shards and must never move this shard's filename counter).
+        """
         added = 0
         sidecars = self.drive.list_files(self.folder_id, suffix=".tar.json")
         remote_tars = self.drive.list_files(self.folder_id, suffix=".tar")
         remote_tar_names = {str(t.get("name", "")) for t in remote_tars}
         prefix = f"{SHARD_PREFIX}_{self.shard_index:04d}_"
+        seed_prefixes = tuple(f"{SHARD_PREFIX}_{si:04d}_" for si in self.resume_from_shards)
         max_part = self.part_idx - 1
         for sc in sidecars:
             name = str(sc.get("name", ""))
-            if not name.startswith(prefix) or not name.endswith(".tar.json"):
+            if not name.endswith(".tar.json"):
+                continue
+            is_own = name.startswith(prefix)
+            if not is_own and not any(name.startswith(p) for p in seed_prefixes):
                 continue
             tar_name = name[: -len(".json")]
             if tar_name not in remote_tar_names:
@@ -1231,9 +1261,10 @@ class PreviewShardPacker:
                 if s not in self.completed_ids:
                     self.completed_ids.add(s)
                     added += 1
-            part_str = name[len(prefix): -len(".tar.json")]
-            if part_str.isdigit():
-                max_part = max(max_part, int(part_str))
+            if is_own:
+                part_str = name[len(prefix): -len(".tar.json")]
+                if part_str.isdigit():
+                    max_part = max(max_part, int(part_str))
         for tf_item in remote_tars:
             tname = str(tf_item.get("name", ""))
             if tname.startswith(prefix) and tname.endswith(".tar"):
@@ -1733,6 +1764,20 @@ class PipelineContext:
         self.tmp_dir.mkdir(parents=True, exist_ok=True)
         self.deezer_bucket = TokenBucket(args.deezer_req_per_s, args.deezer_bucket_capacity)
         self.itunes_bucket = TokenBucket(args.itunes_req_per_s, args.itunes_bucket_capacity)
+        self.itunes_pacer: AIMDPacer | None = None
+        if getattr(args, "itunes_aimd", False):
+            # global aimd pacer for the itunes search api: the ceiling stays at the
+            # configured --itunes-req-per-s, a 429 halves the rate + cools down globally,
+            # and clean windows ramp back up additively (never above the ceiling).
+            self.itunes_pacer = AIMDPacer(
+                start_rate=args.itunes_req_per_s,
+                max_rate=args.itunes_req_per_s,
+                min_rate=args.itunes_pacer_min_rate,
+                burst=args.itunes_bucket_capacity,
+                cooldown_s=args.itunes_pacer_cooldown_s,
+                clean_window_s=args.itunes_pacer_clean_window_s,
+                additive_step=args.itunes_pacer_additive_step,
+            )
         self.dz_counters = SharedCounters()
         self.it_counters = SharedCounters()
         # 429 deferral + global cdn pacer (see AIMDPacer): deferred candidates wait
@@ -1875,6 +1920,12 @@ def accept_candidate(ctx: PipelineContext, cand: dict[str, Any], *, want_key: st
                 stats.tracks_skip_not_target += 1
         return False
     key = reason
+    if ctx.args.disable_deezer and "dzcdn.net" in str(cand.get("preview_url") or ""):
+        # pure-itunes mode: never touch the deezer cdn, even if a candidate slips
+        # through; dropped before seen_keys so a later itunes twin is not deduped out.
+        with ctx.stats_lock:
+            stats.tracks_skip_deezer_disabled += 1
+        return False
     with ctx.seen_lock:
         if key in ctx.seen_keys:
             with ctx.stats_lock:
@@ -1954,7 +2005,15 @@ def itunes_resolver_worker(ctx: PipelineContext, wid: int) -> None:
     Deezer AIMD pacer (different host, clean in previous run).
     """
     args = ctx.args
-    client = SessionJsonClient(token_bucket=ctx.itunes_bucket, counters=ctx.it_counters)
+    if ctx.itunes_pacer is not None:
+        client = SessionJsonClient(
+            counters=ctx.it_counters,
+            pacer=ctx.itunes_pacer,
+            stop_event=ctx.stop,
+            on_429=ctx.itunes_pacer.on_429,
+        )
+    else:
+        client = SessionJsonClient(token_bucket=ctx.itunes_bucket, counters=ctx.it_counters)
     while not ctx.stop.is_set():
         try:
             task = ctx.it_task_q.get(timeout=0.5)
@@ -2177,7 +2236,7 @@ def producer(ctx: PipelineContext) -> None:
         if ctx.stop.is_set():
             return
         task = ("artist", arow, None)
-        if not _offer(ctx, ctx.task_q, ctx.task_tracker, task):
+        if not args.disable_deezer and not _offer(ctx, ctx.task_q, ctx.task_tracker, task):
             return
         if not _offer(ctx, ctx.it_task_q, ctx.it_task_tracker, task):
             return
@@ -2194,7 +2253,7 @@ def producer(ctx: PipelineContext) -> None:
         if not key or key in seen_snapshot:
             continue
         task = ("track", trow, key)
-        if not _offer(ctx, ctx.task_q, ctx.task_tracker, task):
+        if not args.disable_deezer and not _offer(ctx, ctx.task_q, ctx.task_tracker, task):
             return
         if not _offer(ctx, ctx.it_task_q, ctx.it_task_tracker, task):
             return
@@ -2211,8 +2270,9 @@ def producer(ctx: PipelineContext) -> None:
 def run_pipeline(ctx: PipelineContext) -> None:
     """Start producer + worker threads; block until the pipeline drains or stops."""
     threads: list[threading.Thread] = [threading.Thread(target=producer, args=(ctx,), daemon=True, name="producer")]
-    for w in range(max(1, ctx.args.deezer_workers)):
-        threads.append(threading.Thread(target=deezer_resolver_worker, args=(ctx, w), daemon=True, name=f"dz{w}"))
+    if not ctx.args.disable_deezer:
+        for w in range(max(1, ctx.args.deezer_workers)):
+            threads.append(threading.Thread(target=deezer_resolver_worker, args=(ctx, w), daemon=True, name=f"dz{w}"))
     for w in range(max(1, ctx.args.itunes_workers)):
         threads.append(threading.Thread(target=itunes_resolver_worker, args=(ctx, w), daemon=True, name=f"it{w}"))
     if not ctx.resolve_only:
@@ -2246,6 +2306,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--drive-sa-file", type=Path, default=None)
     p.add_argument("--shard-index", type=int, default=0)
     p.add_argument("--num-shards", type=int, default=1)
+    p.add_argument("--partition-index", type=int, default=None,
+                   help="target partition index (default: --shard-index); decouples artist partitioning from the drive shard filename prefix")
+    p.add_argument("--num-partitions", type=int, default=None,
+                   help="number of target partitions (default: --num-shards)")
+    p.add_argument("--resume-from-shards", type=str, default="",
+                   help="comma-separated shard indices whose drive sidecars also seed completed ids (e.g. '0' inherits shard_0000_* progress without advancing this shard's part_idx)")
     p.add_argument("--target-shard-gb", type=float, default=DEFAULT_TARGET_SHARD_GB)
     p.add_argument("--min-free-disk-gib", type=float, default=DEFAULT_MIN_FREE_DISK_GIB)
     p.add_argument("--max-upload-gb", type=float, default=DEFAULT_MAX_UPLOAD_GB_24H, help="24h safety ceiling; 0 = unlimited")
@@ -2254,9 +2320,17 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--deezer-workers", type=int, default=20, help="concurrent deezer resolver pool workers")
     p.add_argument("--deezer-req-per-s", type=float, default=8.0, help="global deezer api token bucket rate (deezer limit 50 req/5s)")
     p.add_argument("--deezer-bucket-capacity", type=float, default=16.0, help="token bucket burst capacity")
+    p.add_argument("--disable-deezer", action="store_true",
+                   help="pure itunes mode: no deezer api resolvers and no deezer cdn traffic at all")
     p.add_argument("--itunes-workers", type=int, default=8, help="concurrent itunes resolver pool workers (parallel to deezer)")
     p.add_argument("--itunes-req-per-s", type=float, default=2.0, help="global itunes api token bucket rate (req/s) shared across itunes workers")
     p.add_argument("--itunes-bucket-capacity", type=float, default=8.0, help="itunes api token bucket burst capacity")
+    p.add_argument("--itunes-aimd", action="store_true",
+                   help="pace the itunes search api with a global aimd pacer (multiplicative decrease + cooldown on 429, additive ramp on clean windows) instead of the fixed token bucket; ceiling stays --itunes-req-per-s")
+    p.add_argument("--itunes-pacer-min-rate", type=float, default=0.2, help="itunes aimd pacer floor (req/s)")
+    p.add_argument("--itunes-pacer-cooldown-s", type=float, default=20.0, help="itunes aimd base cooldown on a 429 (escalates x1.5 on repeat hits, cap 8x)")
+    p.add_argument("--itunes-pacer-clean-window-s", type=float, default=30.0, help="clean seconds without a 429 before the itunes pacer ramps back up")
+    p.add_argument("--itunes-pacer-additive-step", type=float, default=0.1, help="itunes aimd additive ramp step (req/s) per clean window")
     p.add_argument("--download-workers", type=int, default=20, help="concurrent cdn preview downloader workers")
     p.add_argument("--dl-max-attempts", type=int, default=2, help="max immediate attempts per preview for non-429 transient errors (resets/5xx); 429s are deferred instead")
     p.add_argument("--dl-backoff-base-s", type=float, default=2.0, help="base seconds for non-429 transient retry backoff (doubled per attempt, plus jitter)")
@@ -2314,12 +2388,17 @@ def main(argv: list[str] | None = None) -> int:
 
     # ---- load targets ----
     rows = list(T.iter_zstd_jsonl(args.targets))
-    rows = partition_targets(rows, shard_index=args.shard_index, num_shards=args.num_shards)
+    part_index = args.shard_index if args.partition_index is None else args.partition_index
+    num_parts = args.num_shards if args.num_partitions is None else args.num_partitions
+    if num_parts > 1 and not 0 <= part_index < num_parts:
+        raise SystemExit(f"FAIL-CLOSED: partition index {part_index} out of range for {num_parts} partitions")
+    rows = partition_targets(rows, shard_index=part_index, num_shards=num_parts)
     artist_rows = [r for r in rows if r.get("record_type") == "artist_target"]
     track_rows = [r for r in rows if r.get("record_type") == "track"]
     if args.max_artists:
         artist_rows = artist_rows[: args.max_artists]
-    print(f"[harvest] targets: {len(artist_rows):,} artist + {len(track_rows):,} track rows (shard {args.shard_index}/{args.num_shards})", flush=True)
+    print(f"[harvest] targets: {len(artist_rows):,} artist + {len(track_rows):,} track rows "
+          f"(drive shard {args.shard_index}, partition {part_index}/{num_parts})", flush=True)
 
     # ---- fail-closed zero-leakage blocklist + covered sets (read-only) ----
     print("[harvest] loading catalog + phase-1 coverage and blocklist (fail-closed)...", flush=True)
@@ -2344,11 +2423,13 @@ def main(argv: list[str] | None = None) -> int:
         token, provider = _load_drive_access_token(token_file=args.drive_token_file, sa_file=args.drive_sa_file)
         drive = DriveV3Client(provider, chunk_bytes=DEFAULT_UPLOAD_CHUNK_BYTES)
         folder_id = drive.ensure_folder_path(args.drive_folder)
+        resume_from = tuple(int(x) for x in args.resume_from_shards.split(",") if x.strip()) if args.resume_from_shards.strip() else ()
         packer = PreviewShardPacker(
             work_dir,
             drive,
             folder_id,
             shard_index=args.shard_index,
+            resume_from_shards=resume_from,
             target_shard_bytes=int(args.target_shard_gb * (1024**3)),
             min_free_disk_gib=args.min_free_disk_gib,
             max_upload_bytes=int(args.max_upload_gb * (1024**3)) if args.max_upload_gb > 0 else 0,
@@ -2377,7 +2458,7 @@ def main(argv: list[str] | None = None) -> int:
         f"itunes_workers={args.itunes_workers} itunes_req_per_s={args.itunes_req_per_s} "
         f"download_workers={args.download_workers} dl_queue_max={args.download_queue_max} dl_attempts={args.dl_max_attempts} "
         f"pacer_start={args.pacer_start_rate}/s pacer_max={args.pacer_max_rate}/s (HARD CEILING) defer_delay={args.dl_defer_delay_s}s "
-        f"resolve_only={args.resolve_only}",
+        f"resolve_only={args.resolve_only} disable_deezer={args.disable_deezer} itunes_aimd={args.itunes_aimd}",
         flush=True,
     )
 
@@ -2388,6 +2469,10 @@ def main(argv: list[str] | None = None) -> int:
             dzr, dz4, dzq = ctx.dz_counters.snapshot()
             itr, it4, _itq = ctx.it_counters.snapshot()
             prate, pcd, p429 = ctx.pacer.snapshot()
+            itp = ""
+            if ctx.itunes_pacer is not None:
+                ipr, icd, _i429 = ctx.itunes_pacer.snapshot()
+                itp = f" it_pacer={ipr:.2f}/s it_cd={icd:.0f}s"
             print(
                 f"[heartbeat] {el:.0f}s ok={stats.tracks_ok:,} (dz={stats.tracks_ok_deezer:,} it={stats.tracks_ok_itunes:,} bc={stats.tracks_ok_bandcamp:,}) "
                 f"resolved={stats.resolved_candidates:,} dl={stats.dl_files:,} retries={stats.dl_retries:,} defer={stats.dl_deferred:,}/{ctx.defer_q.qsize()} "
@@ -2397,7 +2482,7 @@ def main(argv: list[str] | None = None) -> int:
                 f"err={stats.tracks_err:,} q_task={ctx.task_q.qsize()} q_it={ctx.it_task_q.qsize()} q_dl={ctx.dl_q.qsize()} "
                 f"up={stats.bytes_uploaded / (1024**3):.2f} GiB shards={stats.shards_uploaded} rate={rate:.2f} tracks/s "
                 f"pacer={prate:.1f}/s cd={pcd:.0f}s p429={p429} "
-                f"dz_req={dzr} (429={dz4} quota={dzq}) it_req={itr} (429={it4})",
+                f"dz_req={dzr} (429={dz4} quota={dzq}) it_req={itr} (429={it4}){itp}",
                 flush=True,
             )
 
@@ -2436,6 +2521,7 @@ def main(argv: list[str] | None = None) -> int:
         "skip_duplicate": stats.tracks_skip_duplicate,
         "skip_bad_duration": stats.tracks_skip_bad_duration,
         "skip_resume": stats.tracks_skip_resume,
+        "skip_deezer_disabled": stats.tracks_skip_deezer_disabled,
         "errors": stats.tracks_err,
         "deezer_errors": stats.deezer_errors,
         "itunes_misses": stats.itunes_misses,
@@ -2458,6 +2544,8 @@ def main(argv: list[str] | None = None) -> int:
         "deezer_quota_errors": dzq,
         "itunes_requests": itr,
         "itunes_429": it4,
+        "itunes_pacer_429_events": ctx.itunes_pacer.snapshot()[2] if ctx.itunes_pacer is not None else 0,
+        "deezer_disabled": bool(args.disable_deezer),
         "cap_hit": bool(ctx.cap_hit),
         "pipeline": {
             "deezer_workers": args.deezer_workers,
