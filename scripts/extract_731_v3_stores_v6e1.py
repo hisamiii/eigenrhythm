@@ -42,6 +42,283 @@ TAR_PREFIXES = (
     "wave0_previews",
 )
 DEFAULT_MAX_WINDOWS = 8
+WINDOW_STORAGE_MODES: tuple[str, ...] = ("on_the_fly", "sharded_u8", "memmap_fp16")
+DEFAULT_WINDOW_STORAGE_MODE = "on_the_fly"
+DEFAULT_MAX_WINDOW_STORE_GB = 120.0
+DEFAULT_SHARD_TRACKS = 2048
+WINDOW_FEATS_H = 240
+WINDOW_FEATS_T = 1440
+WINDOW_AUX_C = 4
+
+
+def estimate_store_footprint_bytes(
+    n_tracks: int,
+    *,
+    max_windows: int = DEFAULT_MAX_WINDOWS,
+    d_aspect: int = 256,
+    window_storage_mode: str = DEFAULT_WINDOW_STORAGE_MODE,
+) -> dict[str, Any]:
+    """Compute exact bytes/track and total/700k projected disk footprint for a window storage mode."""
+    n = max(0, int(n_tracks))
+    w = max(1, int(max_windows))
+    d = max(1, int(d_aspect))
+    # v3_aspects/: aspects (8, D) fp16 + arc_tokens (4, D) fp16 + dynamics_16 (16,) fp16
+    aspects_bpt = (8 * d + 4 * d + 16) * 2
+    if window_storage_mode == "on_the_fly":
+        # window_mask (W,) bool + compact tar-pointer index entry (~160 B JSON) + item_to_slot (4 B)
+        windows_bpt = w + 160 + 4
+    elif window_storage_mode == "sharded_u8":
+        # per-shard uint8 window_feats (W, 240, 1440) + fp16 min/scale (2*W*2) + fp16 aux (W, 1440, 4)*2 + mask (W)
+        windows_bpt = w * (WINDOW_FEATS_H * WINDOW_FEATS_T + 4 + WINDOW_FEATS_T * WINDOW_AUX_C * 2 + 1)
+    elif window_storage_mode == "memmap_fp16":
+        # flat fp16 window_feats (W, 240, 1440)*2 + fp16 aux (W, 1440, 4)*2 + mask (W)
+        windows_bpt = w * (WINDOW_FEATS_H * WINDOW_FEATS_T * 2 + WINDOW_FEATS_T * WINDOW_AUX_C * 2 + 1)
+    else:
+        raise ValueError(f"Unknown window_storage_mode={window_storage_mode!r}; expected one of {WINDOW_STORAGE_MODES}")
+
+    total_bpt = aspects_bpt + windows_bpt
+    return {
+        "window_storage_mode": window_storage_mode,
+        "n_tracks": n,
+        "max_windows": w,
+        "d_aspect": d,
+        "aspects_bytes_per_track": aspects_bpt,
+        "windows_bytes_per_track": windows_bpt,
+        "total_bytes_per_track": total_bpt,
+        "aspects_total_gb": round((aspects_bpt * n) / 1e9, 4),
+        "windows_total_gb": round((windows_bpt * n) / 1e9, 4),
+        "total_gb": round((total_bpt * n) / 1e9, 4),
+        "projected_700k_windows_gb": round((windows_bpt * 700_000) / 1e9, 4),
+        "projected_700k_total_gb": round((total_bpt * 700_000) / 1e9, 4),
+    }
+
+
+def quantize_windows_u8(wf: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Affine per-window uint8 quantization `(N, W, H, T) -> (u8, lo_fp16, scale_fp16)`."""
+    src = np.asarray(wf, dtype=np.float32)
+    if not np.isfinite(src).all():
+        raise RuntimeError("FAIL-CLOSED: non-finite window_feats before uint8 quantization")
+    lo = src.min(axis=(-2, -1))
+    hi = src.max(axis=(-2, -1))
+    scale = np.maximum((hi - lo) / 255.0, 1e-6).astype(np.float32)
+    q = np.clip(np.round((src - lo[..., None, None]) / scale[..., None, None]), 0.0, 255.0).astype(np.uint8)
+    return q, safe_cast_fp16(lo, label="window_feats_lo"), safe_cast_fp16(scale, label="window_feats_scale")
+
+
+def dequantize_windows_u8(q: np.ndarray, lo: np.ndarray, scale: np.ndarray, *, out_dtype: Any = np.float16) -> np.ndarray:
+    """Invert `quantize_windows_u8` cleanly."""
+    val = q.astype(np.float32) * scale.astype(np.float32)[..., None, None] + lo.astype(np.float32)[..., None, None]
+    if out_dtype == np.float16:
+        return safe_cast_fp16(val, label="dequant_window_feats")
+    return val.astype(out_dtype, copy=False)
+
+
+class ShardedCompactWindowStore:
+    """Read-only `RawAudioWindowStore`-compatible reader for `sharded_u8` window stores."""
+
+    def __init__(self, shard_dir: str | Path, *, vocal_dim: int = 1280):
+        self.shard_dir = Path(shard_dir)
+        meta_p = self.shard_dir / "window_store_meta.json"
+        if not meta_p.is_file():
+            raise FileNotFoundError(f"Missing window_store_meta.json in {self.shard_dir}")
+        self.meta = json.loads(meta_p.read_text(encoding="utf-8"))
+        if self.meta.get("window_storage_mode") != "sharded_u8":
+            raise ValueError(f"Expected sharded_u8 store, got {self.meta.get('window_storage_mode')!r}")
+        self.n_items = int(self.meta["n_slots"])
+        self.max_windows = int(self.meta["max_windows"])
+        self.shard_tracks = int(self.meta["shard_tracks"])
+        self.t_frames = WINDOW_FEATS_T
+        self.vocal_dim = int(vocal_dim)
+        slot_p = self.shard_dir / "item_to_slot.npy"
+        self.item_to_slot = np.load(slot_p, mmap_mode="r") if slot_p.is_file() else None
+        self.max_item_id = int(self.item_to_slot.shape[0]) if self.item_to_slot is not None else self.n_items
+        self.vocal_teacher_emb = (
+            np.load(self.shard_dir / "vocal_teacher_emb.npy", mmap_mode="r")
+            if (self.shard_dir / "vocal_teacher_emb.npy").is_file()
+            else None
+        )
+        self.vocal_teacher_mask = (
+            np.load(self.shard_dir / "vocal_teacher_mask.npy", mmap_mode="r")
+            if (self.shard_dir / "vocal_teacher_mask.npy").is_file()
+            else None
+        )
+        self.vocal_teacher_weight = (
+            np.load(self.shard_dir / "vocal_teacher_weight.npy", mmap_mode="r")
+            if (self.shard_dir / "vocal_teacher_weight.npy").is_file()
+            else None
+        )
+        self._shard_cache: dict[int, dict[str, np.ndarray]] = {}
+
+    def _open_shard(self, shard_id: int) -> dict[str, np.ndarray]:
+        if shard_id not in self._shard_cache:
+            sdir = self.shard_dir / "shards" / f"shard_{shard_id:05d}"
+            self._shard_cache[shard_id] = {
+                "wf_u8": np.load(sdir / "window_feats_u8.npy", mmap_mode="r"),
+                "wf_lo": np.load(sdir / "window_feats_lo.npy", mmap_mode="r"),
+                "wf_sc": np.load(sdir / "window_feats_scale.npy", mmap_mode="r"),
+                "wa": np.load(sdir / "window_aux.npy", mmap_mode="r"),
+                "wm": np.load(sdir / "window_mask.npy", mmap_mode="r"),
+            }
+        return self._shard_cache[shard_id]
+
+    def fetch_windows(
+        self,
+        item_ids: np.ndarray,
+        valid_mask: np.ndarray,
+        *,
+        device: torch.device,
+        keep_windows_on_host: bool = False,
+        window_dtype: torch.dtype | None = None,
+    ) -> dict[str, torch.Tensor]:
+        ids = np.asarray(item_ids, dtype=np.int64)
+        vm = np.asarray(valid_mask, dtype=bool)
+        safe_ids = np.where(vm, ids, 0)
+        if self.item_to_slot is not None:
+            slots = np.asarray(self.item_to_slot[safe_ids], dtype=np.int64)
+            if np.any(vm & (slots < 0)):
+                raise IndexError(f"item_idx missing from item_to_slot: {ids[vm & (slots < 0)][:8].tolist()}")
+            safe_ids = np.where(vm, slots, 0)
+
+        out_dt = np.float16 if window_dtype in (None, torch.float16, torch.bfloat16) else np.float32
+        B = len(ids)
+        wf = np.zeros((B, self.max_windows, WINDOW_FEATS_H, self.t_frames), dtype=out_dt)
+        wa = np.zeros((B, self.max_windows, self.t_frames, WINDOW_AUX_C), dtype=out_dt)
+        wm = np.zeros((B, self.max_windows), dtype=bool)
+        for i in range(B):
+            if not vm[i]:
+                continue
+            sl = int(safe_ids[i])
+            sid = sl // self.shard_tracks
+            off = sl % self.shard_tracks
+            sh = self._open_shard(sid)
+            wf[i] = dequantize_windows_u8(sh["wf_u8"][off], sh["wf_lo"][off], sh["wf_sc"][off], out_dtype=out_dt)
+            wa[i] = np.asarray(sh["wa"][off], dtype=out_dt)
+            wm[i] = np.asarray(sh["wm"][off], dtype=bool)
+
+        win_dev = torch.device("cpu") if keep_windows_on_host else device
+        t_wf = torch.from_numpy(wf)
+        t_wa = torch.from_numpy(wa)
+        if window_dtype is not None:
+            t_wf = t_wf.to(dtype=window_dtype)
+            t_wa = t_wa.to(dtype=window_dtype)
+        res: dict[str, torch.Tensor] = {
+            "window_feats": t_wf.to(device=win_dev),
+            "window_aux": t_wa.to(device=win_dev),
+            "window_mask": torch.from_numpy(wm).to(device=win_dev),
+        }
+        if self.vocal_teacher_emb is not None and self.vocal_teacher_mask is not None:
+            ve = np.array(self.vocal_teacher_emb[safe_ids], dtype=np.float32, copy=True)
+            v_ok = np.array(self.vocal_teacher_mask[safe_ids], dtype=bool, copy=True) & vm
+            ve[~v_ok] = 0.0
+            res["vocal_teacher_emb"] = torch.from_numpy(ve).to(device=win_dev)
+            res["vocal_teacher_mask"] = torch.from_numpy(v_ok).to(device=win_dev)
+            if self.vocal_teacher_weight is not None:
+                vw = np.array(self.vocal_teacher_weight[safe_ids], dtype=np.float32, copy=True)
+                vw[~v_ok] = 0.0
+                res["vocal_teacher_weight"] = torch.from_numpy(vw).to(device=win_dev)
+        return res
+
+
+class OnTheFlyTarWindowStore:
+    """Read-only `RawAudioWindowStore`-compatible store extracting windows on-the-fly from compact audio tars."""
+
+    def __init__(
+        self,
+        shard_dir: str | Path,
+        *,
+        local_tar_root: str | Path | None = None,
+        max_decode_s: float | None = None,
+    ):
+        self.shard_dir = Path(shard_dir)
+        meta_p = self.shard_dir / "window_store_meta.json"
+        idx_p = self.shard_dir / "window_index.json"
+        if not meta_p.is_file() or not idx_p.is_file():
+            raise FileNotFoundError(f"Missing on_the_fly window index in {self.shard_dir}")
+        self.meta = json.loads(meta_p.read_text(encoding="utf-8"))
+        self.index = json.loads(idx_p.read_text(encoding="utf-8"))
+        self.entries: list[dict[str, Any]] = list(self.index["entries"])
+        self.n_items = len(self.entries)
+        self.max_windows = int(self.meta["max_windows"])
+        self.local_tar_root = Path(local_tar_root) if local_tar_root else None
+        self.max_decode_s = max_decode_s
+        slot_p = self.shard_dir / "item_to_slot.npy"
+        self.item_to_slot = np.load(slot_p, mmap_mode="r") if slot_p.is_file() else None
+        self.frontend = StereoMultiResFrontend().eval()
+
+    def _resolve_tar(self, tar_ref: str) -> Path:
+        p = Path(tar_ref)
+        if p.is_file():
+            return p
+        if self.local_tar_root is not None:
+            cand = self.local_tar_root / tar_ref
+            if cand.is_file():
+                return cand
+        raise FileNotFoundError(f"FAIL-CLOSED: tar {tar_ref!r} not found (local_tar_root={self.local_tar_root})")
+
+    def fetch_windows(
+        self,
+        item_ids: np.ndarray,
+        valid_mask: np.ndarray,
+        *,
+        device: torch.device,
+        keep_windows_on_host: bool = False,
+        window_dtype: torch.dtype | None = None,
+    ) -> dict[str, torch.Tensor]:
+        ids = np.asarray(item_ids, dtype=np.int64)
+        vm = np.asarray(valid_mask, dtype=bool)
+        safe_ids = np.where(vm, ids, 0)
+        if self.item_to_slot is not None:
+            slots = np.asarray(self.item_to_slot[safe_ids], dtype=np.int64)
+            if np.any(vm & (slots < 0)):
+                raise IndexError(f"item_idx missing from item_to_slot: {ids[vm & (slots < 0)][:8].tolist()}")
+            safe_ids = np.where(vm, slots, 0)
+
+        B = len(ids)
+        wf = np.zeros((B, self.max_windows, WINDOW_FEATS_H, WINDOW_FEATS_T), dtype=np.float32)
+        wa = np.zeros((B, self.max_windows, WINDOW_FEATS_T, WINDOW_AUX_C), dtype=np.float32)
+        wm = np.zeros((B, self.max_windows), dtype=bool)
+
+        by_tar: dict[str, list[tuple[int, str]]] = {}
+        for i in range(B):
+            if not vm[i]:
+                continue
+            ent = self.entries[int(safe_ids[i])]
+            by_tar.setdefault(str(ent["tar_path"]), []).append((i, str(ent["archive_member"])))
+
+        for tref, reqs in by_tar.items():
+            tp = self._resolve_tar(tref)
+            want = {m: [] for _i, m in reqs}
+            for i, m in reqs:
+                want[m].append(i)
+            with tarfile.open(tp, "r") as tf:
+                for mem in tf:
+                    if not mem.isfile() or mem.name not in want:
+                        continue
+                    fh = tf.extractfile(mem)
+                    if fh is None:
+                        continue
+                    wav = decode_stereo_24k(fh.read(), max_s=self.max_decode_s)
+                    w_arr, m_arr = slice_multi_windows(wav, max_windows=self.max_windows)
+                    with torch.no_grad():
+                        f_t, a_t = self.frontend(torch.from_numpy(w_arr))
+                    f_np = f_t.numpy()
+                    a_np = a_t.numpy()
+                    for bi in want[mem.name]:
+                        wf[bi] = f_np
+                        wa[bi] = a_np
+                        wm[bi] = m_arr
+
+        win_dev = torch.device("cpu") if keep_windows_on_host else device
+        t_wf = torch.from_numpy(wf)
+        t_wa = torch.from_numpy(wa)
+        if window_dtype is not None:
+            t_wf = t_wf.to(dtype=window_dtype)
+            t_wa = t_wa.to(dtype=window_dtype)
+        return {
+            "window_feats": t_wf.to(device=win_dev),
+            "window_aux": t_wa.to(device=win_dev),
+            "window_mask": torch.from_numpy(wm).to(device=win_dev),
+        }
 
 
 def safe_cast_fp16(arr: np.ndarray, *, label: str) -> np.ndarray:
@@ -298,69 +575,185 @@ def run_extraction(args: argparse.Namespace) -> dict[str, Any]:
         }
 
     # Real mode: load 141k track_ids + mega unique item_idx
-    manifest = json.loads(Path(args.catalog_manifest).read_text(encoding="utf-8"))
-    track_ids: list[str] = [str(x) for x in manifest["track_ids"]]
-    n_catalog = len(track_ids)
-
-    item_idx_arr = np.load(Path(args.mega_shard_dir) / "item_idx.npy", mmap_mode="r")
-    unique_ids = np.unique(item_idx_arr).astype(np.int64)
-    n_mega = int(unique_ids.size)
-    print(f"[extract_731] catalog={n_catalog} mega_unique_items={n_mega}", flush=True)
-
-    stem_to_item: dict[str, int] = {}
-    item_to_slot = np.full((n_catalog,), -1, dtype=np.int32)
-    for slot, iid in enumerate(unique_ids.tolist()):
-        item_to_slot[iid] = slot
-        stem_to_item[track_ids[iid]] = iid
-    np.save(win_dir / "item_to_slot.npy", item_to_slot)
-
+    # Real mode: index full --lake-manifest (700k decoupled from 141k mega subset) OR legacy catalog+mega
     max_windows = max(1, int(getattr(args, "max_windows", DEFAULT_MAX_WINDOWS)))
     max_decode_s_raw = float(getattr(args, "max_decode_s", 0.0))
     max_decode_s: float | None = max_decode_s_raw if max_decode_s_raw > 0.0 else None
     stream_batch = max(1, int(getattr(args, "stream_batch_size", 32)))
+    window_storage_mode = str(getattr(args, "window_storage_mode", DEFAULT_WINDOW_STORAGE_MODE))
+    max_window_store_gb = float(getattr(args, "max_window_store_gb", DEFAULT_MAX_WINDOW_STORE_GB))
+    shard_tracks = max(1, int(getattr(args, "shard_tracks", DEFAULT_SHARD_TRACKS)))
+    tar_source = str(getattr(args, "tar_source", "auto"))
+    local_tar_root_raw = str(getattr(args, "local_tar_root", "") or "").strip()
+    local_tar_root = Path(local_tar_root_raw).resolve() if local_tar_root_raw else None
 
-    # Preallocate memmaps
-    wf_mm = np.lib.format.open_memmap(win_dir / "window_feats.npy", mode="w+", dtype=np.float16, shape=(n_mega, max_windows, 240, 1440))
-    wa_mm = np.lib.format.open_memmap(win_dir / "window_aux.npy", mode="w+", dtype=np.float16, shape=(n_mega, max_windows, 1440, 4))
-    wm_mm = np.lib.format.open_memmap(win_dir / "window_mask.npy", mode="w+", dtype=bool, shape=(n_mega, max_windows))
-    asp_mm = np.lib.format.open_memmap(asp_dir / "aspects.npy", mode="w+", dtype=np.float16, shape=(n_catalog, 8, encoder.cfg.d_aspect))
-    arc_mm = np.lib.format.open_memmap(asp_dir / "arc_tokens.npy", mode="w+", dtype=np.float16, shape=(n_catalog, 4, encoder.cfg.d_aspect))
-    dyn_mm = np.lib.format.open_memmap(asp_dir / "dynamics_16.npy", mode="w+", dtype=np.float16, shape=(n_catalog, 16))
+    lake_manifest = str(getattr(args, "lake_manifest", "") or "").strip()
+    lake_tracks: list[dict[str, Any]] = []
+    index_mode = "legacy_catalog_mega"
+
+    if lake_manifest:
+        lm_doc = json.loads(Path(lake_manifest).read_text(encoding="utf-8"))
+        lm_rep = lm_doc.get("report") or {}
+        if lm_rep.get("zero_overlap_verified") is False:
+            raise RuntimeError(f"FAIL-CLOSED: lake manifest {lake_manifest} has zero_overlap_verified=False")
+        lake_tracks = list(lm_doc.get("tracks") or [])
+        if not lake_tracks:
+            raise RuntimeError(f"FAIL-CLOSED: lake manifest {lake_manifest} has 0 tracks")
+        index_mode = "lake_manifest_full"
+        n_slots = len(lake_tracks)
+        n_aspects_rows = n_slots
+        stem_to_slot: dict[str, int] = {}
+        member_to_slot: dict[str, int] = {}
+        for slot, trk in enumerate(lake_tracks):
+            st = str(trk["stem"])
+            stem_to_slot[st] = slot
+            am = str(trk.get("archive_member") or "")
+            if am:
+                member_to_slot[am] = slot
+
+        # Also emit catalog->lake `item_to_slot.npy` when catalog manifest is present (for Stage-3 compatibility)
+        cat_man_p = Path(args.catalog_manifest) if getattr(args, "catalog_manifest", "") else None
+        if cat_man_p is not None and cat_man_p.is_file():
+            cat_doc = json.loads(cat_man_p.read_text(encoding="utf-8"))
+            cat_tids = [str(x) for x in cat_doc.get("track_ids", [])]
+            n_catalog = len(cat_tids)
+            item_to_slot = np.full((n_catalog,), -1, dtype=np.int32)
+            for cid, tid in enumerate(cat_tids):
+                sl = stem_to_slot.get(tid)
+                if sl is not None:
+                    item_to_slot[cid] = sl
+            np.save(win_dir / "item_to_slot.npy", item_to_slot)
+        else:
+            n_catalog = n_slots
+
+        tar_files = list(dict.fromkeys(str(trk["tar_path"]) for trk in lake_tracks if trk.get("tar_path")))
+        if not tar_files:
+            tar_files = [str(t["tar_path"]) for t in lm_doc.get("tars", [])]
+        slot_to_aspect_row = np.arange(n_slots, dtype=np.int64)
+        print(
+            f"[extract_731] index_mode=lake_manifest_full lake_tracks={n_slots:,} tars={len(tar_files):,} "
+            f"window_storage_mode={window_storage_mode}",
+            flush=True,
+        )
+    else:
+        manifest = json.loads(Path(args.catalog_manifest).read_text(encoding="utf-8"))
+        track_ids: list[str] = [str(x) for x in manifest["track_ids"]]
+        n_catalog = len(track_ids)
+
+        item_idx_arr = np.load(Path(args.mega_shard_dir) / "item_idx.npy", mmap_mode="r")
+        unique_ids = np.unique(item_idx_arr).astype(np.int64)
+        n_slots = int(unique_ids.size)
+        n_aspects_rows = n_catalog
+        print(
+            f"[extract_731] index_mode=legacy_catalog_mega catalog={n_catalog} mega_unique_items={n_slots} "
+            f"window_storage_mode={window_storage_mode}",
+            flush=True,
+        )
+        stem_to_slot = {}
+        member_to_slot = {}
+        item_to_slot = np.full((n_catalog,), -1, dtype=np.int32)
+        for slot, iid in enumerate(unique_ids.tolist()):
+            item_to_slot[iid] = slot
+            stem_to_slot[track_ids[iid]] = slot
+        np.save(win_dir / "item_to_slot.npy", item_to_slot)
+        slot_to_aspect_row = unique_ids
+
+        if tar_source == "local":
+            if local_tar_root is None:
+                raise RuntimeError("FAIL-CLOSED: --tar-source=local requires --local-tar-root or --lake-manifest")
+            tar_files = sorted(str(p.relative_to(local_tar_root)) for p in local_tar_root.rglob("*.tar"))
+        else:
+            from huggingface_hub import HfApi
+
+            api = HfApi()
+            all_files = api.list_repo_files(args.hf_repo, repo_type="dataset")
+            tar_files = sorted(
+                f for f in all_files if f.endswith(".tar") and any(f.startswith(p + "/") for p in TAR_PREFIXES)
+            )
+
+    # Hard fail-closed disk-budget gate BEFORE allocating any window arrays (kills 784 GB / 3.87 TB blowup!)
+    footprint = estimate_store_footprint_bytes(
+        n_slots,
+        max_windows=max_windows,
+        d_aspect=encoder.cfg.d_aspect,
+        window_storage_mode=window_storage_mode,
+    )
+    print(f"[extract_731] projected_footprint={json.dumps(footprint)}", flush=True)
+    if footprint["windows_total_gb"] > max_window_store_gb:
+        raise RuntimeError(
+            f"FAIL-CLOSED: projected window store footprint {footprint['windows_total_gb']:.2f} GB "
+            f"({footprint['windows_bytes_per_track']:,} B/track x {n_slots:,} tracks; "
+            f"700k={footprint['projected_700k_windows_gb']:.1f} GB) exceeds --max-window-store-gb={max_window_store_gb:.1f} GB! "
+            f"Use --window-storage-mode on_the_fly (4.43 GB at 700k) or sharded_u8 on a bounded subset."
+        )
+
+    # Allocate compact v3_aspects/ memmaps (6,176 B/track = 4.32 GB at 700k)
+    asp_mm = np.lib.format.open_memmap(asp_dir / "aspects.npy", mode="w+", dtype=np.float16, shape=(n_aspects_rows, 8, encoder.cfg.d_aspect))
+    arc_mm = np.lib.format.open_memmap(asp_dir / "arc_tokens.npy", mode="w+", dtype=np.float16, shape=(n_aspects_rows, 4, encoder.cfg.d_aspect))
+    dyn_mm = np.lib.format.open_memmap(asp_dir / "dynamics_16.npy", mode="w+", dtype=np.float16, shape=(n_aspects_rows, 16))
     asp_mm[:] = 0
     arc_mm[:] = 0
     dyn_mm[:] = 0
 
-    lake_manifest = getattr(args, "lake_manifest", "")
-    if lake_manifest:
-        lm_doc = json.loads(Path(lake_manifest).read_text(encoding="utf-8"))
-        tar_files = [str(t["tar_path"]) for t in lm_doc.get("tars", [])]
-    else:
-        from huggingface_hub import HfApi
+    # Allocate window store according to `window_storage_mode`
+    wf_mm = wa_mm = None
+    wm_mm = np.lib.format.open_memmap(win_dir / "window_mask.npy", mode="w+", dtype=bool, shape=(n_slots, max_windows))
+    wm_mm[:] = False
+    sharded_mms: dict[int, dict[str, Any]] = {}
+    otf_entries: list[dict[str, Any]] = [
+        {
+            "slot": s,
+            "stem": str(lake_tracks[s]["stem"]) if lake_tracks else "",
+            "tar_path": str(lake_tracks[s].get("tar_path", "")) if lake_tracks else "",
+            "archive_member": str(lake_tracks[s].get("archive_member", "")) if lake_tracks else "",
+            "source_prefix": str(lake_tracks[s].get("source_prefix", "")) if lake_tracks else "",
+        }
+        for s in range(n_slots)
+    ]
 
-        api = HfApi()
-        all_files = api.list_repo_files(args.hf_repo, repo_type="dataset")
-        tar_files = sorted(
-            f for f in all_files if f.endswith(".tar") and any(f.startswith(p + "/") for p in TAR_PREFIXES)
-        )
-    from huggingface_hub import hf_hub_download
+    if window_storage_mode == "memmap_fp16":
+        wf_mm = np.lib.format.open_memmap(win_dir / "window_feats.npy", mode="w+", dtype=np.float16, shape=(n_slots, max_windows, WINDOW_FEATS_H, WINDOW_FEATS_T))
+        wa_mm = np.lib.format.open_memmap(win_dir / "window_aux.npy", mode="w+", dtype=np.float16, shape=(n_slots, max_windows, WINDOW_FEATS_T, WINDOW_AUX_C))
+    elif window_storage_mode == "sharded_u8":
+        (win_dir / "shards").mkdir(parents=True, exist_ok=True)
+
+    def _get_u8_shard(shard_id: int) -> dict[str, Any]:
+        if shard_id not in sharded_mms:
+            s_start = shard_id * shard_tracks
+            s_len = min(shard_tracks, n_slots - s_start)
+            sdir = win_dir / "shards" / f"shard_{shard_id:05d}"
+            sdir.mkdir(parents=True, exist_ok=True)
+            sharded_mms[shard_id] = {
+                "wf_u8": np.lib.format.open_memmap(sdir / "window_feats_u8.npy", mode="w+", dtype=np.uint8, shape=(s_len, max_windows, WINDOW_FEATS_H, WINDOW_FEATS_T)),
+                "wf_lo": np.lib.format.open_memmap(sdir / "window_feats_lo.npy", mode="w+", dtype=np.float16, shape=(s_len, max_windows)),
+                "wf_sc": np.lib.format.open_memmap(sdir / "window_feats_scale.npy", mode="w+", dtype=np.float16, shape=(s_len, max_windows)),
+                "wa": np.lib.format.open_memmap(sdir / "window_aux.npy", mode="w+", dtype=np.float16, shape=(s_len, max_windows, WINDOW_FEATS_T, WINDOW_AUX_C)),
+                "wm": np.lib.format.open_memmap(sdir / "window_mask.npy", mode="w+", dtype=bool, shape=(s_len, max_windows)),
+            }
+            sharded_mms[shard_id]["wm"][:] = False
+        return sharded_mms[shard_id]
+
     if args.max_tars > 0:
         tar_files = tar_files[: int(args.max_tars)]
-    print(f"[extract_731] streaming {len(tar_files)} HF audio tars from {args.hf_repo} (max_windows={max_windows}, max_decode_s={max_decode_s})", flush=True)
+    print(
+        f"[extract_731] streaming {len(tar_files)} audio tars (tar_source={tar_source}, "
+        f"max_windows={max_windows}, max_decode_s={max_decode_s})",
+        flush=True,
+    )
 
     bsz = max(1, int(args.batch_size))
-    # Static-shape host buffers for zero-recompilation XLA forward
-    wf_buf = np.zeros((bsz, max_windows, 240, 1440), dtype=np.float32)
-    wa_buf = np.zeros((bsz, max_windows, 1440, 4), dtype=np.float32)
+    wf_buf = np.zeros((bsz, max_windows, WINDOW_FEATS_H, WINDOW_FEATS_T), dtype=np.float32)
+    wa_buf = np.zeros((bsz, max_windows, WINDOW_FEATS_T, WINDOW_AUX_C), dtype=np.float32)
     wm_buf = np.zeros((bsz, max_windows), dtype=bool)
-    pending_iids: list[int] = []
-    seen_slots = np.zeros((n_mega,), dtype=bool)
+    pending_slots: list[int] = []
+    seen_slots = np.zeros((n_slots,), dtype=bool)
     nonfinite_count = 0
     decode_errors = 0
     t_last_log = time.monotonic()
 
     def flush_batch() -> None:
         nonlocal nonfinite_count
-        n = len(pending_iids)
+        n = len(pending_slots)
         if n == 0:
             return
         if n < bsz:
@@ -385,32 +778,61 @@ def run_extraction(args: argparse.Namespace) -> dict[str, Any]:
         arc_np = out["arc_tokens"][:n].float().cpu().numpy()
         dyn_np = out["dynamics_16"][:n].float().cpu().numpy()
         try:
-            wf_f16 = safe_cast_fp16(wf_buf[:n], label=f"window_feats@{pending_iids[0]}")
-            wa_f16 = safe_cast_fp16(wa_buf[:n], label=f"window_aux@{pending_iids[0]}")
-            asp_f16 = safe_cast_fp16(asp_np, label=f"aspects@{pending_iids[0]}")
-            arc_f16 = safe_cast_fp16(arc_np, label=f"arc_tokens@{pending_iids[0]}")
-            dyn_f16 = safe_cast_fp16(dyn_np, label=f"dynamics_16@{pending_iids[0]}")
+            asp_f16 = safe_cast_fp16(asp_np, label=f"aspects@{pending_slots[0]}")
+            arc_f16 = safe_cast_fp16(arc_np, label=f"arc_tokens@{pending_slots[0]}")
+            dyn_f16 = safe_cast_fp16(dyn_np, label=f"dynamics_16@{pending_slots[0]}")
+            if window_storage_mode == "memmap_fp16":
+                wf_f16 = safe_cast_fp16(wf_buf[:n], label=f"window_feats@{pending_slots[0]}")
+                wa_f16 = safe_cast_fp16(wa_buf[:n], label=f"window_aux@{pending_slots[0]}")
+            elif window_storage_mode == "sharded_u8":
+                wf_u8, wf_lo, wf_sc = quantize_windows_u8(wf_buf[:n])
+                wa_f16 = safe_cast_fp16(wa_buf[:n], label=f"window_aux@{pending_slots[0]}")
         except RuntimeError:
             nonfinite_count += 1
             raise
 
-        for idx, iid in enumerate(pending_iids):
-            slot = int(item_to_slot[iid])
-            wf_mm[slot] = wf_f16[idx]
-            wa_mm[slot] = wa_f16[idx]
+        for idx, slot in enumerate(pending_slots):
+            arow = int(slot_to_aspect_row[slot])
             wm_mm[slot] = wm_buf[idx]
-            asp_mm[iid] = asp_f16[idx]
-            arc_mm[iid] = arc_f16[idx]
-            dyn_mm[iid] = dyn_f16[idx]
+            if window_storage_mode == "memmap_fp16":
+                assert wf_mm is not None and wa_mm is not None
+                wf_mm[slot] = wf_f16[idx]
+                wa_mm[slot] = wa_f16[idx]
+            elif window_storage_mode == "sharded_u8":
+                sid = slot // shard_tracks
+                off = slot % shard_tracks
+                sh = _get_u8_shard(sid)
+                sh["wf_u8"][off] = wf_u8[idx]
+                sh["wf_lo"][off] = wf_lo[idx]
+                sh["wf_sc"][off] = wf_sc[idx]
+                sh["wa"][off] = wa_f16[idx]
+                sh["wm"][off] = wm_buf[idx]
+            asp_mm[arow] = asp_f16[idx]
+            arc_mm[arow] = arc_f16[idx]
+            dyn_mm[arow] = dyn_f16[idx]
             seen_slots[slot] = True
-        pending_iids.clear()
+        pending_slots.clear()
 
     tmp_tar_dir = out_root / "_tmp_tars"
     tmp_tar_dir.mkdir(parents=True, exist_ok=True)
     decode_pool = ThreadPoolExecutor(max_workers=max(2, int(args.decode_workers)))
     dl_pool = ThreadPoolExecutor(max_workers=2)
 
-    def _dl_one(rel: str) -> Path:
+    def _resolve_or_download_tar(rel: str) -> tuple[Path, bool]:
+        """Return `(local_tar_path, is_temporary_download)` supporting local/Drive tars without HF."""
+        p_direct = Path(rel)
+        if p_direct.is_file():
+            return p_direct, False
+        if local_tar_root is not None:
+            p_local = local_tar_root / rel
+            if p_local.is_file():
+                return p_local, False
+        if tar_source == "local":
+            raise FileNotFoundError(
+                f"FAIL-CLOSED: local tar not found: {rel!r} (local_tar_root={local_tar_root})"
+            )
+        from huggingface_hub import hf_hub_download
+
         local = hf_hub_download(
             args.hf_repo,
             rel,
@@ -418,15 +840,14 @@ def run_extraction(args: argparse.Namespace) -> dict[str, Any]:
             local_dir=str(tmp_tar_dir),
             local_dir_use_symlinks=False,
         )
-        return Path(local)
+        return Path(local), True
 
-    # Prefetch next tar while processing current tar
-    next_fut = dl_pool.submit(_dl_one, tar_files[0]) if tar_files else None
+    next_fut = dl_pool.submit(_resolve_or_download_tar, tar_files[0]) if tar_files else None
     try:
         for ti, rel in enumerate(tar_files):
             assert next_fut is not None
-            tar_path = next_fut.result()
-            next_fut = dl_pool.submit(_dl_one, tar_files[ti + 1]) if (ti + 1) < len(tar_files) else None
+            tar_path, is_temp_tar = next_fut.result()
+            next_fut = dl_pool.submit(_resolve_or_download_tar, tar_files[ti + 1]) if (ti + 1) < len(tar_files) else None
 
             def _decode_one(kv: tuple[int, bytes]) -> tuple[int, tuple[np.ndarray, np.ndarray] | None]:
                 try:
@@ -440,44 +861,45 @@ def run_extraction(args: argparse.Namespace) -> dict[str, Any]:
                     return
                 decoded_all = list(decode_pool.map(_decode_one, batch_items))
                 decoded = []
-                for iid_d, sl_d in decoded_all:
+                for slot_d, sl_d in decoded_all:
                     if sl_d is None or not bool(sl_d[1].any()):
                         decode_errors += 1
                         continue
-                    decoded.append((iid_d, sl_d))
+                    decoded.append((slot_d, sl_d))
                 if not decoded:
                     return
                 wav_t = torch.from_numpy(np.concatenate([c[1][0] for c in decoded], axis=0))
                 with torch.no_grad():
                     f_t, a_t = frontend(wav_t)
-                f_np = f_t.reshape(len(decoded), max_windows, 240, 1440).numpy()
-                a_np = a_t.reshape(len(decoded), max_windows, 1440, 4).numpy()
-                for j, (iid, (_w, wm)) in enumerate(decoded):
-                    pos = len(pending_iids)
+                f_np = f_t.reshape(len(decoded), max_windows, WINDOW_FEATS_H, WINDOW_FEATS_T).numpy()
+                a_np = a_t.reshape(len(decoded), max_windows, WINDOW_FEATS_T, WINDOW_AUX_C).numpy()
+                for j, (slot, (_w, wm)) in enumerate(decoded):
+                    pos = len(pending_slots)
                     wf_buf[pos] = f_np[j]
                     wa_buf[pos] = a_np[j]
                     wm_buf[pos] = wm
-                    pending_iids.append(iid)
-                    if len(pending_iids) == bsz:
+                    pending_slots.append(slot)
+                    if len(pending_slots) == bsz:
                         flush_batch()
 
-            # Stream tar members in bounded batches so host RAM never holds an entire tar + decoded audio.
             raw_batch: list[tuple[int, bytes]] = []
             with tarfile.open(tar_path, "r") as tf:
                 for mem in tf:
                     if not mem.isfile():
                         continue
-                    stem = Path(mem.name).stem
-                    iid = stem_to_item.get(stem)
-                    if iid is None:
-                        continue
-                    slot = int(item_to_slot[iid])
-                    if seen_slots[slot]:
+                    slot = member_to_slot.get(mem.name)
+                    if slot is None:
+                        slot = stem_to_slot.get(Path(mem.name).stem)
+                    if slot is None or seen_slots[slot]:
                         continue
                     fh = tf.extractfile(mem)
                     if fh is None:
                         continue
-                    raw_batch.append((iid, fh.read()))
+                    if not otf_entries[slot]["tar_path"]:
+                        otf_entries[slot]["tar_path"] = str(tar_path)
+                    if not otf_entries[slot]["archive_member"]:
+                        otf_entries[slot]["archive_member"] = mem.name
+                    raw_batch.append((slot, fh.read()))
                     if len(raw_batch) >= stream_batch:
                         _process_stream_batch(raw_batch)
                         raw_batch.clear()
@@ -485,19 +907,20 @@ def run_extraction(args: argparse.Namespace) -> dict[str, Any]:
                 _process_stream_batch(raw_batch)
                 raw_batch.clear()
 
-            # Delete tar immediately after streaming all matching members
-            try:
-                tar_path.unlink(missing_ok=True)
-            except OSError:
-                pass
+            # ONLY delete temporary HF-downloaded tars; never delete user local/Drive source tars!
+            if is_temp_tar:
+                try:
+                    tar_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
             now = time.monotonic()
             done_n = int(seen_slots.sum())
             if (now - t_last_log) >= 30.0 or (ti + 1) == len(tar_files):
                 elapsed = max(1e-3, now - t0)
                 print(
-                    f"[extract_731] tar {ti + 1}/{len(tar_files)} done={done_n}/{n_mega} "
-                    f"({100.0 * done_n / max(1, n_mega):.1f}%) rate={done_n / elapsed:.1f} trk/s elapsed={elapsed:.1f}s",
+                    f"[extract_731] tar {ti + 1}/{len(tar_files)} done={done_n}/{n_slots} "
+                    f"({100.0 * done_n / max(1, n_slots):.1f}%) rate={done_n / elapsed:.1f} trk/s elapsed={elapsed:.1f}s",
                     flush=True,
                 )
                 t_last_log = now
@@ -507,28 +930,61 @@ def run_extraction(args: argparse.Namespace) -> dict[str, Any]:
         decode_pool.shutdown(wait=False)
         dl_pool.shutdown(wait=False)
 
-    for mm in (wf_mm, wa_mm, wm_mm, asp_mm, arc_mm, dyn_mm):
+    for mm in (wm_mm, asp_mm, arc_mm, dyn_mm):
         mm.flush()
+    if wf_mm is not None:
+        wf_mm.flush()
+    if wa_mm is not None:
+        wa_mm.flush()
+    for sh in sharded_mms.values():
+        for arr in sh.values():
+            arr.flush()
+
+    window_store_meta = {
+        "schema_version": "eigenrhythm_v3_window_store_v2",
+        "index_mode": index_mode,
+        "window_storage_mode": window_storage_mode,
+        "n_slots": n_slots,
+        "n_catalog": n_catalog,
+        "max_windows": max_windows,
+        "shard_tracks": shard_tracks,
+        "n_shards": len(sharded_mms),
+        "footprint": footprint,
+    }
+    (win_dir / "window_store_meta.json").write_text(json.dumps(window_store_meta, indent=2), encoding="utf-8")
+    if window_storage_mode == "on_the_fly":
+        (win_dir / "window_index.json").write_text(
+            json.dumps({"n_entries": len(otf_entries), "entries": otf_entries}, indent=2),
+            encoding="utf-8",
+        )
+    if lake_tracks:
+        (out_root / "lake_stems.json").write_text(
+            json.dumps({"n_tracks": len(lake_tracks), "stems": [str(t["stem"]) for t in lake_tracks]}, indent=2),
+            encoding="utf-8",
+        )
 
     covered = int(seen_slots.sum())
-    # Verify finite & nonzero on covered items
-    cov_ids = unique_ids[seen_slots]
-    asp_norms = np.linalg.norm(asp_mm[cov_ids].astype(np.float32), axis=-1) if cov_ids.size else np.zeros((0, 8))
+    cov_arows = slot_to_aspect_row[seen_slots]
+    asp_norms = np.linalg.norm(asp_mm[cov_arows].astype(np.float32), axis=-1) if cov_arows.size else np.zeros((0, 8))
     summary = {
         "status": "completed",
+        "index_mode": index_mode,
+        "window_storage_mode": window_storage_mode,
         "v3_init_ckpt": str(v3_init_path),
         "v3_init_sha256": sha256_file(v3_init_path),
         "win_dir": str(win_dir),
         "asp_dir": str(asp_dir),
         "n_catalog": n_catalog,
-        "n_mega": n_mega,
+        "n_mega": n_slots,
+        "n_slots": n_slots,
         "covered": covered,
-        "coverage_pct": round(100.0 * covered / max(1, n_mega), 4),
+        "coverage_pct": round(100.0 * covered / max(1, n_slots), 4),
         "nonfinite_batches": nonfinite_count,
         "decode_errors": decode_errors,
         "max_windows": max_windows,
         "max_decode_s": max_decode_s,
         "stream_batch_size": stream_batch,
+        "footprint": footprint,
         "step0_taste_direct_cos": round(step0_td_cos, 6),
         "aspect_norm_min": float(asp_norms.min()) if asp_norms.size else 0.0,
         "aspect_norm_mean": float(asp_norms.mean()) if asp_norms.size else 0.0,
@@ -536,19 +992,29 @@ def run_extraction(args: argparse.Namespace) -> dict[str, Any]:
     }
     (out_root / "extract_731_summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
     print(json.dumps(summary, indent=2), flush=True)
-    if args.max_tars <= 0 and covered < n_mega:
-        raise RuntimeError(f"Incomplete coverage: {covered}/{n_mega}")
+    if args.max_tars <= 0 and covered < n_slots:
+        raise RuntimeError(f"Incomplete coverage: {covered}/{n_slots}")
     return summary
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Extract #731 V3 aspects + compact windows on V6E1 TPU")
     ap.add_argument("--ckpt-622b", type=str, default="encoder_622b_best.pt")
     ap.add_argument("--catalog-manifest", type=str, default="embeddings_622b/manifest.json")
     ap.add_argument("--mega-shard-dir", type=str, default="wave0_mega_shards")
     ap.add_argument("--out-dir", type=str, default="v3_stores")
     ap.add_argument("--hf-repo", type=str, default=HF_REPO)
-    ap.add_argument("--lake-manifest", type=str, default="", help="Optional JSON manifest from build_700k_lake_manifest.py")
+    ap.add_argument("--lake-manifest", type=str, default="", help="JSON manifest from build_700k_lake_manifest.py (decouples from 141k mega cap)")
+    ap.add_argument("--local-tar-root", type=str, default="", help="Optional local/Drive root dir for streaming tars without HF")
+    ap.add_argument("--tar-source", choices=("auto", "local", "hf"), default="auto")
+    ap.add_argument(
+        "--window-storage-mode",
+        choices=WINDOW_STORAGE_MODES,
+        default=DEFAULT_WINDOW_STORAGE_MODE,
+        help="on_the_fly (4.43 GB @ 700k), sharded_u8 (compact uint8 shards), or memmap_fp16 (guarded by --max-window-store-gb)",
+    )
+    ap.add_argument("--max-window-store-gb", type=float, default=DEFAULT_MAX_WINDOW_STORE_GB, help="Fail-closed disk ceiling for window cache")
+    ap.add_argument("--shard-tracks", type=int, default=DEFAULT_SHARD_TRACKS, help="Tracks per shard in sharded_u8 mode")
     ap.add_argument("--max-windows", type=int, default=DEFAULT_MAX_WINDOWS, help="Number of 15s windows per full-length track")
     ap.add_argument("--max-decode-s", type=float, default=0.0, help="Optional max decode seconds (0 = full-length, no cap)")
     ap.add_argument("--stream-batch-size", type=int, default=32, help="Bounded tar-member streaming batch size")
@@ -560,7 +1026,7 @@ def main() -> int:
     ap.add_argument("--max-tars", type=int, default=0)
     ap.add_argument("--synthetic-smoke", action="store_true")
     ap.add_argument("--seed", type=int, default=42)
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
     run_extraction(args)
     return 0
 
