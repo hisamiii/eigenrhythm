@@ -49,6 +49,154 @@ def _inv_softplus(y: float) -> float:
     return math.log(math.expm1(max(float(y), 1e-4)))
 
 
+def _should_use_pcg_ridge(device: Any) -> bool:
+    """Return True on XLA/TPU or ROCm where `torch.linalg.cholesky` is missing or unstable."""
+    dev_type = str(getattr(device, "type", ""))
+    if dev_type in ("xla", "tpu"):
+        return True
+    if dev_type == "cuda" and getattr(torch.version, "hip", None) is not None:
+        return True
+    return False
+
+
+def _pcg_spd_solve(
+    A_r: torch.Tensor,
+    rhs_r: torch.Tensor,
+    *,
+    max_iter: int = 64,
+    tol_sq: float = 1e-12,
+    max_rel_res_sq: float = 1e-6,
+    allow_cholesky_fallback: bool = False,
+) -> torch.Tensor:
+    """Masked Jacobi-PCG solver for batched SPD systems `A_r @ x = rhs_r` with fail-closed residual check."""
+    A_f = A_r.float()
+    b_f = rhs_r.float()
+    diag_inv = 1.0 / torch.diagonal(A_f, dim1=-2, dim2=-1).unsqueeze(-1).clamp_min(1e-6)
+    x_cg = b_f * diag_inv
+    r_cg = b_f - torch.matmul(A_f, x_cg)
+    z_cg = r_cg * diag_inv
+    p_cg = z_cg
+    rz_cg = (r_cg * z_cg).sum(dim=-2, keepdim=True)
+    rhs_norm_sq = (b_f * b_f).sum(dim=-2, keepdim=True).clamp_min(1e-12)
+    stop_tol_sq = float(tol_sq) * rhs_norm_sq
+
+    for _ in range(int(max_iter)):
+        r_norm_sq = (r_cg * r_cg).sum(dim=-2, keepdim=True)
+        active = (r_norm_sq > stop_tol_sq) & (rz_cg > 1e-24)
+        Ap_cg = torch.matmul(A_f, p_cg)
+        pAp_cg = (p_cg * Ap_cg).sum(dim=-2, keepdim=True)
+        step_ok = active & (pAp_cg > 1e-24) & torch.isfinite(pAp_cg)
+        alpha_cg = torch.where(step_ok, rz_cg / pAp_cg.clamp_min(1e-24), torch.zeros_like(rz_cg))
+        x_cg = x_cg + alpha_cg * p_cg
+        r_cg = r_cg - alpha_cg * Ap_cg
+        z_cg = r_cg * diag_inv
+        rz_new = (r_cg * z_cg).sum(dim=-2, keepdim=True)
+        beta_cg = torch.where(
+            step_ok & (rz_cg > 1e-24),
+            rz_new / rz_cg.clamp_min(1e-24),
+            torch.zeros_like(rz_new),
+        )
+        p_cg = torch.where(step_ok, z_cg + beta_cg * p_cg, p_cg)
+        rz_cg = torch.where(step_ok, rz_new, rz_cg)
+
+    pcg_finite = torch.isfinite(x_cg).all(dim=-2, keepdim=True)
+    final_res_sq = (r_cg * r_cg).sum(dim=-2, keepdim=True)
+    rel_res_sq = final_res_sq / rhs_norm_sq
+    pcg_ok = pcg_finite & (rel_res_sq <= float(max_rel_res_sq))
+    if not bool(pcg_ok.all().item()):
+        if allow_cholesky_fallback:
+            L_r = torch.linalg.cholesky(A_f)
+            sol_fb = torch.cholesky_solve(b_f, L_r)
+            if not bool(torch.isfinite(sol_fb).all().item()):
+                raise RuntimeError("FAIL-CLOSED: Ridge Cholesky fallback produced non-finite solution")
+            return sol_fb
+        max_rel = float(rel_res_sq.max().clamp_min(0.0).sqrt().item()) if bool(torch.isfinite(rel_res_sq).all().item()) else float("inf")
+        raise RuntimeError(
+            f"FAIL-CLOSED: Ridge PCG failed to converge (finite={bool(pcg_finite.all().item())}, "
+            f"max_rel_res={max_rel:.3e}, max_allowed={math.sqrt(float(max_rel_res_sq)):.3e})"
+        )
+    return x_cg
+
+
+class _SPDRidgeSolveFunction(torch.autograd.Function):
+    """Implicitly differentiated SPD linear solve `A x = b` (O(1) backward memory, zero PCG unroll)."""
+
+    @staticmethod
+    def forward(  # type: ignore[override]
+        ctx: Any,
+        A_r: torch.Tensor,
+        rhs_r: torch.Tensor,
+        use_pcg: bool,
+        allow_cholesky_fallback: bool,
+        pcg_max_iter: int,
+        pcg_max_rel_res_sq: float,
+    ) -> torch.Tensor:
+        A_sym = 0.5 * (A_r.float() + A_r.float().transpose(-1, -2))
+        b_f = rhs_r.float()
+        if use_pcg:
+            sol = _pcg_spd_solve(
+                A_sym,
+                b_f,
+                max_iter=int(pcg_max_iter),
+                max_rel_res_sq=float(pcg_max_rel_res_sq),
+                allow_cholesky_fallback=bool(allow_cholesky_fallback),
+            )
+            ctx.save_for_backward(A_sym, sol)
+            ctx.use_pcg = True
+        else:
+            L_r = torch.linalg.cholesky(A_sym)
+            sol = torch.cholesky_solve(b_f, L_r)
+            ctx.save_for_backward(L_r, sol)
+            ctx.use_pcg = False
+        ctx.allow_cholesky_fallback = bool(allow_cholesky_fallback)
+        ctx.pcg_max_iter = int(pcg_max_iter)
+        ctx.pcg_max_rel_res_sq = float(pcg_max_rel_res_sq)
+        return sol
+
+    @staticmethod
+    def backward(ctx: Any, grad_sol: torch.Tensor) -> tuple[torch.Tensor | None, ...]:  # type: ignore[override]
+        g_f = grad_sol.float()
+        if ctx.use_pcg:
+            A_sym, sol = ctx.saved_tensors
+            v = _pcg_spd_solve(
+                A_sym,
+                g_f,
+                max_iter=ctx.pcg_max_iter,
+                max_rel_res_sq=ctx.pcg_max_rel_res_sq,
+                allow_cholesky_fallback=ctx.allow_cholesky_fallback,
+            )
+        else:
+            L_r, sol = ctx.saved_tensors
+            v = torch.cholesky_solve(g_f, L_r)
+        grad_A = -torch.matmul(v, sol.transpose(-1, -2))
+        grad_rhs = v
+        return grad_A, grad_rhs, None, None, None, None
+
+
+def solve_spd_ridge(
+    A_r: torch.Tensor,
+    rhs_r: torch.Tensor,
+    *,
+    device: Any | None = None,
+    force_pcg: bool = False,
+    pcg_max_iter: int = 64,
+    pcg_max_rel_res_sq: float = 1e-6,
+) -> torch.Tensor:
+    """Solve symmetric positive-definite ridge system `A_r @ x = rhs_r` with implicit differentiation."""
+    dev = A_r.device if device is None else device
+    use_pcg = bool(force_pcg) or _should_use_pcg_ridge(dev)
+    dev_type = str(getattr(dev, "type", ""))
+    allow_fallback = (not bool(force_pcg)) and (dev_type not in ("xla", "tpu"))
+    return _SPDRidgeSolveFunction.apply(
+        A_r.float(),
+        rhs_r.float(),
+        use_pcg,
+        allow_fallback,
+        int(pcg_max_iter),
+        float(pcg_max_rel_res_sq),
+    )
+
+
 def _mask_last_valid_position(values: torch.Tensor, valid_mask: torch.Tensor) -> torch.Tensor:
     """Zero out the final valid position `L_b - 1` per batch row (prevents unshifted `ts[t+1]` skip leakage)."""
     B, T = valid_mask.shape
@@ -913,11 +1061,21 @@ class AudioHSTUColBERT(nn.Module):
                 torch.full((c.n_aspects,), math.atanh(init_ratio), dtype=torch.float32)
             )
             if bool(c.in_context_ridge_enabled):
+                # Effective lambda = softplus(raw_ridge_lam) + 1.0 -> subtract 1.0 so nominal init=10.0 is exact 10.0.
                 self.raw_ridge_lam = nn.Parameter(
-                    torch.full((c.n_aspects,), _inv_softplus(float(c.in_context_ridge_lam)), dtype=torch.float32)
+                    torch.full(
+                        (c.n_aspects,),
+                        _inv_softplus(max(float(c.in_context_ridge_lam) - 1.0, 1e-4)),
+                        dtype=torch.float32,
+                    )
+                )
+                # A1 learned per-aspect positive diagonal metric inside Ridge Gram (init 0 => exact identity 1.0)
+                self.ridge_aspect_metric_log = nn.Parameter(
+                    torch.zeros((c.n_aspects, c.d_aspect), dtype=torch.float32)
                 )
             else:
                 self.raw_ridge_lam = None
+                self.ridge_aspect_metric_log = None
         else:
             self.anchor_q_norm = None
             self.anchor_k_norm = None
@@ -927,6 +1085,7 @@ class AudioHSTUColBERT(nn.Module):
             self.anchor_qk_k_norm = None
             self.pos_res_gate = None
             self.raw_ridge_lam = None
+            self.ridge_aspect_metric_log = None
 
         if c.scoring_mode == "hybrid_coupled":
             w_c = float(c.hybrid_centroid_weight_init)
@@ -1233,13 +1392,11 @@ class AudioHSTUColBERT(nn.Module):
             slow_anchor_aspects = None
         slow_slot_mask = slow_has_any.unsqueeze(1).expand(B, self.cfg.n_slow_prototypes)
 
-        # P0-6: Positive memory pool uses strictly positive (+1/+2) events (falling back to non-skip -> hm
-        # if a user has no +1/+2 events), preventing Tier -1 dual-routing!
+        # P0-6 & Killer #12: Positive memory pool uses strictly positive (+1/+2) events ONLY;
+        # never fall back to OAD (-1) or Skip (-2) events as positive prototypes!
         pos_hist_mask = hm & (tier >= ENGAGEMENT_TIER_EXPLORATORY)
-        non_skip_mask = hm & (tier > ENGAGEMENT_TIER_SKIP)
         has_pos = pos_hist_mask.any(dim=-1, keepdim=True)
-        has_non_skip = non_skip_mask.any(dim=-1, keepdim=True)
-        eff_hist_mask = torch.where(has_pos, pos_hist_mask, torch.where(has_non_skip, non_skip_mask, hm))
+        eff_hist_mask = pos_hist_mask
 
         mem_kv = torch.cat([hist_ctx, slow_tokens], dim=1)  # (B, L + K_long, D)
         mem_mask = torch.cat([eff_hist_mask, slow_slot_mask], dim=1)  # (B, L + K_long)
@@ -1318,60 +1475,25 @@ class AudioHSTUColBERT(nn.Module):
                             sm_w_eff = sm_w_f / n_sim.pow(dedup_a)
                         else:
                             sm_w_eff = sm_w_f
-                        # Exact differentiable primal per-aspect Ridge: (H^T diag(w) H + lam_a I)^{-1} H^T w
+                        # Exact differentiable primal per-aspect Ridge with A1 learned diagonal aspect metric:
+                        # s_a = exp(0.5 * clamp(log_m_a, -2, 2)), H_m = H * s_a,
+                        # (H_m^T diag(w) H_m + lam_a I)^{-1} H_m^T w, then map back by * s_a.
                         Da_r = int(self.cfg.d_aspect)
-                        Hw = sm_asp_f * sm_w_eff[:, :, None, None]
+                        if self.ridge_aspect_metric_log is not None:
+                            s_a = torch.exp(0.5 * self.ridge_aspect_metric_log.float().clamp(-2.0, 2.0)).view(
+                                1, 1, self.cfg.n_aspects, Da_r
+                            )
+                        else:
+                            s_a = sm_asp_f.new_ones((1, 1, self.cfg.n_aspects, Da_r))
+                        sm_asp_m = sm_asp_f * s_a
+                        Hw = sm_asp_m * sm_w_eff[:, :, None, None]
                         lam_a = (F.softplus(self.raw_ridge_lam.float()) + 1.0).view(1, self.cfg.n_aspects, 1, 1)
                         eye_r = torch.eye(Da_r, device=device, dtype=torch.float32).view(1, 1, Da_r, Da_r)
-                        A_raw = torch.einsum("blai,blaj->baij", Hw, sm_asp_f)
+                        A_raw = torch.einsum("blai,blaj->baij", Hw, sm_asp_m)
                         A_r = 0.5 * (A_raw + A_raw.transpose(-1, -2)) + lam_a * eye_r
                         rhs_r = Hw.sum(dim=1).unsqueeze(-1)
-                        if device.type == "tpu" or (
-                            device.type == "cuda" and getattr(torch.version, "hip", None) is not None
-                        ):
-                            # w2_audit_er_03: 32-step masked Jacobi-PCG with per-system convergence
-                            # freeze, NaN guard, and non-TPU exact Cholesky fallback on high residual.
-                            diag_inv = 1.0 / torch.diagonal(A_r, dim1=-2, dim2=-1).unsqueeze(-1).clamp_min(1e-6)
-                            x_init = rhs_r * diag_inv
-                            x_cg = x_init
-                            r_cg = rhs_r - torch.matmul(A_r, x_cg)
-                            z_cg = r_cg * diag_inv
-                            p_cg = z_cg
-                            rz_cg = (r_cg * z_cg).sum(dim=-2, keepdim=True)
-                            rhs_norm_sq = (rhs_r * rhs_r).sum(dim=-2, keepdim=True).clamp_min(1e-12)
-                            tol_sq = 1e-12 * rhs_norm_sq
-                            for _ in range(32):
-                                r_norm_sq = (r_cg * r_cg).sum(dim=-2, keepdim=True)
-                                active = (r_norm_sq > tol_sq) & (rz_cg > 1e-24)
-                                Ap_cg = torch.matmul(A_r, p_cg)
-                                pAp_cg = (p_cg * Ap_cg).sum(dim=-2, keepdim=True)
-                                step_ok = active & (pAp_cg > 1e-24) & torch.isfinite(pAp_cg)
-                                alpha_cg = torch.where(step_ok, rz_cg / pAp_cg.clamp_min(1e-24), torch.zeros_like(rz_cg))
-                                x_cg = x_cg + alpha_cg * p_cg
-                                r_cg = r_cg - alpha_cg * Ap_cg
-                                z_cg = r_cg * diag_inv
-                                rz_new = (r_cg * z_cg).sum(dim=-2, keepdim=True)
-                                beta_cg = torch.where(
-                                    step_ok & (rz_cg > 1e-24),
-                                    rz_new / rz_cg.clamp_min(1e-24),
-                                    torch.zeros_like(rz_new),
-                                )
-                                p_cg = torch.where(step_ok, z_cg + beta_cg * p_cg, p_cg)
-                                rz_cg = torch.where(step_ok, rz_new, rz_cg)
-                            pcg_finite = torch.isfinite(x_cg).all(dim=-2, keepdim=True)
-                            rel_res_sq = (r_cg * r_cg).sum(dim=-2, keepdim=True) / rhs_norm_sq
-                            if device.type != "tpu" and (
-                                not bool(pcg_finite.all().item()) or float(rel_res_sq.max().item()) > 1e-8
-                            ):
-                                # Non-TPU (e.g. ROCm): fall back to exact Cholesky if PCG residual > 1e-4 or non-finite
-                                L_r = torch.linalg.cholesky(A_r)
-                                sol_r = torch.cholesky_solve(rhs_r, L_r).squeeze(-1)
-                            else:
-                                # TPU XLA-safe zero-host-sync NaN guard: fall back to Jacobi init per system
-                                sol_r = torch.where(pcg_finite, x_cg, x_init).squeeze(-1)
-                        else:
-                            L_r = torch.linalg.cholesky(A_r)
-                            sol_r = torch.cholesky_solve(rhs_r, L_r).squeeze(-1)
+                        sol_m = solve_spd_ridge(A_r, rhs_r, device=device).squeeze(-1)
+                        sol_r = sol_m * s_a.squeeze(1)
                         q_slow_base = _safe_l2_normalize(sol_r, dim=-1)
                 else:
                     sm_w_norm = sm_w / sm_w_sum.clamp_min(1e-6)
@@ -1438,6 +1560,7 @@ class AudioHSTUColBERT(nn.Module):
             "q_neg": q_neg,
             "w_neg": w_neg,
             "has_neg": has_neg,
+            "has_pos_history": (has_pos.squeeze(-1) | slow_has_any),
             "hist_ctx": hist_ctx,
             "slow_bank": slow_tokens,
         }

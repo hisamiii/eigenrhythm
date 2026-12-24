@@ -218,6 +218,9 @@ class AudioHSTULoss(nn.Module):
         )
 
         # 2. P1: Prototype load-balancing + off-diagonal diversity across K_u prototypes (replaces redundant ListNet!)
+        # Killer #12: condition all prototype/query/gate aux losses strictly on `row_has_pos` so rows with
+        # zero genuine positive targets contribute exact 0.0 loss and 0.0 gradient!
+        row_pos_f = row_has_pos.float()  # (B,)
         l_proto = zero
         if float(self.cfg.proto_balance_weight) > 0.0:
             # 2a. Prototype orthogonality / diversity across K_u prototypes per user & active aspect
@@ -228,9 +231,17 @@ class AudioHSTULoss(nn.Module):
                 gram_p = torch.einsum("bmad,bnad->bamn", qp, qp)  # (B, 8, K_u, K_u)
                 off_p = ~torch.eye(K_u, device=device, dtype=torch.bool)
                 div_per_ba = (gram_p.pow(2) * off_p.float()[None, None, :, :]).sum(dim=(-2, -1)) / float(K_u * (K_u - 1))
-                active_a = (qp.norm(dim=-1).mean(dim=(0, 1)) > 1e-4).float()  # (8,)
+                qp_pos_norm = (qp.norm(dim=-1) * row_pos_f[:, None, None]).sum(dim=(0, 1)) / (
+                    n_pos_rows.clamp_min(1.0) * float(K_u)
+                )
+                active_a = (qp_pos_norm > 1e-4).float()  # (8,)
                 n_act = active_a.sum().clamp_min(1.0)
-                l_div = (div_per_ba * active_a.unsqueeze(0)).sum(dim=-1).mean() / n_act
+                div_per_b = (div_per_ba * active_a.unsqueeze(0)).sum(dim=-1) / n_act
+                l_div = torch.where(
+                    n_pos_rows > 0.0,
+                    (div_per_b * row_pos_f).sum() / n_pos_rows.clamp_min(1.0),
+                    zero,
+                )
                 l_proto = l_proto + l_div
 
             # 2b. Soft prototype assignment load-balancing over positive candidates (Switch/MoE balance loss)
@@ -243,7 +254,7 @@ class AudioHSTULoss(nn.Module):
                 K_u = int(s_bck.shape[-1])
                 assign_p = torch.softmax(s_bck / max(float(self.cfg.proto_usage_temp), 1e-3), dim=-1)  # (B, C, K_u)
                 # Weight over positive candidates across the batch
-                pos_w_flat = pm.float() * row_has_pos.float().unsqueeze(-1)  # (B, C)
+                pos_w_flat = pm.float() * row_pos_f.unsqueeze(-1)  # (B, C)
                 n_pos_tot = pos_w_flat.sum()
                 bar_p = (assign_p * pos_w_flat.unsqueeze(-1)).sum(dim=(0, 1)) / n_pos_tot.clamp_min(1.0)  # (K_u,)
                 l_load = torch.where(
@@ -253,7 +264,7 @@ class AudioHSTULoss(nn.Module):
                 )
                 l_proto = l_proto + l_load
 
-        # 2c. #731 collapse fix: Cross-user q_pos batch-uniformity (prevents global hub query collapse!)
+        # 2c. #731 collapse fix: Cross-user q_pos batch-uniformity (conditioned on row_has_pos!)
         l_xuser = zero
         if float(self.cfg.xuser_unif_weight) > 0.0 and q_pos is not None and B > 1:
             qp_f = q_pos.float()  # (B, K_u, 8, Da)
@@ -261,13 +272,21 @@ class AudioHSTULoss(nn.Module):
             q_mean_norm = q_mean.norm(dim=-1, keepdim=True)
             q_bar = torch.where(q_mean_norm > 1e-6, q_mean / q_mean_norm.clamp_min(1e-6), torch.zeros_like(q_mean))
             gram_u = torch.einsum("bad,cad->abc", q_bar, q_bar)  # (8, B, B)
-            off_u = ~torch.eye(B, device=device, dtype=torch.bool)
-            # Penalize squared off-diagonal cosine across distinct users on active aspects
-            off_sq = (gram_u.pow(2) * off_u.float().unsqueeze(0)).sum(dim=(-2, -1)) / float(B * (B - 1))  # (8,)
-            active_a = (qp_f.norm(dim=-1).mean(dim=(0, 1)) > 1e-4).float()
-            l_xuser = (off_sq * active_a).sum() / active_a.sum().clamp_min(1.0)
+            off_u = (~torch.eye(B, device=device, dtype=torch.bool)) & row_has_pos.unsqueeze(1) & row_has_pos.unsqueeze(0)
+            n_pairs = off_u.float().sum()
+            # Penalize squared off-diagonal cosine across distinct positive-target users on active aspects
+            off_sq = (gram_u.pow(2) * off_u.float().unsqueeze(0)).sum(dim=(-2, -1)) / n_pairs.clamp_min(1.0)  # (8,)
+            qp_pos_norm = (qp_f.norm(dim=-1) * row_pos_f[:, None, None]).sum(dim=(0, 1)) / (
+                n_pos_rows.clamp_min(1.0) * float(max(1, int(qp_f.shape[1])))
+            )
+            active_a = (qp_pos_norm > 1e-4).float()
+            l_xuser = torch.where(
+                n_pairs > 0.0,
+                (off_sq * active_a).sum() / active_a.sum().clamp_min(1.0),
+                zero,
+            )
 
-        # 2d. #731 collapse fix: Aspect-gate g_u entropy / load-balance regularizer (prevents aspect death!)
+        # 2d. #731 collapse fix: Aspect-gate g_u entropy / load-balance regularizer (conditioned on row_has_pos!)
         l_gate = zero
         if float(self.cfg.gate_entropy_weight) > 0.0 and g_u is not None and B > 0:
             gf = g_u.float().clamp_min(0.0)  # (B, 8)
@@ -279,16 +298,17 @@ class AudioHSTULoss(nn.Module):
                 active_g = torch.cat([active_g[:7], q7_act.unsqueeze(0), active_g[8:]], dim=0)
             m_act = active_g.sum().clamp_min(1.0)
             max_ent = torch.log(m_act)
-            # Population-level balance (prevents killing any aspect globally while allowing per-user routing)
-            g_pop = gf.mean(dim=0)  # (8,)
+            # Population-level balance over positive-target rows only
+            g_pop = (gf * row_pos_f.unsqueeze(-1)).sum(dim=0) / n_pos_rows.clamp_min(1.0)  # (8,)
             h_pop = -(g_pop * torch.log(g_pop.clamp_min(1e-8)) * active_g).sum()
             kl_pop = (max_ent - h_pop).clamp_min(0.0)
-            # Gentle per-user entropy floor (prevents individual user single-aspect collapse)
-            h_user = -(gf * torch.log(gf.clamp_min(1e-8)) * active_g.unsqueeze(0)).sum(dim=-1).mean()
+            # Gentle per-user entropy floor over positive-target rows only
+            h_user_row = -(gf * torch.log(gf.clamp_min(1e-8)) * active_g.unsqueeze(0)).sum(dim=-1)
+            h_user = (h_user_row * row_pos_f).sum() / n_pos_rows.clamp_min(1.0)
             kl_user = (max_ent - h_user).clamp_min(0.0)
-            l_gate = 0.75 * kl_pop + 0.25 * kl_user
+            l_gate = torch.where(n_pos_rows > 0.0, 0.75 * kl_pop + 0.25 * kl_user, zero)
 
-        # 2e. Optional VICReg full-rank covariance/variance guard on user mean queries (prevents Wiener PR_Q collapse!)
+        # 2e. Optional VICReg full-rank covariance/variance guard on user mean queries (conditioned on row_has_pos!)
         l_q_vicreg = zero
         if float(self.cfg.q_vicreg_weight) > 0.0 and q_pos is not None and B > 2:
             qp_f = q_pos.float()
@@ -296,15 +316,23 @@ class AudioHSTULoss(nn.Module):
             q_n = q_mean.norm(dim=-1, keepdim=True)
             q_bar = torch.where(q_n > 1e-6, q_mean / q_n.clamp_min(1e-6), torch.zeros_like(q_mean))
             Da_q = int(q_bar.shape[-1])
-            q_c = q_bar - q_bar.mean(dim=0, keepdim=True)  # (B, 8, Da)
-            cov_q = torch.einsum("bai,baj->aij", q_c, q_c) / float(B - 1)  # (8, Da, Da)
+            q_mean_pos = (q_bar * row_pos_f[:, None, None]).sum(dim=0, keepdim=True) / n_pos_rows.clamp_min(1.0)
+            q_c = (q_bar - q_mean_pos) * row_pos_f[:, None, None]  # (B, 8, Da)
+            cov_q = torch.einsum("bai,baj->aij", q_c, q_c) / (n_pos_rows - 1.0).clamp_min(1.0)  # (8, Da, Da)
             off_d = (~torch.eye(Da_q, device=device, dtype=torch.bool)).float().unsqueeze(0)
             cov_pen = (cov_q.pow(2) * off_d).sum(dim=(-2, -1)) / float(Da_q)
-            std_q = torch.sqrt(q_c.pow(2).mean(dim=0).clamp_min(0.0) + 1e-6)  # (8, Da)
+            std_q = torch.sqrt((q_c.pow(2).sum(dim=0) / n_pos_rows.clamp_min(1.0)).clamp_min(0.0) + 1e-6)  # (8, Da)
             target_std = 1.0 / math.sqrt(float(Da_q))
             var_pen = F.relu(target_std - std_q).mean(dim=-1)
-            active_a = (qp_f.norm(dim=-1).mean(dim=(0, 1)) > 1e-4).float()
-            l_q_vicreg = ((cov_pen + var_pen) * active_a).sum() / active_a.sum().clamp_min(1.0)
+            qp_pos_norm = (qp_f.norm(dim=-1) * row_pos_f[:, None, None]).sum(dim=(0, 1)) / (
+                n_pos_rows.clamp_min(1.0) * float(max(1, int(qp_f.shape[1])))
+            )
+            active_a = (qp_pos_norm > 1e-4).float()
+            l_q_vicreg = torch.where(
+                n_pos_rows > 2.0,
+                ((cov_pen + var_pen) * active_a).sum() / active_a.sum().clamp_min(1.0),
+                zero,
+            )
 
         # 2f. Optional top-K unshifted hard-negative InfoNCE (sharpens top-20 NDCG@20 directly)
         l_hard_neg = zero

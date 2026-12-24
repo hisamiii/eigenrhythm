@@ -726,7 +726,7 @@ def test_i_harness_param_budget_p01_whitening_and_drive_v3(tmp_path: Path) -> No
     assert summary["drive_upload"]["uploaded"] is True
     assert summary["drive_upload"]["file_id"] == "file_123"
     methods = [m for m, _u in calls]
-    assert methods[:2] == ["GET", "POST"] and len(methods) >= 3 and all(m == "PUT" for m in methods[2:])
+    assert methods[:2] == ["GET", "POST"] and len(methods) >= 4 and methods[-1] == "GET" and all(m == "PUT" for m in methods[2:-1])
     assert all("googleapis.com" in u for _m, u in calls)
 
 
@@ -1104,6 +1104,7 @@ def test_gate_real_mega_shard_loader_and_zero_val_leak(tmp_path: Path) -> None:
         mega_shard_dir=real_shards,
         out_dir=tmp_path / "real_p1",
         device_spec="cpu",
+        allow_synthetic_smoke=True,
     )
     assert p1_sum["status"] == "completed"
     assert p1_sum["mode"] == "hstu_only"
@@ -1131,6 +1132,7 @@ def test_gate_real_mega_shard_loader_and_zero_val_leak(tmp_path: Path) -> None:
         mega_shard_dir=real_shards,
         out_dir=tmp_path / "real_p2",
         device_spec="cpu",
+        allow_synthetic_smoke=True,
     )
     assert p2_sum["status"] == "completed"
     assert p2_sum["mode"] == "joint_cotrain"
@@ -1673,7 +1675,7 @@ def _write_synthetic_mega_shard(shard_dir: Path, *, oad_value: int = 1) -> None:
     # Val users always have one_and_done_flag == 0 in real shards
     oad[int(user_ptr[6]) :] = 0
 
-    (shard_dir / "manifest.json").write_text('{"checks": {"final_test_touched": false}}', encoding="utf-8")
+    (shard_dir / "manifest.json").write_text('{"zero_overlap_verified": true, "checks": {"final_test_touched": false}}', encoding="utf-8")
     np.save(shard_dir / "user_ptr.npy", user_ptr)
     np.save(shard_dir / "user_split.npy", user_split)
     np.save(shard_dir / "item_idx.npy", item_idx)
@@ -1996,7 +1998,7 @@ def test_audit2_packed_window_cap_no_zero_track_and_bf16_pt_store(tmp_path: Path
         save_every=2,
         seed=922,
     )
-    sum_joint = t731.run_mega_training(cfg_joint, mega_shard_dir=shard_dir, out_dir=tmp_path / "joint_anc", device_spec="cpu")
+    sum_joint = t731.run_mega_training(cfg_joint, mega_shard_dir=shard_dir, out_dir=tmp_path / "joint_anc", device_spec="cpu", allow_synthetic_smoke=True)
     assert sum_joint["anchor_622b_active"] is True
     assert sum_joint["metrics"]["loss_anchor_622b"] > 0.0, (
         f"Expected live >0 loss_anchor_622b on step 2 after step 1 update, got {sum_joint['metrics']}"
@@ -2021,7 +2023,7 @@ def test_audit2_packed_window_cap_no_zero_track_and_bf16_pt_store(tmp_path: Path
         save_every=2,
         seed=923,
     )
-    sum_s1 = t731.run_mega_training(cfg_s1, mega_shard_dir=shard_dir, out_dir=tmp_path / "s1_out", device_spec="cpu")
+    sum_s1 = t731.run_mega_training(cfg_s1, mega_shard_dir=shard_dir, out_dir=tmp_path / "s1_out", device_spec="cpu", allow_synthetic_smoke=True)
     assert sum_s1["mode"] == "stage1_encoder" and sum_s1["status"] == "completed"
     assert sum_s1["anchor_622b_active"] is True
     assert sum_s1["fuse_export"] is None
@@ -2251,7 +2253,7 @@ def test_audit3_resume_and_phase1_to_phase2_w_item_fold_and_fail_closed_load(tmp
         save_every=2,
         seed=941,
     )
-    sum_r1 = t731.run_mega_training(cfg_r1, mega_shard_dir=shard_dir, out_dir=out_res, device_spec="cpu")
+    sum_r1 = t731.run_mega_training(cfg_r1, mega_shard_dir=shard_dir, out_dir=out_res, device_spec="cpu", allow_synthetic_smoke=True)
     ckpt_r1 = torch.load(sum_r1["checkpoint"], map_location="cpu", weights_only=False)
     for req_key in ("step", "encoder_state", "hstu_state", "ema_encoder_state", "moco_queue_state", "optimizer_state", "scheduler_state"):
         assert req_key in ckpt_r1, f"Missing {req_key!r} in saved checkpoint!"
@@ -2266,6 +2268,7 @@ def test_audit3_resume_and_phase1_to_phase2_w_item_fold_and_fail_closed_load(tmp
         out_dir=out_res,
         resume_path=sum_r1["checkpoint"],
         device_spec="cpu",
+        allow_synthetic_smoke=True,
     )
     assert sum_r2["start_step"] == 2 and sum_r2["steps"] == 4
     assert sum_r2["resumed_from"] == sum_r1["checkpoint"]
@@ -2343,6 +2346,7 @@ def test_audit3_resume_and_phase1_to_phase2_w_item_fold_and_fail_closed_load(tmp
         init_encoder_ckpt=p1_enc_ckpt,
         init_hstu_ckpt=p1_hstu_ckpt,
         device_spec="cpu",
+        allow_synthetic_smoke=True,
     )
     assert sum_p2["handoff_fuse_info"] is not None
     p2_ckpt = torch.load(sum_p2["checkpoint"], map_location="cpu", weights_only=False)
@@ -2557,7 +2561,7 @@ def test_trap3_no_fallback_positive_poison(tmp_path: Path) -> None:
 
     sdir = tmp_path / "trap3_shards"
     sdir.mkdir()
-    (sdir / "manifest.json").write_text(json.dumps({"checks": {"final_test_touched": False}}), encoding="utf-8")
+    (sdir / "manifest.json").write_text(json.dumps({"zero_overlap_verified": True, "checks": {"final_test_touched": False}}), encoding="utf-8")
     np.save(sdir / "user_ptr.npy", user_ptr)
     np.save(sdir / "user_split.npy", user_split)
     np.save(sdir / "item_idx.npy", items)
@@ -2582,7 +2586,7 @@ def test_trap3_no_fallback_positive_poison(tmp_path: Path) -> None:
     # 2. All-single-artist degenerate fixture: MUST fail closed (pos_valid all False), NEVER emit fake positive!
     sdir_deg = tmp_path / "trap3_deg"
     sdir_deg.mkdir()
-    (sdir_deg / "manifest.json").write_text(json.dumps({"checks": {"final_test_touched": False}}), encoding="utf-8")
+    (sdir_deg / "manifest.json").write_text(json.dumps({"zero_overlap_verified": True, "checks": {"final_test_touched": False}}), encoding="utf-8")
     np.save(sdir_deg / "user_ptr.npy", np.array([0, 6, 12], dtype=np.int64))
     np.save(sdir_deg / "user_split.npy", np.array([0, 0], dtype=np.int8))
     np.save(sdir_deg / "item_idx.npy", items[:12])
@@ -2767,7 +2771,7 @@ def test_731_mixture_logq_and_pmi_pop_prior(tmp_path: Path) -> None:
     np.save(d / "delta_prev_sec.npy", np.concatenate(dt_l))
     np.save(d / "session_boundary.npy", np.concatenate(sb_l))
     np.save(d / "completion.npy", np.concatenate(cp_l))
-    (d / "manifest.json").write_text(json.dumps({"checks": {"final_test_touched": False}}), encoding="utf-8")
+    (d / "manifest.json").write_text(json.dumps({"zero_overlap_verified": True, "checks": {"final_test_touched": False}}), encoding="utf-8")
 
     samp = t731.MegaTasteGraphSampler(d, batch_size=4, l_fast=16, l_slow=16, k_causal=4, n_shared_negs=32, seed=7)
     lq_mix = samp.lookup_log_q(samp._train_items, use_mixture=True)
@@ -2995,7 +2999,7 @@ def test_audit7_p0_1_phase1_zca_to_phase2_exact_handoff_and_fresh_moco(tmp_path:
         u_static=16, micro_bs=8, queue_size=8, steps=1, log_every=1, save_every=1, n_uniform_negs=4,
     )
     p2_res = t731.run_mega_training(
-        p2_cfg, mega_shard_dir=shard_dir, out_dir=p2_dir, init_hstu_ckpt=p1_tagged, device_spec="cpu",
+        p2_cfg, mega_shard_dir=shard_dir, out_dir=p2_dir, init_hstu_ckpt=p1_tagged, device_spec="cpu", allow_synthetic_smoke=True,
     )
     p2_ckpt = torch.load(p2_res["checkpoint"], map_location="cpu", weights_only=False)
     assert p2_res["handoff_fuse_info"]["fused_target"] == "aspect_zca_mat"
@@ -3276,7 +3280,7 @@ def test_audit7_p1_2_run_mega_training_restores_hstu_cfg_on_init_and_resume(tmp_
         u_static=32, micro_bs=8, queue_size=8, steps=1, log_every=1, save_every=1, n_uniform_negs=4,
         scoring_mode="coupled_maxsim", aspect_gate_floor=0.25, aspect_gate_temp=2.2,
     )
-    p1_res = t731.run_mega_training(p1_cfg, mega_shard_dir=shard_dir, out_dir=p1_dir, device_spec="cpu")
+    p1_res = t731.run_mega_training(p1_cfg, mega_shard_dir=shard_dir, out_dir=p1_dir, device_spec="cpu", allow_synthetic_smoke=True)
     p1_ckpt_p = Path(p1_res["checkpoint"])
 
     # Resume with DIFFERENT CLI cfg defaults -> MUST keep checkpoint's scoring_mode & floats!
@@ -3286,7 +3290,7 @@ def test_audit7_p1_2_run_mega_training_restores_hstu_cfg_on_init_and_resume(tmp_
         u_static=32, micro_bs=8, queue_size=8, steps=2, log_every=1, save_every=1, n_uniform_negs=4,
         scoring_mode="hybrid_coupled", aspect_gate_floor=0.55, aspect_gate_temp=1.5,
     )
-    res_out = t731.run_mega_training(diff_cfg, mega_shard_dir=shard_dir, out_dir=res_dir, resume_path=p1_ckpt_p, device_spec="cpu")
+    res_out = t731.run_mega_training(diff_cfg, mega_shard_dir=shard_dir, out_dir=res_dir, resume_path=p1_ckpt_p, device_spec="cpu", allow_synthetic_smoke=True)
     res_ckpt = torch.load(res_out["checkpoint"], map_location="cpu", weights_only=False)
     assert res_ckpt["hstu_cfg"]["scoring_mode"] == "coupled_maxsim"
     assert abs(float(res_ckpt["hstu_cfg"]["aspect_gate_floor"]) - 0.25) < 1e-6
@@ -3299,7 +3303,7 @@ def test_audit7_p1_2_run_mega_training_restores_hstu_cfg_on_init_and_resume(tmp_
         u_static=16, micro_bs=8, queue_size=8, steps=1, log_every=1, save_every=1, n_uniform_negs=4,
         scoring_mode="aspect_maxsim", aspect_gate_floor=0.70, aspect_gate_temp=0.9,
     )
-    p2_out = t731.run_mega_training(p2_cfg, mega_shard_dir=shard_dir, out_dir=p2_dir, init_hstu_ckpt=p1_ckpt_p, device_spec="cpu")
+    p2_out = t731.run_mega_training(p2_cfg, mega_shard_dir=shard_dir, out_dir=p2_dir, init_hstu_ckpt=p1_ckpt_p, device_spec="cpu", allow_synthetic_smoke=True)
     p2_ckpt = torch.load(p2_out["checkpoint"], map_location="cpu", weights_only=False)
     assert p2_ckpt["hstu_cfg"]["scoring_mode"] == "coupled_maxsim"
     assert abs(float(p2_ckpt["hstu_cfg"]["aspect_gate_floor"]) - 0.25) < 1e-6
@@ -3337,7 +3341,7 @@ def test_audit7_p1_3_dynamic_q_mix_and_eval_val_loss_q_pad_parity(tmp_path: Path
         mode="hstu_only", preset="tiny", batch_size=2, l_fast=16, l_slow=16, k_causal=4,
         u_static=16, micro_bs=8, queue_size=8, steps=1, log_every=1, save_every=1, n_uniform_negs=4,
     )
-    res = t731.run_mega_training(cfg, mega_shard_dir=shard_dir, out_dir=out_dir, val_batches=1, device_spec="cpu")
+    res = t731.run_mega_training(cfg, mega_shard_dir=shard_dir, out_dir=out_dir, val_batches=1, device_spec="cpu", allow_synthetic_smoke=True)
     assert math.isfinite(res["metrics"]["val_loss_total"])
     assert math.isfinite(res["metrics"]["val_loss_infonce"])
 
@@ -3474,7 +3478,7 @@ def test_audit8_p1_3_phase2_anchor_622b_from_init_encoder_ckpt_or_fail_closed(tm
     )
     res = t731.run_mega_training(
         p2_cfg, mega_shard_dir=shard_dir, out_dir=tmp_path / "p2_anc",
-        init_encoder_ckpt=init_enc_p, device_spec="cpu",
+        init_encoder_ckpt=init_enc_p, device_spec="cpu", allow_synthetic_smoke=True,
     )
     assert res["anchor_622b_active"] is True
 
@@ -3485,4 +3489,4 @@ def test_audit8_p1_3_phase2_anchor_622b_from_init_encoder_ckpt_or_fail_closed(tm
         queue_size=8, steps=1, log_every=1, save_every=1, n_uniform_negs=4,
     )
     with pytest.raises(ValueError, match="P1-3"):
-        t731.run_mega_training(bad_cfg, mega_shard_dir=shard_dir, out_dir=tmp_path / "p2_bad", device_spec="cpu")
+        t731.run_mega_training(bad_cfg, mega_shard_dir=shard_dir, out_dir=tmp_path / "p2_bad", device_spec="cpu", allow_synthetic_smoke=True)
