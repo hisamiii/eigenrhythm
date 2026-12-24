@@ -1137,6 +1137,7 @@ class HarvesterStats:
     dl_bytes: int = 0
     dl_seconds: float = 0.0
     dl_retries: int = 0
+    dl_deferred: int = 0
     probe_ffprobe_fallbacks: int = 0
     started_at: float = field(default_factory=time.monotonic)
 
@@ -1558,6 +1559,16 @@ def _is_retryable_dl_exc(exc: Exception) -> bool:
     )
 
 
+def _is_http_status(exc: Exception, status: int) -> bool:
+    """True when `exc` is a requests HTTPError carrying exactly `status`."""
+    import requests
+
+    if not isinstance(exc, requests.exceptions.HTTPError):
+        return False
+    resp = getattr(exc, "response", None)
+    return int(getattr(resp, "status_code", 0) or 0) == status
+
+
 class TaskTracker:
     """Counts in-flight work items; wait_zero returns when drained or stopped."""
 
@@ -1583,6 +1594,81 @@ class TaskTracker:
         with self._cv:
             while self._n > 0 and not stop.is_set():
                 self._cv.wait(poll_s)
+
+
+class AIMDPacer:
+    """Global AIMD token-bucket pacer for one rate-limited cdn host (per-ip bucket).
+
+    All download workers share one instance: an http 429 triggers a global
+    cooldown pause plus multiplicative decrease of the token rate, and clean
+    windows ramp the rate back up additively. This replaces per-worker immediate
+    429 retries, which caused a retry storm against the per-ip cdn bucket.
+    """
+
+    def __init__(self, *, start_rate: float, max_rate: float, min_rate: float, burst: float,
+                 cooldown_s: float, clean_window_s: float, additive_step: float) -> None:
+        self._lock = threading.Lock()
+        self._rate = min(max(start_rate, min_rate), max_rate)
+        self._max_rate = max_rate
+        self._min_rate = min_rate
+        self._burst = max(1.0, burst)
+        self._tokens = self._burst
+        self._updated = time.monotonic()
+        self._base_cooldown_s = cooldown_s
+        self._cooldown_s = cooldown_s
+        self._cooldown_until = 0.0
+        self._clean_window_s = clean_window_s
+        self._additive_step = additive_step
+        self._last_429 = 0.0
+        self._last_ramp = time.monotonic()
+        self.n_429 = 0
+
+    def _refill_locked(self, now: float) -> None:
+        dt = now - self._updated
+        if dt > 0:
+            self._tokens = min(self._burst, self._tokens + dt * self._rate)
+            self._updated = now
+
+    def acquire(self, stop: threading.Event) -> bool:
+        """Take one token, waiting through cooldowns; returns False when stopping."""
+        while not stop.is_set():
+            with self._lock:
+                now = time.monotonic()
+                if now >= self._cooldown_until:
+                    self._refill_locked(now)
+                    if (now - self._last_429 >= self._clean_window_s
+                            and now - self._last_ramp >= self._clean_window_s):
+                        self._rate = min(self._max_rate, self._rate + self._additive_step)
+                        self._last_ramp = now
+                    if self._tokens >= 1.0:
+                        self._tokens -= 1.0
+                        return True
+                    wait = (1.0 - self._tokens) / max(self._rate, 1e-6)
+                else:
+                    wait = self._cooldown_until - now
+            time.sleep(min(max(wait, 0.01), 0.25))
+        return False
+
+    def on_429(self) -> None:
+        """Multiplicative decrease + global cooldown (escalating on repeat hits)."""
+        with self._lock:
+            now = time.monotonic()
+            self.n_429 += 1
+            self._rate = max(self._min_rate, self._rate * 0.5)
+            if now - self._last_429 < self._clean_window_s:
+                self._cooldown_s = min(self._base_cooldown_s * 8.0, self._cooldown_s * 1.5)
+            else:
+                self._cooldown_s = self._base_cooldown_s
+            self._last_429 = now
+            self._cooldown_until = now + self._cooldown_s
+            self._tokens = 0.0
+            self._updated = now
+
+    def snapshot(self) -> tuple[float, float, int]:
+        """(current rate req/s, remaining cooldown s, cumulative 429 events)."""
+        with self._lock:
+            cd = max(0.0, self._cooldown_until - time.monotonic())
+            return self._rate, cd, self.n_429
 
 
 class PipelineContext:
@@ -1633,6 +1719,21 @@ class PipelineContext:
         self.deezer_bucket = TokenBucket(args.deezer_req_per_s, args.deezer_bucket_capacity)
         self.dz_counters = SharedCounters()
         self.it_counters = SharedCounters()
+        # 429 deferral + global cdn pacer (see AIMDPacer): deferred candidates wait
+        # out the per-ip penalty instead of being hammered by immediate retries.
+        self.defer_q: queue.Queue = queue.Queue(maxsize=args.defer_queue_max)
+        self.defer_tracker = TaskTracker()
+        self.defer_counts: dict[str, int] = {}
+        self.defer_lock = threading.Lock()
+        self.pacer = AIMDPacer(
+            start_rate=args.pacer_start_rate,
+            max_rate=args.pacer_max_rate,
+            min_rate=args.pacer_min_rate,
+            burst=args.pacer_burst,
+            cooldown_s=args.pacer_cooldown_s,
+            clean_window_s=args.pacer_clean_window_s,
+            additive_step=args.pacer_additive_step,
+        )
         # injectable seams for tests (no network / no ffprobe in unit tests)
         self.download_fn: Callable = _session_download_to_file
         self.probe_fn: Callable = lambda p: probe_audio_auto(p, force_ffprobe=args.verify_with_ffprobe)
@@ -1654,6 +1755,54 @@ def _offer(ctx: PipelineContext, q: queue.Queue, tracker: TaskTracker, item: Any
         if not enqueued:
             tracker.done()
     return enqueued
+
+
+def _defer_candidate(ctx: PipelineContext, cand: dict[str, Any]) -> bool:
+    """Re-queue a 429'd candidate for a later attempt; False when the defer budget is spent."""
+    cid = str(cand.get("candidate_id") or "")
+    with ctx.defer_lock:
+        n = ctx.defer_counts.get(cid, 0) + 1
+        ctx.defer_counts[cid] = n
+        if n > max(1, ctx.args.dl_max_defers):
+            return False
+    ctx.defer_tracker.add()
+    try:
+        ctx.defer_q.put_nowait((time.monotonic() + ctx.args.dl_defer_delay_s, cand))
+        return True
+    except queue.Full:
+        ctx.defer_tracker.done()
+        return False
+
+
+def defer_requeue_worker(ctx: PipelineContext) -> None:
+    """Re-offer 429-deferred candidates once their cooldown delay has elapsed."""
+    while not ctx.stop.is_set():
+        try:
+            ready_at, cand = ctx.defer_q.get(timeout=0.5)
+        except queue.Empty:
+            if ctx.producers_done.is_set():
+                return
+            continue
+        try:
+            while not ctx.stop.is_set():
+                delay = ready_at - time.monotonic()
+                if delay <= 0:
+                    break
+                time.sleep(min(delay, 0.5))
+            if not ctx.stop.is_set():
+                _offer(ctx, ctx.dl_q, ctx.dl_tracker, cand)
+        finally:
+            ctx.defer_tracker.done()
+            ctx.defer_q.task_done()
+
+
+def _wait_drained(ctx: PipelineContext) -> None:
+    """Block until every stage tracker is zero (deferred 429 re-queues included)."""
+    while not ctx.stop.is_set():
+        if (ctx.task_tracker.pending == 0 and ctx.miss_tracker.pending == 0
+                and ctx.dl_tracker.pending == 0 and ctx.defer_tracker.pending == 0):
+            return
+        time.sleep(0.5)
 
 
 class _AnyOf:
@@ -1841,17 +1990,33 @@ def download_worker(ctx: PipelineContext, wid: int) -> None:
             dest = ctx.tmp_dir / f"w{wid}_{arc}"
             is_bc = cand.get("source") == "bandcamp_preview"
             nbytes, dt = 0, 0.0
+            url = str(cand["preview_url"])
+            paced = (not is_bc) and ("dzcdn.net" in url)
+            deferred = False
             for attempt in range(max(1, args.dl_max_attempts)):
+                if paced and not ctx.pacer.acquire(ctx.stop):
+                    deferred = True  # run is stopping
+                    break
                 try:
                     nbytes, dt = ctx.download_fn(
                         sess,
-                        str(cand["preview_url"]),
+                        url,
                         dest,
                         timeout_s=60.0,
                         max_bytes=args.bandcamp_max_bytes if is_bc else 0,
                     )
                     break
                 except Exception as exc:  # noqa: BLE001
+                    if paced and _is_http_status(exc, 429):
+                        # global aimd response + defer instead of immediate retry:
+                        # hammering the penalized per-ip bucket caused a retry storm.
+                        ctx.pacer.on_429()
+                        if _defer_candidate(ctx, cand):
+                            with ctx.stats_lock:
+                                stats.dl_deferred += 1
+                            deferred = True
+                            break
+                        raise
                     if (
                         attempt + 1 >= max(1, args.dl_max_attempts)
                         or ctx.stop.is_set()
@@ -1861,6 +2026,10 @@ def download_worker(ctx: PipelineContext, wid: int) -> None:
                     with ctx.stats_lock:
                         stats.dl_retries += 1
                     time.sleep(args.dl_backoff_base_s * (2**attempt) + random.uniform(0.0, 1.0))
+            if deferred:
+                if dest is not None:
+                    dest.unlink(missing_ok=True)
+                continue
             with ctx.stats_lock:
                 stats.dl_files += 1
                 stats.dl_bytes += nbytes
@@ -1990,9 +2159,7 @@ def producer(ctx: PipelineContext) -> None:
             return
         if not _offer(ctx, ctx.task_q, ctx.task_tracker, ("artist", arow, None)):
             return
-    ctx.task_tracker.wait_zero(ctx.stop)
-    ctx.miss_tracker.wait_zero(ctx.stop)
-    ctx.dl_tracker.wait_zero(ctx.stop)
+    _wait_drained(ctx)
     if ctx.stop.is_set():
         return
     # pass 2: per-track fallback for track targets not covered by pass 1
@@ -2006,15 +2173,13 @@ def producer(ctx: PipelineContext) -> None:
             continue
         if not _offer(ctx, ctx.task_q, ctx.task_tracker, ("track", trow, key)):
             return
-    ctx.task_tracker.wait_zero(ctx.stop)
-    ctx.miss_tracker.wait_zero(ctx.stop)
-    ctx.dl_tracker.wait_zero(ctx.stop)
+    _wait_drained(ctx)
     if ctx.stop.is_set():
         return
     # pass 3 (optional): bandcamp fallback tail for deezer+itunes-missed artists
     if args.enable_bandcamp_tail:
         _run_bandcamp_tail(ctx)
-        ctx.dl_tracker.wait_zero(ctx.stop)
+        _wait_drained(ctx)
     ctx.producers_done.set()
 
 
@@ -2027,6 +2192,7 @@ def run_pipeline(ctx: PipelineContext) -> None:
     if not ctx.resolve_only:
         for w in range(max(1, ctx.args.download_workers)):
             threads.append(threading.Thread(target=download_worker, args=(ctx, w), daemon=True, name=f"dl{w}"))
+        threads.append(threading.Thread(target=defer_requeue_worker, args=(ctx,), daemon=True, name="defer_requeue"))
     for th in threads:
         th.start()
     try:
@@ -2063,8 +2229,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--deezer-req-per-s", type=float, default=8.0, help="global deezer api token bucket rate (deezer limit 50 req/5s)")
     p.add_argument("--deezer-bucket-capacity", type=float, default=16.0, help="token bucket burst capacity")
     p.add_argument("--download-workers", type=int, default=20, help="concurrent cdn preview downloader workers")
-    p.add_argument("--dl-max-attempts", type=int, default=4, help="max download attempts per preview (transient 429/5xx retried with backoff)")
-    p.add_argument("--dl-backoff-base-s", type=float, default=2.0, help="base seconds for download retry backoff (doubled per attempt, plus jitter)")
+    p.add_argument("--dl-max-attempts", type=int, default=2, help="max immediate attempts per preview for non-429 transient errors (resets/5xx); 429s are deferred instead")
+    p.add_argument("--dl-backoff-base-s", type=float, default=2.0, help="base seconds for non-429 transient retry backoff (doubled per attempt, plus jitter)")
+    p.add_argument("--dl-max-defers", type=int, default=3, help="max times a 429'd candidate is deferred+re-queued before counting as an error")
+    p.add_argument("--dl-defer-delay-s", type=float, default=120.0, help="seconds a 429-deferred candidate waits before re-offer")
+    p.add_argument("--defer-queue-max", type=int, default=20000, help="bounded queue of 429-deferred candidates")
+    p.add_argument("--pacer-start-rate", type=float, default=5.0, help="global aimd pacer start rate (req/s) for the deezer cdn")
+    p.add_argument("--pacer-max-rate", type=float, default=24.0, help="global aimd pacer max rate (req/s)")
+    p.add_argument("--pacer-min-rate", type=float, default=1.0, help="global aimd pacer min rate (req/s) after multiplicative decrease")
+    p.add_argument("--pacer-burst", type=float, default=8.0, help="global aimd pacer token bucket burst capacity")
+    p.add_argument("--pacer-cooldown-s", type=float, default=10.0, help="base global cooldown pause on a cdn 429 (escalates x1.5 on repeat hits, cap 8x)")
+    p.add_argument("--pacer-clean-window-s", type=float, default=15.0, help="clean seconds without 429 before the pacer ramps up additively")
+    p.add_argument("--pacer-additive-step", type=float, default=1.0, help="additive rate increase (req/s) per clean window")
     p.add_argument("--download-queue-max", type=int, default=500, help="bounded resolved-url queue (preview urls expire in ~15-30m)")
     p.add_argument("--task-queue-max", type=int, default=256, help="bounded artist/track task queue")
     p.add_argument("--miss-queue-max", type=int, default=20000, help="bounded deezer-miss queue for the itunes fallback worker")
@@ -2172,6 +2348,7 @@ def main(argv: list[str] | None = None) -> int:
     print(
         f"[harvest] pipeline: deezer_workers={args.deezer_workers} deezer_req_per_s={args.deezer_req_per_s} "
         f"download_workers={args.download_workers} dl_queue_max={args.download_queue_max} dl_attempts={args.dl_max_attempts} "
+        f"pacer_start={args.pacer_start_rate}/s pacer_max={args.pacer_max_rate}/s defer_delay={args.dl_defer_delay_s}s "
         f"itunes_fallback=1x{args.itunes_interval_s}s resolve_only={args.resolve_only}",
         flush=True,
     )
@@ -2182,14 +2359,16 @@ def main(argv: list[str] | None = None) -> int:
             rate = stats.tracks_ok / el if el > 0 else 0.0
             dzr, dz4, dzq = ctx.dz_counters.snapshot()
             itr, it4, _itq = ctx.it_counters.snapshot()
+            prate, pcd, p429 = ctx.pacer.snapshot()
             print(
                 f"[heartbeat] {el:.0f}s ok={stats.tracks_ok:,} (dz={stats.tracks_ok_deezer:,} it={stats.tracks_ok_itunes:,} bc={stats.tracks_ok_bandcamp:,}) "
-                f"resolved={stats.resolved_candidates:,} dl={stats.dl_files:,} retries={stats.dl_retries:,} "
+                f"resolved={stats.resolved_candidates:,} dl={stats.dl_files:,} retries={stats.dl_retries:,} defer={stats.dl_deferred:,}/{ctx.defer_q.qsize()} "
                 f"skip_covered={stats.tracks_skip_covered:,} skip_blocked={stats.tracks_skip_blocked:,} "
                 f"skip_dup={stats.tracks_skip_duplicate:,} skip_baddir={stats.tracks_skip_bad_duration:,} "
                 f"ffprobe_fb={stats.probe_ffprobe_fallbacks:,} "
                 f"err={stats.tracks_err:,} q_task={ctx.task_q.qsize()} q_dl={ctx.dl_q.qsize()} q_miss={ctx.miss_q.qsize()} "
                 f"up={stats.bytes_uploaded / (1024**3):.2f} GiB shards={stats.shards_uploaded} rate={rate:.2f} tracks/s "
+                f"pacer={prate:.1f}/s cd={pcd:.0f}s p429={p429} "
                 f"dz_req={dzr} (429={dz4} quota={dzq}) it_req={itr} (429={it4})",
                 flush=True,
             )
@@ -2238,6 +2417,9 @@ def main(argv: list[str] | None = None) -> int:
         "bytes_uploaded": stats.bytes_uploaded,
         "downloaded_files": stats.dl_files,
         "download_retries": stats.dl_retries,
+        "download_deferred": stats.dl_deferred,
+        "pacer_429_events": ctx.pacer.snapshot()[2],
+        "pacer_final_rate": round(ctx.pacer.snapshot()[0], 2),
         "download_mb": round(stats.dl_bytes / 1e6, 2),
         "download_seconds": round(stats.dl_seconds, 2),
         "download_mbps": round(stats.dl_bytes / 1e6 / stats.dl_seconds, 2) if stats.dl_seconds > 0 else 0.0,

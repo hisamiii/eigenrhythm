@@ -1038,6 +1038,17 @@ def test_is_retryable_dl_exc_classification() -> None:
     assert H._is_retryable_dl_exc(exc_mod.Timeout("slow")) is True
     assert H._is_retryable_dl_exc(exc_mod.ChunkedEncodingError("bad chunk")) is True
     assert H._is_retryable_dl_exc(ValueError("nope")) is False
+    assert H._is_http_status(_http_error(429), 429) is True
+    assert H._is_http_status(_http_error(404), 429) is False
+    assert H._is_http_status(ValueError("x"), 429) is False
+
+
+def _fast_pacer_args() -> tuple[str, ...]:
+    return (
+        "--pacer-start-rate", "1000", "--pacer-max-rate", "1000", "--pacer-burst", "1000",
+        "--pacer-cooldown-s", "0.05", "--pacer-clean-window-s", "0.05",
+        "--dl-defer-delay-s", "0.05", "--dl-backoff-base-s", "0.01",
+    )
 
 
 def _make_dl_worker_ctx(tmp_path: Path, *extra_args: str) -> tuple[H.PipelineContext, H.PreviewShardPacker]:
@@ -1048,72 +1059,110 @@ def _make_dl_worker_ctx(tmp_path: Path, *extra_args: str) -> tuple[H.PipelineCon
         work, drive, "folder", shard_index=0, target_shard_bytes=1 << 20,
         min_free_disk_gib=0.0, stats=stats, upload_workers=1,
     )
-    ctx = _make_ctx(tmp_path, *extra_args, resolve_only=False)
+    ctx = _make_ctx(tmp_path, *_fast_pacer_args(), *extra_args, resolve_only=False)
     ctx.packer = packer
     ctx.stats = stats
     ctx.probe_fn = lambda path: {"ok": True, "duration_s": 30.0, "codec": "mp3", "samplerate": 44100, "channels": 2}
     return ctx, packer
 
 
-def _dl_cand() -> dict:
+def _dl_cand(url: str = "https://cdnt-preview.dzcdn.net/api/1/p0.mp3") -> dict:
     return {
         "source": "deezer_preview", "artist": "Alpha", "title": "Song 0",
-        "preview_url": "https://x/p0.mp3", "deezer_track_id": "t0", "duration_s": 30.0,
+        "preview_url": url, "deezer_track_id": "t0", "duration_s": 30.0,
         "candidate_id": "deezer_preview:t0",
     }
 
 
-def test_download_worker_retries_transient_429_then_succeeds(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def _run_worker_and_requeue(ctx: H.PipelineContext, packer: H.PreviewShardPacker, rounds: int = 2) -> None:
+    """Run download_worker + defer_requeue_worker alternately until queues drain."""
+    import threading as _th
+
+    ctx.producers_done.set()
+    for _ in range(rounds):
+        H.download_worker(ctx, 0)
+        t = _th.Thread(target=H.defer_requeue_worker, args=(ctx,), daemon=True)
+        t.start()
+        t.join(timeout=10.0)
+        assert not t.is_alive()
+    H.download_worker(ctx, 0)
+
+
+def test_download_worker_defers_429_then_succeeds_on_reoffer(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(H.random, "uniform", lambda a, b: 0.0)
-    ctx, packer = _make_dl_worker_ctx(tmp_path, "--dl-max-attempts", "4", "--dl-backoff-base-s", "0.01")
+    ctx, packer = _make_dl_worker_ctx(tmp_path, "--dl-max-defers", "3")
     calls = {"n": 0}
 
     def flaky_download(sess: object, url: str, dest: Path, *, timeout_s: float = 60.0, max_bytes: int = 0) -> tuple[int, float]:
         calls["n"] += 1
-        if calls["n"] <= 2:
+        if calls["n"] == 1:
             raise _http_error(429)
         dest.write_bytes(b"\xab" * 2048)
         return 2048, 0.001
 
     ctx.download_fn = flaky_download
-    ctx.dl_q.put(_dl_cand())
-    ctx.producers_done.set()
+    assert H._offer(ctx, ctx.dl_q, ctx.dl_tracker, _dl_cand())
     try:
-        H.download_worker(ctx, 0)
+        _run_worker_and_requeue(ctx, packer)
     finally:
         packer.close()
-    assert calls["n"] == 3
-    assert ctx.stats.dl_retries == 2
+    assert calls["n"] == 2
+    assert ctx.stats.dl_deferred == 1
     assert ctx.stats.tracks_err == 0
     assert ctx.stats.tracks_ok_deezer == 1
+    assert ctx.defer_tracker.pending == 0
+    assert ctx.dl_tracker.pending == 0
 
 
-def test_download_worker_gives_up_after_max_attempts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_download_worker_429_defer_budget_exhausted_counts_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(H.random, "uniform", lambda a, b: 0.0)
-    ctx, packer = _make_dl_worker_ctx(tmp_path, "--dl-max-attempts", "3", "--dl-backoff-base-s", "0.01")
-    calls = {"n": 0}
+    ctx, packer = _make_dl_worker_ctx(tmp_path, "--dl-max-defers", "1")
 
     def always_429(sess: object, url: str, dest: Path, *, timeout_s: float = 60.0, max_bytes: int = 0) -> tuple[int, float]:
-        calls["n"] += 1
         raise _http_error(429)
 
     ctx.download_fn = always_429
-    ctx.dl_q.put(_dl_cand())
-    ctx.producers_done.set()
+    assert H._offer(ctx, ctx.dl_q, ctx.dl_tracker, _dl_cand())
     try:
-        H.download_worker(ctx, 0)
+        _run_worker_and_requeue(ctx, packer, rounds=3)
     finally:
         packer.close()
-    assert calls["n"] == 3
-    assert ctx.stats.dl_retries == 2
+    assert ctx.stats.dl_deferred == 1
     assert ctx.stats.tracks_err == 1
     assert ctx.stats.tracks_ok_deezer == 0
     assert not list(ctx.tmp_dir.glob("w0_*"))  # partial file cleaned up
 
 
+def test_download_worker_retries_non429_transient_immediately(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import requests
+
+    monkeypatch.setattr(H.random, "uniform", lambda a, b: 0.0)
+    ctx, packer = _make_dl_worker_ctx(tmp_path, "--dl-max-attempts", "3")
+    calls = {"n": 0}
+
+    def flaky_reset(sess: object, url: str, dest: Path, *, timeout_s: float = 60.0, max_bytes: int = 0) -> tuple[int, float]:
+        calls["n"] += 1
+        if calls["n"] <= 2:
+            raise requests.exceptions.ConnectionError("reset")
+        dest.write_bytes(b"\xab" * 2048)
+        return 2048, 0.001
+
+    ctx.download_fn = flaky_reset
+    assert H._offer(ctx, ctx.dl_q, ctx.dl_tracker, _dl_cand())
+    try:
+        _run_worker_and_requeue(ctx, packer, rounds=1)
+    finally:
+        packer.close()
+    assert calls["n"] == 3
+    assert ctx.stats.dl_retries == 2
+    assert ctx.stats.dl_deferred == 0
+    assert ctx.stats.tracks_err == 0
+    assert ctx.stats.tracks_ok_deezer == 1
+
+
 def test_download_worker_does_not_retry_permanent_errors(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(H.random, "uniform", lambda a, b: 0.0)
-    ctx, packer = _make_dl_worker_ctx(tmp_path, "--dl-max-attempts", "4", "--dl-backoff-base-s", "0.01")
+    ctx, packer = _make_dl_worker_ctx(tmp_path, "--dl-max-attempts", "4")
     calls = {"n": 0}
 
     def always_404(sess: object, url: str, dest: Path, *, timeout_s: float = 60.0, max_bytes: int = 0) -> tuple[int, float]:
@@ -1121,12 +1170,59 @@ def test_download_worker_does_not_retry_permanent_errors(tmp_path: Path, monkeyp
         raise _http_error(404)
 
     ctx.download_fn = always_404
-    ctx.dl_q.put(_dl_cand())
-    ctx.producers_done.set()
+    assert H._offer(ctx, ctx.dl_q, ctx.dl_tracker, _dl_cand())
     try:
-        H.download_worker(ctx, 0)
+        _run_worker_and_requeue(ctx, packer, rounds=1)
     finally:
         packer.close()
     assert calls["n"] == 1
     assert ctx.stats.dl_retries == 0
+    assert ctx.stats.dl_deferred == 0
     assert ctx.stats.tracks_err == 1
+
+
+def test_aimd_pacer_multiplicative_decrease_and_cooldown() -> None:
+    import threading as _th
+    import time as _time
+
+    pacer = H.AIMDPacer(start_rate=8.0, max_rate=24.0, min_rate=1.0, burst=4.0,
+                        cooldown_s=30.0, clean_window_s=15.0, additive_step=1.0)
+    stop = _th.Event()
+    rate, cd, n429 = pacer.snapshot()
+    assert rate == 8.0 and cd == 0.0 and n429 == 0
+    pacer.on_429()
+    rate, cd, n429 = pacer.snapshot()
+    assert rate == 4.0 and n429 == 1
+    assert 29.0 < cd <= 30.0
+    # acquire blocks through the cooldown, then fails fast once stop is set
+    stop.set()
+    t0 = _time.monotonic()
+    assert pacer.acquire(stop) is False
+    assert _time.monotonic() - t0 < 2.0
+
+
+def test_aimd_pacer_additive_ramp_on_clean_window() -> None:
+    import threading as _th
+    import time as _time
+
+    pacer = H.AIMDPacer(start_rate=5.0, max_rate=24.0, min_rate=1.0, burst=100.0,
+                        cooldown_s=0.05, clean_window_s=0.05, additive_step=2.0)
+    stop = _th.Event()
+    _time.sleep(0.12)
+    assert pacer.acquire(stop) is True
+    rate, _cd, _n = pacer.snapshot()
+    assert rate > 5.0, f"expected additive ramp, got rate={rate}"
+
+
+def test_aimd_pacer_token_bucket_bounds_rate() -> None:
+    import threading as _th
+    import time as _time
+
+    pacer = H.AIMDPacer(start_rate=5.0, max_rate=24.0, min_rate=1.0, burst=2.0,
+                        cooldown_s=10.0, clean_window_s=1000.0, additive_step=1.0)
+    stop = _th.Event()
+    assert pacer.acquire(stop) is True
+    assert pacer.acquire(stop) is True
+    t0 = _time.monotonic()
+    assert pacer.acquire(stop) is True  # third token must wait for refill (~0.2s at 5/s)
+    assert _time.monotonic() - t0 >= 0.15
