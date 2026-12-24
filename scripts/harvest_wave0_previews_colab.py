@@ -16,11 +16,17 @@ Key guarantees:
     covered-set exclusion (141,782 catalog + 148,675 phase-1 harvest) so only uncovered
     tracks are harvested.
   - Decoupled 3-stage concurrent pipeline: a Deezer resolver pool (N workers behind a
-    global token bucket ~8 req/s, clean backoff on 429 / Deezer quota error code 4) hides
-    Colab RTT; a single decoupled iTunes fallback worker (3.1 s/call pacing) handles Deezer
-    misses ONLY and never blocks resolution or downloads; a CDN downloader pool (M
-    keep-alive workers) pulls from a bounded resolved-URL queue (preview URLs expire in
-    ~15-30 min) into the ShardPacker + 3-worker Drive uploader.
+    global token bucket ~8 req/s, clean backoff on 429 / Deezer quota error code 4) AND a
+    parallel iTunes resolver pool (M workers behind their own global token bucket) both
+    resolve every artist/track task (producer feeds both queues; dedup is atomic in
+    accept_candidate). The iTunes pool is first-class, not a fallback — the previous run
+    proved the Deezer CDN imposes a sticky per-IP penalty above ~20 req/s while iTunes
+    API+CDN stayed clean. Deezer CDN downloads are strictly capped below the per-IP
+    tripwire from t=0 via the global AIMD pacer (hard ceiling --pacer-max-rate, default
+    10 req/s, never ramping into the sticky penalty zone); iTunes CDN downloads bypass
+    the Deezer pacer entirely (different host). A CDN downloader pool (K keep-alive
+    workers) pulls from a bounded resolved-URL queue (preview URLs expire in ~15-30 min)
+    into the ShardPacker + 3-worker Drive uploader.
   - Heartbeat print <= every 60s
     (Colab kernel-keepalive contract: run in foreground `colab exec -s <name> --timeout 0`).
   - Full resume: local `resume_state_<shard>.json` + Drive sidecar sync (fail-closed pairing:
@@ -1438,13 +1444,17 @@ class PreviewShardPacker:
 
 # ---------------------------------------------------------------------------
 # Decoupled 3-stage concurrent pipeline
-#   stage 1: deezer resolver pool (N workers behind a global token bucket,
-#            ~8 req/s, clean backoff on 429 / deezer quota error code 4)
-#   stage 2: itunes fallback queue (1 decoupled worker, 3.1 s/call pacing,
-#            handles deezer misses ONLY; never blocks stage 1 or stage 3)
-#   stage 3: cdn downloader pool (M keep-alive workers) fed by a bounded
+#   stage 1a: deezer resolver pool (N workers behind a global token bucket,
+#             ~8 req/s, clean backoff on 429 / deezer quota error code 4)
+#   stage 1b: itunes resolver pool (M workers behind their own global token
+#             bucket; first-class parallel resolution, NOT a fallback — every
+#             task is fed to both pools by the producer)
+#   stage 2: cdn downloader pool (K keep-alive workers) fed by a bounded
 #            queue (preview urls expire in ~15-30 min, so the queue stays
 #            small) -> ShardPacker -> 3-worker drive v3 uploader
+#            deezer cdn (dzcdn.net) downloads go through the global AIMD pacer
+#            (hard-capped at --pacer-max-rate, default 10 req/s, below the
+#            sticky per-ip tripwire); itunes cdn downloads bypass the pacer
 # ---------------------------------------------------------------------------
 
 
@@ -1714,14 +1724,15 @@ class PipelineContext:
         self.seen_lock = threading.Lock()
         self.stats_lock = threading.Lock()
         self.task_q: queue.Queue = queue.Queue(maxsize=args.task_queue_max)
+        self.it_task_q: queue.Queue = queue.Queue(maxsize=args.task_queue_max)
         self.dl_q: queue.Queue = queue.Queue(maxsize=args.download_queue_max)
-        self.miss_q: queue.Queue = queue.Queue(maxsize=args.miss_queue_max)
         self.task_tracker = TaskTracker()
+        self.it_task_tracker = TaskTracker()
         self.dl_tracker = TaskTracker()
-        self.miss_tracker = TaskTracker()
         self.tmp_dir = work_dir / "dl_tmp"
         self.tmp_dir.mkdir(parents=True, exist_ok=True)
         self.deezer_bucket = TokenBucket(args.deezer_req_per_s, args.deezer_bucket_capacity)
+        self.itunes_bucket = TokenBucket(args.itunes_req_per_s, args.itunes_bucket_capacity)
         self.dz_counters = SharedCounters()
         self.it_counters = SharedCounters()
         # 429 deferral + global cdn pacer (see AIMDPacer): deferred candidates wait
@@ -1804,7 +1815,7 @@ def defer_requeue_worker(ctx: PipelineContext) -> None:
 def _wait_drained(ctx: PipelineContext) -> None:
     """Block until every stage tracker is zero (deferred 429 re-queues included)."""
     while not ctx.stop.is_set():
-        if (ctx.task_tracker.pending == 0 and ctx.miss_tracker.pending == 0
+        if (ctx.task_tracker.pending == 0 and ctx.it_task_tracker.pending == 0
                 and ctx.dl_tracker.pending == 0 and ctx.defer_tracker.pending == 0):
             return
         time.sleep(0.5)
@@ -1893,7 +1904,7 @@ def accept_candidate(ctx: PipelineContext, cand: dict[str, Any], *, want_key: st
 
 
 def deezer_resolver_worker(ctx: PipelineContext, wid: int) -> None:
-    """Stage 1: resolve artist/track tasks against Deezer behind the global bucket."""
+    """Stage 1a: resolve artist/track tasks against Deezer behind the global bucket."""
     args = ctx.args
     client = SessionJsonClient(token_bucket=ctx.deezer_bucket, counters=ctx.dz_counters)
     while not ctx.stop.is_set():
@@ -1918,21 +1929,10 @@ def deezer_resolver_worker(ctx: PipelineContext, wid: int) -> None:
                 if not artist or not title:
                     continue
                 cands = _deezer_track_candidates(client, artist, title)
-            accepted = 0
             for c in cands:
                 if ctx.stop.is_set():
                     break
-                if accept_candidate(ctx, c, want_key=want_key):
-                    accepted += 1
-            if accepted == 0 and not ctx.stop.is_set():
-                # deezer miss -> itunes fallback queue (non-blocking; never stalls stage 1)
-                ctx.miss_tracker.add()
-                try:
-                    ctx.miss_q.put_nowait(task)
-                except queue.Full:
-                    ctx.miss_tracker.done()
-                    with ctx.stats_lock:
-                        ctx.stats.itunes_miss_dropped += 1
+                accept_candidate(ctx, c, want_key=want_key)
         except ApiError:
             with ctx.stats_lock:
                 ctx.stats.deezer_errors += 1
@@ -1945,17 +1945,19 @@ def deezer_resolver_worker(ctx: PipelineContext, wid: int) -> None:
             ctx.task_tracker.done()
 
 
-def itunes_fallback_worker(ctx: PipelineContext) -> None:
-    """Stage 2: single decoupled worker resolving deezer misses via iTunes.
+def itunes_resolver_worker(ctx: PipelineContext, wid: int) -> None:
+    """Stage 1b: parallel iTunes resolver pool (first-class, not just fallback).
 
-    Its 3.1 s/call pacing runs on its own thread and never blocks the deezer
-    resolver pool or the CDN downloader pool.
+    Pulls from the dedicated it_task_q (producer feeds every task to both the
+    deezer and itunes queues). Shares a global iTunes API token bucket so the
+    pool never exceeds the per-ip api rate. iTunes CDN downloads bypass the
+    Deezer AIMD pacer (different host, clean in previous run).
     """
     args = ctx.args
-    client = SessionJsonClient(min_interval_s=args.itunes_interval_s, counters=ctx.it_counters)
+    client = SessionJsonClient(token_bucket=ctx.itunes_bucket, counters=ctx.it_counters)
     while not ctx.stop.is_set():
         try:
-            task = ctx.miss_q.get(timeout=0.5)
+            task = ctx.it_task_q.get(timeout=0.5)
         except queue.Empty:
             if ctx.producers_done.is_set():
                 return
@@ -1969,17 +1971,18 @@ def itunes_fallback_worker(ctx: PipelineContext) -> None:
                 artist = str(row.get("artist") or row.get("norm_artist") or "")
                 title = str(row.get("title") or row.get("norm_title") or "")
                 cands = _itunes_track_candidates(client, artist, title, args.itunes_country) if artist and title else []
-            with ctx.stats_lock:
-                ctx.stats.itunes_misses += 1
             for c in cands:
                 if ctx.stop.is_set():
                     break
                 accept_candidate(ctx, c, want_key=want_key)
+        except ApiError:
+            with ctx.stats_lock:
+                ctx.stats.deezer_errors += 1
         except Exception as exc:  # noqa: BLE001
-            print(f"[itunes-worker] error: {exc}"[:200], flush=True)
+            print(f"[it-worker {wid}] error: {exc}"[:200], flush=True)
         finally:
-            ctx.miss_q.task_done()
-            ctx.miss_tracker.done()
+            ctx.it_task_q.task_done()
+            ctx.it_task_tracker.done()
 
 
 def download_worker(ctx: PipelineContext, wid: int) -> None:
@@ -2162,13 +2165,21 @@ def _run_bandcamp_tail(ctx: PipelineContext) -> None:
 
 
 def producer(ctx: PipelineContext) -> None:
-    """Dispatch passes 1-3 into the pipeline and wait for each stage to drain."""
+    """Dispatch passes 1-3 into the pipeline and wait for each stage to drain.
+
+    Every task is offered to BOTH the deezer task queue and the itunes task
+    queue so both sources resolve every artist/track in parallel (dedup happens
+    atomically in accept_candidate via seen_keys).
+    """
     args = ctx.args
-    # pass 1: artist-first batch resolution via the deezer pool
+    # pass 1: artist-first batch resolution via the deezer + itunes pools
     for arow in ctx.artist_rows:
         if ctx.stop.is_set():
             return
-        if not _offer(ctx, ctx.task_q, ctx.task_tracker, ("artist", arow, None)):
+        task = ("artist", arow, None)
+        if not _offer(ctx, ctx.task_q, ctx.task_tracker, task):
+            return
+        if not _offer(ctx, ctx.it_task_q, ctx.it_task_tracker, task):
             return
     _wait_drained(ctx)
     if ctx.stop.is_set():
@@ -2182,7 +2193,10 @@ def producer(ctx: PipelineContext) -> None:
         key = str(trow.get("target_key") or "")
         if not key or key in seen_snapshot:
             continue
-        if not _offer(ctx, ctx.task_q, ctx.task_tracker, ("track", trow, key)):
+        task = ("track", trow, key)
+        if not _offer(ctx, ctx.task_q, ctx.task_tracker, task):
+            return
+        if not _offer(ctx, ctx.it_task_q, ctx.it_task_tracker, task):
             return
     _wait_drained(ctx)
     if ctx.stop.is_set():
@@ -2199,7 +2213,8 @@ def run_pipeline(ctx: PipelineContext) -> None:
     threads: list[threading.Thread] = [threading.Thread(target=producer, args=(ctx,), daemon=True, name="producer")]
     for w in range(max(1, ctx.args.deezer_workers)):
         threads.append(threading.Thread(target=deezer_resolver_worker, args=(ctx, w), daemon=True, name=f"dz{w}"))
-    threads.append(threading.Thread(target=itunes_fallback_worker, args=(ctx,), daemon=True, name="itunes"))
+    for w in range(max(1, ctx.args.itunes_workers)):
+        threads.append(threading.Thread(target=itunes_resolver_worker, args=(ctx, w), daemon=True, name=f"it{w}"))
     if not ctx.resolve_only:
         for w in range(max(1, ctx.args.download_workers)):
             threads.append(threading.Thread(target=download_worker, args=(ctx, w), daemon=True, name=f"dl{w}"))
@@ -2239,23 +2254,24 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--deezer-workers", type=int, default=20, help="concurrent deezer resolver pool workers")
     p.add_argument("--deezer-req-per-s", type=float, default=8.0, help="global deezer api token bucket rate (deezer limit 50 req/5s)")
     p.add_argument("--deezer-bucket-capacity", type=float, default=16.0, help="token bucket burst capacity")
+    p.add_argument("--itunes-workers", type=int, default=8, help="concurrent itunes resolver pool workers (parallel to deezer)")
+    p.add_argument("--itunes-req-per-s", type=float, default=2.0, help="global itunes api token bucket rate (req/s) shared across itunes workers")
+    p.add_argument("--itunes-bucket-capacity", type=float, default=8.0, help="itunes api token bucket burst capacity")
     p.add_argument("--download-workers", type=int, default=20, help="concurrent cdn preview downloader workers")
     p.add_argument("--dl-max-attempts", type=int, default=2, help="max immediate attempts per preview for non-429 transient errors (resets/5xx); 429s are deferred instead")
     p.add_argument("--dl-backoff-base-s", type=float, default=2.0, help="base seconds for non-429 transient retry backoff (doubled per attempt, plus jitter)")
     p.add_argument("--dl-max-defers", type=int, default=3, help="max times a 429'd candidate is deferred+re-queued before counting as an error")
     p.add_argument("--dl-defer-delay-s", type=float, default=120.0, help="seconds a 429-deferred candidate waits before re-offer")
     p.add_argument("--defer-queue-max", type=int, default=20000, help="bounded queue of 429-deferred candidates")
-    p.add_argument("--pacer-start-rate", type=float, default=5.0, help="global aimd pacer start rate (req/s) for the deezer cdn")
-    p.add_argument("--pacer-max-rate", type=float, default=24.0, help="global aimd pacer max rate (req/s)")
+    p.add_argument("--pacer-start-rate", type=float, default=5.0, help="global aimd pacer start rate (req/s) for the deezer cdn (must stay <= tripwire)")
+    p.add_argument("--pacer-max-rate", type=float, default=10.0, help="global aimd pacer HARD CEILING (req/s) for the deezer cdn — never ramp into the sticky per-ip penalty zone (>~20 req/s)")
     p.add_argument("--pacer-min-rate", type=float, default=1.0, help="global aimd pacer min rate (req/s) after multiplicative decrease")
     p.add_argument("--pacer-burst", type=float, default=8.0, help="global aimd pacer token bucket burst capacity")
     p.add_argument("--pacer-cooldown-s", type=float, default=10.0, help="base global cooldown pause on a cdn 429 (escalates x1.5 on repeat hits, cap 8x)")
     p.add_argument("--pacer-clean-window-s", type=float, default=15.0, help="clean seconds without 429 before the pacer ramps up additively")
     p.add_argument("--pacer-additive-step", type=float, default=1.0, help="additive rate increase (req/s) per clean window")
     p.add_argument("--download-queue-max", type=int, default=500, help="bounded resolved-url queue (preview urls expire in ~15-30m)")
-    p.add_argument("--task-queue-max", type=int, default=256, help="bounded artist/track task queue")
-    p.add_argument("--miss-queue-max", type=int, default=20000, help="bounded deezer-miss queue for the itunes fallback worker")
-    p.add_argument("--itunes-interval-s", type=float, default=3.1, help="min seconds between iTunes API calls (~20 req/min limit)")
+    p.add_argument("--task-queue-max", type=int, default=256, help="bounded artist/track task queue (per source)")
     p.add_argument("--max-albums-per-artist", type=int, default=10)
     p.add_argument("--itunes-limit", type=int, default=200)
     p.add_argument("--itunes-country", type=str, default="US")
@@ -2358,9 +2374,10 @@ def main(argv: list[str] | None = None) -> int:
     )
     print(
         f"[harvest] pipeline: deezer_workers={args.deezer_workers} deezer_req_per_s={args.deezer_req_per_s} "
+        f"itunes_workers={args.itunes_workers} itunes_req_per_s={args.itunes_req_per_s} "
         f"download_workers={args.download_workers} dl_queue_max={args.download_queue_max} dl_attempts={args.dl_max_attempts} "
-        f"pacer_start={args.pacer_start_rate}/s pacer_max={args.pacer_max_rate}/s defer_delay={args.dl_defer_delay_s}s "
-        f"itunes_fallback=1x{args.itunes_interval_s}s resolve_only={args.resolve_only}",
+        f"pacer_start={args.pacer_start_rate}/s pacer_max={args.pacer_max_rate}/s (HARD CEILING) defer_delay={args.dl_defer_delay_s}s "
+        f"resolve_only={args.resolve_only}",
         flush=True,
     )
 
@@ -2377,7 +2394,7 @@ def main(argv: list[str] | None = None) -> int:
                 f"skip_covered={stats.tracks_skip_covered:,} skip_blocked={stats.tracks_skip_blocked:,} "
                 f"skip_dup={stats.tracks_skip_duplicate:,} skip_baddir={stats.tracks_skip_bad_duration:,} "
                 f"ffprobe_fb={stats.probe_ffprobe_fallbacks:,} "
-                f"err={stats.tracks_err:,} q_task={ctx.task_q.qsize()} q_dl={ctx.dl_q.qsize()} q_miss={ctx.miss_q.qsize()} "
+                f"err={stats.tracks_err:,} q_task={ctx.task_q.qsize()} q_it={ctx.it_task_q.qsize()} q_dl={ctx.dl_q.qsize()} "
                 f"up={stats.bytes_uploaded / (1024**3):.2f} GiB shards={stats.shards_uploaded} rate={rate:.2f} tracks/s "
                 f"pacer={prate:.1f}/s cd={pcd:.0f}s p429={p429} "
                 f"dz_req={dzr} (429={dz4} quota={dzq}) it_req={itr} (429={it4})",
@@ -2445,9 +2462,11 @@ def main(argv: list[str] | None = None) -> int:
         "pipeline": {
             "deezer_workers": args.deezer_workers,
             "deezer_req_per_s": args.deezer_req_per_s,
+            "itunes_workers": args.itunes_workers,
+            "itunes_req_per_s": args.itunes_req_per_s,
             "download_workers": args.download_workers,
             "download_queue_max": args.download_queue_max,
-            "itunes_interval_s": args.itunes_interval_s,
+            "pacer_max_rate": args.pacer_max_rate,
         },
         "bandcamp_enabled": bool(args.enable_bandcamp_tail),
         "bandcamp_artists_tried": stats.bandcamp_artists_tried,

@@ -793,8 +793,8 @@ def test_pipeline_end_to_end_with_fakes(tmp_path: Path, monkeypatch: pytest.Monk
         min_free_disk_gib=0.0, stats=stats, upload_workers=1,
     )
     args = H.parse_args([
-        "--targets", "x", "--deezer-workers", "4", "--download-workers", "4",
-        "--download-queue-max", "8", "--task-queue-max", "8", "--miss-queue-max", "8",
+        "--targets", "x", "--deezer-workers", "4", "--itunes-workers", "4", "--download-workers", "4",
+        "--download-queue-max", "8", "--task-queue-max", "8",
     ])
     artist_rows = [
         {"record_type": "artist_target", "artist": "Alpha", "norm_artist": "alpha", "deezer_artist_id": "1"},
@@ -817,10 +817,14 @@ def test_pipeline_end_to_end_with_fakes(tmp_path: Path, monkeypatch: pytest.Monk
     )
 
     def fake_dz_artist(client: object, name: str, hint: str, max_albums: int) -> list[dict]:
+        # Alpha: 2 tracks (Shared Song overlaps with itunes, Dz Only Song is deezer-only)
+        # Beta: 0 tracks (deezer miss -> itunes covers)
+        # Gamma: 1 track (Shared Song overlaps with itunes)
         n = {"Alpha": 2, "Beta": 0, "Gamma": 1}[name]
+        titles = {"Alpha": ["Shared Song", "Dz Only Song"], "Beta": [], "Gamma": ["Shared Song"]}[name]
         return [
             {
-                "source": "deezer_preview", "artist": name, "title": f"Song {i}",
+                "source": "deezer_preview", "artist": name, "title": titles[i],
                 "preview_url": f"https://x/{name}{i}.mp3", "deezer_track_id": f"{name}{i}",
                 "duration_s": 30.0,
             }
@@ -828,13 +832,18 @@ def test_pipeline_end_to_end_with_fakes(tmp_path: Path, monkeypatch: pytest.Monk
         ]
 
     def fake_it_artist(client: object, name: str, limit: int, country: str) -> list[dict]:
+        # Every artist gets Shared Song (overlaps deezer for Alpha/Gamma) + It Only Song
         return [
             {
-                "source": "itunes_preview", "artist": name, "title": f"It Song {i}",
-                "preview_url": f"https://x/it{name}{i}.m4a", "itunes_track_id": f"it{name}{i}",
+                "source": "itunes_preview", "artist": name, "title": "Shared Song",
+                "preview_url": f"https://x/it{name}0.m4a", "itunes_track_id": f"it{name}0",
                 "duration_s": 30.0,
-            }
-            for i in range(2)
+            },
+            {
+                "source": "itunes_preview", "artist": name, "title": "It Only Song",
+                "preview_url": f"https://x/it{name}1.m4a", "itunes_track_id": f"it{name}1",
+                "duration_s": 30.0,
+            },
         ]
 
     monkeypatch.setattr(H, "_deezer_artist_candidates", fake_dz_artist)
@@ -851,17 +860,20 @@ def test_pipeline_end_to_end_with_fakes(tmp_path: Path, monkeypatch: pytest.Monk
     packer.flush_shard(wait=True)
     packer.close()
 
-    # alpha 2 (deezer) + beta 0 deezer -> itunes fallback 2 + gamma 1 (deezer) = 5 tracks
-    assert stats.tracks_ok == 5
-    assert stats.tracks_ok_deezer == 3
-    assert stats.tracks_ok_itunes == 2
-    assert stats.itunes_misses == 1
+    # Both pools resolve every artist in parallel; dedup by norm key in accept_candidate.
+    # Alpha: dz={Shared Song, Dz Only Song} + it={Shared Song, It Only Song} -> 3 unique
+    # Beta:  dz={} + it={Shared Song, It Only Song} -> 2 unique
+    # Gamma: dz={Shared Song} + it={Shared Song, It Only Song} -> 2 unique
+    # Total: 7 unique tracks; Shared Song deduped once each for Alpha + Gamma = 2 dups
+    assert stats.tracks_ok == 7, f"expected 7 unique tracks, got {stats.tracks_ok}"
+    assert stats.tracks_ok_deezer + stats.tracks_ok_itunes == 7
+    assert stats.tracks_skip_duplicate >= 2  # Shared Song deduped for Alpha + Gamma
     assert stats.tracks_err == 0
     names = sorted(drive.files)
     assert any(n.endswith(".tar") for n in names)
     assert any(n.endswith(".tar.json") for n in names)
     resume = json.loads((work / "resume_state_0000.json").read_text())
-    assert len(resume["completed_candidate_ids"]) == 5
+    assert len(resume["completed_candidate_ids"]) == 7
 
 
 # ---------------------------------------------------------------------------
