@@ -1443,7 +1443,7 @@ def main(argv: list[str] | None = None) -> int:
             stats.tracks_skip_bad_duration += 1
             dest.unlink(missing_ok=True)
             return False
-        md5h, sha = md5_and_sha256_file(dest)
+        md5h, sha, _fsize = md5_and_sha256_file(dest)
         audio_meta = {
             "arcname": arc,
             "bytes": nbytes,
