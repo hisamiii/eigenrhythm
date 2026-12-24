@@ -302,22 +302,32 @@ def compute_vocal_lyric_teacher_loss(
     pred_vocal_lyric: torch.Tensor,
     vocal_teacher_emb: torch.Tensor | None,
     vocal_teacher_mask: torch.Tensor | None = None,
+    vocal_teacher_weight: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """First-class static-shape encoder-only ASR vocal distillation loss (`Whisper-large-v3` / `Qwen3-ASR-1.7B`).
 
-    Zero dynamic control flow: returns exact `0.0` when `vocal_teacher_emb is None` or `vocal_teacher_mask`
-    is all-zero so XLA shapes remain 100% static whether ASR targets are present or absent.
+    Supports continuous per-track vocal probability weights `vocal_teacher_weight` (`p_vocal in [0, 1]`)
+    when provided (falling back to binary `vocal_teacher_mask` when absent).
+    Zero dynamic control flow: returns exact `0.0` when `vocal_teacher_emb is None` or effective
+    weights sum to zero so XLA shapes remain 100% static whether ASR targets are present or absent.
     """
     zero = pred_vocal_lyric.new_zeros((), dtype=torch.float32)
     if vocal_teacher_emb is None:
         return zero
     tgt, ok = sanitize_teacher_target(vocal_teacher_emb, valid_mask=vocal_teacher_mask)
+    if vocal_teacher_weight is not None:
+        w_raw = vocal_teacher_weight.to(device=pred_vocal_lyric.device, dtype=torch.float32)
+        w_fin = torch.isfinite(w_raw)
+        w_clean = torch.nan_to_num(w_raw, nan=0.0, posinf=0.0, neginf=0.0).clamp(min=0.0, max=1.0)
+        eff_w = torch.where(ok & w_fin, w_clean, torch.zeros_like(w_clean))
+    else:
+        eff_w = ok.float()
     pred = F.normalize(pred_vocal_lyric.float(), dim=-1, eps=1e-6)
     tgt_n = F.normalize(tgt, dim=-1, eps=1e-6)
-    denom = ok.float().sum()
+    denom = eff_w.sum()
     return torch.where(
         denom > 0.0,
-        ((1.0 - (pred * tgt_n).sum(dim=-1)) * ok.float()).sum() / denom.clamp_min(1.0),
+        ((1.0 - (pred * tgt_n).sum(dim=-1)) * eff_w).sum() / denom.clamp_min(1.0),
         zero,
     )
 
@@ -329,12 +339,13 @@ def compute_optional_teacher_distill_loss(
     *,
     vocal_teacher_emb: torch.Tensor | None = None,
     vocal_teacher_mask: torch.Tensor | None = None,
+    vocal_teacher_weight: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Static-shape optional offline teacher distillation hooks (default disabled when masks == 0).
 
     First-class optional input:
-      - `vocal_teacher_emb` + `vocal_teacher_mask`: `(B, teacher_vocal_lyric_dim)` encoder-only
-        `Whisper-large-v3` / `Qwen3-ASR-1.7B` hidden states (1 static forward pass per track).
+      - `vocal_teacher_emb` + `vocal_teacher_mask` + optional continuous `vocal_teacher_weight` (`p_vocal`):
+        `(B, teacher_vocal_lyric_dim)` encoder-only `Whisper-large-v3` / `Qwen3-ASR-1.7B` hidden states.
     Additional optional keys via `teacher_targets` / `teacher_masks`:
       - `vocal_lyric`, `mulan`, `bs_roformer_stems`, `acoustic_descriptors`.
     """
@@ -347,7 +358,12 @@ def compute_optional_teacher_distill_loss(
     voc_emb = vocal_teacher_emb if vocal_teacher_emb is not None else (teacher_targets or {}).get("vocal_lyric")
     voc_msk = vocal_teacher_mask if vocal_teacher_mask is not None else masks.get("vocal_lyric")
     if voc_emb is not None and "pred_vocal_lyric" in outputs:
-        total = total + compute_vocal_lyric_teacher_loss(outputs["pred_vocal_lyric"], voc_emb, voc_msk)
+        total = total + compute_vocal_lyric_teacher_loss(
+            outputs["pred_vocal_lyric"],
+            voc_emb,
+            voc_msk,
+            vocal_teacher_weight=vocal_teacher_weight,
+        )
 
     if not teacher_targets:
         return total
@@ -394,6 +410,7 @@ def compute_encoder_v3_aux_losses(
     ema_full_aspects: torch.Tensor | None = None,
     vocal_teacher_emb: torch.Tensor | None = None,
     vocal_teacher_mask: torch.Tensor | None = None,
+    vocal_teacher_weight: torch.Tensor | None = None,
     teacher_targets: Mapping[str, torch.Tensor] | None = None,
     teacher_masks: Mapping[str, torch.Tensor] | None = None,
     uniformity_cov_weight: float = 0.05,
@@ -456,6 +473,7 @@ def compute_encoder_v3_aux_losses(
             teacher_masks,
             vocal_teacher_emb=vocal_teacher_emb,
             vocal_teacher_mask=vocal_teacher_mask,
+            vocal_teacher_weight=vocal_teacher_weight,
         )
         if (teacher_targets or vocal_teacher_emb is not None)
         else outputs["aspects"].new_zeros((), dtype=torch.float32)

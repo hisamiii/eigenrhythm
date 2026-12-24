@@ -2086,6 +2086,7 @@ def test_audit3_lambdalr_base_lrs_are_python_floats(monkeypatch: pytest.MonkeyPa
     monkeypatch.setattr(torch.Tensor, "item", _spy_item)
     try:
         for _ in range(3):
+            opt.step()
             t731._step_scheduler_xla_safe(sched, opt, is_xla=True)
     finally:
         monkeypatch.setattr(torch.Tensor, "item", orig_item)
