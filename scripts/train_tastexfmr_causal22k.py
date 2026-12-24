@@ -55,6 +55,7 @@ from eigenrhythm.taste_xfmr.model import (  # noqa: E402
     UserTasteTransformer,
     pool_track_section_vectors,
 )
+from eigenrhythm.taste_xfmr.stage1_contract import score_user_candidates_fp32  # noqa: E402
 from eigenrhythm.taste_xfmr.multiplier_search import (  # noqa: E402
     _atomic_write_json,
     _is_no_decay_param,
@@ -735,29 +736,67 @@ def compute_dual_causal_loss(
             fn_e = same_art_e | same_trk_e
             fn_e.scatter_(1, pos_targets.unsqueeze(1), False)
 
+            # Killer #11: use the exact same shared fp32 Stage-1 scorer (`score_user_candidates_fp32`)
+            # as `eval_bridge.py` (including aspect_head + SkipVeto + crucible + temperature) so
+            # train and eval have 0.00 scoring drift!
+            has_aspects = getattr(model, "aspect_head", None) is not None
+            user_state_eval = model.encode_user_state(hist_audio, h_eng, kv_mask, cf_keep_mask=cf_keep)
+
             loss_e_sum = qf.new_zeros(())
             cnt_e = 0
             if cf_keep.any():
-                c_sec_on = model.encode_candidates(
-                    eval_cand_audio, cf_keep_mask=torch.ones((n_pool,), device=device, dtype=torch.bool)
+                us_on = {
+                    k: (v[cf_keep] if isinstance(v, torch.Tensor) and v.ndim >= 1 and v.shape[0] == B else v)
+                    for k, v in user_state_eval.items()
+                }
+                if has_aspects:
+                    c_sec_on, c_asp_on = model.encode_candidates(
+                        eval_cand_audio,
+                        cf_keep_mask=torch.ones((n_pool,), device=device, dtype=torch.bool),
+                        return_aspects=True,
+                    )
+                else:
+                    c_sec_on = model.encode_candidates(
+                        eval_cand_audio,
+                        cf_keep_mask=torch.ones((n_pool,), device=device, dtype=torch.bool),
+                    )
+                    c_asp_on = None
+                scored_on = score_user_candidates_fp32(
+                    model,
+                    us_on,
+                    c_sec_on,
+                    cand_aspects=c_asp_on,
+                    apply_temperature=True,
                 )
-                scores_on, _, _ = model.maxsim_head.score_sections(
-                    pos_sec_q[cf_keep], pos_w[cf_keep], c_sec_on
-                )
-                # score_sections() already scales by log_logit_scale.exp().clamp(1.0, 50.0).
-                logits_e_on = scores_on.float()
+                logits_e_on = scored_on["logits"].float()
                 logits_e_on = logits_e_on.masked_fill(fn_e[cf_keep], -1e4)
                 loss_e_sum = loss_e_sum + F.cross_entropy(logits_e_on, pos_targets[cf_keep], reduction="sum")
                 cnt_e += int(cf_keep.sum().item())
             if (~cf_keep).any():
-                c_sec_off = model.encode_candidates(
-                    eval_cand_audio, cf_keep_mask=torch.zeros((n_pool,), device=device, dtype=torch.bool)
+                us_off = {
+                    k: (v[~cf_keep] if isinstance(v, torch.Tensor) and v.ndim >= 1 and v.shape[0] == B else v)
+                    for k, v in user_state_eval.items()
+                }
+                if has_aspects:
+                    c_sec_off, c_asp_off = model.encode_candidates(
+                        eval_cand_audio,
+                        cf_keep_mask=torch.zeros((n_pool,), device=device, dtype=torch.bool),
+                        return_aspects=True,
+                    )
+                else:
+                    c_sec_off = model.encode_candidates(
+                        eval_cand_audio,
+                        cf_keep_mask=torch.zeros((n_pool,), device=device, dtype=torch.bool),
+                    )
+                    c_asp_off = None
+                scored_off = score_user_candidates_fp32(
+                    model,
+                    us_off,
+                    c_sec_off,
+                    cand_aspects=c_asp_off,
+                    apply_temperature=True,
                 )
-                scores_off, _, _ = model.maxsim_head.score_sections(
-                    pos_sec_q[~cf_keep], pos_w[~cf_keep], c_sec_off
-                )
-                # score_sections() already scales by log_logit_scale.exp().clamp(1.0, 50.0).
-                logits_e_off = scores_off.float()
+                logits_e_off = scored_off["logits"].float()
                 logits_e_off = logits_e_off.masked_fill(fn_e[~cf_keep], -1e4)
                 loss_e_sum = loss_e_sum + F.cross_entropy(logits_e_off, pos_targets[~cf_keep], reduction="sum")
                 cnt_e += int((~cf_keep).sum().item())
@@ -994,6 +1033,7 @@ def _save_ckpt(
     tmp = path.with_suffix(".pt.tmp")
     torch.save(
         {
+            "model_cfg": mcfg.to_dict(),
             "config": mcfg.to_dict(),
             "model_state": state_dict,
             "selected_source": selected_source,

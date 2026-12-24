@@ -43,6 +43,10 @@ from eigenrhythm.taste_xfmr.model import (
     TrackAudioFeatures,
     UserTasteTransformer,
 )
+from eigenrhythm.taste_xfmr.stage1_contract import (
+    extract_checkpoint_model_cfg,
+    score_user_candidates_fp32,
+)
 from eigenrhythm.taste_xfmr.train import (
     CatalogAudioStore,
     assert_state_dict_finite,
@@ -62,7 +66,7 @@ def load_tastexfmr_from_checkpoint(
         raise FileNotFoundError(f"TasteXfmr checkpoint not found: {p}")
     dev = torch.device(device)
     ckpt = torch.load(p, map_location=dev, weights_only=False)
-    cfg_dict = ckpt["model_cfg"]
+    cfg_dict = extract_checkpoint_model_cfg(ckpt)
     mcfg = TasteXfmrConfig(**cfg_dict)
     model = UserTasteTransformer(mcfg).to(dev)
     model.assert_no_item_id_tables()
@@ -283,7 +287,8 @@ def score_user_histories_with_tastexfmr(
             user_state = raw_model.encode_user_state(hist_audio, hist_eng, hist_mask_t)
             for c_start in range(0, n_items, c_chunk):
                 c_end = min(c_start + c_chunk, n_items)
-                scored = raw_model.score_candidate_sections(
+                scored = score_user_candidates_fp32(
+                    raw_model,
                     user_state,
                     cand_sections[c_start:c_end],
                     cand_aspects=(cand_aspects[c_start:c_end] if cand_aspects is not None else None),

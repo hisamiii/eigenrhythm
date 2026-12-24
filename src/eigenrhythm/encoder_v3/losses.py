@@ -405,8 +405,17 @@ def compute_encoder_v3_aux_losses(
     dino_preview_weight: float = 0.0,
     optional_teacher_weight: float = 0.25,
     include_taste_direct: bool = True,
+    require_ref_if_anchor_enabled: bool = False,
 ) -> EncoderV3LossOutput:
     """Compute all auxiliary `EncoderV3` regularization, cross-aspect decorr, `#622b` + `v3_init` anchors, opt-in DINO-A, and masked vocal/teacher losses."""
+    if require_ref_if_anchor_enabled and ref_622b_outputs is None:
+        if float(anchor_622b_weight) > 0.0 or float(anchor_v3_aspect_weight) > 0.0:
+            raise ValueError(
+                "FAIL-CLOSED: anchor loss enabled "
+                f"(anchor_622b_weight={float(anchor_622b_weight)}, "
+                f"anchor_v3_aspect_weight={float(anchor_v3_aspect_weight)}) "
+                "but ref_622b_outputs is None!"
+            )
     l_cov, l_var = compute_aspect_uniformity_loss(
         outputs["aspects"],
         valid_mask=valid_mask,
