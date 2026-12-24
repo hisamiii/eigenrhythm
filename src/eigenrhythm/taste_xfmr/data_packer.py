@@ -412,6 +412,8 @@ class ZeroLeakageBlocklist:
     blocked_artist_titles_collapsed: set[str] = field(default_factory=set)
     blocked_rec_mbids: set[str] = field(default_factory=set)
     blocked_art_mbids: set[str] = field(default_factory=set)
+    blocked_deezer_artist_ids: set[str] = field(default_factory=set)
+    blocked_itunes_artist_ids: set[str] = field(default_factory=set)
     loaded_sources: list[str] = field(default_factory=list)
 
     def add_blocked_user(
@@ -816,7 +818,7 @@ class ZeroLeakageBlocklist:
                         bl.add_blocked_track(artist=art or None, title=tit or None)
             bl.loaded_sources.append(str(mtt_csv))
 
-        # 7. Wave-4 external track-ID blocklist (namespaced deezer/itunes IDs + union recording MBIDs).
+        # 7. Wave-4 external track-ID + artist blocklist (namespaced deezer/itunes IDs + union MBIDs + artists).
         # Gate strictly on `include_ug1k_meta` because wave4_blocklist.json is a p6 + ug1k union:
         # foreign-only ug1k checks (`include_ug1k_meta=False`) must never self-wipe ug1k's own catalog.
         w4_bl = root / "wave4_expansion/wave4_blocklist.json"
@@ -829,6 +831,43 @@ class ZeroLeakageBlocklist:
             for m in w4_d.get("blocked_recording_mbids", []):
                 if m:
                     bl.blocked_rec_mbids.add(str(m).strip().lower())
+            for am in w4_d.get("blocked_artist_mbids", []):
+                amb_l = str(am).strip().lower()
+                if amb_l and amb_l not in MUSICBRAINZ_SPA_MBIDS:
+                    bl.blocked_art_mbids.add(amb_l)
+            for da in w4_d.get("blocked_deezer_artist_ids", []):
+                das = str(da).strip()
+                if das and das.lower() != "none":
+                    bl.blocked_deezer_artist_ids.add(das)
+            for ia in w4_d.get("blocked_itunes_artist_ids", []):
+                ias = str(ia).strip()
+                if ias and ias.lower() != "none":
+                    bl.blocked_itunes_artist_ids.add(ias)
+            # Import Wave-4 artist blocks + stopword closure ("the"+ck, ck+"the") matching wave4.py
+            for a_tok in w4_d.get("blocked_artists", []):
+                na = normalize_artist(str(a_tok))
+                if na:
+                    bl.blocked_artists_norm.add(na)
+                    ck = collapse_artist_text(na)
+                    if ck:
+                        bl.blocked_artists_collapsed.add(ck)
+                        bl.blocked_artists_collapsed.add("the" + ck)
+                        bl.blocked_artists_collapsed.add(ck + "the")
+            for ck_raw in w4_d.get("blocked_artists_collapsed", []):
+                ck = str(ck_raw).strip().lower()
+                if ck:
+                    bl.blocked_artists_collapsed.add(ck)
+                    bl.blocked_artists_collapsed.add("the" + ck)
+                    bl.blocked_artists_collapsed.add(ck + "the")
+            for eb_raw in w4_d.get("blocked_ensemble_bases", []):
+                eb = normalize_artist(str(eb_raw))
+                if eb:
+                    bl.blocked_artists_norm.add(eb)
+                    ck = collapse_artist_text(eb)
+                    if ck:
+                        bl.blocked_artists_collapsed.add(ck)
+                        bl.blocked_artists_collapsed.add("the" + ck)
+                        bl.blocked_artists_collapsed.add(ck + "the")
             bl.loaded_sources.append(str(w4_bl))
 
         return bl

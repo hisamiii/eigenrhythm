@@ -177,14 +177,21 @@ def test_real_data_ro_blocklist_smoke_check() -> None:
     with pytest.raises(ZeroLeakageViolationError):
         b731.audit_manifest_rows([mutant], bl, raise_on_violation=True)
 
-    # Also smoke-check generated manifest sample if built
+    # Also smoke-check generated manifest (full file audit in aligned catalog artist space!) if built
     man_zst = _REPO_ROOT / "outputs/harvest_731/harvest_731_manifest.jsonl.zst"
     if man_zst.is_file():
+        emb_dir = data_dir / "wave4_v231_polish_embeddings"
+        w34_man = lb_dir / "stage2_wide_pairs/wave34_train_manifest.json"
+        if (emb_dir / "manifest.json").is_file() and w34_man.is_file():
+            cat = b731._load_catalog_index_and_manifests(
+                data_dir,
+                emb_dir,
+                MAIN_REPO / "outputs/wave0_multi_source_v2/canonical_mbid_to_catalog_idx.json",
+            )
+            b731.align_final_test_artist_ids_to_catalog(bl, cat["artist_ids"], wave34_manifest_path=w34_man)
         rows = h731.load_manifest_zst(man_zst)
         assert len(rows) > 100_000
-        # Audit first 5,000 + last 1,000 rows directly (full file already audited during build)
-        sample = rows[:5000] + rows[-1000:]
-        rep = b731.audit_manifest_rows(sample, bl, raise_on_violation=True)
+        rep = b731.audit_manifest_rows(rows, bl, raise_on_violation=True)
         assert rep["total_violations"] == 0
         # Verify strictly non-increasing priority_score sort
         scores = [float(r["priority_score"]) for r in rows]

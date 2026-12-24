@@ -1118,6 +1118,10 @@ def filter_candidate(
         "norm_title": key.split("||", 1)[1],
         "deezer_track_id": str(cand.get("deezer_track_id") or ""),
         "deezer_artist_id": str(cand.get("deezer_artist_id") or ""),
+        "itunes_track_id": str(cand.get("itunes_track_id") or ""),
+        "itunes_artist_id": str(cand.get("itunes_artist_id") or ""),
+        "catalog_track_id": str(cand.get("catalog_track_id") or ""),
+        "candidate_id": str(cand.get("candidate_id") or ""),
         "recording_mbid": str(cand.get("recording_mbid") or ""),
         "artist_mbid": str(cand.get("artist_mbid") or ""),
         "item_url": str(cand.get("item_url") or ""),
@@ -1240,7 +1244,7 @@ class PreviewShardPacker:
         added = 0
         sidecars = self.drive.list_files(self.folder_id, suffix=".tar.json")
         remote_tars = self.drive.list_files(self.folder_id, suffix=".tar")
-        remote_tar_names = {str(t.get("name", "")) for t in remote_tars}
+        remote_tar_by_name = {str(t.get("name", "")): t for t in remote_tars if t.get("name")}
         prefix = f"{SHARD_PREFIX}_{self.shard_index:04d}_"
         seed_prefixes = tuple(f"{SHARD_PREFIX}_{si:04d}_" for si in self.resume_from_shards)
         max_part = self.part_idx - 1
@@ -1252,23 +1256,49 @@ class PreviewShardPacker:
             if not is_own and not any(name.startswith(p) for p in seed_prefixes):
                 continue
             tar_name = name[: -len(".json")]
-            if tar_name not in remote_tar_names:
+            tar_meta = remote_tar_by_name.get(tar_name)
+            if tar_meta is None:
                 continue
             raw = self.drive.download_bytes(str(sc["id"]))
             doc = json.loads(raw.decode("utf-8"))
+            # Fail-closed integrity check when sidecar declares tar size/md5/sha256
+            if "tar_bytes" in doc and tar_meta.get("size") is not None:
+                if int(doc["tar_bytes"]) != int(tar_meta["size"]):
+                    print(
+                        f"[resume] SKIP mismatched tar_bytes for {tar_name}: "
+                        f"sidecar={doc['tar_bytes']} remote={tar_meta['size']}",
+                        flush=True,
+                    )
+                    continue
+            if "tar_md5" in doc and tar_meta.get("md5Checksum"):
+                if str(doc["tar_md5"]).lower() != str(tar_meta["md5Checksum"]).lower():
+                    print(
+                        f"[resume] SKIP mismatched tar_md5 for {tar_name}: "
+                        f"sidecar={doc['tar_md5']} remote={tar_meta['md5Checksum']}",
+                        flush=True,
+                    )
+                    continue
+            if "tar_sha256" in doc:
+                sha_s = str(doc["tar_sha256"]).lower()
+                remote_sha = str(tar_meta.get("sha256") or tar_meta.get("sha256Checksum") or "").lower()
+                if len(sha_s) != 64 or not all(ch in "0123456789abcdef" for ch in sha_s):
+                    print(f"[resume] SKIP invalid tar_sha256 in sidecar {name}", flush=True)
+                    continue
+                if remote_sha and sha_s != remote_sha:
+                    print(
+                        f"[resume] SKIP mismatched tar_sha256 for {tar_name}: "
+                        f"sidecar={sha_s} remote={remote_sha}",
+                        flush=True,
+                    )
+                    continue
             for cid in doc.get("completed_candidate_ids", []):
                 s = str(cid)
                 if s not in self.completed_ids:
                     self.completed_ids.add(s)
                     added += 1
+            # Advance part_idx ONLY from verified own-shard (tar, sidecar) pairs (never orphan tars)
             if is_own:
                 part_str = name[len(prefix): -len(".tar.json")]
-                if part_str.isdigit():
-                    max_part = max(max_part, int(part_str))
-        for tf_item in remote_tars:
-            tname = str(tf_item.get("name", ""))
-            if tname.startswith(prefix) and tname.endswith(".tar"):
-                part_str = tname[len(prefix): -len(".tar")]
                 if part_str.isdigit():
                     max_part = max(max_part, int(part_str))
         if max_part + 1 > self.part_idx:
@@ -1951,7 +1981,11 @@ def accept_candidate(ctx: PipelineContext, cand: dict[str, Any], *, want_key: st
             if ctx.args.max_tracks and stats.tracks_ok >= ctx.args.max_tracks:
                 ctx.stop.set()
         return True
-    return _offer(ctx, ctx.dl_q, ctx.dl_tracker, cand)
+    offered = _offer(ctx, ctx.dl_q, ctx.dl_tracker, cand)
+    if not offered:
+        with ctx.seen_lock:
+            ctx.seen_keys.discard(key)
+    return offered
 
 
 def deezer_resolver_worker(ctx: PipelineContext, wid: int) -> None:
@@ -2121,6 +2155,10 @@ def download_worker(ctx: PipelineContext, wid: int) -> None:
             else:
                 duration_ok = bool(probe.get("ok")) and (PREVIEW_MIN_DURATION_S <= dur <= PREVIEW_MAX_DURATION_S)
             if not duration_ok:
+                with ctx.seen_lock:
+                    dk = candidate_norm_key(cand)
+                    if dk:
+                        ctx.seen_keys.discard(dk)
                 with ctx.stats_lock:
                     stats.tracks_skip_bad_duration += 1
                 dest.unlink(missing_ok=True)
@@ -2166,6 +2204,11 @@ def download_worker(ctx: PipelineContext, wid: int) -> None:
                 if dest is not None:
                     dest.unlink(missing_ok=True)
                 continue
+            # Release seen_keys on failed download so a twin source (e.g. iTunes vs Deezer) can recover it
+            with ctx.seen_lock:
+                dk = candidate_norm_key(cand)
+                if dk:
+                    ctx.seen_keys.discard(dk)
             with ctx.stats_lock:
                 stats.tracks_err += 1
             print(f"[dl] error {cand.get('candidate_id')}: {exc}"[:200], flush=True)
@@ -2367,10 +2410,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return p.parse_args(argv)
 
 
-def _default_work_dir() -> Path:
+def _default_work_dir(*, min_free_gib: float = DEFAULT_MIN_FREE_DISK_GIB) -> Path:
+    """Pick the first writable workdir that actually has enough free capacity (not just 2-byte writable)."""
+    required_gib = float(min_free_gib) + 1.0
     for cand in (Path("/dev/shm/wave0_preview_tmp"), Path("/content/wave0_preview_tmp")):
         try:
             cand.mkdir(parents=True, exist_ok=True)
+            ok, _free_g = check_disk_guard(cand, required_gib)
+            if not ok:
+                continue
             probe = cand / ".write_probe"
             probe.write_bytes(b"ok")
             probe.unlink()

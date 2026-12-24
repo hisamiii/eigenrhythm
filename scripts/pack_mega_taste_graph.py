@@ -749,12 +749,12 @@ def main() -> int:
                     ev_rows.append((ts_i, it, c_val, fb_val))
 
                 if fb_for_u and ev_rows:
-                    last_ts_u = ev_rows[-1][0]
                     for fb_it, (fb_sc, fb_ts) in fb_for_u.items():
                         if fb_it in fb_applied or fb_it in blocked_tracks or fb_it in val_artist_tracks:
                             continue
-                        use_ts = fb_ts if fb_ts > 0 else last_ts_u
-                        ev_rows.append((use_ts, fb_it, 0.0 if fb_sc < 0 else 1.0, int(fb_sc)))
+                        if int(fb_ts) <= 0:
+                            continue
+                        ev_rows.append((int(fb_ts), fb_it, 0.0 if fb_sc < 0 else 1.0, int(fb_sc)))
                         fb_injected += 1
                     ev_rows.sort(key=lambda x: x[0])
 
@@ -795,7 +795,11 @@ def main() -> int:
             if blocklist.is_user_blocked(username=unorm)[0]:
                 continue
             rows = sorted(
-                ((ts, it, sc) for it, (sc, ts) in fb_dict.items() if it not in blocked_tracks and it not in val_artist_tracks),
+                (
+                    (int(ts), it, sc)
+                    for it, (sc, ts) in fb_dict.items()
+                    if int(ts) > 0 and it not in blocked_tracks and it not in val_artist_tracks
+                ),
                 key=lambda x: x[0],
             )
             if len(rows) < int(args.min_seq_len):
@@ -848,7 +852,22 @@ def main() -> int:
                 "fb_new_u": fb_new_u,
             },
         )
+        lb_audit_sidecar = lb_chunk.with_suffix(".audit.json")
+        lb_audit_sidecar.write_text(
+            json.dumps({"kept_usernames_lb": sorted(kept_usernames_lb)}),
+            encoding="utf-8",
+        )
         print(f"[mega] LB chunk saved: {lb_meta}", flush=True)
+    else:
+        lb_audit_sidecar = lb_chunk.with_suffix(".audit.json")
+        if not lb_audit_sidecar.is_file():
+            raise RuntimeError(
+                f"FAIL-CLOSED: resumed LB chunk {lb_chunk} missing required audit sidecar "
+                f"{lb_audit_sidecar}; refusing vacuous user-level zero-leakage audit."
+            )
+        kept_usernames_lb.update(
+            str(u) for u in json.loads(lb_audit_sidecar.read_text(encoding="utf-8")).get("kept_usernames_lb", [])
+        )
     chunk_files.append(lb_chunk)
     user_fb_map.clear()
 
@@ -903,8 +922,28 @@ def main() -> int:
             fb_chunks=fb_m,
             meta={"source_label": "MPD", "mpd_stats": mpd_stats},
         )
+        mpd_audit_sidecar = mpd_chunk.with_suffix(".audit.json")
+        mpd_audit_sidecar.write_text(
+            json.dumps(
+                {
+                    "kept_mpd_pids": sorted(int(p) for p in kept_mpd_pids),
+                    "kept_mpd_slices": sorted(str(s) for s in kept_mpd_slices),
+                }
+            ),
+            encoding="utf-8",
+        )
         print(f"[mega] MPD chunk saved: {mpd_meta}", flush=True)
     if mpd_chunk.is_file():
+        if not kept_mpd_pids and not kept_mpd_slices:
+            mpd_audit_sidecar = mpd_chunk.with_suffix(".audit.json")
+            if not mpd_audit_sidecar.is_file():
+                raise RuntimeError(
+                    f"FAIL-CLOSED: resumed MPD chunk {mpd_chunk} missing required audit sidecar "
+                    f"{mpd_audit_sidecar}; refusing vacuous MPD zero-leakage audit."
+                )
+            mpd_ad = json.loads(mpd_audit_sidecar.read_text(encoding="utf-8"))
+            kept_mpd_pids.update(int(p) for p in mpd_ad.get("kept_mpd_pids", []))
+            kept_mpd_slices.update(str(s) for s in mpd_ad.get("kept_mpd_slices", []))
         chunk_files.append(mpd_chunk)
 
     # 6. Parallel streaming of ALL 16 MLHD+ shards (0..f) with disk floor guard

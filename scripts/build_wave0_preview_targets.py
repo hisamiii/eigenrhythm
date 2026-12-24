@@ -272,6 +272,7 @@ def is_candidate_blocked(rec: Mapping[str, Any], blocklist: ZeroLeakageBlocklist
         and not str(rec.get("norm_artist") or "").strip()
         and not str(rec.get("artist_mbid") or "").strip()
         and not str(rec.get("deezer_artist_id") or "").strip()
+        and not str(rec.get("itunes_artist_id") or "").strip()
     ):
         return True, "missing_artist_identity_fail_closed"
     meta_in = {
@@ -281,9 +282,12 @@ def is_candidate_blocked(rec: Mapping[str, Any], blocklist: ZeroLeakageBlocklist
         "norm_title": str(rec.get("norm_title") or ""),
         "deezer_track_id": rec.get("deezer_track_id") or "",
         "deezer_artist_id": rec.get("deezer_artist_id") or "",
+        "itunes_track_id": rec.get("itunes_track_id") or "",
+        "itunes_artist_id": rec.get("itunes_artist_id") or "",
         "recording_mbid": rec.get("recording_mbid") or "",
         "artist_mbid": rec.get("artist_mbid") or "",
         "track_id": rec.get("catalog_track_id") or rec.get("candidate_id") or "",
+        "candidate_id": rec.get("candidate_id") or "",
     }
     cm = canonical_catalog_meta(meta_in)
     blocked, reason = blocklist.is_track_blocked(meta=cm)

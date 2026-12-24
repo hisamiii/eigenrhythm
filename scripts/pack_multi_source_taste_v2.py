@@ -132,19 +132,26 @@ def _user_hash12(prefix: str, raw_key: str) -> bytes:
 
 
 def _parse_iso_ts(val: Any) -> int:
+    """Parse timestamp to positive unix seconds; return -1 fail-closed when missing or unparseable."""
     if val is None:
-        return 0
+        return -1
+    if isinstance(val, bool):
+        return -1
     if isinstance(val, (int, float)):
-        return max(0, int(val))
+        if not np.isfinite(float(val)):
+            return -1
+        iv = int(val)
+        return iv if iv > 0 else -1
     s = str(val).strip()
     if not s:
-        return 0
+        return -1
     try:
         if s.endswith("Z"):
             s = s[:-1] + "+00:00"
-        return max(0, int(datetime.fromisoformat(s).timestamp()))
+        ts = int(datetime.fromisoformat(s).timestamp())
+        return ts if ts > 0 else -1
     except Exception:
-        return 0
+        return -1
 
 
 def collapse_double_scrobbles_arrays(
@@ -380,11 +387,13 @@ def compute_graded_engagement_v2(
 
 
 def resolve_causal_feedback_for_event(ts_event: int, fb_entry: tuple[int, int] | None) -> int:
-    """Apply explicit feedback causally: ignore future clicks where `fb_ts > ts_event`."""
+    """Apply explicit feedback causally: fail closed on missing/unparseable `fb_ts <= 0` or future clicks `fb_ts > ts_event`."""
     if fb_entry is None:
         return 0
     fb_score, fb_ts = fb_entry
-    if fb_ts > 0 and ts_event < fb_ts:
+    if int(fb_ts) <= 0:
+        return 0
+    if int(ts_event) < int(fb_ts):
         return 0
     return int(fb_score)
 
@@ -789,6 +798,7 @@ def stream_lb_feedback_dump(
         "love_events": 0,
         "blocked_users_dropped": 0,
         "blocked_tracks_dropped": 0,
+        "bad_ts_dropped": 0,
         "unique_users": 0,
     }
     if not mbid_to_idx:
@@ -866,6 +876,9 @@ def stream_lb_feedback_dump(
                     if not unorm:
                         continue
                     ts = _parse_iso_ts(rec.get("created"))
+                    if ts <= 0:
+                        stats["bad_ts_dropped"] += 1
+                        continue
                     prev = user_fb[unorm].get(idx)
                     if prev is None or ts >= prev[1]:
                         user_fb[unorm][idx] = (score, ts)
@@ -1454,14 +1467,14 @@ def main() -> int:
                     fb_applied_items.add(it)
                 ev_rows.append((ts_i, it, c_val, fb_val))
 
-            # Inject explicit feedback at its true timestamp fb_ts if not already causally tagged
+            # Inject explicit feedback strictly at its valid timestamp fb_ts (skip unparseable fb_ts <= 0)
             if fb_for_u and ev_rows:
-                last_ts_u = ev_rows[-1][0]
                 for fb_it, (fb_sc, fb_ts) in fb_for_u.items():
                     if fb_it in fb_applied_items or fb_it in blocked_tracks or fb_it in val_artist_tracks:
                         continue
-                    use_ts = fb_ts if fb_ts > 0 else last_ts_u
-                    ev_rows.append((use_ts, fb_it, 0.0 if fb_sc < 0 else 1.0, int(fb_sc)))
+                    if int(fb_ts) <= 0:
+                        continue
+                    ev_rows.append((int(fb_ts), fb_it, 0.0 if fb_sc < 0 else 1.0, int(fb_sc)))
                     lb_fb_injected_events += 1
                 ev_rows.sort(key=lambda x: x[0])
 
@@ -1496,7 +1509,11 @@ def main() -> int:
         if is_ub:
             continue
         rows = sorted(
-            ((ts, it, sc) for it, (sc, ts) in fb_dict.items() if it not in blocked_tracks and it not in val_artist_tracks),
+            (
+                (int(ts), it, sc)
+                for it, (sc, ts) in fb_dict.items()
+                if int(ts) > 0 and it not in blocked_tracks and it not in val_artist_tracks
+            ),
             key=lambda x: x[0],
         )
         if len(rows) < int(args.min_seq_len):

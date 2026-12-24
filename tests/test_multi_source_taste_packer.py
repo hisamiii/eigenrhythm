@@ -281,7 +281,8 @@ def test_graded_engagement_strict_causality_and_signals() -> None:
     assert resolve_causal_feedback_for_event(ts_event=1999, fb_entry=(1, 2000)) == 0
     assert resolve_causal_feedback_for_event(ts_event=2000, fb_entry=(-1, 2000)) == -1
     assert resolve_causal_feedback_for_event(ts_event=2500, fb_entry=(1, 2000)) == 1
-    assert resolve_causal_feedback_for_event(ts_event=1000, fb_entry=(-1, 0)) == -1
+    assert resolve_causal_feedback_for_event(ts_event=1000, fb_entry=(-1, 0)) == 0
+    assert resolve_causal_feedback_for_event(ts_event=1000, fb_entry=(-1, -1)) == 0
 
 
 def test_mpd_playlist_disables_sequential_skip_and_sticky() -> None:
