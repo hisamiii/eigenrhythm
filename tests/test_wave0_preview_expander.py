@@ -987,3 +987,31 @@ def test_probe_audio_auto_force_ffprobe_flag(tmp_path: Path, monkeypatch: pytest
     monkeypatch.setattr(H, "probe_audio_duration", fake_ffprobe)
     r = H.probe_audio_auto(p, force_ffprobe=True)
     assert r["verify_method"] == "ffprobe" and len(calls) == 1
+
+
+def test_accept_candidate_large_target_set_no_materialized_union(tmp_path: Path) -> None:
+    """Regression: accept_keys must not materialize set(per_artist) | target_track_keys
+    per candidate (measured 39.7 ms per 680k-element union -> gil convoy collapse)."""
+    import time as _time
+
+    ctx = _make_ctx(tmp_path)
+    ctx.target_track_keys = {f"artist{i}||song{i}" for i in range(200000)}
+    ctx.artist_track_keys = {"new artist": {"new artist||song x"}}
+    base = {"source": "deezer_preview", "artist": "New Artist", "preview_url": "https://x/p.mp3"}
+
+    t0 = _time.perf_counter()
+    n = 300
+    for i in range(n):
+        cand = dict(base, title=f"Song {i}", deezer_track_id=str(i))
+        H.accept_candidate(ctx, cand)
+    dt = _time.perf_counter() - t0
+    assert dt < 5.0, f"300 accept_candidate calls took {dt:.1f}s (materialized union regression)"
+
+    # semantics preserved: per_artist member accepted
+    assert H.accept_candidate(ctx, dict(base, title="Song X", deezer_track_id="x1")) is True
+    # target_track_keys member accepted (artist without explicit track targets)
+    assert H.accept_candidate(ctx, {"source": "deezer_preview", "artist": "Artist0", "title": "Song0",
+                                    "preview_url": "https://x/p.mp3", "deezer_track_id": "y1"}) is True
+    # outsider rejected
+    assert H.accept_candidate(ctx, {"source": "deezer_preview", "artist": "Nobody", "title": "Nothing",
+                                     "preview_url": "https://x/p.mp3", "deezer_track_id": "z1"}) is False

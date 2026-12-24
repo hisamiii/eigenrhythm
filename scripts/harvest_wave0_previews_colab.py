@@ -53,7 +53,7 @@ import urllib.request
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Container, Mapping
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 for _p in (str(_REPO_ROOT / "src"), str(_REPO_ROOT / "scripts")):
@@ -1060,7 +1060,7 @@ def filter_candidate(
     *,
     covered_keys: set[str],
     blocklist: ZeroLeakageBlocklist,
-    accept_keys: set[str] | None = None,
+    accept_keys: Container[str] | None = None,
     accept_artists: set[str] | None = None,
     seen_keys: set[str] | None = None,
 ) -> tuple[bool, str]:
@@ -1639,6 +1639,20 @@ def _offer(ctx: PipelineContext, q: queue.Queue, tracker: TaskTracker, item: Any
     return enqueued
 
 
+class _AnyOf:
+    """Non-materializing membership view over several sets (avoids copying a
+    680k-element target set per candidate: measured 39.7 ms per materialized
+    union vs 0.2 us per membership lookup)."""
+
+    __slots__ = ("sets",)
+
+    def __init__(self, *sets: Container[str]) -> None:
+        self.sets = sets
+
+    def __contains__(self, item: str) -> bool:
+        return any(item in s for s in self.sets)
+
+
 def accept_candidate(ctx: PipelineContext, cand: dict[str, Any], *, want_key: str | None = None) -> bool:
     """Filter (zero-leakage fail-closed + covered + target), dedup atomically, enqueue.
 
@@ -1651,12 +1665,12 @@ def accept_candidate(ctx: PipelineContext, cand: dict[str, Any], *, want_key: st
     key0 = candidate_norm_key(cand)
     na0 = key0.split("||", 1)[0] if key0 else ""
     if want_key is not None:
-        accept_keys: set[str] | None = {want_key}
-        accept_artists: set[str] | None = None
+        accept_keys: Container[str] | None = {want_key}
+        accept_artists: Container[str] | None = None
     else:
         per_artist = ctx.artist_track_keys.get(na0)
         if per_artist:
-            accept_keys = set(per_artist) | ctx.target_track_keys
+            accept_keys = _AnyOf(per_artist, ctx.target_track_keys)
             accept_artists = None
         else:
             accept_keys = ctx.target_track_keys
