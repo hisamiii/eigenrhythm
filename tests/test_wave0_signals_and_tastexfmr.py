@@ -164,27 +164,47 @@ def test_v2_signals_skip_proxy_duration_guard_and_val_isolation() -> None:
     assert int(sig_nodur["prev_is_skip_proxy"][3]) == 1
     assert float(sig_nodur["completion_v2"][0]) < 0.151
     assert int(sig_nodur["engagement_tier"][0]) == -2
+    # P1-7 rollback semantics: events 0 (dt=25s) and 2 (dt=30s) are rapid skips, so their
+    # play/session increments are rolled back causally before subsequent occurrences of item 0.
     assert int(sig_nodur["plays_so_far_track"][0]) == 1
-    assert int(sig_nodur["plays_so_far_track"][2]) == 2
-    assert int(sig_nodur["plays_so_far_track"][4]) == 3
-    assert int(sig_nodur["sessions_so_far_track"][4]) == 2
+    assert int(sig_nodur["plays_so_far_track"][2]) == 1
+    assert int(sig_nodur["plays_so_far_track"][4]) == 1
+    assert int(sig_nodur["sessions_so_far_track"][4]) == 1
     assert float(sig_nodur["causal_completion_v2"][0]) == pytest.approx(0.55, abs=1e-3)
-    assert float(sig_nodur["causal_completion_v2"][2]) == pytest.approx(0.80, abs=1e-3)
-    assert float(sig_nodur["causal_completion_v2"][4]) == pytest.approx(1.00, abs=1e-3)
+    assert float(sig_nodur["causal_completion_v2"][2]) == pytest.approx(0.55, abs=1e-3)
+    assert float(sig_nodur["causal_completion_v2"][4]) == pytest.approx(0.55, abs=1e-3)
+    # Non-skipped repeat mutant: when dt>=skip_max_sec (200s), repeats still increment 1 -> 2 -> 3
+    ts_nonskip = ts.copy()
+    ts_nonskip[1:] = ts_nonskip[1:] + 200
+    ts_nonskip[2:] = ts_nonskip[2:] + 200
+    ts_nonskip[3:] = ts_nonskip[3:] + 200
+    ts_nonskip[4:] = ts_nonskip[4:] + 200
+    sig_nonskip = mod.compute_user_signals_v2(items, arts, ts_nonskip, is_train=True)
+    assert int(sig_nonskip["is_skip_proxy"][0]) == 0
+    assert int(sig_nonskip["is_skip_proxy"][2]) == 0
+    assert int(sig_nonskip["plays_so_far_track"][0]) == 1
+    assert int(sig_nonskip["plays_so_far_track"][2]) == 2
+    assert int(sig_nonskip["plays_so_far_track"][4]) == 3
+    assert int(sig_nonskip["sessions_so_far_track"][4]) == 2
+    assert float(sig_nonskip["causal_completion_v2"][2]) == pytest.approx(0.80, abs=1e-3)
+    assert float(sig_nonskip["causal_completion_v2"][4]) == pytest.approx(1.00, abs=1e-3)
     # Item 1 played once >90d before end with >=50 subsequent events => one_and_done_90d=1 on train
     assert int(sig_nodur["is_one_and_done_90d_target"][1]) == 1
     # Val split strictly zeros retrospective one_and_done_90d target
     sig_val = mod.compute_user_signals_v2(items, arts, ts, is_train=False)
     assert int(sig_val["is_one_and_done_90d_target"].sum()) == 0
 
-    # With duration guard: item 0 has dur=45s (not >60s, fallback rapid); set dur=70s -> 25 < 35 (skip),
-    # set item 2 dur=65s -> 30 < 32.5 (skip), set item 0 dur=40s? Use dt=40s -> 40 >= 0.5*70 (suppressed)
+    # With duration guard: set dt=40s for event 0->1 with dur=70s -> 40 >= 0.5*70 (suppressed -> counts as valid play!),
+    # while event 2->3 remains dt=30s < 0.5*240 (skip -> rolled back before event 4!).
     ts2 = ts.copy()
     ts2[1:] = ts2[1:] + 15  # event 0->1 now 40s
     durs = np.array([70.0, 200.0, 240.0, 200.0], dtype=np.float32)
     sig_dur = mod.compute_user_signals_v2(items, arts, ts2, is_train=True, track_durations=durs)
     assert int(sig_dur["is_skip_proxy"][0]) == 0  # 40s >= 0.5 * 70s
     assert int(sig_dur["is_skip_proxy"][2]) == 1  # 30s < 0.5 * 240s
+    assert int(sig_dur["plays_so_far_track"][0]) == 1
+    assert int(sig_dur["plays_so_far_track"][2]) == 2  # event 0 was NOT a skip so it stayed committed!
+    assert int(sig_dur["plays_so_far_track"][4]) == 2  # event 2 WAS a skip so it rolled back!
 
 
 def test_build_shards_v2_fail_closed_guards(tmp_path: Path) -> None:

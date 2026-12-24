@@ -187,9 +187,12 @@ def _is_candidate_blocked(
         "norm_title": str(rec.get("norm_title") or ""),
         "deezer_track_id": rec.get("deezer_track_id") or "",
         "deezer_artist_id": rec.get("deezer_artist_id") or "",
+        "itunes_track_id": rec.get("itunes_track_id") or "",
+        "itunes_artist_id": rec.get("itunes_artist_id") or "",
         "recording_mbid": rec.get("recording_mbid") or "",
         "artist_mbid": rec.get("artist_mbid") or "",
         "track_id": rec.get("catalog_track_id") or rec.get("candidate_id") or "",
+        "candidate_id": rec.get("candidate_id") or "",
     }
     cm = canonical_catalog_meta(meta_in)
     blocked, reason = blocklist.is_track_blocked(
@@ -749,6 +752,7 @@ def _build_jamendo_candidates(
     *,
     min_dur_s: float,
     max_dur_s: float,
+    jamendo_meta_map: Mapping[str, Mapping[str, str]] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, int]]:
     rows: list[dict[str, Any]] = []
     stats: Counter[str] = Counter()
@@ -791,8 +795,28 @@ def _build_jamendo_candidates(
             shard = rel_path.split("/", 1)[0].zfill(2) if "/" in rel_path else "00"
 
             cinfo = jam_by_id.get(tid_str)
+            jmeta = jamendo_meta_map.get(tid_str) if jamendo_meta_map else None
             cidx = cinfo["catalog_idx"] if cinfo else None
             caid = cinfo["catalog_artist_id"] if cinfo else None
+            artist_raw = str((cinfo.get("artist_raw") or cinfo.get("norm_artist") or "") if cinfo else "")
+            title_raw = str((cinfo.get("title_raw") or cinfo.get("norm_title") or "") if cinfo else "")
+            norm_artist = str(cinfo.get("norm_artist") or "") if cinfo else ""
+            norm_title = str(cinfo.get("norm_title") or "") if cinfo else ""
+            artist_mbid = str(cinfo.get("artist_mbid") or "") if cinfo else ""
+            if jmeta:
+                if not artist_raw:
+                    artist_raw = str(jmeta.get("artist") or jmeta.get("artist_name") or "")
+                if not title_raw:
+                    title_raw = str(jmeta.get("title") or jmeta.get("track_name") or "")
+                if not norm_artist and artist_raw:
+                    norm_artist = normalize_artist(artist_raw)
+                if not norm_title and title_raw:
+                    norm_title = normalize_title(title_raw)
+                if not artist_mbid:
+                    artist_mbid = str(jmeta.get("artist_mbid") or "")
+            if not artist_raw.strip() and not norm_artist.strip() and not artist_mbid.strip() and caid is None:
+                stats["dropped_missing_artist_identity"] += 1
+                continue
             is_upgrade = bool(cinfo is not None and cinfo["duration_s"] <= 35.0)
             mt_u = int(t_users[cidx]) if cidx is not None else 0
             mt_p = int(t_plays[cidx]) if cidx is not None else 0
@@ -814,7 +838,7 @@ def _build_jamendo_candidates(
                 mega_artist_plays=ma_p,
                 lb_listeners=0,
                 fma_listens=0,
-                non_ascii=False,
+                non_ascii=has_non_ascii(artist_raw) or has_non_ascii(title_raw),
                 organic=organic,
                 has_mbid=has_mbid,
                 duration_s=dur,
@@ -835,18 +859,18 @@ def _build_jamendo_candidates(
                     "catalog_artist_id": caid,
                     "jamendo_artist_id": aid_str,
                     "jamendo_album_id": alb_str,
-                    "artist": str(cinfo.get("artist_raw") or cinfo.get("norm_artist") or "") if cinfo else "",
-                    "title": str(cinfo.get("title_raw") or cinfo.get("norm_title") or "") if cinfo else "",
-                    "norm_artist": str(cinfo.get("norm_artist") or "") if cinfo else "",
-                    "norm_title": str(cinfo.get("norm_title") or "") if cinfo else "",
+                    "artist": artist_raw,
+                    "title": title_raw,
+                    "norm_artist": norm_artist or normalize_artist(artist_raw),
+                    "norm_title": norm_title or normalize_title(title_raw),
                     "recording_mbid": rec_mbid,
-                    "artist_mbid": str(cinfo.get("artist_mbid") or "") if cinfo else "",
+                    "artist_mbid": artist_mbid,
                     "license": "CC (MTG-Jamendo)",
                     "tags": tags[:20],
                     "genre": next((t.split("---", 1)[1] for t in tags if t.startswith("genre---")), ""),
                     "duration_s": round(dur, 2),
                     "is_upgrade_from_30s": is_upgrade,
-                    "non_ascii": False,
+                    "non_ascii": has_non_ascii(artist_raw) or has_non_ascii(title_raw),
                     "organic": organic,
                     "has_mbid": has_mbid,
                     "mega_track_users": mt_u,
@@ -1128,10 +1152,54 @@ def parse_args() -> argparse.Namespace:
         default=_REPO_ROOT / "outputs/harvest_731",
         help="Output directory for manifest JSONL.zst, stats, and audit JSON.",
     )
+    p.add_argument(
+        "--jamendo-meta-tsv",
+        type=Path,
+        default=None,
+        help="Optional TSV/JSONL mapping jamendo track_id -> artist, title, artist_mbid.",
+    )
+    p.add_argument(
+        "--min-jamendo-kept",
+        type=int,
+        default=0,
+        help="Optional expected coverage gate: fail closed if kept Jamendo rows < this value.",
+    )
     p.add_argument("--min-dur-s", type=float, default=MIN_FULL_DURATION_S)
     p.add_argument("--max-dur-s", type=float, default=MAX_TRACK_DURATION_S)
     p.add_argument("--user-batch", type=int, default=2000)
     return p.parse_args()
+
+
+def _load_jamendo_meta_map(path: Path | None) -> dict[str, dict[str, str]]:
+    if path is None or not path.is_file():
+        return {}
+    out: dict[str, dict[str, str]] = {}
+    if path.suffix.lower() == ".jsonl":
+        with path.open("r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                rec = json.loads(line)
+                tid = str(rec.get("track_id") or "").strip()
+                if tid:
+                    out[tid] = {
+                        "artist": str(rec.get("artist") or rec.get("artist_name") or ""),
+                        "title": str(rec.get("title") or rec.get("track_name") or ""),
+                        "artist_mbid": str(rec.get("artist_mbid") or ""),
+                    }
+    else:
+        with path.open("r", encoding="utf-8", errors="replace", newline="") as f:
+            reader = csv.DictReader(f, delimiter="\t")
+            for rec in reader:
+                tid = str(rec.get("TRACK_ID") or rec.get("track_id") or "").strip()
+                if tid:
+                    out[tid] = {
+                        "artist": str(rec.get("ARTIST_NAME") or rec.get("artist_name") or rec.get("artist") or ""),
+                        "title": str(rec.get("TRACK_NAME") or rec.get("track_name") or rec.get("title") or ""),
+                        "artist_mbid": str(rec.get("ARTIST_MBID") or rec.get("artist_mbid") or ""),
+                    }
+    return out
 
 
 def main() -> int:
@@ -1190,9 +1258,20 @@ def main() -> int:
     fma_rows, fma_raw_stats = _build_fma_candidates(
         fma_tracks_csv, cat, mega, min_dur_s=args.min_dur_s, max_dur_s=args.max_dur_s
     )
+    jamendo_meta_map = _load_jamendo_meta_map(args.jamendo_meta_tsv)
     jam_rows, jam_raw_stats = _build_jamendo_candidates(
-        jamendo_tsv, cat, mega, min_dur_s=args.min_dur_s, max_dur_s=args.max_dur_s
+        jamendo_tsv,
+        cat,
+        mega,
+        min_dur_s=args.min_dur_s,
+        max_dur_s=args.max_dur_s,
+        jamendo_meta_map=jamendo_meta_map,
     )
+    if args.min_jamendo_kept > 0 and len(jam_rows) < int(args.min_jamendo_kept):
+        raise RuntimeError(
+            f"FAIL-CLOSED Jamendo coverage gate: kept={len(jam_rows)} < min_jamendo_kept={args.min_jamendo_kept} "
+            f"(stats={jam_raw_stats})"
+        )
     bc_rows, bc_raw_stats = _build_bandcamp_upgrade_candidates(cat, mega)
     w4_rows, w4_raw_stats = _build_wave4_queued_artist_targets(harvest_state_db)
 

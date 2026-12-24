@@ -57,6 +57,8 @@ from eigenrhythm.taste_xfmr.data_packer import (
 AUDIT_ID_FIELDS: tuple[str, ...] = (
     "deezer_track_id",
     "deezer_artist_id",
+    "itunes_track_id",
+    "itunes_artist_id",
     "recording_mbid",
     "artist_mbid",
     "art_norm",
@@ -120,9 +122,25 @@ def canonical_catalog_meta(rec: Mapping[str, Any]) -> dict[str, str]:
         elif stem.startswith("dz_"):
             dz_tid = stem[3:].strip()
 
+    it_tid = _clean_id(rec.get("itunes_track_id"))
+    if not it_tid:
+        for raw_k in (rec.get("track_id"), rec.get("candidate_id"), rec.get("stem")):
+            sk = _clean_id(raw_k, lower=True)
+            if sk.startswith("itunes_preview:"):
+                it_tid = sk.split(":", 1)[1].strip()
+                break
+            if sk.startswith("itunes:"):
+                it_tid = sk.split(":", 1)[1].strip()
+                break
+            if sk.startswith("it_"):
+                it_tid = sk[3:].strip()
+                break
+
     return {
         "deezer_track_id": dz_tid,
         "deezer_artist_id": _clean_id(rec.get("deezer_artist_id")),
+        "itunes_track_id": it_tid,
+        "itunes_artist_id": _clean_id(rec.get("itunes_artist_id")),
         "recording_mbid": _clean_id(rec.get("recording_mbid") or rec.get("rec_mbid"), lower=True),
         "artist_mbid": _clean_id(rec.get("artist_mbid") or rec.get("art_mbid"), lower=True),
         "art_norm": a_s,
@@ -272,6 +290,8 @@ class ZeroLeakageBlocklist:
 
     blocked_deezer_track_ids: set[str] = field(default_factory=set)
     blocked_deezer_artist_ids: set[str] = field(default_factory=set)
+    blocked_itunes_track_ids: set[str] = field(default_factory=set)
+    blocked_itunes_artist_ids: set[str] = field(default_factory=set)
     blocked_recording_mbids: set[str] = field(default_factory=set)
     blocked_artist_mbids: set[str] = field(default_factory=set)
     blocked_art_norm: set[str] = field(default_factory=set)
@@ -300,6 +320,8 @@ class ZeroLeakageBlocklist:
         return {
             "deezer_track_id": self.blocked_deezer_track_ids,
             "deezer_artist_id": self.blocked_deezer_artist_ids,
+            "itunes_track_id": self.blocked_itunes_track_ids,
+            "itunes_artist_id": self.blocked_itunes_artist_ids,
             "recording_mbid": self.blocked_recording_mbids,
             "artist_mbid": self.blocked_artist_mbids,
             "art_norm": self.blocked_art_norm,
@@ -462,6 +484,8 @@ class ZeroLeakageBlocklist:
         bl.blocked_artist_mbids.difference_update(MB_SPECIAL_PURPOSE_ARTIST_MBIDS)
         bl.blocked_art_norm.update(base.blocked_artists_norm)
         bl.blocked_art_coll.update(base.blocked_artists_collapsed)
+        bl.blocked_deezer_artist_ids.update(getattr(base, "blocked_deezer_artist_ids", ()))
+        bl.blocked_itunes_artist_ids.update(getattr(base, "blocked_itunes_artist_ids", ()))
         for tid in base.blocked_track_ids:
             s_tid = str(tid).strip().lower()
             if s_tid.startswith("deezer:"):
@@ -472,6 +496,14 @@ class ZeroLeakageBlocklist:
                 num = s_tid[3:].strip()
                 if num:
                     bl.blocked_deezer_track_ids.add(num)
+            elif s_tid.startswith("itunes:"):
+                num = s_tid.split(":", 1)[1].strip()
+                if num:
+                    bl.blocked_itunes_track_ids.add(num)
+            elif s_tid.startswith("it_"):
+                num = s_tid[3:].strip()
+                if num:
+                    bl.blocked_itunes_track_ids.add(num)
         for at in base.blocked_artist_titles_norm:
             bl.blocked_art_title_norm.add(at.replace("|||", "||"))
         for atc in base.blocked_artist_titles_collapsed:
@@ -549,6 +581,8 @@ class ZeroLeakageBlocklist:
             "n_blocked_mpd_slices": len(self.blocked_mpd_slices),
             "n_blocked_deezer_track_ids": len(self.blocked_deezer_track_ids),
             "n_blocked_deezer_artist_ids": len(self.blocked_deezer_artist_ids),
+            "n_blocked_itunes_track_ids": len(self.blocked_itunes_track_ids),
+            "n_blocked_itunes_artist_ids": len(self.blocked_itunes_artist_ids),
             "n_blocked_recording_mbids": len(self.blocked_recording_mbids),
             "n_blocked_artist_mbids": len(self.blocked_artist_mbids),
             "n_blocked_art_norm": len(self.blocked_art_norm),
