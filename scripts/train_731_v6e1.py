@@ -56,6 +56,19 @@ from torch import nn
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(_REPO_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT / "src"))
+_SCRIPTS_DIR = Path(__file__).resolve().parent
+if str(_SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPTS_DIR))
+
+from extract_731_v3_stores_v6e1 import (  # noqa: E402
+    OnTheFlyTarWindowStore,
+    ShardedCompactWindowStore,
+    compute_window_store_content_hash,
+    fetch_vocal_teacher_tensors,
+    load_vocal_teacher_arrays,
+    resolve_slots_for_fetch,
+    validate_item_to_slot,
+)
 
 from eigenrhythm.audio_hstu import (  # noqa: E402
     ENGAGEMENT_TIER_EXPLORATORY,
@@ -1700,66 +1713,129 @@ class PreExtractedV3EmbeddingStore:
 
 
 class RawAudioWindowStore:
-    """Read-only memmap store of multi-window audio features (`S_max=6`) for Phase-2/3 GradCache co-training.
+    """Unified read-only multi-window audio store supporting `memmap_fp16`, `on_the_fly`, and `sharded_u8`.
 
-    Expected directory layout (all opened read-only `mmap_mode="r"`):
-      - `window_feats.npy`: `(N_items, S_max, 240, T_frames)` float16/float32
-      - `window_aux.npy`: `(N_items, S_max, T_frames, 4)` float16/float32
-      - `window_mask.npy`: `(N_items, S_max)` bool/uint8
-      - Optional: `vocal_teacher_emb.npy` `(N_items, D_voc)` + `vocal_teacher_mask.npy` `(N_items,)`
+    Transparently dispatches on `window_store_meta.json` (`storage_mode` / `window_storage_mode`) or
+    legacy flat `window_feats.npy`, exposing identical `.n_slots`, `.n_items`, `.item_to_slot`,
+    `.has_vocal_teachers`, `.content_hash`, and `.fetch_windows(..., by_slot=...)` across all modes.
     """
 
-    def __init__(self, shard_dir: str | Path, *, vocal_dim: int = 1280):
+    def __init__(
+        self,
+        shard_dir: str | Path,
+        *,
+        vocal_dim: int = 1280,
+        local_tar_root: str | Path | None = None,
+        max_decode_s: float | None = None,
+    ):
         self.shard_dir = Path(shard_dir)
         if not self.shard_dir.is_dir():
             raise FileNotFoundError(f"Raw audio shard directory not found: {self.shard_dir}")
+
+        meta_p = self.shard_dir / "window_store_meta.json"
+        self.meta: dict[str, Any] = json.loads(meta_p.read_text(encoding="utf-8")) if meta_p.is_file() else {}
+        raw_mode = str(self.meta.get("storage_mode") or self.meta.get("window_storage_mode") or "").strip()
+        if not raw_mode:
+            if (self.shard_dir / "window_feats.npy").is_file():
+                raw_mode = "memmap_fp16"
+            elif (self.shard_dir / "window_index.json").is_file():
+                raw_mode = "on_the_fly"
+            elif (self.shard_dir / "shards").is_dir():
+                raw_mode = "sharded_u8"
+            else:
+                raw_mode = "memmap_fp16"
+        if raw_mode not in ("memmap_fp16", "on_the_fly", "sharded_u8"):
+            raise ValueError(f"Unsupported RawAudioWindowStore storage_mode={raw_mode!r} in {self.shard_dir}")
+
+        self.storage_mode = raw_mode
+        self.vocal_dim = int(vocal_dim)
+        self._backend: OnTheFlyTarWindowStore | ShardedCompactWindowStore | None = None
+
+        if raw_mode == "on_the_fly":
+            backend = OnTheFlyTarWindowStore(
+                self.shard_dir,
+                vocal_dim=self.vocal_dim,
+                local_tar_root=local_tar_root,
+                max_decode_s=max_decode_s,
+            )
+            self._backend = backend
+            self.window_feats = None
+            self.window_aux = None
+            self.window_mask = None
+            self.n_slots = backend.n_slots
+            self.n_items = backend.n_items
+            self.max_windows = backend.max_windows
+            self.t_frames = backend.t_frames
+            self.item_to_slot = backend.item_to_slot
+            self.max_item_id = backend.max_item_id
+            self.vocal_teacher_emb = backend.vocal_teacher_emb
+            self.vocal_teacher_mask = backend.vocal_teacher_mask
+            self.vocal_teacher_weight = backend.vocal_teacher_weight
+            self.has_vocal_teachers = backend.has_vocal_teachers
+            self.content_hash = backend.content_hash
+            return
+
+        if raw_mode == "sharded_u8":
+            backend_u8 = ShardedCompactWindowStore(self.shard_dir, vocal_dim=self.vocal_dim)
+            self._backend = backend_u8
+            self.window_feats = None
+            self.window_aux = None
+            self.window_mask = None
+            self.n_slots = backend_u8.n_slots
+            self.n_items = backend_u8.n_items
+            self.max_windows = backend_u8.max_windows
+            self.t_frames = backend_u8.t_frames
+            self.item_to_slot = backend_u8.item_to_slot
+            self.max_item_id = backend_u8.max_item_id
+            self.vocal_teacher_emb = backend_u8.vocal_teacher_emb
+            self.vocal_teacher_mask = backend_u8.vocal_teacher_mask
+            self.vocal_teacher_weight = backend_u8.vocal_teacher_weight
+            self.has_vocal_teachers = backend_u8.has_vocal_teachers
+            self.content_hash = backend_u8.content_hash
+            return
+
         for req in ("window_feats.npy", "window_aux.npy", "window_mask.npy"):
             if not (self.shard_dir / req).is_file():
                 raise FileNotFoundError(f"Missing required audio shard file: {self.shard_dir / req}")
         self.window_feats = np.load(self.shard_dir / "window_feats.npy", mmap_mode="r")
         self.window_aux = np.load(self.shard_dir / "window_aux.npy", mmap_mode="r")
         self.window_mask = np.load(self.shard_dir / "window_mask.npy", mmap_mode="r")
-        self.n_items = int(self.window_feats.shape[0])
+        self.n_slots = int(self.window_feats.shape[0])
+        self.n_items = self.n_slots
         self.max_windows = int(self.window_feats.shape[1])
         self.t_frames = int(self.window_feats.shape[3])
-        self.vocal_dim = int(vocal_dim)
 
-        v_emb_p = self.shard_dir / "vocal_teacher_emb.npy"
-        v_msk_p = self.shard_dir / "vocal_teacher_mask.npy"
-        v_wgt_p = self.shard_dir / "vocal_teacher_weight.npy"
         slot_p = self.shard_dir / "item_to_slot.npy"
-        self.vocal_teacher_emb = np.load(v_emb_p, mmap_mode="r") if v_emb_p.is_file() else None
-        self.vocal_teacher_mask = np.load(v_msk_p, mmap_mode="r") if v_msk_p.is_file() else None
-        self.vocal_teacher_weight = np.load(v_wgt_p, mmap_mode="r") if v_wgt_p.is_file() else None
-        self.has_vocal_teachers = bool(
-            self.vocal_teacher_emb is not None
-            and (self.vocal_teacher_mask is not None or self.vocal_teacher_weight is not None)
+        raw_slot = np.load(slot_p, mmap_mode="r") if slot_p.is_file() else None
+        self.item_to_slot = validate_item_to_slot(raw_slot, n_slots=self.n_slots)
+        self.max_item_id = int(self.item_to_slot.shape[0]) if self.item_to_slot is not None else self.n_slots
+        (
+            self.vocal_teacher_emb,
+            self.vocal_teacher_mask,
+            self.vocal_teacher_weight,
+            self.has_vocal_teachers,
+        ) = load_vocal_teacher_arrays(self.shard_dir, n_slots=self.n_slots)
+        self.content_hash = compute_window_store_content_hash(
+            self.shard_dir,
+            storage_mode="memmap_fp16",
+            n_slots=self.n_slots,
+            max_windows=self.max_windows,
+            item_to_slot=self.item_to_slot,
+            window_feats_shape=tuple(self.window_feats.shape),
+            window_feats_dtype=self.window_feats.dtype,
+            window_aux_shape=tuple(self.window_aux.shape),
+            window_aux_dtype=self.window_aux.dtype,
         )
-        self.item_to_slot = np.load(slot_p, mmap_mode="r") if slot_p.is_file() else None
-        if self.item_to_slot is not None:
-            # Killer #10: fail-closed verification of item_to_slot identity mapping
-            if not np.issubdtype(self.item_to_slot.dtype, np.integer) or self.item_to_slot.ndim != 1:
-                raise ValueError(
-                    f"FAIL-CLOSED (Killer #10): item_to_slot must be 1D integer array, "
-                    f"got shape={self.item_to_slot.shape} dtype={self.item_to_slot.dtype}"
-                )
-            slots_arr = np.asarray(self.item_to_slot, dtype=np.int64)
-            valid_slots = slots_arr[slots_arr >= 0]
-            if valid_slots.size > 0:
-                if int(valid_slots.max()) >= self.n_items:
-                    raise ValueError(
-                        f"FAIL-CLOSED (Killer #10): item_to_slot max={int(valid_slots.max())} >= n_items={self.n_items}"
-                    )
-                if np.unique(valid_slots).size != valid_slots.size:
-                    raise ValueError(
-                        "FAIL-CLOSED (Killer #10): item_to_slot contains duplicate non-negative slot indices!"
-                    )
-        self.max_item_id = int(self.item_to_slot.shape[0]) if self.item_to_slot is not None else self.n_items
-        h_store = hashlib.sha256()
-        h_store.update(f"{self.window_feats.shape}:{self.window_feats.dtype}:{self.window_aux.shape}:{self.window_aux.dtype}".encode("utf-8"))
-        if self.item_to_slot is not None:
-            h_store.update(np.ascontiguousarray(self.item_to_slot, dtype=np.int64).tobytes())
-        self.content_hash = h_store.hexdigest()
+        expected_hash = str(self.meta.get("content_hash") or "").strip()
+        if expected_hash and self.content_hash != expected_hash:
+            raise ValueError(
+                f"FAIL-CLOSED: memmap_fp16 window_store_meta.json content_hash mismatch: "
+                f"meta={expected_hash[:12]} != computed={self.content_hash[:12]}"
+            )
+
+    def close(self) -> None:
+        if self._backend is not None:
+            self._backend.close()
 
     def fetch_windows(
         self,
@@ -1769,20 +1845,27 @@ class RawAudioWindowStore:
         device: torch.device,
         keep_windows_on_host: bool = False,
         window_dtype: torch.dtype | None = None,
-    ) -> dict[str, torch.Tensor]:
-        ids = np.asarray(item_ids, dtype=np.int64)
-        vm = np.asarray(valid_mask, dtype=bool)
-        if np.any(vm):
-            v_ids = ids[vm]
-            if int(v_ids.min()) < 0 or int(v_ids.max()) >= self.max_item_id:
-                raise IndexError(f"item_idx out of bounds [0, {self.max_item_id}): min={v_ids.min()} max={v_ids.max()}")
-        safe_ids = np.where(vm, ids, 0)
-        if self.item_to_slot is not None:
-            slots = np.asarray(self.item_to_slot[safe_ids], dtype=np.int64)
-            if np.any(vm & (slots < 0)):
-                missing = ids[vm & (slots < 0)][:8].tolist()
-                raise IndexError(f"item_idx missing from compact item_to_slot map: {missing}")
-            safe_ids = np.where(vm, slots, 0)
+        by_slot: bool = False,
+    ) -> dict[str, torch.Tensor | None]:
+        if self._backend is not None:
+            return self._backend.fetch_windows(
+                item_ids,
+                valid_mask,
+                device=device,
+                keep_windows_on_host=keep_windows_on_host,
+                window_dtype=window_dtype,
+                by_slot=by_slot,
+            )
+
+        safe_slots, vm = resolve_slots_for_fetch(
+            item_ids,
+            valid_mask,
+            n_slots=self.n_slots,
+            max_item_id=self.max_item_id,
+            item_to_slot=self.item_to_slot,
+            by_slot=by_slot,
+        )
+        assert self.window_feats is not None and self.window_aux is not None and self.window_mask is not None
         # MFU fix: when source memmap is fp16 and target is bf16/fp16/None, keep the host gather
         # in np.float16 (kills the 4.25 GB transient fp32 host copy at U=1024!) and cast directly
         # fp16 -> bf16 in PyTorch; never downcast float32 source -> np.float16 when targeting bf16.
@@ -1791,9 +1874,9 @@ class RawAudioWindowStore:
             src_is_fp16 and window_dtype in (None, torch.bfloat16)
         )
         np_dt = np.float16 if use_fp16_np else np.float32
-        wf = np.array(self.window_feats[safe_ids], dtype=np_dt, copy=True)
-        wa = np.array(self.window_aux[safe_ids], dtype=np_dt, copy=True)
-        wm = np.array(self.window_mask[safe_ids], dtype=bool, copy=True)
+        wf = np.array(self.window_feats[safe_slots], dtype=np_dt, copy=True)
+        wa = np.array(self.window_aux[safe_slots], dtype=np_dt, copy=True)
+        wm = np.array(self.window_mask[safe_slots], dtype=bool, copy=True)
         wf[~vm] = 0.0
         wa[~vm] = 0.0
         wm[~vm] = False
@@ -1804,29 +1887,15 @@ class RawAudioWindowStore:
             t_wf = t_wf.to(dtype=window_dtype)
             t_wa = t_wa.to(dtype=window_dtype)
 
-        t_ve: torch.Tensor | None = None
-        t_vm: torch.Tensor | None = None
-        t_vw: torch.Tensor | None = None
-        if self.has_vocal_teachers and self.vocal_teacher_emb is not None:
-            ve = np.array(self.vocal_teacher_emb[safe_ids], dtype=np.float32, copy=True)
-            if self.vocal_teacher_weight is not None:
-                vw_raw = np.array(self.vocal_teacher_weight[safe_ids], dtype=np.float32, copy=True)
-                vw_fin = np.isfinite(vw_raw)
-                vw = np.clip(np.where(vw_fin, vw_raw, 0.0), 0.0, 1.0).astype(np.float32)
-            else:
-                vw = None
-            if self.vocal_teacher_mask is not None:
-                v_ok = np.array(self.vocal_teacher_mask[safe_ids], dtype=bool, copy=True) & vm
-            else:
-                assert vw is not None
-                v_ok = (vw > 0.0) & vm
-            if vw is not None:
-                vw = np.where(v_ok, vw, 0.0).astype(np.float32)
-                v_ok = v_ok & (vw > 0.0)
-                t_vw = torch.from_numpy(vw).to(device=win_dev)
-            ve[~v_ok] = 0.0
-            t_ve = torch.from_numpy(ve).to(device=win_dev)
-            t_vm = torch.from_numpy(v_ok).to(device=win_dev)
+        t_ve, t_vm, t_vw = fetch_vocal_teacher_tensors(
+            safe_slots,
+            vm,
+            has_vocal_teachers=self.has_vocal_teachers,
+            vocal_teacher_emb=self.vocal_teacher_emb,
+            vocal_teacher_mask=self.vocal_teacher_mask,
+            vocal_teacher_weight=self.vocal_teacher_weight,
+            device=win_dev,
+        )
 
         return {
             "window_feats": t_wf.to(device=win_dev),
@@ -1836,6 +1905,22 @@ class RawAudioWindowStore:
             "vocal_teacher_mask": t_vm,
             "vocal_teacher_weight": t_vw,
         }
+
+
+def open_raw_audio_window_store(
+    store_dir: str | Path,
+    *,
+    vocal_dim: int = 1280,
+    local_tar_root: str | Path | None = None,
+    max_decode_s: float | None = None,
+) -> RawAudioWindowStore:
+    """Unified factory opening `memmap_fp16`, `on_the_fly`, or `sharded_u8` window stores cleanly."""
+    return RawAudioWindowStore(
+        store_dir,
+        vocal_dim=vocal_dim,
+        local_tar_root=local_tar_root,
+        max_decode_s=max_decode_s,
+    )
 
 
 class DeterministicHashAudioStore:
@@ -1902,7 +1987,9 @@ class DeterministicHashAudioStore:
         device: torch.device,
         keep_windows_on_host: bool = False,
         window_dtype: torch.dtype | None = None,
-    ) -> dict[str, torch.Tensor]:
+        by_slot: bool = False,
+    ) -> dict[str, torch.Tensor | None]:
+        _ = by_slot
         U = int(len(item_ids))
         use_fp16_np = window_dtype == torch.float16
         np_dt = np.float16 if use_fp16_np else np.float32
@@ -2276,8 +2363,16 @@ def _move_step_inputs_to_device(
 class AudioCatalogSampler:
     """Uniform sampler over ALL `N_audio` tracks in `RawAudioWindowStore` (~700k coverage for Stage 2)."""
 
-    def __init__(self, n_items: int, *, item_to_slot: np.ndarray | None = None, seed: int = 42):
-        if item_to_slot is not None:
+    def __init__(
+        self,
+        n_items: int,
+        *,
+        item_to_slot: np.ndarray | None = None,
+        use_slot_ids: bool = False,
+        seed: int = 42,
+    ):
+        self.use_slot_ids = bool(use_slot_ids)
+        if (not self.use_slot_ids) and item_to_slot is not None:
             valid_ids = np.flatnonzero(np.asarray(item_to_slot, dtype=np.int64) >= 0).astype(np.int64)
             if valid_ids.size == 0:
                 raise ValueError("AudioCatalogSampler: item_to_slot has zero valid items")
@@ -4699,6 +4794,7 @@ def run_mega_training(
     eval_every: int = 0,
     allow_synthetic_smoke: bool = False,
     halt_on_collapse: bool | None = None,
+    local_tar_root: str | Path | None = None,
 ) -> dict[str, Any]:
     """Real non-synthetic `--mega-shard-dir` training loop (Phase-1 HSTU warmup & Phase-2/3 GradCache co-train)."""
     if resume_path and (init_hstu_ckpt or init_encoder_ckpt):
@@ -5050,7 +5146,11 @@ def run_mega_training(
             for p in ema_encoder.parameters():
                 p.requires_grad = False
         if audio_shard_dir:
-            raw_store = RawAudioWindowStore(audio_shard_dir, vocal_dim=enc_cfg.teacher_vocal_lyric_dim)
+            raw_store = open_raw_audio_window_store(
+                audio_shard_dir,
+                vocal_dim=enc_cfg.teacher_vocal_lyric_dim,
+                local_tar_root=local_tar_root,
+            )
             audio_source = f"raw_audio_shards:{audio_shard_dir}"
         elif bool(allow_synthetic_smoke):
             raw_store = DeterministicHashAudioStore(
@@ -5092,9 +5192,12 @@ def run_mega_training(
 
     audio_catalog_sampler: AudioCatalogSampler | None = None
     if cfg.mode == "stage1_encoder" and float(cfg.audio_catalog_mix_prob) > 0.0 and isinstance(raw_store, RawAudioWindowStore):
+        # P0-X2: Stage-2 full-lake encoder pretraining samples ALL 0..n_slots-1 lake slots directly
+        # (NEVER truncated by Stage-3 catalog item_to_slot.npy!).
         audio_catalog_sampler = AudioCatalogSampler(
-            raw_store.n_items,
-            item_to_slot=raw_store.item_to_slot,
+            raw_store.n_slots,
+            item_to_slot=None,
+            use_slot_ids=True,
             seed=int(cfg.seed) + 997,
         )
 
@@ -5524,6 +5627,7 @@ def run_mega_training(
                 device=torch.device("cpu"),
                 keep_windows_on_host=True,
                 window_dtype=win_fetch_dtype,
+                by_slot=bool(audio_catalog_sampler.use_slot_ids),
             )
             return {
                 "catalog_only": True,
@@ -5989,6 +6093,8 @@ def run_mega_training(
         hb.stop()
         if prefetcher is not None:
             prefetcher.close()
+        if raw_store is not None and hasattr(raw_store, "close"):
+            raw_store.close()
 
     fuse_info: dict[str, Any] | None = None
     if encoder is not None and hstu is not None:
@@ -6034,6 +6140,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--init-encoder-ckpt", type=str, default="", help="Optional EncoderV3 checkpoint to initialize joint co-train")
     p.add_argument("--mega-shard-dir", type=str, default="", help="Path to outputs/wave0_multi_source_mega/shards")
     p.add_argument("--audio-shard-dir", type=str, default="", help="Optional read-only dir of multi-window audio .npy shards")
+    p.add_argument("--local-tar-root", type=str, default="", help="Optional local/Drive root dir for on_the_fly tar window stores")
     p.add_argument("--preextracted-emb-path", type=str, default="", help="Optional pre-extracted embeddings dir/.npz/.pt for hstu_only")
     p.add_argument("--out-dir", type=str, default="data/train_731_v6e1")
     p.add_argument("--steps", type=int, default=2000)
@@ -6236,6 +6343,7 @@ def main(argv: list[str] | None = None) -> int:
         eval_every=int(args.eval_every),
         allow_synthetic_smoke=bool(args.allow_synthetic_smoke),
         halt_on_collapse=(not bool(args.no_halt_on_collapse)),
+        local_tar_root=args.local_tar_root or None,
     )
     summary["hbm_budget"] = budget
     print(json.dumps(summary, indent=2), flush=True)
