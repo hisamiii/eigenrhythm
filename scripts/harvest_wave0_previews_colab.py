@@ -1361,6 +1361,11 @@ class PreviewShardPacker:
         self._cur_bytes = 0
         return tar_path, entries
 
+    def is_completed(self, cid: str) -> bool:
+        """Thread-safe membership check for the early resume-skip in accept_candidate."""
+        with self._lock:
+            return cid in self.completed_ids or cid in self._seen_in_cur_shard or cid in self._uploading_ids
+
     def add_track(self, audio_path: Path, candidate: Mapping[str, Any], audio_meta: Mapping[str, Any]) -> bool:
         """Thread-safe add of one verified preview; async-flushes on target shard size."""
         cid = str(candidate["candidate_id"])
@@ -1872,6 +1877,12 @@ def accept_candidate(ctx: PipelineContext, cand: dict[str, Any], *, want_key: st
     cand["norm_title"] = nt
     src_id = cand.get("deezer_track_id") or cand.get("itunes_track_id") or cand.get("bandcamp_track_id") or key
     cand["candidate_id"] = f"{cand['source']}:{src_id}"
+    if ctx.packer is not None and ctx.packer.is_completed(cand["candidate_id"]):
+        # early resume-skip: never re-download already-uploaded tracks (the pack-time
+        # check remains as the fail-closed safety net under the packer lock).
+        with ctx.stats_lock:
+            stats.tracks_skip_resume += 1
+        return False
     if ctx.resolve_only:
         with ctx.stats_lock:
             stats.tracks_ok += 1

@@ -1226,3 +1226,28 @@ def test_aimd_pacer_token_bucket_bounds_rate() -> None:
     t0 = _time.monotonic()
     assert pacer.acquire(stop) is True  # third token must wait for refill (~0.2s at 5/s)
     assert _time.monotonic() - t0 >= 0.15
+
+
+def test_accept_candidate_early_resume_skip(tmp_path: Path) -> None:
+    """Already-uploaded candidates must be skipped at accept time (no re-download)."""
+    ctx, packer = _make_dl_worker_ctx(tmp_path)
+    try:
+        ctx.target_artist_keys.add("alpha")
+        packer.completed_ids.add("deezer_preview:t0")
+        done = _dl_cand()
+        assert H.accept_candidate(ctx, dict(done)) is False
+        assert ctx.stats.tracks_skip_resume == 1
+        assert ctx.dl_q.empty()
+        # a fresh candidate is still accepted and offered for download
+        fresh = _dl_cand(url="https://cdnt-preview.dzcdn.net/api/1/p1.mp3")
+        fresh["deezer_track_id"] = "t1"
+        fresh["candidate_id"] = "deezer_preview:t1"
+        fresh["title"] = "Song 1"
+        assert H.accept_candidate(ctx, fresh) is True
+        assert ctx.dl_q.qsize() == 1
+        assert ctx.dl_tracker.pending == 1
+        ctx.dl_q.get()
+        ctx.dl_q.task_done()
+        ctx.dl_tracker.done()
+    finally:
+        packer.close()
