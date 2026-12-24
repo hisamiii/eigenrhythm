@@ -19,21 +19,133 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
+import tarfile
 import time
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterable, Iterator
 
 import numpy as np
+from scipy import signal as sp_signal
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(_REPO_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT / "src"))
+if str(_REPO_ROOT / "scripts") not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT / "scripts"))
 
 DEFAULT_AUT_MODEL_ID = "Qwen/Qwen3-ASR-1.7B"
 DEFAULT_TEACHER_DIM = 1280
 DEFAULT_P_VOCAL_LOW = 0.20
 DEFAULT_P_VOCAL_HIGH = 0.70
+AUT_TARGET_SR = 16000
+LAKE_AUDIO_SR = 24000
+
+
+def resample_to_16k_mono(
+    wav: np.ndarray,
+    *,
+    src_sr: int = LAKE_AUDIO_SR,
+    target_sr: int = AUT_TARGET_SR,
+) -> np.ndarray:
+    """Convert `(T,)` or `(C, T)` waveform at `src_sr` to finite float32 mono at `target_sr` (16 kHz for Qwen3-AuT)."""
+    arr = np.asarray(wav, dtype=np.float32)
+    if arr.size == 0:
+        raise ValueError("FAIL-CLOSED: empty waveform passed to resample_to_16k_mono")
+    if not np.isfinite(arr).all():
+        raise RuntimeError("FAIL-CLOSED: non-finite samples before 24k->16k resampling")
+    if arr.ndim == 2:
+        mono = arr.mean(axis=0, dtype=np.float32)
+    elif arr.ndim == 1:
+        mono = arr
+    else:
+        raise ValueError(f"FAIL-CLOSED: expected 1D or 2D waveform, got shape={arr.shape}")
+    if int(src_sr) <= 0 or int(target_sr) <= 0:
+        raise ValueError(f"FAIL-CLOSED: invalid sample rates src_sr={src_sr}, target_sr={target_sr}")
+    if int(src_sr) == int(target_sr):
+        return np.ascontiguousarray(mono, dtype=np.float32)
+    g = math.gcd(int(target_sr), int(src_sr))
+    up = int(target_sr) // g
+    down = int(src_sr) // g
+    out = sp_signal.resample_poly(mono, up=up, down=down).astype(np.float32, copy=False)
+    if not np.isfinite(out).all():
+        raise RuntimeError("FAIL-CLOSED: non-finite samples after 24k->16k resampling")
+    return np.ascontiguousarray(out, dtype=np.float32)
+
+
+def estimate_vocal_presence(wav: np.ndarray, *, sr: int = LAKE_AUDIO_SR) -> float:
+    """Deterministic spectral + syllabic-modulation vocal-presence scorer returning `p_vocal in [0.0, 1.0]`.
+
+    Distinguishes human vocals (center-panned 300-3400 Hz harmonic formants with 2-8 Hz syllabic
+    envelope modulation) from silence, sub-bass, broadband noise, and unmodulated instrumental drones.
+    Fails closed on non-finite audio.
+    """
+    arr = np.asarray(wav, dtype=np.float32)
+    if arr.size == 0:
+        return 0.0
+    if not np.isfinite(arr).all():
+        raise RuntimeError("FAIL-CLOSED: non-finite samples passed to estimate_vocal_presence")
+
+    if arr.ndim == 2 and arr.shape[0] >= 2:
+        mid = 0.5 * (arr[0] + arr[1])
+        side = 0.5 * (arr[0] - arr[1])
+        mono = mid
+        mid_e = float(np.mean(mid * mid))
+        side_e = float(np.mean(side * side))
+        center_ratio = mid_e / max(mid_e + side_e, 1e-12)
+    elif arr.ndim == 2:
+        mono = arr[0]
+        center_ratio = 0.75
+    else:
+        mono = arr
+        center_ratio = 0.75
+
+    rms = float(np.sqrt(np.mean(mono * mono)))
+    if rms < 1e-4 or mono.shape[0] < max(256, int(sr * 0.1)):
+        return 0.0
+
+    nperseg = min(1024, mono.shape[0])
+    noverlap = nperseg // 2
+    freqs, _times, zxx = sp_signal.stft(mono, fs=float(sr), nperseg=nperseg, noverlap=noverlap)
+    power = (zxx.real * zxx.real + zxx.imag * zxx.imag).astype(np.float64)
+    total_e = float(power.sum())
+    if total_e <= 1e-12:
+        return 0.0
+
+    vocal_mask = (freqs >= 300.0) & (freqs <= 3400.0)
+    if not np.any(vocal_mask):
+        return 0.0
+    vocal_pow = power[vocal_mask]
+    band_ratio = float(vocal_pow.sum() / total_e)
+
+    # Harmonicity (inverse spectral flatness) inside vocal band: vocals are harmonic, noise/hats are flat
+    eps = 1e-12
+    gmean = np.exp(np.mean(np.log(vocal_pow + eps), axis=0))
+    amean = np.mean(vocal_pow + eps, axis=0)
+    flatness = float(np.mean(gmean / np.maximum(amean, eps)))
+    tonality = float(np.clip(1.0 - flatness, 0.0, 1.0))
+
+    # Syllabic amplitude modulation (2..8 Hz) on vocal-band envelope
+    env = np.sqrt(np.maximum(np.sum(vocal_pow, axis=0), 0.0))
+    frame_rate = float(sr) / max(1, nperseg - noverlap)
+    if env.size >= 8 and float(env.mean()) > 1e-8:
+        env_ac = env - float(env.mean())
+        env_spec = np.abs(np.fft.rfft(env_ac)) ** 2
+        mod_freqs = np.fft.rfftfreq(env_ac.size, d=1.0 / frame_rate)
+        syll_mask = (mod_freqs >= 2.0) & (mod_freqs <= 8.0)
+        dc_e = float(env.size) * float(env.mean() ** 2)
+        mod_ratio = float(env_spec[syll_mask].sum() / max(float(env_spec.sum()) + 0.15 * dc_e, 1e-12))
+        mod_score = float(np.clip(mod_ratio * 2.2, 0.0, 1.0))
+    else:
+        mod_score = 0.0
+
+    # Combine physical cues: vocal band presence * tonality * syllabic modulation + gentle center bonus
+    raw_score = band_ratio * tonality * (0.20 + 0.80 * mod_score) * (0.75 + 0.35 * center_ratio)
+    p_vocal = float(np.clip(raw_score * 1.15, 0.0, 1.0))
+    if not math.isfinite(p_vocal):
+        raise RuntimeError("FAIL-CLOSED: non-finite vocal presence score")
+    return p_vocal
 
 
 def compute_continuous_vocal_gate(
@@ -70,7 +182,7 @@ def safe_cast_fp16(arr: np.ndarray, *, label: str) -> np.ndarray:
 
 
 def extract_aut_vocal_teachers(
-    audio_items: list[tuple[int, np.ndarray]],
+    audio_items: Iterable[tuple[int, np.ndarray]],
     *,
     n_items: int,
     out_dir: Path,
@@ -81,6 +193,7 @@ def extract_aut_vocal_teachers(
     p_vocal_high: float = DEFAULT_P_VOCAL_HIGH,
     batch_size: int = 16,
     model_id: str = DEFAULT_AUT_MODEL_ID,
+    item_stems: list[str] | None = None,
 ) -> dict[str, Any]:
     """Run vocal-gated AuT extraction in bounded batches and write static-shape memmaps."""
     t0 = time.monotonic()
@@ -185,10 +298,93 @@ def extract_aut_vocal_teachers(
         "elapsed_s": round(time.monotonic() - t0, 3),
     }
     (out_dir / "aut_summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    if item_stems is not None:
+        (out_dir / "item_stems.json").write_text(
+            json.dumps({"n_items": int(n_items), "stems": list(item_stems)}, indent=2),
+            encoding="utf-8",
+        )
     return summary
 
 
-def _build_qwen3_aut_encoder_fn(model_id: str, device: str) -> Callable[[list[np.ndarray]], np.ndarray]:
+def _resolve_tar_path(tar_ref: str, local_tar_root: Path | None) -> Path:
+    p = Path(tar_ref)
+    if p.is_file():
+        return p
+    if local_tar_root is not None:
+        cand = local_tar_root / tar_ref
+        if cand.is_file():
+            return cand
+    raise FileNotFoundError(
+        f"FAIL-CLOSED: tar archive {tar_ref!r} not found locally (local_tar_root={local_tar_root})"
+    )
+
+
+def load_lake_manifest_for_aut(
+    lake_manifest_path: Path,
+    *,
+    max_items: int = 0,
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """Load and validate a `build_700k_lake_manifest.py` manifest for AuT streaming."""
+    doc = json.loads(lake_manifest_path.read_text(encoding="utf-8"))
+    report = doc.get("report") or {}
+    if report.get("zero_overlap_verified") is False:
+        raise RuntimeError(
+            f"FAIL-CLOSED: lake manifest {lake_manifest_path} reports zero_overlap_verified=False"
+        )
+    tracks = list(doc.get("tracks") or [])
+    if not tracks:
+        raise RuntimeError(f"FAIL-CLOSED: lake manifest {lake_manifest_path} contains 0 tracks")
+    if max_items > 0:
+        tracks = tracks[: int(max_items)]
+    stems = [str(t["stem"]) for t in tracks]
+    return tracks, stems
+
+
+def iter_lake_tar_audio(
+    tracks: list[dict[str, Any]],
+    *,
+    local_tar_root: Path | None = None,
+    max_decode_s: float | None = 60.0,
+) -> Iterator[tuple[int, np.ndarray]]:
+    """Stream decoded 24 kHz stereo waveforms from tar archives referenced by `tracks`."""
+    from extract_731_v3_stores_v6e1 import decode_stereo_24k
+
+    by_tar: dict[str, list[tuple[int, str, str]]] = {}
+    for idx, trk in enumerate(tracks):
+        tref = str(trk.get("tar_path") or "").strip()
+        if not tref:
+            raise ValueError(f"FAIL-CLOSED: track slot {idx} ({trk.get('stem')}) missing tar_path")
+        by_tar.setdefault(tref, []).append(
+            (idx, str(trk.get("archive_member") or ""), str(trk.get("stem") or ""))
+        )
+
+    for tref, members in by_tar.items():
+        tar_p = _resolve_tar_path(tref, local_tar_root)
+        by_member = {m: idx for idx, m, _s in members if m}
+        by_stem = {s: idx for idx, _m, s in members if s}
+        with tarfile.open(tar_p, "r") as tf:
+            for mem in tf:
+                if not mem.isfile():
+                    continue
+                idx = by_member.get(mem.name)
+                if idx is None:
+                    idx = by_stem.get(Path(mem.name).stem)
+                if idx is None:
+                    continue
+                fh = tf.extractfile(mem)
+                if fh is None:
+                    continue
+                raw_bytes = fh.read()
+                wav = decode_stereo_24k(raw_bytes, max_s=max_decode_s)
+                yield idx, wav
+
+
+def _build_qwen3_aut_encoder_fn(
+    model_id: str,
+    device: str,
+    *,
+    src_sr: int = LAKE_AUDIO_SR,
+) -> Callable[[list[np.ndarray]], np.ndarray]:
     """Load Qwen3-ASR-1.7B encoder-only hidden states (lazy import so CPU tests stay zero-dep)."""
     import torch
     from transformers import AutoModel, AutoProcessor
@@ -199,8 +395,8 @@ def _build_qwen3_aut_encoder_fn(model_id: str, device: str) -> Callable[[list[np
     enc = getattr(model, "audio_tower", None) or getattr(model, "encoder", None) or model
 
     def _encode(wavs: list[np.ndarray]) -> np.ndarray:
-        mono = [w.mean(axis=0) if w.ndim == 2 else w for w in wavs]
-        inputs = processor(audio=mono, sampling_rate=16000, return_tensors="pt", padding=True)
+        mono_16k = [resample_to_16k_mono(w, src_sr=src_sr, target_sr=AUT_TARGET_SR) for w in wavs]
+        inputs = processor(audio=mono_16k, sampling_rate=AUT_TARGET_SR, return_tensors="pt", padding=True)
         inputs = {k: v.to(dev) for k, v in inputs.items()}
         with torch.no_grad():
             out = enc(**inputs)
@@ -211,11 +407,44 @@ def _build_qwen3_aut_encoder_fn(model_id: str, device: str) -> Callable[[list[np
     return _encode
 
 
+def _build_vad_fn(backend: str, *, sr: int = LAKE_AUDIO_SR) -> Callable[[np.ndarray], float]:
+    if backend == "spectral":
+        return lambda w: estimate_vocal_presence(w, sr=sr)
+    if backend == "silero":
+        import torch
+
+        model, _utils = torch.hub.load("snakers4/silero-vad", "silero_vad", trust_repo=True)
+        model.eval()
+
+        def _silero(wav: np.ndarray) -> float:
+            mono_16k = resample_to_16k_mono(wav, src_sr=sr, target_sr=AUT_TARGET_SR)
+            t = torch.from_numpy(mono_16k)
+            win = 512
+            probs = []
+            with torch.no_grad():
+                model.reset_states()
+                for s0 in range(0, max(1, t.numel() - win + 1), win):
+                    chunk = t[s0 : s0 + win]
+                    if chunk.numel() < win:
+                        chunk = torch.nn.functional.pad(chunk, (0, win - chunk.numel()))
+                    probs.append(float(model(chunk, AUT_TARGET_SR).item()))
+            return float(np.clip(np.mean(probs) if probs else 0.0, 0.0, 1.0))
+
+        return _silero
+    raise ValueError(f"FAIL-CLOSED: unsupported --vad-backend {backend!r}")
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Stage-1 vocal-gated Qwen3-ASR-1.7B AuT teacher extractor.")
+    p.add_argument("--lake-manifest", type=Path, default=None, help="JSON manifest from build_700k_lake_manifest.py.")
+    p.add_argument("--local-tar-root", type=Path, default=None, help="Optional root dir for resolving relative tar paths.")
     p.add_argument("--model-id", type=str, default=DEFAULT_AUT_MODEL_ID)
     p.add_argument("--out-dir", type=Path, required=True)
-    p.add_argument("--n-items", type=int, default=0)
+    p.add_argument("--n-items", type=int, default=0, help="Override total item slots (0 = len(lake tracks)).")
+    p.add_argument("--max-items", type=int, default=0, help="Optional cap on lake tracks to process (0 = all).")
+    p.add_argument("--max-decode-s", type=float, default=60.0, help="Max seconds decoded per track (0 = full).")
+    p.add_argument("--src-sr", type=int, default=LAKE_AUDIO_SR)
+    p.add_argument("--vad-backend", choices=("spectral", "silero"), default="spectral")
     p.add_argument("--teacher-dim", type=int, default=DEFAULT_TEACHER_DIM)
     p.add_argument("--p-vocal-low", type=float, default=DEFAULT_P_VOCAL_LOW)
     p.add_argument("--p-vocal-high", type=float, default=DEFAULT_P_VOCAL_HIGH)
@@ -225,14 +454,71 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return p.parse_args(argv)
 
 
-def main(argv: list[str] | None = None) -> int:
+def run_cli(
+    args: argparse.Namespace,
+    *,
+    vad_fn: Callable[[np.ndarray], float] | None = None,
+    encoder_fn: Callable[[list[np.ndarray]], np.ndarray] | None = None,
+) -> dict[str, Any]:
+    """Execute Stage-1 AuT extraction from `--lake-manifest` (fail-closed if no input manifest)."""
+    if args.lake_manifest is None:
+        raise SystemExit(
+            "FAIL-CLOSED: --lake-manifest is required (no synthetic audio fallback allowed)."
+        )
+    if not Path(args.lake_manifest).is_file():
+        raise SystemExit(f"FAIL-CLOSED: --lake-manifest not found: {args.lake_manifest}")
+
+    tracks, stems = load_lake_manifest_for_aut(Path(args.lake_manifest), max_items=int(args.max_items))
+    n_items = int(args.n_items) if int(args.n_items) > 0 else len(tracks)
+    if n_items < len(tracks):
+        raise SystemExit(f"FAIL-CLOSED: --n-items ({n_items}) < len(tracks) ({len(tracks)})")
+
+    max_decode_s = float(args.max_decode_s) if float(args.max_decode_s) > 0.0 else None
+    eff_vad = vad_fn if vad_fn is not None else _build_vad_fn(args.vad_backend, sr=int(args.src_sr))
+    eff_enc = (
+        encoder_fn
+        if encoder_fn is not None
+        else _build_qwen3_aut_encoder_fn(args.model_id, args.device, src_sr=int(args.src_sr))
+    )
+
+    stream = iter_lake_tar_audio(
+        tracks,
+        local_tar_root=Path(args.local_tar_root) if args.local_tar_root is not None else None,
+        max_decode_s=max_decode_s,
+    )
+    return extract_aut_vocal_teachers(
+        stream,
+        n_items=n_items,
+        out_dir=Path(args.out_dir),
+        vad_fn=eff_vad,
+        encoder_fn=eff_enc,
+        teacher_dim=int(args.teacher_dim),
+        p_vocal_low=float(args.p_vocal_low),
+        p_vocal_high=float(args.p_vocal_high),
+        batch_size=int(args.batch_size),
+        model_id=str(args.model_id),
+        item_stems=stems,
+    )
+
+
+def main(
+    argv: list[str] | None = None,
+    *,
+    vad_fn: Callable[[np.ndarray], float] | None = None,
+    encoder_fn: Callable[[list[np.ndarray]], np.ndarray] | None = None,
+) -> int:
     args = parse_args(argv)
     if args.dry_run:
         print(
             json.dumps(
                 {
                     "status": "dry_run",
+                    "lake_manifest": str(args.lake_manifest) if args.lake_manifest else None,
+                    "local_tar_root": str(args.local_tar_root) if args.local_tar_root else None,
                     "model_id": args.model_id,
+                    "vad_backend": args.vad_backend,
+                    "src_sr": args.src_sr,
+                    "target_sr": AUT_TARGET_SR,
                     "teacher_dim": args.teacher_dim,
                     "p_vocal_low": args.p_vocal_low,
                     "p_vocal_high": args.p_vocal_high,
@@ -244,12 +530,9 @@ def main(argv: list[str] | None = None) -> int:
             flush=True,
         )
         return 0
-    if args.n_items <= 0:
-        raise SystemExit("FAIL-CLOSED: --n-items must be > 0 (or pass --dry-run)")
-    raise SystemExit(
-        "FAIL-CLOSED: audio lake stream input required; wire extract_aut_vocal_teachers(...) with "
-        "a decoded lake iterator and VAD scorer (no synthetic fallback allowed)."
-    )
+    summary = run_cli(args, vad_fn=vad_fn, encoder_fn=encoder_fn)
+    print(json.dumps(summary, indent=2), flush=True)
+    return 0
 
 
 if __name__ == "__main__":
