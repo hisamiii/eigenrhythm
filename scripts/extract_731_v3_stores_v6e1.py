@@ -10,6 +10,7 @@ Deletes each HF audio tar immediately after decoding to keep disk usage bounded.
 from __future__ import annotations
 
 import argparse
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import io
@@ -18,6 +19,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tarfile
+import threading
 import time
 from typing import Any
 
@@ -65,8 +67,8 @@ def estimate_store_footprint_bytes(
     # v3_aspects/: aspects (8, D) fp16 + arc_tokens (4, D) fp16 + dynamics_16 (16,) fp16
     aspects_bpt = (8 * d + 4 * d + 16) * 2
     if window_storage_mode == "on_the_fly":
-        # window_mask (W,) bool + compact tar-pointer index entry (~160 B JSON) + item_to_slot (4 B)
-        windows_bpt = w + 160 + 4
+        # window_mask (W,) bool + compact tar-pointer index (~160 B JSON) + int64 offset/size (16 B) + item_to_slot (4 B)
+        windows_bpt = w + 160 + 16 + 4
     elif window_storage_mode == "sharded_u8":
         # per-shard uint8 window_feats (W, 240, 1440) + fp16 min/scale (2*W*2) + fp16 aux (W, 1440, 4)*2 + mask (W)
         windows_bpt = w * (WINDOW_FEATS_H * WINDOW_FEATS_T + 4 + WINDOW_FEATS_T * WINDOW_AUX_C * 2 + 1)
@@ -113,6 +115,168 @@ def dequantize_windows_u8(q: np.ndarray, lo: np.ndarray, scale: np.ndarray, *, o
     return val.astype(out_dtype, copy=False)
 
 
+def validate_item_to_slot(item_to_slot: np.ndarray | None, *, n_slots: int) -> np.ndarray | None:
+    """Killer #10 fail-closed validation for catalog item_id -> store slot mapping."""
+    if item_to_slot is None:
+        return None
+    if not np.issubdtype(item_to_slot.dtype, np.integer) or item_to_slot.ndim != 1:
+        raise ValueError(
+            f"FAIL-CLOSED (Killer #10): item_to_slot must be 1D integer array, "
+            f"got shape={item_to_slot.shape} dtype={item_to_slot.dtype}"
+        )
+    slots_arr = np.asarray(item_to_slot, dtype=np.int64)
+    valid_slots = slots_arr[slots_arr >= 0]
+    if valid_slots.size > 0:
+        if int(valid_slots.max()) >= int(n_slots):
+            raise ValueError(
+                f"FAIL-CLOSED (Killer #10): item_to_slot max={int(valid_slots.max())} >= n_items={int(n_slots)}"
+            )
+        if np.unique(valid_slots).size != valid_slots.size:
+            raise ValueError(
+                "FAIL-CLOSED (Killer #10): item_to_slot contains duplicate non-negative slot indices!"
+            )
+    return item_to_slot
+
+
+def resolve_slots_for_fetch(
+    item_ids: np.ndarray,
+    valid_mask: np.ndarray,
+    *,
+    n_slots: int,
+    max_item_id: int,
+    item_to_slot: np.ndarray | None,
+    by_slot: bool = False,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Resolve input IDs to store slot indices (`by_slot=True` for Stage-2 full lake, `False` for Stage-3 catalog)."""
+    ids = np.asarray(item_ids, dtype=np.int64)
+    vm = np.asarray(valid_mask, dtype=bool)
+    if ids.ndim != 1 or vm.ndim != 1 or ids.shape != vm.shape:
+        raise ValueError(f"item_ids and valid_mask must be matching 1D arrays, got {ids.shape} vs {vm.shape}")
+    if by_slot:
+        if np.any(vm):
+            v_ids = ids[vm]
+            if int(v_ids.min()) < 0 or int(v_ids.max()) >= int(n_slots):
+                raise IndexError(
+                    f"slot_idx out of bounds [0, {int(n_slots)}): min={int(v_ids.min())} max={int(v_ids.max())}"
+                )
+        return np.where(vm, ids, 0), vm
+
+    if np.any(vm):
+        v_ids = ids[vm]
+        if int(v_ids.min()) < 0 or int(v_ids.max()) >= int(max_item_id):
+            raise IndexError(
+                f"item_idx out of bounds [0, {int(max_item_id)}): min={int(v_ids.min())} max={int(v_ids.max())}"
+            )
+    safe_ids = np.where(vm, ids, 0)
+    if item_to_slot is not None:
+        slots = np.asarray(item_to_slot[safe_ids], dtype=np.int64)
+        if np.any(vm & (slots < 0)):
+            missing = ids[vm & (slots < 0)][:8].tolist()
+            raise IndexError(f"item_idx missing from compact item_to_slot map: {missing}")
+        safe_ids = np.where(vm, slots, 0)
+    return safe_ids, vm
+
+
+def load_vocal_teacher_arrays(
+    shard_dir: Path,
+    *,
+    n_slots: int,
+) -> tuple[np.ndarray | None, np.ndarray | None, np.ndarray | None, bool]:
+    """Open optional slot-aligned `vocal_teacher_{emb,mask,weight}.npy` memmaps with fail-closed shape checks."""
+    v_emb_p = shard_dir / "vocal_teacher_emb.npy"
+    v_msk_p = shard_dir / "vocal_teacher_mask.npy"
+    v_wgt_p = shard_dir / "vocal_teacher_weight.npy"
+    v_emb = np.load(v_emb_p, mmap_mode="r") if v_emb_p.is_file() else None
+    v_msk = np.load(v_msk_p, mmap_mode="r") if v_msk_p.is_file() else None
+    v_wgt = np.load(v_wgt_p, mmap_mode="r") if v_wgt_p.is_file() else None
+    if v_emb is not None and (v_emb.ndim != 2 or int(v_emb.shape[0]) < int(n_slots)):
+        raise ValueError(f"FAIL-CLOSED: vocal_teacher_emb shape={v_emb.shape} incompatible with n_slots={n_slots}")
+    if v_msk is not None and (v_msk.ndim != 1 or int(v_msk.shape[0]) < int(n_slots)):
+        raise ValueError(f"FAIL-CLOSED: vocal_teacher_mask shape={v_msk.shape} incompatible with n_slots={n_slots}")
+    if v_wgt is not None and (v_wgt.ndim != 1 or int(v_wgt.shape[0]) < int(n_slots)):
+        raise ValueError(f"FAIL-CLOSED: vocal_teacher_weight shape={v_wgt.shape} incompatible with n_slots={n_slots}")
+    has_vocal = bool(v_emb is not None and (v_msk is not None or v_wgt is not None))
+    return v_emb, v_msk, v_wgt, has_vocal
+
+
+def fetch_vocal_teacher_tensors(
+    safe_slots: np.ndarray,
+    vm: np.ndarray,
+    *,
+    has_vocal_teachers: bool,
+    vocal_teacher_emb: np.ndarray | None,
+    vocal_teacher_mask: np.ndarray | None,
+    vocal_teacher_weight: np.ndarray | None,
+    device: torch.device,
+) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
+    """Fetch vocal teacher tensors with identical absent->None and continuous p_vocal NaN-safe contract."""
+    if not has_vocal_teachers or vocal_teacher_emb is None:
+        return None, None, None
+    ve = np.array(vocal_teacher_emb[safe_slots], dtype=np.float32, copy=True)
+    if vocal_teacher_weight is not None:
+        vw_raw = np.array(vocal_teacher_weight[safe_slots], dtype=np.float32, copy=True)
+        vw_fin = np.isfinite(vw_raw)
+        vw: np.ndarray | None = np.clip(np.where(vw_fin, vw_raw, 0.0), 0.0, 1.0).astype(np.float32)
+    else:
+        vw = None
+    if vocal_teacher_mask is not None:
+        v_ok = np.array(vocal_teacher_mask[safe_slots], dtype=bool, copy=True) & vm
+    else:
+        assert vw is not None
+        v_ok = (vw > 0.0) & vm
+    v_ok = v_ok & np.isfinite(ve).all(axis=-1)
+    t_vw: torch.Tensor | None = None
+    if vw is not None:
+        vw = np.where(v_ok, vw, 0.0).astype(np.float32)
+        v_ok = v_ok & (vw > 0.0)
+        t_vw = torch.from_numpy(vw).to(device=device)
+    ve[~v_ok] = 0.0
+    t_ve = torch.from_numpy(ve).to(device=device)
+    t_vm = torch.from_numpy(v_ok).to(device=device)
+    return t_ve, t_vm, t_vw
+
+
+def compute_window_store_content_hash(
+    shard_dir: Path,
+    *,
+    storage_mode: str,
+    n_slots: int,
+    max_windows: int,
+    item_to_slot: np.ndarray | None = None,
+    window_feats_shape: tuple[int, ...] | None = None,
+    window_feats_dtype: Any = None,
+    window_aux_shape: tuple[int, ...] | None = None,
+    window_aux_dtype: Any = None,
+    shard_tracks: int = 0,
+    n_shards: int = 0,
+) -> str:
+    """Deterministic content hash shared by extractor (`window_store_meta.json`) and all window-store readers."""
+    h = hashlib.sha256()
+    if storage_mode == "memmap_fp16":
+        h.update(f"{window_feats_shape}:{window_feats_dtype}:{window_aux_shape}:{window_aux_dtype}".encode("utf-8"))
+    elif storage_mode == "sharded_u8":
+        h.update(f"sharded_u8:{int(n_slots)}:{int(max_windows)}:{int(shard_tracks)}:{int(n_shards)}".encode("utf-8"))
+        wm_p = shard_dir / "window_mask.npy"
+        if wm_p.is_file():
+            h.update(np.ascontiguousarray(np.load(wm_p, mmap_mode="r"), dtype=bool).tobytes())
+    elif storage_mode == "on_the_fly":
+        h.update(f"on_the_fly:{int(n_slots)}:{int(max_windows)}".encode("utf-8"))
+        idx_p = shard_dir / "window_index.json"
+        if idx_p.is_file():
+            h.update(idx_p.read_bytes())
+        off_p = shard_dir / "member_offsets.npy"
+        if off_p.is_file():
+            h.update(np.ascontiguousarray(np.load(off_p, mmap_mode="r"), dtype=np.int64).tobytes())
+        sz_p = shard_dir / "member_sizes.npy"
+        if sz_p.is_file():
+            h.update(np.ascontiguousarray(np.load(sz_p, mmap_mode="r"), dtype=np.int64).tobytes())
+    else:
+        raise ValueError(f"Unknown storage_mode={storage_mode!r}")
+    if item_to_slot is not None:
+        h.update(np.ascontiguousarray(item_to_slot, dtype=np.int64).tobytes())
+    return h.hexdigest()
+
+
 class ShardedCompactWindowStore:
     """Read-only `RawAudioWindowStore`-compatible reader for `sharded_u8` window stores."""
 
@@ -122,32 +286,46 @@ class ShardedCompactWindowStore:
         if not meta_p.is_file():
             raise FileNotFoundError(f"Missing window_store_meta.json in {self.shard_dir}")
         self.meta = json.loads(meta_p.read_text(encoding="utf-8"))
-        if self.meta.get("window_storage_mode") != "sharded_u8":
-            raise ValueError(f"Expected sharded_u8 store, got {self.meta.get('window_storage_mode')!r}")
-        self.n_items = int(self.meta["n_slots"])
+        mode = str(self.meta.get("storage_mode") or self.meta.get("window_storage_mode") or "")
+        if mode != "sharded_u8":
+            raise ValueError(f"Expected sharded_u8 store, got {mode!r}")
+        self.storage_mode = "sharded_u8"
+        self.n_slots = int(self.meta["n_slots"])
+        self.n_items = self.n_slots
         self.max_windows = int(self.meta["max_windows"])
         self.shard_tracks = int(self.meta["shard_tracks"])
+        self.n_shards = int(self.meta.get("n_shards", 0))
         self.t_frames = WINDOW_FEATS_T
         self.vocal_dim = int(vocal_dim)
         slot_p = self.shard_dir / "item_to_slot.npy"
-        self.item_to_slot = np.load(slot_p, mmap_mode="r") if slot_p.is_file() else None
-        self.max_item_id = int(self.item_to_slot.shape[0]) if self.item_to_slot is not None else self.n_items
-        self.vocal_teacher_emb = (
-            np.load(self.shard_dir / "vocal_teacher_emb.npy", mmap_mode="r")
-            if (self.shard_dir / "vocal_teacher_emb.npy").is_file()
-            else None
+        raw_slot = np.load(slot_p, mmap_mode="r") if slot_p.is_file() else None
+        self.item_to_slot = validate_item_to_slot(raw_slot, n_slots=self.n_slots)
+        self.max_item_id = int(self.item_to_slot.shape[0]) if self.item_to_slot is not None else self.n_slots
+        (
+            self.vocal_teacher_emb,
+            self.vocal_teacher_mask,
+            self.vocal_teacher_weight,
+            self.has_vocal_teachers,
+        ) = load_vocal_teacher_arrays(self.shard_dir, n_slots=self.n_slots)
+        self.content_hash = compute_window_store_content_hash(
+            self.shard_dir,
+            storage_mode="sharded_u8",
+            n_slots=self.n_slots,
+            max_windows=self.max_windows,
+            item_to_slot=self.item_to_slot,
+            shard_tracks=self.shard_tracks,
+            n_shards=self.n_shards,
         )
-        self.vocal_teacher_mask = (
-            np.load(self.shard_dir / "vocal_teacher_mask.npy", mmap_mode="r")
-            if (self.shard_dir / "vocal_teacher_mask.npy").is_file()
-            else None
-        )
-        self.vocal_teacher_weight = (
-            np.load(self.shard_dir / "vocal_teacher_weight.npy", mmap_mode="r")
-            if (self.shard_dir / "vocal_teacher_weight.npy").is_file()
-            else None
-        )
+        expected_hash = str(self.meta.get("content_hash") or "").strip()
+        if expected_hash and self.content_hash != expected_hash:
+            raise ValueError(
+                f"FAIL-CLOSED: sharded_u8 window_store_meta.json content_hash mismatch: "
+                f"meta={expected_hash[:12]} != computed={self.content_hash[:12]}"
+            )
         self._shard_cache: dict[int, dict[str, np.ndarray]] = {}
+
+    def close(self) -> None:
+        self._shard_cache.clear()
 
     def _open_shard(self, shard_id: int) -> dict[str, np.ndarray]:
         if shard_id not in self._shard_cache:
@@ -169,25 +347,26 @@ class ShardedCompactWindowStore:
         device: torch.device,
         keep_windows_on_host: bool = False,
         window_dtype: torch.dtype | None = None,
-    ) -> dict[str, torch.Tensor]:
-        ids = np.asarray(item_ids, dtype=np.int64)
-        vm = np.asarray(valid_mask, dtype=bool)
-        safe_ids = np.where(vm, ids, 0)
-        if self.item_to_slot is not None:
-            slots = np.asarray(self.item_to_slot[safe_ids], dtype=np.int64)
-            if np.any(vm & (slots < 0)):
-                raise IndexError(f"item_idx missing from item_to_slot: {ids[vm & (slots < 0)][:8].tolist()}")
-            safe_ids = np.where(vm, slots, 0)
+        by_slot: bool = False,
+    ) -> dict[str, torch.Tensor | None]:
+        safe_slots, vm = resolve_slots_for_fetch(
+            item_ids,
+            valid_mask,
+            n_slots=self.n_slots,
+            max_item_id=self.max_item_id,
+            item_to_slot=self.item_to_slot,
+            by_slot=by_slot,
+        )
 
         out_dt = np.float16 if window_dtype in (None, torch.float16, torch.bfloat16) else np.float32
-        B = len(ids)
+        B = len(safe_slots)
         wf = np.zeros((B, self.max_windows, WINDOW_FEATS_H, self.t_frames), dtype=out_dt)
         wa = np.zeros((B, self.max_windows, self.t_frames, WINDOW_AUX_C), dtype=out_dt)
         wm = np.zeros((B, self.max_windows), dtype=bool)
         for i in range(B):
             if not vm[i]:
                 continue
-            sl = int(safe_ids[i])
+            sl = int(safe_slots[i])
             sid = sl // self.shard_tracks
             off = sl % self.shard_tracks
             sh = self._open_shard(sid)
@@ -201,33 +380,36 @@ class ShardedCompactWindowStore:
         if window_dtype is not None:
             t_wf = t_wf.to(dtype=window_dtype)
             t_wa = t_wa.to(dtype=window_dtype)
-        res: dict[str, torch.Tensor] = {
+        t_ve, t_vm, t_vw = fetch_vocal_teacher_tensors(
+            safe_slots,
+            vm,
+            has_vocal_teachers=self.has_vocal_teachers,
+            vocal_teacher_emb=self.vocal_teacher_emb,
+            vocal_teacher_mask=self.vocal_teacher_mask,
+            vocal_teacher_weight=self.vocal_teacher_weight,
+            device=win_dev,
+        )
+        return {
             "window_feats": t_wf.to(device=win_dev),
             "window_aux": t_wa.to(device=win_dev),
             "window_mask": torch.from_numpy(wm).to(device=win_dev),
+            "vocal_teacher_emb": t_ve,
+            "vocal_teacher_mask": t_vm,
+            "vocal_teacher_weight": t_vw,
         }
-        if self.vocal_teacher_emb is not None and self.vocal_teacher_mask is not None:
-            ve = np.array(self.vocal_teacher_emb[safe_ids], dtype=np.float32, copy=True)
-            v_ok = np.array(self.vocal_teacher_mask[safe_ids], dtype=bool, copy=True) & vm
-            ve[~v_ok] = 0.0
-            res["vocal_teacher_emb"] = torch.from_numpy(ve).to(device=win_dev)
-            res["vocal_teacher_mask"] = torch.from_numpy(v_ok).to(device=win_dev)
-            if self.vocal_teacher_weight is not None:
-                vw = np.array(self.vocal_teacher_weight[safe_ids], dtype=np.float32, copy=True)
-                vw[~v_ok] = 0.0
-                res["vocal_teacher_weight"] = torch.from_numpy(vw).to(device=win_dev)
-        return res
 
 
 class OnTheFlyTarWindowStore:
-    """Read-only `RawAudioWindowStore`-compatible store extracting windows on-the-fly from compact audio tars."""
+    """Read-only `RawAudioWindowStore`-compatible store extracting windows via O(1) indexed tar seek/read."""
 
     def __init__(
         self,
         shard_dir: str | Path,
         *,
+        vocal_dim: int = 1280,
         local_tar_root: str | Path | None = None,
         max_decode_s: float | None = None,
+        max_open_tars: int = 64,
     ):
         self.shard_dir = Path(shard_dir)
         meta_p = self.shard_dir / "window_store_meta.json"
@@ -235,15 +417,84 @@ class OnTheFlyTarWindowStore:
         if not meta_p.is_file() or not idx_p.is_file():
             raise FileNotFoundError(f"Missing on_the_fly window index in {self.shard_dir}")
         self.meta = json.loads(meta_p.read_text(encoding="utf-8"))
+        mode = str(self.meta.get("storage_mode") or self.meta.get("window_storage_mode") or "")
+        if mode != "on_the_fly":
+            raise ValueError(f"Expected on_the_fly store, got {mode!r}")
+        self.storage_mode = "on_the_fly"
         self.index = json.loads(idx_p.read_text(encoding="utf-8"))
         self.entries: list[dict[str, Any]] = list(self.index["entries"])
-        self.n_items = len(self.entries)
+        self.n_slots = len(self.entries)
+        if int(self.meta.get("n_slots", self.n_slots)) != self.n_slots:
+            raise ValueError(
+                f"FAIL-CLOSED: window_store_meta.json n_slots={self.meta.get('n_slots')} != window_index entries={self.n_slots}"
+            )
+        self.n_items = self.n_slots
         self.max_windows = int(self.meta["max_windows"])
-        self.local_tar_root = Path(local_tar_root) if local_tar_root else None
+        self.t_frames = WINDOW_FEATS_T
+        self.vocal_dim = int(vocal_dim)
+        if local_tar_root is not None and str(local_tar_root).strip():
+            self.local_tar_root: Path | None = Path(local_tar_root)
+        elif str(self.meta.get("local_tar_root") or "").strip():
+            self.local_tar_root = Path(str(self.meta["local_tar_root"]))
+        else:
+            self.local_tar_root = None
         self.max_decode_s = max_decode_s
+
+        off_p = self.shard_dir / "member_offsets.npy"
+        sz_p = self.shard_dir / "member_sizes.npy"
+        if off_p.is_file() and sz_p.is_file():
+            self.member_offsets = np.load(off_p, mmap_mode="r")
+            self.member_sizes = np.load(sz_p, mmap_mode="r")
+        else:
+            self.member_offsets = np.asarray([int(e.get("member_offset", -1)) for e in self.entries], dtype=np.int64)
+            self.member_sizes = np.asarray([int(e.get("member_size", -1)) for e in self.entries], dtype=np.int64)
+        if self.member_offsets.shape != (self.n_slots,) or self.member_sizes.shape != (self.n_slots,):
+            raise ValueError(
+                f"FAIL-CLOSED: member_offsets/sizes shape mismatch: {self.member_offsets.shape} / {self.member_sizes.shape} vs n_slots={self.n_slots}"
+            )
+
         slot_p = self.shard_dir / "item_to_slot.npy"
-        self.item_to_slot = np.load(slot_p, mmap_mode="r") if slot_p.is_file() else None
+        raw_slot = np.load(slot_p, mmap_mode="r") if slot_p.is_file() else None
+        self.item_to_slot = validate_item_to_slot(raw_slot, n_slots=self.n_slots)
+        self.max_item_id = int(self.item_to_slot.shape[0]) if self.item_to_slot is not None else self.n_slots
+        (
+            self.vocal_teacher_emb,
+            self.vocal_teacher_mask,
+            self.vocal_teacher_weight,
+            self.has_vocal_teachers,
+        ) = load_vocal_teacher_arrays(self.shard_dir, n_slots=self.n_slots)
+        self.content_hash = compute_window_store_content_hash(
+            self.shard_dir,
+            storage_mode="on_the_fly",
+            n_slots=self.n_slots,
+            max_windows=self.max_windows,
+            item_to_slot=self.item_to_slot,
+        )
+        expected_hash = str(self.meta.get("content_hash") or "").strip()
+        if expected_hash and self.content_hash != expected_hash:
+            raise ValueError(
+                f"FAIL-CLOSED: on_the_fly window_store_meta.json content_hash mismatch: "
+                f"meta={expected_hash[:12]} != computed={self.content_hash[:12]}"
+            )
+        self._handle_lock = threading.Lock()
+        self._max_open_tars = max(1, int(max_open_tars))
+        self._tar_handles: OrderedDict[Path, Any] = OrderedDict()
         self.frontend = StereoMultiResFrontend().eval()
+
+    def close(self) -> None:
+        with self._handle_lock:
+            for fh in self._tar_handles.values():
+                try:
+                    fh.close()
+                except Exception:
+                    pass
+            self._tar_handles.clear()
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
 
     def _resolve_tar(self, tar_ref: str) -> Path:
         p = Path(tar_ref)
@@ -255,6 +506,29 @@ class OnTheFlyTarWindowStore:
                 return cand
         raise FileNotFoundError(f"FAIL-CLOSED: tar {tar_ref!r} not found (local_tar_root={self.local_tar_root})")
 
+    def _read_member_bytes(self, tar_path: Path, offset: int, size: int) -> bytes:
+        with self._handle_lock:
+            fh = self._tar_handles.get(tar_path)
+            if fh is not None:
+                self._tar_handles.move_to_end(tar_path)
+            else:
+                if len(self._tar_handles) >= self._max_open_tars:
+                    _old_p, old_fh = self._tar_handles.popitem(last=False)
+                    try:
+                        old_fh.close()
+                    except Exception:
+                        pass
+                fh = tar_path.open("rb")
+                self._tar_handles[tar_path] = fh
+            fh.seek(offset)
+            raw = fh.read(size)
+        if len(raw) != size:
+            raise RuntimeError(
+                f"FAIL-CLOSED: truncated O(1) tar read from {tar_path} at offset={offset}: "
+                f"got {len(raw)} bytes != expected {size}"
+            )
+        return raw
+
     def fetch_windows(
         self,
         item_ids: np.ndarray,
@@ -263,50 +537,50 @@ class OnTheFlyTarWindowStore:
         device: torch.device,
         keep_windows_on_host: bool = False,
         window_dtype: torch.dtype | None = None,
-    ) -> dict[str, torch.Tensor]:
-        ids = np.asarray(item_ids, dtype=np.int64)
-        vm = np.asarray(valid_mask, dtype=bool)
-        safe_ids = np.where(vm, ids, 0)
-        if self.item_to_slot is not None:
-            slots = np.asarray(self.item_to_slot[safe_ids], dtype=np.int64)
-            if np.any(vm & (slots < 0)):
-                raise IndexError(f"item_idx missing from item_to_slot: {ids[vm & (slots < 0)][:8].tolist()}")
-            safe_ids = np.where(vm, slots, 0)
+        by_slot: bool = False,
+    ) -> dict[str, torch.Tensor | None]:
+        safe_slots, vm = resolve_slots_for_fetch(
+            item_ids,
+            valid_mask,
+            n_slots=self.n_slots,
+            max_item_id=self.max_item_id,
+            item_to_slot=self.item_to_slot,
+            by_slot=by_slot,
+        )
 
-        B = len(ids)
-        wf = np.zeros((B, self.max_windows, WINDOW_FEATS_H, WINDOW_FEATS_T), dtype=np.float32)
-        wa = np.zeros((B, self.max_windows, WINDOW_FEATS_T, WINDOW_AUX_C), dtype=np.float32)
+        B = len(safe_slots)
+        out_dt = np.float16 if window_dtype == torch.float16 else np.float32
+        wf = np.zeros((B, self.max_windows, WINDOW_FEATS_H, self.t_frames), dtype=out_dt)
+        wa = np.zeros((B, self.max_windows, self.t_frames, WINDOW_AUX_C), dtype=out_dt)
         wm = np.zeros((B, self.max_windows), dtype=bool)
 
-        by_tar: dict[str, list[tuple[int, str]]] = {}
+        slot_to_positions: dict[int, list[int]] = {}
         for i in range(B):
             if not vm[i]:
                 continue
-            ent = self.entries[int(safe_ids[i])]
-            by_tar.setdefault(str(ent["tar_path"]), []).append((i, str(ent["archive_member"])))
+            slot_to_positions.setdefault(int(safe_slots[i]), []).append(i)
 
-        for tref, reqs in by_tar.items():
-            tp = self._resolve_tar(tref)
-            want = {m: [] for _i, m in reqs}
-            for i, m in reqs:
-                want[m].append(i)
-            with tarfile.open(tp, "r") as tf:
-                for mem in tf:
-                    if not mem.isfile() or mem.name not in want:
-                        continue
-                    fh = tf.extractfile(mem)
-                    if fh is None:
-                        continue
-                    wav = decode_stereo_24k(fh.read(), max_s=self.max_decode_s)
-                    w_arr, m_arr = slice_multi_windows(wav, max_windows=self.max_windows)
-                    with torch.no_grad():
-                        f_t, a_t = self.frontend(torch.from_numpy(w_arr))
-                    f_np = f_t.numpy()
-                    a_np = a_t.numpy()
-                    for bi in want[mem.name]:
-                        wf[bi] = f_np
-                        wa[bi] = a_np
-                        wm[bi] = m_arr
+        for sl, positions in slot_to_positions.items():
+            offset = int(self.member_offsets[sl])
+            size = int(self.member_sizes[sl])
+            if offset < 0 or size <= 0:
+                raise RuntimeError(
+                    f"FAIL-CLOSED: slot {sl} missing valid O(1) tar byte offset/size "
+                    f"(member_offset={offset}, member_size={size})"
+                )
+            ent = self.entries[sl]
+            tp = self._resolve_tar(str(ent["tar_path"]))
+            raw = self._read_member_bytes(tp, offset, size)
+            wav = decode_stereo_24k(raw, max_s=self.max_decode_s)
+            w_arr, m_arr = slice_multi_windows(wav, max_windows=self.max_windows)
+            with torch.no_grad():
+                f_t, a_t = self.frontend(torch.from_numpy(w_arr))
+            f_np = f_t.numpy().astype(out_dt, copy=False)
+            a_np = a_t.numpy().astype(out_dt, copy=False)
+            for bi in positions:
+                wf[bi] = f_np
+                wa[bi] = a_np
+                wm[bi] = m_arr
 
         win_dev = torch.device("cpu") if keep_windows_on_host else device
         t_wf = torch.from_numpy(wf)
@@ -314,10 +588,22 @@ class OnTheFlyTarWindowStore:
         if window_dtype is not None:
             t_wf = t_wf.to(dtype=window_dtype)
             t_wa = t_wa.to(dtype=window_dtype)
+        t_ve, t_vm, t_vw = fetch_vocal_teacher_tensors(
+            safe_slots,
+            vm,
+            has_vocal_teachers=self.has_vocal_teachers,
+            vocal_teacher_emb=self.vocal_teacher_emb,
+            vocal_teacher_mask=self.vocal_teacher_mask,
+            vocal_teacher_weight=self.vocal_teacher_weight,
+            device=win_dev,
+        )
         return {
             "window_feats": t_wf.to(device=win_dev),
             "window_aux": t_wa.to(device=win_dev),
             "window_mask": torch.from_numpy(wm).to(device=win_dev),
+            "vocal_teacher_emb": t_ve,
+            "vocal_teacher_mask": t_vm,
+            "vocal_teacher_weight": t_vw,
         }
 
 
@@ -707,9 +993,13 @@ def run_extraction(args: argparse.Namespace) -> dict[str, Any]:
             "tar_path": str(lake_tracks[s].get("tar_path", "")) if lake_tracks else "",
             "archive_member": str(lake_tracks[s].get("archive_member", "")) if lake_tracks else "",
             "source_prefix": str(lake_tracks[s].get("source_prefix", "")) if lake_tracks else "",
+            "member_offset": -1,
+            "member_size": -1,
         }
         for s in range(n_slots)
     ]
+    otf_offsets = np.full((n_slots,), -1, dtype=np.int64)
+    otf_sizes = np.full((n_slots,), -1, dtype=np.int64)
 
     if window_storage_mode == "memmap_fp16":
         wf_mm = np.lib.format.open_memmap(win_dir / "window_feats.npy", mode="w+", dtype=np.float16, shape=(n_slots, max_windows, WINDOW_FEATS_H, WINDOW_FEATS_T))
@@ -896,9 +1186,19 @@ def run_extraction(args: argparse.Namespace) -> dict[str, Any]:
                     if fh is None:
                         continue
                     if not otf_entries[slot]["tar_path"]:
-                        otf_entries[slot]["tar_path"] = str(tar_path)
+                        if local_tar_root is not None:
+                            try:
+                                otf_entries[slot]["tar_path"] = str(tar_path.resolve().relative_to(local_tar_root))
+                            except ValueError:
+                                otf_entries[slot]["tar_path"] = str(tar_path)
+                        else:
+                            otf_entries[slot]["tar_path"] = str(tar_path)
                     if not otf_entries[slot]["archive_member"]:
                         otf_entries[slot]["archive_member"] = mem.name
+                    otf_offsets[slot] = int(mem.offset_data)
+                    otf_sizes[slot] = int(mem.size)
+                    otf_entries[slot]["member_offset"] = int(mem.offset_data)
+                    otf_entries[slot]["member_size"] = int(mem.size)
                     raw_batch.append((slot, fh.read()))
                     if len(raw_batch) >= stream_batch:
                         _process_stream_batch(raw_batch)
@@ -940,23 +1240,48 @@ def run_extraction(args: argparse.Namespace) -> dict[str, Any]:
         for arr in sh.values():
             arr.flush()
 
-    window_store_meta = {
-        "schema_version": "eigenrhythm_v3_window_store_v2",
-        "index_mode": index_mode,
-        "window_storage_mode": window_storage_mode,
-        "n_slots": n_slots,
-        "n_catalog": n_catalog,
-        "max_windows": max_windows,
-        "shard_tracks": shard_tracks,
-        "n_shards": len(sharded_mms),
-        "footprint": footprint,
-    }
-    (win_dir / "window_store_meta.json").write_text(json.dumps(window_store_meta, indent=2), encoding="utf-8")
     if window_storage_mode == "on_the_fly":
+        np.save(win_dir / "member_offsets.npy", otf_offsets)
+        np.save(win_dir / "member_sizes.npy", otf_sizes)
         (win_dir / "window_index.json").write_text(
             json.dumps({"n_entries": len(otf_entries), "entries": otf_entries}, indent=2),
             encoding="utf-8",
         )
+
+    slot_p_written = win_dir / "item_to_slot.npy"
+    written_item_to_slot = np.load(slot_p_written, mmap_mode="r") if slot_p_written.is_file() else None
+    content_hash = compute_window_store_content_hash(
+        win_dir,
+        storage_mode=window_storage_mode,
+        n_slots=n_slots,
+        max_windows=max_windows,
+        item_to_slot=written_item_to_slot,
+        window_feats_shape=wf_mm.shape if wf_mm is not None else None,
+        window_feats_dtype=wf_mm.dtype if wf_mm is not None else None,
+        window_aux_shape=wa_mm.shape if wa_mm is not None else None,
+        window_aux_dtype=wa_mm.dtype if wa_mm is not None else None,
+        shard_tracks=shard_tracks,
+        n_shards=len(sharded_mms),
+    )
+    window_store_meta = {
+        "schema_version": "eigenrhythm_v3_window_store_v2",
+        "storage_mode": window_storage_mode,
+        "window_storage_mode": window_storage_mode,
+        "index_mode": index_mode,
+        "n_slots": n_slots,
+        "n_catalog": n_catalog,
+        "n_catalog_mapped": int(np.sum(np.asarray(written_item_to_slot, dtype=np.int64) >= 0))
+        if written_item_to_slot is not None
+        else n_slots,
+        "catalog_item_to_slot_file": "item_to_slot.npy" if written_item_to_slot is not None else None,
+        "max_windows": max_windows,
+        "shard_tracks": shard_tracks,
+        "n_shards": len(sharded_mms),
+        "local_tar_root": str(local_tar_root) if local_tar_root is not None else "",
+        "content_hash": content_hash,
+        "footprint": footprint,
+    }
+    (win_dir / "window_store_meta.json").write_text(json.dumps(window_store_meta, indent=2), encoding="utf-8")
     if lake_tracks:
         (out_root / "lake_stems.json").write_text(
             json.dumps({"n_tracks": len(lake_tracks), "stems": [str(t["stem"]) for t in lake_tracks]}, indent=2),
