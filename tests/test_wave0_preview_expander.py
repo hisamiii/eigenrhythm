@@ -1015,3 +1015,118 @@ def test_accept_candidate_large_target_set_no_materialized_union(tmp_path: Path)
     # outsider rejected
     assert H.accept_candidate(ctx, {"source": "deezer_preview", "artist": "Nobody", "title": "Nothing",
                                      "preview_url": "https://x/p.mp3", "deezer_track_id": "z1"}) is False
+
+
+def _http_error(status: int) -> Exception:
+    import requests
+
+    resp = requests.Response()
+    resp.status_code = status
+    return requests.exceptions.HTTPError(f"http {status}", response=resp)
+
+
+def test_is_retryable_dl_exc_classification() -> None:
+    import requests
+
+    exc_mod = requests.exceptions
+    assert H._is_retryable_dl_exc(_http_error(429)) is True
+    assert H._is_retryable_dl_exc(_http_error(500)) is True
+    assert H._is_retryable_dl_exc(_http_error(503)) is True
+    assert H._is_retryable_dl_exc(_http_error(404)) is False
+    assert H._is_retryable_dl_exc(_http_error(403)) is False
+    assert H._is_retryable_dl_exc(exc_mod.ConnectionError("reset")) is True
+    assert H._is_retryable_dl_exc(exc_mod.Timeout("slow")) is True
+    assert H._is_retryable_dl_exc(exc_mod.ChunkedEncodingError("bad chunk")) is True
+    assert H._is_retryable_dl_exc(ValueError("nope")) is False
+
+
+def _make_dl_worker_ctx(tmp_path: Path, *extra_args: str) -> tuple[H.PipelineContext, H.PreviewShardPacker]:
+    drive = _FakeDrive()
+    stats = H.HarvesterStats()
+    work = tmp_path / "work"
+    packer = H.PreviewShardPacker(
+        work, drive, "folder", shard_index=0, target_shard_bytes=1 << 20,
+        min_free_disk_gib=0.0, stats=stats, upload_workers=1,
+    )
+    ctx = _make_ctx(tmp_path, *extra_args, resolve_only=False)
+    ctx.packer = packer
+    ctx.stats = stats
+    ctx.probe_fn = lambda path: {"ok": True, "duration_s": 30.0, "codec": "mp3", "samplerate": 44100, "channels": 2}
+    return ctx, packer
+
+
+def _dl_cand() -> dict:
+    return {
+        "source": "deezer_preview", "artist": "Alpha", "title": "Song 0",
+        "preview_url": "https://x/p0.mp3", "deezer_track_id": "t0", "duration_s": 30.0,
+        "candidate_id": "deezer_preview:t0",
+    }
+
+
+def test_download_worker_retries_transient_429_then_succeeds(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(H.random, "uniform", lambda a, b: 0.0)
+    ctx, packer = _make_dl_worker_ctx(tmp_path, "--dl-max-attempts", "4", "--dl-backoff-base-s", "0.01")
+    calls = {"n": 0}
+
+    def flaky_download(sess: object, url: str, dest: Path, *, timeout_s: float = 60.0, max_bytes: int = 0) -> tuple[int, float]:
+        calls["n"] += 1
+        if calls["n"] <= 2:
+            raise _http_error(429)
+        dest.write_bytes(b"\xab" * 2048)
+        return 2048, 0.001
+
+    ctx.download_fn = flaky_download
+    ctx.dl_q.put(_dl_cand())
+    ctx.producers_done.set()
+    try:
+        H.download_worker(ctx, 0)
+    finally:
+        packer.close()
+    assert calls["n"] == 3
+    assert ctx.stats.dl_retries == 2
+    assert ctx.stats.tracks_err == 0
+    assert ctx.stats.tracks_ok_deezer == 1
+
+
+def test_download_worker_gives_up_after_max_attempts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(H.random, "uniform", lambda a, b: 0.0)
+    ctx, packer = _make_dl_worker_ctx(tmp_path, "--dl-max-attempts", "3", "--dl-backoff-base-s", "0.01")
+    calls = {"n": 0}
+
+    def always_429(sess: object, url: str, dest: Path, *, timeout_s: float = 60.0, max_bytes: int = 0) -> tuple[int, float]:
+        calls["n"] += 1
+        raise _http_error(429)
+
+    ctx.download_fn = always_429
+    ctx.dl_q.put(_dl_cand())
+    ctx.producers_done.set()
+    try:
+        H.download_worker(ctx, 0)
+    finally:
+        packer.close()
+    assert calls["n"] == 3
+    assert ctx.stats.dl_retries == 2
+    assert ctx.stats.tracks_err == 1
+    assert ctx.stats.tracks_ok_deezer == 0
+    assert not list(ctx.tmp_dir.glob("w0_*"))  # partial file cleaned up
+
+
+def test_download_worker_does_not_retry_permanent_errors(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(H.random, "uniform", lambda a, b: 0.0)
+    ctx, packer = _make_dl_worker_ctx(tmp_path, "--dl-max-attempts", "4", "--dl-backoff-base-s", "0.01")
+    calls = {"n": 0}
+
+    def always_404(sess: object, url: str, dest: Path, *, timeout_s: float = 60.0, max_bytes: int = 0) -> tuple[int, float]:
+        calls["n"] += 1
+        raise _http_error(404)
+
+    ctx.download_fn = always_404
+    ctx.dl_q.put(_dl_cand())
+    ctx.producers_done.set()
+    try:
+        H.download_worker(ctx, 0)
+    finally:
+        packer.close()
+    assert calls["n"] == 1
+    assert ctx.stats.dl_retries == 0
+    assert ctx.stats.tracks_err == 1

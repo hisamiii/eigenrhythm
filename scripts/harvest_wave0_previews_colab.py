@@ -41,6 +41,7 @@ import io
 import json
 import os
 import queue
+import random
 import shutil
 import subprocess
 import sys
@@ -1135,6 +1136,7 @@ class HarvesterStats:
     dl_files: int = 0
     dl_bytes: int = 0
     dl_seconds: float = 0.0
+    dl_retries: int = 0
     probe_ffprobe_fallbacks: int = 0
     started_at: float = field(default_factory=time.monotonic)
 
@@ -1541,6 +1543,21 @@ def _session_download_to_file(sess: Any, url: str, dest: Path, *, timeout_s: flo
     return n, time.perf_counter() - t0
 
 
+def _is_retryable_dl_exc(exc: Exception) -> bool:
+    """True for transient cdn failures worth retrying (http 429/5xx, resets, timeouts)."""
+    import requests
+
+    exc_mod = requests.exceptions
+    if isinstance(exc, exc_mod.HTTPError):
+        resp = getattr(exc, "response", None)
+        status = int(getattr(resp, "status_code", 0) or 0)
+        return status == 429 or status >= 500
+    return isinstance(
+        exc,
+        (exc_mod.ConnectionError, exc_mod.Timeout, exc_mod.ChunkedEncodingError),
+    )
+
+
 class TaskTracker:
     """Counts in-flight work items; wait_zero returns when drained or stopped."""
 
@@ -1823,13 +1840,27 @@ def download_worker(ctx: PipelineContext, wid: int) -> None:
             arc = preview_arcname(cand)
             dest = ctx.tmp_dir / f"w{wid}_{arc}"
             is_bc = cand.get("source") == "bandcamp_preview"
-            nbytes, dt = ctx.download_fn(
-                sess,
-                str(cand["preview_url"]),
-                dest,
-                timeout_s=60.0,
-                max_bytes=args.bandcamp_max_bytes if is_bc else 0,
-            )
+            nbytes, dt = 0, 0.0
+            for attempt in range(max(1, args.dl_max_attempts)):
+                try:
+                    nbytes, dt = ctx.download_fn(
+                        sess,
+                        str(cand["preview_url"]),
+                        dest,
+                        timeout_s=60.0,
+                        max_bytes=args.bandcamp_max_bytes if is_bc else 0,
+                    )
+                    break
+                except Exception as exc:  # noqa: BLE001
+                    if (
+                        attempt + 1 >= max(1, args.dl_max_attempts)
+                        or ctx.stop.is_set()
+                        or not _is_retryable_dl_exc(exc)
+                    ):
+                        raise
+                    with ctx.stats_lock:
+                        stats.dl_retries += 1
+                    time.sleep(args.dl_backoff_base_s * (2**attempt) + random.uniform(0.0, 1.0))
             with ctx.stats_lock:
                 stats.dl_files += 1
                 stats.dl_bytes += nbytes
@@ -1889,6 +1920,10 @@ def download_worker(ctx: PipelineContext, wid: int) -> None:
             if dest is not None:
                 dest.unlink(missing_ok=True)
         except Exception as exc:  # noqa: BLE001
+            if ctx.stop.is_set():
+                if dest is not None:
+                    dest.unlink(missing_ok=True)
+                continue
             with ctx.stats_lock:
                 stats.tracks_err += 1
             print(f"[dl] error {cand.get('candidate_id')}: {exc}"[:200], flush=True)
@@ -2027,7 +2062,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--deezer-workers", type=int, default=20, help="concurrent deezer resolver pool workers")
     p.add_argument("--deezer-req-per-s", type=float, default=8.0, help="global deezer api token bucket rate (deezer limit 50 req/5s)")
     p.add_argument("--deezer-bucket-capacity", type=float, default=16.0, help="token bucket burst capacity")
-    p.add_argument("--download-workers", type=int, default=28, help="concurrent cdn preview downloader workers")
+    p.add_argument("--download-workers", type=int, default=20, help="concurrent cdn preview downloader workers")
+    p.add_argument("--dl-max-attempts", type=int, default=4, help="max download attempts per preview (transient 429/5xx retried with backoff)")
+    p.add_argument("--dl-backoff-base-s", type=float, default=2.0, help="base seconds for download retry backoff (doubled per attempt, plus jitter)")
     p.add_argument("--download-queue-max", type=int, default=500, help="bounded resolved-url queue (preview urls expire in ~15-30m)")
     p.add_argument("--task-queue-max", type=int, default=256, help="bounded artist/track task queue")
     p.add_argument("--miss-queue-max", type=int, default=20000, help="bounded deezer-miss queue for the itunes fallback worker")
@@ -2134,7 +2171,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     print(
         f"[harvest] pipeline: deezer_workers={args.deezer_workers} deezer_req_per_s={args.deezer_req_per_s} "
-        f"download_workers={args.download_workers} dl_queue_max={args.download_queue_max} "
+        f"download_workers={args.download_workers} dl_queue_max={args.download_queue_max} dl_attempts={args.dl_max_attempts} "
         f"itunes_fallback=1x{args.itunes_interval_s}s resolve_only={args.resolve_only}",
         flush=True,
     )
@@ -2147,7 +2184,7 @@ def main(argv: list[str] | None = None) -> int:
             itr, it4, _itq = ctx.it_counters.snapshot()
             print(
                 f"[heartbeat] {el:.0f}s ok={stats.tracks_ok:,} (dz={stats.tracks_ok_deezer:,} it={stats.tracks_ok_itunes:,} bc={stats.tracks_ok_bandcamp:,}) "
-                f"resolved={stats.resolved_candidates:,} dl={stats.dl_files:,} "
+                f"resolved={stats.resolved_candidates:,} dl={stats.dl_files:,} retries={stats.dl_retries:,} "
                 f"skip_covered={stats.tracks_skip_covered:,} skip_blocked={stats.tracks_skip_blocked:,} "
                 f"skip_dup={stats.tracks_skip_duplicate:,} skip_baddir={stats.tracks_skip_bad_duration:,} "
                 f"ffprobe_fb={stats.probe_ffprobe_fallbacks:,} "
@@ -2200,6 +2237,7 @@ def main(argv: list[str] | None = None) -> int:
         "bytes_packed": stats.bytes_packed,
         "bytes_uploaded": stats.bytes_uploaded,
         "downloaded_files": stats.dl_files,
+        "download_retries": stats.dl_retries,
         "download_mb": round(stats.dl_bytes / 1e6, 2),
         "download_seconds": round(stats.dl_seconds, 2),
         "download_mbps": round(stats.dl_bytes / 1e6 / stats.dl_seconds, 2) if stats.dl_seconds > 0 else 0.0,
