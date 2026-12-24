@@ -41,7 +41,9 @@ from eigenrhythm.encoder_v3.model import mask_mix_db_from_dynamics
 def _safe_l2_normalize(x: torch.Tensor, dim: int = -1, eps: float = 1e-6) -> torch.Tensor:
     xf = x.float()
     norm = xf.norm(dim=dim, keepdim=True)
-    out = torch.where(norm > eps, xf / norm.clamp_min(eps), torch.zeros_like(xf))
+    finite = torch.isfinite(xf).all(dim=dim, keepdim=True)
+    normed = torch.where(norm > eps, xf / norm.clamp_min(eps), torch.zeros_like(xf))
+    out = torch.where(finite, normed, xf)
     return out.to(dtype=x.dtype)
 
 
@@ -67,8 +69,16 @@ def _pcg_spd_solve(
     tol_sq: float = 1e-12,
     max_rel_res_sq: float = 1e-6,
     allow_cholesky_fallback: bool = False,
-) -> torch.Tensor:
-    """Masked Jacobi-PCG solver for batched SPD systems `A_r @ x = rhs_r` with fail-closed residual check."""
+    return_status: bool = False,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Masked Jacobi-PCG solver for batched SPD systems `A_r @ x = rhs_r` with ZERO host sync (`.item()`).
+
+    Fail-closed on XLA/TPU & CPU without any device-to-host sync: any system failing finiteness or
+    residual tolerance `rel_res_sq <= max_rel_res_sq` is replaced on-device with a `NaN` sentinel via
+    `torch.where`, and device-side `(pcg_ok_all, max_rel_res_sq)` tensors are returned when
+    `return_status=True` so callers check convergence ONLY at host-logging boundaries.
+    """
+    del allow_cholesky_fallback  # never perform host-branching Cholesky fallback inside PCG graph
     A_f = A_r.float()
     b_f = rhs_r.float()
     diag_inv = 1.0 / torch.diagonal(A_f, dim1=-2, dim2=-1).unsqueeze(-1).clamp_min(1e-6)
@@ -102,24 +112,43 @@ def _pcg_spd_solve(
     pcg_finite = torch.isfinite(x_cg).all(dim=-2, keepdim=True)
     final_res_sq = (r_cg * r_cg).sum(dim=-2, keepdim=True)
     rel_res_sq = final_res_sq / rhs_norm_sq
-    pcg_ok = pcg_finite & (rel_res_sq <= float(max_rel_res_sq))
-    if not bool(pcg_ok.all().item()):
-        if allow_cholesky_fallback:
-            L_r = torch.linalg.cholesky(A_f)
-            sol_fb = torch.cholesky_solve(b_f, L_r)
-            if not bool(torch.isfinite(sol_fb).all().item()):
-                raise RuntimeError("FAIL-CLOSED: Ridge Cholesky fallback produced non-finite solution")
-            return sol_fb
-        max_rel = float(rel_res_sq.max().clamp_min(0.0).sqrt().item()) if bool(torch.isfinite(rel_res_sq).all().item()) else float("inf")
-        raise RuntimeError(
-            f"FAIL-CLOSED: Ridge PCG failed to converge (finite={bool(pcg_finite.all().item())}, "
-            f"max_rel_res={max_rel:.3e}, max_allowed={math.sqrt(float(max_rel_res_sq)):.3e})"
+    pcg_ok = pcg_finite & torch.isfinite(rel_res_sq) & (rel_res_sq <= float(max_rel_res_sq))
+    nan_sentinel = torch.full_like(x_cg, float("nan"))
+    sol_checked = torch.where(pcg_ok, x_cg, nan_sentinel)
+    if return_status:
+        pcg_ok_all = pcg_ok.all()
+        safe_rel_sq = torch.where(
+            torch.isfinite(rel_res_sq),
+            rel_res_sq.clamp_min(0.0),
+            torch.full_like(rel_res_sq, float("inf")),
         )
-    return x_cg
+        max_rel_sq = safe_rel_sq.max()
+        return sol_checked, pcg_ok_all, max_rel_sq
+    return sol_checked
+
+
+def check_ridge_pcg_status(
+    status: dict[str, torch.Tensor] | None,
+    *,
+    max_rel_res_sq: float = 1e-6,
+) -> None:
+    """Host-boundary fail-closed check for deferred device-side PCG status (call ONLY at log/eval boundaries)."""
+    if not status or "pcg_ok" not in status:
+        return
+    if not bool(status["pcg_ok"].detach().all().item()):
+        rel_sq_t = status.get("max_rel_res_sq")
+        if rel_sq_t is not None and bool(torch.isfinite(rel_sq_t).all().item()):
+            max_rel = float(rel_sq_t.detach().clamp_min(0.0).sqrt().item())
+        else:
+            max_rel = float("inf")
+        raise RuntimeError(
+            f"FAIL-CLOSED: Ridge PCG failed to converge "
+            f"(max_rel_res={max_rel:.3e}, max_allowed={math.sqrt(float(max_rel_res_sq)):.3e})"
+        )
 
 
 class _SPDRidgeSolveFunction(torch.autograd.Function):
-    """Implicitly differentiated SPD linear solve `A x = b` (O(1) backward memory, zero PCG unroll)."""
+    """Implicitly differentiated SPD linear solve `A x = b` (O(1) backward memory, zero PCG unroll, zero `.item()`)."""
 
     @staticmethod
     def forward(  # type: ignore[override]
@@ -130,27 +159,36 @@ class _SPDRidgeSolveFunction(torch.autograd.Function):
         allow_cholesky_fallback: bool,
         pcg_max_iter: int,
         pcg_max_rel_res_sq: float,
+        status_sink: dict[str, torch.Tensor] | None = None,
     ) -> torch.Tensor:
         A_sym = 0.5 * (A_r.float() + A_r.float().transpose(-1, -2))
         b_f = rhs_r.float()
         if use_pcg:
-            sol = _pcg_spd_solve(
+            sol, fwd_ok, fwd_rel_sq = _pcg_spd_solve(
                 A_sym,
                 b_f,
                 max_iter=int(pcg_max_iter),
                 max_rel_res_sq=float(pcg_max_rel_res_sq),
                 allow_cholesky_fallback=bool(allow_cholesky_fallback),
+                return_status=True,
             )
+            if status_sink is not None:
+                status_sink["pcg_ok"] = fwd_ok.detach()
+                status_sink["max_rel_res_sq"] = fwd_rel_sq.detach()
             ctx.save_for_backward(A_sym, sol)
             ctx.use_pcg = True
         else:
             L_r = torch.linalg.cholesky(A_sym)
             sol = torch.cholesky_solve(b_f, L_r)
+            if status_sink is not None:
+                status_sink["pcg_ok"] = torch.isfinite(sol).all().detach()
+                status_sink["max_rel_res_sq"] = sol.new_zeros((), dtype=torch.float32).detach()
             ctx.save_for_backward(L_r, sol)
             ctx.use_pcg = False
         ctx.allow_cholesky_fallback = bool(allow_cholesky_fallback)
         ctx.pcg_max_iter = int(pcg_max_iter)
         ctx.pcg_max_rel_res_sq = float(pcg_max_rel_res_sq)
+        ctx.status_sink = status_sink
         return sol
 
     @staticmethod
@@ -158,19 +196,31 @@ class _SPDRidgeSolveFunction(torch.autograd.Function):
         g_f = grad_sol.float()
         if ctx.use_pcg:
             A_sym, sol = ctx.saved_tensors
-            v = _pcg_spd_solve(
+            v, bwd_ok, bwd_rel_sq = _pcg_spd_solve(
                 A_sym,
                 g_f,
                 max_iter=ctx.pcg_max_iter,
                 max_rel_res_sq=ctx.pcg_max_rel_res_sq,
                 allow_cholesky_fallback=ctx.allow_cholesky_fallback,
+                return_status=True,
             )
+            if ctx.status_sink is not None:
+                prev_ok = ctx.status_sink.get("pcg_ok")
+                prev_rel = ctx.status_sink.get("max_rel_res_sq")
+                ctx.status_sink["pcg_ok"] = (
+                    (prev_ok & bwd_ok.detach()) if prev_ok is not None else bwd_ok.detach()
+                )
+                ctx.status_sink["max_rel_res_sq"] = (
+                    torch.maximum(prev_rel, bwd_rel_sq.detach()) if prev_rel is not None else bwd_rel_sq.detach()
+                )
         else:
             L_r, sol = ctx.saved_tensors
             v = torch.cholesky_solve(g_f, L_r)
-        grad_A = -torch.matmul(v, sol.transpose(-1, -2))
+        # P1-MATH: forward symmetrizes A_sym = 0.5 * (A_r + A_r^T), so dL/dA_r MUST be symmetrized!
+        g_A_raw = torch.matmul(v, sol.transpose(-1, -2))
+        grad_A = -0.5 * (g_A_raw + g_A_raw.transpose(-1, -2))
         grad_rhs = v
-        return grad_A, grad_rhs, None, None, None, None
+        return grad_A, grad_rhs, None, None, None, None, None
 
 
 def solve_spd_ridge(
@@ -181,6 +231,7 @@ def solve_spd_ridge(
     force_pcg: bool = False,
     pcg_max_iter: int = 64,
     pcg_max_rel_res_sq: float = 1e-6,
+    status_out: dict[str, torch.Tensor] | None = None,
 ) -> torch.Tensor:
     """Solve symmetric positive-definite ridge system `A_r @ x = rhs_r` with implicit differentiation."""
     dev = A_r.device if device is None else device
@@ -194,6 +245,7 @@ def solve_spd_ridge(
         allow_fallback,
         int(pcg_max_iter),
         float(pcg_max_rel_res_sq),
+        status_out,
     )
 
 
@@ -1122,8 +1174,14 @@ class AudioHSTUColBERT(nn.Module):
         self.raw_logit_scale = nn.Parameter(torch.tensor(math.log(float(c.init_logit_scale)), dtype=torch.float32))
         self.register_buffer("temperature_buf", torch.tensor(float(c.init_temperature), dtype=torch.float32))
         self.register_buffer("maxsim_temp_buf", torch.tensor(float(c.maxsim_temp), dtype=torch.float32))
+        # Device-side deferred PCG convergence status (zero `.item()` inside forward/backward!)
+        self._ridge_pcg_status: dict[str, torch.Tensor] = {}
 
         self.assert_no_item_id_tables()
+
+    def get_ridge_pcg_status(self) -> dict[str, torch.Tensor]:
+        """Return latest device-side Ridge PCG status tensors (`pcg_ok`, `max_rel_res_sq`) with zero host sync."""
+        return dict(self._ridge_pcg_status)
 
     def configure_item_projection_trainable(self, trainable: bool, *, reset_to_identity: bool = False) -> None:
         """P0-5: freeze `item_aspect_proj = I` in joint co-train; unfreeze ONLY in `hstu_only`."""
@@ -1492,7 +1550,13 @@ class AudioHSTUColBERT(nn.Module):
                         A_raw = torch.einsum("blai,blaj->baij", Hw, sm_asp_m)
                         A_r = 0.5 * (A_raw + A_raw.transpose(-1, -2)) + lam_a * eye_r
                         rhs_r = Hw.sum(dim=1).unsqueeze(-1)
-                        sol_m = solve_spd_ridge(A_r, rhs_r, device=device).squeeze(-1)
+                        self._ridge_pcg_status.clear()
+                        sol_m = solve_spd_ridge(
+                            A_r,
+                            rhs_r,
+                            device=device,
+                            status_out=self._ridge_pcg_status,
+                        ).squeeze(-1)
                         sol_r = sol_m * s_a.squeeze(1)
                         q_slow_base = _safe_l2_normalize(sol_r, dim=-1)
                 else:

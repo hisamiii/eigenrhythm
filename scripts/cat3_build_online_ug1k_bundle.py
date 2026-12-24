@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
-"""cat3 local $0 CU: build fresh online_ug1k_bundle.npz from the NEW v3_init.
+"""cat3 local $0 CU: build fresh mmap-backed online_ug1k_bundle/ directory from the NEW v3_init.
 
-Self-contained 128-user zero-leakage ug1k bundle for OnlineUG1kEvaluator:
+Self-contained 128-user zero-leakage ug1k bundle for OnlineUG1kEvaluator (zero 35.88 GB RAM spike,
+zero 1.28 TB zip rewrites):
   - aspects/arc_tokens/dynamics_16 extracted from NEW v3_init on all 17,303 ug1k tracks
-  - window_feats/window_aux/window_mask saved in fp16/bool so joint-mode refresh_item_bank
-    clears bank_stale cleanly (Killer #5)
+  - window_feats.npy / window_aux.npy / window_mask.npy written incrementally via open_memmap
+    in fp16/bool so joint-mode refresh_item_bank clears bank_stale cleanly (Killer #5) while
+    keeping host RAM << 4 GB during both build and Colab eval
   - user history/pool/target arrays built from ug1k corpus c_splits (matches OnlineUG1kEvaluator)
-  - v3_init_sha256 provenance metadata (verified on resume so partial ckpts never mix versions)
+  - manifest.json with v3_init_sha256 provenance + per-file SHA256 checksums + canonical bundle_sha256
 
 Read-only on data/bench_underground_1k (corpus.sqlite opened ?mode=ro).
 """
@@ -16,6 +18,8 @@ from __future__ import annotations
 import gc
 import hashlib
 import json
+import mmap
+import os
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -25,6 +29,7 @@ from typing import Any
 import numpy as np
 import torch
 import torch.nn.functional as F
+from numpy.lib.format import open_memmap
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(_REPO_ROOT / "src") not in sys.path:
@@ -43,8 +48,11 @@ from eigenrhythm.bench.v2_suite import (  # noqa: E402
 from eigenrhythm.encoder_v3 import EncoderV3ChunkAggNet, EncoderV3Config  # noqa: E402
 
 V3_INIT = _REPO_ROOT / "outputs/v3_731_v6e1_v3/v3_init_from_622b.pt"
-OUT_NPZ = _REPO_ROOT / "outputs/v3_731_v6e1_v3/online_ug1k_bundle.npz"
+OUT_BUNDLE = _REPO_ROOT / "outputs/v3_731_v6e1_v3/online_ug1k_bundle"
+OUT_NPZ = OUT_BUNDLE  # backwards-compatible alias pointing to mmap directory bundle
 UG1K_DIR = _REPO_ROOT / "data/bench_underground_1k"
+BUNDLE_FORMAT_V1 = "online_ug1k_mmap_v1"
+MAX_LEGACY_NPZ_BYTES = 2 * (1024 ** 3)  # refuse monolithic >2 GiB .npz zip blowup
 
 N_USERS = 128
 L_FAST = 256
@@ -52,7 +60,7 @@ L_SLOW = 256
 SEED = 7
 BATCH_TRACKS = 2   # minimal -- OOM at 16 and 4 under multi-cat memory pressure
 NUM_WORKERS = 1    # minimal host-side decode buffering
-CKPT_EVERY = 500   # save partial results every N tracks for resume support
+CKPT_EVERY = 500   # flush memmaps + write tiny atomic extract_state.json every N tracks
 
 
 def sha256_file(path: Path, chunk: int = 8 * 1024 * 1024) -> str:
@@ -66,62 +74,141 @@ def sha256_file(path: Path, chunk: int = 8 * 1024 * 1024) -> str:
     return h.hexdigest()
 
 
+def _write_json_atomic(path: Path, obj: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".tmp_{path.name}")
+    data = (json.dumps(obj, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    with tmp.open("wb") as fh:
+        fh.write(data)
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp, path)
+
+
+def compute_bundle_manifest_sha256(file_hashes: dict[str, str]) -> str:
+    """Canonical SHA256 over sorted `filename:sha256` pairs for tamper-evident directory bundles."""
+    h = hashlib.sha256()
+    for fname in sorted(file_hashes):
+        h.update(f"{fname}:{file_hashes[fname].strip().lower()}\n".encode("utf-8"))
+    return h.hexdigest()
+
+
+def _flush_and_drop_pages(mm: np.memmap | None) -> None:
+    if mm is None:
+        return
+    mm.flush()
+    raw_mm = getattr(mm, "_mmap", None)
+    if raw_mm is not None and hasattr(mmap, "MADV_DONTNEED"):
+        try:
+            raw_mm.madvise(mmap.MADV_DONTNEED)
+        except (AttributeError, OSError, ValueError):
+            pass
+
+
+def _write_array_npy_chunked(dst: Path, arr: np.ndarray, *, target_chunk_bytes: int = 32 * 1024 * 1024) -> None:
+    """Write a numpy array (or memmap) to `dst` in bounded-RAM chunks without materializing full copies."""
+    if isinstance(arr, np.memmap) and getattr(arr, "filename", None):
+        if Path(arr.filename).resolve() == dst.resolve():
+            _flush_and_drop_pages(arr)
+            return
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst.with_name(f".tmp_{dst.name}")
+    mm = open_memmap(tmp, mode="w+", dtype=arr.dtype, shape=arr.shape)
+    try:
+        if arr.ndim == 0 or arr.size == 0:
+            mm[...] = arr
+        else:
+            row_bytes = max(1, int(np.prod(arr.shape[1:])) * int(arr.dtype.itemsize))
+            rows_per_chunk = max(1, int(target_chunk_bytes) // row_bytes)
+            n_rows = int(arr.shape[0])
+            for i0 in range(0, n_rows, rows_per_chunk):
+                i1 = min(i0 + rows_per_chunk, n_rows)
+                mm[i0:i1] = arr[i0:i1]
+                _flush_and_drop_pages(mm)
+        _flush_and_drop_pages(mm)
+    finally:
+        del mm
+    os.replace(tmp, dst)
+
+
 def extract_ug1k_aspects(
     encoder: EncoderV3ChunkAggNet,
     device: torch.device,
-    ckpt_path: Path,
+    bundle_dir: Path,
     *,
     v3_init_sha: str,
     save_windows: bool = True,
 ) -> dict[str, np.ndarray]:
-    """Decode each ug1k track's 3 chunks ONCE and extract V3 song-level outputs + window arrays.
+    """Decode each ug1k track's 3 chunks ONCE and stream V3 outputs + windows directly into `.npy` memmaps.
 
-    Resume-capable: saves partial results to ckpt_path every CKPT_EVERY tracks.
-    Fail-closed on resume if ckpt provenance sha256 != current v3_init_sha (prevents mixed versions).
+    Resume-capable with ~200 B atomic `extract_state.json` (zero 35.88 GB RAM spike, zero 1.28 TB zip rewrites).
+    Fail-closed on resume if state provenance sha256 != current v3_init_sha (prevents mixed versions).
     """
+    bundle_dir = Path(bundle_dir)
+    if bundle_dir.suffix == ".npz":
+        bundle_dir = bundle_dir.with_suffix("")
+    bundle_dir.mkdir(parents=True, exist_ok=True)
+    state_path = bundle_dir / "extract_state.json"
+
     db_p = UG1K_DIR / "corpus.sqlite"
     ch_dir = UG1K_DIR / "chunks"
     keys, cpaths = load_sqlite_catalog_keys_and_chunks(db_p, ch_dir, prefix="u", n_chunks=3)
     N = len(keys)
     S = len(cpaths[0])
-    print(f"[bundle] N={N} tracks x {S} chunks, device={device}, save_windows={save_windows}", flush=True)
+    print(f"[bundle] N={N} tracks x {S} chunks, device={device}, save_windows={save_windows}, dir={bundle_dir}", flush=True)
+
+    asp_path = bundle_dir / "aspects.npy"
+    arc_path = bundle_dir / "arc_tokens.npy"
+    dyn_path = bundle_dir / "dynamics_16.npy"
+    wf_path = bundle_dir / "window_feats.npy"
+    wa_path = bundle_dir / "window_aux.npy"
+    wm_path = bundle_dir / "window_mask.npy"
 
     start_idx = 0
-    window_feats: np.ndarray | None = None
-    window_aux: np.ndarray | None = None
-    window_mask: np.ndarray | None = None
+    window_feats: np.memmap | None = None
+    window_aux: np.memmap | None = None
+    window_mask: np.memmap | None = None
 
-    if ckpt_path.exists():
-        try:
-            with np.load(ckpt_path, allow_pickle=False) as z:
-                ckpt_sha = str(np.asarray(z["v3_init_sha256"]).item()) if "v3_init_sha256" in z.files else ""
-                if ckpt_sha.strip().lower() != v3_init_sha.strip().lower():
-                    raise ValueError(
-                        f"FAIL-CLOSED: partial ckpt v3_init_sha256={ckpt_sha[:12]!r} != current {v3_init_sha[:12]!r}; "
-                        "refusing to mix encoder versions on resume!"
-                    )
-                start_idx = int(z["completed_tracks"].item())
-                aspects = np.asarray(z["aspects"])
-                arc_tokens = np.asarray(z["arc_tokens"])
-                dynamics_16 = np.asarray(z["dynamics_16"])
-                if save_windows:
-                    if "window_feats" in z.files and "window_aux" in z.files and "window_mask" in z.files:
-                        window_feats = np.asarray(z["window_feats"])
-                        window_aux = np.asarray(z["window_aux"])
-                        window_mask = np.asarray(z["window_mask"], dtype=bool)
-                    else:
-                        raise ValueError("Partial ckpt missing window_feats/window_aux/window_mask; restart fresh")
-            print(f"[bundle] resuming from ckpt: {start_idx}/{N} tracks done", flush=True)
-        except ValueError:
-            raise
-        except Exception as e:
-            print(f"[bundle] ckpt load failed ({e}), starting fresh", flush=True)
-            start_idx = 0
-
-    if start_idx == 0:
-        aspects = np.empty((N, encoder.cfg.n_aspects, encoder.cfg.d_aspect), dtype=np.float16)
-        arc_tokens = np.empty((N, 4, encoder.cfg.d_aspect), dtype=np.float16)
-        dynamics_16 = np.empty((N, encoder.cfg.dynamics_dim), dtype=np.float16)
+    if state_path.is_file():
+        st = json.loads(state_path.read_text(encoding="utf-8"))
+        ckpt_sha = str(st.get("v3_init_sha256", ""))
+        if ckpt_sha.strip().lower() != v3_init_sha.strip().lower():
+            raise ValueError(
+                f"FAIL-CLOSED: partial extract_state v3_init_sha256={ckpt_sha[:12]!r} != current {v3_init_sha[:12]!r}; "
+                "refusing to mix encoder versions on resume!"
+            )
+        if int(st.get("n_items", -1)) != N:
+            raise ValueError(f"FAIL-CLOSED: partial extract_state n_items={st.get('n_items')} != {N}")
+        start_idx = max(0, min(N, int(st.get("completed_tracks", 0))))
+        aspects = open_memmap(asp_path, mode="r+")
+        arc_tokens = open_memmap(arc_path, mode="r+")
+        dynamics_16 = open_memmap(dyn_path, mode="r+")
+        if save_windows:
+            if not (wf_path.is_file() and wa_path.is_file() and wm_path.is_file()):
+                raise ValueError("Partial extract_state missing window_feats/window_aux/window_mask .npy memmaps; restart fresh")
+            window_feats = open_memmap(wf_path, mode="r+")
+            window_aux = open_memmap(wa_path, mode="r+")
+            window_mask = open_memmap(wm_path, mode="r+")
+        print(f"[bundle] resuming mmap extraction: {start_idx}/{N} tracks done", flush=True)
+    else:
+        aspects = open_memmap(
+            asp_path,
+            mode="w+",
+            dtype=np.float16,
+            shape=(N, encoder.cfg.n_aspects, encoder.cfg.d_aspect),
+        )
+        arc_tokens = open_memmap(
+            arc_path,
+            mode="w+",
+            dtype=np.float16,
+            shape=(N, 4, encoder.cfg.d_aspect),
+        )
+        dynamics_16 = open_memmap(
+            dyn_path,
+            mode="w+",
+            dtype=np.float16,
+            shape=(N, encoder.cfg.dynamics_dim),
+        )
 
     use_bf16 = device.type == "cuda"
 
@@ -133,21 +220,22 @@ def extract_ug1k_aspects(
             au_list.append(au)
         return np.stack(fe_list, axis=0), np.stack(au_list, axis=0)
 
-    def _save_ckpt(completed: int) -> None:
-        tmp = ckpt_path.with_name(f".tmp_{ckpt_path.name}")
-        ckpt_arrays: dict[str, Any] = {
-            "aspects": aspects,
-            "arc_tokens": arc_tokens,
-            "dynamics_16": dynamics_16,
-            "completed_tracks": np.asarray(completed),
-            "v3_init_sha256": np.asarray(v3_init_sha),
-        }
-        if save_windows and window_feats is not None and window_aux is not None and window_mask is not None:
-            ckpt_arrays["window_feats"] = window_feats
-            ckpt_arrays["window_aux"] = window_aux
-            ckpt_arrays["window_mask"] = window_mask
-        np.savez(tmp, **ckpt_arrays)
-        tmp.replace(ckpt_path)
+    def _flush_state(completed: int) -> None:
+        _flush_and_drop_pages(aspects)
+        _flush_and_drop_pages(arc_tokens)
+        _flush_and_drop_pages(dynamics_16)
+        _flush_and_drop_pages(window_feats)
+        _flush_and_drop_pages(window_aux)
+        _flush_and_drop_pages(window_mask)
+        _write_json_atomic(
+            state_path,
+            {
+                "v3_init_sha256": v3_init_sha,
+                "n_items": N,
+                "completed_tracks": int(completed),
+                "save_windows": bool(save_windows),
+            },
+        )
 
     t0 = time.perf_counter()
     with ThreadPoolExecutor(max_workers=NUM_WORKERS) as pool:
@@ -160,12 +248,13 @@ def extract_ug1k_aspects(
 
             if save_windows:
                 if window_feats is None:
-                    window_feats = np.zeros((N, *wf_np.shape[1:]), dtype=np.float16)
-                    window_aux = np.zeros((N, *wa_np.shape[1:]), dtype=np.float16)
-                    window_mask = np.zeros((N, S), dtype=bool)
+                    window_feats = open_memmap(wf_path, mode="w+", dtype=np.float16, shape=(N, *wf_np.shape[1:]))
+                    window_aux = open_memmap(wa_path, mode="w+", dtype=np.float16, shape=(N, *wa_np.shape[1:]))
+                    window_mask = open_memmap(wm_path, mode="w+", dtype=np.bool_, shape=(N, S))
                 wf_f16 = np.clip(wf_np, -65000.0, 65000.0).astype(np.float16)
                 wa_f16 = np.clip(wa_np, -65000.0, 65000.0).astype(np.float16)
                 assert np.isfinite(wf_f16).all() and np.isfinite(wa_f16).all()
+                assert window_aux is not None and window_mask is not None
                 window_feats[i0:i1] = wf_f16
                 window_aux[i0:i1] = wa_f16
                 window_mask[i0:i1] = True
@@ -203,7 +292,7 @@ def extract_ug1k_aspects(
             dynamics_16[i0:i1] = dyn.astype(np.float16)
 
             if (i1 % CKPT_EVERY == 0) or (i1 == N):
-                _save_ckpt(i1)
+                _flush_state(i1)
 
             if (i1 == N) or ((i0 // BATCH_TRACKS) % 200 == 0):
                 dt_s = time.perf_counter() - t0
@@ -216,7 +305,7 @@ def extract_ug1k_aspects(
                 torch.cuda.empty_cache()
             gc.collect()
 
-    _save_ckpt(N)
+    _flush_state(N)
     out: dict[str, np.ndarray] = {
         "aspects": aspects,
         "arc_tokens": arc_tokens,
@@ -318,46 +407,124 @@ def build_user_arrays(n_users: int = N_USERS, l_fast: int = L_FAST, l_slow: int 
 
 
 def save_online_ug1k_bundle(
-    out_npz: Path,
+    out_path: Path,
     *,
     ext: dict[str, np.ndarray],
     udata: dict[str, np.ndarray],
     v3_init_sha: str,
     aspect_zca_enabled: bool = False,
+    zca_mu: np.ndarray | None = None,
+    zca_mat: np.ndarray | None = None,
+    zca_transform_sha256: str | None = None,
 ) -> str:
-    """Write self-contained online_ug1k_bundle.npz including window_feats/aux/mask (Killer #5)."""
+    """Write self-contained online_ug1k bundle with window_feats/aux/mask (Killer #5 + B4 mmap).
+
+    Primary format (directory path, suffix != '.npz'):
+      Memory-mapped `.npy` directory (`online_ug1k_bundle/`) + atomic `manifest.json` storing
+      per-file SHA256s and canonical `bundle_sha256` (zero 35.88 GB RAM spike, zero zip rewrites).
+    Legacy tiny test fixture format (suffix == '.npz'):
+      Allowed ONLY when uncompressed array payload <= 2 GiB (fail-closed against 35.88 GB zip OOM).
+    """
     for req_w in ("window_feats", "window_aux", "window_mask"):
         if req_w not in ext:
             raise ValueError(
                 f"FAIL-CLOSED (Killer #5): online_ug1k_bundle requires {req_w!r} so joint-mode "
                 "OnlineUG1kEvaluator.refresh_item_bank clears bank_stale!"
             )
-    out_npz.parent.mkdir(parents=True, exist_ok=True)
-    tmp = out_npz.with_name(f".tmp_{out_npz.name}")
-    np.savez(
-        tmp,
-        # V3 item bank (from NEW v3_init)
-        aspects=ext["aspects"],
-        arc_tokens=ext["arc_tokens"],
-        dynamics_16=ext["dynamics_16"],
+
+    out_path = Path(out_path)
+    arrays_to_save: dict[str, np.ndarray] = {
+        # V3 item bank
+        "aspects": ext["aspects"],
+        "arc_tokens": ext["arc_tokens"],
+        "dynamics_16": ext["dynamics_16"],
         # Window arrays required for joint-mode live bank refresh (Killer #5)
-        window_feats=ext["window_feats"],
-        window_aux=ext["window_aux"],
-        window_mask=ext["window_mask"],
+        "window_feats": ext["window_feats"],
+        "window_aux": ext["window_aux"],
+        "window_mask": ext["window_mask"],
         # Self-contained user data
-        arts=udata["arts"],
-        h_idx=udata["h_idx"], h_mask=udata["h_mask"], h_tier=udata["h_tier"],
-        h_dt=udata["h_dt"], h_sess=udata["h_sess"], h_plays=udata["h_plays"], h_comp=udata["h_comp"],
-        s_idx=udata["s_idx"], s_plays=udata["s_plays"], s_sticky=udata["s_sticky"], s_mask=udata["s_mask"],
-        pool_ptr=udata["pool_ptr"], pool_idx=udata["pool_idx"],
-        target_ptr=udata["target_ptr"], target_idx=udata["target_idx"],
-        # Provenance (wave-7 p0-3: single key, must match --online-ug1k-expected-sha256)
-        v3_init_sha256=np.asarray(v3_init_sha),
-        aspect_zca_enabled=np.asarray(bool(aspect_zca_enabled), dtype=np.bool_),
-        n_users=np.asarray(int(udata["n_users_actual"])),
-    )
-    tmp.replace(out_npz)
-    return sha256_file(out_npz)
+        "arts": udata["arts"],
+        "h_idx": udata["h_idx"],
+        "h_mask": udata["h_mask"],
+        "h_tier": udata["h_tier"],
+        "h_dt": udata["h_dt"],
+        "h_sess": udata["h_sess"],
+        "h_plays": udata["h_plays"],
+        "h_comp": udata["h_comp"],
+        "s_idx": udata["s_idx"],
+        "s_plays": udata["s_plays"],
+        "s_sticky": udata["s_sticky"],
+        "s_mask": udata["s_mask"],
+        "pool_ptr": udata["pool_ptr"],
+        "pool_idx": udata["pool_idx"],
+        "target_ptr": udata["target_ptr"],
+        "target_idx": udata["target_idx"],
+    }
+    if zca_mu is not None and zca_mat is not None:
+        arrays_to_save["zca_mu"] = np.asarray(zca_mu, dtype=np.float32)
+        arrays_to_save["zca_mat"] = np.asarray(zca_mat, dtype=np.float32)
+
+    if out_path.suffix == ".npz":
+        total_bytes = sum(int(arr.nbytes) for arr in arrays_to_save.values())
+        if total_bytes > MAX_LEGACY_NPZ_BYTES:
+            raise ValueError(
+                f"FAIL-CLOSED (B4): refusing to pack {total_bytes / (1024 ** 3):.2f} GiB into monolithic .npz "
+                f"(exceeds {MAX_LEGACY_NPZ_BYTES / (1024 ** 3):.1f} GiB limit); pass a directory path "
+                "(e.g. online_ug1k_bundle/) to write memory-mapped .npy files!"
+            )
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = out_path.with_name(f".tmp_{out_path.name}")
+        arr_hashes: dict[str, str] = {}
+        for k_arr, v_arr in arrays_to_save.items():
+            h_arr = hashlib.sha256()
+            h_arr.update(f"{tuple(v_arr.shape)}:{v_arr.dtype.str}:".encode("utf-8"))
+            h_arr.update(np.ascontiguousarray(v_arr).tobytes())
+            arr_hashes[k_arr] = h_arr.hexdigest()
+        npz_payload: dict[str, Any] = dict(arrays_to_save)
+        npz_payload["v3_init_sha256"] = np.asarray(v3_init_sha)
+        npz_payload["aspect_zca_enabled"] = np.asarray(bool(aspect_zca_enabled), dtype=np.bool_)
+        npz_payload["n_users"] = np.asarray(int(udata["n_users_actual"]))
+        npz_payload["array_sha256_json"] = np.asarray(json.dumps(arr_hashes, sort_keys=True))
+        if zca_transform_sha256 is not None:
+            npz_payload["zca_transform_sha256"] = np.asarray(str(zca_transform_sha256))
+        np.savez(tmp, **npz_payload)
+        tmp.replace(out_path)
+        return sha256_file(out_path)
+
+    # Primary B4 format: memory-mapped .npy directory + atomic manifest.json with per-file SHA256s
+    out_path.mkdir(parents=True, exist_ok=True)
+    files_meta: dict[str, dict[str, Any]] = {}
+    file_hashes: dict[str, str] = {}
+    for k_arr, v_arr in arrays_to_save.items():
+        fname = f"{k_arr}.npy"
+        fpath = out_path / fname
+        _write_array_npy_chunked(fpath, v_arr)
+        f_sha = sha256_file(fpath)
+        file_hashes[fname] = f_sha
+        files_meta[fname] = {
+            "sha256": f_sha,
+            "bytes": int(fpath.stat().st_size),
+            "shape": [int(d) for d in v_arr.shape],
+            "dtype": str(v_arr.dtype),
+        }
+
+    bundle_sha = compute_bundle_manifest_sha256(file_hashes)
+    manifest: dict[str, Any] = {
+        "format": BUNDLE_FORMAT_V1,
+        "v3_init_sha256": str(v3_init_sha).strip().lower(),
+        "aspect_zca_enabled": bool(aspect_zca_enabled),
+        "n_items": int(ext["aspects"].shape[0]),
+        "n_users": int(udata["n_users_actual"]),
+        "l_fast": int(udata["h_idx"].shape[1]),
+        "l_slow": int(udata["s_idx"].shape[1]),
+        "has_windows": True,
+        "files": files_meta,
+        "bundle_sha256": bundle_sha,
+    }
+    if zca_transform_sha256 is not None:
+        manifest["zca_transform_sha256"] = str(zca_transform_sha256).strip().lower()
+    _write_json_atomic(out_path / "manifest.json", manifest)
+    return bundle_sha
 
 
 def main() -> int:
@@ -373,27 +540,27 @@ def main() -> int:
     encoder = encoder.to(dev).eval()
     print(f"[bundle] encoder loaded on {dev}", flush=True)
 
-    ckpt_path = OUT_NPZ.parent / "bundle_extract_ckpt.npz"
-    ext = extract_ug1k_aspects(encoder, dev, ckpt_path, v3_init_sha=v3_init_sha, save_windows=True)
+    ext = extract_ug1k_aspects(encoder, dev, OUT_BUNDLE, v3_init_sha=v3_init_sha, save_windows=True)
     N = int(ext["aspects"].shape[0])
-    print(f"[bundle] extracted aspects + windows for {N} tracks", flush=True)
-    ckpt_path.unlink(missing_ok=True)
+    print(f"[bundle] extracted mmap aspects + windows for {N} tracks into {OUT_BUNDLE}", flush=True)
 
     udata = build_user_arrays()
     assert int(udata["arts"].shape[0]) == N, f"arts N={udata['arts'].shape[0]} != aspects N={N}"
     print(f"[bundle] user arrays: U={int(udata['n_users_actual'])}", flush=True)
 
     bundle_sha = save_online_ug1k_bundle(
-        OUT_NPZ,
+        OUT_BUNDLE,
         ext=ext,
         udata=udata,
         v3_init_sha=v3_init_sha,
         aspect_zca_enabled=False,
     )
+    (OUT_BUNDLE / "extract_state.json").unlink(missing_ok=True)
 
     summary = {
         "status": "completed",
-        "bundle_path": str(OUT_NPZ),
+        "format": BUNDLE_FORMAT_V1,
+        "bundle_path": str(OUT_BUNDLE),
         "bundle_sha256": bundle_sha,
         "v3_init_sha256": v3_init_sha,
         "has_windows": True,
@@ -403,8 +570,8 @@ def main() -> int:
         "l_slow": L_SLOW,
         "elapsed_s": round(time.monotonic() - t0, 2),
     }
-    summary_path = OUT_NPZ.parent / "online_ug1k_bundle_summary.json"
-    summary_path.write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    summary_path = OUT_BUNDLE.parent / "online_ug1k_bundle_summary.json"
+    _write_json_atomic(summary_path, summary)
     print(json.dumps(summary, indent=2), flush=True)
     print(f"[bundle] PASS bundle_sha256={bundle_sha}", flush=True)
     return 0

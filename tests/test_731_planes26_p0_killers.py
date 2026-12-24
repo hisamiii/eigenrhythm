@@ -57,7 +57,11 @@ from eigenrhythm.audio_hstu import (  # noqa: E402
     SlowMemoryInput,
     TrackV3Features,
 )
-from eigenrhythm.audio_hstu.model import _should_use_pcg_ridge, solve_spd_ridge  # noqa: E402
+from eigenrhythm.audio_hstu.model import (  # noqa: E402
+    _should_use_pcg_ridge,
+    check_ridge_pcg_status,
+    solve_spd_ridge,
+)
 from eigenrhythm.encoder_v3 import EncoderV3ChunkAggNet, EncoderV3Config  # noqa: E402
 from eigenrhythm.encoder_v3.losses import compute_encoder_v3_aux_losses  # noqa: E402
 from eigenrhythm.taste_xfmr.eval_bridge import (  # noqa: E402
@@ -219,7 +223,8 @@ def test_killer1_xla_ridge_pcg_never_calls_cholesky_and_matches_fp64_grad(monkey
 
     A_ref.requires_grad_(True)
     b_ref.requires_grad_(True)
-    sol_ref = torch.linalg.solve(A_ref, b_ref)
+    A_ref_sym = 0.5 * (A_ref + A_ref.transpose(-1, -2))
+    sol_ref = torch.linalg.solve(A_ref_sym, b_ref)
     g_out = torch.randn_like(sol_ref)
     (sol_ref * g_out).sum().backward()
 
@@ -240,20 +245,27 @@ def test_killer1_xla_ridge_pcg_never_calls_cholesky_and_matches_fp64_grad(monkey
 
 def test_killer1_pcg_ill_conditioned_fails_closed() -> None:
     D = 16
-    # Construct severely ill-conditioned SPD matrix (cond ~ 1e12) with only 2 PCG iters -> must fail closed!
+    # Construct severely ill-conditioned SPD matrix (cond ~ 1e10) with only 2 PCG iters ->
+    # must fail closed on-device with NaN sentinel + pcg_ok=False (ZERO `.item()` host sync!)
+    # and raise RuntimeError at the deferred host check boundary.
     eig = torch.logspace(0, -10, D, dtype=torch.float32)
     q, _ = torch.linalg.qr(torch.randn(D, D))
     A_bad = (q * eig.unsqueeze(0)) @ q.T
     A_bad = 0.5 * (A_bad + A_bad.T)
     rhs = torch.randn(1, 1, D, 1)
+    pcg_status: dict[str, torch.Tensor] = {}
+    sol_bad = solve_spd_ridge(
+        A_bad.view(1, 1, D, D),
+        rhs,
+        device=SimpleNamespace(type="xla"),
+        pcg_max_iter=2,
+        pcg_max_rel_res_sq=1e-8,
+        status_out=pcg_status,
+    )
+    assert not bool(torch.isfinite(sol_bad).all().item())
+    assert "pcg_ok" in pcg_status and not bool(pcg_status["pcg_ok"].item())
     with pytest.raises(RuntimeError, match="FAIL-CLOSED: Ridge PCG failed to converge"):
-        solve_spd_ridge(
-            A_bad.view(1, 1, D, D),
-            rhs,
-            device=SimpleNamespace(type="xla"),
-            pcg_max_iter=2,
-            pcg_max_rel_res_sq=1e-8,
-        )
+        check_ridge_pcg_status(pcg_status, max_rel_res_sq=1e-8)
 
 
 def test_killer1_nominal_lambda_10_and_a1_metric_live_grad_and_bf16_parity() -> None:

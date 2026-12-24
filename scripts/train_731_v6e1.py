@@ -33,9 +33,11 @@ import hashlib
 import json
 import logging
 import math
+import mmap
 import os
 import queue
 import random
+import re
 import sys
 import threading
 import time
@@ -516,6 +518,7 @@ class NativeDriveV3Uploader:
     UPLOAD_ENDPOINT = "https://www.googleapis.com/upload/drive/v3/files"
     FILES_ENDPOINT = "https://www.googleapis.com/drive/v3/files"
     RETRYABLE_HTTP_CODES = (401, 408, 429, 500, 502, 503, 504)
+    DEFAULT_DAILY_QUOTA_BYTES = 750_000_000_000  # Google Drive 750 GB / 24h hard upload cap
 
     def __init__(
         self,
@@ -528,6 +531,9 @@ class NativeDriveV3Uploader:
         max_retries: int = 4,
         base_backoff_sec: float = 1.0,
         sleep_fn: Any | None = None,
+        daily_quota_bytes: int = DEFAULT_DAILY_QUOTA_BYTES,
+        quota_window_sec: float = 86400.0,
+        clock_fn: Any | None = None,
     ):
         self.folder_id = (folder_id or os.environ.get("GDRIVE_FOLDER_ID") or "").strip()
         tf = token_file or os.environ.get("GDRIVE_ACCESS_TOKEN_FILE") or ""
@@ -538,8 +544,26 @@ class NativeDriveV3Uploader:
         self.max_retries = max(1, int(max_retries))
         self.base_backoff_sec = max(0.0, float(base_backoff_sec))
         self._sleep = sleep_fn or time.sleep
+        self.daily_quota_bytes = max(0, int(daily_quota_bytes))
+        self.quota_window_sec = max(1.0, float(quota_window_sec))
+        self._clock = clock_fn or time.monotonic
+        self._upload_history: list[tuple[float, int]] = []
         self._cached_access_token: str | None = None
         self._oauth_refresh_cfg: dict[str, str] | None = None
+
+    def _prune_upload_history(self, now: float) -> None:
+        cutoff = float(now) - self.quota_window_sec
+        self._upload_history = [(ts, nb) for (ts, nb) in self._upload_history if ts > cutoff]
+
+    def uploaded_bytes_last_24h(self) -> int:
+        now = float(self._clock())
+        self._prune_upload_history(now)
+        return int(sum(nb for _, nb in self._upload_history))
+
+    def remaining_quota_bytes(self) -> int:
+        if self.daily_quota_bytes <= 0:
+            return 0
+        return max(0, int(self.daily_quota_bytes) - self.uploaded_bytes_last_24h())
 
     @property
     def enabled(self) -> bool:
@@ -688,8 +712,12 @@ class NativeDriveV3Uploader:
         file_meta: dict[str, Any] = {}
         with path.open("rb") as fh:
             offset = 0
+            zero_progress_streak = 0
             while offset < size or size == 0:
+                fh.seek(offset)
                 chunk = fh.read(self.chunk_bytes)
+                if size > 0 and not chunk:
+                    raise RuntimeError(f"Unexpected EOF reading {path} at offset {offset}/{size}")
                 end = offset + len(chunk) - 1
                 content_range = f"bytes {offset}-{end}/{size}" if size > 0 else "bytes */0"
                 put_req = urllib.request.Request(
@@ -701,15 +729,42 @@ class NativeDriveV3Uploader:
                     },
                     method="PUT",
                 )
+                next_offset = offset + len(chunk)
                 try:
                     with self._urlopen(put_req, timeout=self.timeout_sec) as put_resp:
                         body = put_resp.read().decode("utf-8").strip()
                         if body:
                             file_meta = json.loads(body)
+                        zero_progress_streak = 0
                 except urllib.error.HTTPError as exc:
                     if exc.code != 308:  # 308 Resume Incomplete is expected on intermediate chunks
                         raise
-                offset += len(chunk)
+                    hdrs = getattr(exc, "headers", None)
+                    rng_hdr = hdrs.get("Range") if hdrs is not None else None
+                    if rng_hdr:
+                        m_rng = re.search(r"bytes\s*=\s*0-(\d+)", str(rng_hdr))
+                        if not m_rng:
+                            raise RuntimeError(
+                                f"Drive API v3 HTTP 308 returned unparseable Range header: {rng_hdr!r}"
+                            ) from exc
+                        acked_end = int(m_rng.group(1))
+                        next_offset = acked_end + 1
+                        if next_offset < offset or next_offset > offset + len(chunk):
+                            raise RuntimeError(
+                                f"Drive API v3 HTTP 308 Range {rng_hdr!r} out of bounds for chunk "
+                                f"[{offset}, {offset + len(chunk)})"
+                            ) from exc
+                        if next_offset == offset:
+                            zero_progress_streak += 1
+                            if zero_progress_streak >= 3:
+                                raise RuntimeError(
+                                    "Drive API v3 HTTP 308 made zero upload progress across 3 consecutive attempts"
+                                ) from exc
+                        else:
+                            zero_progress_streak = 0
+                    else:
+                        zero_progress_streak = 0
+                offset = next_offset
                 if size == 0:
                     break
 
@@ -740,6 +795,18 @@ class NativeDriveV3Uploader:
 
         name = remote_name or path.name
         size = path.stat().st_size
+        now_q = float(self._clock())
+        self._prune_upload_history(now_q)
+        used_24h = int(sum(nb for _, nb in self._upload_history))
+        if self.daily_quota_bytes > 0 and (used_24h + int(size)) > self.daily_quota_bytes:
+            return {
+                "uploaded": False,
+                "reason": "drive_daily_quota_cap_reached",
+                "name": name,
+                "file_size_bytes": int(size),
+                "uploaded_24h_bytes": int(used_24h),
+                "daily_quota_bytes": int(self.daily_quota_bytes),
+            }
         local_md5 = self._local_md5(path)
         last_exc: Exception | None = None
         force_refresh = False
@@ -747,6 +814,8 @@ class NativeDriveV3Uploader:
             try:
                 res = self._upload_once(path, name=name, size=size, local_md5=local_md5, force_refresh=force_refresh)
                 res["attempts"] = attempt + 1
+                self._upload_history.append((float(self._clock()), int(size)))
+                res["uploaded_24h_bytes"] = self.uploaded_bytes_last_24h()
                 return res
             except urllib.error.HTTPError as exc:
                 last_exc = exc
@@ -877,6 +946,16 @@ class MegaTasteGraphSampler:
             raise RuntimeError(
                 f"FAIL-CLOSED (Killer #10): manifest {manifest_path} missing top-level "
                 f"zero_overlap_verified=True (got {self.manifest.get('zero_overlap_verified')!r})!"
+            )
+        if "causal_signals_verified" in self.manifest and self.manifest.get("causal_signals_verified") is not True:
+            raise RuntimeError(
+                f"FAIL-CLOSED (B2/B5): manifest {manifest_path} has causal_signals_verified="
+                f"{self.manifest.get('causal_signals_verified')!r} (expected True)!"
+            )
+        if "causal_signals_verified" in checks and checks.get("causal_signals_verified") is not True:
+            raise RuntimeError(
+                f"FAIL-CLOSED (B2/B5): manifest {manifest_path} checks.causal_signals_verified="
+                f"{checks.get('causal_signals_verified')!r} (expected True)!"
             )
         self.manifest_sha256 = hashlib.sha256(manifest_path.read_bytes()).hexdigest()
 
@@ -1036,14 +1115,15 @@ class MegaTasteGraphSampler:
             out[oob_valid] = min_lq
         return out
 
-    def sample_batch(self) -> dict[str, np.ndarray]:
+    def sample_batch(self, *, rng: np.random.Generator | None = None) -> dict[str, np.ndarray]:
         B = self.batch_size
         Lf = self.l_fast
         Ls = self.l_slow
         Kc = self.k_causal
         Kn = self.k_neg_targets
 
-        users = self.rng.choice(self.train_users, size=B, replace=False)
+        g = self.rng if rng is None else rng
+        users = g.choice(self.train_users, size=B, replace=False)
         h_idx = np.zeros((B, Lf), dtype=np.int64)
         h_mask = np.zeros((B, Lf), dtype=bool)
         h_tier = np.full((B, Lf), ENGAGEMENT_TIER_PAD, dtype=np.int64)
@@ -1095,9 +1175,9 @@ class MegaTasteGraphSampler:
         used_users: set[int] | None = None
         fallback_drops = 0
 
-        # Draw per-user primary t_cut_0 strictly from self.rng; use a derived retry_rng ONLY on retries
+        # Draw per-user primary t_cut_0 strictly from g; use a derived retry_rng ONLY on retries
         # so retry loops never shift primary RNG draws for subsequent users in the batch.
-        retry_rng = np.random.default_rng(int(self.rng.integers(0, 2**32 - 1)))
+        retry_rng = np.random.default_rng(int(g.integers(0, 2**32 - 1)))
 
         def _find_genuine_split(
             u_cand: int,
@@ -1205,7 +1285,7 @@ class MegaTasteGraphSampler:
             u = u_orig
             st_0 = int(user_ptr[u_orig])
             en_0 = int(user_ptr[u_orig + 1])
-            t_cut_0 = int(self.rng.integers(2, max(3, en_0 - st_0 - 1)))
+            t_cut_0 = int(g.integers(2, max(3, en_0 - st_0 - 1)))
             found, _ = _find_genuine_split(u, first_cut_override=t_cut_0)
             if found is None and max_user_retries > 0:
                 if used_users is None:
@@ -1390,7 +1470,7 @@ class MegaTasteGraphSampler:
         self.last_batch_fallback_drops = fallback_drops
 
         # Shared candidate pool: all batch positives/hard-negs + n_shared_negs train-only random negatives
-        extra_negs = self.rng.choice(self._train_items, size=self.n_shared_negs, replace=True)
+        extra_negs = g.choice(self._train_items, size=self.n_shared_negs, replace=True)
         return {
             "h_idx": h_idx,
             "h_mask": h_mask,
@@ -1646,9 +1726,15 @@ class RawAudioWindowStore:
 
         v_emb_p = self.shard_dir / "vocal_teacher_emb.npy"
         v_msk_p = self.shard_dir / "vocal_teacher_mask.npy"
+        v_wgt_p = self.shard_dir / "vocal_teacher_weight.npy"
         slot_p = self.shard_dir / "item_to_slot.npy"
         self.vocal_teacher_emb = np.load(v_emb_p, mmap_mode="r") if v_emb_p.is_file() else None
         self.vocal_teacher_mask = np.load(v_msk_p, mmap_mode="r") if v_msk_p.is_file() else None
+        self.vocal_teacher_weight = np.load(v_wgt_p, mmap_mode="r") if v_wgt_p.is_file() else None
+        self.has_vocal_teachers = bool(
+            self.vocal_teacher_emb is not None
+            and (self.vocal_teacher_mask is not None or self.vocal_teacher_weight is not None)
+        )
         self.item_to_slot = np.load(slot_p, mmap_mode="r") if slot_p.is_file() else None
         if self.item_to_slot is not None:
             # Killer #10: fail-closed verification of item_to_slot identity mapping
@@ -1711,26 +1797,44 @@ class RawAudioWindowStore:
         wf[~vm] = 0.0
         wa[~vm] = 0.0
         wm[~vm] = False
-        if self.vocal_teacher_emb is not None and self.vocal_teacher_mask is not None:
-            ve = np.array(self.vocal_teacher_emb[safe_ids], dtype=np.float32, copy=True)
-            v_ok = np.array(self.vocal_teacher_mask[safe_ids], dtype=bool, copy=True) & vm
-            ve[~v_ok] = 0.0
-        else:
-            ve = np.zeros((len(ids), self.vocal_dim), dtype=np.float32)
-            v_ok = np.zeros((len(ids),), dtype=bool)
-
         win_dev = torch.device("cpu") if keep_windows_on_host else device
         t_wf = torch.from_numpy(wf)
         t_wa = torch.from_numpy(wa)
         if window_dtype is not None:
             t_wf = t_wf.to(dtype=window_dtype)
             t_wa = t_wa.to(dtype=window_dtype)
+
+        t_ve: torch.Tensor | None = None
+        t_vm: torch.Tensor | None = None
+        t_vw: torch.Tensor | None = None
+        if self.has_vocal_teachers and self.vocal_teacher_emb is not None:
+            ve = np.array(self.vocal_teacher_emb[safe_ids], dtype=np.float32, copy=True)
+            if self.vocal_teacher_weight is not None:
+                vw_raw = np.array(self.vocal_teacher_weight[safe_ids], dtype=np.float32, copy=True)
+                vw_fin = np.isfinite(vw_raw)
+                vw = np.clip(np.where(vw_fin, vw_raw, 0.0), 0.0, 1.0).astype(np.float32)
+            else:
+                vw = None
+            if self.vocal_teacher_mask is not None:
+                v_ok = np.array(self.vocal_teacher_mask[safe_ids], dtype=bool, copy=True) & vm
+            else:
+                assert vw is not None
+                v_ok = (vw > 0.0) & vm
+            if vw is not None:
+                vw = np.where(v_ok, vw, 0.0).astype(np.float32)
+                v_ok = v_ok & (vw > 0.0)
+                t_vw = torch.from_numpy(vw).to(device=win_dev)
+            ve[~v_ok] = 0.0
+            t_ve = torch.from_numpy(ve).to(device=win_dev)
+            t_vm = torch.from_numpy(v_ok).to(device=win_dev)
+
         return {
             "window_feats": t_wf.to(device=win_dev),
             "window_aux": t_wa.to(device=win_dev),
             "window_mask": torch.from_numpy(wm).to(device=win_dev),
-            "vocal_teacher_emb": torch.from_numpy(ve).to(device=win_dev),
-            "vocal_teacher_mask": torch.from_numpy(v_ok).to(device=win_dev),
+            "vocal_teacher_emb": t_ve,
+            "vocal_teacher_mask": t_vm,
+            "vocal_teacher_weight": t_vw,
         }
 
 
@@ -1823,8 +1927,9 @@ class DeterministicHashAudioStore:
             "window_feats": t_wf.to(device=win_dev),
             "window_aux": t_wa.to(device=win_dev),
             "window_mask": torch.from_numpy(wm).to(device=win_dev),
-            "vocal_teacher_emb": torch.zeros((U, self.vocal_dim), device=win_dev, dtype=torch.float32),
-            "vocal_teacher_mask": torch.zeros((U,), device=win_dev, dtype=torch.bool),
+            "vocal_teacher_emb": None,
+            "vocal_teacher_mask": None,
+            "vocal_teacher_weight": None,
         }
 
 
@@ -2081,6 +2186,7 @@ class Train731Config:
     async_prefetch: bool = False         # Async host-prefetch queue overlapping gather/pack with compute
     halt_on_collapse: bool = True        # Killer #5: halt training cleanly when online collapse gate fails
     v6e1_locked_profile: bool = False    # Killer #10: enforce all mandatory locked-plan flags fail-closed
+    drive_backup_interval_sec: float = 2100.0  # Wall-clock 35 min Drive backup cadence (30-45 min window)
     heartbeat_sec: float = 45.0
     log_every: int = 10
     save_every: int = 250
@@ -2093,7 +2199,7 @@ def validate_v6e1_locked_profile(
     allow_synthetic_smoke: bool = False,
     online_ug1k_npz: str | Path | None = None,
 ) -> None:
-    """Fail-closed validation for `--v6e1-locked-profile` (Killer #10 / Locked Profile)."""
+    """Fail-closed validation for `--v6e1-locked-profile` (Killer #10 / Locked Profile + B4)."""
     violations: list[str] = []
     if allow_synthetic_smoke:
         violations.append("--allow-synthetic-smoke is forbidden under --v6e1-locked-profile")
@@ -2109,13 +2215,62 @@ def validate_v6e1_locked_profile(
         violations.append(f"--online-ug1k-min-ndcg must be > 0 calibrated gate (got {cfg.online_ug1k_min_ndcg})")
     if not bool(cfg.halt_on_collapse):
         violations.append("--no-halt-on-collapse is forbidden under --v6e1-locked-profile")
-    if cfg.mode in ("hstu_only", "joint_cotrain") and not online_ug1k_npz:
-        violations.append("--online-ug1k-npz is required for hstu_only/joint_cotrain under --v6e1-locked-profile")
+    if cfg.mode in ("hstu_only", "joint_cotrain"):
+        if not online_ug1k_npz:
+            violations.append("--online-ug1k-npz is required for hstu_only/joint_cotrain under --v6e1-locked-profile")
+        else:
+            bp = Path(online_ug1k_npz)
+            if bp.is_dir() and not (bp / "manifest.json").is_file():
+                violations.append(f"--online-ug1k-npz directory {bp} is missing manifest.json")
+            elif bp.is_file() and bp.suffix == ".npz" and bp.stat().st_size > 2 * (1024 ** 3):
+                violations.append(
+                    f"--online-ug1k-npz monolithic .npz ({bp.stat().st_size / (1024 ** 3):.2f} GiB > 2 GiB) "
+                    "is forbidden under --v6e1-locked-profile; use mmap directory bundle"
+                )
     if violations:
         raise ValueError(
             "FAIL-CLOSED (--v6e1-locked-profile): mandatory locked-plan invariants violated: "
             + "; ".join(violations)
         )
+
+
+def _derive_step_rng(base_seed: int, step: int, stream_id: int = 0) -> np.random.Generator:
+    """Derive a deterministic step-keyed NumPy RNG independent of prefetch queue depth."""
+    ss = np.random.SeedSequence([int(base_seed) & 0xFFFFFFFF, int(step), int(stream_id)])
+    return np.random.default_rng(ss)
+
+
+def _move_step_inputs_to_device(
+    step_in: dict[str, Any],
+    *,
+    device: torch.device,
+    keep_windows_on_host: bool,
+) -> dict[str, Any]:
+    """Transfer CPU-prefetched step tensors onto `device` strictly on the main thread (XLA/CUDA safe)."""
+    if device.type == "cpu":
+        return step_in
+    out = dict(step_in)
+    if out.get("catalog_only"):
+        uvm = out.get("unique_valid_mask")
+        if isinstance(uvm, torch.Tensor) and uvm.device != device:
+            out["unique_valid_mask"] = uvm.to(device=device)
+    else:
+        pk = out.get("packed")
+        if isinstance(pk, dict):
+            pk_dev = dict(pk)
+            for k, v in pk.items():
+                if isinstance(v, torch.Tensor) and v.device != device:
+                    pk_dev[k] = v.to(device=device)
+                elif isinstance(v, GradedEngagement):
+                    pk_dev[k] = v.to(device=device)
+            out["packed"] = pk_dev
+    wb = out.get("win_batch")
+    if isinstance(wb, dict) and not keep_windows_on_host:
+        wb_dev: dict[str, Any] = {}
+        for k, v in wb.items():
+            wb_dev[k] = v.to(device=device) if (isinstance(v, torch.Tensor) and v.device != device) else v
+        out["win_batch"] = wb_dev
+    return out
 
 
 class AudioCatalogSampler:
@@ -2133,48 +2288,92 @@ class AudioCatalogSampler:
             self.valid_item_ids = np.arange(int(n_items), dtype=np.int64)
         self.rng = np.random.default_rng(int(seed))
 
-    def sample_unique_items(self, u_static: int) -> tuple[np.ndarray, np.ndarray]:
+    def sample_unique_items(
+        self,
+        u_static: int,
+        *,
+        rng: np.random.Generator | None = None,
+    ) -> tuple[np.ndarray, np.ndarray]:
         u = int(u_static)
         n_avail = int(self.valid_item_ids.size)
         replace = n_avail < u
-        chosen = self.rng.choice(self.valid_item_ids, size=u, replace=replace).astype(np.int64)
+        g = self.rng if rng is None else rng
+        chosen = g.choice(self.valid_item_ids, size=u, replace=replace).astype(np.int64)
         valid_mask = np.ones((u,), dtype=bool)
         return chosen, valid_mask
 
 
 class AsyncBatchPrefetcher:
-    """Bounded background host-prefetch queue overlapping batch sampling & window gather with compute."""
+    """Bounded background CPU-only host-prefetch queue overlapping batch sampling & window gather with compute.
 
-    def __init__(self, produce_fn: Any, *, maxsize: int = 2):
+    B6 guarantees:
+      - Worker thread produces CPU-only tensors/arrays (NEVER calls `.to(device)` on CUDA/XLA!).
+      - When constructed with `(start_step, end_step)`, produces deterministic step-keyed batches
+        `produce_fn(step)` for exact `0.00e+00` preemption resume parity vs synchronous execution.
+    """
+
+    def __init__(
+        self,
+        produce_fn: Any,
+        *,
+        maxsize: int = 2,
+        start_step: int | None = None,
+        end_step: int | None = None,
+    ):
         self._produce_fn = produce_fn
+        self._step_mode = start_step is not None
+        self._start_step = int(start_step) if start_step is not None else 0
+        self._end_step = int(end_step) if end_step is not None else None
         self._q: queue.Queue[tuple[bool, Any]] = queue.Queue(maxsize=max(1, int(maxsize)))
         self._stop_evt = threading.Event()
         self._thread = threading.Thread(target=self._worker, name="eigenrhythm-prefetch", daemon=True)
         self._thread.start()
 
+    def _put(self, entry: tuple[bool, Any]) -> bool:
+        while not self._stop_evt.is_set():
+            try:
+                self._q.put(entry, timeout=0.1)
+                return True
+            except queue.Full:
+                continue
+        return False
+
     def _worker(self) -> None:
+        if self._step_mode:
+            cur = self._start_step
+            while not self._stop_evt.is_set():
+                if self._end_step is not None and cur > self._end_step:
+                    return
+                try:
+                    item = self._produce_fn(cur)
+                except Exception as exc:
+                    self._put((False, exc))
+                    return
+                if not self._put((True, (cur, item))):
+                    return
+                cur += 1
+            return
+
         while not self._stop_evt.is_set():
             try:
                 item = self._produce_fn()
-                while not self._stop_evt.is_set():
-                    try:
-                        self._q.put((True, item), timeout=0.1)
-                        break
-                    except queue.Full:
-                        continue
             except Exception as exc:
-                while not self._stop_evt.is_set():
-                    try:
-                        self._q.put((False, exc), timeout=0.1)
-                        break
-                    except queue.Full:
-                        continue
+                self._put((False, exc))
+                return
+            if not self._put((True, item)):
                 return
 
-    def next_item(self) -> Any:
+    def next_item(self, *, expected_step: int | None = None) -> Any:
         ok, payload = self._q.get()
         if not ok:
             raise payload
+        if self._step_mode:
+            got_step, item = payload
+            if expected_step is not None and int(got_step) != int(expected_step):
+                raise RuntimeError(
+                    f"FAIL-CLOSED: AsyncBatchPrefetcher step mismatch: got step={got_step}, expected={expected_step}"
+                )
+            return item
         return payload
 
     def close(self) -> None:
@@ -2355,6 +2554,7 @@ def run_v3_gradcache_step(
     ema_encoder: EncoderV3ChunkAggNet | None = None,
     vocal_teacher_emb: torch.Tensor | None = None,  # (U_static, teacher_vocal_lyric_dim) optional
     vocal_teacher_mask: torch.Tensor | None = None,  # (U_static,) bool/float optional
+    vocal_teacher_weight: torch.Tensor | None = None,  # (U_static,) float32 continuous p_vocal optional
     diag_out: dict[str, torch.Tensor] | None = None,
     use_bf16: bool = True,
 ) -> dict[str, torch.Tensor]:
@@ -2622,9 +2822,25 @@ def run_v3_gradcache_step(
         float(c.anchor_622b_weight) > 0.0 or float(c.anchor_v3_aspect_weight) > 0.0
     )
     total_valid_f = u_vm.float().sum().clamp_min(1.0)
-    if want_vocal and vocal_teacher_mask is not None:
-        total_voc_f = (u_vm & vocal_teacher_mask.to(device=device, dtype=torch.bool)).float().sum().clamp_min(1.0)
+    if want_vocal:
+        full_voc_ok = (
+            (u_vm & vocal_teacher_mask.to(device=device, dtype=torch.bool))
+            if vocal_teacher_mask is not None
+            else u_vm
+        )
+        if vocal_teacher_weight is not None:
+            vw_full = vocal_teacher_weight.to(device=device, dtype=torch.float32)
+            vw_full_clean = torch.where(
+                full_voc_ok & torch.isfinite(vw_full),
+                torch.nan_to_num(vw_full, nan=0.0, posinf=0.0, neginf=0.0).clamp(min=0.0, max=1.0),
+                torch.zeros_like(vw_full),
+            )
+            total_voc_f = vw_full_clean.sum().clamp_min(1.0)
+        else:
+            vw_full_clean = None
+            total_voc_f = full_voc_ok.float().sum().clamp_min(1.0)
     else:
+        vw_full_clean = None
         total_voc_f = total_valid_f
 
     ref_dtype = next(ref_622b_encoder.parameters()).dtype if ref_622b_encoder is not None else mb_compute_dtype
@@ -2677,6 +2893,11 @@ def run_v3_gradcache_step(
             ref_slice = None
         voc_e_mb = _stage_mb_tensor(vocal_teacher_emb, s0, s1, device=device) if vocal_teacher_emb is not None else None
         voc_m_mb = _stage_mb_tensor(vocal_teacher_mask, s0, s1, device=device) if vocal_teacher_mask is not None else None
+        voc_w_mb = (
+            _stage_mb_tensor(vocal_teacher_weight, s0, s1, device=device)
+            if vocal_teacher_weight is not None
+            else None
+        )
 
         aux = compute_encoder_v3_aux_losses(
             mb_out,
@@ -2685,6 +2906,7 @@ def run_v3_gradcache_step(
             ema_full_aspects=None,      # already computed full-batch in Pass 2!
             vocal_teacher_emb=voc_e_mb,
             vocal_teacher_mask=voc_m_mb,
+            vocal_teacher_weight=voc_w_mb,
             uniformity_cov_weight=0.0,  # already computed full-batch in Pass 2!
             uniformity_var_weight=0.0,
             cross_aspect_decorr_weight=0.0,  # already computed full-batch in Pass 2!
@@ -2696,7 +2918,9 @@ def run_v3_gradcache_step(
             require_ref_if_anchor_enabled=(ref_622b_encoder is not None or ref_622b_outputs is not None),
         )
         chunk_w = mb_vm.float().sum() / total_valid_f
-        if want_vocal and voc_m_mb is not None:
+        if want_vocal and vw_full_clean is not None:
+            voc_w = vw_full_clean[s0:s1].sum() / total_voc_f
+        elif want_vocal and voc_m_mb is not None:
             voc_w = (mb_vm & voc_m_mb.to(device=device, dtype=torch.bool)).float().sum() / total_voc_f
         else:
             voc_w = chunk_w
@@ -3039,6 +3263,7 @@ def run_stage1_encoder_step(
     ema_encoder: EncoderV3ChunkAggNet | None = None,
     vocal_teacher_emb: torch.Tensor | None = None,
     vocal_teacher_mask: torch.Tensor | None = None,
+    vocal_teacher_weight: torch.Tensor | None = None,
     use_bf16: bool = True,
 ) -> dict[str, torch.Tensor]:
     """Static-shape Stage-1 `EncoderV3`-only warmup step (zero `AudioHSTU` params/updates).
@@ -3159,16 +3384,36 @@ def run_stage1_encoder_step(
     if is_xla:
         xla_sync()
 
-    # Pass 2: micro-batched VJP + frozen #622b anchor + optional vocal teacher
+    # Pass 2: micro-batched VJP + frozen #622b/v3_aspect anchor + optional vocal teacher
     total_valid_f = u_vm.float().sum().clamp_min(1.0)
     want_vocal = (vocal_teacher_emb is not None) and (float(c.vocal_teacher_weight) > 0.0)
-    if want_vocal and vocal_teacher_mask is not None:
-        total_voc_f = (u_vm & vocal_teacher_mask.to(device=device, dtype=torch.bool)).float().sum().clamp_min(1.0)
+    want_ref_enc = ref_622b_encoder is not None and (
+        float(c.anchor_622b_weight) > 0.0 or float(c.anchor_v3_aspect_weight) > 0.0
+    )
+    if want_vocal:
+        full_voc_ok = (
+            (u_vm & vocal_teacher_mask.to(device=device, dtype=torch.bool))
+            if vocal_teacher_mask is not None
+            else u_vm
+        )
+        if vocal_teacher_weight is not None:
+            vw_full = vocal_teacher_weight.to(device=device, dtype=torch.float32)
+            vw_full_clean = torch.where(
+                full_voc_ok & torch.isfinite(vw_full),
+                torch.nan_to_num(vw_full, nan=0.0, posinf=0.0, neginf=0.0).clamp(min=0.0, max=1.0),
+                torch.zeros_like(vw_full),
+            )
+            total_voc_f = vw_full_clean.sum().clamp_min(1.0)
+        else:
+            vw_full_clean = None
+            total_voc_f = full_voc_ok.float().sum().clamp_min(1.0)
     else:
+        vw_full_clean = None
         total_voc_f = total_valid_f
 
     aux_total_acc = full_reg.detach()
     anc_acc = z_asp_leaf.new_zeros((), dtype=torch.float32)
+    anc_v3_acc = z_asp_leaf.new_zeros((), dtype=torch.float32)
     dino_acc = dino_loss.detach()
     voc_acc = z_asp_leaf.new_zeros((), dtype=torch.float32)
     ref_dtype = next(ref_622b_encoder.parameters()).dtype if ref_622b_encoder is not None else mb_compute_dtype
@@ -3185,14 +3430,15 @@ def run_stage1_encoder_step(
             ref_slice: dict[str, torch.Tensor] | None = {
                 k: _stage_mb_tensor(v, s0, s1, device=device) for k, v in ref_622b_outputs.items()
             }
-        elif ref_622b_encoder is not None and float(c.anchor_622b_weight) > 0.0:
+        elif want_ref_enc and ref_622b_encoder is not None:
+            need_cf_ref = (float(c.anchor_v3_aspect_weight) > 0.0) and (not c.pure_audio_only)
             with torch.no_grad(), amp_ctx:
                 ref_slice = ref_622b_encoder.forward_windows(
                     mb_wf.to(dtype=ref_dtype),
                     mb_wa.to(dtype=ref_dtype),
                     mb_wm,
-                    include_cf=False,
-                    zero_taste_direct=True,
+                    include_cf=need_cf_ref,
+                    zero_taste_direct=(not need_cf_ref),
                     return_teacher_preds=False,
                     packed_window_cap=packed_cap,
                 )
@@ -3214,6 +3460,11 @@ def run_stage1_encoder_step(
         vjp = (mb_out["aspects"].float() * g_asp[s0:s1]).sum()
         voc_e_mb = _stage_mb_tensor(vocal_teacher_emb, s0, s1, device=device) if vocal_teacher_emb is not None else None
         voc_m_mb = _stage_mb_tensor(vocal_teacher_mask, s0, s1, device=device) if vocal_teacher_mask is not None else None
+        voc_w_mb = (
+            _stage_mb_tensor(vocal_teacher_weight, s0, s1, device=device)
+            if vocal_teacher_weight is not None
+            else None
+        )
         aux = compute_encoder_v3_aux_losses(
             mb_out,
             valid_mask=mb_vm,
@@ -3221,28 +3472,35 @@ def run_stage1_encoder_step(
             ema_full_aspects=None,
             vocal_teacher_emb=voc_e_mb,
             vocal_teacher_mask=voc_m_mb,
+            vocal_teacher_weight=voc_w_mb,
             uniformity_cov_weight=0.0,
             uniformity_var_weight=0.0,
             cross_aspect_decorr_weight=0.0,
             anchor_622b_weight=c.anchor_622b_weight,
+            anchor_v3_aspect_weight=c.anchor_v3_aspect_weight,
             dino_preview_weight=0.0,
             optional_teacher_weight=c.vocal_teacher_weight if want_vocal else 0.0,
             include_taste_direct=(not c.pure_audio_only),
             require_ref_if_anchor_enabled=(ref_622b_encoder is not None or ref_622b_outputs is not None),
         )
         chunk_w = mb_vm.float().sum() / total_valid_f
-        if want_vocal and voc_m_mb is not None:
+        if want_vocal and vw_full_clean is not None:
+            voc_w = vw_full_clean[s0:s1].sum() / total_voc_f
+        elif want_vocal and voc_m_mb is not None:
             voc_w = (mb_vm & voc_m_mb.to(device=device, dtype=torch.bool)).float().sum() / total_voc_f
         else:
             voc_w = chunk_w
 
+        l_anc_v3 = aux.anchor_v3_aspect if aux.anchor_v3_aspect is not None else z_asp_leaf.new_zeros((), dtype=torch.float32)
         aux_chunk_weighted = (
             float(c.anchor_622b_weight) * chunk_w * aux.anchor_622b
+            + float(c.anchor_v3_aspect_weight) * chunk_w * l_anc_v3
             + (float(c.vocal_teacher_weight) if want_vocal else 0.0) * voc_w * aux.optional_teachers
         )
         (vjp + aux_chunk_weighted).backward()
         aux_total_acc = aux_total_acc + aux_chunk_weighted.detach()
         anc_acc = anc_acc + (chunk_w * aux.anchor_622b.detach())
+        anc_v3_acc = anc_v3_acc + (chunk_w * l_anc_v3.detach())
         voc_acc = voc_acc + (voc_w * aux.optional_teachers.detach())
         if is_xla:
             xla_sync()
@@ -3254,6 +3512,7 @@ def run_stage1_encoder_step(
         "loss_cov": cov_loss.detach(),
         "loss_decorr": decorr_loss.detach(),
         "loss_anchor_622b": anc_acc,
+        "loss_anchor_v3_aspect": anc_v3_acc,
         "loss_dino": dino_acc,
         "loss_vocal_teacher": voc_acc,
     }
@@ -3599,8 +3858,41 @@ def _online_ug1k_guard_ok(
     )
 
 
+def _sha256_file_stream(path: Path, *, chunk_bytes: int = 8 * 1024 * 1024) -> str:
+    """Compute SHA256 of a file in bounded-RAM streaming chunks."""
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        while True:
+            blk = fh.read(chunk_bytes)
+            if not blk:
+                break
+            h.update(blk)
+    return h.hexdigest()
+
+
+def _advise_mmap_dontneed(arr: Any) -> None:
+    """Drop faulted read-only memmap pages from process RSS after streaming a mini-batch (B4)."""
+    if not isinstance(arr, np.memmap):
+        return
+    mm = getattr(arr, "_mmap", None)
+    if mm is None or not hasattr(mmap, "MADV_DONTNEED"):
+        return
+    try:
+        mm.madvise(mmap.MADV_DONTNEED)
+    except (AttributeError, OSError, ValueError):
+        pass
+
+
 class OnlineUG1kEvaluator:
-    """Fast zero-leakage 128-user `ug1k` retrieval & collapse gate (`final_test` STRICTLY untouched!)."""
+    """Fast zero-leakage 128-user `ug1k` retrieval & collapse gate (`final_test` STRICTLY untouched!).
+
+    Supports BOTH:
+      - Primary B4 mmap `.npy` directory bundle (`online_ug1k_bundle/` with `manifest.json` +
+        per-file SHA256 verification and `np.load(..., mmap_mode='r')` for zero 35.88 GB RAM spike)
+      - Legacy small `.npz` bundles (<= 2 GiB, with optional embedded `array_sha256_json` verification)
+    """
+
+    MAX_LEGACY_NPZ_BYTES = 2 * (1024 ** 3)
 
     def __init__(
         self,
@@ -3616,6 +3908,7 @@ class OnlineUG1kEvaluator:
         aspect_zca_state: dict[str, Any] | None = None,
         item_aspect_proj: torch.Tensor | np.ndarray | None = None,
         expected_v3_init_sha256: str | None = None,
+        expected_bundle_sha256: str | None = None,
     ):
         from eigenrhythm.bench.fast_eval import fast_rank_subset_artist_capped
         from eigenrhythm.bench.underground_1k.evaluate import (
@@ -3634,62 +3927,183 @@ class OnlineUG1kEvaluator:
         self.bank_refresh_count: int = 0
         self.npz_provenance_sha256: str | None = None
         self.npz_provenance_keys: dict[str, str] = {}
+        self.bundle_content_sha256: str | None = None
+        self.bundle_format: str = "legacy_npz"
         self._bank_windows: dict[str, np.ndarray] | None = None
 
-        with np.load(v3_ug1k_npz, allow_pickle=False) as z:
-            asp = np.asarray(z["aspects"], dtype=np.float32)
-            asp = asp / np.maximum(np.linalg.norm(asp, axis=-1, keepdims=True), 1e-6)
-            arc = np.asarray(z["arc_tokens"], dtype=np.float32)
-            dyn = np.asarray(z["dynamics_16"], dtype=np.float32)
-            npz_has_zca = bool(np.asarray(z["aspect_zca_enabled"]).item()) if "aspect_zca_enabled" in z.files else False
-            # Wave-7 p0-4 follow-up (cat2 residual gap): capture the ZCA transform material
-            # baked into the bundle so refresh_item_bank can verify transform IDENTITY
-            # (not just raw-vs-whitened mode) against the live encoder.
-            bundle_zca_mu = np.asarray(z["zca_mu"], dtype=np.float32) if "zca_mu" in z.files else None
-            bundle_zca_mat = np.asarray(z["zca_mat"], dtype=np.float32) if "zca_mat" in z.files else None
-            bundle_zca_fp = (
-                normalize_zca_fingerprint(
-                    np.asarray(z["zca_transform_sha256"]).item(),
-                    label="bundle zca_transform_sha256",
+        bundle_path = Path(v3_ug1k_npz)
+        user_keys = (
+            "arts",
+            "h_idx",
+            "h_mask",
+            "h_tier",
+            "h_dt",
+            "h_sess",
+            "h_plays",
+            "h_comp",
+            "s_idx",
+            "s_plays",
+            "s_sticky",
+            "s_mask",
+            "pool_ptr",
+            "pool_idx",
+            "target_ptr",
+            "target_idx",
+        )
+        bundle_data: dict[str, np.ndarray] = {}
+        bundle_zca_mu: np.ndarray | None = None
+        bundle_zca_mat: np.ndarray | None = None
+        bundle_zca_fp: str | None = None
+        npz_has_zca = False
+        is_self_contained = False
+
+        if bundle_path.is_dir():
+            # Primary B4 mmap directory format: verify actual SHA256 of EVERY bundle file + mmap windows!
+            self.bundle_format = "online_ug1k_mmap_v1"
+            manifest_path = bundle_path / "manifest.json"
+            if not manifest_path.is_file():
+                raise ValueError(
+                    f"FAIL-CLOSED (B4): online_ug1k mmap directory {bundle_path} missing manifest.json"
                 )
-                if "zca_transform_sha256" in z.files
-                else None
-            )
-            # Wave-7 p0-3: collect ALL provenance keys; a stale key must never shadow a fresh one.
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            if not isinstance(manifest, dict) or not isinstance(manifest.get("files"), dict) or not manifest["files"]:
+                raise ValueError(
+                    f"FAIL-CLOSED (B4): online_ug1k manifest {manifest_path} missing non-empty 'files' checksum table"
+                )
+            files_meta: dict[str, Any] = manifest["files"]
+            verified_hashes: dict[str, str] = {}
+            for fname, fmeta in files_meta.items():
+                fp = bundle_path / str(fname)
+                if not fp.is_file():
+                    raise ValueError(f"FAIL-CLOSED (B4): online_ug1k bundle missing file {fp}")
+                exp_fsha = _normalize_sha256(
+                    fmeta["sha256"] if isinstance(fmeta, dict) else fmeta,
+                    label=f"bundle file {fname} sha256",
+                )
+                act_fsha = _sha256_file_stream(fp)
+                if act_fsha != exp_fsha:
+                    raise ValueError(
+                        f"FAIL-CLOSED (B4): online_ug1k bundle SHA256 mismatch for {fname}: "
+                        f"actual={act_fsha[:12]}... != manifest={exp_fsha[:12]}..."
+                    )
+                verified_hashes[str(fname)] = act_fsha
+
+            h_canon = hashlib.sha256()
+            for fname in sorted(verified_hashes):
+                h_canon.update(f"{fname}:{verified_hashes[fname]}\n".encode("utf-8"))
+            canon_bundle_sha = h_canon.hexdigest()
+            if "bundle_sha256" in manifest and manifest["bundle_sha256"] is not None:
+                decl_bsha = _normalize_sha256(manifest["bundle_sha256"], label="manifest bundle_sha256")
+                if decl_bsha != canon_bundle_sha:
+                    raise ValueError(
+                        f"FAIL-CLOSED (B4): online_ug1k manifest bundle_sha256 mismatch: "
+                        f"declared={decl_bsha[:12]}... != computed={canon_bundle_sha[:12]}..."
+                    )
+            self.bundle_content_sha256 = canon_bundle_sha
+
             for pk in ("v3_init_sha256", "source_ckpt_sha256", "ckpt_sha256"):
-                if pk in z.files:
+                if pk in manifest and manifest[pk] is not None:
                     self.npz_provenance_keys[pk] = _normalize_sha256(
-                        np.asarray(z[pk]).item(),
+                        manifest[pk],
                         label=f"bundle provenance {pk}",
                     )
-            if "window_feats" in z.files and "window_aux" in z.files and "window_mask" in z.files:
+            npz_has_zca = bool(manifest.get("aspect_zca_enabled", False))
+            if (bundle_path / "zca_mu.npy").is_file() and (bundle_path / "zca_mat.npy").is_file():
+                bundle_zca_mu = np.asarray(np.load(bundle_path / "zca_mu.npy"), dtype=np.float32)
+                bundle_zca_mat = np.asarray(np.load(bundle_path / "zca_mat.npy"), dtype=np.float32)
+            if manifest.get("zca_transform_sha256") is not None:
+                bundle_zca_fp = normalize_zca_fingerprint(
+                    manifest["zca_transform_sha256"],
+                    label="bundle zca_transform_sha256",
+                )
+
+            asp = np.asarray(np.load(bundle_path / "aspects.npy"), dtype=np.float32)
+            asp = asp / np.maximum(np.linalg.norm(asp, axis=-1, keepdims=True), 1e-6)
+            arc = np.asarray(np.load(bundle_path / "arc_tokens.npy"), dtype=np.float32)
+            dyn = np.asarray(np.load(bundle_path / "dynamics_16.npy"), dtype=np.float32)
+
+            wf_p = bundle_path / "window_feats.npy"
+            wa_p = bundle_path / "window_aux.npy"
+            wm_p = bundle_path / "window_mask.npy"
+            if wf_p.is_file() and wa_p.is_file() and wm_p.is_file():
+                # Strictly mmap_mode="r": ZERO 35.88 GB RAM allocation!
                 self._bank_windows = {
-                    "window_feats": np.asarray(z["window_feats"]),
-                    "window_aux": np.asarray(z["window_aux"]),
-                    "window_mask": np.asarray(z["window_mask"], dtype=bool),
+                    "window_feats": np.load(wf_p, mmap_mode="r"),
+                    "window_aux": np.load(wa_p, mmap_mode="r"),
+                    "window_mask": np.load(wm_p, mmap_mode="r"),
                 }
-            is_self_contained = "h_idx" in z.files and "arts" in z.files and "pool_ptr" in z.files
-            bundle_data: dict[str, np.ndarray] = {}
+
+            is_self_contained = all((bundle_path / f"{bk}.npy").is_file() for bk in ("h_idx", "arts", "pool_ptr"))
             if is_self_contained:
-                for bk in (
-                    "arts",
-                    "h_idx",
-                    "h_mask",
-                    "h_tier",
-                    "h_dt",
-                    "h_sess",
-                    "h_plays",
-                    "h_comp",
-                    "s_idx",
-                    "s_plays",
-                    "s_sticky",
-                    "s_mask",
-                    "pool_ptr",
-                    "pool_idx",
-                    "target_ptr",
-                    "target_idx",
-                ):
-                    bundle_data[bk] = np.asarray(z[bk])
+                for bk in user_keys:
+                    bundle_data[bk] = np.asarray(np.load(bundle_path / f"{bk}.npy"))
+        else:
+            if not bundle_path.is_file():
+                raise FileNotFoundError(f"online_ug1k bundle not found: {bundle_path}")
+            fsize = int(bundle_path.stat().st_size)
+            if fsize > self.MAX_LEGACY_NPZ_BYTES:
+                raise ValueError(
+                    f"FAIL-CLOSED (B4): refusing to load monolithic {fsize / (1024 ** 3):.2f} GiB .npz "
+                    f"into host RAM ({bundle_path}); rebuild as mmap directory bundle via "
+                    "scripts/cat3_build_online_ug1k_bundle.py!"
+                )
+            self.bundle_content_sha256 = _sha256_file_stream(bundle_path)
+            with np.load(bundle_path, allow_pickle=False) as z:
+                if "array_sha256_json" in z.files:
+                    decl_arr_hashes = json.loads(str(np.asarray(z["array_sha256_json"]).item()))
+                    if not isinstance(decl_arr_hashes, dict):
+                        raise ValueError("FAIL-CLOSED (B4): malformed array_sha256_json in .npz bundle")
+                    for arr_k, exp_ah in decl_arr_hashes.items():
+                        if arr_k not in z.files:
+                            raise ValueError(f"FAIL-CLOSED (B4): .npz bundle missing checksummed array {arr_k!r}")
+                        exp_norm = _normalize_sha256(exp_ah, label=f"npz array {arr_k} sha256")
+                        v_chk = np.asarray(z[arr_k])
+                        h_arr = hashlib.sha256()
+                        h_arr.update(f"{tuple(v_chk.shape)}:{v_chk.dtype.str}:".encode("utf-8"))
+                        h_arr.update(np.ascontiguousarray(v_chk).tobytes())
+                        if h_arr.hexdigest() != exp_norm:
+                            raise ValueError(
+                                f"FAIL-CLOSED (B4): online_ug1k .npz array SHA256 mismatch for {arr_k!r}"
+                            )
+                asp = np.asarray(z["aspects"], dtype=np.float32)
+                asp = asp / np.maximum(np.linalg.norm(asp, axis=-1, keepdims=True), 1e-6)
+                arc = np.asarray(z["arc_tokens"], dtype=np.float32)
+                dyn = np.asarray(z["dynamics_16"], dtype=np.float32)
+                npz_has_zca = bool(np.asarray(z["aspect_zca_enabled"]).item()) if "aspect_zca_enabled" in z.files else False
+                bundle_zca_mu = np.asarray(z["zca_mu"], dtype=np.float32) if "zca_mu" in z.files else None
+                bundle_zca_mat = np.asarray(z["zca_mat"], dtype=np.float32) if "zca_mat" in z.files else None
+                bundle_zca_fp = (
+                    normalize_zca_fingerprint(
+                        np.asarray(z["zca_transform_sha256"]).item(),
+                        label="bundle zca_transform_sha256",
+                    )
+                    if "zca_transform_sha256" in z.files
+                    else None
+                )
+                for pk in ("v3_init_sha256", "source_ckpt_sha256", "ckpt_sha256"):
+                    if pk in z.files:
+                        self.npz_provenance_keys[pk] = _normalize_sha256(
+                            np.asarray(z[pk]).item(),
+                            label=f"bundle provenance {pk}",
+                        )
+                if "window_feats" in z.files and "window_aux" in z.files and "window_mask" in z.files:
+                    self._bank_windows = {
+                        "window_feats": np.asarray(z["window_feats"]),
+                        "window_aux": np.asarray(z["window_aux"]),
+                        "window_mask": np.asarray(z["window_mask"], dtype=bool),
+                    }
+                is_self_contained = "h_idx" in z.files and "arts" in z.files and "pool_ptr" in z.files
+                if is_self_contained:
+                    for bk in user_keys:
+                        bundle_data[bk] = np.asarray(z[bk])
+
+        if expected_bundle_sha256 is not None and str(expected_bundle_sha256).strip():
+            exp_bsha = _normalize_sha256(expected_bundle_sha256, label="expected_bundle_sha256")
+            if self.bundle_content_sha256 != exp_bsha:
+                raise ValueError(
+                    f"FAIL-CLOSED (B4): online_ug1k bundle content SHA256 mismatch: "
+                    f"actual={str(self.bundle_content_sha256)[:12]}... != expected={exp_bsha[:12]}..."
+                )
 
         # Wave-7 p0-3: provenance is STRICT always (no warning-only bypass, no stale-key shadowing).
         # A bundle's own hash is only a claim; an external pin is required before it can be trusted.
@@ -3999,9 +4413,12 @@ class OnlineUG1kEvaluator:
         bs = max(1, int(batch_size))
         for i0 in range(0, N, bs):
             i1 = min(i0 + bs, N)
-            wf = torch.as_tensor(window_feats[i0:i1], device=enc_dev, dtype=enc_dtype)
-            wa = torch.as_tensor(window_aux[i0:i1], device=enc_dev, dtype=enc_dtype)
-            wm = torch.as_tensor(window_mask[i0:i1], device=enc_dev, dtype=torch.bool)
+            wf_sl = np.array(window_feats[i0:i1], copy=True) if isinstance(window_feats, np.ndarray) else window_feats[i0:i1]
+            wa_sl = np.array(window_aux[i0:i1], copy=True) if isinstance(window_aux, np.ndarray) else window_aux[i0:i1]
+            wm_sl = np.array(window_mask[i0:i1], dtype=bool, copy=True) if isinstance(window_mask, np.ndarray) else window_mask[i0:i1]
+            wf = torch.as_tensor(wf_sl, device=enc_dev, dtype=enc_dtype)
+            wa = torch.as_tensor(wa_sl, device=enc_dev, dtype=enc_dtype)
+            wm = torch.as_tensor(wm_sl, device=enc_dev, dtype=torch.bool)
             out = encoder.forward_windows(
                 wf,
                 wa,
@@ -4013,6 +4430,10 @@ class OnlineUG1kEvaluator:
             asp_parts.append(out["aspects"].detach().float().cpu().numpy())
             arc_parts.append(out["arc_tokens"].detach().float().cpu().numpy())
             dyn_parts.append(out["dynamics_16"].detach().float().cpu().numpy())
+            del wf_sl, wa_sl, wm_sl, wf, wa, wm, out
+            _advise_mmap_dontneed(window_feats)
+            _advise_mmap_dontneed(window_aux)
+            _advise_mmap_dontneed(window_mask)
         encoder.train(enc_was_train)
         asp = np.concatenate(asp_parts, axis=0)
         asp = asp / np.maximum(np.linalg.norm(asp, axis=-1, keepdims=True), 1e-6)
@@ -4378,11 +4799,28 @@ def run_mega_training(
         # extension/cadence knobs: steps, save_every, log_every, heartbeat_sec, v6e1_locked_profile).
         if isinstance(rc_preloaded.get("train_cfg"), dict):
             saved_tc = rc_preloaded["train_cfg"]
-            preserve_keys = {"steps", "save_every", "log_every", "heartbeat_sec", "v6e1_locked_profile", "halt_on_collapse"}
+            preserve_keys = {
+                "steps",
+                "save_every",
+                "log_every",
+                "heartbeat_sec",
+                "v6e1_locked_profile",
+                "halt_on_collapse",
+                "async_prefetch",
+                "drive_backup_interval_sec",
+            }
             cfg_dict_cur = asdict(cfg)
             for k_tc, v_tc in saved_tc.items():
                 if k_tc in cfg_dict_cur and k_tc not in preserve_keys:
                     setattr(cfg, k_tc, v_tc)
+        # B6: Re-validate --v6e1-locked-profile AFTER saved train_cfg overwrites cfg so resuming an
+        # unlocked checkpoint with --v6e1-locked-profile ALWAYS fails closed!
+        if bool(cfg.v6e1_locked_profile):
+            validate_v6e1_locked_profile(
+                cfg,
+                allow_synthetic_smoke=bool(allow_synthetic_smoke),
+                online_ug1k_npz=online_ug1k_npz,
+            )
         if isinstance(rc_preloaded.get("encoder_cfg"), dict):
             gc_flag = enc_cfg.grad_checkpoint
             enc_cfg = EncoderV3Config.from_dict(rc_preloaded["encoder_cfg"])
@@ -4506,8 +4944,6 @@ def run_mega_training(
                 "FAIL-CLOSED (Killer #2): --preextracted-emb-path is required for mode='hstu_only'; "
                 "refusing silent fallback to DeterministicHashAudioStore (pass --allow-synthetic-smoke ONLY for smoke tests)."
             )
-        opt = build_optimizer(None, hstu, cfg, is_xla=is_xla, is_tpu=is_tpu, device=device)
-        trainable_params = [p for p in hstu.parameters() if p.requires_grad]
     elif cfg.mode in ("stage1_encoder", "joint_cotrain"):
         encoder = EncoderV3ChunkAggNet(enc_cfg).to(device)
         anchor_enabled = (float(cfg.anchor_622b_weight) > 0.0) or (float(cfg.anchor_v3_aspect_weight) > 0.0)
@@ -4633,23 +5069,6 @@ def run_mega_training(
                 f"FAIL-CLOSED (Killer #2): --audio-shard-dir is required for mode={cfg.mode!r}; "
                 "refusing silent fallback to DeterministicHashAudioStore (pass --allow-synthetic-smoke ONLY for smoke tests)."
             )
-        opt = build_optimizer(encoder, hstu, cfg, is_xla=is_xla, is_tpu=is_tpu, device=device)
-        all_mods: list[nn.Parameter] = list(encoder.parameters())
-        if hstu is not None:
-            all_mods.extend(hstu.parameters())
-        trainable_params = [p for p in all_mods if p.requires_grad]
-
-    warmup_steps = max(1, min(100, int(cfg.steps)))
-    if cfg.lr_schedule == "cosine" and int(cfg.steps) > warmup_steps:
-        def _lr_lambda(s: int) -> float:
-            if s < warmup_steps:
-                return float(s + 1) / float(warmup_steps)
-            prog = min(1.0, float(s - warmup_steps) / float(max(1, int(cfg.steps) - warmup_steps)))
-            return 0.05 + 0.95 * 0.5 * (1.0 + math.cos(math.pi * prog))
-    else:
-        def _lr_lambda(s: int) -> float:
-            return min(1.0, float(s + 1) / float(warmup_steps))
-    sched = build_xla_safe_lambda_lr(opt, lr_lambda=_lr_lambda)
 
     tier_counts: dict[int, int] = {
         ENGAGEMENT_TIER_SKIP: 0,
@@ -4679,6 +5098,8 @@ def run_mega_training(
             seed=int(cfg.seed) + 997,
         )
 
+    # B6 P1: Restore model states and freeze_w_item BEFORE build_optimizer() so optimizer param groups
+    # and trainable_params ALWAYS match the exact post-resume requires_grad flags!
     if rc_preloaded is not None:
         rp = Path(resume_path)  # type: ignore[arg-type]
         rc = rc_preloaded
@@ -4699,11 +5120,18 @@ def run_mega_training(
             if "hstu_state" not in rc:
                 raise RuntimeError(f"Resume checkpoint {rp} missing 'hstu_state'")
             hstu.load_state_dict(rc["hstu_state"], strict=True)
-            if bool(cfg.freeze_w_item):
+            ckpt_tc = rc.get("train_cfg") if isinstance(rc.get("train_cfg"), dict) else {}
+            freeze_item_proj = bool(cfg.freeze_w_item) or (
+                cfg.mode == "joint_cotrain" and bool(hstu_cfg.freeze_item_proj_in_joint)
+            )
+            if freeze_item_proj:
                 # er6_a002 F2: do not wipe a learned W_item_a to identity when resuming a freeze_w_item=False ckpt
-                ckpt_tc = rc.get("train_cfg") if isinstance(rc.get("train_cfg"), dict) else {}
-                ckpt_froze_w = bool(ckpt_tc.get("freeze_w_item", True))
+                ckpt_froze_w = bool(ckpt_tc.get("freeze_w_item", True)) or (
+                    cfg.mode == "joint_cotrain" and bool(hstu_cfg.freeze_item_proj_in_joint)
+                )
                 hstu.configure_item_projection_trainable(False, reset_to_identity=ckpt_froze_w)
+            else:
+                hstu.configure_item_projection_trainable(True, reset_to_identity=False)
         # Killer #6: restore ref_622b_encoder_state strictly when present or required
         if ref_622b_encoder is not None:
             if not isinstance(rc.get("ref_622b_encoder_state"), dict):
@@ -4715,7 +5143,6 @@ def run_mega_training(
             ref_622b_encoder.eval()
             for p in ref_622b_encoder.parameters():
                 p.requires_grad = False
-        # Killer #6: fail-closed on missing optimizer / scheduler / EMA / MoCo states
         if ema_encoder is not None:
             if not isinstance(rc.get("ema_encoder_state"), dict):
                 raise RuntimeError(f"FAIL-CLOSED (Killer #6): resume checkpoint {rp} missing 'ema_encoder_state'")
@@ -4724,6 +5151,30 @@ def run_mega_training(
             if not isinstance(rc.get("moco_queue_state"), dict):
                 raise RuntimeError(f"FAIL-CLOSED (Killer #6): resume checkpoint {rp} missing 'moco_queue_state'")
             moco.load_state_dict(rc["moco_queue_state"], strict=True)
+
+    opt = build_optimizer(encoder, hstu, cfg, is_xla=is_xla, is_tpu=is_tpu, device=device)
+    all_mods: list[nn.Parameter] = []
+    if encoder is not None:
+        all_mods.extend(encoder.parameters())
+    if hstu is not None:
+        all_mods.extend(hstu.parameters())
+    trainable_params = [p for p in all_mods if p.requires_grad]
+
+    warmup_steps = max(1, min(100, int(cfg.steps)))
+    if cfg.lr_schedule == "cosine" and int(cfg.steps) > warmup_steps:
+        def _lr_lambda(s: int) -> float:
+            if s < warmup_steps:
+                return float(s + 1) / float(warmup_steps)
+            prog = min(1.0, float(s - warmup_steps) / float(max(1, int(cfg.steps) - warmup_steps)))
+            return 0.05 + 0.95 * 0.5 * (1.0 + math.cos(math.pi * prog))
+    else:
+        def _lr_lambda(s: int) -> float:
+            return min(1.0, float(s + 1) / float(warmup_steps))
+    sched = build_xla_safe_lambda_lr(opt, lr_lambda=_lr_lambda)
+
+    if rc_preloaded is not None:
+        rp = Path(resume_path)  # type: ignore[arg-type]
+        rc = rc_preloaded
         if not isinstance(rc.get("optimizer_state"), dict):
             raise RuntimeError(f"FAIL-CLOSED (Killer #6): resume checkpoint {rp} missing 'optimizer_state'")
         _load_optimizer_state_portable(opt, rc["optimizer_state"], is_xla=is_xla or is_tpu, device=device)
@@ -4773,6 +5224,26 @@ def run_mega_training(
             best_val_loss = float(rc["best_val_loss"])
         if rc.get("best_online_score") is not None:
             best_online_score = float(rc["best_online_score"])
+        # B6: Inspect existing ckpt_731_best.pt on disk so preemption between eval_every and
+        # save_every NEVER overwrites a better best checkpoint!
+        if best_ckpt_path.is_file():
+            try:
+                best_disk = torch.load(best_ckpt_path, map_location="cpu", weights_only=False)
+            except Exception as exc:
+                raise RuntimeError(
+                    f"FAIL-CLOSED (B6): existing best checkpoint {best_ckpt_path} unreadable on resume: {exc}"
+                ) from exc
+            if isinstance(best_disk, dict):
+                disk_vl = best_disk.get("best_val_loss")
+                if disk_vl is None and isinstance(best_disk.get("metrics"), dict):
+                    disk_vl = best_disk["metrics"].get("val_loss_total")
+                if disk_vl is not None and math.isfinite(float(disk_vl)):
+                    best_val_loss = min(best_val_loss, float(disk_vl))
+                disk_os = best_disk.get("best_online_score")
+                if disk_os is None and isinstance(best_disk.get("metrics"), dict):
+                    disk_os = best_disk["metrics"].get("ug1k_cold_ndcg@20")
+                if disk_os is not None and math.isfinite(float(disk_os)):
+                    best_online_score = max(best_online_score, float(disk_os))
 
     use_logq_mixture = str(cfg.logq_proposal) == "mixture"
     online_eval: OnlineUG1kEvaluator | None = None
@@ -4788,12 +5259,18 @@ def run_mega_training(
             elif p1_folded_w_item is not None:
                 online_w_item = p1_folded_w_item
         resume_pin_sha: str | None = None
+        resume_bundle_sha: str | None = None
         if rc_preloaded is not None:
             pin = rc_preloaded.get("online_ug1k_provenance")
             if isinstance(pin, dict) and "sha256" in pin:
                 resume_pin_sha = _normalize_sha256(
                     pin["sha256"],
                     label="resume checkpoint online_ug1k_provenance.sha256",
+                )
+            if isinstance(pin, dict) and pin.get("bundle_content_sha256"):
+                resume_bundle_sha = _normalize_sha256(
+                    pin["bundle_content_sha256"],
+                    label="resume checkpoint online_ug1k_provenance.bundle_content_sha256",
                 )
             if isinstance(pin, dict) and isinstance(pin.get("provenance_keys"), dict):
                 for pk, pv in pin["provenance_keys"].items():
@@ -4844,6 +5321,7 @@ def run_mega_training(
             aspect_zca_state=online_zca_state,
             item_aspect_proj=online_w_item,
             expected_v3_init_sha256=expected_v3_sha,
+            expected_bundle_sha256=resume_bundle_sha,
         )
         print(
             f"[train_731_v6e1] online zero-leakage ug1k gate active: n_users={online_eval.n_users} "
@@ -5021,52 +5499,62 @@ def run_mega_training(
 
     val_history: list[dict[str, Any]] = []
     t_window_start = time.monotonic()
+    last_drive_backup_t = t_window_start
     steps_in_window = 0
     run_status = "completed"
     halted_reason: str | None = None
     drive_upload_errors: list[str] = []
     steps_completed = int(start_step)
 
-    def _produce_step_inputs() -> dict[str, Any]:
+    def _produce_step_inputs_host(step_idx: int) -> dict[str, Any]:
+        """CPU-only, deterministic step-keyed batch producer (NEVER touches CUDA/XLA or shared RNG!)."""
+        mix_rng = _derive_step_rng(int(cfg.seed), int(step_idx), stream_id=1)
         if (
             cfg.mode == "stage1_encoder"
             and audio_catalog_sampler is not None
             and float(cfg.audio_catalog_mix_prob) > 0.0
-            and float(sampler.rng.random()) < float(cfg.audio_catalog_mix_prob)
+            and float(mix_rng.random()) < float(cfg.audio_catalog_mix_prob)
         ):
-            u_ids, u_vm = audio_catalog_sampler.sample_unique_items(u_static)
+            cat_rng = _derive_step_rng(int(cfg.seed), int(step_idx), stream_id=2)
+            u_ids, u_vm = audio_catalog_sampler.sample_unique_items(u_static, rng=cat_rng)
             assert raw_store is not None
             win_b = raw_store.fetch_windows(
                 u_ids,
                 u_vm,
-                device=device,
-                keep_windows_on_host=keep_win_host,
+                device=torch.device("cpu"),
+                keep_windows_on_host=True,
                 window_dtype=win_fetch_dtype,
             )
             return {
                 "catalog_only": True,
                 "unique_item_ids": u_ids,
                 "unique_valid_mask_np": u_vm,
-                "unique_valid_mask": torch.from_numpy(u_vm).to(device=device, dtype=torch.bool),
+                "unique_valid_mask": torch.from_numpy(u_vm).to(dtype=torch.bool),
                 "win_batch": win_b,
             }
-        rb = sampler.sample_batch()
-        pk = pack_mega_batch_to_static_u(rb, u_static=u_static, device=device)
+        step_rng = _derive_step_rng(int(cfg.seed), int(step_idx), stream_id=0)
+        rb = sampler.sample_batch(rng=step_rng)
+        pk = pack_mega_batch_to_static_u(rb, u_static=u_static, device="cpu")
         out_in: dict[str, Any] = {"catalog_only": False, "raw_batch": rb, "packed": pk}
         if cfg.mode in ("stage1_encoder", "joint_cotrain"):
             assert raw_store is not None
             out_in["win_batch"] = raw_store.fetch_windows(
                 pk["unique_item_ids"],
                 pk["unique_valid_mask_np"],
-                device=device,
-                keep_windows_on_host=keep_win_host,
+                device=torch.device("cpu"),
+                keep_windows_on_host=True,
                 window_dtype=win_fetch_dtype,
             )
         return out_in
 
     prefetcher: AsyncBatchPrefetcher | None = None
     if bool(cfg.async_prefetch) and int(cfg.steps) > start_step:
-        prefetcher = AsyncBatchPrefetcher(_produce_step_inputs, maxsize=2)
+        prefetcher = AsyncBatchPrefetcher(
+            _produce_step_inputs_host,
+            maxsize=2,
+            start_step=start_step + 1,
+            end_step=int(cfg.steps),
+        )
 
     hb.start()
     try:
@@ -5082,7 +5570,16 @@ def run_mega_training(
                         t_end=hstu_cfg.maxsim_temp_end,
                     )
                 )
-            step_in = prefetcher.next_item() if prefetcher is not None else _produce_step_inputs()
+            step_in_host = (
+                prefetcher.next_item(expected_step=step)
+                if prefetcher is not None
+                else _produce_step_inputs_host(step)
+            )
+            step_in = _move_step_inputs_to_device(
+                step_in_host,
+                device=device,
+                keep_windows_on_host=keep_win_host,
+            )
             opt.zero_grad(set_to_none=True)
 
             if step_in["catalog_only"]:
@@ -5098,8 +5595,9 @@ def run_mega_training(
                     cfg=cfg,
                     ref_622b_encoder=ref_622b_encoder,
                     ema_encoder=ema_encoder,
-                    vocal_teacher_emb=win_batch["vocal_teacher_emb"],
-                    vocal_teacher_mask=win_batch["vocal_teacher_mask"],
+                    vocal_teacher_emb=win_batch.get("vocal_teacher_emb"),
+                    vocal_teacher_mask=win_batch.get("vocal_teacher_mask"),
+                    vocal_teacher_weight=win_batch.get("vocal_teacher_weight"),
                     use_bf16=(device.type != "cpu"),
                 )
             else:
@@ -5190,8 +5688,9 @@ def run_mega_training(
                         cfg=cfg,
                         ref_622b_encoder=ref_622b_encoder,
                         ema_encoder=ema_encoder,
-                        vocal_teacher_emb=win_batch["vocal_teacher_emb"],
-                        vocal_teacher_mask=win_batch["vocal_teacher_mask"],
+                        vocal_teacher_emb=win_batch.get("vocal_teacher_emb"),
+                        vocal_teacher_mask=win_batch.get("vocal_teacher_mask"),
+                        vocal_teacher_weight=win_batch.get("vocal_teacher_weight"),
                         use_bf16=(device.type != "cpu"),
                     )
                 else:
@@ -5231,8 +5730,9 @@ def run_mega_training(
                         cfg=cfg,
                         ref_622b_encoder=ref_622b_encoder,
                         ema_encoder=ema_encoder,
-                        vocal_teacher_emb=win_batch["vocal_teacher_emb"],
-                        vocal_teacher_mask=win_batch["vocal_teacher_mask"],
+                        vocal_teacher_emb=win_batch.get("vocal_teacher_emb"),
+                        vocal_teacher_mask=win_batch.get("vocal_teacher_mask"),
+                        vocal_teacher_weight=win_batch.get("vocal_teacher_weight"),
                         diag_out=step_diag_out,
                         use_bf16=(device.type != "cpu"),
                     )
@@ -5242,6 +5742,13 @@ def run_mega_training(
                 res["loss_total"],
                 max_norm=float(cfg.grad_clip),
             )
+            # B3: Fold device-side Ridge PCG convergence status into step_finite_t with ZERO `.item()`!
+            if hstu is not None:
+                pcg_st = hstu.get_ridge_pcg_status()
+                if "pcg_ok" in pcg_st:
+                    step_finite_t = step_finite_t & pcg_st["pcg_ok"].to(device=step_finite_t.device, dtype=torch.bool)
+                if "max_rel_res_sq" in pcg_st:
+                    res["ridge_pcg_max_rel_res"] = pcg_st["max_rel_res_sq"].clamp_min(0.0).sqrt()
             # W1 audit_12 F2: raise NonFiniteStepError STRICTLY BEFORE opt.step() on eager devices,
             # and zero LR on-device on XLA/TPU so momentum/weight-decay never mutates weights!
             if (not is_xla) and (not is_tpu):
@@ -5317,7 +5824,13 @@ def run_mega_training(
 
             do_eval = (step % eff_eval_every == 0) or (step == int(cfg.steps))
             do_save = (step % save_every == 0) or (step == int(cfg.steps))
-            if do_eval or do_save:
+            do_wall_drive_backup = (
+                uploader is not None
+                and uploader.enabled
+                and float(cfg.drive_backup_interval_sec) > 0.0
+                and (time.monotonic() - last_drive_backup_t) >= float(cfg.drive_backup_interval_sec)
+            )
+            if do_eval or do_save or do_wall_drive_backup:
                 val_m = _eval_val_loss() if do_eval else {}
                 if val_m:
                     last_metrics.update(val_m)
@@ -5390,7 +5903,7 @@ def run_mega_training(
                     if is_best and val_m:
                         best_val_loss = float(val_m["val_loss_total"])
 
-                if do_save or is_best:
+                if do_save or do_wall_drive_backup or is_best:
                     rng_state_payload: dict[str, Any] = {
                         "python": random.getstate(),
                         "sampler_bitgen": copy.deepcopy(sampler.rng.bit_generator.state),
@@ -5430,30 +5943,44 @@ def run_mega_training(
                     elif encoder is not None and encoder.has_aspect_zca():
                         payload["aspect_zca_state"] = encoder.get_aspect_zca_state()
                     if online_eval is not None:
-                        # Wave-7 p0-3: pin the online bundle provenance so --resume re-verifies it.
+                        # Wave-7 p0-3 + B4: pin both v3_init provenance and actual bundle content SHA256.
                         payload["online_ug1k_provenance"] = {
                             "npz_path": str(online_ug1k_npz),
                             "sha256": online_eval.npz_provenance_sha256,
+                            "bundle_content_sha256": online_eval.bundle_content_sha256,
+                            "bundle_format": online_eval.bundle_format,
                             "provenance_keys": dict(online_eval.npz_provenance_keys),
                             "zca_mode": online_eval.aspect_zca_mode,
                         }
-                    if do_save:
+                    if do_save or do_wall_drive_backup:
                         _save_atomic_checkpoint(ckpt_path, payload)
                     if is_best:
                         _save_atomic_checkpoint(best_ckpt_path, payload)
-                    # Killer #8: isolate Drive upload exceptions so transient/persistent 401/429/5xx
-                    # NEVER crashes a multi-hour TPU training run (local checkpoint remains intact).
+                    # Killer #8 + B6: isolate Drive upload exceptions + honor wall-clock backup cadence & 750 GB/24h quota
                     if uploader is not None and uploader.enabled:
-                        if do_save:
+                        if do_save or do_wall_drive_backup:
                             try:
-                                uploader.upload_file(ckpt_path)
+                                up_res = uploader.upload_file(ckpt_path)
+                                last_drive_backup_t = time.monotonic()
+                                if not up_res.get("uploaded") and up_res.get("reason") == "drive_daily_quota_cap_reached":
+                                    print(
+                                        f"[train_731_v6e1] WARNING step={step} Drive 24h quota cap reached; "
+                                        f"skipping latest upload (used={up_res.get('uploaded_24h_bytes')}B)",
+                                        flush=True,
+                                    )
                             except Exception as exc:
                                 msg = f"step={step} latest upload failed (isolated): {exc}"
                                 drive_upload_errors.append(msg)
                                 print(f"[train_731_v6e1] WARNING {msg}", flush=True)
                         if is_best:
                             try:
-                                uploader.upload_file(best_ckpt_path)
+                                up_b = uploader.upload_file(best_ckpt_path)
+                                if not up_b.get("uploaded") and up_b.get("reason") == "drive_daily_quota_cap_reached":
+                                    print(
+                                        f"[train_731_v6e1] WARNING step={step} Drive 24h quota cap reached; "
+                                        f"skipping best upload (used={up_b.get('uploaded_24h_bytes')}B)",
+                                        flush=True,
+                                    )
                             except Exception as exc:
                                 msg = f"step={step} best upload failed (isolated): {exc}"
                                 drive_upload_errors.append(msg)
@@ -5555,7 +6082,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--no-in-context-ridge", action="store_true")
     p.add_argument("--maxsim-temp-start", type=float, default=0.15)
     p.add_argument("--maxsim-temp-end", type=float, default=0.08)
-    p.add_argument("--online-ug1k-npz", type=str, default="", help="Cached v3_init_ug1k.npz for fast 128-user zero-leakage gate")
+    p.add_argument("--online-ug1k-npz", type=str, default="", help="Cached online_ug1k_bundle/ mmap dir (preferred) or small legacy .npz for 128-user zero-leakage gate")
     p.add_argument("--online-ug1k-expected-sha256", type=str, default="", help="Optional expected v3_init SHA256 for fail-closed online bundle provenance check")
     p.add_argument("--online-ug1k-users", type=int, default=128)
     p.add_argument("--online-ug1k-p01-zca", action="store_true", help="Apply unsupervised audio-only P0-1 ZCA to online ug1k aspects")
@@ -5573,6 +6100,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--best-ckpt-name", type=str, default="ckpt_731_best.pt")
     p.add_argument("--gdrive-folder-id", type=str, default="")
     p.add_argument("--gdrive-token-file", type=str, default="")
+    p.add_argument("--drive-backup-interval-sec", type=float, default=2100.0, help="Wall-clock Drive backup cadence in seconds (default 2100s = 35m; 0 disables wall-clock timer)")
     p.add_argument("--allow-synthetic-smoke", action="store_true", help="Explicitly allow DeterministicHashAudioStore fallback (smoke tests ONLY)")
     p.add_argument("--v6e1-locked-profile", action="store_true", help="Fail-closed preset requiring all mandatory V6E1 locked-plan flags")
     p.add_argument("--audio-catalog-mix-prob", type=float, default=0.0, help="Probability of sampling full audio catalog (~700k tracks) in stage1_encoder")
@@ -5649,6 +6177,7 @@ def main(argv: list[str] | None = None) -> int:
         async_prefetch=bool(args.async_prefetch),
         halt_on_collapse=(not bool(args.no_halt_on_collapse)),
         v6e1_locked_profile=bool(args.v6e1_locked_profile),
+        drive_backup_interval_sec=float(args.drive_backup_interval_sec),
         heartbeat_sec=args.heartbeat_sec,
         log_every=args.log_every,
         save_every=args.save_every,
