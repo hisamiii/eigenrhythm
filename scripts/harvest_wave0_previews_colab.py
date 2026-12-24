@@ -15,10 +15,13 @@ Key guarantees:
     PIDs/slices, bench_p6/ug1k, library, wave3/wave4) re-checked per resolved track, plus
     covered-set exclusion (141,782 catalog + 148,675 phase-1 harvest) so only uncovered
     tracks are harvested.
-  - Artist-first batch resolution: 1 Deezer artist search + `/artist/{id}/top?limit=100` +
-    `/artist/{id}/albums` -> `/album/{id}/tracks`, plus 1 iTunes `entity=song&limit=200`
-    artist-term call, yield 50-300 preview URLs per artist instead of 1-track-per-request.
-  - Polite rate limiting with 429 backoff on both APIs; heartbeat print <= every 60s
+  - Decoupled 3-stage concurrent pipeline: a Deezer resolver pool (N workers behind a
+    global token bucket ~8 req/s, clean backoff on 429 / Deezer quota error code 4) hides
+    Colab RTT; a single decoupled iTunes fallback worker (3.1 s/call pacing) handles Deezer
+    misses ONLY and never blocks resolution or downloads; a CDN downloader pool (M
+    keep-alive workers) pulls from a bounded resolved-URL queue (preview URLs expire in
+    ~15-30 min) into the ShardPacker + 3-worker Drive uploader.
+  - Heartbeat print <= every 60s
     (Colab kernel-keepalive contract: run in foreground `colab exec -s <name> --timeout 0`).
   - Full resume: local `resume_state_<shard>.json` + Drive sidecar sync (fail-closed pairing:
     a sidecar is only trusted when its `.tar` is verifiably present).
@@ -37,6 +40,7 @@ import hashlib
 import io
 import json
 import os
+import queue
 import shutil
 import subprocess
 import sys
@@ -386,64 +390,165 @@ class DriveV3Client:
 
 
 # ---------------------------------------------------------------------------
-# Polite public-API client (Deezer + iTunes) with 429 backoff
+# Keep-alive session API client + global token bucket (concurrent pipeline)
 # ---------------------------------------------------------------------------
 
 
-class PoliteApiClient:
-    """Minimal JSON GET client with per-host min-interval pacing and 429 backoff."""
+class ApiError(RuntimeError):
+    """Raised when an API call fails after all retries (429/5xx/quota/network)."""
 
-    def __init__(self, *, min_interval_s: float, max_retries: int = 4, timeout_s: float = 30.0) -> None:
-        self.min_interval_s = float(min_interval_s)
-        self.max_retries = int(max_retries)
-        self.timeout_s = float(timeout_s)
-        self._last_request_at = 0.0
+
+class _Retryable(RuntimeError):
+    """Internal: retryable API failure (429/5xx/quota) -- backoff and retry."""
+
+
+class SharedCounters:
+    """Thread-safe API request counters shared across worker-thread clients."""
+
+    def __init__(self) -> None:
         self._lock = threading.Lock()
         self.n_requests = 0
         self.n_429 = 0
+        self.n_quota = 0
 
-    def _pace(self) -> None:
+    def bump(self, name: str, k: int = 1) -> None:
         with self._lock:
-            wait = self.min_interval_s - (time.monotonic() - self._last_request_at)
-            if wait > 0:
-                time.sleep(wait)
-            self._last_request_at = time.monotonic()
+            setattr(self, name, getattr(self, name) + k)
+
+    def snapshot(self) -> tuple[int, int, int]:
+        with self._lock:
+            return self.n_requests, self.n_429, self.n_quota
+
+
+class TokenBucket:
+    """Thread-safe global token bucket (rate limiting across worker threads)."""
+
+    def __init__(self, rate_per_s: float, capacity: float) -> None:
+        if rate_per_s <= 0 or capacity <= 0:
+            raise ValueError("rate_per_s and capacity must be positive")
+        self.rate = float(rate_per_s)
+        self.capacity = float(capacity)
+        self._tokens = float(capacity)
+        self._last = time.monotonic()
+        self._lock = threading.Lock()
+
+    def acquire(self, *, timeout_s: float = 30.0) -> bool:
+        deadline = time.monotonic() + timeout_s
+        while True:
+            with self._lock:
+                now = time.monotonic()
+                self._tokens = min(self.capacity, self._tokens + (now - self._last) * self.rate)
+                self._last = now
+                if self._tokens >= 1.0:
+                    self._tokens -= 1.0
+                    return True
+                wait = (1.0 - self._tokens) / self.rate
+            if time.monotonic() + wait > deadline:
+                return False
+            time.sleep(min(wait, 0.05))
+
+
+class SessionJsonClient:
+    """Keep-alive requests.Session JSON GET client with pacing and clean backoff.
+
+    Retries with exponential backoff on HTTP 429/5xx, transport errors, and Deezer
+    quota errors (JSON ``{"error": {"code": 4}}``), counting them in the shared
+    counters; raises ApiError after ``max_retries`` are exhausted. Drop-in
+    replacement for the old urllib client: resolvers only call ``get_json(url)``.
+    """
+
+    def __init__(
+        self,
+        *,
+        token_bucket: TokenBucket | None = None,
+        min_interval_s: float = 0.0,
+        max_retries: int = 5,
+        timeout_s: float = 30.0,
+        quota_codes: tuple[int, ...] = (4,),
+        counters: SharedCounters | None = None,
+        session: Any = None,
+    ) -> None:
+        import requests
+
+        self._sess = session or requests.Session()
+        if session is None:
+            adapter = requests.adapters.HTTPAdapter(pool_connections=4, pool_maxsize=4, max_retries=0)
+            self._sess.mount("https://", adapter)
+            self._sess.mount("http://", adapter)
+        self._bucket = token_bucket
+        self._min_interval = float(min_interval_s)
+        self._max_retries = int(max_retries)
+        self._timeout = float(timeout_s)
+        self._quota_codes = tuple(int(c) for c in quota_codes)
+        self.counters = counters or SharedCounters()
+        self._pace_lock = threading.Lock()
+        self._last_request_at = 0.0
+
+    @property
+    def n_requests(self) -> int:
+        return self.counters.n_requests
+
+    @property
+    def n_429(self) -> int:
+        return self.counters.n_429
+
+    @property
+    def n_quota(self) -> int:
+        return self.counters.n_quota
+
+    def _acquire(self) -> None:
+        if self._bucket is not None and not self._bucket.acquire():
+            raise ApiError("token bucket acquire timed out")
+        if self._min_interval > 0:
+            with self._pace_lock:
+                wait = self._min_interval - (time.monotonic() - self._last_request_at)
+                if wait > 0:
+                    time.sleep(wait)
+                self._last_request_at = time.monotonic()
+
+    @staticmethod
+    def _err_code(doc: Any) -> int:
+        err = doc.get("error") if isinstance(doc, dict) else None
+        if not isinstance(err, dict):
+            return -1
+        try:
+            return int(err.get("code"))
+        except (TypeError, ValueError):
+            return -1
 
     def get_json(self, url: str) -> Any:
         last_exc: Exception | None = None
-        for attempt in range(self.max_retries):
-            self._pace()
-            req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+        for attempt in range(self._max_retries):
+            self._acquire()
             try:
-                with urllib.request.urlopen(req, timeout=self.timeout_s) as r:
-                    self.n_requests += 1
-                    return json.loads(r.read().decode("utf-8", errors="ignore"))
-            except urllib.error.HTTPError as exc:
-                self.n_requests += 1
-                if exc.code == 429:
-                    self.n_429 += 1
-                    retry_after = float(exc.headers.get("Retry-After") or 0) if exc.headers else 0.0
-                    time.sleep(max(retry_after, min(2.0**attempt, 30.0)))
-                    last_exc = exc
-                    continue
-                if exc.code in (500, 502, 503, 504):
-                    time.sleep(min(2.0**attempt, 30.0))
-                    last_exc = exc
-                    continue
+                resp = self._sess.get(url, headers={"User-Agent": USER_AGENT}, timeout=self._timeout)
+                self.counters.bump("n_requests")
+                if resp.status_code == 429:
+                    self.counters.bump("n_429")
+                    raise _Retryable(f"HTTP 429 {url}")
+                if resp.status_code in (500, 502, 503, 504):
+                    raise _Retryable(f"HTTP {resp.status_code} {url}")
+                doc: Any = None
+                try:
+                    doc = resp.json()
+                except ValueError:
+                    doc = None
+                code = self._err_code(doc)
+                if code in self._quota_codes:
+                    self.counters.bump("n_quota")
+                    raise _Retryable(f"quota error code {code} {url}")
+                if resp.status_code >= 400:
+                    raise ApiError(f"HTTP {resp.status_code} {url}")
+                return doc
+            except _Retryable as exc:
+                last_exc = exc
+                time.sleep(min(5.0 * (2.0**attempt), 60.0))
+            except ApiError:
                 raise
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:  # noqa: BLE001  (transport/network errors)
                 last_exc = exc
                 time.sleep(min(2.0**attempt, 30.0))
-        if last_exc is not None:
-            raise last_exc
-        raise RuntimeError(f"GET {url} failed after {self.max_retries} retries")
-
-    def get_bytes(self, url: str) -> bytes:
-        self._pace()
-        req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-        with urllib.request.urlopen(req, timeout=self.timeout_s) as r:
-            self.n_requests += 1
-            return r.read()
+        raise ApiError(f"GET {url} failed after {self._max_retries} retries: {last_exc}")
 
 
 # ---------------------------------------------------------------------------
@@ -451,7 +556,7 @@ class PoliteApiClient:
 # ---------------------------------------------------------------------------
 
 
-def deezer_search_artist_id(client: PoliteApiClient, artist_name: str) -> int | None:
+def deezer_search_artist_id(client: SessionJsonClient, artist_name: str) -> int | None:
     q = urllib.parse.quote(artist_name)
     doc = client.get_json(f"{DEEZER_API_BASE}/search/artist?q={q}&limit=1")
     data = doc.get("data") or []
@@ -463,7 +568,7 @@ def deezer_search_artist_id(client: PoliteApiClient, artist_name: str) -> int | 
         return None
 
 
-def deezer_artist_tracks(client: PoliteApiClient, artist_id: int, *, max_albums: int = 10) -> list[dict[str, Any]]:
+def deezer_artist_tracks(client: SessionJsonClient, artist_id: int, *, max_albums: int = 10) -> list[dict[str, Any]]:
     """Artist-first batch: /artist/{id}/top?limit=100 + albums -> /album/{id}/tracks."""
     tracks: list[dict[str, Any]] = []
     try:
@@ -486,13 +591,13 @@ def deezer_artist_tracks(client: PoliteApiClient, artist_id: int, *, max_albums:
     return tracks
 
 
-def deezer_search_tracks(client: PoliteApiClient, query: str, *, limit: int = 25) -> list[dict[str, Any]]:
+def deezer_search_tracks(client: SessionJsonClient, query: str, *, limit: int = 25) -> list[dict[str, Any]]:
     q = urllib.parse.quote(query)
     doc = client.get_json(f"{DEEZER_API_BASE}/search/track?q={q}&limit={limit}")
     return list(doc.get("data") or [])
 
 
-def itunes_search_artist_songs(client: PoliteApiClient, artist_name: str, *, limit: int = 200, country: str = "US") -> list[dict[str, Any]]:
+def itunes_search_artist_songs(client: SessionJsonClient, artist_name: str, *, limit: int = 200, country: str = "US") -> list[dict[str, Any]]:
     """One call yields up to `limit` song results with previewUrl for an artist term."""
     term = urllib.parse.quote(artist_name)
     doc = client.get_json(
@@ -501,7 +606,7 @@ def itunes_search_artist_songs(client: PoliteApiClient, artist_name: str, *, lim
     return list(doc.get("results") or [])
 
 
-def itunes_search_track(client: PoliteApiClient, artist: str, title: str, *, limit: int = 25, country: str = "US") -> list[dict[str, Any]]:
+def itunes_search_track(client: SessionJsonClient, artist: str, title: str, *, limit: int = 25, country: str = "US") -> list[dict[str, Any]]:
     term = urllib.parse.quote(f"{artist} {title}")
     doc = client.get_json(
         f"{ITUNES_API_BASE}/search?term={term}&entity=song&limit={limit}&country={country}"
@@ -843,6 +948,15 @@ class HarvesterStats:
     bandcamp_artists_hit: int = 0
     bandcamp_streams: int = 0
     bandcamp_challenges: int = 0
+    tracks_ok_deezer: int = 0
+    tracks_ok_itunes: int = 0
+    tracks_ok_bandcamp: int = 0
+    deezer_errors: int = 0
+    itunes_misses: int = 0
+    itunes_miss_dropped: int = 0
+    dl_files: int = 0
+    dl_bytes: int = 0
+    dl_seconds: float = 0.0
     started_at: float = field(default_factory=time.monotonic)
 
 
@@ -1136,96 +1250,561 @@ class PreviewShardPacker:
 
 
 # ---------------------------------------------------------------------------
-# Resolution + download pipeline
+# Decoupled 3-stage concurrent pipeline
+#   stage 1: deezer resolver pool (N workers behind a global token bucket,
+#            ~8 req/s, clean backoff on 429 / deezer quota error code 4)
+#   stage 2: itunes fallback queue (1 decoupled worker, 3.1 s/call pacing,
+#            handles deezer misses ONLY; never blocks stage 1 or stage 3)
+#   stage 3: cdn downloader pool (M keep-alive workers) fed by a bounded
+#            queue (preview urls expire in ~15-30 min, so the queue stays
+#            small) -> ShardPacker -> 3-worker drive v3 uploader
 # ---------------------------------------------------------------------------
 
 
-def resolve_artist_batch(
-    artist_name: str,
-    *,
-    deezer: PoliteApiClient,
-    itunes: PoliteApiClient,
-    deezer_artist_id_hint: str = "",
-    max_albums: int = 10,
-    itunes_limit: int = 200,
-    itunes_country: str = "US",
-) -> list[dict[str, Any]]:
-    """Artist-first batch resolution across Deezer + iTunes; returns raw candidates."""
+def _deezer_artist_candidates(client: SessionJsonClient, name: str, hint: str, max_albums: int) -> list[dict[str, Any]]:
+    """Deezer-only artist-first resolution (search/hint -> top -> albums -> tracks)."""
     cands: list[dict[str, Any]] = []
     dz_id: int | None = None
-    if deezer_artist_id_hint:
+    if hint:
         try:
-            dz_id = int(deezer_artist_id_hint)
+            dz_id = int(hint)
         except ValueError:
             dz_id = None
     if dz_id is None:
         try:
-            dz_id = deezer_search_artist_id(deezer, artist_name)
-        except Exception:  # noqa: BLE001
+            dz_id = deezer_search_artist_id(client, name)
+        except ApiError:
             dz_id = None
     if dz_id is not None:
         try:
-            for t in deezer_artist_tracks(deezer, dz_id, max_albums=max_albums):
-                c = dz_track_to_candidate(t, fallback_artist=artist_name)
+            for t in deezer_artist_tracks(client, dz_id, max_albums=max_albums):
+                c = dz_track_to_candidate(t, fallback_artist=name)
                 if c is not None:
                     cands.append(c)
-        except Exception:  # noqa: BLE001
+        except ApiError:
             pass
-    try:
-        for r in itunes_search_artist_songs(itunes, artist_name, limit=itunes_limit, country=itunes_country):
-            c = it_track_to_candidate(r)
-            if c is not None:
-                cands.append(c)
-    except Exception:  # noqa: BLE001
-        pass
     return cands
 
 
-def resolve_track_pair(
-    artist: str,
-    title: str,
-    *,
-    deezer: PoliteApiClient,
-    itunes: PoliteApiClient,
-    itunes_country: str = "US",
-) -> list[dict[str, Any]]:
-    """Per-track fallback resolution (slower path) via Deezer + iTunes track search."""
-    cands: list[dict[str, Any]] = []
+def _itunes_artist_candidates(client: SessionJsonClient, name: str, limit: int, country: str) -> list[dict[str, Any]]:
     try:
-        for t in deezer_search_tracks(deezer, f"{artist} {title}", limit=10):
-            c = dz_track_to_candidate(t, fallback_artist=artist)
-            if c is not None:
-                cands.append(c)
-    except Exception:  # noqa: BLE001
-        pass
+        rows = itunes_search_artist_songs(client, name, limit=limit, country=country)
+    except ApiError:
+        return []
+    out: list[dict[str, Any]] = []
+    for r in rows:
+        c = it_track_to_candidate(r)
+        if c is not None:
+            out.append(c)
+    return out
+
+
+def _deezer_track_candidates(client: SessionJsonClient, artist: str, title: str) -> list[dict[str, Any]]:
     try:
-        for r in itunes_search_track(itunes, artist, title, limit=10, country=itunes_country):
-            c = it_track_to_candidate(r)
-            if c is not None:
-                cands.append(c)
-    except Exception:  # noqa: BLE001
-        pass
-    return cands
+        rows = deezer_search_tracks(client, f"{artist} {title}", limit=10)
+    except ApiError:
+        return []
+    out: list[dict[str, Any]] = []
+    for t in rows:
+        c = dz_track_to_candidate(t, fallback_artist=artist)
+        if c is not None:
+            out.append(c)
+    return out
 
 
-def download_preview_to_file(url: str, dest: Path, *, timeout_s: float = 60.0, max_bytes: int = 0) -> tuple[int, float]:
-    """Download a preview URL immediately (URLs expire fast); returns (bytes, seconds).
+def _itunes_track_candidates(client: SessionJsonClient, artist: str, title: str, country: str) -> list[dict[str, Any]]:
+    try:
+        rows = itunes_search_track(client, artist, title, limit=10, country=country)
+    except ApiError:
+        return []
+    out: list[dict[str, Any]] = []
+    for r in rows:
+        c = it_track_to_candidate(r)
+        if c is not None:
+            out.append(c)
+    return out
 
-    `max_bytes > 0` requests a bounded prefix via HTTP Range (used for bandcamp
-    full-track streams, where only the first ~30-40s are wanted).
+
+def _new_http_session() -> Any:
+    """Per-worker keep-alive session for CDN preview downloads."""
+    import requests
+
+    sess = requests.Session()
+    adapter = requests.adapters.HTTPAdapter(pool_connections=2, pool_maxsize=2, max_retries=0)
+    sess.mount("https://", adapter)
+    sess.mount("http://", adapter)
+    return sess
+
+
+def _session_download_to_file(sess: Any, url: str, dest: Path, *, timeout_s: float = 60.0, max_bytes: int = 0) -> tuple[int, float]:
+    """Keep-alive streamed download to `dest`; returns (bytes, seconds).
+
+    `max_bytes > 0` requests a bounded prefix via HTTP Range (bandcamp full-track
+    streams); the saved file is truncated to at most `max_bytes`.
     """
     t0 = time.perf_counter()
     headers = {"User-Agent": USER_AGENT}
     if max_bytes > 0:
         headers["Range"] = f"bytes=0-{max_bytes - 1}"
-    req = urllib.request.Request(url, headers=headers)
-    with urllib.request.urlopen(req, timeout=timeout_s) as r:
-        data = r.read()
-    dt = time.perf_counter() - t0
-    if max_bytes > 0:
-        data = data[:max_bytes]
-    dest.write_bytes(data)
-    return len(data), dt
+    n = 0
+    with sess.get(url, headers=headers, timeout=timeout_s, stream=True) as r:
+        r.raise_for_status()
+        with open(dest, "wb") as f:
+            for chunk in r.iter_content(chunk_size=65536):
+                if not chunk:
+                    continue
+                if max_bytes > 0 and n + len(chunk) > max_bytes:
+                    chunk = chunk[: max_bytes - n]
+                f.write(chunk)
+                n += len(chunk)
+                if max_bytes > 0 and n >= max_bytes:
+                    break
+    return n, time.perf_counter() - t0
+
+
+class TaskTracker:
+    """Counts in-flight work items; wait_zero returns when drained or stopped."""
+
+    def __init__(self) -> None:
+        self._n = 0
+        self._cv = threading.Condition()
+
+    def add(self) -> None:
+        with self._cv:
+            self._n += 1
+
+    def done(self) -> None:
+        with self._cv:
+            self._n -= 1
+            self._cv.notify_all()
+
+    @property
+    def pending(self) -> int:
+        with self._cv:
+            return self._n
+
+    def wait_zero(self, stop: threading.Event, poll_s: float = 0.5) -> None:
+        with self._cv:
+            while self._n > 0 and not stop.is_set():
+                self._cv.wait(poll_s)
+
+
+class PipelineContext:
+    """Shared mutable state for the concurrent harvest pipeline."""
+
+    def __init__(
+        self,
+        *,
+        args: argparse.Namespace,
+        artist_rows: list[dict[str, Any]],
+        track_rows: list[dict[str, Any]],
+        covered_keys: set[str],
+        blocklist: ZeroLeakageBlocklist,
+        target_track_keys: set[str],
+        target_artist_keys: set[str],
+        artist_track_keys: dict[str, set[str]],
+        packer: PreviewShardPacker | None,
+        stats: HarvesterStats,
+        work_dir: Path,
+        resolve_only: bool,
+    ) -> None:
+        self.args = args
+        self.artist_rows = artist_rows
+        self.track_rows = track_rows
+        self.covered_keys = covered_keys
+        self.blocklist = blocklist
+        self.target_track_keys = target_track_keys
+        self.target_artist_keys = target_artist_keys
+        self.artist_track_keys = artist_track_keys
+        self.packer = packer
+        self.stats = stats
+        self.resolve_only = resolve_only
+        self.stop = threading.Event()
+        self.producers_done = threading.Event()
+        self.cap_hit = False
+        self.seen_keys: set[str] = set()
+        self.accepted_artists: set[str] = set()
+        self.seen_lock = threading.Lock()
+        self.stats_lock = threading.Lock()
+        self.task_q: queue.Queue = queue.Queue(maxsize=args.task_queue_max)
+        self.dl_q: queue.Queue = queue.Queue(maxsize=args.download_queue_max)
+        self.miss_q: queue.Queue = queue.Queue(maxsize=args.miss_queue_max)
+        self.task_tracker = TaskTracker()
+        self.dl_tracker = TaskTracker()
+        self.miss_tracker = TaskTracker()
+        self.tmp_dir = work_dir / "dl_tmp"
+        self.tmp_dir.mkdir(parents=True, exist_ok=True)
+        self.deezer_bucket = TokenBucket(args.deezer_req_per_s, args.deezer_bucket_capacity)
+        self.dz_counters = SharedCounters()
+        self.it_counters = SharedCounters()
+        # injectable seams for tests (no network / no ffprobe in unit tests)
+        self.download_fn: Callable = _session_download_to_file
+        self.probe_fn: Callable = probe_audio_duration
+
+
+def _offer(ctx: PipelineContext, q: queue.Queue, tracker: TaskTracker, item: Any) -> bool:
+    """Bounded put that aborts cleanly on stop; keeps the tracker balanced."""
+    tracker.add()
+    enqueued = False
+    try:
+        while not ctx.stop.is_set():
+            try:
+                q.put(item, timeout=0.5)
+                enqueued = True
+                break
+            except queue.Full:
+                continue
+    finally:
+        if not enqueued:
+            tracker.done()
+    return enqueued
+
+
+def accept_candidate(ctx: PipelineContext, cand: dict[str, Any], *, want_key: str | None = None) -> bool:
+    """Filter (zero-leakage fail-closed + covered + target), dedup atomically, enqueue.
+
+    Returns True when the candidate was accepted (enqueued for download, or
+    counted in resolve-only mode). Thread-safe: called from all resolver workers.
+    """
+    stats = ctx.stats
+    with ctx.stats_lock:
+        stats.resolved_candidates += 1
+    key0 = candidate_norm_key(cand)
+    na0 = key0.split("||", 1)[0] if key0 else ""
+    if want_key is not None:
+        accept_keys: set[str] | None = {want_key}
+        accept_artists: set[str] | None = None
+    else:
+        per_artist = ctx.artist_track_keys.get(na0)
+        if per_artist:
+            accept_keys = set(per_artist) | ctx.target_track_keys
+            accept_artists = None
+        else:
+            accept_keys = ctx.target_track_keys
+            accept_artists = ctx.target_artist_keys
+    ok, reason = filter_candidate(
+        cand,
+        covered_keys=ctx.covered_keys,
+        blocklist=ctx.blocklist,
+        accept_keys=accept_keys,
+        accept_artists=accept_artists,
+        seen_keys=None,
+    )
+    if not ok:
+        with ctx.stats_lock:
+            if reason == "already_covered":
+                stats.tracks_skip_covered += 1
+            elif reason.startswith("blocked:"):
+                stats.tracks_skip_blocked += 1
+            elif reason == "not_a_target":
+                stats.tracks_skip_not_target += 1
+        return False
+    key = reason
+    with ctx.seen_lock:
+        if key in ctx.seen_keys:
+            with ctx.stats_lock:
+                stats.tracks_skip_duplicate += 1
+            return False
+        ctx.seen_keys.add(key)
+        ctx.accepted_artists.add(key.split("||", 1)[0])
+    na, nt = key.split("||", 1)
+    cand = dict(cand)
+    cand["norm_artist"] = na
+    cand["norm_title"] = nt
+    src_id = cand.get("deezer_track_id") or cand.get("itunes_track_id") or cand.get("bandcamp_track_id") or key
+    cand["candidate_id"] = f"{cand['source']}:{src_id}"
+    if ctx.resolve_only:
+        with ctx.stats_lock:
+            stats.tracks_ok += 1
+            if ctx.args.max_tracks and stats.tracks_ok >= ctx.args.max_tracks:
+                ctx.stop.set()
+        return True
+    return _offer(ctx, ctx.dl_q, ctx.dl_tracker, cand)
+
+
+def deezer_resolver_worker(ctx: PipelineContext, wid: int) -> None:
+    """Stage 1: resolve artist/track tasks against Deezer behind the global bucket."""
+    args = ctx.args
+    client = SessionJsonClient(token_bucket=ctx.deezer_bucket, counters=ctx.dz_counters)
+    while not ctx.stop.is_set():
+        try:
+            task = ctx.task_q.get(timeout=0.5)
+        except queue.Empty:
+            if ctx.producers_done.is_set():
+                return
+            continue
+        try:
+            kind, row, want_key = task
+            if kind == "artist":
+                name = str(row.get("artist") or row.get("norm_artist") or "")
+                if not name:
+                    continue
+                cands = _deezer_artist_candidates(
+                    client, name, str(row.get("deezer_artist_id") or ""), args.max_albums_per_artist
+                )
+            else:
+                artist = str(row.get("artist") or row.get("norm_artist") or "")
+                title = str(row.get("title") or row.get("norm_title") or "")
+                if not artist or not title:
+                    continue
+                cands = _deezer_track_candidates(client, artist, title)
+            accepted = 0
+            for c in cands:
+                if ctx.stop.is_set():
+                    break
+                if accept_candidate(ctx, c, want_key=want_key):
+                    accepted += 1
+            if accepted == 0 and not ctx.stop.is_set():
+                # deezer miss -> itunes fallback queue (non-blocking; never stalls stage 1)
+                ctx.miss_tracker.add()
+                try:
+                    ctx.miss_q.put_nowait(task)
+                except queue.Full:
+                    ctx.miss_tracker.done()
+                    with ctx.stats_lock:
+                        ctx.stats.itunes_miss_dropped += 1
+        except ApiError:
+            with ctx.stats_lock:
+                ctx.stats.deezer_errors += 1
+        except Exception as exc:  # noqa: BLE001
+            with ctx.stats_lock:
+                ctx.stats.deezer_errors += 1
+            print(f"[dz-worker {wid}] error: {exc}"[:200], flush=True)
+        finally:
+            ctx.task_q.task_done()
+            ctx.task_tracker.done()
+
+
+def itunes_fallback_worker(ctx: PipelineContext) -> None:
+    """Stage 2: single decoupled worker resolving deezer misses via iTunes.
+
+    Its 3.1 s/call pacing runs on its own thread and never blocks the deezer
+    resolver pool or the CDN downloader pool.
+    """
+    args = ctx.args
+    client = SessionJsonClient(min_interval_s=args.itunes_interval_s, counters=ctx.it_counters)
+    while not ctx.stop.is_set():
+        try:
+            task = ctx.miss_q.get(timeout=0.5)
+        except queue.Empty:
+            if ctx.producers_done.is_set():
+                return
+            continue
+        try:
+            kind, row, want_key = task
+            if kind == "artist":
+                name = str(row.get("artist") or row.get("norm_artist") or "")
+                cands = _itunes_artist_candidates(client, name, args.itunes_limit, args.itunes_country) if name else []
+            else:
+                artist = str(row.get("artist") or row.get("norm_artist") or "")
+                title = str(row.get("title") or row.get("norm_title") or "")
+                cands = _itunes_track_candidates(client, artist, title, args.itunes_country) if artist and title else []
+            with ctx.stats_lock:
+                ctx.stats.itunes_misses += 1
+            for c in cands:
+                if ctx.stop.is_set():
+                    break
+                accept_candidate(ctx, c, want_key=want_key)
+        except Exception as exc:  # noqa: BLE001
+            print(f"[itunes-worker] error: {exc}"[:200], flush=True)
+        finally:
+            ctx.miss_q.task_done()
+            ctx.miss_tracker.done()
+
+
+def download_worker(ctx: PipelineContext, wid: int) -> None:
+    """Stage 3: download accepted previews (keep-alive), verify, pack into shards."""
+    args = ctx.args
+    stats = ctx.stats
+    assert ctx.packer is not None
+    sess = _new_http_session()
+    while not ctx.stop.is_set():
+        try:
+            cand = ctx.dl_q.get(timeout=0.5)
+        except queue.Empty:
+            if ctx.producers_done.is_set():
+                return
+            continue
+        dest: Path | None = None
+        try:
+            arc = preview_arcname(cand)
+            dest = ctx.tmp_dir / f"w{wid}_{arc}"
+            is_bc = cand.get("source") == "bandcamp_preview"
+            nbytes, dt = ctx.download_fn(
+                sess,
+                str(cand["preview_url"]),
+                dest,
+                timeout_s=60.0,
+                max_bytes=args.bandcamp_max_bytes if is_bc else 0,
+            )
+            with ctx.stats_lock:
+                stats.dl_files += 1
+                stats.dl_bytes += nbytes
+                stats.dl_seconds += dt
+            probe = ctx.probe_fn(dest)
+            dur = float(probe.get("duration_s") or 0.0)
+            if is_bc:
+                # bandcamp streams are full tracks served as mp3-128; we keep a bounded
+                # prefix. ffprobe reports the FULL duration from the xing header even on
+                # truncated files, so derive the prefix duration from bytes instead.
+                duration_ok = bool(probe.get("ok")) and nbytes >= 10_000 and (probe.get("codec") or "mp3") == "mp3"
+                dur = round(nbytes * 8 / 128_000, 1)
+            else:
+                duration_ok = bool(probe.get("ok")) and (PREVIEW_MIN_DURATION_S <= dur <= PREVIEW_MAX_DURATION_S)
+            if not duration_ok:
+                with ctx.stats_lock:
+                    stats.tracks_skip_bad_duration += 1
+                dest.unlink(missing_ok=True)
+                continue
+            md5h, sha, _fsize = md5_and_sha256_file(dest)
+            audio_meta = {
+                "arcname": arc,
+                "bytes": nbytes,
+                "md5": md5h,
+                "sha256": sha,
+                "duration_s": round(dur, 3),
+                "codec": probe.get("codec") or "",
+                "samplerate": probe.get("samplerate") or 0,
+                "channels": probe.get("channels") or 0,
+                "preserve_codec": True,
+            }
+            if is_bc:
+                audio_meta["full_track_duration_s"] = round(float(cand.get("duration_s") or 0.0), 3)
+                audio_meta["prefix_bytes_capped"] = bool(args.bandcamp_max_bytes > 0)
+            if ctx.stop.is_set():
+                dest.unlink(missing_ok=True)
+                continue
+            packed = ctx.packer.add_track(dest, cand, audio_meta)
+            dest.unlink(missing_ok=True)
+            if packed:
+                with ctx.stats_lock:
+                    src = cand.get("source", "")
+                    if src == "deezer_preview":
+                        stats.tracks_ok_deezer += 1
+                    elif src == "itunes_preview":
+                        stats.tracks_ok_itunes += 1
+                    elif src == "bandcamp_preview":
+                        stats.tracks_ok_bandcamp += 1
+                    if args.max_tracks and stats.tracks_ok >= args.max_tracks:
+                        ctx.stop.set()
+        except DailyUploadCapReached:
+            ctx.cap_hit = True
+            ctx.stop.set()
+            if dest is not None:
+                dest.unlink(missing_ok=True)
+        except Exception as exc:  # noqa: BLE001
+            with ctx.stats_lock:
+                stats.tracks_err += 1
+            print(f"[dl] error {cand.get('candidate_id')}: {exc}"[:200], flush=True)
+            if dest is not None:
+                dest.unlink(missing_ok=True)
+        finally:
+            ctx.dl_q.task_done()
+            ctx.dl_tracker.done()
+
+
+def _run_bandcamp_tail(ctx: PipelineContext) -> None:
+    """Optional pass 3: bandcamp public-page fallback for deezer+itunes-missed artists."""
+    args = ctx.args
+    stats = ctx.stats
+    bc = BandcampClient(min_interval_s=args.bandcamp_interval_s)
+    consecutive_challenges = 0
+    with ctx.seen_lock:
+        accepted = set(ctx.accepted_artists)
+    tail_artists = [r for r in ctx.artist_rows if str(r.get("norm_artist") or "") not in accepted]
+    print(f"[bandcamp] tail enabled: {len(tail_artists):,} artists missed by deezer+itunes passes", flush=True)
+    for k, arow in enumerate(tail_artists):
+        if ctx.stop.is_set():
+            break
+        if consecutive_challenges >= args.bandcamp_max_consecutive_challenges:
+            print("[bandcamp] consecutive challenge limit reached; disabling tail cleanly (no bypass attempted)", flush=True)
+            break
+        name = str(arow.get("artist") or arow.get("norm_artist") or "")
+        if not name:
+            continue
+        with ctx.stats_lock:
+            stats.bandcamp_artists_tried += 1
+        streams, bst = bandcamp_artist_streams(
+            bc, name,
+            max_albums=args.bandcamp_max_albums,
+            max_tracks=args.bandcamp_max_tracks_per_artist,
+        )
+        if bst.get("challenge"):
+            consecutive_challenges += 1
+            with ctx.stats_lock:
+                stats.bandcamp_challenges += 1
+        else:
+            consecutive_challenges = 0
+        if streams:
+            with ctx.stats_lock:
+                stats.bandcamp_artists_hit += 1
+                stats.bandcamp_streams += len(streams)
+        for c in streams:
+            if ctx.stop.is_set():
+                break
+            accept_candidate(ctx, c)
+        if (k + 1) % 10 == 0:
+            print(f"[bandcamp] {k + 1:,}/{len(tail_artists):,} tried, hit={stats.bandcamp_artists_hit:,}, "
+                  f"streams={stats.bandcamp_streams:,}, challenges={stats.bandcamp_challenges}", flush=True)
+    print(f"[bandcamp] tail done: tried={stats.bandcamp_artists_tried:,} hit={stats.bandcamp_artists_hit:,} "
+          f"streams={stats.bandcamp_streams:,} 429={bc.n_429} 403={bc.n_403} challenges={bc.n_challenges}", flush=True)
+
+
+def producer(ctx: PipelineContext) -> None:
+    """Dispatch passes 1-3 into the pipeline and wait for each stage to drain."""
+    args = ctx.args
+    # pass 1: artist-first batch resolution via the deezer pool
+    for arow in ctx.artist_rows:
+        if ctx.stop.is_set():
+            return
+        if not _offer(ctx, ctx.task_q, ctx.task_tracker, ("artist", arow, None)):
+            return
+    ctx.task_tracker.wait_zero(ctx.stop)
+    ctx.miss_tracker.wait_zero(ctx.stop)
+    ctx.dl_tracker.wait_zero(ctx.stop)
+    if ctx.stop.is_set():
+        return
+    # pass 2: per-track fallback for track targets not covered by pass 1
+    with ctx.seen_lock:
+        seen_snapshot = set(ctx.seen_keys)
+    for trow in ctx.track_rows:
+        if ctx.stop.is_set():
+            return
+        key = str(trow.get("target_key") or "")
+        if not key or key in seen_snapshot:
+            continue
+        if not _offer(ctx, ctx.task_q, ctx.task_tracker, ("track", trow, key)):
+            return
+    ctx.task_tracker.wait_zero(ctx.stop)
+    ctx.miss_tracker.wait_zero(ctx.stop)
+    ctx.dl_tracker.wait_zero(ctx.stop)
+    if ctx.stop.is_set():
+        return
+    # pass 3 (optional): bandcamp fallback tail for deezer+itunes-missed artists
+    if args.enable_bandcamp_tail:
+        _run_bandcamp_tail(ctx)
+        ctx.dl_tracker.wait_zero(ctx.stop)
+    ctx.producers_done.set()
+
+
+def run_pipeline(ctx: PipelineContext) -> None:
+    """Start producer + worker threads; block until the pipeline drains or stops."""
+    threads: list[threading.Thread] = [threading.Thread(target=producer, args=(ctx,), daemon=True, name="producer")]
+    for w in range(max(1, ctx.args.deezer_workers)):
+        threads.append(threading.Thread(target=deezer_resolver_worker, args=(ctx, w), daemon=True, name=f"dz{w}"))
+    threads.append(threading.Thread(target=itunes_fallback_worker, args=(ctx,), daemon=True, name="itunes"))
+    if not ctx.resolve_only:
+        for w in range(max(1, ctx.args.download_workers)):
+            threads.append(threading.Thread(target=download_worker, args=(ctx, w), daemon=True, name=f"dl{w}"))
+    for th in threads:
+        th.start()
+    try:
+        threads[0].join()
+    finally:
+        ctx.stop.set()
+        ctx.producers_done.set()
+        for th in threads[1:]:
+            th.join(timeout=120.0)
 
 
 # ---------------------------------------------------------------------------
@@ -1249,7 +1828,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--max-upload-gb", type=float, default=DEFAULT_MAX_UPLOAD_GB_24H, help="24h safety ceiling; 0 = unlimited")
     p.add_argument("--max-tracks", type=int, default=0, help="0 = unlimited")
     p.add_argument("--max-artists", type=int, default=0, help="0 = unlimited artist targets")
-    p.add_argument("--deezer-interval-s", type=float, default=0.15, help="min seconds between Deezer API calls (50 req/5s limit)")
+    p.add_argument("--deezer-workers", type=int, default=20, help="concurrent deezer resolver pool workers")
+    p.add_argument("--deezer-req-per-s", type=float, default=8.0, help="global deezer api token bucket rate (deezer limit 50 req/5s)")
+    p.add_argument("--deezer-bucket-capacity", type=float, default=16.0, help="token bucket burst capacity")
+    p.add_argument("--download-workers", type=int, default=28, help="concurrent cdn preview downloader workers")
+    p.add_argument("--download-queue-max", type=int, default=500, help="bounded resolved-url queue (preview urls expire in ~15-30m)")
+    p.add_argument("--task-queue-max", type=int, default=256, help="bounded artist/track task queue")
+    p.add_argument("--miss-queue-max", type=int, default=20000, help="bounded deezer-miss queue for the itunes fallback worker")
     p.add_argument("--itunes-interval-s", type=float, default=3.1, help="min seconds between iTunes API calls (~20 req/min limit)")
     p.add_argument("--max-albums-per-artist", type=int, default=10)
     p.add_argument("--itunes-limit", type=int, default=200)
@@ -1315,11 +1900,7 @@ def main(argv: list[str] | None = None) -> int:
         artist_track_keys.setdefault(str(r["norm_artist"]), set()).add(str(r["target_key"]))
 
     stats = HarvesterStats()
-    deezer = PoliteApiClient(min_interval_s=args.deezer_interval_s)
-    itunes = PoliteApiClient(min_interval_s=args.itunes_interval_s)
-
     packer: PreviewShardPacker | None = None
-    drive = None
     if not args.resolve_only:
         token, provider = _load_drive_access_token(token_file=args.drive_token_file, sa_file=args.drive_sa_file)
         drive = DriveV3Client(provider, chunk_bytes=DEFAULT_UPLOAD_CHUNK_BYTES)
@@ -1338,226 +1919,62 @@ def main(argv: list[str] | None = None) -> int:
         added = packer.sync_resume_from_drive()
         print(f"[harvest] resume sync: {added:,} completed ids merged from Drive sidecars", flush=True)
 
-    stop = threading.Event()
+    ctx = PipelineContext(
+        args=args,
+        artist_rows=artist_rows,
+        track_rows=track_rows,
+        covered_keys=covered_keys,
+        blocklist=blocklist,
+        target_track_keys=target_track_keys,
+        target_artist_keys=target_artist_keys,
+        artist_track_keys=artist_track_keys,
+        packer=packer,
+        stats=stats,
+        work_dir=work_dir,
+        resolve_only=args.resolve_only,
+    )
+    print(
+        f"[harvest] pipeline: deezer_workers={args.deezer_workers} deezer_req_per_s={args.deezer_req_per_s} "
+        f"download_workers={args.download_workers} dl_queue_max={args.download_queue_max} "
+        f"itunes_fallback=1x{args.itunes_interval_s}s resolve_only={args.resolve_only}",
+        flush=True,
+    )
 
     def _heartbeat() -> None:
-        while not stop.wait(args.heartbeat_sec):
+        while not ctx.stop.wait(args.heartbeat_sec):
             el = time.perf_counter() - t0
             rate = stats.tracks_ok / el if el > 0 else 0.0
+            dzr, dz4, dzq = ctx.dz_counters.snapshot()
+            itr, it4, _itq = ctx.it_counters.snapshot()
             print(
-                f"[heartbeat] {el:.0f}s ok={stats.tracks_ok:,} resolved={stats.resolved_candidates:,} "
+                f"[heartbeat] {el:.0f}s ok={stats.tracks_ok:,} (dz={stats.tracks_ok_deezer:,} it={stats.tracks_ok_itunes:,} bc={stats.tracks_ok_bandcamp:,}) "
+                f"resolved={stats.resolved_candidates:,} dl={stats.dl_files:,} "
                 f"skip_covered={stats.tracks_skip_covered:,} skip_blocked={stats.tracks_skip_blocked:,} "
-                f"err={stats.tracks_err:,} up={stats.bytes_uploaded / (1024**3):.2f} GiB "
-                f"shards={stats.shards_uploaded} rate={rate:.2f} tracks/s "
-                f"dz_req={deezer.n_requests} (429={deezer.n_429}) it_req={itunes.n_requests} (429={itunes.n_429})",
+                f"skip_dup={stats.tracks_skip_duplicate:,} skip_baddir={stats.tracks_skip_bad_duration:,} "
+                f"err={stats.tracks_err:,} q_task={ctx.task_q.qsize()} q_dl={ctx.dl_q.qsize()} q_miss={ctx.miss_q.qsize()} "
+                f"up={stats.bytes_uploaded / (1024**3):.2f} GiB shards={stats.shards_uploaded} rate={rate:.2f} tracks/s "
+                f"dz_req={dzr} (429={dz4} quota={dzq}) it_req={itr} (429={it4})",
                 flush=True,
             )
 
-    hb = threading.Thread(target=_heartbeat, daemon=True)
+    hb = threading.Thread(target=_heartbeat, daemon=True, name="heartbeat")
     hb.start()
 
-    seen_keys: set[str] = set()
-    accepted_artists: set[str] = set()
-    n_downloaded = 0
-    dl_bytes = 0
-    dl_seconds = 0.0
-    tmp_dir = work_dir / "dl_tmp"
-    tmp_dir.mkdir(parents=True, exist_ok=True)
-
-    def _handle_candidate(cand: dict[str, Any], *, want_key: str | None = None) -> bool:
-        """Filter, download immediately, verify, pack. Returns True when packed (or counted in resolve-only)."""
-        nonlocal n_downloaded, dl_bytes, dl_seconds
-        stats.resolved_candidates += 1
-        key0 = candidate_norm_key(cand)
-        na0 = key0.split("||", 1)[0] if key0 else ""
-        if want_key is not None:
-            accept_keys: set[str] | None = {want_key}
-            accept_artists: set[str] | None = None
-        else:
-            per_artist = artist_track_keys.get(na0)
-            if per_artist:
-                # artist has explicit track targets: accept exactly those keys (plus global track targets)
-                accept_keys = set(per_artist) | target_track_keys
-                accept_artists = None
-            else:
-                accept_keys = target_track_keys
-                accept_artists = target_artist_keys
-        ok, reason = filter_candidate(
-            cand,
-            covered_keys=covered_keys,
-            blocklist=blocklist,
-            accept_keys=accept_keys,
-            accept_artists=accept_artists,
-            seen_keys=seen_keys,
-        )
-        if not ok:
-            if reason == "already_covered":
-                stats.tracks_skip_covered += 1
-            elif reason.startswith("blocked:"):
-                stats.tracks_skip_blocked += 1
-            elif reason == "not_a_target":
-                stats.tracks_skip_not_target += 1
-            elif reason == "duplicate":
-                stats.tracks_skip_duplicate += 1
-            return False
-        key = reason
-        seen_keys.add(key)
-        accepted_artists.add(key.split("||", 1)[0])
-        na, nt = key.split("||", 1)
-        cand = dict(cand)
-        cand["norm_artist"] = na
-        cand["norm_title"] = nt
-        src_id = cand.get("deezer_track_id") or cand.get("itunes_track_id") or cand.get("bandcamp_track_id") or key
-        cand["candidate_id"] = f"{cand['source']}:{src_id}"
-        if args.resolve_only:
-            stats.tracks_ok += 1
-            return True
-        # download immediately (preview URLs expire quickly)
-        arc = preview_arcname(cand)
-        dest = tmp_dir / arc
-        is_bc = cand.get("source") == "bandcamp_preview"
-        try:
-            nbytes, dt = download_preview_to_file(
-                str(cand["preview_url"]), dest,
-                max_bytes=args.bandcamp_max_bytes if is_bc else 0,
-            )
-        except Exception as exc:  # noqa: BLE001
-            stats.tracks_err += 1
-            print(f"[dl] error {arc}: {exc}"[:200], flush=True)
-            return False
-        n_downloaded += 1
-        dl_bytes += nbytes
-        dl_seconds += dt
-        probe = probe_audio_duration(dest)
-        dur = float(probe.get("duration_s") or 0.0)
-        if is_bc:
-            # bandcamp streams are full tracks served as mp3-128; we keep a bounded
-            # prefix. ffprobe reports the FULL duration from the xing header even on
-            # truncated files, so derive the prefix duration from bytes instead and
-            # only require a decodable mp3 stream.
-            duration_ok = bool(probe.get("ok")) and nbytes >= 10_000 and (probe.get("codec") or "mp3") == "mp3"
-            dur = round(nbytes * 8 / 128_000, 1)  # nominal 128 kbps prefix duration
-        else:
-            duration_ok = bool(probe.get("ok")) and (PREVIEW_MIN_DURATION_S <= dur <= PREVIEW_MAX_DURATION_S)
-        if not duration_ok:
-            stats.tracks_skip_bad_duration += 1
-            dest.unlink(missing_ok=True)
-            return False
-        md5h, sha, _fsize = md5_and_sha256_file(dest)
-        audio_meta = {
-            "arcname": arc,
-            "bytes": nbytes,
-            "md5": md5h,
-            "sha256": sha,
-            "duration_s": round(dur, 3),
-            "codec": probe.get("codec") or "",
-            "samplerate": probe.get("samplerate") or 0,
-            "channels": probe.get("channels") or 0,
-            "preserve_codec": True,
-        }
-        if is_bc:
-            audio_meta["full_track_duration_s"] = round(float(cand.get("duration_s") or 0.0), 3)
-            audio_meta["prefix_bytes_capped"] = bool(args.bandcamp_max_bytes > 0)
-        assert packer is not None
-        packed = packer.add_track(dest, cand, audio_meta)
-        dest.unlink(missing_ok=True)
-        if packed and args.max_tracks and stats.tracks_ok >= args.max_tracks:
-            stop.set()
-        return packed
-
     try:
-        # ---- pass 1: artist-first batch resolution ----
-        for i, arow in enumerate(artist_rows):
-            if stop.is_set():
-                break
-            name = str(arow.get("artist") or arow.get("norm_artist") or "")
-            if not name:
-                continue
-            cands = resolve_artist_batch(
-                name,
-                deezer=deezer,
-                itunes=itunes,
-                deezer_artist_id_hint=str(arow.get("deezer_artist_id") or ""),
-                max_albums=args.max_albums_per_artist,
-                itunes_limit=args.itunes_limit,
-                itunes_country=args.itunes_country,
-            )
-            for c in cands:
-                if stop.is_set():
-                    break
-                _handle_candidate(c)
-            if (i + 1) % 25 == 0:
-                el = time.perf_counter() - t0
-                print(f"[artist] {i + 1:,}/{len(artist_rows):,} artists resolved, ok={stats.tracks_ok:,}, {el:.0f}s", flush=True)
-
-        # ---- pass 2: per-track fallback for track targets not covered by artist passes ----
-        for j, trow in enumerate(track_rows):
-            if stop.is_set():
-                break
-            key = str(trow.get("target_key") or "")
-            if key in seen_keys:
-                continue
-            artist = str(trow.get("artist") or trow.get("norm_artist") or "")
-            title = str(trow.get("title") or trow.get("norm_title") or "")
-            if not artist or not title:
-                continue
-            cands = resolve_track_pair(artist, title, deezer=deezer, itunes=itunes, itunes_country=args.itunes_country)
-            for c in cands:
-                if stop.is_set():
-                    break
-                _handle_candidate(c, want_key=key)
-            if (j + 1) % 250 == 0:
-                print(f"[track] {j + 1:,}/{len(track_rows):,} track targets resolved, ok={stats.tracks_ok:,}", flush=True)
-
-        # ---- pass 3 (optional): bandcamp fallback tail for deezer+itunes-missed artists ----
-        if args.enable_bandcamp_tail and not stop.is_set():
-            bc = BandcampClient(min_interval_s=args.bandcamp_interval_s)
-            consecutive_challenges = 0
-            tail_artists = [r for r in artist_rows if str(r.get("norm_artist") or "") not in accepted_artists]
-            print(f"[bandcamp] tail enabled: {len(tail_artists):,} artists missed by deezer+itunes passes", flush=True)
-            for k, arow in enumerate(tail_artists):
-                if stop.is_set():
-                    break
-                if consecutive_challenges >= args.bandcamp_max_consecutive_challenges:
-                    print("[bandcamp] consecutive challenge limit reached; disabling tail cleanly (no bypass attempted)", flush=True)
-                    break
-                name = str(arow.get("artist") or arow.get("norm_artist") or "")
-                if not name:
-                    continue
-                stats.bandcamp_artists_tried += 1
-                streams, bst = bandcamp_artist_streams(
-                    bc, name,
-                    max_albums=args.bandcamp_max_albums,
-                    max_tracks=args.bandcamp_max_tracks_per_artist,
-                )
-                if bst.get("challenge"):
-                    consecutive_challenges += 1
-                    stats.bandcamp_challenges += 1
-                else:
-                    consecutive_challenges = 0
-                if streams:
-                    stats.bandcamp_artists_hit += 1
-                    stats.bandcamp_streams += len(streams)
-                for c in streams:
-                    if stop.is_set():
-                        break
-                    _handle_candidate(c)
-                if (k + 1) % 10 == 0:
-                    print(f"[bandcamp] {k + 1:,}/{len(tail_artists):,} tried, hit={stats.bandcamp_artists_hit:,}, "
-                          f"streams={stats.bandcamp_streams:,}, challenges={stats.bandcamp_challenges}", flush=True)
-            print(f"[bandcamp] tail done: tried={stats.bandcamp_artists_tried:,} hit={stats.bandcamp_artists_hit:,} "
-                  f"streams={stats.bandcamp_streams:,} 429={bc.n_429} 403={bc.n_403} challenges={bc.n_challenges}", flush=True)
-    except DailyUploadCapReached as exc:
-        print(f"[harvest] upload cap reached, stopping cleanly: {exc}", flush=True)
+        run_pipeline(ctx)
     finally:
-        stop.set()
         if packer is not None:
             try:
                 packer.flush_shard(wait=True)
             finally:
                 packer.close()
 
+    if ctx.cap_hit:
+        print("[harvest] upload cap reached, stopping cleanly", flush=True)
+
     el = time.perf_counter() - t0
+    dzr, dz4, dzq = ctx.dz_counters.snapshot()
+    itr, it4, _itq = ctx.it_counters.snapshot()
     summary = {
         "schema_version": SCHEMA_VERSION,
         "mode": "resolve_only" if args.resolve_only else "harvest",
@@ -1566,6 +1983,9 @@ def main(argv: list[str] | None = None) -> int:
         "track_targets": len(track_rows),
         "resolved_candidates": stats.resolved_candidates,
         "tracks_ok": stats.tracks_ok,
+        "tracks_ok_deezer": stats.tracks_ok_deezer,
+        "tracks_ok_itunes": stats.tracks_ok_itunes,
+        "tracks_ok_bandcamp": stats.tracks_ok_bandcamp,
         "skip_covered": stats.tracks_skip_covered,
         "skip_blocked": stats.tracks_skip_blocked,
         "skip_not_target": stats.tracks_skip_not_target,
@@ -1573,19 +1993,31 @@ def main(argv: list[str] | None = None) -> int:
         "skip_bad_duration": stats.tracks_skip_bad_duration,
         "skip_resume": stats.tracks_skip_resume,
         "errors": stats.tracks_err,
+        "deezer_errors": stats.deezer_errors,
+        "itunes_misses": stats.itunes_misses,
+        "itunes_miss_dropped": stats.itunes_miss_dropped,
         "shards_uploaded": stats.shards_uploaded,
         "bytes_packed": stats.bytes_packed,
         "bytes_uploaded": stats.bytes_uploaded,
-        "downloaded_files": n_downloaded,
-        "download_mb": round(dl_bytes / 1e6, 2),
-        "download_seconds": round(dl_seconds, 2),
-        "download_mbps": round(dl_bytes / 1e6 / dl_seconds, 2) if dl_seconds > 0 else 0.0,
-        "avg_kb_per_track": round(dl_bytes / 1024 / n_downloaded, 1) if n_downloaded else 0.0,
+        "downloaded_files": stats.dl_files,
+        "download_mb": round(stats.dl_bytes / 1e6, 2),
+        "download_seconds": round(stats.dl_seconds, 2),
+        "download_mbps": round(stats.dl_bytes / 1e6 / stats.dl_seconds, 2) if stats.dl_seconds > 0 else 0.0,
+        "avg_kb_per_track": round(stats.dl_bytes / 1024 / stats.dl_files, 1) if stats.dl_files else 0.0,
         "tracks_per_sec": round(stats.tracks_ok / el, 3) if el > 0 else 0.0,
-        "deezer_requests": deezer.n_requests,
-        "deezer_429": deezer.n_429,
-        "itunes_requests": itunes.n_requests,
-        "itunes_429": itunes.n_429,
+        "deezer_requests": dzr,
+        "deezer_429": dz4,
+        "deezer_quota_errors": dzq,
+        "itunes_requests": itr,
+        "itunes_429": it4,
+        "cap_hit": bool(ctx.cap_hit),
+        "pipeline": {
+            "deezer_workers": args.deezer_workers,
+            "deezer_req_per_s": args.deezer_req_per_s,
+            "download_workers": args.download_workers,
+            "download_queue_max": args.download_queue_max,
+            "itunes_interval_s": args.itunes_interval_s,
+        },
         "bandcamp_enabled": bool(args.enable_bandcamp_tail),
         "bandcamp_artists_tried": stats.bandcamp_artists_tried,
         "bandcamp_artists_hit": stats.bandcamp_artists_hit,

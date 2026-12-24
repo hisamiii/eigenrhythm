@@ -637,3 +637,228 @@ def test_real_data_phase1_coverage_smoke_readonly() -> None:
     assert ph["n_track_rows"] == 160_229
     assert ph["n_artist_target_rows"] == 65_619
     assert len(ph["covered_keys"]) > 90_000
+
+
+# ---------------------------------------------------------------------------
+# concurrent pipeline: token bucket, client backoff, dedup atomicity, e2e
+# ---------------------------------------------------------------------------
+
+
+def test_token_bucket_burst_then_rate() -> None:
+    import time as _time
+
+    tb = H.TokenBucket(rate_per_s=50.0, capacity=2.0)
+    t0 = _time.monotonic()
+    assert tb.acquire() is True
+    assert tb.acquire() is True  # burst up to capacity is instant
+    assert _time.monotonic() - t0 < 0.5
+    t1 = _time.monotonic()
+    for _ in range(10):
+        assert tb.acquire() is True
+    dt = _time.monotonic() - t1
+    assert 0.1 <= dt <= 3.0  # 10 tokens at 50/s ~= 0.2s (with scheduling slack)
+
+
+def test_token_bucket_timeout_fails_closed() -> None:
+    import time as _time
+
+    tb = H.TokenBucket(rate_per_s=1.0, capacity=1.0)
+    assert tb.acquire() is True
+    t0 = _time.monotonic()
+    assert tb.acquire(timeout_s=0.05) is False
+    assert _time.monotonic() - t0 < 1.0
+
+
+class _FakeResp:
+    def __init__(self, status: int, doc: object) -> None:
+        self.status_code = status
+        self._doc = doc
+
+    def json(self) -> object:
+        if isinstance(self._doc, Exception):
+            raise self._doc
+        return self._doc
+
+
+class _FakeSession:
+    def __init__(self, responses: list) -> None:
+        self._responses = list(responses)
+        self.calls = 0
+
+    def get(self, url: str, headers: object = None, timeout: object = None, stream: bool = False) -> _FakeResp:
+        self.calls += 1
+        return self._responses.pop(0)
+
+
+def test_session_client_quota_backoff_then_success(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(H.time, "sleep", lambda s: None)
+    sess = _FakeSession([
+        _FakeResp(200, {"error": {"code": 4, "message": "Quota limit exceeded"}}),
+        _FakeResp(200, {"error": {"code": 4}}),
+        _FakeResp(200, {"data": [{"id": 1}]}),
+    ])
+    c = H.SessionJsonClient(session=sess, max_retries=5)
+    doc = c.get_json("https://x/y")
+    assert doc == {"data": [{"id": 1}]}
+    assert c.n_quota == 2 and c.n_requests == 3 and c.n_429 == 0
+
+
+def test_session_client_429_exhaustion_raises_api_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(H.time, "sleep", lambda s: None)
+    sess = _FakeSession([_FakeResp(429, None), _FakeResp(429, None)])
+    c = H.SessionJsonClient(session=sess, max_retries=2)
+    with pytest.raises(H.ApiError):
+        c.get_json("https://x/y")
+    assert c.n_429 == 2 and c.n_requests == 2
+
+
+def test_session_client_hard_4xx_fails_closed_without_retry(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(H.time, "sleep", lambda s: None)
+    sess = _FakeSession([_FakeResp(403, {"error": {"code": 999}})])
+    c = H.SessionJsonClient(session=sess, max_retries=5)
+    with pytest.raises(H.ApiError):
+        c.get_json("https://x/y")
+    assert sess.calls == 1  # non-quota 4xx fails closed without retries
+
+
+def _make_ctx(tmp_path: Path, *extra_args: str, resolve_only: bool = True) -> H.PipelineContext:
+    argv = ["--targets", str(tmp_path / "t.zst"), *extra_args]
+    if resolve_only:
+        argv.append("--resolve-only")
+    args = H.parse_args(argv)
+    return H.PipelineContext(
+        args=args,
+        artist_rows=[],
+        track_rows=[],
+        covered_keys=set(),
+        blocklist=ZeroLeakageBlocklist(),
+        target_track_keys=set(),
+        target_artist_keys=set(),
+        artist_track_keys={},
+        packer=None,
+        stats=H.HarvesterStats(),
+        work_dir=tmp_path,
+        resolve_only=resolve_only,
+    )
+
+
+def test_accept_candidate_dedup_atomic_under_concurrency(tmp_path: Path) -> None:
+    import threading as _th
+
+    ctx = _make_ctx(tmp_path)
+    ctx.target_artist_keys.add("new artist")
+    cand = {
+        "source": "deezer_preview",
+        "artist": "New Artist",
+        "title": "New Song",
+        "preview_url": "https://x/p.mp3",
+        "deezer_track_id": "1",
+    }
+    results: list[bool] = []
+    lock = _th.Lock()
+
+    def worker() -> None:
+        ok = H.accept_candidate(ctx, dict(cand))
+        with lock:
+            results.append(ok)
+
+    threads = [_th.Thread(target=worker) for _ in range(16)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert sum(1 for r in results if r) == 1
+    assert ctx.stats.tracks_ok == 1
+    assert ctx.stats.tracks_skip_duplicate == 15
+
+
+def test_offer_bounded_queue_aborts_on_stop(tmp_path: Path) -> None:
+    import time as _time
+
+    ctx = _make_ctx(tmp_path, "--download-queue-max", "1", resolve_only=False)
+    ctx.dl_q.put({"x": 1})  # fill the bounded queue
+    ctx.stop.set()
+    t0 = _time.monotonic()
+    assert H._offer(ctx, ctx.dl_q, ctx.dl_tracker, {"y": 2}) is False
+    assert _time.monotonic() - t0 < 2.0
+    assert ctx.dl_tracker.pending == 0  # tracker stays balanced
+
+
+def test_pipeline_end_to_end_with_fakes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    drive = _FakeDrive()
+    stats = H.HarvesterStats()
+    work = tmp_path / "work"
+    packer = H.PreviewShardPacker(
+        work, drive, "folder", shard_index=0, target_shard_bytes=1 << 20,
+        min_free_disk_gib=0.0, stats=stats, upload_workers=1,
+    )
+    args = H.parse_args([
+        "--targets", "x", "--deezer-workers", "4", "--download-workers", "4",
+        "--download-queue-max", "8", "--task-queue-max", "8", "--miss-queue-max", "8",
+    ])
+    artist_rows = [
+        {"record_type": "artist_target", "artist": "Alpha", "norm_artist": "alpha", "deezer_artist_id": "1"},
+        {"record_type": "artist_target", "artist": "Beta", "norm_artist": "beta", "deezer_artist_id": "2"},
+        {"record_type": "artist_target", "artist": "Gamma", "norm_artist": "gamma", "deezer_artist_id": "3"},
+    ]
+    ctx = H.PipelineContext(
+        args=args,
+        artist_rows=artist_rows,
+        track_rows=[],
+        covered_keys=set(),
+        blocklist=ZeroLeakageBlocklist(),
+        target_track_keys=set(),
+        target_artist_keys={"alpha", "beta", "gamma"},
+        artist_track_keys={},
+        packer=packer,
+        stats=stats,
+        work_dir=work,
+        resolve_only=False,
+    )
+
+    def fake_dz_artist(client: object, name: str, hint: str, max_albums: int) -> list[dict]:
+        n = {"Alpha": 2, "Beta": 0, "Gamma": 1}[name]
+        return [
+            {
+                "source": "deezer_preview", "artist": name, "title": f"Song {i}",
+                "preview_url": f"https://x/{name}{i}.mp3", "deezer_track_id": f"{name}{i}",
+                "duration_s": 30.0,
+            }
+            for i in range(n)
+        ]
+
+    def fake_it_artist(client: object, name: str, limit: int, country: str) -> list[dict]:
+        return [
+            {
+                "source": "itunes_preview", "artist": name, "title": f"It Song {i}",
+                "preview_url": f"https://x/it{name}{i}.m4a", "itunes_track_id": f"it{name}{i}",
+                "duration_s": 30.0,
+            }
+            for i in range(2)
+        ]
+
+    monkeypatch.setattr(H, "_deezer_artist_candidates", fake_dz_artist)
+    monkeypatch.setattr(H, "_itunes_artist_candidates", fake_it_artist)
+
+    def fake_download(sess: object, url: str, dest: Path, *, timeout_s: float = 60.0, max_bytes: int = 0) -> tuple[int, float]:
+        dest.write_bytes(b"\xab" * 2048)
+        return 2048, 0.001
+
+    ctx.download_fn = fake_download
+    ctx.probe_fn = lambda path: {"ok": True, "duration_s": 30.0, "codec": "mp3", "samplerate": 44100, "channels": 2}
+
+    H.run_pipeline(ctx)
+    packer.flush_shard(wait=True)
+    packer.close()
+
+    # alpha 2 (deezer) + beta 0 deezer -> itunes fallback 2 + gamma 1 (deezer) = 5 tracks
+    assert stats.tracks_ok == 5
+    assert stats.tracks_ok_deezer == 3
+    assert stats.tracks_ok_itunes == 2
+    assert stats.itunes_misses == 1
+    assert stats.tracks_err == 0
+    names = sorted(drive.files)
+    assert any(n.endswith(".tar") for n in names)
+    assert any(n.endswith(".tar.json") for n in names)
+    resume = json.loads((work / "resume_state_0000.json").read_text())
+    assert len(resume["completed_candidate_ids"]) == 5
