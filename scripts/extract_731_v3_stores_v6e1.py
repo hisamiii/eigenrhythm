@@ -942,6 +942,40 @@ def build_v3_init_ckpt(
     return encoder, ws_info or {}
 
 
+def load_v3_init_ckpt(
+    ckpt_path: str | Path,
+    *,
+    expected_sha256: str | None = None,
+) -> tuple[EncoderV3ChunkAggNet, str, dict[str, Any]]:
+    """Strictly load a prebuilt `v3_init_from_622b.pt` (or `stage2_encoder_best.pt`) checkpoint.
+
+    Fails closed if the file is missing, SHA-256 mismatches `expected_sha256`, or
+    `encoder_cfg` / `encoder_state` is missing or incompatible.
+    """
+    p = Path(ckpt_path)
+    if not p.is_file():
+        raise FileNotFoundError(f"FAIL-CLOSED: --init-encoder-ckpt not found: {p}")
+    actual_sha = sha256_file(p).strip().lower()
+    if expected_sha256 is not None and str(expected_sha256).strip():
+        exp = str(expected_sha256).strip().lower()
+        if len(exp) != 64 or any(c not in "0123456789abcdef" for c in exp):
+            raise ValueError(f"FAIL-CLOSED: invalid expected_v3_init_sha256={expected_sha256!r}")
+        if actual_sha != exp:
+            raise ValueError(
+                f"FAIL-CLOSED: --init-encoder-ckpt sha256 mismatch ({actual_sha} != {exp}) for {p}"
+            )
+    payload = torch.load(p, map_location="cpu", weights_only=False)
+    if not isinstance(payload, dict) or "encoder_cfg" not in payload or "encoder_state" not in payload:
+        raise ValueError(
+            f"FAIL-CLOSED: --init-encoder-ckpt {p} must contain 'encoder_cfg' and 'encoder_state'"
+        )
+    enc_cfg = EncoderV3Config.from_dict(dict(payload["encoder_cfg"]))
+    enc_cfg.grad_checkpoint = False
+    encoder = EncoderV3ChunkAggNet(enc_cfg).eval()
+    encoder.load_state_dict(payload["encoder_state"], strict=True)
+    return encoder, actual_sha, payload
+
+
 def run_extraction(args: argparse.Namespace) -> dict[str, Any]:
     t0 = time.monotonic()
     out_root = Path(args.out_dir)
@@ -950,15 +984,37 @@ def run_extraction(args: argparse.Namespace) -> dict[str, Any]:
     win_dir.mkdir(parents=True, exist_ok=True)
     asp_dir.mkdir(parents=True, exist_ok=True)
 
-    v3_init_path = out_root / "v3_init_from_622b.pt"
-    encoder, ws_info = build_v3_init_ckpt(
-        Path(args.ckpt_622b),
-        v3_init_path,
-        preset=args.preset,
-        pool_cf_temperature=args.pool_cf_temperature,
-        seed=args.seed,
-    )
-    print(f"[extract_731] saved {v3_init_path} ws_info={ws_info}", flush=True)
+    init_encoder_ckpt_raw = str(getattr(args, "init_encoder_ckpt", "") or "").strip()
+    expected_v3_sha_raw = str(getattr(args, "expected_v3_init_sha256", "") or "").strip() or None
+    svd_seed_info: dict[str, Any] | None = None
+    if init_encoder_ckpt_raw:
+        v3_init_path = Path(init_encoder_ckpt_raw).resolve()
+        encoder, v3_init_sha256, ckpt_payload = load_v3_init_ckpt(
+            v3_init_path,
+            expected_sha256=expected_v3_sha_raw,
+        )
+        ws_info = dict(ckpt_payload.get("warmstart_info") or {})
+        svd_seed_info = ckpt_payload.get("svd_seed_info") if isinstance(ckpt_payload.get("svd_seed_info"), dict) else None
+        print(
+            f"[extract_731] loaded --init-encoder-ckpt {v3_init_path} sha256={v3_init_sha256} "
+            f"has_svd_seed={bool(svd_seed_info and svd_seed_info.get('fitted_aspects'))}",
+            flush=True,
+        )
+    else:
+        v3_init_path = out_root / "v3_init_from_622b.pt"
+        encoder, ws_info = build_v3_init_ckpt(
+            Path(args.ckpt_622b),
+            v3_init_path,
+            preset=args.preset,
+            pool_cf_temperature=args.pool_cf_temperature,
+            seed=args.seed,
+        )
+        v3_init_sha256 = sha256_file(v3_init_path).strip().lower()
+        if expected_v3_sha_raw is not None and v3_init_sha256 != expected_v3_sha_raw.lower():
+            raise ValueError(
+                f"FAIL-CLOSED: built v3_init sha256 mismatch ({v3_init_sha256} != {expected_v3_sha_raw.lower()})"
+            )
+        print(f"[extract_731] saved {v3_init_path} sha256={v3_init_sha256} ws_info={ws_info}", flush=True)
 
     # Step-0 unit-norm fidelity gate: verify v_taste_direct preserves #622b cf_emb[:256] (cos >= 0.995)
     step0_td_cos = 1.0
@@ -1034,10 +1090,28 @@ def run_extraction(args: argparse.Namespace) -> dict[str, Any]:
             mm.flush()
         assert np.isfinite(asp_mm[unique_ids]).all()
         assert np.isfinite(wf_mm[:]).all()
+        aspect_store_meta = {
+            "schema_version": "eigenrhythm_v3_aspect_store_v1",
+            "index_mode": "synthetic_smoke",
+            "v3_init_ckpt": str(v3_init_path),
+            "v3_init_sha256": v3_init_sha256,
+            "n_aspects_rows": int(n_catalog),
+            "n_catalog": int(n_catalog),
+            "n_slots": int(n_mega),
+            "n_aspects": int(encoder.cfg.n_aspects),
+            "d_aspect": int(encoder.cfg.d_aspect),
+            "n_arc_tokens": int(encoder.cfg.n_arc_tokens),
+            "dynamics_dim": int(encoder.cfg.dynamics_dim),
+            "aspect_seed_layout": str(encoder.cfg.aspect_seed_layout),
+            "teacher_vocal_lyric_dim": int(encoder.cfg.teacher_vocal_lyric_dim),
+            "has_svd_seed": bool(isinstance(svd_seed_info, dict) and bool(svd_seed_info.get("fitted_aspects"))),
+        }
+        (asp_dir / "store_meta.json").write_text(json.dumps(aspect_store_meta, indent=2), encoding="utf-8")
         return {
             "status": "synthetic_smoke_ok",
             "n_mega": n_mega,
             "v3_init_ckpt": str(v3_init_path),
+            "v3_init_sha256": v3_init_sha256,
             "win_dir": str(win_dir),
             "asp_dir": str(asp_dir),
             "elapsed_s": round(time.monotonic() - t0, 2),
@@ -1465,6 +1539,23 @@ def run_extraction(args: argparse.Namespace) -> dict[str, Any]:
         "footprint": footprint,
     }
     (win_dir / "window_store_meta.json").write_text(json.dumps(window_store_meta, indent=2), encoding="utf-8")
+    aspect_store_meta = {
+        "schema_version": "eigenrhythm_v3_aspect_store_v1",
+        "index_mode": index_mode,
+        "v3_init_ckpt": str(v3_init_path),
+        "v3_init_sha256": v3_init_sha256,
+        "n_aspects_rows": int(n_aspects_rows),
+        "n_catalog": int(n_catalog),
+        "n_slots": int(n_slots),
+        "n_aspects": int(encoder.cfg.n_aspects),
+        "d_aspect": int(encoder.cfg.d_aspect),
+        "n_arc_tokens": int(encoder.cfg.n_arc_tokens),
+        "dynamics_dim": int(encoder.cfg.dynamics_dim),
+        "aspect_seed_layout": str(encoder.cfg.aspect_seed_layout),
+        "teacher_vocal_lyric_dim": int(encoder.cfg.teacher_vocal_lyric_dim),
+        "has_svd_seed": bool(isinstance(svd_seed_info, dict) and bool(svd_seed_info.get("fitted_aspects"))),
+    }
+    (asp_dir / "store_meta.json").write_text(json.dumps(aspect_store_meta, indent=2), encoding="utf-8")
     if lake_tracks:
         (out_root / "lake_stems.json").write_text(
             json.dumps({"n_tracks": len(lake_tracks), "stems": [str(t["stem"]) for t in lake_tracks]}, indent=2),
@@ -1479,7 +1570,7 @@ def run_extraction(args: argparse.Namespace) -> dict[str, Any]:
         "index_mode": index_mode,
         "window_storage_mode": window_storage_mode,
         "v3_init_ckpt": str(v3_init_path),
-        "v3_init_sha256": sha256_file(v3_init_path),
+        "v3_init_sha256": v3_init_sha256,
         "win_dir": str(win_dir),
         "asp_dir": str(asp_dir),
         "n_catalog": n_catalog,
@@ -1508,6 +1599,18 @@ def run_extraction(args: argparse.Namespace) -> dict[str, Any]:
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Extract #731 V3 aspects + compact windows on V6E1 TPU")
     ap.add_argument("--ckpt-622b", type=str, default="encoder_622b_best.pt")
+    ap.add_argument(
+        "--init-encoder-ckpt",
+        type=str,
+        default="",
+        help="Prebuilt v3_init_from_622b.pt (with SVD seed projections) or stage2_encoder_best.pt to load strictly instead of rebuilding from --ckpt-622b",
+    )
+    ap.add_argument(
+        "--expected-v3-init-sha256",
+        type=str,
+        default="",
+        help="Optional fail-closed SHA-256 check on --init-encoder-ckpt (or built v3_init)",
+    )
     ap.add_argument("--catalog-manifest", type=str, default="embeddings_622b/manifest.json")
     ap.add_argument("--mega-shard-dir", type=str, default="wave0_mega_shards")
     ap.add_argument("--out-dir", type=str, default="v3_stores")
