@@ -533,7 +533,7 @@ def main() -> int:
     print(f"[bundle] v3_init={V3_INIT} sha256={v3_init_sha}", flush=True)
 
     payload = torch.load(V3_INIT, map_location="cpu", weights_only=False)
-    enc_cfg = EncoderV3Config(**payload["encoder_cfg"])
+    enc_cfg = EncoderV3Config.from_dict(payload["encoder_cfg"])
     encoder = EncoderV3ChunkAggNet(enc_cfg).eval()
     encoder.load_state_dict(payload["encoder_state"], strict=True)
     dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")

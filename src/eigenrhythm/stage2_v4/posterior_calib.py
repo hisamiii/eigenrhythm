@@ -90,6 +90,7 @@ def solve_bilevel_ridge_with_posterior(
     cfg: BiLevelRidgeConfig | None = None,
     prec_mat: np.ndarray | None = None,
     bg_gram: np.ndarray | None = None,
+    allow_mask: np.ndarray | None = None,
     user_neg_items: list[tuple[np.ndarray, np.ndarray]] | None = None,
     user_recs: list[np.ndarray] | None = None,
     user_true_lengths: Sequence[float] | np.ndarray | None = None,
@@ -113,13 +114,22 @@ def solve_bilevel_ridge_with_posterior(
       - `eff_df`: `(U,)` float32 effective degrees of freedom `tr(A_u^{-1} X_u^T W_u X_u)`
     """
     rcfg = cfg or BiLevelRidgeConfig()
-    E = _assert_finite(np.asarray(emb, dtype=np.float32), "emb")
+    E_raw = np.asarray(emb, dtype=np.float32)
     arts = np.asarray(track_artist_id, dtype=np.int64)
-    if E.ndim != 2:
-        raise ValueError(f"FAIL-CLOSED: expected 2D emb, got {E.shape}")
-    N, D = E.shape
+    if E_raw.ndim != 2:
+        raise ValueError(f"FAIL-CLOSED: expected 2D emb, got {E_raw.shape}")
+    N, D = E_raw.shape
     if len(arts) != N:
         raise ValueError(f"FAIL-CLOSED: track_artist_id len ({len(arts)}) != N ({N})")
+    am: np.ndarray | None = None
+    if allow_mask is not None:
+        am = np.asarray(allow_mask, dtype=bool)
+        if am.shape != (N,) or int(am.sum()) < 1:
+            raise ValueError(f"FAIL-CLOSED: invalid allow_mask shape={am.shape} active={int(am.sum())} for N={N}")
+        _assert_finite(E_raw[am], "emb[allow_mask]")
+    else:
+        _assert_finite(E_raw, "emb")
+    E = E_raw
     U = len(user_items)
     if len(cand_indices_per_user) != U:
         raise ValueError("FAIL-CLOSED: cand_indices_per_user length != U")
@@ -146,11 +156,12 @@ def solve_bilevel_ridge_with_posterior(
         }
 
     E64 = E.astype(np.float64)
-    cat_mean = E64.mean(axis=0)
+    E_bg = E64[am] if am is not None else E64
+    cat_mean = E_bg.mean(axis=0)
     if bg_gram is not None:
         G_all = _assert_finite(np.asarray(bg_gram, dtype=np.float64), "bg_gram")
     else:
-        G_all = (E64.T @ E64) / float(max(N, 1))
+        G_all = (E_bg.T @ E_bg) / float(max(E_bg.shape[0], 1))
     G_all = 0.5 * (G_all + G_all.T)
     I_d = np.eye(D, dtype=np.float64)
     P_eb = _damp_precision_matrix(prec_mat, rcfg.eb_prec_power).astype(np.float64) if prec_mat is not None else None
@@ -186,7 +197,7 @@ def solve_bilevel_ridge_with_posterior(
         else:
             P_reg = I_d
 
-        Xp = E64[idxs]  # (L, D)
+        Xp = _assert_finite(E64[idxs], f"emb[user_items[{ui}]]")  # (L, D)
         Xw_pos = Xp * np.sqrt(wr)[:, None]
         data_prec = Xw_pos.T @ Xw_pos + (float(rcfg.bg) * L_eff) * G_all
         A = data_prec + lam_eff * P_reg
@@ -249,7 +260,7 @@ def solve_bilevel_ridge_with_posterior(
         noise_var[ui] = np.float32(max(sig2_u, 1e-4))
 
         if k_act > 0:
-            Xc = E64[cands]  # (k_act, D)
+            Xc = _assert_finite(E64[cands], f"emb[cands[{ui}]]")  # (k_act, D)
             sc_u = Xc @ w_u
             Z_cand = scipy.linalg.solve_triangular(L_post, Xc.T, lower=True, check_finite=False)
             ev_u = np.maximum(np.sum(Z_cand * Z_cand, axis=0), 1e-8)
@@ -283,6 +294,7 @@ def solve_multiaspect_bilevel_ridge(
     cfg: BiLevelRidgeConfig | None = None,
     precs: Mapping[str, np.ndarray] | None = None,
     bg_grams: Mapping[str, np.ndarray] | None = None,
+    allow_mask: np.ndarray | None = None,
     precision_weighted: bool = True,
 ) -> dict[str, Any]:
     """Combine multiple un-normalized Bi-Level Ridge aspects preserving natural SNR weighting.
@@ -313,6 +325,7 @@ def solve_multiaspect_bilevel_ridge(
             cfg=rcfg,
             prec_mat=(precs or {}).get(name),
             bg_gram=(bg_grams or {}).get(name),
+            allow_mask=allow_mask,
         )
         per_aspect[name] = res
         g = float(aw[name])

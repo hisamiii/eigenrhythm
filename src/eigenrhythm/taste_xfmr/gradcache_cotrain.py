@@ -1769,8 +1769,6 @@ def can_cache_frozen_prefix(
         return False, 0, "loop_upper_repeats>1"
     if bool(getattr(raw_enc, "use_block_attnres", False)):
         return False, 0, "use_block_attnres=True"
-    if bool(getattr(raw_enc.cfg, "use_esc", False)):
-        return False, 0, "use_esc=True"
     if float(getattr(raw_enc, "drop_ratio", 0.0)) > 0.0:
         return False, 0, "drop_ratio>0"
     if _has_module_hooks(raw_enc.stem) or _has_module_hooks(raw_enc.early_layers):
@@ -1798,7 +1796,7 @@ def estimate_frozen_prefix_cache_gib(
     """Exact VRAM/RAM size (GiB) of contiguous `(U_static, n_frozen, seq_len, d_model)` prefix cache."""
     raw_enc = getattr(audio_encoder, "_orig_mod", audio_encoder)
     n_early = len(getattr(raw_enc, "early_layers", ()))
-    n_frozen = n_early + max(0, int(start_idx))
+    n_frozen = n_early + max(0, int(start_idx)) + (1 if bool(getattr(raw_enc.cfg, "use_esc", False)) else 0)
     d_model = int(getattr(raw_enc.cfg, "d_model", 768))
     elem_b = 2.0 if use_bf16 else 4.0
     return (float(int(u_static)) * float(n_frozen) * float(int(seq_len)) * float(d_model) * elem_b) / float(1024 ** 3)

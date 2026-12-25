@@ -129,7 +129,7 @@ class EncoderV3Config:
     preview_crop_windows: int = 2
 
     # Optional static-masked offline teacher projection dims (all default disabled via teacher_mask=0)
-    teacher_vocal_lyric_dim: int = 1280  # Whisper-large-v3 (1280) / Qwen3-ASR-1.7B encoder-only hidden states
+    teacher_vocal_lyric_dim: int = 2048  # Qwen3-ASR-1.7B audio_tower output_dim=2048 (legacy 1280 compat via from_dict)
     teacher_mulan_dim: int = 512
     teacher_stem_dim: int = 512  # BS-RoFormer 3 stems (vocal, accomp, rhythm) x 512
     teacher_n_stems: int = 3
@@ -329,6 +329,9 @@ class EncoderV3Config:
         # Backward compatibility: checkpoints saved before aspect_seed_layout used legacy_v1 seed_dims
         if "aspect_seed_layout" not in d:
             d["aspect_seed_layout"] = "legacy_v1"
+        # Backward compatibility: legacy pre-2048 checkpoints that omitted teacher_vocal_lyric_dim used 1280
+        if "teacher_vocal_lyric_dim" not in d:
+            d["teacher_vocal_lyric_dim"] = 1280
         if "tap_layers" in d:
             d["tap_layers"] = tuple(int(x) for x in d["tap_layers"])
         if d.get("diff_lambda_bounds") is not None:

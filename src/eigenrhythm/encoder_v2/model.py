@@ -2222,13 +2222,12 @@ class EncoderV2Base(nn.Module):
     ) -> torch.Tensor:
         """Run deterministic frozen prefix (`stem + early_layers + layers[:start_idx]`).
 
-        Returns a contiguous `(B, n_frozen, T_seq, D)` tensor so GradCache Pass 3 can run only
-        the unfrozen suffix `layers[start_idx:] + readout + cf_branch` without recomputing
-        frozen blocks (exact mathematical parity when `eval()` and `drop_ratio == 0.0`).
+        Returns a contiguous `(B, n_frozen, T_seq, D)` tensor when `use_esc=False`, or
+        `(B, 1 + n_frozen, T_seq, D)` with `x_0_norm` packed at slice `0` when `use_esc=True`,
+        so GradCache Pass 3 and `#852` `ref_622b` prefix-sharing run only the unfrozen suffix
+        `layers[start_idx:] + readout + cf_branch` with exact mathematical parity.
         """
         c = self.cfg
-        if bool(c.use_esc):
-            raise ValueError("forward_features_from_prefix does not support use_esc=True")
         s_idx = int(start_idx)
         if s_idx <= 0 or s_idx > len(self.layers):
             raise ValueError(f"start_idx must be in [1, {len(self.layers)}], got {s_idx}")
@@ -2236,10 +2235,9 @@ class EncoderV2Base(nn.Module):
             raise ValueError("forward_frozen_prefix does not support loop_upper_repeats > 1")
         if bool(self.use_block_attnres):
             raise ValueError("forward_frozen_prefix does not support use_block_attnres=True")
-        if bool(c.use_esc):
-            raise ValueError("forward_frozen_prefix does not support use_esc=True (stem x_0_norm must be threaded)")
 
         h = self.stem(feats)
+        x_0_norm = _parameter_free_rmsnorm(h) if bool(c.use_esc) else None
         _B, T_seq, _D = h.shape
         if T_seq <= self.rope_cos.shape[2]:
             if (not c.rope_fp32) and h.dtype == torch.bfloat16 and not torch.onnx.is_in_onnx_export():
@@ -2263,8 +2261,14 @@ class EncoderV2Base(nn.Module):
             sin_upper = sin_upper.to(dtype=h.dtype)
 
         for li in range(s_idx):
-            h = self.layers[li](h, cos_upper, sin_upper, pos_ids=None)
+            blk = self.layers[li]
+            if (x_0_norm is not None) and bool(getattr(blk, "use_esc", False)):
+                h = blk(h, cos_upper, sin_upper, pos_ids=None, x_0_norm=x_0_norm)
+            else:
+                h = blk(h, cos_upper, sin_upper, pos_ids=None)
             layer_outs.append(h)
+        if x_0_norm is not None:
+            return torch.stack([x_0_norm, *layer_outs], dim=1).contiguous()
         return torch.stack(layer_outs, dim=1).contiguous()
 
     def forward_features_from_prefix(
@@ -2275,21 +2279,44 @@ class EncoderV2Base(nn.Module):
         start_idx: int,
         return_teacher: bool = False,
         include_cf: bool = True,
+        x_0_norm: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
         """Finish acoustic trunk + optional CF branch from cached `forward_frozen_prefix` states."""
         c = self.cfg
-        if bool(c.use_esc):
-            raise ValueError("forward_features_from_prefix does not support use_esc=True")
         s_idx = int(start_idx)
-        n_frozen = int(frozen_prefix_outs.shape[1])
+        n_slices = int(frozen_prefix_outs.shape[1])
         expected_frozen = len(self.early_layers) + s_idx
-        if n_frozen != expected_frozen:
-            raise ValueError(
-                f"frozen_prefix_outs has {n_frozen} layers, expected {expected_frozen} "
-                f"(early={len(self.early_layers)} + start_idx={s_idx})"
-            )
-        T_seq = int(frozen_prefix_outs.shape[2])
-        h = frozen_prefix_outs[:, -1]
+        if bool(c.use_esc):
+            if x_0_norm is None:
+                if n_slices != expected_frozen + 1:
+                    raise ValueError(
+                        f"FAIL-CLOSED: forward_features_from_prefix with use_esc=True requires x_0_norm "
+                        f"(expected {expected_frozen + 1} packed slices [x_0_norm, layers...] or explicit x_0_norm, "
+                        f"got {n_slices} slices)"
+                    )
+                x_0_norm = frozen_prefix_outs[:, 0]
+                prefix_layers = frozen_prefix_outs[:, 1:]
+            else:
+                if n_slices == expected_frozen + 1:
+                    prefix_layers = frozen_prefix_outs[:, 1:]
+                elif n_slices == expected_frozen:
+                    prefix_layers = frozen_prefix_outs
+                else:
+                    raise ValueError(
+                        f"frozen_prefix_outs has {n_slices} slices, expected {expected_frozen} "
+                        f"(or {expected_frozen + 1} with packed x_0_norm)"
+                    )
+        else:
+            if n_slices != expected_frozen:
+                raise ValueError(
+                    f"frozen_prefix_outs has {n_slices} layers, expected {expected_frozen} "
+                    f"(early={len(self.early_layers)} + start_idx={s_idx})"
+                )
+            prefix_layers = frozen_prefix_outs
+
+        n_frozen = int(prefix_layers.shape[1])
+        T_seq = int(prefix_layers.shape[2])
+        h = prefix_layers[:, -1]
         if T_seq <= self.rope_cos.shape[2]:
             if (not c.rope_fp32) and h.dtype == torch.bfloat16 and not torch.onnx.is_in_onnx_export():
                 cos, sin = self.rope_cos_bf16, self.rope_sin_bf16
@@ -2305,7 +2332,7 @@ class EncoderV2Base(nn.Module):
             cos_upper = cos_upper.to(dtype=h.dtype)
             sin_upper = sin_upper.to(dtype=h.dtype)
 
-        layer_outs: list[torch.Tensor] = [frozen_prefix_outs[:, i] for i in range(n_frozen)]
+        layer_outs: list[torch.Tensor] = [prefix_layers[:, i] for i in range(n_frozen)]
         use_ckpt = (
             self.grad_checkpoint
             and self.training
@@ -2320,10 +2347,17 @@ class EncoderV2Base(nn.Module):
                 self._stage2_unfrozen_blocks == 0
                 or li in self._stage2_unfrozen_block_indices
             )
+            use_blk_esc = (x_0_norm is not None) and bool(getattr(blk, "use_esc", False))
             if use_ckpt and can_ckpt and (li % ckpt_every == 0):
-                h = _grad_checkpoint(blk, h, cos_upper, sin_upper, use_reentrant=False)
+                if use_blk_esc:
+                    h = _grad_checkpoint(blk, h, cos_upper, sin_upper, None, None, x_0_norm, use_reentrant=False)
+                else:
+                    h = _grad_checkpoint(blk, h, cos_upper, sin_upper, use_reentrant=False)
             else:
-                h = blk(h, cos_upper, sin_upper, pos_ids=None)
+                if use_blk_esc:
+                    h = blk(h, cos_upper, sin_upper, pos_ids=None, x_0_norm=x_0_norm)
+                else:
+                    h = blk(h, cos_upper, sin_upper, pos_ids=None)
             layer_outs.append(h)
 
         out, stacked, last_hidden = self._finish_acoustic_trunk_from_layers(

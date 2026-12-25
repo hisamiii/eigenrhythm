@@ -38,7 +38,7 @@ if str(_REPO_ROOT / "scripts") not in sys.path:
 from eigenrhythm.v4.rms_norm import DEFAULT_RMS_TARGET_DBFS, rms_normalize_tanh
 
 DEFAULT_AUT_MODEL_ID = "Qwen/Qwen3-ASR-1.7B"
-DEFAULT_TEACHER_DIM = 1280
+DEFAULT_TEACHER_DIM = 2048
 QWEN3_ASR_17B_AUDIO_OUTPUT_DIM = 2048
 DEFAULT_P_VOCAL_LOW = 0.20
 DEFAULT_P_VOCAL_HIGH = 0.70
@@ -309,6 +309,9 @@ def extract_aut_vocal_teachers(
         pending_weights.clear()
 
     seen_ids: set[int] = set()
+    # P0-3 guard: apply rms_normalize_tanh strictly ONCE (never both here AND inside encoder_fn).
+    enc_handles_rms = bool(getattr(encoder_fn, "handles_rms_norm", False))
+    apply_loop_rms = (rms_norm_dbfs is not None) and (not enc_handles_rms)
     for iid, wav in audio_items:
         idx = int(iid)
         if not (0 <= idx < n_items):
@@ -332,7 +335,7 @@ def extract_aut_vocal_teachers(
         pending_ids.append(idx)
         wav_for_enc = (
             rms_normalize_tanh(wav_f, target_dbfs=float(rms_norm_dbfs))
-            if rms_norm_dbfs is not None
+            if apply_loop_rms
             else wav_f
         )
         pending_wavs.append(wav_for_enc)
@@ -351,6 +354,15 @@ def extract_aut_vocal_teachers(
         raise RuntimeError("FAIL-CLOSED: non-finite value detected in stored vocal_teacher_weight.npy")
 
     active_w = np.asarray(wgt_mm[msk_mm[:]], dtype=np.float32)
+    eff_rms_dbfs = (
+        float(rms_norm_dbfs)
+        if rms_norm_dbfs is not None
+        else (
+            float(getattr(encoder_fn, "rms_norm_dbfs"))
+            if getattr(encoder_fn, "rms_norm_dbfs", None) is not None
+            else None
+        )
+    )
     summary = {
         "status": "completed",
         "model_id": model_id,
@@ -361,7 +373,7 @@ def extract_aut_vocal_teachers(
         "n_gated_skip": int(n_gated_skip),
         "p_vocal_low": float(p_vocal_low),
         "p_vocal_high": float(p_vocal_high),
-        "rms_norm_dbfs": float(rms_norm_dbfs) if rms_norm_dbfs is not None else None,
+        "rms_norm_dbfs": eff_rms_dbfs,
         "active_weight_mean": float(active_w.mean()) if active_w.size else 0.0,
         "active_weight_min": float(active_w.min()) if active_w.size else 0.0,
         "active_weight_max": float(active_w.max()) if active_w.size else 0.0,
@@ -543,6 +555,8 @@ def _build_qwen3_aut_encoder_fn(
         return arr
 
     _encode.inferred_output_dim = inferred_dim  # type: ignore[attr-defined]
+    _encode.handles_rms_norm = rms_norm_dbfs is not None  # type: ignore[attr-defined]
+    _encode.rms_norm_dbfs = float(rms_norm_dbfs) if rms_norm_dbfs is not None else None  # type: ignore[attr-defined]
     return _encode
 
 
@@ -625,10 +639,14 @@ def run_cli(
 
     max_decode_s = float(args.max_decode_s) if float(args.max_decode_s) > 0.0 else None
     eff_vad = vad_fn if vad_fn is not None else _build_vad_fn(args.vad_backend, sr=int(args.src_sr))
-    eff_enc = (
-        encoder_fn
-        if encoder_fn is not None
-        else _build_qwen3_aut_encoder_fn(
+    stream = iter_lake_tar_audio(
+        tracks,
+        local_tar_root=Path(args.local_tar_root) if args.local_tar_root is not None else None,
+        max_decode_s=max_decode_s,
+    )
+    if encoder_fn is None:
+        # Single-pass RMS normalization happens strictly inside _encode on 16 kHz mono right before processor().
+        eff_enc = _build_qwen3_aut_encoder_fn(
             args.model_id,
             args.device,
             src_sr=int(args.src_sr),
@@ -637,19 +655,26 @@ def run_cli(
             expected_dim=int(args.teacher_dim),
             rms_norm_dbfs=args.rms_norm_dbfs,
         )
-    )
+        return extract_aut_vocal_teachers(
+            stream,
+            n_items=n_items,
+            out_dir=Path(args.out_dir),
+            vad_fn=eff_vad,
+            encoder_fn=eff_enc,
+            teacher_dim=int(args.teacher_dim),
+            p_vocal_low=float(args.p_vocal_low),
+            p_vocal_high=float(args.p_vocal_high),
+            batch_size=int(args.batch_size),
+            model_id=str(args.model_id),
+            item_stems=stems,
+        )
 
-    stream = iter_lake_tar_audio(
-        tracks,
-        local_tar_root=Path(args.local_tar_root) if args.local_tar_root is not None else None,
-        max_decode_s=max_decode_s,
-    )
     return extract_aut_vocal_teachers(
         stream,
         n_items=n_items,
         out_dir=Path(args.out_dir),
         vad_fn=eff_vad,
-        encoder_fn=eff_enc,
+        encoder_fn=encoder_fn,
         teacher_dim=int(args.teacher_dim),
         p_vocal_low=float(args.p_vocal_low),
         p_vocal_high=float(args.p_vocal_high),

@@ -32,6 +32,7 @@ import torch.nn.functional as F
 
 from eigenrhythm.bench.eval_p6b import rank_subset_tiebreak
 from eigenrhythm.bench.fast_eval import fast_rank_subset, fast_rank_subset_artist_capped
+from eigenrhythm.device import is_tpu_or_xla_device
 
 # Graded engagement tier IDs (`sticky > exploratory > unplayed > OAD > skip`).
 # `unplayed` is Positive-Unlabeled (never acts as a Plackett-Luce winner).
@@ -107,9 +108,14 @@ class V4SDPODRPOConfig:
             raise ValueError(f"drpo_gain_mode must be 'linear' or 'exp2', got {self.drpo_gain_mode!r}")
 
 
+def _should_check_finite(tensor: torch.Tensor, *, enabled: bool) -> bool:
+    """True only on eager non-XLA/non-TPU execution (prevents PyTorch/XLA host syncs)."""
+    return bool(enabled) and (not torch.compiler.is_compiling()) and (not is_tpu_or_xla_device(tensor.device))
+
+
 def _check_finite_eager(tensor: torch.Tensor, name: str, *, enabled: bool) -> None:
-    """Fail closed on NaN/Inf in eager mode; zero-overhead no-op during dynamo/XLA tracing."""
-    if not enabled or torch.compiler.is_compiling():
+    """Fail closed on NaN/Inf in eager CPU/CUDA mode; zero-overhead no-op on XLA/TPU/compile."""
+    if not _should_check_finite(tensor, enabled=enabled):
         return
     if not bool(torch.isfinite(tensor).all()):
         raise ValueError(f"{name} contains non-finite values (NaN or Inf)")
@@ -232,10 +238,10 @@ def compute_reverse_kl_anchor(
         raise ValueError(f"Expected 2D matching shapes for policy/ref logits, got {tuple(p.shape)} vs {tuple(r.shape)}")
     B, K = p.shape
     vm = _normalize_valid_mask((B, K), valid_mask, p.device)
-    if strict_finite_check and not torch.compiler.is_compiling():
-        if not bool(torch.isfinite(p[vm]).all()):
+    if _should_check_finite(p, enabled=strict_finite_check):
+        if not bool(torch.isfinite(torch.where(vm, p, torch.zeros_like(p))).all()):
             raise ValueError("policy_logits contains non-finite values on valid slots")
-        if not bool(torch.isfinite(r[vm]).all()):
+        if not bool(torch.isfinite(torch.where(vm, r, torch.zeros_like(r))).all()):
             raise ValueError("ref_logits contains non-finite values on valid slots")
 
     log_p, prob_p, row_any = _masked_log_softmax(p, vm, temperature=temperature)
@@ -388,13 +394,15 @@ def compute_plackett_luce_sdpo_loss(
     if tuple(t.shape) != (B, K):
         raise ValueError(f"tiers shape {tuple(t.shape)} != {(B, K)}")
 
-    if c.strict_finite_check and not torch.compiler.is_compiling():
-        if not bool(torch.isfinite(p[vm]).all()):
+    if _should_check_finite(p, enabled=c.strict_finite_check):
+        if not bool(torch.isfinite(torch.where(vm, p, torch.zeros_like(p))).all()):
             raise ValueError("policy_logits contains non-finite values on valid slots")
-        if not bool(torch.isfinite(r[vm]).all()):
+        if not bool(torch.isfinite(torch.where(vm, r, torch.zeros_like(r))).all()):
             raise ValueError("ref_logits contains non-finite values on valid slots")
-        if ips_weights is not None and not bool(torch.isfinite(ips_weights.to(device=device)[vm]).all()):
-            raise ValueError("ips_weights contains non-finite values on valid slots")
+        if ips_weights is not None:
+            iw_dev = ips_weights.to(device=device)
+            if not bool(torch.isfinite(torch.where(vm, iw_dev, torch.zeros_like(iw_dev))).all()):
+                raise ValueError("ips_weights contains non-finite values on valid slots")
 
     log_p, _, _ = _masked_log_softmax(p, vm, temperature=c.temperature)
     log_r, _, _ = _masked_log_softmax(r, vm, temperature=c.temperature)
@@ -531,13 +539,15 @@ def compute_drpo_top20_ndcg_loss(
     device = p.device
     vm = _normalize_valid_mask((B, K), valid_mask, device)
 
-    if c.strict_finite_check and not torch.compiler.is_compiling():
-        if not bool(torch.isfinite(p[vm]).all()):
+    if _should_check_finite(p, enabled=c.strict_finite_check):
+        if not bool(torch.isfinite(torch.where(vm, p, torch.zeros_like(p))).all()):
             raise ValueError("policy_logits contains non-finite values on valid slots")
-        if not bool(torch.isfinite(g[vm]).all()):
+        if not bool(torch.isfinite(torch.where(vm, g, torch.zeros_like(g))).all()):
             raise ValueError("gains contains non-finite values on valid slots")
-        if ips_weights is not None and not bool(torch.isfinite(ips_weights.to(device=device)[vm]).all()):
-            raise ValueError("ips_weights contains non-finite values on valid slots")
+        if ips_weights is not None:
+            iw_dev = ips_weights.to(device=device)
+            if not bool(torch.isfinite(torch.where(vm, iw_dev, torch.zeros_like(iw_dev))).all()):
+                raise ValueError("ips_weights contains non-finite values on valid slots")
 
     g_pos = torch.where(vm, g.clamp(min=0.0), torch.zeros_like(g))
     if c.drpo_gain_mode == "exp2":
@@ -868,7 +878,9 @@ def soft_cap2_rerank_scores(
         s = scores.float()
         arts = torch.as_tensor(cand_arts, dtype=torch.long, device=s.device)
         vm = _normalize_valid_mask(tuple(s.shape), valid_mask if isinstance(valid_mask, torch.Tensor) else None, s.device)
-        if not torch.compiler.is_compiling() and not bool(torch.isfinite(s[vm]).all()):
+        if _should_check_finite(s, enabled=True) and not bool(
+            torch.isfinite(torch.where(vm, s, torch.zeros_like(s))).all()
+        ):
             raise ValueError("soft_cap2_rerank_scores received non-finite scores")
         stats = compute_soft_cap_artist_stats(s, arts, vm, cap=cap)
         r_exact = stats["exact_art_rank"].float()
