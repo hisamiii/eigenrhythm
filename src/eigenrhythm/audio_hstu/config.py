@@ -64,6 +64,22 @@ class AudioHSTUConfig:
     in_context_ridge_enabled: bool = True
     in_context_ridge_lam: float = 10.0
     in_context_ridge_dedup_alpha: float = 0.50
+    # Step-0 / V4 BiLevel-CatRidge upgrades (docs/V4_FRONTIER_RESEARCH.md Axis 2 / Exp #2):
+    # Matches unified_v3.py:760 with catalog background Gram (bg*L)*G_all, length-adaptive lam(L),
+    # sticky/recency/negative skip terms, and SNR-preserving un-normalized sol_r (100% XLA static-shape!).
+    in_context_ridge_bg: float = 3.0
+    in_context_ridge_bg_ema_decay: float = 0.95
+    in_context_ridge_adaptive_lam: bool = True
+    in_context_ridge_lam_light: float = 20.0
+    in_context_ridge_lam_heavy: float = 6.0
+    in_context_ridge_lam_ref_len: float = 60.0
+    in_context_ridge_sticky_boost: float = 0.25
+    in_context_ridge_rec_boost: float = 0.45
+    in_context_ridge_rec_pow: float = 1.5
+    in_context_ridge_neg_enabled: bool = True
+    in_context_ridge_neg_alpha: float = 0.50
+    in_context_ridge_neg_target: float = 0.50
+    in_context_ridge_preserve_snr: bool = True
     aspect_gate_floor: float = 0.55
     aspect_gate_temp: float = 1.5
     top4_aspect_prior_logit: float = 0.0  # #774: optional warm prior boost on aspects [7, 6, 2, 5]
@@ -132,6 +148,18 @@ class AudioHSTUConfig:
             raise ValueError(f"Unsupported scoring_mode={self.scoring_mode!r}")
         if not (0.0 < float(self.hybrid_centroid_weight_init) < 1.0):
             raise ValueError(f"hybrid_centroid_weight_init must be in (0, 1), got {self.hybrid_centroid_weight_init}")
+        if float(self.in_context_ridge_bg) < 0.0:
+            raise ValueError(f"in_context_ridge_bg must be >= 0, got {self.in_context_ridge_bg}")
+        if not (0.0 <= float(self.in_context_ridge_bg_ema_decay) <= 1.0):
+            raise ValueError(f"in_context_ridge_bg_ema_decay must be in [0, 1], got {self.in_context_ridge_bg_ema_decay}")
+        if float(self.in_context_ridge_lam_light) <= 0.0 or float(self.in_context_ridge_lam_heavy) <= 0.0:
+            raise ValueError("in_context_ridge_lam_light and in_context_ridge_lam_heavy must be > 0")
+        if float(self.in_context_ridge_lam_ref_len) < 1.0:
+            raise ValueError(f"in_context_ridge_lam_ref_len must be >= 1, got {self.in_context_ridge_lam_ref_len}")
+        if float(self.in_context_ridge_sticky_boost) < 0.0 or float(self.in_context_ridge_rec_boost) < 0.0:
+            raise ValueError("in_context_ridge_sticky_boost and in_context_ridge_rec_boost must be >= 0")
+        if float(self.in_context_ridge_neg_alpha) < 0.0 or float(self.in_context_ridge_neg_target) < 0.0:
+            raise ValueError("in_context_ridge_neg_alpha and in_context_ridge_neg_target must be >= 0")
 
     @classmethod
     def base(cls, **overrides: Any) -> AudioHSTUConfig:
@@ -186,4 +214,12 @@ class AudioHSTUConfig:
         elif "in_context_ridge_enabled" not in d:
             d["in_context_ridge_enabled"] = False
             d.setdefault("history_anchor_res_gate_max", 1.0)
+        # Backward compatibility for pre-step0-fix checkpoints saved without BiLevel-CatRidge keys
+        if "in_context_ridge_bg" not in d:
+            d["in_context_ridge_bg"] = 0.0
+            d.setdefault("in_context_ridge_adaptive_lam", False)
+            d.setdefault("in_context_ridge_sticky_boost", 0.0)
+            d.setdefault("in_context_ridge_rec_boost", 0.0)
+            d.setdefault("in_context_ridge_neg_enabled", False)
+            d.setdefault("in_context_ridge_preserve_snr", False)
         return cls(**d)

@@ -361,6 +361,7 @@ class SlowMemoryInput:
     play_count: torch.Tensor  # (B, L_slow) float >= 0.0
     sticky_flag: torch.Tensor  # (B, L_slow) float in {0.0, 1.0}
     valid_mask: torch.Tensor  # (B, L_slow) bool
+    recency: torch.Tensor | None = None  # optional (B, L_slow) float in [0.0, 1.0] (1.0 = most recent)
 
     def to(
         self,
@@ -372,7 +373,60 @@ class SlowMemoryInput:
             play_count=self.play_count.to(device=device, dtype=dtype),
             sticky_flag=self.sticky_flag.to(device=device, dtype=dtype),
             valid_mask=self.valid_mask.to(device=device, dtype=torch.bool),
+            recency=(self.recency.to(device=device, dtype=dtype) if self.recency is not None else None),
         )
+
+
+@torch.no_grad()
+def compute_catalog_bg_gram(
+    aspects: torch.Tensor,
+    *,
+    valid_mask: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compute static-shape FP32 per-aspect catalog second-moment Gram `G_all = E^T E / N_valid`.
+
+    Accepts `(N, M, Da)` or `(B, C, M, Da)` aspects with optional matching `valid_mask`.
+    Returns `(G_all: (M, Da, Da), has_valid: (M,) bool)` with ZERO `.item()` / `.nonzero()` calls.
+    """
+    x_f = torch.nan_to_num(aspects.detach().float(), nan=0.0, posinf=0.0, neginf=0.0)
+    if x_f.ndim == 4:
+        B, C, M, Da = x_f.shape
+        x_flat = x_f.reshape(B * C, M, Da)
+        if valid_mask is None:
+            vm_flat = torch.ones((B * C,), device=x_f.device, dtype=torch.bool)
+        elif valid_mask.ndim == 2:
+            vm_flat = valid_mask.detach().to(device=x_f.device, dtype=torch.bool).reshape(B * C)
+        elif valid_mask.ndim == 1 and int(valid_mask.shape[0]) == C:
+            vm_flat = valid_mask.detach().to(device=x_f.device, dtype=torch.bool).unsqueeze(0).expand(B, C).reshape(B * C)
+        else:
+            raise ValueError(f"Unsupported valid_mask shape {tuple(valid_mask.shape)} for aspects {tuple(x_f.shape)}")
+    elif x_f.ndim == 3:
+        N, M, Da = x_f.shape
+        x_flat = x_f
+        if valid_mask is None:
+            vm_flat = torch.ones((N,), device=x_f.device, dtype=torch.bool)
+        elif valid_mask.ndim == 1:
+            vm_flat = valid_mask.detach().to(device=x_f.device, dtype=torch.bool)
+        elif valid_mask.ndim == 2 and int(valid_mask.shape[1]) == N:
+            vm_flat = valid_mask.detach().to(device=x_f.device, dtype=torch.bool).any(dim=0)
+        else:
+            raise ValueError(f"Unsupported valid_mask shape {tuple(valid_mask.shape)} for aspects {tuple(x_f.shape)}")
+    else:
+        raise ValueError(f"aspects must be 3D or 4D, got {tuple(x_f.shape)}")
+
+    vm_f = vm_flat.float()  # (N_tot,)
+    x_clean = torch.where(vm_flat[:, None, None], x_flat, torch.zeros_like(x_flat))
+    n_valid = vm_f.sum()
+    # Native BLAS/MXU batched matmul: (M, Da, N) @ (M, N, Da) -> (M, Da, Da)
+    x_mnd = x_clean.transpose(0, 1)  # (M, N_tot, Da)
+    G_raw = torch.matmul(x_mnd.transpose(-2, -1), x_mnd) / n_valid.clamp_min(1.0)
+    G_sym = 0.5 * (G_raw + G_raw.transpose(-1, -2))
+    # Per-aspect non-zero signal check (protects zeroed v_taste_direct in pure_audio_only mode!)
+    tr = torch.diagonal(G_sym, dim1=-2, dim2=-1).sum(dim=-1)  # (M,)
+    has_sig = (n_valid > 0.0) & (tr > 1e-6) & torch.isfinite(G_sym).all(dim=(-2, -1))
+    eye_iso = (torch.eye(Da, device=x_f.device, dtype=torch.float32) / float(max(Da, 1))).unsqueeze(0).expand(M, Da, Da)
+    G_safe = torch.where(has_sig[:, None, None], G_sym, eye_iso)
+    return G_safe, has_sig
 
 
 def compute_static_top5_csls_hubness(
@@ -1135,9 +1189,42 @@ class AudioHSTUColBERT(nn.Module):
                 self.ridge_aspect_metric_log = nn.Parameter(
                     torch.zeros((c.n_aspects, c.d_aspect), dtype=torch.float32)
                 )
+                # BiLevel-CatRidge (unified_v3.py:760 parity): learned per-aspect catalog background Gram weight bg_a
+                if float(c.in_context_ridge_bg) > 0.0:
+                    self.raw_ridge_bg: nn.Parameter | None = nn.Parameter(
+                        torch.full(
+                            (c.n_aspects,),
+                            _inv_softplus(max(float(c.in_context_ridge_bg), 1e-4)),
+                            dtype=torch.float32,
+                        )
+                    )
+                else:
+                    self.raw_ridge_bg = None
+                # Learned per-aspect SNR calibration scale gamma_a (init softplus -> 1.0) when preserving sol_r scale
+                if bool(c.in_context_ridge_preserve_snr):
+                    self.raw_ridge_aspect_scale: nn.Parameter | None = nn.Parameter(
+                        torch.full((c.n_aspects,), _inv_softplus(1.0), dtype=torch.float32)
+                    )
+                else:
+                    self.raw_ridge_aspect_scale = None
+                # Closed-form negative skip (Tier -2) Ridge parameters matching unified_v3.py:762
+                if bool(c.in_context_ridge_neg_enabled):
+                    self.raw_ridge_neg_alpha: nn.Parameter | None = nn.Parameter(
+                        torch.tensor(_inv_softplus(max(float(c.in_context_ridge_neg_alpha), 1e-4)), dtype=torch.float32)
+                    )
+                    self.raw_ridge_neg_target: nn.Parameter | None = nn.Parameter(
+                        torch.tensor(_inv_softplus(max(float(c.in_context_ridge_neg_target), 1e-4)), dtype=torch.float32)
+                    )
+                else:
+                    self.raw_ridge_neg_alpha = None
+                    self.raw_ridge_neg_target = None
             else:
                 self.raw_ridge_lam = None
                 self.ridge_aspect_metric_log = None
+                self.raw_ridge_bg = None
+                self.raw_ridge_aspect_scale = None
+                self.raw_ridge_neg_alpha = None
+                self.raw_ridge_neg_target = None
         else:
             self.anchor_q_norm = None
             self.anchor_k_norm = None
@@ -1148,6 +1235,10 @@ class AudioHSTUColBERT(nn.Module):
             self.pos_res_gate = None
             self.raw_ridge_lam = None
             self.ridge_aspect_metric_log = None
+            self.raw_ridge_bg = None
+            self.raw_ridge_aspect_scale = None
+            self.raw_ridge_neg_alpha = None
+            self.raw_ridge_neg_target = None
 
         if c.scoring_mode == "hybrid_coupled":
             w_c = float(c.hybrid_centroid_weight_init)
@@ -1184,10 +1275,82 @@ class AudioHSTUColBERT(nn.Module):
         self.raw_logit_scale = nn.Parameter(torch.tensor(math.log(float(c.init_logit_scale)), dtype=torch.float32))
         self.register_buffer("temperature_buf", torch.tensor(float(c.init_temperature), dtype=torch.float32))
         self.register_buffer("maxsim_temp_buf", torch.tensor(float(c.maxsim_temp), dtype=torch.float32))
+        # EMA-tracked catalog second-moment Gram G_all (8, Da, Da) for in-context Ridge (init isotropic I/Da)
+        self.register_buffer(
+            "catalog_bg_gram",
+            (torch.eye(c.d_aspect, dtype=torch.float32) / float(max(c.d_aspect, 1))).unsqueeze(0).repeat(c.n_aspects, 1, 1),
+        )
+        self.register_buffer("catalog_bg_gram_initialized", torch.zeros((c.n_aspects,), dtype=torch.bool))
         # Device-side deferred PCG convergence status (zero `.item()` inside forward/backward!)
         self._ridge_pcg_status: dict[str, torch.Tensor] = {}
 
         self.assert_no_item_id_tables()
+
+    def _load_from_state_dict(
+        self,
+        state_dict: dict[str, Any],
+        prefix: str,
+        local_metadata: dict[str, Any],
+        strict: bool,
+        missing_keys: list[str],
+        unexpected_keys: list[str],
+        error_msgs: list[str],
+    ) -> None:
+        # Backward compatibility for checkpoints saved before catalog_bg_gram buffers existed
+        for buf_name, default_val in (
+            (
+                "catalog_bg_gram",
+                (torch.eye(self.cfg.d_aspect, dtype=torch.float32) / float(max(self.cfg.d_aspect, 1)))
+                .unsqueeze(0)
+                .repeat(self.cfg.n_aspects, 1, 1),
+            ),
+            ("catalog_bg_gram_initialized", torch.zeros((self.cfg.n_aspects,), dtype=torch.bool)),
+        ):
+            k = prefix + buf_name
+            if k not in state_dict:
+                state_dict[k] = default_val.to(device=self.catalog_bg_gram.device)
+        super()._load_from_state_dict(
+            state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
+        )
+
+    @torch.no_grad()
+    def update_catalog_bg_gram(
+        self,
+        aspects: torch.Tensor,
+        *,
+        valid_mask: torch.Tensor | None = None,
+        project: bool = False,
+        ema_decay: float | None = None,
+    ) -> None:
+        """XLA static-shape EMA update of `catalog_bg_gram` from batch/catalog aspects (ZERO `.item()`!)."""
+        asp_in = self.project_item_aspects(aspects.detach(), pure_audio_only=False) if project else aspects.detach()
+        g_batch, has_sig = compute_catalog_bg_gram(asp_in, valid_mask=valid_mask)
+        g_batch = g_batch.to(device=self.catalog_bg_gram.device, dtype=self.catalog_bg_gram.dtype)
+        has_sig = has_sig.to(device=self.catalog_bg_gram.device, dtype=torch.bool)
+        decay = float(self.cfg.in_context_ridge_bg_ema_decay if ema_decay is None else ema_decay)
+        decay = max(0.0, min(1.0, decay))
+        is_init = self.catalog_bg_gram_initialized
+        blended = torch.where(
+            is_init[:, None, None],
+            decay * self.catalog_bg_gram + (1.0 - decay) * g_batch,
+            g_batch,
+        )
+        updated = torch.where(has_sig[:, None, None], blended, self.catalog_bg_gram)
+        self.catalog_bg_gram.copy_(0.5 * (updated + updated.transpose(-1, -2)))
+        self.catalog_bg_gram_initialized.copy_(is_init | has_sig)
+
+    @torch.no_grad()
+    def set_catalog_bg_gram(self, bg_gram: torch.Tensor) -> None:
+        """Explicitly install exact catalog second-moment Gram `(n_aspects, d_aspect, d_aspect)` (eval allow-only)."""
+        g_f = bg_gram.detach().to(device=self.catalog_bg_gram.device, dtype=torch.float32)
+        expected = (self.cfg.n_aspects, self.cfg.d_aspect, self.cfg.d_aspect)
+        if tuple(g_f.shape) != expected:
+            raise ValueError(f"catalog_bg_gram shape must be {expected}, got {tuple(g_f.shape)}")
+        if not bool(torch.isfinite(g_f).all().item()):
+            raise ValueError("FAIL-CLOSED: catalog_bg_gram contains non-finite values")
+        g_sym = 0.5 * (g_f + g_f.transpose(-1, -2))
+        self.catalog_bg_gram.copy_(g_sym)
+        self.catalog_bg_gram_initialized.fill_(True)
 
     def get_ridge_pcg_status(self) -> dict[str, torch.Tensor]:
         """Return latest device-side Ridge PCG status tensors (`pcg_ok`, `max_rel_res_sq`) with zero host sync."""
@@ -1459,6 +1622,7 @@ class AudioHSTUColBERT(nn.Module):
                 play_count=slow_memory.play_count,
                 sticky_flag=slow_memory.sticky_flag,
                 valid_mask=slow_memory.valid_mask,
+                recency=slow_memory.recency,
             )
         else:
             slow_memory_proj = None
@@ -1541,6 +1705,32 @@ class AudioHSTUColBERT(nn.Module):
                     torch.zeros_like(slow_memory_proj.play_count, device=device, dtype=torch.float32),
                 )
                 sm_w = torch.log1p(sm_pl) * sm_vm.float()
+                sticky_boost = float(self.cfg.in_context_ridge_sticky_boost)
+                if sticky_boost > 0.0:
+                    sm_st = torch.where(
+                        sm_vm,
+                        torch.nan_to_num(
+                            slow_memory_proj.sticky_flag.to(device=device, dtype=torch.float32),
+                            nan=0.0,
+                            posinf=1.0,
+                            neginf=0.0,
+                        ).clamp(0.0, 1.0),
+                        torch.zeros_like(sm_w),
+                    )
+                    sm_w = sm_w * (1.0 + sticky_boost * sm_st)
+                rec_boost = float(self.cfg.in_context_ridge_rec_boost)
+                if rec_boost > 0.0 and slow_memory_proj.recency is not None:
+                    sm_rec = torch.where(
+                        sm_vm,
+                        torch.nan_to_num(
+                            slow_memory_proj.recency.to(device=device, dtype=torch.float32),
+                            nan=0.0,
+                            posinf=1.0,
+                            neginf=0.0,
+                        ).clamp(0.0, 1.0),
+                        torch.zeros_like(sm_w),
+                    )
+                    sm_w = sm_w * (1.0 + rec_boost * sm_rec.pow(float(self.cfg.in_context_ridge_rec_pow)))
                 sm_w_sum = sm_w.sum(dim=-1, keepdim=True)
                 sm_asp = torch.where(
                     sm_vm[:, :, None, None],
@@ -1558,6 +1748,7 @@ class AudioHSTUColBERT(nn.Module):
                     with torch.amp.autocast(device_type=amp_dev_r, enabled=False):
                         sm_asp_f = sm_asp.float()
                         sm_w_f = sm_w.float()
+                        L_u = sm_vm.float().sum(dim=-1)  # (B,) valid unique slow history count
                         # Pure-audio redundancy de-duplication over user's own history (zero artist_id!)
                         dedup_a = float(self.cfg.in_context_ridge_dedup_alpha)
                         if dedup_a > 0.0:
@@ -1567,23 +1758,85 @@ class AudioHSTUColBERT(nn.Module):
                             sm_w_eff = sm_w_f / n_sim.pow(dedup_a)
                         else:
                             sm_w_eff = sm_w_f
-                        # Exact differentiable primal per-aspect Ridge with A1 learned diagonal aspect metric:
-                        # s_a = exp(0.5 * clamp(log_m_a, -2, 2)), H_m = H * s_a,
-                        # (H_m^T diag(w) H_m + lam_a I)^{-1} H_m^T w, then map back by * s_a.
+                        use_bilevel_scale = (
+                            (self.raw_ridge_bg is not None)
+                            or bool(self.cfg.in_context_ridge_adaptive_lam)
+                            or bool(self.cfg.in_context_ridge_neg_enabled)
+                        )
+                        if use_bilevel_scale:
+                            # Mean-normalize positive weights over valid slots so sum(wr) == L_u (unified_v3.py:828)
+                            w_mean = sm_w_eff.sum(dim=-1, keepdim=True) / L_u.unsqueeze(-1).clamp_min(1.0)
+                            sm_w_eff = torch.where(
+                                sm_vm & (w_mean > 1e-8),
+                                sm_w_eff / w_mean.clamp_min(1e-8),
+                                torch.zeros_like(sm_w_eff),
+                            )
+                        # Exact differentiable primal per-aspect BiLevel-CatRidge with A1 diagonal aspect metric:
+                        # (H_m^T W H_m + (bg_a * L_u) G_m + alpha_n H_nm^T W_n H_nm + lam_a(L_u) I)^{-1}
+                        #   * (H_m^T w - alpha_n * target_n * H_nm^T w_n), then map back by * s_a.
                         Da_r = int(self.cfg.d_aspect)
+                        M_r = int(self.cfg.n_aspects)
                         if self.ridge_aspect_metric_log is not None:
                             s_a = torch.exp(0.5 * self.ridge_aspect_metric_log.float().clamp(-2.0, 2.0)).view(
-                                1, 1, self.cfg.n_aspects, Da_r
+                                1, 1, M_r, Da_r
                             )
                         else:
-                            s_a = sm_asp_f.new_ones((1, 1, self.cfg.n_aspects, Da_r))
-                        sm_asp_m = sm_asp_f * s_a
-                        Hw = sm_asp_m * sm_w_eff[:, :, None, None]
-                        lam_a = (F.softplus(self.raw_ridge_lam.float()) + 1.0).view(1, self.cfg.n_aspects, 1, 1)
+                            s_a = sm_asp_f.new_ones((1, 1, M_r, Da_r))
+                        s_bm = s_a.permute(0, 2, 1, 3)  # (1, M_r, 1, Da_r)
+                        # Native BLAS/MXU batched matmul: (B, M_r, Da_r, L) @ (B, M_r, L, Da_r) -> (B, M_r, Da_r, Da_r)
+                        h_bml = sm_asp_f.permute(0, 2, 1, 3) * s_bm  # (B, M_r, L_slow, Da_r)
+                        hw_bml = h_bml * sm_w_eff[:, None, :, None]
+                        A_raw = torch.matmul(hw_bml.transpose(-2, -1), h_bml)
+                        rhs_r = hw_bml.sum(dim=2).unsqueeze(-1)
+
+                        # 1. Missing catalog background Gram `(bg_a * L_u) * G_all` (unified_v3.py:760)
+                        if self.raw_ridge_bg is not None:
+                            bg_a = F.softplus(self.raw_ridge_bg.float()).clamp(max=20.0).view(1, M_r, 1, 1)
+                            s_1 = s_a.squeeze(1)  # (1, M_r, Da_r)
+                            # Clone buffer snapshot so subsequent EMA updates cannot invalidate pending autograd graphs
+                            G_m = self.catalog_bg_gram.detach().clone().float().unsqueeze(0) * (
+                                s_1.unsqueeze(-1) * s_1.unsqueeze(-2)
+                            )
+                            A_raw = A_raw + (L_u.view(B, 1, 1, 1) * bg_a) * G_m
+
+                        # 2. Closed-form negative skip (Tier -2 + causal masked is_skip_proxy) term (unified_v3.py:762)
+                        if (
+                            bool(self.cfg.in_context_ridge_neg_enabled)
+                            and self.raw_ridge_neg_alpha is not None
+                            and self.raw_ridge_neg_target is not None
+                        ):
+                            neg_m_r = hm & (tier == ENGAGEMENT_TIER_SKIP)
+                            if eng.is_skip_proxy is not None:
+                                sp_c = torch.nan_to_num(
+                                    eng.is_skip_proxy.to(device=device, dtype=torch.float32),
+                                    nan=0.0,
+                                    posinf=0.0,
+                                    neginf=0.0,
+                                ).clamp(0.0, 1.0)
+                                sp_causal_r = _mask_last_valid_position(sp_c, hm)
+                                neg_m_r = neg_m_r | (hm & (sp_causal_r >= 0.5))
+                            nw_r = neg_m_r.float()  # (B, L_fast)
+                            neg_alpha = F.softplus(self.raw_ridge_neg_alpha.float()).clamp(max=4.0)
+                            neg_target = F.softplus(self.raw_ridge_neg_target.float()).clamp(max=4.0)
+                            hn_bml = hist_aspects.float().permute(0, 2, 1, 3) * s_bm  # (B, M_r, L_fast, Da_r)
+                            hn_w_bml = hn_bml * (neg_alpha * nw_r)[:, None, :, None]
+                            A_raw = A_raw + torch.matmul(hn_w_bml.transpose(-2, -1), hn_bml)
+                            rhs_r = rhs_r - (neg_target * hn_w_bml).sum(dim=2).unsqueeze(-1)
+
+                        # 3. Length-adaptive regularization lam_a(L_u) (matching unified_v3.py compute_adaptive_eb_params)
+                        base_lam_a = (F.softplus(self.raw_ridge_lam.float()) + 1.0).view(1, M_r, 1, 1)
+                        if bool(self.cfg.in_context_ridge_adaptive_lam):
+                            ref_l = max(float(self.cfg.in_context_ridge_lam_ref_len), 1.0)
+                            w_light = ref_l / (ref_l + L_u.clamp_min(1.0))  # (B,)
+                            lam_l = float(self.cfg.in_context_ridge_lam_light)
+                            lam_h = float(self.cfg.in_context_ridge_lam_heavy)
+                            scale_l = (lam_h + (lam_l - lam_h) * w_light) / 10.0  # (B,)
+                            lam_a = (base_lam_a * scale_l.view(B, 1, 1, 1)).clamp_min(1.0)
+                        else:
+                            lam_a = base_lam_a
+
                         eye_r = torch.eye(Da_r, device=device, dtype=torch.float32).view(1, 1, Da_r, Da_r)
-                        A_raw = torch.einsum("blai,blaj->baij", Hw, sm_asp_m)
                         A_r = 0.5 * (A_raw + A_raw.transpose(-1, -2)) + lam_a * eye_r
-                        rhs_r = Hw.sum(dim=1).unsqueeze(-1)
                         self._ridge_pcg_status.clear()
                         sol_m = solve_spd_ridge(
                             A_r,
@@ -1592,7 +1845,34 @@ class AudioHSTUColBERT(nn.Module):
                             status_out=self._ridge_pcg_status,
                         ).squeeze(-1)
                         sol_r = sol_m * s_a.squeeze(1)
-                        q_slow_base = _safe_l2_normalize(sol_r, dim=-1)
+
+                        # 4. Preserve per-aspect SNR scales (stop blindly L2-normalizing sol_r!)
+                        if bool(self.cfg.in_context_ridge_preserve_snr):
+                            if self.raw_ridge_aspect_scale is not None:
+                                gamma_a = F.softplus(self.raw_ridge_aspect_scale.float()).clamp(0.05, 8.0).view(1, M_r, 1)
+                                sol_scaled = sol_r * gamma_a
+                            else:
+                                sol_scaled = sol_r
+                            act_a = sm_asp_f.new_ones((1, M_r))
+                            if pure_audio_only:
+                                td_m = torch.zeros((1, M_r), device=device, dtype=torch.bool)
+                                td_m[0, self.cfg.taste_direct_index] = True
+                                act_a = act_a.masked_fill(td_m, 0.0)
+                                sol_scaled = sol_scaled * act_a.unsqueeze(-1)
+                            n_act_a = act_a.sum().clamp_min(1.0)
+                            # Single per-user RMS across active aspects preserves exact relative per-aspect SNR ratios!
+                            # Fail-closed (Audit #2 B3): preserve NaN/Inf sentinels from diverged PCG solves!
+                            sq_norms = sol_scaled.pow(2).sum(dim=-1)  # (B, M_r)
+                            rms_u = torch.sqrt((sq_norms * act_a).sum(dim=-1, keepdim=True) / n_act_a + 1e-12)  # (B, 1)
+                            sol_finite = torch.isfinite(sol_scaled).all(dim=(-2, -1), keepdim=True)
+                            normed_sol = torch.where(
+                                rms_u.unsqueeze(-1) > 1e-6,
+                                sol_scaled / rms_u.unsqueeze(-1).clamp_min(1e-6),
+                                torch.zeros_like(sol_scaled),
+                            )
+                            q_slow_base = torch.where(sol_finite, normed_sol, sol_scaled)
+                        else:
+                            q_slow_base = _safe_l2_normalize(sol_r, dim=-1)
                 else:
                     sm_w_norm = sm_w / sm_w_sum.clamp_min(1e-6)
                     q_slow_base = _safe_l2_normalize(torch.einsum("bs,bsad->bad", sm_w_norm, sm_asp), dim=-1)
@@ -1734,7 +2014,11 @@ class AudioHSTUColBERT(nn.Module):
                     res_max_c = max(0.05, min(1.0, float(self.cfg.history_anchor_res_gate_max)))
                     res_g_c = (res_max_c * torch.tanh(self.pos_res_gate.float())).view(1, self.cfg.n_aspects, 1)
                     q_cd = user_state["q_cent_delta"].float() if "q_cent_delta" in user_state else q_pos_mean
-                    q_cent = _safe_l2_normalize(user_state["q_base_cent"].float() + res_g_c * q_cd, dim=-1)
+                    if bool(self.cfg.in_context_ridge_enabled) and bool(self.cfg.in_context_ridge_preserve_snr):
+                        # Preserve per-aspect SNR scales computed by BiLevel-CatRidge (do NOT re-L2-normalize per aspect!)
+                        q_cent = user_state["q_base_cent"].float() + res_g_c * q_cd
+                    else:
+                        q_cent = _safe_l2_normalize(user_state["q_base_cent"].float() + res_g_c * q_cd, dim=-1)
                 else:
                     q_cent = q_pos_mean
                 if c_asp.ndim == 3:
@@ -1811,6 +2095,19 @@ class AudioHSTUColBERT(nn.Module):
         apply_csls: bool | None = None,
         pure_audio_only: bool = False,
     ) -> dict[str, torch.Tensor]:
+        # Online XLA-safe EMA update of catalog background Gram G_all during active training steps
+        # (never mutates EMA buffer under eval() or torch.no_grad() diagnostic probes!)
+        if (
+            self.training
+            and torch.is_grad_enabled()
+            and bool(self.cfg.in_context_ridge_enabled)
+            and self.raw_ridge_bg is not None
+        ):
+            self.update_catalog_bg_gram(
+                cand_audio.aspects,
+                valid_mask=cand_mask,
+                project=True,
+            )
         user_state = self.encode_user_state(
             hist_audio,
             eng,

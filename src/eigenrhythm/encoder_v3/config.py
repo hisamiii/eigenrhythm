@@ -104,6 +104,11 @@ class EncoderV3Config:
     d_aspect: int = 256
     aspect_ffn_dim: int = 512
     aspect_res_gate_init: float = 0.05  # P0-4: above bf16 rounding floor (no 1e-4 starvation!)
+    # Step-0 fix (docs/V4_FRONTIER_RESEARCH.md Axis 3 / Exp #2):
+    # "unsquashed_v2" eliminates the 1472->256 random squash on [mulan, clap2_l] and cone-collapsed
+    # mert/stream_compact duplication via complementary orthogonal partitions (and optional train-only SVD);
+    # "legacy_v1" preserves pre-fix checkpoint loading compatibility.
+    aspect_seed_layout: str = "unsquashed_v2"
 
     # Level-2 SongStructureAggNet over static S_max=6 chronological 15s windows
     max_windows: int = 6
@@ -149,6 +154,11 @@ class EncoderV3Config:
         if not (1 <= int(self.preview_crop_windows) <= int(self.max_windows)):
             raise ValueError(
                 f"preview_crop_windows={self.preview_crop_windows} must be in [1, max_windows={self.max_windows}]"
+            )
+        if self.aspect_seed_layout not in ("unsquashed_v2", "legacy_v1"):
+            raise ValueError(
+                f"Unsupported aspect_seed_layout={self.aspect_seed_layout!r}; "
+                "expected 'unsquashed_v2' or 'legacy_v1'"
             )
         self.tap_layers = tuple(int(i) for i in self.tap_layers)
         if not self.tap_layers:
@@ -309,6 +319,9 @@ class EncoderV3Config:
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> EncoderV3Config:
         d = dict(data)
+        # Backward compatibility: checkpoints saved before aspect_seed_layout used legacy_v1 seed_dims
+        if "aspect_seed_layout" not in d:
+            d["aspect_seed_layout"] = "legacy_v1"
         if "tap_layers" in d:
             d["tap_layers"] = tuple(int(x) for x in d["tap_layers"])
         if d.get("diff_lambda_bounds") is not None:

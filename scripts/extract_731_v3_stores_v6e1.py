@@ -792,6 +792,8 @@ def build_v3_init_ckpt(
     preset: str = "base",
     pool_cf_temperature: float = 3.0,
     seed: int = 42,
+    svd_seed_fit_npz: Path | None = None,
+    svd_whiten_eps: float | None = None,
 ) -> tuple[EncoderV3ChunkAggNet, dict[str, Any]]:
     torch.manual_seed(int(seed))
     if preset == "base":
@@ -807,10 +809,21 @@ def build_v3_init_ckpt(
         ws_info = encoder.load_from_encoder_v2_622b(str(ckpt_622b))
         if int(ws_info["loaded_tensors"]) < 450:
             raise RuntimeError(f"Expected ~460 loaded tensors from #622b, got {ws_info}")
+    svd_info: dict[str, Any] | None = None
+    if svd_seed_fit_npz is not None:
+        with np.load(svd_seed_fit_npz, allow_pickle=False) as z:
+            heads_map = {k: z[k] for k in ("mulan_emb", "clap2_l_emb", "clap2_emb", "mert_emb", "acoustic_mrl_emb") if k in z.files}
+            fit_mask = z["allow_mask"] if "allow_mask" in z.files else None
+            svd_info = encoder.fit_aspect_seed_projections_svd(
+                heads_map,
+                fit_mask=fit_mask,
+                whiten_eps=svd_whiten_eps,
+            )
     payload = {
         "encoder_state": encoder.state_dict(),
         "encoder_cfg": enc_cfg.to_dict(),
         "warmstart_info": ws_info,
+        "svd_seed_info": svd_info,
         "source_622b": str(ckpt_622b),
         "seed": int(seed),
     }

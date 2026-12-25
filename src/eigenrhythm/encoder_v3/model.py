@@ -15,8 +15,10 @@ Combines:
 from __future__ import annotations
 
 import math
+from collections.abc import Mapping
 from typing import Any
 
+import numpy as np
 import torch
 from torch import nn
 
@@ -137,6 +139,7 @@ class _SingleAspectTapAdapter(nn.Module):
         res_gate_init: float = 0.05,
         tap_init_logits: torch.Tensor | None = None,
         identity_seed: bool = False,
+        use_seed_rmsnorm: bool = False,
         dropout: float = 0.0,
     ):
         super().__init__()
@@ -145,6 +148,7 @@ class _SingleAspectTapAdapter(nn.Module):
         self.seed_dim = int(seed_dim)
         self.d_aspect = int(d_aspect)
         self.identity_seed = bool(identity_seed)
+        self.use_seed_rmsnorm = bool(use_seed_rmsnorm)
 
         # Learned softmax over tapped trunk layers (P0-4: staggered per-aspect priors!)
         init_tl = (
@@ -169,12 +173,63 @@ class _SingleAspectTapAdapter(nn.Module):
             proj_lin = nn.Linear(self.seed_dim, self.d_aspect, bias=False)
             # P0-4: Orthogonal projection preserves #622b view geometry without shrinking seed norms
             nn.init.orthogonal_(proj_lin.weight)
-            self.seed_proj = nn.Sequential(
-                RMSNorm(self.seed_dim),
-                proj_lin,
-            )
+            if self.use_seed_rmsnorm:
+                self.seed_proj = nn.Sequential(
+                    RMSNorm(self.seed_dim),
+                    proj_lin,
+                )
+            else:
+                self.seed_proj = proj_lin
+                # Optional train-only centering mean (exact 0.0 at zero-data init; populated by SVD init)
+                self.register_buffer("seed_mu", torch.zeros(self.seed_dim, dtype=torch.float32))
         # Learnable residual gate (P0-4: 0.05 init avoids bf16 1e-4 starvation!)
         self.res_gate = nn.Parameter(torch.full((self.d_aspect,), float(res_gate_init), dtype=torch.float32))
+
+    def _load_from_state_dict(
+        self,
+        state_dict: dict[str, Any],
+        prefix: str,
+        local_metadata: dict[str, Any],
+        strict: bool,
+        missing_keys: list[str],
+        unexpected_keys: list[str],
+        error_msgs: list[str],
+    ) -> None:
+        if (self.seed_proj is not None) and (not self.use_seed_rmsnorm):
+            mu_key = prefix + "seed_mu"
+            if mu_key not in state_dict:
+                state_dict[mu_key] = torch.zeros(
+                    self.seed_dim, device=self.seed_mu.device, dtype=torch.float32
+                )
+        super()._load_from_state_dict(
+            state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
+        )
+
+    @torch.no_grad()
+    def set_seed_projection(self, weight: torch.Tensor, mu: torch.Tensor | None = None) -> None:
+        """Install a deterministic / train-only SVD projection matrix `(d_aspect, seed_dim)` and optional mean `mu`."""
+        if self.seed_proj is None:
+            raise ValueError("Cannot set seed projection on an identity_seed adapter")
+        w_f = weight.detach().to(dtype=torch.float32)
+        if tuple(w_f.shape) != (self.d_aspect, self.seed_dim):
+            raise ValueError(
+                f"Expected seed projection weight shape {(self.d_aspect, self.seed_dim)}, got {tuple(w_f.shape)}"
+            )
+        if not bool(torch.isfinite(w_f).all().item()):
+            raise ValueError("FAIL-CLOSED: seed projection weight contains non-finite values")
+        lin = self.seed_proj[1] if isinstance(self.seed_proj, nn.Sequential) else self.seed_proj
+        assert isinstance(lin, nn.Linear)
+        lin.weight.copy_(w_f.to(device=lin.weight.device, dtype=lin.weight.dtype))
+        if hasattr(self, "seed_mu"):
+            if mu is not None:
+                mu_f = mu.detach().to(dtype=torch.float32).reshape(-1)
+                if tuple(mu_f.shape) != (self.seed_dim,):
+                    raise ValueError(f"Expected seed_mu shape {(self.seed_dim,)}, got {tuple(mu_f.shape)}")
+                if not bool(torch.isfinite(mu_f).all().item()):
+                    raise ValueError("FAIL-CLOSED: seed_mu contains non-finite values")
+                self.seed_mu.copy_(mu_f.to(device=self.seed_mu.device, dtype=self.seed_mu.dtype))
+            else:
+                self.seed_mu.zero_()
 
     def forward(self, tapped_layers: torch.Tensor, seed_vec: torch.Tensor) -> torch.Tensor:
         """Compute `(B, d_aspect)` unit-norm aspect vector from `(B, N_taps, T, D)` and `(B, seed_dim)`."""
@@ -197,8 +252,10 @@ class _SingleAspectTapAdapter(nn.Module):
 
         if self.seed_proj is None:
             seed = seed_vec[..., : self.d_aspect]
-        else:
+        elif self.use_seed_rmsnorm:
             seed = self.seed_proj(seed_vec)
+        else:
+            seed = self.seed_proj(seed_vec - self.seed_mu.to(dtype=seed_vec.dtype))
 
         gate = torch.tanh(self.res_gate.to(dtype=delta.dtype))
         return _safe_l2_normalize(
@@ -207,29 +264,110 @@ class _SingleAspectTapAdapter(nn.Module):
         )
 
 
+def _fit_centered_svd_projection(
+    x: np.ndarray,
+    *,
+    fit_mask: np.ndarray | None,
+    pc_indices: np.ndarray,
+    out_dim: int,
+    whiten_eps: float | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Fit zero-leakage centered SVD projection `(W: (out_dim, D), mu: (D,))` strictly on `fit_mask`."""
+    arr = np.asarray(x, dtype=np.float32)
+    if arr.ndim == 3:
+        arr = arr.mean(axis=1)
+    if arr.ndim != 2:
+        raise ValueError(f"Expected 2D or 3D head array, got shape {arr.shape}")
+    if fit_mask is not None:
+        fm = np.asarray(fit_mask, dtype=bool).reshape(-1)
+        if fm.shape != (arr.shape[0],):
+            raise ValueError(f"fit_mask shape {fm.shape} != ({arr.shape[0]},)")
+        sub = arr[fm]
+    else:
+        sub = arr
+    if sub.shape[0] < 2:
+        raise ValueError(f"FAIL-CLOSED: need >= 2 fit rows for SVD seed init, got {sub.shape[0]}")
+    if not bool(np.all(np.isfinite(sub))):
+        raise ValueError("FAIL-CLOSED: SVD seed fit rows contain NaN/Inf")
+    # Normalize chunk-level head vectors before covariance fit (matching forward_chunk outputs)
+    sub_n = sub / np.maximum(np.linalg.norm(sub, axis=-1, keepdims=True), 1e-6)
+    sub64 = sub_n.astype(np.float64, copy=False)
+    mu = sub64.mean(axis=0)  # (D,)
+    xc = sub64 - mu[None, :]
+    cov = (xc.T @ xc) / float(max(1, xc.shape[0] - 1))
+    eigvals, eigvecs = np.linalg.eigh(cov)
+    order = np.argsort(eigvals)[::-1]
+    eigvals = np.maximum(eigvals[order], 0.0)
+    eigvecs = eigvecs[:, order]
+
+    d_in = int(sub64.shape[1])
+    sel = np.asarray(pc_indices, dtype=np.int64)
+    sel = sel[sel < d_in][: int(out_dim)]
+    V = eigvecs[:, sel]  # (d_in, k_sel)
+    if whiten_eps is not None:
+        eps_f = float(whiten_eps)
+        if not math.isfinite(eps_f) or eps_f <= 0.0:
+            raise ValueError(f"whiten_eps must be finite and > 0, got {whiten_eps}")
+        mean_eig = float(np.mean(eigvals))
+        scale = 1.0 / np.sqrt(eigvals[sel] + max(eps_f * mean_eig, 1e-7))
+        W_t = V * scale[None, :]
+    else:
+        W_t = V
+    W = np.zeros((int(out_dim), d_in), dtype=np.float32)
+    W[: W_t.shape[1], :] = W_t.T.astype(np.float32)
+    return W, mu.astype(np.float32)
+
+
 class AspectTapAdapterBank(nn.Module):
-    """Multi-layer tap-routed `M_a = 8` disentangled `256-d` aspect adapter bank."""
+    """Multi-layer tap-routed `M_a = 8` disentangled `256-d` aspect adapter bank.
+
+    Under default `aspect_seed_layout="unsquashed_v2"` (docs/V4_FRONTIER_RESEARCH.md Axis 3):
+      - Eliminates the untrained `1472 -> 256` random squash on `[mulan, clap2_l]` and duplicated
+        cone-collapsed `mert`/`stream_compact` slots.
+      - Uses complementary zero-overlap orthogonal partitions of full `mulan (512 -> 2x256)` across
+        `v_semantic_mood (6)` & `v_vocal_lyric (2)` and `clap2_l (960 -> 2x256)` across
+        `v_timbre_inst (0)` & `v_production_era (4)`, paired with dedicated un-diluted slots for
+        `clap2` (`v_rhythm_groove (1)`), `mert` (`v_harmony_melody (3)`), identity-seeded
+        `acoustic_mrl` (`v_section_arc (5)`), and identity-seeded `cf_emb[:d_aspect]` (`v_taste_direct (7)`).
+      - Supports optional train-only centered interleaved SVD initialization via
+        `fit_seed_projections_svd(...)` (zero test leakage).
+    """
 
     def __init__(self, cfg: EncoderV3Config, *, n_total_layers: int):
         super().__init__()
         self.cfg = cfg
         self.n_total_layers = int(n_total_layers)
+        self.layout = str(cfg.aspect_seed_layout)
         self.tap_indices: tuple[int, ...] = tuple(
             max(0, min(self.n_total_layers - 1, int(idx))) for idx in cfg.tap_layers
         )
         n_taps = len(self.tap_indices)
         c = cfg
 
-        seed_dims: dict[str, int] = {
-            "v_timbre_inst": c.mert_dim + 2 * c.compact_dim,
-            "v_rhythm_groove": 2 * c.compact_dim + c.dynamics_dim,
-            "v_vocal_lyric": c.compact_dim + c.mulan_dim,
-            "v_harmony_melody": c.mert_dim + c.compact_dim,
-            "v_production_era": c.clap2_dim + c.compact_dim,
-            "v_section_arc": c.acoustic_mrl_dim + c.compact_dim + c.trajectory_dim,
-            "v_semantic_mood": c.mulan_dim + c.clap2_l_dim,
-            "v_taste_direct": c.cf_dim,
-        }
+        if self.layout == "legacy_v1":
+            seed_dims: dict[str, int] = {
+                "v_timbre_inst": c.mert_dim + 2 * c.compact_dim,
+                "v_rhythm_groove": 2 * c.compact_dim + c.dynamics_dim,
+                "v_vocal_lyric": c.compact_dim + c.mulan_dim,
+                "v_harmony_melody": c.mert_dim + c.compact_dim,
+                "v_production_era": c.clap2_dim + c.compact_dim,
+                "v_section_arc": c.acoustic_mrl_dim + c.compact_dim + c.trajectory_dim,
+                "v_semantic_mood": c.mulan_dim + c.clap2_l_dim,
+                "v_taste_direct": c.cf_dim,
+            }
+            use_rmsnorm = True
+        else:
+            seed_dims = {
+                "v_timbre_inst": c.clap2_l_dim,
+                "v_rhythm_groove": c.clap2_dim,
+                "v_vocal_lyric": c.mulan_dim,
+                "v_harmony_melody": c.mert_dim,
+                "v_production_era": c.clap2_l_dim,
+                "v_section_arc": c.acoustic_mrl_dim,
+                "v_semantic_mood": c.mulan_dim,
+                "v_taste_direct": c.cf_dim,
+            }
+            use_rmsnorm = False
 
         self.adapters = nn.ModuleDict({
             name: _SingleAspectTapAdapter(
@@ -241,10 +379,113 @@ class AspectTapAdapterBank(nn.Module):
                 res_gate_init=c.aspect_res_gate_init,
                 tap_init_logits=_build_tap_init_logits(name, n_taps),
                 identity_seed=(name == "v_taste_direct"),
+                use_seed_rmsnorm=use_rmsnorm,
                 dropout=c.dropout,
             )
             for name in ASPECT_NAMES_8
         })
+
+        if self.layout == "unsquashed_v2":
+            self._init_complementary_orthogonal_seeds()
+
+    @torch.no_grad()
+    def _init_complementary_orthogonal_seeds(self) -> None:
+        """Initialize paired `mulan` & `clap2_l` aspect slots with disjoint orthogonal rows + identity `ac_mrl`."""
+        d_a = int(self.cfg.d_aspect)
+        # Paired lossless orthogonal split of mulan (512 -> 256 + 256) across v_semantic_mood & v_vocal_lyric
+        if int(self.cfg.mulan_dim) >= 2 * d_a:
+            q_mu = torch.empty((2 * d_a, int(self.cfg.mulan_dim)), dtype=torch.float32)
+            nn.init.orthogonal_(q_mu)
+            self.adapters["v_semantic_mood"].set_seed_projection(q_mu[:d_a])
+            self.adapters["v_vocal_lyric"].set_seed_projection(q_mu[d_a:])
+        # Paired disjoint orthogonal split of clap2_l (960 -> 256 + 256) across v_timbre_inst & v_production_era
+        if int(self.cfg.clap2_l_dim) >= 2 * d_a:
+            q_c2l = torch.empty((2 * d_a, int(self.cfg.clap2_l_dim)), dtype=torch.float32)
+            nn.init.orthogonal_(q_c2l)
+            self.adapters["v_timbre_inst"].set_seed_projection(q_c2l[:d_a])
+            self.adapters["v_production_era"].set_seed_projection(q_c2l[d_a:])
+        # Exact identity seed for v_section_arc when acoustic_mrl_dim == d_aspect (256 -> 256, zero squash!)
+        if int(self.cfg.acoustic_mrl_dim) == d_a:
+            self.adapters["v_section_arc"].set_seed_projection(torch.eye(d_a, dtype=torch.float32))
+
+    @torch.no_grad()
+    def fit_seed_projections_svd(
+        self,
+        chunk_heads: Mapping[str, np.ndarray | torch.Tensor],
+        *,
+        fit_mask: np.ndarray | torch.Tensor | None = None,
+        whiten_eps: float | None = None,
+    ) -> dict[str, Any]:
+        """Fit train-only centered interleaved SVD projections into `unsquashed_v2` `seed_proj` layers.
+
+        Args:
+          chunk_heads: mapping containing `#622b` chunk outputs (`mulan_emb`, `clap2_l_emb`,
+            `clap2_emb`, `mert_emb`, `acoustic_mrl_emb`), each `(N, D)` or `(N, C, D)`.
+          fit_mask: optional `(N,)` boolean mask restricting SVD fit strictly to train/allowed rows.
+          whiten_eps: optional P0-1 eigen-scaling ratio (e.g. `0.005`) to bake directly into
+            `seed_proj`; keep `None` (default) for pure orthonormal SVD when downstream P0-1 ZCA is used.
+        """
+        if self.layout != "unsquashed_v2":
+            raise ValueError(
+                f"fit_seed_projections_svd requires aspect_seed_layout='unsquashed_v2', got {self.layout!r}"
+            )
+        req_keys = ("mulan_emb", "clap2_l_emb", "clap2_emb", "mert_emb", "acoustic_mrl_emb")
+        missing = [k for k in req_keys if k not in chunk_heads]
+        if missing:
+            raise KeyError(f"fit_seed_projections_svd missing required head keys: {missing}")
+
+        fm_np: np.ndarray | None = None
+        if fit_mask is not None:
+            fm_np = (
+                fit_mask.detach().cpu().numpy().astype(bool)
+                if isinstance(fit_mask, torch.Tensor)
+                else np.asarray(fit_mask, dtype=bool)
+            )
+
+        def _to_np(k: str) -> np.ndarray:
+            v = chunk_heads[k]
+            return v.detach().float().cpu().numpy() if isinstance(v, torch.Tensor) else np.asarray(v, dtype=np.float32)
+
+        d_a = int(self.cfg.d_aspect)
+        ev = np.arange(0, 2 * d_a, 2, dtype=np.int64)
+        od = np.arange(1, 2 * d_a, 2, dtype=np.int64)
+        top = np.arange(0, d_a, dtype=np.int64)
+
+        mu_arr = _to_np("mulan_emb")
+        c2l_arr = _to_np("clap2_l_emb")
+        c2_arr = _to_np("clap2_emb")
+        me_arr = _to_np("mert_emb")
+        ac_arr = _to_np("acoustic_mrl_emb")
+
+        # Balanced interleaved PCs give paired slots equal step-0 SNR while covering 100% of top 2*d_a PCs
+        mu_a_idx = ev if mu_arr.shape[-1] >= 2 * d_a else top
+        mu_b_idx = od if mu_arr.shape[-1] >= 2 * d_a else top
+        c2l_a_idx = ev if c2l_arr.shape[-1] >= 2 * d_a else top
+        c2l_b_idx = od if c2l_arr.shape[-1] >= 2 * d_a else top
+
+        plan: list[tuple[str, np.ndarray, np.ndarray, float | None]] = [
+            ("v_timbre_inst", c2l_arr, c2l_a_idx, whiten_eps),
+            ("v_rhythm_groove", c2_arr, top, whiten_eps),
+            ("v_vocal_lyric", mu_arr, mu_b_idx, whiten_eps),
+            ("v_harmony_melody", me_arr, top, (max(float(whiten_eps), 0.01) if whiten_eps is not None else None)),
+            ("v_production_era", c2l_arr, c2l_b_idx, whiten_eps),
+            ("v_section_arc", ac_arr, top, (max(float(whiten_eps), 0.01) if whiten_eps is not None else None)),
+            ("v_semantic_mood", mu_arr, mu_a_idx, whiten_eps),
+        ]
+        fitted: list[str] = []
+        for aname, arr, pc_idx, w_eps in plan:
+            W_np, mu_np = _fit_centered_svd_projection(
+                arr, fit_mask=fm_np, pc_indices=pc_idx, out_dim=d_a, whiten_eps=w_eps
+            )
+            self.adapters[aname].set_seed_projection(torch.from_numpy(W_np), torch.from_numpy(mu_np))
+            fitted.append(aname)
+        n_fit = int(fm_np.sum()) if fm_np is not None else int(mu_arr.shape[0])
+        return {
+            "fitted_aspects": fitted,
+            "n_fit": n_fit,
+            "d_aspect": d_a,
+            "whiten_eps": whiten_eps,
+        }
 
     def forward(
         self,
@@ -257,17 +498,6 @@ class AspectTapAdapterBank(nn.Module):
         # Static-shape layer gather along dim=1: (B, L_tot, T, D) -> (B, N_taps, T, D)
         tapped = torch.stack([stacked_layers[:, li] for li in self.tap_indices], dim=1)
 
-        sc = chunk_out["stream_compact"]  # (B, 5, K, compact_dim)
-        sa = chunk_out["stem_active"].clamp(0.0, 1.0)  # (B, K, 4)
-        mix_mean = sc[:, 0].mean(dim=1)  # (B, C)
-        # Gate stems [drums=1, bass=2, other=3, vocals=4] by stem_active
-        gate = (0.25 + 0.75 * sa.transpose(1, 2)).unsqueeze(-1).to(dtype=sc.dtype)  # (B, 4, K, 1)
-        stems = (sc[:, 1:] * gate).mean(dim=2)  # (B, 4, C)
-        drums_m, bass_m, other_m, vocal_m = stems[:, 0], stems[:, 1], stems[:, 2], stems[:, 3]
-        mix_std = torch.sqrt(sc[:, 0].float().var(dim=1, unbiased=False).clamp_min(0.0) + 1e-6).to(dtype=sc.dtype)
-
-        dyn = mask_mix_db_from_dynamics(chunk_out["dynamics_16"])  # P0-8: zero dynamics[:, 8] (mix_db) before v_rhythm_groove!
-        traj = chunk_out["trajectory"]
         mulan = chunk_out["mulan_emb"]
         clap2 = chunk_out["clap2_emb"]
         mert = chunk_out["mert_emb"]
@@ -275,19 +505,42 @@ class AspectTapAdapterBank(nn.Module):
         ac_mrl = chunk_out["acoustic_mrl_emb"]
         cf_emb = chunk_out["cf_emb"]
 
-        dyn_s = dyn * (1.0 / math.sqrt(512.0))
-        traj_s = traj * (1.0 / math.sqrt(512.0))
+        if self.layout == "legacy_v1":
+            sc = chunk_out["stream_compact"]  # (B, 5, K, compact_dim)
+            sa = chunk_out["stem_active"].clamp(0.0, 1.0)  # (B, K, 4)
+            mix_mean = sc[:, 0].mean(dim=1)  # (B, C)
+            # Gate stems [drums=1, bass=2, other=3, vocals=4] by stem_active
+            gate = (0.25 + 0.75 * sa.transpose(1, 2)).unsqueeze(-1).to(dtype=sc.dtype)  # (B, 4, K, 1)
+            stems = (sc[:, 1:] * gate).mean(dim=2)  # (B, 4, C)
+            drums_m, bass_m, other_m, vocal_m = stems[:, 0], stems[:, 1], stems[:, 2], stems[:, 3]
+            mix_std = torch.sqrt(sc[:, 0].float().var(dim=1, unbiased=False).clamp_min(0.0) + 1e-6).to(dtype=sc.dtype)
 
-        seeds: dict[str, torch.Tensor] = {
-            "v_timbre_inst": torch.cat([mert, mix_mean, other_m], dim=-1),
-            "v_rhythm_groove": torch.cat([drums_m, bass_m, dyn_s], dim=-1),
-            "v_vocal_lyric": torch.cat([vocal_m, mulan], dim=-1),
-            "v_harmony_melody": torch.cat([mert, other_m], dim=-1),
-            "v_production_era": torch.cat([clap2, mix_mean], dim=-1),
-            "v_section_arc": torch.cat([ac_mrl, mix_std, traj_s], dim=-1),
-            "v_semantic_mood": torch.cat([mulan, clap2_l], dim=-1),
-            "v_taste_direct": cf_emb,
-        }
+            dyn = mask_mix_db_from_dynamics(chunk_out["dynamics_16"])  # P0-8: zero dynamics[:, 8] (mix_db)
+            traj = chunk_out["trajectory"]
+            dyn_s = dyn * (1.0 / math.sqrt(512.0))
+            traj_s = traj * (1.0 / math.sqrt(512.0))
+
+            seeds: dict[str, torch.Tensor] = {
+                "v_timbre_inst": torch.cat([mert, mix_mean, other_m], dim=-1),
+                "v_rhythm_groove": torch.cat([drums_m, bass_m, dyn_s], dim=-1),
+                "v_vocal_lyric": torch.cat([vocal_m, mulan], dim=-1),
+                "v_harmony_melody": torch.cat([mert, other_m], dim=-1),
+                "v_production_era": torch.cat([clap2, mix_mean], dim=-1),
+                "v_section_arc": torch.cat([ac_mrl, mix_std, traj_s], dim=-1),
+                "v_semantic_mood": torch.cat([mulan, clap2_l], dim=-1),
+                "v_taste_direct": cf_emb,
+            }
+        else:
+            seeds = {
+                "v_timbre_inst": clap2_l,
+                "v_rhythm_groove": clap2,
+                "v_vocal_lyric": mulan,
+                "v_harmony_melody": mert,
+                "v_production_era": clap2_l,
+                "v_section_arc": ac_mrl,
+                "v_semantic_mood": mulan,
+                "v_taste_direct": cf_emb,
+            }
 
         outs: list[torch.Tensor] = []
         for idx, name in enumerate(ASPECT_NAMES_8):
@@ -673,6 +926,21 @@ class EncoderV3ChunkAggNet(nn.Module):
     def set_aspect_zca(self, mu: torch.Tensor, mat: torch.Tensor, *, enabled: bool = True) -> None:
         """Install frozen per-aspect P0-1 ZCA whitening transform into `self.agg_net`."""
         self.agg_net.set_aspect_zca(mu, mat, enabled=enabled)
+
+    @torch.no_grad()
+    def fit_aspect_seed_projections_svd(
+        self,
+        chunk_heads: Mapping[str, np.ndarray | torch.Tensor],
+        *,
+        fit_mask: np.ndarray | torch.Tensor | None = None,
+        whiten_eps: float | None = None,
+    ) -> dict[str, Any]:
+        """Fit train-only centered interleaved SVD projections into `self.aspect_bank` (zero test leakage)."""
+        return self.aspect_bank.fit_seed_projections_svd(
+            chunk_heads,
+            fit_mask=fit_mask,
+            whiten_eps=whiten_eps,
+        )
 
     def clear_aspect_zca(self) -> None:
         self.agg_net.clear_aspect_zca()

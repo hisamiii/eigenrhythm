@@ -40,6 +40,7 @@ from eigenrhythm.audio_hstu import (  # noqa: E402
     GradedEngagement,
     SlowMemoryInput,
     TrackV3Features,
+    compute_catalog_bg_gram,
     compute_emb_norm_vs_playcount_corr,
 )
 from eigenrhythm.audio_hstu.config import (  # noqa: E402
@@ -963,15 +964,17 @@ def build_hstu_user_batches_ug1k(
     s_idx = np.zeros((U, l_slow), dtype=np.int64)
     s_plays = np.zeros((U, l_slow), dtype=np.float32)
     s_sticky = np.zeros((U, l_slow), dtype=np.float32)
+    s_rec = np.zeros((U, l_slow), dtype=np.float32)
     s_mask = np.zeros((U, l_slow), dtype=bool)
 
     for u_i, sp in enumerate(c_splits):
         ev = sp.train_events  # chronologically sorted [(ts, track_idx), ...]
         if not ev:
             continue
-        # Track cumulative causal play counts, true inter-event dt, and true session IDs over full train history
-        # (w2_audit_er_13: never re-anchor dt/sess after fast-window truncation!)
+        # Track cumulative causal play counts, last-listen position, true inter-event dt, and true session IDs
+        # over full train history (w2_audit_er_13: never re-anchor dt/sess after fast-window truncation!)
         cum_counts: dict[int, int] = {}
+        last_pos: dict[int, int] = {}
         ev_plays = np.empty(len(ev), dtype=np.float32)
         ev_dt = np.empty(len(ev), dtype=np.float32)
         ev_sess = np.empty(len(ev), dtype=np.int64)
@@ -981,6 +984,7 @@ def build_hstu_user_batches_ug1k(
             t_int = int(tid)
             c = cum_counts.get(t_int, 0) + 1
             cum_counts[t_int] = c
+            last_pos[t_int] = j
             ev_plays[j] = float(c)
             dt = max(0, int(ts) - prev_ts) if j > 0 else 0
             if j > 0 and dt >= 1800:
@@ -1003,12 +1007,14 @@ def build_hstu_user_batches_ug1k(
             h_plays[u_i, j] = pl_f[j]
             h_tier[u_i, j] = ENGAGEMENT_TIER_STICKY if pl_f[j] >= 3.0 else ENGAGEMENT_TIER_EXPLORATORY
 
-        # Slow memory: top-l_slow unique tracks by play count
+        # Slow memory: top-l_slow unique tracks by play count (with causal normalized recency in (0, 1])
+        n_ev_tot = float(max(len(ev), 1))
         items_sorted = sorted(cum_counts.items(), key=lambda kv: (-kv[1], kv[0]))[:l_slow]
         for j, (tid, cnt) in enumerate(items_sorted):
             s_idx[u_i, j] = int(tid)
             s_plays[u_i, j] = float(cnt)
             s_sticky[u_i, j] = 1.0 if cnt >= 3 else 0.0
+            s_rec[u_i, j] = float(last_pos[tid] + 1) / n_ev_tot
             s_mask[u_i, j] = True
 
     return {
@@ -1022,6 +1028,7 @@ def build_hstu_user_batches_ug1k(
         "s_idx": s_idx,
         "s_plays": s_plays,
         "s_sticky": s_sticky,
+        "s_rec": s_rec,
         "s_mask": s_mask,
     }
 
@@ -1174,62 +1181,84 @@ def score_hstu_catalog(
     g_u_all = np.empty((U, M), dtype=np.float32)
     q_pos_all = np.empty((U, int(hstu.cfg.n_pos_prototypes), M, Da), dtype=np.float16)
 
-    for u0 in range(0, U, user_bs):
-        u1 = min(u0 + user_bs, U)
-        h_idx = torch.from_numpy(user_batches["h_idx"][u0:u1]).to(device=device, dtype=torch.long)
-        h_mask = torch.from_numpy(user_batches["h_mask"][u0:u1]).to(device=device, dtype=torch.bool)
-        eng = GradedEngagement(
-            tier=torch.from_numpy(user_batches["h_tier"][u0:u1]).to(device=device, dtype=torch.long),
-            delta_prev_sec=torch.from_numpy(user_batches["h_dt"][u0:u1]).to(device=device, dtype=torch.float32),
-            session_id=torch.from_numpy(user_batches["h_sess"][u0:u1]).to(device=device, dtype=torch.long),
-            play_count=torch.from_numpy(user_batches["h_plays"][u0:u1]).to(device=device, dtype=torch.float32),
-            completion_ratio=torch.from_numpy(user_batches["h_comp"][u0:u1]).to(device=device, dtype=torch.float32),
-            is_skip_proxy=None,
+    # Install exact allow-only catalog background Gram G_all (zero target/sibling leakage) and restore after scoring
+    saved_bg_gram = hstu.catalog_bg_gram.detach().clone()
+    saved_bg_init = hstu.catalog_bg_gram_initialized.detach().clone()
+    try:
+        bg_mask_t = (
+            torch.from_numpy(np.asarray(allow_mask, dtype=bool)).to(device=device, dtype=torch.bool)
+            if allow_mask is not None
+            else None
         )
-        hist_audio = cat_feat.gather_leading(h_idx)
+        g_cat, _ = compute_catalog_bg_gram(c_asp_proj, valid_mask=bg_mask_t)
+        hstu.set_catalog_bg_gram(g_cat)
+        del g_cat, bg_mask_t
 
-        s_idx = torch.from_numpy(user_batches["s_idx"][u0:u1]).to(device=device, dtype=torch.long)
-        s_mask = torch.from_numpy(user_batches["s_mask"][u0:u1]).to(device=device, dtype=torch.bool)
-        slow_mem = SlowMemoryInput(
-            aspects=cat_feat.gather_leading(s_idx).aspects,
-            play_count=torch.from_numpy(user_batches["s_plays"][u0:u1]).to(device=device, dtype=torch.float32),
-            sticky_flag=torch.from_numpy(user_batches["s_sticky"][u0:u1]).to(device=device, dtype=torch.float32),
-            valid_mask=s_mask,
-        )
-
-        user_state = hstu.encode_user_state(
-            hist_audio,
-            eng,
-            h_mask,
-            slow_memory=slow_mem,
-            pure_audio_only=pure_audio_only,
-        )
-        g_u_all[u0:u1] = user_state["g_u"].float().cpu().numpy()
-        q_pos_all[u0:u1] = user_state["q_pos"].float().cpu().numpy().astype(np.float16)
-
-        for c0 in range(0, N, cand_chunk):
-            c1 = min(c0 + cand_chunk, N)
-            cand_sub = TrackV3Features(
-                aspects=cat_asp_t[c0:c1],
-                arc_tokens=cat_arc_t[c0:c1],
-                dynamics_16=cat_dyn_t[c0:c1],
+        s_rec_arr = user_batches.get("s_rec")
+        for u0 in range(0, U, user_bs):
+            u1 = min(u0 + user_bs, U)
+            h_idx = torch.from_numpy(user_batches["h_idx"][u0:u1]).to(device=device, dtype=torch.long)
+            h_mask = torch.from_numpy(user_batches["h_mask"][u0:u1]).to(device=device, dtype=torch.bool)
+            eng = GradedEngagement(
+                tier=torch.from_numpy(user_batches["h_tier"][u0:u1]).to(device=device, dtype=torch.long),
+                delta_prev_sec=torch.from_numpy(user_batches["h_dt"][u0:u1]).to(device=device, dtype=torch.float32),
+                session_id=torch.from_numpy(user_batches["h_sess"][u0:u1]).to(device=device, dtype=torch.long),
+                play_count=torch.from_numpy(user_batches["h_plays"][u0:u1]).to(device=device, dtype=torch.float32),
+                completion_ratio=torch.from_numpy(user_batches["h_comp"][u0:u1]).to(device=device, dtype=torch.float32),
+                is_skip_proxy=None,
             )
-            out_raw = hstu.score_candidates(
-                user_state,
-                cand_sub,
-                cand_r_top5=r_top5_cat[c0:c1],
-                apply_csls=False,
+            hist_audio = cat_feat.gather_leading(h_idx)
+
+            s_idx = torch.from_numpy(user_batches["s_idx"][u0:u1]).to(device=device, dtype=torch.long)
+            s_mask = torch.from_numpy(user_batches["s_mask"][u0:u1]).to(device=device, dtype=torch.bool)
+            slow_mem = SlowMemoryInput(
+                aspects=cat_feat.gather_leading(s_idx).aspects,
+                play_count=torch.from_numpy(user_batches["s_plays"][u0:u1]).to(device=device, dtype=torch.float32),
+                sticky_flag=torch.from_numpy(user_batches["s_sticky"][u0:u1]).to(device=device, dtype=torch.float32),
+                valid_mask=s_mask,
+                recency=(
+                    torch.from_numpy(s_rec_arr[u0:u1]).to(device=device, dtype=torch.float32)
+                    if s_rec_arr is not None
+                    else None
+                ),
+            )
+
+            user_state = hstu.encode_user_state(
+                hist_audio,
+                eng,
+                h_mask,
+                slow_memory=slow_mem,
                 pure_audio_only=pure_audio_only,
             )
-            out_csls = hstu.score_candidates(
-                user_state,
-                cand_sub,
-                cand_r_top5=r_top5_cat[c0:c1],
-                apply_csls=True,
-                pure_audio_only=pure_audio_only,
-            )
-            scores_raw[u0:u1, c0:c1] = out_raw["logits"].float().cpu().numpy()
-            scores_csls[u0:u1, c0:c1] = out_csls["logits"].float().cpu().numpy()
+            g_u_all[u0:u1] = user_state["g_u"].float().cpu().numpy()
+            q_pos_all[u0:u1] = user_state["q_pos"].float().cpu().numpy().astype(np.float16)
+
+            for c0 in range(0, N, cand_chunk):
+                c1 = min(c0 + cand_chunk, N)
+                cand_sub = TrackV3Features(
+                    aspects=cat_asp_t[c0:c1],
+                    arc_tokens=cat_arc_t[c0:c1],
+                    dynamics_16=cat_dyn_t[c0:c1],
+                )
+                out_raw = hstu.score_candidates(
+                    user_state,
+                    cand_sub,
+                    cand_r_top5=r_top5_cat[c0:c1],
+                    apply_csls=False,
+                    pure_audio_only=pure_audio_only,
+                )
+                out_csls = hstu.score_candidates(
+                    user_state,
+                    cand_sub,
+                    cand_r_top5=r_top5_cat[c0:c1],
+                    apply_csls=True,
+                    pure_audio_only=pure_audio_only,
+                )
+                scores_raw[u0:u1, c0:c1] = out_raw["logits"].float().cpu().numpy()
+                scores_csls[u0:u1, c0:c1] = out_csls["logits"].float().cpu().numpy()
+    finally:
+        hstu.catalog_bg_gram.copy_(saved_bg_gram)
+        hstu.catalog_bg_gram_initialized.copy_(saved_bg_init)
 
     assert_finite_array(scores_raw, "hstu.scores_raw")
     assert_finite_array(scores_csls, "hstu.scores_csls")
