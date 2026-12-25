@@ -1,12 +1,18 @@
-"""EigenRhythm V4 acoustic front-end upgrades (Exp 4c).
+"""EigenRhythm V4 Frontier Research Modules."""
 
-Exports:
-  - `DualRes32kStereoStem`: 32 kHz stereo dual-resolution (`n_fft=512` + `4096`) Mid/Side STFT stem
-    with independent per-block LayerNorm (`P7-03` mono/stereo invariance) and XLA static-shape safety.
-  - `rms_normalize_tanh` / `rms_normalize_tanh_torch`: single-pass `-16 dBFS` RMS normalization
-    with C1-smooth tanh soft-limiting and silence (`rms < 1e-8`) NaN safety.
-"""
+from __future__ import annotations
 
+from eigenrhythm.v4.bayes_cal import (
+    BayesCalConfig,
+    BayesRidgeResult,
+    apply_bayes_cal,
+    bayesian_ridge_score_and_variance,
+    build_user_ridge_system,
+    cholesky_predictive_variance,
+    estimate_user_noise_variance,
+    fit_bayes_cal_hyperparams,
+    fuse_multiview_bayes_cal,
+)
 from eigenrhythm.v4.dual_res_stem import (
     DEFAULT_HOP_LENGTH_32K,
     DEFAULT_N_FFT_LONG,
@@ -15,6 +21,15 @@ from eigenrhythm.v4.dual_res_stem import (
     DualRes32kStereoStem,
     DualResStemConfig,
     compute_cqt_adjacent_semitone_cosines,
+)
+from eigenrhythm.v4.profile2metric import (
+    Profile2MetricConfig,
+    Profile2MetricHypernet,
+    Profile2MetricOutput,
+    UserHistoryStats,
+    compute_user_history_stats,
+    solve_drift_gated_kra_ridge,
+    solve_profile2metric_ridge,
 )
 from eigenrhythm.v4.rms_norm import (
     DEFAULT_LIMITER_CEILING,
@@ -26,8 +41,21 @@ from eigenrhythm.v4.rms_norm import (
     rms_normalize_tanh,
     rms_normalize_tanh_torch,
 )
+from eigenrhythm.v4.songformer_aggnet import (
+    SongFormerAggNetV4,
+    SongFormerAggNetV4Config,
+    SongFormerV4LossOutput,
+    compute_chunk_spread,
+    compute_dino_core_parity_loss,
+    compute_intra_track_spread_loss,
+    compute_mmd_duration_invariance_loss,
+    compute_section_boundary_loss,
+    compute_songformer_v4_loss,
+)
 
 __all__ = [
+    "BayesCalConfig",
+    "BayesRidgeResult",
     "DEFAULT_HOP_LENGTH_32K",
     "DEFAULT_LIMITER_CEILING",
     "DEFAULT_LIMITER_KNEE",
@@ -38,9 +66,32 @@ __all__ = [
     "DEFAULT_SILENCE_RMS_FLOOR",
     "DualRes32kStereoStem",
     "DualResStemConfig",
+    "Profile2MetricConfig",
+    "Profile2MetricHypernet",
+    "Profile2MetricOutput",
+    "SongFormerAggNetV4",
+    "SongFormerAggNetV4Config",
+    "SongFormerV4LossOutput",
+    "UserHistoryStats",
+    "apply_bayes_cal",
+    "bayesian_ridge_score_and_variance",
+    "build_user_ridge_system",
+    "cholesky_predictive_variance",
+    "compute_chunk_spread",
     "compute_cqt_adjacent_semitone_cosines",
+    "compute_dino_core_parity_loss",
+    "compute_intra_track_spread_loss",
+    "compute_mmd_duration_invariance_loss",
+    "compute_section_boundary_loss",
+    "compute_songformer_v4_loss",
+    "compute_user_history_stats",
     "dbfs_to_linear",
+    "estimate_user_noise_variance",
+    "fit_bayes_cal_hyperparams",
+    "fuse_multiview_bayes_cal",
     "linear_to_dbfs",
     "rms_normalize_tanh",
     "rms_normalize_tanh_torch",
+    "solve_drift_gated_kra_ridge",
+    "solve_profile2metric_ridge",
 ]
