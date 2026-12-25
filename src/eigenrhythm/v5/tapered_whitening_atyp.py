@@ -32,6 +32,8 @@ import numpy as np
 import torch
 import torch.nn as nn
 
+from eigenrhythm.device import amp_device_type, is_tpu_or_xla_device
+
 
 def _assert_finite_np(arr: np.ndarray, label: str) -> np.ndarray:
     a = np.asarray(arr)
@@ -329,16 +331,18 @@ class TaperedAspectZCALayer(nn.Module):
 
     def forward(self, aspects: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Transform `(..., M, Da)` -> `(whitened (..., M, Da), log_atyp (..., M), z_atyp (..., M))` in FP32."""
-        if not torch.isfinite(aspects).all():
-            raise ValueError("FAIL-CLOSED: non-finite aspects passed to TaperedAspectZCALayer")
-        x = aspects.float()
-        x_n = x / x.norm(dim=-1, keepdim=True).clamp_min(1e-6)
-        xc = x_n - self.mu.to(device=x.device, dtype=torch.float32)
-        xw = torch.einsum("...md,mde->...me", xc, self.mat.to(device=x.device, dtype=torch.float32))
-        maha_sq = (xw * xw).sum(dim=-1)
-        log_atyp = torch.log(maha_sq.clamp_min(1e-8))
-        z_atyp = (log_atyp - self.atyp_mean.to(device=x.device)) / self.atyp_std.to(device=x.device).clamp_min(1e-4)
-        out = xw / torch.sqrt(maha_sq.clamp_min(1e-12)).unsqueeze(-1).clamp_min(1e-6)
+        if (not torch.compiler.is_compiling()) and (not is_tpu_or_xla_device(aspects.device)):
+            if not bool(torch.isfinite(aspects).all()):
+                raise ValueError("FAIL-CLOSED: non-finite aspects passed to TaperedAspectZCALayer")
+        with torch.amp.autocast(device_type=amp_device_type(aspects), enabled=False):
+            x = aspects.float()
+            x_n = x / x.norm(dim=-1, keepdim=True).clamp_min(1e-6)
+            xc = x_n - self.mu.to(device=x.device, dtype=torch.float32)
+            xw = torch.einsum("...md,mde->...me", xc, self.mat.to(device=x.device, dtype=torch.float32))
+            maha_sq = (xw * xw).sum(dim=-1)
+            log_atyp = torch.log(maha_sq.clamp_min(1e-8))
+            z_atyp = (log_atyp - self.atyp_mean.to(device=x.device)) / self.atyp_std.to(device=x.device).clamp_min(1e-4)
+            out = xw / torch.sqrt(maha_sq.clamp_min(1e-12)).unsqueeze(-1).clamp_min(1e-6)
         return out.to(dtype=aspects.dtype), log_atyp, z_atyp
 
 

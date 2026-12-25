@@ -369,44 +369,79 @@ def estimate_v6e1_hbm_gib(
     encoder_cfg: EncoderV3Config,
     hstu_cfg: AudioHSTUConfig,
     *,
+    mode: str = "joint_cotrain",
     batch_size: int = 32,
     u_static: int = 1024,
     micro_bs: int = 16,
+    packed_windows_per_mb: int = 0,
     queue_size: int = 512,
     unfreeze_top_blocks: int = 4,
     enable_self_distill: bool = False,
     anchor_622b_active: bool = True,
     t_frames: int = 1440,
 ) -> dict[str, float]:
-    """Analytic HBM breakdown (GiB) for `V6E1` (`32.0 GiB` total HBM) with host-streamed micro-batch audio."""
-    # Exact parameter counts at production scale (or scaled proportionally for smaller configs)
+    """Analytic HBM breakdown (GiB) for `V6E1` (`32.0 GiB` total HBM) calibrated to `docs/V6E1_MFU_PLAYBOOK.md`.
+
+    Uses real `T_seq = round(t_frames / 6)` (`T=240` at `t_frames=1440` with `drop_ratio=0.0`),
+    distinct `hstu_only` / `stage1_encoder` / `joint_cotrain` footprints, static packed-window
+    caps (`packed_windows_per_mb`), and fixed `torch_xla.utils.checkpoint` Pass-3 activations.
+    """
+    eff_mode = str(mode).strip() or "joint_cotrain"
+    if eff_mode not in ("joint_cotrain", "stage1_encoder", "hstu_only"):
+        raise ValueError(f"Unsupported mode={eff_mode!r} for estimate_v6e1_hbm_gib")
+    has_enc = eff_mode in ("stage1_encoder", "joint_cotrain")
+    has_hstu = eff_mode in ("hstu_only", "joint_cotrain")
+
+    # Exact instantiated parameter counts at production scale (`docs/V6E1_MFU_PLAYBOOK.md` Section 1.2)
     d = encoder_cfg.d_model
     l_enc = encoder_cfg.n_layers
     p_trunk_per_layer = (
         d * (2 * d + 2 * (d * encoder_cfg.n_kv_heads // encoder_cfg.n_heads) + (d * encoder_cfg.n_kv_heads // encoder_cfg.n_heads) + d)
         + 3 * d * encoder_cfg.ffn_dim
     )
-    p_enc_total = l_enc * p_trunk_per_layer + 55_000_000 * (d / 1024.0) ** 2
-    p_enc_train = min(p_enc_total, unfreeze_top_blocks * p_trunk_per_layer + 55_000_000 * (d / 1024.0) ** 2)
-    p_hstu_total = 49_402_987.0 * (hstu_cfg.d_model / 768.0) ** 2
-    p_total = p_enc_total + p_hstu_total
-    p_train = p_enc_train + p_hstu_total
+    p_enc_total = l_enc * p_trunk_per_layer + 73_790_000.0 * (d / 1024.0) ** 2
+    p_enc_train = min(p_enc_total, unfreeze_top_blocks * p_trunk_per_layer + 60_500_000.0 * (d / 1024.0) ** 2)
+    p_hstu_total = 49_505_020.0 * (hstu_cfg.d_model / 768.0) ** 2
+    p_hstu_train = 48_980_732.0 * (hstu_cfg.d_model / 768.0) ** 2
+    p_total = (p_enc_total if has_enc else 0.0) + (p_hstu_total if has_hstu else 0.0)
+    p_train = (p_enc_train if has_enc else 0.0) + (p_hstu_train if has_hstu else 0.0)
 
     gib = float(1024**3)
     weights_gib = (p_total * 2.0 + p_train * 4.0) / gib
     grads_gib = (p_train * 4.0) / gib
     opt_gib = (p_train * 8.0) / gib
-    ema_gib = (p_enc_total * 2.0) / gib if enable_self_distill else 0.0
-    ref_622b_gib = (p_enc_total * 2.0) / gib if anchor_622b_active else 0.0
-    # Only the `[s0:s1]` bf16 micro-batch window slice is resident on HBM (host streams full U=1024!)
-    mb_win_gib = (micro_bs * encoder_cfg.max_windows * 240 * int(t_frames) * 2.0) / gib
-    # Pass-1/3 micro-batch activations with selective checkpointing
-    enc_act_gib = (micro_bs * encoder_cfg.max_windows * 128 * d * 2.0 * 32.0) / gib
-    hstu_act_gib = (batch_size * hstu_cfg.max_fast_len * hstu_cfg.d_model * 2.0 * 48.0 + batch_size * (u_static + queue_size) * 32.0) / gib
+    ema_gib = (p_enc_total * 2.0) / gib if (has_enc and enable_self_distill) else 0.0
+    ref_622b_gib = (p_enc_total * 2.0) / gib if (has_enc and anchor_622b_active) else 0.0
+
+    # Real MXU-stem sequence length (1440 frames / stride 6 = 240 tokens under from_622b_warmstart drop_ratio=0)
+    t_seq = max(1, int(round(int(t_frames) / 6.0)))
+    raw_b_win = max(1, int(micro_bs)) * max(1, int(encoder_cfg.max_windows))
+    pack_cap = int(packed_windows_per_mb)
+    b_win = min(raw_b_win, pack_cap) if pack_cap > 0 else raw_b_win
+
+    # Only the `[s0:s1]` bf16 micro-batch window slice is resident on HBM (host streams full U=1024)
+    mb_win_gib = (micro_bs * encoder_cfg.max_windows * 240 * int(t_frames) * 2.0) / gib if has_enc else 0.0
+    # Pass-3 encoder activations at T=240 with torch_xla.utils.checkpoint (stacked_l + 4L ckpt + 5x FP32 pools + 8x aspects)
+    enc_act_gib = (b_win * t_seq * d * 2.0 * 155.0) / gib if has_enc else 0.0
+    # AudioHSTU 8L activations + FP32 (B, H, L, L) rel-bias attention + slow bank + candidate scoring
+    hstu_act_gib = (
+        (
+            batch_size * hstu_cfg.max_fast_len * hstu_cfg.d_model * 2.0 * 140.0
+            + batch_size * hstu_cfg.n_heads * (hstu_cfg.max_fast_len ** 2) * 4.0 * 12.0
+            + batch_size * (u_static + queue_size) * 128.0
+        )
+        / gib
+        if has_hstu
+        else 0.0
+    )
     # Differentiable per-aspect Ridge SPD Gram matrix + implicit adjoint workspace (FP32)
-    ridge_pcg_gib = (batch_size * encoder_cfg.n_aspects * (encoder_cfg.d_aspect ** 2) * 4.0 * 2.0) / gib
+    ridge_pcg_gib = (
+        (batch_size * encoder_cfg.n_aspects * (encoder_cfg.d_aspect ** 2) * 4.0 * 2.0) / gib
+        if has_hstu
+        else 0.0
+    )
     cache_gib = ((u_static + queue_size) * (encoder_cfg.n_aspects + encoder_cfg.n_arc_tokens) * encoder_cfg.d_aspect * 8.0) / gib
-    xla_ws_gib = 4.50
+    xla_ws_gib = 6.0 if eff_mode == "joint_cotrain" else (4.5 if eff_mode == "stage1_encoder" else 2.5)
     peak_gib = (
         weights_gib
         + grads_gib
@@ -421,6 +456,9 @@ def estimate_v6e1_hbm_gib(
         + xla_ws_gib
     )
     return {
+        "t_seq": float(t_seq),
+        "b_win_per_mb": float(b_win if has_enc else 0),
+        "packed_windows_per_mb": float(pack_cap),
         "weights_gib": round(weights_gib, 3),
         "grads_gib": round(grads_gib, 3),
         "optimizer_gib": round(opt_gib, 3),
@@ -1787,13 +1825,15 @@ class RawAudioWindowStore:
         self,
         shard_dir: str | Path,
         *,
-        vocal_dim: int = 1280,
+        vocal_dim: int = 2048,
+        vocal_teacher_dir: str | Path | None = None,
         local_tar_root: str | Path | None = None,
         max_decode_s: float | None = None,
     ):
         self.shard_dir = Path(shard_dir)
         if not self.shard_dir.is_dir():
             raise FileNotFoundError(f"Raw audio shard directory not found: {self.shard_dir}")
+        self.vocal_teacher_dir = Path(vocal_teacher_dir) if vocal_teacher_dir else self.shard_dir
 
         meta_p = self.shard_dir / "window_store_meta.json"
         self.meta: dict[str, Any] = json.loads(meta_p.read_text(encoding="utf-8")) if meta_p.is_file() else {}
@@ -1818,6 +1858,7 @@ class RawAudioWindowStore:
             backend = OnTheFlyTarWindowStore(
                 self.shard_dir,
                 vocal_dim=self.vocal_dim,
+                vocal_teacher_dir=self.vocal_teacher_dir,
                 local_tar_root=local_tar_root,
                 max_decode_s=max_decode_s,
             )
@@ -1839,7 +1880,11 @@ class RawAudioWindowStore:
             return
 
         if raw_mode == "sharded_u8":
-            backend_u8 = ShardedCompactWindowStore(self.shard_dir, vocal_dim=self.vocal_dim)
+            backend_u8 = ShardedCompactWindowStore(
+                self.shard_dir,
+                vocal_dim=self.vocal_dim,
+                vocal_teacher_dir=self.vocal_teacher_dir,
+            )
             self._backend = backend_u8
             self.window_feats = None
             self.window_aux = None
@@ -1877,7 +1922,9 @@ class RawAudioWindowStore:
             self.vocal_teacher_mask,
             self.vocal_teacher_weight,
             self.has_vocal_teachers,
-        ) = load_vocal_teacher_arrays(self.shard_dir, n_slots=self.n_slots)
+        ) = load_vocal_teacher_arrays(
+            self.vocal_teacher_dir, n_slots=self.n_slots, expected_dim=self.vocal_dim
+        )
         self.content_hash = compute_window_store_content_hash(
             self.shard_dir,
             storage_mode="memmap_fp16",
@@ -1973,7 +2020,8 @@ class RawAudioWindowStore:
 def open_raw_audio_window_store(
     store_dir: str | Path,
     *,
-    vocal_dim: int = 1280,
+    vocal_dim: int = 2048,
+    vocal_teacher_dir: str | Path | None = None,
     local_tar_root: str | Path | None = None,
     max_decode_s: float | None = None,
 ) -> RawAudioWindowStore:
@@ -1981,6 +2029,7 @@ def open_raw_audio_window_store(
     return RawAudioWindowStore(
         store_dir,
         vocal_dim=vocal_dim,
+        vocal_teacher_dir=vocal_teacher_dir,
         local_tar_root=local_tar_root,
         max_decode_s=max_decode_s,
     )
@@ -2002,7 +2051,7 @@ class DeterministicHashAudioStore:
         dynamics_dim: int = 16,
         max_windows: int = 6,
         t_frames: int = 36,
-        vocal_dim: int = 1280,
+        vocal_dim: int = 2048,
         seed: int = 1337,
     ):
         self.n_aspects = int(n_aspects)
@@ -2734,6 +2783,7 @@ def _find_shared_frozen_prefix_layers(
         or int(rc.loop_upper_repeats) > 1
         or bool(ce.use_block_attnres)
         or bool(re_ce.use_block_attnres)
+        or bool(c.use_esc) != bool(rc.use_esc)
         or len(ce.layers) != len(re_ce.layers)
         or len(ce.layers) == 0
     ):
@@ -5100,6 +5150,7 @@ def run_mega_training(
     mega_shard_dir: str | Path,
     out_dir: Path,
     audio_shard_dir: str | Path | None = None,
+    vocal_teacher_dir: str | Path | None = None,
     preextracted_emb_path: str | Path | None = None,
     resume_path: str | Path | None = None,
     init_hstu_ckpt: str | Path | None = None,
@@ -5470,11 +5521,22 @@ def run_mega_training(
             for p in ema_encoder.parameters():
                 p.requires_grad = False
         if audio_shard_dir:
+            eff_vocal_dir = vocal_teacher_dir if (vocal_teacher_dir is not None and str(vocal_teacher_dir).strip()) else None
+            if eff_vocal_dir is not None and not Path(eff_vocal_dir).is_dir():
+                raise FileNotFoundError(
+                    f"FAIL-CLOSED: --vocal-teacher-dir not found: {eff_vocal_dir}"
+                )
             raw_store = open_raw_audio_window_store(
                 audio_shard_dir,
                 vocal_dim=enc_cfg.teacher_vocal_lyric_dim,
+                vocal_teacher_dir=eff_vocal_dir,
                 local_tar_root=local_tar_root,
             )
+            if eff_vocal_dir is not None and not raw_store.has_vocal_teachers:
+                raise RuntimeError(
+                    f"FAIL-CLOSED: --vocal-teacher-dir {eff_vocal_dir} was specified, "
+                    "but required vocal_teacher_{emb,mask,weight}.npy arrays were not loaded!"
+                )
             audio_source = f"raw_audio_shards:{audio_shard_dir}"
         elif bool(allow_synthetic_smoke):
             raw_store = DeterministicHashAudioStore(
@@ -6475,6 +6537,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--init-encoder-ckpt", type=str, default="", help="Optional EncoderV3 checkpoint to initialize joint co-train")
     p.add_argument("--mega-shard-dir", type=str, default="", help="Path to outputs/wave0_multi_source_mega/shards")
     p.add_argument("--audio-shard-dir", type=str, default="", help="Optional read-only dir of multi-window audio .npy shards")
+    p.add_argument("--vocal-teacher-dir", type=str, default="", help="Optional read-only dir containing slot-aligned AuT vocal_teacher_{emb,mask,weight}.npy (defaults to --audio-shard-dir)")
     p.add_argument("--local-tar-root", type=str, default="", help="Optional local/Drive root dir for on_the_fly tar window stores")
     p.add_argument("--preextracted-emb-path", type=str, default="", help="Optional pre-extracted embeddings dir/.npz/.pt for hstu_only")
     p.add_argument("--out-dir", type=str, default="data/train_731_v6e1")
@@ -6626,18 +6689,27 @@ def main(argv: list[str] | None = None) -> int:
         seed=args.seed,
     )
 
-    enc_cfg = EncoderV3Config.base() if cfg.preset == "base" else EncoderV3Config.tiny()
+    enc_cfg = (
+        EncoderV3Config.from_622b_warmstart()
+        if cfg.preset == "base"
+        else EncoderV3Config.tiny()
+    )
     hstu_cfg = AudioHSTUConfig.base() if cfg.preset == "base" else AudioHSTUConfig.tiny(d_aspect=enc_cfg.d_aspect)
+    anchor_budget_active = (cfg.mode in ("stage1_encoder", "joint_cotrain")) and (
+        float(cfg.anchor_622b_weight) > 0.0 or float(cfg.anchor_v3_aspect_weight) > 0.0
+    ) and (bool(cfg.warmstart_622b) or bool(args.init_encoder_ckpt) or bool(args.print_hbm_budget))
     budget = estimate_v6e1_hbm_gib(
         enc_cfg,
         hstu_cfg,
+        mode=cfg.mode,
         batch_size=cfg.batch_size,
         u_static=cfg.u_static,
         micro_bs=cfg.micro_bs,
+        packed_windows_per_mb=cfg.packed_windows_per_mb,
         queue_size=cfg.queue_size,
         unfreeze_top_blocks=cfg.unfreeze_top_blocks,
         enable_self_distill=cfg.enable_self_distill,
-        anchor_622b_active=(bool(cfg.warmstart_622b) and float(cfg.anchor_622b_weight) > 0.0),
+        anchor_622b_active=anchor_budget_active,
     )
     if args.print_hbm_budget:
         print(json.dumps(budget, indent=2), flush=True)
@@ -6662,6 +6734,7 @@ def main(argv: list[str] | None = None) -> int:
         mega_shard_dir=args.mega_shard_dir,
         out_dir=out_dir,
         audio_shard_dir=args.audio_shard_dir or None,
+        vocal_teacher_dir=args.vocal_teacher_dir or None,
         preextracted_emb_path=args.preextracted_emb_path or None,
         resume_path=args.resume or None,
         init_hstu_ckpt=args.init_hstu_ckpt or None,

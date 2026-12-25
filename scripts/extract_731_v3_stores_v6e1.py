@@ -194,6 +194,7 @@ def load_vocal_teacher_arrays(
     shard_dir: Path,
     *,
     n_slots: int,
+    expected_dim: int | None = None,
 ) -> tuple[np.ndarray | None, np.ndarray | None, np.ndarray | None, bool]:
     """Open optional slot-aligned `vocal_teacher_{emb,mask,weight}.npy` memmaps with fail-closed shape checks."""
     v_emb_p = shard_dir / "vocal_teacher_emb.npy"
@@ -204,6 +205,11 @@ def load_vocal_teacher_arrays(
     v_wgt = np.load(v_wgt_p, mmap_mode="r") if v_wgt_p.is_file() else None
     if v_emb is not None and (v_emb.ndim != 2 or int(v_emb.shape[0]) < int(n_slots)):
         raise ValueError(f"FAIL-CLOSED: vocal_teacher_emb shape={v_emb.shape} incompatible with n_slots={n_slots}")
+    if v_emb is not None and expected_dim is not None and int(v_emb.shape[1]) != int(expected_dim):
+        raise ValueError(
+            f"FAIL-CLOSED: vocal_teacher_emb dim={int(v_emb.shape[1])} != expected vocal_dim={int(expected_dim)} "
+            f"in {shard_dir} (align EncoderV3Config.teacher_vocal_lyric_dim with AuT --teacher-dim!)"
+        )
     if v_msk is not None and (v_msk.ndim != 1 or int(v_msk.shape[0]) < int(n_slots)):
         raise ValueError(f"FAIL-CLOSED: vocal_teacher_mask shape={v_msk.shape} incompatible with n_slots={n_slots}")
     if v_wgt is not None and (v_wgt.ndim != 1 or int(v_wgt.shape[0]) < int(n_slots)):
@@ -293,7 +299,13 @@ def compute_window_store_content_hash(
 class ShardedCompactWindowStore:
     """Read-only `RawAudioWindowStore`-compatible reader for `sharded_u8` window stores."""
 
-    def __init__(self, shard_dir: str | Path, *, vocal_dim: int = 1280):
+    def __init__(
+        self,
+        shard_dir: str | Path,
+        *,
+        vocal_dim: int = 2048,
+        vocal_teacher_dir: str | Path | None = None,
+    ):
         self.shard_dir = Path(shard_dir)
         meta_p = self.shard_dir / "window_store_meta.json"
         if not meta_p.is_file():
@@ -314,12 +326,15 @@ class ShardedCompactWindowStore:
         raw_slot = np.load(slot_p, mmap_mode="r") if slot_p.is_file() else None
         self.item_to_slot = validate_item_to_slot(raw_slot, n_slots=self.n_slots)
         self.max_item_id = int(self.item_to_slot.shape[0]) if self.item_to_slot is not None else self.n_slots
+        self.vocal_teacher_dir = Path(vocal_teacher_dir) if vocal_teacher_dir else self.shard_dir
         (
             self.vocal_teacher_emb,
             self.vocal_teacher_mask,
             self.vocal_teacher_weight,
             self.has_vocal_teachers,
-        ) = load_vocal_teacher_arrays(self.shard_dir, n_slots=self.n_slots)
+        ) = load_vocal_teacher_arrays(
+            self.vocal_teacher_dir, n_slots=self.n_slots, expected_dim=self.vocal_dim
+        )
         self.content_hash = compute_window_store_content_hash(
             self.shard_dir,
             storage_mode="sharded_u8",
@@ -419,7 +434,8 @@ class OnTheFlyTarWindowStore:
         self,
         shard_dir: str | Path,
         *,
-        vocal_dim: int = 1280,
+        vocal_dim: int = 2048,
+        vocal_teacher_dir: str | Path | None = None,
         local_tar_root: str | Path | None = None,
         max_decode_s: float | None = None,
         max_open_tars: int = 64,
@@ -471,12 +487,15 @@ class OnTheFlyTarWindowStore:
         raw_slot = np.load(slot_p, mmap_mode="r") if slot_p.is_file() else None
         self.item_to_slot = validate_item_to_slot(raw_slot, n_slots=self.n_slots)
         self.max_item_id = int(self.item_to_slot.shape[0]) if self.item_to_slot is not None else self.n_slots
+        self.vocal_teacher_dir = Path(vocal_teacher_dir) if vocal_teacher_dir else self.shard_dir
         (
             self.vocal_teacher_emb,
             self.vocal_teacher_mask,
             self.vocal_teacher_weight,
             self.has_vocal_teachers,
-        ) = load_vocal_teacher_arrays(self.shard_dir, n_slots=self.n_slots)
+        ) = load_vocal_teacher_arrays(
+            self.vocal_teacher_dir, n_slots=self.n_slots, expected_dim=self.vocal_dim
+        )
         self.content_hash = compute_window_store_content_hash(
             self.shard_dir,
             storage_mode="on_the_fly",
@@ -785,6 +804,87 @@ def slice_two_windows(wav: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     return slice_multi_windows(wav, max_windows=2)
 
 
+def load_train_only_622b_heads_for_svd(
+    emb_622b_dir: Path,
+    mega_shard_dir: Path,
+) -> tuple[dict[str, np.ndarray], np.ndarray, dict[str, Any]]:
+    """Load read-only `#622b` catalog heads + strictly train-only (`user_split==0`, non-val) SVD fit mask.
+
+    Verifies `mega_shard_dir/manifest.json` reports `zero_overlap_verified=True` and `final_test_touched!=True`,
+    and excludes ALL tracks appearing in `user_split==1` validation users so `fit_seed_projections_svd` has
+    zero leakage against val, bench_p6, ug1k, and sealed final_test.
+    """
+    emb_dir = Path(emb_622b_dir)
+    sh_dir = Path(mega_shard_dir)
+    mega_manifest_p = sh_dir / "manifest.json"
+    if not mega_manifest_p.is_file():
+        raise FileNotFoundError(f"FAIL-CLOSED: mega shard manifest not found: {mega_manifest_p}")
+    mega_manifest = json.loads(mega_manifest_p.read_text(encoding="utf-8"))
+    checks = mega_manifest.get("checks") or {}
+    if mega_manifest.get("zero_overlap_verified") is not True or checks.get("final_test_touched") is True:
+        raise RuntimeError(
+            f"FAIL-CLOSED: mega shard manifest failed zero-leakage check "
+            f"(zero_overlap_verified={mega_manifest.get('zero_overlap_verified')!r}, "
+            f"final_test_touched={checks.get('final_test_touched')!r})"
+        )
+
+    ga = np.load(emb_dir / "global_acoustic.npy", mmap_mode="r")
+    c2l = np.load(emb_dir / "clap2_l_emb.npy", mmap_mode="r")
+    acm = np.load(emb_dir / "acoustic_mrl_emb.npy", mmap_mode="r")
+    n_cat = int(ga.shape[0])
+    if ga.ndim != 2 or int(ga.shape[1]) < 1536 or int(c2l.shape[0]) != n_cat or int(acm.shape[0]) != n_cat:
+        raise ValueError(
+            f"FAIL-CLOSED: unexpected #622b head shapes ga={ga.shape}, clap2_l={c2l.shape}, acoustic_mrl={acm.shape}"
+        )
+
+    us = np.load(sh_dir / "user_split.npy", mmap_mode="r")
+    up = np.load(sh_dir / "user_ptr.npy", mmap_mode="r")
+    it = np.load(sh_dir / "item_idx.npy", mmap_mode="r")
+
+    tr_mask = np.zeros(n_cat, dtype=bool)
+    va_mask = np.zeros(n_cat, dtype=bool)
+    for split_val, target_mask in ((0, tr_mask), (1, va_mask)):
+        is_sp = np.asarray(us) == split_val
+        padded = np.empty(int(is_sp.shape[0]) + 2, dtype=np.bool_)
+        padded[0] = False
+        padded[1:-1] = is_sp
+        padded[-1] = False
+        diff = padded[1:].astype(np.int8) - padded[:-1].astype(np.int8)
+        for u0, u1 in zip(np.nonzero(diff == 1)[0].tolist(), np.nonzero(diff == -1)[0].tolist(), strict=True):
+            ev0 = int(up[u0])
+            ev1 = int(up[u1])
+            for pos in range(ev0, ev1, 4_000_000):
+                sl = it[pos : min(pos + 4_000_000, ev1)]
+                if sl.size > 0:
+                    valid_sl = sl[(sl >= 0) & (sl < n_cat)]
+                    if valid_sl.size > 0:
+                        target_mask[valid_sl] = True
+
+    fit_mask = tr_mask & (~va_mask)
+    fit_idx = np.flatnonzero(fit_mask)
+    if fit_idx.size < 2048:
+        raise RuntimeError(f"FAIL-CLOSED: insufficient train-only SVD fit rows ({fit_idx.size} < 2048)")
+
+    # Slice strictly to train-only rows BEFORE converting fp16 -> fp32 (bounded ~250 MB RAM, zero val/test reads!)
+    ga_tr = np.asarray(ga[fit_idx], dtype=np.float32)
+    heads_tr: dict[str, np.ndarray] = {
+        "mulan_emb": np.ascontiguousarray(ga_tr[:, 0:512]),
+        "clap2_emb": np.ascontiguousarray(ga_tr[:, 512:1024]),
+        "mert_emb": np.ascontiguousarray(ga_tr[:, 1024:1536]),
+        "clap2_l_emb": np.asarray(c2l[fit_idx], dtype=np.float32),
+        "acoustic_mrl_emb": np.asarray(acm[fit_idx], dtype=np.float32),
+    }
+    meta = {
+        "n_catalog": n_cat,
+        "n_train_items_raw": int(tr_mask.sum()),
+        "n_val_items_excluded": int(va_mask.sum()),
+        "n_fit_train_only": int(fit_idx.size),
+        "val_overlap_in_fit": int((fit_mask & va_mask).sum()),
+        "mega_manifest_zero_overlap_verified": True,
+    }
+    return heads_tr, np.ones((fit_idx.size,), dtype=bool), meta
+
+
 def build_v3_init_ckpt(
     ckpt_622b: Path,
     out_path: Path,
@@ -793,6 +893,8 @@ def build_v3_init_ckpt(
     pool_cf_temperature: float = 3.0,
     seed: int = 42,
     svd_seed_fit_npz: Path | None = None,
+    svd_seed_fit_heads: dict[str, np.ndarray] | None = None,
+    svd_seed_fit_mask: np.ndarray | None = None,
     svd_whiten_eps: float | None = None,
 ) -> tuple[EncoderV3ChunkAggNet, dict[str, Any]]:
     torch.manual_seed(int(seed))
@@ -810,7 +912,13 @@ def build_v3_init_ckpt(
         if int(ws_info["loaded_tensors"]) < 450:
             raise RuntimeError(f"Expected ~460 loaded tensors from #622b, got {ws_info}")
     svd_info: dict[str, Any] | None = None
-    if svd_seed_fit_npz is not None:
+    if svd_seed_fit_heads is not None:
+        svd_info = encoder.fit_aspect_seed_projections_svd(
+            svd_seed_fit_heads,
+            fit_mask=svd_seed_fit_mask,
+            whiten_eps=svd_whiten_eps,
+        )
+    elif svd_seed_fit_npz is not None:
         with np.load(svd_seed_fit_npz, allow_pickle=False) as z:
             heads_map = {k: z[k] for k in ("mulan_emb", "clap2_l_emb", "clap2_emb", "mert_emb", "acoustic_mrl_emb") if k in z.files}
             fit_mask = z["allow_mask"] if "allow_mask" in z.files else None

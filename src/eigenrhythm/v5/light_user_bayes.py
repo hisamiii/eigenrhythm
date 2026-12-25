@@ -36,6 +36,8 @@ from scipy.optimize import minimize
 import torch
 import torch.nn as nn
 
+from eigenrhythm.device import amp_device_type, is_tpu_or_xla_device
+
 
 def _assert_finite(arr: np.ndarray, label: str) -> np.ndarray:
     a = np.asarray(arr)
@@ -386,11 +388,12 @@ class AKRRLinBlockSchurLayer(nn.Module):
         cand_aspects: torch.Tensor,  # (B, K, M, Da)
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Return `(pred_mean (B, K), pred_std (B, K))` via exact static-shape Block-Schur Cholesky."""
-        if not (torch.isfinite(hist_aspects).all() and torch.isfinite(cand_aspects).all()):
-            raise ValueError("FAIL-CLOSED: non-finite input aspects in AKRRLinBlockSchurLayer")
+        if (not torch.compiler.is_compiling()) and (not is_tpu_or_xla_device(hist_aspects.device)):
+            if not (bool(torch.isfinite(hist_aspects).all()) and bool(torch.isfinite(cand_aspects).all())):
+                raise ValueError("FAIL-CLOSED: non-finite input aspects in AKRRLinBlockSchurLayer")
         B, L, M, Da = hist_aspects.shape
         device = hist_aspects.device
-        with torch.amp.autocast(device_type=device.type if device.type in ("cuda", "cpu") else "cpu", enabled=False):
+        with torch.amp.autocast(device_type=amp_device_type(hist_aspects), enabled=False):
             hm = hist_mask.bool()
             w_raw = torch.where(hm, hist_weights.float().clamp_min(1e-4), torch.zeros_like(hist_weights.float()))
             L_u = hm.float().sum(dim=-1, keepdim=True).clamp_min(1.0)  # (B, 1)

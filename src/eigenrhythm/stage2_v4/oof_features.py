@@ -390,12 +390,47 @@ class Stage2V4FeatureConfig:
     stage1_contract_name: str = "stage2_v4_oof"
 
 
-def _compute_csls_hubness_fast(emb: np.ndarray, *, k: int = 10) -> np.ndarray:
-    """Compute per-track mean top-k cosine hubness `r_k(x)` in O(N^2) batched matmuls."""
+def _compute_csls_hubness_fast(
+    emb: np.ndarray,
+    *,
+    k: int = 10,
+    allow_mask: np.ndarray | None = None,
+) -> np.ndarray:
+    """Compute per-track mean top-k cosine hubness `r_k(x)` in O(N * N_ref) batched matmuls.
+
+    When `allow_mask` is provided, restricts the neighbor gallery STRICTLY to `emb[allow_mask]`
+    (zero leakage from held-out tracks into catalog hubness scores!).
+    """
     E = _safe_l2_normalize(np.asarray(emb, dtype=np.float32))
     N = E.shape[0]
     if N <= 1:
         return np.zeros(N, dtype=np.float32)
+
+    if allow_mask is not None:
+        am = np.asarray(allow_mask, dtype=bool)
+        if am.shape != (N,):
+            raise ValueError(f"FAIL-CLOSED: allow_mask shape {am.shape} != ({N},)")
+        allow_idx = np.flatnonzero(am)
+        n_ref = int(allow_idx.size)
+        if n_ref <= 1:
+            return np.zeros(N, dtype=np.float32)
+        E_ref = E[allow_idx]
+        pos_in_ref = np.full(N, -1, dtype=np.int64)
+        pos_in_ref[allow_idx] = np.arange(n_ref, dtype=np.int64)
+        kk = min(max(int(k), 1), n_ref - 1)
+        out = np.empty(N, dtype=np.float32)
+        Et = E_ref.T
+        for i0 in range(0, N, 1024):
+            i1 = min(N, i0 + 1024)
+            sim = E[i0:i1] @ Et
+            ref_cols = pos_in_ref[i0:i1]
+            has_self = ref_cols >= 0
+            if np.any(has_self):
+                sim[np.flatnonzero(has_self), ref_cols[has_self]] = -2.0
+            part = np.partition(sim, -kk, axis=1)[:, -kk:]
+            out[i0:i1] = part.mean(axis=1)
+        return out
+
     kk = min(max(int(k), 1), N - 1)
     out = np.empty(N, dtype=np.float32)
     Et = E.T
@@ -436,6 +471,7 @@ def build_oof_stage2_features(
     oof_cf_emb: np.ndarray,
     pure_audio_emb: np.ndarray,
     track_artist_id: np.ndarray,
+    allow_mask: np.ndarray | None = None,
     vocal_activity: np.ndarray | None = None,
     post_sigma: np.ndarray | None = None,
     v3_cfg: UnifiedV3Config | None = None,
@@ -505,11 +541,23 @@ def build_oof_stage2_features(
         }
 
     # Shared closed-form EB-Ridge solvers (single source of truth from unified_v3.py)
+    am: np.ndarray | None = None
+    bg_gram_cf: np.ndarray | None = None
+    bg_gram_aud: np.ndarray | None = None
+    if allow_mask is not None:
+        am = np.asarray(allow_mask, dtype=bool)
+        if am.shape != (N,) or int(am.sum()) < 2:
+            raise ValueError(f"FAIL-CLOSED: invalid allow_mask shape={am.shape} active={int(am.sum())} for N={N}")
+        E_cf_am = E_cf[am].astype(np.float64, copy=False)
+        E_aud_am = E_aud[am].astype(np.float64, copy=False)
+        bg_gram_cf = ((E_cf_am.T @ E_cf_am) / float(E_cf_am.shape[0])).astype(np.float32)
+        bg_gram_aud = ((E_aud_am.T @ E_aud_am) / float(E_aud_am.shape[0])).astype(np.float32)
+
     W_cf = solve_eb_ridge_weights_fast(
-        E_cf, user_items, arts, eb_mix=fcfg.eb_mix, lam=fcfg.lam, bg=fcfg.bg, v3_cfg=v3_cfg,
+        E_cf, user_items, arts, eb_mix=fcfg.eb_mix, lam=fcfg.lam, bg=fcfg.bg, v3_cfg=v3_cfg, bg_gram=bg_gram_cf,
     )
     W_aud = solve_eb_ridge_weights_fast(
-        E_aud, user_items, arts, eb_mix=fcfg.eb_mix, lam=fcfg.lam, bg=fcfg.bg, v3_cfg=v3_cfg,
+        E_aud, user_items, arts, eb_mix=fcfg.eb_mix, lam=fcfg.lam, bg=fcfg.bg, v3_cfg=v3_cfg, bg_gram=bg_gram_aud,
     )
     if post_sigma is None:
         sigma_mat = compute_ridge_posterior_std(
@@ -521,14 +569,21 @@ def build_oof_stage2_features(
             lam=fcfg.lam,
             bg=fcfg.bg,
             v3_cfg=v3_cfg,
+            bg_gram=bg_gram_aud,
         )
     else:
         sigma_mat = _assert_finite_array(np.asarray(post_sigma, dtype=np.float32), label="post_sigma")
         if sigma_mat.shape != (U, K):
             raise ValueError(f"FAIL-CLOSED: post_sigma shape {sigma_mat.shape} != ({U}, {K})")
 
-    S1_gz = zscore_rows(S1)
-    r_hub_aud = _compute_csls_hubness_fast(E_aud, k=fcfg.csls_k)
+    if am is not None:
+        s1_am = S1[:, am].astype(np.float64, copy=False)
+        s1_mu = s1_am.mean(axis=1, keepdims=True)
+        s1_sd = np.maximum(s1_am.std(axis=1, keepdims=True), 1e-6)
+        S1_gz = ((S1.astype(np.float64, copy=False) - s1_mu) / s1_sd).astype(np.float32)
+    else:
+        S1_gz = zscore_rows(S1)
+    r_hub_aud = _compute_csls_hubness_fast(E_aud, k=fcfg.csls_k, allow_mask=am)
     voc = (
         np.clip(_assert_finite_array(np.asarray(vocal_activity, dtype=np.float32), label="vocal_activity"), 0.0, 1.0)
         if vocal_activity is not None

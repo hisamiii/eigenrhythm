@@ -1,7 +1,14 @@
-"""EigenRhythm V5 Frontier Modules (Round 2: DualGCN 3-Hop PPR + Craft & Sub-Manifold Local ZCA)."""
+"""EigenRhythm V5 Frontier Modules (DualGCN 3-Hop PPR, Craft/Local ZCA, Tapered ZCA, AKRR-Lin, MGU-500)."""
 
 from __future__ import annotations
 
+from eigenrhythm.v5 import (
+    craft_local_zca,
+    dualgcn_ppr,
+    light_user_bayes,
+    mgu_union_pool,
+    tapered_whitening_atyp,
+)
 from eigenrhythm.v5.craft_local_zca import (
     MIX_DB_DYNAMICS_INDEX,
     CraftAcousticFeaturePipeline,
@@ -35,8 +42,38 @@ from eigenrhythm.v5.dualgcn_ppr import (
     resolve_strict_artist_disjoint_allow_mask,
     run_strict_5fold_dualgcn_distillation,
 )
+from eigenrhythm.v5.light_user_bayes import (
+    AKRRLinBlockSchurLayer,
+    AKRRLinConfig,
+    AKRRLinResult,
+    LifecycleCalibrationState,
+    apply_lifecycle_calibration,
+    compute_user_lifecycle_features,
+    fit_lifecycle_calibrator,
+    solve_akrr_lin_multiaspect,
+)
+from eigenrhythm.v5.mgu_union_pool import (
+    MGUPoolResult,
+    compute_local_maxsim_scores,
+    select_mgu_union_candidates,
+)
+from eigenrhythm.v5.tapered_whitening_atyp import (
+    DualTaperBlendParams,
+    TaperedAspectZCALayer,
+    TaperedAspectZCAState,
+    TaperedWhiteningConfig,
+    apply_length_adaptive_dual_taper,
+    apply_tapered_aspect_zca,
+    build_item_atypicality_features,
+    compute_spectral_taper_powers,
+    fit_length_adaptive_dual_taper_val,
+    fit_tapered_aspect_zca,
+)
 
 __all__ = [
+    "AKRRLinBlockSchurLayer",
+    "AKRRLinConfig",
+    "AKRRLinResult",
     "CraftAcousticFeaturePipeline",
     "CraftFeatureConfig",
     "DualGCNFoldResult",
@@ -46,24 +83,47 @@ __all__ = [
     "DualGCNPPRConfig",
     "DualGCNRidgeHead",
     "DualGCNTargetResult",
+    "DualTaperBlendParams",
+    "LifecycleCalibrationState",
+    "MGUPoolResult",
     "MIX_DB_DYNAMICS_INDEX",
     "SubManifoldLocalZCA",
     "SubManifoldLocalZCAConfig",
     "SubManifoldLocalZCATorch",
+    "TaperedAspectZCALayer",
+    "TaperedAspectZCAState",
+    "TaperedWhiteningConfig",
+    "apply_length_adaptive_dual_taper",
+    "apply_lifecycle_calibration",
+    "apply_tapered_aspect_zca",
     "build_audio_knn_graph",
     "build_dualgcn_ppr_targets",
     "build_ease_s1_graph",
+    "build_item_atypicality_features",
     "compute_3hop_ppr_graph",
+    "compute_local_maxsim_scores",
+    "compute_spectral_taper_powers",
+    "compute_user_lifecycle_features",
+    "craft_local_zca",
+    "dualgcn_ppr",
     "extract_audiobox_8d_raw",
     "extract_craft_ab_dyn_40d_raw",
     "extract_fallback_craft_raw",
     "extract_mert_l0_raw",
     "extract_mert_std_raw",
     "extract_omar_temp_delta_raw",
+    "fit_length_adaptive_dual_taper_val",
+    "fit_lifecycle_calibrator",
+    "fit_tapered_aspect_zca",
+    "light_user_bayes",
     "make_artist_disjoint_folds",
     "mask_mix_db_np",
+    "mgu_union_pool",
     "precompute_allow_only_gram_eig",
     "resolve_strict_artist_disjoint_allow_mask",
     "run_strict_5fold_dualgcn_distillation",
+    "select_mgu_union_candidates",
+    "solve_akrr_lin_multiaspect",
+    "tapered_whitening_atyp",
     "woodbury_bg_ridge_scores",
 ]

@@ -1154,19 +1154,43 @@ class EncoderV3ChunkAggNet(nn.Module):
         start_idx: int,
         include_cf: bool = True,
         zero_taste_direct: bool = False,
+        x_0_norm: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
         """Finish Level-1 chunk trunk + CF + AspectTapAdapterBank from precomputed `forward_frozen_prefix` states."""
         ce = self.chunk_encoder
         c = ce.cfg
         s_idx = int(start_idx)
-        n_frozen = int(frozen_prefix_outs.shape[1])
+        n_slices = int(frozen_prefix_outs.shape[1])
         expected_frozen = len(ce.early_layers) + s_idx
-        if n_frozen != expected_frozen:
-            raise ValueError(
-                f"frozen_prefix_outs has {n_frozen} layers, expected {expected_frozen}"
-            )
-        T_seq = int(frozen_prefix_outs.shape[2])
-        h = frozen_prefix_outs[:, -1]
+        if bool(c.use_esc):
+            if x_0_norm is None:
+                if n_slices != expected_frozen + 1:
+                    raise ValueError(
+                        f"FAIL-CLOSED: forward_chunk_from_prefix with use_esc=True requires x_0_norm "
+                        f"(expected {expected_frozen + 1} packed slices, got {n_slices})"
+                    )
+                x_0_norm = frozen_prefix_outs[:, 0]
+                prefix_layers = frozen_prefix_outs[:, 1:]
+            else:
+                if n_slices == expected_frozen + 1:
+                    prefix_layers = frozen_prefix_outs[:, 1:]
+                elif n_slices == expected_frozen:
+                    prefix_layers = frozen_prefix_outs
+                else:
+                    raise ValueError(
+                        f"frozen_prefix_outs has {n_slices} slices, expected {expected_frozen} "
+                        f"(or {expected_frozen + 1} with packed x_0_norm)"
+                    )
+        else:
+            if n_slices != expected_frozen:
+                raise ValueError(
+                    f"frozen_prefix_outs has {n_slices} layers, expected {expected_frozen}"
+                )
+            prefix_layers = frozen_prefix_outs
+
+        n_frozen = int(prefix_layers.shape[1])
+        T_seq = int(prefix_layers.shape[2])
+        h = prefix_layers[:, -1]
         if T_seq <= ce.rope_cos.shape[2]:
             if (not c.rope_fp32) and h.dtype == torch.bfloat16 and not torch.onnx.is_in_onnx_export():
                 cos, sin = ce.rope_cos_bf16, ce.rope_sin_bf16
@@ -1184,9 +1208,13 @@ class EncoderV3ChunkAggNet(nn.Module):
             cos_upper = cos_upper.to(dtype=h.dtype)
             sin_upper = sin_upper.to(dtype=h.dtype)
 
-        layer_outs: list[torch.Tensor] = [frozen_prefix_outs[:, i] for i in range(n_frozen)]
+        layer_outs: list[torch.Tensor] = [prefix_layers[:, i] for i in range(n_frozen)]
         for li in range(s_idx, len(ce.layers)):
-            h = ce.layers[li](h, cos_upper, sin_upper, pos_ids=None)
+            blk = ce.layers[li]
+            if (x_0_norm is not None) and bool(getattr(blk, "use_esc", False)):
+                h = blk(h, cos_upper, sin_upper, pos_ids=None, x_0_norm=x_0_norm)
+            else:
+                h = blk(h, cos_upper, sin_upper, pos_ids=None)
             layer_outs.append(h)
 
         return self._finish_chunk_from_layers(

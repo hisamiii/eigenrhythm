@@ -200,12 +200,30 @@ def test_esc_fail_closed_missing_x0_and_prefix_cache() -> None:
         with_teacher_heads=False,
     )
     enc = EncoderV2Base(cfg_v2).eval()
+    for blk in enc.layers:
+        if getattr(blk, "esc_alpha", None) is not None:
+            with torch.no_grad():
+                blk.esc_alpha.fill_(0.25)
     feats = torch.randn(1, 240, 72)
-    with pytest.raises(ValueError, match="use_esc=True"):
-        enc.forward_frozen_prefix(feats, start_idx=2)
+    aux = torch.randn(1, 72, 4)
+    # P1-2: forward_frozen_prefix threads x_0_norm cleanly at slice 0 for exact ESC parity
+    with torch.no_grad():
+        ref = enc.forward_features(feats, aux)
+        pref = enc.forward_frozen_prefix(feats, start_idx=2)
+        assert pref.shape[1] == 3  # [x_0_norm, layer_0, layer_1]
+        out_pref = enc.forward_features_from_prefix(pref, aux, start_idx=2)
+    assert float((ref["mulan_emb"] - out_pref["mulan_emb"]).abs().max().item()) < 1e-6
+    # Stripping x_0_norm without passing it explicitly MUST still fail closed!
+    with pytest.raises(ValueError, match="FAIL-CLOSED"):
+        enc.forward_features_from_prefix(pref[:, 1:], aux, start_idx=2)
+    for p in enc.stem.parameters():
+        p.requires_grad = False
+    for li in range(2):
+        for p in enc.layers[li].parameters():
+            p.requires_grad = False
     gc_cfg = GradCacheCoTrainConfig(encoder_eval_mode=True, encoder_unfreeze_blocks=2)
-    ok, _sidx, reason = can_cache_frozen_prefix(enc, gc_cfg)
-    assert ok is False and reason == "use_esc=True"
+    ok, sidx, reason = can_cache_frozen_prefix(enc, gc_cfg)
+    assert ok is True and sidx == 2 and reason == "ok"
 
 
 # ============================================================================
