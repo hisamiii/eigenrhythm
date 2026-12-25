@@ -290,6 +290,11 @@ def train_attentive_stats_cf_projector(
     anchor_indices: tuple[int, ...] = (0, 1),
     svd_target: np.ndarray | None = None,
     svd_mask: np.ndarray | None = None,
+    neg_pairs: np.ndarray | None = None,
+    neg_weights: np.ndarray | None = None,
+    neg_pair_weight: float = 0.0,
+    neg_margin: float = 0.0,
+    neg_batch_size: int | None = None,
     proj_dim: int = 384,
     steps: int = 900,
     batch_size: int = 384,
@@ -334,6 +339,33 @@ def train_attentive_stats_cf_projector(
     p_prob = np.asarray(weights, dtype=np.float64)
     p_prob = p_prob / (p_prob.sum() + 1e-12)
     B = min(int(batch_size), max(32, len(pairs)))
+
+    use_neg_pairs = (
+        neg_pairs is not None
+        and len(neg_pairs) > 0
+        and float(neg_pair_weight) > 0.0
+    )
+    if use_neg_pairs:
+        neg_pairs_arr = np.asarray(neg_pairs, dtype=np.int64)
+        if neg_pairs_arr.ndim != 2 or neg_pairs_arr.shape[1] != 2:
+            raise ValueError(f"neg_pairs must have shape (M, 2), got {neg_pairs_arr.shape}")
+        if not np.all(track_artist_id[neg_pairs_arr[:, 0]] != track_artist_id[neg_pairs_arr[:, 1]]):
+            raise ValueError("same-artist negative pair passed to train_attentive_stats_cf_projector")
+        nw_raw = (
+            np.ones(len(neg_pairs_arr), dtype=np.float64)
+            if neg_weights is None
+            else np.maximum(np.asarray(neg_weights, dtype=np.float64), 0.0)
+        )
+        if len(nw_raw) != len(neg_pairs_arr) or not np.all(np.isfinite(nw_raw)) or float(nw_raw.sum()) <= 0.0:
+            raise ValueError("neg_weights must be finite, non-negative, match neg_pairs length, and sum > 0")
+        neg_prob = nw_raw / float(nw_raw.sum())
+        B_neg = min(int(neg_batch_size) if neg_batch_size is not None else B, len(neg_pairs_arr))
+        neg_rng = np.random.default_rng(int(seed) + 4242)
+    else:
+        neg_pairs_arr = None
+        neg_prob = None
+        B_neg = 0
+        neg_rng = None
     decay_params: list[torch.nn.Parameter] = []
     no_decay_params: list[torch.nn.Parameter] = []
     for pname, p in model.named_parameters():
@@ -393,9 +425,25 @@ def train_attentive_stats_cf_projector(
             ia = torch.from_numpy(ia_np).to(device)
             ib = torch.from_numpy(ib_np).to(device)
 
-        # Single concatenated 2*B forward pass halves eager kernel launches and doubles GEMM batch size.
-        i_both = torch.cat([ia, ib], dim=0)
-        z_both = model([v[i_both] for v in vt], noise_std=noise_std)
+        # Single concatenated 2*B (+ 2*B_neg when signed B^- edges active) forward pass
+        if use_neg_pairs and neg_pairs_arr is not None and neg_prob is not None and neg_rng is not None:
+            nsel = neg_rng.choice(len(neg_pairs_arr), size=B_neg, p=neg_prob, replace=len(neg_pairs_arr) < B_neg)
+            nswap = neg_rng.random(B_neg) < 0.5
+            np0 = neg_pairs_arr[nsel, 0]
+            np1 = neg_pairs_arr[nsel, 1]
+            na = torch.from_numpy(np.where(nswap, np1, np0)).to(device)
+            nb = torch.from_numpy(np.where(nswap, np0, np1)).to(device)
+            i_both = torch.cat([ia, ib], dim=0)
+            i_all = torch.cat([i_both, na, nb], dim=0)
+            z_all = model([v[i_all] for v in vt], noise_std=noise_std)
+            z_both = z_all[: 2 * B]
+            z_na = z_all[2 * B : 2 * B + B_neg]
+            z_nb = z_all[2 * B + B_neg :]
+        else:
+            i_both = torch.cat([ia, ib], dim=0)
+            z_both = model([v[i_both] for v in vt], noise_std=noise_std)
+            z_na = None
+            z_nb = None
         za = z_both[:B]
         zb = z_both[B:]
 
@@ -446,7 +494,20 @@ def train_attentive_stats_cf_projector(
         else:
             loss_svd = torch.tensor(0.0, device=device)
 
-        loss = 0.30 * loss_sig + 0.70 * loss_nce + float(geo_weight) * loss_geo + float(svd_weight) * loss_svd
+        # 5. Optional conditional hard-negative repulsion (`B_ij < 0` signed CF pairs, V4 Exp 3)
+        if use_neg_pairs and z_na is not None and z_nb is not None:
+            neg_cos = (z_na * z_nb).sum(dim=-1)
+            loss_neg = F.softplus((neg_cos - float(neg_margin)) * scale).mean()
+        else:
+            loss_neg = torch.tensor(0.0, device=device)
+
+        loss = (
+            0.30 * loss_sig
+            + 0.70 * loss_nce
+            + float(geo_weight) * loss_geo
+            + float(svd_weight) * loss_svd
+            + float(neg_pair_weight) * loss_neg
+        )
         opt.zero_grad(set_to_none=True)
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)

@@ -45,6 +45,7 @@ from eigenrhythm.bench.eval_harness import (
 )
 from eigenrhythm.bench.external_lb_cf import (
     _extract_symmetric_topk_pairs,
+    apply_bandpass_2hop_augmentation,
     build_external_rdlae_fease_cf_pairs_and_svd,
     compute_exposure_background_gram,
     fit_debiased_taste_precision,
@@ -99,7 +100,7 @@ from eigenrhythm.model.unified_v3 import (
     solve_eb_ridge_weights_fast,
     train_attentive_stats_cf_projector,
 )
-from eigenrhythm.model.whitening import PCAWhitener
+from eigenrhythm.model.whitening import PCAWhitener, whiten_with_eps_ratio
 
 log = logging.getLogger(__name__)
 
@@ -120,25 +121,15 @@ def fit_whiten_allow_only(
     seed: int = 7,
 ) -> tuple[np.ndarray, PCAWhitener]:
     """Fit `PCAWhitener` strictly on `allow_mask` rows (zero R6 / fold whitening leakage)."""
-    arr = np.asarray(emb, dtype=np.float32)
-    fit_rows = arr if allow_mask is None else arr[np.asarray(allow_mask, dtype=bool)]
-    n_fit, d = fit_rows.shape
-    k_eff = min(int(k), d - (1 if drop_pc1 else 0), max(n_fit - 2, 1))
-    k_eff = max(1, k_eff)
-    # Audit3 P0-1: Scale `lam` by `mean_eig` on the fit split (cone-scale invariant, zero leakage).
-    fit_f64 = fit_rows.astype(np.float64)
-    xc = fit_f64 - fit_f64.mean(axis=0, keepdims=True)
-    mean_eig = float(np.sum(xc * xc) / max((n_fit - 1) * d, 1))
-    lam_eff = max(float(eps_ratio) * mean_eig, 1e-7)
-    w = PCAWhitener.fit(
-        fit_rows,
-        k=k_eff,
-        lam=lam_eff,
-        power=float(power),
-        drop_pc1=bool(drop_pc1),
-        seed=int(seed),
+    return whiten_with_eps_ratio(
+        emb,
+        allow_mask=allow_mask,
+        k=k,
+        eps_ratio=eps_ratio,
+        power=power,
+        drop_pc1=drop_pc1,
+        seed=seed,
     )
-    return w.transform(arr, l2_norm=True).astype(np.float32), w
 
 
 def _whiten_with_health_guard(
@@ -941,6 +932,7 @@ def build_lb_rdlae_pairs_and_svd(
     exclude_track_ids: set[int] | None = None,
     exclude_artist_ids: set[int] | None = None,
     exclude_user_ids: set[int] | None = None,
+    track_artist_id_override: np.ndarray | None = None,
     ease_l2: float = 25.0,
     prop_alpha: float = 0.65,
     rdlae_xi: float = 0.45,
@@ -950,6 +942,11 @@ def build_lb_rdlae_pairs_and_svd(
     hist_total_ratio: float = 0.15,
     use_artist_graph: bool = True,
     artist_graph_weight: float = 0.35,
+    preserve_negative_edges: bool = False,
+    neg_top_k_per_track: int = 10,
+    neg_threshold: float = 1e-4,
+    use_bandpass_2hop: bool = False,
+    bandpass_2hop_alpha: float = 0.25,
     device: str | None = None,
     seed: int = 7,
 ) -> dict[str, Any]:
@@ -972,12 +969,18 @@ def build_lb_rdlae_pairs_and_svd(
             exclude_track_ids=exclude_track_ids,
             exclude_artist_ids=exclude_artist_ids,
             exclude_user_ids=exclude_user_ids,
+            track_artist_id_override=track_artist_id_override,
             ease_l2=ease_l2,
             prop_alpha=prop_alpha,
             rdlae_xi=rdlae_xi,
             woodbury_rank=woodbury_rank,
             top_k_per_track=top_k_per_track,
             svd_dim=svd_dim,
+            preserve_negative_edges=preserve_negative_edges,
+            neg_top_k_per_track=neg_top_k_per_track,
+            neg_threshold=neg_threshold,
+            use_bandpass_2hop=use_bandpass_2hop,
+            bandpass_2hop_alpha=bandpass_2hop_alpha,
             device=device,
             seed=seed,
         )
@@ -988,7 +991,11 @@ def build_lb_rdlae_pairs_and_svd(
         t_idx = np.asarray(d["t_idx"], dtype=np.int32)
         t_cnt = np.asarray(d["t_cnt"], dtype=np.int32)
         t_src = np.asarray(d["t_source_id"], dtype=np.int16)
-        arts = np.asarray(d["track_artist_id"], dtype=np.int64)
+        arts = (
+            np.asarray(track_artist_id_override, dtype=np.int64)
+            if track_artist_id_override is not None
+            else np.asarray(d["track_artist_id"], dtype=np.int64)
+        )
         meta = json.loads(bytes(d["meta_json"]).decode("utf-8"))
         has_a = ("a_ptr" in d.files) and ("a_idx" in d.files) and ("a_cnt" in d.files)
         if use_artist_graph and has_a:
@@ -1117,14 +1124,40 @@ def build_lb_rdlae_pairs_and_svd(
     B_mat = B_t.numpy().astype(np.float32)
     del P_t, B_t
 
-    B_sym = np.maximum(0.5 * (B_mat + B_mat.T), 0.0).astype(np.float32)
+    B_signed = (0.5 * (B_mat + B_mat.T)).astype(np.float32)
     del B_mat
-    B_sym[arts[:, None] == arts[None, :]] = 0.0
-    B_sym[~allow, :] = 0.0
-    B_sym[:, ~allow] = 0.0
-    np.fill_diagonal(B_sym, 0.0)
+    B_signed[arts[:, None] == arts[None, :]] = 0.0
+    B_signed[~allow, :] = 0.0
+    B_signed[:, ~allow] = 0.0
+    np.fill_diagonal(B_signed, 0.0)
+
+    B_sym = np.maximum(B_signed, 0.0).astype(np.float32)
+    if use_bandpass_2hop and float(bandpass_2hop_alpha) > 0.0:
+        B_sym = apply_bandpass_2hop_augmentation(
+            B_sym,
+            alpha=float(bandpass_2hop_alpha),
+            allow_track=allow,
+            track_artist_id=arts,
+        )
 
     pairs, weights = _extract_symmetric_topk_pairs(B_sym, allow, top_k_per_track, threshold=1e-4)
+
+    neg_pairs = np.zeros((0, 2), dtype=np.int64)
+    neg_weights = np.zeros(0, dtype=np.float32)
+    if preserve_negative_edges:
+        B_neg = np.maximum(-B_signed, 0.0)
+        neg_pairs, neg_weights = _extract_symmetric_topk_pairs(
+            B_neg, allow, int(neg_top_k_per_track), threshold=float(neg_threshold)
+        )
+        del B_neg
+        if len(neg_pairs) > 0:
+            flat_n = neg_pairs.ravel()
+            if excl_t:
+                assert set(int(x) for x in flat_n).isdisjoint(excl_t), "LEAKAGE: excluded track in W3 RDLAE neg pairs!"
+            if excl_a:
+                assert set(int(arts[x]) for x in flat_n).isdisjoint(excl_a), "LEAKAGE: excluded artist in W3 RDLAE neg pairs!"
+            assert np.all(arts[neg_pairs[:, 0]] != arts[neg_pairs[:, 1]]), "same-artist neg pair found!"
+    del B_signed
 
     if len(pairs) > 0:
         flat_p = pairs.ravel()
@@ -1159,7 +1192,7 @@ def build_lb_rdlae_pairs_and_svd(
             assert np.all(svd_target[list(excl_t)] == 0.0), "LEAKAGE: excluded track has non-zero SVD target!"
     del B_sym
 
-    return {
+    out_w3: dict[str, Any] = {
         "pairs": pairs,
         "weights": weights,
         "svd_target": svd_target,
@@ -1169,6 +1202,13 @@ def build_lb_rdlae_pairs_and_svd(
         "meta": meta,
         "source_weights": {"track": t_src_w, "artist": a_src_w},
     }
+    if preserve_negative_edges:
+        out_w3["pos_pairs"] = pairs
+        out_w3["pos_weights"] = weights
+        out_w3["neg_pairs"] = neg_pairs
+        out_w3["neg_weights"] = neg_weights
+        out_w3["n_neg_pairs"] = int(len(neg_pairs))
+    return out_w3
 
 
 # ---------------------------------------------------------------------------
@@ -1236,6 +1276,13 @@ def train_inductive_cf_bundle(
     woodbury_rank: int = 0,
     n_oof_folds: int = 5,
     train_oof: bool = True,
+    cf_whiten_eps_ratio: float = 0.005,
+    cf_whiten_eps_ratio_m: float = 0.04,
+    preserve_negative_edges: bool = False,
+    neg_top_k_per_track: int = 16,
+    neg_pair_weight: float = 0.0,
+    use_bandpass_2hop: bool = False,
+    bandpass_2hop_alpha: float = 0.25,
     device: str = "cpu",
     seed: int = 7,
     cache_path: Path | None = None,
@@ -1289,12 +1336,17 @@ def train_inductive_cf_bundle(
                         ext_npz,
                         exclude_track_ids=held_r6_set,
                         exclude_user_ids=exclude_user_ids,
+                        track_artist_id_override=arts,
                         ease_l2=25.0,
                         prop_alpha=0.65,
                         rdlae_xi=0.45,
                         top_k_per_track=35,
                         svd_dim=svd_dim,
                         woodbury_rank=woodbury_rank,
+                        preserve_negative_edges=preserve_negative_edges,
+                        neg_top_k_per_track=neg_top_k_per_track,
+                        use_bandpass_2hop=use_bandpass_2hop,
+                        bandpass_2hop_alpha=bandpass_2hop_alpha,
                         device=device,
                         seed=seed,
                     )
@@ -1306,6 +1358,9 @@ def train_inductive_cf_bundle(
                         anchor_indices=anchor_indices,
                         svd_target=ext_main["svd_target"],
                         svd_mask=ext_main["svd_mask"],
+                        neg_pairs=ext_main.get("neg_pairs") if preserve_negative_edges else None,
+                        neg_weights=ext_main.get("neg_weights") if preserve_negative_edges else None,
+                        neg_pair_weight=float(neg_pair_weight) if preserve_negative_edges else 0.0,
                         proj_dim=proj_dim,
                         steps=steps,
                         batch_size=384,
@@ -1316,8 +1371,8 @@ def train_inductive_cf_bundle(
                         device=device,
                         seed=seed,
                     )
-                    cf_main_s, w_main_s = fit_whiten_allow_only(cf_main_raw, k=proj_dim, eps_ratio=0.005, power=0.50, seed=seed)
-                    cf_main_m, w_main_m = fit_whiten_allow_only(cf_main_raw, k=proj_dim, eps_ratio=0.04, power=0.50, seed=seed + 1)
+                    cf_main_s, w_main_s = fit_whiten_allow_only(cf_main_raw, k=proj_dim, eps_ratio=float(cf_whiten_eps_ratio), power=0.50, seed=seed)
+                    cf_main_m, w_main_m = fit_whiten_allow_only(cf_main_raw, k=proj_dim, eps_ratio=float(cf_whiten_eps_ratio_m), power=0.50, seed=seed + 1)
                     r_cf_main_s = compute_csls_hubness(cf_main_s, 20, device=device)
                     r_cf_main_m = compute_csls_hubness(cf_main_m, 20, device=device)
                     n_pairs_main = ext_main["n_pairs"]
@@ -1362,12 +1417,17 @@ def train_inductive_cf_bundle(
         ext_npz,
         exclude_track_ids=held_r6_set,
         exclude_user_ids=exclude_user_ids,
+        track_artist_id_override=arts,
         ease_l2=25.0,
         prop_alpha=0.65,
         rdlae_xi=0.45,
         top_k_per_track=35,
         svd_dim=svd_dim,
         woodbury_rank=woodbury_rank,
+        preserve_negative_edges=preserve_negative_edges,
+        neg_top_k_per_track=neg_top_k_per_track,
+        use_bandpass_2hop=use_bandpass_2hop,
+        bandpass_2hop_alpha=bandpass_2hop_alpha,
         device=device,
         seed=seed,
     )
@@ -1379,6 +1439,9 @@ def train_inductive_cf_bundle(
         anchor_indices=anchor_indices,
         svd_target=ext_main["svd_target"],
         svd_mask=ext_main["svd_mask"],
+        neg_pairs=ext_main.get("neg_pairs") if preserve_negative_edges else None,
+        neg_weights=ext_main.get("neg_weights") if preserve_negative_edges else None,
+        neg_pair_weight=float(neg_pair_weight) if preserve_negative_edges else 0.0,
         proj_dim=proj_dim,
         steps=steps,
         batch_size=384,
@@ -1389,8 +1452,8 @@ def train_inductive_cf_bundle(
         device=device,
         seed=seed,
     )
-    cf_main_s, w_main_s = fit_whiten_allow_only(cf_main_raw, k=proj_dim, eps_ratio=0.005, power=0.50, seed=seed)
-    cf_main_m, w_main_m = fit_whiten_allow_only(cf_main_raw, k=proj_dim, eps_ratio=0.04, power=0.50, seed=seed + 1)
+    cf_main_s, w_main_s = fit_whiten_allow_only(cf_main_raw, k=proj_dim, eps_ratio=float(cf_whiten_eps_ratio), power=0.50, seed=seed)
+    cf_main_m, w_main_m = fit_whiten_allow_only(cf_main_raw, k=proj_dim, eps_ratio=float(cf_whiten_eps_ratio_m), power=0.50, seed=seed + 1)
     r_cf_main_s = compute_csls_hubness(cf_main_s, 20, device=device)
     r_cf_main_m = compute_csls_hubness(cf_main_m, 20, device=device)
 
@@ -1399,12 +1462,17 @@ def train_inductive_cf_bundle(
         ext_npz,
         exclude_track_ids=held_r6_set,
         exclude_user_ids=exclude_user_ids,
+        track_artist_id_override=arts,
         ease_l2=25.0,
         prop_alpha=0.65,
         rdlae_xi=0.45,
         top_k_per_track=35,
         svd_dim=svd_dim,
         woodbury_rank=woodbury_rank,
+        preserve_negative_edges=preserve_negative_edges,
+        neg_top_k_per_track=neg_top_k_per_track,
+        use_bandpass_2hop=use_bandpass_2hop,
+        bandpass_2hop_alpha=bandpass_2hop_alpha,
         device=device,
         seed=seed + 10,
     )
@@ -1416,6 +1484,9 @@ def train_inductive_cf_bundle(
         anchor_indices=anchor_indices,
         svd_target=ext_r6["svd_target"],
         svd_mask=ext_r6["svd_mask"],
+        neg_pairs=ext_r6.get("neg_pairs") if preserve_negative_edges else None,
+        neg_weights=ext_r6.get("neg_weights") if preserve_negative_edges else None,
+        neg_pair_weight=float(neg_pair_weight) if preserve_negative_edges else 0.0,
         proj_dim=proj_dim,
         steps=steps,
         batch_size=384,
@@ -1426,8 +1497,8 @@ def train_inductive_cf_bundle(
         device=device,
         seed=seed + 10,
     )
-    cf_r6_s, _ = fit_whiten_allow_only(cf_r6_raw, allow_mask=allow_r6, k=proj_dim, eps_ratio=0.005, power=0.50, seed=seed + 10)
-    cf_r6_m, _ = fit_whiten_allow_only(cf_r6_raw, allow_mask=allow_r6, k=proj_dim, eps_ratio=0.04, power=0.50, seed=seed + 11)
+    cf_r6_s, _ = fit_whiten_allow_only(cf_r6_raw, allow_mask=allow_r6, k=proj_dim, eps_ratio=float(cf_whiten_eps_ratio), power=0.50, seed=seed + 10)
+    cf_r6_m, _ = fit_whiten_allow_only(cf_r6_raw, allow_mask=allow_r6, k=proj_dim, eps_ratio=float(cf_whiten_eps_ratio_m), power=0.50, seed=seed + 11)
     r_cf_r6_s = compute_csls_hubness(cf_r6_s, 20, device=device, ref_mask=allow_r6)
     r_cf_r6_m = compute_csls_hubness(cf_r6_m, 20, device=device, ref_mask=allow_r6)
 
@@ -1451,12 +1522,17 @@ def train_inductive_cf_bundle(
                 exclude_track_ids=held_r6_set,
                 exclude_artist_ids=held_a,
                 exclude_user_ids=exclude_user_ids,
+                track_artist_id_override=arts,
                 ease_l2=25.0,
                 prop_alpha=0.65,
                 rdlae_xi=0.45,
                 top_k_per_track=35,
                 svd_dim=svd_dim,
                 woodbury_rank=woodbury_rank,
+                preserve_negative_edges=preserve_negative_edges,
+                neg_top_k_per_track=neg_top_k_per_track,
+                use_bandpass_2hop=use_bandpass_2hop,
+                bandpass_2hop_alpha=bandpass_2hop_alpha,
                 device=device,
                 seed=seed + 100 + fi,
             )
@@ -1468,6 +1544,9 @@ def train_inductive_cf_bundle(
                 anchor_indices=anchor_indices,
                 svd_target=ext_f["svd_target"],
                 svd_mask=ext_f["svd_mask"],
+                neg_pairs=ext_f.get("neg_pairs") if preserve_negative_edges else None,
+                neg_weights=ext_f.get("neg_weights") if preserve_negative_edges else None,
+                neg_pair_weight=float(neg_pair_weight) if preserve_negative_edges else 0.0,
                 proj_dim=proj_dim,
                 steps=oof_steps,
                 batch_size=384,
@@ -1478,8 +1557,8 @@ def train_inductive_cf_bundle(
                 device=device,
                 seed=seed + 100 + fi,
             )
-            cf_fs, _ = fit_whiten_allow_only(cf_f_raw, allow_mask=f_allow, k=proj_dim, eps_ratio=0.005, power=0.50, seed=seed + 100 + fi)
-            cf_fm, _ = fit_whiten_allow_only(cf_f_raw, allow_mask=f_allow, k=proj_dim, eps_ratio=0.04, power=0.50, seed=seed + 200 + fi)
+            cf_fs, _ = fit_whiten_allow_only(cf_f_raw, allow_mask=f_allow, k=proj_dim, eps_ratio=float(cf_whiten_eps_ratio), power=0.50, seed=seed + 100 + fi)
+            cf_fm, _ = fit_whiten_allow_only(cf_f_raw, allow_mask=f_allow, k=proj_dim, eps_ratio=float(cf_whiten_eps_ratio_m), power=0.50, seed=seed + 200 + fi)
             cf_fs_al, cf_fm_al = _fit_oof_aligned_folds(
                 cf_oof_s, cf_oof_m, cf_fs, cf_fm, f_mask, f_allow, oof_ref_state
             )
@@ -2121,6 +2200,7 @@ def _fit_fold_inductive_precisions_and_bg(
     base_audio_keys: tuple[str, ...] = ("mu_s", "mu_m", "mert_s", "clap2_s"),
     max_users: int = 25000,
     eta: float = 0.45,
+    eb_prec_power: float = 1.0,
     seed: int = 7,
 ) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray]]:
     """Fit per-fold debiased taste precisions and exposure background Grams strictly on non-held artists in `fe`'s basis."""
@@ -2139,6 +2219,7 @@ def _fit_fold_inductive_precisions_and_bg(
             exclude_artist_ids=held_a,
             exclude_user_ids=exclude_user_ids,
             max_users=max_users,
+            eb_prec_power=float(eb_prec_power),
             seed=seed,
         )
         for k in base_audio_keys
@@ -2150,6 +2231,7 @@ def _fit_fold_inductive_precisions_and_bg(
         exclude_artist_ids=held_a,
         exclude_user_ids=exclude_user_ids,
         max_users=max_users,
+        eb_prec_power=float(eb_prec_power),
         seed=seed,
     )
     prec_f["cf_m"] = fit_debiased_taste_precision(
@@ -2159,6 +2241,7 @@ def _fit_fold_inductive_precisions_and_bg(
         exclude_artist_ids=held_a,
         exclude_user_ids=exclude_user_ids,
         max_users=max_users,
+        eb_prec_power=float(eb_prec_power),
         seed=seed,
     )
 
@@ -2185,6 +2268,12 @@ def evaluate_bench_p6_inductive_w2a(
     run_stage2: bool = True,
     run_noise_mutant: bool = True,
     run_5fold_inductive: bool = True,
+    cf_whiten_eps_ratio: float = 0.005,
+    eb_prec_power: float = 1.0,
+    preserve_negative_edges: bool = False,
+    neg_pair_weight: float = 0.0,
+    use_bandpass_2hop: bool = False,
+    bandpass_2hop_alpha: float = 0.25,
     n_boot: int = 200,
     device: str = "cpu",
     seed: int = 7,
@@ -2362,6 +2451,12 @@ def evaluate_bench_p6_inductive_w2a(
         views, include_clap2_l=(eff_c2l_w > 0.0), include_cf_enc=(eff_cf_enc_w > 0.0)
     )
     opt_tag = f"{'_c2l' if eff_c2l_w > 0.0 else ''}{'_cfenc' if eff_cf_enc_w > 0.0 else ''}"
+    if abs(float(cf_whiten_eps_ratio) - 0.005) > 1e-9:
+        opt_tag += f"_cfeps{float(cf_whiten_eps_ratio):g}"
+    if preserve_negative_edges and float(neg_pair_weight) > 0.0:
+        opt_tag += f"_negw{float(neg_pair_weight):g}"
+    if use_bandpass_2hop and float(bandpass_2hop_alpha) > 0.0:
+        opt_tag += f"_bp2h{float(bandpass_2hop_alpha):g}"
     cf_cache_p = (cache_dir / f"p6_ind_cf_{lb_regime}_s{seed}{opt_tag}.npz") if cache_dir else None
     need_oof = bool(run_stage2 or run_5fold_inductive)
     cf_bundle = train_inductive_cf_bundle(
@@ -2375,6 +2470,11 @@ def evaluate_bench_p6_inductive_w2a(
         oof_steps=oof_steps,
         svd_dim=384,
         train_oof=need_oof,
+        cf_whiten_eps_ratio=float(cf_whiten_eps_ratio),
+        preserve_negative_edges=bool(preserve_negative_edges),
+        neg_pair_weight=float(neg_pair_weight),
+        use_bandpass_2hop=bool(use_bandpass_2hop),
+        bandpass_2hop_alpha=float(bandpass_2hop_alpha),
         device=device,
         seed=seed,
         cache_path=cf_cache_p,
@@ -2390,18 +2490,18 @@ def evaluate_bench_p6_inductive_w2a(
     if eff_cf_enc_w > 0.0:
         base_audio_keys_list.append("cf_enc_s")
     base_audio_keys = tuple(base_audio_keys_list)
-    prec_m = {k: fit_debiased_taste_precision(views[k], train_w2_npz, exclude_user_ids=val_local_set, max_users=25000, seed=seed) for k in base_audio_keys}
-    prec_m["cf_s"] = fit_debiased_taste_precision(cf_bundle["cf_main_s"], train_w2_npz, exclude_user_ids=val_local_set, max_users=25000, seed=seed)
-    prec_m["cf_m"] = fit_debiased_taste_precision(cf_bundle["cf_main_m"], train_w2_npz, exclude_user_ids=val_local_set, max_users=25000, seed=seed)
+    prec_m = {k: fit_debiased_taste_precision(views[k], train_w2_npz, exclude_user_ids=val_local_set, max_users=25000, eb_prec_power=float(eb_prec_power), seed=seed) for k in base_audio_keys}
+    prec_m["cf_s"] = fit_debiased_taste_precision(cf_bundle["cf_main_s"], train_w2_npz, exclude_user_ids=val_local_set, max_users=25000, eb_prec_power=float(eb_prec_power), seed=seed)
+    prec_m["cf_m"] = fit_debiased_taste_precision(cf_bundle["cf_main_m"], train_w2_npz, exclude_user_ids=val_local_set, max_users=25000, eb_prec_power=float(eb_prec_power), seed=seed)
 
-    prec_r = {k: fit_debiased_taste_precision(views[k], train_w2_npz, exclude_track_ids=held_r6_set, exclude_user_ids=val_local_set, max_users=25000, seed=seed + 10) for k in base_audio_keys}
-    prec_r["cf_s"] = fit_debiased_taste_precision(cf_bundle["cf_r6_s"], train_w2_npz, exclude_track_ids=held_r6_set, exclude_user_ids=val_local_set, max_users=25000, seed=seed + 10)
-    prec_r["cf_m"] = fit_debiased_taste_precision(cf_bundle["cf_r6_m"], train_w2_npz, exclude_track_ids=held_r6_set, exclude_user_ids=val_local_set, max_users=25000, seed=seed + 10)
+    prec_r = {k: fit_debiased_taste_precision(views[k], train_w2_npz, exclude_track_ids=held_r6_set, exclude_user_ids=val_local_set, max_users=25000, eb_prec_power=float(eb_prec_power), seed=seed + 10) for k in base_audio_keys}
+    prec_r["cf_s"] = fit_debiased_taste_precision(cf_bundle["cf_r6_s"], train_w2_npz, exclude_track_ids=held_r6_set, exclude_user_ids=val_local_set, max_users=25000, eb_prec_power=float(eb_prec_power), seed=seed + 10)
+    prec_r["cf_m"] = fit_debiased_taste_precision(cf_bundle["cf_r6_m"], train_w2_npz, exclude_track_ids=held_r6_set, exclude_user_ids=val_local_set, max_users=25000, eb_prec_power=float(eb_prec_power), seed=seed + 10)
 
     prec_oof = dict(prec_r)
     if need_oof:
-        prec_oof["cf_s"] = fit_debiased_taste_precision(cf_bundle["cf_oof_s"], train_w2_npz, exclude_track_ids=held_r6_set, exclude_user_ids=val_local_set, max_users=25000, seed=seed + 20)
-        prec_oof["cf_m"] = fit_debiased_taste_precision(cf_bundle["cf_oof_m"], train_w2_npz, exclude_track_ids=held_r6_set, exclude_user_ids=val_local_set, max_users=25000, seed=seed + 20)
+        prec_oof["cf_s"] = fit_debiased_taste_precision(cf_bundle["cf_oof_s"], train_w2_npz, exclude_track_ids=held_r6_set, exclude_user_ids=val_local_set, max_users=25000, eb_prec_power=float(eb_prec_power), seed=seed + 20)
+        prec_oof["cf_m"] = fit_debiased_taste_precision(cf_bundle["cf_oof_m"], train_w2_npz, exclude_track_ids=held_r6_set, exclude_user_ids=val_local_set, max_users=25000, eb_prec_power=float(eb_prec_power), seed=seed + 20)
 
     bg_m = {k: compute_exposure_background_gram(views[k], pop_p6, eta=0.45) for k in base_audio_keys}
     bg_m["cf_s"] = compute_exposure_background_gram(cf_bundle["cf_main_s"], pop_p6, eta=0.45)
@@ -2549,6 +2649,7 @@ def evaluate_bench_p6_inductive_w2a(
                 base_audio_keys=base_audio_keys,
                 max_users=25000,
                 eta=0.45,
+                eb_prec_power=float(eb_prec_power),
                 seed=seed + 300 + fi,
             )
             f_specs = make_stage1_specs_with_optional_heads(
@@ -2972,6 +3073,12 @@ def evaluate_ug1k_inductive_w2a(
     oof_steps: int = 900,
     run_stage2: bool = True,
     run_noise_mutant: bool = True,
+    cf_whiten_eps_ratio: float = 0.005,
+    eb_prec_power: float = 1.0,
+    preserve_negative_edges: bool = False,
+    neg_pair_weight: float = 0.0,
+    use_bandpass_2hop: bool = False,
+    bandpass_2hop_alpha: float = 0.25,
     n_boot: int = 200,
     device: str = "cpu",
     seed: int = 7,
@@ -3097,6 +3204,12 @@ def evaluate_ug1k_inductive_w2a(
         views, include_clap2_l=(eff_c2l_w > 0.0), include_cf_enc=(eff_cf_enc_w > 0.0)
     )
     opt_tag = f"{'_c2l' if eff_c2l_w > 0.0 else ''}{'_cfenc' if eff_cf_enc_w > 0.0 else ''}"
+    if abs(float(cf_whiten_eps_ratio) - 0.005) > 1e-9:
+        opt_tag += f"_cfeps{float(cf_whiten_eps_ratio):g}"
+    if preserve_negative_edges and float(neg_pair_weight) > 0.0:
+        opt_tag += f"_negw{float(neg_pair_weight):g}"
+    if use_bandpass_2hop and float(bandpass_2hop_alpha) > 0.0:
+        opt_tag += f"_bp2h{float(bandpass_2hop_alpha):g}"
     cf_cache_p = (cache_dir / f"ug1k_ind_cf_{lb_regime}_s{seed}{opt_tag}.npz") if cache_dir else None
     cf_bundle = train_inductive_cf_bundle(
         cf_inputs,
@@ -3110,6 +3223,11 @@ def evaluate_ug1k_inductive_w2a(
         svd_dim=384,
         woodbury_rank=384 if lb_regime == "wave2" else 0,
         train_oof=bool(run_stage2),
+        cf_whiten_eps_ratio=float(cf_whiten_eps_ratio),
+        preserve_negative_edges=bool(preserve_negative_edges),
+        neg_pair_weight=float(neg_pair_weight),
+        use_bandpass_2hop=bool(use_bandpass_2hop),
+        bandpass_2hop_alpha=float(bandpass_2hop_alpha),
         device=device,
         seed=seed,
         cache_path=cf_cache_p,
@@ -3124,18 +3242,18 @@ def evaluate_ug1k_inductive_w2a(
     if eff_cf_enc_w > 0.0:
         base_audio_keys_list.append("cf_enc_s")
     base_audio_keys = tuple(base_audio_keys_list)
-    prec_m = {k: fit_debiased_taste_precision(views[k], ext_w2_npz, exclude_user_ids=ug_val_user_ids, max_users=25000, seed=seed) for k in base_audio_keys}
-    prec_m["cf_s"] = fit_debiased_taste_precision(cf_bundle["cf_main_s"], ext_w2_npz, exclude_user_ids=ug_val_user_ids, max_users=25000, seed=seed)
-    prec_m["cf_m"] = fit_debiased_taste_precision(cf_bundle["cf_main_m"], ext_w2_npz, exclude_user_ids=ug_val_user_ids, max_users=25000, seed=seed)
+    prec_m = {k: fit_debiased_taste_precision(views[k], ext_w2_npz, exclude_user_ids=ug_val_user_ids, max_users=25000, eb_prec_power=float(eb_prec_power), seed=seed) for k in base_audio_keys}
+    prec_m["cf_s"] = fit_debiased_taste_precision(cf_bundle["cf_main_s"], ext_w2_npz, exclude_user_ids=ug_val_user_ids, max_users=25000, eb_prec_power=float(eb_prec_power), seed=seed)
+    prec_m["cf_m"] = fit_debiased_taste_precision(cf_bundle["cf_main_m"], ext_w2_npz, exclude_user_ids=ug_val_user_ids, max_users=25000, eb_prec_power=float(eb_prec_power), seed=seed)
 
-    prec_r = {k: fit_debiased_taste_precision(views[k], ext_w2_npz, exclude_track_ids=held_r6_ug, exclude_user_ids=ug_val_user_ids, max_users=25000, seed=seed + 10) for k in base_audio_keys}
-    prec_r["cf_s"] = fit_debiased_taste_precision(cf_bundle["cf_r6_s"], ext_w2_npz, exclude_track_ids=held_r6_ug, exclude_user_ids=ug_val_user_ids, max_users=25000, seed=seed + 10)
-    prec_r["cf_m"] = fit_debiased_taste_precision(cf_bundle["cf_r6_m"], ext_w2_npz, exclude_track_ids=held_r6_ug, exclude_user_ids=ug_val_user_ids, max_users=25000, seed=seed + 10)
+    prec_r = {k: fit_debiased_taste_precision(views[k], ext_w2_npz, exclude_track_ids=held_r6_ug, exclude_user_ids=ug_val_user_ids, max_users=25000, eb_prec_power=float(eb_prec_power), seed=seed + 10) for k in base_audio_keys}
+    prec_r["cf_s"] = fit_debiased_taste_precision(cf_bundle["cf_r6_s"], ext_w2_npz, exclude_track_ids=held_r6_ug, exclude_user_ids=ug_val_user_ids, max_users=25000, eb_prec_power=float(eb_prec_power), seed=seed + 10)
+    prec_r["cf_m"] = fit_debiased_taste_precision(cf_bundle["cf_r6_m"], ext_w2_npz, exclude_track_ids=held_r6_ug, exclude_user_ids=ug_val_user_ids, max_users=25000, eb_prec_power=float(eb_prec_power), seed=seed + 10)
 
     prec_oof = dict(prec_r)
     if run_stage2:
-        prec_oof["cf_s"] = fit_debiased_taste_precision(cf_bundle["cf_oof_s"], ext_w2_npz, exclude_track_ids=held_r6_ug, exclude_user_ids=ug_val_user_ids, max_users=25000, seed=seed + 20)
-        prec_oof["cf_m"] = fit_debiased_taste_precision(cf_bundle["cf_oof_m"], ext_w2_npz, exclude_track_ids=held_r6_ug, exclude_user_ids=ug_val_user_ids, max_users=25000, seed=seed + 20)
+        prec_oof["cf_s"] = fit_debiased_taste_precision(cf_bundle["cf_oof_s"], ext_w2_npz, exclude_track_ids=held_r6_ug, exclude_user_ids=ug_val_user_ids, max_users=25000, eb_prec_power=float(eb_prec_power), seed=seed + 20)
+        prec_oof["cf_m"] = fit_debiased_taste_precision(cf_bundle["cf_oof_m"], ext_w2_npz, exclude_track_ids=held_r6_ug, exclude_user_ids=ug_val_user_ids, max_users=25000, eb_prec_power=float(eb_prec_power), seed=seed + 20)
 
     bg_m = {k: compute_exposure_background_gram(views[k], pop_ug, eta=0.45) for k in base_audio_keys}
     bg_m["cf_s"] = compute_exposure_background_gram(cf_bundle["cf_main_s"], pop_ug, eta=0.45)
