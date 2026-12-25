@@ -184,6 +184,138 @@ def fit_whiten_matrix(
     return w.transform(X, l2_norm=l2_norm), w
 
 
+def whiten_with_eps_ratio(
+    emb: np.ndarray,
+    *,
+    allow_mask: np.ndarray | None = None,
+    k: int = 384,
+    eps_ratio: float = 0.005,
+    power: float = 0.50,
+    drop_pc1: bool = False,
+    seed: int = 7,
+) -> tuple[np.ndarray, PCAWhitener]:
+    """Eigen-scaled allow-only PCA whitening (`lam = max(eps_ratio * mean_eig, 1e-7)`).
+
+    Single source of truth for zero-leakage cone-scale-invariant PCA whitening (Audit3 P0-1 / V4 Exp 3).
+    """
+    eps_r = float(eps_ratio)
+    if not np.isfinite(eps_r) or eps_r < 0.0:
+        raise ValueError(f"eps_ratio must be finite and >= 0.0, got {eps_ratio!r}")
+    arr = np.asarray(emb, dtype=np.float32)
+    if arr.ndim != 2 or arr.shape[0] == 0 or arr.shape[1] == 0:
+        raise ValueError(f"emb must be a non-empty 2D array, got shape {arr.shape}")
+    if allow_mask is not None:
+        am = np.asarray(allow_mask, dtype=bool)
+        if am.shape != (arr.shape[0],):
+            raise ValueError(f"allow_mask shape {am.shape} != ({arr.shape[0]},)")
+        fit_rows = arr[am]
+        if fit_rows.shape[0] < 2:
+            raise ValueError(f"allow_mask must keep at least 2 fit rows, got {fit_rows.shape[0]}")
+    else:
+        fit_rows = arr
+    if not np.all(np.isfinite(fit_rows)):
+        raise ValueError("Non-finite values detected in whitening fit split")
+
+    n_fit, d = fit_rows.shape
+    k_eff = min(int(k), d - (1 if drop_pc1 else 0), max(n_fit - 2, 1))
+    k_eff = max(1, k_eff)
+    fit_f64 = fit_rows.astype(np.float64)
+    xc = fit_f64 - fit_f64.mean(axis=0, keepdims=True)
+    mean_eig = float(np.sum(xc * xc) / max((n_fit - 1) * d, 1))
+    lam_eff = max(eps_r * mean_eig, 1e-7)
+    w = PCAWhitener.fit(
+        fit_rows,
+        k=k_eff,
+        lam=lam_eff,
+        power=float(power),
+        drop_pc1=bool(drop_pc1),
+        seed=int(seed),
+    )
+    out = w.transform(arr, l2_norm=True).astype(np.float32)
+    if not np.all(np.isfinite(out)):
+        raise ValueError("Non-finite values produced by whiten_with_eps_ratio")
+    return out, w
+
+
+def whiten_cf_embeddings(
+    cf_raw: np.ndarray,
+    *,
+    allow_mask: np.ndarray | None = None,
+    k: int | None = None,
+    cf_whiten_eps_ratio: float = 0.005,
+    power: float = 0.50,
+    seed: int = 7,
+) -> tuple[np.ndarray, PCAWhitener]:
+    """Whiten inductive CF projector embeddings with dedicated `cf_whiten_eps_ratio` (V4 Exp 3)."""
+    arr = np.asarray(cf_raw, dtype=np.float32)
+    k_use = int(arr.shape[-1]) if k is None else int(k)
+    return whiten_with_eps_ratio(
+        arr,
+        allow_mask=allow_mask,
+        k=k_use,
+        eps_ratio=float(cf_whiten_eps_ratio),
+        power=float(power),
+        drop_pc1=False,
+        seed=int(seed),
+    )
+
+
+def precision_condition_number(prec: np.ndarray, *, eig_floor: float = 1e-12) -> float:
+    """Return spectral condition number `lambda_max / max(lambda_min, eig_floor)` of symmetric `prec`."""
+    arr = np.asarray(prec, dtype=np.float64)
+    if arr.ndim != 2 or arr.shape[0] != arr.shape[1] or arr.shape[0] == 0:
+        raise ValueError(f"prec must be a non-empty square matrix, got shape {arr.shape}")
+    if not np.all(np.isfinite(arr)):
+        raise ValueError("prec contains non-finite values")
+    sym = 0.5 * (arr + arr.T)
+    evals = np.linalg.eigvalsh(sym)
+    ev_max = float(np.max(evals))
+    ev_min = max(float(np.min(evals)), float(eig_floor))
+    return float(ev_max / ev_min)
+
+
+def apply_precision_power(
+    prec: np.ndarray,
+    *,
+    eb_prec_power: float = 1.0,
+    eig_floor: float = 1e-6,
+) -> np.ndarray:
+    """Raise SPD taste precision matrix `P_eb` to spectral power `eb_prec_power` with `trace(P) == D`.
+
+    When `eb_prec_power == 0.5`, compresses condition number quadratically (`cond -> sqrt(cond)`,
+    e.g. `98.5 -> 9.9`), damping mainstream popularity over-conditioning while keeping `P_eb` SPD.
+    When `eb_prec_power == 1.0`, returns an exact float32 copy for bit-compatible legacy behavior.
+    """
+    p = float(eb_prec_power)
+    ef = float(eig_floor)
+    if not np.isfinite(p) or p < 0.0:
+        raise ValueError(f"eb_prec_power must be finite and >= 0.0, got {eb_prec_power!r}")
+    if not np.isfinite(ef) or ef <= 0.0:
+        raise ValueError(f"eig_floor must be finite and > 0.0, got {eig_floor!r}")
+    arr = np.asarray(prec, dtype=np.float64)
+    if arr.ndim != 2 or arr.shape[0] != arr.shape[1] or arr.shape[0] == 0:
+        raise ValueError(f"prec must be a non-empty square matrix, got shape {arr.shape}")
+    if not np.all(np.isfinite(arr)):
+        raise ValueError("prec contains non-finite values")
+
+    d = int(arr.shape[0])
+    if p == 1.0:
+        return np.asarray(prec, dtype=np.float32).copy()
+    if p == 0.0:
+        return np.eye(d, dtype=np.float32)
+
+    sym = 0.5 * (arr + arr.T)
+    evals, evecs = np.linalg.eigh(sym)
+    evals_p = np.power(np.maximum(evals, ef), p)
+    out = (evecs * evals_p[None, :]) @ evecs.T
+    out = 0.5 * (out + out.T)
+    tr = float(np.trace(out))
+    if not np.isfinite(tr) or tr <= 1e-12:
+        raise ValueError("apply_precision_power produced degenerate trace")
+    out *= float(d) / tr
+    return out.astype(np.float32)
+
+
 def rank_quantile_bounded(X: np.ndarray) -> np.ndarray:
     """Transform each feature column via empirical rank-quantile -> inverse-normal -> tanh(z / 2).
 

@@ -93,6 +93,19 @@ from eigenrhythm.v4.sdpo_drpo import (
     soft_cap2_rerank_scores,
     tiers_to_dcg_gains,
 )
+from eigenrhythm.v4.semco_loss import (
+    SEMCoContrastiveLoss,
+    SEMCoLossConfig,
+    SEMCoLossOutput,
+    build_same_artist_false_neg_mask,
+    compute_per_positive_hard_neg_loss,
+    compute_pre_l2_norm_var_loss,
+    entmax15,
+    entmax_alpha,
+    entmax_bisect,
+    entmax_fenchel_young_loss,
+    verify_semco_batch_zero_leakage,
+)
 from eigenrhythm.v4.songformer_aggnet import (
     SongFormerAggNetV4,
     SongFormerAggNetV4Config,
@@ -192,4 +205,15 @@ __all__ = [
     "load_lb_2852_skips",
     "mima_exclusive_assign",
     "mima_exclusive_assignment_loss",
+    "SEMCoContrastiveLoss",
+    "SEMCoLossConfig",
+    "SEMCoLossOutput",
+    "build_same_artist_false_neg_mask",
+    "compute_per_positive_hard_neg_loss",
+    "compute_pre_l2_norm_var_loss",
+    "entmax15",
+    "entmax_alpha",
+    "entmax_bisect",
+    "entmax_fenchel_young_loss",
+    "verify_semco_batch_zero_leakage",
 ]

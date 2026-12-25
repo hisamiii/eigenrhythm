@@ -32,6 +32,7 @@ from pathlib import Path
 import numpy as np
 from scipy import sparse
 
+from eigenrhythm.model.whitening import apply_precision_power
 from eigenrhythm.textnorm import norm_artist, norm_title
 
 log = logging.getLogger(__name__)
@@ -803,12 +804,15 @@ def build_external_ease_cf_pairs_and_svd(
     exclude_track_ids: set[int] | None = None,
     exclude_artist_ids: set[int] | None = None,
     exclude_user_ids: set[int] | None = None,
+    track_artist_id_override: np.ndarray | None = None,
     ease_l2: float = 25.0,
     top_k_per_track: int = 35,
     svd_dim: int = 384,
     preserve_negative_edges: bool = False,
     neg_top_k_per_track: int = 10,
     neg_threshold: float = 1e-4,
+    use_bandpass_2hop: bool = False,
+    bandpass_2hop_alpha: float = 0.25,
     randomize_order: bool = False,
     device: str | None = None,
     seed: int = 7,
@@ -825,7 +829,11 @@ def build_external_ease_cf_pairs_and_svd(
         t_ptr = np.asarray(d["t_ptr"], dtype=np.int64)
         t_idx = np.asarray(d["t_idx"], dtype=np.int32)
         t_cnt = np.asarray(d["t_cnt"], dtype=np.int32)
-        track_artist_id = np.asarray(d["track_artist_id"], dtype=np.int64)
+        track_artist_id = (
+            np.asarray(track_artist_id_override, dtype=np.int64)
+            if track_artist_id_override is not None
+            else np.asarray(d["track_artist_id"], dtype=np.int64)
+        )
         meta = json.loads(bytes(d["meta_json"]).decode("utf-8"))
 
     N = len(track_artist_id)
@@ -878,6 +886,13 @@ def build_external_ease_cf_pairs_and_svd(
         B_signed[:, ~allow_track] = 0.0
 
     B_sym = np.maximum(B_signed, 0.0)
+    if use_bandpass_2hop and float(bandpass_2hop_alpha) > 0.0:
+        B_sym = apply_bandpass_2hop_augmentation(
+            B_sym,
+            alpha=float(bandpass_2hop_alpha),
+            allow_track=allow_track,
+            track_artist_id=track_artist_id,
+        )
 
     # Symmetric union canonicalization (RET-01): never drop directed neighbors by index order!
     pairs, weights = _extract_symmetric_topk_pairs(B_sym, allow_track, top_k_per_track, threshold=1e-4)
@@ -890,29 +905,12 @@ def build_external_ease_cf_pairs_and_svd(
     neg_pairs = np.zeros((0, 2), dtype=np.int64)
     neg_weights = np.zeros(0, dtype=np.float32)
     if preserve_negative_edges:
-        neg_edge_w: dict[tuple[int, int], float] = {}
         B_neg = np.maximum(-B_signed, 0.0)
-        for i in range(N):
-            if not allow_track[i]:
-                continue
-            row_n = B_neg[i]
-            nz_n = np.where(row_n > float(neg_threshold))[0]
-            if len(nz_n) == 0:
-                continue
-            kn = min(int(neg_top_k_per_track), len(nz_n))
-            top_n = nz_n[np.argpartition(-row_n[nz_n], kn - 1)[:kn]] if len(nz_n) > kn else nz_n
-            for j in top_n:
-                jj = int(j)
-                if i == jj:
-                    continue
-                a, b = (i, jj) if i < jj else (jj, i)
-                w_ij = float(row_n[jj])
-                if w_ij > neg_edge_w.get((a, b), 0.0):
-                    neg_edge_w[(a, b)] = w_ij
-        if neg_edge_w:
-            sorted_neg = sorted(neg_edge_w.items())
-            neg_pairs = np.array([e[0] for e in sorted_neg], dtype=np.int64)
-            neg_weights = np.array([e[1] for e in sorted_neg], dtype=np.float32)
+        neg_pairs, neg_weights = _extract_symmetric_topk_pairs(
+            B_neg, allow_track, int(neg_top_k_per_track), threshold=float(neg_threshold)
+        )
+        del B_neg
+        if len(neg_pairs) > 0:
             flat_n = neg_pairs.ravel()
             if excl_t:
                 assert set(int(x) for x in flat_n).isdisjoint(excl_t), "LEAKAGE: excluded track in EASE^R neg pairs!"
@@ -954,6 +952,8 @@ def build_external_ease_cf_pairs_and_svd(
         "meta": meta,
     }
     if preserve_negative_edges:
+        out_ease["pos_pairs"] = pairs
+        out_ease["pos_weights"] = weights
         out_ease["neg_pairs"] = neg_pairs
         out_ease["neg_weights"] = neg_weights
         out_ease["n_neg_pairs"] = int(len(neg_pairs))
@@ -967,6 +967,7 @@ def compute_external_rdlae_fease_matrix(
     exclude_track_ids: set[int] | None = None,
     exclude_artist_ids: set[int] | None = None,
     exclude_user_ids: set[int] | None = None,
+    track_artist_id_override: np.ndarray | None = None,
     ease_l2: float = 25.0,
     prop_alpha: float = 0.65,
     prop_beta: float | None = None,
@@ -998,7 +999,11 @@ def compute_external_rdlae_fease_matrix(
         t_ptr = np.asarray(d["t_ptr"], dtype=np.int64)
         t_idx = np.asarray(d["t_idx"], dtype=np.int32)
         t_cnt = np.asarray(d["t_cnt"], dtype=np.int32)
-        track_artist_id = np.asarray(d["track_artist_id"], dtype=np.int64)
+        track_artist_id = (
+            np.asarray(track_artist_id_override, dtype=np.int64)
+            if track_artist_id_override is not None
+            else np.asarray(d["track_artist_id"], dtype=np.int64)
+        )
         meta = json.loads(bytes(d["meta_json"]).decode("utf-8"))
         has_artist_csr = ("a_ptr" in d) and ("a_idx" in d) and ("a_cnt" in d)
         if use_artist_graph and has_artist_csr:
@@ -1211,6 +1216,85 @@ def compute_external_rdlae_fease_matrix(
     return B_mat, allow_track, track_artist_id, meta
 
 
+def apply_bandpass_2hop_augmentation(
+    B_pos: np.ndarray,
+    *,
+    alpha: float = 0.25,
+    allow_track: np.ndarray | None = None,
+    track_artist_id: np.ndarray | None = None,
+    degree_floor: float = 1e-8,
+    chunk_rows: int = 1024,
+) -> np.ndarray:
+    """Apply hub-normalized 2-hop bandpass augmentation `B^(2) = B + alpha * D^{-1/2} B^2 D^{-1/2}`.
+
+    Strict zero-leakage & cross-artist guarantees:
+      - Zeroes diagonal, same-artist blocks, and disallowed tracks BEFORE computing degrees or 2-hop
+        paths (so no held-out track/artist can EVER serve as an intermediate bridge).
+      - Re-zeroes diagonal, same-artist blocks (preventing `a -> b -> a'` artist self-returns), and
+        disallowed tracks AFTER adding the 2-hop term.
+      - Uses row-chunked `M @ M.T` (`M = D^{-1/2} B_sym`) so extra memory stays bounded (`O(chunk * N)`).
+    """
+    import torch
+
+    a = float(alpha)
+    if not np.isfinite(a) or a < 0.0:
+        raise ValueError(f"bandpass_2hop_alpha must be finite and >= 0.0, got {alpha!r}")
+    B_arr = np.asarray(B_pos, dtype=np.float32)
+    if B_arr.ndim != 2 or B_arr.shape[0] != B_arr.shape[1]:
+        raise ValueError(f"B_pos must be a square 2D matrix, got shape {B_arr.shape}")
+    if not np.all(np.isfinite(B_arr)):
+        raise ValueError("B_pos contains non-finite values")
+    n_tracks = int(B_arr.shape[0])
+    if n_tracks <= 1 or a == 0.0:
+        return B_arr.copy()
+
+    allow_b = np.asarray(allow_track, dtype=bool) if allow_track is not None else None
+    arts_i64 = np.asarray(track_artist_id, dtype=np.int64) if track_artist_id is not None else None
+    if allow_b is not None and allow_b.shape != (n_tracks,):
+        raise ValueError(f"allow_track shape {allow_b.shape} != ({n_tracks},)")
+    if arts_i64 is not None and arts_i64.shape != (n_tracks,):
+        raise ValueError(f"track_artist_id shape {arts_i64.shape} != ({n_tracks},)")
+
+    # Sanitize symmetric non-negative input strictly BEFORE computing degrees / 2-hop transitions.
+    B_tilde = np.maximum(0.5 * (B_arr + B_arr.T), 0.0).astype(np.float32, copy=False)
+    np.fill_diagonal(B_tilde, 0.0)
+    if arts_i64 is not None:
+        B_tilde[arts_i64[:, None] == arts_i64[None, :]] = 0.0
+    if allow_b is not None and not allow_b.all():
+        B_tilde[~allow_b, :] = 0.0
+        B_tilde[:, ~allow_b] = 0.0
+
+    deg = B_tilde.sum(axis=1, dtype=np.float64)
+    df = float(degree_floor)
+    inv_sqrt_d = np.where(deg > df, 1.0 / np.sqrt(np.maximum(deg, df)), 0.0).astype(np.float32)
+    if allow_b is not None:
+        inv_sqrt_d[~allow_b] = 0.0
+
+    # Since B_tilde is symmetric: (D^{-1/2} B_tilde) (D^{-1/2} B_tilde)^T == D^{-1/2} B_tilde^2 D^{-1/2}.
+    M = B_tilde * inv_sqrt_d[:, None]
+    M_t = torch.from_numpy(M)
+    M_T = M_t.T
+    B_out = B_tilde.copy()
+    step = max(64, int(chunk_rows))
+    alpha_f32 = np.float32(a)
+    for i0 in range(0, n_tracks, step):
+        i1 = min(n_tracks, i0 + step)
+        hop2_blk = torch.mm(M_t[i0:i1], M_T).numpy()
+        B_out[i0:i1] += alpha_f32 * hop2_blk
+    del M, M_t, M_T
+
+    B_out = (0.5 * (B_out + B_out.T)).astype(np.float32, copy=False)
+    np.fill_diagonal(B_out, 0.0)
+    if arts_i64 is not None:
+        B_out[arts_i64[:, None] == arts_i64[None, :]] = 0.0
+    if allow_b is not None and not allow_b.all():
+        B_out[~allow_b, :] = 0.0
+        B_out[:, ~allow_b] = 0.0
+    if not np.all(np.isfinite(B_out)):
+        raise ValueError("apply_bandpass_2hop_augmentation produced non-finite values")
+    return B_out
+
+
 def _extract_symmetric_topk_pairs(
     B_sym: np.ndarray,
     allow_mask: np.ndarray,
@@ -1284,6 +1368,7 @@ def build_external_rdlae_fease_cf_pairs_and_svd(
     exclude_track_ids: set[int] | None = None,
     exclude_artist_ids: set[int] | None = None,
     exclude_user_ids: set[int] | None = None,
+    track_artist_id_override: np.ndarray | None = None,
     ease_l2: float = 25.0,
     prop_alpha: float = 0.65,
     rdlae_xi: float = 0.45,
@@ -1299,6 +1384,8 @@ def build_external_rdlae_fease_cf_pairs_and_svd(
     neg_top_k_per_track: int = 10,
     neg_threshold: float = 1e-4,
     neg_audio_priority_emb: np.ndarray | None = None,
+    use_bandpass_2hop: bool = False,
+    bandpass_2hop_alpha: float = 0.25,
     randomize_order: bool = False,
     device: str | None = None,
     seed: int = 7,
@@ -1313,6 +1400,7 @@ def build_external_rdlae_fease_cf_pairs_and_svd(
         exclude_track_ids=excl_t,
         exclude_artist_ids=excl_a,
         exclude_user_ids=excl_u,
+        track_artist_id_override=track_artist_id_override,
         ease_l2=ease_l2,
         prop_alpha=prop_alpha,
         rdlae_xi=rdlae_xi,
@@ -1333,6 +1421,13 @@ def build_external_rdlae_fease_cf_pairs_and_svd(
         B_signed[:, ~allow_track] = 0.0
 
     B_sym = np.maximum(B_signed, 0.0)
+    if use_bandpass_2hop and float(bandpass_2hop_alpha) > 0.0:
+        B_sym = apply_bandpass_2hop_augmentation(
+            B_sym,
+            alpha=float(bandpass_2hop_alpha),
+            allow_track=allow_track,
+            track_artist_id=track_artist_id,
+        )
 
     # Symmetric union canonicalization (RET-01): never drop directed neighbors by index order!
     pairs, weights = _extract_symmetric_topk_pairs(B_sym, allow_track, top_k_per_track, threshold=1e-4)
@@ -1345,39 +1440,44 @@ def build_external_rdlae_fease_cf_pairs_and_svd(
     neg_pairs = np.zeros((0, 2), dtype=np.int64)
     neg_weights = np.zeros(0, dtype=np.float32)
     if preserve_negative_edges:
-        neg_edge_w: dict[tuple[int, int], float] = {}
         B_neg = np.maximum(-B_signed, 0.0)
-        aud_u = None
         if neg_audio_priority_emb is not None and len(neg_audio_priority_emb) == N:
+            neg_edge_w: dict[tuple[int, int], float] = {}
             ae = np.asarray(neg_audio_priority_emb, dtype=np.float32)
             aud_u = ae / np.maximum(np.linalg.norm(ae, axis=1, keepdims=True), 1e-8)
-        for i in range(N):
-            if not allow_track[i]:
-                continue
-            row_n = B_neg[i]
-            nz_n = np.where(row_n > float(neg_threshold))[0]
-            if len(nz_n) == 0:
-                continue
-            kn = min(int(neg_top_k_per_track), len(nz_n))
-            if aud_u is not None and len(nz_n) > kn:
-                # Prioritize hard negatives: strong negative precision AND acoustically confusable (A02)
-                cos_n = np.clip(aud_u[nz_n] @ aud_u[i], 0.0, 1.0)
-                score_n = row_n[nz_n] * (0.25 + cos_n)
-                top_n = nz_n[np.argpartition(-score_n, kn - 1)[:kn]]
-            else:
-                top_n = nz_n[np.argpartition(-row_n[nz_n], kn - 1)[:kn]] if len(nz_n) > kn else nz_n
-            for j in top_n:
-                jj = int(j)
-                if i == jj:
+            for i in range(N):
+                if not allow_track[i]:
                     continue
-                a, b = (i, jj) if i < jj else (jj, i)
-                w_ij = float(row_n[jj])
-                if w_ij > neg_edge_w.get((a, b), 0.0):
-                    neg_edge_w[(a, b)] = w_ij
-        if neg_edge_w:
-            sorted_neg = sorted(neg_edge_w.items())
-            neg_pairs = np.array([e[0] for e in sorted_neg], dtype=np.int64)
-            neg_weights = np.array([e[1] for e in sorted_neg], dtype=np.float32)
+                row_n = B_neg[i]
+                nz_n = np.where(row_n > float(neg_threshold))[0]
+                if len(nz_n) == 0:
+                    continue
+                kn = min(int(neg_top_k_per_track), len(nz_n))
+                if len(nz_n) > kn:
+                    # Prioritize hard negatives: strong negative precision AND acoustically confusable (A02)
+                    cos_n = np.clip(aud_u[nz_n] @ aud_u[i], 0.0, 1.0)
+                    score_n = row_n[nz_n] * (0.25 + cos_n)
+                    top_n = nz_n[np.argpartition(-score_n, kn - 1)[:kn]]
+                else:
+                    top_n = nz_n
+                for j in top_n:
+                    jj = int(j)
+                    if i == jj:
+                        continue
+                    a, b = (i, jj) if i < jj else (jj, i)
+                    w_ij = float(row_n[jj])
+                    if w_ij > neg_edge_w.get((a, b), 0.0):
+                        neg_edge_w[(a, b)] = w_ij
+            if neg_edge_w:
+                sorted_neg = sorted(neg_edge_w.items())
+                neg_pairs = np.array([e[0] for e in sorted_neg], dtype=np.int64)
+                neg_weights = np.array([e[1] for e in sorted_neg], dtype=np.float32)
+        else:
+            neg_pairs, neg_weights = _extract_symmetric_topk_pairs(
+                B_neg, allow_track, int(neg_top_k_per_track), threshold=float(neg_threshold)
+            )
+        del B_neg
+        if len(neg_pairs) > 0:
             flat_n = neg_pairs.ravel()
             if excl_t:
                 assert set(int(x) for x in flat_n).isdisjoint(excl_t), "LEAKAGE: excluded track in RDLAE neg pairs!"
@@ -1418,6 +1518,8 @@ def build_external_rdlae_fease_cf_pairs_and_svd(
         "meta": meta,
     }
     if preserve_negative_edges:
+        out_rdlae["pos_pairs"] = pairs
+        out_rdlae["pos_weights"] = weights
         out_rdlae["neg_pairs"] = neg_pairs
         out_rdlae["neg_weights"] = neg_weights
         out_rdlae["n_neg_pairs"] = int(len(neg_pairs))
@@ -1480,6 +1582,7 @@ def fit_external_taste_precision(
     max_users: int = 25000,
     min_items: int = 4,
     eig_floor: float = 0.05,
+    eb_prec_power: float = 1.0,
     seed: int = 7,
 ) -> np.ndarray:
     """Estimate Ledoit-Wolf shrunk cross-user taste precision `Sigma_taste^{-1}` for EB-Ridge.
@@ -1524,6 +1627,8 @@ def fit_external_taste_precision(
     evals = np.maximum(evals, float(eig_floor))
     prec = (evecs * (1.0 / evals)[None, :]) @ evecs.T
     prec = prec * (float(D) / float(np.trace(prec)))
+    if float(eb_prec_power) != 1.0:
+        return apply_precision_power(prec, eb_prec_power=float(eb_prec_power))
     return prec.astype(np.float32)
 
 
@@ -1541,6 +1646,7 @@ def fit_debiased_taste_precision(
     cluster_balance_power: float = 0.50,
     eig_damp: float = 0.50,
     cond_max: float = 10.0,
+    eb_prec_power: float = 1.0,
     seed: int = 7,
 ) -> np.ndarray:
     """Estimate IPS + cluster-balanced, eigenvalue-damped taste precision `P_eb` (A03, cond <= cond_max).
@@ -1622,6 +1728,8 @@ def fit_debiased_taste_precision(
     prec = (evecs * (1.0 / evals)[None, :]) @ evecs.T
     prec = 0.5 * (prec + prec.T)
     prec = prec * (float(D) / max(float(np.trace(prec)), 1e-8))
+    if float(eb_prec_power) != 1.0:
+        return apply_precision_power(prec, eb_prec_power=float(eb_prec_power))
     return prec.astype(np.float32)
 
 
