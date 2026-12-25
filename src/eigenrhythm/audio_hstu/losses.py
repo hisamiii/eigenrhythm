@@ -48,6 +48,7 @@ class AudioHSTULossConfig:
     pop_prior_alpha: float = 0.0  # Causal popularity prior (Menon et al. / PDA): 1.0 => Bayes-optimal s*(u,i) = PMI(u,i)!
     batch_hubness_alpha: float = 0.0  # #774: differentiable LOO batch QueryBank LogMeanExp hubness suppression
     batch_hubness_beta: float = 1.0
+    mask_same_artist_negatives: bool = True  # Static-shape XLA-safe false-negative masking when artist IDs supplied
 
 
 @dataclass
@@ -60,6 +61,7 @@ class AudioHSTULossOutput:
     skip_veto: torch.Tensor
     xuser_unif: torch.Tensor | None = None
     gate_entropy: torch.Tensor | None = None
+    hard_neg: torch.Tensor | None = None
 
 
 class AudioHSTULoss(nn.Module):
@@ -83,6 +85,8 @@ class AudioHSTULoss(nn.Module):
         q_pos: torch.Tensor | None = None,
         sim_pm: torch.Tensor | None = None,
         g_u: torch.Tensor | None = None,
+        cand_artist_ids: torch.Tensor | None = None,
+        exclude_artist_ids: torch.Tensor | None = None,
     ) -> AudioHSTULossOutput:
         """Compute log-Q debiased InfoNCE + prototype load-balance/diversity + one-and-done & skip margins.
 
@@ -109,6 +113,31 @@ class AudioHSTULoss(nn.Module):
             else cand_mask.to(device=device, dtype=torch.bool)
         )
         pm = pos_mask.to(device=device, dtype=torch.bool) & cm
+
+        # Static-shape XLA-safe same-artist false-negative masking (never masks true positives or explicit OAD/skip negs!)
+        if cand_artist_ids is not None and bool(self.cfg.mask_same_artist_negatives) and C > 0:
+            ca = cand_artist_ids.to(device=device, dtype=torch.long)
+            if ca.ndim == 1:
+                ca = ca.unsqueeze(0).expand(B, C)
+            ca_valid = (ca >= 0) & cm
+            same_art = torch.zeros((B, C), device=device, dtype=torch.bool)
+            if exclude_artist_ids is not None:
+                ea = exclude_artist_ids.to(device=device, dtype=torch.long)
+                same_art = same_art | (((ca.unsqueeze(2) == ea.unsqueeze(1)) & (ea.unsqueeze(1) >= 0)).any(dim=-1) & ca_valid)
+            # Also exclude other candidate tracks sharing an artist with any positive target in pm
+            k_pos_cap = min(C, 32)
+            pos_top_idx = torch.topk(pm.float(), k=k_pos_cap, dim=-1).indices  # (B, k_pos_cap)
+            pos_top_ok = torch.gather(pm, 1, pos_top_idx)
+            pos_top_art = torch.where(pos_top_ok, torch.gather(ca, 1, pos_top_idx), torch.full_like(pos_top_idx, -1))
+            same_pos_art = ((ca.unsqueeze(2) == pos_top_art.unsqueeze(1)) & (pos_top_art.unsqueeze(1) >= 0)).any(dim=-1) & ca_valid
+            same_art = same_art | same_pos_art
+            explicit_neg = torch.zeros((B, C), device=device, dtype=torch.bool)
+            if oad_neg_mask is not None:
+                explicit_neg = explicit_neg | oad_neg_mask.to(device=device, dtype=torch.bool)
+            if skip_neg_mask is not None:
+                explicit_neg = explicit_neg | skip_neg_mask.to(device=device, dtype=torch.bool)
+            fn_mask = same_art & (~pm) & (~explicit_neg)
+            cm = cm & (~fn_mask)
 
         # Clamp raw model logits symmetrically to prevent exp overflow and guarantee calibrated bpp
         lim = float(self.cfg.logit_clamp)
@@ -334,7 +363,11 @@ class AudioHSTULoss(nn.Module):
                 zero,
             )
 
-        # 2f. Optional top-K unshifted hard-negative InfoNCE (sharpens top-20 NDCG@20 directly)
+        # 2f. Optional top-K unshifted per-positive hard-negative InfoNCE (sharpens top-20 NDCG@20 directly).
+        # Step-0 fix (docs/V4_FRONTIER_RESEARCH.md Axis 5): replace scalar-averaged `p_mean_hn` across all
+        # k_causal=24 multi-genre positives with exact per-positive contrast:
+        #   -log_softmax([s_p, h_1, ..., h_Kh])[0] == softplus(logsumexp(h_logits) - s_p)
+        # weighted across individual positives via `target_dist` (100% static-shape XLA-safe!).
         l_hard_neg = zero
         if float(self.cfg.hard_neg_weight) > 0.0 and C > 1:
             neg_m = cm & (~pm)
@@ -342,14 +375,16 @@ class AudioHSTULoss(nn.Module):
             neg_sc = log_f.detach().masked_fill(~neg_m, -1e4)
             h_idx = torch.topk(neg_sc, k=k_h, dim=-1).indices  # (B, K_h)
             h_valid = torch.gather(neg_m, 1, h_idx)
-            h_logits = torch.gather(log_f, 1, h_idx).masked_fill(~h_valid, -1e4)
-            p_mean_hn = (log_f * target_dist).sum(dim=-1, keepdim=True)
-            hn_logp = F.log_softmax(torch.cat([p_mean_hn, h_logits], dim=-1), dim=-1)[:, 0]
             has_hn = row_has_pos & neg_m.any(dim=-1)
+            h_logits = torch.gather(log_f, 1, h_idx).masked_fill(~h_valid, -1e4)
+            h_logits_safe = torch.where(has_hn.unsqueeze(-1), h_logits, torch.zeros_like(h_logits))
+            lse_neg = torch.logsumexp(h_logits_safe, dim=-1, keepdim=True)  # (B, 1)
+            per_pos_hn = F.softplus(lse_neg - log_f)  # (B, C)
+            hn_row = (per_pos_hn * target_dist).sum(dim=-1)  # (B,)
             n_hn = has_hn.float().sum()
             l_hard_neg = torch.where(
                 n_hn > 0.0,
-                (-hn_logp * has_hn.float()).sum() / n_hn.clamp_min(1.0),
+                (hn_row * has_hn.float()).sum() / n_hn.clamp_min(1.0),
                 zero,
             )
 
@@ -417,4 +452,5 @@ class AudioHSTULoss(nn.Module):
             skip_veto=l_skip,
             xuser_unif=l_xuser,
             gate_entropy=l_gate,
+            hard_neg=l_hard_neg,
         )

@@ -83,6 +83,7 @@ from eigenrhythm.audio_hstu import (  # noqa: E402
     GradedEngagement,
     SlowMemoryInput,
     TrackV3Features,
+    compute_catalog_bg_gram,
     compute_emb_norm_vs_playcount_corr,
     fuse_item_projection_into_encoder,
     scheduled_maxsim_temp,
@@ -143,6 +144,24 @@ class MoCoAspectQueue(nn.Module):
         self.register_buffer("log_q", torch.zeros(self.queue_size, dtype=torch.float32))
         self.register_buffer("log_p_prior", torch.zeros(self.queue_size, dtype=torch.float32))
         self.register_buffer("item_ids", torch.full((self.queue_size,), -1, dtype=torch.long))
+        self.register_buffer("artist_ids", torch.full((self.queue_size,), -1, dtype=torch.long))
+
+    def _load_from_state_dict(
+        self,
+        state_dict: dict[str, Any],
+        prefix: str,
+        local_metadata: dict[str, Any],
+        strict: bool,
+        missing_keys: list[str],
+        unexpected_keys: list[str],
+        error_msgs: list[str],
+    ) -> None:
+        k = prefix + "artist_ids"
+        if k not in state_dict:
+            state_dict[k] = torch.full((self.queue_size,), -1, device=self.artist_ids.device, dtype=torch.long)
+        super()._load_from_state_dict(
+            state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
+        )
 
     def get_features(self, *, dtype: torch.dtype) -> tuple[TrackV3Features, torch.Tensor]:
         return (
@@ -163,6 +182,7 @@ class MoCoAspectQueue(nn.Module):
         log_q: torch.Tensor | None = None,
         log_p_prior: torch.Tensor | None = None,
         item_ids: torch.Tensor | None = None,
+        artist_ids: torch.Tensor | None = None,
         select_idx: torch.Tensor | None = None,
     ) -> None:
         """Roll queue by static `N` slots and insert detached batch items (zero dynamic shapes).
@@ -191,6 +211,11 @@ class MoCoAspectQueue(nn.Module):
             if item_ids is not None
             else torch.full((int(asp.shape[0]),), -1, device=self.item_ids.device, dtype=torch.long)
         )
+        aids = (
+            artist_ids.detach().to(device=self.artist_ids.device, dtype=torch.long)
+            if artist_ids is not None
+            else torch.full((int(asp.shape[0]),), -1, device=self.artist_ids.device, dtype=torch.long)
+        )
 
         if select_idx is not None:
             sidx = select_idx.to(device=self.aspects.device, dtype=torch.long)
@@ -201,6 +226,7 @@ class MoCoAspectQueue(nn.Module):
             lq = torch.index_select(lq, 0, sidx)
             lp = torch.index_select(lp, 0, sidx)
             iids = torch.index_select(iids, 0, sidx)
+            aids = torch.index_select(aids, 0, sidx)
 
         n = int(asp.shape[0])
         if n <= 0:
@@ -214,6 +240,7 @@ class MoCoAspectQueue(nn.Module):
             lq = lq[:k]
             lp = lp[:k]
             iids = iids[:k]
+            aids = aids[:k]
             n = k
 
         self.aspects.copy_(torch.cat([self.aspects[n:], asp], dim=0))
@@ -223,6 +250,7 @@ class MoCoAspectQueue(nn.Module):
         self.log_q.copy_(torch.cat([self.log_q[n:], lq], dim=0))
         self.log_p_prior.copy_(torch.cat([self.log_p_prior[n:], lp], dim=0))
         self.item_ids.copy_(torch.cat([self.item_ids[n:], iids], dim=0))
+        self.artist_ids.copy_(torch.cat([self.artist_ids[n:], aids], dim=0))
 
 
 def _build_moco_exclude_mask(
@@ -1026,7 +1054,7 @@ class MegaTasteGraphSampler:
         self.rng = np.random.default_rng(int(seed))
         self.last_batch_fallback_drops = 0
 
-        # Strictly train-user-only item universe + train-only empirical log-Q frequencies (ZERO val leak!)
+        # Strictly train-user-only item universe + train-only empirical log-Q frequencies + item->artist map (ZERO val leak!)
         self._train_items, counts = _extract_train_only_unique_items(
             self.item_idx,
             self.user_ptr,
@@ -1034,6 +1062,25 @@ class MegaTasteGraphSampler:
         )
         if self._train_items.size == 0:
             raise RuntimeError("No train items found for user_split == 0")
+        self._item_artist_id: np.ndarray | None = None
+        if counts is not None and int(counts.shape[0]) > 0:
+            # Build strictly train-split-only item -> artist lookup (<2 MB for 142k catalog) for same-artist FN masking
+            item_art = np.full((int(counts.shape[0]),), -1, dtype=np.int64)
+            is_tr = np.asarray(self.user_split) == 0
+            padded_tr = np.empty(int(is_tr.shape[0]) + 2, dtype=np.bool_)
+            padded_tr[0] = False
+            padded_tr[1:-1] = is_tr
+            padded_tr[-1] = False
+            diff_tr = padded_tr[1:].astype(np.int8) - padded_tr[:-1].astype(np.int8)
+            for u0, u1 in zip(np.nonzero(diff_tr == 1)[0].tolist(), np.nonzero(diff_tr == -1)[0].tolist(), strict=True):
+                ev0 = int(self.user_ptr[u0])
+                ev1 = int(self.user_ptr[u1])
+                for pos in range(ev0, ev1, 4_000_000):
+                    sl_i = self.item_idx[pos : min(pos + 4_000_000, ev1)]
+                    sl_a = self.artist_id[pos : min(pos + 4_000_000, ev1)]
+                    if sl_i.size > 0:
+                        item_art[sl_i] = sl_a
+            self._item_artist_id = item_art
         if counts is not None and int(counts.sum()) > 0:
             total_c = float(counts.sum())
             self._item_counts: np.ndarray | None = counts.astype(np.int64, copy=False)
@@ -1150,6 +1197,9 @@ class MegaTasteGraphSampler:
         s_mask = np.zeros((B, Ls), dtype=bool)
         s_plays = np.zeros((B, Ls), dtype=np.float32)
         s_sticky = np.zeros((B, Ls), dtype=np.float32)
+        s_rec = np.zeros((B, Ls), dtype=np.float32)
+        excl_art_cap = 64
+        excl_arts = np.full((B, excl_art_cap), -1, dtype=np.int64)
 
         pos_items = np.zeros((B, Kc), dtype=np.int64)
         pos_valid = np.zeros((B, Kc), dtype=bool)
@@ -1433,20 +1483,31 @@ class MegaTasteGraphSampler:
             # (strictly causal <= fast_en, exact train-vs-eval parity with ug1k & bench_p6!)
             if fast_en > st:
                 slow_items = item_idx_arr[st:fast_en]
-                uniq, cnts = np.unique(slow_items, return_counts=True)
+                n_hist_tot = int(slow_items.size)
+                # Compute last-seen causal position per unique item via reversed return_index
+                uniq, inv_s, cnts = np.unique(slow_items, return_inverse=True, return_counts=True)
+                last_pos = np.zeros(uniq.size, dtype=np.int64)
+                last_pos[inv_s] = np.arange(n_hist_tot, dtype=np.int64)
                 if cnts.size > Ls:
                     order = np.argsort(-cnts)[:Ls]
-                    u_sel = uniq[order]
-                    c_sel = cnts[order]
                 else:
                     order = np.argsort(-cnts)
-                    u_sel = uniq[order]
-                    c_sel = cnts[order]
+                u_sel = uniq[order]
+                c_sel = cnts[order]
+                r_sel = (last_pos[order].astype(np.float32) + 1.0) / float(max(n_hist_tot, 1))
                 n_s = int(u_sel.size)
                 s_idx[bi, :n_s] = u_sel
                 s_mask[bi, :n_s] = True
                 s_plays[bi, :n_s] = c_sel
                 s_sticky[bi, :n_s] = (c_sel >= 3).astype(np.float32)
+                s_rec[bi, :n_s] = r_sel
+
+                # Collect user's seen history artists (strictly causal) + positive target artists for FN masking
+                u_seen_arts = np.unique(artist_id_arr[st:fast_en])
+                u_seen_arts = u_seen_arts[u_seen_arts >= 0]
+                if u_seen_arts.size > 0:
+                    k_e = min(int(u_seen_arts.size), excl_art_cap)
+                    excl_arts[bi, :k_e] = u_seen_arts[:k_e]
 
             if has_genuine_pos:
                 n_p = len(cand_pos)
@@ -1497,6 +1558,8 @@ class MegaTasteGraphSampler:
             "s_mask": s_mask,
             "s_plays": s_plays,
             "s_sticky": s_sticky,
+            "s_rec": s_rec,
+            "exclude_artist_ids": excl_arts,
             "pos_items": pos_items,
             "pos_valid": pos_valid,
             "pos_weights": pos_weights,
@@ -2026,6 +2089,7 @@ def pack_mega_batch_to_static_u(
     u_static: int,
     c_live: int | None = None,
     device: torch.device | str = "cpu",
+    item_artist_table: np.ndarray | None = None,
 ) -> dict[str, Any]:
     """Pack variable-cardinality `MegaTasteGraphSampler` batch into 100% static-shape `[U_static]` tensors.
 
@@ -2177,9 +2241,34 @@ def pack_mega_batch_to_static_u(
     slow_ids_raw = np.where(batch["s_mask"], batch["s_idx"], -1).astype(np.int64, copy=False)
     pos_ids_raw = np.where(batch["pos_valid"], batch["pos_items"], -1).astype(np.int64, copy=False)
 
+    unique_artist_ids_np = np.full((U,), -1, dtype=np.int64)
+    if item_artist_table is not None:
+        n_art_tab = int(item_artist_table.shape[0])
+        ok_a = unique_valid & (unique_ids >= 0) & (unique_ids < n_art_tab)
+        if np.any(ok_a):
+            unique_artist_ids_np[ok_a] = item_artist_table[unique_ids[ok_a]]
+    cand_artist_ids_live_t = (
+        torch.from_numpy(unique_artist_ids_np[cand_local]).to(device=dev, dtype=torch.long)
+        if item_artist_table is not None
+        else None
+    )
+    excl_art_t = (
+        torch.from_numpy(np.asarray(batch["exclude_artist_ids"], dtype=np.int64)).to(device=dev, dtype=torch.long)
+        if "exclude_artist_ids" in batch
+        else None
+    )
+    slow_rec_t = (
+        torch.from_numpy(np.asarray(batch["s_rec"], dtype=np.float32)).to(device=dev, dtype=torch.float32)
+        if "s_rec" in batch
+        else None
+    )
+
     return {
         "unique_item_ids": unique_ids,
         "unique_item_ids_t": torch.from_numpy(unique_ids_masked).to(device=dev, dtype=torch.long),
+        "unique_artist_ids_t": torch.from_numpy(unique_artist_ids_np).to(device=dev, dtype=torch.long),
+        "cand_artist_ids_live": cand_artist_ids_live_t,
+        "exclude_artist_ids": excl_art_t,
         "hist_item_ids_raw": torch.from_numpy(hist_ids_raw).to(device=dev, dtype=torch.long),
         "slow_item_ids_raw": torch.from_numpy(slow_ids_raw).to(device=dev, dtype=torch.long),
         "pos_item_ids_raw": torch.from_numpy(pos_ids_raw).to(device=dev, dtype=torch.long),
@@ -2192,6 +2281,7 @@ def pack_mega_batch_to_static_u(
         "slow_local_idx": torch.from_numpy(s_local).to(device=dev, dtype=torch.long),
         "slow_plays": torch.from_numpy(batch["s_plays"]).to(device=dev, dtype=torch.float32),
         "slow_sticky": torch.from_numpy(batch["s_sticky"]).to(device=dev, dtype=torch.float32),
+        "slow_recency": slow_rec_t,
         "slow_mask": torch.from_numpy(s_mask).to(device=dev, dtype=torch.bool),
         "cand_local_idx_np": cand_local,
         "cand_local_idx": torch.from_numpy(cand_local).to(device=dev, dtype=torch.long),
@@ -2635,6 +2725,9 @@ def run_v3_gradcache_step(
     oad_neg_mask_live: torch.Tensor | None = None,
     skip_neg_mask_live: torch.Tensor | None = None,
     self_exclude_mask_live: torch.Tensor | None = None,
+    slow_recency: torch.Tensor | None = None,
+    cand_artist_ids_live: torch.Tensor | None = None,
+    exclude_artist_ids: torch.Tensor | None = None,
     unique_item_ids: torch.Tensor | None = None,
     hist_item_ids_raw: torch.Tensor | None = None,
     slow_item_ids_raw: torch.Tensor | None = None,
@@ -2770,6 +2863,7 @@ def run_v3_gradcache_step(
             play_count=slow_plays,
             sticky_flag=slow_sticky,
             valid_mask=slow_mask,
+            recency=slow_recency,
         )
 
     u_vm = unique_valid_mask.to(device=device, dtype=torch.bool)
@@ -2835,6 +2929,15 @@ def run_v3_gradcache_step(
         else None
     )
 
+    cand_artist_all = (
+        torch.cat(
+            [cand_artist_ids_live.to(device=device, dtype=torch.long), moco_queue.artist_ids.to(device=device, dtype=torch.long)],
+            dim=0,
+        )
+        if cand_artist_ids_live is not None
+        else None
+    )
+
     with amp_ctx:
         hstu_out = hstu(
             hist_audio,
@@ -2857,6 +2960,8 @@ def run_v3_gradcache_step(
             q_pos=hstu_out["q_pos"],
             sim_pm=hstu_out["sim_pm"],
             g_u=hstu_out["g_u"],
+            cand_artist_ids=cand_artist_all,
+            exclude_artist_ids=exclude_artist_ids,
         )
 
     # Full-batch Audit #6 P0-2 aspect uniformity (with post-agg_net mean_norm_weight) + P0-4 cross-aspect decorr + full-batch DINO-A
@@ -3074,6 +3179,7 @@ def run_v3_gradcache_step(
         log_q=log_q_live,
         log_p_prior=log_p_prior_live,
         item_ids=cand_item_ids_live,
+        artist_ids=cand_artist_ids_live,
         select_idx=moco_select_idx,
     )
 
@@ -3154,6 +3260,9 @@ def run_phase1_hstu_step(
     oad_neg_mask_live: torch.Tensor | None = None,
     skip_neg_mask_live: torch.Tensor | None = None,
     self_exclude_mask_live: torch.Tensor | None = None,
+    slow_recency: torch.Tensor | None = None,
+    cand_artist_ids_live: torch.Tensor | None = None,
+    exclude_artist_ids: torch.Tensor | None = None,
     unique_item_ids: torch.Tensor | None = None,
     hist_item_ids_raw: torch.Tensor | None = None,
     slow_item_ids_raw: torch.Tensor | None = None,
@@ -3198,6 +3307,7 @@ def run_phase1_hstu_step(
             play_count=slow_plays,
             sticky_flag=slow_sticky,
             valid_mask=slow_mask,
+            recency=slow_recency,
         )
 
     u_vm = unique_valid_mask.to(device=device, dtype=torch.bool)
@@ -3263,6 +3373,15 @@ def run_phase1_hstu_step(
         else None
     )
 
+    cand_artist_all = (
+        torch.cat(
+            [cand_artist_ids_live.to(device=device, dtype=torch.long), moco_queue.artist_ids.to(device=device, dtype=torch.long)],
+            dim=0,
+        )
+        if cand_artist_ids_live is not None
+        else None
+    )
+
     with amp_ctx:
         hstu_out = hstu(
             hist_audio,
@@ -3285,6 +3404,8 @@ def run_phase1_hstu_step(
             q_pos=hstu_out["q_pos"],
             sim_pm=hstu_out["sim_pm"],
             g_u=hstu_out["g_u"],
+            cand_artist_ids=cand_artist_all,
+            exclude_artist_ids=exclude_artist_ids,
         )
 
     # P0-5: Regularize W_item_a with uniformity + cross-aspect decorrelation + pre-L2 norm control ONLY in hstu_only!
@@ -3327,6 +3448,7 @@ def run_phase1_hstu_step(
         log_q=log_q_live,
         log_p_prior=log_p_prior_live,
         item_ids=cand_item_ids_live,
+        artist_ids=cand_artist_ids_live,
         select_idx=moco_select_idx,
     )
     return {
@@ -4665,38 +4787,70 @@ class OnlineUG1kEvaluator:
         scores = np.empty((U, N), dtype=np.float32)
         q_pos_list: list[torch.Tensor] = []
         g_u_list: list[torch.Tensor] = []
-        for u0 in range(0, U, user_bs):
-            u1 = min(u0 + user_bs, U)
-            h_idx = torch.from_numpy(self.ub["h_idx"][u0:u1]).to(device=eval_dev, dtype=torch.long)
-            h_mask = torch.from_numpy(self.ub["h_mask"][u0:u1]).to(device=eval_dev, dtype=torch.bool)
-            eng = GradedEngagement(
-                tier=torch.from_numpy(self.ub["h_tier"][u0:u1]).to(device=eval_dev, dtype=torch.long),
-                delta_prev_sec=torch.from_numpy(self.ub["h_dt"][u0:u1]).to(device=eval_dev, dtype=torch.float32),
-                session_id=torch.from_numpy(self.ub["h_sess"][u0:u1]).to(device=eval_dev, dtype=torch.long),
-                play_count=torch.from_numpy(self.ub["h_plays"][u0:u1]).to(device=eval_dev, dtype=torch.float32),
-                completion_ratio=torch.from_numpy(self.ub["h_comp"][u0:u1]).to(device=eval_dev, dtype=torch.float32),
-                is_skip_proxy=None,
-            )
-            s_idx = torch.from_numpy(self.ub["s_idx"][u0:u1]).to(device=eval_dev, dtype=torch.long)
-            s_mask = torch.from_numpy(self.ub["s_mask"][u0:u1]).to(device=eval_dev, dtype=torch.bool)
-            slow_mem = SlowMemoryInput(
-                aspects=cat_feat.gather_leading(s_idx).aspects,
-                play_count=torch.from_numpy(self.ub["s_plays"][u0:u1]).to(device=eval_dev, dtype=torch.float32),
-                sticky_flag=torch.from_numpy(self.ub["s_sticky"][u0:u1]).to(device=eval_dev, dtype=torch.float32),
-                valid_mask=s_mask,
-            )
-            us = eval_model.encode_user_state(
-                cat_feat.gather_leading(h_idx), eng, h_mask, slow_memory=slow_mem, pure_audio_only=pure_audio_only
-            )
-            q_pos_list.append(us["q_pos"].float().cpu())
-            g_u_list.append(us["g_u"].float().cpu())
-            for c0 in range(0, N, cand_chunk):
-                c1 = min(c0 + cand_chunk, N)
-                cand_sub = TrackV3Features(
-                    aspects=cat_asp_t[c0:c1], arc_tokens=cat_arc_t[c0:c1], dynamics_16=cat_dyn_t[c0:c1]
+        # Install exact allow-only catalog background Gram G_all (zero target/sibling leakage!) and restore after eval
+        saved_bg_gram = eval_model.catalog_bg_gram.detach().clone()
+        saved_bg_init = eval_model.catalog_bg_gram_initialized.detach().clone()
+        try:
+            held_set: set[int] = set()
+            for tg in self.targets:
+                held_set.update(int(x) for x in tg)
+            allow_bg = np.ones((N,), dtype=bool)
+            if held_set:
+                held_arr = np.fromiter(held_set, dtype=np.int64, count=len(held_set))
+                held_arr = held_arr[(held_arr >= 0) & (held_arr < N)]
+                if held_arr.size > 0:
+                    allow_bg[held_arr] = False
+                    if self.arts is not None and int(self.arts.shape[0]) == N:
+                        held_arts = np.unique(self.arts[held_arr])
+                        allow_bg[np.isin(self.arts, held_arts)] = False
+            if bool(allow_bg.any()):
+                allow_t = torch.from_numpy(allow_bg).to(device=eval_dev, dtype=torch.bool)
+                c_proj_full = eval_model.project_item_aspects(cat_asp_t, pure_audio_only=pure_audio_only).float()
+                g_allow, _ = compute_catalog_bg_gram(c_proj_full, valid_mask=allow_t)
+                eval_model.set_catalog_bg_gram(g_allow)
+                del c_proj_full, g_allow, allow_t
+
+            for u0 in range(0, U, user_bs):
+                u1 = min(u0 + user_bs, U)
+                h_idx = torch.from_numpy(self.ub["h_idx"][u0:u1]).to(device=eval_dev, dtype=torch.long)
+                h_mask = torch.from_numpy(self.ub["h_mask"][u0:u1]).to(device=eval_dev, dtype=torch.bool)
+                eng = GradedEngagement(
+                    tier=torch.from_numpy(self.ub["h_tier"][u0:u1]).to(device=eval_dev, dtype=torch.long),
+                    delta_prev_sec=torch.from_numpy(self.ub["h_dt"][u0:u1]).to(device=eval_dev, dtype=torch.float32),
+                    session_id=torch.from_numpy(self.ub["h_sess"][u0:u1]).to(device=eval_dev, dtype=torch.long),
+                    play_count=torch.from_numpy(self.ub["h_plays"][u0:u1]).to(device=eval_dev, dtype=torch.float32),
+                    completion_ratio=torch.from_numpy(self.ub["h_comp"][u0:u1]).to(device=eval_dev, dtype=torch.float32),
+                    is_skip_proxy=None,
                 )
-                out_s = eval_model.score_candidates(us, cand_sub, apply_csls=False, pure_audio_only=pure_audio_only)
-                scores[u0:u1, c0:c1] = out_s["logits"].float().cpu().numpy()
+                s_idx = torch.from_numpy(self.ub["s_idx"][u0:u1]).to(device=eval_dev, dtype=torch.long)
+                s_mask = torch.from_numpy(self.ub["s_mask"][u0:u1]).to(device=eval_dev, dtype=torch.bool)
+                s_rec_arr = self.ub.get("s_rec")
+                slow_mem = SlowMemoryInput(
+                    aspects=cat_feat.gather_leading(s_idx).aspects,
+                    play_count=torch.from_numpy(self.ub["s_plays"][u0:u1]).to(device=eval_dev, dtype=torch.float32),
+                    sticky_flag=torch.from_numpy(self.ub["s_sticky"][u0:u1]).to(device=eval_dev, dtype=torch.float32),
+                    valid_mask=s_mask,
+                    recency=(
+                        torch.from_numpy(s_rec_arr[u0:u1]).to(device=eval_dev, dtype=torch.float32)
+                        if s_rec_arr is not None
+                        else None
+                    ),
+                )
+                us = eval_model.encode_user_state(
+                    cat_feat.gather_leading(h_idx), eng, h_mask, slow_memory=slow_mem, pure_audio_only=pure_audio_only
+                )
+                q_pos_list.append(us["q_pos"].float().cpu())
+                g_u_list.append(us["g_u"].float().cpu())
+                for c0 in range(0, N, cand_chunk):
+                    c1 = min(c0 + cand_chunk, N)
+                    cand_sub = TrackV3Features(
+                        aspects=cat_asp_t[c0:c1], arc_tokens=cat_arc_t[c0:c1], dynamics_16=cat_dyn_t[c0:c1]
+                    )
+                    out_s = eval_model.score_candidates(us, cand_sub, apply_csls=False, pure_audio_only=pure_audio_only)
+                    scores[u0:u1, c0:c1] = out_s["logits"].float().cpu().numpy()
+        finally:
+            eval_model.catalog_bg_gram.copy_(saved_bg_gram)
+            eval_model.catalog_bg_gram_initialized.copy_(saved_bg_init)
 
         if not use_cpu_shadow:
             eval_model.train(was_train)
@@ -5468,7 +5622,9 @@ def run_mega_training(
         with torch.no_grad():
             for _ in range(n_v):
                 vb = val_sampler.sample_batch()
-                vp = pack_mega_batch_to_static_u(vb, u_static=u_static, device=device)
+                vp = pack_mega_batch_to_static_u(
+                    vb, u_static=u_static, device=device, item_artist_table=sampler._item_artist_id
+                )
                 v_cand_np = vp["cand_local_idx_np"]
                 v_cand_ids = vp["unique_item_ids"][v_cand_np]
                 v_cand_vm = vp["unique_valid_mask_np"][v_cand_np]
@@ -5529,6 +5685,7 @@ def run_mega_training(
                         play_count=vp["slow_plays"],
                         sticky_flag=vp["slow_sticky"],
                         valid_mask=vp["slow_mask"],
+                        recency=vp.get("slow_recency"),
                     )
                 B_v = int(vp["hist_local_idx"].shape[0])
                 C_v = int(vp["cand_local_idx"].shape[0])
@@ -5638,7 +5795,9 @@ def run_mega_training(
             }
         step_rng = _derive_step_rng(int(cfg.seed), int(step_idx), stream_id=0)
         rb = sampler.sample_batch(rng=step_rng)
-        pk = pack_mega_batch_to_static_u(rb, u_static=u_static, device="cpu")
+        pk = pack_mega_batch_to_static_u(
+            rb, u_static=u_static, device="cpu", item_artist_table=sampler._item_artist_id
+        )
         out_in: dict[str, Any] = {"catalog_only": False, "raw_batch": rb, "packed": pk}
         if cfg.mode in ("stage1_encoder", "joint_cotrain"):
             assert raw_store is not None
@@ -5759,12 +5918,15 @@ def run_mega_training(
                         slow_plays=packed["slow_plays"],
                         slow_sticky=packed["slow_sticky"],
                         slow_mask=packed["slow_mask"],
+                        slow_recency=packed.get("slow_recency"),
                         cand_local_idx=packed["cand_local_idx"],
                         pos_mask_live=packed["pos_mask_live"],
                         pos_weights_live=packed["pos_weights_live"],
                         oad_neg_mask_live=packed["oad_neg_mask_live"],
                         skip_neg_mask_live=packed["skip_neg_mask_live"],
                         self_exclude_mask_live=packed["self_exclude_mask_live"],
+                        cand_artist_ids_live=packed.get("cand_artist_ids_live"),
+                        exclude_artist_ids=packed.get("exclude_artist_ids"),
                         unique_item_ids=packed["unique_item_ids_t"],
                         hist_item_ids_raw=packed["hist_item_ids_raw"],
                         slow_item_ids_raw=packed["slow_item_ids_raw"],
@@ -5817,12 +5979,15 @@ def run_mega_training(
                         slow_plays=packed["slow_plays"],
                         slow_sticky=packed["slow_sticky"],
                         slow_mask=packed["slow_mask"],
+                        slow_recency=packed.get("slow_recency"),
                         cand_local_idx=packed["cand_local_idx"],
                         pos_mask_live=packed["pos_mask_live"],
                         pos_weights_live=packed["pos_weights_live"],
                         oad_neg_mask_live=packed["oad_neg_mask_live"],
                         skip_neg_mask_live=packed["skip_neg_mask_live"],
                         self_exclude_mask_live=packed["self_exclude_mask_live"],
+                        cand_artist_ids_live=packed.get("cand_artist_ids_live"),
+                        exclude_artist_ids=packed.get("exclude_artist_ids"),
                         unique_item_ids=packed["unique_item_ids_t"],
                         hist_item_ids_raw=packed["hist_item_ids_raw"],
                         slow_item_ids_raw=packed["slow_item_ids_raw"],
