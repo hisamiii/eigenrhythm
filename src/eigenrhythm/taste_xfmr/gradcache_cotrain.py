@@ -1769,6 +1769,8 @@ def can_cache_frozen_prefix(
         return False, 0, "loop_upper_repeats>1"
     if bool(getattr(raw_enc, "use_block_attnres", False)):
         return False, 0, "use_block_attnres=True"
+    if bool(getattr(raw_enc.cfg, "use_esc", False)):
+        return False, 0, "use_esc=True"
     if float(getattr(raw_enc, "drop_ratio", 0.0)) > 0.0:
         return False, 0, "drop_ratio>0"
     if _has_module_hooks(raw_enc.stem) or _has_module_hooks(raw_enc.early_layers):

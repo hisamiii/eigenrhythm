@@ -75,6 +75,7 @@ from eigenrhythm.encoder_v2.backbone import (
     ConvNeXt1DBlock,
     LoopStepLoRAAdapter,
     PureRoPEDiffV2Block,
+    _parameter_free_rmsnorm,
     compute_upper_seq_len,
     gather_sequence_tokens,
     sample_token_drop_indices,
@@ -888,6 +889,9 @@ class EncoderV2BaseConfig:
     rope_fp32: bool = True
     layer_scale_init: float = 0.0
     drop_path_rate: float = 0.0
+    # V4 Exp 4a: Opt-in zero-init Embedding Skip Connections (ESC, arXiv:2612.36000)
+    use_esc: bool = False
+    esc_start_layer: int = 4
 
     # Stage-1 promoted `#573` teacher projection dims (training-only, excluded from ONNX)
     teacher_omar_dim: int = 1024
@@ -919,6 +923,8 @@ class EncoderV2BaseConfig:
             raise ValueError(f"loop_upper_repeats must be >= 1, got {self.loop_upper_repeats}")
         if int(self.attnres_block_size) < 1:
             raise ValueError(f"attnres_block_size must be >= 1, got {self.attnres_block_size}")
+        if int(self.esc_start_layer) < 0:
+            raise ValueError(f"esc_start_layer must be >= 0, got {self.esc_start_layer}")
         if int(self.loop_upper_repeats) > 1:
             min_needed = int(self.loop_entry_layers) + int(self.loop_exit_layers) + 1
             if int(self.n_layers) < min_needed:
@@ -1342,6 +1348,7 @@ class EncoderV2Base(nn.Module):
                 lambda_bounds=c.diff_lambda_bounds,
                 layer_scale_init=c.layer_scale_init,
                 drop_path=dp_rates[li],
+                use_esc=(bool(c.use_esc) and li >= int(c.esc_start_layer)),
             )
             for li in range(n_u)
         ])
@@ -1821,6 +1828,8 @@ class EncoderV2Base(nn.Module):
         cos: torch.Tensor,
         sin: torch.Tensor,
         pos_ids: torch.Tensor | None,
+        *,
+        x_0_norm: torch.Tensor | None = None,
     ) -> list[torch.Tensor]:
         c = self.cfg
         upper_outs: list[torch.Tensor] = []
@@ -1844,13 +1853,19 @@ class EncoderV2Base(nn.Module):
                 self._stage2_unfrozen_blocks == 0
                 or block_idx in self._stage2_unfrozen_block_indices
             )
+            use_blk_esc = (x_0_norm is not None) and bool(getattr(blk, "use_esc", False))
             if use_ckpt and can_ckpt_blk and (step_idx % ckpt_every == 0):
-                if pos_ids is None:
+                if use_blk_esc:
+                    cur = _grad_checkpoint(blk, cur, cos, sin, pos_ids, None, x_0_norm, use_reentrant=False)
+                elif pos_ids is None:
                     cur = _grad_checkpoint(blk, cur, cos, sin, use_reentrant=False)
                 else:
                     cur = _grad_checkpoint(blk, cur, cos, sin, pos_ids, use_reentrant=False)
             else:
-                cur = blk(cur, cos, sin, pos_ids=pos_ids)
+                if use_blk_esc:
+                    cur = blk(cur, cos, sin, pos_ids=pos_ids, x_0_norm=x_0_norm)
+                else:
+                    cur = blk(cur, cos, sin, pos_ids=pos_ids)
             if self.use_block_attnres and ((step_idx + 1) % self.attnres_block_size == 0):
                 block_states.append(cur)
             step_idx += 1
@@ -1898,6 +1913,7 @@ class EncoderV2Base(nn.Module):
 
         h = self.stem(feats)  # (B, T_seq, d_model)
         B, T_seq, _ = h.shape
+        x_0_norm = _parameter_free_rmsnorm(h) if bool(c.use_esc) else None
 
         if T_seq <= self.rope_cos.shape[2]:
             if (not c.rope_fp32) and h.dtype == torch.bfloat16 and not torch.onnx.is_in_onnx_export():
@@ -1949,6 +1965,8 @@ class EncoderV2Base(nn.Module):
 
         if active_pos_ids is not None:
             h = gather_sequence_tokens(h, active_pos_ids)
+            if x_0_norm is not None:
+                x_0_norm = gather_sequence_tokens(x_0_norm, active_pos_ids)
             layer_outs: list[torch.Tensor] = [gather_sequence_tokens(eo, active_pos_ids) for eo in early_outs]
             # Pre-gather RoPE cos/sin ONCE for all upper layers (eliminates 48 redundant gathers/step)
             cos_upper = cos[0, 0][active_pos_ids].unsqueeze(1)
@@ -1966,8 +1984,8 @@ class EncoderV2Base(nn.Module):
                 sin_upper = sin_upper.to(dtype=h.dtype)
             upper_pos_ids = None
 
-        # 3. Upper DIFF V2 stack (with optional Block AttnRes & looped core)
-        upper_outs = self._run_upper_stack(h, cos_upper, sin_upper, upper_pos_ids)
+        # 3. Upper DIFF V2 stack (with optional Block AttnRes, ESC, & looped core)
+        upper_outs = self._run_upper_stack(h, cos_upper, sin_upper, upper_pos_ids, x_0_norm=x_0_norm)
         layer_outs.extend(upper_outs)
         return self._finish_acoustic_trunk_from_layers(
             layer_outs,
@@ -2190,6 +2208,8 @@ class EncoderV2Base(nn.Module):
         frozen blocks (exact mathematical parity when `eval()` and `drop_ratio == 0.0`).
         """
         c = self.cfg
+        if bool(c.use_esc):
+            raise ValueError("forward_features_from_prefix does not support use_esc=True")
         s_idx = int(start_idx)
         if s_idx <= 0 or s_idx > len(self.layers):
             raise ValueError(f"start_idx must be in [1, {len(self.layers)}], got {s_idx}")
@@ -2197,6 +2217,8 @@ class EncoderV2Base(nn.Module):
             raise ValueError("forward_frozen_prefix does not support loop_upper_repeats > 1")
         if bool(self.use_block_attnres):
             raise ValueError("forward_frozen_prefix does not support use_block_attnres=True")
+        if bool(c.use_esc):
+            raise ValueError("forward_frozen_prefix does not support use_esc=True (stem x_0_norm must be threaded)")
 
         h = self.stem(feats)
         _B, T_seq, _D = h.shape
@@ -2237,6 +2259,8 @@ class EncoderV2Base(nn.Module):
     ) -> dict[str, torch.Tensor]:
         """Finish acoustic trunk + optional CF branch from cached `forward_frozen_prefix` states."""
         c = self.cfg
+        if bool(c.use_esc):
+            raise ValueError("forward_features_from_prefix does not support use_esc=True")
         s_idx = int(start_idx)
         n_frozen = int(frozen_prefix_outs.shape[1])
         expected_frozen = len(self.early_layers) + s_idx

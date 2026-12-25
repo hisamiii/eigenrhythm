@@ -460,8 +460,18 @@ class RoPEConformerDiffV2Block(nn.Module):
         return self.ln_out(x)
 
 
+def _parameter_free_rmsnorm(x: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
+    """Parameter-free FP32-safe RMSNorm for Embedding Skip Connections (`ESC`, arXiv:2612.36000)."""
+    xf = x.float()
+    return (xf * torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + float(eps))).to(dtype=x.dtype)
+
+
 class PureRoPEDiffV2Block(nn.Module):
-    """Pure Pre-RMSNorm Transformer block with DIFF V2 RoPE Attention + SwiGLU FFN (zero 1D convs)."""
+    """Pure Pre-RMSNorm Transformer block with DIFF V2 RoPE Attention + SwiGLU FFN (zero 1D convs).
+
+    Supports opt-in zero-init Embedding Skip Connections (`use_esc=True`, arXiv:2612.36000):
+    `x = x + alpha_l * RMSNorm(x_0)` with `alpha_l = 0.0` at step 0 for exact `#622b` warm-start parity.
+    """
 
     def __init__(
         self,
@@ -477,6 +487,7 @@ class PureRoPEDiffV2Block(nn.Module):
         lambda_bounds: tuple[float, float] | None = None,
         layer_scale_init: float = 0.0,
         drop_path: float = 0.0,
+        use_esc: bool = False,
     ):
         super().__init__()
         self.ln_attn = RMSNorm(d_model)
@@ -506,6 +517,12 @@ class PureRoPEDiffV2Block(nn.Module):
         if not (0.0 <= dp < 1.0):
             raise ValueError(f"drop_path must be in [0.0, 1.0), got {drop_path}")
         self.drop_path = dp
+        self.use_esc = bool(use_esc)
+        if self.use_esc:
+            # 1D zero-init scalar alpha_l (excluded from weight decay by ndim < 2; exact step-0 parity)
+            self.esc_alpha: nn.Parameter | None = nn.Parameter(torch.zeros(1, dtype=torch.float32))
+        else:
+            self.esc_alpha = None
 
     def _apply_drop_path(self, h: torch.Tensor) -> torch.Tensor:
         if self.drop_path <= 0.0 or not self.training:
@@ -521,6 +538,8 @@ class PureRoPEDiffV2Block(nn.Module):
         cos: torch.Tensor,
         sin: torch.Tensor,
         pos_ids: torch.Tensor | None = None,
+        x_0: torch.Tensor | None = None,
+        x_0_norm: torch.Tensor | None = None,
     ) -> torch.Tensor:
         a = self.attn(self.ln_attn(x), cos, sin, pos_ids=pos_ids)
         if self.ls_attn is not None:
@@ -530,6 +549,17 @@ class PureRoPEDiffV2Block(nn.Module):
         if self.ls_ff is not None:
             f = f * self.ls_ff
         x = x + self._apply_drop_path(f)
+        if self.esc_alpha is not None:
+            if x_0_norm is not None:
+                skip_src = x_0_norm
+            elif x_0 is not None:
+                skip_src = _parameter_free_rmsnorm(x_0)
+            else:
+                raise ValueError(
+                    "FAIL-CLOSED: PureRoPEDiffV2Block(use_esc=True) requires x_0 or x_0_norm "
+                    "(refusing silent ESC no-op / dead esc_alpha gradient)"
+                )
+            x = x + self.esc_alpha.to(dtype=x.dtype) * skip_src.to(dtype=x.dtype)
         return x
 
 
@@ -633,6 +663,8 @@ class EncoderV2Config:
     use_qk_norm: bool = True
     use_block_attnres: bool = False
     attnres_block_size: int = 3
+    use_esc: bool = False
+    esc_start_layer: int = 4
     loop_upper_repeats: int = 1
     loop_upper_entry: int = 3
     loop_upper_exit: int = 3
@@ -670,6 +702,10 @@ class EncoderV2Config:
             raise ValueError(f"token_drop_ratio must be in [0, 1), got {self.token_drop_ratio}")
         if int(self.attnres_block_size) < 1:
             raise ValueError(f"attnres_block_size must be >= 1, got {self.attnres_block_size}")
+        if int(self.esc_start_layer) < 0:
+            raise ValueError(f"esc_start_layer must be >= 0, got {self.esc_start_layer}")
+        if bool(self.use_esc) and self.backbone_type == "conformer_diffv2":
+            raise ValueError("use_esc=True is only supported on PureRoPEDiffV2Block backbones, not conformer_diffv2")
         if int(self.loop_upper_repeats) < 1:
             raise ValueError(f"loop_upper_repeats must be >= 1, got {self.loop_upper_repeats}")
         if int(self.loop_upper_repeats) > 1:
@@ -870,8 +906,9 @@ class EigenRhythmEncoderV2(nn.Module):
                     c.dropout,
                     n_kv_heads=c.n_kv_heads,
                     use_qk_norm=c.use_qk_norm,
+                    use_esc=(bool(c.use_esc) and li >= int(c.esc_start_layer)),
                 )
-                for _ in range(int(c.n_layers))
+                for li in range(int(c.n_layers))
             ])
 
         self.use_block_attnres = bool(c.use_block_attnres)
@@ -1026,6 +1063,7 @@ class EigenRhythmEncoderV2(nn.Module):
 
         h = self.stem(feats)  # (B, T_seq, d_model)
         B, T_seq, _ = h.shape
+        x_0_norm = _parameter_free_rmsnorm(h) if bool(c.use_esc) else None
 
         if T_seq <= self.rope_cos.shape[2]:
             cos, sin = self.rope_cos, self.rope_sin
@@ -1056,6 +1094,8 @@ class EigenRhythmEncoderV2(nn.Module):
 
         if active_pos_ids is not None:
             h = gather_sequence_tokens(h, active_pos_ids)
+            if x_0_norm is not None:
+                x_0_norm = gather_sequence_tokens(x_0_norm, active_pos_ids)
             layer_outs: list[torch.Tensor] = [gather_sequence_tokens(eo, active_pos_ids) for eo in early_outs]
         else:
             layer_outs = list(early_outs)
@@ -1067,7 +1107,10 @@ class EigenRhythmEncoderV2(nn.Module):
 
         def _apply_upper_block(cur: torch.Tensor, blk: nn.Module) -> torch.Tensor:
             nonlocal upper_idx, gate_idx
-            cur = blk(cur, cos, sin, pos_ids=active_pos_ids)
+            if x_0_norm is not None and isinstance(blk, PureRoPEDiffV2Block) and blk.use_esc:
+                cur = blk(cur, cos, sin, pos_ids=active_pos_ids, x_0_norm=x_0_norm)
+            else:
+                cur = blk(cur, cos, sin, pos_ids=active_pos_ids)
             upper_idx += 1
             if (
                 self.use_block_attnres

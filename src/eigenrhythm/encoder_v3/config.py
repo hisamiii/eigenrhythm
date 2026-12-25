@@ -94,6 +94,9 @@ class EncoderV3Config:
     diff_lambda_bounds: tuple[float, float] | None = (0.05, 0.95)
     layer_scale_init: float = 0.1
     drop_path_rate: float = 0.05
+    # V4 Exp 4a: Opt-in zero-init Embedding Skip Connections (ESC, arXiv:2612.36000)
+    use_esc: bool = False
+    esc_start_layer: int = 4
 
     # WSP #732 finding: cures pool_cf single-token collapse (eff_n 13.7 -> 44.4 / 60)
     pool_cf_temperature: float = 3.0
@@ -153,6 +156,8 @@ class EncoderV3Config:
         self.tap_layers = tuple(int(i) for i in self.tap_layers)
         if not self.tap_layers:
             raise ValueError("tap_layers must be non-empty")
+        if int(self.esc_start_layer) < 0:
+            raise ValueError(f"esc_start_layer must be >= 0, got {self.esc_start_layer}")
         if self.diff_lambda_bounds is not None:
             lo, hi = float(self.diff_lambda_bounds[0]), float(self.diff_lambda_bounds[1])
             if not (0.0 <= lo < hi <= 1.0):
@@ -231,6 +236,8 @@ class EncoderV3Config:
             rope_fp32=self.rope_fp32,
             layer_scale_init=self.layer_scale_init,
             drop_path_rate=self.drop_path_rate,
+            use_esc=self.use_esc,
+            esc_start_layer=self.esc_start_layer,
             with_teacher_heads=False,
         )
 
