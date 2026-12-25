@@ -1,0 +1,41 @@
+"""EigenRhythm V4 experimental frontier modules (isolated under `eigenrhythm.v4`)."""
+
+from eigenrhythm.v4.sdpo_drpo import (
+    TIER_EXPLORATORY,
+    TIER_OAD,
+    TIER_SKIP,
+    TIER_STICKY,
+    TIER_UNPLAYED,
+    V4SDPODRPOConfig,
+    V4SDPODRPOLoss,
+    V4SDPODRPOTrainerStep,
+    compute_drpo_top20_ndcg_loss,
+    compute_plackett_luce_sdpo_loss,
+    compute_reverse_kl_anchor,
+    compute_soft_cap_artist_stats,
+    count_cap_evicted_hits,
+    relevance_to_engagement_tiers,
+    select_top_k_soft_cap,
+    soft_cap2_rerank_scores,
+    tiers_to_dcg_gains,
+)
+
+__all__ = [
+    "TIER_EXPLORATORY",
+    "TIER_OAD",
+    "TIER_SKIP",
+    "TIER_STICKY",
+    "TIER_UNPLAYED",
+    "V4SDPODRPOConfig",
+    "V4SDPODRPOLoss",
+    "V4SDPODRPOTrainerStep",
+    "compute_drpo_top20_ndcg_loss",
+    "compute_plackett_luce_sdpo_loss",
+    "compute_reverse_kl_anchor",
+    "compute_soft_cap_artist_stats",
+    "count_cap_evicted_hits",
+    "relevance_to_engagement_tiers",
+    "select_top_k_soft_cap",
+    "soft_cap2_rerank_scores",
+    "tiers_to_dcg_gains",
+]
