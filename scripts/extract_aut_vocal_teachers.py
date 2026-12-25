@@ -35,12 +35,69 @@ if str(_REPO_ROOT / "src") not in sys.path:
 if str(_REPO_ROOT / "scripts") not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT / "scripts"))
 
+from eigenrhythm.v4.rms_norm import DEFAULT_RMS_TARGET_DBFS, rms_normalize_tanh
+
 DEFAULT_AUT_MODEL_ID = "Qwen/Qwen3-ASR-1.7B"
 DEFAULT_TEACHER_DIM = 1280
+QWEN3_ASR_17B_AUDIO_OUTPUT_DIM = 2048
 DEFAULT_P_VOCAL_LOW = 0.20
 DEFAULT_P_VOCAL_HIGH = 0.70
 AUT_TARGET_SR = 16000
 LAKE_AUDIO_SR = 24000
+
+
+def infer_aut_encoder_output_dim(enc: Any) -> int | None:
+    """Inspect a loaded AuT audio encoder's config/projection to detect its true output dim.
+
+    Catches the `#852` schema discrepancy where `Qwen/Qwen3-ASR-1.7B` `audio_config.output_dim=2048`
+    (with internal `d_model=1024`) while legacy `EncoderV3Config.teacher_vocal_lyric_dim=1280`.
+    """
+    cfg = getattr(enc, "config", None)
+    if cfg is not None:
+        audio_cfg = getattr(cfg, "audio_config", None)
+        for src in (cfg, audio_cfg):
+            if src is None:
+                continue
+            for attr in ("output_dim", "proj_dim", "d_model", "hidden_size"):
+                val = getattr(src, attr, None)
+                if isinstance(val, int) and val > 0:
+                    return int(val)
+    for proj_name in ("proj2", "proj_out", "output_proj"):
+        proj = getattr(enc, proj_name, None)
+        out_f = getattr(proj, "out_features", None)
+        if isinstance(out_f, int) and out_f > 0:
+            return int(out_f)
+    return None
+
+
+def validate_aut_teacher_dim(
+    *,
+    requested_dim: int,
+    inferred_dim: int | None,
+    model_id: str = DEFAULT_AUT_MODEL_ID,
+) -> int:
+    """Resolve or fail-closed verify `--teacher-dim` against an encoder's inferred `output_dim`.
+
+    - If `requested_dim == 0` (auto-detect) and `inferred_dim` is known, returns `inferred_dim`.
+    - If both are positive and unequal, fails closed BEFORE allocating memmaps or streaming audio.
+    """
+    req = int(requested_dim)
+    if req < 0:
+        raise ValueError(f"FAIL-CLOSED: --teacher-dim must be >= 0 (0=auto), got {req}")
+    if req == 0:
+        if inferred_dim is None or int(inferred_dim) <= 0:
+            raise RuntimeError(
+                f"FAIL-CLOSED: --teacher-dim 0 requested auto-detect for {model_id!r}, "
+                "but encoder did not expose output_dim/d_model/hidden_size."
+            )
+        return int(inferred_dim)
+    if inferred_dim is not None and int(inferred_dim) > 0 and int(inferred_dim) != req:
+        raise RuntimeError(
+            f"FAIL-CLOSED: AuT encoder ({model_id}) reports output_dim={int(inferred_dim)}, "
+            f"which mismatches --teacher-dim {req}! Pass --teacher-dim {int(inferred_dim)} "
+            "(or --teacher-dim 0 to auto-resolve) and align EncoderV3Config.teacher_vocal_lyric_dim."
+        )
+    return req
 
 
 def resample_to_16k_mono(
@@ -194,6 +251,7 @@ def extract_aut_vocal_teachers(
     batch_size: int = 16,
     model_id: str = DEFAULT_AUT_MODEL_ID,
     item_stems: list[str] | None = None,
+    rms_norm_dbfs: float | None = None,
 ) -> dict[str, Any]:
     """Run vocal-gated AuT extraction in bounded batches and write static-shape memmaps."""
     t0 = time.monotonic()
@@ -201,6 +259,12 @@ def extract_aut_vocal_teachers(
         raise ValueError(f"n_items must be > 0, got {n_items}")
     if batch_size <= 0:
         raise ValueError(f"batch_size must be > 0, got {batch_size}")
+    inferred_dim = getattr(encoder_fn, "inferred_output_dim", None)
+    teacher_dim = validate_aut_teacher_dim(
+        requested_dim=int(teacher_dim),
+        inferred_dim=inferred_dim if isinstance(inferred_dim, int) else None,
+        model_id=model_id,
+    )
 
     out_dir.mkdir(parents=True, exist_ok=True)
     emb_path = out_dir / "vocal_teacher_emb.npy"
@@ -266,7 +330,12 @@ def extract_aut_vocal_teachers(
             continue
 
         pending_ids.append(idx)
-        pending_wavs.append(wav_f)
+        wav_for_enc = (
+            rms_normalize_tanh(wav_f, target_dbfs=float(rms_norm_dbfs))
+            if rms_norm_dbfs is not None
+            else wav_f
+        )
+        pending_wavs.append(wav_for_enc)
         pending_weights.append(gate_w)
         if len(pending_ids) >= batch_size:
             _flush()
@@ -292,6 +361,7 @@ def extract_aut_vocal_teachers(
         "n_gated_skip": int(n_gated_skip),
         "p_vocal_low": float(p_vocal_low),
         "p_vocal_high": float(p_vocal_high),
+        "rms_norm_dbfs": float(rms_norm_dbfs) if rms_norm_dbfs is not None else None,
         "active_weight_mean": float(active_w.mean()) if active_w.size else 0.0,
         "active_weight_min": float(active_w.min()) if active_w.size else 0.0,
         "active_weight_max": float(active_w.max()) if active_w.size else 0.0,
@@ -386,6 +456,8 @@ def _build_qwen3_aut_encoder_fn(
     src_sr: int = LAKE_AUDIO_SR,
     max_decode_s: float | None = 60.0,
     static_batch_size: int = 16,
+    expected_dim: int | None = None,
+    rms_norm_dbfs: float | None = None,
 ) -> Callable[[list[np.ndarray]], np.ndarray]:
     """Load Qwen3-ASR-1.7B encoder-only hidden states (lazy import; XLA/TPU static-padded & decoder-freed)."""
     import torch
@@ -405,6 +477,16 @@ def _build_qwen3_aut_encoder_fn(
         enc = getattr(model.thinker, "audio_tower", None)
     if enc is None:
         enc = getattr(model, "encoder", None) or model
+    inferred_dim = infer_aut_encoder_output_dim(enc)
+    if inferred_dim is None:
+        inferred_dim = infer_aut_encoder_output_dim(model)
+    resolved_expected_dim: int | None = None
+    if expected_dim is not None:
+        resolved_expected_dim = validate_aut_teacher_dim(
+            requested_dim=int(expected_dim),
+            inferred_dim=inferred_dim,
+            model_id=model_id,
+        )
     enc = enc.to(dev).eval()
     if enc is not model:
         del model
@@ -414,6 +496,8 @@ def _build_qwen3_aut_encoder_fn(
     def _encode(wavs: list[np.ndarray]) -> np.ndarray:
         n_real = len(wavs)
         mono_16k = [resample_to_16k_mono(w, src_sr=src_sr, target_sr=AUT_TARGET_SR) for w in wavs]
+        if rms_norm_dbfs is not None:
+            mono_16k = [rms_normalize_tanh(w, target_dbfs=float(rms_norm_dbfs)) for w in mono_16k]
         orig_lens = [int(w.shape[0]) for w in mono_16k]
         if is_accel_tpu:
             # Static-shape padding on TPU/XLA: prevents per-batch XLA HLO recompiles!
@@ -451,8 +535,14 @@ def _build_qwen3_aut_encoder_fn(
                 pooled = hs.float().mean(dim=1)[:n_real]
         if is_xla:
             xla_sync()
-        return pooled.cpu().numpy()
+        arr = pooled.cpu().numpy()
+        if resolved_expected_dim is not None and int(arr.shape[-1]) != int(resolved_expected_dim):
+            raise RuntimeError(
+                f"FAIL-CLOSED: AuT encoder runtime output dim={int(arr.shape[-1])} != expected_dim={int(resolved_expected_dim)}"
+            )
+        return arr
 
+    _encode.inferred_output_dim = inferred_dim  # type: ignore[attr-defined]
     return _encode
 
 
@@ -494,7 +584,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--max-decode-s", type=float, default=60.0, help="Max seconds decoded per track (0 = full).")
     p.add_argument("--src-sr", type=int, default=LAKE_AUDIO_SR)
     p.add_argument("--vad-backend", choices=("spectral", "silero"), default="spectral")
-    p.add_argument("--teacher-dim", type=int, default=DEFAULT_TEACHER_DIM)
+    p.add_argument(
+        "--teacher-dim",
+        type=int,
+        default=DEFAULT_TEACHER_DIM,
+        help="Expected AuT output dim (pass 0 to auto-detect from model config; Qwen3-ASR-1.7B output_dim=2048).",
+    )
+    p.add_argument(
+        "--rms-norm-dbfs",
+        type=float,
+        default=None,
+        help=f"Optional single-pass tanh-soft-limited RMS target in dBFS (e.g. {DEFAULT_RMS_TARGET_DBFS}) before AuT encoding.",
+    )
     p.add_argument("--p-vocal-low", type=float, default=DEFAULT_P_VOCAL_LOW)
     p.add_argument("--p-vocal-high", type=float, default=DEFAULT_P_VOCAL_HIGH)
     p.add_argument("--batch-size", type=int, default=16)
@@ -533,6 +634,8 @@ def run_cli(
             src_sr=int(args.src_sr),
             max_decode_s=max_decode_s,
             static_batch_size=int(args.batch_size),
+            expected_dim=int(args.teacher_dim),
+            rms_norm_dbfs=args.rms_norm_dbfs,
         )
     )
 
@@ -553,6 +656,7 @@ def run_cli(
         batch_size=int(args.batch_size),
         model_id=str(args.model_id),
         item_stems=stems,
+        rms_norm_dbfs=args.rms_norm_dbfs,
     )
 
 
@@ -575,6 +679,7 @@ def main(
                     "src_sr": args.src_sr,
                     "target_sr": AUT_TARGET_SR,
                     "teacher_dim": args.teacher_dim,
+                    "rms_norm_dbfs": args.rms_norm_dbfs,
                     "p_vocal_low": args.p_vocal_low,
                     "p_vocal_high": args.p_vocal_high,
                     "device": args.device,
