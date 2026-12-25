@@ -384,24 +384,73 @@ def _build_qwen3_aut_encoder_fn(
     device: str,
     *,
     src_sr: int = LAKE_AUDIO_SR,
+    max_decode_s: float | None = 60.0,
+    static_batch_size: int = 16,
 ) -> Callable[[list[np.ndarray]], np.ndarray]:
-    """Load Qwen3-ASR-1.7B encoder-only hidden states (lazy import so CPU tests stay zero-dep)."""
+    """Load Qwen3-ASR-1.7B encoder-only hidden states (lazy import; XLA/TPU static-padded & decoder-freed)."""
     import torch
     from transformers import AutoModel, AutoProcessor
 
-    dev = torch.device(device)
+    from eigenrhythm.device import is_tpu_or_xla_device, is_xla_device, resolve_torch_device, xla_sync
+
+    dev = resolve_torch_device(device)
+    is_accel_tpu = is_tpu_or_xla_device(dev)
+    is_xla = is_xla_device(dev)
     processor = AutoProcessor.from_pretrained(model_id, trust_remote_code=True)
-    model = AutoModel.from_pretrained(model_id, torch_dtype=torch.bfloat16, trust_remote_code=True).to(dev).eval()
-    enc = getattr(model, "audio_tower", None) or getattr(model, "encoder", None) or model
+    # Load on CPU first, extract ONLY audio_tower (~0.59 GiB bf16), and drop the ~1.4B text decoder (~2.6 GiB)
+    # before moving to TPU/GPU HBM!
+    model = AutoModel.from_pretrained(model_id, torch_dtype=torch.bfloat16, trust_remote_code=True)
+    enc = getattr(model, "audio_tower", None)
+    if enc is None and hasattr(model, "thinker"):
+        enc = getattr(model.thinker, "audio_tower", None)
+    if enc is None:
+        enc = getattr(model, "encoder", None) or model
+    enc = enc.to(dev).eval()
+    if enc is not model:
+        del model
+
+    max_len_samples = int(round(float(max_decode_s or 60.0) * AUT_TARGET_SR))
 
     def _encode(wavs: list[np.ndarray]) -> np.ndarray:
+        n_real = len(wavs)
         mono_16k = [resample_to_16k_mono(w, src_sr=src_sr, target_sr=AUT_TARGET_SR) for w in wavs]
-        inputs = processor(audio=mono_16k, sampling_rate=AUT_TARGET_SR, return_tensors="pt", padding=True)
+        orig_lens = [int(w.shape[0]) for w in mono_16k]
+        if is_accel_tpu:
+            # Static-shape padding on TPU/XLA: prevents per-batch XLA HLO recompiles!
+            pad_b = max(0, int(static_batch_size) - n_real)
+            if pad_b > 0:
+                mono_16k.extend([np.zeros((AUT_TARGET_SR,), dtype=np.float32) for _ in range(pad_b)])
+                orig_lens.extend([AUT_TARGET_SR] * pad_b)
+            inputs = processor(
+                audio=mono_16k,
+                sampling_rate=AUT_TARGET_SR,
+                return_tensors="pt",
+                padding="max_length",
+                max_length=max_len_samples,
+                truncation=True,
+            )
+        else:
+            inputs = processor(audio=mono_16k, sampling_rate=AUT_TARGET_SR, return_tensors="pt", padding=True)
         inputs = {k: v.to(dev) for k, v in inputs.items()}
         with torch.no_grad():
             out = enc(**inputs)
             hs = out.last_hidden_state if hasattr(out, "last_hidden_state") else out[0]
-            pooled = hs.float().mean(dim=1)
+            if is_accel_tpu:
+                # Static-shape masked mean over valid audio duration (avoids diluting 30s tracks with 30s pad!)
+                t_hs = int(hs.shape[1])
+                eff_max = float(max(1, max_len_samples))
+                v_frames = torch.tensor(
+                    [max(1, min(t_hs, int(round(t_hs * min(ln, max_len_samples) / eff_max)))) for ln in orig_lens],
+                    device=dev,
+                    dtype=torch.long,
+                )
+                t_idx = torch.arange(t_hs, device=dev, dtype=torch.long).unsqueeze(0)
+                f_mask = (t_idx < v_frames.unsqueeze(1)).unsqueeze(-1).to(dtype=torch.float32)
+                pooled = ((hs.float() * f_mask).sum(dim=1) / f_mask.sum(dim=1).clamp_min(1.0))[:n_real]
+            else:
+                pooled = hs.float().mean(dim=1)[:n_real]
+        if is_xla:
+            xla_sync()
         return pooled.cpu().numpy()
 
     return _encode
@@ -478,7 +527,13 @@ def run_cli(
     eff_enc = (
         encoder_fn
         if encoder_fn is not None
-        else _build_qwen3_aut_encoder_fn(args.model_id, args.device, src_sr=int(args.src_sr))
+        else _build_qwen3_aut_encoder_fn(
+            args.model_id,
+            args.device,
+            src_sr=int(args.src_sr),
+            max_decode_s=max_decode_s,
+            static_batch_size=int(args.batch_size),
+        )
     )
 
     stream = iter_lake_tar_audio(

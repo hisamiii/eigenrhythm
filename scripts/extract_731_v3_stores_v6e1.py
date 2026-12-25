@@ -30,8 +30,21 @@ _REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(_REPO_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT / "src"))
 
-from eigenrhythm.device import amp_device_type, is_tpu_device, is_xla_device, resolve_torch_device, tpu_sync, xla_sync
-from eigenrhythm.encoder_v1.frontend import CHUNK_SAMPLES, SAMPLE_RATE, StereoMultiResFrontend
+from eigenrhythm.device import (
+    amp_device_type,
+    is_tpu_device,
+    is_xla_device,
+    physical_cpu_count,
+    resolve_torch_device,
+    tpu_sync,
+    xla_sync,
+)
+from eigenrhythm.encoder_v1.frontend import (
+    CHUNK_SAMPLES,
+    SAMPLE_RATE,
+    StereoMultiResFrontend,
+    extract_stft_features_numpy,
+)
 from eigenrhythm.encoder_v3 import EncoderV3ChunkAggNet, EncoderV3Config
 
 HF_REPO = "hisamiii/eigenrhythm-cache"
@@ -410,6 +423,7 @@ class OnTheFlyTarWindowStore:
         local_tar_root: str | Path | None = None,
         max_decode_s: float | None = None,
         max_open_tars: int = 64,
+        num_workers: int | None = None,
     ):
         self.shard_dir = Path(shard_dir)
         meta_p = self.shard_dir / "window_store_meta.json"
@@ -480,8 +494,20 @@ class OnTheFlyTarWindowStore:
         self._max_open_tars = max(1, int(max_open_tars))
         self._tar_handles: OrderedDict[Path, Any] = OrderedDict()
         self.frontend = StereoMultiResFrontend().eval()
+        self._num_workers = (
+            max(1, int(num_workers))
+            if num_workers is not None
+            else max(1, min(8, physical_cpu_count()))
+        )
+        self._executor: ThreadPoolExecutor | None = None
 
     def close(self) -> None:
+        if self._executor is not None:
+            try:
+                self._executor.shutdown(wait=True, cancel_futures=False)
+            except Exception:
+                pass
+            self._executor = None
         with self._handle_lock:
             for fh in self._tar_handles.values():
                 try:
@@ -529,6 +555,45 @@ class OnTheFlyTarWindowStore:
             )
         return raw
 
+    def _fetch_one_slot(
+        self,
+        sl: int,
+        *,
+        target_dtype: torch.dtype,
+    ) -> tuple[int, torch.Tensor, torch.Tensor, np.ndarray]:
+        offset = int(self.member_offsets[sl])
+        size = int(self.member_sizes[sl])
+        if offset < 0 or size <= 0:
+            raise RuntimeError(
+                f"FAIL-CLOSED: slot {sl} missing valid O(1) tar byte offset/size "
+                f"(member_offset={offset}, member_size={size})"
+            )
+        ent = self.entries[sl]
+        tp = self._resolve_tar(str(ent["tar_path"]))
+        raw = self._read_member_bytes(tp, offset, size)
+        wav = decode_stereo_24k(raw, max_s=self.max_decode_s)
+        w_arr, m_arr = slice_multi_windows(wav, max_windows=self.max_windows)
+        valid_idx = np.flatnonzero(m_arr)
+        f_slot = torch.zeros((self.max_windows, WINDOW_FEATS_H, self.t_frames), dtype=target_dtype)
+        a_slot = torch.zeros((self.max_windows, self.t_frames, WINDOW_AUX_C), dtype=target_dtype)
+        if valid_idx.size > 0:
+            # Skip STFT on zero-padded windows (~2.6x less STFT on 77% W=2 lake!) and use GIL-releasing
+            # PocketFFT numpy frontend (fft_workers=1) for linear multi-thread scaling without OpenMP contention.
+            f_np, a_np = extract_stft_features_numpy(
+                w_arr[valid_idx],
+                contiguous_energy_bands=bool(self.frontend.contiguous_energy_bands),
+                fft_workers=1,
+            )
+            f_v = torch.from_numpy(f_np)
+            a_v = torch.from_numpy(a_np)
+            if f_v.dtype != target_dtype:
+                f_v = f_v.to(dtype=target_dtype)
+                a_v = a_v.to(dtype=target_dtype)
+            idx_t = torch.from_numpy(valid_idx)
+            f_slot[idx_t] = f_v
+            a_slot[idx_t] = a_v
+        return sl, f_slot, a_slot, m_arr
+
     def fetch_windows(
         self,
         item_ids: np.ndarray,
@@ -549,9 +614,11 @@ class OnTheFlyTarWindowStore:
         )
 
         B = len(safe_slots)
-        out_dt = np.float16 if window_dtype == torch.float16 else np.float32
-        wf = np.zeros((B, self.max_windows, WINDOW_FEATS_H, self.t_frames), dtype=out_dt)
-        wa = np.zeros((B, self.max_windows, self.t_frames, WINDOW_AUX_C), dtype=out_dt)
+        # Allocate output directly in target torch dtype (bf16/fp16/fp32), eliminating the 8.6-11.5 GB
+        # transient fp32 numpy allocation when window_dtype == torch.bfloat16!
+        target_dt = window_dtype if window_dtype is not None else torch.float32
+        t_wf = torch.zeros((B, self.max_windows, WINDOW_FEATS_H, self.t_frames), dtype=target_dt)
+        t_wa = torch.zeros((B, self.max_windows, self.t_frames, WINDOW_AUX_C), dtype=target_dt)
         wm = np.zeros((B, self.max_windows), dtype=bool)
 
         slot_to_positions: dict[int, list[int]] = {}
@@ -560,34 +627,29 @@ class OnTheFlyTarWindowStore:
                 continue
             slot_to_positions.setdefault(int(safe_slots[i]), []).append(i)
 
-        for sl, positions in slot_to_positions.items():
-            offset = int(self.member_offsets[sl])
-            size = int(self.member_sizes[sl])
-            if offset < 0 or size <= 0:
-                raise RuntimeError(
-                    f"FAIL-CLOSED: slot {sl} missing valid O(1) tar byte offset/size "
-                    f"(member_offset={offset}, member_size={size})"
+        unique_slots = list(slot_to_positions.keys())
+        if len(unique_slots) >= 4 and self._num_workers > 1:
+            if self._executor is None:
+                self._executor = ThreadPoolExecutor(
+                    max_workers=self._num_workers,
+                    thread_name_prefix="otf-tar-fetch",
                 )
-            ent = self.entries[sl]
-            tp = self._resolve_tar(str(ent["tar_path"]))
-            raw = self._read_member_bytes(tp, offset, size)
-            wav = decode_stereo_24k(raw, max_s=self.max_decode_s)
-            w_arr, m_arr = slice_multi_windows(wav, max_windows=self.max_windows)
-            with torch.no_grad():
-                f_t, a_t = self.frontend(torch.from_numpy(w_arr))
-            f_np = f_t.numpy().astype(out_dt, copy=False)
-            a_np = a_t.numpy().astype(out_dt, copy=False)
-            for bi in positions:
-                wf[bi] = f_np
-                wa[bi] = a_np
+            results = list(
+                self._executor.map(
+                    lambda sl: self._fetch_one_slot(sl, target_dtype=target_dt),
+                    unique_slots,
+                )
+            )
+        else:
+            results = [self._fetch_one_slot(sl, target_dtype=target_dt) for sl in unique_slots]
+
+        for sl, f_slot, a_slot, m_arr in results:
+            for bi in slot_to_positions[sl]:
+                t_wf[bi] = f_slot
+                t_wa[bi] = a_slot
                 wm[bi] = m_arr
 
         win_dev = torch.device("cpu") if keep_windows_on_host else device
-        t_wf = torch.from_numpy(wf)
-        t_wa = torch.from_numpy(wa)
-        if window_dtype is not None:
-            t_wf = t_wf.to(dtype=window_dtype)
-            t_wa = t_wa.to(dtype=window_dtype)
         t_ve, t_vm, t_vw = fetch_vocal_teacher_tensors(
             safe_slots,
             vm,

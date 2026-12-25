@@ -829,6 +829,105 @@ class EncoderV3ChunkAggNet(nn.Module):
             "pool_cf_temperature": float(self.cfg.pool_cf_temperature),
         }
 
+    def _finish_chunk_from_layers(
+        self,
+        layer_outs: list[torch.Tensor],
+        aux_stats: torch.Tensor,
+        *,
+        include_cf: bool = True,
+        zero_taste_direct: bool = False,
+        active_pos_ids: torch.Tensor | None = None,
+        orig_seq_len: int | None = None,
+    ) -> dict[str, torch.Tensor]:
+        out, stacked, last_hidden = self.chunk_encoder._finish_acoustic_trunk_from_layers(
+            layer_outs,
+            aux_stats,
+            return_teacher=False,
+            active_pos_ids=active_pos_ids,
+            orig_seq_len=orig_seq_len,
+        )
+        if include_cf:
+            stem_active_chunk = out["stem_active"].mean(dim=1)
+            cf_emb, _ = self.chunk_encoder.cf_branch(
+                stacked,
+                last_hidden,
+                stream_compact=out["stream_compact"],
+                stem_active_chunk=stem_active_chunk,
+                mulan_emb=out["mulan_emb"],
+                clap2_emb=out["clap2_emb"],
+                mert_emb=out["mert_emb"],
+                stem_active=out["stem_active"],
+                detach_trunk=False,
+                return_svd=False,
+            )
+            out["cf_emb"] = cf_emb
+        else:
+            out["cf_emb"] = torch.zeros(
+                (aux_stats.shape[0], self.cfg.cf_dim),
+                device=aux_stats.device,
+                dtype=out["mulan_emb"].dtype,
+            )
+
+        chunk_aspects = self.aspect_bank(
+            stacked,
+            out,
+            zero_taste_direct=(bool(zero_taste_direct) or not bool(include_cf)),
+        )
+        out["chunk_aspects"] = chunk_aspects
+        return out
+
+    def forward_chunk_from_prefix(
+        self,
+        frozen_prefix_outs: torch.Tensor,
+        aux_stats: torch.Tensor,
+        *,
+        start_idx: int,
+        include_cf: bool = True,
+        zero_taste_direct: bool = False,
+    ) -> dict[str, torch.Tensor]:
+        """Finish Level-1 chunk trunk + CF + AspectTapAdapterBank from precomputed `forward_frozen_prefix` states."""
+        ce = self.chunk_encoder
+        c = ce.cfg
+        s_idx = int(start_idx)
+        n_frozen = int(frozen_prefix_outs.shape[1])
+        expected_frozen = len(ce.early_layers) + s_idx
+        if n_frozen != expected_frozen:
+            raise ValueError(
+                f"frozen_prefix_outs has {n_frozen} layers, expected {expected_frozen}"
+            )
+        T_seq = int(frozen_prefix_outs.shape[2])
+        h = frozen_prefix_outs[:, -1]
+        if T_seq <= ce.rope_cos.shape[2]:
+            if (not c.rope_fp32) and h.dtype == torch.bfloat16 and not torch.onnx.is_in_onnx_export():
+                cos, sin = ce.rope_cos_bf16, ce.rope_sin_bf16
+            else:
+                cos, sin = ce.rope_cos, ce.rope_sin
+        else:
+            from eigenrhythm.encoder_v1.model import _build_rope_cache
+
+            cos, sin = _build_rope_cache(T_seq, c.d_model // c.n_heads)
+            rope_dt = torch.float32 if c.rope_fp32 else h.dtype
+            cos, sin = cos.to(h.device, rope_dt), sin.to(h.device, rope_dt)
+        cos_upper = cos[:, :, :T_seq, :]
+        sin_upper = sin[:, :, :T_seq, :]
+        if (not c.rope_fp32) and cos_upper.dtype != h.dtype:
+            cos_upper = cos_upper.to(dtype=h.dtype)
+            sin_upper = sin_upper.to(dtype=h.dtype)
+
+        layer_outs: list[torch.Tensor] = [frozen_prefix_outs[:, i] for i in range(n_frozen)]
+        for li in range(s_idx, len(ce.layers)):
+            h = ce.layers[li](h, cos_upper, sin_upper, pos_ids=None)
+            layer_outs.append(h)
+
+        return self._finish_chunk_from_layers(
+            layer_outs,
+            aux_stats,
+            include_cf=include_cf,
+            zero_taste_direct=zero_taste_direct,
+            active_pos_ids=None,
+            orig_seq_len=T_seq,
+        )
+
     def forward_chunk(
         self,
         feats: torch.Tensor,
@@ -837,8 +936,22 @@ class EncoderV3ChunkAggNet(nn.Module):
         include_cf: bool = True,
         zero_taste_direct: bool = False,
         pos_ids: torch.Tensor | None = None,
+        return_prefix_end: int = 0,
     ) -> dict[str, torch.Tensor]:
         """Encode single 15s chunks `(B, 240, T_frames)` -> preserved `#622b` heads + `(B, 8, d_aspect)`."""
+        if int(return_prefix_end) > 0 and pos_ids is None:
+            cut = int(return_prefix_end)
+            prefix = self.chunk_encoder.forward_frozen_prefix(feats, start_idx=cut)
+            out = self.forward_chunk_from_prefix(
+                prefix,
+                aux_stats,
+                start_idx=cut,
+                include_cf=include_cf,
+                zero_taste_direct=zero_taste_direct,
+            )
+            out["_frozen_prefix"] = prefix.detach()
+            return out
+
         out, stacked, last_hidden = self.chunk_encoder._forward_acoustic_trunk(
             feats,
             aux_stats,
@@ -875,95 +988,19 @@ class EncoderV3ChunkAggNet(nn.Module):
         out["chunk_aspects"] = chunk_aspects
         return out
 
-    def forward_windows(
+    def _aggregate_chunk_outputs(
         self,
-        window_feats: torch.Tensor,
-        window_aux_stats: torch.Tensor,
-        window_mask: torch.Tensor,
+        chunk_out: dict[str, torch.Tensor],
+        wm_eff: torch.Tensor,
         *,
+        B: int,
+        S: int,
         rel_pos: torch.Tensor | None = None,
         duration_sec: torch.Tensor | None = None,
         include_cf: bool = True,
         zero_taste_direct: bool = False,
         return_teacher_preds: bool = False,
-        packed_window_cap: int | None = None,
     ) -> dict[str, torch.Tensor]:
-        """Static-shape multi-window song forward `(B, S, 240, T_frames)` -> song-level `EncoderV3` outputs.
-
-        When `packed_window_cap` (`W_total < B * S`) is set (P0-8), statically packs active valid
-        windows via `torch.topk` into a fixed `(W_total, ...)` buffer (ZERO `.nonzero()`, 100% static
-        XLA shapes!) before running the `235M` chunk trunk, and scatters back to `(B, S, ...)` via
-        `index_add` so padded/cropped-out zero slots consume ZERO trunk FLOPs!
-        """
-        if window_feats.ndim != 4:
-            raise ValueError(
-                f"window_feats must have shape (B, S, 240, T_frames), got {tuple(window_feats.shape)}"
-            )
-        B, S, C, Tf = window_feats.shape
-        device = window_feats.device
-        wm = window_mask.to(device=device, dtype=torch.bool)
-        if tuple(wm.shape) != (B, S):
-            raise ValueError(f"window_mask shape {tuple(wm.shape)} != {(B, S)}")
-
-        # Mask out padded window inputs BEFORE stem/trunk so NaNs in padded windows never taint grads
-        wf_clean = torch.where(wm[:, :, None, None], window_feats, torch.zeros_like(window_feats))
-        wa_mask = wm.view(B, S, *([1] * (window_aux_stats.ndim - 2)))
-        wa_clean = torch.where(wa_mask, window_aux_stats, torch.zeros_like(window_aux_stats))
-
-        N_flat = B * S
-        flat_feats = wf_clean.reshape(N_flat, C, Tf)
-        flat_aux = wa_clean.reshape(N_flat, *window_aux_stats.shape[2:])
-
-        use_packed = (packed_window_cap is not None) and (0 < int(packed_window_cap) < N_flat)
-        if use_packed:
-            W_cap = int(packed_window_cap)  # type: ignore[arg-type]
-            if W_cap < B:
-                raise ValueError(
-                    f"packed_window_cap={W_cap} must be >= batch size B={B} so every valid track keeps >= 1 window"
-                )
-            flat_wm = wm.reshape(N_flat)
-            pos_f = torch.arange(N_flat, device=device, dtype=torch.float32)
-            # Round-robin per-track priority: every valid track's 1st valid window (rank 0) strictly
-            # outranks ALL tracks' 2nd+ windows (rank >= 1), so whenever W_cap >= B zero valid tail
-            # tracks are ever silently dropped to all-zero embeddings!
-            win_rank_in_track = (wm.long().cumsum(dim=1) - 1).clamp_min(0).reshape(N_flat).float()
-            tie_break = (pos_f / float(max(N_flat + 1, 1))) * 0.5
-            valid_prio = 100.0 - win_rank_in_track - tie_break
-            invalid_prio = -1.0 - tie_break
-            priority = torch.where(flat_wm, valid_prio, invalid_prio)
-            sel_idx = torch.topk(priority, k=W_cap, dim=0, largest=True, sorted=True).indices  # (W_cap,)
-            sel_valid = flat_wm[sel_idx]  # (W_cap,) bool
-
-            p_feats = torch.where(sel_valid[:, None, None], flat_feats[sel_idx], flat_feats.new_zeros((W_cap, C, Tf)))
-            p_aux_mask = sel_valid.view(W_cap, *([1] * (flat_aux.ndim - 1)))
-            p_aux = torch.where(p_aux_mask, flat_aux[sel_idx], flat_aux.new_zeros((W_cap, *flat_aux.shape[1:])))
-
-            packed_out = self.forward_chunk(
-                p_feats,
-                p_aux,
-                include_cf=include_cf,
-                zero_taste_direct=zero_taste_direct,
-            )
-
-            def _scatter_flat(t_packed: torch.Tensor) -> torch.Tensor:
-                m_p = sel_valid.view(W_cap, *([1] * (t_packed.ndim - 1)))
-                t_clean = torch.where(m_p, t_packed, torch.zeros_like(t_packed))
-                out_flat = t_packed.new_zeros((N_flat, *t_packed.shape[1:]))
-                return out_flat.index_add(0, sel_idx, t_clean)
-
-            chunk_out = {k: _scatter_flat(v) for k, v in packed_out.items()}
-            wm_eff_flat = torch.zeros((N_flat,), device=device, dtype=torch.bool)
-            wm_eff_flat = wm_eff_flat.scatter(0, sel_idx, sel_valid)
-            wm_eff = wm_eff_flat.reshape(B, S)
-        else:
-            chunk_out = self.forward_chunk(
-                flat_feats,
-                flat_aux,
-                include_cf=include_cf,
-                zero_taste_direct=zero_taste_direct,
-            )
-            wm_eff = wm
-
         chunk_aspects = chunk_out["chunk_aspects"].reshape(B, S, self.cfg.n_aspects, self.cfg.d_aspect)
         chunk_dyn = chunk_out["dynamics_16"].reshape(B, S, self.cfg.dynamics_dim)
 
@@ -1024,6 +1061,192 @@ class EncoderV3ChunkAggNet(nn.Module):
             desc_in = torch.cat([asp[:, 3], asp[:, 4]], dim=-1)
             out["pred_acoustic_desc"] = self.teacher_acoustic_desc_proj(desc_in)
 
+        return out
+
+    def forward_windows_from_prefix(
+        self,
+        frozen_prefix_outs: torch.Tensor,
+        window_aux_stats: torch.Tensor,
+        window_mask: torch.Tensor,
+        *,
+        start_idx: int,
+        rel_pos: torch.Tensor | None = None,
+        duration_sec: torch.Tensor | None = None,
+        include_cf: bool = True,
+        zero_taste_direct: bool = False,
+        return_teacher_preds: bool = False,
+        packed_sel_idx: torch.Tensor | None = None,
+        packed_sel_valid: torch.Tensor | None = None,
+        packed_wm_eff: torch.Tensor | None = None,
+    ) -> dict[str, torch.Tensor]:
+        """Finish multi-window song forward from a precomputed frozen prefix (zero stem/lower-layer recompute)."""
+        B, S = int(window_mask.shape[0]), int(window_mask.shape[1])
+        device = frozen_prefix_outs.device
+        wm = window_mask.to(device=device, dtype=torch.bool)
+        wa_mask = wm.view(B, S, *([1] * (window_aux_stats.ndim - 2)))
+        wa_clean = torch.where(wa_mask, window_aux_stats, torch.zeros_like(window_aux_stats))
+        N_flat = B * S
+        flat_aux = wa_clean.reshape(N_flat, *window_aux_stats.shape[2:])
+
+        if packed_sel_idx is not None and packed_sel_valid is not None and packed_wm_eff is not None:
+            W_cap = int(packed_sel_idx.shape[0])
+            p_aux_mask = packed_sel_valid.view(W_cap, *([1] * (flat_aux.ndim - 1)))
+            p_aux = torch.where(p_aux_mask, flat_aux[packed_sel_idx], flat_aux.new_zeros((W_cap, *flat_aux.shape[1:])))
+            packed_out = self.forward_chunk_from_prefix(
+                frozen_prefix_outs,
+                p_aux,
+                start_idx=start_idx,
+                include_cf=include_cf,
+                zero_taste_direct=zero_taste_direct,
+            )
+
+            def _scatter_flat(t_packed: torch.Tensor) -> torch.Tensor:
+                m_p = packed_sel_valid.view(W_cap, *([1] * (t_packed.ndim - 1)))
+                t_clean = torch.where(m_p, t_packed, torch.zeros_like(t_packed))
+                out_flat = t_packed.new_zeros((N_flat, *t_packed.shape[1:]))
+                return out_flat.index_add(0, packed_sel_idx, t_clean)
+
+            chunk_out = {k: _scatter_flat(v) for k, v in packed_out.items()}
+            wm_eff = packed_wm_eff
+        else:
+            chunk_out = self.forward_chunk_from_prefix(
+                frozen_prefix_outs,
+                flat_aux,
+                start_idx=start_idx,
+                include_cf=include_cf,
+                zero_taste_direct=zero_taste_direct,
+            )
+            wm_eff = wm
+
+        return self._aggregate_chunk_outputs(
+            chunk_out,
+            wm_eff,
+            B=B,
+            S=S,
+            rel_pos=rel_pos,
+            duration_sec=duration_sec,
+            include_cf=include_cf,
+            zero_taste_direct=zero_taste_direct,
+            return_teacher_preds=return_teacher_preds,
+        )
+
+    def forward_windows(
+        self,
+        window_feats: torch.Tensor,
+        window_aux_stats: torch.Tensor,
+        window_mask: torch.Tensor,
+        *,
+        rel_pos: torch.Tensor | None = None,
+        duration_sec: torch.Tensor | None = None,
+        include_cf: bool = True,
+        zero_taste_direct: bool = False,
+        return_teacher_preds: bool = False,
+        packed_window_cap: int | None = None,
+        return_prefix_end: int = 0,
+    ) -> dict[str, torch.Tensor]:
+        """Static-shape multi-window song forward `(B, S, 240, T_frames)` -> song-level `EncoderV3` outputs.
+
+        When `packed_window_cap` (`W_total < B * S`) is set (P0-8), statically packs active valid
+        windows via `torch.topk` into a fixed `(W_total, ...)` buffer (ZERO `.nonzero()`, 100% static
+        XLA shapes!) before running the `235M` chunk trunk, and scatters back to `(B, S, ...)` via
+        `index_add` so padded/cropped-out zero slots consume ZERO trunk FLOPs!
+        """
+        if window_feats.ndim != 4:
+            raise ValueError(
+                f"window_feats must have shape (B, S, 240, T_frames), got {tuple(window_feats.shape)}"
+            )
+        B, S, C, Tf = window_feats.shape
+        device = window_feats.device
+        wm = window_mask.to(device=device, dtype=torch.bool)
+        if tuple(wm.shape) != (B, S):
+            raise ValueError(f"window_mask shape {tuple(wm.shape)} != {(B, S)}")
+
+        # Mask out padded window inputs BEFORE stem/trunk so NaNs in padded windows never taint grads
+        wf_clean = torch.where(wm[:, :, None, None], window_feats, torch.zeros_like(window_feats))
+        wa_mask = wm.view(B, S, *([1] * (window_aux_stats.ndim - 2)))
+        wa_clean = torch.where(wa_mask, window_aux_stats, torch.zeros_like(window_aux_stats))
+
+        N_flat = B * S
+        flat_feats = wf_clean.reshape(N_flat, C, Tf)
+        flat_aux = wa_clean.reshape(N_flat, *window_aux_stats.shape[2:])
+
+        use_packed = (packed_window_cap is not None) and (0 < int(packed_window_cap) < N_flat)
+        prefix_meta: dict[str, torch.Tensor] = {}
+        if use_packed:
+            W_cap = int(packed_window_cap)  # type: ignore[arg-type]
+            if W_cap < B:
+                raise ValueError(
+                    f"packed_window_cap={W_cap} must be >= batch size B={B} so every valid track keeps >= 1 window"
+                )
+            flat_wm = wm.reshape(N_flat)
+            pos_f = torch.arange(N_flat, device=device, dtype=torch.float32)
+            # Round-robin per-track priority: every valid track's 1st valid window (rank 0) strictly
+            # outranks ALL tracks' 2nd+ windows (rank >= 1), so whenever W_cap >= B zero valid tail
+            # tracks are ever silently dropped to all-zero embeddings!
+            win_rank_in_track = (wm.long().cumsum(dim=1) - 1).clamp_min(0).reshape(N_flat).float()
+            tie_break = (pos_f / float(max(N_flat + 1, 1))) * 0.5
+            valid_prio = 100.0 - win_rank_in_track - tie_break
+            invalid_prio = -1.0 - tie_break
+            priority = torch.where(flat_wm, valid_prio, invalid_prio)
+            sel_idx = torch.topk(priority, k=W_cap, dim=0, largest=True, sorted=True).indices  # (W_cap,)
+            sel_valid = flat_wm[sel_idx]  # (W_cap,) bool
+
+            p_feats = torch.where(sel_valid[:, None, None], flat_feats[sel_idx], flat_feats.new_zeros((W_cap, C, Tf)))
+            p_aux_mask = sel_valid.view(W_cap, *([1] * (flat_aux.ndim - 1)))
+            p_aux = torch.where(p_aux_mask, flat_aux[sel_idx], flat_aux.new_zeros((W_cap, *flat_aux.shape[1:])))
+
+            packed_out = self.forward_chunk(
+                p_feats,
+                p_aux,
+                include_cf=include_cf,
+                zero_taste_direct=zero_taste_direct,
+                return_prefix_end=return_prefix_end,
+            )
+            prefix_t = packed_out.pop("_frozen_prefix", None)
+
+            def _scatter_flat(t_packed: torch.Tensor) -> torch.Tensor:
+                m_p = sel_valid.view(W_cap, *([1] * (t_packed.ndim - 1)))
+                t_clean = torch.where(m_p, t_packed, torch.zeros_like(t_packed))
+                out_flat = t_packed.new_zeros((N_flat, *t_packed.shape[1:]))
+                return out_flat.index_add(0, sel_idx, t_clean)
+
+            chunk_out = {k: _scatter_flat(v) for k, v in packed_out.items()}
+            wm_eff_flat = torch.zeros((N_flat,), device=device, dtype=torch.bool)
+            wm_eff_flat = wm_eff_flat.scatter(0, sel_idx, sel_valid)
+            wm_eff = wm_eff_flat.reshape(B, S)
+            if prefix_t is not None:
+                prefix_meta = {
+                    "_frozen_prefix": prefix_t,
+                    "_packed_sel_idx": sel_idx,
+                    "_packed_sel_valid": sel_valid,
+                    "_packed_wm_eff": wm_eff,
+                }
+        else:
+            chunk_out = self.forward_chunk(
+                flat_feats,
+                flat_aux,
+                include_cf=include_cf,
+                zero_taste_direct=zero_taste_direct,
+                return_prefix_end=return_prefix_end,
+            )
+            prefix_t = chunk_out.pop("_frozen_prefix", None)
+            wm_eff = wm
+            if prefix_t is not None:
+                prefix_meta = {"_frozen_prefix": prefix_t}
+
+        out = self._aggregate_chunk_outputs(
+            chunk_out,
+            wm_eff,
+            B=B,
+            S=S,
+            rel_pos=rel_pos,
+            duration_sec=duration_sec,
+            include_cf=include_cf,
+            zero_taste_direct=zero_taste_direct,
+            return_teacher_preds=return_teacher_preds,
+        )
+        if prefix_meta:
+            out.update(prefix_meta)
         return out
 
     def forward(

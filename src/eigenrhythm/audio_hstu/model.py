@@ -627,6 +627,8 @@ class HSTUBlock(nn.Module):
         valid_mask: torch.Tensor,
         cum_time_sec: torch.Tensor,
         session_id: torch.Tensor,
+        *,
+        precomputed_geom: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
         """Run one strictly causal HSTU block over `(B, L, D)`."""
         B, L, D = x.shape
@@ -645,33 +647,38 @@ class HSTUBlock(nn.Module):
         q = apply_rope_indexed(q, cos, sin, pos_ids=None)
         k = apply_rope_indexed(k, cos, sin, pos_ids=None)
 
-        # Pairwise causal time gap `dt(i, j) = max(cum_time[i] - cum_time[j], 0)` depends ONLY on <= i
-        dt_ij = (cum_time_sec.unsqueeze(2) - cum_time_sec.unsqueeze(1)).clamp_min(0.0)  # (B, L, L)
-        log_dt_ij = torch.log1p(dt_ij / 60.0)  # minutes scale
-        same_sess = (session_id.unsqueeze(2) == session_id.unsqueeze(1)).float()  # (B, L, L)
-        pos_idx = torch.arange(L, device=device, dtype=torch.float32)
-        dist_ij = (pos_idx.unsqueeze(1) - pos_idx.unsqueeze(0)).clamp_min(0.0)  # (L, L)
+        if precomputed_geom is not None:
+            log_dt_ij, same_sess, log_dist_ij, allow_f = precomputed_geom
+        else:
+            # Pairwise causal time gap `dt(i, j) = max(cum_time[i] - cum_time[j], 0)` depends ONLY on <= i
+            dt_ij = (cum_time_sec.unsqueeze(2) - cum_time_sec.unsqueeze(1)).clamp_min(0.0)  # (B, L, L)
+            log_dt_ij = torch.log1p(dt_ij / 60.0).unsqueeze(1)  # (B, 1, L, L) minutes scale
+            same_sess = (session_id.unsqueeze(2) == session_id.unsqueeze(1)).float().unsqueeze(1)  # (B, 1, L, L)
+            pos_idx = torch.arange(L, device=device, dtype=torch.float32)
+            dist_ij = (pos_idx.unsqueeze(1) - pos_idx.unsqueeze(0)).clamp_min(0.0)  # (L, L)
+            log_dist_ij = torch.log1p(dist_ij).view(1, 1, L, L)
+            # Strict causal mask: j <= i AND valid_mask[b, j]; unmask self-diagonal on padded rows (zero NaN)
+            causal_tri = torch.tril(torch.ones((L, L), device=device, dtype=torch.bool))  # (L, L)
+            eye = torch.eye(L, device=device, dtype=torch.bool).unsqueeze(0)
+            allow = (causal_tri.unsqueeze(0) & valid_mask.unsqueeze(1)) | eye  # (B, L, L)
+            allow_f = allow.unsqueeze(1).float()
 
         time_decay = F.softplus(self.raw_time_decay.float()).view(1, H, 1, 1)
         pos_decay = F.softplus(self.rel_pos_decay.float()).view(1, H, 1, 1)
         sess_b = self.same_session_bias.float().view(1, H, 1, 1)
         qk_s = F.softplus(self.raw_qk_scale.float()).view(1, H, 1, 1)
         rel_bias = (
-            -time_decay * log_dt_ij.unsqueeze(1)
-            - pos_decay * torch.log1p(dist_ij).view(1, 1, L, L)
-            + sess_b * same_sess.unsqueeze(1)
+            -time_decay * log_dt_ij
+            - pos_decay * log_dist_ij
+            + sess_b * same_sess
         )  # (B, H, L, L)
 
-        # Strict causal mask: j <= i AND valid_mask[b, j]; unmask self-diagonal on padded rows (zero NaN)
-        causal_tri = torch.tril(torch.ones((L, L), device=device, dtype=torch.bool))  # (L, L)
-        eye = torch.eye(L, device=device, dtype=torch.bool).unsqueeze(0)
-        allow = (causal_tri.unsqueeze(0) & valid_mask.unsqueeze(1)) | eye  # (B, L, L)
         # P0-7: Non-negative softplus (eliminates SiLU negative valley!) normalized by active decayed
         # attention mass per head (eliminates 1/L fast-head crush at L=256!)
         scores = qk_s * torch.matmul(q.float() * self.scale, k.float().transpose(-2, -1)) + rel_bias
         # er6_a036: straight-through clamp keeps forward bound while preserving grad flow
         scores = scores + (scores.clamp(-20.0, 20.0) - scores).detach()
-        attn_pos = F.softplus(scores) * allow.unsqueeze(1).float()
+        attn_pos = F.softplus(scores) * allow_f
         active_mass = attn_pos.sum(dim=-1, keepdim=True).clamp_min(1e-4)  # (B, H, L, 1)
         attn = (attn_pos / active_mass).to(dtype=dtype)
         attn = self.drop(attn)
@@ -1029,6 +1036,9 @@ class AudioHSTUColBERT(nn.Module):
         self.item_aspect_proj = nn.Parameter(
             torch.eye(c.d_aspect, dtype=torch.float32).unsqueeze(0).repeat(c.n_aspects, 1, 1)
         )
+        # PyTorch Tensor._version tracker for zero-overhead frozen-identity fast-path (invalidated automatically
+        # on any in-place mutation such as copy_, add_, load_state_dict, or optimizer.step!)
+        self._identity_proj_version: int | None = int(self.item_aspect_proj._version)
 
         # 1. Track + 4-tier graded engagement tokenizer (zero item-ID tables; only 5 engagement tier embeddings!)
         track_in_dim = c.n_aspects * c.d_aspect + c.n_arc_tokens * c.d_aspect + c.dynamics_dim
@@ -1190,6 +1200,9 @@ class AudioHSTUColBERT(nn.Module):
                 M, Da, _ = self.item_aspect_proj.shape
                 eye = torch.eye(Da, device=self.item_aspect_proj.device, dtype=self.item_aspect_proj.dtype).unsqueeze(0).expand(M, Da, Da)
                 self.item_aspect_proj.copy_(eye)
+            self._identity_proj_version = int(self.item_aspect_proj._version)
+        elif bool(trainable):
+            self._identity_proj_version = None
         self.item_aspect_proj.requires_grad_(bool(trainable))
 
     def set_posthoc_temperature(self, temperature: float) -> None:
@@ -1256,8 +1269,17 @@ class AudioHSTUColBERT(nn.Module):
         `EncoderV3.agg_net.final_aspect_proj` via `fuse_item_projection_into_encoder(...)`.
         """
         a_f = torch.nan_to_num(aspects.float(), nan=0.0, posinf=0.0, neginf=0.0)
-        w = self.item_aspect_proj.float()  # (8, Da, Da)
-        proj = torch.einsum("aij,...aj->...ai", w, a_f)
+        # Zero-math-change fast-path: when W_item_a is frozen at exact identity I and unmodified
+        # (verified via PyTorch Tensor._version with zero host sync), skip the no-op FP32 einsum.
+        if (
+            (not self.item_aspect_proj.requires_grad)
+            and self._identity_proj_version is not None
+            and self._identity_proj_version == int(self.item_aspect_proj._version)
+        ):
+            proj = a_f
+        else:
+            w = self.item_aspect_proj.float()  # (8, Da, Da)
+            proj = torch.einsum("aij,...aj->...ai", w, a_f)
         out = _safe_l2_normalize(proj, dim=-1).to(dtype=aspects.dtype)
         if pure_audio_only:
             m_td = torch.ones((self.cfg.n_aspects, 1), device=aspects.device, dtype=aspects.dtype)
@@ -1385,8 +1407,20 @@ class AudioHSTUColBERT(nn.Module):
             cos, sin = _build_rope_cache(L, self.cfg.d_model // self.cfg.n_heads, base=self.cfg.rope_theta)
             cos, sin = cos.to(device=device, dtype=torch.float32), sin.to(device=device, dtype=torch.float32)
 
+        # Precompute shared strictly-causal (B, L, L) relative-time/session geometry ONCE for all HSTU blocks
+        # (eliminates 7x redundant (B, L, L) log1p/tril/eye materializations with exact 0.0 numerical diff!)
+        dt_ij = (cum_time_sec.unsqueeze(2) - cum_time_sec.unsqueeze(1)).clamp_min(0.0)
+        log_dt_ij = torch.log1p(dt_ij / 60.0).unsqueeze(1)  # (B, 1, L, L)
+        same_sess = (sess_id.unsqueeze(2) == sess_id.unsqueeze(1)).float().unsqueeze(1)  # (B, 1, L, L)
+        pos_idx = torch.arange(L, device=device, dtype=torch.float32)
+        log_dist_ij = torch.log1p((pos_idx.unsqueeze(1) - pos_idx.unsqueeze(0)).clamp_min(0.0)).view(1, 1, L, L)
+        causal_tri = torch.tril(torch.ones((L, L), device=device, dtype=torch.bool))
+        eye = torch.eye(L, device=device, dtype=torch.bool).unsqueeze(0)
+        allow_f = ((causal_tri.unsqueeze(0) & hm.unsqueeze(1)) | eye).unsqueeze(1).float()
+        precomputed_geom = (log_dt_ij, same_sess, log_dist_ij, allow_f)
+
         for blk in self.hstu_blocks:
-            x = blk(x, cos, sin, hm, cum_time_sec, sess_id)
+            x = blk(x, cos, sin, hm, cum_time_sec, sess_id, precomputed_geom=precomputed_geom)
 
         hist_ctx = self.hstu_out_norm(x).masked_fill(~hm.unsqueeze(-1), 0.0)
         return {
@@ -1673,18 +1707,19 @@ class AudioHSTUColBERT(nn.Module):
 
         K_u = int(sim_pm.shape[2])
         log_k_u = math.log(float(max(K_u, 1)))
-        if float(self.cfg.maxsim_temp) > 0.0:
-            # P1: Smooth-to-sharp temperature read from 0-d device buffer (zero XLA recompiles!)
-            tau = self.maxsim_temp_buf.float().clamp_min(1e-3)
-            max_per_aspect = tau * (torch.logsumexp(sim_pm / tau, dim=2) - log_k_u)  # (B, C, 8)
-        else:
-            max_per_aspect = sim_pm.max(dim=2).values  # (B, C, 8)
-
+        max_per_aspect: torch.Tensor | None = None
         if self.cfg.scoring_mode == "aspect_maxsim":
+            if float(self.cfg.maxsim_temp) > 0.0:
+                # P1: Smooth-to-sharp temperature read from 0-d device buffer (zero XLA recompiles!)
+                tau = self.maxsim_temp_buf.float().clamp_min(1e-3)
+                max_per_aspect = tau * (torch.logsumexp(sim_pm / tau, dim=2) - log_k_u)  # (B, C, 8)
+            else:
+                max_per_aspect = sim_pm.max(dim=2).values  # (B, C, 8)
             aspect_sim = (max_per_aspect * g_u.unsqueeze(1)).sum(dim=-1)  # (B, C)
         else:
             # Coherent multi-interest prototype scoring: aspect-weighted match per prototype FIRST,
-            # then smooth-max across K_u prototypes (eliminates cross-prototype Frankensteining!).
+            # then smooth-max across K_u prototypes (eliminates cross-prototype Frankensteining AND
+            # avoids computing the unused 50.3 MB per-aspect logsumexp reduction in hybrid_coupled!).
             proto_sim = (sim_pm * g_u[:, None, None, :]).sum(dim=-1)  # (B, C, K_u)
             if float(self.cfg.maxsim_temp) > 0.0:
                 tau = self.maxsim_temp_buf.float().clamp_min(1e-3)
@@ -1751,15 +1786,17 @@ class AudioHSTUColBERT(nn.Module):
 
         # P1: temperature is frozen to 1.0 in training (post-hoc val calibration only); single bounded logit_scale <= 32
         logits = (self.logit_scale / self.temperature.detach()) * sim_csls + veto.float()
-        return {
+        out_dict: dict[str, torch.Tensor] = {
             "logits": logits.to(dtype=out_dtype),
             "sim_raw": sim_raw.to(dtype=out_dtype),
             "r_top5": r_top5.to(dtype=out_dtype),
             "veto": veto,
             "neg_match": neg_match,
-            "max_per_aspect": max_per_aspect.to(dtype=out_dtype),
             "sim_pm": sim_pm.to(dtype=out_dtype),
         }
+        if max_per_aspect is not None:
+            out_dict["max_per_aspect"] = max_per_aspect.to(dtype=out_dtype)
+        return out_dict
 
     def forward(
         self,
@@ -1864,6 +1901,7 @@ def fuse_item_projection_into_encoder(
     if reset_hstu_proj:
         eye = torch.eye(Da, device=w_item.device, dtype=w_item.dtype).unsqueeze(0).expand(M, Da, Da)
         w_item.copy_(eye)
+        audio_hstu._identity_proj_version = int(w_item._version)
 
     return {
         "n_aspects": int(M),
