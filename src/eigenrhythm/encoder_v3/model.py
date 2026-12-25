@@ -1071,13 +1071,15 @@ class EncoderV3ChunkAggNet(nn.Module):
 
         res = self.chunk_encoder.load_state_dict(loadable, strict=False)
 
-        # Ensure newly added Audit #6 LayerScale parameters on loaded trunk blocks start at exact 1.0
+        # Ensure newly added Audit #6 LayerScale parameters start at exact 1.0 and ESC alpha_l at exact 0.0
         with torch.no_grad():
-            for blk in self.chunk_encoder.layers:
-                if getattr(blk, "ls_attn", None) is not None and "layers.0.ls_attn" not in loadable:
+            for li, blk in enumerate(self.chunk_encoder.layers):
+                if getattr(blk, "ls_attn", None) is not None and f"layers.{li}.ls_attn" not in loadable:
                     blk.ls_attn.fill_(1.0)
-                if getattr(blk, "ls_ff", None) is not None and "layers.0.ls_ff" not in loadable:
+                if getattr(blk, "ls_ff", None) is not None and f"layers.{li}.ls_ff" not in loadable:
                     blk.ls_ff.fill_(1.0)
+                if getattr(blk, "esc_alpha", None) is not None and f"layers.{li}.esc_alpha" not in loadable:
+                    blk.esc_alpha.zero_()
             if strict_step0_parity:
                 self.set_pool_cf_temperature(1.0)
                 for ad in self.aspect_bank.adapters.values():
