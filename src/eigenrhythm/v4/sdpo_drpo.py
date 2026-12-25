@@ -641,6 +641,11 @@ def compute_drpo_top20_ndcg_loss(
     return loss_drpo, stats
 
 
+def _materialize_eager_metrics(raw_metrics: dict[str, torch.Tensor]) -> dict[str, float]:
+    """Convert detached scalar metric tensors to Python floats on eager (non-XLA) devices only."""
+    return {k: float(v.detach().item()) for k, v in raw_metrics.items()}
+
+
 class V4SDPODRPOLoss(nn.Module):
     """Combined XLA/TPU-safe Listwise `S-DPO` + `DRPO` + `Soft-Cap2` + Reverse-KL objective."""
 
@@ -764,16 +769,19 @@ class V4SDPODRPOLoss(nn.Module):
         is_pos = vm & (t_in >= TIER_EXPLORATORY)
         pos_cnt = is_pos.float().sum().clamp(min=1.0)
         excess_pos_frac = ((artist_stats["exact_art_rank"] >= max(int(c.artist_cap), 1)) & is_pos).float().sum() / pos_cnt
-        metrics = {
-            "loss_total": float(total.detach().item()),
-            "loss_sdpo": float(loss_sdpo.detach().item()),
-            "loss_drpo": float(loss_drpo.detach().item()),
-            "loss_kl": float(loss_kl.detach().item()),
-            "sdpo_pair_acc": float(sdpo_stats["sdpo_pair_acc"].item()),
-            "drpo_diff_ndcg20": float(drpo_stats["drpo_diff_ndcg20"].item()),
-            "soft_cap_excess_pos_frac": float(excess_pos_frac.item()) if int(c.artist_cap) > 0 else 0.0,
+        cap_excess_t = excess_pos_frac.detach() if int(c.artist_cap) > 0 else total.new_zeros(())
+        raw_metrics: dict[str, torch.Tensor] = {
+            "loss_total": total.detach(),
+            "loss_sdpo": loss_sdpo.detach(),
+            "loss_drpo": loss_drpo.detach(),
+            "loss_kl": loss_kl.detach(),
+            "sdpo_pair_acc": sdpo_stats["sdpo_pair_acc"].detach(),
+            "drpo_diff_ndcg20": drpo_stats["drpo_diff_ndcg20"].detach(),
+            "soft_cap_excess_pos_frac": cap_excess_t,
         }
-        return total, metrics
+        if is_tpu_or_xla_device(p.device):
+            return total, raw_metrics
+        return total, _materialize_eager_metrics(raw_metrics)
 
 
 class V4SDPODRPOTrainerStep(nn.Module):

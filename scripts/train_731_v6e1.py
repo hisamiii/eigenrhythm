@@ -1633,6 +1633,7 @@ class PreExtractedV3EmbeddingStore:
         whiten_eps_ratio: float = 0.02,
         fit_item_ids: np.ndarray | None = None,
         aspect_zca_state: dict[str, Any] | None = None,
+        expected_v3_init_sha256: str | None = None,
     ):
         self.path = Path(path)
         if not self.path.exists():
@@ -1646,10 +1647,24 @@ class PreExtractedV3EmbeddingStore:
         self.arc_tokens: np.ndarray | None = None
         self.dynamics_16: np.ndarray | None = None
         self.aspect_zca_state: dict[str, Any] | None = None
+        self.store_meta: dict[str, Any] | None = None
+        self.v3_init_sha256: str | None = None
         store_zca_baked = False
         store_sidecar_zca: dict[str, Any] | None = None
 
         if self.path.is_dir():
+            meta_p = self.path / "store_meta.json"
+            if meta_p.is_file():
+                meta_obj = json.loads(meta_p.read_text(encoding="utf-8"))
+                if not isinstance(meta_obj, dict):
+                    raise ValueError(f"FAIL-CLOSED: {meta_p} must contain a JSON object")
+                self.store_meta = meta_obj
+                raw_sha = meta_obj.get("v3_init_sha256")
+                if isinstance(raw_sha, str) and raw_sha.strip():
+                    self.v3_init_sha256 = _normalize_sha256(
+                        raw_sha,
+                        label=f"{meta_p} v3_init_sha256",
+                    )
             asp_p = self.path / "aspects.npy"
             if not asp_p.is_file():
                 raise FileNotFoundError(f"Missing aspects.npy in {self.path}")
@@ -1691,6 +1706,10 @@ class PreExtractedV3EmbeddingStore:
                     "mat": torch.from_numpy(np.asarray(z["zca_mat"], dtype=np.float32)),
                     "enabled": True,
                 }
+            if "v3_init_sha256" in z.files:
+                raw_sha = str(np.asarray(z["v3_init_sha256"]).item()).strip()
+                if raw_sha:
+                    self.v3_init_sha256 = _normalize_sha256(raw_sha, label=f"{self.path} v3_init_sha256")
         else:
             def _to_f32_numpy(val: Any) -> np.ndarray:
                 if isinstance(val, torch.Tensor):
@@ -1717,8 +1736,26 @@ class PreExtractedV3EmbeddingStore:
                         "mat": torch.from_numpy(_to_f32_numpy(payload["zca_mat"])),
                         "enabled": True,
                     }
+                if isinstance(payload.get("v3_init_sha256"), str) and payload["v3_init_sha256"].strip():
+                    self.v3_init_sha256 = _normalize_sha256(
+                        payload["v3_init_sha256"],
+                        label=f"{self.path} v3_init_sha256",
+                    )
             else:
                 raise TypeError(f"Unsupported pre-extracted embedding format at {self.path}")
+
+        if expected_v3_init_sha256 is not None and str(expected_v3_init_sha256).strip():
+            exp_sha = _normalize_sha256(expected_v3_init_sha256, label="expected_v3_init_sha256")
+            if self.v3_init_sha256 is None:
+                raise ValueError(
+                    f"FAIL-CLOSED: PreExtractedV3EmbeddingStore at {self.path} is missing v3_init_sha256 "
+                    f"(expected {exp_sha} in store_meta.json); refusing to train Phase-1 on unverified aspect basis."
+                )
+            if self.v3_init_sha256 != exp_sha:
+                raise ValueError(
+                    f"FAIL-CLOSED: PreExtractedV3EmbeddingStore v3_init_sha256 mismatch at {self.path} "
+                    f"({self.v3_init_sha256} != {exp_sha}); refusing to train Phase-1 on mismatched aspect basis."
+                )
 
         assert self.aspects is not None
         if self.aspects.ndim != 3 or int(self.aspects.shape[1]) != self.n_aspects or int(self.aspects.shape[2]) != self.d_aspect:
@@ -5152,6 +5189,7 @@ def run_mega_training(
     audio_shard_dir: str | Path | None = None,
     vocal_teacher_dir: str | Path | None = None,
     preextracted_emb_path: str | Path | None = None,
+    preextracted_expected_sha256: str | None = None,
     resume_path: str | Path | None = None,
     init_hstu_ckpt: str | Path | None = None,
     init_encoder_ckpt: str | Path | None = None,
@@ -5360,7 +5398,8 @@ def run_mega_training(
 
     hb = ForegroundHeartbeat(interval_sec=cfg.heartbeat_sec)
     log_every = max(1, int(cfg.log_every))
-    save_every = max(1, int(cfg.save_every))
+    save_every_disabled = int(cfg.save_every) <= 0
+    save_every = int(cfg.save_every) if not save_every_disabled else 0
 
     encoder: EncoderV3ChunkAggNet | None = None
     ema_encoder: EncoderV3ChunkAggNet | None = None
@@ -5384,6 +5423,11 @@ def run_mega_training(
                 saved_zca_state = rc_preloaded["aspect_zca_state"]
             elif hp_preloaded is not None and isinstance(hp_preloaded.get("aspect_zca_state"), dict):
                 saved_zca_state = hp_preloaded["aspect_zca_state"]
+            eff_pre_sha: str | None = preextracted_expected_sha256 or None
+            if eff_pre_sha is None and online_ug1k_expected_sha256:
+                pre_p = Path(preextracted_emb_path)
+                if pre_p.is_dir() and (pre_p / "store_meta.json").is_file():
+                    eff_pre_sha = online_ug1k_expected_sha256
             emb_store = PreExtractedV3EmbeddingStore(
                 preextracted_emb_path,
                 n_aspects=enc_cfg.n_aspects,
@@ -5394,6 +5438,7 @@ def run_mega_training(
                 whiten_eps_ratio=float(cfg.whiten_eps_ratio),
                 fit_item_ids=sampler._train_items,
                 aspect_zca_state=saved_zca_state,
+                expected_v3_init_sha256=eff_pre_sha,
             )
             if saved_zca_state is not None and emb_store.aspect_zca_state is not None:
                 print(
@@ -5818,7 +5863,11 @@ def run_mega_training(
             f"folded_w_item={online_w_item is not None} (final_test untouched)",
             flush=True,
         )
-    eff_eval_every = int(eval_every) if int(eval_every) > 0 else save_every
+    eff_eval_every = (
+        int(eval_every)
+        if int(eval_every) > 0
+        else (save_every if save_every > 0 else int(cfg.steps) + 1)
+    )
 
     val_sampler: MegaTasteGraphSampler | None = None
     if int(val_batches) > 0 and cfg.mode in ("hstu_only", "joint_cotrain"):
@@ -5888,6 +5937,7 @@ def run_mega_training(
                         window_dtype=win_fetch_dtype,
                     )
                     n_ch = u_static // mb
+                    packed_cap_v = int(cfg.packed_windows_per_mb) if int(cfg.packed_windows_per_mb) > 0 else None
                     a_p, r_p, d_p = [], [], []
                     for ci in range(n_ch):
                         s0 = ci * mb
@@ -5896,7 +5946,14 @@ def run_mega_training(
                         mwa = _stage_mb_tensor(vw["window_aux"], s0, s1, device=device, cast_compute_dtype=win_fetch_dtype)
                         mwm = _stage_mb_tensor(vw["window_mask"], s0, s1, device=device)
                         with amp_ctx_v:
-                            mo = encoder.forward_windows(mwf, mwa, mwm, include_cf=(not cfg.pure_audio_only), zero_taste_direct=cfg.pure_audio_only)
+                            mo = encoder.forward_windows(
+                                mwf,
+                                mwa,
+                                mwm,
+                                include_cf=(not cfg.pure_audio_only),
+                                zero_taste_direct=cfg.pure_audio_only,
+                                packed_window_cap=packed_cap_v,
+                            )
                         a_p.append(mo["aspects"].float())
                         r_p.append(mo["arc_tokens"].float())
                         d_p.append(mo["dynamics_16"].float())
@@ -6324,7 +6381,7 @@ def run_mega_training(
                     hf.write(json.dumps({"step": step, **last_metrics}) + "\n")
 
             do_eval = (step % eff_eval_every == 0) or (step == int(cfg.steps))
-            do_save = (step % save_every == 0) or (step == int(cfg.steps))
+            do_save = (not save_every_disabled) and ((step % save_every == 0) or (step == int(cfg.steps)))
             do_wall_drive_backup = (
                 uploader is not None
                 and uploader.enabled
@@ -6404,7 +6461,7 @@ def run_mega_training(
                     if is_best and val_m:
                         best_val_loss = float(val_m["val_loss_total"])
 
-                if do_save or do_wall_drive_backup or is_best:
+                if (not save_every_disabled) and (do_save or do_wall_drive_backup or is_best):
                     rng_state_payload: dict[str, Any] = {
                         "python": random.getstate(),
                         "sampler_bitgen": copy.deepcopy(sampler.rng.bit_generator.state),
@@ -6540,6 +6597,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--vocal-teacher-dir", type=str, default="", help="Optional read-only dir containing slot-aligned AuT vocal_teacher_{emb,mask,weight}.npy (defaults to --audio-shard-dir)")
     p.add_argument("--local-tar-root", type=str, default="", help="Optional local/Drive root dir for on_the_fly tar window stores")
     p.add_argument("--preextracted-emb-path", type=str, default="", help="Optional pre-extracted embeddings dir/.npz/.pt for hstu_only")
+    p.add_argument(
+        "--preextracted-expected-sha256",
+        type=str,
+        default="",
+        help="Optional fail-closed v3_init_sha256 check on --preextracted-emb-path store_meta.json",
+    )
     p.add_argument("--out-dir", type=str, default="data/train_731_v6e1")
     p.add_argument("--steps", type=int, default=2000)
     p.add_argument("--batch-size", type=int, default=32)
@@ -6736,6 +6799,7 @@ def main(argv: list[str] | None = None) -> int:
         audio_shard_dir=args.audio_shard_dir or None,
         vocal_teacher_dir=args.vocal_teacher_dir or None,
         preextracted_emb_path=args.preextracted_emb_path or None,
+        preextracted_expected_sha256=args.preextracted_expected_sha256 or None,
         resume_path=args.resume or None,
         init_hstu_ckpt=args.init_hstu_ckpt or None,
         init_encoder_ckpt=args.init_encoder_ckpt or None,

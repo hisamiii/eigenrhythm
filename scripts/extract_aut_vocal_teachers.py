@@ -18,8 +18,12 @@ Designed with injectable `vad_fn` and `encoder_fn` seams so unit tests run deter
 from __future__ import annotations
 
 import argparse
+from contextlib import nullcontext
+import glob
+import inspect
 import json
 import math
+import os
 import sys
 import tarfile
 import time
@@ -461,6 +465,52 @@ def iter_lake_tar_audio(
                 yield idx, wav
 
 
+def _resolve_qwen3_audio_tower(model: Any) -> Any:
+    """Resolve the AuT audio encoder across Qwen3ASRForConditionalGeneration and AutoModel layouts."""
+    inner_model = getattr(model, "model", None)
+    if inner_model is not None:
+        at = getattr(inner_model, "audio_tower", None)
+        if at is not None:
+            return at
+    at = getattr(model, "audio_tower", None)
+    if at is not None:
+        return at
+    thinker = getattr(model, "thinker", None)
+    if thinker is not None:
+        at = getattr(thinker, "audio_tower", None)
+        if at is not None:
+            return at
+    enc = getattr(model, "encoder", None)
+    if enc is not None:
+        return enc
+    return model
+
+
+def _load_thinker_audio_tower_weights_from_dir(enc: Any, snap_dir: str | Path) -> int:
+    """Load and verify `thinker.audio_tower.*` safetensors weights into `enc` (matches wave2b_remote_worker.py).
+
+    Returns the number of loaded `thinker.audio_tower.*` tensors (0 if no such prefix exists in `snap_dir`).
+    Fails closed if `thinker.audio_tower.*` keys exist in the snapshot yet leave any `enc` parameter missing.
+    """
+    from safetensors.torch import load_file as _st_load
+
+    sf_files = sorted(glob.glob(os.path.join(str(snap_dir), "*.safetensors")))
+    if not sf_files:
+        return 0
+    sd_at: dict[str, Any] = {}
+    prefix = "thinker.audio_tower."
+    for sf_p in sf_files:
+        for k_w, v_w in _st_load(sf_p).items():
+            if k_w.startswith(prefix):
+                sd_at[k_w[len(prefix) :]] = v_w
+    if not sd_at:
+        return 0
+    miss_at, _ = enc.load_state_dict(sd_at, strict=False)
+    if miss_at:
+        raise RuntimeError(f"FAIL-CLOSED: Qwen3-ASR audio_tower missing pretrained weights: {miss_at[:5]}")
+    return len(sd_at)
+
+
 def _build_qwen3_aut_encoder_fn(
     model_id: str,
     device: str,
@@ -473,22 +523,52 @@ def _build_qwen3_aut_encoder_fn(
 ) -> Callable[[list[np.ndarray]], np.ndarray]:
     """Load Qwen3-ASR-1.7B encoder-only hidden states (lazy import; XLA/TPU static-padded & decoder-freed)."""
     import torch
-    from transformers import AutoModel, AutoProcessor
+    import transformers as _tf
 
-    from eigenrhythm.device import is_tpu_or_xla_device, is_xla_device, resolve_torch_device, xla_sync
+    from eigenrhythm.device import amp_device_type, is_tpu_or_xla_device, is_xla_device, resolve_torch_device, xla_sync
+
+    AutoProcessor = _tf.AutoProcessor
+    AutoModel = getattr(_tf, "AutoModel", None)
+    Qwen3ASRCls = getattr(_tf, "Qwen3ASRForConditionalGeneration", None)
 
     dev = resolve_torch_device(device)
     is_accel_tpu = is_tpu_or_xla_device(dev)
     is_xla = is_xla_device(dev)
+    amp_dev = amp_device_type(dev)
     processor = AutoProcessor.from_pretrained(model_id, trust_remote_code=True)
+
     # Load on CPU first, extract ONLY audio_tower (~0.59 GiB bf16), and drop the ~1.4B text decoder (~2.6 GiB)
-    # before moving to TPU/GPU HBM!
-    model = AutoModel.from_pretrained(model_id, torch_dtype=torch.bfloat16, trust_remote_code=True)
-    enc = getattr(model, "audio_tower", None)
-    if enc is None and hasattr(model, "thinker"):
-        enc = getattr(model.thinker, "audio_tower", None)
-    if enc is None:
-        enc = getattr(model, "encoder", None) or model
+    # before moving to TPU/GPU HBM. Prefer Qwen3ASRForConditionalGeneration (matching wave2b_remote_worker.py).
+    model: Any = None
+    loaded_via_qwen3_asr = False
+    if Qwen3ASRCls is not None:
+        try:
+            try:
+                model = Qwen3ASRCls.from_pretrained(model_id, torch_dtype=torch.bfloat16)
+            except TypeError:
+                model = Qwen3ASRCls.from_pretrained(model_id, dtype=torch.bfloat16)
+            loaded_via_qwen3_asr = True
+        except (ValueError, OSError):
+            model = None
+    if model is None:
+        if AutoModel is None:
+            raise RuntimeError("FAIL-CLOSED: transformers provides neither Qwen3ASRForConditionalGeneration nor AutoModel")
+        model = AutoModel.from_pretrained(model_id, torch_dtype=torch.bfloat16, trust_remote_code=True)
+
+    enc = _resolve_qwen3_audio_tower(model)
+    # Verify / reload thinker.audio_tower.* pretrained safetensors weights when loading real Qwen3-ASR checkpoints
+    if loaded_via_qwen3_asr and any(True for _ in enc.parameters()):
+        snap_dir: str | Path | None = Path(model_id) if Path(model_id).is_dir() else None
+        if snap_dir is None:
+            try:
+                from huggingface_hub import snapshot_download as _snap_dl
+
+                snap_dir = _snap_dl(model_id, allow_patterns=["*.safetensors"])
+            except Exception:
+                snap_dir = None
+        if snap_dir is not None:
+            _load_thinker_audio_tower_weights_from_dir(enc, snap_dir)
+
     inferred_dim = infer_aut_encoder_output_dim(enc)
     if inferred_dim is None:
         inferred_dim = infer_aut_encoder_output_dim(model)
@@ -502,6 +582,14 @@ def _build_qwen3_aut_encoder_fn(
     enc = enc.to(dev).eval()
     if enc is not model:
         del model
+
+    enc_dtype: torch.dtype | None = next((p.dtype for p in enc.parameters() if p.is_floating_point()), None)
+    enc_sig = inspect.signature(enc.forward)
+    enc_param_names = set(enc_sig.parameters.keys())
+    enc_has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in enc_sig.parameters.values())
+    accepts_input_features_mask = "input_features_mask" in enc_param_names
+    accepts_attention_mask = ("attention_mask" in enc_param_names) or enc_has_varkw
+    fe = getattr(processor, "feature_extractor", None)
 
     max_len_samples = int(round(float(max_decode_s or 60.0) * AUT_TARGET_SR))
 
@@ -517,34 +605,101 @@ def _build_qwen3_aut_encoder_fn(
             if pad_b > 0:
                 mono_16k.extend([np.zeros((AUT_TARGET_SR,), dtype=np.float32) for _ in range(pad_b)])
                 orig_lens.extend([AUT_TARGET_SR] * pad_b)
-            inputs = processor(
-                audio=mono_16k,
-                sampling_rate=AUT_TARGET_SR,
-                return_tensors="pt",
-                padding="max_length",
-                max_length=max_len_samples,
-                truncation=True,
-            )
+            if callable(fe):
+                inputs = dict(
+                    fe(
+                        mono_16k,
+                        sampling_rate=AUT_TARGET_SR,
+                        return_tensors="pt",
+                        return_attention_mask=True,
+                        padding="max_length",
+                        max_length=max_len_samples,
+                        truncation=True,
+                    )
+                )
+            else:
+                inputs = dict(
+                    processor(
+                        audio=mono_16k,
+                        sampling_rate=AUT_TARGET_SR,
+                        return_tensors="pt",
+                        padding="max_length",
+                        max_length=max_len_samples,
+                        truncation=True,
+                    )
+                )
         else:
-            inputs = processor(audio=mono_16k, sampling_rate=AUT_TARGET_SR, return_tensors="pt", padding=True)
-        inputs = {k: v.to(dev) for k, v in inputs.items()}
+            if callable(fe):
+                inputs = dict(
+                    fe(
+                        mono_16k,
+                        sampling_rate=AUT_TARGET_SR,
+                        return_tensors="pt",
+                        return_attention_mask=True,
+                        padding=True,
+                        truncation=True,
+                    )
+                )
+            else:
+                inputs = dict(processor(audio=mono_16k, sampling_rate=AUT_TARGET_SR, return_tensors="pt", padding=True))
+
+        raw_attn_mask = inputs.get("input_features_mask")
+        if raw_attn_mask is None:
+            raw_attn_mask = inputs.get("attention_mask")
+
+        # Align attention mask keyword with Qwen3-ASR audio_tower(input_features=..., input_features_mask=...)
+        if "attention_mask" in inputs and "input_features_mask" not in inputs:
+            if accepts_input_features_mask:
+                inputs["input_features_mask"] = inputs.pop("attention_mask")
+            elif not accepts_attention_mask:
+                inputs.pop("attention_mask")
+
+        # Cast floating-point inputs to match audio_tower weight dtype (e.g. bfloat16) to prevent Float/BFloat16 crash
+        cast_inputs: dict[str, Any] = {}
+        for k, v in inputs.items():
+            if isinstance(v, torch.Tensor):
+                if enc_dtype is not None and v.is_floating_point():
+                    cast_inputs[k] = v.to(device=dev, dtype=enc_dtype)
+                else:
+                    cast_inputs[k] = v.to(device=dev)
+            else:
+                cast_inputs[k] = v
+
+        amp_ctx = (
+            torch.amp.autocast(device_type=amp_dev, dtype=enc_dtype)
+            if (enc_dtype in (torch.bfloat16, torch.float16) and amp_dev in ("cuda", "xla", "tpu"))
+            else nullcontext()
+        )
         with torch.no_grad():
-            out = enc(**inputs)
+            with amp_ctx:
+                out = enc(**cast_inputs)
             hs = out.last_hidden_state if hasattr(out, "last_hidden_state") else out[0]
-            if is_accel_tpu:
-                # Static-shape masked mean over valid audio duration (avoids diluting 30s tracks with 30s pad!)
-                t_hs = int(hs.shape[1])
-                eff_max = float(max(1, max_len_samples))
+            if hs.ndim == 2 and len(orig_lens) == 1:
+                hs = hs.unsqueeze(0)
+            # Masked mean pooling over valid frames on ALL devices (CPU, CUDA, and TPU/XLA)
+            t_hs = int(hs.shape[1])
+            if (
+                isinstance(raw_attn_mask, torch.Tensor)
+                and raw_attn_mask.ndim == 2
+                and int(raw_attn_mask.shape[0]) == int(hs.shape[0])
+                and int(raw_attn_mask.shape[1]) == t_hs
+            ):
+                f_mask = (raw_attn_mask.to(device=dev) > 0).to(dtype=torch.float32).unsqueeze(-1)
+            else:
+                if is_accel_tpu:
+                    eff_max = float(max(1, max_len_samples))
+                else:
+                    eff_max = float(max(1, max(orig_lens)))
+                    if max_decode_s is not None:
+                        eff_max = min(eff_max, float(max(1, max_len_samples)))
                 v_frames = torch.tensor(
-                    [max(1, min(t_hs, int(round(t_hs * min(ln, max_len_samples) / eff_max)))) for ln in orig_lens],
+                    [max(1, min(t_hs, int(round(t_hs * min(float(ln), eff_max) / eff_max)))) for ln in orig_lens],
                     device=dev,
                     dtype=torch.long,
                 )
                 t_idx = torch.arange(t_hs, device=dev, dtype=torch.long).unsqueeze(0)
                 f_mask = (t_idx < v_frames.unsqueeze(1)).unsqueeze(-1).to(dtype=torch.float32)
-                pooled = ((hs.float() * f_mask).sum(dim=1) / f_mask.sum(dim=1).clamp_min(1.0))[:n_real]
-            else:
-                pooled = hs.float().mean(dim=1)[:n_real]
+            pooled = ((hs.float() * f_mask).sum(dim=1) / f_mask.sum(dim=1).clamp_min(1.0))[:n_real]
         if is_xla:
             xla_sync()
         arr = pooled.cpu().numpy()
