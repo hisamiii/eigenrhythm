@@ -2612,6 +2612,103 @@ def _load_optimizer_state_portable(
         _rebind_xla_lr_groups(rebind_meta)
 
 
+_SHARED_PREFIX_CACHE: dict[tuple[int, int], tuple[tuple[int, ...], int]] = {}
+
+
+def _find_shared_frozen_prefix_layers(
+    encoder: EncoderV3ChunkAggNet,
+    ref_encoder: EncoderV3ChunkAggNet | None,
+) -> int:
+    """Return count `cut` of contiguous frozen trunk layers (`stem + layers[:cut]`) provably identical to `ref_encoder`.
+
+    Uses `Tensor._version` caching (zero host sync on steady-state steps; auto-invalidates immediately if
+    any stem/prefix weight is mutated). Returns `0` whenever dropout/drop_path/token_drop/attnres/looping
+    is active or weights differ, so callers fall back cleanly to full `ref_encoder.forward_windows(...)`.
+    """
+    if ref_encoder is None or encoder is ref_encoder:
+        return 0
+    ce = encoder.chunk_encoder
+    re_ce = ref_encoder.chunk_encoder
+    c = ce.cfg
+    rc = re_ce.cfg
+    if (
+        float(c.drop_ratio) > 0.0
+        or float(rc.drop_ratio) > 0.0
+        or float(c.dropout) > 0.0
+        or float(rc.dropout) > 0.0
+        or float(c.drop_path_rate) > 0.0
+        or float(rc.drop_path_rate) > 0.0
+        or len(ce.early_layers) > 0
+        or len(re_ce.early_layers) > 0
+        or int(c.loop_upper_repeats) > 1
+        or int(rc.loop_upper_repeats) > 1
+        or bool(ce.use_block_attnres)
+        or bool(re_ce.use_block_attnres)
+        or len(ce.layers) != len(re_ce.layers)
+        or len(ce.layers) == 0
+    ):
+        return 0
+    if any(p.requires_grad for p in ce.stem.parameters()):
+        return 0
+    cut = 0
+    for blk in ce.layers:
+        if any(p.requires_grad for p in blk.parameters()):
+            break
+        cut += 1
+    if cut <= 0:
+        return 0
+
+    enc_params = list(ce.stem.parameters())
+    ref_params = list(re_ce.stem.parameters())
+    for li in range(cut):
+        enc_params.extend(ce.layers[li].parameters())
+        ref_params.extend(re_ce.layers[li].parameters())
+    if len(enc_params) != len(ref_params):
+        return 0
+
+    ver_sig = tuple(int(p._version) for p in enc_params) + tuple(int(p._version) for p in ref_params)
+    cache_key = (id(encoder), id(ref_encoder))
+    cached = _SHARED_PREFIX_CACHE.get(cache_key)
+    if cached is not None and cached[0] == ver_sig:
+        return cached[1]
+
+    with torch.no_grad():
+        for pe, pr in zip(enc_params, ref_params, strict=True):
+            if tuple(pe.shape) != tuple(pr.shape):
+                _SHARED_PREFIX_CACHE[cache_key] = (ver_sig, 0)
+                return 0
+            pe_cmp = pe.detach().to(device=pr.device, dtype=pr.dtype)
+            if not bool(torch.equal(pe_cmp, pr.detach())):
+                _SHARED_PREFIX_CACHE[cache_key] = (ver_sig, 0)
+                return 0
+
+    _SHARED_PREFIX_CACHE[cache_key] = (ver_sig, cut)
+    return cut
+
+
+_REF_ANCHOR_KEYS: tuple[str, ...] = ("aspects", "mulan_emb", "clap2_emb", "mert_emb", "clap2_l_emb")
+
+
+def _maybe_init_xla_persistent_cache(*, is_xla: bool) -> str | None:
+    """Activate PyTorch/XLA persistent compile cache when `XLA_PERSISTENT_CACHE_PATH` is set (zero-op on CPU/CUDA)."""
+    if not is_xla:
+        return None
+    cache_path = os.environ.get("XLA_PERSISTENT_CACHE_PATH", "").strip()
+    if not cache_path:
+        return None
+    readonly = os.environ.get("XLA_PERSISTENT_CACHE_READ_ONLY", "0").strip().lower() in ("1", "true", "yes")
+    try:
+        Path(cache_path).mkdir(parents=True, exist_ok=True)
+        import torch_xla.runtime as xr  # type: ignore[import-not-found]
+
+        if hasattr(xr, "initialize_cache"):
+            xr.initialize_cache(cache_path, readonly=readonly)
+            return cache_path
+    except Exception:  # noqa: BLE001
+        return None
+    return None
+
+
 def run_v3_gradcache_step(
     *,
     encoder: EncoderV3ChunkAggNet,
@@ -2695,7 +2792,18 @@ def run_v3_gradcache_step(
     dyn_parts: list[torch.Tensor] = []
     pre_norm_parts: list[torch.Tensor] = []
     want_dino = bool(c.enable_self_distill) and (ema_encoder is not None) and float(c.dino_preview_weight) > 0.0
+    want_ref_enc = (ref_622b_outputs is None) and (ref_622b_encoder is not None) and (
+        float(c.anchor_622b_weight) > 0.0 or float(c.anchor_v3_aspect_weight) > 0.0
+    )
+    need_cf_ref = (float(c.anchor_v3_aspect_weight) > 0.0) and (not c.pure_audio_only)
+    ref_dtype = next(ref_622b_encoder.parameters()).dtype if ref_622b_encoder is not None else mb_compute_dtype
+    shared_ref_cut = (
+        _find_shared_frozen_prefix_layers(encoder, ref_622b_encoder)
+        if want_ref_enc and ref_622b_encoder is not None
+        else 0
+    )
     ema_full_parts: list[torch.Tensor] = []
+    ref_parts: dict[str, list[torch.Tensor]] = {k: [] for k in _REF_ANCHOR_KEYS} if want_ref_enc else {}
     mb_rng_states: list[dict[str, Any]] = []
 
     with torch.no_grad():
@@ -2707,19 +2815,49 @@ def run_v3_gradcache_step(
             mb_wm = _stage_mb_tensor(eff_window_mask, s0, s1, device=device)
             mb_rng_states.append(_capture_rng_state(device))
             with amp_ctx:
-                mb_out = encoder.forward_windows(
-                    mb_wf,
-                    mb_wa,
-                    mb_wm,
+                fw_kwargs: dict[str, Any] = dict(
                     include_cf=(not c.pure_audio_only),
                     zero_taste_direct=c.pure_audio_only,
                     return_teacher_preds=False,
                     packed_window_cap=packed_cap,
                 )
+                if shared_ref_cut > 0:
+                    fw_kwargs["return_prefix_end"] = shared_ref_cut
+                mb_out = encoder.forward_windows(mb_wf, mb_wa, mb_wm, **fw_kwargs)
             asp_parts.append(mb_out["aspects"].detach().float())
             arc_parts.append(mb_out["arc_tokens"].detach().float())
             dyn_parts.append(mb_out["dynamics_16"].detach().float())
             pre_norm_parts.append(mb_out["pre_l2_aspect_norms"].detach().float())
+            # Compute frozen ref_622b anchor targets in Pass 1 (removes ref_622b completely from Pass-3 HBM peak,
+            # and reuses encoder's identical frozen stem+layers[:cut] prefix to eliminate ~68% of ref_622b FLOPs!)
+            if want_ref_enc and ref_622b_encoder is not None:
+                with amp_ctx:
+                    if shared_ref_cut > 0 and "_frozen_prefix" in mb_out:
+                        ref_mb = ref_622b_encoder.forward_windows_from_prefix(
+                            mb_out["_frozen_prefix"].to(dtype=ref_dtype),
+                            mb_wa.to(dtype=ref_dtype),
+                            mb_wm,
+                            start_idx=shared_ref_cut,
+                            include_cf=need_cf_ref,
+                            zero_taste_direct=(not need_cf_ref),
+                            return_teacher_preds=False,
+                            packed_sel_idx=mb_out.get("_packed_sel_idx"),
+                            packed_sel_valid=mb_out.get("_packed_sel_valid"),
+                            packed_wm_eff=mb_out.get("_packed_wm_eff"),
+                        )
+                    else:
+                        ref_mb = ref_622b_encoder.forward_windows(
+                            mb_wf.to(dtype=ref_dtype),
+                            mb_wa.to(dtype=ref_dtype),
+                            mb_wm,
+                            include_cf=need_cf_ref,
+                            zero_taste_direct=(not need_cf_ref),
+                            return_teacher_preds=False,
+                            packed_window_cap=packed_cap,
+                        )
+                for rk in _REF_ANCHOR_KEYS:
+                    if rk in ref_mb:
+                        ref_parts[rk].append(ref_mb[rk].detach().to(dtype=mb_compute_dtype))
             if want_dino and ema_encoder is not None:
                 mb_wm_full = _stage_mb_tensor(unique_window_mask, s0, s1, device=device)
                 with amp_ctx:
@@ -2736,6 +2874,12 @@ def run_v3_gradcache_step(
             if is_xla:
                 xla_sync()
     post_pass1_rng = _capture_rng_state(device)
+
+    cached_ref_outputs: dict[str, torch.Tensor] | None = (
+        ref_622b_outputs
+        if ref_622b_outputs is not None
+        else ({rk: torch.cat(vs, dim=0).detach() for rk, vs in ref_parts.items() if vs} if want_ref_enc else None)
+    )
 
     z_asp_leaf = torch.cat(asp_parts, dim=0).detach().requires_grad_(True)
     z_arc_leaf = torch.cat(arc_parts, dim=0).detach().requires_grad_(True)
@@ -2913,9 +3057,6 @@ def run_v3_gradcache_step(
     norm_reg_acc = z_asp_leaf.new_zeros((), dtype=torch.float32)
 
     want_vocal = (vocal_teacher_emb is not None) and (float(c.vocal_teacher_weight) > 0.0)
-    want_ref_enc = ref_622b_encoder is not None and (
-        float(c.anchor_622b_weight) > 0.0 or float(c.anchor_v3_aspect_weight) > 0.0
-    )
     total_valid_f = u_vm.float().sum().clamp_min(1.0)
     if want_vocal:
         full_voc_ok = (
@@ -2937,8 +3078,6 @@ def run_v3_gradcache_step(
     else:
         vw_full_clean = None
         total_voc_f = total_valid_f
-
-    ref_dtype = next(ref_622b_encoder.parameters()).dtype if ref_622b_encoder is not None else mb_compute_dtype
 
     for ci in range(n_chunks):
         s0 = ci * int(micro_bs)
@@ -2968,22 +3107,10 @@ def run_v3_gradcache_step(
             + (mb_out["dynamics_16"].float() * g_dyn[s0:s1]).sum()
         )
 
-        if ref_622b_outputs is not None:
+        if cached_ref_outputs is not None:
             ref_slice: dict[str, torch.Tensor] | None = {
-                k: _stage_mb_tensor(v, s0, s1, device=device) for k, v in ref_622b_outputs.items()
+                k: _stage_mb_tensor(v, s0, s1, device=device) for k, v in cached_ref_outputs.items()
             }
-        elif want_ref_enc and ref_622b_encoder is not None:
-            need_cf_ref = (float(c.anchor_v3_aspect_weight) > 0.0) and (not c.pure_audio_only)
-            with torch.no_grad(), amp_ctx:
-                ref_slice = ref_622b_encoder.forward_windows(
-                    mb_wf.to(dtype=ref_dtype),
-                    mb_wa.to(dtype=ref_dtype),
-                    mb_wm,
-                    include_cf=need_cf_ref,
-                    zero_taste_direct=(not need_cf_ref),
-                    return_teacher_preds=False,
-                    packed_window_cap=packed_cap,
-                )
         else:
             ref_slice = None
         voc_e_mb = _stage_mb_tensor(vocal_teacher_emb, s0, s1, device=device) if vocal_teacher_emb is not None else None
@@ -3397,8 +3524,19 @@ def run_stage1_encoder_step(
 
     # Pass 1: detached full-batch aspects for full-rank uniformity + cross-aspect CKA decorrelation + full-batch DINO-A
     want_dino = bool(c.enable_self_distill) and (ema_encoder is not None) and float(c.dino_preview_weight) > 0.0
+    want_ref_enc = (ref_622b_outputs is None) and (ref_622b_encoder is not None) and (
+        float(c.anchor_622b_weight) > 0.0 or float(c.anchor_v3_aspect_weight) > 0.0
+    )
+    need_cf_ref = (float(c.anchor_v3_aspect_weight) > 0.0) and (not c.pure_audio_only)
+    ref_dtype = next(ref_622b_encoder.parameters()).dtype if ref_622b_encoder is not None else mb_compute_dtype
+    shared_ref_cut = (
+        _find_shared_frozen_prefix_layers(encoder, ref_622b_encoder)
+        if want_ref_enc and ref_622b_encoder is not None
+        else 0
+    )
     asp_parts: list[torch.Tensor] = []
     ema_full_parts: list[torch.Tensor] = []
+    ref_parts: dict[str, list[torch.Tensor]] = {k: [] for k in _REF_ANCHOR_KEYS} if want_ref_enc else {}
     mb_rng_states: list[dict[str, Any]] = []
     with torch.no_grad():
         for ci in range(n_chunks):
@@ -3409,16 +3547,44 @@ def run_stage1_encoder_step(
             mb_wm = _stage_mb_tensor(eff_window_mask, s0, s1, device=device)
             mb_rng_states.append(_capture_rng_state(device))
             with amp_ctx:
-                mb_out = encoder.forward_windows(
-                    mb_wf,
-                    mb_wa,
-                    mb_wm,
+                fw_kwargs: dict[str, Any] = dict(
                     include_cf=(not c.pure_audio_only),
                     zero_taste_direct=c.pure_audio_only,
                     return_teacher_preds=False,
                     packed_window_cap=packed_cap,
                 )
+                if shared_ref_cut > 0:
+                    fw_kwargs["return_prefix_end"] = shared_ref_cut
+                mb_out = encoder.forward_windows(mb_wf, mb_wa, mb_wm, **fw_kwargs)
             asp_parts.append(mb_out["aspects"].detach().float())
+            if want_ref_enc and ref_622b_encoder is not None:
+                with amp_ctx:
+                    if shared_ref_cut > 0 and "_frozen_prefix" in mb_out:
+                        ref_mb = ref_622b_encoder.forward_windows_from_prefix(
+                            mb_out["_frozen_prefix"].to(dtype=ref_dtype),
+                            mb_wa.to(dtype=ref_dtype),
+                            mb_wm,
+                            start_idx=shared_ref_cut,
+                            include_cf=need_cf_ref,
+                            zero_taste_direct=(not need_cf_ref),
+                            return_teacher_preds=False,
+                            packed_sel_idx=mb_out.get("_packed_sel_idx"),
+                            packed_sel_valid=mb_out.get("_packed_sel_valid"),
+                            packed_wm_eff=mb_out.get("_packed_wm_eff"),
+                        )
+                    else:
+                        ref_mb = ref_622b_encoder.forward_windows(
+                            mb_wf.to(dtype=ref_dtype),
+                            mb_wa.to(dtype=ref_dtype),
+                            mb_wm,
+                            include_cf=need_cf_ref,
+                            zero_taste_direct=(not need_cf_ref),
+                            return_teacher_preds=False,
+                            packed_window_cap=packed_cap,
+                        )
+                for rk in _REF_ANCHOR_KEYS:
+                    if rk in ref_mb:
+                        ref_parts[rk].append(ref_mb[rk].detach().to(dtype=mb_compute_dtype))
             if want_dino and ema_encoder is not None:
                 mb_wm_full = _stage_mb_tensor(unique_window_mask, s0, s1, device=device)
                 with amp_ctx:
@@ -3435,6 +3601,12 @@ def run_stage1_encoder_step(
             if is_xla:
                 xla_sync()
     post_pass1_rng = _capture_rng_state(device)
+
+    cached_ref_outputs_s1: dict[str, torch.Tensor] | None = (
+        ref_622b_outputs
+        if ref_622b_outputs is not None
+        else ({rk: torch.cat(vs, dim=0).detach() for rk, vs in ref_parts.items() if vs} if want_ref_enc else None)
+    )
 
     z_asp_leaf = torch.cat(asp_parts, dim=0).detach().requires_grad_(True)
     ema_full_all = torch.cat(ema_full_parts, dim=0).detach() if ema_full_parts else None
@@ -3482,9 +3654,6 @@ def run_stage1_encoder_step(
     # Pass 2: micro-batched VJP + frozen #622b/v3_aspect anchor + optional vocal teacher
     total_valid_f = u_vm.float().sum().clamp_min(1.0)
     want_vocal = (vocal_teacher_emb is not None) and (float(c.vocal_teacher_weight) > 0.0)
-    want_ref_enc = ref_622b_encoder is not None and (
-        float(c.anchor_622b_weight) > 0.0 or float(c.anchor_v3_aspect_weight) > 0.0
-    )
     if want_vocal:
         full_voc_ok = (
             (u_vm & vocal_teacher_mask.to(device=device, dtype=torch.bool))
@@ -3511,7 +3680,6 @@ def run_stage1_encoder_step(
     anc_v3_acc = z_asp_leaf.new_zeros((), dtype=torch.float32)
     dino_acc = dino_loss.detach()
     voc_acc = z_asp_leaf.new_zeros((), dtype=torch.float32)
-    ref_dtype = next(ref_622b_encoder.parameters()).dtype if ref_622b_encoder is not None else mb_compute_dtype
 
     for ci in range(n_chunks):
         s0 = ci * int(micro_bs)
@@ -3521,22 +3689,10 @@ def run_stage1_encoder_step(
         mb_wa = _stage_mb_tensor(unique_window_aux, s0, s1, device=device, cast_compute_dtype=mb_compute_dtype)
         mb_wm = _stage_mb_tensor(eff_window_mask, s0, s1, device=device)
 
-        if ref_622b_outputs is not None:
+        if cached_ref_outputs_s1 is not None:
             ref_slice: dict[str, torch.Tensor] | None = {
-                k: _stage_mb_tensor(v, s0, s1, device=device) for k, v in ref_622b_outputs.items()
+                k: _stage_mb_tensor(v, s0, s1, device=device) for k, v in cached_ref_outputs_s1.items()
             }
-        elif want_ref_enc and ref_622b_encoder is not None:
-            need_cf_ref = (float(c.anchor_v3_aspect_weight) > 0.0) and (not c.pure_audio_only)
-            with torch.no_grad(), amp_ctx:
-                ref_slice = ref_622b_encoder.forward_windows(
-                    mb_wf.to(dtype=ref_dtype),
-                    mb_wa.to(dtype=ref_dtype),
-                    mb_wm,
-                    include_cf=need_cf_ref,
-                    zero_taste_direct=(not need_cf_ref),
-                    return_teacher_preds=False,
-                    packed_window_cap=packed_cap,
-                )
         else:
             ref_slice = None
 
@@ -4498,7 +4654,12 @@ class OnlineUG1kEvaluator:
         enc_was_train = encoder.training
         encoder.eval()
         enc_dev = next(encoder.parameters()).device
-        enc_dtype = next(encoder.parameters()).dtype
+        enc_is_xla = is_xla_device(enc_dev)
+        enc_is_tpu = is_tpu_device(enc_dev)
+        amp_dev_r = amp_device_type(enc_dev)
+        use_bf16_r = (enc_dev.type != "cpu") and amp_dev_r in ("cuda", "xla", "tpu")
+        amp_ctx_r = torch.amp.autocast(device_type=amp_dev_r, dtype=torch.bfloat16) if use_bf16_r else nullcontext()
+        in_dtype = torch.bfloat16 if use_bf16_r else next(encoder.parameters()).dtype
         N = int(window_feats.shape[0])
         if N != self.n_items:
             raise ValueError(f"refresh_item_bank N={N} != evaluator n_items={self.n_items}")
@@ -4508,23 +4669,31 @@ class OnlineUG1kEvaluator:
         bs = max(1, int(batch_size))
         for i0 in range(0, N, bs):
             i1 = min(i0 + bs, N)
+            n_real = i1 - i0
             wf_sl = np.array(window_feats[i0:i1], copy=True) if isinstance(window_feats, np.ndarray) else window_feats[i0:i1]
             wa_sl = np.array(window_aux[i0:i1], copy=True) if isinstance(window_aux, np.ndarray) else window_aux[i0:i1]
             wm_sl = np.array(window_mask[i0:i1], dtype=bool, copy=True) if isinstance(window_mask, np.ndarray) else window_mask[i0:i1]
-            wf = torch.as_tensor(wf_sl, device=enc_dev, dtype=enc_dtype)
-            wa = torch.as_tensor(wa_sl, device=enc_dev, dtype=enc_dtype)
+            wf = torch.as_tensor(wf_sl, device=enc_dev, dtype=in_dtype)
+            wa = torch.as_tensor(wa_sl, device=enc_dev, dtype=in_dtype)
             wm = torch.as_tensor(wm_sl, device=enc_dev, dtype=torch.bool)
-            out = encoder.forward_windows(
-                wf,
-                wa,
-                wm,
-                include_cf=(not pure_audio_only),
-                zero_taste_direct=pure_audio_only,
-                return_teacher_preds=False,
-            )
-            asp_parts.append(out["aspects"].detach().float().cpu().numpy())
-            arc_parts.append(out["arc_tokens"].detach().float().cpu().numpy())
-            dyn_parts.append(out["dynamics_16"].detach().float().cpu().numpy())
+            # Static-pad the final tail chunk on XLA/TPU so refresh_item_bank never triggers a 2nd XLA compile!
+            if (enc_is_xla or enc_is_tpu) and n_real < bs:
+                pad_n = bs - n_real
+                wf = torch.cat([wf, wf.new_zeros((pad_n, *wf.shape[1:]))], dim=0)
+                wa = torch.cat([wa, wa.new_zeros((pad_n, *wa.shape[1:]))], dim=0)
+                wm = torch.cat([wm, torch.zeros((pad_n, *wm.shape[1:]), device=enc_dev, dtype=torch.bool)], dim=0)
+            with amp_ctx_r:
+                out = encoder.forward_windows(
+                    wf,
+                    wa,
+                    wm,
+                    include_cf=(not pure_audio_only),
+                    zero_taste_direct=pure_audio_only,
+                    return_teacher_preds=False,
+                )
+            asp_parts.append(out["aspects"][:n_real].detach().float().cpu().numpy())
+            arc_parts.append(out["arc_tokens"][:n_real].detach().float().cpu().numpy())
+            dyn_parts.append(out["dynamics_16"][:n_real].detach().float().cpu().numpy())
             del wf_sl, wa_sl, wm_sl, wf, wa, wm, out
             _advise_mmap_dontneed(window_feats)
             _advise_mmap_dontneed(window_aux)
@@ -4813,6 +4982,7 @@ def run_mega_training(
         torch.backends.cudnn.enabled = False
     is_xla = is_xla_device(device)
     is_tpu = is_tpu_device(device)
+    _maybe_init_xla_persistent_cache(is_xla=is_xla)
 
     # P1-2: Pre-load resume / init checkpoints BEFORE constructing configs so saved non-tensor
     # hstu_cfg / encoder_cfg fields (scoring_mode, aspect_gate_floor, aspect_gate_temp, etc.) are restored!

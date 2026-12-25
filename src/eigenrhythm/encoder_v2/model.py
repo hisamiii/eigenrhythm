@@ -44,11 +44,30 @@ from __future__ import annotations
 
 import math
 from dataclasses import asdict, dataclass
+from typing import Any
 
 import torch
 import torch.nn.functional as F
 from torch import nn
-from torch.utils.checkpoint import checkpoint as _grad_checkpoint
+from torch.utils.checkpoint import checkpoint as _torch_grad_checkpoint
+
+
+def _grad_checkpoint(fn: Any, *args: Any, use_reentrant: bool = False) -> Any:
+    """Device-safe activation checkpointing that uses `torch_xla.utils.checkpoint` on XLA devices.
+
+    Standard `torch.utils.checkpoint.checkpoint` lacks XLA `optimization_barrier`, allowing XLA CSE
+    to merge forward and recomputed forward graphs and silently defeat activation checkpointing on
+    PyTorch/XLA TPUs (causing HBM OOM at larger micro-batches).
+    """
+    first_t = next((a for a in args if isinstance(a, torch.Tensor)), None)
+    if first_t is not None and first_t.device.type == "xla":
+        try:
+            from torch_xla.utils.checkpoint import checkpoint as _xla_ckpt  # type: ignore[import-not-found]
+
+            return _xla_ckpt(fn, *args)
+        except Exception:  # noqa: BLE001
+            pass
+    return _torch_grad_checkpoint(fn, *args, use_reentrant=use_reentrant)
 
 from eigenrhythm.device import amp_device_type
 from eigenrhythm.encoder_v1.frontend import (
@@ -298,8 +317,8 @@ class MultiQueryStemCrossAttention(nn.Module):
             w = self.attn_drop(torch.softmax(logits, dim=-1))
             out = torch.matmul(w, v)  # (B, K, H, Q, Dh)
         else:
-            if kv.device.type == "tpu":
-                # Avoid fp32 parameter concat inside F.linear on TorchTPU (breaks XLA weight layout fusion)
+            if kv.device.type in ("tpu", "xla"):
+                # Avoid fp32 parameter concat inside F.linear on TPU/XLA (breaks XLA weight layout fusion)
                 k_raw = self.k_proj(kv)
                 v_raw = self.v_proj(kv)
             else:

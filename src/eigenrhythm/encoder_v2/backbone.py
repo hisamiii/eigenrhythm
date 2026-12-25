@@ -319,10 +319,10 @@ class DiffV2Attention(nn.Module):
             out = self.attn_drop(out)
         else:
             # Fused QKV+lambda projection reads `x` from HBM once instead of 4x on CUDA/CPU.
-            # On native TorchTPU (`tpu`), concatenating 4 separate fp32 nn.Parameters into an unaligned
-            # (N=3592) tensor breaks XLA weight layout fusion & slows 1L DiffV2Attention by 3.27x
-            # (8.35ms -> 2.55ms on V5E1) and compile time by 4.5x; run the 4 projections directly on TPU.
-            if self.fused_qkv and x.device.type != "tpu":
+            # On TPU (`tpu` TorchTPU or `xla` PyTorch/XLA), concatenating 4 separate fp32 nn.Parameters
+            # into an unaligned (N=3592) tensor breaks XLA weight layout fusion & slows 1L DiffV2Attention
+            # by 3.27x (8.35ms -> 2.55ms on V5E1) and compile time by 4.5x; run the 4 projections directly.
+            if self.fused_qkv and x.device.type not in ("tpu", "xla"):
                 w_qkvl = torch.cat(
                     (self.q_proj.weight, self.k_proj.weight, self.v_proj.weight, self.lambda_proj.weight),
                     dim=0,
@@ -380,7 +380,7 @@ class DiffV2Attention(nn.Module):
             # Audit #6 P0-3 length safety: never materialize quadratic (B, 2H, T, T) scores for T > 1024
             use_diff_math = (
                 (self.attn_impl == "diff_fused_math" and T <= 1024)
-                or (self.attn_impl == "auto" and x.device.type == "tpu" and T <= 192)
+                or (self.attn_impl == "auto" and x.device.type in ("tpu", "xla") and T <= 192)
             )
             if use_diff_math:
                 # Algebraic DiffV2 factorization: (A1 - lam * A2) @ V == A1 @ V - lam * (A2 @ V).
